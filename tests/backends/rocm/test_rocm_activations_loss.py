@@ -324,6 +324,77 @@ def test_rocm_cross_entropy_hessian_and_mixed_seed_derivative():
     np.testing.assert_allclose(_host(du), moment - z[np.arange(len(y)),y], rtol=4e-5, atol=3e-7)
 
 
+@pytest.mark.parametrize('reduction', ['none', 'sum', 'mean'])
+@pytest.mark.parametrize('all_ignored', [False, True])
+def test_rocm_cross_entropy_masks_ignored_nonfinite_rows(reduction, all_ignored):
+    width = 4096
+    raw = np.zeros((32, width), dtype='float32')
+    raw[:3] = [[np.nan], [np.inf], [-np.inf]]
+    labels = np.full(len(raw), 1, dtype='int64')
+    labels[:3] = -100
+    if all_ignored:
+        labels.fill(-100)
+    x = jt.array(raw).start_grad()
+    target = jt.array(labels)
+    assert select_kernel('nn.cross_entropy.rows', x, target, jt.ones((32,))) is not None
+    loss = jt.nn.cross_entropy(x, target, ignore_index=-100, reduction=reduction)
+    gradient = jt.grad(loss.sum(), x)
+    active = labels != -100
+    reference = np.where(active, np.log(width), 0.)
+    if reduction == 'sum':
+        reference = reference.sum()
+    elif reduction == 'mean':
+        reference = np.log(width) if active.any() else np.nan
+    np.testing.assert_allclose(_host(loss), reference, rtol=2e-6, atol=0, equal_nan=True)
+    expected = np.broadcast_to(active[:, None] / width, raw.shape).copy()
+    expected[active, 1] -= 1
+    if reduction == 'mean' and active.any():
+        expected /= active.sum()
+    np.testing.assert_allclose(_host(gradient), expected, rtol=2e-6, atol=0)
+
+
+def test_rocm_cross_entropy_graph_replay_refreshes_logits_and_targets():
+    rng = np.random.default_rng(653)
+    shape = (32, 4096)
+    x = jt.array(np.zeros(shape, dtype='float32')).start_grad().sync()
+    label = jt.array(np.zeros(shape[0], dtype='int32')).sync()
+
+    def forward_backward():
+        y = jt.nn.cross_entropy(x, label, ignore_index=-100, reduction='mean')
+        return y, jt.grad(y, x, retain_graph=True)
+
+    jt.sync(forward_backward(), True)
+    assert jt.core.graph_capture_begin()
+    try:
+        result = forward_backward()
+        jt.sync(result, False, False)
+    finally:
+        graph = jt.core.graph_capture_end()
+    assert graph, jt.core.graph_capture_refusal()
+    try:
+        for _ in range(2):
+            logits = rng.normal(size=shape).astype('float32')
+            targets = rng.integers(0, shape[1], shape[0], dtype='int32')
+            targets[::3] = -100
+            active = targets != -100
+            x._copy_into(jt.array(logits))
+            label._copy_into(jt.array(targets))
+            jt.core.graph_launch(graph)
+            shifted = logits[active].astype('float64') - logits[active].max(axis=1, keepdims=True)
+            exps = np.exp(shifted)
+            totals = exps.sum(axis=1, keepdims=True)
+            idx = np.arange(active.sum())
+            expected_loss = (np.log(totals[:, 0]) - shifted[idx, targets[active]]).mean()
+            expected = np.zeros(shape, dtype='float64')
+            expected[active] = exps / totals
+            expected[np.flatnonzero(active), targets[active]] -= 1
+            expected /= active.sum()
+            np.testing.assert_allclose(_host(result[0]), expected_loss, rtol=2e-6)
+            np.testing.assert_allclose(_host(result[1]), expected, rtol=3e-6, atol=3e-8)
+    finally:
+        jt.core.graph_release(graph)
+
+
 @pytest.mark.parametrize('dtype', ['float32', 'float16', 'bfloat16'])
 def test_rocm_tiled_log_softmax_exceptional_values(dtype):
     rng = np.random.default_rng(141)

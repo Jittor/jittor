@@ -129,7 +129,7 @@ def _row_stats(x):
                                       cuda_header=_HEADER, cuda_src=_COMBINE))
 
 _BACKWARD = r'''
-__global__ static void loss_row_gradient(const in0_type* x, const in1_type* target,
+__global__ __launch_bounds__(256) static void loss_row_gradient(const in0_type* x, const in1_type* target,
         const float* stats, const float* scale, out0_type* dx, int64_t blocks, int64_t width, int tiles) {
     for (int64_t block = blockIdx.x; block < blocks; block += gridDim.x) {
         const int64_t row = block / tiles;
@@ -141,11 +141,18 @@ __global__ static void loss_row_gradient(const in0_type* x, const in1_type* targ
         for (int i = 0; i < 4; ++i) {
             const int64_t column = start + 256 * i;
             if (column < width) {
-                const float p = expf((float(x[base + column]) - top) - logsum);
-                dx[base + column] = out0_type(p * g - (column == candidate ? g : 0.f));
+                // An inactive row can have nonfinite logits or a nonfinite
+                // upstream scale (for example, an all-ignored mean).
+                if (candidate < 0) {
+                    dx[base + column] = out0_type(0.f);
+                } else {
+                    const float p = expf((float(x[base + column]) - top) - logsum);
+                    dx[base + column] = out0_type(p * g - (column == candidate ? g : 0.f));
+                }
             }
         }
     }
+    return;
 }
 const int64_t width = out0->shape[1];
 const int tiles = (width + 1023) / 1024;
@@ -165,24 +172,34 @@ class _CrossEntropyGradient(jt.Function):
     def grad(self, ddx):
         x, target, scale = self.saved
         # Rebuild the differentiable probabilities only for higher derivatives.
-        x_float, ddx_float = x.float32(), ddx.float32()
+        active = target >= 0
+        row_active = active.reshape((-1, 1)).broadcast(x.shape)
+        x_float = jt.ternary(row_active, x.float32(), jt.zeros_like(x, dtype='float32'))
+        ddx_float = ddx.float32()
         shift = x_float - x_float.max([1], keepdims=True)
         exponent = shift.exp()
         probability = exponent / exponent.sum([1], keepdims=True)
         inner = (probability * ddx_float).sum([1], keepdims=True)
         dx = probability * (ddx_float - inner) * scale.reshape((-1, 1))
-        picked = ddx_float.reindex(scale.shape, ['i0', '@e0(i0)'], extras=[target])
-        return dx.cast(x.dtype), None, inner.reshape(scale.shape) - picked, None
+        safe = jt.ternary(active, target, jt.zeros_like(target))
+        picked = ddx_float.reindex(scale.shape, ['i0', '@e0(i0)'], extras=[safe])
+        dscale = jt.ternary(active, inner.reshape(scale.shape) - picked, jt.zeros_like(scale))
+        return jt.ternary(row_active, dx, jt.zeros_like(dx)).cast(x.dtype), None, dscale, None
 
 
 class _FusedCrossEntropyRows(jt.Function):
     def execute(self, x, target, weight):
         stats = _row_stats(x)
         # The owner bounds-checks all classes before calling this provider.
-        safe = jt.ternary(weight != 0, target, jt.zeros_like(target)).contiguous()
+        active = weight != 0
+        safe = jt.ternary(active, target, jt.zeros_like(target))
         picked = x.reindex(target.shape, ['i0', '@e0(i0)'], extras=[safe]).float32()
-        self.saved = x, safe, weight, stats
-        return (stats[:, 1] - (picked - stats[:, 0])) * weight
+        # Keep the inactive bit for the adjoint; a zero scale alone is not
+        # enough to distinguish ignored rows from active nonfinite rows.
+        masked_target = jt.ternary(active, target, jt.full_like(target, -1)).contiguous()
+        self.saved = x, masked_target, weight, stats
+        loss = (stats[:, 1] - (picked - stats[:, 0])) * weight
+        return jt.ternary(active, loss, jt.zeros_like(loss))
 
     def grad(self, dy):
         x, target, weight, stats = self.saved
