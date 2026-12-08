@@ -149,6 +149,15 @@ class TestDtypeObjects(Base):
                     getattr(torch, name).is_signed
 
     def test_is_signed_is_immutable(self):
+        from jittor.compat.torch.types import dtype as dtype_type
+
+        self.assertIs(type(torch.int64), dtype_type)
+        self.assertEqual(dtype_type.__module__, "jittor.compat.torch.types")
+        descriptor = vars(dtype_type)["is_signed"]
+        self.assertIsInstance(descriptor, property)
+        self.assertEqual(descriptor.fget.__module__, dtype_type.__module__)
+        self.assertIsNone(descriptor.fset)
+        self.assertIsNone(descriptor.fdel)
         for name in dir(torch):
             value = getattr(torch, name)
             if isinstance(value, torch.dtype):
