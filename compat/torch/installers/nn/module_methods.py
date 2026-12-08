@@ -828,12 +828,13 @@ class _ParamList:
     before.
     """
 
-    __slots__ = ("_source", "_items", "_cursor")
+    __slots__ = ("_source", "_items", "_cursor", "_leaf_reg")
 
     def __init__(self, source):
         self._source = source
         self._items = []
         self._cursor = 0
+        self._leaf_reg = get_tensor_state(jt).leaf_params
 
     def _produce(self):
         """The next parameter from the walk, or raise StopIteration."""
@@ -842,7 +843,16 @@ class _ParamList:
         except StopIteration:
             self._source = None
             raise
-        _register_leaf_params((value,))
+        reg = self._leaf_reg
+        vid = id(value)
+        if vid not in reg:
+            try:
+                if isinstance(value, jt.Var) and value.requires_grad:
+                    reg[vid] = value
+            except EXPECTED as exc:
+                swallowed("torch/installers/nn.py _register_leaf_params: register autograd leaves", exc,
+                          "these parameters will not receive .grad from a "
+                          "loss.backward() that runs without an optimizer")
         self._items.append(value)
         return value
 
@@ -947,7 +957,7 @@ def _parameter_map_set(self, value):
 
 def _parameters(self, recurse=True):
     """Torch's ``parameters()``: iterable *and* indexable. See `_ParamList`."""
-    return _ParamList(var for _, var in self._iter_named_vars("parameters", recurse))
+    return _ParamList(self._iter_param_vars(recurse))
 
 
 # Callable metadata only: the internal zeroing loop still walks live parameters.

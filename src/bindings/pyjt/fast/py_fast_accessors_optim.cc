@@ -1102,4 +1102,202 @@ PyObject* region_tensor_specs(PyObject* tensors) {
     return out.release();
 }
 
+bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta1,
+                                double beta2, double weight_decay, double eps) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (!runtime_flag_no_grad() || keep_graph || save_mem || profiler_enable
+            || step_trace_active()
+            || graph_capture_active() || state_capture_active()
+            || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
+            || async_exec_inflight.load(std::memory_order_acquire) != 0
+            || !PyList_CheckExact(active_entries))
+        return false;
+    const Py_ssize_t n = PyList_GET_SIZE(active_entries);
+    if (n <= 0) return false;
+
+    static PyObject* data_owner_key = PyUnicode_InternFromString("_torch_data_owner");
+    auto has_data_owner = [&](PyObject* obj) -> bool {
+        PyObject** d = _PyObject_GetDictPtr(obj);
+        return d && *d && PyDict_GetItem(*d, data_owner_key) != nullptr;
+    };
+
+    struct Entry {
+        VarHolder* ph;
+        VarHolder* mh;
+        VarHolder* vh;
+        void* p;
+        void* m;
+        void* v;
+        const void* g;
+        int64_t numel;
+        int64_t step;
+        int dtype_id;
+    };
+
+    // Snapshot references so GIL-free executor locks never observe mutated lists.
+    PyObjHolder entries_tuple(PyList_AsTuple(active_entries));
+    if (!entries_tuple.obj) {
+        PyErr_Clear();
+        return false;
+    }
+
+    vector<Entry> parsed;
+    parsed.reserve(static_cast<size_t>(n));
+    vector<Var*> written_vars;
+    written_vars.reserve(static_cast<size_t>(n) * 3);
+    std::unordered_set<const void*> written_ptrs;
+    written_ptrs.reserve(static_cast<size_t>(n) * 4);
+    int dev_id = -1;
+
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        PyObject* item = PyTuple_GET_ITEM(entries_tuple.obj, i);
+        if (!PyTuple_CheckExact(item) || PyTuple_GET_SIZE(item) != 5) return false;
+        PyObject* p_obj = PyTuple_GET_ITEM(item, 0);
+        PyObject* m_obj = PyTuple_GET_ITEM(item, 1);
+        PyObject* v_obj = PyTuple_GET_ITEM(item, 2);
+        PyObject* g_obj = PyTuple_GET_ITEM(item, 3);
+        PyObject* s_obj = PyTuple_GET_ITEM(item, 4);
+        if (!PyObject_TypeCheck(p_obj, &PyjtVarHolder.ht_type)
+                || !PyObject_TypeCheck(m_obj, &PyjtVarHolder.ht_type)
+                || !PyObject_TypeCheck(v_obj, &PyjtVarHolder.ht_type)
+                || !PyObject_TypeCheck(g_obj, &PyjtVarHolder.ht_type)
+                || !PyLong_Check(s_obj))
+            return false;
+        int overflow = 0;
+        long long step_val = PyLong_AsLongLongAndOverflow(s_obj, &overflow);
+        if (overflow || (step_val == -1 && PyErr_Occurred()) || step_val < 0) {
+            PyErr_Clear();
+            return false;
+        }
+        auto* ph = GET_RAW_PTR(VarHolder, p_obj);
+        auto* mh = GET_RAW_PTR(VarHolder, m_obj);
+        auto* vh = GET_RAW_PTR(VarHolder, v_obj);
+        auto* gh = GET_RAW_PTR(VarHolder, g_obj);
+        Var* pv = ph->var;
+        Var* mv = mh->var;
+        Var* vv = vh->var;
+        Var* gv = gh->var;
+        if (!pv || !mv || !vv || !gv) return false;
+        if (ph->view || mh->view || vh->view || ph->views || mh->views || vh->views)
+            return false;
+        if (has_data_owner(p_obj) || has_data_owner(m_obj) || has_data_owner(v_obj))
+            return false;
+        const NanoString dt = pv->dtype();
+        int dtype_id = -1;
+        if (dt == ns_float32) dtype_id = 0;
+        else if (dt == ns_float16) dtype_id = 1;
+        else if (dt == ns_bfloat16) dtype_id = 2;
+        else return false;
+        if (mv->dtype() != dt || vv->dtype() != dt || gv->dtype() != dt) return false;
+        if (pv->shape != mv->shape || pv->shape != vv->shape || pv->shape != gv->shape)
+            return false;
+
+        auto check_ready_writable = [&](Var* v) -> bool {
+            if (!v->is_finished() || v->flag(VarFlags::_kept)
+                    || v->flag(VarFlags::_execution_failed)
+                    || !v->is_contiguous() || v->storage_offset_bytes != 0
+                    || v->share_next || v->capture_owners || !v->_outputs.empty())
+                return false;
+            if (v->num == 0) return true;
+            if (!v->mem_ptr || !v->allocator || !v->allocator->is_cuda()) return false;
+            const int d = v->device_id < 0 ? allocation_device(v->allocator).index : v->device_id;
+            if (d < 0 || d >= 64) return false;
+            if (dev_id < 0) dev_id = d;
+            else if (dev_id != d) return false;
+            return true;
+        };
+        if (!check_ready_writable(pv) || !check_ready_writable(mv) || !check_ready_writable(vv))
+            return false;
+        if (!gv->is_finished() || gv->flag(VarFlags::_kept)
+                || gv->flag(VarFlags::_execution_failed) || !gv->is_contiguous())
+            return false;
+        if (gv->num > 0) {
+            if (!gv->mem_ptr || !gv->allocator || !gv->allocator->is_cuda()) return false;
+            const int gd = gv->device_id < 0
+                ? allocation_device(gv->allocator).index : gv->device_id;
+            if (gd < 0 || gd >= 64) return false;
+            if (dev_id < 0) dev_id = gd;
+            else if (dev_id != gd) return false;
+        }
+        if (pv->num > 0) {
+            if (!written_ptrs.insert(pv->mem_ptr).second
+                    || !written_ptrs.insert(mv->mem_ptr).second
+                    || !written_ptrs.insert(vv->mem_ptr).second)
+                return false;
+            written_vars.push_back(pv);
+            written_vars.push_back(mv);
+            written_vars.push_back(vv);
+        }
+        parsed.push_back(Entry{
+            ph, mh, vh, pv->mem_ptr, mv->mem_ptr, vv->mem_ptr, gv->mem_ptr,
+            pv->num, static_cast<int64_t>(step_val), dtype_id
+        });
+    }
+
+    for (const auto& e : parsed) {
+        if (e.numel > 0 && written_ptrs.count(e.g)) return false;
+    }
+    if (dev_id < 0) {
+        // Every active tensor was zero-sized: nothing to launch on GPU.
+        for (const auto& e : parsed) {
+            e.ph->record_inplace_write();
+            e.mh->record_inplace_write();
+            e.vh->record_inplace_write();
+        }
+        return true;
+    }
+
+    // Group indices by (step, dtype_id). Most optimizer steps have 1 bucket.
+    struct Bucket {
+        int64_t step;
+        int dtype_id;
+        vector<void*> p, m, v;
+        vector<const void*> g;
+        vector<int64_t> numels;
+    };
+    vector<Bucket> buckets;
+    for (const auto& e : parsed) {
+        if (e.numel <= 0) continue;
+        Bucket* target = nullptr;
+        for (auto& b : buckets) {
+            if (b.step == e.step && b.dtype_id == e.dtype_id) {
+                target = &b;
+                break;
+            }
+        }
+        if (!target) {
+            buckets.push_back(Bucket{e.step, e.dtype_id, {}, {}, {}, {}, {}});
+            target = &buckets.back();
+        }
+        target->p.push_back(e.p);
+        target->m.push_back(e.m);
+        target->v.push_back(e.v);
+        target->g.push_back(e.g);
+        target->numels.push_back(e.numel);
+    }
+
+    {
+        FastEagerCudaScope scope(dev_id, true);
+        if (!written_vars.empty() && !saved_storage_readers(written_vars).empty())
+            return false;
+        for (const auto& b : buckets) {
+            cuda_fast_fused_adamw(
+                b.p.data(), b.m.data(), b.v.data(), b.g.data(),
+                b.numels.data(), static_cast<int>(b.p.size()),
+                b.dtype_id, static_cast<double>(b.step + 1),
+                lr, beta1, beta2, weight_decay, eps);
+        }
+    }
+    for (const auto& e : parsed) {
+        e.ph->record_inplace_write();
+        e.mh->record_inplace_write();
+        e.vh->record_inplace_write();
+    }
+    return true;
+#else
+    (void)active_entries; (void)lr; (void)beta1; (void)beta2; (void)weight_decay; (void)eps;
+    return false;
+#endif
+}
+
 } // namespace jittor

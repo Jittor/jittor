@@ -384,6 +384,17 @@ PyObject* cuda_eager_gather_pairs_2d(PyObject* x_obj, PyObject* idx0_obj, PyObje
 // @pyjt(_cuda_eager_index_add_inplace)
 PyObject* cuda_eager_index_add_inplace(PyObject* x_obj, int dim, PyObject* idx_obj,
     PyObject* src_obj, double alpha);
+// Direct eager precompiled CUDA gather & in-place scatter/scatter_add fast paths.
+// @pyjt(_cuda_eager_gather)
+PyObject* cuda_eager_gather(PyObject* x_obj, int dim, PyObject* idx_obj);
+// @pyjt(_cuda_eager_scatter_inplace)
+PyObject* cuda_eager_scatter_inplace(PyObject* x_obj, int dim, PyObject* idx_obj,
+    PyObject* src_obj, bool is_add);
+// Direct eager precompiled CUDA multi-tensor in-place AdamW step.
+// Returns true if the entire active batch was executed in-place on CUDA.
+// @pyjt(_try_cuda_eager_fused_adamw)
+bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta1,
+    double beta2, double weight_decay, double eps);
 // @pyjt(_cuda_upload_packed_slices_i64)
 PyObject* cuda_upload_packed_slices_i64(PyObject* arr_obj, PyObject* bounds_obj,
     PyObject* tensor_type, int dev_id);
