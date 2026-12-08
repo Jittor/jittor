@@ -275,8 +275,13 @@ static void vectorize_flat_loop(KernelIR* ir, KernelIR* func, KernelIR* call, co
         }
     }
 #endif
+    string vector_stride = "tnum0";
+#ifdef IS_ROCM
+    if (pm->oc->op->execution_backend() == BackendId::Rocm)
+        vector_stride = "(" + index_t + ")gridDim.x*blockDim.x";
+#endif
     string vec_code = index_t + " jt_vecs = (" + aligned + ") ? (" + loop->attrs[kir::rvalue] + ") / " + V + " : 0;\n"
-        "for (" + index_t + " jt_iv = tid0; jt_iv < jt_vecs; jt_iv += tnum0) {\n" + blocked_copy + loads +
+        "for (" + index_t + " jt_iv = tid0; jt_iv < jt_vecs; jt_iv += " + vector_stride + ") {\n" + blocked_copy + loads +
         "#pragma unroll\nfor (int jt_k = 0; jt_k < " + V + "; jt_k++) {\n" +
         index_t + " " + lv + " = jt_iv * " + V + " + jt_k;\n" + body + "}\n" + stores + "}\n";
     // The scalar loop strides by the threads actually launched: fewer than
@@ -291,7 +296,20 @@ static void vectorize_flat_loop(KernelIR* ir, KernelIR* func, KernelIR* call, co
     auto p1 = call->find_define("p1");
     if (!tn0 || !p1) return;
     tn0->attrs[kir::rvalue] = "std::min(NanoVector::get_nbits(" + r + "-1)-1, 30)";
-    p1->attrs[kir::rvalue] = "(int)std::max(std::min((" + r + "+255)/256, (int64)std::max(thread_num/256, 1)), (int64)1)";
+    // Use the same block width as the launch and launch_bounds. A literal
+    // 256 here skips vectors when a smaller cuda_thread_num is requested.
+    string block = S(cuda_block_width(pm->oc->op));
+    p1->attrs[kir::rvalue] = "(int)std::max(std::min((" + r + "+" + block + "-1)/" + block
+        + ", (int64)std::max(thread_num/" + block + ", 1)), (int64)1)";
+#ifdef IS_ROCM
+    if (pm->oc->op->execution_backend() == BackendId::Rocm) {
+        // A flat grid need not be a power of two. Walk by the actual launch
+        // size instead of the rounded logical thread budget.
+        auto tid = func->find_define("tid0");
+        ASSERT(tid);
+        tid->attrs[kir::rvalue] = "thread_id";
+    }
+#endif
 }
 
 
