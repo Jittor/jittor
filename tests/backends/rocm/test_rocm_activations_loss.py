@@ -47,7 +47,9 @@ def test_inference_matches_wide_reference_and_preserves_input(shape):
 
 def test_rocm_explicit_code_source_cache_gelu():
     # The inference provider passes backend='rocm' explicitly. Repeated
-    # calls must reuse the source token while retaining actual input values.
+    # calls must reuse the compiled handle while retaining input values.
+    from jittor.backends.rocm.kernels.gelu import _inference_kernel
+
     raw = np.linspace(-3, 3, 129, dtype=np.float32)
     with jt.no_grad():
         x = jt.array(raw).cast('bfloat16')
@@ -56,11 +58,11 @@ def test_rocm_explicit_code_source_cache_gelu():
         assert provider is not None
         a = provider(x, approximate='tanh')
         a.sync()
-        before, _ = jt.core._code_source_cache_stats()
+        before = _inference_kernel.cache_info()
         b = provider(x, approximate='tanh')
         b.sync()
-        after, _ = jt.core._code_source_cache_stats()
-        assert after > before
+        after = _inference_kernel.cache_info()
+        assert after.hits > before.hits and after.misses == before.misses
         assert a.location() == b.location() == 'device'
         assert not b.requires_grad
         np.testing.assert_array_equal(a.float32().numpy(), b.float32().numpy())

@@ -1,9 +1,11 @@
 """Single-round, low-precision inference GELU on HIP."""
+from functools import lru_cache
+
 import jittor as jt
 from jittor._core.dtypes import dtype_name
 from jittor._runtime.core_api import _output_requires_grad, _stop_grad_outputs
 
-from .pointwise import activation, dense
+from .pointwise import activation, dense, _GELU_TANH_MATH
 
 
 def supported(x, approximate='none'):
@@ -22,40 +24,35 @@ namespace jittor {
 constexpr unsigned gelu_alignment = 16;
 }
 '''
-_SOURCE = r'''
+_SOURCE = _GELU_TANH_MATH + r'''
 __device__ __forceinline__ static out0_type gelu_value(in0_type value) {
     const float v = float(value);
-    const float z = 0.7978845608028654f * (v + 0.044715f * (v * v * v));
-    // Evaluate tanh with a native exp and reciprocal. Round tanh before
-    // adding 1, just like the scalar expression (not a sigmoid rewrite).
-    // The nonpositive exponent cannot overflow, even for infinite inputs.
-    const float e = __expf(-2.0f * fabsf(z));
-    const float cdf = copysignf(fmaf(-2.0f * e, __frcp_rn(1.0f + e), 1.0f), z);
-    return out0_type((0.5f * v) * (1.0f + cdf));
+    return out0_type((0.5f * v) * (1.0f + gelu_tanh(v)));
 }
 
-__global__ static void hip_gelu(const in0_type* x, out0_type* y, long long n) {
+__global__ static void __launch_bounds__(256) hip_gelu(const in0_type* x, out0_type* y, long long n) {
     const long long stride = (long long)gridDim.x * blockDim.x;
     for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride)
         y[i] = gelu_value(x[i]);
+    return;
 }
 
-__global__ static void hip_gelu_vector(const in0_type* x, out0_type* y, unsigned n) {
+__global__ static void __launch_bounds__(128) hip_gelu_vector(const in0_type* x, out0_type* y, unsigned n) {
     constexpr unsigned gelu_pack = gelu_alignment / sizeof(in0_type);
     const unsigned stride = gridDim.x * blockDim.x;
     const unsigned start = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned packs = n / gelu_pack;
     for (unsigned i = start; i < packs; i += stride) {
-        const uint4 input = reinterpret_cast<const uint4*>(x)[i];
-        uint4 output;
-        const auto* values = reinterpret_cast<const in0_type*>(&input);
-        auto* result = reinterpret_cast<out0_type*>(&output);
+        alignas(16) in0_type values[gelu_pack];
+        alignas(16) out0_type result[gelu_pack];
+        __builtin_memcpy(values, __builtin_assume_aligned(x + i * gelu_pack, 16), 16);
         #pragma unroll
         for (unsigned lane = 0; lane < gelu_pack; ++lane) result[lane] = gelu_value(values[lane]);
-        reinterpret_cast<uint4*>(y)[i] = output;
+        __builtin_memcpy(__builtin_assume_aligned(y + i * gelu_pack, 16), result, 16);
     }
     const unsigned tail = packs * gelu_pack;
     if (start < n - tail) y[tail + start] = gelu_value(x[tail + start]);
+    return;
 }
 
 const long long n = in0->num;
@@ -75,11 +72,15 @@ CHECK(hipGetLastError()==hipSuccess);
 '''
 
 
+@lru_cache(maxsize=1)
+def _inference_kernel():
+    return jt.compile_code(cuda_header=_HEADER, cuda_src=_SOURCE, backend='rocm')
+
+
 def gelu(x, approximate='none'):
-    if not supported(x,approximate):
+    if not supported(x, approximate):
         return None
-    return _stop_grad_outputs(jt.code(x.shape,x.dtype,[x],cuda_header=_HEADER,
-        cuda_src=_SOURCE,backend='rocm'))
+    return _stop_grad_outputs(_inference_kernel()(x.shape, x.dtype, [x]))
 
 
 def supports_training(x, approximate='none'):

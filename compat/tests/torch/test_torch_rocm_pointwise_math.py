@@ -57,9 +57,11 @@ def test_rocm_gelu_cached_source_hooks_and_replay():
         finally:
             hook.remove()
         result.sync()
-        before, _ = jt.core._code_source_cache_stats()
+        from jittor.backends.rocm.kernels.gelu import _inference_kernel
+        before = _inference_kernel.cache_info()
         module(x).sync()
-        assert jt.core._code_source_cache_stats()[0] > before
+        after = _inference_kernel.cache_info()
+        assert after.hits > before.hits and after.misses == before.misses
         step = torch.compile(lambda t: torch.nn.functional.gelu(t, approximate='tanh'),
                              mode='reduce-overhead')
         saved = []
