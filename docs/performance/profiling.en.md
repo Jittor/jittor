@@ -111,38 +111,45 @@ it should not shows up directly in that column.
 
 `python=True` starts a separate sampling thread that attributes host time to Python
 lines using the same rules as `Op::launch_origin` (skipping frames from `jittor.*`
-and `torch.*` modules). Sampling needs the GIL and temporarily sets the interpreter
+and `torch.*` modules), and also records the innermost framework API (`prof.api_stats()`
+/ `prof.api_table()`). Sampling needs the GIL and temporarily sets the interpreter
 switch interval to the sampling interval; it is statistical: lines with a handful of
 samples are noise, so run several steps and look again.
 
 ### Device breakdown
 
-With CUPTI, every kernel, memcpy and memset arrives with device timestamps. When the
-executor launches an operator it pushes the operator's index as the CUPTI external
-correlation id, so every kernel (including those inside cuBLAS/cuDNN and inside
-device graphs) is attributed to the operator that launched it; the report's
-"attributed to operators" is the attributed fraction, and unattributable work is
-recorded as "(device work outside any operator)", for example input/output copies
-that graph replay performs in Python. Device busy time is the union of intervals.
+With CUPTI, every kernel, memcpy and memset arrives with device timestamps. Both the
+executor and direct C++ CUDA fast paths (`copy_into`, `fill_zero`, `fill_bool`, eager
+NVRTC/cuBLAS launches) push the operator's index as the CUPTI external correlation id,
+so every kernel and copy (including those inside cuBLAS/cuDNN and device graphs) is
+attributed to the operator that launched it; the report's "attributed to operators" is
+the attributed fraction, and unattributable work is recorded as "(device work outside
+any operator)". Device busy time is the union of intervals. Kernel names are demangled,
+generic `jittor_nvrtc_kernel` launches are qualified by their issuing operator, and
+memcpy/memset rows include byte totals and bandwidth (GB/s).
 
 Bound verdict: device busy ≥ 80 % of wall clock is device-bound; < 50 % is
 host-bound, with the split of host time between Python/executor/waiting; in between
 is mixed. Without CUPTI it falls back to estimating from the "waiting for device"
-fraction, marked *(estimated)*.
+fraction, marked *(estimated)*. The report also prints a `Diagnostics` section when
+actionable anomalies are detected (CPU fallbacks, low batch density / implicit per-op
+syncs, high unattributed device share, blocking waits inside operators, or high
+allocator fragmentation).
 
 CUPTI is an optional dependency (extra `profile`); `jt.profile` works without it,
-just without device time. Lookup order: `$JITTOR_CUPTI_LIB`, the
-`nvidia-cuda-cupti-cu12` wheel (`site-packages/nvidia/cuda_cupti`), the CUDA
-toolkit's `extras/CUPTI` used for compilation, then the loader path. When it cannot
-be found, the report says "device timing unavailable" with the reason, and does not
-invent numbers; `device=True` raises instead.
+just without device time. Lookup order: `$JITTOR_CUPTI_LIB`, the active CUDA wheel
+stack (`nvidia/cu13/lib` for CUDA 13 or `nvidia/cuda_cupti/lib` for CUDA 12), the CUDA
+toolkit's `extras/CUPTI` used for compilation, then the loader path; on load,
+`cuptiGetVersion` is validated against the verified ABI ranges. When it cannot be found
+or its ABI is incompatible, the report says "device timing unavailable" with the
+reason, and does not invent numbers; `device=True` raises instead.
 
 ```bash
-pip install "jittor[profile]"   # nvidia-cuda-cupti-cu12==12.2.142，对应 jittor[cuda12] 的 CUDA 12.2
+pip install "jittor[profile]"   # nvidia-cuda-cupti-cu12 for CUDA 12, or nvidia-cuda-cupti / nvidia-cu13 for CUDA 13
 ```
 
-With a different CUDA runtime, install the same version of `nvidia-cuda-cupti-cu12`
-or point `JITTOR_CUPTI_LIB` at the corresponding `libcupti.so`.
+With a different CUDA runtime, install the matching major-version CUPTI wheel or point
+`JITTOR_CUPTI_LIB` at a compatible `libcupti.so`.
 
 ### Memory
 
@@ -176,18 +183,27 @@ Beyond `prof.summary()`, the structured data is in:
 | Attribute/method | Content |
 | --- | --- |
 | `prof.host` | the parts in the table above (ns), batch count, operator count |
-| `prof.device` | `busy`, `kernel`, `copy`, `kernels`, `attributed`, `utilization`; `None` without CUPTI |
+| `prof.device` | `busy`, `kernel`, `copy`, `copy_bytes`, `copy_bandwidth_gb_s`, `kernels`, `copies`, `attributed`, `utilization`, `cupti_version`; `None` without CUPTI |
 | `prof.bound` | `(verdict, basis)` |
+| `prof.diagnostics` | list of actionable anomaly warnings (CPU fallbacks, low batch density, high unattributed device share, blocking op waits, high fragmentation) |
+| `prof.fallbacks` | number of CPU backend fallbacks inside the profiled region |
 | `prof.op_stats(group_by_shapes=False)` / `prof.table(sort_by=...)` | per operator: call count, host time, wait, device time, kernel count, input shape, call site |
-| `prof.kernel_stats()` / `prof.kernel_table()` | per kernel: count, device time, which operators launched it |
+| `prof.kernel_stats()` / `prof.kernel_details()` / `prof.kernel_table()` | per kernel/copy: demangled and op-qualified NVRTC names, count, device time, bytes and bandwidth (GB/s), issuing operators |
+| `prof.range_stats()` / `prof.range_table()` | per `record_function` range: host duration, lazy and direct ops built inside it, launch time, and device time |
+| `prof.step_stats()` / `prof.step_table()` | per-step wall, compile, wait, device busy time, ops, and batches delimited by `prof.step()` |
 | `prof.site_stats()` / `prof.site_table()` | per Python line: operators built, launch time, device time, sampled host time |
+| `prof.api_stats()` / `prof.api_table()` | with `python=True`, sampled host time grouped by innermost framework API (`jittor.*`/`torch.*`) |
+| `prof.to_dict()` / `prof.save_json(path)` / `prof.diff(baseline)` | structured JSON export and A/B diff report against another `ProfileResult` or loaded JSON dict |
 | `prof.memory` | `MemoryReport`: `peak_allocated`, `peak_with_workspace`, `pool_peak_reserved`, `live_by("op"/"site"/"tensor"/"origin")`, `fragmentation`, `timeline` |
 | `prof.replay` | device graph launches inside the region; count deltas and refusal reasons for registered replay objects |
 | `prof.op_records` / `kernel_records` / `copy_records` | raw records |
 | `prof.stacks` | with `stacks=True`, stack id → frames (indexed by `op_records[i]["stack"]`); otherwise `None` |
 
-`prof.step()` marks a step boundary. `jt.profiling.record_function(name)` marks a
-host interval in the trace.
+`prof.step()` marks a step boundary (aggregated in `step_stats()` / `summary()` and
+shown in Chrome trace). `jt.profiling.record_function(name)` marks a host range on a
+dedicated `ranges` track in the trace and aggregates lazily built and direct ops in
+`range_stats()`. Chrome trace exports include demangled kernel names, `grid`/`block`/
+`registers`/`shared_memory`, copy bandwidth, and per-device PIDs.
 
 ## Memory over a whole run: snapshots and allocator statistics
 
@@ -273,14 +289,15 @@ CUPTI recording, allocation events and Python sampling add work. Host-bound mode
 - The call-site rule skips all `jittor.*`/`torch.*` frames: for models inside
   native `jittor.models`, the call site lands on the user's line that calls the
   model; Transformers/Diffusers models in Torch mode land on library source lines.
-- Under lazy execution, operators launch at synchronization; `record_function` only
-  brackets the host interval and immediate launches inside it (device graphs, for
-  example), and lazily built operators are attributed by call site.
+- Under lazy execution, operators launch at synchronization; `record_function` records
+  the active range at operator-build time, so `prof.range_stats()` / `prof.range_table()`
+  attribute both lazily built operators (even when executed after the range closes) and
+  direct CUDA launches inside the range.
 - `profile` does not nest. The host breakdown is computed from one timeline; the
   case of multiple Python threads driving the executor at once is not verified.
 - Records are truncated beyond 2^20 per category, and the report says so.
-- Only CUDA has been verified (RTX 4090, CUPTI 12.2); on ROCm/NPU the host breakdown
-  and memory sections take the same executor path, but device timing is not
+- Only CUDA has been verified (RTX 4090, CUPTI 12 and CUPTI 13); on ROCm/NPU the host
+  breakdown and memory sections take the same executor path, but device timing is not
   implemented.
 
 ## Legacy tools

@@ -51,15 +51,8 @@ VarPtr try_eager_cuda_code(const NanoVector& shape, NanoString dtype, Var* const
     std::strncpy(launch.name, name, sizeof(launch.name) - 1);
     LaunchOperationScope launch_scope(launch);
     record_active_launch(backend_stream(placement.device, BackendStreamKind::Compute));
-    const auto traced = step_trace_mode.load(std::memory_order_relaxed) & st_ops;
-    const int64 trace = traced ? step_trace_range_begin(name) : -1;
-    try {
-        kernel.launch(inputs, output, kernel);
-    } catch (...) {
-        if (traced) step_trace_range_end(trace);
-        throw;
-    }
-    if (traced) step_trace_range_end(trace);
+    StepTraceDirectOpScope trace(name, placement.device.index, output->size);
+    kernel.launch(inputs, output, kernel);
     backend_compute_stream_release(1ull << placement.device.index);
     output->finish_pending_liveness();
     return output;

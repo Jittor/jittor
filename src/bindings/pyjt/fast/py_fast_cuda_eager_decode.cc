@@ -695,6 +695,7 @@ static PyObject* cuda_fast_empty_args(PyObject* const* args, Py_ssize_t n,
     FastEagerCudaScope entry(dev_id, false);
     VarPtr out = alloc_cuda_var(shape, dtype, dev_id);
     if (zero_fill && out->mem_ptr && out->size > 0) {
+        StepTraceDirectOpScope trace("cuda_fast_zeros", dev_id, out->size);
         cuda_fill_bytes(out->mem_ptr, Device{BackendId::Cuda, dev_id}, 0, out->size);
     }
     PyObjHolder result(make_py_var_typed(
@@ -1052,6 +1053,7 @@ bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj) {
 
     Device dev{BackendId::Cuda, dev_id};
     EagerCudaStreamScope stream_scope(dev_id);
+    StepTraceDirectOpScope trace("cuda_fast_copy", dev_id, dst->size);
     backend_copy_async(dst->mem_ptr, dev, src_ptr, dev, dst->size,
                        backend_stream(dev, BackendStreamKind::Compute));
     return true;
@@ -1439,6 +1441,7 @@ PyObject* cuda_eager_index_add_inplace(PyObject* x_obj, int dim, PyObject* idx_o
         TryExecutorEntryScope entry;
         if (!entry.owns) Py_RETURN_NONE;
         backend_compute_stream_acquire();
+        StepTraceDirectOpScope trace("cuda_fast_index_add", dev_id, x->size);
         float* dst_ptr = nullptr;
         if (x_pending_zero) {
             fresh_x = alloc_cuda_var(x->shape, ns_float32, dev_id, false);
@@ -1555,8 +1558,11 @@ PyObject* cuda_upload_packed_slices_i64(PyObject* arr_obj, PyObject* bounds_obj,
         packed = alloc_cuda_var(pshape, ns_int64, dev_id, false);
         bool copy_ok = true;
         if (nnz > 0) {
+            const size_t nbytes = static_cast<size_t>(2 * nnz) * sizeof(int64);
+            StepTraceDirectOpScope trace(
+                "cuda_upload_packed_slices", dev_id, static_cast<int64>(nbytes));
             copy_ok = fast_mean_nvrtc_memcpy_htod_async(
-                packed->mem_ptr, view.buf, static_cast<size_t>(2 * nnz) * sizeof(int64), dev_id);
+                packed->mem_ptr, view.buf, nbytes, dev_id);
         }
         backend_compute_stream_release(1ull << dev_id);
         if (!copy_ok) {

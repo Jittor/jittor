@@ -34,6 +34,7 @@
 #include "type/fp16_compute.h"
 #include "mem/swap.h"
 #include "runtime/executor_entry.h"
+#include "runtime/profiler/step_trace.h"
 #include "runtime/holder_state.h"
 #include "runtime/jit_policy.h"
 #include "runtime/submission_pipeline.h"
@@ -821,6 +822,7 @@ bool VarHolder::try_fill_bool_cuda(bool value) {
     copy_into(this, false);
     const Device device = allocation_device(var->allocator);
     USER_CHECK(device.backend == BackendId::Cuda) << "bool fill destination left CUDA";
+    StepTraceDirectOpScope trace("fill_bool", device.index, var->size);
     cuda_fill_bytes(var->mem_ptr, device, int(value), var->size);
     return true;
 #else
@@ -855,6 +857,7 @@ bool VarHolder::try_fill_zero_cuda() {
     copy_into(this, false);
     const Device device = allocation_device(var->allocator);
     USER_CHECK(device.backend == BackendId::Cuda) << "zero fill destination left CUDA";
+    StepTraceDirectOpScope trace("fill_zero", device.index, var->size);
     cuda_fill_bytes(var->mem_ptr, device, 0, var->size);
     return true;
 #else
@@ -940,6 +943,10 @@ void VarHolder::copy_into_impl(VarHolder* src, bool sync_src,
             }
         }
     } copy_stream_guard(copy_devices);
+    const int trace_dev = destination_device.backend != BackendId::Cpu
+        ? destination_device.index
+        : (source_device.backend != BackendId::Cpu ? source_device.index : -1);
+    StepTraceDirectOpScope copy_trace("copy_into", trace_dev, var->size);
     if (var->is_contiguous()) {
         backend_copy(var->mem_ptr, destination_device,
                      src->var->mem_ptr, source_device, var->size, true);
