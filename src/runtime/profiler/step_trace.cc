@@ -104,6 +104,7 @@ inline void free_cupti_buffer(uint8_t* ptr) {
 struct CuptiState {
     std::atomic<CuptiGetNextRecord> get_next{nullptr};
     std::atomic<CuptiGetDropped> get_dropped{nullptr};
+    std::atomic<int64> api_version{0};
 
     std::mutex buf_mutex;
     vector<uint8_t*> spare_buffers;
@@ -189,6 +190,9 @@ void cupti_buffer_completed(void* ctx, uint32_t stream_id, uint8_t* buffer,
             const uint8_t* r = static_cast<const uint8_t*>(record);
             uint32_t kind = read_unaligned<uint32_t>(r, 0);
             if (kind == kCuptiKindConcurrentKernel) {
+                // Verified identical field offsets across CUPTI 12.x (API 16..30,
+                // CUpti_ActivityKernel7..9) and CUPTI 13.0..13.2 (API 130000..139999,
+                // CUpti_ActivityKernel10..11).
                 const char* cname = read_unaligned<const char*>(r, 104);
                 string sname = cname ? string(cname) : string("?");
                 int64 nid;
@@ -638,6 +642,16 @@ vector<int64> step_trace_cupti_init(int64 get_next_record_fn, int64 get_dropped_
     };
 }
 
+bool step_trace_cupti_set_version(int64 version) {
+    // Verified ABI ranges:
+    // - Legacy sequential numbering (CUDA 11.x - 12.x): 14..30
+    // - Encoded MAJOR*10000 + MINOR*100 + PATCH (CUDA 13.x): 130000..139999
+    const bool ok = (version >= 14 && version <= 30)
+        || (version >= 130000 && version < 140000);
+    if (ok) cupti_state().api_version.store(version, std::memory_order_release);
+    return ok;
+}
+
 void step_trace_cupti_reset() {
     cupti_state().reset();
 }
@@ -769,6 +783,40 @@ StepTraceOpScope::StepTraceOpScope() {
 }
 
 StepTraceOpScope::~StepTraceOpScope() {
+    if (seq >= 0) end_record(seq);
+}
+
+StepTraceDirectOpScope::StepTraceDirectOpScope(const char* name, int device, int64 out_bytes) {
+    if (!PREDICT_BRANCH_NOT_TAKEN(step_trace_mode.load(std::memory_order_relaxed) & st_ops))
+        return;
+    uint64 origin = capture_launch_origin();
+    int64 sid, site;
+    {
+        auto& s = state();
+        std::lock_guard<std::mutex> guard(s.mutex);
+        sid = s.intern(name ? name : "direct_op");
+        site = s.site(origin);
+    }
+    int64 enclosing_range = -1;
+    uint64 cur_gen = trace_generation.load(std::memory_order_acquire);
+    for (auto it = pending_ops.rbegin(); it != pending_ops.rend(); ++it) {
+        if (it->kind == ok_range && it->gen == cur_gen) {
+            enclosing_range = it->seq;
+            break;
+        }
+    }
+    seq = begin_record(ok_op, sid);
+    if (PendingOp* p = find_pending(seq)) {
+        p->device = device;
+        p->out_bytes = out_bytes;
+        p->site = site;
+        p->range = enclosing_range;
+        if (PREDICT_BRANCH_NOT_TAKEN(capture_op_stacks.load(std::memory_order_relaxed)))
+            p->stack = capture_memory_stack();
+    }
+}
+
+StepTraceDirectOpScope::~StepTraceDirectOpScope() {
     if (seq >= 0) end_record(seq);
 }
 

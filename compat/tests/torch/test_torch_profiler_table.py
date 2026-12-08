@@ -208,7 +208,7 @@ class TestTorchProfilerTable(unittest.TestCase):
             self.assertRegex(entry, r"^.+\(\d+\): .+$")
             # jittor's own frames (its Torch layer here) are left out; this
             # test sits inside the jittor tree, so its frames are skipped.
-            if entry.startswith(__file__ + "("):
+            if os.path.realpath(entry.rsplit("(", 1)[0]) == os.path.realpath(__file__):
                 continue
             self.assertNotIn(os.path.join("compat", "torch", ""), entry)
             self.assertNotIn(os.path.join("python", "jittor", ""), entry)

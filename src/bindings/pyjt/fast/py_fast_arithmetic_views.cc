@@ -744,7 +744,6 @@ PyObject* eager_mean_call(PyObject* self, PyObject* const* args, Py_ssize_t n, P
             && !save_mem && !profiler_enable
             && !graph_capture_active() && !state_capture_active()
             && async_exec_inflight.load(std::memory_order_acquire) == 0
-            && step_trace_mode.load(std::memory_order_relaxed) == 0
             && runtime_flag_cuda_kernel_math() == "strict") {
         try {
             GraphEntryScope entry{true};
@@ -769,6 +768,7 @@ PyObject* eager_mean_call(PyObject* self, PyObject* const* args, Py_ssize_t n, P
                         && (!holder->view || v->storage_offset_bytes == 0)) {
                     FastEagerCudaScope scope(cur_dev, true);
                     VarPtr out_mean = alloc_cuda_var({}, ns_float32, cur_dev, true);
+                    StepTraceDirectOpScope trace("eager_mean", cur_dev, out_mean->size);
                     if (fast_mean_nvrtc_launch_mean(
                             static_cast<const float*>(v->mem_ptr),
                             static_cast<float*>(out_mean->mem_ptr),
@@ -784,6 +784,8 @@ PyObject* eager_mean_call(PyObject* self, PyObject* const* args, Py_ssize_t n, P
                         FastEagerCudaScope scope(cur_dev, true);
                         VarPtr out_y = alloc_cuda_var(v->shape, ns_float32, cur_dev, false);
                         VarPtr out_mean = alloc_cuda_var({}, ns_float32, cur_dev, true);
+                        StepTraceDirectOpScope trace(
+                            "eager_affine_mean", cur_dev, out_y->size + out_mean->size);
                         if (fast_mean_nvrtc_launch_affine_mean(
                                 static_cast<const float*>(src->mem_ptr),
                                 static_cast<float*>(out_y->mem_ptr),
