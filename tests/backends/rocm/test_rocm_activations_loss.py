@@ -113,11 +113,11 @@ def test_noncontiguous_input_is_read_without_mutating_its_base():
         np.testing.assert_array_equal(base.numpy(), raw)
 
 
-def test_training_declines_and_preserves_nonuniform_gradient():
+def test_training_preserves_nonuniform_gradient():
     raw = np.random.RandomState(105).normal(size=(3, 65)).astype('float32')
     seed = np.random.RandomState(106).normal(size=raw.shape).astype('float32')
     x = jt.array(raw)
-    assert select_kernel('nn.softmax', x, dim=-1) is None
+    assert select_kernel('nn.softmax', x, dim=-1) is not None
     y = jt.nn.softmax(x, -1)
     dx = jt.grad((y * jt.array(seed)).sum(), x)
     expected = reference(raw)
@@ -137,10 +137,91 @@ def test_other_axes_and_log_softmax_retain_portable_values():
             y.sync()
             assert y.location() == 'device'
             np.testing.assert_allclose(y.numpy(), reference(raw, dim, log), rtol=2e-5, atol=2e-6)
-        assert select_kernel('nn.softmax', x, dim=-1, zero_all_neg_inf=True) is None
+        assert select_kernel('nn.softmax', x, dim=-1, zero_all_neg_inf=True) is not None
         assert select_kernel('nn.softmax', x.half(), dim=-1) is not None
         with jt.flag_scope(amp_reg=18):
             assert select_kernel('nn.softmax', x, dim=-1) is None
+
+
+@pytest.mark.parametrize('dtype', ['float32', 'float16', 'bfloat16'])
+@pytest.mark.parametrize('rows,width', [(9, 1), (9, 197), (9, 257), (257, 1024),
+                                       (257, 8192), (9, 8193), (9, 4609)])
+def test_zero_all_neg_inf_and_gradient(dtype, rows, width):
+    rng = np.random.default_rng(123)
+    raw = rng.normal(size=(rows, width)).astype('float32')
+    raw[0] = -np.inf
+    raw[1, 0] = np.nan
+    raw[2] = -np.inf
+    raw[2, -1] = np.nan
+    raw[3, -1] = np.inf
+    if width > 1:
+        raw[4, 1::2] = -np.inf
+    x = jt.array(raw).cast(dtype).start_grad()
+    seed = jt.array(rng.normal(size=raw.shape).astype('float32')).cast(dtype).stop_grad()
+    provider = select_kernel('nn.softmax', x, zero_all_neg_inf=True, dim=-1)
+    assert provider is not None
+    y = provider(x, zero_all_neg_inf=True, dim=-1)
+    dx = jt.grad((y * seed).sum(), x)
+    expected = reference(x.float32().numpy())
+    expected[0] = 0
+    tol = 2e-5 if dtype == 'float32' else 0.009
+    assert y.sync().location() == dx.sync().location() == 'device'
+    np.testing.assert_allclose(y.float32().numpy(), expected, rtol=tol, atol=1e-6)
+    # The backward uses the stored (rounded) probability, as in Torch.
+    p, g = y.float32().numpy(), seed.float32().numpy()
+    expected_dx = p * (g - (p * g).sum(-1, keepdims=True))
+    np.testing.assert_allclose(dx.float32().numpy(), expected_dx, rtol=tol, atol=2e-6)
+    np.testing.assert_array_equal(dx.float32().numpy()[0], 0)
+
+
+def test_softmax_second_derivative():
+    rng = np.random.default_rng(812)
+    raw, g, h = [rng.normal(size=(3, 197)).astype('float32') for _ in range(3)]
+    x = jt.array(raw)
+    dy = jt.array(g)
+    y = jt.nn.softmax(x, -1)
+    dx = jt.grad((y * dy).sum(), x, retain_graph=True)
+    hx, hg = jt.grad((dx * jt.array(h).stop_grad()).sum(), [x, dy])
+    p = reference(raw)
+    s, t = [(p * z).sum(-1, keepdims=True) for z in (g, h)]
+    v = h * (g - s) - g * t
+    for actual, expected in [(hx, p * (v - (p * v).sum(-1, keepdims=True))),
+                             (hg, p * (h - t))]:
+        assert actual.sync().location() == 'device'
+        np.testing.assert_allclose(actual.numpy(), expected, atol=3e-6, rtol=3e-5)
+
+
+@pytest.mark.parametrize('training', [False, True])
+def test_zero_all_neg_inf_graph_replay(training):
+    rng = np.random.default_rng(124)
+    shape = (257, 1024)
+    seed = rng.normal(size=shape).astype('float32')
+    g = jt.array(seed).stop_grad().sync()
+    with jt.flag_scope(no_grad=int(not training)):
+        def run(x):
+            provider = select_kernel('nn.softmax', x, zero_all_neg_inf=True, dim=-1)
+            assert provider is not None
+            y = provider(x, zero_all_neg_inf=True, dim=-1)
+            return (y, jt.grad((y * g).sum(), x)) if training else (y,)
+
+        cap = jt.capture_step(run, record=True)
+        try:
+            for i in range(6):
+                raw = rng.normal(size=shape).astype('float32')
+                raw[i] = -np.inf
+                actual = cap(jt.array(raw))
+                wanted = reference(raw)
+                wanted[i] = 0
+                expected = [wanted]
+                if training:
+                    expected.append(wanted * (seed - (seed * wanted).sum(-1, keepdims=True)))
+                for y, ref in zip(actual, expected):
+                    assert y.sync().location() == 'device'
+                    np.testing.assert_allclose(y.numpy(), ref, rtol=2e-5, atol=1e-6)
+            assert cap.refused is None
+            assert cap.stats['graph'] > 0, cap.graph_refused
+        finally:
+            cap.invalidate()
 
 
 def test_empty_leading_dimension():
