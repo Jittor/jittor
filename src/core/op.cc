@@ -581,6 +581,10 @@ void Op::init() {
     bool has_first_order_only_input = false;
     bool all_inputs_stopped = _inputs.size() != 0;
     if (first_init) {
+        if (PREDICT_BRANCH_NOT_TAKEN(
+                step_backward_probe_active_count.load(std::memory_order_relaxed) != 0)
+                && !runtime_flag_no_grad())
+            note_step_backward_probe_grad_enabled_work();
         set_flag(OpFlags::_requires_grad_snapshot);
         for (Var* v : inputs()) {
             v->refresh_alias_requires_grad();

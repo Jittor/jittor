@@ -82,7 +82,12 @@ bool& runtime_flag_no_grad() {
     }
     return tls_no_grad;
 }
-DEFINE_RUNTIME_FLAG(bool, no_grad, 0,
+void setter_no_grad(const bool& /*old_value*/, const bool& new_value) {
+    if (PREDICT_BRANCH_NOT_TAKEN(
+            step_backward_probe_active_count.load(std::memory_order_relaxed) != 0))
+        note_step_backward_probe_no_grad_changed(new_value);
+}
+DEFINE_RUNTIME_FLAG_WITH_SETTER(bool, no_grad, 0,
     "No grad for all jittor Var creation");
 DEFINE_FLAG(bool, no_fuse, 0, 
     "No fusion optimization for all jittor Var creation");
@@ -224,6 +229,10 @@ Var::Var(NanoVector shape, NanoString dtype)
     ASSERT(ns.is_dtype());
     number_of_lived_vars.fetch_add(1, std::memory_order_relaxed);
     numel();
+    if (PREDICT_BRANCH_NOT_TAKEN(
+            step_backward_probe_active_count.load(std::memory_order_relaxed) != 0)
+            && !runtime_flag_no_grad())
+        note_step_backward_probe_grad_enabled_work();
     notify_node_created(this);
 }
 
@@ -242,6 +251,10 @@ Var::Var(NanoVector shape, NanoString dtype, Device dev, bool is_scalar)
     ASSERT(ns.is_dtype());
     number_of_lived_vars.fetch_add(1, std::memory_order_relaxed);
     numel();
+    if (PREDICT_BRANCH_NOT_TAKEN(
+            step_backward_probe_active_count.load(std::memory_order_relaxed) != 0)
+            && !runtime_flag_no_grad())
+        note_step_backward_probe_grad_enabled_work();
     notify_node_created(this);
 }
     
