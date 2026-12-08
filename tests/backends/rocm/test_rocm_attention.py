@@ -1660,6 +1660,31 @@ def test_hcu_noncausal_values_tail_and_layout(length,dim):
         assert not triton_causal.supported(tensors[0],tensors[1][:,:,:length-1],tensors[2][:,:,:length-1],**options)
 
 
+@pytest.mark.parametrize('dtype', ['float16', 'bfloat16'])
+@pytest.mark.parametrize('dim', [32, 64, 72, 80, 96, 112, 128])
+@pytest.mark.parametrize('length,causal', [(512, False), (513, False), (512, True), (513, True)])
+def test_hcu_attention_token_rows(dtype, dim, length, causal):
+    require_hcu()
+    rng = np.random.default_rng(276)
+    with jt.no_grad(), jt.flag_scope(auto_graph_replay=0, transpose_storage_view=1):
+        inputs = [jt.array(rng.normal(0, .5, (1, length, 2, dim)).astype('float32'))
+                  .cast(dtype).permute(0, 2, 1, 3) for _ in range(3)]
+        opts = dict(is_causal=causal, allow_reduced_precision=True)
+        out = triton_causal.inference(*inputs, **opts)
+        assert out is not None
+        out.sync()
+        assert out.location() == 'device' and out.dtype == inputs[0].dtype
+        if not causal:
+            assert out.permute(0, 2, 1, 3)._storage_is_contiguous()
+        q, k, v = [t.float32().numpy().astype(np.float64) for t in inputs]
+        score = q @ k.swapaxes(-1, -2) / np.sqrt(dim)
+        if causal:
+            score = np.where(np.arange(length)[:, None] >= np.arange(length)[None, :], score, -np.inf)
+        prob = np.exp(score - score.max(-1, keepdims=True))
+        prob /= prob.sum(-1, keepdims=True)
+        np.testing.assert_allclose(out.float32().numpy(), prob @ v, rtol=.02, atol=.003)
+
+
 @pytest.mark.parametrize('lq,lk,dim,group,token_major', [
     (768, 123, 72, 1, True),
     (617, 205, 64, 2, False),
