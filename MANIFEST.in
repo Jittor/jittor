@@ -445,6 +445,8 @@ include backends/cuda/runtime/strided_copy.cu
 include backends/cuda/runtime/tier0_cuda.cu
 include backends/cuda/src/fp16_emu.cc
 include backends/cuda/src/helper_cuda.cc
+include backends/rocm/kernels/core/axis_gather.h
+include backends/rocm/kernels/core/getitem_op.cc
 include backends/rocm/kernels/core/where_op.cc
 include backends/rocm/libraries/hipblas/conv3d_direct.cu
 include backends/rocm/libraries/hipblas/conv3d_direct.h

@@ -18,7 +18,14 @@ def test_public_gather_preserves_values_and_frontend(device, dtype):
     with forbid_backend_fallbacks():
         x = torch.tensor(data, dtype=dtype, device=device)
         ids = torch.tensor(raw, device=device)
-        direct = jt.core._jt_gather(x, -1, ids, torch.Tensor)
+        if device == 'cuda' and jt.compiler.has_rocm:
+            # The native shortcut yields to registered providers, even when
+            # their shape predicate declines this small gather.
+            assert jt.core._jt_gather(x, -1, ids, torch.Tensor) is NotImplemented
+            with override_kernel('tensor.gather', 'rocm', None):
+                direct = jt.core._jt_gather(x, -1, ids, torch.Tensor)
+        else:
+            direct = jt.core._jt_gather(x, -1, ids, torch.Tensor)
         assert direct is not NotImplemented and type(direct) is torch.Tensor
         expected = np.take_along_axis(data, raw, axis=1)
         for result in (direct, torch.gather(x, -1, ids), torch.gather(x, dim=1, index=ids), x.gather(1, ids)):

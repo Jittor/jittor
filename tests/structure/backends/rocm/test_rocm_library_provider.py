@@ -383,7 +383,7 @@ def test_inference_kernels_register_without_importing_tensor_implementations(mon
         'nn.rms_norm.training', 'nn.rms_norm.single_round.training', 'nn.add_rms_norm.training',
         'nn.add_rms_norm.inference', 'nn.add_rms_norm.single_round.inference',
         'nn.rms_norm.weightless.inference', 'nn.multihead_rms_norm.inference',
-        'nn.softmax',
+        'tensor.gather', 'nn.softmax',
         'nn.softmax', 'nn.cross_entropy.rows', 'conv2d',
         'conv2d', 'conv3d', 'conv_transpose2d', 'conv_transpose3d',
         'nn.group_norm.training', 'nn.group_norm', 'nn.group_norm', 'nn.group_norm', 'nn.layer_norm.inference',
@@ -408,6 +408,7 @@ def test_inference_kernels_register_without_importing_tensor_implementations(mon
                 'nn.math_attention.inference': {'float32', 'float16', 'bfloat16', 'bool'},
                 'linalg.solve_triangular': {'float32'}, 'linalg.cdist_l2.inference': {'float32', 'float64'},
                 'linalg.svd_reduced': {'float32'}, 'linalg_solve': {'float32'},
+                'tensor.gather': {'float32', 'float16', 'bfloat16', 'int32', 'int64'},
                 'tensor.concat': {'bool', 'int8', 'uint8', 'int16', 'uint16', 'int32', 'uint32',
                                   'int64', 'uint64', 'float16', 'bfloat16', 'float32', 'float64'},
                 'nn.batch_norm.training.statistics': {'float32', 'float16'}}
