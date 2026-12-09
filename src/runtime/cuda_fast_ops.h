@@ -680,6 +680,14 @@ EXTERN_LIB void cuda_fast_inplace_tensor(
     FastInplaceOp op, void* dst, const void* src, double alpha, int64_t alpha_i64,
     int64_t n, int dtype_id);
 
+// Direct precompiled multi-tensor in-place CUDA AdamW update
+// (dtype_id: 0=f32, 1=f16, 2=bf16; step_val >= 1.0).
+EXTERN_LIB void cuda_fast_fused_adamw(
+    void* const* params, void* const* moments, void* const* variances,
+    const void* const* grads, const int64_t* numels, int count,
+    int dtype_id, double step_val, double lr, double beta1, double beta2,
+    double weight_decay, double eps);
+
 #endif
 
 } // namespace jittor
