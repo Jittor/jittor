@@ -96,6 +96,70 @@ def test_affine_scan_graph_reads_current_coefficients(dim, shape):
             step.invalidate()
 
 
+@pytest.mark.parametrize('shape,dim,strided', [
+    ((2, 129, 64, 16), 2, False),
+    ((2, 48, 192, 32), 1, True),
+])
+def test_affine_scan_pending_broadcast_coefficients(shape, dim, strided):
+    from jittor.backends.rocm.kernels.affine_scan import affine_scan, _fused_scan
+    from jittor.backends.rocm.kernels.triton_causal import _device_arch
+
+    if _device_arch(jt.current_device()) != 'gfx928':
+        pytest.skip('gfx928 compact coefficient path')
+    rng = np.random.default_rng(417)
+    lhs_shape = list(shape)
+    lhs_shape[dim] = 1
+    rhs_shape = list(shape)
+    rhs_shape[-1] = 1
+    a = rng.uniform(-.2, .1, lhs_shape).astype('float32')
+    b = rng.uniform(.1, .9, rhs_shape).astype('float32')
+    c = rng.normal(size=lhs_shape).astype('float32')
+    a.flat[0] = np.nan
+    c.flat[1] = np.inf
+
+    def inputs(raw):
+        if strided:
+            return jt.array(raw.swapaxes(0, -1).copy()).sync()._storage_permute(
+                (3, 1, 2, 0))
+        return jt.array(raw).sync()
+
+    def coefficients(x, y, z):
+        return jt.exp(x * y), (y * z) * y
+
+    with jt.no_grad(), jt.flag_scope(keep_graph=1):
+        x, y, z = map(inputs, (a, b, c))
+        scale, bias = coefficients(x, y, z)
+        fused = _fused_scan(scale, bias, dim)
+        assert fused is not None
+        scale.sync(); bias.sync()
+        expected = affine_scan(scale, bias, dim)
+        for out, ref in zip(fused, expected):
+            assert out.sync().location() == 'device'
+            np.testing.assert_array_equal(out.numpy(), ref.numpy())
+
+    # Use finite inputs for repeated graph replay and change all coefficients.
+    a.flat[0] = -.15
+    c.flat[1] = .25
+    with jt.no_grad(), jt.flag_scope(auto_graph_replay=0, backend_fallback='error'):
+        def forward(x, y, z):
+            return affine_scan(*coefficients(x, y, z), dim)
+
+        step = jt.capture_step(forward, record=True)
+        try:
+            for i in range(7):
+                x, y, z = map(inputs, (a + i/128, b + i/64, c - i/16))
+                got = step(x, y, z)
+                scale, bias = coefficients(x, y, z)
+                scale.sync(); bias.sync()
+                expected = affine_scan(scale, bias, dim)
+                for out, ref in zip(got, expected):
+                    assert out.sync().location() == 'device'
+                    np.testing.assert_array_equal(out.numpy(), ref.numpy())
+            assert step.refused is None and step.stats['graph'] > 0, step._graph_refused
+        finally:
+            step.invalidate()
+
+
 def test_nonfinite_rows_and_mean_prescaling_near_fp32_max():
     raw = np.ones((4096,1024), dtype='float32')
     raw[0,-1] = np.inf

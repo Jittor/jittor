@@ -1,5 +1,6 @@
 """FP32 inclusive scan for ordered affine composition on ROCm."""
 from functools import lru_cache
+from math import prod
 
 import jittor as jt
 from jittor._core.dtypes import dtype_name
@@ -14,6 +15,7 @@ __device__ static void compose_affine_prefix(float* scale, float* bias, int dst,
     const float right_scale = scale[dst];
     scale[dst] = __fmul_rn(scale[src], right_scale);
     bias[dst] = __fadd_rn(__fmul_rn(right_scale, bias[src]), bias[dst]);
+    return;
 }
 
 template<unsigned affine_lanes, unsigned pack = 1>
@@ -118,6 +120,104 @@ CHECK(hipGetLastError() == hipSuccess);
 
 
 
+class _Coefficients:
+    """Inline a bounded FP32 product/exp tree over compact broadcasts."""
+    def __init__(self, shape):
+        self.shape = shape
+        self.inputs = []
+        self.ids = {}
+        self.work = 0
+
+    def emit(self, v, depth=0):
+        if depth < 4 and not v.is_finished and tuple(v.shape) == self.shape:
+            op = v._producer_op()
+            if op not in ('binary.multiply', 'unary.exp', 'broadcast_to'):
+                return self.leaf(v, self.shape)
+            args = v._inputs()
+            if op == 'binary.multiply' and len(args) == 2 and all(
+                    a.dtype == v.dtype and tuple(a.shape) == self.shape for a in args):
+                self.work += 1
+                return f'__fmul_rn({self.emit(args[0], depth+1)}, {self.emit(args[1], depth+1)})'
+            if (op == 'unary.exp' and len(args) == 1 and args[0].dtype == v.dtype
+                    and tuple(args[0].shape) == self.shape):
+                self.work += 1
+                return f'expf({self.emit(args[0], depth+1)})'
+            if op == 'broadcast_to' and len(args) == 1 and args[0].dtype == v.dtype:
+                source = args[0]
+                pad = len(self.shape) - source.ndim
+                if pad >= 0:
+                    dims = (1,) * pad + tuple(source.shape)
+                    strides = (0,) * pad + tuple(source._storage_strides())
+                    mapping = tuple(s if n != 1 else 0 for s, n in zip(strides, dims))
+                    if all(a == b or a == 1 for a, b in zip(dims, self.shape)) and all(
+                            n == 1 or a == b for n, a, b in zip(self.shape, mapping, v._storage_strides())):
+                        self.work += 1
+                        return self.leaf(source, dims)
+        return self.leaf(v, self.shape)
+
+    def leaf(self, v, dims):
+        key = v.id
+        if key not in self.ids:
+            self.ids[key] = len(self.inputs)
+            self.inputs.append(v)
+        index = self.ids[key]
+        terms = []
+        for i, n in enumerate(dims):
+            if n != 1:
+                stride = prod(dims[i+1:])
+                div = prod(self.shape[i+1:])
+                terms.append(f'((pos/{div}u)%{n}u)*{stride}u')
+        return f'p{index}[{"+".join(terms) or "0"}]'
+
+
+@lru_cache(maxsize=64)
+def _fused_source(dim, shape, expr_a, expr_b, ninputs):
+    # The scan keeps its existing ordered prefix tree. Only the initial
+    # coefficient loads differ; all output lanes still use aligned stores.
+    args = ', '.join(f'const float* p{i}' for i in range(ninputs))
+    header = _HEADER.replace('const float* in_scale, const float* in_bias,', args + ',')
+    start = header.index('            const unsigned pos =')
+    end = header.index('\n        } else {', start)
+    header = header[:start] + f'''            #pragma unroll
+            for (unsigned j = 0; j < pack; ++j) {{
+                const unsigned pos = (row / inner * length + time) * inner + row % inner + j;
+                scale[i + j] = {expr_a};
+                bias[i + j] = {expr_b};
+            }}''' + header[end:]
+    rows = prod(shape) // shape[dim]
+    length = shape[dim]
+    inner = prod(shape[dim+1:])
+    pointers = ', '.join(f'in{i}_p' for i in range(ninputs))
+    source = f'''
+    if (((reinterpret_cast<uintptr_t>(out0_p) | reinterpret_cast<uintptr_t>(out1_p)) & 15) == 0)
+        affine_prefix_rows<16, 4><<<{rows//16}, 256, {2*16*length*4}>>>(
+            {pointers}, out0_p, out1_p, {rows}, {length}, {inner});
+    else
+        affine_prefix_rows<16, 1><<<{rows//16}, 256, {2*16*length*4}>>>(
+            {pointers}, out0_p, out1_p, {rows}, {length}, {inner});
+    CHECK(hipGetLastError() == hipSuccess);'''
+    return header, source
+
+
+def _fused_scan(scale, bias, dim):
+    shape = tuple(scale.shape)
+    if (not jt.flags.keep_graph or prod(shape[dim+1:]) % 16
+            or not 32 < shape[dim] <= 64 or scale.numel() < 262144):
+        return None
+    plan = _Coefficients(shape)
+    a = plan.emit(scale)
+    b = plan.emit(bias)
+    if (plan.work < 3 or len(plan.inputs) > 6
+            or sum(v.numel() for v in plan.inputs) >= scale.numel()
+            or any(v.placement_backend not in (-1, 3) or v.device_id not in (-1, scale.device_id)
+                   for v in plan.inputs)):
+        return None
+    inputs = [v if v._storage_is_contiguous() else v.contiguous() for v in plan.inputs]
+    header, source = _fused_source(dim, shape, a, b, len(inputs))
+    return jt.code([shape, shape], [scale.dtype, bias.dtype], inputs, backend='rocm',
+                   cuda_header=header, cuda_src=source)
+
+
 def affine_scan(scale, bias, dim):
     if (jt.flags.amp_reg or not jt.compiler.has_rocm
             or scale.shape != bias.shape
@@ -132,7 +232,12 @@ def affine_scan(scale, bias, dim):
     if backend != 'rocm' or device != jt.current_device():
         return None
     from .triton_causal import _device_arch
+    narrow_tile = _device_arch(device) == 'gfx928'
+    if narrow_tile:
+        fused = _fused_scan(scale, bias, dim)
+        if fused is not None:
+            return tuple(_stop_grad_outputs(fused))
     outputs = jt.code([scale.shape, bias.shape], [scale.dtype, bias.dtype],
                       [scale, bias], backend='rocm', cuda_header=_HEADER,
-                      cuda_src=_source(dim, _device_arch(device) == 'gfx928'))
+                      cuda_src=_source(dim, narrow_tile))
     return tuple(_stop_grad_outputs(outputs))
