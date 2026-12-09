@@ -56,6 +56,20 @@ void BinaryOp::jit_run() {
         @if(XSTRIDED, @for(d, 0, DIM, index_t xstride@d = x->storage_stride(@d);))
         @if(YSTRIDED, @for(d, 0, DIM, index_t ystride@d = y->storage_stride(@d);))
         for (index_t i=0; i<num; i++) {
+            @if(@is_def(JIT_rocm) && (XSTRIDED || YSTRIDED) && DIM > 0,
+                index_t jt_flat_n@{DIM-1} = i;
+                @for(d, DIM-1, 0, -1,
+                    index_t jt_flat_n@{d-1} = jt_flat_n@d / zstorage_shape@d;
+                    index_t jt_flat_c@d = jt_flat_n@d - jt_flat_n@{d-1} * zstorage_shape@d;
+                )
+                index_t jt_flat_c0 = jt_flat_n0;
+                @if(XSTRIDED,
+                    index_t xi = 0 @for(d, 0, DIM, @if(XSMASK>>d&1, + jt_flat_c@d * xstride@d));
+                , index_t xi = i;)
+                @if(YSTRIDED,
+                    index_t yi = 0 @for(d, 0, DIM, @if(YSMASK>>d&1, + jt_flat_c@d * ystride@d));
+                , index_t yi = i;)
+            ,
             @if(XSTRIDED,
                 index_t xi = 0;
                 @for(d, 0, DIM,
@@ -75,6 +89,7 @@ void BinaryOp::jit_run() {
                 )
             ,
                 index_t yi = i;
+            )
             )
             zp[i] = @expand_op(@OP, @Tz, xp[xi], @Tx, yp[yi], @Ty);
         }

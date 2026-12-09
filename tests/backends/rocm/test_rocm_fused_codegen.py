@@ -43,6 +43,80 @@ def test_vector_grid_masked_broadcast_and_gradient(block):
         np.testing.assert_allclose(actual.numpy(), ref, rtol=1e-6, atol=1e-6)
 
 
+@pytest.mark.parametrize('dtype', ['float32', 'float16', 'bfloat16'])
+@pytest.mark.parametrize('width', [16, 19, 24])
+@pytest.mark.parametrize('layout', ['aligned', 'offset', 'reversed'])
+def test_strided_flat_coordinates(dtype, width, layout):
+    # Distinct broadcast axes, permuted outer dimensions, and a live signed
+    # innermost stride. Integer-valued inputs keep narrow arithmetic exact.
+    rng = np.random.default_rng(42)
+    a = rng.integers(-3, 4, size=(3, 5, 7, 1)).astype(np.float32)
+    b = rng.integers(-3, 4, size=(1, 7, 5, width + (layout != 'aligned'))).astype(np.float32)
+    sl = slice(None) if layout == 'aligned' else slice(1, None) if layout == 'offset' else slice(None, 0, -1)
+    av = jt.array(a).cast(dtype).sync().transpose(0, 2, 1, 3).broadcast((3, 7, 5, width))
+    bv = jt.array(b).cast(dtype).sync()[..., sl].broadcast((3, 7, 5, width))
+    ar = a.transpose(0, 2, 1, 3)
+    br = b[..., sl]
+    with jt.no_grad():
+        for actual, ref in ((av + bv, ar + br), (-bv, -br + np.zeros_like(ar)),
+                            (jt.where(av > 0, bv, -av), np.where(ar > 0, br, -ar)),
+                            (av * 2 + bv, ar * 2 + br)):
+            actual.sync()
+            assert actual.location() == 'device'
+            np.testing.assert_array_equal(actual.float32().numpy(), ref)
+
+
+@pytest.mark.parametrize('vectorize', [0, 1])
+def test_strided_flat_ternary_and_gradient(vectorize):
+    rng = np.random.default_rng(43)
+    raw = rng.integers(-3, 4, size=(5, 3, 1)).astype(np.float32)
+    rhs = rng.integers(-3, 4, size=(1, 3, 20)).astype(np.float32)
+    condition = rng.integers(0, 2, size=(5, 1, 20)).astype(bool)
+    a, b = jt.array(raw).sync(), jt.array(rhs).sync()
+    c = jt.array(condition).sync().broadcast((5, 3, 20))
+    with jt.flag_scope(vectorize_flat_loops=vectorize):
+        y = jt.ternary(c, a.broadcast(c.shape), b.broadcast(c.shape))
+        da, db = jt.grad(y.sum(), [a, b])
+        mask = np.broadcast_to(condition, (5, 3, 20))
+        for actual, ref in ((y, np.where(mask, raw, rhs)),
+                            (da, mask.sum(axis=2, keepdims=True)),
+                            (db, (~mask).sum(axis=0, keepdims=True))):
+            actual.sync()
+            assert actual.location() == 'device'
+            np.testing.assert_array_equal(actual.numpy(), ref)
+
+
+def test_strided_flat_int64_storage_span():
+    # A tiny logical tensor with a physical span beyond INT32_MAX. uint8
+    # keeps the backing allocation to 3 GiB, rather than a huge output.
+    with jt.no_grad():
+        base = jt.zeros((3, 1 << 30), dtype='uint8').sync()
+        view = base[:, :16]
+        assert tuple(view._storage_strides()) == (1 << 30, 1)
+        out = view.int32() + 7
+        out.sync()
+        assert out.location() == 'device'
+        np.testing.assert_array_equal(out.numpy(), np.full((3, 16), 7, np.int32))
+
+
+def test_strided_flat_graph_live_metadata():
+    def workload(a, b):
+        return a.transpose(0, 2, 1, 3).broadcast(b.shape) * 2 + b[..., ::-1]
+
+    with jt.no_grad():
+        cap = jt.capture_step(workload, record=True)
+        try:
+            for i in range(6):
+                a = np.arange(3*5*7, dtype=np.float32).reshape(3, 5, 7, 1) + i
+                b = np.arange(3*7*5*16, dtype=np.float32).reshape(3, 7, 5, 16) - i
+                y = cap(jt.array(a).sync(), jt.array(b).sync()).sync()
+                assert y.location() == 'device'
+                np.testing.assert_array_equal(y.numpy(), a.transpose(0, 2, 1, 3)*2 + b[..., ::-1])
+            assert cap.stats['graph'] > 0, cap.graph_refused
+        finally:
+            cap.invalidate()
+
+
 def test_vector_grid_hip_graph_replay():
     def workload(x):
         y = x * 2 + 1

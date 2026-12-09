@@ -99,6 +99,224 @@ static vector<VecAccess> vec_accesses(const string& code, const unordered_map<st
     return found;
 }
 
+#ifdef IS_ROCM
+// The numerator is a nonnegative logical index, never a signed storage offset.
+// floor(2^32/d) gives an underestimate of at most one over the uint32 range.
+// Keep 64-bit indices exact, without truncating either the extent or numerator.
+static const char* flat_div_src = R"(
+__device__ __forceinline__ int32 jt_flat_div(int32 n, int32 d, unsigned int m) {
+    if (d == 1) return n;
+    unsigned int q = __umulhi((unsigned int)n, m);
+    return q + ((unsigned int)n - q * (unsigned int)d >= (unsigned int)d);
+}
+__device__ __forceinline__ int64 jt_flat_div(int64 n, int64 d, unsigned int) {
+    return n / d;
+}
+)";
+
+static bool flat_coordinate_name(const string& name) {
+    return name.find("_jt_flat_n") != string::npos || name.find("_jt_flat_c") != string::npos;
+}
+
+// Lower the explicit quotient chains from the elementwise templates. Only
+// divisors passed as live kernel arguments are eligible; all
+// other expressions retain ordinary division. The reciprocal travels by value
+// in the launch, including graph capture, and is never specialized to a shape.
+static bool lower_flat_divisions(KernelIR* func, KernelIR* call) {
+    map<string, string> reciprocals;
+    auto launch = call->children.back().get();
+    if (!launch->has_attr(kir::code)) return false;
+    auto& code = launch->attrs[kir::code];
+    if (code.size() < 2 || code.substr(code.size()-2) != ");") return false;
+    vector<KernelIR*> divisions;
+    func->dfs([&](unique_ptr<KernelIR>& stmt) {
+        if (stmt->type == KernelIRType::define && stmt->has_attr(kir::rvalue)
+                && stmt->get_attr(kir::lvalue).find("_jt_flat_n") != string::npos)
+            divisions.push_back(stmt.get());
+    });
+    for (auto* stmt : divisions) {
+        auto& rv = stmt->attrs[kir::rvalue];
+        auto slash = rv.find('/');
+        if (slash == string::npos) continue;
+        auto n = strip(rv.substr(0, slash)), d = strip(rv.substr(slash+1));
+        if (n.empty() || d.empty() || n.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != string::npos
+                || d.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != string::npos) continue;
+        auto def = func->find_define(d);
+        if (!def || def->flist != &func->inner) continue;
+        auto res = reciprocals.emplace(d, "jt_recip_" + d);
+        auto& m = res.first->second;
+        if (res.second) {
+            // d == 1 is represented by zero and handled separately below.
+            func->push_back("unsigned int " + m + ";", &func->inner);
+            code.insert(code.size()-2, ",(unsigned int)(" + d + " > 1 ? (4294967296ull / " + d + ") : 0)");
+        }
+        rv = "jt_flat_div(" + n + ", " + d + ", " + m + ")";
+    }
+    return !reciprocals.empty();
+}
+
+// Build a per-vector version of the coordinate chains. The proof is local to
+// each chain: its starting logical index must be exactly the flat loop index,
+// and its own (not another fused op's) last extent must be divisible by V.
+// All other coordinates are then identical for every lane. Keep arbitrary
+// signed strides in the offset arithmetic, including reversed views.
+struct FlatCoordinatePack {
+    string guard, prefix;
+    unordered_set<string> hoisted;
+    unordered_map<string, string> lane_coordinates;
+    unordered_map<string, string> packed_reads;
+};
+
+static FlatCoordinatePack pack_flat_coordinates(KernelIR* loop, const string& lv,
+        const string& V, const unordered_map<string, string>& defs) {
+    FlatCoordinatePack pack;
+    map<string, vector<KernelIR*>> groups;
+    for (auto& c : loop->children) {
+        if (c->type != KernelIRType::define || !c->has_attr(kir::rvalue)) continue;
+        const auto& name = c->attrs[kir::lvalue];
+        if (flat_coordinate_name(name)) groups[name.substr(0, name.find("_jt_flat_"))].push_back(c.get());
+    }
+    for (auto& group : groups) {
+        auto& chain = group.second;
+        // The first definition is the logical numerator at the last axis.
+        auto* start = chain.front();
+        string index = vec_substitute(start->attrs[kir::rvalue], defs);
+        if (index.find_first_not_of(" +*()_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") != string::npos
+                || expr::make(index)->simplify()->to_string() != lv) continue;
+        string n = start->attrs[kir::lvalue];
+        auto marker = n.find("_jt_flat_n");
+        if (marker == string::npos) continue;
+        string last = n.substr(marker + strlen("_jt_flat_n"));
+        if (last.empty() || last.find_first_not_of("0123456789") != string::npos) continue;
+        string inner = group.first + "_jt_flat_c" + last;
+        // Rank one has no row boundary. Otherwise obtain the last extent
+        // from the remainder expression (after metadata sharing/renaming).
+        if (last != "0") {
+            if (chain.size() < 2) continue;
+            string previous = group.first + "_jt_flat_n" + S(stoi(last)-1);
+            string extent;
+            // The quotient definition survives even when the innermost
+            // coordinate is broadcast by every operand.
+            for (auto* c : chain) {
+                if (c->attrs[kir::lvalue] != previous) continue;
+                auto parts = split(c->attrs[kir::rvalue], "/");
+                if (parts.size() == 2 && strip(parts[0]) == n) extent = strip(parts[1]);
+                else if (startswith(c->attrs[kir::rvalue], "jt_flat_div(")) {
+                    auto args = split(c->attrs[kir::rvalue].substr(strlen("jt_flat_div(")), ",");
+                    if (args.size() == 3 && strip(args[0]) == n) extent = strip(args[1]);
+                }
+            }
+            if (extent.empty()) continue;
+            auto* def = loop->find_define(extent);
+            if (!def || def->father == loop) continue;
+            pack.guard += " && (" + extent + " % " + V + " == 0)";
+        }
+        pack.prefix += start->attrs[kir::dtype] + " " + n + " = jt_iv * " + V + ";\n";
+        pack.hoisted.insert(n);
+        for (size_t i = 1; i < chain.size(); ++i) {
+            auto* c = chain[i];
+            auto name = c->attrs[kir::lvalue];
+            pack.prefix += c->to_string() + "\n";
+            pack.hoisted.insert(name);
+            if (name == inner) pack.lane_coordinates[name] = name + "_lane";
+        }
+    }
+    return pack;
+}
+
+// Affine offset definitions emitted by the elementwise templates consist
+// solely of decoded coordinates times live signed strides. Pack read-only
+// operands only, and retain scalar loads for misaligned or non-unit strides.
+static string pack_strided_reads(FlatCoordinatePack& pack, KernelIR* loop,
+        const unordered_map<string, string>& pointers, const unordered_map<string, int>& other,
+        const unordered_map<string, int>& direct, const unordered_map<string, int>& stored,
+        PassManager* pm, int lanes) {
+    string loads;
+    // Do not move a potentially conditional read out of a branch, nor
+    // infer read/write behavior from opaque statements.
+    for (auto& c : loop->children)
+        if (c->type != KernelIRType::define && c->type != KernelIRType::none) return loads;
+    for (auto& kv : other) {
+        const string& p = kv.first;
+        if (kv.second != 1 || direct.count(p) || stored.count(p)) continue;
+        KernelIR* offset = nullptr;
+        int accesses = 0;
+        for (auto& c : loop->children) {
+            string text = c->to_string();
+            for (auto& a : vec_accesses(text, pointers)) {
+                if (a.name != p) continue;
+                ++accesses;
+                string index = text.substr(a.begin+p.size()+1, a.close-a.begin-p.size()-1);
+                offset = loop->find_define(index);
+            }
+        }
+        if (accesses != 1 || !offset || offset->father != loop || !offset->has_attr(kir::rvalue)) continue;
+        // Only the elementwise templates' immutable affine indices. Other
+        // ops (e.g. contiguous) accumulate into an initially zero offset.
+        const string& name = offset->attrs[kir::lvalue];
+        if (!endswith(name, "_xi") && !endswith(name, "_yi") && !endswith(name, "_ci")) continue;
+        bool mutated = false;
+        for (auto& c : loop->children) {
+            if (c->type != KernelIRType::none) continue;
+            auto text = strip(c->get_attr(kir::code));
+            if (startswith(text, name) && text.size() > name.size()
+                    && !vec_ident_char(text[name.size()])) mutated = true;
+        }
+        if (mutated) continue;
+        auto terms = split(offset->attrs[kir::rvalue], "+");
+        if (terms.empty() || strip(terms[0]) != "0") continue;
+        string stride = "0";
+        bool valid = true;
+        for (size_t i=1; i<terms.size(); ++i) {
+            auto factors = split(terms[i], "*");
+            if (factors.size() != 2) { valid = false; break; }
+            string coord = strip(factors[0]), s = strip(factors[1]);
+            auto* def = loop->find_define(s);
+            if (coord.find("_jt_flat_c") == string::npos || !pack.hoisted.count(coord)
+                    || !def || def->father == loop) { valid = false; break; }
+            if (pack.lane_coordinates.count(coord)) {
+                if (stride != "0") { valid = false; break; }
+                stride = s;
+            }
+        }
+        if (!valid) continue;
+        // An all-zero stride operand has no coordinate terms at all.
+        uint op_id, opvar_id; Op* op; Var* var;
+        if (!pm->oc->try_get_op_var_by_name(p.substr(0,p.size()-1), op_id, opvar_id, op, var)) continue;
+        // Pointer names can be shared across fused members. The offset's
+        // owner, rather than the pointer's owner, must be elementwise.
+        auto pos = name.find('_');
+        if (pos == string::npos || !startswith(name, "op")) continue;
+        auto owner = name.substr(2, pos-2);
+        if (owner.empty() || owner.find_first_not_of("0123456789") != string::npos) continue;
+        auto id = (size_t)stoul(owner);
+        if (id >= pm->oc->op->ops.size()) continue;
+        auto member = pm->oc->op->ops[id];
+        if (!member->is_op(op_ids::binary()) && !member->is_op(op_ids::unary())
+                && !member->is_op(get_op_id("ternary"))) continue;
+        int bytes = lanes * (int)var->dsize();
+        if (bytes != 2 && bytes != 4 && bytes != 8 && bytes != 16) continue;
+        string base = "jt_base_" + p;
+        loads += "const auto* " + base + " = " + p + " + (" + offset->attrs[kir::rvalue] + ");\n";
+        string raw = "jt_read_" + p;
+        if (stride == "0") {
+            loads += "auto " + raw + " = *" + base + ";\n";
+            pack.packed_reads[p] = raw;
+        } else {
+            string type = bytes == 16 ? "uint4" : bytes == 8 ? "uint2" : bytes == 4 ? "unsigned int" : "unsigned short";
+            string lane = "reinterpret_cast<" + pointers.at(p) + "*>(&" + raw + ")";
+            loads += type + " " + raw + ";\n";
+            loads += "if (" + stride + " == 1 && (size_t)" + base + " % " + S(bytes) + " == 0) {\n"
+                + raw + " = *reinterpret_cast<const " + type + "*>(" + base + ");\n} else {\n"
+                + "#pragma unroll\nfor (int jt_l = 0; jt_l < " + S(lanes) + "; ++jt_l) "
+                + lane + "[jt_l] = " + base + "[jt_l * " + stride + "];\n}\n";
+            pack.packed_reads[p] = lane + "[jt_k]";
+        }
+    }
+    return loads;
+}
+#endif
+
 DEFINE_FLAG(int, vectorize_flat_loops, 1, "Give a flat elementwise CUDA kernel a second version that moves every tensor it reads or writes at the loop index in 16-byte vectors, launched when the pointers are aligned for it.");
 
 static void vectorize_flat_loop(KernelIR* ir, KernelIR* func, KernelIR* call, const string& range,
@@ -193,6 +411,15 @@ static void vectorize_flat_loop(KernelIR* ir, KernelIR* func, KernelIR* call, co
     string index_t = loop->inner.size() && loop->inner[0]->type == KernelIRType::define
         ? loop->inner[0]->get_attr(kir::dtype) : "int";
 
+    string coordinate_prefix, coordinate_guard;
+#ifdef IS_ROCM
+    FlatCoordinatePack pack;
+    if (pm->oc->op->execution_backend() == BackendId::Rocm) {
+        pack = pack_flat_coordinates(loop, lv, V, defs);
+        coordinate_prefix = pack.prefix + pack_strided_reads(pack, loop, pointers, other, direct, stored, pm, lanes);
+        coordinate_guard = pack.guard;
+    }
+#endif
     // The kernel is rewritten in place: a thread takes `V` consecutive
     // elements while whole vectors last, and the scalar loop does the rest.
     // Where a pointer is not aligned for its vector, the vector part does
@@ -201,9 +428,25 @@ static void vectorize_flat_loop(KernelIR* ir, KernelIR* func, KernelIR* call, co
     string body;
     for (auto& c : loop->children) {
         string text = c->to_string();
+#ifdef IS_ROCM
+        if (c->type == KernelIRType::define && pack.hoisted.count(c->attrs[kir::lvalue])) {
+            auto lane = pack.lane_coordinates.find(c->attrs[kir::lvalue]);
+            if (lane != pack.lane_coordinates.end())
+                body += c->attrs[kir::dtype] + " " + lane->second + " = " + lane->first + " + jt_k;\n";
+            continue;
+        }
+        text = vec_substitute(text, pack.lane_coordinates);
+#endif
         auto acc = vec_accesses(text, pointers);
         for (int i = (int)acc.size() - 1; i >= 0; i--) {
             auto& a = acc[i];
+#ifdef IS_ROCM
+            auto packed = pack.packed_reads.find(a.name);
+            if (packed != pack.packed_reads.end()) {
+                text = text.substr(0, a.begin) + packed->second + text.substr(a.close + 1);
+                continue;
+            }
+#endif
             if (std::find(vec_ptrs.begin(), vec_ptrs.end(), a.name) == vec_ptrs.end()) continue;
             text = text.substr(0, a.begin) + "reinterpret_cast<" + pointers[a.name] + "*>(&jt_raw_"
                 + a.name + ")[jt_k]" + text.substr(a.close + 1);
@@ -280,8 +523,8 @@ static void vectorize_flat_loop(KernelIR* ir, KernelIR* func, KernelIR* call, co
     if (pm->oc->op->execution_backend() == BackendId::Rocm)
         vector_stride = "(" + index_t + ")gridDim.x*blockDim.x";
 #endif
-    string vec_code = index_t + " jt_vecs = (" + aligned + ") ? (" + loop->attrs[kir::rvalue] + ") / " + V + " : 0;\n"
-        "for (" + index_t + " jt_iv = tid0; jt_iv < jt_vecs; jt_iv += " + vector_stride + ") {\n" + blocked_copy + loads +
+    string vec_code = index_t + " jt_vecs = (" + aligned + coordinate_guard + ") ? (" + loop->attrs[kir::rvalue] + ") / " + V + " : 0;\n"
+        "for (" + index_t + " jt_iv = tid0; jt_iv < jt_vecs; jt_iv += " + vector_stride + ") {\n" + blocked_copy + loads + coordinate_prefix +
         "#pragma unroll\nfor (int jt_k = 0; jt_k < " + V + "; jt_k++) {\n" +
         index_t + " " + lv + " = jt_iv * " + V + " + jt_k;\n" + body + "}\n" + stores + "}\n";
     // The scalar loop strides by the threads actually launched: fewer than
@@ -532,6 +775,9 @@ void ParallelPass::run() {
     }
     ir->push_back("#pragma GCC diagnostic ignored \"-Wunused-function\"", &ir->before, true);
     ir->push_back(get_thread_range_log_src, &ir->before, true);
+#ifdef IS_ROCM
+    bool needs_flat_div = false;
+#endif
     for (uint i = 0; i < ir->children.size(); i++) {
         auto& call = ir->children[i];
         if (!call->has_attr(kir::loop_func)) continue;
@@ -744,6 +990,10 @@ void ParallelPass::run() {
                     tn0->attrs[kir::rvalue] = "std::min(NanoVector::get_nbits(" + range + "-1)-1, 30)";
                     p1->attrs[kir::rvalue] = "(int)std::max(std::min((" + range + "+" + block + "-1)/" + block
                         + ", (int64)std::max(thread_num/" + block + ", 1)), (int64)1)";
+#ifdef IS_ROCM
+                    if (op->execution_backend() == BackendId::Rocm)
+                        needs_flat_div |= lower_flat_divisions(func.get(), call.get());
+#endif
                     if (vectorize_flat_loops)
                         vectorize_flat_loop(ir, func.get(), call.get(), total_range, pm);
                 }
@@ -765,6 +1015,19 @@ void ParallelPass::run() {
         if (op->execution_backend() == BackendId::Rocm)
             func->push_back("return;", nullptr, true);
     }
+#ifdef IS_ROCM
+    if (needs_flat_div) {
+        // Emit only for kernels that use reciprocal division, after headers
+        // and before the first generated kernel. No change to dense kernels.
+        auto helper = std::make_unique<KernelIR>(flat_div_src, true);
+        auto pos = std::find_if(ir->before.begin(), ir->before.end(), [](const auto& s) {
+            return s->type == KernelIRType::func;
+        });
+        helper->father = ir;
+        helper->flist = &ir->before;
+        ir->before.insert(pos, std::move(helper));
+    }
+#endif
     ir->remove_all_unused();
 }
 
