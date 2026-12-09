@@ -396,6 +396,11 @@ def softmax(x, log=False, zero_all_neg_inf=False, dim=-1):
         return _stop_grad_outputs(jt.code(x.shape, x.dtype, [x], cuda_header=_HEADER,
                                          cuda_src=_interior_source(dim % x.ndim, int(x.shape[dim])),
                                          backend='rocm'))
+    if jt.flags.no_grad and not x.is_finished:
+        from .softmax_bias_fusion import try_softmax_bias
+        fused = try_softmax_bias(x, zero_all_neg_inf)
+        if fused is not None:
+            return _stop_grad_outputs(fused)
     if _output_requires_grad(x):
         return _Softmax.apply(x, zero_all_neg_inf)
     if jt.code is jt._native_code:
