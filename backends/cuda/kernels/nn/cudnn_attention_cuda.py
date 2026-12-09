@@ -1901,13 +1901,19 @@ def _mask_terms(attn_mask, query_dims, key_dims, dtype, causal=False, *,
             effective = jt.ternary(hidden, negative, bias)
         top = effective.max([-1], keepdims=True)
         live = jt.logical_not(jt.isinf(top) & (top < 0))
+        def _mask_flag(expr):
+            if cap is not None:
+                return step_capture.guarded_predicate(expr)
+            return bool(expr.item())
+
         if check_absorbed and key_dims[2] > 1:
             # The fused backward reconstructs exp(score - logsumexp). If a
             # finite row offset absorbs log(Lk) in float32, that subtraction
             # loses its normalizer. Keep the explicit-softmax path for these
             # rows; -inf rows are handled separately below.
             absorbed = jt.isfinite(top) & (top + math.log(key_dims[2]) == top)
-            if bool(absorbed.any().item()):
+            has_absorbed = _mask_flag(absorbed.any())
+            if has_absorbed is None or has_absorbed:
                 if cap is not None:
                     cap.mask_terms[key] = (attn_mask if base < 0 else None, None, None)
                 elif not tracing:
@@ -1920,7 +1926,8 @@ def _mask_terms(attn_mask, query_dims, key_dims, dtype, causal=False, *,
             has_neg_inf_row = neg_inf.any(dim=-1, keepdims=True)
             # If a live row has a finite bias <= -1e8 alongside -inf, replacing
             # -inf with -1e9 could let the masked key beat valid entries.
-            if bool((live & has_neg_inf_row & (top <= -1e8)).any().item()):
+            has_conflict = _mask_flag((live & has_neg_inf_row & (top <= -1e8)).any())
+            if has_conflict is None or has_conflict:
                 if cap is not None:
                     cap.mask_terms[key] = (attn_mask if base < 0 else None, None, None)
                 elif not tracing:

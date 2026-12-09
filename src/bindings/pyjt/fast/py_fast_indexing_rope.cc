@@ -983,16 +983,18 @@ PyObject* cuda_inference_gelu(PyObject* input, bool tanh) {
             && PyObject_TypeCheck(input, &PyjtVarHolder.ht_type)
             && runtime_flag_cuda_kernel_math() == "strict") {
         auto* value = GET_RAW_PTR(VarHolder, input)->grad_input();
-        if (value->dtype() == ns_float32 && value->num > 0 && value->is_contiguous()
+        const NanoString dt = value->dtype();
+        if ((dt == ns_float32 || dt == ns_float16 || dt == ns_bfloat16)
+                && value->num > 0 && value->is_contiguous()
                 && value->placement.explicit_backend
                 && value->placement.device.backend == BackendId::Cuda) {
             const auto op = tanh ? FastUnaryOp::GeluTanh : FastUnaryOp::Gelu;
             NativeCudaCode kernel{run_eager_gelu, static_cast<int>(op)};
             PyTensorFrontendScope scope(input);
-            auto output = try_eager_cuda_code(value->shape, ns_float32, &value, 1, kernel,
+            auto output = try_eager_cuda_code(value->shape, dt, &value, 1, kernel,
                                               "cuda_eager_gelu");
             if (!output)
-                output = make_native_cuda_code(value->shape, ns_float32, {value}, kernel);
+                output = make_native_cuda_code(value->shape, dt, {value}, kernel);
             return to_py_object<VarHolder*>(new VarHolder(move(output)));
         }
     }

@@ -842,16 +842,43 @@ class _ParamList:
     before.
     """
 
-    __slots__ = ("_source", "_items", "_cursor", "_leaf_reg")
+    __slots__ = ("_source", "_owner", "_recurse", "_items", "_cursor", "_leaf_reg")
 
-    def __init__(self, source):
+    def __init__(self, source, owner=None, recurse=True):
         self._source = source
+        self._owner = owner
+        self._recurse = recurse
         self._items = []
         self._cursor = 0
         self._leaf_reg = get_tensor_state(jt).leaf_params
 
+    def _ensure_source(self):
+        if self._source is None and self._owner is not None:
+            self._source = self._owner._iter_param_vars(self._recurse)
+            self._owner = None
+
+    def _try_fast_materialize(self):
+        owner = self._owner
+        if owner is None or self._source is not None or self._items:
+            return False
+        fast = owner._collect_param_vars_fast(self._recurse, self._leaf_reg)
+        if fast is None:
+            return False
+        if type(fast) is list:
+            self._items = fast
+        else:
+            items, missing = fast
+            if missing:
+                _register_leaf_params(missing)
+            self._items = items
+        self._owner = None
+        return True
+
     def _produce(self):
         """The next parameter from the walk, or raise StopIteration."""
+        self._ensure_source()
+        if self._source is None:
+            raise StopIteration
         try:
             value = next(self._source)
         except StopIteration:
@@ -871,6 +898,10 @@ class _ParamList:
         return value
 
     def _all(self):
+        if self._owner is not None:
+            self._try_fast_materialize()
+        if self._owner is not None:
+            self._ensure_source()
         while self._source is not None:
             try:
                 self._produce()
@@ -879,12 +910,19 @@ class _ParamList:
         return self._items
 
     def __iter__(self):
+        if self._owner is not None and self._try_fast_materialize():
+            return iter(self._items)
+        if self._source is None and self._owner is None:
+            return iter(self._items)
+        return self._iter_lazy()
+
+    def _iter_lazy(self):
         index = 0
         items = self._items
         while True:
             if index < len(items):
                 yield items[index]
-            elif self._source is None:
+            elif self._source is None and self._owner is None:
                 return
             else:
                 try:
@@ -895,6 +933,7 @@ class _ParamList:
 
     def __next__(self):
         if self._cursor >= len(self._items):
+            self._ensure_source()
             if self._source is None:
                 raise StopIteration
             self._produce()
@@ -971,7 +1010,7 @@ def _parameter_map_set(self, value):
 
 def _parameters(self, recurse=True):
     """Torch's ``parameters()``: iterable *and* indexable. See `_ParamList`."""
-    return _ParamList(self._iter_param_vars(recurse))
+    return _ParamList(None, self, recurse)
 
 
 # Callable metadata only: the internal zeroing loop still walks live parameters.

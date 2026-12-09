@@ -1097,9 +1097,10 @@ __device__ __forceinline__ float round_norm_elem(float v) {
     }
 }
 
-template <int DTYPE, bool ROUND_BEFORE_WEIGHT>
+template <int DTYPE, bool HAS_ADD, bool ROUND_BEFORE_WEIGHT>
 __global__ void k_rms_norm_warp(
     const void* __restrict__ x,
+    const void* __restrict__ b,
     const void* __restrict__ weight,
     void* __restrict__ y,
     int64_t rows, int64_t hidden, float eps
@@ -1115,7 +1116,13 @@ __global__ void k_rms_norm_warp(
         float sq = 0.0f;
         for (int i = 0; i < per; ++i) {
             int j = lane + (i << 5);
-            float v = (j < hidden) ? load_elem_f32<DTYPE>(x, base + j) : 0.0f;
+            float v = 0.0f;
+            if (j < hidden) {
+                v = load_elem_f32<DTYPE>(x, base + j);
+                if constexpr (HAS_ADD) {
+                    v = round_norm_elem<DTYPE>(v + load_elem_f32<DTYPE>(b, base + j));
+                }
+            }
             cache[i] = v;
             sq += v * v;
         }
@@ -1132,9 +1139,10 @@ __global__ void k_rms_norm_warp(
     }
 }
 
-template <int DTYPE, bool CACHE_REGS, bool ROUND_BEFORE_WEIGHT>
+template <int DTYPE, bool HAS_ADD, bool CACHE_REGS, bool ROUND_BEFORE_WEIGHT>
 __global__ void k_rms_norm_block(
     const void* __restrict__ x,
+    const void* __restrict__ b,
     const void* __restrict__ weight,
     void* __restrict__ y,
     int64_t rows, int64_t hidden, float eps
@@ -1154,12 +1162,18 @@ __global__ void k_rms_norm_block(
             int k = 0;
             for (int64_t j = tid; j < hidden; j += blockDim.x, ++k) {
                 float v = load_elem_f32<DTYPE>(x, base + j);
+                if constexpr (HAS_ADD) {
+                    v = round_norm_elem<DTYPE>(v + load_elem_f32<DTYPE>(b, base + j));
+                }
                 cache[k] = v;
                 sq += v * v;
             }
         } else {
             for (int64_t j = tid; j < hidden; j += blockDim.x) {
                 float v = load_elem_f32<DTYPE>(x, base + j);
+                if constexpr (HAS_ADD) {
+                    v = round_norm_elem<DTYPE>(v + load_elem_f32<DTYPE>(b, base + j));
+                }
                 sq += v * v;
             }
         }
@@ -1183,6 +1197,9 @@ __global__ void k_rms_norm_block(
         } else {
             for (int64_t j = tid; j < hidden; j += blockDim.x) {
                 float v = load_elem_f32<DTYPE>(x, base + j);
+                if constexpr (HAS_ADD) {
+                    v = round_norm_elem<DTYPE>(v + load_elem_f32<DTYPE>(b, base + j));
+                }
                 float norm = ROUND_BEFORE_WEIGHT ? round_norm_elem<DTYPE>(v * inv_rms) : (v * inv_rms);
                 float out_v = weight ? (norm * load_elem_f32<DTYPE>(weight, j)) : norm;
                 store_elem_f32<DTYPE>(y, base + j, out_v);
@@ -1192,29 +1209,234 @@ __global__ void k_rms_norm_block(
     }
 }
 
-template <int DTYPE, bool ROUND_BEFORE_WEIGHT>
-static void dispatch_rms_norm(
-    const void* x, const void* weight, void* y,
+template <int DTYPE, bool HAS_ADD, bool ROUND_BEFORE_WEIGHT, int UNROLL>
+__global__ void k_rms_norm_16f_vec8(
+    const int4* __restrict__ x8,
+    const int4* __restrict__ b8,
+    const int4* __restrict__ w8,
+    int4* __restrict__ y8,
     int64_t rows, int64_t hidden, float eps
 ) {
+    __shared__ float s_buf[16];
+    __shared__ float s_inv;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int nwarps = blockDim.x >> 5;
+    const int64_t n_vec = hidden >> 3;
+    constexpr bool IS_BF16 = (DTYPE == 2);
+
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const int64_t row_off = row * n_vec;
+        float vals[UNROLL][8];
+        float sq = 0.0f;
+        #pragma unroll
+        for (int u = 0; u < UNROLL; ++u) {
+            const int64_t vi = static_cast<int64_t>(tid) + static_cast<int64_t>(u) * blockDim.x;
+            if (vi < n_vec) {
+                int4 ax = x8[row_off + vi];
+                uint16_t ux[8];
+                memcpy(ux, &ax, 16);
+                if constexpr (HAS_ADD) {
+                    int4 ab = b8[row_off + vi];
+                    uint16_t ub[8];
+                    memcpy(ub, &ab, 16);
+                    #pragma unroll
+                    for (int c = 0; c < 8; ++c) {
+                        float vx = IS_BF16 ? bf16_bits_to_f32(ux[c]) : fp16_bits_to_f32(ux[c]);
+                        float vb = IS_BF16 ? bf16_bits_to_f32(ub[c]) : fp16_bits_to_f32(ub[c]);
+                        float v = round_norm_elem<DTYPE>(vx + vb);
+                        vals[u][c] = v;
+                        sq += v * v;
+                    }
+                } else {
+                    #pragma unroll
+                    for (int c = 0; c < 8; ++c) {
+                        float v = IS_BF16 ? bf16_bits_to_f32(ux[c]) : fp16_bits_to_f32(ux[c]);
+                        vals[u][c] = v;
+                        sq += v * v;
+                    }
+                }
+            }
+        }
+        sq = warp_allsum_f32(sq);
+        if (lane == 0) s_buf[wid] = sq;
+        __syncthreads();
+        if (wid == 0) {
+            float v = (lane < nwarps) ? s_buf[lane] : 0.0f;
+            v = warp_allsum_f32(v);
+            if (lane == 0) s_inv = ::rsqrtf(v / static_cast<float>(hidden) + eps);
+        }
+        __syncthreads();
+        const float inv_rms = s_inv;
+        #pragma unroll
+        for (int u = 0; u < UNROLL; ++u) {
+            const int64_t vi = static_cast<int64_t>(tid) + static_cast<int64_t>(u) * blockDim.x;
+            if (vi < n_vec) {
+                uint16_t uo[8];
+                if (w8) {
+                    int4 aw = w8[vi];
+                    uint16_t uw[8];
+                    memcpy(uw, &aw, 16);
+                    #pragma unroll
+                    for (int c = 0; c < 8; ++c) {
+                        float norm = ROUND_BEFORE_WEIGHT
+                            ? round_norm_elem<DTYPE>(vals[u][c] * inv_rms)
+                            : (vals[u][c] * inv_rms);
+                        float wt = IS_BF16 ? bf16_bits_to_f32(uw[c]) : fp16_bits_to_f32(uw[c]);
+                        float ov = norm * wt;
+                        uo[c] = IS_BF16 ? f32_to_bf16_bits(ov) : f32_to_fp16_bits(ov);
+                    }
+                } else {
+                    #pragma unroll
+                    for (int c = 0; c < 8; ++c) {
+                        float ov = vals[u][c] * inv_rms;
+                        uo[c] = IS_BF16 ? f32_to_bf16_bits(ov) : f32_to_fp16_bits(ov);
+                    }
+                }
+                int4 out_v;
+                memcpy(&out_v, uo, 16);
+                y8[row_off + vi] = out_v;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <bool HAS_ADD, int UNROLL>
+__global__ void k_rms_norm_f32_vec4(
+    const float4* __restrict__ x4,
+    const float4* __restrict__ b4,
+    const float4* __restrict__ w4,
+    float4* __restrict__ y4,
+    int64_t rows, int64_t hidden, float eps
+) {
+    __shared__ float s_buf[16];
+    __shared__ float s_inv;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int nwarps = blockDim.x >> 5;
+    const int64_t n_vec = hidden >> 2;
+
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const int64_t row_off = row * n_vec;
+        float4 vals[UNROLL];
+        float sq = 0.0f;
+        #pragma unroll
+        for (int u = 0; u < UNROLL; ++u) {
+            const int64_t vi = static_cast<int64_t>(tid) + static_cast<int64_t>(u) * blockDim.x;
+            if (vi < n_vec) {
+                float4 vx = x4[row_off + vi];
+                if constexpr (HAS_ADD) {
+                    float4 vb = b4[row_off + vi];
+                    vx.x += vb.x; vx.y += vb.y; vx.z += vb.z; vx.w += vb.w;
+                }
+                vals[u] = vx;
+                sq += vx.x * vx.x + vx.y * vx.y + vx.z * vx.z + vx.w * vx.w;
+            }
+        }
+        sq = warp_allsum_f32(sq);
+        if (lane == 0) s_buf[wid] = sq;
+        __syncthreads();
+        if (wid == 0) {
+            float v = (lane < nwarps) ? s_buf[lane] : 0.0f;
+            v = warp_allsum_f32(v);
+            if (lane == 0) s_inv = ::rsqrtf(v / static_cast<float>(hidden) + eps);
+        }
+        __syncthreads();
+        const float inv_rms = s_inv;
+        #pragma unroll
+        for (int u = 0; u < UNROLL; ++u) {
+            const int64_t vi = static_cast<int64_t>(tid) + static_cast<int64_t>(u) * blockDim.x;
+            if (vi < n_vec) {
+                float4 vx = vals[u];
+                float4 ov = make_float4(vx.x * inv_rms, vx.y * inv_rms, vx.z * inv_rms, vx.w * inv_rms);
+                if (w4) {
+                    float4 wt = w4[vi];
+                    ov.x *= wt.x; ov.y *= wt.y; ov.z *= wt.z; ov.w *= wt.w;
+                }
+                y4[row_off + vi] = ov;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <int DTYPE, bool HAS_ADD, bool ROUND_BEFORE_WEIGHT>
+static void dispatch_rms_norm_impl(
+    const void* x, const void* b, const void* weight, void* y,
+    int64_t rows, int64_t hidden, float eps
+) {
+    if constexpr (DTYPE == 1 || DTYPE == 2) {
+        const bool aligned = is_aligned16(x) && is_aligned16(y)
+            && (!HAS_ADD || is_aligned16(b)) && (!weight || is_aligned16(weight));
+        if (aligned && hidden >= 512 && hidden <= 8192 && (hidden & 7) == 0) {
+            int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+            if (hidden <= 2048) {
+                k_rms_norm_16f_vec8<DTYPE, HAS_ADD, ROUND_BEFORE_WEIGHT, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                    static_cast<const int4*>(x), static_cast<const int4*>(b),
+                    static_cast<const int4*>(weight), static_cast<int4*>(y),
+                    rows, hidden, eps);
+                return;
+            }
+            if (hidden <= 4096) {
+                k_rms_norm_16f_vec8<DTYPE, HAS_ADD, ROUND_BEFORE_WEIGHT, 1><<<blocks, 512, 0, cudaStreamPerThread>>>(
+                    static_cast<const int4*>(x), static_cast<const int4*>(b),
+                    static_cast<const int4*>(weight), static_cast<int4*>(y),
+                    rows, hidden, eps);
+                return;
+            }
+            k_rms_norm_16f_vec8<DTYPE, HAS_ADD, ROUND_BEFORE_WEIGHT, 2><<<blocks, 512, 0, cudaStreamPerThread>>>(
+                static_cast<const int4*>(x), static_cast<const int4*>(b),
+                static_cast<const int4*>(weight), static_cast<int4*>(y),
+                rows, hidden, eps);
+            return;
+        }
+    } else {
+        const bool aligned = is_aligned16(x) && is_aligned16(y)
+            && (!HAS_ADD || is_aligned16(b)) && (!weight || is_aligned16(weight));
+        if (aligned && hidden >= 512 && hidden <= 4096 && (hidden & 3) == 0) {
+            int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+            if (hidden <= 1024) {
+                k_rms_norm_f32_vec4<HAS_ADD, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                    static_cast<const float4*>(x), static_cast<const float4*>(b),
+                    static_cast<const float4*>(weight), static_cast<float4*>(y),
+                    rows, hidden, eps);
+                return;
+            }
+            if (hidden <= 2048) {
+                k_rms_norm_f32_vec4<HAS_ADD, 1><<<blocks, 512, 0, cudaStreamPerThread>>>(
+                    static_cast<const float4*>(x), static_cast<const float4*>(b),
+                    static_cast<const float4*>(weight), static_cast<float4*>(y),
+                    rows, hidden, eps);
+                return;
+            }
+            k_rms_norm_f32_vec4<HAS_ADD, 2><<<blocks, 512, 0, cudaStreamPerThread>>>(
+                static_cast<const float4*>(x), static_cast<const float4*>(b),
+                static_cast<const float4*>(weight), static_cast<float4*>(y),
+                rows, hidden, eps);
+            return;
+        }
+    }
     if (hidden <= 128) {
         int wpb = (rows <= 8) ? 1 : ((rows <= 32) ? 4 : 8);
         int threads = wpb * 32;
         int blocks = static_cast<int>(std::min<int64_t>((rows + wpb - 1) / wpb, 65535));
-        k_rms_norm_warp<DTYPE, ROUND_BEFORE_WEIGHT><<<blocks, threads, 0, cudaStreamPerThread>>>(
-            x, weight, y, rows, hidden, eps);
+        k_rms_norm_warp<DTYPE, HAS_ADD, ROUND_BEFORE_WEIGHT><<<blocks, threads, 0, cudaStreamPerThread>>>(
+            x, b, weight, y, rows, hidden, eps);
     } else if (hidden <= 512 && rows >= 32) {
         int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-        k_rms_norm_warp<DTYPE, ROUND_BEFORE_WEIGHT><<<blocks, 256, 0, cudaStreamPerThread>>>(
-            x, weight, y, rows, hidden, eps);
+        k_rms_norm_warp<DTYPE, HAS_ADD, ROUND_BEFORE_WEIGHT><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            x, b, weight, y, rows, hidden, eps);
     } else if (hidden <= 2048) {
         int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
-        k_rms_norm_block<DTYPE, true, ROUND_BEFORE_WEIGHT><<<blocks, 256, 0, cudaStreamPerThread>>>(
-            x, weight, y, rows, hidden, eps);
+        k_rms_norm_block<DTYPE, HAS_ADD, true, ROUND_BEFORE_WEIGHT><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            x, b, weight, y, rows, hidden, eps);
     } else {
         int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
-        k_rms_norm_block<DTYPE, false, ROUND_BEFORE_WEIGHT><<<blocks, 256, 0, cudaStreamPerThread>>>(
-            x, weight, y, rows, hidden, eps);
+        k_rms_norm_block<DTYPE, HAS_ADD, false, ROUND_BEFORE_WEIGHT><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            x, b, weight, y, rows, hidden, eps);
     }
 }
 
@@ -1574,13 +1796,31 @@ void cuda_fast_rms_norm(
 ) {
     if (rows <= 0 || hidden <= 0) return;
     if (dtype_id == 0) {
-        dispatch_rms_norm<0, false>(x, weight, y, rows, hidden, eps);
+        dispatch_rms_norm_impl<0, false, false>(x, nullptr, weight, y, rows, hidden, eps);
     } else if (dtype_id == 1) {
-        if (round_before_weight) dispatch_rms_norm<1, true>(x, weight, y, rows, hidden, eps);
-        else dispatch_rms_norm<1, false>(x, weight, y, rows, hidden, eps);
+        if (round_before_weight) dispatch_rms_norm_impl<1, false, true>(x, nullptr, weight, y, rows, hidden, eps);
+        else dispatch_rms_norm_impl<1, false, false>(x, nullptr, weight, y, rows, hidden, eps);
     } else if (dtype_id == 2) {
-        if (round_before_weight) dispatch_rms_norm<2, true>(x, weight, y, rows, hidden, eps);
-        else dispatch_rms_norm<2, false>(x, weight, y, rows, hidden, eps);
+        if (round_before_weight) dispatch_rms_norm_impl<2, false, true>(x, nullptr, weight, y, rows, hidden, eps);
+        else dispatch_rms_norm_impl<2, false, false>(x, nullptr, weight, y, rows, hidden, eps);
+    }
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_fast_add_rms_norm(
+    const void* a, const void* b, const void* weight, void* y,
+    int64_t rows, int64_t hidden, float eps, int dtype_id,
+    int round_before_weight
+) {
+    if (rows <= 0 || hidden <= 0) return;
+    if (dtype_id == 0) {
+        dispatch_rms_norm_impl<0, true, false>(a, b, weight, y, rows, hidden, eps);
+    } else if (dtype_id == 1) {
+        if (round_before_weight) dispatch_rms_norm_impl<1, true, true>(a, b, weight, y, rows, hidden, eps);
+        else dispatch_rms_norm_impl<1, true, false>(a, b, weight, y, rows, hidden, eps);
+    } else if (dtype_id == 2) {
+        if (round_before_weight) dispatch_rms_norm_impl<2, true, true>(a, b, weight, y, rows, hidden, eps);
+        else dispatch_rms_norm_impl<2, true, false>(a, b, weight, y, rows, hidden, eps);
     }
     checkCudaErrors(cudaGetLastError());
 }

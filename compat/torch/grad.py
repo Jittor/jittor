@@ -356,11 +356,22 @@ def _try_rocm_clip_l2(grads, max_norm):
     return jt.core._try_rocm_clip_grad_l2(grads, tensor_type, max_norm, _clip_l2_source(len(grads)))
 
 
+_CLIP_STEP_CAPTURE = None
+_CLIP_CTX_FN = None
+
+
 def _clip_grad_norm_device(grads, max_norm, norm_type=2.0,
                            error_if_nonfinite=False, shard_reduce=False):
-    """Clip a list of gradient Vars without a host-side coefficient branch."""
-    # Keep the single-op eager route for ordinary FP32 batches: separate
-    # outputs on the two slots add graph construction and versioning overhead.
+    """Clip a list of gradient Vars without a host-side coefficient branch.
+
+    A per-gradient reduction is mathematically equivalent for finite p-norms,
+    but it creates one small CUDA reduction per parameter tensor. Transformers
+    commonly have hundreds of tensors, making those launches much more costly
+    than the single flat reduction used here. The device coefficient removes
+    the per-step D2H sync previously caused by ``total.item()``.
+    """
+    # Keep the single-op eager route for ordinary FP32 batches on ROCm:
+    # separate outputs on the two slots add graph construction and versioning overhead.
     if (jt.compiler.has_rocm and type(grads) is list and 2 <= len(grads) <= 128
             and not error_if_nonfinite
             and not shard_reduce and type(norm_type) in (int, float) and norm_type == 2
@@ -368,6 +379,30 @@ def _clip_grad_norm_device(grads, max_norm, norm_type=2.0,
         fast = _try_rocm_clip_l2(grads, float(max_norm))
         if fast is not None:
             return fast
+    global _CLIP_STEP_CAPTURE, _CLIP_CTX_FN
+    grads = [g for g in grads if isinstance(g, jt.Var)]
+    if (grads and not shard_reduce and not error_if_nonfinite
+            and float(norm_type) == 2.0):
+        eager_clip = getattr(jt.core, "_try_cuda_eager_clip_grad_norm", None)
+        if eager_clip is not None:
+            sc = _CLIP_STEP_CAPTURE
+            if sc is None:
+                from jittor._runtime import step_capture as sc
+                _CLIP_STEP_CAPTURE = sc
+            if not sc.active() and not sc.tracing():
+                get_ctx = _CLIP_CTX_FN
+                if get_ctx is None:
+                    from .context import get_install_context as get_ctx
+                    _CLIP_CTX_FN = get_ctx
+                target_var = get_ctx(jt).target_namespace.Var
+                res = eager_clip(grads, float(max_norm), 1e-6, target_var)
+                if res is not None:
+                    total, out_kind = res
+                    if out_kind == 1:
+                        return total.cast("float16")
+                    if out_kind == 2:
+                        return total.cast("bfloat16")
+                    return total
     total = _get_total_norm_device(grads, norm_type, error_if_nonfinite,
                                    shard_reduce=shard_reduce)
     _clip_grads_with_norm_device(grads, max_norm, total)

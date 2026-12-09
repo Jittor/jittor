@@ -402,5 +402,162 @@ class TestP1DirectInplaceCuda(unittest.TestCase):
         np.testing.assert_allclose(_to_np(base[2:6]), np.array([24, 26, 28, 30], dtype=np.float32), atol=1e-5)
 
 
+class TestP4CudaEagerAndFastOps(unittest.TestCase):
+    def test_p4_eager_clone_clip_grad_norm_and_module_params(self):
+        with _require_cuda():
+            self._run_p4_eager_clone_clip_and_params()
+
+    def _run_p4_eager_clone_clip_and_params(self):
+        # 1. Eager CUDA clone independence
+        src = torch.randn(32, 32, device="cuda", dtype=torch.float32)
+        jt.sync_all(True)
+        cloned = src.clone()
+        self.assertTrue(cloned.is_finished)
+        self.assertIs(type(cloned), torch.Tensor)
+        src_before = _to_np(src).copy()
+        with torch.no_grad():
+            cloned.add_(5.0)
+        np.testing.assert_array_equal(_to_np(src), src_before)
+        np.testing.assert_allclose(_to_np(cloned), src_before + 5.0, atol=1e-5)
+
+        # 2. Eager CUDA clip_grad_norm_ across dtypes + pending reader fallback
+        for dt, tol in [(torch.float32, 1e-4), (torch.float16, 1e-2), (torch.bfloat16, 5e-2), (torch.float64, 1e-6)]:
+            ps = [torch.nn.Parameter(torch.zeros((16, 16), device="cuda", dtype=dt)) for _ in range(4)]
+            for i, p in enumerate(ps):
+                p.grad = torch.full((16, 16), float(i + 1), device="cuda", dtype=dt)
+            jt.sync_all(True)
+            expected = float(np.sqrt(sum(((i + 1) ** 2) * 256 for i in range(4))))
+            norm = torch.nn.utils.clip_grad_norm_(ps, 2.0)
+            self.assertEqual(norm.dtype, dt)
+            np.testing.assert_allclose(float(norm.item()), expected, rtol=tol, atol=tol)
+            post = float(np.sqrt(sum(float(np.sum(_to_np(p.grad).astype(np.float64) ** 2)) for p in ps)))
+            np.testing.assert_allclose(post, 2.0, rtol=tol, atol=tol)
+
+        # Pending unsynced reader on a grad tensor must observe pre-clip values (safety fallback)
+        p_pend = torch.nn.Parameter(torch.zeros((8, 8), device="cuda", dtype=torch.float32))
+        p_pend.grad = torch.full((8, 8), 4.0, device="cuda", dtype=torch.float32)
+        jt.sync_all(True)
+        pending_read = p_pend.grad * 2.0  # intentionally unsynced
+        torch.nn.utils.clip_grad_norm_([p_pend], 1.0)
+        np.testing.assert_allclose(_to_np(pending_read), np.full((8, 8), 8.0, dtype=np.float32), atol=1e-5)
+
+        # 3. C++ Module.parameters() fast traversal parity including custom override fallback
+        class CustomRolesMod(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w = torch.nn.Parameter(torch.ones(4, device="cuda"))
+
+            def _var_roles(self):
+                return super()._var_roles()
+
+        class Block(torch.nn.Module):
+            def __init__(self, tied):
+                super().__init__()
+                self.lin = torch.nn.Linear(4, 4).cuda()
+                self.tied = tied
+                self.register_buffer("buf", torch.zeros(4, device="cuda"))
+                self.plain_tensor = torch.ones(4, device="cuda")
+
+        class Net(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.shared = torch.nn.Parameter(torch.randn(4, device="cuda"))
+                self.seq = torch.nn.Sequential(Block(self.shared), Block(self.shared))
+                self.ml = torch.nn.ModuleList([Block(self.shared)])
+
+        net = Net()
+        self.assertIs(type(net._collect_param_vars_fast(True, None)), list)
+        self.assertEqual([id(p) for p in net.parameters()], [id(p) for _, p in net.named_parameters()])
+        self.assertEqual([id(p) for p in net.parameters(recurse=False)], [id(net.shared)])
+        # Custom _var_roles cleanly falls back to None in C++ helper and matches named_parameters
+        custom = CustomRolesMod()
+        self.assertIsNone(custom._collect_param_vars_fast(True, None))
+        self.assertEqual([id(p) for p in custom.parameters()], [id(custom.w)])
+
+    def test_p4_bilinear_2x_add_rmsnorm_gelu_strided_reduce_and_batched_svd(self):
+        with _require_cuda():
+            self._run_p4_fast_kernels()
+
+    def _run_p4_fast_kernels(self):
+        import math
+        F = torch.nn.functional
+
+        with torch.no_grad():
+            # 1. Vectorized 2x bilinear interpolate parity across dtypes and edge shapes
+            for dt, tol in [(torch.float32, 1e-5), (torch.float16, 2e-3), (torch.bfloat16, 2e-2)]:
+                for h, w in [(1, 4), (4, 4), (7, 8), (16, 20)]:
+                    x = torch.randn(2, 3, h, w, device="cuda", dtype=dt)
+                    y_gpu = F.interpolate(x, scale_factor=2.0, mode="bilinear", align_corners=False)
+                    y_cpu = F.interpolate(x.float().cpu(), scale_factor=2.0, mode="bilinear", align_corners=False).to(dt)
+                    np.testing.assert_allclose(_to_np(y_gpu), _to_np(y_cpu), rtol=tol, atol=tol)
+
+            # 2. Fused add + rms_norm parity (with weight, without weight, retained sum safety)
+            for dt in (torch.float32, torch.float16, torch.bfloat16):
+                for hid in (128, 512, 2048, 4096, 5120, 777):
+                    xr = torch.randn(4, hid, device="cuda", dtype=dt)
+                    rr = torch.randn(4, hid, device="cuda", dtype=dt)
+                    wr = torch.randn(hid, device="cuda", dtype=dt)
+                    s_fin = xr + rr
+                    jt.sync_all(True)
+                    y_ref = F.rms_norm(s_fin, (hid,), wr, 1e-6)
+                    s_live = xr + rr
+                    y_fused = F.rms_norm(s_live, (hid,), wr, 1e-6)
+                    self.assertTrue(y_fused.is_finished)
+                    np.testing.assert_allclose(_to_np(y_fused), _to_np(y_ref), rtol=1e-5, atol=1e-5)
+                    # Retained pending s_live must still evaluate accurately afterward
+                    np.testing.assert_allclose(_to_np(s_live), _to_np(s_fin), rtol=1e-5, atol=1e-5)
+                    # Weightless
+                    y_ref_nw = F.rms_norm(s_fin, (hid,), None, 1e-6)
+                    y_fused_nw = F.rms_norm(xr + rr, (hid,), None, 1e-6)
+                    np.testing.assert_allclose(_to_np(y_fused_nw), _to_np(y_ref_nw), rtol=1e-5, atol=1e-5)
+
+            # 3. Precompiled fp32/fp16/bf16 GELU (strict fp32 <= 1e-6, 16-bit tanh.approx)
+            for dt, tol in [(torch.float32, 1e-6), (torch.float16, 2e-3), (torch.bfloat16, 2e-2)]:
+                xg = torch.randn(1024, 1024, device="cuda", dtype=dt)
+                jt.sync_all(True)
+                xs = _to_np(xg)[:4, :64]
+                for approx in ("none", "tanh"):
+                    yg = F.gelu(xg, approximate=approx)
+                    self.assertTrue(yg.is_finished)
+                    if approx == "none":
+                        ref = 0.5 * xs * (1.0 + np.vectorize(math.erf)(xs * 0.7071067811865476))
+                    else:
+                        ref = 0.5 * xs * (1.0 + np.tanh(0.7978845608028654 * (xs + 0.044715 * xs * xs * xs)))
+                    np.testing.assert_allclose(_to_np(yg)[:4, :64], ref, rtol=tol, atol=tol)
+
+            # 4. Strided non-last-dim reductions across dtypes, small dim_size, and NaN
+            for dt, tol in [(torch.float32, 1e-4), (torch.float16, 2e-2), (torch.bfloat16, 1e-1)]:
+                for dsz in (3, 37):
+                    xr = torch.randn(4, dsz, 65, device="cuda", dtype=dt)
+                    xnp = _to_np(xr)
+                    np.testing.assert_allclose(_to_np(xr.sum(dim=1)), xnp.sum(axis=1), rtol=tol, atol=tol)
+                    np.testing.assert_allclose(_to_np(xr.mean(dim=1)), xnp.mean(axis=1), rtol=tol, atol=tol)
+                    np.testing.assert_allclose(_to_np(xr.amax(dim=1)), xnp.max(axis=1), rtol=tol, atol=tol)
+                    np.testing.assert_allclose(_to_np(xr.amin(dim=1)), xnp.min(axis=1), rtol=tol, atol=tol)
+            xnan = torch.ones(2, 5, 40, device="cuda", dtype=torch.float32)
+            xnan[1, 2, 7] = float("nan")
+            self.assertTrue(np.isnan(_to_np(xnan.amax(dim=1))[1, 7]))
+            self.assertTrue(np.isnan(_to_np(xnan.amin(dim=1))[1, 7]))
+
+            # 5. Batched GPU SVD (square, tall, wide, and rank-deficient fallback)
+            for shape, rank_def in [((16, 128, 128), False), ((8, 96, 64), False), ((8, 64, 96), False), ((4, 128, 128), True)]:
+                if rank_def:
+                    a = torch.randn(shape[0], shape[1], 10, device="cuda") @ torch.randn(shape[0], 10, shape[2], device="cuda")
+                else:
+                    a = torch.randn(*shape, device="cuda")
+                u, s, vh = torch.linalg.svd(a, full_matrices=False)
+                anp, unp, snp, vhnp = _to_np(a), _to_np(u), _to_np(s), _to_np(vh)
+                k = min(shape[1], shape[2])
+                recon = np.max(np.abs(unp @ (snp[..., None] * vhnp) - anp)) / max(np.max(np.abs(anp)), 1e-6)
+                orth_u = np.max(np.abs(np.swapaxes(unp, -1, -2) @ unp - np.eye(k)))
+                orth_v = np.max(np.abs(vhnp @ np.swapaxes(vhnp, -1, -2) - np.eye(k)))
+                s_ref = np.linalg.svd(anp, compute_uv=False)
+                s_err = np.max(np.abs(snp - s_ref)) / max(np.max(s_ref), 1e-6)
+                self.assertLess(recon, 1e-4)
+                self.assertLess(orth_u, 1e-4)
+                self.assertLess(orth_v, 1e-4)
+                self.assertLess(s_err, 1e-4)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -248,6 +248,11 @@ EXTERN_LIB void cuda_fast_rms_norm(
     int64_t rows, int64_t hidden, float eps, int dtype_id,
     int round_before_weight = 1);
 
+EXTERN_LIB void cuda_fast_add_rms_norm(
+    const void* a, const void* b, const void* weight, void* y,
+    int64_t rows, int64_t hidden, float eps, int dtype_id,
+    int round_before_weight = 1);
+
 EXTERN_LIB void cuda_fast_silu(
     const void* x, void* y, int64_t n, int dtype_id);
 
@@ -336,6 +341,11 @@ EXTERN_LIB void cuda_fast_prelu(
 // dtype_id: 0=f32, 1=f16, 2=bf16, 3=i32, 4=i64, 5=bool
 EXTERN_LIB void cuda_fast_reduce_lastdim(
     const void* x, void* out, int64_t rows, int64_t width, int op, int dtype_id, int out_i64);
+
+// Non-last-dim contiguous block reduction: op 0=sum, 1=mean, 2=amax, 3=amin; dtype_id 0=f32,1=f16,2=bf16
+EXTERN_LIB void cuda_fast_reduce_strided(
+    const void* x, void* out, int64_t outer, int64_t dim_size, int64_t inner,
+    int op, int dtype_id);
 
 EXTERN_LIB void cuda_fast_var_std_lastdim_16f(
     const void* x, void* out, int64_t rows, int64_t width,
