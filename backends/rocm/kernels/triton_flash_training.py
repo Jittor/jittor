@@ -8,6 +8,7 @@ import fcntl
 import hashlib
 import json
 import math
+import re
 from pathlib import Path
 
 import jittor as jt
@@ -21,13 +22,16 @@ from jittor.nn.functional.attention import (
 from . import triton_causal as compiler
 
 
-_ABI = 'hcu-flash-training-v1'
+_ABI = 'hcu-flash-training-v2-split-buffer'
 
 
 def _layout(t):
     strides = t._storage_strides()
+    # Include offsets computed for masked rows, not just live elements.
+    extents = list(t.shape)
+    extents[2] += 127
     return (strides[-1] == 1 and all(0 <= s <= 2147483647 for s in strides)
-            and sum((n-1)*s for n,s in zip(t.shape,strides)) <= 2147483647)
+            and sum((n-1)*s for n,s in zip(extents,strides)) <= 2147483647 // 2)
 
 
 def _geometry(q,k,v,attn_mask,dropout_p,is_causal,scale,allow_reduced_precision,enable_gqa):
@@ -42,7 +46,7 @@ def _geometry(q,k,v,attn_mask,dropout_p,is_causal,scale,allow_reduced_precision,
     if (k.shape != v.shape or b != bk or d != dk or d not in (64,128)
             or min(b,h,hk,m,n) <= 0 or max(m,n)>4096 or h%hk
             or (not enable_gqa and h != hk) or b*h>65535
-            or q.numel()>2147483647 or k.numel()>2147483647
+            or max(b*h*(m+127)*d, b*hk*(n+127)*d)>2147483647//2
             or not all(_layout(t) for t in (q,k,v))):
         return None
     sf = 1/math.sqrt(d) if scale is None else scale
@@ -57,7 +61,7 @@ def _geometry(q,k,v,attn_mask,dropout_p,is_causal,scale,allow_reduced_precision,
 
 
 @lru_cache(maxsize=32)
-def _artifacts(dim,dtype,causal,root):
+def _variant(dim,dtype,causal,root,aligned):
     state=compiler._compiler_state()
     if state is None:
         return None
@@ -65,16 +69,24 @@ def _artifacts(dim,dtype,causal,root):
     from . import triton_flash_training_kernel as kernels
     narrow='*bf16' if dtype=='bfloat16' else '*fp16'
     result=[]
-    # Unlike exact-width inference, training keeps runtime strides and
-    # saves row log-sum-exp. For a 128-wide head, a 32-key forward tile
-    # lowers VGPR demand without changing the causal traversal limit.
-    key_tile = 32 if dim == 128 else 64
-    for fn,bm,bn in ((kernels.flash_attn_fwd_train,64,key_tile),
-                     (kernels.flash_attn_bwd_preprocess,64,0),
-                     # A smaller owner tile also halves both dK/dV
-                     # accumulators, avoiding private-memory spills.
-                     (kernels.flash_attn_bwd_dkdv,32,key_tile),
-                     (kernels.flash_attn_bwd_dq,64,32)):
+    # Keep an unaligned artifact for offset/foreign storage and arbitrary
+    # pitches; native launch selects the aligned variant only after checking
+    # the live storage addresses and strides. Smaller unaligned tiles limit
+    # address-register pressure without requiring vector alignment.
+    # Four-wave owners are faster for aligned loads. Keep eight waves
+    # for causal 128-wide dK/dV to bound register pressure.
+    if aligned:
+        fwd_bn = 64 if dim == 64 and not (causal and dtype == 'float16') else 32
+        configs = ((kernels.flash_attn_fwd_train,64,fwd_bn,4),
+                   (kernels.flash_attn_bwd_preprocess,64,0,4),
+                   (kernels.flash_attn_bwd_dkdv,32 if causal else 64,32,8 if causal and dim == 128 else 4),
+                   (kernels.flash_attn_bwd_dq,64,32,4))
+    else:
+        configs = ((kernels.flash_attn_fwd_train,16,16,4),
+                   (kernels.flash_attn_bwd_preprocess,64,0,4),
+                   (kernels.flash_attn_bwd_dkdv,16,16,4),
+                   (kernels.flash_attn_bwd_dq,16,16,4))
+    for fn,bm,bn,warps in configs:
         constants=dict(D=dim,BM=bm)
         if bn:
             constants.update(BN=bn,CAUSAL=causal)
@@ -90,8 +102,18 @@ def _artifacts(dim,dtype,causal,root):
                 signature[name]='fp32'
             else:
                 signature[name]='i32'
-        source=ASTSource(fn,signature,constexprs=constants)
-        options=dict(num_warps=4,num_stages=1,waves_per_eu=1)
+        attrs = {}
+        for i, name in enumerate(fn.arg_names):
+            if signature[name] == narrow:
+                attrs[i,] = [['tt.pointer_range', 32]]
+                if aligned:
+                    attrs[i,].append(['tt.divisibility', 16])
+            elif signature[name] == '*fp32' and not aligned:
+                attrs[i,] = [['tt.pointer_range', 32]]
+            elif aligned and name.endswith(('BS', 'HS', 'RS')):
+                attrs[i,] = [['tt.divisibility', 8]]
+        source=ASTSource(fn,signature,constexprs=constants,attrs=attrs)
+        options=dict(num_warps=warps,num_stages=1,waves_per_eu=1)
         try:
             identity=cache_key(source,backend,backend.parse_options(dict(options)),env_vars())
         except OSError as error:
@@ -111,7 +133,7 @@ def _artifacts(dim,dtype,causal,root):
             if manifest.is_file():
                 try:
                     artifact=compiler._metadata_tuple(directory,json.loads(manifest.read_text()),
-                        digest,dim,dtype,0,kernel_causal,bm,bn)
+                        digest,dim,dtype,0,kernel_causal,bm,bn,warps)
                 except (ValueError,OSError) as error:
                     compiler._warn_once('Rebuilding invalid HCU training cache: '+str(error))
             if artifact is None:
@@ -122,7 +144,7 @@ def _artifacts(dim,dtype,causal,root):
                     return None
                 meta=kernel.metadata
                 if (meta.target.arch!='gfx928' or int(meta.target.warp_size)!=64
-                        or int(meta.num_warps)!=4 or int(getattr(meta,'num_ctas',1))!=1
+                        or int(meta.num_warps)!=warps or int(getattr(meta,'num_ctas',1))!=1
                         or bool(getattr(meta,'launch_cooperative_grid',False))
                         or int(getattr(meta,'global_scratch_size',0))!=0
                         or int(getattr(meta,'profile_scratch_size',0))!=0
@@ -130,22 +152,40 @@ def _artifacts(dim,dtype,causal,root):
                         or bool(getattr(meta,'tensordesc_meta',[])) or not 0<=int(meta.shared)<=65536):
                     compiler._warn_once('Optional HCU training attention requires unsupported launch ABI')
                     return None
+                assembly = kernel.asm.get('amdgcn', '')
+                for field, expected in (('private_segment_fixed_size', 0),
+                                        ('vgpr_spill_count', 0), ('sgpr_spill_count', 0),
+                                        ('max_flat_workgroup_size', warps * 64)):
+                    if re.findall(r'^\s*\.' + field + r':\s*(\d+)\s*$', assembly, re.M) != [str(expected)]:
+                        compiler._warn_once('Optional HCU training attention declined: ' + field)
+                        return None
                 code=bytes(kernel.asm['hsaco'])
                 sha=hashlib.sha256(code).hexdigest()
                 payload=dict(abi=compiler._ABI,key=digest,arch='gfx928',dim_tile=dim,dtype=dtype,
-                    visit=0,causal=kernel_causal,bm=bm,bn=bn,warps=4,kernel_name=kernel.name,
+                    visit=0,causal=kernel_causal,bm=bm,bn=bn,warps=warps,kernel_name=kernel.name,
                     hsaco_size=len(code),hsaco_sha256=sha,shared=int(meta.shared))
                 compiler._atomic_write(directory/('kernel-'+sha+'.hsaco'),code)
                 compiler._atomic_write(manifest,(json.dumps(payload,sort_keys=True)+'\n').encode())
-                artifact=compiler._metadata_tuple(directory,payload,digest,dim,dtype,0,kernel_causal,bm,bn)
+                artifact=compiler._metadata_tuple(directory,payload,digest,dim,dtype,0,kernel_causal,bm,bn,warps)
             path,name,_,_,shared=artifact
-            result.append((path,name,bn if fn is kernels.flash_attn_bwd_dkdv else bm,shared))
+            result.append((path,name,bn if fn is kernels.flash_attn_bwd_dkdv else bm,shared,warps))
     return tuple(result)
 
 
+@lru_cache(maxsize=32)
+def _artifacts(dim,dtype,causal,root):
+    unaligned = _variant(dim,dtype,causal,root,False)
+    if unaligned is None:
+        return None
+    aligned = _variant(dim,dtype,causal,root,True)
+    return tuple(zip(unaligned, aligned or unaligned))
+
+
 def _call(q,k,v,saved,artifacts,scale):
-    paths,names,tiles,shared=map(list,zip(*artifacts))
-    return get_library_ops('hipblas').hipblas_triton_flash_train(q,k,v,saved,paths,names,tiles,shared,scale)
+    paths,names,tiles,shared,warps=map(list,zip(*(a for pair in artifacts for a in pair)))
+    if saved and not _layout(saved[0]):
+        saved = [saved[0].contiguous(), *saved[1:]]
+    return get_library_ops('hipblas').hipblas_triton_flash_train(q,k,v,saved,paths,names,tiles,shared,scale,warps)
 
 
 class _Backward(jt.Function):

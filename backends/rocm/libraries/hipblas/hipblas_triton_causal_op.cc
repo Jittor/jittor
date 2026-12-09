@@ -252,9 +252,9 @@ void check_training_layout(Var* x) {
     USER_CHECK(x->shape.size()==4 && x->storage_stride(3)==1);
     int64 span=0;
     for (int axis=0; axis<4; ++axis) {
-        const int64 stride=x->storage_stride(axis), extent=x->shape[axis]-1;
+        const int64 stride=x->storage_stride(axis), extent=x->shape[axis]-1+(axis==2?127:0);
         USER_CHECK(extent>=0 && stride>=0 && stride<=INT32_MAX
-            && (extent==0 || stride<=(INT32_MAX-span)/extent));
+            && (extent==0 || stride<=(INT32_MAX/2-span)/extent));
         span+=extent*stride;
     }
 }
@@ -262,9 +262,10 @@ void check_training_layout(Var* x) {
 
 HipblasTritonCausalOp::HipblasTritonCausalOp(Var* q, Var* k, Var* v,
         vector<Var*>&& saved, vector<string> paths, vector<string> names,
-        vector<int> tiles, vector<int> shared_sizes, double scale)
+        vector<int> tiles, vector<int> shared_sizes, double scale, vector<int> training_warps)
     : q(q), k(k), v(v), training(true), paths(std::move(paths)), names(std::move(names)),
-      tiles(std::move(tiles)), shared_sizes(std::move(shared_sizes)), scale(float(scale)) {
+      tiles(std::move(tiles)), shared_sizes(std::move(shared_sizes)),
+      training_warps(std::move(training_warps)), scale(float(scale)) {
     saved_output = lse = dout = second = third = delta = nullptr;
     USER_CHECK(saved.empty() || saved.size()==3);
     for (Var* x : {q,k,v}) check_training_layout(x);
@@ -275,14 +276,17 @@ HipblasTritonCausalOp::HipblasTritonCausalOp(Var* q, Var* k, Var* v,
         && k->shape[1]>0 && q->shape[1]>0 && q->shape[1]%k->shape[1]==0
         && q->shape[0]>0 && q->shape[2]>0 && k->shape[2]>0
         && q->shape[2]<=4096 && k->shape[2]<=4096
-        && q->num<=INT32_MAX && k->num<=INT32_MAX
+        && int64(q->shape[0])*q->shape[1]*(q->shape[2]+127)*q->shape[3]<=INT32_MAX/2
+        && int64(k->shape[0])*k->shape[1]*(k->shape[2]+127)*k->shape[3]<=INT32_MAX/2
         && int64(q->shape[0])*q->shape[1]<=65535 && std::isfinite(scale));
-    const size_t count=saved.empty()?1:3;
+    const size_t count=saved.empty()?2:6;
     USER_CHECK(this->paths.size()==count && this->names.size()==count
-        && this->tiles.size()==count && this->shared_sizes.size()==count);
+        && this->tiles.size()==count && this->shared_sizes.size()==count
+        && this->training_warps.size()==count);
     for (size_t i=0; i<count; ++i) {
         USER_CHECK(!this->paths[i].empty() && !this->names[i].empty()
-            && (this->tiles[i]==32 || this->tiles[i]==64 || this->tiles[i]==128)
+            && (this->tiles[i]==16 || this->tiles[i]==32 || this->tiles[i]==64 || this->tiles[i]==128)
+            && (this->training_warps[i]==4 || this->training_warps[i]==8)
             && this->shared_sizes[i]>=0 && this->shared_sizes[i]<=65536);
     }
     set_flag(OpFlags::_cpu,0);
@@ -324,11 +328,22 @@ void HipblasTritonCausalOp::run_training() {
     // Training modules must outlive every captured graph referring to them.
     // No eviction or device synchronization on the training launch path.
     void* scratch=nullptr;
+    // Validate actual addresses (including foreign and offset storage) at
+    // launch, not at graph construction. FP32 row state is not specialized
+    // for alignment. All narrow operands and runtime strides must qualify.
+    bool aligned=true;
+    for (Var* x : {q,k,v,saved_output,dout,result,second,third}) {
+        if (!x || x->dtype()==ns_float32) continue;
+        aligned &= reinterpret_cast<uintptr_t>(x->mem_ptr)%16==0;
+        for (int axis=0; axis<3; ++axis)
+            aligned &= x->storage_stride(axis)%8==0;
+    }
     auto launch=[&](int stage,int rows,int heads,void** params) {
+        stage=2*stage+int(aligned);
         auto& mod=module_for(c,Key(device,paths[stage],names[stage]),true);
         int tile=tiles[stage];
         check_hip(hipModuleLaunchKernel(mod.function,(rows+tile-1)/tile,heads,1,
-            256,1,1,shared_sizes[stage],stream,params,nullptr),"HCU Triton training attention launch");
+            training_warps[stage]*64,1,1,shared_sizes[stage],stream,params,nullptr),"HCU Triton training attention launch");
     };
     void *qp=q->mem_ptr,*kp=k->mem_ptr,*vp=v->mem_ptr;
     void *rp=result->mem_ptr,*sp=second->mem_ptr;

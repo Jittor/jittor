@@ -23,7 +23,7 @@ struct HipblasTritonCausalOp : Op {
     Var* delta;
     bool training = false;
     vector<string> paths, names;
-    vector<int> tiles, shared_sizes;
+    vector<int> tiles, shared_sizes, training_warps;
     float scale = 0;
     string binary_path, kernel_name;
     int length, heads, group, bm, warps, shared, key_length;
@@ -36,7 +36,8 @@ struct HipblasTritonCausalOp : Op {
     // @pybind(hipblas_triton_flash_train)
     // @attrs(multiple_outputs)
     HipblasTritonCausalOp(Var* q, Var* k, Var* v, vector<Var*>&& saved,
-        vector<string> paths, vector<string> names, vector<int> tiles, vector<int> shared_sizes, double scale);
+        vector<string> paths, vector<string> names, vector<int> tiles, vector<int> shared_sizes, double scale,
+        vector<int> training_warps);
     void run_training();
     const char* name() const override { return "hipblas_triton_causal"; }
     void infer_shape() override;
