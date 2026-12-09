@@ -529,6 +529,9 @@ include backends/rocm/runtime/driver.cc
 include backends/rocm/runtime/fast_ops/eager.cu
 include backends/rocm/runtime/fast_ops/eager.h
 include backends/rocm/runtime/fast_ops/eager_registration.h
+include backends/rocm/runtime/precompiled_ops/precompiled.cu
+include backends/rocm/runtime/precompiled_ops/precompiled.h
+include backends/rocm/runtime/precompiled_ops/precompiled_registration.h
 include docs/_myst_autodoc.py
 include docs/_static/architecture-layers-en.svg
 include docs/_static/architecture-layers-zh.svg
@@ -1149,6 +1152,8 @@ include src/runtime/ring_buffer.cc
 include src/runtime/ring_buffer.h
 include src/runtime/rng_state.cc
 include src/runtime/rng_state.h
+include src/runtime/rocm_precompiled_ops.cc
+include src/runtime/rocm_precompiled_ops.h
 include src/runtime/runtime.cc
 include src/runtime/runtime.h
 include src/runtime/submission_pipeline.h
