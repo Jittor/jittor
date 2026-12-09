@@ -118,6 +118,157 @@ static bool flat_coordinate_name(const string& name) {
     return name.find("_jt_flat_n") != string::npos || name.find("_jt_flat_c") != string::npos;
 }
 
+// Shape equality must survive reuse of the shape-agnostic fused JIT key.
+// Elementwise members have already made broadcasting explicit: all their
+// inputs and outputs have the same logical shape. Do not cross a reshape,
+// reindex, broadcast or any other shape-changing operator, nor compare the
+// concrete extents of the tensors present during compilation.
+struct FlatShapeProof {
+    OpCompiler* oc;
+    KernelIR* host;
+    unordered_map<Var*, Var*> parents;
+
+    Var* root(Var* v) {
+        auto it = parents.find(v);
+        if (it == parents.end() || it->second == v) return v;
+        return it->second = root(it->second);
+    }
+
+    FlatShapeProof(OpCompiler* oc, KernelIR* host) : oc(oc), host(host) {
+        for (auto* member : oc->op->ops) {
+            if (!member->is_op(op_ids::binary()) && !member->is_op(op_ids::unary())
+                    && !member->is_op(get_op_id("ternary"))) continue;
+            auto* out = member->output(0);
+            for (auto& edge : member->_inputs) {
+                if (edge.is_control() || !edge.node->is_var()) continue;
+                auto* in = edge.node->var();
+                if (in->shape.size() == out->shape.size())
+                    parents[root(in)] = root(out);
+            }
+        }
+    }
+
+    // Resolve a host shape parameter to the exact graph variable and axis.
+    // A range may have been renamed by the metadata-sharing pass.
+    Var* shape_source(const string& name, int axis) {
+        auto* def = host->find_define(name);
+        if (!def || !def->has_attr(kir::rvalue)) return nullptr;
+        const auto& rv = def->attrs[kir::rvalue];
+        const string suffix = "->shape[" + S(axis) + "]";
+        if (!endswith(rv, suffix)) return nullptr;
+        uint op_id, var_id; Op* member; Var* var;
+        if (!oc->try_get_op_var_by_name(rv.substr(0, rv.size()-suffix.size()),
+                    op_id, var_id, member, var)) return nullptr;
+        return root(var);
+    }
+};
+
+static string compact_index(string s) {
+    s.erase(std::remove_if(s.begin(), s.end(), [](char c) {
+        return isspace((unsigned char)c);
+    }), s.end());
+    return s;
+}
+
+// Prove the numerator is a row-major linearization of complete, unsplit
+// enclosing loops. Check each quotient's divisor against the corresponding
+// loop bound by graph identity, not a coincidentally equal runtime value.
+// Coordinate definitions alone are rewritten: the IR's dead-code pass then
+// removes the quotient chain and its unused formal/actual parameters.
+static void cancel_flat_decodes(KernelIR* func, FlatShapeProof& proof) {
+    vector<KernelIR*> starts;
+    func->dfs([&](unique_ptr<KernelIR>& stmt) {
+        if (stmt->type != KernelIRType::define || !stmt->has_attr(kir::rvalue)) return;
+        const auto& name = stmt->attrs[kir::lvalue];
+        if (name.find("_jt_flat_n") != string::npos
+                && endswith(strip(stmt->attrs[kir::rvalue]), "_i"))
+            starts.push_back(stmt.get());
+    });
+    for (auto* start : starts) {
+        const auto& name = start->attrs[kir::lvalue];
+        auto marker = name.find("_jt_flat_n");
+        string prefix = name.substr(0, marker);
+        string suffix = name.substr(marker + strlen("_jt_flat_n"));
+        if (suffix.empty() || suffix.find_first_not_of("0123456789") != string::npos) continue;
+        int rank = stoi(suffix) + 1;
+        if (rank < 2 || rank > 32) continue;
+        auto* index = start->find_define(strip(start->attrs[kir::rvalue]));
+        if (!index || index->father != start->father || !index->has_attr(kir::rvalue)) continue;
+        vector<string> ranges(rank), strides(rank), ids(rank);
+        bool valid = true;
+        int count = 0;
+        for (auto* loop = start->father; loop && loop != func; loop = loop->father) {
+            if (loop->type != KernelIRType::loop) continue;
+            ++count;
+            if (loop->has_attr(kir::split_id) || loop->inner.size() != 3
+                    || !loop->has_attr(kir::rvalue) || !loop->has_attr(kir::lvalue)) { valid = false; break; }
+            const auto& id = loop->attrs[kir::lvalue];
+            if (!startswith(id, "id") || id.size() <= 2
+                    || id.find_first_not_of("0123456789", 2) != string::npos) { valid = false; break; }
+            int d = stoi(id.substr(2));
+            if (d >= rank || !ids[d].empty() || loop->inner[0]->get_attr(kir::rvalue) != "0"
+                    || loop->inner[2]->get_attr(kir::code) != id + "++;") { valid = false; break; }
+            ids[d] = id;
+            ranges[d] = loop->attrs[kir::rvalue];
+        }
+        if (!valid || count != rank) continue;
+        // The generated index must contain exactly one term for each axis,
+        // with a stride defined by the exact suffix product of loop bounds.
+        auto terms = split(compact_index(index->attrs[kir::rvalue]), "+");
+        for (const auto& term : terms) {
+            if (term.empty() || term == "0") continue;
+            auto factors = split(term, "*");
+            if (factors.size() != 2) { valid = false; break; }
+            auto it = std::find(ids.begin(), ids.end(), factors[0]);
+            if (it == ids.end()) { valid = false; break; }
+            auto& stride = strides[it - ids.begin()];
+            if (!stride.empty()) { valid = false; break; }
+            stride = factors[1];
+        }
+        for (int d = rank - 1; valid && d >= 0; --d) {
+            auto* def = start->find_define(strides[d]);
+            if (!def || def->father != func || !def->has_attr(kir::rvalue)) { valid = false; break; }
+            string expected = d == rank - 1 ? "1" : strides[d+1] + "*" + ranges[d+1];
+            if (compact_index(def->attrs[kir::rvalue]) != expected) valid = false;
+        }
+        if (!valid) continue;
+        vector<KernelIR*> coords(rank, nullptr);
+        for (int d = rank - 1; valid && d >= 0; --d) {
+            string n = prefix + "_jt_flat_n" + S(d);
+            string c = prefix + "_jt_flat_c" + S(d);
+            string expected = n;
+            if (d > 0) {
+                string prev = prefix + "_jt_flat_n" + S(d-1);
+                auto* q = start->find_define(prev);
+                if (!q || q->father != start->father || !q->has_attr(kir::rvalue)) { valid = false; break; }
+                auto parts = split(compact_index(q->attrs[kir::rvalue]), "/");
+                if (parts.size() != 2 || parts[0] != n) { valid = false; break; }
+                auto* extent = proof.shape_source(parts[1], d);
+                if (parts[1] != ranges[d] && (!extent || extent != proof.shape_source(ranges[d], d))) {
+                    valid = false; break;
+                }
+                expected += "-" + prev + "*" + parts[1];
+            }
+            auto* coord = start->find_define(c);
+            // Unused coordinates may already have been eliminated.
+            if (!coord) continue;
+            if (coord->father != start->father || !coord->has_attr(kir::rvalue)
+                    || compact_index(coord->attrs[kir::rvalue]) != expected) { valid = false; break; }
+            coords[d] = coord;
+        }
+        if (!valid) continue;
+        for (int d = 0; d < rank; ++d)
+            if (coords[d]) coords[d]->attrs[kir::rvalue] = ids[d];
+        // Remove dead numerators now, before reciprocal lowering would add
+        // launch arguments for a chain that no longer has consumers.
+        auto* scope = start->father;
+        for (int d = 0; d < rank; ++d) {
+            auto* q = scope->find_define(prefix + "_jt_flat_n" + S(d));
+            if (q && q->father == scope && q->find_used().empty()) q->erase();
+        }
+    }
+}
+
 // Lower the explicit quotient chains from the elementwise templates. Only
 // divisors passed as live kernel arguments are eligible; all
 // other expressions retain ordinary division. The reciprocal travels by value
@@ -791,6 +942,12 @@ void ParallelPass::run() {
         ASSERT(func->children.size() == 1 ||
                func->children[func->children.size() - 2]->type != KernelIRType::loop);
 
+#ifdef IS_ROCM
+        if (op->execution_backend() == BackendId::Rocm) {
+            FlatShapeProof proof(pm->oc, ir);
+            cancel_flat_decodes(func.get(), proof);
+        }
+#endif
         // Walk down the loop nest, collecting the ranges and strides of the
         // outermost `max_parallel_depth` loops. Stop at the first loop whose
         // header we do not recognise.
@@ -957,6 +1114,10 @@ void ParallelPass::run() {
         new_func->swap(*func, true);
         new_block.swap(*call, true);
 
+#ifdef IS_ROCM
+        if (op->execution_backend() == BackendId::Rocm)
+            needs_flat_div |= lower_flat_divisions(func.get(), call.get());
+#endif
         auto code = func->to_string();
         bool has_atomic = code.find("atomic") != string::npos;
         if (!fix_thread_num) {
@@ -990,10 +1151,6 @@ void ParallelPass::run() {
                     tn0->attrs[kir::rvalue] = "std::min(NanoVector::get_nbits(" + range + "-1)-1, 30)";
                     p1->attrs[kir::rvalue] = "(int)std::max(std::min((" + range + "+" + block + "-1)/" + block
                         + ", (int64)std::max(thread_num/" + block + ", 1)), (int64)1)";
-#ifdef IS_ROCM
-                    if (op->execution_backend() == BackendId::Rocm)
-                        needs_flat_div |= lower_flat_divisions(func.get(), call.get());
-#endif
                     if (vectorize_flat_loops)
                         vectorize_flat_loop(ir, func.get(), call.get(), total_range, pm);
                 }
