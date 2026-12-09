@@ -1238,10 +1238,12 @@ int cuda_fast_svd_batched_f32(
         const long long sS = static_cast<long long>(K);
         const long long sU_cs = static_cast<long long>(m_cs) * K;
         const long long sV_cs = static_cast<long long>(n_cs) * K;
+        const float* probe_u = (M <= N) ? Vh : U;
+        const float* probe_v = (M <= N) ? U : Vh;
         int lwork_probe = 0;
         if (g_cusolver.sgesvda_buf(
                 h, 1, ki, m_cs, n_cs,
-                A, m_cs, sA, S, sS, Vh, m_cs, sU_cs, U, n_cs, sV_cs,
+                A, m_cs, sA, S, sS, probe_u, m_cs, sU_cs, probe_v, n_cs, sV_cs,
                 &lwork_probe, static_cast<int>(chunk_cap)) == 0
                 && lwork_probe > 0
                 && static_cast<size_t>(lwork_probe) * sizeof(float) <= kMaxWorkBytes) {
@@ -1264,7 +1266,7 @@ int cuda_fast_svd_batched_f32(
                     if (cb != static_cast<int>(chunk_cap)) {
                         if (g_cusolver.sgesvda_buf(
                                 h, 1, ki, m_cs, n_cs,
-                                A, m_cs, sA, S, sS, Vh, m_cs, sU_cs, U, n_cs, sV_cs,
+                                A, m_cs, sA, S, sS, probe_u, m_cs, sU_cs, probe_v, n_cs, sV_cs,
                                 &lwork, cb) != 0 || lwork > lwork_probe) {
                             all_ok = false;
                             break;

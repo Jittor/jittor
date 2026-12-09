@@ -1307,6 +1307,8 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
                     && !single_cand->flag(OpFlags::_manual_device)
                     && match_precompiled_single_cuda_op(single_cand, precompiled_in_plan)
                     && precompiled_in_plan.a && precompiled_in_plan.out
+                    && precompiled_in_plan.a->mem_ptr && precompiled_in_plan.out->mem_ptr
+                    && !precompiled_in_plan.out->flag(VarFlags::_host_resident)
                     && precompiled_in_plan.a->storage_offset_bytes == 0
                     && precompiled_in_plan.out->storage_offset_bytes == 0
                     && precompiled_in_plan.a->mem_ptr != precompiled_in_plan.out->mem_ptr) {
@@ -1875,7 +1877,7 @@ static bool match_precompiled_single_cuda_op(Op* op, PrecompiledDesc& d) {
         auto* rop = static_cast<ReduceOp*>(op);
         Var* x = rop->x;
         Var* y = rop->y;
-        if (!x->is_contiguous() || x->num <= 0 || y->num <= 0) return false;
+        if (!x->is_contiguous() || !y->is_contiguous() || x->num <= 0 || y->num <= 0) return false;
         const int rank = (int)x->shape.size();
         if (rank <= 0 || rank > 30) return false;
         const uint32 mask = rop->reduce_mask;

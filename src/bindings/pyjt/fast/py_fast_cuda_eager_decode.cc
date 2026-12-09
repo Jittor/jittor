@@ -615,14 +615,15 @@ PyObject* cuda_eager_rms_norm(PyObject* x, PyObject* weight, double eps, bool ro
                 || (!pending->is_stop_grad() && !pending->flag(VarFlags::_requires_grad_disabled))))
             return none();
         auto* bop = dynamic_cast<BinaryOp*>(pending->input());
-        if (!bop || bop->ns != ns_add || !bop->x || !bop->y) return none();
+        if (!bop || bop->ns != ns_add || bop->layout_value || !bop->x || !bop->y) return none();
         auto ready_input = [&](Var* v) -> bool {
             if (!v->mem_ptr || !v->is_finished() || v->flag(VarFlags::_execution_failed)
                     || !v->allocator || !v->allocator->is_cuda()
                     || !v->is_contiguous() || v->storage_offset_bytes != 0
                     || v->device_id < 0 || v->num <= 0)
                 return false;
-            if (!no_grad_mode && !v->is_stop_grad() && !v->flag(VarFlags::_requires_grad_disabled))
+            if (!no_grad_mode && (v->autograd_alias
+                    || (!v->is_stop_grad() && !v->flag(VarFlags::_requires_grad_disabled))))
                 return false;
             return v->dtype() == pending->dtype() && v->shape == pending->shape;
         };
@@ -1983,6 +1984,11 @@ PyObject* cuda_eager_clone(PyObject* x_obj, PyObject* result_type) {
     Var* xv = nullptr;
     int dev_id = -1;
     if (!can_eager_cuda_var(x_obj, xv, dev_id, true) || dev_id < 0 || dev_id >= 64)
+        Py_RETURN_NONE;
+    if (xv->storage_offset_bytes != 0
+            || xv->flag(VarFlags::_execution_failed)
+            || xv->flag(VarFlags::_host_resident)
+            || (!runtime_flag_no_grad() && GET_RAW_PTR(VarHolder, x_obj)->get_requires_grad()))
         Py_RETURN_NONE;
     if (xv->placement.explicit_backend && xv->placement.device.backend != BackendId::Cuda)
         Py_RETURN_NONE;
