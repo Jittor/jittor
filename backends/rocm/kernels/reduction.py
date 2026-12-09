@@ -2,7 +2,8 @@
 
 A full scalar reduction uses bounded block partials. For contiguous reduction
 axes the logical tensor is [outer, reduced, inner]. Last-axis rows use
-independent subgroups; interior axes read coalesced column tiles and reduce
+independent subgroups or bounded block partials for a few wide rows;
+interior axes read coalesced column tiles and reduce
 bounded chunks in a second pass. No global atomic reductions or transposes.
 """
 from functools import lru_cache
@@ -90,6 +91,62 @@ CHECK(hipGetLastError()==hipSuccess);
 ''' % dict(start=start,stop=stop,group=group,scale='float(1.0/width)' if mean else '1.f')
 
 
+_WIDE_TILE = 1024
+_WIDE_BLOCK_BUDGET = 2048
+
+
+def _wide_row_splits(rows, width):
+    if rows > 64 or width < 16384 or (rows == 1 and width >= (1 << 23)):
+        return 1
+    return min((width + _WIDE_TILE - 1) // _WIDE_TILE, _WIDE_BLOCK_BUDGET // rows)
+
+
+@lru_cache(maxsize=4)
+def _wide_row_source(mean):
+    return r'''
+__global__ __launch_bounds__(256) static void hip_reduce_wide_partials(
+        const float* x, float* partial, unsigned width, float scale) {
+    constexpr unsigned tile = %(tile)d, pack = 4;
+    const unsigned tid = threadIdx.x;
+    const float* src = x + uint64_t(blockIdx.y) * width;
+    const unsigned head = ((16 - (reinterpret_cast<uintptr_t>(src) & 15)) & 15) / sizeof(float);
+    const unsigned packed_end = width - (width-head) %% pack;
+    float a=0.f,b=0.f,c=0.f,d=0.f;
+    for (unsigned base=head+blockIdx.x*tile; base<packed_end; base+=gridDim.x*tile) {
+        const unsigned i = base+tid*pack;
+        if (i<packed_end) {
+            float lanes[pack];
+            __builtin_memcpy(lanes, __builtin_assume_aligned(src+i,16), 16);
+            a+=lanes[0]*scale; b+=lanes[1]*scale; c+=lanes[2]*scale; d+=lanes[3]*scale;
+        }
+    }
+    if (blockIdx.x==0) {
+        if (tid<head) a+=src[tid]*scale;
+        if (tid<width-packed_end) b+=src[packed_end+tid]*scale;
+    }
+    const float sum=hip_reduce_block((a+b)+(c+d));
+    if (tid==0) partial[blockIdx.y*gridDim.x+blockIdx.x]=sum;
+    return;
+}
+__global__ __launch_bounds__(256) static void hip_reduce_wide_finish(
+        const float* partial, float* y, unsigned splits) {
+    const float* src=partial+blockIdx.x*splits;
+    float sum=0.f;
+    for (unsigned i=threadIdx.x; i<splits; i+=256) sum+=src[i];
+    sum=hip_reduce_block(sum);
+    if (threadIdx.x==0) y[blockIdx.x]=sum;
+    return;
+}
+const unsigned rows=out1->shape[0], splits=out1->shape[1];
+const unsigned width=in0->num/rows;
+hip_reduce_wide_partials<<<dim3(splits, rows),256>>>(in0_p,out1_p,width,%(scale)s);
+CHECK(hipGetLastError()==hipSuccess);
+hip_reduce_wide_finish<<<rows,256>>>(out1_p,out0_p,splits);
+CHECK(hipGetLastError()==hipSuccess);
+return;
+''' % dict(tile=_WIDE_TILE, scale='float(1.0/width)' if mean else '1.f')
+
+
 @lru_cache(maxsize=32)
 def _middle_source(rank,start,stop,mean):
     return r'''
@@ -136,7 +193,7 @@ CHECK(hipGetLastError()==hipSuccess);
 
 
 def _geometry(x, axes, mean, keepdim):
-    if not isinstance(x, jt.Var) or not (1 << 19) <= x.numel() <= 0x7fffffff:
+    if not isinstance(x, jt.Var) or not (1 << 14) <= x.numel() <= 0x7fffffff:
         return None
     if (dtype_name(x.dtype) != 'float32' or jt.flags.amp_reg
             or jt.flags.compile_options or x.compile_options
@@ -164,16 +221,18 @@ def _geometry(x, axes, mean, keepdim):
     # A two-stage accelerator kernel and Python dispatch do not pay off on
     # small reductions. Many short rows are the exception: the generated
     # generic kernel has particularly inefficient contended atomics there.
-    if prod(shape) < (1 << 22) and not (inner == 1 and red <= 32 and outer >= 16384):
-        return None
-    if outer*inner == 1 and prod(shape) < (1 << 23):
-        return None
-    if outer*inner > 1:
-        if inner == 1:
-            if outer < 128 or red > 8192:
-                return None
-        elif (inner < 32 or red < 16 or (red+63)//64 * outer*inner > (1 << 23)):
+    if not (inner == 1 and _wide_row_splits(outer, red) > 1):
+        if x.numel() < (1 << 22) and not (inner == 1 and red <= 32 and outer >= 16384
+                                          and x.numel() >= (1 << 19)):
             return None
+        if outer*inner == 1 and x.numel() < (1 << 23):
+            return None
+        if outer*inner > 1:
+            if inner == 1:
+                if outer < 128 or red > 8192:
+                    return None
+            elif (inner < 32 or red < 16 or (red+63)//64 * outer*inner > (1 << 23)):
+                return None
     kept=shape[:first]+(1,)*(last-first)+shape[last:]
     out=kept if keepdim else shape[:first]+shape[last:]
     return shape, kept, out, first, last, outer, red, inner
@@ -184,14 +243,24 @@ def supports_axis_reduce(x, axes, mean=False, keepdim=False):
 
 
 def supports_full_reduce(x, divisor=None):
-    if (not isinstance(x,jt.Var) or x.numel() < (1 << 23)
+    if (not isinstance(x,jt.Var) or not x.ndim
             or (divisor is not None and divisor!=x.numel())):
+        return False
+    # Below the existing full-reduction threshold, only route a single
+    # physical wide row; leave flattening of many short rows to the fuser.
+    n = x.numel()
+    if n < (1 << 23) and not n == x.shape[-1] >= (1 << 14):
         return False
     return supports_axis_reduce(x, tuple(range(x.ndim)), divisor is not None)
 
 
 def _execute(x, geometry, mean):
     shape,_,output,first,last,outer,red,inner=geometry
+    splits = _wide_row_splits(outer, red) if inner == 1 else 1
+    if splits > 1:
+        out, _ = jt.code([output, (outer, splits)], ['float32', 'float32'], [x],
+                         cuda_header=_HEADER, cuda_src=_wide_row_source(mean), backend='rocm')
+        return out
     if outer*inner==1:
         n=int(x.numel());blocks=min(2048,(n+1023)//1024)
         out,_=jt.code([output,(blocks,)],['float32','float32'],[x],

@@ -185,6 +185,66 @@ def test_small_rows_and_explicit_decline_conditions():
             assert not reduction.supports_axis_reduce(x,(2,))
 
 
+@pytest.mark.parametrize('shape', [(151936,), (3, 65537), (64, 262145)])
+@pytest.mark.parametrize('mean', [False, True])
+def test_small_batch_wide_row_reduction(shape, mean):
+    rng = np.random.default_rng(93)
+    raw = rng.uniform(-1, 1, shape).astype('float32')
+    function = jt.mean if mean else jt.sum
+    with jt.no_grad():
+        # Contiguous view starting at a non-vector-aligned address.
+        backing = np.empty(raw.size + 1, dtype='float32')
+        backing[0] = np.nan
+        backing[1:] = raw.ravel()
+        x = jt.array(backing)[1:].reshape(shape).sync()
+        axes = (x.ndim - 1,)
+        assert reduction.supports_axis_reduce(x, axes, mean=mean, keepdim=True)
+        out = function(x, dims=axes, keepdims=True).sync()
+        assert out.location() == 'device' and not out.requires_grad
+        ref = (np.mean if mean else np.sum)(raw, axis=-1, dtype='float64', keepdims=True)
+        np.testing.assert_allclose(out.numpy(), ref, rtol=2e-5, atol=3e-7 if mean else 4e-4)
+
+
+def test_small_batch_wide_row_nonfinite_gradient_and_replay():
+    width = 65537
+    raw = np.zeros((5, width), dtype='float32')
+    raw[0, [0, -1]] = [np.inf, -np.inf]
+    raw[1, -1] = np.nan
+    raw[2, width//2] = np.inf
+    raw[3, 0] = -np.inf
+    # Large but with headroom for the last rounding at each tree level.
+    large = np.finfo('float32').max / 2
+    raw[4] = large
+    x = jt.array(raw).start_grad().sync()
+    assert reduction.supports_axis_reduce(x, (1,), mean=True)
+    mean = x.mean(-1)
+    seed = np.array([1, -2, 3, -4, 5], dtype='float32')
+    _, (dx,) = jt.autograd.functional.vjp(lambda u: u.mean(-1), (x,), (jt.array(seed),))
+    assert dx.sync().location() == mean.sync().location() == 'device'
+    np.testing.assert_allclose(dx.numpy(), np.broadcast_to(seed[:, None] / width, raw.shape), rtol=1e-6)
+    np.testing.assert_allclose(mean.numpy(), [np.nan, np.nan, np.inf, -np.inf, large], rtol=2e-6)
+
+    with jt.no_grad(), jt.flag_scope(auto_graph_replay=0, backend_fallback='error'):
+        def sum_and_mean(u):
+            # The dispatch only owns materialized inputs; capture_step stamps
+            # live input slots from the materialized tensors passed below.
+            assert reduction.supports_axis_reduce(u, (1,))
+            return u.sum(1), u.mean(1, keepdims=True)
+
+        cap = jt.capture_step(sum_and_mean, record=True)
+        try:
+            for i in range(7):
+                data = (np.arange(5) + i).astype('float32')
+                u = jt.array(np.broadcast_to(data[:, None], raw.shape).copy()).sync()
+                total, average = cap(u)
+                assert total.sync().location() == average.sync().location() == 'device'
+                np.testing.assert_array_equal(total.numpy(), data * width)
+                np.testing.assert_allclose(average.numpy(), data[:, None], rtol=2e-6)
+            assert cap.stats['graph'] > 0, cap.graph_refused
+        finally:
+            cap.invalidate()
+
+
 def test_dispatch_overrides_and_no_full_join_semantics_change():
     with jt.no_grad():
         x=jt.ones((2048,4096)).sync()

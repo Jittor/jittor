@@ -524,6 +524,105 @@ def test_arg_reduction_vocabulary_width_and_scalar():
     assert_device_value(selected, np.array(8))
 
 
+@pytest.mark.parametrize('rows,width', [(1, 151936), (3, 65537), (17, 4096), (64, 262145)])
+@pytest.mark.parametrize('dtype', ['float32', 'float64', 'int32', 'int64'])
+@pytest.mark.parametrize('minimum', [False, True])
+def test_wide_arg_reduction_preserves_first_extremum(rows, width, dtype, minimum):
+    # Odd widths exercise varying vector alignments. Integer extrema differ
+    # by one even beyond FP32's (or FP64's, for int64) exact integer range.
+    base = {'int64': 1 << 56, 'int32': 1 << 28, 'float64': 1.0, 'float32': 0.0}[dtype]
+    better = base - 1 if minimum else base + 1
+    if dtype == 'float64':
+        better = np.nextafter(base, better)
+    raw = np.full((rows, width), base, dtype=dtype)
+    raw[:, [1023, 1024, width-1]] = better
+    if dtype.startswith('float') and rows > 1:
+        raw[1] = 0
+        raw[1, 0] = -0.
+        nan_bits = ([0x7fc00044, 0xffc01122] if dtype == 'float32'
+                    else [0x7ff8000000000044, 0xfff8000000001122])
+        unsigned = 'uint32' if dtype == 'float32' else 'uint64'
+        nans = np.array(nan_bits, dtype=unsigned).view(dtype)
+        raw[2, [-2, -1]] = nans
+        if rows > 3:
+            raw[3, [width//2, -1]] = nans
+            raw[4, [0, -1]] = nans
+    with jt.no_grad():
+        x = jt.array(raw, dtype=dtype)
+        ids, vals = jt.arg_reduce(x, 'min' if minimum else 'max', -1, False)
+        want = (np.argmin if minimum else np.argmax)(raw, axis=-1)
+        chosen = raw[np.arange(rows), want]
+        assert_device_value(ids, want)
+        assert vals.sync().location() == 'device'
+        bits = f'uint{raw.itemsize * 8}'
+        np.testing.assert_array_equal(vals.numpy().view(bits), chosen.view(bits))
+
+
+@pytest.mark.parametrize('minimum', [False, True])
+def test_wide_segmented_arg_reduction_handles_live_offsets(minimum):
+    # A segment wider than the nominal tile grid, dynamically empty segments,
+    # and guard values outside the offsets that must never participate.
+    width = 65537
+    raw = np.full((3, width), -np.inf if minimum else np.inf, dtype='float32')
+    fn = get_library_ops('rocprim').rocm_arg_reduce
+    op = 'minimum' if minimum else 'maximum'
+    with jt.no_grad(), jt.flag_scope(auto_graph_replay=0):
+        cap = jt.capture_step(lambda x, offsets: fn(x, offsets, op, False), record=True)
+        try:
+            for i in range(7):
+                start, boundary, end = 1+i, width*2+i, width*3-9+i
+                offsets = np.array([start, boundary, boundary, end] if i % 2
+                                   else [start, start, boundary, end], dtype='int32')
+                data = raw.copy()
+                data.flat[start:end] = 0
+                data.flat[[boundary-2, boundary-1, end-1]] = -1 if minimum else 1
+                ids, vals = cap(jt.array(data), jt.array(offsets))
+                first = boundary-2-start
+                expected = [first, -1, end-1-boundary] if i % 2 else [-1, first, end-1-boundary]
+                assert_device_value(ids, np.asarray(expected))
+                assert_device_value(vals, (np.asarray(expected) >= 0) * (-1 if minimum else 1))
+            assert cap.stats['graph'] > 0, cap.graph_refused
+        finally:
+            cap.invalidate()
+
+
+def test_wide_arg_reduction_through_torch_shim():
+    from _helpers.child_process import run_child_script
+
+    result = run_child_script(r'''
+import numpy as np
+import torch
+from jittor._runtime import forbid_backend_fallbacks
+
+raw = np.zeros((3, 65537), dtype='float32')
+raw[:, [1023, 1024]] = 4
+raw[:, [-2, -1]] = -2
+raw[1, [2000, -1]] = np.nan
+with torch.no_grad(), forbid_backend_fallbacks():
+    x = torch.tensor(raw, dtype=torch.float32, device='cuda')
+    for op, reference in ((torch.argmax, np.argmax), (torch.argmin, np.argmin)):
+        ids = op(x, dim=-1, keepdim=True)
+        assert ids.is_cuda and ids.dtype == torch.int64
+        np.testing.assert_array_equal(ids.cpu().numpy(), reference(raw, axis=-1, keepdims=True))
+''', env={'JITTOR_TORCH_SHIM': '1', 'REAL_TORCH_SITE': ''}, text=True, merge_stderr=True)
+    assert result.returncode == 0, result.stdout
+
+
+def test_wide_arg_reduce_backward_scatters_to_first_tie():
+    width = 65537
+    raw = np.zeros((3, width), dtype='float32')
+    raw[0, [1023, 1024]] = 1
+    raw[1, [width//2, -1]] = 2
+    raw[2, [-2, -1]] = 3
+    x = jt.array(raw).start_grad()
+    _, selected = jt.argmax(x, -1)
+    seed = jt.array([2., -3., 4.])
+    dx = jt.grad((selected * seed).sum(), x)
+    want = np.zeros_like(raw)
+    want[np.arange(3), raw.argmax(-1)] = np.array([2., -3., 4.])
+    assert_device_value(dx, want)
+
+
 def test_public_matmul_training_steps_match_numpy():
     inputs = (np.arange(12).reshape(4, 3) / 12).astype("float32")
     target = (inputs @ np.array([[1.0], [-2.0], [3.0]], dtype="float32"))

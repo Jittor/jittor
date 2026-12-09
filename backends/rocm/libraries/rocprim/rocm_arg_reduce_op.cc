@@ -1,5 +1,7 @@
+#ifdef IS_ROCM
 #include "rocm_arg_reduce_op.h"
 #include "arg_reduce.h"
+#include "core/executor.h"
 #include "core/var.h"
 #include "ops/composite/arg_reduce_op.h"
 #include "ops/composite/op_capability.h"
@@ -56,8 +58,13 @@ void RocmArgReduceOp::run() {
         : x->dtype() == ns_float64 ? RocprimScanType::Float64
         : x->dtype() == ns_int32 ? RocprimScanType::Int32 : RocprimScanType::Int64;
     auto stream = static_cast<hipStream_t>(backend_ops(BackendId::Rocm).compute_stream(values->device_id));
-    auto status = rocm_arg_reduce(x->mem_ptr, offsets->ptr<int>(), int(values->num), int(x->shape[x->shape.size() - 1]),
-        values->mem_ptr, indices->ptr<int>(), dtype, operation == ns_minimum, stream);
+    const int rows = int(values->num), width = int(x->shape[x->shape.size() - 1]);
+    const int tiles = rocm_arg_reduce_tiles(rows, width);
+    auto scratch = tiles > 1
+        ? runtime_executor().alloc_temp(size_t(rows) * tiles * (x->dsize() + sizeof(int)))
+        : Allocation();
+    auto status = rocm_arg_reduce(x->mem_ptr, offsets->ptr<int>(), rows, width,
+        values->mem_ptr, indices->ptr<int>(), dtype, operation == ns_minimum, stream, tiles, scratch.ptr);
     CHECK(status == hipSuccess) << "ROCm arg-reduction: " << hipGetErrorString(status);
 }
 
@@ -65,3 +72,4 @@ VarPtr RocmArgReduceOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     return ArgReduceOp::get_grad(out, dout, v, v_index, int(v->shape.size()) - 1, indices);
 }
 } // namespace jittor
+#endif // IS_ROCM

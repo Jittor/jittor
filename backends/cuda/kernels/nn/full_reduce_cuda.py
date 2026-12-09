@@ -312,7 +312,8 @@ def _route(native, mean):
                 return fast
         elif (jt.compiler.has_rocm and jt.flags.use_cuda and isinstance(x, jt.Var)
               and (x.numel() >= (1 << 22)
-                   or (x.numel() >= (1 << 19) and x.ndim and x.shape[-1] <= 32))):
+                   or (x.ndim and x.numel() >= (1 << 19) and x.shape[-1] <= 32)
+                   or (x.ndim and x.shape[-1] >= (1 << 14) and x.numel() <= 64 * x.shape[-1]))):
             explicit = _explicit_axes(x, args, kwargs)
             if explicit is not None:
                 axes, keep = explicit
