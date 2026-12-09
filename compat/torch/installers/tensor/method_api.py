@@ -1818,10 +1818,13 @@ def _ndarray_operand_var(value, like):
     default), so ``np_array / t`` reported requires_grad=True for constant
     inputs and NumPy then refused to convert the result.
     """
-    var = _owner.jt.array(_owner.np.ascontiguousarray(value), dtype=str(value.dtype)).stop_grad()
-    if bool(getattr(like, "is_cuda", False)):
-        var = var.cuda()
-    return var
+    from jittor._core.var import device_scope_like
+
+    # This is an internal operand, so the reference tensor's placement wins
+    # over both the runtime default and an outer public device context.
+    with device_scope_like(like, prefer_reference=True):
+        return _owner.jt.array(
+            _owner.np.ascontiguousarray(value), dtype=str(value.dtype)).stop_grad()
 
 
 def _truediv_target(da, db):
