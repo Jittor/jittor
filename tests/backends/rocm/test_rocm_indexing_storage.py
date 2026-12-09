@@ -405,6 +405,62 @@ def test_aligned_rows_preserve_every_element(dtype, shape, index_dtype):
     np.testing.assert_array_equal(out.numpy(), data[indices])
 
 
+@pytest.mark.parametrize('dtype,width', [('float32', 2), ('float32', 4), ('int64', 1), ('int64', 2)])
+@pytest.mark.parametrize('layout', ['dense', 'offset', 'stride', 'reverse'])
+def test_short_packed_rows(dtype, width, layout):
+    rng = np.random.default_rng(62)
+    raw = np.arange(1 + 127 * width * 2, dtype=np.int64)
+    if dtype == 'int64':
+        raw += 1 << 54
+    else:
+        raw = raw.astype(np.float32)
+        raw[2:6] = [0., -0., np.inf, np.nan]
+    ids = rng.integers(-127, 127, (257, 131), dtype=np.int64)
+    with jt.no_grad(), jt.flag_scope(backend_fallback='error', auto_graph_replay=0):
+        start = int(layout == 'offset')
+        x = jt.array(raw[start:start + 127 * width * 2], dtype=dtype).reshape((127, width * 2)).sync()
+        if layout == 'stride':
+            x = x[:, ::2]
+        elif layout == 'reverse':
+            x = x[:, :width][:, ::-1]
+        else:
+            x = jt.array(raw, dtype=dtype).sync()[start:start + 127 * width].reshape((127, width))
+        expected = x.numpy()[ids]
+        actual = x[jt.array(ids, dtype='int64').sync()].sync(True)
+        assert str(actual.dtype) == dtype
+        assert actual.location() == 'device'
+        np.testing.assert_array_equal(actual.numpy().view('uint8'), expected.view('uint8'))
+
+
+@pytest.mark.parametrize('width', [2, 4])
+def test_short_packed_rows_graph(width):
+    raw = np.arange(127 * width, dtype=np.float32).reshape(127, width)
+    ids = np.arange(257 * 131, dtype=np.int64).reshape(257, 131) % 127 - 63
+    with jt.no_grad(), jt.flag_scope(auto_graph_replay=0, backend_fallback='error'):
+        step = jt.capture_step(lambda x, i: x[i], record=True)
+        try:
+            for shift in range(7):
+                data = raw + shift
+                index = ids + shift
+                got = step(jt.array(data), jt.array(index, dtype='int64')).sync(True)
+                assert got.location() == 'device'
+                np.testing.assert_array_equal(got.numpy(), data[index])
+            assert step.refused is None and step.stats['graph'] > 0, step._graph_refused
+        finally:
+            step.invalidate()
+
+
+def test_short_packed_rows_gradient():
+    ids = np.arange(33931, dtype=np.int64) % 127 - 63
+    x = jt.array(np.arange(127 * 4, dtype=np.float32).reshape(127, 4)).start_grad().sync()
+    gathered = x[jt.array(ids, dtype='int64').sync()].sync()
+    grad = jt.grad(gathered.sum(), x).sync(True)
+    expected = np.zeros((127, 4), dtype=np.float32)
+    np.add.at(expected, ids, 1)
+    assert grad.location() == 'device'
+    np.testing.assert_array_equal(grad.numpy(), expected)
+
+
 def test_float_payloads_are_copied_as_storage_bytes():
     rng = np.random.default_rng(5)
     data = rng.integers(0, 1 << 32, size=(17, 128), dtype=np.uint32).view(np.float32)

@@ -12,8 +12,8 @@ namespace jittor {
 // Dense aligned row gathers on ROCm benefit from grouping contiguous vector
 // reads into one row. This is a copy route only:
 // GetitemOp still owns the view/gradient contract, negative indices and faults.
-static int rocm_vector_row_group(GetitemOp* op) {
-    if (accelerator_backend_id() != BackendId::Rocm || op->storage_view
+static int rocm_vector_row_group(GetitemOp* op, int& pack_bytes) {
+    if (op->execution_backend() != BackendId::Rocm || op->storage_view
         || op->outputs().size() != 1 || op->first_oid_of_var != 0
         || op->var_dim < 1 || op->i_to_vs.size() < 2 || op->i_to_vs[0] != 0)
         return 0;
@@ -39,7 +39,16 @@ static int rocm_vector_row_group(GetitemOp* op) {
     const int64 row = input->num / input->shape[0];
     if (input->storage_stride(0) != row || row > 1024 / input->dsize()) return 0;
     const int64 row_bytes = row * input->dsize();
+    // Short rows are also useful to pack: assigning one lane to the
+    // entire row avoids repeating the same checked index in adjacent lanes.
+    // Keep enough independent rows to populate the device with 256-thread
+    // blocks, and leave irregular widths on the original scalar scheduler.
+    if (row_bytes == 8 || row_bytes == 16) {
+        pack_bytes = int(row_bytes);
+        return index->num >= 128 * 256 ? 1 : 0;
+    }
     if (row_bytes < 128 || row_bytes % 16) return 0;
+    pack_bytes = 16;
     int group = 1;
     while (group * 2 <= row_bytes / 16) group *= 2;
     return index->num >= 128 * (256 / group) ? group : 0;
@@ -112,7 +121,8 @@ void cuda_indexing_optimize(Op* op, NanoVector o_shape, string& src) {
         // Preserve values bit for bit (including 64-bit integers and NaNs).
         const int group = std::stoi(vector_gather->second);
         const int rows_per_block = 256 / group;
-        const string groups = S(group), rpb = S(rows_per_block);
+        const int pack = jd_map.count("RP") ? std::stoi(jd_map.at("RP")) : 16;
+        const string groups = S(group), rpb = S(rows_per_block), bytes = S(pack);
         string rows = "int64(oshape0)";
         for (int i = 1; i < std::stoi(jd_map.at("VD")); ++i)
             rows += " * oshape" + S(i);
@@ -120,20 +130,21 @@ void cuda_indexing_optimize(Op* op, NanoVector o_shape, string& src) {
         func->children.back()->erase();
         auto body = std::make_unique<KernelIR>();
         body->attrs[kir::raw] = "1";
-        body->attrs[kir::code] = "const int64 row_bytes = int64(istride0) * sizeof(*ip);"
+        body->attrs[kir::code] = (group == 1 ? "const int64 row_bytes = " + bytes + ";"
+            : "const int64 row_bytes = int64(istride0) * sizeof(*ip);") + string(
             "\nconst auto* source = reinterpret_cast<const char*>(ip);"
             "\nauto* destination = reinterpret_cast<char*>(op);"
-            "\nconst bool aligned = (reinterpret_cast<uint64>(source) % 16 == 0) &&"
-            " (reinterpret_cast<uint64>(destination) % 16 == 0);"
+            "\nconst bool aligned = (reinterpret_cast<uint64>(source) % ") + bytes + " == 0) &&"
+            " (reinterpret_cast<uint64>(destination) % " + bytes + " == 0);"
             "\nfor (int64 row = int64(blockIdx.x) * " + rpb + " + threadIdx.x / " + groups + ";"
             " row < " + rows + "; row += int64(gridDim.x) * " + rpb + ") {"
             "\n  const int64 at = bounded_index(int64(vp0[row]), ishape0, 0, device_fault);"
-            "\n  for (int64 offset = 16 * (threadIdx.x % " + groups + ");"
-            " offset < row_bytes; offset += " + S(16*group) + ") {"
+            "\n  for (int64 offset = " + bytes + " * (threadIdx.x % " + groups + ");"
+            " offset < row_bytes; offset += " + S(pack*group) + ") {"
             "\n    const char* a = source + at * row_bytes + offset;"
             "\n    char* b = destination + row * row_bytes + offset;"
-            "\n    if (aligned) __builtin_memcpy(__builtin_assume_aligned(b, 16), __builtin_assume_aligned(a, 16), 16);"
-            "\n    else __builtin_memcpy(b, a, 16);"
+            "\n    if (aligned) __builtin_memcpy(__builtin_assume_aligned(b, " + bytes + "), __builtin_assume_aligned(a, " + bytes + "), " + bytes + ");"
+            "\n    else __builtin_memcpy(b, a, " + bytes + ");"
             "\n  }\n}\nreturn;\n";
         new_func->push_back(std::move(body));
         func->push_back("unsigned grid_dim = std::min<int64>(65535, (" + rows + " + " +
@@ -232,8 +243,10 @@ void GetitemOp::configure_accelerator_codegen(Codegen& codegen) {
         if (indexing->can_fast_cuda_gather()) return;
         indexing->GetitemOp::jit_prepare(key);
 #ifdef IS_ROCM
-        if (int group = rocm_vector_row_group(indexing)) {
+        int pack_bytes = 16;
+        if (int group = rocm_vector_row_group(indexing, pack_bytes)) {
             key << "«RG=" << JK::hex(group);
+            if (pack_bytes != 16) key << "«RP=" << JK::hex(pack_bytes);
             return;
         }
 #endif

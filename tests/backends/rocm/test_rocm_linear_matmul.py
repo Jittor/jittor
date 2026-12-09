@@ -549,11 +549,12 @@ def test_large_strided_batched_gemm_full_precision(dtype, trans_a, trans_b):
                                                        'bfloat16': 4e-3}[dtype])
 
 
-def test_strict_fp32_matmul_and_bias_graph_replay():
+@pytest.mark.parametrize('rows, columns, inner', [(320, 256, 288), (512, 2048, 512)])
+def test_strict_fp32_matmul_and_bias_graph_replay(rows, columns, inner):
     rng = np.random.default_rng(284)
-    x = rng.uniform(-.125, .125, (320, 288)).astype('float32')
-    w = rng.uniform(-.125, .125, (256, 288)).astype('float32')
-    b = rng.uniform(-.125, .125, (256,)).astype('float32')
+    x = rng.uniform(-.125, .125, (rows, inner)).astype('float32')
+    w = rng.uniform(-.125, .125, (columns, inner)).astype('float32')
+    b = rng.uniform(-.125, .125, (columns,)).astype('float32')
     ops = get_library_ops('hipblas')
     if not hasattr(ops, 'hipblas_linear_bias'):
         pytest.skip('hipBLASLt is not installed')

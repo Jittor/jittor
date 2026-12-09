@@ -1,4 +1,6 @@
+#ifdef IS_ROCM
 #include "hipblaslt_gemm.h"
+#include "linear_bias.h"
 #include "core/executor.h"
 #include "mem/allocator.h"
 #include "runtime/backend.h"
@@ -212,8 +214,23 @@ void tune(DeviceState& state, Plan& p, const Gemm& g, int device, hipStream_t st
         bytes = std::max(bytes, p.candidates[i].workspaceSize);
     auto workspace = bytes ? Allocation(runtime_executor().temp_allocator, bytes) : Allocation();
     Timing timing;
-    float best = mixed ? 0.9f * timing.measure(stream, [&] {
-        gemm_ex(device, g);
+    const bool fp32_bias = g.input == HIP_R_32F && g.output == HIP_R_32F && g.bias;
+    float best = (mixed || fp32_bias) ? 0.9f * timing.measure(stream, [&] {
+        if (mixed) {
+            gemm_ex(device, g);
+        } else {
+            // Compare the actual fallback, including its bias pass. The
+            // default BLAS math mode and Lt's 32F descriptor both retain
+            // strict FP32 accumulation; do not benchmark XF32 candidates.
+            const float alpha = 1, beta = 0;
+            check_hipblas(hipblasSgemm(hipblas_bind_stream(device), g.ta, g.tb,
+                g.m, g.n, g.k, &alpha, static_cast<const float*>(g.a), g.lda,
+                static_cast<const float*>(g.b), g.ldb, &beta,
+                static_cast<float*>(g.c), g.ldc), "hipBLASLt FP32 fallback timing");
+            check_hip(hip_linear_bias_f32(static_cast<float*>(g.c),
+                static_cast<const float*>(g.bias), int64(g.m) * g.n, g.m, stream),
+                "hipBLASLt FP32 bias timing");
+        }
         return true;
     }) : 0;
     int chosen = -1;
@@ -238,7 +255,10 @@ bool try_gemm(int device, hipStream_t stream, const Gemm& g, bool mixed) {
     if (mixed && !state.gfx928) return false;
     // Do not autotune small/decode products or expensive same-output
     // one-off GEMMs. Existing biased dispatch otherwise retains its heuristic.
-    const bool tune_plan = state.gfx928 && sizeable && g.input != HIP_R_32F
+    const bool fp32_bias = g.input == HIP_R_32F && g.output == HIP_R_32F
+        && g.bias && g.ldc == g.m;
+    const bool tune_plan = state.gfx928 && sizeable
+        && (g.input != HIP_R_32F || fp32_bias)
         && (mixed || work <= (1LL << 31));
     auto key = key_for(g);
     auto found = state.plans.find(key);
@@ -292,3 +312,4 @@ void hipblas_mixed_gemm(int device, hipStream_t stream, hipblasOperation_t trans
 }
 
 } // namespace jittor
+#endif // IS_ROCM
