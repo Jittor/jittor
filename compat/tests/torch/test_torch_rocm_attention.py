@@ -415,6 +415,7 @@ def test_short_strided_attention_replay_uses_live_packed_inputs(dtype):
 @pytest.mark.parametrize('batch,length,heads,dim,dtype', [
     (1, 769, 8, 64, torch.bfloat16),
     (2, 512, 6, 80, torch.float16),
+    (1, 576, 5, 88, torch.bfloat16),
 ])
 @pytest.mark.parametrize('layout', ['token_major', 'offset', 'mixed'])
 def test_public_noncausal_packed_token_major_matches_dense(batch, length, heads, dim, dtype, layout):

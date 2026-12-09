@@ -1738,7 +1738,7 @@ def test_hcu_noncausal_values_tail_and_layout(length,dim):
 
 
 @pytest.mark.parametrize('dtype', ['float16', 'bfloat16'])
-@pytest.mark.parametrize('dim', [32, 64, 72, 80, 96, 112, 128])
+@pytest.mark.parametrize('dim', [32, 64, 72, 80, 88, 96, 112, 128])
 @pytest.mark.parametrize('length,causal', [(512, False), (513, False), (512, True), (513, True)])
 def test_hcu_attention_token_rows(dtype, dim, length, causal):
     require_hcu()
@@ -1802,8 +1802,9 @@ def test_hcu_compact_key_limit_and_nonfinite_tail():
         q = jt.zeros((1, 4, 1024, 72), dtype='float16')
         k = jt.zeros((1, 4, 513, 72), dtype='float16')
         raw = np.ones((1, 4, 513, 72), dtype=np.float32)
-        raw[0, 0, 510, 0] = np.inf
-        raw[0, 1, 510, 1] = np.nan
+        # Exercise nonfinite values in the separate output fragment too.
+        raw[0, 0, 510, 71] = np.inf
+        raw[0, 1, 510, 64] = np.nan
         raw[0, 2, 511:] = np.nan  # Outside the logical key length.
         v = jt.array(raw).float16()
         opts = dict(allow_reduced_precision=True)
@@ -1815,8 +1816,11 @@ def test_hcu_compact_key_limit_and_nonfinite_tail():
         assert out.location() == 'device' and jt.core.dispatch_context([out])[0] == 'rocm'
         assert str(out.dtype) == 'float16' and not out.requires_grad
         got = out.float32().numpy()
-        assert np.isposinf(got[0, 0, :, 0]).all()
-        assert np.isnan(got[0, 1, :, 1]).all()
+        assert np.isposinf(got[0, 0, :, 71]).all()
+        assert np.isnan(got[0, 1, :, 64]).all()
+        np.testing.assert_array_equal(got[0, 0, :, :71], 1.)
+        np.testing.assert_array_equal(got[0, 1, :, :64], 1.)
+        np.testing.assert_array_equal(got[0, 1, :, 65:], 1.)
         np.testing.assert_array_equal(got[0, 2:], 1.)
 
 

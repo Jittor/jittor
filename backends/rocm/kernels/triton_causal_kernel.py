@@ -30,7 +30,12 @@ def fused_attention(Q, K, V, O, length, dim, group, log2_scale,
     qm = tl.program_id(0)
     bh = tl.program_id(1)
     m = qm * BM + tl.arange(0, BM)
-    dd = tl.arange(0, BD)
+    # Use a 64-channel dot and a 16- or 32-channel tail instead of a
+    # 128-channel padded dot. Both output fragments share one softmax.
+    SPLIT: tl.constexpr = not CAUSAL and BD == 128 and 64 < STATIC_DIM <= 96
+    MAIN: tl.constexpr = 64 if SPLIT else BD
+    REST: tl.constexpr = 16 if STATIC_DIM <= 80 else 32
+    dd = tl.arange(0, MAIN)
     key_length = KEY_LENGTH if KEY_LENGTH else length
     base = bh * length * dim
     # Divisibility of Hq by group makes this flattened index correct across
@@ -46,9 +51,14 @@ def fused_attention(Q, K, V, O, length, dim, group, log2_scale,
         kv_base = batch * key_length * row_stride + head * dim
     q = tl.load(Q + q_base + m[:, None] * row_stride + dd[None, :],
                 mask=(m[:, None] < length) & (dd[None, :] < dim), other=0)
+    if SPLIT:
+        tail_d = MAIN + tl.arange(0, REST)
+        qt = tl.load(Q + q_base + m[:, None] * row_stride + tail_d[None, :],
+                     mask=(m[:, None] < length) & (tail_d[None, :] < dim), other=0)
+        tail = tl.full((BM, REST), 0.0, tl.float32)
     row_max = tl.full((BM,), float("-inf"), tl.float32)
     row_sum = tl.full((BM,), 0.0, tl.float32)
-    accum = tl.full((BM, BD), 0.0, tl.float32)
+    accum = tl.full((BM, MAIN), 0.0, tl.float32)
     # Masked probabilities multiplying nonfinite V are observable. Visit
     # exactly the vendor fused kernel's logical tile, then mask the triangle.
     if CAUSAL:
@@ -59,7 +69,12 @@ def fused_attention(Q, K, V, O, length, dim, group, log2_scale,
         n = start_n + tl.arange(0, BN)
         k = tl.load(K + kv_base + dd[:, None] + n[None, :] * row_stride,
                     mask=(n[None, :] < key_length) & (dd[:, None] < dim), other=0)
-        score = tl.dot(q, k) * log2_scale
+        score = tl.dot(q, k)
+        if SPLIT:
+            kt = tl.load(K + kv_base + tail_d[:, None] + n[None, :] * row_stride,
+                         mask=(n[None, :] < key_length) & (tail_d[:, None] < dim), other=0)
+            score = tl.dot(qt, kt, score)
+        score *= log2_scale
         valid = n[None, :] < key_length
         if CAUSAL:
             valid = valid & (m[:, None] >= n[None, :])
@@ -77,12 +92,19 @@ def fused_attention(Q, K, V, O, length, dim, group, log2_scale,
         v = tl.load(V + kv_base + n[:, None] * row_stride + dd[None, :],
                     mask=(n[:, None] < key_length) & (dd[None, :] < dim), other=0)
         accum = accum * alpha[:, None] + tl.dot(prob.to(v.dtype), v)
+        if SPLIT:
+            vt = tl.load(V + kv_base + n[:, None] * row_stride + tail_d[None, :],
+                         mask=(n[:, None] < key_length) & (tail_d[None, :] < dim), other=0)
+            tail = tail * alpha[:, None] + tl.dot(prob.to(vt.dtype), vt)
         row_sum = row_sum * alpha + tl.sum(prob, 1)
         row_max = new_max
     output_base = q_base if TOKEN_OUTPUT else base
     output_row_stride = row_stride if TOKEN_OUTPUT else dim
     tl.store(O + output_base + m[:, None] * output_row_stride + dd[None, :], accum / row_sum[:, None],
              mask=(m[:, None] < length) & (dd[None, :] < dim))
+    if SPLIT:
+        tl.store(O + output_base + m[:, None] * output_row_stride + tail_d[None, :],
+                 tail / row_sum[:, None], mask=(m[:, None] < length) & (tail_d[None, :] < dim))
 
 
 # Fully resident key tile for short, noncausal narrow inputs. Keep both
