@@ -24,17 +24,17 @@ __global__ __launch_bounds__(256) void k_fast_unary_16f_vec8(
         uint4 r;
         float f0, f1;
         unpack_pair_16f<IS_BF16>(v.x, f0, f1);
-        r.x = pack_pair_16f<IS_BF16>(apply_unary_f32<OP>(f0, p0, p1, flags),
-                                     apply_unary_f32<OP>(f1, p0, p1, flags));
+        r.x = pack_pair_16f<IS_BF16>(apply_unary_f32<OP, true>(f0, p0, p1, flags),
+                                     apply_unary_f32<OP, true>(f1, p0, p1, flags));
         unpack_pair_16f<IS_BF16>(v.y, f0, f1);
-        r.y = pack_pair_16f<IS_BF16>(apply_unary_f32<OP>(f0, p0, p1, flags),
-                                     apply_unary_f32<OP>(f1, p0, p1, flags));
+        r.y = pack_pair_16f<IS_BF16>(apply_unary_f32<OP, true>(f0, p0, p1, flags),
+                                     apply_unary_f32<OP, true>(f1, p0, p1, flags));
         unpack_pair_16f<IS_BF16>(v.z, f0, f1);
-        r.z = pack_pair_16f<IS_BF16>(apply_unary_f32<OP>(f0, p0, p1, flags),
-                                     apply_unary_f32<OP>(f1, p0, p1, flags));
+        r.z = pack_pair_16f<IS_BF16>(apply_unary_f32<OP, true>(f0, p0, p1, flags),
+                                     apply_unary_f32<OP, true>(f1, p0, p1, flags));
         unpack_pair_16f<IS_BF16>(v.w, f0, f1);
-        r.w = pack_pair_16f<IS_BF16>(apply_unary_f32<OP>(f0, p0, p1, flags),
-                                     apply_unary_f32<OP>(f1, p0, p1, flags));
+        r.w = pack_pair_16f<IS_BF16>(apply_unary_f32<OP, true>(f0, p0, p1, flags),
+                                     apply_unary_f32<OP, true>(f1, p0, p1, flags));
         y8[i] = r;
     }
 }
@@ -51,11 +51,11 @@ __global__ __launch_bounds__(256) void k_fast_unary_16f_vec4(
         uint2 r;
         float f0, f1;
         unpack_pair_16f<IS_BF16>(v.x, f0, f1);
-        r.x = pack_pair_16f<IS_BF16>(apply_unary_f32<OP>(f0, p0, p1, flags),
-                                     apply_unary_f32<OP>(f1, p0, p1, flags));
+        r.x = pack_pair_16f<IS_BF16>(apply_unary_f32<OP, true>(f0, p0, p1, flags),
+                                     apply_unary_f32<OP, true>(f1, p0, p1, flags));
         unpack_pair_16f<IS_BF16>(v.y, f0, f1);
-        r.y = pack_pair_16f<IS_BF16>(apply_unary_f32<OP>(f0, p0, p1, flags),
-                                     apply_unary_f32<OP>(f1, p0, p1, flags));
+        r.y = pack_pair_16f<IS_BF16>(apply_unary_f32<OP, true>(f0, p0, p1, flags),
+                                     apply_unary_f32<OP, true>(f1, p0, p1, flags));
         y4[i] = r;
     }
 }
@@ -70,8 +70,8 @@ __global__ void k_fast_unary_16f_vec2(
          i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
         float f0, f1;
         unpack_pair_16f<IS_BF16>(x2[i], f0, f1);
-        f0 = apply_unary_f32<OP>(f0, p0, p1, flags);
-        f1 = apply_unary_f32<OP>(f1, p0, p1, flags);
+        f0 = apply_unary_f32<OP, true>(f0, p0, p1, flags);
+        f1 = apply_unary_f32<OP, true>(f1, p0, p1, flags);
         y2[i] = pack_pair_16f<IS_BF16>(f0, f1);
     }
 }
@@ -85,7 +85,7 @@ __global__ void k_fast_unary_16f_scalar(
          i < n;
          i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
         float f = IS_BF16 ? bf16_bits_to_f32(x[i]) : fp16_bits_to_f32(x[i]);
-        f = apply_unary_f32<OP>(f, p0, p1, flags);
+        f = apply_unary_f32<OP, true>(f, p0, p1, flags);
         y[i] = IS_BF16 ? f32_to_bf16_bits(f) : f32_to_fp16_bits(f);
     }
 }

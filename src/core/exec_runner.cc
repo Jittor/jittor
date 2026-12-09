@@ -977,6 +977,38 @@ struct DeferredGraphWork {
         }
     }
 };
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+enum class PrecompiledKind : uint8_t {
+    None = 0,
+    UnaryFp,
+    Predicate,
+    BitwiseUnary,
+    BinaryFp,
+    Compare,
+    BitwiseBinary,
+    Where,
+    ReduceLastdim,
+    ReduceProd,
+    ReduceStrided,
+};
+
+struct PrecompiledDesc {
+    PrecompiledKind kind = PrecompiledKind::None;
+    int op_code = 0;
+    int dtype_id = 0;
+    int extra = 0; // out_i64 or elem_bytes
+    int64_t n = 0; // element count, rows, or outer
+    int64_t width = 0; // lastdim width or strided dim_size
+    int64_t inner = 0; // strided inner extent
+    Var* a = nullptr;
+    Var* b = nullptr;
+    Var* c = nullptr;
+    Var* out = nullptr;
+};
+
+static bool match_precompiled_single_cuda_op(Op* op, PrecompiledDesc& d);
+static void launch_precompiled_single_cuda_op(const PrecompiledDesc& d);
+#endif
 } // namespace
 
 void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
@@ -1262,7 +1294,31 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
             memory_profiler.check();
         trace_op.allocated();
         LOGvvv << "Run" << op << "inputs:" << op->inputs() << "outputs:" << op->outputs();
-        if (storage_view)
+        #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+        PrecompiledDesc precompiled_in_plan;
+        bool use_precompiled_in_plan = false;
+        if (!storage_view && execution_backend == BackendId::Cuda
+                && !V_ON(1) && !trace_py_var && !profiler_enable
+                && (!is_fused_op || (fused_op.ops.size() == 1 && fused_op.streamed_inputs == 0))) {
+            Op* single_cand = is_fused_op ? fused_op.ops[0] : op;
+            if (single_cand && single_cand->type_id() == op_ids::reduce()
+                    && !single_cand->flag(OpFlags::_has_gopt)
+                    && !single_cand->flag(OpFlags::_no_input_storage)
+                    && !single_cand->flag(OpFlags::_manual_device)
+                    && match_precompiled_single_cuda_op(single_cand, precompiled_in_plan)
+                    && precompiled_in_plan.a && precompiled_in_plan.out
+                    && precompiled_in_plan.a->storage_offset_bytes == 0
+                    && precompiled_in_plan.out->storage_offset_bytes == 0
+                    && precompiled_in_plan.a->mem_ptr != precompiled_in_plan.out->mem_ptr) {
+                use_precompiled_in_plan = true;
+            }
+        }
+        #endif
+        if (storage_view
+        #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+                || use_precompiled_in_plan
+        #endif
+           )
             jkl.clear();
         else
             op->prepare_execution_on(jkl, execution_backend);
@@ -1365,7 +1421,12 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
                 record_active_launch(backend_stream({execution_backend, execution_device}, BackendStreamKind::Compute));
             else
                 int_division_by_zero.store(0, std::memory_order_relaxed);
-            op->execute_prepared_on(jkl, execution_backend);
+            #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+            if (use_precompiled_in_plan)
+                launch_precompiled_single_cuda_op(precompiled_in_plan);
+            else
+            #endif
+                op->execute_prepared_on(jkl, execution_backend);
             // An integer `//`, `%` or fmod by zero in a host kernel (see
             // type/floor_divide_compute.h) must surface at that operation.
             if (!is_cuda && PREDICT_BRANCH_NOT_TAKEN(
@@ -1665,32 +1726,6 @@ static inline int fast_logical_binary_op_id(NanoString ns) {
     return -1;
 }
 
-enum class PrecompiledKind : uint8_t {
-    None = 0,
-    UnaryFp,
-    Predicate,
-    BitwiseUnary,
-    BinaryFp,
-    Compare,
-    BitwiseBinary,
-    Where,
-    ReduceLastdim,
-    ReduceProd,
-};
-
-struct PrecompiledDesc {
-    PrecompiledKind kind = PrecompiledKind::None;
-    int op_code = 0;
-    int dtype_id = 0;
-    int extra = 0; // out_i64 or elem_bytes
-    int64_t n = 0; // element count or rows
-    int64_t width = 0;
-    Var* a = nullptr;
-    Var* b = nullptr;
-    Var* c = nullptr;
-    Var* out = nullptr;
-};
-
 static bool match_precompiled_single_cuda_op(Op* op, PrecompiledDesc& d) {
     static const OpId ternary_id = get_op_id("ternary");
     const OpId tid = op->type_id();
@@ -1845,6 +1880,53 @@ static bool match_precompiled_single_cuda_op(Op* op, PrecompiledDesc& d) {
         if (rank <= 0 || rank > 30) return false;
         const uint32 mask = rop->reduce_mask;
         if (mask == 0) return false;
+        // Check whether non-trivial reduced dims form a contiguous trailing suffix
+        // (lastdim) OR a single contiguous interior block (strided).
+        int first_red = -1, last_red = -1;
+        for (int i = 0; i < rank; ++i) {
+            if (((mask >> i) & 1u) && x->shape[i] != 1) {
+                if (first_red < 0) first_red = i;
+                last_red = i;
+            }
+        }
+        if (first_red >= 0) {
+            bool contiguous_block = true;
+            for (int i = first_red; i <= last_red; ++i) {
+                if (!((mask >> i) & 1u) && x->shape[i] != 1) {
+                    contiguous_block = false;
+                    break;
+                }
+            }
+            if (!contiguous_block) return false;
+            int64_t outer = 1, dim_size = 1, inner = 1;
+            for (int i = 0; i < first_red; ++i) outer *= x->shape[i];
+            for (int i = first_red; i <= last_red; ++i) dim_size *= x->shape[i];
+            for (int i = last_red + 1; i < rank; ++i) inner *= x->shape[i];
+            if (inner > 1) {
+                const int dt = fast_dtype_id(x->dtype());
+                if (dt >= 0 && dt <= 2 && y->dtype() == x->dtype()
+                        && outer * inner == y->num && outer * dim_size * inner == x->num
+                        && (outer * ((inner + 31) >> 5) >= 16 || dim_size <= 8192)) {
+                    int op_code = -1;
+                    if (rop->ns == ns_add) op_code = 0;
+                    else if (rop->ns == ns_mean) op_code = 1;
+                    else if (rop->ns == ns_maximum) op_code = 2;
+                    else if (rop->ns == ns_minimum) op_code = 3;
+                    if (op_code >= 0) {
+                        d.kind = PrecompiledKind::ReduceStrided;
+                        d.op_code = op_code;
+                        d.dtype_id = dt;
+                        d.n = outer;
+                        d.width = dim_size;
+                        d.inner = inner;
+                        d.a = x;
+                        d.out = y;
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
         // Check that all non-trivial reduced dims form a contiguous trailing suffix.
         int64_t width = 1;
         int dim = rank - 1;
@@ -2007,6 +2089,10 @@ static void launch_precompiled_single_cuda_op(const PrecompiledDesc& d) {
             else
                 cuda_fast_prod_lastdim_int(d.a->mem_ptr, d.out->mem_ptr,
                     d.n, d.width, d.dtype_id == 4 ? 1 : 0);
+            return;
+        case PrecompiledKind::ReduceStrided:
+            cuda_fast_reduce_strided(d.a->mem_ptr, d.out->mem_ptr,
+                d.n, d.width, d.inner, d.op_code, d.dtype_id);
             return;
         default:
             return;

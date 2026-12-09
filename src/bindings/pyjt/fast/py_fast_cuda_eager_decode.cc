@@ -1,4 +1,5 @@
 #include "bindings/pyjt/fast/py_fast_internal.h"
+#include "ops/binary_op.h"
 #include "runtime/backend.h"
 
 namespace jittor {
@@ -593,8 +594,45 @@ PyObject* cuda_eager_stack(PyObject* tensors, int dim) {
 PyObject* cuda_eager_rms_norm(PyObject* x, PyObject* weight, double eps, bool round_before_weight) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
     Var* xv = nullptr;
+    Var* add_a = nullptr;
+    Var* add_b = nullptr;
     int dev_id = -1;
-    if (!can_eager_cuda_var(x, xv, dev_id)) return none();
+    if (!can_eager_cuda_var(x, xv, dev_id)) {
+        if (keep_graph || graph_capture_active() || state_capture_active()
+                || async_exec_inflight.load(std::memory_order_acquire) != 0
+                || accelerator_backend_id() != BackendId::Cuda
+                || !is_plain_frontend_var(x))
+            return none();
+        auto* xh = GET_RAW_PTR(VarHolder, x);
+        Var* pending = xh->var;
+        if (!pending || pending->is_finished() || xh->view || xh->views
+                || pending->share_next || !pending->_outputs.empty()
+                || pending->flag(VarFlags::_kept)
+                || pending->flag(VarFlags::_execution_failed))
+            return none();
+        const bool no_grad_mode = runtime_flag_no_grad();
+        if (!no_grad_mode && (xh->get_requires_grad()
+                || (!pending->is_stop_grad() && !pending->flag(VarFlags::_requires_grad_disabled))))
+            return none();
+        auto* bop = dynamic_cast<BinaryOp*>(pending->input());
+        if (!bop || bop->ns != ns_add || !bop->x || !bop->y) return none();
+        auto ready_input = [&](Var* v) -> bool {
+            if (!v->mem_ptr || !v->is_finished() || v->flag(VarFlags::_execution_failed)
+                    || !v->allocator || !v->allocator->is_cuda()
+                    || !v->is_contiguous() || v->storage_offset_bytes != 0
+                    || v->device_id < 0 || v->num <= 0)
+                return false;
+            if (!no_grad_mode && !v->is_stop_grad() && !v->flag(VarFlags::_requires_grad_disabled))
+                return false;
+            return v->dtype() == pending->dtype() && v->shape == pending->shape;
+        };
+        if (!ready_input(bop->x) || !ready_input(bop->y) || bop->x->device_id != bop->y->device_id)
+            return none();
+        xv = pending;
+        add_a = bop->x;
+        add_b = bop->y;
+        dev_id = add_a->device_id;
+    }
     int dt_id = eager_fp_dtype_id(xv->dtype());
     if (dt_id < 0 || xv->shape.size() < 1) return none();
     int64 hidden = xv->shape[xv->shape.size() - 1];
@@ -611,9 +649,15 @@ PyObject* cuda_eager_rms_norm(PyObject* x, PyObject* weight, double eps, bool ro
     int64 rows = xv->num / hidden;
     EagerCudaStreamScope stream_scope(dev_id);
     VarPtr out = alloc_cuda_var(xv->shape, xv->dtype(), dev_id);
-    cuda_fast_rms_norm(
-        xv->mem_ptr, wp, out->mem_ptr, rows, hidden, static_cast<float>(eps),
-        dt_id, round_before_weight ? 1 : 0);
+    if (add_a) {
+        cuda_fast_add_rms_norm(
+            add_a->mem_ptr, add_b->mem_ptr, wp, out->mem_ptr, rows, hidden, static_cast<float>(eps),
+            dt_id, round_before_weight ? 1 : 0);
+    } else {
+        cuda_fast_rms_norm(
+            xv->mem_ptr, wp, out->mem_ptr, rows, hidden, static_cast<float>(eps),
+            dt_id, round_before_weight ? 1 : 0);
+    }
     return wrap_like(x, new VarHolder(std::move(out)));
 #else
     (void)x; (void)weight; (void)eps; (void)round_before_weight;
@@ -1924,6 +1968,37 @@ PyObject* cuda_eager_scatter_inplace(PyObject* x_obj, int dim, PyObject* idx_obj
     return x_obj;
 #else
     (void)x_obj; (void)dim; (void)idx_obj; (void)src_obj; (void)is_add;
+    Py_RETURN_NONE;
+#endif
+}
+
+PyObject* cuda_eager_clone(PyObject* x_obj, PyObject* result_type) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (amp_reg || keep_graph || save_mem || profiler_enable || step_trace_active()
+            || graph_capture_active() || state_capture_active()
+            || async_exec_inflight.load(std::memory_order_acquire) != 0
+            || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
+            || !PyType_Check(result_type))
+        Py_RETURN_NONE;
+    Var* xv = nullptr;
+    int dev_id = -1;
+    if (!can_eager_cuda_var(x_obj, xv, dev_id, true) || dev_id < 0 || dev_id >= 64)
+        Py_RETURN_NONE;
+    if (xv->placement.explicit_backend && xv->placement.device.backend != BackendId::Cuda)
+        Py_RETURN_NONE;
+    VarPtr out;
+    {
+        Device dev{BackendId::Cuda, dev_id};
+        FastEagerCudaScope scope(dev_id, true);
+        out = alloc_cuda_var(xv->shape, xv->dtype(), dev_id, xv->shape.size() == 0);
+        if (xv->size > 0) {
+            backend_copy_async(out->mem_ptr, dev, xv->mem_ptr, dev, xv->size,
+                               backend_stream(dev, BackendStreamKind::Compute));
+        }
+    }
+    return make_py_var_typed(reinterpret_cast<PyTypeObject*>(result_type), move(out), false);
+#else
+    (void)x_obj; (void)result_type;
     Py_RETURN_NONE;
 #endif
 }

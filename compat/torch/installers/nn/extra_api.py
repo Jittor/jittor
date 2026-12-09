@@ -298,11 +298,38 @@ def _flex_attention(*args, **kwargs):
     raise NotImplementedError("flex_attention is not supported on jittor backend")
 
 
+_GRADS_OF_STATE_CLS = None
+_GRADS_OF_PROTOCOL_FN = None
+
+
 def _grads_of(params):
+    global _GRADS_OF_STATE_CLS, _GRADS_OF_PROTOCOL_FN
     _context = get_install_context(jt)
     _torch_target = _context.target_namespace
-    params = list(params)
     opt = latest_optimizer(_torch_target)
+    if opt is None:
+        state_cls = _GRADS_OF_STATE_CLS
+        proto_fn = _GRADS_OF_PROTOCOL_FN
+        if state_cls is None:
+            from ...tensor_object_state import TensorObjectState as state_cls
+            from ...optimizer_adam import _grad_slot_protocol_intact as proto_fn
+            _GRADS_OF_STATE_CLS = state_cls
+            _GRADS_OF_PROTOCOL_FN = proto_fn
+        if proto_fn(_torch_target):
+            canonical = (_torch_target.Tensor, _torch_target.nn.Parameter)
+            out = []
+            for p in params:
+                if type(p) in canonical:
+                    st = p.__dict__.get("_torch_object_state")
+                    if type(st) is state_cls:
+                        gg = st.grad
+                        if gg is not None:
+                            out.append(gg)
+                        continue
+                gg = getattr(p, "grad", None)
+                if gg is not None:
+                    out.append(gg)
+            return out
     out = []
     for p in params:
         gg = None
