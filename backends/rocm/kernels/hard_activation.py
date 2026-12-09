@@ -23,7 +23,8 @@ def _source(kind):
         'silu': 'value / (1.f + expf(-value))',
     }[kind]
     return r'''
-    __global__ static void hip_hard_activation(const in0_type* input, out0_type* output, int count) {
+    __global__ __launch_bounds__(256) static void hip_hard_activation(
+            const in0_type* input, out0_type* output, int count) {
         const int64_t stride = int64_t(gridDim.x) * blockDim.x;
         for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += stride) {
             const float value = float(input[i]);
@@ -31,6 +32,7 @@ def _source(kind):
             const float result = isnan(value) ? value : %s;
             output[i] = out0_type(result);
         }
+        return;
     }
     const int count = out0->num;
     const int blocks = int(std::min<int64_t>((int64_t(count) + 255) / 256, 65535));
@@ -39,7 +41,25 @@ def _source(kind):
     ''' % expr
 
 
+def _fusible_activation(x, kind):
+    # Keep the FP32 opmath and the cast at the activation boundary, including
+    # when a consumer uses a narrow result. Capture the expression rather than
+    # requiring a separate code op (and possibly a strided-input copy).
+    # Use native ops rather than Torch tensor methods, which may dispatch to
+    # an opaque provider again (notably for exp on a noncontiguous view).
+    ops = jt.core.ops
+    wide = ops.float32(x)
+    if kind == 'silu':
+        result = ops.divide(wide, ops.add(1., ops.exp(ops.negative(wide))))
+    else:
+        clipped = ops.minimum(6., ops.maximum(0., ops.add(wide, 3.)))
+        result = ops.multiply(ops.multiply(wide, clipped) if kind == 'hardswish' else clipped, 1. / 6.)
+    return _stop_grad_outputs(result.cast(x.dtype))
+
+
 def hard_activation(x, kind):
+    if jt.flags.keep_graph:
+        return _fusible_activation(x, kind)
     source = x if x._storage_is_contiguous() else x.contiguous()
     return _stop_grad_outputs(jt.code(x.shape, x.dtype, [source],
         cuda_header='#include <hip/hip_runtime.h>\n#include <algorithm>\n#include <cmath>',
@@ -58,7 +78,7 @@ def silu(x):
     # Keep the scalar/layout-aware path for small or offset tensors. For a
     # dense gate, the multiply frontend can replace the unexecuted activation
     # with a single rounded SwiGLU launch.
-    if not x._storage_is_contiguous() or x._storage_offset() or x.numel() < 1024:
+    if jt.flags.keep_graph or not x._storage_is_contiguous() or x._storage_offset() or x.numel() < 1024:
         return hard_activation(x, 'silu')
     from .pointwise import activation
 

@@ -1,4 +1,5 @@
 #pragma once
+#ifdef IS_ROCM
 #include "core/var.h"
 #include <hip/hip_runtime.h>
 #include <cstdint>
@@ -14,20 +15,16 @@ struct DenseTransposeGeometry {
     unsigned batches, rows, columns;
 };
 
-static bool dense_transpose_geometry(const Var* x, DenseTransposeGeometry& g) {
-    const int rank = x->shape.size();
-    if (rank < 2 || x->num < (1 << 17) || x->num > INT_MAX ||
-            x->storage_stride(rank-1) <= 1) return false;
-    for (int d = 0; d < rank; ++d) if (x->shape[d] <= 0) return false;
-    // The logical suffix is a physical row group, and a preceding group is
-    // the dense column dimension. All remaining leading axes share the same
-    // physical and logical order. Singleton strides need not be canonical.
-    for (int split = 1; split < rank; ++split) {
+static bool dense_transpose_geometry(const Var* x, DenseTransposeGeometry& g,
+        int end, int64 suffix, int min_extent) {
+    // Logical [batch, columns, rows, suffix], physical [batch, rows, columns, suffix].
+    // Each group may span several axes; singleton strides need not be canonical.
+    for (int split = 1; split < end; ++split) {
         int64 rows = 1;
-        for (int d = split; d < rank; ++d) rows *= x->shape[d];
-        if (rows < 32) continue;
+        for (int d = split; d < end; ++d) rows *= x->shape[d];
+        if (rows < min_extent) continue;
         for (int start = split - 1; start >= 0; --start) {
-            int64 stride = 1;
+            int64 stride = suffix;
             auto check_group = [&](int first, int last) {
                 for (int d = last; d >= first; --d) {
                     if (x->shape[d] > 1 && x->storage_stride(d) != stride) return false;
@@ -35,11 +32,11 @@ static bool dense_transpose_geometry(const Var* x, DenseTransposeGeometry& g) {
                 }
                 return true;
             };
-            if (!check_group(start, split-1) || stride < 32) continue;
-            const int64 columns = stride;
-            if (!check_group(split, rank-1) || !check_group(0, start-1) || stride != x->num)
+            if (!check_group(start, split-1) || stride / suffix < min_extent) continue;
+            const int64 columns = stride / suffix;
+            if (!check_group(split, end-1) || !check_group(0, start-1) || stride != x->num)
                 continue;
-            g = {unsigned(x->num / rows / columns), unsigned(rows), unsigned(columns)};
+            g = {unsigned(x->num / suffix / rows / columns), unsigned(rows), unsigned(columns)};
             return true;
         }
     }
@@ -48,60 +45,188 @@ static bool dense_transpose_geometry(const Var* x, DenseTransposeGeometry& g) {
 
 // Subword elements use a full LDS bank word, with a padded tile stride so the
 // transposed direction avoids aliasing all its accesses onto one bank.
-template<typename Raw, int T, int V>
-__global__ static void rocm_dense_transpose_copy(const Raw* __restrict__ input,
+template<typename Raw, int T>
+__global__ __launch_bounds__(256) static void rocm_dense_transpose_copy(const Raw* __restrict__ input,
         Raw* __restrict__ output, DenseTransposeGeometry g,
         unsigned column_tiles, unsigned matrix_tiles, unsigned total_tiles) {
     __shared__ uint32_t tile[T][T+1];
-    constexpr int vectors = T / V;
     for (unsigned block = blockIdx.x; block < total_tiles; block += gridDim.x) {
         const unsigned batch = block / matrix_tiles;
         const unsigned pos = block % matrix_tiles;
         const unsigned row = (pos / column_tiles) * T;
         const unsigned col = (pos % column_tiles) * T;
         const unsigned base = batch * g.rows * g.columns;
-        for (unsigned i = threadIdx.x; i < T * vectors; i += blockDim.x) {
-            const unsigned r = i / vectors, c = (i % vectors) * V;
-            if (row + r < g.rows) {
-                #pragma unroll
-                for (unsigned k = 0; k < V; ++k)
-                    if (col + c + k < g.columns)
-                        tile[r][c+k] = input[base + (row+r) * g.columns + col+c+k];
-            }
+        for (unsigned i = threadIdx.x; i < T * T; i += blockDim.x) {
+            const unsigned r = i / T, c = i % T;
+            if (row + r < g.rows && col + c < g.columns)
+                tile[r][c] = input[base + (row+r) * g.columns + col+c];
         }
         __syncthreads();
-        for (unsigned i = threadIdx.x; i < T * vectors; i += blockDim.x) {
-            const unsigned c = i / vectors, r = (i % vectors) * V;
-            if (col + c < g.columns) {
-                #pragma unroll
-                for (unsigned k = 0; k < V; ++k)
-                    if (row + r + k < g.rows)
-                        output[base + (col+c) * g.rows + row+r+k] = Raw(tile[r+k][c]);
-            }
+        for (unsigned i = threadIdx.x; i < T * T; i += blockDim.x) {
+            const unsigned c = i / T, r = i % T;
+            if (row + r < g.rows && col + c < g.columns)
+                output[base + (col+c) * g.rows + row+r] = Raw(tile[r][c]);
         }
         if (total_tiles - block <= gridDim.x) break;
         __syncthreads();
     }
+    return;
+}
+
+// Aligned matrices can load and store 16 bytes at a time. The XOR layout
+// spreads column reads over the LDS banks without padding each scalar row.
+template<typename Raw, int T>
+__global__ __launch_bounds__(256) static void rocm_dense_transpose_vec(
+        const uint4* __restrict__ input, uint4* __restrict__ output, DenseTransposeGeometry g) {
+    __shared__ uint32_t tile[T][T];
+    constexpr unsigned width = 16 / sizeof(Raw);
+    const unsigned base = blockIdx.z * g.rows * g.columns;
+    const unsigned row = blockIdx.y * T, column = blockIdx.x * T;
+    for (unsigned i = threadIdx.x; i < T * T / width; i += 256) {
+        const unsigned r = i / (T / width), c = i % (T / width) * width;
+        if (row + r < g.rows && column + c < g.columns) {
+            const uint4 value = input[(base + (row+r) * g.columns + column+c) / width];
+            Raw lanes[width];
+            __builtin_memcpy(lanes, &value, sizeof(lanes));
+            #pragma unroll
+            for (unsigned k = 0; k < width; ++k) tile[r][(c+k)^r] = lanes[k];
+        }
+    }
+    __syncthreads();
+    for (unsigned i = threadIdx.x; i < T * T / width; i += 256) {
+        const unsigned c = i / (T / width), r = i % (T / width) * width;
+        if (row + r < g.rows && column + c < g.columns) {
+            Raw lanes[width];
+            #pragma unroll
+            for (unsigned k = 0; k < width; ++k) lanes[k] = Raw(tile[r+k][c^(r+k)]);
+            uint4 value;
+            __builtin_memcpy(&value, lanes, sizeof(lanes));
+            output[(base + (column+c) * g.rows + row+r) / width] = value;
+        }
+    }
+    return;
 }
 
 static bool try_rocm_dense_transpose(Var* x, Var* y) {
     // This function is only emitted for a single materializing ContiguousOp.
     // Pointer offsets already include the view's starting storage position.
     DenseTransposeGeometry g;
-    if ((x->dsize() != 2 && x->dsize() != 4) || !dense_transpose_geometry(x,g)) return false;
-    constexpr int tile = 32, vectors = 1;
+    const int rank = x->shape.size();
+    if (rank < 2 || x->num < (1 << 17) || x->num > INT_MAX ||
+            (x->dsize() != 2 && x->dsize() != 4) || x->storage_stride(rank-1) <= 1)
+        return false;
+    for (int d = 0; d < rank; ++d) if (x->shape[d] <= 0) return false;
+    if (!dense_transpose_geometry(x, g, rank, 1, 32)) return false;
+    constexpr unsigned wide_tile = 64;
+    const auto addresses = reinterpret_cast<uintptr_t>(x->ptr<char>()) |
+                           reinterpret_cast<uintptr_t>(y->ptr<char>());
+    const unsigned width = 16 / x->dsize();
+    if (!(addresses & 15) && !(g.rows % width) && !(g.columns % width) &&
+            g.rows >= wide_tile && g.columns >= wide_tile) {
+        const dim3 tiles((g.columns + wide_tile-1) / wide_tile,
+                         (g.rows + wide_tile-1) / wide_tile, g.batches);
+        // The wider tile trades workgroups for more bytes per workgroup.
+        // Keep the scalar tile when this would leave too little parallelism.
+        if (tiles.y <= 65535 && tiles.z <= 65535 && tiles.x * tiles.y * tiles.z >= 240) {
+            if (x->dsize() == 2)
+                rocm_dense_transpose_vec<uint16_t, wide_tile><<<tiles, 256>>>(
+                    x->ptr<uint4>(), y->ptr<uint4>(), g);
+            else
+                rocm_dense_transpose_vec<uint32_t, wide_tile><<<tiles, 256>>>(
+                    x->ptr<uint4>(), y->ptr<uint4>(), g);
+            return true;
+        }
+    }
+    constexpr unsigned tile = 32;
     const unsigned c = (g.columns + tile-1) / tile;
     const unsigned matrix = c * ((g.rows + tile-1) / tile);
     const unsigned total = matrix * g.batches;
     const unsigned grid = total < 65535u ? total : 65535u;
     if (x->dsize() == 2)
-        rocm_dense_transpose_copy<uint16_t,tile,vectors><<<grid,256>>>(
+        rocm_dense_transpose_copy<uint16_t,tile><<<grid,256>>>(
             x->ptr<uint16_t>(), y->ptr<uint16_t>(), g, c, matrix, total);
     else
-        rocm_dense_transpose_copy<uint32_t,tile,vectors><<<grid,256>>>(
+        rocm_dense_transpose_copy<uint32_t,tile><<<grid,256>>>(
             x->ptr<uint32_t>(), y->ptr<uint32_t>(), g, c, matrix, total);
     return true;
 }
+// Transpose groups of complete suffix vectors. A wave reads adjacent vectors
+// along columns and writes adjacent vectors along rows. XOR the cell's
+// column with its row so both directions spread across the LDS banks.
+struct PackedTransposeGeometry {
+    unsigned rows, columns, packs;
+};
+
+template<typename Pack, int Slots, int Tile>
+__global__ __launch_bounds__(256) static void rocm_packed_suffix_transpose(
+        const Pack* __restrict__ input, Pack* __restrict__ output,
+        PackedTransposeGeometry g) {
+    __shared__ Pack tile[Tile][Tile][Slots];
+    const unsigned row = blockIdx.y * Tile, column = blockIdx.x * Tile;
+    const unsigned base = blockIdx.z * g.rows * g.columns;
+    for (unsigned i = threadIdx.x; i < Tile * Tile * Slots; i += 256) {
+        const unsigned r = i / (Tile * Slots), c = i / Slots % Tile, p = i % Slots;
+        if (p < g.packs && row + r < g.rows && column + c < g.columns)
+            tile[r][c ^ r][p] = input[(base + (row+r) * g.columns + column+c) * g.packs + p];
+    }
+    __syncthreads();
+    for (unsigned i = threadIdx.x; i < Tile * Tile * Slots; i += 256) {
+        const unsigned c = i / (Tile * Slots), r = i / Slots % Tile, p = i % Slots;
+        if (p < g.packs && row + r < g.rows && column + c < g.columns)
+            output[(base + (column+c) * g.rows + row+r) * g.packs + p] = tile[r][c ^ r][p];
+    }
+    return;
+}
+
+template<typename Pack, int Slots>
+static bool launch_rocm_packed_suffix_transpose(Var* x, Var* y,
+        DenseTransposeGeometry g, unsigned packs) {
+    // Keep the LDS footprint at or below 16 KiB. Rounding the slot count up
+    // to a power of two makes tile indexing shifts and masks.
+    constexpr unsigned tile = Slots * sizeof(Pack) <= 16 ? 32 : 16;
+    const dim3 grid((g.columns + tile - 1) / tile, (g.rows + tile - 1) / tile, g.batches);
+    if (grid.y > 65535 || grid.z > 65535) return false;
+    rocm_packed_suffix_transpose<Pack, Slots, tile><<<grid, 256>>>(
+        x->ptr<Pack>(), y->ptr<Pack>(), {g.rows, g.columns, packs});
+    return true;
+}
+
+template<typename Pack>
+static bool launch_rocm_packed_suffix_transpose(Var* x, Var* y,
+        DenseTransposeGeometry g, unsigned packs) {
+    if (packs <= 1) return launch_rocm_packed_suffix_transpose<Pack, 1>(x, y, g, packs);
+    if (packs <= 2) return launch_rocm_packed_suffix_transpose<Pack, 2>(x, y, g, packs);
+    if (packs <= 4) return launch_rocm_packed_suffix_transpose<Pack, 4>(x, y, g, packs);
+    if (packs <= 8) return launch_rocm_packed_suffix_transpose<Pack, 8>(x, y, g, packs);
+    if (packs <= 16) return launch_rocm_packed_suffix_transpose<Pack, 16>(x, y, g, packs);
+    return false;
+}
+
+static bool try_rocm_packed_suffix_transpose(Var* x, Var* y, int end, int64 suffix) {
+    const int64 bytes = suffix * x->dsize();
+    // Wider aligned suffixes already give the linear copy long bursts; the
+    // extra LDS traffic can cost more than it saves. Keep that path for them.
+    if (bytes < 4 || bytes > 64) return false;
+    const auto addresses = reinterpret_cast<uintptr_t>(x->ptr<char>()) |
+                           reinterpret_cast<uintptr_t>(y->ptr<char>());
+    const auto alignment = uintptr_t(bytes) | addresses;
+    // Fall back to the existing copy for unsupported layouts (including zero
+    // strides), offsets, and suffixes that cannot use at least a dword pack.
+    if (alignment & 3) return false;
+    const bool vectorized = !(alignment & 15);
+    // For irregular vector counts the linear 16-byte copy also avoids idle
+    // lanes that the tiled path would spend on padding each suffix.
+    if (vectorized && (bytes & (bytes - 1))) return false;
+    DenseTransposeGeometry g;
+    if (!dense_transpose_geometry(x, g, end, suffix, 8)) return false;
+    if (vectorized) {
+        if (bytes == 16) return launch_rocm_packed_suffix_transpose<uint4, 1>(x, y, g, 1);
+        if (bytes == 32) return launch_rocm_packed_suffix_transpose<uint4, 2>(x, y, g, 2);
+        return launch_rocm_packed_suffix_transpose<uint4, 4>(x, y, g, 4);
+    }
+    return launch_rocm_packed_suffix_transpose<uint32_t>(x, y, g, unsigned(bytes / 4));
+}
+
 // Copy complete aligned suffix vectors rather than decoding the same outer
 // coordinates for every scalar lane. Strides are proved on the live view.
 template<int Rank>
@@ -149,7 +274,12 @@ static bool try_rocm_packed_suffix(Var* x, Var* y) {
         suffix *= x->shape[d];
         first = d;
     }
-    if (first == Rank || suffix % width) return false;
+    if (first == Rank) return false;
+    // The geometry proof multiplies the outer dimensions, so check for
+    // empty/unknown shapes even if the dense suffix search stopped early.
+    for (int d = 0; d < first; ++d) if (x->shape[d] <= 0) return false;
+    if (try_rocm_packed_suffix_transpose(x, y, first, suffix)) return true;
+    if (suffix % width) return false;
     PackedCopyGeometry<Rank> g{};
     int64 span = suffix;
     // Bound the physical span as well as the logical count. Zero-stride
@@ -192,3 +322,4 @@ static bool try_rocm_contiguous_copy(Var* x, Var* y) {
 }
 } // namespace
 } // namespace jittor
+#endif // IS_ROCM
