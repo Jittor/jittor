@@ -2700,7 +2700,39 @@ def _promoting_binary(self, other, opname, reflected):
     return out
 
 
+def _cuda_fp32_right_scalar_division(input, divisor):
+    """Match CUDA's FP32 Python-scalar divisor lowering only."""
+    if (not isinstance(input, _NativeVar)
+            or _jittor_dtype_name(input.dtype) != "float32"
+            or type(divisor) not in (int, float)):
+        return None
+    # Preserve the existing conversion/error path for out-of-range Python ints.
+    if type(divisor) is int and not -(1 << 63) <= divisor < (1 << 63):
+        return None
+    from jittor._runtime.dispatch import dispatch_context
+    from ...amp import autocast_dtype
+    if dispatch_context(input).backend != "cuda" or autocast_dtype() is not None:
+        return None
+    # ATen's CUDA CPU-scalar divisor specialization computes 1/b in double,
+    # rounds to opmath, then multiplies. Keep IEEE zero/Inf/NaN behavior here;
+    # Python's ordinary 1.0/0.0 would raise instead of yielding signed infinity.
+    with _owner.np.errstate(divide="ignore", invalid="ignore",
+                            over="ignore", under="ignore"):
+        reciprocal = _owner.np.float32(
+            _owner.np.float64(1.0) / _owner.np.float64(divisor))
+    context = get_install_context(_owner.jt)
+    from ...frontend import tensor_frontend
+    with tensor_frontend(context.state["Var"], like=input):
+        with _owner.jt.no_grad():
+            factor = _owner.jt.array(reciprocal, dtype="float32").stop_grad()
+        return _binary_native("__mul__", input, factor)
+
+
 def _true_division(self, other, opname):
+    if opname == "__truediv__":
+        scalar_result = _cuda_fp32_right_scalar_division(self, other)
+        if scalar_result is not None:
+            return scalar_result
     if isinstance(other, _owner.np.generic) and other.dtype.kind in "biuf":
         other = other.item()
     if isinstance(other, _owner.np.ndarray) and other.dtype.kind in "biufc":

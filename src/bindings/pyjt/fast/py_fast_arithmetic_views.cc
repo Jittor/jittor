@@ -107,6 +107,12 @@ PyObject* fast_binary(PyObject* self, PyObject* other, int code) {
             || !is_var(self))
         return none();
     NanoString own = GET_RAW_PTR(VarHolder, self)->var->dtype();
+    // Let the common frontend implement CUDA FP32 right Python-scalar
+    // division, including its rounded-reciprocal multiplication semantics.
+    if (code == B_TRUEDIV && own == ns_float32 && PyFloat_CheckExact(other)
+            && construction_target_backend(GET_RAW_PTR(VarHolder, self)->var)
+                == BackendId::Cuda)
+        return none();
     bool division = code >= B_TRUEDIV;
     bool scalar = false;
     if (is_var(other)) {
