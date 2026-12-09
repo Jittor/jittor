@@ -1,5 +1,6 @@
 #include "hipblas_batched_matmul_op.h"
 #include "hipblas_wrapper.h"
+#include "hipblas_matmul_tune.h"
 #include "gemm_layout.h"
 #include "core/var.h"
 #include "ops/op_register.h"
@@ -87,6 +88,12 @@ void HipblasBatchedMatmulOp::run() {
             CHECK(status == hipSuccess) << "ROCm tiny batched matmul: " << hipGetErrorString(status);
             return;
         }
+#if defined(IS_ROCM) && defined(HAS_ROCM_HIPBLASLT)
+        if (hipblas_matmul_tune::try_run(device, {left, right, layout.columns, layout.rows,
+                layout.inner, layout.lda, layout.ldb, layout.ldc,
+                b->ptr<float>(), a->ptr<float>(), c->ptr<float>(),
+                stride_b, stride_a, stride_c, batch_count})) return;
+#endif
         hipblas_sgemm_policy(device, left, right, layout.columns, layout.rows, layout.inner,
             b->ptr<float>(), layout.lda, a->ptr<float>(), layout.ldb,
             c->ptr<float>(), layout.ldc, c->is_stop_grad(),

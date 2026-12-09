@@ -462,6 +462,7 @@ include backends/rocm/libraries/hipblas/hipblas_linear_bias_op.cc
 include backends/rocm/libraries/hipblas/hipblas_linear_bias_op.h
 include backends/rocm/libraries/hipblas/hipblas_matmul_op.cc
 include backends/rocm/libraries/hipblas/hipblas_matmul_op.h
+include backends/rocm/libraries/hipblas/hipblas_matmul_tune.h
 include backends/rocm/libraries/hipblas/hipblas_sdpa_math_op.cc
 include backends/rocm/libraries/hipblas/hipblas_sdpa_math_op.h
 include backends/rocm/libraries/hipblas/hipblas_triton_causal_op.cc

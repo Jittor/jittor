@@ -1,5 +1,6 @@
 #include "hipblas_matmul_op.h"
 #include "hipblas_wrapper.h"
+#include "hipblas_matmul_tune.h"
 #include "gemm_layout.h"
 #include "core/var.h"
 #include "ops/op_register.h"
@@ -69,8 +70,8 @@ struct RowBatchPlan {
 
     void release_samples() {
         for (auto& sample : samples) {
-            if (sample.begin) hipEventDestroy(sample.begin);
-            if (sample.end) hipEventDestroy(sample.end);
+            if (sample.begin) (void)hipEventDestroy(sample.begin);
+            if (sample.end) (void)hipEventDestroy(sample.end);
             sample = {};
         }
     }
@@ -237,6 +238,11 @@ void HipblasMatmulOp::run() {
     const auto left = trans_b ? HIPBLAS_OP_T : HIPBLAS_OP_N;
     const auto right = trans_a ? HIPBLAS_OP_T : HIPBLAS_OP_N;
     if (a->dtype() == ns_float32) {
+#if defined(IS_ROCM) && defined(HAS_ROCM_HIPBLASLT)
+        if (hipblas_matmul_tune::try_run(device, {left, right, layout.columns, layout.rows,
+                layout.inner, layout.lda, layout.ldb, layout.ldc,
+                b->ptr<float>(), a->ptr<float>(), c->ptr<float>()})) return;
+#endif
         hipblas_sgemm_policy(device, left, right, layout.columns, layout.rows, layout.inner,
             b->ptr<float>(), layout.lda, a->ptr<float>(), layout.ldb,
             c->ptr<float>(), layout.ldc, c->is_stop_grad());
