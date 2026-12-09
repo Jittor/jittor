@@ -197,3 +197,115 @@ def test_cuda_sfrl_large_segments_not_pinned_by_small_or_mid_tensors():
     )
     del small_keep, mid_keep
     jt.gc()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graphs are required")
+def test_graph_pool_pre_capture_trim_and_post_capture_retention():
+    # Before any CUDA graph is recorded on a pool, larger warmup allocations
+    # (>20 MiB dedicated segments) should trim stale smaller segments after
+    # kTrimIdle allocations instead of pinning both side by side.
+    pool = jt.core._graph_pool_create()
+    token = jt.core._graph_pool_scope_begin(pool, True)
+    try:
+        stale_seg = torch.empty((24 * 1024 * 1024) // 4, dtype=torch.float32, device="cuda")
+        torch.cuda.synchronize()
+        del stale_seg
+        # Advance alloc_count past kTrimIdle (16) and flush fast_bin.
+        for _ in range(20):
+            tmp = torch.empty(1024, dtype=torch.float32, device="cuda")
+            del tmp
+        large_seg = torch.empty((36 * 1024 * 1024) // 4, dtype=torch.float32, device="cuda")
+        torch.cuda.synchronize()
+        reserved_bytes = jt.core._graph_pool_stats(pool)[1]
+        assert reserved_bytes < 48 * 1024 * 1024, (
+            f"Pre-capture graph pool failed to trim stale segment: reserved={reserved_bytes / 1048576:.1f} MiB"
+        )
+        del large_seg
+    finally:
+        jt.core._graph_pool_scope_end(token)
+        jt.core._graph_pool_release(pool)
+    gc.collect()
+    jt.gc()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graphs are required")
+def test_cudagraph_mark_step_begin_direct_output_and_default_snapshot_isolation():
+    # Part A: With torch.compiler.cudagraph_mark_step_begin(), replay may return
+    # the live CUDA graph output buffer directly (reusing its address across
+    # steps) and returned tensors still outlive runner.invalidate().
+    def fn(x):
+        return (x * 2.0 + 1.0).relu()
+
+    runner = torch.compile(fn, mode="reduce-overhead")
+    with torch.no_grad():
+        for i in range(6):
+            torch.compiler.cudagraph_mark_step_begin()
+            out = runner(torch.full((64, 128), float(i), device="cuda"))
+        assert runner.stats["graph"] > 0 and runner.refused is None
+
+        torch.compiler.cudagraph_mark_step_begin()
+        y1 = runner(torch.full((64, 128), 3.0, device="cuda"))
+        np.testing.assert_allclose(y1.cpu().numpy(), np.full((64, 128), 7.0), rtol=1e-6)
+        ptr1 = y1.data_ptr()
+
+        torch.compiler.cudagraph_mark_step_begin()
+        y2 = runner(torch.full((64, 128), 5.0, device="cuda"))
+        np.testing.assert_allclose(y2.cpu().numpy(), np.full((64, 128), 11.0), rtol=1e-6)
+        ptr2 = y2.data_ptr()
+        assert ptr1 == ptr2
+
+        # Same-pointer Copy #1 skip: reusing the exact input buffer works cleanly.
+        reused_x = torch.full((64, 128), 4.0, device="cuda")
+        torch.compiler.cudagraph_mark_step_begin()
+        y3 = runner(reused_x)
+        np.testing.assert_allclose(y3.cpu().numpy(), np.full((64, 128), 9.0), rtol=1e-6)
+
+        runner.invalidate()
+        jt.gc()
+        np.testing.assert_allclose(y3.cpu().numpy(), np.full((64, 128), 9.0), rtol=1e-6)
+
+    # Part B: A new capture on the same thread that never calls
+    # cudagraph_mark_step_begin() must NOT inherit the earlier epoch and must
+    # preserve snapshot isolation across every returned tensor.
+    def fn2(x):
+        return (x * 3.0 - 2.0).relu()
+
+    runner2 = torch.compile(fn2, mode="reduce-overhead")
+    kept = []
+    with torch.no_grad():
+        for i in range(8):
+            val = float(i + 1)
+            out = runner2(torch.full((64, 128), val, device="cuda"))
+            kept.append((out, val * 3.0 - 2.0))
+        assert runner2.stats["graph"] > 0 and runner2.refused is None
+        assert kept[-1][0].data_ptr() != kept[-2][0].data_ptr()
+        for out, expected in kept:
+            np.testing.assert_allclose(out.cpu().numpy(), np.full((64, 128), expected), rtol=1e-6)
+    runner2.invalidate()
+
+    # Part C: Training step returning both scalar loss and ready-storage-alias
+    # gradient under cudagraph_mark_step_begin() matches eager numerically.
+    x_param = torch.nn.Parameter(torch.linspace(-0.5, 0.5, 16 * 32, device="cuda").reshape(16, 32))
+
+    def train_step(scale, target):
+        x_param.grad = None
+        loss = torch.nn.functional.cross_entropy(x_param * scale, target)
+        loss.backward()
+        return loss.detach(), x_param.grad
+
+    compiled_step = torch.compile(train_step, mode="reduce-overhead")
+    for i in range(8):
+        scale = torch.full((16, 32), 1.0 + 0.05 * i, device="cuda")
+        target = torch.arange(16, device="cuda", dtype=torch.int64) % 32
+        e_loss, e_grad = train_step(scale, target)
+        e_loss_np = e_loss.cpu().numpy().copy()
+        e_grad_np = e_grad.cpu().numpy().copy()
+        torch.compiler.cudagraph_mark_step_begin()
+        c_loss, c_grad = compiled_step(scale, target)
+        np.testing.assert_allclose(c_loss.cpu().numpy(), e_loss_np, rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(c_grad.cpu().numpy(), e_grad_np, rtol=1e-5, atol=1e-6)
+    assert compiled_step.stats["graph"] > 0 and compiled_step.refused is None
+    compiled_step.invalidate()
+    del runner, runner2, compiled_step, x_param, kept, y1, y2, y3, reused_x, c_loss, c_grad, e_loss, e_grad
+    gc.collect()
+    jt.gc()

@@ -59,6 +59,7 @@ replay. `stats` says what happened.
 
 import copy
 import functools
+import threading
 import weakref
 from contextlib import contextmanager
 
@@ -980,6 +981,9 @@ class StepCapture:
         self._fast_replay = None
         self._fast_replay_output_kind = -1
         self._fast_rebuilder = None
+        self._owner_thread = threading.get_ident()
+        self._multi_thread = False
+        self._last_direct_out_epoch = _core._step_cudagraph_mark_epoch()
         self._graph_has_host_prefix = False
         self._graph_has_dynamic_prefix = False
         self._graph_host_prefix_bytes = 0
@@ -1478,11 +1482,17 @@ class StepCapture:
 
     def _results(self, cap, sources, call_inputs):
         if self._cuda_graph and sources is self._graph_out:
+            if not self._multi_thread and threading.get_ident() != self._owner_thread:
+                self._multi_thread = True
+            cur_epoch = _core._step_cudagraph_mark_epoch()
+            allow_direct = (not self._multi_thread) and (cur_epoch != self._last_direct_out_epoch)
+            if allow_direct:
+                self._last_direct_out_epoch = cur_epoch
             outs = []
             no_grad = bool(jt.flags.no_grad)
             for value, source in zip(cap.outputs, sources):
                 req = (not no_grad) and bool(value.requires_grad)
-                out = _core._try_snapshot_cuda_step_output(source, req)
+                out = _core._try_snapshot_cuda_step_output(source, req, allow_direct and (not req))
                 if out is None:
                     out = _empty_like(value)
                     with jt.no_grad():
@@ -1616,15 +1626,21 @@ class StepCapture:
                 _core._preserve_step_readers(cap.state_lists[1])
             finally:
                 jt.flags.keep_graph = before
-        alias_outputs = (jt.flags.no_grad and getattr(jt.compiler, "has_rocm", False)
-                         and not host and not cap.state and not cap.mutated_inputs)
-        outs = [_empty_like(o) for o in cap.outputs]
+        protected_base = list(cap.inputs) + list(cap.state_lists[0]) + list(cap.state_lists[1])
+        direct_ptrs = []
+        outs = []
+        for idx, o in enumerate(cap.outputs):
+            prot = protected_base + [other for j, other in enumerate(cap.outputs) if j != idx]
+            ptr = _core._cuda_graph_direct_output_ptr(o, prot)
+            direct_ptrs.append(ptr)
+            outs.append(None if ptr else _empty_like(o))
         before = jt.flags.keep_graph
         rank_before = jt.flags.auto_compile_shapes_rank
         jt.flags.keep_graph = 2
         if rank_before > 4:
             jt.flags.auto_compile_shapes_rank = 4
         handle = 0
+        direct_moved = False
         try:
             with _pool_scope(self._pool, allocate=True):
                 began = (_core.graph_capture_begin_host_prefix(cap.roots, True) if host
@@ -1636,18 +1652,13 @@ class StepCapture:
                     jt.sync(cap.roots, False, False)
                     self._write_back(cap)
                     with jt.no_grad():
-                        for i, src in enumerate(cap.outputs):
-                            # A retained device output already has its final
-                            # bytes at graph completion. On ROCm, pin that
-                            # allocation instead of recording a second copy
-                            # into an intermediate output slot. Public results
-                            # are still independent snapshots on every replay.
-                            alias = (_core._try_alias_rocm_step_output(src)
-                                     if alias_outputs else None)
-                            if alias is not None:
-                                outs[i] = alias
+                        for out, src, ptr in zip(outs, cap.outputs, direct_ptrs):
+                            if ptr:
+                                if _core._cuda_graph_direct_output_ptr(src, None) != ptr:
+                                    direct_moved = True
+                                    break
                             else:
-                                outs[i]._copy_into(src, False)
+                                out._copy_into(src, False)
                 finally:
                     handle = _core.graph_capture_end()
         except Exception as exc:            # a capture poisons its stream
@@ -1671,12 +1682,25 @@ class StepCapture:
                 refusal = refusal[len("retryable: "):]
             self._graph_refused = refusal or "the recording contained no device work"
             return
+        if direct_moved:
+            if handle:
+                _core.graph_release(handle)
+            self._graph_refused = "direct graph output moved during recording"
+            return
+        for idx, (src, ptr) in enumerate(zip(cap.outputs, direct_ptrs)):
+            if ptr:
+                ready = _core._make_ready_cuda_graph_output(src)
+                if ready is None:
+                    _core.graph_release(handle)
+                    self._graph_refused = "direct graph output could not be aliased"
+                    return
+                outs[idx] = ready
         self._cuda_graph = handle
         self._graph_has_host_prefix = bool(host)
         self._graph_has_dynamic_prefix = _core.graph_has_dynamic_prefix(handle)
         self._graph_host_prefix_bytes = prefix_bytes if host else 0
         self._graph_out = outs
-        _core.graph_bind_leaves(handle, cap.roots + outs if alias_outputs else cap.roots)
+        _core.graph_bind_leaves(handle, cap.roots)
 
     def _replay(self, cap, args, kwargs):
         if (self._pool is None and self._graph_refused is None

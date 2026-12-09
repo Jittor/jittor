@@ -26,15 +26,32 @@ PyObject* bind_rocm_clone(PyObject* tensor_type, PyObject* fallback);
 PyObject* try_rocm_clip_grad_l2(PyObject* grads, PyObject* tensor_type,
                                double max_norm, PyObject* source);
 
-// Make a private, finished alias of a retained ROCm graph result. The alias
-// is only for graph replay's internal copy-out, never returned to a caller.
-// Returns None if storage cannot be retained safely.
-// @pyjt(_try_alias_rocm_step_output)
-PyObject* try_alias_rocm_step_output(PyObject* source);
-
-// Copy a materialized graph output into caller-owned CUDA storage.
+// Copy a materialized graph output into caller-owned CUDA storage, or return
+// a zero-copy VarHolder referencing the static output buffer when `allow_direct`
+// is set (e.g. under `torch.compiler.cudagraph_mark_step_begin()`).
 // @pyjt(_try_snapshot_cuda_step_output)
-PyObject* try_snapshot_cuda_step_output(PyObject* source, bool allow_grad=false);
+PyObject* try_snapshot_cuda_step_output(PyObject* source, bool allow_grad=false, bool allow_direct=false);
+
+// Mark the beginning of a new CUDA-graph step on the current thread
+// (`torch.compiler.cudagraph_mark_step_begin()`).
+// @pyjt(_step_cudagraph_mark_step_begin)
+void step_cudagraph_mark_step_begin();
+
+// Current thread's CUDA-graph step mark epoch (0 if never marked).
+// @pyjt(_step_cudagraph_mark_epoch)
+uint64 step_cudagraph_mark_epoch();
+
+// Return the raw CUDA device pointer of a kept step output if it safely owns
+// contiguous regular-allocator storage (non-view, non-graph_pool, disjoint from
+// `protected_vars`) and can serve directly as a CUDA-graph output without an
+// in-graph readout copy; returns 0 otherwise.
+// @pyjt(_cuda_graph_direct_output_ptr)
+uint64 cuda_graph_direct_output_ptr(PyObject* output, PyObject* protected_vars);
+
+// Wrap a materialized step output as a finished, frontend-typed VarHolder
+// sharing the same storage (used after recording a direct CUDA-graph output).
+// @pyjt(_make_ready_cuda_graph_output)
+PyObject* make_ready_cuda_graph_output(PyObject* output);
 
 // Attach a backward-raising Tapes edge from `sources` to `value` without
 // constructing per-input TapeOps.

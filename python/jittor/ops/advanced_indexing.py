@@ -1,6 +1,7 @@
 """Advanced indexing tensor operations."""
 
 import numbers as _numbers
+import jittor_core as _core
 from jittor_core import Var
 from .._core.dtypes import dtype_name as _jittor_dtype_name
 from .._runtime.dispatch import backend_op, try_dispatch
@@ -295,6 +296,19 @@ def scatter_(x, dim, index, src=None, reduce='void', *, value=None):
         raise TypeError("scatter_() received both 'src' and 'value'")
     if reduce is None:
         reduce = 'void'
+    if reduce in ("void", "add") and isinstance(x, Var) and isinstance(index, Var) and isinstance(src, Var):
+        d = _indexing_dim("scatter", x, dim)
+        _indexing_index("scatter", x, d, index, bounded=True)
+        if (x.dtype == src.dtype and tuple(index.shape) == tuple(src.shape)
+                and all(index.shape[a] == x.shape[a] for a in range(x.ndim) if a != d)):
+            eager = getattr(_core, "_cuda_eager_scatter_inplace", None)
+            if eager is not None:
+                res = eager(x, d, index, src, reduce == "add")
+                if res is not None:
+                    return res
+            res = _BACKEND_SCATTER(x, index, src, d, 1.0, 1 if reduce == "add" else 0, False)
+            if res is not None:
+                return x.assign(res)
     return x.assign(_scatter_into(x, dim, index, src, reduce))
 
 
@@ -482,6 +496,11 @@ Example::
         return result
     if (isinstance(x, Var) and isinstance(index, Var)
             and all(index.shape[a] == x.shape[a] for a in range(x.ndim) if a != dim)):
+        eager = getattr(_core, "_cuda_eager_gather", None)
+        if eager is not None:
+            res = eager(x, dim, index)
+            if res is not None:
+                return res
         res = _BACKEND_GATHER(x, index, dim, 0)
         if res is not None:
             return res

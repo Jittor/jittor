@@ -1875,5 +1875,176 @@ PyObject* cuda_upload_packed_slices_i64(PyObject* arr_obj, PyObject* bounds_obj,
 #endif
 }
 
+PyObject* cuda_eager_gather(PyObject* x_obj, int dim, PyObject* idx_obj) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (amp_reg || save_mem || profiler_enable || step_trace_active()
+            || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda)
+        Py_RETURN_NONE;
+    Var* x = nullptr;
+    Var* idx = nullptr;
+    int x_dev = -1;
+    int idx_dev = -1;
+    if (!can_eager_cuda_var(x_obj, x, x_dev, true)
+            || !can_eager_cuda_var(idx_obj, idx, idx_dev, false)
+            || x_dev != idx_dev || x_dev < 0 || x_dev >= 64)
+        Py_RETURN_NONE;
+    if ((x->placement.explicit_backend && x->placement.device.backend != BackendId::Cuda)
+            || (idx->placement.explicit_backend && idx->placement.device.backend != BackendId::Cuda))
+        Py_RETURN_NONE;
+    const NanoString idt = idx->dtype();
+    if (idt != ns_int32 && idt != ns_int64) Py_RETURN_NONE;
+    const int eb = static_cast<int>(x->dsize());
+    if (eb != 1 && eb != 2 && eb != 4 && eb != 8) Py_RETURN_NONE;
+    const int ndim = static_cast<int>(x->shape.size());
+    if (ndim < 1 || static_cast<int>(idx->shape.size()) != ndim) Py_RETURN_NONE;
+    if (dim < 0) dim += ndim;
+    if (dim < 0 || dim >= ndim || x->shape[dim] <= 0) Py_RETURN_NONE;
+    int64_t outer = 1, inner = 1;
+    for (int a = 0; a < ndim; ++a) {
+        if (a != dim && idx->shape[a] != x->shape[a]) Py_RETURN_NONE;
+        if (a < dim) outer *= x->shape[a];
+        else if (a > dim) inner *= x->shape[a];
+    }
+
+    VarPtr out;
+    {
+        FastEagerCudaScope scope(x_dev, true);
+        out = alloc_cuda_var(idx->shape, x->dtype(), x_dev, false);
+        StepTraceDirectOpScope trace("cuda_fast_gather", x_dev, out->size);
+        cuda_fast_gather(
+            x->mem_ptr, idx->mem_ptr, out->mem_ptr,
+            outer, x->shape[dim], idx->shape[dim], inner,
+            idt == ns_int64 ? 1 : 0, eb, dim, device_index_fault());
+    }
+    return make_py_var_typed(Py_TYPE(x_obj), move(out), false);
+#else
+    (void)x_obj; (void)dim; (void)idx_obj;
+    Py_RETURN_NONE;
+#endif
+}
+
+PyObject* cuda_eager_scatter_inplace(PyObject* x_obj, int dim, PyObject* idx_obj,
+                                     PyObject* src_obj, bool is_add) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (amp_reg || keep_graph || save_mem || profiler_enable || step_trace_active()
+            || graph_capture_active() || state_capture_active()
+            || async_exec_inflight.load(std::memory_order_acquire) != 0
+            || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda)
+        Py_RETURN_NONE;
+    if (!is_plain_frontend_var(x_obj)) Py_RETURN_NONE;
+    Var* idx = nullptr;
+    Var* src = nullptr;
+    int idx_dev = -1;
+    int src_dev = -1;
+    if (!can_eager_cuda_var(idx_obj, idx, idx_dev, false)
+            || !can_eager_cuda_var(src_obj, src, src_dev, true)
+            || idx_dev != src_dev || src_dev < 0 || src_dev >= 64)
+        Py_RETURN_NONE;
+    if ((idx->placement.explicit_backend && idx->placement.device.backend != BackendId::Cuda)
+            || (src->placement.explicit_backend && src->placement.device.backend != BackendId::Cuda))
+        Py_RETURN_NONE;
+
+    VarHolder* xh = GET_RAW_PTR(VarHolder, x_obj);
+    Var* x = xh->var;
+    if (!x || xh->view || xh->views || x->share_next || x->capture_owners
+            || x->flag(VarFlags::_kept) || x->flag(VarFlags::_execution_failed)
+            || !x->_outputs.empty())
+        Py_RETURN_NONE;
+    if (!runtime_flag_no_grad()
+            && (xh->get_requires_grad() || (!x->is_stop_grad() && !x->flag(VarFlags::_requires_grad_disabled))))
+        Py_RETURN_NONE;
+    static PyObject* data_owner_key = PyUnicode_InternFromString("_torch_data_owner");
+    PyObject** xd = _PyObject_GetDictPtr(x_obj);
+    if (xd && *xd && PyDict_GetItem(*xd, data_owner_key)) Py_RETURN_NONE;
+
+    const NanoString dt = x->dtype();
+    if (dt != src->dtype()) Py_RETURN_NONE;
+    int dtype_id = -1;
+    if (dt == ns_float32) dtype_id = 0;
+    else if (dt == ns_float16) dtype_id = 1;
+    else if (dt == ns_bfloat16) dtype_id = 2;
+    else if (dt == ns_int32) dtype_id = 3;
+    else if (dt == ns_int64) dtype_id = 4;
+    else if (dt == ns_bool) dtype_id = 5;
+    if (dtype_id < 0 || (is_add && dtype_id > 3)) Py_RETURN_NONE;
+
+    const NanoString idt = idx->dtype();
+    if (idt != ns_int32 && idt != ns_int64) Py_RETURN_NONE;
+    const int ndim = static_cast<int>(x->shape.size());
+    if (ndim < 1 || static_cast<int>(idx->shape.size()) != ndim
+            || idx->shape != src->shape || x->num <= 0)
+        Py_RETURN_NONE;
+    if (dim < 0) dim += ndim;
+    if (dim < 0 || dim >= ndim || x->shape[dim] <= 0) Py_RETURN_NONE;
+    int64_t outer = 1, inner = 1;
+    for (int a = 0; a < ndim; ++a) {
+        if (a != dim && idx->shape[a] != x->shape[a]) Py_RETURN_NONE;
+        if (a < dim) outer *= x->shape[a];
+        else if (a > dim) inner *= x->shape[a];
+    }
+
+    if (x->placement.explicit_backend
+            && (x->placement.device.backend != BackendId::Cuda
+                || x->placement.device.index != src_dev))
+        Py_RETURN_NONE;
+
+    bool x_pending_zero = false;
+    if (x->is_finished()) {
+        if (!x->mem_ptr || !x->allocator || !x->allocator->is_cuda()
+                || !x->is_contiguous() || x->storage_offset_bytes != 0)
+            Py_RETURN_NONE;
+        const int x_dev = x->device_id < 0
+            ? allocation_device(x->allocator).index : x->device_id;
+        if (x_dev != src_dev) Py_RETURN_NONE;
+        if (x->mem_ptr == src->mem_ptr || x->mem_ptr == idx->mem_ptr
+                || x->shares_allocation_with(src) || x->shares_allocation_with(idx))
+            Py_RETURN_NONE;
+    } else {
+        if (x->device_id >= 0 && x->device_id != src_dev) Py_RETURN_NONE;
+        float cval = 1.0f;
+        if (!extract_pending_host_f32(x, cval) || cval != 0.0f) Py_RETURN_NONE;
+        x_pending_zero = true;
+    }
+
+    VarPtr fresh_x;
+    {
+        FastEagerCudaScope scope(src_dev, true);
+        if (!x_pending_zero) {
+            vector<Var*> targets{x};
+            if (!saved_storage_readers(targets).empty()) Py_RETURN_NONE;
+        }
+        void* out_ptr = nullptr;
+        const void* base_ptr = nullptr;
+        if (x_pending_zero) {
+            fresh_x = alloc_cuda_var(x->shape, dt, src_dev, false);
+            out_ptr = fresh_x->mem_ptr;
+            base_ptr = nullptr; // cudaMemsetAsync(0) + scatter
+        } else {
+            out_ptr = x->mem_ptr;
+            base_ptr = x->mem_ptr; // in-place (x == out skips D2D memcpy)
+        }
+        StepTraceDirectOpScope trace(
+            is_add ? "cuda_fast_scatter_add" : "cuda_fast_scatter", src_dev, x->size);
+        cuda_fast_scatter(
+            base_ptr, idx->mem_ptr, src->mem_ptr, out_ptr,
+            x->size, outer, x->shape[dim], idx->shape[dim], inner,
+            idt == ns_int64 ? 1 : 0, is_add ? 1 : 0, dtype_id, dim,
+            device_index_fault());
+    }
+    if (fresh_x) {
+        VarHolder* tmp = new VarHolder(move(fresh_x));
+        xh->assign(tmp);
+        delete tmp;
+    } else {
+        xh->record_inplace_write();
+    }
+    Py_INCREF(x_obj);
+    return x_obj;
+#else
+    (void)x_obj; (void)dim; (void)idx_obj; (void)src_obj; (void)is_add;
+    Py_RETURN_NONE;
+#endif
+}
+
 
 } // namespace jittor

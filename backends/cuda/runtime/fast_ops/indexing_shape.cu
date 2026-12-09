@@ -216,6 +216,16 @@ __global__ void k_gather_t(
     const int64_t idx_di = idx_dim * inner;
     const int64_t x_di = x_dim * inner;
     const int64_t total = outer * idx_di;
+    if (inner == 1) {
+        for (int64_t pos = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             pos < total;
+             pos += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+            int64_t o = pos / idx_dim;
+            int64_t ti = fast_bounded_index(static_cast<int64_t>(idxp[pos]), x_dim, dim, fault);
+            out[pos] = xp[o * x_dim + ti];
+        }
+        return;
+    }
     for (int64_t pos = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          pos < total;
          pos += static_cast<int64_t>(gridDim.x) * blockDim.x) {
@@ -236,6 +246,16 @@ __global__ void k_scatter_assign_t(
     const int64_t idx_di = idx_dim * inner;
     const int64_t x_di = x_dim * inner;
     const int64_t total = outer * idx_di;
+    if (inner == 1) {
+        for (int64_t pos = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             pos < total;
+             pos += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+            int64_t o = pos / idx_dim;
+            int64_t ti = fast_bounded_index(static_cast<int64_t>(idxp[pos]), x_dim, dim, fault);
+            out[o * x_dim + ti] = srcp[pos];
+        }
+        return;
+    }
     for (int64_t pos = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          pos < total;
          pos += static_cast<int64_t>(gridDim.x) * blockDim.x) {
@@ -256,6 +276,23 @@ __global__ void k_scatter_add_t(
     const int64_t idx_di = idx_dim * inner;
     const int64_t x_di = x_dim * inner;
     const int64_t total = outer * idx_di;
+    if (inner == 1) {
+        for (int64_t pos = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             pos < total;
+             pos += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+            int64_t o = pos / idx_dim;
+            int64_t ti = fast_bounded_index(static_cast<int64_t>(idxp[pos]), x_dim, dim, fault);
+            const int64_t dst_idx = o * x_dim + ti;
+            if constexpr (DTYPE == 3) {
+                int32_t v = static_cast<const int32_t*>(srcp)[pos];
+                atomicAdd(static_cast<int*>(out) + dst_idx, static_cast<int>(v));
+            } else {
+                float v = load_elem_f32<DTYPE>(srcp, pos);
+                atomic_add_elem<DTYPE>(out, dst_idx, v);
+            }
+        }
+        return;
+    }
     for (int64_t pos = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          pos < total;
          pos += static_cast<int64_t>(gridDim.x) * blockDim.x) {
@@ -752,7 +789,9 @@ void cuda_fast_scatter(
 ) {
     if (x_bytes > 0) {
         if (x != nullptr) {
-            checkCudaErrors(cudaMemcpyAsync(out, x, static_cast<size_t>(x_bytes), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+            if (x != out) {
+                checkCudaErrors(cudaMemcpyAsync(out, x, static_cast<size_t>(x_bytes), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+            }
         } else {
             checkCudaErrors(cudaMemsetAsync(out, 0, static_cast<size_t>(x_bytes), cudaStreamPerThread));
         }
@@ -800,7 +839,9 @@ void cuda_fast_index_add(
 ) {
     if (x_bytes > 0) {
         if (x != nullptr) {
-            checkCudaErrors(cudaMemcpyAsync(out, x, static_cast<size_t>(x_bytes), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+            if (x != out) {
+                checkCudaErrors(cudaMemcpyAsync(out, x, static_cast<size_t>(x_bytes), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+            }
         } else {
             checkCudaErrors(cudaMemsetAsync(out, 0, static_cast<size_t>(x_bytes), cudaStreamPerThread));
         }

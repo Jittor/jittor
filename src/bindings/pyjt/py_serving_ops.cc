@@ -19,8 +19,10 @@
 #include "runtime/runtime.h"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <map>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -34,6 +36,77 @@ namespace {
 auto make_code = op_constructor<VarPtr, NanoVector, NanoString, vector<Var*>&&,
     string&&, vector<string>&&, string&&, string&&, vector<string>&&, string&&,
     DataMap&&, string&&>("code");
+thread_local uint64 g_cudagraph_step_epoch = 0;
+}
+
+void step_cudagraph_mark_step_begin() {
+    ++g_cudagraph_step_epoch;
+}
+
+uint64 step_cudagraph_mark_epoch() {
+    return g_cudagraph_step_epoch;
+}
+
+uint64 cuda_graph_direct_output_ptr(PyObject* output, PyObject* protected_vars) {
+    if (!PyObject_TypeCheck(output, &PyjtVarHolder.ht_type)) return 0;
+    VarHolder* out_h = GET_RAW_PTR(VarHolder, output);
+    Var* v = out_h->var;
+    if (!v || out_h->is_view() || v->flag(VarFlags::_execution_failed)) return 0;
+    if (v->num <= 0 || v->size <= 0 || !v->is_contiguous() || v->storage_offset_bytes != 0)
+        return 0;
+    if (v->share_src != nullptr || !v->mem_ptr || !v->allocator || !v->allocator->is_cuda())
+        return 0;
+    if (std::strcmp(v->allocator->name(), "graph_pool") == 0) return 0;
+
+    // Must be a computed kept output of this capture (or a ready_storage_alias
+    // sharing a computed kept root such as a captured backward gradient).
+    bool is_computed_kept = (!v->is_finished() && v->flag(VarFlags::_kept)
+        && v->input() && !v->input()->is_op(op_ids::array()));
+    if (!is_computed_kept && v->is_finished() && v->share_next) {
+        for (Var* m = v->share_next; m != v; m = m->share_next) {
+            if (!m->is_finished() && m->flag(VarFlags::_kept)
+                    && m->input() && !m->input()->is_op(op_ids::array())) {
+                is_computed_kept = true;
+                break;
+            }
+        }
+    }
+    if (!is_computed_kept) return 0;
+
+    if (protected_vars && protected_vars != Py_None) {
+        PyObjHolder seq(PySequence_Fast(protected_vars, "protected_vars"));
+        if (!seq.obj) {
+            PyErr_Clear();
+            return 0;
+        }
+        const Py_ssize_t n = PySequence_Fast_GET_SIZE(seq.obj);
+        PyObject** items = PySequence_Fast_ITEMS(seq.obj);
+        const uintptr_t vx = reinterpret_cast<uintptr_t>(v->mem_ptr);
+        const size_t vsz = static_cast<size_t>(v->size);
+        for (Py_ssize_t i = 0; i < n; ++i) {
+            if (!PyObject_TypeCheck(items[i], &PyjtVarHolder.ht_type)) continue;
+            Var* p = GET_RAW_PTR(VarHolder, items[i])->var;
+            if (!p) continue;
+            if (p == v || v->shares_allocation_with(p)) return 0;
+            if (p->mem_ptr && p->size > 0) {
+                const uintptr_t px = reinterpret_cast<uintptr_t>(p->mem_ptr);
+                const int64 span = p->storage_span_bytes();
+                const size_t psz = static_cast<size_t>(span > 0 ? span : p->size);
+                const bool overlaps = (vx <= px) ? (px - vx < vsz) : (vx - px < psz);
+                if (overlaps) return 0;
+            }
+        }
+    }
+    return reinterpret_cast<uint64>(v->mem_ptr);
+}
+
+PyObject* make_ready_cuda_graph_output(PyObject* output) {
+    if (!PyObject_TypeCheck(output, &PyjtVarHolder.ht_type)) Py_RETURN_NONE;
+    VarHolder* out_h = GET_RAW_PTR(VarHolder, output);
+    if (!out_h->var || !out_h->var->mem_ptr || !out_h->var->allocator) Py_RETURN_NONE;
+    PyTensorFrontendScope frontend(Py_TYPE(output));
+    VarPtr ready = ready_storage_alias(out_h);
+    return to_py_object<VarHolder*>(new VarHolder(move(ready)));
 }
 
 PyObject* try_rms_norm_cuda(PyObject* x, PyObject* weight, PyObject* epsilon,
@@ -210,29 +283,7 @@ PyObject* try_rocm_clip_grad_l2(PyObject* grads, PyObject* tensor_type,
 #endif
 }
 
-PyObject* try_alias_rocm_step_output(PyObject* source) {
-#if defined(IS_ROCM)
-    if (!graph_capture_active() || !runtime_flag_no_grad()
-            || !PyObject_TypeCheck(source, &PyjtVarHolder.ht_type)) Py_RETURN_NONE;
-    auto* holder = GET_RAW_PTR(VarHolder, source);
-    Var* value = holder->var;
-    if (!value->size || !value->is_contiguous() || !value->mem_ptr
-            || !value->allocator || !value->allocator->can_share()
-            || value->flag(VarFlags::_execution_failed)
-            || allocation_device(value->allocator).backend != BackendId::Rocm)
-        Py_RETURN_NONE;
-    // The step keeps its output roots alive, and a finished alias can be
-    // copied out without re-executing their unfinished producers. Both owners
-    // retain the same allocation; graph_bind_leaves guards its address.
-    PyTensorFrontendScope frontend(Py_TYPE(source));
-    return to_py_object<VarHolder*>(new VarHolder(ready_storage_alias(holder)));
-#else
-    (void)source;
-    Py_RETURN_NONE;
-#endif
-}
-
-PyObject* try_snapshot_cuda_step_output(PyObject* source, bool allow_grad) {
+PyObject* try_snapshot_cuda_step_output(PyObject* source, bool allow_grad, bool allow_direct) {
     if ((!runtime_flag_no_grad() && !allow_grad) || state_capture_active() || graph_capture_active()
             || !PyObject_TypeCheck(source, &PyjtVarHolder.ht_type))
         Py_RETURN_NONE;
@@ -244,6 +295,9 @@ PyObject* try_snapshot_cuda_step_output(PyObject* source, bool allow_grad) {
     if (device.backend != BackendId::Cuda && device.backend != BackendId::Rocm) Py_RETURN_NONE;
 
     PyTensorFrontendScope frontend(Py_TYPE(source));
+    if (allow_direct && !allow_grad && value->is_stop_grad()) {
+        return to_py_object<VarHolder*>(new VarHolder(VarPtr(value)));
+    }
     ExecutorEntryScope entry;
     VarPtr snapshot(value->shape, value->dtype());
     snapshot->placement = value->placement;
@@ -464,6 +518,9 @@ struct FastCudaStepReplay {
     bool guard_external_backward = false;
     bool expect_no_grad = true;
     int output_kind = 3; // 0=single var, 1=tuple, 2=list, 3=list for _rebuild
+    std::thread::id owner_thread;
+    bool multi_thread = false;
+    uint64 last_direct_out_epoch = 0;
 
     vector<FastArgSlot> pos_slots;
     vector<FastKwargSlot> kw_slots;
@@ -1079,6 +1136,8 @@ PyObject* build_fast_cuda_step_replay(
     if (output_kind == 0 && state->graph_outs.size() != 1) Py_RETURN_NONE;
     state->graph_out_types.reserve(state->graph_out_objs.size());
     for (PyObject* o : state->graph_out_objs) state->graph_out_types.push_back(Py_TYPE(o));
+    state->owner_thread = std::this_thread::get_id();
+    state->last_direct_out_epoch = g_cudagraph_step_epoch;
 
     if (state_holders != Py_None && state_olds != Py_None) {
         if (!collect_var_holders(state_holders, state->state_holder_objs, state->state_holders))
@@ -1492,6 +1551,13 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
     }
 
     const bool outer_no_grad = runtime_flag_no_grad();
+    if (!state->multi_thread && std::this_thread::get_id() != state->owner_thread)
+        state->multi_thread = true;
+    const uint64 cur_step_epoch = g_cudagraph_step_epoch;
+    const bool allow_direct_out = !state->multi_thread
+        && cur_step_epoch != state->last_direct_out_epoch;
+    if (allow_direct_out)
+        state->last_direct_out_epoch = cur_step_epoch;
     const size_t n_outs = state->graph_outs.size();
     vector<VarPtr> snapshots;
     snapshots.reserve(n_outs);
@@ -1518,7 +1584,7 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
             held_sources.emplace_back(given[i]->var);
         }
 
-        Allocator* regular_alloc = n_outs ? get_regular_allocator(device, false) : nullptr;
+        Allocator* regular_alloc = nullptr;
         {
             struct StreamScope {
                 int dev_index;
@@ -1538,8 +1604,10 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
 
             for (size_t i = 0; i < n_inputs; ++i) {
                 state->targets[i]->record_inplace_write();
-                backend_copy(held_targets[i]->mem_ptr, device, held_sources[i]->mem_ptr,
-                             device, held_targets[i]->size, true);
+                if (held_targets[i]->mem_ptr != held_sources[i]->mem_ptr) {
+                    backend_copy(held_targets[i]->mem_ptr, device, held_sources[i]->mem_ptr,
+                                 device, held_targets[i]->size, true);
+                }
             }
 
             int64 launch_scope = graph_pool_enter_launch(state->graph_handle);
@@ -1556,6 +1624,14 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
 
             for (size_t i = 0; i < n_outs; ++i) {
                 Var* val = state->graph_outs[i]->var;
+                const bool direct_i = allow_direct_out
+                    && (outer_no_grad || !state->out_requires_grad[i])
+                    && val->is_finished() && val->is_stop_grad();
+                if (direct_i) {
+                    snapshots.emplace_back(val);
+                    continue;
+                }
+                if (!regular_alloc) regular_alloc = get_regular_allocator(device, false);
                 VarPtr snap(val->shape, val->dtype());
                 snap->placement = val->placement;
                 snap->device_id = val->device_id;
