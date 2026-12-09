@@ -17,6 +17,7 @@ namespace jittor {
 namespace {
 constexpr size_t workspace_limit = 64 << 20;
 constexpr size_t candidate_limit = 12;
+constexpr size_t large_candidate_limit = 20;
 constexpr size_t plan_limit = 256;
 
 void check_hip(hipError_t status, const char* operation) {
@@ -52,7 +53,7 @@ Key key_for(const Gemm& g) {
 struct Plan {
     hipblasLtMatmulDesc_t desc = nullptr;
     hipblasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr;
-    std::array<hipblasLtMatmulHeuristicResult_t, candidate_limit> candidates;
+    std::array<hipblasLtMatmulHeuristicResult_t, large_candidate_limit> candidates;
     const void* bias = nullptr;
     int count = 0, selected = -1;
     uint64_t last_use = 0;
@@ -257,14 +258,23 @@ bool try_gemm(int device, hipStream_t stream, const Gemm& g, bool mixed) {
     // one-off GEMMs. Existing biased dispatch otherwise retains its heuristic.
     const bool fp32_bias = g.input == HIP_R_32F && g.output == HIP_R_32F
         && g.bias && g.ldc == g.m;
+    // On gfx928 the large BF16 heuristic list can place substantially
+    // faster zero-workspace solutions after the first dozen candidates.
+    // Tune only repeated, aligned, compute-heavy products; leave the
+    // existing workspace cap and small-product policy intact.
+    const bool large_bf16 = state.gfx928 && g.input == HIP_R_16BF
+        && g.output == HIP_R_16BF && g.bias && work > (1LL << 31)
+        && g.m >= 512 && g.n >= 512 && g.k >= 512
+        && alignment(g.a) == 16 && alignment(g.b) == 16
+        && alignment(g.c) == 16 && alignment(g.bias) == 16;
     const bool tune_plan = state.gfx928 && sizeable
         && (g.input != HIP_R_32F || fp32_bias)
-        && (mixed || work <= (1LL << 31));
+        && (mixed || work <= (1LL << 31) || large_bf16);
     auto key = key_for(g);
     auto found = state.plans.find(key);
     if (found == state.plans.end()) {
         auto p = std::make_unique<Plan>();
-        build_plan(state, *p, g, tune_plan ? candidate_limit : 4);
+        build_plan(state, *p, g, large_bf16 ? large_candidate_limit : (tune_plan ? candidate_limit : 4));
         if (state.plans.size() == plan_limit) {
             const auto oldest = std::min_element(state.plans.begin(), state.plans.end(),
                 [](const auto& a, const auto& b) { return a.second->last_use < b.second->last_use; });

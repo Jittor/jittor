@@ -2,6 +2,7 @@
 #include "core/var.h"
 #include "ops/op_register.h"
 #include "runtime/backend.h"
+#include "mem/allocator.h"
 #include "runtime/graph_capture.h"
 #include <hip/hip_runtime_api.h>
 #include <algorithm>
@@ -153,7 +154,7 @@ Module& module_for(Cache& c, const Key& key, bool persistent = false) {
     return c.modules.emplace(key, loaded).first->second;
 }
 
-int geometry(Var* q, Var* k, Var* v, int length, int heads, int group, int bm, int warps, int shared, bool is_causal, bool short_strided, bool token_major, bool token_output, int key_length) {
+int geometry(Var* q, Var* k, Var* v, int length, int heads, int group, int bm, int warps, int shared, bool is_causal, bool short_strided, bool token_major, bool token_output, int key_length, bool aligned_buffers) {
     USER_CHECK(q->shape.size() == 4 && k->shape.size() == 4 && k->shape == v->shape
         && q->shape[0] == k->shape[0] && q->shape[3] == k->shape[3]
         && (q->dtype() == ns_bfloat16 || q->dtype() == ns_float16)
@@ -166,13 +167,18 @@ int geometry(Var* q, Var* k, Var* v, int length, int heads, int group, int bm, i
         << "HCU fused rectangular attention needs a short unmasked key sequence";
     const bool valid_short = short_strided && !is_causal && group==1 && bm==32
         && length>=64 && length<=256 && dim>=16 && dim<=64 && (dim & (dim-1))==0;
-    USER_CHECK(q->shape[2] == length && (valid_short || (!short_strided && length >= 512 && length <= 4096 && bm==64))
+    const bool wide = bm == 128 && warps == 8 && aligned_buffers && !is_causal;
+    USER_CHECK(q->shape[2] == length && (valid_short || (!short_strided && length >= 512 && length <= 4096 && (bm==64 || wide)))
         && dim > 0 && dim <= 128 && group > 0
         && heads == q->shape[1] && heads > 0 && heads % group == 0
-        && k->shape[1] == heads/group && warps == 4 && shared >= 0 && shared <= (1 << 20))
+        && k->shape[1] == heads/group && (wide || warps == 4) && shared >= 0 && shared <= 65536)
         << "Invalid HCU fused attention geometry or launch metadata";
     USER_CHECK(q->shape[0] > 0 && int64(q->shape[0])*heads <= 65535 && q->num <= INT32_MAX && k->num <= INT32_MAX)
         << "HCU fused attention exceeds the grid or 32-bit offset range";
+    USER_CHECK(!aligned_buffers || (!short_strided && dim == 128 && length % 64 == 0
+        && int64(q->shape[0]) * heads * ((length+127)/128*128) * dim <= INT32_MAX/2
+        && int64(k->shape[0]) * (heads/group) * ((k->shape[2]+63)/64*64) * dim <= INT32_MAX/2))
+        << "HCU aligned buffer attention exceeds its layout or byte-offset range";
     USER_CHECK(!short_strided || !token_major) << "HCU attention layout flags are mutually exclusive";
     USER_CHECK(!token_output || (token_major && !short_strided))
         << "HCU token output requires the long packed-token input layout";
@@ -213,7 +219,7 @@ string rocm_triton_causal_arch(int device) {
 
 VarPtr HipblasTritonCausalOp::forward_before_construct(Var* q, Var* k, Var* v,
         string binary_path, string kernel_name, int length, int heads, int group,
-        int bm, int warps, int shared, bool is_causal, bool short_strided, bool token_major, bool token_output, int key_length) {
+        int bm, int warps, int shared, bool is_causal, bool short_strided, bool token_major, bool token_output, int key_length, bool aligned_buffers) {
     if (short_strided || token_major || token_output || (q->is_contiguous() && k->is_contiguous() && v->is_contiguous()))
         return nullptr;
     // Long kernels still consume dense BHLD. The generated binding now
@@ -223,18 +229,18 @@ VarPtr HipblasTritonCausalOp::forward_before_construct(Var* q, Var* k, Var* v,
     auto dense_k = contiguous_storage(k);
     auto dense_v = contiguous_storage(v);
     auto make = op_constructor<VarPtr, Var*, Var*, Var*, string, string,
-        int, int, int, int, int, int, bool, bool, bool, bool, int>("hipblas_triton_causal");
+        int, int, int, int, int, int, bool, bool, bool, bool, int, bool>("hipblas_triton_causal");
     return make(dense_q.ptr, dense_k.ptr, dense_v.ptr, std::move(binary_path), std::move(kernel_name),
-                length, heads, group, bm, warps, shared, is_causal, false, false, false, key_length);
+                length, heads, group, bm, warps, shared, is_causal, false, false, false, key_length, aligned_buffers);
 }
 
 HipblasTritonCausalOp::HipblasTritonCausalOp(Var* q, Var* k, Var* v,
-        string binary_path, string kernel_name, int length, int heads, int group, int bm, int warps, int shared, bool is_causal, bool short_strided, bool token_major, bool token_output, int key_length)
+        string binary_path, string kernel_name, int length, int heads, int group, int bm, int warps, int shared, bool is_causal, bool short_strided, bool token_major, bool token_output, int key_length, bool aligned_buffers)
     : q(q), k(k), v(v), binary_path(std::move(binary_path)), kernel_name(std::move(kernel_name)),
-      length(length), heads(heads), group(group), bm(bm), warps(warps), shared(shared), key_length(key_length), is_causal(is_causal), short_strided(short_strided), token_major(token_major), token_output(token_output) {
+      length(length), heads(heads), group(group), bm(bm), warps(warps), shared(shared), key_length(key_length), is_causal(is_causal), short_strided(short_strided), token_major(token_major), token_output(token_output), aligned_buffers(aligned_buffers) {
     saved_output = lse = dout = second = third = delta = nullptr;
     USER_CHECK(runtime_flag_no_grad()) << "HCU fused attention is an inference-only operator";
-    geometry(q,k,v,length,heads,group,bm,warps,shared,is_causal,short_strided,token_major,token_output,key_length);
+    geometry(q,k,v,length,heads,group,bm,warps,shared,is_causal,short_strided,token_major,token_output,key_length,aligned_buffers);
     USER_CHECK(!this->binary_path.empty() && !this->kernel_name.empty());
     set_flag(OpFlags::_cpu, 0);
     set_flag(OpFlags::_cuda, 1);
@@ -356,7 +362,7 @@ void HipblasTritonCausalOp::infer_shape() {
 
 void HipblasTritonCausalOp::run() {
     if (training) { run_training(); return; }
-    const int bh = geometry(q,k,v,length,heads,group,bm,warps,shared,is_causal,short_strided,token_major,token_output,key_length);
+    const int bh = geometry(q,k,v,length,heads,group,bm,warps,shared,is_causal,short_strided,token_major,token_output,key_length,aligned_buffers);
     const auto& backend = backend_ops(BackendId::Rocm);
     const int device = result->device_id;
     CHECK(device == backend.current_device()) << "HCU attention wrong execution device";
@@ -374,6 +380,26 @@ void HipblasTritonCausalOp::run() {
     // The installed HCU Triton 3.8 ABI supplies two trailing scratch pointers,
     // both null because the compiler metadata admitted only scratch-free code.
     void *qp=q->mem_ptr, *kp=k->mem_ptr, *vp=v->mem_ptr, *op=result->mem_ptr;
+    // Live storage may be imported or offset even when its logical layout
+    // is dense. Copy only misaligned operands, on the execution stream, into
+    // aligned temporary storage retained by the graph allocator on capture.
+    vector<Allocation> aligned_copies;
+    if (aligned_buffers) {
+        Var* operands[] = {q,k,v};
+        int i = 0;
+        for (void** ptr : {&qp, &kp, &vp}) {
+            Var* x = operands[i++];
+            if (reinterpret_cast<uintptr_t>(*ptr) % 16 == 0) continue;
+            const size_t bytes = x->num * 2;
+            aligned_copies.emplace_back(get_allocator(Device{BackendId::Rocm, device}, true), bytes);
+            auto copy = aligned_copies.back().ptr;
+            CHECK(reinterpret_cast<uintptr_t>(copy) % 16 == 0);
+            check_hip(hipMemcpyAsync(copy, *ptr, bytes, hipMemcpyDeviceToDevice, stream),
+                "HCU attention align buffer");
+            *ptr = copy;
+        }
+        CHECK(reinterpret_cast<uintptr_t>(op) % 16 == 0);
+    }
     void *global_scratch=nullptr, *profile_scratch=nullptr;
     int dim = q->shape[3];
     float log2_scale = float(std::log2(std::exp(1.0)) / std::sqrt(double(dim)));

@@ -13,6 +13,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 from pathlib import Path
 import sys
 import tempfile
@@ -32,6 +33,8 @@ _MAX_LENGTH = 4096
 _MAX_DIM = 128
 _MAX_HSACO_BYTES = 32 << 20
 _ABI = 'hcu-triton-3.8-module-two-null-scratch-v9-token-output'
+# Keep the training/shared legacy cache ABI unchanged; the new compiler
+# attributes/options already distinguish the aligned inference artifacts.
 _compiler = None
 _compiler_warnings = set()
 
@@ -191,13 +194,13 @@ def _atomic_write(path, data):
             tmp.unlink()
 
 
-def _metadata_tuple(directory, data, digest, dim_tile, dtype, visit, causal, bm, bn):
+def _metadata_tuple(directory, data, digest, dim_tile, dtype, visit, causal, bm, bn, warps=4):
     if not isinstance(data, dict):
         raise ValueError('metadata must be an object')
     if (data.get('abi') != _ABI or data.get('key') != digest or data.get('arch') != 'gfx928'
             or data.get('dim_tile') != dim_tile or data.get('dtype') != dtype or data.get('visit') != visit
             or data.get('causal') is not causal
-            or data.get('bm') != bm or data.get('bn') != bn or data.get('warps') != 4):
+            or data.get('bm') != bm or data.get('bn') != bn or data.get('warps') != warps):
         raise ValueError('cache metadata does not match the compiled geometry/ABI')
     name = data.get('kernel_name')
     size = data.get('hsaco_size')
@@ -214,7 +217,7 @@ def _metadata_tuple(directory, data, digest, dim_tile, dtype, visit, causal, bm,
         raise ValueError('missing or truncated HSACO cache payload')
     if hashlib.sha256(binary.read_bytes()).hexdigest() != sha:
         raise ValueError('HSACO cache content hash mismatch')
-    return str(binary.resolve()), name, bm, 4, shared
+    return str(binary.resolve()), name, bm, warps, shared
 
 
 @lru_cache(maxsize=32)
@@ -254,7 +257,8 @@ def _cache_root(path):
 
 @lru_cache(maxsize=64)
 def _artifact(dim_tile, dtype, visit, causal, aligned_length, exact_dim, static_dim, static_group,
-              cache_root, short_tile=0, token_heads=0, token_output=False, key_length=0):
+              cache_root, short_tile=0, token_heads=0, token_output=False, key_length=0,
+              aligned_buffers=False, wide_tile=False):
     # The in-process memo hits after one compile/validated cache read; the
     # content-keyed disk cache includes Triton's own source/toolchain/options
     # identity and invalidating environment variables.
@@ -264,7 +268,12 @@ def _artifact(dim_tile, dtype, visit, causal, aligned_length, exact_dim, static_
     if state is None:
         return None
     triton, target, backend, ASTSource, env_vars, cache_key, HSACOError, kernel_fn = state
-    bm = 32 if short_tile else 64
+    if aligned_buffers and (short_tile or not exact_dim or dim_tile != 128 or not aligned_length):
+        return None
+    if wide_tile and (not aligned_buffers or causal or aligned_length < 1024):
+        return None
+    bm = 128 if wide_tile else (32 if short_tile else 64)
+    warps = 8 if wide_tile else 4
     # A padded 128-wide tile carries the large output accumulator plus
     # dimension masks. Halving BN reduces the live VGPR footprint there.
     # At exact width, K/V reuse wins even with the causal mask. BN still
@@ -287,8 +296,16 @@ def _artifact(dim_tile, dtype, visit, causal, aligned_length, exact_dim, static_
                          STATIC_SCALE=math.log2(math.e)/math.sqrt(static_dim or dim_tile) if (exact_dim or static_dim) else 0.)
         signature.update(length='i32', dim='i32', group='i32', log2_scale='fp32')
     signature.update({name: 'constexpr' for name in constants})
-    source = ASTSource(kernel_fn, signature, constexprs=constants)
-    options = dict(num_warps=4, num_stages=1, waves_per_eu=1)
+    # A dense/packed narrow tensor whose byte span fits signed int32 can
+    # use HCU buffer addressing. Native launch enforces 16-byte alignment
+    # even for offset/foreign storage. These attributes reduce address VGPRs
+    # and SGPR spills; they are part of the compiler cache identity.
+    attrs = ({(i,): [['tt.divisibility', 16], ['tt.pointer_range', 32]]
+              for i in range(4)} if aligned_buffers else None)
+    source = ASTSource(kernel_fn, signature, constexprs=constants, attrs=attrs)
+    options = dict(num_warps=warps, num_stages=1, waves_per_eu=1)
+    if wide_tile and not key_length:
+        options['kpack'] = 2
     try:
         identity = cache_key(source, backend, backend.parse_options(dict(options)), env_vars())
     except OSError as error:
@@ -303,7 +320,7 @@ def _artifact(dim_tile, dtype, visit, causal, aligned_length, exact_dim, static_
         if manifest.is_file():
             try:
                 return _metadata_tuple(directory, json.loads(manifest.read_text(encoding='utf-8')),
-                                       digest, dim_tile, dtype, visit, causal, bm, bn)
+                                       digest, dim_tile, dtype, visit, causal, bm, bn, warps)
             except (ValueError, OSError) as error:
                 _warn_once('Rebuilding invalid HCU attention cache: ' + str(error))
         try:
@@ -315,7 +332,7 @@ def _artifact(dim_tile, dtype, visit, causal, aligned_length, exact_dim, static_
             return None
         meta = kernel.metadata
         if (meta.target.arch != 'gfx928' or int(meta.target.warp_size) != 64
-                or int(meta.num_warps) != 4 or int(getattr(meta,'num_ctas',1)) != 1
+                or int(meta.num_warps) != warps or int(getattr(meta,'num_ctas',1)) != 1
                 or bool(getattr(meta,'launch_cooperative_grid',False))
                 or int(getattr(meta,'global_scratch_size',0)) != 0
                 or int(getattr(meta,'profile_scratch_size',0)) != 0
@@ -323,17 +340,30 @@ def _artifact(dim_tile, dtype, visit, causal, aligned_length, exact_dim, static_
                 or bool(getattr(meta,'tensordesc_meta',[]))):
             _warn_once('Optional HCU causal attention kernel requires an unsupported launch ABI')
             return None
+        if aligned_buffers:
+            # Only admit the new variants when compiler assembly metadata
+            # confirms the requested launch bounds and no register spills.
+            assembly = kernel.asm.get('amdgcn', '')
+            for field, expected in (('private_segment_fixed_size', 0),
+                                    ('vgpr_spill_count', 0), ('sgpr_spill_count', 0),
+                                    ('max_flat_workgroup_size', warps * 64)):
+                if re.findall(r'^\s*\.' + field + r':\s*(\d+)\s*$', assembly, re.M) != [str(expected)]:
+                    _warn_once('Optional HCU wide attention kernel declined: ' + field)
+                    return None
+        if not 0 <= int(meta.shared) <= 65536:
+            _warn_once('Optional HCU attention kernel exceeds LDS capacity')
+            return None
         code = bytes(kernel.asm['hsaco'])
         sha = hashlib.sha256(code).hexdigest()
         if not 0 < len(code) <= _MAX_HSACO_BYTES:
             raise RuntimeError('unexpected HCU causal attention HSACO size')
         binary = directory/('kernel-' + sha + '.hsaco')
         payload = dict(abi=_ABI,key=digest,arch='gfx928',dim_tile=dim_tile,dtype=dtype,
-                       visit=visit,causal=causal,bm=bm,bn=bn,warps=4,kernel_name=kernel.name,
+                       visit=visit,causal=causal,bm=bm,bn=bn,warps=warps,kernel_name=kernel.name,
                        hsaco_size=len(code),hsaco_sha256=sha,shared=int(meta.shared))
         _atomic_write(binary,code)
         _atomic_write(manifest,(json.dumps(payload,sort_keys=True)+'\n').encode())
-        return _metadata_tuple(directory,payload,digest,dim_tile,dtype,visit,causal,bm,bn)
+        return _metadata_tuple(directory,payload,digest,dim_tile,dtype,visit,causal,bm,bn,warps)
 
 
 def inference(query, key, value, *, attn_mask=None, dropout_p=0.0,
@@ -386,11 +416,26 @@ def inference(query, key, value, *, attn_mask=None, dropout_p=0.0,
     # layout, so a following transpose/reshape into projection rows can stay
     # a view. Keep the original dense output for all other admitted layouts.
     token_output = bool(token_heads)
-    artifact = _artifact(dim_tile, dtype_name(query.dtype), visit, causal,
-                         aligned_length, exact_dim, static_dim, group if aligned_length else 0,
-                         _cache_root(jt.flags.cache_path), token_heads=token_heads,
-                         token_output=token_output,
-                         key_length=key_length if key_length != length else 0)
+    args = (dim_tile, dtype_name(query.dtype), visit, causal,
+            aligned_length, exact_dim, static_dim, group if aligned_length else 0,
+            _cache_root(jt.flags.cache_path))
+    layout = dict(token_heads=token_heads, token_output=token_output,
+                  key_length=key_length if key_length != length else 0)
+    # Preserve the causal visit granularity and use a larger noncausal
+    # query tile only when there are enough independent workgroups to
+    # occupy gfx928's 120 CUs. Keep the smaller tile for thin grids.
+    wide_tile = (not causal and query.shape[0] * heads * ((length + 127) // 128) >= 480)
+    # Include masked tile tails in the signed byte-offset bound.
+    padded_q = query.shape[0] * heads * ((length + 127) // 128 * 128) * dim
+    padded_k = key.shape[0] * key.shape[1] * ((key_length + 63) // 64 * 64) * dim
+    aligned_buffers = (dim == 128 and aligned_length and length >= 1024
+                       and max(padded_q, padded_k) <= (1 << 30) - 1)
+    artifact = None
+    if aligned_buffers:
+        artifact = _artifact(*args, **layout, aligned_buffers=True, wide_tile=wide_tile)
+    if artifact is None:
+        aligned_buffers = False
+        artifact = _artifact(*args, **layout)
     if artifact is None:
         return None
     path,name,bm,warps,shared=artifact
@@ -398,7 +443,8 @@ def inference(query, key, value, *, attn_mask=None, dropout_p=0.0,
         inputs = tuple(t if t._storage_is_contiguous() else t.contiguous() for t in inputs)
     result = get_library_ops('hipblas').hipblas_triton_causal(
         *inputs,path,name,length,heads,group,bm,warps,shared,causal,False,
-        bool(token_heads),token_output,key_length if key_length != length else 0)
+        bool(token_heads),token_output,key_length if key_length != length else 0,
+        bool(aligned_buffers))
     return _stop_grad_outputs(result.permute(0,2,1,3) if token_output else result)
 
 
