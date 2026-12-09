@@ -5,6 +5,24 @@ import jittor_core as _core
 from jittor_core import Var
 from .._core.dtypes import dtype_name as _jittor_dtype_name
 from .._runtime.dispatch import backend_op, try_dispatch
+from .._runtime import dispatch as _dispatch
+
+_select_kernel = _dispatch.select_kernel
+_dispatch_context = _dispatch.dispatch_context
+_try_dispatch = try_dispatch
+
+
+def _rocm_indexing_ordinary(x, op, method, owner):
+    # An override must reach the ordinary Python provider/descriptor path.
+    if (try_dispatch is not _try_dispatch or _dispatch.try_dispatch is not _try_dispatch
+            or _dispatch.select_kernel is not _select_kernel
+            or _dispatch.dispatch_context is not _dispatch_context
+            or _dispatch_context._backend_of(x) != 'rocm'
+            or _dispatch._candidates(op, 'rocm')
+            or _dispatch._candidates('tensor.setitem', 'rocm')):
+        return False
+    bound = getattr(x, method, None)
+    return getattr(bound, '__func__', None) is owner and getattr(bound, '__self__', None) is x
 
 _BACKEND_NONZERO = backend_op("nonzero")
 _BACKEND_SCATTER = backend_op("scatter")
@@ -296,6 +314,14 @@ def scatter_(x, dim, index, src=None, reduce='void', *, value=None):
         raise TypeError("scatter_() received both 'src' and 'value'")
     if reduce is None:
         reduce = 'void'
+    if (type(dim) is int and type(reduce) is str and reduce in ('void', 'add')
+            and isinstance(x, Var) and isinstance(index, Var) and isinstance(src, Var)
+            and index.is_finished and src.is_finished):
+        from .indexing import var_setitem
+        if _rocm_indexing_ordinary(x, 'tensor.scatter', 'setitem', var_setitem):
+            result = _core._rocm_eager_scatter_inplace(x, dim, index, src, reduce == 'add')
+            if result is not None:
+                return result
     if reduce in ("void", "add") and isinstance(x, Var) and isinstance(index, Var) and isinstance(src, Var):
         d = _indexing_dim("scatter", x, dim)
         _indexing_index("scatter", x, d, index, bounded=True)

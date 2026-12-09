@@ -398,4 +398,8 @@ def softmax(x, log=False, zero_all_neg_inf=False, dim=-1):
                                          backend='rocm'))
     if _output_requires_grad(x):
         return _Softmax.apply(x, zero_all_neg_inf)
+    if jt.code is jt._native_code:
+        result = jt.core._rocm_eager_softmax(x, dim, bool(zero_all_neg_inf))
+        if result is not None:
+            return result
     return _stop_grad_outputs(_forward(x, zero_all_neg_inf))

@@ -84,6 +84,10 @@ def _inference_kernel():
 def gelu(x, approximate='none'):
     if not supported(x, approximate):
         return None
+    if jt.code is jt._native_code:
+        result = jt.core._rocm_eager_gelu(x, True)
+        if result is not None:
+            return result
     return _stop_grad_outputs(_inference_kernel()(x.shape, x.dtype, [x]))
 
 

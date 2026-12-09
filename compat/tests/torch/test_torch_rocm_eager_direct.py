@@ -1,0 +1,156 @@
+"""Direct ROCm eager launches and their lazy escape hatches."""
+import numpy as np
+import pytest
+import torch
+import jittor as jt
+
+from jittor._runtime.dispatch import override_kernel
+from jittor._runtime.fallback import forbid_backend_fallbacks
+
+pytestmark = pytest.mark.skipif(not jt.compiler.has_rocm or not torch.cuda.is_available(),
+                               reason="ROCm accelerator required")
+
+
+def _ready(data, dtype):
+    value = torch.tensor(data, dtype=dtype, device='cuda')
+    value.sync(True)
+    assert value.is_finished and value.location() == 'device'
+    return value
+
+
+def _numpy(value):
+    return (value.float() if value.dtype == torch.bfloat16 else value).detach().cpu().numpy()
+
+
+@pytest.mark.parametrize('dtype', [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize('width', [29, 129, 1024, 4096])
+def test_pointwise_and_rows(dtype, width):
+    rng = np.random.default_rng(271)
+    with torch.no_grad(), forbid_backend_fallbacks():
+        x = _ready(rng.normal(size=(9, width)).astype('float32'), dtype)
+        w = _ready(rng.normal(size=(width,)).astype('float32'), dtype)
+        b = _ready(rng.normal(size=(width,)).astype('float32'), dtype)
+        for direct, normal in (
+            (lambda: jt.core._rocm_eager_gelu(x, True),
+             lambda: torch.nn.functional.gelu(x, approximate='tanh')),
+            (lambda: jt.core._rocm_eager_gelu(x, False),
+             lambda: torch.nn.functional.gelu(x, approximate='none')),
+            (lambda: jt.core._rocm_eager_softmax(x, -1, False),
+             lambda: torch.nn.functional.softmax(x, dim=-1)),
+            (lambda: jt.core._rocm_eager_layer_norm(x, (width,), w, b, 1e-5),
+             lambda: torch.nn.functional.layer_norm(x, (width,), w, b)),
+            (lambda: jt.core._rocm_eager_layer_norm(x, (9, width), None, None, 1e-5),
+             lambda: torch.nn.functional.layer_norm(x, (9, width))),
+        ):
+            result = direct()
+            if result is None and 9 * width > 4096:
+                # Only the multi-axis normalization exceeds the bounded tile.
+                continue
+            assert result is not None and result.is_finished and result.location() == 'device'
+            assert type(result) is torch.Tensor and result.dtype == dtype and not result.requires_grad
+            with jt.flag_scope(keep_graph=1):
+                reference = normal()
+            rtol, atol = {torch.float32: (2e-5, 3e-6), torch.float16: (2e-3, 2e-5),
+                          torch.bfloat16: (9e-3, 3e-4)}[dtype]
+            np.testing.assert_allclose(_numpy(result), _numpy(reference), rtol=rtol, atol=atol)
+
+
+def test_row_special_values_and_declines():
+    with torch.no_grad(), forbid_backend_fallbacks():
+        x = _ready([[-np.inf, -np.inf], [1, np.nan], [np.inf, 0]], torch.float32)
+        softmax = jt.core._rocm_eager_softmax
+        ys = _numpy(softmax(x, -1, True))
+        np.testing.assert_array_equal(ys[0], 0)
+        assert np.isnan(ys[1:]).all() and np.isnan(_numpy(softmax(x, -1, False))).all()
+        assert softmax(x, 0, False) is None
+        assert softmax(x.T, -1, False) is None
+        assert softmax(x.cpu(), -1, False) is None
+        assert softmax(x.to(torch.float64), -1, False) is None
+        with jt.flag_scope(keep_graph=2):
+            assert softmax(x, -1, False) is None
+        with jt.flag_scope(amp_reg=1):
+            assert softmax(x, -1, False) is None
+        extreme = _ready([[3e38, -3e38, 3e38, -3e38]], torch.float32)
+        y = jt.core._rocm_eager_layer_norm(extreme, (4,), None, None, 1e-5)
+        np.testing.assert_allclose(_numpy(y), [[1, -1, 1, -1]])
+    x.requires_grad_(True)
+    assert jt.core._rocm_eager_gelu(x, True) is None
+    assert softmax(x, -1, False) is None
+    assert jt.core._rocm_eager_layer_norm(x, (2,), None, None, 1e-5) is None
+
+
+@pytest.mark.parametrize('dtype', [torch.float32, torch.float16, torch.bfloat16,
+                                   torch.int32, torch.int64])
+@pytest.mark.parametrize('axis', [1, -1])
+def test_ready_indexing(dtype, axis):
+    dim = axis % 3
+    raw = np.arange(2 * 7 * 9, dtype=np.int64).reshape(2, 7, 9) % 9
+    if dtype == torch.int64:
+        raw += 1 << 48
+    index_shape = list(raw.shape)
+    index_shape[dim] = 3
+    ids = np.random.default_rng(32).integers(-raw.shape[dim], raw.shape[dim], index_shape)
+    gathered = np.take_along_axis(raw, ids, axis=dim)
+    coords = list(np.indices(index_shape))
+    coords[dim] = ids
+    expected = np.zeros_like(raw)
+    np.add.at(expected, tuple(coords), gathered)
+    # Every duplicate has the same source, so overwrite is unambiguous.
+    overwrite = np.zeros_like(raw)
+    overwrite[tuple(coords)] = gathered
+    index_dtype = torch.int64 if axis == 1 else torch.int32
+    with torch.no_grad(), forbid_backend_fallbacks():
+        x, i = _ready(raw, dtype), _ready(ids, index_dtype)
+        g = torch.gather(x, axis, i)
+        assert g.is_finished and g.location() == 'device'
+        np.testing.assert_array_equal(_numpy(g), gathered)
+        z = _ready(np.zeros_like(raw), dtype)
+        version = z._version
+        assert z.scatter_add_(axis, i, g) is z
+        assert z.is_finished and z.location() == 'device' and z._version == version + 1
+        np.testing.assert_array_equal(_numpy(z), expected)
+        new = _ready(np.zeros_like(raw), dtype)
+        assert new.scatter_(axis, i, g) is new and new.is_finished
+        np.testing.assert_array_equal(_numpy(new), overwrite)
+
+
+def test_pending_zero_and_alias_barriers():
+    with torch.no_grad(), forbid_backend_fallbacks():
+        x = _ready([[4, 3, 2], [7, 1, 8]], torch.float32)
+        ids = _ready([[1, 1], [0, 2]], torch.int64)
+        src = torch.gather(x, 1, ids)
+        out = torch.zeros_like(x)
+        assert out.scatter_add_(1, ids, src) is out
+        assert out.is_finished and out.location() == 'device'
+        np.testing.assert_array_equal(_numpy(out), [[0, 6, 0], [7, 0, 8]])
+        # A live alias or a pending reader must preserve the writeback ordering.
+        alias = x[:, :2]
+        old = alias * 2
+        assert jt.core._rocm_eager_scatter_inplace(x, 1, ids, src, True) is None
+        assert x.scatter_add_(1, ids, src) is x
+        np.testing.assert_array_equal(_numpy(old), [[8, 6], [14, 2]])
+        np.testing.assert_array_equal(_numpy(alias), [[4, 9], [14, 1]])
+
+
+def test_override_and_graph_fallback():
+    with torch.no_grad(), forbid_backend_fallbacks():
+        x = _ready([[4, 3, 2], [7, 1, 8]], torch.float32)
+        ids = _ready([[1, 1], [0, 2]], torch.int64)
+        src = _ready([[1, 2], [3, 4]], torch.float32)
+        with override_kernel('tensor.gather', 'rocm', lambda *_: src):
+            assert torch.gather(x, 1, ids) is src
+        with override_kernel('tensor.scatter', 'rocm', lambda *_: torch.ones_like(x)):
+            assert x.scatter_add_(1, ids, src) is x
+        np.testing.assert_array_equal(_numpy(x), np.ones((2, 3)))
+        with jt.flag_scope(keep_graph=2):
+            assert jt.core._rocm_eager_gather(x, 1, ids) is None
+            assert jt.core._rocm_eager_scatter_inplace(x, 1, ids, src, True) is None
+        step = jt.capture_step(lambda a, i: torch.gather(a, 1, i).softmax(-1), record=False)
+        try:
+            for k in range(5):
+                i = _ready([[k % 3, 0], [2, k % 3]], torch.int64)
+                actual = step(x, i)
+                np.testing.assert_array_equal(_numpy(actual), np.full((2, 2), .5))
+            assert step.refused is None and step.stats['replayed'] > 0
+        finally:
+            step.invalidate()

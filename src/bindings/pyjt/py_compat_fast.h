@@ -94,10 +94,12 @@ void rocm_join_bind(PyObject* state);
 void scatter_add_bind(PyObject* bindings, PyObject* types, PyObject* setitem_owner);
 // @pyjt(_jt_scatter_add_update)
 PyObject* jt_scatter_add_update(PyObject* self, PyObject* dim, PyObject* index, PyObject* src);
-// @pyjt(_gather_fast_bind)
 void gather_fast_bind(PyObject* bindings, PyObject* getitem_owner);
-// @pyjt(_jt_gather)
 PyObject* jt_gather(PyObject* self, PyObject* dim, PyObject* index, PyObject* frontend);
+// @pyjt(_gather_fast_bind)
+void gather_dispatch_bind(PyObject* bindings, PyObject* getitem_owner);
+// @pyjt(_jt_gather)
+PyObject* gather_dispatch(PyObject* self, PyObject* dim, PyObject* index, PyObject* frontend);
 // @pyjt(_clamp_tensor_bind)
 void clamp_tensor_bind(PyObject* bindings, PyObject* types);
 
@@ -404,6 +406,21 @@ PyObject* cuda_eager_gather(PyObject* x_obj, int dim, PyObject* idx_obj);
 // @pyjt(_cuda_eager_scatter_inplace)
 PyObject* cuda_eager_scatter_inplace(PyObject* x_obj, int dim, PyObject* idx_obj,
     PyObject* src_obj, bool is_add);
+// Backend-owned HIP launch table; the core never links HIP device code.
+// @pyjt(_bind_rocm_eager_launchers)
+void bind_rocm_eager_launchers(PyObject* capsule);
+// @pyjt(_rocm_eager_gelu)
+PyObject* rocm_eager_gelu(PyObject* input, bool tanh);
+// @pyjt(_rocm_eager_softmax)
+PyObject* rocm_eager_softmax(PyObject* input, int64 dim, bool zero_neg_inf);
+// @pyjt(_rocm_eager_layer_norm)
+PyObject* rocm_eager_layer_norm(PyObject* input, NanoVector normalized, PyObject* weight,
+                                PyObject* bias, double eps);
+// @pyjt(_rocm_eager_gather)
+PyObject* rocm_eager_gather(PyObject* x, int64 dim, PyObject* index);
+// @pyjt(_rocm_eager_scatter_inplace)
+PyObject* rocm_eager_scatter_inplace(PyObject* x, int64 dim, PyObject* index, PyObject* src, bool add);
+
 // Direct eager precompiled CUDA multi-tensor in-place AdamW step.
 // Returns true if the entire active batch was executed in-place on CUDA.
 // @pyjt(_try_cuda_eager_fused_adamw)

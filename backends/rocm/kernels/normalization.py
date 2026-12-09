@@ -435,7 +435,11 @@ def group_norm(x,num_groups,weight=1,bias=0,eps=1e-5):
 
 def layer_norm(x,normalized_shape,weight=1,bias=0,eps=1e-5,**kwargs):
     if not supports_layer_norm(x,normalized_shape,weight,bias,eps):return None
-    y = _normalize(x,weight,bias,eps,'layer',len(normalized_shape))
+    y = None
+    if jt.code is jt._native_code:
+        y = jt.core._rocm_eager_layer_norm(x, normalized_shape, weight, bias, eps)
+    if y is None:
+        y = _normalize(x,weight,bias,eps,'layer',len(normalized_shape))
     # Publish the same provenance as CUDA for the compat multiply/add
     # matcher. Nontrivial affine parameters must never be bypassed.
     if (len(normalized_shape) == 1 and x.ndim in (2, 3)
