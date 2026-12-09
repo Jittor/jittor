@@ -15,6 +15,65 @@ __global__ __launch_bounds__(256) void linear_bias_cast(const float* product, co
         output[i] = T(product[i] + float(bias[i % width]));
     return;
 }
+
+__device__ inline float linear_activation(float x, HipblasLtEpilogue act) {
+    switch (act) {
+    case HipblasLtEpilogue::Relu: return x > 0.f ? x : 0.f;
+    case HipblasLtEpilogue::GeluTanh:
+        return (0.5f * x) * (1.f + tanhf(0.7978845608f * (x + 0.044715f * (x * x * x))));
+    case HipblasLtEpilogue::Silu: return x * (1.f / (1.f + expf(-x)));
+    default: return x;
+    }
+}
+
+template<class Product, class T, bool Bias>
+__global__ __launch_bounds__(256) void linear_bias_activation(const Product* product,
+        const T* bias, T* output, int64_t count, int width, HipblasLtEpilogue act) {
+    for (int64_t i = int64_t(blockIdx.x)*blockDim.x + threadIdx.x;
+            i < count; i += int64_t(gridDim.x)*blockDim.x) {
+        float value = float(product[i]);
+        if constexpr (Bias) value += float(bias[i % width]);
+        output[i] = T(linear_activation(float(T(value)), act));
+    }
+    return;
+}
+
+template<class Product, class T>
+hipError_t launch_linear_activation(const Product* product, const T* bias, T* output,
+        int64_t count, int width, HipblasLtEpilogue act, hipStream_t stream) {
+    int blocks = int(std::min<int64_t>((count + 255) / 256, 65536));
+    if (!blocks) return hipSuccess;
+    if (bias)
+        linear_bias_activation<Product, T, true><<<blocks, 256, 0, stream>>>(
+            product, bias, output, count, width, act);
+    else
+        linear_bias_activation<Product, T, false><<<blocks, 256, 0, stream>>>(
+            product, bias, output, count, width, act);
+    return hipGetLastError();
+}
+
+template<class T>
+hipError_t launch_linear_activation_cast(const void* product, const void* bias, void* output,
+        int64_t count, int width, bool wide, HipblasLtEpilogue act, hipStream_t stream) {
+    auto* b = static_cast<const T*>(bias);
+    auto* y = static_cast<T*>(output);
+    if (wide) return launch_linear_activation(static_cast<const float*>(product), b, y,
+        count, width, act, stream);
+    return launch_linear_activation(static_cast<const T*>(product), b, y, count, width, act, stream);
+}
+} // namespace
+
+hipError_t hip_linear_bias_act_f32(const float* product, float* output, const float* bias,
+        int64_t count, int width, HipblasLtEpilogue act, hipStream_t stream) {
+    return launch_linear_activation(product, bias, output, count, width, act, stream);
+}
+
+hipError_t hip_linear_bias_act_cast(const void* product, const void* bias, void* output,
+        int64_t count, int width, bool bf16, bool wide, HipblasLtEpilogue act, hipStream_t stream) {
+    if (bf16) return launch_linear_activation_cast<hip_bfloat16>(product, bias, output,
+        count, width, wide, act, stream);
+    return launch_linear_activation_cast<__half>(product, bias, output,
+        count, width, wide, act, stream);
 }
 
 hipError_t hip_linear_bias_cast(const float* product, const void* bias,

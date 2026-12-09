@@ -58,6 +58,64 @@ def _fp32_expansion(x, weight):
             and max(k, n, rows) <= 2147483647 and n >= 2*k
             and rows*n >= 1 << 20 and rows*n*k >= 1 << 27)
 
+_LINEAR_EPILOGUES = {"relu": 1, "gelu_tanh": 2, "silu": 3}
+_ACTIVATION_OWNERS = {
+    "relu": (("nn.relu", None),),
+    "gelu_tanh": (("nn.gelu.inference", "_gelu_gelu"), ("nn.gelu", None)),
+    "silu": (("nn.silu", "_silu"), ("nn.silu.inference", "_silu_inference")),
+}
+
+
+def _supports_linear_activation(y, act):
+    import jittor as jt
+    from jittor._core.dtypes import dtype_name
+    if (act not in _LINEAR_EPILOGUES or not jt.flags.no_grad or jt.flags.amp_reg
+            or y.is_finished or not y.is_stop_grad() or y.ndim < 2 or y.numel() < 256):
+        return False
+    producer = y._producer_op()
+    if producer == "binary.add" and dtype_name(y.dtype) == "float32":
+        inputs = y._inputs()
+        return (len(inputs) == 2 and not inputs[0].is_finished
+                and inputs[0]._producer_op() == "hipblas_matmul" and y._storage_is_contiguous())
+    return producer in ("hipblas_linear_bias", "hipblas_matmul") and y._storage_is_contiguous()
+
+
+def _try_linear_activation(y, act):
+    from jittor._runtime import dispatch
+    from jittor._runtime.backend_libraries import get_library_ops
+    from jittor._runtime.core_api import _stop_grad_outputs
+
+    # A custom contraction or activation registration owns its semantics.
+    if (dispatch.select_kernel is not dispatch._NATIVE_SELECT_OWNER
+            or dispatch.dispatch_context is not dispatch._NATIVE_DISPATCH_CONTEXT):
+        return None
+    for op, owner in (("matmul", _hipblas_matmul), ("linear_bias_accumulator", _hipblas_linear_bias)):
+        entries = dispatch._candidates(op, "rocm")
+        if len(entries) != 1 or entries[0].implementation is not owner:
+            return None
+    from .. import kernels
+    for op, name in _ACTIVATION_OWNERS[act]:
+        if any(entry.implementation is not _relu_linear_epilogue
+               and (name is None or getattr(entry.implementation, "__module__", None) != kernels.__name__
+                    or getattr(entry.implementation, "__name__", None) != name)
+               for entry in dispatch._candidates(op, "rocm")):
+            return None
+    ops = get_library_ops("hipblas")
+    if y.is_finished:
+        return None
+    # Initially an ordinary activation consuming y. The graph optimizer can
+    # detach y only when no other graph edge or holder will read it.
+    return _stop_grad_outputs(ops.hipblas_linear_epilogue(y, _LINEAR_EPILOGUES[act]))
+
+
+def _supports_relu_linear_epilogue(y, inplace=False):
+    return not inplace and _supports_linear_activation(y, "relu")
+
+
+def _relu_linear_epilogue(y, inplace=False):
+    return _try_linear_activation(y, "relu")
+
+
 def _hipblas_linear_bias(x, weight, bias):
     import jittor as jt
     from jittor._core.dtypes import dtype_name
@@ -203,6 +261,15 @@ def install_kernels():
     # on every SDK; admit only the independently validated FP32 batch path.
     register_kernel("batched_matmul", "rocm", _hipblas_batched_matmul,
                     dtypes={"float32", "float16", "bfloat16"}, supports=_supports_batched_matmul, priority=100)
+    ops = get_library_ops("hipblas")
+    if ops is not None and hasattr(ops, "hipblas_linear_epilogue"):
+        dtypes = {"float32", "float16", "bfloat16"}
+        register_kernel("linear_activation", "rocm", _try_linear_activation,
+                        dtypes=dtypes, supports=_supports_linear_activation)
+        # nn.ReLU's no-provider module shortcut otherwise builds unary.relu
+        # directly. A real ROCm ReLU provider routes it through dispatch.
+        register_kernel("nn.relu", "rocm", _relu_linear_epilogue,
+                        dtypes=dtypes, supports=_supports_relu_linear_epilogue, priority=100)
     register_kernel("misc.scan_2d", "rocm", _rocprim_scan,
                     dtypes={"float32", "float64", "int32", "int64"}, priority=100)
     scan_dtypes = {'float16', 'bfloat16', 'float32', 'int8', 'uint8',

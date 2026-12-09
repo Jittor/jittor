@@ -35,7 +35,20 @@ struct Gemm {
     hipDataType input, output;
     const void *a, *b, *bias;
     void* c;
+    HipblasLtEpilogue epilogue = HipblasLtEpilogue::None;
 };
+
+hipblasLtEpilogue_t lt_epilogue(HipblasLtEpilogue act, bool bias) {
+    switch (act) {
+    case HipblasLtEpilogue::Relu: return bias ? HIPBLASLT_EPILOGUE_RELU_BIAS : HIPBLASLT_EPILOGUE_RELU;
+    case HipblasLtEpilogue::GeluTanh: return bias ? HIPBLASLT_EPILOGUE_GELU_BIAS : HIPBLASLT_EPILOGUE_GELU;
+    // Use the documented ABI values: some upstream headers have no SiLU
+    // spelling. An SDK without this epilogue can decline the descriptor or
+    // return no algorithms; never substitute another activation.
+    case HipblasLtEpilogue::Silu: return static_cast<hipblasLtEpilogue_t>(bias ? 22 : 20);
+    default: return bias ? HIPBLASLT_EPILOGUE_BIAS : HIPBLASLT_EPILOGUE_DEFAULT;
+    }
+}
 
 // Include actual pointer alignment (up to a 16-byte vector load) rather than
 // sharing a result tuned on base allocations with an offset view.
@@ -44,10 +57,11 @@ unsigned alignment(const void* p) {
     return unsigned((address | 16) & -(address | 16));
 }
 
-using Key = std::tuple<int,int,int,int,int,int,int,int,int,int,bool,unsigned,unsigned,unsigned,unsigned>;
-Key key_for(const Gemm& g) {
+using PlanKey = std::tuple<int,int,int,int,int,int,int,int,int,int,HipblasLtEpilogue,
+    bool,unsigned,unsigned,unsigned,unsigned>;
+PlanKey key_for(const Gemm& g) {
     return {g.ta, g.tb, g.m, g.n, g.k, g.lda, g.ldb, g.ldc, g.input, g.output,
-        g.bias != nullptr, alignment(g.a), alignment(g.b), alignment(g.c), alignment(g.bias)};
+        g.epilogue, g.bias != nullptr, alignment(g.a), alignment(g.b), alignment(g.c), alignment(g.bias)};
 }
 
 struct Plan {
@@ -76,7 +90,7 @@ struct Plan {
 
 struct DeviceState {
     hipblasLtHandle_t handle = nullptr;
-    std::map<Key, std::unique_ptr<Plan>> plans;
+    std::map<PlanKey, std::unique_ptr<Plan>> plans;
     uint64_t calls = 0;
     bool gfx928 = false;
 
@@ -126,10 +140,14 @@ void build_plan(DeviceState& state, Plan& p, const Gemm& g, int requested) {
         &g.ta, sizeof(g.ta)), "hipblasLt TRANSA");
     check_hipblas(hipblasLtMatmulDescSetAttribute(p.desc, HIPBLASLT_MATMUL_DESC_TRANSB,
         &g.tb, sizeof(g.tb)), "hipblasLt TRANSB");
+    if (g.bias || g.epilogue != HipblasLtEpilogue::None) {
+        const auto epilogue = lt_epilogue(g.epilogue, g.bias != nullptr);
+        const auto status = hipblasLtMatmulDescSetAttribute(p.desc, HIPBLASLT_MATMUL_DESC_EPILOGUE,
+            &epilogue, sizeof(epilogue));
+        if (g.epilogue != HipblasLtEpilogue::None && unavailable(status)) return;
+        check_hipblas(status, "hipblasLt epilogue");
+    }
     if (g.bias) {
-        hipblasLtEpilogue_t epilogue = HIPBLASLT_EPILOGUE_BIAS;
-        check_hipblas(hipblasLtMatmulDescSetAttribute(p.desc, HIPBLASLT_MATMUL_DESC_EPILOGUE,
-            &epilogue, sizeof(epilogue)), "hipblasLt epilogue");
         check_hipblas(hipblasLtMatmulDescSetAttribute(p.desc, HIPBLASLT_MATMUL_DESC_BIAS_DATA_TYPE,
             &g.output, sizeof(g.output)), "hipblasLt bias dtype");
         p.set_bias(g.bias);
@@ -206,7 +224,8 @@ struct Timing {
     }
 };
 
-void tune(DeviceState& state, Plan& p, const Gemm& g, int device, hipStream_t stream, bool mixed) {
+void tune(DeviceState& state, Plan& p, const Gemm& g, int device, hipStream_t stream, bool mixed,
+        const std::function<void()>& fallback) {
     // Each trial overwrites only this op's output (beta=0). There are no
     // host waits or trial allocations on the capture path. Time GemmEx too:
     // some layouts (e.g. BF16 NT) already have a fast mixed-output solution.
@@ -216,8 +235,10 @@ void tune(DeviceState& state, Plan& p, const Gemm& g, int device, hipStream_t st
     auto workspace = bytes ? Allocation(runtime_executor().temp_allocator, bytes) : Allocation();
     Timing timing;
     const bool fp32_bias = g.input == HIP_R_32F && g.output == HIP_R_32F && g.bias;
-    float best = (mixed || fp32_bias) ? 0.9f * timing.measure(stream, [&] {
-        if (mixed) {
+    float best = (fallback || mixed || fp32_bias) ? 0.9f * timing.measure(stream, [&] {
+        if (fallback) {
+            fallback();
+        } else if (mixed) {
             gemm_ex(device, g);
         } else {
             // Compare the actual fallback, including its bias pass. The
@@ -246,14 +267,20 @@ void tune(DeviceState& state, Plan& p, const Gemm& g, int device, hipStream_t st
     }
     p.selected = chosen;
     p.settled = true;
+    if (g.epilogue != HipblasLtEpilogue::None)
+        LOGvv << "hipBLASLt activation plan" << int(g.epilogue) << "candidate" << chosen
+              << "geometry" << g.n << g.m << g.k;
 }
 
-bool try_gemm(int device, hipStream_t stream, const Gemm& g, bool mixed) {
+bool try_gemm(int device, hipStream_t stream, const Gemm& g, bool mixed,
+        const std::function<void()>& fallback = {}) {
     const double work = double(g.m) * g.n * g.k;
     const bool sizeable = g.m >= 16 && g.n >= 16 && work >= (1 << 24);
     if (mixed && (!sizeable || alignment(g.a) < 16 || alignment(g.b) < 16)) return false;
     auto& state = state_for(device);
-    if (mixed && !state.gfx928) return false;
+    const bool activation = g.epilogue != HipblasLtEpilogue::None;
+    if ((mixed || activation) && !state.gfx928) return false;
+    if (activation && (!fallback || !sizeable || g.ldc != g.m)) return false;
     // Do not autotune small/decode products or expensive same-output
     // one-off GEMMs. Existing biased dispatch otherwise retains its heuristic.
     const bool fp32_bias = g.input == HIP_R_32F && g.output == HIP_R_32F
@@ -267,9 +294,9 @@ bool try_gemm(int device, hipStream_t stream, const Gemm& g, bool mixed) {
         && g.m >= 512 && g.n >= 512 && g.k >= 512
         && alignment(g.a) == 16 && alignment(g.b) == 16
         && alignment(g.c) == 16 && alignment(g.bias) == 16;
-    const bool tune_plan = state.gfx928 && sizeable
+    const bool tune_plan = activation || (state.gfx928 && sizeable
         && (g.input != HIP_R_32F || fp32_bias)
-        && (mixed || work <= (1LL << 31) || large_bf16);
+        && (mixed || work <= (1LL << 31) || large_bf16));
     auto key = key_for(g);
     auto found = state.plans.find(key);
     if (found == state.plans.end()) {
@@ -292,9 +319,12 @@ bool try_gemm(int device, hipStream_t stream, const Gemm& g, bool mixed) {
         if (capture == hipStreamCaptureStatusNone) {
             // Avoid paying for all candidates on one-off biased projections.
             // Mixed-output GEMMs can hit the slow fallback on their first call.
-            if (mixed || p.observed) tune(state, p, g, device, stream, mixed);
+            if (mixed || p.observed) tune(state, p, g, device, stream, mixed, fallback);
             p.observed = true;
         }
+        // A cold capture or one-off activation uses the fallback, never an
+        // unmeasured Lt plan. Captured workspace addresses cannot be retuned.
+        if (activation && !p.settled) return false;
     }
     if (p.selected < 0) return false;
     // Allocate only the already-selected workspace. The executor holds its
@@ -308,9 +338,9 @@ bool try_gemm(int device, hipStream_t stream, const Gemm& g, bool mixed) {
 bool try_hipblaslt_gemm(int device, hipStream_t stream, hipblasOperation_t trans_a,
     hipblasOperation_t trans_b, int m, int n, int k, const void* a, int lda,
     const void* b, int ldb, void* c, int ldc, hipDataType input, hipDataType output,
-    const void* bias) {
+    const void* bias, HipblasLtEpilogue epilogue, const std::function<void()>& fallback) {
     return try_gemm(device, stream, {trans_a, trans_b, m, n, k, lda, ldb, ldc,
-        input, output, a, b, bias, c}, false);
+        input, output, a, b, bias, c, epilogue}, false, fallback);
 }
 
 void hipblas_mixed_gemm(int device, hipStream_t stream, hipblasOperation_t trans_a,
