@@ -38,7 +38,7 @@ __device__ static float hip_reduce_block(float value) {
 @lru_cache(maxsize=16)
 def _full_source(mean):
     return r'''
-__global__ static void hip_reduce_full_partial(const float* x,float* y,unsigned n,float scale) {
+__global__ __launch_bounds__(256) static void hip_reduce_full_partial(const float* x,float* y,unsigned n,float scale) {
     constexpr unsigned tile=1024;
     float a=0.f,b=0.f,c=0.f,d=0.f;
     const unsigned tid=threadIdx.x;
@@ -50,18 +50,25 @@ __global__ static void hip_reduce_full_partial(const float* x,float* y,unsigned 
     }
     float v=hip_reduce_block((a+b)+(c+d));
     if (tid==0) y[blockIdx.x]=v;
+    return;
 }
-__global__ static void hip_reduce_full_finish(const float* x,float* y,unsigned blocks) {
+__global__ __launch_bounds__(256) static void hip_reduce_full_finish(const float* x,float* y,unsigned blocks) {
     float v=0.f;
     for (unsigned i=threadIdx.x;i<blocks;i+=256) v+=x[i];
     v=hip_reduce_block(v);
     if (threadIdx.x==0) y[0]=v;
+    return;
 }
 const unsigned n=in0->num, blocks=(n+1023)/1024<2048u?(n+1023)/1024:2048u;
 const float scale=%(scale)s;
-hip_reduce_full_partial<<<blocks,256>>>(in0_p,out1_p,n,scale);
-hip_reduce_full_finish<<<1,256>>>(out1_p,out0_p,blocks);
+if (blocks==1) {
+    hip_reduce_full_partial<<<1,256>>>(in0_p,out0_p,n,scale);
+} else {
+    hip_reduce_full_partial<<<blocks,256>>>(in0_p,out1_p,n,scale);
+    hip_reduce_full_finish<<<1,256>>>(out1_p,out0_p,blocks);
+}
 CHECK(hipGetLastError()==hipSuccess);
+return;
 ''' % dict(scale='float(1.0/n)' if mean else '1.f')
 
 
@@ -242,14 +249,30 @@ def supports_axis_reduce(x, axes, mean=False, keepdim=False):
     return _geometry(x,axes,mean,keepdim) is not None
 
 
+def _can_full_reduce_pending(x):
+    if (not isinstance(x, jt.Var) or x.is_finished or x.ndim < 2
+            or not (1 << 14) <= x.numel() <= 0x7fffffff):
+        return False
+    if (dtype_name(x.dtype) != 'float32' or jt.flags.amp_reg
+            or jt.flags.compile_options or x.compile_options
+            or getattr(x, '_jittor_torch_force_cpu', False)
+            or getattr(x, '_rocm_join_mean_provenance', None) is not None):
+        return False
+    shape = tuple(int(d) for d in x.shape)
+    return bool(shape) and min(shape) > 0 and shape[-1] >= 64
+
+
 def supports_full_reduce(x, divisor=None):
     if (not isinstance(x,jt.Var) or not x.ndim
             or (divisor is not None and divisor!=x.numel())):
         return False
-    # Below the existing full-reduction threshold, only route a single
-    # physical wide row; leave flattening of many short rows to the fuser.
+    if not x.is_finished:
+        return _can_full_reduce_pending(x)
+    # Below the existing full-reduction threshold, route tensors whose last
+    # axis is at least one wavefront wide (or a single wide row); leave many
+    # short rows to the fuser.
     n = x.numel()
-    if n < (1 << 23) and not n == x.shape[-1] >= (1 << 14):
+    if n < (1 << 23) and not (n >= (1 << 14) and x.shape[-1] >= 64):
         return False
     return supports_axis_reduce(x, tuple(range(x.ndim)), divisor is not None)
 
@@ -303,4 +326,17 @@ def axis_reduce(x, axes, mean=False, keepdim=False):
 def full_reduce(x, divisor=None):
     if not supports_full_reduce(x,divisor):
         return None
-    return axis_reduce(x,tuple(range(x.ndim)),divisor is not None)
+    mean = divisor is not None
+    if not x.is_finished:
+        # Fuse the pending producer into last-axis row partials, then fold
+        # those partials deterministically without contended global atomics.
+        partial = jt.reduce(x, 'mean' if mean else 'add', [len(x.shape) - 1])
+        p_shape = tuple(int(d) for d in partial.shape)
+        p_num = prod(p_shape)
+        if p_num == 1:
+            return partial.reshape(())
+        p_geom = (p_shape, (1,) * len(p_shape), (), 0, len(p_shape), 1, p_num, 1)
+        if not _output_requires_grad(partial):
+            return _stop_grad_outputs(_execute(partial, p_geom, mean))
+        return DenseReduction(p_geom, mean)(partial)
+    return axis_reduce(x,tuple(range(x.ndim)),mean)

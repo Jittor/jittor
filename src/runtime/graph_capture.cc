@@ -693,6 +693,8 @@ bool constant_fold_pure_op(Op* op) {
         "index", "concat", "contiguous", "clone", "copy", "fuse_transpose",
         "where", "cub_where", "cub_sort", "cub_cumsum", "cublas_matmul",
         "cublas_batched_matmul", "cublas_acc_matmul",
+        "hipblas_matmul", "hipblas_batched_matmul", "hipblas_linear_bias",
+        "rocprim_cumsum", "rocm_arg_reduce",
         "fast_cat2", "fast_cat_n", "fast_layer_norm", "fast_rms_norm",
         "fast_silu", "reinterpret_view", "safe_clip", "stack_scalars",
         "arg_reduce", "cub_arg_reduce"

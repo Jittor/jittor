@@ -166,7 +166,7 @@ def _remember_folded_leaves(entries):
 
 
 def _input_storage_version(value):
-    if value.placement_backend == 1:
+    if value.placement_backend != 0:
         return tuple(value._step_guarded_storage_version())
     return ()
 

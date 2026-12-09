@@ -180,10 +180,12 @@ def test_rocm_graph_private_output_alias_with_live_views(monkeypatch):
             for _ in range(8):
                 jt.sync(cap(x), True)
             assert cap._fast_replay is not None
-            # The internal output slots alias the retained graph roots, not
-            # the public results. Include an output that views the staged input.
-            for root, slot in zip(cap._capture.outputs, cap._graph_out):
-                assert root._same_step_storage(slot)
+            # Computed non-view outputs alias their retained graph roots directly
+            # instead of recording an extra copy, while an output viewing the
+            # staged input keeps an isolated slot so direct-output replay cannot
+            # alias or mutate the staged input buffer.
+            assert cap._capture.outputs[0]._same_step_storage(cap._graph_out[0])
+            assert not cap._capture.outputs[1]._same_step_storage(cap._graph_out[1])
             def unexpected_slow_replay(*args, **kwargs):
                 pytest.fail('eligible replay fell back to the executor')
 
