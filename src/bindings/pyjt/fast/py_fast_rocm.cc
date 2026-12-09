@@ -4,6 +4,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #include "bindings/pyjt/fast/py_fast_internal.h"
+#include "bindings/pyjt/py_serving_ops.h"
 #include "ops/composite/setitem_op.h"
 #include <climits>
 #include <map>
@@ -12,7 +13,33 @@
 namespace jittor {
 using namespace compat_fast_detail;
 
+#ifdef IS_ROCM
+VarPtr try_eager_rocm_clone(Var* value);
+#endif
+
 namespace {
+
+#if defined(IS_ROCM) && PY_VERSION_HEX >= 0x03090000
+// state owns the frontend and fallback, so separately installed Tensor types
+// do not share dispatch state. Unusual signatures go to the Python parser.
+PyObject* rocm_clone_call(PyObject* state, PyObject* const* args,
+                          Py_ssize_t nargs, PyObject* kwnames) {
+    if (nargs == 1 && (!kwnames || PyTuple_GET_SIZE(kwnames) == 0)
+            && reinterpret_cast<PyObject*>(Py_TYPE(args[0])) == PyTuple_GET_ITEM(state, 0)
+            && Py_TYPE(args[0])->tp_getattro == PyObject_GenericGetAttr) {
+        try {
+            GraphEntryScope entry{true};
+            PyObject* result = try_eager_rocm_clone_tensor(args[0]);
+            if (result != Py_None) return result;
+            Py_DECREF(result);
+        } catch (const std::exception& error) {
+            if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+            return nullptr;
+        }
+    }
+    return PyObject_Vectorcall(PyTuple_GET_ITEM(state, 1), args, size_t(nargs), kwnames);
+}
+#endif
 
 PyObject* gather_bindings = nullptr;
 PyObject* gather_getitem_owner = nullptr;
@@ -125,6 +152,56 @@ bool private_basic_setitem(Op* op, Var* base) {
 }
 
 } // namespace
+
+PyObject* try_eager_rocm_clone_tensor(PyObject* source) {
+#ifdef IS_ROCM
+    if (amp_reg || frontend_placement_request().explicit_backend
+            || !PyObject_TypeCheck(source, &PyjtVarHolder.ht_type)
+            || !GET_INITED_FLAG(VarHolder, 1, source)) Py_RETURN_NONE;
+    // Exact-type admission is handled by the public callable. In particular,
+    // do not bypass the Python protocol of subclasses or wrapper tensors.
+    static auto* wrapper = PyUnicode_InternFromString("_torch_wrapper_meta");
+    if (!wrapper) return nullptr;
+    auto* descriptor = _PyType_Lookup(Py_TYPE(source), wrapper);
+    if (descriptor && descriptor != Py_None) Py_RETURN_NONE;
+    auto** attrs = _PyObject_GetDictPtr(source);
+    if (attrs && *attrs && PyDict_GET_SIZE(*attrs)) {
+        Py_ssize_t position = 0;
+        PyObject *key, *value;
+        while (PyDict_Next(*attrs, &position, &key, &value))
+            if (!PyUnicode_CheckExact(key)) Py_RETURN_NONE;
+        auto* marker = PyDict_GetItem(*attrs, wrapper);
+        if (marker && marker != Py_None) Py_RETURN_NONE;
+    }
+    auto* holder = GET_RAW_PTR(VarHolder, source);
+    if (holder->has_view_provenance() || holder->var->grad_hook) Py_RETURN_NONE;
+    auto copy = try_eager_rocm_clone(holder->var);
+    if (copy.ptr) return make_py_var_typed(Py_TYPE(source), move(copy), false);
+#else
+    (void)source;
+#endif
+    Py_RETURN_NONE;
+}
+
+PyObject* bind_rocm_clone(PyObject* tensor_type, PyObject* fallback) {
+#if defined(IS_ROCM) && PY_VERSION_HEX >= 0x03090000
+    USER_CHECK(PyType_Check(tensor_type) && PyCallable_Check(fallback)
+            && PyType_IsSubtype(reinterpret_cast<PyTypeObject*>(tensor_type), &PyjtVarHolder.ht_type))
+        << "invalid ROCm clone binding";
+    static PyMethodDef method = {
+        "clone", reinterpret_cast<PyCFunction>(rocm_clone_call),
+        METH_FASTCALL | METH_KEYWORDS, "Copy Tensor storage, preserving gradients."};
+    PyObjHolder state(PyTuple_Pack(2, tensor_type, fallback));
+    if (!state.obj) return nullptr;
+    PyObjHolder module(PyUnicode_FromString("torch"));
+    if (!module.obj) return nullptr;
+    PyObjHolder function(PyCFunction_NewEx(&method, state.obj, module.obj));
+    return function.obj ? PyInstanceMethod_New(function.obj) : nullptr;
+#else
+    (void)tensor_type; (void)fallback;
+    Py_RETURN_NONE;
+#endif
+}
 
 namespace compat_fast_detail {
 

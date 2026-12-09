@@ -94,20 +94,6 @@ PyObject* try_rms_norm_cuda(PyObject* x, PyObject* weight, PyObject* epsilon,
     return to_py_object<VarHolder*>(result.release());
 }
 
-VarPtr try_eager_rocm_clone(Var* value);
-
-PyObject* try_eager_rocm_clone_tensor(PyObject* source) {
-    if (amp_reg || frontend_placement_request().explicit_backend
-            || !PyObject_TypeCheck(source, &PyjtVarHolder.ht_type)
-            || !GET_INITED_FLAG(VarHolder, 1, source)) Py_RETURN_NONE;
-    auto* holder = GET_RAW_PTR(VarHolder, source);
-    if (holder->has_view_provenance()) Py_RETURN_NONE;
-    auto copy = try_eager_rocm_clone(holder->var);
-    if (!copy.ptr) Py_RETURN_NONE;
-    PyTensorFrontendScope frontend(Py_TYPE(source));
-    return to_py_object<VarHolder*>(new VarHolder(move(copy)));
-}
-
 PyObject* try_rocm_clip_grad_l2(PyObject* grads, PyObject* tensor_type,
                                double max_norm, PyObject* source) {
 #if defined(IS_ROCM)

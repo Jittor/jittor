@@ -95,11 +95,12 @@ def test_rocm_gelu_preserves_unsupported_and_training_paths():
     np.testing.assert_allclose(x.grad.float().cpu().numpy(),expected,rtol=.02,atol=.01)
 
 @pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
-def test_rocm_gelu_vector_matches_unaligned_scalar_with_tail(dtype):
-    # The odd length requires one final scalar, and a single-element slice
-    # changes the effective address while retaining the contiguous layout.
+@pytest.mark.parametrize('tail', [0, 1, 7])
+def test_rocm_gelu_vector_matches_unaligned_scalar_with_tail(dtype, tail):
+    # A single-element slice changes the effective address while retaining
+    # the contiguous layout. Tail lanes can need a separate final block.
     rng = np.random.default_rng(18)
-    raw = rng.normal(size=(1 << 20) + 1).astype(np.float32)
+    raw = rng.normal(size=(1 << 20) + tail).astype(np.float32)
     raw[:8] = [np.nan, np.inf, -np.inf, -0.0, 0.0, -80.0, 80.0, -1e-8]
     padded = np.concatenate((np.zeros(1, dtype=np.float32), raw))
     with jt.flag_scope(auto_graph_replay=0, backend_fallback='error'), torch.no_grad():

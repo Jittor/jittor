@@ -559,6 +559,74 @@ def test_materialized_clone_has_independent_storage_and_gradient_history():
         np.testing.assert_array_equal(preserved.cpu().numpy(), raw.T)
 
 
+@pytest.mark.parametrize('dtype', [torch.int32, torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize('functional', [False, True])
+def test_rocm_eager_clone_preserves_values_and_layout(dtype, functional):
+    raw = np.arange(35, dtype=np.float32).reshape(5, 7)
+    x = torch.tensor(raw, dtype=dtype, device='cuda').sync()
+    y = torch.clone(x) if functional else x.clone()
+    assert y.is_finished and not y.requires_grad and y.is_leaf
+    assert y.location() == 'device' and y.device == x.device
+    assert type(y) is torch.Tensor and y.dtype == dtype and y.stride() == x.stride()
+    assert y.data_ptr() != x.data_ptr()
+    x.fill_(1)
+    np.testing.assert_array_equal(y.float().cpu().numpy(), raw)
+
+
+def test_rocm_clone_declines_offset_views_hooks_and_subclasses():
+    raw = np.arange(35, dtype=np.float32).reshape(5, 7)
+    x = torch.tensor(raw, device='cuda', requires_grad=True).sync()
+    seen = []
+    hook = x.register_hook(lambda grad: seen.append(grad))
+    try:
+        with torch.no_grad():
+            offset = x[1:, :].sync()
+            assert offset.is_contiguous() and offset.storage_offset() == 7
+            assert jt.core._try_eager_rocm_clone(offset) is None
+            assert jt.core._try_eager_rocm_clone(x) is None
+            copy = offset.clone()
+            assert copy.storage_offset() == 0 and not copy.requires_grad
+            assert copy.location() == 'device' or copy.sync().location() == 'device'
+            np.testing.assert_array_equal(copy.cpu().numpy(), raw[1:])
+        x.clone().sum().backward()
+        assert len(seen) == 1
+        np.testing.assert_array_equal(seen[0].cpu().numpy(), np.ones_like(raw))
+    finally:
+        hook.remove()
+
+    class Derived(torch.Tensor):
+        def clone(self, *, memory_format=None):
+            seen.append(memory_format)
+            return super().clone(memory_format=memory_format)
+
+    with torch.no_grad():
+        value = x.as_subclass(Derived).sync()
+        assert type(value) is Derived
+        copy = value.clone(memory_format=torch.contiguous_format)
+        assert seen[-1] == torch.contiguous_format
+        np.testing.assert_array_equal(copy.cpu().numpy(), raw)
+        np.testing.assert_array_equal(torch.clone(input=value).cpu().numpy(), raw)
+
+
+def test_rocm_clone_hip_graph_replay_owns_independent_snapshots():
+    with torch.no_grad():
+        step = jt.capture_step(lambda x: x.clone(), record=True)
+        try:
+            outputs = []
+            for i in range(6):
+                x = torch.full((3, 7), float(i), device='cuda').sync()
+                y = step(x).sync()
+                assert y.data_ptr() != x.data_ptr() and y.location() == 'device'
+                x.fill_(-1.)
+                outputs.append(y)
+            assert step.refused is None and step.stats['graph'] > 0, step.graph_refused
+            assert len({y.data_ptr() for y in outputs}) == len(outputs)
+            for i, y in enumerate(outputs):
+                np.testing.assert_array_equal(y.cpu().numpy(), np.full((3, 7), i))
+        finally:
+            step.invalidate()
+
+
 class _RoundBeforeWeightRMSNorm(torch.nn.Module):
     def __init__(self):
         super().__init__()

@@ -5,6 +5,7 @@ from jittor_core import ops as _native_ops
 from functools import update_wrapper
 import numbers as _numbers
 import operator as _operator
+import sys as _sys
 from types import MethodType
 import weakref
 from typing import Any, Callable, Optional
@@ -314,7 +315,7 @@ def make_tensor_type(backend):
     """Create the installation's real type without writing to native Var."""
     from .tensor_object_state import tensor_object_properties
     from .wrapper_subclass import tensor_make_wrapper_subclass
-    return _TensorMeta("Tensor", (backend.Var,), {
+    tensor_type = _TensorMeta("Tensor", (backend.Var,), {
         "__module__": "torch",
         "__slots__": ("__weakref__",),
         "_frontend_backend": backend,
@@ -327,6 +328,11 @@ def make_tensor_type(backend):
         "clone": clone,
         **tensor_object_properties(),
     })
+    if backend.compiler.has_rocm:
+        native_clone = backend.core._bind_rocm_clone(tensor_type, clone)
+        if native_clone is not None:
+            tensor_type.clone = native_clone
+    return tensor_type
 
 
 def clone(input, *, memory_format=None):
@@ -340,7 +346,7 @@ def clone(input, *, memory_format=None):
     target = compatibility_owner(backend)
     core = backend.core
     if type(input) is target.Var and memory_format is None:
-        if backend.compiler.has_rocm:
+        if _sys.version_info < (3, 9) and backend.compiler.has_rocm:
             result = core._try_eager_rocm_clone(input)
             if result is not None:
                 return result

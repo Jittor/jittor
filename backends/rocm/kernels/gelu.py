@@ -37,21 +37,23 @@ __global__ static void __launch_bounds__(256) hip_gelu(const in0_type* x, out0_t
     return;
 }
 
-__global__ static void __launch_bounds__(128) hip_gelu_vector(const in0_type* x, out0_type* y, unsigned n) {
+__global__ static void __launch_bounds__(256) hip_gelu_vector(
+        const in0_type* __restrict__ x, out0_type* __restrict__ y, unsigned n) {
     constexpr unsigned gelu_pack = gelu_alignment / sizeof(in0_type);
-    const unsigned stride = gridDim.x * blockDim.x;
-    const unsigned start = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned packs = n / gelu_pack;
-    for (unsigned i = start; i < packs; i += stride) {
+    if (i < packs) {
         alignas(16) in0_type values[gelu_pack];
         alignas(16) out0_type result[gelu_pack];
         __builtin_memcpy(values, __builtin_assume_aligned(x + i * gelu_pack, 16), 16);
         #pragma unroll
         for (unsigned lane = 0; lane < gelu_pack; ++lane) result[lane] = gelu_value(values[lane]);
         __builtin_memcpy(__builtin_assume_aligned(y + i * gelu_pack, 16), result, 16);
+    } else {
+        const unsigned tail = packs * gelu_pack;
+        const unsigned lane = i - packs;
+        if (lane < n - tail) y[tail + lane] = gelu_value(x[tail + lane]);
     }
-    const unsigned tail = packs * gelu_pack;
-    if (start < n - tail) y[tail + start] = gelu_value(x[tail + start]);
     return;
 }
 
@@ -60,10 +62,12 @@ const auto addresses = reinterpret_cast<uintptr_t>(in0_p) | reinterpret_cast<uin
 // Large aligned tensors give each block enough packs to amortize vector setup.
 if (n >= (1 << 20) && n <= std::numeric_limits<unsigned>::max()
     && (addresses & (gelu_alignment - 1)) == 0) {
-    constexpr unsigned threads = 128;
-    constexpr unsigned elements_per_block = threads * gelu_alignment / sizeof(in0_type);
-    const auto blocks = std::min<long long>((n + elements_per_block - 1) / elements_per_block, 65535);
-    hip_gelu_vector<<<blocks, threads>>>(in0_p, out0_p, n);
+    constexpr unsigned threads = 256;
+    constexpr unsigned lanes = gelu_alignment / sizeof(in0_type);
+    // Exactly one pack per thread; only the final partial pack uses scalar lanes.
+    // A 32-bit element count needs fewer than 2^22 blocks even with the tail.
+    const long long work = n / lanes + n % lanes;
+    hip_gelu_vector<<<(work + threads - 1) / threads, threads>>>(in0_p, out0_p, n);
 } else if (n) {
     const auto blocks = std::min<long long>((n + 255) / 256, 65535);
     hip_gelu<<<blocks, 256>>>(in0_p, out0_p, n);
