@@ -125,55 +125,29 @@ def _source(count, rank, axis):
         f'    for (int d = {axis}; d < {rank}; ++d) args.width[{i}] *= in{i}->shape[d];'
         for i in range(count))
     return r'''
-    __global__ static void hip_join_copy(HipJoinArgs<in0_type, %(count)d> args, out0_type* out,
-                                        unsigned int rows, unsigned int dst_width,
-                                        bool vectorized, bool interleaved, bool uniform) {
-        // Very short rows (e.g. stack on the last axis) are the opposite
-        // regime: assign contiguous output elements to neighboring lanes so
-        // writes do not stride over all inputs. Search the bounded prefixes
-        // for unequal widths; uniform widths (all stacks) use one divide.
-        if (interleaved) {
-            const unsigned int step = gridDim.x * blockDim.x;
-            for (unsigned int tid = blockIdx.x * blockDim.x + threadIdx.x;
-                 tid < rows * dst_width; tid += step) {
-                const unsigned int row = tid / dst_width;
-                const unsigned int col = tid - row * dst_width;
-                unsigned int input = uniform ? col / args.width[0] : 0;
-                if (!uniform) {
-                    unsigned int hi = %(count)d;
-                    while (input + 1 < hi) {
-                        unsigned int mid = (input + hi) / 2;
-                        if (args.prefix[mid] <= col) input = mid;
-                        else hi = mid;
-                    }
-                }
-                out[tid] = args.ptr[input][row * args.width[input]
-                    + col - args.prefix[input]];
-            }
-            return;
-        }
-        // A whole block copies one input. Neither lane divergence at input
-        // boundaries nor an eight-way scatter from every lane is necessary.
-        const unsigned int input = blockIdx.y;
-        unsigned int width = args.width[input], prefix = args.prefix[input];
-        unsigned int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    __global__ __launch_bounds__(256) static void hip_join_interleaved(
+            HipJoinArgs<in0_type, %(count)d> args, out0_type* out,
+            unsigned int count, unsigned int dst_width, unsigned int dst_recip,
+            bool uniform) {
+        // Short scalar slices: give neighboring lanes neighboring stores.
         const unsigned int step = gridDim.x * blockDim.x;
-        if (vectorized) {
-            constexpr unsigned int pack = 16 / sizeof(in0_type);
-            width /= pack; prefix /= pack; dst_width /= pack;
-            const auto* source = reinterpret_cast<const uint4*>(args.ptr[input]);
-            auto* dest = reinterpret_cast<uint4*>(out);
-            for (; tid < rows * width; tid += step) {
-                const unsigned int row = rows == 1 ? 0 : tid / width;
-                dest[row * dst_width + prefix + tid - row * width] = source[tid];
+        for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += step) {
+            const unsigned int row = hip_join_div(i, dst_width, dst_recip);
+            const unsigned int col = i - row * dst_width;
+            unsigned int input = 0;
+            if (uniform) {
+                input = hip_join_div(col, args.width[0], args.recip[0]);
+            } else {
+                unsigned int hi = %(count)d;
+                while (input + 1 < hi) {
+                    unsigned int mid = (input + hi) / 2;
+                    if (args.prefix[mid] <= col) input = mid;
+                    else hi = mid;
+                }
             }
-        } else {
-            const auto* source = args.ptr[input];
-            for (; tid < rows * width; tid += step) {
-                const unsigned int row = rows == 1 ? 0 : tid / width;
-                out[row * dst_width + prefix + tid - row * width] = source[tid];
-            }
+            out[i] = args.ptr[input][row * args.width[input] + col - args.prefix[input]];
         }
+        return;
     }
     HipJoinArgs<in0_type, %(count)d> args{};
     const in0_type* pointers[%(count)d] = {%(pointers)s};
@@ -194,12 +168,56 @@ def _source(count, rank, axis):
         vectorized = vectorized && reinterpret_cast<uintptr_t>(args.ptr[i]) %% 16 == 0
             && args.width[i] %% (16 / sizeof(in0_type)) == 0;
     }
-    const bool interleaved = !vectorized && rows > 1 && max_width < 16;
-    const uint64_t work = uint64_t(rows) * (interleaved ? dst_width : max_width)
-        / (vectorized ? 16 / sizeof(in0_type) : 1);
-    const unsigned int blocks = std::min<uint64_t>((work + 255) / 256, 65535);
-    if (blocks) hip_join_copy<<<dim3(blocks, interleaved ? 1 : %(count)d), 256>>>(
-        args, out0_p, rows, dst_width, vectorized, interleaved, uniform);
+    const bool interleaved = !vectorized && rows > 1 && max_width <= (%(count)d == 2 ? 32 : 15);
+    const unsigned int pack = vectorized ? 16 / sizeof(in0_type) : 1;
+    if (interleaved) {
+        const unsigned int bytes = max_width * sizeof(in0_type);
+        uintptr_t align = reinterpret_cast<uintptr_t>(out0_p);
+        for (auto* p : args.ptr) align |= reinterpret_cast<uintptr_t>(p);
+        const unsigned int count = rows * %(count)d;
+        const unsigned int blocks = std::min((count + 255) / 256, 65535u);
+        // Each lane copies a complete short slice for uniform rows. Width
+        // disappears from device indexing, leaving a compile-time divisor.
+        if (uniform && bytes == 8 && (align & 7) == 0) {
+            hip_join_uniform<<<blocks, 256>>>(args, reinterpret_cast<uint2*>(out0_p), count);
+        } else if (uniform && bytes == 4 && (align & 3) == 0) {
+            hip_join_uniform<<<blocks, 256>>>(args, reinterpret_cast<unsigned int*>(out0_p), count);
+        } else if (uniform && max_width == 1) {
+            hip_join_uniform<<<blocks, 256>>>(args, out0_p, count);
+        } else {
+            for (int i = 0; i < %(count)d; ++i) args.recip[i] = hip_join_recip(args.width[i]);
+            const unsigned int work = rows * dst_width;
+            hip_join_interleaved<<<std::min((work + 255) / 256, 65535u), 256>>>(
+                args, out0_p, work, dst_width, hip_join_recip(dst_width), uniform);
+        }
+    } else {
+        for (int i = 0; i < %(count)d; ++i) {
+            args.width[i] /= pack;
+            args.prefix[i] /= pack;
+            args.recip[i] = hip_join_recip(args.width[i]);
+        }
+        const unsigned int work = rows * (max_width / pack);
+        const unsigned int blocks = std::min((work + 255) / 256, 65535u);
+        const dim3 grid(blocks, %(count)d);
+        if (vectorized) {
+            auto* dest = reinterpret_cast<uint4*>(out0_p);
+            if (rows == 1) {
+                hip_join_copy<uint4, true><<<grid, 256>>>(args, dest, rows, dst_width / pack);
+            } else if (max_width / pack >= 64 && max_width / pack <= 3 * 64 && rows >= 64) {
+                // Use one wave per row within a tile. Longer rows favor
+                // the linear source walk, which traverses more of each row
+                // before moving on to the next one.
+                const dim3 tiles((max_width / pack + 63) / 64, %(count)d,
+                                 std::min((rows + 3) / 4, 65535u));
+                hip_join_tiled<<<tiles, 256>>>(args, dest, rows, dst_width / pack);
+            } else {
+                hip_join_copy<uint4, false><<<grid, 256>>>(args, dest, rows, dst_width / pack);
+            }
+        } else {
+            if (rows == 1) hip_join_copy<out0_type, true><<<grid, 256>>>(args, out0_p, rows, dst_width);
+            else hip_join_copy<out0_type, false><<<grid, 256>>>(args, out0_p, rows, dst_width);
+        }
+    }
     CHECK(hipGetLastError() == hipSuccess);
     ''' % dict(count=count, rank=rank, axis=axis, pointers=pointers, widths=widths)
 
@@ -216,7 +234,63 @@ template <typename T, int N> struct HipJoinArgs {
     const T* ptr[N];
     unsigned int width[N];
     unsigned int prefix[N];
+    unsigned int recip[N];
 };
+inline unsigned int hip_join_recip(unsigned int divisor) {
+    return divisor > 1 ? (uint64_t{1} << 32) / divisor : 0;
+}
+__device__ __forceinline__ unsigned int hip_join_div(unsigned int i, unsigned int divisor,
+                                                      unsigned int recip) {
+    // floor(2^32 / divisor) underestimates the quotient by at most one
+    // for a 32-bit numerator. Correct it exactly without device division.
+    const unsigned int q = __umulhi(i, recip);
+    return divisor == 1 ? i : q + (i - q * divisor >= divisor);
+}
+
+template<class T, class Scalar, int N>
+__global__ __launch_bounds__(256) static void hip_join_uniform(
+        HipJoinArgs<Scalar, N> args, T* out, unsigned int count) {
+    const unsigned int step = gridDim.x * blockDim.x;
+    for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += step) {
+        const unsigned int row = i / N;
+        const unsigned int input = i - row * N;
+        out[i] = reinterpret_cast<const T*>(args.ptr[input])[row];
+    }
+    return;
+}
+
+template<class Scalar, int N>
+__global__ __launch_bounds__(256) static void hip_join_tiled(
+        HipJoinArgs<Scalar, N> args, uint4* out, unsigned int rows, unsigned int dst_width) {
+    const unsigned int input = blockIdx.y;
+    const unsigned int width = args.width[input];
+    const unsigned int col = blockIdx.x * 64 + threadIdx.x % 64;
+    if (col < width) {
+        const auto* src = reinterpret_cast<const uint4*>(args.ptr[input]) + col;
+        auto* dst = out + args.prefix[input] + col;
+        for (unsigned int row = blockIdx.z * 4 + threadIdx.x / 64; row < rows; row += gridDim.z * 4)
+            dst[row * dst_width] = src[row * width];
+    }
+    return;
+}
+
+template<class T, bool SingleRow, class Scalar, int N>
+__global__ __launch_bounds__(256) static void hip_join_copy(
+        HipJoinArgs<Scalar, N> args, T* out, unsigned int rows, unsigned int dst_width) {
+    // One input per block. In the wide path, every lane copies a full
+    // 16-byte pack. All widths and prefixes are already in packs.
+    const unsigned int input = blockIdx.y;
+    const unsigned int width = args.width[input], count = rows * width;
+    const unsigned int stride_gap = dst_width - width;
+    const auto* src = reinterpret_cast<const T*>(args.ptr[input]);
+    auto* dst = out + args.prefix[input];
+    const unsigned int step = gridDim.x * blockDim.x;
+    for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += step) {
+        const unsigned int row = SingleRow ? 0 : hip_join_div(i, width, args.recip[input]);
+        dst[i + row * stride_gap] = src[i];
+    }
+    return;
+}
 }
 '''
 
