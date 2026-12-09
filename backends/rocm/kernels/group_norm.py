@@ -359,6 +359,57 @@ __device__ static float2 group_pair_sum(float2 v, float2* scratch) {
 '''
 
 _TRAIN_FORWARD = r'''
+// With enough independent groups, reduce a short row and write it in one
+// block. The segmented path remains preferable when rows cannot fill the CUs.
+template<int Pack>
+__global__ __launch_bounds__(threads) static void gn_train_row(const in0_type* x,
+        const in1_type* w, const in2_type* b, float* stats, out0_type* y,
+        int spatial, int channels, int cpg, float eps) {
+    const int row = blockIdx.x, width = cpg * spatial, base = row * width;
+    const float anchor = float(x[base]);
+    using P = GroupTrainPack<in0_type, Pack>;
+    using Q = GroupTrainPack<out0_type, Pack>;
+    float2 v = {0.f, 0.f};
+    for (int i = threadIdx.x * Pack; i < width; i += threads * Pack) {
+        P p = *reinterpret_cast<const P*>(x + base + i);
+        #pragma unroll
+        for (int k = 0; k < Pack; ++k) {
+            float d = float(p.values[k]) - anchor;
+            v.x += d; v.y = fmaf(d, d, v.y);
+        }
+    }
+    __shared__ float2 scratch[8];
+    v = group_pair_sum(v, scratch);
+    float center = v.x / width;
+    float variance = fmaf(-center, center, v.y / width);
+    if (variance <= .03125f * (v.y / width)) {
+        float sum = 0.f;
+        for (int i = threadIdx.x * Pack; i < width; i += threads * Pack) {
+            P p = *reinterpret_cast<const P*>(x + base + i);
+            #pragma unroll
+            for (int k = 0; k < Pack; ++k) {
+                float d = (float(p.values[k]) - anchor) - center;
+                sum = fmaf(d, d, sum);
+            }
+        }
+        variance = group_pair_sum({sum, 0.f}, scratch).x / width;
+    }
+    float inv = rsqrtf(variance + eps);
+    if (!threadIdx.x) {
+        stats[2 * row] = center; stats[2 * row + 1] = inv;
+    }
+    for (int i = threadIdx.x * Pack; i < width; i += threads * Pack) {
+        int channel = (row * cpg + i / spatial) % channels;
+        float scale = float(w[channel]), shift = float(b[channel]);
+        P p = *reinterpret_cast<const P*>(x + base + i);
+        Q q;
+        #pragma unroll
+        for (int k = 0; k < Pack; ++k)
+            q.values[k] = out0_type(((float(p.values[k]) - anchor) - center) * inv * scale + shift);
+        *reinterpret_cast<Q*>(y + base + i) = q;
+    }
+    return;
+}
 template<int Pack>
 __global__ __launch_bounds__(threads) static void gn_train_partial(const in0_type* x,
         float* partial, int spatial, int tiles, int cpg) {
@@ -440,6 +491,12 @@ int tiles = (spatial + tile - 1) / tile, planes = in0->num / spatial;
 constexpr int pack = 16 / sizeof(in0_type);
 bool aligned = spatial % pack == 0 && ((reinterpret_cast<uintptr_t>(in0_p) |
     reinterpret_cast<uintptr_t>(out0_p)) & 15) == 0;
+if (tiles == 1 && spatial * cpg <= 4096 && planes / cpg >= 128) {
+    if (aligned) gn_train_row<pack><<<planes / cpg, threads>>>(in0_p, in1_p, in2_p, out2_p,
+        out0_p, spatial, channels, cpg, float(data["eps"]));
+    else gn_train_row<1><<<planes / cpg, threads>>>(in0_p, in1_p, in2_p, out2_p,
+        out0_p, spatial, channels, cpg, float(data["eps"]));
+} else {
 if (aligned) gn_train_partial<pack><<<planes * tiles, threads>>>(in0_p, out1_p, spatial, tiles, cpg);
 else gn_train_partial<1><<<planes * tiles, threads>>>(in0_p, out1_p, spatial, tiles, cpg);
 gn_train_stats<<<planes / cpg, threads>>>(in0_p, out1_p, out2_p, spatial * cpg,
@@ -448,10 +505,74 @@ if (aligned) gn_train_apply<pack><<<planes * tiles, threads>>>(in0_p, in1_p, in2
     spatial, tiles, channels, cpg);
 else gn_train_apply<1><<<planes * tiles, threads>>>(in0_p, in1_p, in2_p, out2_p, out0_p,
     spatial, tiles, channels, cpg);
+}
 CHECK(hipGetLastError() == hipSuccess);
 '''
 
 _TRAIN_BACKWARD = r'''
+// One wave owns each channel in turn. Reuse its unweighted sums for the
+// affine VJP, and reduce the weighted sums in LDS before writing dx.
+// Only valid for one spatial tile per plane.
+template<int Pack>
+__global__ __launch_bounds__(threads) static void gn_grad_row(const in0_type* x,
+        const in1_type* dy, const in2_type* w, const float* stats, float* partial,
+        out0_type* dx, int spatial, int channels, int cpg) {
+    const int row = blockIdx.x, width = spatial * cpg, base = row * width;
+    const int lane = threadIdx.x % warpSize, wave = threadIdx.x / warpSize;
+    const int waves = threads / warpSize;
+    float anchor = float(x[base]), center = stats[2 * row], inv = stats[2 * row + 1];
+    using P = GroupTrainPack<in0_type, Pack>;
+    using D = GroupTrainPack<in1_type, Pack>;
+    using Q = GroupTrainPack<out0_type, Pack>;
+    float2 total = {0.f, 0.f};
+    for (int c = wave; c < cpg; c += waves) {
+        float2 v = {0.f, 0.f};
+        int start = base + c * spatial;
+        for (int i = lane * Pack; i < spatial; i += warpSize * Pack) {
+            P p = *reinterpret_cast<const P*>(x + start + i);
+            D d = *reinterpret_cast<const D*>(dy + start + i);
+            #pragma unroll
+            for (int k = 0; k < Pack; ++k) {
+                float h = ((float(p.values[k]) - anchor) - center) * inv;
+                float g = float(d.values[k]);
+                v.x += g; v.y = fmaf(g, h, v.y);
+            }
+        }
+        for (int d = warpSize / 2; d; d >>= 1) {
+            v.x += __shfl_down(v.x, d, warpSize);
+            v.y += __shfl_down(v.y, d, warpSize);
+        }
+        if (!lane) {
+            int plane = row * cpg + c;
+            partial[2 * plane] = v.x; partial[2 * plane + 1] = v.y;
+            float scale = float(w[plane % channels]);
+            total.x = fmaf(scale, v.x, total.x);
+            total.y = fmaf(scale, v.y, total.y);
+        }
+    }
+    __shared__ float2 scratch[8];
+    if (!lane) scratch[wave] = total;
+    __syncthreads();
+    total = {0.f, 0.f};
+    for (int i = 0; i < waves; ++i) {
+        total.x += scratch[i].x; total.y += scratch[i].y;
+    }
+    float a = total.x / width, b = total.y / width;
+    for (int i = threadIdx.x * Pack; i < width; i += threads * Pack) {
+        int channel = (row * cpg + i / spatial) % channels;
+        float scale = float(w[channel]);
+        P p = *reinterpret_cast<const P*>(x + base + i);
+        D d = *reinterpret_cast<const D*>(dy + base + i);
+        Q q;
+        #pragma unroll
+        for (int k = 0; k < Pack; ++k) {
+            float h = ((float(p.values[k]) - anchor) - center) * inv;
+            q.values[k] = out0_type(inv * (float(d.values[k]) * scale - a - h * b));
+        }
+        *reinterpret_cast<Q*>(dx + base + i) = q;
+    }
+    return;
+}
 template<int Pack>
 __global__ __launch_bounds__(threads) static void gn_grad_partial(const in0_type* x,
         const in1_type* dy, const float* stats, float* partial,
@@ -546,6 +667,13 @@ int tiles = (spatial + tile - 1) / tile, planes = in0->num / spatial;
 constexpr int pack = sizeof(in0_type) == sizeof(in1_type) ? 16 / sizeof(in0_type) : 1;
 bool aligned = spatial % pack == 0 && ((reinterpret_cast<uintptr_t>(in0_p) |
     reinterpret_cast<uintptr_t>(in1_p) | reinterpret_cast<uintptr_t>(out0_p)) & 15) == 0;
+if (tiles == 1 && spatial * cpg <= 4096 && planes / cpg >= 128 && cpg >= 2 && cpg <= 16) {
+    if (aligned && spatial >= 64 * pack) gn_grad_row<pack><<<planes / cpg, threads>>>(
+        in0_p, in1_p, in2_p, in3_p, out3_p, out0_p, spatial, channels, cpg);
+    else gn_grad_row<1><<<planes / cpg, threads>>>(
+        in0_p, in1_p, in2_p, in3_p, out3_p, out0_p, spatial, channels, cpg);
+    gn_grad_affine<<<channels, threads>>>(out3_p, out1_p, out2_p, tiles, channels, in0->shape[0]);
+} else {
 if (aligned) gn_grad_partial<pack><<<planes * tiles, threads>>>(in0_p, in1_p, in3_p, out3_p, spatial, tiles, cpg);
 else gn_grad_partial<1><<<planes * tiles, threads>>>(in0_p, in1_p, in3_p, out3_p, spatial, tiles, cpg);
 gn_grad_group<<<planes / cpg, threads>>>(out3_p, in2_p, out4_p, spatial, tiles, channels, cpg);
@@ -554,6 +682,7 @@ if (aligned) gn_grad_apply<pack><<<planes * tiles, threads>>>(in0_p, in1_p, in2_
     spatial, tiles, channels, cpg);
 else gn_grad_apply<1><<<planes * tiles, threads>>>(in0_p, in1_p, in2_p, in3_p, out4_p, out0_p,
     spatial, tiles, channels, cpg);
+}
 CHECK(hipGetLastError() == hipSuccess);
 '''
 

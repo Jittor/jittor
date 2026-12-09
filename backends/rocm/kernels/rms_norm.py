@@ -60,10 +60,11 @@ def _source(width, threads, epsilon, single_round, weight_offset, gated=False):
             const float g = float(gate[index]);
             const float silu = g * (1.0f / (1.0f + expf(-g)));
             y[index] = out0_type(scaled * silu);"""
-    # A shared-memory tree deliberately avoids CUDA's 32-lane warp contract.
-    # All threads participate, including when the width is not a power of two.
-    return r'''
-    __global__ static void hip_rms_norm(
+    # Keep the sub-wave tree for tiny rows. Larger rows use wave reductions
+    # and only one block barrier; the aligned path keeps input packs live
+    # across that barrier instead of loading the row twice.
+    scalar = r'''
+    __global__ __launch_bounds__(%(threads)d) static void hip_rms_norm(
             const in0_type* x, const in1_type* weight%(gate_arg)s, out0_type* y) {
         const long long row = blockIdx.x;
         const int tid = threadIdx.x;
@@ -73,27 +74,108 @@ def _source(width, threads, epsilon, single_round, weight_offset, gated=False):
             float v = float(x[row * %(width)d + i]);
             sum += v * v;
         }
-        sums[tid] = sum;
-        __syncthreads();
-        for (int stride = %(threads)d / 2; stride; stride >>= 1) {
-            if (tid < stride) sums[tid] += sums[tid + stride];
+        if (%(threads)d >= warpSize) {
+            for (int offset = warpSize / 2; offset; offset >>= 1)
+                sum += __shfl_down(sum, offset, warpSize);
+            if (tid %% warpSize == 0) sums[tid / warpSize] = sum;
             __syncthreads();
+            sum = 0.f;
+            for (int i = 0; i < %(threads)d / warpSize; ++i) sum += sums[i];
+        } else {
+            sums[tid] = sum;
+            __syncthreads();
+            for (int stride = %(threads)d / 2; stride; stride >>= 1) {
+                if (tid < stride) sums[tid] += sums[tid + stride];
+                __syncthreads();
+            }
+            sum = sums[0];
         }
-        float inverse = rsqrtf(sums[0] / %(width)d.0f + %(epsilon).9ef);
+        float inverse = rsqrtf(sum / %(width)d.0f + %(epsilon).9ef);
         for (int i = tid; i < %(width)d; i += %(threads)d) {
             const long long index = row * %(width)d + i;
             const float normalized = %(normalized)s;
             %(finish)s
         }
+        return;
     }
+    ''' % dict(width=width, threads=threads, epsilon=float(epsilon),
+               normalized=normalized, finish=finish,
+               gate_arg=', const in2_type* gate' if gated else '')
+    packed = not gated and width >= 256 and width % 4 == 0
+    packed_threads = min(threads, 64 if width <= 512 else 128 if width <= 1024 else 256)
+    if packed:
+        scalar += _packed_source(width, packed_threads, epsilon, single_round, weight_offset)
+    launch = r'''
     const long long rows = in0->num / %(width)d;
     if (rows) {
+        %(packed_launch)s
         hip_rms_norm<<<rows, %(threads)d>>>(in0_p, in1_p%(gate_input)s, out0_p);
         CHECK(hipGetLastError() == hipSuccess);
     }
+    ''' % dict(width=width, threads=threads, gate_input=', in2_p' if gated else '',
+               packed_launch=r'''
+        if (%(width)d %% (16 / sizeof(in0_type)) == 0 &&
+            ((reinterpret_cast<uintptr_t>(in0_p) | reinterpret_cast<uintptr_t>(in1_p) |
+              reinterpret_cast<uintptr_t>(out0_p)) & 15) == 0)
+            hip_packed_rms_norm<<<rows, %(threads)d>>>(in0_p, in1_p, out0_p);
+        else
+        ''' % dict(width=width, threads=packed_threads) if packed else '')
+    return scalar + launch
+
+
+def _packed_source(width, threads, epsilon, single_round, weight_offset):
+    return r'''
+    __global__ __launch_bounds__(%(threads)d) static void hip_packed_rms_norm(
+            const in0_type* x, const in1_type* weight, out0_type* y) {
+        constexpr int width = %(width)d, threads = %(threads)d;
+        constexpr int pack = 16 / sizeof(in0_type);
+        constexpr int items = (width + threads * pack - 1) / (threads * pack);
+        const long long base = (long long)blockIdx.x * width;
+        const int tid = threadIdx.x;
+        __shared__ float sums[threads / 32];
+        float values[items][pack];
+        float sum = 0.f;
+        #pragma unroll
+        for (int j = 0; j < items; ++j) {
+            const int i = (tid + j * threads) * pack;
+            alignas(16) in0_type input[pack];
+            if (i + pack <= width)
+                __builtin_memcpy(input, __builtin_assume_aligned(x + base + i, 16), sizeof(input));
+            #pragma unroll
+            for (int k = 0; k < pack; ++k) {
+                float v = i + pack <= width ? float(input[k]) : 0.f;
+                values[j][k] = v;
+                sum += v * v;
+            }
+        }
+        for (int offset = warpSize / 2; offset; offset >>= 1)
+            sum += __shfl_down(sum, offset, warpSize);
+        if (tid %% warpSize == 0) sums[tid / warpSize] = sum;
+        __syncthreads();
+        sum = 0.f;
+        for (int g = 0; g < threads / warpSize; ++g) sum += sums[g];
+        const float inverse = rsqrtf(sum / width + %(epsilon).9ef);
+        #pragma unroll
+        for (int j = 0; j < items; ++j) {
+            const int i = (tid + j * threads) * pack;
+            if (i + pack <= width) {
+                alignas(16) in1_type scale[pack];
+                alignas(16) out0_type output[pack];
+                __builtin_memcpy(scale, __builtin_assume_aligned(weight + i, 16), sizeof(scale));
+                #pragma unroll
+                for (int k = 0; k < pack; ++k) {
+                    float normalized = values[j][k] * inverse;
+                    %(round_norm)s
+                    output[k] = out0_type(normalized * (%(offset)sfloat(scale[k])));
+                }
+                __builtin_memcpy(__builtin_assume_aligned(y + base + i, 16), output, sizeof(output));
+            }
+        }
+        return;
+    }
     ''' % dict(width=width, threads=threads, epsilon=float(epsilon),
-               normalized=normalized, finish=finish, gate_input=', in2_p' if gated else '',
-               gate_arg=', const in2_type* gate' if gated else '')
+               round_norm='' if single_round else 'normalized = float(in0_type(normalized));',
+               offset='1.f + ' if weight_offset else '')
 
 
 def rms_norm(x, weight, epsilon=1e-6):
