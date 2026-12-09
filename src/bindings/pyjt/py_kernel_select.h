@@ -52,6 +52,11 @@ bool kernel_cuda_has_no_candidates(const char* op);
 // True iff the candidate list for `op` on `backend` is empty (or `op` is unregistered).
 bool kernel_backend_has_no_candidates(const char* op, const char* backend);
 
+// True iff the candidate list for `op` on `backend` has exactly one unrestricted
+// registration whose implementation matches `(module_name, func_name)`.
+bool kernel_backend_sole_named_candidate(const char* op, const char* backend,
+                                         const char* module_name, const char* func_name);
+
 // True iff every CUDA candidate for `op` declines under `no_grad` via the
 // native `rms_training` rule (or `op` has no CUDA candidates).
 bool kernel_cuda_declines_no_grad_rms_training(const char* op);

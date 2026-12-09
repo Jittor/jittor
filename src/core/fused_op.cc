@@ -416,7 +416,8 @@ void FusedOp::prepare_fused_key(JK& jk) {
 void FusedOp::execute_fused_prepared(JK& jk) {
     if (PREDICT_BRANCH_NOT_TAKEN(jit_tier_mode() == 0) && tier0_try_execute_fused(this, jk))
         return;
-    if (jit_fused_ops.find_copy(jk.to_cstring(), (size_t)jk.size, context_owner)) {
+    if (jit_fused_ops.find_copy(jk.to_cstring(), (size_t)jk.size, context_owner)
+            && (use_nvrtc || !context_owner->nvrtc_kernel)) {
         // Take a reference under the cache lock, not a bare pointer: the cache
         // is bounded, and concurrent inserts or relay compiles may rehash or
         // evict entries.

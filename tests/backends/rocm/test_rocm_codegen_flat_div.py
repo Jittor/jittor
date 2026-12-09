@@ -74,8 +74,8 @@ def generated_sources(report):
 
 def test_scalar_flat_loop_lowers_live_divisor():
     # A genuinely flat loop has no column induction variable to substitute.
-    # Keep the vectorized path off to exercise the formerly unlowered case.
-    with jt.no_grad(), jt.profile_scope(enable_tuner=0, vectorize_flat_loops=0) as report:
+    # Keep the vectorized path and in-process HIPRTC off to inspect the hipcc codegen pass.
+    with jt.no_grad(), jt.profile_scope(enable_tuner=0, vectorize_flat_loops=0, use_nvrtc=0) as report:
         for width in (17, 29):
             a = np.arange(11 * width, dtype=np.float32).reshape(11, width)
             b = np.arange(width, dtype=np.float32) ** 2

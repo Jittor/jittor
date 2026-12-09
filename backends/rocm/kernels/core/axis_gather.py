@@ -14,6 +14,7 @@ _pending = OrderedDict()
 
 def supported(x, dim, index):
     return (2 <= x.ndim and index.numel() >= (1 << 14)
+            and 32 <= index.shape[-1] <= 2048
             and dtype_name(x.dtype) in ('float32', 'float16', 'bfloat16')
             and dtype_name(index.dtype) in ('int32', 'int64'))
 

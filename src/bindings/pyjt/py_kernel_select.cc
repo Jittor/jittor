@@ -7,6 +7,7 @@
 #include "ops/op_register.h"
 #include <cmath>
 #include <climits>
+#include <cstring>
 #include <stdexcept>
 
 namespace jittor {
@@ -541,6 +542,23 @@ bool kernel_backend_has_no_candidates(const char* op, const char* backend) {
     if (!kernel_op_registered(op)) return true;
     const auto& entries = lookup(op, backend);
     return entries.empty();
+}
+
+bool kernel_backend_sole_named_candidate(const char* op, const char* backend,
+                                         const char* module_name, const char* func_name) {
+    if (!candidates_fn || !registered_ops || !module_name || !func_name) return false;
+    if (!kernel_op_registered(op)) return false;
+    const auto& entries = lookup(op, backend);
+    if (entries.size() != 1 || entries[0].runtime_modes) return false;
+    PyObject* impl = entries[0].implementation;
+    if (!impl) return false;
+    PyObjHolder mod(PyObject_GetAttrString(impl, "__module__"));
+    PyObjHolder name(PyObject_GetAttrString(impl, "__name__"));
+    if (!mod.obj || !name.obj) { PyErr_Clear(); return false; }
+    const char* m = PyUnicode_AsUTF8(mod.obj);
+    const char* n = PyUnicode_AsUTF8(name.obj);
+    if (!m || !n) { PyErr_Clear(); return false; }
+    return std::strcmp(m, module_name) == 0 && std::strcmp(n, func_name) == 0;
 }
 
 bool kernel_cuda_declines_no_grad_rms_training(const char* op) {

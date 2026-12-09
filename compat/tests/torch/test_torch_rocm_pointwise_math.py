@@ -58,10 +58,14 @@ def test_rocm_gelu_cached_source_hooks_and_replay():
             hook.remove()
         result.sync()
         from jittor.backends.rocm.kernels.gelu import _inference_kernel
-        before = _inference_kernel.cache_info()
-        module(x).sync()
-        after = _inference_kernel.cache_info()
+        with jt.flag_scope(keep_graph=1):
+            graph_out = module(x)
+            graph_out.sync()
+            before = _inference_kernel.cache_info()
+            module(x).sync()
+            after = _inference_kernel.cache_info()
         assert after.hits > before.hits and after.misses == before.misses
+        np.testing.assert_array_equal(result.float().cpu().numpy(), graph_out.float().cpu().numpy())
         step = torch.compile(lambda t: torch.nn.functional.gelu(t, approximate='tanh'),
                              mode='reduce-overhead')
         saved = []

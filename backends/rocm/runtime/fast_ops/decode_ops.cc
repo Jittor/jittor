@@ -118,6 +118,17 @@ Layout4 layout(Var* v, int rank) {
     return result;
 }
 
+bool dense_channels_last(Var* v) {
+    if (v->shape.size() != 4 || v->storage_offset_bytes != 0) return false;
+    int64_t expected = 1;
+    for (int axis : {1, 3, 2, 0}) {
+        const int64_t len = v->shape[axis];
+        if (len <= 0 || (len > 1 && v->storage_stride(axis) != expected)) return false;
+        expected *= len;
+    }
+    return true;
+}
+
 bool wave64_device(int device) {
     // ROCm builds may also target wave32 devices. Do not run a wave64
     // reduction on one, and do not query properties on every launch.
@@ -311,6 +322,10 @@ PyObject* rocm_fast_cat2(PyObject* tensors, int64_t dim) {
     if (dim < 0 || dim >= rank || int(b->shape.size()) != rank) Py_RETURN_NONE;
     const bool dense = a->is_contiguous() && b->is_contiguous();
     if (!dense && rank > 4) Py_RETURN_NONE;
+    if (!dense && rank == 4 && dim == 1
+            && (dtype == ns_float16 || dtype == ns_bfloat16)
+            && dense_channels_last(a) && dense_channels_last(b))
+        Py_RETURN_NONE;
     Launch launch;
     if (!launch.ready(a) || !launch.ready(b)) Py_RETURN_NONE;
     NanoVector shape;

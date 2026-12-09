@@ -4,7 +4,7 @@ from pathlib import Path
 
 import jittor as jt
 from jittor._runtime import dispatch, step_capture
-from .kernels import single_query_attention
+from .kernels import concatenation as _concatenation, single_query_attention
 
 
 @lru_cache(maxsize=1)
@@ -38,6 +38,10 @@ _TRY = dispatch.try_dispatch
 _CONTEXT = dispatch.dispatch_context
 _SINGLE_QUERY = single_query_attention.inference
 _SINGLE_QUERY_SUPPORTS = single_query_attention.supported
+_CONCAT_GEOMETRY = _concatenation._geometry
+_CONCAT_CHANNEL_JOIN = _concatenation._channel_join
+_CONCAT_CL_MIN = _concatenation._CL_MIN_ELEMENTS
+_VAR_NUMEL = jt.Var.numel
 
 
 @lru_cache(maxsize=1)
@@ -80,6 +84,12 @@ def cat2(tensors, dim):
     a, b = tensors
     if (not isinstance(a, jt.Var) or not isinstance(b, jt.Var)
             or not a.is_finished or not b.is_finished or not eager_enabled()
+            or jt.code is not jt._native_code
+            or _concatenation._geometry is not _CONCAT_GEOMETRY
+            or _concatenation._channel_join is not _CONCAT_CHANNEL_JOIN
+            or _concatenation._CL_MIN_ELEMENTS != _CONCAT_CL_MIN
+            or getattr(type(a), 'numel', None) is not _VAR_NUMEL
+            or getattr(type(b), 'numel', None) is not _VAR_NUMEL
             or not _stock_dispatch() or not _stock_concat(dispatch.generation)):
         return None
     module = load()
