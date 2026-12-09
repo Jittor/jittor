@@ -7,7 +7,9 @@ import itertools
 import warnings
 import numpy as np
 from builtins import int as ori_int
+import jittor_core as _jittor_core
 from jittor_core import Var, ops
+_TRY_COLLECT_MODULE_PARAMS = getattr(_jittor_core, "_try_collect_module_params", None)
 from .hooks import _ModuleBackwardHooks, _RemovableHandle, grad_hooker
 
 #: jittor's flags object and the automatic-replay policy, bound on first use.
@@ -106,6 +108,7 @@ _VIEW_ROLES = {
 #: override it; only the implementations listed here are followed lazily, and
 #: any other override is left to walk its own subtree (see `_walk`).
 _WALK_CHILDREN = {}
+_SEQ_DFS = None
 
 
 def _walk(module, recurse=True, memo=None):
@@ -655,6 +658,14 @@ class Module:
                     seen.add(vid)
                     yield var
 
+    def _collect_param_vars_fast(self, recurse=True, leaf_reg=None):
+        """Fast C++ parameter collection; returns list, (list, unregistered), or None."""
+        fn = _TRY_COLLECT_MODULE_PARAMS
+        if fn is None:
+            return None
+        return fn(self, True if recurse else False, Module, Module.dfs, _SEQ_DFS,
+                  Module._var_roles, Module._var_attrs, leaf_reg)
+
     def parameters(self, recurse=True) -> List:
         ''' Returns a list of module parameters.
 
@@ -673,6 +684,9 @@ class Module:
             2.weight
             2.bias
         '''
+        fast = self._collect_param_vars_fast(recurse, None)
+        if fast is not None:
+            return fast
         return [v for _, v in self._named_vars("parameters", recurse)]
 
     def state_dict(self, to=None, recurse=True, destination=None, prefix="",

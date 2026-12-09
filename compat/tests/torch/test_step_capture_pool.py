@@ -309,3 +309,83 @@ def test_cudagraph_mark_step_begin_direct_output_and_default_snapshot_isolation(
     del runner, runner2, compiled_step, x_param, kept, y1, y2, y3, reused_x, c_loss, c_grad, e_loss, e_grad
     gc.collect()
     jt.gc()
+
+
+def test_step_capture_guarded_predicate_concat_scan_and_sdpa_mask():
+    """P4-1: concat + cumsum (fast_scan) causal mask guards & cuDNN _mask_terms capture cleanly."""
+    if not jt.has_cuda or not jt.core.graph_capture_supported():
+        pytest.skip("CUDA graph capture unavailable")
+    from jittor._runtime import step_capture as _step_capture
+
+    with jt.flag_scope(use_cuda=1):
+        def fn(q, k, v, pos_ids):
+            # Mirrors transformers 5.x masking_utils packed-sequence check (diff->concat + cumsum->fast_scan)
+            diffs = torch.cat([torch.ones_like(pos_ids[:, :1]), pos_ids[:, 1:] - pos_ids[:, :-1]], dim=-1)
+            is_packed = bool(_step_capture.guarded_predicate(((diffs <= 0).cumsum(-1) > 0).any()))
+            seq = q.shape[2]
+            idx = torch.arange(seq, device="cuda")
+            causal_mask = idx.unsqueeze(0) <= idx.unsqueeze(1)
+            attn_mask = causal_mask.unsqueeze(0).unsqueeze(0)
+            out = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+            return out + (1.0 if is_packed else 0.0)
+
+        q = torch.randn(1, 4, 32, 64, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn(1, 4, 32, 64, device="cuda", dtype=torch.bfloat16)
+        v = torch.randn(1, 4, 32, 64, device="cuda", dtype=torch.bfloat16)
+        pos = torch.arange(32, device="cuda", dtype=torch.int64).unsqueeze(0)
+        jt.sync_all(True)
+
+        with torch.no_grad():
+            ref = fn(q, k, v, pos).float().cpu().numpy()
+            runner = torch.compile(fn, mode="reduce-overhead")
+            for _ in range(6):
+                torch.compiler.cudagraph_mark_step_begin()
+                got = runner(q, k, v, pos)
+            assert runner.stats["graph"] > 0 and runner.refused is None, f"stats={runner.stats}, refused={runner.refused}"
+            np.testing.assert_allclose(got.float().cpu().numpy(), ref, rtol=2e-2, atol=2e-2)
+            # Also verify _mask_terms stays on the cuDNN path when tracing() is active without _ACTIVE
+            # (auto_graph_replay / none mode), instead of returning (None, None).
+            from jittor.backends.cuda.kernels.nn import cudnn_attention_cuda as _cudnn_attn
+            idx = torch.arange(32, device="cuda")
+            causal_mask = (idx.unsqueeze(0) <= idx.unsqueeze(1)).unsqueeze(0).unsqueeze(0)
+            _step_capture._TRACING[0] += 1
+            try:
+                bias, live = _cudnn_attn._mask_terms(
+                    causal_mask, tuple(q.shape), tuple(k.shape), q.dtype,
+                    causal=False, check_absorbed=True, replace_infinity=True,
+                )
+            finally:
+                _step_capture._TRACING[0] -= 1
+            assert bias is not None and live is not None
+            runner.invalidate()
+        del runner, q, k, v, pos, got
+    gc.collect()
+    jt.gc()
+
+
+def test_step_capture_orthogonal_reductions_and_precompiled_reduce():
+    """P4-4: orthogonal sibling reductions do not fuse into atomicAdd and run precompiled under StepCapture."""
+    if not jt.has_cuda or not jt.core.graph_capture_supported():
+        pytest.skip("CUDA graph capture unavailable")
+
+    with jt.flag_scope(use_cuda=1):
+        def fn(x):
+            s = x.sum(dim=-1)
+            m = x.mean(dim=1)
+            idx = x.argmax(dim=-1)
+            return s + m + idx.to(x.dtype) * 1e-4
+
+        pool = [torch.randn(4, 64, 64, device="cuda", dtype=torch.float32) for _ in range(3)]
+        jt.sync_all(True)
+        with torch.no_grad():
+            refs = [fn(x).cpu().numpy() for x in pool]
+            runner = torch.compile(fn, mode="reduce-overhead")
+            for i in range(6):
+                torch.compiler.cudagraph_mark_step_begin()
+                got = runner(pool[i % 3])
+                np.testing.assert_allclose(got.cpu().numpy(), refs[i % 3], rtol=1e-4, atol=1e-4)
+            assert runner.stats["graph"] > 0 and runner.refused is None, f"stats={runner.stats}, refused={runner.refused}"
+            runner.invalidate()
+        del runner, pool, got
+    gc.collect()
+    jt.gc()

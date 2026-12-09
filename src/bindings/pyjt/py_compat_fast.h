@@ -395,6 +395,22 @@ PyObject* cuda_eager_scatter_inplace(PyObject* x_obj, int dim, PyObject* idx_obj
 // @pyjt(_try_cuda_eager_fused_adamw)
 bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta1,
     double beta2, double weight_decay, double eps);
+// Direct eager precompiled CUDA multi-tensor L2 clip_grad_norm_.
+// Returns (total_norm_scalar, out_dtype_kind) on success, or None to fall back.
+// @pyjt(_try_cuda_eager_clip_grad_norm)
+PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
+    double eps, PyObject* result_type);
+// Direct eager CUDA contiguous tensor clone via stream-ordered D2D memcpy.
+// @pyjt(_cuda_eager_clone)
+PyObject* cuda_eager_clone(PyObject* x_obj, PyObject* result_type);
+// Fast C++ DFS collection of deduplicated Module parameter Vars matching
+// Module._iter_param_vars() semantics. Returns a list of parameter Vars (or
+// (params, unregistered) when leaf_reg is provided and has missing entries),
+// or None when any visited module uses custom dfs/_var_roles/_var_attrs.
+// @pyjt(_try_collect_module_params)
+PyObject* try_collect_module_params(PyObject* root, bool recurse,
+    PyObject* module_cls, PyObject* module_dfs, PyObject* seq_dfs,
+    PyObject* default_roles, PyObject* default_attrs, PyObject* leaf_reg);
 // @pyjt(_cuda_upload_packed_slices_i64)
 PyObject* cuda_upload_packed_slices_i64(PyObject* arr_obj, PyObject* bounds_obj,
     PyObject* tensor_type, int dev_id);

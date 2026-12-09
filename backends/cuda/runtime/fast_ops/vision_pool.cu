@@ -744,6 +744,142 @@ __global__ __launch_bounds__(256) void k_resize_nearest_2x_16f(
     }
 }
 
+__global__ __launch_bounds__(256) void k_resize_bilinear_2x_f32(
+    const float* __restrict__ xp, float* __restrict__ yp,
+    int64_t NC, int64_t H, int64_t W
+) {
+    const int64_t ow4_n = W >> 1;
+    const int64_t ow4 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t ih = static_cast<int64_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (ow4 >= ow4_n || ih >= H) return;
+    const int64_t HW = H * W;
+    const int64_t oW = W << 1;
+    const int64_t oHW = (H << 1) * oW;
+    const int64_t ih_up = (ih > 0) ? (ih - 1) : 0;
+    const int64_t ih_dn = (ih + 1 < H) ? (ih + 1) : (H - 1);
+    const float w_self_top = (ih == 0) ? 1.0f : 0.75f;
+    const float w_up = (ih == 0) ? 0.0f : 0.25f;
+    const float w_self_bot = (ih == H - 1) ? 1.0f : 0.75f;
+    const float w_dn = (ih == H - 1) ? 0.0f : 0.25f;
+    const int64_t iw0 = ow4 << 1;
+    const bool has_left = (ow4 > 0);
+    const bool has_right = (ow4 + 1 < ow4_n);
+    for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
+        const float* base = xp + nc * HW;
+        const float* r_up = base + ih_up * W;
+        const float* r_mid = base + ih * W;
+        const float* r_dn = base + ih_dn * W;
+        float2 u2 = reinterpret_cast<const float2*>(r_up)[ow4];
+        float2 m2 = reinterpret_cast<const float2*>(r_mid)[ow4];
+        float2 d2 = reinterpret_cast<const float2*>(r_dn)[ow4];
+        float ul = has_left ? r_up[iw0 - 1] : u2.x;
+        float ml = has_left ? r_mid[iw0 - 1] : m2.x;
+        float dl = has_left ? r_dn[iw0 - 1] : d2.x;
+        float ur = has_right ? r_up[iw0 + 2] : u2.y;
+        float mr = has_right ? r_mid[iw0 + 2] : m2.y;
+        float dr = has_right ? r_dn[iw0 + 2] : d2.y;
+
+        float t0 = w_self_top * ml + w_up * ul;
+        float t1 = w_self_top * m2.x + w_up * u2.x;
+        float t2 = w_self_top * m2.y + w_up * u2.y;
+        float t3 = w_self_top * mr + w_up * ur;
+        float4 ot = make_float4(
+            has_left ? (t0 * 0.25f + t1 * 0.75f) : t1,
+            t1 * 0.75f + t2 * 0.25f,
+            t1 * 0.25f + t2 * 0.75f,
+            has_right ? (t2 * 0.75f + t3 * 0.25f) : t2);
+        reinterpret_cast<float4*>(yp + nc * oHW + (ih << 1) * oW)[ow4] = ot;
+
+        float b0 = w_dn * dl + w_self_bot * ml;
+        float b1 = w_dn * d2.x + w_self_bot * m2.x;
+        float b2 = w_dn * d2.y + w_self_bot * m2.y;
+        float b3 = w_dn * dr + w_self_bot * mr;
+        float4 ob = make_float4(
+            has_left ? (b0 * 0.25f + b1 * 0.75f) : b1,
+            b1 * 0.75f + b2 * 0.25f,
+            b1 * 0.25f + b2 * 0.75f,
+            has_right ? (b2 * 0.75f + b3 * 0.25f) : b2);
+        reinterpret_cast<float4*>(yp + nc * oHW + ((ih << 1) + 1) * oW)[ow4] = ob;
+    }
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ float load16_f32(uint16_t bits) {
+    return IS_BF16 ? bf16_bits_to_f32(bits) : fp16_bits_to_f32(bits);
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ uint32_t pack2_16f(float a, float b) {
+    uint32_t lo = IS_BF16 ? f32_to_bf16_bits(a) : f32_to_fp16_bits(a);
+    uint32_t hi = IS_BF16 ? f32_to_bf16_bits(b) : f32_to_fp16_bits(b);
+    return lo | (hi << 16);
+}
+
+template <bool IS_BF16>
+__global__ __launch_bounds__(256) void k_resize_bilinear_2x_16f(
+    const uint16_t* __restrict__ xp, uint16_t* __restrict__ yp,
+    int64_t NC, int64_t H, int64_t W
+) {
+    const int64_t ow8_n = W >> 2;
+    const int64_t ow8 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t ih = static_cast<int64_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (ow8 >= ow8_n || ih >= H) return;
+    const int64_t HW = H * W;
+    const int64_t oW = W << 1;
+    const int64_t oHW = (H << 1) * oW;
+    const int64_t ih_up = (ih > 0) ? (ih - 1) : 0;
+    const int64_t ih_dn = (ih + 1 < H) ? (ih + 1) : (H - 1);
+    const float w_self_top = (ih == 0) ? 1.0f : 0.75f;
+    const float w_up = (ih == 0) ? 0.0f : 0.25f;
+    const float w_self_bot = (ih == H - 1) ? 1.0f : 0.75f;
+    const float w_dn = (ih == H - 1) ? 0.0f : 0.25f;
+    const int64_t iw0 = ow8 << 2;
+    const bool has_left = (ow8 > 0);
+    const bool has_right = (ow8 + 1 < ow8_n);
+    auto load_row6 = [&](const uint16_t* r, float out[6]) {
+        uint2 v = reinterpret_cast<const uint2*>(r)[ow8];
+        uint16_t b0 = static_cast<uint16_t>(v.x & 0xffffu);
+        uint16_t b1 = static_cast<uint16_t>(v.x >> 16);
+        uint16_t b2 = static_cast<uint16_t>(v.y & 0xffffu);
+        uint16_t b3 = static_cast<uint16_t>(v.y >> 16);
+        out[0] = load16_f32<IS_BF16>(has_left ? r[iw0 - 1] : b0);
+        out[1] = load16_f32<IS_BF16>(b0);
+        out[2] = load16_f32<IS_BF16>(b1);
+        out[3] = load16_f32<IS_BF16>(b2);
+        out[4] = load16_f32<IS_BF16>(b3);
+        out[5] = load16_f32<IS_BF16>(has_right ? r[iw0 + 4] : b3);
+    };
+    auto horiz_pack = [&](const float t[6]) -> uint4 {
+        float o0 = has_left ? (t[0] * 0.25f + t[1] * 0.75f) : t[1];
+        float o1 = t[1] * 0.75f + t[2] * 0.25f;
+        float o2 = t[1] * 0.25f + t[2] * 0.75f;
+        float o3 = t[2] * 0.75f + t[3] * 0.25f;
+        float o4 = t[2] * 0.25f + t[3] * 0.75f;
+        float o5 = t[3] * 0.75f + t[4] * 0.25f;
+        float o6 = t[3] * 0.25f + t[4] * 0.75f;
+        float o7 = has_right ? (t[4] * 0.75f + t[5] * 0.25f) : t[4];
+        return make_uint4(
+            pack2_16f<IS_BF16>(o0, o1),
+            pack2_16f<IS_BF16>(o2, o3),
+            pack2_16f<IS_BF16>(o4, o5),
+            pack2_16f<IS_BF16>(o6, o7));
+    };
+    for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
+        const uint16_t* base = xp + nc * HW;
+        float up[6], mid[6], dn[6], top[6], bot[6];
+        load_row6(base + ih_up * W, up);
+        load_row6(base + ih * W, mid);
+        load_row6(base + ih_dn * W, dn);
+        #pragma unroll
+        for (int c = 0; c < 6; ++c) {
+            top[c] = w_self_top * mid[c] + w_up * up[c];
+            bot[c] = w_dn * dn[c] + w_self_bot * mid[c];
+        }
+        reinterpret_cast<uint4*>(yp + nc * oHW + (ih << 1) * oW)[ow8] = horiz_pack(top);
+        reinterpret_cast<uint4*>(yp + nc * oHW + ((ih << 1) + 1) * oW)[ow8] = horiz_pack(bot);
+    }
+}
+
 template <int DTYPE, int MODE>
 __global__ __launch_bounds__(256) void k_resize_2d_t(
     const void* __restrict__ xp, void* __restrict__ yp,
@@ -1208,6 +1344,40 @@ void cuda_fast_resize_2d_t(
 ) {
     int64_t NC = N * C;
     if (NC <= 0 || oH <= 0 || oW <= 0) return;
+    if (mode == 0 && !align_corners && !tf_mode && oH == H * 2 && oW == W * 2
+            && is_aligned16(x) && is_aligned16(y)) {
+        if (dtype_id == 0 && W >= 2 && (W & 1) == 0) {
+            int64_t ow4_n = W >> 1;
+            unsigned bx = (ow4_n <= 8) ? 8u : ((ow4_n <= 16) ? 16u : 32u);
+            unsigned by = 256u / bx;
+            dim3 block(bx, by);
+            dim3 grid(static_cast<unsigned>((ow4_n + bx - 1) / bx),
+                      static_cast<unsigned>((H + by - 1) / by),
+                      static_cast<unsigned>(std::min<int64_t>(NC, 65535)));
+            k_resize_bilinear_2x_f32<<<grid, block, 0, cudaStreamPerThread>>>(
+                static_cast<const float*>(x), static_cast<float*>(y), NC, H, W);
+            checkCudaErrors(cudaGetLastError());
+            return;
+        }
+        if ((dtype_id == 1 || dtype_id == 2) && W >= 4 && (W & 3) == 0) {
+            int64_t ow8_n = W >> 2;
+            unsigned bx = (ow8_n <= 8) ? 8u : ((ow8_n <= 16) ? 16u : 32u);
+            unsigned by = 256u / bx;
+            dim3 block(bx, by);
+            dim3 grid(static_cast<unsigned>((ow8_n + bx - 1) / bx),
+                      static_cast<unsigned>((H + by - 1) / by),
+                      static_cast<unsigned>(std::min<int64_t>(NC, 65535)));
+            if (dtype_id == 1) {
+                k_resize_bilinear_2x_16f<false><<<grid, block, 0, cudaStreamPerThread>>>(
+                    static_cast<const uint16_t*>(x), static_cast<uint16_t*>(y), NC, H, W);
+            } else {
+                k_resize_bilinear_2x_16f<true><<<grid, block, 0, cudaStreamPerThread>>>(
+                    static_cast<const uint16_t*>(x), static_cast<uint16_t*>(y), NC, H, W);
+            }
+            checkCudaErrors(cudaGetLastError());
+            return;
+        }
+    }
     if ((mode == 1 || mode == 2) && oH == H * 2 && oW == W * 2 && is_aligned16(x) && is_aligned16(y)) {
         if (dtype_id == 0 && (W & 1) == 0) {
             int64_t ow4_n = W >> 1;

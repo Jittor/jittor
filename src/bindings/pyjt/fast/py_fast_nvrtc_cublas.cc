@@ -69,8 +69,13 @@ void run_eager_binary(Var* const* inputs, Var* out, const NativeCudaCode& kernel
 }
 
 void run_eager_gelu(Var* const* inputs, Var* out, const NativeCudaCode& kernel) {
-    cuda_fast_unary_f32(static_cast<FastUnaryOp>(kernel.first), inputs[0]->ptr<float>(),
-        out->ptr<float>(), out->num, 0, 0, 0);
+    if (out->dtype() == ns_float32) {
+        cuda_fast_unary_f32(static_cast<FastUnaryOp>(kernel.first), inputs[0]->ptr<float>(),
+            out->ptr<float>(), out->num, 0, 0, 0);
+    } else {
+        cuda_fast_unary_16f(static_cast<FastUnaryOp>(kernel.first), inputs[0]->mem_ptr,
+            out->mem_ptr, out->num, 0, 0, 0, out->dtype() == ns_bfloat16 ? 1 : 0);
+    }
 }
 
 void run_eager_layer_norm(Var* const* inputs, Var* out, const NativeCudaCode& kernel) {

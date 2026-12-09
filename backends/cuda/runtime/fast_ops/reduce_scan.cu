@@ -628,6 +628,94 @@ static void dispatch_reduce_fp(const void* x, void* out, int64_t rows, int64_t w
     }
 }
 
+template <int DTYPE, int OP>
+__global__ __launch_bounds__(256) void k_reduce_strided_fp(
+    const void* __restrict__ xp, void* __restrict__ out,
+    int64_t outer, int64_t dim_size, int64_t inner
+) {
+    __shared__ float s[8][33];
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int64_t col_tiles = (inner + 31) >> 5;
+    const int64_t total_tiles = outer * col_tiles;
+    const int64_t stride_o = dim_size * inner;
+    const int active_w = (dim_size < 8) ? static_cast<int>(dim_size) : 8;
+
+    for (int64_t tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
+        const int64_t o = tile / col_tiles;
+        const int64_t col = ((tile - o * col_tiles) << 5) + tx;
+        if (col < inner) {
+            const int64_t base = o * stride_o + col;
+            if constexpr (OP == 0 || OP == 1) {
+                float acc = 0.0f;
+                for (int64_t k = ty; k < dim_size; k += 8) {
+                    acc += load_elem_f32<DTYPE>(xp, base + k * inner);
+                }
+                s[ty][tx] = acc;
+            } else if constexpr (OP == 2) {
+                float acc = -CUDART_INF_F;
+                for (int64_t k = ty; k < dim_size; k += 8) {
+                    float v = load_elem_f32<DTYPE>(xp, base + k * inner);
+                    acc = (isnan(v) || isnan(acc)) ? __int_as_float(0x7fc00000) : (v > acc ? v : acc);
+                }
+                s[ty][tx] = acc;
+            } else {
+                float acc = CUDART_INF_F;
+                for (int64_t k = ty; k < dim_size; k += 8) {
+                    float v = load_elem_f32<DTYPE>(xp, base + k * inner);
+                    acc = (isnan(v) || isnan(acc)) ? __int_as_float(0x7fc00000) : (v < acc ? v : acc);
+                }
+                s[ty][tx] = acc;
+            }
+        }
+        __syncthreads();
+        if (ty == 0 && col < inner) {
+            float res = s[0][tx];
+            if constexpr (OP == 0 || OP == 1) {
+                #pragma unroll
+                for (int w = 1; w < 8; ++w) {
+                    if (w < active_w) res += s[w][tx];
+                }
+                if constexpr (OP == 1) res /= static_cast<float>(dim_size);
+            } else if constexpr (OP == 2) {
+                #pragma unroll
+                for (int w = 1; w < 8; ++w) {
+                    if (w < active_w) {
+                        float v = s[w][tx];
+                        res = (isnan(v) || isnan(res)) ? __int_as_float(0x7fc00000) : (v > res ? v : res);
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int w = 1; w < 8; ++w) {
+                    if (w < active_w) {
+                        float v = s[w][tx];
+                        res = (isnan(v) || isnan(res)) ? __int_as_float(0x7fc00000) : (v < res ? v : res);
+                    }
+                }
+            }
+            store_elem_f32<DTYPE>(out, o * inner + col, res);
+        }
+        __syncthreads();
+    }
+}
+
+template <int DTYPE>
+static void dispatch_reduce_strided_fp(
+    const void* x, void* out, int64_t outer, int64_t dim_size, int64_t inner, int op
+) {
+    int64_t col_tiles = (inner + 31) >> 5;
+    int blocks = static_cast<int>(std::min<int64_t>(outer * col_tiles, 65535));
+    dim3 block(32, 8);
+    switch (op) {
+        case 0: k_reduce_strided_fp<DTYPE, 0><<<blocks, block, 0, cudaStreamPerThread>>>(x, out, outer, dim_size, inner); break;
+        case 1: k_reduce_strided_fp<DTYPE, 1><<<blocks, block, 0, cudaStreamPerThread>>>(x, out, outer, dim_size, inner); break;
+        case 2: k_reduce_strided_fp<DTYPE, 2><<<blocks, block, 0, cudaStreamPerThread>>>(x, out, outer, dim_size, inner); break;
+        case 3: k_reduce_strided_fp<DTYPE, 3><<<blocks, block, 0, cudaStreamPerThread>>>(x, out, outer, dim_size, inner); break;
+        default: break;
+    }
+}
+
 template <typename InT, typename OutT, int OP>
 __global__ void k_reduce_int_warp(
     const InT* __restrict__ xp, OutT* __restrict__ out, int64_t rows, int64_t width
@@ -1204,6 +1292,17 @@ void cuda_fast_reduce_lastdim(
             else if (op == 3) k_reduce_int_warp<int64_t, int64_t, 3><<<blocks, 256, 0, cudaStreamPerThread>>>(ix, io, rows, width);
         }
     }
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_fast_reduce_strided(
+    const void* x, void* out, int64_t outer, int64_t dim_size, int64_t inner,
+    int op, int dtype_id
+) {
+    if (outer <= 0 || dim_size <= 0 || inner <= 0 || op < 0 || op > 3) return;
+    if (dtype_id == 0)      dispatch_reduce_strided_fp<0>(x, out, outer, dim_size, inner, op);
+    else if (dtype_id == 1) dispatch_reduce_strided_fp<1>(x, out, outer, dim_size, inner, op);
+    else if (dtype_id == 2) dispatch_reduce_strided_fp<2>(x, out, outer, dim_size, inner, op);
     checkCudaErrors(cudaGetLastError());
 }
 
