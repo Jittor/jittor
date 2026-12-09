@@ -103,6 +103,87 @@ bool join_tensor_type_unchanged(PyObject* value, PyObject* types) {
     return true;
 }
 
+#if PY_VERSION_HEX >= 0x03090000
+// A native implementation of the dense inference provider, not a new
+// selection rule. The dispatcher still owns provider selection, and the
+// original provider owns unusual layouts, signatures and capture.
+PyObject* rocm_silu_provider_call(PyObject* state, PyObject* const* args,
+                                  Py_ssize_t nargs, PyObject* kwnames) {
+    auto fallback = [&]() {
+        return PyObject_Vectorcall(PyTuple_GET_ITEM(state, 0), args, size_t(nargs), kwnames);
+    };
+    if (nargs != 1 || (kwnames && PyTuple_GET_SIZE(kwnames))
+            || !runtime_flag_no_grad() || amp_reg || keep_graph
+            || !runtime_flag_use_cuda() || accelerator_backend_id() != BackendId::Rocm)
+        return fallback();
+    try {
+        GraphEntryScope entry{true};
+        auto* x = args[0];
+        if (!is_var(x) || !GET_INITED_FLAG(VarHolder, 1, x)
+                || !bound_tensor_type_unchanged(x, PyTuple_GET_ITEM(state, 2)))
+            return fallback();
+        auto** dict = _PyObject_GetDictPtr(x);
+        if (!dict || (*dict && PyDict_GET_SIZE(*dict))) return fallback();
+        auto* checks = PyTuple_GET_ITEM(state, 1);
+        for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(checks); ++i) {
+            auto* row = PyTuple_GET_ITEM(checks, i);
+            if (PyDict_GetItem(PyTuple_GET_ITEM(row, 0), PyTuple_GET_ITEM(row, 1))
+                    != PyTuple_GET_ITEM(row, 2)) return fallback();
+        }
+        PyObjHolder capture;
+        capture.obj = PyObject_CallNoArgs(PyTuple_GET_ITEM(state, 3));
+        if (!capture.obj) return nullptr;
+        int tracing = PyObject_IsTrue(capture.obj);
+        if (tracing < 0) return nullptr;
+        if (tracing || graph_capture_active() || state_capture_active()) return fallback();
+        auto* holder = GET_RAW_PTR(VarHolder, x);
+        auto* v = holder->var;
+        auto dtype = v->dtype();
+        if ((dtype != ns_float32 && dtype != ns_bfloat16 && dtype != ns_float16)
+                || v->num < 1024 || v->num > INT_MAX || !v->is_contiguous()
+                || v->storage_offset_bytes || holder->has_view_provenance()
+                || !v->placement.explicit_backend || v->placement.device.backend != BackendId::Rocm
+                || v->device_id != current_device()) return fallback();
+        auto request = frontend_placement_request();
+        if (request.explicit_backend && request != v->placement) return fallback();
+        PyTensorFrontendScope scope(x, nullptr, 0, false);
+        PyObjHolder frontend(current_tensor_frontend_type());
+        if (frontend.obj != reinterpret_cast<PyObject*>(Py_TYPE(x))) return fallback();
+        // The provider's fixed source is shared across shapes. The compiled
+        // ABI depends on rank and dtype; CodeOp separately checks math/index policy.
+        const auto* token = static_cast<const string*>(PyCapsule_GetPointer(
+            PyTuple_GET_ITEM(state, 4), "jittor.rocm_silu_source"));
+        if (!token) return nullptr;
+        static std::map<std::tuple<const string*, int, uint32>, std::shared_ptr<CodeEntrySlot>> slots;
+        auto key = std::make_tuple(token, int(v->shape.size()), uint32(dtype));
+        auto slot = slots.find(key);
+        if (slot == slots.end()) {
+            if (slots.size() >= 128) slots.clear();
+            slot = slots.emplace(key, std::make_shared<CodeEntrySlot>()).first;
+        }
+        v = holder->grad_input();
+        auto out = make_rocm_join_code(v->shape, dtype, {v}, nullptr, token,
+            {}, {}, "rocm", slot->second, {}, "", {}, "");
+        out->set_stop_grad();
+        PyObjHolder result(make_py_var_typed(Py_TYPE(x), move(out), true));
+        if (!result.obj) return nullptr;
+        auto* output = GET_RAW_PTR(VarHolder, result.obj);
+        PyObjHolder input_ptr(PyLong_FromLongLong(holder->var_ptr()));
+        PyObjHolder input_version(to_py_object(holder->saved_storage_version()));
+        PyObjHolder output_ptr(PyLong_FromLongLong(output->var_ptr()));
+        PyObjHolder output_version(to_py_object(output->saved_storage_version()));
+        if (!input_ptr.obj || !input_version.obj || !output_ptr.obj || !output_version.obj) return nullptr;
+        PyObjHolder tag(PyTuple_Pack(5, x, input_ptr.obj, input_version.obj,
+            output_ptr.obj, output_version.obj));
+        if (!tag.obj || PyObject_SetAttrString(result.obj, "_jt_silu_operand", tag.obj) < 0) return nullptr;
+        return result.release();
+    } catch (const std::exception& error) {
+        if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+        return nullptr;
+    }
+}
+#endif
+
 bool rocm_join_owners_match() {
     if (!rocm_join_state || !tracing_fn) return false;
     PyObject* checks = PyTuple_GET_ITEM(rocm_join_state, 0);
@@ -199,6 +280,47 @@ PyObject* bind_rocm_clone(PyObject* tensor_type, PyObject* fallback) {
     return function.obj ? PyInstanceMethod_New(function.obj) : nullptr;
 #else
     (void)tensor_type; (void)fallback;
+    Py_RETURN_NONE;
+#endif
+}
+
+PyObject* bind_rocm_silu_provider(PyObject* fallback, PyObject* checks, PyObject* types,
+                                  PyObject* tracing, PyObject* header, PyObject* source) {
+#if defined(IS_ROCM) && PY_VERSION_HEX >= 0x03090000
+    USER_CHECK(PyCallable_Check(fallback) && PyCallable_Check(tracing)
+            && PyTuple_CheckExact(checks) && PyTuple_CheckExact(types)
+            && PyUnicode_CheckExact(header) && PyUnicode_CheckExact(source))
+        << "invalid ROCm SiLU bindings";
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(checks); ++i) {
+        auto* row = PyTuple_GET_ITEM(checks, i);
+        USER_CHECK(PyTuple_CheckExact(row) && PyTuple_GET_SIZE(row) == 3
+            && PyDict_CheckExact(PyTuple_GET_ITEM(row, 0))) << "invalid ROCm SiLU owner";
+    }
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(types); ++i) {
+        auto* row = PyTuple_GET_ITEM(types, i);
+        USER_CHECK(PyTuple_CheckExact(row) && PyTuple_GET_SIZE(row) == 2
+            && PyType_Check(PyTuple_GET_ITEM(row, 0)) && PyTuple_CheckExact(PyTuple_GET_ITEM(row, 1)))
+            << "invalid ROCm SiLU type";
+        auto* slots = PyTuple_GET_ITEM(row, 1);
+        for (Py_ssize_t j = 0; j < PyTuple_GET_SIZE(slots); ++j) {
+            auto* slot = PyTuple_GET_ITEM(slots, j);
+            USER_CHECK(PyTuple_CheckExact(slot) && PyTuple_GET_SIZE(slot) == 2
+                && PyUnicode_CheckExact(PyTuple_GET_ITEM(slot, 0))) << "invalid ROCm SiLU slot";
+        }
+    }
+    const char* h = PyUnicode_AsUTF8(header);
+    const char* s = PyUnicode_AsUTF8(source);
+    if (!h || !s) return nullptr;
+    const auto& token = code_source_token(h, s);
+    PyObjHolder capsule(PyCapsule_New(const_cast<string*>(&token), "jittor.rocm_silu_source", nullptr));
+    if (!capsule.obj) return nullptr;
+    PyObjHolder state(PyTuple_Pack(5, fallback, checks, types, tracing, capsule.obj));
+    if (!state.obj) return nullptr;
+    static PyMethodDef method = {"silu", reinterpret_cast<PyCFunction>(rocm_silu_provider_call),
+        METH_FASTCALL | METH_KEYWORDS, "Dense ROCm inference SiLU provider."};
+    return PyCFunction_NewEx(&method, state.obj, nullptr);
+#else
+    (void)fallback; (void)checks; (void)types; (void)tracing; (void)header; (void)source;
     Py_RETURN_NONE;
 #endif
 }
@@ -308,10 +430,10 @@ PyObject* try_rocm_join(PyObject** items, Py_ssize_t count, vector<Var*>& vars,
     }
     // Existing CodeOps hold the slot across binding changes. Each launch still
     // reads live shape and storage from the current graph operands.
-    unique_ptr<VarHolder> out(new VarHolder(make_rocm_join_code(output_shape, dtype, vector<Var*>(vars),
-        nullptr, source->second, {}, {}, "rocm", entry->second, {}, "", {}, "")));
-    out->stop_grad();
-    return to_py_object<VarHolder*>(out.release());
+    auto out = make_rocm_join_code(output_shape, dtype, vector<Var*>(vars),
+        nullptr, source->second, {}, {}, "rocm", entry->second, {}, "", {}, "");
+    out->set_stop_grad();
+    return make_py_var_typed(Py_TYPE(items[0]), move(out), true);
 #endif
 }
 

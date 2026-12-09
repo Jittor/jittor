@@ -1928,6 +1928,40 @@ def _rocm_int8_dispatch_bindings(dispatch):
     )
 
 
+def _bind_rocm_silu_provider(nn):
+    """Keep the registered lazy provider; accelerate its dense no-grad body."""
+    import inspect
+    from jittor._runtime import step_capture
+    from jittor.backends.rocm.kernels import hard_activation, pointwise
+
+    # The provider can be shared by multiple frontends. Do not stack bindings.
+    fallback = hard_activation.silu
+    if (not inspect.isfunction(fallback)
+            or fallback.__module__ != hard_activation.__name__
+            or fallback.__name__ != 'silu'):
+        return
+    if jt.code is not jt._native_code:
+        return
+    checks = [(vars(module), name, getattr(module, name))
+              for module, names in (
+                  (jt, ('code', '_native_code')),
+                  (step_capture, ('tracing',)),
+                  (pointwise, ('activation', '_code', '_source', '_output_requires_grad',
+                               '_stop_grad_outputs')),
+              ) for name in names]
+    attrs = ('dtype', 'shape', 'numel', '_storage_is_contiguous', '_storage_offset',
+             'stop_grad', 'var_ptr', '_saved_storage_version', '__getattribute__',
+             '__setattr__', '__torch_function__', '_torch_wrapper_meta')
+    kinds = (jt.Var, nn.Module._frontend_tensor_type)
+    types = tuple((kind, tuple((name, inspect.getattr_static(kind, name, None))
+                              for name in attrs)) for kind in dict.fromkeys(kinds))
+    header, source = pointwise._source(('silu',), False)
+    fast = jt.core._bind_rocm_silu_provider(fallback, tuple(checks), types,
+                                           step_capture.tracing, header, source)
+    if fast is not None:
+        hard_activation.silu = fast
+
+
 def _install_module_methods(nn, registry=None):
     """Bind the torch-compatible ``nn.Module`` methods; all are module level.
 
@@ -1946,6 +1980,7 @@ def _install_module_methods(nn, registry=None):
         from .rms_contract import bind_tensor_contract
         bind_tensor_contract(get_install_context(jt))
         _bind_rocm_clip_l2()
+        _bind_rocm_silu_provider(nn)
 
     # A fresh install re-reads the pipelining env var and forgets any threshold a
     # previous one had been asked for.

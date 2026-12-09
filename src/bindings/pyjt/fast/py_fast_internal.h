@@ -54,6 +54,10 @@ DECLARE_FLAG(int, keep_graph);
 DECLARE_FLAG(string, nvcc_path);
 #endif
 
+// @pyjt(_bind_rocm_silu_provider)
+PyObject* bind_rocm_silu_provider(PyObject* fallback, PyObject* checks, PyObject* types,
+                                  PyObject* tracing, PyObject* header, PyObject* source);
+
 namespace compat_fast_detail {
 
 // Shared state bound by compat_fast_bind / compat_eager_arithmetic

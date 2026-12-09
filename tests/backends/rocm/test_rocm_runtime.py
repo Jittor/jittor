@@ -299,6 +299,54 @@ with torch.no_grad(), forbid_backend_fallbacks():
     assert result.returncode == 0, result.stdout
 
 
+def test_rocm_native_silu_provider_under_torch_shim():
+    from _helpers.child_process import run_child_script
+    result = run_child_script(r'''
+import cProfile
+import numpy as np
+import types
+import jittor as jt
+import torch
+from jittor._runtime import forbid_backend_fallbacks
+from jittor._runtime.dispatch import override_kernel
+from jittor.backends.rocm.kernels import hard_activation, pointwise
+
+assert isinstance(hard_activation.silu, types.BuiltinFunctionType)
+with torch.no_grad(), forbid_backend_fallbacks():
+    for shape in ((3, 513), (2, 4, 256), (3, 769)):
+        for dtype in (torch.float32, torch.bfloat16, torch.float16):
+            x = torch.tensor(np.linspace(-4, 4, np.prod(shape), dtype=np.float32)
+                             .reshape(shape), device='cuda', dtype=dtype)
+            expected = hard_activation.hard_activation(x, 'silu')
+            prof = cProfile.Profile()
+            with prof:
+                actual = torch.nn.functional.silu(x)
+            assert pointwise._code.__code__ not in {entry.code for entry in prof.getstats()}
+            assert type(actual) is torch.Tensor and not actual.requires_grad
+            assert actual._jt_silu_operand[0] is x
+            actual.sync()
+            assert actual.location() == 'device'
+            np.testing.assert_array_equal(actual.float().cpu().numpy(),
+                                          expected.float().cpu().numpy())
+            with override_kernel('nn.silu.inference', 'rocm', lambda x: x + 1):
+                np.testing.assert_array_equal(torch.nn.functional.silu(x).float().cpu().numpy(),
+                                              (x + 1).float().cpu().numpy())
+    # The fast provider must not bypass a replaced pointwise owner.
+    original = pointwise.activation
+    calls = []
+    def observed(*args):
+        calls.append(True)
+        return original(*args)
+    pointwise.activation = observed
+    try:
+        torch.nn.functional.silu(x).sync()
+        assert calls == [True]
+    finally:
+        pointwise.activation = original
+''', env={'JITTOR_TORCH_SHIM': '1', 'REAL_TORCH_SITE': ''}, text=True, merge_stderr=True)
+    assert result.returncode == 0, result.stdout
+
+
 def test_rocm_wide_argsort_refusal_does_not_poison_compute_stream():
     width = 2049
     # Enough rows to take rocPRIM's segment partitioning path outside capture.
