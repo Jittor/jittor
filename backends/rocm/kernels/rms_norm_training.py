@@ -16,13 +16,25 @@ _HEADER = r'''#include <hip/hip_runtime.h>
 #include "core/executor.h"
 
 namespace jittor {
-template <typename T, int N> struct alignas(N == 1 ? alignof(T) : 16) HipNormPack {
+template <typename T, int N> struct alignas(N * sizeof(T) < 16 ? N * sizeof(T) : 16) HipNormPack {
     T value[N];
 };
 
 template <int N, typename T>
 __device__ static HipNormPack<T, N> hip_norm_load(const T* p) {
     return *reinterpret_cast<const HipNormPack<T, N>*>(p);
+}
+
+template <int N, typename T>
+__device__ __forceinline__ static HipNormPack<T, N> hip_norm_affine_load(const T* p) {
+    // A sliced affine vector need not share the activation's alignment.
+    // Fall back only for that load, retaining packed x/dy/y/dx I/O.
+    if (N == 1 || (reinterpret_cast<uintptr_t>(p) & (alignof(HipNormPack<T, N>) - 1)) == 0)
+        return hip_norm_load<N>(p);
+    HipNormPack<T, N> v;
+    #pragma unroll
+    for (int i = 0; i < N; ++i) v.value[i] = p[i];
+    return v;
 }
 
 template <int N, typename T>
@@ -47,6 +59,30 @@ __device__ static float hip_row_reduce(float v, float* scratch) {
     #pragma unroll
     for (int w = 1; w < Group / wave; ++w)
         v = Max ? fmaxf(v, scratch[first + w]) : v + scratch[first + w];
+    __syncthreads();
+    return v;
+}
+
+// The centered VJP needs two row sums. Exchange both in one LDS round
+// trip when more than one hardware wave participates in a row.
+template <int Group>
+__device__ __forceinline__ static float2 hip_row_reduce_pair(float2 v, float2* scratch) {
+    const int wave = warpSize;
+    for (int d = wave / 2; d; d >>= 1) {
+        v.x += __shfl_xor(v.x, d, wave);
+        v.y += __shfl_xor(v.y, d, wave);
+    }
+    if (Group == wave) return v;
+    if (threadIdx.x % wave == 0) scratch[threadIdx.x / wave] = v;
+    __syncthreads();
+    const int first = (threadIdx.x / Group) * (Group / wave);
+    v = scratch[first];
+    #pragma unroll
+    for (int w = 1; w < Group / wave; ++w) {
+        const float2 other = scratch[first + w];
+        v.x += other.x;
+        v.y += other.y;
+    }
     __syncthreads();
     return v;
 }
@@ -126,7 +162,9 @@ def _forward_source(width, group, groups, pack, centered, residual, weight, bias
                 hip_norm_store(total + base + col, v);''' if residual else ''
     # Center around the first element to retain small variation on offset rows.
     anchor = 'float(x[base])' if not residual else 'float(in0_type(float(x[base]) + float(residual[base])))'
-    center = f'''float anchor = active ? {anchor} : 0.0f;
+    center = f'''float anchor = {group} == warpSize
+            ? __shfl(active && tid == 0 ? float(cache[0].value[0]) : 0.0f, 0, warpSize)
+            : (active ? {anchor} : 0.0f);
         float sum = 0.0f;
         #pragma unroll
         for (int i = 0; i < items; ++i) {{
@@ -190,7 +228,10 @@ def _forward_source(width, group, groups, pack, centered, residual, weight, bias
     inference_value = f'(divisor == 1.0f ? {value} : {value} / divisor)' if modulated else value
     inv = ('float norm = sqrtf(sq);\n        float r = scale / (norm < eps ? eps : norm);' if multihead
            else f'float r = rsqrtf(sq / {width}.0f + eps);')
-    norm = ('float(cache[i].value[k]) * float(weight[col + k]) * r' if multihead else 'd * r')
+    norm = ('float(cache[i].value[k]) * float(wv.value[k]) * r' if multihead else 'd * r')
+    affine_load = '' if modulated else (
+        ('auto wv = hip_norm_affine_load<N>(weight + col);' if weight else '') +
+        ('auto bv = hip_norm_affine_load<N>(bias + col);' if bias else ''))
     if modulated:
         arithmetic = 'float' if mixed else 'in0_type'
         factor = ('1.0f + scale_value' if one_plus else 'scale_value')
@@ -203,9 +244,9 @@ def _forward_source(width, group, groups, pack, centered, residual, weight, bias
         if round_norm and weight:
             norm = f'float(in0_type({norm}))'
         if weight and not multihead:
-            norm = f'({norm}) * float(weight[col + k])'
+            norm = f'({norm}) * float(wv.value[k])'
         if bias:
-            norm = f'({norm}) + float(bias[col + k])'
+            norm = f'({norm}) + float(bv.value[k])'
         epilogue = f'result.value[k] = out0_type({norm});'
     offsets = ('weight += (row % heads) * width;' if multihead else
                'weight += (row / repeat) * sw; bias += (row / repeat) * sb;' if modulated else '')
@@ -259,6 +300,7 @@ def _forward_source(width, group, groups, pack, centered, residual, weight, bias
             int col = (tid + i * {group}) * N;
             if (col < width) {{
                 HipNormPack<out0_type, N> result;
+                {affine_load}
                 #pragma unroll
                 for (int k = 0; k < N; ++k) {{
                     float d = ({inference_value} - anchor) - mu;
@@ -267,6 +309,7 @@ def _forward_source(width, group, groups, pack, centered, residual, weight, bias
                 hip_norm_store(y + base + col, result);
             }}
         }}
+        return;
     }}
     '''
     header, src = _HEADER + src + '\n}\n', f'long long rows = in0->num / {width};\n'
@@ -323,7 +366,7 @@ def _backward_source(width, group, groups, pack, centered, weight, round_norm,
     affine = [name for name, needed in [('w', need_w), ('b', need_b)] if needed]
     partial_param = ', float* partial' if parts else ''
     partial_arg = ', partial' if parts else ''
-    scaled = 'd * float(weight[col + k])' if weight else 'd'
+    scaled = 'd * float(wv.value[k])' if weight else 'd'
     if round_norm and weight:
         scaled = f'float(in0_type({scaled}))'
     center = 'float(x[base])' if centered and (need_x or need_w) else '0.0f'
@@ -343,13 +386,17 @@ def _backward_source(width, group, groups, pack, centered, weight, round_norm,
         accum += f'aw[i][k] += d * {h_w};\n                    '
     if need_b:
         accum += 'ab[i][k] += d;'
+    scratch_type = 'float2' if centered and need_x else 'float'
     dx_store = ''
     if need_x:
         add = ' + float(er.value[k])' if extra else ''
         load = 'auto er = hip_norm_load<N>(extra + base + col);' if extra else ''
+        reduce = (f'''const float2 reduced = hip_row_reduce_pair<{group}>(float2{{cross, sum}}, scratch);
+            cross = reduced.x / width;
+            sum = reduced.y / width;''' if centered else
+            f'cross = hip_row_reduce<{group}>(cross, scratch) / width;')
         dx_store = f'''
-            cross = hip_row_reduce<{group}>(cross, scratch) / width;
-            {'sum = hip_row_reduce<%d>(sum, scratch) / width;' % group if centered else ''}
+            {reduce}
             #pragma unroll
             for (int i = 0; i < items; ++i) {{
                 int col = (tid + i * {group}) * N;
@@ -373,7 +420,7 @@ def _backward_source(width, group, groups, pack, centered, weight, round_norm,
         constexpr int width = {width};
         constexpr int items = (width / N + {group} - 1) / {group};
         const int tid = threadIdx.x % {group}, slot = threadIdx.x / {group};
-        __shared__ float scratch[{group * groups // 32}];
+        __shared__ {scratch_type} scratch[{group * groups // 32}];
         {''.join(f'float a{a}[items][N] = {{}}; ' for a in affine)}
         for (long long first = (long long)blockIdx.x * {groups}; first < rows;
              first += (long long)gridDim.x * {groups}) {{
@@ -391,6 +438,7 @@ def _backward_source(width, group, groups, pack, centered, weight, round_norm,
                 if (active && col < width) {{
                     {'auto vx = hip_norm_load<N>(x + base + col);' if need_x or need_w else ''}
                     auto vd = hip_norm_load<N>(dy + base + col);
+                    {'auto wv = hip_norm_affine_load<N>(weight + col);' if weight and need_x else ''}
                     #pragma unroll
                     for (int k = 0; k < N; ++k) {{
                         float d = float(vd.value[k]);
@@ -453,7 +501,7 @@ def _backward_source(width, group, groups, pack, centered, weight, round_norm,
         #pragma unroll
         for (int j = 0; j < 8; ++j) sum_{a} += fold[{i}][j][threadIdx.x];
         d{a}[col] = out{int(need_x) + i}_type(sum_{a});'''
-        src += '\n}\n'
+        src += '\nreturn;\n}\n'
     header, src = _HEADER + src + '\n}\n', f'long long rows = in0->num / {width};\n'
     if parts:
         src += f'''auto scratch = runtime_executor().alloc_temp(sizeof(float) * {parts * width * len(affine)});

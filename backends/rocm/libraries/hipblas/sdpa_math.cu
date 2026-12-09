@@ -318,7 +318,7 @@ __device__ __forceinline__ const bool* training_mask_row(TrainingBoolMask mask,
 // One row owns its GEMM output. Read the entire row before replacing any
 // element. No saved or temporary logits/dP allocations are needed.
 template<int Items, bool Causal, bool Project, bool Masked>
-__global__ void training_rows(float* scores, const float* prob, int width, int queries,
+__global__ __launch_bounds__(threads) void training_rows(float* scores, const float* prob, int width, int queries,
                               TrainingBoolMask mask) {
     const int tid=threadIdx.x, lane=tid%32, group=tid/32;
     const int64_t base=int64_t(blockIdx.x)*width;
@@ -370,10 +370,11 @@ __global__ void training_rows(float* scores, const float* prob, int width, int q
         int col=tid+i*threads;
         if (col<width) scores[base+col]=Project?values[i]*(cotangents[i]-total):values[i]/denom;
     }
+    return;
 }
 
 template<int Items,bool Causal,bool Project,bool Masked>
-__global__ void training_paired_rows(float* scores,const float* prob,int rows,int width,int queries,
+__global__ __launch_bounds__(threads) void training_paired_rows(float* scores,const float* prob,int rows,int width,int queries,
                                      TrainingBoolMask mask) {
     constexpr int RowThreads=128;
     constexpr int row_groups=RowThreads/32;
@@ -436,6 +437,7 @@ __global__ void training_paired_rows(float* scores,const float* prob,int rows,in
         int col=tid+i*RowThreads;
         if(active&&col<width)scores[base+col]=Project?values[i]*(cotangents[i]-total):values[i]/denom;
     }
+    return;
 }
 
 
@@ -495,7 +497,9 @@ __global__ __launch_bounds__(threads) void training_wave_rows(float* scores, con
     }
     for (int s=Wave/2;s;s>>=1) total+=__shfl_down(total,s,Wave);
     total=__shfl(total,0,Wave);
-    const float inv=1.f/(total>0.f?total:1.f);
+    // In normalization a finite, nonempty row sums to at least exp(0)=1
+    // and at most width. The all-masked/NaN denominator is replaced by 1.
+    const float inv=Project ? 0.f : __frcp_rn(total>0.f?total:1.f);
     Vec result{};
     #pragma unroll
     for (int i=0;i<Items;++i) {
@@ -567,67 +571,100 @@ constexpr int pack_threads=256;
 struct TrainingPackLayout {
     TrainingPackOperand operands[4];
     int ends[4];
-    bool vectorized[4];
+    int lanes[4];
+    int channel_shift[4];
     int heads, offset;
 };
-template<class T> struct alignas(4*sizeof(T)) Pack4 { T elements[4]; };
-template<class T>
-__device__ void pack_operand(const TrainingPackOperand& op, int block,
-                             int batch, int head, int output_head,bool vectorized) {
+template<class T, int N> struct alignas(N*sizeof(T)) TrainingPack { T elements[N]; };
+
+template<class T, int N>
+__device__ __forceinline__ void pack_operand(const TrainingPackOperand& op, int block,
+                                             int batch, int head, int output_head, int channel_shift) {
     const int extent=op.length*op.channels;
-    const int index=(block*pack_threads+threadIdx.x)*(vectorized?4:1);
+    const int index=(block*pack_threads+threadIdx.x)*N;
     if(index>=extent)return;
     int64_t element=index;
     // Heads/batches can be interleaved even if the inner matrix is dense.
     if(op.sd!=1 || op.sl!=op.channels) {
-        const int channel=index%op.channels;
-        element=int64_t(index/op.channels)*op.sl+int64_t(channel)*op.sd;
+        if (channel_shift >= 0) {
+            const int channel=index & (op.channels-1);
+            element=int64_t(index >> channel_shift)*op.sl+int64_t(channel)*op.sd;
+        } else {
+            const int token=index/op.channels;
+            element=int64_t(token)*op.sl+int64_t(index-token*op.channels)*op.sd;
+        }
     }
-    const auto* source=static_cast<const T*>(op.source)+batch*op.sb+head*op.sh;
-    auto* output=op.output+int64_t(output_head)*extent+index;
-    if(vectorized) {
-        auto values=*reinterpret_cast<const Pack4<T>*>(source+element);
-        float4 got;
-        got.x=float(values.elements[0]);got.y=float(values.elements[1]);
-        got.z=float(values.elements[2]);got.w=float(values.elements[3]);
-        if(op.scale!=1.f){got.x*=op.scale;got.y*=op.scale;got.z*=op.scale;got.w*=op.scale;}
-        *reinterpret_cast<float4*>(output)=got;
+    const T* __restrict__ source=static_cast<const T*>(op.source)+batch*op.sb+head*op.sh;
+    float* __restrict__ output=op.output+int64_t(output_head)*extent+index;
+    if constexpr (N > 1) {
+        const auto values=*reinterpret_cast<const TrainingPack<T,N>*>(source+element);
+        #pragma unroll
+        for (int i=0; i<N; i+=4) {
+            float4 got{float(values.elements[i]), float(values.elements[i+1]),
+                       float(values.elements[i+2]), float(values.elements[i+3])};
+            if(op.scale!=1.f){got.x*=op.scale;got.y*=op.scale;got.z*=op.scale;got.w*=op.scale;}
+            *reinterpret_cast<float4*>(output+i)=got;
+        }
     } else {
         const float value=static_cast<float>(source[element]);
         *output=op.scale==1.f?value:value*op.scale;
     }
+    return;
 }
-__global__ void training_prepare(TrainingPackLayout layout) {
-    int output_head=blockIdx.x/layout.ends[3],tile=blockIdx.x%layout.ends[3];
+
+template<class T>
+__device__ __forceinline__ void pack_training_tile(const TrainingPackOperand& op, int block,
+                                                   int batch, int head, int output_head,
+                                                   int lanes, int channel_shift) {
+    if constexpr (sizeof(T) == 2) {
+        if (lanes == 8) {
+            pack_operand<T,8>(op,block,batch,head,output_head,channel_shift);
+            return;
+        }
+    }
+    if (lanes == 4) pack_operand<T,4>(op,block,batch,head,output_head,channel_shift);
+    else pack_operand<T,1>(op,block,batch,head,output_head,channel_shift);
+    return;
+}
+
+__global__ __launch_bounds__(pack_threads) void training_prepare(const TrainingPackLayout layout) {
+    const int output_head=blockIdx.x/layout.ends[3],tile=blockIdx.x%layout.ends[3];
     int kind=tile<layout.ends[0]?0:tile<layout.ends[1]?1:tile<layout.ends[2]?2:3;
     int block=kind?tile-layout.ends[kind-1]:tile;
     int source_head=layout.offset+output_head;
     int batch=source_head/layout.heads,head=source_head%layout.heads;
     const auto& op=layout.operands[kind];
+    const int lanes=layout.lanes[kind], shift=layout.channel_shift[kind];
     switch(op.dtype) {
-        case SdpaStorage::Float32: pack_operand<float>(op,block,batch,head,output_head,layout.vectorized[kind]); break;
-        case SdpaStorage::Float16: pack_operand<__half>(op,block,batch,head,output_head,layout.vectorized[kind]); break;
-        case SdpaStorage::BFloat16: pack_operand<hip_bfloat16>(op,block,batch,head,output_head,layout.vectorized[kind]); break;
+        case SdpaStorage::Float32: pack_training_tile<float>(op,block,batch,head,output_head,lanes,shift); break;
+        case SdpaStorage::Float16: pack_training_tile<__half>(op,block,batch,head,output_head,lanes,shift); break;
+        case SdpaStorage::BFloat16: pack_training_tile<hip_bfloat16>(op,block,batch,head,output_head,lanes,shift); break;
     }
+    return;
 }
 }
 hipError_t hip_sdpa_training_prepare(TrainingPackOperand q, TrainingPackOperand k,
     TrainingPackOperand v, TrainingPackOperand dy,int h,int offset,int count,hipStream_t stream) {
-    TrainingPackLayout layout{{q,k,v,dy},{0,0,0,0},{false,false,false,false},h,offset};
+    TrainingPackLayout layout{{q,k,v,dy},{},{},{},h,offset};
     int blocks=0;
     for(int i=0;i<4;++i) {
         const auto& op=layout.operands[i];
         if(op.source) {
-            const int alignment=op.dtype==SdpaStorage::Float32?16:8;
-            layout.vectorized[i]=op.sd==1 && op.channels%4==0 && op.sl%4==0 &&
-                op.sb%4==0 && op.sh%4==0 && uintptr_t(op.source)%alignment==0 &&
-                uintptr_t(op.output)%16==0;
-            const int span=pack_threads*(layout.vectorized[i]?4:1);
+            const int bytes=op.dtype==SdpaStorage::Float32?4:2;
+            const auto aligned = [&](int n) {
+                return op.sd==1 && op.channels%n==0 && op.sl%n==0 &&
+                    op.sb%n==0 && op.sh%n==0 && uintptr_t(op.source)%(n*bytes)==0 &&
+                    uintptr_t(op.output)%16==0;
+            };
+            layout.lanes[i]=bytes==2 && aligned(8)?8:aligned(4)?4:1;
+            const unsigned channels=op.channels;
+            layout.channel_shift[i]=channels && !(channels & (channels-1)) ? __builtin_ctz(channels) : -1;
+            const int span=pack_threads*layout.lanes[i];
             blocks+=(op.length*op.channels+span-1)/span;
         }
         layout.ends[i]=blocks;
     }
-    if(!blocks)return hipSuccess;
+    if(!blocks || count<=0)return hipSuccess;
     training_prepare<<<dim3(blocks*count),pack_threads,0,stream>>>(layout);
     return hipGetLastError();
 }

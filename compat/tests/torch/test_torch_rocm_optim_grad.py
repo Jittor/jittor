@@ -250,11 +250,11 @@ def test_bf16_adamw_mixed_skipped_and_replaced_parameters():
         np.testing.assert_array_equal(v,w)
 
 
-@pytest.mark.parametrize('size,offset', [(14, 0), (15, 0), (14, 1)])
+@pytest.mark.parametrize('size,offset', [(39, 0), (39, 2), (39, 1)])
 def test_staged_bf16_adamw_rounding_bits(size, offset):
     # Raw BF16 includes signed zeros, subnormals, both infinities, and NaNs
-    # with different signs and payloads. The odd offset also exercises the
-    # scalar path for otherwise pair-sized buffers.
+    # with different signs and payloads. The offsets select vector, pair
+    # and scalar paths, all with an incomplete final pack.
     samples = np.array([0x3f81, 0x3f82, 0xbf81, 0x0001, 0x0003, 0x007f,
                         0x0080, 0x8001, 0x0000, 0x8000, 0x7f80, 0xff80,
                         0x7fa5, 0xffc1, 0x4000], dtype=np.uint16)
@@ -290,6 +290,82 @@ def test_staged_bf16_adamw_rounding_bits(size, offset):
             assert result.sync().location() == 'device'
             actual = result.view(torch.int16).cpu().numpy().view(np.uint16)
             np.testing.assert_array_equal(actual, round_bf16(expected))
+
+
+@pytest.mark.parametrize('dtype', [torch.float32, torch.float16, torch.bfloat16])
+def test_adamw_multi_tensor_vector_prefix_matches_unaligned_scalar_bits(dtype):
+    rng = np.random.default_rng(1547)
+    # Cross workgroup boundaries and the 64-entry launch table. Both full
+    # vectors and scalar tails should agree exactly with scalar updates.
+    sizes = (4111, 2051, 7, 0) + tuple(range(1, 65))
+    operands = [[rng.uniform(.05, .5, size=n).astype(np.float32) for n in sizes]
+                for _ in range(4)]
+    staged = dtype == torch.bfloat16
+    bits = torch.int32 if dtype == torch.float32 else torch.int16
+
+    def run(offset):
+        backing = [[torch.tensor(np.pad(raw, (offset, 1), constant_values=-2.),
+                                  device='cuda', dtype=dtype) for raw in values]
+                   for values in operands]
+        p, m, v, g = [[x[offset:-1] for x in values] for values in backing]
+        header = ([.875, .125, .96875, .03125, .9921875, .02, .5, .001] if staged else
+                  [1., .0625, 0., .875, .96875, .125, .001, .02, .5])
+        step = torch.tensor(header, device='cuda')
+        with torch.no_grad(), forbid_backend_fallbacks():
+            result = jt.fused_adamw(p, m, v, g, step, .0625, .875, .96875, .125, .001, staged)
+            jt.sync(result)
+            assert all(x.location() == 'device' for x in result if x.numel())
+        for values in backing:
+            for x in values:
+                endpoints = x.float().cpu().numpy()
+                assert endpoints[-1] == -2.
+                assert not offset or endpoints[0] == -2.
+        return [x.view(bits).cpu().numpy().copy() for x in result if x.numel()]
+
+    reference = run(1)
+    for got, expected in zip(run(0), reference, strict=True):
+        np.testing.assert_array_equal(got, expected)
+
+
+@pytest.mark.parametrize('dtype,channels,offset', [
+    (torch.float32, 16, 0), (torch.float16, 16, 0), (torch.bfloat16, 16, 0),
+    (torch.bfloat16, 16, 1), (torch.bfloat16, 18, 0),
+])
+def test_sdpa_training_pack_and_odd_width_wave_rows(dtype, channels, offset):
+    from jittor.backends.rocm.kernels import attention_rows
+
+    rng = np.random.default_rng(1548)
+    batch, heads, queries, keys = 2, 9, 177, 197
+
+    def operand(length):
+        shape = (batch, length, heads, channels + offset)
+        raw = rng.uniform(-.5, .5, size=shape).astype(np.float32)
+        value = torch.tensor(raw, dtype=dtype, device='cuda').transpose(1, 2)[..., offset:]
+        return value, value.float().cpu().numpy().astype(np.float64)
+
+    (q, a), (k, b), (v, c), (dy, d) = [operand(n) for n in (queries, keys, keys, queries)]
+    allowed = rng.random((1, 1, queries, keys)) > .2
+    allowed[..., 3, :] = False
+    keep = torch.tensor(allowed, device='cuda')
+    with torch.no_grad(), forbid_backend_fallbacks():
+        out = attention_rows._packed_compute(q, k, v, None, False, .25, keep)[0]
+        grads = attention_rows._packed_compute(q, k, v, dy, False, .25, keep)
+        actual = [snap(x) for x in (out, *grads)]
+
+    a *= .25
+    scores = np.where(allowed, a @ b.swapaxes(-1, -2), -np.inf)
+    max_score = scores.max(axis=-1, keepdims=True)
+    weights = np.exp(scores - np.where(np.isfinite(max_score), max_score, 0.))
+    total = weights.sum(axis=-1, keepdims=True)
+    p = weights / np.where(total > 0, total, 1.)
+    dp = d @ c.swapaxes(-1, -2)
+    ds = p * (dp - (dp * p).sum(axis=-1, keepdims=True))
+    pt, dst = p.swapaxes(-1, -2), ds.swapaxes(-1, -2)
+    for got, expected in zip(actual, (p @ c, ds @ b * .25, dst @ a, pt @ d), strict=True):
+        tol = 3e-6 if dtype == torch.float32 else 5e-4 if dtype == torch.float16 else 4e-3
+        np.testing.assert_allclose(got, expected, atol=tol * .02, rtol=tol)
+    np.testing.assert_array_equal(actual[0][..., 3, :], 0.)
+    np.testing.assert_array_equal(actual[1][..., 3, :], 0.)
 
 
 def test_bf16_adamw_declines_views_hooks_and_distributed_parameters():

@@ -99,8 +99,7 @@ namespace {
 constexpr int kTensors = 64;
 #if defined(IS_ROCM) && defined(BF16_STAGED)
 // Staged narrow updates have many live intermediates from the mandatory
-// per-expression rounding. Smaller blocks improve wave occupancy on ROCm
-// without changing the vectorized element arithmetic or storage boundaries.
+// per-expression rounding. Use four wave64s per workgroup.
 constexpr int kThreads = 256;
 #else
 constexpr int kThreads = 512;
@@ -121,7 +120,7 @@ struct AdamwLaunch {
     int first_block[kTensors + 1];
     // 0: scalar, 1: 128-bit (float4 for fp32, uint4 for fp16/bf16),
     // 2: 64-bit (2x uint2 for fp16/bf16 when 8-byte aligned & numel%4==0).
-    // ROCm staged BF16 instead uses 1 for a coalesced 32-bit pair.
+    // ROCm staged BF16 uses 2 for a coalesced 32-bit pair.
     uint8_t vec_mode[kTensors];
     bool skip_zero_moments[kTensors];
     int count;
@@ -142,6 +141,7 @@ __device__ __forceinline__ Vec adamw_ld(const Vec* ptr) {
 template <typename Vec>
 __device__ __forceinline__ void adamw_st(Vec* ptr, Vec val) {
     *ptr = val;
+    return;
 }
 
 __device__ __forceinline__ bool positive_zero(float4 value) {
@@ -199,12 +199,47 @@ __device__ __forceinline__ void adamw_element_half(const AdamwStep& s, T gt, T& 
     vt = v_new;
     pt = T(param - mf * s.step_size / (sqrtf(vf) / s.correction + s.eps));
 #endif
+    return;
 }
+
+#ifdef IS_ROCM
+// Avoid addressable memcpy temporaries, which can end up in private memory.
+template <typename ElemT>
+__device__ __forceinline__ ElemT adamw_unpack16(uint16_t bits) {
+    if constexpr (std::is_same<ElemT, __half>::value) return __ushort_as_half(bits);
+    else {
+        ElemT value;
+        value.data = bits;
+        return value;
+    }
+}
+
+template <typename ElemT>
+__device__ __forceinline__ uint16_t adamw_bits16(ElemT value) {
+    if constexpr (std::is_same<ElemT, __half>::value) return __half_as_ushort(value);
+    else return value.data;
+}
+
+template <typename ElemT>
+__device__ __forceinline__ uint32_t adamw_pack16(ElemT lo, ElemT hi) {
+    return uint32_t(adamw_bits16(lo)) | (uint32_t(adamw_bits16(hi)) << 16);
+}
+#endif
 
 template <typename ElemT>
 __device__ __forceinline__ void adamw_pair_half(
     const AdamwStep& s, uint32_t g2, uint32_t& p2, uint32_t& m2, uint32_t& v2) {
     static_assert(sizeof(ElemT) == 2, "half pair helper requires 16-bit element type");
+#ifdef IS_ROCM
+    ElemT pl = adamw_unpack16<ElemT>(p2), ph = adamw_unpack16<ElemT>(p2 >> 16);
+    ElemT ml = adamw_unpack16<ElemT>(m2), mh = adamw_unpack16<ElemT>(m2 >> 16);
+    ElemT vl = adamw_unpack16<ElemT>(v2), vh = adamw_unpack16<ElemT>(v2 >> 16);
+    adamw_element_half(s, adamw_unpack16<ElemT>(g2), pl, ml, vl);
+    adamw_element_half(s, adamw_unpack16<ElemT>(g2 >> 16), ph, mh, vh);
+    p2 = adamw_pack16(pl, ph);
+    m2 = adamw_pack16(ml, mh);
+    v2 = adamw_pack16(vl, vh);
+#else
     struct Pair { ElemT lo, hi; };
     Pair gp, pp, mp, vp;
     memcpy(&gp, &g2, sizeof(Pair));
@@ -216,18 +251,25 @@ __device__ __forceinline__ void adamw_pair_half(
     memcpy(&p2, &pp, sizeof(Pair));
     memcpy(&m2, &mp, sizeof(Pair));
     memcpy(&v2, &vp, sizeof(Pair));
+#endif
     return;
 }
 
 template <typename ElemT>
 __device__ __forceinline__ void adamw_decay_pair_half(float decay, uint32_t& p2) {
     static_assert(sizeof(ElemT) == 2, "half pair helper requires 16-bit element type");
+#ifdef IS_ROCM
+    const ElemT lo = ElemT(float(adamw_unpack16<ElemT>(p2)) * decay);
+    const ElemT hi = ElemT(float(adamw_unpack16<ElemT>(p2 >> 16)) * decay);
+    p2 = adamw_pack16(lo, hi);
+#else
     struct Pair { ElemT lo, hi; };
     Pair pp;
     memcpy(&pp, &p2, sizeof(Pair));
     pp.lo = ElemT(float(pp.lo) * decay);
     pp.hi = ElemT(float(pp.hi) * decay);
     memcpy(&p2, &pp, sizeof(Pair));
+#endif
     return;
 }
 
@@ -269,6 +311,16 @@ __device__ __forceinline__ StagedUpdate adamw_staged_element(
     return {bf16_rne(bf16_round(bf16_float(p) * s.decay) - delta), next_m, next_v};
 }
 
+__device__ __forceinline__ void adamw_staged_pair(AdamwStep s, float correction, float eps,
+        uint32_t g, uint32_t& p, uint32_t& m, uint32_t& v) {
+    const auto lo = adamw_staged_element(s, correction, eps, g, p, m, v);
+    const auto hi = adamw_staged_element(s, correction, eps, g >> 16, p >> 16, m >> 16, v >> 16);
+    p = uint32_t(lo.p) | (uint32_t(hi.p) << 16);
+    m = uint32_t(lo.m) | (uint32_t(hi.m) << 16);
+    v = uint32_t(lo.v) | (uint32_t(hi.v) << 16);
+    return;
+}
+
 __global__ void __launch_bounds__(kThreads) fused_adamw_staged_kernel(
         const AdamwLaunch launch, const StepT* step) {
     // Leave the launch table in read-only kernarg storage. Only the active
@@ -285,38 +337,53 @@ __global__ void __launch_bounds__(kThreads) fused_adamw_staged_kernel(
         }
         const int64 base = (int64)(block - launch.first_block[t]) * kPerBlock;
         const int64 size = launch.numel[t];
-        if (launch.vec_mode[t]) {
-            auto* p = reinterpret_cast<uint32_t*>(launch.p[t]);
-            auto* m = reinterpret_cast<uint32_t*>(launch.m[t]);
-            auto* v = reinterpret_cast<uint32_t*>(launch.v[t]);
-            const auto* g = reinterpret_cast<const uint32_t*>(launch.g[t]);
-            // Finish and store one coalesced pair before starting the next.
+        auto* p = launch.p[t];
+        auto* m = launch.m[t];
+        auto* v = launch.v[t];
+        const auto* g = launch.g[t];
+        int64 scalar_base = base;
+        if (launch.vec_mode[t] == 1) {
+            const int64 i = base / 8 + threadIdx.x;
+            if (i < size / 8) {
+                const uint4 gp = reinterpret_cast<const uint4*>(g)[i];
+                uint4 pp = reinterpret_cast<const uint4*>(p)[i];
+                uint4 mp = reinterpret_cast<const uint4*>(m)[i];
+                uint4 vp = reinterpret_cast<const uint4*>(v)[i];
+                adamw_staged_pair(s, correction, eps, gp.x, pp.x, mp.x, vp.x);
+                adamw_staged_pair(s, correction, eps, gp.y, pp.y, mp.y, vp.y);
+                adamw_staged_pair(s, correction, eps, gp.z, pp.z, mp.z, vp.z);
+                adamw_staged_pair(s, correction, eps, gp.w, pp.w, mp.w, vp.w);
+                reinterpret_cast<uint4*>(p)[i] = pp;
+                reinterpret_cast<uint4*>(m)[i] = mp;
+                reinterpret_cast<uint4*>(v)[i] = vp;
+            }
+            // Only the last block can contain this scalar remainder.
+            scalar_base = size / 8 * 8;
+        } else if (launch.vec_mode[t] == 2) {
+            auto* p2 = reinterpret_cast<uint32_t*>(p);
+            auto* m2 = reinterpret_cast<uint32_t*>(m);
+            auto* v2 = reinterpret_cast<uint32_t*>(v);
+            const auto* g2 = reinterpret_cast<const uint32_t*>(g);
             #pragma unroll 1
             for (int k = 0; k < kPerThread / 2; ++k) {
                 const int64 i = base / 2 + k * kThreads + threadIdx.x;
                 if (i >= size / 2) break;
-                const uint32_t gp = g[i], pp = p[i], mp = m[i], vp = v[i];
-                const auto lo = adamw_staged_element(s, correction, eps, gp, pp, mp, vp);
-                const auto hi = adamw_staged_element(s, correction, eps, gp >> 16, pp >> 16, mp >> 16, vp >> 16);
-                p[i] = uint32_t(lo.p) | (uint32_t(hi.p) << 16);
-                m[i] = uint32_t(lo.m) | (uint32_t(hi.m) << 16);
-                v[i] = uint32_t(lo.v) | (uint32_t(hi.v) << 16);
+                uint32_t pp = p2[i], mp = m2[i], vp = v2[i];
+                adamw_staged_pair(s, correction, eps, g2[i], pp, mp, vp);
+                p2[i] = pp;
+                m2[i] = mp;
+                v2[i] = vp;
             }
-        } else {
-            T* p = launch.p[t];
-            T* m = launch.m[t];
-            T* v = launch.v[t];
-            const T* g = launch.g[t];
-            #pragma unroll 1
-            for (int k = 0; k < kPerThread; ++k) {
-                const int64 i = base + k * kThreads + threadIdx.x;
-                if (i >= size) break;
-                const auto update = adamw_staged_element(s, correction, eps, g[i].data,
-                                                         p[i].data, m[i].data, v[i].data);
-                p[i].data = update.p;
-                m[i].data = update.m;
-                v[i].data = update.v;
-            }
+            scalar_base = size / 2 * 2;
+        }
+        if (scalar_base >= base + kPerBlock) continue;
+        #pragma unroll 1
+        for (int64 i = scalar_base + threadIdx.x; i < size && i < base + kPerBlock; i += kThreads) {
+            const auto update = adamw_staged_element(s, correction, eps, g[i].data,
+                                                     p[i].data, m[i].data, v[i].data);
+            p[i].data = update.p;
+            m[i].data = update.m;
+            v[i].data = update.v;
         }
     }
     return;
@@ -410,78 +477,92 @@ __global__ void __launch_bounds__(Threads) fused_adamw_kernel(
         T* m = launch.m[t];
         T* v = launch.v[t];
         const T* g = launch.g[t];
+        const int64 size = launch.numel[t];
+#if defined(IS_ROCM)
+        // On HIP the last block can run vector I/O for its aligned prefix
+        // and use the scalar loop below only for the remaining elements.
+        int64 scalar_base = base;
+        if (launch.vec_mode[t]) {
+            const int lanes = launch.vec_mode[t] == 1 ? kPerThread : 4;
+            scalar_base = size / lanes * lanes;
+        }
+#else
+        const int64 scalar_base = base;
+#endif
         if constexpr (sizeof(T) == 4) {
             if (launch.vec_mode[t] == 1) {
                 // kPerThread is four: the block's elements as one float4 a thread.
-                // Stream gradients and optimizer states (m, v) with evict-first L2
-                // hints so hot gradients aren't evicted by m/v and updated params
-                // stay warm in L2 for the next forward pass.
                 const int64 i = base / 4 + threadIdx.x;
-                if (i * 4 >= launch.numel[t]) continue;
-                float4 gv = adamw_ld(reinterpret_cast<const float4*>(g) + i);
-                float4 mv = adamw_ld(reinterpret_cast<const float4*>(m) + i);
-                float4 vv = adamw_ld(reinterpret_cast<const float4*>(v) + i);
-                // A dense gradient can be zero over untouched regions. If both
-                // moments are also still +0, only the parameter decay is due.
-                if (launch.skip_zero_moments[t] && shared_zero_update &&
-                    positive_zero(gv) && positive_zero(mv) && positive_zero(vv)) {
-                    if (scalars.decay != 1.0f) {
+                if (i < size / 4) {
+                    float4 gv = adamw_ld(reinterpret_cast<const float4*>(g) + i);
+                    float4 mv = adamw_ld(reinterpret_cast<const float4*>(m) + i);
+                    float4 vv = adamw_ld(reinterpret_cast<const float4*>(v) + i);
+                    // Untouched regions with +0 moments only need decay.
+                    if (launch.skip_zero_moments[t] && shared_zero_update &&
+                        positive_zero(gv) && positive_zero(mv) && positive_zero(vv)) {
+                        if (scalars.decay != 1.0f) {
+                            float4 pv = reinterpret_cast<const float4*>(p)[i];
+                            reinterpret_cast<float4*>(p)[i] = make_float4(
+                                pv.x * scalars.decay, pv.y * scalars.decay,
+                                pv.z * scalars.decay, pv.w * scalars.decay);
+                        }
+                    } else {
                         float4 pv = reinterpret_cast<const float4*>(p)[i];
-                        reinterpret_cast<float4*>(p)[i] = make_float4(
-                            pv.x * scalars.decay, pv.y * scalars.decay,
-                            pv.z * scalars.decay, pv.w * scalars.decay);
+                        adamw_element(scalars, gv.x, pv.x, mv.x, vv.x);
+                        adamw_element(scalars, gv.y, pv.y, mv.y, vv.y);
+                        adamw_element(scalars, gv.z, pv.z, mv.z, vv.z);
+                        adamw_element(scalars, gv.w, pv.w, mv.w, vv.w);
+                        reinterpret_cast<float4*>(p)[i] = pv;
+                        adamw_st(reinterpret_cast<float4*>(m) + i, mv);
+                        adamw_st(reinterpret_cast<float4*>(v) + i, vv);
                     }
-                    continue;
                 }
-                float4 pv = reinterpret_cast<const float4*>(p)[i];
-                adamw_element(scalars, gv.x, pv.x, mv.x, vv.x);
-                adamw_element(scalars, gv.y, pv.y, mv.y, vv.y);
-                adamw_element(scalars, gv.z, pv.z, mv.z, vv.z);
-                adamw_element(scalars, gv.w, pv.w, mv.w, vv.w);
-                reinterpret_cast<float4*>(p)[i] = pv;
-                adamw_st(reinterpret_cast<float4*>(m) + i, mv);
-                adamw_st(reinterpret_cast<float4*>(v) + i, vv);
+#ifndef IS_ROCM
                 continue;
+#endif
             }
         }
         if constexpr (sizeof(T) == 2) {
             if (launch.vec_mode[t] == 1) {
                 // Vectorize 16-bit (fp16/bf16) parameters as 8-element uint4 (128-bit) loads/stores.
                 const int64 i = base / 8 + threadIdx.x;
-                if (i * 8 >= launch.numel[t]) continue;
-                uint4 gr = adamw_ld(reinterpret_cast<const uint4*>(g) + i);
-                uint4 mr = adamw_ld(reinterpret_cast<const uint4*>(m) + i);
-                uint4 vr = adamw_ld(reinterpret_cast<const uint4*>(v) + i);
-                if (launch.skip_zero_moments[t] && shared_zero_update &&
-                    positive_zero(gr) && positive_zero(mr) && positive_zero(vr)) {
-                    if (scalars.decay != 1.0f) {
+                if (i < size / 8) {
+                    uint4 gr = adamw_ld(reinterpret_cast<const uint4*>(g) + i);
+                    uint4 mr = adamw_ld(reinterpret_cast<const uint4*>(m) + i);
+                    uint4 vr = adamw_ld(reinterpret_cast<const uint4*>(v) + i);
+                    if (launch.skip_zero_moments[t] && shared_zero_update &&
+                        positive_zero(gr) && positive_zero(mr) && positive_zero(vr)) {
+                        if (scalars.decay != 1.0f) {
+                            uint4 pr = reinterpret_cast<const uint4*>(p)[i];
+                            adamw_decay_pair_half<T>(scalars.decay, pr.x);
+                            adamw_decay_pair_half<T>(scalars.decay, pr.y);
+                            adamw_decay_pair_half<T>(scalars.decay, pr.z);
+                            adamw_decay_pair_half<T>(scalars.decay, pr.w);
+                            reinterpret_cast<uint4*>(p)[i] = pr;
+                        }
+                    } else {
                         uint4 pr = reinterpret_cast<const uint4*>(p)[i];
-                        adamw_decay_pair_half<T>(scalars.decay, pr.x);
-                        adamw_decay_pair_half<T>(scalars.decay, pr.y);
-                        adamw_decay_pair_half<T>(scalars.decay, pr.z);
-                        adamw_decay_pair_half<T>(scalars.decay, pr.w);
+                        adamw_pair_half<T>(scalars, gr.x, pr.x, mr.x, vr.x);
+                        adamw_pair_half<T>(scalars, gr.y, pr.y, mr.y, vr.y);
+                        adamw_pair_half<T>(scalars, gr.z, pr.z, mr.z, vr.z);
+                        adamw_pair_half<T>(scalars, gr.w, pr.w, mr.w, vr.w);
                         reinterpret_cast<uint4*>(p)[i] = pr;
+                        adamw_st(reinterpret_cast<uint4*>(m) + i, mr);
+                        adamw_st(reinterpret_cast<uint4*>(v) + i, vr);
                     }
-                    continue;
                 }
-                uint4 pr = reinterpret_cast<const uint4*>(p)[i];
-                adamw_pair_half<T>(scalars, gr.x, pr.x, mr.x, vr.x);
-                adamw_pair_half<T>(scalars, gr.y, pr.y, mr.y, vr.y);
-                adamw_pair_half<T>(scalars, gr.z, pr.z, mr.z, vr.z);
-                adamw_pair_half<T>(scalars, gr.w, pr.w, mr.w, vr.w);
-                reinterpret_cast<uint4*>(p)[i] = pr;
-                adamw_st(reinterpret_cast<uint4*>(m) + i, mr);
-                adamw_st(reinterpret_cast<uint4*>(v) + i, vr);
+#ifndef IS_ROCM
                 continue;
+#endif
             }
             if (launch.vec_mode[t] == 2) {
-                // 8-byte aligned 16-bit tensors whose size is a multiple of 4 (not 8):
-                // two coalesced 64-bit uint2 passes cover the block's elements.
+                // For 8-byte aligned tensors, two coalesced 64-bit passes
+                // cover the full packs in the block.
                 const int64 base4 = base / 4;
                 #pragma unroll
                 for (int s = 0; s < 2; ++s) {
                     const int64 i = base4 + (int64)s * Threads + threadIdx.x;
-                    if (i * 4 >= launch.numel[t]) break;
+                    if (i >= size / 4) break;
                     uint2 gr = adamw_ld(reinterpret_cast<const uint2*>(g) + i);
                     uint2 pr = reinterpret_cast<const uint2*>(p)[i];
                     uint2 mr = adamw_ld(reinterpret_cast<const uint2*>(m) + i);
@@ -492,12 +573,14 @@ __global__ void __launch_bounds__(Threads) fused_adamw_kernel(
                     adamw_st(reinterpret_cast<uint2*>(m) + i, mr);
                     adamw_st(reinterpret_cast<uint2*>(v) + i, vr);
                 }
+#ifndef IS_ROCM
                 continue;
+#endif
             }
         }
-        for (int k = 0; k < kPerThread; k++) {
-            const int64 i = base + (int64)k * Threads + threadIdx.x;
-            if (i >= launch.numel[t]) break;
+        const int64 block_end = base + int64(Threads) * kPerThread;
+        const int64 scalar_end = size < block_end ? size : block_end;
+        for (int64 i = scalar_base + threadIdx.x; i < scalar_end; i += Threads) {
             if constexpr (sizeof(T) == 2) {
                 T pt = p[i], mt = m[i], vt = v[i];
                 adamw_element_half(scalars, g[i], pt, mt, vt);
@@ -620,14 +703,19 @@ void FusedAdamwOp::jit_run() {
         const size_t ptr_bits = (size_t)launch.p[c] | (size_t)launch.m[c]
             | (size_t)launch.v[c] | (size_t)launch.g[c];
 #if defined(IS_ROCM) && defined(BF16_STAGED)
-        launch.vec_mode[c] = (numel % 2 == 0 && (ptr_bits & 3u) == 0);
+        launch.vec_mode[c] = !(ptr_bits & 15u) ? 1 : !(ptr_bits & 3u) ? 2 : 0;
 #else
+#ifdef IS_ROCM
+        const auto packable = [numel](int lanes) { return numel >= lanes; };
+#else
+        const auto packable = [numel](int lanes) { return numel % lanes == 0; };
+#endif
         if (sizeof(T) == 4) {
-            launch.vec_mode[c] = (numel % 4 == 0 && (ptr_bits & 15u) == 0) ? 1 : 0;
+            launch.vec_mode[c] = (packable(4) && (ptr_bits & 15u) == 0) ? 1 : 0;
         } else if (sizeof(T) == 2) {
-            if (numel % 8 == 0 && (ptr_bits & 15u) == 0) {
+            if (packable(8) && (ptr_bits & 15u) == 0) {
                 launch.vec_mode[c] = 1;
-            } else if (numel % 4 == 0 && (ptr_bits & 7u) == 0) {
+            } else if (packable(4) && (ptr_bits & 7u) == 0) {
                 launch.vec_mode[c] = 2;
             } else {
                 launch.vec_mode[c] = 0;

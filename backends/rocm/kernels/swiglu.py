@@ -15,7 +15,7 @@ def _source(kind, mode, width, pitch, offset):
     helper, activation, slope = _MATH[kind]
     val_arg = '' if packed else ', const in1_type* value'
     dy_arg = f', const in{1 if packed else 2}_type* dy' if backward else ''
-    dup_arg = ', out1_type* dup' if backward and not packed else ''
+    dup_arg = ', out1_type* __restrict__ dup' if backward and not packed else ''
     val_launch = '' if packed else ', in1_p'
     dy_launch = f', in{1 if packed else 2}_p' if backward else ''
     dup_launch = ', out1_p' if backward and not packed else ''
@@ -23,6 +23,15 @@ def _source(kind, mode, width, pitch, offset):
     gate_out = f'y + base' if backward and packed else 'y + i'
     other_out = f'y + base + {width}' if packed else 'dup + i'
     extra = ', T dy, T& dv' if backward else ''
+    setup = ''
+    if backward and kind == 'silu':
+        # Keep division (rather than replacing it with multiplication by a
+        # reciprocal): the activation is rounded before computing d(up).
+        helper = ''
+        setup = 'const float denominator = 1.0f + expf(-v);'
+        activation = 'v / denominator'
+        slope = 's * (1.0f + v * (1.0f - s))'
+        setup += '\n    const float s = 1.0f / denominator;'
     if backward:
         math = f'dv = T(float(dy) * activated);\n    return T(float(T(float(dy) * w)) * ({slope}));'
     else:
@@ -43,14 +52,17 @@ def _source(kind, mode, width, pitch, offset):
 namespace jittor {{
 {helper}
 using T = in0_type;
+constexpr int gated_threads = 128;
 __device__ __forceinline__ static T gated_value(T gate, T up{extra}) {{
     const float v = float(gate), w = float(up);
+    {setup}
     const float activated = float(T({activation}));
     {math}
 }}
 
 template<int lanes>
-__global__ static void {kernel}(const T* x{val_arg}{dy_arg}, T* y{dup_arg}, int64_t n) {{
+__global__ static void __launch_bounds__(gated_threads) {kernel}(
+        const T* x{val_arg}{dy_arg}, T* __restrict__ y{dup_arg}, int64_t n) {{
     const int64_t start = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const int64_t stride = int64_t(gridDim.x) * blockDim.x;
     const int64_t packs = n / lanes;
@@ -79,12 +91,13 @@ __global__ static void {kernel}(const T* x{val_arg}{dy_arg}, T* y{dup_arg}, int6
         const int64_t base = {base};
         *({gate_out}) = gated_value(x[base], *({value}){dy_scalar});
     }}
+    return;
 }}
 }}
 '''
     launch = f'''
 const int64_t n = {'in1->num' if packed and backward else 'out0->num'};
-constexpr int threads = 128, lanes = 16 / sizeof(in0_type);
+constexpr int threads = gated_threads, lanes = 16 / sizeof(in0_type);
 const uintptr_t addresses = reinterpret_cast<uintptr_t>(in0_p)
     | reinterpret_cast<uintptr_t>(out0_p){extra_align};
 if (n >= lanes && ({vector_condition}) && (addresses & 15) == 0) {{
