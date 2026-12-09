@@ -526,6 +526,9 @@ include backends/rocm/ops/rocm_clip_ops.cc
 include backends/rocm/ops/rocm_multi_tensor_clip_scale_op.h
 include backends/rocm/ops/rocm_multi_tensor_l2_norm_op.h
 include backends/rocm/runtime/driver.cc
+include backends/rocm/runtime/fast_ops/decode.cu
+include backends/rocm/runtime/fast_ops/decode.h
+include backends/rocm/runtime/fast_ops/decode_ops.cc
 include backends/rocm/runtime/fast_ops/eager.cu
 include backends/rocm/runtime/fast_ops/eager.h
 include backends/rocm/runtime/fast_ops/eager_registration.h

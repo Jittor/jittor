@@ -6,6 +6,7 @@
 #include "bindings/pyjt/py_module_call_rocm.h"
 #include "bindings/pyjt/py_module_call.h"
 #include "bindings/pyjt/py_converter.h"
+#include "bindings/pyjt/gil.h"
 #include "bindings/pyjt/py_kernel_select.h"
 #include "bindings/pyjt/py_tensor_frontend.h"
 #include "core/var_holder.h"
@@ -56,6 +57,14 @@ PyObject* layer_norm_function = nullptr;
 PyObject* conv_function = nullptr;
 PyObject* conv_forward = nullptr;
 PyObject* rocm_bfloat16_rms_state = nullptr;
+#ifdef IS_ROCM
+using EagerRms = PyObject* (*)(PyObject*, Var*, Var*, double);
+EagerRms eager_rms = nullptr;
+PyObject* torch_functional = nullptr;
+PyObject* torch_linear = nullptr;
+PyObject* torch_wrapped_linear = nullptr;
+PyObject* torch_linear_type = nullptr;
+#endif
 PyObject* rocm_linear_kernel = nullptr;
 PyObject* rocm_matmul_kernel = nullptr;
 PyObject* rocm_int8_kernel = nullptr;
@@ -103,12 +112,23 @@ auto make_rocm_bias_add = op_constructor<VarPtr, Var*, Var*, NanoString>("binary
 auto make_rocm_code = op_constructor<VarPtr, NanoVector, NanoString, vector<Var*>&&, string&&,
     vector<string>&&, string&&, string&&, vector<string>&&, string&&, DataMap&&, string&&>("code");
 
+bool default_attribute_lookup(PyObject* module) {
+    static auto* getter = PyUnicode_InternFromString("__getattribute__");
+    return getter && _PyType_Lookup(Py_TYPE(module), getter)
+            == _PyType_Lookup(&PyBaseObject_Type, getter);
+}
+
+// Get a stored field once. A live data descriptor must still win over it.
+PyObject* stored_field(PyObject* module, PyObject* dict, PyObject* name) {
+    auto* value = PyDict_GetItem(dict, name);
+    if (!value) return nullptr;
+    auto* inherited = _PyType_Lookup(Py_TYPE(module), name);
+    return inherited && PyDescr_IsData(inherited) ? nullptr : value;
+}
+
 bool stored_attributes(PyObject* module, PyObject* dict,
                        std::initializer_list<const char*> fields) {
-    if (!dict) return false;
-    static auto* getter = PyUnicode_InternFromString("__getattribute__");
-    if (!getter || _PyType_Lookup(Py_TYPE(module), getter)
-            != _PyType_Lookup(&PyBaseObject_Type, getter)) return false;
+    if (!dict || !default_attribute_lookup(module)) return false;
     for (const char* field : fields) {
         // All fields are fixed string literals supplied by the shortcuts.
         // Retain interned keys, not the mutable attribute lookup results.
@@ -119,10 +139,7 @@ bool stored_attributes(PyObject* module, PyObject* dict,
             if (!name) return false;
             it = names.emplace(field, name).first;
         }
-        auto* name = it->second;
-        if (!PyDict_GetItem(dict, name)) return false;
-        PyObject* inherited = _PyType_Lookup(Py_TYPE(module), name);
-        if (inherited && PyDescr_IsData(inherited)) return false;
+        if (!stored_field(module, dict, it->second)) return false;
     }
     return true;
 }
@@ -401,6 +418,28 @@ PyObject* build_rocm_norm(PyObject* x, PyObject* weight, PyObject* bias,
 
 } // namespace
 
+void bind_rocm_decode_rms(PyObject* launcher) {
+#ifdef IS_ROCM
+    if (launcher == Py_None) return;
+    auto* ptr = PyCapsule_GetPointer(launcher, "jittor.rocm_decode.rms");
+    if (!ptr) throw std::invalid_argument("invalid ROCm decode RMS launcher");
+    eager_rms = reinterpret_cast<EagerRms>(ptr);
+#else
+    (void)launcher;
+#endif
+}
+
+void bind_rocm_decode_linear(PyObject* functional, PyObject* linear, PyObject* wrapped, PyObject* module_type) {
+#ifdef IS_ROCM
+    assign_ref(torch_functional, functional);
+    assign_ref(torch_linear, linear);
+    assign_ref(torch_wrapped_linear, wrapped);
+    assign_ref(torch_linear_type, module_type);
+#else
+    (void)functional; (void)linear; (void)wrapped; (void)module_type;
+#endif
+}
+
 void rocm_module_call_bind(PyObject* dispatch_parts) {
     auto part = [&](PyObject*& slot, const char* key) {
         PyObject* value = dispatch_parts && PyDict_Check(dispatch_parts)
@@ -482,10 +521,11 @@ PyObject* rocm_bfloat16_rms_inference(PyObject* module, PyObject* dict, PyObject
                                       PyObject* rms_selector_state, bool acl_possible) {
     auto* state = rocm_bfloat16_rms_state;
     if (!state || acl_possible || !runtime_flag_no_grad() || amp_reg || auto_mixed_precision_level
-            || !runtime_flag_use_cuda() || !rms_selector_state
-            || !stored_attributes(module, dict, {"weight", "variance_epsilon"})) return nullptr;
-    auto* weight = PyDict_GetItem(dict, interned(k_weight, "weight"));
-    auto* eps = PyDict_GetItemString(dict, "variance_epsilon");
+            || !runtime_flag_use_cuda() || !rms_selector_state || !dict
+            || !default_attribute_lookup(module)) return nullptr;
+    auto* weight = stored_field(module, dict, interned(k_weight, "weight"));
+    auto* eps = stored_field(module, dict, interned(k_rms_variance, "variance_epsilon"));
+    if (!weight || !eps) return nullptr;
     auto* tensor = PyTuple_GET_ITEM(state, 2);
     auto* parameter = PyTuple_GET_ITEM(state, 3);
     bool parameter_weight = (PyObject*)Py_TYPE(weight) == parameter;
@@ -518,9 +558,16 @@ PyObject* rocm_bfloat16_rms_inference(PyObject* module, PyObject* dict, PyObject
     auto* entries = PyTuple_GET_ITEM(state, 9);
     for (Py_ssize_t index = 0; index < PyTuple_GET_SIZE(entries); ++index) {
         auto* entry = PyTuple_GET_ITEM(entries, index);
-        PyObjHolder actual(PyObject_GetItem(PyTuple_GET_ITEM(entry, 0), PyTuple_GET_ITEM(entry, 1)));
-        if (!actual.obj && PyErr_ExceptionMatches(PyExc_KeyError)) PyErr_Clear();
-        if (actual.obj != PyTuple_GET_ITEM(entry, 2)) return nullptr;
+        auto* owner = PyTuple_GET_ITEM(entry, 0);
+        auto* key = PyTuple_GET_ITEM(entry, 1);
+        auto* expected = PyTuple_GET_ITEM(entry, 2);
+        if (PyDict_CheckExact(owner)) {
+            if (PyDict_GetItem(owner, key) != expected) return nullptr;
+        } else {
+            PyObjHolder actual(PyObject_GetItem(owner, key));
+            if (!actual.obj && PyErr_ExceptionMatches(PyExc_KeyError)) PyErr_Clear();
+            if (actual.obj != expected) return nullptr;
+        }
     }
     // The live registry and hook owners still select the stock provider.
     // Reuse that provider's source but validate the plain, explicitly placed
@@ -537,6 +584,12 @@ PyObject* rocm_bfloat16_rms_inference(PyObject* module, PyObject* dict, PyObject
     double epsilon = PyFloat_AsDouble(eps);
     if (PyErr_Occurred()) return nullptr;
     if (!std::isfinite(epsilon) || epsilon <= 0) return nullptr;
+#ifdef IS_ROCM
+    if (eager_rms && a->mem_ptr && w->mem_ptr) {
+        PyObjHolder direct(eager_rms(x, a, w, epsilon));
+        if (!direct.obj || direct.obj != Py_None) return direct.release();
+    }
+#endif
     auto key = std::make_tuple(width, epsilon, a->dtype().data, rank);
     auto it = rocm_rms_sources.find(key);
     if (it == rocm_rms_sources.end()) {
@@ -575,11 +628,25 @@ PyObject* rocm_torch_conv2d_inference(PyObject* module, PyObject* dict, PyObject
 
 PyObject* rocm_linear_module_inference(PyObject* module, PyObject* dict, PyObject* x) {
     if (!rocm_linear_kernel || accelerator_backend_id() != BackendId::Rocm
-            || !stored_attributes(module, dict, {"weight", "bias"}))
-        return nullptr;
-    return rocm_linear_inference(x,
-        PyDict_GetItem(dict, interned(k_weight, "weight")),
-        PyDict_GetItem(dict, interned(k_bias, "bias")));
+            || !dict || !default_attribute_lookup(module)) return nullptr;
+    auto* weight = stored_field(module, dict, interned(k_weight, "weight"));
+    auto* bias = stored_field(module, dict, interned(k_bias, "bias"));
+#ifdef IS_ROCM
+    if (torch_functional && reinterpret_cast<PyObject*>(Py_TYPE(module)) == torch_linear_type
+            && weight && bias) {
+        static auto* name = PyUnicode_InternFromString("linear");
+        // The ordinary module namespace stores a plain function. Re-read
+        // that dictionary, not a cached answer, so monkeypatches are visible.
+        auto* current = PyModule_CheckExact(torch_functional)
+            ? PyDict_GetItem(PyModule_GetDict(torch_functional), name) : nullptr;
+        if (current != torch_linear && current != torch_wrapped_linear) {
+            GraphLockSuspend python_call;
+            PyObjHolder callable(PyObject_GetAttr(torch_functional, name));
+            return callable.obj ? PyObject_CallFunctionObjArgs(callable.obj, x, weight, bias, nullptr) : nullptr;
+        }
+    }
+#endif
+    return rocm_linear_inference(x, weight, bias);
 }
 
 PyObject* rocm_conv_module_inference(PyObject* module, PyObject* dict, PyObject* x) {

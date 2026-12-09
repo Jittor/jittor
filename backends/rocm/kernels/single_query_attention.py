@@ -13,6 +13,8 @@ from jittor._runtime.core_api import _stop_grad_outputs
 from .triton_causal import _device_arch
 
 
+SPLIT_MIN_LENGTH = 128
+
 def _geometry(q, k, v, *, attn_mask=None, dropout_p=0., is_causal=False,
               scale=None, allow_reduced_precision=False, enable_gqa=False):
     if (not jt.flags.no_grad
@@ -215,16 +217,38 @@ def inference(q, k, v, **kw):
     geometry = _geometry(q, k, v, **kw)
     if geometry is None:
         return None
+    return _launch(q, k, v, kw.get('attn_mask'), geometry)
+
+
+def pending_decode(q, k, v, *, scale, enable_gqa):
+    """Keep KV projections and updates lazy when the eager launch declines."""
+    from jittor.nn.functional.attention import _repeated_heads
+
+    if not all(isinstance(t, jt.Var) for t in (q, k, v)):
+        return None
+    if not enable_gqa and k._producer_name() in ('clone', 'reshape') \
+            and v._producer_name() in ('clone', 'reshape'):
+        repeated_k, repeated_v = _repeated_heads(k), _repeated_heads(v)
+        if repeated_k is not None and repeated_v is not None and repeated_k[1] == repeated_v[1]:
+            k, v, enable_gqa = repeated_k[0], repeated_v[0], True
+    geometry = _geometry(q, k, v, scale=scale, enable_gqa=enable_gqa,
+                         allow_reduced_precision=True)
+    if geometry is None:
+        return None
+    return _launch(q, k, v, None, geometry)
+
+
+def _launch(q, k, v, mask, geometry):
     inputs = [q, k, v]
-    if kw.get('attn_mask') is not None:
-        inputs.append(kw['attn_mask'])
+    if mask is not None:
+        inputs.append(mask)
     inputs = [value if value._storage_is_contiguous() else value.contiguous() for value in inputs]
     batch, heads = q.shape[:2]
     length = k.shape[2]
     # Independent score and value-channel tiles fill otherwise idle CUs
     # even at moderate cache lengths. Keep the single launch for short rows
     # and limit the temporary score storage to at most 32 MiB.
-    split = (length > 512 or (length >= 128 and batch*heads < 64)) and batch*heads*length <= (1<<23)
+    split = (length > 512 or (length >= SPLIT_MIN_LENGTH and batch*heads < 64)) and batch*heads*length <= (1<<23)
     width = q.shape[-1]
     source = _source(*geometry, split, (width + 15) // 16 * 16, width % 16 == 0)
     shape = [q.shape, (batch * heads, length)] if split else q.shape

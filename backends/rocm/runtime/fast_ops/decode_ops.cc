@@ -1,0 +1,369 @@
+// Included by the pyjt registration header in the on-demand ROCm extension.
+// No op definitions are registered; a miss leaves the caller's graph intact.
+#include "bindings/pyjt/fast/py_fast_internal.h"
+#include "bindings/pyjt/py_module_call.h"
+#include "core/graph.h"
+#include "core/memory_profiler.h"
+#include "mem/allocator/cuda_dual_allocator.h"
+#include "runtime/graph_pool.h"
+#include "runtime/rematerialization_scope.h"
+#include <climits>
+#include <cmath>
+
+namespace jittor {
+#if defined(IS_ROCM) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+DECLARE_FLAG(int, trace_py_var);
+DECLARE_FLAG(int, use_threading);
+DECLARE_FLAG(int, auto_mixed_precision_level);
+namespace {
+using namespace compat_fast_detail;
+using namespace rocm_decode;
+
+bool eager_active() {
+    return runtime_flag_no_grad() && runtime_use_cuda() && accelerator_backend_id() == BackendId::Rocm
+        && !amp_reg && !auto_mixed_precision_level && !keep_graph && !save_mem && !check_graph
+        && !use_threading && !trace_py_var && !profiler_enable && !profile_memory_enable && !V_ON(1)
+        && !graph_capture_active() && !state_capture_active() && !step_trace_active()
+        && !rematerialization_has_recording_owner()
+        && !async_exec_inflight.load(std::memory_order_acquire);
+}
+
+// Inspect only exact frontend types and their live ownership markers. In
+// particular, never treat a wrapper subclass as its backing native payload.
+Var* plain(PyObject* obj) {
+    if (!is_plain_frontend_var(obj) || !GET_INITED_FLAG(VarHolder, 1, obj)
+            || Py_TYPE(obj)->tp_getattro != PyObject_GenericGetAttr) return nullptr;
+    static auto* wrapper = PyUnicode_InternFromString("_torch_wrapper_meta");
+    static auto* scalar = PyUnicode_InternFromString("_torch_0d");
+    static auto* owner = PyUnicode_InternFromString("_torch_data_owner");
+    static auto* cpu = PyUnicode_InternFromString("_jittor_torch_force_cpu");
+    static auto* state_key = PyUnicode_InternFromString("_torch_object_state");
+    if (!wrapper || !scalar || !owner || !cpu || !state_key) return nullptr;
+    auto* attr = _PyType_Lookup(Py_TYPE(obj), wrapper);
+    if (attr && attr != Py_None) return nullptr;
+    auto** dict = _PyObject_GetDictPtr(obj);
+    if (dict && *dict) {
+        for (auto* marker : {wrapper, scalar, owner, cpu}) {
+            attr = PyDict_GetItem(*dict, marker);
+            if (attr && attr != Py_None && attr != Py_False) return nullptr;
+        }
+        // Logical ownership state is handled by the ordinary frontend.
+        if (PyDict_GetItem(*dict, state_key)) return nullptr;
+    }
+    auto* holder = GET_RAW_PTR(VarHolder, obj);
+    auto* v = holder->var;
+    if (!v || v->grad_hook || v->capture_owners || v->num <= 0
+            || (holder->view && !can_read_original_storage(v))
+            || v->flag(VarFlags::_kept) || v->flag(VarFlags::_execution_failed)
+            || v->flag(VarFlags::_first_order_only)) return nullptr;
+    return v;
+}
+
+bool tracks_gradient(Var* v) {
+    v->refresh_alias_requires_grad();
+    return !v->is_stop_grad() && !v->flag(VarFlags::_requires_grad_disabled);
+}
+
+Type float_type(NanoString dtype) {
+    if (dtype == ns_float32) return Type::Float;
+    if (dtype == ns_float16) return Type::Half;
+    if (dtype == ns_bfloat16) return Type::BFloat;
+    return Type::None;
+}
+
+// Recognize expand + reshape of a singleton group dimension while the
+// expansion is still pending. Peeling only pure nodes keeps any ordering
+// edges, unusual slices, already materialized repeats, and other layouts on
+// the ordinary path. We never construct an alias that needs its own sync.
+Var* pure_input(Var* v, OpId id) {
+    if (!v || v->is_finished()) return nullptr;
+    auto* op = v->input();
+    if (!op || !op->is_op(id) || op->_inputs.empty() || op_has_control_deps(op)) return nullptr;
+    return op->inputs().front();
+}
+
+Var* skip_clones(Var* v) {
+    static const auto clone = get_op_id("clone");
+    while (auto* input = pure_input(v, clone)) v = input;
+    return v;
+}
+
+Var* repeated_source(Var* v) {
+    static const auto reshape = get_op_id("reshape");
+    auto* repeated = skip_clones(pure_input(skip_clones(v), reshape));
+    if (auto* input = pure_input(repeated, op_ids::contiguous())) repeated = skip_clones(input);
+    auto* singleton = skip_clones(pure_input(repeated, op_ids::broadcast_to()));
+    if (!singleton || singleton->shape.size() != 5 || repeated->shape.size() != 5) return nullptr;
+    const auto& s = repeated->shape;
+    const NanoVector singleton_shape = {s[0], s[1], 1, s[3], s[4]};
+    if (s[1] <= 0 || s[2] <= 1 || s[0] != v->shape[0] || s[1] * s[2] != v->shape[1]
+            || s[3] != v->shape[2] || s[4] != v->shape[3]
+            || singleton->shape != singleton_shape) return nullptr;
+    auto* src = pure_input(singleton, op_ids::getitem());
+    if (src && !singleton->input()->is_storage_view()) return nullptr;
+    if (!src) src = pure_input(singleton, reshape);
+    const NanoVector source_shape = {s[0], s[1], s[3], s[4]};
+    if (!src || src->shape != source_shape
+            || src->storage_offset_bytes != singleton->storage_offset_bytes
+            || src->dtype() != v->dtype() || !can_read_original_storage(src)) return nullptr;
+    for (int i = 0; i < 4; ++i)
+        if (src->shape[i] > 1 && src->storage_stride(i) != singleton->storage_stride(i + (i >= 2)))
+            return nullptr;
+    return src;
+}
+
+Layout4 layout(Var* v, int rank) {
+    Layout4 result{};
+    for (int i = 0; i < rank; ++i) result.stride[4 - rank + i] = v->storage_stride(i);
+    return result;
+}
+
+bool wave64_device(int device) {
+    // ROCm builds may also target wave32 devices. Do not run a wave64
+    // reduction on one, and do not query properties on every launch.
+    static int widths[64]{};
+    if (!widths[device]) {
+        hipDeviceProp_t props{};
+        const auto status = hipGetDeviceProperties(&props, device);
+        CHECK(status == hipSuccess) << hipGetErrorString(status);
+        widths[device] = props.warpSize;
+    }
+    return widths[device] == 64;
+}
+
+bool materialized(Var* v) {
+    return v->is_finished() && v->mem_ptr && v->allocator;
+}
+
+struct Launch {
+    TryExecutorEntryScope entry;
+    Device device{BackendId::Rocm, -1};
+    Allocator* allocator = nullptr;
+
+    Launch() {
+        if (!entry.owns || async_exec_inflight.load(std::memory_order_acquire)) return;
+        device.index = current_device();
+        auto placement = frontend_placement_request();
+        if (device.index < 0 || device.index >= 64 || graph_pool_allocator(device)
+                || (placement.explicit_backend && placement != TensorPlacement(device))) return;
+        allocator = get_regular_allocator(device, false);
+    }
+
+    bool ready(Var* v) const {
+        return allocator && materialized(v)
+            && (v->allocator == allocator || v->allocator == &delay_free)
+            && v->allocator->device() == device.index && v->device_id == device.index
+            && (!v->placement.explicit_backend || v->placement == TensorPlacement(device));
+    }
+
+    VarPtr output(const NanoVector& shape, NanoString dtype) const {
+        VarPtr out(shape, dtype);
+        out->placement = TensorPlacement(device);
+        out->device_id = device.index;
+        out->set_stop_grad();
+        CHECK(out->alloc(allocator));
+        return out;
+    }
+
+    hipStream_t begin() const {
+        if (!backend_compute_stream_owned_here()) backend_compute_stream_acquire();
+        auto stream = backend_stream(device, BackendStreamKind::Compute);
+        record_active_launch(stream);
+        return reinterpret_cast<hipStream_t>(stream.handle);
+    }
+
+    void end() const {
+        backend_compute_stream_release(1ull << device.index);
+        const auto status = hipGetLastError();
+        CHECK(status == hipSuccess) << hipGetErrorString(status);
+    }
+};
+
+PyObject* wrap(VarPtr&& out, PyObject* like) {
+    out->finish_pending_liveness();
+    return make_py_var_typed(Py_TYPE(like), std::move(out), false);
+}
+
+} // namespace
+#endif
+
+PyObject* rocm_fast_sdpa_decode(PyObject* q, PyObject* k, PyObject* v, PyObject* mask,
+                                bool causal, PyObject* scale, bool gqa) {
+#if defined(IS_ROCM) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+    if (!eager_active()) Py_RETURN_NONE;
+    auto* a = plain(q);
+    auto* b = plain(k);
+    auto* c = plain(v);
+    auto* m = mask == Py_None ? nullptr : plain(mask);
+    if (!a || !b || !c || (mask != Py_None && !m) || (m && causal)
+            || tracks_gradient(a) || tracks_gradient(b) || tracks_gradient(c)
+            || (m && tracks_gradient(m))) Py_RETURN_NONE;
+    const auto& qs = a->shape;
+    const auto& ks = b->shape;
+    const auto& vs = c->shape;
+    if (qs.size() != 4 || qs[2] != 1 || ks.size() != 4 || vs.size() != 4) Py_RETURN_NONE;
+    const auto batch = qs[0], heads = qs[1], width = qs[3];
+    const auto kv = ks[1], length = ks[2], value_width = vs[3];
+    if (batch <= 0 || heads <= 0 || batch > INT_MAX / heads || kv <= 0 || heads % kv
+            || (!gqa && heads != kv) || length <= 0 || length > token_tile * max_splits
+            || width <= 0 || width > INT_MAX - 256 || value_width <= 0 || value_width > INT_MAX - 256
+            || ks[0] != batch || vs[0] != batch || ks[3] != width || vs[1] != kv
+            || vs[2] != length) Py_RETURN_NONE;
+    const NanoString dtype = a->dtype();
+    const auto type = float_type(dtype);
+    if (type == Type::None || b->dtype() != dtype || c->dtype() != dtype) Py_RETURN_NONE;
+    int64 group = heads / kv;
+    if (group == 1 && !b->is_finished() && !c->is_finished()) {
+        auto* k_src = repeated_source(b);
+        auto* v_src = repeated_source(c);
+        if (k_src && v_src && k_src->shape[1] == v_src->shape[1]) {
+            b = k_src;
+            c = v_src;
+            group = heads / b->shape[1];
+        }
+    }
+    if (!materialized(a) || !materialized(b) || !materialized(c) || (m && !materialized(m))) Py_RETURN_NONE;
+    Launch launch;
+    if (!launch.ready(a) || !launch.ready(b) || !launch.ready(c) || (m && !launch.ready(m))
+            || !wave64_device(launch.device.index)) Py_RETURN_NONE;
+    Attention args{};
+    args.mask_type = Type::None;
+    if (m) {
+        const int rank = m->shape.size();
+        if (rank < 1 || rank > 4) Py_RETURN_NONE;
+        if (m->dtype() == ns_bool) args.mask_type = Type::Bool;
+        else if (m->dtype() == dtype || m->dtype() == ns_float32) args.mask_type = float_type(m->dtype());
+        else Py_RETURN_NONE;
+        const int64 dims[] = {batch, heads, 1, length};
+        for (int i = 0; i < rank; ++i) {
+            const int axis = 4 - rank + i;
+            if (m->shape[i] != 1 && m->shape[i] != dims[axis]) Py_RETURN_NONE;
+            args.mask.stride[axis] = m->shape[i] == 1 ? 0 : m->storage_stride(i);
+        }
+    }
+    const double default_scale = 1.0 / std::sqrt(double(width));
+    double factor = default_scale;
+    if (scale != Py_None) {
+        if (PyFloat_CheckExact(scale)) factor = PyFloat_AS_DOUBLE(scale);
+        else if (PyLong_CheckExact(scale)) {
+            factor = PyLong_AsDouble(scale);
+            if (PyErr_Occurred()) return nullptr;
+        } else Py_RETURN_NONE;
+    }
+    if (!std::isfinite(float(factor))) Py_RETURN_NONE;
+    args.q_scale = float(factor);
+    args.k_scale = args.score_scale = 1.f;
+    if (type != Type::Float && !m && !causal
+            && a->storage_stride(3) == 1 && b->storage_stride(3) == 1
+            && c->storage_stride(3) == 1 && std::abs(factor - default_scale) <= 1e-12) {
+        args.q_scale = 1.f;
+        args.score_scale = float(factor);
+    } else if (type == Type::Float && std::abs(factor) > 1.) {
+        args.k_scale = float(std::sqrt(std::abs(factor)));
+        args.q_scale = std::copysign(args.k_scale, factor);
+    }
+    args.q = layout(a, 4);
+    args.k = layout(b, 4);
+    args.v = layout(c, 4);
+    args.heads = heads;
+    args.group = group;
+    args.length = length;
+    args.width = width;
+    args.value_width = value_width;
+    args.causal = causal;
+    args.chunk = token_tile;
+    args.splits = (length + args.chunk - 1) / args.chunk;
+    const int64 slots = batch * heads * args.splits;
+    if (args.splits > 1 && slots > (1 << 23) / (value_width + 2)) Py_RETURN_NONE;
+    auto out = launch.output({batch, heads, 1, value_width}, dtype);
+    VarPtr scratch;
+    if (args.splits > 1) scratch = launch.output({slots * (value_width + 2)}, ns_float32);
+    auto stream = launch.begin();
+    sdpa(a->mem_ptr, b->mem_ptr, c->mem_ptr, m ? m->mem_ptr : nullptr, out->mem_ptr,
+         scratch ? scratch->ptr<float>() : nullptr, batch * heads, type, args, stream);
+    launch.end();
+    if (scratch) scratch->finish_pending_liveness();
+    return wrap(std::move(out), q);
+#else
+    (void)q; (void)k; (void)v; (void)mask; (void)causal; (void)scale; (void)gqa;
+    Py_RETURN_NONE;
+#endif
+}
+
+PyObject* rocm_fast_cat2(PyObject* tensors, int64_t dim) {
+#if defined(IS_ROCM) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+    if (!eager_active() || (concat_selector_state && !concat_selector_unchanged())
+            || kernel_op_registered("tensor.setitem")) Py_RETURN_NONE;
+    const bool tuple = PyTuple_CheckExact(tensors);
+    if (tuple ? PyTuple_GET_SIZE(tensors) != 2
+              : !PyList_CheckExact(tensors) || PyList_GET_SIZE(tensors) != 2) Py_RETURN_NONE;
+    auto* x = tuple ? PyTuple_GET_ITEM(tensors, 0) : PyList_GET_ITEM(tensors, 0);
+    auto* y = tuple ? PyTuple_GET_ITEM(tensors, 1) : PyList_GET_ITEM(tensors, 1);
+    auto* a = plain(x);
+    auto* b = plain(y);
+    if (!a || !b || !materialized(a) || !materialized(b)
+            || tracks_gradient(a) || tracks_gradient(b) || a->dtype() != b->dtype() || b->num > INT_MAX || a->num > INT_MAX - b->num)
+        Py_RETURN_NONE;
+    const auto dtype = a->dtype();
+    if (float_type(dtype) == Type::None && dtype != ns_int32 && dtype != ns_int64) Py_RETURN_NONE;
+    const int rank = a->shape.size();
+    if (dim < 0) dim += rank;
+    if (dim < 0 || dim >= rank || int(b->shape.size()) != rank) Py_RETURN_NONE;
+    const bool dense = a->is_contiguous() && b->is_contiguous();
+    if (!dense && rank > 4) Py_RETURN_NONE;
+    Launch launch;
+    if (!launch.ready(a) || !launch.ready(b)) Py_RETURN_NONE;
+    NanoVector shape;
+    Cat args{};
+    uint32_t outer = 1;
+    for (int i = 0; i < rank; ++i) {
+        if (i != dim && a->shape[i] != b->shape[i]) Py_RETURN_NONE;
+        if (i < dim) outer *= a->shape[i];
+        shape.push_back(a->shape[i] + (i == dim ? b->shape[i] : 0));
+    }
+    args.count = a->num + b->num;
+    if (dense) {
+        args.left = a->num / outer;
+        args.right = b->num / outer;
+    } else {
+        args.a = layout(a, rank);
+        args.b = layout(b, rank);
+        for (int i = 0; i < 4; ++i) args.extent[i] = i < 4 - rank ? 1 : shape[i - (4 - rank)];
+        args.dim = 4 - rank + dim;
+        args.left = a->shape[dim];
+    }
+    auto out = launch.output(shape, dtype);
+    auto stream = launch.begin();
+    cat2(a->mem_ptr, b->mem_ptr, out->mem_ptr, dtype.dsize(), dense, args, stream);
+    launch.end();
+    return wrap(std::move(out), x);
+#else
+    (void)tensors; (void)dim;
+    Py_RETURN_NONE;
+#endif
+}
+
+#if defined(IS_ROCM) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+namespace {
+PyObject* eager_rms(PyObject* x, Var* a, Var* w, double eps) {
+    if (!eager_active() || plain(x) != a) Py_RETURN_NONE;
+    Launch launch;
+    if (!launch.ready(a) || !launch.ready(w) || !wave64_device(launch.device.index)) Py_RETURN_NONE;
+    const auto width = a->shape[a->shape.size() - 1];
+    auto out = launch.output(a->shape, a->dtype());
+    auto stream = launch.begin();
+    rms(a->mem_ptr, w->mem_ptr, out->mem_ptr, a->num / width, width, float(eps), stream);
+    launch.end();
+    return wrap(std::move(out), x);
+}
+} // namespace
+#endif
+
+PyObject* rocm_fast_rms_launcher() {
+#if defined(IS_ROCM) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+    return PyCapsule_New(reinterpret_cast<void*>(&eager_rms), rocm_decode::rms_capsule, nullptr);
+#else
+    Py_RETURN_NONE;
+#endif
+}
+} // namespace jittor

@@ -1038,6 +1038,10 @@ def _check_to_pybool(cond):
 #: on first use: a KV-cache update or a RoPE half swap, a hundred a decode
 #: token, built without the eight Python frames between here and the ops.
 _FAST_CAT = None
+if jt.compiler.has_rocm:
+    from jittor.backends.rocm.decode_fast import cat2 as _ROCM_CAT2
+else:
+    _ROCM_CAT2 = None
 
 
 def _bind_fast_cat():
@@ -1082,7 +1086,13 @@ def _cat_impl(tensors, dim=0, out=None, axis=None):
             fused = try_dispatch("tensor.cat_exclusive_cumprod", tensors[0], tensors[1], dim)
             if fused is not None:
                 return fused
-        fast = (_FAST_CAT or _bind_fast_cat())(tensors, dim)
+        native_cat = _FAST_CAT or _bind_fast_cat()
+        if (_ROCM_CAT2 is not None and type(tensors) in (list, tuple)
+                and len(tensors) == 2):
+            direct = _ROCM_CAT2(tensors, dim)
+            if direct is not None:
+                return _maybe_tag_rotate_half(direct, tensors, dim)
+        fast = native_cat(tensors, dim)
         if fast is not NotImplemented:
             if jt.flags.no_grad and fast.is_stop_grad():
                 return _maybe_tag_rotate_half(fast, tensors, dim)

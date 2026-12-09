@@ -10,6 +10,10 @@
 namespace jittor {
 
 void rocm_module_call_bind(PyObject* dispatch_parts);
+// @pyjt(_bind_rocm_decode_rms)
+void bind_rocm_decode_rms(PyObject* launcher);
+// @pyjt(_bind_rocm_decode_linear)
+void bind_rocm_decode_linear(PyObject* functional, PyObject* linear, PyObject* wrapped, PyObject* module_type);
 bool rocm_rms_contract_match(PyObject* module, PyObject* dict, PyObject* args,
                              PyObject* kwargs, bool rms_named);
 PyObject* rocm_bfloat16_rms_inference(PyObject* module, PyObject* dict, PyObject* x,

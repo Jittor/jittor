@@ -415,6 +415,10 @@ _dispatch_state = [_dispatch_module]
 _autocast_dtype_fn = None
 _cuda_backends_cache = (None, None)
 _FAST_SDPA_DECODE = getattr(jt.core, "_fast_sdpa_decode", None)
+if jt.compiler.has_rocm:
+    from jittor.backends.rocm.decode_fast import sdpa_decode as _ROCM_SDPA_DECODE
+else:
+    _ROCM_SDPA_DECODE = None
 _DEFAULT_SDPA_DECODE_IMPL = None
 
 
@@ -508,13 +512,16 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
         # graph replay (35.5 -> 84 ms a qwen3 prefill, device 4.5 ms better).
         attn_mask, is_causal = None, True
     q_shape = query.shape
-    if (causal_alignment == "top_left" and len(q_shape) == 4 and q_shape[2] == 1
-            and len(key.shape) == 4 and key.shape[2] > 1):
+    if causal_alignment == "top_left" and len(q_shape) == 4 and q_shape[2] == 1:
+        k_shape = key.shape
+    else:
+        k_shape = ()
+    if len(k_shape) == 4 and (k_shape[2] > 1 or backend == 'rocm'):
         # Fast-path single-token decode when all default SDPA backends are enabled.
         cuda = _get_cuda_backends()
         if (cuda.flash_sdp_enabled() and cuda.mem_efficient_sdp_enabled()
                 and cuda.math_sdp_enabled() and cuda.cudnn_sdp_enabled()):
-            if _FAST_SDPA_DECODE is not None and not dropout_p:
+            if _FAST_SDPA_DECODE is not None and not dropout_p and backend != 'rocm':
                 decoded = _FAST_SDPA_DECODE(
                     query, key, value, attn_mask,
                     0.0, bool(is_causal), scale, bool(enable_gqa),
@@ -530,6 +537,11 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
             )
             if decoded is not None:
                 return decoded
+            if _ROCM_SDPA_DECODE is not None and backend == 'rocm' and not dropout_p:
+                decoded = _ROCM_SDPA_DECODE(query, key, value, attn_mask, bool(is_causal),
+                                            scale, bool(enable_gqa), k_shape[2])
+                if decoded is not None:
+                    return decoded
     # Torch's default fused attention rounds probability products in BF16.
     # Ask the native owner for its admitted backend-precision path; its math
     # fallback and the native public default keep FP32 intermediates.
@@ -637,6 +649,11 @@ def install_attention(ctx):
     nn = ctx.target_namespace.nn
     g = ctx.jittor_module
     ctx.state["sdpa_backend_cache"] = {}
+    if _ROCM_SDPA_DECODE is not None:
+        # NN extras replace the initial linear alias with this stock wrapper
+        # after attention is installed. Any subsequent replacement is live.
+        from .extra_api import _linear
+        jt.core._bind_rocm_decode_linear(nn.functional, nn.functional.linear, _linear, nn.Linear)
 
     nn.functional.scaled_dot_product_attention = scaled_dot_product_attention
     g.scaled_dot_product_attention = scaled_dot_product_attention
