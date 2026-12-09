@@ -881,6 +881,39 @@ def test_mixed_output_odd_gemm_values_and_vjp(dtype, trans_a, trans_b, view):
         _assert_device_equal(dw, db.T if trans_b else db, dtype)
 
 
+@pytest.mark.parametrize('dtype', ['float16', 'bfloat16', 'float32'])
+@pytest.mark.parametrize('m,k,n', [(1,1024,1025),(1,1536,2049),(1,2048,1023),
+                                   (1,1025,1025),(1,1040,257),(2,1024,1025),(4,3072,259),(8,512,513)])
+def test_decode_gemv_values(dtype, m, k, n):
+    rng = np.random.default_rng(440)
+    x, w, b = [rng.integers(-8, 9, shape).astype('float32') / 32
+               for shape in ((m,k),(n,k),(n,))]
+    with jt.no_grad(), jt.flag_scope(auto_graph_replay=0, float32_matmul_precision='highest'):
+        xj, wj, bj = [jt.array(a).cast(dtype) for a in (x,w,b)]
+        expected = x @ w.T
+        _assert_device_equal(get_library_ops('hipblas').hipblas_matmul(xj,wj,False,True), expected, dtype)
+        _assert_device_equal(jt.nn.linear(xj,wj,bj), expected+b, dtype)
+
+
+@pytest.mark.parametrize('dtype', ['float16', 'bfloat16'])
+def test_decode_gemv_graph_replay(dtype):
+    rng = np.random.default_rng(441)
+    x, w = [rng.integers(-8, 9, shape).astype('float32') / 32
+            for shape in ((1,1024),(1025,1024))]
+    with jt.no_grad(), jt.flag_scope(auto_graph_replay=0):
+        matmul = get_library_ops('hipblas').hipblas_matmul
+        wj = jt.array(w).cast(dtype)
+        step = jt.capture_step(lambda a,b: matmul(a,b,False,True), record=True)
+        try:
+            for i in range(6):
+                a = x + i/32
+                _assert_device_equal(step(jt.array(a).cast(dtype),wj), a@w.T, dtype)
+            assert step.refused is None
+            assert step.stats['graph'] > 0, step._graph_refused
+        finally:
+            step.invalidate()
+
+
 @pytest.mark.parametrize('dtype', ['float16', 'bfloat16'])
 def test_mixed_output_and_biased_linear_capture_read_live_operands(dtype):
     rng = np.random.default_rng(82)

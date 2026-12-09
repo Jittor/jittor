@@ -90,7 +90,8 @@ const int length=in1->shape[2], dim=in0->shape[3], heads=in0->shape[0]*in0->shap
 const float scale = float(1./std::sqrt(double(dim)));
 '''
     if split:
-        host += f'''dim3 score_grid(heads,(length+127)/128);
+        host += f'''const int score_tile = length <= 512 ? 16 : 128;
+        dim3 score_grid(heads,(length+score_tile-1)/score_tile);
         hip_single_query_scores<<<score_grid,256>>>({params});
         CHECK(hipGetLastError() == hipSuccess);
         dim3 pv_grid(heads,(dim+31)/32);
@@ -99,7 +100,7 @@ const float scale = float(1./std::sqrt(double(dim)));
         host += f'hip_single_query_direct<<<heads,256,length*sizeof(float)>>>({params});'
     host += '\nCHECK(hipGetLastError() == hipSuccess);'
     kernel = r'''
-__global__ static void FUNCTION(const in0_type* q, const in1_type* k,
+__global__ __launch_bounds__(256) static void FUNCTION(const in0_type* q, const in1_type* k,
         const in2_type* v, out0_type* output, float* workspace, int length, int heads, int kv_heads, int dim_arg, float scale %(mask_args)s) {
     constexpr int Stage = STAGE;
     const int dim = %(width)s;
@@ -123,8 +124,9 @@ __global__ static void FUNCTION(const in0_type* q, const in1_type* k,
             int d=j*16+lane;
             qreg[j] = %(load_valid)sfloat(query[d])%(query_scale)s%(load_else)s;
         }
-        const int first=Stage==1?blockIdx.y*128:0;
-        const int end=Stage==1?min(length,first+128):length;
+        const int score_tile = length <= 512 ? 16 : 128;
+        const int first=Stage==1?blockIdx.y*score_tile:0;
+        const int end=Stage==1?min(length,first+score_tile):length;
         for (int tile=first; tile<end; tile+=16) {
             const int pos = tile + subgroup;
             float score = 0.f;
@@ -189,6 +191,7 @@ __global__ static void FUNCTION(const in0_type* q, const in1_type* k,
         for (int pos=0;pos<length;++pos) z+=scores[pos]*float(value[pos*dim+tid]);
         output[uint64_t(blockIdx.x)*dim+tid]=out0_type(z);
     }
+    return;
 }
 ''' % dict(query_scale=query_scale, score_scale=score_scale, mask_args=mask_args, apply_mask=apply_mask,
            width=width, tile=tile, load_valid=load_valid, load_else=load_else,
@@ -218,9 +221,10 @@ def inference(q, k, v, **kw):
     inputs = [value if value._storage_is_contiguous() else value.contiguous() for value in inputs]
     batch, heads = q.shape[:2]
     length = k.shape[2]
-    # Short queries use one block per head. Long rows use independent score
-    # and value-channel tiles with at most 32 MiB of temporary scores.
-    split = length > 512 and batch*heads*length <= (1<<23)
+    # Independent score and value-channel tiles fill otherwise idle CUs
+    # even at moderate cache lengths. Keep the single launch for short rows
+    # and limit the temporary score storage to at most 32 MiB.
+    split = (length > 512 or (length >= 128 and batch*heads < 64)) and batch*heads*length <= (1<<23)
     width = q.shape[-1]
     source = _source(*geometry, split, (width + 15) // 16 * 16, width % 16 == 0)
     shape = [q.shape, (batch * heads, length)] if split else q.shape

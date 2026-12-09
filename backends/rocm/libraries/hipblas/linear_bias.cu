@@ -1,3 +1,4 @@
+#ifdef IS_ROCM
 #include "linear_bias.h"
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
@@ -53,7 +54,7 @@ __device__ inline float gemv_unpack(unsigned bits) {
     else return __half2float(__ushort_as_half(static_cast<unsigned short>(bits)));
 }
 
-template<bool Bf16, int Waves>
+template<bool Bf16, int Waves, int Passes = 0>
 __global__ __launch_bounds__(256) void linear_row_gemv(
         const uint16_t* input, const uint16_t* weights, void* output,
         int rows, int columns) {
@@ -64,7 +65,7 @@ __global__ __launch_bounds__(256) void linear_row_gemv(
     float a = 0.f, b = 0.f, c = 0.f, d = 0.f;
     if (row < rows) {
         const auto* w = weights + int64_t(row) * columns;
-        for (int j = lane * gemv_pack; j < columns; j += lanes * gemv_pack) {
+        auto accumulate = [&](int j) {
             const uint4 u = *reinterpret_cast<const uint4*>(w + j);
             const uint4 v = *reinterpret_cast<const uint4*>(input + j);
             a = fmaf(gemv_unpack<Bf16>(u.x), gemv_unpack<Bf16>(v.x), a);
@@ -75,6 +76,16 @@ __global__ __launch_bounds__(256) void linear_row_gemv(
             b = fmaf(gemv_unpack<Bf16>(u.z >> 16), gemv_unpack<Bf16>(v.z >> 16), b);
             c = fmaf(gemv_unpack<Bf16>(u.w), gemv_unpack<Bf16>(v.w), c);
             d = fmaf(gemv_unpack<Bf16>(u.w >> 16), gemv_unpack<Bf16>(v.w >> 16), d);
+        };
+        // Exact pack multiples let the compiler schedule all wide loads
+        // together, without a per-pass loop exit or address recurrence.
+        if constexpr (Passes) {
+            #pragma unroll
+            for (int pass = 0; pass < Passes; ++pass)
+                accumulate((lane + pass * lanes) * gemv_pack);
+        } else {
+            for (int j = lane * gemv_pack; j < columns; j += lanes * gemv_pack)
+                accumulate(j);
         }
     }
     float value = (a + b) + (c + d);
@@ -99,16 +110,16 @@ __global__ __launch_bounds__(256) void linear_row_gemv(
     return;
 }
 
-template<int Waves>
+template<int Waves, int Passes = 0>
 void launch_row_gemv(const void* input, const void* weight, void* output,
         int rows, int columns, bool bf16, hipStream_t stream) {
     constexpr int rows_per_block = gemv_waves / Waves;
     const unsigned blocks = unsigned((int64_t(rows) + rows_per_block - 1) / rows_per_block);
     if (bf16)
-        linear_row_gemv<true, Waves><<<blocks, 256, 0, stream>>>(
+        linear_row_gemv<true, Waves, Passes><<<blocks, 256, 0, stream>>>(
             static_cast<const uint16_t*>(input), static_cast<const uint16_t*>(weight), output, rows, columns);
     else
-        linear_row_gemv<false, Waves><<<blocks, 256, 0, stream>>>(
+        linear_row_gemv<false, Waves, Passes><<<blocks, 256, 0, stream>>>(
             static_cast<const uint16_t*>(input), static_cast<const uint16_t*>(weight), output, rows, columns);
     return;
 }
@@ -119,7 +130,15 @@ hipError_t hip_linear_row_gemv(const void* input, const void* weight,
     // One wave covers 512 elements per vector-load pass. Use more waves
     // as the reduction grows, but avoid excessive workgroups for narrow
     // rows and excessive cooperative reduction when two waves suffice.
-    if (columns <= 512 || (columns <= 1536 && columns > 1024 && rows <= 2048))
+    const int packs_per_wave = columns / (gemv_wave * gemv_pack);
+    const bool full_waves = columns % (gemv_wave * gemv_pack) == 0;
+    if (full_waves && packs_per_wave == 2 && rows <= 4096)
+        launch_row_gemv<1, 2>(input, weight, output, rows, columns, bf16, stream);
+    else if (full_waves && packs_per_wave == 3 && rows <= 3072)
+        launch_row_gemv<1, 3>(input, weight, output, rows, columns, bf16, stream);
+    else if (full_waves && packs_per_wave == 4 && rows <= 2048)
+        launch_row_gemv<2, 2>(input, weight, output, rows, columns, bf16, stream);
+    else if (columns <= 512 || (columns <= 1536 && columns > 1024 && rows <= 2048))
         launch_row_gemv<1>(input, weight, output, rows, columns, bf16, stream);
     else if (columns <= 1024 || (rows >= 768 && rows <= 1280 && columns > 2048))
         launch_row_gemv<2>(input, weight, output, rows, columns, bf16, stream);
@@ -128,3 +147,4 @@ hipError_t hip_linear_row_gemv(const void* input, const void* weight,
     return hipGetLastError();
 }
 }
+#endif // IS_ROCM

@@ -1025,6 +1025,83 @@ def test_pv_plan_accepts_both_value_layouts_for_the_same_geometry(strided_first)
             np.testing.assert_array_equal(vj.numpy(),v)
 
 
+@pytest.mark.parametrize('dtype', ['float16','bfloat16','float32'])
+@pytest.mark.parametrize('heads,kv_heads,length,dim', [(8,2,1,64),(8,8,65,80),
+    (16,8,129,128),(8,2,255,96),(8,8,513,64),(8,2,4095,80)])
+def test_decode_single_query_tiles(dtype, heads, kv_heads, length, dim):
+    from jittor.backends.rocm.kernels import single_query_attention as provider
+    if provider._device_arch(jt.current_device()) != 'gfx928':
+        pytest.skip('Validated gfx928 device required')
+    rng = np.random.default_rng(442)
+    with jt.no_grad(), jt.flag_scope(auto_graph_replay=0):
+        q,k,v = [jt.array(rng.normal(0,.4,shape).astype('float32')).cast(dtype)
+                 for shape in ((1,heads,1,dim),(1,kv_heads,length,dim),(1,kv_heads,length,dim))]
+        raw = [x.float32().numpy() for x in (q,k,v)]
+        mask = rng.random((1,heads,1,length)) > .2
+        mask[:,0] = False
+        mask[:,1,0,0] = True
+        out = provider.inference(q,k,v,attn_mask=jt.array(mask),enable_gqa=heads!=kv_heads,
+                                 allow_reduced_precision=True)
+        assert out is not None
+        out.sync()
+        assert out.location() == 'device' and jt.core.dispatch_context([out])[0] == 'rocm'
+        expected = _pv_plan_reference(raw[0]/np.sqrt(dim),np.repeat(raw[1],heads//kv_heads,axis=1),
+                                      np.repeat(raw[2],heads//kv_heads,axis=1),mask)
+        np.testing.assert_allclose(out.float32().numpy(),expected,rtol=.005 if dtype=='bfloat16' else .001,
+                                   atol=2e-5 if dtype=='float32' else 3e-4)
+
+
+def test_decode_single_query_graph_replay():
+    from jittor.backends.rocm.kernels import single_query_attention as provider
+    if provider._device_arch(jt.current_device()) != 'gfx928':
+        pytest.skip('Validated gfx928 device required')
+    rng = np.random.default_rng(443)
+    with jt.no_grad(), jt.flag_scope(auto_graph_replay=0):
+        q,k = [jt.array(rng.normal(0,.4,shape).astype('float32')).cast('bfloat16')
+               for shape in ((1,8,1,128),(1,2,255,128))]
+        raw_q,raw_k = q.float32().numpy(), k.float32().numpy()
+        def run(value,mask):
+            return provider.inference(q,k,value,attn_mask=mask,enable_gqa=True,
+                                      allow_reduced_precision=True)
+        step = jt.capture_step(run, record=True)
+        try:
+            for _ in range(6):
+                value = jt.array(rng.normal(0,.4,k.shape).astype('float32')).cast('bfloat16')
+                mask = rng.random((1,8,1,255)) > .2
+                mask[:,0] = False
+                expected = _pv_plan_reference(raw_q/np.sqrt(128),np.repeat(raw_k,4,axis=1),
+                    np.repeat(value.float32().numpy(),4,axis=1),mask)
+                out = step(value,jt.array(mask))
+                out.sync()
+                assert out.location() == 'device'
+                np.testing.assert_allclose(out.float32().numpy(),expected,rtol=.005,atol=3e-4)
+            assert step.refused is None
+            assert step.stats['graph'] > 0, step._graph_refused
+        finally:
+            step.invalidate()
+
+
+def test_decode_single_query_split_nonfinite():
+    from jittor.backends.rocm.kernels import single_query_attention as provider
+    if provider._device_arch(jt.current_device()) != 'gfx928':
+        pytest.skip('Validated gfx928 device required')
+    q = np.ones((1,4,1,64),np.float32)
+    k = np.zeros((1,4,255,64),np.float32)
+    v = np.ones_like(k)
+    k[0,0,17,0] = np.nan
+    v[0,1,31,0] = np.inf
+    v[0,2,32,0] = -np.inf
+    with jt.no_grad(), jt.flag_scope(auto_graph_replay=0):
+        out = provider.inference(*map(jt.array,(q,k,v)),attn_mask=jt.zeros((1,1,1,255),dtype='bool'))
+        out.sync()
+        assert out.location() == 'device'
+        actual = out.numpy()
+        assert np.isnan(actual[0,0]).all()
+        assert np.isnan(actual[0,1,0,0]) and np.isnan(actual[0,2,0,0])
+        np.testing.assert_array_equal(actual[0,1:,0,1:],0.)
+        np.testing.assert_array_equal(actual[0,3],0.)
+
+
 def test_prepared_single_query_attention_reads_live_cache_extents(monkeypatch):
     from jittor.backends.rocm.kernels import single_query_attention as provider
 
