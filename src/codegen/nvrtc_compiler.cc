@@ -26,6 +26,12 @@
 #include <unistd.h>
 #endif
 
+#ifdef IS_ROCM
+#include <hip/hip_runtime.h>
+#include <hip/hiprtc.h>
+#include <sys/stat.h>
+#endif
+
 #include "bindings/pyjt/gil.h"
 #include "codegen/op_compiler.h"
 #include "core/fused_op.h"
@@ -52,8 +58,8 @@
 namespace jittor {
 
 DEFINE_FLAG(int, use_nvrtc, 1,
-    "Compile eligible CUDA fused elementwise kernels in-process with NVRTC "
-    "instead of invoking nvcc (1=enabled, 0=disabled).");
+    "Compile eligible accelerator fused elementwise kernels in-process with NVRTC/HIPRTC "
+    "instead of invoking the external compiler (1=enabled, 0=disabled).");
 
 DECLARE_FLAG(string, nvcc_path);
 DECLARE_FLAG(string, cache_path);
@@ -301,6 +307,71 @@ static NvrtcApi& nvrtc_api() {
     return *api;
 }
 
+#elif defined(IS_ROCM)
+struct HiprtcApi {
+    void* handle = nullptr;
+    bool available = false;
+    std::string version;
+    decltype(&hiprtcVersion) version_fn = nullptr;
+    decltype(&hiprtcCreateProgram) create = nullptr;
+    decltype(&hiprtcDestroyProgram) destroy = nullptr;
+    decltype(&hiprtcCompileProgram) compile = nullptr;
+    decltype(&hiprtcGetProgramLogSize) log_size = nullptr;
+    decltype(&hiprtcGetProgramLog) log = nullptr;
+    decltype(&hiprtcGetCodeSize) code_size = nullptr;
+    decltype(&hiprtcGetCode) code = nullptr;
+    std::mutex compile_mu;
+};
+
+static HiprtcApi& hiprtc_api() {
+    static HiprtcApi api;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        api.handle = dlopen("libhiprtc.so", RTLD_LAZY | RTLD_LOCAL);
+        if (!api.handle) api.handle = dlopen("libgalaxyhip.so", RTLD_LAZY | RTLD_LOCAL);
+        auto load = [&](auto& fn, const char* name) {
+            fn = reinterpret_cast<typename std::remove_reference<decltype(fn)>::type>(
+                dlsym(api.handle ? api.handle : RTLD_DEFAULT, name));
+            return fn != nullptr;
+        };
+        if (!load(api.version_fn, "hiprtcVersion") || !load(api.create, "hiprtcCreateProgram") ||
+            !load(api.destroy, "hiprtcDestroyProgram") || !load(api.compile, "hiprtcCompileProgram") ||
+            !load(api.log_size, "hiprtcGetProgramLogSize") || !load(api.log, "hiprtcGetProgramLog") ||
+            !load(api.code_size, "hiprtcGetCodeSize") || !load(api.code, "hiprtcGetCode")) return;
+        int major = 0, minor = 0, runtime = 0;
+        if (api.version_fn(&major, &minor) != HIPRTC_SUCCESS || hipRuntimeGetVersion(&runtime) != hipSuccess)
+            return;
+        Dl_info info{};
+        struct stat st{};
+        if (!dladdr(reinterpret_cast<void*>(api.compile), &info) || !info.dli_fname || stat(info.dli_fname, &st))
+            return;
+        api.version = std::to_string(major) + "." + std::to_string(minor) + ":" +
+            std::to_string(runtime) + ":" + std::to_string(st.st_size) + ":" + std::to_string(st.st_mtime);
+        api.available = true;
+    });
+    return api;
+}
+
+// Compilation workers may have a different thread-local default device.
+// Require homogeneous visible devices so snapshots always target the same ISA.
+static const std::string& detect_hip_arch() {
+    static const std::string arch = []() -> std::string {
+        int count = 0;
+        if (hipGetDeviceCount(&count) != hipSuccess || count <= 0) return {};
+        std::string result;
+        for (int d = 0; d < count; ++d) {
+            hipDeviceProp_t prop{};
+            if (hipGetDeviceProperties(&prop, d) != hipSuccess || prop.warpSize != 64) return {};
+            if (d == 0) result = prop.gcnArchName;
+            else if (result != prop.gcnArchName) return {};
+        }
+        return result;
+    }();
+    return arch;
+}
+#endif
+
+#if (defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)) || defined(IS_ROCM)
 static NvrtcDType to_nvrtc_dtype(NanoString ns) {
     if (ns == ns_float32) return NvrtcDType::F32;
     if (ns == ns_float64) return NvrtcDType::F64;
@@ -704,6 +775,7 @@ static std::string emit_binary_expr(
     return emit_cast(x, tx, tz);
 }
 
+#ifndef IS_ROCM
 static int detect_device_sm_arch(int device_id) {
     auto& api = nvrtc_api();
     if (api.available && api.cuDeviceGet && device_id >= 0) {
@@ -749,6 +821,8 @@ static int detect_sm_arch() {
     return 0;
 }
 
+#endif
+
 static std::string extract_math_policy(const std::string& jit_key) {
     for (const auto& kv : parse_jit_keys(jit_key)) {
         if (kv.first == "JIT_cuda_math") return kv.second;
@@ -756,7 +830,27 @@ static std::string extract_math_policy(const std::string& jit_key) {
     return runtime_flag_cuda_kernel_math();
 }
 
-static const char* kNvrtcPrelude = R"CUDA(
+#ifdef IS_ROCM
+static const char* kRtcConversions = R"HIP(
+#include <hip/hip_fp16.h>
+#include <hip/hip_bfloat16.h>
+__device__ __forceinline__ float _jt_f16_to_f32(unsigned short h) {
+    return __half2float(__ushort_as_half(h));
+}
+__device__ __forceinline__ unsigned short _jt_f32_to_f16(float f) {
+    return __half_as_ushort(__float2half_rn(f));
+}
+__device__ __forceinline__ float _jt_bf16_to_f32(unsigned short b) {
+    hip_bfloat16 h;
+    h.data = b;
+    return float(h);
+}
+__device__ __forceinline__ unsigned short _jt_f32_to_bf16(float f) {
+    return hip_bfloat16(f).data;
+}
+)HIP";
+#else
+static const char* kRtcConversions = R"CUDA(
 __device__ __forceinline__ float _jt_f16_to_f32(unsigned short h) {
     float f;
     asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
@@ -783,7 +877,9 @@ __device__ __forceinline__ unsigned short _jt_f32_to_bf16(float f) {
     return (unsigned short)((bits + 0x7fffu + lsb) >> 16);
 #endif
 }
-__device__ __forceinline__ float _jt_max_f32(float a, float b) {
+)CUDA";
+#endif
+static const char* kNvrtcPrelude = R"CUDA(__device__ __forceinline__ float _jt_max_f32(float a, float b) {
     return ((a > b) | (a != a)) ? a : b;
 }
 __device__ __forceinline__ float _jt_min_f32(float a, float b) {
@@ -881,8 +977,14 @@ __device__ __forceinline__ long long _jt_fmod_i64(long long x, long long y) {
 static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCompileSnapshot* out) {
     if (!use_nvrtc || profiler_enable || jit_search_kernel) return false;
     if (!fop || fop->ops.empty() || fop->ops.size() > 128 || fop->vars.size() > 128) return false;
+#ifdef IS_ROCM
+    if (fop->execution_backend() != BackendId::Rocm || !hiprtc_api().available ||
+        detect_hip_arch().empty()) return false;
+    if ((jit_key ? extract_math_policy(*jit_key) : runtime_flag_cuda_kernel_math()) != "strict") return false;
+#else
     if (fop->execution_backend() != BackendId::Cuda) return false;
     if (!nvrtc_api().available) return false;
+#endif
 
     // Loop options: allow empty or only CPU-specific "FLAGS: -O3 "
     if (jit_key && !jit_key->empty()) {
@@ -912,6 +1014,9 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
         Var* v = fop->vars[vi].var;
         int vtype = fop->vars[vi].type;
         if (!v || v->dsize() <= 0 || to_nvrtc_dtype(v->dtype()) == NvrtcDType::INVALID) return false;
+#ifdef IS_ROCM
+        if (v->dtype() == ns_float64 || v->dtype() == ns_int8 || v->dtype() == ns_uint8) return false;
+#endif
         if (v->shape.size() > 8) return false;
         if (v->num < 0) return false;
         for (size_t d = 0; d < v->shape.size(); ++d) {
@@ -944,6 +1049,10 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
     static const OpId id_binary = get_op_id("binary");
     static const OpId id_ternary = get_op_id("ternary");
     static const OpId id_broadcast = get_op_id("broadcast_to");
+#ifdef IS_ROCM
+    // A standalone scalar ArrayOp already has a precompiled HIP kernel.
+    if (nops == 1 && fop->ops[0]->type_id() == id_array) return false;
+#endif
 
     // Determine structural var roles purely from the DAG (invariant under jit_key!):
     //   0 = unreached, 1 = scalar broadcast source (always 1 element), 2 = main grid.
@@ -1085,6 +1194,15 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
             NvrtcDType tx = to_nvrtc_dtype(uop->x->dtype());
             NvrtcDType ty = to_nvrtc_dtype(uop->y->dtype());
             if (!unary_op_supported(uop->ns, tx, ty)) return false;
+#ifdef IS_ROCM
+            if (uop->ns == ns_cast) {
+                if (tx != ty && !(is_half_dtype(tx) && ty == NvrtcDType::F32) &&
+                    !(tx == NvrtcDType::F32 && is_half_dtype(ty))) return false;
+            } else if (tx != ty || (uop->ns != ns_negative && uop->ns != ns_abs &&
+                       uop->ns != ns_relu && uop->ns != ns_conj && uop->ns != ns_logical_not &&
+                       !(tx == NvrtcDType::F32 && (uop->ns == ns_exp || uop->ns == ns_log ||
+                           uop->ns == ns_sqrt || uop->ns == ns_tanh)))) return false;
+#endif
             if (out) {
                 OpDesc d;
                 d.kind = 2;
@@ -1104,6 +1222,16 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
             NvrtcDType ty = to_nvrtc_dtype(bop->y->dtype());
             NvrtcDType tz = to_nvrtc_dtype(bop->z->dtype());
             if (!binary_op_supported(bop->ns, tx, ty, tz)) return false;
+#ifdef IS_ROCM
+            if (tx != ty || (tz != tx && tz != NvrtcDType::BOOL)) return false;
+            if (bop->ns != ns_add && bop->ns != ns_subtract && bop->ns != ns_multiply &&
+                !(bop->ns == ns_divide && tx == NvrtcDType::F32) &&
+                bop->ns != ns_less && bop->ns != ns_less_equal && bop->ns != ns_greater &&
+                bop->ns != ns_greater_equal && bop->ns != ns_equal && bop->ns != ns_not_equal &&
+                bop->ns != ns_logical_and && bop->ns != ns_logical_or && bop->ns != ns_logical_xor)
+                return false;
+            if (tx == NvrtcDType::BOOL && bop->ns == ns_subtract) return false;
+#endif
             if (out) {
                 OpDesc d;
                 d.kind = 3;
@@ -1125,6 +1253,9 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
             NvrtcDType tz = to_nvrtc_dtype(top->z->dtype());
             if (tc == NvrtcDType::INVALID || tx == NvrtcDType::INVALID ||
                 ty == NvrtcDType::INVALID || tz == NvrtcDType::INVALID) return false;
+#ifdef IS_ROCM
+            if (tc != NvrtcDType::BOOL || tx != ty || tx != tz) return false;
+#endif
             if (out) {
                 OpDesc d;
                 d.kind = 4;
@@ -1178,7 +1309,7 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
 
     // Generate pure CUDA C kernel source (ZERO #includes!)
     std::ostringstream ss;
-    ss << kNvrtcPrelude << "\n";
+    ss << kRtcConversions << kNvrtcPrelude << "\n";
     if (plan.any_strided) {
         ss << R"CUDA(
 struct JtIndexDivisor {
@@ -1249,7 +1380,11 @@ struct JtIndexDivisor {
     ss << "}\n\n";
 
     // Kernel signature: flat typed parameters matching launch trampoline exact order
+#ifdef IS_ROCM
+    ss << "extern \"C\" __global__ __launch_bounds__(256) void jittor_nvrtc_kernel(\n";
+#else
     ss << "extern \"C\" __global__ void jittor_nvrtc_kernel(\n";
+#endif
     ss << "    int num";
     if (plan.vec_width > 1) ss << ",\n    int vec_num";
     for (size_t k = 0; k < plan.inputs.size(); ++k) {
@@ -1348,6 +1483,25 @@ struct JtIndexDivisor {
                    << " = in" << k << "[" << offset << "];\n";
             } else {
                 const char* pack = wide ? "uint4" : vec4_ctype(dtype);
+#ifdef IS_ROCM
+                if (plan.inputs[k].is_strided) {
+                    // Keep packed output stores even when a view has a nonunit
+                    // inner stride or an unaligned row. Match the normal HIP
+                    // emitter's per-pack contiguous-load/gather choice.
+                    ss << "        " << pack << " iv" << k << (wide ? "_raw" : "") << ";\n";
+                    ss << "        const auto* base" << k << " = in" << k << " + " << offset << ";\n";
+                    ss << "        if (stride_" << k << "_" << plan.rank - 1
+                       << " == 1 && ((unsigned long long)base" << k << " % "
+                       << nvrtc_dtype_size(dtype) * vec_width << " == 0))\n";
+                    ss << "            iv" << k << (wide ? "_raw" : "") << " = *reinterpret_cast<const "
+                       << pack << "*>(base" << k << ");\n";
+                    ss << "        else {\n#pragma unroll\n";
+                    ss << "            for (int lane = 0; lane < " << vec_width << "; ++lane)\n"
+                       << "                reinterpret_cast<" << storage_ctype(dtype) << "*>(&iv" << k
+                       << (wide ? "_raw" : "") << ")[lane] = base" << k << "[lane * stride_"
+                       << k << "_" << plan.rank - 1 << "];\n        }\n";
+                } else
+#endif
                 ss << "        " << pack << " iv" << k << (wide ? "_raw" : "")
                    << " = *reinterpret_cast<const " << pack << "*>(in" << k << " + " << offset << ");\n";
                 if (wide) {
@@ -1387,14 +1541,22 @@ struct JtIndexDivisor {
     for (size_t k = 0; k < plan.outputs.size(); ++k)
         ss << "        out" << k << "[i] = ov" << k << ";\n";
     ss << "    }\n";
+#ifdef IS_ROCM
+    ss << "    return;\n";
+#endif
     ss << "}\n";
 
     out->jit_key = *jit_key;
     out->cuda_source = ss.str();
     out->math_policy = extract_math_policy(*jit_key);
-    out->sm_arch = detect_sm_arch();
     out->plan = std::move(plan);
+#ifdef IS_ROCM
+    out->hip_arch = detect_hip_arch();
+    return !out->hip_arch.empty();
+#else
+    out->sm_arch = detect_sm_arch();
     return out->sm_arch > 0;
+#endif
 }
 
 static uint64_t fnv1a_64(const void* data, size_t len) {
@@ -1559,19 +1721,56 @@ struct NvrtcFusedKernel {
         if (api.cuCtxGetCurrent(&ctx) != CUDA_SUCCESS || !ctx) return;
         get_or_load_for_current_context(true);
     }
+#elif defined(IS_ROCM)
+    std::mutex mu;
+    // Modules remain resident for graph replay and asynchronous launches.
+    std::unordered_map<int, hipFunction_t> loaded;
+    std::atomic<hipFunction_t> fast_fn[16]{};
+
+    hipFunction_t get_or_load_for_current_context(int dev) {
+        if (static_cast<unsigned>(dev) < 16) {
+            auto fn = fast_fn[dev].load(std::memory_order_acquire);
+            if (fn) return fn;
+        }
+        std::lock_guard<std::mutex> lock(mu);
+        auto it = loaded.find(dev);
+        if (it != loaded.end()) return it->second;
+        if (graph_capture_recording) {
+            graph_capture_refuse("HIPRTC module load during graph capture", true);
+            return nullptr;
+        }
+        hipModule_t module = nullptr;
+        hipFunction_t fn = nullptr;
+        auto rc = hipModuleLoadData(&module, image.data());
+        if (rc == hipSuccess) rc = hipModuleGetFunction(&fn, module, "jittor_nvrtc_kernel");
+        if (rc != hipSuccess || !fn) {
+            if (module) (void)hipModuleUnload(module);
+            LOGf << "HIPRTC module load failed:" << hipGetErrorString(rc);
+        }
+        loaded.emplace(dev, fn);
+        if (static_cast<unsigned>(dev) < 16)
+            fast_fn[dev].store(fn, std::memory_order_release);
+        return fn;
+    }
+
+    void preload_if_context_active() {
+        if (!graph_capture_recording) get_or_load_for_current_context(current_device());
+    }
 #endif
 };
 
 bool nvrtc_is_available() {
 #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
     return nvrtc_api().available;
+#elif defined(IS_ROCM)
+    return hiprtc_api().available && !detect_hip_arch().empty();
 #else
     return false;
 #endif
 }
 
 bool nvrtc_can_compile(FusedOp* fop) {
-#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+#if (defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)) || defined(IS_ROCM)
     return analyze_and_build(fop, nullptr, nullptr);
 #else
     (void)fop;
@@ -1580,7 +1779,7 @@ bool nvrtc_can_compile(FusedOp* fop) {
 }
 
 bool nvrtc_build_snapshot(FusedOp* fop, const std::string& jit_key, NvrtcCompileSnapshot& out) {
-#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+#if (defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)) || defined(IS_ROCM)
     return analyze_and_build(fop, &jit_key, &out);
 #else
     (void)fop; (void)jit_key; (void)out;
@@ -1681,6 +1880,57 @@ std::shared_ptr<NvrtcFusedKernel> nvrtc_compile_snapshot(const NvrtcCompileSnaps
     }
     LOGvv << "NVRTC compiled CUBIN (" >> kernel->image.size() << "bytes) for" << snap.jit_key;
     return kernel;
+#elif defined(IS_ROCM)
+    auto& api = hiprtc_api();
+    if (!api.available || snap.hip_arch.empty() || snap.cuda_source.empty() || snap.math_policy != "strict")
+        return nullptr;
+    const std::string arch_opt = "--offload-arch=" + snap.hip_arch;
+    const char* opts[] = {arch_opt.c_str(), "-O3", "-fno-fast-math", "-ffp-contract=off"};
+    std::string tag = api.version + "|" + snap.math_policy + "|" + snap.jit_key;
+    for (auto opt : opts) tag += std::string("|") + opt;
+    tag += "\n" + snap.cuda_source;
+    uint64_t hash = fnv1a_64(tag.data(), tag.size());
+    std::string path;
+    if (!cache_path.empty() && !snap.jit_key.empty())
+        path = Op::get_filename_from_jit_key(snap.jit_key, ".hiprtc.hsaco");
+    auto kernel = std::make_shared<NvrtcFusedKernel>();
+    kernel->plan = snap.plan;
+    if (!path.empty() && load_cached_image(path, 0, hash, kernel->image, kernel->is_cubin)) {
+        g_nvrtc_disk_hit_count.fetch_add(1, std::memory_order_relaxed);
+        return kernel;
+    }
+    hiprtcProgram prog = nullptr;
+    auto rc = api.create(&prog, snap.cuda_source.c_str(), "jittor_hiprtc.hip", 0, nullptr, nullptr);
+    if (rc == HIPRTC_SUCCESS && prog) {
+        {
+            GILReleaseScope gil_release;
+            std::lock_guard<std::mutex> lock(api.compile_mu);
+            rc = api.compile(prog, sizeof(opts) / sizeof(opts[0]), opts);
+        }
+        if (rc == HIPRTC_SUCCESS) {
+            size_t size = 0;
+            rc = api.code_size(prog, &size);
+            if (rc == HIPRTC_SUCCESS && size > 0 && size <= (64u << 20)) {
+                kernel->image.resize(size);
+                rc = api.code(prog, kernel->image.data());
+            }
+        } else {
+            size_t size = 0;
+            if (api.log_size(prog, &size) == HIPRTC_SUCCESS && size > 1) {
+                std::string log(size, '\0');
+                api.log(prog, &log[0]);
+                LOGv << "HIPRTC compile failed, falling back to hipcc:" << log;
+            }
+        }
+        api.destroy(&prog);
+    }
+    if (rc != HIPRTC_SUCCESS || kernel->image.empty()) {
+        g_nvrtc_fallback_count.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
+    g_nvrtc_compile_count.fetch_add(1, std::memory_order_relaxed);
+    if (!path.empty()) save_cached_image(path, 0, hash, kernel->image, true);
+    return kernel;
 #else
     (void)snap;
     return nullptr;
@@ -1688,7 +1938,7 @@ std::shared_ptr<NvrtcFusedKernel> nvrtc_compile_snapshot(const NvrtcCompileSnaps
 }
 
 void nvrtc_fused_entry(Op* op) {
-#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+#if (defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)) || defined(IS_ROCM)
     auto* fop = static_cast<FusedOp*>(op);
     ASSERT(fop->context && fop->context->nvrtc_kernel);
     auto& kernel = *fop->context->nvrtc_kernel;
@@ -1715,6 +1965,11 @@ void nvrtc_fused_entry(Op* op) {
         in_ptrs[k] = p;
         if (!aligned_vec || input.is_scalar) continue;
         if (input.is_strided) {
+#ifdef IS_ROCM
+            // The HIP emitter gathers a pack when a row is not contiguous
+            // and aligned; only the output row width must be pack-aligned.
+            continue;
+#else
             // A broadcast over the innermost axis needs just one scalar
             // load. Other inputs need a contiguous, aligned pack on every row.
             if (!(input.stride_mask & (1u << inner_dim))) continue;
@@ -1723,6 +1978,7 @@ void nvrtc_fused_entry(Op* op) {
                 if (input.stride_mask & (1u << d))
                     aligned_vec = v->storage_stride(d) % width == 0;
             }
+#endif
         }
         size_t align_req = (size_t)nvrtc_dtype_size(input.dtype) * width;
         aligned_vec = aligned_vec && (reinterpret_cast<uintptr_t>(p) & (align_req - 1u)) == 0;
@@ -1779,6 +2035,42 @@ void nvrtc_fused_entry(Op* op) {
         }
     }
 
+#ifdef IS_ROCM
+    // Match the emitted AMDGPU kernarg ABI: natural alignment for primitive
+    // arguments, and four-byte alignment for the two-uint IndexDivisor.
+    // HIP copies this buffer at submission (including graph capture).
+    alignas(8) char arg_buffer[2048];
+    size_t arg_size = 0;
+    const auto append = [&](const void* data, size_t size, size_t alignment) {
+        size_t offset = (arg_size + alignment - 1) & ~(alignment - 1);
+        // Initialize any ABI padding without clearing the entire stack buffer.
+        if (offset != arg_size) std::memset(arg_buffer + arg_size, 0, offset - arg_size);
+        std::memcpy(arg_buffer + offset, data, size);
+        arg_size = offset + size;
+    };
+    append(&num, sizeof(num), alignof(int));
+    if (plan.vec_width > 1) append(&vec_num, sizeof(vec_num), alignof(int));
+    for (size_t k = 0; k < plan.inputs.size(); ++k) append(&in_ptrs[k], sizeof(void*), alignof(void*));
+    for (size_t k = 0; k < plan.outputs.size(); ++k) append(&out_ptrs[k], sizeof(void*), alignof(void*));
+    for (size_t k = 0; k < plan.scalar_arrays.size(); ++k) {
+        size_t size = nvrtc_dtype_size(plan.scalar_arrays[k].dtype);
+        append(scalar_buf[k], size, size);
+    }
+    if (plan.any_strided) {
+        for (int d = 0; d < plan.rank; ++d) {
+            if (!(plan.union_stride_mask & (1u << d))) continue;
+            if (d > 0) append(&shapes[d], sizeof(IndexDivisor), alignof(IndexDivisor));
+            if (d < plan.rank - 1) append(&aboves[d], sizeof(IndexDivisor), alignof(IndexDivisor));
+        }
+        for (int si = 0; si < stride_val_count; ++si)
+            append(&stride_vals[si], sizeof(int), alignof(int));
+    }
+    ASSERT(arg_size <= sizeof(arg_buffer));
+    void* extra[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, arg_buffer,
+                     HIP_LAUNCH_PARAM_BUFFER_SIZE, &arg_size, HIP_LAUNCH_PARAM_END};
+    int dev = current_device();
+    auto func = kernel.get_or_load_for_current_context(dev);
+#else
     // Assemble kernel parameter pointer array matching exact kernel parameter order
     void* params[256];
     int pi = 0;
@@ -1799,18 +2091,33 @@ void nvrtc_fused_entry(Op* op) {
     }
     ASSERT(pi <= 256);
 
-    CUfunction func = kernel.get_or_load_for_current_context();
-    if (!func) return; // Capture refused as retryable; caller will re-run outside capture.
+    auto func = kernel.get_or_load_for_current_context();
     int dev = current_device();
+#endif
+    if (!func) return; // Capture refused as retryable; caller will re-run outside capture.
+#ifdef IS_ROCM
+    auto stream = reinterpret_cast<hipStream_t>(
+        backend_stream({BackendId::Rocm, dev >= 0 ? dev : 0}, BackendStreamKind::Compute).handle);
+#else
     CUstream stream = reinterpret_cast<CUstream>(
         backend_stream({BackendId::Cuda, dev >= 0 ? dev : 0}, BackendStreamKind::Compute).handle);
+#endif
 
-    const unsigned int block = 256u;
     int work_items = (plan.vec_width > 1 && vec_num > 0) ? vec_num : num;
+#ifdef IS_ROCM
+    // Avoid launching four wavefronts for a tiny scalar/vector tail.
+    const unsigned int block = work_items <= 64 ? 64u : (work_items <= 128 ? 128u : 256u);
+#else
+    const unsigned int block = 256u;
+#endif
     unsigned int grid = (unsigned int)((work_items + (int)block - 1) / (int)block);
     if (grid == 0) grid = 1;
     if (grid > 65535u) grid = 65535u;
 
+#ifdef IS_ROCM
+    auto rc = hipModuleLaunchKernel(func, grid, 1, 1, block, 1, 1, 0, stream, nullptr, extra);
+    if (rc != hipSuccess) LOGf << "HIPRTC kernel launch failed:" << hipGetErrorString(rc);
+#else
     auto& api = nvrtc_api();
     CUresult rc = api.cuLaunchKernel(func, grid, 1, 1, block, 1, 1, 0, stream, params, nullptr);
     if (rc != CUDA_SUCCESS) {
@@ -1818,6 +2125,7 @@ void nvrtc_fused_entry(Op* op) {
         if (api.cuGetErrorString) api.cuGetErrorString(rc, &err);
         LOGf << "cuLaunchKernel failed for NVRTC fused kernel (code=" >> rc << "):" << err;
     }
+#endif
     g_nvrtc_launch_count.fetch_add(1, std::memory_order_relaxed);
 #else
     (void)op;
@@ -1826,7 +2134,7 @@ void nvrtc_fused_entry(Op* op) {
 }
 
 bool nvrtc_try_compile(FusedOp* fop, FusedOpContext& ctx, const std::string& jit_key) {
-#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+#if (defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)) || defined(IS_ROCM)
     NvrtcCompileSnapshot snap;
     if (!nvrtc_build_snapshot(fop, jit_key, snap)) return false;
     auto kernel = nvrtc_compile_snapshot(snap);
@@ -1841,7 +2149,7 @@ bool nvrtc_try_compile(FusedOp* fop, FusedOpContext& ctx, const std::string& jit
 }
 
 void nvrtc_preload_kernel(NvrtcFusedKernel& kernel) {
-#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+#if (defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)) || defined(IS_ROCM)
     kernel.preload_if_context_active();
 #else
     (void)kernel;
@@ -1849,7 +2157,7 @@ void nvrtc_preload_kernel(NvrtcFusedKernel& kernel) {
 }
 
 bool nvrtc_try_compile_and_run(FusedOp* fop, JK& jk) {
-#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+#if (defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)) || defined(IS_ROCM)
     if (!use_nvrtc || profiler_enable || jit_search_kernel || graph_capture_recording) return false;
     if (!nvrtc_can_compile(fop)) return false;
 
