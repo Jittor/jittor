@@ -1,4 +1,4 @@
-"""Strict FP32 values, gradients and live HIP graph inputs for large GEMMs."""
+"""ROCm GEMM plan precision, gradients, and live HIP graph inputs."""
 
 import numpy as np
 import pytest
@@ -94,5 +94,83 @@ def test_fp32_matmul_graph_replay(batch, rows, cols, inner, trans_b, primed):
                 jt.core.graph_launch(graph)
                 # Keep the recorded output allocation at the same address.
                 _device_equal(out.clone(), lhs @ rhs)
+        finally:
+            jt.core.graph_release(graph)
+
+
+@pytest.mark.parametrize('batch,rows,cols,inner,trans_a,trans_b', [
+    ((), 768, 1024, 768, False, True),
+    ((4,), 512, 512, 512, False, False),
+    ((2, 2), 512, 512, 520, True, True),
+])
+def test_bf16_plan_forward_and_gradients(native_rocm, batch, rows, cols, inner, trans_a, trans_b):
+    rng = np.random.default_rng(928)
+    ops = get_library_ops('hipblas')
+    gemm = ops.hipblas_batched_matmul if batch else ops.hipblas_matmul
+    a = _values(rng, (*batch, rows, inner))
+    b = _values(rng, (*batch, inner, cols))
+    seed = _values(rng, (*batch, rows, cols))
+
+    def operand(arr, transpose=False):
+        return jt.array(arr.swapaxes(-1, -2).copy() if transpose else arr).bfloat16()
+
+    def check(value, expected):
+        value.sync()
+        assert tuple(jt.core.dispatch_context([value])) == ('rocm', jt.current_device())
+        assert str(value.dtype) == 'bfloat16'
+        np.testing.assert_allclose(value.float32().numpy(), expected, atol=1e-4, rtol=1/256)
+
+    with jt.no_grad(), jt.flag_scope(auto_graph_replay=0):
+        for i in range(3):
+            x = a + i / 16
+            check(gemm(operand(x, trans_a), operand(b, trans_b), trans_a, trans_b), x @ b)
+
+    # A settled inference plan must not replace training's existing route.
+    with jt.enable_grad(), jt.flag_scope(auto_graph_replay=0):
+        aj, bj = operand(x, trans_a).start_grad(), operand(b, trans_b).start_grad()
+        out = gemm(aj, bj, trans_a, trans_b)
+        da, db = jt.grad((out * operand(seed)).float32().sum(), [aj, bj])
+        ga = seed @ b.swapaxes(-1, -2)
+        gb = x.swapaxes(-1, -2) @ seed
+        check(out, x @ b)
+        check(da, ga.swapaxes(-1, -2) if trans_a else ga)
+        check(db, gb.swapaxes(-1, -2) if trans_b else gb)
+
+
+@pytest.mark.parametrize('primed', [False, True])
+def test_bf16_batched_capture_with_live_operands(native_rocm, primed):
+    ops = get_library_ops('hipblas')
+    gemm = ops.hipblas_batched_matmul
+    # Distinct eligible batch counts ensure that cold capture cannot see a
+    # tuned entry from the other test. Binary fractions make the expected
+    # result exactly representable while varying the operands per batch.
+    base = np.arange(5 if primed else 6, dtype='float32')[:, None, None]
+    shape = (len(base), 512, 512)
+
+    def operand(value):
+        return jt.array(np.broadcast_to(value, shape).copy()).bfloat16()
+
+    with jt.no_grad(), jt.flag_scope(auto_graph_replay=0):
+        x, w = operand(base / 32), operand((base + 1) / 64)
+        for _ in range(3 if primed else 1):
+            gemm(x, w).sync()
+        jt.sync_all(True)
+        assert jt.core.graph_capture_begin()
+        try:
+            out = gemm(x, w)
+            jt.sync([out], False, False)
+        finally:
+            graph = jt.core.graph_capture_end()
+        assert graph, jt.core.graph_capture_refusal()
+        try:
+            for i in range(1, 4):
+                lhs, rhs = (base + i) / 32, (2 * base - i) / 64
+                x._copy_into(operand(lhs))
+                w._copy_into(operand(rhs))
+                jt.core.graph_launch(graph)
+                result = out.clone().sync()
+                assert tuple(jt.core.dispatch_context([result])) == ('rocm', jt.current_device())
+                assert str(result.dtype) == 'bfloat16'
+                np.testing.assert_array_equal(result.float32().numpy(), np.broadcast_to(512 * lhs * rhs, shape))
         finally:
             jt.core.graph_release(graph)

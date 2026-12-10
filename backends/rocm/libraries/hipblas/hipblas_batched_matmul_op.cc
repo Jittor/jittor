@@ -7,6 +7,9 @@
 #include "runtime/backend.h"
 #include "runtime/float32_precision.h"
 #include "tiny_batched_matmul.h"
+#ifdef HAS_ROCM_HIPBLASLT
+#include "hipblaslt_gemm.h"
+#endif
 
 namespace jittor {
 
@@ -99,6 +102,15 @@ void HipblasBatchedMatmulOp::run() {
             c->ptr<float>(), layout.ldc, c->is_stop_grad(),
             stride_b, stride_a, stride_c, batch_count);
     } else {
+#ifdef HAS_ROCM_HIPBLASLT
+        if (a->dtype() == ns_bfloat16 && c->is_stop_grad() && !c->flag(VarFlags::_graph_freed)
+                && a->is_contiguous() && b->is_contiguous()) {
+            auto stream = static_cast<hipStream_t>(backend_ops(BackendId::Rocm).compute_stream(device));
+            if (try_hipblaslt_bf16_gemm(device, stream, left, right, layout.columns, layout.rows,
+                    layout.inner, b->mem_ptr, layout.lda, a->mem_ptr, layout.ldb,
+                    c->mem_ptr, layout.ldc, stride_b, stride_a, stride_c, batch_count)) return;
+        }
+#endif
         auto handle = hipblas_bind_stream(device);
         const auto type = a->dtype() == ns_float16 ? hipblas_gemm_types::f16 : hipblas_gemm_types::bf16;
         check_hipblas(hipblasGemmStridedBatchedEx(handle, left, right,
