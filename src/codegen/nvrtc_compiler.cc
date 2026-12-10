@@ -503,7 +503,8 @@ static bool hiprtc_unary_supported(NanoString op, NvrtcDType tx, NvrtcDType ty) 
         // Keep direct half/integer conversions with hipcc. The HIP half
         // constructors/conversion operators need not go through float.
         return (!is_half_dtype(tx) && !is_half_dtype(ty)) || tx == ty ||
-            tx == NvrtcDType::F32 || ty == NvrtcDType::F32;
+            tx == NvrtcDType::F32 || ty == NvrtcDType::F32 ||
+            (is_half_dtype(tx) && is_half_dtype(ty));
     }
     if (op == ns_logical_not) return ty == NvrtcDType::BOOL;
     if (op == ns_isnan || op == ns_isinf || op == ns_isfinite)
@@ -516,11 +517,17 @@ static bool hiprtc_unary_supported(NanoString op, NvrtcDType tx, NvrtcDType ty) 
     if (tx == ty && (op == ns_abs || op == ns_relu || op == ns_conj ||
                      (op == ns_negative && tx != NvrtcDType::BOOL) ||
                      (op == ns_bitwise_not && !is_float_dtype(tx)))) return true;
-    if (tx != NvrtcDType::F32) return false;
+    if (tx != NvrtcDType::F32 && !is_half_dtype(tx)) return false;
     if (op == ns_round_int || op == ns_floor_int || op == ns_ceil_int)
-        return ty == NvrtcDType::I32 || ty == NvrtcDType::I64;
-    // The shared emitter uses the same *f math entry points as the strict
-    // hipcc FP32 expressions. Do not assume this for HIP's half intrinsics.
+        return tx == NvrtcDType::F32 && (ty == NvrtcDType::I32 || ty == NvrtcDType::I64);
+    // FP16OpType computes the same-type transcendental operations in
+    // float, except for FP16 log/exp/sqrt which use native half intrinsics.
+    // Keep narrow sigmoid (whose clamp uses half min) on the external
+    // compiler until its NaN semantics are matched. For a widened FP32
+    // result, FP16OpType selects the common FP32 table and casts the input
+    // to float before evaluation.
+    if (tx == ty && is_half_dtype(tx))
+        return op != ns_sigmoid && unary_op_supported(op, tx, ty);
     return ty == NvrtcDType::F32 && unary_op_supported(op, tx, ty);
 }
 
@@ -670,6 +677,14 @@ static std::string emit_unary_expr(NanoString op, const std::string& x, NvrtcDTy
         return emit_from_float(res, ty);
     };
 
+#ifdef IS_ROCM
+    if (tx == NvrtcDType::F16 && ty == tx) {
+        // Do not substitute float opmath for the HIP half intrinsics: it
+        // can change rounding and lower to a different device routine.
+        const char* fn = op == ns_exp ? "hexp" : op == ns_log ? "hlog" : op == ns_sqrt ? "hsqrt" : nullptr;
+        if (fn) return std::string("__half_as_ushort(") + fn + "(__ushort_as_half(" + x + ")))";
+    }
+#endif
     if (op == ns_exp) return math_fn("expf", "exp");
     if (op == ns_log) return math_fn("logf", "log");
     if (op == ns_log1p) return math_fn("log1pf", "log1p");

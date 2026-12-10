@@ -91,10 +91,10 @@ with jt.no_grad():
         signatures[name] = []
         for out in outputs:
             assert out.location() == "device", name
-            a = out.numpy().copy()
-            if a.dtype == np.float32:
+            a = (out.float32() if str(out.dtype) == "bfloat16" else out).numpy().copy()
+            if a.dtype in (np.dtype('float32'), np.dtype('float16')):
                 # NaN payloads are immaterial; preserve all other bits.
-                a[np.isnan(a)] = np.float32(np.nan)
+                a[np.isnan(a)] = a.dtype.type(np.nan)
             signatures[name].append(a.tobytes().hex())
 
     fp = np.resize(np.array([np.nan, np.inf, -np.inf, -0., 0., -0.5, 0.5, -3., 2.,
@@ -115,6 +115,26 @@ with jt.no_grad():
             jt.isnan(half), jt.isinf(half), jt.isfinite(half),
             jt.ternary(jt.isfinite(half), half.float32(), 0.),
         ])
+
+    # Native half intrinsics and FP32 opmath must each match the hipcc
+    # table, including vector tails. Widen the results only after sync so
+    # the narrow operation itself is exercised as a HIPRTC kernel.
+    for dtype in ("float16", "bfloat16"):
+        a = np.resize(np.array([0., -0., 1., -1., .125, -.75, 3., -8.,
+                                0.00006103515625, np.inf, -np.inf, np.nan],
+                               dtype=np.float32), (7, 19))
+        h = jt.array(a).cast(dtype).sync()
+        with jt.flag_scope(amp_reg=jt.amp_flags.keep_white):
+            for name in ("exp", "log", "sqrt", "log1p", "sin", "asin", "sinh", "asinh",
+                         "cos", "acos", "cosh", "acosh", "tan", "atan", "tanh", "atanh",
+                         "erf", "erfinv", "round", "floor", "ceil"):
+                def narrow_math():
+                    out = getattr(h, name)()
+                    assert str(out.dtype) == dtype
+                    return [out]
+                check_dispatch(dtype + "_" + name, narrow_math)
+        check_dispatch(dtype + "_cross_half", lambda: [
+            h.cast("bfloat16" if dtype == "float16" else "float16")])
 
     for dtype in ("int32", "int64"):
         a = np.resize(np.array([0, 1, 3, 8, 127, 255], dtype=dtype), (7, 20))
@@ -243,7 +263,8 @@ def _run(tmp_path, enabled):
     result = run_child_script(
         SCRIPT,
         env={"JT_USE_NVRTC": str(int(enabled)), "JT_USE_PARALLEL_OP_COMPILER": "8",
-             "JT_BUILD_CACHE_NAME": "hiprtc_test_" + tmp_path.parent.name + "_" + tmp_path.name},
+             "JT_BUILD_CACHE_NAME": "hiprtc_test_" + tmp_path.parent.name + "_" + tmp_path.name,
+             "JITTOR_HOME": str(tmp_path / "cache")},
         directory=tmp_path, without_torch_mode=True, timeout=1800, text=True,
     )
     assert result.returncode == 0, result.stdout + result.stderr

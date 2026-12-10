@@ -117,6 +117,39 @@ def test_strided_flat_graph_live_metadata():
             cap.invalidate()
 
 
+def test_backend_indexing_pch():
+    # Backend indexing TUs carry registry-provided -I flags and composed
+    # sources have a leading #line. Neither should disable the local PCH.
+    from pathlib import Path
+
+    raw = np.arange(3 * 17 * 7, dtype=np.float32).reshape(3, 17, 7)
+    values = np.arange(17, dtype=np.float32).reshape(1, 17, 1)
+    expected = raw.copy()
+    expected[:, :, -2:-1] = values
+    with jt.no_grad(), jt.flag_scope(use_jit_pch=1, backend_fallback='error'):
+        x = jt.array(raw).sync()
+        v = jt.array(values).sync()
+        x[:, :, -2:-1] = v
+        assert x.sync().location() == 'device'
+        np.testing.assert_array_equal(x.numpy(), expected)
+        # Materialize a mixed advanced/basic slice, not a pure storage view.
+        ids = jt.array([2, 0], dtype='int64').sync()
+        y = x[ids, 1::2, ::2].sync()
+        assert y.location() == 'device'
+        np.testing.assert_array_equal(y.numpy(), expected[[2, 0], 1::2, ::2])
+        jit_dir = Path(jt.compiler.cache_path) / 'jit'
+        for op in ('setitem', 'getitem'):
+            commands = []
+            for source in jit_dir.glob(op + '__*.cc'):
+                if '#define JIT_cuda 1' not in source.read_text():
+                    continue
+                key = source.with_suffix('.so.key')
+                if key.is_file():
+                    commands.append(key.read_text().splitlines()[0])
+            assert any('-Xarch_device --include=' in cmd and
+                       '-Xarch_host --include=' in cmd for cmd in commands), op
+
+
 def test_vector_grid_hip_graph_replay():
     def workload(x):
         y = x * 2 + 1

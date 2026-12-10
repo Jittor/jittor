@@ -830,6 +830,13 @@ static bool src_is_hip_pch_compatible(const string& src) {
         pos = end + 1;
         if (line.empty() || startswith(line, "//")) continue;
         if (startswith(line, "#include")) break;
+        // Composed backend sources start with a source-location marker.
+        // This does not change any of the precompiled declarations. Only
+        // admit the literal form emitted by the generator, not a macro or
+        // a continued preprocessing line.
+        if (startswith(line, "#line 1 \"") && line.back() == '"' &&
+            line.find('"', 9) == line.size() - 1 && line.find('\\') == string::npos)
+            continue;
         if (startswith(line, "#define ") || startswith(line, "#undef ")) {
             string norm;
             bool in_ws = false;
@@ -1031,6 +1038,33 @@ static bool extra_flags_safe_for_shared_cache(const string& extra_flags) {
             return false;
     }
     return true;
+}
+
+// Unlike the cross-worktree cache, a local PCH can depend on backend-local
+// headers. Keep the full include flags in its signature and compilation
+// command: stripping them could change header resolution. Only admit the
+// in-tree backend kernel directories supplied by the operator registry;
+// arbitrary extension include paths retain the conservative fallback.
+static bool extra_flags_safe_for_hip_pch(const string& extra_flags) {
+    if (extra_flags_safe_for_shared_cache(extra_flags)) return true;
+    const string root = canonical_path_or_self(repo_root_from_jittor_path(jittor_path));
+    if (root.empty()) return false;
+    string remaining;
+    for (const auto& token : shsplit(extra_flags)) {
+        if (startswith(token, "-I") && token.size() > 2) {
+            // shsplit preserves surrounding quotes (the registry emits -I"...").
+            const string path = strip_quotes_and_trailing_slash(token.substr(2));
+            if (path.empty() || path.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./+-") != string::npos)
+                return false;
+            const string dir = canonical_path_or_self(path);
+            if (!path_is_within_dir(dir, root + "/backends/cuda/kernels") &&
+                !path_is_within_dir(dir, root + "/backends/rocm/kernels"))
+                return false;
+        } else {
+            remaining += token + " ";
+        }
+    }
+    return extra_flags_safe_for_shared_cache(remaining);
 }
 
 static string compiler_binary_fingerprint(const string& compiler_path) {
@@ -1378,7 +1412,7 @@ jit_op_entry_t compile(const string& jit_key, const string& src, const bool is_c
         strip(extra_flags).empty() && src_is_pch_compatible(effective_src);
     const bool hip_pch_eligible = is_cuda_op && !device_link &&
         accelerator_compiler.language == "hip" && use_jit_pch &&
-        extra_flags_safe_for_shared_cache(extra_flags) &&
+        extra_flags_safe_for_hip_pch(extra_flags) &&
         src_is_hip_pch_compatible(effective_src);
     if (cpu_pch_eligible) {
         string existing_pch_h;
