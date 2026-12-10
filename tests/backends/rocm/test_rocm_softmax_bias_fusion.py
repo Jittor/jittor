@@ -68,6 +68,28 @@ def test_sliced_pending_bias_and_nonfinite(zero, offset, native_rocm):
         np.testing.assert_array_equal(base.numpy(), raw)
 
 
+@pytest.mark.parametrize('dtype,width', [
+    ('float32', 128), ('float16', 256), ('bfloat16', 512),
+    ('bfloat16', 1024), ('float32', 8192),
+])
+@pytest.mark.parametrize('offset', [0, 1])
+def test_aligned_tiles_and_tail_rows(dtype, width, offset, native_rocm):
+    rng = np.random.default_rng(73)
+    shape = (max(9, 65536 // width + 1), width)
+    raw = rng.normal(size=shape).astype('float32')
+    raw[-1] = -np.inf
+    with jt.no_grad():
+        x = jt.array(np.concatenate((np.zeros(offset, 'float32'), raw.ravel()))).cast(dtype).sync()
+        x = x[offset:].reshape(shape)
+        b = jt.array(rng.normal(size=(1, width)).astype('float32')).cast(dtype).sync()
+        expected = _reference((x + b).sync().float32().numpy(), zero=True)
+        y = try_softmax_bias(x + b, True)
+        assert y is not None and y.sync().location() == 'device'
+        assert jt.core.dispatch_context([y])[0] == 'rocm'
+        np.testing.assert_allclose(y.float32().numpy(), expected,
+                                   rtol=3e-5 if dtype == 'float32' else .009, atol=2e-6)
+
+
 def test_pending_scale_replay_and_training_fallback(native_rocm):
     rng = np.random.default_rng(17)
     shape = (257, 1024)

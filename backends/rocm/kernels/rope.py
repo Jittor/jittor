@@ -129,7 +129,19 @@ def _neox_core_source(width, float32, seq_major, b, h, l):
     vec4 = int(float32 and half % 4 == 0)
     half_vec2 = max(1, half // 8)
     half_vec4 = max(1, half // 4)
-    return r"""
+    # The source key includes the broadcast pattern, not the extents.
+    # Preserve live dimensions for replay while eliminating unused coordinates.
+    source = r"""
+    __device__ __forceinline__ static void neox_rows(Index row, int H, int S,
+            Index& input_row, Index& factor_row) {
+        const Index bh = (%(seq_major)d || %(c0_gt1)d || %(c1_gt1)d) ? row / S : 0;
+        const Index bi = (%(seq_major)d || %(c0_gt1)d) ? bh / H : 0;
+        const Index hi = (%(seq_major)d || %(c1_gt1)d) ? bh %% H : 0;
+        const Index si = (%(seq_major)d || %(c2_gt1)d) ? row %% S : 0;
+        input_row = %(seq_major)d ? (bi * S + si) * H + hi : row;
+        factor_row = ((%(c0_gt1)d ? bi : 0) * (%(c1_gt1)d ? H : 1)
+            + (%(c1_gt1)d ? hi : 0)) * (%(c2_gt1)d ? S : 1) + (%(c2_gt1)d ? si : 0);
+    }
     __device__ __forceinline__ static out0_type rocm_neox_elem(
             in0_type a, in1_type c, in0_type b, in2_type s, bool neg) {
 #pragma clang fp contract(off)
@@ -181,25 +193,17 @@ def _neox_core_source(width, float32, seq_major, b, h, l):
         if constexpr (sizeof(in0_type) == 2 && %(vec2)d) {
             constexpr int kHalfVec = %(half_vec2)d;
             constexpr int kFullVec = kHalfVec * 2;
-            long long total_vecs = (long long)B * H * S * kHalfVec;
-            long long stride = (long long)blockDim.x * gridDim.x;
+            Index total_vecs = Index(B) * H * S * kHalfVec;
+            Index stride = Index(blockDim.x) * gridDim.x;
             const uint4* x8 = reinterpret_cast<const uint4*>(x);
             const uint4* c8 = reinterpret_cast<const uint4*>(cos_p);
             const uint4* s8 = reinterpret_cast<const uint4*>(sin_p);
             uint4* y8 = reinterpret_cast<uint4*>(y);
-            for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+            for (Index idx = Index(blockIdx.x) * blockDim.x + threadIdx.x;
                  idx < total_vecs; idx += stride) {
-                int v = (int)(idx %% kHalfVec);
-                long long row = idx / kHalfVec;
-                int si = (int)(row %% S);
-                long long bh = row / S;
-                int hi = (int)(bh %% H);
-                int bi = (int)(bh / H);
-                long long in_row = %(seq_major)d
-                    ? (((long long)bi * S + si) * H + hi)
-                    : row;
-                long long cs_row = ((long long)(c0 > 1 ? bi : 0) * c1 + (c1 > 1 ? hi : 0)) * c2
-                    + (c2 > 1 ? si : 0);
+                int v = int(idx %% kHalfVec);
+                Index row = idx / kHalfVec, in_row, cs_row;
+                neox_rows(row, H, S, in_row, cs_row);
                 uint4 xr1 = x8[in_row * kFullVec + v];
                 uint4 xr2 = x8[in_row * kFullVec + kHalfVec + v];
                 uint4 cr1 = c8[cs_row * kFullVec + v];
@@ -230,13 +234,13 @@ def _neox_core_source(width, float32, seq_major, b, h, l):
         if constexpr (sizeof(in0_type) == 4 && %(vec4)d) {
             constexpr int kHalfVec = %(half_vec4)d;
             constexpr int kFullVec = kHalfVec * 2;
-            long long total_vecs = (long long)B * H * S * kHalfVec;
-            long long stride = (long long)blockDim.x * gridDim.x;
+            Index total_vecs = Index(B) * H * S * kHalfVec;
+            Index stride = Index(blockDim.x) * gridDim.x;
             const float4* x4 = reinterpret_cast<const float4*>(x);
             const float4* c4 = reinterpret_cast<const float4*>(cos_p);
             const float4* s4 = reinterpret_cast<const float4*>(sin_p);
             float4* y4 = reinterpret_cast<float4*>(y);
-            for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+            for (Index idx = Index(blockIdx.x) * blockDim.x + threadIdx.x;
                  idx < total_vecs; idx += stride) {
                 int v = (int)(idx %% kHalfVec);
                 long long row = idx / kHalfVec;
@@ -277,25 +281,32 @@ def _neox_core_source(width, float32, seq_major, b, h, l):
             int B, int H, int S, int c0, int c1, int c2) {
         constexpr int kHalf = %(half)d;
         constexpr int kD = %(d)d;
-        long long total = (long long)B * H * S * kHalf;
-        long long stride = (long long)blockDim.x * gridDim.x;
-        for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+        Index total = Index(B) * H * S * kHalf;
+        Index stride = Index(blockDim.x) * gridDim.x;
+        for (Index idx = Index(blockIdx.x) * blockDim.x + threadIdx.x;
              idx < total; idx += stride) {
-            int j = (int)(idx %% kHalf);
-            long long row = idx / kHalf;
-            int si = (int)(row %% S);
-            long long bh = row / S;
-            int hi = (int)(bh %% H);
-            int bi = (int)(bh / H);
-            long long in_row = %(seq_major)d
-                ? (((long long)bi * S + si) * H + hi)
-                : row;
-            long long cs_row = ((long long)(c0 > 1 ? bi : 0) * c1 + (c1 > 1 ? hi : 0)) * c2
-                + (c2 > 1 ? si : 0);
+            int j = int(idx %% kHalf);
+            Index row = idx / kHalf, in_row, cs_row;
+            neox_rows(row, H, S, in_row, cs_row);
             in0_type a1 = x[in_row * kD + j];
             in0_type a2 = x[in_row * kD + kHalf + j];
             y[row * kD + j] = rocm_neox_elem(a1, cos_p[cs_row * kD + j], a2, sin_p[cs_row * kD + j], true);
             y[row * kD + kHalf + j] = rocm_neox_elem(a2, cos_p[cs_row * kD + kHalf + j], a1, sin_p[cs_row * kD + kHalf + j], false);
+        }
+        return;
+    }
+    __global__ __launch_bounds__(256) static void neox_rope_rows(
+            const in0_type* __restrict__ x, const in1_type* __restrict__ c,
+            const in2_type* __restrict__ s, out0_type* __restrict__ y, int H, int S) {
+        const unsigned row = blockIdx.x, j = threadIdx.x;
+        unsigned in_row, cs_row;
+        neox_rows_i32(row, H, S, in_row, cs_row);
+        if (j < %(half)d) {
+            const int a = in_row * %(d)d + j, f = cs_row * %(d)d + j;
+            const int o = row * %(d)d + j;
+            const auto lo = x[a], high = x[a + %(half)d];
+            y[o] = rocm_neox_elem(lo, c[f], high, s[f], true);
+            y[o + %(half)d] = rocm_neox_elem(high, c[f + %(half)d], lo, s[f + %(half)d], false);
         }
         return;
     }
@@ -306,10 +317,19 @@ def _neox_core_source(width, float32, seq_major, b, h, l):
     int c1 = %(c1_gt1)d ? H : 1;
     int c2 = %(c2_gt1)d ? S : 1;
     uintptr_t align = (uintptr_t)in0_p | (uintptr_t)in1_p | (uintptr_t)in2_p | (uintptr_t)out0_p;
-    if (sizeof(in0_type) == 2 && %(vec2)d && (align & 15) == 0) {
+    const long long rows = (long long)B * H * S;
+    const bool narrow_index = out0->num <= 2147483647LL;
+    if (sizeof(in0_type) == 2 && !std::is_same<in0_type, float16>::value &&
+        rows > 0 && rows <= 256 && %(half)d <= 256) {
+        constexpr int threads = %(half)d <= 64 ? 64 : %(half)d <= 128 ? 128 : 256;
+        neox_rope_rows<<<rows, threads>>>(in0_p, in1_p, in2_p, out0_p, H, S);
+    } else if (sizeof(in0_type) == 2 && %(vec2)d && (align & 15) == 0) {
         long long tv = (long long)B * H * S * %(half_vec2)d;
         int blocks = (int)std::min((tv + 255) / 256, 4096LL);
-        if (tv > 0) neox_rope_vec2<<<blocks, 256>>>(in0_p, in1_p, in2_p, out0_p, B, H, S, c0, c1, c2);
+        if (tv > 0) {
+            if (narrow_index && rows >= 4096) neox_rope_vec2_i32<<<blocks, 256>>>(in0_p, in1_p, in2_p, out0_p, B, H, S, c0, c1, c2);
+            else neox_rope_vec2<<<blocks, 256>>>(in0_p, in1_p, in2_p, out0_p, B, H, S, c0, c1, c2);
+        }
     } else if (sizeof(in0_type) == 4 && %(vec4)d && (align & 15) == 0) {
         long long tv = (long long)B * H * S * %(half_vec4)d;
         int blocks = (int)std::min((tv + 255) / 256, 4096LL);
@@ -325,6 +345,17 @@ def _neox_core_source(width, float32, seq_major, b, h, l):
         half_vec2=half_vec2, half_vec4=half_vec4,
         seq_major=int(seq_major), c0_gt1=int(b), c1_gt1=int(h), c2_gt1=int(l),
     )
+    # CodeOp separates device functions from launch statements; emit concrete
+    # functions instead of templates in its mixed source string.
+    start = source.index('    __device__ __forceinline__ static void neox_rows')
+    end = source.index('    __device__ __forceinline__ static out0_type', start)
+    rows32 = source[start:end].replace('Index', 'unsigned').replace('neox_rows', 'neox_rows_i32')
+    start = source.index('    __global__ __launch_bounds__(256) static void neox_rope_vec2(')
+    end = source.index('    __global__ __launch_bounds__(256) static void neox_rope_vec4(', start)
+    vec32 = (source[start:end].replace('Index', 'unsigned')
+             .replace('neox_rows(', 'neox_rows_i32(').replace('neox_rope_vec2(', 'neox_rope_vec2_i32('))
+    source = source[:end] + vec32 + source[end:]
+    return rows32 + source.replace('Index(', '(long long)(').replace('Index', 'long long')
 
 
 def neox(x, cos, sin):

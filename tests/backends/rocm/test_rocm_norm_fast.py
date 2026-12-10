@@ -51,6 +51,8 @@ def test_group_training_fused_rows(dtype, spatial, offset):
 
 @pytest.mark.parametrize('dtype,width,offset,single_round', [
     ('float32', 1024, 0, True), ('float32', 1025, 0, False),
+    ('float32', 63, 1, False), ('bfloat16', 128, 0, False),
+    ('float16', 256, 0, True), ('bfloat16', 512, 0, True),
     ('float16', 2048, 0, False), ('float16', 2048, 1, True),
     ('bfloat16', 4096, 0, False), ('bfloat16', 8192, 0, True),
     ('bfloat16', 516, 0, False), ('bfloat16', 4096, 1, False),
@@ -73,6 +75,25 @@ def test_rms_packed_and_scalar(dtype, width, offset, single_round):
             reference = (h * (1 + w.float32())).cast(dtype)
         else:
             reference = (h.cast(dtype).float32() * w.float32()).cast(dtype)
+        tol = {'float32': 2e-5, 'float16': .002, 'bfloat16': .015}[dtype]
+        np.testing.assert_allclose(y.float32().numpy(), reference.float32().numpy(), rtol=tol, atol=tol)
+
+
+@pytest.mark.parametrize('dtype,width,offset', [
+    ('float32', 64, 0), ('float16', 129, 1), ('bfloat16', 128, 0),
+    ('bfloat16', 256, 1), ('bfloat16', 512, 0),
+])
+@pytest.mark.parametrize('rows', [17, 2049])
+def test_rms_short_rows(dtype, width, offset, rows):
+    rng = np.random.default_rng(1325)
+    with jt.no_grad():
+        x = _device_array(rng.normal(size=(rows, width)).astype('float32'), dtype, offset).sync()
+        w = _device_array(rng.uniform(.5, 1.5, size=width).astype('float32'), dtype).sync()
+        y = rms_norm.rms_norm(x, w)
+        assert y is not None and y.sync().location() == 'device'
+        assert jt.core.dispatch_context([y])[0] == 'rocm'
+        wide = x.float32()
+        reference = (wide * (wide.sqr().mean(-1, keepdims=True) + 1e-6).rsqrt()).cast(dtype) * w
         tol = {'float32': 2e-5, 'float16': .002, 'bfloat16': .015}[dtype]
         np.testing.assert_allclose(y.float32().numpy(), reference.float32().numpy(), rtol=tol, atol=tol)
 

@@ -154,12 +154,23 @@ def _source(width, pack, indices, expression, zero):
 }}\n'''
 
 
+def _geometry(width, pack):
+    # Intermediate aligned rows can use a smaller block without increasing
+    # the number of live packs. Wide rows bound register pressure instead.
+    if width <= 256:
+        return 256, 32
+    if pack > 1 and 512 < width <= 1024:
+        return 128, 128
+    if pack > 1 and width >= 8192:
+        return 512, 512
+    return 256, 256
+
+
 def _kernel(width, pack, indices, expression, zero):
     # Exact aligned tiles use packed global I/O. Other widths use scalar
     # loads with a predicated tail. Keep one row's transformed values in
     # registers across max and sum reductions, avoiding repeated bias reads.
-    threads = 256
-    group = 32 if width <= 256 else threads
+    threads, group = _geometry(width, pack)
     items = (width + group * pack - 1) // (group * pack)
     args = ', '.join(f'const in{i}_type* p{i}' for i in range(len(indices)))
     pointers = ', '.join(f'in{i}_p' for i in range(len(indices)))
@@ -170,25 +181,25 @@ def _kernel(width, pack, indices, expression, zero):
                       else f'const float v{i} = float(p{i}[{index}]);' for i, index in enumerate(indices))
     reduce_max = f'''
     maximum = __shfl(hip_softmax_group_max(maximum, {group}), 0, {group});
-    ''' if group < threads else '''
+    ''' if group < threads else f'''
     const int wave = warpSize, lane = tid % wave;
-    __shared__ float maxima[8], sums[8];
+    __shared__ float maxima[{threads // 32}], sums[{threads // 32}];
     maximum = hip_softmax_group_max(maximum, wave);
     if (lane == 0) maxima[tid/wave] = maximum;
     __syncthreads();
     maximum = maxima[0];
     #pragma unroll
-    for (int g=1; g<256/wave; ++g) maximum = fmaxf(maximum, maxima[g]);
+    for (int g=1; g<{threads}/wave; ++g) maximum = fmaxf(maximum, maxima[g]);
     '''
     reduce_sum = f'''
     total = __shfl(hip_softmax_group_sum(total, {group}), 0, {group});
-    ''' if group < threads else '''
+    ''' if group < threads else f'''
     total = hip_softmax_group_sum(total, wave);
     if (lane == 0) sums[tid/wave] = total;
     __syncthreads();
     total = sums[0];
     #pragma unroll
-    for (int g=1; g<256/wave; ++g) total += sums[g];
+    for (int g=1; g<{threads}/wave; ++g) total += sums[g];
     '''
     store = f'''
     HipSoftmaxPack<out0_type, {pack}> result;
@@ -198,10 +209,10 @@ def _kernel(width, pack, indices, expression, zero):
     ''' if pack > 1 else f'if (col < {width}) y[start] = out0_type(values[i][0]*inverse);'
     name = f'hip_softmax_bias_{pack}'
     kernel = f'''
-__global__ __launch_bounds__(256) static void {name}({args}, out0_type* y, unsigned rows) {{
+__global__ __launch_bounds__({threads}) static void {name}({args}, out0_type* y, unsigned rows) {{
     constexpr int group = {group}, pack = {pack}, items = {items}, width = {width};
     const int tid = threadIdx.x % group;
-    const unsigned row = blockIdx.x * (256/group) + threadIdx.x/group;
+    const unsigned row = blockIdx.x * ({threads}/group) + threadIdx.x/group;
     if (row >= rows) return;
     float values[items][pack], maximum = -INFINITY;
     #pragma unroll
@@ -246,7 +257,7 @@ __global__ __launch_bounds__(256) static void {name}({args}, out0_type* y, unsig
     launch = f'''
 const unsigned rows = out0->num/{width};
 if (rows) {{
-    {name}<<<(rows+{256//group}-1)/{256//group},256>>>({pointers},out0_p,rows);
+    {name}<<<(rows+{threads//group}-1)/{threads//group},{threads}>>>({pointers},out0_p,rows);
     CHECK(hipGetLastError()==hipSuccess);
 }}
 '''
@@ -283,7 +294,8 @@ def try_softmax_bias(x, zero_all_neg_inf=False):
     pack = 4 if plan.dtype == 'float32' else 8
     # CodeOp copies noncontiguous operands to dense storage. Offsets on
     # otherwise contiguous inputs need a scalar path for alignment safety.
-    if width % (256 * pack) or any(t._storage_offset() % pack for t in inputs):
+    _, group = _geometry(width, pack)
+    if width <= 512 or width % (group * pack) or any(t._storage_offset() % pack for t in inputs):
         pack = 1
     from .softmax import _WIDE_HEADER
     return jt.code(x.shape, x.dtype, inputs, cuda_header=_WIDE_HEADER,

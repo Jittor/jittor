@@ -101,6 +101,9 @@ def _source(width, threads, epsilon, single_round, weight_offset, gated=False):
     ''' % dict(width=width, threads=threads, epsilon=float(epsilon),
                normalized=normalized, finish=finish,
                gate_arg=', const in2_type* gate' if gated else '')
+    wave = not gated and 32 <= width <= 128 and width % 32 == 0
+    if wave:
+        scalar += _wave_source(width, epsilon, single_round, weight_offset)
     packed = not gated and width >= 256 and width % 4 == 0
     packed_threads = min(threads, 64 if width <= 512 else 128 if width <= 1024 else 256)
     if packed:
@@ -108,19 +111,66 @@ def _source(width, threads, epsilon, single_round, weight_offset, gated=False):
     launch = r'''
     const long long rows = in0->num / %(width)d;
     if (rows) {
-        %(packed_launch)s
-        hip_rms_norm<<<rows, %(threads)d>>>(in0_p, in1_p%(gate_input)s, out0_p);
+        %(kernel_launch)s
         CHECK(hipGetLastError() == hipSuccess);
     }
-    ''' % dict(width=width, threads=threads, gate_input=', in2_p' if gated else '',
-               packed_launch=r'''
+    '''
+    kernel_launch = 'hip_rms_norm<<<rows, %d>>>(in0_p, in1_p%s, out0_p);' % (
+        threads, ', in2_p' if gated else '')
+    if wave:
+        kernel_launch = r'''
+        if (rows >= 1024)
+            hip_wave_rms_norm<<<(rows + 3) / 4, 128>>>(in0_p, in1_p, out0_p, rows);
+        else
+        ''' + kernel_launch
+    if packed:
+        kernel_launch = r'''
         if (%(width)d %% (16 / sizeof(in0_type)) == 0 &&
             ((reinterpret_cast<uintptr_t>(in0_p) | reinterpret_cast<uintptr_t>(in1_p) |
               reinterpret_cast<uintptr_t>(out0_p)) & 15) == 0)
             hip_packed_rms_norm<<<rows, %(threads)d>>>(in0_p, in1_p, out0_p);
         else
-        ''' % dict(width=width, threads=packed_threads) if packed else '')
-    return scalar + launch
+        ''' % dict(width=width, threads=packed_threads) + kernel_launch
+    return scalar + launch % dict(width=width, kernel_launch=kernel_launch)
+
+
+def _wave_source(width, epsilon, single_round, weight_offset):
+    # Keep short rows in registers and share a workgroup across four rows
+    # when throughput dominates. Small batches retain the original launch.
+    return r'''
+    __global__ __launch_bounds__(128) static void hip_wave_rms_norm(
+            const in0_type* x, const in1_type* weight, out0_type* y, long long rows) {
+        constexpr int group = 32, threads = 128;
+        constexpr int width = %(width)d, items = (width + group - 1) / group;
+        const int lane = threadIdx.x %% group;
+        const long long row = (long long)blockIdx.x * (threads / group) + threadIdx.x / group;
+        if (row >= rows) return;
+        const long long base = row * width;
+        float values[items], sum = 0.f;
+        #pragma unroll
+        for (int j = 0; j < items; ++j) {
+            const int i = lane + j * group;
+            const float v = i < width ? float(x[base + i]) : 0.f;
+            values[j] = v;
+            sum += v * v;
+        }
+        for (int offset = group / 2; offset; offset >>= 1)
+            sum += __shfl_xor(sum, offset, group);
+        const float inverse = rsqrtf(sum / width + %(epsilon).9ef);
+        #pragma unroll
+        for (int j = 0; j < items; ++j) {
+            const int i = lane + j * group;
+            if (i < width) {
+                float normalized = values[j] * inverse;
+                %(round_norm)s
+                y[base + i] = out0_type(normalized * (%(offset)sfloat(weight[i])));
+            }
+        }
+        return;
+    }
+    ''' % dict(width=width, epsilon=float(epsilon),
+               round_norm='' if single_round else 'normalized = float(in0_type(normalized));',
+               offset='1.f + ' if weight_offset else '')
 
 
 def _packed_source(width, threads, epsilon, single_round, weight_offset):
@@ -148,12 +198,17 @@ def _packed_source(width, threads, epsilon, single_round, weight_offset):
                 sum += v * v;
             }
         }
-        for (int offset = warpSize / 2; offset; offset >>= 1)
-            sum += __shfl_down(sum, offset, warpSize);
-        if (tid %% warpSize == 0) sums[tid / warpSize] = sum;
-        __syncthreads();
-        sum = 0.f;
-        for (int g = 0; g < threads / warpSize; ++g) sum += sums[g];
+        if (threads == warpSize) {
+            for (int offset = warpSize / 2; offset; offset >>= 1)
+                sum += __shfl_xor(sum, offset, warpSize);
+        } else {
+            for (int offset = warpSize / 2; offset; offset >>= 1)
+                sum += __shfl_down(sum, offset, warpSize);
+            if (tid %% warpSize == 0) sums[tid / warpSize] = sum;
+            __syncthreads();
+            sum = 0.f;
+            for (int g = 0; g < threads / warpSize; ++g) sum += sums[g];
+        }
         const float inverse = rsqrtf(sum / width + %(epsilon).9ef);
         #pragma unroll
         for (int j = 0; j < items; ++j) {
