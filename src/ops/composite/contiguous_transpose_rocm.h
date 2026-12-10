@@ -231,7 +231,7 @@ static bool try_rocm_packed_suffix_transpose(Var* x, Var* y, int end, int64 suff
 // coordinates for every scalar lane. Strides are proved on the live view.
 template<int Rank>
 struct PackedCopyGeometry {
-    unsigned extent[Rank], stride[Rank], reciprocal[Rank];
+    unsigned extent[Rank], stride[Rank], multiplier[Rank], shift[Rank];
     unsigned count;
 };
 
@@ -239,24 +239,69 @@ template<int Rank>
 __global__ __launch_bounds__(256) static void rocm_packed_suffix_copy(
         const uint4* __restrict__ input, uint4* __restrict__ output,
         PackedCopyGeometry<Rank> g) {
-    const unsigned step = gridDim.x * blockDim.x;
-    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < g.count; i += step) {
-        unsigned index = i, offset = 0;
-        #pragma unroll
-        for (int d = Rank-1; d > 0; --d) {
-            if (g.extent[d] == 1) continue;
-            // The floor reciprocal underestimates the quotient by at most one.
-            unsigned quotient = __umulhi(index, g.reciprocal[d]);
-            unsigned remainder = index - quotient * g.extent[d];
-            if (remainder >= g.extent[d]) {
-                ++quotient;
-                remainder -= g.extent[d];
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= g.count) return;
+    unsigned index = i, offset = 0;
+    #pragma unroll
+    for (int d = Rank-1; d > 0; --d) {
+        // The packed logical index is at most INT_MAX/4. The rounded-up
+        // reciprocal with a floor(log2(divisor)) shift is exact on this
+        // range, even for divisors that need a correction at full uint32:
+        // the rounding error is < index / 2^(32 + shift) < 1 / extent.
+        const unsigned quotient = g.multiplier[d] ?
+            (__umulhi(index, g.multiplier[d]) >> g.shift[d]) : index >> g.shift[d];
+        offset += (index - quotient * g.extent[d]) * g.stride[d];
+        index = quotient;
+    }
+    offset += index * g.stride[0];
+    output[i] = input[offset];
+    return;
+}
+
+template<int Rank>
+static void launch_packed_copy_rank(const uint4* input, uint4* output,
+        const unsigned* extent, const unsigned* stride, unsigned count) {
+    PackedCopyGeometry<Rank> g{};
+    g.count = count;
+    for (int d = 0; d < Rank; ++d) {
+        const unsigned size = extent[d];
+        g.extent[d] = size;
+        g.stride[d] = stride[d];
+        if (d) {
+            g.shift[d] = 31 - __builtin_clz(size);
+            if (size & (size - 1)) {
+                const uint64_t numerator = uint64_t(1) << (32 + g.shift[d]);
+                g.multiplier[d] = unsigned((numerator + size - 1) / size);
             }
-            offset += remainder * g.stride[d];
-            index = quotient;
         }
-        offset += index * g.stride[0];
-        output[i] = input[offset];
+    }
+    rocm_packed_suffix_copy<Rank><<<(count+255)/256,256>>>(input, output, g);
+    return;
+}
+
+static void launch_packed_copy(const uint4* input, uint4* output,
+        const unsigned* extent, const unsigned* stride, int rank, unsigned count) {
+    // Merge adjacent logical axes only if their actual strides permit a
+    // single affine coordinate. This also collapses adjacent broadcasts.
+    unsigned sizes[6], strides[6];
+    int dims = 0;
+    for (int d = 0; d < rank; ++d) {
+        if (extent[d] == 1) continue;
+        if (dims && uint64_t(stride[d]) * extent[d] == strides[dims-1]) {
+            sizes[dims-1] *= extent[d];
+            strides[dims-1] = stride[d];
+        } else {
+            sizes[dims] = extent[d];
+            strides[dims++] = stride[d];
+        }
+    }
+    switch (dims) {
+        case 1: launch_packed_copy_rank<1>(input, output, sizes, strides, count); break;
+        case 2: launch_packed_copy_rank<2>(input, output, sizes, strides, count); break;
+        case 3: launch_packed_copy_rank<3>(input, output, sizes, strides, count); break;
+        case 4: launch_packed_copy_rank<4>(input, output, sizes, strides, count); break;
+        case 5: launch_packed_copy_rank<5>(input, output, sizes, strides, count); break;
+        case 6: launch_packed_copy_rank<6>(input, output, sizes, strides, count); break;
     }
     return;
 }
@@ -280,7 +325,7 @@ static bool try_rocm_packed_suffix(Var* x, Var* y) {
     for (int d = 0; d < first; ++d) if (x->shape[d] <= 0) return false;
     if (try_rocm_packed_suffix_transpose(x, y, first, suffix)) return true;
     if (suffix % width) return false;
-    PackedCopyGeometry<Rank> g{};
+    unsigned extent[Rank], strides[Rank];
     int64 span = suffix;
     // Bound the physical span as well as the logical count. Zero-stride
     // broadcasts are safe provided the suffix itself is genuinely dense.
@@ -290,24 +335,21 @@ static bool try_rocm_packed_suffix(Var* x, Var* y) {
                 (size > 1 && stride % width)) return false;
         span += (size-1) * stride;
         if (span > INT_MAX) return false;
-        g.extent[d] = unsigned(size);
-        g.stride[d] = size == 1 ? 0 : unsigned(stride / width);
+        extent[d] = unsigned(size);
+        strides[d] = size == 1 ? 0 : unsigned(stride / width);
     }
-    for (int d = first; d < Rank; ++d) g.extent[d] = 1;
-    g.extent[Rank-1] = unsigned(suffix / width);
-    g.stride[Rank-1] = 1;
-    for (int d = 1; d < Rank; ++d) {
-        if (g.extent[d] > 1)
-            g.reciprocal[d] = unsigned((uint64_t(1) << 32) / g.extent[d]);
+    for (int d = first; d < Rank; ++d) {
+        extent[d] = 1;
+        strides[d] = 0;
     }
+    extent[Rank-1] = unsigned(suffix / width);
+    strides[Rank-1] = 1;
     auto* input = x->ptr<uint4>();
     auto* output = y->ptr<uint4>();
     // Var::ptr includes storage offsets, including imported allocations.
     if ((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(output)) & 15)
         return false;
-    g.count = unsigned(x->num / width);
-    const unsigned blocks = std::min((g.count+255)/256, 65535u);
-    rocm_packed_suffix_copy<Rank><<<blocks,256>>>(input, output, g);
+    launch_packed_copy(input, output, extent, strides, Rank, unsigned(x->num / width));
     return true;
 }
 
