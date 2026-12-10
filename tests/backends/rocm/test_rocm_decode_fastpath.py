@@ -201,6 +201,9 @@ with torch.no_grad(), forbid_backend_fallbacks(), jt.flag_scope(auto_graph_repla
         np.testing.assert_array_equal(read(linear_model(x)), expected)
     with patch.object(fst, 'linear', lambda x, w, b: x * 4):
         np.testing.assert_array_equal(read(linear_model(x)), np.ones((2, 5)))
+    with override_kernel('nn.rms_norm.inference', 'rocm', lambda x, *_: torch.zeros_like(x)):
+        np.testing.assert_array_equal(read(rms_model(x)), np.zeros((2, 5)))
+    np.testing.assert_array_equal(read(rms_model(x)), read(rms.forward(x)))
     rms.forward = lambda x: x * 8
     np.testing.assert_array_equal(read(rms_model(x)), np.full((2, 5), 2.))
 
@@ -227,7 +230,7 @@ with torch.no_grad(), forbid_backend_fallbacks(), jt.flag_scope(auto_graph_repla
     # single-query provider across a change of length, without forcing inputs.
     from jittor.backends.rocm import decode_fast
     from jittor.backends.rocm.kernels import single_query_attention
-    for length in (131, 257):
+    for length in (131, 257, 513, 131):
         q = torch.ones((1, 4, 1, 24), device='cuda') * .5
         k = torch.ones((1, 2, length, 24), device='cuda') * .25
         v = torch.ones_like(k) * .75

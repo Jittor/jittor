@@ -19,6 +19,7 @@
 #include "runtime/float32_precision.h"
 #include "runtime/graph_capture.h"
 #include "runtime/runtime.h"
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <initializer_list>
@@ -165,7 +166,69 @@ bool small_pair(PyObject* value, int& a, int& b) {
     return integer(PyTuple_GET_ITEM(value, 0), a) && integer(PyTuple_GET_ITEM(value, 1), b);
 }
 
-bool rocm_dispatch_bindings_match(PyObject* bindings) {
+// A successful owner check may be reused only until one of its live
+// dictionaries changes. Watch dictionaries rather than caching tensor or
+// module values; this also sees direct monkeypatches outside the registry.
+#if PY_VERSION_HEX >= 0x030C0000 && !defined(Py_GIL_DISABLED)
+uint64_t owner_epoch = 1;
+int owner_watcher = -1;
+vector<PyObject*> watched_owners;
+struct OwnerCheck {
+    PyObject* bindings = nullptr;
+    uint64_t epoch = 0;
+};
+OwnerCheck linear_owner_check, int8_owner_check, rms_owner_check;
+
+int owner_changed(PyDict_WatchEvent, PyObject*, PyObject*, PyObject*) {
+    ++owner_epoch;
+    return 0;
+}
+
+bool inert_key(PyObject* key) {
+    if (PyUnicode_CheckExact(key)) return true;
+    if (!PyTuple_CheckExact(key)) return false;
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(key); ++i)
+        if (!PyUnicode_CheckExact(PyTuple_GET_ITEM(key, i))) return false;
+    return true;
+}
+
+bool watch_owners(PyObject* bindings) {
+    if (owner_watcher < 0) {
+        owner_watcher = PyDict_AddWatcher(owner_changed);
+        if (owner_watcher < 0) { PyErr_Clear(); return false; }
+    }
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(bindings); ++i) {
+        auto* entry = PyTuple_GET_ITEM(bindings, i);
+        auto* dict = PyTuple_GET_ITEM(entry, 0);
+        if (!PyDict_CheckExact(dict) || !inert_key(PyTuple_GET_ITEM(entry, 1))) return false;
+        // A colliding user key could execute Python during the check. Never
+        // memoize a lookup in such a dictionary, even if it is watched.
+        Py_ssize_t pos = 0;
+        PyObject* key;
+        while (PyDict_Next(dict, &pos, &key, nullptr))
+            if (!inert_key(key)) return false;
+        if (std::find(watched_owners.begin(), watched_owners.end(), dict) != watched_owners.end()) continue;
+        if (PyDict_Watch(owner_watcher, dict) < 0) { PyErr_Clear(); return false; }
+        Py_INCREF(dict);
+        watched_owners.push_back(dict);
+    }
+    return true;
+}
+
+void reset_owner_checks() {
+    ++owner_epoch;
+    for (auto* dict : watched_owners) {
+        if (PyDict_Unwatch(owner_watcher, dict) < 0) PyErr_Clear();
+        Py_DECREF(dict);
+    }
+    watched_owners.clear();
+    linear_owner_check = {};
+    int8_owner_check = {};
+    rms_owner_check = {};
+}
+#endif
+
+bool rocm_dispatch_bindings_match_uncached(PyObject* bindings) {
     if (!bindings) return false;
     for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(bindings); ++i) {
         PyObject* item = PyTuple_GET_ITEM(bindings, i);
@@ -178,6 +241,24 @@ bool rocm_dispatch_bindings_match(PyObject* bindings) {
             if (PyTuple_GET_ITEM(actual, j) != PyTuple_GET_ITEM(expected, j)) return false;
     }
     return true;
+}
+
+bool rocm_dispatch_bindings_match(PyObject* bindings) {
+#if PY_VERSION_HEX >= 0x030C0000 && !defined(Py_GIL_DISABLED)
+    if (!bindings) return false;
+    auto& cache = bindings == rocm_linear_bindings ? linear_owner_check
+        : bindings == rocm_int8_bindings ? int8_owner_check : rms_owner_check;
+    if (cache.bindings == bindings && cache.epoch == owner_epoch) return true;
+    // Watch first, then check: a mutation during validation cannot publish a
+    // cached success. A failed watch leaves the existing full check intact.
+    bool watched = watch_owners(bindings);
+    auto epoch = owner_epoch;
+    bool match = rocm_dispatch_bindings_match_uncached(bindings);
+    if (match && watched && epoch == owner_epoch) cache = {bindings, epoch};
+    return match;
+#else
+    return rocm_dispatch_bindings_match_uncached(bindings);
+#endif
 }
 
 PyObject* rocm_linear_inference(PyObject* x, PyObject* weight, PyObject* bias) {
@@ -441,6 +522,9 @@ void bind_rocm_decode_linear(PyObject* functional, PyObject* linear, PyObject* w
 }
 
 void rocm_module_call_bind(PyObject* dispatch_parts) {
+#if PY_VERSION_HEX >= 0x030C0000 && !defined(Py_GIL_DISABLED)
+    reset_owner_checks();
+#endif
     auto part = [&](PyObject*& slot, const char* key) {
         PyObject* value = dispatch_parts && PyDict_Check(dispatch_parts)
             ? PyDict_GetItemString(dispatch_parts, key) : nullptr;

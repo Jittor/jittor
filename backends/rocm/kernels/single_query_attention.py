@@ -99,10 +99,15 @@ const float scale = float(1./std::sqrt(double(dim)));
         dim3 pv_grid(heads,(dim+31)/32);
         hip_single_query_values<<<pv_grid,256,length*sizeof(float)>>>({params});'''
     else:
-        host += f'hip_single_query_direct<<<heads,256,length*sizeof(float)>>>({params});'
+        host += f'''if (length >= 128 && length <= 512 && heads < 64) {{
+            dim3 direct_grid(heads,(dim+31)/32);
+            hip_single_query_fused<<<direct_grid,1024,length*sizeof(float)>>>({params});
+        }} else {{
+            hip_single_query_direct<<<heads,256,length*sizeof(float)>>>({params});
+        }}'''
     host += '\nCHECK(hipGetLastError() == hipSuccess);'
     kernel = r'''
-__global__ __launch_bounds__(256) static void FUNCTION(const in0_type* q, const in1_type* k,
+__global__ __launch_bounds__(BLOCK) static void FUNCTION(const in0_type* q, const in1_type* k,
         const in2_type* v, out0_type* output, float* workspace, int length, int heads, int kv_heads, int dim_arg, float scale %(mask_args)s) {
     constexpr int Stage = STAGE;
     const int dim = %(width)s;
@@ -110,16 +115,18 @@ __global__ __launch_bounds__(256) static void FUNCTION(const in0_type* q, const 
     const int kv_head = h / (heads / kv_heads);
     const int tid = threadIdx.x, subgroup = tid / 16, lane = tid %% 16;
     extern __shared__ float scores[];
-    __shared__ float maxima[8], sums[8];
+    constexpr int Threads = BLOCK;
+    constexpr int Groups = Threads / 32;
+    __shared__ float maxima[Groups], sums[Groups];
     const auto* query = q + uint64_t(blockIdx.x) * dim;
     const auto* key = k + uint64_t(b * kv_heads + kv_head) * length * dim;
     const auto* value = v + uint64_t(b * kv_heads + kv_head) * length * dim;
     float* global_scores=workspace?workspace+uint64_t(blockIdx.x)*length:nullptr;
     if (Stage==2) {
-        for (int i=tid;i<length;i+=256) scores[i]=global_scores[i];
+        for (int i=tid;i<length;i+=Threads) scores[i]=global_scores[i];
     } else {
         // Each subgroup lane handles its strided channels including a partial
-        // last group. The grid has one full output-channel thread per head dim.
+        // last group. Query components remain in registers during the QK pass.
         float qreg[%(tile)d/16];
         #pragma unroll
         for (int j=0;j<%(tile)d/16;++j) {
@@ -129,7 +136,7 @@ __global__ __launch_bounds__(256) static void FUNCTION(const in0_type* q, const 
         const int score_tile = length <= 512 ? 16 : 128;
         const int first=Stage==1?blockIdx.y*score_tile:0;
         const int end=Stage==1?min(length,first+score_tile):length;
-        for (int tile=first; tile<end; tile+=16) {
+        for (int tile=first; tile<end; tile+=Threads/16) {
             const int pos = tile + subgroup;
             float score = 0.f;
             if (pos < length) {
@@ -151,16 +158,16 @@ __global__ __launch_bounds__(256) static void FUNCTION(const in0_type* q, const 
     }
     __syncthreads();
     float maximum = -INFINITY;
-    for (int i=tid; i<length; i+=256) maximum = fmaxf(maximum, scores[i]);
+    for (int i=tid; i<length; i+=Threads) maximum = fmaxf(maximum, scores[i]);
     for (int offset=16; offset; offset>>=1) maximum = fmaxf(maximum, __shfl_down(maximum,offset,32));
     if (tid %% 32 == 0) maxima[tid/32] = maximum;
     __syncthreads();
     maximum = maxima[0];
     #pragma unroll
-    for (int i=1; i<8; ++i) maximum = fmaxf(maximum,maxima[i]);
+    for (int i=1; i<Groups; ++i) maximum = fmaxf(maximum,maxima[i]);
     if (isinf(maximum)) maximum = 0.f;
     float sum = 0.f;
-    for (int i=tid; i<length; i+=256) {
+    for (int i=tid; i<length; i+=Threads) {
         const float w = expf(scores[i]-maximum);
         scores[i] = w;
         sum += w;
@@ -170,22 +177,22 @@ __global__ __launch_bounds__(256) static void FUNCTION(const in0_type* q, const 
     __syncthreads();
     sum = sums[0];
     #pragma unroll
-    for (int i=1; i<8; ++i) sum += sums[i];
+    for (int i=1; i<Groups; ++i) sum += sums[i];
     const float inverse = sum > 0.f ? 1.f / sum : 1.f;
-    for (int i=tid; i<length; i+=256) scores[i] *= inverse;
+    for (int i=tid; i<length; i+=Threads) scores[i] *= inverse;
     __syncthreads();
-    if (Stage==2) {
-        // Each channel tile has eight logical warps to consume the complete
-        // normalized probability row. Keep masked 0*nonfinite products.
-        __shared__ float partials[256];
+    if (Stage==2 || Stage==3) {
+        // Each channel tile uses Groups logical warps to consume the
+        // complete normalized row. Keep masked 0*nonfinite products.
+        __shared__ float partials[Threads];
         const int channel=blockIdx.y*32+tid%%32;
         float z=0.f;
         if (channel<dim)
-            for (int pos=tid/32;pos<length;pos+=8) z+=scores[pos]*float(value[pos*dim+channel]);
+            for (int pos=tid/32;pos<length;pos+=Groups) z+=scores[pos]*float(value[pos*dim+channel]);
         partials[tid]=z;
         __syncthreads();
         if (tid<32 && channel<dim) {
-            for (int i=1;i<8;++i) z+=partials[i*32+tid];
+            for (int i=1;i<Groups;++i) z+=partials[i*32+tid];
             output[uint64_t(blockIdx.x)*dim+channel]=out0_type(z);
         }
     } else if (tid < dim) {
@@ -198,9 +205,9 @@ __global__ __launch_bounds__(256) static void FUNCTION(const in0_type* q, const 
 ''' % dict(query_scale=query_scale, score_scale=score_scale, mask_args=mask_args, apply_mask=apply_mask,
            width=width, tile=tile, load_valid=load_valid, load_else=load_else,
            guard='' if exact else 'if (d<dim)')
-    variants = ((1,'scores'), (2,'values')) if split else ((0,'direct'),)
+    variants = ((1,'scores',256), (2,'values',256)) if split else ((0,'direct',256), (3,'fused',1024))
     return ''.join(kernel.replace('FUNCTION','hip_single_query_'+name).replace('STAGE',str(stage))
-                   for stage,name in variants) + host
+                   .replace('BLOCK',str(block)) for stage,name,block in variants) + host
 
 
 _CODE_HEADER = '#include <cstdint>\n#include <cmath>\n#include <hip/hip_runtime.h>'
@@ -245,10 +252,11 @@ def _launch(q, k, v, mask, geometry):
     inputs = [value if value._storage_is_contiguous() else value.contiguous() for value in inputs]
     batch, heads = q.shape[:2]
     length = k.shape[2]
-    # Independent score and value-channel tiles fill otherwise idle CUs
-    # even at moderate cache lengths. Keep the single launch for short rows
-    # and limit the temporary score storage to at most 32 MiB.
-    split = (length > 512 or (length >= SPLIT_MIN_LENGTH and batch*heads < 64)) and batch*heads*length <= (1<<23)
+    # For short rows, recompute the dot products per output-channel tile
+    # and consume probabilities directly from LDS. This both fills more CUs
+    # and avoids the score workspace and second launch. Keep independent
+    # score tiles for long rows where recomputation is more expensive.
+    split = length > 512 and batch*heads*length <= (1<<23)
     width = q.shape[-1]
     source = _source(*geometry, split, (width + 15) // 16 * 16, width % 16 == 0)
     shape = [q.shape, (batch * heads, length)] if split else q.shape

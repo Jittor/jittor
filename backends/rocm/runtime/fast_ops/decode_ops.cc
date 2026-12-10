@@ -383,7 +383,7 @@ PyObject* rocm_pending_sdpa(PyObject* q, PyObject* k, PyObject* v, PyObject* sca
     }
     if (supported[device] != 1) Py_RETURN_NONE;
     const int64 rows = batch * heads;
-    bool split = (length > 512 || rows < 64) && rows * length <= (1 << 23);
+    bool split = length > 512 && rows * length <= (1 << 23);
     const int tile = (width + 15) / 16 * 16;
     const bool exact = width % 16 == 0;
     using Key = std::tuple<uint32, bool, int, bool>;
