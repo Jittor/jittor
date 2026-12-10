@@ -103,6 +103,76 @@ __device__ static float gn_apply_value(float input, float anchor, float center, 
     return value;
 }
 
+// Keep a whole aligned group in registers through statistics and affine
+// application. Re-read only on the cancellation-sensitive branch; this keeps
+// the live register set small enough even with a 1024-thread block.
+template<int Threads, int Packs>
+__global__ __launch_bounds__(Threads) static void gn_cached_row(
+        const in0_type* input, const in1_type* weight, const in2_type* bias,
+        out0_type* output, int spatial, int cpg, int channels, float eps) {
+    constexpr int width = Threads * Packs * 8;
+    const auto* x = reinterpret_cast<const GroupHalfPack*>(input) + int64_t(blockIdx.x) * width / 8;
+    auto* y = reinterpret_cast<GroupHalfPack*>(output) + int64_t(blockIdx.x) * width / 8;
+    GroupHalfPack packs[Packs];
+    float2 moments[4] = {};
+    #pragma unroll
+    for (int i = 0; i < Packs; ++i) {
+        packs[i] = x[threadIdx.x + i * Threads];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            auto v = __half22float2(packs[i].values[j]);
+            moments[j].x += v.x + v.y;
+            moments[j].y = fmaf(v.y, v.y, fmaf(v.x, v.x, moments[j].y));
+        }
+    }
+    __shared__ float2 scratch[Threads / 32];
+    float2 total = gn_reduce<Threads>({(moments[0].x + moments[1].x) + (moments[2].x + moments[3].x),
+                                    (moments[0].y + moments[1].y) + (moments[2].y + moments[3].y)}, scratch);
+    float center = total.x / width, average_square = total.y / width;
+    float variance = fmaf(-center, center, average_square), anchor = 0.f;
+    if (isfinite(average_square) && variance <= .03125f * average_square) {
+        anchor = __half2float(reinterpret_cast<const __half*>(x)[0]);
+        float sum = 0.f;
+        #pragma unroll
+        for (int i = 0; i < Packs; ++i) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                auto v = __half22float2(x[threadIdx.x + i * Threads].values[j]);
+                sum += (v.x - anchor) + (v.y - anchor);
+            }
+        }
+        center = gn_reduce<Threads>({sum, 0.f}, scratch).x / width;
+        float squares = 0.f;
+        #pragma unroll
+        for (int i = 0; i < Packs; ++i) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                auto v = __half22float2(x[threadIdx.x + i * Threads].values[j]);
+                float a = (v.x - anchor) - center, b = (v.y - anchor) - center;
+                squares = fmaf(b, b, fmaf(a, a, squares));
+            }
+        }
+        variance = gn_reduce<Threads>({squares, 0.f}, scratch).x / width;
+    }
+    const float inv = rsqrtf(variance + eps);
+    const int group_channel = (blockIdx.x * cpg) % channels;
+    #pragma unroll
+    for (int i = 0; i < Packs; ++i) {
+        int index = threadIdx.x + i * Threads;
+        const int c = group_channel + index / (spatial / 8);
+        float scale = float(weight[c]), shift = float(bias[c]);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            auto v = __half22float2(packs[i].values[j]);
+            packs[i].values[j] = __floats2half2_rn(
+                gn_apply_value(v.x, anchor, center, inv, scale, shift),
+                gn_apply_value(v.y, anchor, center, inv, scale, shift));
+        }
+        y[index] = packs[i];
+    }
+    return;
+}
+
 __global__ __launch_bounds__(128) static void gn_channel_tiles(
         const in0_type* input, const in1_type* weight, const in2_type* bias,
         const float* stats, out0_type* output, int spatial, unsigned channels, unsigned channels_per_group, unsigned tiles) {
@@ -153,19 +223,28 @@ __global__ __launch_bounds__(128) static void gn_channel_tiles(
 
 
 @lru_cache(maxsize=128)
-def _dense_source(groups, eps, act, wide_block):
+def _dense_source(groups, eps, act, wide_block, cached_packs=0):
     header = _DENSE_HEADER.replace('GN_ACTIVATION',
         'value = float(out0_type(value)); value = value / (1.f + expf(-value));' if act else '')
     wide_launch = f'''\n    if (width >= 16384 && !(width % 8) && !(reinterpret_cast<uintptr_t>(in0_p) % 16))\n        gn_row_stats<1024><<<rows,1024>>>(in0_p,out1_p,width,{eps:.9e}f);\n    else\n    ''' if wide_block else ''
+    cached_launch = f'''
+    if (width == 1024 * {cached_packs} * 8 && spatial % 8 == 0 &&
+        ((reinterpret_cast<uintptr_t>(in0_p) | reinterpret_cast<uintptr_t>(out0_p)) & 15) == 0) {{
+        gn_cached_row<1024,{cached_packs}><<<rows,1024>>>(in0_p,in1_p,in2_p,out0_p,
+            spatial,channels_per_group,channels,{eps:.9e}f);
+    }} else
+    ''' if cached_packs else ''
     source = f'''
     const int channels = in0->shape[1], channels_per_group = channels / {groups};
     const int spatial = in0->shape[2] * in0->shape[3];
     const int rows = in0->shape[0] * {groups};
     const int tiles = (spatial + 1023) / 1024;
     const int width = channels_per_group * spatial;
-    {wide_launch}gn_row_stats<256><<<rows,256>>>(in0_p,out1_p,width,{eps:.9e}f);
-    gn_channel_tiles<<<in0->shape[0]*channels*tiles,128>>>(in0_p,in1_p,in2_p,out1_p,
-        out0_p,spatial,channels,channels_per_group,tiles);
+    {cached_launch}{{
+        {wide_launch}gn_row_stats<256><<<rows,256>>>(in0_p,out1_p,width,{eps:.9e}f);
+        gn_channel_tiles<<<in0->shape[0]*channels*tiles,128>>>(in0_p,in1_p,in2_p,out1_p,
+            out0_p,spatial,channels,channels_per_group,tiles);
+    }}
     CHECK(hipGetLastError() == hipSuccess);
     '''
     return header, source
@@ -202,7 +281,13 @@ def dense_group_norm(x, num_groups, weight=1, bias=0, eps=1e-5):
     def build(act):
         if act not in ('', 'silu'):
             return None
-        header, source = _dense_source(num_groups, float(eps), act, wide_block)
+        # Fully occupied packs avoid per-element tails and keep the largest
+        # rows within the register budget. Preserve the split provider for
+        # other widths, unaligned planes, and devices.
+        cached_packs = width // 8192 if (wide_block and not act and width % 8192 == 0
+                                         and 2 <= width // 8192 <= 4
+                                         and math.prod(x.shape[2:]) % 8 == 0) else 0
+        header, source = _dense_source(num_groups, float(eps), act, wide_block, cached_packs)
         out, _ = jt.code([x.shape, (rows, 3)], [x.dtype, 'float32'], [x, weight, bias],
                          cuda_header=header, cuda_src=source, backend='rocm')
         return _stop_grad_outputs(out)
