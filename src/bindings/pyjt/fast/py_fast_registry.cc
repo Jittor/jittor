@@ -7,6 +7,50 @@ namespace {
 // getitem implementation, or frontend type takes the existing fallback.
 PyObject* gather_owners = nullptr;
 PyObject* getitem_owner = nullptr;
+PyObject* scatter_owners = nullptr;
+PyObject* setitem_owner = nullptr;
+
+// Registration, including scoped overrides and their restoration, advances
+// the epoch. Cache only registry decisions, never tensor eligibility.
+struct IndexRegistry {
+    enum class Gather { Blocked, Empty, Axis };
+    uint64_t epoch = 0;
+    Gather gather = Gather::Blocked;
+    bool scatter = false;
+
+    void refresh() {
+        auto current = kernel_registry_epoch();
+        if (epoch == current) return;
+        gather = Gather::Blocked;
+        if (kernel_backend_has_no_candidates("tensor.getitem", "rocm")) {
+            if (kernel_backend_has_no_candidates("tensor.gather", "rocm"))
+                gather = Gather::Empty;
+            else if (kernel_backend_sole_named_candidate(
+                    "tensor.gather", "rocm", "jittor.backends.rocm.kernels", "_core.axis_gather_gather"))
+                gather = Gather::Axis;
+        }
+        scatter = kernel_backend_has_no_candidates("tensor.scatter", "rocm")
+            && kernel_backend_has_no_candidates("tensor.setitem", "rocm");
+        epoch = current;
+    }
+};
+IndexRegistry registry;
+
+bool bindings_match(PyObject* bindings) {
+    if (!bindings) return false;
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(bindings); ++i) {
+        auto* owner = PyTuple_GET_ITEM(bindings, i);
+        if (PyDict_GetItem(PyTuple_GET_ITEM(owner, 0), PyTuple_GET_ITEM(owner, 1))
+                != PyTuple_GET_ITEM(owner, 2)) return false;
+    }
+    return true;
+}
+
+bool method_matches(PyObject* x, PyObject* key, PyObject* owner) {
+    if (!key || !owner || _PyType_Lookup(Py_TYPE(x), key) != owner) return false;
+    auto** dict = _PyObject_GetDictPtr(x);
+    return !dict || !*dict || !PyDict_GetItem(*dict, key);
+}
 
 bool axis_gather_candidate_matches(PyObject* x_obj, PyObject* index_obj) {
     if (!compat_fast_detail::is_plain_frontend_var(x_obj)
@@ -28,24 +72,24 @@ bool axis_gather_candidate_matches(PyObject* x_obj, PyObject* index_obj) {
 bool ordinary_rocm_gather(PyObject* x, PyObject* index) {
     if (!gather_owners || !runtime_use_cuda() || !compat_fast_detail::is_plain_frontend_var(x)
             || Py_TYPE(x)->tp_getattro != PyObject_GenericGetAttr) return false;
-    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(gather_owners); ++i) {
-        auto* owner = PyTuple_GET_ITEM(gather_owners, i);
-        if (PyDict_GetItem(PyTuple_GET_ITEM(owner, 0), PyTuple_GET_ITEM(owner, 1))
-                != PyTuple_GET_ITEM(owner, 2)) return false;
-    }
-    if (!kernel_backend_has_no_candidates("tensor.gather", "rocm")) {
-        if (!kernel_backend_sole_named_candidate(
-                "tensor.gather", "rocm", "jittor.backends.rocm.kernels", "_core.axis_gather_gather")
-                || axis_gather_candidate_matches(x, index))
-            return false;
-    }
-    if (!kernel_backend_has_no_candidates("tensor.getitem", "rocm")) return false;
+    if (!bindings_match(gather_owners)) return false;
+    registry.refresh();
+    if (registry.gather == IndexRegistry::Gather::Blocked
+            || (registry.gather == IndexRegistry::Gather::Axis && axis_gather_candidate_matches(x, index)))
+        return false;
     static auto* key = PyUnicode_InternFromString("getitem");
-    if (!key || _PyType_Lookup(Py_TYPE(x), key) != getitem_owner) return false;
-    auto** dict = _PyObject_GetDictPtr(x);
-    return !dict || !*dict || !PyDict_GetItem(*dict, key);
+    return method_matches(x, key, getitem_owner);
 }
 } // namespace
+
+bool ordinary_rocm_scatter(PyObject* x) {
+    if (!runtime_use_cuda() || !compat_fast_detail::is_plain_frontend_var(x)
+            || Py_TYPE(x)->tp_getattro != PyObject_GenericGetAttr
+            || !bindings_match(scatter_owners)) return false;
+    registry.refresh();
+    static auto* key = PyUnicode_InternFromString("setitem");
+    return registry.scatter && method_matches(x, key, setitem_owner);
+}
 #endif
 
 void gather_dispatch_bind(PyObject* bindings, PyObject* owner) {
@@ -57,6 +101,20 @@ void gather_dispatch_bind(PyObject* bindings, PyObject* owner) {
     Py_XDECREF(getitem_owner);
     gather_owners = bindings;
     getitem_owner = owner;
+    // The advanced indexing module is already loaded at this installation
+    // boundary. Its scatter owners are captured before user overrides.
+    auto* modules = PyImport_GetModuleDict();
+    auto* advanced = PyDict_GetItemString(modules, "jittor.ops.advanced_indexing");
+    auto* indexing = PyDict_GetItemString(modules, "jittor.ops.indexing");
+    auto* scatter = advanced ? PyDict_GetItemString(PyModule_GetDict(advanced), "_rocm_scatter_bindings") : nullptr;
+    auto* setitem = indexing ? PyDict_GetItemString(PyModule_GetDict(indexing), "var_setitem") : nullptr;
+    Py_XINCREF(scatter);
+    Py_XINCREF(setitem);
+    Py_XDECREF(scatter_owners);
+    Py_XDECREF(setitem_owner);
+    scatter_owners = scatter;
+    setitem_owner = setitem;
+    registry.epoch = 0;
 #endif
 }
 

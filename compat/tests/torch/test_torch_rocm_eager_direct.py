@@ -161,11 +161,23 @@ def test_override_and_graph_fallback():
         x = _ready([[4, 3, 2], [7, 1, 8]], torch.float32)
         ids = _ready([[1, 1], [0, 2]], torch.int64)
         src = _ready([[1, 2], [3, 4]], torch.float32)
+        # Warm both registry decisions before changing the registry, and
+        # verify the restored registry admits direct launches again.
+        np.testing.assert_array_equal(_numpy(torch.gather(x, 1, ids)), [[3, 3], [7, 8]])
+        eager_scatter = jt.core._rocm_eager_scatter_inplace
+        warm = torch.zeros_like(x)
+        assert eager_scatter(warm, 1, ids, src, True) is warm
         with override_kernel('tensor.gather', 'rocm', lambda *_: src):
             assert torch.gather(x, 1, ids) is src
+        np.testing.assert_array_equal(_numpy(torch.gather(x, 1, ids)), [[3, 3], [7, 8]])
         with override_kernel('tensor.scatter', 'rocm', lambda *_: torch.ones_like(x)):
+            assert eager_scatter(x, 1, ids, src, True) is None
             assert x.scatter_add_(1, ids, src) is x
         np.testing.assert_array_equal(_numpy(x), np.ones((2, 3)))
+        with override_kernel('tensor.setitem', '*', lambda *_: torch.ones_like(x)):
+            assert eager_scatter(warm, 1, ids, src, False) is None
+        assert eager_scatter(warm, 1, ids, src, True) is warm
+        np.testing.assert_array_equal(_numpy(warm), [[0, 6, 0], [6, 0, 8]])
         with jt.flag_scope(keep_graph=2):
             assert jt.core._rocm_eager_gather(x, 1, ids) is None
             assert jt.core._rocm_eager_scatter_inplace(x, 1, ids, src, True) is None

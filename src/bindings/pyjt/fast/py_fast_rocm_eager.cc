@@ -14,6 +14,7 @@ namespace jittor {
 #if defined(IS_ROCM) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
 DECLARE_FLAG(int, trace_py_var);
 DECLARE_FLAG(int, use_threading);
+bool ordinary_rocm_scatter(PyObject* x);
 namespace {
 using namespace compat_fast_detail;
 using namespace rocm_eager;
@@ -193,6 +194,10 @@ PyObject* run_index(PyObject* x_obj, int64 dim, PyObject* idx_obj, PyObject* src
         if (!ready(x, scope.device, scope.alloc)) Py_RETURN_NONE;
         out = scope.output(ids->shape, x->dtype(), x->placement);
     } else {
+        // Match the operand's dispatch placement even for an implicitly
+        // placed destination inside a construction scope.
+        const auto placement = x->placement.explicit_backend ? x->placement : current_tensor_placement();
+        if (placement.explicit_backend && placement != TensorPlacement(scope.device)) Py_RETURN_NONE;
         // An in-place launch may not overtake a lazy reader, destroy data saved
         // for backward, or bypass the normal view/alias write protocol.
         if (xh->views || x->share_next || !x->_outputs.empty()
@@ -204,7 +209,7 @@ PyObject* run_index(PyObject* x_obj, int64 dim, PyObject* idx_obj, PyObject* src
             if (!ready(x, scope.device, scope.alloc) || x == src || x == ids
                     || x->shares_allocation_with(src) || x->shares_allocation_with(ids)) Py_RETURN_NONE;
         } else {
-            if (x->placement.explicit_backend && x->placement != TensorPlacement(scope.device)) Py_RETURN_NONE;
+            if (x->flag(VarFlags::_host_resident)) Py_RETURN_NONE;
             // Recognize a pending broadcast of a host-known +0, as made by
             // zeros_like. Unlike arbitrary pending inputs it needs no flush.
             PyObjHolder literal(pending_host_scalar(xh));
@@ -366,6 +371,7 @@ PyObject* rocm_eager_gather(PyObject* x, int64 dim, PyObject* index) {
 
 PyObject* rocm_eager_scatter_inplace(PyObject* x, int64 dim, PyObject* index, PyObject* src, bool add) {
 #if defined(IS_ROCM) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+    if (!ordinary_rocm_scatter(x)) Py_RETURN_NONE;
     return run_index(x, dim, index, src, add ? rocm_eager::IndexOp::Add : rocm_eager::IndexOp::Scatter);
 #else
     (void)x; (void)dim; (void)index; (void)src; (void)add;
