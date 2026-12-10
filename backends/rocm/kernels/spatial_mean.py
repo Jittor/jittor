@@ -19,7 +19,7 @@ def supported(x, keepdim=False):
 # block, while a full block folds each larger row. Every lane participates in
 # the subgroup shuffle (also in the partial last block).
 _SOURCE = r'''
-__global__ static void spatial_mean_wave(const in0_type* x, out0_type* y,
+__global__ __launch_bounds__(256) static void spatial_mean_wave(const in0_type* x, out0_type* y,
         int rows, int width, float rcount) {
     const int lane=threadIdx.x%32, group=threadIdx.x/32;
     const int row=blockIdx.x*8+group;
@@ -29,8 +29,9 @@ __global__ static void spatial_mean_wave(const in0_type* x, out0_type* y,
     }
     for (int offset=16; offset; offset>>=1) v+=__shfl_down(v,offset,32);
     if (lane==0 && row<rows) y[row]=out0_type(v);
+    return;
 }
-__global__ static void spatial_mean_block(const in0_type* x, out0_type* y,
+__global__ __launch_bounds__(256) static void spatial_mean_block(const in0_type* x, out0_type* y,
         int width, float rcount) {
     const int row=blockIdx.x, tid=threadIdx.x, lane=tid%32, group=tid/32;
     float v=0.f;
@@ -41,6 +42,7 @@ __global__ static void spatial_mean_block(const in0_type* x, out0_type* y,
     __syncthreads();
     if (tid==0) y[row]=out0_type(((sums[0]+sums[1])+(sums[2]+sums[3]))
         +((sums[4]+sums[5])+(sums[6]+sums[7])));
+    return;
 }
 const int rows=in0->shape[0]*in0->shape[1], width=in0->shape[2]*in0->shape[3];
 // Generic mean accumulates pre-scaled FP32 elements. Keep this order: a

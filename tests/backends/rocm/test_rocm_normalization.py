@@ -729,6 +729,47 @@ def test_medium_layer_norm_replay_fresh_values():
             step.invalidate()
 
 
+@pytest.mark.parametrize('dtype', ['float32', 'float16', 'bfloat16'])
+@pytest.mark.parametrize('width,offset', [(4100, 0), (4100, 1), (4101, 0)])
+def test_tiled_loss_normalization_packed_tail(dtype, width, offset):
+    from jittor.backends.rocm.kernels import loss_rows
+
+    rng = np.random.default_rng(244)
+    rows = 17
+    raw = rng.normal(size=(rows, width)).astype(np.float32)
+    raw[0, :4096] = -np.inf
+    raw[1] = np.nan  # ignored row must produce exactly zero loss and gradient
+    labels = rng.integers(0, width, size=rows, dtype=np.int32)
+    labels[0] = width - 1
+    labels[1] = -100
+    storage = jt.array(np.concatenate((np.zeros(offset, dtype=np.float32), raw.ravel()))).cast(dtype).sync()
+    x = storage[offset:].reshape(rows, width).detach().start_grad()
+    target = jt.array(labels)
+    active = labels != -100
+    xa = x.float32().numpy().astype(np.float64)
+    shift = xa[active] - xa[active].max(axis=1, keepdims=True)
+    probability = np.exp(shift)
+    total = probability.sum(axis=1, keepdims=True)
+    expected = np.zeros(rows, dtype=np.float64)
+    expected[active] = np.log(total[:, 0]) - shift[np.arange(active.sum()), labels[active]]
+    probability /= total
+    probability[np.arange(active.sum()), labels[active]] -= 1
+    expected_dx = np.zeros_like(xa)
+    expected_dx[active] = probability
+    weights = jt.array(active.astype(np.float32)).stop_grad()
+    assert loss_rows.supports_cross_entropy(x, target, weights)
+    with forbid_backend_fallbacks():
+        # Call the provider directly to keep the offset view rather than
+        # allowing a public owner to materialize it before dispatch.
+        loss = loss_rows.cross_entropy(x, target, weights).sync()
+        dx = jt.grad(loss.sum(), x).sync()
+        assert loss.location() == dx.location() == 'device'
+        np.testing.assert_allclose(loss.float32().numpy(), expected, rtol=3e-6, atol=3e-6)
+        np.testing.assert_allclose(dx.float32().numpy(), expected_dx,
+                                   rtol={'float32': 4e-6, 'float16': 5e-4, 'bfloat16': 4e-3}[dtype],
+                                   atol=4e-7)
+
+
 # ========================================================================
 # test_rocm_dense_group_norm.py
 # ========================================================================
