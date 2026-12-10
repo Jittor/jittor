@@ -1208,6 +1208,41 @@ def test_miopen_convolution_plan_values_and_replay(dtype, rank, groups, pointwis
         cap.invalidate()
 
 
+def test_miopen_large_weight_gradient_replay():
+    ops = get_library_ops('hipblas')
+    if not hasattr(ops, 'miopen_conv2d'):
+        pytest.skip('MIOpen provider unavailable')
+    # The maximum trial workspace can exceed the execution budget even
+    # when a weight-gradient solver needs much less. Use an independent
+    # sparse-seed reference to exercise this regime without a huge CPU conv.
+    rng = np.random.default_rng(7238)
+    shape = (16, 128, 64, 64)
+    wshape = (128, 128, 3, 3)
+    raw = rng.integers(-4, 5, shape).astype(np.float32) / 32
+    x = jt.array(raw).sync()
+
+    def step(seed, activation):
+        return ops.miopen_conv2d(seed, activation, wshape, (1, 1), (1, 1), (1, 1), 2)
+
+    cap = jt.capture_step(step, record=True)
+    try:
+        for i in range(6):
+            row, col = 10 + i, 20 - i
+            values = rng.integers(-4, 5, (shape[0], wshape[0])).astype(np.float32) / 32
+            seed = np.zeros(shape, dtype=np.float32)
+            seed[:, :, row, col] = values
+            expected = np.einsum('no,nchw->ochw', values, raw[:, :, row-1:row+2, col-1:col+2])
+            dy = jt.array(seed).sync()
+            actual = cap(dy, x).sync()
+            assert actual.location() == 'device'
+            np.testing.assert_allclose(actual.numpy(), expected, rtol=2e-5, atol=2e-5)
+            np.testing.assert_array_equal(dy.numpy(), seed)
+        assert cap.refused is None and cap.stats['graph'] > 0, cap.graph_refused
+        np.testing.assert_array_equal(x.numpy(), raw)
+    finally:
+        cap.invalidate()
+
+
 @pytest.mark.parametrize('channels,height,width', [(4, 11, 13), (64, 58, 61)])
 def test_miopen_cold_execution_refuses_graph_then_warms(channels, height, width):
     ops = get_library_ops('hipblas')

@@ -33,6 +33,9 @@ EXTERN_LIB void register_cleanup_callback(void (*cb)());
 namespace {
 
 constexpr size_t workspace_limit = 256ULL << 20;
+// Find needs space for all trial solvers, not just the eventual winner.
+// Keep the steady-state/capture allocation limit unchanged.
+constexpr size_t search_workspace_limit = 768ULL << 20;
 constexpr size_t max_timed_solutions = 4;
 // Do not start another speculative compile after the budget is spent.
 // This cannot interrupt a compile already in progress inside MIOpen.
@@ -365,9 +368,15 @@ FoundSolution search_solution(miopenHandle_t handle, MiopenDirection direction,
     }
     if (unsupported(status)) return {};
     check_miopen(status, "MIOpen Normal Find workspace query");
-    // DTK warns when trial solvers don't fit the supplied buffer. Never
-    // truncate the search workspace: retain the bounded Immediate plan.
-    if (bytes > workspace_limit) return {};
+    // DTK may launch trial solvers with the full queried workspace even
+    // when the Find option limit is smaller. Never truncate this buffer.
+    // A larger temporary search budget can expose faster low-workspace
+    // solutions without increasing memory retained by graph capture.
+    if (bytes > search_workspace_limit) {
+        LOGvv << "MIOpen Normal Find skipped workspace" << int(direction)
+              << x->shape << w->shape << bytes;
+        return {};
+    }
 
     miopenProblem_t raw_problem = nullptr;
     check_miopen(miopenCreateConvProblem(&raw_problem,d.conv,problem_direction), "miopenCreateConvProblem");
@@ -387,19 +396,29 @@ FoundSolution search_solution(miopenHandle_t handle, MiopenDirection direction,
     bind(miopenTensorConvolutionW,d.w,w);
     bind(miopenTensorConvolutionY,d.y,y);
     // Default options use non-exhaustive tuning and order results by time.
-    miopenSolution_t raw_solution = nullptr;
+    // When searching above the execution budget, ask for alternatives so
+    // the fastest *fitting* solution can still be considered.
+    std::array<miopenSolution_t, max_timed_solutions> raw{};
+    const size_t requested = bytes > workspace_limit ? raw.size() : 1;
     size_t found = 0;
-    status = miopenFindSolutions(handle,problem.get(),options.get(),&raw_solution,&found,1);
-    FoundSolution result;
-    result.solution.reset(raw_solution);
+    const auto start = std::chrono::steady_clock::now();
+    status = miopenFindSolutions(handle,problem.get(),options.get(),raw.data(),&found,requested);
+    std::array<FoundSolution, max_timed_solutions> results{};
+    for (size_t i=0; i<raw.size(); ++i) results[i].solution.reset(raw[i]);
     if (unsupported(status)) return {};
     check_miopen(status, "miopenFindSolutions");
-    if (!found) return {};
-    CHECK(found == 1 && result.solution);
-    check_miopen(miopenGetSolutionWorkspaceSize(result.solution.get(),&result.workspace),
-                 "miopenGetSolutionWorkspaceSize");
-    if (result.workspace > bytes) return {};
-    return result;
+    CHECK(found <= requested);
+    LOGvv << "MIOpen Normal Find search" << int(direction) << x->shape << w->shape
+          << bytes << found << std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+    for (size_t i=0; i<found; ++i) {
+        auto& result = results[i];
+        CHECK(result.solution);
+        check_miopen(miopenGetSolutionWorkspaceSize(result.solution.get(),&result.workspace),
+                     "miopenGetSolutionWorkspaceSize");
+        if (result.workspace <= workspace_limit && result.workspace <= bytes)
+            return std::move(result);
+    }
+    return {};
 }
 
 miopenStatus_t launch_tuned(miopenHandle_t handle, const FoundSolution& solution, Var* x, Var* w, Var* y) {
