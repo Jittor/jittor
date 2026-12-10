@@ -504,7 +504,9 @@ static bool hiprtc_unary_supported(NanoString op, NvrtcDType tx, NvrtcDType ty) 
     }
     if (op == ns_logical_not) return ty == NvrtcDType::BOOL;
     if (op == ns_isnan || op == ns_isinf || op == ns_isfinite)
-        return tx == NvrtcDType::F32 && ty == NvrtcDType::BOOL;
+        // fp_class_compute.h widens both HIP half types to float for its
+        // integer bit tests. Widening preserves the original FP class.
+        return (tx == NvrtcDType::F32 || is_half_dtype(tx)) && ty == NvrtcDType::BOOL;
     // These hipcc expressions can leave an int temporary in a fused loop.
     if (hiprtc_narrow_int(ty) && (op == ns_abs || op == ns_negative || op == ns_bitwise_not))
         return false;
@@ -546,6 +548,11 @@ static bool hiprtc_binary_supported(NanoString op, NvrtcDType tx, NvrtcDType ty,
         return !is_half_dtype(tz) || (tx == tz && ty == tz);
     if (op == ns_bitwise_and || op == ns_bitwise_or || op == ns_bitwise_xor)
         return !narrows_promoted_int && (tz != NvrtcDType::BOOL || (tx == tz && ty == tz));
+    // Unlike most arithmetic, C++ shifts take their result width from
+    // the left operand, not the common promoted type. Only admit shifts
+    // for which the shared emitter cannot change either operand's type.
+    if (op == ns_left_shift || op == ns_right_shift)
+        return tx == ty && ty == tz && (tz == NvrtcDType::I32 || tz == NvrtcDType::I64);
     if (op == ns_mod || op == ns_fmod || op == ns_floor_divide)
         return tz != NvrtcDType::BOOL && !is_half_dtype(tz);
     return false;
@@ -602,9 +609,10 @@ static std::string emit_unary_expr(NanoString op, const std::string& x, NvrtcDTy
 #ifdef IS_ROCM
     // Same bit tests as the hipcc fp_class_compute.h helpers, including NaNs
     // with either sign and subnormal finite values.
-    if (op == ns_isnan) return "((__float_as_uint(" + x + ") & 0x7fffffffu) > 0x7f800000u)";
-    if (op == ns_isinf) return "((__float_as_uint(" + x + ") & 0x7fffffffu) == 0x7f800000u)";
-    if (op == ns_isfinite) return "((__float_as_uint(" + x + ") & 0x7fffffffu) < 0x7f800000u)";
+    if (op == ns_isnan || op == ns_isinf || op == ns_isfinite) {
+        const char* cmp = op == ns_isnan ? " > " : op == ns_isinf ? " == " : " < ";
+        return "((__float_as_uint(" + emit_as_float(x, tx) + ") & 0x7fffffffu)" + cmp + "0x7f800000u)";
+    }
 #endif
     if (op == ns_bitwise_not) {
         if (ty == NvrtcDType::BOOL) return "(unsigned char)(!" + emit_as_bool(x, tx) + ")";

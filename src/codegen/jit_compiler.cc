@@ -105,7 +105,16 @@ static string accelerator_flags_for_key(const string& key, const string& extra_f
     const auto& spec = accelerator_compiler;
     const auto base = spec.language == "cxx" ? spec.flags : cuda_math_flags_for_key(spec.flags, key);
     string result = " ";
-    for (auto token : shsplit(base + " " + extra_flags)) {
+    const auto tokens = shsplit(base + " " + extra_flags);
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        auto token = tokens[i];
+        // HIP uses .cc for generated sources. Apply the language before the
+        // input in compile(), not after it where Clang ignores it.
+        if (spec.language == "hip" && token == "-x" &&
+            i + 1 < tokens.size() && tokens[i + 1] == "hip") {
+            ++i;
+            continue;
+        }
         if (std::find(spec.remove_flags.begin(), spec.remove_flags.end(), token) != spec.remove_flags.end())
             continue;
         if (token == "--device-c") token = "-dc";
@@ -840,7 +849,10 @@ static bool src_is_hip_pch_compatible(const string& src) {
                 saw_jit_cuda = true;
                 continue;
             }
-            if (norm == "#define JIT_fuser 1") {
+            // These markers control the fused source generator, not any
+            // declarations in the common headers above. JIT_rocm is emitted
+            // for every ROCm fused member, including hipcc-only reductions.
+            if (norm == "#define JIT_fuser 1" || norm == "#define JIT_rocm 1") {
                 continue;
             }
             if (startswith(norm, "#define JIT_cuda_math ") &&
@@ -1301,6 +1313,7 @@ jit_op_entry_t compile(const string& jit_key, const string& src, const bool is_c
 #ifndef _MSC_VER
     if (is_cuda_op) {
         base_cmd = "\"" + accelerator_compiler.path + "\""
+            + (accelerator_compiler.language == "hip" ? " -x hip" : "")
             + " \"" + jit_src_path + "\""
             + fix_cl_flags(kernel_flags, accelerator_compiler.language == "cuda")
             + " -o \"" + jit_lib_path + "\"";
@@ -1316,6 +1329,7 @@ jit_op_entry_t compile(const string& jit_key, const string& src, const bool is_c
 #else // Windows _MSC_VER
     if (is_cuda_op) {
         base_cmd = "\"" + accelerator_compiler.path + "\""
+            + (accelerator_compiler.language == "hip" ? " -x hip" : "")
             + " \"" + jit_src_path + "\""
             + kernel_flags
             + " -o \"" + jit_lib_path + "\""

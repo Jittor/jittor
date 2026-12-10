@@ -108,6 +108,20 @@ with jt.no_grad():
     check_dispatch("min_nan_and_signed_zero", lambda: [x.minimum(y)])
     check_dispatch("strict_pow", lambda: [x ** y])
     check_dispatch("mixed_where", lambda: [jt.ternary(jt.isnan(x) | jt.isinf(x), 7, x)])
+    for dtype in ("float16", "bfloat16"):
+        half = x.cast(dtype)
+        half.sync()
+        check_dispatch("classify_" + dtype, lambda: [
+            jt.isnan(half), jt.isinf(half), jt.isfinite(half),
+            jt.ternary(jt.isfinite(half), half.float32(), 0.),
+        ])
+
+    for dtype in ("int32", "int64"):
+        a = np.resize(np.array([0, 1, 3, 8, 127, 255], dtype=dtype), (7, 20))
+        b = np.resize(np.array([0, 1, 4, 2, 3], dtype=dtype), a.shape)
+        lhs, rhs = jt.array(a), jt.array(b)
+        jt.sync([lhs, rhs], True)
+        check_dispatch("shifts_" + dtype, lambda: [(lhs << rhs) ^ (lhs >> rhs)])
 
     v = np.resize(np.array([0, -1, 256, 2**40 + 19, -(2**50), 2**63 - 1, -2**63], dtype=np.int64), (7, 19))
     ints = jt.array(v, dtype="int64")
@@ -155,6 +169,30 @@ with jt.no_grad():
         expected = expected * a + a
         assert y.location() == "device"
         np.testing.assert_array_equal(y.numpy(), np.abs(expected))
+
+    # A fused reduction cannot use HIPRTC, but its JIT_rocm source marker
+    # must not cause a miss of the dual host/device HIP precompiled header.
+    from pathlib import Path
+    src = jt.array(np.arange(17 * 29, dtype=np.float32).reshape(17, 29))
+    src.sync()
+    out = (src * src).sum(dim=1)
+    out.compile_options = {"cuda_thread_num": 128}
+    out.sync()
+    assert out.location() == "device"
+    np.testing.assert_array_equal(out.numpy(), (np.arange(17 * 29, dtype=np.float32)
+                                               .reshape(17, 29) ** 2).sum(axis=1))
+    if jt.flags.use_jit_pch:
+        jit_dir = Path(jt.compiler.cache_path) / "jit"
+        reductions = []
+        for source in jit_dir.glob("*.cc"):
+            text = source.read_text()
+            if "#define JIT_rocm 1" in text and "_reduce " in text:
+                key = source.with_suffix(".so.key")
+                if key.is_file():
+                    reductions.append(key.read_text().splitlines()[0])
+        assert reductions, "no ROCm fused reduction compilation found"
+        assert any("-Xarch_device --include=" in cmd and
+                   "-Xarch_host --include=" in cmd for cmd in reductions), reductions
 
     # Unsupported reduction/reindex and CodeOp must still execute on ROCm.
     x = jt.array(np.arange(257, dtype=np.float32))
