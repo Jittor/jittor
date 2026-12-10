@@ -116,6 +116,9 @@ def test_ready_indexing(dtype, axis):
 
 @pytest.mark.parametrize('rows,width,index_width,index_dtype', [
     (37, 1031, 256, torch.int64),
+    (39, 2051, 1024, torch.int32),
+    (73, 2048, 1024, torch.int64),
+    (137, 1024, 1024, torch.int32),
     (271, 515, 271, torch.int32),
 ])
 def test_wide_gather_and_pending_zero_scatter(rows, width, index_width, index_dtype):

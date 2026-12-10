@@ -14,6 +14,8 @@ namespace jittor {
 #if defined(IS_ROCM) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
 DECLARE_FLAG(int, trace_py_var);
 DECLARE_FLAG(int, use_threading);
+DECLARE_FLAG(bool, no_fuse);
+DECLARE_FLAG(fast_shared_ptr<loop_options_t>, compile_options);
 bool ordinary_rocm_scatter(PyObject* x);
 namespace {
 using namespace compat_fast_detail;
@@ -131,10 +133,22 @@ struct LaunchScope {
     }
 
     VarPtr output(const NanoVector& shape, NanoString dtype, TensorPlacement placement) {
-        VarPtr out(shape, dtype);
+        // LaunchScope already resolved the device. An inputless eager result
+        // has no producer whose pending liveness needs to be finished. Keep
+        // the ordinary constructor's placement and loop policy. In particular,
+        // do not publish explicit placement for implicit native tensors.
+        VarPtr out;
+        if (placement.explicit_backend) {
+            out = VarPtr(new Var(shape, dtype, device, false));
+            out->set_flag(VarFlags::_placement_published, 0);
+            out->set_flag(VarFlags::_stop_fuse, no_fuse);
+            out->loop_options = compile_options;
+        } else {
+            out = VarPtr(shape, dtype);
+            out->device_id = device.index;
+            out->set_stop_grad();
+        }
         out->placement = placement;
-        out->device_id = device.index;
-        out->set_stop_grad();
         CHECK(out->alloc(alloc));
         return out;
     }
@@ -200,9 +214,11 @@ PyObject* run_index(PyObject* x_obj, int64 dim, PyObject* idx_obj, PyObject* src
         if (placement.explicit_backend && placement != TensorPlacement(scope.device)) Py_RETURN_NONE;
         // An in-place launch may not overtake a lazy reader, destroy data saved
         // for backward, or bypass the normal view/alias write protocol.
-        if (xh->views || x->share_next || !x->_outputs.empty()
-                || (x->autograd_alias && x->autograd_alias->version.use_count() != 1)
-                || !saved_storage_readers({x}).empty()) Py_RETURN_NONE;
+        // saved_storage_readers only traverses share_src, the share ring,
+        // and downstream edges. With all three absent there is nothing to
+        // scan, so do not allocate its traversal containers on this path.
+        if (xh->views || x->share_src || x->share_next || !x->_outputs.empty()
+                || (x->autograd_alias && x->autograd_alias->version.use_count() != 1)) Py_RETURN_NONE;
         auto version = x->peek_storage_version();
         if (version && version->externally_visible.load(std::memory_order_relaxed)) Py_RETURN_NONE;
         if (x->is_finished()) {

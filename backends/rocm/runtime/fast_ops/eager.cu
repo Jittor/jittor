@@ -216,7 +216,7 @@ template<class T> __device__ __forceinline__ void scatter_add(T* dst, T value) {
     return;
 }
 
-template<class I, int Tiles>
+template<class I, int Tiles, int N = 1>
 __global__ __launch_bounds__(threads) void zero_row_scatter_add(const float* src, const I* ids,
         float* dst, unsigned width, unsigned index_width, int dim, IndexFault* fault) {
     extern __shared__ float tile[];
@@ -227,9 +227,14 @@ __global__ __launch_bounds__(threads) void zero_row_scatter_add(const float* src
     for (unsigned j = threadIdx.x; j < end - begin; j += threads) tile[j] = 0.f;
     __syncthreads();
     const unsigned input = row * index_width;
-    for (unsigned j = threadIdx.x; j < index_width; j += threads) {
-        const unsigned target = bounded_index(ids[input + j], width, dim, fault);
-        if (target >= begin && target < end) atomicAdd(tile + (target - begin), src[input + j]);
+    for (unsigned j = threadIdx.x; j < index_width / N; j += threads) {
+        const auto indices = reinterpret_cast<const Pack<I, N>*>(ids + input)[j];
+        const auto values = reinterpret_cast<const Pack<float, N>*>(src + input)[j];
+        #pragma unroll
+        for (int k = 0; k < N; ++k) {
+            const unsigned target = bounded_index(indices.value[k], width, dim, fault);
+            if (target >= begin && target < end) atomicAdd(tile + (target - begin), values.value[k]);
+        }
     }
     __syncthreads();
     const unsigned output = row * width + begin;
@@ -378,14 +383,29 @@ void index(void* stream, Dtype dtype, bool index64, const void* x, const void* i
         auto zero = [&](auto type) {
             using I = typename decltype(type)::type;
             const auto* ids = static_cast<const I*>(indices);
-            // Small grids split wide rows across blocks at the cost of
-            // rereading the indices; each block owns disjoint output cells.
-            if (rows < 256 && base_extent > 512)
-                zero_row_scatter_add<I, 4><<<rows * 4, threads, (base_extent + 3) / 4 * sizeof(float), s>>>(
+            // Split wide rows on small grids, but avoid rereading the
+            // indices four times when two tiles already fill the machine.
+            auto launch = [&](auto tiles, auto pack) {
+                constexpr int T = decltype(tiles)::value;
+                constexpr int N = decltype(pack)::value;
+                zero_row_scatter_add<I, T, N><<<rows * T, threads,
+                    (base_extent + T - 1) / T * sizeof(float), s>>>(
                     src, ids, dst, base_extent, index_extent, dim, fault);
+            };
+            auto select = [&](auto tiles) {
+                constexpr int N = 16 / sizeof(I);
+                if (index_extent % N == 0 && index_extent >= threads * N
+                        && ((uintptr_t(ids) | uintptr_t(src)) & 15) == 0)
+                    launch(tiles, std::integral_constant<int, N>{});
+                else
+                    launch(tiles, std::integral_constant<int, 1>{});
+            };
+            if (rows < 64 && base_extent > 512)
+                select(std::integral_constant<int, 4>{});
+            else if (rows < 128 && base_extent > 512)
+                select(std::integral_constant<int, 2>{});
             else
-                zero_row_scatter_add<I, 1><<<rows, threads, base_extent * sizeof(float), s>>>(
-                    src, ids, dst, base_extent, index_extent, dim, fault);
+                select(std::integral_constant<int, 1>{});
         };
         if (index64) zero(Type<int64_t>{});
         else zero(Type<int32_t>{});
