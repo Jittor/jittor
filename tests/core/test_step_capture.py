@@ -904,6 +904,38 @@ class TestStepCaptureCuda(TestStepCapture):
                 np.testing.assert_array_equal(indices.numpy(), want_indices)
                 np.testing.assert_allclose(prefix.numpy(), want_prefix, rtol=2e-6, atol=8e-7)
 
+    def test_cuda_single_input_fallback_restores_no_grad_on_staging_failure(self):
+        # Force the Python replay path, including its single-input staging
+        # branch, even after the native fast replay has been constructed.
+        with jt.enable_grad():
+            feed = jt.array([2., 3.]).stop_grad()
+            feed.sync()
+            runner = jt.capture_step(lambda x: x * 2)
+            stage_inputs = jt.core._try_stage_cuda_step_inputs
+            try:
+                with jt.no_grad():
+                    for _ in range(6):
+                        runner(feed).sync()
+                self.assertGreater(runner.stats['graph'], 0, runner.graph_refused)
+
+                def fail_staging(targets, sources, resolve_pending):
+                    self.assertTrue(jt.flags.no_grad)
+                    self.assertEqual(len(sources), 1)
+                    self.assertIs(sources[0], feed)
+                    raise ValueError('staging failed')
+
+                jt.core._try_stage_cuda_step_inputs = fail_staging
+                keep = jt.flags.keep_graph
+                with self.assertRaisesRegex(ValueError, 'staging failed'):
+                    runner(feed)
+                self.assertFalse(jt.flags.no_grad)
+                self.assertEqual(jt.flags.keep_graph, keep)
+                jt.core._try_stage_cuda_step_inputs = stage_inputs
+                np.testing.assert_array_equal(runner(feed).numpy(), [4., 6.])
+            finally:
+                jt.core._try_stage_cuda_step_inputs = stage_inputs
+                runner.invalidate()
+
     def test_cuda_input_staging_checks_aliases_before_copying(self):
         with jt.no_grad():
             first = jt.array(np.arange(8, dtype=np.float32))

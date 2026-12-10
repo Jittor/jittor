@@ -1509,16 +1509,24 @@ class StepCapture:
             return _rebuild(cap.template, outs)
 
         outs = [_empty_like(o) for o in cap.outputs]
-        with jt.no_grad():
+        flags = jt.flags
+        no_grad = flags.no_grad
+        # Only the scalar no_grad flag is changed here; the generic flag_scope
+        # machinery for device transitions and dictionary flags is unnecessary.
+        try:
+            flags.no_grad = 1
             for out, src in zip(outs, sources):
                 out._copy_into(src, False)
-        guarded = [i for i, out in enumerate(outs) if bool(out.requires_grad)]
-        if not jt.flags.no_grad and guarded:
-            extra = [v for v in _input_vars(call_inputs, []) if bool(v.requires_grad)]
-            differentiable = _unique(cap.differentiable_leaves + extra) if extra else cap.differentiable_leaves
-            if differentiable:
-                for i in guarded:
-                    outs[i] = _replayed_result(outs[i], differentiable)
+        finally:
+            flags.no_grad = no_grad
+        if not no_grad:
+            guarded = [i for i, out in enumerate(outs) if bool(out.requires_grad)]
+            if guarded:
+                extra = [v for v in _input_vars(call_inputs, []) if bool(v.requires_grad)]
+                differentiable = _unique(cap.differentiable_leaves + extra) if extra else cap.differentiable_leaves
+                if differentiable:
+                    for i in guarded:
+                        outs[i] = _replayed_result(outs[i], differentiable)
         return _rebuild(cap.template, outs)
 
     # -- guards --------------------------------------------------------
@@ -1583,6 +1591,8 @@ class StepCapture:
                 given[arg_idx]._copy_into(updated, False)
 
     def _write_back(self, cap):
+        if not cap.state:
+            return
         with jt.no_grad():
             for _, old, new, inplace in cap.state:
                 if not inplace:
@@ -1707,6 +1717,8 @@ class StepCapture:
                 and not cap.frozen_random and jt.flags.use_cuda
                 and _core.graph_capture_supported()):
             self._pool = _function_pool(self._fn)
+        if self._pool is None:
+            return self._replay_in_pool(cap, args, kwargs)
         with _pool_scope(self._pool):
             return self._replay_in_pool(cap, args, kwargs)
 
@@ -1715,7 +1727,12 @@ class StepCapture:
             # Finish the previous launch before preflight or a replay hook
             # writes host staging that its asynchronous H2D may still read.
             _core.graph_wait()
-        given = _input_vars((args, kwargs), [])
+        # One positional tensor is already in flattening order and cannot
+        # have duplicate holders. All other calls retain the recursive walk.
+        if not kwargs and len(args) == 1 and isinstance(args[0], jt.Var):
+            given = args
+        else:
+            given = _input_vars((args, kwargs), [])
         # Resolve feeds that may read the preceding replay before entering
         # keep_graph or copying into the captured input slots.
         pending = [value for value in given if not value.is_finished]
@@ -1783,7 +1800,9 @@ class StepCapture:
             if not dynamic_prefix or skip_dynamic_preflight:
                 # Dynamic replay without prologue hooks stages inputs here so
                 # graph_launch_host_prefix evaluates the dynamic prefix once.
-                with jt.no_grad():
+                no_grad = jt.flags.no_grad
+                try:
+                    jt.flags.no_grad = 1
                     staged = (self._cuda_graph
                               and (not self._graph_has_host_prefix or skip_dynamic_preflight)
                               and not cap.host_inputs
@@ -1791,6 +1810,8 @@ class StepCapture:
                     if not staged:
                         for target, source in zip(cap.inputs, given):
                             target._copy_into(source)
+                finally:
+                    jt.flags.no_grad = no_grad
             if self._cuda_graph and not _core.graph_leaves_moved(self._cuda_graph):
                 if self._graph_has_host_prefix:
                     # The pool scope above already orders shared temporary
@@ -1843,9 +1864,13 @@ class StepCapture:
             if rank_before > 4:
                 jt.flags.auto_compile_shapes_rank = 4
             try:
-                with _pool_allocations(self._pool):
+                if self._pool is None:
                     jt.sync(cap.roots, False, False)
                     self._write_back(cap)
+                else:
+                    with _pool_allocations(self._pool):
+                        jt.sync(cap.roots, False, False)
+                        self._write_back(cap)
             finally:
                 jt.flags.auto_compile_shapes_rank = rank_before
             result = self._results(cap, cap.outputs, (args, kwargs))
