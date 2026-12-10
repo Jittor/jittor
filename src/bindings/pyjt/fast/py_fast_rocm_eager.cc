@@ -8,6 +8,7 @@
 #include "runtime/graph_pool.h"
 #include <hip/hip_runtime.h>
 #include <climits>
+#include <optional>
 #endif
 
 namespace jittor {
@@ -274,7 +275,9 @@ PyObject* rocm_eager_factory(PyObject* reference_or_shape, PyObject* tensor_type
 #if defined(IS_ROCM) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
     if (!active() || !PyType_Check(tensor_type) || fill < -1 || fill > 1) Py_RETURN_NONE;
     auto* type = reinterpret_cast<PyTypeObject*>(tensor_type);
-    if (!PyType_IsSubtype(type, &PyjtVarHolder.ht_type)) Py_RETURN_NONE;
+    if (!PyType_IsSubtype(type, &PyjtVarHolder.ht_type)
+            || type->tp_getattro != PyObject_GenericGetAttr
+            || type->tp_setattro != PyObject_GenericSetAttr) Py_RETURN_NONE;
     NanoVector shape;
     NanoString dtype;
     if (Py_TYPE(reference_or_shape) == type) {
@@ -324,7 +327,13 @@ PyObject* rocm_eager_factory(PyObject* reference_or_shape, PyObject* tensor_type
     if (device < 0) device = current;
     if (device < 0 || device != current) Py_RETURN_NONE;
     const TensorPlacement placement(Device{BackendId::Rocm, device});
-    PyTensorFrontendScope frontend(type);
+    // With gradients globally disabled these inputless scalar/empty
+    // constructors need only construction placement. The result is wrapped
+    // explicitly in `type`; neither constructor uses frontend precision.
+    // In grad mode retain the full frontend policy (including the scalar
+    // broadcast's autograd initialization).
+    std::optional<PyTensorFrontendScope> frontend;
+    if (!runtime_flag_no_grad()) frontend.emplace(type);
     TensorPlacementScope placement_scope(placement);
     VarPtr result;
     if (fill == -1) {

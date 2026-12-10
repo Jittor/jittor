@@ -1002,7 +1002,7 @@ static void launch_precompiled_single_cuda_op(const PrecompiledDesc& d);
 #ifdef IS_ROCM
 static bool match_precompiled_single_rocm_op(Op* op, PrecompiledDesc& d);
 static bool rocm_precompiled_loop_options(const loop_options_t* options);
-static void launch_precompiled_single_rocm_op(const PrecompiledDesc& d, int device);
+static void launch_precompiled_single_rocm_op(const PrecompiledDesc& d, BackendStream stream);
 #endif
 #endif
 } // namespace
@@ -1438,15 +1438,17 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
         // A storage view shares its allocation above. Transfers, if needed,
         // keep the operation's attribution, but the view itself has no kernel.
         if (!storage_view) {
-            if (is_cuda)
-                record_active_launch(backend_stream({execution_backend, execution_device}, BackendStreamKind::Compute));
-            else
+            BackendStream compute_stream{};
+            if (is_cuda) {
+                compute_stream = backend_stream({execution_backend, execution_device}, BackendStreamKind::Compute);
+                record_active_launch(compute_stream);
+            } else
                 int_division_by_zero.store(0, std::memory_order_relaxed);
             #if (defined(IS_CUDA) || defined(IS_ROCM)) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
             if (use_precompiled_in_plan) {
                 #ifdef IS_ROCM
                 if (execution_backend == BackendId::Rocm)
-                    launch_precompiled_single_rocm_op(precompiled_in_plan, execution_device);
+                    launch_precompiled_single_rocm_op(precompiled_in_plan, compute_stream);
                 #endif
                 #ifdef IS_CUDA
                 if (execution_backend == BackendId::Cuda)
@@ -2107,12 +2109,12 @@ static bool match_precompiled_single_rocm_op(Op* op, PrecompiledDesc& d) {
         return false;
     return true;
 }
-static void launch_precompiled_single_rocm_op(const PrecompiledDesc& d, int device) {
+static void launch_precompiled_single_rocm_op(const PrecompiledDesc& d, BackendStream stream) {
     for (Var* v : {d.a, d.b, d.c}) if (v) check_backward_storage_read(v);
     RocmPrecompiledCall call{d.kind, d.op_code, d.dtype_id, d.extra,
         d.n, d.width, d.inner, d.a->mem_ptr, d.b ? d.b->mem_ptr : nullptr,
         d.c ? d.c->mem_ptr : nullptr, d.out->mem_ptr};
-    launch_rocm_precompiled(call, backend_stream({BackendId::Rocm, device}, BackendStreamKind::Compute).handle);
+    launch_rocm_precompiled(call, stream.handle);
 }
 #endif
 
@@ -2398,12 +2400,12 @@ bool try_run_single_cuda_op_fast(
             }
             touched_devices |= 1ull << execution_device;
             exe.last_is_cuda = true;
-            record_active_launch(
-                backend_stream({execution_backend, execution_device}, BackendStreamKind::Compute));
+            const auto compute_stream = backend_stream({execution_backend, execution_device}, BackendStreamKind::Compute);
+            record_active_launch(compute_stream);
             if (mode == FastMode::Precompiled) {
 #ifdef IS_ROCM
                 if (execution_backend == BackendId::Rocm)
-                    launch_precompiled_single_rocm_op(precompiled, execution_device);
+                    launch_precompiled_single_rocm_op(precompiled, compute_stream);
 #endif
 #ifdef IS_CUDA
                 if (execution_backend == BackendId::Cuda)

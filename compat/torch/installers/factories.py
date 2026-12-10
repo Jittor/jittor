@@ -15,7 +15,8 @@ _BACKEND_SHAPE = backend_op("shape")
 
 import functools
 import inspect
-from ..context import get_install_context
+from ..context import get_install_context, InstallContext
+from ..tensor_state import _CONTEXT_CACHE
 from ..api_delegates import bind_delegates
 
 import jittor as jt
@@ -193,9 +194,84 @@ _EMPTY_FAST_TARGET = None
 _EMPTY_DTYPE_CACHE = {}
 _ROCM_FACTORY_FILLS = {"empty": -1, "empty_like": -1, "zeros": 0, "zeros_like": 0, "ones_like": 1}
 _ROCM_FACTORY = None
+_ROCM_FACTORY_TARGETS = {}
+_CONTEXT_ATTR = InstallContext.CONTEXT_ATTR
 
 
-def _try_rocm_factory(namespace, name, implementation, args, kwargs):
+def _cache_rocm_factory(root, context, name, implementation):
+    # Cache only the stock delegate identity. Overrides and installation
+    # rollback can replace the live immutable delegate table independently.
+    _ROCM_FACTORY_TARGETS.pop(name, None)
+    if not jt.compiler.has_rocm or name not in _ROCM_FACTORY_FILLS:
+        return
+    tensor_type = getattr(root, "Var", None)
+    if getattr(tensor_type, "_frontend_backend", None) is not jt:
+        return
+    if name == "empty_like":
+        stock = implementation is _empty_like_implementation
+    elif name.endswith("_like"):
+        stock = (type(implementation) is functools.partial
+                 and implementation.func is _constructor_adapter
+                 and implementation.args[:2] == (name, _FRESH_CONSTANT_LIKE[name])
+                 and not implementation.keywords)
+    else:
+        native = _native_creation.empty if name == "empty" else _native_creation.zeros
+        stock = (type(implementation) is functools.partial
+                 and implementation.func is _constructor_adapter
+                 and implementation.args == (name, native, True)
+                 and not implementation.keywords)
+    if stock:
+        from .tensor.autograd_api import requires_grad_
+        _ROCM_FACTORY_TARGETS[name] = ((root, context), root.__dict__, context.state,
+                                       tensor_type, implementation, requires_grad_)
+
+
+def _rocm_factory_target(name):
+    target = _ROCM_FACTORY_TARGETS.get(name)
+    if target is None:
+        return None
+    entry, root_dict, state, tensor_type, implementation, grad_method = target
+    # The owner cache is invalidated by the installation ledger. Also check
+    # the live context and delegate so this shortcut cannot outlive a rebind.
+    if (_CONTEXT_CACHE.get(jt) != entry
+            or root_dict.get(_CONTEXT_ATTR) is not entry[1]
+            or root_dict.get("Var") is not tensor_type
+            or getattr(tensor_type, "_frontend_backend", None) is not jt
+            or entry[1].state is not state
+            or state.get("factory_implementations", {}).get(name) is not implementation
+            or (type(implementation) is functools.partial
+                and (implementation.func is not _constructor_adapter or implementation.keywords))):
+        return None
+    if name in ("empty", "empty_like") and (
+            _fresh_cuda_empty is not _ORIG_FRESH_CUDA_EMPTY
+            or tensor_type.requires_grad_ is not grad_method):
+        return None
+    return target
+
+
+def _fast_rocm_like(name, x, fill):
+    target = _rocm_factory_target(name)
+    if target is not None:
+        tensor_type = target[3]
+        if (type(x) is tensor_type and not getattr(x, "_jittor_torch_meta", False)
+                and not getattr(x, "_jittor_torch_meta_data", False)):
+            # C++ checks the runtime backend, placement, capture, grad,
+            # storage layout and ownership before constructing a leaf.
+            return _ROCM_FACTORY(x, tensor_type, "", -2, fill)
+    return None
+
+
+def _fast_rocm_size(name, args, kwargs):
+    target = _rocm_factory_target(name)
+    if target is not None:
+        implementation = target[4]
+        native = _native_creation.empty if name == "empty" else _native_creation.zeros
+        if implementation.args[1] is native:
+            return _try_rocm_factory(target[0][0], name, implementation, args, kwargs, stock=True)
+    return None
+
+
+def _try_rocm_factory(namespace, name, implementation, args, kwargs, *, stock=False):
     # Keep uncommon options, overrides, subclass dispatch and autograd leaf
     # registration in the ordinary owner. No input values are read here.
     if (not args or kwargs.keys() - _EMPTY_FAST_KWARGS
@@ -206,7 +282,7 @@ def _try_rocm_factory(namespace, name, implementation, args, kwargs):
         return None
     dev = kwargs.get("device")
     dtype = kwargs.get("dtype")
-    if name in ("empty", "empty_like"):
+    if not stock and name in ("empty", "empty_like"):
         from .tensor.autograd_api import requires_grad_
         if tensor_type.requires_grad_ is not requires_grad_:
             return None
@@ -226,10 +302,10 @@ def _try_rocm_factory(namespace, name, implementation, args, kwargs):
         shape = x
     else:
         native = _native_creation.empty if name == "empty" else _native_creation.zeros
-        if (dev is None or type(implementation) is not functools.partial
+        if dev is None or (not stock and (type(implementation) is not functools.partial
                 or implementation.func is not _constructor_adapter
                 or implementation.args != (name, native, True) or implementation.keywords
-                or (name == "empty" and _fresh_cuda_empty is not _ORIG_FRESH_CUDA_EMPTY)):
+                or (name == "empty" and _fresh_cuda_empty is not _ORIG_FRESH_CUDA_EMPTY))):
             return None
         shape = args[0] if len(args) == 1 and type(args[0]) in (tuple, list) else args
         if len(args) == 1 and type(args[0]) is _TorchSize:
@@ -335,6 +411,10 @@ def bernoulli(*args, **kwargs):
 
 
 def empty(*args, **kwargs):
+    if _ROCM_FACTORY is not None and args and kwargs:
+        result = _fast_rocm_size("empty", args, kwargs)
+        if result is not None:
+            return result
     if (_CUDA_FAST_EMPTY is not None and _fresh_cuda_empty is _ORIG_FRESH_CUDA_EMPTY
             and args and kwargs):
         dev = kwargs.get("device")
@@ -368,6 +448,10 @@ _PY_EMPTY = empty
 
 
 def empty_like(*args, **kwargs):
+    if _ROCM_FACTORY is not None and not kwargs and len(args) == 1:
+        result = _fast_rocm_like("empty_like", args[0], -1)
+        if result is not None:
+            return result
     return _invoke_factory("empty_like", args, kwargs)
 
 
@@ -399,6 +483,10 @@ def ones(*args, **kwargs):
 
 
 def ones_like(*args, **kwargs):
+    if _ROCM_FACTORY is not None and not kwargs and len(args) == 1:
+        result = _fast_rocm_like("ones_like", args[0], 1)
+        if result is not None:
+            return result
     return _invoke_factory("ones_like", args, kwargs)
 
 
@@ -451,6 +539,10 @@ def triu(*args, **kwargs):
 
 
 def zeros(*args, **kwargs):
+    if _ROCM_FACTORY is not None and args and kwargs:
+        result = _fast_rocm_size("zeros", args, kwargs)
+        if result is not None:
+            return result
     return _invoke_factory("zeros", args, kwargs)
 
 
@@ -458,6 +550,10 @@ _PY_ZEROS = zeros
 
 
 def zeros_like(*args, **kwargs):
+    if _ROCM_FACTORY is not None and not kwargs and len(args) == 1:
+        result = _fast_rocm_like("zeros_like", args[0], 0)
+        if result is not None:
+            return result
     if (not kwargs and len(args) == 1 and _CUDA_FAST_ZEROS is not None
             and _EMPTY_FAST_TARGET is not None):
         x = args[0]
@@ -493,6 +589,9 @@ def _publish_factory(root, name, implementation):
     delegates = dict(context.state.get("factory_implementations", {}))
     delegates[name] = implementation
     bind_delegates(context, "factory_implementations", delegates)
+    cache_rocm = globals().get("_cache_rocm_factory")
+    if cache_rocm is not None:
+        cache_rocm(root, context, name, implementation)
     published = FACTORY_APIS.get(name, implementation)
     if name == "empty":
         if (type(implementation) is functools.partial

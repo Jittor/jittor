@@ -199,6 +199,46 @@ def test_rocm_factory_fallback_options():
     assert x.grad is None
 
 
+@pytest.mark.parametrize('name,fill', [('zeros_like', 0), ('ones_like', 1), ('empty_like', -1)])
+def test_rocm_like_factory_shortcut_and_delegate_replacement(name, fill, monkeypatch):
+    from jittor.compat.torch.installers import factories as f
+
+    with torch.no_grad(), forbid_backend_fallbacks():
+        x = _ready(np.ones((3, 7)), torch.float32)
+        public = getattr(torch, name)
+        public(x)  # warm the launcher and installation context cache
+        context = f.get_install_context(jt)
+        delegates = context.state['factory_implementations']
+        original = delegates[name]
+        result = _ready(np.full((3, 7), 3), torch.float32)
+        with monkeypatch.context() as m:
+            # Exercise the public shortcut, not the fallback inside
+            # _invoke_factory (which also admits the C++ factory).
+            m.setattr(f, '_invoke_factory', lambda *a: pytest.fail('missed factory shortcut'))
+            actual = public(x)
+            assert not actual.is_finished and actual.device == x.device
+            if fill >= 0:
+                np.testing.assert_array_equal(_numpy(actual), np.full((3, 7), fill))
+        try:
+            f._publish_factory(torch, name, lambda *args, **kwargs: result)
+            assert public(x) is result
+            f._publish_factory(torch, name, original)
+            # Delegate tables may also be replaced without publishing a new
+            # public callable (including on installation rollback).
+            f.bind_delegates(context, 'factory_implementations',
+                             dict(delegates, **{name: lambda *args, **kwargs: result}))
+            assert public(x) is result
+        finally:
+            f._publish_factory(torch, name, original)
+            f.bind_delegates(context, 'factory_implementations', delegates)
+        # Explicit meta marks must win over even a real ROCm placement.
+        x._jittor_torch_meta = True
+        assert public(x).is_meta
+        del x._jittor_torch_meta
+        with jt.flag_scope(keep_graph=1):
+            assert f._fast_rocm_like(name, x, fill) is None
+
+
 def test_pending_zero_and_alias_barriers():
     with torch.no_grad(), forbid_backend_fallbacks():
         x = _ready([[4, 3, 2], [7, 1, 8]], torch.float32)
