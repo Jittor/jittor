@@ -8,7 +8,7 @@ struct IndexFault;
 namespace rocm_eager {
 
 enum class Dtype { Float, Half, BFloat, Int, Long };
-enum class IndexOp { Gather, Scatter, Add };
+enum class IndexOp { Gather, Scatter, Add, ZeroAdd };
 
 struct Launchers {
     void (*gelu)(void* stream, Dtype dtype, const void* x, void* y, uint32_t n, bool tanh);
@@ -22,7 +22,7 @@ struct Launchers {
                   uint32_t index_extent, uint32_t inner, int dim, IndexOp op, IndexFault* fault);
 };
 
-constexpr char capsule_name[] = "jittor.rocm.eager_launchers.v1";
+constexpr char capsule_name[] = "jittor.rocm.eager_launchers.v2";
 const Launchers& launchers();
 
 } // namespace rocm_eager

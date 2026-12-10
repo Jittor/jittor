@@ -114,6 +114,30 @@ def test_ready_indexing(dtype, axis):
         np.testing.assert_array_equal(_numpy(new), overwrite)
 
 
+@pytest.mark.parametrize('rows,width,index_width,index_dtype', [
+    (37, 1031, 256, torch.int64),
+    (271, 515, 271, torch.int32),
+])
+def test_wide_gather_and_pending_zero_scatter(rows, width, index_width, index_dtype):
+    rng = np.random.default_rng(727)
+    data = rng.normal(size=(rows, width)).astype('float32')
+    ids = rng.integers(-width, width, (rows, index_width))
+    source = np.take_along_axis(data, ids, axis=-1)
+    expected = np.zeros_like(data)
+    np.add.at(expected, (np.arange(rows)[:, None], ids), source)
+    with torch.no_grad(), forbid_backend_fallbacks():
+        x, index = _ready(data, torch.float32), _ready(ids, index_dtype)
+        gathered = jt.core._rocm_eager_gather(x, -1, index)
+        assert gathered is not None and gathered.is_finished and gathered.location() == 'device'
+        out = torch.zeros_like(x)
+        assert not out.is_finished
+        version = out._version
+        assert out.scatter_add_(-1, index, gathered) is out
+        assert out.is_finished and out.location() == 'device' and out._version == version + 1
+        np.testing.assert_array_equal(_numpy(gathered), source)
+        np.testing.assert_allclose(_numpy(out), expected, rtol=1e-6, atol=1e-6)
+
+
 def test_pending_zero_and_alias_barriers():
     with torch.no_grad(), forbid_backend_fallbacks():
         x = _ready([[4, 3, 2], [7, 1, 8]], torch.float32)

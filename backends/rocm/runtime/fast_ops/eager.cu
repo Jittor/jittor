@@ -216,6 +216,45 @@ template<class T> __device__ __forceinline__ void scatter_add(T* dst, T value) {
     return;
 }
 
+template<class I, int Tiles>
+__global__ __launch_bounds__(threads) void zero_row_scatter_add(const float* src, const I* ids,
+        float* dst, unsigned width, unsigned index_width, int dim, IndexFault* fault) {
+    extern __shared__ float tile[];
+    const unsigned row = blockIdx.x / Tiles;
+    const unsigned size = (width + Tiles - 1) / Tiles;
+    const unsigned begin = (blockIdx.x % Tiles) * size;
+    const unsigned end = min(begin + size, width);
+    for (unsigned j = threadIdx.x; j < end - begin; j += threads) tile[j] = 0.f;
+    __syncthreads();
+    const unsigned input = row * index_width;
+    for (unsigned j = threadIdx.x; j < index_width; j += threads) {
+        const unsigned target = bounded_index(ids[input + j], width, dim, fault);
+        if (target >= begin && target < end) atomicAdd(tile + (target - begin), src[input + j]);
+    }
+    __syncthreads();
+    const unsigned output = row * width + begin;
+    for (unsigned j = threadIdx.x; j < end - begin; j += threads) dst[output + j] = tile[j];
+    return;
+}
+
+template<class T, class I, int N>
+__global__ __launch_bounds__(threads) void packed_last_gather(const T* x, const I* ids, T* y,
+        unsigned n, unsigned width, unsigned shift, int dim, IndexFault* fault) {
+    const unsigned work = blockIdx.x * blockDim.x + threadIdx.x;
+    if (work >= n / N) return;
+    const unsigned first = work * N;
+    const T* row = x + (first >> shift) * width;
+    const auto idx = reinterpret_cast<const Pack<I, N>*>(ids)[work];
+    Pack<T, N> result;
+    #pragma unroll
+    for (int j = 0; j < N; ++j) {
+        const unsigned normalized = bounded_index(idx.value[j], width, dim, fault);
+        result.value[j] = row[normalized];
+    }
+    reinterpret_cast<Pack<T, N>*>(y)[work] = result;
+    return;
+}
+
 template<class T, class I, IndexOp Op, bool LastAxis>
 __global__ __launch_bounds__(threads) void direct_index(const T* x, const I* indices, T* y,
         unsigned n, unsigned base_extent, unsigned index_extent, unsigned inner,
@@ -331,12 +370,44 @@ void layer_norm(void* stream, Dtype dtype, const void* x, void* y,
 void index(void* stream, Dtype dtype, bool index64, const void* x, const void* indices,
            void* y, unsigned n, unsigned base_extent, unsigned index_extent, unsigned inner,
            int dim, IndexOp op, IndexFault* fault) {
+    if (op == IndexOp::ZeroAdd) {
+        const auto* src = static_cast<const float*>(x);
+        auto* dst = static_cast<float*>(y);
+        const unsigned rows = n / index_extent;
+        auto s = static_cast<hipStream_t>(stream);
+        auto zero = [&](auto type) {
+            using I = typename decltype(type)::type;
+            const auto* ids = static_cast<const I*>(indices);
+            // Small grids split wide rows across blocks at the cost of
+            // rereading the indices; each block owns disjoint output cells.
+            if (rows < 256 && base_extent > 512)
+                zero_row_scatter_add<I, 4><<<rows * 4, threads, (base_extent + 3) / 4 * sizeof(float), s>>>(
+                    src, ids, dst, base_extent, index_extent, dim, fault);
+            else
+                zero_row_scatter_add<I, 1><<<rows, threads, base_extent * sizeof(float), s>>>(
+                    src, ids, dst, base_extent, index_extent, dim, fault);
+        };
+        if (index64) zero(Type<int64_t>{});
+        else zero(Type<int32_t>{});
+        check_launch();
+        return;
+    }
     auto run = [&](auto type) {
         using T = typename decltype(type)::type;
         auto select = [&](auto index_type, auto mode) {
             using I = typename decltype(index_type)::type;
             const auto blocks = (n + threads - 1) / threads;
             auto s = static_cast<hipStream_t>(stream);
+            if constexpr (mode == IndexOp::Gather && sizeof(T) <= 4) {
+                constexpr unsigned pack = 16 / sizeof(I);
+                if (inner == 1 && index_extent >= pack && (index_extent & (index_extent - 1)) == 0
+                        && n >= threads * pack && ((uintptr_t(indices) | uintptr_t(y)) & 15) == 0) {
+                    packed_last_gather<T, I, pack><<<(n / pack + threads - 1) / threads, threads, 0, s>>>(
+                        static_cast<const T*>(x), static_cast<const I*>(indices), static_cast<T*>(y),
+                        n, base_extent, __builtin_ctz(index_extent), dim, fault);
+                    return;
+                }
+            }
             if (inner == 1)
                 direct_index<T, I, mode, true><<<blocks, threads, 0, s>>>(static_cast<const T*>(x),
                     static_cast<const I*>(indices), static_cast<T*>(y), n, base_extent, index_extent, inner, dim, fault);
@@ -349,6 +420,7 @@ void index(void* stream, Dtype dtype, bool index64, const void* x, const void* i
                 case IndexOp::Gather: return select(ids, std::integral_constant<IndexOp, IndexOp::Gather>{});
                 case IndexOp::Scatter: return select(ids, std::integral_constant<IndexOp, IndexOp::Scatter>{});
                 case IndexOp::Add: return select(ids, std::integral_constant<IndexOp, IndexOp::Add>{});
+                case IndexOp::ZeroAdd: return;
             }
         };
         if (index64) dispatch(Type<int64_t>{});

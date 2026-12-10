@@ -158,7 +158,7 @@ bool affine(PyObject* value, Var* x, const NanoVector& shape, Var*& tensor, floa
 }
 
 PyObject* run_index(PyObject* x_obj, int64 dim, PyObject* idx_obj, PyObject* src_obj, IndexOp op) {
-    if (!active() || (op == IndexOp::Add && backend_deterministic_algorithms_enabled()))
+    if (op == IndexOp::Add && backend_deterministic_algorithms_enabled())
         Py_RETURN_NONE;
     if (!(src_obj ? can_launch({idx_obj, src_obj}) : can_launch({x_obj, idx_obj}))) {
         if (PyErr_Occurred()) return nullptr;
@@ -219,14 +219,21 @@ PyObject* run_index(PyObject* x_obj, int64 dim, PyObject* idx_obj, PyObject* src
     if (src) check_backward_storage_read(src);
     auto* fault = device_index_fault();
     void* dst = out ? out->mem_ptr : x->mem_ptr;
+    // A fresh zero destination has no old data to load. A last-axis FP32
+    // row that fits in LDS can be accumulated and initialized in one launch.
+    const auto width = x->shape[dim];
+    const auto index_width = ids->shape[dim];
+    const bool zero_row = zero && op == IndexOp::Add && dtype == Dtype::Float
+        && inner == 1 && width >= 256 && width <= 4096 && index_width <= width
+        && index_width >= 256 && ids->num / index_width >= 32;
     scope.begin();
-    if (zero) {
+    if (zero && !zero_row) {
         const auto status = hipMemsetAsync(dst, 0, x->size, static_cast<hipStream_t>(scope.stream.handle));
         CHECK(status == hipSuccess) << hipGetErrorString(status);
     }
     launches->index(scope.stream.handle, dtype, ids->dtype() == ns_int64,
         src ? src->mem_ptr : x->mem_ptr, ids->mem_ptr, dst, ids->num,
-        x->shape[dim], ids->shape[dim], inner, dim, op, fault);
+        width, index_width, inner, dim, zero_row ? IndexOp::ZeroAdd : op, fault);
     if (!src) return finish(x_obj, std::move(out));
     if (zero) {
         out->finish_pending_liveness();
