@@ -44,6 +44,63 @@ def test_rocm_gelu_narrow_public_values(dtype):
         np.testing.assert_allclose(y.float().cpu().numpy(),ref,rtol=.005 if dtype==torch.bfloat16 else .001,atol=2e-6,equal_nan=True)
 
 
+@pytest.mark.parametrize('name,op,dtype', [
+    ('gelu', 'nn.gelu.inference', torch.bfloat16),
+    ('layer_norm', 'nn.layer_norm.inference', torch.float32),
+    ('softmax', 'nn.softmax', torch.bfloat16),
+])
+def test_rocm_functional_eager_registry_and_code_guards(name, op, dtype, monkeypatch):
+    import sys
+    from jittor.backends.rocm.kernels import gelu, normalization, fused_softmax_rocm
+
+    f = getattr(torch.nn.functional, name)
+    provider = {'gelu': gelu.gelu, 'layer_norm': normalization.layer_norm,
+                'softmax': fused_softmax_rocm.softmax}[name]
+    with torch.no_grad(), jt.flag_scope(auto_graph_replay=0, backend_fallback='error'):
+        x = torch.randn(8, 128, device='cuda', dtype=dtype).sync(True)
+        w = torch.ones(128, device='cuda', dtype=dtype).sync(True)
+        b = torch.zeros(128, device='cuda', dtype=dtype).sync(True)
+        kwargs = {'gelu': {'approximate': 'tanh'},
+                  'layer_norm': {'normalized_shape': (128,), 'weight': w, 'bias': b},
+                  'softmax': {'dim': -1}}[name]
+        # Detect the provider hop without replacing it (which itself must
+        # disable the shortcut). Warm the native launcher before profiling.
+        f(x, **kwargs).sync()
+        calls = []
+        def profile(frame, event, arg):
+            if event == 'call' and frame.f_code is provider.__code__:
+                calls.append(True)
+        previous = sys.getprofile()
+        try:
+            sys.setprofile(profile)
+            actual = f(x, **kwargs)
+            assert actual.is_finished
+            assert not calls
+            sentinel = torch.zeros_like(x)
+            with override_kernel(op, 'rocm', lambda *a, **kw: sentinel):
+                assert f(x, **kwargs) is sentinel
+            with override_kernel(op, '*', lambda *a, **kw: sentinel, priority=1000):
+                assert f(x, **kwargs) is sentinel
+            if name == 'gelu':
+                with override_kernel('nn.gelu.training', 'rocm', lambda *a, **kw: sentinel):
+                    assert f(x, **kwargs) is sentinel
+            restored = f(x, **kwargs)
+            assert restored.is_finished and not calls
+            with monkeypatch.context() as patch:
+                patch.setattr(jt, 'code', lambda *a, **kw: jt._native_code(*a, **kw))
+                fallback = f(x, **kwargs)
+                assert calls == [True]
+            with jt.flag_scope(keep_graph=1):
+                f(x, **kwargs).sync()
+                assert calls == [True, True]
+        finally:
+            sys.setprofile(previous)
+        for result in (restored, fallback):
+            assert result.sync().location() == 'device' and result.dtype == dtype
+            np.testing.assert_allclose(result.float().cpu().numpy(),
+                                       actual.float().cpu().numpy(), rtol=.01, atol=.002)
+
+
 def test_rocm_gelu_cached_source_hooks_and_replay():
     raw = np.linspace(-2, 2, 35, dtype=np.float32).reshape(5, 7)
     module = torch.nn.GELU(approximate='tanh').cuda()
