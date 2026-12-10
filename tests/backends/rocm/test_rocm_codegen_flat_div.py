@@ -149,6 +149,32 @@ def test_scalar_flat_loop_lowers_live_divisor():
         assert not re.search(r'_jt_flat_n\d+\s*=\s*[^;]*?/', source)
 
 
+@pytest.mark.parametrize('block', [32, 256])
+def test_fused_suffix_sum_wave_direct_shape_reuse(block):
+    # Force the generated reduction rather than the standalone row provider.
+    # Odd rows exercise the partial final grid iteration; widths on both
+    # sides of the direct-wave guards must work with the same JIT source.
+    rng = np.random.default_rng(135)
+    sources = set()
+    for rows, width in [(257, 63), (257, 64), (513, 129), (255, 257),
+                        (1025, 1024), (257, 4097), (257, 17), (257, 64)]:
+        a = rng.integers(-4, 5, (rows, width)).astype(np.float32) / 8
+        b = rng.integers(-4, 5, (rows, width)).astype(np.float32) / 8
+        x, y = jt.array(a).sync(), jt.array(b).sync()
+        with jt.no_grad(), jt.profile_scope(enable_tuner=0, use_nvrtc=0,
+                compile_options={'cuda_thread_num': block, 'use_shared_reduce': 0}) as report:
+            out = (x * y + x).sum(-1)
+            check(out, (a * b + a).sum(-1))
+        sources.update(p for p in generated_source_paths(report)
+                       if '_wr_s = 64' in p.read_text(encoding='utf-8'))
+    assert len(sources) == 1, 'expected shape-polymorphic fused reduction'
+    source = sources.pop().read_text(encoding='utf-8')
+    assert ('else if (tnum1==64)' in source) == (block >= 64)
+    if block >= 64:
+        assert '(_wr_tid & 63) == 0' in source
+        assert ' ? 6 : 5)' in source
+
+
 def test_column_backward_and_codegen():
     rng = np.random.default_rng(23)
     a = rng.normal(size=(257, 67)).astype(np.float32) * 0.1

@@ -19,6 +19,7 @@
 #include "codegen/opt/pass_manager.h"
 #include "codegen/opt/pass/atomic_tuner_pass.h"
 #include "codegen/opt/pass/loop_var_analyze_pass.h"
+#include "codegen/opt/pass/parallel_pass.h"
 #include "runtime/backend.h"
 #include "utils/str_utils.h"
 
@@ -916,6 +917,15 @@ void AtomicTunerPass::run() {
                                     break;
                                 }
                             }
+                            // The wave64 direct store requires an unsplit suffix
+                            // reduction with exactly one output axis in the loop
+                            // nest. In that geometry an entire wave executes the
+                            // same outer iteration, even for odd row counts and
+                            // reduction tails. Do not apply this to column sums.
+                            const bool wave64_direct = dinfo.rocm_wide_mean
+                                && policy.warp_shuffle_width == 64
+                                && cuda_block_width(op) >= 64
+                                && !op->loop_options->count("cuda_block_num");
                             bool can_warp_direct = can_direct
                                 && all_warp_shuffle_add
                                 && target_tn == (int)loop_orders[fi].size() - 1
@@ -923,7 +933,7 @@ void AtomicTunerPass::run() {
                                 && !op->get_loop_option("no_warp_reduce")
                                 && !op->get_loop_option("fix_thread_num", 0)
                                 && policy.supports_generated_device_kernels
-                                && policy.warp_shuffle_width == 32;
+                                && (policy.warp_shuffle_width == 32 || wave64_direct);
                             string small_cond;
                             string warp_direct_cond;
                             if (can_direct) {
@@ -963,13 +973,13 @@ void AtomicTunerPass::run() {
                                 }
                                 if (can_warp_direct) {
                                     // For medium last-axis additive reductions with ample
-                                    // outer parallelism, pin tnum_inner = 32 (1 warp per
-                                    // output row): reduce via 5 warp shuffles and write
-                                    // directly from lane 0, skipping both atomics and the
-                                    // separate zero-init kernel.
-                                    warp_direct_cond = "((" + range + ")>=32 && (" + range + ")<=4096 && (" + range_product + ")>=256)";
+                                    // outer parallelism, give each output one complete
+                                    // warp/wave. The last lane group stores directly,
+                                    // skipping both atomics and the zero-init kernel.
+                                    const string width = S(policy.warp_shuffle_width);
+                                    warp_direct_cond = "((" + range + ")>=" + width + " && (" + range + ")<=4096 && (" + range_product + ")>=256)";
                                     rvalue = small_cond + " ? 0 : (" + warp_direct_cond
-                                        + " ? get_thread_range_log(thread_num_left, 32)"
+                                        + " ? get_thread_range_log(thread_num_left, " + width + ")"
                                         + " : get_thread_range_log(thread_num_left, std::min<int64>(" + range +
                                         ", std::max<int64>(" + range + "/4,32))))";
                                 } else {
@@ -1045,8 +1055,13 @@ void AtomicTunerPass::run() {
                                 // atomic dimension when its range can fill a
                                 // warp and direct-store was not selected.
                                 string direct_guard = can_direct ? ("!(" + small_cond + ") && ") : "";
+                                // The outer axis may consume the thread budget before
+                                // the inner axis is allocated. Borrow the missing bits
+                                // to guarantee a full wave whenever we skip init.
+                                const string min_bits = can_warp_direct && wave64_direct
+                                    ? "(" + warp_direct_cond + " ? 6 : 5)" : "5";
                                 for (auto& prev : prev_tns) {
-                                    call->insert(ci + 1, "if (" + direct_guard + "(" + range + ")>=32 && " + target_tn_name + "<5) {int _ = std::min(5-" +
+                                    call->insert(ci + 1, "if (" + direct_guard + "(" + range + ")>=32 && " + target_tn_name + "<" + min_bits + ") {int _ = std::min(" + min_bits + "-" +
                                                  target_tn_name + "," + prev + "); " + target_tn_name + "+=_; " + prev + "-=_;}");
                                 }
                             }

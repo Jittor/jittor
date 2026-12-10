@@ -125,6 +125,16 @@ void WarpReducePass::run() {
                 ? " { _wr_value.real += __shfl_down(_wr_value.real, _wr_off, 64);"
                   " _wr_value.imag += __shfl_down(_wr_value.imag, _wr_off, 64); }"
                 : " _wr_value += __shfl_down(_wr_value, _wr_off, 64);";
+            if (has_warp_direct) {
+                warp_direct_body =
+                    "{ unsigned _wr_tid = threadIdx.x + blockDim.x *"
+                    " (threadIdx.y + blockDim.y * threadIdx.z);"
+                    " " + init_wr +
+                    " for (int _wr_off = 32; _wr_off > 0; _wr_off >>= 1)"
+                    + shuffle +
+                    " if ((_wr_tid & 63) == 0)"
+                    " " + pointer + "[" + index + "] = " + cast_wr + "; }";
+            }
             body = "{ unsigned _wr_lane = (threadIdx.x + blockDim.x *"
                 " (threadIdx.y + blockDim.y * threadIdx.z)) & 63u;"
                 " if (__ballot(1) == 0xffffffffffffffffULL) {"
@@ -209,7 +219,7 @@ void WarpReducePass::run() {
             string tnum_var = i->attrs[kir::direct_store_tnum];
             string wtnum_var = i->attrs[kir::warp_direct_tnum];
             code = "if (" + tnum_var + "==1) { " + pointer + "[" + index + "]=" + value
-                + "; } else if (" + wtnum_var + "==32) " + warp_direct_body + " else " + body;
+                + "; } else if (" + wtnum_var + "==" + S(policy.warp_shuffle_width) + ") " + warp_direct_body + " else " + body;
         } else if (has_direct) {
             string tnum_var = i->attrs[kir::direct_store_tnum];
             code = "if (" + tnum_var + "==1) { " + pointer + "[" + index + "]=" + value + "; } else " + body;
