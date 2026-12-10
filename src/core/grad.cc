@@ -494,8 +494,7 @@ bool any_active_grad_target(const vector<VarHolder*>& vars) {
         if (!vh || !vh->var) continue;
         Var* v = vh->var;
         if (v->grad_hook) return true;
-        if (active_grad_gvar_index && active_grad_is_target
-                && active_grad_gvar_index->has(v)) {
+        if (active_grad_gvar_index && active_grad_is_target) {
             int idx = active_grad_gvar_index->get(v);
             if (idx >= 0 && idx < (int)active_grad_is_target->size()
                     && (*active_grad_is_target)[idx])
@@ -595,9 +594,6 @@ vector<VarPtr> grad(
     
     vector<Node*> sorted;
     toplogical_sort_backward(gnodes, sorted, [](Node*){});
-    NodeIndex grad_nodes;
-    grad_nodes.reset(sorted.size());
-    for (Node* node : sorted) grad_nodes[node] = 1;
     vector<Var*> gvars;
     gvars.reserve(sorted.size());
     // Position of each gradient var in `gvars`. This used to be written into
@@ -605,13 +601,20 @@ vector<VarPtr> grad(
     // indices in -- and building the backward ops below re-enters run_sync
     // (Op::init does, for a vary-shape op), so the two numberings were live at
     // the same time on the same nodes.
-    NodeIndex gvar_index;
+    // One traversal index suffices for both membership and Var numbering.
+    // Ops have no gradient slot; negative sentinels distinguish member
+    // Ops from absent nodes, including ones whose grouped gradient was
+    // already built. The disjoint node kinds keep Var lookups unchanged.
+    constexpr int grad_op = -2, consumed_grad_op = -3;
+    NodeIndex gvar_index = move(successors);
     gvar_index.reset(sorted.size());
     for (Node* node : sorted)
         if (node->is_var()) {
             Var* v = node->var();
             gvar_index[v] = gvars.size();
             gvars.push_back(v);
+        } else {
+            gvar_index[node] = grad_op;
         }
     LOGvv << "Size of grad vars:" << gvars.size();
     
@@ -627,8 +630,7 @@ vector<VarPtr> grad(
         // recorded must not erase that consumer's existing edge. A direct
         // unrecorded backward root still has no accumulator to seed.
         target_id[i] = (var != loss || !var->flag(VarFlags::_unrecorded_view))
-            && gvar_index.has(var) ?
-            gvar_index.get(var) : -1;
+            ? gvar_index.get(var) : -1;
         if (target_id[i] >= 0) is_target[target_id[i]] = true;
     }
 
@@ -638,20 +640,17 @@ vector<VarPtr> grad(
         grads[0] = make_number(1.f, loss);
         assign_attrs(grads[0].ptr, loss);
         auto producer = backward_grad_fn(loss);
-        if (loss->grad_hook && is_target[0] && producer && grad_nodes.has(producer))
+        if (loss->grad_hook && is_target[0] && producer && gvar_index.has(producer))
             observed_target_grads[loss] = grads[0].ptr;
         if (!loss->flag(VarFlags::_unrecorded_view))
             apply_tensor_hook(loss, grads[0]);
     }
 
-    NodeIndex consumed_grouped_ops;
-    consumed_grouped_ops.reset(sorted.size());
-
     struct GradOpSnapshot {
         Op* op;
         int input_index;
-        vector<pair<Var*, int>> outputs;
-        vector<int> input_grad_ids;
+        SmallVector<pair<Var*, int>, 1> outputs;
+        SmallVector<int, 3> input_grad_ids;
     };
 
     struct SingleSliceGradInfo {
@@ -667,28 +666,28 @@ vector<VarPtr> grad(
     // outputs to an upstream op that has not been visited yet.
     for (int i=1; i<gvars.size(); i++) {
         Var* var = gvars[i];
-        vector<GradOpSnapshot> outgoing;
+        // Most Vars have only a few consumers. Keep the per-Var edge
+        // snapshot inline; high fan-out and multi-output Ops still spill.
+        SmallVector<GradOpSnapshot, 2> outgoing;
         outgoing.reserve(var->outputs().size());
         for (auto it : var->outputs_with_index()) {
             Op* op = it.op;
-            if (!grad_nodes.has(op)) continue;
+            if (gvar_index.get(op) != grad_op) continue;
             if (is_requires_grad_disabled_edge(var, op)) continue;
-            if (op->flag(OpFlags::_grads) && consumed_grouped_ops.has(op))
-                continue;
 
             GradOpSnapshot snapshot{op, it.index, {}, {}};
             snapshot.outputs.reserve(op->outputs().size());
             for (Var* out : op->outputs())
                 snapshot.outputs.emplace_back(
-                    out, gvar_index.has(out) ? gvar_index.get(out) : -1);
+                    out, gvar_index.get(out));
 
             if (op->flag(OpFlags::_grads)) {
-                consumed_grouped_ops[op] = 1;
+                gvar_index[op] = consumed_grad_op;
                 snapshot.input_grad_ids.reserve(op->inputs().size());
                 for (Var* in : op->inputs())
                     snapshot.input_grad_ids.push_back(
                         !is_requires_grad_disabled_edge(in, op)
-                            && gvar_index.has(in) ? gvar_index.get(in) : -1);
+                            ? gvar_index.get(in) : -1);
             }
             outgoing.push_back(move(snapshot));
         }
@@ -700,7 +699,8 @@ vector<VarPtr> grad(
         // Many one-element slices of one var (a circuit reading its parameters
         // one gate at a time): their gradients are stacked into one vector and
         // added in a single scatter, rather than one setitem each.
-        vector<char> batched(outgoing.size(), 0);
+        SmallVector<char, 8> batched;
+        batched.resize(outgoing.size());
         if (batch_slice_grads > 0 && (int)outgoing.size() >= batch_slice_grads
                 && !var->recorded_gradient_shape
                 && var->dtype() != ns_bool) {
@@ -1157,7 +1157,7 @@ vector<VarPtr> grad(
         // still run, and the returned gradient includes their replacement.
         if (grad && var->grad_hook && is_target[i]) {
             auto producer = backward_grad_fn(var);
-            if (producer && grad_nodes.has(producer))
+            if (producer && gvar_index.has(producer))
                 observed_target_grads[var] = grad.ptr;
         }
         apply_tensor_hook(var, grad);
@@ -1188,7 +1188,7 @@ vector<VarPtr> grad(
     if (!retain_graph && !step_backward_probes.empty()) {
         for (Var* v : gvars) {
             Op* producer = backward_grad_fn(v);
-            if (producer && grad_nodes.has(producer))
+            if (producer && gvar_index.has(producer))
                 completed_backward_vars.push_back(v->id);
         }
     }

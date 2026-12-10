@@ -510,6 +510,31 @@ class TestStepCapture(unittest.TestCase):
         self._replay_matches(step, [jt.array(rs.randn(64, 32).astype("float32"))
                                     for _ in range(5)])
 
+    def test_grouped_backward_with_shared_inputs_replays(self):
+        # Grouped backward visits all input gradients at once. Repeated
+        # edges and a multi-output snapshot must not consume it twice, and
+        # unrelated targets must not acquire a gradient slot.
+        class Pair(jt.Function):
+            def execute(self, a, b):
+                return a + 2 * b, 3 * a - b
+
+            def grad(self, first, second):
+                return first + 3 * second, 2 * first - second
+
+        def step(x):
+            unused = jt.ones_like(x)
+            a, b = Pair.apply(x, x)
+            loss = (a * a + b).sum()
+            return jt.grad(loss, [x, unused])
+
+        runner = jt.capture_step(step, record=False)
+        for i in range(6):
+            data = np.arange(8, dtype=np.float32) + i
+            dx, unused = runner(jt.array(data))
+            np.testing.assert_allclose(dx.numpy(), 18 * data + 2)
+            np.testing.assert_array_equal(unused.numpy(), np.zeros_like(data))
+        self.assertGreater(runner.stats["replayed"], 0)
+
     def test_a_cast_then_scalar_multiply_reads_the_new_input(self):
         # The copies into the captured leaves used to run outside the kept-
         # graph window. The executor then treated them as an ordinary batch
