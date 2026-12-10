@@ -66,10 +66,71 @@ def test_permute_reshape_and_broadcast(vectorize):
             check(z.max(1), ref.max(1))
 
 
-def generated_sources(report):
+def generated_source_paths(report):
     # Profile reports give the source actually executed, including cache hits.
-    return [Path(row[1]).read_text(encoding='utf-8') for row in report[1:]
-            if len(row) > 1 and str(row[1]).endswith('.cc') and Path(row[1]).is_file()]
+    return {Path(row[1]) for row in report[1:]
+            if len(row) > 1 and str(row[1]).endswith('.cc') and Path(row[1]).is_file()}
+
+
+def generated_sources(report):
+    return [p.read_text(encoding='utf-8') for p in generated_source_paths(report)]
+
+
+@pytest.mark.parametrize('nested', [False, True])
+def test_heavy_grid_uses_live_extent_and_divisor(nested):
+    lo, hi = np.iinfo(np.int64).min, np.iinfo(np.int64).max
+    values = np.array([lo, lo + 1, -513, -512, -511, -1, 0, 1, 511, 512, 513, hi],
+                      dtype=np.int64)
+    # Populate the cache from a fallback shape and divisor, then cross the
+    # launch thresholds in both directions without changing the graph.
+    cases = [(4095, 1, 7), (4096, 1, 512), (4353, 1, 1 << 62),
+             (4097, 1, 7), (4096, 1, lo), (4096, 1, 1)]
+    if nested:
+        cases = [(r, 4, d) for r, _, d in cases]
+        cases += [(4097, 8, 512), (4097, 3, 512), (4097, 16, 512)]
+    else:
+        cases += [(1 << 20, 1, 512), ((1 << 20) + 1, 1, 512)]
+
+    sources = set()
+    for rows, cols, divisor in cases:
+        shape = (rows, cols) if nested else (rows,)
+        a = np.resize(values, shape)
+        x = jt.array(a, dtype='int64').sync()
+        with jt.no_grad(), jt.profile_scope(
+                enable_tuner=0, use_nvrtc=0, compile_options={'merge_loop_var': 0}) as report:
+            out = x % jt.array(divisor, dtype='int64')
+            # Independent scalar arguments make this a register-heavy fusion
+            # while leaving the signed dividend intact for the modulo.
+            for i in range(1, 33):
+                out = out + jt.array(i, dtype='int64')
+            out.sync()
+            assert out.location() == 'device'
+            np.testing.assert_array_equal(out.numpy(), a % divisor + sum(range(1, 33)))
+        matches = [p for p in generated_source_paths(report)
+                   if '_floor_mod(int64(' in p.read_text(encoding='utf-8')]
+        assert len(matches) == 1, 'expected one fused int64 modulo kernel'
+        sources.update(matches)
+
+    assert len(sources) == 1, 'expected JIT reuse across all extents and divisors'
+    source = sources.pop().read_text(encoding='utf-8')
+    direct = re.search(r'__global__ void (\w+)_direct\([^\n]*\) \{\n(.*?)\n\}', source, re.S)
+    assert direct, 'expected a direct-launch variant'
+    name, body = direct.groups()
+    assert 'for (' not in body
+    assert '_floor_mod(' not in body
+    assert len(re.findall(r'\breturn\s*;', body)) == 1
+    assert re.search(r'\breturn\s*;\s*$', body)
+    mask = re.search(r'& \(uint64\((\w+_outputv)\) - 1\)', body)
+    assert mask, 'expected unsigned masking of the signed dividend'
+
+    d = mask[1]
+    guard = 'range0 >= 4096 && range0 <= (1 << 20)'
+    if nested:
+        guard += ' && range1 > 0 && range1 <= 8 && !(range1 & (range1 - 1))'
+    guard += f' && {d} > 0 && !(uint64({d}) & (uint64({d}) - 1))'
+    assert f'if ({guard})' in source
+    assert f'{name}_direct<<<jt_blocks,' in source
+    assert f'{name}<<<p1,p2>>>' in source
 
 
 def test_scalar_flat_loop_lowers_live_divisor():

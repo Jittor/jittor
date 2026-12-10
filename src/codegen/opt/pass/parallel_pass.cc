@@ -8,6 +8,7 @@
 #include <functional>
 #include <algorithm>
 #include <cstring>
+#include <set>
 #include <omp.h>
 #include "core/var.h"
 #include "codegen/opt/expr.h"
@@ -879,6 +880,119 @@ int cuda_block_width(FusedOp* op) {
     return round_down_pow2(op->get_loop_option("cuda_thread_num", 256));
 }
 
+#ifdef IS_ROCM
+// Large argument lists keep many uniform values live across a grid-stride
+// back edge on gfx9. For modest grids, launch a register-light version with
+// no back edge. Keep the ordinary scheduler for large or irregular ranges;
+// select using live extents, not the shape that populated the JIT cache.
+static bool rocm_direct_heavy_grid(KernelIR* ir, KernelIR* func, KernelIR* call,
+        FusedOp* op, size_t depth, int block) {
+    if (depth < 1 || depth > 2 || func->inner.size() < 32) return false;
+    for (auto* m : op->ops) {
+        if (!m->is_op(op_ids::array()) && !m->is_op(op_ids::binary())
+                && !m->is_op(op_ids::unary()) && !m->is_op(op_ids::reindex())
+                && !m->is_op(op_ids::broadcast_to()) && !m->is_op(get_op_id("ternary")))
+            return false;
+    }
+    auto* loop = func->children.back().get();
+    vector<string> ranges;
+    for (size_t d = 0; d < depth; ++d) {
+        if (loop->type != KernelIRType::loop || loop->inner.size() != 3
+                || loop->inner[0]->type != KernelIRType::define || loop->has_attr(kir::split_id))
+            return false;
+        auto range = loop->get_attr(kir::rvalue);
+        if (range.empty() || !call->find_define(range)) return false;
+        ranges.push_back(range);
+        if (d + 1 < depth) {
+            if (loop->children.size() != 1) return false;
+            loop = loop->children.front().get();
+        }
+    }
+    for (auto& child : loop->children)
+        if (child->type == KernelIRType::loop) return false;
+    string count = "int64(" + ranges[0] + ")";
+    string guard = ranges[0] + " >= 4096 && " + ranges[0] + " <= (1 << 20)";
+    if (depth == 2) {
+        const string& cols = ranges[1];
+        guard += " && " + cols + " > 0 && " + cols + " <= 8 && !(" + cols + " & (" + cols + " - 1))";
+        count += " * " + cols;
+    }
+    auto* launch = call->children.back().get();
+    auto code = launch->get_attr(kir::code);
+    const string name = func->get_attr(kir::lvalue);
+    const string launch_prefix = name + "<<<p1,p2>>>";
+    if (!startswith(code, launch_prefix)) return false;
+    // The branch avoids duplicating unrelated wide elementwise kernels, for
+    // which the vector scheduler is often faster. Use it for checked index
+    // gathers and integer remainders with host-visible scalar divisors.
+    auto direct = func->clone();
+    bool has_gather = false;
+    bool has_mask = false;
+    std::set<string> divisors;
+    direct->dfs([&](unique_ptr<KernelIR>& stmt) {
+        const auto& rv = stmt->get_attr(kir::rvalue);
+        if (rv.find("jittor::bounded_index(") != string::npos) has_gather = true;
+        if (!startswith(rv, "jittor::_floor_mod(int64(")) return;
+        auto args = split(compact_index(rv.substr(strlen("jittor::_floor_mod("))), ",");
+        if (args.size() != 2 || !endswith(args[0], ")") || args[1].size() <= 8
+                || !startswith(args[1], "int64(") || !endswith(args[1], "))")) return;
+        string param = args[1].substr(6, args[1].size() - 8);
+        // Follow bare aliases to the scalar argument. No math, narrowing or
+        // mutable per-lane value is allowed in the divisor proof.
+        for (int n = 0; n < 8; ++n) {
+            if (param.empty() || param.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != string::npos)
+                return;
+            auto* def = stmt->find_define(param);
+            if (!def) return;
+            if (def->flist == &direct->inner) {
+                if (!endswith(param, "_outputv") || !call->find_define(param)) return;
+                // The host guard must see the same value as the signed
+                // int64 cast at the modulo site (in particular, not 2^63).
+                const auto& dtype = def->get_attr(kir::dtype);
+                if (dtype != "int32" && dtype != "int64") return;
+                divisors.insert(param);
+                // uint64(x) is x modulo 2^64. Since positive power-of-two
+                // d divides 2^64, masking gives x modulo d even at INT64_MIN.
+                stmt->attrs[kir::rvalue] = "int64(uint64(" + args[0] + ") & (uint64(" + param + ") - 1))";
+                has_mask = true;
+                return;
+            }
+            if (!def->check_attr(kir::dtype, "auto")) return;
+            param = strip(def->get_attr(kir::rvalue));
+        }
+    });
+    if (!has_gather && !has_mask) return false;
+    for (const auto& d : divisors)
+        guard += " && " + d + " > 0 && !(uint64(" + d + ") & (uint64(" + d + ") - 1))";
+    direct->attrs[kir::lvalue] = name + "_direct";
+    direct->find_define("tid0")->attrs[kir::rvalue] = depth == 1 ? "thread_id" : "thread_id >> tn1";
+    loop = direct->children.back().get();
+    for (size_t d = 0; d < depth; ++d) {
+        auto index = loop->inner[0]->move_out();
+        auto cond = loop->inner[0]->move_out();
+        loop->inner[0]->erase();
+        KernelIR* next = d + 1 < depth ? loop->children.front().get() : nullptr;
+        loop->type = KernelIRType::branch;
+        loop->attrs.erase(kir::loop_id);
+        loop->push_back(std::move(index), &loop->before);
+        loop->push_back(std::move(cond), &loop->inner);
+        loop = next;
+    }
+    // The clone ended in a loop; its converted branch still ends the body.
+    // The ordinary kernel's ROCm terminator is appended later in run().
+    direct->push_back("return;", nullptr, true);
+    ir->push_back(std::move(direct), &ir->before);
+    auto branch = std::make_unique<KernelIR>("if (" + guard + ") {}");
+    branch->push_back("int jt_blocks = int((" + count + " + " + S(block - 1) + ") / " + S(block) + ");");
+    branch->push_back(name + "_direct<<<jt_blocks," + S(block) + ">>>" + code.substr(launch_prefix.size()));
+    branch->push_back("return;", nullptr, true);
+    auto tail = launch->move_out();
+    call->push_back(std::move(branch));
+    call->push_back(std::move(tail));
+    return true;
+}
+#endif
+
 void ParallelPass::run() {
     auto parallel = op->get_loop_option("parallel");
     auto fix_thread_num = op->get_loop_option("fix_thread_num", 0);
@@ -936,7 +1050,7 @@ void ParallelPass::run() {
         uint j = 0;
         while (j < ir->before.size() && !ir->before[j]->check_attr(kir::lvalue, func_name)) j++;
         ASSERT(j < ir->before.size()) << "loop func" << func_name << "not found.";
-        auto& func = ir->before[j];
+        auto* func = ir->before[j].get();
         auto loop = func->children.back().get();
         ASSERTop(loop->type, ==, KernelIRType::loop);
         ASSERT(func->children.size() == 1 ||
@@ -945,7 +1059,7 @@ void ParallelPass::run() {
 #ifdef IS_ROCM
         if (op->execution_backend() == BackendId::Rocm) {
             FlatShapeProof proof(pm->oc, ir);
-            cancel_flat_decodes(func.get(), proof);
+            cancel_flat_decodes(func, proof);
         }
 #endif
         // Walk down the loop nest, collecting the ranges and strides of the
@@ -1116,10 +1230,16 @@ void ParallelPass::run() {
 
 #ifdef IS_ROCM
         if (op->execution_backend() == BackendId::Rocm)
-            needs_flat_div |= lower_flat_divisions(func.get(), call.get());
+            needs_flat_div |= lower_flat_divisions(func, call.get());
 #endif
         auto code = func->to_string();
         bool has_atomic = code.find("atomic") != string::npos;
+#ifdef IS_ROCM
+        if (!has_atomic && unit_step && !fix_thread_num && para_opt_level
+                && op->execution_backend() == BackendId::Rocm && i + 1 == ir->children.size()
+                && !op->loop_options->count("cuda_thread_num") && !op->loop_options->count("cuda_block_num"))
+            rocm_direct_heavy_grid(ir, func, call.get(), op, new_loops.size(), cuda_thread_num);
+#endif
         if (!fix_thread_num) {
             if (para_opt_level) {
                 string n_thread = total_thread_num;
@@ -1152,7 +1272,7 @@ void ParallelPass::run() {
                     p1->attrs[kir::rvalue] = "(int)std::max(std::min((" + range + "+" + block + "-1)/" + block
                         + ", (int64)std::max(thread_num/" + block + ", 1)), (int64)1)";
                     if (vectorize_flat_loops)
-                        vectorize_flat_loop(ir, func.get(), call.get(), total_range, pm);
+                        vectorize_flat_loop(ir, func, call.get(), total_range, pm);
                 }
                 if (!is_cuda) {
                     // The atomic heuristic's minimum must not exceed the CPU
