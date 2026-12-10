@@ -101,6 +101,46 @@ def test_planner_replaces_only_unobserved_linear():
         assert not any('ROCm linear activation epilogue' in line['msg'] for line in logs)
 
 
+@pytest.mark.parametrize('dtype', ('float16', 'bfloat16'))
+@pytest.mark.parametrize('act', _ACTS)
+@pytest.mark.parametrize('biased', (False, True))
+def test_row_gemv_activation_rounding_and_retained_product(dtype, act, biased):
+    func, _ = _ACTS[act]
+    with jt.no_grad(), jt.flag_scope(auto_graph_replay=0, backend_fallback='error'):
+        (x, w, b), (a, weight, bias) = _operands(dtype, (1, 513, 4096))
+        expected = a @ weight.T + (bias if biased else 0)
+        # Explicitly narrow the product before activation, as the standalone
+        # Linear followed by activation does.
+        rounded = jt.array(expected).cast(dtype).float32().numpy()
+        def linear():
+            return jt.nn.linear(x, w, b if biased else None)
+        with jt.log_capture_scope(log_vprefix='hipblas_linear_bias_op=10') as logs:
+            result = func(linear())
+            _check(result, _activate(rounded, act), dtype)
+        assert any('ROCm linear activation epilogue' in line['msg'] for line in logs)
+        retained = linear()
+        separate = func(retained)
+        _check(separate, _activate(rounded, act), dtype)
+        np.testing.assert_array_equal(retained.float32().numpy(), rounded)
+        np.testing.assert_array_equal(result.float32().numpy(), separate.float32().numpy())
+
+
+@pytest.mark.parametrize('dtype', ('float16', 'bfloat16'))
+def test_row_gemv_activation_graph_replay(dtype):
+    with jt.no_grad(), jt.flag_scope(auto_graph_replay=0, backend_fallback='error'):
+        (_, w, _), (a, weight, bias) = _operands(dtype, (1, 513, 4096))
+        runner = jt.capture_step(lambda x, w, b: jt.nn.silu(jt.nn.linear(x, w, b)), record=True)
+        try:
+            for i in range(6):
+                data, shift = a - i / 64, bias + i / 32
+                rounded = jt.array(data @ weight.T + shift).cast(dtype).float32().numpy()
+                y = runner(jt.array(data).cast(dtype), w, jt.array(shift).cast(dtype))
+                _check(y, _activate(rounded, 'silu'), dtype)
+            assert runner.refused is None and runner.stats['graph'] > 0, runner._graph_refused
+        finally:
+            runner.invalidate()
+
+
 def test_strict_fp32_keeps_small_residual_bits():
     rows, n, k = 8192, 64, 64
     a = np.zeros((rows, k), 'float32')

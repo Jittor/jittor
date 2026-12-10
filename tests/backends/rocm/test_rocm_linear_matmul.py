@@ -236,6 +236,8 @@ def test_fp32_native_bias_nonfinite_and_small_geometry():
     (511, 2048, 'bfloat16', 'dense'),
     (769, 1024, 'float16', 'dense'),
     (2049, 3072, 'bfloat16', 'dense'),
+    (4096, 1024, 'bfloat16', 'dense'),
+    (1025, 4096, 'bfloat16', 'dense'),
     (4097, 1536, 'float16', 'dense'),
     (513, 1025, 'bfloat16', 'dense'),
     (513, 2050, 'float16', 'dense'),

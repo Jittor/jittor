@@ -45,14 +45,6 @@ bool is_wave64_gfx928(int device) {
     return supported;
 }
 
-bool prefer_row_gemv(int device, int64 outputs, int64 inner) {
-    // Aligned rows with enough workgroups to occupy gfx928, and bounded
-    // reduction width: wider reductions can favor the vendor matrix tiles.
-    // Keep odd K on GEMM rather than reading beyond a row's allocation.
-    return outputs >= 256 && inner >= 512 && inner <= 4096
-        && inner % 8 == 0 && is_wave64_gfx928(device);
-}
-
 // Some wide reductions run faster as independent groups of input rows. Both
 // paths give each output element the same FP32 accumulation width. Timing
 // ordinary calls on their stream avoids an extra launch or a host wait.
@@ -185,6 +177,12 @@ bool try_row_batch_plan(int device, hipStream_t stream, int dtype,
 
 } // namespace
 
+bool hip_row_gemv_supported(int device, int64_t rows, int64_t columns) {
+    // Aligned row packs and enough workgroups to occupy gfx928. Keep
+    // odd K and very wide reductions on the ordinary vendor GEMM path.
+    return rows >= 256 && rows <= INT_MAX && columns >= 512 && columns <= 4096
+        && columns % 8 == 0 && is_wave64_gfx928(device);
+}
 
 HipblasMatmulOp::HipblasMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b)
     : HipblasMatmulOp(a, b, trans_a, trans_b, false) {}
@@ -255,7 +253,7 @@ void HipblasMatmulOp::run() {
             && (a->dtype() == ns_float16 || a->dtype() == ns_bfloat16)
             && c->dtype() == a->dtype() && a->is_contiguous() && b->is_contiguous()
             && ((uintptr_t(a->mem_ptr) | uintptr_t(b->mem_ptr)) & 15) == 0
-            && prefer_row_gemv(device, layout.columns, layout.inner)) {
+            && hip_row_gemv_supported(device, layout.columns, layout.inner)) {
         auto stream = static_cast<hipStream_t>(backend_ops(BackendId::Rocm).compute_stream(device));
         auto error = hip_linear_row_gemv(a->mem_ptr,b->mem_ptr,c->mem_ptr,
             int(layout.columns),int(layout.inner),a->dtype() == ns_bfloat16,stream);

@@ -121,7 +121,9 @@ void HipblasLinearBiasOp::graph_optimize() {
             || w->shape[0] < 16 || w->shape[0] > INT_MAX || w->shape[1] <= 0 || w->shape[1] > INT_MAX
             || (b && (!dense_operand(b, y) || b->shape != NanoVector{w->shape[0]}))) return;
     const auto rows = a->num / w->shape[1];
-    if (rows < 16 || rows > INT_MAX || double(rows) * w->num < (1 << 24)) return;
+    const bool row_gemv = rows == 1 && y->dtype() != ns_float32
+        && hip_row_gemv_supported(y->device_id, w->shape[0], w->shape[1]);
+    if (!row_gemv && (rows < 16 || rows > INT_MAX || double(rows) * w->num < (1 << 24))) return;
     // Use the original GEMM's precision policy, including if it changes
     // between Linear construction and its activation.
     float32_precision = producer->float32_precision;
@@ -169,6 +171,15 @@ void HipblasLinearBiasOp::run() {
     const bool bf16 = x->dtype() == ns_bfloat16;
     const bool fp32 = x->dtype() == ns_float32;
     const auto type = fp32 ? HIP_R_32F : (bf16 ? HIP_R_16BF : HIP_R_16F);
+    if (!fp32 && m == 1 && y->is_stop_grad() && !y->flag(VarFlags::_graph_freed)
+            && x->is_contiguous() && weight->is_contiguous() && (!bias || bias->is_contiguous())
+            && ((uintptr_t(x->mem_ptr) | uintptr_t(weight->mem_ptr)) & 15) == 0
+            && hip_row_gemv_supported(device, n, k)) {
+        auto status = hip_linear_row_gemv(x->mem_ptr, weight->mem_ptr, y->mem_ptr,
+            n, k, bf16, stream, bias ? bias->mem_ptr : nullptr, epilogue);
+        CHECK(status == hipSuccess) << hipGetErrorString(status);
+        return;
+    }
     if (epilogue != HipblasLtEpilogue::None) {
         auto fallback = [&] {
             if (fp32) {

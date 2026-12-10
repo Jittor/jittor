@@ -4,6 +4,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_bfloat16.h>
 #include <algorithm>
+#include <type_traits>
 
 namespace jittor {
 namespace {
@@ -113,20 +114,29 @@ __device__ inline float gemv_unpack(unsigned bits) {
     else return __half2float(__ushort_as_half(static_cast<unsigned short>(bits)));
 }
 
-template<bool Bf16, int Waves, int Passes = 0>
+template<bool Bf16, int Waves, int Passes = 0, bool SharedInput = false, bool Epilogue = false>
 __global__ __launch_bounds__(256) void linear_row_gemv(
         const uint16_t* input, const uint16_t* weights, void* output,
-        int rows, int columns) {
+        int rows, int columns, const uint16_t* bias, HipblasLtEpilogue act) {
     constexpr int rows_per_block = gemv_waves / Waves;
     constexpr int lanes = gemv_wave * Waves;
     const int row = int(blockIdx.x) * rows_per_block + int(threadIdx.x) / lanes;
     const int lane = int(threadIdx.x) % lanes;
     float a = 0.f, b = 0.f, c = 0.f, d = 0.f;
+    // For wide full-pack reductions, stage x cooperatively so the repeated
+    // vector reads don't compete with the streaming row weights.
+    __shared__ uint4 shared_input[SharedInput ? Passes * lanes : 1];
+    if constexpr (SharedInput) {
+        for (int j = threadIdx.x; j < Passes * lanes; j += blockDim.x)
+            shared_input[j] = reinterpret_cast<const uint4*>(input)[j];
+        __syncthreads();
+    }
     if (row < rows) {
         const auto* w = weights + int64_t(row) * columns;
         auto accumulate = [&](int j) {
             const uint4 u = *reinterpret_cast<const uint4*>(w + j);
-            const uint4 v = *reinterpret_cast<const uint4*>(input + j);
+            const uint4 v = SharedInput ? shared_input[j / gemv_pack]
+                : *reinterpret_cast<const uint4*>(input + j);
             a = fmaf(gemv_unpack<Bf16>(u.x), gemv_unpack<Bf16>(v.x), a);
             b = fmaf(gemv_unpack<Bf16>(u.x >> 16), gemv_unpack<Bf16>(v.x >> 16), b);
             c = fmaf(gemv_unpack<Bf16>(u.y), gemv_unpack<Bf16>(v.y), c);
@@ -163,46 +173,71 @@ __global__ __launch_bounds__(256) void linear_row_gemv(
         }
     }
     if (row < rows && !lane) {
-        if constexpr (Bf16) static_cast<hip_bfloat16*>(output)[row] = hip_bfloat16(value);
-        else static_cast<__half*>(output)[row] = __float2half(value);
+        using T = typename std::conditional<Bf16, hip_bfloat16, __half>::type;
+        if constexpr (Epilogue) {
+            if (bias) value += gemv_unpack<Bf16>(bias[row]);
+            // Match the standalone activation: round Linear to the public
+            // narrow dtype before applying the FP32 nonlinear function.
+            if (act != HipblasLtEpilogue::None)
+                value = linear_activation(float(T(value)), act);
+        }
+        static_cast<T*>(output)[row] = T(value);
     }
     return;
 }
 
-template<int Waves, int Passes = 0>
-void launch_row_gemv(const void* input, const void* weight, void* output,
-        int rows, int columns, bool bf16, hipStream_t stream) {
+template<bool Bf16, int Waves, int Passes, bool SharedInput>
+void launch_row_gemv_typed(const void* input, const void* weight, void* output,
+        int rows, int columns, hipStream_t stream, const void* bias, HipblasLtEpilogue act) {
     constexpr int rows_per_block = gemv_waves / Waves;
     const unsigned blocks = unsigned((int64_t(rows) + rows_per_block - 1) / rows_per_block);
-    if (bf16)
-        linear_row_gemv<true, Waves, Passes><<<blocks, 256, 0, stream>>>(
-            static_cast<const uint16_t*>(input), static_cast<const uint16_t*>(weight), output, rows, columns);
+    auto* x = static_cast<const uint16_t*>(input);
+    auto* w = static_cast<const uint16_t*>(weight);
+    auto* b = static_cast<const uint16_t*>(bias);
+    if (bias || act != HipblasLtEpilogue::None)
+        linear_row_gemv<Bf16, Waves, Passes, SharedInput, true><<<blocks, 256, 0, stream>>>(x, w, output, rows, columns, b, act);
     else
-        linear_row_gemv<false, Waves, Passes><<<blocks, 256, 0, stream>>>(
-            static_cast<const uint16_t*>(input), static_cast<const uint16_t*>(weight), output, rows, columns);
+        linear_row_gemv<Bf16, Waves, Passes, SharedInput, false><<<blocks, 256, 0, stream>>>(x, w, output, rows, columns, b, act);
+    return;
+}
+
+template<int Waves, int Passes = 0, bool SharedInput = false>
+void launch_row_gemv(const void* input, const void* weight, void* output,
+        int rows, int columns, bool bf16, hipStream_t stream, const void* bias, HipblasLtEpilogue act) {
+    if (bf16)
+        launch_row_gemv_typed<true, Waves, Passes, SharedInput>(input, weight, output, rows, columns, stream, bias, act);
+    else
+        launch_row_gemv_typed<false, Waves, Passes, SharedInput>(input, weight, output, rows, columns, stream, bias, act);
     return;
 }
 } // namespace
 
 hipError_t hip_linear_row_gemv(const void* input, const void* weight,
-        void* output, int rows, int columns, bool bf16, hipStream_t stream) {
+        void* output, int rows, int columns, bool bf16, hipStream_t stream,
+        const void* bias, HipblasLtEpilogue act) {
     // One wave covers 512 elements per vector-load pass. Use more waves
     // as the reduction grows, but avoid excessive workgroups for narrow
     // rows and excessive cooperative reduction when two waves suffice.
     const int packs_per_wave = columns / (gemv_wave * gemv_pack);
     const bool full_waves = columns % (gemv_wave * gemv_pack) == 0;
-    if (full_waves && packs_per_wave == 2 && rows <= 4096)
-        launch_row_gemv<1, 2>(input, weight, output, rows, columns, bf16, stream);
+    if (bf16 && full_waves && packs_per_wave == 8)
+        launch_row_gemv<4, 2, true>(input, weight, output, rows, columns, bf16, stream, bias, act);
+    // At larger BF16 output widths, distributing one full load pass per
+    // wave avoids the memory-throughput cliff of the two-pass variant.
+    else if (bf16 && full_waves && packs_per_wave == 2 && rows >= 4096)
+        launch_row_gemv<2, 1>(input, weight, output, rows, columns, bf16, stream, bias, act);
+    else if (full_waves && packs_per_wave == 2 && rows <= 4096)
+        launch_row_gemv<1, 2>(input, weight, output, rows, columns, bf16, stream, bias, act);
     else if (full_waves && packs_per_wave == 3 && rows <= 3072)
-        launch_row_gemv<1, 3>(input, weight, output, rows, columns, bf16, stream);
+        launch_row_gemv<1, 3>(input, weight, output, rows, columns, bf16, stream, bias, act);
     else if (full_waves && packs_per_wave == 4 && rows <= 2048)
-        launch_row_gemv<2, 2>(input, weight, output, rows, columns, bf16, stream);
+        launch_row_gemv<2, 2>(input, weight, output, rows, columns, bf16, stream, bias, act);
     else if (columns <= 512 || (columns <= 1536 && columns > 1024 && rows <= 2048))
-        launch_row_gemv<1>(input, weight, output, rows, columns, bf16, stream);
+        launch_row_gemv<1>(input, weight, output, rows, columns, bf16, stream, bias, act);
     else if (columns <= 1024 || (rows >= 768 && rows <= 1280 && columns > 2048))
-        launch_row_gemv<2>(input, weight, output, rows, columns, bf16, stream);
+        launch_row_gemv<2>(input, weight, output, rows, columns, bf16, stream, bias, act);
     else
-        launch_row_gemv<4>(input, weight, output, rows, columns, bf16, stream);
+        launch_row_gemv<4>(input, weight, output, rows, columns, bf16, stream, bias, act);
     return hipGetLastError();
 }
 }
