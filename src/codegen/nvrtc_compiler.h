@@ -54,8 +54,9 @@ struct NvrtcScalarArrayBinding {
 struct NvrtcKernelPlan {
     int rank = 0;
     bool any_strided = false;
+    bool fixed_coordinates = false;
     int vec_width = 1;
-    uint32_t union_stride_mask = 0;
+    uint32_t coordinate_mask = 0; // axes used for strided loads or IndexOp values
     std::vector<NvrtcInputBinding> inputs;
     std::vector<NvrtcOutputBinding> outputs;
     std::vector<NvrtcScalarArrayBinding> scalar_arrays;

@@ -73,6 +73,72 @@ with jt.no_grad():
         assert out.location() == "device"
         np.testing.assert_array_equal(out.numpy(), np.abs(a + b + 0.5))
 
+    # Compare expanded eligibility against the exact hipcc result in the
+    # disabled process, including IEEE special values and signed-zero ties.
+    signatures = {}
+
+    def check_dispatch(name, create, *, expect_hiprtc=True):
+        prior = jt.core._nvrtc_stats()
+        outputs = create()
+        jt.sync(outputs, True)
+        after = jt.core._nvrtc_stats()
+        if jt.flags.use_nvrtc:
+            if expect_hiprtc:
+                assert after[3] > prior[3], name
+            else:
+                assert after[3] == prior[3], name
+            assert after[4] == prior[4], name
+        signatures[name] = []
+        for out in outputs:
+            assert out.location() == "device", name
+            a = out.numpy().copy()
+            if a.dtype == np.float32:
+                # NaN payloads are immaterial; preserve all other bits.
+                a[np.isnan(a)] = np.float32(np.nan)
+            signatures[name].append(a.tobytes().hex())
+
+    fp = np.resize(np.array([np.nan, np.inf, -np.inf, -0., 0., -0.5, 0.5, -3., 2.,
+                             np.finfo(np.float32).tiny, 1e20], dtype=np.float32), (7, 20))
+    x = jt.array(fp)
+    y = jt.array(np.resize(np.array([0., 3., 2., -3., -0., 0.5, -2.], dtype=np.float32), fp.shape))
+    jt.sync([x, y], True)
+    check_dispatch("trigonometry", lambda: [(x * 0.5).sin() - (x * 0.5).cos()])
+    check_dispatch("fp32_math", lambda: [(x.abs().sqrt().tanh() + x.sigmoid()).log1p().erf()])
+    check_dispatch("max_nan_and_signed_zero", lambda: [x.maximum(y)])
+    check_dispatch("min_nan_and_signed_zero", lambda: [x.minimum(y)])
+    check_dispatch("strict_pow", lambda: [x ** y])
+    check_dispatch("mixed_where", lambda: [jt.ternary(jt.isnan(x) | jt.isinf(x), 7, x)])
+
+    v = np.resize(np.array([0, -1, 256, 2**40 + 19, -(2**50), 2**63 - 1, -2**63], dtype=np.int64), (7, 19))
+    ints = jt.array(v, dtype="int64")
+    ints.sync()
+    check_dispatch("mixed_ints", lambda: [
+        jt.ternary((ints < 256) & ints.bool(), ints.maximum(-100), ints.minimum(1)) % 256,
+    ])
+    narrow = jt.array(np.resize(np.array([0, 254, 255], dtype=np.uint8), v.shape))
+    narrow.sync()
+    check_dispatch("narrow_cast", lambda: [narrow.int32()])
+    # hipcc can carry the promoted int temporary through the fusion instead
+    # of narrowing it to uint8 before the cast. Keep that case on hipcc.
+    check_dispatch("narrow_arithmetic_fallback", lambda: [(narrow + 3).int32()], expect_hiprtc=False)
+    # The generated coordinates must use the current shape on a cache hit.
+    # Include both vectorized rows and odd-width rows, with two outputs.
+    for shape in ((7, 20), (9, 19), (2, 4)):
+        def indices():
+            i, j = jt.index(shape, dtype="int32")
+            return [i.int64() * 1000 + j, j + 100]
+        check_dispatch("index" + str(shape), indices)
+
+    # Step capture requests compile_shapes for high-rank strided operands.
+    # Reuse the same op topology with different extents and a zero-stride axis.
+    with jt.flag_scope(auto_compile_shapes_rank=4):
+        for shape in ((2, 7, 3, 12), (2, 11, 4, 8)):
+            a = np.arange(np.prod(shape), dtype=np.float32).reshape(shape) * 0.25
+            bias = jt.array(np.arange(shape[1], dtype=np.float32).reshape(1, -1, 1, 1)).expand(shape)
+            src = jt.array(a)
+            jt.sync([src, bias], True)
+            check_dispatch("shape_specialized" + str(shape), lambda: [src + bias])
+
     # Submit distinct fused graphs together to exercise compile-worker concurrency.
     x = jt.array(np.arange(1027, dtype=np.float32) / 1024)
     x.sync()
@@ -110,7 +176,8 @@ with jt.no_grad():
     np.testing.assert_array_equal(out.numpy(), np.arange(257, dtype=np.float32))
     assert jt.core._nvrtc_code_stats() == code_before
     after = jt.core._nvrtc_stats()
-    print("HIPRTC_RESULT:" + json.dumps({"before": before, "after": after, "dtypes": results}))
+    print("HIPRTC_RESULT:" + json.dumps({"before": before, "after": after, "dtypes": results,
+                                        "signatures": signatures}))
 '''
 
 
@@ -134,13 +201,16 @@ def test_hiprtc_cold_warm_and_disabled(tmp_path):
     assert warm["after"][2] > warm["before"][2]
     assert warm["after"][1] == warm["before"][1]
     assert cold["after"][3] > cold["before"][3]
-    assert disabled["after"][3] == disabled["before"][3]
+    assert disabled["after"][1:4] == disabled["before"][1:4]
+    for name, values in cold["signatures"].items():
+        assert values == warm["signatures"][name], f"HIPRTC disk cache mismatch: {name}"
+        assert values == disabled["signatures"][name], f"hipcc parity mismatch: {name}"
 
 
 def test_hiprtc_graph_replay():
     with jt.no_grad(), jt.flag_scope(use_cuda=1, use_nvrtc=1, jit_tier="1",
                                      cuda_kernel_math="strict", backend_fallback="error"):
-        cap = jt.capture_step(lambda x: (x * x + x).abs(), record=True)
+        cap = jt.capture_step(lambda x: ((x * 0.01).sin() + 2.).abs(), record=True)
         try:
             before = jt.core._nvrtc_stats()[3]
             import numpy as np
@@ -152,11 +222,11 @@ def test_hiprtc_graph_replay():
                 y = cap(x)
                 y.sync()
                 assert y.location() == "device"
-                results.append((y, np.abs(a * a + a)))
+                results.append((y, np.abs(np.sin(a * np.float32(0.01)) + 2.)))
             assert jt.core._nvrtc_stats()[3] > before
             assert cap.refused is None
             assert cap.stats['graph'] > 0, cap.graph_refused
             for y, expected in results:
-                np.testing.assert_array_equal(y.numpy(), expected)
+                np.testing.assert_allclose(y.numpy(), expected, rtol=1e-6, atol=1e-7)
         finally:
             cap.invalidate()
