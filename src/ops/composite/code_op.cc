@@ -553,6 +553,37 @@ bool code_source_raw(const string& token, const string*& out_header, const strin
     return true;
 }
 
+const string& rotate_half_code_token() {
+    static const string header;
+    static const string src = R"(
+    __global__ __launch_bounds__(256) static void rotate_halves(const in0_type* input, out0_type* out,
+            long long count, int h, int s, int width, longlong3 strides) {
+        for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < count;
+                i += (long long)gridDim.x * blockDim.x) {
+            const int d = i % width;
+            const long long row = i / width;
+            const long long start = row / (h * s) * strides.x
+                + row / s % h * strides.y + row % s * strides.z;
+            const int half = width / 2;
+            out[i] = d < half ? out0_type(-float(input[start + d + half]))
+                               : input[start + d - half];
+        }
+        return;
+    }
+    const int blocks = std::min<int64_t>((out0->num + 255) / 256, 65535);
+    rotate_halves<<<blocks, 256>>>(in0_p, out0_p, out0->num, in0_shape1, in0_shape2,
+        in0_shape3, make_longlong3(in0->storage_stride(0), in0->storage_stride(1),
+                                   in0->storage_stride(2)));
+    #ifdef IS_ROCM
+    CHECK(hipGetLastError() == hipSuccess);
+    #else
+    CHECK(cudaGetLastError() == cudaSuccess);
+    #endif
+    )";
+    static const string* const code = &code_source_token(header, src);
+    return *code;
+}
+
 CodeOp::CodeOp(NanoVector shape, NanoString dtype, vector<Var*>&& inputs, NativeCudaCode native)
     : CodeOp(shape, dtype, move(inputs), "", {}, "", "", {}, "", {}, "cuda") {
     CHECK(native.launch && _outputs[0]->is_stop_grad() && accelerator_backend_id() == BackendId::Cuda)

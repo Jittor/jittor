@@ -325,31 +325,7 @@ PyObject* eager_rotate_half(PyObject* like, Var* source) {
     if ((ambient.explicit_backend && ambient != source->placement)
             || (source->device_id >= 0 && source->device_id != current_device()))
         return not_implemented();
-    static const auto& code = code_source_token("", R"(
-    __global__ __launch_bounds__(256) static void rotate_halves(const in0_type* input, out0_type* out,
-            long long count, int h, int s, int width, longlong3 strides) {
-        for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < count;
-                i += (long long)gridDim.x * blockDim.x) {
-            const int d = i % width;
-            const long long row = i / width;
-            const long long start = row / (h * s) * strides.x
-                + row / s % h * strides.y + row % s * strides.z;
-            const int half = width / 2;
-            out[i] = d < half ? out0_type(-float(input[start + d + half]))
-                               : input[start + d - half];
-        }
-        return;
-    }
-    const int blocks = std::min<int64_t>((out0->num + 255) / 256, 65535);
-    rotate_halves<<<blocks, 256>>>(in0_p, out0_p, out0->num, in0_shape1, in0_shape2,
-        in0_shape3, make_longlong3(in0->storage_stride(0), in0->storage_stride(1),
-                                   in0->storage_stride(2)));
-    #ifdef IS_ROCM
-    CHECK(hipGetLastError() == hipSuccess);
-    #else
-    CHECK(cudaGetLastError() == cudaSuccess);
-    #endif
-    )");
+    const auto& code = rotate_half_code_token();
     PyTensorFrontendScope scope(like);
     PyObjHolder original(to_py_object<VarHolder*>(new VarHolder(source)));
     PyObjHolder rotated(to_py_object<VarHolder*>(new VarHolder(
@@ -500,6 +476,9 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
                                                : eager_rope_add(self, right, a);
                         if (!fused || fused != Py_None) return fused;
                         Py_DECREF(fused);
+                        // Fall back to Python RoPE handlers (interleaved RoPE or
+                        // registered overrides) when the narrow C++ builder declines.
+                        if (accelerator_backend_id() == BackendId::Rocm) plain = false;
                     }
                     plain = plain && !has_any_offer(self, add_offers, 2)
                         && !has_any_offer(other, add_offers, 2);

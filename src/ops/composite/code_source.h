@@ -34,4 +34,8 @@ inline bool is_code_source_token(const string& value) {
     return value.compare(0, 7, code_source_prefix) == 0;
 }
 
+// Shared prepared-code token for eager rotate_half so both eager cat and
+// backend rotary fusion recognize the same op without duplicating source.
+const string& rotate_half_code_token();
+
 } // jittor

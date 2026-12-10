@@ -3,6 +3,7 @@
 #include "core/var.h"
 #include "ops/op_register.h"
 #include "ops/composite/code_op.h"
+#include "ops/composite/code_source.h"
 #include "ops/composite/getitem_op.h"
 #include "ops/composite/setitem_op.h"
 #include "runtime/device.h"
@@ -76,6 +77,14 @@ bool rotary_complementary_join(Var* rotated, Var* root) {
         if (!clone->is_storage_view() || clone->input(0)->shape != rotated->shape ||
                 clone->input(0)->dtype() != rotated->dtype()) return false;
         rotated = clone->input(0);
+    }
+    static const auto code_id = get_op_id("code");
+    if (auto* code = pending_rotary_producer(rotated, code_id, 1)) {
+        auto* code_op = static_cast<CodeOp*>(code);
+        if (code_op->prepared_cuda_source
+                && code_op->prepared_cuda_source == &rotate_half_code_token()
+                && code->input(0) == root)
+            return true;
     }
     auto* second = pending_rotary_producer(rotated, op_ids::setitem(), 2);
     if (!second) return false;
