@@ -1140,8 +1140,11 @@ def test_causal_conv1d_decode_matches_rounded_reference(dtype, taps, channels, b
 
 
 @pytest.mark.parametrize('dtype', ['float32', 'float16', 'bfloat16'])
-@pytest.mark.parametrize('rank,groups,pointwise', [(2, 1, False), (2, 1, True), (2, 2, False), (3, 2, False)])
-def test_miopen_convolution_plan_values_and_replay(dtype, rank, groups, pointwise):
+@pytest.mark.parametrize('rank,groups,pointwise,large', [
+    (2, 1, False, False), (2, 1, True, False), (2, 2, False, False), (3, 2, False, False),
+    pytest.param(2, 1, False, True, id='normal-find'),
+])
+def test_miopen_convolution_plan_values_and_replay(dtype, rank, groups, pointwise, large):
     from jittor._runtime.backend_libraries import get_library
     # Drive the native direction ops with nonuniform operands; the 2D op
     # requires a bounded vendor plan and the volume op may fall back to HIP.
@@ -1151,8 +1154,12 @@ def test_miopen_convolution_plan_values_and_replay(dtype, rank, groups, pointwis
         pytest.skip('MIOpen provider unavailable')
     rng = np.random.default_rng(7181)
     shape = (2, 8, 14, 12) if rank == 2 else (2, 8, 5, 8, 9)
+    # Larger dense geometry crosses the Normal Find work threshold without
+    # depending on a particular solver, accelerator generation or model.
+    if large:
+        shape = (4, 64, 42, 40)
     kernel = (1, 1) if pointwise else (3, 3) if rank == 2 else (2, 3, 2)
-    wshape = (12, shape[1] // groups, *kernel)
+    wshape = (64 if large else 12, shape[1] // groups, *kernel)
     stride = (1, 1) if pointwise else (2, 1) if rank == 2 else (1, 2, 1)
     padding = (0 if pointwise else 1,) * rank
     dilation = (1,) * rank
@@ -1201,18 +1208,21 @@ def test_miopen_convolution_plan_values_and_replay(dtype, rank, groups, pointwis
         cap.invalidate()
 
 
-def test_miopen_cold_execution_refuses_graph_then_warms():
+@pytest.mark.parametrize('channels,height,width', [(4, 11, 13), (64, 58, 61)])
+def test_miopen_cold_execution_refuses_graph_then_warms(channels, height, width):
     ops = get_library_ops('hipblas')
     if not hasattr(ops, 'miopen_conv2d'):
         pytest.skip('MIOpen provider unavailable')
     # Constructing the Op admits the geometry without executing it. A raw
     # recording of that first execution must not trigger compilation or timing.
     with jt.flag_scope(eager_other_op_dispatch=0, keep_graph=2):
-        x = jt.ones((2, 4, 11, 13)).sync()
-        w = jt.ones((8, 4, 3, 3)).sync()
+        x = jt.ones((2, channels, height, width)).sync()
+        out_channels = 2 * channels
+        w = jt.ones((out_channels, channels, 3, 3)).sync()
 
         def forward():
-            return ops.miopen_conv2d(x, w, (2, 8, 9, 11), (1, 1), (0, 0), (1, 1), 0)
+            shape = (2, out_channels, height - 2, width - 2)
+            return ops.miopen_conv2d(x, w, shape, (1, 1), (0, 0), (1, 1), 0)
 
         first = forward()
         assert jt.core.graph_capture_begin()
@@ -1223,7 +1233,7 @@ def test_miopen_cold_execution_refuses_graph_then_warms():
         assert jt.core.graph_capture_refusal() == 'retryable: MIOpen convolution plan requires warmup'
         actual = forward().sync()
         assert actual.location() == 'device'
-        np.testing.assert_allclose(actual.numpy(), 36, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(actual.numpy(), 9 * channels, rtol=1e-6, atol=1e-6)
 
 
 def test_causal_conv1d_decode_declines_multi_token_and_autograd():

@@ -8,15 +8,24 @@
 #include "utils/log.h"
 #include <hip/hip_runtime_api.h>
 #include <miopen/miopen.h>
+#include <miopen/version.h>
 #include <array>
 #include <chrono>
 #include <climits>
-#include <limits>
 #include <cstdio>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <vector>
+
+// Find 2.0 was introduced in MIOpen 2.19. The Immediate path also builds
+// against SDKs that predate it.
+#if MIOPEN_VERSION_MAJOR > 2 || (MIOPEN_VERSION_MAJOR == 2 && MIOPEN_VERSION_MINOR >= 19)
+#define JT_MIOPEN_HAS_FIND2 1
+#include <dlfcn.h>
+#include <type_traits>
+#endif
 
 namespace jittor {
 EXTERN_LIB void register_cleanup_callback(void (*cb)());
@@ -138,8 +147,48 @@ struct Solution {
     size_t workspace = 0;
 };
 
+#ifdef JT_MIOPEN_HAS_FIND2
+// DTK exports the descriptor-local mode setter even when its headers do
+// not declare it. Require the buffer-binding APIs as well, so older SDKs
+// can stay on the existing Immediate path.
+struct FindApi {
+    template <class Fn> static Fn load(const char* name) {
+        return reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, name));
+    }
+    miopenStatus_t (*set_mode)(miopenConvolutionDescriptor_t, int) =
+        load<decltype(set_mode)>("miopenSetConvolutionFindMode");
+    miopenStatus_t (*bind_workspace)(miopenFindOptions_t, void*, size_t) =
+        load<decltype(bind_workspace)>("miopenSetFindOptionPreallocatedWorkspace");
+    miopenStatus_t (*bind_tensor)(miopenFindOptions_t, miopenTensorArgumentId_t, void*) =
+        load<decltype(bind_tensor)>("miopenSetFindOptionPreallocatedTensor");
+
+    explicit operator bool() const { return set_mode && bind_workspace && bind_tensor; }
+};
+
+const FindApi& find_api() {
+    static const FindApi api;
+    return api;
+}
+
+template <class Handle, miopenStatus_t (*Destroy)(Handle)>
+struct FindDeleter {
+    void operator()(Handle object) const noexcept { (void)Destroy(object); }
+};
+
+template <class Handle, miopenStatus_t (*Destroy)(Handle)>
+using FindObject = std::unique_ptr<std::remove_pointer_t<Handle>, FindDeleter<Handle, Destroy>>;
+
+struct FoundSolution {
+    FindObject<miopenSolution_t, miopenDestroySolution> solution;
+    size_t workspace = 0;
+};
+#endif
+
 struct Plan {
     Descriptors descriptors;
+#ifdef JT_MIOPEN_HAS_FIND2
+    FoundSolution tuned;
+#endif
     std::vector<Solution> candidates;
     Solution selected;
     bool available = false;
@@ -242,6 +291,7 @@ miopenHandle_t bind_handle(State& s, int device, hipStream_t stream) {
 }
 
 bool stream_capturing(hipStream_t stream) {
+    if (graph_capture_active()) return true;
     hipStreamCaptureStatus capture;
     check_hip(hipStreamIsCapturing(stream, &capture), "hipStreamIsCapturing");
     return capture != hipStreamCaptureStatusNone;
@@ -268,6 +318,7 @@ Plan* plan_for(State& s, hipStream_t stream, int device, const NanoVector& x,
 
 miopenStatus_t launch_miopen(miopenHandle_t handle, const Descriptors& d,
     MiopenDirection direction, Solution solution, Var* x, Var* w, Var* y) {
+    CHECK(solution.workspace <= workspace_limit);
     auto workspace = solution.workspace
         ? Allocation(runtime_executor().temp_allocator, solution.workspace) : Allocation();
     if (direction == MiopenDirection::Forward)
@@ -282,6 +333,84 @@ miopenStatus_t launch_miopen(miopenHandle_t handle, const Descriptors& d,
         d.y, y->mem_ptr, d.x, x->mem_ptr, d.conv, d.w, w->mem_ptr,
         workspace.ptr, solution.workspace, solution.id);
 }
+
+#ifdef JT_MIOPEN_HAS_FIND2
+// Keep Find 2.0's opaque solution paired with RunSolution; do not pass
+// a solver or algorithm selected by Find to another execution API.
+FoundSolution search_solution(miopenHandle_t handle, MiopenDirection direction,
+    Var* x, Var* w, Var* y, const NanoVector& stride, const NanoVector& padding,
+    const NanoVector& dilation, int groups) {
+    const auto& api = find_api();
+    // Amortize this extra search only on substantial dense 2-D work.
+    constexpr int64 min_search_macs = 100000000;
+    if (!api || groups != 1 || x->shape.size() != 4
+        || y->num * (w->num / w->shape[0]) < min_search_macs) return {};
+    Descriptors d;
+    d.init(x->shape,w->shape,y->shape,tensor_type(x->dtype()),stride,padding,dilation,groups);
+    constexpr int normal_find = 1; // miopenConvolutionFindModeNormal
+    auto status = api.set_mode(d.conv, normal_find);
+    if (unsupported(status)) return {};
+    check_miopen(status, "miopenSetConvolutionFindMode");
+
+    auto problem_direction = miopenProblemDirectionForward;
+    size_t bytes = 0;
+    if (direction == MiopenDirection::Forward)
+        status = miopenConvolutionForwardGetWorkSpaceSize(handle,d.w,d.x,d.conv,d.y,&bytes);
+    else if (direction == MiopenDirection::BackwardData) {
+        problem_direction = miopenProblemDirectionBackward;
+        status = miopenConvolutionBackwardDataGetWorkSpaceSize(handle,d.y,d.w,d.conv,d.x,&bytes);
+    } else {
+        problem_direction = miopenProblemDirectionBackwardWeights;
+        status = miopenConvolutionBackwardWeightsGetWorkSpaceSize(handle,d.y,d.x,d.conv,d.w,&bytes);
+    }
+    if (unsupported(status)) return {};
+    check_miopen(status, "MIOpen Normal Find workspace query");
+    // DTK warns when trial solvers don't fit the supplied buffer. Never
+    // truncate the search workspace: retain the bounded Immediate plan.
+    if (bytes > workspace_limit) return {};
+
+    miopenProblem_t raw_problem = nullptr;
+    check_miopen(miopenCreateConvProblem(&raw_problem,d.conv,problem_direction), "miopenCreateConvProblem");
+    FindObject<miopenProblem_t, miopenDestroyProblem> problem(raw_problem);
+    miopenFindOptions_t raw_options = nullptr;
+    check_miopen(miopenCreateFindOptions(&raw_options), "miopenCreateFindOptions");
+    FindObject<miopenFindOptions_t, miopenDestroyFindOptions> options(raw_options);
+    check_miopen(miopenSetFindOptionWorkspaceLimit(options.get(),bytes), "miopenSetFindOptionWorkspaceLimit");
+    auto workspace = bytes ? Allocation(runtime_executor().temp_allocator,bytes) : Allocation();
+    if (bytes)
+        check_miopen(api.bind_workspace(options.get(),workspace.ptr,bytes), "miopenSetFindOptionPreallocatedWorkspace");
+    auto bind = [&](miopenTensorArgumentId_t arg, miopenTensorDescriptor_t desc, Var* value) {
+        check_miopen(miopenSetProblemTensorDescriptor(problem.get(),arg,desc), "miopenSetProblemTensorDescriptor");
+        check_miopen(api.bind_tensor(options.get(),arg,value->mem_ptr), "miopenSetFindOptionPreallocatedTensor");
+    };
+    bind(miopenTensorConvolutionX,d.x,x);
+    bind(miopenTensorConvolutionW,d.w,w);
+    bind(miopenTensorConvolutionY,d.y,y);
+    // Default options use non-exhaustive tuning and order results by time.
+    miopenSolution_t raw_solution = nullptr;
+    size_t found = 0;
+    status = miopenFindSolutions(handle,problem.get(),options.get(),&raw_solution,&found,1);
+    FoundSolution result;
+    result.solution.reset(raw_solution);
+    if (unsupported(status)) return {};
+    check_miopen(status, "miopenFindSolutions");
+    if (!found) return {};
+    CHECK(found == 1 && result.solution);
+    check_miopen(miopenGetSolutionWorkspaceSize(result.solution.get(),&result.workspace),
+                 "miopenGetSolutionWorkspaceSize");
+    if (result.workspace > bytes) return {};
+    return result;
+}
+
+miopenStatus_t launch_tuned(miopenHandle_t handle, const FoundSolution& solution, Var* x, Var* w, Var* y) {
+    CHECK(solution.workspace <= workspace_limit);
+    auto workspace = solution.workspace
+        ? Allocation(runtime_executor().temp_allocator,solution.workspace) : Allocation();
+    miopenTensorArgument_t args[] = {{miopenTensorConvolutionX,nullptr,x->mem_ptr},
+        {miopenTensorConvolutionW,nullptr,w->mem_ptr}, {miopenTensorConvolutionY,nullptr,y->mem_ptr}};
+    return miopenRunSolution(handle,solution.solution.get(),3,args,workspace.ptr,solution.workspace);
+}
+#endif
 
 bool pointwise(Var* w, const NanoVector& stride, const NanoVector& padding) {
     return w->shape[2] == 1 && w->shape[3] == 1 && stride[0] == 1 && stride[1] == 1
@@ -446,7 +575,13 @@ void choose_method(Plan& plan, miopenHandle_t handle, MiopenDirection direction,
         (direction == MiopenDirection::Forward ? gemm_forward_supported(x,w,y,stride,padding)
         : direction == MiopenDirection::BackwardData ? pointwise(w,stride,padding)
         : gemm_weights_supported(x,w,y,stride,padding));
-    if (plan.candidates.size() == 1 && !gemm_supported) return;
+#ifdef JT_MIOPEN_HAS_FIND2
+    auto tuned = search_solution(handle,direction,x,w,y,stride,padding,dilation,groups);
+    const bool has_tuned = bool(tuned.solution);
+#else
+    constexpr bool has_tuned = false;
+#endif
+    if (plan.candidates.size() == 1 && !gemm_supported && !has_tuned) return;
 
     Events events;
     check_hip(hipEventCreate(&events.start), "hipEventCreate");
@@ -481,12 +616,26 @@ void choose_method(Plan& plan, miopenHandle_t handle, MiopenDirection direction,
             plan.selected = candidate;
         }
     }
+#ifdef JT_MIOPEN_HAS_FIND2
+    if (has_tuned) {
+        float elapsed = measure([&] { return launch_tuned(handle,tuned,x,w,y); }, true);
+        LOGvv << "MIOpen Normal Find candidate" << int(direction) << x->shape << w->shape
+              << tuned.workspace << elapsed << "vs" << best;
+        if (elapsed < best * .95f) {
+            best = elapsed;
+            plan.tuned = std::move(tuned);
+        }
+    }
+#endif
     if (gemm_supported) {
         float gemm = measure([&] {
             launch_alternative(direction,x,w,y,stride,padding,dilation,stream);
             return miopenStatusSuccess;
         }, false);
         plan.use_gemm = gemm < best * .9f;
+#ifdef JT_MIOPEN_HAS_FIND2
+        if (plan.use_gemm) plan.tuned.solution.reset();
+#endif
     }
     LOGvv << "MIOpen convolution selected" << int(direction) << x->shape << w->shape
           << plan.selected.id << plan.selected.workspace << best << "GEMM" << plan.use_gemm;
@@ -562,6 +711,10 @@ bool try_miopen_conv(Var* x, Var* weight, Var* y, MiopenDirection direction,
         choose_method(*plan,handle,direction,x,weight,y,stride,padding,dilation,stream,groups);
     if (plan->use_gemm)
         launch_alternative(direction,x,weight,y,stride,padding,dilation,stream);
+#ifdef JT_MIOPEN_HAS_FIND2
+    else if (plan->tuned.solution)
+        check_miopen(launch_tuned(handle,plan->tuned,x,weight,y), "miopenRunSolution");
+#endif
     else
         check_miopen(launch_miopen(handle,plan->descriptors,direction,plan->selected,x,weight,y),
                      "MIOpen convolution immediate launch");
