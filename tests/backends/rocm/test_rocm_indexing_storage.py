@@ -1039,7 +1039,19 @@ from _helpers.rocm import native_rocm
 @pytest.mark.parametrize('width', [63, 193, 511, 1001, 1307, 2051])
 @pytest.mark.parametrize('index_dtype', ['int32', 'int64'])
 def test_rocprim_argsort_keys_and_indices(dtype, descending, width, index_dtype):
-    raw = np.random.default_rng(112).integers(-20, 21, size=(3, width)).astype(
+    _check_rocprim_argsort_keys_and_indices(dtype, descending, width, index_dtype, 3)
+
+
+@pytest.mark.parametrize('dtype', ['float16', 'bfloat16', 'float32', 'int32'])
+@pytest.mark.parametrize('descending', [False, True])
+@pytest.mark.parametrize('width', [7, 13, 29])
+@pytest.mark.parametrize('index_dtype', ['int32', 'int64'])
+def test_rocprim_wave_sort_keys_and_indices(dtype, descending, width, index_dtype):
+    _check_rocprim_argsort_keys_and_indices(dtype, descending, width, index_dtype, 1031)
+
+
+def _check_rocprim_argsort_keys_and_indices(dtype, descending, width, index_dtype, rows):
+    raw = np.random.default_rng(112).integers(-20, 21, size=(rows, width)).astype(
         'float32' if dtype == 'bfloat16' else dtype)
     if dtype.startswith('int'):
         limits = np.iinfo(dtype)
@@ -1089,6 +1101,29 @@ def test_rocprim_argsort_outer_axis_value_gradient():
     np.put_along_axis(expected, order, weights, axis=0)
     np.testing.assert_array_equal(indices.numpy(), order)
     np.testing.assert_array_equal(grad.numpy(), expected)
+
+
+@pytest.mark.parametrize('dim', [1, 3, 7, 8, 9])
+@pytest.mark.parametrize('keys,offset', [(512, 0), (516, 1), (513, 0)])
+def test_rocm_cdist_packed_keys_and_scalar_fallback(dim, keys, offset):
+    from jittor.backends.rocm.kernels import distance
+    rng = np.random.default_rng(53)
+    # Odd query count and partial key tile; a dense offset view must not
+    # be passed to the aligned vector load path.
+    a = rng.standard_normal((2, 257, dim), dtype=np.float32)
+    b = rng.standard_normal((2, keys, dim), dtype=np.float32)
+    a[:, 0] = b[:, 0]
+    a[0, 1, 0] = np.inf
+    b[1, 2, 0] = np.nan
+    with jt.no_grad(), jt.flag_scope(backend_fallback='error', auto_graph_replay=0):
+        x = jt.array(a).sync()
+        y = jt.array(np.concatenate((np.zeros(offset, np.float32), b.ravel()))).sync()
+        y = y[offset:].reshape(b.shape)
+        assert distance.supported(x, y)
+        out = distance.cdist_l2(x, y)
+        _check_device(out)
+        expected = np.sqrt(np.sum((a[:, :, None, :] - b[:, None, :, :])**2, axis=-1))
+        np.testing.assert_allclose(out.numpy(), expected, rtol=2e-6, atol=1e-6, equal_nan=True)
 
 
 def test_hipfft_plan_cache_distinguishes_normalization():

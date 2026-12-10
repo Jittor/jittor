@@ -118,6 +118,38 @@ __global__ static void hip_cdist_short_flat(const T* x,const T* y,T* out,I p,I r
     }
 }
 
+// Four consecutive keys per lane permit aligned 16-byte loads and stores
+// even for odd feature widths. Keep two query rows in a tile: the key
+// registers are reused without sacrificing parallelism or occupancy.
+template<int D>
+__global__ __launch_bounds__(128) static void hip_cdist_packed(
+        const float* x,const float* y,float* out,uint32_t p,uint32_t r) {
+    const uint32_t key=(blockIdx.x*128+threadIdx.x)*4;
+    const uint32_t first=blockIdx.y*2, batch=blockIdx.z;
+    if(key<r) {
+        float ys[4*D];
+        const float* yp=y+(batch*r+key)*D;
+        __builtin_memcpy(ys,__builtin_assume_aligned(yp,16),sizeof(ys));
+        #pragma unroll
+        for(int q=0;q<2;++q) if(first+q<p) {
+            float sum[4]={};
+            #pragma unroll
+            for(int d=0;d<D;++d) {
+                const float v=x[(batch*p+first+q)*D+d];
+                #pragma unroll
+                for(int k=0;k<4;++k) {
+                    const float delta=v-ys[k*D+d];
+                    sum[k]+=delta*delta;
+                }
+            }
+            #pragma unroll
+            for(int k=0;k<4;++k) sum[k]=sqrtf(sum[k]);
+            __builtin_memcpy(__builtin_assume_aligned(out+(batch*p+first+q)*r+key,16),sum,16);
+        }
+    }
+    return;
+}
+
 template<class T,class I,class B>
 __global__ static void hip_cdist_wide(const T* x,const T* y,T* out,I pairs,
                                       I p,I r,I dim,B desc) {
@@ -141,8 +173,8 @@ __global__ static void hip_cdist_wide(const T* x,const T* y,T* out,I pairs,
 '''
 
 
-@lru_cache(maxsize=4)
-def _source(broadcast, wide_index):
+@lru_cache(maxsize=8)
+def _source(broadcast, wide_index, fp32):
     desc = r'''
     CdistBatches<Index> desc{};
     int ax=in0->shape.size()-3, ay=in1->shape.size()-3;
@@ -164,13 +196,26 @@ def _source(broadcast, wide_index):
     flat_cases = '\n'.join(
         f'case {d}: hip_cdist_short_flat<{d}><<<grid,128>>>(in0_p,in1_p,out0_p,p,r,tiles,key_tiles,blocks,desc); break;'
         for d in range(1, 17))
+    packed = ''
+    if fp32 and not broadcast and not wide_index:
+        packed_cases = '\n'.join(
+            f'case {d}: hip_cdist_packed<{d}><<<grid,128>>>(in0_p,in1_p,out0_p,p,r); break;'
+            for d in range(1, 9))
+        packed = r'''
+    if(dim<=8 && r%%4==0 && pairs>=262144 && r>=128 && (p+1)/2<=65535 && batch<=65535
+            && (reinterpret_cast<uintptr_t>(in1_p)&15)==0
+            && (reinterpret_cast<uintptr_t>(out0_p)&15)==0) {
+        dim3 grid((r+511)/512,(p+1)/2,batch);
+        switch(dim) { %s }
+    } else
+    ''' % packed_cases
     return r'''
     using Index = %s;
     Index p=in0->shape[in0->shape.size()-2], r=in1->shape[in1->shape.size()-2];
     Index dim=in0->shape[in0->shape.size()-1];
     Index pairs=out0->num, batch=pairs/(p*r), tiles=(p+3)/4, key_tiles=(r+127)/128;
     %s
-    if(dim<=16 && tiles<=65535 && batch<=65535) {
+    %s if(dim<=16 && tiles<=65535 && batch<=65535) {
         dim3 grid(key_tiles,tiles,batch);
         switch(dim) { %s }
     } else if(dim<=16) {
@@ -182,7 +227,7 @@ def _source(broadcast, wide_index):
         hip_cdist_wide<<<grid,128>>>(in0_p,in1_p,out0_p,pairs,p,r,dim,desc);
     }
     CHECK(hipGetLastError()==hipSuccess);
-    ''' % ('uint64_t' if wide_index else 'uint32_t', desc, short_cases, flat_cases)
+    ''' % ('uint64_t' if wide_index else 'uint32_t', desc, packed, short_cases, flat_cases)
 
 
 def cdist_l2(x, y):
@@ -191,4 +236,4 @@ def cdist_l2(x, y):
         return None
     shape, broadcast, wide_index = geometry
     return _stop_grad_outputs(jt.code(shape, x.dtype, [x, y], backend='rocm',
-                                      cuda_header=_HEADER, cuda_src=_source(broadcast, wide_index)))
+                                      cuda_header=_HEADER, cuda_src=_source(broadcast, wide_index, dtype_name(x.dtype) == 'float32')))

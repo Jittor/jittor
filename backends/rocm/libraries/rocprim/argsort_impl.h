@@ -70,6 +70,43 @@ __global__ __launch_bounds__(Threads) void block_sort_rows(const Key* input, con
     return;
 }
 
+// Very short rows can share a workgroup without LDS or radix passes. The
+// original column is the secondary key, including for NaNs, signed zeros
+// and the maximum-key padding, so this is a stable permutation.
+template<class Key, int Width>
+__global__ __launch_bounds__(256) void wave_sort_rows(const Key* input, const void* input_indices,
+    int rows, int width, Key* values, void* indices, Key infinity, bool index64, bool descending) {
+    const unsigned row = blockIdx.x * (256 / Width) + threadIdx.x / Width;
+    const unsigned lane = threadIdx.x % Width;
+    if (row < unsigned(rows)) {
+        const unsigned base = row * width;
+        Key key = lane < unsigned(width) ? sort_key(input[base + lane], infinity, descending) : Key(-1);
+        unsigned column = lane;
+        #pragma unroll
+        for (int size = 2; size <= Width; size *= 2) {
+            #pragma unroll
+            for (int stride = size / 2; stride; stride /= 2) {
+                const Key other_key = Key(__shfl_xor(unsigned(key), stride, Width));
+                const unsigned other_column = __shfl_xor(column, stride, Width);
+                const bool less = other_key < key || (other_key == key && other_column < column);
+                if (less == (((lane & size) == 0) == ((lane & stride) == 0))) {
+                    key = other_key;
+                    column = other_column;
+                }
+            }
+        }
+        if (lane < unsigned(width)) {
+            const int64_t source_column = index64
+                ? static_cast<const int64_t*>(input_indices)[base + column]
+                : static_cast<const int32_t*>(input_indices)[base + column];
+            if (index64) static_cast<int64_t*>(indices)[base + lane] = source_column;
+            else static_cast<int32_t*>(indices)[base + lane] = source_column;
+            values[base + lane] = input[base + source_column];
+        }
+    }
+    return;
+}
+
 template<class Key>
 hipError_t launch_block_sort(const void* input, const void* input_indices, int rows,
     int width, void* values, void* indices, Key infinity, bool index64, bool descending, hipStream_t stream) {
@@ -79,6 +116,19 @@ hipError_t launch_block_sort(const void* input, const void* input_indices, int r
     block_sort_rows<Key, Threads, Items><<<rows, Threads, 0, stream>>>( \
         static_cast<const Key*>(input), input_indices, width, \
         static_cast<Key*>(values), indices, infinity, index64, descending)
+    if constexpr (sizeof(Key) <= 4) {
+        if (width <= 32 && rows >= 1024) {
+#define JT_WAVE_SORT(Width) \
+    wave_sort_rows<Key, Width><<<((int64_t(rows) + 256 / Width - 1) / (256 / Width)), 256, 0, stream>>>( \
+        static_cast<const Key*>(input), input_indices, rows, width, \
+        static_cast<Key*>(values), indices, infinity, index64, descending)
+            if (width <= 8) { JT_WAVE_SORT(8); }
+            else if (width <= 16) { JT_WAVE_SORT(16); }
+            else { JT_WAVE_SORT(32); }
+#undef JT_WAVE_SORT
+            return hipGetLastError();
+        }
+    }
     if (width <= 64) { JT_LAUNCH(64, 1); }
     else if (width <= threads) { JT_LAUNCH(threads, 1); }
     else if (width <= threads * 2) { JT_LAUNCH(threads, 2); }
