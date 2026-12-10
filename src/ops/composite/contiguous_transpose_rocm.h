@@ -227,6 +227,35 @@ static bool try_rocm_packed_suffix_transpose(Var* x, Var* y, int end, int64 suff
     return launch_rocm_packed_suffix_transpose<uint32_t>(x, y, g, unsigned(bytes / 4));
 }
 
+// Wide suffixes already contain complete cache-line transactions. Assign
+// one lane per vector and tile the two exchanged axes without an LDS round
+// trip. The 2D grid improves locality in both matrices and eliminates the
+// general coordinate decoder.
+template<int Packs, int Rows, int Columns>
+__global__ __launch_bounds__(Packs * Rows * Columns) static void rocm_wide_suffix_transpose(
+        const uint4* __restrict__ input, uint4* __restrict__ output,
+        DenseTransposeGeometry g) {
+    const unsigned r = blockIdx.y * Rows + threadIdx.x / Packs % Rows;
+    const unsigned c = blockIdx.x * Columns + threadIdx.x / (Rows * Packs);
+    const unsigned p = threadIdx.x % Packs;
+    if (r < g.rows && c < g.columns) {
+        const unsigned base = blockIdx.z * g.rows * g.columns;
+        output[(base + c * g.rows + r) * Packs + p] =
+            input[(base + r * g.columns + c) * Packs + p];
+    }
+    return;
+}
+
+template<int Packs, int Rows, int Columns>
+static bool launch_rocm_wide_suffix_transpose(Var* x, Var* y, DenseTransposeGeometry g) {
+    const dim3 grid((g.columns + Columns - 1) / Columns,
+                    (g.rows + Rows - 1) / Rows, g.batches);
+    if (grid.y > 65535 || grid.z > 65535) return false;
+    rocm_wide_suffix_transpose<Packs, Rows, Columns><<<grid, Packs * Rows * Columns>>>(
+        x->ptr<uint4>(), y->ptr<uint4>(), g);
+    return true;
+}
+
 // Copy complete aligned suffix vectors rather than decoding the same outer
 // coordinates for every scalar lane. Strides are proved on the live view.
 template<int Rank>
@@ -349,6 +378,25 @@ static bool try_rocm_packed_suffix(Var* x, Var* y) {
     // Var::ptr includes storage offsets, including imported allocations.
     if ((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(output)) & 15)
         return false;
+    const int64 packs = suffix / width;
+    if (packs == 8 || packs == 16) {
+        DenseTransposeGeometry g;
+        if (dense_transpose_geometry(x, g, first, suffix, 8)) {
+            if (packs == 8 && launch_rocm_wide_suffix_transpose<8, 4, 4>(x, y, g))
+                return true;
+            if (packs == 16) {
+                // For long rows in the output and power-of-two input row
+                // lengths, a taller tile improves locality. For irregular
+                // row lengths the square tile also avoids reciprocal division.
+                if (!(g.columns & (g.columns - 1))) {
+                    if (g.rows >= 4 * uint64_t(g.columns) &&
+                            launch_rocm_wide_suffix_transpose<16, 8, 2>(x, y, g))
+                        return true;
+                } else if (launch_rocm_wide_suffix_transpose<16, 4, 4>(x, y, g))
+                    return true;
+            }
+        }
+    }
     launch_packed_copy(input, output, extent, strides, Rank, unsigned(x->num / width));
     return true;
 }
