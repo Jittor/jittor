@@ -515,6 +515,9 @@ def _rocm_eager_functionals(tensor_type, parameter_type, dtypes, gelu, layer_nor
     from jittor.backends.rocm.kernels import normalization, fused_softmax_rocm, loss_rows
     from jittor.backends.rocm.kernels import softmax as softmax_provider
 
+    core = jt.core
+    dispatch_dict = vars(dispatch)
+
     def registry_guard(specs):
         # Capture the stock registration objects, not just their names: a
         # scoped override can reuse the provider but change its predicate.
@@ -523,7 +526,7 @@ def _rocm_eager_functionals(tensor_type, parameter_type, dtypes, gelu, layer_nor
             owners = tuple((getattr(e.implementation, '__name__', None),
                             getattr(e.supports, '__name__', None)) for e in entries)
             if (owners != names or any(e.runtime_modes is not None or e.priority != 100
-                    or e.dtypes != allowed_dtypes
+                    or e.dtypes is None or not allowed_dtypes.issubset(e.dtypes)
                     or getattr(e.implementation, '__module__', None) != 'jittor.backends.rocm.kernels'
                     or getattr(e.supports, '__module__', None) != 'jittor.backends.rocm.kernels'
                     for e in entries)):
@@ -542,12 +545,13 @@ def _rocm_eager_functionals(tensor_type, parameter_type, dtypes, gelu, layer_nor
                         eligible = False
                         break
                 epoch = generation
+            flags = jt.flags
             return (eligible and epoch == dispatch.generation
-                    and dispatch.select_kernel is dispatch._NATIVE_SELECT_OWNER
-                    and dispatch.dispatch_context is dispatch._NATIVE_DISPATCH_CONTEXT
-                    and dispatch._NATIVE_SELECT is jt.core._kernel_select
-                    and jt.code is jt._native_code and jt.flags.no_grad
-                    and not jt.flags.amp_reg and not jt.flags.keep_graph
+                    and flags.no_grad and not flags.amp_reg and not flags.keep_graph
+                    and jt.code is jt._native_code
+                    and dispatch_dict['select_kernel'] is dispatch_dict['_NATIVE_SELECT_OWNER']
+                    and dispatch_dict['dispatch_context'] is dispatch_dict['_NATIVE_DISPATCH_CONTEXT']
+                    and dispatch_dict['_NATIVE_SELECT'] is core._kernel_select
                     and not step_capture.tracing())
         return admitted
 
@@ -564,37 +568,53 @@ def _rocm_eager_functionals(tensor_type, parameter_type, dtypes, gelu, layer_nor
         ('nn.softmax', (('_fused_softmax_rocm_softmax', '_softmax_supported'),
                         ('_loss_rows_log_softmax', '_loss_rows_supports_log_softmax')), floating),
     ))
-    kinds = (tensor_type, parameter_type, jt.Var)
+    kinds = (tensor_type, parameter_type, jt.Var, int, float)
     narrow = (dtypes['float16'], dtypes['bfloat16'])
     # Lazy registry wrappers resolve these attributes on every call. Respect
     # replacements of the Python owners as well as registry overrides.
-    gelu_owners = (gelu_provider.gelu, gelu_provider.supported, gelu_provider.supports_training)
-    ln_owners = (normalization.layer_norm, normalization.supports_layer_norm)
-    sm_owners = (fused_softmax_rocm.softmax, fused_softmax_rocm.supported,
-                 fused_softmax_rocm._ordinary_softmax, softmax_provider.supported,
-                 loss_rows.supports_log_softmax)
+    gelu_impl, gelu_support, gelu_training_support = (
+        gelu_provider.gelu, gelu_provider.supported, gelu_provider.supports_training)
+    ln_impl, ln_support = normalization.layer_norm, normalization.supports_layer_norm
+    sm_impl, sm_support, sm_ordinary, sm_ordinary_support, sm_log_support = (
+        fused_softmax_rocm.softmax, fused_softmax_rocm.supported,
+        fused_softmax_rocm._ordinary_softmax, softmax_provider.supported,
+        loss_rows.supports_log_softmax)
+    # Capture launchers once, but continue to honor replacement of the core
+    # entry points themselves by checking their identity before calling.
+    launch_gelu = core._rocm_eager_gelu
+    launch_ln = core._rocm_eager_layer_norm
+    launch_sm = core._rocm_eager_softmax
 
     @wraps(gelu)
     def direct_gelu(x, approximate='none'):
         if (type(x) is tensor_type and type(approximate) is str and approximate == 'tanh'
-                and x.placement_backend == 3 and gelu_admitted() and x.is_finished
-                and x.dtype in narrow
-                and gelu_owners == (gelu_provider.gelu, gelu_provider.supported, gelu_provider.supports_training)):
-            result = jt.core._rocm_eager_gelu(x, True)
+                and x.placement_backend == 3 and x.is_finished and x.dtype in narrow
+                and gelu_admitted()
+                and gelu_provider.gelu is gelu_impl and gelu_provider.supported is gelu_support
+                and gelu_provider.supports_training is gelu_training_support
+                and core._rocm_eager_gelu is launch_gelu):
+            result = launch_gelu(x, True)
             if result is not None:
                 return result
         return gelu(x, approximate=approximate)
 
     @wraps(layer_norm)
     def direct_layer_norm(x, normalized_shape, weight=1, bias=0, eps=1e-5, elementwise_affine=True):
-        if (type(x) is tensor_type and x.placement_backend == 3 and ln_admitted() and x.is_finished
+        if (elementwise_affine is True and type(x) is tensor_type
+                and x.placement_backend == 3 and x.is_finished
                 and type(normalized_shape) in (tuple, list)
-                and all(type(d) is int and 0 < d <= 4096 for d in normalized_shape)
+                and (len(normalized_shape) == 1 and type(normalized_shape[0]) is int
+                     and 0 < normalized_shape[0] <= 4096
+                     or len(normalized_shape) > 1
+                     and all(type(d) is int and 0 < d <= 4096 for d in normalized_shape))
                 and type(eps) in (int, float) and math.isfinite(eps)
-                and (weight is None or type(weight) in kinds or type(weight) in (int, float))
-                and (bias is None or type(bias) in kinds or type(bias) in (int, float))
-                and ln_owners == (normalization.layer_norm, normalization.supports_layer_norm)):
-            result = jt.core._rocm_eager_layer_norm(x, normalized_shape, weight, bias, eps)
+                and (weight is None or type(weight) in kinds)
+                and (bias is None or type(bias) in kinds)
+                and ln_admitted()
+                and normalization.layer_norm is ln_impl
+                and normalization.supports_layer_norm is ln_support
+                and core._rocm_eager_layer_norm is launch_ln):
+            result = launch_ln(x, normalized_shape, weight, bias, eps)
             if result is not None:
                 # The provider publishes this offer for a subsequent modulated
                 # normalization. Keep the same provenance for scalar affine.
@@ -609,11 +629,14 @@ def _rocm_eager_functionals(tensor_type, parameter_type, dtypes, gelu, layer_nor
     def direct_softmax(input, dim=-1, _stacklevel=3, dtype=None):
         if (dtype is None and type(input) is tensor_type and type(dim) is int
                 and -(1 << 63) <= dim < (1 << 63) and input.placement_backend == 3
-                and sm_admitted() and input.is_finished
-                and sm_owners == (fused_softmax_rocm.softmax, fused_softmax_rocm.supported,
-                                  fused_softmax_rocm._ordinary_softmax, softmax_provider.supported,
-                                  loss_rows.supports_log_softmax)):
-            result = jt.core._rocm_eager_softmax(input, dim, False)
+                and input.is_finished and sm_admitted()
+                and fused_softmax_rocm.softmax is sm_impl
+                and fused_softmax_rocm.supported is sm_support
+                and fused_softmax_rocm._ordinary_softmax is sm_ordinary
+                and softmax_provider.supported is sm_ordinary_support
+                and loss_rows.supports_log_softmax is sm_log_support
+                and core._rocm_eager_softmax is launch_sm):
+            result = launch_sm(input, dim, False)
             if result is not None:
                 return result
         return softmax(input, dim, _stacklevel, dtype)

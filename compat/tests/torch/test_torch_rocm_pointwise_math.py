@@ -93,6 +93,20 @@ def test_rocm_functional_eager_registry_and_code_guards(name, op, dtype, monkeyp
             with jt.flag_scope(keep_graph=1):
                 f(x, **kwargs).sync()
                 assert calls == [True, True]
+            from jittor._runtime import step_capture
+            with monkeypatch.context() as patch:
+                patch.setattr(step_capture, 'tracing', lambda: True)
+                f(x, **kwargs).sync()
+                assert calls == [True, True, True]
+            module, attribute = {'gelu': (gelu, 'gelu'),
+                                 'layer_norm': (normalization, 'layer_norm'),
+                                 'softmax': (fused_softmax_rocm, 'softmax')}[name]
+            with monkeypatch.context() as patch:
+                patch.setattr(module, attribute, lambda *a, **kw: sentinel)
+                assert f(x, **kwargs) is sentinel
+            if name == 'layer_norm':
+                f(x, **kwargs, elementwise_affine=False).sync()
+                assert calls == [True, True, True, True]
         finally:
             sys.setprofile(previous)
         for result in (restored, fallback):

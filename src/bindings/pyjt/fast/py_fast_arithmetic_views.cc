@@ -375,20 +375,31 @@ PyObject* rocm_plain_binary(PyObject* self, PyObject* other) {
             || Py_TYPE(self)->tp_getattro != PyObject_GenericGetAttr
             || !GET_INITED_FLAG(VarHolder, 1, self) || !GET_INITED_FLAG(VarHolder, 1, other))
         return none();
-    // Do not bypass a dynamically installed lookup or fusion offer. Most
-    // intermediates have no attributes; externally mutable ones do not qualify.
+    // A factory's external-mutation marker is not a fusion offer. The native
+    // operator still observes storage history, so it need not take the slow
+    // Python offer scan merely because this marker is present.
     for (auto* obj : {self, other}) {
         auto** dict = _PyObject_GetDictPtr(obj);
-        if (dict && *dict && PyDict_GET_SIZE(*dict)) return none();
+        if (dict && *dict && PyDict_GET_SIZE(*dict)
+                && !(PyDict_GET_SIZE(*dict) == 1
+                    && PyDict_GetItem(*dict, ext_mutable_key) == Py_True)) return none();
     }
-    // Class-level offers are also observable by the Python fallback.
-    for (auto* key : add_offers)
-        if (_PyType_Lookup(Py_TYPE(self), key)) return none();
-    for (auto* key : mul_offers)
-        if (_PyType_Lookup(Py_TYPE(self), key)) return none();
-    static auto* nhwc_key = PyUnicode_InternFromString("_jt_nhwc_norm");
-    if (_PyType_Lookup(Py_TYPE(self), rotate_half_key)
-            || _PyType_Lookup(Py_TYPE(self), nhwc_key)) return none();
+    // CPython invalidates a type's version tag on class or base-class writes.
+    // Cache only the absence of class-level fusion offers, never instance
+    // state or operand eligibility.
+    static unsigned int clean_version = 0;
+    auto* type = Py_TYPE(self);
+    if (!clean_version || !PyType_HasFeature(type, Py_TPFLAGS_VALID_VERSION_TAG)
+            || clean_version != type->tp_version_tag) {
+        for (auto* key : add_offers)
+            if (_PyType_Lookup(type, key)) return none();
+        for (auto* key : mul_offers)
+            if (_PyType_Lookup(type, key)) return none();
+        static auto* nhwc_key = PyUnicode_InternFromString("_jt_nhwc_norm");
+        if (_PyType_Lookup(type, rotate_half_key) || _PyType_Lookup(type, nhwc_key)) return none();
+        if (PyType_HasFeature(type, Py_TPFLAGS_VALID_VERSION_TAG))
+            clean_version = type->tp_version_tag;
+    }
     GraphEntryScope entry{true};
     auto* a = GET_RAW_PTR(VarHolder, self)->var;
     auto* b = GET_RAW_PTR(VarHolder, other)->var;
