@@ -4,7 +4,7 @@ import math
 
 import jittor as jt
 from jittor._core.dtypes import dtype_name
-from jittor._runtime.backend_libraries import get_library_ops
+from jittor._runtime.backend_libraries import get_library, get_library_ops
 from jittor._runtime.core_api import _output_requires_grad, _stop_grad_outputs
 
 
@@ -39,11 +39,18 @@ def _execute(value, dim, length, norm, inverse):
     rows, restore = _to_last(value, dim)
     if not rows._storage_is_contiguous():
         rows = rows.contiguous()
-    output = get_library_ops('hipfft').hipfft_real(rows, length, inverse)
+    scale = 1.0
     if norm == 'ortho':
-        output = output * (1.0 / math.sqrt(length))
+        scale = 1.0 / math.sqrt(length)
     elif (inverse and norm in (None, 'backward')) or (not inverse and norm == 'forward'):
-        output = output * (1.0 / length)
+        scale = 1.0 / length
+    ops = get_library_ops('hipfft')
+    if scale != 1.0 and get_library('hipfft').hipfft_has_plan_scale():
+        output = ops.hipfft_real(rows, length, inverse, scale)
+    else:
+        output = ops.hipfft_real(rows, length, inverse)
+        if scale != 1.0:
+            output = output * scale
     if restore is not None:
         output = output.permute(*restore)
     return _stop_grad_outputs(output)

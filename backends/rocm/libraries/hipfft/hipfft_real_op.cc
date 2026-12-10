@@ -1,3 +1,4 @@
+#ifdef IS_ROCM
 #include "hipfft_real_op.h"
 #include "core/executor.h"
 #include "core/var.h"
@@ -7,6 +8,7 @@
 #include <hipfft/hipfft.h>
 #include <climits>
 #include <cstdio>
+#include <dlfcn.h>
 #include <list>
 #include <mutex>
 #include <tuple>
@@ -25,7 +27,14 @@ void check_hip(hipError_t status, const char* call) {
 
 // Cache handle metadata only. The executor's ordered temporary allocator owns
 // all work areas, so varying batch sizes do not retain device memory in plans.
-using PlanKey = std::tuple<int, hipStream_t, int, int, bool>;
+using PlanKey = std::tuple<int, hipStream_t, int, int, bool, double>;
+
+// Older hipFFT SDKs do not export the optional plan normalization API.
+using ScalePlan = hipfftResult (*)(hipfftHandle, double);
+ScalePlan scale_plan() {
+    static const auto fn = reinterpret_cast<ScalePlan>(dlsym(RTLD_DEFAULT, "hipfftExtPlanScaleFactor"));
+    return fn;
+}
 struct Plan {
     PlanKey key;
     hipfftHandle handle{};
@@ -80,6 +89,11 @@ struct Plans {
         auto plan = std::make_unique<Plan>(key);
         check_fft(hipfftCreate(&plan->handle), "hipfftCreate");
         check_fft(hipfftSetAutoAllocation(plan->handle, 0), "hipfftSetAutoAllocation");
+        const double scale = std::get<5>(key);
+        if (scale != 1.0) {
+            USER_CHECK(scale_plan()) << "hipFFT plan normalization is unavailable";
+            check_fft(scale_plan()(plan->handle, scale), "hipfftExtPlanScaleFactor");
+        }
         const auto type = std::get<4>(key) ? HIPFFT_C2R : HIPFFT_R2C;
         check_fft(hipfftMakePlan1d(plan->handle, std::get<2>(key), type, std::get<3>(key),
                                  &plan->work_bytes), "hipfftMakePlan1d");
@@ -96,8 +110,10 @@ Plans& plans() {
 
 } // namespace
 
-HipfftRealOp::HipfftRealOp(Var* input, int length, bool inverse)
-    : input(input), length(length), inverse(inverse) {
+bool hipfft_has_plan_scale() { return scale_plan() != nullptr; }
+
+HipfftRealOp::HipfftRealOp(Var* input, int length, bool inverse, double scale)
+    : input(input), length(length), inverse(inverse), scale(scale) {
     USER_CHECK(runtime_flag_no_grad() || input->is_stop_grad() || input->flag(VarFlags::_requires_grad_disabled))
         << "hipFFT real transform has no autograd kernel";
     USER_CHECK(input->dtype() == (inverse ? ns_complex64 : ns_float32))
@@ -132,7 +148,7 @@ void HipfftRealOp::run() {
     const int rows = input->num / width;
     auto& cache = plans();
     std::lock_guard<std::mutex> lock(cache.mutex);
-    auto& plan = cache.get(PlanKey{device, stream, length, rows, inverse});
+    auto& plan = cache.get(PlanKey{device, stream, length, rows, inverse, scale});
     auto* allocator = runtime_executor().temp_allocator;
     Allocation work(allocator, plan.work_bytes);
     if (plan.work_bytes)
@@ -152,3 +168,4 @@ void HipfftRealOp::run() {
 }
 
 } // namespace jittor
+#endif // IS_ROCM

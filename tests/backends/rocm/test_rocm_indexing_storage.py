@@ -839,6 +839,22 @@ def test_full_join_mean_remains_lazy(kind, axis):
         assert concatenation.join_mean(joined, divisor=joined.numel()) is None
 
 
+def test_full_join_mean_vector_tiles_and_tail():
+    rng = np.random.default_rng(736)
+    # Mix aligned full tiles with partial tiles from unequal input lengths.
+    raw = [rng.normal(size=n).astype(np.float32) for n in (16384, 8195, 12289)]
+    with jt.no_grad(), jt.flag_scope(backend_fallback='error', auto_graph_replay=0):
+        xs = [jt.array(a).sync() for a in raw]
+        joined = concatenation.concat(xs, 0)
+        assert joined is not None
+        reduced = concatenation.join_mean(joined, divisor=joined.numel())
+        assert reduced is not None and not joined.is_finished
+        _check_device(reduced)
+        np.testing.assert_allclose(reduced.item(), np.concatenate(raw).mean(dtype=np.float64),
+                                   rtol=2e-6, atol=2e-8)
+        np.testing.assert_array_equal(joined.numpy(), np.concatenate(raw))
+
+
 @pytest.mark.parametrize('pattern,expected', [('posinf', np.inf), ('neginf', -np.inf),
                                              ('opposite', np.nan), ('nan', np.nan)])
 def test_full_join_mean_propagates_nonfinite(pattern, expected):
@@ -1073,6 +1089,27 @@ def test_rocprim_argsort_outer_axis_value_gradient():
     np.put_along_axis(expected, order, weights, axis=0)
     np.testing.assert_array_equal(indices.numpy(), order)
     np.testing.assert_array_equal(grad.numpy(), expected)
+
+
+def test_hipfft_plan_cache_distinguishes_normalization():
+    from jittor._runtime.backend_libraries import get_library_ops
+    from jittor.backends.rocm.kernels import real_fft
+    if get_library_ops('hipfft') is None:
+        pytest.skip('hipFFT SDK not installed')
+    rng = np.random.default_rng(982)
+    with jt.no_grad(), jt.flag_scope(backend_fallback='error', auto_graph_replay=0):
+        for norm in ('backward', 'ortho', 'forward', 'backward', 'forward', 'ortho'):
+            raw = rng.standard_normal((5, 127), dtype=np.float32)
+            x = jt.array(raw).sync()
+            z = real_fft.rfft(x, norm=norm)
+            _check_device(z)
+            expected = np.fft.rfft(raw, norm=norm)
+            original = z.numpy().copy()
+            np.testing.assert_allclose(original, expected, rtol=3e-5, atol=3e-5)
+            y = real_fft.irfft(z, n=127, norm=norm)
+            _check_device(y)
+            np.testing.assert_allclose(y.numpy(), raw, rtol=3e-5, atol=3e-5)
+            np.testing.assert_array_equal(z.numpy(), original)
 
 
 def test_rocprim_uniform_sort_handles_empty_batch_and_empty_axis():
