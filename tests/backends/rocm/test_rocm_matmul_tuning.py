@@ -98,6 +98,44 @@ def test_fp32_matmul_graph_replay(batch, rows, cols, inner, trans_b, primed):
             jt.core.graph_release(graph)
 
 
+@pytest.mark.parametrize('primed', [False, True])
+def test_large_strict_fp32_bias_graph_replay(primed):
+    ops = get_library_ops('hipblas')
+    if not hasattr(ops, 'hipblas_linear_bias'):
+        pytest.skip('optional hipBLASLt not installed')
+    # Both keys exceed the old 2**31 work cutoff. Cancellation exposes
+    # any loss of low operand bits, independently of the chosen sum tree.
+    rows, cols, inner = (2304 if primed else 2320), 1536, 768
+    a = np.zeros((rows, inner), 'float32')
+    b = np.zeros((cols, inner), 'float32')
+    a[:, :2] = (1, -1)
+    b[:, :2] = (1 + 2**-15, 1)
+    shift = (np.arange(cols, dtype='float32') % 31 - 15) / 128
+
+    with jt.no_grad(), jt.flag_scope(float32_matmul_precision='highest', auto_graph_replay=0):
+        x, w, bias = map(jt.array, (a, b, shift))
+        linear = ops.hipblas_linear_bias
+        for _ in range(3 if primed else 1):
+            _device_equal(linear(x, w, bias), np.broadcast_to(shift + 2**-15, (rows, cols)))
+        jt.sync_all(True)
+        assert jt.core.graph_capture_begin()
+        try:
+            out = linear(x, w, bias)
+            jt.sync([out], False, False)
+        finally:
+            graph = jt.core.graph_capture_end()
+        assert graph, jt.core.graph_capture_refusal()
+        try:
+            for i in range(1, 4):
+                x._copy_into(jt.array(a * i))
+                bias._copy_into(jt.array(shift - i / 64))
+                jt.core.graph_launch(graph)
+                expected = np.broadcast_to(shift - i / 64 + i * 2**-15, (rows, cols))
+                _device_equal(out.clone(), expected)
+        finally:
+            jt.core.graph_release(graph)
+
+
 @pytest.mark.parametrize('batch,rows,cols,inner,trans_a,trans_b', [
     ((), 768, 1024, 768, False, True),
     ((4,), 512, 512, 512, False, False),

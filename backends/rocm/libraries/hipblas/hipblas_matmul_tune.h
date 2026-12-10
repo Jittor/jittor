@@ -27,7 +27,10 @@ struct Gemm {
 
 namespace detail {
 constexpr uint64_t workspace_limit = 64 << 20;
-constexpr int candidate_limit = 16;
+// On gfx928 the FP32 heuristic list may place faster scratch-free tiles
+// beyond the first sixteen entries. Keep the same bounded workspace and
+// very-large-product policy while admitting a few more ordinary candidates.
+constexpr int candidate_limit = 20;
 constexpr size_t plan_limit = 128;
 
 enum class Algorithm { Sgemm, GemmEx, Lt, SplitColumns };

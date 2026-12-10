@@ -77,6 +77,7 @@ struct Plan {
     int count = 0, selected = -1;
     uint64_t last_use = 0;
     bool observed = false, settled = false;
+    bool unfused_ex = false;
 
     ~Plan() {
         if (desc) hipblasLtMatmulDescDestroy(desc);
@@ -98,12 +99,15 @@ struct DeviceState {
     std::map<PlanKey, std::unique_ptr<Plan>> plans;
     // Keep plain GEMMs from evicting already-tuned mixed and fused plans.
     std::map<PlanKey, std::unique_ptr<Plan>> plain_plans;
+    // Strict FP32 bias tuning must not evict narrow/mixed-output plans.
+    std::map<PlanKey, std::unique_ptr<Plan>> fp32_bias_plans;
     uint64_t calls = 0;
     bool gfx928 = false;
 
     ~DeviceState() {
         plans.clear();
         plain_plans.clear();
+        fp32_bias_plans.clear();
         if (handle) hipblasLtDestroy(handle);
     }
 };
@@ -208,9 +212,10 @@ bool submit(hipblasLtHandle_t handle, Plan& p, const Gemm& g, int index,
     return true;
 }
 
-void gemm_ex(int device, const Gemm& g) {
+bool gemm_ex(int device, const Gemm& g) {
     const float alpha = 1, beta = 0;
-    const auto type = g.input == HIP_R_16BF ? hipblas_gemm_types::bf16 : hipblas_gemm_types::f16;
+    const auto type = g.input == HIP_R_32F ? hipblas_gemm_types::f32
+        : (g.input == HIP_R_16BF ? hipblas_gemm_types::bf16 : hipblas_gemm_types::f16);
     const auto output = g.output == HIP_R_32F ? hipblas_gemm_types::f32 : type;
     const auto handle = hipblas_bind_stream(device);
     const auto status = g.batch ? hipblasGemmStridedBatchedEx(handle, g.ta, g.tb, g.m, g.n, g.k,
@@ -219,7 +224,20 @@ void gemm_ex(int device, const Gemm& g) {
         : hipblasGemmEx(handle, g.ta, g.tb, g.m, g.n, g.k, &alpha, g.a, type, g.lda,
             g.b, type, g.ldb, &beta, g.c, output, g.ldc, hipblas_gemm_types::compute_f32,
             HIPBLAS_GEMM_DEFAULT);
+    // GemmEx is an optional alternative to SGEMM for strict FP32 bias.
+    // Mixed/narrow callers, which rely on GemmEx as their fallback, retain
+    // the existing error handling.
+    if (g.input == HIP_R_32F && unavailable(status)) return false;
     check_hipblas(status, "hipBLASLt GemmEx baseline");
+    return true;
+}
+
+bool fp32_bias_ex(int device, hipStream_t stream, const Gemm& g) {
+    if (!gemm_ex(device, g)) return false;
+    check_hip(hip_linear_bias_f32(static_cast<float*>(g.c),
+        static_cast<const float*>(g.bias), int64(g.m) * g.n, g.m, stream),
+        "hipBLASLt unfused FP32 bias");
+    return true;
 }
 
 struct Timing {
@@ -258,6 +276,7 @@ void tune(DeviceState& state, Plan& p, const Gemm& g, int device, hipStream_t st
     auto workspace = bytes ? Allocation(runtime_executor().temp_allocator, bytes) : Allocation();
     Timing timing;
     const bool fp32_bias = g.input == HIP_R_32F && g.output == HIP_R_32F && g.bias;
+    const bool strict_bias = fp32_bias && g.epilogue == HipblasLtEpilogue::None;
     auto launch_baseline = [&] {
         if (fallback) {
             fallback();
@@ -279,20 +298,46 @@ void tune(DeviceState& state, Plan& p, const Gemm& g, int device, hipStream_t st
         return true;
     };
     float baseline = (fallback || compare_ex || fp32_bias) ? timing.measure(stream, launch_baseline) : 0;
+    auto launch_unfused_ex = [&] { return fp32_bias_ex(device, stream, g); };
     float best = 0.9f * baseline;
     int chosen = -1;
+    // Preserve the original fused heuristic on a near tie. Selecting the
+    // unfused path must pay for its additional launch and output traffic.
     for (int i = 0; i < p.count; ++i) {
         const float elapsed = timing.measure(stream, [&] {
             return submit(state.handle, p, g, i, workspace.ptr, stream);
         });
-        if (elapsed > 0 && (!best || elapsed < best * (chosen < 0 ? 1.f : 0.95f))) {
+        if (elapsed > 0 && ((strict_bias && chosen < 0) || !best
+                || elapsed < best * (chosen < 0 ? 1.f : 0.95f))) {
             best = elapsed;
             chosen = i;
         }
     }
     // Compare against a warm baseline as well, especially on a device that
     // entered the sweep at a lower clock. Keep the incumbent on a near tie.
-    if (compare_ex && g.output == HIP_R_16BF && chosen >= 0) {
+    if (strict_bias) {
+        baseline = std::min(baseline, timing.measure(stream, launch_baseline));
+        const auto ex = timing.measure(stream, launch_unfused_ex);
+        p.unfused_ex = ex > 0 && ex < 0.95f * baseline;
+        const float unfused = p.unfused_ex ? ex : baseline;
+        if (chosen >= 0) {
+            // Retest the winning fused candidate after clocks have settled.
+            const auto warm = timing.measure(stream, [&] {
+                return submit(state.handle, p, g, chosen, workspace.ptr, stream);
+            });
+            // Small products were already tuned against SGEMM, with a
+            // margin in favor of the fallback. For formerly untuned large
+            // products retain the fused incumbent unless unfusing wins.
+            const bool previously_tuned = double(g.m) * g.n * g.k <= (1LL << 31);
+            if (warm <= 0 || (previously_tuned ? warm >= 0.9f * unfused : unfused < 0.9f * warm))
+                chosen = -1;
+            else best = warm;
+        }
+        p.unfused_ex = chosen < 0 && p.unfused_ex;
+        LOGv << "hipBLASLt strict FP32 bias plan" << chosen << "GemmEx" << p.unfused_ex
+             << "geometry" << g.m << g.n << g.k << "SGEMM+bias ms" << baseline / 2
+             << "GemmEx+bias ms" << ex / 2 << "selected ms" << (chosen < 0 ? unfused : best) / 2;
+    } else if (compare_ex && g.output == HIP_R_16BF && chosen >= 0) {
         baseline = std::min(baseline, timing.measure(stream, launch_baseline));
         if (best >= 0.9f * baseline) chosen = -1;
     }
@@ -334,9 +379,13 @@ bool try_gemm(int device, hipStream_t stream, const Gemm& g, bool mixed,
         && g.m >= 512 && g.n >= 512 && g.k >= 512
         && alignment(g.a) == 16 && alignment(g.b) == 16
         && alignment(g.c) == 16 && alignment(g.bias) == 16;
-    const bool tune_plan = activation || (state.gfx928 && sizeable
-        && (g.input != HIP_R_32F || fp32_bias)
-        && (mixed || work <= (1LL << 31) || large_bf16));
+    // The fused FP32 epilogue and ordinary SGEMM can use different kernel
+    // families. In particular, a large output does not guarantee that the
+    // fused kernel wins against SGEMM followed by a bias pass. Measure that
+    // whole alternative even for large projections, on repeated geometries.
+    const bool tune_fp32_bias = state.gfx928 && sizeable && fp32_bias && !activation;
+    const bool tune_plan = activation || tune_fp32_bias || (state.gfx928 && sizeable
+        && g.input != HIP_R_32F && (mixed || work <= (1LL << 31) || large_bf16));
     auto capturing = [&] {
         if (graph_capture_active()) return true;
         hipStreamCaptureStatus capture;
@@ -344,9 +393,10 @@ bool try_gemm(int device, hipStream_t stream, const Gemm& g, bool mixed,
         return capture != hipStreamCaptureStatusNone;
     };
     auto key = key_for(g);
-    auto& plans = plain ? state.plain_plans : state.plans;
+    auto& plans = plain ? state.plain_plans : (tune_fp32_bias ? state.fp32_bias_plans : state.plans);
     auto found = plans.find(key);
     if (found == plans.end()) {
+        if (tune_fp32_bias && (capturing() || plans.size() >= plan_limit)) return false;
         if (plain) {
             // No search on a one-off GEMM or a first encounter in capture.
             // At capacity, keep GemmEx instead of repeatedly retuning evictions.
@@ -355,7 +405,8 @@ bool try_gemm(int device, hipStream_t stream, const Gemm& g, bool mixed,
             return false;
         }
         auto p = std::make_unique<Plan>();
-        build_plan(state, *p, g, large_bf16 ? large_candidate_limit : (tune_plan ? candidate_limit : 4));
+        build_plan(state, *p, g, (large_bf16 || tune_fp32_bias) ? large_candidate_limit
+            : (tune_plan ? candidate_limit : 4));
         if (plans.size() == plan_limit) {
             const auto oldest = std::min_element(plans.begin(), plans.end(),
                 [](const auto& a, const auto& b) { return a.second->last_use < b.second->last_use; });
@@ -373,12 +424,11 @@ bool try_gemm(int device, hipStream_t stream, const Gemm& g, bool mixed,
         if (p.count) tune(state, p, g, device, stream, true, {});
         p.settled = true;
     }
+    if (p.unfused_ex) return fp32_bias_ex(device, stream, g);
     if (p.selected < 0) return false;
     p.set_bias(g.bias);
     if (tune_plan && !p.settled) {
-        hipStreamCaptureStatus capture;
-        check_hip(hipStreamIsCapturing(stream, &capture), "hipBLASLt capture query");
-        if (capture == hipStreamCaptureStatusNone) {
+        if (!capturing()) {
             // Avoid paying for all candidates on one-off biased projections.
             // Mixed-output GEMMs can hit the slow fallback on their first call.
             if (mixed || p.observed) tune(state, p, g, device, stream, mixed, fallback);
@@ -388,10 +438,13 @@ bool try_gemm(int device, hipStream_t stream, const Gemm& g, bool mixed,
         // unmeasured Lt plan. Captured workspace addresses cannot be retuned.
         if (activation && !p.settled) return false;
     }
+    if (p.unfused_ex) return fp32_bias_ex(device, stream, g);
     if (p.selected < 0) return false;
     // Allocate only the already-selected workspace. The executor holds its
     // recorded address for the lifetime of a captured graph.
     const auto bytes = p.candidates[p.selected].workspaceSize;
+    // External recordings do not retain Jittor allocator scratch.
+    if (tune_fp32_bias && bytes && !graph_capture_active() && capturing()) return false;
     auto workspace = bytes ? Allocation(runtime_executor().temp_allocator, bytes) : Allocation();
     return submit(state.handle, p, g, p.selected, workspace.ptr, stream);
 }
