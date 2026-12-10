@@ -809,8 +809,9 @@ _TRAIN_BACKWARD_HEADER = _TRAIN_HEADER + '\nnamespace jittor {\n' + _TRAIN_BACKW
 
 
 # The cached path is specialized by plane geometry, not model identity. Each
-# wave reads a contiguous span of a channel, so the same wave sums provide
-# both affine and group VJPs without another read of x or dy.
+# wave (or power-of-two subwave) reads a contiguous span of a channel, so
+# the same lane sums provide both affine and group VJPs without another
+# read of x or dy.
 _CACHED_TRAIN_HEADER = r'''
 namespace jittor {
 template<int Threads>
@@ -831,21 +832,21 @@ __device__ static float2 cached_train_sum(float2 v, float2* scratch) {
     return v;
 }
 
-template<int Cpg, int Spatial, int Waves>
-__global__ __launch_bounds__(Cpg * Waves * 64) static void gn_cached_train(
+template<int Cpg, int Spatial, int Lanes>
+__global__ __launch_bounds__(Cpg * Lanes) static void gn_cached_train(
         const float* x, const float* w, const float* b, float* stats,
         float* y, int channels, float eps) {
-    constexpr int width = Cpg * Spatial, nth = Cpg * Waves * 64;
-    constexpr int packs = Spatial / (Waves * 256);
-    const int row = blockIdx.x, channel = threadIdx.x / (Waves * 64);
-    const int lane = threadIdx.x % (Waves * 64);
+    constexpr int width = Cpg * Spatial, nth = Cpg * Lanes;
+    constexpr int packs = Spatial / (Lanes * 4);
+    const int row = blockIdx.x, channel = threadIdx.x / Lanes;
+    const int lane = threadIdx.x % Lanes;
     const int base = row * width + channel * Spatial;
     const float anchor = x[row * width];
     float4 values[packs];
     float2 v = {0.f, 0.f};
     #pragma unroll
     for (int i = 0; i < packs; ++i) {
-        float4 p = reinterpret_cast<const float4*>(x + base)[lane + i * Waves * 64];
+        float4 p = reinterpret_cast<const float4*>(x + base)[lane + i * Lanes];
         p.x -= anchor; p.y -= anchor; p.z -= anchor; p.w -= anchor;
         values[i] = p;
         v.x += (p.x + p.y) + (p.z + p.w);
@@ -878,19 +879,19 @@ __global__ __launch_bounds__(Cpg * Waves * 64) static void gn_cached_train(
         p.y = (p.y - center) * inv * scale + shift;
         p.z = (p.z - center) * inv * scale + shift;
         p.w = (p.w - center) * inv * scale + shift;
-        reinterpret_cast<float4*>(y + base)[lane + i * Waves * 64] = p;
+        reinterpret_cast<float4*>(y + base)[lane + i * Lanes] = p;
     }
     return;
 }
 
-template<int Cpg, int Spatial, int Waves>
-__global__ __launch_bounds__(Cpg * Waves * 64) static void gn_cached_grad(
+template<int Cpg, int Spatial, int Lanes>
+__global__ __launch_bounds__(Cpg * Lanes) static void gn_cached_grad(
         const float* x, const float* dy, const float* w, const float* stats,
         float* partial, float* dx, int channels) {
-    constexpr int width = Cpg * Spatial, nth = Cpg * Waves * 64;
-    constexpr int packs = Spatial / (Waves * 256);
-    const int row = blockIdx.x, channel = threadIdx.x / (Waves * 64);
-    const int lane = threadIdx.x % (Waves * 64), wave = threadIdx.x / 64;
+    constexpr int width = Cpg * Spatial, nth = Cpg * Lanes;
+    constexpr int packs = Spatial / (Lanes * 4);
+    const int row = blockIdx.x, channel = threadIdx.x / Lanes;
+    const int lane = threadIdx.x % Lanes;
     const int base = row * width + channel * Spatial;
     const float anchor = x[row * width], center = stats[2 * row], inv = stats[2 * row + 1];
     const float scale = w[(row * Cpg + channel) % channels];
@@ -898,8 +899,8 @@ __global__ __launch_bounds__(Cpg * Waves * 64) static void gn_cached_grad(
     float2 v = {0.f,0.f};
     #pragma unroll
     for (int i = 0; i < packs; ++i) {
-        float4 p = reinterpret_cast<const float4*>(x + base)[lane + i * Waves * 64];
-        float4 d = reinterpret_cast<const float4*>(dy + base)[lane + i * Waves * 64];
+        float4 p = reinterpret_cast<const float4*>(x + base)[lane + i * Lanes];
+        float4 d = reinterpret_cast<const float4*>(dy + base)[lane + i * Lanes];
         p.x = ((p.x-anchor)-center)*inv; p.y = ((p.y-anchor)-center)*inv;
         p.z = ((p.z-anchor)-center)*inv; p.w = ((p.w-anchor)-center)*inv;
         h[i] = p; g[i] = d;
@@ -907,27 +908,29 @@ __global__ __launch_bounds__(Cpg * Waves * 64) static void gn_cached_grad(
         v.y = fmaf(d.x,p.x,v.y); v.y = fmaf(d.y,p.y,v.y);
         v.y = fmaf(d.z,p.z,v.y); v.y = fmaf(d.w,p.w,v.y);
     }
-    for (int offset = 32; offset; offset >>= 1) {
-        v.x += __shfl_down(v.x,offset,64); v.y += __shfl_down(v.y,offset,64);
+    constexpr int Span = Lanes < 64 ? Lanes : 64;
+    for (int offset = Span / 2; offset; offset >>= 1) {
+        v.x += __shfl_down(v.x, offset, Span); v.y += __shfl_down(v.y, offset, Span);
     }
-    __shared__ float2 scratch[nth / 64];
-    if (!(lane % 64)) scratch[wave] = v;
+    __shared__ float2 scratch[nth / Span];
+    const int subgroup = threadIdx.x / Span;
+    if (!(lane % Span)) scratch[subgroup] = v;
     __syncthreads();
     if (!lane) {
-        float2 a = {0.f,0.f};
+        float2 a = {0.f, 0.f};
         #pragma unroll
-        for (int i = 0; i < Waves; ++i) {
-            const float2 p = scratch[channel * Waves + i]; a.x += p.x; a.y += p.y;
+        for (int i = 0; i < Lanes / Span; ++i) {
+            const float2 p = scratch[channel * (Lanes / Span) + i]; a.x += p.x; a.y += p.y;
         }
         partial[2 * (row * Cpg + channel)] = a.x;
         partial[2 * (row * Cpg + channel) + 1] = a.y;
     }
     __syncthreads();
-    if (!(lane % 64)) scratch[wave] = {v.x * scale, v.y * scale};
+    if (!(lane % Span)) scratch[subgroup] = {v.x * scale, v.y * scale};
     __syncthreads();
-    float2 total = {0.f,0.f};
+    float2 total = {0.f, 0.f};
     #pragma unroll
-    for (int i=0;i<nth/64;i++) { total.x += scratch[i].x; total.y += scratch[i].y; }
+    for (int i=0;i<nth/Span;i++) { total.x += scratch[i].x; total.y += scratch[i].y; }
     const float a = total.x / width, b = total.y / width;
     #pragma unroll
     for (int i = 0; i < packs; ++i) {
@@ -936,7 +939,7 @@ __global__ __launch_bounds__(Cpg * Waves * 64) static void gn_cached_grad(
         d.y = inv * (d.y * scale - a - p.y * b);
         d.z = inv * (d.z * scale - a - p.z * b);
         d.w = inv * (d.w * scale - a - p.w * b);
-        reinterpret_cast<float4*>(dx + base)[lane + i * Waves * 64] = d;
+        reinterpret_cast<float4*>(dx + base)[lane + i * Lanes] = d;
     }
     return;
 }
@@ -949,41 +952,51 @@ def _cached_geometry(x, groups):
     cpg = x.shape[1] // groups
     width = cpg * spatial
     if (dtype_name(x.dtype) != 'float32' or x.shape[0] * groups < 128
-            or not 4 <= cpg <= 16 or not 4096 <= width <= 16384
-            or spatial % 256):
+            or not 4 <= cpg <= 32 or not 1024 <= width <= 16384):
         return None
-    # Up to sixteen waves per block and four float4 packs per lane.
-    # For large rows maximize memory-level parallelism; otherwise prefer
-    # smaller blocks, while keeping each channel on whole waves.
-    waves = 1
-    while (cpg * waves * 2 <= 16 and spatial % (512 * waves) == 0
-           and (spatial > 1024 * waves or width >= 8192)):
-        waves *= 2
-    if spatial > 1024 * waves:
+    # Preserve the established whole-wave path for large planes. For
+    # short planes use multiple channels per wave: four adjacent floats
+    # per lane still coalesce, and fewer waves participate in the group
+    # reduction. Keep blocks full and at most four packs per lane.
+    if spatial <= 256 and spatial % 64 == 0 and (cpg & (cpg - 1)) == 0:
+        # Cap short rows at four waves when possible; wider rows benefit
+        # from more lanes to reduce the number of live packs per lane.
+        lane_budget = max(16, 256 // cpg) if width <= 4096 else 32
+        lanes = min(32, lane_budget, spatial // 4)
+        if spatial % (4 * lanes) or cpg * lanes < 64:
+            return None
+    elif cpg <= 16 and width >= 4096 and spatial % 256 == 0:
+        lanes = 64
+        while (cpg * lanes * 2 <= 1024 and spatial % (8 * lanes) == 0
+               and (spatial > 16 * lanes or width >= 8192)):
+            lanes *= 2
+        if spatial > 16 * lanes:
+            return None
+    else:
         return None
     from .triton_causal import _device_arch
     backend, device = jt.core.dispatch_context([x])
     if backend == 'rocm' and device >= 0 and _device_arch(device) == 'gfx928':
-        return cpg, spatial, waves
+        return cpg, spatial, lanes
     return None
 
 
 @lru_cache(maxsize=128)
 def _cached_training_source(geometry, backward):
-    cpg, spatial, waves = geometry
-    threads = cpg * waves * 64
+    cpg, spatial, lanes = geometry
+    threads = cpg * lanes
     if backward:
         header, fallback = _TRAIN_BACKWARD_HEADER, _TRAIN_BACKWARD_LAUNCH
         pointers = 'in0_p, in1_p, in2_p, in3_p, out3_p, out0_p'
         launch = f'''
-        gn_cached_grad<{cpg},{spatial},{waves}><<<rows,{threads}>>>({pointers}, channels);
+        gn_cached_grad<{cpg},{spatial},{lanes}><<<rows,{threads}>>>({pointers}, channels);
         gn_grad_affine<<<channels,128>>>(out3_p, out1_p, out2_p, 1, channels, in0->shape[0]);
         '''
         alignment = ' | reinterpret_cast<uintptr_t>(in1_p)'
     else:
         header, fallback = _TRAIN_FORWARD_HEADER, _TRAIN_FORWARD_LAUNCH
         launch = f'''
-        gn_cached_train<{cpg},{spatial},{waves}><<<rows,{threads}>>>(in0_p, in1_p, in2_p,
+        gn_cached_train<{cpg},{spatial},{lanes}><<<rows,{threads}>>>(in0_p, in1_p, in2_p,
             out2_p, out0_p, channels, float(data["eps"]));
         '''
         alignment = ''

@@ -50,7 +50,10 @@ def test_dense_group_cached_rows(spatial, cpg, offset, silu):
 
 @pytest.mark.parametrize('cpg,spatial,offset', [(4, 1024, 0), (8, 1024, 0),
                                                 (4, 4096, 0), (16, 256, 0),
-                                                (4, 1024, 1), (6, 768, 0)])
+                                                (4, 1024, 1), (6, 768, 0),
+                                                (4, 256, 0), (8, 256, 0),
+                                                (16, 64, 0), (32, 256, 0),
+                                                (32, 256, 1)])
 def test_cached_training_group_gradients(cpg, spatial, offset):
     rng = np.random.default_rng(253)
     batch, groups = 8, 16
