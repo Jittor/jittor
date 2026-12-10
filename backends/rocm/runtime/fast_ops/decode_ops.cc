@@ -301,6 +301,137 @@ PyObject* rocm_fast_sdpa_decode(PyObject* q, PyObject* k, PyObject* v, PyObject*
 #endif
 }
 
+// Reuse the stock single-query provider's prepared source for pending dense
+// operands. Unlike the direct launcher, this builds an ordinary graph node
+// and leaves projections/cache updates lazy.
+PyObject* rocm_pending_sdpa(PyObject* q, PyObject* k, PyObject* v, PyObject* scale,
+                            bool gqa, PyObject* source, PyObject* types) {
+#if defined(IS_ROCM) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+    using namespace compat_fast_detail;
+    if (!eager_active() || !PyCallable_Check(source)) Py_RETURN_NONE;
+    if (!PyTuple_CheckExact(types)) Py_RETURN_NONE;
+    auto* type = Py_TYPE(q);
+    if (type != Py_TYPE(k) || type != Py_TYPE(v)) Py_RETURN_NONE;
+    PyObject* slots = nullptr;
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(types); ++i) {
+        auto* row = PyTuple_GET_ITEM(types, i);
+        if (!PyTuple_CheckExact(row) || PyTuple_GET_SIZE(row) != 2) Py_RETURN_NONE;
+        if (PyTuple_GET_ITEM(row, 0) == reinterpret_cast<PyObject*>(type))
+            slots = PyTuple_GET_ITEM(row, 1);
+    }
+    if (!slots || !PyTuple_CheckExact(slots)) Py_RETURN_NONE;
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(slots); ++i) {
+        auto* slot = PyTuple_GET_ITEM(slots, i);
+        if (!PyTuple_CheckExact(slot) || PyTuple_GET_SIZE(slot) != 2) Py_RETURN_NONE;
+        auto* name = PyTuple_GET_ITEM(slot, 0);
+        auto* expected = PyTuple_GET_ITEM(slot, 1);
+        if (!PyUnicode_CheckExact(name)) Py_RETURN_NONE;
+        auto* actual = _PyType_Lookup(type, name);
+        if (actual != expected && !(actual == nullptr && expected == Py_None)) Py_RETURN_NONE;
+        for (auto* obj : {q, k, v}) {
+            auto** dict = _PyObject_GetDictPtr(obj);
+            if (dict && *dict && PyDict_GetItem(*dict, name)) Py_RETURN_NONE;
+        }
+    }
+    auto* a = plain(q);
+    auto* b = plain(k);
+    auto* c = plain(v);
+    if (!a || !b || !c || a->shape.size() != 4 || b->shape.size() != 4
+            || b->shape != c->shape || a->shape[2] != 1
+            || a->shape[0] != b->shape[0] || a->shape[3] != b->shape[3]
+            || !a->is_contiguous() || !b->is_contiguous() || !c->is_contiguous()
+            || a->storage_offset_bytes || b->storage_offset_bytes || c->storage_offset_bytes)
+        Py_RETURN_NONE;
+    const auto width = a->shape[3], length = b->shape[2], heads = a->shape[1];
+    const auto kv = b->shape[1], batch = a->shape[0];
+    if (width <= 0 || width > 256 || length < 128 || length > 4096
+            || heads <= 0 || kv <= 0 || heads % kv || (!gqa && heads != kv)
+            || batch <= 0 || batch > INT_MAX / heads) Py_RETURN_NONE;
+    const auto dtype = a->dtype();
+    if (float_type(dtype) == Type::None || b->dtype() != dtype || c->dtype() != dtype)
+        Py_RETURN_NONE;
+    // The Python provider can peel an explicit repeat of grouped heads.
+    // Leave that optimization to its owner rather than building a larger
+    // attention graph on the expanded operands.
+    if (!gqa && repeated_source(b) && repeated_source(c)) Py_RETURN_NONE;
+    const double factor = 1.0 / std::sqrt(double(width));
+    if (scale != Py_None) {
+        double val;
+        if (PyFloat_CheckExact(scale)) val = PyFloat_AS_DOUBLE(scale);
+        else if (PyLong_CheckExact(scale)) {
+            val = PyLong_AsDouble(scale);
+            if (PyErr_Occurred()) return nullptr;
+        } else Py_RETURN_NONE;
+        if (!std::isfinite(val) || std::abs(val - factor) > 1e-12) Py_RETURN_NONE;
+    }
+    int device = a->device_id;
+    if (device < 0 || device >= 64 || device != current_device()) Py_RETURN_NONE;
+    auto placement = frontend_placement_request();
+    for (auto* input : {a, b, c}) {
+        if (!input->placement.explicit_backend
+                || input->placement != TensorPlacement(Device{BackendId::Rocm, device})
+                || input->device_id != device || input->storage_stride(3) != 1
+                || (placement.explicit_backend && placement != input->placement)) Py_RETURN_NONE;
+    }
+    static int supported[64]{};
+    if (!supported[device]) {
+        hipDeviceProp_t props{};
+        auto status = hipGetDeviceProperties(&props, device);
+        CHECK(status == hipSuccess) << hipGetErrorString(status);
+        supported[device] = std::strncmp(props.gcnArchName, "gfx928", 6) == 0
+            && (props.gcnArchName[6] == '\0' || props.gcnArchName[6] == ':') ? 1 : -1;
+    }
+    if (supported[device] != 1) Py_RETURN_NONE;
+    const int64 rows = batch * heads;
+    bool split = (length > 512 || rows < 64) && rows * length <= (1 << 23);
+    const int tile = (width + 15) / 16 * 16;
+    const bool exact = width % 16 == 0;
+    using Key = std::tuple<uint32, bool, int, bool>;
+    struct Entry { const string* token; std::shared_ptr<CodeEntrySlot> slot; };
+    static std::map<Key, Entry> entries;
+    static PyObject* source_owner = nullptr;
+    if (!source_owner) {
+        Py_INCREF(source);
+        source_owner = source;
+    }
+    if (source_owner != source) Py_RETURN_NONE;
+    auto key = std::make_tuple(uint32(dtype), split, tile, exact);
+    auto it = entries.find(key);
+    if (it == entries.end()) {
+        PyObjHolder text(PyObject_CallFunction(source, "sOOiO", "none", dtype == ns_float32 ? Py_True : Py_False,
+                                              split ? Py_True : Py_False, tile, exact ? Py_True : Py_False));
+        if (!text.obj) return nullptr;
+        const char* code = PyUnicode_AsUTF8(text.obj);
+        if (!code) return nullptr;
+        if (entries.size() >= 128) entries.clear();
+        it = entries.emplace(key, Entry{&code_source_token("#include <cstdint>\n#include <cmath>\n#include <hip/hip_runtime.h>", code),
+                                        std::make_shared<CodeEntrySlot>()}).first;
+        if (GET_RAW_PTR(VarHolder, q)->var != a || GET_RAW_PTR(VarHolder, k)->var != b
+                || GET_RAW_PTR(VarHolder, v)->var != c) Py_RETURN_NONE;
+    }
+    PyTensorFrontendScope scope(q, nullptr, 0, false);
+    vector<Var*> inputs{GET_RAW_PTR(VarHolder, q)->grad_input(), GET_RAW_PTR(VarHolder, k)->grad_input(),
+                        GET_RAW_PTR(VarHolder, v)->grad_input()};
+    if (inputs[0] != a || inputs[1] != b || inputs[2] != c) Py_RETURN_NONE;
+    static auto build = op_constructor<vector<VarPtr>, vector<NanoVector>&&, vector<NanoString>&&,
+        vector<Var*>&&, const string*, const string*, CodeScalars&&, DataMap&&, string&&,
+        std::shared_ptr<CodeEntrySlot>, vector<string>&&, string&&, vector<string>&&, string&&>("code");
+    vector<NanoVector> shapes{a->shape};
+    vector<NanoString> dtypes{dtype};
+    if (split) {
+        shapes.push_back({rows, length});
+        dtypes.push_back(ns_float32);
+    }
+    auto out = build(std::move(shapes), std::move(dtypes), std::move(inputs), nullptr,
+                     it->second.token, {}, {}, "rocm", it->second.slot, {}, "", {}, "");
+    for (auto& item : out) item->set_stop_grad();
+    return make_py_var_typed(type, std::move(out[0]), true);
+#else
+    (void)q; (void)k; (void)v; (void)scale; (void)gqa; (void)source; (void)types;
+    Py_RETURN_NONE;
+#endif
+}
+
 PyObject* rocm_fast_cat2(PyObject* tensors, int64_t dim) {
 #if defined(IS_ROCM) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
     if (!eager_active() || (concat_selector_state && !concat_selector_unchanged())

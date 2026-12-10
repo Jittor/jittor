@@ -42,6 +42,42 @@ _CONCAT_GEOMETRY = _concatenation._geometry
 _CONCAT_CHANNEL_JOIN = _concatenation._channel_join
 _CONCAT_CL_MIN = _concatenation._CL_MIN_ELEMENTS
 _VAR_NUMEL = jt.Var.numel
+_PENDING = single_query_attention.pending_decode
+_GEOMETRY = single_query_attention._geometry
+_LAUNCH = single_query_attention._launch
+_SOURCE = single_query_attention._source
+_PREPARED = single_query_attention._prepared
+_HEADER = single_query_attention._CODE_HEADER
+_ARCH = single_query_attention._device_arch
+_PENDING_TYPES = None
+_PENDING_NAMES = ('shape', 'ndim', 'dtype', '_storage_strides', '_storage_is_contiguous',
+                  'contiguous', '_producer_name', '__getattribute__', '__torch_function__',
+                  'stop_grad', 'is_finished')
+_COMPILE_CODE = jt.compile_code
+_STOP_GRAD = single_query_attention._stop_grad_outputs
+
+
+def bind_pending_types(tensor_type):
+    import inspect
+    global _PENDING_TYPES
+    _PENDING_TYPES = tuple((t, tuple((name, inspect.getattr_static(t, name, None))
+                                     for name in _PENDING_NAMES))
+                           for t in dict.fromkeys((jt.Var, tensor_type)))
+
+
+def _pending_stock():
+    return (_PENDING_TYPES is not None
+            and single_query_attention.pending_decode is _PENDING
+            and single_query_attention._geometry is _GEOMETRY
+            and single_query_attention._launch is _LAUNCH
+            and single_query_attention._source is _SOURCE
+            and single_query_attention._prepared is _PREPARED
+            and single_query_attention._CODE_HEADER == _HEADER
+            and single_query_attention._device_arch is _ARCH
+            and single_query_attention._stop_grad_outputs is _STOP_GRAD
+            and single_query_attention.SPLIT_MIN_LENGTH == 128
+            and jt.compile_code is _COMPILE_CODE
+            and jt.code is jt._native_code)
 
 
 @lru_cache(maxsize=1)
@@ -112,5 +148,11 @@ def sdpa_decode(q, k, v, mask, causal, scale, gqa, length):
             if out is not None:
                 return out
     if length >= single_query_attention.SPLIT_MIN_LENGTH and mask is None and not causal:
+        if _pending_stock():
+            module = load()
+            if module is not None:
+                out = module.pending_sdpa(q, k, v, scale, gqa, _SOURCE, _PENDING_TYPES)
+                if out is not None:
+                    return out
         return single_query_attention.pending_decode(q, k, v, scale=scale, enable_gqa=gqa)
     return None

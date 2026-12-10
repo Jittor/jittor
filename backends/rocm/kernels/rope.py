@@ -339,6 +339,33 @@ def neox(x, cos, sin):
     return out
 
 
+def bind_eager(tensor_type):
+    # Bind the published lazy callable, not a currently selected override.
+    from . import _neox, _concat, _supports_concat, concatenation
+    from jittor._runtime import dispatch
+    from jittor.ops import concatenation as primitive
+    checks = tuple((vars(module), name, getattr(module, name))
+                   for module, names in (
+                       (dispatch, ('try_dispatch', 'select_kernel', 'dispatch_context', '_NATIVE_SELECT')),
+                       (jt, ('code',)),
+                   ) for name in names)
+    checks += tuple((globals(), name, globals()[name]) for name in ('neox', '_neox_core_source'))
+    import inspect
+    cat_slots = tuple((name, inspect.getattr_static(tensor_type, name, None)) for name in (
+        'dtype', 'shape', 'ndim', 'numel', '_storage_is_contiguous', 'placement_backend',
+        'device_id', '_jittor_torch_force_cpu', '_has_view_provenance', '_autograd_version',
+        '_storage_offset', '_storage_strides', 'setitem', 'stop_grad', '__getattribute__', '__torch_function__'))
+    cat_checks = tuple((vars(module), name, getattr(module, name))
+                       for module, names in (
+                           (concatenation, ('concat', 'supported', '_geometry', '_source', '_copy',
+                                            '_MAX_INPUTS', '_MAX_NUMEL', 'DTYPES', '_channel_join',
+                                            '_CL_MIN_ELEMENTS', '_MEAN_MIN_ELEMENTS', '_dense_channels_last')),
+                           (primitive, ('select_kernel', '_detect_rotate_half_source')),
+                       ) for name in names)
+    jt.core._bind_eager_neox_rope(_neox, None, (_neox_core_source, checks, cat_checks,
+                                             _concat, _supports_concat, cat_slots))
+
+
 def neox_concat(prefix, rotated):
     tag = getattr(rotated, '_jt_pending_neox_rope', None)
     if tag is None or rotated.is_finished or rotated.var_ptr != tag[0] or jt.flags.amp_reg:

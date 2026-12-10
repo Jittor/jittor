@@ -213,6 +213,34 @@ with torch.no_grad(), forbid_backend_fallbacks(), jt.flag_scope(auto_graph_repla
     y = x * cosine + rotated * sine
     expected = data * .5 + np.concatenate((-data[..., 4:], data[..., :4]), axis=-1) * .25
     np.testing.assert_array_equal(read(y), expected)
+    # The native arithmetic path must relinquish selection to a live override.
+    hits = []
+    def replacement(x, c, s):
+        hits.append(True)
+        return x * 3
+    with override_kernel('nn.neox_rope.inference', 'rocm', replacement):
+        y = x * cosine + torch.cat((-x[..., 4:], x[..., :4]), dim=-1) * sine
+        np.testing.assert_array_equal(read(y), data * 3)
+    assert hits == [True]
+
+    # Pending dense GQA: compare the native graph constructor with the stock
+    # single-query provider across a change of length, without forcing inputs.
+    from jittor.backends.rocm import decode_fast
+    from jittor.backends.rocm.kernels import single_query_attention
+    for length in (131, 257):
+        q = torch.ones((1, 4, 1, 24), device='cuda') * .5
+        k = torch.ones((1, 2, length, 24), device='cuda') * .25
+        v = torch.ones_like(k) * .75
+        assert not q.is_finished
+        assert decode_fast._pending_stock()
+        direct = launchers.pending_sdpa(q, k, v, None, True,
+                                       decode_fast._SOURCE, decode_fast._PENDING_TYPES)
+        assert direct is not None and not direct.is_finished
+        expected = single_query_attention.pending_decode(q, k, v, scale=None, enable_gqa=True)
+        np.testing.assert_array_equal(read(direct), read(expected))
+        with patch.object(type(q), '_storage_strides', lambda self: (0, 0, 0, 1)):
+            assert launchers.pending_sdpa(q, k, v, None, True,
+                                         decode_fast._SOURCE, decode_fast._PENDING_TYPES) is None
 
     q = torch.ones((1, 4, 1, 16), device='cuda')
     k = torch.ones((1, 2, 33, 16), device='cuda')

@@ -654,6 +654,8 @@ def install_attention(ctx):
         # after attention is installed. Any subsequent replacement is live.
         from .extra_api import _linear
         jt.core._bind_rocm_decode_linear(nn.functional, nn.functional.linear, _linear, nn.Linear)
+        from jittor.backends.rocm.decode_fast import bind_pending_types
+        bind_pending_types(ctx.state['Var'])
 
     nn.functional.scaled_dot_product_attention = scaled_dot_product_attention
     g.scaled_dot_product_attention = scaled_dot_product_attention

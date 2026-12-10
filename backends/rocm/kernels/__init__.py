@@ -31,6 +31,7 @@ _supports_group_norm = _lazy('normalization', 'supports_group_norm', name='_supp
 _layer_norm = _lazy('normalization', 'layer_norm', name='_layer_norm')
 _supports_layer_norm = _lazy('normalization', 'supports_layer_norm', name='_supports_layer_norm')
 _concat = _lazy('concatenation', 'concat', name='_concat')
+_neox = _lazy('rope', 'neox', name='_rope_neox')
 _supports_concat = _lazy('concatenation', 'supported', name='_supports_concat')
 _silu_inference = _lazy('hard_activation', 'silu', name='_silu_inference')
 _silu = _lazy('pointwise', 'silu', name='_silu')
@@ -109,7 +110,7 @@ _KERNEL_SPECS = (
     ('nn.silu_and_mul', ('swiglu', 'packed'), ('swiglu', 'supports_packed'), _FP16_BF16_FP32, 100),
     ('nn.silu_and_mul.split', ('swiglu', 'split'), None, _FP16_BF16_FP32, 100),
     ('nn.rotary_embedding.inference', ('rope', 'rotary'), None, _FP16_BF16_FP32 | {'int32', 'int64'}, 100),
-    ('nn.neox_rope.inference', ('rope', 'neox'), None, _FP16_BF16_FP32, 100),
+    ('nn.neox_rope.inference', _neox, None, _FP16_BF16_FP32, 100),
     ('nn.interleaved_rope.inference', ('rope', 'interleaved'), None, _FP16_BF16_FP32, 100),
     ('nn.partial_rotary_embedding.inference', ('rope', 'partial'), None, {'float32'}, 100),
     ('nn.neox_rope_concat.inference', ('rope', 'neox_concat'), None, _FP16_BF16_FP32, 100),

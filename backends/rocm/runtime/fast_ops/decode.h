@@ -51,6 +51,10 @@ void rms(const void* x, const void* w, void* output, int rows, int width,
 PyObject* rocm_fast_sdpa_decode(PyObject* q, PyObject* k, PyObject* v, PyObject* mask,
                                 bool causal, PyObject* scale, bool gqa);
 
+// @pyjt(pending_sdpa)
+PyObject* rocm_pending_sdpa(PyObject* q, PyObject* k, PyObject* v, PyObject* scale,
+                            bool gqa, PyObject* source, PyObject* types);
+
 // @pyjt(cat2)
 PyObject* rocm_fast_cat2(PyObject* tensors, int64_t dim);
 

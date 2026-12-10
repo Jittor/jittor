@@ -1053,6 +1053,8 @@ def _bind_fast_cat():
 
 
 _EFFECTIVE_AUTOCAST_DEVICE = None
+from jittor._runtime import dispatch as _cat_dispatch
+_CAT_TRY_DISPATCH = _cat_dispatch.try_dispatch
 
 
 def cat(tensors, dim=0, out=None, axis=None):
@@ -1077,7 +1079,9 @@ def _cat_impl(tensors, dim=0, out=None, axis=None):
             fused = try_dispatch("nn.neox_rope_concat.inference", *tensors)
             if fused is not None:
                 return fused
-        if (jt.flags.use_cuda and type(tensors) in (list, tuple) and len(tensors) == 2
+        if ((_cat_dispatch.try_dispatch is not _CAT_TRY_DISPATCH
+                or _cat_dispatch._is_registered("tensor.cat_exclusive_cumprod"))
+                and jt.flags.use_cuda and type(tensors) in (list, tuple) and len(tensors) == 2
                 and isinstance(tensors[0], jt.Var) and isinstance(tensors[1], jt.Var)
                 and tensors[0].ndim > 0 and -tensors[0].ndim <= dim < tensors[0].ndim
                 and tensors[0].shape[dim] == 1 and tensors[0].is_stop_grad()):
@@ -1691,6 +1695,9 @@ def install_methods(ctx):
     from ...amp import _autocast_state
     from .method_api import _BINARY_APIS, _FAST_BINARY_OPERATORS
 
+    if jt.compiler.has_rocm:
+        from jittor.backends.rocm.kernels.rope import bind_eager
+        bind_eager(Var)
     g.cat = g.concat = g.concatenate = jt.core._compat_eager_arithmetic(
         Var, tuple(_BINARY_APIS[name] for name in _FAST_BINARY_OPERATORS[:6]),
         _autocast_state.order, cat)

@@ -37,6 +37,10 @@ bool kernel_selects_cublas(const char* op, PyObject* provider, NanoString dtype)
 // take it directly while the live registration still agrees.
 bool kernel_is_sole_cuda_provider(const char* op, PyObject* provider, PyObject* supports);
 
+// As above, but for an explicit backend and operand dtype.
+bool kernel_is_sole_provider(const char* op, const char* backend,
+                             PyObject* provider, PyObject* supports, NanoString dtype);
+
 // Monotonically incremented whenever kernel registrations or native rules
 // change, allowing C++ hot paths to cache dispatch queries without allocations.
 uint64_t kernel_registry_epoch();
