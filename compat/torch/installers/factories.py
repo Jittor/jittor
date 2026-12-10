@@ -99,6 +99,10 @@ def _invoke_factory(name, args, kwargs):
         if any(kwargs["layout"] is value for value in _SPARSE_LAYOUTS.values()):
             raise NotImplementedError(
                 f"torch.{name} does not allocate tensors with layout={kwargs['layout']!r}")
+    if jt.compiler.has_rocm and name in _ROCM_FACTORY_FILLS:
+        result = _try_rocm_factory(context.target_namespace, name, implementation, args, kwargs)
+        if result is not None:
+            return result
     if not kwargs and name in _CONSTANT_LIKE_VALUES and len(args) == 1:
         reference = args[0]
         tensor_type = context.target_namespace.Var
@@ -180,13 +184,79 @@ def _is_floating_bound(value):
 
 _CUDA_EAGER_ARANGE_I64 = getattr(jt.core, "_cuda_eager_arange_i64", None)
 _CUDA_FAST_EMPTY = (None if jt.compiler.has_rocm else getattr(jt.core, "_cuda_fast_empty", None))
-_CUDA_FAST_ZEROS = getattr(jt.core, "_cuda_fast_zeros", None)
+_CUDA_FAST_ZEROS = (None if jt.compiler.has_rocm else getattr(jt.core, "_cuda_fast_zeros", None))
 _MAKE_FAST_EMPTY = getattr(jt.core, "_make_fast_empty", None)
 _MAKE_FAST_ZEROS = getattr(jt.core, "_make_fast_zeros", None)
 _EMPTY_FAST_KWARGS = frozenset(("dtype", "device", "requires_grad"))
 _DEFAULT_EMPTY_IMPL = None
 _EMPTY_FAST_TARGET = None
 _EMPTY_DTYPE_CACHE = {}
+_ROCM_FACTORY_FILLS = {"empty": -1, "empty_like": -1, "zeros": 0, "zeros_like": 0, "ones_like": 1}
+_ROCM_FACTORY = None
+
+
+def _try_rocm_factory(namespace, name, implementation, args, kwargs):
+    # Keep uncommon options, overrides, subclass dispatch and autograd leaf
+    # registration in the ordinary owner. No input values are read here.
+    if (not args or kwargs.keys() - _EMPTY_FAST_KWARGS
+            or kwargs.get("requires_grad", False) is not False or not jt.flags.use_cuda):
+        return None
+    tensor_type = namespace.Var
+    if getattr(tensor_type, "_frontend_backend", None) is not jt:
+        return None
+    dev = kwargs.get("device")
+    dtype = kwargs.get("dtype")
+    if name in ("empty", "empty_like"):
+        from .tensor.autograd_api import requires_grad_
+        if tensor_type.requires_grad_ is not requires_grad_:
+            return None
+    if name.endswith("_like"):
+        if len(args) != 1 or type(args[0]) is not tensor_type:
+            return None
+        x = args[0]
+        if (getattr(x, "_jittor_torch_meta", False) or getattr(x, "_jittor_torch_meta_data", False)
+                or x.placement_backend != 3):
+            return None
+        if name == "empty_like":
+            if implementation is not _empty_like_implementation or _fresh_cuda_empty is not _ORIG_FRESH_CUDA_EMPTY:
+                return None
+        elif (type(implementation) is not functools.partial or implementation.func is not _constructor_adapter
+              or implementation.args[:2] != (name, _FRESH_CONSTANT_LIKE[name]) or implementation.keywords):
+            return None
+        shape = x
+    else:
+        native = _native_creation.empty if name == "empty" else _native_creation.zeros
+        if (dev is None or type(implementation) is not functools.partial
+                or implementation.func is not _constructor_adapter
+                or implementation.args != (name, native, True) or implementation.keywords
+                or (name == "empty" and _fresh_cuda_empty is not _ORIG_FRESH_CUDA_EMPTY)):
+            return None
+        shape = args[0] if len(args) == 1 and type(args[0]) in (tuple, list) else args
+        if len(args) == 1 and type(args[0]) is _TorchSize:
+            shape = tuple(args[0])
+        if dtype is None:
+            dtype = namespace.get_default_dtype()
+    dev_id = -2  # inherit the reference; -1 denotes explicit current device
+    if dev is not None:
+        if type(dev) not in (str, _Device):
+            return None
+        dev_id = _parse_cuda_device_id(dev)
+        if dev_id < -1 or (dev_id == -1 and type(dev) is str and dev != "cuda"):
+            return None
+    if dtype is not None:
+        if type(dtype) is not str:
+            dtype = _EMPTY_DTYPE_CACHE.get(dtype) if type(dtype) is type(namespace.float32) else None
+        if not dtype or "\0" in dtype:
+            return None
+    global _ROCM_FACTORY
+    factory = _ROCM_FACTORY
+    if factory is None:
+        if (not jt.compiler.build_is_allowed() or jt.flags.keep_graph
+                or jt.core.graph_capture_active() or jt.core._state_capture_active()):
+            return None
+        from jittor.backends.rocm.eager import load
+        factory = _ROCM_FACTORY = load().factory
+    return factory(shape, tensor_type, dtype or "", dev_id, _ROCM_FACTORY_FILLS[name])
 
 
 def _parse_cuda_device_id(dev):

@@ -2,6 +2,9 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#if !defined(__HIPCC__)
+#include <Python.h>
+#endif
 
 namespace jittor {
 struct IndexFault;
@@ -26,4 +29,12 @@ constexpr char capsule_name[] = "jittor.rocm.eager_launchers.v2";
 const Launchers& launchers();
 
 } // namespace rocm_eager
+
+#if !defined(__HIPCC__)
+// Host factory implementation lives in the core, sharing its graph and
+// allocator ownership. Exposed by the optional eager extension.
+// @pyjt(factory)
+PyObject* rocm_eager_factory(PyObject* reference_or_shape, PyObject* tensor_type,
+                             const char* dtype_name, int device, int fill);
+#endif
 } // namespace jittor

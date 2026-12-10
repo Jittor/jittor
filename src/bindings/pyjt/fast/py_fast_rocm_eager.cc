@@ -269,6 +269,98 @@ PyObject* run_index(PyObject* x_obj, int64 dim, PyObject* idx_obj, PyObject* src
 } // namespace
 #endif
 
+PyObject* rocm_eager_factory(PyObject* reference_or_shape, PyObject* tensor_type,
+                             const char* dtype_name, int device, int fill) {
+#if defined(IS_ROCM) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+    if (!active() || !PyType_Check(tensor_type) || fill < -1 || fill > 1) Py_RETURN_NONE;
+    auto* type = reinterpret_cast<PyTypeObject*>(tensor_type);
+    if (!PyType_IsSubtype(type, &PyjtVarHolder.ht_type)) Py_RETURN_NONE;
+    NanoVector shape;
+    NanoString dtype;
+    if (Py_TYPE(reference_or_shape) == type) {
+        auto* h = plain(reference_or_shape);
+        if (!h || !h->var->placement.explicit_backend
+                || h->var->placement.device.backend != BackendId::Rocm) Py_RETURN_NONE;
+        shape = h->var->shape;
+        dtype = h->var->dtype();
+        if (device == -2) device = h->var->placement.device.index;
+    } else {
+        if (device < -1) Py_RETURN_NONE;
+        auto* value = reference_or_shape;
+        if (!PyTuple_CheckExact(value) && !PyList_CheckExact(value)) Py_RETURN_NONE;
+        const auto rank = Py_SIZE(value);
+        if (rank <= 0 || rank > 10) Py_RETURN_NONE;
+        auto** dims = PySequence_Fast_ITEMS(value);
+        int64 total = 1;
+        for (Py_ssize_t i = 0; i < rank; ++i) {
+            int64 dim;
+            if (!exact_int(dims[i], dim) || dim <= 0
+                    || total > INT_MAX / dim) {
+                PyErr_Clear();
+                Py_RETURN_NONE;
+            }
+            total *= dim;
+            shape.push_back(dim);
+        }
+    }
+    if (*dtype_name) {
+        if (!strcmp(dtype_name, "float32")) dtype = ns_float32;
+        else if (!strcmp(dtype_name, "float16")) dtype = ns_float16;
+        else if (!strcmp(dtype_name, "bfloat16")) dtype = ns_bfloat16;
+        else if (!strcmp(dtype_name, "float64")) dtype = ns_float64;
+        else if (!strcmp(dtype_name, "int64")) dtype = ns_int64;
+        else if (!strcmp(dtype_name, "int32")) dtype = ns_int32;
+        else if (!strcmp(dtype_name, "int16")) dtype = ns_int16;
+        else if (!strcmp(dtype_name, "int8")) dtype = ns_int8;
+        else if (!strcmp(dtype_name, "uint8")) dtype = ns_uint8;
+        else if (!strcmp(dtype_name, "bool")) dtype = ns_bool;
+        else Py_RETURN_NONE;
+    }
+    if (dtype != ns_float32 && dtype != ns_float16 && dtype != ns_bfloat16
+            && dtype != ns_float64 && dtype != ns_int64 && dtype != ns_int32
+            && dtype != ns_int16 && dtype != ns_int8 && dtype != ns_uint8 && dtype != ns_bool)
+        Py_RETURN_NONE;
+    const int current = current_device();
+    if (device < 0) device = current;
+    if (device < 0 || device != current) Py_RETURN_NONE;
+    const TensorPlacement placement(Device{BackendId::Rocm, device});
+    PyTensorFrontendScope frontend(type);
+    TensorPlacementScope placement_scope(placement);
+    VarPtr result;
+    if (fill == -1) {
+        static auto empty = op_constructor<VarPtr, NanoVector, NanoString>("empty");
+        result = empty(shape, dtype);
+        if (!result->is_stop_grad()) result->set_flag(VarFlags::_requires_grad_disabled);
+    } else {
+        // Keep a pending broadcast of a literal, rather than launching a fill.
+        // run_index can consume this directly without reading old storage.
+        static auto array = op_constructor<VarPtr, const void*, NanoVector, NanoString>("array");
+        static auto broadcast = op_constructor<VarPtr, Var*, NanoVector, NanoVector>("broadcast_to");
+        uint64_t bits = fill;
+        // All supported scalar representations fit in the inline ArrayOp.
+        if (fill) {
+            if (dtype == ns_float32) bits = 0x3f800000;
+            else if (dtype == ns_float64) bits = 0x3ff0000000000000ULL;
+            else if (dtype == ns_float16) bits = 0x3c00;
+            else if (dtype == ns_bfloat16) bits = 0x3f80;
+        }
+        auto scalar = array(&bits, NanoVector(), dtype);
+        result = broadcast(scalar, shape, NanoVector());
+        result->set_flag(VarFlags::_is_constant);
+        result->set_flag(VarFlags::_is_scalar, 0);
+        result->set_stop_grad();
+    }
+    PyObjHolder obj(make_py_var_typed(type, std::move(result), true));
+    if (!obj.obj) return nullptr;
+    static auto* mutable_key = PyUnicode_InternFromString("_jittor_torch_ext_mutable");
+    if (PyObject_SetAttr(obj.obj, mutable_key, Py_True) < 0) return nullptr;
+    return obj.release();
+#else
+    (void)reference_or_shape; (void)tensor_type; (void)dtype_name; (void)device; (void)fill;
+    Py_RETURN_NONE;
+#endif
+}
+
 void bind_rocm_eager_launchers(PyObject* capsule) {
 #if defined(IS_ROCM) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
     const auto* table = static_cast<const rocm_eager::Launchers*>(

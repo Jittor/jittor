@@ -19,3 +19,4 @@ def load():
         return_module=True,
     )
     core._bind_rocm_eager_launchers(module.launch_table())
+    return module

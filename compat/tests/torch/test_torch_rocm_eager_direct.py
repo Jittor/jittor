@@ -141,6 +141,64 @@ def test_wide_gather_and_pending_zero_scatter(rows, width, index_width, index_dt
         np.testing.assert_allclose(_numpy(out), expected, rtol=1e-6, atol=1e-6)
 
 
+@pytest.mark.parametrize('dtype', [torch.float32, torch.float16, torch.bfloat16,
+                                   torch.float64, torch.int64, torch.int32, torch.bool])
+def test_dense_rocm_factories(dtype):
+    from jittor.backends.rocm.eager import load
+    factory = load().factory
+    with torch.no_grad(), forbid_backend_fallbacks():
+        x = _ready(np.ones((3, 7)), dtype)
+        for fill, public in ((-1, torch.empty_like), (0, torch.zeros_like), (1, torch.ones_like)):
+            direct = factory(x, torch.Tensor, '', -2, fill)
+            assert direct is not None and not direct.is_finished
+            actual = public(x)
+            for result in (direct, actual):
+                assert type(result) is torch.Tensor and result.dtype == dtype
+                assert result.device == x.device and tuple(result.shape) == (3, 7)
+                assert result.is_leaf and result.grad_fn is None and not result.requires_grad
+                if fill == -1:
+                    result.fill_(1)
+                result.sync(True)
+                assert result.location() == 'device'
+                assert result.data_ptr() != x.data_ptr()
+                np.testing.assert_array_equal(_numpy(result), np.full((3, 7), max(fill, 0) if fill >= 0 else 1))
+        for make in (torch.empty, torch.zeros):
+            result = make(3, 7, device='cuda', dtype=dtype)
+            assert result.dtype == dtype and result.device == x.device and not result.requires_grad
+            if make is torch.zeros:
+                np.testing.assert_array_equal(_numpy(result), np.zeros((3, 7)))
+            else:
+                result.fill_(1)
+                result.sync(True)
+                assert result.location() == 'device'
+
+
+def test_rocm_factory_fallback_options():
+    from jittor.backends.rocm.eager import load
+    factory = load().factory
+    x = _ready(np.ones((3, 7)), torch.float32)
+    with torch.no_grad(), forbid_backend_fallbacks():
+        assert factory(x.T, torch.Tensor, '', -2, 0) is None
+        assert factory(x.cpu(), torch.Tensor, '', -2, 0) is None
+        with jt.flag_scope(keep_graph=1):
+            assert factory(x, torch.Tensor, '', -2, 0) is None
+        z = torch.zeros_like(x, dtype=torch.float64)
+        assert z.dtype == torch.float64 and z.device == x.device
+        np.testing.assert_array_equal(_numpy(z), np.zeros((3, 7)))
+        assert torch.zeros_like(x, device='cpu').device.type == 'cpu'
+        assert torch.zeros_like(x, device='meta').is_meta
+        transposed = torch.ones_like(x.T)
+        assert transposed.stride() == x.T.stride()
+        with torch.device('cpu'):
+            assert torch.zeros_like(x).device == x.device
+            assert torch.zeros(3, 7).device.type == 'cpu'
+        leaf = torch.ones_like(x, requires_grad=True)
+        assert leaf.requires_grad and leaf.is_leaf
+    (leaf * 2).sum().backward()
+    np.testing.assert_array_equal(_numpy(leaf.grad), np.full((3, 7), 2))
+    assert x.grad is None
+
+
 def test_pending_zero_and_alias_barriers():
     with torch.no_grad(), forbid_backend_fallbacks():
         x = _ready([[4, 3, 2], [7, 1, 8]], torch.float32)
