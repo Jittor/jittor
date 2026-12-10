@@ -56,6 +56,9 @@
 #include "runtime/profiler/step_trace.h"
 #include "utils/cache_compile.h"
 #include "utils/flags.h"
+#ifdef IS_ROCM
+#include "utils/hash.h"
+#endif
 
 namespace jittor {
 
@@ -2080,27 +2083,39 @@ std::shared_ptr<NvrtcFusedKernel> nvrtc_compile_snapshot(const NvrtcCompileSnaps
         return nullptr;
     const std::string arch_opt = "--offload-arch=" + snap.hip_arch;
     const char* opts[] = {arch_opt.c_str(), "-O3", "-fno-fast-math", "-ffp-contract=off"};
-    std::string tag = api.version + "|" + snap.math_policy + "|" + snap.jit_key;
+    // The emitted program (including the argument ABI), compiler version,
+    // ISA and options determine the image, not the graph's JIT key. In
+    // particular, compile_shapes can distinguish graphs whose coordinates
+    // never appear in the emitted source. Each caller still owns its plan.
+    std::string tag = api.version + "|" + snap.math_policy;
     for (auto opt : opts) tag += std::string("|") + opt;
     tag += "\n" + snap.cuda_source;
     uint64_t hash = fnv1a_64(tag.data(), tag.size());
     std::string path;
     if (!cache_path.empty() && !snap.jit_key.empty())
-        path = Op::get_filename_from_jit_key(snap.jit_key, ".hiprtc.hsaco");
+        path = cache_path + "/jit/hiprtc_" + content_hash(tag) + ".hiprtc.hsaco";
     auto kernel = std::make_shared<NvrtcFusedKernel>();
     kernel->plan = snap.plan;
-    if (!path.empty() && load_cached_image(path, 0, hash, kernel->image, kernel->is_cubin)) {
+    auto disk_hit = [&] {
+        if (path.empty() || !load_cached_image(path, 0, hash, kernel->image, kernel->is_cubin))
+            return false;
         g_nvrtc_disk_hit_count.fetch_add(1, std::memory_order_relaxed);
-        return kernel;
-    }
+        LOGvv << "HIPRTC disk cache hit:" << path << "for" << snap.jit_key;
+        return true;
+    };
+    if (disk_hit()) return kernel;
+
+    // DTK's LLVM compilation must remain serialized. Recheck under the
+    // same mutex so multiple compile workers with identical source don't
+    // all compile it after observing the initial disk miss. Publish before
+    // releasing the mutex. Never wait for it while holding the Python GIL.
+    GILReleaseScope gil_release;
+    std::lock_guard<std::mutex> lock(api.compile_mu);
+    if (disk_hit()) return kernel;
     hiprtcProgram prog = nullptr;
     auto rc = api.create(&prog, snap.cuda_source.c_str(), "jittor_hiprtc.hip", 0, nullptr, nullptr);
     if (rc == HIPRTC_SUCCESS && prog) {
-        {
-            GILReleaseScope gil_release;
-            std::lock_guard<std::mutex> lock(api.compile_mu);
-            rc = api.compile(prog, sizeof(opts) / sizeof(opts[0]), opts);
-        }
+        rc = api.compile(prog, sizeof(opts) / sizeof(opts[0]), opts);
         if (rc == HIPRTC_SUCCESS) {
             size_t size = 0;
             rc = api.code_size(prog, &size);
@@ -2124,6 +2139,7 @@ std::shared_ptr<NvrtcFusedKernel> nvrtc_compile_snapshot(const NvrtcCompileSnaps
     }
     g_nvrtc_compile_count.fetch_add(1, std::memory_order_relaxed);
     if (!path.empty()) save_cached_image(path, 0, hash, kernel->image, true);
+    LOGvv << "HIPRTC compiled:" << path << "for" << snap.jit_key;
     return kernel;
 #else
     (void)snap;

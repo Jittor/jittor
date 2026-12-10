@@ -153,6 +153,26 @@ with jt.no_grad():
             jt.sync([src, bias], True)
             check_dispatch("shape_specialized" + str(shape), lambda: [src + bias])
 
+    # Distinct shape-specialized graph keys can generate exactly the same
+    # shape-independent device program. Reuse the image, but keep each launch
+    # plan and runtime scalar arguments independent.
+    for n in (113, 137):
+        a = np.arange(n, dtype=np.float32) / 16
+        x = jt.array(a)
+        x.sync()
+        prior = jt.core._nvrtc_stats()
+        out = ((x + float(n)) * x).ceil()
+        out.compile_options = {"compile_shapes": 1}
+        out.sync()
+        after = jt.core._nvrtc_stats()
+        assert out.location() == "device"
+        np.testing.assert_array_equal(out.numpy(), np.ceil((a + n) * a))
+        if jt.flags.use_nvrtc:
+            assert after[3] > prior[3]
+            if n == 137:
+                assert after[1] == prior[1], "identical HIPRTC source recompiled"
+                assert after[2] > prior[2], "identical HIPRTC image not reused"
+
     # Submit distinct fused graphs together to exercise compile-worker concurrency.
     x = jt.array(np.arange(1027, dtype=np.float32) / 1024)
     x.sync()
