@@ -73,13 +73,15 @@ def _variant(dim,dtype,causal,root,aligned):
     # pitches; native launch selects the aligned variant only after checking
     # the live storage addresses and strides. Smaller unaligned tiles limit
     # address-register pressure without requiring vector alignment.
-    # Four-wave owners are faster for aligned loads. Keep eight waves
-    # for causal 128-wide dK/dV to bound register pressure.
+    # For wide causal heads, a 16-key dK/dV owner makes room for a
+    # full 64-query tile with four waves. This retains the logical
+    # causal traversal while improving query reuse and avoiding spills.
     if aligned:
         fwd_bn = 64 if dim == 64 and not (causal and dtype == 'float16') else 32
+        kv_bm, kv_bn = (64,16) if causal and dim == 128 else (32 if causal else 64,32)
         configs = ((kernels.flash_attn_fwd_train,64,fwd_bn,4),
                    (kernels.flash_attn_bwd_preprocess,64,0,4),
-                   (kernels.flash_attn_bwd_dkdv,32 if causal else 64,32,8 if causal and dim == 128 else 4),
+                   (kernels.flash_attn_bwd_dkdv,kv_bm,kv_bn,4),
                    (kernels.flash_attn_bwd_dq,64,32,4))
     else:
         configs = ((kernels.flash_attn_fwd_train,16,16,4),

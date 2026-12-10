@@ -84,6 +84,7 @@ def compare(outputs, ref, inputs, dtype):
     (513, 513, 128, 2, 'offset'),
     (1024, 1024, 64, 4, 'dense'),
     (2048, 2048, 128, 1, 'token'),
+    (129, 257, 128, 2, 'token'),
 ])
 def test_training_tiles(dtype, causal, m, n, d, group, layout):
     require_provider()
