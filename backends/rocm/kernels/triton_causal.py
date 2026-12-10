@@ -424,12 +424,19 @@ def inference(query, key, value, *, attn_mask=None, dropout_p=0.0,
     # Preserve the causal visit granularity and use a larger noncausal
     # query tile only when there are enough independent workgroups to
     # occupy gfx928's 120 CUs. Keep the smaller tile for thin grids.
-    wide_tile = (not causal and query.shape[0] * heads * ((length + 127) // 128) >= 480)
+    wide_tile = (not causal and length >= 1024
+                 and query.shape[0] * heads * ((length + 127) // 128) >= 480)
     # Include masked tile tails in the signed byte-offset bound.
     padded_q = query.shape[0] * heads * ((length + 127) // 128 * 128) * dim
     padded_k = key.shape[0] * key.shape[1] * ((key_length + 63) // 64 * 64) * dim
-    aligned_buffers = (dim == 128 and aligned_length and length >= 1024
-                       and max(padded_q, padded_k) <= (1 << 30) - 1)
+    # Buffer addressing also reduces SGPR pressure for the smaller aligned
+    # query grids. Only the BM128 variant needs the longer-sequence cutoff.
+    # Extend the existing route to medium square attention. Keep known
+    # misaligned views on the old route to avoid alignment-copy overhead.
+    aligned_buffers = (dim == 128 and aligned_length
+                       and max(padded_q, padded_k) <= (1 << 30) - 1
+                       and (length >= 1024 or (key_length == length
+                            and all(t._storage_offset() % 8 == 0 for t in inputs))))
     artifact = None
     if aligned_buffers:
         artifact = _artifact(*args, **layout, aligned_buffers=True, wide_tile=wide_tile)

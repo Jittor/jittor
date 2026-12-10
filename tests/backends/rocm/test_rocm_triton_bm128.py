@@ -1,5 +1,6 @@
 """Real-device coverage for gfx928 aligned wide inference tiles."""
 import math
+from unittest.mock import patch
 import numpy as np
 import pytest
 import jittor as jt
@@ -66,6 +67,48 @@ def test_wide_attention(dtype, length, key_length, packed):
                 assert step.stats['graph'] > 0, step._graph_refused
             finally:
                 step.invalidate()
+
+
+@pytest.mark.parametrize('dtype,causal,length,group,offset', [
+    ('bfloat16', True, 512, 2, 0),
+    ('float16', True, 576, 1, 1),
+    ('bfloat16', False, 768, 1, 8),
+    ('float16', False, 960, 3, 0),
+])
+def test_aligned_medium_attention(dtype, causal, length, group, offset):
+    if attention._device_arch(jt.current_device()) != 'gfx928' or attention._compiler_state() is None:
+        pytest.skip('gfx928 vendor Triton required')
+    rng = np.random.default_rng(928)
+    with jt.no_grad(), jt.flag_scope(auto_graph_replay=0, transpose_storage_view=1,
+                                     backend_fallback='error'):
+        def make(heads):
+            shape = (1, heads, length, 128)
+            data = rng.normal(size=math.prod(shape) + offset).astype('float32')
+            return jt.array(data).cast(dtype).sync()[offset:].reshape(shape)
+
+        q, k, v = make(2 * group), make(2), make(2)
+        assert all(t._storage_offset() % 8 == offset % 8 for t in (q, k, v))
+        options = dict(is_causal=causal, enable_gqa=group != 1, allow_reduced_precision=True)
+        with patch.object(attention, '_artifact', wraps=attention._artifact) as artifact:
+            y = attention.inference(q, k, v, **options)
+            assert y is not None
+            assert artifact.call_count == 1
+            if offset % 8:
+                assert not artifact.call_args.kwargs.get('aligned_buffers', False)
+            else:
+                assert artifact.call_args.kwargs['aligned_buffers']
+            assert not artifact.call_args.kwargs.get('wide_tile', False)
+        y.sync()
+        assert y.location() == 'device' and jt.core.dispatch_context([y])[0] == 'rocm'
+        rows = np.array([0, 63, 64, length - 1])
+        a, c, e = (x.float32().numpy() for x in (q, k, v))
+        c, e = (np.repeat(x, group, axis=1) for x in (c, e))
+        score = a[:, :, rows].astype('float64') @ c.astype('float64').swapaxes(-1, -2) / math.sqrt(128)
+        if causal:
+            score = np.where(rows[:, None] >= np.arange(length), score, -np.inf)
+        prob = np.exp(score - score.max(-1, keepdims=True))
+        prob /= prob.sum(-1, keepdims=True)
+        np.testing.assert_allclose(y.float32().numpy()[:, :, rows], prob @ e, rtol=.025, atol=.008)
 
 
 def test_large_bf16_biased_gemm_reuses_plan_with_live_bias():
