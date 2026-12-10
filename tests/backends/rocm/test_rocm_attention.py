@@ -334,6 +334,92 @@ def test_fp32_training_wave_rows_keep_mask_and_partial_block(keys, causal):
     np.testing.assert_array_equal(result[0].numpy()[..., 7, :], 0.)
 
 
+@pytest.mark.parametrize('queries,keys,scale', [(137, 173, .125), (137, 197, -.5), (96, 256, -2.25)])
+def test_short_fp32_training_rows(queries, keys, scale):
+    from jittor.backends.rocm.kernels.triton_causal import _device_arch
+    if _device_arch(jt.current_device()) != 'gfx928':
+        pytest.skip('gfx928 required')
+    rng = np.random.default_rng(271)
+    shapes = ((32,12,queries,32), (32,12,keys,32), (32,12,keys,40), (32,12,queries,40))
+    raw = [rng.normal(size=s).astype(np.float32) * .25 for s in shapes]
+    with jt.flag_scope(float32_matmul_precision='highest', transpose_storage_view=1):
+        q,k,v,dy = [jt.array(x.transpose(0,2,1,3).copy()).transpose(0,2,1,3) for x in raw]
+        assert hip_rows._short_fp32_rows(q,k,v,False,None)
+        got = hip_rows.training(q,k,v,scale=scale)
+        grads = jt.grad((got*dy).sum(), [q,k,v])
+        jt.sync([got,*grads])
+    a,b,c,g = [x.astype(np.float64) for x in raw]
+    qs,ks = (scale,1.) if abs(scale)<=1 else (-np.sqrt(abs(scale)),np.sqrt(abs(scale)))
+    a = (a*np.float32(qs)).astype(np.float32).astype(np.float64)
+    b = (b*np.float32(ks)).astype(np.float32).astype(np.float64)
+    logits = a@b.swapaxes(-1,-2)
+    exp = np.exp(logits-logits.max(-1,keepdims=True))
+    p = exp/exp.sum(-1,keepdims=True)
+    dp = g@c.swapaxes(-1,-2)
+    ds = p*(dp-(p*dp).sum(-1,keepdims=True))
+    for x,y in zip([got,*grads], [p@c,(ds@b)*qs,(ds.swapaxes(-1,-2)@a)*ks,p.swapaxes(-1,-2)@g]):
+        assert x.location() == 'device'
+        np.testing.assert_allclose(x.numpy(),y,rtol=2e-4,atol=2e-6)
+
+
+@pytest.mark.parametrize('width', [1, 3, 64, 197, 251, 252, 256])
+@pytest.mark.parametrize('offset', [0, 1])
+def test_short_fp32_training_rows_edge_values(width, offset):
+    from jittor.backends.rocm.kernels.triton_causal import _device_arch
+    if _device_arch(jt.current_device()) != 'gfx928':
+        pytest.skip('gfx928 required')
+    rng = np.random.default_rng(272)
+    scores = rng.normal(size=(9, width)).astype(np.float32)
+    scores[0] = -np.inf
+    scores[1, 0] = np.nan
+    scores[2, -1] = -np.inf
+    dp = rng.normal(size=scores.shape).astype(np.float32)
+    # The offset view exercises the scalar fallback even for complete packs.
+    def view(a):
+        flat = jt.array(np.concatenate([np.zeros(offset, np.float32), a.ravel()]))
+        return flat[offset:].reshape(a.shape)
+    with jt.no_grad():
+        x, g = view(scores), view(dp)
+        p = hip_rows._short_row(x)
+        ds = hip_rows._short_row(g, p)
+        jt.sync([p, ds])
+        assert p.location() == ds.location() == 'device'
+        # Safe SDPA softmax: fully -inf rows are zero; NaNs propagate.
+        # Reference the PyTorch safe-softmax formula.
+        with np.errstate(invalid='ignore', divide='ignore'):
+            exp = np.exp(scores - scores.max(axis=-1, keepdims=True))
+            ref = exp / exp.sum(axis=-1, keepdims=True)
+            ref[np.isneginf(scores).all(axis=-1)] = 0.
+            grad = ref * (dp - (ref * dp).sum(axis=-1, keepdims=True))
+        np.testing.assert_allclose(p.numpy(), ref, rtol=2e-6, atol=2e-7, equal_nan=True)
+        np.testing.assert_allclose(ds.numpy(), grad, rtol=2e-5, atol=2e-7, equal_nan=True)
+
+
+def test_short_fp32_training_rows_graph_replay():
+    from jittor.backends.rocm.kernels.triton_causal import _device_arch
+    if _device_arch(jt.current_device()) != 'gfx928':
+        pytest.skip('gfx928 required')
+    def step(q,k,v,dy):
+        y = jt.nn.scaled_dot_product_attention(q,k,v,scale=.125)
+        return [y,*jt.grad((y*dy).sum(),[q,k,v])]
+    with jt.flag_scope(float32_matmul_precision='highest', auto_graph_replay=0):
+        cap = jt.capture_step(step, record=True)
+        try:
+            # One eager call, one capture, two warm replays, then recording.
+            for _ in range(5):
+                args = [jt.randn((32,16,137,32)).start_grad() for _ in range(4)]
+                assert hip_rows._short_fp32_rows(*args[:3], False, None)
+                want = [x.numpy().copy() for x in step(*args)]
+                for got, ref in zip(cap(*args), want):
+                    got.sync()
+                    assert got.location() == 'device'
+                    np.testing.assert_allclose(got.numpy(),ref,rtol=2e-4,atol=2e-6)
+            assert cap.refused is None
+            assert cap.stats['graph'] > 0, cap._graph_refused
+        finally:
+            cap.invalidate()
+
+
 # ========================================================================
 # test_rocm_attention_gqa_rows.py
 # ========================================================================
