@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 import jittor as jt
 from _helpers.rocm import native_rocm
-from jittor.backends.rocm.kernels import group_norm, rms_norm
+from jittor.backends.rocm.kernels import group_norm, rms_norm, rms_norm_training
 
 pytestmark = pytest.mark.skipif(not jt.compiler.has_rocm, reason='ROCm required')
 
@@ -75,6 +75,56 @@ def test_rms_packed_and_scalar(dtype, width, offset, single_round):
             reference = (h.cast(dtype).float32() * w.float32()).cast(dtype)
         tol = {'float32': 2e-5, 'float16': .002, 'bfloat16': .015}[dtype]
         np.testing.assert_allclose(y.float32().numpy(), reference.float32().numpy(), rtol=tol, atol=tol)
+
+
+@pytest.mark.parametrize('offset', [0, 1])
+def test_wide_fp32_training_layer_rows(offset):
+    rng = np.random.default_rng(1324)
+    # An odd row count exercises the inactive row in the final block.
+    rows, width = 8193, 640
+    shape = (rows, width)
+    eps = 1e-5
+    scale = rng.uniform(.5, 1.5, size=width).astype('float32')
+    bias = rng.normal(size=width).astype('float32')
+    residual = rng.normal(size=shape).astype('float32')
+    d = rng.normal(size=shape).astype('float32')
+    w, b = (jt.array(v).start_grad().sync() for v in (scale, bias))
+    r = _device_array(residual, 'float32', offset).start_grad().sync()
+    dy = _device_array(d, 'float32', offset).stop_grad().sync()
+
+    def train(x):
+        y, total = rms_norm_training._RowTraining(eps, centered=True)(x, w, b, r)
+        return y, *jt.grad((y * dy).sum() + .25 * total.sum(), [x, r, w, b])
+
+    # Exercise real graph replay with changing inputs, and check the scalar
+    # fallback independently since capture may stage a view in aligned storage.
+    arrays = [rng.normal(size=shape).astype('float32') for _ in range(2)]
+    for v in arrays:
+        v[0] += 1e6  # Keep the anchored FP32 statistics on offset rows.
+    inputs = [_device_array(v, 'float32', offset).start_grad().sync() for v in arrays]
+
+    def check(outputs, raw):
+        value = (raw + residual).astype('float64')
+        c = value - value.mean(-1, keepdims=True)
+        inv = 1. / np.sqrt((c*c).mean(-1, keepdims=True) + eps)
+        h = c * inv
+        g = d.astype('float64') * scale
+        dx = inv * (g - g.mean(-1, keepdims=True) - h * (g*h).mean(-1, keepdims=True)) + .25
+        for actual, ref in zip(outputs, (h*scale + bias, dx, dx, (d*h).sum(0), d.sum(0, dtype='float64'))):
+            assert actual.sync().location() == 'device' and str(actual.dtype) == 'float32'
+            np.testing.assert_allclose(actual.numpy(), ref, rtol=5e-5, atol=2e-4)
+
+    check(train(inputs[0]), arrays[0])
+    if offset == 0:
+        cap = jt.capture_step(train, record=True)
+        try:
+            for i in range(6):
+                outputs = cap(inputs[i % 2])
+                jt.sync(outputs, True)
+            check(outputs, arrays[1])
+            assert cap.refused is None and cap.stats['graph'] > 0, cap._graph_refused
+        finally:
+            cap.invalidate()
 
 
 def test_fused_group_rows_graph_with_fresh_inputs():

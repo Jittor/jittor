@@ -123,6 +123,20 @@ def _geometry(width, rows, pack):
     return 256, 1
 
 
+def _large_fp32_layer_rows(x, width, rows, pack):
+    # On gfx928, distributing medium FP32 rows over more waves reduces
+    # the live per-lane tile. Only use that schedule for large batches of
+    # vectorizable rows, where the additional block reductions pay off.
+    if (pack != 4 or dtype_name(x.dtype) != 'float32'
+            or rows < 8192 or not 512 < width <= 1024):
+        return False
+    backend, device = jt.core.dispatch_context([x])
+    if backend != 'rocm' or device < 0:
+        return False
+    from .triton_causal import _device_arch
+    return _device_arch(device) == 'gfx928'
+
+
 def _pack_size(x, width):
     pack = 4 if dtype_name(x.dtype) == 'float32' else 8
     return pack if width % pack == 0 else 1
@@ -333,6 +347,9 @@ def _forward(x, weight, bias, residual, eps, *, centered=False, stats=False,
     rows = x.numel() // width
     pack = _pack_size(x, width)
     group, groups = _geometry(width, rows, pack)
+    if (centered and stats and residual is not None and weight is not None and bias is not None
+            and _large_fp32_layer_rows(x, width, rows, pack)):
+        group, groups = 256, 2
     data = dict(eps=float(eps), scale=0.0, heads=0, repeat=1, sw=width, sb=width)
     one_plus = mixed = False
     if modulation is not None:
@@ -535,7 +552,14 @@ class _RowBackward(jt.Function):
         # load/store; use scalar I/O for a mixed-width incoming gradient.
         pack = _pack_size(x, width) if dy.dtype == x.dtype and (extra is None or extra.dtype == x.dtype) else 1
         group, groups = _geometry(width, rows, pack)
-        parts = min(240 if group == 64 else 480, (rows + groups - 1) // groups) if need_w or need_b else 0
+        part_limit = 240 if group == 64 else 480
+        if (self.centered and need_x and need_w and need_b
+                and _large_fp32_layer_rows(x, width, rows, pack)):
+            # Two rows per block halve the LDS footprint of the affine
+            # fold. Keep the partial grid bounded; a wider grid increases
+            # affine reduction traffic without improving the row VJP.
+            group, groups, part_limit = 128, 2, 240
+        parts = min(part_limit, (rows + groups - 1) // groups) if need_w or need_b else 0
         header, source = _backward_source(width, group, groups, pack, self.centered, weight is not None,
                                           self.round_norm, need_x, need_w, need_b, extra is not None, parts)
         inputs = [_dense(v) for v in (x, dy, rstd, mean, weight, extra) if v is not None]
