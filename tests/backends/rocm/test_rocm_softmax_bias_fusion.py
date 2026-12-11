@@ -23,7 +23,7 @@ def _reference(x, zero=False):
 
 @pytest.mark.parametrize('dtype', ['float32', 'float16', 'bfloat16'])
 @pytest.mark.parametrize('m,n', [(8, 17), (32, 64), (64, 64)])
-def test_decomposed_bias(dtype, m, n, native_rocm):
+def test_decomposed_bias(dtype, m, n):
     rng = np.random.default_rng(47)
     shape = (2, 3, 96, m, n)
     with jt.no_grad():
@@ -47,7 +47,7 @@ def test_decomposed_bias(dtype, m, n, native_rocm):
 
 @pytest.mark.parametrize('zero', [False, True])
 @pytest.mark.parametrize('offset', [0, 1])
-def test_sliced_pending_bias_and_nonfinite(zero, offset, native_rocm):
+def test_sliced_pending_bias_and_nonfinite(zero, offset):
     rng = np.random.default_rng(72)
     raw = rng.normal(size=(2, 56, 1024)).astype('float32')
     raw[0, 0] = -np.inf
@@ -73,7 +73,7 @@ def test_sliced_pending_bias_and_nonfinite(zero, offset, native_rocm):
     ('bfloat16', 1024), ('float32', 8192),
 ])
 @pytest.mark.parametrize('offset', [0, 1])
-def test_aligned_tiles_and_tail_rows(dtype, width, offset, native_rocm):
+def test_aligned_tiles_and_tail_rows(dtype, width, offset):
     rng = np.random.default_rng(73)
     shape = (max(9, 65536 // width + 1), width)
     raw = rng.normal(size=shape).astype('float32')
@@ -90,7 +90,7 @@ def test_aligned_tiles_and_tail_rows(dtype, width, offset, native_rocm):
                                    rtol=3e-5 if dtype == 'float32' else .009, atol=2e-6)
 
 
-def test_pending_scale_replay_and_training_fallback(native_rocm):
+def test_pending_scale_replay_and_training_fallback():
     rng = np.random.default_rng(17)
     shape = (257, 1024)
     with jt.no_grad():

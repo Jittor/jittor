@@ -141,7 +141,7 @@ def test_large_strict_fp32_bias_graph_replay(primed):
     ((4,), 512, 512, 512, False, False),
     ((2, 2), 512, 512, 520, True, True),
 ])
-def test_bf16_plan_forward_and_gradients(native_rocm, batch, rows, cols, inner, trans_a, trans_b):
+def test_bf16_plan_forward_and_gradients(batch, rows, cols, inner, trans_a, trans_b):
     rng = np.random.default_rng(928)
     ops = get_library_ops('hipblas')
     gemm = ops.hipblas_batched_matmul if batch else ops.hipblas_matmul
@@ -176,7 +176,7 @@ def test_bf16_plan_forward_and_gradients(native_rocm, batch, rows, cols, inner, 
 
 
 @pytest.mark.parametrize('primed', [False, True])
-def test_bf16_batched_capture_with_live_operands(native_rocm, primed):
+def test_bf16_batched_capture_with_live_operands(primed):
     ops = get_library_ops('hipblas')
     gemm = ops.hipblas_batched_matmul
     # Distinct eligible batch counts ensure that cold capture cannot see a

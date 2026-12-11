@@ -641,6 +641,7 @@ def test_wide_arg_reduction_through_torch_shim():
 
     result = run_child_script(r'''
 import numpy as np
+import jittor
 import torch
 from jittor._runtime import forbid_backend_fallbacks
 
