@@ -14,10 +14,13 @@
 #include "mem/allocator.h"
 #include "core/graph.h"
 #include "core/fused_op.h"
+#include "runtime/graph_capture.h"
 #include "ops/reduce_op.h"
 #include <algorithm>
 
 namespace jittor {
+
+DECLARE_FLAG(int, keep_graph);
 
 // Operators one fused kernel may hold, for a chain of half-precision vars.
 //
@@ -958,6 +961,14 @@ void count_fuse(int64_t tt, int start_var_num, const vector<Op*>& ops, const vec
             var_fused[i] = 1;
             continue;
         }
+        const bool track_cross_batch_holder = (int)i >= start_var_num
+            && !keep_graph && !graph_capture_recording
+            && !var->flag(VarFlags::_kept) && var->holder
+            && producer->type() != OpType::broadcast;
+        if (track_cross_batch_holder && var->flag(VarFlags::_fused_before)) {
+            var_fused[i] = 1;
+            continue;
+        }
         int root = find_father(producer->batch_index_at(tt));
         // Whether an op of this batch waits on the var through a control
         // edge (`order_after_readers`), whether one reads its data, and
@@ -1013,6 +1024,8 @@ void count_fuse(int64_t tt, int start_var_num, const vector<Op*>& ops, const vec
                     var_fused[i] = 2;
             }
         }
+        if (track_cross_batch_holder && var_fused[i] != 1)
+            var->set_flag(VarFlags::_fused_before);
     }
     // the batch's input vars already exist in memory
     for (int i = 0; i < start_var_num; i++) var_fused[i] = 1;

@@ -11,6 +11,7 @@ from ..base import (
     _normalize_param_group,
     _param_requires_grad,
     _state_buffer,
+    _update_many_preserve_dtype,
     _update_preserve_dtype,
 )
 
@@ -167,6 +168,55 @@ def _acl_fused_sgd_updates(entries, lr, momentum, weight_decay, dampening, neste
 # update instead of failing, and bfloat16 stays out until its parity with the
 # portable update is measured rather than assumed.
 register_kernel("optim.sgd_fused", "acl", _acl_fused_sgd_updates, dtypes=("float32",))
+
+
+def _supports_fused_sgd_cpu(tensors, *args, **kwargs):
+    if not tensors or len(tensors) % 3 != 0:
+        return False
+    for i in range(0, len(tensors), 3):
+        p, g, v = tensors[i], tensors[i + 1], tensors[i + 2]
+        if not (isinstance(p, jt.Var) and isinstance(g, jt.Var) and isinstance(v, jt.Var)):
+            return False
+        dt = dtype_name(p.dtype)
+        if dt not in ("float32", "float64"):
+            return False
+        if dtype_name(g.dtype) != dt or dtype_name(v.dtype) != dt:
+            return False
+        if not (p._storage_is_contiguous() and g._storage_is_contiguous() and v._storage_is_contiguous()):
+            return False
+    return True
+
+
+def _fused_sgd_cpu(entries, lr, momentum, weight_decay, dampening, nesterov, step=1):
+    live = [lr] if isinstance(lr, jt.Var) else []
+    params = [e[0] for e in entries]
+    grads = [e[1] for e in entries]
+    vels = [e[2] for e in entries]
+    outs = jt.fused_sgd(
+        params,
+        vels,
+        grads,
+        0.0 if live else float(lr),
+        float(momentum),
+        float(weight_decay),
+        float(dampening),
+        bool(nesterov),
+        False,
+        bool(step <= 1),
+        live,
+    )
+    plain = momentum == 0
+    return list(zip(outs[: len(entries)], vels if plain else outs[len(entries) :]))
+
+
+_fused_sgd_cpu.accepts_live_lr = True
+register_kernel(
+    "optim.sgd_fused",
+    "cpu",
+    _fused_sgd_cpu,
+    dtypes=("float32", "float64"),
+    supports=_supports_fused_sgd_cpu,
+)
 
 # Registers the CUDA entry for the same operator. Imported for its side effect
 # and last, so that a build without the CUDA kernels still gets the ACL one.
@@ -327,10 +377,9 @@ class SGD(Optimizer):
                 # at `src/ops/composite/code_op.cc`, so native mixed-precision
                 # training on CUDA did not run at all. On CPU there is no fused
                 # kernel to select and the same script trained.
-                fused = select_kernel(
-                    "optim.sgd_fused",
-                    [var for item in active for var in item if isinstance(var, jt.Var)],
-                )
+                fused_vars = [var for item in active for var in item]
+                if all(isinstance(var, jt.Var) for var in fused_vars):
+                    fused = select_kernel("optim.sgd_fused", fused_vars)
             if fused is not None:
                 rate = lr
                 if step_capture.active():
@@ -362,6 +411,8 @@ class SGD(Optimizer):
                     updates = fused(
                         entries, rate, momentum, weight_decay, dampening, nesterov, step
                     )
+                    targets = []
+                    values = []
                     for (p, _, v), (new_p, new_v) in zip(entries, updates):
                         # Without momentum the velocity buffer holds nothing
                         # the step needs, and a kernel that keeps it updates it
@@ -369,8 +420,11 @@ class SGD(Optimizer):
                         # rebinding it would be a holder write per parameter
                         # for no reason.
                         if new_v is not v:
-                            _update_preserve_dtype(v, new_v)
-                        _update_preserve_dtype(p, new_p)
+                            targets.append(v)
+                            values.append(new_v)
+                        targets.append(p)
+                        values.append(new_p)
+                    _update_many_preserve_dtype(targets, values)
             else:
                 # Baked into the graph as numbers; a captured step re-captures
                 # when they change.
