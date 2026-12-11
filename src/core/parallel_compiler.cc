@@ -28,6 +28,7 @@
 #include "codegen/op_compiler.h"
 #include "codegen/nvrtc_compiler.h"
 #include "core/executor.h"
+#include "ops/op_register.h"
 #include "runtime/lock.h"
 #include "runtime/tier0_ops.h"
 #include "codegen/opt/jit_searcher.h"
@@ -257,7 +258,7 @@ void parallel_compile_all_ops(vector<int>& queue, vector<int>& range, FusedOp& f
         } else {
             task_rid = rid;
         }
-        bool is_user_code = !is_fused_op && op->name() && !std::strcmp(op->name(), "code");
+        bool is_user_code = !is_fused_op && op->is_op(op_ids::code());
         tasks.push_back({task_rid, string(jit_key), describe(), is_user_code});
 
 

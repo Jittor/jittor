@@ -896,11 +896,20 @@ class _ParamList:
         return self._items
 
     def __iter__(self):
+        if self._cursor > 0:
+            return self._iter_from_cursor()
         if self._owner is not None and self._try_fast_materialize():
             return iter(self._items)
         if self._source is None and self._owner is None:
             return iter(self._items)
         return self._iter_lazy()
+
+    def _iter_from_cursor(self):
+        while True:
+            try:
+                yield next(self)
+            except StopIteration:
+                return
 
     def _iter_lazy(self):
         index = 0

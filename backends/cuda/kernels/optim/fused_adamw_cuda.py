@@ -15,8 +15,10 @@ The arithmetic is the one ``optimizer_api._adam_step`` uses per parameter.
 from contextlib import nullcontext
 
 import jittor as jt
+from jittor._core.var import device_scope_like
 from jittor._runtime.backend_libraries import get_library
 from jittor._runtime.dispatch import register_kernel
+from jittor.optim.base import _effective_device
 
 _DTYPES = frozenset(("float32", "float16", "bfloat16"))
 # Keep each mapped op small enough for nvcc and the JIT argument table.  The
@@ -86,14 +88,15 @@ def _cuda_fused_adamw_updates(entries, lr, beta1, beta2, weight_decay, eps):
     for index, entry in enumerate(entries):
         dt = get_dtype(entry[0])
         dt_key = 0 if dt == f32 else (1 if dt == f16 else (2 if dt == bf16 else str(dt)))
-        key = (0 if hyper is not None else int(entry[4]), dt_key)
+        dev_key = _effective_device(entry[0])
+        key = (dev_key, 0 if hyper is not None else int(entry[4]), dt_key)
         bucket = groups.get(key)
         if bucket is None:
             groups[key] = [index]
         else:
             bucket.append(index)
     order = ()
-    if hyper is None and len(entries) > _MAX_FUSED_ENTRIES:
+    if hyper is None and len(entries) > _MAX_FUSED_ENTRIES and len({k[0] for k in groups}) == 1:
         ready_order = getattr(get_library("nccl"), "nccl_gradient_ready_order", None)
         if ready_order is not None:
             order = ready_order([entry[3] for entry in entries],
@@ -110,16 +113,22 @@ def _cuda_fused_adamw_updates(entries, lr, beta1, beta2, weight_decay, eps):
             bytes_after[ready] = remaining
             remaining += bucket_bytes[ready]
 
-    for (steps, _), indices in groups.items():
+    for (dev_key, steps, _), indices in groups.items():
         if order:
             indices.sort(key=order.__getitem__)
         # Launch a ready update before the executor queues a wait for a later
         # gradient bucket. Graph edges still order every read and write.
-        with jt.flag_scope(node_order=1) if order else nullcontext():
+        with device_scope_like(entries[indices[0]][0]), (
+                jt.flag_scope(node_order=1) if order else nullcontext()):
             if hyper is not None:
-                step, lr = hyper, 0.0
+                if dev_key >= 0 and int(getattr(hyper, "device_id", -1)) != dev_key:
+                    step = hyper.to_device(dev_key)
+                else:
+                    step = hyper
+                lr_val = 0.0
             else:
                 step = jt.array(float(steps + 1), dtype="float64").stop_grad()
+                lr_val = float(lr)
             if order:
                 overlap_step = jt.array(float(steps + 1), dtype="float64").stop_grad()
                 overlap_step.compile_options = {"adamw_collective_overlap": 1}
@@ -136,7 +145,7 @@ def _cuda_fused_adamw_updates(entries, lr, beta1, beta2, weight_decay, eps):
                     [entries[i][2] for i in batch],
                     [entries[i][3] if entries[i][3]._storage_is_contiguous() else entries[i][3].contiguous()
                      for i in batch],
-                    batch_step, float(lr), float(beta1), float(beta2), float(weight_decay), float(eps))
+                    batch_step, float(lr_val), float(beta1), float(beta2), float(weight_decay), float(eps))
                 for position, index in enumerate(batch):
                     results[index] = (out[position], out[count + position], out[2 * count + position])
     return results

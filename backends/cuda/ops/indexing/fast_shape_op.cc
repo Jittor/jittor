@@ -6,6 +6,7 @@
 #include "ops/indexing/fast_shape_op.h"
 #include "core/var.h"
 #include "ops/op_register.h"
+#include "runtime/backend.h"
 #include "runtime/cuda_fast_ops.h"
 #include "runtime/device.h"
 
@@ -107,7 +108,8 @@ void FastShapeOp::run() {
         int64_t size = std::min<int64_t>(x->shape[0], x->shape[1]);
         int64_t stride = x->shape[1] + 1;
         if (size <= 0) {
-            cuda_fast_masked_fill(out->mem_ptr, nullptr, out->mem_ptr, 0, 0.0, 0);
+            int dev = out->device_id >= 0 ? out->device_id : current_device();
+            cuda_fill_bytes(out->mem_ptr, Device{BackendId::Cuda, dev}, 0, static_cast<size_t>(eb));
             return;
         }
         cuda_fast_trace_t(x->mem_ptr, out->mem_ptr, size, stride, fast_shape_fp_dtype_id(x->dtype()));

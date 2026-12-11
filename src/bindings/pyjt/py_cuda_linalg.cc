@@ -4,6 +4,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #include "bindings/pyjt/py_cuda_linalg.h"
+#include "bindings/pyjt/fast/py_fast_internal.h"
 #include "bindings/pyjt/py_obj_holder.h"
 #include "bindings/pyjt/py_tensor_frontend.h"
 #include "core/var.h"
@@ -23,6 +24,7 @@ namespace jittor {
 extern PyHeapTypeObject PyjtVarHolder;
 DECLARE_RUNTIME_FLAG(bool, no_grad);
 DECLARE_FLAG(int, amp_reg);
+DECLARE_FLAG(int, keep_graph);
 
 namespace {
 
@@ -33,23 +35,17 @@ inline PyObject* none_obj() {
 
 #if defined(IS_CUDA) && !defined(IS_COREX)
 
-inline bool is_plain_frontend_var(PyObject* obj) {
-    if (!PyObject_TypeCheck(obj, &PyjtVarHolder.ht_type)) return false;
-    PyTypeObject* tp = Py_TYPE(obj);
-    if (tp == &PyjtVarHolder.ht_type) return true;
-    static PyObject* k_frontend_backend = PyUnicode_InternFromString("_frontend_backend");
-    return tp->tp_dict && k_frontend_backend
-        && PyDict_GetItem(tp->tp_dict, k_frontend_backend) != nullptr;
-}
-
 inline bool can_cuda_linalg_var(PyObject* obj, Var*& out_var, int& dev_id) {
-    if (graph_capture_active() || state_capture_active() || amp_reg != 0
+    if (keep_graph || graph_capture_active() || state_capture_active() || amp_reg != 0
             || async_exec_inflight.load(std::memory_order_acquire) != 0
             || accelerator_backend_id() != BackendId::Cuda)
         return false;
-    if (!is_plain_frontend_var(obj)) return false;
+    if (!compat_fast_detail::is_plain_frontend_var(obj)
+            || compat_fast_detail::has_blocking_torch_wrapper_state(obj))
+        return false;
     auto* vh = GET_RAW_PTR(VarHolder, obj);
     Var* v = vh->var;
+    if (!v || v->flag(VarFlags::_execution_failed)) return false;
     if (vh->view) {
         if (v->storage_offset_bytes != 0) return false;
         v->refresh_alias_requires_grad();
@@ -58,7 +54,7 @@ inline bool can_cuda_linalg_var(PyObject* obj, Var*& out_var, int& dev_id) {
                 && v->autograd_alias->creation_version != *v->autograd_alias->version)
             return false;
     }
-    if (!runtime_flag_no_grad() && !v->is_stop_grad() && !v->flag(VarFlags::_requires_grad_disabled))
+    if (!runtime_flag_no_grad() && vh->get_requires_grad())
         return false;
     if (!v->mem_ptr || !v->is_finished() || !v->allocator || !v->allocator->is_cuda())
         return false;
@@ -72,13 +68,21 @@ inline bool can_cuda_linalg_var(PyObject* obj, Var*& out_var, int& dev_id) {
 struct LinalgCudaLaunchScope {
     ExecutorEntryScope entry;
     int dev_id;
+    int restore_dev = -1;
     explicit LinalgCudaLaunchScope(int d) : dev_id(d) {
-        if (d != current_device()) set_current_device(d);
+        int cur = current_device();
+        if (d != cur) {
+            restore_dev = cur;
+            set_current_device(d);
+        }
         backend_compute_stream_acquire();
     }
     ~LinalgCudaLaunchScope() {
         if (dev_id >= 0 && dev_id < 64) {
             try { backend_compute_stream_release(1ull << dev_id); } catch (...) {}
+        }
+        if (restore_dev >= 0) {
+            try { set_current_device(restore_dev); } catch (...) {}
         }
     }
 };
@@ -409,12 +413,13 @@ PyObject* cuda_eager_svd_f32(PyObject* A, bool enable_grad_out) {
     VarPtr out_u = alloc_cuda_linalg_var(u_shape, ns_float32, dev_a);
     VarPtr out_s = alloc_cuda_linalg_var(s_shape, ns_float32, dev_a);
     VarPtr out_vh = alloc_cuda_linalg_var(vh_shape, ns_float32, dev_a);
-    if (!cuda_fast_svd_batched_f32(
+    int rc = cuda_fast_svd_batched_f32(
             dev_a, static_cast<const float*>(av->mem_ptr),
             static_cast<float*>(out_u->mem_ptr),
             static_cast<float*>(out_s->mem_ptr),
-            static_cast<float*>(out_vh->mem_ptr), batch, M, N))
-        return none_obj();
+            static_cast<float*>(out_vh->mem_ptr), batch, M, N);
+    if (rc < 0) throw_linalg_error("svd failed to converge or input contains non-finite values", rc, batch);
+    if (rc == 0) return none_obj();
     if (enable_grad_out) {
         out_u->flags.set(NodeFlags::_stop_grad, 0);
         out_s->flags.set(NodeFlags::_stop_grad, 0);

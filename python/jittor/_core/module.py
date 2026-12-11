@@ -565,12 +565,17 @@ class Module:
         buffer_names = d.get("_buffer_names", ())
         non_persistent = d.get("_non_persistent_buffer_names", ())
         non_parameters = d.get("_non_parameter_names", ())
+        param_override = d.get("_torch_parameter_mapping_override")
         # A second attribute pointing at a Var that register_buffer() already named
         # is an ALIAS of that buffer -- not a second buffer, and not a parameter.
         # torch has no such case at all: only the _buffers entry counts there.
         registered = ({id(d[n]) for n in buffer_names if isinstance(d.get(n), Var)}
                       if buffer_names else ())
         out = []
+        if param_override is not None:
+            for key, var in param_override.items():
+                if isinstance(var, Var):
+                    out.append((key, var, _ROLE_PARAMETER))
         for key, var in self._var_attrs():
             attrs = var.__dict__
             if key in buffer_names:
@@ -587,6 +592,8 @@ class Module:
                     role = _ROLE_BUFFER
             elif attrs.get("persistent") is False:
                 role = _ROLE_NON_PERSISTENT_BUFFER
+            elif param_override is not None:
+                continue
             else:
                 role = _ROLE_PARAMETER
             out.append((key, var, role))
@@ -636,7 +643,8 @@ class Module:
             mtype = type(module)
             if mtype._var_roles is default_roles and mtype._var_attrs is default_attrs:
                 d = module.__dict__
-                if not d.get("_buffer_names") and not d.get("_non_parameter_names"):
+                if (not d.get("_buffer_names") and not d.get("_non_parameter_names")
+                        and d.get("_torch_parameter_mapping_override") is None):
                     parameter_names = d.get("_parameter_names", ())
                     for k, v in d.items():
                         if isinstance(v, Var):

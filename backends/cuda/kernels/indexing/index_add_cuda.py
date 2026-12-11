@@ -554,7 +554,16 @@ def try_index_add_inplace_cuda(x, dim, index, source, alpha=1):
         return None
     if x._is_view() or not x._storage_is_contiguous():
         return None
-    if getattr(x, "_torch_data_owner", None) is not None:
+    if source is x or index is x:
+        return None
+    if getattr(source, "_base", None) is x or getattr(index, "_base", None) is x:
+        return None
+    if x.is_finished:
+        x_ptr = x.data_ptr()
+        if x_ptr and ((source.is_finished and source.data_ptr() == x_ptr)
+                      or (index.is_finished and index.data_ptr() == x_ptr)):
+            return None
+    if x.__dict__ and (len(x.__dict__) > 1 or "_jittor_torch_ext_mutable" not in x.__dict__):
         return None
     if x.requires_grad or source.requires_grad:
         return None
@@ -619,7 +628,9 @@ def try_fast_advanced_getitem_cuda(x, slices):
                         and int(s0.shape[0]) == int(s1.shape[0])):
                     i0 = s0 if s0._storage_is_contiguous() else s0.contiguous()
                     i1 = s1 if s1._storage_is_contiguous() else s1.contiguous()
-                    if _CUDA_EAGER_GATHER_PAIRS_2D is not None and not jt.flags.keep_graph:
+                    if (_CUDA_EAGER_GATHER_PAIRS_2D is not None and not jt.flags.keep_graph
+                            and not jt.core.graph_capture_active()
+                            and not jt.core._state_capture_active()):
                         if not x.is_finished and int(x.numel()) <= 65536:
                             x.sync(False, False)
                         eager = _CUDA_EAGER_GATHER_PAIRS_2D(x, i0, i1, False)
@@ -647,7 +658,9 @@ def try_fast_advanced_getitem_cuda(x, slices):
                         and int(s0.shape[0]) == int(s1.shape[0])):
                     i0 = s0 if s0._storage_is_contiguous() else s0.contiguous()
                     i1 = s1 if s1._storage_is_contiguous() else s1.contiguous()
-                    if _CUDA_EAGER_GATHER_PAIRS_2D is not None and not jt.flags.keep_graph:
+                    if (_CUDA_EAGER_GATHER_PAIRS_2D is not None and not jt.flags.keep_graph
+                            and not jt.core.graph_capture_active()
+                            and not jt.core._state_capture_active()):
                         if not x.is_finished and int(x.numel()) <= 65536:
                             x.sync(False, False)
                         eager = _CUDA_EAGER_GATHER_PAIRS_2D(x, i0, i1, True)
@@ -666,7 +679,9 @@ def try_fast_advanced_getitem_cuda(x, slices):
             or _IDX_INT_MAP.get(str(idx.dtype)) is None):
         return None
     idx_c = idx if idx._storage_is_contiguous() else idx.contiguous()
-    if _CUDA_EAGER_GATHER_ROWS_2D is not None and not jt.flags.keep_graph:
+    if (_CUDA_EAGER_GATHER_ROWS_2D is not None and not jt.flags.keep_graph
+            and not jt.core.graph_capture_active()
+            and not jt.core._state_capture_active()):
         if not x.is_finished and int(x.numel()) <= 1048576:
             x.sync(False, False)
         eager = _CUDA_EAGER_GATHER_ROWS_2D(x, idx_c, leading_none)

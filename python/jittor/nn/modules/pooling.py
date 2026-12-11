@@ -250,12 +250,13 @@ class AvgPool2d(Module):
     spellings are the same numbers.
     '''
     def __init__(self, kernel_size, stride=None, padding=0, ceil_mode=False,
-                 count_include_pad=True):
+                 count_include_pad=True, divisor_override=None):
         self.kernel_size = kernel_size
         self.stride = stride if stride is not None else kernel_size
         self.padding = padding
         self.ceil_mode = ceil_mode
         self.count_include_pad = count_include_pad
+        self.divisor_override = divisor_override
 
     def execute(self, x):
         return avg_pool2d(
@@ -265,6 +266,7 @@ class AvgPool2d(Module):
             self.padding,
             self.ceil_mode,
             self.count_include_pad,
+            divisor_override=self.divisor_override,
         )
 
 
@@ -276,12 +278,13 @@ class AvgPool3d(Module):
     2-D and 3-D members of ``jt.nn`` followed two different averaging rules.
     '''
     def __init__(self, kernel_size, stride=None, padding=0, ceil_mode=False,
-                 count_include_pad=True):
+                 count_include_pad=True, divisor_override=None):
         self.kernel_size = kernel_size
         self.stride = stride if stride is not None else kernel_size
         self.padding = padding
         self.ceil_mode = ceil_mode
         self.count_include_pad = count_include_pad
+        self.divisor_override = divisor_override
 
     def execute(self, x):
         return avg_pool3d(
@@ -291,6 +294,7 @@ class AvgPool3d(Module):
             self.padding,
             self.ceil_mode,
             self.count_include_pad,
+            divisor_override=self.divisor_override,
         )
 
 
