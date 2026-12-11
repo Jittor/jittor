@@ -4,11 +4,9 @@ from pathlib import Path
 
 
 @lru_cache(maxsize=1)
-def load():
+def _load_compiled():
     from jittor import compiler, core
 
-    if not compiler.build_is_allowed():
-        return
     root = Path(__file__).resolve().parent / 'runtime' / 'fast_ops'
     config = compiler.build_config
     module = compiler.compile_custom_ops(
@@ -20,3 +18,15 @@ def load():
     )
     core._bind_rocm_eager_launchers(module.launch_table())
     return module
+
+
+def load():
+    from jittor import compiler
+
+    if not compiler.build_is_allowed():
+        return None
+    return _load_compiled()
+
+
+load.cache_clear = _load_compiled.cache_clear
+load.cache_info = _load_compiled.cache_info

@@ -66,7 +66,8 @@ def _large_fp32_tile(query, key, value, qscale, kscale):
     if lq-(parts-1)*tile < 256:
         return None
     from .triton_causal import _device_arch
-    return tile if _device_arch(jt.current_device()) == 'gfx928' else None
+    backend, device = jt.core.dispatch_context([query, key, value])
+    return tile if backend == 'rocm' and device >= 0 and _device_arch(device) == 'gfx928' else None
 
 
 def supported(query, key, value, *, attn_mask=None, dropout_p=0.0,

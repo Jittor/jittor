@@ -331,7 +331,10 @@ def _try_rocm_factory(namespace, name, implementation, args, kwargs, *, stock=Fa
                 or jt.core.graph_capture_active() or jt.core._state_capture_active()):
             return None
         from jittor.backends.rocm.eager import load
-        factory = _ROCM_FACTORY = load().factory
+        mod = load()
+        if mod is None:
+            return None
+        factory = _ROCM_FACTORY = mod.factory
     return factory(shape, tensor_type, dtype or "", dev_id, _ROCM_FACTORY_FILLS[name])
 
 

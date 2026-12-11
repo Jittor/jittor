@@ -132,6 +132,7 @@ class _Scores:
             strides = tuple(value._storage_strides())
             start = value._storage_offset() - source._storage_offset()
             if (value.dtype == source.dtype and start >= 0 and all(s >= 0 for s in strides)
+                    and source.numel() <= 2147483647
                     and start + sum((n-1)*s for n, s in zip(shape, strides)) < source.numel()):
                 linear = _offset(coords, strides)
                 if start:

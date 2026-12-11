@@ -13,6 +13,7 @@ def supported(x, weight, bias, eps):
             and dtype_name(weight.dtype) == dtype_name(bias.dtype) == "float32"
             and tuple(weight.shape) == tuple(bias.shape) == (x.shape[1],)
             and all(v > 0 for v in x.shape) and x.numel() // x.shape[1] > 1
+            and x.numel() <= 2147483647
             and math.isfinite(eps) and eps > 0
             and hasattr(get_library_ops("hipblas"), "miopen_bn_forward"))
 

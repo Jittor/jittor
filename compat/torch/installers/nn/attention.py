@@ -477,32 +477,9 @@ def _requested_attention(query, key, value, mask, dropout, causal, scale, gqa, p
     raise RuntimeError('No available kernel for the requested SDPA backends')
 
 
-def scaled_dot_product_attention(query, key, value, attn_mask=None,
-                                 dropout_p=0.0, is_causal=False,
-                                 scale=None, enable_gqa=False, **kw):
-    global _autocast_dtype_fn
-    causal_alignment = kw.pop("_causal_alignment", "top_left")
-    if kw:
-        unexpected = ", ".join(repr(key) for key in sorted(kw))
-        raise TypeError(
-            "scaled_dot_product_attention() got unexpected keyword argument(s): %s"
-            % unexpected)
-    if is_causal and attn_mask is not None:
-        raise RuntimeError(
-            "Explicit attn_mask should not be set when is_causal=True")
-    ac_dtype = _autocast_dtype_fn
-    if ac_dtype is None:
-        from ...amp import autocast_dtype as ac_dtype
-        _autocast_dtype_fn = ac_dtype
-    backend = _dispatch_module._query_backend(
-        _dispatch_module.dispatch_context, query, key, value)
-    target = ac_dtype(backend) if backend in ('cuda', 'cpu') else None
-    if target is not None:
-        eligible = ('float32', 'float16', 'bfloat16')
-        query, key, value = [tensor.to(target) if _jittor_dtype_name(tensor.dtype) in eligible
-                             else tensor for tensor in (query, key, value)]
-        if attn_mask is not None and _jittor_dtype_name(attn_mask.dtype) in eligible:
-            attn_mask = attn_mask.to(target)
+def _scaled_dot_product_attention_body(query, key, value, attn_mask,
+                                       dropout_p, is_causal, scale,
+                                       enable_gqa, causal_alignment, backend):
     if attn_mask is not None and causal_mask_rewrite(query, key, attn_mask, is_causal):
         # The mask states exactly what `is_causal` states, and every backend
         # runs the latter more cheaply: cuDNN one engine call instead of a
@@ -619,6 +596,42 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
             and miss in ("mask", "no_backend", "dtype", "head_dim", "no_training_backend") and len(_ROUTES) < 256:
         _ROUTES[route_key] = (miss, kernel)
     return out
+
+
+def scaled_dot_product_attention(query, key, value, attn_mask=None,
+                                 dropout_p=0.0, is_causal=False,
+                                 scale=None, enable_gqa=False, **kw):
+    global _autocast_dtype_fn
+    causal_alignment = kw.pop("_causal_alignment", "top_left")
+    if kw:
+        unexpected = ", ".join(repr(key) for key in sorted(kw))
+        raise TypeError(
+            "scaled_dot_product_attention() got unexpected keyword argument(s): %s"
+            % unexpected)
+    if is_causal and attn_mask is not None:
+        raise RuntimeError(
+            "Explicit attn_mask should not be set when is_causal=True")
+    ac_dtype = _autocast_dtype_fn
+    if ac_dtype is None:
+        from ...amp import autocast_dtype as ac_dtype
+        _autocast_dtype_fn = ac_dtype
+    backend = _dispatch_module._query_backend(
+        _dispatch_module.dispatch_context, query, key, value)
+    ac_backend = 'cuda' if backend in ('cuda', 'rocm') else ('cpu' if backend == 'cpu' else None)
+    target = ac_dtype(ac_backend) if ac_backend is not None else None
+    if target is not None:
+        eligible = ('float32', 'float16', 'bfloat16')
+        query, key, value = [tensor.to(target) if _jittor_dtype_name(tensor.dtype) in eligible
+                             else tensor for tensor in (query, key, value)]
+        if attn_mask is not None and _jittor_dtype_name(attn_mask.dtype) in eligible:
+            attn_mask = attn_mask.to(target)
+        with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+            return _scaled_dot_product_attention_body(
+                query, key, value, attn_mask, dropout_p, is_causal,
+                scale, enable_gqa, causal_alignment, backend)
+    return _scaled_dot_product_attention_body(
+        query, key, value, attn_mask, dropout_p, is_causal,
+        scale, enable_gqa, causal_alignment, backend)
 
 
 scaled_dot_product_attention._supports_causal_alignment = True

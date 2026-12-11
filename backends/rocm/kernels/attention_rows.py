@@ -174,7 +174,8 @@ def _short_fp32_rows(q, k, v, causal, mask):
             and (1 << 23) <= b*h*m*n <= (32 << 20)):
         return False
     from .triton_causal import _device_arch
-    return _device_arch(jt.current_device()) == 'gfx928'
+    backend, device = jt.core.dispatch_context([q, k, v])
+    return backend == 'rocm' and device >= 0 and _device_arch(device) == 'gfx928'
 
 
 @lru_cache(maxsize=64)

@@ -63,7 +63,7 @@ def hard_activation(x, kind):
     source = x if x._storage_is_contiguous() else x.contiguous()
     return _stop_grad_outputs(jt.code(x.shape, x.dtype, [source],
         cuda_header='#include <hip/hip_runtime.h>\n#include <algorithm>\n#include <cmath>',
-        cuda_src=_source(kind)))
+        cuda_src=_source(kind), backend='rocm'))
 
 
 def hardswish(x):

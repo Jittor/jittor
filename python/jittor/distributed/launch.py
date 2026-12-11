@@ -342,7 +342,7 @@ def main(argv=None):
             raise ValueError('--keep-visible-devices requires NCCL')
         if args.nnodes > 1 and backend != 'nccl':
             raise ValueError('multi-node HCCL root-info transport needs real-device validation; only NCCL is enabled')
-        if backend == "nccl" and _device_env_name(backend) == "CUDA_VISIBLE_DEVICES":
+        if backend == "nccl":
             # Set these before querying Jittor so its optional NCCL build is
             # enabled for an explicit MPI-free launch.
             os.environ.update(child_env(use_nccl=(1, "build"), use_mpi=(0, "build")))

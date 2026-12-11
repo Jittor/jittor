@@ -174,8 +174,10 @@ def gated_delta_decode(query, key, value, g, beta, initial_state, *,
     if output_final_state:
         state_shape = (batch, heads, key_width, value_width)
         output, state = jt.code([output_shape, state_shape], [query.dtype, jt.float32], inputs,
-                                cuda_header="#include <hip/hip_runtime.h>", cuda_src=source)
+                                cuda_header="#include <hip/hip_runtime.h>", cuda_src=source,
+                                backend="rocm")
         return _stop_grad_outputs(output), _stop_grad_outputs(state)
     output = jt.code(output_shape, query.dtype, inputs,
-                     cuda_header="#include <hip/hip_runtime.h>", cuda_src=source)
+                     cuda_header="#include <hip/hip_runtime.h>", cuda_src=source,
+                     backend="rocm")
     return _stop_grad_outputs(output), None

@@ -288,6 +288,23 @@ def supports_dense(x, num_groups, weight=1, bias=0, eps=1e-5):
     return rows > 128 and spatial >= 1024 and 4096 <= width <= 65536
 
 
+def _operand_stamps(*values):
+    return tuple((v.var_ptr, v._saved_storage_version()) if isinstance(v, jt.Var) else v
+                 for v in values)
+
+
+def _offer_group_activation(y, build, x, weight, bias):
+    stamps = _operand_stamps(x, weight, bias)
+
+    def activate(act):
+        if (not jt.flags.amp_reg and not _output_requires_grad(x, weight, bias)
+                and _operand_stamps(x, weight, bias) == stamps):
+            return build(act)
+        return None
+
+    offer_activation(y, activate)
+
+
 def dense_group_norm(x, num_groups, weight=1, bias=0, eps=1e-5):
     if not supports_dense(x, num_groups, weight, bias, eps):
         return None
@@ -322,7 +339,7 @@ def dense_group_norm(x, num_groups, weight=1, bias=0, eps=1e-5):
         return _stop_grad_outputs(out)
 
     y = build('')
-    offer_activation(y, build)
+    _offer_group_activation(y, build, x, weight, bias)
     return y
 
 
@@ -445,7 +462,7 @@ def wide_group_norm(x, num_groups, weight=1, bias=0, eps=1e-5):
         return _stop_grad_outputs(out)
 
     y = build('')
-    offer_activation(y, build)
+    _offer_group_activation(y, build, x, weight, bias)
     return y
 
 

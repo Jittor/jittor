@@ -137,3 +137,76 @@ def test_resize_non_power_of_two_coordinates(dtype):
         assert y.location() == 'device' and y.dtype == x.dtype
         tol = 4e-3 if dtype == 'bfloat16' else 5e-4 if dtype == 'float16' else 3e-6
         np.testing.assert_allclose(y.float32().numpy(), ref, atol=tol, rtol=tol)
+
+
+@pytest.mark.parametrize('kind', ['dense', 'wide', 'generic'])
+def test_group_norm_activation_offer_checks_operand_stamps_and_flags(kind):
+    from jittor.backends.rocm.kernels import normalization
+
+    rng = np.random.default_rng(255)
+    if kind == 'dense':
+        groups, shape, dtype = 32, (5, 32 * 4, 1, 4096), 'float16'
+        provider = group_norm.dense_group_norm
+    elif kind == 'wide':
+        groups, shape, dtype = 4, (2, 4 * 4, 1, 4096), 'float16'
+        provider = group_norm.wide_group_norm
+    else:
+        groups, shape, dtype = 4, (2, 8, 4, 8), 'float32'
+        provider = normalization.group_norm
+
+    raw = rng.normal(size=shape).astype(np.float32)
+    with jt.no_grad():
+        x = jt.array(raw).cast(dtype)
+        w = jt.ones((shape[1],)).cast(dtype)
+        b0 = jt.zeros((shape[1],)).cast(dtype)
+        expected = jt.nn.silu(provider(x, groups, w, b0, 1e-5)).float32().numpy().copy()
+
+        # Mutate bias via assign while y is still unexecuted: silu(y) must evaluate pre-mutation y.
+        b_mut = b0.clone()
+        y = provider(x, groups, w, b_mut, 1e-5)
+        assert y is not None and not y.is_finished
+        b_mut.assign(jt.full((shape[1],), 5.0).cast(dtype))
+        assert not y.is_finished
+        z = jt.nn.silu(y)
+        z.sync()
+        assert z.location() == 'device'
+        np.testing.assert_allclose(z.float32().numpy(), expected, atol=3e-4, rtol=2e-3)
+
+        # Enabling amp_reg or operand requires_grad before silu must decline the offer.
+        y_amp = provider(x, groups, w, b0, 1e-5)
+        with jt.flag_scope(amp_reg=2):
+            assert y_amp.__dict__['_fuse_activation'][1]('silu') is None
+
+        w_grad = w.clone()
+        y_grad = provider(x, groups, w_grad, b0, 1e-5)
+        w_grad.start_grad()
+    with jt.enable_grad():
+        assert y_grad.__dict__['_fuse_activation'][1]('silu') is None
+
+
+def test_batch_norm_numel_bound_and_statistics_provider_decline_fallback():
+    from jittor._runtime.dispatch import override_kernel
+
+    with jt.no_grad():
+        w = jt.ones((2,), dtype='float32')
+        b = jt.zeros((2,), dtype='float32')
+        huge = jt.zeros((65536, 2, 128, 128), dtype='float16')
+        assert huge.numel() > 2147483647
+        assert not batch_norm.supported(huge, w, b, 1e-5)
+
+    x = jt.array(np.random.default_rng(256).normal(size=(4, 3, 8, 8)).astype(np.float32))
+    w3 = jt.ones((3,), dtype='float32')
+    b3 = jt.zeros((3,), dtype='float32')
+    rm = jt.zeros((3,), dtype='float32').stop_grad()
+    rv = jt.ones((3,), dtype='float32').stop_grad()
+    calls = []
+
+    def declining_provider(*args, **kwargs):
+        calls.append(True)
+        return None
+
+    with override_kernel('nn.batch_norm.training.statistics', 'rocm', declining_provider,
+                         supports=lambda *a, **k: True):
+        out = jt.nn.batch_norm(x, rm, rv, w3, b3, training=True)
+        out.sync()
+    assert calls and out.location() == 'device' and tuple(out.shape) == (4, 3, 8, 8)

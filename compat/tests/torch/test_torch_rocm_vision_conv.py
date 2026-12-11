@@ -1207,6 +1207,76 @@ def test_pool_guard_keeps_unverified_geometries_and_types_outside_fast_path():
             assert not pooling.supports_torch_values(x, (3,3), (1,1), (1,1), False)
 
 
+@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
+def test_rocm_max_pool2d_preserves_unbatched_scope_and_validation(dtype):
+    raw = np.random.default_rng(911).normal(size=(4, 7, 9)).astype('float32')
+    raw[0] = 0.0
+    raw[0, 1::2, ::2] = -0.0
+    raw[1, 0, 0] = np.nan
+    with torch.no_grad():
+        x3 = torch.tensor(raw, device='cuda', dtype=dtype)
+        expected = reference(x3.float().cpu().numpy()[None], (3, 3), (2, 2), (1, 1), True)[0]
+        with patch.object(pooling, 'torch_values', wraps=pooling.torch_values) as selected:
+            f = F.max_pool2d(x3, 3, 2, 1, ceil_mode=1)
+            m = torch.nn.MaxPool2d(3, 2, 1, ceil_mode=1)(x3)
+            assert selected.call_count == 2
+        for y in (f, m):
+            assert_torch_rocm_tensor(y)
+            assert y.dtype == dtype and tuple(y.shape) == expected.shape
+            out = y.float().cpu().numpy()
+            np.testing.assert_array_equal(out, expected)
+            np.testing.assert_array_equal(np.signbit(out[out == 0]), np.signbit(expected[expected == 0]))
+
+        vals, idxs = F.max_pool2d(x3, 2, 2, return_indices=True)
+        assert vals.ndim == 3 and idxs.ndim == 3
+
+        cpu_x = torch.arange(16, dtype=torch.float32, device='cpu').reshape(1, 1, 4, 4)
+        for cpu_y in (F.max_pool2d(cpu_x, 2), torch.nn.MaxPool2d(2)(cpu_x)):
+            cpu_y.sync()
+            assert cpu_y.device.type == 'cpu' and cpu_y.location() != 'device'
+
+        for bad_call in (
+            lambda: F.max_pool2d(x3, 2, stride=0),
+            lambda: torch.nn.MaxPool2d(2, stride=0)(x3),
+        ):
+            with pytest.raises(RuntimeError, match='stride'):
+                bad_call()
+
+        for bad_tuple in (
+            lambda: F.max_pool2d(x3, (2, 2, 2)),
+            lambda: F.max_pool2d(x3, 2, stride=(2,)),
+            lambda: F.max_pool2d(x3, 2, padding=(0, 0, 0)),
+            lambda: F.max_pool2d(x3, 2, dilation=(1, 1, 1)),
+            lambda: torch.nn.MaxPool2d((2, 2, 2))(x3),
+        ):
+            with pytest.raises(ValueError, match='expects 2 elements'):
+                bad_tuple()
+
+
+def test_rocm_eager_load_does_not_cache_none_when_builds_forbidden():
+    from jittor.backends.rocm import eager
+    from jittor.compat.torch.installers import factories
+
+    saved_factory = factories._ROCM_FACTORY
+    try:
+        eager.load.cache_clear()
+        factories._ROCM_FACTORY = None
+        with patch.object(jt.compiler, 'build_is_allowed', return_value=False):
+            assert eager.load() is None
+            fallback = torch.zeros((2, 3), device='cuda', dtype=torch.float32)
+            fallback.sync()
+            assert_torch_rocm_tensor(fallback)
+        assert factories._ROCM_FACTORY is None
+        mod = eager.load()
+        assert mod is not None
+        fast = torch.zeros((2, 3), device='cuda', dtype=torch.float32)
+        fast.sync()
+        assert_torch_rocm_tensor(fast)
+        assert factories._ROCM_FACTORY is mod.factory
+    finally:
+        factories._ROCM_FACTORY = saved_factory
+
+
 # ========================================================================
 # test_torch_rocm_spatial_pointwise.py
 # ========================================================================

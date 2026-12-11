@@ -1496,3 +1496,119 @@ def test_rocm_compiled_causal_metadata_mask_live_inputs():
             assert cap.stats['graph'] > 0, cap.graph_refused
         finally:
             cap.invalidate()
+
+
+@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
+def test_rocm_sdpa_autocast_mixed_dtype_and_fused_triton(dtype):
+    require_hcu()
+    rng = np.random.default_rng(917)
+    q_np = rng.normal(size=(1, 2, 1024, 64)).astype(np.float32)
+    k_np = rng.normal(size=(1, 2, 1024, 64)).astype(np.float32)
+    v_np = rng.normal(size=(1, 2, 1024, 64)).astype(np.float32)
+    with torch.no_grad(), jt.flag_scope(auto_graph_replay=0):
+        q_narrow = torch.tensor(q_np, device='cuda', dtype=dtype)
+        q_fp32 = torch.tensor(q_np, device='cuda', dtype=torch.float32)
+        k_fp32 = torch.tensor(k_np, device='cuda', dtype=torch.float32)
+        v_fp32 = torch.tensor(v_np, device='cuda', dtype=torch.float32)
+        k_narrow = k_fp32.to(dtype)
+        v_narrow = v_fp32.to(dtype)
+        with sdpa_kernel(SDPBackend.MATH):
+            expected = torch.nn.functional.scaled_dot_product_attention(
+                q_narrow, k_narrow, v_narrow, is_causal=True
+            ).float().cpu().numpy().copy()
+
+        for q_in in (q_narrow, q_fp32):
+            with torch.autocast('cuda', dtype=dtype), \
+                    mock.patch.object(triton_causal, 'inference', wraps=triton_causal.inference) as provider:
+                out = torch.nn.functional.scaled_dot_product_attention(
+                    q_in, k_fp32, v_fp32, is_causal=True
+                )
+                out.sync()
+                assert provider.call_count >= 1
+            assert_torch_rocm_tensor(out)
+            assert out.dtype == dtype
+            np.testing.assert_allclose(out.float().cpu().numpy(), expected, rtol=0.02, atol=0.008)
+
+        # Floating and boolean attn_mask + single-token decode under autocast.
+        qd = q_narrow[:, :, :1, :]
+        kd = k_fp32[:, :, :64, :]
+        vd = v_fp32[:, :, :64, :]
+        float_mask = torch.linspace(-0.5, 0.0, 64, device='cuda', dtype=torch.float32).reshape(1, 1, 1, 64)
+        bool_mask = torch.ones((1, 1, 1, 64), device='cuda', dtype=torch.bool)
+        ref_float_mask = torch.nn.functional.scaled_dot_product_attention(
+            qd, kd.to(dtype), vd.to(dtype), attn_mask=float_mask.to(dtype)
+        ).float().cpu().numpy().copy()
+        ref_bool_mask = torch.nn.functional.scaled_dot_product_attention(
+            qd, kd.to(dtype), vd.to(dtype), attn_mask=bool_mask
+        ).float().cpu().numpy().copy()
+        with torch.autocast('cuda', dtype=dtype):
+            out_fm = torch.nn.functional.scaled_dot_product_attention(qd, kd, vd, attn_mask=float_mask)
+            out_bm = torch.nn.functional.scaled_dot_product_attention(qd, kd, vd, attn_mask=bool_mask)
+        for out_m, ref_m in ((out_fm, ref_float_mask), (out_bm, ref_bool_mask)):
+            assert_torch_rocm_tensor(out_m)
+            assert out_m.dtype == dtype
+            np.testing.assert_allclose(out_m.float().cpu().numpy(), ref_m, rtol=0.02, atol=0.008)
+
+
+def test_fused_softmax_rejects_over_int32_base_view():
+    from jittor.backends.rocm.kernels import fused_softmax_rocm
+
+    with jt.no_grad():
+        small_base = jt.empty((1024, 1024), dtype='float16')
+        small_view = small_base[:256, :256]
+        small_scores = fused_softmax_rocm._Scores((256, 256))
+        small_expr = small_scores.emit(small_view, ('r0', 'col'))
+        assert [v.id for v in small_scores.inputs] == [small_base.id]
+        assert 'unsigned(' in small_expr
+
+        huge_base = jt.empty((65536, 32768), dtype='float16')
+        assert huge_base.numel() > 2147483647
+        huge_view = huge_base[:256, :256]
+        huge_scores = fused_softmax_rocm._Scores((256, 256))
+        huge_expr = huge_scores.emit(huge_view, ('r0', 'col'))
+        assert [v.id for v in huge_scores.inputs] == [huge_view.id]
+        assert 'unsigned(' not in huge_expr
+
+
+def test_attention_rows_and_sdpa_math_respect_operand_dispatch_context():
+    from jittor.backends.rocm.kernels import attention_rows, sdpa_math
+
+    with jt.no_grad(), jt.flag_scope(use_cuda=1, float32_matmul_precision='highest'):
+        q_cpu = jt.zeros((16, 8, 256, 64), dtype='float32').cpu()
+        assert not attention_rows._short_fp32_rows(q_cpu, q_cpu, q_cpu, False, None)
+        ql_cpu = jt.zeros((4, 8, 2048, 64), dtype='float32').cpu()
+        assert sdpa_math._large_fp32_tile(ql_cpu, ql_cpu, ql_cpu, 0.125, 1.0) is None
+        if get_library('hipblas').rocm_triton_causal_arch(jt.current_device()) == 'gfx928':
+            q_dev = jt.zeros((16, 8, 256, 64), dtype='float32')
+            assert attention_rows._short_fp32_rows(q_dev, q_dev, q_dev, False, None)
+            ql_dev = jt.zeros((4, 8, 2048, 64), dtype='float32')
+            assert sdpa_math._large_fp32_tile(ql_dev, ql_dev, ql_dev, 0.125, 1.0) is not None
+
+
+def test_gated_delta_and_hard_activation_bind_rocm_code_backend():
+    from jittor.backends.rocm.kernels import gated_delta, hard_activation
+
+    seen_backends = []
+    real_code = jt.code
+
+    def traced_code(*args, **kwargs):
+        seen_backends.append(kwargs.get('backend'))
+        return real_code(*args, **kwargs)
+
+    with jt.no_grad(), jt.flag_scope(use_cuda=1, keep_graph=0):
+        q = jt.ones((1, 1, 2, 16), dtype='float32')
+        k = jt.ones((1, 1, 2, 16), dtype='float32')
+        v = jt.ones((1, 1, 2, 16), dtype='float32')
+        g = jt.zeros((1, 1, 2), dtype='float32')
+        beta = jt.full((1, 1, 2), 0.5, dtype='float32')
+        state0 = jt.zeros((1, 2, 16, 16), dtype='float32')
+        x = jt.linspace(-3.0, 3.0, 32).float32()
+        with mock.patch.object(jt, 'code', side_effect=traced_code):
+            out1, st1 = gated_delta.gated_delta_decode(q, k, v, g, beta, state0, output_final_state=True)
+            out2, st2 = gated_delta.gated_delta_decode(q, k, v, g, beta, state0, output_final_state=False)
+            act = hard_activation.hard_activation(x, 'hardswish')
+        for t in (out1, st1, out2, act):
+            t.sync()
+            assert t.location() == 'device'
+        assert st2 is None
+        assert seen_backends == ['rocm', 'rocm', 'rocm']

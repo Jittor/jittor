@@ -78,11 +78,12 @@ PYHIP
 
 `use_cuda` is the runtime's general accelerator switch; `JT_BACKEND=rocm` selects the actual backend.
 This check forbids CPU fallback. Configuration reports a missing HIP runtime development library as
-`libamdhip64.so`; missing hipBLAS or rocPRIM dependencies also fail explicitly. When the SDK
-provides the MIOpen header and library, large FP32 inference convolutions can use bounded MIOpen
-solutions, with the native hipBLAS path also available.
-This check does not establish convolution-library, multi-device
-communication, or arbitrary-model support; see [platform support](../guides/hardware/platform-support.en.md)
+`libamdhip64.so`; missing hipBLAS or rocPRIM dependencies also fail explicitly. When the ROCm/DTK SDK
+provides the corresponding headers and libraries, optional MIOpen (convolution, batch norm, RNN inference),
+hipFFT, rocSOLVER, and RCCL integrations are supported, with the native hipBLAS/HIP paths still available
+when optional libraries are absent.
+This check does not establish optional-library, multi-device
+communication, or arbitrary-model acceptance; see [platform support](../guides/hardware/platform-support.en.md)
 for the validation scope.
 
 ## Install CUDA from PyPI wheels

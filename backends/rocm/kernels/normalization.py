@@ -423,13 +423,24 @@ def _normalize(x,weight,bias,eps,kind,extent,act=''):
         cuda_src=_source(kind,extent,float(eps),*spec,act)))
 
 
+def _operand_stamps(*values):
+    return tuple((v.var_ptr, v._saved_storage_version()) if isinstance(v, jt.Var) else v
+                 for v in values)
+
+
 def group_norm(x,num_groups,weight=1,bias=0,eps=1e-5):
     if not supports_group_norm(x,num_groups,weight,bias,eps):return None
     def build(act):
         if act not in ('','silu'):return None
         return _normalize(x,weight,bias,eps,'group',num_groups,act)
     y=build('')
-    offer_activation(y,build)
+    stamps=_operand_stamps(x,weight,bias)
+    def activate(act):
+        if (not jt.flags.amp_reg and not _output_requires_grad(x,weight,bias)
+                and _operand_stamps(x,weight,bias)==stamps):
+            return build(act)
+        return None
+    offer_activation(y,activate)
     return y
 
 
