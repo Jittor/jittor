@@ -347,7 +347,11 @@ def _install_nn_extras(nn, registry=None):
     if parallel_distributed_mod is None:
         parallel_distributed_mod = _types_nn_private.ModuleType("torch.nn.parallel.distributed")
         _modules["torch.nn.parallel.distributed"] = parallel_distributed_mod
-    parallel_distributed_mod.DistributedDataParallel = parallel_mod.DistributedDataParallel
+    ddp = parallel_mod.DistributedDataParallel
+    # Pickle resolves the adapted class through this frontend module.
+    ddp.__module__ = parallel_distributed_mod.__name__
+    ddp.__name__ = ddp.__qualname__ = "DistributedDataParallel"
+    parallel_distributed_mod.DistributedDataParallel = ddp
     parallel_mod.distributed = parallel_distributed_mod
     parallel_sg_mod = _modules.get("torch.nn.parallel.scatter_gather")
     if parallel_sg_mod is None:
