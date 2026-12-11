@@ -463,7 +463,7 @@ def split(d, split_size, dim=0):
         if split_size < 0:
             raise ValueError("split: split_size must be non-negative, got {}".format(split_size))
         if shape == 0:
-            return [d[(slice(None),) * dim + (slice(0, 0),)]]
+            return (d[(slice(None),) * dim + (slice(0, 0),)],)
         if split_size == 0:
             raise ValueError("split: split_size can only be 0 when dimension size is 0")
         if shape % split_size == 0:
@@ -478,6 +478,7 @@ def split(d, split_size, dim=0):
                 )
             )
 
+    orig_d = d
     ans = []
     last = 0
     s_last = len(split_size)-1
@@ -490,11 +491,13 @@ def split(d, split_size, dim=0):
             return result
     for j, i in enumerate(split_size):
         if i==0:
-            ans.append(d[(slice(None),) * dim + (slice(last, last),)])
+            ans.append(orig_d[(slice(None),) * dim + (slice(last, last),)])
             continue
 
         ss = (slice(None),)*dim+(slice(last,last+i),)
         new_d, d = slice_kernel(d, ss, j == s_last, gopt_disable)
+        if isinstance(orig_d, Var) and isinstance(new_d, Var) and not new_d._is_view():
+            new_d._set_view_of(orig_d, ss)
 
         last +=i
         ans.append(new_d)

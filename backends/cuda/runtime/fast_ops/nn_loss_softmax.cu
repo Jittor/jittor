@@ -650,7 +650,7 @@ __global__ void k_ce_fwd_t(
             if (lane == 0) {
                 float w = wp ? load_elem_f32<DTYPE>(wp, t) : 1.0f;
                 float xt = load_elem_f32<DTYPE>(xp, base + t);
-                float lv = (::logf(v) - (xt - row_max)) * w;
+                float lv = (w == 0.0f) ? 0.0f : (::logf(v) - (xt - row_max)) * w;
                 if constexpr (WRITE_F32) static_cast<float*>(loss_out)[row] = lv;
                 else store_elem_f32<DTYPE>(loss_out, row, lv);
                 if (rw_p) rw_p[row] = w;
@@ -720,7 +720,7 @@ __global__ void k_nll_fwd_t(
             return;
         }
         float w = wp ? load_elem_f32<DTYPE>(wp, t) : 1.0f;
-        float lv = -load_elem_f32<DTYPE>(xp, row * C + t) * w;
+        float lv = (w == 0.0f) ? 0.0f : (-load_elem_f32<DTYPE>(xp, row * C + t) * w);
         if constexpr (WRITE_F32) static_cast<float*>(loss_out)[row] = lv;
         else store_elem_f32<DTYPE>(loss_out, row, lv);
         if (rw_p) rw_p[row] = w;
@@ -1029,7 +1029,7 @@ __global__ __launch_bounds__(256) void k_ce_fused_fwd_warp(
             if (isnan(log_s)) m = CUDART_NAN_F;
             float w = wp ? load_elem_f32<DTYPE>(wp, t) : 1.0f;
             float xt = load_elem_f32<DTYPE>(xp, base + t);
-            float lv = (log_s - (xt - m)) * w;
+            float lv = (w == 0.0f) ? 0.0f : (log_s - (xt - m)) * w;
             if constexpr (WRITE_F32) static_cast<float*>(loss_out)[row] = lv;
             else store_elem_f32<DTYPE>(loss_out, row, lv);
             if (rw_p) rw_p[row] = w;
@@ -1140,7 +1140,7 @@ __global__ __launch_bounds__(256) void k_ce_fused_fwd_block(
                 if (isnan(log_s)) m = CUDART_NAN_F;
                 float w = wp ? load_elem_f32<DTYPE>(wp, t) : 1.0f;
                 float xt = load_elem_f32<DTYPE>(xp, base + t);
-                float lv = (log_s - (xt - m)) * w;
+                float lv = (w == 0.0f) ? 0.0f : (log_s - (xt - m)) * w;
                 if constexpr (WRITE_F32) static_cast<float*>(loss_out)[row] = lv;
                 else store_elem_f32<DTYPE>(loss_out, row, lv);
                 if (rw_p) rw_p[row] = w;

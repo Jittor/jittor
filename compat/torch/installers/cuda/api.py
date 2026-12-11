@@ -1991,24 +1991,18 @@ def _api_c_nn_avg_pool2d(input, kernel_size, stride=(), padding=0, ceil_mode=Fal
                          count_include_pad=True, divisor_override=None):
     F = get_install_context(jt).target_namespace.nn.functional
     st = None if stride == () else stride
-    out = F.avg_pool2d(input, kernel_size, stride=st, padding=padding,
-                       ceil_mode=ceil_mode, count_include_pad=count_include_pad)
-    if divisor_override is not None:
-        ks = (kernel_size, kernel_size) if isinstance(kernel_size, int) else tuple(kernel_size)
-        out = out * (float(ks[0] * ks[1]) / float(divisor_override))
-    return out
+    return F.avg_pool2d(input, kernel_size, stride=st, padding=padding,
+                        ceil_mode=ceil_mode, count_include_pad=count_include_pad,
+                        divisor_override=divisor_override)
 
 
 def _api_c_nn_avg_pool3d(input, kernel_size, stride=(), padding=0, ceil_mode=False,
                          count_include_pad=True, divisor_override=None):
     F = get_install_context(jt).target_namespace.nn.functional
     st = None if stride == () else stride
-    out = F.avg_pool3d(input, kernel_size, stride=st, padding=padding,
-                       ceil_mode=ceil_mode, count_include_pad=count_include_pad)
-    if divisor_override is not None:
-        ks = (kernel_size,) * 3 if isinstance(kernel_size, int) else tuple(kernel_size)
-        out = out * (float(ks[0] * ks[1] * ks[2]) / float(divisor_override))
-    return out
+    return F.avg_pool3d(input, kernel_size, stride=st, padding=padding,
+                        ceil_mode=ceil_mode, count_include_pad=count_include_pad,
+                        divisor_override=divisor_override)
 
 
 class StorageWeakRef:

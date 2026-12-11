@@ -450,13 +450,15 @@ PyObject* fast_getitem(PyObject* self, PyObject* index) {
 
 PyObject* fast_split_slices(PyObject* self, PyObject* sizes, int64 dim, int gopt_disable) {
     if (!PyObject_TypeCheck(self, &PyjtVarHolder.ht_type)
+            || has_blocking_torch_wrapper_state(self)
             || !(PyList_CheckExact(sizes) || PyTuple_CheckExact(sizes))
             || kernel_op_registered("tensor.getitem"))
         Py_RETURN_NONE;
     auto** attributes = _PyObject_GetDictPtr(self);
     if (attributes && *attributes && PyDict_GetItemString(*attributes, "getitem"))
         Py_RETURN_NONE;
-    auto* var = GET_RAW_PTR(VarHolder, self)->var;
+    auto* holder = GET_RAW_PTR(VarHolder, self);
+    auto* var = holder->var;
     if (dim < 0 || dim >= var->shape.size() || var->num < 0
             || (dim == 0 && !gopt_disable && var->is_contiguous()))
         Py_RETURN_NONE;
@@ -476,6 +478,7 @@ PyObject* fast_split_slices(PyObject* self, PyObject* sizes, int64 dim, int gopt
     if (remainder) Py_RETURN_NONE;
 
     PyTensorFrontendScope scope(self);
+    Var* input_var = holder->grad_input();
     PyObjHolder outputs(PyTuple_New(count));
     if (!outputs.obj) return nullptr;
     int64 offset = 0;
@@ -485,7 +488,10 @@ PyObject* fast_split_slices(PyObject* self, PyObject* sizes, int64 dim, int gopt
             slices.slices[axis].slice = {0, 0, 1, 7};
         auto end = offset + extents[i];
         slices.slices[dim].slice = {offset, end, 1, 4};
-        auto* result = to_py_object<VarHolder*>(new VarHolder(make_getitem(var, move(slices))));
+        VarSlices recorded(slices);
+        auto* out = new VarHolder(make_getitem(input_var, move(slices)));
+        out->set_view_of(holder, move(recorded));
+        auto* result = to_py_object<VarHolder*>(out);
         if (!result) return nullptr;
         PyTuple_SET_ITEM(outputs.obj, i, result);
         offset = end;

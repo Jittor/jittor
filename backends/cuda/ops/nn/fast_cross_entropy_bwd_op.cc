@@ -161,7 +161,11 @@ VarPtr FastCrossEntropyBwdOp::grad(Var* out_v, Var* ddout, Var* v, int v_index) 
         res = make_reduce(contrib.ptr, ns_add, NanoVector(0), false);
     } else {
         VarPtr s = make_reduce(contrib.ptr, ns_add, NanoVector(0), false);
-        res = make_binary(s.ptr, total_w.ptr, ns_divide);
+        VarPtr zero_s = make_number(0.0f, s.ptr);
+        VarPtr one_s = make_number(1.0f, total_w.ptr);
+        VarPtr nz = make_binary(total_w.ptr, zero_s.ptr, ns_not_equal);
+        VarPtr safe_tw = make_ternary(nz.ptr, total_w.ptr, one_s.ptr);
+        res = make_ternary(nz.ptr, make_binary(s.ptr, safe_tw.ptr, ns_divide).ptr, zero_s.ptr);
     }
     return (res->dtype() != dout->dtype()) ? make_unary(res.ptr, dout->dtype()) : res;
 }

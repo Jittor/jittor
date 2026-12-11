@@ -54,7 +54,7 @@ uint64 cuda_graph_direct_output_ptr(PyObject* output, PyObject* protected_vars) 
         return 0;
     if (v->share_src != nullptr || !v->mem_ptr || !v->allocator || !v->allocator->is_cuda())
         return 0;
-    if (std::strcmp(v->allocator->name(), "graph_pool") == 0) return 0;
+    if (is_graph_pool_allocator(v->allocator)) return 0;
 
     // Must be a computed kept output of this capture (or a ready_storage_alias
     // sharing a computed kept root such as a captured backward gradient).
@@ -113,11 +113,12 @@ PyObject* try_rms_norm_cuda(PyObject* x, PyObject* weight, PyObject* epsilon,
             || !PyObject_TypeCheck(weight, &PyjtVarHolder.ht_type)
             || !(PyFloat_CheckExact(epsilon) || PyLong_CheckExact(epsilon)))
         Py_RETURN_NONE;
-    Var* input = GET_RAW_PTR(VarHolder, x)->var;
-    Var* gamma = GET_RAW_PTR(VarHolder, weight)->var;
+    VarHolder* xh = GET_RAW_PTR(VarHolder, x);
+    VarHolder* gh = GET_RAW_PTR(VarHolder, weight);
+    Var* input = xh->var;
+    Var* gamma = gh->var;
     if (!runtime_flag_no_grad()
-            && ((!input->is_stop_grad() && !input->flag(VarFlags::_requires_grad_disabled))
-                || (!gamma->is_stop_grad() && !gamma->flag(VarFlags::_requires_grad_disabled))))
+            && (xh->get_requires_grad() || gh->get_requires_grad()))
         Py_RETURN_NONE;
     NanoString dt = input->dtype();
     if ((dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16)
@@ -177,8 +178,8 @@ PyObject* try_snapshot_cuda_step_output(PyObject* source, bool allow_grad, bool 
     if (device.backend != BackendId::Cuda) Py_RETURN_NONE;
 
     PyTensorFrontendScope frontend(Py_TYPE(source));
-    if (allow_direct && !allow_grad && value->is_stop_grad()) {
-        return to_py_object<VarHolder*>(new VarHolder(VarPtr(value)));
+    if (allow_direct && !allow_grad && value->is_stop_grad() && value->allocator->can_share()) {
+        return to_py_object<VarHolder*>(new VarHolder(ready_storage_alias(GET_RAW_PTR(VarHolder, source))));
     }
     ExecutorEntryScope entry;
     VarPtr snapshot(value->shape, value->dtype());
@@ -393,15 +394,208 @@ struct FastConstInput {
     uint64 version = 0;
 };
 
+struct CudaStepDirectOutState {
+    std::thread::id owner_thread;
+    bool multi_thread = false;
+    uint64 creation_epoch = 0;
+    uint64 last_direct_out_epoch = 0;
+    std::unordered_set<Var*> internal_vars;
+};
+
+constexpr const char* kCudaStepDirectOutCapsuleName = "jittor.cuda_step_direct_out_state";
+
+void destroy_cuda_step_direct_out_state(PyObject* capsule) {
+    auto* ptr = static_cast<std::shared_ptr<CudaStepDirectOutState>*>(
+        PyCapsule_GetPointer(capsule, kCudaStepDirectOutCapsuleName));
+    delete ptr;
+}
+
+std::shared_ptr<CudaStepDirectOutState> make_direct_out_state(
+    const vector<VarHolder*>& graph_outs, uint64 creation_epoch
+) {
+    auto st = std::make_shared<CudaStepDirectOutState>();
+    st->owner_thread = std::this_thread::get_id();
+    st->creation_epoch = creation_epoch;
+    st->last_direct_out_epoch = creation_epoch;
+    std::lock_guard<std::mutex> guard(share_ring_mutex());
+    for (VarHolder* h : graph_outs) {
+        if (!h || !h->var) continue;
+        Var* v = h->var;
+        st->internal_vars.insert(v);
+        if (Var* m = v->share_next) {
+            while (m && m != v) {
+                st->internal_vars.insert(m);
+                m = m->share_next;
+            }
+        }
+    }
+    return st;
+}
+
+bool materialize_cuda_step_output_readers(const vector<VarHolder*>& graph_outs) {
+    vector<Var*> written;
+    written.reserve(graph_outs.size());
+    for (VarHolder* h : graph_outs) {
+        if (h && h->var) written.push_back(h->var);
+    }
+    if (written.empty()) return false;
+    auto readers = saved_storage_readers(written);
+    if (readers.empty()) return false;
+    struct KeepZeroScope {
+        int previous = keep_graph;
+        KeepZeroScope() { keep_graph = 0; }
+        ~KeepZeroScope() { keep_graph = previous; }
+    } keep_zero;
+    materialize_step_values(readers, false);
+    return true;
+}
+
+// Detach live external share-ring aliases of `graph_outs` onto fresh regular
+// CUDA buffers before overwriting `graph_outs` (or releasing the graph).
+// Caller must hold ExecutorEntryScope and have acquired the compute stream if
+// `stream_acquired` is true; otherwise this acquires/releases it on demand.
+bool detach_and_bump_cuda_step_direct_outputs(
+    CudaStepDirectOutState* st,
+    const vector<VarHolder*>& graph_outs,
+    bool force_detach,
+    bool stream_acquired
+) {
+    if (!st) return false;
+    if (!st->multi_thread && std::this_thread::get_id() != st->owner_thread)
+        st->multi_thread = true;
+    const uint64 cur_epoch = g_cudagraph_step_epoch;
+    const bool allow_direct = !force_detach && !st->multi_thread
+        && (cur_epoch != st->creation_epoch);
+    const bool need_cow = force_detach
+        || (!st->multi_thread && cur_epoch != st->creation_epoch
+            && cur_epoch == st->last_direct_out_epoch);
+
+    if (need_cow) {
+        for (VarHolder* out_h : graph_outs) {
+            Var* val = out_h ? out_h->var : nullptr;
+            if (!val || !val->mem_ptr || !val->allocator) continue;
+            Device dev = allocation_device(val->allocator);
+            if (dev.backend != BackendId::Cuda) continue;
+            Allocator* old_alloc = val->allocator;
+            size_t old_allocation = val->allocation;
+            char* base_ptr = val->storage_span_bytes() == 0
+                ? static_cast<char*>(val->mem_ptr)
+                : static_cast<char*>(val->mem_ptr) - val->storage_offset_bytes;
+
+            size_t total_bytes = 0;
+            bool has_ext = false;
+            {
+                std::lock_guard<std::mutex> guard(share_ring_mutex());
+                if (Var* m = val->share_next) {
+                    size_t val_end = static_cast<size_t>(
+                        (static_cast<char*>(val->mem_ptr) - base_ptr) + val->storage_span_bytes());
+                    total_bytes = val_end;
+                    while (m && m != val) {
+                        if (!st->internal_vars.count(m) && m->mem_ptr
+                                && m->allocator == old_alloc && m->allocation == old_allocation) {
+                            has_ext = true;
+                            size_t m_end = static_cast<size_t>(
+                                (static_cast<char*>(m->mem_ptr) - base_ptr) + m->storage_span_bytes());
+                            if (m_end > total_bytes) total_bytes = m_end;
+                        }
+                        m = m->share_next;
+                    }
+                }
+            }
+            if (!has_ext || total_bytes == 0) continue;
+
+            Allocator* reg_alloc = get_regular_allocator(dev, false);
+            Allocation fresh(reg_alloc, total_bytes);
+            if (!stream_acquired) backend_compute_stream_acquire();
+            try {
+                backend_copy(fresh.ptr, dev, base_ptr, dev, total_bytes, true);
+            } catch (...) {
+                if (!stream_acquired && dev.index >= 0 && dev.index < 64) {
+                    try { backend_compute_stream_release(1ull << dev.index); } catch (...) {}
+                }
+                throw;
+            }
+            if (!stream_acquired && dev.index >= 0 && dev.index < 64)
+                backend_compute_stream_release(1ull << dev.index);
+
+            vector<Var*> ext_members;
+            vector<size_t> offsets;
+            vector<size_t> spans;
+            {
+                std::lock_guard<std::mutex> guard(share_ring_mutex());
+                if (Var* m = val->share_next) {
+                    while (m && m != val) {
+                        Var* nxt = m->share_next;
+                        if (!st->internal_vars.count(m) && m->mem_ptr
+                                && m->allocator == old_alloc && m->allocation == old_allocation) {
+                            ext_members.push_back(m);
+                        }
+                        m = nxt;
+                    }
+                }
+                if (!ext_members.empty()) {
+                    offsets.resize(ext_members.size());
+                    spans.resize(ext_members.size());
+                    for (size_t k = 0; k < ext_members.size(); ++k) {
+                        offsets[k] = static_cast<size_t>(
+                            static_cast<char*>(ext_members[k]->mem_ptr) - base_ptr);
+                        spans[k] = static_cast<size_t>(ext_members[k]->storage_span_bytes());
+                        if (k > 0) {
+                            CHECK(reg_alloc->share_with(spans[k], fresh.allocation, offsets[k]));
+                        }
+                    }
+                    for (Var* ext : ext_members) share_group_unlink_locked(ext);
+                    if (ext_members.size() >= 2) {
+                        Var* head = ext_members[0];
+                        head->share_next = head->share_prev = head;
+                        for (size_t k = 1; k < ext_members.size(); ++k) {
+                            Var* child = ext_members[k];
+                            child->share_prev = head;
+                            child->share_next = head->share_next;
+                            head->share_next->share_prev = child;
+                            head->share_next = child;
+                        }
+                    }
+                    auto new_ver = StorageVersionPtr::make(ext_members[0]->id);
+                    for (size_t k = 0; k < ext_members.size(); ++k) {
+                        Var* ext = ext_members[k];
+                        ext->mem_ptr = static_cast<char*>(fresh.ptr) + offsets[k];
+                        if (spans[k] > 0) ext->storage_offset_bytes = offsets[k];
+                        ext->storage_capacity_bytes = static_cast<int64>(total_bytes);
+                        ext->allocation = fresh.allocation;
+                        ext->allocator = reg_alloc;
+                        ext->set_storage_version(new_ver);
+                    }
+                }
+            }
+            if (!ext_members.empty()) {
+                for (size_t k = 0; k < ext_members.size(); ++k) {
+                    old_alloc->free(base_ptr + offsets[k], spans[k], old_allocation);
+                }
+                fresh.ptr = nullptr;
+                fresh.allocator = nullptr;
+                fresh.allocation = 0;
+            }
+        }
+    }
+
+    if (!force_detach) {
+        for (VarHolder* out_h : graph_outs) {
+            if (out_h && out_h->var && out_h->var->peek_storage_version())
+                out_h->var->note_storage_mutation();
+        }
+    }
+    if (allow_direct) st->last_direct_out_epoch = cur_epoch;
+    return allow_direct;
+}
+
 struct FastCudaStepReplay {
     int64 graph_handle = 0;
     int64 pool_handle = 0;
     bool guard_external_backward = false;
     bool expect_no_grad = true;
     int output_kind = 3; // 0=single var, 1=tuple, 2=list, 3=list for _rebuild
-    std::thread::id owner_thread;
-    bool multi_thread = false;
-    uint64 last_direct_out_epoch = 0;
+    std::shared_ptr<CudaStepDirectOutState> direct_out_state;
 
     vector<FastArgSlot> pos_slots;
     vector<FastKwargSlot> kw_slots;
@@ -946,6 +1140,51 @@ PyObject* tag_replayed_result(PyObject* value, PyObject* sources) {
     return tagged;
 }
 
+PyObject* create_cuda_step_direct_out_state(PyObject* graph_outs, uint64 creation_epoch) {
+    PyObjHolder seq(PySequence_Fast(graph_outs, "graph_outs"));
+    if (!seq.obj) return nullptr;
+    Py_ssize_t n = PySequence_Fast_GET_SIZE(seq.obj);
+    PyObject** items = PySequence_Fast_ITEMS(seq.obj);
+    vector<VarHolder*> ptrs;
+    ptrs.reserve(n);
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        if (PyObject_TypeCheck(items[i], &PyjtVarHolder.ht_type))
+            ptrs.push_back(GET_RAW_PTR(VarHolder, items[i]));
+    }
+    auto* holder = new std::shared_ptr<CudaStepDirectOutState>(
+        make_direct_out_state(ptrs, creation_epoch));
+    PyObject* cap = PyCapsule_New(holder, kCudaStepDirectOutCapsuleName,
+                                  destroy_cuda_step_direct_out_state);
+    if (!cap) delete holder;
+    return cap;
+}
+
+bool prepare_cuda_step_direct_outputs(PyObject* state_capsule, PyObject* graph_outs,
+                                      bool force_detach) {
+    if (!state_capsule || state_capsule == Py_None
+            || !PyCapsule_IsValid(state_capsule, kCudaStepDirectOutCapsuleName))
+        return false;
+    auto* sp = static_cast<std::shared_ptr<CudaStepDirectOutState>*>(
+        PyCapsule_GetPointer(state_capsule, kCudaStepDirectOutCapsuleName));
+    if (!sp || !*sp) return false;
+    PyObjHolder seq(PySequence_Fast(graph_outs, "graph_outs"));
+    if (!seq.obj) {
+        PyErr_Clear();
+        return false;
+    }
+    Py_ssize_t n = PySequence_Fast_GET_SIZE(seq.obj);
+    PyObject** items = PySequence_Fast_ITEMS(seq.obj);
+    vector<VarHolder*> ptrs;
+    ptrs.reserve(n);
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        if (PyObject_TypeCheck(items[i], &PyjtVarHolder.ht_type))
+            ptrs.push_back(GET_RAW_PTR(VarHolder, items[i]));
+    }
+    ExecutorEntryScope entry;
+    materialize_cuda_step_output_readers(ptrs);
+    return detach_and_bump_cuda_step_direct_outputs(sp->get(), ptrs, force_detach, false);
+}
+
 PyObject* build_fast_cuda_step_replay(
     int64 graph_handle, int64 pool_handle, bool guard_external_backward,
     bool expect_no_grad, PyObject* pos_args, PyObject* kwargs, PyObject* targets,
@@ -953,7 +1192,8 @@ PyObject* build_fast_cuda_step_replay(
     PyObject* const_inputs, PyObject* state_holders, PyObject* state_olds,
     PyObject* guards, PyObject* prologue_hooks, PyObject* out_requires_grad,
     PyObject* diff_leaves, PyObject* graph_outs, int output_kind,
-    PyObject* object_arguments, PyObject* scalar_guards, PyObject* leaf_ptr_guards) {
+    PyObject* object_arguments, PyObject* scalar_guards, PyObject* leaf_ptr_guards,
+    PyObject* direct_out_state) {
     if (!graph_handle || output_kind < 0 || output_kind > 3) Py_RETURN_NONE;
     if (!PyTuple_Check(pos_args)) Py_RETURN_NONE;
     if (kwargs != Py_None && !PyDict_Check(kwargs)) Py_RETURN_NONE;
@@ -1016,8 +1256,15 @@ PyObject* build_fast_cuda_step_replay(
     if (output_kind == 0 && state->graph_outs.size() != 1) Py_RETURN_NONE;
     state->graph_out_types.reserve(state->graph_out_objs.size());
     for (PyObject* o : state->graph_out_objs) state->graph_out_types.push_back(Py_TYPE(o));
-    state->owner_thread = std::this_thread::get_id();
-    state->last_direct_out_epoch = g_cudagraph_step_epoch;
+    if (direct_out_state && direct_out_state != Py_None
+            && PyCapsule_IsValid(direct_out_state, kCudaStepDirectOutCapsuleName)) {
+        auto* sp = static_cast<std::shared_ptr<CudaStepDirectOutState>*>(
+            PyCapsule_GetPointer(direct_out_state, kCudaStepDirectOutCapsuleName));
+        if (sp && *sp) state->direct_out_state = *sp;
+    }
+    if (!state->direct_out_state) {
+        state->direct_out_state = make_direct_out_state(state->graph_outs, g_cudagraph_step_epoch);
+    }
 
     if (state_holders != Py_None && state_olds != Py_None) {
         if (!collect_var_holders(state_holders, state->state_holder_objs, state->state_holders))
@@ -1421,6 +1668,15 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
             Py_RETURN_NONE;
     }
 
+    // Materialize any pending lazy consumers reading previous direct graph
+    // outputs before running prologue hooks or launching into graph buffers.
+    {
+        ExecutorEntryScope entry;
+        if (materialize_cuda_step_output_readers(state->graph_outs)) {
+            if (graph_leaves_moved(state->graph_handle)) Py_RETURN_NONE;
+        }
+    }
+
     // All read-only guards and input readiness passed; safe to advance
     // prologue hooks (e.g. live optimizer step counters) once.
     for (PyObject* hook : state->prologue_hooks) {
@@ -1429,13 +1685,7 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
     }
 
     const bool outer_no_grad = runtime_flag_no_grad();
-    if (!state->multi_thread && std::this_thread::get_id() != state->owner_thread)
-        state->multi_thread = true;
-    const uint64 cur_step_epoch = g_cudagraph_step_epoch;
-    const bool allow_direct_out = !state->multi_thread
-        && cur_step_epoch != state->last_direct_out_epoch;
-    if (allow_direct_out)
-        state->last_direct_out_epoch = cur_step_epoch;
+    bool allow_direct_out = false;
     const size_t n_outs = state->graph_outs.size();
     vector<VarPtr> snapshots;
     snapshots.reserve(n_outs);
@@ -1488,6 +1738,9 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
                 }
             }
 
+            allow_direct_out = detach_and_bump_cuda_step_direct_outputs(
+                state->direct_out_state.get(), state->graph_outs, false, true);
+
             int64 launch_scope = graph_pool_enter_launch(state->graph_handle);
             try {
                 note_graph_launch_begin();
@@ -1503,9 +1756,10 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
                 Var* val = state->graph_outs[i]->var;
                 const bool direct_i = allow_direct_out
                     && (outer_no_grad || !state->out_requires_grad[i])
-                    && val->is_finished() && val->is_stop_grad();
+                    && val->is_finished() && val->is_stop_grad()
+                    && val->allocator && val->allocator->can_share();
                 if (direct_i) {
-                    snapshots.emplace_back(val);
+                    snapshots.push_back(ready_storage_alias(state->graph_outs[i]));
                     continue;
                 }
                 if (!regular_alloc) regular_alloc = get_regular_allocator(device, false);

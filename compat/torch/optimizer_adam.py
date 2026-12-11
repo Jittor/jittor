@@ -7,7 +7,7 @@ and an import at module level here would put both on an import-time cycle.
 import jittor as jt
 from types import GetSetDescriptorType
 from jittor.optim.algorithms.adam import adam_update
-from jittor.optim.base import _update_preserve_dtype
+from jittor.optim.base import _effective_device, _update_preserve_dtype
 from jittor._runtime import dispatch as _dispatch
 from .context import get_install_context
 from . import tensor_object_state as _tensor_object_state
@@ -530,21 +530,53 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
             if active:
                 # With zero decay Adam and AdamW have the same update. The
                 # CUDA provider also accepts Adam's live step/LR accounting.
-                if group_decoupled or _dispatch.dispatch_context(active[0][0]).backend == "cuda":
-                    fused_impl = _dispatch.select_kernel("optim.adamw_fused", active)
+                by_dev = {}
+                aligned = True
+                for entry in active:
+                    dev = _effective_device(entry[0])
+                    if (_effective_device(entry[1]) != dev
+                            or _effective_device(entry[2]) != dev
+                            or _effective_device(entry[3]) != dev):
+                        aligned = False
+                        break
+                    by_dev.setdefault(dev, []).append(entry)
+                if aligned:
+                    if len(by_dev) == 1:
+                        if group_decoupled or _dispatch.dispatch_context(active[0][0]).backend == "cuda":
+                            fused_impl = _dispatch.select_kernel("optim.adamw_fused", active)
+                    elif all(dev >= 0 and _dispatch.dispatch_context(dev_entries[0][0]).backend == "cuda"
+                             for dev, dev_entries in by_dev.items()):
+                        chosen = None
+                        for dev_entries in by_dev.values():
+                            cand = _dispatch.select_kernel("optim.adamw_fused", dev_entries)
+                            if cand is None or (chosen is not None and cand is not chosen):
+                                chosen = None
+                                break
+                            chosen = cand
+                        fused_impl = chosen
         if fused_impl is not None:
             # Provider selection is an observable callback boundary: rebuild
             # eligibility and read counters after it, independently of active.
             stepped = _adam_metadata_batch(pg, grads, param_steps, advance=True)
-            if stepped is None:
+            if stepped is not None:
+                params_l, moments_l, values_l = pg["params"], pg["m"], pg["values"]
+                active = [
+                    (params_l[i], moments_l[i], values_l[i], grads[i],
+                     param_steps[i]._value - 1)
+                    for i in stepped
+                ]
+            else:
                 stepped = []
+                active = []
                 for i, (p, g, v, m) in enumerate(zip(
                         pg["params"], grads, pg["values"], pg["m"])):
                     if not p.requires_grad or not isinstance(g, jt.Var) \
                             or g.shape != p.shape:
                         continue
-                    param_steps[i] = int(param_steps[i]) + 1
+                    cur_step = int(param_steps[i])
+                    param_steps[i] = cur_step + 1
                     stepped.append(i)
+                    active.append((p, m, v, g, cur_step))
             lr_arg = lr
             if (not step_capture.active() and not step_capture.tracing()
                     and not isinstance(lr_arg, jt.Var)

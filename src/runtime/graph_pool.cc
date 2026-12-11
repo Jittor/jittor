@@ -226,4 +226,8 @@ int64 graph_pool_enter_launch(int64 graph) {
     return graph_pool_scope_begin(found->second->id, false);
 }
 void graph_pool_leave_launch(int64 token) { if (token) graph_pool_scope_end(token); }
+
+bool is_graph_pool_allocator(const Allocator* allocator) {
+    return dynamic_cast<const PoolAllocator*>(allocator) != nullptr;
+}
 }

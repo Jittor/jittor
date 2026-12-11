@@ -95,7 +95,7 @@ class TestPoolStructure(unittest.TestCase):
             "pool3d": "(x, kernel_size, op, padding=0, stride=None)",
             "avg_pool2d": (
                 "(x, kernel_size, stride=None, padding=0, ceil_mode=False, "
-                "count_include_pad=True)"
+                "count_include_pad=True, divisor_override=None)"
             ),
             "_no_dilation": "(dilation)",
             "max_pool2d": (
@@ -274,6 +274,7 @@ class TestPoolStructure(unittest.TestCase):
                     (
                         ("kernel_size", 2), ("stride", 2), ("padding", 0),
                         ("ceil_mode", False), ("count_include_pad", True),
+                        ("divisor_override", None),
                     ),
                 )),),
             ),
@@ -284,6 +285,7 @@ class TestPoolStructure(unittest.TestCase):
                     (
                         ("kernel_size", 2), ("stride", 2), ("padding", 0),
                         ("ceil_mode", False), ("count_include_pad", True),
+                        ("divisor_override", None),
                     ),
                 )),),
             ),
@@ -369,7 +371,9 @@ class TestPoolStructure(unittest.TestCase):
         )
         with mock.patch.object(_average, "_avg_pool_nd") as target:
             pool_facade.avg_pool2d("input", 2, 3, 1, True, False)
-        target.assert_called_once_with("input", 2, 2, 3, 1, True, False, "avg_pool2d")
+        target.assert_called_once_with(
+            "input", 2, 2, 3, 1, True, False, "avg_pool2d", divisor_override=None
+        )
         self._assert_function_dispatch(
             "_pool2d", lambda: pool_facade.max_pool2d(kernel_size=2, input="input"),
             dict(common, stride=(2, 2), padding=(0, 0), op="maximum"),

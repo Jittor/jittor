@@ -368,6 +368,8 @@ class TestCleanupStructure(unittest.TestCase):
             "complex_device": "the same fixture, named for the complex dtype tests",
             "scalar_device": "the same fixture, named for the scalar-contract tests",
             "scalar_promotion_device": "the same fixture, named for the promotion tests",
+            "_check_loc": "a two-line device-location assertion in the compat regression tests",
+            "_devices": "a cpu/cuda device-list helper repeated across the per-file regression suites",
         }
 
         def in_test_tree(group):
