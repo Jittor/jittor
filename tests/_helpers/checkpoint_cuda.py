@@ -26,6 +26,7 @@ def snapshot(value):
 
 def curand_position():
     import jittor as jt
-    backend = jt.compile_extern.get_library("curand", load=True)
+    backend = (jt.compile_extern.get_library("curand", load=True)
+               or jt.compile_extern.get_library("hiprand", load=True))
     return (int(backend.curand_generator_seed(0)),
             int(backend.curand_generator_offset(0)))

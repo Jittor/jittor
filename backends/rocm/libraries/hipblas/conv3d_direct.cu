@@ -56,6 +56,7 @@ __global__ void volume_conv(const T* input, const T* weight, T* result, G g, I c
         }
         result[i]=T(sum);
     }
+    return;
 }
 
 // A workgroup reduces the complete batch and spatial domain for one weight.
@@ -89,6 +90,7 @@ __global__ void weight_conv(const T* dy, const T* x, T* dw, G g, I count) {
         if (!threadIdx.x) dw[f]=T(partial[0]);
         __syncthreads();
     }
+    return;
 }
 
 // A depthwise pointwise filter is a channelwise product. This also avoids
@@ -99,6 +101,7 @@ __global__ void pointwise(const T* x,const T* w,T* y,I count,I channels,I spatia
         const I channel=channels==1 ? 0 : (i/spatial)%channels;
         y[i]=T(Acc(x[i])*Acc(w[channel]));
     }
+    return;
 }
 
 template<class T,class Acc>

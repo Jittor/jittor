@@ -63,7 +63,7 @@ __global__ __launch_bounds__(Threads) void block_sort_rows(const Key* input, con
                 : static_cast<const int32_t*>(input_indices)[base + columns[i]];
             if (index64) static_cast<int64_t*>(indices)[base + column] = source_column;
             else static_cast<int32_t*>(indices)[base + column] = source_column;
-            values[base + column] = input[base + source_column];
+            values[base + column] = input[base + columns[i]];
         }
     }
     // DTK's device compiler diagnoses implicit returns in this void kernel.
@@ -101,7 +101,7 @@ __global__ __launch_bounds__(256) void wave_sort_rows(const Key* input, const vo
                 : static_cast<const int32_t*>(input_indices)[base + column];
             if (index64) static_cast<int64_t*>(indices)[base + lane] = source_column;
             else static_cast<int32_t*>(indices)[base + lane] = source_column;
-            values[base + lane] = input[base + source_column];
+            values[base + lane] = input[base + column];
         }
     }
     return;
@@ -145,8 +145,12 @@ __global__ __launch_bounds__(256) void gather_sorted_values(const Key* input, co
     // accommodate the final grid-stride increment without overflowing, and
     // avoids a 64-bit division per element on the wide-row gather path.
     for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
-         i += gridDim.x * blockDim.x)
-        values[i] = input[i / width * width + indices[i]];
+         i += gridDim.x * blockDim.x) {
+        const Index idx = indices[i];
+        values[i] = (idx >= 0 && static_cast<uint64_t>(idx) < width)
+            ? input[i / width * width + static_cast<unsigned int>(idx)]
+            : Key(0);
+    }
     return;
 }
 

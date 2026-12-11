@@ -720,8 +720,9 @@ bool try_miopen_conv(Var* x, Var* weight, Var* y, MiopenDirection direction,
     if (!plan || (!plan->settled && stream_capturing(stream))) {
         // Immediate mode can compile/load kernels on first launch, even if
         // the descriptors already passed the metadata availability query.
-        // Let Jittor discard this recording and run the step outside capture.
-        USER_CHECK(graph_capture_active()) << "MIOpen convolution requires warmup before HIP graph capture";
+        // Let Jittor discard this recording and run the step outside capture;
+        // external stream captures fall back to the caller's native path.
+        if (!graph_capture_active()) return false;
         graph_capture_refuse("MIOpen convolution plan requires warmup", true);
         return true;
     }

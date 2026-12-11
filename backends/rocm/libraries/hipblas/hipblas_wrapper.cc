@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <map>
 #include <tuple>
+#include <unistd.h>
 
 namespace jittor {
 namespace {
@@ -19,11 +20,14 @@ struct HandleState {
 struct Handles {
     std::map<int, HandleState> devices;
     std::map<int, bool> fp64;
+    pid_t pid = getpid();
     ~Handles() { hipblas_shutdown(); }
 };
 
 Handles& handles() {
-    static Handles state;
+    // Each submitting host thread owns its handle, stream binding, and math
+    // mode so concurrent callers never race on std::map or handle state.
+    static thread_local Handles state;
     return state;
 }
 hipblasHandle_t bind_stream_math(int device, hipblasMath_t mode) {
@@ -145,7 +149,9 @@ void hipblas_require_fp64(int device) {
 }
 
 void hipblas_shutdown() noexcept {
-    auto& devices = handles().devices;
+    auto& h = handles();
+    if (h.pid != getpid()) return;
+    auto& devices = h.devices;
     if (devices.empty()) return;
     int previous = -1;
     const bool restore = hipGetDevice(&previous) == hipSuccess;

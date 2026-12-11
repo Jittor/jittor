@@ -101,13 +101,14 @@ HipblasConvInferenceOp::HipblasConvInferenceOp(Var* x, Var* weight, vector<Var*>
                && ((dtype == ns_float32 && (!bias || bias->dtype() == ns_float32))
                    || ((dtype == ns_float16 || dtype == ns_bfloat16) && !bias)))
         << "hipBLAS inference convolution requires matching FP32 or bias-free FP16/BF16";
-    // The narrow entry has no adjoints; also reject an accidental direct
-    // op call which would lose a live gradient edge outside no_grad.
+    // HipblasConvInferenceOp has no adjoints; reject direct op calls that
+    // would lose a live gradient edge outside no_grad for any dtype.
     auto needs_grad=[](Var* v) {
         return !v->is_stop_grad() && !v->flag(VarFlags::_requires_grad_disabled);
     };
-    USER_CHECK(dtype == ns_float32 || runtime_flag_no_grad() || (!needs_grad(x) && !needs_grad(weight)))
-        << "low precision hipBLAS inference convolution requires no gradients";
+    USER_CHECK(runtime_flag_no_grad()
+               || (!needs_grad(x) && !needs_grad(weight) && (!bias || !needs_grad(bias))))
+        << "hipBLAS inference convolution requires no gradients";
     set_flag(OpFlags::_cpu, 0);
     set_flag(OpFlags::_cuda, 1);
     y = create_output(nullptr, x->dtype());

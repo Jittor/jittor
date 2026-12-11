@@ -953,3 +953,134 @@ print('HIP_THREAD_DEVICE_OK')
 ''', timeout=180, text=True, merge_stderr=True)
     assert result.returncode == 0, result.stdout
     assert 'HIP_THREAD_DEVICE_OK' in result.stdout
+
+
+def test_rocm_fp64_cumsum_preserves_full_53bit_precision():
+    # On gfx928 (hasDoubles == 0), native FP64 lowering to FP32 loses 1e-10
+    # added to 1.0. Verify both public jt.cumsum and direct rocprim_cumsum
+    # preserve full 53-bit binary64 mantissa in forward and reverse scans.
+    vec = np.array([1.0, 1e-10, -1.0], dtype=np.float64)
+    pair = np.array([[1.0, 1e-10], [1e-10, 1.0]], dtype=np.float64)
+    with jt.no_grad():
+        x = jt.array64(vec)
+        out = jt.cumsum(x, dim=0)
+        out.sync()
+        assert out.location() == 'device' and str(out.dtype) == 'float64'
+        got = out.numpy()
+        assert (int(got.view(np.uint64)[1]) & ((1 << 29) - 1)) != 0
+        np.testing.assert_allclose(got - np.array([1.0, 1.0, 0.0]),
+                                   np.array([0.0, 1e-10, 1e-10]), rtol=1e-6, atol=0.0)
+
+        p = jt.array64(pair)
+        fwd = get_library_ops('rocprim').rocprim_cumsum(p, False)
+        rev = get_library_ops('rocprim').rocprim_cumsum(p, True)
+        jt.sync([fwd, rev])
+        assert fwd.location() == rev.location() == 'device'
+        assert (fwd.numpy()[0, 1] - 1.0) == pytest.approx(1e-10, rel=1e-6)
+        assert (rev.numpy()[1, 0] - 1.0) == pytest.approx(1e-10, rel=1e-6)
+
+
+def test_rocm_fp64_random_low_mantissa_bits_and_hiprand_state_checkpoint():
+    jt.set_seed(2026)
+    for kind in ('uniform', 'normal'):
+        samples = jt.random((4096,), dtype='float64', type=kind)
+        samples.sync()
+        assert samples.location() == 'device' and str(samples.dtype) == 'float64'
+        bits = samples.numpy().view(np.uint64)
+        low29 = bits & ((1 << 29) - 1)
+        assert int(np.count_nonzero(low29)) > 4000
+
+    hiprand = jt.compile_extern.get_library('hiprand', load=True)
+    assert hiprand is not None
+    hiprand.curand_restore_state(0, 777777, 0)
+    assert int(hiprand.curand_generator_seed(0)) == 777777
+    assert int(hiprand.curand_generator_seed(-1)) == 777777
+    assert int(hiprand.curand_generator_offset(0)) == 0
+    assert int(hiprand.curand_generator_offset(-1)) == 0
+
+    first = jt.rand((7,))
+    first.sync()
+    mid_seed = int(hiprand.curand_generator_seed(-1))
+    mid_offset = int(hiprand.curand_generator_offset(-1))
+    assert mid_offset == 7
+    second = jt.rand((9,)).numpy().copy()
+    hiprand.curand_restore_state(-1, mid_seed, mid_offset)
+    replayed = jt.rand((9,)).numpy().copy()
+    np.testing.assert_array_equal(second, replayed)
+
+    span = list(hiprand.curand_reserve_philox(5))
+    assert span == [mid_seed, mid_offset + 9]
+    assert int(hiprand.curand_generator_offset(0)) == mid_offset + 9 + 8
+
+    # Verify jt.autograd.checkpoint(..., preserve_rng_state=True) replays the
+    # exact forward hiprand draw during backward and restores outside RNG state.
+    hiprand.curand_restore_state(0, 314159, 0)
+    recorded_masks = []
+
+    def fn(inp):
+        mask = (jt.rand(inp.shape) > 0.5).float32()
+        recorded_masks.append(mask.detach().numpy().copy())
+        return inp * mask
+
+    x = jt.ones((64,), dtype='float32')
+    x.start_grad()
+    y = jt.autograd.checkpoint(fn, x, preserve_rng_state=True)
+    outside_draw = jt.rand((11,))
+    outside_draw.sync()
+    expected_offset = int(hiprand.curand_generator_offset(0))
+    dx = jt.grad(y.sum(), x)
+    dx.sync()
+    assert len(recorded_masks) == 2
+    np.testing.assert_array_equal(recorded_masks[0], recorded_masks[1])
+    np.testing.assert_array_equal(dx.numpy(), recorded_masks[0])
+    assert int(hiprand.curand_generator_offset(0)) == expected_offset
+
+
+def test_rocm_argsort_custom_input_indices_and_nccl_test_op_compile(tmp_path):
+    import os
+    import subprocess
+
+    rocprim_ops = get_library_ops('rocprim')
+    for width in (8, 2051):
+        raw = np.linspace(width, 1, width, dtype=np.float32).reshape(1, width)
+        custom_idx = (np.arange(width, dtype=np.int32) + 10000).reshape(1, width)
+        offsets = np.array([0, width], dtype=np.int32)
+        indices, values = rocprim_ops.rocprim_argsort(
+            jt.array(raw), jt.array(custom_idx), jt.array(offsets), False, 'int32', True)
+        jt.sync([indices, values])
+        assert indices.location() == values.location() == 'device'
+        np.testing.assert_array_equal(indices.numpy(), custom_idx[:, ::-1])
+        if width <= 2048:
+            np.testing.assert_array_equal(values.numpy(), raw[:, ::-1])
+
+    root = jt.compiler.jittor_path
+    repo_root = os.path.abspath(os.path.join(root, '..', '..'))
+    nccl_test_cc = os.path.join(repo_root, 'backends', 'comm', 'nccl', 'ops', 'nccl_test_op.cc')
+    rocm_home = os.environ.get('ROCM_HOME', '/opt/dtk')
+    wrapper_cc = tmp_path / 'nccl_test_jit_check.cu'
+    wrapper_cc.write_text(
+        '#define JIT 1\n'
+        '#define JIT_cuda 1\n'
+        '#include "core/var.h"\n'
+        '#include "nccl_test_op.h"\n'
+        '#include "utils/str_utils.h"\n'
+        '#include "nccl_wrapper.h"\n'
+        'namespace jittor { using T = float; }\n'
+        f'#include "{nccl_test_cc}"\n'
+    )
+    cmd = [
+        jt.compiler.hipcc_path,
+        '-std=c++17',
+        '-fsyntax-only',
+        '-DIS_ROCM=1',
+        '-DHAS_ACCELERATOR=1',
+        '-DJT_NCCL_NO_MPI=1',
+        f'-I{os.path.join(repo_root, "src")}',
+        f'-I{os.path.join(repo_root, "backends", "comm", "nccl", "inc")}',
+        f'-I{os.path.join(repo_root, "backends", "comm", "nccl", "ops")}',
+        f'-I{os.path.join(rocm_home, "include")}',
+        f'-I{os.path.join(rocm_home, "include", "rccl")}',
+        str(wrapper_cc),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr

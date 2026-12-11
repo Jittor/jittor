@@ -335,3 +335,89 @@ def test_fused_sgd_declines_overlapping_operands_and_mixed_dtype():
     assert select_kernel("optim.sgd_fused", [p, g.transpose(0, 1), v]) is None
     assert select_kernel("optim.sgd_fused", [p, g.float16(), v]) is None
     assert select_kernel("optim.sgd_fused", [p, g, v, p, g, v]) is None
+
+
+def test_rocm_sdpa_math_pos_inf_unmasked_neg_inf_and_additive_mask_semantics():
+    from jittor._runtime.backend_libraries import get_library, get_library_ops
+    from jittor.backends.rocm.kernels import attention_rows as hip_rows
+    from jittor.nn.functional import attention
+
+    ops = get_library_ops("hipblas")
+    assert hasattr(ops, "hipblas_sdpa_math")
+    assert get_library("hipblas").rocm_triton_causal_arch(-1) == ""
+
+    with jt.no_grad(), jt.flag_scope(auto_graph_replay=0, amp_reg=jt.amp_flags.disabled):
+        # 1. Inference SDPA math (small & large row softmax): additive float mask
+        # zeroes finite scores when all mask entries are -inf, but preserves NaN
+        # when scores contain +inf or NaN; +inf with finite scores yields all-NaN.
+        for width in (8, 300):
+            q_np = np.ones((1, 1, 4, 2), dtype=np.float32)
+            q_np[0, 0, 1, 0] = 1e30  # row 1 col 0 overflows to +inf
+            q_np[0, 0, 2, 0] = np.nan  # row 2 has NaN score
+            q_np[0, 0, 3, 0] = 1e30  # row 3 col 0 overflows to +inf, other cols finite
+            k_np = np.ones((1, 1, width, 2), dtype=np.float32)
+            k_np[0, 0, 0, 0] = 1e30
+            v_np = np.arange(width * 2, dtype=np.float32).reshape(1, 1, width, 2) + 1.0
+            mask_np = np.full((1, 1, 4, width), -np.inf, dtype=np.float32)
+            mask_np[0, 0, 3, :] = 0.0
+            out = attention.scaled_dot_product_attention(
+                jt.array(q_np), jt.array(k_np), jt.array(v_np),
+                attn_mask=jt.array(mask_np), scale=1.0)
+            out.sync()
+            assert out.location() == "device"
+            got = out.numpy()
+            np.testing.assert_array_equal(got[0, 0, 0], 0.0)
+            assert np.isnan(got[0, 0, 1]).all()
+            assert np.isnan(got[0, 0, 2]).all()
+            assert np.isnan(got[0, 0, 3]).all()
+
+        # 2. Training attention rows (paired <= 256, wide > 512, and wave64 >= 3072):
+        # +inf with finite columns -> all-NaN; unmasked all -inf -> all-NaN;
+        # causal/boolean all-masked -inf -> 0.0.
+        for batch, heads, length in ((2, 4, 128), (1, 1, 520), (24, 2, 128)):
+            q_np = np.ones((batch, heads, length, 8), dtype=np.float32)
+            k_np = np.ones((batch, heads, length, 8), dtype=np.float32)
+            v_np = np.linspace(0.5, 1.5, length * 8, dtype=np.float32).reshape(1, 1, length, 8)
+            v_np = np.broadcast_to(v_np, (batch, heads, length, 8)).copy()
+            # Row 0 col 0 overflows to +inf while cols 1..length-1 stay finite (8.0).
+            q_np[0, 0, 0, 0] = 1e30
+            k_np[0, 0, 0, 0] = 1e30
+            # Row 1 overflows to -inf on ALL columns.
+            q_np[0, 0, 1, :] = -1e30
+            k_np[0, 0, :, 1] = 1e30
+            q_t, k_t, v_t = jt.array(q_np), jt.array(k_np), jt.array(v_np)
+            out_unmasked = hip_rows._compute(q_t, k_t, v_t, None, False)[0]
+            out_unmasked.sync()
+            o_u = out_unmasked.numpy()
+            assert np.isnan(o_u[0, 0, 0]).all()
+            assert np.isnan(o_u[0, 0, 1]).all()
+
+            keep_np = np.ones((1, 1, length, length), dtype=bool)
+            keep_np[0, 0, 2, :] = False
+            out_masked = hip_rows._compute(q_t, k_t, v_t, None, False, mask=jt.array(keep_np))[0]
+            out_masked.sync()
+            o_m = out_masked.numpy()
+            assert np.isnan(o_m[0, 0, 0]).all()
+            np.testing.assert_array_equal(o_m[0, 0, 2], 0.0)
+
+
+def test_rocm_conv_inference_grad_and_miopen_bn_guards():
+    from jittor._runtime.backend_libraries import get_library_ops
+
+    ops = get_library_ops("hipblas")
+    x = jt.ones((1, 2, 4, 4), dtype="float32")
+    w = jt.ones((3, 2, 3, 3), dtype="float32")
+    b = jt.zeros((3,), dtype="float32")
+    x.start_grad()
+    with jt.enable_grad():
+        with pytest.raises(RuntimeError, match="no gradients"):
+            ops.hipblas_conv_inference(x, w, [b], [1, 1], [1, 1], [1, 1]).sync()
+
+    if hasattr(ops, "miopen_bn_forward"):
+        tiny = jt.ones((1, 4, 1, 1), dtype="float32")
+        affine = jt.ones((4,), dtype="float32")
+        bias = jt.zeros((4,), dtype="float32")
+        with pytest.raises(RuntimeError):
+            jt.sync(ops.miopen_bn_forward(tiny, affine, bias, 1e-5))
+        with pytest.raises(RuntimeError):
+            jt.sync(ops.miopen_bn_backward(tiny, affine, tiny, affine, affine, 1e-5))

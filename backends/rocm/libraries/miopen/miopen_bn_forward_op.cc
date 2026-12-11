@@ -2,9 +2,23 @@
 #include "miopen_conv.h"
 #include "core/var.h"
 #include "runtime/backend.h"
+#include <climits>
+#include <cmath>
 
 namespace jittor {
 namespace {
+bool valid_bn_shape(const NanoVector& shape) {
+    if (shape.size() != 4) return false;
+    int64 total = 1;
+    for (int i = 0; i < 4; ++i) {
+        const int64 dim = shape[i];
+        if (dim <= 0 || dim > INT_MAX) return false;
+        if (__builtin_mul_overflow(total, dim, &total) || total > INT_MAX)
+            return false;
+    }
+    return total / shape[1] > 1;
+}
+
 void check_bn(miopenStatus_t status, const char* operation) {
     CHECK(status == miopenStatusSuccess) << operation << ": " << miopenGetErrorString(status);
 }
@@ -26,10 +40,14 @@ struct BnDescriptors {
 
 MiopenBnForwardOp::MiopenBnForwardOp(Var* x, Var* weight, Var* bias, double eps)
     : x(x),weight(weight),bias(bias),eps(eps) {
-    USER_CHECK(x->shape.size()==4 && (x->dtype()==ns_float32 || x->dtype()==ns_float16)
+    USER_CHECK(valid_bn_shape(x->shape)
+        && (x->dtype()==ns_float32 || x->dtype()==ns_float16)
         && weight->dtype()==ns_float32 && bias->dtype()==ns_float32
-        && weight->shape==NanoVector{x->shape[1]} && bias->shape==weight->shape)
+        && weight->shape==NanoVector{x->shape[1]} && bias->shape==weight->shape
+        && std::isfinite(eps) && eps > 0)
         << "MIOpen BN training requires NCHW FP32/FP16 data and FP32 affine";
+    USER_CHECK(x->is_contiguous() && weight->is_contiguous() && bias->is_contiguous())
+        << "MIOpen BN forward requires contiguous operands";
     set_flag(OpFlags::_cpu,0);
     set_flag(OpFlags::_cuda,1);
     y=create_output(nullptr,x->dtype());

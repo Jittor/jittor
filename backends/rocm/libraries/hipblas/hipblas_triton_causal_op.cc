@@ -33,6 +33,12 @@ void log_hip(hipError_t status, const char* operation) {
         std::fprintf(stderr, "%s: %s\n", operation, hipGetErrorString(status));
 }
 
+bool stream_capturing(hipStream_t stream) {
+    hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+    check_hip(hipStreamIsCapturing(stream, &capture), "HCU attention capture query");
+    return capture != hipStreamCaptureStatusNone;
+}
+
 struct Module {
     hipModule_t module = nullptr;
     hipFunction_t function = nullptr;
@@ -99,17 +105,18 @@ void clear_cache(Cache& c) {
 void clear_modules() { clear_cache(cache()); }
 void clear_training_modules() { clear_cache(training_cache()); }
 
-Module& module_for(Cache& c, const Key& key, bool persistent = false) {
+Module& module_for(Cache& c, const Key& key, bool persistent = false, bool capturing = false) {
     auto found = c.modules.find(key);
     if (found != c.modules.end()) {
         found->second.touched = ++c.clock;
         return found->second;
     }
+    USER_CHECK(!capturing) << "HCU attention requires a warmed HSACO module before stream capture";
     if (!c.registered) {
         register_cleanup_callback(persistent ? &clear_training_modules : &clear_modules);
         c.registered = true;
     }
-    if (!persistent && c.modules.size() >= max_modules) {
+    if (!persistent && !capturing && c.modules.size() >= max_modules) {
         // A code object can still be referenced by submitted device work.
         // Synchronize only on the exceptional cache eviction path, never
         // on routine inference. Modules are shared by runtime sequence lengths,
@@ -210,6 +217,7 @@ int geometry(Var* q, Var* k, Var* v, int length, int heads, int group, int bm, i
 } // namespace
 
 string rocm_triton_causal_arch(int device) {
+    if (device < 0) return "";
     hipDeviceProp_t props{};
     check_hip(hipGetDeviceProperties(&props, device), "HCU attention query architecture");
     if (props.warpSize != 64) return "";
@@ -338,9 +346,25 @@ void HipblasTritonCausalOp::run_training() {
         for (int axis=0; axis<3; ++axis)
             aligned &= x->storage_stride(axis)%8==0;
     }
+    const bool capturing = graph_capture_active() || stream_capturing(stream);
+    if (capturing) {
+        const int stage_count = dout ? 3 : 1;
+        for (int s = 0; s < stage_count; ++s) {
+            const int stage = 2 * s + int(aligned);
+            if (c.modules.find(Key(device, paths[stage], names[stage])) == c.modules.end()) {
+                if (graph_capture_active()) {
+                    graph_capture_refuse("HCU training attention module is not loaded", true);
+                    return;
+                }
+                USER_CHECK(false)
+                    << "HCU training attention requires warmed HSACO modules before stream capture";
+            }
+        }
+    }
     auto launch=[&](int stage,int rows,int heads,void** params) {
         stage=2*stage+int(aligned);
-        auto& mod=module_for(c,Key(device,paths[stage],names[stage]),true);
+        auto& mod=module_for(c,Key(device,paths[stage],names[stage]),true,capturing);
+        if (capturing) mod.recorded = true;
         int tile=tiles[stage];
         check_hip(hipModuleLaunchKernel(mod.function,(rows+tile-1)/tile,heads,1,
             training_warps[stage]*64,1,1,shared_sizes[stage],stream,params,nullptr),"HCU Triton training attention launch");
@@ -385,13 +409,17 @@ void HipblasTritonCausalOp::run() {
     auto& c = cache();
     CHECK(c.pid == getpid()) << "HCU device modules cannot be reused after fork";
     std::lock_guard<std::mutex> lock(c.mutex);
+    const bool capturing = graph_capture_active() || stream_capturing(stream);
     const Key key(device,binary_path,kernel_name);
-    if (graph_capture_active() && c.modules.find(key) == c.modules.end()) {
-        graph_capture_refuse("HCU attention module is not loaded", true);
-        return;
+    if (capturing && c.modules.find(key) == c.modules.end()) {
+        if (graph_capture_active()) {
+            graph_capture_refuse("HCU attention module is not loaded", true);
+            return;
+        }
+        USER_CHECK(false) << "HCU attention requires a warmed HSACO module before stream capture";
     }
-    auto& loaded = module_for(c, key);
-    if (graph_capture_active()) loaded.recorded = true;
+    auto& loaded = module_for(c, key, false, capturing);
+    if (capturing) loaded.recorded = true;
     // The installed HCU Triton 3.8 ABI supplies two trailing scratch pointers,
     // both null because the compiler metadata admitted only scratch-free code.
     void *qp=q->mem_ptr, *kp=k->mem_ptr, *vp=v->mem_ptr, *op=result->mem_ptr;

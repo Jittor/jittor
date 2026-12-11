@@ -59,7 +59,7 @@ void NcclTestOp::jit_run() {
     // it across instead -- the test reads this back to confirm the op ran.
     T sentinel = 123;
     checkNcclErrors(JT_NCCL_RUNTIME(Memcpy)(output->ptr<T>(), &sentinel, sizeof(T),
-                               JT_NCCL_RUNTIME(Memcpy)HostToDevice));
+                               JT_NCCL_RUNTIME(MemcpyHostToDevice)));
     if (cmd == "test_with_mpi") {
         test_with_mpi();
         return;

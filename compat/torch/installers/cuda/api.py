@@ -1645,7 +1645,13 @@ _NO_NATIVE_RNG_STATE = (
 
 
 def _curand(required=True):
-    backend = getattr(jt.compile_extern, "curand", None)
+    get_library = getattr(jt.compile_extern, "get_library", None)
+    backend = None
+    if callable(get_library):
+        backend = (get_library("curand", load=True)
+                   or get_library("hiprand", load=True))
+    if backend is None:
+        backend = getattr(jt.compile_extern, "curand", None)
     if backend is None or not hasattr(backend, "curand_generator_offset") \
             or not hasattr(backend, "curand_restore_state"):
         if required:

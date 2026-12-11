@@ -42,10 +42,11 @@ void check_sort(hipError_t status) {
 
 RocprimArgsortOp::RocprimArgsortOp(Var* input, Var* input_indices, Var* offsets,
                                  bool descending, NanoString dtype, bool uniform_rows)
-    : input_indices(input_indices), offsets(offsets), descending(descending) {
+    : x(input), input_indices(input_indices), offsets(offsets), descending(descending) {
     USER_CHECK(supported(input, input_indices, offsets, descending, dtype, uniform_rows))
         << "rocPRIM argsort requires uniform rows and supported keys and indices";
-    x = op_constructor<VarPtr, Var*>("contiguous")(input);
+    USER_CHECK(x->is_contiguous() && input_indices->is_contiguous() && offsets->is_contiguous())
+        << "rocPRIM argsort requires contiguous inputs";
     set_flag(OpFlags::_cpu, 0);
     set_flag(OpFlags::_cuda, 1);
     set_flag(OpFlags::_manual_set_vnbb);
@@ -70,13 +71,19 @@ void RocprimArgsortOp::run() {
     const int width = x->shape[x->shape.size() - 1];
     const int rows = x->num / width;
     const bool block_sort = width <= rocprim_block_sort_max_width;
-    if (!block_sort && graph_capture_active()) {
-        // DTK 26.10 cannot recover its per-thread stream if rocPRIM's
-        // segment partitioning invalidates capture with a host sync.
-        graph_capture_refuse("rocprim_argsort wide rows require host sync", false);
-        return;
-    }
     auto stream = static_cast<hipStream_t>(backend_ops(BackendId::Rocm).compute_stream(values->device_id));
+    if (!block_sort) {
+        if (graph_capture_active()) {
+            // DTK 26.10 cannot recover its per-thread stream if rocPRIM's
+            // segment partitioning invalidates capture with a host sync.
+            graph_capture_refuse("rocprim_argsort wide rows require host sync", false);
+            return;
+        }
+        hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+        check_sort(hipStreamIsCapturing(stream, &capture));
+        USER_CHECK(capture == hipStreamCaptureStatusNone)
+            << "rocPRIM wide-row argsort cannot run during HIP stream capture";
+    }
     size_t workspace_bytes = 0;
     const auto type = sort_type(x->dtype());
     const bool index64 = indices->dtype() == ns_int64;

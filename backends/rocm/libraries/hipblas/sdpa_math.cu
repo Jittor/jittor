@@ -31,6 +31,7 @@ __global__ void prepare(const T* q, const T* k, const T* v,
             vo[i] = float(v[i]);
         }
     }
+    return;
 }
 
 template<class T>
@@ -38,6 +39,7 @@ __global__ void cast_output(const float* input, T* output, int64_t count) {
     for (int64_t i = int64_t(blockIdx.x)*blockDim.x + threadIdx.x;
          i < count; i += int64_t(gridDim.x)*blockDim.x)
         output[i] = T(input[i]);
+    return;
 }
 
 // Use full hardware waves for medium rows, logical subgroups for short rows.
@@ -62,12 +64,19 @@ struct MaskLayout {
     }
 };
 
-// Padding lanes do not contribute to mask row validity. In the math
-// composite, *mask* all -inf rows are zero-weight rows; scores alone all
-// -inf are not. NaN or +inf on any valid row keeps the original NaN behavior.
+// Using a zero shift for a masked row whose maximum is -inf makes all -inf
+// entries exponentiate to zero while NaN and +inf scores still propagate NaN
+// through the sum, matching Jittor's zero_all_neg_inf softmax contract.
+__device__ __forceinline__ float softmax_shift(float maximum, bool zero_neg_inf) {
+    return zero_neg_inf && maximum == -INFINITY ? 0.f : maximum;
+}
+__device__ __forceinline__ float softmax_inverse(float sum, bool zero_neg_inf) {
+    return zero_neg_inf && sum == 0.f ? 0.f : __frcp_rn(sum);
+}
+
 template<bool Masked, bool Causal, bool KeepMask>
 __device__ float load_score(const float* scores, int64_t base, int col,
-        int width, MaskLayout mask, int64_t mask_base, int last_visible, float& valid) {
+        int width, MaskLayout mask, int64_t mask_base, int last_visible) {
     if (col >= width) return -INFINITY;
     // Match the canonical attention composite: both causal and boolean masks
     // use -inf. Read the sentinel directly before touching the prefix GEMM score.
@@ -75,15 +84,12 @@ __device__ float load_score(const float* scores, int64_t base, int col,
     if (KeepMask) {
         const auto* keep=static_cast<const bool*>(mask.values);
         if (!keep[mask_base+int64_t(col)*mask.sk]) return -INFINITY;
-        valid=1.f;
         return scores[base+col];
     }
     float score = scores[base+col];
     if (Masked) {
         const auto* biases=static_cast<const float*>(mask.values);
-        float bias = biases[mask_base+int64_t(col)*mask.sk];
-        if (bias != -INFINITY) valid = 1.f;
-        score += bias;
+        score += biases[mask_base+int64_t(col)*mask.sk];
     }
     return score;
 }
@@ -100,25 +106,24 @@ __global__ __launch_bounds__(256) void softmax_small(float* scores, int width, i
     const int64_t mb=Masked?mask.offset(row):0;
     const int last_visible=Causal?mask.query_start+int(row)%mask.queries:width-1;
     float values[Items];
-    float maxval=-INFINITY, valid=Masked?0.f:1.f;
+    float maxval=-INFINITY;
     #pragma unroll
     for (int i=0;i<per_thread;i++) {
         const int col=lane+i*group;
-        float value=load_score<Masked,Causal,KeepMask>(scores,base,col,width,mask,mb,last_visible,valid);
+        float value=load_score<Masked,Causal,KeepMask>(scores,base,col,width,mask,mb,last_visible);
         values[i]=value;maxval=fmaxf(maxval,value);
     }
-    const float maximum=__shfl(group_max(maxval,group),0,group);
-    const float row_valid=Masked?__shfl(group_max(valid,group),0,group):1.f;
+    const float maximum=softmax_shift(__shfl(group_max(maxval,group),0,group), Masked);
     float total=0.f;
     #pragma unroll
     for (int i=0;i<per_thread;i++) {values[i]=expf(values[i]-maximum);total+=values[i];}
-    const float inverse=__frcp_rn(__shfl(group_sum(total,group),0,group));
+    const float inverse=softmax_inverse(__shfl(group_sum(total,group),0,group), Masked);
     // All reads for this subgroup's row are complete before it writes its
     // disjoint locations back in place.
     #pragma unroll
     for (int i=0;i<per_thread;i++) {
         const int col=lane+i*group;
-        if(col<width)scores[base+col]=row_valid?values[i]*inverse:0.f;
+        if(col<width)scores[base+col]=values[i]*inverse;
     }
     return;
 }
@@ -130,26 +135,24 @@ __global__ __launch_bounds__(256) void softmax_large(float* scores, int width, M
     const int64_t mb=Masked?mask.offset(row):0;
     const int last_visible=Causal?mask.query_start+int(row)%mask.queries:width-1;
     const int tid=threadIdx.x,lane=tid%32,group=tid/32;
-    __shared__ float maxima[8],sums[8],valid_groups[8];
+    __shared__ float maxima[8],sums[8];
     float values[Items];
-    float maxval=-INFINITY,valid=Masked?0.f:1.f;
+    float maxval=-INFINITY;
     #pragma unroll
     for(int i=0;i<Items;i++) {
         const int col=tid+i*256;
-        const float value=load_score<Masked,Causal,KeepMask>(scores,base,col,width,mask,mb,last_visible,valid);
+        const float value=load_score<Masked,Causal,KeepMask>(scores,base,col,width,mask,mb,last_visible);
         values[i]=value;maxval=fmaxf(maxval,value);
     }
     maxval=group_max(maxval);
-    if(Masked)valid=group_max(valid);
-    if(lane==0){maxima[group]=maxval;if(Masked)valid_groups[group]=valid;}
+    if(lane==0)maxima[group]=maxval;
     __syncthreads();
     if(group==0) {
         float m=group_max(lane<8?maxima[lane]:-INFINITY);
-        float v=Masked?group_max(lane<8?valid_groups[lane]:0.f):1.f;
-        if(lane==0){maxima[0]=m;if(Masked)valid_groups[0]=v;}
+        if(lane==0)maxima[0]=m;
     }
     __syncthreads();
-    const float maximum=maxima[0], row_valid=Masked?valid_groups[0]:1.f;
+    const float maximum=softmax_shift(maxima[0], Masked);
     float total=0.f;
     #pragma unroll
     for(int i=0;i<Items;i++){values[i]=expf(values[i]-maximum);total+=values[i];}
@@ -161,11 +164,11 @@ __global__ __launch_bounds__(256) void softmax_large(float* scores, int width, M
         if(lane==0)sums[0]=s;
     }
     __syncthreads();
-    const float inverse=__frcp_rn(sums[0]);
+    const float inverse=softmax_inverse(sums[0], Masked);
     #pragma unroll
     for(int i=0;i<Items;i++) {
         const int col=tid+i*256;
-        if(col<width)scores[base+col]=row_valid?values[i]*inverse:0.f;
+        if(col<width)scores[base+col]=values[i]*inverse;
     }
     return;
 }
@@ -283,6 +286,7 @@ __global__ void transpose_training_output(const float* source, T* output,
         if (query < queries && channel < channels)
             output[head + int64_t(query) * channels + channel] = T(tile[threadIdx.x][i]);
     }
+    return;
 }
 } // namespace
 
@@ -349,7 +353,7 @@ __global__ __launch_bounds__(threads) void training_rows(float* scores, const fl
         maximum=maxima[0];
         #pragma unroll
         for (int i=1; i<8; ++i) maximum=fmaxf(maximum,maxima[i]);
-        if (isinf(maximum)) maximum=0.f;
+        if ((Causal || Masked) && maximum == -INFINITY) maximum=0.f;
         if (any_nan) maximum=NAN;
     }
     float total=0.f;
@@ -364,7 +368,7 @@ __global__ __launch_bounds__(threads) void training_rows(float* scores, const fl
     total=sums[0];
     #pragma unroll
     for (int i=1; i<8; ++i) total+=sums[i];
-    float denom=total>0.f?total:1.f;
+    float denom=total==0.f?1.f:total;
     #pragma unroll
     for (int i=0; i<Items; ++i) {
         int col=tid+i*threads;
@@ -416,7 +420,7 @@ __global__ __launch_bounds__(threads) void training_paired_rows(float* scores,co
             maximum=fmaxf(maximum,maxima[row_in_block][i]);
             any_nan=any_nan||invalids[row_in_block][i];
         }
-        if(isinf(maximum))maximum=0.f;
+        if((Causal || Masked) && maximum == -INFINITY)maximum=0.f;
         if(any_nan)maximum=NAN;
     }
     float total=0.f;
@@ -431,7 +435,7 @@ __global__ __launch_bounds__(threads) void training_paired_rows(float* scores,co
     total=sums[row_in_block][0];
     #pragma unroll
     for(int i=1;i<row_groups;++i)total+=sums[row_in_block][i];
-    const float denom=total>0.f?total:1.f;
+    const float denom=total==0.f?1.f:total;
     #pragma unroll
     for(int i=0;i<Items;++i){
         int col=tid+i*RowThreads;
@@ -486,7 +490,7 @@ __global__ __launch_bounds__(threads) void training_wave_rows(float* scores, con
         }
         for (int s=Wave/2;s;s>>=1) maxval=fmaxf(maxval,__shfl_down(maxval,s,Wave));
         maxval=__shfl(maxval,0,Wave);
-        if (isinf(maxval)) maxval=0.f;
+        if ((Causal || Masked) && maxval == -INFINITY) maxval=0.f;
         if (__any(invalid)) maxval=NAN;
     }
     float total=0.f;
@@ -498,8 +502,8 @@ __global__ __launch_bounds__(threads) void training_wave_rows(float* scores, con
     for (int s=Wave/2;s;s>>=1) total+=__shfl_down(total,s,Wave);
     total=__shfl(total,0,Wave);
     // In normalization a finite, nonempty row sums to at least exp(0)=1
-    // and at most width. The all-masked/NaN denominator is replaced by 1.
-    const float inv=Project ? 0.f : __frcp_rn(total>0.f?total:1.f);
+    // and at most width. An all-masked zero sum normalizes to zero while NaN sums propagate.
+    const float inv=Project ? 0.f : (total==0.f ? 0.f : __frcp_rn(total));
     Vec result{};
     #pragma unroll
     for (int i=0;i<Items;++i) {
@@ -687,6 +691,7 @@ __global__ void finish_training(TrainingResult q, TrainingResult k, TrainingResu
         else if (i < q.elements + k.elements) store_training_result(k, i - q.elements);
         else store_training_result(v, i - q.elements - k.elements);
     }
+    return;
 }
 }
 

@@ -19,13 +19,13 @@ RegisterOpCapability<vector<VarPtr>, Var*, Var*, NanoString, bool> capability(
 } // namespace
 
 RocmArgReduceOp::RocmArgReduceOp(Var* input, Var* offsets, NanoString operation, bool keepdims)
-    : offsets(offsets), operation(operation), keepdims(keepdims) {
+    : x(input), offsets(offsets), operation(operation), keepdims(keepdims) {
     USER_CHECK(supported(input, offsets, operation, keepdims)) << "Unsupported ROCm arg-reduction dtype";
     USER_CHECK(operation == ns_maximum || operation == ns_minimum) << "Expected argmax or argmin";
     USER_CHECK(input->num <= INT_MAX && offsets->dtype() == ns_int32)
         << "ROCm arg-reduction requires int32 segment offsets";
-    auto contiguous = op_constructor<VarPtr, Var*>("contiguous");
-    x = contiguous(input);
+    USER_CHECK(x->is_contiguous() && offsets->is_contiguous())
+        << "ROCm arg-reduction requires contiguous inputs";
     set_flag(OpFlags::_cpu, 0);
     set_flag(OpFlags::_cuda, 1);
     set_flag(OpFlags::_manual_set_vnbb);

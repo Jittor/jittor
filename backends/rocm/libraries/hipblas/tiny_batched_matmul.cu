@@ -15,6 +15,7 @@ __global__ void tiny_batched_matmul_kernel(const float* a, const float* b, float
     for (unsigned l = 0; l < k; ++l)
         acc = fmaf(ap[l * as], bp[l * bs], acc);
     c[i] = acc;
+    return;
 }
 } // namespace
 

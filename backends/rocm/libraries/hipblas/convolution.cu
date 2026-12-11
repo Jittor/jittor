@@ -23,6 +23,7 @@ __global__ void columns_kernel(const T* x, T* columns, Index count,
         columns[i] = h >= 0 && h < height && w >= 0 && w < width
             ? x[((n * channels + k / (kh * kw)) * height + h) * width + w] : T(0.f);
     }
+    return;
 }
 
 __global__ void bias_kernel(float* y, const float* bias, int64_t count,
@@ -30,6 +31,7 @@ __global__ void bias_kernel(float* y, const float* bias, int64_t count,
     for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
             i < count; i += (int64_t)gridDim.x * blockDim.x)
         y[i] += bias[i / spatial % channels];
+    return;
 }
 
 unsigned blocks(int64_t count) { return (unsigned)std::min<int64_t>((count+255)/256, 65535); }

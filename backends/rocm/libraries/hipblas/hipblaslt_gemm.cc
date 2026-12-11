@@ -444,7 +444,7 @@ bool try_gemm(int device, hipStream_t stream, const Gemm& g, bool mixed,
     // recorded address for the lifetime of a captured graph.
     const auto bytes = p.candidates[p.selected].workspaceSize;
     // External recordings do not retain Jittor allocator scratch.
-    if (tune_fp32_bias && bytes && !graph_capture_active() && capturing()) return false;
+    if (bytes && !graph_capture_active() && capturing()) return false;
     auto workspace = bytes ? Allocation(runtime_executor().temp_allocator, bytes) : Allocation();
     return submit(state.handle, p, g, p.selected, workspace.ptr, stream);
 }

@@ -1102,3 +1102,55 @@ def test_weight_gradient_accepts_noncontiguous_cotangent(dtype, layout):
             assert_torch_rocm_tensor(actual)
             rounded = torch.tensor(expected.copy(), dtype=dtype, device='cpu').float().numpy()
             np.testing.assert_array_equal(actual.float().cpu().numpy(), rounded)
+
+
+def test_torch_rocm_cuda_rng_state_fork_rng_and_checkpoint():
+    if not jt.compiler.has_rocm or not torch.cuda.is_available():
+        pytest.skip('requires a real ROCm device')
+
+    torch.cuda.manual_seed(202612)
+    assert torch.cuda.initial_seed() == 202612
+    torch.cuda.manual_seed_all(202612)
+    assert torch.cuda.initial_seed() == 202612
+
+    first = torch.randn(13, device='cuda')
+    saved_state = torch.cuda.get_rng_state()
+    saved_all = torch.cuda.get_rng_state_all()
+    expected_next = torch.randn(19, device='cuda').cpu().numpy().copy()
+
+    torch.cuda.set_rng_state(saved_state)
+    replayed = torch.randn(19, device='cuda').cpu().numpy().copy()
+    np.testing.assert_array_equal(expected_next, replayed)
+    assert first.location() == 'device'
+
+    torch.cuda.set_rng_state_all(saved_all)
+    with torch.random.fork_rng(devices=[0]):
+        torch.cuda.manual_seed(999991)
+        fork_draw = torch.randn(19, device='cuda').cpu().numpy().copy()
+        assert not np.array_equal(fork_draw, expected_next)
+    after_fork = torch.randn(19, device='cuda').cpu().numpy().copy()
+    np.testing.assert_array_equal(after_fork, expected_next)
+
+    # Activation checkpoint with preserve_rng_state=True must replay the exact
+    # forward ROCm dropout mask during backward and restore outside RNG state.
+    torch.cuda.manual_seed(424242)
+    x = torch.ones(128, device='cuda', dtype=torch.float32, requires_grad=True)
+    forward_outputs = []
+
+    def body(inp):
+        dropped = F.dropout(inp, p=0.5, training=True)
+        forward_outputs.append(dropped.detach().cpu().numpy().copy())
+        return dropped * 3.0
+
+    y = torch.utils.checkpoint.checkpoint(body, x, use_reentrant=False, preserve_rng_state=True)
+    _ = torch.rand(23, device='cuda')
+    post_fwd_state = torch.cuda.get_rng_state()
+    expected_post_bwd = torch.rand(17, device='cuda').cpu().numpy().copy()
+    torch.cuda.set_rng_state(post_fwd_state)
+
+    y.sum().backward()
+    assert len(forward_outputs) == 2
+    np.testing.assert_array_equal(forward_outputs[0], forward_outputs[1])
+    np.testing.assert_allclose(x.grad.cpu().numpy(), forward_outputs[0] * 3.0, rtol=0, atol=0)
+    actual_post_bwd = torch.rand(17, device='cuda').cpu().numpy().copy()
+    np.testing.assert_array_equal(actual_post_bwd, expected_post_bwd)
