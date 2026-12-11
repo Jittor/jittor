@@ -87,7 +87,49 @@ _GRAD_PUBLICATION_PROTOCOL = (
 del _grad_property
 
 
+def _fast_state_property(legacy, field, default):
+    slot_getter = getattr(TensorObjectState, field).__get__
+    slot_setter = getattr(TensorObjectState, field).__set__
+
+    def get(tensor):
+        d = tensor.__dict__
+        state = d.get(_STATE_KEY)
+        if state is None:
+            return d.get(legacy, default)
+        if type(state) is TensorObjectState or isinstance(state, TensorObjectState):
+            try:
+                return slot_getter(state)
+            except AttributeError:
+                return default
+        raise TypeError("Tensor compatibility state must be TensorObjectState")
+
+    def set(tensor, value):
+        d = tensor.__dict__
+        state = d.get(_STATE_KEY)
+        if state is None:
+            state = get_tensor_object_state(tensor, create=True)
+        elif type(state) is not TensorObjectState and not isinstance(state, TensorObjectState):
+            raise TypeError("Tensor compatibility state must be TensorObjectState")
+        slot_setter(state, value)
+
+    def delete(tensor):
+        d = tensor.__dict__
+        state = d.get(_STATE_KEY)
+        if state is None:
+            d.pop(legacy, None)
+        elif type(state) is TensorObjectState or isinstance(state, TensorObjectState):
+            slot_setter(state, default)
+        else:
+            raise TypeError("Tensor compatibility state must be TensorObjectState")
+
+    return property(get, set, delete)
+
+
 def tensor_object_properties():
     """Descriptors installed only on the independent Tensor type."""
-    return {legacy: _state_property(legacy, field, default)
-            for legacy, field, default in _FIELDS}
+    return {
+        legacy: (_state_property(legacy, field, default)
+                 if legacy == "_torch_grad"
+                 else _fast_state_property(legacy, field, default))
+        for legacy, field, default in _FIELDS
+    }

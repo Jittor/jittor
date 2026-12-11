@@ -1261,6 +1261,256 @@ void cuda_fast_unary_f32(
     checkCudaErrors(cudaGetLastError());
 }
 
+__global__ __launch_bounds__(256) void k_fast_cast_copy(
+    void* __restrict__ dst, int dst_dt, const void* __restrict__ src, int src_dt, int64_t n
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t step = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = idx; i < n; i += step) {
+        float v;
+        if (src_dt == 0) v = static_cast<const float*>(src)[i];
+        else if (src_dt == 1) v = fp16_bits_to_f32(static_cast<const uint16_t*>(src)[i]);
+        else v = bf16_bits_to_f32(static_cast<const uint16_t*>(src)[i]);
+        if (dst_dt == 0) static_cast<float*>(dst)[i] = v;
+        else if (dst_dt == 1) static_cast<uint16_t*>(dst)[i] = f32_to_fp16_bits(v);
+        else static_cast<uint16_t*>(dst)[i] = f32_to_bf16_bits(v);
+    }
+}
+
+template <int SRC_DT, bool UNIT_ALPHA>
+__global__ __launch_bounds__(256) void k_fast_inplace_add_f32_vec4(
+    float* dst, const void* src, float alpha, int64_t n4, int64_t n
+) {
+    float4* d4 = reinterpret_cast<float4*>(dst);
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t step = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = idx; i < n4; i += step) {
+        float4 dv = d4[i];
+        float s0, s1, s2, s3;
+        if constexpr (SRC_DT == 0) {
+            float4 sv = reinterpret_cast<const float4*>(src)[i];
+            s0 = sv.x; s1 = sv.y; s2 = sv.z; s3 = sv.w;
+        } else {
+            uint2 sv = reinterpret_cast<const uint2*>(src)[i];
+            unpack_pair_16f<SRC_DT == 2>(sv.x, s0, s1);
+            unpack_pair_16f<SRC_DT == 2>(sv.y, s2, s3);
+        }
+        if constexpr (UNIT_ALPHA) {
+            dv.x += s0; dv.y += s1; dv.z += s2; dv.w += s3;
+        } else {
+            dv.x += s0 * alpha; dv.y += s1 * alpha; dv.z += s2 * alpha; dv.w += s3 * alpha;
+        }
+        d4[i] = dv;
+    }
+    int64_t tail = n4 * 4;
+    if (tail < n && blockIdx.x == 0 && threadIdx.x < 4) {
+        int64_t k = tail + threadIdx.x;
+        if (k < n) {
+            float s;
+            if constexpr (SRC_DT == 0) s = static_cast<const float*>(src)[k];
+            else if constexpr (SRC_DT == 1) s = fp16_bits_to_f32(static_cast<const uint16_t*>(src)[k]);
+            else s = bf16_bits_to_f32(static_cast<const uint16_t*>(src)[k]);
+            dst[k] = UNIT_ALPHA ? (dst[k] + s) : (dst[k] + s * alpha);
+        }
+    }
+}
+
+template <int SRC_DT, bool UNIT_ALPHA>
+__global__ __launch_bounds__(256) void k_fast_inplace_add_f32_scalar(
+    float* dst, const void* src, float alpha, int64_t n
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t step = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = idx; i < n; i += step) {
+        float s;
+        if constexpr (SRC_DT == 0) s = static_cast<const float*>(src)[i];
+        else if constexpr (SRC_DT == 1) s = fp16_bits_to_f32(static_cast<const uint16_t*>(src)[i]);
+        else s = bf16_bits_to_f32(static_cast<const uint16_t*>(src)[i]);
+        dst[i] = UNIT_ALPHA ? (dst[i] + s) : (dst[i] + s * alpha);
+    }
+}
+
+template <int DT>
+__global__ __launch_bounds__(256) void k_fast_inplace_mul_scalar(
+    void* __restrict__ dst, float scale, int64_t n
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t step = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = idx; i < n; i += step) {
+        if constexpr (DT == 0) {
+            static_cast<float*>(dst)[i] *= scale;
+        } else if constexpr (DT == 1) {
+            uint16_t* p = static_cast<uint16_t*>(dst);
+            p[i] = f32_to_fp16_bits(fp16_bits_to_f32(p[i]) * scale);
+        } else {
+            uint16_t* p = static_cast<uint16_t*>(dst);
+            p[i] = f32_to_bf16_bits(bf16_bits_to_f32(p[i]) * scale);
+        }
+    }
+}
+
+void cuda_fast_cast_copy(
+    void* dst, int dst_dtype_id, const void* src, int src_dtype_id, int64_t n
+) {
+    if (n <= 0) return;
+    int blocks = grid_blocks(n, 256);
+    k_fast_cast_copy<<<blocks, 256, 0, cudaStreamPerThread>>>(dst, dst_dtype_id, src, src_dtype_id, n);
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_fast_inplace_add_f32(
+    float* dst, const void* src, int src_dtype_id, float alpha, int64_t n
+) {
+    if (n <= 0) return;
+    const bool unit = (alpha == 1.0f);
+    const bool src_aligned = (src_dtype_id == 0)
+        ? is_aligned16(src)
+        : ((reinterpret_cast<uintptr_t>(src) & 7u) == 0);
+    const bool vec_ok = (n >= 4) && is_aligned16(dst) && src_aligned;
+    if (vec_ok) {
+        int64_t n4 = n / 4;
+        int blocks = grid_blocks(n4, 256);
+        if (src_dtype_id == 0) {
+            if (unit) k_fast_inplace_add_f32_vec4<0, true><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, src, alpha, n4, n);
+            else k_fast_inplace_add_f32_vec4<0, false><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, src, alpha, n4, n);
+        } else if (src_dtype_id == 1) {
+            if (unit) k_fast_inplace_add_f32_vec4<1, true><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, src, alpha, n4, n);
+            else k_fast_inplace_add_f32_vec4<1, false><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, src, alpha, n4, n);
+        } else {
+            if (unit) k_fast_inplace_add_f32_vec4<2, true><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, src, alpha, n4, n);
+            else k_fast_inplace_add_f32_vec4<2, false><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, src, alpha, n4, n);
+        }
+    } else {
+        int blocks = grid_blocks(n, 256);
+        if (src_dtype_id == 0) {
+            if (unit) k_fast_inplace_add_f32_scalar<0, true><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, src, alpha, n);
+            else k_fast_inplace_add_f32_scalar<0, false><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, src, alpha, n);
+        } else if (src_dtype_id == 1) {
+            if (unit) k_fast_inplace_add_f32_scalar<1, true><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, src, alpha, n);
+            else k_fast_inplace_add_f32_scalar<1, false><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, src, alpha, n);
+        } else {
+            if (unit) k_fast_inplace_add_f32_scalar<2, true><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, src, alpha, n);
+            else k_fast_inplace_add_f32_scalar<2, false><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, src, alpha, n);
+        }
+    }
+    checkCudaErrors(cudaGetLastError());
+}
+
+template <bool IS_BF16, bool UNIT_ALPHA>
+__global__ __launch_bounds__(256) void k_fast_inplace_add_same16(
+    uint16_t* dst, const uint16_t* src, float alpha, int64_t n
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t step = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = idx; i < n; i += step) {
+        float d = IS_BF16 ? bf16_bits_to_f32(dst[i]) : fp16_bits_to_f32(dst[i]);
+        float s = IS_BF16 ? bf16_bits_to_f32(src[i]) : fp16_bits_to_f32(src[i]);
+        float r = UNIT_ALPHA ? (d + s) : (d + s * alpha);
+        dst[i] = IS_BF16 ? f32_to_bf16_bits(r) : f32_to_fp16_bits(r);
+    }
+}
+
+void cuda_fast_inplace_add_same16(
+    void* dst, const void* src, int dtype_id, float alpha, int64_t n
+) {
+    if (n <= 0) return;
+    int blocks = grid_blocks(n, 256);
+    const bool unit = (alpha == 1.0f);
+    auto* d = static_cast<uint16_t*>(dst);
+    auto* s = static_cast<const uint16_t*>(src);
+    if (dtype_id == 2) {
+        if (unit) k_fast_inplace_add_same16<true, true><<<blocks, 256, 0, cudaStreamPerThread>>>(d, s, alpha, n);
+        else k_fast_inplace_add_same16<true, false><<<blocks, 256, 0, cudaStreamPerThread>>>(d, s, alpha, n);
+    } else {
+        if (unit) k_fast_inplace_add_same16<false, true><<<blocks, 256, 0, cudaStreamPerThread>>>(d, s, alpha, n);
+        else k_fast_inplace_add_same16<false, false><<<blocks, 256, 0, cudaStreamPerThread>>>(d, s, alpha, n);
+    }
+    checkCudaErrors(cudaGetLastError());
+}
+
+template <int DT, typename ScaleT>
+__global__ __launch_bounds__(256) void k_fast_inplace_mul_scalar_ptr(
+    void* __restrict__ dst, const ScaleT* __restrict__ scale_ptr, int64_t n
+) {
+    const float scale = static_cast<float>(*scale_ptr);
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t step = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = idx; i < n; i += step) {
+        if constexpr (DT == 0) {
+            static_cast<float*>(dst)[i] *= scale;
+        } else if constexpr (DT == 1) {
+            uint16_t* p = static_cast<uint16_t*>(dst);
+            p[i] = f32_to_fp16_bits(fp16_bits_to_f32(p[i]) * scale);
+        } else {
+            uint16_t* p = static_cast<uint16_t*>(dst);
+            p[i] = f32_to_bf16_bits(bf16_bits_to_f32(p[i]) * scale);
+        }
+    }
+}
+
+template <int DT>
+__global__ __launch_bounds__(256) void k_fast_inplace_div_scalar(
+    void* __restrict__ dst, float divisor, int64_t n
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t step = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = idx; i < n; i += step) {
+        if constexpr (DT == 0) {
+            static_cast<float*>(dst)[i] /= divisor;
+        } else if constexpr (DT == 1) {
+            uint16_t* p = static_cast<uint16_t*>(dst);
+            p[i] = f32_to_fp16_bits(fp16_bits_to_f32(p[i]) / divisor);
+        } else {
+            uint16_t* p = static_cast<uint16_t*>(dst);
+            p[i] = f32_to_bf16_bits(bf16_bits_to_f32(p[i]) / divisor);
+        }
+    }
+}
+
+void cuda_fast_inplace_mul_scalar(
+    void* dst, int dtype_id, float scale, int64_t n
+) {
+    if (n <= 0) return;
+    int blocks = grid_blocks(n, 256);
+    if (dtype_id == 0) k_fast_inplace_mul_scalar<0><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, scale, n);
+    else if (dtype_id == 1) k_fast_inplace_mul_scalar<1><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, scale, n);
+    else k_fast_inplace_mul_scalar<2><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, scale, n);
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_fast_inplace_mul_scalar_ptr(
+    void* dst, int dtype_id, const float* scale_ptr, int64_t n
+) {
+    if (n <= 0) return;
+    int blocks = grid_blocks(n, 256);
+    if (dtype_id == 0) k_fast_inplace_mul_scalar_ptr<0, float><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, scale_ptr, n);
+    else if (dtype_id == 1) k_fast_inplace_mul_scalar_ptr<1, float><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, scale_ptr, n);
+    else k_fast_inplace_mul_scalar_ptr<2, float><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, scale_ptr, n);
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_fast_inplace_mul_scalar_ptr_f64(
+    void* dst, int dtype_id, const double* scale_ptr, int64_t n
+) {
+    if (n <= 0) return;
+    int blocks = grid_blocks(n, 256);
+    if (dtype_id == 0) k_fast_inplace_mul_scalar_ptr<0, double><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, scale_ptr, n);
+    else if (dtype_id == 1) k_fast_inplace_mul_scalar_ptr<1, double><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, scale_ptr, n);
+    else k_fast_inplace_mul_scalar_ptr<2, double><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, scale_ptr, n);
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_fast_inplace_div_scalar(
+    void* dst, int dtype_id, float divisor, int64_t n
+) {
+    if (n <= 0) return;
+    int blocks = grid_blocks(n, 256);
+    if (dtype_id == 0) k_fast_inplace_div_scalar<0><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, divisor, n);
+    else if (dtype_id == 1) k_fast_inplace_div_scalar<1><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, divisor, n);
+    else k_fast_inplace_div_scalar<2><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, divisor, n);
+    checkCudaErrors(cudaGetLastError());
+}
+
 void cuda_fast_binary_f32(
     FastBinaryOp op, const float* x, const float* y, float* z, int64_t n
 ) {

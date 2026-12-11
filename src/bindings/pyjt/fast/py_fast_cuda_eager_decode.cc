@@ -1,6 +1,9 @@
 #include "bindings/pyjt/fast/py_fast_internal.h"
 #include "ops/binary_op.h"
 #include "runtime/backend.h"
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
 
 namespace jittor {
 using namespace compat_fast_detail;
@@ -727,11 +730,11 @@ static PyObject* accelerator_fast_empty_args(PyObject* const* args, Py_ssize_t n
     int64 total = 1;
     for (Py_ssize_t i = 0; i < ndim; ++i) {
         int64 dim = 0;
-        if (!exact_int(dims[i], dim) || dim <= 0) {
+        if (!exact_int(dims[i], dim) || dim < 0) {
             PyErr_Clear();
             return none();
         }
-        if (total > std::numeric_limits<int64>::max() / dim) return none();
+        if (dim > 0 && total > std::numeric_limits<int64>::max() / dim) return none();
         total *= dim;
         shape.push_back(dim);
     }
@@ -1056,121 +1059,353 @@ PyObject* make_fast_zeros(PyObject* fallback, PyObject* tensor_type,
 }
 
 namespace compat_fast_detail {
-bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj) {
+
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (!runtime_flag_no_grad() || keep_graph || graph_capture_active() || state_capture_active()
+static inline bool f64_fits_f32(double v) {
+    if (!std::isfinite(v) || v == 0.0) return true;
+    float f = static_cast<float>(v);
+    return std::isfinite(f) && f != 0.0f;
+}
+
+static inline int float_dtype_id(NanoString dt) {
+    if (dt == ns_float32) return 0;
+    if (dt == ns_float16) return 1;
+    if (dt == ns_bfloat16) return 2;
+    return -1;
+}
+
+static inline bool var_holder_is_detached_or_no_grad(VarHolder* h, bool allow_disabled = true) {
+    if (runtime_flag_no_grad()) return true;
+    auto non_trainable = [allow_disabled](Var* v) {
+        return v && (v->is_stop_grad() || (allow_disabled && v->flag(VarFlags::_requires_grad_disabled)));
+    };
+    if (!h || !non_trainable(h->var)) return false;
+    if (h->view && h->view->base && h->view->base->var && !non_trainable(h->view->base->var))
+        return false;
+    return true;
+}
+
+struct MutableCudaDst {
+    VarHolder* holder = nullptr;
+    Var* var = nullptr;
+    Var* root = nullptr;
+    void* ptr = nullptr;
+    Allocator* alloc = nullptr;
+    size_t allocation = 0;
+    int dev_id = -1;
+};
+
+static bool resolve_cuda_mutable_dst(PyObject* dst_obj, MutableCudaDst& out) {
+    if (keep_graph || graph_capture_active() || state_capture_active()
             || async_exec_inflight.load(std::memory_order_acquire) != 0
             || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
-            || !is_plain_frontend_var(dst_obj) || !is_plain_frontend_var(src_obj))
+            || !is_plain_frontend_var(dst_obj)
+            || has_blocking_torch_wrapper_state(dst_obj))
         return false;
     auto* dst_holder = GET_RAW_PTR(VarHolder, dst_obj);
-    auto* src_holder = GET_RAW_PTR(VarHolder, src_obj);
+    if (!var_holder_is_detached_or_no_grad(dst_holder)) return false;
     Var* dst = dst_holder->var;
-    Var* src = src_holder->var;
-    if (!dst->mem_ptr || !dst->is_finished() || !dst->allocator
-            || !dst->allocator->is_cuda() || !dst->is_contiguous()
-            || dst->num <= 0
-            || dst->dtype() != src->dtype() || dst->shape != src->shape)
+    if (!dst || dst->num <= 0 || !dst->is_contiguous()
+            || dst->flag(VarFlags::_kept) || dst->flag(VarFlags::_execution_failed))
         return false;
     if (dst->placement.explicit_backend && dst->placement.device.backend != BackendId::Cuda)
         return false;
-    if (src->placement.explicit_backend && src->placement.device.backend != BackendId::Cuda)
+    if (dst_holder->view && !dst_holder->storage_view_is_physical())
         return false;
-    if (dst_holder->view || dst_holder->views || dst->share_src
-            || dst->capture_owners || !dst->_outputs.empty())
-        return false;
-    auto ver = dst->peek_storage_version();
-    if (ver && (ver.use_count() > 2
-            || ver->externally_visible.load(std::memory_order_relaxed)))
-        return false;
-    {
-        std::lock_guard<std::mutex> guard(share_ring_mutex());
-        if (dst->share_next) return false;
+    VarHolder* view_base = (dst_holder->view && dst_holder->view->base)
+        ? dst_holder->view->base : dst_holder;
+    for (auto* record = view_base->views; record; record = record->next) {
+        if (!record->owner->storage_view_is_physical()) return false;
     }
 
-    const int dev_id = dst->device_id < 0
-        ? allocation_device(dst->allocator).index : dst->device_id;
+    Var* dst_root = nullptr;
+    void* dst_ptr = nullptr;
+    Allocator* dst_alloc = nullptr;
+    size_t dst_allocation = 0;
+    Op* allowed_base_out_op = nullptr;
+
+    if (dst->mem_ptr && dst->is_finished()) {
+        if (!dst->allocator || !dst->allocator->is_cuda()) return false;
+        dst_root = dst;
+        dst_ptr = dst->mem_ptr;
+        dst_alloc = dst->allocator;
+        dst_allocation = dst->allocation;
+    } else if (!dst->is_finished() && dst->is_contiguous() && dst->share_src) {
+        if (!dst->_outputs.empty() || dst->capture_owners) return false;
+        static OpId reshape_id = has_op("reshape") ? get_op_id("reshape") : OpId{};
+        static OpId clone_id = has_op("clone") ? get_op_id("clone") : OpId{};
+        Var* base = dst->share_src;
+        if (!base->mem_ptr || !base->is_finished() || !base->allocator
+                || !base->allocator->is_cuda() || !base->is_contiguous()
+                || base->flag(VarFlags::_kept) || base->flag(VarFlags::_execution_failed))
+            return false;
+        Var* cur = dst;
+        Op* last_op = nullptr;
+        int hops = 0;
+        while (cur && cur != base && !cur->is_finished()) {
+            if (++hops > 16) return false;
+            Op* op = cur->input();
+            if (!op || op_has_control_deps(op) || op->_inputs.empty()
+                    || !op->saved_storage_versions.empty())
+                return false;
+            if (!op->is_op(op_ids::getitem())
+                    && !(has_op("reshape") && op->is_op(reshape_id))
+                    && !(has_op("clone") && op->is_op(clone_id)))
+                return false;
+            if (cur != dst && !cur->_outputs.empty()) {
+                for (Op* o : cur->_outputs)
+                    if (o != last_op) return false;
+            }
+            last_op = op;
+            cur = op->inputs().front();
+        }
+        if (cur != base) return false;
+        if (dst->share_offset < 0
+                || static_cast<size_t>(dst->share_offset) + static_cast<size_t>(dst->size)
+                    > static_cast<size_t>(base->size))
+            return false;
+        dst_root = base;
+        dst_ptr = static_cast<char*>(base->mem_ptr) + dst->share_offset;
+        dst_alloc = base->allocator;
+        dst_allocation = base->allocation;
+        allowed_base_out_op = last_op;
+    } else {
+        return false;
+    }
+
+    const int dev_id = dst_root->device_id < 0
+        ? allocation_device(dst_alloc).index : dst_root->device_id;
     if (dev_id < 0) return false;
+
+    const uintptr_t dst_lo = reinterpret_cast<uintptr_t>(dst_ptr);
+    const uintptr_t dst_hi = dst_lo + static_cast<size_t>(dst->size);
+    {
+        std::lock_guard<std::mutex> guard(share_ring_mutex());
+        auto check_member = [&](Var* m) -> bool {
+            if (!m) return true;
+            bool overlaps = (m == dst || m == dst_root);
+            if (!overlaps && m->mem_ptr && m->allocator == dst_alloc
+                    && m->allocation == dst_allocation) {
+                uintptr_t m_lo = reinterpret_cast<uintptr_t>(m->mem_ptr);
+                size_t m_span = static_cast<size_t>(m->storage_span_bytes());
+                uintptr_t m_hi = m_lo + m_span;
+                overlaps = (m_span == 0) || !(m_hi <= dst_lo || dst_hi <= m_lo);
+            }
+            if (!overlaps) return true;
+            if (m->capture_owners) return false;
+            if (m->input() && !m->input()->saved_storage_versions.empty()) return false;
+            for (Op* out_op : m->_outputs) {
+                if (m == dst_root && allowed_base_out_op && out_op == allowed_base_out_op)
+                    continue;
+                return false;
+            }
+            return true;
+        };
+        if (!check_member(dst_root)) return false;
+        if (dst_root->share_next) {
+            for (Var* m = dst_root->share_next; m != dst_root; m = m->share_next) {
+                if (!check_member(m)) return false;
+            }
+        }
+    }
+
+    out.holder = dst_holder;
+    out.var = dst;
+    out.root = dst_root;
+    out.ptr = dst_ptr;
+    out.alloc = dst_alloc;
+    out.allocation = dst_allocation;
+    out.dev_id = dev_id;
+    return true;
+}
+
+static void note_cuda_mutable_dst_written(const MutableCudaDst& d) {
+    const uintptr_t dst_lo = reinterpret_cast<uintptr_t>(d.ptr);
+    const uintptr_t dst_hi = dst_lo + static_cast<size_t>(d.var->size);
+    {
+        std::lock_guard<std::mutex> guard(share_ring_mutex());
+        auto bump_member = [&](Var* m) {
+            if (!m) return;
+            bool overlaps = (m == d.var || m == d.root);
+            if (!overlaps && m->mem_ptr && m->allocator == d.alloc
+                    && m->allocation == d.allocation) {
+                uintptr_t m_lo = reinterpret_cast<uintptr_t>(m->mem_ptr);
+                size_t m_span = static_cast<size_t>(m->storage_span_bytes());
+                uintptr_t m_hi = m_lo + m_span;
+                overlaps = (m_span == 0) || !(m_hi <= dst_lo || dst_hi <= m_lo);
+            }
+            if (overlaps && m->peek_storage_version()) m->note_storage_mutation();
+        };
+        bump_member(d.root);
+        if (d.root->share_next) {
+            for (Var* m = d.root->share_next; m != d.root; m = m->share_next)
+                bump_member(m);
+        }
+    }
+    if (d.var != d.root && d.var->peek_storage_version())
+        d.var->note_storage_mutation();
+    auto ver = d.holder->ensure_autograd_alias()->version;
+    ++*ver;
+    if (d.holder->view && d.holder->view->base) {
+        auto bver = d.holder->view->base->ensure_autograd_alias()->version;
+        if (bver != ver) ++*bver;
+    }
+}
+
+struct ReadyCudaSrc {
+    const void* ptr = nullptr;
+    Allocator* alloc = nullptr;
+    size_t allocation = 0;
+    NanoString dtype;
+};
+
+static bool resolve_cuda_readable_src(
+    Var* src, const NanoVector& expected_shape, int expected_dev_id,
+    bool allow_float_cast, ReadyCudaSrc& out, Var** pending_root_out = nullptr
+) {
+    if (!src || src->shape != expected_shape || src->flag(VarFlags::_execution_failed)) return false;
+    if (src->placement.explicit_backend && src->placement.device.backend != BackendId::Cuda)
+        return false;
+    static OpId clone_id = has_op("clone") ? get_op_id("clone") : OpId{};
+    static OpId reshape_id = has_op("reshape") ? get_op_id("reshape") : OpId{};
     Var* sv = src;
-    if (!sv->is_finished() && has_op("clone")) {
-        static OpId clone_id = get_op_id("clone");
-        while (sv && !sv->is_finished()) {
-            Op* op = sv->input();
-            if (!op || !op->is_op(clone_id) || op->_inputs.empty()) break;
-            if (op_has_control_deps(op)) return false;
+    int hops = 0;
+    while (sv && !sv->is_finished()) {
+        if (++hops > 16) return false;
+        Op* op = sv->input();
+        if (!op || op_has_control_deps(op) || op->_inputs.empty()) break;
+        if ((has_op("clone") && op->is_op(clone_id))
+                || (has_op("reshape") && op->is_op(reshape_id))) {
             Var* prev = op->inputs().front();
-            if (!prev || prev->shape != dst->shape || prev->dtype() != dst->dtype()
+            if (!prev || prev->num != sv->num || prev->dtype() != sv->dtype()
                     || !prev->is_contiguous())
                 return false;
             sv = prev;
+            continue;
         }
+        if (allow_float_cast && op->is_op(op_ids::unary())
+                && op->ns == ns_cast && sv->dtype() == ns_float32) {
+            Var* prev = op->inputs().front();
+            if (!prev || prev->num != sv->num
+                    || (prev->dtype() != ns_float16 && prev->dtype() != ns_bfloat16)
+                    || !prev->is_contiguous())
+                return false;
+            sv = prev;
+            continue;
+        }
+        break;
     }
-    const void* src_ptr = nullptr;
-    Allocator* src_alloc = nullptr;
-    size_t src_allocation = 0;
+    if (!sv || sv->flag(VarFlags::_execution_failed)) return false;
     if (sv->mem_ptr && sv->is_finished()) {
         if (!sv->allocator || !sv->allocator->is_cuda() || !sv->is_contiguous())
             return false;
         const int src_dev = sv->device_id < 0
             ? allocation_device(sv->allocator).index : sv->device_id;
-        if (src_dev != dev_id) return false;
-        src_ptr = sv->mem_ptr;
-        src_alloc = sv->allocator;
-        src_allocation = sv->allocation;
-    } else if (!sv->is_finished() && sv->is_contiguous() && sv->share_src) {
-        // Pending zero-copy contiguous storage view (e.g. `src[:n]`) over an
-        // already-materialized contiguous CUDA tensor on the same device.
+        if (src_dev != expected_dev_id) return false;
+        out.ptr = sv->mem_ptr;
+        out.alloc = sv->allocator;
+        out.allocation = sv->allocation;
+        out.dtype = sv->dtype();
+        return true;
+    }
+    if (!sv->is_finished() && sv->is_contiguous() && sv->share_src) {
         Op* sop = sv->input();
-        static OpId reshape_id = has_op("reshape") ? get_op_id("reshape") : OpId{};
         if (!sop || op_has_control_deps(sop)
                 || (!sop->is_op(op_ids::getitem())
-                    && !(has_op("reshape") && sop->is_op(reshape_id))))
+                    && !(has_op("reshape") && sop->is_op(reshape_id))
+                    && !(has_op("clone") && sop->is_op(clone_id))))
             return false;
         Var* base = sv->share_src;
-        if (!base->mem_ptr || !base->is_finished() || !base->allocator
-                || !base->allocator->is_cuda() || !base->is_contiguous())
-            return false;
-        // Walk every skipped view producer between `sv` and `base` so a control
-        // dependency attached to any intermediate view cannot be bypassed.
-        Var* cur = sv;
-        int hops = 0;
-        while (cur && cur != base && !cur->is_finished()) {
-            if (++hops > 16) return false;
-            Op* cur_op = cur->input();
-            if (!cur_op || op_has_control_deps(cur_op) || cur_op->_inputs.empty())
-                return false;
-            cur = cur_op->inputs().front();
+        if (base->mem_ptr && base->is_finished() && base->allocator
+                && base->allocator->is_cuda() && base->is_contiguous()
+                && !base->flag(VarFlags::_execution_failed)) {
+            Var* cur = sv;
+            int vhops = 0;
+            while (cur && cur != base && !cur->is_finished()) {
+                if (++vhops > 16) return false;
+                Op* cur_op = cur->input();
+                if (!cur_op || op_has_control_deps(cur_op) || cur_op->_inputs.empty())
+                    return false;
+                cur = cur_op->inputs().front();
+            }
+            if (cur == base) {
+                const int base_dev = base->device_id < 0
+                    ? allocation_device(base->allocator).index : base->device_id;
+                if (base_dev == expected_dev_id
+                        && sv->share_offset >= 0
+                        && static_cast<size_t>(sv->share_offset) + static_cast<size_t>(sv->size)
+                            <= static_cast<size_t>(base->size)) {
+                    out.ptr = static_cast<const char*>(base->mem_ptr) + sv->share_offset;
+                    out.alloc = base->allocator;
+                    out.allocation = base->allocation;
+                    out.dtype = sv->dtype();
+                    return true;
+                }
+            }
         }
-        if (cur != base) return false;
-        const int base_dev = base->device_id < 0
-            ? allocation_device(base->allocator).index : base->device_id;
-        if (base_dev != dev_id) return false;
-        if (sv->share_offset + static_cast<size_t>(sv->size) > static_cast<size_t>(base->size))
-            return false;
-        src_ptr = static_cast<const char*>(base->mem_ptr) + sv->share_offset;
-        src_alloc = base->allocator;
-        src_allocation = base->allocation;
-    } else {
+    }
+    if (pending_root_out && !sv->is_finished() && sv->is_contiguous()
+            && (!sv->placement.explicit_backend || sv->placement.device.backend == BackendId::Cuda)) {
+        *pending_root_out = sv;
+    }
+    return false;
+}
+#endif
+
+bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (!is_plain_frontend_var(src_obj) || has_blocking_torch_wrapper_state(src_obj)) return false;
+    auto* src_holder = GET_RAW_PTR(VarHolder, src_obj);
+    if (!var_holder_is_detached_or_no_grad(src_holder)) return false;
+    MutableCudaDst dst;
+    if (!resolve_cuda_mutable_dst(dst_obj, dst)) return false;
+    Var* src = src_holder->var;
+    if (src->shape != dst.var->shape) return false;
+    const bool same_dtype = (dst.var->dtype() == src->dtype());
+    const int dst_dt_id = float_dtype_id(dst.var->dtype());
+    if (!same_dtype && (dst_dt_id < 0 || float_dtype_id(src->dtype()) < 0))
         return false;
-    }
 
-    if (dst->mem_ptr != src_ptr && dst->allocator == src_alloc
-            && dst->allocation == src_allocation) {
-        auto dst_addr = reinterpret_cast<uintptr_t>(dst->mem_ptr);
-        auto src_addr = reinterpret_cast<uintptr_t>(src_ptr);
-        if (!(dst_addr + dst->size <= src_addr || src_addr + dst->size <= dst_addr))
+    ReadyCudaSrc rsrc;
+    Var* pending_root = nullptr;
+    if (!resolve_cuda_readable_src(
+            src, dst.var->shape, dst.dev_id, dst_dt_id >= 0, rsrc, &pending_root)) {
+        if (!pending_root) return false;
+        VarHolder root_holder(pending_root);
+        root_holder.sync(false, false);
+        if (!resolve_cuda_mutable_dst(dst_obj, dst)) return false;
+        if (!resolve_cuda_readable_src(
+                src, dst.var->shape, dst.dev_id, dst_dt_id >= 0, rsrc, nullptr))
             return false;
     }
+    const bool need_cast = (rsrc.dtype != dst.var->dtype());
+    const int src_dt_id = need_cast ? float_dtype_id(rsrc.dtype) : dst_dt_id;
+    if (need_cast && (dst_dt_id < 0 || src_dt_id < 0)) return false;
 
-    if (ver) dst->note_storage_mutation();
-    ++*dst_holder->ensure_autograd_alias()->version;
-    if (dst->mem_ptr == src_ptr) return true;
+    const size_t src_bytes = static_cast<size_t>(dst.var->num) * rsrc.dtype.dsize();
+    if (dst.ptr != rsrc.ptr && dst.alloc == rsrc.alloc && dst.allocation == rsrc.allocation) {
+        auto dst_addr = reinterpret_cast<uintptr_t>(dst.ptr);
+        auto src_addr = reinterpret_cast<uintptr_t>(rsrc.ptr);
+        if (!(dst_addr + static_cast<size_t>(dst.var->size) <= src_addr
+                || src_addr + src_bytes <= dst_addr))
+            return false;
+    }
+    if (need_cast && dst.ptr == rsrc.ptr) return false;
 
-    Device dev{BackendId::Cuda, dev_id};
-    EagerCudaStreamScope stream_scope(dev_id);
-    StepTraceDirectOpScope trace("cuda_fast_copy", dev_id, dst->size);
-    backend_copy_async(dst->mem_ptr, dev, src_ptr, dev, dst->size,
-                       backend_stream(dev, BackendStreamKind::Compute));
+    note_cuda_mutable_dst_written(dst);
+    if (!need_cast && dst.ptr == rsrc.ptr) return true;
+
+    Device dev{BackendId::Cuda, dst.dev_id};
+    if (!need_cast) {
+        EagerCudaStreamScope stream_scope(dst.dev_id);
+        StepTraceDirectOpScope trace("cuda_fast_copy", dst.dev_id, dst.var->size);
+        backend_copy_async(dst.ptr, dev, rsrc.ptr, dev, dst.var->size,
+                           backend_stream(dev, BackendStreamKind::Compute));
+    } else {
+        FastEagerCudaScope scope(dst.dev_id);
+        StepTraceDirectOpScope trace("cuda_fast_cast_copy", dst.dev_id, dst.var->size);
+        cuda_fast_cast_copy(dst.ptr, dst_dt_id, rsrc.ptr, src_dt_id, dst.var->num);
+    }
     return true;
 #else
     (void)dst_obj; (void)src_obj;
@@ -1186,11 +1421,8 @@ bool cuda_fast_inplace_arith_impl(
     if (keep_graph || graph_capture_active() || state_capture_active()
             || async_exec_inflight.load(std::memory_order_acquire) != 0
             || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
-            || !is_plain_frontend_var(dst_obj))
-        return false;
-    static PyObject* data_owner_key = PyUnicode_InternFromString("_torch_data_owner");
-    PyObject** dst_dict = _PyObject_GetDictPtr(dst_obj);
-    if (dst_dict && *dst_dict && PyDict_GetItem(*dst_dict, data_owner_key))
+            || !is_plain_frontend_var(dst_obj)
+            || has_blocking_torch_wrapper_state(dst_obj))
         return false;
 
     auto* dst_holder = GET_RAW_PTR(VarHolder, dst_obj);
@@ -1275,7 +1507,7 @@ bool cuda_fast_inplace_arith_impl(
     }
 
     // Case 2: Same-shape, same-dtype contiguous finished CUDA tensor operand
-    if (is_plain_frontend_var(other_obj)) {
+    if (is_plain_frontend_var(other_obj) && !has_blocking_torch_wrapper_state(other_obj)) {
         auto* src_holder = GET_RAW_PTR(VarHolder, other_obj);
         Var* src = src_holder->var;
         if (!no_grad_now && (src_holder->get_requires_grad() || !src->is_stop_grad()))
@@ -1375,6 +1607,312 @@ bool compat_fast_detail::try_rocm_fresh_copy(PyObject* dst_obj, PyObject* src_ob
     return true;
 }
 #endif
+
+bool cuda_fast_inplace_add(PyObject* dst_obj, PyObject* src_obj, double alpha) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (!compat_fast_detail::f64_fits_f32(alpha)) return false;
+    if (!is_plain_frontend_var(src_obj) || has_blocking_torch_wrapper_state(src_obj)) return false;
+    auto* src_holder = GET_RAW_PTR(VarHolder, src_obj);
+    if (!compat_fast_detail::var_holder_is_detached_or_no_grad(src_holder)) return false;
+    compat_fast_detail::MutableCudaDst dst;
+    if (!compat_fast_detail::resolve_cuda_mutable_dst(dst_obj, dst)) return false;
+    const int dst_dt_id = compat_fast_detail::float_dtype_id(dst.var->dtype());
+    if (dst_dt_id < 0) return false;
+    Var* src = src_holder->var;
+    if (src->shape != dst.var->shape || compat_fast_detail::float_dtype_id(src->dtype()) < 0)
+        return false;
+    if (dst_dt_id != 0 && src->dtype() != dst.var->dtype())
+        return false;
+
+    compat_fast_detail::ReadyCudaSrc rsrc;
+    Var* pending_root = nullptr;
+    if (!compat_fast_detail::resolve_cuda_readable_src(
+            src, dst.var->shape, dst.dev_id, dst_dt_id == 0, rsrc, &pending_root)) {
+        if (!pending_root) return false;
+        // Materialize only the unwrapped source tensor (skipping redundant
+        // cast/detach/view/add ops and temporary buffers) and re-validate dst.
+        VarHolder root_holder(pending_root);
+        root_holder.sync(false, false);
+        if (!compat_fast_detail::resolve_cuda_mutable_dst(dst_obj, dst)) return false;
+        if (!compat_fast_detail::resolve_cuda_readable_src(
+                src, dst.var->shape, dst.dev_id, dst_dt_id == 0, rsrc, nullptr))
+            return false;
+    }
+    const int src_dt_id = compat_fast_detail::float_dtype_id(rsrc.dtype);
+    if (src_dt_id < 0) return false;
+    if (dst_dt_id != 0 && src_dt_id != dst_dt_id) return false;
+
+    const size_t src_bytes = static_cast<size_t>(dst.var->num) * rsrc.dtype.dsize();
+    if (dst.alloc == rsrc.alloc && dst.allocation == rsrc.allocation) {
+        auto dst_addr = reinterpret_cast<uintptr_t>(dst.ptr);
+        auto src_addr = reinterpret_cast<uintptr_t>(rsrc.ptr);
+        const bool exact_same = (src_dt_id == dst_dt_id && dst.ptr == rsrc.ptr);
+        if (!exact_same
+                && !(dst_addr + static_cast<size_t>(dst.var->size) <= src_addr
+                     || src_addr + src_bytes <= dst_addr))
+            return false;
+    }
+
+    compat_fast_detail::note_cuda_mutable_dst_written(dst);
+    FastEagerCudaScope scope(dst.dev_id);
+    StepTraceDirectOpScope trace("cuda_fast_inplace_add", dst.dev_id, dst.var->size);
+    if (dst_dt_id == 0) {
+        cuda_fast_inplace_add_f32(
+            static_cast<float*>(dst.ptr), rsrc.ptr, src_dt_id,
+            static_cast<float>(alpha), dst.var->num);
+    } else {
+        cuda_fast_inplace_add_same16(
+            dst.ptr, rsrc.ptr, dst_dt_id,
+            static_cast<float>(alpha), dst.var->num);
+    }
+    return true;
+#else
+    (void)dst_obj; (void)src_obj; (void)alpha;
+    return false;
+#endif
+}
+
+bool cuda_fast_inplace_mul_scalar(PyObject* dst_obj, PyObject* scale_obj) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (is_plain_frontend_var(dst_obj) && !has_blocking_torch_wrapper_state(dst_obj)) {
+        auto* dh = GET_RAW_PTR(VarHolder, dst_obj);
+        if (dh && dh->var && !dh->var->is_finished() && !dh->var->share_src
+                && dh->var->_outputs.empty() && dh->var->num > 0
+                && !dh->var->flag(VarFlags::_kept) && !dh->var->flag(VarFlags::_execution_failed)
+                && !keep_graph && !graph_capture_active() && !state_capture_active()
+                && async_exec_inflight.load(std::memory_order_acquire) == 0
+                && runtime_use_cuda() && accelerator_backend_id() == BackendId::Cuda
+                && compat_fast_detail::float_dtype_id(dh->var->dtype()) >= 0
+                && compat_fast_detail::var_holder_is_detached_or_no_grad(dh)) {
+            dh->sync(false, false);
+        }
+    }
+    compat_fast_detail::MutableCudaDst dst;
+    if (!compat_fast_detail::resolve_cuda_mutable_dst(dst_obj, dst)) return false;
+    const int dt_id = compat_fast_detail::float_dtype_id(dst.var->dtype());
+    if (dt_id < 0) return false;
+    if ((PyFloat_Check(scale_obj) || (PyLong_Check(scale_obj) && !PyBool_Check(scale_obj)))) {
+        double scale = PyFloat_AsDouble(scale_obj);
+        if (PyErr_Occurred()) { PyErr_Clear(); return false; }
+        if (!compat_fast_detail::f64_fits_f32(scale)) return false;
+        compat_fast_detail::note_cuda_mutable_dst_written(dst);
+        FastEagerCudaScope scope(dst.dev_id);
+        StepTraceDirectOpScope trace("cuda_fast_inplace_mul_scalar", dst.dev_id, dst.var->size);
+        cuda_fast_inplace_mul_scalar(dst.ptr, dt_id, static_cast<float>(scale), dst.var->num);
+        return true;
+    }
+    if (!is_plain_frontend_var(scale_obj) || has_blocking_torch_wrapper_state(scale_obj)) return false;
+    auto* sh = GET_RAW_PTR(VarHolder, scale_obj);
+    if (!compat_fast_detail::var_holder_is_detached_or_no_grad(sh)) return false;
+    Var* sv = sh->var;
+    const bool is_f32 = sv && sv->dtype() == ns_float32;
+    const bool is_f64 = sv && sv->dtype() == ns_float64;
+    if (!sv || sv->num != 1 || sv->shape.size() > dst.var->shape.size()
+            || (!is_f32 && !(is_f64 && sv->shape.size() == 0))
+            || sv->flag(VarFlags::_execution_failed)) return false;
+    if (sv->placement.explicit_backend && sv->placement.device.backend != BackendId::Cuda)
+        return false;
+    if (!sv->is_finished()) {
+        sh->sync(false, false);
+        if (!compat_fast_detail::resolve_cuda_mutable_dst(dst_obj, dst)) return false;
+    }
+    if (!sv->mem_ptr || !sv->is_finished() || !sv->allocator || !sv->allocator->is_cuda()
+            || sv->flag(VarFlags::_execution_failed))
+        return false;
+    const int sdev = sv->device_id < 0 ? allocation_device(sv->allocator).index : sv->device_id;
+    if (sdev != dst.dev_id) return false;
+    if (dst.alloc == sv->allocator && dst.allocation == sv->allocation) {
+        auto dst_addr = reinterpret_cast<uintptr_t>(dst.ptr);
+        auto s_addr = reinterpret_cast<uintptr_t>(sv->mem_ptr);
+        if (!(dst_addr + static_cast<size_t>(dst.var->size) <= s_addr
+                || s_addr + static_cast<size_t>(sv->size) <= dst_addr))
+            return false;
+    }
+    compat_fast_detail::note_cuda_mutable_dst_written(dst);
+    FastEagerCudaScope scope(dst.dev_id);
+    StepTraceDirectOpScope trace("cuda_fast_inplace_mul_scalar", dst.dev_id, dst.var->size);
+    if (is_f32) {
+        cuda_fast_inplace_mul_scalar_ptr(
+            dst.ptr, dt_id, static_cast<const float*>(sv->mem_ptr), dst.var->num);
+    } else {
+        cuda_fast_inplace_mul_scalar_ptr_f64(
+            dst.ptr, dt_id, static_cast<const double*>(sv->mem_ptr), dst.var->num);
+    }
+    return true;
+#else
+    (void)dst_obj; (void)scale_obj;
+    return false;
+#endif
+}
+
+bool cuda_fast_inplace_div_scalar(PyObject* dst_obj, PyObject* divisor_obj) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (!(PyFloat_Check(divisor_obj) || (PyLong_Check(divisor_obj) && !PyBool_Check(divisor_obj))))
+        return false;
+    double divisor = PyFloat_AsDouble(divisor_obj);
+    if (PyErr_Occurred()) { PyErr_Clear(); return false; }
+    if (!compat_fast_detail::f64_fits_f32(divisor)) return false;
+    if (is_plain_frontend_var(dst_obj) && !has_blocking_torch_wrapper_state(dst_obj)) {
+        auto* dh = GET_RAW_PTR(VarHolder, dst_obj);
+        if (dh && dh->var && !dh->var->is_finished() && !dh->var->share_src
+                && dh->var->_outputs.empty() && dh->var->num > 0
+                && !dh->var->flag(VarFlags::_kept) && !dh->var->flag(VarFlags::_execution_failed)
+                && !keep_graph && !graph_capture_active() && !state_capture_active()
+                && async_exec_inflight.load(std::memory_order_acquire) == 0
+                && runtime_use_cuda() && accelerator_backend_id() == BackendId::Cuda
+                && compat_fast_detail::float_dtype_id(dh->var->dtype()) >= 0
+                && compat_fast_detail::var_holder_is_detached_or_no_grad(dh)) {
+            dh->sync(false, false);
+        }
+    }
+    compat_fast_detail::MutableCudaDst dst;
+    if (!compat_fast_detail::resolve_cuda_mutable_dst(dst_obj, dst)) return false;
+    const int dt_id = compat_fast_detail::float_dtype_id(dst.var->dtype());
+    if (dt_id < 0) return false;
+    compat_fast_detail::note_cuda_mutable_dst_written(dst);
+    FastEagerCudaScope scope(dst.dev_id);
+    StepTraceDirectOpScope trace("cuda_fast_inplace_div_scalar", dst.dev_id, dst.var->size);
+    cuda_fast_inplace_div_scalar(dst.ptr, dt_id, static_cast<float>(divisor), dst.var->num);
+    return true;
+#else
+    (void)dst_obj; (void)divisor_obj;
+    return false;
+#endif
+}
+
+PyObject* cuda_fast_narrow(PyObject* self_obj, int64 dim, int64 start, int64 length) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (keep_graph || graph_capture_active() || state_capture_active()
+            || async_exec_inflight.load(std::memory_order_acquire) != 0
+            || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
+            || !is_plain_frontend_var(self_obj)
+            || has_blocking_torch_wrapper_state(self_obj))
+        return none();
+    auto* self_holder = GET_RAW_PTR(VarHolder, self_obj);
+    if (!compat_fast_detail::var_holder_is_detached_or_no_grad(self_holder, false))
+        return none();
+    Var* src = self_holder->var;
+    const int nd = src->shape.size();
+    if (nd <= 0 || nd > 10 || !src->mem_ptr || !src->is_finished() || !src->allocator
+            || !src->allocator->is_cuda() || !src->is_contiguous())
+        return none();
+    if (src->flag(VarFlags::_kept) || src->flag(VarFlags::_execution_failed)) return none();
+    if (src->placement.explicit_backend && src->placement.device.backend != BackendId::Cuda)
+        return none();
+    if (dim < 0) dim += nd;
+    if (dim != 0) return none();
+    const int64 axis_len = src->shape[0];
+    if (start < 0) start += axis_len;
+    if (start < 0 || length <= 0 || start > axis_len || length > axis_len - start) return none();
+
+    int64 row_elems = 1;
+    for (int i = 1; i < nd; ++i) row_elems *= src->shape[i];
+    if (row_elems <= 0) return none();
+    const size_t elem_bytes = src->dsize();
+    const size_t rel_bytes = static_cast<size_t>(start) * static_cast<size_t>(row_elems) * elem_bytes;
+    const size_t abs_offset = src->storage_offset_bytes + rel_bytes;
+    const size_t slice_bytes = static_cast<size_t>(length) * static_cast<size_t>(row_elems) * elem_bytes;
+    if (!src->allocator->share_with(slice_bytes, src->allocation, abs_offset))
+        return none();
+
+    NanoVector out_shape;
+    out_shape.push_back(length);
+    for (int i = 1; i < nd; ++i) out_shape.push_back(src->shape[i]);
+    int64 stride_buf[10];
+    int64 st = 1;
+    for (int i = nd - 1; i >= 0; --i) {
+        stride_buf[i] = st;
+        st *= out_shape[i];
+    }
+    NanoVector out_strides;
+    for (int i = 0; i < nd; ++i) out_strides.push_back(stride_buf[i]);
+
+    VarPtr vp(out_shape, src->dtype());
+    vp->storage_strides = out_strides;
+    vp->storage_offset_bytes = abs_offset;
+    int64 src_cap = src->storage_capacity_bytes;
+    if (src_cap < 0) {
+        int64 span = src->storage_span_bytes();
+        int64 off = static_cast<int64>(src->storage_offset_bytes);
+        if (span > 0 && off <= std::numeric_limits<int64>::max() - span)
+            src_cap = off + span;
+    }
+    vp->storage_capacity_bytes = src_cap;
+    vp->mem_ptr = static_cast<char*>(src->mem_ptr) + rel_bytes;
+    vp->allocation = src->allocation;
+    vp->allocator = src->allocator;
+    vp->placement = src->placement;
+    vp->device_id = src->device_id;
+    vp->set_storage_version(src->storage_version_token());
+    share_group_link(src, vp.ptr);
+    vp->set_flag(VarFlags::_stop_fuse, 1);
+    vp->set_stop_grad();
+    vp->finish_pending_liveness();
+
+    PyObjHolder result(make_py_var_typed(Py_TYPE(self_obj), std::move(vp), false));
+    if (!result.obj) return nullptr;
+    auto* out_holder = GET_RAW_PTR(VarHolder, result.obj);
+    out_holder->attach_view(
+        self_holder,
+        VarViewStep(NanoVector(out_shape), NanoVector(out_strides),
+                    start * row_elems, src->dtype()));
+    return result.release();
+#else
+    (void)self_obj; (void)dim; (void)start; (void)length;
+    return none();
+#endif
+}
+
+namespace {
+thread_local int64_t tl_nvtx_depth = 0;
+#ifndef _WIN32
+using NvtxPushFn = int (*)(const char*);
+using NvtxPopFn = int (*)();
+struct NvtxBindings {
+    NvtxPushFn push = nullptr;
+    NvtxPopFn pop = nullptr;
+    NvtxBindings() {
+        push = reinterpret_cast<NvtxPushFn>(dlsym(RTLD_DEFAULT, "nvtxRangePushA"));
+        pop = reinterpret_cast<NvtxPopFn>(dlsym(RTLD_DEFAULT, "nvtxRangePop"));
+    }
+};
+inline const NvtxBindings& get_nvtx_bindings() {
+    static NvtxBindings bindings;
+    return bindings;
+}
+#endif
+} // namespace
+
+int64 nvtx_range_push_fast(PyObject* msg_obj) {
+    const char* msg = nullptr;
+    PyObjHolder str_owned;
+    if (PyUnicode_CheckExact(msg_obj)) {
+        msg = PyUnicode_AsUTF8(msg_obj);
+        if (!msg) return -1;
+    } else {
+        str_owned.assign(PyObject_Str(msg_obj));
+        if (!str_owned.obj) return -1;
+        msg = PyUnicode_AsUTF8(str_owned.obj);
+        if (!msg) return -1;
+    }
+#ifndef _WIN32
+    const auto& b = get_nvtx_bindings();
+    if (b.push) b.push(msg);
+#else
+    (void)msg;
+#endif
+    return tl_nvtx_depth++;
+}
+
+int64 nvtx_range_pop_fast() {
+    int64 depth = tl_nvtx_depth - 1;
+    if (tl_nvtx_depth > 0) --tl_nvtx_depth;
+#ifndef _WIN32
+    const auto& b = get_nvtx_bindings();
+    if (b.pop) b.pop();
+#endif
+    return depth;
+}
 
 #if defined(IS_CUDA) && !defined(IS_COREX)
 namespace {

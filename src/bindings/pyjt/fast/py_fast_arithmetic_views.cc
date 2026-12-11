@@ -804,7 +804,13 @@ bool graph_replay_stack_active() {
 
 PyObject* eager_copy_call(PyObject* self, PyObject* const* args, Py_ssize_t n, PyObject* keywords) {
     if (PREDICT_BRANCH_NOT_TAKEN(!eager_mean_checked)) install_eager_mean_if_ready();
-    if (n == 1 && !keywords && runtime_flag_no_grad()
+    bool copy_args_ok = (n == 1 && !keywords) || (n == 2 && !keywords);
+    if (!copy_args_ok && n == 1 && keywords && PyTuple_GET_SIZE(keywords) == 1) {
+        PyObject* kw = PyTuple_GET_ITEM(keywords, 0);
+        if (PyUnicode_CheckExact(kw) && PyUnicode_CompareWithASCIIString(kw, "non_blocking") == 0)
+            copy_args_ok = true;
+    }
+    if (copy_args_ok
             && Py_TYPE(self) == reinterpret_cast<PyTypeObject*>(eager_tensor_type)
             && !graph_replay_stack_active()) {
         try {
@@ -1419,6 +1425,90 @@ namespace {
 
 PyObject* storage_view(PyObject* self, const NanoVector& shape) {
     auto* holder = GET_RAW_PTR(VarHolder, self);
+    Var* src = holder->var;
+    const bool detached_or_ng = runtime_flag_no_grad()
+        || (src->is_stop_grad()
+            && (!holder->view || !holder->view->base || !holder->view->base->var
+                || holder->view->base->var->is_stop_grad()));
+    if (detached_or_ng && !keep_graph && !graph_capture_active() && !state_capture_active()
+            && async_exec_inflight.load(std::memory_order_acquire) == 0
+            && is_plain_frontend_var(self)
+            && !has_blocking_torch_wrapper_state(self)
+            && src->mem_ptr && src->is_finished() && src->allocator
+            && src->is_contiguous() && src->num > 0
+            && !src->flag(VarFlags::_kept) && !src->flag(VarFlags::_execution_failed)) {
+        const int nd = shape.size();
+        if (nd > 0 && nd <= 10) {
+            int neg_idx = -1;
+            int64 known = 1;
+            bool ok = true;
+            for (int i = 0; i < nd; ++i) {
+                int64 d = shape[i];
+                if (d == -1) {
+                    if (neg_idx >= 0) { ok = false; break; }
+                    neg_idx = i;
+                } else if (d <= 0) {
+                    ok = false; break;
+                } else {
+                    if (known > std::numeric_limits<int64>::max() / d) { ok = false; break; }
+                    known *= d;
+                }
+            }
+            if (ok) {
+                int64 inferred = 0;
+                if (neg_idx >= 0) {
+                    if (known <= 0 || src->num % known != 0) ok = false;
+                    else inferred = src->num / known;
+                } else if (known != src->num) {
+                    ok = false;
+                }
+                if (ok && src->allocator->share_with(
+                        static_cast<size_t>(src->size), src->allocation, src->storage_offset_bytes)) {
+                    NanoVector resolved;
+                    for (int i = 0; i < nd; ++i)
+                        resolved.push_back(i == neg_idx ? inferred : shape[i]);
+                    int64 stride_buf[10];
+                    int64 st = 1;
+                    for (int i = nd - 1; i >= 0; --i) {
+                        stride_buf[i] = st;
+                        st *= resolved[i];
+                    }
+                    NanoVector out_strides;
+                    for (int i = 0; i < nd; ++i) out_strides.push_back(stride_buf[i]);
+
+                    VarPtr vp(resolved, src->dtype());
+                    vp->storage_strides = out_strides;
+                    vp->storage_offset_bytes = src->storage_offset_bytes;
+                    int64 src_cap = src->storage_capacity_bytes;
+                    if (src_cap < 0) {
+                        int64 span = src->storage_span_bytes();
+                        int64 off = static_cast<int64>(src->storage_offset_bytes);
+                        if (span > 0 && off <= std::numeric_limits<int64>::max() - span)
+                            src_cap = off + span;
+                    }
+                    vp->storage_capacity_bytes = src_cap;
+                    vp->mem_ptr = src->mem_ptr;
+                    vp->allocation = src->allocation;
+                    vp->allocator = src->allocator;
+                    vp->placement = src->placement;
+                    vp->device_id = src->device_id;
+                    vp->set_storage_version(src->storage_version_token());
+                    share_group_link(src, vp.ptr);
+                    vp->set_flag(VarFlags::_stop_fuse, 1);
+                    vp->set_stop_grad();
+                    vp->finish_pending_liveness();
+
+                    PyObjHolder result(make_py_var_typed(Py_TYPE(self), std::move(vp), false));
+                    if (!result.obj) return nullptr;
+                    auto* out_holder = GET_RAW_PTR(VarHolder, result.obj);
+                    out_holder->attach_view(
+                        holder,
+                        VarViewStep(NanoVector(resolved), NanoVector(out_strides), 0, src->dtype()));
+                    return result.release();
+                }
+            }
+        }
+    }
     PyTensorFrontendScope scope(self, nullptr, 0, false);
     unique_ptr<VarHolder> out(new VarHolder(make_reshape(holder->grad_input(), shape)));
     out->set_storage_view_of(holder, false);
@@ -1460,7 +1550,9 @@ PyObject* fast_view(PyObject* self, PyObject* shape) {
 bool try_ordered_unaliased_inplace(PyObject* self, PyObject* value) {
     if (!runtime_flag_no_grad() || graph_capture_active() || !runtime_use_cuda()
             || accelerator_backend_id() != BackendId::Cuda
-            || !is_var(self) || !is_var(value)) return false;
+            || !is_var(self) || !is_var(value)
+            || has_blocking_torch_wrapper_state(self)
+            || has_blocking_torch_wrapper_state(value)) return false;
     PyTensorFrontendScope frontend(self, nullptr, 0, false);
     // Stay under the generated binding's graph lock, as assign does. This
     // builds new dependencies; it neither enters nor drains the executor.
@@ -1476,6 +1568,7 @@ bool try_ordered_unaliased_inplace(PyObject* self, PyObject* value) {
             || !a->allocator->is_cuda() || target->view || target->views
             || a->share_src || a->liveness.forward.count() != 1
             || a->capture_owners || a->flag(VarFlags::_kept) || b->flag(VarFlags::_kept)
+            || a->flag(VarFlags::_execution_failed) || b->flag(VarFlags::_execution_failed)
             || !a->is_stop_grad() || !b->is_stop_grad()
             || !a->is_contiguous() || !b->is_contiguous()
             || a->shape != b->shape || a->dtype() != b->dtype()

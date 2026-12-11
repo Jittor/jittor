@@ -43,6 +43,10 @@ void cuda_user_stream_wait_event(int stream_device, uint64 stream_handle, int ev
 void cuda_user_stream_set_current(int device, uint64 handle);
 // @pyjt(_cuda_user_stream_get_current)
 uint64 cuda_user_stream_get_current(int device);
+// Order this thread's native compute stream after `handle` on the GPU without
+// blocking the host (no-op for default stream 0). Used by Tensor.record_stream.
+// @pyjt(_cuda_compute_stream_wait_user_stream)
+void cuda_compute_stream_wait_user_stream(int device, uint64 handle);
 // @pyjt(_cuda_user_event_create)
 uint64 cuda_user_event_create(int device, bool enable_timing);
 // @pyjt(_cuda_user_event_destroy)

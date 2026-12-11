@@ -28,7 +28,14 @@ from jittor.backends.cuda.kernels.indexing.host_cache import (
 from jittor.backends.cuda.kernels.indexing.index_add_cuda import (
     try_fast_advanced_getitem_cuda as _try_fast_advanced_getitem_cuda,
 )
+from jittor._runtime import step_capture as _step_capture
 _CUDA_FAST_COPY = getattr(_owner.jt.core, "_cuda_fast_copy", None)
+_CUDA_FAST_INPLACE_ADD = getattr(_owner.jt.core, "_cuda_fast_inplace_add", None)
+_CUDA_FAST_INPLACE_MUL_SCALAR = getattr(_owner.jt.core, "_cuda_fast_inplace_mul_scalar", None)
+_CUDA_FAST_INPLACE_DIV_SCALAR = getattr(_owner.jt.core, "_cuda_fast_inplace_div_scalar", None)
+_CUDA_FAST_NARROW = getattr(_owner.jt.core, "_cuda_fast_narrow", None)
+_CUDA_COMPUTE_WAIT_USER_STREAM = getattr(
+    _owner.jt.core, "_cuda_compute_stream_wait_user_stream", None)
 _PLAIN_DATA_METADATA = getattr(_owner.jt.core, "_plain_data_metadata", None)
 
 _DTYPE_BYTES = {
@@ -482,8 +489,7 @@ def _copy_detached_storage(self, value, *, fresh_result=False, fresh_basic_resul
     if (tuple(self.shape) != tuple(value.shape)
             or self.dtype != value.dtype):
         return False
-    from jittor._runtime import step_capture
-    if step_capture.active():
+    if _step_capture.active():
         # The capture logs graph writes and commits them to the original
         # storage at its boundary. Executing a store here would run part of
         # the step before that transaction can accept or refuse the graph.
@@ -499,7 +505,7 @@ def _copy_detached_storage(self, value, *, fresh_result=False, fresh_basic_resul
         # would lose that storage, its overlap guards and its gradient history.
         if not self._mem_ptr_now:
             if (not _OPTIMIZER_WRITES[0]
-                    and (not step_capture.tracing() or fresh_basic_result)
+                    and (not _step_capture.tracing() or fresh_basic_result)
                     and _owner.jt.core._try_defer_unaliased_inplace(
                         self, value, fresh_result, fresh_basic_result)):
                 return True
@@ -508,7 +514,7 @@ def _copy_detached_storage(self, value, *, fresh_result=False, fresh_basic_resul
             # A deferred capture may still have no backing storage. Retain its
             # graph write instead of calling the imperative primitive on null.
             return False
-        if (not _OPTIMIZER_WRITES[0] and not step_capture.tracing()
+        if (not _OPTIMIZER_WRITES[0] and not _step_capture.tracing()
                 and _owner.jt.core._try_ordered_unaliased_inplace(self, value)):
             return True
         # Native storage writes preserve their own pending readers, including
@@ -523,14 +529,25 @@ def _copy_detached_storage(self, value, *, fresh_result=False, fresh_basic_resul
             # tensor`), which is what every `embeddings += ...` of a captured
             # BERT call raised.
             return False
-        with _owner.jt.no_grad():
+        if (_CUDA_FAST_COPY is not None
+                and not getattr(_GRAPH_REPLAY_STATE, "stack", ())
+                and _CUDA_FAST_COPY(self, value)):
+            return True
+        if _owner.jt.flags.no_grad:
             if self._copy_view_into(value):
                 return True
-        self._copy_into(value)
+        else:
+            with _owner.jt.no_grad():
+                if self._copy_view_into(value):
+                    return True
+        self._copy_into(value, False)
     else:
         # A zero-byte store still advances the native shared write version.
-        with _owner.jt.no_grad():
+        if _owner.jt.flags.no_grad:
             self._copy_into(value)
+        else:
+            with _owner.jt.no_grad():
+                self._copy_into(value)
     return True
 
 
@@ -689,7 +706,7 @@ def _copy_(self, other, non_blocking=False):
     if getattr(self, "_torch_wrapper_meta", None) is not None:
         from ...wrapper_subclass import _w_copy_
         return _w_copy_(self, other, non_blocking=non_blocking)
-    if (_CUDA_FAST_COPY is not None and _owner.jt.flags.no_grad
+    if (_CUDA_FAST_COPY is not None
             and isinstance(other, _NativeVar)
             and not getattr(_GRAPH_REPLAY_STATE, "stack", ())
             and _CUDA_FAST_COPY(self, other)):
@@ -760,9 +777,16 @@ def _record_stream(self, stream):
     if self.device.type == "cuda":
         if stream.device.index != self.device.index:
             raise RuntimeError("record_stream stream and tensor devices differ")
-        # Logical streams share one native execution stream. Complete pending
-        # use before ZeRO can release or replace this tensor's storage.
-        _owner.jt.sync_all(True)
+        # All Jittor compute kernels execute FIFO on the native compute stream.
+        # For a non-default user stream, record a GPU-side event dependency so
+        # the compute stream (and any future storage reuse) waits for `stream`
+        # without blocking the host with a full device synchronization.
+        handle = int(getattr(stream, "cuda_stream", 0) or 0)
+        if handle:
+            if _CUDA_COMPUTE_WAIT_USER_STREAM is not None:
+                _CUDA_COMPUTE_WAIT_USER_STREAM(stream._device_index(), handle)
+            else:
+                _owner.jt.sync_all(True)
     return None
 
 
@@ -1398,11 +1422,6 @@ def _torch_getitem(self, slices):
 
 
 def _data_get(self):
-    _context = get_install_context(_owner.jt)
-    Var = _context.state["Var"]
-    _native = _context.state["tensor_native_api"]
-    _native_data_descriptor = _native['_native_data_descriptor']
-    from ...tensor_state import compatibility_owner
     # Only when this interpreter is actually serving the torch
     # namespace. Composition runs either way, and a plain
     # ``import jittor`` must keep Jittor's own contract, where ``.data``
@@ -1410,19 +1429,21 @@ def _data_get(self):
     # depends on it, and 2.0 is meant to leave the native interface
     # as it was.
     preflight = getattr(_owner.jt, "_compat_preflight_result", None)
-    torch_mode = (
-        getattr(preflight, "active", False)
-        or bool(vars(compatibility_owner(_owner.jt)).get(
-            "_torch_compat_install_complete", False))
-        or compatibility_owner(_owner.jt) is not _owner.jt
-    )
-    if (
-        _native_data_descriptor is not None
-        and not torch_mode
-    ):
-        return _native_data_descriptor.__get__(self, Var)
+    if not getattr(preflight, "active", False):
+        _context = get_install_context(_owner.jt)
+        Var = _context.state["Var"]
+        _native = _context.state["tensor_native_api"]
+        _native_data_descriptor = _native['_native_data_descriptor']
+        from ...tensor_state import compatibility_owner
+        torch_mode = (
+            bool(vars(compatibility_owner(_owner.jt)).get(
+                "_torch_compat_install_complete", False))
+            or compatibility_owner(_owner.jt) is not _owner.jt
+        )
+        if _native_data_descriptor is not None and not torch_mode:
+            return _native_data_descriptor.__get__(self, Var)
     view = self._storage_data_alias()
-    if getattr(self, "_torch_0d", False):
+    if self.__dict__ and getattr(self, "_torch_0d", False):
         view._torch_0d = True
     view._torch_data_owner = self
     view._torch_data_path = ()
@@ -1910,10 +1931,17 @@ def _is_cuda(self):
 
 
 def _narrow(self, dim, start, length):
+    if (_CUDA_FAST_NARROW is not None
+            and type(dim) is int and type(start) is int and type(length) is int):
+        out = _CUDA_FAST_NARROW(self, dim, start, length)
+        if out is not None:
+            return out
     nd = self.ndim
     d = dim if dim >= 0 else dim + nd
     if start < 0:
         start += self.shape[d]
+    if nd == 1 and d == 0:
+        return self[slice(start, start + length)]
     sl = [slice(None)] * nd
     sl[d] = slice(start, start + length)
     return self[tuple(sl)]
@@ -3241,9 +3269,11 @@ def _tensor_mul(self, other):
     if type(other) in (int, float) and _preserve_autocast_arithmetic():
         with _owner.jt.flag_scope(amp_reg=0):
             return _promoting_binary(self, other, '__mul__', False)
-    if self.placement_backend == 1 and other_is_var:
-        self = _read_broadcast_add_slice(self, other)
-        other = _read_broadcast_add_slice(other, self)
+    if other_is_var:
+        if self.placement_backend == 1:
+            self = _read_broadcast_add_slice(self, other)
+        if other.placement_backend == 1:
+            other = _read_broadcast_add_slice(other, self)
     fast = _FAST_BINARY
     if fast is not None and not _autocast_state.order:
         out = fast(self, other, 4)
@@ -3276,9 +3306,11 @@ def _tensor_rmul(self, other):
     if type(other) in (int, float) and _preserve_autocast_arithmetic():
         with _owner.jt.flag_scope(amp_reg=0):
             return _promoting_binary(self, other, '__rmul__', True)
-    if self.placement_backend == 1 and other_is_var:
-        self = _read_broadcast_add_slice(self, other)
-        other = _read_broadcast_add_slice(other, self)
+    if other_is_var:
+        if self.placement_backend == 1:
+            self = _read_broadcast_add_slice(self, other)
+        if other.placement_backend == 1:
+            other = _read_broadcast_add_slice(other, self)
     fast = _FAST_BINARY
     if fast is not None and not _autocast_state.order:
         out = fast(self, other, 5)
@@ -3581,6 +3613,12 @@ def _write_inplace_arithmetic_result(self, value, *, fresh_result=False):
 
 
 def _inplace_add_sub(self, other, alpha, subtract=False):
+    if (not subtract and _CUDA_FAST_INPLACE_ADD is not None
+            and isinstance(other, _NativeVar)
+            and isinstance(alpha, (int, float)) and not isinstance(alpha, bool)
+            and not getattr(_GRAPH_REPLAY_STATE, "stack", ())
+            and _CUDA_FAST_INPLACE_ADD(self, other, float(alpha))):
+        return self
     other = _dense_arithmetic_operand(other)
     if subtract and (
             _jittor_dtype_name(self.dtype) == "bool"
@@ -3634,11 +3672,23 @@ def _inplace_saved_input(self, other):
 
 
 def _api_mul(self, o):
+    if (_CUDA_FAST_INPLACE_MUL_SCALAR is not None
+            and not isinstance(o, bool)
+            and (isinstance(o, (int, float))
+                 or (isinstance(o, _NativeVar) and o.numel() == 1))
+            and not getattr(_GRAPH_REPLAY_STATE, "stack", ())
+            and _CUDA_FAST_INPLACE_MUL_SCALAR(self, o)):
+        return self
     value = _inplace_saved_input(self, o) * o
     return _write_inplace_arithmetic_result(self, value, fresh_result=True)
 
 
 def _api_div(self, o):
+    if (_CUDA_FAST_INPLACE_DIV_SCALAR is not None
+            and isinstance(o, (int, float)) and not isinstance(o, bool)
+            and not getattr(_GRAPH_REPLAY_STATE, "stack", ())
+            and _CUDA_FAST_INPLACE_DIV_SCALAR(self, o)):
+        return self
     return _ip(self, _inplace_saved_input(self, o) / o, preserve_storage=True, fresh_result=True)
 
 

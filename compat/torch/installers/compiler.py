@@ -544,11 +544,13 @@ def _api_cid(f=None, *a, **k):
     return f if f is not None and callable(f) else _identity
 
 
+from jittor._runtime.step_capture import tracing as _step_capture_tracing
+
+
 def _api_compiler_is_compiling():
     # True while `torch.compile` -- a graph replay or a step capture -- traces
     # the call, which is what libraries ask this to find out.
-    from jittor._runtime.step_capture import tracing
-    return tracing()
+    return _step_capture_tracing()
 
 
 def _api_compiler_is_dynamo_compiling():

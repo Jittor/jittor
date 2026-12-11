@@ -1,5 +1,6 @@
 """Module-owned Torch neural-network implementations and layer templates."""
 import collections.abc as _collections_abc
+import contextlib as _contextlib
 import math as _math
 from numbers import Real as _Real
 import jittor as jt
@@ -164,8 +165,14 @@ class _DistributedDataParallel(_DataParallel):
             torch = get_install_context(_jt).target_namespace
             device = device_ids[0]
             if isinstance(device, int):
-                parameter = next(iter(module.parameters()), None)
-                device_type = parameter.device.type if parameter is not None else "cuda"
+                exemplar = next(iter(module.parameters()), None)
+                if exemplar is None:
+                    buffers = getattr(module, "buffers", None)
+                    if callable(buffers):
+                        exemplar = next(iter(buffers()), None)
+                        if isinstance(exemplar, tuple):
+                            exemplar = exemplar[1]
+                device_type = exemplar.device.type if exemplar is not None and hasattr(exemplar, "device") else "cuda"
                 device = torch.device(device_type, device)
             self._jittor_ddp_input_device = torch.device(device)
         self.broadcast_buffers = bool(kwargs.get(
@@ -210,18 +217,27 @@ class _DistributedDataParallel(_DataParallel):
             # AttributeError before updating anything.
             has_unsynced_grads=False)
         object.__setattr__(self, "_jittor_ddp_state", state)
-        self._jittor_ddp_broadcast_parameters()
+        with self._jittor_ddp_device_context():
+            self._jittor_ddp_broadcast_parameters()
         self._jittor_ddp_mark_parameters()
 
-    def execute(self, *args, **kwargs):
-        self._jittor_ddp_broadcast_buffers()
+    def _jittor_ddp_device_context(self):
         device = self._jittor_ddp_input_device
-        if device is not None:
-            from torch.utils._pytree import tree_map
+        if device is not None and device.type == "cuda" and device.index is not None:
+            torch = get_install_context(_jt).target_namespace
+            return torch.cuda.device(device)
+        return _contextlib.nullcontext()
 
-            args, kwargs = tree_map(
-                lambda value: _ddp_input_to(value, device, tree_map), (args, kwargs))
-        return self.module(*args, **kwargs)
+    def execute(self, *args, **kwargs):
+        with self._jittor_ddp_device_context():
+            self._jittor_ddp_broadcast_buffers()
+            device = self._jittor_ddp_input_device
+            if device is not None:
+                from torch.utils._pytree import tree_map
+
+                args, kwargs = tree_map(
+                    lambda value: _ddp_input_to(value, device, tree_map), (args, kwargs))
+            return self.module(*args, **kwargs)
 
     forward = execute
 

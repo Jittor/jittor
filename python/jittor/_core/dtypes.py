@@ -40,14 +40,14 @@ _CANONICAL_ALIASES = {
 #: arbitrary object whose text is not a dtype name at all.
 _CANONICAL_NAMES = {}
 _CANONICAL_NAMES_LIMIT = 256
-_SINGLETON_DTYPE_CACHE = {}
-_SINGLETON_DTYPE_CACHE_LIMIT = 128
 
 
 #: `jittor_core.NanoString`, learned from the first one seen here. A native
 #: dtype has neither attribute the general arm probes for, so it paid two
 #: failed lookups before its `str`; indexing asks this of every index Var.
 _NATIVE_DTYPE_TYPE = None
+_SINGLETON_DTYPE_CACHE = {}
+_SINGLETON_DTYPE_CACHE_LIMIT = 128
 
 
 def dtype_name(value):
@@ -55,26 +55,27 @@ def dtype_name(value):
     global _NATIVE_DTYPE_TYPE
     cls = value.__class__
     if cls is str:
+        # The overwhelmingly common non-native spelling, and the one the two
+        # attribute probes below can never answer for.
         canonical = _CANONICAL_NAMES.get(value)
         if canonical is not None:
             return canonical
         name = value
     elif value is None:
         return None
+    elif cls is _NATIVE_DTYPE_TYPE:
+        name = str(value)
     else:
         cached = _SINGLETON_DTYPE_CACHE.get(id(value))
         if cached is not None and cached[0] is value:
             return cached[1]
-        if cls is _NATIVE_DTYPE_TYPE:
-            name = str(value)
-        else:
-            name = getattr(value, "name", None)
+        name = getattr(value, "name", None)
+        if not isinstance(name, str):
+            name = getattr(value, "__name__", None)
             if not isinstance(name, str):
-                name = getattr(value, "__name__", None)
-                if not isinstance(name, str):
-                    name = str(value)
-                    if cls.__name__ == "NanoString" and cls.__module__ == "jittor_core":
-                        _NATIVE_DTYPE_TYPE = cls
+                name = str(value)
+                if cls.__name__ == "NanoString" and cls.__module__ == "jittor_core":
+                    _NATIVE_DTYPE_TYPE = cls
     canonical = _CANONICAL_NAMES.get(name)
     if canonical is None:
         canonical = name[6:] if name.startswith("torch.") else name

@@ -2416,8 +2416,43 @@ Var* VarHolder::grad_input() {
 }
 
 VarHolder* VarHolder::storage_data_alias() {
-    auto* alias = new VarHolder(jittor::detach(var));
-    alias->stop_grad();
+    VarHolder* alias = nullptr;
+    const size_t span = static_cast<size_t>(var->storage_span_bytes());
+    if (var->mem_ptr && var->is_finished() && var->allocator
+            && var->num > 0 && span > 0
+            && !var->flag(VarFlags::_kept)
+            && !var->flag(VarFlags::_execution_failed)
+            && !keep_graph && !graph_capture_active() && !state_capture_active()
+            && async_exec_inflight.load(std::memory_order_acquire) == 0
+            && var->allocator->share_with(span, var->allocation, var->storage_offset_bytes)) {
+        VarPtr vp(var->shape, var->dtype());
+        if (var->flag(VarFlags::_is_scalar)) vp->set_flag(VarFlags::_is_scalar, 1);
+        vp->storage_strides = var->storage_strides;
+        vp->storage_offset_bytes = var->storage_offset_bytes;
+        int64 src_cap = var->storage_capacity_bytes;
+        if (src_cap < 0) {
+            int64 off = static_cast<int64>(var->storage_offset_bytes);
+            if (static_cast<int64>(span) > 0
+                    && off <= std::numeric_limits<int64>::max() - static_cast<int64>(span))
+                src_cap = off + static_cast<int64>(span);
+        }
+        vp->storage_capacity_bytes = src_cap;
+        vp->mem_ptr = var->mem_ptr;
+        vp->allocation = var->allocation;
+        vp->allocator = var->allocator;
+        vp->placement = var->placement;
+        vp->device_id = var->device_id;
+        if (var->name.ptr) vp->name = var->name;
+        share_group_link(var, vp.ptr);
+        vp->set_flag(VarFlags::_stop_fuse, 1);
+        vp->set_stop_grad();
+        vp->finish_pending_liveness();
+        alias = new VarHolder(std::move(vp));
+    }
+    if (!alias) {
+        alias = new VarHolder(jittor::detach(var));
+        alias->stop_grad();
+    }
     // Tensor.data shares bytes but has an independent version counter and
     // trainability. Detach above shares the counter for its distinct contract.
     // Mark the base storage externally visible so scalar read caches do not

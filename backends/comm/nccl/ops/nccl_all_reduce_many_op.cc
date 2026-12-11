@@ -8,7 +8,7 @@
 namespace jittor {
 
 #ifndef JIT
-static auto make_all_reduce = op_constructor<VarPtr, Var*, int>("nccl_all_reduce");
+static auto make_all_reduce = op_constructor<VarPtr, Var*, int, string>("nccl_all_reduce");
 static auto make_many = op_constructor<vector<VarPtr>, vector<Var*>&&, int, bool>("nccl_all_reduce_many");
 
 static bool many_can_share_private(Var* x) {
@@ -82,7 +82,7 @@ VarPtr NcclAllReduceManyOp::grad(Var* out, Var* dout, Var* v, int v_index) {
         auto values = make_many(move(inputs), group_id, true);
         return move(values[0]);
     }
-    return make_all_reduce(dout, group_id);
+    return make_all_reduce(dout, group_id, "sum");
 }
 
 #else

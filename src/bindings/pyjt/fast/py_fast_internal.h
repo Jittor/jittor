@@ -178,6 +178,44 @@ inline bool is_plain_frontend_var(PyObject* obj) {
         || (t->tp_dict && PyDict_GetItem(t->tp_dict, fb_key) != nullptr);
 }
 
+inline bool has_blocking_torch_wrapper_state(PyObject* obj) {
+    PyObject** dict_ptr = _PyObject_GetDictPtr(obj);
+    if (!dict_ptr || !*dict_ptr || PyDict_GET_SIZE(*dict_ptr) == 0)
+        return false;
+    static PyObject* k_ext_mutable = PyUnicode_InternFromString("_jittor_torch_ext_mutable");
+    PyObject* d = *dict_ptr;
+    if (PyDict_GET_SIZE(d) == 1 && PyDict_GetItem(d, k_ext_mutable) != nullptr)
+        return false;
+    static PyObject* k_wrapper_meta = PyUnicode_InternFromString("_torch_wrapper_meta");
+    static PyObject* k_force_cpu = PyUnicode_InternFromString("_jittor_torch_force_cpu");
+    static PyObject* k_data_owner = PyUnicode_InternFromString("_torch_data_owner");
+    static PyObject* k_obj_state = PyUnicode_InternFromString("_torch_object_state");
+    static PyObject* k_attr_data_owner = PyUnicode_InternFromString("data_owner");
+    static PyObject* k_attr_force_cpu = PyUnicode_InternFromString("force_cpu");
+    if (PyObject* meta = PyDict_GetItem(d, k_wrapper_meta)) {
+        if (meta != Py_None) return true;
+    }
+    if (PyObject* force_cpu = PyDict_GetItem(d, k_force_cpu)) {
+        if (force_cpu != Py_False && force_cpu != Py_None) return true;
+    }
+    if (PyObject* data_owner = PyDict_GetItem(d, k_data_owner)) {
+        if (data_owner != Py_None) return true;
+    }
+    if (PyObject* state = PyDict_GetItem(d, k_obj_state)) {
+        PyObject* owner = PyObject_GetAttr(state, k_attr_data_owner);
+        if (!owner) { PyErr_Clear(); return true; }
+        bool has_owner = owner != Py_None;
+        Py_DECREF(owner);
+        if (has_owner) return true;
+        PyObject* s_force_cpu = PyObject_GetAttr(state, k_attr_force_cpu);
+        if (!s_force_cpu) { PyErr_Clear(); return true; }
+        int forced = PyObject_IsTrue(s_force_cpu);
+        Py_DECREF(s_force_cpu);
+        if (forced != 0) { PyErr_Clear(); return true; }
+    }
+    return false;
+}
+
 #if defined(IS_CUDA) && !defined(IS_COREX)
 
 inline VarPtr alloc_cuda_var(const NanoVector& shape, NanoString dtype, int dev_id, bool is_scalar = false) {

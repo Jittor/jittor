@@ -145,7 +145,8 @@ def _clear_stale_rendezvous_atexit(rootinfo):
                       % path, exc)
 
 
-def _bootstrap_native_distributed(rank, world_size, backend=None, store=None):
+def _bootstrap_native_distributed(rank, world_size, backend=None, store=None, *,
+                                  explicit_device_index=None):
     if not _is_truthy(os.environ.get("JITTOR_TORCH_DISTRIBUTED_AUTO_INIT")):
         return False
     backend_name = str(backend or "nccl").lower()
@@ -199,7 +200,15 @@ def _bootstrap_native_distributed(rank, world_size, backend=None, store=None):
     if getattr(getattr(jt, "compiler", None), "has_rocm", False):
         visible_devices = os.environ.get("HIP_VISIBLE_DEVICES", visible_devices)
     visible = [item for item in visible_devices.split(",") if item.strip()]
-    local_rank = 0 if len(visible) == 1 else int(os.environ.get("LOCAL_RANK", rank))
+    visible_count = len(visible) if visible else (
+        int(jt.get_device_count()) if callable(getattr(jt, "get_device_count", None)) else 0
+    )
+    if explicit_device_index is not None:
+        local_rank = int(explicit_device_index)
+    elif visible_count == 1:
+        local_rank = 0
+    else:
+        local_rank = int(os.environ.get("LOCAL_RANK", rank))
     set_env("JT_NCCL_WORLD_SIZE", world_size)
     set_env("JT_NCCL_RANK", rank)
     set_env("JT_NCCL_LOCAL_RANK", local_rank)
@@ -209,9 +218,14 @@ def _bootstrap_native_distributed(rank, world_size, backend=None, store=None):
     set_env("use_mpi", "0")
 
     set_flag(jt.flags, "use_cuda", 1)
+    preselected = bool(get_install_context(jt).state.get("cuda_device_selected"))
+    if (explicit_device_index is None and not preselected
+            and visible_count > 1 and "LOCAL_RANK" in os.environ):
+        jt.set_device(local_rank % visible_count)
     # An external launcher may choose a different GPU before its first
-    # CUDA collective. Keep the eager path for a single visible device.
-    if len(visible) > 1:
+    # CUDA collective. Keep the eager path for a single visible device or
+    # an explicit `device_id`.
+    if visible_count > 1 and explicit_device_index is None:
         jt.compile_extern.setup_nccl(store=store, defer_device=True)
     else:
         jt.compile_extern.setup_nccl(store=store)
@@ -239,6 +253,19 @@ def _distributed_rank():
 
 def _distributed_world_size():
     return _process_group.get_world_size()
+
+
+def _resolve_barrier_device_index(device_ids=None):
+    if device_ids is None:
+        return None
+    dev = (device_ids[0] if device_ids else None) if isinstance(device_ids, (list, tuple)) else device_ids
+    if isinstance(dev, int):
+        return dev
+    if dev is not None:
+        dev_obj = get_install_context(jt).target_namespace.device(dev)
+        if dev_obj.type == "cuda" and dev_obj.index is not None:
+            return int(dev_obj.index)
+    return None
 
 
 def _group_size(group):
@@ -418,29 +445,30 @@ def _native_all_gather_object(object_list, obj, group=None):
     # (the 2.52 GB Swift checkpoint length arrived negative). Transport each
     # uint64 length as two int32 words, whose byte patterns NCCL preserves.
     local_words = _encode_object_length(len(payload))
-    lengths = _decode_object_lengths(
-        _native_all_gather_flat(jt.array(local_words), group=group).numpy(), size
-    )
-    max_length = int(lengths.max()) if lengths.size else 0
-    chunk_bytes = int(_OBJECT_COLLECTIVE_CHUNK_BYTES)
-    if chunk_bytes <= 0:
-        raise ValueError("object collective chunk size must be positive")
-    received = [bytearray(int(length)) for length in lengths]
-    for offset in range(0, max_length, chunk_bytes):
-        width = min(chunk_bytes, max_length - offset)
-        encoded = np.zeros((width,), dtype=np.int32)
-        chunk = payload[offset:offset + width]
-        if chunk:
-            encoded[:len(chunk)] = np.frombuffer(chunk, dtype=np.uint8).astype(np.int32)
-        gathered = np.asarray(
-            _native_all_gather_flat(jt.array(encoded), group=group).numpy(),
-            dtype=np.int32,
-        ).reshape(size, width)
-        for rank, length in enumerate(lengths):
-            count = min(width, max(0, int(length) - offset))
-            if count:
-                received[rank][offset:offset + count] = gathered[
-                    rank, :count].astype(np.uint8).tobytes()
+    with _process_group._nccl_comm_device_scope():
+        lengths = _decode_object_lengths(
+            _native_all_gather_flat(jt.array(local_words), group=group).numpy(), size
+        )
+        max_length = int(lengths.max()) if lengths.size else 0
+        chunk_bytes = int(_OBJECT_COLLECTIVE_CHUNK_BYTES)
+        if chunk_bytes <= 0:
+            raise ValueError("object collective chunk size must be positive")
+        received = [bytearray(int(length)) for length in lengths]
+        for offset in range(0, max_length, chunk_bytes):
+            width = min(chunk_bytes, max_length - offset)
+            encoded = np.zeros((width,), dtype=np.int32)
+            chunk = payload[offset:offset + width]
+            if chunk:
+                encoded[:len(chunk)] = np.frombuffer(chunk, dtype=np.uint8).astype(np.int32)
+            gathered = np.asarray(
+                _native_all_gather_flat(jt.array(encoded), group=group).numpy(),
+                dtype=np.int32,
+            ).reshape(size, width)
+            for rank, length in enumerate(lengths):
+                count = min(width, max(0, int(length) - offset))
+                if count:
+                    received[rank][offset:offset + count] = gathered[
+                        rank, :count].astype(np.uint8).tobytes()
     for rank, length in enumerate(lengths):
         object_list[rank] = pickle.loads(received[rank])
     return None
@@ -518,11 +546,19 @@ def _init_process_group(*args, **kwargs):
         state["store"] = _process_group.get_default_store()
         return None
     timeout = kwargs.get("timeout", args[2] if len(args) > 2 else None)
+    device_id = kwargs.get("device_id", args[8] if len(args) > 8 else None)
+    explicit_device_index = None
+    if device_id is not None:
+        target_ns = get_install_context(jt).target_namespace
+        dev_obj = target_ns.device(device_id)
+        if dev_obj.type == "cuda" and dev_obj.index is not None:
+            target_ns.cuda.set_device(dev_obj)
+            explicit_device_index = int(dev_obj.index)
     bootstrapped = False
     if requested_world_size > 1 and not _native_distributed_active():
         bootstrapped = _bootstrap_native_distributed(
             requested_rank, requested_world_size, backend=backend,
-            store=store,
+            store=store, explicit_device_index=explicit_device_index,
         )
     if requested_world_size > 1 and not _native_distributed_active():
         raise RuntimeError(
@@ -546,7 +582,7 @@ def _init_process_group(*args, **kwargs):
     state["store"] = store
     state.pop("nccl_barrier", None)
     state.pop("nccl_barrier_sequence", None)
-    if bootstrapped and store is not None and timeout is not None and _api_dist_get_backend() == "nccl":
+    if bootstrapped and store is not None and _api_dist_get_backend() == "nccl":
         uid = store.get(jt.compile_extern.NCCL_WORLD_UNIQUE_ID_KEY)
         barrier_store = PrefixStore("jittor/torch/nccl/barrier/" + bytes(uid).hex(), store)
         state["nccl_barrier"] = (barrier_store, timeout)
@@ -630,6 +666,27 @@ class _ReduceOp:
 _ReduceOp.RedOpType = _ReduceOp
 
 
+def _nccl_direct_target(group):
+    if (_step_capture.active() or _step_capture.tracing()
+            or getattr(_graph_replay._capture_state, "stack", ())):
+        return None, 0
+    nccl = getattr(jt.compile_extern, "nccl", None)
+    if nccl is None:
+        return None, 0
+    if group is None:
+        if not (_process_group.is_initialized() and _process_group.get_backend() == "nccl"):
+            return None, 0
+        return nccl, 0
+    backend_fn = getattr(group, "_collective_backend", None)
+    handle_fn = getattr(group, "_collective_handle", None)
+    if not callable(backend_fn) or not callable(handle_fn):
+        return None, 0
+    if backend_fn() != "nccl":
+        return None, 0
+    handle = handle_fn()
+    return (nccl, int(handle or 0)) if handle is not None else (None, 0)
+
+
 def _all_reduce(tensor, op=None, group=None, async_op=False):
 
     _opaque_for_graph_replay("torch.distributed.all_reduce")
@@ -640,6 +697,13 @@ def _all_reduce(tensor, op=None, group=None, async_op=False):
         # on -- work it is not part of.
         return _collective_result(tensor, async_op, issued=False)
     reduce_name = _reduce_name(op, _ReduceOp)
+    if (size > 1 and isinstance(tensor, jt.Var)
+            and getattr(tensor, "_torch_wrapper_meta", None) is None
+            and reduce_name in ("sum", "max", "min", "product")):
+        nccl, handle = _nccl_direct_target(group)
+        direct = getattr(nccl, "nccl_direct_all_reduce", None) if nccl is not None else None
+        if callable(direct) and direct(tensor, handle, reduce_name, True):
+            return _JittorWork(tensor) if async_op else None
     if group is not None and hasattr(group, "_all_reduce"):
         result = group._all_reduce(tensor, reduce_name)
         _copy_tensor(tensor, result)
@@ -651,6 +715,8 @@ def _all_reduce(tensor, op=None, group=None, async_op=False):
     if size > 1:
         if reduce_name in ("sum", "mean"):
             result = tensor.mpi_all_reduce(reduce_name)
+        elif reduce_name in ("max", "min", "product") and _process_group.is_initialized():
+            result = _process_group.all_reduce(tensor, op=reduce_name)
         else:
             gathered = _native_all_gather_flat(tensor).reshape(
                 (size,) + tuple(tensor.shape))
@@ -697,6 +763,13 @@ def _all_gather_into_tensor(output_tensor, input_tensor, group=None,
     size = _require_supported_group(group, allow_subgroup=True)
     if group is not None and _get_rank(group) < 0:
         return _collective_result(output_tensor, async_op, issued=False)
+    if (size > 1 and isinstance(output_tensor, jt.Var) and isinstance(input_tensor, jt.Var)
+            and getattr(output_tensor, "_torch_wrapper_meta", None) is None
+            and getattr(input_tensor, "_torch_wrapper_meta", None) is None):
+        nccl, handle = _nccl_direct_target(group)
+        direct = getattr(nccl, "nccl_direct_all_gather", None) if nccl is not None else None
+        if callable(direct) and direct(output_tensor, input_tensor, handle, True):
+            return _JittorWork(output_tensor) if async_op else None
     gathered = (
         input_tensor.reshape((-1,)) if size == 1
         else _native_all_gather_flat(input_tensor, group=group)
@@ -713,6 +786,13 @@ def _reduce_scatter_tensor(output, input, op=None, group=None, async_op=False):
         raise NotImplementedError("reduce_scatter supports SUM only")
     if int(input.numel()) != int(output.numel()) * size:
         raise ValueError("reduce_scatter input size must match the output and group")
+    if (size > 1 and isinstance(output, jt.Var) and isinstance(input, jt.Var)
+            and getattr(output, "_torch_wrapper_meta", None) is None
+            and getattr(input, "_torch_wrapper_meta", None) is None):
+        nccl, handle = _nccl_direct_target(group)
+        direct = getattr(nccl, "nccl_direct_reduce_scatter", None) if nccl is not None else None
+        if callable(direct) and direct(output, input, handle, "sum", True):
+            return _JittorWork(output) if async_op else None
     world = get_install_context(jt).state["distributed_api"]["world_group"]
     active_group = world if group is None else group
     flat = input.reshape((-1,))
@@ -784,9 +864,10 @@ def _barrier(group=None, async_op=False, device_ids=None):
             return _collective_result(None, async_op, issued=False)
         if group is None and not async_op and _api_dist_get_backend() == "nccl":
             _wait_for_nccl_barrier_members(size)
-        marker = jt.array(np.asarray([_distributed_rank()], dtype=np.int32))
-        marker = marker.mpi_all_reduce("sum")
-        marker.sync(device_sync=not async_op)
+        with _process_group._nccl_comm_device_scope(_resolve_barrier_device_index(device_ids)):
+            marker = jt.array(np.asarray([_distributed_rank()], dtype=np.int32))
+            marker = marker.mpi_all_reduce("sum")
+            marker.sync(device_sync=not async_op)
     return _collective_result(marker, async_op, issued=False)
 
 

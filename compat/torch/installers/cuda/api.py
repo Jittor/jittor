@@ -519,6 +519,7 @@ def set_device(device=None, *a, **k):
     except (AttributeError, RuntimeError, TypeError, ValueError) as error:
         raise RuntimeError(
             "torch.cuda.set_device(%r): %s" % (device, error))
+    get_install_context(jt).state["cuda_device_selected"] = True
     return None
 
 
@@ -703,10 +704,14 @@ class _Stream:
             return None
         if not isinstance(stream, _Stream):
             raise TypeError("wait_stream expects a torch.cuda.Stream")
-        self.wait_event(stream.record_event())
+        if stream is self or (
+                stream._device_index() == self._device_index()
+                and int(stream.cuda_stream) == int(self.cuda_stream)):
+            return None
+        self.wait_event(stream.record_event(), _flush=False)
         return None
 
-    def wait_event(self, event):
+    def wait_event(self, event, _flush=True):
         if event is None:
             return None
         if not isinstance(event, _Event):
@@ -717,7 +722,8 @@ class _Stream:
         if handle and ev_dev is not None and _has_native_cuda_device(dev_idx):
             wait_fn = getattr(jt.core, "_cuda_user_stream_wait_event", None)
             if callable(wait_fn):
-                _flush_lazy_ops_async()
+                if _flush:
+                    _flush_lazy_ops_async()
                 wait_fn(dev_idx, int(self.cuda_stream), int(ev_dev), handle)
         return None
 
@@ -884,11 +890,19 @@ def _set_stream(stream):
     if not isinstance(stream, _Stream):
         raise TypeError("set_stream expects a torch.cuda.Stream or None")
     index = stream._device_index()
+    cur_dev = current_device()
+    by_dev = _thread_stream_map()
+    prev = by_dev.get(index)
+    if prev is None:
+        prev = _device_stream(index, "device_default_streams")
+    if index == cur_dev and (prev is stream or int(prev.cuda_stream) == int(stream.cuda_stream)):
+        by_dev[index] = stream
+        return None
     if _has_native_cuda_device(index):
         _flush_lazy_ops_async()
-    if index != current_device():
+    if index != cur_dev:
         set_device(index)
-    _thread_stream_map()[index] = stream
+    by_dev[index] = stream
     _sync_native_active_stream(index, stream)
     return None
 
@@ -903,11 +917,21 @@ class _StreamContext:
         self.dst_prev_stream = None
         self.previous_index = -1
         self.target_index = -1
+        self._noop = False
     def __enter__(self):
         if self.stream is not None:
             self.previous_index = current_device()
             self.src_prev_stream = _current_stream(self.previous_index)
             self.target_index = self.stream._device_index()
+            if self.target_index == self.previous_index and self.stream is self.src_prev_stream:
+                self._noop = True
+                return self
+            self._noop = False
+            if (self.target_index == self.previous_index
+                    and int(self.stream.cuda_stream) == int(self.src_prev_stream.cuda_stream)):
+                self.dst_prev_stream = None
+                _thread_stream_map()[self.target_index] = self.stream
+                return self
             if self.target_index != self.previous_index:
                 if _has_native_cuda_device(self.previous_index):
                     _flush_lazy_ops_async()
@@ -919,11 +943,32 @@ class _StreamContext:
         return self
     def __exit__(self, *exc):
         if self.stream is not None:
-            if _has_native_cuda_device(self.target_index):
+            if self._noop:
+                self._noop = False
+                if (self.previous_index >= 0
+                        and current_device() == self.previous_index
+                        and _current_stream(self.previous_index) is self.src_prev_stream):
+                    self.src_prev_stream = None
+                    self.previous_index = -1
+                    self.target_index = -1
+                    return False
+            cur_on_prev = (
+                _current_stream(self.previous_index)
+                if self.previous_index >= 0 else None
+            )
+            same_native = (
+                self.target_index == self.previous_index
+                and self.src_prev_stream is not None
+                and cur_on_prev is not None
+                and current_device() == self.previous_index
+                and int(cur_on_prev.cuda_stream) == int(self.src_prev_stream.cuda_stream)
+            )
+            if not same_native and _has_native_cuda_device(self.target_index):
                 _flush_lazy_ops_async()
             if self.src_prev_stream is not None and self.previous_index >= 0:
                 _thread_stream_map()[self.previous_index] = self.src_prev_stream
-                _sync_native_active_stream(self.previous_index, self.src_prev_stream)
+                if not same_native:
+                    _sync_native_active_stream(self.previous_index, self.src_prev_stream)
             if self.dst_prev_stream is not None and self.target_index >= 0:
                 _thread_stream_map()[self.target_index] = self.dst_prev_stream
                 _sync_native_active_stream(self.target_index, self.dst_prev_stream)
@@ -936,41 +981,60 @@ class _StreamContext:
         return False
 
 
-def _load_native_nvtx():
-    if _cuda_runtime().native_nvtx[0] is False:
+def _load_native_nvtx(rt=None):
+    if rt is None:
+        rt = _cuda_runtime()
+    nv = rt.native_nvtx[0]
+    if nv is False:
         return None
-    if _cuda_runtime().native_nvtx[0] is None:
+    if nv is None:
         try:
             from jittor.tools import nvtx as native_nvtx
-            _cuda_runtime().native_nvtx[0] = native_nvtx
+            rt.native_nvtx[0] = native_nvtx
+            nv = native_nvtx
         except (ImportError, OSError, RuntimeError):
-            _cuda_runtime().native_nvtx[0] = False
-    return _cuda_runtime().native_nvtx[0] or None
+            rt.native_nvtx[0] = False
+            return None
+    return nv or None
 
 
-def _nvtx_stack():
-    stack = getattr(_cuda_runtime().nvtx_state, "stack", None)
+def _nvtx_stack(rt=None):
+    if rt is None:
+        rt = _cuda_runtime()
+    state = rt.nvtx_state
+    stack = getattr(state, "stack", None)
     if stack is None:
         stack = []
-        _cuda_runtime().nvtx_state.stack = stack
+        state.stack = stack
     return stack
 
 
+_NVTX_RANGE_PUSH_FAST = getattr(jt.core, "_nvtx_range_push_fast", None)
+_NVTX_RANGE_POP_FAST = getattr(jt.core, "_nvtx_range_pop_fast", None)
+
+
 def _nvtx_range_push(message):
-    stack = _nvtx_stack()
-    stack.append(str(message))
-    native_nvtx = _load_native_nvtx()
+    if _NVTX_RANGE_PUSH_FAST is not None:
+        return int(_NVTX_RANGE_PUSH_FAST(message))
+    rt = _cuda_runtime()
+    stack = _nvtx_stack(rt)
+    msg = str(message)
+    stack.append(msg)
+    native_nvtx = _load_native_nvtx(rt)
     if native_nvtx is not None:
-        native_nvtx.nvtxRangePushA(str(message).encode("utf-8"))
+        native_nvtx.nvtxRangePushA(msg.encode("utf-8"))
     return len(stack) - 1
 
 
 def _nvtx_range_pop():
-    stack = _nvtx_stack()
+    if _NVTX_RANGE_POP_FAST is not None:
+        return int(_NVTX_RANGE_POP_FAST())
+    rt = _cuda_runtime()
+    stack = _nvtx_stack(rt)
     depth = len(stack) - 1
     if stack:
         stack.pop()
-    native_nvtx = _load_native_nvtx()
+    native_nvtx = _load_native_nvtx(rt)
     if native_nvtx is not None:
         native_nvtx.nvtxRangePop()
     return depth

@@ -1,9 +1,31 @@
 """Native process-group state and collective backend ownership."""
 
+import contextlib
 import os
 import re
 
 import jittor as jt
+
+
+@contextlib.contextmanager
+def _nccl_comm_device_scope(device_index=None):
+    target_dev = device_index
+    if target_dev is None:
+        nccl = getattr(getattr(jt, "compile_extern", None), "nccl", None)
+        comm_dev_fn = getattr(nccl, "nccl_comm_device", None)
+        if callable(comm_dev_fn):
+            dev = int(comm_dev_fn())
+            if dev >= 0:
+                target_dev = dev
+    prev_dev = int(jt.current_device()) if callable(getattr(jt, "current_device", None)) else -1
+    if target_dev is not None and target_dev >= 0 and prev_dev >= 0 and target_dev != prev_dev:
+        jt.set_device(target_dev)
+        try:
+            yield
+        finally:
+            jt.set_device(prev_dev)
+    else:
+        yield
 
 
 def _jittor_error():
@@ -401,8 +423,20 @@ class ProcessGroup:
             if ops is None:
                 raise _jittor_error()("NCCL process-group backend is unavailable")
             if operation in ("sum", "mean"):
-                result = ops.nccl_all_reduce(tensor, handle or 0)
+                result = ops.nccl_all_reduce(tensor, handle or 0, "sum")
                 return result / self.size() if operation == "mean" else result
+            if tensor.requires_grad:
+                raise NotImplementedError(
+                    "NCCL non-sum process-group reductions do not support autograd")
+            reduce_op = "prod" if operation == "product" else operation
+            from jittor._core.dtypes import dtype_name as _dtype_name
+            dtype_str = _dtype_name(tensor.dtype)
+            if dtype_str == "bool":
+                return ops.nccl_all_reduce(
+                    tensor.cast("uint8"), handle or 0, reduce_op).cast("bool")
+            if dtype_str in ("float16", "bfloat16", "float32", "float64",
+                             "int32", "int64", "uint8"):
+                return ops.nccl_all_reduce(tensor, handle or 0, reduce_op)
             return self._all_reduce_from_gather(tensor, operation)
         if backend == "hccl":
             ops = getattr(jt.compile_extern, "hccl_ops", None)
@@ -807,6 +841,11 @@ class ProcessGroup:
             return None
         if self._collective_backend() == "gloo" and self._gloo_comm is not None:
             self._gloo_comm.barrier()
+            return None
+        if self._collective_backend() == "nccl":
+            with _nccl_comm_device_scope():
+                marker = jt.array([self.rank()], dtype="int32")
+                self.all_reduce(marker, "sum").sync(device_sync=True)
             return None
         marker = jt.array([self.rank()], dtype="int32")
         self.all_reduce(marker, "sum").sync(device_sync=True)
