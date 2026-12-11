@@ -9,11 +9,13 @@ import collections as _collections_data
 import concurrent.futures as _futures_data
 import copy as _copy_data
 import itertools as _itertools_data
+import math as _math_data
 import numbers as _numbers_data
 import random as _random_data
 import re as _re_data
 import threading as _threading_data
 import typing as _typing_data
+import warnings as _warnings_data
 
 _NP_STR_OBJ_ARRAY_PATTERN = _re_data.compile(r"[SaUO]")
 _COLLATE_FN_T = _typing_data.Callable[[_typing_data.List[_typing_data.Any]], _typing_data.Any]
@@ -216,6 +218,52 @@ class _Subset(_TorchDataset):
         if callable(getattr(self.dataset, "__getitems__", None)):
             return self.dataset.__getitems__([self.indices[idx] for idx in indices])
         return [self.dataset[self.indices[idx]] for idx in indices]
+
+
+def _random_split(dataset, lengths, generator, randperm):
+    """Return disjoint Subset views using one draw from the supplied stream."""
+    if _math_data.isclose(sum(lengths), 1) and sum(lengths) <= 1:
+        subset_lengths = []
+        for i, fraction in enumerate(lengths):
+            if fraction < 0 or fraction > 1:
+                raise ValueError(f"Fraction at index {i} is not between 0 and 1")
+            subset_lengths.append(_math_data.floor(len(dataset) * fraction))
+        remainder = len(dataset) - sum(subset_lengths)
+        for i in range(remainder):
+            subset_lengths[i % len(subset_lengths)] += 1
+        lengths = subset_lengths
+        for i, length in enumerate(lengths):
+            if length == 0:
+                _warnings_data.warn(
+                    f"Length of split at index {i} is 0. "
+                    "This might result in an empty dataset.",
+                    stacklevel=3,
+                )
+    if sum(lengths) != len(dataset):
+        raise ValueError(
+            "Sum of input lengths does not equal the length of the input dataset!"
+        )
+    indices = randperm(sum(lengths), generator=generator).tolist()
+    return [
+        _Subset(dataset, indices[offset - length:offset])
+        for offset, length in zip(_itertools_data.accumulate(lengths), lengths)
+    ]
+
+
+def _bind_random_split(namespace):
+    """Create one public binding with this frontend's actual default object."""
+    def random_split(dataset, lengths, generator=namespace.default_generator):
+        return _random_split(dataset, lengths, generator, namespace.randperm)
+
+    random_split.__module__ = "torch.utils.data.dataset"
+    random_split.__qualname__ = "random_split"
+    for name in ("torch.utils.data.random_split", "torch.utils.data.dataset.random_split"):
+        register_fidelity(
+            name, random_split, Fidelity.APPROXIMATE,
+            "Disjoint Subset views using one public randperm draw and the native generator stream; "
+            "native RNG state and permutation sequences are not PyTorch RNG state bytes",
+        )
+    return random_split
 
 
 class _StackDataset(_TorchDataset):
@@ -1798,6 +1846,7 @@ def install(ctx):
 
         for _name, _value in _DATA_APIS.items():
             setattr(_data, _name, _value)
+        _data.random_split = _bind_random_split(ctx.target_namespace)
         _data.IterDataPipe = IterDataPipe
         _data.MapDataPipe = MapDataPipe
         _modules["torch.utils.data"] = _data
@@ -1845,7 +1894,7 @@ def install(ctx):
         _modules["torch.utils.data.distributed"] = _dist_data
         _data.distributed = _dist_data
         _dataset_mod = _types2.ModuleType("torch.utils.data.dataset")
-        for _name in ("Dataset", "IterableDataset", "TensorDataset", "ConcatDataset", "Subset", "StackDataset"):
+        for _name in ("Dataset", "IterableDataset", "TensorDataset", "ConcatDataset", "Subset", "StackDataset", "random_split"):
             setattr(_dataset_mod, _name, getattr(_data, _name))
         _modules["torch.utils.data.dataset"] = _dataset_mod
         _data.dataset = _dataset_mod

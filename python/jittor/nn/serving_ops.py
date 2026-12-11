@@ -113,7 +113,12 @@ def rms_norm(x, weight, eps=1e-6, *, round_before_weight=True):
     # numerical Jacobian disagreed with the analytical one by 1.8x on an op
     # whose backward is correct.
     value = x if _jittor_dtype_name(dtype) in ("float32", "float64") else x.float32()
-    scale = jt.rsqrt((value * value).mean(-1, keepdims=True) + eps)
+    square = value * value
+    if _query_backend(dispatch_context, x, weight) == "cpu":
+        # Keep product rounding independent of whether the input layout lets
+        # the compiler contract the square into the reduction's additions.
+        square.stop_fuse()
+    scale = jt.rsqrt(square.mean(-1, keepdims=True) + eps)
     normalized = value * scale
     if round_before_weight:
         return normalized.cast(dtype) * weight

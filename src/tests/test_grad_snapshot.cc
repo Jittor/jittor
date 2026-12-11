@@ -6,6 +6,7 @@
 #include "core/grad.h"
 #include "core/op.h"
 #include "core/var.h"
+#include "ops/op_register.h"
 
 namespace jittor {
 
@@ -46,16 +47,27 @@ static VarPtr make_snapshot_grad_op(Var* input, SnapshotGradOp* mutate=nullptr) 
 }
 
 JIT_TEST(grad_snapshots_outputs_added_during_backward) {
-    VarPtr input({4}, ns_float32);
-    auto upstream = make_snapshot_grad_op(input);
-    auto* upstream_op = (SnapshotGradOp*)upstream->input();
-    auto loss = make_snapshot_grad_op(upstream, upstream_op);
+    // The fixture uses the same required op-definition lookup as real ops.
+    // Own its registration only for the lifetime of the test graph.
+    struct Registration {
+        Registration() { op_registe({"snapshot_grad_test", "test", ""}); }
+        ~Registration() { unregister_op("snapshot_grad_test"); }
+    };
+    CHECK(!has_op("snapshot_grad_test"));
+    {
+        Registration registration;
+        VarPtr input({4}, ns_float32);
+        auto upstream = make_snapshot_grad_op(input);
+        auto* upstream_op = (SnapshotGradOp*)upstream->input();
+        auto loss = make_snapshot_grad_op(upstream, upstream_op);
 
-    auto result = grad(loss, {input.ptr}, true);
-    CHECKop(result.size(),==,1);
-    CHECK(result[0]);
-    CHECKop(result[0]->shape,==,input->shape);
-    CHECKop(upstream_op->outputs().size(),==,2);
+        auto result = grad(loss, {input.ptr}, true);
+        CHECKop(result.size(),==,1);
+        CHECK(result[0]);
+        CHECKop(result[0]->shape,==,input->shape);
+        CHECKop(upstream_op->outputs().size(),==,2);
+    }
+    CHECK(!has_op("snapshot_grad_test"));
 }
 
 } // jittor

@@ -68,6 +68,15 @@ def fuse_conv_bn_eval(conv, bn, transpose=False):
     return fused
 
 
+def _bind_upsample(namespace, registry):
+    # The adapted type belongs to this installation, as does its live F module.
+    upsample = _adapt_extra(Upsample, registry)
+    # This frontend layer has no native constructor options to normalize.
+    upsample.__init__ = Upsample.__init__
+    upsample._torch_upsample_functional = namespace.functional
+    namespace.Upsample = upsample
+
+
 def fuse_linear_bn_weights(linear_w, linear_b, bn_rm, bn_rv, bn_eps, bn_w, bn_b):
     """Fuse inference BatchNorm statistics into Linear layer parameters."""
     w_dtype = linear_w.dtype
@@ -2564,7 +2573,7 @@ class Upsample(nn.Module):
         self.recompute_scale_factor = recompute_scale_factor
 
     def execute(self, input):
-        F = get_install_context(jt).target_namespace.nn.functional
+        F = type(self)._torch_upsample_functional
         return F.interpolate(
             input,
             size=self.size,
@@ -2573,3 +2582,5 @@ class Upsample(nn.Module):
             align_corners=self.align_corners,
             recompute_scale_factor=self.recompute_scale_factor,
         )
+
+    forward = execute

@@ -70,6 +70,145 @@ JIT_TEST(sfrl_holds_more_than_two_million_live_allocations) {
     ASSERTop(underlying.live,==,0);
 }
 
+// The unregistered pool lets telemetry reads observe fast-bin state without
+// flushing this pool as a side effect. It still updates ordinary host stats.
+static void check_coalesced_run_stats(bool switch_retain) {
+    AddressOnlyAllocator underlying;
+    SFRLAllocator pool;
+    pool.setup_unregistered(&underlying);
+    const auto initial = sfrl_device_memory_stats(-1);
+    const int n = switch_retain ? 3 : 6;
+    size_t ids[6];
+    for (int i=0; i<n; ++i) pool.alloc(512, ids[i]);
+    const int64 segment = pool.used_memory + pool.unused_memory;
+    const auto before_free = sfrl_device_memory_stats(-1);
+    for (int i=0; i<n; ++i) {
+        pool.retain_free_segments = switch_retain && i != 1;
+        pool.free(nullptr, 512, ids[i]);
+    }
+    pool.retain_free_segments = false;
+    pool.gc();
+    ASSERTop(underlying.live, ==, 0);
+    ASSERTop(pool.used_memory, ==, 0);
+    ASSERTop(pool.unused_memory, ==, 0);
+    ASSERTop(pool.fast_bin_n, ==, 0);
+    const auto after = sfrl_device_memory_stats(-1);
+    for (int sub : {sfrl_pool_all, sfrl_pool_small}) {
+        auto index = [sub](int stat) { return (stat * 3 + sub) * 4; };
+        for (int stat=0; stat<sfrl_stat_count; ++stat)
+            ASSERTop(after[index(stat)], ==, initial[index(stat)]);
+        const int split = index(sfrl_stat_inactive_split);
+        const int bytes = index(sfrl_stat_inactive_split_bytes);
+        // Account only real cached fragments, never intermediate merge states.
+        ASSERTop(after[split+2]-before_free[split+2], ==, switch_retain ? 2 : 7);
+        ASSERTop(after[split+3]-before_free[split+3], ==, switch_retain ? 3 : 8);
+        ASSERTop(after[bytes+2]-before_free[bytes+2], ==, switch_retain ? 1024 : 5120);
+        ASSERTop(after[bytes+3]-before_free[bytes+3], ==,
+                 switch_retain ? segment-512 : segment+2048);
+        ASSERTop(after[split+1], ==,
+                 std::max(before_free[split+1], initial[split] + (switch_retain ? 3 : 5)));
+        ASSERTop(after[bytes+1], ==,
+                 std::max(before_free[bytes+1], initial[bytes] + segment - (switch_retain ? 512 : 0)));
+        for (int stat : {sfrl_stat_allocation, sfrl_stat_active})
+            ASSERTop(after[index(stat)+3]-before_free[index(stat)+3], ==, n);
+        for (int stat : {sfrl_stat_allocated_bytes, sfrl_stat_active_bytes, sfrl_stat_requested_bytes})
+            ASSERTop(after[index(stat)+3]-before_free[index(stat)+3], ==, n*512);
+    }
+    for (int stat=0; stat<sfrl_stat_count; ++stat)
+        for (int part=0; part<4; ++part) {
+            const int i = (stat*3+sfrl_pool_large)*4+part;
+            ASSERTop(after[i], ==, initial[i]);
+        }
+}
+
+JIT_TEST(sfrl_coalesces_fast_free_run_with_exact_stats) {
+    check_coalesced_run_stats(false);
+}
+
+JIT_TEST(sfrl_coalesces_retain_switch_with_exact_stats) {
+    check_coalesced_run_stats(true);
+}
+
+JIT_TEST(sfrl_coalesced_run_preserves_live_neighbor_and_share) {
+    TailTestAllocator underlying;
+    SFRLAllocator pool(&underlying);
+    size_t ids[7];
+    void* pointers[7];
+    for (int i=0; i<7; ++i) pointers[i] = pool.alloc(512, ids[i]);
+    for (int i=0; i<6; ++i) pool.free(pointers[i], 512, ids[i]);
+    pool.flush_fast_bin();
+    ASSERTop(pool.used_memory, ==, 512);
+    size_t merged_id;
+    void* merged = pool.alloc(6*512, merged_id);
+    ASSERT(merged == pointers[0]);
+    ASSERT(pool.id_space.get_occupied(ids[6])->memory_ptr == pointers[6]);
+    ASSERTop(underlying.allocations, ==, 1);
+    ASSERT(pool.share_with(6*512, merged_id, 0));
+    pool.free(merged, 6*512, merged_id);
+    ASSERTop(pool.used_memory, ==, 7*512);
+    pool.free(merged, 6*512, merged_id);
+    pool.gc();
+    ASSERTop(underlying.releases, ==, 0);
+    pool.free(pointers[6], 512, ids[6]);
+    pool.gc();
+    ASSERTop(underlying.releases, ==, 1);
+    ASSERTop(pool.unused_memory, ==, 0);
+}
+
+JIT_TEST(sfrl_coalesced_run_keeps_capture_addresses) {
+    AddressOnlyAllocator underlying;
+    SFRLAllocator pool(&underlying);
+    size_t ids[6];
+    begin_capture_hold();
+    for (int i=0; i<6; ++i) pool.alloc(512, ids[i]);
+    for (int i=0; i<6; ++i) pool.free(nullptr, 512, ids[i]);
+    pool.gc();
+    const size_t live_during_capture = underlying.live;
+    auto held = end_capture_hold();
+    ASSERTop(live_during_capture, ==, 1);
+    ASSERT(!held.empty());
+    pool.gc();
+    ASSERTop(underlying.live, ==, 1);
+    held.clear();
+    pool.gc();
+    ASSERTop(underlying.live, ==, 0);
+    ASSERTop(pool.used_memory, ==, 0);
+    ASSERTop(pool.unused_memory, ==, 0);
+}
+
+JIT_TEST(sfrl_capture_fences_only_touched_part_of_coalesced_run) {
+    TailTestAllocator underlying;
+    SFRLAllocator pool(&underlying);
+    size_t ids[6];
+    void* pointers[6];
+    for (int i=0; i<6; ++i) pointers[i] = pool.alloc(512, ids[i]);
+    for (int i=0; i<3; ++i) pool.free(pointers[i], 512, ids[i]);
+    ASSERTop(pool.fast_bin_n, ==, 3);
+    begin_capture_hold();
+    // Slow free absorbs three pre-recording fast-bin neighbors. Only this
+    // fourth block's address belongs to the recording's touched span.
+    pool.free(pointers[3], 512, ids[3]);
+    auto held = end_capture_hold();
+    ASSERTop(held.size(), ==, 1);
+    ASSERT(held[0].allocator == &pool);
+    ASSERT(held[0].ptr == pointers[3]);
+    ASSERTop(held[0].size, ==, 512);
+    size_t reused_id;
+    void* reused = pool.alloc(3*512, reused_id);
+    ASSERT(reused == pointers[0]);
+    pool.free(reused, 3*512, reused_id);
+    for (int i=4; i<6; ++i) pool.free(pointers[i], 512, ids[i]);
+    pool.gc();
+    ASSERTop(underlying.releases, ==, 0);
+    ASSERTop(pool.used_memory, ==, 512);
+    ASSERT(pool.id_space.get_occupied(held[0].allocation)->memory_ptr == pointers[3]);
+    held.clear();
+    pool.gc();
+    ASSERTop(underlying.releases, ==, 1);
+    ASSERTop(pool.used_memory, ==, 0);
+    ASSERTop(pool.unused_memory, ==, 0);
+}
+
 JIT_TEST(sfrl_reuses_small_tail_of_large_segment) {
     TailTestAllocator underlying;
     SFRLAllocator pool(&underlying);

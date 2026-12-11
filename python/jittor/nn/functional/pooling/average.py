@@ -14,6 +14,7 @@ import operator
 
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._core.var import device_scope_like
 from jittor.misc import _pair, _triple
 from jittor._runtime.dispatch import try_dispatch
 
@@ -145,7 +146,8 @@ def _avg_pool_nd(x, rank, kernel_size, stride, padding, ceil_mode,
                                 pads[axis], out_sizes[axis], count_include_pad)
         view = [1, 1] + [1] * rank
         view[2 + axis] = out_sizes[axis]
-        part = jt.array(counts).reshape(view)
+        with device_scope_like(x, prefer_reference=True):
+            part = jt.array(counts).reshape(view)
         divisor = part if divisor is None else divisor * part
     # The counts are integers; casting them to the input dtype (rather than
     # letting an int32/float16 division promote) keeps float16 in, float16 out.
@@ -218,7 +220,8 @@ def adaptive_avg_pool2d(input, output_size):
     if out_height == 1 and out_width == 1:
         return jt.mean(input, [2, 3], keepdims=True)
 
-    yy, xx = jt.meshgrid(jt.arange(0, out_height, 1), jt.arange(0, out_width, 1))
+    with device_scope_like(input, prefer_reference=True):
+        yy, xx = jt.meshgrid(jt.arange(0, out_height, 1), jt.arange(0, out_width, 1))
     start_height = jt.floor(yy * height / out_height).int32()
     end_height = jt.ceil((yy + 1) * height / out_height).int32()
     start_width = jt.floor(xx * width / out_width).int32()

@@ -44,6 +44,7 @@
 #include "runtime/device.h"
 #include "runtime/graph_capture.h"
 #include "runtime/jit_policy.h"
+#include "runtime/launch_diagnostics.h"
 #include "runtime/profiler/profiler.h"
 #include "runtime/profiler/step_trace.h"
 #include "utils/cache_compile.h"
@@ -1525,12 +1526,12 @@ struct NvrtcFusedKernel {
         if (rc != CUDA_SUCCESS || !mod) {
             const char* err = "unknown";
             if (api.cuGetErrorString) api.cuGetErrorString(rc, &err);
-            LOGf << "cuModuleLoadDataEx failed for NVRTC kernel (code=" >> rc << "):" << err;
+            LOGf << "cuModuleLoadDataEx failed for NVRTC kernel (code=" >> rc << "):" << err >> take_device_index_fault();
         }
         if (rc_fn != CUDA_SUCCESS || !fn) {
             const char* err = "unknown";
             if (api.cuGetErrorString) api.cuGetErrorString(rc_fn, &err);
-            LOGf << "cuModuleGetFunction failed for NVRTC kernel (code=" >> rc_fn << "):" << err;
+            LOGf << "cuModuleGetFunction failed for NVRTC kernel (code=" >> rc_fn << "):" << err >> take_device_index_fault();
         }
         CUfunction out_fn = nullptr;
         bool unload_dup = false;
@@ -1816,7 +1817,7 @@ void nvrtc_fused_entry(Op* op) {
     if (rc != CUDA_SUCCESS) {
         const char* err = "unknown";
         if (api.cuGetErrorString) api.cuGetErrorString(rc, &err);
-        LOGf << "cuLaunchKernel failed for NVRTC fused kernel (code=" >> rc << "):" << err;
+        LOGf << "cuLaunchKernel failed for NVRTC fused kernel (code=" >> rc << "):" << err >> take_device_index_fault();
     }
     g_nvrtc_launch_count.fetch_add(1, std::memory_order_relaxed);
 #else
@@ -1953,13 +1954,13 @@ struct NvrtcRawKernel {
             const char* err = "unknown";
             if (api.cuGetErrorString) api.cuGetErrorString(rc, &err);
             LOGf << "cuModuleLoadDataEx failed for NVRTC kernel" << kernel_name
-                 << "(code=" >> rc << "):" << err;
+                 << "(code=" >> rc << "):" << err >> take_device_index_fault();
         }
         if (rc_fn != CUDA_SUCCESS || !fn) {
             const char* err = "unknown";
             if (api.cuGetErrorString) api.cuGetErrorString(rc_fn, &err);
             LOGf << "cuModuleGetFunction failed for NVRTC kernel" << kernel_name
-                 << "(code=" >> rc_fn << "):" << err;
+                 << "(code=" >> rc_fn << "):" << err >> take_device_index_fault();
         }
         CUfunction out_fn = nullptr;
         bool unload_dup = false;
@@ -3033,7 +3034,7 @@ void nvrtc_code_op_entry(Op* op) {
     if (rc != CUDA_SUCCESS) {
         const char* err = "unknown";
         if (api.cuGetErrorString) api.cuGetErrorString(rc, &err);
-        LOGf << "cuLaunchKernel failed for NVRTC CodeOp (code=" >> rc << "):" << err;
+        LOGf << "cuLaunchKernel failed for NVRTC CodeOp (code=" >> rc << "):" << err >> take_device_index_fault();
     }
     g_nvrtc_code_launch_count.fetch_add(1, std::memory_order_relaxed);
 #else

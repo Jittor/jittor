@@ -45,11 +45,17 @@ def embedding(
         pad_i = int(padding_idx)
         if pad_i < 0:
             pad_i += int(weight.shape[0])
-    if (not scale_grad_by_freq and not sparse
-            and max_norm is None
-            and isinstance(input, jt.Var) and isinstance(weight, jt.Var)
-            and weight.ndim == 2):
-        res = _BACKEND_EMBEDDING(weight, input, -1 if pad_i is None else pad_i, False, 0.0, float(norm_type))
+    if (
+        not scale_grad_by_freq
+        and not sparse
+        and max_norm is None
+        and isinstance(input, jt.Var)
+        and isinstance(weight, jt.Var)
+        and weight.ndim == 2
+    ):
+        res = _BACKEND_EMBEDDING(
+            weight, input, -1 if pad_i is None else pad_i, False, 0.0, float(norm_type)
+        )
         if res is not None:
             return res
     if max_norm is not None:
@@ -87,9 +93,12 @@ def embedding(
             num_emb = int(weight.shape[0])
             ones = jt.ones((int(flat_idx.shape[0]),), dtype="float32").stop_grad()
             freq = ones.reindex_reduce("add", [num_emb], ["@e0(i0)"], extras=[flat_idx])
-            inv_freq = (1.0 / jt.maximum(freq[flat_idx], 1.0)).reshape(
-                tuple(input.shape) + (1,)
-            ).cast(result.dtype).stop_grad()
+            inv_freq = (
+                (1.0 / jt.maximum(freq[flat_idx], 1.0))
+                .reshape(tuple(input.shape) + (1,))
+                .cast(result.dtype)
+                .stop_grad()
+            )
             # Keep exact forward values while scaling each occurrence's backward gradient by 1/freq.
             result_det = result.detach()
             result = result_det + (result - result_det) * inv_freq
@@ -104,7 +113,9 @@ def embedding_bag(
     per_sample_weights=None,
 ):
     if mode not in ("sum", "mean", "max"):
-        raise jt.JittorValueError(f"embedding_bag: unsupported mode {mode!r}; expected one of 'sum', 'mean', 'max'")
+        raise jt.JittorValueError(
+            f"embedding_bag: unsupported mode {mode!r}; expected one of 'sum', 'mean', 'max'"
+        )
     input = input if isinstance(input, jt.Var) else jt.array(input)
     if input.ndim == 1:
         if offsets is None:

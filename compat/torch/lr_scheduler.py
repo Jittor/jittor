@@ -8,7 +8,7 @@ from ..diagnostics import EXPECTED, swallowed
 
 
 import math as _math
-from typing import Any, cast
+from typing import Any, Tuple, cast
 
 def _base_lrs(opt):
     out = []
@@ -360,7 +360,7 @@ class OneCycleLR(LRScheduler):
                     pg["base_momentum"] = base_m
                     pg["max_momentum"] = max_m
         else:
-            required = ("initial_lr", "max_lr", "min_lr")
+            required: Tuple[str, ...] = ("initial_lr", "max_lr", "min_lr")
             if self.cycle_momentum:
                 required = required + ("base_momentum", "max_momentum")
             for idx, pg in enumerate(pgs):
@@ -757,7 +757,7 @@ def _install_lr_scheduler(g, registry=None):
         return
 
     ns = _types.ModuleType("torch.optim.lr_scheduler")
-    ns._enable_get_lr_call = _enable_get_lr_call
+    setattr(ns, "_enable_get_lr_call", _enable_get_lr_call)
     for _name, _cls in [("LRScheduler", LRScheduler), ("_LRScheduler", LRScheduler),
                         ("LambdaLR", LambdaLR), ("MultiplicativeLR", MultiplicativeLR),
                         ("ConstantLR", ConstantLR), ("LinearLR", LinearLR),

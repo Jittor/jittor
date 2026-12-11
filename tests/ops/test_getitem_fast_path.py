@@ -1,3 +1,4 @@
+import pytest
 from _helpers import capability as _test_capability
 import unittest
 from unittest import mock
@@ -109,3 +110,48 @@ class TestGetitemFastPath(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize("dtype", ["int32", "int64"])
+@pytest.mark.parametrize("index", [-4, 3, 99])
+@pytest.mark.parametrize("consumer", ["element", "reshape", "clone"])
+def test_consumed_dim0_gather_preserves_invalid_index_error(dtype, index, consumer):
+    # No Python holder retains the gather; graph rewriting must retain its check.
+    def gather():
+        return jt.arange(3, dtype=dtype)[jt.array([0, index], dtype=dtype)]
+
+    with jt.flag_scope(use_cuda=0), pytest.raises(IndexError):
+        if consumer == "element":
+            (gather() * 2).numpy()
+        elif consumer == "reshape":
+            (gather().reshape((1, 2)) * 2).numpy()
+        else:
+            (gather().clone() * 2).numpy()
+
+
+@pytest.mark.parametrize("dtype", ["int32", "int64"])
+def test_consumed_dim0_gather_keeps_valid_negative_and_generator_indices(dtype):
+    with jt.flag_scope(use_cuda=0):
+        source = jt.array([[1., 2.], [3., 4.], [5., 6.]])
+        result = (source[jt.array([-1, -3, 1], dtype=dtype)] * 2).numpy()
+        np.testing.assert_array_equal(result, [[10., 12.], [2., 4.], [6., 8.]])
+        # This pure bounded generator may still use the proven-safe rewrite.
+        result = (source[jt.index((3,), 0, dtype=dtype)] * 2).numpy()
+        np.testing.assert_array_equal(result, [[2., 4.], [6., 8.], [10., 12.]])
+
+
+@pytest.mark.parametrize("dtype", ["int32", "int64"])
+def test_consumed_gather_rejects_long_and_mutated_generator_indices(dtype):
+    with jt.flag_scope(use_cuda=0):
+        with pytest.raises(IndexError):
+            (jt.arange(3)[jt.index((4,), 0, dtype=dtype)] * 2).numpy()
+
+        def mutated_indices():
+            indices = jt.index((2,), 0, dtype=dtype)
+            indices.sync()
+            indices[1] = 99
+            indices.sync()
+            return indices
+
+        with pytest.raises(IndexError):
+            (jt.arange(3)[mutated_indices()] * 2).numpy()

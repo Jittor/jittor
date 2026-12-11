@@ -54,13 +54,13 @@ def test_lt_linear_wave49_plan_search_contracts():
                                      capture_tuning=True, bf16_inference=True, act="")
     assert "CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;" in src_gemm_small
     assert "CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES" not in src_gemm_small
-    assert "jt_lt_check_algo_plans(lt, op, CUDA_R_16BF, la, lb, lc, candidates, wsize, 0, 0);" in src_gemm_small
+    assert "jt_lt_check_algo_plans(lt, op, CUDA_R_16BF, la, lb, lc, candidates, wsize, 0, 0, 0);" in src_gemm_small
 
     src_gemm_large = lt._gemm_source("fwd", 2048, 2048, 2048, "bfloat16",
                                      capture_tuning=False, bf16_inference=True, act="")
     assert "CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES" in src_gemm_large
     assert "if (8)" in src_gemm_large
-    assert "jt_lt_check_algo_plans(lt, op, CUDA_R_16BF, la, lb, lc, candidates, wsize, 2, 1);" in src_gemm_large
+    assert "jt_lt_check_algo_plans(lt, op, CUDA_R_16BF, la, lb, lc, candidates, wsize, 2, 1, 0);" in src_gemm_large
 
 
 @pytest.mark.cuda

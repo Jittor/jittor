@@ -296,7 +296,9 @@ def test_bf16_mma_fa2_d64_accuracy_and_dispatch(shape_cfg):
         jt.sync_all(True)
 
         chosen = select_kernel("nn.fused_attention", q, k, v, is_causal=is_causal)
-        assert chosen is not None and chosen.__name__ == "_bf16_mma_fa2_d64_cuda"
+        from jittor.backends.cuda.kernels.nn import flash_attention_cuda as fa2
+        assert fa2._bf16_mma_fa2_d64_cuda is fa2._bf16_mma_fa2_cuda
+        assert chosen is fa2._bf16_mma_fa2_cuda
 
         out = F.scaled_dot_product_attention(q, k, v, is_causal=is_causal)
         # Downstream transpose(1, 2).reshape(B, Lq, H * D) must be zero-copy!

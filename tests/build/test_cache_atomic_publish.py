@@ -220,3 +220,97 @@ extern "C" int kernel() { return 1; }
     rebuilt = subprocess.run(arguments, text=True, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT)
     assert rebuilt.returncode == 0, rebuilt.stdout
+
+
+@pytest.fixture
+def argv_recording_fake_compiler():
+    """Record both actual compiler invocations without changing the old fixture."""
+    def create(directory):
+        compiler = directory / "fake-compiler"
+        compiler.write_text(
+            """#!/usr/bin/env python3
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+with open(os.environ["DLINK_ARGV_RECORD"], "a") as handle:
+    handle.write(json.dumps({"executable": sys.argv[0], "args": args}) + "\\n")
+output_index = args.index("-o")
+output = args[output_index + 1]
+inputs = [arg for index, arg in enumerate(args)
+          if index != output_index + 1 and arg.endswith((".cu", ".o"))]
+if not inputs or not all(os.path.isfile(path) for path in inputs):
+    raise SystemExit("missing input: " + repr(inputs))
+if "-MF" in args:
+    dependency = args[args.index("-MF") + 1]
+    with open(dependency, "w") as handle:
+        handle.write(output + ": " + " ".join(inputs) + "\\n")
+with open(output, "wb") as handle:
+    handle.write(b"complete recorded product")
+""",
+            encoding="utf-8",
+        )
+        compiler.chmod(0o755)
+        return compiler
+
+    return create
+
+
+@pytest.mark.parametrize("directory_name", [
+    "ordinary-path",
+    "legitimate-dc-path",
+    "spaces ' $ORIGIN ; & -dc-path",
+])
+@pytest.mark.parametrize("dependency_flag", ["-MD", "-MMD"])
+def test_dlink_removes_only_the_exact_dc_argument(
+        tmp_path, argv_recording_fake_compiler, directory_name,
+        dependency_flag):
+    import json
+
+    directory = tmp_path / directory_name
+    directory.mkdir()
+    compiler = argv_recording_fake_compiler(directory)
+    source = directory / "kernel.cu"
+    source.write_text("int kernel = 1;\n", encoding="utf-8")
+    object_path = directory / "kernel.o"
+    linked_object = directory / "existing.o"
+    linked_object.write_bytes(b"existing object")
+    private_output = directory / "kernel.so.tmp.123"
+    dependency = directory / "kernel.d.tmp.123"
+    include = directory / "include-dc"
+    include.mkdir()
+    record = tmp_path / "compiler-argv.jsonl"
+    options = [
+        "-O2", "-std=c++14", "-DKEEP_DC=prefix-dc-suffix",
+        "-I" + str(include), "-Wl,-rpath,$ORIGIN/lib-dc",
+    ]
+    result = run_python_child(
+        [
+            JITTOR / "build" / "dlink_compiler.py",
+            compiler, source, linked_object, "-dc", "-x", "cu",
+            dependency_flag, "-MF", dependency, *options,
+            "-o", private_output,
+        ],
+        env={"DLINK_ARGV_RECORD": str(record)},
+        merge_stderr=True,
+    )
+    assert result.returncode == 0, result.stdout
+    invocations = [json.loads(line) for line in
+                   record.read_text(encoding="utf-8").splitlines()]
+    assert len(invocations) == 2, (invocations, result.stdout)
+    assert invocations[0] == {
+        "executable": str(compiler),
+        "args": [str(source), "-dc", dependency_flag, "-MF",
+                 str(dependency), *options, "-o", str(object_path)],
+    }
+    assert invocations[1] == {
+        "executable": str(compiler),
+        "args": [str(object_path), str(linked_object), *options,
+                 "-o", str(private_output)],
+    }
+    assert object_path.read_bytes() == b"complete recorded product"
+    assert private_output.read_bytes() == b"complete recorded product"
+    assert not (directory / "kernel.so").exists()
+    assert dependency.read_text(encoding="utf-8") == (
+        str(object_path) + ": " + str(source) + "\n")

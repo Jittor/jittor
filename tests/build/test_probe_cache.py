@@ -12,6 +12,7 @@ import os
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 import jittor_utils as jit_utils
 from jittor_utils import probe
@@ -19,9 +20,25 @@ from jittor_utils import probe
 from _helpers.child_process import run_python_child
 
 
-class TestProbeCache(unittest.TestCase):
+class _IsolatedProbeCache:
+    def setUp(self):
+        super().setUp()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self._probe_cache_file = os.path.join(directory.name, "probe.json")
+        saved_entries = probe._entries
+        self.addCleanup(setattr, probe, "_entries", saved_entries)
+        locator = mock.patch.object(
+            probe, "cache_file", return_value=self._probe_cache_file)
+        locator.start()
+        self.addCleanup(locator.stop)
+        probe._entries = None
+
+
+class TestProbeCache(_IsolatedProbeCache, unittest.TestCase):
 
     def setUp(self):
+        super().setUp()
         self.calls = []
 
     def _compute(self, value):
@@ -90,13 +107,24 @@ class TestProbeCache(unittest.TestCase):
         self.assertEqual(probe.cached("test-damaged", [], self._compute("ok")), "ok")
 
 
-class TestWarmImportRunsNoProbes(unittest.TestCase):
+class TestWarmImportRunsNoProbes(_IsolatedProbeCache, unittest.TestCase):
     """The acceptance criterion: a warm import spawns no probe subprocess."""
 
     def _import_and_report(self):
-        script = ("import jittor;"
-                  "from jittor_utils import probe;"
-                  "print('MISSES', probe.MISSES)")
+        # jittor_utils itself runs compiler/architecture probes. Configure
+        # its real leaf module before that bootstrap; loading the parent first
+        # would still read the shared cache before the private locator is set.
+        script = ("import importlib.util, sys\n"
+                  "from unittest.mock import patch\n"
+                  "spec = importlib.util.spec_from_file_location(\n"
+                  "    'jittor_utils.probe', %r)\n"
+                  "probe = importlib.util.module_from_spec(spec)\n"
+                  "sys.modules[spec.name] = probe\n"
+                  "spec.loader.exec_module(probe)\n"
+                  "with patch.object(probe, 'cache_file', return_value=%r):\n"
+                  "    import jittor\n"
+                  "    print('MISSES', probe.MISSES)\n") % (
+                      os.path.abspath(probe.__file__), self._probe_cache_file)
         out = run_python_child(["-c", script], text=False)
         assert out.returncode == 0, out.stderr.decode()[-4000:]
         for line in out.stdout.decode().splitlines():

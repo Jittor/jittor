@@ -40,10 +40,14 @@ class TestBroadcastTuner(unittest.TestCase):
             norm_aa.data
         logs = find_log_with_re(logs, 
             "Run tuner broadcast: confidence\\((20)\\) candidates\\((.*)\\)$")
-        assert len(logs) == 1, logs
-        assert logs[0][0] == "20", "confidence of reorder should be 20"
-        candidates = simple_parser(logs[0][1])
-        assert candidates == {"order0": [0,], "order1": [1,], "order2": [0,], "split1": [2048,],}, candidates
+        # The sum/divide mean decomposition adds a broadcast of its own.
+        assert len(logs) == 2, logs
+        assert [entry[0] for entry in logs] == ["20", "20"], logs
+        candidates = [simple_parser(entry[1]) for entry in logs]
+        assert candidates == [
+            {"order0": [0], "order1": [1], "order2": [0], "split1": [4096]},
+            {"order0": [0], "order1": [1], "order2": [0], "split1": [2048]},
+        ], candidates
         
     @jt.flag_scope(use_cuda=0)
     def test_broadcast_tuner(self):
