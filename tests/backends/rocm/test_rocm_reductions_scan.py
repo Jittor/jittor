@@ -880,3 +880,136 @@ def test_direct_store_middle_axis(width):
         out = (a * b).sum(1).sync()
         assert out.location() == 'device'
         np.testing.assert_array_equal(out.numpy(), (raw * weight).sum(1))
+
+
+def test_rocm_fp16_atomics_nan_propagation_and_shared_reduce():
+    rng = np.random.default_rng(2026)
+    vals = rng.integers(1, 3, size=(4096,)).astype(np.float16)
+    with jt.no_grad(), jt.flag_scope(amp_reg=jt.amp_flags.keep_reduce | 32,
+                                     compile_options={'use_shared_reduce': 0}):
+        # Multi-block generated FP16 max/min/mul atomics + NaN propagation (both +nan and -nan).
+        for nan_bits in (np.uint16(0x7e00), np.uint16(0xfe00)):
+            arr = vals.copy()
+            arr[2345] = nan_bits.view(np.float16)
+            x = jt.array(arr).sync()
+            # Fuse with +0 to force generated JIT atomic kernel rather than standalone provider.
+            rmax = jt.ops.reduce(x + jt.float16(0), 'maximum', [0], False).sync()
+            rmin = jt.ops.reduce(x + jt.float16(0), 'minimum', [0], False).sync()
+            assert rmax.location() == rmin.location() == 'device'
+            assert np.isnan(rmax.float32().numpy()) and np.isnan(rmin.float32().numpy())
+
+        small = jt.array(np.array([1.5, 2.0, 0.5, 2.0] * 256, dtype=np.float16)).reshape(256, 4).sync()
+        rmul = jt.ops.reduce(small + jt.float16(0), 'multiply', [1], False).sync()
+        np.testing.assert_allclose(rmul.float32().numpy(), np.full(256, 3.0, dtype=np.float32))
+
+        # Scatter setitem _rmw max/min/mul with colliding indices and NaN on adjacent halfwords.
+        dst = jt.array(np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float16)).sync()
+        idx = jt.array(np.zeros(512, dtype=np.int32) + np.arange(512, dtype=np.int32) % 2).sync()
+        upd_vals = np.ones(512, dtype=np.float16) * np.float16(5.0)
+        upd_vals[333] = np.uint16(0xfe00).view(np.float16)  # odd index -> slot 1
+        upd = jt.array(upd_vals).sync()
+        smax = jt.ops.setitem(dst, (idx,), upd, 'maximum').sync().float32().numpy()
+        assert smax[0] == 5.0 and np.isnan(smax[1]) and smax[2] == 3.0 and smax[3] == 4.0
+        smin = jt.ops.setitem(dst, (idx,), upd, 'minimum').sync().float32().numpy()
+        assert smin[0] == 1.0 and np.isnan(smin[1]) and smin[2] == 3.0 and smin[3] == 4.0
+
+        dst_mul = jt.ones((3,), dtype='float16').sync()
+        idx_mul = jt.array(np.array([0, 1, 0, 1, 0, 1], dtype=np.int32)).sync()
+        rhs_mul = jt.array(np.array([2.0, 1.5, 2.0, 2.0, 0.5, 1.0], dtype=np.float16)).sync()
+        smul = jt.ops.setitem(dst_mul, (idx_mul,), rhs_mul, 'multiply').sync().float32().numpy()
+        np.testing.assert_allclose(smul, [2.0, 3.0, 1.0])
+
+    # Exercise jittor::shared_reduce<__half / bfloat16> across multiple waves and loop re-entries.
+    for dtype in ('float16', 'bfloat16'):
+        inp = jt.ones((256,), dtype=dtype).sync()
+        out = jt.code(
+            (2,), dtype, [inp],
+            cuda_header='#include "kernels/core/cuda_atomic.h"',
+            cuda_src='''
+                __global__ static void sr_test_kernel(const in0_type* x, out0_type* y) {
+                    out0_type acc = out0_type(0.0f);
+                    for (int k = 0; k < 3; ++k) {
+                        out0_type s = jittor::shared_reduce<out0_type, jittor::shared_reduce_add>(x[threadIdx.x]);
+                        acc = acc + s;
+                    }
+                    if (threadIdx.x == 0) y[0] = acc;
+                    if (threadIdx.x == 199) y[1] = acc;
+                }
+                sr_test_kernel<<<1, 256>>>(in0_p, out0_p);
+                CHECK(hipGetLastError() == hipSuccess);
+            ''',
+        ).sync()
+        np.testing.assert_allclose(out.float32().numpy(), [768.0, 768.0])
+
+
+def test_rocm_narrow_bool_and_64bit_integer_atomics():
+    with jt.no_grad(), jt.flag_scope(compile_options={'use_shared_reduce': 0}):
+        for dtype, np_dt in [('uint8', np.uint8), ('int8', np.int8),
+                             ('int16', np.int16), ('uint16', np.uint16),
+                             ('int64', np.int64), ('uint64', np.uint64)]:
+            arr = (np.arange(4096) % 3 + 1).astype(np_dt).reshape(16, 256)
+            x = jt.array(arr).sync()
+            # Fuse with bitwise_xor 0 so generated JIT atomic paths run.
+            fx = jt.ops.binary(x, jt.array(np_dt(0)), 'bitwise_xor')
+            np.testing.assert_array_equal(
+                jt.ops.reduce(fx, 'bitwise_or', [1], False).sync().numpy(), np.bitwise_or.reduce(arr, axis=1))
+            np.testing.assert_array_equal(
+                jt.ops.reduce(fx, 'bitwise_and', [1], False).sync().numpy(), np.bitwise_and.reduce(arr, axis=1))
+            np.testing.assert_array_equal(
+                jt.ops.reduce(fx, 'bitwise_xor', [1], False).sync().numpy(), np.bitwise_xor.reduce(arr, axis=1))
+            if dtype != 'uint16':
+                np.testing.assert_array_equal(
+                    jt.ops.reduce(fx, 'maximum', [1], False).sync().numpy(), arr.max(axis=1))
+                np.testing.assert_array_equal(
+                    jt.ops.reduce(fx, 'minimum', [1], False).sync().numpy(), arr.min(axis=1))
+            small = np.ones((64, 8), dtype=np_dt)
+            small[:, 3] = np_dt(2)
+            sx = jt.ops.binary(jt.array(small).sync(), jt.array(np_dt(0)), 'bitwise_xor')
+            np.testing.assert_array_equal(
+                jt.ops.reduce(sx, 'add', [1], False).sync().numpy(), small.sum(axis=1).astype(np_dt))
+            np.testing.assert_array_equal(
+                jt.ops.reduce(sx, 'multiply', [1], False).sync().numpy(), small.prod(axis=1).astype(np_dt))
+
+        barr = np.zeros((16, 257), dtype=bool)
+        barr[::2, 129] = True
+        barr[1, :] = True
+        bx = jt.array(barr).sync()
+        fbx = jt.ops.binary(bx, jt.array(False), 'logical_xor')
+        np.testing.assert_array_equal(
+            jt.ops.reduce(fbx, 'logical_or', [1], False).sync().numpy(), barr.any(axis=1))
+        np.testing.assert_array_equal(
+            jt.ops.reduce(fbx, 'logical_and', [1], False).sync().numpy(), barr.all(axis=1))
+        np.testing.assert_array_equal(
+            jt.ops.reduce(fbx, 'logical_xor', [1], False).sync().numpy(),
+            (barr.sum(axis=1) % 2 == 1))
+
+
+def test_rocm_direct_heavy_grid_profile_loop_and_pool3d_check():
+    # Trigger rocm_direct_heavy_grid (>=32 kernel parameters + power-of-two modulo)
+    # with InsertProfileLoopPass enabled: must emit `else` rather than early `return;`.
+    n = 4096
+    base = jt.arange(n, dtype='int64').sync()
+    extras = [jt.full((n,), float(i + 1), dtype='float32').sync() for i in range(32)]
+    with jt.no_grad(), jt.profile_scope(compile_options={'insert_profile_loop': 1}) as report:
+        acc = (base % 8).float32()
+        for t in extras:
+            acc = acc + t
+        acc.sync(True)
+    expected = (np.arange(n) % 8).astype(np.float32) + sum(range(1, 33))
+    np.testing.assert_allclose(acc.numpy(), expected)
+    sources = [Path(row[1]).read_text(encoding='utf-8') for row in report[1:]
+               if len(row) > 1 and Path(row[1]).is_file()]
+    direct_srcs = [s for s in sources if '_direct<<<' in s]
+    assert direct_srcs, 'rocm_direct_heavy_grid was not triggered'
+    for src in direct_srcs:
+        assert 'for (int _ = 0; _<1024; _++)' in src or 'for (int _=0; _<1024; _++)' in src
+        loop_body = src.split('_<1024; _++)', 1)[1]
+        assert 'else' in loop_body and 'return;' not in loop_body.split('else', 1)[0]
+
+    # Exercise Pool3d forward and backward with ROCm hipGetLastError() launch checks.
+    x3 = jt.array(np.arange(2 * 2 * 4 * 4 * 4, dtype=np.float32).reshape(2, 2, 4, 4, 4)).start_grad()
+    y3 = jt.nn.Pool3d(2, op='mean')(x3)
+    dx3 = jt.grad(y3.sum(), x3)
+    jt.sync([y3, dx3], True)
+    assert y3.location() == dx3.location() == 'device'
+    np.testing.assert_allclose(dx3.numpy(), np.full(x3.shape, 0.125, dtype=np.float32))

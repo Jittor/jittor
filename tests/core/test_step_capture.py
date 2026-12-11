@@ -847,6 +847,135 @@ class TestStepCapture(unittest.TestCase):
                 finally:
                     cap_bound.invalidate()
 
+    def test_indexed_storage_write_replay_versions_match_eager(self):
+        if not getattr(jt.compiler, "has_cuda", False):
+            self.skipTest("accelerator storage write required")
+        with jt.flag_scope(use_cuda=1), jt.no_grad():
+            if not jt.core.graph_capture_supported():
+                self.skipTest("device graph capture not supported")
+
+            # 1. Chained writes (+2 per replay, not +1) and live view version tracking.
+            def run_chained(captured_mode):
+                x = jt.zeros((4, 8), dtype="float32")
+                x.sync()
+                view = x._physical_storage_window()
+                _ = view.inplace_version
+
+                def step(v1, i1, v2, i2):
+                    self.assertTrue(x._try_indexed_storage_write(v1, [i1], [0]))
+                    self.assertTrue(x._try_indexed_storage_write(v2, [i2], [0]))
+                    in_graph_view = x._storage_permute((1, 0))
+                    return in_graph_view + 1.0
+
+                runner = jt.capture_step(step, record=True) if captured_mode else step
+                deltas = []
+                try:
+                    for k in range(7):
+                        v1 = jt.full((1, 8), float(k + 1), dtype="float32").sync()
+                        v2 = jt.full((1, 8), float(k + 10), dtype="float32").sync()
+                        i1 = jt.array([k % 4]).int64().sync()
+                        i2 = jt.array([(k + 1) % 4]).int64().sync()
+                        sv0 = x._saved_storage_version()[2]
+                        av0 = x._autograd_version()
+                        vv0 = view._autograd_version()
+                        out = runner(v1, i1, v2, i2)
+                        out.sync()
+                        if captured_mode and runner.stats["graph"] > 0:
+                            jt.graph_check()
+                            deltas.append((
+                                x._saved_storage_version()[2] - sv0,
+                                x._autograd_version() - av0,
+                                view._autograd_version() - vv0,
+                            ))
+                        elif not captured_mode and k >= 4:
+                            deltas.append((
+                                x._saved_storage_version()[2] - sv0,
+                                x._autograd_version() - av0,
+                                view._autograd_version() - vv0,
+                            ))
+                    if captured_mode:
+                        self.assertGreater(runner.stats["graph"], 0, runner.graph_refused)
+                finally:
+                    if captured_mode:
+                        runner.invalidate()
+                return deltas, x.numpy(), view.numpy()
+
+            eager_deltas, eager_x, eager_v = run_chained(False)
+            cap_deltas, cap_x, cap_v = run_chained(True)
+            self.assertEqual(eager_deltas, [(2, 2, 2)] * len(eager_deltas))
+            self.assertEqual(cap_deltas, eager_deltas)
+            np.testing.assert_array_equal(cap_x, eager_x)
+            np.testing.assert_array_equal(cap_v, eager_v)
+
+            # 2. Single write with both root and view leaves bound (+1 per replay, not +2).
+            base = jt.zeros((4, 8), dtype="float32")
+            base.sync()
+            alias_view = base._physical_storage_window()
+            _ = alias_view.inplace_version
+
+            def single_step(v, idx):
+                self.assertTrue(base._try_indexed_storage_write(v, [idx], [0]))
+                return base.reshape(32) + alias_view
+
+            cap_single = jt.capture_step(single_step, record=True)
+            try:
+                for k in range(7):
+                    v = jt.full((1, 8), float(k + 3), dtype="float32").sync()
+                    idx = jt.array([k % 4]).int64().sync()
+                    sv0 = base._saved_storage_version()[2]
+                    av0 = alias_view._autograd_version()
+                    out = cap_single(v, idx)
+                    out.sync()
+                    if cap_single.stats["graph"] > 0:
+                        jt.graph_check()
+                        self.assertEqual(base._saved_storage_version()[2] - sv0, 1)
+                        self.assertEqual(alias_view._autograd_version() - av0, 1)
+                self.assertGreater(cap_single.stats["graph"], 0, cap_single.graph_refused)
+            finally:
+                cap_single.invalidate()
+
+    def test_rocm_rotary_fusion_rejects_kept_or_materialized_inputs(self):
+        if not getattr(jt.compiler, "has_rocm", False):
+            self.skipTest("ROCm rotary fusion specific")
+        with jt.flag_scope(use_cuda=1), jt.no_grad():
+            dev = int(jt.current_device())
+            token = jt.core._set_tensor_placement(3, dev)
+            prev = jt.core._set_construction_placement(3, dev)
+            try:
+                x = jt.ones((2, 8, 128, 128), dtype="float16").sync()
+                cos = jt.full((1, 1, 128, 128), 0.5, dtype="float16").sync()
+                sin = jt.full((1, 1, 128, 128), 0.25, dtype="float16").sync()
+                half = 64
+
+                def make_branches():
+                    left = jt.ops.getitem(x, (Ellipsis, slice(0, half)))
+                    right = jt.ops.getitem(x, (Ellipsis, slice(half, 128)))
+                    rot = jt.ops.empty(x.shape, "float16")
+                    rot = jt.ops.setitem(rot, (Ellipsis, slice(0, half)), -right)
+                    rot = jt.ops.setitem(rot, (Ellipsis, slice(half, 128)), left)
+                    return x * cos, rot * sin
+
+                with jt.flag_scope(keep_graph=1):
+                    # Fresh pending branches fuse into the ROCm rotary CodeOp.
+                    fresh_lhs, fresh_rhs = make_branches()
+                    fused = fresh_lhs + fresh_rhs
+                    self.assertEqual(fused._producer_name(), "code")
+                    fused.sync()
+
+                    # Once materialized under keep_graph=1 (_kept + mem_ptr != nullptr),
+                    # rotary fusion must reject the kept producer chain.
+                    kept_lhs, kept_rhs = make_branches()
+                    kept_lhs.sync()
+                    self.assertFalse(kept_lhs.is_finished)
+                    unfused = kept_lhs + kept_rhs
+                    self.assertEqual(unfused._producer_name(), "binary")
+                    out = unfused.sync().float32().numpy()
+                    np.testing.assert_allclose(out[..., :half], 0.25)
+                    np.testing.assert_allclose(out[..., half:], 0.75)
+            finally:
+                jt.core._restore_construction_placement(prev)
+                jt.core._reset_tensor_placement(token)
+
 
 @unittest.skipIf(not _test_capability.check_accelerator("cuda", backend=jt).enabled,
                  "no usable CUDA in this build")

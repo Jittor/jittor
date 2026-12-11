@@ -34,6 +34,13 @@ def pool3d_cuda_options(forward_body, backward_body):
                     dim3 s1(bx, by, bz);
                     dim3 s2(tx, ty, tz);
                     kernel1<<<s1, s2>>>(@ARGS);
+                    #ifdef IS_ROCM
+                    auto error = hipGetLastError();
+                    CHECK(error == hipSuccess) << hipGetErrorString(error);
+                    #else
+                    auto error = cudaGetLastError();
+                    CHECK(error == cudaSuccess) << cudaGetErrorString(error);
+                    #endif
                 ''',
         "cuda_grad_src": [f'''
                     __global__ static void kernel3(@ARGS_DEF) {{
@@ -65,5 +72,12 @@ def pool3d_cuda_options(forward_body, backward_body):
                     dim3 s1(bx, by, bz);
                     dim3 s2(tx, ty, tz);
                     kernel3<<<s1, s2>>>(@ARGS);
+                    #ifdef IS_ROCM
+                    auto error = hipGetLastError();
+                    CHECK(error == hipSuccess) << hipGetErrorString(error);
+                    #else
+                    auto error = cudaGetLastError();
+                    CHECK(error == cudaSuccess) << cudaGetErrorString(error);
+                    #endif
                 '''],
     }

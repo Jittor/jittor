@@ -57,6 +57,16 @@ __device__ inline float unary(float x) {
     }
 }
 
+template<int Op, class T>
+__device__ inline T eval_unary(T x) {
+    if constexpr (std::is_same_v<T,__half>) {
+        if constexpr (U(Op) == U::Exp) return ::hexp(x);
+        if constexpr (U(Op) == U::Log) return ::hlog(x);
+        if constexpr (U(Op) == U::Sqrt) return ::hsqrt(x);
+    }
+    return T(unary<Op,T>(widen(x)));
+}
+
 template<int Op> __device__ inline float binary(float a, float b) {
     switch (B(Op)) {
         case B::Add: return a + b;
@@ -78,32 +88,34 @@ template<int Op> __device__ inline float binary(float a, float b) {
 
 template<K Kind, int Op, class T, class O>
 __device__ inline O apply(T x, T y) {
-    auto a = widen(x), b = widen(y);
-    if constexpr (Kind == K::UnaryFp) return O(unary<Op,T>(a));
-    else if constexpr (Kind == K::BinaryFp) return O(binary<Op>(a,b));
-    else if constexpr (Kind == K::Predicate) {
-        if constexpr (Op == 0) return isnan(a);
-        if constexpr (Op == 1) return isinf(a);
-        return isfinite(a);
-    } else if constexpr (Kind == K::Compare) {
-        if constexpr (Op == 0) return a == b;
-        if constexpr (Op == 1) return a != b;
-        if constexpr (Op == 2) return a < b;
-        if constexpr (Op == 3) return a <= b;
-        if constexpr (Op == 4) return a > b;
-        return a >= b;
-    } else if constexpr (Op == 9) return !a;
-    else if constexpr (Op == 6) return bool(a) && bool(b);
-    else if constexpr (Op == 7) return bool(a) || bool(b);
-    else if constexpr (Op == 8) return bool(a) != bool(b);
-    else if constexpr (Op == 5) {
-        if constexpr (std::is_same_v<T,bool>) return !a;
-        else return O(~a);
-    } else if constexpr (Op == 0) return O(a & b);
-    else if constexpr (Op == 1) return O(a | b);
-    else if constexpr (Op == 2) return O(a ^ b);
-    else if constexpr (Op == 3) return O(a << b);
-    else return O(a >> b);
+    if constexpr (Kind == K::UnaryFp) return O(eval_unary<Op>(x));
+    else {
+        auto a = widen(x), b = widen(y);
+        if constexpr (Kind == K::BinaryFp) return O(binary<Op>(a,b));
+        else if constexpr (Kind == K::Predicate) {
+            if constexpr (Op == 0) return isnan(a);
+            if constexpr (Op == 1) return isinf(a);
+            return isfinite(a);
+        } else if constexpr (Kind == K::Compare) {
+            if constexpr (Op == 0) return a == b;
+            if constexpr (Op == 1) return a != b;
+            if constexpr (Op == 2) return a < b;
+            if constexpr (Op == 3) return a <= b;
+            if constexpr (Op == 4) return a > b;
+            return a >= b;
+        } else if constexpr (Op == 9) return !a;
+        else if constexpr (Op == 6) return bool(a) && bool(b);
+        else if constexpr (Op == 7) return bool(a) || bool(b);
+        else if constexpr (Op == 8) return bool(a) != bool(b);
+        else if constexpr (Op == 5) {
+            if constexpr (std::is_same_v<T,bool>) return !a;
+            else return O(~a);
+        } else if constexpr (Op == 0) return O(a & b);
+        else if constexpr (Op == 1) return O(a | b);
+        else if constexpr (Op == 2) return O(a ^ b);
+        else if constexpr (Op == 3) return O(a << b);
+        else return O(a >> b);
+    }
 }
 
 template<class T, int N> struct alignas(sizeof(T)*N) Pack { T v[N]; };

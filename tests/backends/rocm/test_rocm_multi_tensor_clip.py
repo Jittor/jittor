@@ -61,8 +61,32 @@ def test_mixed_l2_rounds_narrow_tensor_norms():
 def test_empty_and_unaligned_inputs():
     with jt.no_grad():
         empty = jt.empty((0, 2), dtype='float32')
+        empty2 = jt.empty((0, 3), dtype='float32')
         assert norm([]) is None
-        assert_device_value(norm([empty, empty]), 0.)
+        assert_device_value(norm([empty, empty2]), 0.)
+        with jt.flag_scope(use_temp_allocator=0):
+            total_empty = norm([empty, empty2])
+            assert_device_value(total_empty, 0.)
+            scaled_empty = scale([empty, empty2], total_empty, .5)
+            assert scaled_empty is not None and len(scaled_empty) == 2
+            jt.sync(scaled_empty, True)
+        empty3 = jt.empty((0, 2), dtype='float32').sync()
+        empty4 = jt.empty((0, 3), dtype='float32').sync()
+        jt.sync_all(True)
+        assert jt.core.graph_capture_begin()
+        try:
+            cap_total = norm([empty3, empty4])
+            cap_outs = scale([empty3, empty4], cap_total, .5)
+            assert cap_outs is not None
+            jt.sync([cap_total, *cap_outs], False, False)
+        finally:
+            graph = jt.core.graph_capture_end()
+        assert graph, jt.core.graph_capture_refusal()
+        try:
+            jt.core.graph_launch(graph)
+            assert_device_value(cap_total, 0.)
+        finally:
+            jt.core.graph_release(graph)
         vals = np.arange(4099, dtype=np.float32) / 4096
         base = jt.array(np.r_[1., vals].astype('float32'))
         # A dense offset view is legal for a read, but not for an in-place

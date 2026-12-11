@@ -43,7 +43,7 @@ static std::unordered_map<int64, vector<Allocation>> held_by_graph;
 struct GraphLeaves {
     vector<VarPtr> vars;
     vector<void*> addresses;
-    vector<size_t> mutated_leaf_indices;
+    vector<VarPtr> mutated_targets;
 };
 static std::unordered_map<int64, GraphLeaves> leaves_by_graph;
 
@@ -401,8 +401,10 @@ void step_shape_prefix_release(int64 token) {
 
 vector<Var*> graph_capture_held_vars() {
     vector<Var*> roots;
-    for (const auto& item : leaves_by_graph)
+    for (const auto& item : leaves_by_graph) {
         for (const auto& value : item.second.vars) roots.push_back(value.ptr);
+        for (const auto& value : item.second.mutated_targets) roots.push_back(value.ptr);
+    }
     auto prefix_roots = [&](const HostPrefix& prefix) {
         for (const auto& value : prefix.root_owners) roots.push_back(value.ptr);
     };
@@ -416,7 +418,7 @@ vector<Var*> graph_capture_held_vars() {
 void graph_bind_leaves(int64 graph, const vector<VarHolder*>& roots) {
     GraphLeaves leaves;
     std::unordered_set<Var*> seen;
-    std::unordered_set<Var*> mutated_roots;
+    std::unordered_set<Op*> seen_ops;
     vector<Var*> stack;
     for (auto* holder : roots)
         if (seen.insert(holder->var).second) stack.push_back(holder->var);
@@ -432,17 +434,13 @@ void graph_bind_leaves(int64 graph, const vector<VarHolder*>& roots) {
             leaves.addresses.push_back(v->mem_ptr);
             continue;
         }
-        if (auto* store = dynamic_cast<IndexedStorageWriteOp*>(op)) {
-            if (store->storage_root) mutated_roots.insert(store->storage_root);
-            if (store->x) mutated_roots.insert(store->x);
+        if (seen_ops.insert(op).second) {
+            if (auto* store = dynamic_cast<IndexedStorageWriteOp*>(op)) {
+                if (store->x) leaves.mutated_targets.emplace_back(store->x);
+            }
+            for (Var* in : op->inputs())
+                if (seen.insert(in).second) stack.push_back(in);
         }
-        for (Var* in : op->inputs())
-            if (seen.insert(in).second) stack.push_back(in);
-    }
-    if (!mutated_roots.empty()) {
-        for (size_t i = 0; i < leaves.vars.size(); ++i)
-            if (mutated_roots.count(leaves.vars[i].ptr))
-                leaves.mutated_leaf_indices.push_back(i);
     }
     leaves_by_graph[graph] = std::move(leaves);
 }
@@ -451,11 +449,10 @@ void graph_note_mutated_storage(int64 graph) {
     auto found = leaves_by_graph.find(graph);
     if (found == leaves_by_graph.end()) return;
     const auto& leaves = found->second;
-    for (size_t idx : leaves.mutated_leaf_indices) {
-        Var* v = leaves.vars[idx].ptr;
-        v->note_storage_mutation();
-        if (v->autograd_alias && v->autograd_alias->version)
-            ++*v->autograd_alias->version;
+    for (const auto& target : leaves.mutated_targets) {
+        target.ptr->note_storage_mutation();
+        if (target.ptr->autograd_alias && target.ptr->autograd_alias->version)
+            ++*target.ptr->autograd_alias->version;
     }
 }
 

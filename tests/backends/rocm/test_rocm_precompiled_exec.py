@@ -135,3 +135,34 @@ def test_backward_and_capture():
                 np.testing.assert_array_equal(result.numpy(), -values)
         finally:
             jt.core.graph_release(graph)
+
+
+@jt.flag_scope(amp_reg=jt.amp_flags.keep_white)
+def test_fp16_exp_log_sqrt_zero_ulp_parity_with_jit():
+    import subprocess
+    from jittor.backends.rocm import precompiled
+
+    assert precompiled._module is not None
+    readelf = subprocess.run(
+        ["readelf", "-d", precompiled._module.__file__],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    assert "libamdhip64.so" in readelf or "libgalaxyhip.so" in readelf
+
+    bits = np.arange(0, 65536, dtype=np.uint16)
+    vals = bits.view(np.float16)
+    finite_pos = vals[np.isfinite(vals) & (vals > 0)]
+    x_pos = jt.array(finite_pos).sync()
+    x_all = jt.array(vals[np.isfinite(vals)]).sync()
+    for op, inp in [("exp", x_all), ("log", x_pos), ("sqrt", x_pos)]:
+        before = jt.core._rocm_precompiled_launch_count()
+        pre_out = jt.ops.unary(inp, op).sync()
+        assert jt.core._rocm_precompiled_launch_count() > before
+        # Fuse with +0 to force the ROCm hipcc/HIPRTC JIT kernel for 0-ULP comparison.
+        jit_out = jt.ops.unary(inp + jt.float16(0), op).sync()
+        pre_u16 = pre_out.numpy().view(np.uint16)
+        jit_u16 = jit_out.numpy().view(np.uint16)
+        pre_nan = np.isnan(pre_out.numpy())
+        jit_nan = np.isnan(jit_out.numpy())
+        np.testing.assert_array_equal(pre_nan, jit_nan)
+        np.testing.assert_array_equal(pre_u16[~pre_nan], jit_u16[~jit_nan])

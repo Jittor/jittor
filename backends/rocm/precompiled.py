@@ -20,6 +20,7 @@ def install():
             root = Path(__file__).resolve().parent / "runtime" / "precompiled_ops"
             module = compiler.compile_custom_ops(
                 [str(root / "precompiled.cu")],
+                extra_flags=compiler.build_config.backend_link_flags,
                 gen_name_="rocm_precompiled_ops", return_module=True,
                 cuda_flags="-std=c++17 -fno-fast-math -ffp-contract=off")
             library = ctypes.CDLL(module.__file__)

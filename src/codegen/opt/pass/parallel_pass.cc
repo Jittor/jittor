@@ -985,10 +985,13 @@ static bool rocm_direct_heavy_grid(KernelIR* ir, KernelIR* func, KernelIR* call,
     auto branch = std::make_unique<KernelIR>("if (" + guard + ") {}");
     branch->push_back("int jt_blocks = int((" + count + " + " + S(block - 1) + ") / " + S(block) + ");");
     branch->push_back(name + "_direct<<<jt_blocks," + S(block) + ">>>" + code.substr(launch_prefix.size()));
-    branch->push_back("return;", nullptr, true);
-    auto tail = launch->move_out();
+    auto else_kw = std::make_unique<KernelIR>();
+    else_kw->attrs[kir::code] = "else";
+    auto else_block = std::make_unique<KernelIR>("{}");
+    else_block->push_back(launch->move_out());
     call->push_back(std::move(branch));
-    call->push_back(std::move(tail));
+    call->push_back(std::move(else_kw));
+    call->push_back(std::move(else_block));
     return true;
 }
 #endif

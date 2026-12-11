@@ -156,7 +156,7 @@ void RocmMultiTensorL2NormOp::run() {
         narrow |= t.dtype == ClipF16 || t.dtype == ClipBF16;
         batch.push_back(t);
     }
-    auto scratch = runtime_executor().alloc_temp(tiles * out->dsize());
+    auto scratch = tiles ? runtime_executor().alloc_temp(tiles * out->dsize()) : Allocation();
     rocm_multi_tensor_norm(batch.data(), batch.size(), scratch.ptr, out->mem_ptr,
         out->dtype() == ns_float64, take_sqrt, narrow && take_sqrt);
 }

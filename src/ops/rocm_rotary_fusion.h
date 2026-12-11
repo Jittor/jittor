@@ -14,7 +14,8 @@ DECLARE_RUNTIME_FLAG(bool, no_grad);
 namespace {
 
 Op* pending_rotary_producer(Var* value, uint32 id, size_t arity) {
-    if (value->is_finished() || value->loop_options) return nullptr;
+    if (value->is_finished() || value->flag(VarFlags::_kept) || value->mem_ptr || value->loop_options)
+        return nullptr;
     auto* op = value->input();
     if (!op || !op->is_op(id) || op->_inputs.size() != arity) return nullptr;
     for (auto& edge : op->_inputs)
