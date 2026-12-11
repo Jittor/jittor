@@ -76,6 +76,9 @@ ncclDataType_t nccl_dtype(NanoString dtype) {
 ncclUniqueId id;
 int nccl_device_id = 0;
 static vector<int> nccl_pending_unique_id;
+static bool nccl_world_pending = false;
+static void nccl_init_on_device(int device, bool defer_device);
+static void nccl_ensure_world_ready(int device);
 
 static void unpack_nccl_unique_id(const vector<int>& bytes, ncclUniqueId& target) {
     if (bytes.size() != sizeof(target))
@@ -231,6 +234,8 @@ cudaStream_t nccl_stream_begin(bool wait_for_compute) {
     // for the subsequent inputs, including an empty group restarted below.
     int device = !wait_for_compute && nccl_bucket_open && nccl_bucket_device >= 0
         ? nccl_bucket_device : current_device();
+    // Establish the communicator before opening an NCCL launch group.
+    nccl_ensure_world_ready(device);
     if (wait_for_compute)
         cuda_side_stream_wait_default(CUDA_COMMUNICATION_STREAM, device, device);
     if (nccl_bucket_open) {
@@ -1030,6 +1035,7 @@ static NcclProcessGroupState& nccl_process_group(int group_id) {
 }
 
 ncclComm_t nccl_process_group_comm(int group_id) {
+    if (nccl_world_pending) nccl_ensure_world_ready(current_device());
     auto& group = nccl_process_group(group_id);
     if (group.local_rank < 0 || !group.communicator)
         LOGf << "global rank" << mpi_world_rank << "is not a member of NCCL"
@@ -1314,6 +1320,8 @@ static void nccl_watchdog_join() {
 // already failing is exactly the one whose communicator will refuse to be
 // destroyed, and it must still be able to print why it failed.
 void nccl_shutdown() {
+    nccl_world_pending = false;
+    nccl_pending_unique_id.clear();
     // The watchdog polls the WORLD communicator; it has to be gone before any
     // process-group communicator is destroyed.
     nccl_watchdog_join();
@@ -1338,6 +1346,16 @@ void nccl_shutdown() {
     nccl_process_groups.clear();
 }
 
+bool nccl_cancel_pending_init() {
+    if (!nccl_world_pending) return false;
+    nccl_shutdown();
+    inside_mpi = false;
+    use_device_mpi = false;
+    mpi_world_rank = mpi_local_rank = 0;
+    mpi_world_size = mpi_local_size = 1;
+    return true;
+}
+
 static void register_nccl_world_group(ncclComm_t communicator,
                                       int world_size, int world_rank) {
     NcclProcessGroupState group;
@@ -1347,10 +1365,11 @@ static void register_nccl_world_group(ncclComm_t communicator,
     for (int rank=0; rank<world_size; ++rank) group.ranks.push_back(rank);
     nccl_process_groups.clear();
     nccl_process_groups.push_back(group);
-    nccl_comm_created = true;
+    nccl_comm_created = communicator != nullptr;
 }
 
 static int create_nccl_process_group(vector<int> ranks, const vector<int>* supplied_id) {
+    if (nccl_world_pending) nccl_ensure_world_ready(current_device());
     if (!nccl_comm_created || nccl_process_groups.empty())
         LOGf << "NCCL WORLD communicator must be initialized before creating"
                 " a process group";
@@ -1436,7 +1455,7 @@ int nccl_create_process_group_with_unique_id(vector<int> ranks, vector<int> uniq
 // the static constructor it used to be. nccl_comm_created (set by
 // init_nccl_comm, cleared by nccl_shutdown) is the "already done" flag, so
 // there is one piece of state rather than two that can disagree.
-void nccl_init() {
+static void nccl_init_on_device(int device, bool defer_device) {
     if (nccl_comm_created) return;
     int device_count = get_device_count();
     if (!device_count) return;
@@ -1460,7 +1479,7 @@ void nccl_init() {
             LOGf << "NCCL(env): invalid LOCAL_WORLD_SIZE" << mpi_local_size;
         mpi_local_rank = local_rank;
         inside_mpi = true;
-        nccl_device_id = device_count ? (local_rank % device_count) : 0;
+        nccl_device_id = device >= 0 ? device : local_rank % device_count;
         // Through the placement runtime rather than straight to the driver, so
         // the memory pools and the library handles agree with it about which
         // device this rank is on.
@@ -1479,6 +1498,13 @@ void nccl_init() {
         if (world_size < 1 || world_rank < 0 || world_rank >= world_size)
             LOGf << "NCCL(env): JT_NCCL_RANK=" >> world_rank
                  << "is not a rank of a JT_NCCL_WORLD_SIZE=" >> world_size << "job.";
+        if (defer_device) {
+            // Rank and size remain available before the first CUDA collective.
+            use_device_mpi = true;
+            register_nccl_world_group(nullptr, world_size, world_rank);
+            nccl_world_pending = true;
+            return;
+        }
         rendezvous_require_unlocked(world_size, "NCCL(env)");
         bool supplied_unique_id = !nccl_pending_unique_id.empty();
         if (supplied_unique_id) {
@@ -1506,6 +1532,7 @@ void nccl_init() {
         register_nccl_world_group(
             init_nccl_comm(world_size, world_rank, id),
             world_size, world_rank);
+        nccl_world_pending = false;
         nccl_watchdog_start(world_size, world_rank, rf);
         LOGi << "NCCL(env) init success dev" << nccl_device_id
              << "rank" << world_rank << "/" << world_size;
@@ -1544,6 +1571,14 @@ void nccl_init() {
 #endif
 }
 
+void nccl_init() {
+    nccl_init_on_device(-1, false);
+}
+
+static void nccl_ensure_world_ready(int device) {
+    if (nccl_world_pending) nccl_init_on_device(device, false);
+}
+
 vector<int> nccl_get_unique_id() {
     ncclUniqueId generated;
     checkCudaErrors(ncclGetUniqueId(&generated));
@@ -1553,10 +1588,10 @@ vector<int> nccl_get_unique_id() {
     return result;
 }
 
-void nccl_init_with_unique_id(vector<int> unique_id) {
+void nccl_init_with_unique_id(vector<int> unique_id, bool defer_device) {
     nccl_pending_unique_id = move(unique_id);
-    nccl_init();
-    nccl_pending_unique_id.clear();
+    nccl_init_on_device(-1, defer_device);
+    if (!nccl_world_pending) nccl_pending_unique_id.clear();
 }
 
 // The communicator is built by nccl_init() now, but something still has to
