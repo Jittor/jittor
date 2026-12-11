@@ -3230,9 +3230,11 @@ def _tensor_mul(self, other):
     if type(other) in (int, float) and _preserve_autocast_arithmetic():
         with _owner.jt.flag_scope(amp_reg=0):
             return _promoting_binary(self, other, '__mul__', False)
-    if self.placement_backend == 1 and other_is_var:
-        self = _read_broadcast_add_slice(self, other)
-        other = _read_broadcast_add_slice(other, self)
+    if other_is_var:
+        if self.placement_backend == 1:
+            self = _read_broadcast_add_slice(self, other)
+        if other.placement_backend == 1:
+            other = _read_broadcast_add_slice(other, self)
     fast = _FAST_BINARY
     if fast is not None and not _autocast_state.order:
         out = fast(self, other, 4)
@@ -3265,9 +3267,11 @@ def _tensor_rmul(self, other):
     if type(other) in (int, float) and _preserve_autocast_arithmetic():
         with _owner.jt.flag_scope(amp_reg=0):
             return _promoting_binary(self, other, '__rmul__', True)
-    if self.placement_backend == 1 and other_is_var:
-        self = _read_broadcast_add_slice(self, other)
-        other = _read_broadcast_add_slice(other, self)
+    if other_is_var:
+        if self.placement_backend == 1:
+            self = _read_broadcast_add_slice(self, other)
+        if other.placement_backend == 1:
+            other = _read_broadcast_add_slice(other, self)
     fast = _FAST_BINARY
     if fast is not None and not _autocast_state.order:
         out = fast(self, other, 5)

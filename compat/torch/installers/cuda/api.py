@@ -519,6 +519,7 @@ def set_device(device=None, *a, **k):
     except (AttributeError, RuntimeError, TypeError, ValueError) as error:
         raise RuntimeError(
             "torch.cuda.set_device(%r): %s" % (device, error))
+    get_install_context(jt).state["cuda_device_selected"] = True
     return None
 
 

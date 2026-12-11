@@ -227,6 +227,8 @@ vector<int> nccl_get_unique_id();
 void nccl_init_with_unique_id(vector<int> unique_id, bool defer_device=false);
 // @pyjt(nccl_cancel_pending_init)
 bool nccl_cancel_pending_init();
+// @pyjt(nccl_comm_device)
+int nccl_comm_device();
 
 /**
 Create and query NCCL process groups.

@@ -1234,8 +1234,10 @@ PyObject* storage_view(PyObject* self, const NanoVector& shape) {
     if (detached_or_ng && !keep_graph && !graph_capture_active() && !state_capture_active()
             && async_exec_inflight.load(std::memory_order_acquire) == 0
             && is_plain_frontend_var(self)
+            && !has_blocking_torch_wrapper_state(self)
             && src->mem_ptr && src->is_finished() && src->allocator
-            && src->is_contiguous() && src->num > 0 && !src->flag(VarFlags::_kept)) {
+            && src->is_contiguous() && src->num > 0
+            && !src->flag(VarFlags::_kept) && !src->flag(VarFlags::_execution_failed)) {
         const int nd = shape.size();
         if (nd > 0 && nd <= 10) {
             int neg_idx = -1;
@@ -1349,7 +1351,9 @@ PyObject* fast_view(PyObject* self, PyObject* shape) {
 bool try_ordered_unaliased_inplace(PyObject* self, PyObject* value) {
     if (!runtime_flag_no_grad() || graph_capture_active() || !runtime_use_cuda()
             || accelerator_backend_id() != BackendId::Cuda
-            || !is_var(self) || !is_var(value)) return false;
+            || !is_var(self) || !is_var(value)
+            || has_blocking_torch_wrapper_state(self)
+            || has_blocking_torch_wrapper_state(value)) return false;
     PyTensorFrontendScope frontend(self, nullptr, 0, false);
     // Stay under the generated binding's graph lock, as assign does. This
     // builds new dependencies; it neither enters nor drains the executor.
@@ -1365,6 +1369,7 @@ bool try_ordered_unaliased_inplace(PyObject* self, PyObject* value) {
             || !a->allocator->is_cuda() || target->view || target->views
             || a->share_src || a->liveness.forward.count() != 1
             || a->capture_owners || a->flag(VarFlags::_kept) || b->flag(VarFlags::_kept)
+            || a->flag(VarFlags::_execution_failed) || b->flag(VarFlags::_execution_failed)
             || !a->is_stop_grad() || !b->is_stop_grad()
             || !a->is_contiguous() || !b->is_contiguous()
             || a->shape != b->shape || a->dtype() != b->dtype()
