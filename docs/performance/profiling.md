@@ -88,32 +88,36 @@ Torch 兼容模式下，`torch.profiler.profile` 与 `torch.autograd.profiler.pr
 等待单列为该算子的 `wait us`——一个本不该同步的算子在同步，会在这一列直接露出来。
 
 `python=True` 另开一个采样线程，按与 `Op::launch_origin` 相同的规则（跳过 `jittor.*`、
-`torch.*` 模块的帧）把主机时间记到 Python 行上。采样要拿 GIL，期间把解释器切换间隔调到
+`torch.*` 模块的帧）把主机时间记到 Python 行上，同时记录触发时的最内层框架 API（通过
+`prof.api_stats()` / `prof.api_table()` 查看）。采样要拿 GIL，期间把解释器切换间隔调到
 采样间隔，是统计量：几个样本以内的行是噪声，多跑几步再看。
 
 ### 设备拆分
 
-有 CUPTI 时，每个 kernel、memcpy、memset 带着设备时间戳进来。执行器发射每个算子时把
-算子序号作为 CUPTI external correlation id 压栈，所以每个 kernel（包括 cuBLAS/cuDNN
+有 CUPTI 时，每个 kernel、memcpy、memset 带着设备时间戳进来。执行器以及 C++ 直接 CUDA
+快路径（`copy_into`、`fill_zero`、`fill_bool`、eager NVRTC/cuBLAS 发射等）在发射时把
+算子序号作为 CUPTI external correlation id 压栈，所以每个 kernel 与拷贝（包括 cuBLAS/cuDNN
 内部的、设备图里的）都挂到发射它的算子上；报告里的 "attributed to operators" 是挂上
-的比例，挂不上的记为 "(device work outside any operator)"，例如图重放在 Python 里做的
-输入/输出拷贝。设备忙碌时间取区间并集。
+的比例，挂不上的记为 "(device work outside any operator)"。设备忙碌时间取区间并集。
+报告自动反修饰 C++ kernel 符号名，按发射算子区分通用 `jittor_nvrtc_kernel`，并对
+memcpy/memset 统计字节数与带宽（GB/s）。
 
 瓶颈判断：设备忙碌 ≥ 80% 墙钟为 device-bound；< 50% 为 host-bound，并给出主机时间在
 Python/执行器/等待之间的比例；其间为 mixed。没有 CUPTI 时退回用"等待设备"占比估计，
-并标注 *(estimated)*。
+并标注 *(estimated)*。报告同时输出 `Diagnostics` 自动诊断（如 CPU fallback、低批密度隐式同步、
+高未归属设备占比、算子内阻塞等待、高显存碎片率）。
 
 CUPTI 是可选依赖（extra `profile`），不装也能用 `jt.profile`，只是没有设备时间。
-查找顺序：`$JITTOR_CUPTI_LIB`、`nvidia-cuda-cupti-cu12` wheel
-（`site-packages/nvidia/cuda_cupti`）、编译用 CUDA toolkit 的 `extras/CUPTI`、加载器路径。
-找不到时报告写明"device timing unavailable"和原因，不编数；`device=True` 则直接报错。
+查找顺序：`$JITTOR_CUPTI_LIB`、当前 CUDA wheel 栈（CUDA 13 的 `nvidia/cu13/lib` 或
+CUDA 12 的 `nvidia/cuda_cupti/lib`）、编译用 CUDA toolkit 的 `extras/CUPTI`、加载器路径；
+加载时会通过 `cuptiGetVersion` 校验 CUPTI ABI 版本兼容性。找不到或版本不兼容时报告写明
+"device timing unavailable" 和原因，不编数；`device=True` 则直接报错。
 
 ```bash
-pip install "jittor[profile]"   # nvidia-cuda-cupti-cu12==12.2.142，对应 jittor[cuda12] 的 CUDA 12.2
+pip install "jittor[profile]"   # CUDA 12 可装 nvidia-cuda-cupti-cu12；CUDA 13 可装 nvidia-cuda-cupti / nvidia-cu13
 ```
 
-用别的 CUDA runtime 时，装同版本的 `nvidia-cuda-cupti-cu12` 或把 `JITTOR_CUPTI_LIB` 指向
-对应的 `libcupti.so`。
+用别的 CUDA runtime 时，装对应主版本的 CUPTI wheel 或把 `JITTOR_CUPTI_LIB` 指向兼容的 `libcupti.so`。
 
 ### 显存
 
@@ -142,18 +146,25 @@ pip install "jittor[profile]"   # nvidia-cuda-cupti-cu12==12.2.142，对应 jitt
 | 属性/方法 | 内容 |
 | --- | --- |
 | `prof.host` | 上表各项（ns）、批次数、算子数 |
-| `prof.device` | `busy`、`kernel`、`copy`、`kernels`、`attributed`、`utilization`；无 CUPTI 为 `None` |
+| `prof.device` | `busy`、`kernel`、`copy`、`copy_bytes`、`copy_bandwidth_gb_s`、`kernels`、`copies`、`attributed`、`utilization`、`cupti_version`；无 CUPTI 为 `None` |
 | `prof.bound` | `(判断, 依据)` |
+| `prof.diagnostics` | 自动识别的性能异常提示列表（CPU fallback、低批密度、未归属设备占比高、算子内阻塞等待、高碎片率） |
+| `prof.fallbacks` | 区域内发生的 CPU backend fallback 次数 |
 | `prof.op_stats(group_by_shapes=False)` / `prof.table(sort_by=...)` | 每算子：调用次数、主机时间、等待、设备时间、kernel 数、输入 shape、调用点 |
-| `prof.kernel_stats()` / `prof.kernel_table()` | 每 kernel：次数、设备时间、由哪些算子发射 |
+| `prof.kernel_stats()` / `prof.kernel_details()` / `prof.kernel_table()` | 每 kernel/拷贝：反修饰与按算子区分的 NVRTC 名称、次数、设备时间、字节与带宽（GB/s）、由哪些算子发射 |
+| `prof.range_stats()` / `prof.range_table()` | 按 `record_function` 范围汇总主机耗时、该范围内构建的惰性/直接算子数、发射与设备耗时 |
+| `prof.step_stats()` / `prof.step_table()` | 按 `prof.step()` 拆分的每步墙钟、编译、等待、设备忙碌耗时、算子数与批次数 |
 | `prof.site_stats()` / `prof.site_table()` | 每 Python 行：建的算子数、发射时间、设备时间、采样主机时间 |
+| `prof.api_stats()` / `prof.api_table()` | `python=True` 时，按最内层框架 API（`jittor.*`/`torch.*`）汇总采样耗时 |
+| `prof.to_dict()` / `prof.save_json(path)` / `prof.diff(baseline)` | 结构化 JSON 导出，以及与基线 `ProfileResult` 或 JSON 字典的 A/B 加速比与算子/kernel 增量对比 |
 | `prof.memory` | `MemoryReport`：`peak_allocated`、`peak_with_workspace`、`pool_peak_reserved`、`live_by("op"/"site"/"tensor"/"origin")`、`fragmentation`、`timeline` |
 | `prof.replay` | 区域内设备图发射次数；注册的重放对象的计数增量与拒绝原因 |
 | `prof.op_records` / `kernel_records` / `copy_records` | 原始记录 |
 | `prof.stacks` | `stacks=True` 时，栈 id → 帧列表（`op_records[i]["stack"]` 索引它）；否则 `None` |
 
-`prof.step()` 标记步边界。`jt.profiling.record_function(name)` 在 trace 里标一段主机
-区间。
+`prof.step()` 标记步边界（自动参与 `step_stats()` / `summary()` 分步统计，并在 Chrome trace 中标注）。
+`jt.profiling.record_function(name)` 在 trace 独立轨道（`ranges`）中标出主机区间，并在 `range_stats()` 中汇总区间内构建的惰性及直接算子耗时。
+Chrome trace 导出包含反修饰 kernel 名称、`grid`/`block`/`registers`/`shared_memory`、拷贝带宽以及按设备分轨的 PID。
 
 ## 整段运行的显存：快照与分配器统计
 
@@ -222,11 +233,12 @@ CUPTI 记录、分配事件与 Python 采样都会增加工作。主机受限的
 
 - 调用点规则跳过所有 `jittor.*`/`torch.*` 帧：原生 `jittor.models` 里的模型，调用点
   会落在用户调用模型的那一行；Torch 模式下的 Transformers/Diffusers 模型落在库源码行。
-- 惰性执行下算子在同步处才发射；`record_function` 只框住主机区间和区间内的即时发射
-  （例如设备图），惰性建的算子靠调用点归属。
+- 惰性执行下算子在同步处才发射；`record_function` 会记录建算子时的活动范围，
+  `prof.range_stats()` / `prof.range_table()` 会把该范围内构建的惰性算子（即使在范围退出后才同步执行）
+  以及范围内的直接 CUDA 发射一并归属到该范围。
 - `profile` 不嵌套。主机拆分按一条时间线计算；多个 Python 线程同时驱动执行器的情形没有验证。
 - 记录超过每类 2^20 条时截断，报告会写明。
-- 只验证了 CUDA（RTX 4090，CUPTI 12.2）；ROCm/NPU 上主机拆分与显存部分走同一条执行器
+- 只验证了 CUDA（RTX 4090，CUPTI 12 与 CUPTI 13）；ROCm/NPU 上主机拆分与显存部分走同一条执行器
   路径，设备时间没有实现。
 
 ## 旧工具

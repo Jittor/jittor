@@ -207,7 +207,12 @@ def _bootstrap_native_distributed(rank, world_size, backend=None, store=None):
     set_env("use_mpi", "0")
 
     set_flag(jt.flags, "use_cuda", 1)
-    jt.compile_extern.setup_nccl(store=store)
+    # An external launcher may choose a different GPU before its first
+    # CUDA collective. Keep the eager path for a single visible device.
+    if len(visible) > 1:
+        jt.compile_extern.setup_nccl(store=store, defer_device=True)
+    else:
+        jt.compile_extern.setup_nccl(store=store)
     ops = getattr(jt.compile_extern, "nccl_ops", None)
     if ops is None:
         raise RuntimeError("Jittor NCCL setup did not publish collective ops")
@@ -510,8 +515,10 @@ def _init_process_group(*args, **kwargs):
         state["initialized"] = True
         state["store"] = _process_group.get_default_store()
         return None
+    timeout = kwargs.get("timeout", args[2] if len(args) > 2 else None)
+    bootstrapped = False
     if requested_world_size > 1 and not _native_distributed_active():
-        _bootstrap_native_distributed(
+        bootstrapped = _bootstrap_native_distributed(
             requested_rank, requested_world_size, backend=backend,
             store=store,
         )
@@ -535,6 +542,13 @@ def _init_process_group(*args, **kwargs):
             raise RuntimeError("torch/Jittor distributed rank mismatch")
     state["initialized"] = True
     state["store"] = store
+    state.pop("nccl_barrier", None)
+    state.pop("nccl_barrier_sequence", None)
+    if bootstrapped and store is not None and timeout is not None and _api_dist_get_backend() == "nccl":
+        uid = store.get(jt.compile_extern.NCCL_WORLD_UNIQUE_ID_KEY)
+        barrier_store = PrefixStore("jittor/torch/nccl/barrier/" + bytes(uid).hex(), store)
+        state["nccl_barrier"] = (barrier_store, timeout)
+        state["nccl_barrier_sequence"] = 0
     return None
 
 
@@ -551,11 +565,15 @@ def _destroy_process_group(group=None):
                     destroy_fn(group)
         _context['pg_map'].pop(group, None)
         return None
+    state.pop("nccl_barrier", None)
+    state.pop("nccl_barrier_sequence", None)
     if _process_group.is_initialized() and _process_group.get_backend() == "gloo":
         _process_group.destroy_process_group()
         state["store"] = None
         state["initialized"] = False
         return None
+    if _process_group.is_initialized() and _process_group.get_backend() == "nccl":
+        jt.compile_extern.cancel_pending_nccl()
     store = state.get("store")
     close = getattr(store, "close", None)
     if callable(close):
@@ -778,6 +796,22 @@ def _broadcast(tensor, src=0, group=None, async_op=False, group_src=None):
     return _collective_result(tensor, async_op, issued=size > 1)
 
 
+def _wait_for_nccl_barrier_members(size):
+    state = get_install_context(jt).state["distributed_api"]["state"]
+    rendezvous = state.get("nccl_barrier")
+    if rendezvous is None:
+        return
+    store, timeout = rendezvous
+    sequence = state["nccl_barrier_sequence"]
+    state["nccl_barrier_sequence"] = sequence + 1
+    rank = _distributed_rank()
+    store.set(f"{sequence}/{rank}", b"1")
+    try:
+        store.wait([f"{sequence}/{peer}" for peer in range(size)], timeout=timeout)
+    except (TimeoutError, RuntimeError) as exc:
+        raise RuntimeError(f"NCCL barrier {sequence} failed on rank {rank}: {exc}") from exc
+
+
 def _barrier(group=None, async_op=False, device_ids=None):
     size = _require_supported_group(group, allow_subgroup=True)
     if group is not None and _get_rank(group) < 0:
@@ -790,9 +824,11 @@ def _barrier(group=None, async_op=False, device_ids=None):
         if group is not None and hasattr(group, "barrier"):
             group.barrier()
             return _collective_result(None, async_op, issued=False)
+        if group is None and not async_op and _api_dist_get_backend() == "nccl":
+            _wait_for_nccl_barrier_members(size)
         marker = jt.array(np.asarray([_distributed_rank()], dtype=np.int32))
         marker = marker.mpi_all_reduce("sum")
-        marker.sync()
+        marker.sync(device_sync=not async_op)
     return _collective_result(marker, async_op, issued=False)
 
 

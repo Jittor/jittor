@@ -83,7 +83,7 @@ def dtype_name(value):
         if len(_CANONICAL_NAMES) < _CANONICAL_NAMES_LIMIT:
             _CANONICAL_NAMES[name] = canonical
     if (cls is not str and cls is not _NATIVE_DTYPE_TYPE
-            and (cls is type or cls.__name__ == "dtype")
+            and (cls.__name__ == "dtype" or isinstance(value, type))
             and len(_SINGLETON_DTYPE_CACHE) < _SINGLETON_DTYPE_CACHE_LIMIT):
         _SINGLETON_DTYPE_CACHE[id(value)] = (value, canonical)
     return canonical

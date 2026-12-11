@@ -5,7 +5,7 @@ namespace jittor {
 
 struct FusedSgdOp : Op {
     static constexpr bool mutates_storage_inputs = true;
-    static constexpr uint32 backend_mask = OpBackendAccelerator;
+    static constexpr uint32 backend_mask = OpBackendCpu | OpBackendAccelerator;
     vector<Var*> parameters, velocities, gradients;
     // Empty, or one float32 Var holding the learning rate, read on the device:
     // what a captured step passes, so a replay follows a scheduler.
@@ -27,6 +27,7 @@ struct FusedSgdOp : Op {
     const char* name() const override { return "fused_sgd"; }
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;
     void infer_shape() override;
+    void run() override;
     DECLARE_jit_run;
 };
 

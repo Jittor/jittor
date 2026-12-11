@@ -566,6 +566,9 @@ def _api_compiler_reset(*a, **k):
 
 
 def _api_compiler_cudagraph_mark_step_begin(*a, **k):
+    mark = getattr(jt.core, "_step_cudagraph_mark_step_begin", None)
+    if mark is not None:
+        mark()
     return None
 
 

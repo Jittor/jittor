@@ -330,6 +330,32 @@ def _best_jtcuda(environ, real_home):
     return valid[0]
 
 
+def _has_installed_cuda_wheel_stack():
+    """Return True if the active Python environment ships a usable CUDA wheel stack."""
+    nvcc_exe = "nvcc.exe" if os.name == "nt" else "nvcc"
+    has_cu12_nvcc = False
+    has_cu12_runtime = False
+    for entry in sys.path:
+        if not entry:
+            continue
+        base = pathlib.Path(entry)
+        cu13 = base / "nvidia" / "cu13"
+        if (
+            (cu13 / "bin" / nvcc_exe).is_file()
+            and (cu13 / "include" / "cuda_runtime.h").is_file()
+            and (cu13 / "include" / "cccl").is_dir()
+            and (cu13 / "nvvm").is_dir()
+        ):
+            return True
+        if (base / "nvidia" / "cuda_nvcc" / "bin" / nvcc_exe).is_file():
+            has_cu12_nvcc = True
+        if (base / "nvidia" / "cuda_runtime" / "include" / "cuda_runtime.h").is_file():
+            has_cu12_runtime = True
+        if has_cu12_nvcc and has_cu12_runtime:
+            return True
+    return False
+
+
 def _configure_cuda(environ, real_home):
     if is_truthy(environ.get("JITTOR_TORCH_KEEP_CUDA")):
         return None
@@ -343,6 +369,8 @@ def _configure_cuda(environ, real_home):
             if nvcc_candidate.is_file():
                 environ.setdefault("JT_BUILD_NVCC_PATH", os.fspath(nvcc_candidate))
                 return None
+    if _has_installed_cuda_wheel_stack():
+        return None
     jtcuda = _best_jtcuda(environ, real_home)
     if jtcuda is None:
         return None

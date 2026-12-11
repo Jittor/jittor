@@ -183,6 +183,7 @@ PyObject* eager_autocast_order = nullptr;
 uint64 eager_binding_thread = 0;
 PyObject* eager_binary_fallback[6] = {};
 PyObject* eager_copy_fallback = nullptr;
+PyObject* eager_inplace_fallback[9] = {};
 PyObject* eager_getitem_fallback = nullptr;
 PyObject* eager_mean_fallback = nullptr;
 bool eager_mean_checked = false;
@@ -193,6 +194,7 @@ PyObject* stack_attr_key = nullptr;
 PyObject* fast_getitem_key = nullptr;
 PyObject* ext_mutable_key = nullptr;
 PyObject* cat_dim_key = nullptr;
+PyObject* alpha_kw_key = nullptr;
 PyObject* rotate_half_key = nullptr;
 PyObject* rope_sin_key = nullptr;
 PyObject* add_offers[2] = {};
@@ -666,6 +668,73 @@ PyObject* eager_copy_call(PyObject* self, PyObject* const* args, Py_ssize_t n, P
     return PyObject_Vectorcall(method.obj, args, size_t(n), keywords);
 }
 
+template <int OpCode, int FallbackSlot>
+PyObject* eager_inplace_call(PyObject* self, PyObject* const* args, Py_ssize_t n, PyObject* keywords) {
+    if (PREDICT_BRANCH_NOT_TAKEN(!eager_mean_checked)) install_eager_mean_if_ready();
+    if (Py_TYPE(self) == reinterpret_cast<PyTypeObject*>(eager_tensor_type)
+            && !graph_replay_stack_active()) {
+        PyObject* other_obj = nullptr;
+        PyObject* alpha_obj = nullptr;
+        bool args_ok = false;
+        if (n == 1 && !keywords) {
+            other_obj = args[0];
+            args_ok = true;
+        } else if constexpr (OpCode == 0 || OpCode == 1) {
+            if (n == 2 && !keywords) {
+                other_obj = args[0];
+                alpha_obj = args[1];
+                args_ok = true;
+            } else if (n == 1 && keywords && PyTuple_GET_SIZE(keywords) == 1
+                    && PyTuple_GET_ITEM(keywords, 0) == alpha_kw_key) {
+                other_obj = args[0];
+                alpha_obj = args[1];
+                args_ok = true;
+            }
+        }
+        if (args_ok) {
+            double alpha = 1.0;
+            bool alpha_is_int = true;
+            int64_t alpha_i64 = 1;
+            bool alpha_ok = true;
+            if (alpha_obj) {
+                if (!PyBool_Check(alpha_obj) && PyLong_CheckExact(alpha_obj)) {
+                    int ovf = 0;
+                    long long v = PyLong_AsLongLongAndOverflow(alpha_obj, &ovf);
+                    if (ovf != 0 || PyErr_Occurred()) {
+                        PyErr_Clear();
+                        alpha_ok = false;
+                    } else {
+                        alpha_i64 = static_cast<int64_t>(v);
+                        alpha = static_cast<double>(v);
+                        alpha_is_int = true;
+                    }
+                } else if (PyFloat_CheckExact(alpha_obj)) {
+                    alpha = PyFloat_AS_DOUBLE(alpha_obj);
+                    alpha_is_int = false;
+                } else {
+                    alpha_ok = false;
+                }
+            }
+            if (alpha_ok) {
+                try {
+                    GraphEntryScope entry{true};
+                    if (cuda_fast_inplace_arith_impl(
+                            self, other_obj, alpha, alpha_is_int, alpha_i64, OpCode)) {
+                        Py_INCREF(self);
+                        return self;
+                    }
+                } catch (const std::exception& error) {
+                    if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+                    return nullptr;
+                }
+            }
+        }
+    }
+    PyObjHolder method(PyMethod_New(eager_inplace_fallback[FallbackSlot], self));
+    if (!method.obj) return nullptr;
+    return PyObject_Vectorcall(method.obj, args, size_t(n), keywords);
+}
+
 #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
 // Match a pending 1-op or 2-op float32 scalar affine chain on a finished
 // contiguous CUDA tensor (e.g. `src * a + b`, `src * a`, `src + b`, `b - src * a`).
@@ -750,7 +819,6 @@ PyObject* eager_mean_call(PyObject* self, PyObject* const* args, Py_ssize_t n, P
             && !save_mem && !profiler_enable
             && !graph_capture_active() && !state_capture_active()
             && async_exec_inflight.load(std::memory_order_acquire) == 0
-            && step_trace_mode.load(std::memory_order_relaxed) == 0
             && runtime_flag_cuda_kernel_math() == "strict") {
         try {
             GraphEntryScope entry{true};
@@ -775,6 +843,7 @@ PyObject* eager_mean_call(PyObject* self, PyObject* const* args, Py_ssize_t n, P
                         && (!holder->view || v->storage_offset_bytes == 0)) {
                     FastEagerCudaScope scope(cur_dev, true);
                     VarPtr out_mean = alloc_cuda_var({}, ns_float32, cur_dev, true);
+                    StepTraceDirectOpScope trace("eager_mean", cur_dev, out_mean->size);
                     if (fast_mean_nvrtc_launch_mean(
                             static_cast<const float*>(v->mem_ptr),
                             static_cast<float*>(out_mean->mem_ptr),
@@ -790,6 +859,8 @@ PyObject* eager_mean_call(PyObject* self, PyObject* const* args, Py_ssize_t n, P
                         FastEagerCudaScope scope(cur_dev, true);
                         VarPtr out_y = alloc_cuda_var(v->shape, ns_float32, cur_dev, false);
                         VarPtr out_mean = alloc_cuda_var({}, ns_float32, cur_dev, true);
+                        StepTraceDirectOpScope trace(
+                            "eager_affine_mean", cur_dev, out_y->size + out_mean->size);
                         if (fast_mean_nvrtc_launch_affine_mean(
                                 static_cast<const float*>(src->mem_ptr),
                                 static_cast<float*>(out_y->mem_ptr),
@@ -910,6 +981,7 @@ PyObject* compat_eager_arithmetic(PyObject* tensor_type, PyObject* operators,
         "_jt_pointwise_sigmoid_mul", "_jt_plain_ln", "_jt_interleaved_rope"};
     if (!cat_dim_key) {
         cat_dim_key = PyUnicode_InternFromString("dim");
+        alpha_kw_key = PyUnicode_InternFromString("alpha");
         stack_attr_key = PyUnicode_InternFromString("stack");
         fast_getitem_key = PyUnicode_InternFromString("_fast_getitem");
         ext_mutable_key = PyUnicode_InternFromString("_jittor_torch_ext_mutable");
@@ -951,6 +1023,27 @@ PyObject* compat_eager_arithmetic(PyObject* tensor_type, PyObject* operators,
             replace_reference(eager_copy_fallback, existing_copy);
             PyObjHolder descr(PyDescr_NewMethod(ttype, &copy_method));
             if (PyObject_SetAttrString(tensor_type, "copy_", descr.obj) < 0) return nullptr;
+        }
+        static PyMethodDef inplace_methods[9] = {
+            {"add_",       reinterpret_cast<PyCFunction>(eager_inplace_call<0, 0>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+            {"__iadd__",   reinterpret_cast<PyCFunction>(eager_inplace_call<0, 1>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+            {"sub_",       reinterpret_cast<PyCFunction>(eager_inplace_call<1, 2>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+            {"__isub__",   reinterpret_cast<PyCFunction>(eager_inplace_call<1, 3>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+            {"mul_",       reinterpret_cast<PyCFunction>(eager_inplace_call<2, 4>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+            {"multiply_",  reinterpret_cast<PyCFunction>(eager_inplace_call<2, 5>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+            {"__imul__",   reinterpret_cast<PyCFunction>(eager_inplace_call<2, 6>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+            {"div_",       reinterpret_cast<PyCFunction>(eager_inplace_call<3, 7>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+            {"__itruediv__", reinterpret_cast<PyCFunction>(eager_inplace_call<3, 8>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+        };
+        for (int i = 0; i < 9; ++i) {
+            PyObject* existing_ip = PyDict_GetItemString(ttype->tp_dict, inplace_methods[i].ml_name);
+            if (existing_ip && !(Py_TYPE(existing_ip) == &PyMethodDescr_Type
+                    && reinterpret_cast<PyMethodDescrObject*>(existing_ip)->d_method == &inplace_methods[i])) {
+                replace_reference(eager_inplace_fallback[i], existing_ip);
+                PyObjHolder descr(PyDescr_NewMethod(ttype, &inplace_methods[i]));
+                if (PyObject_SetAttrString(tensor_type, inplace_methods[i].ml_name, descr.obj) < 0)
+                    return nullptr;
+            }
         }
         PyObject* existing_getitem = PyDict_GetItemString(ttype->tp_dict, "__getitem__");
         if (existing_getitem && !(Py_TYPE(existing_getitem) == &PyMethodDescr_Type

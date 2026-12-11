@@ -24,17 +24,17 @@ __global__ __launch_bounds__(256) void k_fast_unary_16f_vec8(
         uint4 r;
         float f0, f1;
         unpack_pair_16f<IS_BF16>(v.x, f0, f1);
-        r.x = pack_pair_16f<IS_BF16>(apply_unary_f32<OP>(f0, p0, p1, flags),
-                                     apply_unary_f32<OP>(f1, p0, p1, flags));
+        r.x = pack_pair_16f<IS_BF16>(apply_unary_f32<OP, true>(f0, p0, p1, flags),
+                                     apply_unary_f32<OP, true>(f1, p0, p1, flags));
         unpack_pair_16f<IS_BF16>(v.y, f0, f1);
-        r.y = pack_pair_16f<IS_BF16>(apply_unary_f32<OP>(f0, p0, p1, flags),
-                                     apply_unary_f32<OP>(f1, p0, p1, flags));
+        r.y = pack_pair_16f<IS_BF16>(apply_unary_f32<OP, true>(f0, p0, p1, flags),
+                                     apply_unary_f32<OP, true>(f1, p0, p1, flags));
         unpack_pair_16f<IS_BF16>(v.z, f0, f1);
-        r.z = pack_pair_16f<IS_BF16>(apply_unary_f32<OP>(f0, p0, p1, flags),
-                                     apply_unary_f32<OP>(f1, p0, p1, flags));
+        r.z = pack_pair_16f<IS_BF16>(apply_unary_f32<OP, true>(f0, p0, p1, flags),
+                                     apply_unary_f32<OP, true>(f1, p0, p1, flags));
         unpack_pair_16f<IS_BF16>(v.w, f0, f1);
-        r.w = pack_pair_16f<IS_BF16>(apply_unary_f32<OP>(f0, p0, p1, flags),
-                                     apply_unary_f32<OP>(f1, p0, p1, flags));
+        r.w = pack_pair_16f<IS_BF16>(apply_unary_f32<OP, true>(f0, p0, p1, flags),
+                                     apply_unary_f32<OP, true>(f1, p0, p1, flags));
         y8[i] = r;
     }
 }
@@ -51,11 +51,11 @@ __global__ __launch_bounds__(256) void k_fast_unary_16f_vec4(
         uint2 r;
         float f0, f1;
         unpack_pair_16f<IS_BF16>(v.x, f0, f1);
-        r.x = pack_pair_16f<IS_BF16>(apply_unary_f32<OP>(f0, p0, p1, flags),
-                                     apply_unary_f32<OP>(f1, p0, p1, flags));
+        r.x = pack_pair_16f<IS_BF16>(apply_unary_f32<OP, true>(f0, p0, p1, flags),
+                                     apply_unary_f32<OP, true>(f1, p0, p1, flags));
         unpack_pair_16f<IS_BF16>(v.y, f0, f1);
-        r.y = pack_pair_16f<IS_BF16>(apply_unary_f32<OP>(f0, p0, p1, flags),
-                                     apply_unary_f32<OP>(f1, p0, p1, flags));
+        r.y = pack_pair_16f<IS_BF16>(apply_unary_f32<OP, true>(f0, p0, p1, flags),
+                                     apply_unary_f32<OP, true>(f1, p0, p1, flags));
         y4[i] = r;
     }
 }
@@ -70,8 +70,8 @@ __global__ void k_fast_unary_16f_vec2(
          i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
         float f0, f1;
         unpack_pair_16f<IS_BF16>(x2[i], f0, f1);
-        f0 = apply_unary_f32<OP>(f0, p0, p1, flags);
-        f1 = apply_unary_f32<OP>(f1, p0, p1, flags);
+        f0 = apply_unary_f32<OP, true>(f0, p0, p1, flags);
+        f1 = apply_unary_f32<OP, true>(f1, p0, p1, flags);
         y2[i] = pack_pair_16f<IS_BF16>(f0, f1);
     }
 }
@@ -85,7 +85,7 @@ __global__ void k_fast_unary_16f_scalar(
          i < n;
          i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
         float f = IS_BF16 ? bf16_bits_to_f32(x[i]) : fp16_bits_to_f32(x[i]);
-        f = apply_unary_f32<OP>(f, p0, p1, flags);
+        f = apply_unary_f32<OP, true>(f, p0, p1, flags);
         y[i] = IS_BF16 ? f32_to_bf16_bits(f) : f32_to_fp16_bits(f);
     }
 }
@@ -821,6 +821,271 @@ void cuda_fast_prelu(
     } else if (dtype_id == 2) {
         if (per_channel) k_prelu_t<2, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, w, out, n, C, inner);
         else             k_prelu_t<2, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, w, out, n, C, inner);
+    }
+    checkCudaErrors(cudaGetLastError());
+}
+
+// ---- P1-3: Direct stream-ordered vectorized in-place scalar/tensor arithmetic ----
+namespace {
+
+template <int OP>
+__device__ __forceinline__ float eval_ip_f32(float a, float b) {
+    if constexpr (OP == 0) return a + b;
+    else if constexpr (OP == 1) return a - b;
+    else if constexpr (OP == 2) return a * b;
+    else return a / b;
+}
+
+template <int OP, typename IntT>
+__device__ __forceinline__ IntT eval_ip_int(IntT a, IntT b) {
+    if constexpr (OP == 0) return a + b;
+    else if constexpr (OP == 1) return a - b;
+    else return a * b;
+}
+
+template <int OP>
+__global__ __launch_bounds__(256) void k_ip_scalar_f32_vec4(float* __restrict__ p, float s, int64_t n) {
+    int64_t n4 = n >> 2;
+    float4* p4 = reinterpret_cast<float4*>(p);
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n4; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        float4 v = p4[i];
+        v.x = eval_ip_f32<OP>(v.x, s);
+        v.y = eval_ip_f32<OP>(v.y, s);
+        v.z = eval_ip_f32<OP>(v.z, s);
+        v.w = eval_ip_f32<OP>(v.w, s);
+        p4[i] = v;
+    }
+    int64_t tail = (n4 << 2) + static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (tail < n) p[tail] = eval_ip_f32<OP>(p[tail], s);
+}
+
+template <int OP, bool IS_BF16>
+__global__ __launch_bounds__(256) void k_ip_scalar_16f_vec8(uint16_t* __restrict__ p, float s, int64_t n) {
+    int64_t n8 = n >> 3;
+    uint4* p8 = reinterpret_cast<uint4*>(p);
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n8; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        uint4 v = p8[i];
+        float a, b;
+        unpack_pair_16f<IS_BF16>(v.x, a, b); v.x = pack_pair_16f<IS_BF16>(eval_ip_f32<OP>(a, s), eval_ip_f32<OP>(b, s));
+        unpack_pair_16f<IS_BF16>(v.y, a, b); v.y = pack_pair_16f<IS_BF16>(eval_ip_f32<OP>(a, s), eval_ip_f32<OP>(b, s));
+        unpack_pair_16f<IS_BF16>(v.z, a, b); v.z = pack_pair_16f<IS_BF16>(eval_ip_f32<OP>(a, s), eval_ip_f32<OP>(b, s));
+        unpack_pair_16f<IS_BF16>(v.w, a, b); v.w = pack_pair_16f<IS_BF16>(eval_ip_f32<OP>(a, s), eval_ip_f32<OP>(b, s));
+        p8[i] = v;
+    }
+    int64_t tail = (n8 << 3) + static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (tail < n) {
+        float v = IS_BF16 ? bf16_bits_to_f32(p[tail]) : fp16_bits_to_f32(p[tail]);
+        float r = eval_ip_f32<OP>(v, s);
+        p[tail] = IS_BF16 ? f32_to_bf16_bits(r) : f32_to_fp16_bits(r);
+    }
+}
+
+template <int OP, int DTYPE>
+__global__ __launch_bounds__(256) void k_ip_scalar_fp(void* __restrict__ p, float s, int64_t n) {
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        store_elem_f32<DTYPE>(p, i, eval_ip_f32<OP>(load_elem_f32<DTYPE>(p, i), s));
+    }
+}
+
+template <int OP, typename IntT>
+__global__ __launch_bounds__(256) void k_ip_scalar_int(IntT* __restrict__ p, IntT s, int64_t n) {
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        p[i] = eval_ip_int<OP>(p[i], s);
+    }
+}
+
+template <int OP, int HAS_ALPHA>
+__device__ __forceinline__ float eval_ip_bin_f32(float a, float b, float alpha) {
+    if constexpr (OP == 0) return HAS_ALPHA ? (a + b * alpha) : (a + b);
+    else if constexpr (OP == 1) return HAS_ALPHA ? (a - b * alpha) : (a - b);
+    else if constexpr (OP == 2) return a * b;
+    else return a / b;
+}
+
+template <int OP, int HAS_ALPHA, typename IntT>
+__device__ __forceinline__ IntT eval_ip_bin_int(IntT a, IntT b, IntT alpha) {
+    if constexpr (OP == 0) return HAS_ALPHA ? (a + b * alpha) : (a + b);
+    else if constexpr (OP == 1) return HAS_ALPHA ? (a - b * alpha) : (a - b);
+    else return a * b;
+}
+
+template <int OP, int HAS_ALPHA>
+__global__ __launch_bounds__(256) void k_ip_tensor_f32_vec4(
+    float* dst, const float* src, float alpha, int64_t n
+) {
+    int64_t n4 = n >> 2;
+    float4* d4 = reinterpret_cast<float4*>(dst);
+    const float4* s4 = reinterpret_cast<const float4*>(src);
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n4; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        float4 a = d4[i];
+        float4 b = s4[i];
+        a.x = eval_ip_bin_f32<OP, HAS_ALPHA>(a.x, b.x, alpha);
+        a.y = eval_ip_bin_f32<OP, HAS_ALPHA>(a.y, b.y, alpha);
+        a.z = eval_ip_bin_f32<OP, HAS_ALPHA>(a.z, b.z, alpha);
+        a.w = eval_ip_bin_f32<OP, HAS_ALPHA>(a.w, b.w, alpha);
+        d4[i] = a;
+    }
+    int64_t tail = (n4 << 2) + static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (tail < n) dst[tail] = eval_ip_bin_f32<OP, HAS_ALPHA>(dst[tail], src[tail], alpha);
+}
+
+template <int OP, int HAS_ALPHA, bool IS_BF16>
+__global__ __launch_bounds__(256) void k_ip_tensor_16f_vec8(
+    uint16_t* dst, const uint16_t* src, float alpha, int64_t n
+) {
+    int64_t n8 = n >> 3;
+    uint4* d8 = reinterpret_cast<uint4*>(dst);
+    const uint4* s8 = reinterpret_cast<const uint4*>(src);
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n8; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        uint4 av = d8[i];
+        uint4 bv = s8[i];
+        float a0, a1, b0, b1;
+        unpack_pair_16f<IS_BF16>(av.x, a0, a1); unpack_pair_16f<IS_BF16>(bv.x, b0, b1);
+        av.x = pack_pair_16f<IS_BF16>(eval_ip_bin_f32<OP, HAS_ALPHA>(a0, b0, alpha), eval_ip_bin_f32<OP, HAS_ALPHA>(a1, b1, alpha));
+        unpack_pair_16f<IS_BF16>(av.y, a0, a1); unpack_pair_16f<IS_BF16>(bv.y, b0, b1);
+        av.y = pack_pair_16f<IS_BF16>(eval_ip_bin_f32<OP, HAS_ALPHA>(a0, b0, alpha), eval_ip_bin_f32<OP, HAS_ALPHA>(a1, b1, alpha));
+        unpack_pair_16f<IS_BF16>(av.z, a0, a1); unpack_pair_16f<IS_BF16>(bv.z, b0, b1);
+        av.z = pack_pair_16f<IS_BF16>(eval_ip_bin_f32<OP, HAS_ALPHA>(a0, b0, alpha), eval_ip_bin_f32<OP, HAS_ALPHA>(a1, b1, alpha));
+        unpack_pair_16f<IS_BF16>(av.w, a0, a1); unpack_pair_16f<IS_BF16>(bv.w, b0, b1);
+        av.w = pack_pair_16f<IS_BF16>(eval_ip_bin_f32<OP, HAS_ALPHA>(a0, b0, alpha), eval_ip_bin_f32<OP, HAS_ALPHA>(a1, b1, alpha));
+        d8[i] = av;
+    }
+    int64_t tail = (n8 << 3) + static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (tail < n) {
+        float a = IS_BF16 ? bf16_bits_to_f32(dst[tail]) : fp16_bits_to_f32(dst[tail]);
+        float b = IS_BF16 ? bf16_bits_to_f32(src[tail]) : fp16_bits_to_f32(src[tail]);
+        float r = eval_ip_bin_f32<OP, HAS_ALPHA>(a, b, alpha);
+        dst[tail] = IS_BF16 ? f32_to_bf16_bits(r) : f32_to_fp16_bits(r);
+    }
+}
+
+template <int OP, int HAS_ALPHA, int DTYPE>
+__global__ __launch_bounds__(256) void k_ip_tensor_fp(
+    void* dst, const void* src, float alpha, int64_t n
+) {
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        float a = load_elem_f32<DTYPE>(dst, i);
+        float b = load_elem_f32<DTYPE>(src, i);
+        store_elem_f32<DTYPE>(dst, i, eval_ip_bin_f32<OP, HAS_ALPHA>(a, b, alpha));
+    }
+}
+
+template <int OP, int HAS_ALPHA, typename IntT>
+__global__ __launch_bounds__(256) void k_ip_tensor_int(
+    IntT* dst, const IntT* src, IntT alpha, int64_t n
+) {
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        dst[i] = eval_ip_bin_int<OP, HAS_ALPHA>(dst[i], src[i], alpha);
+    }
+}
+
+template <int OP>
+static void dispatch_ip_scalar(void* dst, double val, int64_t val_i64, int64_t n, int dtype_id) {
+    if (dtype_id == 0) {
+        float s = static_cast<float>(val);
+        if (is_aligned16(dst)) {
+            int blocks = grid_blocks(std::max<int64_t>(1, (n + 3) >> 2));
+            k_ip_scalar_f32_vec4<OP><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<float*>(dst), s, n);
+        } else {
+            k_ip_scalar_fp<OP, 0><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(dst, s, n);
+        }
+    } else if (dtype_id == 1 || dtype_id == 2) {
+        float s = static_cast<float>(val);
+        if (is_aligned16(dst)) {
+            int blocks = grid_blocks(std::max<int64_t>(1, (n + 7) >> 3));
+            if (dtype_id == 2) k_ip_scalar_16f_vec8<OP, true><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<uint16_t*>(dst), s, n);
+            else               k_ip_scalar_16f_vec8<OP, false><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<uint16_t*>(dst), s, n);
+        } else {
+            if (dtype_id == 2) k_ip_scalar_fp<OP, 2><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(dst, s, n);
+            else               k_ip_scalar_fp<OP, 1><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(dst, s, n);
+        }
+    } else if constexpr (OP < 3) {
+        if (dtype_id == 3) {
+            k_ip_scalar_int<OP, int32_t><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(
+                static_cast<int32_t*>(dst), static_cast<int32_t>(val_i64), n);
+        } else if (dtype_id == 4) {
+            k_ip_scalar_int<OP, int64_t><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(
+                static_cast<int64_t*>(dst), val_i64, n);
+        }
+    }
+}
+
+template <int OP, int HAS_ALPHA>
+static void dispatch_ip_tensor_ha(void* dst, const void* src, double alpha, int64_t alpha_i64, int64_t n, int dtype_id) {
+    if (dtype_id == 0) {
+        float af = static_cast<float>(alpha);
+        if (is_aligned16(dst) && is_aligned16(src)) {
+            int blocks = grid_blocks(std::max<int64_t>(1, (n + 3) >> 2));
+            k_ip_tensor_f32_vec4<OP, HAS_ALPHA><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                static_cast<float*>(dst), static_cast<const float*>(src), af, n);
+        } else {
+            k_ip_tensor_fp<OP, HAS_ALPHA, 0><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(dst, src, af, n);
+        }
+    } else if (dtype_id == 1 || dtype_id == 2) {
+        float af = static_cast<float>(alpha);
+        if (is_aligned16(dst) && is_aligned16(src)) {
+            int blocks = grid_blocks(std::max<int64_t>(1, (n + 7) >> 3));
+            if (dtype_id == 2) k_ip_tensor_16f_vec8<OP, HAS_ALPHA, true><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<uint16_t*>(dst), static_cast<const uint16_t*>(src), af, n);
+            else               k_ip_tensor_16f_vec8<OP, HAS_ALPHA, false><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<uint16_t*>(dst), static_cast<const uint16_t*>(src), af, n);
+        } else {
+            if (dtype_id == 2) k_ip_tensor_fp<OP, HAS_ALPHA, 2><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(dst, src, af, n);
+            else               k_ip_tensor_fp<OP, HAS_ALPHA, 1><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(dst, src, af, n);
+        }
+    } else if constexpr (OP < 3) {
+        if (dtype_id == 3) {
+            k_ip_tensor_int<OP, HAS_ALPHA, int32_t><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(
+                static_cast<int32_t*>(dst), static_cast<const int32_t*>(src), static_cast<int32_t>(alpha_i64), n);
+        } else if (dtype_id == 4) {
+            k_ip_tensor_int<OP, HAS_ALPHA, int64_t><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(
+                static_cast<int64_t*>(dst), static_cast<const int64_t*>(src), alpha_i64, n);
+        }
+    }
+}
+
+template <int OP>
+static void dispatch_ip_tensor(void* dst, const void* src, double alpha, int64_t alpha_i64, int64_t n, int dtype_id) {
+    if constexpr (OP == 0 || OP == 1) {
+        const bool is_one = (dtype_id >= 3) ? (alpha_i64 == 1) : (alpha == 1.0);
+        if (is_one) dispatch_ip_tensor_ha<OP, 0>(dst, src, alpha, alpha_i64, n, dtype_id);
+        else        dispatch_ip_tensor_ha<OP, 1>(dst, src, alpha, alpha_i64, n, dtype_id);
+    } else {
+        dispatch_ip_tensor_ha<OP, 0>(dst, src, 1.0, 1, n, dtype_id);
+    }
+}
+
+} // namespace
+
+void cuda_fast_inplace_scalar(
+    FastInplaceOp op, void* dst, double val, int64_t val_i64, int64_t n, int dtype_id
+) {
+    if (n <= 0) return;
+    switch (op) {
+        case FastInplaceOp::Add: dispatch_ip_scalar<0>(dst, val, val_i64, n, dtype_id); break;
+        case FastInplaceOp::Sub: dispatch_ip_scalar<1>(dst, val, val_i64, n, dtype_id); break;
+        case FastInplaceOp::Mul: dispatch_ip_scalar<2>(dst, val, val_i64, n, dtype_id); break;
+        case FastInplaceOp::Div: dispatch_ip_scalar<3>(dst, val, val_i64, n, dtype_id); break;
+    }
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_fast_inplace_tensor(
+    FastInplaceOp op, void* dst, const void* src, double alpha, int64_t alpha_i64,
+    int64_t n, int dtype_id
+) {
+    if (n <= 0) return;
+    switch (op) {
+        case FastInplaceOp::Add: dispatch_ip_tensor<0>(dst, src, alpha, alpha_i64, n, dtype_id); break;
+        case FastInplaceOp::Sub: dispatch_ip_tensor<1>(dst, src, alpha, alpha_i64, n, dtype_id); break;
+        case FastInplaceOp::Mul: dispatch_ip_tensor<2>(dst, src, alpha, alpha_i64, n, dtype_id); break;
+        case FastInplaceOp::Div: dispatch_ip_tensor<3>(dst, src, alpha, alpha_i64, n, dtype_id); break;
     }
     checkCudaErrors(cudaGetLastError());
 }

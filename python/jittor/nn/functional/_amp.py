@@ -21,6 +21,23 @@ float32 propagated into the layer norms and linears behind them -- that is the
 """
 
 import jittor as jt
+from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+
+
+def align_mixed_float_operands(a, b):
+    """Align a mixed floating pair without recasting an operand that already
+    has the target dtype (preserving views such as channels-last activations)."""
+    if a.dtype == b.dtype:
+        return a, b, False
+    from .matrix import _mixed_float_compute_dtype
+    target = _mixed_float_compute_dtype(a, b)
+    if target is None:
+        return a, b, False
+    if _jittor_dtype_name(a.dtype) != target:
+        a = a.cast(target)
+    if _jittor_dtype_name(b.dtype) != target:
+        b = b.cast(target)
+    return a, b, True
 
 
 def prefers_half():

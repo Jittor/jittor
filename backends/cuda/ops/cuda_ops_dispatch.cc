@@ -7,7 +7,9 @@
 // operators under backends/cuda/ops/. Frontends dispatch through the backend-
 // neutral BackendOpSlot table (src/ops/backend_dispatch.{h,cc}).
 
+#include <algorithm>
 #include <limits>
+#include <unordered_set>
 #include "ops/backend_dispatch.h"
 #include "bindings/pyjt/py_converter.h"
 #include "core/var.h"
@@ -241,6 +243,132 @@ PyObject* cuda_dispatch_nll_loss(PyObject* const* args, Py_ssize_t nargs) {
     if (nargs >= 4 && !parse_int(args[3], red_mode)) return nullptr;
     static auto ctor = op_constructor<VarPtr, Var*, Var*, int64, int>("fast_nll_loss");
     return wrap_one(ctor(x->grad_input(), t->grad_input(), ignore_idx, red_mode));
+}
+
+PyObject* cuda_dispatch_cross_entropy(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs < 2 || nargs > 7) return nullptr;
+    VarHolder* x = check_cuda_vh(args[0], kDtypeFloat3);
+    VarHolder* t = check_cuda_vh(args[1], kDtypeInt32_64);
+    if (!x || !t || !same_cuda_device(x->var, t->var)) return nullptr;
+    if (x->var->shape.size() != 2 || x->var->shape[0] <= 0 || x->var->shape[1] <= 0)
+        return nullptr;
+    // Overload 1: (x, target, has_ignore=True, ignore_idx=-100, red_mode=2, out_f32=False)
+    // Overload 2: (x, target, weight, has_ignore=True, ignore_idx=-100, red_mode=2, out_f32=False)
+    if (nargs >= 3 && PyObject_TypeCheck(args[2], &PyjtVarHolder.ht_type)) {
+        VarHolder* w = check_cuda_vh(args[2], kDtypeFloat3);
+        if (!w || w->var->dtype() != x->var->dtype() || !same_cuda_device(x->var, w->var))
+            return nullptr;
+        if (!runtime_flag_no_grad() && !w->var->is_stop_grad() && !w->var->flag(VarFlags::_requires_grad_disabled))
+            return nullptr;
+        bool has_ignore = true;
+        int64 ignore_idx = -100;
+        int red_mode = 2;
+        bool out_f32 = false;
+        if (nargs >= 4 && !parse_bool(args[3], has_ignore)) return nullptr;
+        if (nargs >= 5 && !parse_int64(args[4], ignore_idx)) return nullptr;
+        if (nargs >= 6 && !parse_int(args[5], red_mode)) return nullptr;
+        if (nargs >= 7 && !parse_bool(args[6], out_f32)) return nullptr;
+        static auto ctor = op_constructor<vector<VarPtr>, Var*, Var*, Var*, bool, int64, int, bool>("fast_cross_entropy");
+        auto res = ctor(x->grad_input(), t->grad_input(), w->grad_input(), has_ignore, ignore_idx, red_mode, out_f32);
+        return wrap_one(move(res[0]));
+    }
+    if (nargs > 6) return nullptr;
+    bool has_ignore = true;
+    int64 ignore_idx = -100;
+    int red_mode = 2;
+    bool out_f32 = false;
+    if (nargs >= 3 && !parse_bool(args[2], has_ignore)) return nullptr;
+    if (nargs >= 4 && !parse_int64(args[3], ignore_idx)) return nullptr;
+    if (nargs >= 5 && !parse_int(args[4], red_mode)) return nullptr;
+    if (nargs >= 6 && !parse_bool(args[5], out_f32)) return nullptr;
+    static auto ctor = op_constructor<vector<VarPtr>, Var*, Var*, bool, int64, int, bool>("fast_cross_entropy");
+    auto res = ctor(x->grad_input(), t->grad_input(), has_ignore, ignore_idx, red_mode, out_f32);
+    return wrap_one(move(res[0]));
+}
+
+PyObject* cuda_dispatch_multi_tensor_l2_norm(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs < 1 || nargs > 3) return nullptr;
+    PyObject* seq = args[0];
+    bool is_list = PyList_Check(seq);
+    bool is_tuple = PyTuple_Check(seq);
+    if (!is_list && !is_tuple) return nullptr;
+    Py_ssize_t len = is_list ? PyList_GET_SIZE(seq) : PyTuple_GET_SIZE(seq);
+    if (len <= 0) return nullptr;
+    bool out_is_f64 = false;
+    bool take_sqrt = true;
+    if (nargs >= 2 && !parse_bool(args[1], out_is_f64)) return nullptr;
+    if (nargs >= 3 && !parse_bool(args[2], take_sqrt)) return nullptr;
+    auto grad_off = [](const Var* v) {
+        return v->is_stop_grad() || v->flag(VarFlags::_requires_grad_disabled);
+    };
+    const bool no_grad_now = runtime_flag_no_grad();
+    vector<Var*> vars;
+    vars.reserve(static_cast<size_t>(len));
+    Var* first = nullptr;
+    for (Py_ssize_t i = 0; i < len; ++i) {
+        PyObject* item = is_list ? PyList_GET_ITEM(seq, i) : PyTuple_GET_ITEM(seq, i);
+        VarHolder* vh = check_cuda_vh(item, kDtypeFloat4);
+        if (!vh || !vh->var->is_contiguous()) return nullptr;
+        if (!no_grad_now && !grad_off(vh->var)) return nullptr;
+        if (!first) first = vh->var;
+        else if (!same_cuda_device(first, vh->var)) return nullptr;
+        vars.push_back(vh->var);
+    }
+    static auto ctor = op_constructor<VarPtr, vector<Var*>&&, bool, bool>("fast_multi_tensor_l2_norm");
+    return wrap_one(ctor(move(vars), out_is_f64, take_sqrt));
+}
+
+PyObject* cuda_dispatch_multi_tensor_clip_scale(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs < 3 || nargs > 4) return nullptr;
+    PyObject* seq = args[0];
+    bool is_list = PyList_Check(seq);
+    bool is_tuple = PyTuple_Check(seq);
+    if (!is_list && !is_tuple) return nullptr;
+    Py_ssize_t len = is_list ? PyList_GET_SIZE(seq) : PyTuple_GET_SIZE(seq);
+    if (len <= 0) return nullptr;
+    VarHolder* tn = check_cuda_vh(args[1], kDtypeFloat4);
+    if (!tn || tn->var->num != 1) return nullptr;
+    double max_norm = 0.0;
+    double eps = 1e-6;
+    if (!parse_double(args[2], max_norm)) return nullptr;
+    if (nargs >= 4 && !parse_double(args[3], eps)) return nullptr;
+    auto grad_off = [](const Var* v) {
+        return v->is_stop_grad() || v->flag(VarFlags::_requires_grad_disabled);
+    };
+    const bool no_grad_now = runtime_flag_no_grad();
+    if (!no_grad_now && !grad_off(tn->var)) return nullptr;
+
+    vector<Var*> vars;
+    vars.reserve(static_cast<size_t>(len));
+    std::unordered_set<Var*> seen;
+    seen.reserve(static_cast<size_t>(len) * 2);
+    struct Span { uintptr_t lo, hi; };
+    vector<Span> spans;
+    spans.reserve(static_cast<size_t>(len));
+    for (Py_ssize_t i = 0; i < len; ++i) {
+        PyObject* item = is_list ? PyList_GET_ITEM(seq, i) : PyTuple_GET_ITEM(seq, i);
+        VarHolder* vh = check_cuda_vh(item, kDtypeFloat4);
+        if (!vh || vh->view || vh->views || !vh->var->is_contiguous()
+                || vh->var->flag(VarFlags::_kept)
+                || !same_cuda_device(tn->var, vh->var))
+            return nullptr;
+        if (!no_grad_now && !grad_off(vh->var)) return nullptr;
+        if (!seen.insert(vh->var).second) return nullptr;
+        if (vh->var->mem_ptr && vh->var->size > 0) {
+            uintptr_t lo = reinterpret_cast<uintptr_t>(vh->var->mem_ptr);
+            spans.push_back({lo, lo + static_cast<uintptr_t>(vh->var->size)});
+        }
+        vars.push_back(vh->var);
+    }
+    if (spans.size() > 1) {
+        std::sort(spans.begin(), spans.end(),
+                  [](const Span& a, const Span& b) { return a.lo < b.lo; });
+        for (size_t i = 1; i < spans.size(); ++i) {
+            if (spans[i - 1].hi > spans[i].lo) return nullptr;
+        }
+    }
+    static auto ctor = op_constructor<vector<VarPtr>, vector<Var*>&&, Var*, float64, float64>("fast_multi_tensor_clip_scale");
+    return wrap_many(ctor(move(vars), tn->var, max_norm, eps));
 }
 
 PyObject* cuda_dispatch_cosine_sim(PyObject* const* args, Py_ssize_t nargs) {
@@ -765,6 +893,9 @@ RegisterBackendOp reg_cuda_prelu        (BackendId::Cuda, BackendOpSlot::Prelu, 
 RegisterBackendOp reg_cuda_softmax      (BackendId::Cuda, BackendOpSlot::Softmax,      cuda_dispatch_softmax,       "fast_softmax",       kDtypeFloat3);
 RegisterBackendOp reg_cuda_loss         (BackendId::Cuda, BackendOpSlot::Loss,         cuda_dispatch_loss,          "fast_loss",          kDtypeFloat3);
 RegisterBackendOp reg_cuda_nll_loss     (BackendId::Cuda, BackendOpSlot::NllLoss,      cuda_dispatch_nll_loss,      "fast_nll_loss",      kDtypeFloat3);
+RegisterBackendOp reg_cuda_cross_entropy(BackendId::Cuda, BackendOpSlot::CrossEntropy, cuda_dispatch_cross_entropy, "fast_cross_entropy", kDtypeFloat3);
+RegisterBackendOp reg_cuda_mt_l2_norm   (BackendId::Cuda, BackendOpSlot::MultiTensorL2Norm,    cuda_dispatch_multi_tensor_l2_norm,    "fast_multi_tensor_l2_norm",    kDtypeFloat4, /*allow_amp=*/true);
+RegisterBackendOp reg_cuda_mt_clip_scale(BackendId::Cuda, BackendOpSlot::MultiTensorClipScale, cuda_dispatch_multi_tensor_clip_scale, "fast_multi_tensor_clip_scale", kDtypeFloat4, /*allow_amp=*/true);
 RegisterBackendOp reg_cuda_cosine_sim   (BackendId::Cuda, BackendOpSlot::CosineSim,    cuda_dispatch_cosine_sim,    "fast_cosine_sim",    kDtypeFloat3);
 RegisterBackendOp reg_cuda_layer_norm   (BackendId::Cuda, BackendOpSlot::LayerNorm,    cuda_dispatch_layer_norm,    "fast_layer_norm",    kDtypeFloat3);
 RegisterBackendOp reg_cuda_rms_norm     (BackendId::Cuda, BackendOpSlot::RmsNorm,      cuda_dispatch_rms_norm,      "fast_rms_norm",      kDtypeFloat3);

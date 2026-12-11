@@ -85,6 +85,13 @@ enum class FastBinaryOp : int {
     Remainder = 12,
 };
 
+enum class FastInplaceOp : int {
+    Add = 0,
+    Sub = 1,
+    Mul = 2,
+    Div = 3,
+};
+
 #if defined(IS_CUDA) && !defined(IS_COREX)
 
 EXTERN_LIB bool cuda_fast_row_product_f32(
@@ -262,6 +269,11 @@ EXTERN_LIB void cuda_fast_rms_norm(
     int64_t rows, int64_t hidden, float eps, int dtype_id,
     int round_before_weight = 1);
 
+EXTERN_LIB void cuda_fast_add_rms_norm(
+    const void* a, const void* b, const void* weight, void* y,
+    int64_t rows, int64_t hidden, float eps, int dtype_id,
+    int round_before_weight = 1);
+
 EXTERN_LIB void cuda_fast_silu(
     const void* x, void* y, int64_t n, int dtype_id);
 
@@ -350,6 +362,11 @@ EXTERN_LIB void cuda_fast_prelu(
 // dtype_id: 0=f32, 1=f16, 2=bf16, 3=i32, 4=i64, 5=bool
 EXTERN_LIB void cuda_fast_reduce_lastdim(
     const void* x, void* out, int64_t rows, int64_t width, int op, int dtype_id, int out_i64);
+
+// Non-last-dim contiguous block reduction: op 0=sum, 1=mean, 2=amax, 3=amin; dtype_id 0=f32,1=f16,2=bf16
+EXTERN_LIB void cuda_fast_reduce_strided(
+    const void* x, void* out, int64_t outer, int64_t dim_size, int64_t inner,
+    int op, int dtype_id);
 
 EXTERN_LIB void cuda_fast_var_std_lastdim_16f(
     const void* x, void* out, int64_t rows, int64_t width,
@@ -648,6 +665,59 @@ EXTERN_LIB void cuda_fast_pad_4d_bwd(
     int64_t N, int64_t C, int64_t H, int64_t W,
     int64_t pl, int64_t pr, int64_t pt, int64_t pb,
     int mode, int dtype_id);
+
+// ---- P1: Fused online cross_entropy (fwd + bwd), multi-tensor L2 norm & clip-scale,
+//      and direct stream-ordered inplace scalar/tensor arithmetic ----
+
+// Fused online cross_entropy forward:
+// saved_buf: nullptr (inference) or [3*N + 1] float32 buffer storing
+//   [row_max(N), row_logsum(N), row_weight(N), total_weight(1)].
+// temp_losses / temp_weights: nullptr when red_mode == 0; else [N] float32 scratch
+//   (temp_weights may alias saved_buf + 2*N when saved_buf != nullptr).
+EXTERN_LIB void cuda_fast_cross_entropy_fused_fwd(
+    const void* x, const void* target, int target_is_i64,
+    const void* weight, void* out,
+    float* saved_buf, float* temp_losses, float* temp_weights,
+    int64_t N, int64_t C, int has_ignore, int64_t ignore_idx,
+    int red_mode, int dtype_id, int out_f32, IndexFault* fault);
+
+// Fused 1-pass cross_entropy backward reading x + [3*N + 1] saved_buf directly
+// (zero (N, C) log_softmax or d_log_p intermediate buffers).
+EXTERN_LIB void cuda_fast_cross_entropy_fused_bwd(
+    const void* x, const void* target, int target_is_i64,
+    const float* saved_buf, const void* dout, int dout_dtype_id,
+    void* dx, int64_t N, int64_t C, int red_mode, int dtype_id);
+
+// Multi-tensor L2 squared-norm / L2 norm across arbitrary contiguous CUDA tensors
+// (dtype_ids per tensor: 0=f32, 1=f16, 2=bf16, 3=f64).
+// scratch_partials: at least (((count + 63) / 64) * 512) doubles (or floats if !out_is_f64).
+EXTERN_LIB void cuda_fast_multi_tensor_l2_norm(
+    const void* const* ptrs, const int64_t* numels, const uint8_t* dtype_ids, int count,
+    void* out, void* scratch_partials, int out_is_f64, int take_sqrt);
+
+// Multi-tensor in-place clip-scale: scales every tensor in-place by
+// clip_coef = min(max_norm / (total_norm + eps), 1.0) with GPU early-exit when coef >= 1.
+// norm_dtype_id: 0=f32, 1=f16, 2=bf16, 3=f64.
+EXTERN_LIB void cuda_fast_multi_tensor_clip_scale(
+    void* const* ptrs, const int64_t* numels, const uint8_t* dtype_ids, int count,
+    const void* total_norm_ptr, int norm_dtype_id, double max_norm, double eps);
+
+// Direct stream-ordered in-place scalar & tensor arithmetic
+// (dtype_id: 0=f32, 1=f16, 2=bf16, 3=i32, 4=i64).
+EXTERN_LIB void cuda_fast_inplace_scalar(
+    FastInplaceOp op, void* dst, double val, int64_t val_i64, int64_t n, int dtype_id);
+
+EXTERN_LIB void cuda_fast_inplace_tensor(
+    FastInplaceOp op, void* dst, const void* src, double alpha, int64_t alpha_i64,
+    int64_t n, int dtype_id);
+
+// Direct precompiled multi-tensor in-place CUDA AdamW update
+// (dtype_id: 0=f32, 1=f16, 2=bf16; step_val >= 1.0).
+EXTERN_LIB void cuda_fast_fused_adamw(
+    void* const* params, void* const* moments, void* const* variances,
+    const void* const* grads, const int64_t* numels, int count,
+    int dtype_id, double step_val, double lr, double beta1, double beta2,
+    double weight_decay, double eps);
 
 #endif
 

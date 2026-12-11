@@ -676,6 +676,17 @@ _BATCH_WRITE_PROTOCOL = (
 )
 
 
+def _optimizer_write_batch(targets, values):
+    from jittor._runtime import step_capture
+    if step_capture.active() or step_capture.tracing():
+        return False
+    with _optimizer_write_scope():
+        return _optimizer_update_many(targets, values)
+
+
+_optimizer_update._batch_commit = _optimizer_write_batch
+
+
 def _copy_(self, other, non_blocking=False):
     if getattr(self, "_torch_wrapper_meta", None) is not None:
         from ...wrapper_subclass import _w_copy_
@@ -3124,10 +3135,10 @@ def _split_silu_mul(left, right):
 
 
 def _read_broadcast_add_slice(tensor, other):
-    if (not isinstance(other, _NativeVar) or tensor.ndim != 3
-            or _jittor_dtype_name(tensor.dtype) != "float32"
+    if (tensor.placement_backend != 1 or not isinstance(other, _NativeVar)
+            or tensor.ndim != 3 or _jittor_dtype_name(tensor.dtype) != "float32"
             or tensor._storage_is_contiguous() or not _owner.jt.flags.no_grad
-            or _owner.jt.flags.amp_reg or tensor.placement_backend != 1):
+            or _owner.jt.flags.amp_reg):
         return tensor
     from jittor.ops.shape_ops import _pending_slice_of_float_add
 
@@ -3197,63 +3208,73 @@ def _silu_mul(left, right):
 
 
 def _tensor_mul(self, other):
-    gated = _split_silu_mul(self, other)
-    if gated is not None:
-        return gated
-    gated = _silu_mul(self, other)
-    if gated is not None:
-        return gated
-    gated = _gelu_mul(self, other)
-    if gated is not None:
-        return gated
-    gated = _pointwise_sigmoid_mul(self, other)
-    if gated is not None:
-        return gated
-    scalar = _cuda_scalar_multiply(self, other)
-    if scalar is not None:
-        return scalar
+    other_is_var = isinstance(other, _NativeVar)
+    has_tags = bool(self.__dict__) or (other_is_var and bool(other.__dict__))
+    if has_tags:
+        gated = _split_silu_mul(self, other)
+        if gated is not None:
+            return gated
+        gated = _silu_mul(self, other)
+        if gated is not None:
+            return gated
+        gated = _gelu_mul(self, other)
+        if gated is not None:
+            return gated
+        gated = _pointwise_sigmoid_mul(self, other)
+        if gated is not None:
+            return gated
+    if type(other) is float:
+        scalar = _cuda_scalar_multiply(self, other)
+        if scalar is not None:
+            return scalar
     if type(other) in (int, float) and _preserve_autocast_arithmetic():
         with _owner.jt.flag_scope(amp_reg=0):
             return _promoting_binary(self, other, '__mul__', False)
-    self = _read_broadcast_add_slice(self, other)
-    if isinstance(other, _NativeVar):
+    if self.placement_backend == 1 and other_is_var:
+        self = _read_broadcast_add_slice(self, other)
         other = _read_broadcast_add_slice(other, self)
     fast = _FAST_BINARY
     if fast is not None and not _autocast_state.order:
         out = fast(self, other, 4)
         if out is not None:
-            return _tag_rope_sin_mul(self, other, out)
-    return _tag_rope_sin_mul(self, other, _promoting_binary(self, other, '__mul__', False))
+            return _tag_rope_sin_mul(self, other, out) if has_tags else out
+    out = _promoting_binary(self, other, '__mul__', False)
+    return _tag_rope_sin_mul(self, other, out) if has_tags else out
 
 
 def _tensor_rmul(self, other):
-    gated = _split_silu_mul(other, self)
-    if gated is not None:
-        return gated
-    gated = _silu_mul(other, self)
-    if gated is not None:
-        return gated
-    gated = _gelu_mul(other, self)
-    if gated is not None:
-        return gated
-    gated = _pointwise_sigmoid_mul(other, self)
-    if gated is not None:
-        return gated
-    scalar = _cuda_scalar_multiply(self, other)
-    if scalar is not None:
-        return scalar
+    other_is_var = isinstance(other, _NativeVar)
+    has_tags = bool(self.__dict__) or (other_is_var and bool(other.__dict__))
+    if has_tags:
+        gated = _split_silu_mul(other, self)
+        if gated is not None:
+            return gated
+        gated = _silu_mul(other, self)
+        if gated is not None:
+            return gated
+        gated = _gelu_mul(other, self)
+        if gated is not None:
+            return gated
+        gated = _pointwise_sigmoid_mul(other, self)
+        if gated is not None:
+            return gated
+    if type(other) is float:
+        scalar = _cuda_scalar_multiply(self, other)
+        if scalar is not None:
+            return scalar
     if type(other) in (int, float) and _preserve_autocast_arithmetic():
         with _owner.jt.flag_scope(amp_reg=0):
             return _promoting_binary(self, other, '__rmul__', True)
-    self = _read_broadcast_add_slice(self, other)
-    if isinstance(other, _NativeVar):
+    if self.placement_backend == 1 and other_is_var:
+        self = _read_broadcast_add_slice(self, other)
         other = _read_broadcast_add_slice(other, self)
     fast = _FAST_BINARY
     if fast is not None and not _autocast_state.order:
         out = fast(self, other, 5)
         if out is not None:
-            return _tag_rope_sin_mul(other, self, out)
-    return _tag_rope_sin_mul(other, self, _promoting_binary(self, other, '__rmul__', True))
+            return _tag_rope_sin_mul(other, self, out) if has_tags else out
+    out = _promoting_binary(self, other, '__rmul__', True)
+    return _tag_rope_sin_mul(other, self, out) if has_tags else out
 
 
 def _tensor_floordiv(self, other):

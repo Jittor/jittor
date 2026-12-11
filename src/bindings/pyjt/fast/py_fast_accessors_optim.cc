@@ -1102,4 +1102,494 @@ PyObject* region_tensor_specs(PyObject* tensors) {
     return out.release();
 }
 
+bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta1,
+                                double beta2, double weight_decay, double eps) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (!runtime_flag_no_grad() || keep_graph || save_mem || profiler_enable
+            || step_trace_active()
+            || graph_capture_active() || state_capture_active()
+            || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
+            || async_exec_inflight.load(std::memory_order_acquire) != 0
+            || !PyList_CheckExact(active_entries))
+        return false;
+    const Py_ssize_t n = PyList_GET_SIZE(active_entries);
+    if (n <= 0) return false;
+
+    static PyObject* data_owner_key = PyUnicode_InternFromString("_torch_data_owner");
+    auto has_data_owner = [&](PyObject* obj) -> bool {
+        PyObject** d = _PyObject_GetDictPtr(obj);
+        return d && *d && PyDict_GetItem(*d, data_owner_key) != nullptr;
+    };
+
+    struct Entry {
+        VarHolder* ph;
+        VarHolder* mh;
+        VarHolder* vh;
+        void* p;
+        void* m;
+        void* v;
+        const void* g;
+        int64_t numel;
+        int64_t step;
+        int dtype_id;
+    };
+
+    // Snapshot references so GIL-free executor locks never observe mutated lists.
+    PyObjHolder entries_tuple(PyList_AsTuple(active_entries));
+    if (!entries_tuple.obj) {
+        PyErr_Clear();
+        return false;
+    }
+
+    vector<Entry> parsed;
+    parsed.reserve(static_cast<size_t>(n));
+    vector<Var*> written_vars;
+    written_vars.reserve(static_cast<size_t>(n) * 3);
+    std::unordered_set<const void*> written_ptrs;
+    written_ptrs.reserve(static_cast<size_t>(n) * 4);
+    int dev_id = -1;
+
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        PyObject* item = PyTuple_GET_ITEM(entries_tuple.obj, i);
+        if (!PyTuple_CheckExact(item) || PyTuple_GET_SIZE(item) != 5) return false;
+        PyObject* p_obj = PyTuple_GET_ITEM(item, 0);
+        PyObject* m_obj = PyTuple_GET_ITEM(item, 1);
+        PyObject* v_obj = PyTuple_GET_ITEM(item, 2);
+        PyObject* g_obj = PyTuple_GET_ITEM(item, 3);
+        PyObject* s_obj = PyTuple_GET_ITEM(item, 4);
+        if (!PyObject_TypeCheck(p_obj, &PyjtVarHolder.ht_type)
+                || !PyObject_TypeCheck(m_obj, &PyjtVarHolder.ht_type)
+                || !PyObject_TypeCheck(v_obj, &PyjtVarHolder.ht_type)
+                || !PyObject_TypeCheck(g_obj, &PyjtVarHolder.ht_type)
+                || !PyLong_Check(s_obj))
+            return false;
+        int overflow = 0;
+        long long step_val = PyLong_AsLongLongAndOverflow(s_obj, &overflow);
+        if (overflow || (step_val == -1 && PyErr_Occurred()) || step_val < 0) {
+            PyErr_Clear();
+            return false;
+        }
+        auto* ph = GET_RAW_PTR(VarHolder, p_obj);
+        auto* mh = GET_RAW_PTR(VarHolder, m_obj);
+        auto* vh = GET_RAW_PTR(VarHolder, v_obj);
+        auto* gh = GET_RAW_PTR(VarHolder, g_obj);
+        Var* pv = ph->var;
+        Var* mv = mh->var;
+        Var* vv = vh->var;
+        Var* gv = gh->var;
+        if (!pv || !mv || !vv || !gv) return false;
+        if (ph->view || mh->view || vh->view || ph->views || mh->views || vh->views)
+            return false;
+        if (has_data_owner(p_obj) || has_data_owner(m_obj) || has_data_owner(v_obj))
+            return false;
+        const NanoString dt = pv->dtype();
+        int dtype_id = -1;
+        if (dt == ns_float32) dtype_id = 0;
+        else if (dt == ns_float16) dtype_id = 1;
+        else if (dt == ns_bfloat16) dtype_id = 2;
+        else return false;
+        if (mv->dtype() != dt || vv->dtype() != dt || gv->dtype() != dt) return false;
+        if (pv->shape != mv->shape || pv->shape != vv->shape || pv->shape != gv->shape)
+            return false;
+
+        auto check_ready_writable = [&](Var* v) -> bool {
+            if (!v->is_finished() || v->flag(VarFlags::_kept)
+                    || v->flag(VarFlags::_execution_failed)
+                    || !v->is_contiguous() || v->storage_offset_bytes != 0
+                    || v->share_next || v->capture_owners || !v->_outputs.empty())
+                return false;
+            if (v->num == 0) return true;
+            if (!v->mem_ptr || !v->allocator || !v->allocator->is_cuda()) return false;
+            const int d = v->device_id < 0 ? allocation_device(v->allocator).index : v->device_id;
+            if (d < 0 || d >= 64) return false;
+            if (dev_id < 0) dev_id = d;
+            else if (dev_id != d) return false;
+            return true;
+        };
+        if (!check_ready_writable(pv) || !check_ready_writable(mv) || !check_ready_writable(vv))
+            return false;
+        if (!gv->is_finished() || gv->flag(VarFlags::_kept)
+                || gv->flag(VarFlags::_execution_failed) || !gv->is_contiguous())
+            return false;
+        if (gv->num > 0) {
+            if (!gv->mem_ptr || !gv->allocator || !gv->allocator->is_cuda()) return false;
+            const int gd = gv->device_id < 0
+                ? allocation_device(gv->allocator).index : gv->device_id;
+            if (gd < 0 || gd >= 64) return false;
+            if (dev_id < 0) dev_id = gd;
+            else if (dev_id != gd) return false;
+        }
+        if (pv->num > 0) {
+            if (!written_ptrs.insert(pv->mem_ptr).second
+                    || !written_ptrs.insert(mv->mem_ptr).second
+                    || !written_ptrs.insert(vv->mem_ptr).second)
+                return false;
+            written_vars.push_back(pv);
+            written_vars.push_back(mv);
+            written_vars.push_back(vv);
+        }
+        parsed.push_back(Entry{
+            ph, mh, vh, pv->mem_ptr, mv->mem_ptr, vv->mem_ptr, gv->mem_ptr,
+            pv->num, static_cast<int64_t>(step_val), dtype_id
+        });
+    }
+
+    for (const auto& e : parsed) {
+        if (e.numel > 0 && written_ptrs.count(e.g)) return false;
+    }
+    if (dev_id < 0) {
+        // Every active tensor was zero-sized: nothing to launch on GPU.
+        for (const auto& e : parsed) {
+            e.ph->record_inplace_write();
+            e.mh->record_inplace_write();
+            e.vh->record_inplace_write();
+        }
+        return true;
+    }
+
+    // Group indices by (step, dtype_id). Most optimizer steps have 1 bucket.
+    struct Bucket {
+        int64_t step;
+        int dtype_id;
+        vector<void*> p, m, v;
+        vector<const void*> g;
+        vector<int64_t> numels;
+    };
+    vector<Bucket> buckets;
+    for (const auto& e : parsed) {
+        if (e.numel <= 0) continue;
+        Bucket* target = nullptr;
+        for (auto& b : buckets) {
+            if (b.step == e.step && b.dtype_id == e.dtype_id) {
+                target = &b;
+                break;
+            }
+        }
+        if (!target) {
+            buckets.push_back(Bucket{e.step, e.dtype_id, {}, {}, {}, {}, {}});
+            target = &buckets.back();
+        }
+        target->p.push_back(e.p);
+        target->m.push_back(e.m);
+        target->v.push_back(e.v);
+        target->g.push_back(e.g);
+        target->numels.push_back(e.numel);
+    }
+
+    {
+        FastEagerCudaScope scope(dev_id, true);
+        if (!written_vars.empty() && !saved_storage_readers(written_vars).empty())
+            return false;
+        for (const auto& b : buckets) {
+            cuda_fast_fused_adamw(
+                b.p.data(), b.m.data(), b.v.data(), b.g.data(),
+                b.numels.data(), static_cast<int>(b.p.size()),
+                b.dtype_id, static_cast<double>(b.step + 1),
+                lr, beta1, beta2, weight_decay, eps);
+        }
+    }
+    for (const auto& e : parsed) {
+        e.ph->record_inplace_write();
+        e.mh->record_inplace_write();
+        e.vh->record_inplace_write();
+    }
+    return true;
+#else
+    (void)active_entries; (void)lr; (void)beta1; (void)beta2; (void)weight_decay; (void)eps;
+    return false;
+#endif
+}
+
+PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
+                                        double eps, PyObject* result_type) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (amp_reg || keep_graph || save_mem || profiler_enable || step_trace_active()
+            || graph_capture_active() || state_capture_active()
+            || async_exec_inflight.load(std::memory_order_acquire) != 0
+            || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
+            || !std::isfinite(max_norm) || !PyList_CheckExact(grads_obj)
+            || !PyType_Check(result_type))
+        Py_RETURN_NONE;
+    const Py_ssize_t n = PyList_GET_SIZE(grads_obj);
+    if (n <= 0) Py_RETURN_NONE;
+
+    static PyObject* data_owner_key = PyUnicode_InternFromString("_torch_data_owner");
+    auto has_data_owner = [&](PyObject* obj) -> bool {
+        PyObject** d = _PyObject_GetDictPtr(obj);
+        return d && *d && PyDict_GetItem(*d, data_owner_key) != nullptr;
+    };
+
+    PyObjHolder grads_tuple(PyList_AsTuple(grads_obj));
+    if (!grads_tuple.obj) {
+        PyErr_Clear();
+        Py_RETURN_NONE;
+    }
+
+    const bool no_grad_mode = runtime_flag_no_grad();
+    vector<VarHolder*> holders;
+    holders.reserve(static_cast<size_t>(n));
+    vector<Var*> written_vars;
+    written_vars.reserve(static_cast<size_t>(n));
+    vector<const void*> const_ptrs;
+    vector<void*> mut_ptrs;
+    vector<int64_t> numels;
+    vector<uint8_t> dtypes;
+    const_ptrs.reserve(static_cast<size_t>(n));
+    mut_ptrs.reserve(static_cast<size_t>(n));
+    numels.reserve(static_cast<size_t>(n));
+    dtypes.reserve(static_cast<size_t>(n));
+    std::unordered_set<const void*> seen_ptrs;
+    seen_ptrs.reserve(static_cast<size_t>(n) * 2);
+
+    bool has_f32 = false, has_f16 = false, has_bf16 = false, has_f64 = false;
+    int dev_id = -1;
+    int active = 0;
+
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        PyObject* g_obj = PyTuple_GET_ITEM(grads_tuple.obj, i);
+        if (!is_plain_frontend_var(g_obj) || has_data_owner(g_obj)) Py_RETURN_NONE;
+        auto* gh = GET_RAW_PTR(VarHolder, g_obj);
+        Var* gv = gh->var;
+        if (!gv || gh->view || gh->views) Py_RETURN_NONE;
+        if (!no_grad_mode
+                && (gh->get_requires_grad()
+                    || (!gv->is_stop_grad() && !gv->flag(VarFlags::_requires_grad_disabled))))
+            Py_RETURN_NONE;
+        if (!gv->is_finished() || gv->flag(VarFlags::_kept)
+                || gv->flag(VarFlags::_execution_failed)
+                || !gv->is_contiguous() || gv->storage_offset_bytes != 0
+                || gv->share_next || gv->capture_owners || !gv->_outputs.empty())
+            Py_RETURN_NONE;
+        const NanoString dt = gv->dtype();
+        uint8_t dt_id = 255;
+        if (dt == ns_float32) { dt_id = 0; has_f32 = true; }
+        else if (dt == ns_float16) { dt_id = 1; has_f16 = true; }
+        else if (dt == ns_bfloat16) { dt_id = 2; has_bf16 = true; }
+        else if (dt == ns_float64) { dt_id = 3; has_f64 = true; }
+        else Py_RETURN_NONE;
+
+        if (gv->num > 0) {
+            if (!gv->mem_ptr || !gv->allocator || !gv->allocator->is_cuda()) Py_RETURN_NONE;
+            const int d = gv->device_id < 0
+                ? allocation_device(gv->allocator).index : gv->device_id;
+            if (d < 0 || d >= 64) Py_RETURN_NONE;
+            if (dev_id < 0) dev_id = d;
+            else if (dev_id != d) Py_RETURN_NONE;
+            if (!seen_ptrs.insert(gv->mem_ptr).second) Py_RETURN_NONE;
+            written_vars.push_back(gv);
+            ++active;
+        }
+        holders.push_back(gh);
+        const_ptrs.push_back(gv->mem_ptr);
+        mut_ptrs.push_back(gv->mem_ptr);
+        numels.push_back(gv->num);
+        dtypes.push_back(dt_id);
+    }
+
+    if (dev_id < 0) Py_RETURN_NONE;
+    const bool out_is_f64 = has_f64;
+    // out_kind: 0 = exact (f32 or f64), 1 = uniform f16, 2 = uniform bf16.
+    const int out_kind = (!has_f64 && !has_f32 && has_f16 && !has_bf16) ? 1
+        : ((!has_f64 && !has_f32 && !has_f16 && has_bf16) ? 2 : 0);
+
+    VarPtr total_norm;
+    {
+        FastEagerCudaScope scope(dev_id, true);
+        if (!written_vars.empty() && !saved_storage_readers(written_vars).empty())
+            Py_RETURN_NONE;
+        total_norm = alloc_cuda_var(NanoVector(), out_is_f64 ? ns_float64 : ns_float32, dev_id, true);
+        const int chunks = std::max(1, (active + 63) / 64);
+        const size_t elem_sz = out_is_f64 ? sizeof(double) : sizeof(float);
+        Device dev{BackendId::Cuda, dev_id};
+        Allocation scratch(get_allocator(dev, false), static_cast<size_t>(chunks) * 512 * elem_sz);
+        cuda_fast_multi_tensor_l2_norm(
+            const_ptrs.data(), numels.data(), dtypes.data(), static_cast<int>(const_ptrs.size()),
+            total_norm->mem_ptr, scratch.ptr, out_is_f64 ? 1 : 0, 1);
+        cuda_fast_multi_tensor_clip_scale(
+            mut_ptrs.data(), numels.data(), dtypes.data(), static_cast<int>(mut_ptrs.size()),
+            total_norm->mem_ptr, out_is_f64 ? 3 : 0, max_norm, eps);
+    }
+    for (VarHolder* gh : holders) {
+        gh->record_inplace_write();
+    }
+    PyObjHolder norm_py(make_py_var_typed(
+        reinterpret_cast<PyTypeObject*>(result_type), move(total_norm), false));
+    if (!norm_py.obj) return nullptr;
+    PyObjHolder kind_py(PyLong_FromLong(out_kind));
+    if (!kind_py.obj) return nullptr;
+    return PyTuple_Pack(2, norm_py.obj, kind_py.obj);
+#else
+    (void)grads_obj; (void)max_norm; (void)eps; (void)result_type;
+    Py_RETURN_NONE;
+#endif
+}
+
+PyObject* try_collect_module_params(PyObject* root, bool recurse,
+    PyObject* module_cls, PyObject* module_dfs, PyObject* seq_dfs,
+    PyObject* default_roles, PyObject* default_attrs, PyObject* leaf_reg) {
+    if (!PyType_Check(module_cls) || !module_dfs || !default_roles || !default_attrs)
+        Py_RETURN_NONE;
+    auto* module_type = reinterpret_cast<PyTypeObject*>(module_cls);
+    if (!PyObject_TypeCheck(root, module_type)) Py_RETURN_NONE;
+    const bool check_leaf = (leaf_reg && leaf_reg != Py_None);
+    if (check_leaf && !PyDict_Check(leaf_reg)) Py_RETURN_NONE;
+
+    static PyObject* k_dfs = PyUnicode_InternFromString("dfs");
+    static PyObject* k_var_roles = PyUnicode_InternFromString("_var_roles");
+    static PyObject* k_var_attrs = PyUnicode_InternFromString("_var_attrs");
+    static PyObject* k_layers = PyUnicode_InternFromString("layers");
+    static PyObject* k_buffer_names = PyUnicode_InternFromString("_buffer_names");
+    static PyObject* k_non_param_names = PyUnicode_InternFromString("_non_parameter_names");
+    static PyObject* k_param_names = PyUnicode_InternFromString("_parameter_names");
+    static PyObject* k_is_buffer = PyUnicode_InternFromString("is_buffer");
+    static PyObject* k_persistent = PyUnicode_InternFromString("persistent");
+
+    PyObjHolder out(PyList_New(0));
+    if (!out.obj) return nullptr;
+    PyObjHolder missing;
+
+    struct Frame { PyObject* mod; uint8_t mode; }; // 0=leave, 1=visit, 2=visit+descend
+    vector<Frame> stack;
+    stack.reserve(64);
+    stack.push_back({root, static_cast<uint8_t>(recurse ? 2 : 1)});
+
+    std::unordered_set<PyObject*> ancestors;
+    std::unordered_set<PyObject*> seen_vars;
+    vector<PyObject*> children;
+    children.reserve(32);
+
+    while (!stack.empty()) {
+        Frame f = stack.back();
+        stack.pop_back();
+        PyObject* mod = f.mod;
+        if (f.mode == 0) {
+            ancestors.erase(mod);
+            continue;
+        }
+        if (ancestors.count(mod)) continue;
+
+        PyTypeObject* mtype = Py_TYPE(mod);
+        if (Py_TYPE(mtype)->tp_getattro != PyType_Type.tp_getattro) Py_RETURN_NONE;
+        if (_PyType_Lookup(mtype, k_var_roles) != default_roles
+                || _PyType_Lookup(mtype, k_var_attrs) != default_attrs)
+            Py_RETURN_NONE;
+        PyObject* dfs_fn = _PyType_Lookup(mtype, k_dfs);
+        const bool is_mod_dfs = (dfs_fn == module_dfs);
+        const bool is_seq_dfs = (!is_mod_dfs && seq_dfs && seq_dfs != Py_None && dfs_fn == seq_dfs);
+        if (!is_mod_dfs && !is_seq_dfs) Py_RETURN_NONE;
+
+        PyObject** dptr = _PyObject_GetDictPtr(mod);
+        if (!dptr || !*dptr || !PyDict_CheckExact(*dptr)) Py_RETURN_NONE;
+        PyObject* d = *dptr;
+
+        PyObject* buffer_names = PyDict_GetItem(d, k_buffer_names);
+        if (buffer_names) {
+            if (!PySet_CheckExact(buffer_names)) Py_RETURN_NONE;
+            if (PySet_GET_SIZE(buffer_names) == 0) buffer_names = nullptr;
+        }
+        PyObject* non_param_names = PyDict_GetItem(d, k_non_param_names);
+        if (non_param_names) {
+            if (!PySet_CheckExact(non_param_names)) Py_RETURN_NONE;
+            if (PySet_GET_SIZE(non_param_names) == 0) non_param_names = nullptr;
+        }
+        PyObject* param_names = PyDict_GetItem(d, k_param_names);
+        if (param_names) {
+            if (!PySet_CheckExact(param_names)) Py_RETURN_NONE;
+            if (PySet_GET_SIZE(param_names) == 0) param_names = nullptr;
+        }
+
+        const bool descend = (f.mode == 2);
+        children.clear();
+
+        Py_ssize_t pos = 0;
+        PyObject *k = nullptr, *v = nullptr;
+        while (PyDict_Next(d, &pos, &k, &v)) {
+            if (PyObject_TypeCheck(v, &PyjtVarHolder.ht_type)) {
+                if (PyUnicode_CheckExact(k) && PyUnicode_GET_LENGTH(k) > 0
+                        && PyUnicode_READ_CHAR(k, 0) == '_') {
+                    if (!param_names) continue;
+                    int in_p = PySet_Contains(param_names, k);
+                    if (in_p < 0) { PyErr_Clear(); Py_RETURN_NONE; }
+                    if (in_p == 0) continue;
+                }
+                if (buffer_names) {
+                    int in_b = PySet_Contains(buffer_names, k);
+                    if (in_b < 0) { PyErr_Clear(); Py_RETURN_NONE; }
+                    if (in_b != 0) continue;
+                }
+                if (non_param_names) {
+                    int in_np = PySet_Contains(non_param_names, k);
+                    if (in_np < 0) { PyErr_Clear(); Py_RETURN_NONE; }
+                    if (in_np != 0) continue;
+                }
+                PyObject** vdptr = _PyObject_GetDictPtr(v);
+                if (vdptr && *vdptr) {
+                    if (!PyDict_CheckExact(*vdptr)) Py_RETURN_NONE;
+                    if (PyDict_GetItem(*vdptr, k_is_buffer) == Py_True
+                            || PyDict_GetItem(*vdptr, k_persistent) == Py_False)
+                        continue;
+                }
+                if (seen_vars.insert(v).second) {
+                    if (PyList_Append(out.obj, v) < 0) return nullptr;
+                    if (check_leaf) {
+                        PyObjHolder vid(PyLong_FromVoidPtr(v));
+                        if (!vid.obj) return nullptr;
+                        if (PyDict_GetItem(leaf_reg, vid.obj) == nullptr) {
+                            if (!missing.obj) {
+                                missing.obj = PyList_New(0);
+                                if (!missing.obj) return nullptr;
+                            }
+                            if (PyList_Append(missing.obj, v) < 0) return nullptr;
+                        }
+                    }
+                }
+            } else if (descend && is_mod_dfs && PyObject_TypeCheck(v, module_type)) {
+                children.push_back(v);
+            }
+        }
+
+        if (descend && is_seq_dfs) {
+            PyObject* layers = PyDict_GetItem(d, k_layers);
+            if (!layers) Py_RETURN_NONE;
+            if (PyDict_CheckExact(layers)) {
+                Py_ssize_t lpos = 0;
+                PyObject *lk = nullptr, *lv = nullptr;
+                while (PyDict_Next(layers, &lpos, &lk, &lv)) {
+                    if (PyObject_TypeCheck(lv, module_type)) children.push_back(lv);
+                }
+            } else if (PyDict_Check(layers)
+                    && std::strcmp(Py_TYPE(layers)->tp_name, "collections.OrderedDict") == 0) {
+                PyObject* it_raw = PyObject_GetIter(layers);
+                if (!it_raw) { PyErr_Clear(); Py_RETURN_NONE; }
+                PyObjHolder it(it_raw);
+                while (true) {
+                    PyObject* lk_raw = PyIter_Next(it.obj);
+                    if (!lk_raw) {
+                        if (PyErr_Occurred()) { PyErr_Clear(); Py_RETURN_NONE; }
+                        break;
+                    }
+                    PyObjHolder lk(lk_raw);
+                    PyObject* lv = PyDict_GetItem(layers, lk.obj);
+                    if (lv && PyObject_TypeCheck(lv, module_type)) children.push_back(lv);
+                }
+            } else {
+                Py_RETURN_NONE;
+            }
+        }
+
+        if (!children.empty()) {
+            ancestors.insert(mod);
+            stack.push_back({mod, 0});
+            for (size_t i = children.size(); i > 0; --i) {
+                stack.push_back({children[i - 1], 2});
+            }
+        }
+    }
+
+    if (missing.obj) {
+        return PyTuple_Pack(2, out.obj, missing.obj);
+    }
+    return out.release();
+}
+
 } // namespace jittor

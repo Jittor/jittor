@@ -7,6 +7,7 @@ from jittor._runtime.dispatch import backend_op, dispatch_context, register_kern
 
 _BACKEND_SOFTMAX = backend_op("softmax")
 _BACKEND_NLL_LOSS = backend_op("nll_loss")
+_BACKEND_CROSS_ENTROPY = backend_op("cross_entropy")
 _BACKEND_LOSS = backend_op("loss")
 
 
@@ -569,9 +570,13 @@ def _cross_entropy_cuda(output, target, weight=None, ignore_index=None, reductio
 
     ctx = dispatch_context(x)
     if ctx.backend == "cuda":
-        t = t.to_device(ctx.device_id)
+        t_ctx = dispatch_context(t)
+        if t_ctx.backend != "cuda" or t_ctx.device_id != ctx.device_id:
+            t = t.to_device(ctx.device_id)
         if weight is not None:
-            weight = weight.to_device(ctx.device_id)
+            w_ctx = dispatch_context(weight)
+            if w_ctx.backend != "cuda" or w_ctx.device_id != ctx.device_id:
+                weight = weight.to_device(ctx.device_id)
 
     has_ignore = 1 if ignore_index is not None else 0
     ign = int(ignore_index) if has_ignore else 0
@@ -580,16 +585,14 @@ def _cross_entropy_cuda(output, target, weight=None, ignore_index=None, reductio
     if (dname in ("float32", "float16", "bfloat16")
             and tname in ("int32", "int64")
             and (weight is None or weight.dtype == x.dtype)):
-        log_p = _BACKEND_SOFTMAX(x, -1, True)
-        if log_p is not None:
-            ign_val = ign if has_ignore else -100
-            out = (_BACKEND_NLL_LOSS(log_p, t, ign_val, red_mode)
-                   if weight is None
-                   else _BACKEND_NLL_LOSS(log_p, t, weight, ign_val, red_mode))
-            if out is not None:
-                if reduction == "none":
-                    return out.reshape(target_shape)
-                return out
+        out_f32 = dname in ("float16", "bfloat16")
+        out = (_BACKEND_CROSS_ENTROPY(x, t, bool(has_ignore), ign, red_mode, out_f32)
+               if weight is None
+               else _BACKEND_CROSS_ENTROPY(x, t, weight, bool(has_ignore), ign, red_mode, out_f32))
+        if out is not None:
+            if reduction == "none":
+                return out.reshape(target_shape)
+            return out
 
     if jt.flags.no_grad:
         out, _, _, _ = _ce_fwd_cuda(x.contiguous(), t.contiguous(), weight, ign, has_ignore, red_mode)

@@ -170,6 +170,24 @@ def _update_preserve_dtype(target, value):
     else:
         writer(target, value)
 
+
+def _update_many_preserve_dtype(targets, values):
+    if not targets:
+        return
+    first_t = type(targets[0])
+    if first_t is not jt.Var:
+        writer = getattr(first_t, "_optimizer_update", None)
+        batch_commit = getattr(writer, "_batch_commit", None)
+        if batch_commit is not None and all(
+            getattr(type(t), "_optimizer_update", None) is writer
+            and (v.dtype == t.dtype or _jittor_dtype_name(v.dtype) == _jittor_dtype_name(t.dtype))
+            for t, v in zip(targets, values)
+        ):
+            if batch_commit(targets, values):
+                return
+    for target, value in zip(targets, values):
+        _update_preserve_dtype(target, value)
+
 def _normalize_param_group(group):
     """Keep parameters reusable before state initialization consumes an iterable."""
     if 'params' in group and not isinstance(group['params'], (list, tuple)):
@@ -326,6 +344,17 @@ class Optimizer(object):
                 if not _param_requires_grad(p) or not _grad_matches_param(p, g): continue
                 grads.append(g)
         if len(grads) == 0: return
+        if float(norm_type) == 2.0:
+            from jittor._runtime.dispatch import backend_op as _backend_op
+            _mt_l2 = _backend_op("multi_tensor_l2_norm")
+            _mt_scale = _backend_op("multi_tensor_clip_scale")
+            total_norm = _mt_l2(grads, False, True)
+            if total_norm is not None:
+                scaled = _mt_scale(grads, total_norm, float(max_norm), 1e-6)
+                if scaled is not None:
+                    for g, ng in zip(grads, scaled):
+                        _update_preserve_dtype(g, ng)
+                    return
         # Compute norm in float32 across possibly mixed-dtype gradients so
         # concat never fails on dtype mismatch or overflows in FP16/BF16.
         flat_grads = [g.flatten().float32() for g in grads]
