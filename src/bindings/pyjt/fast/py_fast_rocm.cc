@@ -234,6 +234,40 @@ bool private_basic_setitem(Op* op, Var* base) {
 
 } // namespace
 
+#ifdef IS_ROCM
+static int check_inactive_object_state(PyObject* owner, PyObject* raw_state,
+                                       std::initializer_list<PyObject*> dict_flags) {
+    // Returns 1 if inactive (admissible), 0 if active/custom (decline), -1 if Python error set.
+    if (!raw_state || raw_state == Py_None) return 1;
+    Py_INCREF(owner);
+    PyObjHolder owner_ref(owner);
+    Py_INCREF(raw_state);
+    PyObjHolder state_ref(raw_state);
+    for (const char* field : {"scalar_marker", "data_owner", "force_cpu"}) {
+        PyObject* attr = PyObject_GetAttrString(state_ref.obj, field);
+        if (!attr) {
+            if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
+                PyErr_Clear();
+                return 0;
+            }
+            return -1;
+        }
+        bool active = (attr != Py_None && attr != Py_False);
+        Py_DECREF(attr);
+        if (active) return 0;
+    }
+    if (!GET_INITED_FLAG(VarHolder, 1, owner)) return 0;
+    auto** attrs = _PyObject_GetDictPtr(owner);
+    if (attrs && *attrs) {
+        for (PyObject* flag_key : dict_flags) {
+            auto* flag = PyDict_GetItem(*attrs, flag_key);
+            if (flag && flag != Py_None && flag != Py_False) return 0;
+        }
+    }
+    return 1;
+}
+#endif
+
 PyObject* try_eager_rocm_clone_tensor(PyObject* source) {
 #ifdef IS_ROCM
     if (amp_reg || frontend_placement_request().explicit_backend
@@ -262,8 +296,10 @@ PyObject* try_eager_rocm_clone_tensor(PyObject* source) {
             auto* flag = PyDict_GetItem(*attrs, flag_key);
             if (flag && flag != Py_None && flag != Py_False) Py_RETURN_NONE;
         }
-        auto* state = PyDict_GetItem(*attrs, state_key);
-        if (state && state != Py_None) Py_RETURN_NONE;
+        int st = check_inactive_object_state(source, PyDict_GetItem(*attrs, state_key),
+                                             {wrapper, scalar_0d, data_owner, force_cpu});
+        if (st < 0) return nullptr;
+        if (!st) Py_RETURN_NONE;
     }
     auto* holder = GET_RAW_PTR(VarHolder, source);
     if (holder->has_view_provenance() || holder->var->grad_hook) Py_RETURN_NONE;
@@ -497,12 +533,18 @@ PyObject* try_rocm_fast_gelu(PyObject* x, Var* var, NanoString own, bool low) {
     }
     auto** attrs = _PyObject_GetDictPtr(x);
     if (attrs && *attrs) {
-        auto* state = PyDict_GetItem(*attrs, state_key);
-        if (state && state != Py_None) return nullptr;
         for (PyObject* flag_key : {wrapper_key, scalar_0d_key, data_owner_key, force_cpu_key}) {
             auto* flag = PyDict_GetItem(*attrs, flag_key);
             if (flag && flag != Py_None && flag != Py_False) return nullptr;
         }
+#ifdef IS_ROCM
+        int st = check_inactive_object_state(x, PyDict_GetItem(*attrs, state_key),
+                                             {wrapper_key, scalar_0d_key, data_owner_key, force_cpu_key});
+        if (st <= 0) {
+            if (st < 0) PyErr_Clear();
+            return nullptr;
+        }
+#endif
     }
     PyTensorFrontendScope scope(x, nullptr, 0, false);
     GET_RAW_PTR(VarHolder, x)->observe_alias_history();

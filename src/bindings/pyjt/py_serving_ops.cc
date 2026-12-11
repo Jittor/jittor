@@ -209,12 +209,36 @@ PyObject* try_rocm_clip_grad_l2(PyObject* grads, PyObject* tensor_type,
                 || !GET_INITED_FLAG(VarHolder, 1, obj)) Py_RETURN_NONE;
         auto** attrs = _PyObject_GetDictPtr(obj);
         if (attrs && *attrs) {
-            auto* state = PyDict_GetItem(*attrs, object_state_key);
             if (PyDict_GetItem(*attrs, update_key)
                     || PyDict_GetItem(*attrs, data_owner_key)
-                    || PyDict_GetItem(*attrs, force_cpu_key)
-                    || (state && state != Py_None))
+                    || PyDict_GetItem(*attrs, force_cpu_key))
                 Py_RETURN_NONE;
+            if (auto* raw_state = PyDict_GetItem(*attrs, object_state_key);
+                    raw_state && raw_state != Py_None) {
+                Py_INCREF(obj);
+                PyObjHolder obj_ref(obj);
+                Py_INCREF(raw_state);
+                PyObjHolder state_ref(raw_state);
+                for (const char* field : {"data_owner", "force_cpu"}) {
+                    PyObject* attr = PyObject_GetAttrString(state_ref.obj, field);
+                    if (!attr) {
+                        if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
+                            PyErr_Clear();
+                            Py_RETURN_NONE;
+                        }
+                        return nullptr;
+                    }
+                    bool active = (attr != Py_None && attr != Py_False);
+                    Py_DECREF(attr);
+                    if (active) Py_RETURN_NONE;
+                }
+                if (!GET_INITED_FLAG(VarHolder, 1, obj)) Py_RETURN_NONE;
+                attrs = _PyObject_GetDictPtr(obj);
+                if (attrs && *attrs && (PyDict_GetItem(*attrs, update_key)
+                        || PyDict_GetItem(*attrs, data_owner_key)
+                        || PyDict_GetItem(*attrs, force_cpu_key)))
+                    Py_RETURN_NONE;
+            }
         }
         auto* holder = GET_RAW_PTR(VarHolder, obj);
         Var* value = holder->var;
