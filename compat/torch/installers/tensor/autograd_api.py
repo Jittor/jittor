@@ -4,6 +4,7 @@ from ...context import get_install_context
 from ...tensor_object_state import _GRAD_PUBLICATION_PROTOCOL
 from .distributed import _ddp_backward_bucket_scope
 from jittor._runtime import step_capture as _step_capture
+from jittor._runtime.graph_replay import _capture_state as _GRAPH_REPLAY_STATE
 _owner = import_module(__package__)
 _NativeVar = _owner.jt.Var
 _FRESH_GRAD_PROTOCOL = _GRAD_PUBLICATION_PROTOCOL + (
@@ -414,6 +415,15 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
             else:
                 grads, prepared = _owner.jt.core._grad_optional_prepare(
                     self, leaves, retain_graph, create_graph)
+        # Flush all newly computed CUDA leaf gradients in one fused async batch
+        # before per-parameter accumulation or post-accumulate hooks consume
+        # them one by one (which would otherwise split backward into N tiny batches).
+        if (not create_graph and not retain_graph and _owner.jt.flags.use_cuda
+                and not _step_capture.active() and not _step_capture.tracing()
+                and not getattr(_GRAPH_REPLAY_STATE, "stack", ())):
+            pending_grads = [g for g in grads if g is not None and not g.is_finished]
+            if len(pending_grads) >= 2:
+                _owner.jt.sync(pending_grads, False, False)
         if prepared and _fsdp2_backward is None and len(opt_ids) == len(leaves):
             grad_by_id = {id(p): gr for p, gr in zip(leaves, grads) if gr is not None}
         else:

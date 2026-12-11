@@ -350,6 +350,18 @@ PyObject* make_fast_zeros(PyObject* fallback, PyObject* tensor_type,
     PyObject* get_default_dtype = nullptr);
 // @pyjt(_cuda_fast_copy)
 bool cuda_fast_copy(PyObject* dst_obj, PyObject* src_obj);
+// @pyjt(_cuda_fast_inplace_add)
+bool cuda_fast_inplace_add(PyObject* dst_obj, PyObject* src_obj, double alpha = 1.0);
+// @pyjt(_cuda_fast_inplace_mul_scalar)
+bool cuda_fast_inplace_mul_scalar(PyObject* dst_obj, PyObject* scale_obj);
+// @pyjt(_cuda_fast_inplace_div_scalar)
+bool cuda_fast_inplace_div_scalar(PyObject* dst_obj, PyObject* divisor_obj);
+// @pyjt(_cuda_fast_narrow)
+PyObject* cuda_fast_narrow(PyObject* self_obj, int64 dim, int64 start, int64 length);
+// @pyjt(_nvtx_range_push_fast)
+int64 nvtx_range_push_fast(PyObject* msg_obj);
+// @pyjt(_nvtx_range_pop_fast)
+int64 nvtx_range_pop_fast();
 // @pyjt(_fast_sdpa_decode)
 PyObject* fast_sdpa_decode(PyObject* q, PyObject* k, PyObject* v, PyObject* attn_mask,
     double dropout_p, bool is_causal, PyObject* scale_obj, bool enable_gqa,

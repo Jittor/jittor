@@ -643,7 +643,13 @@ bool graph_replay_stack_active() {
 
 PyObject* eager_copy_call(PyObject* self, PyObject* const* args, Py_ssize_t n, PyObject* keywords) {
     if (PREDICT_BRANCH_NOT_TAKEN(!eager_mean_checked)) install_eager_mean_if_ready();
-    if (n == 1 && !keywords && runtime_flag_no_grad()
+    bool copy_args_ok = (n == 1 && !keywords) || (n == 2 && !keywords);
+    if (!copy_args_ok && n == 1 && keywords && PyTuple_GET_SIZE(keywords) == 1) {
+        PyObject* kw = PyTuple_GET_ITEM(keywords, 0);
+        if (PyUnicode_CheckExact(kw) && PyUnicode_CompareWithASCIIString(kw, "non_blocking") == 0)
+            copy_args_ok = true;
+    }
+    if (copy_args_ok
             && Py_TYPE(self) == reinterpret_cast<PyTypeObject*>(eager_tensor_type)
             && !graph_replay_stack_active()) {
         try {
@@ -1220,6 +1226,88 @@ namespace {
 
 PyObject* storage_view(PyObject* self, const NanoVector& shape) {
     auto* holder = GET_RAW_PTR(VarHolder, self);
+    Var* src = holder->var;
+    const bool detached_or_ng = runtime_flag_no_grad()
+        || (src->is_stop_grad()
+            && (!holder->view || !holder->view->base || !holder->view->base->var
+                || holder->view->base->var->is_stop_grad()));
+    if (detached_or_ng && !keep_graph && !graph_capture_active() && !state_capture_active()
+            && async_exec_inflight.load(std::memory_order_acquire) == 0
+            && is_plain_frontend_var(self)
+            && src->mem_ptr && src->is_finished() && src->allocator
+            && src->is_contiguous() && src->num > 0 && !src->flag(VarFlags::_kept)) {
+        const int nd = shape.size();
+        if (nd > 0 && nd <= 10) {
+            int neg_idx = -1;
+            int64 known = 1;
+            bool ok = true;
+            for (int i = 0; i < nd; ++i) {
+                int64 d = shape[i];
+                if (d == -1) {
+                    if (neg_idx >= 0) { ok = false; break; }
+                    neg_idx = i;
+                } else if (d <= 0) {
+                    ok = false; break;
+                } else {
+                    if (known > std::numeric_limits<int64>::max() / d) { ok = false; break; }
+                    known *= d;
+                }
+            }
+            if (ok) {
+                int64 inferred = 0;
+                if (neg_idx >= 0) {
+                    if (known <= 0 || src->num % known != 0) ok = false;
+                    else inferred = src->num / known;
+                } else if (known != src->num) {
+                    ok = false;
+                }
+                if (ok && src->allocator->share_with(
+                        static_cast<size_t>(src->size), src->allocation, src->storage_offset_bytes)) {
+                    NanoVector resolved;
+                    for (int i = 0; i < nd; ++i)
+                        resolved.push_back(i == neg_idx ? inferred : shape[i]);
+                    int64 stride_buf[10];
+                    int64 st = 1;
+                    for (int i = nd - 1; i >= 0; --i) {
+                        stride_buf[i] = st;
+                        st *= resolved[i];
+                    }
+                    NanoVector out_strides;
+                    for (int i = 0; i < nd; ++i) out_strides.push_back(stride_buf[i]);
+
+                    VarPtr vp(resolved, src->dtype());
+                    vp->storage_strides = out_strides;
+                    vp->storage_offset_bytes = src->storage_offset_bytes;
+                    int64 src_cap = src->storage_capacity_bytes;
+                    if (src_cap < 0) {
+                        int64 span = src->storage_span_bytes();
+                        int64 off = static_cast<int64>(src->storage_offset_bytes);
+                        if (span > 0 && off <= std::numeric_limits<int64>::max() - span)
+                            src_cap = off + span;
+                    }
+                    vp->storage_capacity_bytes = src_cap;
+                    vp->mem_ptr = src->mem_ptr;
+                    vp->allocation = src->allocation;
+                    vp->allocator = src->allocator;
+                    vp->placement = src->placement;
+                    vp->device_id = src->device_id;
+                    vp->set_storage_version(src->storage_version_token());
+                    share_group_link(src, vp.ptr);
+                    vp->set_flag(VarFlags::_stop_fuse, 1);
+                    vp->set_stop_grad();
+                    vp->finish_pending_liveness();
+
+                    PyObjHolder result(make_py_var_typed(Py_TYPE(self), std::move(vp), false));
+                    if (!result.obj) return nullptr;
+                    auto* out_holder = GET_RAW_PTR(VarHolder, result.obj);
+                    out_holder->attach_view(
+                        holder,
+                        VarViewStep(NanoVector(resolved), NanoVector(out_strides), 0, src->dtype()));
+                    return result.release();
+                }
+            }
+        }
+    }
     PyTensorFrontendScope scope(self, nullptr, 0, false);
     unique_ptr<VarHolder> out(new VarHolder(make_reshape(holder->grad_input(), shape)));
     out->set_storage_view_of(holder, false);

@@ -401,8 +401,20 @@ class ProcessGroup:
             if ops is None:
                 raise _jittor_error()("NCCL process-group backend is unavailable")
             if operation in ("sum", "mean"):
-                result = ops.nccl_all_reduce(tensor, handle or 0)
+                result = ops.nccl_all_reduce(tensor, handle or 0, "sum")
                 return result / self.size() if operation == "mean" else result
+            if tensor.requires_grad:
+                raise NotImplementedError(
+                    "NCCL non-sum process-group reductions do not support autograd")
+            reduce_op = "prod" if operation == "product" else operation
+            from jittor._core.dtypes import dtype_name as _dtype_name
+            dtype_str = _dtype_name(tensor.dtype)
+            if dtype_str == "bool":
+                return ops.nccl_all_reduce(
+                    tensor.cast("uint8"), handle or 0, reduce_op).cast("bool")
+            if dtype_str in ("float16", "bfloat16", "float32", "float64",
+                             "int32", "int64", "uint8"):
+                return ops.nccl_all_reduce(tensor, handle or 0, reduce_op)
             return self._all_reduce_from_gather(tensor, operation)
         if backend == "hccl":
             ops = getattr(jt.compile_extern, "hccl_ops", None)

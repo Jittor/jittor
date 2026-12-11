@@ -188,6 +188,16 @@ than only for the host-side launch.
 // @pyjt(nccl_p2p_sync)
 void nccl_p2p_sync();
 
+// Direct eager in-place / direct-destination NCCL collectives for materialized
+// contiguous CUDA tensors without pending destination readers. Return false to
+// fall back to the lazy collective op path.
+// @pyjt(nccl_direct_all_reduce)
+bool nccl_direct_all_reduce(VarHolder* dst, int group_id=0, string op="sum", bool no_grad=false);
+// @pyjt(nccl_direct_all_gather)
+bool nccl_direct_all_gather(VarHolder* out, VarHolder* in, int group_id=0, bool no_grad=false);
+// @pyjt(nccl_direct_reduce_scatter)
+bool nccl_direct_reduce_scatter(VarHolder* out, VarHolder* in, int group_id=0, string op="sum", bool no_grad=false);
+
 /**
 Map a jittor dtype to the NCCL datatype used to send it.
 

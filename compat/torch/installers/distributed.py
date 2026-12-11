@@ -628,6 +628,27 @@ class _ReduceOp:
 _ReduceOp.RedOpType = _ReduceOp
 
 
+def _nccl_direct_target(group):
+    if (_step_capture.active() or _step_capture.tracing()
+            or getattr(_graph_replay._capture_state, "stack", ())):
+        return None, 0
+    nccl = getattr(jt.compile_extern, "nccl", None)
+    if nccl is None:
+        return None, 0
+    if group is None:
+        if _process_group.is_initialized() and _process_group.get_backend() != "nccl":
+            return None, 0
+        return nccl, 0
+    backend_fn = getattr(group, "_collective_backend", None)
+    handle_fn = getattr(group, "_collective_handle", None)
+    if not callable(backend_fn) or not callable(handle_fn):
+        return None, 0
+    if backend_fn() != "nccl":
+        return None, 0
+    handle = handle_fn()
+    return (nccl, int(handle or 0)) if handle is not None else (None, 0)
+
+
 def _all_reduce(tensor, op=None, group=None, async_op=False):
 
     _opaque_for_graph_replay("torch.distributed.all_reduce")
@@ -638,6 +659,13 @@ def _all_reduce(tensor, op=None, group=None, async_op=False):
         # on -- work it is not part of.
         return _collective_result(tensor, async_op, issued=False)
     reduce_name = _reduce_name(op, _ReduceOp)
+    if (size > 1 and isinstance(tensor, jt.Var)
+            and getattr(tensor, "_torch_wrapper_meta", None) is None
+            and reduce_name in ("sum", "max", "min", "product")):
+        nccl, handle = _nccl_direct_target(group)
+        direct = getattr(nccl, "nccl_direct_all_reduce", None) if nccl is not None else None
+        if callable(direct) and direct(tensor, handle, reduce_name, True):
+            return _JittorWork(tensor) if async_op else None
     if group is not None and hasattr(group, "_all_reduce"):
         result = group._all_reduce(tensor, reduce_name)
         _copy_tensor(tensor, result)
@@ -649,6 +677,8 @@ def _all_reduce(tensor, op=None, group=None, async_op=False):
     if size > 1:
         if reduce_name in ("sum", "mean"):
             result = tensor.mpi_all_reduce(reduce_name)
+        elif reduce_name in ("max", "min", "product") and _process_group.is_initialized():
+            result = _process_group.all_reduce(tensor, op=reduce_name)
         else:
             gathered = _native_all_gather_flat(tensor).reshape(
                 (size,) + tuple(tensor.shape))
@@ -695,6 +725,13 @@ def _all_gather_into_tensor(output_tensor, input_tensor, group=None,
     size = _require_supported_group(group, allow_subgroup=True)
     if group is not None and _get_rank(group) < 0:
         return _collective_result(output_tensor, async_op, issued=False)
+    if (size > 1 and isinstance(output_tensor, jt.Var) and isinstance(input_tensor, jt.Var)
+            and getattr(output_tensor, "_torch_wrapper_meta", None) is None
+            and getattr(input_tensor, "_torch_wrapper_meta", None) is None):
+        nccl, handle = _nccl_direct_target(group)
+        direct = getattr(nccl, "nccl_direct_all_gather", None) if nccl is not None else None
+        if callable(direct) and direct(output_tensor, input_tensor, handle, True):
+            return _JittorWork(output_tensor) if async_op else None
     gathered = (
         input_tensor.reshape((-1,)) if size == 1
         else _native_all_gather_flat(input_tensor, group=group)
@@ -711,6 +748,13 @@ def _reduce_scatter_tensor(output, input, op=None, group=None, async_op=False):
         raise NotImplementedError("reduce_scatter supports SUM only")
     if int(input.numel()) != int(output.numel()) * size:
         raise ValueError("reduce_scatter input size must match the output and group")
+    if (size > 1 and isinstance(output, jt.Var) and isinstance(input, jt.Var)
+            and getattr(output, "_torch_wrapper_meta", None) is None
+            and getattr(input, "_torch_wrapper_meta", None) is None):
+        nccl, handle = _nccl_direct_target(group)
+        direct = getattr(nccl, "nccl_direct_reduce_scatter", None) if nccl is not None else None
+        if callable(direct) and direct(output, input, handle, "sum", True):
+            return _JittorWork(output) if async_op else None
     world = get_install_context(jt).state["distributed_api"]["world_group"]
     active_group = world if group is None else group
     flat = input.reshape((-1,))

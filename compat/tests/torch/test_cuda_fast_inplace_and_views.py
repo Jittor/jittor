@@ -1,0 +1,190 @@
+"""Regression tests for materialized .data aliases, narrow slices, inplace ops, streams, and NVTX."""
+import numpy as np
+import pytest
+import torch
+
+from _helpers.device_types import instantiate_device_type_tests
+
+
+class TestFastInplaceViewsAndStreams:
+    def test_materialized_data_alias_shares_storage_without_pending_ops(self, device):
+        x = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32, device=device, requires_grad=True)
+        if hasattr(torch, "_torch_compat_install_context"):
+            x.sync()
+        alias = x.data
+        assert alias.data_ptr() == x.data_ptr()
+        assert not alias.requires_grad
+        if hasattr(torch, "_torch_compat_install_context"):
+            assert alias.is_finished
+        alias.mul_(3.0)
+        np.testing.assert_allclose(x.detach().cpu().numpy(), [3.0, 6.0, 9.0, 12.0])
+
+    def test_narrow_materialized_slice_and_detached_inplace_writes(self, device):
+        buf = torch.arange(16, dtype=torch.float32, device=device)
+        if hasattr(torch, "_torch_compat_install_context"):
+            buf.sync()
+        left = buf.narrow(0, 0, 8)
+        right = buf.narrow(0, 8, 8)
+        assert left.data_ptr() == buf.data_ptr()
+        assert right.data_ptr() == buf.data_ptr() + 8 * 4
+        # Detached writes outside torch.no_grad() must still update shared storage in place.
+        src_bf16 = torch.ones(8, dtype=torch.bfloat16, device=device) * 2.0
+        left.copy_(src_bf16, non_blocking=True)
+        right.div_(2.0)
+        np.testing.assert_allclose(buf.cpu().numpy()[:8], np.full(8, 2.0))
+        np.testing.assert_allclose(buf.cpu().numpy()[8:], np.arange(8, 16, dtype=np.float32) / 2.0)
+
+    def test_inplace_add_cross_dtype_and_same16_preserves_pending_readers(self, device):
+        for dst_dtype, src_dtype in (
+            (torch.float32, torch.float32),
+            (torch.float32, torch.bfloat16),
+            (torch.float32, torch.float16),
+            (torch.bfloat16, torch.bfloat16),
+            (torch.float16, torch.float16),
+        ):
+            base = torch.tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], dtype=dst_dtype, device=device)
+            view = base.narrow(0, 2, 4)
+            snap = view * 1.0  # pending reader on overlapping range
+            rhs = torch.tensor([0.5, 1.5, 2.5, 3.5], dtype=src_dtype, device=device)
+            with torch.no_grad():
+                view.add_(rhs.to(dst_dtype), alpha=2.0)
+            np.testing.assert_allclose(snap.float().cpu().numpy(), [3.0, 4.0, 5.0, 6.0], rtol=1e-2, atol=1e-2)
+            np.testing.assert_allclose(view.float().cpu().numpy(), [4.0, 7.0, 10.0, 13.0], rtol=1e-2, atol=1e-2)
+            np.testing.assert_allclose(base.float().cpu().numpy()[:2], [1.0, 2.0], rtol=1e-2, atol=1e-2)
+            np.testing.assert_allclose(base.float().cpu().numpy()[6:], [7.0, 8.0], rtol=1e-2, atol=1e-2)
+
+    def test_inplace_mul_python_and_scalar_tensor_and_div(self, device):
+        for dtype in (torch.float32, torch.bfloat16, torch.float16):
+            t = torch.tensor([2.0, 4.0, 6.0, 8.0], dtype=dtype, device=device)
+            ptr = t.data_ptr()
+            t.mul_(0.5)
+            assert t.data_ptr() == ptr
+            np.testing.assert_allclose(t.float().cpu().numpy(), [1.0, 2.0, 3.0, 4.0], rtol=1e-2, atol=1e-2)
+            scale = torch.tensor(3.0, dtype=torch.float32, device=device)
+            t.mul_(scale)
+            assert t.data_ptr() == ptr
+            np.testing.assert_allclose(t.float().cpu().numpy(), [3.0, 6.0, 9.0, 12.0], rtol=1e-2, atol=1e-2)
+            t.div_(3.0)
+            assert t.data_ptr() == ptr
+            np.testing.assert_allclose(t.float().cpu().numpy(), [1.0, 2.0, 3.0, 4.0], rtol=1e-2, atol=1e-2)
+            scale64 = torch.tensor(2.0, dtype=torch.float64, device=device)
+            t.mul_(scale64)
+            assert t.data_ptr() == ptr
+            np.testing.assert_allclose(t.float().cpu().numpy(), [2.0, 4.0, 6.0, 8.0], rtol=1e-2, atol=1e-2)
+
+    def test_empty_zero_chunk_and_materialized_view(self, device):
+        e = torch.empty(0, dtype=torch.bfloat16, device=device)
+        assert tuple(e.shape) == (0,) and e.numel() == 0
+        x = torch.arange(8, dtype=torch.float32, device=device)
+        if hasattr(torch, "_torch_compat_install_context"):
+            x.sync()
+        v = x.view(2, 4)
+        assert v.data_ptr() == x.data_ptr()
+        if hasattr(torch, "_torch_compat_install_context"):
+            assert v.is_finished
+        c0, c1 = torch.chunk(x, 2, dim=0)
+        assert c0.data_ptr() == x.data_ptr()
+        assert c1.data_ptr() == x.data_ptr() + 4 * 4
+        c1.mul_(10.0)
+        np.testing.assert_allclose(x.cpu().numpy(), [0, 1, 2, 3, 40, 50, 60, 70])
+
+    def test_overlapping_copy_and_cast_copy_safety(self, device):
+        buf = torch.arange(8, dtype=torch.float32, device=device)
+        # Disjoint same-storage slice copy updates in place.
+        buf[4:8].copy_(buf[0:4])
+        np.testing.assert_allclose(buf.cpu().numpy(), [0.0, 1.0, 2.0, 3.0, 0.0, 1.0, 2.0, 3.0])
+        # Partial overlap must decline direct cudaMemcpyAsync rather than corrupting memory.
+        if hasattr(torch, "_torch_compat_install_context"):
+            with pytest.raises(Exception, match="overlap"):
+                buf[2:6].copy_(buf[0:4])
+            np.testing.assert_allclose(buf.cpu().numpy(), [0.0, 1.0, 2.0, 3.0, 0.0, 1.0, 2.0, 3.0])
+        # FP32 -> BF16 cast copy into a narrowed partition buffer.
+        bf16_buf = torch.zeros(8, dtype=torch.bfloat16, device=device)
+        bf16_buf.narrow(0, 2, 4).copy_(torch.tensor([1.5, -2.5, 3.5, 4.5], dtype=torch.float32, device=device))
+        np.testing.assert_allclose(
+            bf16_buf.float().cpu().numpy(),
+            [0.0, 0.0, 1.5, -2.5, 3.5, 4.5, 0.0, 0.0],
+            rtol=1e-2, atol=1e-2,
+        )
+
+    def test_vector_norm_grad_and_no_grad_zero_handling(self, device):
+        z = torch.zeros(4, dtype=torch.float32, device=device, requires_grad=True)
+        out = torch.linalg.vector_norm(z, ord=2)
+        assert float(out.item()) == 0.0
+        out.backward()
+        np.testing.assert_array_equal(z.grad.cpu().numpy(), [0.0, 0.0, 0.0, 0.0])
+
+        with torch.no_grad():
+            z2 = torch.zeros(4, dtype=torch.float32, device=device)
+            assert float(torch.linalg.vector_norm(z2, ord=2).item()) == 0.0
+            v = torch.tensor([3.0, 4.0], dtype=torch.float32, device=device)
+            assert float(torch.linalg.vector_norm(v, ord=2).item()) == pytest.approx(5.0, rel=1e-6)
+
+    def test_cuda_stream_record_stream_and_nvtx_depth(self, device):
+        if device != "cuda":
+            pytest.skip("CUDA-only stream and NVTX check")
+        s_def = torch.cuda.default_stream()
+        s_user = torch.cuda.Stream()
+        t = torch.ones(16, dtype=torch.float32, device="cuda")
+        assert t.record_stream(s_def) is None
+        assert t.record_stream(s_user) is None
+        with torch.cuda.stream(s_user):
+            t.mul_(2.0)
+            t.record_stream(s_user)
+        np.testing.assert_allclose(t.cpu().numpy(), np.full(16, 2.0))
+        d0 = torch.cuda.nvtx.range_push("outer")
+        d1 = torch.cuda.nvtx.range_push("inner")
+        assert d1 == d0 + 1
+        assert torch.cuda.nvtx.range_pop() == d1
+        assert torch.cuda.nvtx.range_pop() == d0
+
+    def test_narrowing_cast_rounding_preserved_on_copy_and_add(self, device):
+        vals = np.array([1.0003, 1.0007, 1.0012, 1.0021], dtype=np.float32)
+        expected_f16 = vals.astype(np.float16).astype(np.float32)
+        x = torch.tensor(vals, dtype=torch.float32, device=device)
+        if hasattr(torch, "_torch_compat_install_context"):
+            x.sync()
+        dst_copy = torch.zeros(4, dtype=torch.float32, device=device)
+        dst_copy.copy_(x.half().float())
+        np.testing.assert_allclose(dst_copy.cpu().numpy(), expected_f16, rtol=0, atol=0)
+        dst_add = torch.zeros(4, dtype=torch.float32, device=device)
+        dst_add.add_(x.half())
+        np.testing.assert_allclose(dst_add.cpu().numpy(), expected_f16, rtol=0, atol=0)
+
+    def test_inplace_mul_broadcast_rank_large_f64_scale_and_self_add(self, device):
+        t = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32, device=device)
+        with pytest.raises(RuntimeError):
+            t.mul_(torch.ones((1, 1), dtype=torch.float32, device=device))
+
+        # 1-D float64 promotes float32 * float64 -> float64 before narrowing back to float32.
+        small = torch.tensor([1e-20, 2e-20, 3e-20, 4e-20], dtype=torch.float32, device=device)
+        small.mul_(torch.tensor([1e40], dtype=torch.float64, device=device))
+        np.testing.assert_allclose(small.cpu().numpy(), [1e20, 2e20, 3e20, 4e20], rtol=1e-5)
+
+        # 0-D float64 scalar tensor narrows to float32 first (PyTorch 0-D scalar promotion rule).
+        small_0d = torch.tensor([1e-20, 2e-20, 3e-20, 4e-20], dtype=torch.float32, device=device)
+        small_0d.mul_(torch.tensor(1e40, dtype=torch.float64, device=device))
+        assert np.all(np.isinf(small_0d.cpu().numpy()))
+
+        self_add = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32, device=device)
+        self_add.add_(self_add, alpha=2.0)
+        np.testing.assert_allclose(self_add.cpu().numpy(), [3.0, 6.0, 9.0, 12.0])
+
+    def test_narrow_high_rank_tensor_falls_back_cleanly(self, device):
+        t11 = torch.arange(4, dtype=torch.float32, device=device).reshape((4,) + (1,) * 10)
+        if hasattr(torch, "_torch_compat_install_context"):
+            t11.sync()
+        sl = t11.narrow(0, 1, 2)
+        assert tuple(sl.shape) == (2,) + (1,) * 10
+        np.testing.assert_allclose(sl.reshape(-1).cpu().numpy(), [1.0, 2.0])
+
+    def test_stream_context_restores_after_inner_set_stream(self, device):
+        default = torch.cuda.current_stream()
+        other = torch.cuda.Stream()
+        with torch.cuda.stream(default):
+            torch.cuda.set_stream(other)
+            assert torch.cuda.current_stream() is other
+        assert torch.cuda.current_stream() is default
+
+
+instantiate_device_type_tests(TestFastInplaceViewsAndStreams, globals())
