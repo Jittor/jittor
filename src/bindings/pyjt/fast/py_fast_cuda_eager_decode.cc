@@ -1029,12 +1029,15 @@ static bool resolve_cuda_mutable_dst(PyObject* dst_obj, MutableCudaDst& out) {
     if (keep_graph || graph_capture_active() || state_capture_active()
             || async_exec_inflight.load(std::memory_order_acquire) != 0
             || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
-            || !is_plain_frontend_var(dst_obj))
+            || !is_plain_frontend_var(dst_obj)
+            || has_blocking_torch_wrapper_state(dst_obj))
         return false;
     auto* dst_holder = GET_RAW_PTR(VarHolder, dst_obj);
     if (!var_holder_is_detached_or_no_grad(dst_holder)) return false;
     Var* dst = dst_holder->var;
-    if (!dst || dst->num <= 0 || !dst->is_contiguous()) return false;
+    if (!dst || dst->num <= 0 || !dst->is_contiguous()
+            || dst->flag(VarFlags::_kept) || dst->flag(VarFlags::_execution_failed))
+        return false;
     if (dst->placement.explicit_backend && dst->placement.device.backend != BackendId::Cuda)
         return false;
     if (dst_holder->view && !dst_holder->storage_view_is_physical())
@@ -1063,7 +1066,8 @@ static bool resolve_cuda_mutable_dst(PyObject* dst_obj, MutableCudaDst& out) {
         static OpId clone_id = has_op("clone") ? get_op_id("clone") : OpId{};
         Var* base = dst->share_src;
         if (!base->mem_ptr || !base->is_finished() || !base->allocator
-                || !base->allocator->is_cuda() || !base->is_contiguous())
+                || !base->allocator->is_cuda() || !base->is_contiguous()
+                || base->flag(VarFlags::_kept) || base->flag(VarFlags::_execution_failed))
             return false;
         Var* cur = dst;
         Op* last_op = nullptr;
@@ -1189,7 +1193,7 @@ static bool resolve_cuda_readable_src(
     Var* src, const NanoVector& expected_shape, int expected_dev_id,
     bool allow_float_cast, ReadyCudaSrc& out, Var** pending_root_out = nullptr
 ) {
-    if (!src || src->shape != expected_shape) return false;
+    if (!src || src->shape != expected_shape || src->flag(VarFlags::_execution_failed)) return false;
     if (src->placement.explicit_backend && src->placement.device.backend != BackendId::Cuda)
         return false;
     static OpId clone_id = has_op("clone") ? get_op_id("clone") : OpId{};
@@ -1221,7 +1225,7 @@ static bool resolve_cuda_readable_src(
         }
         break;
     }
-    if (!sv) return false;
+    if (!sv || sv->flag(VarFlags::_execution_failed)) return false;
     if (sv->mem_ptr && sv->is_finished()) {
         if (!sv->allocator || !sv->allocator->is_cuda() || !sv->is_contiguous())
             return false;
@@ -1243,7 +1247,8 @@ static bool resolve_cuda_readable_src(
             return false;
         Var* base = sv->share_src;
         if (base->mem_ptr && base->is_finished() && base->allocator
-                && base->allocator->is_cuda() && base->is_contiguous()) {
+                && base->allocator->is_cuda() && base->is_contiguous()
+                && !base->flag(VarFlags::_execution_failed)) {
             Var* cur = sv;
             int vhops = 0;
             while (cur && cur != base && !cur->is_finished()) {
@@ -1279,7 +1284,7 @@ static bool resolve_cuda_readable_src(
 
 bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (!is_plain_frontend_var(src_obj)) return false;
+    if (!is_plain_frontend_var(src_obj) || has_blocking_torch_wrapper_state(src_obj)) return false;
     auto* src_holder = GET_RAW_PTR(VarHolder, src_obj);
     if (!var_holder_is_detached_or_no_grad(src_holder)) return false;
     MutableCudaDst dst;
@@ -1346,11 +1351,8 @@ bool cuda_fast_inplace_arith_impl(
     if (keep_graph || graph_capture_active() || state_capture_active()
             || async_exec_inflight.load(std::memory_order_acquire) != 0
             || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
-            || !is_plain_frontend_var(dst_obj))
-        return false;
-    static PyObject* data_owner_key = PyUnicode_InternFromString("_torch_data_owner");
-    PyObject** dst_dict = _PyObject_GetDictPtr(dst_obj);
-    if (dst_dict && *dst_dict && PyDict_GetItem(*dst_dict, data_owner_key))
+            || !is_plain_frontend_var(dst_obj)
+            || has_blocking_torch_wrapper_state(dst_obj))
         return false;
 
     auto* dst_holder = GET_RAW_PTR(VarHolder, dst_obj);
@@ -1435,7 +1437,7 @@ bool cuda_fast_inplace_arith_impl(
     }
 
     // Case 2: Same-shape, same-dtype contiguous finished CUDA tensor operand
-    if (is_plain_frontend_var(other_obj)) {
+    if (is_plain_frontend_var(other_obj) && !has_blocking_torch_wrapper_state(other_obj)) {
         auto* src_holder = GET_RAW_PTR(VarHolder, other_obj);
         Var* src = src_holder->var;
         if (!no_grad_now && (src_holder->get_requires_grad() || !src->is_stop_grad()))
@@ -1481,7 +1483,7 @@ bool cuda_fast_copy(PyObject* dst_obj, PyObject* src_obj) {
 bool cuda_fast_inplace_add(PyObject* dst_obj, PyObject* src_obj, double alpha) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
     if (!compat_fast_detail::f64_fits_f32(alpha)) return false;
-    if (!is_plain_frontend_var(src_obj)) return false;
+    if (!is_plain_frontend_var(src_obj) || has_blocking_torch_wrapper_state(src_obj)) return false;
     auto* src_holder = GET_RAW_PTR(VarHolder, src_obj);
     if (!compat_fast_detail::var_holder_is_detached_or_no_grad(src_holder)) return false;
     compat_fast_detail::MutableCudaDst dst;
@@ -1525,6 +1527,7 @@ bool cuda_fast_inplace_add(PyObject* dst_obj, PyObject* src_obj, double alpha) {
 
     compat_fast_detail::note_cuda_mutable_dst_written(dst);
     FastEagerCudaScope scope(dst.dev_id);
+    StepTraceDirectOpScope trace("cuda_fast_inplace_add", dst.dev_id, dst.var->size);
     if (dst_dt_id == 0) {
         cuda_fast_inplace_add_f32(
             static_cast<float*>(dst.ptr), rsrc.ptr, src_dt_id,
@@ -1543,10 +1546,11 @@ bool cuda_fast_inplace_add(PyObject* dst_obj, PyObject* src_obj, double alpha) {
 
 bool cuda_fast_inplace_mul_scalar(PyObject* dst_obj, PyObject* scale_obj) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (is_plain_frontend_var(dst_obj)) {
+    if (is_plain_frontend_var(dst_obj) && !has_blocking_torch_wrapper_state(dst_obj)) {
         auto* dh = GET_RAW_PTR(VarHolder, dst_obj);
         if (dh && dh->var && !dh->var->is_finished() && !dh->var->share_src
                 && dh->var->_outputs.empty() && dh->var->num > 0
+                && !dh->var->flag(VarFlags::_kept) && !dh->var->flag(VarFlags::_execution_failed)
                 && !keep_graph && !graph_capture_active() && !state_capture_active()
                 && async_exec_inflight.load(std::memory_order_acquire) == 0
                 && runtime_use_cuda() && accelerator_backend_id() == BackendId::Cuda
@@ -1565,24 +1569,27 @@ bool cuda_fast_inplace_mul_scalar(PyObject* dst_obj, PyObject* scale_obj) {
         if (!compat_fast_detail::f64_fits_f32(scale)) return false;
         compat_fast_detail::note_cuda_mutable_dst_written(dst);
         FastEagerCudaScope scope(dst.dev_id);
+        StepTraceDirectOpScope trace("cuda_fast_inplace_mul_scalar", dst.dev_id, dst.var->size);
         cuda_fast_inplace_mul_scalar(dst.ptr, dt_id, static_cast<float>(scale), dst.var->num);
         return true;
     }
-    if (!is_plain_frontend_var(scale_obj)) return false;
+    if (!is_plain_frontend_var(scale_obj) || has_blocking_torch_wrapper_state(scale_obj)) return false;
     auto* sh = GET_RAW_PTR(VarHolder, scale_obj);
     if (!compat_fast_detail::var_holder_is_detached_or_no_grad(sh)) return false;
     Var* sv = sh->var;
     const bool is_f32 = sv && sv->dtype() == ns_float32;
     const bool is_f64 = sv && sv->dtype() == ns_float64;
     if (!sv || sv->num != 1 || sv->shape.size() > dst.var->shape.size()
-            || (!is_f32 && !(is_f64 && sv->shape.size() == 0))) return false;
+            || (!is_f32 && !(is_f64 && sv->shape.size() == 0))
+            || sv->flag(VarFlags::_execution_failed)) return false;
     if (sv->placement.explicit_backend && sv->placement.device.backend != BackendId::Cuda)
         return false;
     if (!sv->is_finished()) {
         sh->sync(false, false);
         if (!compat_fast_detail::resolve_cuda_mutable_dst(dst_obj, dst)) return false;
     }
-    if (!sv->mem_ptr || !sv->is_finished() || !sv->allocator || !sv->allocator->is_cuda())
+    if (!sv->mem_ptr || !sv->is_finished() || !sv->allocator || !sv->allocator->is_cuda()
+            || sv->flag(VarFlags::_execution_failed))
         return false;
     const int sdev = sv->device_id < 0 ? allocation_device(sv->allocator).index : sv->device_id;
     if (sdev != dst.dev_id) return false;
@@ -1595,6 +1602,7 @@ bool cuda_fast_inplace_mul_scalar(PyObject* dst_obj, PyObject* scale_obj) {
     }
     compat_fast_detail::note_cuda_mutable_dst_written(dst);
     FastEagerCudaScope scope(dst.dev_id);
+    StepTraceDirectOpScope trace("cuda_fast_inplace_mul_scalar", dst.dev_id, dst.var->size);
     if (is_f32) {
         cuda_fast_inplace_mul_scalar_ptr(
             dst.ptr, dt_id, static_cast<const float*>(sv->mem_ptr), dst.var->num);
@@ -1616,10 +1624,11 @@ bool cuda_fast_inplace_div_scalar(PyObject* dst_obj, PyObject* divisor_obj) {
     double divisor = PyFloat_AsDouble(divisor_obj);
     if (PyErr_Occurred()) { PyErr_Clear(); return false; }
     if (!compat_fast_detail::f64_fits_f32(divisor)) return false;
-    if (is_plain_frontend_var(dst_obj)) {
+    if (is_plain_frontend_var(dst_obj) && !has_blocking_torch_wrapper_state(dst_obj)) {
         auto* dh = GET_RAW_PTR(VarHolder, dst_obj);
         if (dh && dh->var && !dh->var->is_finished() && !dh->var->share_src
                 && dh->var->_outputs.empty() && dh->var->num > 0
+                && !dh->var->flag(VarFlags::_kept) && !dh->var->flag(VarFlags::_execution_failed)
                 && !keep_graph && !graph_capture_active() && !state_capture_active()
                 && async_exec_inflight.load(std::memory_order_acquire) == 0
                 && runtime_use_cuda() && accelerator_backend_id() == BackendId::Cuda
@@ -1634,6 +1643,7 @@ bool cuda_fast_inplace_div_scalar(PyObject* dst_obj, PyObject* divisor_obj) {
     if (dt_id < 0) return false;
     compat_fast_detail::note_cuda_mutable_dst_written(dst);
     FastEagerCudaScope scope(dst.dev_id);
+    StepTraceDirectOpScope trace("cuda_fast_inplace_div_scalar", dst.dev_id, dst.var->size);
     cuda_fast_inplace_div_scalar(dst.ptr, dt_id, static_cast<float>(divisor), dst.var->num);
     return true;
 #else
@@ -1647,7 +1657,8 @@ PyObject* cuda_fast_narrow(PyObject* self_obj, int64 dim, int64 start, int64 len
     if (keep_graph || graph_capture_active() || state_capture_active()
             || async_exec_inflight.load(std::memory_order_acquire) != 0
             || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
-            || !is_plain_frontend_var(self_obj))
+            || !is_plain_frontend_var(self_obj)
+            || has_blocking_torch_wrapper_state(self_obj))
         return none();
     auto* self_holder = GET_RAW_PTR(VarHolder, self_obj);
     if (!compat_fast_detail::var_holder_is_detached_or_no_grad(self_holder, false))
@@ -1657,7 +1668,7 @@ PyObject* cuda_fast_narrow(PyObject* self_obj, int64 dim, int64 start, int64 len
     if (nd <= 0 || nd > 10 || !src->mem_ptr || !src->is_finished() || !src->allocator
             || !src->allocator->is_cuda() || !src->is_contiguous())
         return none();
-    if (src->flag(VarFlags::_kept)) return none();
+    if (src->flag(VarFlags::_kept) || src->flag(VarFlags::_execution_failed)) return none();
     if (src->placement.explicit_backend && src->placement.device.backend != BackendId::Cuda)
         return none();
     if (dim < 0) dim += nd;

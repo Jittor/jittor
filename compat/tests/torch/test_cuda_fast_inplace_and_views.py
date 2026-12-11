@@ -186,5 +186,105 @@ class TestFastInplaceViewsAndStreams:
             assert torch.cuda.current_stream() is other
         assert torch.cuda.current_stream() is default
 
+    def test_unmaterialized_multi_consumer_data_alias_propagates_inplace_writes(self, device):
+        # When `x` is pending and has another consumer `y`, `x.data` cannot share
+        # storage and falls back to `TensorObjectState.data_owner`. Fast inplace
+        # ops must propagate writes back to `x` without disturbing `y`.
+        for op_name in ("mul_", "div_", "add_", "copy_"):
+            a = torch.ones(4, dtype=torch.float32, device=device)
+            x = a + 1.0
+            y = x * 10.0
+            alias = x.data
+            if op_name == "mul_":
+                alias.mul_(3.0)
+                expected = [6.0, 6.0, 6.0, 6.0]
+            elif op_name == "div_":
+                alias.sync()
+                alias.div_(2.0)
+                expected = [1.0, 1.0, 1.0, 1.0]
+            elif op_name == "add_":
+                alias.sync()
+                alias.add_(torch.full((4,), 5.0, dtype=torch.float32, device=device))
+                expected = [7.0, 7.0, 7.0, 7.0]
+            else:
+                alias.sync()
+                alias.copy_(torch.full((4,), 9.0, dtype=torch.float32, device=device))
+                expected = [9.0, 9.0, 9.0, 9.0]
+            np.testing.assert_allclose(x.detach().cpu().numpy(), expected)
+            np.testing.assert_allclose(y.detach().cpu().numpy(), [20.0, 20.0, 20.0, 20.0])
+
+    def test_sliced_data_alias_propagates_inplace_writes(self, device):
+        for op_name in ("mul_", "div_", "add_", "copy_"):
+            a = torch.tensor([1.0, 3.0, 5.0, 7.0], dtype=torch.float32, device=device)
+            x = a + 1.0
+            y = x * 10.0
+            sub = x.data[0:2]
+            y.sync()
+            sub.sync()
+            if op_name == "mul_":
+                sub.mul_(3.0)
+                expected = [6.0, 12.0, 6.0, 8.0]
+            elif op_name == "div_":
+                sub.div_(2.0)
+                expected = [1.0, 2.0, 6.0, 8.0]
+            elif op_name == "add_":
+                sub.add_(torch.tensor([5.0, 10.0], dtype=torch.float32, device=device))
+                expected = [7.0, 14.0, 6.0, 8.0]
+            else:
+                sub.copy_(torch.tensor([9.0, 11.0], dtype=torch.float32, device=device))
+                expected = [9.0, 11.0, 6.0, 8.0]
+            np.testing.assert_allclose(x.detach().cpu().numpy(), expected)
+            np.testing.assert_allclose(y.detach().cpu().numpy(), [20.0, 40.0, 60.0, 80.0])
+
+    def test_failed_tensor_stays_poisoned_across_fast_views_and_inplace(self, device):
+        if device != "cpu":
+            pytest.skip("in-process non-trapping host execution failure check")
+        src = torch.arange(3, dtype=torch.float32, device="cpu") + 100.0
+        src.sync()
+        bad = src[torch.tensor([10], dtype=torch.int64, device="cpu")]
+        with pytest.raises((RuntimeError, IndexError)):
+            bad.cpu().numpy()
+        with pytest.raises((RuntimeError, IndexError)):
+            bad.data.cpu().numpy()
+        with pytest.raises((RuntimeError, IndexError)):
+            bad.view(-1).cpu().numpy()
+        with pytest.raises((RuntimeError, IndexError)):
+            bad.narrow(0, 0, 1).cpu().numpy()
+        with pytest.raises((RuntimeError, IndexError)):
+            bad.mul_(2.0)
+            bad.cpu().numpy()
+
+    def test_fast_inplace_and_cast_copy_attributed_in_profiler(self, device):
+        if device != "cuda":
+            pytest.skip("CUDA-only profiler device attribution check")
+        import jittor as jt
+
+        dst = torch.zeros(4096, dtype=torch.float32, device="cuda")
+        src_f16 = torch.ones(4096, dtype=torch.float16, device="cuda")
+        src_f32 = torch.ones(4096, dtype=torch.float32, device="cuda") * 2.0
+        dst.sync()
+        src_f16.sync()
+        src_f32.sync()
+        # Warm up kernels outside the profiler window.
+        dst.copy_(src_f16)
+        dst.copy_(src_f32)
+        dst.narrow(0, 0, 2048).add_(src_f32.narrow(0, 0, 2048), alpha=0.5)
+        dst.mul_(1.5)
+        dst.div_(3.0)
+        jt.sync_all(True)
+
+        with jt.profile(device=True, memory=False) as prof:
+            dst.copy_(src_f16)
+            dst.copy_(src_f32)
+            dst.narrow(0, 0, 2048).add_(src_f32.narrow(0, 0, 2048), alpha=0.5)
+            dst.mul_(1.5)
+            dst.div_(3.0)
+            jt.sync_all(True)
+
+        d = prof.device
+        total_dev = d["kernel"] + d["copy"]
+        assert total_dev > 0
+        assert d["attributed"] >= 0.99 * total_dev, d
+
 
 instantiate_device_type_tests(TestFastInplaceViewsAndStreams, globals())

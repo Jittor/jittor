@@ -2391,6 +2391,7 @@ VarHolder* VarHolder::storage_data_alias() {
     if (var->mem_ptr && var->is_finished() && var->allocator
             && var->num > 0 && span > 0
             && !var->flag(VarFlags::_kept)
+            && !var->flag(VarFlags::_execution_failed)
             && !keep_graph && !graph_capture_active() && !state_capture_active()
             && async_exec_inflight.load(std::memory_order_acquire) == 0
             && var->allocator->share_with(span, var->allocation, var->storage_offset_bytes)) {

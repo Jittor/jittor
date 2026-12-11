@@ -341,6 +341,15 @@ def _install_nn_extras(nn, registry=None):
     _DDPNoSync = _adapt_extra(_extra_api._DDPNoSync, active_registry)
 
     parallel_mod.DataParallel = getattr(parallel_mod, "DataParallel", _DataParallel)
+    parallel_dp_mod = _modules.get("torch.nn.parallel.data_parallel")
+    if parallel_dp_mod is None:
+        parallel_dp_mod = _types_nn_private.ModuleType("torch.nn.parallel.data_parallel")
+        _modules["torch.nn.parallel.data_parallel"] = parallel_dp_mod
+    dp = parallel_mod.DataParallel
+    dp.__module__ = parallel_dp_mod.__name__
+    dp.__name__ = dp.__qualname__ = "DataParallel"
+    parallel_dp_mod.DataParallel = dp
+    parallel_mod.data_parallel = parallel_dp_mod
     parallel_mod.DistributedDataParallel = getattr(
         parallel_mod, "DistributedDataParallel", _DistributedDataParallel)
     parallel_distributed_mod = _modules.get("torch.nn.parallel.distributed")
