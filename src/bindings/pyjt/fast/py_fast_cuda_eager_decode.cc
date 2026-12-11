@@ -699,7 +699,7 @@ static PyObject* accelerator_fast_empty_args(PyObject* const* args, Py_ssize_t n
         return none();
     const auto backend = accelerator_backend_id();
     const bool rocm = backend == BackendId::Rocm;
-    if (rocm ? zero_fill : (backend != BackendId::Cuda || !runtime_use_cuda()))
+    if (!runtime_use_cuda() || (rocm ? zero_fill : backend != BackendId::Cuda))
         return none();
     NanoString dtype;
     if (strcmp(dtype_name, "float32") == 0) dtype = ns_float32;
@@ -806,6 +806,17 @@ PyObject* empty_type_attr = nullptr;
 PyObject* empty_index_attr = nullptr;
 
 #if (defined(IS_CUDA) || defined(IS_ROCM)) && !defined(IS_COREX)
+inline bool exact_unicode_eq(PyObject* value, PyObject* interned_key) {
+    if (value == interned_key) return true;
+    if (!PyUnicode_CheckExact(value) || !interned_key) return false;
+    int cmp = PyUnicode_Compare(value, interned_key);
+    if (cmp == -1 && PyErr_Occurred()) {
+        PyErr_Clear();
+        return false;
+    }
+    return cmp == 0;
+}
+
 int parse_cuda_dev_c(PyObject* dev) {
     static PyObject* k_cuda = PyUnicode_InternFromString("cuda");
     if (dev == k_cuda) return -1;
@@ -823,8 +834,7 @@ int parse_cuda_dev_c(PyObject* dev) {
     }
     PyObject* dev_type = PyObject_GetAttr(dev, empty_type_attr);
     if (!dev_type) { PyErr_Clear(); return -2; }
-    bool is_cuda = dev_type == k_cuda
-        || (PyUnicode_CheckExact(dev_type) && PyUnicode_Compare(dev_type, k_cuda) == 0);
+    bool is_cuda = exact_unicode_eq(dev_type, k_cuda);
     Py_DECREF(dev_type);
     if (!is_cuda) return -2;
     PyObject* idx = PyObject_GetAttr(dev, empty_index_attr);
@@ -865,11 +875,11 @@ PyObject* eager_alloc_call(PyObject* state, PyObject* const* args, Py_ssize_t n,
                 for (Py_ssize_t k = 0; k < nkw; ++k) {
                     PyObject* kw = PyTuple_GET_ITEM(keywords, k);
                     PyObject* val = args[n + k];
-                    if (kw == empty_kw_device || (PyUnicode_CheckExact(kw) && PyUnicode_Compare(kw, empty_kw_device) == 0)) {
+                    if (exact_unicode_eq(kw, empty_kw_device)) {
                         dev = val;
-                    } else if (kw == empty_kw_dtype || (PyUnicode_CheckExact(kw) && PyUnicode_Compare(kw, empty_kw_dtype) == 0)) {
+                    } else if (exact_unicode_eq(kw, empty_kw_dtype)) {
                         req_dtype = val;
-                    } else if (kw == empty_kw_requires_grad || (PyUnicode_CheckExact(kw) && PyUnicode_Compare(kw, empty_kw_requires_grad) == 0)) {
+                    } else if (exact_unicode_eq(kw, empty_kw_requires_grad)) {
                         if (val != Py_False) { ok = false; break; }
                     } else {
                         ok = false; break;

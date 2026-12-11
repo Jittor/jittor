@@ -328,14 +328,16 @@ template<class T, class F> void row_layout(unsigned width, uintptr_t address, F 
             f(std::integral_constant<int, 256>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, pack>{});
         else if (width <= 512 * pack)
             f(std::integral_constant<int, 256>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, pack>{});
-        else if constexpr (sizeof(T) == 4)
+        else
             f(std::integral_constant<int, 256>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, pack>{});
     } else if (width <= 1024) {
         f(std::integral_constant<int, 256>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 1>{});
     } else if (width <= 2048) {
         f(std::integral_constant<int, 256>{}, std::integral_constant<int, 8>{}, std::integral_constant<int, 1>{});
-    } else {
+    } else if (width <= 4096) {
         f(std::integral_constant<int, 256>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 1>{});
+    } else {
+        f(std::integral_constant<int, 256>{}, std::integral_constant<int, 32>{}, std::integral_constant<int, 1>{});
     }
 }
 

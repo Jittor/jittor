@@ -291,3 +291,242 @@ def test_override_and_graph_fallback():
             assert step.refused is None and step.stats['replayed'] > 0
         finally:
             step.invalidate()
+
+
+def test_none_object_state_no_system_error():
+    from jittor.backends.rocm.kernels.grad_ops import _clip_l2_source
+
+    rng = np.random.default_rng(401)
+    raw = rng.normal(size=(4, 8)).astype('float32')
+    with torch.no_grad(), forbid_backend_fallbacks():
+        x = _ready(raw, torch.float32)
+        w = _ready(rng.normal(size=(8,)).astype('float32'), torch.float32)
+        b = _ready(rng.normal(size=(8,)).astype('float32'), torch.float32)
+        x.__dict__['_torch_object_state'] = None
+        w.__dict__['_torch_object_state'] = None
+        b.__dict__['_torch_object_state'] = None
+        linear = torch.nn.Linear(8, 5, device='cuda').eval()
+        norm = torch.nn.LayerNorm(8, device='cuda').eval()
+        jt.sync([linear.weight, linear.bias, norm.weight, norm.bias], True)
+        linear.weight.__dict__['_torch_object_state'] = None
+        norm.weight.__dict__['_torch_object_state'] = None
+
+        g = jt.core._rocm_eager_gelu(x, False)
+        s = jt.core._rocm_eager_softmax(x, -1, False)
+        ln = jt.core._rocm_eager_layer_norm(x, (8,), w, b, 1e-5)
+        cloned = x.clone()
+        fg = torch.nn.functional.gelu(x)
+        ly = linear(x)
+        ny = norm(x)
+        for out in (g, s, ln, cloned, fg, ly, ny):
+            assert out is not None
+            out.sync(True)
+            assert type(out) is torch.Tensor and out.location() == 'device'
+        np.testing.assert_array_equal(_numpy(cloned), raw)
+
+        g1 = _ready([3.0, 0.0], torch.float32)
+        g2 = _ready([0.0, 4.0], torch.float32)
+        g1.__dict__['_torch_object_state'] = None
+        clip_norm = jt.core._try_rocm_clip_grad_l2([g1, g2], torch.Tensor, 2.5, _clip_l2_source(2))
+        assert clip_norm is not None
+        np.testing.assert_allclose(float(_numpy(clip_norm)), 5.0, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(_numpy(g1), [1.5, 0.0], rtol=1e-5, atol=1e-5)
+
+
+def test_scatter_preserves_version_and_requires_grad_under_no_grad():
+    base = _ready([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], torch.float32)
+    ids = _ready([[0, 2], [1, 0]], torch.int64)
+    src = _ready([[7.0, 8.0], [9.0, 10.0]], torch.float32)
+
+    with torch.no_grad(), forbid_backend_fallbacks():
+        pending_zero = torch.zeros_like(base)
+        assert not pending_zero.is_finished
+        assert jt.core._rocm_eager_scatter_inplace(pending_zero, 1, ids, src, False) is pending_zero
+        assert pending_zero.is_finished and pending_zero._version == 1
+        np.testing.assert_array_equal(_numpy(pending_zero), [[7.0, 0.0, 8.0], [10.0, 9.0, 0.0]])
+
+    pending_grad = torch.zeros_like(base, requires_grad=True)
+    assert not pending_grad.is_finished and pending_grad.requires_grad
+    with torch.no_grad(), forbid_backend_fallbacks():
+        assert pending_grad.scatter_(1, ids, src) is pending_grad
+    assert pending_grad._version == 1
+    assert pending_grad.requires_grad and pending_grad.is_leaf
+    pending_grad.sync(True)
+    assert pending_grad.location() == 'device'
+    np.testing.assert_array_equal(_numpy(pending_grad), [[7.0, 0.0, 8.0], [10.0, 9.0, 0.0]])
+    (pending_grad * 2.0).sum().backward()
+    np.testing.assert_array_equal(_numpy(pending_grad.grad), np.full((2, 3), 2.0))
+
+    ready_leaf = _ready(np.zeros((2, 3), dtype='float32'), torch.float32).requires_grad_(True)
+    ready_leaf.sync(True)
+    assert ready_leaf.is_finished and ready_leaf.requires_grad
+    with torch.no_grad(), forbid_backend_fallbacks():
+        assert jt.core._rocm_eager_scatter_inplace(ready_leaf, 1, ids, src, False) is ready_leaf
+    assert ready_leaf.is_finished and ready_leaf._version == 1
+    assert ready_leaf.requires_grad and ready_leaf.is_leaf
+    np.testing.assert_array_equal(_numpy(ready_leaf), [[7.0, 0.0, 8.0], [10.0, 9.0, 0.0]])
+    (ready_leaf * 3.0).sum().backward()
+    np.testing.assert_array_equal(_numpy(ready_leaf.grad), np.full((2, 3), 3.0))
+
+
+def test_rocm_shortcuts_decline_torch_function_subclasses(monkeypatch):
+    import importlib
+    native_linear_fn = importlib.import_module('jittor.nn.functional.linear')
+    from jittor.backends.rocm.kernels import normalization as rocm_norm_kernels
+
+    class TrackedSub(torch.Tensor):
+        calls = []
+
+        @classmethod
+        def __torch_function__(cls, func, types, args=(), kwargs=None):
+            cls.calls.append(func)
+            with torch._C.DisableTorchFunctionSubclass():
+                return func(*args, **({} if kwargs is None else kwargs))
+
+    class Nested(torch.nn.Module):
+        def __init__(self, child):
+            super().__init__()
+            self.child = child
+
+        def forward(self, inp):
+            return self.child(inp)
+
+    rng = np.random.default_rng(512)
+    with torch.no_grad(), forbid_backend_fallbacks(), jt.flag_scope(auto_graph_replay=0):
+        x = _ready(rng.normal(size=(3, 8)).astype('float32'), torch.float32)
+        linear = torch.nn.Linear(8, 5, device='cuda').eval()
+        norm = torch.nn.LayerNorm(8, device='cuda').eval()
+        jt.sync([linear.weight, linear.bias, norm.weight, norm.bias], True)
+        lin_model, norm_model = Nested(linear), Nested(norm)
+
+        # Warm module publication and verify standard Tensor + Parameter take native ROCm shortcuts.
+        direct_lin = jt.core._rocm_linear_inference(x, linear.weight, linear.bias)
+        assert direct_lin is not None
+        _numpy(lin_model(x))
+        ref_norm = _numpy(norm_model(x))
+
+        x_sub = x.as_subclass(TrackedSub)
+        assert jt.core._rocm_linear_inference(x_sub, linear.weight, linear.bias) is None
+        TrackedSub.calls.clear()
+        out_flin = torch.nn.functional.linear(x_sub, linear.weight, linear.bias)
+        assert torch.nn.functional.linear in TrackedSub.calls
+        np.testing.assert_allclose(_numpy(out_flin), _numpy(direct_lin), rtol=1e-5, atol=1e-5)
+
+        unpacked_hits = []
+        orig_unpacked = native_linear_fn._unpacked_linear
+        monkeypatch.setattr(native_linear_fn, '_unpacked_linear',
+                            lambda *a, **kw: (unpacked_hits.append(type(a[0])), orig_unpacked(*a, **kw))[1])
+        np.testing.assert_allclose(_numpy(lin_model(x)), _numpy(direct_lin), rtol=1e-5, atol=1e-5)
+        assert unpacked_hits == []
+        TrackedSub.calls.clear()
+        out_lin = lin_model(x_sub)
+        assert unpacked_hits == [TrackedSub] or torch.nn.functional.linear in TrackedSub.calls
+        np.testing.assert_allclose(_numpy(out_lin), _numpy(direct_lin), rtol=1e-5, atol=1e-5)
+
+        ln_py_hits = []
+        orig_rocm_ln = rocm_norm_kernels.layer_norm
+        monkeypatch.setattr(rocm_norm_kernels, 'layer_norm',
+                            lambda *a, **kw: (ln_py_hits.append(type(a[0])), orig_rocm_ln(*a, **kw))[1])
+        np.testing.assert_allclose(_numpy(norm_model(x)), ref_norm, rtol=1e-5, atol=1e-5)
+        assert ln_py_hits == []
+        TrackedSub.calls.clear()
+        out_norm = norm_model(x_sub)
+        assert ln_py_hits == [TrackedSub] or torch.nn.functional.layer_norm in TrackedSub.calls
+        np.testing.assert_allclose(_numpy(out_norm), ref_norm, rtol=1e-5, atol=1e-5)
+
+        a_np = rng.integers(-15, 16, size=(8, 16), dtype='int8')
+        b_np = rng.integers(-15, 16, size=(16, 8), dtype='int8')
+        a = _ready(a_np, torch.int8)
+        b = _ready(b_np, torch.int8)
+        assert jt.core._rocm_int_mm(a, b) is not None
+        a_sub = a.as_subclass(TrackedSub)
+        b_sub = b.as_subclass(TrackedSub)
+        assert jt.core._rocm_int_mm(a_sub, b) is None
+        assert jt.core._rocm_int_mm(a, b_sub) is None
+        TrackedSub.calls.clear()
+        mm_out = torch._int_mm(a_sub, b)
+        np.testing.assert_array_equal(_numpy(mm_out), a_np.astype('int32') @ b_np.astype('int32'))
+
+
+def test_rocm_clone_preserves_0d_scalar_marker():
+    with torch.no_grad(), forbid_backend_fallbacks():
+        plain_1d = _ready([3.5], torch.float32)
+        assert jt.core._try_eager_rocm_clone(plain_1d) is not None
+
+        native_0d = torch.tensor(3.5, dtype=torch.float32, device='cuda')
+        native_0d.sync(True)
+        cloned_0d = native_0d.clone()
+        cloned_0d.sync(True)
+        assert type(cloned_0d) is torch.Tensor and cloned_0d.location() == 'device'
+        assert cloned_0d.ndim == 0 and cloned_0d.shape == torch.Size(())
+        assert float(cloned_0d.cpu().item()) == 3.5
+
+        fallback_seen = []
+        bound = jt.core._bind_rocm_clone(
+            torch.Tensor,
+            lambda self, *a, **kw: (fallback_seen.append(self.ndim), self)[1],
+        )
+
+        marked = torch.tensor(3.5, dtype=torch.float32, device='cuda')
+        marked.sync(True)
+        marked._torch_0d = True
+        assert marked.ndim == 0 and marked.shape == torch.Size(())
+        assert jt.core._try_eager_rocm_clone(marked) is None
+        bound.__get__(marked, torch.Tensor)()
+        assert fallback_seen == [0]
+        cloned_marked = marked.clone()
+        cloned_marked.sync(True)
+        assert cloned_marked.ndim == 0 and cloned_marked.shape == torch.Size(())
+        assert float(cloned_marked.cpu().item()) == 3.5
+
+        legacy = torch.tensor(4.25, dtype=torch.float32, device='cuda')
+        legacy.sync(True)
+        legacy.__dict__['_torch_0d'] = True
+        assert legacy.ndim == 0 and legacy.shape == torch.Size(())
+        assert jt.core._try_eager_rocm_clone(legacy) is None
+        bound.__get__(legacy, torch.Tensor)()
+        assert fallback_seen == [0, 0]
+        cloned_legacy = legacy.clone()
+        cloned_legacy.sync(True)
+        assert cloned_legacy.ndim == 0 and cloned_legacy.shape == torch.Size(())
+        assert float(cloned_legacy.cpu().item()) == 4.25
+
+
+def test_rocm_clip_grad_declines_shared_storage_and_data_views():
+    from jittor.backends.rocm.kernels.grad_ops import _clip_l2_source
+
+    source = _clip_l2_source(2)
+    p1 = torch.nn.Parameter(_ready([1.0, 2.0], torch.float32))
+    p2 = torch.nn.Parameter(_ready([3.0, 4.0], torch.float32))
+    shared_buf = _ready([3.0, 0.0], torch.float32)
+    p1.grad = shared_buf.view_as(p1)
+    p2.grad = _ready([0.0, 4.0], torch.float32)
+    assert jt.core._try_rocm_clip_grad_l2([p1.grad, p2.grad], torch.Tensor, 2.5, source) is None
+    total = torch.nn.utils.clip_grad_norm_([p1, p2], max_norm=2.5)
+    np.testing.assert_allclose(float(_numpy(total)), 5.0, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(_numpy(p1.grad), [1.5, 0.0], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(_numpy(shared_buf), [1.5, 0.0], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(_numpy(p2.grad), [0.0, 2.0], rtol=1e-5, atol=1e-5)
+
+    owner = _ready([6.0, 0.0], torch.float32)
+    data_alias = owner.data
+    g2 = _ready([0.0, 8.0], torch.float32)
+    assert jt.core._try_rocm_clip_grad_l2([data_alias, g2], torch.Tensor, 5.0, source) is None
+    p1.grad = data_alias
+    p2.grad = g2
+    total2 = torch.nn.utils.clip_grad_norm_([p1, p2], max_norm=5.0)
+    np.testing.assert_allclose(float(_numpy(total2)), 10.0, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(_numpy(p1.grad), [3.0, 0.0], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(_numpy(p2.grad), [0.0, 4.0], rtol=1e-5, atol=1e-5)
+
+
+def test_mixed_var_and_torch_tensor_cat_preserves_tensor_type():
+    with torch.no_grad(), forbid_backend_fallbacks():
+        v = jt.array(np.array([[1.0, 2.0], [3.0, 4.0]], dtype='float32')).stop_grad()
+        v.sync(True)
+        t = _ready([[5.0, 6.0], [7.0, 8.0]], torch.float32)
+        joined = torch.cat([v, t], dim=1)
+        joined.sync(True)
+        assert type(joined) is torch.Tensor
+        assert joined.location() == 'device'
+        np.testing.assert_array_equal(_numpy(joined), [[1.0, 2.0, 5.0, 6.0], [3.0, 4.0, 7.0, 8.0]])

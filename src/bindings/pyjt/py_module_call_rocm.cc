@@ -96,6 +96,18 @@ PyObject* k_rms_eps = nullptr;
 PyObject* k_rms_norm = nullptr;
 PyObject* k_rms_activation = nullptr;
 PyObject* k_rms_variance = nullptr;
+PyObject* k_frontend_backend = nullptr;
+PyObject* k_frontend_result_type = nullptr;
+PyObject* k_torch_base_param = nullptr;
+PyObject* k_torch_is_buffer = nullptr;
+PyObject* k_torch_function = nullptr;
+PyObject* k_torch_dispatch = nullptr;
+PyObject* k_wrapper_meta = nullptr;
+PyObject* k_jt_op_dispatch = nullptr;
+PyObject* k_scalar_0d = nullptr;
+PyObject* k_data_owner = nullptr;
+PyObject* k_force_cpu = nullptr;
+PyObject* k_object_state = nullptr;
 
 string rocm_norm_header_text;
 string rocm_layer_header_text;
@@ -117,6 +129,93 @@ bool default_attribute_lookup(PyObject* module) {
     static auto* getter = PyUnicode_InternFromString("__getattribute__");
     return getter && _PyType_Lookup(Py_TYPE(module), getter)
             == _PyType_Lookup(&PyBaseObject_Type, getter);
+}
+
+bool is_ordinary_rocm_var(PyObject* value) {
+    if (!is_var(value)) return false;
+    PyTypeObject* type = Py_TYPE(value);
+    if (type->tp_getattro != PyObject_GenericGetAttr
+            || type->tp_setattro != PyObject_GenericSetAttr
+            || !default_attribute_lookup(value))
+        return false;
+    auto* fb_key = interned(k_frontend_backend, "_frontend_backend");
+    auto* fr_key = interned(k_frontend_result_type, "_frontend_result_type");
+    auto* bp_key = interned(k_torch_base_param, "_torch_is_base_parameter");
+    auto* buf_key = interned(k_torch_is_buffer, "_torch_is_buffer");
+    auto* tf_key = interned(k_torch_function, "__torch_function__");
+    auto* td_key = interned(k_torch_dispatch, "__torch_dispatch__");
+    auto* wm_key = interned(k_wrapper_meta, "_torch_wrapper_meta");
+    auto* jtd_key = interned(k_jt_op_dispatch, "_jt_op_dispatch");
+    auto* s0d_key = interned(k_scalar_0d, "_torch_0d");
+    auto* own_key = interned(k_data_owner, "_torch_data_owner");
+    auto* cpu_key = interned(k_force_cpu, "_jittor_torch_force_cpu");
+    auto* st_key = interned(k_object_state, "_torch_object_state");
+    if (!fb_key || !fr_key || !bp_key || !buf_key || !tf_key || !td_key
+            || !wm_key || !jtd_key || !s0d_key || !own_key || !cpu_key || !st_key)
+        return false;
+    int standard_kind = -1;
+    if (type == &PyjtVarHolder.ht_type) {
+        standard_kind = 0;
+    } else if (type->tp_base == &PyjtVarHolder.ht_type && type->tp_dict) {
+        if (PyDict_GetItem(type->tp_dict, fb_key)) {
+            standard_kind = 1;
+        } else if (PyDict_GetItem(type->tp_dict, fr_key)
+                == reinterpret_cast<PyObject*>(&PyjtVarHolder.ht_type)) {
+            standard_kind = 0;
+        }
+    } else if (type->tp_base && type->tp_base->tp_base == &PyjtVarHolder.ht_type
+            && type->tp_base->tp_dict && PyDict_GetItem(type->tp_base->tp_dict, fb_key)
+            && type->tp_dict
+            && (PyDict_GetItem(type->tp_dict, bp_key) == Py_True
+                || PyDict_GetItem(type->tp_dict, buf_key) == Py_True)) {
+        standard_kind = 2;
+    }
+    if (standard_kind < 0) return false;
+    auto* tf = _PyType_Lookup(type, tf_key);
+    if (tf && tf != Py_None) {
+        bool bound_param_hook = standard_kind == 2 && torch_conv2d_state
+            && reinterpret_cast<PyObject*>(type)
+                == PyTuple_GET_ITEM(PyTuple_GET_ITEM(torch_conv2d_state, 2), 1)
+            && tf == PyTuple_GET_ITEM(PyTuple_GET_ITEM(torch_conv2d_state, 3), 1);
+        if (!bound_param_hook) return false;
+    }
+    for (PyObject* hook_key : {td_key, wm_key, jtd_key}) {
+        auto* hook = _PyType_Lookup(type, hook_key);
+        if (hook && hook != Py_None) return false;
+    }
+    auto** dict = _PyObject_GetDictPtr(value);
+    if (dict && *dict) {
+        for (PyObject* marker : {wm_key, s0d_key, own_key, cpu_key, jtd_key, tf_key, td_key}) {
+            auto* attr = PyDict_GetItem(*dict, marker);
+            if (attr && attr != Py_None && attr != Py_False) return false;
+        }
+        if (auto* raw_state = PyDict_GetItem(*dict, st_key); raw_state && raw_state != Py_None) {
+            Py_INCREF(value);
+            PyObjHolder value_ref;
+            value_ref.obj = value;
+            Py_INCREF(raw_state);
+            PyObjHolder state_ref;
+            state_ref.obj = raw_state;
+            for (const char* field : {"scalar_marker", "data_owner", "force_cpu"}) {
+                PyObjHolder attr;
+                attr.obj = PyObject_GetAttrString(state_ref.obj, field);
+                if (!attr.obj) {
+                    if (PyErr_ExceptionMatches(PyExc_AttributeError)) PyErr_Clear();
+                    return false;
+                }
+                if (attr.obj != Py_None && attr.obj != Py_False) return false;
+            }
+            if (!is_var(value)) return false;
+            dict = _PyObject_GetDictPtr(value);
+            if (dict && *dict) {
+                for (PyObject* marker : {wm_key, s0d_key, own_key, cpu_key, jtd_key, tf_key, td_key}) {
+                    auto* attr = PyDict_GetItem(*dict, marker);
+                    if (attr && attr != Py_None && attr != Py_False) return false;
+                }
+            }
+        }
+    }
+    return true;
 }
 
 // Get a stored field once. A live data descriptor must still win over it.
@@ -147,7 +246,12 @@ bool stored_attributes(PyObject* module, PyObject* dict,
 
 bool current_function(const char* name, PyObject* expected) {
     if (!nn_namespace || !expected) return false;
-    PyObjHolder current(PyObject_GetAttrString(nn_namespace, name));
+    PyObjHolder current;
+    current.obj = PyObject_GetAttrString(nn_namespace, name);
+    if (!current.obj) {
+        PyErr_Clear();
+        return false;
+    }
     return current.obj == expected;
 }
 
@@ -177,7 +281,7 @@ struct OwnerCheck {
     PyObject* bindings = nullptr;
     uint64_t epoch = 0;
 };
-OwnerCheck linear_owner_check, int8_owner_check, rms_owner_check;
+OwnerCheck linear_owner_check, int8_owner_check, rms_owner_check, conv2d_owner_check;
 
 int owner_changed(PyDict_WatchEvent, PyObject*, PyObject*, PyObject*) {
     ++owner_epoch;
@@ -225,6 +329,7 @@ void reset_owner_checks() {
     linear_owner_check = {};
     int8_owner_check = {};
     rms_owner_check = {};
+    conv2d_owner_check = {};
 }
 #endif
 
@@ -247,7 +352,9 @@ bool rocm_dispatch_bindings_match(PyObject* bindings) {
 #if PY_VERSION_HEX >= 0x030C0000 && !defined(Py_GIL_DISABLED)
     if (!bindings) return false;
     auto& cache = bindings == rocm_linear_bindings ? linear_owner_check
-        : bindings == rocm_int8_bindings ? int8_owner_check : rms_owner_check;
+        : bindings == rocm_int8_bindings ? int8_owner_check
+        : (torch_conv2d_state && bindings == PyTuple_GET_ITEM(torch_conv2d_state, 7))
+            ? conv2d_owner_check : rms_owner_check;
     if (cache.bindings == bindings && cache.epoch == owner_epoch) return true;
     // Watch first, then check: a mutation during validation cannot publish a
     // cached success. A failed watch leaves the existing full check intact.
@@ -265,8 +372,19 @@ PyObject* rocm_linear_inference(PyObject* x, PyObject* weight, PyObject* bias) {
     if (!rocm_linear_kernel || !rocm_linear_bindings || !runtime_flag_no_grad() || amp_reg
             || auto_mixed_precision_level || !runtime_flag_use_cuda()
             || accelerator_backend_id() != BackendId::Rocm
-            || !x || !is_var(x) || !weight || !is_var(weight)
-            || !bias || (bias != Py_None && !is_var(bias)))
+            || !x || !weight || !bias)
+        return nullptr;
+    Py_INCREF(x);
+    PyObjHolder x_ref;
+    x_ref.obj = x;
+    Py_INCREF(weight);
+    PyObjHolder weight_ref;
+    weight_ref.obj = weight;
+    Py_INCREF(bias);
+    PyObjHolder bias_ref;
+    bias_ref.obj = bias;
+    if (!is_ordinary_rocm_var(x) || !is_ordinary_rocm_var(weight)
+            || (bias != Py_None && !is_ordinary_rocm_var(bias)))
         return nullptr;
     if (!rocm_dispatch_bindings_match(rocm_linear_bindings)) return nullptr;
     auto* xh = GET_RAW_PTR(VarHolder, x);
@@ -297,16 +415,28 @@ PyObject* rocm_linear_inference(PyObject* x, PyObject* weight, PyObject* bias) {
     };
     if (!eligible() || !has_op("hipblas_matmul")) return nullptr;
     if (bh) {
-        PyObjHolder owners(PyTuple_Pack(3, x, weight, bias));
-        PyObjHolder kernel(kernel_select(interned(k_linear_bias, "linear_bias_accumulator"), owners.obj, nullptr));
-        if (kernel.obj != rocm_linear_kernel) return nullptr;
+        PyObjHolder owners;
+        owners.obj = PyTuple_Pack(3, x, weight, bias);
+        if (!owners.obj) return nullptr;
+        PyObjHolder kernel;
+        kernel.obj = kernel_select(interned(k_linear_bias, "linear_bias_accumulator"), owners.obj, nullptr);
+        if (!kernel.obj || kernel.obj != rocm_linear_kernel) return nullptr;
         if (dtype != ns_float32 && !has_op("hipblas_linear_bias")) return nullptr;
     } else {
         if (!rocm_matmul_kernel) return nullptr;
-        PyObjHolder call_args(PyTuple_Pack(4, x, weight, Py_False, Py_True));
-        PyObjHolder kernel(kernel_select(interned(k_matmul, "matmul"), call_args.obj, nullptr));
-        if (kernel.obj != rocm_matmul_kernel) return nullptr;
+        PyObjHolder call_args;
+        call_args.obj = PyTuple_Pack(4, x, weight, Py_False, Py_True);
+        if (!call_args.obj) return nullptr;
+        PyObjHolder kernel;
+        kernel.obj = kernel_select(interned(k_matmul, "matmul"), call_args.obj, nullptr);
+        if (!kernel.obj || kernel.obj != rocm_matmul_kernel) return nullptr;
     }
+    if (!is_ordinary_rocm_var(x) || !is_ordinary_rocm_var(weight)
+            || (bias != Py_None && !is_ordinary_rocm_var(bias)))
+        return nullptr;
+    xh = GET_RAW_PTR(VarHolder, x);
+    wh = GET_RAW_PTR(VarHolder, weight);
+    bh = bias == Py_None ? nullptr : GET_RAW_PTR(VarHolder, bias);
     for (auto* holder : {xh, wh, bh}) if (holder) holder->observe_alias_history();
     if (!eligible()) return nullptr;
     PyTensorFrontendScope scope(x, nullptr, 0, false);
@@ -333,7 +463,14 @@ PyObject* rocm_linear_inference(PyObject* x, PyObject* weight, PyObject* bias) {
 PyObject* rocm_int8_matmul_inference(PyObject* x, PyObject* weight) {
     if (!rocm_int8_kernel || !rocm_dispatch_bindings_match(rocm_int8_bindings)
             || !runtime_flag_use_cuda() || accelerator_backend_id() != BackendId::Rocm
-            || !is_var(x) || !is_var(weight)) return nullptr;
+            || !x || !weight) return nullptr;
+    Py_INCREF(x);
+    PyObjHolder x_ref;
+    x_ref.obj = x;
+    Py_INCREF(weight);
+    PyObjHolder weight_ref;
+    weight_ref.obj = weight;
+    if (!is_ordinary_rocm_var(x) || !is_ordinary_rocm_var(weight)) return nullptr;
     auto* xh = GET_RAW_PTR(VarHolder, x);
     auto* wh = GET_RAW_PTR(VarHolder, weight);
     auto eligible = [&]() {
@@ -348,9 +485,15 @@ PyObject* rocm_int8_matmul_inference(PyObject* x, PyObject* weight) {
         return a->shape[1] == w->shape[0] && a->device_id == w->device_id;
     };
     if (!eligible() || !has_op("hipblas_matmul")) return nullptr;
-    PyObjHolder args(PyTuple_Pack(4, x, weight, Py_False, Py_False));
-    PyObjHolder selected(kernel_select(interned(k_int8_matmul, "int8_matmul"), args.obj, nullptr));
-    if (selected.obj != rocm_int8_kernel) return nullptr;
+    PyObjHolder args;
+    args.obj = PyTuple_Pack(4, x, weight, Py_False, Py_False);
+    if (!args.obj) return nullptr;
+    PyObjHolder selected;
+    selected.obj = kernel_select(interned(k_int8_matmul, "int8_matmul"), args.obj, nullptr);
+    if (!selected.obj || selected.obj != rocm_int8_kernel) return nullptr;
+    if (!is_ordinary_rocm_var(x) || !is_ordinary_rocm_var(weight)) return nullptr;
+    xh = GET_RAW_PTR(VarHolder, x);
+    wh = GET_RAW_PTR(VarHolder, weight);
     xh->observe_alias_history();
     wh->observe_alias_history();
     if (!eligible()) return nullptr;
@@ -400,10 +543,18 @@ bool torch_conv2d_bindings_match(PyObject* module, PyObject* dict, PyObject* x) 
 PyObject* rocm_conv_inference(PyObject* module, PyObject* dict, PyObject* x, bool torch_adapter) {
     if (!rocm_conv_kernel || !runtime_flag_no_grad() || amp_reg || auto_mixed_precision_level
             || !runtime_flag_use_cuda() || accelerator_backend_id() != BackendId::Rocm
-            || !is_var(x) || !stored_attributes(module, dict,
+            || !x || !has_op("hipblas_conv_inference")
+            || !stored_attributes(module, dict,
                 {"weight", "bias", "groups", "stride", "padding", "dilation", "padding_mode"})
             || !current_function("conv2d", conv_function)) return nullptr;
-    PyObjHolder method(PyUnicode_InternFromString("_conv_forward"));
+    Py_INCREF(x);
+    PyObjHolder x_ref;
+    x_ref.obj = x;
+    if (!is_ordinary_rocm_var(x)) return nullptr;
+    if (torch_adapter && !torch_conv2d_state) return nullptr;
+    PyObjHolder method;
+    method.obj = PyUnicode_InternFromString("_conv_forward");
+    if (!method.obj) return nullptr;
     auto* expected_forward = torch_adapter ? PyTuple_GET_ITEM(torch_conv2d_state, 5) : conv_forward;
     if (PyDict_GetItem(dict, method.obj)
             || _PyType_Lookup(Py_TYPE(module), method.obj) != expected_forward) return nullptr;
@@ -411,7 +562,14 @@ PyObject* rocm_conv_inference(PyObject* module, PyObject* dict, PyObject* x, boo
     PyObject* bias = PyDict_GetItemString(dict, "bias");
     PyObject* groups = PyDict_GetItemString(dict, "groups");
     PyObject* mode = PyDict_GetItemString(dict, "padding_mode");
-    if (!is_var(weight) || (bias != Py_None && !is_var(bias))
+    if (!weight || !bias || !groups || !mode) return nullptr;
+    Py_INCREF(weight);
+    PyObjHolder weight_ref;
+    weight_ref.obj = weight;
+    Py_INCREF(bias);
+    PyObjHolder bias_ref;
+    bias_ref.obj = bias;
+    if (!is_ordinary_rocm_var(weight) || (bias != Py_None && !is_ordinary_rocm_var(bias))
             || !PyLong_CheckExact(groups)
             || !PyUnicode_CheckExact(mode) || PyUnicode_CompareWithASCIIString(mode, "zeros"))
         return nullptr;
@@ -423,44 +581,64 @@ PyObject* rocm_conv_inference(PyObject* module, PyObject* dict, PyObject* x, boo
     PyObject* padding = PyDict_GetItemString(dict, "padding");
     PyObject* dilation = PyDict_GetItemString(dict, "dilation");
     int sh, sw, ph, pw, dh, dw;
-    if (!small_pair(stride, sh, sw) || !small_pair(padding, ph, pw)
+    if (!stride || !padding || !dilation
+            || !small_pair(stride, sh, sw) || !small_pair(padding, ph, pw)
             || !small_pair(dilation, dh, dw)
             || sh <= 0 || sw <= 0 || dh <= 0 || dw <= 0 || ph < 0 || pw < 0) return nullptr;
     auto* xh = GET_RAW_PTR(VarHolder, x);
     auto* wh = GET_RAW_PTR(VarHolder, weight);
     auto* bh = bias == Py_None ? nullptr : GET_RAW_PTR(VarHolder, bias);
-    if (torch_adapter) {
+    auto eligible = [&]() {
         for (auto* holder : {xh, wh, bh}) {
             if (holder) holder->observe_alias_history();
         }
-    }
-    Var* a = xh->var;
-    Var* w = wh->var;
-    if (a->num < 0 || w->num < 0
-            || (bias != Py_None && GET_RAW_PTR(VarHolder, bias)->var->num < 0)) return nullptr;
-    auto dtype = a->dtype();
-    const bool narrow = dtype == ns_float16 || dtype == ns_bfloat16;
-    if ((dtype != ns_float32 && !narrow) || (narrow && bias != Py_None)
-            || w->dtype() != dtype || a->shape.size() != 4 || w->shape.size() != 4
-            || a->shape[1] != w->shape[1] || w->shape[0] <= 0) return nullptr;
-    for (int i = 0; i < 4; ++i)
-        if (a->shape[i] <= 0 || w->shape[i] <= 0 || a->shape[i] > INT_MAX || w->shape[i] > INT_MAX) return nullptr;
-    const int64 height = a->shape[2] + 2LL * ph - dh * (w->shape[2] - 1) - 1;
-    const int64 width = a->shape[3] + 2LL * pw - dw * (w->shape[3] - 1) - 1;
-    if (height < 0 || width < 0) return nullptr;
-    if (torch_adapter) {
-        if (!w->is_contiguous() || a->num > INT_MAX || w->num > INT_MAX
-                || (bh && (bh->var->shape != NanoVector{w->shape[0]} || !bh->var->is_contiguous()))) return nullptr;
+        Var* a = xh->var;
+        Var* w = wh->var;
+        if (a->num <= 0 || w->num <= 0 || a->num > INT_MAX || w->num > INT_MAX
+                || (bh && bh->var->num < 0))
+            return false;
+        auto dtype = a->dtype();
+        const bool narrow = dtype == ns_float16 || dtype == ns_bfloat16;
+        if ((dtype != ns_float32 && !narrow) || (narrow && bh)
+                || w->dtype() != dtype || a->shape.size() != 4 || w->shape.size() != 4
+                || a->shape[1] != w->shape[1] || w->shape[0] <= 0 || !w->is_contiguous())
+            return false;
+        if (bh && (bh->var->dtype() != dtype || bh->var->shape != NanoVector{w->shape[0]}
+                || !bh->var->is_contiguous()))
+            return false;
+        for (int i = 0; i < 4; ++i)
+            if (a->shape[i] <= 0 || w->shape[i] <= 0
+                    || a->shape[i] > INT_MAX || w->shape[i] > INT_MAX)
+                return false;
+        const int64 height = a->shape[2] + 2LL * ph - dh * (w->shape[2] - 1) - 1;
+        const int64 width = a->shape[3] + 2LL * pw - dw * (w->shape[3] - 1) - 1;
+        if (height < 0 || width < 0) return false;
         const int64 oh = height / sh + 1, ow = width / sw + 1;
         if (oh > INT_MAX || ow > INT_MAX || oh > INT_MAX / ow
-                || a->shape[0] > INT_MAX / (oh * ow) || w->shape[0] > INT_MAX / (a->shape[0] * oh * ow))
-            return nullptr;
-    }
-    PyObjHolder args(PyTuple_Pack(7, x, weight, bias, stride, padding, dilation, groups));
-    PyObjHolder selected(kernel_select(interned(k_conv2d, "conv2d"), args.obj, depthwise_kwargs));
+                || a->shape[0] > INT_MAX / (oh * ow)
+                || w->shape[0] > INT_MAX / (a->shape[0] * oh * ow))
+            return false;
+        return true;
+    };
+    if (!eligible()) return nullptr;
+    PyObjHolder args;
+    args.obj = PyTuple_Pack(7, x, weight, bias, stride, padding, dilation, groups);
+    if (!args.obj) return nullptr;
+    PyObjHolder selected;
+    selected.obj = kernel_select(interned(k_conv2d, "conv2d"), args.obj, depthwise_kwargs);
     if (!selected.obj || selected.obj != rocm_conv_kernel) return nullptr;
+    if (!is_ordinary_rocm_var(x) || !is_ordinary_rocm_var(weight)
+            || (bias != Py_None && !is_ordinary_rocm_var(bias))
+            || !has_op("hipblas_conv_inference"))
+        return nullptr;
+    xh = GET_RAW_PTR(VarHolder, x);
+    wh = GET_RAW_PTR(VarHolder, weight);
+    bh = bias == Py_None ? nullptr : GET_RAW_PTR(VarHolder, bias);
+    if (!eligible()) return nullptr;
+    Var* a = xh->var;
+    Var* w = wh->var;
     vector<Var*> biases;
-    if (bias != Py_None) biases.push_back(GET_RAW_PTR(VarHolder, bias)->var);
+    if (bh) biases.push_back(bh->var);
     static auto make_conv = op_constructor<VarPtr, Var*, Var*, vector<Var*>,
         NanoVector, NanoVector, NanoVector>("hipblas_conv_inference");
     PyTensorFrontendScope scope(x, nullptr, 0, false);
@@ -475,21 +653,46 @@ PyObject* build_rocm_norm(PyObject* x, PyObject* weight, PyObject* bias,
                           const char* kind, int64 extent, double eps, const string& act) {
     const string& header = (kind[0] == 'l' && !rocm_layer_header_text.empty())
         ? rocm_layer_header_text : rocm_norm_header_text;
-    if (!rocm_norm_source || header.empty()) return nullptr;
+    if (!rocm_norm_source || header.empty() || !x || !weight || !bias) return nullptr;
+    Py_INCREF(x);
+    PyObjHolder x_ref;
+    x_ref.obj = x;
+    Py_INCREF(weight);
+    PyObjHolder weight_ref;
+    weight_ref.obj = weight;
+    Py_INCREF(bias);
+    PyObjHolder bias_ref;
+    bias_ref.obj = bias;
+    if (!is_var(x) || !is_var(weight) || !is_var(bias)) return nullptr;
+    Var* orig_a = GET_RAW_PTR(VarHolder, x)->var;
+    Var* orig_w = GET_RAW_PTR(VarHolder, weight)->var;
+    Var* orig_b = GET_RAW_PTR(VarHolder, bias)->var;
+    const NanoVector orig_a_shape = orig_a->shape;
+    const NanoVector orig_w_shape = orig_w->shape;
+    const NanoVector orig_b_shape = orig_b->shape;
+    const NanoString orig_a_dtype = orig_a->dtype();
+    const NanoString orig_w_dtype = orig_w->dtype();
+    const NanoString orig_b_dtype = orig_b->dtype();
     auto key = std::make_tuple(string(kind), extent, eps, act);
     auto found = rocm_norm_sources.find(key);
     if (found == rocm_norm_sources.end()) {
-        PyObjHolder text(PyObject_CallFunction(rocm_norm_source, "sLdsss", kind,
-            (long long)extent, eps, "tensor", "tensor", act.c_str()));
+        PyObjHolder text;
+        text.obj = PyObject_CallFunction(rocm_norm_source, "sLdsss", kind,
+            (long long)extent, eps, "tensor", "tensor", act.c_str());
         if (!text.obj) return nullptr;
         Py_ssize_t size;
         const char* source = PyUnicode_AsUTF8AndSize(text.obj, &size);
         if (!source) return nullptr;
         found = rocm_norm_sources.emplace(key, string(source, size)).first;
+        if (!is_var(x) || !is_var(weight) || !is_var(bias)) return nullptr;
     }
     Var* a = GET_RAW_PTR(VarHolder, x)->var;
     Var* w = GET_RAW_PTR(VarHolder, weight)->var;
     Var* b = GET_RAW_PTR(VarHolder, bias)->var;
+    if (a->num < 0 || w->num < 0 || b->num < 0
+            || a->shape != orig_a_shape || w->shape != orig_w_shape || b->shape != orig_b_shape
+            || a->dtype() != orig_a_dtype || w->dtype() != orig_w_dtype || b->dtype() != orig_b_dtype)
+        return nullptr;
     PyTensorFrontendScope scope(x, nullptr, 0, false);
     unique_ptr<VarHolder> out(new VarHolder(make_rocm_code(a->shape, a->dtype(), {a, w, b},
         "", {}, "", string(found->second), {}, string(header), {}, "")));
@@ -536,29 +739,92 @@ void rocm_module_call_bind(PyObject* dispatch_parts) {
     part(layer_norm_function, "layer_norm_function");
     part(conv_function, "conv_function");
     part(conv_forward, "conv_forward");
+    auto validate_dispatch_bindings = [](PyObject* bindings, const char* msg) {
+        if (!PyTuple_CheckExact(bindings))
+            throw std::invalid_argument(msg);
+        for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(bindings); ++i) {
+            PyObject* entry = PyTuple_GET_ITEM(bindings, i);
+            if (!PyTuple_CheckExact(entry) || PyTuple_GET_SIZE(entry) != 3
+                    || !PyDict_CheckExact(PyTuple_GET_ITEM(entry, 0)))
+                throw std::invalid_argument(msg);
+        }
+    };
     part(rocm_bfloat16_rms_state, "rocm_bfloat16_rms_state");
-    if (rocm_bfloat16_rms_state && (!PyTuple_CheckExact(rocm_bfloat16_rms_state)
-            || PyTuple_GET_SIZE(rocm_bfloat16_rms_state) != 11
-            || !PyTuple_CheckExact(PyTuple_GET_ITEM(rocm_bfloat16_rms_state, 0))))
-        throw std::invalid_argument("invalid ROCm bfloat16 RMSNorm state");
+    if (rocm_bfloat16_rms_state) {
+        bool valid = PyTuple_CheckExact(rocm_bfloat16_rms_state)
+            && PyTuple_GET_SIZE(rocm_bfloat16_rms_state) == 11
+            && PyType_Check(PyTuple_GET_ITEM(rocm_bfloat16_rms_state, 2))
+            && PyType_Check(PyTuple_GET_ITEM(rocm_bfloat16_rms_state, 3))
+            && PyTuple_CheckExact(PyTuple_GET_ITEM(rocm_bfloat16_rms_state, 4))
+            && PyTuple_GET_SIZE(PyTuple_GET_ITEM(rocm_bfloat16_rms_state, 4)) == 2
+            && PyTuple_CheckExact(PyTuple_GET_ITEM(rocm_bfloat16_rms_state, 5))
+            && PyTuple_GET_SIZE(PyTuple_GET_ITEM(rocm_bfloat16_rms_state, 5)) == 2
+            && PyType_Check(PyTuple_GET_ITEM(rocm_bfloat16_rms_state, 6))
+            && PyType_Check(PyTuple_GET_ITEM(rocm_bfloat16_rms_state, 7))
+            && PyTuple_CheckExact(PyTuple_GET_ITEM(rocm_bfloat16_rms_state, 9))
+            && PyCallable_Check(PyTuple_GET_ITEM(rocm_bfloat16_rms_state, 10));
+        if (valid) {
+            PyObject* entries = PyTuple_GET_ITEM(rocm_bfloat16_rms_state, 9);
+            for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(entries); ++i) {
+                PyObject* entry = PyTuple_GET_ITEM(entries, i);
+                if (!PyTuple_CheckExact(entry) || PyTuple_GET_SIZE(entry) != 3) {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if (!valid) {
+            assign_ref(rocm_bfloat16_rms_state, nullptr);
+            throw std::invalid_argument("invalid ROCm bfloat16 RMSNorm state");
+        }
+        try {
+            validate_dispatch_bindings(PyTuple_GET_ITEM(rocm_bfloat16_rms_state, 0),
+                                       "invalid ROCm bfloat16 RMSNorm state");
+        } catch (...) {
+            assign_ref(rocm_bfloat16_rms_state, nullptr);
+            throw;
+        }
+    }
     part(rocm_linear_kernel, "rocm_linear_kernel");
     part(rocm_matmul_kernel, "rocm_matmul_kernel");
     part(rocm_int8_kernel, "rocm_int8_kernel");
     part(rocm_int8_bindings, "rocm_int8_bindings");
     part(rocm_linear_bindings, "rocm_linear_bindings");
-    for (auto* bindings : {rocm_linear_bindings, rocm_int8_bindings}) {
-        if (!bindings) continue;
-        if (!PyTuple_CheckExact(bindings))
-            throw std::invalid_argument("invalid ROCm dispatch bindings");
-        for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(bindings); ++i) {
-            PyObject* entry = PyTuple_GET_ITEM(bindings, i);
-            if (!PyTuple_CheckExact(entry) || PyTuple_GET_SIZE(entry) != 3
-                    || !PyDict_CheckExact(PyTuple_GET_ITEM(entry, 0)))
-                throw std::invalid_argument("invalid ROCm dispatch binding");
+    for (PyObject** slot : {&rocm_linear_bindings, &rocm_int8_bindings}) {
+        if (!*slot) continue;
+        try {
+            validate_dispatch_bindings(*slot, "invalid ROCm dispatch bindings");
+        } catch (...) {
+            assign_ref(*slot, nullptr);
+            throw;
         }
     }
     part(rocm_conv_kernel, "rocm_conv_kernel");
     part(torch_conv2d_state, "torch_conv2d_state");
+    if (torch_conv2d_state) {
+        bool valid = PyTuple_CheckExact(torch_conv2d_state)
+            && PyTuple_GET_SIZE(torch_conv2d_state) == 8
+            && PyType_Check(PyTuple_GET_ITEM(torch_conv2d_state, 0))
+            && PyModule_Check(PyTuple_GET_ITEM(torch_conv2d_state, 1))
+            && PyModule_GetDict(PyTuple_GET_ITEM(torch_conv2d_state, 1)) != nullptr
+            && PyTuple_CheckExact(PyTuple_GET_ITEM(torch_conv2d_state, 2))
+            && PyTuple_GET_SIZE(PyTuple_GET_ITEM(torch_conv2d_state, 2)) == 2
+            && PyType_Check(PyTuple_GET_ITEM(PyTuple_GET_ITEM(torch_conv2d_state, 2), 0))
+            && PyType_Check(PyTuple_GET_ITEM(PyTuple_GET_ITEM(torch_conv2d_state, 2), 1))
+            && PyTuple_CheckExact(PyTuple_GET_ITEM(torch_conv2d_state, 3))
+            && PyTuple_GET_SIZE(PyTuple_GET_ITEM(torch_conv2d_state, 3)) == 2;
+        if (!valid) {
+            assign_ref(torch_conv2d_state, nullptr);
+            throw std::invalid_argument("invalid ROCm Conv2d state");
+        }
+        try {
+            validate_dispatch_bindings(PyTuple_GET_ITEM(torch_conv2d_state, 7),
+                                       "invalid ROCm Conv2d state");
+        } catch (...) {
+            assign_ref(torch_conv2d_state, nullptr);
+            throw;
+        }
+    }
     part(rocm_group_kernel, "rocm_group_kernel");
     part(rocm_layer_kernel, "rocm_layer_kernel");
     part(rocm_norm_source, "rocm_norm_source");
@@ -587,7 +853,8 @@ void rocm_module_call_bind(PyObject* dispatch_parts) {
 
 bool rocm_rms_contract_match(PyObject* module, PyObject* dict, PyObject* args,
                              PyObject* kwargs, bool rms_named) {
-    if (!dict || (kwargs && PyDict_Size(kwargs))) return false;
+    if (accelerator_backend_id() != BackendId::Rocm
+            || !dict || (kwargs && PyDict_Size(kwargs))) return false;
     Py_ssize_t nargs = PyTuple_GET_SIZE(args);
     bool rms_contract =
         (nargs == 1 && PyDict_GetItem(dict, interned(k_rms_eps, "eps"))
@@ -596,7 +863,6 @@ bool rocm_rms_contract_match(PyObject* module, PyObject* dict, PyObject* args,
             && PyDict_GetItem(dict, interned(k_rms_variance, "variance_epsilon")));
     if (rms_contract) return true;
     return !rms_named && nargs == 1 && runtime_flag_no_grad() && !amp_reg
-        && accelerator_backend_id() == BackendId::Rocm
         && PyDict_GetItem(dict, interned(k_rms_variance, "variance_epsilon"))
         && PyDict_GetItem(dict, interned(k_weight, "weight"));
 }
@@ -605,17 +871,29 @@ PyObject* rocm_bfloat16_rms_inference(PyObject* module, PyObject* dict, PyObject
                                       PyObject* rms_selector_state, bool acl_possible) {
     auto* state = rocm_bfloat16_rms_state;
     if (!state || acl_possible || !runtime_flag_no_grad() || amp_reg || auto_mixed_precision_level
-            || !runtime_flag_use_cuda() || !rms_selector_state || !dict
+            || !runtime_flag_use_cuda() || accelerator_backend_id() != BackendId::Rocm
+            || !rms_selector_state || !dict || !x
             || !default_attribute_lookup(module)) return nullptr;
     auto* weight = stored_field(module, dict, interned(k_weight, "weight"));
     auto* eps = stored_field(module, dict, interned(k_rms_variance, "variance_epsilon"));
     if (!weight || !eps) return nullptr;
+    Py_INCREF(x);
+    PyObjHolder x_ref;
+    x_ref.obj = x;
+    Py_INCREF(weight);
+    PyObjHolder weight_ref;
+    weight_ref.obj = weight;
+    Py_INCREF(eps);
+    PyObjHolder eps_ref;
+    eps_ref.obj = eps;
     auto* tensor = PyTuple_GET_ITEM(state, 2);
     auto* parameter = PyTuple_GET_ITEM(state, 3);
     bool parameter_weight = (PyObject*)Py_TYPE(weight) == parameter;
     if ((PyObject*)Py_TYPE(x) != tensor
             || (!parameter_weight && (PyObject*)Py_TYPE(weight) != tensor)
-            || !(PyFloat_CheckExact(eps) || PyLong_CheckExact(eps))) return nullptr;
+            || !(PyFloat_CheckExact(eps) || PyLong_CheckExact(eps))
+            || !is_ordinary_rocm_var(x) || !is_ordinary_rocm_var(weight))
+        return nullptr;
     static auto* dtype_key = PyUnicode_InternFromString("dtype");
     static auto* shape_key = PyUnicode_InternFromString("shape");
     static auto* getattr_key = PyUnicode_InternFromString("__getattribute__");
@@ -648,11 +926,16 @@ PyObject* rocm_bfloat16_rms_inference(PyObject* module, PyObject* dict, PyObject
         if (PyDict_CheckExact(owner)) {
             if (PyDict_GetItem(owner, key) != expected) return nullptr;
         } else {
-            PyObjHolder actual(PyObject_GetItem(owner, key));
+            PyObjHolder actual;
+            actual.obj = PyObject_GetItem(owner, key);
             if (!actual.obj && PyErr_ExceptionMatches(PyExc_KeyError)) PyErr_Clear();
             if (actual.obj != expected) return nullptr;
         }
     }
+    if (!is_ordinary_rocm_var(x) || !is_ordinary_rocm_var(weight)
+            || a != GET_RAW_PTR(VarHolder, x)->var
+            || w != GET_RAW_PTR(VarHolder, weight)->var)
+        return nullptr;
     // The live registry and hook owners still select the stock provider.
     // Reuse that provider's source but validate the plain, explicitly placed
     // BF16 operands natively; neither its Python predicate nor its wrapper
@@ -670,8 +953,13 @@ PyObject* rocm_bfloat16_rms_inference(PyObject* module, PyObject* dict, PyObject
     if (!std::isfinite(epsilon) || epsilon <= 0) return nullptr;
 #ifdef IS_ROCM
     if (eager_rms && a->mem_ptr && w->mem_ptr) {
-        PyObjHolder direct(eager_rms(x, a, w, epsilon));
+        PyObjHolder direct;
+        direct.obj = eager_rms(x, a, w, epsilon);
         if (!direct.obj || direct.obj != Py_None) return direct.release();
+        if (!is_ordinary_rocm_var(x) || !is_ordinary_rocm_var(weight)
+                || a != GET_RAW_PTR(VarHolder, x)->var
+                || w != GET_RAW_PTR(VarHolder, weight)->var)
+            return nullptr;
     }
 #endif
     auto key = std::make_tuple(width, epsilon, a->dtype().data, rank);
@@ -679,8 +967,9 @@ PyObject* rocm_bfloat16_rms_inference(PyObject* module, PyObject* dict, PyObject
     if (it == rocm_rms_sources.end()) {
         int threads = 1;
         while (threads < std::min<int64>(width, 256)) threads *= 2;
-        PyObjHolder text(PyObject_CallFunction(PyTuple_GET_ITEM(state, 10), "LidOdO",
-            (long long)width, threads, epsilon, Py_False, 0.0, Py_False));
+        PyObjHolder text;
+        text.obj = PyObject_CallFunction(PyTuple_GET_ITEM(state, 10), "LidOdO",
+            (long long)width, threads, epsilon, Py_False, 0.0, Py_False);
         if (!text.obj) return nullptr;
         Py_ssize_t size;
         const char* source = PyUnicode_AsUTF8AndSize(text.obj, &size);
@@ -691,7 +980,13 @@ PyObject* rocm_bfloat16_rms_inference(PyObject* module, PyObject* dict, PyObject
             std::make_shared<CodeEntrySlot>()}).first;
         // Python source generation can re-enter the frontend. Do not retain
         // borrowed input Vars across it or use a kernel for changed operands.
-        if (a != GET_RAW_PTR(VarHolder, x)->var || w != GET_RAW_PTR(VarHolder, weight)->var)
+        if (!is_ordinary_rocm_var(x) || !is_ordinary_rocm_var(weight)
+                || a != GET_RAW_PTR(VarHolder, x)->var
+                || w != GET_RAW_PTR(VarHolder, weight)->var
+                || a->dtype() != ns_bfloat16 || w->dtype() != ns_bfloat16
+                || a->shape.size() != rank || (rank ? a->shape[rank - 1] : 0) != width
+                || w->shape.size() != 1 || w->shape[0] != width
+                || !a->is_contiguous() || !w->is_contiguous())
             return nullptr;
     }
     PyTensorFrontendScope scope(x, nullptr, 0, false);
@@ -715,9 +1010,18 @@ PyObject* rocm_linear_module_inference(PyObject* module, PyObject* dict, PyObjec
             || !dict || !default_attribute_lookup(module)) return nullptr;
     auto* weight = stored_field(module, dict, interned(k_weight, "weight"));
     auto* bias = stored_field(module, dict, interned(k_bias, "bias"));
+    if (!weight || !bias) return nullptr;
+    Py_XINCREF(x);
+    PyObjHolder x_ref;
+    x_ref.obj = x;
+    Py_INCREF(weight);
+    PyObjHolder weight_ref;
+    weight_ref.obj = weight;
+    Py_INCREF(bias);
+    PyObjHolder bias_ref;
+    bias_ref.obj = bias;
 #ifdef IS_ROCM
-    if (torch_functional && reinterpret_cast<PyObject*>(Py_TYPE(module)) == torch_linear_type
-            && weight && bias) {
+    if (torch_functional && reinterpret_cast<PyObject*>(Py_TYPE(module)) == torch_linear_type) {
         static auto* name = PyUnicode_InternFromString("linear");
         // The ordinary module namespace stores a plain function. Re-read
         // that dictionary, not a cached answer, so monkeypatches are visible.
@@ -725,7 +1029,8 @@ PyObject* rocm_linear_module_inference(PyObject* module, PyObject* dict, PyObjec
             ? PyDict_GetItem(PyModule_GetDict(torch_functional), name) : nullptr;
         if (current != torch_linear && current != torch_wrapped_linear) {
             GraphLockSuspend python_call;
-            PyObjHolder callable(PyObject_GetAttr(torch_functional, name));
+            PyObjHolder callable;
+            callable.obj = PyObject_GetAttr(torch_functional, name);
             return callable.obj ? PyObject_CallFunctionObjArgs(callable.obj, x, weight, bias, nullptr) : nullptr;
         }
     }
@@ -741,13 +1046,28 @@ PyObject* rocm_norm_module_inference(PyObject* module, PyObject* dict, PyObject*
     PyObject* provider = group ? rocm_group_kernel : rocm_layer_kernel;
     if (!provider || !runtime_flag_no_grad() || amp_reg || auto_mixed_precision_level
             || !runtime_flag_use_cuda() || accelerator_backend_id() != BackendId::Rocm
-            || !is_var(x) || !stored_attributes(module, dict, {"weight", "bias", "eps"})
+            || !x || !stored_attributes(module, dict, {"weight", "bias", "eps"})
             || !current_function(group ? "group_norm" : "layer_norm",
                                  group ? group_norm_function : layer_norm_function)) return nullptr;
+    Py_INCREF(x);
+    PyObjHolder x_ref;
+    x_ref.obj = x;
+    if (!is_ordinary_rocm_var(x)) return nullptr;
     PyObject* weight = PyDict_GetItemString(dict, "weight");
     PyObject* bias = PyDict_GetItemString(dict, "bias");
     PyObject* eps = PyDict_GetItemString(dict, "eps");
-    if (!is_var(weight) || !is_var(bias) || !PyFloat_CheckExact(eps)) return nullptr;
+    if (!weight || !bias || !eps) return nullptr;
+    Py_INCREF(weight);
+    PyObjHolder weight_ref;
+    weight_ref.obj = weight;
+    Py_INCREF(bias);
+    PyObjHolder bias_ref;
+    bias_ref.obj = bias;
+    Py_INCREF(eps);
+    PyObjHolder eps_ref;
+    eps_ref.obj = eps;
+    if (!is_ordinary_rocm_var(weight) || !is_ordinary_rocm_var(bias) || !PyFloat_CheckExact(eps))
+        return nullptr;
     if (GET_RAW_PTR(VarHolder, x)->var->num < 0
             || GET_RAW_PTR(VarHolder, weight)->var->num < 0
             || GET_RAW_PTR(VarHolder, bias)->var->num < 0) return nullptr;
@@ -759,32 +1079,42 @@ PyObject* rocm_norm_module_inference(PyObject* module, PyObject* dict, PyObject*
         extent = PyDict_GetItemString(dict, "num_groups");
         PyObject* channels = PyDict_GetItemString(dict, "num_channels");
         Var* a = GET_RAW_PTR(VarHolder, x)->var;
-        if (!PyLong_CheckExact(extent) || !PyLong_CheckExact(channels) || a->shape.size() < 2
-                || a->shape[1] != PyLong_AsLongLong(channels)) return nullptr;
+        if (!extent || !channels || !PyLong_CheckExact(extent) || !PyLong_CheckExact(channels)
+                || a->shape.size() < 2 || a->shape[1] != PyLong_AsLongLong(channels)) return nullptr;
         size = PyLong_AsLongLong(extent);
     } else {
         if (!stored_attributes(module, dict, {"normalized_shape", "elementwise_affine"})
                 || PyDict_GetItemString(dict, "elementwise_affine") != Py_True) return nullptr;
         extent = PyDict_GetItemString(dict, "normalized_shape");
-        if (!PyTuple_CheckExact(extent) || PyTuple_GET_SIZE(extent) != 1) return nullptr;
+        if (!extent || !PyTuple_CheckExact(extent) || PyTuple_GET_SIZE(extent) != 1) return nullptr;
         size = 1;
     }
     if (PyErr_Occurred()) return nullptr;
-    PyObjHolder args(PyTuple_Pack(5, x, extent, weight, bias, eps));
-    PyObjHolder selected(kernel_select(
+    PyObjHolder args;
+    args.obj = PyTuple_Pack(5, x, extent, weight, bias, eps);
+    if (!args.obj) return nullptr;
+    PyObjHolder selected;
+    selected.obj = kernel_select(
         group ? interned(k_group_norm, "nn.group_norm")
               : interned(k_layer_norm, "nn.layer_norm.inference"),
-        args.obj, nullptr));
+        args.obj, nullptr);
     if (!selected.obj || selected.obj != provider) return nullptr;
+    if (!is_ordinary_rocm_var(x) || !is_ordinary_rocm_var(weight) || !is_ordinary_rocm_var(bias))
+        return nullptr;
     double epsilon = PyFloat_AS_DOUBLE(eps);
     PyObject* result = build_rocm_norm(x, weight, bias, group ? "group" : "layer", size, epsilon, "");
     if (!result || !group) return result;
-    PyObjHolder out(result);
-    PyObjHolder build(PyObject_CallFunction(partial_type, "OOOOLd", rocm_group_build,
-        x, weight, bias, (long long)size, epsilon));
-    if (!build.obj) return nullptr;
-    PyObjHolder id(PyLong_FromLongLong(GET_RAW_PTR(VarHolder, result)->var->id));
-    PyObjHolder entry(PyTuple_Pack(2, id.obj, build.obj));
+    PyObjHolder out;
+    out.obj = result;
+    PyObjHolder build;
+    build.obj = PyObject_CallFunction(partial_type, "OOOOLd", rocm_group_build,
+        x, weight, bias, (long long)size, epsilon);
+    if (!build.obj || !is_var(result)) return nullptr;
+    PyObjHolder id;
+    id.obj = PyLong_FromLongLong(GET_RAW_PTR(VarHolder, result)->var->id);
+    if (!id.obj) return nullptr;
+    PyObjHolder entry;
+    entry.obj = PyTuple_Pack(2, id.obj, build.obj);
     if (!entry.obj || PyObject_SetAttr(result, interned(k_fuse_activation, "_fuse_activation"), entry.obj))
         return nullptr;
     Py_INCREF(result);

@@ -48,7 +48,8 @@ Var* plain(PyObject* obj) {
             if (attr && attr != Py_None && attr != Py_False) return nullptr;
         }
         // Logical ownership state is handled by the ordinary frontend.
-        if (PyDict_GetItem(*dict, state_key)) return nullptr;
+        if (auto* state = PyDict_GetItem(*dict, state_key); state && state != Py_None)
+            return nullptr;
     }
     auto* holder = GET_RAW_PTR(VarHolder, obj);
     auto* v = holder->var;
@@ -167,9 +168,9 @@ struct Launch {
             && (!v->placement.explicit_backend || v->placement == TensorPlacement(device));
     }
 
-    VarPtr output(const NanoVector& shape, NanoString dtype) const {
+    VarPtr output(const NanoVector& shape, NanoString dtype, TensorPlacement placement) const {
         VarPtr out(shape, dtype);
-        out->placement = TensorPlacement(device);
+        out->placement = placement;
         out->device_id = device.index;
         out->set_stop_grad();
         CHECK(out->alloc(allocator));
@@ -195,6 +196,21 @@ PyObject* wrap(VarPtr&& out, PyObject* like) {
     return make_py_var_typed(Py_TYPE(like), std::move(out), false);
 }
 
+bool matching_frontend_type(std::initializer_list<PyObject*> operands) {
+    auto it = operands.begin();
+    PyTypeObject* type = Py_TYPE(*it);
+    for (++it; it != operands.end(); ++it) {
+        if (*it && *it != Py_None && Py_TYPE(*it) != type) return false;
+    }
+    PyObjHolder expected;
+    expected.obj = fast_wrap_plain_frontend_type(*operands.begin());
+    if (!expected.obj) {
+        PyErr_Clear();
+        return false;
+    }
+    return expected.obj == reinterpret_cast<PyObject*>(type);
+}
+
 } // namespace
 #endif
 
@@ -207,6 +223,9 @@ PyObject* rocm_fast_sdpa_decode(PyObject* q, PyObject* k, PyObject* v, PyObject*
     auto* c = plain(v);
     auto* m = mask == Py_None ? nullptr : plain(mask);
     if (!a || !b || !c || (mask != Py_None && !m) || (m && causal)
+            || !matching_frontend_type({q, k, v, mask})
+            || a->placement != b->placement || a->placement != c->placement
+            || (m && m->placement != a->placement)
             || tracks_gradient(a) || tracks_gradient(b) || tracks_gradient(c)
             || (m && tracks_gradient(m))) Py_RETURN_NONE;
     const auto& qs = a->shape;
@@ -286,9 +305,9 @@ PyObject* rocm_fast_sdpa_decode(PyObject* q, PyObject* k, PyObject* v, PyObject*
     args.splits = (length + args.chunk - 1) / args.chunk;
     const int64 slots = batch * heads * args.splits;
     if (args.splits > 1 && slots > (1 << 23) / (value_width + 2)) Py_RETURN_NONE;
-    auto out = launch.output({batch, heads, 1, value_width}, dtype);
+    auto out = launch.output({batch, heads, 1, value_width}, dtype, a->placement);
     VarPtr scratch;
-    if (args.splits > 1) scratch = launch.output({slots * (value_width + 2)}, ns_float32);
+    if (args.splits > 1) scratch = launch.output({slots * (value_width + 2)}, ns_float32, a->placement);
     auto stream = launch.begin();
     sdpa(a->mem_ptr, b->mem_ptr, c->mem_ptr, m ? m->mem_ptr : nullptr, out->mem_ptr,
          scratch ? scratch->ptr<float>() : nullptr, batch * heads, type, args, stream);
@@ -443,7 +462,8 @@ PyObject* rocm_fast_cat2(PyObject* tensors, int64_t dim) {
     auto* y = tuple ? PyTuple_GET_ITEM(tensors, 1) : PyList_GET_ITEM(tensors, 1);
     auto* a = plain(x);
     auto* b = plain(y);
-    if (!a || !b || !materialized(a) || !materialized(b)
+    if (!a || !b || !matching_frontend_type({x, y}) || a->placement != b->placement
+            || !materialized(a) || !materialized(b)
             || tracks_gradient(a) || tracks_gradient(b) || a->dtype() != b->dtype() || b->num > INT_MAX || a->num > INT_MAX - b->num)
         Py_RETURN_NONE;
     const auto dtype = a->dtype();
@@ -478,7 +498,7 @@ PyObject* rocm_fast_cat2(PyObject* tensors, int64_t dim) {
         args.dim = 4 - rank + dim;
         args.left = a->shape[dim];
     }
-    auto out = launch.output(shape, dtype);
+    auto out = launch.output(shape, dtype, a->placement);
     auto stream = launch.begin();
     cat2(a->mem_ptr, b->mem_ptr, out->mem_ptr, dtype.dsize(), dense, args, stream);
     launch.end();
@@ -496,7 +516,7 @@ PyObject* eager_rms(PyObject* x, Var* a, Var* w, double eps) {
     Launch launch;
     if (!launch.ready(a) || !launch.ready(w) || !wave64_device(launch.device.index)) Py_RETURN_NONE;
     const auto width = a->shape[a->shape.size() - 1];
-    auto out = launch.output(a->shape, a->dtype());
+    auto out = launch.output(a->shape, a->dtype(), a->placement);
     auto stream = launch.begin();
     rms(a->mem_ptr, w->mem_ptr, out->mem_ptr, a->num / width, width, float(eps), stream);
     launch.end();

@@ -61,6 +61,7 @@ def test_direct_sdpa(launchers, dtype, width, length, heads, kv_heads, mask_kind
         jt.sync([q, k, v] + ([mask] if mask is not None else []), False)
         out = launchers.sdpa_decode(q, k, v, mask, causal, scale, heads != kv_heads)
         assert out is not None
+        assert out.placement_backend == q.placement_backend
         _device(out)
         assert out.is_stop_grad() and out.dtype == q.dtype
         a, b, c = [x.float32().numpy().astype(np.float64) for x in (q, k, v)]
@@ -95,6 +96,7 @@ def test_direct_cat2(launchers, dtype, dim, strided):
         jt.sync([a, b], False)
         out = launchers.cat2([a, b], dim)
         assert out is not None
+        assert out.placement_backend == a.placement_backend
         _device(out)
         assert out.dtype == a.dtype
         if dtype in ('float16', 'bfloat16'):
@@ -256,5 +258,23 @@ with torch.no_grad(), forbid_backend_fallbacks(), jt.flag_scope(auto_graph_repla
     with override_kernel('nn.fused_attention_gqa', 'rocm', lambda q, k, v, **kw: q * 5):
         np.testing.assert_array_equal(read(fst.scaled_dot_product_attention(q, k, k, enable_gqa=True)),
                                       np.full(q.shape, 5.))
+
+    # Mixed native jt.Var + torch.Tensor operands or mismatched frontend scope must decline.
+    v_native = jt.ones((1, 4, 1, 16)).stop_grad()
+    k_native = jt.ones((1, 2, 33, 16)).stop_grad()
+    jt.sync([v_native, k_native], True)
+    assert launchers.cat2([v_native, q], -1) is None
+    assert launchers.cat2([q, v_native], -1) is None
+    assert launchers.sdpa_decode(v_native, k, k, None, False, None, True) is None
+    assert launchers.sdpa_decode(q, k_native, k, None, False, None, True) is None
+    token = jt.core._set_tensor_frontend_type(jt.Var)
+    try:
+        assert launchers.cat2([q, q], -1) is None
+        assert launchers.sdpa_decode(q, k, k, None, False, None, True) is None
+    finally:
+        jt.core._reset_tensor_frontend_type(token)
+    joined_mixed = torch.cat([v_native, q], dim=-1)
+    assert type(joined_mixed) is torch.Tensor
+    np.testing.assert_array_equal(read(joined_mixed), np.ones((1, 4, 1, 32)))
 ''', env={'JITTOR_TORCH_SHIM': '1', 'REAL_TORCH_SITE': ''}, text=True, merge_stderr=True)
     assert result.returncode == 0, result.stdout

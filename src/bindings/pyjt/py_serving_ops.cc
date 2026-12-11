@@ -195,6 +195,8 @@ PyObject* try_rocm_clip_grad_l2(PyObject* grads, PyObject* tensor_type,
     static auto* update_key = PyUnicode_InternFromString("update");
     static auto* data_owner_key = PyUnicode_InternFromString("_torch_data_owner");
     static auto* force_cpu_key = PyUnicode_InternFromString("_jittor_torch_force_cpu");
+    static auto* object_state_key = PyUnicode_InternFromString("_torch_object_state");
+    if (!update_key || !data_owner_key || !force_cpu_key || !object_state_key) return nullptr;
     const auto* update = _PyType_Lookup(&PyjtVarHolder.ht_type, update_key);
     auto* type = reinterpret_cast<PyTypeObject*>(tensor_type);
     if ((PyObject*)type != (PyObject*)&PyjtVarHolder.ht_type
@@ -206,12 +208,18 @@ PyObject* try_rocm_clip_grad_l2(PyObject* grads, PyObject* tensor_type,
         if ((Py_TYPE(obj) != type && Py_TYPE(obj) != &PyjtVarHolder.ht_type)
                 || !GET_INITED_FLAG(VarHolder, 1, obj)) Py_RETURN_NONE;
         auto** attrs = _PyObject_GetDictPtr(obj);
-        if (attrs && *attrs && (PyDict_GetItem(*attrs, update_key)
-                || PyDict_GetItem(*attrs, data_owner_key) || PyDict_GetItem(*attrs, force_cpu_key)))
-            Py_RETURN_NONE;
+        if (attrs && *attrs) {
+            auto* state = PyDict_GetItem(*attrs, object_state_key);
+            if (PyDict_GetItem(*attrs, update_key)
+                    || PyDict_GetItem(*attrs, data_owner_key)
+                    || PyDict_GetItem(*attrs, force_cpu_key)
+                    || (state && state != Py_None))
+                Py_RETURN_NONE;
+        }
         auto* holder = GET_RAW_PTR(VarHolder, obj);
         Var* value = holder->var;
         if (holder->has_view_provenance() || holder->get_requires_grad()
+                || holder->views || value->share_src || value->share_next
                 || value->dtype() != ns_float32 || value->num <= 0
                 || !value->is_contiguous() || value->storage_offset_bytes
                 || !value->placement.explicit_backend || value->placement.device.backend != device.backend

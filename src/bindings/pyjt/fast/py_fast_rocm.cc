@@ -242,7 +242,11 @@ PyObject* try_eager_rocm_clone_tensor(PyObject* source) {
     // Exact-type admission is handled by the public callable. In particular,
     // do not bypass the Python protocol of subclasses or wrapper tensors.
     static auto* wrapper = PyUnicode_InternFromString("_torch_wrapper_meta");
-    if (!wrapper) return nullptr;
+    static auto* scalar_0d = PyUnicode_InternFromString("_torch_0d");
+    static auto* data_owner = PyUnicode_InternFromString("_torch_data_owner");
+    static auto* force_cpu = PyUnicode_InternFromString("_jittor_torch_force_cpu");
+    static auto* state_key = PyUnicode_InternFromString("_torch_object_state");
+    if (!wrapper || !scalar_0d || !data_owner || !force_cpu || !state_key) return nullptr;
     auto* descriptor = _PyType_Lookup(Py_TYPE(source), wrapper);
     if (descriptor && descriptor != Py_None) Py_RETURN_NONE;
     auto** attrs = _PyObject_GetDictPtr(source);
@@ -253,6 +257,13 @@ PyObject* try_eager_rocm_clone_tensor(PyObject* source) {
             if (!PyUnicode_CheckExact(key)) Py_RETURN_NONE;
         auto* marker = PyDict_GetItem(*attrs, wrapper);
         if (marker && marker != Py_None) Py_RETURN_NONE;
+        if (PyDict_GetItem(*attrs, scalar_0d)) Py_RETURN_NONE;
+        for (auto* flag_key : {data_owner, force_cpu}) {
+            auto* flag = PyDict_GetItem(*attrs, flag_key);
+            if (flag && flag != Py_None && flag != Py_False) Py_RETURN_NONE;
+        }
+        auto* state = PyDict_GetItem(*attrs, state_key);
+        if (state && state != Py_None) Py_RETURN_NONE;
     }
     auto* holder = GET_RAW_PTR(VarHolder, source);
     if (holder->has_view_provenance() || holder->var->grad_hook) Py_RETURN_NONE;
@@ -466,8 +477,33 @@ PyObject* try_rocm_fast_gelu(PyObject* x, Var* var, NanoString own, bool low) {
     if (!((own == ns_float32 || low) && !amp_reg && runtime_flag_no_grad() && runtime_flag_use_cuda()
             && accelerator_backend_id() == BackendId::Rocm && var->num > 0
             && var->is_contiguous() && !var->storage_offset_bytes
-            && (!var->placement.explicit_backend || var->placement.device.backend == BackendId::Rocm)))
+            && var->placement.explicit_backend && var->placement.device.backend == BackendId::Rocm
+            && GET_INITED_FLAG(VarHolder, 1, x)
+            && Py_TYPE(x)->tp_getattro == PyObject_GenericGetAttr))
         return nullptr;
+    static auto* wrapper_key = PyUnicode_InternFromString("_torch_wrapper_meta");
+    static auto* tf_key = PyUnicode_InternFromString("__torch_function__");
+    static auto* td_key = PyUnicode_InternFromString("__torch_dispatch__");
+    static auto* scalar_0d_key = PyUnicode_InternFromString("_torch_0d");
+    static auto* data_owner_key = PyUnicode_InternFromString("_torch_data_owner");
+    static auto* force_cpu_key = PyUnicode_InternFromString("_jittor_torch_force_cpu");
+    static auto* state_key = PyUnicode_InternFromString("_torch_object_state");
+    if (!wrapper_key || !tf_key || !td_key || !scalar_0d_key
+            || !data_owner_key || !force_cpu_key || !state_key)
+        return nullptr;
+    for (PyObject* hook_key : {wrapper_key, tf_key, td_key}) {
+        auto* hook = _PyType_Lookup(Py_TYPE(x), hook_key);
+        if (hook && hook != Py_None) return nullptr;
+    }
+    auto** attrs = _PyObject_GetDictPtr(x);
+    if (attrs && *attrs) {
+        auto* state = PyDict_GetItem(*attrs, state_key);
+        if (state && state != Py_None) return nullptr;
+        for (PyObject* flag_key : {wrapper_key, scalar_0d_key, data_owner_key, force_cpu_key}) {
+            auto* flag = PyDict_GetItem(*attrs, flag_key);
+            if (flag && flag != Py_None && flag != Py_False) return nullptr;
+        }
+    }
     PyTensorFrontendScope scope(x, nullptr, 0, false);
     GET_RAW_PTR(VarHolder, x)->observe_alias_history();
     var = GET_RAW_PTR(VarHolder, x)->var;

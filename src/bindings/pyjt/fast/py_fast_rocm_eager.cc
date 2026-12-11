@@ -52,10 +52,27 @@ VarHolder* plain(PyObject* value) {
             auto* attr = PyDict_GetItem(*dict, marker);
             if (attr && attr != Py_None && attr != Py_False) return nullptr;
         }
-        if (auto* state = PyDict_GetItem(*dict, state_key)) {
+        if (auto* raw_state = PyDict_GetItem(*dict, state_key); raw_state && raw_state != Py_None) {
+            Py_INCREF(value);
+            PyObjHolder value_ref(value);
+            Py_INCREF(raw_state);
+            PyObjHolder state(raw_state);
             for (const char* field : {"scalar_marker", "data_owner", "force_cpu"}) {
-                PyObjHolder attr(PyObject_GetAttrString(state, field));
-                if (!attr.obj || (attr.obj != Py_None && attr.obj != Py_False)) return nullptr;
+                PyObjHolder attr;
+                attr.obj = PyObject_GetAttrString(state.obj, field);
+                if (!attr.obj) {
+                    if (PyErr_ExceptionMatches(PyExc_AttributeError)) PyErr_Clear();
+                    return nullptr;
+                }
+                if (attr.obj != Py_None && attr.obj != Py_False) return nullptr;
+            }
+            if (!GET_INITED_FLAG(VarHolder, 1, value)) return nullptr;
+            dict = _PyObject_GetDictPtr(value);
+            if (dict && *dict) {
+                for (auto* marker : {wrapper, scalar, data_owner, cpu}) {
+                    auto* attr = PyDict_GetItem(*dict, marker);
+                    if (attr && attr != Py_None && attr != Py_False) return nullptr;
+                }
             }
         }
     }
@@ -81,11 +98,14 @@ bool can_launch(std::initializer_list<PyObject*> inputs) {
         if (!holder || !holder->var->is_finished() || !holder->var->allocator
                 || !holder->var->allocator->is_cuda()) return false;
     }
-    PyObjHolder module(PyImport_ImportModule("jittor.backends.rocm.eager"));
+    PyObjHolder module;
+    module.obj = PyImport_ImportModule("jittor.backends.rocm.eager");
     if (!module.obj) return false;
-    PyObjHolder load(PyObject_GetAttrString(module.obj, "load"));
+    PyObjHolder load;
+    load.obj = PyObject_GetAttrString(module.obj, "load");
     if (!load.obj) return false;
-    PyObjHolder loaded(PyObject_CallObject(load.obj, nullptr));
+    PyObjHolder loaded;
+    loaded.obj = PyObject_CallObject(load.obj, nullptr);
     return loaded.obj && launches && active();
 }
 
@@ -130,7 +150,13 @@ struct LaunchScope {
     }
 
     ~LaunchScope() {
-        if (launched) backend_compute_stream_release(1ull << device.index);
+        if (launched && device.index >= 0 && device.index < 64) {
+            try {
+                backend_compute_stream_release(1ull << device.index);
+            } catch (const std::exception& error) {
+                LOGe << "ROCm eager compute handoff failed: " << error.what();
+            } catch (...) {}
+        }
     }
 
     VarPtr output(const NanoVector& shape, NanoString dtype, TensorPlacement placement) {
@@ -183,7 +209,10 @@ PyObject* run_index(PyObject* x_obj, int64 dim, PyObject* idx_obj, PyObject* src
     auto* xh = plain(x_obj);
     auto* ih = plain(idx_obj);
     auto* sh = src_obj ? plain(src_obj) : nullptr;
-    if (!xh || !ih || (src_obj && !sh)) Py_RETURN_NONE;
+    if (!xh || !ih || (src_obj && !sh)) {
+        if (PyErr_Occurred()) return nullptr;
+        Py_RETURN_NONE;
+    }
     if (Py_TYPE(x_obj) != Py_TYPE(idx_obj) || (src_obj && Py_TYPE(x_obj) != Py_TYPE(src_obj))) Py_RETURN_NONE;
     auto* x = xh->var;
     auto* ids = ih->var;
@@ -203,6 +232,7 @@ PyObject* run_index(PyObject* x_obj, int64 dim, PyObject* idx_obj, PyObject* src
     LaunchScope scope;
     if (!scope.alloc || !ready(ids, scope.device, scope.alloc)
             || (src && !ready(src, scope.device, scope.alloc))) Py_RETURN_NONE;
+    std::optional<PyTensorFrontendScope> frontend;
     VarPtr out;
     bool zero = false;
     if (!src) {
@@ -229,12 +259,19 @@ PyObject* run_index(PyObject* x_obj, int64 dim, PyObject* idx_obj, PyObject* src
             if (x->flag(VarFlags::_host_resident)) Py_RETURN_NONE;
             // Recognize a pending broadcast of a host-known +0, as made by
             // zeros_like. Unlike arbitrary pending inputs it needs no flush.
-            PyObjHolder literal(pending_host_scalar(xh));
-            if (!literal.obj || !PyFloat_CheckExact(literal.obj) || PyFloat_AS_DOUBLE(literal.obj) != 0.0
+            PyObjHolder literal;
+            literal.obj = pending_host_scalar(xh);
+            if (!literal.obj) {
+                if (PyErr_Occurred()) return nullptr;
+                Py_RETURN_NONE;
+            }
+            if (!PyFloat_CheckExact(literal.obj) || PyFloat_AS_DOUBLE(literal.obj) != 0.0
                     || std::signbit(PyFloat_AS_DOUBLE(literal.obj))) Py_RETURN_NONE;
             zero = true;
-            out = scope.output(x->shape, x->dtype(), x->placement);
         }
+        frontend.emplace(x_obj, nullptr, 0, false);
+        xh->check_inplace_autograd();
+        if (zero) out = scope.output(x->shape, x->dtype(), x->placement);
     }
     check_backward_storage_read(ids);
     if (!zero) check_backward_storage_read(x);
@@ -283,7 +320,10 @@ PyObject* rocm_eager_factory(PyObject* reference_or_shape, PyObject* tensor_type
     if (Py_TYPE(reference_or_shape) == type) {
         auto* h = plain(reference_or_shape);
         if (!h || !h->var->placement.explicit_backend
-                || h->var->placement.device.backend != BackendId::Rocm) Py_RETURN_NONE;
+                || h->var->placement.device.backend != BackendId::Rocm) {
+            if (PyErr_Occurred()) return nullptr;
+            Py_RETURN_NONE;
+        }
         shape = h->var->shape;
         dtype = h->var->dtype();
         if (device == -2) device = h->var->placement.device.index;
@@ -359,7 +399,8 @@ PyObject* rocm_eager_factory(PyObject* reference_or_shape, PyObject* tensor_type
         result->set_flag(VarFlags::_is_scalar, 0);
         result->set_stop_grad();
     }
-    PyObjHolder obj(make_py_var_typed(type, std::move(result), true));
+    PyObjHolder obj;
+    obj.obj = make_py_var_typed(type, std::move(result), true);
     if (!obj.obj) return nullptr;
     static auto* mutable_key = PyUnicode_InternFromString("_jittor_torch_ext_mutable");
     if (PyObject_SetAttr(obj.obj, mutable_key, Py_True) < 0) return nullptr;
@@ -374,7 +415,11 @@ void bind_rocm_eager_launchers(PyObject* capsule) {
 #if defined(IS_ROCM) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
     const auto* table = static_cast<const rocm_eager::Launchers*>(
         PyCapsule_GetPointer(capsule, rocm_eager::capsule_name));
-    if (table) launches = table;
+    if (!table) {
+        PyErr_Clear();
+        throw std::invalid_argument("invalid ROCm eager launchers capsule");
+    }
+    launches = table;
 #else
     (void)capsule;
 #endif
@@ -388,7 +433,10 @@ PyObject* rocm_eager_gelu(PyObject* input, bool tanh) {
     }
     auto* holder = plain(input);
     Dtype dtype;
-    if (!holder || !dtype_for(holder->var->dtype(), dtype)) Py_RETURN_NONE;
+    if (!holder || !dtype_for(holder->var->dtype(), dtype)) {
+        if (PyErr_Occurred()) return nullptr;
+        Py_RETURN_NONE;
+    }
     auto* x = holder->var;
     LaunchScope scope;
     if (!scope.alloc || !ready(x, scope.device, scope.alloc)) Py_RETURN_NONE;
@@ -411,7 +459,10 @@ PyObject* rocm_eager_softmax(PyObject* input, int64 dim, bool zero_neg_inf) {
     }
     auto* holder = plain(input);
     Dtype dtype;
-    if (!holder || !dtype_for(holder->var->dtype(), dtype)) Py_RETURN_NONE;
+    if (!holder || !dtype_for(holder->var->dtype(), dtype)) {
+        if (PyErr_Occurred()) return nullptr;
+        Py_RETURN_NONE;
+    }
     auto* x = holder->var;
     const int rank = x->shape.size();
     if (!rank || (dim != -1 && dim != rank - 1)) Py_RETURN_NONE;
@@ -441,7 +492,10 @@ PyObject* rocm_eager_layer_norm(PyObject* input, NanoVector normalized, PyObject
     }
     auto* holder = plain(input);
     Dtype dtype;
-    if (!holder || !dtype_for(holder->var->dtype(), dtype)) Py_RETURN_NONE;
+    if (!holder || !dtype_for(holder->var->dtype(), dtype)) {
+        if (PyErr_Occurred()) return nullptr;
+        Py_RETURN_NONE;
+    }
     auto* x = holder->var;
     const int dims = normalized.size();
     const int rank = x->shape.size();
@@ -458,6 +512,9 @@ PyObject* rocm_eager_layer_norm(PyObject* input, NanoVector normalized, PyObject
         if (PyErr_Occurred()) return nullptr;
         Py_RETURN_NONE;
     }
+    if (holder->var != x || (w && GET_RAW_PTR(VarHolder, weight)->var != w)
+            || (b && GET_RAW_PTR(VarHolder, bias)->var != b))
+        Py_RETURN_NONE;
     LaunchScope scope;
     if (!scope.alloc || !ready(x, scope.device, scope.alloc)
             || (w && !ready(w, scope.device, scope.alloc))
@@ -488,7 +545,10 @@ PyObject* rocm_eager_gather(PyObject* x, int64 dim, PyObject* index) {
 
 PyObject* rocm_eager_scatter_inplace(PyObject* x, int64 dim, PyObject* index, PyObject* src, bool add) {
 #if defined(IS_ROCM) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
-    if (!ordinary_rocm_scatter(x)) Py_RETURN_NONE;
+    if (!ordinary_rocm_scatter(x)) {
+        if (PyErr_Occurred()) return nullptr;
+        Py_RETURN_NONE;
+    }
     return run_index(x, dim, index, src, add ? rocm_eager::IndexOp::Add : rocm_eager::IndexOp::Scatter);
 #else
     (void)x; (void)dim; (void)index; (void)src; (void)add;
