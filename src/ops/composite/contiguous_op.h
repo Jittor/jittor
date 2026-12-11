@@ -12,6 +12,7 @@ struct ContiguousOp : Op {
     const char* name() const override { return "contiguous"; }
     void infer_shape() override;
     VarPtr grad(Var*, Var* dout, Var*, int) override;
+    void run() override;
     DECLARE_jit_run;
 };
 }

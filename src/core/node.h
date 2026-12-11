@@ -143,6 +143,11 @@ struct VarFlags {
         // keeps its grad_fn -- unlike a user source, a parameter or a
         // detach()/no_grad output.
         _had_backward_producer,
+        // Held by a live VarHolder and fused without materializing in a prior
+        // normal batch. A second batch reading the same still-pending Var
+        // materializes it so precomputed cross-step tensors neither recompute
+        // every step nor trigger mid-run JIT invalidation on a later sync_all.
+        _fused_before,
         _end,
     };
 };

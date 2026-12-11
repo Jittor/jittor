@@ -936,7 +936,8 @@ void Op::prepare_codegen_key(JK& jk) {
     jk << name();
     auto pre_size = jk.size;
     const auto backend = execution_backend();
-    prepare_fragment_on(jk, backend);
+    if (!(backend == BackendId::Cpu && is_op(op_ids::contiguous())))
+        prepare_fragment_on(jk, backend);
     if (jk.size == pre_size) {
         // not a jit op
         bool has_cuda = flag(OpFlags::_cuda);
