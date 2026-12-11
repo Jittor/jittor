@@ -362,6 +362,16 @@ _PY_ZEROS = zeros
 
 
 def zeros_like(*args, **kwargs):
+    if (not kwargs and len(args) == 1 and _CUDA_FAST_ZEROS is not None
+            and _EMPTY_FAST_TARGET is not None):
+        x = args[0]
+        if (isinstance(x, jt.Var) and not getattr(x, "_jittor_torch_meta_data", False)
+                and int(x.placement_backend) == 1 and x._storage_is_contiguous()):
+            dt_name = _EMPTY_DTYPE_CACHE.get(x.dtype)
+            if dt_name is not None:
+                res = _CUDA_FAST_ZEROS(tuple(x.shape), dt_name, _EMPTY_FAST_TARGET[1], int(x.device_id))
+                if res is not None:
+                    return res
     return _invoke_factory("zeros_like", args, kwargs)
 
 

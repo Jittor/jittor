@@ -414,8 +414,9 @@ MIGRATED_GRAD_DTYPE_USER_BOUNDARIES = {
     # .data can replace storage shape while preserving a recorded producer:
     # validate returned gradient rank and broadcast-compatible extents against
     # that recorded contract. Both are caller-controlled shape boundaries.
-    # Replay probes reject thread/LIFO misuse and absent gradient snapshots.
-    "src/core/grad.cc": 10,
+    # Replay probes reject thread/LIFO misuse (end & internal-no_grad query)
+    # and absent gradient snapshots.
+    "src/core/grad.cc": 11,
 }
 
 

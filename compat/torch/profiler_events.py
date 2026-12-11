@@ -548,65 +548,7 @@ def _jittor_frame(path):
     return result
 
 
-_demangled = {}
-_demangle_fns = None
-
-
-def _get_demangle_fns():
-    """Load __cxa_demangle and libc free once per process without repeated
-    ctypes.util.find_library subprocess forks."""
-    global _demangle_fns
-    if _demangle_fns is not None:
-        return _demangle_fns
-    import ctypes
-    lib = None
-    for candidate in ("libstdc++.so.6", "libc++abi.so.1"):
-        try:
-            lib = ctypes.CDLL(candidate)
-            break
-        except OSError:
-            continue
-    if lib is None:
-        import ctypes.util
-        found = ctypes.util.find_library("stdc++")
-        if found:
-            try:
-                lib = ctypes.CDLL(found)
-            except OSError:
-                lib = None
-    if lib is None or not hasattr(lib, "__cxa_demangle"):
-        _demangle_fns = (None, None)
-        return _demangle_fns
-    demangle = lib.__cxa_demangle
-    demangle.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p,
-                         ctypes.POINTER(ctypes.c_int)]
-    demangle.restype = ctypes.c_void_p
-    free_fn = ctypes.CDLL(None).free
-    free_fn.argtypes = [ctypes.c_void_p]
-    free_fn.restype = None
-    _demangle_fns = (demangle, free_fn)
-    return _demangle_fns
-
-
-def _demangle(name):
-    """A kernel's C++ name as PyTorch's profiler shows it ("void ns::kernel<...>(...)")."""
-    if not name.startswith("_Z"):
-        return name
-    cached = _demangled.get(name)
-    if cached is not None:
-        return cached
-    import ctypes
-    text = name
-    demangle, free_fn = _get_demangle_fns()
-    if demangle is not None:
-        status = ctypes.c_int()
-        out = demangle(name.encode(), None, None, ctypes.byref(status))
-        if out:
-            if status.value == 0:
-                text = ctypes.string_at(out).decode("utf-8", "replace")
-            free_fn(ctypes.c_void_p(out))
-    _demangled[name] = text
-    return text
+from jittor.profiling._demangle import demangle as _demangle
 
 
 def _op_stacks(result, record, strings):

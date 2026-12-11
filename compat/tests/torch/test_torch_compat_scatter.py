@@ -564,5 +564,126 @@ class TestOneHot(Base):
         both_devices(body)
 
 
+@unittest.skipIf(not _test_capability.check_accelerator("cuda", backend=jt).enabled,
+                 "no usable CUDA in this build")
+class TestCudaEagerGatherScatter(Base):
+    def test_cuda_eager_gather_scatter_dtypes_and_inner_dims(self):
+        rng = np.random.RandomState(42)
+        with jt.flag_scope(use_cuda=1):
+            for dtype, np_dt, atol in (
+                (torch.float32, np.float32, 1e-5),
+                (torch.float16, np.float16, 5e-3),
+                (torch.bfloat16, np.float32, 2e-2),
+            ):
+                for idx_dtype in (torch.int32, torch.int64):
+                    # Case 1: inner == 1 (last dim gather / scatter_ / scatter_add_)
+                    x_np = rng.randn(16, 32).astype(np.float32)
+                    idx_uniq = np.stack([rng.permutation(32)[:12] for _ in range(16)], axis=0)
+                    idx_dup = rng.randint(0, 32, size=(16, 48))
+                    src_uniq = rng.randn(16, 12).astype(np.float32)
+                    src_dup = rng.randn(16, 48).astype(np.float32)
+
+                    x = torch.tensor(x_np, device="cuda", dtype=dtype)
+                    iu = torch.tensor(idx_uniq, device="cuda", dtype=idx_dtype)
+                    idup = torch.tensor(idx_dup, device="cuda", dtype=idx_dtype)
+                    su = torch.tensor(src_uniq, device="cuda", dtype=dtype)
+                    sdup = torch.tensor(src_dup, device="cuda", dtype=dtype)
+
+                    x_ref = x.float().cpu().numpy()
+                    su_ref = su.float().cpu().numpy()
+                    sdup_ref = sdup.float().cpu().numpy()
+
+                    g = torch.gather(x, 1, iu)
+                    self.ac(g.float().cpu().numpy(),
+                            np.take_along_axis(x_ref, idx_uniq, axis=1),
+                            atol=atol, rtol=atol,
+                            msg=f"cuda eager gather inner=1 {dtype} {idx_dtype}")
+
+                    # scatter_ on zeros_like (pending/fast zero target)
+                    z = torch.zeros_like(x)
+                    out_z = z.scatter_(1, iu, su)
+                    self.assertIs(out_z, z)
+                    self.ac(z.float().cpu().numpy(),
+                            np_scatter(np.zeros_like(x_ref), 1, idx_uniq, su_ref),
+                            atol=atol, rtol=atol,
+                            msg=f"cuda eager scatter_ zeros_like {dtype} {idx_dtype}")
+
+                    # scatter_ on materialized non-zero target (true in-place)
+                    m = x.clone()
+                    jt.sync([m, iu, su, idup, sdup])
+                    ptr_before = m.data_ptr()
+                    out_m = m.scatter_(1, iu, su)
+                    self.assertIs(out_m, m)
+                    self.assertEqual(m.data_ptr(), ptr_before)
+                    self.ac(m.float().cpu().numpy(),
+                            np_scatter(x_ref, 1, idx_uniq, su_ref),
+                            atol=atol, rtol=atol,
+                            msg=f"cuda eager scatter_ inplace {dtype} {idx_dtype}")
+
+                    # scatter_add_ with duplicate indices on both zeros_like and non-zero
+                    za = torch.zeros_like(x)
+                    za.scatter_add_(1, idup, sdup)
+                    self.ac(za.float().cpu().numpy(),
+                            np_scatter(np.zeros_like(x_ref), 1, idx_dup, sdup_ref, reduce="add"),
+                            atol=atol, rtol=atol,
+                            msg=f"cuda eager scatter_add_ zeros_like {dtype} {idx_dtype}")
+
+                    ma = x.clone()
+                    jt.sync([ma])
+                    ptr_a = ma.data_ptr()
+                    ma.scatter_add_(1, idup, sdup)
+                    self.assertEqual(ma.data_ptr(), ptr_a)
+                    self.ac(ma.float().cpu().numpy(),
+                            np_scatter(x_ref, 1, idx_dup, sdup_ref, reduce="add"),
+                            atol=atol, rtol=atol,
+                            msg=f"cuda eager scatter_add_ inplace {dtype} {idx_dtype}")
+
+                    # Case 2: inner > 1 (middle dim 3D gather / scatter_add_)
+                    x3_np = rng.randn(4, 12, 8).astype(np.float32)
+                    i3_np = rng.randint(0, 12, size=(4, 16, 8))
+                    s3_np = rng.randn(4, 16, 8).astype(np.float32)
+                    x3 = torch.tensor(x3_np, device="cuda", dtype=dtype)
+                    i3 = torch.tensor(i3_np, device="cuda", dtype=idx_dtype)
+                    s3 = torch.tensor(s3_np, device="cuda", dtype=dtype)
+                    x3_ref = x3.float().cpu().numpy()
+                    s3_ref = s3.float().cpu().numpy()
+
+                    g3 = torch.gather(x3, 1, i3)
+                    self.ac(g3.float().cpu().numpy(),
+                            np.take_along_axis(x3_ref, i3_np, axis=1),
+                            atol=atol, rtol=atol,
+                            msg=f"cuda eager gather inner>1 {dtype} {idx_dtype}")
+
+                    z3 = torch.zeros_like(x3)
+                    z3.scatter_add_(1, i3, s3)
+                    self.ac(z3.float().cpu().numpy(),
+                            np_scatter(np.zeros_like(x3_ref), 1, i3_np, s3_ref, reduce="add"),
+                            atol=atol, rtol=atol,
+                            msg=f"cuda eager scatter_add_ inner>1 {dtype} {idx_dtype}")
+
+    def test_cuda_eager_gather_scatter_autograd_fallback(self):
+        with jt.flag_scope(use_cuda=1):
+            x = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], device="cuda", requires_grad=True)
+            idx = torch.tensor([[2, 0], [1, 1]], device="cuda", dtype=torch.int64)
+            out = torch.gather(x, 1, idx)
+            out.sum().backward()
+            self.ac(x.grad.cpu().numpy(), np.array([[1., 0., 1.], [0., 2., 0.]], dtype=np.float32))
+
+            src = torch.tensor([[1.5, 2.5], [3.5, 4.5]], device="cuda", requires_grad=True)
+            dst = torch.zeros((2, 3), device="cuda")
+            out_s = dst.scatter_add(1, idx, src)
+            (out_s * 2.0).sum().backward()
+            self.ac(src.grad.cpu().numpy(), np.full((2, 2), 2.0, dtype=np.float32))
+
+            # Non-leaf target with requires_grad=True must fall back cleanly on scatter_add_.
+            src2 = torch.tensor([[1.5, 2.5], [3.5, 4.5]], device="cuda", requires_grad=True)
+            base = torch.zeros((2, 3), device="cuda", requires_grad=True)
+            dst2 = base + 0.0
+            dst2.scatter_add_(1, idx, src2)
+            (dst2 * 3.0).sum().backward()
+            self.ac(src2.grad.cpu().numpy(), np.full((2, 2), 3.0, dtype=np.float32))
+            self.ac(base.grad.cpu().numpy(), np.full((2, 3), 3.0, dtype=np.float32))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

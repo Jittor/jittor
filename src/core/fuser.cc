@@ -15,6 +15,7 @@
 #include "core/graph.h"
 #include "core/fused_op.h"
 #include "runtime/graph_capture.h"
+#include "ops/reduce_op.h"
 #include <algorithm>
 
 namespace jittor {
@@ -302,6 +303,16 @@ void count_fuse(int64_t tt, int start_var_num, const vector<Op*>& ops, const vec
             if (var->outputs().size() >= 16) return false;
             if (op->type() == OpType::other || other->type() == OpType::other) return false;
             if (other->type() == OpType::broadcast || op->type() == OpType::broadcast) return false;
+            // Two sibling reductions over DIFFERENT axes cannot share a single
+            // register-accumulated inner loop: fusing them forces per-element
+            // global atomicAdd on the orthogonal axis (3-6x slower on CUDA).
+            // Same-mask reductions (e.g. softmax max+sum, LayerNorm sum+sum_sq)
+            // still fuse cleanly.
+            if (op->type() == OpType::reduce && other->type() == OpType::reduce) {
+                auto* r1 = dynamic_cast<ReduceOp*>(op);
+                auto* r2 = dynamic_cast<ReduceOp*>(other);
+                if (r1 && r2 && r1->reduce_mask != r2->reduce_mask) return false;
+            }
             return true;
         }
         return false;

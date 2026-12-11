@@ -344,6 +344,17 @@ class Optimizer(object):
                 if not _param_requires_grad(p) or not _grad_matches_param(p, g): continue
                 grads.append(g)
         if len(grads) == 0: return
+        if float(norm_type) == 2.0:
+            from jittor._runtime.dispatch import backend_op as _backend_op
+            _mt_l2 = _backend_op("multi_tensor_l2_norm")
+            _mt_scale = _backend_op("multi_tensor_clip_scale")
+            total_norm = _mt_l2(grads, False, True)
+            if total_norm is not None:
+                scaled = _mt_scale(grads, total_norm, float(max_norm), 1e-6)
+                if scaled is not None:
+                    for g, ng in zip(grads, scaled):
+                        _update_preserve_dtype(g, ng)
+                    return
         # Compute norm in float32 across possibly mixed-dtype gradients so
         # concat never fails on dtype mismatch or overflows in FP16/BF16.
         flat_grads = [g.flatten().float32() for g in grads]

@@ -24,6 +24,8 @@ _ORIG_GRAD_FGET_CODE = _tensor_object_state._GRAD_PUBLICATION_PROTOCOL[2]
 _ORIG_GRAD_FGET_CLOSURE = _tensor_object_state._GRAD_PUBLICATION_PROTOCOL[3]
 _ORIG_GRAD_FSET_CODE = _tensor_object_state._GRAD_PUBLICATION_PROTOCOL[4]
 _ORIG_GET_STATE = _tensor_object_state._GRAD_PUBLICATION_PROTOCOL[6]
+_ORIG_OPTIMIZER_UPDATE = _optimizer_update
+_ORIG_OPTIMIZER_UPDATE_MANY = _optimizer_update_many
 
 
 def _grad_slot_protocol_intact(frontend, *, check_grad_setter=False):
@@ -331,6 +333,21 @@ def _update_in_target_dtype(target, value):
     _update_preserve_dtype(target, value)
 
 
+def _eager_cuda_adamw_writers_intact(active):
+    """True when canonical tensor/batch writers have not been patched."""
+    if _optimizer_update_many is not _ORIG_OPTIMIZER_UPDATE_MANY:
+        return False
+    frontend = get_install_context(jt).target_namespace
+    allowed = (frontend.Tensor, frontend.nn.Parameter)
+    for cls in allowed:
+        if getattr(cls, "_optimizer_update", None) is not _ORIG_OPTIMIZER_UPDATE:
+            return False
+    for p, m, v, _, _ in active:
+        if type(p) not in allowed or type(m) not in allowed or type(v) not in allowed:
+            return False
+    return True
+
+
 def _try_batch_update(active, updates):
     """Batch canonical writes, preserving custom writers and capture paths."""
     from jittor._runtime import step_capture
@@ -529,6 +546,16 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                     param_steps[i] = int(param_steps[i]) + 1
                     stepped.append(i)
             lr_arg = lr
+            if (not step_capture.active() and not step_capture.tracing()
+                    and not isinstance(lr_arg, jt.Var)
+                    and getattr(fused_impl, "_is_builtin_cuda_fused_adamw", False)
+                    and _eager_cuda_adamw_writers_intact(active)):
+                eager_adamw = getattr(jt.core, "_try_cuda_eager_fused_adamw", None)
+                if eager_adamw is not None:
+                    with jt.no_grad():
+                        if eager_adamw(active, float(lr_arg), float(b0), float(b1),
+                                       float(weight_decay), float(eps)):
+                            continue
             if step_capture.active():   # a replay advances these without step()
                 if not group_decoupled:
                     # A nonzero coupled Adam decay requires the ordinary

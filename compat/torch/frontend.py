@@ -329,15 +329,40 @@ def make_tensor_type(backend):
     })
 
 
+_CLONE_DEPS = None
+
+
+def _get_clone_deps():
+    global _CLONE_DEPS
+    if _CLONE_DEPS is None:
+        import jittor as backend
+        from .tensor_layout import CHANNELS_LAST_3D, copy_channels_last_3d
+        from .tensor_state import compatibility_owner
+        from .types import _var_is_cpu_resident
+        eager = getattr(backend.core, "_cuda_eager_clone", None)
+        _CLONE_DEPS = (
+            backend, CHANNELS_LAST_3D, copy_channels_last_3d,
+            compatibility_owner, _var_is_cpu_resident, eager,
+        )
+    return _CLONE_DEPS
+
+
 def clone(input, *, memory_format=None):
     """Copy Tensor storage through the native copy op, preserving gradients."""
+    backend, CHANNELS_LAST_3D, copy_channels_last_3d, compatibility_owner, _var_is_cpu_resident, eager_clone = _get_clone_deps()
+    if (eager_clone is not None
+            and (memory_format is None
+                 or memory_format in ("preserve_format", "contiguous_format"))):
+        target = compatibility_owner(backend)
+        in_type = type(input)
+        if in_type is target.Var or in_type is target.nn.Parameter:
+            if "_torch_wrapper_meta" not in input.__dict__:
+                fast = eager_clone(input, target.Var)
+                if fast is not None:
+                    return fast
     if getattr(input, "_torch_wrapper_meta", None) is not None:
         from .wrapper_subclass import _w_clone
         return _w_clone(input, memory_format=memory_format)
-    import jittor as backend
-    from .tensor_layout import CHANNELS_LAST_3D, copy_channels_last_3d
-    from .tensor_state import compatibility_owner
-    from .types import _var_is_cpu_resident
     if not isinstance(input, backend.Var):
         raise TypeError("clone expects a tensor")
     if memory_format not in (None, "preserve_format", "contiguous_format", CHANNELS_LAST_3D):

@@ -7,7 +7,9 @@ import itertools
 import warnings
 import numpy as np
 from builtins import int as ori_int
+import jittor_core as _jittor_core
 from jittor_core import Var, ops
+_TRY_COLLECT_MODULE_PARAMS = getattr(_jittor_core, "_try_collect_module_params", None)
 from .hooks import _ModuleBackwardHooks, _RemovableHandle, grad_hooker
 
 #: jittor's flags object and the automatic-replay policy, bound on first use.
@@ -106,6 +108,7 @@ _VIEW_ROLES = {
 #: override it; only the implementations listed here are followed lazily, and
 #: any other override is left to walk its own subtree (see `_walk`).
 _WALK_CHILDREN = {}
+_SEQ_DFS = None
 
 
 def _walk(module, recurse=True, memo=None):
@@ -146,6 +149,35 @@ def _walk(module, recurse=True, memo=None):
             for key, child in reversed(child_pairs):
                 todo.append((dot + str(key), child, True))
             del child_pairs
+
+
+def _walk_modules(module, recurse=True):
+    """Yield every reachable module in ``dfs`` pre-order without building prefix strings."""
+    todo = [(module, recurse)]
+    ancestors = set()
+    walk_children = _WALK_CHILDREN
+    while todo:
+        current, descend = todo.pop()
+        if descend is None:
+            ancestors.remove(id(current))
+            continue
+        cid = id(current)
+        if cid in ancestors:
+            continue
+        children = walk_children.get(type(current).dfs)
+        if children is None:
+            for _, mod in _walk_by_dfs(current, "", descend):
+                yield mod
+            continue
+        yield current
+        if descend:
+            child_pairs = children(current)
+            if type(child_pairs) is list and not child_pairs:
+                continue
+            ancestors.add(cid)
+            todo.append((current, None))
+            for _, child in reversed(child_pairs):
+                todo.append((child, True))
 
 
 def _walk_by_dfs(module, prefix, recurse):
@@ -594,6 +626,46 @@ class Module:
                 leaf = key if type(key) is str else str(key)
                 yield (prefix + "." + leaf if prefix else leaf, var)
 
+    def _iter_param_vars(self, recurse=True):
+        ''' Fast generator yielding deduplicated parameter Vars without building name strings. '''
+        seen = set()
+        default_roles = Module._var_roles
+        default_attrs = Module._var_attrs
+        param_role = _ROLE_PARAMETER
+        for module in _walk_modules(self, recurse):
+            mtype = type(module)
+            if mtype._var_roles is default_roles and mtype._var_attrs is default_attrs:
+                d = module.__dict__
+                if not d.get("_buffer_names") and not d.get("_non_parameter_names"):
+                    parameter_names = d.get("_parameter_names", ())
+                    for k, v in d.items():
+                        if isinstance(v, Var):
+                            if type(k) is str and k[:1] == "_" and k not in parameter_names:
+                                continue
+                            vd = v.__dict__
+                            if vd.get("is_buffer") is True or vd.get("persistent") is False:
+                                continue
+                            vid = id(v)
+                            if vid not in seen:
+                                seen.add(vid)
+                                yield v
+                    continue
+            for _, var, role in module._var_roles():
+                if role != param_role:
+                    continue
+                vid = id(var)
+                if vid not in seen:
+                    seen.add(vid)
+                    yield var
+
+    def _collect_param_vars_fast(self, recurse=True, leaf_reg=None):
+        """Fast C++ parameter collection; returns list, (list, unregistered), or None."""
+        fn = _TRY_COLLECT_MODULE_PARAMS
+        if fn is None:
+            return None
+        return fn(self, True if recurse else False, Module, Module.dfs, _SEQ_DFS,
+                  Module._var_roles, Module._var_attrs, leaf_reg)
+
     def parameters(self, recurse=True) -> List:
         ''' Returns a list of module parameters.
 
@@ -612,6 +684,9 @@ class Module:
             2.weight
             2.bias
         '''
+        fast = self._collect_param_vars_fast(recurse, None)
+        if fast is not None:
+            return fast
         return [v for _, v in self._named_vars("parameters", recurse)]
 
     def state_dict(self, to=None, recurse=True, destination=None, prefix="",

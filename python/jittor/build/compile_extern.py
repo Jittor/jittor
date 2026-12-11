@@ -902,7 +902,10 @@ def _nccl_store_timeout():
     return timeout
 
 
-def _init_nccl_from_store(nccl_module, store=None):
+NCCL_WORLD_UNIQUE_ID_KEY = "jittor/nccl/world/unique_id"
+
+
+def _init_nccl_from_store(nccl_module, store=None, *, defer_device=False):
     """Exchange NCCL's opaque bootstrap id through a real Store."""
     from jittor.distributed.store import FileStore, Store, TCPStore
 
@@ -949,7 +952,7 @@ def _init_nccl_from_store(nccl_module, store=None):
                     "JT_NCCL_ROOTINFO_FILE"
                 )
 
-        unique_id_key = "jittor/nccl/world/unique_id"
+        unique_id_key = NCCL_WORLD_UNIQUE_ID_KEY
         if world_rank == 0:
             store.set(unique_id_key, bytes(nccl_module.nccl_get_unique_id()))
         unique_id = store.get(unique_id_key)
@@ -986,7 +989,10 @@ def _init_nccl_from_store(nccl_module, store=None):
                 arrived.format(rank) for rank in range(world_size)
             ])
 
-        nccl_module.nccl_init_with_unique_id(list(unique_id))
+        if defer_device:
+            nccl_module.nccl_init_with_unique_id(list(unique_id), True)
+        else:
+            nccl_module.nccl_init_with_unique_id(list(unique_id))
 
         arrived = "jittor/nccl/world/initialized/{}".format(world_rank)
         store.set(arrived, b"1")
@@ -1109,7 +1115,7 @@ def find_system_nccl():
     return header, os.path.dirname(library), library
 
 
-def setup_nccl(store=None):
+def setup_nccl(store=None, *, defer_device=False):
     global use_nccl
     use_nccl = build_flag("use_nccl", True, os.environ)
     # NCCL is normally only built under MPI; also build it for the MPI-free
@@ -1218,11 +1224,22 @@ def setup_nccl(store=None):
     # lock to build its core.
     with lock.unlock_scope():
         if _nccl_envfile:
-            _init_nccl_from_store(nccl, store=store)
+            if defer_device:
+                _init_nccl_from_store(nccl, store=store, defer_device=True)
+            else:
+                _init_nccl_from_store(nccl, store=store)
         else:
             nccl.nccl_init()
     register_library("nccl", nccl)
     LOG.vv("Get nccl_ops: "+str(dir(nccl_ops)))
+
+
+def cancel_pending_nccl():
+    global rank, world_size, in_mpi
+    module = get_library("nccl")
+    if module is None or not module.nccl_cancel_pending_init():
+        return
+    rank, world_size, in_mpi = 0, 1, False
 
 def setup_hccl(no_mpi=False):
     ''' Build + load the HCCL collective ops module.

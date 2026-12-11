@@ -4,6 +4,7 @@ import collections
 import types
 
 import jittor as jt
+import jittor._core.module as _core_module
 from jittor._core.module import _WALK_CHILDREN
 
 
@@ -179,3 +180,4 @@ __all__ = ["Sequential"]
 
 
 _WALK_CHILDREN[Sequential.dfs] = _layer_children
+_core_module._SEQ_DFS = Sequential.dfs

@@ -34,6 +34,7 @@
 #include "type/fp16_compute.h"
 #include "mem/swap.h"
 #include "runtime/executor_entry.h"
+#include "runtime/profiler/step_trace.h"
 #include "runtime/holder_state.h"
 #include "runtime/jit_policy.h"
 #include "runtime/submission_pipeline.h"
@@ -821,6 +822,7 @@ bool VarHolder::try_fill_bool_cuda(bool value) {
     copy_into(this, false);
     const Device device = allocation_device(var->allocator);
     USER_CHECK(device.backend == BackendId::Cuda) << "bool fill destination left CUDA";
+    StepTraceDirectOpScope trace("fill_bool", device.index, var->size);
     cuda_fill_bytes(var->mem_ptr, device, int(value), var->size);
     return true;
 #else
@@ -855,6 +857,7 @@ bool VarHolder::try_fill_zero_cuda() {
     copy_into(this, false);
     const Device device = allocation_device(var->allocator);
     USER_CHECK(device.backend == BackendId::Cuda) << "zero fill destination left CUDA";
+    StepTraceDirectOpScope trace("fill_zero", device.index, var->size);
     cuda_fill_bytes(var->mem_ptr, device, 0, var->size);
     return true;
 #else
@@ -940,6 +943,10 @@ void VarHolder::copy_into_impl(VarHolder* src, bool sync_src,
             }
         }
     } copy_stream_guard(copy_devices);
+    const int trace_dev = destination_device.backend != BackendId::Cpu
+        ? destination_device.index
+        : (source_device.backend != BackendId::Cpu ? source_device.index : -1);
+    StepTraceDirectOpScope copy_trace("copy_into", trace_dev, var->size);
     if (var->is_contiguous()) {
         backend_copy(var->mem_ptr, destination_device,
                      src->var->mem_ptr, source_device, var->size, true);
@@ -3353,7 +3360,12 @@ static PyObject* collect_step_readback_guards(Var* var, int64 epoch,
     static const std::unordered_set<string> pure_ops{
         "array", "unary", "binary", "ternary", "broadcast_to", "reduce",
         "reindex", "reshape", "transpose", "getitem", "index", "clone",
-        "copy", "where", "contiguous", "cub_cumsum", "cub_where",
+        "copy", "where", "contiguous", "concat", "mapped_concat",
+        "cub_cumsum", "cub_where", "fuse_transpose",
+        "fast_cat2", "fast_cat_n", "fast_scan", "fast_shape",
+        "fast_unary_ext", "fast_binary_ext", "fast_masked_fill",
+        "fast_repeat", "fast_gather", "fast_reduce_ext", "fast_arg_reduce",
+        "fast_count_nonzero", "fast_cumminmax",
     };
     while (!stack.empty()) {
         auto* value = stack.back();
@@ -3458,7 +3470,7 @@ PyObject* VarHolder::step_guarded_predicate(int64 epoch) {
     if (!allowed || var->num != 1 || !var->dtype().is_bool())
         Py_RETURN_NONE;
     ExecutorEntryScope entry;
-    PyObjHolder guards(collect_step_readback_guards(var, epoch, 256, 4ll * 1024ll * 1024ll));
+    PyObjHolder guards(collect_step_readback_guards(var, epoch, 256, 32ll * 1024ll * 1024ll));
     if (!guards.obj) return nullptr;
     if (guards.obj == Py_None) Py_RETURN_NONE;
     if (pure_const && PyList_GET_SIZE(guards.obj) != 0) Py_RETURN_NONE;

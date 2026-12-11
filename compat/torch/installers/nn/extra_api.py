@@ -20,7 +20,7 @@ from ...fx.proxy import wrap as _fx_wrap
 from ....diagnostics import EXPECTED, swallowed
 from .... import fsdp_hooks as _fsdp_hooks
 from .... import collectives as _collectives
-from .rnn import _rnn_pad_sequence
+from .rnn import PackedSequence, _rnn_pad_sequence
 from jittor.nn.utils.weight_norm import (
     _ensure_reparam_hook,
     _norm_except_dim,
@@ -110,6 +110,16 @@ class _DataParallel(nn.Module):
         return self.module(*args, **kwargs)
 
 
+def _ddp_input_to(value, device, tree_map):
+    if isinstance(value, _jt.Var):
+        return value if value.device == device else value.to(device)
+    if isinstance(value, PackedSequence):
+        return value if value.data.device == device else value.to(device)
+    if isinstance(value, tuple) and isinstance(getattr(type(value), "_fields", None), tuple):
+        return type(value)(*tree_map(lambda leaf: _ddp_input_to(leaf, device, tree_map), tuple(value)))
+    return value
+
+
 class _DistributedDataParallel(_DataParallel):
     """DDP that really synchronises: broadcast at construction, all-reduce
     at the backward completion point.
@@ -146,6 +156,18 @@ class _DistributedDataParallel(_DataParallel):
 
     def __init__(self, module, *args, **kwargs):
         super().__init__(module, *args, **kwargs)
+        device_ids = kwargs.get("device_ids", args[0] if args else None)
+        self._jittor_ddp_input_device = None
+        if device_ids:
+            if len(device_ids) != 1:
+                raise ValueError("DistributedDataParallel expects at most one device id")
+            torch = get_install_context(_jt).target_namespace
+            device = device_ids[0]
+            if isinstance(device, int):
+                parameter = next(iter(module.parameters()), None)
+                device_type = parameter.device.type if parameter is not None else "cuda"
+                device = torch.device(device_type, device)
+            self._jittor_ddp_input_device = torch.device(device)
         self.broadcast_buffers = bool(kwargs.get(
             "broadcast_buffers", args[3] if len(args) > 3 else True))
         process_group = kwargs.get(
@@ -193,6 +215,12 @@ class _DistributedDataParallel(_DataParallel):
 
     def execute(self, *args, **kwargs):
         self._jittor_ddp_broadcast_buffers()
+        device = self._jittor_ddp_input_device
+        if device is not None:
+            from torch.utils._pytree import tree_map
+
+            args, kwargs = tree_map(
+                lambda value: _ddp_input_to(value, device, tree_map), (args, kwargs))
         return self.module(*args, **kwargs)
 
     forward = execute
@@ -298,11 +326,38 @@ def _flex_attention(*args, **kwargs):
     raise NotImplementedError("flex_attention is not supported on jittor backend")
 
 
+_GRADS_OF_STATE_CLS = None
+_GRADS_OF_PROTOCOL_FN = None
+
+
 def _grads_of(params):
+    global _GRADS_OF_STATE_CLS, _GRADS_OF_PROTOCOL_FN
     _context = get_install_context(jt)
     _torch_target = _context.target_namespace
-    params = list(params)
     opt = latest_optimizer(_torch_target)
+    if opt is None:
+        state_cls = _GRADS_OF_STATE_CLS
+        proto_fn = _GRADS_OF_PROTOCOL_FN
+        if state_cls is None:
+            from ...tensor_object_state import TensorObjectState as state_cls
+            from ...optimizer_adam import _grad_slot_protocol_intact as proto_fn
+            _GRADS_OF_STATE_CLS = state_cls
+            _GRADS_OF_PROTOCOL_FN = proto_fn
+        if proto_fn(_torch_target):
+            canonical = (_torch_target.Tensor, _torch_target.nn.Parameter)
+            out = []
+            for p in params:
+                if type(p) in canonical:
+                    st = p.__dict__.get("_torch_object_state")
+                    if type(st) is state_cls:
+                        gg = st.grad
+                        if gg is not None:
+                            out.append(gg)
+                        continue
+                gg = getattr(p, "grad", None)
+                if gg is not None:
+                    out.append(gg)
+            return out
     out = []
     for p in params:
         gg = None

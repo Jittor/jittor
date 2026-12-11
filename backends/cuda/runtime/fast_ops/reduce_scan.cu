@@ -628,6 +628,94 @@ static void dispatch_reduce_fp(const void* x, void* out, int64_t rows, int64_t w
     }
 }
 
+template <int DTYPE, int OP>
+__global__ __launch_bounds__(256) void k_reduce_strided_fp(
+    const void* __restrict__ xp, void* __restrict__ out,
+    int64_t outer, int64_t dim_size, int64_t inner
+) {
+    __shared__ float s[8][33];
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int64_t col_tiles = (inner + 31) >> 5;
+    const int64_t total_tiles = outer * col_tiles;
+    const int64_t stride_o = dim_size * inner;
+    const int active_w = (dim_size < 8) ? static_cast<int>(dim_size) : 8;
+
+    for (int64_t tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
+        const int64_t o = tile / col_tiles;
+        const int64_t col = ((tile - o * col_tiles) << 5) + tx;
+        if (col < inner) {
+            const int64_t base = o * stride_o + col;
+            if constexpr (OP == 0 || OP == 1) {
+                float acc = 0.0f;
+                for (int64_t k = ty; k < dim_size; k += 8) {
+                    acc += load_elem_f32<DTYPE>(xp, base + k * inner);
+                }
+                s[ty][tx] = acc;
+            } else if constexpr (OP == 2) {
+                float acc = -CUDART_INF_F;
+                for (int64_t k = ty; k < dim_size; k += 8) {
+                    float v = load_elem_f32<DTYPE>(xp, base + k * inner);
+                    acc = (isnan(v) || isnan(acc)) ? __int_as_float(0x7fc00000) : (v > acc ? v : acc);
+                }
+                s[ty][tx] = acc;
+            } else {
+                float acc = CUDART_INF_F;
+                for (int64_t k = ty; k < dim_size; k += 8) {
+                    float v = load_elem_f32<DTYPE>(xp, base + k * inner);
+                    acc = (isnan(v) || isnan(acc)) ? __int_as_float(0x7fc00000) : (v < acc ? v : acc);
+                }
+                s[ty][tx] = acc;
+            }
+        }
+        __syncthreads();
+        if (ty == 0 && col < inner) {
+            float res = s[0][tx];
+            if constexpr (OP == 0 || OP == 1) {
+                #pragma unroll
+                for (int w = 1; w < 8; ++w) {
+                    if (w < active_w) res += s[w][tx];
+                }
+                if constexpr (OP == 1) res /= static_cast<float>(dim_size);
+            } else if constexpr (OP == 2) {
+                #pragma unroll
+                for (int w = 1; w < 8; ++w) {
+                    if (w < active_w) {
+                        float v = s[w][tx];
+                        res = (isnan(v) || isnan(res)) ? __int_as_float(0x7fc00000) : (v > res ? v : res);
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int w = 1; w < 8; ++w) {
+                    if (w < active_w) {
+                        float v = s[w][tx];
+                        res = (isnan(v) || isnan(res)) ? __int_as_float(0x7fc00000) : (v < res ? v : res);
+                    }
+                }
+            }
+            store_elem_f32<DTYPE>(out, o * inner + col, res);
+        }
+        __syncthreads();
+    }
+}
+
+template <int DTYPE>
+static void dispatch_reduce_strided_fp(
+    const void* x, void* out, int64_t outer, int64_t dim_size, int64_t inner, int op
+) {
+    int64_t col_tiles = (inner + 31) >> 5;
+    int blocks = static_cast<int>(std::min<int64_t>(outer * col_tiles, 65535));
+    dim3 block(32, 8);
+    switch (op) {
+        case 0: k_reduce_strided_fp<DTYPE, 0><<<blocks, block, 0, cudaStreamPerThread>>>(x, out, outer, dim_size, inner); break;
+        case 1: k_reduce_strided_fp<DTYPE, 1><<<blocks, block, 0, cudaStreamPerThread>>>(x, out, outer, dim_size, inner); break;
+        case 2: k_reduce_strided_fp<DTYPE, 2><<<blocks, block, 0, cudaStreamPerThread>>>(x, out, outer, dim_size, inner); break;
+        case 3: k_reduce_strided_fp<DTYPE, 3><<<blocks, block, 0, cudaStreamPerThread>>>(x, out, outer, dim_size, inner); break;
+        default: break;
+    }
+}
+
 template <typename InT, typename OutT, int OP>
 __global__ void k_reduce_int_warp(
     const InT* __restrict__ xp, OutT* __restrict__ out, int64_t rows, int64_t width
@@ -1207,6 +1295,17 @@ void cuda_fast_reduce_lastdim(
     checkCudaErrors(cudaGetLastError());
 }
 
+void cuda_fast_reduce_strided(
+    const void* x, void* out, int64_t outer, int64_t dim_size, int64_t inner,
+    int op, int dtype_id
+) {
+    if (outer <= 0 || dim_size <= 0 || inner <= 0 || op < 0 || op > 3) return;
+    if (dtype_id == 0)      dispatch_reduce_strided_fp<0>(x, out, outer, dim_size, inner, op);
+    else if (dtype_id == 1) dispatch_reduce_strided_fp<1>(x, out, outer, dim_size, inner, op);
+    else if (dtype_id == 2) dispatch_reduce_strided_fp<2>(x, out, outer, dim_size, inner, op);
+    checkCudaErrors(cudaGetLastError());
+}
+
 void cuda_fast_count_nonzero(
     const void* x, int64_t* out, int64_t n, int dtype_id
 ) {
@@ -1323,6 +1422,721 @@ void cuda_fast_cumprod_bwd(
     if (dtype_id == 0)      k_cumprod_bwd_t<0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, dy, dx, pref_buf, outer, dim_size, inner);
     else if (dtype_id == 1) k_cumprod_bwd_t<1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, dy, dx, pref_buf, outer, dim_size, inner);
     else if (dtype_id == 2) k_cumprod_bwd_t<2><<<blocks, 256, 0, cudaStreamPerThread>>>(x, dy, dx, pref_buf, outer, dim_size, inner);
+    checkCudaErrors(cudaGetLastError());
+}
+
+// ---- Multi-Tensor L2 Norm & Clip-Scale (P1-1: zero-concat clip_grad_norm_) ----
+namespace {
+
+constexpr int kMtMaxTensors = 64;
+constexpr int kMtThreads = 512;
+constexpr int kMtChunkCap = 512;
+
+struct MultiTensorL2Launch {
+    const void* ptr[kMtMaxTensors];
+    int64_t numel[kMtMaxTensors];
+    int first_block[kMtMaxTensors + 1];
+    uint8_t dtype_id[kMtMaxTensors];
+    uint8_t aligned16[kMtMaxTensors];
+    int count;
+};
+
+struct MultiTensorScaleLaunch {
+    void* ptr[kMtMaxTensors];
+    int64_t numel[kMtMaxTensors];
+    int first_block[kMtMaxTensors + 1];
+    uint8_t dtype_id[kMtMaxTensors];
+    uint8_t aligned16[kMtMaxTensors];
+    int count;
+};
+
+__host__ __device__ static inline int64_t mt_tile_elems(uint8_t dt) {
+    if (dt == 0) return static_cast<int64_t>(kMtThreads) * 4;       // float32: 2048
+    if (dt == 1 || dt == 2) return static_cast<int64_t>(kMtThreads) * 8; // fp16/bf16: 4096
+    return static_cast<int64_t>(kMtThreads) * 2;                    // float64: 1024
+}
+
+template <typename LaunchT>
+__device__ __forceinline__ int mt_find_tensor(const LaunchT& launch, int blk) {
+    int lo = 0, hi = launch.count - 1;
+    while (lo < hi) {
+        int mid = (lo + hi + 1) >> 1;
+        if (launch.first_block[mid] <= blk) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
+}
+
+template <typename AccT>
+__global__ __launch_bounds__(kMtThreads) void k_mt_l2_partial(
+    MultiTensorL2Launch launch, AccT* __restrict__ partials
+) {
+    __shared__ AccT s_buf[kMtThreads / 32];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int total_blocks = launch.first_block[launch.count];
+    AccT acc = static_cast<AccT>(0);
+
+    for (int blk = static_cast<int>(blockIdx.x); blk < total_blocks; blk += static_cast<int>(gridDim.x)) {
+        const int t = mt_find_tensor(launch, blk);
+        const int64_t n = launch.numel[t];
+        const uint8_t dt = launch.dtype_id[t];
+        const int64_t tile = static_cast<int64_t>(blk - launch.first_block[t]);
+        const int64_t base = tile * mt_tile_elems(dt);
+        const void* p = launch.ptr[t];
+        const bool al16 = launch.aligned16[t] != 0;
+
+        if (dt == 0) {
+            const float* fp = static_cast<const float*>(p);
+            if (al16) {
+                const int64_t idx = base + static_cast<int64_t>(tid) * 4;
+                if (idx + 4 <= n) {
+                    float4 v = *reinterpret_cast<const float4*>(fp + idx);
+                    AccT x = static_cast<AccT>(v.x), y = static_cast<AccT>(v.y);
+                    AccT z = static_cast<AccT>(v.z), w = static_cast<AccT>(v.w);
+                    acc += x * x + y * y + z * z + w * w;
+                } else {
+                    for (int64_t i = idx; i < n && i < idx + 4; ++i) {
+                        AccT v = static_cast<AccT>(fp[i]);
+                        acc += v * v;
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    int64_t i = base + static_cast<int64_t>(k) * kMtThreads + tid;
+                    if (i >= n) break;
+                    AccT v = static_cast<AccT>(fp[i]);
+                    acc += v * v;
+                }
+            }
+        } else if (dt == 1 || dt == 2) {
+            const uint16_t* hp = static_cast<const uint16_t*>(p);
+            const bool is_bf16 = (dt == 2);
+            if (al16) {
+                const int64_t idx = base + static_cast<int64_t>(tid) * 8;
+                if (idx + 8 <= n) {
+                    uint4 v = *reinterpret_cast<const uint4*>(hp + idx);
+                    float a, b;
+                    if (is_bf16) {
+                        unpack_pair_16f<true>(v.x, a, b); acc += static_cast<AccT>(a) * static_cast<AccT>(a) + static_cast<AccT>(b) * static_cast<AccT>(b);
+                        unpack_pair_16f<true>(v.y, a, b); acc += static_cast<AccT>(a) * static_cast<AccT>(a) + static_cast<AccT>(b) * static_cast<AccT>(b);
+                        unpack_pair_16f<true>(v.z, a, b); acc += static_cast<AccT>(a) * static_cast<AccT>(a) + static_cast<AccT>(b) * static_cast<AccT>(b);
+                        unpack_pair_16f<true>(v.w, a, b); acc += static_cast<AccT>(a) * static_cast<AccT>(a) + static_cast<AccT>(b) * static_cast<AccT>(b);
+                    } else {
+                        unpack_pair_16f<false>(v.x, a, b); acc += static_cast<AccT>(a) * static_cast<AccT>(a) + static_cast<AccT>(b) * static_cast<AccT>(b);
+                        unpack_pair_16f<false>(v.y, a, b); acc += static_cast<AccT>(a) * static_cast<AccT>(a) + static_cast<AccT>(b) * static_cast<AccT>(b);
+                        unpack_pair_16f<false>(v.z, a, b); acc += static_cast<AccT>(a) * static_cast<AccT>(a) + static_cast<AccT>(b) * static_cast<AccT>(b);
+                        unpack_pair_16f<false>(v.w, a, b); acc += static_cast<AccT>(a) * static_cast<AccT>(a) + static_cast<AccT>(b) * static_cast<AccT>(b);
+                    }
+                } else {
+                    for (int64_t i = idx; i < n && i < idx + 8; ++i) {
+                        AccT v = static_cast<AccT>(is_bf16 ? bf16_bits_to_f32(hp[i]) : fp16_bits_to_f32(hp[i]));
+                        acc += v * v;
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    int64_t i = base + static_cast<int64_t>(k) * kMtThreads + tid;
+                    if (i >= n) break;
+                    AccT v = static_cast<AccT>(is_bf16 ? bf16_bits_to_f32(hp[i]) : fp16_bits_to_f32(hp[i]));
+                    acc += v * v;
+                }
+            }
+        } else {
+            const double* dp = static_cast<const double*>(p);
+            if (al16) {
+                const int64_t idx = base + static_cast<int64_t>(tid) * 2;
+                if (idx + 2 <= n) {
+                    double2 v = *reinterpret_cast<const double2*>(dp + idx);
+                    AccT x = static_cast<AccT>(v.x), y = static_cast<AccT>(v.y);
+                    acc += x * x + y * y;
+                } else if (idx < n) {
+                    AccT v = static_cast<AccT>(dp[idx]);
+                    acc += v * v;
+                }
+            } else {
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    int64_t i = base + static_cast<int64_t>(k) * kMtThreads + tid;
+                    if (i >= n) break;
+                    AccT v = static_cast<AccT>(dp[i]);
+                    acc += v * v;
+                }
+            }
+        }
+    }
+
+    if constexpr (sizeof(AccT) == 8) {
+        acc = warp_allsum_f64(acc);
+    } else {
+        acc = warp_allsum_f32(acc);
+    }
+    if (lane == 0) s_buf[wid] = acc;
+    __syncthreads();
+    if (wid == 0) {
+        AccT v = (lane < (kMtThreads / 32)) ? s_buf[lane] : static_cast<AccT>(0);
+        if constexpr (sizeof(AccT) == 8) {
+            v = warp_allsum_f64(v);
+        } else {
+            v = warp_allsum_f32(v);
+        }
+        if (lane == 0) partials[blockIdx.x] = v;
+    }
+}
+
+template <typename AccT>
+__global__ __launch_bounds__(256) void k_mt_l2_finalize(
+    const AccT* __restrict__ partials, int count, AccT* __restrict__ out, int take_sqrt
+) {
+    __shared__ AccT s_buf[8];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    AccT acc = static_cast<AccT>(0);
+    for (int i = tid; i < count; i += 256) {
+        acc += partials[i];
+    }
+    if constexpr (sizeof(AccT) == 8) {
+        acc = warp_allsum_f64(acc);
+    } else {
+        acc = warp_allsum_f32(acc);
+    }
+    if (lane == 0) s_buf[wid] = acc;
+    __syncthreads();
+    if (wid == 0) {
+        AccT v = (lane < 8) ? s_buf[lane] : static_cast<AccT>(0);
+        if constexpr (sizeof(AccT) == 8) {
+            v = warp_allsum_f64(v);
+        } else {
+            v = warp_allsum_f32(v);
+        }
+        if (lane == 0) {
+            if (take_sqrt) {
+                if constexpr (sizeof(AccT) == 8) v = ::sqrt(v);
+                else v = ::sqrtf(v);
+            }
+            out[0] = v;
+        }
+    }
+}
+
+__global__ __launch_bounds__(kMtThreads) void k_mt_clip_scale(
+    MultiTensorScaleLaunch launch,
+    const void* __restrict__ total_norm_ptr, int norm_dtype_id,
+    double max_norm, double eps
+) {
+    __shared__ double s_coef_d;
+    __shared__ float s_coef_f;
+    __shared__ int s_skip;
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        if (norm_dtype_id == 3) {
+            double nval = static_cast<const double*>(total_norm_ptr)[0];
+            double raw = max_norm / (nval + eps);
+            double c = isnan(raw) ? raw : (raw < 1.0 ? raw : 1.0);
+            s_coef_d = c;
+            s_coef_f = static_cast<float>(c);
+            s_skip = (!isnan(c) && c >= 1.0) ? 1 : 0;
+        } else {
+            float nval = 0.0f;
+            if (norm_dtype_id == 0)      nval = static_cast<const float*>(total_norm_ptr)[0];
+            else if (norm_dtype_id == 1) nval = fp16_bits_to_f32(static_cast<const uint16_t*>(total_norm_ptr)[0]);
+            else                         nval = bf16_bits_to_f32(static_cast<const uint16_t*>(total_norm_ptr)[0]);
+            float raw = static_cast<float>(max_norm) / (nval + static_cast<float>(eps));
+            float c = isnan(raw) ? raw : (raw < 1.0f ? raw : 1.0f);
+            s_coef_f = c;
+            s_coef_d = static_cast<double>(c);
+            s_skip = (!isnan(c) && c >= 1.0f) ? 1 : 0;
+        }
+    }
+    __syncthreads();
+    if (s_skip) return;
+
+    const float cf = s_coef_f;
+    const double cd = s_coef_d;
+    const int total_blocks = launch.first_block[launch.count];
+    for (int blk = static_cast<int>(blockIdx.x); blk < total_blocks; blk += static_cast<int>(gridDim.x)) {
+        const int t = mt_find_tensor(launch, blk);
+        const int64_t n = launch.numel[t];
+        const uint8_t dt = launch.dtype_id[t];
+        const int64_t tile = static_cast<int64_t>(blk - launch.first_block[t]);
+        const int64_t base = tile * mt_tile_elems(dt);
+        void* p = launch.ptr[t];
+        const bool al16 = launch.aligned16[t] != 0;
+
+        if (dt == 0) {
+            float* fp = static_cast<float*>(p);
+            if (al16) {
+                const int64_t idx = base + static_cast<int64_t>(tid) * 4;
+                if (idx + 4 <= n) {
+                    float4* vp = reinterpret_cast<float4*>(fp + idx);
+                    float4 v = *vp;
+                    v.x *= cf; v.y *= cf; v.z *= cf; v.w *= cf;
+                    *vp = v;
+                } else {
+                    for (int64_t i = idx; i < n && i < idx + 4; ++i) fp[i] *= cf;
+                }
+            } else {
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    int64_t i = base + static_cast<int64_t>(k) * kMtThreads + tid;
+                    if (i >= n) break;
+                    fp[i] *= cf;
+                }
+            }
+        } else if (dt == 1 || dt == 2) {
+            uint16_t* hp = static_cast<uint16_t*>(p);
+            const bool is_bf16 = (dt == 2);
+            if (al16) {
+                const int64_t idx = base + static_cast<int64_t>(tid) * 8;
+                if (idx + 8 <= n) {
+                    uint4* vp = reinterpret_cast<uint4*>(hp + idx);
+                    uint4 v = *vp;
+                    float a, b;
+                    if (is_bf16) {
+                        unpack_pair_16f<true>(v.x, a, b); v.x = pack_pair_16f<true>(a * cf, b * cf);
+                        unpack_pair_16f<true>(v.y, a, b); v.y = pack_pair_16f<true>(a * cf, b * cf);
+                        unpack_pair_16f<true>(v.z, a, b); v.z = pack_pair_16f<true>(a * cf, b * cf);
+                        unpack_pair_16f<true>(v.w, a, b); v.w = pack_pair_16f<true>(a * cf, b * cf);
+                    } else {
+                        unpack_pair_16f<false>(v.x, a, b); v.x = pack_pair_16f<false>(a * cf, b * cf);
+                        unpack_pair_16f<false>(v.y, a, b); v.y = pack_pair_16f<false>(a * cf, b * cf);
+                        unpack_pair_16f<false>(v.z, a, b); v.z = pack_pair_16f<false>(a * cf, b * cf);
+                        unpack_pair_16f<false>(v.w, a, b); v.w = pack_pair_16f<false>(a * cf, b * cf);
+                    }
+                    *vp = v;
+                } else {
+                    for (int64_t i = idx; i < n && i < idx + 8; ++i) {
+                        float fv = is_bf16 ? bf16_bits_to_f32(hp[i]) : fp16_bits_to_f32(hp[i]);
+                        hp[i] = is_bf16 ? f32_to_bf16_bits(fv * cf) : f32_to_fp16_bits(fv * cf);
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    int64_t i = base + static_cast<int64_t>(k) * kMtThreads + tid;
+                    if (i >= n) break;
+                    float fv = is_bf16 ? bf16_bits_to_f32(hp[i]) : fp16_bits_to_f32(hp[i]);
+                    hp[i] = is_bf16 ? f32_to_bf16_bits(fv * cf) : f32_to_fp16_bits(fv * cf);
+                }
+            }
+        } else {
+            double* dp = static_cast<double*>(p);
+            if (al16) {
+                const int64_t idx = base + static_cast<int64_t>(tid) * 2;
+                if (idx + 2 <= n) {
+                    double2* vp = reinterpret_cast<double2*>(dp + idx);
+                    double2 v = *vp;
+                    v.x *= cd; v.y *= cd;
+                    *vp = v;
+                } else if (idx < n) {
+                    dp[idx] *= cd;
+                }
+            } else {
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    int64_t i = base + static_cast<int64_t>(k) * kMtThreads + tid;
+                    if (i >= n) break;
+                    dp[i] *= cd;
+                }
+            }
+        }
+    }
+}
+
+} // namespace
+
+void cuda_fast_multi_tensor_l2_norm(
+    const void* const* ptrs, const int64_t* numels, const uint8_t* dtype_ids, int count,
+    void* out, void* scratch_partials, int out_is_f64, int take_sqrt
+) {
+    MultiTensorL2Launch launch;
+    launch.count = 0;
+    int blocks = 0;
+    int total_partials = 0;
+
+    auto flush = [&]() {
+        if (!launch.count) return;
+        launch.first_block[launch.count] = blocks;
+        int grid = std::min(blocks, kMtChunkCap);
+        if (out_is_f64) {
+            k_mt_l2_partial<double><<<grid, kMtThreads, 0, cudaStreamPerThread>>>(
+                launch, static_cast<double*>(scratch_partials) + total_partials);
+        } else {
+            k_mt_l2_partial<float><<<grid, kMtThreads, 0, cudaStreamPerThread>>>(
+                launch, static_cast<float*>(scratch_partials) + total_partials);
+        }
+        total_partials += grid;
+        launch.count = 0;
+        blocks = 0;
+    };
+
+    for (int i = 0; i < count; ++i) {
+        int64_t n = numels[i];
+        if (n <= 0) continue;
+        int64_t tile_e = mt_tile_elems(dtype_ids[i]);
+        int64_t need = (n + tile_e - 1) / tile_e;
+        if (launch.count == kMtMaxTensors || static_cast<int64_t>(blocks) + need > (1 << 30)) {
+            flush();
+        }
+        int c = launch.count++;
+        launch.ptr[c] = ptrs[i];
+        launch.numel[c] = n;
+        launch.dtype_id[c] = dtype_ids[i];
+        launch.aligned16[c] = is_aligned16(ptrs[i]) ? 1 : 0;
+        launch.first_block[c] = blocks;
+        blocks += static_cast<int>(need);
+    }
+    flush();
+
+    if (out_is_f64) {
+        k_mt_l2_finalize<double><<<1, 256, 0, cudaStreamPerThread>>>(
+            static_cast<const double*>(scratch_partials), total_partials,
+            static_cast<double*>(out), take_sqrt);
+    } else {
+        k_mt_l2_finalize<float><<<1, 256, 0, cudaStreamPerThread>>>(
+            static_cast<const float*>(scratch_partials), total_partials,
+            static_cast<float*>(out), take_sqrt);
+    }
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_fast_multi_tensor_clip_scale(
+    void* const* ptrs, const int64_t* numels, const uint8_t* dtype_ids, int count,
+    const void* total_norm_ptr, int norm_dtype_id, double max_norm, double eps
+) {
+    MultiTensorScaleLaunch launch;
+    launch.count = 0;
+    int blocks = 0;
+
+    auto flush = [&]() {
+        if (!launch.count) return;
+        launch.first_block[launch.count] = blocks;
+        int grid = std::min(blocks, 65535);
+        k_mt_clip_scale<<<grid, kMtThreads, 0, cudaStreamPerThread>>>(
+            launch, total_norm_ptr, norm_dtype_id, max_norm, eps);
+        launch.count = 0;
+        blocks = 0;
+    };
+
+    for (int i = 0; i < count; ++i) {
+        int64_t n = numels[i];
+        if (n <= 0) continue;
+        int64_t tile_e = mt_tile_elems(dtype_ids[i]);
+        int64_t need = (n + tile_e - 1) / tile_e;
+        if (launch.count == kMtMaxTensors || static_cast<int64_t>(blocks) + need > (1 << 30)) {
+            flush();
+        }
+        int c = launch.count++;
+        launch.ptr[c] = ptrs[i];
+        launch.numel[c] = n;
+        launch.dtype_id[c] = dtype_ids[i];
+        launch.aligned16[c] = is_aligned16(ptrs[i]) ? 1 : 0;
+        launch.first_block[c] = blocks;
+        blocks += static_cast<int>(need);
+    }
+    flush();
+    checkCudaErrors(cudaGetLastError());
+}
+
+namespace {
+constexpr int kAdamwMaxTensors = 64;
+constexpr int kAdamwThreads = 512;
+
+struct FastAdamwLaunch {
+    void* p[kAdamwMaxTensors];
+    void* m[kAdamwMaxTensors];
+    void* v[kAdamwMaxTensors];
+    const void* g[kAdamwMaxTensors];
+    int64_t numel[kAdamwMaxTensors];
+    int first_block[kAdamwMaxTensors + 1];
+    uint8_t vec_mode[kAdamwMaxTensors];
+    uint8_t skip_zero_moments[kAdamwMaxTensors];
+    int count;
+};
+
+struct FastAdamwStep {
+    float step_size;
+    float correction;
+    float decay;
+    float beta1;
+    float beta2;
+    float one_minus_beta1;
+    float one_minus_beta2;
+    float eps;
+    int zero_update;
+};
+
+__device__ __forceinline__ bool adamw_pos_zero_f4(float4 value) {
+    return (__float_as_uint(value.x) | __float_as_uint(value.y)
+            | __float_as_uint(value.z) | __float_as_uint(value.w)) == 0u;
+}
+
+__device__ __forceinline__ bool adamw_pos_zero_u4(uint4 value) {
+    return (value.x | value.y | value.z | value.w) == 0u;
+}
+
+__device__ __forceinline__ void fast_adamw_elem_f32(
+    const FastAdamwStep& s, float grad, float& p, float& m, float& v
+) {
+    const float param = p * s.decay;
+    const float moment = s.beta1 * m + s.one_minus_beta1 * grad;
+    const float variance = s.beta2 * v + s.one_minus_beta2 * grad * grad;
+    m = moment;
+    v = variance;
+    p = param - moment * s.step_size / (sqrtf(variance) / s.correction + s.eps);
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ void fast_adamw_elem_16f(
+    const FastAdamwStep& s, uint16_t gt, uint16_t& pt, uint16_t& mt, uint16_t& vt
+) {
+    const float grad = IS_BF16 ? bf16_bits_to_f32(gt) : fp16_bits_to_f32(gt);
+    const float p_decayed = (IS_BF16 ? bf16_bits_to_f32(pt) : fp16_bits_to_f32(pt)) * s.decay;
+    const uint16_t p_round = IS_BF16 ? f32_to_bf16_bits(p_decayed) : f32_to_fp16_bits(p_decayed);
+    const float param = IS_BF16 ? bf16_bits_to_f32(p_round) : fp16_bits_to_f32(p_round);
+    const float m_old = IS_BF16 ? bf16_bits_to_f32(mt) : fp16_bits_to_f32(mt);
+    const float v_old = IS_BF16 ? bf16_bits_to_f32(vt) : fp16_bits_to_f32(vt);
+    const uint16_t m_new = IS_BF16
+        ? f32_to_bf16_bits(s.beta1 * m_old + s.one_minus_beta1 * grad)
+        : f32_to_fp16_bits(s.beta1 * m_old + s.one_minus_beta1 * grad);
+    const uint16_t v_new = IS_BF16
+        ? f32_to_bf16_bits(s.beta2 * v_old + s.one_minus_beta2 * grad * grad)
+        : f32_to_fp16_bits(s.beta2 * v_old + s.one_minus_beta2 * grad * grad);
+    const float mf = IS_BF16 ? bf16_bits_to_f32(m_new) : fp16_bits_to_f32(m_new);
+    const float vf = IS_BF16 ? bf16_bits_to_f32(v_new) : fp16_bits_to_f32(v_new);
+    mt = m_new;
+    vt = v_new;
+    const float p_out = param - mf * s.step_size / (sqrtf(vf) / s.correction + s.eps);
+    pt = IS_BF16 ? f32_to_bf16_bits(p_out) : f32_to_fp16_bits(p_out);
+}
+
+__global__ void __launch_bounds__(kAdamwThreads) k_fast_adamw_f32(
+    FastAdamwLaunch launch, FastAdamwStep scalars
+) {
+    constexpr int64_t kPerBlock = static_cast<int64_t>(kAdamwThreads) * 4;
+    const int total = launch.first_block[launch.count];
+    int t = 0;
+    for (int block = blockIdx.x; block < total; block += gridDim.x) {
+        for (int lo = t, hi = launch.count - 1; ; ) {
+            if (lo >= hi) { t = lo; break; }
+            int mid = (lo + hi + 1) >> 1;
+            if (launch.first_block[mid] <= block) lo = mid; else hi = mid - 1;
+        }
+        const int64_t base = static_cast<int64_t>(block - launch.first_block[t]) * kPerBlock;
+        float* p = static_cast<float*>(launch.p[t]);
+        float* m = static_cast<float*>(launch.m[t]);
+        float* v = static_cast<float*>(launch.v[t]);
+        const float* g = static_cast<const float*>(launch.g[t]);
+        if (launch.vec_mode[t] == 1) {
+            const int64_t i = base / 4 + threadIdx.x;
+            if (i * 4 >= launch.numel[t]) continue;
+            float4 gv = reinterpret_cast<const float4*>(g)[i];
+            float4 mv = reinterpret_cast<const float4*>(m)[i];
+            float4 vv = reinterpret_cast<const float4*>(v)[i];
+            if (launch.skip_zero_moments[t] && scalars.zero_update
+                    && adamw_pos_zero_f4(gv) && adamw_pos_zero_f4(mv) && adamw_pos_zero_f4(vv)) {
+                if (scalars.decay != 1.0f) {
+                    float4 pv = reinterpret_cast<const float4*>(p)[i];
+                    reinterpret_cast<float4*>(p)[i] = make_float4(
+                        pv.x * scalars.decay, pv.y * scalars.decay,
+                        pv.z * scalars.decay, pv.w * scalars.decay);
+                }
+                continue;
+            }
+            float4 pv = reinterpret_cast<const float4*>(p)[i];
+            fast_adamw_elem_f32(scalars, gv.x, pv.x, mv.x, vv.x);
+            fast_adamw_elem_f32(scalars, gv.y, pv.y, mv.y, vv.y);
+            fast_adamw_elem_f32(scalars, gv.z, pv.z, mv.z, vv.z);
+            fast_adamw_elem_f32(scalars, gv.w, pv.w, mv.w, vv.w);
+            reinterpret_cast<float4*>(p)[i] = pv;
+            reinterpret_cast<float4*>(m)[i] = mv;
+            reinterpret_cast<float4*>(v)[i] = vv;
+            continue;
+        }
+        for (int k = 0; k < 4; ++k) {
+            const int64_t i = base + static_cast<int64_t>(k) * kAdamwThreads + threadIdx.x;
+            if (i >= launch.numel[t]) break;
+            float param = p[i], moment = m[i], variance = v[i];
+            fast_adamw_elem_f32(scalars, g[i], param, moment, variance);
+            m[i] = moment;
+            v[i] = variance;
+            p[i] = param;
+        }
+    }
+}
+
+template <bool IS_BF16>
+__global__ void __launch_bounds__(kAdamwThreads) k_fast_adamw_16f(
+    FastAdamwLaunch launch, FastAdamwStep scalars
+) {
+    constexpr int64_t kPerBlock = static_cast<int64_t>(kAdamwThreads) * 8;
+    const int total = launch.first_block[launch.count];
+    int t = 0;
+    for (int block = blockIdx.x; block < total; block += gridDim.x) {
+        for (int lo = t, hi = launch.count - 1; ; ) {
+            if (lo >= hi) { t = lo; break; }
+            int mid = (lo + hi + 1) >> 1;
+            if (launch.first_block[mid] <= block) lo = mid; else hi = mid - 1;
+        }
+        const int64_t base = static_cast<int64_t>(block - launch.first_block[t]) * kPerBlock;
+        uint16_t* p = static_cast<uint16_t*>(launch.p[t]);
+        uint16_t* m = static_cast<uint16_t*>(launch.m[t]);
+        uint16_t* v = static_cast<uint16_t*>(launch.v[t]);
+        const uint16_t* g = static_cast<const uint16_t*>(launch.g[t]);
+        if (launch.vec_mode[t] == 1) {
+            const int64_t i = base / 8 + threadIdx.x;
+            if (i * 8 >= launch.numel[t]) continue;
+            uint4 gr = reinterpret_cast<const uint4*>(g)[i];
+            uint4 mr = reinterpret_cast<const uint4*>(m)[i];
+            uint4 vr = reinterpret_cast<const uint4*>(v)[i];
+            if (launch.skip_zero_moments[t] && scalars.zero_update
+                    && adamw_pos_zero_u4(gr) && adamw_pos_zero_u4(mr) && adamw_pos_zero_u4(vr)) {
+                if (scalars.decay != 1.0f) {
+                    uint4 pr = reinterpret_cast<const uint4*>(p)[i];
+                    uint16_t* pe = reinterpret_cast<uint16_t*>(&pr);
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        float pf = (IS_BF16 ? bf16_bits_to_f32(pe[k]) : fp16_bits_to_f32(pe[k])) * scalars.decay;
+                        pe[k] = IS_BF16 ? f32_to_bf16_bits(pf) : f32_to_fp16_bits(pf);
+                    }
+                    reinterpret_cast<uint4*>(p)[i] = pr;
+                }
+                continue;
+            }
+            uint4 pr = reinterpret_cast<const uint4*>(p)[i];
+            const uint16_t* ge = reinterpret_cast<const uint16_t*>(&gr);
+            uint16_t* pe = reinterpret_cast<uint16_t*>(&pr);
+            uint16_t* me = reinterpret_cast<uint16_t*>(&mr);
+            uint16_t* ve = reinterpret_cast<uint16_t*>(&vr);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                fast_adamw_elem_16f<IS_BF16>(scalars, ge[k], pe[k], me[k], ve[k]);
+            }
+            reinterpret_cast<uint4*>(p)[i] = pr;
+            reinterpret_cast<uint4*>(m)[i] = mr;
+            reinterpret_cast<uint4*>(v)[i] = vr;
+            continue;
+        }
+        if (launch.vec_mode[t] == 2) {
+            const int64_t base4 = base / 4;
+            #pragma unroll
+            for (int pass = 0; pass < 2; ++pass) {
+                const int64_t i = base4 + static_cast<int64_t>(pass) * kAdamwThreads + threadIdx.x;
+                if (i * 4 >= launch.numel[t]) break;
+                uint2 gr = reinterpret_cast<const uint2*>(g)[i];
+                uint2 pr = reinterpret_cast<const uint2*>(p)[i];
+                uint2 mr = reinterpret_cast<const uint2*>(m)[i];
+                uint2 vr = reinterpret_cast<const uint2*>(v)[i];
+                const uint16_t* ge = reinterpret_cast<const uint16_t*>(&gr);
+                uint16_t* pe = reinterpret_cast<uint16_t*>(&pr);
+                uint16_t* me = reinterpret_cast<uint16_t*>(&mr);
+                uint16_t* ve = reinterpret_cast<uint16_t*>(&vr);
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    fast_adamw_elem_16f<IS_BF16>(scalars, ge[k], pe[k], me[k], ve[k]);
+                }
+                reinterpret_cast<uint2*>(p)[i] = pr;
+                reinterpret_cast<uint2*>(m)[i] = mr;
+                reinterpret_cast<uint2*>(v)[i] = vr;
+            }
+            continue;
+        }
+        for (int k = 0; k < 8; ++k) {
+            const int64_t i = base + static_cast<int64_t>(k) * kAdamwThreads + threadIdx.x;
+            if (i >= launch.numel[t]) break;
+            uint16_t pt = p[i], mt = m[i], vt = v[i];
+            fast_adamw_elem_16f<IS_BF16>(scalars, g[i], pt, mt, vt);
+            m[i] = mt;
+            v[i] = vt;
+            p[i] = pt;
+        }
+    }
+}
+} // namespace
+
+void cuda_fast_fused_adamw(
+    void* const* params, void* const* moments, void* const* variances,
+    const void* const* grads, const int64_t* numels, int count,
+    int dtype_id, double step_val, double lr, double beta1, double beta2,
+    double weight_decay, double eps
+) {
+    if (count <= 0) return;
+    constexpr float kFltMin = 1.1754943508222875e-38f;
+    FastAdamwStep scalars;
+    scalars.step_size = static_cast<float>(lr / (1.0 - ::pow(beta1, step_val)));
+    scalars.correction = static_cast<float>(::sqrt(1.0 - ::pow(beta2, step_val)));
+    scalars.decay = static_cast<float>(1.0 - lr * weight_decay);
+    scalars.beta1 = static_cast<float>(beta1);
+    scalars.beta2 = static_cast<float>(beta2);
+    scalars.one_minus_beta1 = static_cast<float>(1.0 - beta1);
+    scalars.one_minus_beta2 = static_cast<float>(1.0 - beta2);
+    scalars.eps = static_cast<float>(eps);
+    scalars.zero_update = (scalars.beta1 >= 0.0f && scalars.beta1 <= 1.0f
+        && scalars.beta2 >= 0.0f && scalars.beta2 <= 1.0f
+        && ::isfinite(scalars.step_size) && !::signbit(scalars.step_size)
+        && ::isfinite(scalars.correction) && scalars.correction >= kFltMin
+        && ::isfinite(scalars.eps) && scalars.eps >= kFltMin) ? 1 : 0;
+
+    const int64_t elem_bytes = (dtype_id == 0) ? 4 : 2;
+    const int64_t per_block = static_cast<int64_t>(kAdamwThreads) * (dtype_id == 0 ? 4 : 8);
+    FastAdamwLaunch launch;
+    launch.count = 0;
+    int blocks = 0;
+
+    auto flush = [&]() {
+        if (!launch.count) return;
+        launch.first_block[launch.count] = blocks;
+        if (dtype_id == 0) {
+            k_fast_adamw_f32<<<blocks, kAdamwThreads, 0, cudaStreamPerThread>>>(launch, scalars);
+        } else if (dtype_id == 1) {
+            k_fast_adamw_16f<false><<<blocks, kAdamwThreads, 0, cudaStreamPerThread>>>(launch, scalars);
+        } else {
+            k_fast_adamw_16f<true><<<blocks, kAdamwThreads, 0, cudaStreamPerThread>>>(launch, scalars);
+        }
+        launch.count = 0;
+        blocks = 0;
+    };
+
+    for (int i = 0; i < count; ++i) {
+        const int64_t n = numels[i];
+        if (n <= 0) continue;
+        const int64_t need = (n + per_block - 1) / per_block;
+        if (launch.count == kAdamwMaxTensors || static_cast<int64_t>(blocks) + need > (1 << 30)) {
+            flush();
+        }
+        const int c = launch.count++;
+        launch.p[c] = params[i];
+        launch.m[c] = moments[i];
+        launch.v[c] = variances[i];
+        launch.g[c] = grads[i];
+        launch.numel[c] = n;
+        const uintptr_t ptr_bits = reinterpret_cast<uintptr_t>(params[i])
+            | reinterpret_cast<uintptr_t>(moments[i])
+            | reinterpret_cast<uintptr_t>(variances[i])
+            | reinterpret_cast<uintptr_t>(grads[i]);
+        if (dtype_id == 0) {
+            launch.vec_mode[c] = (n % 4 == 0 && (ptr_bits & 15u) == 0) ? 1 : 0;
+        } else {
+            if (n % 8 == 0 && (ptr_bits & 15u) == 0) launch.vec_mode[c] = 1;
+            else if (n % 4 == 0 && (ptr_bits & 7u) == 0) launch.vec_mode[c] = 2;
+            else launch.vec_mode[c] = 0;
+        }
+        auto disjoint = [n, elem_bytes](const void* a, const void* b) {
+            auto lhs = reinterpret_cast<uintptr_t>(a);
+            auto rhs = reinterpret_cast<uintptr_t>(b);
+            auto dist = lhs > rhs ? lhs - rhs : rhs - lhs;
+            return dist / static_cast<uintptr_t>(elem_bytes) >= static_cast<uint64_t>(n);
+        };
+        launch.skip_zero_moments[c] = (launch.vec_mode[c] == 1 && n >= (1 << 18)
+            && disjoint(params[i], moments[i]) && disjoint(params[i], variances[i])) ? 1 : 0;
+        launch.first_block[c] = blocks;
+        blocks += static_cast<int>(need);
+    }
+    flush();
     checkCudaErrors(cudaGetLastError());
 }
 

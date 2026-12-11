@@ -25,22 +25,52 @@
 
 namespace jittor {
 
+DECLARE_RUNTIME_FLAG(bool, no_grad);
+
 #define PREVENT_LARGE_FUSED_OP 16
+
+std::atomic<int> step_backward_probe_active_count{0};
 
 namespace {
 struct StepBackwardProbe {
     uint64 token;
     unordered_set<int64> variables;
-    explicit StepBackwardProbe(uint64 token) : token(token) {}
+    bool in_user_no_grad = false;
+    bool entered_no_grad = false;
+    bool saw_grad_enabled_work = false;
+    explicit StepBackwardProbe(uint64 token, bool no_grad_now)
+        : token(token), in_user_no_grad(no_grad_now), entered_no_grad(no_grad_now) {}
 };
 thread_local vector<StepBackwardProbe> step_backward_probes;
 std::atomic<uint64> next_step_backward_probe{0};
 }
 
+void note_step_backward_probe_no_grad_changed(bool enabled) {
+    for (auto& probe : step_backward_probes) {
+        probe.in_user_no_grad = enabled;
+        if (enabled) probe.entered_no_grad = true;
+    }
+}
+
+void note_step_backward_probe_grad_enabled_work() {
+    for (auto& probe : step_backward_probes) {
+        if (!probe.in_user_no_grad)
+            probe.saw_grad_enabled_work = true;
+    }
+}
+
 uint64 begin_step_backward_probe() {
     uint64 token = next_step_backward_probe.fetch_add(1, std::memory_order_relaxed) + 1;
-    step_backward_probes.emplace_back(token);
+    step_backward_probes.emplace_back(token, runtime_flag_no_grad());
+    step_backward_probe_active_count.fetch_add(1, std::memory_order_relaxed);
     return token;
+}
+
+bool step_backward_probe_is_internal_no_grad(uint64 token) {
+    USER_CHECK(!step_backward_probes.empty() && step_backward_probes.back().token == token)
+        << "step backward probes must be queried on their creating thread in LIFO order";
+    const auto& probe = step_backward_probes.back();
+    return probe.entered_no_grad && !probe.saw_grad_enabled_work;
 }
 
 vector<int64> end_step_backward_probe(uint64 token) {
@@ -48,6 +78,7 @@ vector<int64> end_step_backward_probe(uint64 token) {
         << "step backward probes must end on their creating thread in LIFO order";
     auto variables = move(step_backward_probes.back().variables);
     step_backward_probes.pop_back();
+    step_backward_probe_active_count.fetch_sub(1, std::memory_order_relaxed);
     vector<int64> result(variables.begin(), variables.end());
     std::sort(result.begin(), result.end());
     return result;
