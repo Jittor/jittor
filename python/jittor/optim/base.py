@@ -344,20 +344,22 @@ class Optimizer(object):
                 if not _param_requires_grad(p) or not _grad_matches_param(p, g): continue
                 grads.append(g)
         if len(grads) == 0: return
+        any_f64 = any(str(g.dtype) == "float64" for g in grads)
         if float(norm_type) == 2.0:
             from jittor._runtime.dispatch import backend_op as _backend_op
             _mt_l2 = _backend_op("multi_tensor_l2_norm")
             _mt_scale = _backend_op("multi_tensor_clip_scale")
-            total_norm = _mt_l2(grads, False, True)
+            total_norm = _mt_l2(grads, any_f64, True)
             if total_norm is not None:
                 scaled = _mt_scale(grads, total_norm, float(max_norm), 1e-6)
                 if scaled is not None:
                     for g, ng in zip(grads, scaled):
                         _update_preserve_dtype(g, ng)
                     return
-        # Compute norm in float32 across possibly mixed-dtype gradients so
-        # concat never fails on dtype mismatch or overflows in FP16/BF16.
-        flat_grads = [g.flatten().float32() for g in grads]
+        # Compute norm in float64 if any gradient is float64 (avoiding FP32
+        # overflow on >3.4e38 values), else float32 across mixed-dtype grads.
+        acc_dtype = "float64" if any_f64 else "float32"
+        flat_grads = [g.flatten().cast(acc_dtype) for g in grads]
         total_norm = jt.norm(jt.concat(flat_grads), norm_type)
         clip_coef = jt.minimum(max_norm / (total_norm + 1e-6), 1.0)
         for g in grads:

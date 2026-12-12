@@ -983,7 +983,8 @@ class StepCapture:
         self._fast_rebuilder = None
         self._owner_thread = threading.get_ident()
         self._multi_thread = False
-        self._last_direct_out_epoch = _core._step_cudagraph_mark_epoch()
+        self._init_cudagraph_epoch = _core._step_cudagraph_mark_epoch()
+        self._direct_out_state = None
         self._graph_has_host_prefix = False
         self._graph_has_dynamic_prefix = False
         self._graph_host_prefix_bytes = 0
@@ -1480,19 +1481,13 @@ class StepCapture:
             self._commit_mutated_inputs(cap, original_inputs)
         return cap, self._results(cap, outputs, (args, kwargs))
 
-    def _results(self, cap, sources, call_inputs):
+    def _results(self, cap, sources, call_inputs, allow_direct=False):
         if self._cuda_graph and sources is self._graph_out:
-            if not self._multi_thread and threading.get_ident() != self._owner_thread:
-                self._multi_thread = True
-            cur_epoch = _core._step_cudagraph_mark_epoch()
-            allow_direct = (not self._multi_thread) and (cur_epoch != self._last_direct_out_epoch)
-            if allow_direct:
-                self._last_direct_out_epoch = cur_epoch
             outs = []
             no_grad = bool(jt.flags.no_grad)
             for value, source in zip(cap.outputs, sources):
                 req = (not no_grad) and bool(value.requires_grad)
-                out = _core._try_snapshot_cuda_step_output(source, req, allow_direct and (not req))
+                out = _core._try_snapshot_cuda_step_output(source, req, bool(allow_direct) and (not req))
                 if out is None:
                     out = _empty_like(value)
                     with jt.no_grad():
@@ -1710,6 +1705,8 @@ class StepCapture:
         self._graph_has_dynamic_prefix = _core.graph_has_dynamic_prefix(handle)
         self._graph_host_prefix_bytes = prefix_bytes if host else 0
         self._graph_out = outs
+        self._direct_out_state = _core._create_cuda_step_direct_out_state(
+            outs, self._init_cudagraph_epoch)
         _core.graph_bind_leaves(handle, cap.roots)
 
     def _replay(self, cap, args, kwargs):
@@ -1813,6 +1810,10 @@ class StepCapture:
                 finally:
                     jt.flags.no_grad = no_grad
             if self._cuda_graph and not _core.graph_leaves_moved(self._cuda_graph):
+                allow_direct = False
+                if self._direct_out_state is not None and self._graph_out:
+                    allow_direct = bool(_core._prepare_cuda_step_direct_outputs(
+                        self._direct_out_state, self._graph_out, False))
                 if self._graph_has_host_prefix:
                     # The pool scope above already orders shared temporary
                     # storage. Recompute the CPU prefix/H2D before each launch;
@@ -1833,16 +1834,21 @@ class StepCapture:
                     recorded = True
                 if recorded:
                     self.stats["graph"] += 1
-                    result = self._results(cap, self._graph_out, (args, kwargs))
+                    result = self._results(
+                        cap, self._graph_out, (args, kwargs), allow_direct=allow_direct)
                     ran = True
                     return result
             if self._cuda_graph:
                 # A leaf the recording reads has moved -- a parameter read back
                 # to the host migrates -- so its addresses are stale; this step
                 # goes through the executor and a later one records again.
+                if self._direct_out_state is not None and self._graph_out:
+                    _core._prepare_cuda_step_direct_outputs(
+                        self._direct_out_state, self._graph_out, True)
                 _core.graph_release(self._cuda_graph)
                 self._cuda_graph = 0
                 self._graph_out = None
+                self._direct_out_state = None
                 self._fast_replay = None
                 self._fast_replay_output_kind = -1
                 self._fast_rebuilder = None
@@ -1929,7 +1935,8 @@ class StepCapture:
             cap.prologue if cap.prologue else None, out_reqs,
             cap.differentiable_leaves if cap.differentiable_leaves else None,
             self._graph_out, output_kind,
-            obj_args_arg, scalar_guards_arg, leaf_ptr_guards_arg)
+            obj_args_arg, scalar_guards_arg, leaf_ptr_guards_arg,
+            self._direct_out_state)
         if cap_obj is not None:
             self._fast_replay = cap_obj
             self._fast_replay_output_kind = output_kind
@@ -2089,10 +2096,17 @@ class StepCapture:
         self._fast_replay = None
         self._fast_replay_output_kind = -1
         self._fast_rebuilder = None
+        if self._direct_out_state is not None and self._graph_out:
+            try:
+                _core._prepare_cuda_step_direct_outputs(
+                    self._direct_out_state, self._graph_out, True)
+            except Exception:
+                pass
         if self._cuda_graph:
             _core.graph_release(self._cuda_graph)
             self._cuda_graph = 0
         self._graph_out = None
+        self._direct_out_state = None
         self._graph_has_host_prefix = False
         self._graph_has_dynamic_prefix = False
         self._graph_host_prefix_bytes = 0

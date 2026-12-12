@@ -242,9 +242,10 @@ inline bool can_eager_cuda_var(PyObject* obj, Var*& out_var, int& dev_id, bool c
     if (keep_graph || graph_capture_active() || state_capture_active()
             || async_exec_inflight.load(std::memory_order_acquire) != 0
             || accelerator_backend_id() != BackendId::Cuda) return false;
-    if (!is_plain_frontend_var(obj)) return false;
+    if (!is_plain_frontend_var(obj) || has_blocking_torch_wrapper_state(obj)) return false;
     auto* vh = GET_RAW_PTR(VarHolder, obj);
     Var* v = vh->var;
+    if (!v || v->flag(VarFlags::_execution_failed)) return false;
     if (vh->view) {
         if (v->storage_offset_bytes != 0) return false;
         v->refresh_alias_requires_grad();
@@ -253,8 +254,7 @@ inline bool can_eager_cuda_var(PyObject* obj, Var*& out_var, int& dev_id, bool c
                 && v->autograd_alias->creation_version != *v->autograd_alias->version)
             return false;
     }
-    if (check_grad && !runtime_flag_no_grad() && !v->is_stop_grad()
-            && !v->flag(VarFlags::_requires_grad_disabled)) return false;
+    if (check_grad && !runtime_flag_no_grad() && vh->get_requires_grad()) return false;
     if (!v->mem_ptr || !v->is_finished() || !v->allocator || !v->allocator->is_cuda()) return false;
     if (!v->is_contiguous() || v->device_id < 0 || v->num <= 0) return false;
     out_var = v;
@@ -284,7 +284,11 @@ struct FastEagerCudaScope {
             return;
         }
         slow_entry.reset(new ExecutorEntryScope());
-        if (d != current_device()) set_current_device(d);
+        int cur = current_device();
+        if (d != cur) {
+            restore_dev = cur;
+            set_current_device(d);
+        }
         if (stream) backend_compute_stream_acquire();
     }
 

@@ -76,7 +76,7 @@ def _try_cuda_eager_f32(jt, fn_name, xt, *extra, materialize=False):
     if not _CUSOLVER_PATH_REGISTERED:
         _ensure_cusolver_path(jt)
     if materialize:
-        need_grad = (not jt.flags.no_grad) and (not xt.is_stop_grad())
+        need_grad = (not jt.flags.no_grad) and bool(xt.requires_grad)
         with jt.no_grad():
             src = _materialize_cuda_f32(jt, xt)
             if src is None:
@@ -97,7 +97,7 @@ def _try_cuda_eager_solve_f32(jt, at, bt, materialize=False):
     if not _CUSOLVER_PATH_REGISTERED:
         _ensure_cusolver_path(jt)
     if materialize:
-        need_grad = (not jt.flags.no_grad) and ((not at.is_stop_grad()) or (not bt.is_stop_grad()))
+        need_grad = (not jt.flags.no_grad) and (bool(at.requires_grad) or bool(bt.requires_grad))
         with jt.no_grad():
             sa = _materialize_cuda_f32(jt, at)
             sb = _materialize_cuda_f32(jt, bt)
@@ -311,7 +311,7 @@ def matrix_power(x, n):
             batch = list(x.shape[:-2])
             if batch:
                 eye = eye.broadcast(batch + [m, m])
-            if not jt.flags.no_grad and not x.is_stop_grad():
+            if not jt.flags.no_grad and bool(x.requires_grad):
                 class _ZeroGradDep(jt.Function):
                     def execute(self, out_val, dep):
                         self.dep_shape = tuple(int(s) for s in dep.shape)
@@ -359,6 +359,9 @@ def _det_forward(np, data):
     a = data["inputs"][0]
     L = data["outputs"][0]
     tL = np.linalg.det(a)
+    has_nan = np.isnan(a).any(axis=(-2, -1))
+    if np.any(has_nan):
+        tL = np.where(has_nan, np.nan, tL)
     np.copyto(L, tL)
 
 
@@ -451,6 +454,10 @@ def _slogdet_forward(np, data):
     a = data["inputs"][0]
     sign, m_a = data["outputs"]
     sign_, t_a = np.linalg.slogdet(a)
+    has_nan = np.isnan(a).any(axis=(-2, -1)) | np.isnan(t_a)
+    if np.any(has_nan):
+        t_a = np.where(has_nan, np.nan, t_a)
+        sign_ = np.where(has_nan, np.nan, sign_)
     np.copyto(m_a, t_a)
     np.copyto(sign, sign_)
 
@@ -588,8 +595,11 @@ class _Solve(Function):
             # not inherit `self.known`'s stop_grad bit and drop second derivatives
             # through `x` in `dA = -db @ x^H`.
             self.x = jt.ops.reshape(self.known, self.known.shape)
-            if self.x.is_stop_grad() and not jt.flags.no_grad:
-                self.x.start_grad()
+            if (bool(at.requires_grad) or bool(bt.requires_grad)) and not jt.flags.no_grad:
+                if self.x.is_stop_grad():
+                    self.x.start_grad()
+            elif not self.x.is_stop_grad():
+                self.x.stop_grad()
             return self.x
         eager = _try_cuda_eager_solve_f32(jt, at, bt, materialize=True)
         if eager is not None:
@@ -744,7 +754,7 @@ def solve_triangular(a, b, *, upper, left=True, unitriangular=False):
     if 0 in b_full:
         with device_scope_like(b, prefer_reference=True):
             zero = jt.zeros(b_full, dtype=common_dtype)
-        if not jt.flags.no_grad and (not a.is_stop_grad() or not b.is_stop_grad()):
+        if not jt.flags.no_grad and (bool(a.requires_grad) or bool(b.requires_grad)):
             anchor = (a.sum() * 0) + (b.sum() * 0)
             return zero + anchor.cast(common_dtype)
         return zero

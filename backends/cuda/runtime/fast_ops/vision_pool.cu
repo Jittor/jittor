@@ -172,7 +172,7 @@ __global__ __launch_bounds__(256) void k_avgpool2d_2x2s2_t(
     const int64_t HW = H * W, oHW = oH * oW;
     const int64_t ih = oh << 1, iw = ow << 1;
     constexpr bool IS_BF16 = (DTYPE == 2);
-    const bool aligned2 = ((W & 1) == 0);
+    const bool aligned2 = ((W & 1) == 0) && ((reinterpret_cast<uintptr_t>(xp) & 3u) == 0);
     const uint16_t* x16 = static_cast<const uint16_t*>(xp);
     for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
         int64_t p0 = nc * HW + ih * W + iw;
@@ -376,7 +376,8 @@ __global__ __launch_bounds__(256) void k_maxpool2d_2x2s2_t(
     if (ow >= oW || oh >= oH) return;
     const int64_t HW = H * W, oHW = oH * oW;
     const int64_t ih = oh << 1, iw = ow << 1;
-    const bool aligned2 = ((W & 1) == 0);
+    constexpr uintptr_t kAlignMask = (DTYPE == 0) ? 7u : 3u;
+    const bool aligned2 = ((W & 1) == 0) && ((reinterpret_cast<uintptr_t>(xp) & kAlignMask) == 0);
     for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
         int64_t p0 = nc * HW + ih * W + iw;
         int64_t p1 = p0 + W;

@@ -88,7 +88,7 @@ can also be None)::
         # Only positional arguments are taped, so a Var passed by keyword would
         # silently come back with no gradient. Say so instead.
         for k, v in kw.items():
-            if isinstance(v, Var) and not v.is_stop_grad():
+            if isinstance(v, Var) and v.requires_grad:
                 raise TypeError(
                     f"{owner}: pass differentiable Var arguments positionally, "
                     f"not as the keyword {k!r}. Keyword arguments are not taped, "
@@ -133,7 +133,7 @@ can also be None)::
         input_mask = [-1] * len(args)
         for i,v in enumerate(args):
             if isinstance(v, Var):
-                if v.is_stop_grad():
+                if not v.requires_grad:
                     # -2 in input_mask represents it is stop_grad
                     input_mask[i] = -2
                     continue

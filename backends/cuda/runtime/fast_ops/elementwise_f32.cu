@@ -495,7 +495,7 @@ __global__ void k_ce_fwd_f32(
             if (lane == 0) {
                 float w = wp ? wp[t] : 1.0f;
                 float log_s = ::logf(v);
-                loss_p[row] = (log_s - (rx[t] - row_max)) * w;
+                loss_p[row] = (w == 0.0f) ? 0.0f : (log_s - (rx[t] - row_max)) * w;
                 if (rw_p) rw_p[row] = w;
             }
         }
@@ -569,7 +569,7 @@ __global__ void k_nll_fwd_f32(
             return;
         }
         float w = wp ? wp[t] : 1.0f;
-        loss_p[row] = -xp[row * C + t] * w;
+        loss_p[row] = (w == 0.0f) ? 0.0f : (-xp[row * C + t] * w);
         if (rw_p) rw_p[row] = w;
     }
 }

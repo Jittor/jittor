@@ -1115,12 +1115,6 @@ bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta
     const Py_ssize_t n = PyList_GET_SIZE(active_entries);
     if (n <= 0) return false;
 
-    static PyObject* data_owner_key = PyUnicode_InternFromString("_torch_data_owner");
-    auto has_data_owner = [&](PyObject* obj) -> bool {
-        PyObject** d = _PyObject_GetDictPtr(obj);
-        return d && *d && PyDict_GetItem(*d, data_owner_key) != nullptr;
-    };
-
     struct Entry {
         VarHolder* ph;
         VarHolder* mh;
@@ -1180,7 +1174,9 @@ bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta
         if (!pv || !mv || !vv || !gv) return false;
         if (ph->view || mh->view || vh->view || ph->views || mh->views || vh->views)
             return false;
-        if (has_data_owner(p_obj) || has_data_owner(m_obj) || has_data_owner(v_obj))
+        if (has_blocking_torch_wrapper_state(p_obj)
+                || has_blocking_torch_wrapper_state(m_obj)
+                || has_blocking_torch_wrapper_state(v_obj))
             return false;
         const NanoString dt = pv->dtype();
         int dtype_id = -1;
@@ -1313,12 +1309,6 @@ PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
     const Py_ssize_t n = PyList_GET_SIZE(grads_obj);
     if (n <= 0) Py_RETURN_NONE;
 
-    static PyObject* data_owner_key = PyUnicode_InternFromString("_torch_data_owner");
-    auto has_data_owner = [&](PyObject* obj) -> bool {
-        PyObject** d = _PyObject_GetDictPtr(obj);
-        return d && *d && PyDict_GetItem(*d, data_owner_key) != nullptr;
-    };
-
     PyObjHolder grads_tuple(PyList_AsTuple(grads_obj));
     if (!grads_tuple.obj) {
         PyErr_Clear();
@@ -1347,7 +1337,7 @@ PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
 
     for (Py_ssize_t i = 0; i < n; ++i) {
         PyObject* g_obj = PyTuple_GET_ITEM(grads_tuple.obj, i);
-        if (!is_plain_frontend_var(g_obj) || has_data_owner(g_obj)) Py_RETURN_NONE;
+        if (!is_plain_frontend_var(g_obj) || has_blocking_torch_wrapper_state(g_obj)) Py_RETURN_NONE;
         auto* gh = GET_RAW_PTR(VarHolder, g_obj);
         Var* gv = gh->var;
         if (!gv || gh->view || gh->views) Py_RETURN_NONE;
@@ -1443,6 +1433,7 @@ PyObject* try_collect_module_params(PyObject* root, bool recurse,
     static PyObject* k_param_names = PyUnicode_InternFromString("_parameter_names");
     static PyObject* k_is_buffer = PyUnicode_InternFromString("is_buffer");
     static PyObject* k_persistent = PyUnicode_InternFromString("persistent");
+    static PyObject* k_param_override = PyUnicode_InternFromString("_torch_parameter_mapping_override");
 
     PyObjHolder out(PyList_New(0));
     if (!out.obj) return nullptr;
@@ -1481,6 +1472,9 @@ PyObject* try_collect_module_params(PyObject* root, bool recurse,
         PyObject** dptr = _PyObject_GetDictPtr(mod);
         if (!dptr || !*dptr || !PyDict_CheckExact(*dptr)) Py_RETURN_NONE;
         PyObject* d = *dptr;
+
+        PyObject* param_override = PyDict_GetItem(d, k_param_override);
+        if (param_override && param_override != Py_None) Py_RETURN_NONE;
 
         PyObject* buffer_names = PyDict_GetItem(d, k_buffer_names);
         if (buffer_names) {

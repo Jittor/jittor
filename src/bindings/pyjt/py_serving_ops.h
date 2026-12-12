@@ -41,6 +41,20 @@ void step_cudagraph_mark_step_begin();
 // @pyjt(_step_cudagraph_mark_epoch)
 uint64 step_cudagraph_mark_epoch();
 
+// Create shared direct-output tracking state for a recorded CUDA graph so
+// Python StepCapture and C++ FastCudaStepReplay coordinate COW detachment
+// and pending lazy-reader materialization across launches.
+// @pyjt(_create_cuda_step_direct_out_state)
+PyObject* create_cuda_step_direct_out_state(PyObject* graph_outs, uint64 creation_epoch);
+
+// Materialize pending lazy readers of `graph_outs`, COW-detach any live
+// external aliases on same-epoch relaunches (or when `force_detach` is true),
+// bump storage mutation versions, and return whether direct-output aliasing is
+// enabled for the upcoming launch.
+// @pyjt(_prepare_cuda_step_direct_outputs)
+bool prepare_cuda_step_direct_outputs(PyObject* state_capsule, PyObject* graph_outs,
+                                      bool force_detach=false);
+
 // Return the raw CUDA device pointer of a kept step output if it safely owns
 // contiguous regular-allocator storage (non-view, non-graph_pool, disjoint from
 // `protected_vars`) and can serve directly as a CUDA-graph output without an
@@ -70,7 +84,7 @@ PyObject* build_fast_cuda_step_replay(
     PyObject* guards, PyObject* prologue_hooks, PyObject* out_requires_grad,
     PyObject* diff_leaves, PyObject* graph_outs, int output_kind,
     PyObject* object_arguments=nullptr, PyObject* scalar_guards=nullptr,
-    PyObject* leaf_ptr_guards=nullptr);
+    PyObject* leaf_ptr_guards=nullptr, PyObject* direct_out_state=nullptr);
 
 // Check whether `(args, kwargs)` matches the captured signature of a
 // FastCudaStepReplay capsule without executing the replay.

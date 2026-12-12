@@ -6,6 +6,7 @@ re-exported at the bottom of this module so every historical import path keeps
 resolving to the same objects.
 """
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._core.var import device_scope_like as _device_scope_like
 from jittor._runtime.dispatch import backend_op as _backend_op
 
 _BACKEND_MT_L2_NORM = _backend_op("multi_tensor_l2_norm")
@@ -182,9 +183,50 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
     names = {_jittor_dtype_name(g.dtype) for g in grads}
     acc_dtype = "float64" if names & {"float64", "complex128"} else "float32"
     out_dtype = next(iter(names)) if names in ({"float16"}, {"bfloat16"}) else acc_dtype
+
+    by_device = {}
+    for g in grads:
+        dkey = (int(getattr(g, "placement_backend", -1)), int(getattr(g, "device_id", -1)))
+        by_device.setdefault(dkey, []).append(g)
+    if len(by_device) > 1:
+        anchor = grads[0]
+        anchor_dev = getattr(anchor, "device", None)
+        per_dev_norms = []
+        for dev_grads in by_device.values():
+            n_d = _get_total_norm_device(
+                dev_grads, norm_type, error_if_nonfinite=False, shard_reduce=False)
+            if anchor_dev is not None and hasattr(n_d, "to"):
+                n_d = n_d.to(device=anchor_dev)
+            per_dev_norms.append(n_d.cast(acc_dtype).reshape((1,)))
+        with _device_scope_like(anchor):
+            stacked = jt.concat(per_dev_norms)
+            if p == float("inf"):
+                total = _across(stacked.max(), "max")
+            elif p == float("-inf"):
+                total = _across(stacked.min(), "min")
+            elif p == 0.0:
+                total = _across(stacked.sum(), "sum")
+            elif p == 2.0:
+                total = jt.sqrt(_across((stacked * stacked).sum(), "sum"))
+            else:
+                total = _across((stacked ** p).sum(), "sum") ** (1.0 / p)
+        if out_dtype != acc_dtype:
+            total = total.cast(out_dtype)
+        if error_if_nonfinite:
+            total_value = float(total.item())
+            if not _math.isfinite(total_value):
+                raise RuntimeError(
+                    "The total norm of order %s for gradients is non-finite, so it "
+                    "cannot be clipped. To disable this error set "
+                    "error_if_nonfinite=False." % norm_type
+                )
+        return total
+
     take_sqrt = not shard_reduce
     mt_val = None
-    if p == 2.0 and (shard_reduce or _use_clip_slot(0)):
+    if (p == 2.0 and (shard_reduce or _use_clip_slot(0))
+            and all(_jittor_dtype_name(g.dtype) in ("float32", "float16", "bfloat16", "float64")
+                    for g in grads)):
         mt_val = _BACKEND_MT_L2_NORM(grads, acc_dtype == "float64", take_sqrt)
     provider_norm = None
     if mt_val is None and p == 2.0 and not shard_reduce:
@@ -193,7 +235,8 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
         if provider is not None:
             squared_norm = provider(grads)
             if squared_norm is not None:
-                provider_norm = jt.sqrt(squared_norm)
+                with _device_scope_like(grads[0]):
+                    provider_norm = jt.sqrt(squared_norm)
         else:
             provider = select_kernel('nn.grad_norm.narrow_l2', grads)
             if provider is not None:
@@ -204,7 +247,8 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
         if mt_val is not None:
             total = mt_val if take_sqrt else jt.sqrt(_across(mt_val, "sum"))
         else:
-            total = _portable_total_norm(grads, p, _across, acc_dtype)
+            with _device_scope_like(grads[0]):
+                total = _portable_total_norm(grads, p, _across, acc_dtype)
         if out_dtype != acc_dtype:
             total = total.cast(out_dtype)
     if error_if_nonfinite:
@@ -259,47 +303,59 @@ def _clip_grads_with_norm_device(grads, max_norm, total_norm):
     if not grads:
         return
 
-    scaled = (_BACKEND_MT_CLIP_SCALE(grads, total_norm, float(max_norm), 1e-6)
-              if _use_clip_slot(1) else None)
-    if scaled is not None:
-        for g, ng in zip(grads, scaled):
-            g.update(ng)
+    by_device = {}
+    for g in grads:
+        dkey = (int(getattr(g, "placement_backend", -1)), int(getattr(g, "device_id", -1)))
+        by_device.setdefault(dkey, []).append(g)
+    if len(by_device) > 1:
+        for dev_grads in by_device.values():
+            target_dev = getattr(dev_grads[0], "device", None)
+            tn = total_norm.to(device=target_dev) if (target_dev is not None and hasattr(total_norm, "to")) else total_norm
+            _clip_grads_with_norm_device(dev_grads, max_norm, tn)
         return
 
-    acc_dtype = "float64" if _jittor_dtype_name(total_norm.dtype) == "float64" else "float32"
-    limit = float(max_norm)
-    norm_val = total_norm if _jittor_dtype_name(total_norm.dtype) == acc_dtype else total_norm.cast(acc_dtype)
-    scalar_type = np.float64 if acc_dtype == "float64" else np.float32
-    raw_coef = scalar_type(limit) / (norm_val + scalar_type(1e-6))
-    coef = jt.minimum(cast(Any, raw_coef), jt.array(float(scalar_type(1.0))).cast(acc_dtype))
-    # CUDA fmin-style minimum may select the finite operand for NaN. Torch
-    # propagates a NaN total norm into every gradient when errors are disabled.
-    coef = jt.ternary(jt.isnan(raw_coef), raw_coef, coef)
-    if jt.compiler.has_rocm and len(grads) > 1:
-        from .context import get_install_context
-        from jittor._runtime.core_api import _output_requires_grad
-        from jittor._runtime.dispatch import select_kernel
+    with _device_scope_like(grads[0]):
+        scaled = (_BACKEND_MT_CLIP_SCALE(grads, total_norm, float(max_norm), 1e-6)
+                  if _use_clip_slot(1) else None)
+        if scaled is not None:
+            for g, ng in zip(grads, scaled):
+                g.update(ng)
+            return
 
-        # A tensor subclass may customize arithmetic or the update itself.
-        context = get_install_context(jt, required=False)
-        tensor = context.target_namespace.Tensor if context is not None else jt.core.Var
-        if (not _output_requires_grad(grads, total_norm)
-                and all(type(g) in (jt.core.Var, tensor) and 'update' not in getattr(g, '__dict__', ())
-                        for g in grads)):
-            # The native clamp literal can carry a default grad flag. The
-            # coefficient has no differentiable inputs on this path.
-            scale = coef.detach()
-            provider = select_kernel('nn.clip_grad.scale', grads, scale)
-            if provider is not None and provider(grads, scale):
-                return
-    for g in grads:
-        g_dtype = _jittor_dtype_name(g.dtype)
-        if g_dtype == "complex128":
-            g.update(g * coef.cast("float64"))
-        elif g_dtype == "complex64":
-            g.update(g * coef.cast("float32"))
-        else:
-            g.update(g * coef.cast(g_dtype))
+        acc_dtype = "float64" if _jittor_dtype_name(total_norm.dtype) == "float64" else "float32"
+        limit = float(max_norm)
+        norm_val = total_norm if _jittor_dtype_name(total_norm.dtype) == acc_dtype else total_norm.cast(acc_dtype)
+        scalar_type = np.float64 if acc_dtype == "float64" else np.float32
+        raw_coef = scalar_type(limit) / (norm_val + scalar_type(1e-6))
+        coef = jt.minimum(cast(Any, raw_coef), jt.array(float(scalar_type(1.0))).cast(acc_dtype))
+        # CUDA fmin-style minimum may select the finite operand for NaN. Torch
+        # propagates a NaN total norm into every gradient when errors are disabled.
+        coef = jt.ternary(jt.isnan(raw_coef), raw_coef, coef)
+        if jt.compiler.has_rocm and len(grads) > 1:
+            from .context import get_install_context
+            from jittor._runtime.core_api import _output_requires_grad
+            from jittor._runtime.dispatch import select_kernel
+
+            # A tensor subclass may customize arithmetic or the update itself.
+            context = get_install_context(jt, required=False)
+            tensor = context.target_namespace.Tensor if context is not None else jt.core.Var
+            if (not _output_requires_grad(grads, total_norm)
+                    and all(type(g) in (jt.core.Var, tensor) and 'update' not in getattr(g, '__dict__', ())
+                            for g in grads)):
+                # The native clamp literal can carry a default grad flag. The
+                # coefficient has no differentiable inputs on this path.
+                scale = coef.detach()
+                provider = select_kernel('nn.clip_grad.scale', grads, scale)
+                if provider is not None and provider(grads, scale):
+                    return
+        for g in grads:
+            g_dtype = _jittor_dtype_name(g.dtype)
+            if g_dtype == "complex128":
+                g.update(g * coef.cast("float64"))
+            elif g_dtype == "complex64":
+                g.update(g * coef.cast("float32"))
+            else:
+                g.update(g * coef.cast(g_dtype))
 
 
 _ROCM_CLIP_OPS = ('nn.grad_norm.l2_squared', 'nn.clip_grad.scale')

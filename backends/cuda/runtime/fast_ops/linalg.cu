@@ -24,6 +24,7 @@ __global__ __launch_bounds__(256) void k_solve_batched_lu_f32(
     __shared__ int s_piv_row[8];
     __shared__ int s_best_row;
     __shared__ float s_inv_piv;
+    __shared__ int s_zero_piv;
 
     const int b = blockIdx.x;
     const int tid = threadIdx.x;
@@ -50,13 +51,19 @@ __global__ __launch_bounds__(256) void k_solve_batched_lu_f32(
         int max_r = k;
         for (int r = k + tid; r < N; r += 256) {
             float av = ::fabsf(sA[r * lda + k]);
-            if (av > max_v) { max_v = av; max_r = r; }
+            if (isnan(av) ? !isnan(max_v) : (!isnan(max_v) && av > max_v)) {
+                max_v = av;
+                max_r = r;
+            }
         }
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             float ov = __shfl_down_sync(0xffffffffu, max_v, off);
             int orow = __shfl_down_sync(0xffffffffu, max_r, off);
-            if (ov > max_v || (ov == max_v && orow < max_r)) { max_v = ov; max_r = orow; }
+            bool take = isnan(ov)
+                ? (!isnan(max_v) || orow < max_r)
+                : (!isnan(max_v) && (ov > max_v || (ov == max_v && orow < max_r)));
+            if (take) { max_v = ov; max_r = orow; }
         }
         if (lane == 0) { s_piv_val[wid] = max_v; s_piv_row[wid] = max_r; }
         __syncthreads();
@@ -64,23 +71,30 @@ __global__ __launch_bounds__(256) void k_solve_batched_lu_f32(
             float bv = s_piv_val[0];
             int br = s_piv_row[0];
             for (int w = 1; w < 8; ++w) {
-                if (s_piv_val[w] > bv || (s_piv_val[w] == bv && s_piv_row[w] < br)) {
-                    bv = s_piv_val[w];
-                    br = s_piv_row[w];
+                float wv = s_piv_val[w];
+                int wr = s_piv_row[w];
+                bool take = isnan(wv)
+                    ? (!isnan(bv) || wr < br)
+                    : (!isnan(bv) && (wv > bv || (wv == bv && wr < br)));
+                if (take) {
+                    bv = wv;
+                    br = wr;
                 }
             }
             s_best_row = br;
             float pv = sA[br * lda + k];
-            if (!(::fabsf(pv) > 0.0f) || !isfinite(pv)) {
+            if (pv == 0.0f) {
                 atomicMin(singular_flag, b);
+                s_zero_piv = 1;
                 s_inv_piv = 0.0f;
             } else {
+                s_zero_piv = 0;
                 s_inv_piv = 1.0f / pv;
             }
         }
         __syncthreads();
+        if (s_zero_piv) return;
         float inv_piv = s_inv_piv;
-        if (inv_piv == 0.0f) return;
         int piv = s_best_row;
         if (piv != k) {
             for (int c = k + tid; c < N; c += 256) {
@@ -143,6 +157,7 @@ __global__ __launch_bounds__(512) void k_inv_batched_lu_f32(
     float* sB = smem + N * lda;
     __shared__ int s_best_row;
     __shared__ float s_inv_piv;
+    __shared__ int s_zero_piv;
 
     const int b = blockIdx.x;
     const int tid = threadIdx.x;
@@ -167,28 +182,36 @@ __global__ __launch_bounds__(512) void k_inv_batched_lu_f32(
             int max_r = k;
             for (int r = k + lane; r < N; r += 32) {
                 float av = ::fabsf(sA[r * lda + k]);
-                if (av > max_v) { max_v = av; max_r = r; }
+                if (isnan(av) ? !isnan(max_v) : (!isnan(max_v) && av > max_v)) {
+                    max_v = av;
+                    max_r = r;
+                }
             }
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) {
                 float ov = __shfl_down_sync(0xffffffffu, max_v, off);
                 int orow = __shfl_down_sync(0xffffffffu, max_r, off);
-                if (ov > max_v || (ov == max_v && orow < max_r)) { max_v = ov; max_r = orow; }
+                bool take = isnan(ov)
+                    ? (!isnan(max_v) || orow < max_r)
+                    : (!isnan(max_v) && (ov > max_v || (ov == max_v && orow < max_r)));
+                if (take) { max_v = ov; max_r = orow; }
             }
             if (lane == 0) {
                 s_best_row = max_r;
                 float pv = sA[max_r * lda + k];
-                if (!(::fabsf(pv) > 0.0f) || !isfinite(pv)) {
+                if (pv == 0.0f) {
                     atomicMin(singular_flag, b);
+                    s_zero_piv = 1;
                     s_inv_piv = 0.0f;
                 } else {
+                    s_zero_piv = 0;
                     s_inv_piv = 1.0f / pv;
                 }
             }
         }
         __syncthreads();
+        if (s_zero_piv) return;
         float inv_piv = s_inv_piv;
-        if (inv_piv == 0.0f) return;
         int piv = s_best_row;
         if (piv != k) {
             for (int c = k + tid; c < N; c += 512) {
@@ -255,13 +278,26 @@ __global__ __launch_bounds__(512) void k_det_slogdet_batched_lu_f32(
     const int NN = N * N;
 
     const float* Ab = A + static_cast<int64_t>(b) * NN;
+    __shared__ int s_has_nan;
+    if (tid == 0) { s_parity = 0; s_singular = 0; s_has_nan = 0; }
+    __syncthreads();
+
     for (int idx = tid; idx < NN; idx += 512) {
         int r = idx / N;
         int c = idx - r * N;
-        sA[r * lda + c] = Ab[idx];
+        float v = Ab[idx];
+        if (isnan(v)) s_has_nan = 1;
+        sA[r * lda + c] = v;
     }
-    if (tid == 0) { s_parity = 0; s_singular = 0; }
     __syncthreads();
+    if (s_has_nan) {
+        if (tid == 0) {
+            if (out_det) out_det[b] = CUDART_NAN_F;
+            if (out_sign) out_sign[b] = CUDART_NAN_F;
+            if (out_logabs) out_logabs[b] = CUDART_NAN_F;
+        }
+        return;
+    }
 
     for (int k = 0; k < N; ++k) {
         if (tid < 32) {
@@ -269,13 +305,19 @@ __global__ __launch_bounds__(512) void k_det_slogdet_batched_lu_f32(
             int max_r = k;
             for (int r = k + lane; r < N; r += 32) {
                 float av = ::fabsf(sA[r * lda + k]);
-                if (av > max_v) { max_v = av; max_r = r; }
+                if (isnan(av) ? !isnan(max_v) : (!isnan(max_v) && av > max_v)) {
+                    max_v = av;
+                    max_r = r;
+                }
             }
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) {
                 float ov = __shfl_down_sync(0xffffffffu, max_v, off);
                 int orow = __shfl_down_sync(0xffffffffu, max_r, off);
-                if (ov > max_v || (ov == max_v && orow < max_r)) { max_v = ov; max_r = orow; }
+                bool take = isnan(ov)
+                    ? (!isnan(max_v) || orow < max_r)
+                    : (!isnan(max_v) && (ov > max_v || (ov == max_v && orow < max_r)));
+                if (take) { max_v = ov; max_r = orow; }
             }
             if (lane == 0) {
                 s_best_row = max_r;
@@ -332,9 +374,15 @@ __global__ __launch_bounds__(512) void k_det_slogdet_batched_lu_f32(
                 if (d < 0.0) { sign = -sign; d = -d; }
                 logabs += ::log(d);
             }
-            if (out_det) out_det[b] = static_cast<float>(prod);
-            if (out_sign) out_sign[b] = static_cast<float>(sign);
-            if (out_logabs) out_logabs[b] = static_cast<float>(logabs);
+            if (isnan(prod) || isnan(logabs)) {
+                if (out_det) out_det[b] = CUDART_NAN_F;
+                if (out_sign) out_sign[b] = CUDART_NAN_F;
+                if (out_logabs) out_logabs[b] = CUDART_NAN_F;
+            } else {
+                if (out_det) out_det[b] = static_cast<float>(prod);
+                if (out_sign) out_sign[b] = static_cast<float>(sign);
+                if (out_logabs) out_logabs[b] = static_cast<float>(logabs);
+            }
         }
     }
 }
@@ -788,11 +836,40 @@ __global__ void k_extract_upper_r_colmajor_f32(
     }
 }
 
-__global__ void k_lu_piv_to_det_slogdet_f32(
+__global__ __launch_bounds__(256) void k_check_nonfinite_batched_f32(
+    const float* __restrict__ A, int64_t mat_elems, int64_t total_elems,
+    int* __restrict__ first_bad_batch
+) {
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total_elems; idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        if (!isfinite(A[idx])) {
+            atomicMin(first_bad_batch, static_cast<int>(idx / mat_elems));
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void k_lu_piv_to_det_slogdet_f32(
     const float* __restrict__ lu, const int* __restrict__ ipiv, const int* __restrict__ info,
     int N, float* __restrict__ out_det, float* __restrict__ out_sign, float* __restrict__ out_logabs
 ) {
+    __shared__ int s_has_nan;
+    if (threadIdx.x == 0) s_has_nan = 0;
+    __syncthreads();
+    const int64_t nn = static_cast<int64_t>(N) * N;
+    for (int64_t idx = threadIdx.x; idx < nn; idx += blockDim.x) {
+        if (isnan(lu[idx])) {
+            s_has_nan = 1;
+            break;
+        }
+    }
+    __syncthreads();
     if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    if (s_has_nan) {
+        if (out_det) *out_det = CUDART_NAN_F;
+        if (out_sign) *out_sign = CUDART_NAN_F;
+        if (out_logabs) *out_logabs = CUDART_NAN_F;
+        return;
+    }
     if (*info > 0) {
         if (out_det) *out_det = 0.0f;
         if (out_sign) *out_sign = 0.0f;
@@ -818,9 +895,15 @@ __global__ void k_lu_piv_to_det_slogdet_f32(
         if (d < 0.0) { sign = -sign; d = -d; }
         logabs += ::log(d);
     }
-    if (out_det) *out_det = static_cast<float>(prod);
-    if (out_sign) *out_sign = static_cast<float>(sign);
-    if (out_logabs) *out_logabs = static_cast<float>(logabs);
+    if (isnan(prod) || isnan(logabs)) {
+        if (out_det) *out_det = CUDART_NAN_F;
+        if (out_sign) *out_sign = CUDART_NAN_F;
+        if (out_logabs) *out_logabs = CUDART_NAN_F;
+    } else {
+        if (out_det) *out_det = static_cast<float>(prod);
+        if (out_sign) *out_sign = static_cast<float>(sign);
+        if (out_logabs) *out_logabs = static_cast<float>(logabs);
+    }
 }
 
 // ---- Lazy dlopen cuSOLVER (large / rectangular / rank-deficient CUDA linalg) ----
@@ -914,10 +997,10 @@ struct CusolverApi {
             if (!handles[dev_id]) {
                 Handle h = nullptr;
                 if (create(&h) != 0 || !h) return nullptr;
-                if (set_stream(h, cudaStreamPerThread) != 0) return nullptr;
                 handles[dev_id] = h;
             }
         }
+        if (set_stream(handles[dev_id], cudaStreamPerThread) != 0) return nullptr;
         return handles[dev_id];
     }
 };
@@ -1083,7 +1166,7 @@ int cuda_fast_det_slogdet_batched_f32(
     for (int64_t b = 0; b < batch; ++b) {
         checkCudaErrors(cudaMemcpyAsync(d_lu, A + b * nn, static_cast<size_t>(nn) * sizeof(float), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
         if (g_cusolver.sgetrf(h, ni, ni, d_lu, ni, d_work, d_ipiv, sc.d_count) != 0) return 0;
-        k_lu_piv_to_det_slogdet_f32<<<1, 1, 0, cudaStreamPerThread>>>(
+        k_lu_piv_to_det_slogdet_f32<<<1, 256, 0, cudaStreamPerThread>>>(
             d_lu, d_ipiv, sc.d_count, ni,
             out_det ? (out_det + b) : nullptr,
             out_sign ? (out_sign + b) : nullptr,
@@ -1201,6 +1284,18 @@ int cuda_fast_svd_batched_f32(
     std::lock_guard<std::mutex> lk(fast_ops_detail::scratch_mutex());
     auto& sc = fast_ops_detail::device_scratch(dev_id);
     if (!sc.ensure_counts()) return 0;
+    {
+        *sc.h_count = 0x7fffffff;
+        checkCudaErrors(cudaMemcpyAsync(sc.d_count, sc.h_count, sizeof(int), cudaMemcpyHostToDevice, cudaStreamPerThread));
+        const int64_t mat_elems = M * N;
+        const int64_t total_elems = batch * mat_elems;
+        k_check_nonfinite_batched_f32<<<grid_blocks(total_elems), 256, 0, cudaStreamPerThread>>>(
+            A, mat_elems, total_elems, sc.d_count);
+        checkCudaErrors(cudaGetLastError());
+        checkCudaErrors(cudaMemcpyAsync(sc.h_count, sc.d_count, sizeof(int), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+        checkCudaErrors(cudaStreamSynchronize(cudaStreamPerThread));
+        if (*sc.h_count != 0x7fffffff) return -1 - (*sc.h_count);
+    }
     // On consumer Ada/Ampere GPUs FP64 throughput is 1/64 of FP32, so the
     // FP64-accumulating shared-memory Jacobi SVD wins for small matrices
     // (N <= 32) or large batches (batch >= 16), while cuSOLVER sgesvd is
@@ -1341,6 +1436,10 @@ int cuda_fast_svd_batched_f32(
             k_transpose_2d_f32<<<grid_blocks(M * N), 256, 0, cudaStreamPerThread>>>(A + b * M * N, d_acm, mi, ni);
             if (g_cusolver.sgesvd(h, 'S', 'S', mi, ni, d_acm, mi, S + b * K, d_ucm, mi, d_vtcm, ki, d_work, lwork, d_rwork, sc.d_count) != 0)
                 return 0;
+            checkCudaErrors(cudaMemcpyAsync(sc.h_count, sc.d_count, sizeof(int), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+            checkCudaErrors(cudaStreamSynchronize(cudaStreamPerThread));
+            if (*sc.h_count < 0) return 0;
+            if (*sc.h_count > 0) return static_cast<int>(-1 - b);
             // d_ucm is col-major [M, K] == row-major [K, M]; transpose -> row-major U[M, K]
             k_transpose_2d_f32<<<grid_blocks(M * K), 256, 0, cudaStreamPerThread>>>(d_ucm, U + b * M * K, ki, mi);
             // d_vtcm is col-major [K, N] == row-major [N, K]; transpose -> row-major Vh[K, N]
@@ -1364,6 +1463,10 @@ int cuda_fast_svd_batched_f32(
             checkCudaErrors(cudaMemcpyAsync(d_at, A + b * M * N, static_cast<size_t>(M * N) * sizeof(float), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
             if (g_cusolver.sgesvd(h, 'S', 'S', ni, mi, d_at, ni, S + b * K, Vh + b * K * N, ni, U + b * M * K, ki, d_work, lwork, d_rwork, sc.d_count) != 0)
                 return 0;
+            checkCudaErrors(cudaMemcpyAsync(sc.h_count, sc.d_count, sizeof(int), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+            checkCudaErrors(cudaStreamSynchronize(cudaStreamPerThread));
+            if (*sc.h_count < 0) return 0;
+            if (*sc.h_count > 0) return static_cast<int>(-1 - b);
         }
     }
     checkCudaErrors(cudaGetLastError());

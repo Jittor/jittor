@@ -362,7 +362,9 @@ def clone(input, *, memory_format=None):
         target = compatibility_owner(backend)
         in_type = type(input)
         if in_type is target.Var or in_type is target.nn.Parameter:
-            if "_torch_wrapper_meta" not in input.__dict__:
+            in_dict = input.__dict__
+            if (not in_dict
+                    or (len(in_dict) == 1 and "_jittor_torch_ext_mutable" in in_dict)):
                 fast = eager_clone(input, target.Var)
                 if fast is not None:
                     return fast

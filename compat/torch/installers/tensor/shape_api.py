@@ -379,6 +379,33 @@ def _index_add_inplace(self, dim, index, source, *, alpha=1):
     return _ip(self, self.index_add(dim, index, source, alpha=alpha))
 
 
+def _scatter_inplace(self, dim, index, src=None, reduce=None, *, value=None):
+    if src is None:
+        if value is None:
+            raise TypeError("scatter_() missing required argument 'src' or 'value'")
+        src = value
+    elif value is not None:
+        raise TypeError("scatter_() received both 'src' and 'value'")
+    if (jt.flags.no_grad and not jt.flags.amp_reg and self.placement_backend == 1
+            and not self.__dict__ and not self._is_view()
+            and (reduce is None or reduce in ("void", "add"))
+            and isinstance(index, jt.Var) and isinstance(src, jt.Var)):
+        eager = getattr(jt.core, "_cuda_eager_scatter_inplace", None)
+        if eager is not None:
+            d = dim + self.ndim if dim < 0 else dim
+            if (0 <= d < self.ndim and self.dtype == src.dtype
+                    and tuple(index.shape) == tuple(src.shape)
+                    and all(index.shape[a] == self.shape[a] for a in range(self.ndim) if a != d)):
+                res = eager(self, d, index, src, reduce == "add")
+                if res is not None:
+                    return res
+    return _ip(self, self.scatter(dim, index, src, reduce=reduce))
+
+
+def _scatter_add_inplace(self, dim, index, src):
+    return _scatter_inplace(self, dim, index, src, reduce="add")
+
+
 
 def _validate_scalar_reduce_dims(requested):
     dims = requested if isinstance(requested, (tuple, list)) else (requested,)

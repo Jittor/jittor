@@ -321,11 +321,13 @@ def scatter_(x, dim, index, src=None, reduce='void', *, value=None):
         _indexing_index("scatter", x, d, index, bounded=True)
         if (x.dtype == src.dtype and tuple(index.shape) == tuple(src.shape)
                 and all(index.shape[a] == x.shape[a] for a in range(x.ndim) if a != d)):
-            eager = getattr(_core, "_cuda_eager_scatter_inplace", None)
-            if eager is not None:
-                res = eager(x, d, index, src, reduce == "add")
-                if res is not None:
-                    return res
+            if ((jt.flags.no_grad or (not x.requires_grad and not src.requires_grad))
+                    and not x.__dict__):
+                eager = getattr(_core, "_cuda_eager_scatter_inplace", None)
+                if eager is not None:
+                    res = eager(x, d, index, src, reduce == "add")
+                    if res is not None:
+                        return res
             res = _BACKEND_SCATTER(x, index, src, d, 1.0, 1 if reduce == "add" else 0, False)
             if res is not None:
                 return x.assign(res)

@@ -604,7 +604,8 @@ PyObject* cuda_eager_rms_norm(PyObject* x, PyObject* weight, double eps, bool ro
         if (keep_graph || graph_capture_active() || state_capture_active()
                 || async_exec_inflight.load(std::memory_order_acquire) != 0
                 || accelerator_backend_id() != BackendId::Cuda
-                || !is_plain_frontend_var(x))
+                || !is_plain_frontend_var(x)
+                || has_blocking_torch_wrapper_state(x))
             return none();
         auto* xh = GET_RAW_PTR(VarHolder, x);
         Var* pending = xh->var;
@@ -2163,12 +2164,11 @@ PyObject* cuda_eager_index_add_inplace(PyObject* x_obj, int dim, PyObject* idx_o
     Var* idx = GET_RAW_PTR(VarHolder, idx_obj)->var;
     Var* src = GET_RAW_PTR(VarHolder, src_obj)->var;
     if (xh->view || xh->views || x->share_next || x->capture_owners || xh->get_requires_grad()
+            || x->storage_offset_bytes != 0
             || x->flag(VarFlags::_kept) || x->flag(VarFlags::_execution_failed)
-            || !x->_outputs.empty())
+            || !x->_outputs.empty()
+            || has_blocking_torch_wrapper_state(x_obj))
         Py_RETURN_NONE;
-    static PyObject* data_owner_key = PyUnicode_InternFromString("_torch_data_owner");
-    PyObject** xd = _PyObject_GetDictPtr(x_obj);
-    if (xd && *xd && PyDict_GetItem(*xd, data_owner_key)) Py_RETURN_NONE;
     if (x->dtype() != ns_float32 || src->dtype() != ns_float32
             || x->shape.size() != 2 || src->shape.size() != 2 || idx->shape.size() != 1)
         Py_RETURN_NONE;
@@ -2176,10 +2176,6 @@ PyObject* cuda_eager_index_add_inplace(PyObject* x_obj, int dim, PyObject* idx_o
     if (idt != ns_int64 && idt != ns_int32) Py_RETURN_NONE;
     const int64 N = x->shape[0], C = x->shape[1], E = idx->shape[0];
     if (src->shape[0] != E || src->shape[1] != C) Py_RETURN_NONE;
-    if (E == 0) {
-        Py_INCREF(x_obj);
-        return x_obj;
-    }
     if (N <= 0 || C <= 0) Py_RETURN_NONE;
     const auto placement = x->placement;
     if (!placement.explicit_backend || placement.device.backend != BackendId::Cuda
@@ -2196,6 +2192,16 @@ PyObject* cuda_eager_index_add_inplace(PyObject* x_obj, int dim, PyObject* idx_o
             return nullptr;
         return r;
     };
+    if (E == 0) {
+        if (idx->placement != placement || src->placement != placement) Py_RETURN_NONE;
+        if ((idx->device_id >= 0 && idx->device_id != dev_id)
+                || (src->device_id >= 0 && src->device_id != dev_id))
+            Py_RETURN_NONE;
+        if (!x->is_finished()) Py_RETURN_NONE;
+        xh->record_inplace_write();
+        Py_INCREF(x_obj);
+        return x_obj;
+    }
     Var* idx_r = ready_cuda(idx);
     if (!idx_r) Py_RETURN_NONE;
 
@@ -2273,6 +2279,17 @@ PyObject* cuda_eager_index_add_inplace(PyObject* x_obj, int dim, PyObject* idx_o
     if (x->is_finished() && !x->flag(VarFlags::_kept) && !x->flag(VarFlags::_execution_failed)
             && x->mem_ptr && x->allocator && x->allocator->is_cuda()
             && x->placement == placement && x->device_id == dev_id && x->is_contiguous()) {
+        auto overlaps_x = [&](Var* other) -> bool {
+            if (!other || !other->mem_ptr) return false;
+            if (other == x || x->shares_allocation_with(other)) return true;
+            if (other->allocator == x->allocator && other->allocation == x->allocation) return true;
+            uintptr_t x_lo = reinterpret_cast<uintptr_t>(x->mem_ptr);
+            uintptr_t x_hi = x_lo + static_cast<uintptr_t>(x->size);
+            uintptr_t o_lo = reinterpret_cast<uintptr_t>(other->mem_ptr);
+            uintptr_t o_hi = o_lo + static_cast<uintptr_t>(other->size);
+            return x_lo < o_hi && o_lo < x_hi;
+        };
+        if (overlaps_x(val) || overlaps_x(scale) || overlaps_x(idx_r)) Py_RETURN_NONE;
         x_pending_zero = false;
     } else if (!x->is_finished()) {
         float cval = 1.0f;
@@ -2286,6 +2303,10 @@ PyObject* cuda_eager_index_add_inplace(PyObject* x_obj, int dim, PyObject* idx_o
     {
         TryExecutorEntryScope entry;
         if (!entry.owns) Py_RETURN_NONE;
+        if (!x_pending_zero) {
+            vector<Var*> targets{x};
+            if (!saved_storage_readers(targets).empty()) Py_RETURN_NONE;
+        }
         backend_compute_stream_acquire();
         StepTraceDirectOpScope trace("cuda_fast_index_add", dev_id, x->size);
         float* dst_ptr = nullptr;
@@ -2543,12 +2564,9 @@ PyObject* cuda_eager_scatter_inplace(PyObject* x_obj, int dim, PyObject* idx_obj
             || x->flag(VarFlags::_kept) || x->flag(VarFlags::_execution_failed)
             || !x->_outputs.empty())
         Py_RETURN_NONE;
-    if (!runtime_flag_no_grad()
-            && (xh->get_requires_grad() || (!x->is_stop_grad() && !x->flag(VarFlags::_requires_grad_disabled))))
+    if (!runtime_flag_no_grad() && xh->get_requires_grad())
         Py_RETURN_NONE;
-    static PyObject* data_owner_key = PyUnicode_InternFromString("_torch_data_owner");
-    PyObject** xd = _PyObject_GetDictPtr(x_obj);
-    if (xd && *xd && PyDict_GetItem(*xd, data_owner_key)) Py_RETURN_NONE;
+    if (has_blocking_torch_wrapper_state(x_obj)) Py_RETURN_NONE;
 
     const NanoString dt = x->dtype();
     if (dt != src->dtype()) Py_RETURN_NONE;
@@ -2641,12 +2659,19 @@ PyObject* cuda_eager_scatter_inplace(PyObject* x_obj, int dim, PyObject* idx_obj
 
 PyObject* cuda_eager_clone(PyObject* x_obj, PyObject* result_type) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (amp_reg || keep_graph || save_mem || profiler_enable || step_trace_active()
+    if (amp_reg || keep_graph || save_mem || profiler_enable
             || graph_capture_active() || state_capture_active()
             || async_exec_inflight.load(std::memory_order_acquire) != 0
             || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
             || !PyType_Check(result_type))
         Py_RETURN_NONE;
+    PyObject** dict_ptr = _PyObject_GetDictPtr(x_obj);
+    if (dict_ptr && *dict_ptr) {
+        Py_ssize_t sz = PyDict_GET_SIZE(*dict_ptr);
+        static PyObject* k_ext_mutable = PyUnicode_InternFromString("_jittor_torch_ext_mutable");
+        if (sz > 1 || (sz == 1 && PyDict_GetItem(*dict_ptr, k_ext_mutable) == nullptr))
+            Py_RETURN_NONE;
+    }
     Var* xv = nullptr;
     int dev_id = -1;
     if (!can_eager_cuda_var(x_obj, xv, dev_id, true) || dev_id < 0 || dev_id >= 64)
@@ -2664,6 +2689,7 @@ PyObject* cuda_eager_clone(PyObject* x_obj, PyObject* result_type) {
         FastEagerCudaScope scope(dev_id, true);
         out = alloc_cuda_var(xv->shape, xv->dtype(), dev_id, xv->shape.size() == 0);
         if (xv->size > 0) {
+            StepTraceDirectOpScope trace("cuda_eager_clone", dev_id, xv->size);
             backend_copy_async(out->mem_ptr, dev, xv->mem_ptr, dev, xv->size,
                                backend_stream(dev, BackendStreamKind::Compute));
         }

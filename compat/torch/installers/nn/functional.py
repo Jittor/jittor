@@ -838,20 +838,27 @@ def _cross_entropy(input, target, weight=None, size_average=None,
                 "ignore_index is not supported for floating-point targets")
         Cc = int(input.shape[1]) if input.ndim >= 2 else int(input.shape[-1])
         cdim = 1 if input.ndim >= 2 else -1
-        logp = nn.log_softmax(input, dim=cdim)
-        tgt = target
+        in_dt = _jittor_dtype_name(input.dtype)
+        upcast = in_dt in ("float16", "bfloat16")
+        x_soft = input.float32() if upcast else input
+        logp = nn.log_softmax(x_soft, dim=cdim)
+        tgt = target.float32() if upcast else target
         if label_smoothing:
             tgt = (1.0 - label_smoothing) * tgt + label_smoothing / Cc
         if weight is not None:
             wsh = [1] * input.ndim; wsh[cdim] = Cc
-            wloss = -(tgt * logp * weight.reshape(wsh)).sum(dim=cdim)
+            w_cast = (weight.float32() if upcast else weight).reshape(wsh)
+            prod = jt.ternary(w_cast != 0, tgt * logp * w_cast, jt.zeros_like(logp))
+            wloss = -prod.sum(dim=cdim)
         else:
             wloss = -(tgt * logp).sum(dim=cdim)
         if reduction == "sum":
-            return wloss.sum()
-        if reduction == "none":
-            return wloss
-        return wloss.mean()        # torch divides the soft-target loss by N
+            res = wloss.sum()
+        elif reduction == "none":
+            res = wloss
+        else:
+            res = wloss.mean()        # torch divides the soft-target loss by N
+        return res.cast(in_dt) if upcast else res
     C = int(input.shape[1]) if input.ndim >= 2 else int(input.shape[-1])
     if not label_smoothing:
         ii = -100 if ignore_index is None else ignore_index
@@ -884,32 +891,48 @@ def _cross_entropy(input, target, weight=None, size_average=None,
     else:
         x = input
     t = target.reshape((-1,))
-    logp = nn.log_softmax(x, dim=-1)
+    in_dt = _jittor_dtype_name(input.dtype)
+    upcast = in_dt in ("float16", "bfloat16")
+    x_comp = x.float32() if upcast else x
     ig = None if ignore_index is None else ignore_index
-    t_safe = t if ig is None else jt.ternary(t == ig, jt.zeros_like(t), t)
+    keep_mask = (t != ig) if ig is not None else None
+    if keep_mask is not None:
+        # Zero ignored rows before log_softmax so -inf logits on ignored
+        # padding rows cannot poison forward or backward with NaN.
+        x_comp = jt.ternary(
+            keep_mask.reshape((-1, 1)).broadcast_var(x_comp),
+            x_comp,
+            jt.zeros_like(x_comp),
+        )
+    logp = nn.log_softmax(x_comp, dim=-1)
+    t_safe = t if ig is None else jt.ternary(keep_mask, t, jt.zeros_like(t))
     nll = -logp.gather(1, t_safe.reshape((-1, 1))).reshape((-1,))
     if weight is not None:
-        wt = weight[t_safe]
-        nll = nll * wt
-        smooth = -(logp * weight.reshape((1, -1))).sum(dim=-1)
+        w_comp = weight.float32() if upcast else weight
+        wt = w_comp[t_safe]
+        nll = jt.ternary(wt != 0, nll * wt, jt.zeros_like(nll))
+        w_row = w_comp.reshape((1, -1))
+        smooth = -jt.ternary(w_row != 0, logp * w_row, jt.zeros_like(logp)).sum(dim=-1)
     else:
         wt = None
         smooth = -logp.sum(dim=-1)
     loss = (1.0 - label_smoothing) * nll + (label_smoothing / C) * smooth
-    if ig is not None:
-        keep_mask = (t != ig)
-        keep = keep_mask.float32()
+    if keep_mask is not None:
+        keep = keep_mask.cast(loss.dtype)
         loss = jt.ternary(keep_mask, loss, jt.zeros_like(loss))
         norm = (wt * keep).sum() if wt is not None else keep.sum()
     else:
-        norm = wt.sum() if wt is not None else jt.array(float(t.shape[0]))
+        norm = wt.sum() if wt is not None else jt.array(float(t.shape[0]), dtype=loss.dtype)
     if reduction == "sum":
-        return loss.sum()
-    if reduction == "none":
+        res = loss.sum()
+    elif reduction == "none":
         if input.ndim == 1:
-            return loss.reshape(())
-        return loss.reshape(target.shape) if input.ndim > 2 else loss
-    return loss.sum() / norm
+            res = loss.reshape(())
+        else:
+            res = loss.reshape(target.shape) if input.ndim > 2 else loss
+    else:
+        res = loss.sum() / norm
+    return res.cast(in_dt) if upcast else res
 
 
 def _pdist(input, p=2.0):
