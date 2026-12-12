@@ -10,6 +10,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from _helpers import capability as _test_capability
+
 
 class _InPlaceEvalModel(nn.Module):
     """Eval module with an in-place slice update that triggers GraphReplay's
@@ -905,6 +907,7 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
             self.assertGreater(runner.stats["graph"], 0, runner.refused or runner.graph_refused)
 
     def test_wave28_fusable_gather_and_softmax_scale(self):
+        _test_capability.require_accelerator("cuda")
         rng = np.random.RandomState(20261130)
         # 1. Fused pending scalar multiply / divide in strided softmax (no_grad)
         with jt.flag_scope(use_cuda=1, auto_graph_replay=0):

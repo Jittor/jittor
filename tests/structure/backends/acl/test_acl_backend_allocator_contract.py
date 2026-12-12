@@ -42,6 +42,7 @@ def test_p2p_refusal_is_device_local_and_only_retries_allocation_errors(tmp_path
 #include <cassert>
 #include <cstdint>
 #include <cstdlib>
+#include <cstdint>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -70,6 +71,18 @@ struct MemoryRecord { int device; BackendMemoryKind kind; };
 struct State { std::recursive_mutex mutex; std::map<void*, MemoryRecord> memory; };
 State& state() { static State s; return s; }
 std::atomic<int> ready_device_count{2};
+using string = std::string;
+using int64 = int64_t;
+constexpr int ACL_DDR_MEM = 0;
+struct DeviceOutOfMemoryError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+int aclrtGetMemInfo(int, size_t*, size_t*) {
+    throw std::logic_error("unexpected OOM diagnostic in P2P control");
+}
+string device_out_of_memory_message(int, int64, int64, int64, int64, const char*, const char*) {
+    throw std::logic_error("unexpected OOM formatter in P2P control");
+}
 struct Check { template<class T> Check& operator<<(T) { return *this; } };
 #define USER_CHECK(x) ((x) ? Check{} : throw std::runtime_error("invalid kind"))
 template<class F> void on_device(int, F f) { f(); }

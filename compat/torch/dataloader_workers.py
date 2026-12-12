@@ -196,13 +196,10 @@ class ProcessPrefetch:
         return True
 
     def _wait_workers_booted(self, deadline=None):
-        boot_deadline = deadline if deadline is not None else (time.monotonic() + 60.0)
         while self._booted_workers < len(self.actors):
-            remaining = min(0.25, boot_deadline - time.monotonic())
+            remaining = 0.25 if deadline is None else min(0.25, deadline - time.monotonic())
             if remaining <= 0:
-                if deadline is not None:
-                    raise RuntimeError('DataLoader timed out after %s seconds' % self.timeout)
-                raise RuntimeError('DataLoader timed out waiting for worker processes to start')
+                raise RuntimeError('DataLoader timed out after %s seconds' % self.timeout)
             try:
                 frame = self.results.get(timeout=remaining)
             except queue.Empty:

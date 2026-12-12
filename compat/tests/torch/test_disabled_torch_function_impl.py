@@ -112,3 +112,56 @@ def test_cat_dispatches_only_while_dispatch_is_on():
     assert torch.cat([_Hooked()]) == "hooked"
     with pytest.raises((TypeError, AttributeError)):
         torch._C._disabled_torch_function_impl(torch.cat, (), ([_Hooked()],))
+
+
+def test_parameter_publishes_native_disabled_torch_function_contract():
+    assert torch.nn.Parameter.__torch_function__ is torch._C._disabled_torch_function_impl
+
+    class InheritedParameter(torch.nn.Parameter):
+        pass
+
+    parameter = InheritedParameter(torch.ones((2, 2)), requires_grad=False)
+    assert InheritedParameter.__torch_function__ is torch._C._disabled_torch_function_impl
+    assert parameter.__torch_function__ is torch._C._disabled_torch_function_impl
+    assert not _overrides().has_torch_function((parameter,))
+
+
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_parameter_subclass_can_delegate_linear_to_super(with_bias):
+    class ForwardingParameter(torch.nn.Parameter):
+        calls = []
+
+        @classmethod
+        def __torch_function__(cls, func, types, args=(), kwargs=None):
+            cls.calls.append(func)
+            if kwargs is None:
+                kwargs = {}
+            return super().__torch_function__(func, types, args, kwargs)
+
+    x = torch.ones((1, 2))
+    weight = ForwardingParameter(torch.ones((2, 2)), requires_grad=False)
+    bias = ForwardingParameter(torch.ones(2), requires_grad=False) if with_bias else None
+    assert super(ForwardingParameter, ForwardingParameter).__torch_function__ is torch._C._disabled_torch_function_impl
+    assert super(ForwardingParameter, weight).__torch_function__ is torch._C._disabled_torch_function_impl
+    output = torch.nn.functional.linear(x, weight, bias)
+    assert type(output) is torch.Tensor
+    assert tuple(output.shape) == (1, 2)
+    assert output.tolist() == [[3.0, 3.0] if with_bias else [2.0, 2.0]]
+    assert ForwardingParameter.calls == [torch.nn.functional.linear]
+
+
+def test_parameter_super_delegation_restores_dispatch_after_exception():
+    class ForwardingParameter(torch.nn.Parameter):
+        @classmethod
+        def __torch_function__(cls, func, types, args=(), kwargs=None):
+            if kwargs is None:
+                kwargs = {}
+            return super().__torch_function__(func, types, args, kwargs)
+
+    def fail():
+        assert not _overrides().has_torch_function((_Hooked(),))
+        raise ValueError("parameter-super-sentinel")
+
+    with pytest.raises(ValueError, match="parameter-super-sentinel"):
+        ForwardingParameter.__torch_function__(fail, (ForwardingParameter,))
+    assert _overrides().has_torch_function((_Hooked(),))

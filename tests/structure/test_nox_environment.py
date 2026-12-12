@@ -363,3 +363,11 @@ def test_verl_gate_cuda_cannot_silently_select_cpu(monkeypatch, tmp_path):
     assert kw["env"]["cache_name"] == "nox_ecosystem_verl_cuda"
     oracle_call = next(args for args, _kw in session.calls if args[0] == str(oracle))
     assert "assert torch.cuda.is_available()" in oracle_call[-1]
+
+
+def test_static_gate_paths_refer_to_existing_files(monkeypatch, tmp_path):
+    module = _load_noxfile(monkeypatch, tmp_path)
+    root = module["REPO_ROOT"]
+    for selector in ("RATCHET_FILES", "FORMAT_FILES"):
+        missing = [path for path in module[selector] if not (root / path).is_file()]
+        assert missing == [], (selector, missing)

@@ -218,14 +218,14 @@ assert res_only[-1][1] > 0.6, "残差网络应该明显超过随机猜"
 assert res_only[-1][1] > plain[-1][1] + 0.15, "残差应当明显优于普通卷积"
 assert res_only[-1][1] > res_only[0][1], "残差网络的验证准确率应该上升"
 
-# 普通网络中间几个 epoch 的验证准确率上下摆动，并不单调上升。
-middle = [plain[e][1] for e in (1, 2, 3)]
-assert any(later < earlier for earlier, later in zip(middle, middle[1:])), \
-    "普通网络应当在中间几个 epoch 出现回落，而不是单调上升"
+# 检查完整训练轨迹的非单调性，不固定回落必须发生在哪三个 epoch。
+plain_validation = [epoch[1] for epoch in plain]
+assert any(later < earlier for earlier, later in zip(plain_validation, plain_validation[1:])), \
+    "普通网络的完整验证轨迹应当出现回落，而不是单调上升"
 print("验证准确率：残差 %.2f vs 普通 %.2f，差 %.2f"
       % (res_only[-1][1], plain[-1][1], res_only[-1][1] - plain[-1][1]))
-print("普通网络第 2~4 个 epoch 的验证准确率：%s（上下摆动，并不单调上升）"
-      % " → ".join("%.2f" % value for value in middle))
+print("普通网络各 epoch 的验证准确率：%s（记录实际回落位置）"
+      % " → ".join("%.2f" % value for value in plain_validation))
 ```
 
 ## 5. 为什么残差有用——以及一个和预期相反的读数

@@ -219,6 +219,28 @@ class TestOperatorFailurePutsTheReasonFirst(unittest.TestCase):
         self.assertNotIn("<Grad>", text)
         self.assertIn("test_failed_backward_does_not_mark_later_forward_as_a_gradient", text)
 
+    def test_batched_slice_backward_restores_forward_trace(self):
+        for backward_trace in (0, 3):
+            with self.subTest(backward_trace=backward_trace):
+                with jt.flag_scope(use_cuda=0, trace_py_var=backward_trace,
+                                   batch_slice_grads=4):
+                    values = np.arange(1, 7, dtype="float32")
+                    parameter = jt.array(values)
+                    loss = sum(parameter[index] ** 2 for index in range(6))
+                    gradient = jt.grad(loss, parameter)
+                    np.testing.assert_allclose(gradient.numpy(), 2 * values)
+                with jt.flag_scope(use_cuda=0, trace_py_var=3):
+                    fresh = jt.code(
+                        (1,), "float32", [],
+                        cpu_src='throw std::runtime_error("forward after batched slices");')
+                    with self.assertRaises(RuntimeError) as caught:
+                        fresh.sync()
+                text = str(caught.exception)
+                self.assertIn("forward after batched slices", text)
+                self.assertNotIn("<Grad>", text)
+                self.assertIn(__file__ + ":", text)
+                self.assertIn("test_batched_slice_backward_restores_forward_trace", text)
+
     def test_no_log_line_prefix_at_all(self):
         """An exception carries no timestamp, thread id or level letter.
 
@@ -403,8 +425,27 @@ class TestShapeErrorsNameTheCallersApi(unittest.TestCase):
 
     def test_pooling_rank(self):
         self._raises(lambda: jt.nn.MaxPool2d(2)(jt.ones((8,))), "max_pool2d", "[8]")
-        self._raises(lambda: jt.nn.MaxPool3d(2)(jt.ones((1, 4, 4, 4))), "max_pool3d")
+        self._raises(lambda: jt.nn.MaxPool3d(2)(jt.ones((4, 4, 4))), "max_pool3d")
         self._raises(lambda: jt.nn.MaxPool1d(2)(jt.ones((8,))), "pool1d", "[8]")
+        source = np.arange(64, dtype="float32").reshape(1, 4, 4, 4)
+        x = jt.array(source)
+        x.sync()
+        def input_metadata():
+            pointer = (x.device_raw_ptr if jt.introspection.policy.runtime.use_cuda
+                       else x.raw_ptr)
+            return tuple(x.shape), x.dtype, pointer, x.is_stop_grad()
+        before = input_metadata()
+        pool = jt.nn.MaxPool3d(2)
+        unbatched = pool(x)
+        batched = pool(x.unsqueeze(0)).squeeze(0)
+        self.assertEqual(tuple(unbatched.shape), (1, 2, 2, 2))
+        self.assertEqual(unbatched.dtype, x.dtype)
+        np.testing.assert_array_equal(unbatched.numpy(), batched.numpy())
+        np.testing.assert_array_equal(unbatched.numpy(),
+                                      [[[[21, 23], [29, 31]], [[53, 55], [61, 63]]]])
+        # Check storage before fetching an owning host copy for comparison.
+        self.assertEqual(input_metadata(), before)
+        np.testing.assert_array_equal(jt.fetch_sync([x])[0], source)
 
     def test_batch_norm_channels(self):
         self._raises(lambda: jt.nn.BatchNorm2d(3)(jt.ones((2, 4, 5, 5))),

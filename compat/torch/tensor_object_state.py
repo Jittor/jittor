@@ -73,7 +73,7 @@ def _state_property(legacy, field, default):
 # The native fresh-gradient writer accepts only these ordinary slot accessors.
 _grad_property = _state_property("_torch_grad", "grad", None)
 _GRAD_PUBLICATION_PROTOCOL = (
-    TensorObjectState, TensorObjectState.grad,
+    TensorObjectState, getattr(TensorObjectState, "grad"),
     _grad_property.fget.__code__,
     tuple(cell.cell_contents for cell in _grad_property.fget.__closure__),
     _grad_property.fset.__code__,

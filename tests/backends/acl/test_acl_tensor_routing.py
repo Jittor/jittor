@@ -60,10 +60,15 @@ def definitions(relative, names=None, **namespace):
                 if isinstance(node, ast.FunctionDef)} == names, (path, names)
     # Local imports must use the same injected host stand-ins as former globals.
     class InjectedImports(ast.NodeTransformer):
+        def visit_ImportFrom(self, node):
+            node.names = [alias for alias in node.names
+                          if (alias.asname or alias.name) not in namespace]
+            return node if node.names else ast.copy_location(ast.Pass(), node)
+
         def visit_Import(self, node):
             node.names = [alias for alias in node.names
                           if (alias.asname or alias.name) not in namespace]
-            return node if node.names else None
+            return node if node.names else ast.copy_location(ast.Pass(), node)
     tree = InjectedImports().visit(tree)
     exec(compile(tree, str(path), "exec"), namespace)
     return SimpleNamespace(**namespace)
@@ -288,18 +293,35 @@ class DomainRouting(unittest.TestCase):
             shape = [2, 2]
             dtype = SimpleNamespace(is_float=lambda: False, is_complex=lambda: False)
 
-        jt = SimpleNamespace(Var=Var, misc=SimpleNamespace(_cumsum_dim=lambda dim, ndim: dim % ndim))
+            def numel(self):
+                return 4
+
+        jt = SimpleNamespace(Var=Var, core=SimpleNamespace(),
+                             misc=SimpleNamespace(_cumsum_dim=lambda dim, ndim: dim % ndim))
         owners = {
             "numerical": {"all", "any"},
             "shape_ops": {"flip", "split", "roll", "triu"},
-            "scan": {"cumsum", "cub_cumsum"},
+            "scan": {"cumsum", "cub_cumsum", "_cumsum_dim", "_ensure_scan_bindings"},
             "advanced_indexing": {"nonzero", "gather", "_scatter_into",
                                   "_indexing_dim", "_indexing_index"},
         }
         owner = SimpleNamespace()
+        ensure_cuda_indexing = mock.Mock()
+        backend_calls = []
+        def backend_op(slot):
+            def decline(*args):
+                backend_calls.append((slot, args))
+                return None
+            return decline
         for module, names in owners.items():
             domain = definitions("ops/" + module + ".py", names,
-                                 jt=jt, Var=Var, try_dispatch=dispatch)
+                                 jt=jt, Var=Var, try_dispatch=dispatch, backend_op=backend_op,
+                                 _ensure_cuda_indexing=ensure_cuda_indexing,
+                                 _repeat_interleave_dim0_cuda=mock.Mock(),
+                                 _stack_no_grad_cuda_fast=mock.Mock(),
+                                 _unbind_no_grad_cuda_fast=mock.Mock(),
+                                 _unique_code_cuda=mock.Mock(),
+                                 _scan_2d_cuda=mock.Mock())
             for name in names:
                 setattr(owner, name, getattr(domain, name))
         x = Var()
@@ -312,6 +334,11 @@ class DomainRouting(unittest.TestCase):
         for name, args, key in cases:
             self.assertIs(getattr(owner, name)(*args), result)
             self.assertEqual(calls[-1][0], "tensor." + key)
+        ensure_cuda_indexing.assert_called_once_with()
+        self.assertEqual([slot for slot, args in backend_calls], ["scan"])
+        for slot, args in backend_calls:
+            self.assertIs(args[0], x)
+            self.assertEqual(args[1:], (1, False))
 
     def test_builtin_adapters_keep_overloads_and_native_misses(self):
         calls, native = [], []
@@ -373,15 +400,19 @@ class DomainRouting(unittest.TestCase):
             native_calls.append((inputs, dim, dtype))
             return result
 
+        import jittor as native_jt
         jt = SimpleNamespace(flag_scope=lambda **kwargs: nullcontext(),
                              flags=SimpleNamespace(amp_reg=0),
                              amp_flags=SimpleNamespace(keep_reduce=4),
+                             core=SimpleNamespace(
+                                 _rotate_half_source=native_jt.core._rotate_half_source),
                              binary_dtype_infer=lambda *args: "float32")
         # Keep the real validation/selection/decline continuation. Only the
         # lazy runtime lookup, tracing state and native graph construction are
         # supplied by this host fixture.
         owner = definitions("ops/concatenation.py",
-                            {"concat", "_concat", "_merge_dtypes", "_concat_after_kernel"},
+                            {"concat", "_concat", "_merge_dtypes", "_concat_after_kernel",
+                             "_detect_rotate_half_source"},
                             jt=jt, _jt=lambda: jt, Sequence=(list, tuple),
                             select_kernel=select, _tracing=lambda: False,
                             _concat_bounded=native_concat, _jittor_dtype_name=str)

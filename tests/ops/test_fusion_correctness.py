@@ -80,6 +80,65 @@ class TestFusionCorrectness(JittorTestCase):
                 [a0, b0, c0], ref, atol=1e-4, rtol=1e-4, label=f"chain [{dev}]")
         self._devices(body)
 
+    def test_divide_finished_output_survives_denominator_backward(self):
+        # The denominator adjoint consumes the already evaluated quotient.
+        # Dropping its Python owner must not free backward's saved output.
+        import gc
+
+        a0 = np.array([1.25, -2.5, 3.75], dtype="float32")
+        b0 = np.array([0.5, 1.25, -2.0], dtype="float32")
+
+        def body(dev):
+            for no_fuse in (0, 1):
+                for frozen_numerator in (False, True):
+                    with self.subTest(device=dev, no_fuse=no_fuse,
+                                      frozen_numerator=frozen_numerator):
+                        with jt.flag_scope(no_fuse=no_fuse):
+                            a, b = jt.array(a0), jt.array(b0)
+                            if frozen_numerator:
+                                a.stop_grad()
+                            quotient = a / b
+                            np.testing.assert_allclose(quotient.numpy(), a0 / b0,
+                                                       rtol=1e-6, atol=1e-6)
+                            loss = quotient.sum()
+                            del quotient
+                            gc.collect()
+                            db = jt.grad(loss, b)
+                            np.testing.assert_allclose(db.numpy(), -a0 / b0**2,
+                                                       rtol=1e-6, atol=1e-6)
+                            ddb = jt.grad(db.sum(), b)
+                            np.testing.assert_allclose(ddb.numpy(), 2 * a0 / b0**3,
+                                                       rtol=1e-6, atol=1e-6)
+                            np.testing.assert_array_equal(a.numpy(), a0)
+                            np.testing.assert_array_equal(b.numpy(), b0)
+        self._devices(body)
+
+    def test_complex_divide_finished_output_survives_backward(self):
+        import gc
+
+        a0 = np.array([1 + 2j, -3 + 0.5j], dtype="complex64")
+        b0 = np.array([2 - 0.5j, 1 + 1.5j], dtype="complex64")
+
+        def body(dev):
+            for no_fuse in (0, 1):
+                with self.subTest(device=dev, no_fuse=no_fuse):
+                    with jt.flag_scope(no_fuse=no_fuse):
+                        a, b = jt.array(a0), jt.array(b0)
+                        quotient = a / b
+                        np.testing.assert_allclose(quotient.numpy(), a0 / b0,
+                                                   rtol=1e-6, atol=1e-6)
+                        loss = quotient.real.sum()
+                        del quotient
+                        gc.collect()
+                        da, db = jt.grad(loss, [a, b])
+                        np.testing.assert_allclose(da.numpy(), np.conj(1 / b0),
+                                                   rtol=1e-6, atol=1e-6)
+                        np.testing.assert_allclose(db.numpy(), np.conj(-a0 / b0**2),
+                                                   rtol=1e-6, atol=1e-6)
+                        np.testing.assert_array_equal(a.numpy(), a0)
+                        np.testing.assert_array_equal(b.numpy(), b0)
+        self._devices(body)
+
     # -- reduce + broadcast + binary fused (normalization pattern) ----------------
     def test_reduce_broadcast_fused(self):
         rng = np.random.RandomState(1)

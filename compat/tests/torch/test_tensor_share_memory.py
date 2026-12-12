@@ -12,6 +12,24 @@ def _increment_shared_tensor(tensor):
 
 
 class TensorShareMemoryTest(unittest.TestCase):
+    def test_python37_rejects_unavailable_shared_memory_before_mutation(self):
+        import torch
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from jittor.compat.torch import frontend
+
+        value = torch.tensor([1., 2., 3.], device="cpu")
+        before = value.numpy().copy()
+        pointer = value.data_ptr()
+        with patch.object(frontend, "sys", SimpleNamespace(version_info=(3, 7))):
+            with self.assertRaisesRegex(NotImplementedError, "Python 3.8"):
+                value.share_memory_()
+            with self.assertRaisesRegex(NotImplementedError, "Python 3.8"):
+                frontend._tensor_from_shared_memory(type(value), "unused", (3,), "float32")
+        np.testing.assert_array_equal(value.numpy(), before)
+        self.assertEqual(value.data_ptr(), pointer)
+        self.assertFalse(value.is_shared())
+
     def test_share_memory_returns_the_same_tensor(self):
         import torch
         tensor = torch.tensor([1, 2, 3])

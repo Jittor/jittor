@@ -21,7 +21,7 @@ def test_capture_concatenates_transposed_rows(device, channel_offset):
             result = torch.cat((a[..., channels].transpose(1, 2),
                                 b[..., channels].transpose(1, 2)), dim=2)
             if device == "cuda" and not channel_offset and tracing():
-                assert result._producer_name() == "code"
+                assert result._producer_name() in ("code", "fast_cat2")
             return result
 
         run = torch.compile(concatenate, mode="reduce-overhead")

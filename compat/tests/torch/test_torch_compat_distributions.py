@@ -504,5 +504,26 @@ def test_affine_transform_student_t_negative_binomial_and_torch_config():
             assert np.isfinite(nb_lp).all()
 
 
+@pytest.mark.parametrize("dtype_name", ["float32", "float64", "int32", "int64"])
+def test_affine_transform_tensor_sign_uses_torch_owner(dtype_name):
+    from torch.distributions.transforms import AffineTransform
+
+    for dev, _ in _DEVICES:
+        values = [-3, 0, 5]
+        if dtype_name.startswith("float"):
+            values += [float("nan"), -0.0]
+        scale = torch.tensor(values, dtype=getattr(torch, dtype_name), device=dev)
+        before = scale.detach().cpu().numpy().copy()
+        before_ptr = scale.data_ptr()
+        result = AffineTransform(0, scale).sign
+        expected = np.array([-1, 0, 1] + ([0, 0] if len(values) == 5 else []),
+                            dtype=before.dtype)
+        np.testing.assert_array_equal(result.detach().cpu().numpy(), expected)
+        np.testing.assert_array_equal(scale.detach().cpu().numpy(), before)
+        assert result.dtype == scale.dtype
+        assert result.device == scale.device
+        assert scale.data_ptr() == before_ptr
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

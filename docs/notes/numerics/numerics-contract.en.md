@@ -17,7 +17,7 @@ Indexed by symptom:
 
 | What you see | Which entry |
 | --- | --- |
-| BF16 RMSNorm differs in the last bits when rounding moves across the weight multiply | [RMSNorm rounding order](#rmsnorm-rounding-order) |
+| BF16 RMSNorm differs in the last bits when rounding moves across the weight multiply | [RMSNorm rounding order](#rmsnorm-rounding-order-en) |
 | `1/0` gives `nan`, and a fully masked attention row does not become `nan` | {ref}`IEEE special-value arithmetic <numerics-ieee-en>` |
 | Under `fast`, a tiny positive number becomes 0, `log` gives `-inf`, `sin`/`exp` are only about 1e-7 accurate | {ref}`CUDA kernel math tiers <numerics-subnormal-en>` |
 | `x.max()` cannot see a NaN in the tensor; the sign of `maximum(-0.0, 0.0)` | {ref}`maximum/minimum vs max/min <numerics-minmax-en>` |
@@ -443,7 +443,11 @@ repository's
 - Baseline: `2d716db31`
 - Review trigger: when the test file behind any entry on this page goes red, or its
   assertion is loosened
-<a id="rmsnorm-rounding-order"></a>
+<!-- github-only -->
+<a id="rmsnorm-rounding-order-en"></a>
+<!-- /github-only -->
+
+(rmsnorm-rounding-order-en)=
 
 ## RMSNorm rounding order
 

@@ -37,14 +37,21 @@ def _unpacked_linear(x, weight, bias):
         fast = _lt_linear_cuda(x, weight, bias)
         if fast is not None:
             return fast
-        if (jt.flags.no_grad and not jt.flags.amp_reg
-                and isinstance(x, jt.Var) and isinstance(weight, jt.Var)
-                and isinstance(bias, jt.Var)
-                and x.ndim >= 3 and not x._storage_is_contiguous()
-                and weight._storage_is_contiguous() and bias._storage_is_contiguous()
-                and len(weight.shape) == 2 and int(x.shape[-1]) == int(weight.shape[1])
-                and dtype_name(x.dtype) in ("float16", "bfloat16", "float32")
-                and dispatch_context(x, weight).backend == "cuda"):
+        if (
+            jt.flags.no_grad
+            and not jt.flags.amp_reg
+            and isinstance(x, jt.Var)
+            and isinstance(weight, jt.Var)
+            and isinstance(bias, jt.Var)
+            and x.ndim >= 3
+            and not x._storage_is_contiguous()
+            and weight._storage_is_contiguous()
+            and bias._storage_is_contiguous()
+            and len(weight.shape) == 2
+            and int(x.shape[-1]) == int(weight.shape[1])
+            and dtype_name(x.dtype) in ("float16", "bfloat16", "float32")
+            and dispatch_context(x, weight).backend == "cuda"
+        ):
             # A rank>=3 non-contiguous activation (e.g. permute().reshape())
             # has to be materialized dense before cuBLAS anyway; doing so here
             # lets cuBLASLt fold the bias and FP32 accumulator into one kernel
@@ -133,26 +140,61 @@ _NATIVE_LINEAR_MATMUL_TRANSPOSE = _check_matmul_shapes.__globals__["matmul_trans
 _NATIVE_LINEAR_BINDINGS = tuple(
     (scope, key, scope[key])
     for scope, names in (
-        (globals(), ("_lt_linear_cuda", "_lt_linear_train_cuda", "select_kernel",
-                     "bias_for_compute_dtype", "_check_matmul_shapes")),
-        (_check_matmul_shapes.__globals__,
-         ("matmul_transpose", "_matmul_2d_cublas", "_matmul_kernel_dispatch",
-          "select_kernel", "get_library_ops", "_cublas_matmul",
-          "_check_matmul_shapes", "_supports_cublas_complex")),
-        (_lt_linear_cuda.__globals__,
-         ("_supports", "_supports_training", "_output_requires_grad",
-          "_on_the_device", "compute_dtype_name", "_jittor_dtype_name",
-          "_MIN_ROWS", "_MIN_PRODUCT", "_CUDA_BUILD")),
-        (select_kernel.__globals__, ("select_kernel", "dispatch_context",
-                                    "_NATIVE_DISPATCH_CONTEXT")),
+        (
+            globals(),
+            (
+                "_lt_linear_cuda",
+                "_lt_linear_train_cuda",
+                "select_kernel",
+                "bias_for_compute_dtype",
+                "_check_matmul_shapes",
+            ),
+        ),
+        (
+            _check_matmul_shapes.__globals__,
+            (
+                "matmul_transpose",
+                "_matmul_2d_cublas",
+                "_matmul_kernel_dispatch",
+                "select_kernel",
+                "get_library_ops",
+                "_cublas_matmul",
+                "_check_matmul_shapes",
+                "_supports_cublas_complex",
+            ),
+        ),
+        (
+            _lt_linear_cuda.__globals__,
+            (
+                "_supports",
+                "_supports_training",
+                "_output_requires_grad",
+                "_on_the_device",
+                "compute_dtype_name",
+                "_jittor_dtype_name",
+                "_MIN_ROWS",
+                "_MIN_PRODUCT",
+                "_CUDA_BUILD",
+            ),
+        ),
+        (
+            select_kernel.__globals__,
+            ("select_kernel", "dispatch_context", "_NATIVE_DISPATCH_CONTEXT"),
+        ),
     )
     for key in names
 )
 _NATIVE_LINEAR_KERNELS = (
-    ("matmul", _check_matmul_shapes.__globals__["_cublas_matmul"],
-     _check_matmul_shapes.__globals__["_supports_cublas_complex"]),
-    ("linear_bias_accumulator", _lt_linear_cuda.__globals__["_linear_bias_accumulator"],
-     _lt_linear_cuda.__globals__["_supports_bias_accumulator"]),
+    (
+        "matmul",
+        _check_matmul_shapes.__globals__["_cublas_matmul"],
+        _check_matmul_shapes.__globals__["_supports_cublas_complex"],
+    ),
+    (
+        "linear_bias_accumulator",
+        _lt_linear_cuda.__globals__["_linear_bias_accumulator"],
+        _lt_linear_cuda.__globals__["_supports_bias_accumulator"],
+    ),
 )
 
 

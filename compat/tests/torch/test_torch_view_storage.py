@@ -19,6 +19,9 @@ import contextlib
 import jittor as jt
 import numpy as np
 import torch
+import pytest
+
+from _helpers.device_types import instantiate_device_type_tests
 
 
 @contextlib.contextmanager
@@ -111,3 +114,64 @@ def test_the_flag_is_put_back():
     with storage_view_transpose():
         pass
     assert jt.flags.transpose_storage_view == before
+
+
+# Scalar views must keep the same storage and autograd connection as the base.
+class TestScalarAsStridedStorage:
+    def test_layout_inplace_alias_and_old_reader(self, device):
+        for offset in (0, 4, 5):
+            base = torch.arange(6, dtype=torch.float32, device=device)
+            view = base.as_strided((), (), offset)
+            other = view.detach()
+            old_reader = view * 2
+            origin = base.untyped_storage().data_ptr()
+            pointer = view.data_ptr()
+            assert tuple(view.shape) == tuple(view.stride()) == ()
+            assert view.storage_offset() == offset
+            assert view.untyped_storage().data_ptr() == origin
+            assert pointer == base.data_ptr() + offset * base.element_size()
+            with torch.no_grad():
+                assert view.add_(10) is view
+                assert base.add_(3) is base
+            assert view.data_ptr() == other.data_ptr() == pointer
+            assert view.untyped_storage().data_ptr() == origin
+            assert float(view.item()) == float(other.item()) == offset + 13.0
+            expected = np.arange(6, dtype=np.float32) + 3
+            expected[offset] += 10
+            np.testing.assert_array_equal(base.cpu().numpy(), expected)
+            assert float(old_reader.item()) == 2.0 * offset
+
+    def test_first_and_second_derivatives(self, device):
+        for offset in (0, 4, 5):
+            base = torch.arange(6, dtype=torch.float32, device=device, requires_grad=True)
+            view = base.as_strided((), (), offset)
+            first = torch.autograd.grad(view * view, base, create_graph=True)[0]
+            expected = np.zeros(6, dtype=np.float32)
+            expected[offset] = 2.0 * offset
+            np.testing.assert_array_equal(first.detach().cpu().numpy(), expected)
+            second = torch.autograd.grad(first.sum(), base)[0]
+            expected[offset] = 2.0
+            np.testing.assert_array_equal(second.cpu().numpy(), expected)
+
+    def test_invalid_offsets_reject_before_writing(self, device):
+        for offset in (-1, 6, 2 ** 63 - 1):
+            base = torch.arange(6, dtype=torch.float32, device=device)
+            before = base.cpu().numpy().copy()
+            pointer = base.data_ptr()
+            origin = base.untyped_storage().data_ptr()
+            with pytest.raises((ValueError, RuntimeError)):
+                base.as_strided((), (), offset)
+            assert base.data_ptr() == pointer
+            assert base.untyped_storage().data_ptr() == origin
+            np.testing.assert_array_equal(base.cpu().numpy(), before)
+
+    def test_empty_storage_rejects_scalar(self, device):
+        base = torch.empty(0, dtype=torch.float32, device=device)
+        pointer = base.data_ptr()
+        with pytest.raises((ValueError, RuntimeError)):
+            base.as_strided((), (), 0)
+        assert tuple(base.shape) == (0,) and base.numel() == 0
+        assert base.data_ptr() == pointer
+
+
+instantiate_device_type_tests(TestScalarAsStridedStorage, globals(), only_for=("cpu", "cuda"))

@@ -11,6 +11,8 @@ import types
 import unittest
 from unittest import mock
 
+import pytest
+
 from _helpers.child_process import run_python_child
 
 
@@ -554,6 +556,7 @@ class TestCustomOpBuildStamp(unittest.TestCase):
                 "this CUDA configuration carries no custom op stamp, so "
                 "nothing above proves the fast path was taken")
 
+    @pytest.mark.xdist_group("custom_op_stamp_probe")
     def test_editing_an_unnamed_header_changes_the_answer(self):
         """The silent-wrong-answer case, asserted on the numbers themselves.
 
@@ -583,6 +586,7 @@ class TestCustomOpBuildStamp(unittest.TestCase):
             self.assertEqual(observed["values"], [0.0, 3.0, 6.0, 9.0],
                              observed)
 
+    @pytest.mark.xdist_group("custom_op_stamp_probe")
     def test_an_unchanged_op_is_not_rebuilt(self):
         """The other half: two builds of the same inputs, one compile."""
         with tempfile.TemporaryDirectory() as directory:
@@ -621,12 +625,14 @@ class TestCustomOpBuildStamp(unittest.TestCase):
             self.skipTest("this configuration builds no custom op library")
         return str(stamps[0])[:-len(".build_stamp.json")]
 
+    @pytest.mark.xdist_group("custom_op_stamp_probe")
     def test_a_current_library_is_recognised(self):
         library = self._any_library()
         sources, ingredients = self._stamp_inputs(library)
         self.assertTrue(self.compiler.product_build_is_current(
             str(library), sources, ingredients))
 
+    @pytest.mark.xdist_group("custom_op_stamp_probe")
     def test_every_recorded_input_can_make_the_stamp_stale(self):
         """One subtest per field, so a field that stops mattering is visible.
 

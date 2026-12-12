@@ -401,7 +401,7 @@ __global__ void kernel(in0_type* x, in1_type* y, out0_type* z, int len) {{
         #pragma unroll
         for (int j=0; j<{ILP}; j++)
             vx[i][j] = {
-                "in0_type(float(vy[i][j]) - expf(float(vx[i][j])) * reduce_var);" if log 
+                "in0_type(float(vy[i][j]) - expf(float(vx[i][j])) * reduce_var);" if log
                 else "in0_type(float(vx[i][j]) * (float(vy[i][j]) - reduce_var));"
             }
 

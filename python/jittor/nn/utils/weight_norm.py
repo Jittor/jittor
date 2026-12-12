@@ -119,7 +119,9 @@ class WeightNorm:
         direction = weight.clone().detach().start_grad()
         _set_parameter(module, name + "_g", gain)
         _set_parameter(module, name + "_v", direction)
-        function.load_hook = module.register_load_state_dict_pre_hook(function.load_parametrized_checkpoint)
+        function.load_hook = module.register_load_state_dict_pre_hook(
+            function.load_parametrized_checkpoint
+        )
         functions.append(function)
         function(module)
         return function
