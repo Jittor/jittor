@@ -2,6 +2,7 @@
 import numpy as np
 import jittor as jt
 from jittor._core.dtypes import dtype_name
+from jittor._core.var import device_scope_like
 from jittor._runtime.backend_libraries import get_library, get_library_ops
 
 
@@ -23,7 +24,10 @@ def _chunk(x, rhs):
     if query is None:
         return 0
     backend, device = jt.core.dispatch_context([x])
-    return query(device,m,n,rhs,batch) if backend == 'rocm' else 0
+    if backend != 'rocm':
+        return 0
+    with device_scope_like(x, prefer_reference=True):
+        return query(device,m,n,rhs,batch)
 
 
 def supports_svd(x):
@@ -36,6 +40,12 @@ def supports_solve(a, b):
             and b.ndim == a.ndim and a.shape[:-1] == b.shape[:-1]
             and 0 < b.shape[-1] and a.shape[-1]*b.shape[-1] <= _INT_MAX
             and bool(_chunk(a, b.shape[-1])))
+
+
+def supports_inv(a):
+    return (isinstance(a, jt.Var) and a.ndim >= 2 and a.shape[-2] == a.shape[-1]
+            and 0 < a.shape[-1] and a.shape[-1]*a.shape[-1] <= _INT_MAX
+            and bool(_chunk(a, a.shape[-1])))
 
 
 def svd(x):
@@ -65,3 +75,14 @@ def solve(a, b):
     if np.any(status > 0):
         raise np.linalg.LinAlgError('Singular matrix')
     return xt.transpose(-2, -1).contiguous()
+
+
+def inv(a):
+    if not jt.isfinite(a).all().item():
+        return None
+    n = int(a.shape[-1])
+    with device_scope_like(a, prefer_reference=True):
+        eye = jt.init.eye(n, dtype='float32')
+        if a.ndim > 2:
+            eye = eye.broadcast(tuple(a.shape))
+        return solve(a, eye)

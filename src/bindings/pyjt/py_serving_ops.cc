@@ -625,7 +625,7 @@ bool detach_and_bump_cuda_step_direct_outputs(
             Var* val = out_h ? out_h->var : nullptr;
             if (!val || !val->mem_ptr || !val->allocator) continue;
             Device dev = allocation_device(val->allocator);
-            if (dev.backend != BackendId::Cuda) continue;
+            if (dev.backend != BackendId::Cuda && dev.backend != BackendId::Rocm) continue;
             Allocator* old_alloc = val->allocator;
             size_t old_allocation = val->allocation;
             char* base_ptr = val->storage_span_bytes() == 0

@@ -177,9 +177,8 @@ class _Inv(Function):
             self.mx = eager
             return self.mx
         kernel = select_kernel("linalg_inv", xt)
-        if kernel is not None:
-            self.mx = kernel(xt)
-        else:
+        self.mx = kernel(xt) if kernel is not None else None
+        if self.mx is None:
             self.mx = jt.numpy_code([xt.shape], [xt.dtype], [xt], _inv_forward)[0]
         return self.mx
 

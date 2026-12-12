@@ -119,6 +119,7 @@ _KERNEL_SPECS = (
     ('rnn', _lazy('recurrent', 'inference', name='_rnn_inference'), ('recurrent', 'supported'), {'float32'}, 100),
     ('linalg.svd_reduced', ('linalg', 'svd'), ('linalg', 'supports_svd'), {'float32'}, 100),
     ('linalg_solve', ('linalg', 'solve'), ('linalg', 'supports_solve'), {'float32'}, 100),
+    ('linalg_inv', ('linalg', 'inv'), ('linalg', 'supports_inv'), {'float32'}, 100),
     ('nn.gated_delta.decode.inference', ('gated_delta', 'gated_delta_decode'), ('gated_delta', 'supported'), _FP16_BF16_FP32, 100),
     ('linalg.solve_triangular', ('triangular', 'solve_triangular'), ('triangular', 'supported'), {'float32'}, 100),
     ('nn.rms_norm.inference', _rms_norm, _supports_rms_norm, _FP16_BF16_FP32, 100),
