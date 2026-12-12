@@ -8,10 +8,30 @@ from typing import Any
 from .api_delegates import bind_delegates
 from .context import get_install_context
 from .frontend import tensor_frontend
+from . import frontend as _frontend
 from .fidelity import Fidelity, register_fidelity
 from .amp import _preserve_autocast_arithmetic, _cuda_autocast_fp32_input
 
 _JITTOR_MOD: Any = None
+_GATHER_FRONTEND = tensor_frontend
+_GATHER_PLACEMENT = _frontend._placement_request
+_GATHER_DEFAULT_DEVICE = _frontend.default_device
+_GATHER_DEVICE_CONTEXT = None
+
+
+def _ordinary_gather_context():
+    """The no-explicit-device context for a native, operand-placed gather."""
+    if (tensor_frontend is not _GATHER_FRONTEND
+            or _frontend._placement_request is not _GATHER_PLACEMENT
+            or _frontend.default_device is not _GATHER_DEFAULT_DEVICE
+            or _frontend._DEFAULT_DEVICE is not None):
+        return False
+    global _GATHER_DEVICE_CONTEXT
+    if _GATHER_DEVICE_CONTEXT is None:
+        from .types import active_device_context
+        _GATHER_DEVICE_CONTEXT = active_device_context
+    active = _frontend._active_device_context
+    return (active is None or active is _GATHER_DEVICE_CONTEXT) and _GATHER_DEVICE_CONTEXT() is None
 _CUDA_EAGER_UNARY: Any = None
 _CUDA_EAGER_BINARY: Any = None
 _BACKEND_UNARY_EXT_OP: Any = None
@@ -77,7 +97,7 @@ class NativeOperation:
     _SPECIAL_OPS = frozenset((
         "pow", "prod", "rsqrt", "sqrt", "mul", "multiply", "sub", "subtract",
         "bmm", "maximum", "minimum", "lgamma", "index_select",
-        "linalg.svd", "fft.fftfreq", "fft.rfftfreq", "unique", "unique_consecutive",
+        "linalg.svd", "fft.fftfreq", "fft.rfftfreq", "unique", "unique_consecutive", "histc",
     ))
 
     def __init__(self, name):
@@ -184,6 +204,12 @@ class NativeOperation:
                     return res
         implementation = context.state["native_torch_operations"][self._operation_key]
         if self._is_plain and not kwargs and out_target is None:
+            if self._operation_key == "gather" and len(args) == 3:
+                native = getattr(implementation, "_native_gather", None)
+                if native is not None and _ordinary_gather_context():
+                    result = native(*args, context.state["Var"])
+                    if result is not NotImplemented:
+                        return result
             if self._operation_key == "matmul" and len(args) == 2:
                 direct = getattr(implementation, "_frontend_batched_matmul", None)
                 if direct is not None:
@@ -295,7 +321,10 @@ class NativeOperation:
             kwargs = dict(kwargs)
             device = kwargs.pop("device", None)
         unique_operation = self._operation_key in ("unique", "unique_consecutive")
-        source = (args[0] if args else kwargs.get("input")) if unique_operation else None
+        histogram_operation = self._operation_key == "histc"
+        source = (args[0] if args else kwargs.get("input")) if (unique_operation or histogram_operation) else None
+        # Histc builds its count accumulator internally; it follows the input
+        # device rather than the ambient factory default (CPU in Torch mode).
         with tensor_frontend(context.state["Var"], device=device, like=source):
             if isinstance(implementation, type) and issubclass(implementation, context.native_backend.Function):
                 implementation = implementation()
@@ -336,6 +365,10 @@ class NativeOperation:
                     result = (result[0],) + tuple(value.int64() for value in result[1:])
                 return result
             result = implementation(*args, **kwargs)
+            if histogram_operation and isinstance(source, context.state["Var"]):
+                # Torch histc uses the input dtype, unlike native jt.histc's
+                # float count result. Preserve the old native contract.
+                result = result.cast(source.dtype)
             if (self._operation_key == "linalg.svd" and isinstance(result, tuple)
                     and len(result) == 3 and hasattr(result[1], "dtype")):
                 from jittor._core.dtypes import dtype_name as _dt_name

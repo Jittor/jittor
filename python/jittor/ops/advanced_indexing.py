@@ -5,6 +5,20 @@ import jittor_core as _core
 from jittor_core import Var
 from .._core.dtypes import dtype_name as _jittor_dtype_name
 from .._runtime.dispatch import backend_op, try_dispatch
+from .._runtime import dispatch as _dispatch
+from . import indexing as _indexing
+
+_try_dispatch = try_dispatch
+
+# Installed alongside the native gather bindings. Keep mutable Python owners
+# observable without importing modules or resolving bound methods per scatter.
+_rocm_scatter_bindings = tuple(
+    (vars(module), name, getattr(module, name))
+    for module, names in (
+        (_dispatch, ('try_dispatch', 'select_kernel', 'dispatch_context', '_candidates')),
+        (_indexing, ('var_setitem',)),
+    ) for name in names
+) + ((vars(_dispatch.dispatch_context), '_backend_of', _dispatch.dispatch_context._backend_of),)
 
 _BACKEND_NONZERO = backend_op("nonzero")
 _BACKEND_SCATTER = backend_op("scatter")
@@ -192,6 +206,13 @@ def _indexing_index(op, x, dim, index, bounded):
 
 def _scatter_into(x, dim, index, src, reduce='void'):
     '''The in-place core shared by ``scatter`` and ``scatter_``: writes into ``x``.'''
+    # A reducing native builder returns the same SetitemOp. Keep assignment
+    # with scatter_ so live alias/version and method ownership remain intact.
+    native = getattr(try_dispatch, "_native_scatter_add", None)
+    if native is not None and type(reduce) is str and reduce == 'add':
+        result = native(x, dim, index, src)
+        if result is not NotImplemented:
+            return result
     import jittor as jt
     dim = _indexing_dim("scatter", x, dim)
     _indexing_index("scatter", x, dim, index, bounded=False)
@@ -289,6 +310,12 @@ def scatter_(x, dim, index, src=None, reduce='void', *, value=None):
         raise TypeError("scatter_() received both 'src' and 'value'")
     if reduce is None:
         reduce = 'void'
+    if (type(dim) is int and -(1 << 63) <= dim < (1 << 63)
+            and type(reduce) is str and reduce in ('void', 'add')
+            and try_dispatch is _try_dispatch):
+        result = _core._rocm_eager_scatter_inplace(x, dim, index, src, reduce == 'add')
+        if result is not None:
+            return result
     if reduce in ("void", "add") and isinstance(x, Var) and isinstance(index, Var) and isinstance(src, Var):
         d = _indexing_dim("scatter", x, dim)
         _indexing_index("scatter", x, d, index, bounded=True)
@@ -439,7 +466,11 @@ def index_add(x, dim, index, source, alpha=1):
     src = source if alpha == 1 else source * alpha
     shp = [1] * source.ndim
     shp[d] = index.shape[0]
-    full_idx = index.int32().reshape(shp).broadcast(source.shape)
+    # Keep int64 offsets intact until bounds checking: an invalid offset
+    # could otherwise truncate to a valid row. Preserve the old conversion
+    # for the other index dtypes accepted by the composite path.
+    idx = index if _jittor_dtype_name(index.dtype) == 'int64' else index.int32()
+    full_idx = idx.reshape(shp).broadcast(source.shape)
     return x.scatter_add(d, full_idx, src)
 
 
@@ -466,6 +497,14 @@ Example::
     assert (data.data == [[ 1,  2], [ 3,  2]]).all()
 
     '''
+    # The native builder validates the ordinary integer-index contract and
+    # builds the same GetitemOp. Custom selectors, tensor methods, invalid
+    # arguments and all other index dtypes continue through this Python owner.
+    native = getattr(try_dispatch, "_native_gather", None)
+    if native is not None:
+        result = native(x, dim, index, None)
+        if result is not NotImplemented:
+            return result
     dim = _indexing_dim("gather", x, dim)
     if not isinstance(index, Var):
         raise TypeError("gather: index must be a jt.Var, got %s"

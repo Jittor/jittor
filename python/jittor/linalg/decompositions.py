@@ -163,6 +163,11 @@ class _SVD(Function):
         m, n = xt.shape[-2:]
         k = min(m, n)
         batch = list(xt.shape[:-2])
+        kernel = select_kernel('linalg.svd_reduced', xt)
+        result = kernel(xt) if kernel is not None else None
+        if result is not None:
+            self.u, self.s, self.v = result
+            return self.u, self.s, self.v
         on_cuda = _is_cuda_var(jt, xt)
         if on_cuda:
             ops = _cusolver_ops()

@@ -6,9 +6,6 @@
 #include "nccl_reduce_scatter_op.h"
 #include "utils/str_utils.h"
 
-#include <nccl.h>
-#include <cuda_runtime.h>
-#include "helper_cuda.h"
 #include "nccl_wrapper.h"
 #include "ops/op_register.h"
 namespace jittor {
@@ -54,7 +51,7 @@ void NcclReduceScatterOp::jit_run() {
     auto* __restrict__ xp = x->ptr<Tx>();
     auto* __restrict__ yp = y->ptr<Tx>();
     auto stream = nccl_stream_begin();
-    checkCudaErrors(ncclReduceScatter(
+    checkNcclErrors(ncclReduceScatter(
         xp, yp, y->num, nccl_dtype(x->dtype()), ncclSum,
         nccl_process_group_comm(group_id), stream));
     nccl_stream_end(x, y);

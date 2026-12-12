@@ -7,7 +7,7 @@ import jittor as jt
 import numpy as np
 
 from .interpolation import _interpolate
-from ..._runtime.dispatch import register_kernel, select_kernel
+from ..._runtime.dispatch import dispatch_context, register_kernel, select_kernel
 
 _CUDA_GRID_SAMPLE_LOADED = False
 _GS_MODE_MAP = {"bilinear": 0, "nearest": 1}
@@ -395,6 +395,18 @@ def grid_sample(
     kernel = select_kernel("nn.grid_sample", input, grid, mode, padding_mode, align_corners)
     if kernel is not None:
         return kernel(input, grid, mode, padding_mode, align_corners)
+    # ROCm 2-D bilinear interpolation uses FP32 opmath for low-precision
+    # operands. Rounding normalized coordinates and each interpolation weight
+    # separately to half/BF16 can move the sample by a fraction of a pixel,
+    # even with exact input values. Widen once, keep the differentiable FP32
+    # sampler (including its gradient accumulation), then cast the result once.
+    if (mode == "bilinear" and input.ndim == grid.ndim == 4
+            and input.dtype == grid.dtype
+            and _jittor_dtype_name(input.dtype) in ("float16", "bfloat16")
+            and dispatch_context(input, grid).backend == "rocm"):
+        with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+            return grid_sample(input.float32(), grid.float32(), mode,
+                               padding_mode, align_corners).cast(input.dtype)
     return jt.nn.grid_sampler(input, grid, mode, padding_mode, align_corners)
 
 

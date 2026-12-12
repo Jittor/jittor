@@ -180,19 +180,9 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
             "linalg.vector_norm cannot compute the %s norm on an empty tensor "
             "because the operation does not have an identity" % norm_type
         )
-    real_dtypes = set()
-    for g in grads:
-        name = _jittor_dtype_name(g.dtype)
-        real_dtypes.add("float64" if name == "complex128" else
-                        "float32" if name == "complex64" else name)
-    if "float64" in real_dtypes:
-        acc_dtype = out_dtype = "float64"
-    elif real_dtypes == {"float16"}:
-        acc_dtype, out_dtype = "float32", "float16"
-    elif real_dtypes == {"bfloat16"}:
-        acc_dtype, out_dtype = "float32", "bfloat16"
-    else:
-        acc_dtype = out_dtype = "float32"
+    names = {_jittor_dtype_name(g.dtype) for g in grads}
+    acc_dtype = "float64" if names & {"float64", "complex128"} else "float32"
+    out_dtype = next(iter(names)) if names in ({"float16"}, {"bfloat16"}) else acc_dtype
 
     by_device = {}
     for g in grads:
@@ -232,26 +222,47 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
                 )
         return total
 
-    if p == 2.0 and grads and all(
-            _jittor_dtype_name(g.dtype) in ("float32", "float16", "bfloat16", "float64")
-            for g in grads):
-        out_is_f64 = (acc_dtype == "float64")
-        take_sqrt = not shard_reduce
-        mt_val = _BACKEND_MT_L2_NORM(grads, out_is_f64, take_sqrt)
+    take_sqrt = not shard_reduce
+    mt_val = None
+    if (p == 2.0 and (shard_reduce or _use_clip_slot(0))
+            and all(_jittor_dtype_name(g.dtype) in ("float32", "float16", "bfloat16", "float64")
+                    for g in grads)):
+        mt_val = _BACKEND_MT_L2_NORM(grads, acc_dtype == "float64", take_sqrt)
+    provider_norm = None
+    if mt_val is None and p == 2.0 and not shard_reduce:
+        from jittor._runtime.dispatch import select_kernel
+        provider = select_kernel('nn.grad_norm.l2_squared', grads)
+        if provider is not None:
+            squared_norm = provider(grads)
+            if squared_norm is not None:
+                with _device_scope_like(grads[0]):
+                    provider_norm = jt.sqrt(squared_norm)
+        else:
+            provider = select_kernel('nn.grad_norm.narrow_l2', grads)
+            if provider is not None:
+                provider_norm = provider(grads)
+    if provider_norm is not None:
+        total = provider_norm
+    else:
         if mt_val is not None:
             total = mt_val if take_sqrt else jt.sqrt(_across(mt_val, "sum"))
-            if out_dtype != acc_dtype:
-                total = total.cast(out_dtype)
-            if error_if_nonfinite:
-                total_value = float(total.item())
-                if not _math.isfinite(total_value):
-                    raise RuntimeError(
-                        "The total norm of order %s for gradients is non-finite, so it "
-                        "cannot be clipped. To disable this error set "
-                        "error_if_nonfinite=False." % norm_type
-                    )
-            return total
+        else:
+            with _device_scope_like(grads[0]):
+                total = _portable_total_norm(grads, p, _across, acc_dtype)
+        if out_dtype != acc_dtype:
+            total = total.cast(out_dtype)
+    if error_if_nonfinite:
+        total_value = float(total.item())
+        if not _math.isfinite(total_value):
+            raise RuntimeError(
+                "The total norm of order %s for gradients is non-finite, so it "
+                "cannot be clipped. To disable this error set "
+                "error_if_nonfinite=False." % norm_type
+            )
+    return total
 
+
+def _portable_total_norm(grads, p, _across, acc_dtype):
     if p == 0.0:
         # torch first computes each tensor's zero-norm, then the zero-norm of
         # those scalars: this counts tensors containing at least one nonzero.
@@ -283,16 +294,6 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
         else:
             total = _across((ax ** p).sum(), "sum") ** (1.0 / p)
 
-    if out_dtype != acc_dtype:
-        total = total.cast(out_dtype)
-    if error_if_nonfinite:
-        total_value = float(total.item())
-        if not _math.isfinite(total_value):
-            raise RuntimeError(
-                "The total norm of order %s for gradients is non-finite, so it "
-                "cannot be clipped. To disable this error set "
-                "error_if_nonfinite=False." % norm_type
-            )
     return total
 
 
@@ -314,7 +315,8 @@ def _clip_grads_with_norm_device(grads, max_norm, total_norm):
         return
 
     with _device_scope_like(grads[0]):
-        scaled = _BACKEND_MT_CLIP_SCALE(grads, total_norm, float(max_norm), 1e-6)
+        scaled = (_BACKEND_MT_CLIP_SCALE(grads, total_norm, float(max_norm), 1e-6)
+                  if _use_clip_slot(1) else None)
         if scaled is not None:
             for g, ng in zip(grads, scaled):
                 g.update(ng)
@@ -329,6 +331,23 @@ def _clip_grads_with_norm_device(grads, max_norm, total_norm):
         # CUDA fmin-style minimum may select the finite operand for NaN. Torch
         # propagates a NaN total norm into every gradient when errors are disabled.
         coef = jt.ternary(jt.isnan(raw_coef), raw_coef, coef)
+        if jt.compiler.has_rocm and len(grads) > 1:
+            from .context import get_install_context
+            from jittor._runtime.core_api import _output_requires_grad
+            from jittor._runtime.dispatch import select_kernel
+
+            # A tensor subclass may customize arithmetic or the update itself.
+            context = get_install_context(jt, required=False)
+            tensor = context.target_namespace.Tensor if context is not None else jt.core.Var
+            if (not _output_requires_grad(grads, total_norm)
+                    and all(type(g) in (jt.core.Var, tensor) and 'update' not in getattr(g, '__dict__', ())
+                            for g in grads)):
+                # The native clamp literal can carry a default grad flag. The
+                # coefficient has no differentiable inputs on this path.
+                scale = coef.detach()
+                provider = select_kernel('nn.clip_grad.scale', grads, scale)
+                if provider is not None and provider(grads, scale):
+                    return
         for g in grads:
             g_dtype = _jittor_dtype_name(g.dtype)
             if g_dtype == "complex128":
@@ -337,6 +356,60 @@ def _clip_grads_with_norm_device(grads, max_norm, total_norm):
                 g.update(g * coef.cast("float32"))
             else:
                 g.update(g * coef.cast(g_dtype))
+
+
+_ROCM_CLIP_OPS = ('nn.grad_norm.l2_squared', 'nn.clip_grad.scale')
+_rocm_clip_bindings = None
+
+
+def _bind_rocm_clip_l2():
+    """Remember the stock dispatch entries at Torch installation time."""
+    global _rocm_clip_bindings
+    from jittor._runtime import dispatch
+    from jittor.backends.rocm import kernels
+
+    _rocm_clip_bindings = None
+    entries = []
+    providers = ((kernels._grad_norm_l2, kernels._supports_grad_norm_l2),
+                 (kernels._grad_clip_scale, kernels._supports_grad_clip_scale))
+    for op, (implementation, supports) in zip(_ROCM_CLIP_OPS, providers):
+        candidates = dispatch._candidates(op, 'rocm')
+        if (len(candidates) != 1 or candidates[0].implementation is not implementation
+                or candidates[0].supports is not supports or candidates[0].runtime_modes is not None
+                or 'float32' not in (candidates[0].dtypes or ())):
+            return
+        entries.append(candidates[0])
+    _rocm_clip_bindings = dispatch.select_kernel, dispatch.dispatch_context, tuple(entries)
+
+
+def _use_clip_slot(index):
+    # Respect explicit overrides of the older ROCm provider hooks. Hardware
+    # graph capture is supported by the slots, not a reason to bypass them.
+    if not jt.compiler.has_rocm:
+        return True
+    if _rocm_clip_bindings is None:
+        return False
+    from jittor._runtime import dispatch
+
+    selector, context_query, entries = _rocm_clip_bindings
+    if dispatch.select_kernel is not selector or dispatch.dispatch_context is not context_query:
+        return False
+    candidates = dispatch._candidates(_ROCM_CLIP_OPS[index], 'rocm')
+    return len(candidates) == 1 and candidates[0] is entries[index]
+
+
+def _try_rocm_clip_l2(grads, max_norm):
+    from jittor._runtime import step_capture
+    if not (_use_clip_slot(0) and _use_clip_slot(1)):
+        return None
+    if step_capture.active() or step_capture.tracing():
+        return None
+    from .context import get_install_context
+    from jittor.backends.rocm.kernels.grad_ops import _clip_l2_source
+
+    context = get_install_context(jt, required=False)
+    tensor_type = context.target_namespace.Tensor if context is not None else jt.core.Var
+    return jt.core._try_rocm_clip_grad_l2(grads, tensor_type, max_norm, _clip_l2_source(len(grads)))
 
 
 _CLIP_STEP_CAPTURE = None
@@ -353,6 +426,15 @@ def _clip_grad_norm_device(grads, max_norm, norm_type=2.0,
     than the single flat reduction used here. The device coefficient removes
     the per-step D2H sync previously caused by ``total.item()``.
     """
+    # Keep the single-op eager route for ordinary FP32 batches on ROCm:
+    # separate outputs on the two slots add graph construction and versioning overhead.
+    if (jt.compiler.has_rocm and type(grads) is list and 2 <= len(grads) <= 128
+            and not error_if_nonfinite
+            and not shard_reduce and type(norm_type) in (int, float) and norm_type == 2
+            and type(max_norm) in (int, float)):
+        fast = _try_rocm_clip_l2(grads, float(max_norm))
+        if fast is not None:
+            return fast
     global _CLIP_STEP_CAPTURE, _CLIP_CTX_FN
     grads = [g for g in grads if isinstance(g, jt.Var)]
     if (grads and not shard_reduce and not error_if_nonfinite

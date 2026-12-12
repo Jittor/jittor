@@ -149,6 +149,60 @@ class TestCrossEntropy(Base):
                         num / den, msg=f"ce weight {dev}")
         both_devices(body)
 
+    @unittest.skipUnless(jt.compiler.has_rocm, 'ROCm required')
+    def test_wide_rocm_class_index_loss(self):
+        from _helpers.rocm import assert_torch_rocm_tensor
+        from jittor._runtime import forbid_backend_fallbacks
+        from jittor._runtime.dispatch import select_kernel
+
+        rng = np.random.default_rng(529)
+        shape = (32, 4097)
+        raw = rng.normal(size=shape).astype('float32')
+        labels = rng.integers(2, shape[1], size=shape[0], dtype='int64')
+        labels[::5] = -100
+        labels[1] = 1
+        class_weights = rng.uniform(.5, 1.5, size=shape[1]).astype('float32')
+        class_weights[1] = 0
+        seed = rng.uniform(.5, 1.5, size=shape[0]).astype('float32')
+        active = (labels != -100) & (labels != 1)
+        keep = np.flatnonzero(active)
+        with forbid_backend_fallbacks():
+            for dtype, rtol in [(torch.float32, 3e-6), (torch.float16, 6e-4),
+                                (torch.bfloat16, 4e-3)]:
+                x = torch.tensor(raw, dtype=dtype, device='cuda', requires_grad=True)
+                target = torch.tensor(labels, device='cuda')
+                w = torch.tensor(class_weights, dtype=dtype, device='cuda')
+                assert select_kernel('nn.cross_entropy.rows', x, target, w[:shape[0]].float()) is not None
+                rounded = x.detach().float().cpu().numpy().astype('float64')
+                shifted = rounded[active] - rounded[active].max(axis=1, keepdims=True)
+                exps = np.exp(shifted)
+                totals = exps.sum(axis=1, keepdims=True)
+                probability = exps / totals
+                probability[np.arange(len(keep)), labels[active]] -= 1
+                row_weight = w.float().cpu().numpy()[labels[active]].astype('float64')
+                row_loss = (np.log(totals[:, 0]) - shifted[np.arange(len(keep)), labels[active]]) * row_weight
+                for reduction in ('none', 'sum', 'mean'):
+                    with self.subTest(dtype=dtype, reduction=reduction):
+                        out = F.cross_entropy(x, target, weight=w, reduction=reduction)
+                        upstream = torch.tensor(seed if reduction == 'none' else .5,
+                                                dtype=dtype, device='cuda')
+                        dx, = torch.autograd.grad(out, (x,), upstream)
+                        assert_torch_rocm_tensor(out)
+                        assert_torch_rocm_tensor(dx)
+                        self.assertEqual(out.dtype, dtype)
+                        self.assertEqual(dx.dtype, dtype)
+                        grad = np.zeros(shape, dtype='float64')
+                        if reduction == 'none':
+                            ref = np.zeros(shape[0], dtype='float64')
+                            ref[active] = row_loss
+                            grad[active] = probability * (row_weight * upstream.float().cpu().numpy()[active])[:, None]
+                        else:
+                            divisor = row_weight.sum() if reduction == 'mean' else 1
+                            ref = row_loss.sum() / divisor
+                            grad[active] = probability * (.5 * row_weight / divisor)[:, None]
+                        np.testing.assert_allclose(out.float().cpu().numpy(), ref, rtol=rtol)
+                        np.testing.assert_allclose(dx.float().cpu().numpy(), grad, rtol=rtol, atol=5e-8)
+
     def test_label_smoothing(self):
         logits, tgt, logp = self.logits, self.tgt, self.logp
         ls, C = 0.1, 4

@@ -5,6 +5,8 @@
 #include "mem/allocator.h"
 #include "ops/op_register.h"
 #include "runtime/backend.h"
+#include <cstring>
+#include <map>
 
 namespace jittor {
 namespace {
@@ -19,6 +21,17 @@ RocprimScanType scan_type(NanoString dtype) {
 void check_scan(hipError_t status) {
     // A HIP runtime status is the library's outcome, not caller input.
     CHECK(status == hipSuccess) << "rocPRIM cumsum: " << hipGetErrorString(status);
+}
+
+bool device_has_native_fp64(int device) {
+    static thread_local std::map<int, bool> cache;
+    auto found = cache.find(device);
+    if (found != cache.end()) return found->second;
+    hipDeviceProp_t props{};
+    check_scan(hipGetDeviceProperties(&props, device));
+    const bool supported = props.arch.hasDoubles
+        && std::strncmp(props.gcnArchName, "gfx928", 6) != 0;
+    return cache.emplace(device, supported).first->second;
 }
 } // namespace
 
@@ -43,9 +56,11 @@ void RocprimCumsumOp::run() {
     auto stream = static_cast<hipStream_t>(
         backend_ops(BackendId::Rocm).compute_stream(y->device_id));
     const auto dtype = scan_type(x->dtype());
+    const bool native_fp64 = dtype != RocprimScanType::Float64
+        || device_has_native_fp64(y->device_id);
     size_t workspace_bytes = 0;
     check_scan(rocprim_scan(nullptr, workspace_bytes, x->mem_ptr, y->mem_ptr,
-                            count, dtype, reverse, stream));
+                            count, dtype, reverse, stream, native_fp64));
     // A non-null pointer distinguishes execution from rocPRIM's size query.
     Allocation workspace(runtime_executor().temp_allocator,
                          std::max(size_t(1), workspace_bytes));
@@ -53,7 +68,7 @@ void RocprimCumsumOp::run() {
         check_scan(rocprim_scan(workspace.ptr, workspace_bytes,
             static_cast<const char*>(x->mem_ptr) + row * row_bytes,
             static_cast<char*>(y->mem_ptr) + row * row_bytes,
-            count, dtype, reverse, stream));
+            count, dtype, reverse, stream, native_fp64));
 }
 
 VarPtr RocprimCumsumOp::grad(Var*, Var* dout, Var*, int) {

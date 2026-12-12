@@ -1115,6 +1115,24 @@ def find_system_nccl():
     return header, os.path.dirname(library), library
 
 
+def find_sdk_rccl(sdk, include_override=None, lib_override=None):
+    # Accept both an SDK include root and the directory that owns rccl.h.
+    include_root = os.path.abspath(include_override or os.path.join(sdk, "include"))
+    include_dirs = (include_root, os.path.join(include_root, "rccl"))
+    if include_override is None:
+        include_dirs += (os.path.join(sdk, "rccl", "include"),
+                         os.path.join(sdk, "rccl", "include", "rccl"))
+    include_dir = next((path for path in include_dirs
+                        if os.path.isfile(os.path.join(path, "rccl.h"))), None)
+    lib_dirs = ((os.path.abspath(lib_override),) if lib_override else
+                tuple(os.path.join(sdk, path) for path in ("lib", "lib64", "rccl/lib", "rccl/lib64")))
+    for directory in lib_dirs:
+        lib = os.path.join(directory, "librccl.so")
+        if os.path.isfile(lib) and include_dir:
+            return include_dir, directory, lib
+    return None
+
+
 def setup_nccl(store=None, *, defer_device=False):
     global use_nccl
     use_nccl = build_flag("use_nccl", True, os.environ)
@@ -1122,39 +1140,52 @@ def setup_nccl(store=None, *, defer_device=False):
     # env/file rendezvous (JT_NCCL_WORLD_SIZE set by the torchrun-style launcher),
     # so NVIDIA multi-card DDP works without mpirun (mirrors the Ascend HCCL path).
     _jt_nccl_envfile = os.environ.get("JT_NCCL_WORLD_SIZE") is not None
-    if not has_cuda or not is_cuda or (not has_mpi and not _jt_nccl_envfile):
+    if not has_cuda or not (is_cuda or has_rocm) or (not has_mpi and not _jt_nccl_envfile):
         use_nccl = False
         return
-    if not use_nccl:
+    if not use_nccl or (has_rocm and not _jt_nccl_envfile and not inside_mpi()):
         return
     nccl_include_path = build_env("nccl_include_path", environ=os.environ)
     nccl_lib_path = build_env("nccl_lib_path", environ=os.environ)
     nccl_lib_name = None
     nccl_from_wheel = False
 
-    if nccl_lib_path is None or nccl_include_path is None:
-        if cuda_wheel_stack and cuda_wheel_stack.component_dir("nccl"):
-            nccl_include_path = cuda_wheel_stack.include_dirs("nccl")[0]
-            nccl_lib_path = cuda_wheel_stack.lib_dirs("nccl")[0]
-            nccl_lib_name = cuda_wheel_stack.find_library("nccl")
-            nccl_from_wheel = True
-        else:
-            found = find_system_nccl()
-            if found:
-                nccl_include_path, nccl_lib_path, nccl_lib_name = found
-                LOG.v(f"using the system NCCL at {nccl_lib_name}")
-    if nccl_lib_path is None or nccl_include_path is None:
-        if not (cuda_wheel_stack and cuda_wheel_stack.component_dir("nccl")):
-            LOG.v("setup nccl...")
-            # nccl_path decouple with cc_path
-            nccl_path = os.path.join(jit_utils.home(), ".cache", "jittor", "nccl")
+    if has_rocm:
+        rocm_home = build_config.resources["rocm_home"]
+        found = find_sdk_rccl(rocm_home, nccl_include_path, nccl_lib_path)
+        if found is None:
+            raise RuntimeError(
+                "RCCL development files (rccl.h and librccl.so) were not found "
+                "under the selected ROCm SDK at {}. Install RCCL for that SDK "
+                "or set JT_BUILD_NCCL_INCLUDE_PATH and JT_BUILD_NCCL_LIB_PATH."
+                .format(rocm_home))
+        nccl_include_path, nccl_lib_path, nccl_lib_name = found
+        collective_link_flags = build_config.backend_link_flags
+    else:
+        collective_link_flags = cuda_sdk_flags + cuda_link_flags
+        if nccl_lib_path is None or nccl_include_path is None:
+            if cuda_wheel_stack and cuda_wheel_stack.component_dir("nccl"):
+                nccl_include_path = cuda_wheel_stack.include_dirs("nccl")[0]
+                nccl_lib_path = cuda_wheel_stack.lib_dirs("nccl")[0]
+                nccl_lib_name = cuda_wheel_stack.find_library("nccl")
+                nccl_from_wheel = True
+            else:
+                found = find_system_nccl()
+                if found:
+                    nccl_include_path, nccl_lib_path, nccl_lib_name = found
+                    LOG.v(f"using the system NCCL at {nccl_lib_name}")
+        if nccl_lib_path is None or nccl_include_path is None:
+            if not (cuda_wheel_stack and cuda_wheel_stack.component_dir("nccl")):
+                LOG.v("setup nccl...")
+                # nccl_path decouple with cc_path
+                nccl_path = os.path.join(jit_utils.home(), ".cache", "jittor", "nccl")
 
-            make_cache_dir(nccl_path)
-            nccl_home = install_nccl(nccl_path)
-            if nccl_home is None:
-                return
-            nccl_include_path = os.path.join(nccl_home, "build", "include")
-            nccl_lib_path = os.path.join(nccl_home, "build", "lib")
+                make_cache_dir(nccl_path)
+                nccl_home = install_nccl(nccl_path)
+                if nccl_home is None:
+                    return
+                nccl_include_path = os.path.join(nccl_home, "build", "include")
+                nccl_lib_path = os.path.join(nccl_home, "build", "lib")
 
     # MPI-free env/file rendezvous: build NCCL ops even without MPI (compile the
     # MPI bootstrap branch out via -DJT_NCCL_NO_MPI). This is the no-mpirun path.
@@ -1162,7 +1193,8 @@ def setup_nccl(store=None, *, defer_device=False):
     if not inside_mpi() and not _nccl_envfile:
         return
 
-    _skip_nccl_p2p_without_peer_access()
+    if is_cuda:
+        _skip_nccl_p2p_without_peer_access()
 
     if nccl_lib_name is None:
         nccl_lib_name = search_file([nccl_lib_path], "libnccl.so")
@@ -1198,8 +1230,8 @@ def setup_nccl(store=None, *, defer_device=False):
     nccl = compile_custom_ops(nccl_src_files, backend="accelerator",
         extra_flags=(
             f" -I\"{nccl_include_path}\" {_mpi_flags} "
-            + cuda_sdk_flags + cuda_link_flags
-            + cuda_library_link_flags("nccl", nccl_lib_name)
+            + collective_link_flags
+            + cuda_library_link_flags("rccl" if has_rocm else "nccl", nccl_lib_name)
         ),
         return_module=True, dlopen_flags=os.RTLD_GLOBAL | os.RTLD_NOW,
         gen_name_="jittor_nccl_core")
@@ -1609,7 +1641,7 @@ def check_distributed_backend_ready():
         "installed and visible to this process.".format(reason))
 
 # Enable the device collective backend used for multi-card data parallel.
-# HCCL on Ascend, NCCL on CUDA.
+# HCCL on Ascend, NCCL on CUDA, and the NCCL-compatible RCCL ABI on ROCm.
 #
 # TODO(multi-card refactor): there are now two HCCL bootstrap paths --
 #   (1) MPI: setup_hccl(no_mpi=False) + MPI_Bcast rendezvous (the original

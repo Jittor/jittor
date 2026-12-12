@@ -38,7 +38,7 @@ void NcclBroadcastManyOp::jit_run() {
             auto* y = output(i);
             if (!x->num) continue;
             auto stream = nccl_stream_begin();
-            checkCudaErrors(ncclBroadcast(x->mem_ptr, y->mem_ptr, x->num,
+            checkNcclErrors(ncclBroadcast(x->mem_ptr, y->mem_ptr, x->num,
                 nccl_broadcast_dtype(x->dtype()), root, nccl_process_group_comm(group_id), stream));
             nccl_stream_end(x, y);
         }

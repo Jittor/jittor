@@ -1,6 +1,9 @@
 #include "bindings/pyjt/fast/py_fast_internal.h"
 #include "ops/binary_op.h"
 #include "runtime/backend.h"
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
 
 namespace jittor {
 using namespace compat_fast_detail;
@@ -690,13 +693,17 @@ PyObject* cuda_eager_arange_i64(int64 start, int64 length, int64 step,
 #endif
 }
 
-#if defined(IS_CUDA) && !defined(IS_COREX)
-static PyObject* cuda_fast_empty_args(PyObject* const* args, Py_ssize_t n,
-    const char* dtype_name, PyObject* tensor_type, int dev_id, bool zero_fill = false) {
+#if (defined(IS_CUDA) || defined(IS_ROCM)) && !defined(IS_COREX)
+static PyObject* accelerator_fast_empty_args(PyObject* const* args, Py_ssize_t n,
+    const char* dtype_name, PyObject* tensor_type, int dev_id, bool zero_fill,
+    PyObject* size_type = nullptr) {
     if (keep_graph || graph_capture_active() || state_capture_active()
             || async_exec_inflight.load(std::memory_order_acquire) != 0
-            || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
             || !dtype_name || !PyType_Check(tensor_type) || n <= 0)
+        return none();
+    const auto backend = accelerator_backend_id();
+    const bool rocm = backend == BackendId::Rocm;
+    if (!runtime_use_cuda() || (rocm ? zero_fill : backend != BackendId::Cuda))
         return none();
     NanoString dtype;
     if (strcmp(dtype_name, "float32") == 0) dtype = ns_float32;
@@ -714,7 +721,9 @@ static PyObject* cuda_fast_empty_args(PyObject* const* args, Py_ssize_t n,
     NanoVector shape;
     PyObject* const* dims = args;
     Py_ssize_t ndim = n;
-    if (n == 1 && (PyTuple_Check(args[0]) || PyList_CheckExact(args[0]))) {
+    if (n == 1 && (PyList_CheckExact(args[0]) || PyTuple_CheckExact(args[0])
+            || (rocm ? reinterpret_cast<PyObject*>(Py_TYPE(args[0])) == size_type
+                     : PyTuple_Check(args[0])))) {
         ndim = Py_SIZE(args[0]);
         dims = PySequence_Fast_ITEMS(args[0]);
     }
@@ -734,18 +743,31 @@ static PyObject* cuda_fast_empty_args(PyObject* const* args, Py_ssize_t n,
         return none();
 
     int cur_dev = current_device();
-    if (cur_dev < 0) cur_dev = 0;
+    if (cur_dev < 0) return none();
     if (dev_id < 0) dev_id = cur_dev;
     if (dev_id != cur_dev) return none();
 
+    auto* type = reinterpret_cast<PyTypeObject*>(tensor_type);
+    PyObjHolder result;
+#if defined(IS_ROCM)
+    if (!PyType_IsSubtype(type, &PyjtVarHolder.ht_type)) return none();
+    // Same lazy EmptyOp, frontend and placement as the Python constructor.
+    // Do not acquire a HIP stream or allocate from the eager factory wrapper.
+    static auto make_empty = op_constructor<VarPtr, NanoVector, NanoString>("empty");
+    PyTensorFrontendScope frontend(type);
+    TensorPlacementScope placement(TensorPlacement(Device{backend, dev_id}));
+    auto value = make_empty(shape, dtype);
+    if (!value->is_stop_grad()) value->set_flag(VarFlags::_requires_grad_disabled);
+    result.obj = make_py_var_typed(type, std::move(value), true);
+#elif defined(IS_CUDA)
     FastEagerCudaScope entry(dev_id, false);
     VarPtr out = alloc_cuda_var(shape, dtype, dev_id);
     if (zero_fill && out->mem_ptr && out->size > 0) {
         StepTraceDirectOpScope trace("cuda_fast_zeros", dev_id, out->size);
         cuda_fill_bytes(out->mem_ptr, Device{BackendId::Cuda, dev_id}, 0, out->size);
     }
-    PyObjHolder result(make_py_var_typed(
-        reinterpret_cast<PyTypeObject*>(tensor_type), std::move(out), false));
+    result.obj = make_py_var_typed(type, std::move(out), false);
+#endif
     if (!result.obj) return nullptr;
     static PyObject* k_ext_mutable = PyUnicode_InternFromString("_jittor_torch_ext_mutable");
     if (PyObject_SetAttr(result.obj, k_ext_mutable, Py_True) < 0) return nullptr;
@@ -757,7 +779,7 @@ PyObject* cuda_fast_empty(PyObject* shape_obj, const char* dtype_name,
     PyObject* tensor_type, int dev_id) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
     PyObject* arg = shape_obj;
-    return cuda_fast_empty_args(&arg, 1, dtype_name, tensor_type, dev_id, false);
+    return accelerator_fast_empty_args(&arg, 1, dtype_name, tensor_type, dev_id, false);
 #else
     (void)shape_obj; (void)dtype_name; (void)tensor_type; (void)dev_id;
     return none();
@@ -768,7 +790,7 @@ PyObject* cuda_fast_zeros(PyObject* shape_obj, const char* dtype_name,
     PyObject* tensor_type, int dev_id) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
     PyObject* arg = shape_obj;
-    return cuda_fast_empty_args(&arg, 1, dtype_name, tensor_type, dev_id, true);
+    return accelerator_fast_empty_args(&arg, 1, dtype_name, tensor_type, dev_id, true);
 #else
     (void)shape_obj; (void)dtype_name; (void)tensor_type; (void)dev_id;
     return none();
@@ -787,25 +809,36 @@ PyObject* zeros_name_key = nullptr;
 PyObject* empty_type_attr = nullptr;
 PyObject* empty_index_attr = nullptr;
 
-#if defined(IS_CUDA) && !defined(IS_COREX)
+#if (defined(IS_CUDA) || defined(IS_ROCM)) && !defined(IS_COREX)
+inline bool exact_unicode_eq(PyObject* value, PyObject* interned_key) {
+    if (value == interned_key) return true;
+    if (!PyUnicode_CheckExact(value) || !interned_key) return false;
+    int cmp = PyUnicode_Compare(value, interned_key);
+    if (cmp == -1 && PyErr_Occurred()) {
+        PyErr_Clear();
+        return false;
+    }
+    return cmp == 0;
+}
+
 int parse_cuda_dev_c(PyObject* dev) {
     static PyObject* k_cuda = PyUnicode_InternFromString("cuda");
     if (dev == k_cuda) return -1;
     if (PyUnicode_CheckExact(dev)) {
-        const char* s = PyUnicode_AsUTF8(dev);
+        Py_ssize_t length;
+        const char* s = PyUnicode_AsUTF8AndSize(dev, &length);
         if (!s) { PyErr_Clear(); return -2; }
-        if (strcmp(s, "cuda") == 0) return -1;
-        if (strncmp(s, "cuda:", 5) == 0 && s[5] != '\0') {
+        if (length == 4 && memcmp(s, "cuda", 4) == 0) return -1;
+        if (length > 5 && memcmp(s, "cuda:", 5) == 0) {
             char* end = nullptr;
             long v = strtol(s + 5, &end, 10);
-            if (end && *end == '\0' && v >= 0 && v < 1024) return static_cast<int>(v);
+            if (end == s + length && v >= 0 && v < 1024) return static_cast<int>(v);
         }
         return -2;
     }
     PyObject* dev_type = PyObject_GetAttr(dev, empty_type_attr);
     if (!dev_type) { PyErr_Clear(); return -2; }
-    bool is_cuda = dev_type == k_cuda
-        || (PyUnicode_CheckExact(dev_type) && strcmp(PyUnicode_AsUTF8(dev_type), "cuda") == 0);
+    bool is_cuda = exact_unicode_eq(dev_type, k_cuda);
     Py_DECREF(dev_type);
     if (!is_cuda) return -2;
     PyObject* idx = PyObject_GetAttr(dev, empty_index_attr);
@@ -823,10 +856,12 @@ int parse_cuda_dev_c(PyObject* dev) {
 #endif
 
 PyObject* eager_alloc_call(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObject* keywords, bool zero_fill) {
+#ifndef IS_ROCM
     maybe_install_eager_mean();
+#endif
     PyObject* fallback = PyTuple_GET_ITEM(state, 0);
-#if defined(IS_CUDA) && !defined(IS_COREX)
-    if (n >= 1 && keywords) {
+#if (defined(IS_CUDA) || defined(IS_ROCM)) && !defined(IS_COREX)
+    if (n >= 1 && keywords && (!zero_fill || accelerator_backend_id() == BackendId::Cuda)) {
         Py_ssize_t nkw = PyTuple_GET_SIZE(keywords);
         if (nkw >= 1 && nkw <= 3) {
             PyObject* tensor_type = PyTuple_GET_ITEM(state, 1);
@@ -844,32 +879,66 @@ PyObject* eager_alloc_call(PyObject* state, PyObject* const* args, Py_ssize_t n,
                 for (Py_ssize_t k = 0; k < nkw; ++k) {
                     PyObject* kw = PyTuple_GET_ITEM(keywords, k);
                     PyObject* val = args[n + k];
-                    if (kw == empty_kw_device || (PyUnicode_CheckExact(kw) && PyUnicode_Compare(kw, empty_kw_device) == 0)) {
+                    if (exact_unicode_eq(kw, empty_kw_device)) {
                         dev = val;
-                    } else if (kw == empty_kw_dtype || (PyUnicode_CheckExact(kw) && PyUnicode_Compare(kw, empty_kw_dtype) == 0)) {
+                    } else if (exact_unicode_eq(kw, empty_kw_dtype)) {
                         req_dtype = val;
-                    } else if (kw == empty_kw_requires_grad || (PyUnicode_CheckExact(kw) && PyUnicode_Compare(kw, empty_kw_requires_grad) == 0)) {
+                    } else if (exact_unicode_eq(kw, empty_kw_requires_grad)) {
                         if (val != Py_False) { ok = false; break; }
                     } else {
                         ok = false; break;
                     }
                 }
+#ifdef IS_ROCM
+                // Custom device-like objects may expose live descriptors.
+                // Let the ordinary resolver own those calls and diagnostics.
+                // The ROCm continuation carries the live namespace dictionary,
+                // ordinary getter, and exact frontend types/methods it inlines.
+                const bool rocm_state = PyTuple_CheckExact(get_default_dtype)
+                    && PyTuple_GET_SIZE(get_default_dtype) == 5;
+                static auto* grad_key = PyUnicode_InternFromString("requires_grad_");
+                ok = ok && dev && rocm_state && PyType_Check(tensor_type)
+                    && _PyType_Lookup(reinterpret_cast<PyTypeObject*>(tensor_type), grad_key)
+                        == PyTuple_GET_ITEM(get_default_dtype, 4)
+                    && (PyUnicode_CheckExact(dev)
+                        || reinterpret_cast<PyObject*>(Py_TYPE(dev)) == PyTuple_GET_ITEM(get_default_dtype, 2));
+#endif
                 if (ok && dev && dev != Py_None) {
                     int dev_id = parse_cuda_dev_c(dev);
                     if (dev_id >= -1) {
+#ifndef IS_ROCM
                         PyObjHolder default_dt_owned;
-                        if ((!req_dtype || req_dtype == Py_None) && get_default_dtype && get_default_dtype != Py_None) {
-                            default_dt_owned.assign(PyObject_CallNoArgs(get_default_dtype));
-                            if (!default_dt_owned.obj) {
-                                PyErr_Clear();
-                            } else {
+#endif
+                        if (!req_dtype || req_dtype == Py_None) {
+#ifdef IS_ROCM
+                            if (rocm_state) {
+                                // The ordinary getter reads this live install state. A
+                                // replaced getter belongs to the Python continuation.
+                                static auto* getter_key = PyUnicode_InternFromString("get_default_dtype");
+                                static auto* misc_key = PyUnicode_InternFromString("core_misc");
+                                auto* root = PyTuple_GET_ITEM(get_default_dtype, 0);
+                                if (PyDict_CheckExact(root)
+                                        && PyDict_GetItem(root, getter_key) == PyTuple_GET_ITEM(get_default_dtype, 1)) {
+                                    auto* misc = PyDict_GetItem(ctx_state, misc_key);
+                                    if (misc && PyDict_CheckExact(misc))
+                                        req_dtype = PyDict_GetItem(misc, empty_kw_dtype);
+                                }
+                            }
+#else
+                            if (get_default_dtype != Py_None) {
+                                default_dt_owned.obj = PyObject_CallNoArgs(get_default_dtype);
+                                if (!default_dt_owned.obj) return nullptr;
                                 req_dtype = default_dt_owned.obj;
                             }
+#endif
                         }
                         const char* dt_cstr = nullptr;
                         if (req_dtype && req_dtype != Py_None) {
                             if (PyUnicode_CheckExact(req_dtype)) {
-                                dt_cstr = PyUnicode_AsUTF8(req_dtype);
+                                Py_ssize_t length;
+                                dt_cstr = PyUnicode_AsUTF8AndSize(req_dtype, &length);
+                                if (!dt_cstr) return nullptr;
+                                if (memchr(dt_cstr, '\0', length)) dt_cstr = nullptr;
                             } else {
                                 PyObject* cached = PyDict_GetItem(dtype_cache, req_dtype);
                                 if (cached && PyUnicode_CheckExact(cached))
@@ -893,8 +962,12 @@ PyObject* eager_alloc_call(PyObject* state, PyObject* const* args, Py_ssize_t n,
                             if (cur_impl_borrowed == default_impl) {
                                 try {
                                     GraphEntryScope entry{true};
-                                    PyObject* res = cuda_fast_empty_args(
-                                        args, n, dt_cstr, tensor_type, dev_id, zero_fill);
+                                    PyObject* size_type = nullptr;
+#ifdef IS_ROCM
+                                    size_type = PyTuple_GET_ITEM(get_default_dtype, 3);
+#endif
+                                    PyObject* res = accelerator_fast_empty_args(
+                                        args, n, dt_cstr, tensor_type, dev_id, zero_fill, size_type);
                                     if (!res) return nullptr;
                                     if (res != Py_None) return res;
                                     Py_DECREF(res);
@@ -986,9 +1059,6 @@ PyObject* make_fast_zeros(PyObject* fallback, PyObject* tensor_type,
 #endif
 }
 
-#ifndef _WIN32
-#include <dlfcn.h>
-#endif
 namespace compat_fast_detail {
 
 #if defined(IS_CUDA) && !defined(IS_COREX)
@@ -1480,6 +1550,64 @@ bool cuda_fast_inplace_arith_impl(
 bool cuda_fast_copy(PyObject* dst_obj, PyObject* src_obj) {
     return cuda_fast_copy_impl(dst_obj, src_obj);
 }
+
+#if defined(IS_ROCM) && !defined(IS_COREX) && PY_VERSION_HEX >= 0x03090000
+bool compat_fast_detail::try_rocm_fresh_copy(PyObject* dst_obj, PyObject* src_obj) {
+    auto* type = Py_TYPE(dst_obj);
+    if (!runtime_flag_no_grad() || keep_graph || graph_capture_active()
+            || state_capture_active() || accelerator_backend_id() != BackendId::Rocm
+            || async_exec_inflight.load(std::memory_order_acquire) != 0
+            || reinterpret_cast<PyObject*>(type) != eager_tensor_type || type != Py_TYPE(src_obj)
+            || !GET_INITED_FLAG(VarHolder, 1, dst_obj) || !GET_INITED_FLAG(VarHolder, 1, src_obj))
+        return false;
+    auto* dst = GET_RAW_PTR(VarHolder, dst_obj);
+    auto* src = GET_RAW_PTR(VarHolder, src_obj);
+    auto* a = dst->var;
+    auto* b = src->var;
+    if (a->mem_ptr || a->is_finished() || a->num <= 0 || dst->view || dst->views
+            || a->share_src || a->capture_owners || !a->_outputs.empty()
+            || a->dtype() != b->dtype() || a->shape != b->shape
+            || !a->placement.explicit_backend || a->placement.device.backend != BackendId::Rocm
+            || a->placement != b->placement || a->device_id != b->device_id)
+        return false;
+    auto* producer = a->input();
+    if (!producer || !producer->is_op(op_ids::empty()) || !tracing_fn) return false;
+    static auto* check_key = PyUnicode_InternFromString("_check_inplace_autograd");
+    static auto* copy_key = PyUnicode_InternFromString("_copy_into");
+    static auto* view_key = PyUnicode_InternFromString("_copy_view_into");
+    static auto* meta_key = PyUnicode_InternFromString("_jittor_torch_meta");
+    static auto* wrapper_key = PyUnicode_InternFromString("_torch_wrapper_meta");
+    auto* native_type = &PyjtVarHolder.ht_type;
+    auto has_attr = [](PyObject* obj, PyObject* key) {
+        auto** dict = _PyObject_GetDictPtr(obj);
+        return (dict && *dict && PyDict_GetItem(*dict, key)) || _PyType_Lookup(Py_TYPE(obj), key);
+    };
+    if (type->tp_getattro != PyObject_GenericGetAttr
+            || has_attr(dst_obj, wrapper_key) || has_attr(dst_obj, meta_key)
+            || has_attr(src_obj, wrapper_key) || has_attr(src_obj, meta_key))
+        return false;
+    auto** attrs = _PyObject_GetDictPtr(dst_obj);
+    for (auto* key : {check_key, copy_key, view_key}) {
+        auto* writer = _PyType_Lookup(native_type, key);
+        if (!writer || Py_TYPE(writer) != &PyMethodDescr_Type
+                || _PyType_Lookup(type, key) != writer
+                || (attrs && *attrs && PyDict_GetItem(*attrs, key)))
+            return false;
+    }
+    PyObjHolder tracing;
+    tracing.obj = PyObject_CallNoArgs(tracing_fn);
+    if (!tracing.obj) throw std::runtime_error("cannot query step tracing state");
+    if (tracing.obj != Py_False) return false;
+
+    // Exactly the usual storage writer (including disjointness and storage
+    // versions). Resolve both roots together, not all pending holder sinks.
+    PyTensorFrontendScope frontend(Py_TYPE(dst_obj));
+    sync({dst, src}, false, false);
+    if (!dst->var->mem_ptr || !src->var->mem_ptr) return false;
+    if (!dst->copy_view_into(src)) dst->copy_into(src, false);
+    return true;
+}
+#endif
 
 bool cuda_fast_inplace_add(PyObject* dst_obj, PyObject* src_obj, double alpha) {
 #if defined(IS_CUDA) && !defined(IS_COREX)

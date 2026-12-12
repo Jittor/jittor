@@ -10,6 +10,7 @@ kernel), which is how ``jt.nn.AvgPool2d`` and ``jt.pool.AvgPool2d`` came to
 return different numbers for the same arguments.
 """
 
+from math import gcd
 import operator
 
 import jittor as jt
@@ -195,6 +196,17 @@ def avg_pool3d(
                         divisor_override=divisor_override)
 
 
+def _adaptive_axis(size, output_size):
+    # The largest remainder of i * size modulo output_size is
+    # output_size - gcd(size, output_size). It determines the longest bin.
+    max_window = (size + 2 * output_size - gcd(size, output_size) - 1) // output_size
+    dtype = "int32" if size * output_size + output_size <= 2**31 else "int64"
+    pos = jt.index((output_size,), 0, dtype=dtype)
+    start = (pos * size) // output_size
+    end = ((pos + 1) * size + (output_size - 1)) // output_size
+    return start, end, max_window
+
+
 def adaptive_avg_pool2d(input, output_size):
     """Apply two-dimensional adaptive average pooling with overlapping bins."""
     if input.ndim not in (3, 4):
@@ -236,27 +248,17 @@ def adaptive_avg_pool2d(input, output_size):
         return jt.mean(input, [2, 3], keepdims=True)
 
     with device_scope_like(input):
-        yy, xx = jt.meshgrid(jt.arange(0, out_height, 1), jt.arange(0, out_width, 1))
-        start_height = jt.floor(yy * height / out_height).int32()
-        end_height = jt.ceil((yy + 1) * height / out_height).int32()
-        start_width = jt.floor(xx * width / out_width).int32()
-        end_width = jt.ceil((xx + 1) * width / out_width).int32()
-        max_height = max(
-            ((i + 1) * height + out_height - 1) // out_height - (i * height) // out_height
-            for i in range(out_height)
-        )
-        max_width = max(
-            ((i + 1) * width + out_width - 1) // out_width - (i * width) // out_width
-            for i in range(out_width)
-        )
-        pixel_count = (end_height - start_height) * (end_width - start_width)
+        start_height, end_height, max_height = _adaptive_axis(height, out_height)
+        start_width, end_width, max_width = _adaptive_axis(width, out_width)
+        pixel_count = (end_height - start_height).reshape(out_height, 1) * (
+            end_width - start_width).reshape(1, out_width)
         output = input.reindex(
             [n, channels, out_height, out_width, max_height, max_width],
-            ["i0", "i1", "@e0(i2, i3) + i4", "@e2(i2, i3) + i5"],
+            ["i0", "i1", "@e0(i2) + i4", "@e2(i3) + i5"],
             extras=[start_height, end_height, start_width, end_width],
             overflow_conditions=[
-                "i4 >= @e1(i2, i3) - @e0(i2, i3)",
-                "i5 >= @e3(i2, i3) - @e2(i2, i3)",
+                "i4 >= @e1(i2) - @e0(i2)",
+                "i5 >= @e3(i3) - @e2(i3)",
             ],
             overflow_value=0,
         )

@@ -88,5 +88,33 @@ class TestAtomicTunerClass(unittest.TestCase):
 
         self.check(lambda x: x.reindex_reduce("add", x.shape, ["i2","i3","i0","i1"]), [])
         
+    def test_guarded_reindex_reduce(self):
+        if not any(_test_capability.check_accelerator(name, backend=jt).enabled
+                   for name in ("cuda", "rocm")):
+            self.skipTest("generated CUDA or ROCm kernels required")
+        from jittor._runtime import forbid_backend_fallbacks
+
+        # i0=0 and i0=36 map outside the result. The extra guard also
+        # depends on the reduced dimension and excludes an entire valid row.
+        # A hoisted atomic of zero is not safe for an out-of-bounds address.
+        raw = np.arange(37*257, dtype=np.float32).reshape(37, 257) % 13
+        expected = raw[1:-1, np.arange(257) % 5 != 0].sum(axis=1)
+        expected[17] = 0
+        with jt.flag_scope(use_cuda=1), forbid_backend_fallbacks():
+            x = jt.array(raw)
+            x.sync()
+            with jt.profile_scope(compile_options={"test_guarded_atomic": 1}) as rep:
+                y = x.reindex_reduce("add", [35], ["i0-1"],
+                    overflow_conditions=["i1%5==0", "i0==18"])
+                y.sync()
+            self.assertEqual(y.location(), "device")
+            np.testing.assert_array_equal(y.numpy(), expected)
+            self.assertGreaterEqual(len(rep), 2)
+            with open(rep[1][1], encoding="utf-8") as source:
+                # Assert the guarded hoist is actually exercised, not just
+                # the correctness of an unrelated reduction path.
+                self.assertRegex(source.read(),
+                    r"if\s*\(\s*tmp\d+_has_value\s*!=\s*false\s*\)\s*\{\s*atomicAdd\(")
+
 if __name__ == "__main__":
     unittest.main()

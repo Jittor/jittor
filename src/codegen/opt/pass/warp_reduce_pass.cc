@@ -56,7 +56,8 @@ static bool shuffleable(NanoString dtype) {
 void WarpReducePass::run() {
     if (!op->executes_on_accelerator()) return;
     const auto& policy = backend_ops(op->execution_backend()).execution;
-    if (!policy.supports_generated_device_kernels || policy.warp_shuffle_width != 32) return;
+    const bool wave64 = op->execution_backend() == BackendId::Rocm && policy.warp_shuffle_width == 64;
+    if (!policy.supports_generated_device_kernels || (!wave64 && policy.warp_shuffle_width != 32)) return;
     bool no_warp_reduce = op->get_loop_option("no_warp_reduce");
     ir->dfs([&](unique_ptr<KernelIR>& i) {
         if (!i->has_attr(kir::code)) return;
@@ -114,7 +115,38 @@ void WarpReducePass::run() {
         string cast_wr = half_float ? ("decltype(" + value + ")(_wr_value)") : "_wr_value";
         string body;
         string warp_direct_body;
-        if (!no_warp_reduce && (shuffleable(var->dtype()) || complex)) {
+        if (wave64 && !no_warp_reduce && (shuffleable(var->dtype()) || complex)) {
+            // HIP ballots report the whole 64-bit EXEC mask. Partial waves
+            // retain their original atomics; never read an inactive lane.
+            // A strided group can also reduce when every lane at a fixed
+            // residue modulo s targets the same address. Different residues
+            // need not target different addresses: each leader uses an atomic.
+            string shuffle = complex
+                ? " { _wr_value.real += __shfl_down(_wr_value.real, _wr_off, 64);"
+                  " _wr_value.imag += __shfl_down(_wr_value.imag, _wr_off, 64); }"
+                : " _wr_value += __shfl_down(_wr_value, _wr_off, 64);";
+            if (has_warp_direct) {
+                warp_direct_body =
+                    "{ unsigned _wr_tid = threadIdx.x + blockDim.x *"
+                    " (threadIdx.y + blockDim.y * threadIdx.z);"
+                    " " + init_wr +
+                    " for (int _wr_off = 32; _wr_off > 0; _wr_off >>= 1)"
+                    + shuffle +
+                    " if ((_wr_tid & 63) == 0)"
+                    " " + pointer + "[" + index + "] = " + cast_wr + "; }";
+            }
+            body = "{ unsigned _wr_lane = (threadIdx.x + blockDim.x *"
+                " (threadIdx.y + blockDim.y * threadIdx.z)) & 63u;"
+                " if (__ballot(1) == 0xffffffffffffffffULL) {"
+                " int _wr_s = 64;"
+                " for (int _wr_step = 32; _wr_step > 0; _wr_step >>= 1) {"
+                " if (!__all(" + index + " == __shfl_xor(" + index + ", _wr_step, 64))) break;"
+                " _wr_s = _wr_step; }"
+                " " + init_wr +
+                " for (int _wr_off = 32; _wr_off >= _wr_s; _wr_off >>= 1)" + shuffle +
+                " if (_wr_lane < (unsigned)_wr_s) atomicAdd(&(" + pointer + "[" + index + "]), " + cast_wr + ");"
+                " } else " + fallback + " }";
+        } else if (!no_warp_reduce && (shuffleable(var->dtype()) || complex)) {
             string shuffle = complex
                 ? " { _wr_value.real += __shfl_down_sync(_wr_mask, _wr_value.real, _wr_off);"
                   " _wr_value.imag += __shfl_down_sync(_wr_mask, _wr_value.imag, _wr_off); }"
@@ -187,7 +219,7 @@ void WarpReducePass::run() {
             string tnum_var = i->attrs[kir::direct_store_tnum];
             string wtnum_var = i->attrs[kir::warp_direct_tnum];
             code = "if (" + tnum_var + "==1) { " + pointer + "[" + index + "]=" + value
-                + "; } else if (" + wtnum_var + "==32) " + warp_direct_body + " else " + body;
+                + "; } else if (" + wtnum_var + "==" + S(policy.warp_shuffle_width) + ") " + warp_direct_body + " else " + body;
         } else if (has_direct) {
             string tnum_var = i->attrs[kir::direct_store_tnum];
             code = "if (" + tnum_var + "==1) { " + pointer + "[" + index + "]=" + value + "; } else " + body;

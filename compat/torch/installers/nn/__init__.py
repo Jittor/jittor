@@ -77,6 +77,8 @@ def install(ctx):
     _install_functional(ctx)
     install_attention(ctx)
     _install_nn_extras(target_nn, ctx.registry)
+    from .convolution import install as install_convolutions
+    install_convolutions(ctx)
     ctx.registry.module_map["torch.nn"] = target_nn
     if hasattr(target_nn, "functional"):
         ctx.registry.module_map["torch.nn.functional"] = target_nn.functional

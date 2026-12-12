@@ -14,8 +14,10 @@ def _payload(rank):
 
 
 @unittest.skipUnless(
-    capability.check_accelerator("cuda", backend=jt).enabled and int(jt.world_size) >= 2,
-    "requires the multi-rank NCCL nox gate",
+    int(jt.world_size) >= 2
+    and any(capability.check_accelerator(name, backend=jt).enabled for name in ("cuda", "rocm"))
+    and jt.compile_extern.nccl_ops is not None,
+    "requires a multi-rank NCCL or RCCL launch",
 )
 class TestNativePointToPoint(unittest.TestCase):
     @jt.flag_scope(use_cuda=1, use_parallel_op_compiler=0, backend_fallback="error")

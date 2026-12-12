@@ -88,6 +88,9 @@ class NativeCudaSources(unittest.TestCase):
             def reshape(self, shape):
                 return Var(shape, self.dtype)
 
+            def _storage_is_contiguous(self):
+                return True
+
         calls = []
 
         def code(shape, dtype, inputs, **sources):

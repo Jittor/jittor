@@ -54,6 +54,10 @@ DECLARE_FLAG(int, keep_graph);
 DECLARE_FLAG(string, nvcc_path);
 #endif
 
+// @pyjt(_bind_rocm_silu_provider)
+PyObject* bind_rocm_silu_provider(PyObject* fallback, PyObject* checks, PyObject* types,
+                                  PyObject* tracing, PyObject* header, PyObject* source);
+
 namespace compat_fast_detail {
 
 // Shared state bound by compat_fast_bind / compat_eager_arithmetic
@@ -69,6 +73,9 @@ void maybe_install_eager_mean();
 // Shared helpers across fast modules
 bool extract_pending_host_f32(Var* v, float& out_f32);
 bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj);
+#if defined(IS_ROCM) && !defined(IS_COREX) && PY_VERSION_HEX >= 0x03090000
+bool try_rocm_fresh_copy(PyObject* dst_obj, PyObject* src_obj);
+#endif
 bool cuda_fast_inplace_arith_impl(
     PyObject* dst_obj, PyObject* other_obj,
     double alpha, bool alpha_is_int, int64_t alpha_i64, int op_code);
@@ -76,6 +83,11 @@ bool concat_selector_unchanged();
 bool getitem_selector_unchanged();
 bool cached_retain_owner(PyTypeObject* type);
 PyObject* make_py_var_typed(PyTypeObject* vh_type, VarPtr&& vp, bool schedule_pending);
+PyObject* try_rocm_join(PyObject** items, Py_ssize_t count, vector<Var*>& vars,
+                        int64 dim, NanoString dtype, bool& direct);
+int rocm_clamp_tensor_admitted(PyObject* self, Var* x);
+PyObject* try_rocm_fast_gelu(PyObject* x, Var* var, NanoString own, bool low);
+bool try_defer_rocm_basic_setitem(PyObject* self, PyObject* value);
 
 inline bool is_var(PyObject* value) {
     return PyObject_TypeCheck(value, &PyjtVarHolder.ht_type);

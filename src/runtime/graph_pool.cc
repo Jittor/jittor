@@ -29,6 +29,10 @@ struct PoolAllocator final : SFRLAllocator {
         SFRLAllocator::free(ptr, size, allocation);
         if (retired.load(std::memory_order_acquire)) SFRLAllocator::gc();
     }
+    void reset_if_empty() {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        if (used_memory == 0 && unused_memory == 0) held_high = 0;
+    }
 };
 
 struct GraphPool {
@@ -114,6 +118,7 @@ int64 graph_pool_create() {
     // Warmup replays before recording then shed smaller stale segments in favor
     // of larger superset segments instead of keeping both permanently.
     pool->allocator.retain_free_segments = (pool->graphs > 0);
+    if (!pool->graphs) pool->allocator.reset_if_empty();
     pools().handles.emplace(pool->id, pool);
     return pool->id;
 }

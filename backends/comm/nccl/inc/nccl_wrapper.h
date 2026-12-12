@@ -25,10 +25,17 @@ namespace jittor {
 #endif
 }
 
+#include "utils/log.h"
+#ifdef IS_ROCM
+#include <hip/hip_runtime.h>
+#include <rccl.h>
+#define JT_NCCL_RUNTIME(name) hip##name
+#else
 #include <cuda_runtime.h>
 #include <nccl.h>
-#include "utils/log.h"
 #include "helper_cuda.h"
+#define JT_NCCL_RUNTIME(name) cuda##name
+#endif
 // nccl_dtype() below takes a NanoString; in the JT_NCCL_NO_MPI build we do not
 // pull in mpi_wrapper.h, so include it here rather than rely on that path.
 #include "type/nano_string.h"
@@ -45,9 +52,29 @@ namespace jittor {
 // `checkCudaErrors(ncclResult_t)` resolves against the cudaError_t overload and
 // fails to compile. Declaring it here, after nccl.h, holds either way: the call
 // in `check` is dependent, so ADL finds this at the point of instantiation.
+#ifndef IS_ROCM
 const char *_cudaGetErrorEnum(ncclResult_t error);
+#endif
 
 namespace jittor {
+
+using NcclStream = JT_NCCL_RUNTIME(Stream_t);
+using NcclEvent = JT_NCCL_RUNTIME(Event_t);
+
+#ifdef IS_ROCM
+inline const char* nccl_error_string(ncclResult_t error) {
+    return ncclGetErrorString(error);
+}
+inline const char* nccl_error_string(hipError_t error) {
+    return hipGetErrorString(error);
+}
+#define checkNcclErrors(expr) do { \
+    auto result = (expr); \
+    CHECK(int(result) == 0) << #expr << nccl_error_string(result); \
+} while (false)
+#else
+#define checkNcclErrors(expr) checkCudaErrors(expr)
+#endif
 
 // Destroys the communicator, reporting a failure instead of raising. Idempotent.
 void nccl_shutdown();
@@ -68,7 +95,7 @@ Python-level scope object is being constructed.
 */
 // Skip the wait only if the communication stream already depends on every
 // producer of the current collective on this device.
-cudaStream_t nccl_stream_begin(bool wait_for_compute = true);
+NcclStream nccl_stream_begin(bool wait_for_compute = true);
 
 /**
 Close out one collective. Takes the operator's input and output because the

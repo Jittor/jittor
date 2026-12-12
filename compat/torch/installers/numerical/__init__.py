@@ -29,6 +29,7 @@ from ...fidelity import Fidelity, register_fidelity, register_api_bindings
 from ....diagnostics import EXPECTED, swallowed
 
 from .batching import vmap
+from .associative_scan import associative_scan
 
 register_fidelity(
     "torch.vmap", vmap, Fidelity.APPROXIMATE,
@@ -1195,18 +1196,39 @@ def _has_compatible_shallow_copy_type(a, b):
         return False
 
 
-def _int_mm(mat1, mat2):
+def _int_mm(mat1, mat2, *, out=None):
     """Exact 2-D integer matrix multiplication (int8/uint8 -> int32)."""
+    if out is None:
+        fast = getattr(jt.core, "_rocm_int_mm", None)
+        if fast is not None:
+            result = fast(mat1, mat2)
+            if result is not None:
+                return result
     if mat1.ndim != 2 or mat2.ndim != 2:
         raise RuntimeError("_int_mm expects 2D matrices, got %dD and %dD" % (mat1.ndim, mat2.ndim))
     if int(mat1.shape[1]) != int(mat2.shape[0]):
         raise RuntimeError(
             "_int_mm shape mismatch: %s vs %s" % (tuple(mat1.shape), tuple(mat2.shape))
         )
+    if out is not None and (_jittor_dtype_name(out.dtype) != "int32"
+                            or out.device != mat1.device
+                            or tuple(out.shape) != (int(mat1.shape[0]), int(mat2.shape[1]))):
+        raise RuntimeError("_int_mm out must have the result shape, int32 dtype and input device")
+    dt1, dt2 = _jittor_dtype_name(mat1.dtype), _jittor_dtype_name(mat2.dtype)
+    if dt1 not in ("int8", "uint8") or dt2 not in ("int8", "uint8") or dt1 != dt2:
+        raise RuntimeError("_int_mm requires matching int8 inputs")
+    if dt1 == "int8":
+        from jittor._runtime.dispatch import select_kernel
+        left = mat1 if mat1._storage_is_contiguous() else mat1.contiguous()
+        right = mat2 if mat2._storage_is_contiguous() else mat2.contiguous()
+        kernel = select_kernel("int8_matmul", left, right, False, False)
+        if kernel is not None:
+            result = kernel(left, right, False, False)
+            return result if out is None else out.copy_(result)
     # float64 has 53 bits of exact integer significand, guaranteeing bit-exact
     # int32 sums for int8/uint8 inner dimensions up to ~5e11 on both CPU and CUDA.
-    out = jt.matmul(mat1.cast("float64"), mat2.cast("float64"))
-    return out.cast("int32")
+    result = jt.matmul(mat1.cast("float64"), mat2.cast("float64")).cast("int32")
+    return result if out is None else out.copy_(result)
 
 
 def _out_dtype(first, second, *args, **kwargs):
@@ -1539,12 +1561,17 @@ def install(ctx):
     # torch._higher_order_ops.out_dtype(dtype, op, *args): eager semantics are
     # "run the op, deliver the result in dtype". torchao names it at module
     # scope.
-    _hops = ctx.registry.ensure("torch._higher_order_ops")
+    _hops = ctx.registry.ensure("torch._higher_order_ops", package=True)
     # `from torch._higher_order_ops.out_dtype import out_dtype` names the
     # submodule; the function lives inside it, as it does upstream.
     _out_dtype_module = ctx.registry.ensure("torch._higher_order_ops.out_dtype")
     _out_dtype_module.out_dtype = _out_dtype
     _hops.out_dtype = _out_dtype_module
+
+    from .scan_batching import bind_tensor_arithmetic
+    bind_tensor_arithmetic(ctx)
+    _scan_module = ctx.registry.ensure("torch._higher_order_ops.associative_scan")
+    _scan_module.associative_scan = associative_scan
 
     import jittor.sparse as _jt_sparse
     from ...namespace import native_module_facade

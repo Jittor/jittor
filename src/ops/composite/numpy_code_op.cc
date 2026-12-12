@@ -192,19 +192,17 @@ void NumpyCodeOp::run() {
             << "numpy_code operand has no allocated buffer:" << var;
     };
 
-#ifdef IS_ACL
-    // On Ascend ACL the numpy callback runs on the HOST, but a Var's mem_ptr is a device
-    // address the host cannot dereference -> migrate every operand to host first (mirrors
-    // fallback_cpu in backends/acl/src/acl_op_exec.cc). Outputs then live in host (cpu) memory
-    // and jittor re-migrates them to device for downstream ACL ops. Gated #ifdef IS_ACL so
-    // the CUDA build (host-accessible managed memory) is unchanged. Unblocks all
-    // jt.numpy_code consumers on NPU (linalg cholesky/inv/svd/eigh/solve/det, MVN, ...).
-    auto _acl_to_host = [](Var* v) {
+#if defined(IS_ACL) || defined(IS_ROCM)
+    // On Ascend ACL and ROCm the numpy callback runs on the HOST (py_converter.h
+    // only switches to CuPy on BackendId::Cuda), so device-allocated operands
+    // must be migrated to host memory before binding DataViews. Outputs then
+    // live in host memory and Jittor migrates them back for downstream device ops.
+    auto _device_to_host = [](Var* v) {
         if (v && v->mem_ptr && v->allocator && v->allocator->is_cuda())
             migrate_to_cpu(v, cpu_allocator);
     };
-    for (auto v : _inputs) _acl_to_host(v);
-    for (auto v : _outputs) _acl_to_host(v);
+    for (auto v : _inputs) _device_to_host(v);
+    for (auto v : _outputs) _device_to_host(v);
     // dout and the forward outputs are elements of _inputs, so the loop above
     // has already migrated them.
 #endif

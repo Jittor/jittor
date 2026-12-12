@@ -538,6 +538,84 @@ void count_fuse(int64_t tt, int start_var_num, const vector<Op*>& ops, const vec
         // too, which the argument above rules out.
         vector<int> component(ops.size());
         for (uint i = 0; i < ops.size(); i++) component[i] = find_father(i);
+
+        // Single-sink expression tree fast path: pack bottom-up, attaching
+        // smaller input groups first to avoid stranding scalar/broadcast leaves.
+        vector<char> tree(ops.size(), 0);
+        vector<int> tree_sinks(ops.size(), 0);
+        for (uint i = 0; i < ops.size(); i++) {
+            if (bounded[i] && component[i] == (int)i && !half_union[i])
+                tree[i] = 1;
+        }
+        for (uint i = 0; i < ops.size(); i++) {
+            int comp = component[i];
+            if (!tree[comp]) continue;
+            Op* op = ops[i];
+            if ((op->type() != OpType::element && op->type() != OpType::broadcast)
+                    || op->outputs().size() != 1) {
+                tree[comp] = 0;
+                continue;
+            }
+            for (auto& e : op->_inputs)
+                if (e.reverse().index < 0) tree[comp] = 0;
+            Var* out = op->outputs().front();
+            if (out->tflag != tt) { tree[comp] = 0; continue; }
+            int inner = 0;
+            bool outer = false;
+            for (auto& e : out->_outputs) {
+                Op* consumer = e.node->op();
+                if (e.index < 0 || !consumer) { tree[comp] = 0; break; }
+                if (consumer->tflag == tt && component[consumer->batch_index_at(tt)] == comp) {
+                    ++inner;
+                    if (!edge_fusable(out, consumer, op, 1)) tree[comp] = 0;
+                } else {
+                    outer = true;
+                }
+            }
+            if (inner > 1 || (inner && outer)) tree[comp] = 0;
+            if (!inner) ++tree_sinks[comp];
+        }
+        for (uint i = 0; i < tree.size(); i++)
+            if (tree_sinks[i] != 1) tree[i] = 0;
+        for (uint i = 0; i < ops.size(); i++) {
+            if (!tree[component[i]]) continue;
+            father[i] = i;
+            group_size[i] = 1;
+        }
+        vector<std::pair<int, Var*>> children;
+        for (auto it = queue.rbegin(); it != queue.rend(); ++it) {
+            int i = *it;
+            if (!tree[component[i]]) continue;
+            children.clear();
+            for (auto& e : ops[i]->_inputs) {
+                Var* input = e.node->var();
+                if (!input || input->tflag != tt) continue;
+                Op* producer = input->input();
+                if (!producer || producer->tflag != tt) continue;
+                int child = producer->batch_index_at(tt);
+                if (component[child] != component[i]) continue;
+                children.emplace_back(find_father(child), input);
+            }
+            std::stable_sort(children.begin(), children.end(), [&](const auto& a, const auto& b) {
+                bool af = a.second->flag(VarFlags::_force_fuse);
+                bool bf = b.second->flag(VarFlags::_force_fuse);
+                if (af != bf) return af;
+                return group_size[a.first] < group_size[b.first];
+            });
+            for (auto& child : children) {
+                int root = child.first;
+                Var* input = child.second;
+                const int merged = group_size[i] + group_size[root];
+                if (merged > fuse_op_hard_limit && !input->flag(VarFlags::_force_fuse)) {
+                    forced_material[input->batch_index_at(tt)] = 1;
+                    continue;
+                }
+                father[root] = i;
+                group_size[i] = merged;
+            }
+            bounded[i] = 0;
+        }
+
         vector<vector<int>> members(ops.size());
         for (uint i = 0; i < ops.size(); i++) {
             if (!bounded[i]) continue;

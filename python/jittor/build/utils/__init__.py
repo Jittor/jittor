@@ -259,12 +259,16 @@ class Logwrapper:
                 m = m()
             text += str(m)
         f = inspect.currentframe()
-        caller = f.f_back.f_back if f is not None and f.f_back is not None else None
-        if caller is not None:
-            info = inspect.getframeinfo(caller)
-            fileline = f"{os.path.basename(info.filename)}:{info.lineno}"
-        else:
-            fileline = "?"
+        caller = None
+        try:
+            caller = f.f_back.f_back if f is not None and f.f_back is not None else None
+            if caller is not None:
+                info = inspect.getframeinfo(caller)
+                fileline = f"{os.path.basename(info.filename)}:{info.lineno}"
+            else:
+                fileline = "?"
+        finally:
+            del f, caller
         if cc and hasattr(cc, "log"):
             cc.log(fileline, level, verbose, text)
         else:

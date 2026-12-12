@@ -348,7 +348,21 @@ NPU_TESTS = (
     "tests/debug/test_kernel_traps.py::TestKernelTraps::test_nan_handling_isfinite_isnan_isinf",
     "tests/ops/test_fusion_correctness.py::TestFusionCorrectness::test_float_comparisons_with_nan",
 )
-ROCM_TESTS = ("tests/backends/rocm/test_rocm.py",)
+ROCM_TESTS = (
+    "tests/backends/rocm/test_rocm.py",
+    "tests/backends/rocm/test_rocm_runtime.py",
+    "tests/backends/rocm/test_rocm_linear_matmul.py",
+    "tests/backends/rocm/test_rocm_convolution.py",
+    "tests/backends/rocm/test_rocm_normalization.py",
+    "tests/backends/rocm/test_rocm_attention.py",
+    "tests/backends/rocm/test_rocm_activations_loss.py",
+    "tests/backends/rocm/test_rocm_reductions_scan.py",
+    "tests/backends/rocm/test_rocm_pooling.py",
+    "tests/backends/rocm/test_rocm_grid_sample.py",
+    "tests/backends/rocm/test_rocm_indexing_storage.py",
+    "tests/backends/rocm/test_rocm_linalg_optim.py",
+    "compat/tests/torch/test_torch_rocm_vision_conv.py",
+)
 MPI_TESTS = (
     "tests/backends/comm/mpi/test_mpi.py",
     "tests/backends/comm/mpi/test_mpi_batchnorm.py",

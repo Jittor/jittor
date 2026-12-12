@@ -10,8 +10,10 @@ from _helpers import capability
 
 
 @unittest.skipUnless(
-    capability.check_accelerator("cuda", backend=jt).enabled and int(jt.world_size) >= 2,
-    "requires the multi-rank NCCL nox gate",
+    int(jt.world_size) >= 2
+    and any(capability.check_accelerator(name, backend=jt).enabled for name in ("cuda", "rocm"))
+    and jt.compile_extern.nccl_ops is not None,
+    "requires a multi-rank NCCL or RCCL launch",
 )
 class TestNativeCollectives(unittest.TestCase):
     @jt.flag_scope(use_cuda=1, use_parallel_op_compiler=0, backend_fallback="error")
@@ -93,8 +95,42 @@ class TestNativeCollectives(unittest.TestCase):
         self.assertEqual(jt.core.backend_fallback_count(), before)
 
     @jt.flag_scope(use_cuda=1, use_parallel_op_compiler=0, backend_fallback="error")
+    @unittest.skipUnless(capability.check_accelerator("cuda", backend=jt).enabled,
+                         "collective graph replay has CUDA coverage")
     def test_grouped_all_reduce_producers_consumers_and_graph_replay(self):
         self._grouped_replay()
+
+    @jt.flag_scope(use_cuda=1, use_parallel_op_compiler=0, backend_fallback="error")
+    def test_grouped_all_reduce_reuses_ready_event(self):
+        ops = jt.compile_extern.nccl_ops
+        rank, world = int(jt.rank), int(jt.world_size)
+        device = jt.current_device()
+        count = lambda: jt.core._cuda_stream_dependency_count(1, device)
+        self.assertNotEqual(jt.core._cuda_stream_handle(1, device), 0)
+        before = jt.core.backend_fallback_count()
+        # Several independently produced inputs become ready before one
+        # grouped operator runs. They need one compute-ready event per group,
+        # not one per member, and one join when the whole group completes.
+        # No host synchronization between producers and consumers: a missing
+        # wait would expose stale inputs or outputs on the device.
+        for iteration in range(5):
+            base = np.arange(4096, dtype='float32')
+            inputs = [jt.array(base + rank + i + iteration).cuda(0).stop_grad()
+                      for i in range(4)]
+            produced = [value * 2 for value in inputs]
+            produced.insert(2, jt.empty((0,), dtype='float32').cuda(0).stop_grad())
+            jt.sync_all(True)
+            started = count()
+            outputs = ops.nccl_all_reduce_many(produced)
+            consumers = [value * 3 + 1 for value in outputs if value.numel()]
+            jt.sync(consumers, False, False)
+            self.assertEqual(count() - started, 2)
+            self.assertFalse(jt.core._cuda_stream_join_pending(1, device))
+            for i, output in enumerate(consumers):
+                expected = 6 * (world*(base+i+iteration) + world*(world-1)//2) + 1
+                np.testing.assert_array_equal(output.numpy(), expected)
+            self.assertEqual(outputs[2].numel(), 0)
+        self.assertEqual(jt.core.backend_fallback_count(), before)
 
     @jt.flag_scope(use_cuda=1, use_parallel_op_compiler=0, backend_fallback="error")
     def test_grouped_native_mean_and_its_gradient(self):
@@ -126,6 +162,8 @@ class TestNativeCollectives(unittest.TestCase):
         np.testing.assert_array_equal(output.numpy(), np.full((16,), total))
 
     @jt.flag_scope(use_cuda=1, use_parallel_op_compiler=0, backend_fallback="error")
+    @unittest.skipUnless(capability.check_accelerator("cuda", backend=jt).enabled,
+                         "collective graph replay has CUDA coverage")
     def test_deferred_buckets_retain_inputs_outputs_and_replay(self):
         ops = jt.compile_extern.nccl_ops
         rank, world = int(jt.rank), int(jt.world_size)
@@ -189,6 +227,8 @@ class TestNativeCollectives(unittest.TestCase):
         np.testing.assert_array_equal(output.numpy(), np.full((16,), total))
 
     @jt.flag_scope(use_cuda=1, use_parallel_op_compiler=0, backend_fallback="error")
+    @unittest.skipUnless(capability.check_accelerator("cuda", backend=jt).enabled,
+                         "collective graph replay has CUDA coverage")
     def test_grouped_broadcast_dtypes_replay_and_each_input_gradient(self):
         ops = jt.compile_extern.nccl_ops
         rank, world = int(jt.rank), int(jt.world_size)
@@ -234,6 +274,8 @@ class TestNativeCollectives(unittest.TestCase):
         self.assertEqual(jt.core.backend_fallback_count(), before)
 
     @jt.flag_scope(use_cuda=1, use_parallel_op_compiler=0, backend_fallback="error")
+    @unittest.skipUnless(capability.check_accelerator("cuda", backend=jt).enabled,
+                         "collective graph replay has CUDA coverage")
     def test_grouped_boolean_broadcast_mixed_empty_and_graph_replay(self):
         ops = jt.compile_extern.nccl_ops
         rank, world = int(jt.rank), int(jt.world_size)

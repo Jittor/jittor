@@ -1000,6 +1000,13 @@ _SPARSE_CSR_LAYOUT = layout("sparse_csr")
 _SPARSE_CSC_LAYOUT = layout("sparse_csc")
 _SPARSE_BSR_LAYOUT = layout("sparse_bsr")
 _SPARSE_BSC_LAYOUT = layout("sparse_bsc")
+_SPARSE_LAYOUTS = {
+    "sparse_coo": _SPARSE_COO_LAYOUT,
+    "sparse_csr": _SPARSE_CSR_LAYOUT,
+    "sparse_csc": _SPARSE_CSC_LAYOUT,
+    "sparse_bsr": _SPARSE_BSR_LAYOUT,
+    "sparse_bsc": _SPARSE_BSC_LAYOUT,
+}
 _JAGGED_LAYOUT = layout("jagged")
 
 
@@ -1031,6 +1038,10 @@ def _check_to_pybool(cond):
 #: on first use: a KV-cache update or a RoPE half swap, a hundred a decode
 #: token, built without the eight Python frames between here and the ops.
 _FAST_CAT = None
+if jt.compiler.has_rocm:
+    from jittor.backends.rocm.decode_fast import cat2 as _ROCM_CAT2
+else:
+    _ROCM_CAT2 = None
 
 
 def _bind_fast_cat():
@@ -1042,6 +1053,8 @@ def _bind_fast_cat():
 
 
 _EFFECTIVE_AUTOCAST_DEVICE = None
+from jittor._runtime import dispatch as _cat_dispatch
+_CAT_TRY_DISPATCH = _cat_dispatch.try_dispatch
 
 
 def cat(tensors, dim=0, out=None, axis=None):
@@ -1066,7 +1079,9 @@ def _cat_impl(tensors, dim=0, out=None, axis=None):
             fused = try_dispatch("nn.neox_rope_concat.inference", *tensors)
             if fused is not None:
                 return fused
-        if (jt.flags.use_cuda and type(tensors) in (list, tuple) and len(tensors) == 2
+        if ((_cat_dispatch.try_dispatch is not _CAT_TRY_DISPATCH
+                or _cat_dispatch._is_registered("tensor.cat_exclusive_cumprod"))
+                and jt.flags.use_cuda and type(tensors) in (list, tuple) and len(tensors) == 2
                 and isinstance(tensors[0], jt.Var) and isinstance(tensors[1], jt.Var)
                 and tensors[0].ndim > 0 and -tensors[0].ndim <= dim < tensors[0].ndim
                 and tensors[0].shape[dim] == 1 and tensors[0].is_stop_grad()):
@@ -1075,7 +1090,13 @@ def _cat_impl(tensors, dim=0, out=None, axis=None):
             fused = try_dispatch("tensor.cat_exclusive_cumprod", tensors[0], tensors[1], dim)
             if fused is not None:
                 return fused
-        fast = (_FAST_CAT or _bind_fast_cat())(tensors, dim)
+        native_cat = _FAST_CAT or _bind_fast_cat()
+        if (_ROCM_CAT2 is not None and type(tensors) in (list, tuple)
+                and len(tensors) == 2):
+            direct = _ROCM_CAT2(tensors, dim)
+            if direct is not None:
+                return _maybe_tag_rotate_half(direct, tensors, dim)
+        fast = native_cat(tensors, dim)
         if fast is not NotImplemented:
             if jt.flags.no_grad and fast.is_stop_grad():
                 return _maybe_tag_rotate_half(fast, tensors, dim)
@@ -1676,6 +1697,9 @@ def install_methods(ctx):
     from ...amp import _autocast_state
     from .method_api import _BINARY_APIS, _FAST_BINARY_OPERATORS
 
+    if jt.compiler.has_rocm:
+        from jittor.backends.rocm.kernels.rope import bind_eager
+        bind_eager(Var)
     g.cat = g.concat = g.concatenate = jt.core._compat_eager_arithmetic(
         Var, tuple(_BINARY_APIS[name] for name in _FAST_BINARY_OPERATORS[:6]),
         _autocast_state.order, cat)

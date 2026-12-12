@@ -179,6 +179,9 @@ struct VarHolder {
     bool reanchor_views_to_flat(VarHolder* flat);
     HolderLink holder_link;
     HolderLink pending_link;
+    // Intrusive membership in this Var's live holder set.
+    VarHolder** var_owner_link = nullptr;
+    VarHolder* var_owner_next = nullptr;
     // Set when this holder is a view of another one; see VarView.
     VarView* view = nullptr;
     // Head of the list of views onto this holder, so that destruction can tell
@@ -207,8 +210,20 @@ struct VarHolder {
     ArrayArgs fetch_sync();
     ArrayArgs read_array(bool weak_sync);
 
-    inline void release_holder() {var->holder = nullptr;}
-    inline void own_holder() {var->holder = this;}
+    inline void release_holder() {
+        if (!var_owner_link) return;
+        *var_owner_link = var_owner_next;
+        if (var_owner_next) var_owner_next->var_owner_link = var_owner_link;
+        var_owner_link = nullptr;
+        var_owner_next = nullptr;
+    }
+    inline void own_holder() {
+        if (var_owner_link) return;
+        var_owner_link = &var->holder;
+        var_owner_next = var->holder;
+        if (var_owner_next) var_owner_next->var_owner_link = &var_owner_next;
+        var->holder = this;
+    }
     inline void track_pending() {
         if (var && !var->is_finished() && holder_link.linked() && !pending_link.linked())
             runtime_holder_state().mark_pending(holder_link, pending_link, this);
@@ -254,6 +269,8 @@ struct VarHolder {
             var->set_flag(VarFlags::_placement_published);
             v->var->set_flag(VarFlags::_placement_published);
         }
+        release_holder();
+        v->release_holder();
         std::swap(var, v->var);
         own_holder(); v->own_holder();
         track_pending(); v->track_pending();

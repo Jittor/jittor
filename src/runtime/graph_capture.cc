@@ -22,6 +22,7 @@
 #include "ops/composite/tape_op.h"
 #include "ops/composite/device_copy_op.h"
 #include "ops/composite/where_op.h"
+#include "ops/composite/indexed_storage_write_op.h"
 #include "core/executor.h"
 #include <cstring>
 #include <limits>
@@ -42,6 +43,7 @@ static std::unordered_map<int64, vector<Allocation>> held_by_graph;
 struct GraphLeaves {
     vector<VarPtr> vars;
     vector<void*> addresses;
+    vector<VarPtr> mutated_targets;
 };
 static std::unordered_map<int64, GraphLeaves> leaves_by_graph;
 
@@ -399,8 +401,10 @@ void step_shape_prefix_release(int64 token) {
 
 vector<Var*> graph_capture_held_vars() {
     vector<Var*> roots;
-    for (const auto& item : leaves_by_graph)
+    for (const auto& item : leaves_by_graph) {
         for (const auto& value : item.second.vars) roots.push_back(value.ptr);
+        for (const auto& value : item.second.mutated_targets) roots.push_back(value.ptr);
+    }
     auto prefix_roots = [&](const HostPrefix& prefix) {
         for (const auto& value : prefix.root_owners) roots.push_back(value.ptr);
     };
@@ -414,6 +418,7 @@ vector<Var*> graph_capture_held_vars() {
 void graph_bind_leaves(int64 graph, const vector<VarHolder*>& roots) {
     GraphLeaves leaves;
     std::unordered_set<Var*> seen;
+    std::unordered_set<Op*> seen_ops;
     vector<Var*> stack;
     for (auto* holder : roots)
         if (seen.insert(holder->var).second) stack.push_back(holder->var);
@@ -429,10 +434,26 @@ void graph_bind_leaves(int64 graph, const vector<VarHolder*>& roots) {
             leaves.addresses.push_back(v->mem_ptr);
             continue;
         }
-        for (Var* in : op->inputs())
-            if (seen.insert(in).second) stack.push_back(in);
+        if (seen_ops.insert(op).second) {
+            if (auto* store = dynamic_cast<IndexedStorageWriteOp*>(op)) {
+                if (store->x) leaves.mutated_targets.emplace_back(store->x);
+            }
+            for (Var* in : op->inputs())
+                if (seen.insert(in).second) stack.push_back(in);
+        }
     }
     leaves_by_graph[graph] = std::move(leaves);
+}
+
+void graph_note_mutated_storage(int64 graph) {
+    auto found = leaves_by_graph.find(graph);
+    if (found == leaves_by_graph.end()) return;
+    const auto& leaves = found->second;
+    for (const auto& target : leaves.mutated_targets) {
+        target.ptr->note_storage_mutation();
+        if (target.ptr->autograd_alias && target.ptr->autograd_alias->version)
+            ++*target.ptr->autograd_alias->version;
+    }
 }
 
 bool graph_leaves_moved(int64 graph) {
@@ -543,15 +564,17 @@ bool graph_capture_begin_host_prefix(const vector<VarHolder*>& roots, bool dynam
 }
 
 int64 graph_capture_end() {
-    graph_capture_recording = false;
     int64 graph;
     try {
+        // Let the backend report why recording failed while refusal is active.
         graph = reinterpret_cast<int64>(backend_graph_capture_end());
     } catch (...) {
+        graph_capture_recording = false;
         recording_host_prefix.reset();
         auto held = end_capture_hold();
         throw;
     }
+    graph_capture_recording = false;
     if (graph_capture_saw_host_work && graph_capture_refusal_reason.empty())
         graph_capture_refusal_reason = "host work ran inside the recording";
     if (graph && graph_capture_saw_host_work) {
@@ -608,6 +631,7 @@ bool graph_launch_host_prefix(int64 graph) {
     note_graph_launch_begin();
     backend_graph_launch(reinterpret_cast<void*>(graph));
     note_graph_launch_end();
+    graph_note_mutated_storage(graph);
     int dev = current_device();
     if (dev >= 0 && dev < 64)
         backend_compute_stream_release(1ull << dev);
@@ -631,6 +655,7 @@ void graph_launch(int64 graph) {
         note_graph_launch_begin();
         backend_graph_launch(reinterpret_cast<void*>(graph));
         note_graph_launch_end();
+        graph_note_mutated_storage(graph);
         int dev = current_device();
         if (dev >= 0 && dev < 64)
             backend_compute_stream_release(1ull << dev);
@@ -665,6 +690,8 @@ bool constant_fold_pure_op(Op* op) {
         "index", "concat", "contiguous", "clone", "copy", "fuse_transpose",
         "where", "cub_where", "cub_sort", "cub_cumsum", "cublas_matmul",
         "cublas_batched_matmul", "cublas_acc_matmul",
+        "hipblas_matmul", "hipblas_batched_matmul", "hipblas_linear_bias",
+        "rocprim_cumsum", "rocm_arg_reduce",
         "fast_cat2", "fast_cat_n", "fast_layer_norm", "fast_rms_norm",
         "fast_silu", "reinterpret_view", "safe_clip", "stack_scalars",
         "arg_reduce", "cub_arg_reduce"

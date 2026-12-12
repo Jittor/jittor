@@ -114,7 +114,24 @@ void ReindexOp::jit_prepare(JK& jk) {
         jk << "«Te" << JK::dec(i) << ':' << extras[i]->dtype();
     }
     if (wrap_neg) jk << "«WRAP_NEG=1";
-    if (check_bounds) jk << "«CHECK_BOUNDS=1";
+    if (check_bounds) {
+        uint64_t in_bounds = 0;
+        if (execution_backend() == BackendId::Rocm) {
+            // A bare output coordinate already lies in [0, output extent).
+            // Encode the proof in the JIT key: other calls with the same
+            // index expression can have a larger output extent.
+            for (uint d = 0; d < indexes.size(); ++d) {
+                for (uint a = 0; a < y->shape.size(); ++a) {
+                    if (indexes[d] == "i" + S(a) && y->shape[a] >= 0
+                            && y->shape[a] <= x->shape[d]) {
+                        in_bounds |= uint64_t(1) << d;
+                        break;
+                    }
+                }
+            }
+        }
+        jk << "«CHECK_BOUNDS=1«IN_BOUNDS=" << JK::hex(in_bounds);
+    }
 }
 
 #else // JIT
@@ -142,7 +159,13 @@ void ReindexOp::jit_run() {
         auto yid = index_t(0) @for(d, 0, YDIM, + i@d * ystride@d);
         @for(d, 0, XDIM, int64 xid_raw@d = int64(@expand_macro(INDEX@d));)
         @if(@is_def(CHECK_BOUNDS) && @is_def(JIT_cuda),
-            @for(d, 0, XDIM, index_t xid@d = index_t(jittor::bounded_index(xid_raw@d, int64(xshape@d), @d, device_fault));)
+            @for(d, 0, XDIM,
+                @if(IN_BOUNDS>>d&1,
+                    index_t xid@d = index_t(xid_raw@d);
+                ,
+                    index_t xid@d = index_t(jittor::bounded_index(xid_raw@d, int64(xshape@d), @d, device_fault));
+                )
+            )
         ,
             @if(@is_def(WRAP_NEG), @for(d, 0, XDIM, if (xid_raw@d < 0) xid_raw@d += int64(xshape@d);))
             @for(d, 0, XDIM, index_t xid@d = index_t(xid_raw@d);)

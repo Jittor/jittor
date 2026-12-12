@@ -26,6 +26,14 @@
 #include <unistd.h>
 #endif
 
+#ifdef IS_ROCM
+#include <hip/hip_runtime.h>
+#include <hip/hiprtc.h>
+#include <sys/stat.h>
+
+#include "ops/composite/index_op.h"
+#endif
+
 #include "bindings/pyjt/gil.h"
 #include "codegen/op_compiler.h"
 #include "core/fused_op.h"
@@ -48,12 +56,15 @@
 #include "runtime/profiler/step_trace.h"
 #include "utils/cache_compile.h"
 #include "utils/flags.h"
+#ifdef IS_ROCM
+#include "utils/hash.h"
+#endif
 
 namespace jittor {
 
 DEFINE_FLAG(int, use_nvrtc, 1,
-    "Compile eligible CUDA fused elementwise kernels in-process with NVRTC "
-    "instead of invoking nvcc (1=enabled, 0=disabled).");
+    "Compile eligible accelerator fused elementwise kernels in-process with NVRTC/HIPRTC "
+    "instead of invoking the external compiler (1=enabled, 0=disabled).");
 
 DECLARE_FLAG(string, nvcc_path);
 DECLARE_FLAG(string, cache_path);
@@ -301,6 +312,71 @@ static NvrtcApi& nvrtc_api() {
     return *api;
 }
 
+#elif defined(IS_ROCM)
+struct HiprtcApi {
+    void* handle = nullptr;
+    bool available = false;
+    std::string version;
+    decltype(&hiprtcVersion) version_fn = nullptr;
+    decltype(&hiprtcCreateProgram) create = nullptr;
+    decltype(&hiprtcDestroyProgram) destroy = nullptr;
+    decltype(&hiprtcCompileProgram) compile = nullptr;
+    decltype(&hiprtcGetProgramLogSize) log_size = nullptr;
+    decltype(&hiprtcGetProgramLog) log = nullptr;
+    decltype(&hiprtcGetCodeSize) code_size = nullptr;
+    decltype(&hiprtcGetCode) code = nullptr;
+    std::mutex compile_mu;
+};
+
+static HiprtcApi& hiprtc_api() {
+    static HiprtcApi api;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        api.handle = dlopen("libhiprtc.so", RTLD_LAZY | RTLD_LOCAL);
+        if (!api.handle) api.handle = dlopen("libgalaxyhip.so", RTLD_LAZY | RTLD_LOCAL);
+        auto load = [&](auto& fn, const char* name) {
+            fn = reinterpret_cast<typename std::remove_reference<decltype(fn)>::type>(
+                dlsym(api.handle ? api.handle : RTLD_DEFAULT, name));
+            return fn != nullptr;
+        };
+        if (!load(api.version_fn, "hiprtcVersion") || !load(api.create, "hiprtcCreateProgram") ||
+            !load(api.destroy, "hiprtcDestroyProgram") || !load(api.compile, "hiprtcCompileProgram") ||
+            !load(api.log_size, "hiprtcGetProgramLogSize") || !load(api.log, "hiprtcGetProgramLog") ||
+            !load(api.code_size, "hiprtcGetCodeSize") || !load(api.code, "hiprtcGetCode")) return;
+        int major = 0, minor = 0, runtime = 0;
+        if (api.version_fn(&major, &minor) != HIPRTC_SUCCESS || hipRuntimeGetVersion(&runtime) != hipSuccess)
+            return;
+        Dl_info info{};
+        struct stat st{};
+        if (!dladdr(reinterpret_cast<void*>(api.compile), &info) || !info.dli_fname || stat(info.dli_fname, &st))
+            return;
+        api.version = std::to_string(major) + "." + std::to_string(minor) + ":" +
+            std::to_string(runtime) + ":" + std::to_string(st.st_size) + ":" + std::to_string(st.st_mtime);
+        api.available = true;
+    });
+    return api;
+}
+
+// Compilation workers may have a different thread-local default device.
+// Require homogeneous visible devices so snapshots always target the same ISA.
+static const std::string& detect_hip_arch() {
+    static const std::string arch = []() -> std::string {
+        int count = 0;
+        if (hipGetDeviceCount(&count) != hipSuccess || count <= 0) return {};
+        std::string result;
+        for (int d = 0; d < count; ++d) {
+            hipDeviceProp_t prop{};
+            if (hipGetDeviceProperties(&prop, d) != hipSuccess || prop.warpSize != 64) return {};
+            if (d == 0) result = prop.gcnArchName;
+            else if (result != prop.gcnArchName) return {};
+        }
+        return result;
+    }();
+    return arch;
+}
+#endif
+
+#if (defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)) || defined(IS_ROCM)
 static NvrtcDType to_nvrtc_dtype(NanoString ns) {
     if (ns == ns_float32) return NvrtcDType::F32;
     if (ns == ns_float64) return NvrtcDType::F64;
@@ -417,6 +493,82 @@ static bool binary_op_supported(NanoString op, NvrtcDType tx, NvrtcDType ty, Nvr
     return false;
 }
 
+#ifdef IS_ROCM
+static bool hiprtc_narrow_int(NvrtcDType dtype) {
+    return dtype == NvrtcDType::I8 || dtype == NvrtcDType::U8;
+}
+
+static bool hiprtc_unary_supported(NanoString op, NvrtcDType tx, NvrtcDType ty) {
+    if (op == ns_cast) {
+        // Keep direct half/integer conversions with hipcc. The HIP half
+        // constructors/conversion operators need not go through float.
+        return (!is_half_dtype(tx) && !is_half_dtype(ty)) || tx == ty ||
+            tx == NvrtcDType::F32 || ty == NvrtcDType::F32 ||
+            (is_half_dtype(tx) && is_half_dtype(ty));
+    }
+    if (op == ns_logical_not) return ty == NvrtcDType::BOOL;
+    if (op == ns_isnan || op == ns_isinf || op == ns_isfinite)
+        // fp_class_compute.h widens both HIP half types to float for its
+        // integer bit tests. Widening preserves the original FP class.
+        return (tx == NvrtcDType::F32 || is_half_dtype(tx)) && ty == NvrtcDType::BOOL;
+    // These hipcc expressions can leave an int temporary in a fused loop.
+    if (hiprtc_narrow_int(ty) && (op == ns_abs || op == ns_negative || op == ns_bitwise_not))
+        return false;
+    if (tx == ty && (op == ns_abs || op == ns_relu || op == ns_conj ||
+                     (op == ns_negative && tx != NvrtcDType::BOOL) ||
+                     (op == ns_bitwise_not && !is_float_dtype(tx)))) return true;
+    if (tx != NvrtcDType::F32 && !is_half_dtype(tx)) return false;
+    if (op == ns_round_int || op == ns_floor_int || op == ns_ceil_int)
+        return tx == NvrtcDType::F32 && (ty == NvrtcDType::I32 || ty == NvrtcDType::I64);
+    // FP16OpType computes the same-type transcendental operations in
+    // float, except for FP16 log/exp/sqrt which use native half intrinsics.
+    // Keep narrow sigmoid (whose clamp uses half min) on the external
+    // compiler until its NaN semantics are matched. For a widened FP32
+    // result, FP16OpType selects the common FP32 table and casts the input
+    // to float before evaluation.
+    if (tx == ty && is_half_dtype(tx))
+        return op != ns_sigmoid && unary_op_supported(op, tx, ty);
+    return ty == NvrtcDType::F32 && unary_op_supported(op, tx, ty);
+}
+
+static bool hiprtc_binary_supported(NanoString op, NvrtcDType tx, NvrtcDType ty, NvrtcDType tz) {
+    if (op == ns_logical_and || op == ns_logical_or || op == ns_logical_xor) return true;
+    if (op == ns_less || op == ns_less_equal || op == ns_greater ||
+        op == ns_greater_equal || op == ns_equal || op == ns_not_equal) {
+        // The hipcc narrow comparison table can round a mixed operand to
+        // half before comparing. Do not use the ordinary C++ promotion there.
+        return tx == ty || (!is_half_dtype(tx) && !is_half_dtype(ty));
+    }
+    // hipcc's fused intermediates use auto. If C++ integral promotion is
+    // wider than the declared result, the next op can observe the promoted
+    // value (e.g. uint8(255) + 3 followed by an int32 cast gives 258).
+    const bool narrows_promoted_int = hiprtc_narrow_int(tz) ||
+        (tz == NvrtcDType::I32 && (tx == NvrtcDType::I64 || ty == NvrtcDType::I64));
+    if (op == ns_add || op == ns_subtract || op == ns_multiply) {
+        if (narrows_promoted_int) return false;
+        if (tz == NvrtcDType::BOOL) return tx == ty && op != ns_subtract;
+        if (is_half_dtype(tz))
+            return hiprtc_unary_supported(ns_cast, tx, tz) &&
+                   hiprtc_unary_supported(ns_cast, ty, tz);
+        return tz == NvrtcDType::F32 || (!is_float_dtype(tx) && !is_float_dtype(ty));
+    }
+    if (op == ns_divide) return tz == NvrtcDType::F32;
+    if (op == ns_pow) return tx == NvrtcDType::F32 && ty == tx && tz == tx;
+    if (op == ns_maximum || op == ns_minimum)
+        return !is_half_dtype(tz) || (tx == tz && ty == tz);
+    if (op == ns_bitwise_and || op == ns_bitwise_or || op == ns_bitwise_xor)
+        return !narrows_promoted_int && (tz != NvrtcDType::BOOL || (tx == tz && ty == tz));
+    // Unlike most arithmetic, C++ shifts take their result width from
+    // the left operand, not the common promoted type. Only admit shifts
+    // for which the shared emitter cannot change either operand's type.
+    if (op == ns_left_shift || op == ns_right_shift)
+        return tx == ty && ty == tz && (tz == NvrtcDType::I32 || tz == NvrtcDType::I64);
+    if (op == ns_mod || op == ns_fmod || op == ns_floor_divide)
+        return tz != NvrtcDType::BOOL && !is_half_dtype(tz);
+    return false;
+}
+#endif
+
 // Convert expression of dtype `src` to `dst` in storage C type.
 static std::string emit_cast(const std::string& expr, NvrtcDType src, NvrtcDType dst) {
     if (src == dst) return expr;
@@ -464,6 +616,14 @@ static std::string emit_unary_expr(NanoString op, const std::string& x, NvrtcDTy
     if (op == ns_cast) return emit_cast(x, tx, ty);
     if (op == ns_conj) return emit_cast(x, tx, ty);
     if (op == ns_logical_not) return "(unsigned char)(!" + emit_as_bool(x, tx) + ")";
+#ifdef IS_ROCM
+    // Same bit tests as the hipcc fp_class_compute.h helpers, including NaNs
+    // with either sign and subnormal finite values.
+    if (op == ns_isnan || op == ns_isinf || op == ns_isfinite) {
+        const char* cmp = op == ns_isnan ? " > " : op == ns_isinf ? " == " : " < ";
+        return "((__float_as_uint(" + emit_as_float(x, tx) + ") & 0x7fffffffu)" + cmp + "0x7f800000u)";
+    }
+#endif
     if (op == ns_bitwise_not) {
         if (ty == NvrtcDType::BOOL) return "(unsigned char)(!" + emit_as_bool(x, tx) + ")";
         return "((" + std::string(storage_ctype(ty)) + ")(~(" + emit_cast(x, tx, ty) + ")))";
@@ -517,6 +677,14 @@ static std::string emit_unary_expr(NanoString op, const std::string& x, NvrtcDTy
         return emit_from_float(res, ty);
     };
 
+#ifdef IS_ROCM
+    if (tx == NvrtcDType::F16 && ty == tx) {
+        // Do not substitute float opmath for the HIP half intrinsics: it
+        // can change rounding and lower to a different device routine.
+        const char* fn = op == ns_exp ? "hexp" : op == ns_log ? "hlog" : op == ns_sqrt ? "hsqrt" : nullptr;
+        if (fn) return std::string("__half_as_ushort(") + fn + "(__ushort_as_half(" + x + ")))";
+    }
+#endif
     if (op == ns_exp) return math_fn("expf", "exp");
     if (op == ns_log) return math_fn("logf", "log");
     if (op == ns_log1p) return math_fn("log1pf", "log1p");
@@ -590,12 +758,27 @@ static std::string emit_binary_expr(
     }
     auto emit_arith = [&](const char* sym) -> std::string {
         if (is_half_dtype(tz)) {
+#ifdef IS_ROCM
+            // FP16OpType casts mixed operands to the result's half type
+            // before the arithmetic, not just the result afterwards.
+            std::string a = emit_as_float(emit_cast(x, tx, tz), tz);
+            std::string b = emit_as_float(emit_cast(y, ty, tz), tz);
+#else
             std::string a = emit_as_float(x, tx);
             std::string b = emit_as_float(y, ty);
+#endif
             return emit_from_float("((" + a + ") " + sym + " (" + b + "))", tz);
         }
         std::string a = emit_cast(x, tx, tz);
         std::string b = emit_cast(y, ty, tz);
+#ifdef IS_ROCM
+        if (op != ns_divide && !is_half_dtype(tx) && !is_half_dtype(ty)) {
+            // The non-half add/sub/mul table uses C++ operand promotions
+            // before conversion to the destination, unlike divide.
+            a = x;
+            b = y;
+        }
+#endif
         return "((" + std::string(storage_ctype(tz)) + ")((" + a + ") " + sym + " (" + b + ")))";
     };
     if (op == ns_add) return emit_arith("+");
@@ -627,12 +810,14 @@ static std::string emit_binary_expr(
         if (tz == NvrtcDType::F32) {
             const std::string f32_exp = emit_as_float(y, ty);
             const std::string f32_base = emit_as_float(x, tx);
+#ifndef IS_ROCM
             if (tx == NvrtcDType::F32) {
                 const std::string base = emit_as_double(x, tx);
                 return "((" + f32_exp + " == 2.0f) ? __fmul_rn(" + f32_base + ", " + f32_base
                     + ") : ((" + f32_exp + " == 3.0f) ? (float)(" + base + " * " + base
                     + " * " + base + ") : _jt_signed_pow_f32(" + f32_base + ", " + f32_exp + ")))";
             }
+#endif
             return "_jt_signed_pow_f32(" + f32_base + ", " + f32_exp + ")";
         }
         // Match common_op_type_cuda_map: float64 and integer pow compute in double then cast to tz
@@ -704,6 +889,7 @@ static std::string emit_binary_expr(
     return emit_cast(x, tx, tz);
 }
 
+#ifndef IS_ROCM
 static int detect_device_sm_arch(int device_id) {
     auto& api = nvrtc_api();
     if (api.available && api.cuDeviceGet && device_id >= 0) {
@@ -749,6 +935,8 @@ static int detect_sm_arch() {
     return 0;
 }
 
+#endif
+
 static std::string extract_math_policy(const std::string& jit_key) {
     for (const auto& kv : parse_jit_keys(jit_key)) {
         if (kv.first == "JIT_cuda_math") return kv.second;
@@ -756,7 +944,27 @@ static std::string extract_math_policy(const std::string& jit_key) {
     return runtime_flag_cuda_kernel_math();
 }
 
-static const char* kNvrtcPrelude = R"CUDA(
+#ifdef IS_ROCM
+static const char* kRtcConversions = R"HIP(
+#include <hip/hip_fp16.h>
+#include <hip/hip_bfloat16.h>
+__device__ __forceinline__ float _jt_f16_to_f32(unsigned short h) {
+    return __half2float(__ushort_as_half(h));
+}
+__device__ __forceinline__ unsigned short _jt_f32_to_f16(float f) {
+    return __half_as_ushort(__float2half_rn(f));
+}
+__device__ __forceinline__ float _jt_bf16_to_f32(unsigned short b) {
+    hip_bfloat16 h;
+    h.data = b;
+    return float(h);
+}
+__device__ __forceinline__ unsigned short _jt_f32_to_bf16(float f) {
+    return hip_bfloat16(f).data;
+}
+)HIP";
+#else
+static const char* kRtcConversions = R"CUDA(
 __device__ __forceinline__ float _jt_f16_to_f32(unsigned short h) {
     float f;
     asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
@@ -783,7 +991,9 @@ __device__ __forceinline__ unsigned short _jt_f32_to_bf16(float f) {
     return (unsigned short)((bits + 0x7fffu + lsb) >> 16);
 #endif
 }
-__device__ __forceinline__ float _jt_max_f32(float a, float b) {
+)CUDA";
+#endif
+static const char* kNvrtcPrelude = R"CUDA(__device__ __forceinline__ float _jt_max_f32(float a, float b) {
     return ((a > b) | (a != a)) ? a : b;
 }
 __device__ __forceinline__ float _jt_min_f32(float a, float b) {
@@ -859,11 +1069,19 @@ __device__ __forceinline__ long long _jt_floor_div_i64(long long x, long long y)
 }
 __device__ __forceinline__ int _jt_floor_mod_i32(int x, int y) {
     if (y == 0 || y == -1) return 0;
+#if defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__
+    unsigned int mask = (unsigned int)y - 1;
+    if (y > 0 && !(y & mask)) return (int)((unsigned int)x & mask);
+#endif
     int r = x % y;
     return r + (int)(r != 0 && ((r < 0) != (y < 0))) * y;
 }
 __device__ __forceinline__ long long _jt_floor_mod_i64(long long x, long long y) {
     if (y == 0 || y == -1) return 0;
+#if defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__
+    unsigned long long mask = (unsigned long long)y - 1;
+    if (y > 0 && !(y & mask)) return (long long)((unsigned long long)x & mask);
+#endif
     long long r = x % y;
     return r + (long long)(r != 0 && ((r < 0) != (y < 0))) * y;
 }
@@ -881,20 +1099,44 @@ __device__ __forceinline__ long long _jt_fmod_i64(long long x, long long y) {
 static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCompileSnapshot* out) {
     if (!use_nvrtc || profiler_enable || jit_search_kernel) return false;
     if (!fop || fop->ops.empty() || fop->ops.size() > 128 || fop->vars.size() > 128) return false;
+#ifdef IS_ROCM
+    if (fop->execution_backend() != BackendId::Rocm || !hiprtc_api().available ||
+        detect_hip_arch().empty()) return false;
+    if ((jit_key ? extract_math_policy(*jit_key) : runtime_flag_cuda_kernel_math()) != "strict") return false;
+#else
     if (fop->execution_backend() != BackendId::Cuda) return false;
     if (!nvrtc_api().available) return false;
+#endif
 
-    // Loop options: allow empty or only CPU-specific "FLAGS: -O3 "
+    bool use_fixed_shapes = false;
+    // Do not bypass tuning choices or user compiler flags. ROCm capture can
+    // request compile_shapes for strided elementwise kernels; keep the shape
+    // key and specialize its coordinate divisions just as hipcc would.
     if (jit_key && !jit_key->empty()) {
         for (const auto& kv : parse_jit_keys(*jit_key)) {
-            if (kv.first == "shapes") return false;
-            if (kv.first == "choices" && !kv.second.empty() && kv.second != "FLAGS: -O3 :1,")
+            if (kv.first == "shapes") {
+#ifdef IS_ROCM
+                use_fixed_shapes = true;
+#else
                 return false;
+#endif
+            }
+            if (kv.first == "choices" && !kv.second.empty() && kv.second != "FLAGS: -O3 :1,") {
+#ifdef IS_ROCM
+                if (kv.second == "compile_shapes:1," ||
+                    kv.second == "compile_shapes:1,FLAGS: -O3 :1," ||
+                    kv.second == "FLAGS: -O3 :1,compile_shapes:1,") continue;
+#endif
+                return false;
+            }
         }
     } else if (fop->loop_options && !fop->loop_options->empty()) {
         for (const auto& kv : *fop->loop_options) {
             if (kv.second == 0) continue;
             if (kv.first == "FLAGS: -O3 ") continue;
+#ifdef IS_ROCM
+            if (kv.first == "compile_shapes" && kv.second == 1) continue;
+#endif
             return false;
         }
     }
@@ -906,12 +1148,14 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
     NanoVector main_shape;
     bool has_main_shape = false;
     int main_rank = 0;
-    int64 main_num = 0;
-
     for (int vi = 0; vi < nvars; ++vi) {
         Var* v = fop->vars[vi].var;
         int vtype = fop->vars[vi].type;
         if (!v || v->dsize() <= 0 || to_nvrtc_dtype(v->dtype()) == NvrtcDType::INVALID) return false;
+#ifdef IS_ROCM
+        // Strict FP64 device math is not available on all ROCm targets.
+        if (v->dtype() == ns_float64) return false;
+#endif
         if (v->shape.size() > 8) return false;
         if (v->num < 0) return false;
         for (size_t d = 0; d < v->shape.size(); ++d) {
@@ -929,14 +1173,12 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
             if (!has_main_shape) {
                 main_shape = v->shape;
                 main_rank = (int)v->shape.size();
-                main_num = v->num;
                 has_main_shape = true;
             } else if (v->shape != main_shape) {
                 return false;
             }
         }
     }
-    (void)main_num;
     if (!has_main_shape) return false;
 
     static const OpId id_array = op_ids::array();
@@ -944,6 +1186,12 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
     static const OpId id_binary = get_op_id("binary");
     static const OpId id_ternary = get_op_id("ternary");
     static const OpId id_broadcast = get_op_id("broadcast_to");
+    uint32_t index_axes = 0;
+#ifdef IS_ROCM
+    static const OpId id_index = get_op_id("index");
+    // A standalone scalar ArrayOp already has a precompiled HIP kernel.
+    if (nops == 1 && fop->ops[0]->type_id() == id_array) return false;
+#endif
 
     // Determine structural var roles purely from the DAG (invariant under jit_key!):
     //   0 = unreached, 1 = scalar broadcast source (always 1 element), 2 = main grid.
@@ -996,8 +1244,29 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
             if (btop->expand_is_view || btop->x->num != 1) return false;
             int xvi = fop->var_index.get(btop->x);
             int zvi = fop->var_index.get(btop->z);
-            if (xvi < 0 || zvi < 0 || var_role[zvi] != 2) return false;
+            if (xvi < 0 || zvi < 0) return false;
+#ifdef IS_ROCM
+            if (btop->needs_shape_reinfer() || var_role[zvi] == 0) return false;
+#else
+            if (var_role[zvi] != 2) return false;
+#endif
             if (!assign_role(xvi, 1)) return false;
+#ifdef IS_ROCM
+        } else if (oid == id_index) {
+            // Shape-dependent IndexOps can carry additional graph inputs.
+            // Only accept the form with no inputs and main-grid outputs.
+            if (op->inputs().size()) return false;
+            auto* idx = static_cast<IndexOp*>(op);
+            if (idx->dim < 0 || idx->dim > main_rank) return false;
+            const bool all_axes = idx->dim == main_rank;
+            if (op->outputs().size() != (all_axes ? main_rank : 1)) return false;
+            for (int k = 0; k < (int)op->outputs().size(); ++k) {
+                const int vi = fop->var_index.get(idx->x[k]);
+                if (vi < 0 || var_role[vi] != 2 ||
+                    is_half_dtype(to_nvrtc_dtype(idx->x[k]->dtype()))) return false;
+                index_axes |= 1u << (all_axes ? k : (int)idx->dim);
+            }
+#endif
         } else {
             return false;
         }
@@ -1014,10 +1283,6 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
         }
     }
 
-    std::vector<int> var_in_slot(nvars, -1);
-    std::vector<int> var_out_slot(nvars, -1);
-    std::vector<int> op_scalar_slot(nops, -1);
-
     NvrtcKernelPlan plan;
     plan.rank = main_rank;
 
@@ -1029,14 +1294,12 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
             bool scalar_in = (var_role[vi] == 1);
             bool strided = (!scalar_in) && !v->is_contiguous();
             uint32_t smask = strided ? v->stride_pattern() : 0u;
-            var_in_slot[vi] = (int)plan.inputs.size();
             plan.inputs.push_back({vi, to_nvrtc_dtype(v->dtype()), strided, scalar_in, smask});
             if (strided) {
                 plan.any_strided = true;
-                plan.union_stride_mask |= smask;
+                plan.coordinate_mask |= smask;
             }
         } else if (vtype == 2) {
-            var_out_slot[vi] = (int)plan.outputs.size();
             plan.outputs.push_back({vi, to_nvrtc_dtype(v->dtype()), false});
         }
     }
@@ -1048,13 +1311,14 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
 
     // Validate every member op in topological order and collect descriptors
     struct OpDesc {
-        int kind = 0; // 1=array, 2=unary, 3=binary, 4=ternary, 5=broadcast
-        NanoString op_ns;
+        int kind = 0; // 1=array, 2=unary, 3=binary, 4=ternary, 5=broadcast, 6=index
+        NanoString op_ns = ns_void;
         int in_vi[3] = {-1, -1, -1};
         int out_vi = -1;
         NvrtcDType in_dt[3] = {};
         NvrtcDType out_dt = NvrtcDType::INVALID;
         int scalar_slot = -1;
+        int index_axis = -1;
     };
     std::vector<OpDesc> descs;
     if (out) descs.reserve(nops);
@@ -1069,7 +1333,6 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
             int sslot = (int)plan.scalar_arrays.size();
             NvrtcDType dt = to_nvrtc_dtype(aop->output->dtype());
             plan.scalar_arrays.push_back({oi, dt});
-            op_scalar_slot[oi] = sslot;
             if (out) {
                 OpDesc d;
                 d.kind = 1;
@@ -1084,11 +1347,13 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
             int yvi = fop->var_index.get(uop->y);
             NvrtcDType tx = to_nvrtc_dtype(uop->x->dtype());
             NvrtcDType ty = to_nvrtc_dtype(uop->y->dtype());
+#ifdef IS_ROCM
+            if (!hiprtc_unary_supported(uop->ns, tx, ty)) return false;
+#else
             if (!unary_op_supported(uop->ns, tx, ty)) return false;
+#endif
             if (out) {
-                OpDesc d;
-                d.kind = 2;
-                d.op_ns = uop->ns;
+                OpDesc d{2, uop->ns};
                 d.in_vi[0] = xvi;
                 d.in_dt[0] = tx;
                 d.out_vi = yvi;
@@ -1104,10 +1369,11 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
             NvrtcDType ty = to_nvrtc_dtype(bop->y->dtype());
             NvrtcDType tz = to_nvrtc_dtype(bop->z->dtype());
             if (!binary_op_supported(bop->ns, tx, ty, tz)) return false;
+#ifdef IS_ROCM
+            if (!hiprtc_binary_supported(bop->ns, tx, ty, tz)) return false;
+#endif
             if (out) {
-                OpDesc d;
-                d.kind = 3;
-                d.op_ns = bop->ns;
+                OpDesc d{3, bop->ns};
                 d.in_vi[0] = xvi; d.in_vi[1] = yvi;
                 d.in_dt[0] = tx;  d.in_dt[1] = ty;
                 d.out_vi = zvi;   d.out_dt = tz;
@@ -1125,6 +1391,10 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
             NvrtcDType tz = to_nvrtc_dtype(top->z->dtype());
             if (tc == NvrtcDType::INVALID || tx == NvrtcDType::INVALID ||
                 ty == NvrtcDType::INVALID || tz == NvrtcDType::INVALID) return false;
+#ifdef IS_ROCM
+            if ((tx != tz || ty != tz) &&
+                (is_half_dtype(tx) || is_half_dtype(ty) || is_half_dtype(tz))) return false;
+#endif
             if (out) {
                 OpDesc d;
                 d.kind = 4;
@@ -1146,12 +1416,31 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
                 d.out_dt = to_nvrtc_dtype(btop->z->dtype());
                 descs.push_back(d);
             }
+#ifdef IS_ROCM
+        } else if (oid == id_index) {
+            auto* idx = static_cast<IndexOp*>(op);
+            if (out) {
+                for (int k = 0; k < (int)op->outputs().size(); ++k) {
+                    OpDesc d;
+                    d.kind = 6;
+                    d.out_vi = fop->var_index.get(idx->x[k]);
+                    d.out_dt = to_nvrtc_dtype(idx->x[k]->dtype());
+                    d.index_axis = idx->dim == main_rank ? k : (int)idx->dim;
+                    descs.push_back(d);
+                }
+            }
+#endif
         } else {
             return false;
         }
     }
 
     if (plan.scalar_arrays.size() > 32) return false;
+    plan.coordinate_mask |= index_axes;
+    // Empty launches return before indexing, and must not emit literal / 0.
+    plan.fixed_coordinates = use_fixed_shapes &&
+        fop->vars[plan.outputs.front().fop_var_idx].var->num > 0;
+    const bool needs_coordinates = plan.coordinate_mask != 0 && !plan.fixed_coordinates;
 
     // Broadcast inputs can reuse one load for each pack, or load a
     // contiguous pack within a row. The launch checks the runtime strides
@@ -1162,24 +1451,33 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
     };
     bool all_vec4 = true;
     bool all_2byte = true;
-    for (const auto& input : plan.inputs) {
-        if (lane_broadcast(input)) continue;
-        all_vec4 &= vec4_ctype(input.dtype) != nullptr;
-        all_2byte &= nvrtc_dtype_size(input.dtype) == 2;
-    }
-    for (const auto& output : plan.outputs) {
-        all_vec4 &= vec4_ctype(output.dtype) != nullptr;
-        all_2byte &= nvrtc_dtype_size(output.dtype) == 2;
-    }
+#ifdef IS_ROCM
+    bool has_i64 = false;
+#endif
+    const auto collect_pack_type = [&](NvrtcDType dtype) {
+        all_vec4 &= vec4_ctype(dtype) != nullptr;
+        all_2byte &= nvrtc_dtype_size(dtype) == 2;
+#ifdef IS_ROCM
+        has_i64 |= dtype == NvrtcDType::I64;
+#endif
+    };
+    for (const auto& input : plan.inputs)
+        if (!lane_broadcast(input)) collect_pack_type(input.dtype);
+    for (const auto& output : plan.outputs) collect_pack_type(output.dtype);
+#ifdef IS_ROCM
+    // Two int64 lanes still fit the 16-byte load/store used by hipcc.
+    const int vec_width = has_i64 ? 2 : (all_2byte ? 8 : (all_vec4 ? 4 : 1));
+#else
     const int vec_width = all_2byte ? 8 : (all_vec4 ? 4 : 1);
+#endif
     plan.vec_width = vec_width;
 
     if (!out) return true;
 
     // Generate pure CUDA C kernel source (ZERO #includes!)
     std::ostringstream ss;
-    ss << kNvrtcPrelude << "\n";
-    if (plan.any_strided) {
+    ss << kRtcConversions << kNvrtcPrelude << "\n";
+    if (needs_coordinates) {
         ss << R"CUDA(
 struct JtIndexDivisor {
     unsigned int value, reciprocal;
@@ -1202,6 +1500,12 @@ struct JtIndexDivisor {
     ss << "__device__ __forceinline__ void _jt_eval_elem(\n";
     bool first_arg = true;
     auto sep = [&]() { if (!first_arg) ss << ",\n"; first_arg = false; };
+    for (int d = 0; d < plan.rank; ++d) {
+        if (index_axes & (1u << d)) {
+            sep();
+            ss << "    int coord" << d;
+        }
+    }
     for (size_t k = 0; k < plan.inputs.size(); ++k) {
         sep();
         ss << "    " << storage_ctype(plan.inputs[k].dtype) << " in_v" << k;
@@ -1239,6 +1543,8 @@ struct JtIndexDivisor {
             ss << "(" << c << " ? (" << a << ") : (" << b << "))";
         } else if (d.kind == 5) {
             ss << emit_cast("v" + std::to_string(d.in_vi[0]), d.in_dt[0], d.out_dt);
+        } else if (d.kind == 6) {
+            ss << emit_cast("coord" + std::to_string(d.index_axis), NvrtcDType::I32, d.out_dt);
         }
         ss << ";\n";
     }
@@ -1246,10 +1552,17 @@ struct JtIndexDivisor {
         int vi = plan.outputs[k].fop_var_idx;
         ss << "    out_v" << k << " = v" << vi << ";\n";
     }
+#ifdef IS_ROCM
+    ss << "    return;\n";
+#endif
     ss << "}\n\n";
 
     // Kernel signature: flat typed parameters matching launch trampoline exact order
+#ifdef IS_ROCM
+    ss << "extern \"C\" __global__ __launch_bounds__(256) void jittor_nvrtc_kernel(\n";
+#else
     ss << "extern \"C\" __global__ void jittor_nvrtc_kernel(\n";
+#endif
     ss << "    int num";
     if (plan.vec_width > 1) ss << ",\n    int vec_num";
     for (size_t k = 0; k < plan.inputs.size(); ++k) {
@@ -1261,12 +1574,14 @@ struct JtIndexDivisor {
     for (size_t k = 0; k < plan.scalar_arrays.size(); ++k) {
         ss << ",\n    " << storage_ctype(plan.scalar_arrays[k].dtype) << " sc" << k;
     }
-    if (plan.any_strided) {
+    if (needs_coordinates) {
         for (int d = 0; d < plan.rank; ++d) {
-            if (!(plan.union_stride_mask & (1u << d))) continue;
+            if (!(plan.coordinate_mask & (1u << d))) continue;
             if (d > 0) ss << ",\n    JtIndexDivisor shape" << d;
             if (d < plan.rank - 1) ss << ",\n    JtIndexDivisor above" << d;
         }
+    }
+    if (plan.any_strided) {
         for (size_t k = 0; k < plan.inputs.size(); ++k) {
             if (!plan.inputs[k].is_strided) continue;
             for (int d = 0; d < plan.rank; ++d) {
@@ -1283,12 +1598,17 @@ struct JtIndexDivisor {
     // Use the same indexing for the first lane of a pack and each
     // scalar lane. Stride metadata remains a launch argument.
     const auto emit_offsets = [&]() {
-        if (!plan.any_strided) return;
+        if (!plan.any_strided && !index_axes) return;
         for (int d = 0; d < plan.rank; ++d) {
-            if (!(plan.union_stride_mask & (1u << d))) continue;
+            if (!(plan.coordinate_mask & (1u << d))) continue;
             ss << "        int c" << d << " = ";
             if (plan.rank == 1) ss << "i";
-            else if (d == 0) ss << "above0.div(i)";
+            else if (plan.fixed_coordinates) {
+                int64 above = 1;
+                for (int j = d + 1; j < plan.rank; ++j) above *= main_shape[j];
+                ss << "(unsigned int)i / " << above << "u";
+                if (d > 0) ss << " % " << main_shape[d] << "u";
+            } else if (d == 0) ss << "above0.div(i)";
             else if (d == plan.rank - 1) ss << "shape" << d << ".mod(i)";
             else ss << "shape" << d << ".mod(above" << d << ".div(i))";
             ss << ";\n";
@@ -1309,15 +1629,34 @@ struct JtIndexDivisor {
         if (input.is_scalar) return "0";
         return input.is_strided ? "off" + std::to_string(k) : "i";
     };
-    const bool wide = vec_width == 8;
+    const bool raw_pack = vec_width != 4;
+    const auto pack_type = [&](NvrtcDType dtype) -> const char* {
+#ifdef IS_ROCM
+        if (vec_width == 2) {
+            switch (nvrtc_dtype_size(dtype)) {
+                case 8: return "uint4";
+                case 4: return "uint2";
+                case 2: return "unsigned int";
+                default: return "unsigned short";
+            }
+        }
+#endif
+        return raw_pack ? "uint4" : vec4_ctype(dtype);
+    };
     const auto emit_eval = [&](int lane) {
         constexpr const char* fields[] = {".x", ".y", ".z", ".w"};
         std::string suffix;
         if (lane >= 0)
-            suffix = wide ? "[" + std::to_string(lane) + "]" : fields[lane];
+            suffix = raw_pack ? "[" + std::to_string(lane) + "]" : fields[lane];
         ss << "        _jt_eval_elem(";
         bool first = true;
         const auto sep = [&]() { if (!first) ss << ", "; first = false; };
+        for (int d = 0; d < plan.rank; ++d) {
+            if (!(index_axes & (1u << d))) continue;
+            sep();
+            ss << "c" << d;
+            if (d == plan.rank - 1 && lane > 0) ss << " + " << lane;
+        }
         for (size_t k = 0; k < plan.inputs.size(); ++k) {
             sep();
             ss << "iv" << k;
@@ -1347,10 +1686,29 @@ struct JtIndexDivisor {
                 ss << "        " << storage_ctype(dtype) << " iv" << k
                    << " = in" << k << "[" << offset << "];\n";
             } else {
-                const char* pack = wide ? "uint4" : vec4_ctype(dtype);
-                ss << "        " << pack << " iv" << k << (wide ? "_raw" : "")
+                const char* pack = pack_type(dtype);
+#ifdef IS_ROCM
+                if (plan.inputs[k].is_strided) {
+                    // Keep packed output stores even when a view has a nonunit
+                    // inner stride or an unaligned row. Match the normal HIP
+                    // emitter's per-pack contiguous-load/gather choice.
+                    ss << "        " << pack << " iv" << k << (raw_pack ? "_raw" : "") << ";\n";
+                    ss << "        const auto* base" << k << " = in" << k << " + " << offset << ";\n";
+                    ss << "        if (stride_" << k << "_" << plan.rank - 1
+                       << " == 1 && ((unsigned long long)base" << k << " % "
+                       << nvrtc_dtype_size(dtype) * vec_width << " == 0))\n";
+                    ss << "            iv" << k << (raw_pack ? "_raw" : "") << " = *reinterpret_cast<const "
+                       << pack << "*>(base" << k << ");\n";
+                    ss << "        else {\n#pragma unroll\n";
+                    ss << "            for (int lane = 0; lane < " << vec_width << "; ++lane)\n"
+                       << "                reinterpret_cast<" << storage_ctype(dtype) << "*>(&iv" << k
+                       << (raw_pack ? "_raw" : "") << ")[lane] = base" << k << "[lane * stride_"
+                       << k << "_" << plan.rank - 1 << "];\n        }\n";
+                } else
+#endif
+                ss << "        " << pack << " iv" << k << (raw_pack ? "_raw" : "")
                    << " = *reinterpret_cast<const " << pack << "*>(in" << k << " + " << offset << ");\n";
-                if (wide) {
+                if (raw_pack) {
                     ss << "        const auto* iv" << k << " = reinterpret_cast<const "
                        << storage_ctype(dtype) << "*>(&iv" << k << "_raw);\n";
                 }
@@ -1358,24 +1716,32 @@ struct JtIndexDivisor {
         }
         for (size_t k = 0; k < plan.outputs.size(); ++k) {
             auto dtype = plan.outputs[k].dtype;
-            ss << "        " << (wide ? "uint4" : vec4_ctype(dtype))
-               << " ov" << k << (wide ? "_raw" : "") << ";\n";
-            if (wide) {
+            ss << "        " << pack_type(dtype)
+               << " ov" << k << (raw_pack ? "_raw" : "") << ";\n";
+            if (raw_pack) {
                 ss << "        auto* ov" << k << " = reinterpret_cast<"
                    << storage_ctype(dtype) << "*>(&ov" << k << "_raw);\n";
             }
         }
         for (int lane = 0; lane < vec_width; ++lane) emit_eval(lane);
         for (size_t k = 0; k < plan.outputs.size(); ++k) {
-            ss << "        reinterpret_cast<" << (wide ? "uint4" : vec4_ctype(plan.outputs[k].dtype))
-               << "*>(out" << k << ")[vi] = ov" << k << (wide ? "_raw" : "") << ";\n";
+            ss << "        reinterpret_cast<" << pack_type(plan.outputs[k].dtype)
+               << "*>(out" << k << ")[vi] = ov" << k << (raw_pack ? "_raw" : "") << ";\n";
         }
         ss << "    }\n";
     }
     // Scalar tail and the fallback for layouts that cannot load a pack.
+#ifdef IS_ROCM
+    // The final grid-stride increment (or first tail index) can pass INT_MAX
+    // even when every live index fits in the signed 32-bit launch ABI.
+    ss << "    for (unsigned int i = ";
+    if (vec_width > 1) ss << "(unsigned int)vec_num * " << vec_width << " + ";
+    ss << "tid; i < (unsigned int)num; i += gstride) {\n";
+#else
     ss << "    for (int i = ";
     if (vec_width > 1) ss << "vec_num * " << vec_width << " + ";
     ss << "tid; i < num; i += gstride) {\n";
+#endif
     emit_offsets();
     for (size_t k = 0; k < plan.inputs.size(); ++k) {
         ss << "        " << storage_ctype(plan.inputs[k].dtype) << " iv" << k
@@ -1387,14 +1753,22 @@ struct JtIndexDivisor {
     for (size_t k = 0; k < plan.outputs.size(); ++k)
         ss << "        out" << k << "[i] = ov" << k << ";\n";
     ss << "    }\n";
+#ifdef IS_ROCM
+    ss << "    return;\n";
+#endif
     ss << "}\n";
 
     out->jit_key = *jit_key;
     out->cuda_source = ss.str();
     out->math_policy = extract_math_policy(*jit_key);
-    out->sm_arch = detect_sm_arch();
     out->plan = std::move(plan);
+#ifdef IS_ROCM
+    out->hip_arch = detect_hip_arch();
+    return !out->hip_arch.empty();
+#else
+    out->sm_arch = detect_sm_arch();
     return out->sm_arch > 0;
+#endif
 }
 
 static uint64_t fnv1a_64(const void* data, size_t len) {
@@ -1559,19 +1933,56 @@ struct NvrtcFusedKernel {
         if (api.cuCtxGetCurrent(&ctx) != CUDA_SUCCESS || !ctx) return;
         get_or_load_for_current_context(true);
     }
+#elif defined(IS_ROCM)
+    std::mutex mu;
+    // Modules remain resident for graph replay and asynchronous launches.
+    std::unordered_map<int, hipFunction_t> loaded;
+    std::atomic<hipFunction_t> fast_fn[16]{};
+
+    hipFunction_t get_or_load_for_current_context(int dev) {
+        if (static_cast<unsigned>(dev) < 16) {
+            auto fn = fast_fn[dev].load(std::memory_order_acquire);
+            if (fn) return fn;
+        }
+        std::lock_guard<std::mutex> lock(mu);
+        auto it = loaded.find(dev);
+        if (it != loaded.end()) return it->second;
+        if (graph_capture_recording) {
+            graph_capture_refuse("HIPRTC module load during graph capture", true);
+            return nullptr;
+        }
+        hipModule_t module = nullptr;
+        hipFunction_t fn = nullptr;
+        auto rc = hipModuleLoadData(&module, image.data());
+        if (rc == hipSuccess) rc = hipModuleGetFunction(&fn, module, "jittor_nvrtc_kernel");
+        if (rc != hipSuccess || !fn) {
+            if (module) (void)hipModuleUnload(module);
+            LOGf << "HIPRTC module load failed:" << hipGetErrorString(rc);
+        }
+        loaded.emplace(dev, fn);
+        if (static_cast<unsigned>(dev) < 16)
+            fast_fn[dev].store(fn, std::memory_order_release);
+        return fn;
+    }
+
+    void preload_if_context_active() {
+        if (!graph_capture_recording) get_or_load_for_current_context(current_device());
+    }
 #endif
 };
 
 bool nvrtc_is_available() {
 #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
     return nvrtc_api().available;
+#elif defined(IS_ROCM)
+    return hiprtc_api().available && !detect_hip_arch().empty();
 #else
     return false;
 #endif
 }
 
 bool nvrtc_can_compile(FusedOp* fop) {
-#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+#if (defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)) || defined(IS_ROCM)
     return analyze_and_build(fop, nullptr, nullptr);
 #else
     (void)fop;
@@ -1580,7 +1991,7 @@ bool nvrtc_can_compile(FusedOp* fop) {
 }
 
 bool nvrtc_build_snapshot(FusedOp* fop, const std::string& jit_key, NvrtcCompileSnapshot& out) {
-#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+#if (defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)) || defined(IS_ROCM)
     return analyze_and_build(fop, &jit_key, &out);
 #else
     (void)fop; (void)jit_key; (void)out;
@@ -1681,6 +2092,70 @@ std::shared_ptr<NvrtcFusedKernel> nvrtc_compile_snapshot(const NvrtcCompileSnaps
     }
     LOGvv << "NVRTC compiled CUBIN (" >> kernel->image.size() << "bytes) for" << snap.jit_key;
     return kernel;
+#elif defined(IS_ROCM)
+    auto& api = hiprtc_api();
+    if (!api.available || snap.hip_arch.empty() || snap.cuda_source.empty() || snap.math_policy != "strict")
+        return nullptr;
+    const std::string arch_opt = "--offload-arch=" + snap.hip_arch;
+    const char* opts[] = {arch_opt.c_str(), "-O3", "-fno-fast-math", "-ffp-contract=off"};
+    // The emitted program (including the argument ABI), compiler version,
+    // ISA and options determine the image, not the graph's JIT key. In
+    // particular, compile_shapes can distinguish graphs whose coordinates
+    // never appear in the emitted source. Each caller still owns its plan.
+    std::string tag = api.version + "|" + snap.math_policy;
+    for (auto opt : opts) tag += std::string("|") + opt;
+    tag += "\n" + snap.cuda_source;
+    uint64_t hash = fnv1a_64(tag.data(), tag.size());
+    std::string path;
+    if (!cache_path.empty() && !snap.jit_key.empty())
+        path = cache_path + "/jit/hiprtc_" + content_hash(tag) + ".hiprtc.hsaco";
+    auto kernel = std::make_shared<NvrtcFusedKernel>();
+    kernel->plan = snap.plan;
+    auto disk_hit = [&] {
+        if (path.empty() || !load_cached_image(path, 0, hash, kernel->image, kernel->is_cubin))
+            return false;
+        g_nvrtc_disk_hit_count.fetch_add(1, std::memory_order_relaxed);
+        LOGvv << "HIPRTC disk cache hit:" << path << "for" << snap.jit_key;
+        return true;
+    };
+    if (disk_hit()) return kernel;
+
+    // DTK's LLVM compilation must remain serialized. Recheck under the
+    // same mutex so multiple compile workers with identical source don't
+    // all compile it after observing the initial disk miss. Publish before
+    // releasing the mutex. Never wait for it while holding the Python GIL.
+    GILReleaseScope gil_release;
+    std::lock_guard<std::mutex> lock(api.compile_mu);
+    if (disk_hit()) return kernel;
+    hiprtcProgram prog = nullptr;
+    auto rc = api.create(&prog, snap.cuda_source.c_str(), "jittor_hiprtc.hip", 0, nullptr, nullptr);
+    if (rc == HIPRTC_SUCCESS && prog) {
+        rc = api.compile(prog, sizeof(opts) / sizeof(opts[0]), opts);
+        if (rc == HIPRTC_SUCCESS) {
+            size_t size = 0;
+            rc = api.code_size(prog, &size);
+            if (rc == HIPRTC_SUCCESS && size > 0 && size <= (64u << 20)) {
+                kernel->image.resize(size);
+                rc = api.code(prog, kernel->image.data());
+            }
+        } else {
+            size_t size = 0;
+            if (api.log_size(prog, &size) == HIPRTC_SUCCESS && size > 1) {
+                std::string log(size, '\0');
+                api.log(prog, &log[0]);
+                LOGv << "HIPRTC compile failed, falling back to hipcc:" << log;
+            }
+        }
+        api.destroy(&prog);
+    }
+    if (rc != HIPRTC_SUCCESS || kernel->image.empty()) {
+        g_nvrtc_fallback_count.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
+    g_nvrtc_compile_count.fetch_add(1, std::memory_order_relaxed);
+    if (!path.empty()) save_cached_image(path, 0, hash, kernel->image, true);
+    LOGvv << "HIPRTC compiled:" << path << "for" << snap.jit_key;
+    return kernel;
 #else
     (void)snap;
     return nullptr;
@@ -1688,7 +2163,7 @@ std::shared_ptr<NvrtcFusedKernel> nvrtc_compile_snapshot(const NvrtcCompileSnaps
 }
 
 void nvrtc_fused_entry(Op* op) {
-#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+#if (defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)) || defined(IS_ROCM)
     auto* fop = static_cast<FusedOp*>(op);
     ASSERT(fop->context && fop->context->nvrtc_kernel);
     auto& kernel = *fop->context->nvrtc_kernel;
@@ -1705,8 +2180,22 @@ void nvrtc_fused_entry(Op* op) {
     const int inner_dim = plan.rank - 1;
     const int width = plan.vec_width;
     bool aligned_vec = width > 1 && num >= width;
+#ifdef IS_ROCM
+    if (aligned_vec && plan.coordinate_mask) {
+        // A pack may cross axes that all strided inputs broadcast over. Its
+        // lanes must stay within one constant-coordinate run (or one inner
+        // row when the innermost coordinate itself is used).
+        int64 pack_row = ref_out->shape[inner_dim];
+        if (!(plan.coordinate_mask & (1u << inner_dim))) {
+            for (int d = inner_dim - 1; d >= 0 && !(plan.coordinate_mask & (1u << d)); --d)
+                pack_row *= ref_out->shape[d];
+        }
+        aligned_vec = pack_row % width == 0;
+    }
+#else
     if (aligned_vec && plan.any_strided)
         aligned_vec = ref_out->shape[inner_dim] % width == 0;
+#endif
 
     for (size_t k = 0; k < plan.inputs.size(); ++k) {
         const auto& input = plan.inputs[k];
@@ -1715,6 +2204,11 @@ void nvrtc_fused_entry(Op* op) {
         in_ptrs[k] = p;
         if (!aligned_vec || input.is_scalar) continue;
         if (input.is_strided) {
+#ifdef IS_ROCM
+            // The HIP emitter gathers a pack when a row is not contiguous
+            // and aligned; only the output row width must be pack-aligned.
+            continue;
+#else
             // A broadcast over the innermost axis needs just one scalar
             // load. Other inputs need a contiguous, aligned pack on every row.
             if (!(input.stride_mask & (1u << inner_dim))) continue;
@@ -1723,6 +2217,7 @@ void nvrtc_fused_entry(Op* op) {
                 if (input.stride_mask & (1u << d))
                     aligned_vec = v->storage_stride(d) % width == 0;
             }
+#endif
         }
         size_t align_req = (size_t)nvrtc_dtype_size(input.dtype) * width;
         aligned_vec = aligned_vec && (reinterpret_cast<uintptr_t>(p) & (align_req - 1u)) == 0;
@@ -1758,16 +2253,19 @@ void nvrtc_fused_entry(Op* op) {
     int stride_vals[12 * 8];
     int stride_val_count = 0;
 
-    if (plan.any_strided) {
+    const bool needs_coordinates = plan.coordinate_mask != 0 && !plan.fixed_coordinates;
+    if (needs_coordinates) {
         uint32_t stride = 1;
         for (int d = plan.rank - 1; d >= 0; --d) {
             uint32_t size = ref_out->shape[d];
-            if (plan.union_stride_mask & (1u << d)) {
+            if (plan.coordinate_mask & (1u << d)) {
                 if (d > 0) shapes[d] = index_divisor(size);
                 if (d < plan.rank - 1) aboves[d] = index_divisor(stride);
             }
             stride *= size;
         }
+    }
+    if (plan.any_strided) {
         for (size_t k = 0; k < plan.inputs.size(); ++k) {
             if (!plan.inputs[k].is_strided) continue;
             Var* v = fop->vars[plan.inputs[k].fop_var_idx].var;
@@ -1779,6 +2277,42 @@ void nvrtc_fused_entry(Op* op) {
         }
     }
 
+#ifdef IS_ROCM
+    // Match the emitted AMDGPU kernarg ABI: natural alignment for primitive
+    // arguments, and four-byte alignment for the two-uint IndexDivisor.
+    // HIP copies this buffer at submission (including graph capture).
+    alignas(8) char arg_buffer[2048];
+    size_t arg_size = 0;
+    const auto append = [&](const void* data, size_t size, size_t alignment) {
+        size_t offset = (arg_size + alignment - 1) & ~(alignment - 1);
+        // Initialize any ABI padding without clearing the entire stack buffer.
+        if (offset != arg_size) std::memset(arg_buffer + arg_size, 0, offset - arg_size);
+        std::memcpy(arg_buffer + offset, data, size);
+        arg_size = offset + size;
+    };
+    append(&num, sizeof(num), alignof(int));
+    if (plan.vec_width > 1) append(&vec_num, sizeof(vec_num), alignof(int));
+    for (size_t k = 0; k < plan.inputs.size(); ++k) append(&in_ptrs[k], sizeof(void*), alignof(void*));
+    for (size_t k = 0; k < plan.outputs.size(); ++k) append(&out_ptrs[k], sizeof(void*), alignof(void*));
+    for (size_t k = 0; k < plan.scalar_arrays.size(); ++k) {
+        size_t size = nvrtc_dtype_size(plan.scalar_arrays[k].dtype);
+        append(scalar_buf[k], size, size);
+    }
+    if (needs_coordinates) {
+        for (int d = 0; d < plan.rank; ++d) {
+            if (!(plan.coordinate_mask & (1u << d))) continue;
+            if (d > 0) append(&shapes[d], sizeof(IndexDivisor), alignof(IndexDivisor));
+            if (d < plan.rank - 1) append(&aboves[d], sizeof(IndexDivisor), alignof(IndexDivisor));
+        }
+    }
+    for (int si = 0; si < stride_val_count; ++si)
+        append(&stride_vals[si], sizeof(int), alignof(int));
+    ASSERT(arg_size <= sizeof(arg_buffer));
+    void* extra[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, arg_buffer,
+                     HIP_LAUNCH_PARAM_BUFFER_SIZE, &arg_size, HIP_LAUNCH_PARAM_END};
+    int dev = current_device();
+    auto func = kernel.get_or_load_for_current_context(dev);
+#else
     // Assemble kernel parameter pointer array matching exact kernel parameter order
     void* params[256];
     int pi = 0;
@@ -1787,30 +2321,43 @@ void nvrtc_fused_entry(Op* op) {
     for (size_t k = 0; k < plan.inputs.size(); ++k) params[pi++] = &in_ptrs[k];
     for (size_t k = 0; k < plan.outputs.size(); ++k) params[pi++] = &out_ptrs[k];
     for (size_t k = 0; k < plan.scalar_arrays.size(); ++k) params[pi++] = scalar_buf[k];
-    if (plan.any_strided) {
+    if (needs_coordinates) {
         for (int d = 0; d < plan.rank; ++d) {
-            if (!(plan.union_stride_mask & (1u << d))) continue;
+            if (!(plan.coordinate_mask & (1u << d))) continue;
             if (d > 0) params[pi++] = &shapes[d];
             if (d < plan.rank - 1) params[pi++] = &aboves[d];
         }
-        for (int si = 0; si < stride_val_count; ++si) {
-            params[pi++] = &stride_vals[si];
-        }
     }
+    for (int si = 0; si < stride_val_count; ++si) params[pi++] = &stride_vals[si];
     ASSERT(pi <= 256);
 
-    CUfunction func = kernel.get_or_load_for_current_context();
-    if (!func) return; // Capture refused as retryable; caller will re-run outside capture.
+    auto func = kernel.get_or_load_for_current_context();
     int dev = current_device();
+#endif
+    if (!func) return; // Capture refused as retryable; caller will re-run outside capture.
+#ifdef IS_ROCM
+    auto stream = reinterpret_cast<hipStream_t>(
+        backend_stream({BackendId::Rocm, dev >= 0 ? dev : 0}, BackendStreamKind::Compute).handle);
+#else
     CUstream stream = reinterpret_cast<CUstream>(
         backend_stream({BackendId::Cuda, dev >= 0 ? dev : 0}, BackendStreamKind::Compute).handle);
+#endif
 
-    const unsigned int block = 256u;
     int work_items = (plan.vec_width > 1 && vec_num > 0) ? vec_num : num;
-    unsigned int grid = (unsigned int)((work_items + (int)block - 1) / (int)block);
+#ifdef IS_ROCM
+    // Avoid launching four wavefronts for a tiny scalar/vector tail.
+    const unsigned int block = work_items <= 64 ? 64u : (work_items <= 128 ? 128u : 256u);
+#else
+    const unsigned int block = 256u;
+#endif
+    unsigned int grid = ((unsigned int)work_items + block - 1) / block;
     if (grid == 0) grid = 1;
     if (grid > 65535u) grid = 65535u;
 
+#ifdef IS_ROCM
+    auto rc = hipModuleLaunchKernel(func, grid, 1, 1, block, 1, 1, 0, stream, nullptr, extra);
+    if (rc != hipSuccess) LOGf << "HIPRTC kernel launch failed:" << hipGetErrorString(rc);
+#else
     auto& api = nvrtc_api();
     CUresult rc = api.cuLaunchKernel(func, grid, 1, 1, block, 1, 1, 0, stream, params, nullptr);
     if (rc != CUDA_SUCCESS) {
@@ -1818,6 +2365,7 @@ void nvrtc_fused_entry(Op* op) {
         if (api.cuGetErrorString) api.cuGetErrorString(rc, &err);
         LOGf << "cuLaunchKernel failed for NVRTC fused kernel (code=" >> rc << "):" << err;
     }
+#endif
     g_nvrtc_launch_count.fetch_add(1, std::memory_order_relaxed);
 #else
     (void)op;
@@ -1826,7 +2374,7 @@ void nvrtc_fused_entry(Op* op) {
 }
 
 bool nvrtc_try_compile(FusedOp* fop, FusedOpContext& ctx, const std::string& jit_key) {
-#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+#if (defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)) || defined(IS_ROCM)
     NvrtcCompileSnapshot snap;
     if (!nvrtc_build_snapshot(fop, jit_key, snap)) return false;
     auto kernel = nvrtc_compile_snapshot(snap);
@@ -1841,7 +2389,7 @@ bool nvrtc_try_compile(FusedOp* fop, FusedOpContext& ctx, const std::string& jit
 }
 
 void nvrtc_preload_kernel(NvrtcFusedKernel& kernel) {
-#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+#if (defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)) || defined(IS_ROCM)
     kernel.preload_if_context_active();
 #else
     (void)kernel;
@@ -1849,7 +2397,7 @@ void nvrtc_preload_kernel(NvrtcFusedKernel& kernel) {
 }
 
 bool nvrtc_try_compile_and_run(FusedOp* fop, JK& jk) {
-#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+#if (defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)) || defined(IS_ROCM)
     if (!use_nvrtc || profiler_enable || jit_search_kernel || graph_capture_recording) return false;
     if (!nvrtc_can_compile(fop)) return false;
 

@@ -317,7 +317,15 @@ def gen_jit_op_maker(op_headers, export=False, extra_flags="", backend=None):
             argument = argument.strip()
             if argument.startswith("VarSlices"):
                 argument_name = argument.split()[-1].split("=")[0]
-                storage_inputs.append(f"adapt_index_storage({argument_name}, _storage_owners);")
+                adapt = f"adapt_index_storage({argument_name}, _storage_owners);"
+                # These kernels use storage-aware index offsets. In particular,
+                # a scatter with a broadcast index need not copy that index
+                # once per feature channel.
+                if (op_name in ("GetitemOp", "SetitemOp")
+                        and "multiple_outputs" not in attrs):
+                    data_name = cc_make_args[0].split()[-1]
+                    adapt = f"if (!GetitemOp::can_read_broadcast_indices({data_name}, {argument_name})) " + adapt
+                storage_inputs.append(adapt)
             if argument.startswith(("Var*", "vector<Var*>")):
                 argument_name = argument.split()[-1].split("=")[0]
                 # Explicit output buffers must keep their identity. Their
@@ -500,6 +508,15 @@ def gen_jit_op_maker(op_headers, export=False, extra_flags="", backend=None):
         if _compiler_state.os.path.realpath(_compiler_state.os.path.dirname(header)) in tuple(map(_compiler_state.os.path.realpath, builtin_directories)):
             kernel_directory = _compiler_state.os.path.join(_compiler_state.backend_root(_compiler_state.jittor_path, "cuda"), "kernels", "core")
             accelerator_source = _compiler_state.os.path.join(kernel_directory, func_name + "_op.cc")
+            # Native HIP templates take precedence over historical CUDA sources
+            # when this core was configured for ROCm. Other accelerator source
+            # ownership (including composed indexing prefixes) is unchanged.
+            if _compiler_state.has_rocm:
+                rocm_directory = _compiler_state.os.path.join(
+                    _compiler_state.backend_root(_compiler_state.jittor_path, "rocm"), "kernels", "core")
+                rocm_source = _compiler_state.os.path.join(rocm_directory, func_name + "_op.cc")
+                if _compiler_state.os.path.isfile(rocm_source):
+                    kernel_directory, accelerator_source = rocm_directory, rocm_source
             prefix_source = _compiler_state.os.path.join(kernel_directory, func_name + "_prefix.cc")
             if _compiler_state.os.path.isfile(prefix_source):
                 accelerator_source = compose_backend_source(func_name, [prefix_source, jit_cc_name])

@@ -343,6 +343,15 @@ def _query_backend(context_query, *args, **kwargs):
     device checks; a replacement (including a wrapper) still runs in full.
     """
     if context_query is _NATIVE_DISPATCH_CONTEXT:
+        # Flat tensor-only queries (attention, normalization, etc.) already
+        # have the complete argument list. Avoid allocating another list and
+        # walking it in Python. The native placement query still validates
+        # every operand, including mixed devices and runtime placement.
+        var_type = _VAR_TYPE
+        if var_type is not None and not kwargs and args and all(
+                isinstance(value, var_type) for value in args):
+            backend = _DISPATCH_CONTEXT_NATIVE(args)[0]
+            return "acl" if backend == "acl_legacy" else backend
         return _dispatch_placement(args, kwargs)[1]
     return context_query(*args, **kwargs).backend
 
@@ -501,6 +510,72 @@ def _sole_default(op, implementation):
     return result
 
 
+def _bind_native_scatter(frontend=None):
+    """Bind exact public owners; a custom selector or descriptor uses Python."""
+    import inspect
+    from ..ops import advanced_indexing, indexing
+    jt = sys.modules['jittor']
+    core = jt.core
+    if not hasattr(core, '_jt_scatter_add_update'):
+        return
+    bindings = tuple((vars(module), name, getattr(module, name))
+        for module, names in (
+            (advanced_indexing, ('_scatter_into', 'try_dispatch', '_indexing_dim',
+                                 '_indexing_index', '_jittor_dtype_name', '_numbers', 'Var')),
+            (indexing, ('var_setitem', '_native_var_setitem', '_native_bool_coordinates',
+                        '_tuple_bool_coordinates', '_acl_assignment_value', '_jittor_dtype_name', 'Var')),
+            (sys.modules[__name__], ('try_dispatch', 'select_kernel', 'dispatch_context', '_NATIVE_SELECT')),
+        ) for name in names)
+    attrs = ('dtype', 'shape', 'ndim', 'numel', 'setitem', '__getattribute__', '__getattr__')
+    types = tuple((kind, tuple((name, inspect.getattr_static(kind, name, None)) for name in attrs))
+                  for kind in dict.fromkeys((jt.Var, frontend) if frontend is not None else (jt.Var,)))
+    core._scatter_add_bind(bindings, types, indexing.var_setitem)
+    try_dispatch._native_scatter_add = core._jt_scatter_add_update
+
+
+def _bind_native_clamp(frontend):
+    """Canonical FP32 ROCm Tensor scalar clamp uses the existing graph builder.
+
+    Keep the wrapped comparison/classification/placement owners observable.
+    A custom classification provider, altered descriptor, or tensor bounds
+    belong to the ordinary Python path.
+    """
+    import inspect
+    from .._core import var
+    from ..ops import numerical
+    from ..compat.torch.installers.tensor import method_api
+    jt = sys.modules['jittor']
+    core = jt.core
+    if not hasattr(core, '_clamp_tensor_bind'):
+        return
+    default = _kernels.get(('misc.classify', '*'), ())
+    if (len(default) != 1 or default[0].implementation is not numerical._classify_code
+            or default[0].supports is not None or default[0].dtypes is not None
+            or default[0].runtime_modes is not None or _kernels.get(('misc.classify', 'rocm'))):
+        return
+    bindings = tuple((vars(module), name, getattr(module, name))
+        for module, names in (
+            (jt, ('unary', 'ternary', 'isnan', 'misc')),
+            (var, ('ops', '_jittor_dtype_name', 'device_scope_like', 'dispatch_acl_clamp', '_try_dispatch')),
+            (var.ops, ('clone',)),
+            (jt.misc, ('_classify', '_isnan_acl')),
+            (numerical, ('_classify', '_isnan_acl', 'select_kernel', '_classify_code', '_native_ops')),
+            (numerical._native_ops, ('unary',)),
+            (method_api, ('_torch_ne', '_new_scope', '_binary_native', '_comparison_operand',
+                          '_NativeVar', 'get_install_context', '_preserve_autocast_arithmetic', '_owner')),
+            (method_api._owner, ('jt', '_mark_cpu_like')),
+            (sys.modules[__name__], ('select_kernel', 'dispatch_context', '_NATIVE_SELECT', '_kernels')),
+        ) for name in names)
+    context = method_api.get_install_context(jt)
+    bindings += ((context.state, 'tensor_native_api', context.state['tensor_native_api']),
+                 (_kernels, ('misc.classify', '*'), default),
+                 (_kernels, ('misc.classify', 'rocm'), None))
+    attrs = ('dtype', 'device', 'shape', 'ndim', 'numel', '__ge__', '__le__', '__ne__',
+             'stop_grad', '__getattribute__', '__getattr__', '__torch_function__')
+    types = ((frontend, tuple((name, inspect.getattr_static(frontend, name, None)) for name in attrs)),)
+    core._clamp_tensor_bind(bindings, types)
+
+
 def _bind_native_entries():
     """Publish the native indexing and concatenation paths to the Python layer.
 
@@ -523,8 +598,26 @@ def _bind_native_entries():
     from .step_capture import tracing
     core._compat_fast_bind(tracing)
     try_dispatch._native_basic_getitem = core._jt_basic_getitem
+    if hasattr(core, "_jt_gather") and hasattr(core, "_gather_fast_bind"):
+        from ..ops import advanced_indexing, indexing
+        # A gather passes through its own validation/selector and then the
+        # Var.getitem owner. Keep each mutable Python binding observable.
+        bindings = tuple((vars(module), name, getattr(module, name))
+            for module, names in (
+                (advanced_indexing, ("gather", "try_dispatch", "_indexing_dim",
+                                    "_indexing_index", "_jittor_dtype_name")),
+                (indexing, ("var_getitem", "try_dispatch", "_native_var_getitem",
+                            "_native_bool_coordinates", "_tuple_bool_coordinates",
+                            "_is_cascade_index", "_jittor_dtype_name")),
+                (sys.modules[__name__], ("try_dispatch", "select_kernel", "dispatch_context",
+                                         "_NATIVE_SELECT")),
+            ) for name in names)
+        core._gather_fast_bind(bindings, indexing.var_getitem)
+        try_dispatch._native_gather = core._jt_gather
+        advanced_indexing.gather._native_gather = core._jt_gather
     if hasattr(core, "_jt_setitem"):
         try_dispatch._native_setitem = core._jt_setitem
+    _bind_native_scatter()
     if hasattr(core, "_fast_clamp"):
         try_dispatch._native_clamp = core._fast_clamp
         try_dispatch._sole_default = _sole_default
@@ -549,7 +642,12 @@ def optional_kernel(op, backend, *, dtypes=None, supports=None, priority=0,
             # of every optional kernel -- `nn.gelu`, `nn.softmax`,
             # `nn.layer_norm.training`, `tensor.transpose` -- so the extra
             # frame is on the hot path of every one of them.
-            selected = select_kernel(op, *args, **kwargs)
+            native = _NATIVE_SELECT
+            if (native and select_kernel is _NATIVE_SELECT_OWNER
+                    and dispatch_context is _NATIVE_DISPATCH_CONTEXT):
+                selected = native(op, args, kwargs)
+            else:
+                selected = select_kernel(op, *args, **kwargs)
             return None if selected is None else selected(*args, **kwargs)
 
         return optional

@@ -297,11 +297,10 @@ void FusedOp::prepare_fused_key(JK& jk) {
         jk << "«opkey" << i << JK::val;
         jk << op->name();
         const auto backend = uniform ? op->execution_backend_for(requested) : op->execution_backend();
-        if ((backend == BackendId::Cpu || backend == BackendId::Cuda)
+        if ((backend == BackendId::Cpu || backend == BackendId::Cuda || backend == BackendId::Rocm)
                 && ops.size() == 1 && op->is_op(op_ids::array())
                 && op->output(0)->num == 1) {
-            // Avoid resolving a codegen callback for a standalone CPU or
-            // CUDA scalar array. Its fragment is just the output dtype.
+            // ArrayOp's scalar fragment on these backends is just its output dtype.
             jk << "«T:" << op->output(0)->dtype();
         } else {
             op->prepare_fragment_on(jk, backend);
@@ -417,7 +416,8 @@ void FusedOp::prepare_fused_key(JK& jk) {
 void FusedOp::execute_fused_prepared(JK& jk) {
     if (PREDICT_BRANCH_NOT_TAKEN(jit_tier_mode() == 0) && tier0_try_execute_fused(this, jk))
         return;
-    if (jit_fused_ops.find_copy(jk.to_cstring(), (size_t)jk.size, context_owner)) {
+    if (jit_fused_ops.find_copy(jk.to_cstring(), (size_t)jk.size, context_owner)
+            && (use_nvrtc || !context_owner->nvrtc_kernel)) {
         // Take a reference under the cache lock, not a bare pointer: the cache
         // is bounded, and concurrent inserts or relay compiles may rehash or
         // evict entries.

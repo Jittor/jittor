@@ -9,6 +9,8 @@ from jittor.misc import _pair, _triple
 from jittor._runtime.dispatch import dispatch_context, optional_kernel, select_kernel
 
 from ._amp import align_mixed_float_operands, bias_for_compute_dtype
+from . import _convolution_reference
+from ._convolution_dispatch import allow_composite, check_volume_bias
 
 def same_padding_pairs(kernel_size, dilation):
     """Torch's per-dimension ``(before, after)`` split for ``padding='same'``.
@@ -194,68 +196,15 @@ def conv2d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1,
     kernel = select_kernel("conv2d", x, weight, bias, stride, padding, dilation, groups,
                            _depthwise_fast_path=_depthwise_fast_path)
     if kernel is not None:
-        return kernel(x, weight, bias, stride, padding, dilation, groups,
-                      _depthwise_fast_path=_depthwise_fast_path)
-    if groups == 1:
-        N,C,H,W = x.shape
-        oh, ow = out_height, out_width
-        # `keep_reduce` alone: the reduce below keeps the input's dtype, but it
-        # still takes the float32 intermediate that `ReduceOp` inserts for a
-        # half input. `reduce16_no_fp32_acc` sat here too and switched that
-        # intermediate off, so this fallback summed C*Kh*Kw float16 products in
-        # float16 -- 4608 terms for a plain 3x3 conv with 512 input channels --
-        # while cuDNN and the cuBLAS relays for the same convolution accumulate
-        # in float32 (`cublas_compute_type.h`, `float32_precision.h`). See
-        # `nn/functional/matrix.py::_contraction_scope`, which is the same bit
-        # for the same reason.
-        with jt.flag_scope(amp_reg=jt.flags.amp_reg | jt.amp_flags.keep_reduce):
-            xx = x.reindex([N,out_channels,C,oh,ow,Kh,Kw], [
-                    'i0', # Nid
-                    'i2', # Cid
-                    f'i3*{stride[0]}-{padding[0]}+i5*{dilation[0]}', # Hid+Khid
-                    f'i4*{stride[1]}-{padding[1]}+i6*{dilation[1]}', # Wid+KWid
-                ])
-            ww = weight.broadcast(xx.shape, [0,3,4])
-            yy = xx*ww
-            y = yy.sum([2,5,6]) # Kc, Kh, Kw
-        if bias is not None:
-            b = bias_for_compute_dtype(y, bias).broadcast(y.shape, [0,2,3])
-            y = y + b
-        return y
-    else:
-        N,C,H,W = x.shape
-        G = groups
-        CpG = C // G # channels per group
-        oc = out_channels
-        oh, ow = out_height, out_width
-        xx = x.reindex([N,G,oc//G,CpG,oh,ow,Kh,Kw], [
-                'i0', # Nid
-                f'i1*{CpG}+i3', # Gid
-                f'i4*{stride[0]}-{padding[0]}+i6*{dilation[0]}', # Hid+Khid
-                f'i5*{stride[1]}-{padding[1]}+i7*{dilation[1]}', # Wid+KWid
-            ])
-        # w: [oc, CpG, Kh, Kw]
-        ww = weight.reindex([N, G, oc//G, CpG, oh, ow, Kh, Kw], [
-                f'i1*{oc//G}+i2',
-                'i3',
-                'i6',
-                'i7'
-            ])
-        # Both operands, and both keys: the module set {"G": G, "C": C} on xx
-        # and ww, this one set {"G": G} on xx alone, so the same layer produced
-        # two different fused-op keys depending on how it was called.
-        ww.compile_options = xx.compile_options = {"G":G,"C":C}
-        yy = xx*ww
-        y = yy.reindex_reduce('add', [N, oc, oh, ow], [
-                'i0',
-                f'i1*{oc//G}+i2',
-                'i4',
-                'i5'
-            ])
-        if bias is not None:
-            b = bias_for_compute_dtype(y, bias).broadcast(y.shape, [0,2,3])
-            y = y + b
-        return y
+        result = kernel(x, weight, bias, stride, padding, dilation, groups,
+                        _depthwise_fast_path=_depthwise_fast_path)
+        # A library may only discover that no bounded execution plan exists
+        # after it has checked the concrete geometry.
+        if result is not None:
+            return result
+    allow_composite("conv2d", x, weight, bias, stride, padding, dilation, groups)
+    return _convolution_reference.conv2d(x, weight, bias, stride, padding, dilation,
+                                         groups, out_height, out_width)
 
 
 def conv3d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
@@ -295,71 +244,27 @@ def conv3d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     if isinstance(padding, str):
         x, padding = _resolve_string_padding(x, padding, weight.shape[-3:], stride, dilation)
     padding = tuple(map(index, _triple(padding)))
+    if x.ndim != 5 or weight.ndim != 5:
+        raise jt.JittorShapeError(f"conv3d requires 5-D input and weight, got {x.shape} and {weight.shape}")
     out_channels = weight.shape[0]
     groups = index(groups)
     if groups <= 0:
         raise ValueError("groups must be a positive integer")
+    if out_channels % groups or x.shape[1] != weight.shape[1] * groups:
+        raise jt.JittorShapeError(f"conv3d channel mismatch for input={x.shape}, weight={weight.shape}, groups={groups}")
+    if (any(len(v) != 3 for v in (stride, padding, dilation)) or min(stride) <= 0
+            or min(dilation) <= 0 or min(padding) < 0 or min(weight.shape[-3:]) <= 0):
+        raise ValueError("conv3d requires positive kernel, stride and dilation and nonnegative padding")
+    if any(i + 2*p < d*(k-1)+1 for i, p, d, k in zip(x.shape[-3:], padding, dilation, weight.shape[-3:])):
+        raise jt.JittorShapeError(f"conv3d output is non-positive for input={x.shape}, weight={weight.shape}, "
+                                  f"stride={stride}, padding={padding}, dilation={dilation}")
+    check_volume_bias("conv3d", x, weight, bias, out_channels)
     x, weight, _ = align_mixed_float_operands(x, weight)
     kernel = select_kernel("conv3d", x, weight, stride, padding, dilation, groups)
-    if kernel is not None:
-        y = kernel(x, weight, stride, padding, dilation, groups)
-    elif groups == 1:
-        N,C,D,H,W = x.shape
-        Kd, Kh, Kw = weight.shape[-3:]
-        od = (D+padding[0]*2-Kd*dilation[0]+dilation[0]-1)//stride[0]+1
-        oh = (H+padding[1]*2-Kh*dilation[1]+dilation[1]-1)//stride[1]+1
-        ow = (W+padding[2]*2-Kw*dilation[2]+dilation[2]-1)//stride[2]+1
-        # The same register scope conv2d uses, for the same reasons: without
-        # `keep_reduce` the reduction widens the fp16 product back to float32
-        # under `amp_prefer16`, so this generic path ignored the register the
-        # cuDNN path honours -- and `reduce16_no_fp32_acc` is not the answer to
-        # that, because it also switches off the float32 accumulator. See the
-        # conv2d scope above and `nn/functional/matrix.py::_contraction_scope`.
-        with jt.flag_scope(amp_reg=jt.flags.amp_reg | jt.amp_flags.keep_reduce):
-            xx = x.reindex([N,out_channels,C,od,oh,ow,Kd,Kh,Kw], [
-                    'i0', # Nid
-                    'i2', # Cid
-                    f'i3*{stride[0]}-{padding[0]}+i6*{dilation[0]}', # Hid+Khid
-                    f'i4*{stride[1]}-{padding[1]}+i7*{dilation[1]}', # Wid+KWid
-                    f'i5*{stride[2]}-{padding[2]}+i8*{dilation[2]}', # Did+KDid
-                ])
-            ww = weight.broadcast(xx.shape, [0,3,4,5])
-            yy = xx*ww
-            y = yy.sum([2,6,7,8]) # Kc, Kh, Kw,Kd
-    else:
-        N,C,D,H,W = x.shape
-        Kd, Kh, Kw = weight.shape[-3:]
-        G = groups
-        CpG = C // G # channels per group
-        oc = out_channels
-        od = (D+padding[0]*2-Kd*dilation[0]+dilation[0]-1)//stride[0]+1
-        oh = (H+padding[1]*2-Kh*dilation[1]+dilation[1]-1)//stride[1]+1
-        ow = (W+padding[2]*2-Kw*dilation[2]+dilation[2]-1)//stride[2]+1
-        xx = x.reindex([N,G,oc//G,CpG,od,oh,ow,Kd,Kh,Kw], [
-                'i0', # Nid
-                f'i1*{CpG}+i3', # Gid
-                f'i4*{stride[0]}-{padding[0]}+i7*{dilation[0]}', # Hid+Khid
-                f'i5*{stride[1]}-{padding[1]}+i8*{dilation[1]}', # Wid+KWid
-                f'i6*{stride[2]}-{padding[2]}+i9*{dilation[2]}', # Did+KDid
-            ])
-        xx.compile_options = {"G":G}
-        # w: [oc, CpG, Kd, Kh, Kw]; the broadcast shape must match xx's axis
-        # order [N,G,oc//G,CpG,od,oh,ow,Kd,Kh,Kw], so i7/i8/i9 are Kd/Kh/Kw.
-        ww = weight.reindex([N, G, oc//G, CpG, od, oh, ow, Kd, Kh, Kw], [
-                f'i1*{oc//G}+i2',
-                'i3',
-                'i7',
-                'i8',
-                'i9'
-            ])
-        yy = xx*ww
-        y = yy.reindex_reduce('add', [N, oc, od, oh, ow], [
-                'i0',
-                f'i1*{oc//G}+i2',
-                'i4',
-                'i5',
-                'i6'
-            ])
+    y = kernel(x, weight, stride, padding, dilation, groups) if kernel is not None else None
+    if y is None:
+        allow_composite("conv3d", x, weight, bias, stride, padding, dilation, groups)
+        y = _convolution_reference.conv3d(x, weight, stride, padding, dilation, groups)
 
     if bias is not None:
         b = bias_for_compute_dtype(y, bias).broadcast(y.shape, [0,2,3,4])

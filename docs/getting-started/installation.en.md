@@ -54,6 +54,38 @@ PYCPU
 
 The result should be `[2. 4. 6.]`. The first run may compile code. If it fails, check the compiler, headers or dependencies named in the error. For further installation checks, run `python -m jittor.selftest`.
 
+## Configure ROCm / HIP
+
+Install the device driver and the complete HIP development toolchain, including `hipcc`, the HIP
+runtime, the hipBLAS and rocPRIM headers and libraries, and the hipRAND device headers. The Python package does not install these
+system dependencies. For Hygon DTK, set `ROCM_HOME` to the SDK root, rather than its `hip/` subdirectory.
+
+```bash
+export JT_BACKEND=rocm
+export ROCM_HOME="${ROCM_PATH:-/opt/rocm}"
+export JITTOR_HOME="${STATE:-../jittor-lab/_state/getting-started}/rocm"
+DISABLE_MULTIPROCESSING=1 python - <<'PYHIP'
+import jittor as jt
+assert jt.compiler.has_rocm
+with jt.runtime.scope(use_cuda=1, backend_fallback="error"):
+    result = (jt.array([1.0, 2.0, 3.0]) * 2).sum()
+    result.sync()
+    assert result.location() == "device"
+    assert result.item() == 12.0
+    print("HIP device computation passed")
+PYHIP
+```
+
+`use_cuda` is the runtime's general accelerator switch; `JT_BACKEND=rocm` selects the actual backend.
+This check forbids CPU fallback. Configuration reports a missing HIP runtime development library as
+`libamdhip64.so`; missing hipBLAS or rocPRIM dependencies also fail explicitly. When the ROCm/DTK SDK
+provides the corresponding headers and libraries, optional MIOpen (convolution, batch norm, RNN inference),
+hipFFT, rocSOLVER, and RCCL integrations are supported, with the native hipBLAS/HIP paths still available
+when optional libraries are absent.
+This check does not establish optional-library, multi-device
+communication, or arbitrary-model acceptance; see [platform support](../guides/hardware/platform-support.en.md)
+for the validation scope.
+
 ## Install CUDA from PyPI wheels
 
 On Linux (`x86_64` and `aarch64`), as long as the host has a compatible NVIDIA driver and C++ compiler, you can install the CUDA runtime, math libraries (cuBLAS, cuDNN 9, NCCL, cuFFT, cuRAND, cuSPARSE), and fallback `nvcc` directly from PyPI without a separate system CUDA toolkit:

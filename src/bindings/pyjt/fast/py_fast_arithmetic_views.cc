@@ -234,12 +234,62 @@ inline bool has_any_offer(PyObject* tensor, PyObject* const* keys, size_t count)
     return false;
 }
 
-bool same_cuda_placement(const Var* a, const Var* b) {
+bool same_accelerator_placement(const Var* a, const Var* b) {
+    const auto backend = accelerator_backend_id();
     return a->placement.explicit_backend && b->placement.explicit_backend
-        && a->placement.device.backend == BackendId::Cuda
-        && b->placement.device.backend == BackendId::Cuda
+        && a->placement.device.backend == backend
+        && b->placement.device.backend == backend
         && a->device_id == b->device_id;
 }
+
+bool eager_rocm_arithmetic() {
+#ifdef IS_ROCM
+    return runtime_flag_no_grad() && !keep_graph && !amp_reg && runtime_use_cuda()
+        && accelerator_backend_id() == BackendId::Rocm
+        && PyThreadState_GetID(PyThreadState_Get()) == eager_binding_thread
+        && !PyList_GET_SIZE(eager_autocast_order)
+        && !graph_capture_active() && !state_capture_active() && !step_trace_active();
+#else
+    return false;
+#endif
+}
+
+PyObject* rocm_rope_checks = nullptr;
+PyObject* rocm_cat_checks = nullptr;
+PyObject* rocm_cat_provider = nullptr;
+PyObject* rocm_cat_supports = nullptr;
+PyObject* rocm_cat_slots = nullptr;
+unsigned int rocm_cat_type_version = 0;
+bool rocm_cat_type_match(PyObject* obj) {
+    auto* type = Py_TYPE(obj);
+    auto** dict = _PyObject_GetDictPtr(obj);
+    bool empty = !dict || !*dict || !PyDict_GET_SIZE(*dict);
+    if (empty && PyType_HasFeature(type, Py_TPFLAGS_VALID_VERSION_TAG)
+            && rocm_cat_type_version == type->tp_version_tag) return true;
+    if (!rocm_cat_slots) return false;
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(rocm_cat_slots); ++i) {
+        auto* slot = PyTuple_GET_ITEM(rocm_cat_slots, i);
+        auto* name = PyTuple_GET_ITEM(slot, 0);
+        auto* expected = PyTuple_GET_ITEM(slot, 1);
+        if (!empty && PyDict_GetItem(*dict, name)) return false;
+        auto* actual = _PyType_Lookup(type, name);
+        if (actual != expected && !(actual == nullptr && expected == Py_None)) return false;
+    }
+    if (PyType_HasFeature(type, Py_TPFLAGS_VALID_VERSION_TAG))
+        rocm_cat_type_version = type->tp_version_tag;
+    return true;
+}
+bool owners_match(PyObject* checks) {
+    if (!checks) return false;
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(checks); ++i) {
+        auto* row = PyTuple_GET_ITEM(checks, i);
+        if (PyDict_GetItem(PyTuple_GET_ITEM(row, 0), PyTuple_GET_ITEM(row, 1))
+                != PyTuple_GET_ITEM(row, 2)) return false;
+    }
+    return true;
+}
+
+bool rocm_rope_owners_match() { return owners_match(rocm_rope_checks); }
 
 PyObject* eager_rope_add(PyObject* product, PyObject* tag, const Var* like) {
     if (!eager_rope_provider || !PyTuple_CheckExact(tag) || PyTuple_GET_SIZE(tag) != 2)
@@ -247,18 +297,20 @@ PyObject* eager_rope_add(PyObject* product, PyObject* tag, const Var* like) {
     PyObject* source = PyTuple_GET_ITEM(tag, 0);
     PyObject* sine = PyTuple_GET_ITEM(tag, 1);
     if (!is_var(source) || !is_var(sine)
-            || !same_cuda_placement(like, GET_RAW_PTR(VarHolder, source)->var)
-            || !same_cuda_placement(like, GET_RAW_PTR(VarHolder, sine)->var))
+            || !same_accelerator_placement(like, GET_RAW_PTR(VarHolder, source)->var)
+            || !same_accelerator_placement(like, GET_RAW_PTR(VarHolder, sine)->var))
         return none();
     Py_INCREF(tag);
     PyObjHolder hold(tag);
     PyObject* cosine = neox_rope_cosine(product, source);
     if (!cosine || cosine == Py_None) return cosine;
     PyObjHolder factor(cosine);
-    if (!same_cuda_placement(like, GET_RAW_PTR(VarHolder, cosine)->var)
-            || !kernel_is_sole_cuda_provider("nn.neox_rope.inference",
-                                            eager_rope_provider, eager_rope_supports))
-        return none();
+    if (!same_accelerator_placement(like, GET_RAW_PTR(VarHolder, cosine)->var)) return none();
+    if (accelerator_backend_id() == BackendId::Rocm) {
+        if (!rocm_rope_owners_match() || !kernel_is_sole_provider("nn.neox_rope.inference", "rocm",
+                eager_rope_provider, Py_None, like->dtype())) return none();
+    } else if (!kernel_is_sole_cuda_provider("nn.neox_rope.inference",
+                                            eager_rope_provider, eager_rope_supports)) return none();
     return neox_rope(source, cosine, sine, eager_rope_source);
 }
 
@@ -273,40 +325,86 @@ PyObject* eager_rotate_half(PyObject* like, Var* source) {
     if ((ambient.explicit_backend && ambient != source->placement)
             || (source->device_id >= 0 && source->device_id != current_device()))
         return not_implemented();
-    static const auto& code = code_source_token("", R"(
-    __global__ static void rotate_halves(const in0_type* input, out0_type* out,
-            long long count, int h, int s, int width, longlong3 strides) {
-        for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < count;
-                i += (long long)gridDim.x * blockDim.x) {
-            const int d = i % width;
-            const long long row = i / width;
-            const long long start = row / (h * s) * strides.x
-                + row / s % h * strides.y + row % s * strides.z;
-            const int half = width / 2;
-            out[i] = d < half ? out0_type(-float(input[start + d + half]))
-                               : input[start + d - half];
-        }
-    }
-    const int blocks = std::min<int64_t>((out0->num + 255) / 256, 65535);
-    rotate_halves<<<blocks, 256>>>(in0_p, out0_p, out0->num, in0_shape1, in0_shape2,
-        in0_shape3, make_longlong3(in0->storage_stride(0), in0->storage_stride(1),
-                                   in0->storage_stride(2)));
-    CHECK(cudaGetLastError() == cudaSuccess);
-    )");
+    const auto& code = rotate_half_code_token();
     PyTensorFrontendScope scope(like);
     PyObjHolder original(to_py_object<VarHolder*>(new VarHolder(source)));
     PyObjHolder rotated(to_py_object<VarHolder*>(new VarHolder(
-        make_strided_code(source->shape, dtype, {source}, &code, {}, "cuda", true))));
+        make_strided_code(source->shape, dtype, {source}, &code, {},
+            accelerator_backend_id() == BackendId::Rocm ? "rocm" : "cuda", true))));
     if (PyObject_SetAttr(rotated.obj, rotate_half_key, original.obj) < 0) return nullptr;
     return rotated.release();
 }
 
+#ifdef IS_ROCM
+// The ordinary ROCm native binary operator already handles broadcasting,
+// storage history, placement and low-precision opmath. Skip the Python fusion
+// offer scans only for equal-dtype floating operands with no such offers.
+// Keep all scalar, subclass and tagged operands on their existing path.
+template <int Code>
+PyObject* rocm_plain_binary(PyObject* self, PyObject* other) {
+    if (accelerator_backend_id() != BackendId::Rocm || !runtime_use_cuda()
+            || !runtime_flag_no_grad() || keep_graph || amp_reg
+            || PyList_GET_SIZE(eager_autocast_order)
+            || PyThreadState_GetID(PyThreadState_Get()) != eager_binding_thread
+            || Py_TYPE(self) != reinterpret_cast<PyTypeObject*>(eager_tensor_type)
+            || Py_TYPE(other) != Py_TYPE(self)
+            || Py_TYPE(self)->tp_getattro != PyObject_GenericGetAttr
+            || !GET_INITED_FLAG(VarHolder, 1, self) || !GET_INITED_FLAG(VarHolder, 1, other))
+        return none();
+    // A factory's external-mutation marker is not a fusion offer. The native
+    // operator still observes storage history, so it need not take the slow
+    // Python offer scan merely because this marker is present.
+    for (auto* obj : {self, other}) {
+        auto** dict = _PyObject_GetDictPtr(obj);
+        if (dict && *dict && PyDict_GET_SIZE(*dict)
+                && !(PyDict_GET_SIZE(*dict) == 1
+                    && PyDict_GetItem(*dict, ext_mutable_key) == Py_True)) return none();
+    }
+    // CPython invalidates a type's version tag on class or base-class writes.
+    // Cache only the absence of class-level fusion offers, never instance
+    // state or operand eligibility.
+    static unsigned int clean_version = 0;
+    auto* type = Py_TYPE(self);
+    if (!clean_version || !PyType_HasFeature(type, Py_TPFLAGS_VALID_VERSION_TAG)
+            || clean_version != type->tp_version_tag) {
+        for (auto* key : add_offers)
+            if (_PyType_Lookup(type, key)) return none();
+        for (auto* key : mul_offers)
+            if (_PyType_Lookup(type, key)) return none();
+        static auto* nhwc_key = PyUnicode_InternFromString("_jt_nhwc_norm");
+        if (_PyType_Lookup(type, rotate_half_key) || _PyType_Lookup(type, nhwc_key)) return none();
+        if (PyType_HasFeature(type, Py_TPFLAGS_VALID_VERSION_TAG))
+            clean_version = type->tp_version_tag;
+    }
+    GraphEntryScope entry{true};
+    auto* a = GET_RAW_PTR(VarHolder, self)->var;
+    auto* b = GET_RAW_PTR(VarHolder, other)->var;
+    if (!is_floating(a->dtype()) || a->dtype() != b->dtype()
+            || !a->placement.explicit_backend || a->placement != b->placement
+            || a->placement.device.backend != BackendId::Rocm) return none();
+    return fast_binary(self, other, Code);
+}
+#endif
+
 template <int Code>
 PyObject* eager_binary_method(PyObject* self, PyObject* other) {
     if (PREDICT_BRANCH_NOT_TAKEN(!eager_mean_checked)) install_eager_mean_if_ready();
+#ifdef IS_ROCM
+    try {
+        PyObjHolder result(rocm_plain_binary<Code>(self, other));
+        if (!result.obj || result.obj != Py_None) return result.release();
+    } catch (const std::exception& error) {
+        if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+        return nullptr;
+    }
+#endif
     if (Py_TYPE(self) == reinterpret_cast<PyTypeObject*>(eager_tensor_type)
             && Py_TYPE(self)->tp_getattro == PyObject_GenericGetAttr
-            && eager_cuda_arithmetic(eager_autocast_order, eager_binding_thread)) {
+            && (eager_cuda_arithmetic(eager_autocast_order, eager_binding_thread)
+                || (eager_rocm_arithmetic() && rocm_rope_owners_match()
+                    && Py_TYPE(other) == Py_TYPE(self)
+                    && GET_INITED_FLAG(VarHolder, 1, self)
+                    && GET_INITED_FLAG(VarHolder, 1, other)))) {
         if (Py_TYPE(other) == Py_TYPE(self)) {
             try {
 #if defined(IS_CUDA) && !defined(IS_COREX)
@@ -319,7 +417,7 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
                         GraphEntryScope entry{true};
                         Var* a = GET_RAW_PTR(VarHolder, self)->var;
                         Var* b = GET_RAW_PTR(VarHolder, other)->var;
-                        if (a->num == 1 && b->num == 1 && same_cuda_placement(a, b)) {
+                        if (a->num == 1 && b->num == 1 && same_accelerator_placement(a, b)) {
                             auto is_pending_reduction = [](Var* v) {
                                 static OpId clone_id = has_op("clone") ? get_op_id("clone") : OpId{};
                                 static OpId reshape_id = has_op("reshape") ? get_op_id("reshape") : OpId{};
@@ -352,7 +450,24 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
                 Var* b = GET_RAW_PTR(VarHolder, other)->var;
                 const auto dtype = a->dtype();
                 bool plain = dtype == b->dtype() && is_floating(dtype)
-                    && same_cuda_placement(a, b);
+                    && same_accelerator_placement(a, b);
+                if (accelerator_backend_id() == BackendId::Rocm) {
+                    // Only extend the existing plain ROCm route to the two
+                    // recognized RoPE offers; all other tagged operands still
+                    // belong to the Python fusion handlers.
+                    auto admitted = [](PyObject* obj) {
+                        auto** dict = _PyObject_GetDictPtr(obj);
+                        if (!dict || !*dict || !PyDict_GET_SIZE(*dict)) return true;
+                        return PyDict_GET_SIZE(*dict) == 1 &&
+                            (PyDict_GetItem(*dict, rotate_half_key) || PyDict_GetItem(*dict, rope_sin_key));
+                    };
+                    if (!admitted(self) || !admitted(other)) plain = false;
+                    for (auto* key : add_offers) if (_PyType_Lookup(Py_TYPE(self), key)) plain = false;
+                    for (auto* key : mul_offers) if (_PyType_Lookup(Py_TYPE(self), key)) plain = false;
+                    static auto* nhwc_key = PyUnicode_InternFromString("_jt_nhwc_norm");
+                    if (_PyType_Lookup(Py_TYPE(self), rotate_half_key)
+                            || _PyType_Lookup(Py_TYPE(self), nhwc_key)) plain = false;
+                }
                 if (Code == B_ADD || Code == B_RADD) {
                     PyObject* left = arithmetic_offer(self, rope_sin_key);
                     PyObject* right = arithmetic_offer(other, rope_sin_key);
@@ -361,6 +476,9 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
                                                : eager_rope_add(self, right, a);
                         if (!fused || fused != Py_None) return fused;
                         Py_DECREF(fused);
+                        // Fall back to Python RoPE handlers (interleaved RoPE or
+                        // registered overrides) when the narrow C++ builder declines.
+                        if (accelerator_backend_id() == BackendId::Rocm) plain = false;
                     }
                     plain = plain && !has_any_offer(self, add_offers, 2)
                         && !has_any_offer(other, add_offers, 2);
@@ -401,7 +519,7 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
                                 Var* gate_v = sop->input(0);
                                 if (gate_v && gate_v->is_finished() && gate_v->dtype() == ns_float32
                                         && gate_v->shape == ready_u->shape
-                                        && same_cuda_placement(gate_v, ready_u)) {
+                                        && same_accelerator_placement(gate_v, ready_u)) {
                                     Var* sg_in[] = {gate_v, ready_u};
                                     if (auto out = try_eager_cuda_code(out_shape, dtype, sg_in, 2,
                                             {run_eager_swiglu_f32, 0, 0}, "cuda_eager_swiglu")) {
@@ -452,7 +570,12 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
                     }
 #endif
                     PyObjHolder result;
-                    if (no_outer_placement) {
+                    if (accelerator_backend_id() == BackendId::Rocm) {
+                        result.assign(fast_binary(self, other, Code));
+                        if (!result.obj) return nullptr;
+                        if (!is_var(result.obj))
+                            return PyObject_CallFunctionObjArgs(eager_binary_fallback[Code], self, other, nullptr);
+                    } else if (no_outer_placement) {
                         TensorPlacementScope placement_scope(a->placement);
                         result.assign(make_py_var_typed(
                             Py_TYPE(self), make_eager_binary(a, b, op), true));
@@ -566,8 +689,9 @@ PyObject* eager_cat(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObje
     if (n == 1 && keywords && PyTuple_GET_SIZE(keywords) == 1
             && PyTuple_GET_ITEM(keywords, 0) == cat_dim_key) dim = args[1];
     if (((n == 1 && !keywords) || (dim && PyLong_CheckExact(dim)))
-            && eager_cuda_arithmetic(PyTuple_GET_ITEM(state, 1),
-                                     PyLong_AsUnsignedLongLong(PyTuple_GET_ITEM(state, 3)))) {
+            && (eager_cuda_arithmetic(PyTuple_GET_ITEM(state, 1),
+                                     PyLong_AsUnsignedLongLong(PyTuple_GET_ITEM(state, 3)))
+                || (eager_rocm_arithmetic() && rocm_rope_owners_match()))) {
         PyObject* tensors = args[0];
         if (PyTuple_CheckExact(tensors) || PyList_CheckExact(tensors)) {
             auto* type = reinterpret_cast<PyTypeObject*>(PyTuple_GET_ITEM(state, 0));
@@ -578,14 +702,24 @@ PyObject* eager_cat(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObje
                     GraphEntryScope entry{true};
                     const Py_ssize_t count = PySequence_Fast_GET_SIZE(tensors);
                     auto** items = PySequence_Fast_ITEMS(tensors);
+                    const bool rocm = accelerator_backend_id() == BackendId::Rocm;
+                    // ROCm concat has a registered owner. Pending pairs can
+                    // enter the existing native concat selector directly;
+                    // ready pairs retain their direct launcher.
                     bool plain = count >= 2 && count <= 64
-                        && !kernel_op_registered("tensor.concat");
+                        && (rocm ? (count == 2
+                            && kernel_backend_has_no_candidates("tensor.cat_exclusive_cumprod", "rocm")
+                            && !kernel_op_registered("tensor.setitem"))
+                            : !kernel_op_registered("tensor.concat"));
                     for (Py_ssize_t i = 0; plain && i < count; ++i) {
-                        if (Py_TYPE(items[i]) != type) {
+                        if (Py_TYPE(items[i]) != type
+                                || !GET_INITED_FLAG(VarHolder, 1, items[i])
+                                || (rocm && (type->tp_getattro != PyObject_GenericGetAttr
+                                    || !rocm_cat_type_match(items[i])))) {
                             plain = false;
                             break;
                         }
-                        plain = same_cuda_placement(GET_RAW_PTR(VarHolder, items[0])->var,
+                        plain = same_accelerator_placement(GET_RAW_PTR(VarHolder, items[0])->var,
                                                    GET_RAW_PTR(VarHolder, items[i])->var);
                     }
                     if (plain) {
@@ -597,14 +731,41 @@ PyObject* eager_cat(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObje
                                 source = matching_rotate_half_source(negative, positive, 3);
                             if (source && (source->dtype() != negative->dtype()
                                     || source->dtype() != positive->dtype()
-                                    || !same_cuda_placement(source, positive)))
+                                    || !same_accelerator_placement(source, positive)))
                                 source = nullptr;
                         }
-                        PyObject* result = source ? eager_rotate_half(items[1], source)
-                                                  : fast_cat(tensors, axis);
-                        if (!result) return nullptr;
-                        PyObjHolder out(result);
-                        if (result != Py_NotImplemented) return out.release();
+                        if (!rocm) {
+                            PyObjHolder out(source ? eager_rotate_half(items[1], source)
+                                                   : fast_cat(tensors, axis));
+                            if (!out.obj || out.obj != Py_NotImplemented) return out.release();
+                        } else if (owners_match(rocm_cat_checks) && concat_selector_unchanged()) {
+                            auto* a = GET_RAW_PTR(VarHolder, items[0])->var;
+                            auto* b = GET_RAW_PTR(VarHolder, items[1])->var;
+                            // Ready operands keep the direct launcher. Pending
+                            // operands use the regular native concat selector,
+                            // which also owns channel joins and overrides.
+                            if ((!a->is_finished() || !b->is_finished())
+                                    && kernel_is_sole_provider("tensor.concat", "rocm",
+                                        rocm_cat_provider, rocm_cat_supports, a->dtype())) {
+                                PyObjHolder out(source ? eager_rotate_half(items[1], source) : not_implemented());
+                                if (!out.obj) return nullptr;
+                                if (out.obj != Py_NotImplemented) return out.release();
+                                out.assign(fast_cat(tensors, axis));
+                                if (!out.obj) return nullptr;
+                                if (out.obj != Py_NotImplemented && is_var(out.obj)) {
+                                    if (!GET_RAW_PTR(VarHolder, out.obj)->var->is_stop_grad())
+                                        GET_RAW_PTR(VarHolder, out.obj)->stop_grad();
+                                    if ((axis == -1 || axis == 3) && GET_RAW_PTR(VarHolder, out.obj)->var->shape.size() == 4) {
+                                        PyObjHolder original(rotate_half_source(items[0], items[1], 3));
+                                        if (!original.obj) return nullptr;
+                                        if (original.obj != Py_None && PyObject_SetAttr(out.obj,
+                                                rotate_half_key, original.obj) < 0) return nullptr;
+                                    }
+                                    return out.release();
+                                }
+                                if (out.obj != Py_NotImplemented) return out.release();
+                            }
+                        }
                     }
                 } catch (const std::exception& error) {
                     if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
@@ -654,7 +815,11 @@ PyObject* eager_copy_call(PyObject* self, PyObject* const* args, Py_ssize_t n, P
             && !graph_replay_stack_active()) {
         try {
             GraphEntryScope entry{true};
+#if defined(IS_ROCM) && !defined(IS_COREX)
+            if (try_rocm_fresh_copy(self, args[0])) {
+#else
             if (cuda_fast_copy_impl(self, args[0])) {
+#endif
                 Py_INCREF(self);
                 return self;
             }
@@ -958,6 +1123,37 @@ void bind_eager_neox_rope(PyObject* provider, PyObject* supports, PyObject* sour
     eager_rope_supports = supports;
     eager_rope_source = source;
 #if PY_VERSION_HEX >= 0x03090000
+    // ROCm carries source and owner checks in the source argument so the
+    // existing CUDA binding ABI remains unchanged.
+    if (supports == Py_None && PyTuple_CheckExact(source) && PyTuple_GET_SIZE(source) == 6) {
+        for (int i : {1, 2}) {
+            auto* checks = PyTuple_GET_ITEM(source, i);
+            USER_CHECK(PyTuple_CheckExact(checks)) << "invalid RoPE owner checks";
+            for (Py_ssize_t j = 0; j < PyTuple_GET_SIZE(checks); ++j) {
+                auto* row = PyTuple_GET_ITEM(checks, j);
+                USER_CHECK(PyTuple_CheckExact(row) && PyTuple_GET_SIZE(row) == 3
+                    && PyDict_CheckExact(PyTuple_GET_ITEM(row, 0))) << "invalid RoPE owner";
+            }
+        }
+        replace_reference(rocm_rope_checks, PyTuple_GET_ITEM(source, 1));
+        replace_reference(rocm_cat_checks, PyTuple_GET_ITEM(source, 2));
+        replace_reference(rocm_cat_provider, PyTuple_GET_ITEM(source, 3));
+        replace_reference(rocm_cat_supports, PyTuple_GET_ITEM(source, 4));
+        auto* slots = PyTuple_GET_ITEM(source, 5);
+        USER_CHECK(PyTuple_CheckExact(slots)) << "invalid concat slots";
+        for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(slots); ++i) {
+            auto* slot = PyTuple_GET_ITEM(slots, i);
+            USER_CHECK(PyTuple_CheckExact(slot) && PyTuple_GET_SIZE(slot) == 2
+                && PyUnicode_CheckExact(PyTuple_GET_ITEM(slot, 0))) << "invalid concat slot";
+        }
+        replace_reference(rocm_cat_slots, slots);
+        rocm_cat_type_version = 0;
+        eager_rope_source = PyTuple_GET_ITEM(source, 0);
+        Py_INCREF(eager_rope_source);
+        Py_DECREF(source);
+    }
+#endif
+#if PY_VERSION_HEX >= 0x03090000
     if (PREDICT_BRANCH_NOT_TAKEN(!eager_mean_checked)) install_eager_mean_if_ready();
 #endif
 }
@@ -1145,6 +1341,9 @@ PyObject* fast_gelu(PyObject* x) {
     NanoString own = var->dtype();
     if (!is_floating(own)) return none();
     bool low = own == ns_float16 || own == ns_bfloat16;
+    if (PyObject* rocm_gelu = try_rocm_fast_gelu(x, var, own, low))
+        return rocm_gelu;
+    if (PyErr_Occurred()) return nullptr;
     Op* producer = var->input();
     // A CUDA kernel source: only where the accelerator is CUDA (`use_cuda` is
     // also set on ACL).
@@ -1420,7 +1619,10 @@ bool try_ordered_unaliased_inplace(PyObject* self, PyObject* value) {
     return true;
 }
 
-bool try_defer_unaliased_inplace(PyObject* self, PyObject* value, bool fresh_result) {
+bool try_defer_unaliased_inplace(PyObject* self, PyObject* value, bool fresh_result,
+                                 bool fresh_basic_result) {
+    if (accelerator_backend_id() == BackendId::Rocm)
+        return fresh_basic_result && try_defer_rocm_basic_setitem(self, value);
     if (!runtime_flag_no_grad() || graph_capture_active() || !runtime_use_cuda()
             || accelerator_backend_id() != BackendId::Cuda
             || !is_var(self) || !is_var(value)) return false;

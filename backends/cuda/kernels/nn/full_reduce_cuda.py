@@ -25,7 +25,7 @@ from functools import lru_cache, wraps
 
 import jittor as jt
 from jittor._runtime.backend_libraries import library_resource
-from jittor._runtime.dispatch import dispatch_context, optional_kernel
+from jittor._runtime.dispatch import dispatch_context, optional_kernel, try_dispatch
 
 
 # One partial per block, folded by a single block in stage two, so the block
@@ -252,6 +252,32 @@ def _single_axis_reduction(ndim, args, kwargs):
     return norm_dim, keep
 
 
+def _explicit_axes(x, args, kwargs):
+    """Normalize only an unambiguous scalar/tuple axis and keepdim signature."""
+    if len(args) > 2 or set(kwargs) - {"dim", "dims", "axis", "keepdim", "keepdims"}:
+        return None
+    dimensions = [kwargs[key] for key in ("dim", "dims", "axis") if key in kwargs]
+    keeps = [kwargs[key] for key in ("keepdim", "keepdims") if key in kwargs]
+    if len(dimensions) > 1 or (dimensions and args) or len(keeps) > 1 or (keeps and len(args) > 1):
+        return None
+    dims = args[0] if args else dimensions[0] if dimensions else None
+    keep = args[1] if len(args) > 1 else keeps[0] if keeps else False
+    if type(keep) is not bool:
+        return None
+    if dims is None:
+        if not keep:
+            return None  # the ordinary whole-Var registry owns this call
+        dims = tuple(range(x.ndim))
+    elif type(dims) is int:
+        dims = (dims,)
+    elif not isinstance(dims, (tuple, list)) or not dims or any(type(d) is not int for d in dims):
+        return None
+    normalized = tuple(d + x.ndim if d < 0 else d for d in dims)
+    if any(not 0 <= d < x.ndim for d in normalized) or len(set(normalized)) != len(normalized):
+        return None
+    return normalized, keep
+
+
 def _route(native, mean):
     """Route admitted whole-Var reductions and frozen spatial means.
 
@@ -284,6 +310,16 @@ def _route(native, mean):
             fast = _full_reduce_cuda(x, divisor=divisor)
             if fast is not None:
                 return fast
+        elif (jt.compiler.has_rocm and jt.flags.use_cuda and isinstance(x, jt.Var)
+              and (x.numel() >= (1 << 22)
+                   or (x.ndim and x.numel() >= (1 << 19) and x.shape[-1] <= 32)
+                   or (x.ndim and x.shape[-1] >= (1 << 14) and x.numel() <= 64 * x.shape[-1]))):
+            explicit = _explicit_axes(x, args, kwargs)
+            if explicit is not None:
+                axes, keep = explicit
+                fast = try_dispatch("nn.axis_reduce", x, axes, mean=mean, keepdim=keep)
+                if fast is not None:
+                    return fast
         return native(x, *args, **kwargs)
 
     reduce_entry.__doc__ = getattr(native, "__doc__", None)

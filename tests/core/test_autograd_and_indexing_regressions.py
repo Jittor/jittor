@@ -311,6 +311,52 @@ class TestAutogradAndIndexingRegressions(unittest.TestCase):
             jt.core.ops.write_back([dst_view], [src_view])[0].sync()
             np.testing.assert_allclose(buf.numpy(), expected)
 
+    def test_divide_backward_after_forward_sync_preserves_quotient_output(self):
+        # BinaryOp::grad for divide reads the quotient z (-dout * z / y) when
+        # differentiating w.r.t. the denominator. Materializing forward before
+        # backward (as Torch Tensor.backward does) must keep z backed even when
+        # no external holder pins it and consumers like topk/argsort do not
+        # mark their input _needed_by_backward.
+        with jt.flag_scope(use_cuda=0):
+            rng = np.random.default_rng(42)
+            x_np = rng.standard_normal((4, 16)).astype(np.float32)
+            w_np = rng.standard_normal((16, 8)).astype(np.float32)
+
+            x1 = jt.array(x_np)
+            w1 = jt.array(w_np)
+            probs1 = jt.nn.softmax(jt.matmul(x1, w1), dim=-1)
+            weights1, _ = jt.topk(probs1, 2, dim=-1)
+            loss1 = weights1.sum()
+            del probs1, weights1
+            loss1.sync(weak_sync=False)
+            g1 = jt.grad(loss1, w1).numpy()
+
+            x2 = jt.array(x_np)
+            w2 = jt.array(w_np)
+            probs2 = jt.nn.softmax(jt.matmul(x2, w2), dim=-1)
+            weights2, _ = jt.topk(probs2, 2, dim=-1)
+            loss2 = weights2.sum()
+            g2 = jt.grad(loss2, w2).numpy()
+
+            np.testing.assert_allclose(g1, g2, rtol=1e-5, atol=1e-5)
+
+    def test_split_backward_zero_initializes_accumulator(self):
+        # Regression for GetitemOp::grads: when split slices accumulate into a
+        # shared input gradient with ns_add, the base accumulator must be
+        # zero-initialized rather than make_empty (which left uninitialized
+        # memory in slices 0..N-2 when accumulating higher-order gradients).
+        with jt.flag_scope(use_cuda=0):
+            x = jt.arange(1, 6, dtype="float32")
+            parts = jt.split(x, 1, dim=0)
+            acc = [parts[0]]
+            for part in parts[1:]:
+                acc.append(acc[-1] * part)
+            y = jt.concat(acc, dim=0)
+            g1 = jt.grad(y.sum(), x, retain_graph=True)
+            g2 = jt.grad(g1.sum(), x)
+            np.testing.assert_allclose(g1.numpy(), [153.0, 76.0, 50.0, 36.0, 24.0], rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(g2.numpy(), [186.0, 131.0, 95.0, 72.0, 50.0], rtol=1e-5, atol=1e-5)
+
     @unittest.skipUnless(_HAS_CUDA, "requires CUDA")
     def test_cuda_grouped_conv_transpose3d_bias(self):
         with jt.flag_scope(use_cuda=1):

@@ -415,6 +415,10 @@ _dispatch_state = [_dispatch_module]
 _autocast_dtype_fn = None
 _cuda_backends_cache = (None, None)
 _FAST_SDPA_DECODE = getattr(jt.core, "_fast_sdpa_decode", None)
+if jt.compiler.has_rocm:
+    from jittor.backends.rocm.decode_fast import sdpa_decode as _ROCM_SDPA_DECODE
+else:
+    _ROCM_SDPA_DECODE = None
 _DEFAULT_SDPA_DECODE_IMPL = None
 
 
@@ -473,31 +477,9 @@ def _requested_attention(query, key, value, mask, dropout, causal, scale, gqa, p
     raise RuntimeError('No available kernel for the requested SDPA backends')
 
 
-def scaled_dot_product_attention(query, key, value, attn_mask=None,
-                                 dropout_p=0.0, is_causal=False,
-                                 scale=None, enable_gqa=False, **kw):
-    global _autocast_dtype_fn
-    causal_alignment = kw.pop("_causal_alignment", "top_left")
-    if kw:
-        unexpected = ", ".join(repr(key) for key in sorted(kw))
-        raise TypeError(
-            "scaled_dot_product_attention() got unexpected keyword argument(s): %s"
-            % unexpected)
-    if is_causal and attn_mask is not None:
-        raise RuntimeError(
-            "Explicit attn_mask should not be set when is_causal=True")
-    ac_dtype = _autocast_dtype_fn
-    if ac_dtype is None:
-        from ...amp import autocast_dtype as ac_dtype
-        _autocast_dtype_fn = ac_dtype
-    backend = _dispatch_module.dispatch_context(query, key, value).backend
-    target = ac_dtype(backend) if backend in ('cuda', 'cpu') else None
-    if target is not None:
-        eligible = ('float32', 'float16', 'bfloat16')
-        query, key, value = [tensor.to(target) if _jittor_dtype_name(tensor.dtype) in eligible
-                             else tensor for tensor in (query, key, value)]
-        if attn_mask is not None and _jittor_dtype_name(attn_mask.dtype) in eligible:
-            attn_mask = attn_mask.to(target)
+def _scaled_dot_product_attention_body(query, key, value, attn_mask,
+                                       dropout_p, is_causal, scale,
+                                       enable_gqa, causal_alignment, backend):
     if attn_mask is not None and causal_mask_rewrite(query, key, attn_mask, is_causal):
         # The mask states exactly what `is_causal` states, and every backend
         # runs the latter more cheaply: cuDNN one engine call instead of a
@@ -507,13 +489,16 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
         # graph replay (35.5 -> 84 ms a qwen3 prefill, device 4.5 ms better).
         attn_mask, is_causal = None, True
     q_shape = query.shape
-    if (causal_alignment == "top_left" and len(q_shape) == 4 and q_shape[2] == 1
-            and len(key.shape) == 4 and key.shape[2] > 1):
+    if causal_alignment == "top_left" and len(q_shape) == 4 and q_shape[2] == 1:
+        k_shape = key.shape
+    else:
+        k_shape = ()
+    if len(k_shape) == 4 and (k_shape[2] > 1 or backend == 'rocm'):
         # Fast-path single-token decode when all default SDPA backends are enabled.
         cuda = _get_cuda_backends()
         if (cuda.flash_sdp_enabled() and cuda.mem_efficient_sdp_enabled()
                 and cuda.math_sdp_enabled() and cuda.cudnn_sdp_enabled()):
-            if _FAST_SDPA_DECODE is not None and not dropout_p:
+            if _FAST_SDPA_DECODE is not None and not dropout_p and backend != 'rocm':
                 decoded = _FAST_SDPA_DECODE(
                     query, key, value, attn_mask,
                     0.0, bool(is_causal), scale, bool(enable_gqa),
@@ -529,12 +514,20 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
             )
             if decoded is not None:
                 return decoded
+            if _ROCM_SDPA_DECODE is not None and backend == 'rocm' and not dropout_p:
+                decoded = _ROCM_SDPA_DECODE(query, key, value, attn_mask, bool(is_causal),
+                                            scale, bool(enable_gqa), k_shape[2])
+                if decoded is not None:
+                    return decoded
     # Torch's default fused attention rounds probability products in BF16.
     # Ask the native owner for its admitted backend-precision path; its math
     # fallback and the native public default keep FP32 intermediates.
+    rocm_backend = _dispatch_module._query_backend(
+        _dispatch_module.dispatch_context, query, key, value) == "rocm"
     precision_options = (
         {"allow_reduced_precision": True}
-        if _jittor_dtype_name(query.dtype) == "bfloat16" else {}
+        if (_jittor_dtype_name(query.dtype) == "bfloat16" or
+            (_jittor_dtype_name(query.dtype) == "float16" and rocm_backend)) else {}
     )
     selected = _requested_attention(query, key, value, attn_mask, dropout_p,
                                      is_causal, scale, enable_gqa, precision_options,
@@ -550,13 +543,16 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
         route = _ROUTES.get(route_key)
         if route is not None:
             miss, kernel = route
-            if route_key[0]:
+            # The ROCm grouped route was selected on the original compact
+            # operands before the ordinary fused path's QKV peeling. Keep
+            # the cached call on the same inputs as its first call.
+            if route_key[0] or (rocm_backend and enable_gqa):
                 pq, pk, pv, pscale = query, key, value, scale
             else:
                 pq, pk, pv, pscale = _peel_attention_qkv_views(query, key, value, scale)
             out = kernel(pq, pk, pv, attn_mask=attn_mask, dropout_p=0.0,
                          is_causal=is_causal, scale=pscale, enable_gqa=enable_gqa,
-                         **({} if enable_gqa else precision_options))
+                         **({} if (enable_gqa and not rocm_backend) else precision_options))
             if out is not None:
                 _sdpa_flash_miss(miss)
                 return out
@@ -602,6 +598,42 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
     return out
 
 
+def scaled_dot_product_attention(query, key, value, attn_mask=None,
+                                 dropout_p=0.0, is_causal=False,
+                                 scale=None, enable_gqa=False, **kw):
+    global _autocast_dtype_fn
+    causal_alignment = kw.pop("_causal_alignment", "top_left")
+    if kw:
+        unexpected = ", ".join(repr(key) for key in sorted(kw))
+        raise TypeError(
+            "scaled_dot_product_attention() got unexpected keyword argument(s): %s"
+            % unexpected)
+    if is_causal and attn_mask is not None:
+        raise RuntimeError(
+            "Explicit attn_mask should not be set when is_causal=True")
+    ac_dtype = _autocast_dtype_fn
+    if ac_dtype is None:
+        from ...amp import autocast_dtype as ac_dtype
+        _autocast_dtype_fn = ac_dtype
+    backend = _dispatch_module._query_backend(
+        _dispatch_module.dispatch_context, query, key, value)
+    ac_backend = 'cuda' if backend in ('cuda', 'rocm') else ('cpu' if backend == 'cpu' else None)
+    target = ac_dtype(ac_backend) if ac_backend is not None else None
+    if target is not None:
+        eligible = ('float32', 'float16', 'bfloat16')
+        query, key, value = [tensor.to(target) if _jittor_dtype_name(tensor.dtype) in eligible
+                             else tensor for tensor in (query, key, value)]
+        if attn_mask is not None and _jittor_dtype_name(attn_mask.dtype) in eligible:
+            attn_mask = attn_mask.to(target)
+        with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+            return _scaled_dot_product_attention_body(
+                query, key, value, attn_mask, dropout_p, is_causal,
+                scale, enable_gqa, causal_alignment, backend)
+    return _scaled_dot_product_attention_body(
+        query, key, value, attn_mask, dropout_p, is_causal,
+        scale, enable_gqa, causal_alignment, backend)
+
+
 scaled_dot_product_attention._supports_causal_alignment = True
 
 register_fidelity("torch.nn.functional.scaled_dot_product_attention", scaled_dot_product_attention, Fidelity.APPROXIMATE, "native attention mathematics with backend selection and GQA expansion; backend capability and precision restrictions apply")
@@ -630,6 +662,13 @@ def install_attention(ctx):
     nn = ctx.target_namespace.nn
     g = ctx.jittor_module
     ctx.state["sdpa_backend_cache"] = {}
+    if _ROCM_SDPA_DECODE is not None:
+        # NN extras replace the initial linear alias with this stock wrapper
+        # after attention is installed. Any subsequent replacement is live.
+        from .extra_api import _linear
+        jt.core._bind_rocm_decode_linear(nn.functional, nn.functional.linear, _linear, nn.Linear)
+        from jittor.backends.rocm.decode_fast import bind_pending_types
+        bind_pending_types(ctx.state['Var'])
 
     nn.functional.scaled_dot_product_attention = scaled_dot_product_attention
     g.scaled_dot_product_attention = scaled_dot_product_attention

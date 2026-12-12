@@ -173,8 +173,22 @@ def _acl_bfloat16_rms_norm(value, weight, epsilon):
 
 
 def _standard_rms_norm(self, args, kwargs):
-    """A fused RMS norm for the standard single-argument shape, or None."""
-    cls_name = type(self).__name__
+    """A fused RMS norm for a recognized forward contract, or None."""
+    cls = type(self)
+    if (not kwargs and len(args) in (1, 2) and type(cls) is type
+            and cls.__getattribute__ is object.__getattribute__):
+        fields = object.__getattribute__(self, '__dict__')
+        offset = len(args) == 1 and 'eps' in fields and '_norm' in vars(cls)
+        gated = len(args) == 2 and 'activation' in fields and 'variance_epsilon' in fields
+        if offset or gated:
+            from .rms_contract import contract_rms_norm
+            return contract_rms_norm(self, fields, args)
+        if len(args) == 1 and 'variance_epsilon' in fields and 'weight' in fields:
+            from .rms_contract import contract_rms_norm
+            weighted = contract_rms_norm(self, fields, args, weighted=True)
+            if weighted is not None:
+                return weighted
+    cls_name = cls.__name__
     is_diffusers_rms = (
         cls_name == "RMSNorm"
         and type(self).__module__ == "diffusers.models.normalization"
@@ -1811,6 +1825,152 @@ def _linear_training_dispatch_state(nn, dispatch):
             inspect.getattr_static(nn.Module, "__getattribute__"), missing)
 
 
+def _rocm_bfloat16_rms_state(nn, dispatch, kernels):
+    """Guard the stock hooks and the round-before-weight HIP registration."""
+    import inspect
+    from jittor.backends.rocm.kernels import rms_norm
+
+    registry = dispatch._kernels
+    inference = ('nn.rms_norm.inference', 'rocm')
+    entries = registry.get(inference, ())
+    if (len(entries) != 1 or entries[0].implementation is not kernels._rms_norm
+            or entries[0].supports is not kernels._supports_rms_norm
+            or entries[0].runtime_modes is not None
+            or entries[0].dtypes != frozenset(('float16', 'bfloat16', 'float32'))):
+        return None
+    checks = [(registry, inference, entries)]
+    training = ('nn.rms_norm.training', 'rocm')
+    training_entries = registry.get(training)
+    if training_entries:
+        from jittor.backends.rocm.kernels import rms_norm_training
+        if (len(training_entries) != 1
+                or training_entries[0].implementation is not kernels._rms_norm_training
+                or training_entries[0].supports is not kernels._supports_rms_norm_training
+                or training_entries[0].runtime_modes is not None
+                or training_entries[0].dtypes != frozenset(('float16', 'bfloat16', 'float32'))):
+            return None
+        checks.extend((vars(rms_norm_training), name, getattr(rms_norm_training, name)) for name in (
+            'supports_training', '_supports', '_output_requires_grad'))
+    checks.append((registry, training, training_entries))
+    for key in (('nn.rms_norm.training', '*'), ('nn.rms_norm.inference', '*')):
+        if registry.get(key):
+            return None
+        checks.append((registry, key, registry.get(key)))
+    hooks = vars(_backend_hooks)
+    checks.extend((hooks, name, hooks.get(name)) for name in (
+        '__getattr__', '_OPERATIONS', '_CALLS', '_is_registered', 'dispatch_context',
+        'registered_kernel', 'try_dispatch'))
+    # Direct names on the hook module would take precedence over __getattr__.
+    checks.extend((hooks, name, None) for name in ('rms_norm_cuda', 'rms_norm_training_cuda'))
+    checks.extend((vars(dispatch), name, getattr(dispatch, name)) for name in (
+        '_kernels', 'try_dispatch', 'registered_kernel', 'dispatch_context', 'select_kernel', '_NATIVE_SELECT'))
+    checks.extend((vars(rms_norm), name, getattr(rms_norm, name)) for name in (
+        'supported', '_supported', 'rms_norm', '_rms_norm', '_source'))
+    checks.append((globals(), '_jittor_dtype_name', _jittor_dtype_name))
+    hook_entries = []
+    for name, operation in (('rms_norm_cuda', 'nn.rms_norm.inference'),
+                            ('rms_norm_training_cuda', 'nn.rms_norm.training')):
+        operations, calls = _backend_hooks._OPERATIONS, _backend_hooks._CALLS
+        registered_name, call = operations.get(name), calls.get(name)
+        if (type(registered_name) is not str or registered_name != operation
+                or type(call) is not _backend_hooks._HookCall or call._operation != operation):
+            return None
+        hook_entries.extend(((operations, name, registered_name), (calls, name, call)))
+    tensor = nn.Module._frontend_tensor_type
+    parameter = nn.Parameter
+    tensor_slots, parameter_slots = (tuple(inspect.getattr_static(kind, name) for name in ('dtype', 'shape'))
+                                     for kind in (tensor, parameter))
+    return (tuple(checks), kernels._rms_norm, tensor, parameter, tensor_slots, parameter_slots,
+            type(_backend_hooks), _backend_hooks._HookCall, _backend_hooks._HookCall.__call__,
+            tuple(hook_entries), rms_norm._source)
+
+
+def _rocm_linear_dispatch_bindings(dispatch):
+    """Live owners for the no-grad ROCm dense Linear shortcut."""
+    import importlib
+    from jittor.backends.rocm.libraries import install as rocm_libraries
+
+    linear = importlib.import_module("jittor.nn.functional.linear")
+    modules = importlib.import_module("jittor.nn.modules.linear")
+    checks = []
+    for op, implementation, supports in (
+        ("linear_bias_accumulator", rocm_libraries._hipblas_linear_bias,
+         rocm_libraries._supports_linear_bias),
+        ("matmul", rocm_libraries._hipblas_matmul, rocm_libraries._supports_matmul),
+    ):
+        key = (op, "rocm")
+        entries = dispatch._kernels.get(key, ())
+        if (len(entries) != 1 or entries[0].implementation is not implementation
+                or entries[0].supports is not supports):
+            return None
+        wildcard = (op, "*")
+        wildcard_entries = dispatch._kernels.get(wildcard)
+        if wildcard_entries:
+            return None
+        checks.extend(((dispatch._kernels, key, entries),
+                       (dispatch._kernels, wildcard, wildcard_entries)))
+    return linear._NATIVE_LINEAR_BINDINGS + (
+        (vars(modules), "linear", linear._NATIVE_LINEAR_FUNCTION),
+        (vars(jt.nn), "matmul_transpose", linear._NATIVE_LINEAR_MATMUL_TRANSPOSE),
+        (vars(dispatch), "_NATIVE_SELECT", jt.core._kernel_select),
+        (vars(dispatch), "_kernels", dispatch._kernels),
+    ) + tuple(checks)
+
+
+def _rocm_int8_dispatch_bindings(dispatch):
+    import importlib
+    from jittor.backends.rocm.libraries import install as rocm_libraries
+
+    linear = importlib.import_module("jittor.nn.functional.linear")
+    key, wildcard = ("int8_matmul", "rocm"), ("int8_matmul", "*")
+    entries = dispatch._kernels.get(key, ())
+    wildcard_entries = dispatch._kernels.get(wildcard)
+    if (len(entries) != 1 or entries[0].implementation is not rocm_libraries._hipblas_int8_matmul
+            or entries[0].supports is not rocm_libraries._supports_matmul or wildcard_entries):
+        return None
+    owners = tuple(entry for entry in linear._NATIVE_LINEAR_BINDINGS if entry[0] is vars(dispatch))
+    return owners + (
+        (vars(dispatch), "_NATIVE_SELECT", jt.core._kernel_select),
+        (vars(dispatch), "_kernels", dispatch._kernels),
+        (dispatch._kernels, key, entries),
+        (dispatch._kernels, wildcard, wildcard_entries),
+    )
+
+
+def _bind_rocm_silu_provider(nn):
+    """Keep the registered lazy provider; accelerate its dense no-grad body."""
+    import inspect
+    from jittor._runtime import step_capture
+    from jittor.backends.rocm.kernels import hard_activation, pointwise
+
+    # The provider can be shared by multiple frontends. Do not stack bindings.
+    fallback = hard_activation.silu
+    if (not inspect.isfunction(fallback)
+            or fallback.__module__ != hard_activation.__name__
+            or fallback.__name__ != 'silu'):
+        return
+    if jt.code is not jt._native_code:
+        return
+    checks = [(vars(module), name, getattr(module, name))
+              for module, names in (
+                  (jt, ('code', '_native_code')),
+                  (step_capture, ('tracing',)),
+                  (pointwise, ('activation', '_code', '_source', '_output_requires_grad',
+                               '_stop_grad_outputs')),
+              ) for name in names]
+    attrs = ('dtype', 'shape', 'numel', '_storage_is_contiguous', '_storage_offset',
+             'stop_grad', 'var_ptr', '_saved_storage_version', '__getattribute__',
+             '__setattr__', '__torch_function__', '_torch_wrapper_meta')
+    kinds = (jt.Var, nn.Module._frontend_tensor_type)
+    types = tuple((kind, tuple((name, inspect.getattr_static(kind, name, None))
+                              for name in attrs)) for kind in dict.fromkeys(kinds))
+    header, source = pointwise._source(('silu',), False)
+    fast = jt.core._bind_rocm_silu_provider(fallback, tuple(checks), types,
+                                           step_capture.tracing, header, source)
+    if fast is not None:
+        hard_activation.silu = fast
+
+
 def _install_module_methods(nn, registry=None):
     """Bind the torch-compatible ``nn.Module`` methods; all are module level.
 
@@ -1823,6 +1983,13 @@ def _install_module_methods(nn, registry=None):
     """
     registry = registry_for(jt, registry)
     M = nn.Module
+    if getattr(jt.compiler, 'has_rocm', False):
+        from ...context import get_install_context
+        from ...grad import _bind_rocm_clip_l2
+        from .rms_contract import bind_tensor_contract
+        bind_tensor_contract(get_install_context(jt))
+        _bind_rocm_clip_l2()
+        _bind_rocm_silu_provider(nn)
 
     # A fresh install re-reads the pipelining env var and forgets any threshold a
     # previous one had been asked for.
@@ -1851,6 +2018,7 @@ def _install_module_methods(nn, registry=None):
     from jittor.nn.functional import activation as _activation
     from jittor._core import arg_policy as _arg_policy
     from jittor.nn.modules.normalization import GroupNorm as _NativeGroupNorm
+    from jittor.nn.functional import convolution as _convolution
     from jittor.backends.cuda.kernels.nn import group_norm_cuda as _group_norm_cuda
     from jittor._runtime import dispatch as _kernel_dispatch
     if _kernel_dispatch._NATIVE_SELECT is None:
@@ -1893,6 +2061,8 @@ def _install_module_methods(nn, registry=None):
         "residual_offers": _activation._RESIDUAL_OFFERS,
         "arg_policy_warned": _arg_policy._warned,
         "conv_execute": _NativeConv.execute,
+        "conv_function": _convolution.conv2d,
+        "conv_forward": _NativeConv._conv_forward,
         "conv_cudnn_kernel": getattr(_cudnn_backend._try_cudnn_conv2d, "__wrapped__", None),
         "cudnn_backend": _cudnn_backend,
         "conv_filter_key": _cudnn_backend._FILTER_OHWI,
@@ -1902,12 +2072,34 @@ def _install_module_methods(nn, registry=None):
         "lt_linear_source": _lt_linear._source,
         "lt_linear_act_build": jt.core._lt_linear_act_build,
         "layer_norm_execute": _NativeLayerNorm.execute,
+        "layer_norm_function": _normalization.layer_norm,
         "layer_norm_inference": _layer_norm_cuda._layer_norm_no_grad_cuda.__wrapped__,
         "layer_norm_source": _layer_norm_cuda._affine_source,
         "layer_norm_weight_only_source": _layer_norm_cuda._weight_only_source,
         "residual_layer_norm_source": _layer_norm_cuda._residual_layer_norm_source,
         "acl_possible": bool(getattr(jt.compiler, "has_acl", 0)),
     }
+    if getattr(jt.compiler, "has_rocm", False):
+        from jittor.backends.rocm import kernels as _rocm_kernels
+        from . import convolution as _torch_convolution
+        from jittor.backends.rocm.kernels import normalization as _rocm_norm
+        from jittor.backends.rocm.libraries import install as _rocm_libraries
+        _dispatch_parts.update(
+            rocm_linear_kernel=_rocm_libraries._hipblas_linear_bias,
+            rocm_matmul_kernel=_rocm_libraries._hipblas_matmul,
+            rocm_int8_kernel=_rocm_libraries._hipblas_int8_matmul,
+            rocm_int8_bindings=_rocm_int8_dispatch_bindings(_kernel_dispatch),
+            rocm_linear_bindings=_rocm_linear_dispatch_bindings(_kernel_dispatch),
+            rocm_conv_kernel=_rocm_kernels._conv2d,
+            rocm_bfloat16_rms_state=_rocm_bfloat16_rms_state(nn, _kernel_dispatch, _rocm_kernels),
+            torch_conv2d_state=_torch_convolution._native_conv2d_state(nn),
+            rocm_group_kernel=_rocm_kernels._group_norm,
+            rocm_layer_kernel=_rocm_kernels._layer_norm,
+            rocm_norm_source=_rocm_norm._source,
+            rocm_norm_header=_rocm_norm._HEADER,
+            rocm_layer_header=_rocm_norm._LAYER_HEADER,
+            rocm_group_build=jt.core._group_norm_rocm_build,
+        )
     jt.core._module_call_bind(M, _call, _dispatch_module_call, _published_ids,
                               _pipeline_state, _active_device_context,
                               _nn_frontend.python_module_call, _dispatch_parts)

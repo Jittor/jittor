@@ -62,11 +62,11 @@ EXTERN_LIB IndexFault* device_index_fault();
 // one path with no check at all, and it is the path embedding lookups take.
 //
 // On device there is nobody to report to, so the kernel records the offending
-// index in `device_index_fault()` and traps. That aborts the launch and
-// surfaces as a CUDA error at the next synchronisation, whose message then
-// names the index (helper_cuda.h). It is the same bargain PyTorch makes for its
-// device-side asserts: the context does not survive, and that is still better
-// than a silent wrong answer.
+// index in `device_index_fault()` (or prints when there is no mapped record)
+// and traps. Both CUDA and HIP compile this device branch. The bad access is
+// never issued; the backend reports a failed launch or invalidates the queue.
+// As with other device-side assertions, callers cannot assume the context
+// survives. This is preferable to a silently clamped, incorrect answer.
 //
 // Only the first offending thread writes the record. `dim` goes last, behind a
 // system fence, so the host never reads a half-written one. Every other thread
@@ -77,7 +77,7 @@ JT_INDEX_BOUNDS_HD inline int64 bounded_index(int64 v, int64 size, int dim,
                                               IndexFault* fault) {
     int64 w = v < 0 ? v + size : v;
     if (w < 0 || w >= size) {
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) || (defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__)
         if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
             fault->index = v;
             fault->size = size;
@@ -88,7 +88,11 @@ JT_INDEX_BOUNDS_HD inline int64 bounded_index(int64 v, int64 size, int dim,
             printf("[jittor] index %lld is out of bounds for dimension %d "
                    "with size %lld\n", (long long)v, dim, (long long)size);
         }
+#if defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__
+        __builtin_trap();
+#else
         __trap();
+#endif
 #else
         if (fault) {
             fault->index = v;

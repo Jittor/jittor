@@ -65,6 +65,7 @@ DECLARE_RUNTIME_FLAG(bool, no_grad);
 DECLARE_FLAG(int, keep_graph);
 DECLARE_FLAG(int, profiler_enable);
 DECLARE_FLAG(int, trace_py_var);
+EXTERN_LIB list<VarPtr> fetcher_to_free;
 
 struct PendingSubmissionScope {
     SubmissionPipeline& pipeline;
@@ -83,11 +84,12 @@ struct PendingSubmissionScope {
 // good (async_exec.cc), and so do the extra flushes it was taken for -- every
 // flush releases the GIL inside the executor, and two threads building one
 // graph is not something the executor serializes. Nor where the worker does
-// not run at all (anywhere but CUDA and ACL, see `may_run_async`): there the
+// not run at all (anywhere but CUDA, ROCm and ACL, see `may_run_async`): there the
 // extra flushes would only cut fusion.
 static bool worker_admits_accelerator() {
     const BackendId accelerator = accelerator_backend_id();
-    if (accelerator != BackendId::Cuda && accelerator != BackendId::Acl) return false;
+    if (accelerator != BackendId::Cuda && accelerator != BackendId::Rocm
+            && accelerator != BackendId::Acl) return false;
     const auto& policy = backend_ops(accelerator).execution;
     if (policy.async_requires_strict_fallback
             && runtime_backend_fallback().policy != "error")
@@ -593,7 +595,7 @@ shared_ptr<BatchState> acquire_batch_state() {
 // allocator, whose delayed frees go back in the order their stream callbacks
 // fire -- an order that only holds while every free is on one stream.
 static bool may_run_async(const ExecPlan& plan) {
-    // CUDA, and ACL under `backend_fallback=error`: an ACL host fallback
+    // CUDA, plus ROCm and ACL under `backend_fallback=error`: an ACL host fallback
     // flips the process-wide `use_cuda` under the Python thread's feet, and
     // only that policy rules a fallback out entirely
     // (`async_requires_strict_fallback`). The worker needs no device binding
@@ -645,9 +647,12 @@ void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync, boo
     // work to submit. Optimizer stores repeatedly reach this case for both
     // sides of an already completed storage-alias update. Keep the worker
     // wait and entry lock above, but do not plan an empty batch or reset the
-    // pending-operator budget. Weak/device syncs, kept graphs and failures
-    // must still take their ordinary execution path.
-    if (!device_sync && !weak_sync && !may_defer && !keep_graph
+    // pending-operator budget. A keep_graph=2 replay also synchronizes its
+    // already-materialized copy buffers while staging inputs and results.
+    // Those roots have no kept work to re-execute; the predicate below still
+    // excludes kept roots, unresolved shapes and failed execution.
+    if (!device_sync && !weak_sync && !may_defer
+            && (!keep_graph || (keep_graph == 2 && fetcher_to_free.empty()))
             && !graph_capture_active() && !vars.empty()
             && std::all_of(vars.begin(), vars.end(), [](Var* v) {
                 return v->is_finished() && !v->flag(VarFlags::_kept)

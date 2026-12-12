@@ -166,7 +166,7 @@ def _remember_folded_leaves(entries):
 
 
 def _input_storage_version(value):
-    if value.placement_backend == 1:
+    if value.placement_backend != 0:
         return tuple(value._step_guarded_storage_version())
     return ()
 
@@ -284,6 +284,14 @@ def publish_gradients(leaves):
         _ACTIVE.published_gradients.extend(leaves)
 
 
+def captures_gradients_of(parameters):
+    """Whether this step's own backward published each parameter gradient."""
+    if _ACTIVE is None:
+        return False
+    own = {id(p) for p in _ACTIVE.published_gradients}
+    return all(id(p) in own for p in parameters)
+
+
 def keep_shape_dependency(indices):
     # Some dynamic outputs are used only through their Python shape. Their
     # coordinate producers still need to run during replay preflight, before
@@ -346,6 +354,10 @@ def live_fused_update(impl, lr, steps, indices, read_lr, frozen, found_inf=None,
     `owner`, and taken off the step the kernel sees -- the bias correction of
     the step after a skip is what it would have been in eager mode.
     """
+    pack = getattr(impl, 'pack_live_adam_hyperparameters', None)
+    if pack is not None and found_inf is not None:
+        refuse("this optimizer header does not handle a device GradScaler skip")
+        return lr
     if (not getattr(impl, "accepts_live_step", False) or not indices
             or len({int(steps[i]) for i in indices}) != 1):
         refuse("this optimizer update cannot read its step count on the device")
@@ -368,6 +380,11 @@ def live_fused_update(impl, lr, steps, indices, read_lr, frozen, found_inf=None,
     first = indices[0]
     live_hyper = bool(getattr(impl, 'accepts_live_hyperparameters', False))
     dtype = getattr(impl, "live_hyperparameter_dtype", "float32")
+    if pack is not None:
+        def refresh_packed():
+            betas, decay, epsilon = frozen()
+            return pack(float(steps[first]), float(read_lr()), betas, decay, epsilon)
+        return live_array(refresh_packed(), refresh_packed, dtype=dtype)
     if live_hyper:
         def refresh():
             betas, decay, epsilon = frozen()
@@ -411,13 +428,34 @@ def _materialize(var):
 #: same counter. It used to set up a cuRAND state per element, a skip-ahead to
 #: the element's subsequence, and draw in double precision: a BERT-base
 #: dropout's mask took 26 us for 3 M elements, compute-bound.
-_PHILOX = r"""
+_PHILOX_PREFIX = (
+    r"""
+#include <hip/hip_runtime.h>
+__device__ __forceinline__ uint4 jt_philox4x32_10(uint4 c, uint2 k) {
+    for (int r = 0; r < 10; ++r) {
+        unsigned long long p0 = 0xD2511F53ull * c.x;
+        unsigned long long p1 = 0xCD9E8D57ull * c.z;
+        c = make_uint4(
+            unsigned(p1 >> 32) ^ c.y ^ k.x, unsigned(p1),
+            unsigned(p0 >> 32) ^ c.w ^ k.y, unsigned(p0));
+        k.x += 0x9E3779B9u;
+        k.y += 0xBB67AE85u;
+    }
+    return c;
+}
+"""
+    if getattr(jt.compiler, "has_rocm", False)
+    else r"""
 #include <curand_kernel.h>
+#define jt_philox4x32_10 curand_Philox4x32_10
+"""
+)
+_PHILOX = _PHILOX_PREFIX + r"""
 __device__ __forceinline__ uint4 jt_capture_bits(const long long* state, long long draw,
                                                  unsigned long long block) {
     unsigned long long slot = (unsigned long long)(state[1] + draw);
     unsigned long long seed = (unsigned long long)state[0];
-    return curand_Philox4x32_10(
+    return jt_philox4x32_10(
         make_uint4((unsigned)block, (unsigned)(block >> 32), (unsigned)slot, (unsigned)(slot >> 32)),
         make_uint2((unsigned)seed, (unsigned)(seed >> 32)));
 }
@@ -488,11 +526,12 @@ class _StepRandom:
         return [self._seed, self.base]
 
 
-#: The Philox kernels below are CUDA source. `use_cuda` is set on ACL and ROCm
-#: builds as well; there a step's draws stay the runtime's own random ops,
-#: which a capture refuses (`_graph_has_nondeterministic_op`), so the step
+#: The Philox kernels below compile under both CUDA and ROCm/HIP. `use_cuda` is
+#: set on ACL builds as well; there a step's draws stay the runtime's own random
+#: ops, which a capture refuses (`_graph_has_nondeterministic_op`), so the step
 #: runs as written instead of failing to compile.
-_CUDA_BUILD = bool(getattr(jt.compiler, "is_cuda", False))
+_CUDA_BUILD = bool(getattr(jt.compiler, "is_cuda", False)
+                   or getattr(jt.compiler, "has_rocm", False))
 
 
 def random_draw(shape, dtype, type):
@@ -1465,16 +1504,24 @@ class StepCapture:
             return _rebuild(cap.template, outs)
 
         outs = [_empty_like(o) for o in cap.outputs]
-        with jt.no_grad():
+        flags = jt.flags
+        no_grad = flags.no_grad
+        # Only the scalar no_grad flag is changed here; the generic flag_scope
+        # machinery for device transitions and dictionary flags is unnecessary.
+        try:
+            flags.no_grad = 1
             for out, src in zip(outs, sources):
                 out._copy_into(src, False)
-        guarded = [i for i, out in enumerate(outs) if bool(out.requires_grad)]
-        if not jt.flags.no_grad and guarded:
-            extra = [v for v in _input_vars(call_inputs, []) if bool(v.requires_grad)]
-            differentiable = _unique(cap.differentiable_leaves + extra) if extra else cap.differentiable_leaves
-            if differentiable:
-                for i in guarded:
-                    outs[i] = _replayed_result(outs[i], differentiable)
+        finally:
+            flags.no_grad = no_grad
+        if not no_grad:
+            guarded = [i for i, out in enumerate(outs) if bool(out.requires_grad)]
+            if guarded:
+                extra = [v for v in _input_vars(call_inputs, []) if bool(v.requires_grad)]
+                differentiable = _unique(cap.differentiable_leaves + extra) if extra else cap.differentiable_leaves
+                if differentiable:
+                    for i in guarded:
+                        outs[i] = _replayed_result(outs[i], differentiable)
         return _rebuild(cap.template, outs)
 
     # -- guards --------------------------------------------------------
@@ -1539,6 +1586,8 @@ class StepCapture:
                 given[arg_idx]._copy_into(updated, False)
 
     def _write_back(self, cap):
+        if not cap.state:
+            return
         with jt.no_grad():
             for _, old, new, inplace in cap.state:
                 if not inplace:
@@ -1665,6 +1714,8 @@ class StepCapture:
                 and not cap.frozen_random and jt.flags.use_cuda
                 and _core.graph_capture_supported()):
             self._pool = _function_pool(self._fn)
+        if self._pool is None:
+            return self._replay_in_pool(cap, args, kwargs)
         with _pool_scope(self._pool):
             return self._replay_in_pool(cap, args, kwargs)
 
@@ -1673,7 +1724,12 @@ class StepCapture:
             # Finish the previous launch before preflight or a replay hook
             # writes host staging that its asynchronous H2D may still read.
             _core.graph_wait()
-        given = _input_vars((args, kwargs), [])
+        # One positional tensor is already in flattening order and cannot
+        # have duplicate holders. All other calls retain the recursive walk.
+        if not kwargs and len(args) == 1 and isinstance(args[0], jt.Var):
+            given = args
+        else:
+            given = _input_vars((args, kwargs), [])
         # Resolve feeds that may read the preceding replay before entering
         # keep_graph or copying into the captured input slots.
         pending = [value for value in given if not value.is_finished]
@@ -1741,7 +1797,9 @@ class StepCapture:
             if not dynamic_prefix or skip_dynamic_preflight:
                 # Dynamic replay without prologue hooks stages inputs here so
                 # graph_launch_host_prefix evaluates the dynamic prefix once.
-                with jt.no_grad():
+                no_grad = jt.flags.no_grad
+                try:
+                    jt.flags.no_grad = 1
                     staged = (self._cuda_graph
                               and (not self._graph_has_host_prefix or skip_dynamic_preflight)
                               and not cap.host_inputs
@@ -1749,6 +1807,8 @@ class StepCapture:
                     if not staged:
                         for target, source in zip(cap.inputs, given):
                             target._copy_into(source)
+                finally:
+                    jt.flags.no_grad = no_grad
             if self._cuda_graph and not _core.graph_leaves_moved(self._cuda_graph):
                 allow_direct = False
                 if self._direct_out_state is not None and self._graph_out:
@@ -1810,9 +1870,13 @@ class StepCapture:
             if rank_before > 4:
                 jt.flags.auto_compile_shapes_rank = 4
             try:
-                with _pool_allocations(self._pool):
+                if self._pool is None:
                     jt.sync(cap.roots, False, False)
                     self._write_back(cap)
+                else:
+                    with _pool_allocations(self._pool):
+                        jt.sync(cap.roots, False, False)
+                        self._write_back(cap)
             finally:
                 jt.flags.auto_compile_shapes_rank = rank_before
             result = self._results(cap, cap.outputs, (args, kwargs))

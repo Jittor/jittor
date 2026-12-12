@@ -6,6 +6,8 @@
 #include "runtime/device.h"
 #include "ops/op_register.h"
 #include <cmath>
+#include <climits>
+#include <cstring>
 #include <stdexcept>
 
 namespace jittor {
@@ -18,7 +20,7 @@ namespace {
 // A native stand-in for a `supports` predicate; see kernel_select_native_rule.
 struct NativeRule {
     enum Kind { none, same_float, same_float_or_complex, same_blas, rms_inference, rms_training, ln_inference,
-                depthwise_conv2d, group_norm } kind = none;
+                depthwise_conv2d, group_norm, rocm_conv2d, rocm_group, rocm_layer, rocm_linear_bias, rocm_matmul, rocm_batched_matmul } kind = none;
     string op;
 };
 enum Verdict { declines = 0, accepts = 1, unknown = 2 };
@@ -145,6 +147,174 @@ int depthwise_fast_path(PyObject* kwargs) {
     return on;
 }
 
+bool integer64(PyObject* value, int64& result) {
+    if (!PyLong_CheckExact(value)) return false;
+    int overflow = 0;
+    result = PyLong_AsLongLongAndOverflow(value, &overflow);
+    if (PyErr_Occurred()) { PyErr_Clear(); return false; }
+    return !overflow;
+}
+
+bool geometry_pair(PyObject* value, int64& a, int64& b) {
+    if (PyLong_CheckExact(value)) return integer64(value, a) && (b = a, true);
+    if (PyTuple_CheckExact(value) && PyTuple_GET_SIZE(value) == 2)
+        return integer64(PyTuple_GET_ITEM(value, 0), a) && integer64(PyTuple_GET_ITEM(value, 1), b);
+    if (PyList_CheckExact(value) && PyList_GET_SIZE(value) == 2)
+        return integer64(PyList_GET_ITEM(value, 0), a) && integer64(PyList_GET_ITEM(value, 1), b);
+    return false;
+}
+
+Verdict rocm_matmul_rule(PyObject* args, bool batched) {
+    auto n = PyTuple_GET_SIZE(args);
+    if (n < 2 || n > 4 || !is_var(PyTuple_GET_ITEM(args, 0))
+            || !is_var(PyTuple_GET_ITEM(args, 1))) return unknown;
+    Var* a = GET_RAW_PTR(VarHolder, PyTuple_GET_ITEM(args, 0))->var;
+    Var* b = GET_RAW_PTR(VarHolder, PyTuple_GET_ITEM(args, 1))->var;
+    if (a->num < 0 || b->num < 0) return unknown;
+    if (a->dtype() != b->dtype()) return declines;
+    auto rank = a->shape.size();
+    if (batched) {
+        if (rank < 3 || b->shape.size() != rank) return declines;
+        for (uint axis = 0; axis < rank-2; ++axis)
+            if (a->shape[axis] != b->shape[axis]) return declines;
+        return accepts;
+    }
+    if (b->shape.size() != 2) return declines;
+    if (rank == 2) return accepts;
+    if (rank < 2 || !is_floating(a->dtype())) return declines;
+    if (n == 2) return accepts;
+    PyObject* trans_a = PyTuple_GET_ITEM(args, 2);
+    if (!PyBool_Check(trans_a) && !PyLong_CheckExact(trans_a)) return unknown;
+    return PyObject_IsTrue(trans_a) ? declines : accepts;
+}
+
+Verdict rocm_linear_bias_rule(PyObject* args) {
+    if (PyTuple_GET_SIZE(args) != 3) return unknown;
+    Var* values[3];
+    bool dense = true;
+    for (int i = 0; i < 3; ++i) {
+        PyObject* value = PyTuple_GET_ITEM(args, i);
+        if (!is_var(value)) return unknown;
+        values[i] = GET_RAW_PTR(VarHolder, value)->var;
+        if (values[i]->num < 0) return unknown;
+        dense &= values[i]->is_contiguous();
+        // Autograd and mixed inputs retain the Python autocast predicate.
+        if ((!runtime_flag_no_grad() && requires_grad(values[i])) || values[i]->dtype() != values[0]->dtype())
+            return unknown;
+    }
+    Var* x = values[0];
+    Var* w = values[1];
+    Var* b = values[2];
+    if (amp_reg) return unknown;
+    NanoString dtype = x->dtype();
+    if (dtype != ns_float32 && dtype != ns_float16 && dtype != ns_bfloat16) return declines;
+    if (x->shape.size() < 2 || w->shape.size() != 2 || b->shape.size() != 1
+            || x->num <= 0 || w->num <= 0
+            || x->shape[x->shape.size()-1] != w->shape[1] || b->shape[0] != w->shape[0]) return declines;
+    if (w->shape[1] > INT_MAX || w->shape[0] > INT_MAX || x->num / w->shape[1] > INT_MAX)
+        return declines;
+    // Half GEMM packs strided inputs to keep bias addition in FP32.
+    return dense || dtype != ns_float32 ? accepts : declines;
+}
+
+Verdict rocm_norm_rule(PyObject* args, bool group) {
+    if (PyTuple_GET_SIZE(args) != 5 || !is_var(PyTuple_GET_ITEM(args, 0))
+            || !is_var(PyTuple_GET_ITEM(args, 2)) || !is_var(PyTuple_GET_ITEM(args, 3)))
+        return unknown;  // Scalar/mixed affine forms retain the Python predicate.
+    Var* x = GET_RAW_PTR(VarHolder, PyTuple_GET_ITEM(args, 0))->var;
+    Var* w = GET_RAW_PTR(VarHolder, PyTuple_GET_ITEM(args, 2))->var;
+    Var* b = GET_RAW_PTR(VarHolder, PyTuple_GET_ITEM(args, 3))->var;
+    if (x->num < 0 || w->num < 0 || b->num < 0) return unknown;
+    if (!is_floating(x->dtype()) || w->dtype() != x->dtype() || b->dtype() != x->dtype()
+            || amp_reg || (!runtime_flag_no_grad() && (requires_grad(x) || requires_grad(w) || requires_grad(b))))
+        return declines;
+    PyObject* eps = PyTuple_GET_ITEM(args, 4);
+    if (!PyFloat_CheckExact(eps) && !PyLong_CheckExact(eps)) return unknown;
+    double epsilon = PyFloat_AsDouble(eps);
+    if (PyErr_Occurred()) { PyErr_Clear(); return unknown; }
+    if (!std::isfinite(epsilon) || epsilon <= 0) return declines;
+    PyObject* extent = PyTuple_GET_ITEM(args, 1);
+    int64 width = 1, rows;
+    if (group) {
+        int64 groups;
+        if (!integer64(extent, groups)) return unknown;
+        if (x->shape.size() < 2 || groups <= 0 || x->shape[1] <= 0 || x->shape[1] % groups)
+            return declines;
+        if (w->shape != NanoVector{x->shape[1]} || b->shape != NanoVector{x->shape[1]}) return declines;
+        width = x->shape[1] / groups;
+        for (int i = 2; i < x->shape.size(); ++i) {
+            if (x->shape[i] <= 0 || width > 1048576 / x->shape[i]) return declines;
+            width *= x->shape[i];
+        }
+        if (x->shape[0] > INT_MAX / groups) return declines;
+        rows = x->shape[0] * groups;
+        // Match the ROCm single-block group normalization predicate.
+        if (rows > 0 && rows <= 32 && width >= 262144) return declines;
+    } else {
+        if (!PyTuple_CheckExact(extent)) return unknown;
+        int rank = PyTuple_GET_SIZE(extent);
+        if (!rank || rank > x->shape.size()) return declines;
+        if (w->shape.size() != rank || b->shape.size() != rank) return declines;
+        for (int i = 0; i < rank; ++i) {
+            int64 size;
+            if (!integer64(PyTuple_GET_ITEM(extent, i), size)) return unknown;
+            if (size <= 0 || size != x->shape[x->shape.size()-rank+i]
+                    || w->shape[i] != size || b->shape[i] != size || width > 1048576 / size)
+                return declines;
+            width *= size;
+        }
+        rows = x->num / width;
+    }
+    return width > 0 && width <= 1048576 && rows <= INT_MAX ? accepts : declines;
+}
+
+Verdict rocm_conv_rule(PyObject* args) {
+    if (PyTuple_GET_SIZE(args) != 7 || !is_var(PyTuple_GET_ITEM(args, 0))
+            || !is_var(PyTuple_GET_ITEM(args, 1))) return unknown;
+    if (amp_reg) return unknown;  // prefers_half(), including native AMP policy.
+    Var* x = GET_RAW_PTR(VarHolder, PyTuple_GET_ITEM(args, 0))->var;
+    Var* w = GET_RAW_PTR(VarHolder, PyTuple_GET_ITEM(args, 1))->var;
+    PyObject* bias = PyTuple_GET_ITEM(args, 2);
+    if (bias != Py_None && !is_var(bias)) return unknown;
+    if (x->num < 0 || w->num < 0
+            || (bias != Py_None && GET_RAW_PTR(VarHolder, bias)->var->num < 0)) return unknown;
+    const auto dtype = x->dtype();
+    const bool narrow = dtype == ns_float16 || dtype == ns_bfloat16;
+    // Leave training, bias, and frozen-input decisions to Python.
+    if (narrow && (!runtime_flag_no_grad() || bias != Py_None)) return unknown;
+    if (x->shape.size() != 4 || w->shape.size() != 4
+            || (dtype != ns_float32 && !narrow) || w->dtype() != dtype
+            || (bias != Py_None && GET_RAW_PTR(VarHolder, bias)->var->dtype() != ns_float32)) return declines;
+    int64 groups, sh, sw, ph, pw, dh, dw;
+    if (!integer64(PyTuple_GET_ITEM(args, 6), groups)
+            || !geometry_pair(PyTuple_GET_ITEM(args, 3), sh, sw)
+            || !geometry_pair(PyTuple_GET_ITEM(args, 4), ph, pw)
+            || !geometry_pair(PyTuple_GET_ITEM(args, 5), dh, dw)) return unknown;
+    if (groups != 1) return unknown;  // Python owns the bounded grouped inference predicate.
+    if (!w->is_contiguous()) return declines;
+    if (sh <= 0 || sw <= 0 || dh <= 0 || dw <= 0 || ph < 0 || pw < 0) return unknown;
+    for (int i = 0; i < 4; ++i) {
+        if (x->shape[i] > INT_MAX || w->shape[i] > INT_MAX) return declines;
+        if (w->shape[i] <= 0 || (i && x->shape[i] <= 0)) return unknown;
+    }
+    for (int64 v : {sh, sw, ph, pw, dh, dw}) if (v > INT_MAX) return declines;
+    int64 h = x->shape[2] + 2*ph - dh*(w->shape[2]-1) - 1;
+    int64 v = x->shape[3] + 2*pw - dw*(w->shape[3]-1) - 1;
+    if (h < 0 || v < 0) return declines;
+    int64 oh = h/sh+1, ow = v/sw+1;
+    if (oh > INT_MAX || ow > INT_MAX || oh > INT_MAX/ow) return declines;
+    int64 spatial = oh*ow, batch = x->shape[0];
+    if (batch > INT_MAX/spatial || x->shape[1] > INT_MAX/w->shape[2]
+            || x->shape[1]*w->shape[2] > INT_MAX/w->shape[3]) return declines;
+    int64 inner = x->shape[1]*w->shape[2]*w->shape[3], columns = batch*spatial;
+    // Narrow inference is forward-only and tiles typed columns as needed.
+    if (narrow) return inner <= (256LL << 20)/2 ? accepts : declines;
+    if (!columns || inner <= (256LL << 20)/4/columns) return accepts;
+    // Large inference calls can tile the workspace; the Python predicate
+    // owns the shared autograd decision for this case.
+    return unknown;
+}
+
 Verdict evaluate(const NativeRule& rule, PyObject* args, PyObject* kwargs) {
     if (!PyTuple_Check(args)) return unknown;
     Py_ssize_t n = PyTuple_GET_SIZE(args);
@@ -153,6 +323,12 @@ Verdict evaluate(const NativeRule& rule, PyObject* args, PyObject* kwargs) {
     bool conv2d_call = n == 7 && depthwise_fast_path(kwargs) >= 0;
     if (kwargs && kwargs != Py_None && PyDict_GET_SIZE(kwargs) && !conv2d_call)
         return unknown;
+    if (rule.kind == NativeRule::rocm_group || rule.kind == NativeRule::rocm_layer)
+        return rocm_norm_rule(args, rule.kind == NativeRule::rocm_group);
+    if (rule.kind == NativeRule::rocm_conv2d) return rocm_conv_rule(args);
+    if (rule.kind == NativeRule::rocm_linear_bias) return rocm_linear_bias_rule(args);
+    if (rule.kind == NativeRule::rocm_matmul || rule.kind == NativeRule::rocm_batched_matmul)
+        return rocm_matmul_rule(args, rule.kind == NativeRule::rocm_batched_matmul);
     if (rule.kind == NativeRule::group_norm) {
         // `_supports_group_norm(x, num_groups, weight, bias, eps)`.
         if (n != 5 || !is_var(PyTuple_GET_ITEM(args, 0))) return unknown;
@@ -314,6 +490,18 @@ void kernel_select_native_rule(PyObject* fn, const string& rule) {
         parsed.kind = NativeRule::depthwise_conv2d;
     } else if (rule == "group_norm") {
         parsed.kind = NativeRule::group_norm;
+    } else if (rule == "rocm_conv2d") {
+        parsed.kind = NativeRule::rocm_conv2d;
+    } else if (rule == "rocm_group_norm") {
+        parsed.kind = NativeRule::rocm_group;
+    } else if (rule == "rocm_layer_norm") {
+        parsed.kind = NativeRule::rocm_layer;
+    } else if (rule == "rocm_linear_bias") {
+        parsed.kind = NativeRule::rocm_linear_bias;
+    } else if (rule == "rocm_matmul") {
+        parsed.kind = NativeRule::rocm_matmul;
+    } else if (rule == "rocm_batched_matmul") {
+        parsed.kind = NativeRule::rocm_batched_matmul;
     } else {
         throw std::invalid_argument("unknown native kernel rule: " + rule);
     }
@@ -346,10 +534,31 @@ bool kernel_cuda_sole_candidate(const char* op, PyObject* expected_impl) {
 }
 
 bool kernel_cuda_has_no_candidates(const char* op) {
+    return kernel_backend_has_no_candidates(op, "cuda");
+}
+
+bool kernel_backend_has_no_candidates(const char* op, const char* backend) {
     if (!candidates_fn || !registered_ops) return false;
     if (!kernel_op_registered(op)) return true;
-    const auto& entries = lookup(op, "cuda");
+    const auto& entries = lookup(op, backend);
     return entries.empty();
+}
+
+bool kernel_backend_sole_named_candidate(const char* op, const char* backend,
+                                         const char* module_name, const char* func_name) {
+    if (!candidates_fn || !registered_ops || !module_name || !func_name) return false;
+    if (!kernel_op_registered(op)) return false;
+    const auto& entries = lookup(op, backend);
+    if (entries.size() != 1 || entries[0].runtime_modes) return false;
+    PyObject* impl = entries[0].implementation;
+    if (!impl) return false;
+    PyObjHolder mod(PyObject_GetAttrString(impl, "__module__"));
+    PyObjHolder name(PyObject_GetAttrString(impl, "__name__"));
+    if (!mod.obj || !name.obj) { PyErr_Clear(); return false; }
+    const char* m = PyUnicode_AsUTF8(mod.obj);
+    const char* n = PyUnicode_AsUTF8(name.obj);
+    if (!m || !n) { PyErr_Clear(); return false; }
+    return std::strcmp(m, module_name) == 0 && std::strcmp(n, func_name) == 0;
 }
 
 bool kernel_cuda_declines_no_grad_rms_training(const char* op) {
@@ -382,6 +591,16 @@ bool kernel_is_sole_cuda_provider(const char* op, PyObject* provider, PyObject* 
     return entries.size() == 1 && entries.front().implementation == provider
         && entries.front().supports == supports && !entries.front().runtime_modes
         && !entries.front().dtypes;
+}
+
+bool kernel_is_sole_provider(const char* op, const char* backend,
+                             PyObject* provider, PyObject* supports, NanoString dtype) {
+    if (!registered_ops || !kernel_op_registered(op)) return false;
+    const auto& entries = lookup(op, backend);
+    if (entries.size() != 1) return false;
+    const auto& e = entries.front();
+    return e.implementation == provider && e.supports == (supports == Py_None ? nullptr : supports)
+        && !e.runtime_modes && (!e.dtypes || PySet_Contains(e.dtypes, canonical_dtype(dtype)) == 1);
 }
 
 bool kernel_selects_cublas(const char* op, PyObject* provider, NanoString dtype) {

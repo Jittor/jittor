@@ -5,24 +5,80 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #pragma once
+#ifdef IS_ROCM
+#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#include "type/rocm_bfloat16.h"
+#else
 #include <cuda_fp16.h>
-#ifndef IS_ROCM
 #include <cuda_bf16.h>
 #endif
 #include "core/common.h"
 
-// CUDA has no atomicAdd(long long*, long long) (only int / unsigned int /
+// CUDA and HIP have no atomicAdd(long long*, long long) (only int / unsigned int /
 // unsigned long long int). int64 reduce.add / scatter-add over an int64 Var
 // (e.g. attention_mask.sum(-1) on int64, common in HF/verl) emits a raw
 // atomicAdd(int64*, int64) and fails to COMPILE. Provide a GLOBAL overload
 // (NOT inside namespace jittor -- that would hide CUDA's builtin atomicAdd
 // overloads for float/int) that adds via the unsigned-64 reinterpretation;
 // two's-complement add gives the same low-64 bit pattern signed/unsigned.
-#if defined(__CUDACC__) && !defined(IS_ROCM)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 __device__ inline long long atomicAdd(long long* a, long long b) {
     return (long long)atomicAdd((unsigned long long int*)a, (unsigned long long int)b);
 }
+#endif
 
+#ifdef IS_ROCM
+// jittor::bfloat16 has no native atomicAdd overload on all supported HIP SDKs.
+// Update its packed halfword with a 32-bit CAS, preserving the adjacent value.
+template<int op>
+__device__ inline jittor::bfloat16 rocm_bf16_atomic_update(jittor::bfloat16* address, jittor::bfloat16 value) {
+    auto* base = reinterpret_cast<unsigned int*>(reinterpret_cast<size_t>(address) & ~size_t(3));
+    unsigned int shift = (reinterpret_cast<size_t>(address) & 3) * 8;
+    unsigned int mask = 0xffffu << shift;
+    unsigned int old = atomicCAS(base, 0u, 0u), assumed;
+    jittor::bfloat16 current;
+    do {
+        assumed = old;
+        current.data = (assumed & mask) >> shift;
+        float a = float(current), b = float(value);
+        float next = op == 0 ? a + b : op == 1 ? a * b :
+            (a != a ? a : (b != b ? b : (op == 2 ? (a > b ? a : b) : (a < b ? a : b))));
+        jittor::bfloat16 converted(next);
+        unsigned int merged = (assumed & ~mask) | (unsigned(converted.data) << shift);
+        old = atomicCAS(base, assumed, merged);
+    } while (old != assumed);
+    return current;
+}
+
+__device__ inline jittor::bfloat16 atomicAdd(jittor::bfloat16* a, jittor::bfloat16 b) {
+    return rocm_bf16_atomic_update<0>(a, b);
+}
+
+template<int op>
+__device__ inline __half rocm_fp16_atomic_update(__half* address, __half value) {
+    auto* base = reinterpret_cast<unsigned int*>(reinterpret_cast<size_t>(address) & ~size_t(3));
+    unsigned int shift = (reinterpret_cast<size_t>(address) & 3) * 8;
+    unsigned int mask = 0xffffu << shift;
+    unsigned int old = atomicCAS(base, 0u, 0u), assumed;
+    __half current;
+    do {
+        assumed = old;
+        unsigned short cur_bits = static_cast<unsigned short>((assumed & mask) >> shift);
+        current = __ushort_as_half(cur_bits);
+        float a = __half2float(current), b = __half2float(value);
+        float next = op == 0 ? a + b : op == 1 ? a * b :
+            (a != a ? a : (b != b ? b : (op == 2 ? (a > b ? a : b) : (a < b ? a : b))));
+        __half converted = (op >= 2 && a != a) ? current :
+                           (op >= 2 && b != b) ? value : __float2half(next);
+        unsigned int merged = (assumed & ~mask) | (unsigned(__half_as_ushort(converted)) << shift);
+        old = atomicCAS(base, assumed, merged);
+    } while (old != assumed);
+    return current;
+}
+#endif
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
 // CUDA only exposes integer atomics for 32/64-bit words. Update one packed
 // byte/halfword with a 32-bit CAS so native narrow reductions can keep their
 // input dtype instead of relying on a caller-side promotion.
@@ -60,6 +116,11 @@ __device__ inline signed char atomicAdd(signed char* a, signed char b) {
 __device__ inline short atomicAdd(short* a, short b) {
     return cuda_atomic_narrow_rmw<short, 0>(a, b);
 }
+#ifdef __HIPCC__
+__device__ inline unsigned short atomicAdd(unsigned short* a, unsigned short b) {
+    return cuda_atomic_narrow_rmw<unsigned short, 0>(a, b);
+}
+#endif
 
 // CUDA exposes atomicOr/atomicAnd/atomicXor only for 32/64-bit words, but the
 // parallel and atomic-tuner passes lower a narrow `a = a || b` (bool
@@ -149,7 +210,7 @@ __device__ inline unsigned short atomicXor(unsigned short* a, unsigned short b) 
 // convert, so a uint64 logical or bitwise reduction failed to COMPILE while
 // int64 (`long long`) worked. Delegate to the 64-bit word atomic; the LP64
 // guard keeps the delegation from applying where `unsigned long` is 32-bit.
-#if defined(__LP64__) || defined(_LP64)
+#if (defined(__LP64__) || defined(_LP64)) && !defined(__HIPCC__)
 __device__ inline unsigned long atomicOr(unsigned long* a, unsigned long b) {
     return (unsigned long)atomicOr((unsigned long long*)a,
                                    (unsigned long long)b);
@@ -163,9 +224,38 @@ __device__ inline unsigned long atomicXor(unsigned long* a, unsigned long b) {
                                     (unsigned long long)b);
 }
 #endif
+#ifdef __HIPCC__
+__device__ inline long long atomicOr(long long* a, long long b) {
+    return (long long)atomicOr((unsigned long long*)a, (unsigned long long)b);
+}
+__device__ inline long long atomicAnd(long long* a, long long b) {
+    return (long long)atomicAnd((unsigned long long*)a, (unsigned long long)b);
+}
+__device__ inline long long atomicXor(long long* a, long long b) {
+    return (long long)atomicXor((unsigned long long*)a, (unsigned long long)b);
+}
+#endif
 #endif
 
 namespace jittor {
+
+#ifdef IS_ROCM
+__device__ inline bfloat16 cuda_atomic_mul(bfloat16* a, bfloat16 b) {
+    return rocm_bf16_atomic_update<1>(a, b);
+}
+__device__ inline bfloat16 cuda_atomic_max(bfloat16* a, bfloat16 b) {
+    return rocm_bf16_atomic_update<2>(a, b);
+}
+__device__ inline bfloat16 cuda_atomic_min(bfloat16* a, bfloat16 b) {
+    return rocm_bf16_atomic_update<3>(a, b);
+}
+__device__ inline bfloat16 cuda_atomic_max_rmw(bfloat16* a, bfloat16 b) {
+    return rocm_bf16_atomic_update<2>(a, b);
+}
+__device__ inline bfloat16 cuda_atomic_min_rmw(bfloat16* a, bfloat16 b) {
+    return rocm_bf16_atomic_update<3>(a, b);
+}
+#endif
 
 __device__ inline static int floatToOrderedInt(float floatVal) {
     int intVal = __float_as_int( floatVal );
@@ -265,12 +355,18 @@ inline double cuda_atomic_min(double* a, double b) {
 }
 #endif
 
-#ifndef IS_ROCM
 template<> __device__ inline uint8 cuda_atomic_max(uint8* address, uint8 val) {
     return ::cuda_atomic_narrow_rmw<uint8, 2>(address, val);
 }
 template<> __device__ inline uint8 cuda_atomic_min(uint8* address, uint8 val) {
     return ::cuda_atomic_narrow_rmw<uint8, 3>(address, val);
+}
+#ifdef IS_ROCM
+template<> __device__ inline uint16 cuda_atomic_max(uint16* address, uint16 val) {
+    return ::cuda_atomic_narrow_rmw<uint16, 2>(address, val);
+}
+template<> __device__ inline uint16 cuda_atomic_min(uint16* address, uint16 val) {
+    return ::cuda_atomic_narrow_rmw<uint16, 3>(address, val);
 }
 #endif
 
@@ -405,7 +501,6 @@ T cuda_atomic_mul(T* a, T b) {
     return old_f;
 }
 
-#ifndef IS_ROCM
 template<> __device__ inline uint8 cuda_atomic_mul(uint8* a, uint8 b) {
     return ::cuda_atomic_narrow_rmw<uint8, 1>(a, b);
 }
@@ -415,9 +510,15 @@ template<> __device__ inline int8 cuda_atomic_mul(int8* a, int8 b) {
 template<> __device__ inline int16 cuda_atomic_mul(int16* a, int16 b) {
     return ::cuda_atomic_narrow_rmw<int16, 1>(a, b);
 }
-#endif
 
-#ifndef IS_ROCM
+#ifdef IS_ROCM
+template<> __device__ inline uint16 cuda_atomic_mul(uint16* a, uint16 b) {
+    return ::cuda_atomic_narrow_rmw<uint16, 1>(a, b);
+}
+template<> __device__ inline __half cuda_atomic_mul(__half* a, __half b) {
+    return rocm_fp16_atomic_update<1>(a, b);
+}
+#else
 // Self-contained bf16 multiply atomic. The generic cuda_atomic_mul template
 // relies on int_mapper<__nv_bfloat16>, which is gated behind `#if CUDA_ARCH>=800`
 // (a macro nvcc does not define) and is therefore compiled out, so the template
@@ -491,6 +592,9 @@ inline long long cuda_atomic_mul(long long* a, long long b) {
 // a CAS loop on the raw bits is what it is expecting to find.
 __device__
 inline __half cuda_atomic_max(__half* a, __half b) {
+#ifdef IS_ROCM
+    return rocm_fp16_atomic_update<2>(a, b);
+#else
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     auto a_i = (unsigned short*)a;
     unsigned short old = __half_as_ushort(*a);
@@ -516,10 +620,14 @@ inline __half cuda_atomic_max(__half* a, __half b) {
     if (!(o != o) && ((v != v) || !(o > v))) *a = b;
     return old;
 #endif
+#endif
 }
 
 __device__
 inline __half cuda_atomic_min(__half* a, __half b) {
+#ifdef IS_ROCM
+    return rocm_fp16_atomic_update<3>(a, b);
+#else
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     auto a_i = (unsigned short*)a;
     unsigned short old = __half_as_ushort(*a);
@@ -544,6 +652,7 @@ inline __half cuda_atomic_min(__half* a, __half b) {
     float o = __half2float(old), v = __half2float(b);
     if (!(o != o) && ((v != v) || !(o < v))) *a = b;
     return old;
+#endif
 #endif
 }
 
@@ -717,8 +826,22 @@ inline double cuda_atomic_min_rmw(double* a, double b) {
 // raw either way.
 // atomicCAS(unsigned short*) needs sm_70+; on older arches fall back to a
 // (non-atomic) RMW so the build still succeeds.
+#ifdef IS_ROCM
+template<> __device__ inline uint8 cuda_atomic_max_rmw(uint8* a, uint8 b) { return cuda_atomic_max(a, b); }
+template<> __device__ inline uint8 cuda_atomic_min_rmw(uint8* a, uint8 b) { return cuda_atomic_min(a, b); }
+template<> __device__ inline int8 cuda_atomic_max_rmw(int8* a, int8 b) { return cuda_atomic_max(a, b); }
+template<> __device__ inline int8 cuda_atomic_min_rmw(int8* a, int8 b) { return cuda_atomic_min(a, b); }
+template<> __device__ inline int16 cuda_atomic_max_rmw(int16* a, int16 b) { return cuda_atomic_max(a, b); }
+template<> __device__ inline int16 cuda_atomic_min_rmw(int16* a, int16 b) { return cuda_atomic_min(a, b); }
+template<> __device__ inline uint16 cuda_atomic_max_rmw(uint16* a, uint16 b) { return cuda_atomic_max(a, b); }
+template<> __device__ inline uint16 cuda_atomic_min_rmw(uint16* a, uint16 b) { return cuda_atomic_min(a, b); }
+#endif
+
 template<> __device__
 inline __half cuda_atomic_max_rmw(__half* a, __half b) {
+#ifdef IS_ROCM
+    return rocm_fp16_atomic_update<2>(a, b);
+#else
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     auto a_i = (unsigned short*)a;
     unsigned short old = __half_as_ushort(*a);
@@ -733,9 +856,13 @@ inline __half cuda_atomic_max_rmw(__half* a, __half b) {
 #else
     __half old = *a; if (__half2float(b) > __half2float(old)) *a = b; return old;
 #endif
+#endif
 }
 template<> __device__
 inline __half cuda_atomic_min_rmw(__half* a, __half b) {
+#ifdef IS_ROCM
+    return rocm_fp16_atomic_update<3>(a, b);
+#else
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     auto a_i = (unsigned short*)a;
     unsigned short old = __half_as_ushort(*a);
@@ -749,6 +876,7 @@ inline __half cuda_atomic_min_rmw(__half* a, __half b) {
     return __ushort_as_half(old);
 #else
     __half old = *a; if (__half2float(b) < __half2float(old)) *a = b; return old;
+#endif
 #endif
 }
 #ifndef IS_ROCM
@@ -834,6 +962,7 @@ __device__ inline T shared_reduce_xor(T a, T b) {
 }
 
 
+#ifndef IS_ROCM
 template<typename T, T(*op)(T, T)>
 __device__ inline void warpReduce(volatile T* sdata, int tid) {
     if (blockDim.x >= 64)
@@ -844,6 +973,7 @@ __device__ inline void warpReduce(volatile T* sdata, int tid) {
     sdata[tid] = op(sdata[tid], sdata[tid + 2]);
     sdata[tid] = op(sdata[tid], sdata[tid + 1]);
 }
+#endif
 
 template<typename T, T(*op)(T, T)>
 __device__ inline static T shared_reduce(T u) {
@@ -851,34 +981,22 @@ __device__ inline static T shared_reduce(T u) {
     __shared__ T sdata[1024];
 
     int tid = threadIdx.x;
+    int n = blockDim.x;
 
     sdata[tid] = u;
     __syncthreads();
 
-    if (blockDim.x >= 1024 && tid < 512) {
-        sdata[tid] = u = op(u, sdata[tid + 512]);
+    #pragma unroll
+    for (int stride = 512; stride > 0; stride >>= 1) {
+        if (n > stride && tid < stride && tid + stride < n) {
+            sdata[tid] = u = op(u, sdata[tid + stride]);
+        }
+        __syncthreads();
     }
+
+    T out = sdata[0];
     __syncthreads();
-
-    if (blockDim.x >= 512 && tid < 256) {
-        sdata[tid] = u = op(u, sdata[tid + 256]);
-    }
-    __syncthreads();
-
-    if (blockDim.x >= 256 && tid < 128) {
-        sdata[tid] = u = op(u, sdata[tid + 128]);
-    }
-    __syncthreads();
-
-    if (blockDim.x >= 128 && tid < 64) {
-        sdata[tid] = u = op(u, sdata[tid + 64]);
-    }
-    __syncthreads();
-
-    if (tid < 32)
-        warpReduce<T, op>(sdata, tid);
-
-    return sdata[0];
+    return out;
 #else
     // Fold in registers within each warp, exchange one value per warp through
     // shared memory, then let the first warp finish the block. SharedReducePass

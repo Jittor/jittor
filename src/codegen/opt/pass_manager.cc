@@ -93,6 +93,51 @@ bool PassManager::check(Pass* pass) {
     return true;
 }
 
+// A single Var can appear as an input to several ops in a fusion. Its
+// pointer may already have been shared by LoopVarAnalyzePass, but repeated
+// stride/shape reads still become separate kernel arguments, opaque to the
+// device compiler. Keep only one argument per Var, field and index type.
+static void share_rocm_index_metadata(KernelIR& ir, OpCompiler& oc) {
+    map<std::tuple<Var*, string, bool>, string> seen;
+    vector<pair<string, string>> aliases;
+    vector<KernelIR*> duplicate_defs;
+    string fault;
+    auto alias = [&](KernelIR* stmt, const string& first) {
+        aliases.emplace_back(stmt->attrs[kir::lvalue], first);
+        duplicate_defs.push_back(stmt);
+    };
+    for (auto& stmt : ir.children) {
+        if (stmt->type != KernelIRType::define || !stmt->has_attr(kir::rvalue)) continue;
+        const auto& name = stmt->attrs[kir::lvalue];
+        const auto& value = stmt->attrs[kir::rvalue];
+        if (value == "jittor::device_index_fault()") {
+            if (fault.empty()) fault = name;
+            else alias(stmt.get(), fault);
+            continue;
+        }
+        auto start = value.find("->");
+        if (start == string::npos) continue;
+        auto field = value.substr(start + 2);
+        const bool shape = startswith(field, "shape[");
+        if (!shape && !startswith(field, "storage_stride(")) continue;
+        const auto axis = shape ? sizeof("shape[") - 1 : sizeof("storage_stride(") - 1;
+        if (field.size() <= axis + 1 || field.back() != (shape ? ']' : ')')
+                || field.find_first_not_of("0123456789", axis) != field.size() - 1)
+            continue;
+        uint op_id, opvar_id;
+        Op* member;
+        Var* var;
+        if (!oc.try_get_op_var_by_name(value.substr(0, start), op_id, opvar_id, member, var)) continue;
+        const auto& dtype = stmt->attrs[kir::dtype];
+        if (dtype != "op" + S(op_id) + "_index_t") continue;
+        auto res = seen.emplace(std::make_tuple(var, field, member->uses_int64_index()), name);
+        if (!res.second) alias(stmt.get(), res.first->second);
+    }
+    for (auto it = duplicate_defs.rbegin(); it != duplicate_defs.rend(); ++it)
+        (*it)->erase();
+    if (!aliases.empty()) ir.replace(aliases, true);
+}
+
 void PassManager::run_passes() {
     auto& ir = *main_ir;
     const bool accelerator = oc->op->executes_on_accelerator();
@@ -141,6 +186,8 @@ void PassManager::run_passes() {
     run_pass<UnrollPass>(has_pragma);
     run_pass<UnrollPass>(has_pragma);
     run_pass<CheckCachePass>();
+    if (oc->op->execution_backend() == BackendId::Rocm && generated_parallel)
+        share_rocm_index_metadata(ir, *oc);
     run_pass<LoopToFuncPass>();
     run_pass<AssumeAlignedPass>();
     run_pass<ParallelPass>(generated_parallel);
@@ -167,6 +214,23 @@ void PassManager::run_passes() {
     run_pass<StreamLoadPass>();
 
     run_pass<FakeMainPass>();
+
+    // Keep every normal fusion decision intact. For a standalone ROCm
+    // materialization, use aligned dense-row copies or tiled transposes
+    // when the live strides prove the mapping, otherwise use the generated loop.
+    if (oc->op->execution_backend() == BackendId::Rocm && generated_parallel
+            && oc->op->ops.size() == 1 && oc->op->ops[0]->is_op(op_ids::contiguous())
+            && oc->op_exist(oc->op->ops[0]) && exclude_pass.empty()
+            && !oc->op->get_loop_option("jtune") && !oc->op->get_loop_option("insert_profile_loop")) {
+        const auto defines = oc->op->ops[0]->get_jit_define();
+        for (const auto& item : defines) {
+            if (item.first != "XTRANSPOSE_ABI") continue;
+            ir.push_front("#include \"ops/composite/contiguous_transpose_rocm.h\"", &ir.before);
+            ir.push_front("if (jittor::try_rocm_contiguous_copy<op0_DIM>(static_cast<ContiguousOp*>(ops[0])->x, "
+                          "static_cast<ContiguousOp*>(ops[0])->y)) { return; }", nullptr, true);
+            break;
+        }
+    }
 }
 
 } // jittor

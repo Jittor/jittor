@@ -276,11 +276,37 @@ def index_copy_(input, dim, index, source):
     from . import (
         jt,
     )
+    from jittor._core.dtypes import dtype_name
     if (jt.flags.no_grad
             and isinstance(input, jt.Var)
             and isinstance(source, jt.Var)
             and isinstance(index, jt.Var)
             and getattr(input, "_torch_data_owner", None) is None):
+        is_rocm = jt.core.dispatch_context([input, index, source])[0] == "rocm"
+        if is_rocm:
+            if (type(dim) is int and input.ndim and input.ndim == source.ndim
+                    and -input.ndim <= dim < input.ndim
+                    and index.ndim == 1 and index.numel() == 1
+                    and dtype_name(index.dtype) == "int64"
+                    and source.dtype == input.dtype
+                    and dtype_name(input.dtype) in ("float16", "bfloat16", "float32")
+                    and not input._has_view_provenance()
+                    and input._storage_is_contiguous()
+                    and source._storage_is_contiguous()
+                    and source.id != input.id
+                    and source._view_base_id() != input.id
+                    and input.device == index.device == source.device):
+                axis = dim % input.ndim
+                shape = tuple(input.shape)
+                if tuple(source.shape) == shape[:axis] + (1,) + shape[axis + 1:]:
+                    if input._try_indexed_storage_write(source, [index], [axis]):
+                        return input
+                    if not jt.core._state_capture_active():
+                        indices = [slice(None)] * input.ndim
+                        indices[axis] = index
+                        input[tuple(indices)] = source
+                        return input
+            return input.copy_(index_copy(input, dim, index, source))
         if input._mem_ptr_now and not jt.core._state_capture_active():
             jt.graph_replay_barrier("an in-place storage update requires step capture")
         d = int(dim) % input.ndim

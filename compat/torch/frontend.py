@@ -5,6 +5,7 @@ from jittor_core import ops as _native_ops
 from functools import update_wrapper
 import numbers as _numbers
 import operator as _operator
+import sys as _sys
 from types import MethodType
 import weakref
 from typing import Any, Callable, Optional
@@ -314,7 +315,7 @@ def make_tensor_type(backend):
     """Create the installation's real type without writing to native Var."""
     from .tensor_object_state import tensor_object_properties
     from .wrapper_subclass import tensor_make_wrapper_subclass
-    return _TensorMeta("Tensor", (backend.Var,), {
+    tensor_type = _TensorMeta("Tensor", (backend.Var,), {
         "__module__": "torch",
         "__slots__": ("__weakref__",),
         "_frontend_backend": backend,
@@ -327,6 +328,11 @@ def make_tensor_type(backend):
         "clone": clone,
         **tensor_object_properties(),
     })
+    if backend.compiler.has_rocm:
+        native_clone = backend.core._bind_rocm_clone(tensor_type, clone)
+        if native_clone is not None:
+            tensor_type.clone = native_clone
+    return tensor_type
 
 
 _CLONE_DEPS = None
@@ -365,17 +371,27 @@ def clone(input, *, memory_format=None):
     if getattr(input, "_torch_wrapper_meta", None) is not None:
         from .wrapper_subclass import _w_clone
         return _w_clone(input, memory_format=memory_format)
+    target = compatibility_owner(backend)
+    core = backend.core
+    if type(input) is target.Var and memory_format is None:
+        if _sys.version_info < (3, 9) and backend.compiler.has_rocm:
+            result = core._try_eager_rocm_clone(input)
+            if result is not None:
+                return result
+        if input.placement_backend >= 0 and core._current_tensor_placement() is None:
+            return _copy_placed_tensor(backend, target.Var, input)
     if not isinstance(input, backend.Var):
         raise TypeError("clone expects a tensor")
     if memory_format not in (None, "preserve_format", "contiguous_format", CHANNELS_LAST_3D):
         raise NotImplementedError("clone supports preserve_format, contiguous_format and channels_last_3d")
+
+    from .types import _var_is_cpu_resident
 
     def copy_storage():
         if memory_format == CHANNELS_LAST_3D:
             return copy_channels_last_3d(input)
         return backend.Var.copy(input, memory_format != "contiguous_format")
 
-    target = compatibility_owner(backend)
     with tensor_frontend(target.Var, like=input):
         if input.placement_backend < 0 and backend.flags.use_cuda and _var_is_cpu_resident(input):
             with backend.flag_scope(use_cuda=0):
@@ -384,6 +400,16 @@ def clone(input, *, memory_format=None):
                 setattr(result, "_jittor_torch_force_cpu", True)
             return result
         return copy_storage()
+
+
+def _copy_placed_tensor(backend, tensor_type, input):
+    # The native copy binding already enters the Tensor autograd policy and
+    # inherits the operand's device. Pin the public result type as before.
+    token = backend.core._set_tensor_frontend_type(tensor_type)
+    try:
+        return backend.Var.copy(input, True)
+    finally:
+        backend.core._reset_tensor_frontend_type(token)
 
 
 def tensor_make_subclass(cls, data, requires_grad=False):

@@ -1,6 +1,7 @@
 #include "runtime/backend.h"
 #include "runtime/backend_streams.h"
 #include "runtime/device_state.h"
+#include "runtime/graph_capture.h"
 #include "mem/mem_info.h"
 #include "hip/hip_runtime.h"
 #include <cstdlib>
@@ -18,33 +19,51 @@ int device_count() {
     if (count == -1) hip_check(hipGetDeviceCount(&count), "hipGetDeviceCount");
     return count;
 }
-int current_device() {
+// HIP device bindings are thread-local; the runtime device is shared.
+thread_local int bound_device = -1;
+int active_device() {
     auto& state = runtime_device_state();
     if (state.current_device < 0) {
         if (device_count() <= 0) return -1;
         hip_check(hipGetDevice(&state.current_device), "hipGetDevice");
         state.device_id = state.current_device;
+        bound_device = state.current_device;
+    }
+    if (bound_device != state.current_device) {
+        hip_check(hipSetDevice(state.current_device), "hipSetDevice");
+        bound_device = state.current_device;
+        for (auto hook : state.switch_hooks) hook(state.current_device);
     }
     return state.current_device;
 }
 void set_device(int device) {
     USER_INDEX_CHECK(device >= 0 && device < device_count())
         << "Invalid ROCm device index " >> device << "(available device count: " >> device_count() >> ").";
-    if (device == current_device()) return;
+    if (device == active_device()) return;
     hip_check(hipSetDevice(device), "hipSetDevice");
     auto& state = runtime_device_state();
     state.current_device = state.device_id = device;
+    bound_device = device;
     for (auto hook : state.switch_hooks) hook(device);
 }
+int caller_device() {
+    int device = -1;
+    hip_check(hipGetDevice(&device), "hipGetDevice");
+    return device;
+}
+void restore_caller_device(int device) {
+    hip_check(hipSetDevice(device), "hipSetDevice");
+    bound_device = -1;
+}
 template<class F> auto on_device(int device, F&& f) -> decltype(f()) {
-    int previous = current_device();
+    int previous = active_device();
     try {
         if (device != previous) set_device(device);
         auto result = f();
-        if (previous >= 0 && previous != current_device()) set_device(previous);
+        if (previous >= 0 && previous != active_device()) set_device(previous);
         return result;
     } catch (...) {
-        try { if (previous >= 0 && previous != current_device()) set_device(previous); }
+        try { if (previous >= 0 && previous != active_device()) set_device(previous); }
         catch (...) { LOGe << "Could not restore ROCm device after failure"; }
         throw;
     }
@@ -52,18 +71,18 @@ template<class F> auto on_device(int device, F&& f) -> decltype(f()) {
 template<class F> void on_device_void(int device, F&& f) { on_device(device, [&] { f(); return 0; }); }
 void synchronize(uint64 devices) {
     if (!devices) { hip_check(hipDeviceSynchronize(), "hipDeviceSynchronize"); return; }
-    int previous = current_device();
+    int previous = active_device();
     try {
         for (int device = 0; device < 64; ++device) if (devices & (1ull << device)) {
-            if (device != current_device()) set_device(device);
+            if (device != active_device()) set_device(device);
             hip_check(hipDeviceSynchronize(), "hipDeviceSynchronize");
         }
     } catch (...) {
-        try { if (previous >= 0 && previous != current_device()) set_device(previous); }
+        try { if (previous >= 0 && previous != active_device()) set_device(previous); }
         catch (...) { LOGe << "Could not restore ROCm device after synchronization failure"; }
         throw;
     }
-    if (previous >= 0 && previous != current_device()) set_device(previous);
+    if (previous >= 0 && previous != active_device()) set_device(previous);
 }
 void enable_peer(int from, int to) {
     int can = 0;
@@ -122,7 +141,86 @@ void memory_info(int device, size_t& free, size_t& total) {
     on_device_void(device, [&] { hip_check(hipMemGetInfo(&free, &total), "hipMemGetInfo"); });
 }
 void check_error() { hip_check(hipGetLastError(), "hipGetLastError"); }
-void* compute_stream(int device) { CHECK(device >= 0 && device < device_count()); return nullptr; }
+// Use the per-thread default stream so every kernel launch (compiled with
+// -fgpu-default-stream=per-thread), copy, and library handle stays on one
+// stream that HIP stream capture can record without legacy stream 0 conflicts.
+void* compute_stream(int device) {
+    CHECK(device >= 0 && device < device_count());
+    return reinterpret_cast<void*>(hipStreamPerThread);
+}
+bool capturing() {
+    hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
+    if (hipStreamIsCapturing(hipStreamPerThread, &status) != hipSuccess) {
+        hipGetLastError();
+        return false;
+    }
+    return status != hipStreamCaptureStatusNone;
+}
+bool graph_capture_begin(int device) {
+    return on_device(device, [&]() -> bool {
+        hipGetLastError();
+        const auto status = hipStreamBeginCapture(hipStreamPerThread,
+                                                  hipStreamCaptureModeRelaxed);
+        if (status != hipSuccess) {
+            hipGetLastError();
+            LOGvv << "ROCm graph capture could not start:" << hipGetErrorString(status);
+            return false;
+        }
+        return true;
+    });
+}
+void* graph_capture_end(int device) {
+    return on_device(device, [&]() -> void* {
+        hipGraph_t graph = nullptr;
+        auto status = hipStreamEndCapture(hipStreamPerThread, &graph);
+        if (status != hipSuccess || !graph) {
+            hipGetLastError();
+            string reason = string("ROCm graph capture failed: ") + hipGetErrorString(status);
+            if (status == hipErrorStreamCaptureUnsupported
+                    || status == hipErrorStreamCaptureInvalidated
+                    || status == hipErrorStreamCaptureImplicit
+                    || status == hipErrorStreamCaptureIsolation
+                    || status == hipErrorStreamCaptureUnjoined) {
+                reason += " (likely caused by a host sync such as .item()/.numpy()/.sync(), "
+                          "a synchronous allocation, or work on an untracked stream during capture)";
+            }
+            graph_capture_refuse(reason, false);
+            LOGvv << "ROCm graph capture did not close:" << hipGetErrorString(status);
+            return nullptr;
+        }
+        size_t nodes = 0;
+        if (hipGraphGetNodes(graph, nullptr, &nodes) != hipSuccess || !nodes) {
+            hipGetLastError();
+            hipGraphDestroy(graph);
+            LOGvv << "ROCm graph capture recorded no work";
+            return nullptr;
+        }
+        LOGvv << "ROCm graph captured" << nodes << "nodes";
+        hipGraphExec_t exec = nullptr;
+        status = hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+        hipGraphDestroy(graph);
+        if (status != hipSuccess || !exec) {
+            hipGetLastError();
+            LOGvv << "ROCm graph would not instantiate:" << hipGetErrorString(status);
+            return nullptr;
+        }
+        return reinterpret_cast<void*>(exec);
+    });
+}
+void graph_launch(void* graph, int device) {
+    on_device_void(device, [&] {
+        hip_check(hipGraphLaunch(
+            reinterpret_cast<hipGraphExec_t>(graph), hipStreamPerThread), "hipGraphLaunch");
+    });
+}
+void graph_release(void* graph, int device) {
+    on_device_void(device, [&] {
+        const auto status = hipGraphExecDestroy(
+            reinterpret_cast<hipGraphExec_t>(graph));
+        if (status != hipSuccess)
+            LOGe << "ROCm graph release failed:" << hipGetErrorString(status);
+    });
+}
 void* create_stream(int device, bool nonblocking) {
     return on_device(device, [&]() -> void* { hipStream_t stream; hip_check(hipStreamCreateWithFlags(&stream, nonblocking ? hipStreamNonBlocking : hipStreamDefault), "hipStreamCreate"); return stream; });
 }
@@ -154,13 +252,81 @@ hipMemcpyKind copy_kind(Device dst, Device src) {
     return hipMemcpyDeviceToDevice;
 }
 void copy_async(void* dst, Device target, const void* src, Device source, size_t size, BackendStream stream) { if (size) on_device_void(stream.device.index, [&] { hip_check(hipMemcpyAsync(dst, src, size, copy_kind(target, source), (hipStream_t)stream.handle), "hipMemcpyAsync"); }); }
-void copy(void* dst, Device target, const void* src, Device source, size_t size, bool) { if (size) on_device_void(target.backend == BackendId::Cpu ? source.index : target.index, [&] { hip_check(hipMemcpy(dst, src, size, copy_kind(target, source)), "hipMemcpy"); }); }
+void copy(void* dst, Device target, const void* src, Device source, size_t size, bool ordered) {
+    if (!size) return;
+    if (graph_capture_active() && target.backend == BackendId::Cpu && source.backend != BackendId::Cpu) {
+        constexpr auto reason = "ROCm D2H copy during graph capture";
+        graph_capture_refuse(reason, false);
+        // A synchronous caller must not consume a buffer we did not fill.
+        USER_CHECK(false) << reason;
+    }
+    int device = target.backend == BackendId::Cpu ? source.index : target.index;
+    on_device_void(device, [&] {
+        if (ordered && source.backend != BackendId::Cpu && target.backend != BackendId::Cpu) {
+            if (source.index == target.index) {
+                copy_async(dst, target, src, source, size,
+                           backend_stream(target, BackendStreamKind::Compute));
+                return;
+            }
+            if (source.index != device) enable_peer(source.index, device);
+            auto stream = backend_stream(target, BackendStreamKind::Copy);
+            backend_side_stream_wait_default(BackendStreamKind::Copy, device, source.index);
+            copy_async(dst, target, src, source, size, stream);
+            backend_default_stream_wait_side(BackendStreamKind::Copy, device, device);
+            if (source.index != device)
+                backend_default_stream_wait_side(BackendStreamKind::Copy, device, source.index);
+        } else if (target.backend == BackendId::Cpu && source.backend != BackendId::Cpu) {
+            hip_check(hipMemcpyAsync(dst, src, size, hipMemcpyDeviceToHost,
+                                     hipStreamPerThread), "hipMemcpyAsync D2H");
+            hip_check(hipStreamSynchronize(hipStreamPerThread), "hipStreamSynchronize D2H");
+        } else if (target.backend != BackendId::Cpu && source.backend != BackendId::Cpu) {
+            hip_check(hipMemcpyAsync(dst, src, size, copy_kind(target, source),
+                                     hipStreamPerThread), "hipMemcpyAsync D2D");
+            if (!capturing() && target.index != source.index)
+                hip_check(hipStreamSynchronize(hipStreamPerThread), "hipStreamSynchronize D2D");
+        } else if (capturing()) {
+            hip_check(hipMemcpyAsync(dst, src, size, copy_kind(target, source),
+                                     hipStreamPerThread), "hipMemcpyAsync capture");
+        } else {
+            hip_check(hipMemcpyAsync(dst, src, size, copy_kind(target, source),
+                                     hipStreamPerThread), "hipMemcpyAsync H2D");
+            hip_check(hipStreamSynchronize(hipStreamPerThread), "hipStreamSynchronize H2D");
+        }
+    });
 }
+}
+
+EXTERN_LIB void rocm_fill_bytes(void* dst, Device device, int value, size_t size) {
+    const auto stream = backend_stream(device, BackendStreamKind::Compute);
+    on_device_void(device.index, [&] {
+        hip_check(hipMemsetAsync(dst, value, size, static_cast<hipStream_t>(stream.handle)),
+                  "hipMemsetAsync");
+    });
+}
+
 BackendOps make_rocm_backend() {
     BackendOps ops; ops.id = BackendId::Rocm; ops.name = "rocm"; ops.execution.supports_auto_flush = true;
-    ops.device_count = device_count; ops.current_device = current_device; ops.set_device = set_device; ops.allocator = accelerator_allocator_for;
+    ops.execution.async_requires_strict_fallback = true;
+    // The wave64 generated path is valid only on homogeneous wave64 devices.
+    // Do not require a device for CPU-only use of a ROCm build.
+    int count = 0;
+    if (hipGetDeviceCount(&count) == hipSuccess && count > 0) {
+        ops.execution.warp_shuffle_width = 64;
+        for (int device = 0; device < count; ++device) {
+            int width = 0;
+            if (hipDeviceGetAttribute(&width, hipDeviceAttributeWarpSize, device) != hipSuccess || width != 64) {
+                ops.execution.warp_shuffle_width = 0;
+                break;
+            }
+        }
+    } else {
+        ops.execution.warp_shuffle_width = 0;
+    }
+    ops.caller_device = caller_device; ops.restore_caller_device = restore_caller_device;
+    ops.device_count = device_count; ops.current_device = active_device; ops.set_device = set_device; ops.allocator = accelerator_allocator_for;
     ops.copy = copy; ops.copy_async = copy_async; ops.synchronize = synchronize; ops.stream = accelerator_backend_stream; ops.enable_peer = enable_peer;
     ops.memory_allocate = allocate; ops.memory_free = release; ops.memory_info = memory_info; ops.check_error = check_error; ops.compute_stream = compute_stream;
+    ops.graph_capture_begin = graph_capture_begin; ops.graph_capture_end = graph_capture_end; ops.graph_launch = graph_launch; ops.graph_release = graph_release;
     ops.stream_create = create_stream; ops.stream_destroy = destroy_stream; ops.stream_synchronize = synchronize_stream; ops.event_create = create_event;
     ops.event_destroy = destroy_event; ops.event_record = record_event; ops.event_synchronize = synchronize_event; ops.event_elapsed = elapsed_event;
     ops.stream_wait_event = wait_event; ops.host_callback = host_callback; return ops;

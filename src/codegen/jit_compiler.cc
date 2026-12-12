@@ -19,6 +19,7 @@
 #endif
 #include <mutex>
 #include <algorithm>
+#include <unordered_set>
 
 #include "codegen/jit_compiler.h"
 #include "runtime/jit_policy.h"
@@ -42,7 +43,7 @@ DEFINE_FLAG(string, nvcc_flags, "", "Flags of CUDA C++ compiler");
 DEFINE_FLAG(string, python_path, "", "Path of python interpreter");
 DEFINE_FLAG(string, cache_path, "", "Cache path of jittor");
 DEFINE_FLAG(int, rewrite_op, 1, "Rewrite source file of jit operator or not");
-DEFINE_FLAG(int, use_jit_pch, 1, "Enable precompiled header for CPU JIT kernels");
+DEFINE_FLAG(int, use_jit_pch, 1, "Enable precompiled header for CPU and HIP JIT kernels");
 
 static string g_core_abi_fingerprint;
 
@@ -104,7 +105,16 @@ static string accelerator_flags_for_key(const string& key, const string& extra_f
     const auto& spec = accelerator_compiler;
     const auto base = spec.language == "cxx" ? spec.flags : cuda_math_flags_for_key(spec.flags, key);
     string result = " ";
-    for (auto token : shsplit(base + " " + extra_flags)) {
+    const auto tokens = shsplit(base + " " + extra_flags);
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        auto token = tokens[i];
+        // HIP uses .cc for generated sources. Apply the language before the
+        // input in compile(), not after it where Clang ignores it.
+        if (spec.language == "hip" && token == "-x" &&
+            i + 1 < tokens.size() && tokens[i + 1] == "hip") {
+            ++i;
+            continue;
+        }
         if (std::find(spec.remove_flags.begin(), spec.remove_flags.end(), token) != spec.remove_flags.end())
             continue;
         if (token == "--device-c") token = "-dc";
@@ -693,6 +703,317 @@ static string build_cpu_pch_cmd(const string& pch_h, bool has_werror,
 }
 
 // ---------------------------------------------------------------------------
+// HIP/ROCm JIT Dual Precompiled Header (separate device & host .pch)
+// ---------------------------------------------------------------------------
+
+static const string& hip_jit_pch_content() {
+    static const string content =
+        "#ifndef JITTOR_JIT_HIP_PCH_H\n"
+        "#define JITTOR_JIT_HIP_PCH_H\n"
+        "#include <hip/hip_runtime.h>\n"
+        "#include <assert.h>\n"
+        "#include <cmath>\n"
+        "#include <algorithm>\n"
+        "#include <limits>\n"
+        "#include <cstring>\n"
+        "#include <mutex>\n"
+        "#include <sstream>\n"
+        "#include <unordered_map>\n"
+        "#include \"core/common.h\"\n"
+        "#include \"core/var.h\"\n"
+        "#include \"core/op.h\"\n"
+        "#include \"core/fused_op.h\"\n"
+        "#include \"core/executor.h\"\n"
+        "#include \"runtime/backend.h\"\n"
+        "#include \"runtime/device.h\"\n"
+        "#include \"runtime/dispatch_context.h\"\n"
+        "#include \"runtime/jit_policy.h\"\n"
+        "#include \"type/cpu_math.h\"\n"
+        "#include \"type/fp16_compute.h\"\n"
+        "#include \"type/minmax_compute.h\"\n"
+        "#include \"type/cuda_limits.h\"\n"
+        "#include <jittor_accelerator.h>\n"
+        "#include \"helper_cuda.h\"\n"
+        "#include \"ops/op_register.h\"\n"
+        "#include \"ops/layout_propagation.h\"\n"
+        "#include \"ops/binary_op.h\"\n"
+        "#include \"ops/unary_op.h\"\n"
+        "#include \"ops/broadcast_to_op.h\"\n"
+        "#include \"ops/reduce_op.h\"\n"
+        "#include \"ops/reindex_op.h\"\n"
+        "#include \"ops/reindex_reduce_op.h\"\n"
+        "#include \"ops/ternary_op.h\"\n"
+        "#include \"ops/composite/array_op.h\"\n"
+        "#include \"ops/composite/code_op.h\"\n"
+        "#include \"ops/composite/code_source.h\"\n"
+        "#endif\n";
+    return content;
+}
+
+static string strip_hip_pch_flags(const string& flags, bool& has_werror, bool& incompatible) {
+    has_werror = false;
+    incompatible = false;
+    string out;
+    auto tokens = shsplit(flags);
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        const string& t = tokens[i];
+        if (t.empty()) continue;
+        if (t == "-Werror" || startswith(t, "-Werror="))
+            has_werror = true;
+        if (t == "-x") {
+            if (i + 1 < tokens.size() && tokens[i + 1] == "hip") {
+                ++i;
+                continue;
+            }
+            incompatible = true;
+            return "";
+        }
+        if (t == "-include") {
+            if (i + 1 < tokens.size() && tokens[i + 1] == "hip/hip_runtime.h") {
+                ++i;
+                continue;
+            }
+            incompatible = true;
+            return "";
+        }
+        if (startswith(t, "-include") || startswith(t, "--include") ||
+            t == "-imacros" || startswith(t, "-imacros") ||
+            t == "-undef" || t == "-nostdinc" || t == "-nostdinc++" ||
+            t == "-E" || t == "-fsyntax-only") {
+            incompatible = true;
+            return "";
+        }
+        if (t == "-shared" || t == "-c" || t == "-rdynamic") continue;
+        if (t == "-Xlinker" || t == "-L" || t == "-l") {
+            if (i + 1 < tokens.size()) ++i;
+            continue;
+        }
+        if (startswith(t, "-Wl,") || startswith(t, "-L") || startswith(t, "-l"))
+            continue;
+        if (!startswith(t, "-") &&
+            (endswith(t, ".so") || endswith(t, ".a") || endswith(t, ".o") || endswith(t, ".lib")))
+            continue;
+        out += t;
+        out += " ";
+    }
+    return out;
+}
+
+static string strip_hip_runtime_include(const string& flags) {
+    string out;
+    auto tokens = shsplit(flags);
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        if (tokens[i] == "-include" && i + 1 < tokens.size() &&
+            tokens[i + 1] == "hip/hip_runtime.h") {
+            ++i;
+            continue;
+        }
+        if (tokens[i] == "-x" && i + 1 < tokens.size() &&
+            tokens[i + 1] == "hip") {
+            ++i;
+            continue;
+        }
+        out += " ";
+        out += tokens[i];
+    }
+    return out;
+}
+
+static bool src_is_hip_pch_compatible(const string& src) {
+    bool saw_jit = false;
+    bool saw_jit_cuda = false;
+    size_t pos = 0;
+    while (pos < src.size()) {
+        size_t end = src.find('\n', pos);
+        if (end == string::npos) end = src.size();
+        string line = strip(src.substr(pos, end - pos));
+        pos = end + 1;
+        if (line.empty() || startswith(line, "//")) continue;
+        if (startswith(line, "#include")) break;
+        // Composed backend sources start with a source-location marker.
+        // This does not change any of the precompiled declarations. Only
+        // admit the literal form emitted by the generator, not a macro or
+        // a continued preprocessing line.
+        if (startswith(line, "#line 1 \"") && line.back() == '"' &&
+            line.find('"', 9) == line.size() - 1 && line.find('\\') == string::npos)
+            continue;
+        if (startswith(line, "#define ") || startswith(line, "#undef ")) {
+            string norm;
+            bool in_ws = false;
+            for (char c : line) {
+                if (c == ' ' || c == '\t') {
+                    if (!in_ws) { norm += ' '; in_ws = true; }
+                } else {
+                    norm += c;
+                    in_ws = false;
+                }
+            }
+            if (norm == "#define JIT 1") {
+                saw_jit = true;
+                continue;
+            }
+            if (norm == "#define JIT_cuda 1") {
+                saw_jit_cuda = true;
+                continue;
+            }
+            // These markers control the fused source generator, not any
+            // declarations in the common headers above. JIT_rocm is emitted
+            // for every ROCm fused member, including hipcc-only reductions.
+            if (norm == "#define JIT_fuser 1" || norm == "#define JIT_rocm 1") {
+                continue;
+            }
+            if (startswith(norm, "#define JIT_cuda_math ") &&
+                norm.find(' ', 22) == string::npos) {
+                continue;
+            }
+            return false;
+        }
+        return false;
+    }
+    if (!saw_jit || !saw_jit_cuda) return false;
+    if (src.find("#define JIT_cpu") != string::npos ||
+        src.find("#undef JIT") != string::npos)
+        return false;
+    return true;
+}
+
+struct HipPchState {
+    std::mutex state_mutex;
+    std::mutex build_mutex;
+    unordered_set<string> ready_sigs;
+    unordered_set<string> failed_sigs;
+};
+
+static HipPchState& hip_pch_state() {
+    static HipPchState* s = new HipPchState();
+    return *s;
+}
+
+static bool compute_hip_pch_spec(const string& kernel_flags,
+                                 string& dev_h, string& dev_pch, string& dev_cmd,
+                                 string& host_h, string& host_pch, string& host_cmd,
+                                 string& sig, bool& has_werror) {
+    if (!use_jit_pch || cache_path.empty() ||
+        accelerator_compiler.language != "hip" || accelerator_compiler.path.empty())
+        return false;
+    bool incompatible = false;
+    string fixed = fix_cl_flags(kernel_flags, false);
+    string pch_flags = strip_hip_pch_flags(fixed, has_werror, incompatible);
+    if (incompatible) return false;
+    string key_hash = content_hash(
+        accelerator_compiler.path + "\n" + pch_flags + "\n" + hip_jit_pch_content());
+    string base_dir = join(join(cache_path, "gen"), "hip_pch_" + key_hash.substr(0, 16));
+    if (base_dir.find(' ') != string::npos ||
+        base_dir.find('"') != string::npos ||
+        base_dir.find('\'') != string::npos)
+        return false;
+    dev_h = join(join(base_dir, "dev"), "jit_hip_pch.h");
+    dev_pch = dev_h + ".pch";
+    host_h = join(join(base_dir, "host"), "jit_hip_pch.h");
+    host_pch = host_h + ".pch";
+    dev_cmd = "\"" + accelerator_compiler.path + "\" -x hip --cuda-device-only -S -Xclang -emit-pch "
+        + pch_flags + " -DJIT=1 -DJIT_cuda=1 \"" + dev_h + "\" -o \"" + dev_pch + "\"";
+    host_cmd = "\"" + accelerator_compiler.path + "\" -x hip --cuda-host-only -S -Xclang -emit-pch "
+        + pch_flags + " -DJIT=1 -DJIT_cuda=1 \"" + host_h + "\" -o \"" + host_pch + "\"";
+    sig = dev_cmd + "\n" + host_cmd + "\n" + hip_jit_pch_content();
+    return true;
+}
+
+static bool hip_pch_files_exist(const string& dev_h, const string& dev_pch,
+                                const string& host_h, const string& host_pch) {
+    return file_exist(dev_h) && file_exist(dev_pch) && file_exist(dev_pch + ".key") &&
+           file_exist(host_h) && file_exist(host_pch) && file_exist(host_pch + ".key");
+}
+
+static bool try_get_existing_hip_jit_pch(const string& kernel_flags,
+                                         string& dev_h, string& host_h, bool& has_werror) {
+    string dev_pch, dev_cmd, host_pch, host_cmd, sig;
+    if (!compute_hip_pch_spec(kernel_flags, dev_h, dev_pch, dev_cmd,
+                              host_h, host_pch, host_cmd, sig, has_werror))
+        return false;
+    auto& st = hip_pch_state();
+    {
+        std::lock_guard<std::mutex> lock(st.state_mutex);
+        if (st.ready_sigs.count(sig) && hip_pch_files_exist(dev_h, dev_pch, host_h, host_pch))
+            return true;
+        if (st.failed_sigs.count(sig))
+            return false;
+    }
+    if (!hip_pch_files_exist(dev_h, dev_pch, host_h, host_pch))
+        return false;
+    try {
+        const string& content = hip_jit_pch_content();
+        if (read_all(dev_h) != content || read_all(host_h) != content) return false;
+        auto dev_probe = cache_compile_probe(dev_cmd, dev_h, content);
+        auto host_probe = cache_compile_probe(host_cmd, host_h, content);
+        if (dev_probe.up_to_date && host_probe.up_to_date) {
+            std::lock_guard<std::mutex> lock(st.state_mutex);
+            st.ready_sigs.insert(sig);
+            return true;
+        }
+    } catch (const std::exception&) {
+    }
+    return false;
+}
+
+static bool ensure_hip_jit_pch(const string& kernel_flags,
+                               string& dev_h, string& host_h, bool& has_werror) {
+    if (try_get_existing_hip_jit_pch(kernel_flags, dev_h, host_h, has_werror))
+        return true;
+    string dev_pch, dev_cmd, host_pch, host_cmd, sig;
+    if (!compute_hip_pch_spec(kernel_flags, dev_h, dev_pch, dev_cmd,
+                              host_h, host_pch, host_cmd, sig, has_werror))
+        return false;
+    auto& st = hip_pch_state();
+    std::lock_guard<std::mutex> build_lock(st.build_mutex);
+    {
+        std::lock_guard<std::mutex> lock(st.state_mutex);
+        if (st.ready_sigs.count(sig) && hip_pch_files_exist(dev_h, dev_pch, host_h, host_pch))
+            return true;
+        if (st.failed_sigs.count(sig))
+            return false;
+    }
+    try {
+        jittor::lock_guard lg;
+        const string& content = hip_jit_pch_content();
+        mkdir_p(parent_dir_path(dev_h));
+        mkdir_p(parent_dir_path(host_h));
+        if (!file_exist(dev_h) || read_all(dev_h) != content)
+            write_atomically(dev_h, content);
+        if (!file_exist(host_h) || read_all(host_h) != content)
+            write_atomically(host_h, content);
+        cache_compile(dev_cmd, cache_path, jittor_path);
+        cache_compile(host_cmd, cache_path, jittor_path);
+        if (hip_pch_files_exist(dev_h, dev_pch, host_h, host_pch)) {
+            std::lock_guard<std::mutex> lock(st.state_mutex);
+            st.ready_sigs.insert(sig);
+            return true;
+        }
+    } catch (const std::exception& e) {
+        LOGv << "HIP JIT PCH build failed, falling back to non-PCH:" << e.what();
+    }
+    {
+        std::lock_guard<std::mutex> lock(st.state_mutex);
+        st.failed_sigs.insert(sig);
+    }
+    return false;
+}
+
+static string build_hip_pch_cmd(const string& dev_h, const string& host_h, bool has_werror,
+                                const string& jit_src_path,
+                                const string& jit_lib_path,
+                                const string& kernel_flags) {
+    return "\"" + accelerator_compiler.path + "\""
+        + " -x hip -DJIT=1 -DJIT_cuda=1"
+        + (has_werror ? "" : " -Winvalid-pch")
+        + " -Xarch_device --include=" + dev_h
+        + " -Xarch_host --include=" + host_h
+        + " \"" + jit_src_path + "\""
+        + strip_hip_runtime_include(fix_cl_flags(kernel_flags, false))
+        + " -o \"" + jit_lib_path + "\"";
+}
+
+// ---------------------------------------------------------------------------
 // Cross-Worktree Content-Addressed Shared JIT Cache (JITTOR_SHARED_CACHE)
 // ---------------------------------------------------------------------------
 
@@ -717,6 +1038,33 @@ static bool extra_flags_safe_for_shared_cache(const string& extra_flags) {
             return false;
     }
     return true;
+}
+
+// Unlike the cross-worktree cache, a local PCH can depend on backend-local
+// headers. Keep the full include flags in its signature and compilation
+// command: stripping them could change header resolution. Only admit the
+// in-tree backend kernel directories supplied by the operator registry;
+// arbitrary extension include paths retain the conservative fallback.
+static bool extra_flags_safe_for_hip_pch(const string& extra_flags) {
+    if (extra_flags_safe_for_shared_cache(extra_flags)) return true;
+    const string root = canonical_path_or_self(repo_root_from_jittor_path(jittor_path));
+    if (root.empty()) return false;
+    string remaining;
+    for (const auto& token : shsplit(extra_flags)) {
+        if (startswith(token, "-I") && token.size() > 2) {
+            // shsplit preserves surrounding quotes (the registry emits -I"...").
+            const string path = strip_quotes_and_trailing_slash(token.substr(2));
+            if (path.empty() || path.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./+-") != string::npos)
+                return false;
+            const string dir = canonical_path_or_self(path);
+            if (!path_is_within_dir(dir, root + "/backends/cuda/kernels") &&
+                !path_is_within_dir(dir, root + "/backends/rocm/kernels"))
+                return false;
+        } else {
+            remaining += token + " ";
+        }
+    }
+    return extra_flags_safe_for_shared_cache(remaining);
 }
 
 static string compiler_binary_fingerprint(const string& compiler_path) {
@@ -854,7 +1202,9 @@ static void try_publish_to_shared_cache(
 
         string normalized_deps;
         for (const auto& d : deps) {
-            if (d == jit_src_path || d.find("jit_cpu_pch") != string::npos)
+            if (d == jit_src_path ||
+                d.find("jit_cpu_pch") != string::npos ||
+                d.find("jit_hip_pch") != string::npos)
                 continue;
             // Ignore pseudo-paths emitted from synthetic #line directives.
             if (!file_exist(d))
@@ -997,6 +1347,7 @@ jit_op_entry_t compile(const string& jit_key, const string& src, const bool is_c
 #ifndef _MSC_VER
     if (is_cuda_op) {
         base_cmd = "\"" + accelerator_compiler.path + "\""
+            + (accelerator_compiler.language == "hip" ? " -x hip" : "")
             + " \"" + jit_src_path + "\""
             + fix_cl_flags(kernel_flags, accelerator_compiler.language == "cuda")
             + " -o \"" + jit_lib_path + "\"";
@@ -1012,6 +1363,7 @@ jit_op_entry_t compile(const string& jit_key, const string& src, const bool is_c
 #else // Windows _MSC_VER
     if (is_cuda_op) {
         base_cmd = "\"" + accelerator_compiler.path + "\""
+            + (accelerator_compiler.language == "hip" ? " -x hip" : "")
             + " \"" + jit_src_path + "\""
             + kernel_flags
             + " -o \"" + jit_lib_path + "\""
@@ -1058,12 +1410,25 @@ jit_op_entry_t compile(const string& jit_key, const string& src, const bool is_c
     const string& effective_src = would_write_source ? src : disk_src_buf;
     const bool cpu_pch_eligible = !is_cuda_op && use_jit_pch &&
         strip(extra_flags).empty() && src_is_pch_compatible(effective_src);
+    const bool hip_pch_eligible = is_cuda_op && !device_link &&
+        accelerator_compiler.language == "hip" && use_jit_pch &&
+        extra_flags_safe_for_hip_pch(extra_flags) &&
+        src_is_hip_pch_compatible(effective_src);
     if (cpu_pch_eligible) {
         string existing_pch_h;
         bool has_werror = false;
         if (try_get_existing_cpu_jit_pch(existing_pch_h, has_werror)) {
             string pch_cmd = build_cpu_pch_cmd(
                 existing_pch_h, has_werror, jit_src_path, jit_lib_path, extra_flags);
+            if (auto entry = try_unlocked_load(pch_cmd))
+                return entry;
+        }
+    } else if (hip_pch_eligible) {
+        string existing_dev_h, existing_host_h;
+        bool has_werror = false;
+        if (try_get_existing_hip_jit_pch(kernel_flags, existing_dev_h, existing_host_h, has_werror)) {
+            string pch_cmd = build_hip_pch_cmd(
+                existing_dev_h, existing_host_h, has_werror, jit_src_path, jit_lib_path, kernel_flags);
             if (auto entry = try_unlocked_load(pch_cmd))
                 return entry;
         }
@@ -1089,6 +1454,17 @@ jit_op_entry_t compile(const string& jit_key, const string& src, const bool is_c
             if (try_get_existing_cpu_jit_pch(existing_pch_h, has_werror)) {
                 string pch_cmd = build_cpu_pch_cmd(
                     existing_pch_h, has_werror, jit_src_path, jit_lib_path, extra_flags);
+                try {
+                    if (cache_compile_probe(pch_cmd, would_write_source ? jit_src_path : string(), src).up_to_date)
+                        return load_jit_lib(jit_lib_path, symbol_name, extra_flags);
+                } catch (const std::exception&) {}
+            }
+        } else if (hip_pch_eligible) {
+            string existing_dev_h, existing_host_h;
+            bool has_werror = false;
+            if (try_get_existing_hip_jit_pch(kernel_flags, existing_dev_h, existing_host_h, has_werror)) {
+                string pch_cmd = build_hip_pch_cmd(
+                    existing_dev_h, existing_host_h, has_werror, jit_src_path, jit_lib_path, kernel_flags);
                 try {
                     if (cache_compile_probe(pch_cmd, would_write_source ? jit_src_path : string(), src).up_to_date)
                         return load_jit_lib(jit_lib_path, symbol_name, extra_flags);
@@ -1125,6 +1501,12 @@ jit_op_entry_t compile(const string& jit_key, const string& src, const bool is_c
         bool has_werror = false;
         if (ensure_cpu_jit_pch(pch_h, has_werror)) {
             cmd = build_cpu_pch_cmd(pch_h, has_werror, jit_src_path, jit_lib_path, extra_flags);
+        }
+    } else if (hip_pch_eligible) {
+        string dev_h, host_h;
+        bool has_werror = false;
+        if (ensure_hip_jit_pch(kernel_flags, dev_h, host_h, has_werror)) {
+            cmd = build_hip_pch_cmd(dev_h, host_h, has_werror, jit_src_path, jit_lib_path, kernel_flags);
         }
     }
 #else

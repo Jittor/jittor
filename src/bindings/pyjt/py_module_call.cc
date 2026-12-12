@@ -1,4 +1,5 @@
 #include "bindings/pyjt/py_module_call.h"
+#include "bindings/pyjt/py_module_call_rocm.h"
 #include "bindings/pyjt/py_type_lifetime.h"
 #include "bindings/pyjt/py_tensor_frontend.h"
 #include "bindings/pyjt/py_converter.h"
@@ -1532,7 +1533,9 @@ bool rms_selector_unchanged() {
 // both providers declined and dispatch_native must continue to the module's
 // forward, without calling either provider a second time.
 PyObject* rms_norm_registered_inference(PyObject* module, PyObject* dict, PyObject* x) {
-    if ((!acl_possible && runtime_flag_use_cuda()) || !runtime_flag_no_grad() || !dict || !is_var(x)
+    if ((!acl_possible && runtime_flag_use_cuda()
+             && accelerator_backend_id() != BackendId::Rocm)
+            || !runtime_flag_no_grad() || !dict || !is_var(x)
             || !rms_selector_unchanged()) return nullptr;
     // A property can present a different weight/epsilon from the instance's
     // stored values. Preserve Python attribute resolution for those modules.
@@ -1911,6 +1914,11 @@ PyObject* rms_norm_inference(PyObject* module, TypeInfo& info, PyObject* dict, P
     }
     // These public contract guards apply to backend providers too, before
     // selection can inspect a weight the module has explicitly disabled.
+    if (accelerator_backend_id() == BackendId::Rocm
+            && GET_RAW_PTR(VarHolder, x)->var->dtype() == ns_bfloat16) {
+        if (!rms_selector_unchanged()) return nullptr;
+        return rocm_bfloat16_rms_inference(module, dict, x, rms_selector_state, acl_possible);
+    }
     PyObject* registered = rms_norm_registered_inference(module, dict, x);
     if (registered || PyErr_Occurred()) return registered;
     if (!rms_inference_impl || !rms_source_fn || acl_possible) return nullptr;
@@ -2703,9 +2711,10 @@ PyObject* dispatch_native(PyObject* module, TypeInfo& info, PyObject* args, PyOb
             return PyObject_Call(own, args, kwargs);
         }
     }
-    if (info.rms_named) {
+    const bool rocm_rms_contract = rocm_rms_contract_match(module, dict, args, kwargs, info.rms_named);
+    if (info.rms_named || rocm_rms_contract) {
         bool providers_declined = false;
-        if (!kwargs && PyTuple_GET_SIZE(args) == 1) {
+        if (info.rms_named && !rocm_rms_contract && !kwargs && PyTuple_GET_SIZE(args) == 1) {
             PyObject* fast = rms_norm_inference(module, info, dict, PyTuple_GET_ITEM(args, 0));
             if (fast == Py_None) {
                 Py_DECREF(fast);
@@ -2724,6 +2733,10 @@ PyObject* dispatch_native(PyObject* module, TypeInfo& info, PyObject* args, PyOb
             if (!fused || fused != Py_None) return fused;
             Py_DECREF(fused);
         }
+    }
+    if (!kwargs && PyTuple_GET_SIZE(args) == 1) {
+        PyObject* fast = rocm_torch_conv2d_inference(module, dict, PyTuple_GET_ITEM(args, 0));
+        if (fast || PyErr_Occurred()) return fast;
     }
     if (info.prefer_forward) {
         if (!kwargs && PyTuple_GET_SIZE(args) == 1) {
@@ -2754,6 +2767,8 @@ PyObject* dispatch_native(PyObject* module, TypeInfo& info, PyObject* args, PyOb
                     if (PyErr_Occurred()) return nullptr;
                 }
                 if (!parallel_linear_scope) {
+                    fast = rocm_linear_module_inference(module, dict, x);
+                    if (fast || PyErr_Occurred()) return fast;
                     fast = linear_without_bias(module, dict, x);
                     if (fast || PyErr_Occurred()) return fast;
                     fast = linear_with_bias_inference(dict, x);
@@ -2762,12 +2777,16 @@ PyObject* dispatch_native(PyObject* module, TypeInfo& info, PyObject* args, PyOb
                 }
                 break;
             case FastExecuteKind::Conv:
+                fast = rocm_conv_module_inference(module, dict, x);
+                if (fast || PyErr_Occurred()) return fast;
                 fast = conv2d_inference(dict, x);
                 break;
             case FastExecuteKind::BatchNorm:
                 fast = batch_norm_eval_channels_last(dict, x);
                 break;
             case FastExecuteKind::LayerNorm:
+                fast = rocm_norm_module_inference(module, dict, x, false);
+                if (fast || PyErr_Occurred()) return fast;
                 fast = layer_norm_inference(dict, x);
                 break;
             case FastExecuteKind::Dropout:
@@ -2777,6 +2796,8 @@ PyObject* dispatch_native(PyObject* module, TypeInfo& info, PyObject* args, PyOb
                 fast = activation_module(info, dict, x);
                 break;
             case FastExecuteKind::GroupNorm:
+                fast = rocm_norm_module_inference(module, dict, x, true);
+                if (fast || PyErr_Occurred()) return fast;
                 fast = group_norm_inference(dict, x);
                 break;
             case FastExecuteKind::None:
@@ -2889,6 +2910,7 @@ void module_call_bind(PyObject* module_cls_, PyObject* dispatch_call_,
     group_norm_sources.clear();
     part(residual_offers, "residual_offers");
     part(arg_policy_warned, "arg_policy_warned");
+    rocm_module_call_bind(dispatch_parts);
     part(conv_execute, "conv_execute");
     part(conv_cudnn_kernel, "conv_cudnn_kernel");
     part(cudnn_backend, "cudnn_backend");

@@ -502,6 +502,148 @@ from .extra_api import _adapt_extra, _try_single_round_rms_norm
 _JT_SOFTMAX = None
 
 
+def _rocm_eager_functionals(tensor_type, parameter_type, dtypes, gelu, layer_norm, softmax):
+    """Bypass Python provider selection for settled ROCm inference operands.
+
+    The existing native launchers own storage, placement, capture, allocator
+    and execution admission. Cache only the registry decision, not eligibility
+    of a tensor. The softmax log provider is disjoint from ordinary softmax.
+    """
+    from functools import wraps
+    from jittor._runtime import dispatch, step_capture
+    from jittor.backends.rocm.kernels import gelu as gelu_provider
+    from jittor.backends.rocm.kernels import normalization, fused_softmax_rocm, loss_rows
+    from jittor.backends.rocm.kernels import softmax as softmax_provider
+
+    core = jt.core
+    dispatch_dict = vars(dispatch)
+
+    def registry_guard(specs):
+        # Capture the stock registration objects, not just their names: a
+        # scoped override can reuse the provider but change its predicate.
+        originals = tuple(dispatch._candidates(op, 'rocm') for op, _, _ in specs)
+        for entries, (_, names, allowed_dtypes) in zip(originals, specs):
+            owners = tuple((getattr(e.implementation, '__name__', None),
+                            getattr(e.supports, '__name__', None)) for e in entries)
+            if (owners != names or any(e.runtime_modes is not None or e.priority != 100
+                    or e.dtypes is None or not allowed_dtypes.issubset(e.dtypes)
+                    or getattr(e.implementation, '__module__', None) != 'jittor.backends.rocm.kernels'
+                    or getattr(e.supports, '__module__', None) != 'jittor.backends.rocm.kernels'
+                    for e in entries)):
+                return lambda: False
+        epoch = -1
+        eligible = False
+
+        def admitted():
+            nonlocal epoch, eligible
+            generation = dispatch.generation
+            if epoch != generation:
+                eligible = True
+                for (op, _, _), expected in zip(specs, originals):
+                    actual = dispatch._candidates(op, 'rocm')
+                    if len(actual) != len(expected) or any(a is not b for a, b in zip(actual, expected)):
+                        eligible = False
+                        break
+                epoch = generation
+            flags = jt.flags
+            return (eligible and epoch == dispatch.generation
+                    and flags.no_grad and not flags.amp_reg and not flags.keep_graph
+                    and jt.code is jt._native_code
+                    and dispatch_dict['select_kernel'] is dispatch_dict['_NATIVE_SELECT_OWNER']
+                    and dispatch_dict['dispatch_context'] is dispatch_dict['_NATIVE_DISPATCH_CONTEXT']
+                    and dispatch_dict['_NATIVE_SELECT'] is core._kernel_select
+                    and not step_capture.tracing())
+        return admitted
+
+    low_precision = frozenset(('float16', 'bfloat16'))
+    floating = low_precision | {'float32'}
+    gelu_admitted = registry_guard((
+        ('nn.gelu.training', (('_gelu_gelu_training', '_gelu_supports_training'),), floating),
+        ('nn.gelu.inference', (('_gelu_gelu', '_gelu_supported'),), low_precision),
+    ))
+    ln_admitted = registry_guard((
+        ('nn.layer_norm.inference', (('_layer_norm', '_supports_layer_norm'),), floating),
+    ))
+    sm_admitted = registry_guard((
+        ('nn.softmax', (('_fused_softmax_rocm_softmax', '_softmax_supported'),
+                        ('_loss_rows_log_softmax', '_loss_rows_supports_log_softmax')), floating),
+    ))
+    kinds = (tensor_type, parameter_type, jt.Var, int, float)
+    narrow = (dtypes['float16'], dtypes['bfloat16'])
+    # Lazy registry wrappers resolve these attributes on every call. Respect
+    # replacements of the Python owners as well as registry overrides.
+    gelu_impl, gelu_support, gelu_training_support = (
+        gelu_provider.gelu, gelu_provider.supported, gelu_provider.supports_training)
+    ln_impl, ln_support = normalization.layer_norm, normalization.supports_layer_norm
+    sm_impl, sm_support, sm_ordinary, sm_ordinary_support, sm_log_support = (
+        fused_softmax_rocm.softmax, fused_softmax_rocm.supported,
+        fused_softmax_rocm._ordinary_softmax, softmax_provider.supported,
+        loss_rows.supports_log_softmax)
+    # Capture launchers once, but continue to honor replacement of the core
+    # entry points themselves by checking their identity before calling.
+    launch_gelu = core._rocm_eager_gelu
+    launch_ln = core._rocm_eager_layer_norm
+    launch_sm = core._rocm_eager_softmax
+
+    @wraps(gelu)
+    def direct_gelu(x, approximate='none'):
+        if (type(x) is tensor_type and type(approximate) is str and approximate == 'tanh'
+                and x.placement_backend == 3 and x.is_finished and x.dtype in narrow
+                and gelu_admitted()
+                and gelu_provider.gelu is gelu_impl and gelu_provider.supported is gelu_support
+                and gelu_provider.supports_training is gelu_training_support
+                and core._rocm_eager_gelu is launch_gelu):
+            result = launch_gelu(x, True)
+            if result is not None:
+                return result
+        return gelu(x, approximate=approximate)
+
+    @wraps(layer_norm)
+    def direct_layer_norm(x, normalized_shape, weight=1, bias=0, eps=1e-5, elementwise_affine=True):
+        if (elementwise_affine is True and type(x) is tensor_type
+                and x.placement_backend == 3 and x.is_finished
+                and type(normalized_shape) in (tuple, list)
+                and (len(normalized_shape) == 1 and type(normalized_shape[0]) is int
+                     and 0 < normalized_shape[0] <= 4096
+                     or len(normalized_shape) > 1
+                     and all(type(d) is int and 0 < d <= 4096 for d in normalized_shape))
+                and type(eps) in (int, float) and math.isfinite(eps)
+                and (weight is None or type(weight) in kinds)
+                and (bias is None or type(bias) in kinds)
+                and ln_admitted()
+                and normalization.layer_norm is ln_impl
+                and normalization.supports_layer_norm is ln_support
+                and core._rocm_eager_layer_norm is launch_ln):
+            result = launch_ln(x, normalized_shape, weight, bias, eps)
+            if result is not None:
+                # The provider publishes this offer for a subsequent modulated
+                # normalization. Keep the same provenance for scalar affine.
+                if (len(normalized_shape) == 1 and x.ndim in (2, 3)
+                        and (weight is None or type(weight) in (int, float) and weight == 1)
+                        and (bias is None or type(bias) in (int, float) and bias == 0)):
+                    result._jt_plain_ln = (x, float(eps))
+                return result
+        return layer_norm(x, normalized_shape, weight, bias, eps, elementwise_affine)
+
+    @wraps(softmax)
+    def direct_softmax(input, dim=-1, _stacklevel=3, dtype=None):
+        if (dtype is None and type(input) is tensor_type and type(dim) is int
+                and -(1 << 63) <= dim < (1 << 63) and input.placement_backend == 3
+                and input.is_finished and sm_admitted()
+                and fused_softmax_rocm.softmax is sm_impl
+                and fused_softmax_rocm.supported is sm_support
+                and fused_softmax_rocm._ordinary_softmax is sm_ordinary
+                and softmax_provider.supported is sm_ordinary_support
+                and loss_rows.supports_log_softmax is sm_log_support
+                and core._rocm_eager_softmax is launch_sm):
+            result = launch_sm(input, dim, False)
+            if result is not None:
+                return result
+        return softmax(input, dim, _stacklevel, dtype)
+
+    return direct_gelu, direct_layer_norm, direct_softmax
+
+
 def _softmax(input, dim=-1, _stacklevel=3, dtype=None):
     if dtype is not None:
         input = input.cast(_dtype_to_str(dtype))
@@ -623,6 +765,10 @@ def _interpolate(input=None, size=None, scale_factor=None,
                  **_kw):
     if input is None:
         input = _kw.pop("X")
+    # Tensor.shape slices carry concrete dimensions in a native NanoVector.
+    # Give interpolation the same spatial tuple as Tensor.size()[2:].
+    if isinstance(size, jt.NanoVector):
+        size = tuple(size)
     if size is not None and recompute_scale_factor:
         raise ValueError(
             "recompute_scale_factor is not meaningful with an explicit size."
@@ -637,6 +783,15 @@ def _interpolate(input=None, size=None, scale_factor=None,
     with tensor_frontend(_context.target_namespace.Var, device=input.device):
         if mode == "linear":
             return _linear_interpolate_1d(input, size, scale_factor, ac, recompute_scale_factor)
+        # The optional dense inference provider can carry Torch's explicit
+        # scale and round once to the input dtype, before entering the legacy
+        # native resize graph (whose bilinear arithmetic promotes to float32).
+        if not _kw:
+            from jittor._runtime.dispatch import try_dispatch
+            result = try_dispatch('nn.interpolate.inference', input, size, scale_factor,
+                                  mode, ac, recompute_scale_factor)
+            if result is not None:
+                return result
         if (scale_factor is not None and size is None
                 and input.ndim == 4 and mode in ("nearest", "bilinear", "bicubic")):
             return _interpolate_2d_scale_factor(
@@ -653,6 +808,17 @@ def _interpolate(input=None, size=None, scale_factor=None,
 def _cross_entropy(input, target, weight=None, size_average=None,
                    ignore_index=-100, reduce=None, reduction="mean",
                    label_smoothing=0.0):
+    from jittor._runtime.amp_context import torch_autocast_active
+    from jittor.nn.functional._amp import prefers_half
+    # Cross entropy is a float32 autocast operation, including its reduction
+    # and log-softmax. Merely casting the input leaves the AMP register able
+    # to lower the intermediates again.
+    if (torch_autocast_active() and prefers_half()
+            and _jittor_dtype_name(input.dtype) in ("float32", "float16", "bfloat16")):
+        with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+            return _cross_entropy(input.float32(), target,
+                None if weight is None else weight.float32(), size_average,
+                ignore_index, reduce, reduction, label_smoothing)
     # torch: a floating-point target with the SAME shape as input is a
     # class-probability ("soft label") target (mixup / distillation / soft
     # label-smoothing). jittor's cross_entropy_loss only understands integer
@@ -1139,7 +1305,14 @@ def _install_functional(ctx):
         _CNEG = -1e30
         F.ctc_loss = _ctc_loss
     if hasattr(nn, "layer_norm"): F.layer_norm = nn.layer_norm
+    if (getattr(jt.compiler, "has_rocm", False)
+            and hasattr(jt.core, "_rocm_eager_gelu")):
+        F.gelu, F.layer_norm, F.softmax = _rocm_eager_functionals(
+            Var, ctx.state["Parameter"], _DTYPE_OBJS, F.gelu, F.layer_norm, F.softmax)
     if hasattr(nn, "embedding"): F.embedding = _embedding_compat
+    if getattr(jt.compiler, "has_rocm", False):
+        from .pooling import install as install_pooling
+        install_pooling(nn, F)
     nn.functional = F
     g.nn.functional = nn.functional
     _top_functional = ctx.registry.get("torch.functional")

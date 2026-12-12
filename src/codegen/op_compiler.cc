@@ -889,8 +889,13 @@ string OpCompiler::get_jit_src(Op* op, bool fused_member) {
     // source that need to be added after the last #include statement
     string after_include_src = "";
     auto jit_define = op->get_jit_define();
-    if (fused_member)
+    if (fused_member) {
         jit_define.emplace_back("JIT_fuser", "1");
+#ifdef IS_ROCM
+        if (op->execution_backend() == BackendId::Rocm)
+            jit_define.emplace_back("JIT_rocm", "1");
+#endif
+    }
     // An interned code source: the key names it by token, the source is the
     // header and code it stands for (see ops/composite/code_source.h).
     for (size_t k = 0; k < jit_define.size(); k++) {

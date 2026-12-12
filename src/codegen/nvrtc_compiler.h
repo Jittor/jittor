@@ -54,8 +54,9 @@ struct NvrtcScalarArrayBinding {
 struct NvrtcKernelPlan {
     int rank = 0;
     bool any_strided = false;
+    bool fixed_coordinates = false;
     int vec_width = 1;
-    uint32_t union_stride_mask = 0;
+    uint32_t coordinate_mask = 0; // axes used for strided loads or IndexOp values
     std::vector<NvrtcInputBinding> inputs;
     std::vector<NvrtcOutputBinding> outputs;
     std::vector<NvrtcScalarArrayBinding> scalar_arrays;
@@ -68,13 +69,16 @@ struct NvrtcCompileSnapshot {
     std::string cuda_source;
     std::string math_policy;
     int sm_arch = 0;
+#ifdef IS_ROCM
+    std::string hip_arch;
+#endif
     NvrtcKernelPlan plan;
 };
 
 struct NvrtcFusedKernel;
 struct NvrtcRawKernel;
 
-// Whether libnvrtc and libcuda driver APIs are dynamically available.
+// Whether native runtime compilation and module loading are available (NVRTC/HIPRTC).
 bool nvrtc_is_available();
 
 // Fast check whether a CUDA FusedOp is eligible for in-process NVRTC compilation.

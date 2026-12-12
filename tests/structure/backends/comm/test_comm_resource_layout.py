@@ -20,8 +20,10 @@ def test_legacy_runtime_resource_trees_are_absent():
 def test_nccl_build_declares_sdk_and_stream_adapter_dependencies():
     compiler = (ROOT / "python/jittor/build/compile_extern.py").read_text()
     nccl = compiler.split("def setup_nccl(", 1)[1].split("def setup_hccl(", 1)[0]
-    assert "+ cuda_sdk_flags + cuda_link_flags" in nccl
+    assert "collective_link_flags = cuda_sdk_flags + cuda_link_flags" in nccl
+    assert "collective_link_flags = build_config.backend_link_flags" in nccl
     wrapper = (ROOT / "backends/comm/nccl/src/nccl_wrapper.cc").read_text()
-    assert '#include "stream_compat.h"' in wrapper
+    assert "backend_stream(" in wrapper
+    assert "BackendStreamKind::Communication" in wrapper
     mpi = (ROOT / "backends/comm/mpi/inc/mpi_wrapper.h").read_text()
     assert '#include "core/common.h"' in mpi
