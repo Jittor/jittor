@@ -162,3 +162,20 @@ def test_scalar_index_leaf_write_rejects_before_mutation(device):
         base[torch.tensor(1, dtype=torch.int64, device=device)].fill_(0.)
     np.testing.assert_array_equal(values(base), original)
     assert base.data_ptr() == pointer and base._version == version
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("route", ["direct", "iter"])
+@pytest.mark.parametrize("no_grad", [False, True])
+def test_vector_indices_are_advanced_copies_after_public_iteration(device, dtype, route, no_grad):
+    with torch.no_grad() if no_grad else torch.enable_grad():
+        base = torch.arange(24, dtype=torch.float32, device=device).reshape(4, 2, 3).clone()
+        indices = torch.tensor([[1], [0]], dtype=dtype, device=device)
+        index = torch.tensor([1], dtype=dtype, device=device) if route == "direct" else next(iter(indices))
+        selected = base[index]
+        assert tuple(selected.shape) == (1, 2, 3)
+        expected = np.arange(24, dtype=np.float32).reshape(4, 2, 3)
+        np.testing.assert_array_equal(selected.detach().cpu().numpy(), expected[[1]])
+        selected.fill_(37.)
+        np.testing.assert_array_equal(base.detach().cpu().numpy(), expected)
+        assert selected.untyped_storage().data_ptr() != base.untyped_storage().data_ptr()

@@ -1292,14 +1292,14 @@ def _torch_getitem(self, slices):
                 and _jittor_dtype_name(slices.dtype) != "bool"
                 and _owner.jt.flags.no_grad
                 and self.ndim >= 1
-                and (slices.ndim == 0 or (slices.ndim == 1 and int(slices.shape[0]) == 1))):
+                and slices.ndim == 0):
             ok_k, k_val = _read_host_scalar(slices, allow_sync=_capture_allows_host_eval())
             if ok_k and isinstance(k_val, int) and not isinstance(k_val, bool):
                 dim0 = int(self.shape[0])
                 if k_val < 0:
                     k_val += dim0
                 if 0 <= k_val < dim0:
-                    slices = k_val if slices.ndim == 0 else slice(k_val, k_val + 1)
+                    slices = k_val
     fast_getitem = _owner.jt.core._fast_getitem
     fast = fast_getitem(self, slices)
     if fast is not NotImplemented:
