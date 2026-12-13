@@ -12,7 +12,9 @@ op.add(out0, false);
 
 _SOFTMAX_PROGRAMS = {}
 _ORIG_ACL_CODE = acl_code
+_ORIG_ACL_EMIT = acl_emit
 _ORIG_FUNCTION = getattr(jt, "Function", None)
+_MAPPED_SOFTMAX = getattr(getattr(getattr(jt, "core", None), "ops", None), "mapped_softmax", None)
 
 
 def _softmax_program(dim):
@@ -34,6 +36,8 @@ def _softmax_program(dim):
 
 def _softmax_fast_call(x, dim):
     check_acl_float_dtype(x, "softmax")
+    if acl_emit is _ORIG_ACL_EMIT and _MAPPED_SOFTMAX is not None:
+        return _MAPPED_SOFTMAX(x, int(dim))
     return acl_emit(_softmax_program(dim), [x], [x.dtype], [x.shape])[0]
 
 

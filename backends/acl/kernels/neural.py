@@ -173,22 +173,32 @@ def linear_bias_supported(x, weight, bias):
         or not isinstance(weight, jt.Var)
         or not isinstance(bias, jt.Var)
         or getattr(jt.flags, "amp_reg", 0)
-        or x.ndim < 1
-        or weight.ndim != 2
-        or bias.ndim != 1
-        or int(bias.shape[0]) != int(weight.shape[0])
-        or int(x.shape[-1]) != int(weight.shape[1])
-        or int(weight.shape[0]) <= 0
-        or int(weight.shape[1]) <= 0
-        or any(int(size) <= 0 for size in x.shape)
     ):
         return False
-    dt = _jittor_dtype_name(x.dtype)
+    x_shape = x.shape
+    w_shape = weight.shape
+    b_shape = bias.shape
     if (
-        dt not in _F16_F32_BF16
-        or _jittor_dtype_name(weight.dtype) != dt
-        or _jittor_dtype_name(bias.dtype) != dt
+        len(x_shape) < 1
+        or len(w_shape) != 2
+        or len(b_shape) != 1
+        or b_shape[0] != w_shape[0]
+        or x_shape[-1] != w_shape[1]
+        or w_shape[0] <= 0
+        or w_shape[1] <= 0
     ):
+        return False
+    for size in x_shape:
+        if size <= 0:
+            return False
+    dt = str(x.dtype)
+    if dt not in _F16_F32_BF16:
+        dt = _jittor_dtype_name(x.dtype)
+        if dt not in _F16_F32_BF16:
+            return False
+    if str(weight.dtype) != dt and _jittor_dtype_name(weight.dtype) != dt:
+        return False
+    if str(bias.dtype) != dt and _jittor_dtype_name(bias.dtype) != dt:
         return False
     if dt == "bfloat16" and not supports_bfloat16():
         return False

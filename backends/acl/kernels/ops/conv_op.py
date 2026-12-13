@@ -78,6 +78,18 @@ _UNBIASED_GRAD_SRC = "\n            // aclop\n            Conv2dBackwardOpRunner
 #: it is a key component: a program cached under the previous value would keep
 #: launching the previous arithmetic.
 _CONV_PROGRAMS = {}
+_ORIG_ACL_EMIT = acl_emit
+_MAPPED_CONV2D = getattr(getattr(getattr(jt, "core", None), "ops", None), "mapped_conv2d", None)
+
+
+def _norm_spatial(value, dims):
+    if type(value) is int:
+        return (value, value) if dims == 2 else (value,) * dims
+    if type(value) is tuple:
+        return value
+    if isinstance(value, Iterable):
+        return tuple(value)
+    return (value,) * dims
 
 
 def _conv_program(biased, stride, padding, dilation, groups, cube_math_type):
@@ -108,18 +120,27 @@ class _ConvACLNoBias:
     def __call__(self, x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
         if bias is not None:
             raise ValueError("Conv2d no-bias runner received a bias tensor")
-        spatial_tuple = _ntuple(x.ndim - 2)
-        padding = tuple(spatial_tuple(padding))
-        stride = tuple(spatial_tuple(stride))
-        dilation = tuple(spatial_tuple(dilation))
         if groups <= 0:
             raise ValueError("groups must be a positive integer")
+        dims = x.ndim - 2
+        stride = _norm_spatial(stride, dims)
+        padding = _norm_spatial(padding, dims)
+        dilation = _norm_spatial(dilation, dims)
+        if acl_emit is _ORIG_ACL_EMIT and _MAPPED_CONV2D is not None:
+            try:
+                return _MAPPED_CONV2D(
+                    x, weight, [], stride, padding, dilation,
+                    int(groups), bool(allow_reduced_precision()),
+                )
+            except RuntimeError:
+                _conv_output_shape(x, weight, stride, padding, dilation)
+                raise
         output_shape = _conv_output_shape(x, weight, stride, padding, dilation)
         program = _conv_program(
             False,
-            tuple(stride),
-            tuple(padding),
-            tuple(dilation),
+            stride,
+            padding,
+            dilation,
             groups,
             1 if allow_reduced_precision() else 0,
         )
@@ -133,16 +154,25 @@ class ConvACL:
         if groups <= 0:
             raise ValueError("groups must be a positive integer")
 
-        spatial_tuple = _ntuple(x.ndim - 2)
-        padding = tuple(spatial_tuple(padding))
-        stride = tuple(spatial_tuple(stride))
-        dilation = tuple(spatial_tuple(dilation))
+        dims = x.ndim - 2
+        stride = _norm_spatial(stride, dims)
+        padding = _norm_spatial(padding, dims)
+        dilation = _norm_spatial(dilation, dims)
+        if acl_emit is _ORIG_ACL_EMIT and _MAPPED_CONV2D is not None:
+            try:
+                return _MAPPED_CONV2D(
+                    x, weight, [bias], stride, padding, dilation,
+                    int(groups), bool(allow_reduced_precision()),
+                )
+            except RuntimeError:
+                _conv_output_shape(x, weight, stride, padding, dilation)
+                raise
         output_shape = _conv_output_shape(x, weight, stride, padding, dilation)
         program = _conv_program(
             True,
-            tuple(stride),
-            tuple(padding),
-            tuple(dilation),
+            stride,
+            padding,
+            dilation,
             groups,
             1 if allow_reduced_precision() else 0,
         )

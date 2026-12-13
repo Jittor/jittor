@@ -23,7 +23,10 @@ namespace jittor
         // backing storage for the (possibly shifted) reduce axes; must outlive
         // the aclIntArray *dim created from it.
         std::vector<int64_t> shifted_axes_;
+        bool deferred_desc_ = false;
 
+        void setupInputDescImpl();
+        void setupOutputDescImpl();
         void setupInputDesc() override;
         void setupOutputDesc() override;
         void executeOp(AclOpRegistry::const_iterator &it) override;

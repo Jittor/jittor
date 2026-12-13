@@ -42,6 +42,7 @@
 #include <aclops/triu_op_acl.h>
 #include <aclops/embedding_op_acl.h>
 #include <aclops/norms_op_acl.h>
+#include <aclops/add_layer_norm_op_acl.h>
 #include <aclops/upsample_op_acl.h>
 #include <aclops/adamw_op_acl.h>
 #include <aclops/fused_sgd_op_acl.h>

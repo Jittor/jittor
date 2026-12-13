@@ -35,6 +35,17 @@
 #include "ops/composite/mapped_concat_op.h"
 #include "ops/composite/mapped_packed_matmul_op.h"
 #include "ops/composite/mapped_rms_norm_op.h"
+#include "ops/composite/mapped_relu_op.h"
+#include "ops/composite/mapped_relu_bwd_op.h"
+#include "ops/composite/mapped_gelu_op.h"
+#include "ops/composite/mapped_gelu_bwd_op.h"
+#include "ops/composite/mapped_softmax_op.h"
+#include "ops/composite/mapped_softmax_bwd_op.h"
+#include "ops/composite/mapped_conv2d_op.h"
+#include "ops/composite/mapped_conv2d_bwd_op.h"
+#include "ops/composite/mapped_layer_norm_op.h"
+#include "ops/composite/mapped_add_layer_norm_op.h"
+#include "ops/composite/mapped_layer_norm_bwd_op.h"
 #include "ops/composite/write_back_op.h"
 #include "core/fused_op.h"
 #include "ops/unary_op.h"
@@ -1447,6 +1458,291 @@ namespace jittor
                  << "Unable to allocate RMSNorm auxiliary scratch";
              runner.add(scratch, false);
              runner.run();
+         }},
+        {"mapped_relu", [](Op *op)
+         {
+             auto *_op = static_cast<MappedReluOp *>(op);
+             if (!_op->y->num) return;
+             AclExecutionRunner<UnaryOpRunner> runner;
+             runner.name = "ReLU";
+             runner.jt_name = "relu";
+             runner.add(_op->x, true);
+             runner.add(_op->y, false);
+             runner.run();
+         }},
+        {"mapped_relu_bwd", [](Op *op)
+         {
+             auto *_op = static_cast<MappedReluBwdOp *>(op);
+             if (!_op->dx->num) return;
+             AclExecutionRunner<LeakyReLUBackwardOpRunner, false> runner;
+             auto *attr = new LeakyReluAttr();
+             attr->negativeSlope = 0.0f;
+             attr->selfIsResult = false;
+             runner.op_attr.reset(attr);
+             runner.jt_name = "relubackward";
+             runner.add(_op->dout, true);
+             runner.add(_op->x, true);
+             runner.add(_op->dx, false);
+             runner.run();
+         }},
+        {"mapped_gelu", [](Op *op)
+         {
+             auto *_op = static_cast<MappedGeluOp *>(op);
+             if (!_op->y->num) return;
+             AclExecutionRunner<GeluOpRunner, false> runner;
+             auto *attr = new GeluAttr();
+             attr->approximate = _op->tanh_approx ? 1 : 0;
+             runner.op_attr.reset(attr);
+             runner.jt_name = "gelu";
+             runner.add(_op->x, true);
+             runner.add(_op->y, false);
+             runner.run();
+         }},
+        {"mapped_gelu_bwd", [](Op *op)
+         {
+             auto *_op = static_cast<MappedGeluBwdOp *>(op);
+             if (!_op->dx->num) return;
+             AclExecutionRunner<GeluBackwardOpRunner, false> runner;
+             auto *attr = new GeluAttr();
+             attr->approximate = _op->tanh_approx ? 1 : 0;
+             runner.op_attr.reset(attr);
+             runner.jt_name = "gelubackward";
+             runner.add(_op->dout, true);
+             runner.add(_op->x, true);
+             runner.add(_op->dx, false);
+             runner.run();
+         }},
+        {"mapped_softmax", [](Op *op)
+         {
+             auto *_op = static_cast<MappedSoftmaxOp *>(op);
+             if (!_op->y->num) return;
+             AclExecutionRunner<SoftmaxOpRunner, false> runner;
+             auto *attr = new SoftmaxAttr();
+             attr->dim = _op->dim;
+             runner.op_attr.reset(attr);
+             runner.jt_name = "softmax";
+             runner.add(_op->x, true);
+             runner.add(_op->y, false);
+             runner.run();
+         }},
+        {"mapped_softmax_bwd", [](Op *op)
+         {
+             auto *_op = static_cast<MappedSoftmaxBwdOp *>(op);
+             if (!_op->dx->num) return;
+             AclExecutionRunner<SoftmaxBackwardOpRunner, false> runner;
+             auto *attr = new SoftmaxAttr();
+             attr->dim = _op->dim;
+             runner.op_attr.reset(attr);
+             runner.jt_name = "softmaxbackward";
+             runner.add(_op->dout, true);
+             runner.add(_op->y, true);
+             runner.add(_op->dx, false);
+             runner.run();
+         }},
+        {"mapped_conv2d", [](Op *op)
+         {
+             auto *_op = static_cast<MappedConv2dOp *>(op);
+             if (!_op->y->num) return;
+             AclExecutionRunner<Conv2dOpRunner, false> runner;
+             auto *attr = new ConvAttr();
+             const size_t spatial = _op->stride.size();
+             attr->convStrides.resize(spatial);
+             attr->convPads.resize(spatial);
+             attr->convDilations.resize(spatial);
+             attr->convOutPads.assign(spatial, 0);
+             for (size_t i = 0; i < spatial; ++i)
+             {
+                 attr->convStrides[i] = _op->stride[i];
+                 attr->convPads[i] = _op->padding[i];
+                 attr->convDilations[i] = _op->dilation[i];
+             }
+             attr->group = _op->groups;
+             attr->is_transposed = false;
+             runner.cube_math_type = _op->allow_reduced_precision ? 1 : 0;
+             runner.jt_name = "conv2d";
+             runner.op_attr.reset(attr);
+             runner.add(_op->x, true);
+             runner.add(_op->weight, true);
+             if (!_op->bias.empty())
+                 runner.add(_op->bias[0], true);
+             runner.add(_op->y, false);
+             runner.run();
+         }},
+        {"mapped_conv2d_bwd", [](Op *op)
+         {
+             auto *_op = static_cast<MappedConv2dBwdOp *>(op);
+             auto zero_var = [](Var *v, const char *ctx)
+             {
+                 if (!v || v->size <= 0)
+                     return;
+                 auto ret = aclrtMemsetAsync(v->mem_ptr, v->size, 0, v->size, aclstream);
+                 if (ret != ACL_SUCCESS)
+                     throw std::runtime_error(
+                         std::string(ctx) + ": aclrtMemsetAsync failed: " + acl_error_to_string(ret));
+             };
+             if (!_op->dout->num || !_op->x->num)
+             {
+                 zero_var(_op->dx, "mapped_conv2d_bwd(dx)");
+                 zero_var(_op->dw, "mapped_conv2d_bwd(dw)");
+                 zero_var(_op->db, "mapped_conv2d_bwd(db)");
+                 return;
+             }
+             AclExecutionRunner<Conv2dBackwardOpRunner, false> runner;
+             auto *attr = new ConvAttr();
+             const size_t spatial = _op->stride.size();
+             attr->convStrides.resize(spatial);
+             attr->convPads.resize(spatial);
+             attr->convDilations.resize(spatial);
+             attr->convOutPads.assign(spatial, 0);
+             for (size_t i = 0; i < spatial; ++i)
+             {
+                 attr->convStrides[i] = _op->stride[i];
+                 attr->convPads[i] = _op->padding[i];
+                 attr->convDilations[i] = _op->dilation[i];
+             }
+             attr->group = _op->groups;
+             attr->is_transposed = false;
+             runner.cube_math_type = _op->allow_reduced_precision ? 1 : 0;
+             runner.jt_name = "conv2dbackward";
+             runner.op_attr.reset(attr);
+             runner.add(_op->dout, true);
+             runner.add(_op->x, true);
+             runner.add(_op->weight, true);
+             if (!_op->bias.empty())
+                 runner.add(_op->bias[0], true);
+             runner.add(_op->dx, false);
+             runner.add(_op->dw, false);
+             if (_op->db)
+                 runner.add(_op->db, false);
+             runner.run();
+         }},
+        {"mapped_layer_norm", [](Op *op)
+         {
+             auto *_op = static_cast<MappedLayerNormOp *>(op);
+             if (!_op->y->num) return;
+             if (_op->normalized_shape.size() == 1
+                 && try_run_ascendc_layer_norm_fwd(
+                     _op->x, nullptr, _op->weight, _op->bias,
+                     _op->y, _op->mean, _op->rstd, nullptr, _op->eps))
+                 return;
+             AclExecutionRunner<LayerNormOpRunner, false> runner;
+             auto *attr = new LayerNormAttr();
+             attr->eps = _op->eps;
+             attr->size = static_cast<int>(_op->normalized_shape.size());
+             attr->normalizedShape.resize(attr->size);
+             for (int i = 0; i < attr->size; ++i)
+                 attr->normalizedShape[i] = _op->normalized_shape[i];
+             runner.jt_name = "layernorm";
+             runner.op_attr.reset(attr);
+             runner.add(_op->x, true);
+             runner.add(_op->weight, true);
+             runner.add(_op->bias, true);
+             runner.add(_op->y, false);
+             if (_op->mean && _op->rstd)
+             {
+                 runner.add(_op->mean, false);
+                 runner.add(_op->rstd, false);
+             }
+             runner.run();
+         }},
+        {"mapped_add_layer_norm", [](Op *op)
+         {
+             auto *_op = static_cast<MappedAddLayerNormOp *>(op);
+             if (!_op->y->num) return;
+             const bool need_xout = (_op->mean != nullptr) || _op->x_out->is_result_needed();
+             if (_op->normalized_shape.size() == 1
+                 && try_run_ascendc_layer_norm_fwd(
+                     _op->a, _op->b, _op->weight, _op->bias,
+                     _op->y, _op->mean, _op->rstd,
+                     need_xout ? _op->x_out : nullptr, _op->eps))
+                 return;
+             {
+                 AclExecutionRunner<BinaryOpRunner> add_runner;
+                 add_runner.name = "Add";
+                 add_runner.jt_name = "binary";
+                 add_runner.add(_op->a, true);
+                 add_runner.add(_op->b, true);
+                 add_runner.add(_op->x_out, false);
+                 add_runner.run();
+             }
+             AclExecutionRunner<LayerNormOpRunner, false> runner;
+             auto *attr = new LayerNormAttr();
+             attr->eps = _op->eps;
+             attr->size = static_cast<int>(_op->normalized_shape.size());
+             attr->normalizedShape.resize(attr->size);
+             for (int i = 0; i < attr->size; ++i)
+                 attr->normalizedShape[i] = _op->normalized_shape[i];
+             runner.jt_name = "layernorm";
+             runner.op_attr.reset(attr);
+             runner.add(_op->x_out, true);
+             runner.add(_op->weight, true);
+             runner.add(_op->bias, true);
+             runner.add(_op->y, false);
+             if (_op->mean && _op->rstd)
+             {
+                 runner.add(_op->mean, false);
+                 runner.add(_op->rstd, false);
+             }
+             runner.run();
+         }},
+        {"mapped_layer_norm_bwd", [](Op *op)
+         {
+             auto *_op = static_cast<MappedLayerNormBwdOp *>(op);
+             if (!_op->dx->num)
+             {
+                 if (_op->dweight && _op->dweight->size > 0)
+                 {
+                     auto ret = aclrtMemsetAsync(_op->dweight->mem_ptr, _op->dweight->size, 0, _op->dweight->size, aclstream);
+                     if (ret != ACL_SUCCESS)
+                         throw std::runtime_error(
+                             "mapped_layer_norm_bwd(dweight): aclrtMemsetAsync failed: " + acl_error_to_string(ret));
+                 }
+                 if (_op->dbias && _op->dbias->size > 0)
+                 {
+                     auto ret = aclrtMemsetAsync(_op->dbias->mem_ptr, _op->dbias->size, 0, _op->dbias->size, aclstream);
+                     if (ret != ACL_SUCCESS)
+                         throw std::runtime_error(
+                             "mapped_layer_norm_bwd(dbias): aclrtMemsetAsync failed: " + acl_error_to_string(ret));
+                 }
+                 return;
+             }
+             Var *dsum_v = _op->dsum.empty() ? nullptr : _op->dsum[0];
+             if (_op->normalized_shape.size() == 1
+                 && try_run_ascendc_layer_norm_bwd(
+                     _op->dout, _op->x, _op->mean, _op->rstd, _op->weight, dsum_v,
+                     _op->dx, _op->dweight, _op->dbias))
+                 return;
+             {
+                 AclExecutionRunner<LayerNormBackwardOpRunner, false> runner;
+                 auto *attr = new LayerNormAttr();
+                 attr->eps = _op->eps;
+                 attr->size = static_cast<int>(_op->normalized_shape.size());
+                 attr->normalizedShape.resize(attr->size);
+                 for (int i = 0; i < attr->size; ++i)
+                     attr->normalizedShape[i] = _op->normalized_shape[i];
+                 runner.jt_name = "layernormbackward";
+                 runner.op_attr.reset(attr);
+                 runner.add(_op->dout, true);
+                 runner.add(_op->x, true);
+                 runner.add(_op->mean, true);
+                 runner.add(_op->rstd, true);
+                 runner.add(_op->weight, true);
+                 runner.add(_op->bias, true);
+                 runner.add(_op->dx, false);
+                 runner.add(_op->dweight, false);
+                 runner.add(_op->dbias, false);
+                 runner.run();
+             }
+             if (dsum_v)
+             {
+                 AclExecutionRunner<BinaryOpRunner> add_runner;
+                 add_runner.name = "Add";
+                 add_runner.jt_name = "binary";
+                 add_runner.add(_op->dx, true);
+                 add_runner.add(dsum_v, true);
+                 add_runner.add(_op->dx, false);
+                 add_runner.run();
+             }
          }},
         {"mapped_packed_matmul", [](Op *op)
          {

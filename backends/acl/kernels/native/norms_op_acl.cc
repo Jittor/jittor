@@ -10,6 +10,7 @@
 #include "core/common.h"
 #include "core/op.h"
 #include "acl_jittor.h"
+#include "acl_runtime.h"
 #include "ops/composite/random_op.h"
 #include "ops/reduce_op.h"
 #include "ops/binary_op.h"
@@ -30,6 +31,7 @@
 #include "aclnn/aclnn.h"
 #include "aclnnop/aclnn_rms_norm_grad.h"
 #include "norms_op_acl.h"
+#include "add_layer_norm_op_acl.h"
 
 namespace jittor
 {
@@ -119,13 +121,124 @@ namespace jittor
     void LayerNormOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
         auto attr = dynamic_cast<LayerNormAttr *>(op_attr.get());
-        aclIntArray *normalizedShape = nullptr;
-        normalizedShape = aclCreateIntArray(attr->normalizedShape.data(), attr->size);
-        ret = aclnnLayerNormGetWorkspaceSize(inputTensors[0], normalizedShape, inputTensors[1], inputTensors[2], attr->eps, outputTensors[0], outputTensors[1], outputTensors[2], &workspaceSize, &executor);
+        if (attr && attr->size == 1 && in_.size() == 3 && out_.size() == 3
+            && try_run_ascendc_layer_norm_fwd(
+                in_[0], nullptr, in_[1], in_[2],
+                out_[0], out_[1], out_[2], nullptr, attr->eps))
+            return;
+
+        struct ScopedDeviceScratch
+        {
+            Allocator *alloc = nullptr;
+            void *ptr = nullptr;
+            size_t size = 0;
+            size_t allocation = 0;
+
+            void init(Allocator *a, size_t bytes)
+            {
+                alloc = a;
+                size = bytes;
+                if (size > 0)
+                {
+                    ptr = alloc->alloc(size, allocation);
+                    INTERNAL_ASSERT(ptr != nullptr)
+                        << "LayerNorm: failed to allocate device scratch (" << size << " bytes)";
+                }
+            }
+            ~ScopedDeviceScratch()
+            {
+                if (!ptr || !alloc)
+                    return;
+                if (PREDICT_BRANCH_NOT_TAKEN(capture_held_frees != nullptr)
+                    && hold_free_for_capture(alloc, ptr, size, allocation))
+                    return;
+                alloc->free(ptr, size, allocation);
+            }
+        };
+
+        struct ScopedRecycledTensor
+        {
+            std::vector<aclTensor *> *pool = nullptr;
+            aclTensor *tensor = nullptr;
+            ~ScopedRecycledTensor()
+            {
+                if (pool && tensor)
+                    RecycleAclTensor(*pool, tensor);
+            }
+        };
+
+        struct ScopedIntArrayGuard
+        {
+            aclIntArray *&ref;
+            ~ScopedIntArrayGuard()
+            {
+                if (ref)
+                    aclDestroyIntArray(ref);
+            }
+        };
+
+        ASSERT(out_.size() == 1 || out_.size() == 3)
+            << "LayerNormOpRunner expects 1 or 3 outputs, got " << out_.size();
+
+        ScopedDeviceScratch scratch_buf;
+        ScopedRecycledTensor mean_guard{&scratch->descriptors, nullptr};
+        ScopedRecycledTensor rstd_guard{&scratch->descriptors, nullptr};
+        aclTensor *mean_tensor = nullptr;
+        aclTensor *rstd_tensor = nullptr;
+
+        if (out_.size() == 3)
+        {
+            mean_tensor = outputTensors[1];
+            rstd_tensor = outputTensors[2];
+        }
+        else
+        {
+            Var *x_var = in_[0];
+            const int rank = static_cast<int>(x_var->shape.size());
+            std::vector<int64_t> reduced_shape(rank, 1);
+            size_t reduced_num = 1;
+            for (int i = 0; i < rank - attr->size; ++i)
+            {
+                reduced_shape[i] = x_var->shape[i];
+                reduced_num *= static_cast<size_t>(x_var->shape[i]);
+            }
+            const size_t raw_bytes = std::max<size_t>(1, reduced_num * x_var->dsize());
+            const size_t aligned_bytes = (raw_bytes + 31u) & ~size_t(31u);
+            const int dev = acl_runtime_current_device();
+            Allocator *alloc = runtime_executor().allocator;
+            if (!alloc || alloc->device() != dev)
+                alloc = get_allocator(dev, false);
+            INTERNAL_ASSERT(alloc && alloc->device() == dev)
+                << "LayerNorm: device scratch allocator unavailable for device " << dev;
+            scratch_buf.init(alloc, aligned_bytes * 2u);
+            void *mean_ptr = scratch_buf.ptr;
+            void *rstd_ptr = static_cast<char *>(scratch_buf.ptr) + aligned_bytes;
+            const aclDataType dt = get_dtype(x_var->dtype());
+            auto r1 = AcquireAclTensor(
+                scratch->descriptors, reduced_shape, mean_ptr,
+                static_cast<int64_t>(raw_bytes), dt, &mean_guard.tensor,
+                /*use_nchw=*/false, /*storage=*/nullptr);
+            if (r1 != ACL_SUCCESS)
+                LOGf << name << ": LayerNorm mean scratch tensor creation failed. ERROR:" << r1;
+            auto r2 = AcquireAclTensor(
+                scratch->descriptors, reduced_shape, rstd_ptr,
+                static_cast<int64_t>(raw_bytes), dt, &rstd_guard.tensor,
+                /*use_nchw=*/false, /*storage=*/nullptr);
+            if (r2 != ACL_SUCCESS)
+                LOGf << name << ": LayerNorm rstd scratch tensor creation failed. ERROR:" << r2;
+            mean_tensor = mean_guard.tensor;
+            rstd_tensor = rstd_guard.tensor;
+        }
+
+        aclIntArray *normalizedShape = aclCreateIntArray(attr->normalizedShape.data(), attr->size);
+        ScopedIntArrayGuard norm_shape_guard{normalizedShape};
+        ret = aclnnLayerNormGetWorkspaceSize(
+            inputTensors[0], normalizedShape, inputTensors[1], inputTensors[2], attr->eps,
+            outputTensors[0], mean_tensor, rstd_tensor, &workspaceSize, &executor);
 
         launch(ret, aclnnLayerNorm, true);
         aclDestroyIntArray(normalizedShape);
-
+        normalizedShape = nullptr;
         return;
     }
 
@@ -138,6 +251,11 @@ namespace jittor
         // inputs : gradOut(0), input(1), mean(2), rstd(3), weight(4), bias(5)
         // outputs: gradInput(0), gradWeight(1), gradBias(2)
         auto attr = dynamic_cast<LayerNormAttr *>(op_attr.get());
+        if (attr && attr->size == 1 && in_.size() == 6 && out_.size() == 3
+            && try_run_ascendc_layer_norm_bwd(
+                in_[0], in_[1], in_[2], in_[3], in_[4], nullptr,
+                out_[0], out_[1], out_[2]))
+            return;
         aclIntArray *normalizedShape = aclCreateIntArray(attr->normalizedShape.data(), attr->size);
         bool outputMask[3] = {true, true, true};
         aclBoolArray *outMask = aclCreateBoolArray(outputMask, 3);
