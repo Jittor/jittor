@@ -2537,8 +2537,12 @@ def _run(jitfn, args, kwargs, grid, *, warmup=False, _bound_arguments=None):
     # ASTSource needs the JITFunction itself (it reads .cache_key), not fn.
     alignment = _launch_alignment(jitfn, runtime_vals, pointers)
     compile_started = time.perf_counter() if _stats_t0 else 0.0
-    info = _compile(jitfn, signature, constants, options, device=_launch_dev,
-                    aligned=alignment, warmup=warmup)
+    if warmup:
+        info = _compile(jitfn, signature, constants, options, device=_launch_dev,
+                        aligned=alignment, warmup=True)
+    else:
+        info = _compile(jitfn, signature, constants, options, device=_launch_dev,
+                        aligned=alignment)
     compile_time = time.perf_counter() - compile_started if compile_started else 0.0
     if info.get("launch_pdl"):
         raise JittorTritonError("CUDA programmatic dependent launch is not supported")

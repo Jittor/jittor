@@ -8,7 +8,7 @@ import pytest
 import torch
 import jittor as jt
 
-from _helpers.checkpoint_cuda import accelerator
+from _helpers.checkpoint_cuda import accelerator as accelerator
 
 
 def test_borrowed_stream_context_events_and_lifetime():
