@@ -615,56 +615,6 @@ extern "C" void jt_maxpool2x2_bwd_launch(
 
     void MaxpoolOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
-        struct ScopedDeviceScratch
-        {
-            Allocator *alloc = nullptr;
-            void *ptr = nullptr;
-            size_t size = 0;
-            size_t allocation = 0;
-
-            void init(Allocator *a, size_t bytes)
-            {
-                alloc = a;
-                size = bytes;
-                if (size > 0)
-                {
-                    ptr = alloc->alloc(size, allocation);
-                    INTERNAL_ASSERT(ptr != nullptr)
-                        << "Maxpool: failed to allocate indices scratch (" << size << " bytes)";
-                }
-            }
-            ~ScopedDeviceScratch()
-            {
-                if (!ptr || !alloc)
-                    return;
-                if (PREDICT_BRANCH_NOT_TAKEN(capture_held_frees != nullptr)
-                    && hold_free_for_capture(alloc, ptr, size, allocation))
-                    return;
-                alloc->free(ptr, size, allocation);
-            }
-        };
-
-        struct ScopedRecycledTensor
-        {
-            std::vector<aclTensor *> *pool = nullptr;
-            aclTensor *tensor = nullptr;
-            ~ScopedRecycledTensor()
-            {
-                if (pool && tensor)
-                    RecycleAclTensor(*pool, tensor);
-            }
-        };
-
-        struct ScopedIntArrayGuard
-        {
-            aclIntArray *&ref;
-            ~ScopedIntArrayGuard()
-            {
-                if (ref)
-                    aclDestroyIntArray(ref);
-            }
-        };
-
         ASSERT(out_.size() == 1 || out_.size() == 2)
             << "MaxpoolOpRunner expects 1 or 2 outputs, got " << out_.size();
 
@@ -690,7 +640,7 @@ extern "C" void jt_maxpool2x2_bwd_launch(
                 alloc = get_allocator(dev, false);
             INTERNAL_ASSERT(alloc && alloc->device() == dev)
                 << "Maxpool: device scratch allocator unavailable for device " << dev;
-            idx_scratch.init(alloc, aligned_bytes);
+            idx_scratch.init(alloc, aligned_bytes, "Maxpool");
             auto r = AcquireAclTensor(
                 scratch->descriptors, outputShapes[0], idx_scratch.ptr,
                 static_cast<int64_t>(raw_bytes), ACL_INT32, &idx_guard.tensor,

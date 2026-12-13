@@ -25,7 +25,9 @@
 namespace jittor {
 
 EXTERN_LIB void init_acl_ops();
+bool acl_weight_nz_cache_gc();
 void acl_weight_nz_cache_clear() noexcept;
+void acl_binary_scalar_pool_clear() noexcept;
 
 namespace {
 
@@ -440,10 +442,25 @@ void destroy_stream(BackendStream stream) {
         state().streams.erase(found);
     }
     on_device(stream.device.index, [&] {
-        check_acl(aclrtSynchronizeStream(static_cast<aclrtStream>(stream.handle)), "aclrtSynchronizeStream");
-        if (subscribed)
-            check_acl(aclrtUnSubscribeReport(reporter_id, static_cast<aclrtStream>(stream.handle)), "aclrtUnSubscribeReport");
-        check_acl(aclrtDestroyStream(static_cast<aclrtStream>(stream.handle)), "aclrtDestroyStream");
+        aclrtStream raw = static_cast<aclrtStream>(stream.handle);
+        std::exception_ptr first_err;
+        try {
+            check_acl(aclrtSynchronizeStream(raw), "aclrtSynchronizeStream");
+        } catch (...) {
+            first_err = std::current_exception();
+        }
+        if (subscribed) {
+            if (first_err)
+                report_acl(aclrtUnSubscribeReport(reporter_id, raw), "aclrtUnSubscribeReport");
+            else
+                try { check_acl(aclrtUnSubscribeReport(reporter_id, raw), "aclrtUnSubscribeReport"); }
+                catch (...) { first_err = std::current_exception(); }
+        }
+        if (first_err) {
+            report_acl(aclrtDestroyStream(raw), "aclrtDestroyStream");
+            std::rethrow_exception(first_err);
+        }
+        check_acl(aclrtDestroyStream(raw), "aclrtDestroyStream");
     });
     check_callback_failure();
 }
@@ -795,7 +812,13 @@ public:
     }
     void* alloc(size_t size, size_t& allocation) override {
         allocation = size;
-        return allocate_memory(device_, kind_, size);
+        try {
+            return allocate_memory(device_, kind_, size);
+        } catch (const DeviceOutOfMemoryError&) {
+            if (kind_ != BackendMemoryKind::Pinned && acl_weight_nz_cache_gc())
+                return allocate_memory(device_, kind_, size);
+            throw;
+        }
     }
     void free(void* pointer, size_t size, const size_t&) override {
         free_memory(device_, kind_, pointer);
@@ -1018,6 +1041,7 @@ void shutdown_acl_backend() noexcept {
     release_all_acl_workspaces();
     release_all_acl_foreach_coefficients();
     acl_weight_nz_cache_clear();
+    acl_binary_scalar_pool_clear();
     for (const auto& stream : owner->streams) {
         report_acl(aclrtSetDevice(stream.second.device), "select ACL unsubscribe device");
         if (stream.second.subscribed)

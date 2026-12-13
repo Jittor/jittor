@@ -182,8 +182,9 @@ namespace jittor
     static AclScalarHostCache &scalar_host_cache()
     {
         // Async H2D copies may outlive temporary scalar buffers owned by an op.
-        static AclScalarHostCache cache;
-        return cache;
+        // Immortal singleton avoids static-destruction ordering races with Finalizer.
+        static AclScalarHostCache *cache = new AclScalarHostCache();
+        return *cache;
     }
 
     static const void *persistent_acl_scalar_data(const void *data, size_t size)

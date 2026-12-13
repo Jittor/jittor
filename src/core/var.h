@@ -21,6 +21,49 @@ constexpr size_t alignment = 32;
 struct VarHolder;
 struct GradCallback;
 
+template <class T>
+inline T* atomic_load_acquire_ptr(T* const* addr) noexcept {
+#ifdef _MSC_VER
+    T* val = *reinterpret_cast<T* const volatile*>(addr);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return val;
+#else
+    return __atomic_load_n(addr, __ATOMIC_ACQUIRE);
+#endif
+}
+
+template <class T>
+inline void atomic_store_release_ptr(T** addr, T* val) noexcept {
+#ifdef _MSC_VER
+    std::atomic_thread_fence(std::memory_order_release);
+    *reinterpret_cast<T* volatile*>(addr) = val;
+#else
+    __atomic_store_n(addr, val, __ATOMIC_RELEASE);
+#endif
+}
+
+// Optional backend-registered hooks notified when device storage is freed,
+// overwritten in place, or reclaimed under GC/OOM (e.g. ACL's FRACTAL_NZ
+// weight layout cache). Null when inactive, costing a single relaxed atomic
+// load on the hot path.
+using DeviceStorageInvalidateHook = void (*)(int device_id, const void* ptr, size_t bytes);
+EXTERN_LIB std::atomic<DeviceStorageInvalidateHook> device_storage_invalidate_hook;
+inline void notify_device_storage_invalidated(int device_id, const void* ptr, size_t bytes) {
+    if (PREDICT_BRANCH_NOT_TAKEN(ptr != nullptr)) {
+        if (auto fn = device_storage_invalidate_hook.load(std::memory_order_acquire))
+            fn(device_id, ptr, bytes);
+    }
+}
+EXTERN_LIB void notify_var_storage_mutated_slow(const Var* v);
+
+using DeviceStorageGcHook = bool (*)();
+EXTERN_LIB std::atomic<DeviceStorageGcHook> device_storage_gc_hook;
+inline bool notify_device_storage_gc() {
+    if (auto fn = device_storage_gc_hook.load(std::memory_order_acquire))
+        return fn();
+    return false;
+}
+
 // Autograd view provenance is independent of both graph-node liveness and the
 // weak storage writeback owner. Keeping only small policy objects here lets an
 // alias outlive its source's Python wrapper without keeping any Var alive.
@@ -124,6 +167,10 @@ struct Var final : Node {
     }
     inline void note_storage_mutation() {
         storage_version_token()->value.fetch_add(1, std::memory_order_relaxed);
+        if (PREDICT_BRANCH_NOT_TAKEN(
+                mem_ptr != nullptr
+                && device_storage_invalidate_hook.load(std::memory_order_relaxed) != nullptr))
+            notify_var_storage_mutated_slow(this);
     }
     int64 size, num;
     VarHolder* holder = nullptr;
@@ -196,7 +243,7 @@ struct Var final : Node {
     // Whether alloc() still owes this var an aliased buffer.
     inline bool is_sharing() const {
         CHECK_EXIST;
-        return __atomic_load_n(&share_src, __ATOMIC_ACQUIRE) != nullptr;
+        return atomic_load_acquire_ptr(&share_src) != nullptr;
     }
     // Synchronized read of storage_offset_bytes when an async batch may be in flight.
     size_t current_storage_offset_bytes() const;
@@ -497,17 +544,5 @@ EXTERN_LIB vector<Var*>* batch_released_vars;
 // free (the shared-parameter storage race), so every path that drops a var's storage goes through
 // here rather than calling `allocator->free` itself.
 void free_var_mem(Var* v);
-
-// Optional backend-registered hook notified when device storage is freed or
-// overwritten in place (e.g. ACL's FRACTAL_NZ weight layout cache). Null when
-// inactive, costing a single relaxed atomic load on the hot path.
-using DeviceStorageInvalidateHook = void (*)(int device_id, const void* ptr, size_t bytes);
-EXTERN_LIB std::atomic<DeviceStorageInvalidateHook> device_storage_invalidate_hook;
-inline void notify_device_storage_invalidated(int device_id, const void* ptr, size_t bytes) {
-    if (PREDICT_BRANCH_NOT_TAKEN(ptr != nullptr)) {
-        if (auto fn = device_storage_invalidate_hook.load(std::memory_order_acquire))
-            fn(device_id, ptr, bytes);
-    }
-}
 
 } // jittor

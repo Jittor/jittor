@@ -126,12 +126,12 @@ void share_group_link_locked(Var* parent, Var* child) {
         share_group_unlink_locked(child);
     if (!parent->share_next) {
         parent->share_prev = parent;
-        __atomic_store_n(&parent->share_next, parent, __ATOMIC_RELEASE);
+        atomic_store_release_ptr(&parent->share_next, parent);
     }
     child->share_prev = parent;
-    __atomic_store_n(&child->share_next, parent->share_next, __ATOMIC_RELEASE);
+    atomic_store_release_ptr(&child->share_next, parent->share_next);
     parent->share_next->share_prev = child;
-    __atomic_store_n(&parent->share_next, child, __ATOMIC_RELEASE);
+    atomic_store_release_ptr(&parent->share_next, child);
 }
 
 void share_group_link(Var* parent, Var* child) {
@@ -156,20 +156,25 @@ void share_group_unlink_locked(Var* v) {
     Var* nxt = v->share_next;
     Var* prv = v->share_prev;
     v->share_prev = nullptr;
-    __atomic_store_n(&v->share_next, static_cast<Var*>(nullptr), __ATOMIC_RELEASE);
+    atomic_store_release_ptr(&v->share_next, static_cast<Var*>(nullptr));
     if (nxt == v) return;
-    __atomic_store_n(&prv->share_next, nxt, __ATOMIC_RELEASE);
+    atomic_store_release_ptr(&prv->share_next, nxt);
     nxt->share_prev = prv;
     if (nxt->share_next == nxt) {
         nxt->share_prev = nullptr;
-        __atomic_store_n(&nxt->share_next, static_cast<Var*>(nullptr), __ATOMIC_RELEASE);
+        atomic_store_release_ptr(&nxt->share_next, static_cast<Var*>(nullptr));
     }
 }
 
 void free_var(Var* v) {
     if (PREDICT_BRANCH_NOT_TAKEN((bool)_var_free_hook)) _var_free_hook(v);
     Var::number_of_lived_vars.fetch_sub(1, std::memory_order_relaxed);
-    if (PREDICT_BRANCH_NOT_TAKEN(__atomic_load_n(&v->share_next, __ATOMIC_ACQUIRE) != nullptr))
+    if (v->allocator && v->allocator->is_cuda() && v->mem_ptr) {
+        const int64 span = v->storage_span_bytes();
+        notify_device_storage_invalidated(
+            v->allocator->device(), v->mem_ptr, span > 0 ? static_cast<size_t>(span) : 0u);
+    }
+    if (PREDICT_BRANCH_NOT_TAKEN(atomic_load_acquire_ptr(&v->share_next) != nullptr))
         share_group_unlink(v);
     if (save_mem)
         free_with_swap(v);
@@ -187,6 +192,18 @@ void free_var(Var* v) {
 
 vector<Var*>* batch_released_vars = nullptr;
 std::atomic<DeviceStorageInvalidateHook> device_storage_invalidate_hook{nullptr};
+std::atomic<DeviceStorageGcHook> device_storage_gc_hook{nullptr};
+
+void notify_var_storage_mutated_slow(const Var* v) {
+    if (!v) return;
+    Allocator* alloc = v->allocator;
+    void* ptr = v->mem_ptr;
+    if (alloc && alloc->is_cuda() && ptr) {
+        const int64 span = v->storage_span_bytes();
+        notify_device_storage_invalidated(
+            alloc->device(), ptr, span > 0 ? static_cast<size_t>(span) : 0u);
+    }
+}
 
 void free_var_mem(Var* v) {
     // See var.h. The executor asks "did this var's storage go while my batch
@@ -198,7 +215,7 @@ void free_var_mem(Var* v) {
         notify_device_storage_invalidated(
             v->allocator->device(), v->mem_ptr, span > 0 ? static_cast<size_t>(span) : 0u);
     }
-    if (PREDICT_BRANCH_NOT_TAKEN(__atomic_load_n(&v->share_next, __ATOMIC_ACQUIRE) != nullptr))
+    if (PREDICT_BRANCH_NOT_TAKEN(atomic_load_acquire_ptr(&v->share_next) != nullptr))
         share_group_unlink(v);
     if (save_mem)
         free_with_swap(v);
@@ -382,7 +399,7 @@ void Var::share_with(Var* x, int64 offset) {
     set_storage_version(x->storage_version_token());
     if (x->flag(VarFlags::_capture_dynamic_input))
         set_flag(VarFlags::_capture_dynamic_input, 1);
-    __atomic_store_n(&share_src, x, __ATOMIC_RELEASE);
+    atomic_store_release_ptr(&share_src, x);
     share_offset = offset;
     storage_offset_bytes = static_cast<size_t>(new_offset);
     int64 src_cap = x->storage_capacity_bytes;
@@ -422,7 +439,7 @@ bool Var::shares_allocation_with(const Var* other) const {
 bool Var::alloc(Allocator* allocator) {
     if (mem_ptr) return true;
     const bool async_inflight = async_exec_inflight.load(std::memory_order_acquire) != 0;
-    if (auto* x = __atomic_load_n(&share_src, __ATOMIC_ACQUIRE)) {
+    if (auto* x = atomic_load_acquire_ptr(&share_src)) {
         // x->allocator used to be dereferenced unconditionally: sharing with a
         // var that has not been allocated yet (nothing forces the source to be
         // allocated first) called a virtual function through a null pointer.
@@ -484,7 +501,7 @@ bool Var::alloc(Allocator* allocator) {
                 // The request is consumed. This is what overwriting `allocator`
                 // used to do implicitly; keeping it would re-alias on a later
                 // alloc of the same var (free_var_mem then realloc).
-                __atomic_store_n(&share_src, static_cast<Var*>(nullptr), __ATOMIC_RELEASE);
+                atomic_store_release_ptr(&share_src, static_cast<Var*>(nullptr));
                 share_offset = 0;
                 mem_ptr = new_ptr;
                 // The request is gone but the *relationship* has to outlive it:
@@ -499,7 +516,7 @@ bool Var::alloc(Allocator* allocator) {
         {
             std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
             if (async_inflight) ring_lock.lock();
-            __atomic_store_n(&share_src, static_cast<Var*>(nullptr), __ATOMIC_RELEASE);
+            atomic_store_release_ptr(&share_src, static_cast<Var*>(nullptr));
             share_offset = 0;
             storage_offset_bytes = 0;
             storage_capacity_bytes = -1;

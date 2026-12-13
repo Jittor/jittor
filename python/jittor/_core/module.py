@@ -450,7 +450,13 @@ class Module:
         if _CALL_STATE.depth:
             res = self._dispatch_call(*args, **kw)
             flush = _FLUSH_AT_MODULE_BOUNDARY
-            if flush is not None:
+            flags = _FLAGS
+            if (
+                flush is not None
+                and flags is not None
+                and flags.async_execution
+                and flags.use_cuda
+            ):
                 flush()
             return res
         flags = _FLAGS
@@ -482,7 +488,7 @@ class Module:
                 return replay(*args, **kw)
             res = self._dispatch_call(*args, **kw)
             flush = _FLUSH_AT_MODULE_BOUNDARY
-            if flush is not None:
+            if flush is not None and flags.async_execution and flags.use_cuda:
                 flush()
             return res
         finally:

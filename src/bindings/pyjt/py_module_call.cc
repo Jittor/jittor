@@ -11,6 +11,7 @@
 #include "ops/composite/code_source.h"
 #include "type/fp16_compute.h"
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -277,6 +278,19 @@ struct AclNoCandidatesCache {
     }
 };
 
+struct NullablePyObj {
+    PyObject* obj = nullptr;
+    explicit NullablePyObj(PyObject* p = nullptr) noexcept : obj(p) {}
+    ~NullablePyObj() { Py_XDECREF(obj); }
+    NullablePyObj(const NullablePyObj&) = delete;
+    NullablePyObj& operator=(const NullablePyObj&) = delete;
+    PyObject* release() noexcept {
+        PyObject* out = obj;
+        obj = nullptr;
+        return out;
+    }
+};
+
 struct AclSocCaps {
     bool initialized = false;
     bool is_310 = false;
@@ -287,9 +301,11 @@ inline const AclSocCaps& acl_soc_caps() {
     static AclSocCaps caps;
     if (!caps.initialized) {
         string soc = backend_device_name("acl");
-        caps.is_310 = (soc.compare(0, 9, "Ascend310") == 0);
-        caps.is_310p = (soc.compare(0, 10, "Ascend310P") == 0);
-        caps.initialized = true;
+        if (!soc.empty()) {
+            caps.is_310 = (soc.compare(0, 9, "Ascend310") == 0);
+            caps.is_310p = (soc.compare(0, 10, "Ascend310P") == 0);
+            caps.initialized = true;
+        }
     }
     return caps;
 }
@@ -349,6 +365,10 @@ inline bool has_op_dispatch_attr(PyObject* obj) {
     return has_any_dict_attr(obj, k_op_dispatch, "_jt_op_dispatch");
 }
 
+inline bool acl_has_autograd_alias(const Var* v) {
+    return !runtime_flag_no_grad() && v && v->autograd_alias != nullptr;
+}
+
 inline bool acl_var_has_retained_or_hook(PyObject* x) {
     if (GET_RAW_PTR(VarHolder, x)->var->grad_hook)
         return true;
@@ -380,9 +400,9 @@ inline bool acl_var_has_retained_or_hook(PyObject* x) {
         PyObject* fn = PyDict_GetItem(ts_dict, k_get_ts);
         PyObject* jt_mod = PyDict_GetItem(PyImport_GetModuleDict(), k_jt_mod);
         if (fn && jt_mod) {
-            PyObjHolder st(PyObject_CallOneArg(fn, jt_mod));
+            NullablePyObj st(PyObject_CallFunctionObjArgs(fn, jt_mod, nullptr));
             if (!st.obj) { PyErr_Clear(); return true; }
-            PyObjHolder ret(PyObject_GetAttr(st.obj, k_retained));
+            NullablePyObj ret(PyObject_GetAttr(st.obj, k_retained));
             if (!ret.obj) { PyErr_Clear(); return false; }
             if (PyDict_Check(ret.obj) && PyDict_GET_SIZE(ret.obj) > 0) {
                 Var* xv = GET_RAW_PTR(VarHolder, x)->var;
@@ -435,7 +455,7 @@ inline bool acl_parse_pair_or_int(PyObject* obj, int& a, int& b) {
     if (!obj) return false;
     if (PyLong_CheckExact(obj) && !PyBool_Check(obj)) {
         long v = PyLong_AsLong(obj);
-        if (PyErr_Occurred()) { PyErr_Clear(); return false; }
+        if (PyErr_Occurred() || v < INT_MIN || v > INT_MAX) { PyErr_Clear(); return false; }
         a = b = static_cast<int>(v);
         return true;
     }
@@ -445,7 +465,10 @@ inline bool acl_parse_pair_or_int(PyObject* obj, int& a, int& b) {
         if (!PyLong_CheckExact(o0) || PyBool_Check(o0) || !PyLong_CheckExact(o1) || PyBool_Check(o1))
             return false;
         long v0 = PyLong_AsLong(o0), v1 = PyLong_AsLong(o1);
-        if (PyErr_Occurred()) { PyErr_Clear(); return false; }
+        if (PyErr_Occurred() || v0 < INT_MIN || v0 > INT_MAX || v1 < INT_MIN || v1 > INT_MAX) {
+            PyErr_Clear();
+            return false;
+        }
         a = static_cast<int>(v0);
         b = static_cast<int>(v1);
         return true;
@@ -456,7 +479,10 @@ inline bool acl_parse_pair_or_int(PyObject* obj, int& a, int& b) {
         if (!PyLong_CheckExact(o0) || PyBool_Check(o0) || !PyLong_CheckExact(o1) || PyBool_Check(o1))
             return false;
         long v0 = PyLong_AsLong(o0), v1 = PyLong_AsLong(o1);
-        if (PyErr_Occurred()) { PyErr_Clear(); return false; }
+        if (PyErr_Occurred() || v0 < INT_MIN || v0 > INT_MAX || v1 < INT_MIN || v1 > INT_MAX) {
+            PyErr_Clear();
+            return false;
+        }
         a = static_cast<int>(v0);
         b = static_cast<int>(v1);
         return true;
@@ -505,6 +531,8 @@ PyObject* acl_fast_linear_impl(PyObject* x, PyObject* weight, PyObject* bias) {
     Var* xv = GET_RAW_PTR(VarHolder, x)->var;
     Var* wv = GET_RAW_PTR(VarHolder, weight)->var;
     Var* bv = has_bias ? GET_RAW_PTR(VarHolder, bias)->var : nullptr;
+    if (acl_has_autograd_alias(xv) || acl_has_autograd_alias(wv) || acl_has_autograd_alias(bv))
+        return nullptr;
     if (!var_on_acl_or_ambient(xv) || wv->placement != xv->placement
             || (bv && bv->placement != xv->placement))
         return nullptr;
@@ -600,6 +628,8 @@ PyObject* acl_fast_conv2d_impl(PyObject* x, PyObject* weight, PyObject* bias,
     Var* xv = GET_RAW_PTR(VarHolder, x)->var;
     Var* wv = GET_RAW_PTR(VarHolder, weight)->var;
     Var* bv = has_bias ? GET_RAW_PTR(VarHolder, bias)->var : nullptr;
+    if (acl_has_autograd_alias(xv) || acl_has_autograd_alias(wv) || acl_has_autograd_alias(bv))
+        return nullptr;
     if (!var_on_acl_or_ambient(xv) || wv->placement != xv->placement
             || (bv && bv->placement != xv->placement))
         return nullptr;
@@ -614,14 +644,19 @@ PyObject* acl_fast_conv2d_impl(PyObject* x, PyObject* weight, PyObject* bias,
     if (xv->shape.size() != 4 || wv->shape.size() != 4)
         return nullptr;
     const int64 out_c = wv->shape[0];
-    if (out_c <= 0 || (out_c % groups) != 0 || xv->shape[1] != wv->shape[1] * groups)
+    if (xv->shape[0] <= 0 || out_c <= 0 || (out_c % groups) != 0
+            || xv->shape[1] != wv->shape[1] * groups)
         return nullptr;
     if (wv->shape[2] <= 0 || wv->shape[3] <= 0 || xv->shape[2] <= 0 || xv->shape[3] <= 0)
         return nullptr;
     if (bv && (bv->shape.size() != 1 || bv->shape[0] != out_c))
         return nullptr;
-    const int64 oh = (xv->shape[2] + 2 * ph - dh * (wv->shape[2] - 1) - 1) / sh + 1;
-    const int64 ow = (xv->shape[3] + 2 * pw - dw * (wv->shape[3] - 1) - 1) / sw + 1;
+    const int64 num_h = xv->shape[2] + 2 * ph - dh * (wv->shape[2] - 1) - 1;
+    const int64 num_w = xv->shape[3] + 2 * pw - dw * (wv->shape[3] - 1) - 1;
+    if (num_h < 0 || num_w < 0)
+        return nullptr;
+    const int64 oh = num_h / sh + 1;
+    const int64 ow = num_w / sw + 1;
     if (oh <= 0 || ow <= 0)
         return nullptr;
 
@@ -669,6 +704,8 @@ PyObject* acl_fast_layer_norm_impl(PyObject* x, int64 hidden,
     Var* xv = GET_RAW_PTR(VarHolder, x)->var;
     Var* wv = GET_RAW_PTR(VarHolder, weight)->var;
     Var* bv = GET_RAW_PTR(VarHolder, bias)->var;
+    if (acl_has_autograd_alias(xv) || acl_has_autograd_alias(wv) || acl_has_autograd_alias(bv))
+        return nullptr;
     if (!var_on_acl_or_ambient(xv) || wv->placement != xv->placement
             || bv->placement != xv->placement)
         return nullptr;
@@ -678,7 +715,7 @@ PyObject* acl_fast_layer_norm_impl(PyObject* x, int64 hidden,
     if (!acl_dtype_allowed(dt, /*is_cube=*/false, /*arp=*/false))
         return nullptr;
     const int rank = static_cast<int>(xv->shape.size());
-    if (rank < 1 || xv->shape[rank - 1] != hidden
+    if (rank < 1 || xv->num <= 0 || xv->shape[rank - 1] != hidden
             || wv->shape.size() != 1 || wv->shape[0] != hidden
             || bv->shape.size() != 1 || bv->shape[0] != hidden)
         return nullptr;
@@ -693,7 +730,9 @@ PyObject* acl_fast_layer_norm_impl(PyObject* x, int64 hidden,
     if (!k_impl) k_impl = PyUnicode_InternFromString("layer_norm_acl");
     PyObject* impl = PyDict_GetItem(norm_dict, k_impl);
     const bool need_grad = !runtime_flag_no_grad()
-        && (!xv->is_stop_grad() || !wv->is_stop_grad() || !bv->is_stop_grad());
+        && (GET_RAW_PTR(VarHolder, x)->get_requires_grad()
+            || GET_RAW_PTR(VarHolder, weight)->get_requires_grad()
+            || GET_RAW_PTR(VarHolder, bias)->get_requires_grad());
     if (need_grad) {
         if (!acl_ln_train_sole_cache.check("nn.layer_norm.training", impl))
             return nullptr;
@@ -741,7 +780,7 @@ PyObject* acl_fast_layer_norm_impl(PyObject* x, int64 hidden,
                         "mapped_add_layer_norm");
                 auto res = make_mapped_add_ln(bop->x, bop->y, wv, bv, norm_shape, eps);
                 if (res.size() >= 2) {
-                    PyObjHolder x_out_obj(to_py_object<VarHolder*>(new VarHolder(move(res[1]))));
+                    NullablePyObj x_out_obj(to_py_object<VarHolder*>(new VarHolder(move(res[1]))));
                     if (!x_out_obj.obj) return nullptr;
                     const bool swapped = no_grad_flag
                         ? replace_pending_var(x, x_out_obj.obj, nullptr)
@@ -769,7 +808,8 @@ PyObject* acl_fast_relu_impl(PyObject* x) {
     if (!acl_residual_offers_empty() || has_any_dict_attr(x, k_fuse_act, "_fuse_activation"))
         return nullptr;
     Var* xv = GET_RAW_PTR(VarHolder, x)->var;
-    if (!var_on_acl_or_ambient(xv) || !acl_dtype_allowed(xv->dtype(), false, false))
+    if (acl_has_autograd_alias(xv) || !var_on_acl_or_ambient(xv)
+            || !acl_dtype_allowed(xv->dtype(), false, false))
         return nullptr;
 
     static PyObject* k_neural_mod = nullptr;
@@ -802,7 +842,10 @@ PyObject* acl_fast_gelu_impl(PyObject* x, bool is_tanh) {
     if (!acl_residual_offers_empty() || has_any_dict_attr(x, k_fuse_act, "_fuse_activation"))
         return nullptr;
     Var* xv = GET_RAW_PTR(VarHolder, x)->var;
-    if (!var_on_acl_or_ambient(xv) || !acl_dtype_allowed(xv->dtype(), false, false))
+    if (acl_has_autograd_alias(xv) || !var_on_acl_or_ambient(xv)
+            || !acl_dtype_allowed(xv->dtype(), false, false))
+        return nullptr;
+    if (is_tanh && xv->dtype() == ns_bfloat16)
         return nullptr;
 
     static PyObject* k_neural_mod = nullptr;
@@ -833,6 +876,8 @@ PyObject* acl_fast_max_pool2d_impl(PyObject* x, int kh, int kw, int sh, int sw,
     if (!runtime_flag_use_cuda() || accelerator_backend_id() != BackendId::Acl
             || amp_reg || !x || !PyObject_TypeCheck(x, &PyjtVarHolder.ht_type))
         return nullptr;
+    if (return_indices || ceil_mode)
+        return nullptr;
     if (has_op_dispatch_attr(x))
         return nullptr;
     if (acl_soc_caps().is_310p)
@@ -841,20 +886,24 @@ PyObject* acl_fast_max_pool2d_impl(PyObject* x, int kh, int kw, int sh, int sw,
             || ph * 2 > kh || pw * 2 > kw)
         return nullptr;
     Var* xv = GET_RAW_PTR(VarHolder, x)->var;
-    if (!var_on_acl_or_ambient(xv) || xv->shape.size() != 4
+    if (acl_has_autograd_alias(xv) || !var_on_acl_or_ambient(xv) || xv->shape.size() != 4
             || !acl_dtype_allowed(xv->dtype(), false, false))
         return nullptr;
-    if (xv->shape[2] <= 0 || xv->shape[3] <= 0
+    if (xv->shape[0] <= 0 || xv->shape[1] <= 0 || xv->shape[2] <= 0 || xv->shape[3] <= 0
             || xv->shape[2] + 2 * ph < kh || xv->shape[3] + 2 * pw < kw)
         return nullptr;
 
     static PyObject* k_neural_mod = nullptr;
     static PyObject* k_pool_mod = nullptr;
     static PyObject* k_impl = nullptr;
+    static PyObject* k_cls = nullptr;
+    static PyObject* k_orig = nullptr;
     PyObject* neural_dict = sys_module_dict(k_neural_mod, "jittor.backends.acl.kernels.neural");
     if (!neural_dict) return nullptr;
     if (!k_impl) k_impl = PyUnicode_InternFromString("pool_acl");
     if (!acl_pool2d_sole_cache.check("nn.pool2d", PyDict_GetItem(neural_dict, k_impl)))
+        return nullptr;
+    if (!acl_runner_unchanged(neural_dict, k_cls, "PoolACL", k_orig, "_ORIG_POOL_ACL"))
         return nullptr;
     if (!acl_op_emit_unchanged(k_pool_mod, "jittor.backends.acl.kernels.ops.pool_op"))
         return nullptr;
@@ -876,22 +925,7 @@ PyObject* acl_fast_max_pool2d_impl(PyObject* x, int kh, int kw, int sh, int sw,
     PyTensorFrontendScope frontend(Py_TYPE(x));
     auto res = make_mapped_max_pool2d(
         xv, acl_nv2(kh, kw), acl_nv2(sh, sw),
-        acl_nv2(ph, pw), acl_nv2(1, 1), ceil_mode, return_indices);
-    if (return_indices) {
-        PyObject* tup = PyTuple_New(2);
-        if (!tup) return nullptr;
-        PyObject* y_obj = to_py_object<VarHolder*>(new VarHolder(move(res[0])));
-        PyObject* i_obj = to_py_object<VarHolder*>(new VarHolder(move(res[1])));
-        if (!y_obj || !i_obj) {
-            Py_XDECREF(y_obj);
-            Py_XDECREF(i_obj);
-            Py_DECREF(tup);
-            return nullptr;
-        }
-        PyTuple_SET_ITEM(tup, 0, y_obj);
-        PyTuple_SET_ITEM(tup, 1, i_obj);
-        return tup;
-    }
+        acl_nv2(ph, pw), acl_nv2(1, 1), false, false);
     return to_py_object<VarHolder*>(new VarHolder(move(res[0])));
 }
 // The fused RMS norm `_standard_rms_norm` reaches on an inference call.
@@ -3366,7 +3400,7 @@ PyObject* acl_conv2d_module_fast(PyObject* dict, PyObject* x) {
     PyObject* groups = PyDict_GetItem(dict, interned(k_groups, "groups"));
     if (!groups || !PyLong_CheckExact(groups) || PyBool_Check(groups)) return nullptr;
     long g = PyLong_AsLong(groups);
-    if (PyErr_Occurred() || g <= 0) { PyErr_Clear(); return nullptr; }
+    if (PyErr_Occurred() || g <= 0 || g > INT_MAX) { PyErr_Clear(); return nullptr; }
     int sh, sw, ph, pw, dh, dw;
     if (!acl_parse_pair_or_int(PyDict_GetItem(dict, interned(k_stride, "stride")), sh, sw)
             || !acl_parse_pair_or_int(PyDict_GetItem(dict, interned(k_padding, "padding")), ph, pw)
@@ -3418,6 +3452,13 @@ PyObject* acl_activation_module_fast(const TypeInfo& info, PyObject* dict, PyObj
     PyObject* cur_fn = PyObject_GetAttr(nn_namespace, info.act_name);
     Py_XDECREF(cur_fn);
     if (!orig_fn || cur_fn != orig_fn) { PyErr_Clear(); return nullptr; }
+    static PyObject* k_td = nullptr;
+    static PyObject* k_orig_td = nullptr;
+    if (!k_td) k_td = PyUnicode_InternFromString("try_dispatch");
+    if (!k_orig_td) k_orig_td = PyUnicode_InternFromString("_ORIG_TRY_DISPATCH");
+    PyObject* cur_td = PyDict_GetItem(act_dict, k_td);
+    PyObject* orig_td = PyDict_GetItem(act_dict, k_orig_td);
+    if (!cur_td || !orig_td || cur_td != orig_td) return nullptr;
     if (info.fast_act == FastActKind::ReLU) {
         Py_ssize_t nkw = PyDict_GET_SIZE(kw);
         if (nkw == 1) {
@@ -3853,9 +3894,7 @@ PyObject* acl_fast_conv2d(PyObject* x, PyObject* weight, PyObject* bias,
 PyObject* acl_fast_layer_norm(PyObject* x, PyObject* normalized_shape,
                               PyObject* weight, PyObject* bias, double eps) {
     int64 hidden = -1;
-    if (PyLong_CheckExact(normalized_shape) && !PyBool_Check(normalized_shape)) {
-        hidden = PyLong_AsLongLong(normalized_shape);
-    } else if (PyTuple_Check(normalized_shape) && PyTuple_GET_SIZE(normalized_shape) == 1) {
+    if (PyTuple_Check(normalized_shape) && PyTuple_GET_SIZE(normalized_shape) == 1) {
         PyObject* item = PyTuple_GET_ITEM(normalized_shape, 0);
         if (PyLong_CheckExact(item) && !PyBool_Check(item))
             hidden = PyLong_AsLongLong(item);

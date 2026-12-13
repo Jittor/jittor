@@ -43,7 +43,7 @@
 
 namespace jittor
 {
-    DECLARE_RUNTIME_FLAG(bool, no_grad);
+    DECLARE_FLAG(int, keep_graph);
 
     namespace
     {
@@ -190,6 +190,10 @@ extern "C" __global__ __aicore__ void jt_nd_to_nz_fp32_16x8_kernel(
     }
     WaitFlag<HardEvent::MTE3_MTE2>(e32[0]);
     WaitFlag<HardEvent::MTE3_MTE2>(e32[1]);
+    GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_MTE3>(e23[0]);
+    GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_MTE3>(e23[1]);
+    GetTPipePtr()->ReleaseEventID<HardEvent::MTE3_MTE2>(e32[0]);
+    GetTPipePtr()->ReleaseEventID<HardEvent::MTE3_MTE2>(e32[1]);
 }
 
 extern "C" void jt_nd_to_nz_fp32_16x8_launch(
@@ -212,6 +216,7 @@ extern "C" void jt_nd_to_nz_fp32_16x8_launch(
         }
 
         std::atomic<uint32_t> g_nz_cache_entries{0};
+        std::atomic<uint32_t> g_nz_cache_retired{0};
 
         void free_nz_device_ptrs_synced(const std::vector<std::pair<int, void *>> &ptrs) noexcept
         {
@@ -280,6 +285,7 @@ extern "C" void jt_nd_to_nz_fp32_16x8_launch(
             ~AclFp32WeightNzCache()
             {
                 device_storage_invalidate_hook.store(nullptr, std::memory_order_release);
+                device_storage_gc_hook.store(nullptr, std::memory_order_release);
                 std::vector<std::pair<int, void *>> to_free;
                 {
                     std::lock_guard<std::mutex> lk(mu_);
@@ -291,6 +297,7 @@ extern "C" void jt_nd_to_nz_fp32_16x8_launch(
                         if (p.second) to_free.push_back(p);
                     retired_.clear();
                     g_nz_cache_entries.store(0, std::memory_order_relaxed);
+                    g_nz_cache_retired.store(0, std::memory_order_relaxed);
                 }
                 free_nz_device_ptrs_synced(to_free);
             }
@@ -298,6 +305,7 @@ extern "C" void jt_nd_to_nz_fp32_16x8_launch(
             void clear_on_shutdown() noexcept
             {
                 device_storage_invalidate_hook.store(nullptr, std::memory_order_release);
+                device_storage_gc_hook.store(nullptr, std::memory_order_release);
                 std::vector<std::pair<int, void *>> to_free;
                 {
                     std::lock_guard<std::mutex> lk(mu_);
@@ -309,6 +317,7 @@ extern "C" void jt_nd_to_nz_fp32_16x8_launch(
                         if (p.second) to_free.push_back(p);
                     retired_.clear();
                     g_nz_cache_entries.store(0, std::memory_order_relaxed);
+                    g_nz_cache_retired.store(0, std::memory_order_relaxed);
                 }
                 if (to_free.empty())
                     return;
@@ -329,6 +338,25 @@ extern "C" void jt_nd_to_nz_fp32_16x8_launch(
                 }
                 if (have_prev && cur_dev != prev_dev)
                     aclrtSetDevice(prev_dev);
+            }
+
+            void drain_or_retire(std::vector<std::pair<int, void *>> &pending)
+            {
+                if (pending.empty())
+                    return;
+                if (acl_live_graphs() == 0 && !graph_capture_active())
+                {
+                    free_nz_device_ptrs_synced(pending);
+                }
+                else
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    retired_.insert(retired_.end(), pending.begin(), pending.end());
+                    g_nz_cache_retired.store(
+                        static_cast<uint32_t>(retired_.size()),
+                        std::memory_order_release);
+                }
+                pending.clear();
             }
 
             bool lookup_or_pack(
@@ -352,7 +380,54 @@ extern "C" void jt_nd_to_nz_fp32_16x8_launch(
                 if (nz_bytes == 0 || nz_bytes > kMaxTotalBytes / 2u)
                     return false;
 
-                std::vector<std::pair<int, void *>> immediate_free;
+                // Lazily drain previously invalidated buffers outside mu_ and
+                // outside graph_mutation_mutex() when no graphs are live.
+                if (g_nz_cache_retired.load(std::memory_order_relaxed) != 0
+                    && acl_live_graphs() == 0 && !graph_capture_active())
+                {
+                    release_retired();
+                }
+
+                struct PendingFreeGuard
+                {
+                    AclFp32WeightNzCache *self;
+                    std::vector<std::pair<int, void *>> pending;
+                    ~PendingFreeGuard() { self->drain_or_retire(pending); }
+                } immediate_free{this, {}};
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    ++tick_;
+                    for (size_t i = 0; i < entries_.size(); ++i)
+                    {
+                        auto &e = entries_[i];
+                        if (e.device_id == dev && e.src_ptr == src)
+                        {
+                            if (e.N == N && e.K == K && e.var_id == var_id
+                                && e.ver_identity == ver_id && e.ver_value == ver_val)
+                            {
+                                e.last_use = tick_;
+                                out_nz_ptr = e.nz_ptr;
+                                out_k1 = e.K1;
+                                out_n1 = e.N1;
+                                return true;
+                            }
+                            retire_index_locked(i, &immediate_free.pending, /*bump_gen=*/true);
+                            break;
+                        }
+                    }
+                }
+                drain_or_retire(immediate_free.pending);
+
+                // Never compile or record one-time packing kernels inside an active capture.
+                if (graph_capture_active())
+                    return false;
+
+                // Compile/fetch the AscendC ND->NZ packer OUTSIDE mu_ so cold
+                // ccec invocation cannot block concurrent invalidations or frees.
+                LaunchNdToNzFp32Fn launcher = get_nd_to_nz_fp32_launcher();
+                if (!launcher)
+                    return false;
+
                 bool ok = false;
                 {
                     std::lock_guard<std::mutex> lk(mu_);
@@ -371,78 +446,73 @@ extern "C" void jt_nd_to_nz_fp32_16x8_launch(
                                 out_n1 = e.N1;
                                 return true;
                             }
-                            // Same device address now belongs to a mutated or replaced tensor:
-                            // retire the stale entry before repacking.
-                            retire_index_locked(i, immediate_free);
+                            retire_index_locked(i, &immediate_free.pending, /*bump_gen=*/true);
                             break;
                         }
                     }
 
-                    // Never record one-time packing kernels inside an active aclmdlRI capture.
-                    if (!graph_capture_active())
+                    // Enforce capacity bounds before allocating.
+                    while (!entries_.empty()
+                           && (entries_.size() >= kMaxEntries || total_bytes_ + nz_bytes > kMaxTotalBytes))
                     {
-                        LaunchNdToNzFp32Fn launcher = get_nd_to_nz_fp32_launcher();
-                        if (launcher)
-                        {
-                            // Enforce capacity bounds before allocating.
-                            while (!entries_.empty()
-                                   && (entries_.size() >= kMaxEntries || total_bytes_ + nz_bytes > kMaxTotalBytes))
-                            {
-                                size_t victim = 0;
-                                for (size_t i = 1; i < entries_.size(); ++i)
-                                    if (entries_[i].last_use < entries_[victim].last_use)
-                                        victim = i;
-                                retire_index_locked(victim, immediate_free);
-                            }
+                        size_t victim = 0;
+                        for (size_t i = 1; i < entries_.size(); ++i)
+                            if (entries_[i].last_use < entries_[victim].last_use)
+                                victim = i;
+                        retire_index_locked(victim, &immediate_free.pending, /*bump_gen=*/acl_live_graphs() > 0);
+                    }
 
-                            void *nz_ptr = nullptr;
-                            auto ret = aclrtMalloc(&nz_ptr, nz_bytes, ACL_MEM_MALLOC_HUGE_FIRST);
-                            if (ret == ACL_SUCCESS && nz_ptr)
-                            {
-                                uint32_t cores = static_cast<uint32_t>(acl_ascendc_vector_cores());
-                                if (cores < 1u) cores = 1u;
-                                launcher(
-                                    weight->mem_ptr, nz_ptr,
-                                    static_cast<uint32_t>(N), static_cast<uint32_t>(K),
-                                    cores, aclstream);
-                                acl_ascendc_maybe_sync();
+                    void *nz_ptr = nullptr;
+                    auto ret = aclrtMalloc(&nz_ptr, nz_bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+                    if (ret == ACL_SUCCESS && nz_ptr)
+                    {
+                        uint32_t cores = static_cast<uint32_t>(acl_ascendc_vector_cores());
+                        if (cores < 1u) cores = 1u;
+                        launcher(
+                            weight->mem_ptr, nz_ptr,
+                            static_cast<uint32_t>(N), static_cast<uint32_t>(K),
+                            cores, aclstream);
+                        acl_ascendc_maybe_sync();
 
-                                Entry e;
-                                e.device_id = dev;
-                                e.src_ptr = src;
-                                e.src_bytes = src_bytes;
-                                e.N = N;
-                                e.K = K;
-                                e.var_id = var_id;
-                                e.ver_identity = ver_id;
-                                e.ver_value = ver_val;
-                                e.nz_ptr = nz_ptr;
-                                e.nz_bytes = nz_bytes;
-                                e.K1 = K1;
-                                e.N1 = N1;
-                                e.last_use = tick_;
-                                entries_.push_back(e);
-                                total_bytes_ += nz_bytes;
-                                g_nz_cache_entries.store(
-                                    static_cast<uint32_t>(entries_.size()),
-                                    std::memory_order_release);
-                                device_storage_invalidate_hook.store(
-                                    &acl_weight_nz_cache_invalidate,
-                                    std::memory_order_release);
+                        Entry e;
+                        e.device_id = dev;
+                        e.src_ptr = src;
+                        e.src_bytes = src_bytes;
+                        e.N = N;
+                        e.K = K;
+                        e.var_id = var_id;
+                        e.ver_identity = ver_id;
+                        e.ver_value = ver_val;
+                        e.nz_ptr = nz_ptr;
+                        e.nz_bytes = nz_bytes;
+                        e.K1 = K1;
+                        e.N1 = N1;
+                        e.last_use = tick_;
+                        entries_.push_back(e);
+                        total_bytes_ += nz_bytes;
+                        g_nz_cache_entries.store(
+                            static_cast<uint32_t>(entries_.size()),
+                            std::memory_order_release);
+                        device_storage_invalidate_hook.store(
+                            &acl_weight_nz_cache_invalidate,
+                            std::memory_order_release);
+                        device_storage_gc_hook.store(
+                            &acl_weight_nz_cache_gc,
+                            std::memory_order_release);
 
-                                out_nz_ptr = nz_ptr;
-                                out_k1 = K1;
-                                out_n1 = N1;
-                                ok = true;
-                            }
-                        }
+                        out_nz_ptr = nz_ptr;
+                        out_k1 = K1;
+                        out_n1 = N1;
+                        ok = true;
                     }
                 }
-                if (!immediate_free.empty())
-                    free_nz_device_ptrs_synced(immediate_free);
+                drain_or_retire(immediate_free.pending);
                 return ok;
             }
 
+            // Strictly non-blocking: called from free_var/free_var_mem (under
+            // graph_mutation_mutex() + GIL) and copy_async. Only unlinks matching
+            // entries and queues device frees onto retired_, never synchronizing.
             void invalidate(int dev, const void *ptr, size_t bytes)
             {
                 if (!ptr || g_nz_cache_entries.load(std::memory_order_acquire) == 0)
@@ -450,57 +520,85 @@ extern "C" void jt_nd_to_nz_fp32_16x8_launch(
                 const uintptr_t p_begin = reinterpret_cast<uintptr_t>(ptr);
                 const uintptr_t p_end = (bytes > 0) ? (p_begin + bytes) : (p_begin + 1u);
                 const bool p_valid_range = (p_end >= p_begin);
-                std::vector<std::pair<int, void *>> immediate_free;
+                std::lock_guard<std::mutex> lk(mu_);
+                for (size_t i = 0; i < entries_.size(); )
                 {
-                    std::lock_guard<std::mutex> lk(mu_);
-                    for (size_t i = 0; i < entries_.size(); )
+                    bool match = false;
+                    if (entries_[i].device_id == dev)
                     {
-                        bool match = false;
-                        if (entries_[i].device_id == dev)
-                        {
-                            const uintptr_t e_begin = reinterpret_cast<uintptr_t>(entries_[i].src_ptr);
-                            const uintptr_t e_end = e_begin + entries_[i].src_bytes;
-                            if (p_valid_range && e_end >= e_begin && entries_[i].src_bytes > 0)
-                                match = (p_begin < e_end && e_begin < p_end);
-                            else
-                                match = (entries_[i].src_ptr == ptr);
-                        }
-                        if (match)
-                            retire_index_locked(i, immediate_free);
+                        const uintptr_t e_begin = reinterpret_cast<uintptr_t>(entries_[i].src_ptr);
+                        const uintptr_t e_end = e_begin + entries_[i].src_bytes;
+                        if (p_valid_range && e_end >= e_begin && entries_[i].src_bytes > 0)
+                            match = (p_begin < e_end && e_begin < p_end);
                         else
-                            ++i;
+                            match = (entries_[i].src_ptr == ptr);
                     }
+                    if (match)
+                        retire_index_locked(i, nullptr, /*bump_gen=*/true);
+                    else
+                        ++i;
                 }
-                if (!immediate_free.empty())
-                    free_nz_device_ptrs_synced(immediate_free);
             }
 
             void release_retired()
             {
-                if (!acl_backend_is_alive() || acl_live_graphs() > 0)
+                if (!acl_backend_is_alive() || acl_live_graphs() > 0 || graph_capture_active())
                     return;
                 std::vector<std::pair<int, void *>> to_free;
                 {
                     std::lock_guard<std::mutex> lk(mu_);
                     if (retired_.empty()) return;
                     to_free.swap(retired_);
+                    g_nz_cache_retired.store(0, std::memory_order_release);
                 }
                 free_nz_device_ptrs_synced(to_free);
             }
 
+            bool gc()
+            {
+                if (!acl_backend_is_alive() || acl_live_graphs() > 0 || graph_capture_active())
+                    return false;
+                std::vector<std::pair<int, void *>> to_free;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    if (entries_.empty() && retired_.empty())
+                        return false;
+                    to_free.reserve(entries_.size() + retired_.size());
+                    for (auto &e : entries_)
+                        if (e.nz_ptr) to_free.push_back({e.device_id, e.nz_ptr});
+                    entries_.clear();
+                    total_bytes_ = 0;
+                    for (auto &p : retired_)
+                        if (p.second) to_free.push_back(p);
+                    retired_.clear();
+                    g_nz_cache_entries.store(0, std::memory_order_release);
+                    g_nz_cache_retired.store(0, std::memory_order_release);
+                }
+                free_nz_device_ptrs_synced(to_free);
+                return !to_free.empty();
+            }
+
         private:
             void retire_index_locked(
-                size_t idx, std::vector<std::pair<int, void *>> &immediate_free)
+                size_t idx, std::vector<std::pair<int, void *>> *immediate_free, bool bump_gen)
             {
                 Entry e = entries_[idx];
                 entries_.erase(entries_.begin() + static_cast<ptrdiff_t>(idx));
                 total_bytes_ = (total_bytes_ >= e.nz_bytes) ? (total_bytes_ - e.nz_bytes) : 0;
                 g_nz_cache_entries.store(static_cast<uint32_t>(entries_.size()), std::memory_order_release);
+                if (bump_gen)
+                    graph_external_cache_invalidation_gen.fetch_add(1, std::memory_order_release);
                 if (!e.nz_ptr) return;
-                if (acl_live_graphs() > 0)
-                    retired_.push_back({e.device_id, e.nz_ptr});
+                if (immediate_free && acl_live_graphs() == 0 && !graph_capture_active())
+                {
+                    immediate_free->push_back({e.device_id, e.nz_ptr});
+                }
                 else
-                    immediate_free.push_back({e.device_id, e.nz_ptr});
+                {
+                    retired_.push_back({e.device_id, e.nz_ptr});
+                    g_nz_cache_retired.store(
+                        static_cast<uint32_t>(retired_.size()), std::memory_order_release);
+                }
             }
 
             std::mutex mu_;
@@ -510,12 +608,29 @@ extern "C" void jt_nd_to_nz_fp32_16x8_launch(
             uint64_t tick_ = 0;
         };
 
+        std::atomic<bool> g_nz_cache_created{false};
+
         AclFp32WeightNzCache &weight_nz_cache()
         {
-            static AclFp32WeightNzCache cache;
-            return cache;
+            // Immortal singleton: shutdown_acl_backend() runs from Finalizer's
+            // static destructor (constructed at library load), so a local static
+            // with automatic destruction would be destroyed BEFORE shutdown and
+            // cause a use-after-destroy / double-free in clear_on_shutdown().
+            static AclFp32WeightNzCache *cache = []() {
+                auto *c = new AclFp32WeightNzCache();
+                g_nz_cache_created.store(true, std::memory_order_release);
+                return c;
+            }();
+            return *cache;
         }
 
+        // Roofline admission for persistent FRACTAL_NZ FP32 weight caching:
+        // pre-packing [N, K] into 16x8 NZ skips CANN's per-call ND->NZ transpose
+        // when the GEMM is weight-bandwidth-bound or has a wide output projection:
+        //  - HF32 (cube_math_type == 1): cube throughput is ~2x FP32, so weight
+        //    reformatting dominates whenever M <= K (small-to-square batch/seq).
+        //  - FP32 (cube_math_type == 0): only wide projections (N > K, M >= K)
+        //    stay ahead of CANN's fused ND path without hurting square/skinny tiles.
         bool fp32_nz_roofline_admit(int64_t M, int64_t K, int64_t N, int cube_math_type)
         {
             const WeightNzMode mode = weight_nz_mode();
@@ -542,9 +657,20 @@ extern "C" void jt_nd_to_nz_fp32_16x8_launch(
             // mutable captured state leaves (otherwise aclmdlRI would freeze nz_ptr).
             if (weight->flag(VarFlags::_capture_dynamic_input) || weight->capture_owners > 0)
                 return nullptr;
+            // Raw unguarded graph_capture_begin() (keep_graph == 0) does not bind
+            // leaves or consult graph_leaves_moved(); refuse NZ hits there so a
+            // shadow copy can never go stale across replays.
+            const bool capturing = graph_capture_active();
+            if (capturing && keep_graph == 0)
+                return nullptr;
+            const int cur_dev = acl_runtime_current_device();
+            if (aclstream != static_cast<aclrtStream>(
+                    backend_stream({BackendId::Acl, cur_dev}, BackendStreamKind::Compute).handle))
+                return nullptr;
             if (!weight->is_contiguous() || weight->storage_offset_bytes != 0
-                || !weight->mem_ptr || !weight->allocator || !weight->allocator->is_cuda()
-                || weight->allocator->device() != acl_runtime_current_device())
+                || !weight->mem_ptr || (reinterpret_cast<uintptr_t>(weight->mem_ptr) & 31u) != 0u
+                || !weight->allocator || !weight->allocator->is_cuda()
+                || weight->allocator->device() != cur_dev)
                 return nullptr;
             // Cache persistent leaf weights rather than ephemeral intermediate activations.
             if (weight->input() != nullptr)
@@ -561,6 +687,8 @@ extern "C" void jt_nd_to_nz_fp32_16x8_launch(
             int64_t K1 = 0, N1 = 0;
             if (!weight_nz_cache().lookup_or_pack(weight, N, K, nz_ptr, K1, N1))
                 return nullptr;
+            if (capturing)
+                graph_capture_used_external_cache = true;
             int64_t shape[2] = {K, N};
             int64_t strides[2] = {1, K};
             int64_t storage[4] = {K1, N1, 16, 8};
@@ -572,21 +700,43 @@ extern "C" void jt_nd_to_nz_fp32_16x8_launch(
 
     void acl_weight_nz_cache_release_retired()
     {
+        if (!g_nz_cache_created.load(std::memory_order_acquire))
+            return;
         weight_nz_cache().release_retired();
     }
 
     void acl_weight_nz_cache_invalidate(int device_id, const void *ptr, size_t bytes)
     {
+        if (!g_nz_cache_created.load(std::memory_order_acquire))
+            return;
         weight_nz_cache().invalidate(device_id, ptr, bytes);
+    }
+
+    bool acl_weight_nz_cache_gc()
+    {
+        if (!g_nz_cache_created.load(std::memory_order_acquire))
+            return false;
+        return weight_nz_cache().gc();
     }
 
     void acl_weight_nz_cache_clear() noexcept
     {
+        if (!g_nz_cache_created.load(std::memory_order_acquire))
+            return;
         weight_nz_cache().clear_on_shutdown();
     }
 
     MatMulOpRunner::MatMulOpRunner() : BaseOpRunner("MatMul")
     {
+    }
+    MatMulOpRunner::~MatMulOpRunner()
+    {
+        if (weight_is_nz_ && inputTensors.size() > 1 && inputTensors[1])
+        {
+            if (acl_backend_is_alive())
+                aclDestroyTensor(inputTensors[1]);
+            inputTensors[1] = nullptr;
+        }
     }
     void MatMulOpRunner::setupInputDesc()
     {
@@ -694,6 +844,15 @@ extern "C" void jt_nd_to_nz_fp32_16x8_launch(
     } // namespace
 
     AddmmOpRunner::AddmmOpRunner() : BaseOpRunner("Addmm") {}
+    AddmmOpRunner::~AddmmOpRunner()
+    {
+        if (weight_is_nz_ && inputTensors.size() > 1 && inputTensors[1])
+        {
+            if (acl_backend_is_alive())
+                aclDestroyTensor(inputTensors[1]);
+            inputTensors[1] = nullptr;
+        }
+    }
 
     void AddmmOpRunner::setupInputDesc()
     {
@@ -786,6 +945,15 @@ extern "C" void jt_nd_to_nz_fp32_16x8_launch(
     }
 
     PackedMatMulOpRunner::PackedMatMulOpRunner() : BaseOpRunner("PackedMatMul") {}
+    PackedMatMulOpRunner::~PackedMatMulOpRunner()
+    {
+        if (inputTensors.size() > 1 && inputTensors[1])
+        {
+            if (acl_backend_is_alive())
+                aclDestroyTensor(inputTensors[1]);
+            inputTensors[1] = nullptr;
+        }
+    }
 
     void PackedMatMulOpRunner::setupInputDesc()
     {

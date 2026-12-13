@@ -37,6 +37,7 @@ namespace jittor
 {
     static void setupNormTensorDescs(
         const string &name,
+        std::vector<aclTensor *> &pool,
         const vector<Var *> &vars,
         vector<vector<int64_t>> &shapes,
         vector<aclTensor *> &tensors,
@@ -55,10 +56,10 @@ namespace jittor
         for (size_t idx = 0; idx < vars.size(); idx++)
         {
             tensors[idx] = nullptr;
-            auto ret = CreateAclTensor(
-                shapes[idx], vars[idx]->mem_ptr, vars[idx]->size,
+            auto ret = AcquireAclTensor(
+                pool, shapes[idx], vars[idx]->mem_ptr, vars[idx]->size,
                 get_dtype(vars[idx]->dtype()), &tensors[idx],
-                int(idx) < nchwPrefix);
+                int(idx) < nchwPrefix, vars[idx]);
             if (ret != ACL_SUCCESS) LOGf << name << ": normalization input tensor creation failed. ERROR:" << ret;
         }
     }
@@ -69,12 +70,12 @@ namespace jittor
 
     void BatchNormOpRunner::setupInputDesc()
     {
-        setupNormTensorDescs(name, in_, inputShapes, inputTensors, 1);
+        setupNormTensorDescs(name, scratch->descriptors, in_, inputShapes, inputTensors, 1);
     }
 
     void BatchNormOpRunner::setupOutputDesc()
     {
-        setupNormTensorDescs(name, out_, outputShapes, outputTensors, 1);
+        setupNormTensorDescs(name, scratch->descriptors, out_, outputShapes, outputTensors, 1);
     }
 
     void BatchNormOpRunner::executeOp(AclOpRegistry::const_iterator &it)
@@ -93,12 +94,12 @@ namespace jittor
 
     void BatchNormBackwardOpRunner::setupInputDesc()
     {
-        setupNormTensorDescs(name, in_, inputShapes, inputTensors, 2);
+        setupNormTensorDescs(name, scratch->descriptors, in_, inputShapes, inputTensors, 2);
     }
 
     void BatchNormBackwardOpRunner::setupOutputDesc()
     {
-        setupNormTensorDescs(name, out_, outputShapes, outputTensors, 1);
+        setupNormTensorDescs(name, scratch->descriptors, out_, outputShapes, outputTensors, 1);
     }
 
     void BatchNormBackwardOpRunner::executeOp(AclOpRegistry::const_iterator &it)
@@ -121,61 +122,14 @@ namespace jittor
     void LayerNormOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
         auto attr = dynamic_cast<LayerNormAttr *>(op_attr.get());
-        if (attr && attr->size == 1 && in_.size() == 3 && out_.size() == 3
+        if (attr && attr->size == 1 && in_.size() == 3 && (out_.size() == 1 || out_.size() == 3)
             && try_run_ascendc_layer_norm_fwd(
                 in_[0], nullptr, in_[1], in_[2],
-                out_[0], out_[1], out_[2], nullptr, attr->eps))
+                out_[0],
+                out_.size() == 3 ? out_[1] : nullptr,
+                out_.size() == 3 ? out_[2] : nullptr,
+                nullptr, attr->eps))
             return;
-
-        struct ScopedDeviceScratch
-        {
-            Allocator *alloc = nullptr;
-            void *ptr = nullptr;
-            size_t size = 0;
-            size_t allocation = 0;
-
-            void init(Allocator *a, size_t bytes)
-            {
-                alloc = a;
-                size = bytes;
-                if (size > 0)
-                {
-                    ptr = alloc->alloc(size, allocation);
-                    INTERNAL_ASSERT(ptr != nullptr)
-                        << "LayerNorm: failed to allocate device scratch (" << size << " bytes)";
-                }
-            }
-            ~ScopedDeviceScratch()
-            {
-                if (!ptr || !alloc)
-                    return;
-                if (PREDICT_BRANCH_NOT_TAKEN(capture_held_frees != nullptr)
-                    && hold_free_for_capture(alloc, ptr, size, allocation))
-                    return;
-                alloc->free(ptr, size, allocation);
-            }
-        };
-
-        struct ScopedRecycledTensor
-        {
-            std::vector<aclTensor *> *pool = nullptr;
-            aclTensor *tensor = nullptr;
-            ~ScopedRecycledTensor()
-            {
-                if (pool && tensor)
-                    RecycleAclTensor(*pool, tensor);
-            }
-        };
-
-        struct ScopedIntArrayGuard
-        {
-            aclIntArray *&ref;
-            ~ScopedIntArrayGuard()
-            {
-                if (ref)
-                    aclDestroyIntArray(ref);
-            }
-        };
 
         ASSERT(out_.size() == 1 || out_.size() == 3)
             << "LayerNormOpRunner expects 1 or 3 outputs, got " << out_.size();
@@ -210,7 +164,7 @@ namespace jittor
                 alloc = get_allocator(dev, false);
             INTERNAL_ASSERT(alloc && alloc->device() == dev)
                 << "LayerNorm: device scratch allocator unavailable for device " << dev;
-            scratch_buf.init(alloc, aligned_bytes * 2u);
+            scratch_buf.init(alloc, aligned_bytes * 2u, "LayerNorm");
             void *mean_ptr = scratch_buf.ptr;
             void *rstd_ptr = static_cast<char *>(scratch_buf.ptr) + aligned_bytes;
             const aclDataType dt = get_dtype(x_var->dtype());

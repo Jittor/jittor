@@ -44,8 +44,6 @@ MappedConv2dOp::MappedConv2dOp(
     if (!runtime_flag_no_grad()) {
         x->set_flag(VarFlags::_needed_by_backward);
         weight->set_flag(VarFlags::_needed_by_backward);
-        if (!this->bias.empty())
-            this->bias[0]->set_flag(VarFlags::_needed_by_backward);
     }
     y = create_output(nullptr, x->dtype());
 }
@@ -86,9 +84,10 @@ void MappedConv2dOp::infer_shape() {
     for (int i = 0; i < spatial; ++i) {
         USER_CHECK(stride[i] > 0 && dilation[i] > 0 && padding[i] >= 0)
             << "mapped_conv2d invalid stride/padding/dilation";
-        const int64 out_dim =
-            (x->shape[2 + i] + 2 * padding[i] - dilation[i] * (weight->shape[2 + i] - 1) - 1)
-            / stride[i] + 1;
+        const int64 num =
+            x->shape[2 + i] + 2 * padding[i] - dilation[i] * (weight->shape[2 + i] - 1) - 1;
+        USER_CHECK(num >= 0) << "mapped_conv2d non-positive output spatial dimension";
+        const int64 out_dim = num / stride[i] + 1;
         USER_CHECK(out_dim > 0) << "mapped_conv2d non-positive output spatial dimension";
         out_shape.push_back(out_dim);
     }

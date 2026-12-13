@@ -3,6 +3,7 @@
 #include <Python.h>
 #include <pystate.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -190,17 +191,52 @@ namespace jittor
             std::mutex mutex;
             std::unordered_map<BinaryScalarKey, aclScalar *, BinaryScalarKeyHash> entries;
             std::vector<aclScalar *> retired;
+            std::set<int> used_devices;
+
+            bool sync_all_devices_locked() noexcept
+            {
+                if (!acl_backend_is_alive())
+                    return false;
+                int32_t prev_dev = -1;
+                const bool have_prev = (aclrtGetDevice(&prev_dev) == ACL_SUCCESS);
+                int32_t cur_dev = prev_dev;
+                if (used_devices.empty())
+                    return aclrtSynchronizeDevice() == ACL_SUCCESS;
+                bool all_ok = true;
+                for (int dev : used_devices)
+                {
+                    if (cur_dev != dev)
+                    {
+                        if (aclrtSetDevice(dev) != ACL_SUCCESS)
+                        {
+                            all_ok = false;
+                            continue;
+                        }
+                        cur_dev = dev;
+                    }
+                    if (aclrtSynchronizeDevice() != ACL_SUCCESS)
+                        all_ok = false;
+                }
+                if (have_prev && cur_dev != prev_dev)
+                {
+                    if (aclrtSetDevice(prev_dev) != ACL_SUCCESS)
+                        all_ok = false;
+                }
+                return all_ok;
+            }
 
             void drain_retired_locked()
             {
                 if (retired.empty()) return;
-                if (acl_backend_is_alive())
+                if (!acl_backend_is_alive())
                 {
-                    if (aclrtSynchronizeStream(aclstream) != ACL_SUCCESS)
-                        return;
-                    for (aclScalar *s : retired)
-                        if (s) aclDestroyScalar(s);
+                    retired.clear();
+                    return;
                 }
+                if (!sync_all_devices_locked())
+                    return;
+                for (aclScalar *s : retired)
+                    if (s) aclDestroyScalar(s);
                 retired.clear();
             }
 
@@ -208,12 +244,28 @@ namespace jittor
             ~BinaryScalarPool()
             {
                 if (!acl_backend_is_alive()) return;
-                if (!entries.empty() || !retired.empty())
-                    aclrtSynchronizeStream(aclstream);
+                std::lock_guard<std::mutex> lock(mutex);
+                if ((!entries.empty() || !retired.empty()) && !sync_all_devices_locked())
+                    return;
                 for (auto &kv : entries)
                     if (kv.second) aclDestroyScalar(kv.second);
                 for (aclScalar *s : retired)
                     if (s) aclDestroyScalar(s);
+                entries.clear();
+                retired.clear();
+                used_devices.clear();
+            }
+
+            void clear_on_shutdown() noexcept
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                for (auto &kv : entries)
+                    if (kv.second) aclDestroyScalar(kv.second);
+                for (aclScalar *s : retired)
+                    if (s) aclDestroyScalar(s);
+                entries.clear();
+                retired.clear();
+                used_devices.clear();
             }
 
             void release_retired()
@@ -228,7 +280,9 @@ namespace jittor
                 uint64_t bits = 0;
                 std::memcpy(&bits, val_ptr, nbytes);
                 BinaryScalarKey key{static_cast<int>(dtype), bits};
+                const int dev = acl_runtime_current_device();
                 std::lock_guard<std::mutex> lock(mutex);
+                used_devices.insert(dev);
                 auto it = entries.find(key);
                 if (it != entries.end())
                     return it->second;
@@ -250,16 +304,33 @@ namespace jittor
             }
         };
 
+        std::atomic<bool> g_binary_scalar_pool_created{false};
+
         static BinaryScalarPool &binary_scalar_pool()
         {
-            static BinaryScalarPool pool;
-            return pool;
+            // Immortal singleton: cleared explicitly by shutdown_acl_backend()
+            // before aclFinalize(), avoiding static-destruction order inversion.
+            static BinaryScalarPool *pool = []() {
+                auto *p = new BinaryScalarPool();
+                g_binary_scalar_pool_created.store(true, std::memory_order_release);
+                return p;
+            }();
+            return *pool;
         }
     } // namespace
 
     void acl_binary_scalar_pool_release_retired()
     {
+        if (!g_binary_scalar_pool_created.load(std::memory_order_acquire))
+            return;
         binary_scalar_pool().release_retired();
+    }
+
+    void acl_binary_scalar_pool_clear() noexcept
+    {
+        if (!g_binary_scalar_pool_created.load(std::memory_order_acquire))
+            return;
+        binary_scalar_pool().clear_on_shutdown();
     }
 
     BinaryScalarOpRunner::BinaryScalarOpRunner() : BaseOpRunner("Adds")

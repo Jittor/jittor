@@ -168,27 +168,7 @@ class LayerNormACL:
         )[0]
 
     def __call__(self, x, weight, bias):
-        input_value = check_acl_float_dtype(x, "layernorm")
-        if acl_emit is _ORIG_ACL_EMIT and _MAPPED_LAYER_NORM is not None:
-            fused = _try_fused_add_layer_norm_acl(
-                input_value, self.normalized_shape, weight, bias, self.eps
-            )
-            if fused is not None:
-                return fused
-            return _MAPPED_LAYER_NORM(
-                input_value, weight, bias, self.normalized_shape, float(self.eps)
-            )[0]
-        # aclnnLayerNorm outputs: out (x.shape), mean & rstd (reduced over the
-        # normalized dims -> same leading shape with the normalized dims = 1).
-        nd = len(self.normalized_shape)
-        reduced_shape = list(x.shape[: len(x.shape) - nd]) + [1] * nd
-        program = _layernorm_program(self.normalized_shape, self.eps)
-        return acl_emit(
-            program,
-            [input_value, weight, bias],
-            [input_value.dtype] * 3,
-            [input_value.shape, reduced_shape, reduced_shape],
-        )[0]
+        return self._fast_call(x, self.normalized_shape, weight, bias, self.eps)
 
 
 class GroupNormACL:

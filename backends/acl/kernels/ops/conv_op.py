@@ -147,10 +147,13 @@ class _ConvACLNoBias:
         return acl_emit(program, [x, weight], [x.dtype], [output_shape])[0]
 
 
+_CONV_ACL_NO_BIAS = _ConvACLNoBias()
+
+
 class ConvACL:
     def __call__(self, x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
         if bias is None:
-            return _ConvACLNoBias()(x, weight, bias, stride, padding, dilation, groups)
+            return _CONV_ACL_NO_BIAS(x, weight, bias, stride, padding, dilation, groups)
         if groups <= 0:
             raise ValueError("groups must be a positive integer")
 

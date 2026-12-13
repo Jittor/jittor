@@ -1,6 +1,6 @@
 """Pooling modules: parameter ownership and calls to stateless functions."""
 
-import jittor as jt
+import jittor_core as _jittor_core
 from jittor._core.module import Module
 from ..functional.pooling.average import adaptive_avg_pool2d, avg_pool2d, avg_pool3d
 from ..functional.pooling.core_2d import _pool2d, _pool2d_parameters
@@ -16,7 +16,7 @@ from ..functional.pooling.unpool import _max_unpool3d, _max_unpool3d_parameters
 from ..functional.pooling.entrypoints import _no_dilation
 
 _ORIG_POOL2D = _pool2d
-_ACL_FAST_MAX_POOL2D = getattr(jt.core, "_acl_fast_max_pool2d", None)
+_ACL_FAST_MAX_POOL2D = getattr(_jittor_core, "_acl_fast_max_pool2d", None)
 
 
 class Pool(Module):

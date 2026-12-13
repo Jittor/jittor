@@ -180,7 +180,7 @@ std::atomic<bool> job_posted{false};
 // one batch, and with an occasional batch let through so a step that grows
 // heavier is noticed.
 std::chrono::steady_clock::time_point submitted_at;
-bool unmeasured_submission = false;
+std::atomic<bool> unmeasured_submission{false};
 int64 caller_work_ns = -1;
 int declines_since_probe = 0;
 
@@ -506,7 +506,7 @@ void async_exec_run_python_releases() {
 
 void async_exec_submit(std::function<void()>&& job) {
     submitted_at = std::chrono::steady_clock::now();
-    unmeasured_submission = true;
+    unmeasured_submission.store(true, std::memory_order_release);
     bool need_wake;
     {
         std::lock_guard<std::mutex> lock(worker->mutex);
@@ -523,8 +523,7 @@ void async_exec_submit(std::function<void()>&& job) {
 void async_exec_wait() {
     if (async_tls.is_worker) return;
     async_exec_run_python_releases();
-    if (unmeasured_submission) {
-        unmeasured_submission = false;
+    if (unmeasured_submission.exchange(false, std::memory_order_acq_rel)) {
         note_caller_work();
     }
     if (async_exec_inflight.load(std::memory_order_acquire)) {

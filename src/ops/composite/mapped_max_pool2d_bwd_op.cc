@@ -23,6 +23,15 @@ MappedMaxPool2dBwdOp::MappedMaxPool2dBwdOp(
         << "mapped_max_pool2d_bwd dtype mismatch:" << dout->dtype() << "vs" << x->dtype();
     USER_CHECK(indices->dtype() == ns_int32)
         << "mapped_max_pool2d_bwd requires int32 indices, got" << indices->dtype();
+    USER_CHECK(kernel_size.size() == 2 && stride.size() == 2
+               && padding.size() == 2 && dilation.size() == 2)
+        << "mapped_max_pool2d_bwd requires 2-element kernel_size/stride/padding/dilation";
+    for (int i = 0; i < 2; ++i) {
+        USER_CHECK(kernel_size[i] > 0 && stride[i] > 0 && dilation[i] > 0)
+            << "mapped_max_pool2d_bwd kernel_size/stride/dilation must be positive";
+        USER_CHECK(padding[i] >= 0 && padding[i] * 2 <= kernel_size[i])
+            << "mapped_max_pool2d_bwd padding must satisfy 0 <= 2*pad <= kernel_size";
+    }
     set_flag(OpFlags::_cuda, 1);
     set_flag(OpFlags::_cpu, 0);
     set_flag(OpFlags::_manual_set_vnbb);

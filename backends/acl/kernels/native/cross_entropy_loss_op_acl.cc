@@ -4,6 +4,7 @@
 #include <Python.h>
 #include <pystate.h>
 #include <algorithm>
+#include <cstring>
 #include <queue>
 #include <set>
 #include "core/common.h"
@@ -212,6 +213,8 @@ extern "C" void jt_asc_ce_sanitize_launch(
         LaunchCeSanitizeFn get_ce_sanitize_launcher()
         {
             static LaunchCeSanitizeFn cached = []() -> LaunchCeSanitizeFn {
+                if (std::strncmp(acl_soc_name(), "Ascend310", 9) == 0)
+                    return nullptr;
                 void *sym = acl_compile_ascendc_kernel(
                     "acl_asc_ce_sanitize", ascendc_ce_sanitize_source(),
                     "jt_asc_ce_sanitize_launch");
@@ -254,6 +257,9 @@ extern "C" void jt_asc_ce_sanitize_launch(
             const int64_t classes = in_[0]->shape[1];
             CHECK(rows > 0 && rows <= 0x7fffffffLL);
             CHECK(in_[1]->dtype() == ns_int32 || in_[1]->dtype() == ns_int64);
+            CHECK(out_[4]->dtype() == ns_int64
+                  && out_[5]->dtype() == ns_float32
+                  && out_[6]->dtype() == ns_float32);
             CHECK(in_[1]->is_contiguous() && out_[4]->is_contiguous()
                   && out_[5]->is_contiguous() && out_[6]->is_contiguous());
             CHECK(in_[1]->mem_ptr && out_[4]->mem_ptr && out_[5]->mem_ptr && out_[6]->mem_ptr);

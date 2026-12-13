@@ -82,17 +82,12 @@ __aicore__ inline void reduce_rows_sum(
             if (full64 > 0u) {
                 WholeReduceSum<float>(r_red, r_src, 64, static_cast<int32_t>(full64), 1, 1, 8);
             }
-            if (tail > 0u) {
-                WholeReduceSum<float>(tbuf, r_src[full64 << 6], static_cast<int32_t>(tail), 1, 1, 1, 8);
-                if (full64 > 0u) {
-                    WholeReduceSum<float>(tbuf2, r_red, static_cast<int32_t>(full64), 1, 1, 1, 8);
-                    Add(r_red, tbuf2, tbuf, 8);
-                } else {
-                    Muls(r_red, tbuf, 1.0f, 8);
-                }
-            } else {
+            WholeReduceSum<float>(tbuf, r_src[full64 << 6], static_cast<int32_t>(tail), 1, 1, 1, 8);
+            if (full64 > 0u) {
                 WholeReduceSum<float>(tbuf2, r_red, static_cast<int32_t>(full64), 1, 1, 1, 8);
-                Muls(r_red, tbuf2, 1.0f, 8);
+                Add(r_red, tbuf2, tbuf, 8);
+            } else {
+                Muls(r_red, tbuf, 1.0f, 8);
             }
         }
         WholeReduceSum<float>(dst, lred, 1, static_cast<int32_t>(rc), 1, 1, static_cast<uint16_t>(row_p >> 3));
@@ -669,11 +664,11 @@ extern "C" void jt_asc_ln_bwd_launch(
         if (beta->shape[0] != D64 || x1->shape[x1->shape.size() - 1] != D64)
             return false;
         const int64_t R64 = x1->num / D64;
-        if (R64 <= 0 || R64 * D64 != x1->num || y->num != x1->num)
+        if (R64 <= 0 || R64 * D64 != x1->num || y->shape != x1->shape)
             return false;
-        if (x2 && x2->num != x1->num)
+        if (x2 && x2->shape != x1->shape)
             return false;
-        if (x_out && x_out->num != x1->num)
+        if (x_out && x_out->shape != x1->shape)
             return false;
         if (mean && (mean->num != R64 || rstd->num != R64))
             return false;
@@ -727,11 +722,12 @@ extern "C" void jt_asc_ln_bwd_launch(
         if (x->shape[x->shape.size() - 1] != D64)
             return false;
         const int64_t R64 = x->num / D64;
-        if (R64 <= 0 || R64 * D64 != x->num || dy->num != x->num || dx->num != x->num)
+        if (R64 <= 0 || R64 * D64 != x->num || dy->shape != x->shape || dx->shape != x->shape)
             return false;
-        if (mean->num != R64 || rstd->num != R64 || dg->num != D64 || db->num != D64)
+        if (mean->num != R64 || rstd->num != R64
+            || dg->shape != gamma->shape || db->shape != gamma->shape)
             return false;
-        if (dsum && dsum->num != x->num)
+        if (dsum && dsum->shape != x->shape)
             return false;
 
         const Var *ins[6] = {dy, x, mean, rstd, gamma, dsum};

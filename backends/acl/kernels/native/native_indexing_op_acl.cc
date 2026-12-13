@@ -3,6 +3,7 @@
 #include "acl_jittor.h"
 #include "ops/composite/getitem_op.h"
 #include "ops/composite/setitem_op.h"
+#include "runtime/async_exec.h"
 #include "runtime/backend.h"
 #include "runtime/device_state.h"
 
@@ -99,17 +100,22 @@ string acl_storage(Var* value, int& device) {
 }
 
 bool planned_share_info(const Var* v, const Var*& root, size_t& offset) {
+    std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
+    if (async_exec_inflight.load(std::memory_order_acquire) != 0)
+        ring_lock.lock();
     offset = 0;
     int guard = 0;
-    while (v && v->share_src && guard < 64) {
+    while (v && guard < 64) {
+        Var* src = atomic_load_acquire_ptr(&v->share_src);
+        if (!src) break;
         if (v->share_offset < 0) return false;
         const size_t step = static_cast<size_t>(v->share_offset);
         if (step > std::numeric_limits<size_t>::max() - offset) return false;
         offset += step;
-        v = v->share_src;
+        v = src;
         ++guard;
     }
-    if (!v || v->share_src) return false;
+    if (!v || atomic_load_acquire_ptr(&v->share_src) != nullptr) return false;
     if (v->storage_offset_bytes > std::numeric_limits<size_t>::max() - offset)
         return false;
     offset += v->storage_offset_bytes;

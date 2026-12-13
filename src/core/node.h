@@ -8,6 +8,9 @@
 #include <mutex>
 #include <atomic>
 #include <thread>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 #include "core/common.h"
 #include "type/nano_string.h"
 #include "type/nano_vector.h"
@@ -258,6 +261,26 @@ private:
     inline void set_bit(int f, int a, int nbits) {
         nf_t mask = (((1u<<nbits)-1)<<f);
         nf_t val = (static_cast<nf_t>(a)<<f) & mask;
+#ifdef _MSC_VER
+        static_assert(sizeof(nf_t) == sizeof(long),
+            "NodeFlags::nf_t must match long for MSVC interlocked ops");
+        volatile long* target = reinterpret_cast<volatile long*>(&flags);
+        if (nbits == 1) {
+            nf_t cur = static_cast<nf_t>(*target);
+            if ((cur & mask) == val) return;
+            if (val) _InterlockedOr(target, static_cast<long>(mask));
+            else _InterlockedAnd(target, static_cast<long>(~mask));
+            return;
+        }
+        long cur = *target;
+        for (;;) {
+            long next = static_cast<long>((static_cast<nf_t>(cur) & ~mask) | val);
+            if (next == cur) return;
+            long prev = _InterlockedCompareExchange(target, next, cur);
+            if (prev == cur) return;
+            cur = prev;
+        }
+#else
         if (nbits == 1) {
             nf_t cur = __atomic_load_n(&flags, __ATOMIC_RELAXED);
             if ((cur & mask) == val) return;
@@ -273,10 +296,16 @@ private:
                     __ATOMIC_RELAXED, __ATOMIC_RELAXED))
                 return;
         }
+#endif
     }
 
     inline nf_t get_bit(int f, int nbits) const {
+#ifdef _MSC_VER
+        nf_t cur = static_cast<nf_t>(*reinterpret_cast<const volatile long*>(&flags));
+        return (cur >> f) & ((1u<<nbits)-1);
+#else
         return (__atomic_load_n(&flags, __ATOMIC_RELAXED)>>f) & ((1u<<nbits)-1);
+#endif
     }
 };
 

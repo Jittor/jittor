@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 #include "acl_fused_ascendc.h"
@@ -44,6 +45,8 @@ namespace jittor
         bool ascendc_sgd_enabled()
         {
             static const bool enabled = []() {
+                if (std::strncmp(acl_soc_name(), "Ascend310", 9) == 0)
+                    return false;
                 const char *v = std::getenv("ACL_FUSED_SGD_ASCENDC");
                 return !(v && v[0] == '0' && v[1] == '\0');
             }();

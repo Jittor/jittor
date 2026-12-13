@@ -349,7 +349,15 @@ static bool lookup_or_build_grad_tokens(
     const string* cuda_tok = cuda_gsrc.size() ? &code_source_token(alias + cache.cuda_header, cuda_gsrc) : nullptr;
     {
         std::lock_guard<std::mutex> lock(cache.mu);
-        if (cache.token_entries.size() < 16) {
+        bool exists = false;
+        for (const auto& entry : cache.token_entries) {
+            if (entry.v_index == v_index && entry.n_in == n_in
+                    && entry.n_out == n_out && entry.out_index == out_index) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists && cache.token_entries.size() < 16) {
             cache.token_entries.push_back({v_index, n_in, n_out, out_index, cpu_tok, cuda_tok});
         }
     }
@@ -738,7 +746,8 @@ void CodeOp::jit_prepare(JK& jk) {
                 << "but execution backend is" << backend_ops(execution_backend()).name;
         }
         add_jit_define(jk, "source_backend", backend);
-        if (backend == "acl") jk << "«ACL_CONST_DATA:1";
+        if (backend == "acl" && shared_data != nullptr && data.empty())
+            jk << "«ACL_CONST_DATA:1";
     }
 
     // forward: in0 in1 in2 -> out0 out1

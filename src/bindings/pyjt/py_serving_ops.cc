@@ -37,6 +37,19 @@ DECLARE_FLAG(int, auto_flush_ops);
 DECLARE_FLAG(int64, auto_flush_bytes);
 
 namespace {
+struct NullablePyObj {
+    PyObject* obj = nullptr;
+    explicit NullablePyObj(PyObject* p = nullptr) noexcept : obj(p) {}
+    ~NullablePyObj() { Py_XDECREF(obj); }
+    NullablePyObj(const NullablePyObj&) = delete;
+    NullablePyObj& operator=(const NullablePyObj&) = delete;
+    PyObject* release() noexcept {
+        PyObject* out = obj;
+        obj = nullptr;
+        return out;
+    }
+};
+
 inline bool is_graph_accel_backend(BackendId backend) {
     return backend != BackendId::Cpu && backend == accelerator_backend_id();
 }
@@ -1528,13 +1541,13 @@ PyObject* build_fast_cuda_step_replay(
     }
 
     if (fast_module_modes != nullptr && fast_module_modes != Py_None) {
-        PyObjHolder seq(PySequence_Fast(fast_module_modes, "fast_module_modes"));
+        NullablePyObj seq(PySequence_Fast(fast_module_modes, "fast_module_modes"));
         if (!seq.obj) { PyErr_Clear(); Py_RETURN_NONE; }
         Py_ssize_t n = PySequence_Fast_GET_SIZE(seq.obj);
         PyObject** items = PySequence_Fast_ITEMS(seq.obj);
         state->fast_module_modes.reserve(n);
         for (Py_ssize_t i = 0; i < n; ++i) {
-            PyObjHolder pair(PySequence_Fast(items[i], "fast_module_mode"));
+            NullablePyObj pair(PySequence_Fast(items[i], "fast_module_mode"));
             if (!pair.obj || PySequence_Fast_GET_SIZE(pair.obj) != 2) {
                 PyErr_Clear();
                 Py_RETURN_NONE;
@@ -1677,8 +1690,11 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
 
     {
         ExecutorEntryScope entry;
-        if (graph_leaves_moved(state->graph_handle)) Py_RETURN_NONE;
         async_exec_wait();
+        for (VarHolder* root : state->pending_roots) {
+            if (root->var->is_finished()) Py_RETURN_NONE;
+        }
+        if (graph_leaves_moved(state->graph_handle)) Py_RETURN_NONE;
 
         for (VarHolder* out_h : state->graph_outs) {
             if (!ready_on_device(out_h->var)) Py_RETURN_NONE;
@@ -2299,7 +2315,7 @@ PyObject* build_fast_graph_replay(
 
     auto collect_var_holders = [](PyObject* seq_obj, vector<PyObject*>& objs,
                                   vector<VarHolder*>& ptrs) -> bool {
-        PyObjHolder seq(PySequence_Fast(seq_obj, "var sequence"));
+        NullablePyObj seq(PySequence_Fast(seq_obj, "var sequence"));
         if (!seq.obj) { PyErr_Clear(); return false; }
         Py_ssize_t n = PySequence_Fast_GET_SIZE(seq.obj);
         PyObject** items = PySequence_Fast_ITEMS(seq.obj);
@@ -2327,13 +2343,13 @@ PyObject* build_fast_graph_replay(
 
     // Parse cap.params: sequence of (holder, var_ptr, saved_storage_version)
     {
-        PyObjHolder seq(PySequence_Fast(params, "params"));
+        NullablePyObj seq(PySequence_Fast(params, "params"));
         if (!seq.obj) { PyErr_Clear(); Py_RETURN_NONE; }
         Py_ssize_t n = PySequence_Fast_GET_SIZE(seq.obj);
         PyObject** items = PySequence_Fast_ITEMS(seq.obj);
         state->params.reserve(n);
         for (Py_ssize_t i = 0; i < n; ++i) {
-            PyObjHolder entry(PySequence_Fast(items[i], "param"));
+            NullablePyObj entry(PySequence_Fast(items[i], "param"));
             if (!entry.obj || PySequence_Fast_GET_SIZE(entry.obj) != 3) {
                 PyErr_Clear();
                 Py_RETURN_NONE;
@@ -2354,13 +2370,13 @@ PyObject* build_fast_graph_replay(
 
     // Parse _ModuleBindings.entries
     {
-        PyObjHolder seq(PySequence_Fast(binding_entries, "binding_entries"));
+        NullablePyObj seq(PySequence_Fast(binding_entries, "binding_entries"));
         if (!seq.obj) { PyErr_Clear(); Py_RETURN_NONE; }
         Py_ssize_t n = PySequence_Fast_GET_SIZE(seq.obj);
         PyObject** items = PySequence_Fast_ITEMS(seq.obj);
         state->binding_entries.reserve(n);
         for (Py_ssize_t i = 0; i < n; ++i) {
-            PyObjHolder entry(PySequence_Fast(items[i], "binding_entry"));
+            NullablePyObj entry(PySequence_Fast(items[i], "binding_entry"));
             if (!entry.obj || PySequence_Fast_GET_SIZE(entry.obj) != 8) {
                 PyErr_Clear();
                 Py_RETURN_NONE;
@@ -2377,16 +2393,16 @@ PyObject* build_fast_graph_replay(
             be.expected_mode = (mode != 0);
             Py_INCREF(f[3]); be.expected_keys = f[3];
 
-            PyObjHolder vs(PySequence_Fast(f[4], "var_slots"));
-            PyObjHolder ms(PySequence_Fast(f[5], "mod_slots"));
-            PyObjHolder ns(PySequence_Fast(f[6], "none_slots"));
-            PyObjHolder os(PySequence_Fast(f[7], "other_keys"));
+            NullablePyObj vs(PySequence_Fast(f[4], "var_slots"));
+            NullablePyObj ms(PySequence_Fast(f[5], "mod_slots"));
+            NullablePyObj ns(PySequence_Fast(f[6], "none_slots"));
+            NullablePyObj os(PySequence_Fast(f[7], "other_keys"));
             if (!vs.obj || !ms.obj || !ns.obj || !os.obj) { PyErr_Clear(); Py_RETURN_NONE; }
 
             Py_ssize_t nv = PySequence_Fast_GET_SIZE(vs.obj);
             be.var_slots.reserve(nv);
             for (Py_ssize_t j = 0; j < nv; ++j) {
-                PyObjHolder kv(PySequence_Fast(PySequence_Fast_GET_ITEM(vs.obj, j), "kv"));
+                NullablePyObj kv(PySequence_Fast(PySequence_Fast_GET_ITEM(vs.obj, j), "kv"));
                 if (!kv.obj || PySequence_Fast_GET_SIZE(kv.obj) != 2) {
                     PyErr_Clear(); Py_RETURN_NONE;
                 }
@@ -2399,7 +2415,7 @@ PyObject* build_fast_graph_replay(
             Py_ssize_t nm = PySequence_Fast_GET_SIZE(ms.obj);
             be.mod_slots.reserve(nm);
             for (Py_ssize_t j = 0; j < nm; ++j) {
-                PyObjHolder kv(PySequence_Fast(PySequence_Fast_GET_ITEM(ms.obj, j), "kv"));
+                NullablePyObj kv(PySequence_Fast(PySequence_Fast_GET_ITEM(ms.obj, j), "kv"));
                 if (!kv.obj || PySequence_Fast_GET_SIZE(kv.obj) != 2) {
                     PyErr_Clear(); Py_RETURN_NONE;
                 }
@@ -2431,7 +2447,7 @@ PyObject* build_fast_graph_replay(
 
     // Parse _ModuleBindings.containers
     {
-        PyObjHolder seq(PySequence_Fast(binding_containers, "binding_containers"));
+        NullablePyObj seq(PySequence_Fast(binding_containers, "binding_containers"));
         if (!seq.obj) { PyErr_Clear(); Py_RETURN_NONE; }
         Py_ssize_t n = PySequence_Fast_GET_SIZE(seq.obj);
         PyObject** items = PySequence_Fast_ITEMS(seq.obj);
@@ -2440,7 +2456,7 @@ PyObject* build_fast_graph_replay(
         static PyObject* kParams = PyUnicode_InternFromString("params");
         static PyObject* kValues = PyUnicode_InternFromString("_values");
         for (Py_ssize_t i = 0; i < n; ++i) {
-            PyObjHolder entry(PySequence_Fast(items[i], "binding_container"));
+            NullablePyObj entry(PySequence_Fast(items[i], "binding_container"));
             if (!entry.obj || PySequence_Fast_GET_SIZE(entry.obj) != 4) {
                 PyErr_Clear(); Py_RETURN_NONE;
             }
@@ -2467,7 +2483,7 @@ PyObject* build_fast_graph_replay(
                 Py_RETURN_NONE;
             }
 
-            PyObjHolder vseq(PySequence_Fast(f[3], "vals"));
+            NullablePyObj vseq(PySequence_Fast(f[3], "vals"));
             if (!vseq.obj) { PyErr_Clear(); Py_RETURN_NONE; }
             Py_ssize_t nv = PySequence_Fast_GET_SIZE(vseq.obj);
             bc.vals.reserve(nv);
@@ -2482,7 +2498,7 @@ PyObject* build_fast_graph_replay(
             }
 
             if (bc.kind != FastBindingContainer::Kind::ValuesList) {
-                PyObjHolder kseq(PySequence_Fast(f[2], "keys"));
+                NullablePyObj kseq(PySequence_Fast(f[2], "keys"));
                 if (!kseq.obj || PySequence_Fast_GET_SIZE(kseq.obj) != nv) {
                     PyErr_Clear(); Py_RETURN_NONE;
                 }
@@ -2559,8 +2575,11 @@ PyObject* try_fast_graph_replay(PyObject* capsule, PyObject* args, PyObject* kwa
     outputs.reserve(n_outs);
     {
         ExecutorEntryScope entry;
-        if (graph_leaves_moved(state->graph_handle)) Py_RETURN_NONE;
         async_exec_wait();
+        for (VarHolder* cap_out : state->cap_outputs) {
+            if (cap_out->var->is_finished()) Py_RETURN_NONE;
+        }
+        if (graph_leaves_moved(state->graph_handle)) Py_RETURN_NONE;
 
         for (VarHolder* out_h : state->graph_outs) {
             if (!ready_on_device(out_h->var)) Py_RETURN_NONE;
@@ -2736,7 +2755,7 @@ PyObject* effective_device_fast(PyObject* var_obj) {
             }
         }
     } else {
-        PyObjHolder attr(PyObject_GetAttr(var_obj, kPendingHostCopy));
+        NullablePyObj attr(PyObject_GetAttr(var_obj, kPendingHostCopy));
         if (attr.obj) {
             int truth = PyObject_IsTrue(attr.obj);
             if (truth < 0) return nullptr;
@@ -2999,6 +3018,7 @@ bool optim_params_plain(PyObject* params, PyObject* exact_var_type, bool require
     if (!PyList_CheckExact(params) && !PyTuple_CheckExact(params)) return false;
     if (!PyType_Check(exact_var_type)) return false;
     auto* vtype = reinterpret_cast<PyTypeObject*>(exact_var_type);
+    if (!PyType_IsSubtype(vtype, &PyjtVarHolder.ht_type)) return false;
     const Py_ssize_t n = PySequence_Fast_GET_SIZE(params);
     PyObject** items = PySequence_Fast_ITEMS(params);
     for (Py_ssize_t i = 0; i < n; ++i) {
@@ -3006,13 +3026,14 @@ bool optim_params_plain(PyObject* params, PyObject* exact_var_type, bool require
         if (Py_TYPE(p) != vtype) return false;
         PyObject** dp = _PyObject_GetDictPtr(p);
         if (dp && *dp && PyDict_GET_SIZE(*dp) > 0) return false;
-        if (require_trainable && GET_RAW_PTR(VarHolder, p)->var->is_stop_grad())
+        if (require_trainable && !GET_RAW_PTR(VarHolder, p)->get_requires_grad())
             return false;
     }
     return true;
 }
 
 bool optim_state_buffers_aligned(PyObject* params, PyObject* state_lists, PyObject* var_type) {
+    (void)var_type;
     if (!PyList_CheckExact(params) || !PyList_CheckExact(state_lists)) return false;
     const Py_ssize_t n = PyList_GET_SIZE(params);
     const Py_ssize_t m = PyList_GET_SIZE(state_lists);
@@ -3030,16 +3051,16 @@ bool optim_state_buffers_aligned(PyObject* params, PyObject* state_lists, PyObje
                 return false;
         }
     }
-    (void)var_type;
     return true;
 }
 
 bool optim_batch_update_vars(PyObject* targets, PyObject* values, PyObject* exact_var_type) {
     if (!PyList_CheckExact(targets) || !PyList_CheckExact(values) || !PyType_Check(exact_var_type))
         return false;
+    auto* vtype = reinterpret_cast<PyTypeObject*>(exact_var_type);
+    if (!PyType_IsSubtype(vtype, &PyjtVarHolder.ht_type)) return false;
     const Py_ssize_t n = PyList_GET_SIZE(targets);
     if (PyList_GET_SIZE(values) != n) return false;
-    auto* vtype = reinterpret_cast<PyTypeObject*>(exact_var_type);
     for (Py_ssize_t i = 0; i < n; ++i) {
         PyObject* t = PyList_GET_ITEM(targets, i);
         PyObject* v = PyList_GET_ITEM(values, i);
@@ -3060,9 +3081,10 @@ bool optim_batch_store_grads(PyObject* slots, PyObject* grads, PyObject* exact_v
     if (!PyList_CheckExact(slots) || (!PyList_CheckExact(grads) && !PyTuple_CheckExact(grads))
             || !PyType_Check(exact_var_type))
         return false;
+    auto* vtype = reinterpret_cast<PyTypeObject*>(exact_var_type);
+    if (!PyType_IsSubtype(vtype, &PyjtVarHolder.ht_type)) return false;
     const Py_ssize_t n = PyList_GET_SIZE(slots);
     if (PySequence_Fast_GET_SIZE(grads) != n) return false;
-    auto* vtype = reinterpret_cast<PyTypeObject*>(exact_var_type);
     PyObject** g_items = PySequence_Fast_ITEMS(grads);
     for (Py_ssize_t i = 0; i < n; ++i) {
         PyObject* s = PyList_GET_ITEM(slots, i);
@@ -3083,9 +3105,10 @@ bool optim_batch_store_grads(PyObject* slots, PyObject* grads, PyObject* exact_v
 bool optim_batch_zero_grad(PyObject* grads, PyObject* zeros, PyObject* exact_var_type) {
     if (!PyList_CheckExact(grads) || !PyList_CheckExact(zeros) || !PyType_Check(exact_var_type))
         return false;
+    auto* vtype = reinterpret_cast<PyTypeObject*>(exact_var_type);
+    if (!PyType_IsSubtype(vtype, &PyjtVarHolder.ht_type)) return false;
     const Py_ssize_t n = PyList_GET_SIZE(grads);
     if (PyList_GET_SIZE(zeros) != n) return false;
-    auto* vtype = reinterpret_cast<PyTypeObject*>(exact_var_type);
     for (Py_ssize_t i = 0; i < n; ++i) {
         PyObject* g = PyList_GET_ITEM(grads, i);
         PyObject* z = PyList_GET_ITEM(zeros, i);
@@ -3198,8 +3221,8 @@ PyObject* optim_fused_sgd_acl_fast(
     if (static_cast<Py_ssize_t>(res.size()) != 2 * n)
         Py_RETURN_NONE;
 
-    PyObjHolder out_p(PyList_New(n));
-    PyObjHolder out_v(PyList_New(n));
+    NullablePyObj out_p(PyList_New(n));
+    NullablePyObj out_v(PyList_New(n));
     if (!out_p.obj || !out_v.obj)
         return nullptr;
     for (Py_ssize_t i = 0; i < n; ++i) {
@@ -3216,7 +3239,7 @@ PyObject* optim_fused_sgd_acl_fast(
             PyList_SET_ITEM(out_v.obj, i, nv_obj);
         }
     }
-    PyObjHolder tup(PyTuple_New(2));
+    NullablePyObj tup(PyTuple_New(2));
     if (!tup.obj) return nullptr;
     PyTuple_SET_ITEM(tup.obj, 0, out_p.release());
     PyTuple_SET_ITEM(tup.obj, 1, out_v.release());

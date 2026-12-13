@@ -34,4 +34,5 @@ namespace jittor
     };
 
     void acl_binary_scalar_pool_release_retired();
+    void acl_binary_scalar_pool_clear() noexcept;
 }

@@ -3940,6 +3940,16 @@ void sync(const vector<VarHolder*>& vh, bool device_sync, bool weak_sync) {
             }
             return true;
         };
+        bool pre_all_finished = true;
+        if (!weak_sync) {
+            for (auto* h : vh) {
+                if (!h->var->is_finished()) {
+                    pre_all_finished = false;
+                    break;
+                }
+            }
+        }
+        if (pre_all_finished) {
         uint64 extra_devices = 0;
         async_exec_wait();
         ExecutorEntryScope entry;
@@ -3976,6 +3986,7 @@ void sync(const vector<VarHolder*>& vh, bool device_sync, bool weak_sync) {
                     #endif
                 }
                 return;
+        }
         }
     }
     vector<Var*> vars;

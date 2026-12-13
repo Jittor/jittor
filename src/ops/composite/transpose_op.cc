@@ -159,6 +159,8 @@ TransposeOp::TransposeOp(Var* x, NanoVector axes_) : x(x), axes(axes_) {
                     folded = make_mapped_matmul(
                         mm->b, mm->a, !mm->trans_b, !mm->trans_a,
                         mm->allow_reduced_precision, {});
+                    if (auto* fmm = dynamic_cast<MappedMatmulOp*>(folded->input()))
+                        fmm->constructed_no_grad = mm->constructed_no_grad;
                 }
                 if (via_reshape) {
                     static auto make_reshape =

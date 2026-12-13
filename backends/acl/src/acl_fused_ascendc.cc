@@ -853,18 +853,23 @@ namespace jittor
             Toolchain &tc = toolchain();
             if (!tc.ready) { lib_cache[cache_key] = KernelLib(); return nullptr; }
 
-            string tag = hex64(fnv1a(src));
+            // Scope the on-disk kernel cache by compiler path, target ISA flags,
+            // and link flags so a cache directory shared across SoCs or CANN
+            // versions can never collide or reuse an incompatible .so binary.
+            string disk_payload = "// jittor_ascendc_tc: ccec=" + tc.ccec
+                + " flags=" + tc.flags + " link=" + tc.link + "\n" + src;
+            string tag = hex64(fnv1a(disk_payload));
             string base = cache_path + "/jit/" + tag_prefix + "_" + tag;
             string cc = base + ".cc";
             string so = base + ".so";
 
             // Reuse a kernel an earlier process built, but only after proving
-            // the cached source is the source we asked for: the file name is a
-            // hash, and a hash is not an identity.
+            // the cached source + toolchain header matches exactly: the file
+            // name is a hash, and a hash is not an identity.
             bool reusable = false;
             if (jit_compiler::file_exist(so) && jit_compiler::file_exist(cc))
             {
-                try { reusable = jit_compiler::read_all(cc) == src; }
+                try { reusable = jit_compiler::read_all(cc) == disk_payload; }
                 catch (...) { reusable = false; }
             }
             if (!reusable)
@@ -875,7 +880,7 @@ namespace jittor
                 string cc_tmp = cc + ".tmp" + uniq;
                 string so_tmp = so + ".tmp" + uniq;
                 string log = base + ".log." + uniq;
-                jit_compiler::write(cc_tmp, src);
+                jit_compiler::write(cc_tmp, disk_payload);
                 string cmd = "\"" + tc.ccec + "\"" + tc.flags + " \"" + cc_tmp
                     + "\" -o \"" + so_tmp + "\"" + tc.link;
                 LOGvvv << "AscendC compile:" << cmd;

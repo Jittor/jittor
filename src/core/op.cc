@@ -5,6 +5,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #include <limits>
+#include <cstring>
 
 #include "core/node.h"
 #include "core/op.h"

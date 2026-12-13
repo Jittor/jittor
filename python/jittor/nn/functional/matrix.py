@@ -762,9 +762,7 @@ class _ProductOfOperands(jt.Function):
         return da, db
 
 
-_WRAP_MAPPED_MATMUL_OPERAND_GRADS = getattr(
-    jt.core, "_wrap_mapped_matmul_operand_grads", None
-)
+_WRAP_MAPPED_MATMUL_OPERAND_GRADS = getattr(jt.core, "_wrap_mapped_matmul_operand_grads", None)
 
 
 def _keep_operand_grads(a, b, aa, bb, product):

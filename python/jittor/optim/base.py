@@ -585,6 +585,14 @@ class Optimizer(object):
                         self._absent_grads = set()
                     self.__zero_grad = False
                     self.n_step += 1
+                    if (
+                        not getattr(self, "_in_pre_step", False)
+                        and not jt.flags.keep_graph
+                        and not jt.core.graph_capture_active()
+                        and not jt.core._state_capture_active()
+                        and pg0_grads
+                    ):
+                        jt.sync(pg0_grads)
                     return
                 precomputed_grads = grads
         # clean prev grads

@@ -20,6 +20,7 @@ namespace jittor
         int cube_math_type = 0;
         bool inference_mode = false;
         MatMulOpRunner();
+        ~MatMulOpRunner() override;
     };
 
     // 2-D matrix product with fused 1-D bias epilogue via aclnnAddmm.
@@ -39,6 +40,7 @@ namespace jittor
         bool trans_b = false;
         bool inference_mode = false;
         AddmmOpRunner();
+        ~AddmmOpRunner() override;
     };
 
     // Release any retired device NZ weight buffers after all captured graphs drop to 0.
@@ -47,6 +49,9 @@ namespace jittor
     // Invalidate any cached NZ weight entry overlapping [ptr, ptr + bytes) on
     // device_id when an in-place op overwrites or frees device storage.
     void acl_weight_nz_cache_invalidate(int device_id, const void *ptr, size_t bytes = 0);
+
+    // Reclaim cached & retired NZ weight buffers on GC or OOM when no graphs are live.
+    bool acl_weight_nz_cache_gc();
 
     // Drain and free all cached/retired NZ weight buffers during ACL shutdown
     // (called by shutdown_acl_backend() after all device streams are drained).
@@ -62,5 +67,6 @@ namespace jittor
         void executeOp(AclOpRegistry::const_iterator &it) override;
     public:
         PackedMatMulOpRunner();
+        ~PackedMatMulOpRunner() override;
     };
 }

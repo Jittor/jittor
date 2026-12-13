@@ -90,6 +90,7 @@ _ORIG_SOFTMAX_ACL = SoftmaxACL if _is_real_runner(SoftmaxACL, ".softmax_op") els
 _SOFTMAX_TRY_FAST = getattr(_ORIG_SOFTMAX_ACL, "_try_fast", None)
 _ORIG_CROSS_ENTROPY_ACL = CrossEntropyLossACL if _is_real_runner(CrossEntropyLossACL, ".cross_entropy_loss_op") else None
 _CROSS_ENTROPY_ACL = None
+_ORIG_POOL_ACL = PoolACL if _is_real_runner(PoolACL, ".pool_op") else None
 
 
 def conv_acl(

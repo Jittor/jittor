@@ -108,7 +108,9 @@ void release_ring(CoefficientRing& ring) {
     const CoefficientRing previous = ring;
     ring = CoefficientRing();
     if (previous.device) {
-        drain(previous.stream);
+        const auto sync_status = aclrtSynchronizeDevice();
+        if (sync_status != ACL_SUCCESS)
+            LOGf << "ACL foreach coefficient drain failed, return code" << sync_status;
         const auto status = aclrtFree(previous.device);
         if (status != ACL_SUCCESS)
             LOGf << "ACL foreach coefficient device release failed, return code" << status;
@@ -184,8 +186,15 @@ void acl_stage_foreach_coefficients(const float* values, int count,
             ring.cursor = 0;
         } else {
             // A different stream cannot be ordered against copies in flight on
-            // the old one; a wrap retires every copy issued in the previous lap.
-            drain(ring.stream != stream ? ring.stream : stream);
+            // the old one (whose handle may already have been destroyed); a wrap
+            // on the current stream only needs that stream drained.
+            if (ring.stream != stream) {
+                const auto sync_status = aclrtSynchronizeDevice();
+                if (sync_status != ACL_SUCCESS)
+                    LOGf << "ACL foreach coefficient drain failed, return code" << sync_status;
+            } else {
+                drain(stream);
+            }
             ring.stream = stream;
             ring.cursor = 0;
         }

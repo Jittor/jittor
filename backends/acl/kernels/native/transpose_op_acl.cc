@@ -147,7 +147,8 @@ extern "C" __global__ __aicore__ void jt_permute_dma_kernel(
         LocalTensor<float> lb = buf[slot];
         if (!is_scatter) {
             GlobalTensor<float> mx;
-            mx.SetGlobalBuffer((__gm__ float*)gx + strided_off, (uint64_t)rc * (uint64_t)S3 * Inner);
+            const uint64_t strided_span = (uint64_t)(rc - 1u) * (uint64_t)S3 * Inner + Inner;
+            mx.SetGlobalBuffer((__gm__ float*)gx + strided_off, strided_span);
             if (fast_dma) {
                 DataCopyParams dcp{static_cast<uint16_t>(rc), blk_len, stride_blk, 0};
                 DataCopy(lb, mx, dcp);
@@ -169,7 +170,8 @@ extern "C" __global__ __aicore__ void jt_permute_dma_kernel(
             SetFlag<HardEvent::MTE2_MTE3>(ev_mte2_mte3[slot]);
             WaitFlag<HardEvent::MTE2_MTE3>(ev_mte2_mte3[slot]);
             GlobalTensor<float> my;
-            my.SetGlobalBuffer((__gm__ float*)gy + strided_off, (uint64_t)rc * (uint64_t)S3 * Inner);
+            const uint64_t strided_span = (uint64_t)(rc - 1u) * (uint64_t)S3 * Inner + Inner;
+            my.SetGlobalBuffer((__gm__ float*)gy + strided_off, strided_span);
             if (fast_dma) {
                 DataCopyParams dcp{static_cast<uint16_t>(rc), blk_len, 0, stride_blk};
                 DataCopy(my, lb, dcp);
@@ -184,6 +186,10 @@ extern "C" __global__ __aicore__ void jt_permute_dma_kernel(
     }
     WaitFlag<HardEvent::MTE3_MTE2>(ev_mte3_mte2[0]);
     WaitFlag<HardEvent::MTE3_MTE2>(ev_mte3_mte2[1]);
+    GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_MTE3>(ev_mte2_mte3[0]);
+    GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_MTE3>(ev_mte2_mte3[1]);
+    GetTPipePtr()->ReleaseEventID<HardEvent::MTE3_MTE2>(ev_mte3_mte2[0]);
+    GetTPipePtr()->ReleaseEventID<HardEvent::MTE3_MTE2>(ev_mte3_mte2[1]);
 }
 
 extern "C" void jt_permute_dma_launch(
