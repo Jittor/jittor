@@ -58,29 +58,15 @@ constexpr int ACL_MEM_MALLOC_HUGE_FIRST = 2;
 struct DeviceOutOfMemoryError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
-string device_out_of_memory_message(int, size_t, int64, int64, int64, const char*, const char*) {
-    return "oom";
-}
-int aclrtGetMemInfo(int, size_t* free_bytes, size_t* total_bytes) {
-    *free_bytes = 0;
-    *total_bytes = 0;
-    return ACL_SUCCESS;
-}
 enum class BackendMemoryKind { Device, Pinned, Managed };
 struct MemoryRecord { int device; BackendMemoryKind kind; };
 struct State { std::recursive_mutex mutex; std::map<void*, MemoryRecord> memory; };
 State& state() { static State s; return s; }
 std::atomic<int> ready_device_count{2};
-using string = std::string;
-using int64 = int64_t;
-constexpr int ACL_DDR_MEM = 0;
-struct DeviceOutOfMemoryError : std::runtime_error {
-    using std::runtime_error::runtime_error;
-};
 int aclrtGetMemInfo(int, size_t*, size_t*) {
     throw std::logic_error("unexpected OOM diagnostic in P2P control");
 }
-string device_out_of_memory_message(int, int64, int64, int64, int64, const char*, const char*) {
+string device_out_of_memory_message(int, size_t, int64, int64, int64, const char*, const char*) {
     throw std::logic_error("unexpected OOM formatter in P2P control");
 }
 struct Check { template<class T> Check& operator<<(T) { return *this; } };
