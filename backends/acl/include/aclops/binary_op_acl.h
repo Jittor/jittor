@@ -16,4 +16,22 @@ namespace jittor
 
         void executeOp(AclOpRegistry::const_iterator &it) override;
     };
+
+    // Binary op with a host-known scalar operand folded directly into CANN's
+    // scalar API (aclnnAdds/Subs/Muls/Divs and *Scalar comparisons), skipping
+    // the H2D scalar copy and aclnnExpand materialization.
+    struct BinaryScalarOpRunner : public BaseOpRunner
+    {
+        NanoString op_ns = ns_add;
+        NanoString scalar_dtype = ns_float32;
+        alignas(8) char scalar_bytes[8] = {};
+
+        BinaryScalarOpRunner();
+
+    protected:
+        bool allowsFlattenedElementwise() const override { return true; }
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+    };
+
+    void acl_binary_scalar_pool_release_retired();
 }

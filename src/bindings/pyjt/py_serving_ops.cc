@@ -2784,7 +2784,7 @@ VarPtr wrap_adjoint_b_t(Var* da, Var* g, Var* b, Var* bb, bool arp) {
     // da = g @ b^T = g @ bb (where b = bb^T).
     static auto make_tape = op_constructor<VarPtr, Var*>("tape");
     static auto make_mapped_matmul =
-        op_constructor<VarPtr, Var*, Var*, bool, bool, bool>("mapped_matmul");
+        op_constructor<VarPtr, Var*, Var*, bool, bool, bool, vector<Var*>&&>("mapped_matmul");
     auto st = std::make_shared<MappedMatmulAdjointState>();
     st->x = VarPtr(g);
     st->y = VarPtr(b);
@@ -2800,11 +2800,11 @@ VarPtr wrap_adjoint_b_t(Var* da, Var* g, Var* b, Var* bb, bool arp) {
             Var* h = cast_if_needed(douts[0], st->prod_dtype, h_cast);
             if (!st->x->is_stop_grad()) {
                 // d(g) = h @ b = h @ bb^T
-                dins[0] = make_mapped_matmul(h, st->base.ptr, false, true, st->arp);
+                dins[0] = make_mapped_matmul(h, st->base.ptr, false, true, st->arp, {});
             }
             if (!st->y->is_stop_grad()) {
                 // d(b) = h^T @ g
-                dins[1] = make_mapped_matmul(h, st->x.ptr, true, false, st->arp);
+                dins[1] = make_mapped_matmul(h, st->x.ptr, true, false, st->arp, {});
             }
         },
         []() {});
@@ -2821,7 +2821,7 @@ VarPtr wrap_adjoint_a_t(Var* db, Var* a, Var* aa, Var* g, bool arp) {
     // db = a^T @ g = aa @ g (where a = aa^T).
     static auto make_tape = op_constructor<VarPtr, Var*>("tape");
     static auto make_mapped_matmul =
-        op_constructor<VarPtr, Var*, Var*, bool, bool, bool>("mapped_matmul");
+        op_constructor<VarPtr, Var*, Var*, bool, bool, bool, vector<Var*>&&>("mapped_matmul");
     auto st = std::make_shared<MappedMatmulAdjointState>();
     st->x = VarPtr(a);
     st->y = VarPtr(g);
@@ -2837,11 +2837,11 @@ VarPtr wrap_adjoint_a_t(Var* db, Var* a, Var* aa, Var* g, bool arp) {
             Var* h = cast_if_needed(douts[0], st->prod_dtype, h_cast);
             if (!st->x->is_stop_grad()) {
                 // d(a) = g @ h^T
-                dins[0] = make_mapped_matmul(st->y.ptr, h, false, true, st->arp);
+                dins[0] = make_mapped_matmul(st->y.ptr, h, false, true, st->arp, {});
             }
             if (!st->y->is_stop_grad()) {
                 // d(g) = a @ h = aa^T @ h
-                dins[1] = make_mapped_matmul(st->base.ptr, h, true, false, st->arp);
+                dins[1] = make_mapped_matmul(st->base.ptr, h, true, false, st->arp, {});
             }
         },
         []() {});
@@ -2873,7 +2873,7 @@ PyObject* wrap_mapped_matmul_operand_grads(
     Var* bb = GET_RAW_PTR(VarHolder, bb_obj)->var;
     if (prod->is_finished()) Py_RETURN_NONE;
     auto* mm = dynamic_cast<MappedMatmulOp*>(prod->input());
-    if (!mm || mm->a != aa || mm->b != bb) Py_RETURN_NONE;
+    if (!mm || !mm->bias.empty() || mm->a != aa || mm->b != bb) Py_RETURN_NONE;
     if (!a->dtype().is_float() || a->dtype() != b->dtype() || a->dtype() != prod->dtype())
         Py_RETURN_NONE;
     const size_t ndim = a->shape.size();
@@ -2899,7 +2899,7 @@ PyObject* wrap_mapped_matmul_operand_grads(
 
     static auto make_tape = op_constructor<VarPtr, Var*>("tape");
     static auto make_mapped_matmul =
-        op_constructor<VarPtr, Var*, Var*, bool, bool, bool>("mapped_matmul");
+        op_constructor<VarPtr, Var*, Var*, bool, bool, bool, vector<Var*>&&>("mapped_matmul");
     auto st = std::make_shared<MappedMatmulGradState>();
     st->a = VarPtr(a);
     st->b = VarPtr(b);
@@ -2918,24 +2918,24 @@ PyObject* wrap_mapped_matmul_operand_grads(
             Var* g = cast_if_needed(douts[0], st->prod_dtype, g_cast);
             if (!st->a->is_stop_grad()) {
                 if (st->trans_b) {
-                    VarPtr da = make_mapped_matmul(g, st->bb.ptr, false, false, st->arp);
+                    VarPtr da = make_mapped_matmul(g, st->bb.ptr, false, false, st->arp, {});
                     if (!runtime_flag_no_grad() && !st->b->is_stop_grad()) {
                         da = wrap_adjoint_b_t(da.ptr, g, st->b.ptr, st->bb.ptr, st->arp);
                     }
                     dins[0] = move(da);
                 } else {
-                    dins[0] = make_mapped_matmul(g, st->bb.ptr, false, true, st->arp);
+                    dins[0] = make_mapped_matmul(g, st->bb.ptr, false, true, st->arp, {});
                 }
             }
             if (!st->b->is_stop_grad()) {
                 if (st->trans_a) {
-                    VarPtr db = make_mapped_matmul(st->aa.ptr, g, false, false, st->arp);
+                    VarPtr db = make_mapped_matmul(st->aa.ptr, g, false, false, st->arp, {});
                     if (!runtime_flag_no_grad() && !st->a->is_stop_grad()) {
                         db = wrap_adjoint_a_t(db.ptr, st->a.ptr, st->aa.ptr, g, st->arp);
                     }
                     dins[1] = move(db);
                 } else {
-                    dins[1] = make_mapped_matmul(st->aa.ptr, g, true, false, st->arp);
+                    dins[1] = make_mapped_matmul(st->aa.ptr, g, true, false, st->arp, {});
                 }
             }
         },

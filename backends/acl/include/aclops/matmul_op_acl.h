@@ -20,6 +20,22 @@ namespace jittor
         MatMulOpRunner();
     };
 
+    // 2-D matrix product with fused 1-D bias epilogue via aclnnAddmm.
+    // Describes the 1-D bias [N] as 2-D [1, N] so CANN's FP32 and HF32 cube
+    // epilogue kernels both take the fast broadcast schedule.
+    class AddmmOpRunner : public BaseOpRunner
+    {
+    protected:
+        void setupInputDesc() override;
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+
+    public:
+        int cube_math_type = 0;
+        bool trans_a = false;
+        bool trans_b = false;
+        AddmmOpRunner();
+    };
+
     // The right operand is an explicitly packed FP16 weight snapshot. Its
     // physical NZ dimensions are distinct from the logical transposed matrix.
     class PackedMatMulOpRunner : public BaseOpRunner

@@ -26,7 +26,11 @@
 #include <acl/acl.h>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <unistd.h>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -35,8 +39,11 @@
 #include <queue>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
+
+extern char **environ;
 
 #include "core/common.h"
 #include "core/op.h"
@@ -46,6 +53,7 @@
 #include "ops/composite/array_op.h"
 #include "ops/binary_op.h"
 #include "mem/allocator.h"
+#include "runtime/device_state.h"
 #include "utils/cache_compile.h"
 #include "acl_jittor.h"
 #include "acl_fused_ascendc.h"
@@ -680,25 +688,26 @@ namespace jittor
         // half of them costs ~80%.
         int vector_cores()
         {
-            static int cached = 0;
-            if (cached) return cached;
-            cached = 48;
-            string home = ascend_home();
-            const char *soc = aclrtGetSocName();
-            if (!home.empty() && soc && *soc)
-            {
-                string devkit = home + "/x86_64-linux";
-                if (!dir_exists(devkit)) devkit = home + "/aarch64-linux";
-                string text;
-                try { text = jit_compiler::read_all(devkit + "/data/platform_config/" + soc + ".ini"); }
-                catch (...) { text.clear(); }
-                auto pos = text.find("vector_core_cnt=");
-                if (pos != string::npos)
+            static const int cached = []() -> int {
+                int cores = 48;
+                string home = ascend_home();
+                const char *soc = aclrtGetSocName();
+                if (!home.empty() && soc && *soc)
                 {
-                    int v = atoi(text.c_str() + pos + 16);
-                    if (v >= 1 && v <= 256) cached = v;
+                    string devkit = home + "/x86_64-linux";
+                    if (!dir_exists(devkit)) devkit = home + "/aarch64-linux";
+                    string text;
+                    try { text = jit_compiler::read_all(devkit + "/data/platform_config/" + soc + ".ini"); }
+                    catch (...) { text.clear(); }
+                    auto pos = text.find("vector_core_cnt=");
+                    if (pos != string::npos)
+                    {
+                        int v = atoi(text.c_str() + pos + 16);
+                        if (v >= 1 && v <= 256) cores = v;
+                    }
                 }
-            }
+                return cores;
+            }();
             return cached;
         }
 
@@ -768,7 +777,7 @@ namespace jittor
         struct KernelLib
         {
             void *handle = nullptr;
-            LaunchFn launch = nullptr;
+            void *symbol = nullptr;
         };
 
         std::mutex lib_mutex;
@@ -788,17 +797,64 @@ namespace jittor
             return buf;
         }
 
-        LaunchFn build_or_get(const string &src)
+        int spawn_shell_to_log(const string &cmd, const string &log_path)
         {
+            // posix_spawn uses clone(CLONE_VFORK) on Linux and never runs
+            // pthread_atfork handlers, avoiding any async-worker self-deadlock
+            // when a cold ccec compile runs on the async execution thread.
+            posix_spawn_file_actions_t actions;
+            if (posix_spawn_file_actions_init(&actions) != 0)
+                return -1;
+            int rc = -1;
+            if (posix_spawn_file_actions_addopen(
+                    &actions, STDOUT_FILENO, log_path.c_str(),
+                    O_WRONLY | O_CREAT | O_TRUNC, 0644) == 0
+                && posix_spawn_file_actions_adddup2(
+                    &actions, STDOUT_FILENO, STDERR_FILENO) == 0)
+            {
+                char sh_arg[] = "/bin/sh";
+                char c_arg[] = "-c";
+                std::vector<char> cmd_buf(cmd.begin(), cmd.end());
+                cmd_buf.push_back('\0');
+                char *argv[] = {sh_arg, c_arg, cmd_buf.data(), nullptr};
+                pid_t pid = -1;
+                if (posix_spawn(&pid, "/bin/sh", &actions, nullptr, argv, environ) == 0)
+                {
+                    int wstatus = 0;
+                    while (waitpid(pid, &wstatus, 0) < 0)
+                    {
+                        if (errno != EINTR) { wstatus = -1; break; }
+                    }
+                    if (WIFEXITED(wstatus))
+                        rc = WEXITSTATUS(wstatus);
+                    else
+                        rc = -1;
+                }
+            }
+            posix_spawn_file_actions_destroy(&actions);
+            return rc;
+        }
+
+        void *compile_or_get_symbol(const string &tag_prefix, const string &src,
+                                    const char *symbol_name)
+        {
+            string cache_key;
+            cache_key.reserve(tag_prefix.size() + std::strlen(symbol_name) + src.size() + 2);
+            cache_key += tag_prefix;
+            cache_key.push_back('\0');
+            cache_key += symbol_name;
+            cache_key.push_back('\0');
+            cache_key += src;
+
             std::lock_guard<std::mutex> lock(lib_mutex);
-            auto found = lib_cache.find(src);
-            if (found != lib_cache.end()) return found->second.launch;
+            auto found = lib_cache.find(cache_key);
+            if (found != lib_cache.end()) return found->second.symbol;
 
             Toolchain &tc = toolchain();
-            if (!tc.ready) { lib_cache[src] = KernelLib(); return nullptr; }
+            if (!tc.ready) { lib_cache[cache_key] = KernelLib(); return nullptr; }
 
             string tag = hex64(fnv1a(src));
-            string base = cache_path + "/jit/acl_asc_" + tag;
+            string base = cache_path + "/jit/" + tag_prefix + "_" + tag;
             string cc = base + ".cc";
             string so = base + ".so";
 
@@ -813,46 +869,57 @@ namespace jittor
             }
             if (!reusable)
             {
-                string cc_tmp = cc + ".tmp" + S((int)getpid());
-                string so_tmp = so + ".tmp" + S((int)getpid());
+                const unsigned long long tid_hash =
+                    static_cast<unsigned long long>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+                string uniq = S((int)getpid()) + "_" + hex64(tid_hash);
+                string cc_tmp = cc + ".tmp" + uniq;
+                string so_tmp = so + ".tmp" + uniq;
+                string log = base + ".log." + uniq;
                 jit_compiler::write(cc_tmp, src);
-                string log = base + ".log";
                 string cmd = "\"" + tc.ccec + "\"" + tc.flags + " \"" + cc_tmp
-                    + "\" -o \"" + so_tmp + "\"" + tc.link
-                    + " > \"" + log + "\" 2>&1";
-                LOGvvv << "AscendC fusion compile:" << cmd;
-                int status = std::system(cmd.c_str());
+                    + "\" -o \"" + so_tmp + "\"" + tc.link;
+                LOGvvv << "AscendC compile:" << cmd;
+                int status = spawn_shell_to_log(cmd, log);
                 if (status != 0 || !jit_compiler::file_exist(so_tmp))
                 {
-                    LOGw << "AscendC fusion: ccec failed (" << status
-                         << "), keeping the per-node path for this group; see"
+                    LOGw << "AscendC compile: ccec failed (" << status
+                         << "), keeping fallback path; see"
                          << log << "and" << cc_tmp;
                     std::remove(so_tmp.c_str());
-                    lib_cache[src] = KernelLib();
+                    lib_cache[cache_key] = KernelLib();
                     return nullptr;
                 }
+                // Publish .cc before .so so concurrent readers checking both
+                // files never observe a published .so without its matching .cc.
                 std::rename(cc_tmp.c_str(), cc.c_str());
                 std::rename(so_tmp.c_str(), so.c_str());
+                std::remove(log.c_str());
             }
 
             void *handle = dlopen(so.c_str(), RTLD_NOW | RTLD_LOCAL);
             if (!handle)
             {
-                LOGw << "AscendC fusion: dlopen failed:" << dlerror();
-                lib_cache[src] = KernelLib();
+                LOGw << "AscendC compile: dlopen failed:" << dlerror();
+                lib_cache[cache_key] = KernelLib();
                 return nullptr;
             }
-            LaunchFn fn = (LaunchFn)dlsym(handle, "jt_asc_launch");
-            if (!fn)
+            void *sym = dlsym(handle, symbol_name);
+            if (!sym)
             {
-                LOGw << "AscendC fusion: jt_asc_launch missing in" << so;
+                LOGw << "AscendC compile:" << symbol_name << "missing in" << so;
                 dlclose(handle);
-                lib_cache[src] = KernelLib();
+                lib_cache[cache_key] = KernelLib();
                 return nullptr;
             }
-            KernelLib lib{handle, fn};
-            lib_cache[src] = lib;
-            return fn;
+            KernelLib lib{handle, sym};
+            lib_cache[cache_key] = lib;
+            return sym;
+        }
+
+        LaunchFn build_or_get(const string &src)
+        {
+            return reinterpret_cast<LaunchFn>(
+                compile_or_get_symbol("acl_asc", src, "jt_asc_launch"));
         }
 
         // ---- analysis -----------------------------------------------------
@@ -1216,6 +1283,27 @@ namespace jittor
 
     int64 acl_ascendc_fused_count() { return fused_count; }
     int64 acl_ascendc_fused_node_count() { return fused_node_count; }
+
+    void *acl_compile_ascendc_kernel(const string &tag_prefix, const string &src,
+                                     const char *symbol_name)
+    {
+        return compile_or_get_symbol(tag_prefix, src, symbol_name);
+    }
+
+    int acl_ascendc_vector_cores()
+    {
+        return vector_cores();
+    }
+
+    void acl_ascendc_maybe_sync()
+    {
+        if (!runtime_device_state().sync_run)
+            return;
+        auto status = aclrtSynchronizeStream(aclstream);
+        if (status != ACL_SUCCESS)
+            LOGf << "AscendC kernel: aclrtSynchronizeStream failed, return code"
+                 << status << acl_error_to_string(status);
+    }
 
     string acl_ascendc_reject_report()
     {

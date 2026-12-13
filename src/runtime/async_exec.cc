@@ -353,7 +353,10 @@ void stop_worker() {
 // the child starts without a worker (threads do not survive a fork).
 // `subprocess.Popen` forks with the GIL held, and from a thread that may hold
 // the graph lock, so this waits with neither.
-void before_fork() { if (worker->thread) wait_for_worker_unlocked(); }
+void before_fork() {
+    if (!worker->thread || async_tls.is_worker) return;
+    wait_for_worker_unlocked();
+}
 void in_child() {
     worker = new Worker();
     placement->pinned = -2;

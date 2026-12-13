@@ -181,6 +181,7 @@ namespace jittor
     void acl_scalar_cache_release_retired()
     {
         scalar_host_cache().release_retired();
+        acl_binary_scalar_pool_release_retired();
     }
 
     unordered_map<uint32, string> opname_map = {
@@ -560,6 +561,7 @@ namespace jittor
         }
         SmallVector<Var *, 32> internal_vars;
         SmallVector<int, 32> var_outdeg;
+        SmallVector<int, 32> var_producer;
         SmallVector<uint8_t, 32> var_alloced;
         SmallOpQueue queue;
 
@@ -593,6 +595,7 @@ namespace jittor
                                     vid = static_cast<int>(internal_vars.size());
                                     internal_vars.push_back(out);
                                     var_outdeg.push_back(0);
+                                    var_producer.push_back(u);
                                     var_alloced.push_back(0);
                                 }
                             }
@@ -604,11 +607,250 @@ namespace jittor
                 }
             }
         }
+
+        // Fold (1) ArrayOp(host scalar) -> [BroadcastToOp] -> BinaryOp into a
+        // direct CANN scalar binary launch (aclnnAdds/Subs/Muls/Divs/*Scalar),
+        // and (2) internal BroadcastToOp(1-elem) -> BinaryOp into direct 1-elem
+        // broadcasting, avoiding H2D scalar copies and HBM aclnnExpand passes.
+        struct ScalarBinaryFold
+        {
+            bool active = false;
+            int tensor_port = 0;
+            int bcast_op = -1;
+            int array_op = -1;
+            NanoString eff_ns = ns_add;
+        };
+        struct BcastBinaryFold
+        {
+            bool active = false;
+            int folded_port = -1;
+            int bcast_op = -1;
+            Var *scalar_src = nullptr;
+        };
+        SmallVector<ScalarBinaryFold, 32> scalar_folds;
+        SmallVector<BcastBinaryFold, 32> bcast_folds;
+        SmallVector<uint8_t, 32> skip_op;
+        SmallVector<uint8_t, 32> bcast_used_by_fold2;
+        scalar_folds.reserve(len);
+        bcast_folds.reserve(len);
+        skip_op.reserve(len);
+        bcast_used_by_fold2.reserve(len);
+        for (int i = 0; i < len; ++i)
+        {
+            scalar_folds.push_back(ScalarBinaryFold{});
+            bcast_folds.push_back(BcastBinaryFold{});
+            skip_op.push_back(0);
+            bcast_used_by_fold2.push_back(0);
+        }
+
+        auto scalar_binary_eff_ns = [](NanoString ns, int scalar_port, NanoString dtype,
+                                       NanoString out_dtype, NanoString &eff) -> bool {
+            if (dtype != ns_float32 && dtype != ns_int32 && dtype != ns_int64)
+                return false;
+            if (ns == ns_add || ns == ns_multiply)
+            {
+                if (out_dtype != dtype) return false;
+                eff = ns;
+                return true;
+            }
+            if (ns == ns_subtract)
+            {
+                if (scalar_port != 1 || out_dtype != dtype) return false;
+                eff = ns_subtract;
+                return true;
+            }
+            if (ns == ns_divide)
+            {
+                if (scalar_port != 1 || dtype != ns_float32 || out_dtype != dtype) return false;
+                eff = ns_divide;
+                return true;
+            }
+            if (out_dtype != ns_bool) return false;
+            if (ns == ns_equal || ns == ns_not_equal) { eff = ns; return true; }
+            if (ns == ns_less) { eff = scalar_port == 1 ? ns_less : ns_greater; return true; }
+            if (ns == ns_less_equal) { eff = scalar_port == 1 ? ns_less_equal : ns_greater_equal; return true; }
+            if (ns == ns_greater) { eff = scalar_port == 1 ? ns_greater : ns_less; return true; }
+            if (ns == ns_greater_equal) { eff = scalar_port == 1 ? ns_greater_equal : ns_less_equal; return true; }
+            return false;
+        };
+
+        auto is_fused_output = [&](Var *v) -> bool {
+            for (auto *o : op->outputs())
+                if (o == v) return true;
+            return false;
+        };
+
+        for (int u = 0; u < len; ++u)
+        {
+            if (!ops[u]->is_op(op_ids::binary())) continue;
+            auto *bop = static_cast<BinaryOp *>(ops[u]);
+            if (bop->z->shape.size() == 0) continue;
+            // Fold 1: host-known scalar ArrayOp (-> optional BroadcastToOp) -> BinaryOp
+            for (int sp = 1; sp >= 0; --sp)
+            {
+                Var *sv = sp == 1 ? bop->y : bop->x;
+                Var *tv = sp == 1 ? bop->x : bop->y;
+                if (tv == sv || tv->shape != bop->z->shape || tv->dtype() != sv->dtype())
+                    continue;
+                NanoString eff = ns_add;
+                if (!scalar_binary_eff_ns(bop->ns, sp, tv->dtype(), bop->z->dtype(), eff))
+                    continue;
+                const int vid = find_internal_var(sv);
+                if (vid < 0) continue;
+                const int prod = var_producer[vid];
+                int bc_idx = -1;
+                int arr_idx = -1;
+                if (ops[prod]->is_op(op_ids::broadcast_to()))
+                {
+                    auto *bc = static_cast<BroadcastToOp *>(ops[prod]);
+                    if (bc->inputs().size() != 1 || bc->x->num != 1 || bc->x->dtype() != sv->dtype())
+                        continue;
+                    const int vid2 = find_internal_var(bc->x);
+                    if (vid2 >= 0 && ops[var_producer[vid2]]->is_op(op_ids::array()))
+                    {
+                        bc_idx = prod;
+                        arr_idx = var_producer[vid2];
+                    }
+                }
+                else if (ops[prod]->is_op(op_ids::array()))
+                {
+                    arr_idx = prod;
+                }
+                if (arr_idx >= 0)
+                {
+                    auto *aop = static_cast<ArrayOp *>(ops[arr_idx]);
+                    if (aop->output->num == 1 && aop->host_value_known()
+                        && aop->output->dtype() == tv->dtype())
+                    {
+                        scalar_folds[u] = ScalarBinaryFold{true, 1 - sp, bc_idx, arr_idx, eff};
+                        break;
+                    }
+                }
+            }
+            if (scalar_folds[u].active) continue;
+            // Fold 2: internal 1-element BroadcastToOp -> BinaryOp
+            for (int fp = 1; fp >= 0; --fp)
+            {
+                Var *bv = fp == 1 ? bop->y : bop->x;
+                Var *tv = fp == 1 ? bop->x : bop->y;
+                if (tv == bv || tv->shape != bop->z->shape) continue;
+                const int vid = find_internal_var(bv);
+                if (vid < 0) continue;
+                const int prod = var_producer[vid];
+                if (!ops[prod]->is_op(op_ids::broadcast_to())) continue;
+                auto *bc = static_cast<BroadcastToOp *>(ops[prod]);
+                if (bc->inputs().size() == 1 && !bc->z->mem_ptr && !is_fused_output(bc->z)
+                    && bc->x->num == 1 && bc->x->is_contiguous()
+                    && bc->x->dtype() == bc->z->dtype())
+                {
+                    bcast_folds[u] = BcastBinaryFold{true, fp, prod, bc->x};
+                    break;
+                }
+            }
+        }
+
+        // Elide internal BroadcastToOps when all consumers fold them uniformly.
+        for (int bi = 0; bi < len; ++bi)
+        {
+            if (!ops[bi]->is_op(op_ids::broadcast_to()) || out_edges[bi].empty()) continue;
+            auto *bc = static_cast<BroadcastToOp *>(ops[bi]);
+            if (bc->inputs().size() != 1 || bc->z->mem_ptr || is_fused_output(bc->z))
+            {
+                for (int c : out_edges[bi])
+                    if (bcast_folds[c].active && bcast_folds[c].bcast_op == bi)
+                        bcast_folds[c].active = false;
+                continue;
+            }
+            bool all_fold1 = true;
+            bool all_fold2 = true;
+            for (int c : out_edges[bi])
+            {
+                if (!(scalar_folds[c].active && scalar_folds[c].bcast_op == bi))
+                    all_fold1 = false;
+                if (!(bcast_folds[c].active && bcast_folds[c].bcast_op == bi))
+                    all_fold2 = false;
+            }
+            if (all_fold1)
+            {
+                skip_op[bi] = 1;
+            }
+            else if (all_fold2)
+            {
+                skip_op[bi] = 1;
+                bcast_used_by_fold2[bi] = 1;
+                const int xvid = find_internal_var(bc->x);
+                if (xvid >= 0)
+                    var_outdeg[xvid] += static_cast<int>(out_edges[bi].size()) - 1;
+            }
+            else
+            {
+                // Partially folded BroadcastToOp still runs; keep its Fold-2
+                // consumers reading bc->z so lifetime accounting stays simple.
+                for (int c : out_edges[bi])
+                    if (bcast_folds[c].active && bcast_folds[c].bcast_op == bi)
+                        bcast_folds[c].active = false;
+            }
+        }
+
+        // Elide internal ArrayOps when all consumers fold their host scalar.
+        for (int ai = 0; ai < len; ++ai)
+        {
+            if (!ops[ai]->is_op(op_ids::array()) || out_edges[ai].empty()) continue;
+            auto *aop = static_cast<ArrayOp *>(ops[ai]);
+            if (aop->output->mem_ptr || is_fused_output(aop->output)) continue;
+            bool all_folded = true;
+            for (int c : out_edges[ai])
+            {
+                const bool via_bcast = skip_op[c] && !bcast_used_by_fold2[c];
+                const bool direct = scalar_folds[c].active
+                    && scalar_folds[c].array_op == ai
+                    && scalar_folds[c].bcast_op == -1;
+                if (!via_bcast && !direct)
+                {
+                    all_folded = false;
+                    break;
+                }
+            }
+            if (all_folded)
+                skip_op[ai] = 1;
+        }
+
         for (int i = 0; i < len; ++i)
         {
             if (op_indeg[i] == 0)
                 queue.push(ops[i]);
         }
+
+        auto release_consumed_var = [&](Var *v) {
+            const int vid = find_internal_var(v);
+            if (vid >= 0 && --var_outdeg[vid] == 0 && var_alloced[vid])
+            {
+                var_alloced[vid] = 0;
+                free_var_mem(v);
+            }
+        };
+        auto alloc_outputs = [&](Op *target) {
+            for (auto out : target->outputs())
+            {
+                if (out->mem_ptr)
+                    continue;
+                int vid = find_internal_var(out);
+                if (vid < 0)
+                {
+                    vid = static_cast<int>(internal_vars.size());
+                    internal_vars.push_back(out);
+                    var_outdeg.push_back(0);
+                    var_producer.push_back(-1);
+                    var_alloced.push_back(1);
+                }
+                else
+                {
+                    var_alloced[vid] = 1;
+                }
+                INTERNAL_ASSERT(out->alloc(runtime_executor().allocator))
+                    << "ACL fused output allocation returned no storage";
+            }
+        };
 
         int total = 0;
         dispatch_acl_checked(fused_acl_unsupported(ops), [&]
@@ -619,36 +861,80 @@ namespace jittor
                 auto *current_op = queue.front();
                 queue.pop();
                 const int cur_idx = find_op_idx(current_op);
+                for (int next_idx : out_edges[cur_idx])
+                {
+                    if (--op_indeg[next_idx] == 0)
+                        queue.push(ops[next_idx]);
+                }
+                if (skip_op[cur_idx])
+                {
+                    if (!bcast_used_by_fold2[cur_idx])
+                    {
+                        for (auto *in : current_op->inputs())
+                            release_consumed_var(in);
+                    }
+                    continue;
+                }
+                if (scalar_folds[cur_idx].active)
+                {
+                    const auto &sf = scalar_folds[cur_idx];
+                    auto *bop = static_cast<BinaryOp *>(current_op);
+                    Var *tv = sf.tensor_port == 0 ? bop->x : bop->y;
+                    auto *aop = static_cast<ArrayOp *>(ops[sf.array_op]);
+                    ASSERT(tv->mem_ptr)
+                        << "current fused scalar-binary input is not allocated:"
+                        << current_op->name() << tv;
+                    alloc_outputs(current_op);
+                    AclExecutionRunner<BinaryScalarOpRunner, false> runner;
+                    runner.op_ns = sf.eff_ns;
+                    if (sf.eff_ns == ns_add) runner.name = "Adds";
+                    else if (sf.eff_ns == ns_subtract) runner.name = "Subs";
+                    else if (sf.eff_ns == ns_multiply) runner.name = "Muls";
+                    else if (sf.eff_ns == ns_divide) runner.name = "Divs";
+                    else if (sf.eff_ns == ns_less) runner.name = "LtScalar";
+                    else if (sf.eff_ns == ns_less_equal) runner.name = "LeScalar";
+                    else if (sf.eff_ns == ns_greater) runner.name = "GtScalar";
+                    else if (sf.eff_ns == ns_greater_equal) runner.name = "GeScalar";
+                    else if (sf.eff_ns == ns_equal) runner.name = "EqScalar";
+                    else if (sf.eff_ns == ns_not_equal) runner.name = "NeScalar";
+                    runner.scalar_dtype = aop->output->dtype();
+                    std::memcpy(runner.scalar_bytes, aop->ptr<void>(), aop->output->dsize());
+                    runner.jt_name = bop->name();
+                    runner.add(tv, true);
+                    runner.add(bop->z, false);
+                    runner.run();
+                    for (auto *in : current_op->inputs())
+                        release_consumed_var(in);
+                    continue;
+                }
+                if (bcast_folds[cur_idx].active)
+                {
+                    const auto &bf = bcast_folds[cur_idx];
+                    auto *bop = static_cast<BinaryOp *>(current_op);
+                    Var *in0 = bf.folded_port == 0 ? bf.scalar_src : bop->x;
+                    Var *in1 = bf.folded_port == 1 ? bf.scalar_src : bop->y;
+                    ASSERT(in0->mem_ptr && in1->mem_ptr)
+                        << "current fused broadcast-binary input is not allocated:"
+                        << current_op->name();
+                    alloc_outputs(current_op);
+                    AclExecutionRunner<BinaryOpRunner> runner;
+                    runner.add(in0, true);
+                    runner.add(in1, true);
+                    runner.add(bop->z, false);
+                    runner.name = fused_acl_name(current_op);
+                    runner.jt_name = bop->name();
+                    runner.run();
+                    release_consumed_var(in0);
+                    release_consumed_var(in1);
+                    continue;
+                }
                 for (auto in : current_op->inputs())
                 {
                     ASSERT(in->mem_ptr)
                         << "current fused operator input is not allocated:"
                         << current_op->name() << in;
                 }
-                for (auto out : current_op->outputs())
-                {
-                    if (out->mem_ptr)
-                        continue;
-                    int vid = find_internal_var(out);
-                    if (vid < 0)
-                    {
-                        vid = static_cast<int>(internal_vars.size());
-                        internal_vars.push_back(out);
-                        var_outdeg.push_back(0);
-                        var_alloced.push_back(1);
-                    }
-                    else
-                    {
-                        var_alloced[vid] = 1;
-                    }
-                    INTERNAL_ASSERT(out->alloc(runtime_executor().allocator))
-                        << "ACL fused output allocation returned no storage";
-                }
-                for (int next_idx : out_edges[cur_idx])
-                {
-                    if (--op_indeg[next_idx] == 0)
-                        queue.push(ops[next_idx]);
-                }
+                alloc_outputs(current_op);
                 if (current_op->is_op(op_ids::contiguous()))
                 {
                     AclExecutionRunner<UnaryOpRunner> runner;
@@ -1087,7 +1373,37 @@ namespace jittor
              // here as one node and leave as one launch. Both runners call
              // their aclnn entry point directly and never read the registry
              // iterator, hence UsesRegistry=false.
-             if (_op->a->shape.size() == 2)
+             if (!_op->c->num) return;
+             if (!_op->bias.empty())
+             {
+                 const int64_t k_dim = _op->trans_a ? _op->a->shape[0] : _op->a->shape[1];
+                 if (k_dim == 0)
+                 {
+                     // Empty contraction (M x 0) @ (0 x N) + bias == broadcast(bias, [M, N]).
+                     AclExecutionRunner<ExpandOpRunner> runner;
+                     runner.name = "Expand";
+                     runner.jt_name = "expand";
+                     NanoVector xshape;
+                     xshape.push_back(1);
+                     xshape.push_back(_op->c->shape[1]);
+                     runner.setInputShapeOverride(xshape, 1u, 0u);
+                     runner.add(_op->bias[0], true);
+                     runner.add(_op->c, false);
+                     runner.run();
+                     return;
+                 }
+                 AclExecutionRunner<AddmmOpRunner, false> runner;
+                 runner.jt_name = "addmm";
+                 runner.cube_math_type = cube_math_type;
+                 runner.trans_a = _op->trans_a;
+                 runner.trans_b = _op->trans_b;
+                 runner.add(_op->a, true);
+                 runner.add(_op->b, true);
+                 runner.add(_op->bias[0], true);
+                 runner.add(_op->c, false);
+                 runner.run();
+             }
+             else if (_op->a->shape.size() == 2)
              {
                  AclExecutionRunner<MatMulOpRunner, false> runner;
                  runner.jt_name = _op->trans_b ? "matmul_trans_1"

@@ -9,6 +9,7 @@
 #include "core/common.h"
 #include "core/op.h"
 #include "acl_jittor.h"
+#include "acl_runtime.h"
 #include "ops/composite/random_op.h"
 #include "ops/reduce_op.h"
 #include "ops/binary_op.h"
@@ -69,6 +70,110 @@ namespace jittor
         acl_check_fp32_cube(cube_math_type, in_[0]->dtype(), "MatMul");
         ret = aclnnMatmulGetWorkspaceSize(inputTensors[0], inputTensors[1], outputTensors[0], cube_math_type, &workspaceSize, &executor);
         launch(ret, aclnnMatmul, true);
+    }
+
+    namespace
+    {
+        struct AddmmUnitFloat16
+        {
+            uint16_t bits = 0x3c00; // IEEE binary16 1.0
+        };
+
+        template <typename T, aclDataType DType>
+        struct AddmmUnitScalarHolder
+        {
+            T value;
+            aclScalar *scalar = nullptr;
+            AddmmUnitScalarHolder() : value{}
+            {
+                scalar = aclCreateScalar(&value, DType);
+            }
+            ~AddmmUnitScalarHolder()
+            {
+                if (scalar && acl_backend_is_alive()) aclDestroyScalar(scalar);
+            }
+        };
+
+        template <>
+        AddmmUnitScalarHolder<float, ACL_FLOAT>::AddmmUnitScalarHolder() : value(1.0f)
+        {
+            scalar = aclCreateScalar(&value, ACL_FLOAT);
+        }
+
+        static aclScalar *addmm_unit_scalar(NanoString dtype)
+        {
+            if (dtype == ns_float16)
+            {
+                static AddmmUnitScalarHolder<AddmmUnitFloat16, ACL_FLOAT16> holder;
+                return holder.scalar;
+            }
+            static AddmmUnitScalarHolder<float, ACL_FLOAT> holder;
+            return holder.scalar;
+        }
+    } // namespace
+
+    AddmmOpRunner::AddmmOpRunner() : BaseOpRunner("Addmm") {}
+
+    void AddmmOpRunner::setupInputDesc()
+    {
+        CHECK(in_.size() == 3);
+        inputShapes.resize(3);
+        inputTensors.resize(3, nullptr);
+        for (size_t idx = 0; idx < 2; ++idx)
+        {
+            auto &shape = inputShapes[idx];
+            const auto &var_shape = in_[idx]->shape;
+            shape.resize(var_shape.size());
+            for (int j = 0; j < var_shape.size(); ++j)
+                shape[j] = var_shape[j];
+            const bool is_trans = (idx == 0 && trans_a) || (idx == 1 && trans_b);
+            auto status = is_trans
+                ? AcquireFakeTransAclTensor(scratch->descriptors, shape, in_[idx]->mem_ptr,
+                                            in_[idx]->size, get_dtype(in_[idx]->dtype()),
+                                            &inputTensors[idx], use_nchw, in_[idx])
+                : AcquireAclTensor(scratch->descriptors, shape, in_[idx]->mem_ptr,
+                                   in_[idx]->size, get_dtype(in_[idx]->dtype()),
+                                   &inputTensors[idx], use_nchw, in_[idx]);
+            if (status != ACL_SUCCESS)
+                LOGf << name << ": input tensor creation failed. ERROR:" << status;
+        }
+        // Describe 1-D bias [N] as 2-D [1, N] without copying: CANN 9.1.0's
+        // FP32 aclnnAddmm takes a fast cube-epilogue path for [1, N] and a
+        // ~5x slower fallback for 1-D [N] on wide GEMMs (e.g. 256x4096x4096).
+        Var *bias = in_[2];
+        CHECK(bias->shape.size() == 1);
+        inputShapes[2] = {1, bias->shape[0]};
+        if (bias->is_contiguous())
+        {
+            auto status = AcquireAclTensor(scratch->descriptors, inputShapes[2],
+                                           bias->mem_ptr, bias->size,
+                                           get_dtype(bias->dtype()), &inputTensors[2],
+                                           use_nchw, nullptr);
+            if (status != ACL_SUCCESS)
+                LOGf << name << ": bias tensor creation failed. ERROR:" << status;
+        }
+        else
+        {
+            int64_t strides[2] = {0, bias->storage_stride(0)};
+            int64_t packed_storage = bias->storage_span_bytes() / bias->dsize();
+            inputTensors[2] = aclCreateTensor(
+                inputShapes[2].data(), 2, get_dtype(bias->dtype()),
+                strides, 0, ACL_FORMAT_ND, &packed_storage, 1, bias->mem_ptr);
+            if (!inputTensors[2])
+                LOGf << name << ": strided bias tensor creation failed.";
+        }
+    }
+
+    void AddmmOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        acl_check_fp32_cube(cube_math_type, in_[0]->dtype(), "Addmm");
+        aclScalar *one = addmm_unit_scalar(in_[0]->dtype());
+        if (!one) LOGf << name << ": failed to create unit scalar";
+        ret = aclnnAddmmGetWorkspaceSize(
+            inputTensors[2], inputTensors[0], inputTensors[1],
+            one, one, outputTensors[0], cube_math_type,
+            &workspaceSize, &executor);
+        launch(ret, aclnnAddmm, true);
     }
 
     PackedMatMulOpRunner::PackedMatMulOpRunner() : BaseOpRunner("PackedMatMul") {}

@@ -112,8 +112,8 @@ namespace jittor
     // the `array` op wrote.
     static inline bool is_scalar_expansion(Var *v)
     {
-        return v && v->num > 1 && !v->is_contiguous() &&
-               v->storage_span_bytes() == v->dsize();
+        return v && ((v->num > 1 && !v->is_contiguous() && v->storage_span_bytes() == v->dsize())
+                     || (v->num == 1 && v->is_contiguous() && v->shape.size() == 0));
     }
 
     // Common functionality for adding input/output variables
@@ -195,10 +195,9 @@ namespace jittor
         {
             inputTensors[idx] = nullptr;
             // A collapsed input is described as a contiguous one-element
-            // tensor, so it must not carry the expanded var as its storage --
-            // apply_storage_strides would put the stride-0 view back.
-            const bool collapsed = inputShapes[idx].size() == 1 && inputShapes[idx][0] == 1
-                                   && in_[idx]->num > 1;
+            // tensor, so it must not carry the expanded/rank-0 var as its
+            // storage -- apply_storage_strides expects matching logical rank.
+            const bool collapsed = collapse && is_scalar_expansion(in_[idx]);
             auto ret = AcquireAclTensor(scratch->descriptors, inputShapes[idx], in_[idx]->mem_ptr, in_[idx]->size, get_dtype(in_[idx]->dtype()), &inputTensors[idx], use_nchw, (collapsed || flattened) ? nullptr : in_[idx]);
             if (ret != ACL_SUCCESS) LOGf << name << ": input tensor creation failed. ERROR:" << ret;
         }

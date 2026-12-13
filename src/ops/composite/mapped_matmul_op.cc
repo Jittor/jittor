@@ -12,9 +12,11 @@ namespace jittor {
 #ifndef JIT
 
 static auto make_mapped_matmul =
-    op_constructor<VarPtr, Var*, Var*, bool, bool, bool>("mapped_matmul");
+    op_constructor<VarPtr, Var*, Var*, bool, bool, bool, vector<Var*>&&>("mapped_matmul");
+static auto make_reduce_mask =
+    op_constructor<VarPtr, Var*, NanoString, uint, uint>("reduce");
 
-MappedMatmulOp::MappedMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b, bool allow_reduced_precision) : a(a), b(b), trans_a(trans_a), trans_b(trans_b), allow_reduced_precision(allow_reduced_precision) {
+MappedMatmulOp::MappedMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b, bool allow_reduced_precision, vector<Var*>&& bias) : a(a), b(b), bias(bias), trans_a(trans_a), trans_b(trans_b), allow_reduced_precision(allow_reduced_precision) {
     set_flag(OpFlags::_cuda, 1);
     set_flag(OpFlags::_cpu, 0);
     set_flag(OpFlags::_manual_set_vnbb);
@@ -26,6 +28,13 @@ MappedMatmulOp::MappedMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b, bool 
     USER_CHECK(a->dtype() == b->dtype())
         << "mapped_matmul operands must have the same dtype, but got a:"
         << a->dtype() << "b:" << b->dtype();
+    USER_CHECK(this->bias.size() <= 1)
+        << "mapped_matmul accepts at most one bias tensor";
+    if (!this->bias.empty()) {
+        USER_CHECK(this->bias[0]->dtype() == a->dtype())
+            << "mapped_matmul bias dtype must match operands, got bias:"
+            << this->bias[0]->dtype() << "and a:" << a->dtype();
+    }
     // Both transposed is unreachable, not merely unsupported: a forward is
     // built with at most one transpose and the gradient below preserves that.
     // Saying so here keeps a backend descriptor -- which can present exactly
@@ -37,19 +46,21 @@ MappedMatmulOp::MappedMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b, bool 
 }
 
 VarPtr MappedMatmulOp::grad(Var* out, Var* dout, Var* v, int v_index) {
-    // c = A @ B with A = op(a) and B = op(b); dA = dout @ B^T and
-    // dB = A^T @ dout, and a transposed operand receives the transpose of its
-    // own gradient. Written back in the pre-transpose layout, so no transpose
-    // node is introduced, and with the reduced-precision setting of the
-    // forward rather than of whenever the backward is built.
+    // c = A @ B (+ bias) with A = op(a) and B = op(b); dA = dout @ B^T,
+    // dB = A^T @ dout, and dbias = sum(dout, dim=0). A transposed operand
+    // receives the transpose of its own gradient in pre-transpose layout, and
+    // with the reduced-precision setting of the forward.
+    if (v_index == 2) {
+        return make_reduce_mask(dout, ns_add, 1u, 0u);
+    }
     if (v_index == 0) {
         if (trans_a)
-            return make_mapped_matmul(b, dout, trans_b, 1, allow_reduced_precision);
-        return make_mapped_matmul(dout, b, 0, trans_b^1, allow_reduced_precision);
+            return make_mapped_matmul(b, dout, trans_b, 1, allow_reduced_precision, {});
+        return make_mapped_matmul(dout, b, 0, trans_b^1, allow_reduced_precision, {});
     }
     if (trans_b)
-        return make_mapped_matmul(dout, a, 1, trans_a, allow_reduced_precision);
-    return make_mapped_matmul(a, dout, trans_a^1, 0, allow_reduced_precision);
+        return make_mapped_matmul(dout, a, 1, trans_a, allow_reduced_precision, {});
+    return make_mapped_matmul(a, dout, trans_a^1, 0, allow_reduced_precision, {});
 }
 
 void MappedMatmulOp::infer_shape() {
@@ -72,6 +83,12 @@ void MappedMatmulOp::infer_shape() {
         << "mapped_matmul contracted dims must be equal, but got" << m << "and" << m_
         << "for a:" << a->shape << "b:" << b->shape
         << "with trans_a:" << trans_a << "trans_b:" << trans_b;
+    if (!bias.empty()) {
+        USER_CHECK(adim == 2)
+            << "mapped_matmul with bias requires 2-D operands, got rank" << adim;
+        USER_CHECK(bias[0]->shape.size() == 1 && bias[0]->shape[0] == k)
+            << "mapped_matmul bias must have shape [" << k << "], got" << bias[0]->shape;
+    }
     NanoVector shape;
     for (uint i = 0; i + 2 < adim; i++) {
         USER_CHECK(a->shape[i] == b->shape[i])
@@ -95,6 +112,7 @@ void MappedMatmulOp::jit_prepare(JK& jk) {
     // us/launch for a 32x32 product), so the launch census is free.
     jk << "«T:" << a->dtype() << "«R:" << a->shape.size()
        << "«Ta:" << (trans_a ? 'T' : 'N') << "«Tb:" << (trans_b ? 'T' : 'N');
+    if (!bias.empty()) jk << "«B:1";
 }
 
 #else

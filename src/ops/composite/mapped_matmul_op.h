@@ -31,6 +31,9 @@ namespace jittor {
 struct MappedMatmulOp : Op {
     static constexpr uint32 backend_mask = OpBackendAccelerator;
     Var* a, * b, * c;
+    // Optional 1-D bias [out_features] folded into the 2-D GEMM epilogue
+    // (aclnnAddmm on ACL). Empty for a plain matrix product.
+    vector<Var*> bias;
     // c = op(a) @ op(b), where op transposes the last two axes of an operand.
     // At most one of the two: the descriptors these backends build present a
     // single operand transposed, and the gradient below never asks for both.
@@ -43,7 +46,7 @@ struct MappedMatmulOp : Op {
     // differentiates rather than whatever the flag says when it is built.
     bool allow_reduced_precision;
 
-    MappedMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b, bool allow_reduced_precision);
+    MappedMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b, bool allow_reduced_precision, vector<Var*>&& bias={});
 
     const char* name() const override { return "mapped_matmul"; }
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;
