@@ -92,6 +92,7 @@ constexpr int kFastDeviceSlots = 64;
 std::atomic<bool> backend_ready{false};
 std::atomic<int> ready_device_count{0};
 std::atomic<void*> fast_compute_stream[kFastDeviceSlots];
+std::atomic<uint64_t> touched_device_mask{0};
 
 // With exactly one visible ACL device the current device cannot move.
 // aclrtSetDevice rejects any index at or above the visible count, so every
@@ -152,7 +153,13 @@ void initialize_locked() {
             int device = initial_device(count);
             check_acl(aclrtSetDevice(device), "aclrtSetDevice");
             owner.touched.insert(device);
+            if (unsigned(device) < 64u)
+                touched_device_mask.fetch_or(1ull << device, std::memory_order_release);
             runtime_device_state().current_device = runtime_device_state().device_id = device;
+            if (count == 1) {
+                device_cache.device = device;
+                device_cache.epoch = device_epoch.load(std::memory_order_acquire);
+            }
         }
         owner.initialized = true;
         publish_fast_state(true, owner.count);
@@ -171,13 +178,37 @@ void validate_device(int device) {
 
 template<class Function>
 void on_device(int device, Function&& function) {
+    // Lock-free single-device fast path: when only one visible device exists,
+    // this thread has confirmed its context for the current epoch, and the
+    // device is already recorded in `touched`, neither the context nor
+    // `touched` can change until shutdown bumps device_epoch.
+    const uint32_t epoch = device_epoch.load(std::memory_order_acquire);
+    if (device == 0
+            && backend_ready.load(std::memory_order_acquire)
+            && device_cache.epoch == epoch && device_cache.device == 0
+            && ready_device_count.load(std::memory_order_relaxed) == 1
+            && (touched_device_mask.load(std::memory_order_acquire) & 1ull)) {
+        function();
+        return;
+    }
+    const uint32_t sampled_epoch = device_epoch.load(std::memory_order_acquire);
     validate_device(device);
     int32_t previous = -1;
     check_acl(aclrtGetDevice(&previous), "aclrtGetDevice");
     if (previous != device) check_acl(aclrtSetDevice(device), "aclrtSetDevice");
-    {
+    if (unsigned(device) >= 64u
+            || !(touched_device_mask.load(std::memory_order_acquire) & (1ull << device))) {
         std::lock_guard<std::recursive_mutex> guard(state().mutex);
         state().touched.insert(device);
+        if (unsigned(device) < 64u)
+            touched_device_mask.fetch_or(1ull << device, std::memory_order_release);
+    }
+    if (device == 0
+            && backend_ready.load(std::memory_order_acquire)
+            && ready_device_count.load(std::memory_order_relaxed) == 1
+            && device_epoch.load(std::memory_order_acquire) == sampled_epoch) {
+        device_cache.device = 0;
+        device_cache.epoch = sampled_epoch;
     }
     try {
         function();
@@ -216,6 +247,7 @@ void check_callback_failure() {
 int device_count() { initialize(); return ready_device_count.load(std::memory_order_relaxed); }
 
 void set_device(int device) {
+    const uint32_t sampled_epoch = device_epoch.load(std::memory_order_acquire);
     validate_device(device);
     int32_t previous = -1;
     // A thread that has never bound a device has no context, and asking which
@@ -228,9 +260,18 @@ void set_device(int device) {
     if (previous != device) check_acl(aclrtSetDevice(device), "aclrtSetDevice");
     auto& runtime = runtime_device_state();
     runtime.current_device = runtime.device_id = device;
-    {
+    if (unsigned(device) >= 64u
+            || !(touched_device_mask.load(std::memory_order_acquire) & (1ull << device))) {
         std::lock_guard<std::recursive_mutex> guard(state().mutex);
         state().touched.insert(device);
+        if (unsigned(device) < 64u)
+            touched_device_mask.fetch_or(1ull << device, std::memory_order_release);
+    }
+    if (backend_ready.load(std::memory_order_acquire)
+            && ready_device_count.load(std::memory_order_relaxed) == 1
+            && device_epoch.load(std::memory_order_acquire) == sampled_epoch) {
+        device_cache.device = device;
+        device_cache.epoch = sampled_epoch;
     }
     if (previous == device) return;
     try {
@@ -251,6 +292,10 @@ void validate_stream(BackendStream stream) {
     initialize();
     USER_CHECK(stream.device.backend == BackendId::Acl && stream.handle)
         << "Expected an ACL stream";
+    const int dev = stream.device.index;
+    if (unsigned(dev) < unsigned(kFastDeviceSlots)
+            && fast_compute_stream[dev].load(std::memory_order_acquire) == stream.handle)
+        return;
     std::lock_guard<std::recursive_mutex> guard(state().mutex);
     auto found = state().streams.find(static_cast<aclrtStream>(stream.handle));
     USER_CHECK(found != state().streams.end() && found->second.device == stream.device.index)
@@ -310,9 +355,10 @@ std::atomic<int> live_graphs{0};
 
 // The last graph gone: what was kept for the recordings can go too.
 void graph_gone() {
-    if (live_graphs.fetch_sub(1) != 1) return;
+    if (live_graphs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
     acl_workspace_release_retired();
     acl_scalar_cache_release_retired();
+    acl_foreach_coefficients_release_retired();
 }
 
 bool graph_capture_begin(int device) {
@@ -328,7 +374,7 @@ bool graph_capture_begin(int device) {
     });
     // Counted from the start of the recording: what the recording reads has
     // to be kept from then on.
-    if (started) live_graphs.fetch_add(1);
+    if (started) live_graphs.fetch_add(1, std::memory_order_acq_rel);
     return started;
 }
 
@@ -372,20 +418,32 @@ void synchronize_stream(BackendStream stream) {
 
 void destroy_stream(BackendStream stream) {
     validate_stream(stream);
-    synchronize_stream(stream);
-    on_device(stream.device.index, [&] {
+    bool subscribed = false;
+    uint64_t reporter_id = 0;
+    {
         std::lock_guard<std::recursive_mutex> guard(state().mutex);
         auto found = state().streams.find(static_cast<aclrtStream>(stream.handle));
-        if (found->second.subscribed) {
-            auto& reporter = *state().reporters.at(stream.device.index);
-            check_acl(aclrtUnSubscribeReport(reporter.id, static_cast<aclrtStream>(stream.handle)), "aclrtUnSubscribeReport");
-        }
-        check_acl(aclrtDestroyStream(static_cast<aclrtStream>(stream.handle)), "aclrtDestroyStream");
-        state().streams.erase(found);
+        USER_CHECK(found != state().streams.end() && found->second.device == stream.device.index)
+            << "ACL stream handle is not active on device" << stream.device.index;
+        subscribed = found->second.subscribed;
+        if (subscribed) reporter_id = state().reporters.at(stream.device.index)->id;
+        // Unpublish before draining or destroying so no concurrent lock-free
+        // validate_stream/compute_stream caller can observe the dying handle.
         auto compute = state().compute.find(stream.device.index);
-        if (compute != state().compute.end() && compute->second == stream.handle)
+        if (compute != state().compute.end() && compute->second == stream.handle) {
+            if (unsigned(stream.device.index) < unsigned(kFastDeviceSlots))
+                fast_compute_stream[stream.device.index].store(nullptr, std::memory_order_release);
             state().compute.erase(compute);
+        }
+        state().streams.erase(found);
+    }
+    on_device(stream.device.index, [&] {
+        check_acl(aclrtSynchronizeStream(static_cast<aclrtStream>(stream.handle)), "aclrtSynchronizeStream");
+        if (subscribed)
+            check_acl(aclrtUnSubscribeReport(reporter_id, static_cast<aclrtStream>(stream.handle)), "aclrtUnSubscribeReport");
+        check_acl(aclrtDestroyStream(static_cast<aclrtStream>(stream.handle)), "aclrtDestroyStream");
     });
+    check_callback_failure();
 }
 
 void* create_event(int device, bool timing) {
@@ -882,9 +940,11 @@ int acl_runtime_current_device() {
     // lock-free initialize() plus the authoritative aclrtGetDevice. Around a
     // dozen callers ask this per ACL operator (the allocator, the executor,
     // mallocWorkSpace, acl_workspace_address and acl_current_stream).
-    const uint32_t epoch = device_epoch.load(std::memory_order_relaxed);
+    const uint32_t epoch = device_epoch.load(std::memory_order_acquire);
     auto& cache = device_cache;
-    if (cache.epoch == epoch) return cache.device;
+    if (cache.epoch == epoch && backend_ready.load(std::memory_order_acquire))
+        return cache.device;
+    const uint32_t sampled_epoch = device_epoch.load(std::memory_order_acquire);
     initialize();
     const int count = ready_device_count.load(std::memory_order_relaxed);
     if (!count) return -1;
@@ -900,15 +960,21 @@ int acl_runtime_current_device() {
         if (device < 0) device = 0;
         check_acl(aclrtSetDevice(device), "aclrtSetDevice");
     }
-    if (count == 1) {
+    if (count == 1
+            && backend_ready.load(std::memory_order_acquire)
+            && device_epoch.load(std::memory_order_acquire) == sampled_epoch) {
         cache.device = device;
-        cache.epoch = epoch;
+        cache.epoch = sampled_epoch;
     }
     return device;
 }
 
 aclrtStream acl_current_stream() {
     return static_cast<aclrtStream>(compute_stream(acl_runtime_current_device()));
+}
+
+bool acl_backend_is_alive() noexcept {
+    return backend_ready.load(std::memory_order_acquire);
 }
 
 int acl_live_graphs() { return live_graphs.load(std::memory_order_acquire); }
@@ -925,9 +991,10 @@ void shutdown_acl_backend() noexcept {
         // takes the locked path again and raises on the shut-down check.
         publish_fast_state(false, 0);
         forget_fast_compute_streams();
+        touched_device_mask.store(0, std::memory_order_release);
         // Retires every thread's cached device, so a post-shutdown query goes
         // back through initialize() and raises there.
-        device_epoch.fetch_add(1, std::memory_order_relaxed);
+        device_epoch.fetch_add(1, std::memory_order_acq_rel);
     }
     bool drained = true;
     for (const auto& stream : owner->streams) {

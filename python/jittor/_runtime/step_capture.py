@@ -166,7 +166,7 @@ def _remember_folded_leaves(entries):
 
 
 def _input_storage_version(value):
-    if value.placement_backend == 1:
+    if value.placement_backend > 0:
         return tuple(value._step_guarded_storage_version())
     return ()
 
@@ -638,7 +638,7 @@ def _replayed_result(value, sources):
 
 class _Capture:
     __slots__ = ("inputs", "host_inputs", "outputs", "template", "roots", "state",
-                 "state_lists", "prologue", "guards", "leaf_ptr_guards", "signature", "refused", "random",
+                 "state_lists", "prologue", "guards", "fast_module_modes", "leaf_ptr_guards", "signature", "refused", "random",
                  "frozen_random", "exact", "graph_bytes", "published_gradients",
                  "gradient_leaves", "differentiable_leaves", "dynamic_prefix",
                  "shape_dependencies", "pending_roots", "folded_leaves", "extra_folded_leaves",
@@ -650,6 +650,7 @@ class _Capture:
     def __init__(self):
         self.prologue = []
         self.guards = []
+        self.fast_module_modes = ()
         self.leaf_ptr_guards = None
         self.refused = None
         self.random = None
@@ -1407,9 +1408,10 @@ class StepCapture:
             cap.mutated_inputs = tuple((arg_idx, old) for arg_idx, _, _, old, _ in mutated_arg_records)
             cap.non_input_leaves = mutated_non_input_leaves
         fast_modes, custom_modes = _collect_captured_modules(self._fn, args, kwargs)
-        if fast_modes or custom_modes:
+        cap.fast_module_modes = fast_modes
+        if custom_modes:
             cap.guards.append((
-                lambda _f=fast_modes, _c=custom_modes: _module_modes_unchanged(_f, _c),
+                lambda _c=custom_modes: _module_modes_unchanged((), _c),
                 True,
             ))
         # What the step reads that asks for a gradient besides its inputs --
@@ -1527,6 +1529,8 @@ class StepCapture:
                     return "a mutated caller argument aliases another argument"
                 if any(_vars_alias_storage(caller_var, leaf) for leaf in cap.non_input_leaves):
                     return "a mutated caller argument aliases captured state"
+        if cap.fast_module_modes and not _module_modes_unchanged(cap.fast_module_modes, ()):
+            return "a value the step baked in has changed"
         for read, value in cap.guards:
             if read() != value:
                 return "a value the step baked in has changed"
@@ -1582,7 +1586,14 @@ class StepCapture:
                 _core._preserve_step_readers(cap.state_lists[1])
             finally:
                 jt.flags.keep_graph = before
-        protected_base = list(cap.inputs) + list(cap.state_lists[0]) + list(cap.state_lists[1])
+        out_ids = {id(o) for o in cap.outputs}
+        protected_base = (
+            list(cap.inputs)
+            + list(cap.state_lists[0])
+            + list(cap.state_lists[1])
+            + ([h for h, _, _ in cap.folded_leaves] if cap.folded_leaves else [])
+            + [r for r in cap.roots if id(r) not in out_ids]
+        )
         direct_ptrs = []
         outs = []
         for idx, o in enumerate(cap.outputs):
@@ -1872,7 +1883,8 @@ class StepCapture:
             cap.differentiable_leaves if cap.differentiable_leaves else None,
             self._graph_out, output_kind,
             obj_args_arg, scalar_guards_arg, leaf_ptr_guards_arg,
-            self._direct_out_state)
+            self._direct_out_state,
+            cap.fast_module_modes if cap.fast_module_modes else None)
         if cap_obj is not None:
             self._fast_replay = cap_obj
             self._fast_replay_output_kind = output_kind

@@ -217,6 +217,36 @@ namespace jittor
         return *tensor == nullptr ? ACL_ERROR_FAILURE : ACL_SUCCESS;
     }
 
+    aclError AcquireFakeTransAclTensor(std::vector<aclTensor *> &pool,
+                                       std::vector<int64_t> &shape, void *deviceAddr, int64_t size,
+                                       aclDataType dataType, aclTensor **tensor, bool use_nchw, const Var* storage)
+    {
+        AclTensorLayout layout;
+        describe_tensor(shape.data(), shape.size(), use_nchw, storage, layout);
+        int n = shape.size();
+        if (n > 1)
+        {
+            std::swap(shape[n - 1], shape[n - 2]);
+            std::swap(layout.strides[n - 1], layout.strides[n - 2]);
+        }
+        *tensor = nullptr;
+        while (!shape.empty() && !pool.empty()) {
+            aclTensor* recycled = pool.back();
+            pool.pop_back();
+            auto status = aclInitTensor(recycled, shape.data(), shape.size(), dataType,
+                                        layout.strides, 0, layout.format,
+                                        layout.storage_dims, layout.storage_rank, deviceAddr);
+            if (status == ACL_SUCCESS) {
+                *tensor = recycled;
+                return ACL_SUCCESS;
+            }
+            aclDestroyTensor(recycled);
+        }
+        *tensor = aclCreateTensor(shape.data(), shape.size(), dataType, layout.strides, 0,
+                                  layout.format, layout.storage_dims, layout.storage_rank, deviceAddr);
+        return *tensor == nullptr ? ACL_ERROR_FAILURE : ACL_SUCCESS;
+    }
+
     void RecycleAclTensor(std::vector<aclTensor *> &pool, aclTensor *tensor)
     {
         if (!tensor) return;

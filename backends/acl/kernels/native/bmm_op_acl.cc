@@ -41,37 +41,45 @@ namespace jittor
     // than in the Python builder keeps the reshape out of the graph entirely.
     static void collapse_batch_dims(std::vector<int64_t> &shape)
     {
-        if (shape.size() <= 3) return;
+        const size_t rank = shape.size();
+        if (rank <= 3) return;
         int64_t batch = 1;
-        for (size_t i = 0; i + 2 < shape.size(); i++) batch *= shape[i];
-        std::vector<int64_t> folded{batch, shape[shape.size() - 2], shape[shape.size() - 1]};
-        shape.swap(folded);
+        for (size_t i = 0; i + 2 < rank; i++) batch *= shape[i];
+        const int64_t m = shape[rank - 2];
+        const int64_t n = shape[rank - 1];
+        shape.resize(3);
+        shape[0] = batch;
+        shape[1] = m;
+        shape[2] = n;
     }
 
     void BatchMatMulOpRunner::setupInputDesc()
     {
         auto input_num = in_.size();
-        for (int input_idx = 0; input_idx < input_num; input_idx++)
+        inputShapes.resize(input_num);
+        for (size_t input_idx = 0; input_idx < input_num; input_idx++)
         {
-            std::vector<int64_t> shape;
-            for (int j = 0; j < in_[input_idx]->shape.size(); j++)
+            auto &shape = inputShapes[input_idx];
+            const auto &var_shape = in_[input_idx]->shape;
+            shape.resize(var_shape.size());
+            for (int j = 0; j < var_shape.size(); j++)
             {
-                shape.push_back(in_[input_idx]->shape[j]);
+                shape[j] = var_shape[j];
             }
             collapse_batch_dims(shape);
-            inputShapes.push_back(shape);
         }
-        for (int idx = 0; idx < input_num; idx++)
+        inputTensors.resize(input_num, nullptr);
+        for (size_t idx = 0; idx < input_num; idx++)
         {
-            inputTensors.push_back(nullptr);
+            inputTensors[idx] = nullptr;
             if ((jt_name == "bmm_trans_1" && idx == 1) || (jt_name == "bmm_trans_0" && idx == 0))
             {
-                auto ret = CreateFakeTransAclTensor(inputShapes[idx], in_[idx]->mem_ptr, in_[idx]->size, get_dtype(in_[idx]->dtype()), &inputTensors[idx], use_nchw, in_[idx]);
+                auto ret = AcquireFakeTransAclTensor(scratch->descriptors, inputShapes[idx], in_[idx]->mem_ptr, in_[idx]->size, get_dtype(in_[idx]->dtype()), &inputTensors[idx], use_nchw, in_[idx]);
                 if (ret != ACL_SUCCESS) LOGf << name << ": transposed input tensor creation failed. ERROR:" << ret;
             }
             else
             {
-                auto ret = CreateAclTensor(inputShapes[idx], in_[idx]->mem_ptr, in_[idx]->size, get_dtype(in_[idx]->dtype()), &inputTensors[idx], use_nchw, in_[idx]);
+                auto ret = AcquireAclTensor(scratch->descriptors, inputShapes[idx], in_[idx]->mem_ptr, in_[idx]->size, get_dtype(in_[idx]->dtype()), &inputTensors[idx], use_nchw, in_[idx]);
                 if (ret != ACL_SUCCESS) LOGf << name << ": input tensor creation failed. ERROR:" << ret;
             }
         }
@@ -79,22 +87,25 @@ namespace jittor
     void BatchMatMulOpRunner::setupOutputDesc()
     {
         auto output_num = out_.size();
-        for (int output_idx = 0; output_idx < output_num; output_idx++)
+        outputShapes.resize(output_num);
+        for (size_t output_idx = 0; output_idx < output_num; output_idx++)
         {
-            std::vector<int64_t> shape;
-            for (int j = 0; j < out_[output_idx]->shape.size(); j++)
+            auto &shape = outputShapes[output_idx];
+            const auto &var_shape = out_[output_idx]->shape;
+            shape.resize(var_shape.size());
+            for (int j = 0; j < var_shape.size(); j++)
             {
-                shape.push_back(out_[output_idx]->shape[j]);
+                shape[j] = var_shape[j];
             }
             collapse_batch_dims(shape);
-            outputShapes.push_back(shape);
         }
-        for (int idx = 0; idx < output_num; idx++)
+        outputTensors.resize(output_num, nullptr);
+        for (size_t idx = 0; idx < output_num; idx++)
         {
-            outputTensors.push_back(nullptr);
-            auto ret = CreateAclTensor(outputShapes[idx], out_[idx]->mem_ptr, out_[idx]->size,
-                                       get_dtype(out_[idx]->dtype()), &outputTensors[idx],
-                                       use_nchw, out_[idx]);
+            outputTensors[idx] = nullptr;
+            auto ret = AcquireAclTensor(scratch->descriptors, outputShapes[idx], out_[idx]->mem_ptr, out_[idx]->size,
+                                        get_dtype(out_[idx]->dtype()), &outputTensors[idx],
+                                        use_nchw, out_[idx]);
             if (ret != ACL_SUCCESS) LOGf << name << ": output tensor creation failed. ERROR:" << ret;
         }
     }

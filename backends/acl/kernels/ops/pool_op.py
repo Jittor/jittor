@@ -36,6 +36,81 @@ def _output_size_fn():
 #: key from a freshly built attribute mapping on every call; a pooling geometry
 #: is fixed by the module that owns it, so a keyed lookup answers instead.
 _POOL_PROGRAMS = {}
+_POOL_GRAD_PROGRAMS = {}
+_ORIG_ACL_EMIT = acl_emit
+_ORIG_FUNCTION = getattr(jt, "Function", None)
+
+_MAXPOOL_GRAD_PREFIX = """
+// aclop
+MaxpoolBackwardOpRunner op;
+op.add(dout, true);
+op.add(in0, true);
+op.add(pout1, true);
+op.add(out0, false);
+"""
+
+_AVGPOOL_GRAD_PREFIX = """
+// aclop
+AvgpoolBackwardOpRunner op;
+op.add(dout, true);
+op.add(in0, true);
+op.add(out0, false);
+"""
+
+
+def _pool_grad_program(name, kernel, stride, padding, dilation, ceil_mode,
+                       count_include_pad):
+    key = (name, kernel, stride, padding, dilation, ceil_mode, count_include_pad)
+    program = _POOL_GRAD_PROGRAMS.get(key)
+    if program is None:
+        attributes = {
+            "kernel_size": [kernel[0], kernel[1]],
+            "poolStrides": [stride[0], stride[1]],
+            "poolPads": [padding[0], padding[1]],
+            "poolDilations": [dilation[0], dilation[1]],
+            "poolCeil": ceil_mode,
+            "countIncludePad": count_include_pad,
+        }
+        if name == "Maxpool":
+            backward = code_program([
+                _MAXPOOL_GRAD_PREFIX,
+                attribute_program("MaxpoolBackward", attributes),
+                "\nop.run();\n",
+            ])
+            program = acl_program(
+                "Maxpool", 1, 2, attributes=attributes, cuda_grad_src=[backward],
+            )
+        else:
+            backward = code_program([
+                _AVGPOOL_GRAD_PREFIX,
+                attribute_program("AvgpoolBackward", attributes),
+                "\nop.run();\n",
+            ])
+            program = acl_program(
+                "Avgpool", 1, 1, attributes=attributes, cuda_grad_src=[backward],
+            )
+        _POOL_GRAD_PROGRAMS[key] = program
+    return program
+
+
+def _pool_fast_call(pool, input):
+    if acl_emit is not _ORIG_ACL_EMIT or getattr(jt, "Function", None) is not _ORIG_FUNCTION:
+        return None
+    runner = "Maxpool" if pool.op == "maximum" else "Avgpool"
+    if not kernel_available(runner):
+        return None
+    output_size = _output_size_fn()
+    in_shape = input.shape
+    oh = output_size(in_shape[-2], pool.kernel_size[0], pool.stride[0],
+                     pool.padding[0], pool.ceil_mode)
+    ow = output_size(in_shape[-1], pool.kernel_size[1], pool.stride[1],
+                     pool.padding[1], pool.ceil_mode)
+    output_shape = (in_shape[0], in_shape[1], oh, ow)
+    prog = _pool_grad_program(runner, *pool._geometry())
+    if runner == "Maxpool":
+        return acl_emit(prog, [input], [input.dtype, "int32"],
+                        [output_shape, output_shape])[0]
+    return acl_emit(prog, [input], [input.dtype], [output_shape])[0]
 
 
 def _pool_program(name, input_count, output_count, kernel, stride, padding,
@@ -100,6 +175,14 @@ class PoolACL(jt.Function):
     def _geometry(self):
         return (self.kernel_size, self.stride, self.padding, self.dilation,
                 bool(self.ceil_mode), bool(self.count_include_pad))
+
+    def __call__(self, input):
+        fast = globals().get("_pool_fast_call")
+        if fast is not None and not self.return_indices and self.op in ("maximum", "mean"):
+            out = fast(self, input)
+            if out is not None:
+                return out
+        return super().__call__(input)
 
     def execute(self, input):
         output_size = _output_size_fn()

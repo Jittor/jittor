@@ -19,11 +19,18 @@ import warnings
 from copy import deepcopy
 
 
+_NATIVE_DISPATCH_CONTEXT = dispatch_context
+_EFFECTIVE_DEVICE_FAST = getattr(jt.core, "_effective_device_fast", None)
+
+
 def _grad_matches_param(p, g):
     if not isinstance(g, jt.Var) or g.shape != p.shape:
         return False
-    if p.placement_backend >= 0 and g.placement_backend == p.placement_backend and g.device_id == p.device_id:
+    pb = p.placement_backend
+    if pb >= 0 and g.placement_backend == pb and g.device_id == p.device_id:
         return True
+    if _EFFECTIVE_DEVICE_FAST is not None and dispatch_context is _NATIVE_DISPATCH_CONTEXT:
+        return _EFFECTIVE_DEVICE_FAST(g) == _EFFECTIVE_DEVICE_FAST(p)
     return _effective_device(g) == _effective_device(p)
 
 def _param_requires_grad(p):
@@ -143,6 +150,8 @@ def _effective_device(var):
     Vars follow the dispatch table rather than temporary host staging
     (``migrate_to_cpu()``), matching graph construction and execution.
     """
+    if _EFFECTIVE_DEVICE_FAST is not None and dispatch_context is _NATIVE_DISPATCH_CONTEXT:
+        return _EFFECTIVE_DEVICE_FAST(var)
     backend = var.placement_backend
     if backend == 0:
         return -1

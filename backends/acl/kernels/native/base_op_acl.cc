@@ -8,6 +8,7 @@
 #include "core/common.h"
 #include "core/op.h"
 #include "acl_jittor.h"
+#include "acl_runtime.h"
 #include "ops/composite/random_op.h"
 #include "ops/reduce_op.h"
 #include "ops/binary_op.h"
@@ -38,10 +39,37 @@ namespace jittor
         // another runner's executeOp therefore holds a different block.
         constexpr size_t kMaxPooledScratch = 32;
 
+        void destroy_scratch(AclRunnerScratch *scratch) noexcept
+        {
+            if (!scratch)
+                return;
+            if (acl_backend_is_alive())
+            {
+                for (aclTensor *desc : scratch->descriptors)
+                {
+                    if (desc)
+                        aclDestroyTensor(desc);
+                }
+            }
+            scratch->descriptors.clear();
+            delete scratch;
+        }
+
+        struct ThreadScratchPool
+        {
+            std::vector<AclRunnerScratch *> pool;
+            ~ThreadScratchPool()
+            {
+                for (AclRunnerScratch *scratch : pool)
+                    destroy_scratch(scratch);
+                pool.clear();
+            }
+        };
+
         std::vector<AclRunnerScratch *> &scratch_pool()
         {
-            static thread_local std::vector<AclRunnerScratch *> pool;
-            return pool;
+            static thread_local ThreadScratchPool holder;
+            return holder.pool;
         }
     }
 
@@ -67,14 +95,14 @@ namespace jittor
             auto &pool = scratch_pool();
             if (pool.size() >= kMaxPooledScratch)
             {
-                delete scratch;
+                destroy_scratch(scratch);
                 return;
             }
             pool.push_back(scratch);
         }
         catch (...)
         {
-            delete scratch;
+            destroy_scratch(scratch);
         }
     }
 
@@ -251,7 +279,7 @@ namespace jittor
     }
 
     void BaseOpRunner::launch(aclnnStatus workspace_ret,
-                              const AclExecuteLauncher &launcher,
+                              AclExecuteLauncher launcher,
                               bool synchronize)
     {
         checkRet(workspace_ret);

@@ -14,6 +14,11 @@ from ._amp import bias_for_compute_dtype
 from ._parallel_linear import try_parallel_linear
 from .matrix import _bfloat16_matmul_accumulator, _check_matmul_shapes
 
+_IS_CUDA_BUILD = bool(getattr(jt.compiler, "is_cuda", False))
+_ORIG_LT_LINEAR_CUDA = _lt_linear_cuda
+_ORIG_LT_LINEAR_CAPTURE_CUDA = _lt_linear_capture_cuda
+_ORIG_LT_LINEAR_TRAIN_CUDA = _lt_linear_train_cuda
+
 
 def linear(x, weight, bias=None):
     """Return ``x * weight.T`` with an optional bias."""
@@ -28,31 +33,32 @@ def linear(x, weight, bias=None):
 
 def _unpacked_linear(x, weight, bias):
     if bias is not None:
-        # cuBLASLt folds the bias into the GEMM's epilogue, which is the same
-        # one-rounding order the bf16 accumulator below exists to preserve:
-        # for a bf16 product that path is six operators (a cast of the bias, a
-        # matmul, an add and a cast back, plus contiguity), and this is one.
-        # Diffusers' own Linear reaches this function directly, so the module
-        # below is not where the fold has to live.
-        fast = _lt_linear_cuda(x, weight, bias)
-        if fast is not None:
-            return fast
-        if (jt.flags.no_grad and not jt.flags.amp_reg
-                and isinstance(x, jt.Var) and isinstance(weight, jt.Var)
-                and isinstance(bias, jt.Var)
-                and x.ndim >= 3 and not x._storage_is_contiguous()
-                and weight._storage_is_contiguous() and bias._storage_is_contiguous()
-                and len(weight.shape) == 2 and int(x.shape[-1]) == int(weight.shape[1])
-                and dtype_name(x.dtype) in ("float16", "bfloat16", "float32")
-                and dispatch_context(x, weight).backend == "cuda"):
-            # A rank>=3 non-contiguous activation (e.g. permute().reshape())
-            # has to be materialized dense before cuBLAS anyway; doing so here
-            # lets cuBLASLt fold the bias and FP32 accumulator into one kernel
-            # instead of falling back to separate matmul + cast + add + cast.
-            fast = _lt_linear_cuda(x.contiguous(), weight, bias)
+        if _IS_CUDA_BUILD or _lt_linear_cuda is not _ORIG_LT_LINEAR_CUDA:
+            # cuBLASLt folds the bias into the GEMM's epilogue, which is the same
+            # one-rounding order the bf16 accumulator below exists to preserve:
+            # for a bf16 product that path is six operators (a cast of the bias, a
+            # matmul, an add and a cast back, plus contiguity), and this is one.
+            # Diffusers' own Linear reaches this function directly, so the module
+            # below is not where the fold has to live.
+            fast = _lt_linear_cuda(x, weight, bias)
             if fast is not None:
                 return fast
-    elif jt.flags.keep_graph == 2:
+            if (jt.flags.no_grad and not jt.flags.amp_reg
+                    and isinstance(x, jt.Var) and isinstance(weight, jt.Var)
+                    and isinstance(bias, jt.Var)
+                    and x.ndim >= 3 and not x._storage_is_contiguous()
+                    and weight._storage_is_contiguous() and bias._storage_is_contiguous()
+                    and len(weight.shape) == 2 and int(x.shape[-1]) == int(weight.shape[1])
+                    and dtype_name(x.dtype) in ("float16", "bfloat16", "float32")
+                    and dispatch_context(x, weight).backend == "cuda"):
+                # A rank>=3 non-contiguous activation (e.g. permute().reshape())
+                # has to be materialized dense before cuBLAS anyway; doing so here
+                # lets cuBLASLt fold the bias and FP32 accumulator into one kernel
+                # instead of falling back to separate matmul + cast + add + cast.
+                fast = _lt_linear_cuda(x.contiguous(), weight, bias)
+                if fast is not None:
+                    return fast
+    elif jt.flags.keep_graph == 2 and (_IS_CUDA_BUILD or _lt_linear_capture_cuda is not _ORIG_LT_LINEAR_CAPTURE_CUDA):
         fast = _lt_linear_capture_cuda(x, weight)
         if fast is not None:
             return fast
@@ -77,9 +83,10 @@ def _unpacked_linear(x, weight, bias):
         return accumulator_kernel(x, weight, bias)
     # A large training product on CUDA: its GEMMs picked by timing, and the
     # bias gradient computed by the weight gradient's where that pays.
-    fast = _lt_linear_train_cuda(x, weight, bias)
-    if fast is not None:
-        return fast
+    if _IS_CUDA_BUILD or _lt_linear_train_cuda is not _ORIG_LT_LINEAR_TRAIN_CUDA:
+        fast = _lt_linear_train_cuda(x, weight, bias)
+        if fast is not None:
+            return fast
     x = jt.nn.matmul_transpose(x, weight, _op="linear", _names=("input", "weight"))
     if bias is None:
         return x

@@ -687,13 +687,17 @@ void finish_step_readouts(const vector<VarHolder*>& roots) {
 bool try_stage_cuda_step_inputs(const vector<VarHolder*>& targets,
                                 const vector<VarHolder*>& sources, bool resolve_pending) {
     if (!runtime_flag_no_grad() || targets.size() != sources.size()
-            || state_capture_active() || graph_capture_active())
+            || state_capture_active() || graph_capture_active()
+            || !runtime_use_cuda() || !backend_graph_supported())
         return false;
     if (targets.empty()) return true;
 
+    const BackendId backend = accelerator_backend_id();
+    if (backend == BackendId::Cpu) return false;
+
     async_exec_wait();
     ExecutorEntryScope entry;
-    const Device device{BackendId::Cuda, current_device()};
+    const Device device{backend, current_device()};
     auto ready_on_device = [device](Var* value) {
         if (!value->is_finished() || !value->is_contiguous() || !value->size
                 || !value->mem_ptr || !value->allocator

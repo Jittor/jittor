@@ -18,6 +18,8 @@ from .hooks import _ModuleBackwardHooks, _RemovableHandle, grad_hooker
 #: can be imported at the top.
 _FLAGS = None
 _auto_replay_for = None
+_try_fast_auto_replay = None
+_NO_AUTO_FAST = None
 
 
 class _ModuleCallState:
@@ -457,15 +459,23 @@ class Module:
             # imported while jittor itself is still being built up.
             import jittor
             flags = globals()["_FLAGS"] = jittor.flags
-            globals()["_auto_replay_for"] = \
-                __import__("jittor._runtime.graph_replay", fromlist=["x"]).auto_replay_for
+            gr_mod = __import__("jittor._runtime.graph_replay", fromlist=["x"])
+            globals()["_auto_replay_for"] = gr_mod.auto_replay_for
+            globals()["_try_fast_auto_replay"] = gr_mod.try_fast_auto_replay
+            globals()["_NO_AUTO_FAST"] = gr_mod._NO_AUTO_FAST
         # The depth is kept with the policy off too: submodules at depth 1
         # are what the native module call takes without the Python dispatch
         # (see `shortcut` in py_module_call.cc), and with the depth left at 0
         # every one of BERT-base's 218 module calls went through it: its
         # inference graph took 4.1 ms of host time to build, 3.6 with the
         # depth kept.
-        replay = _auto_replay_for(self, args, kw) if flags.auto_graph_replay else None
+        if flags.auto_graph_replay:
+            fast_res = _try_fast_auto_replay(self, args, kw)
+            if fast_res is not _NO_AUTO_FAST:
+                return fast_res
+            replay = _auto_replay_for(self, args, kw)
+        else:
+            replay = None
         _CALL_STATE.depth = 1
         try:
             if replay is not None:

@@ -754,6 +754,11 @@ class _ProductOfOperands(jt.Function):
         return da, db
 
 
+_WRAP_MAPPED_MATMUL_OPERAND_GRADS = getattr(
+    jt.core, "_wrap_mapped_matmul_operand_grads", None
+)
+
+
 def _keep_operand_grads(a, b, aa, bb, product):
     """``product`` (a GEMM of ``aa``/``bb``) with its gradient routed to
     ``a``/``b`` when an operand was replaced by its transpose base."""
@@ -761,6 +766,10 @@ def _keep_operand_grads(a, b, aa, bb, product):
         return product
     if ((aa is a or a.is_stop_grad()) and (bb is b or b.is_stop_grad())):
         return product
+    if _WRAP_MAPPED_MATMUL_OPERAND_GRADS is not None:
+        wrapped = _WRAP_MAPPED_MATMUL_OPERAND_GRADS(product, a, b, aa, bb)
+        if wrapped is not None:
+            return wrapped
     wrapped = _ProductOfOperands(a, b, product)(a, b)
     if wrapped.placement_backend == 1 and wrapped.ndim == 3 and _jittor_dtype_name(product.dtype) == "float32":
         from jittor.backends.cuda.kernels.nn.batched_matmul_cuda import (

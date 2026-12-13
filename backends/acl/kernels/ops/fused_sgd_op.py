@@ -20,16 +20,20 @@ def _with_storage(tensor):
 def fused_sgd_acl(parameters, velocities, gradients, lr, momentum,
                   weight_decay, dampening, nesterov, step=1):
     count = len(parameters)
-    if count == 0 or any(len(values) != count for values in (velocities, gradients)):
+    if count == 0 or len(velocities) != count or len(gradients) != count:
         raise ValueError("fused SGD TensorLists must have one or more entries")
+    f32 = jt.float32
     for parameter, velocity, gradient in zip(parameters, velocities, gradients):
-        tensors = (parameter, velocity, gradient)
-        if any(list(tensor.shape) != list(parameter.shape) for tensor in tensors):
+        p_shape = parameter.shape
+        if velocity.shape != p_shape or gradient.shape != p_shape:
             raise ValueError("fused SGD tensors must have identical shapes")
-        if any(_jittor_dtype_name(tensor.dtype) != _jittor_dtype_name(parameter.dtype)
-               for tensor in tensors):
-            raise TypeError("fused SGD tensors must have identical dtypes")
-        if _jittor_dtype_name(parameter.dtype) != "float32":
+        p_dtype = parameter.dtype
+        if velocity.dtype != p_dtype or gradient.dtype != p_dtype:
+            p_name = _jittor_dtype_name(p_dtype)
+            if (_jittor_dtype_name(velocity.dtype) != p_name
+                    or _jittor_dtype_name(gradient.dtype) != p_name):
+                raise TypeError("fused SGD tensors must have identical dtypes")
+        if p_dtype != f32 and _jittor_dtype_name(p_dtype) != "float32":
             raise TypeError("fused SGD on ACL requires float32 tensors")
     if not jt.flags.use_acl:
         raise RuntimeError("fused SGD ACL op requires the ACL backend")

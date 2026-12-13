@@ -44,5 +44,9 @@ namespace jittor
                               const std::vector<int64_t> &shape, void *deviceAddr, int64_t size,
                               aclDataType dataType, aclTensor **tensor, bool use_nchw = false,
                               const Var* storage = nullptr);
+    aclError AcquireFakeTransAclTensor(std::vector<aclTensor *> &pool,
+                                       std::vector<int64_t> &shape, void *deviceAddr, int64_t size,
+                                       aclDataType dataType, aclTensor **tensor, bool use_nchw = false,
+                                       const Var* storage = nullptr);
     void RecycleAclTensor(std::vector<aclTensor *> &pool, aclTensor *tensor);
 }

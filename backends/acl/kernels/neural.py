@@ -39,10 +39,34 @@ def _dtype_in(value, names):
     return str(dtype) in names or _jittor_dtype_name(dtype) in names
 
 
+def _is_real_runner(cls, suffix):
+    return isinstance(cls, type) and getattr(cls, "__module__", "").endswith(suffix)
+
+
+_ORIG_MATMUL_ACL = MatmulACL if _is_real_runner(MatmulACL, ".matmul_op") else None
+_MATMUL_ACL_FALSE = None
+_MATMUL_ACL_TRUE = None
+_ORIG_CONV_ACL = ConvACL if _is_real_runner(ConvACL, ".conv_op") else None
+_CONV_ACL = None
+_ORIG_RELU_ACL = ReLUACL if _is_real_runner(ReLUACL, ".relu_op") else None
+_RELU_ACL = None
+_ORIG_GELU_ACL = GeluACL if _is_real_runner(GeluACL, ".gelu_op") else None
+_GELU_ACL = None
+_ORIG_SOFTMAX_ACL = SoftmaxACL if _is_real_runner(SoftmaxACL, ".softmax_op") else None
+_SOFTMAX_TRY_FAST = getattr(_ORIG_SOFTMAX_ACL, "_try_fast", None)
+
+
 def conv_acl(
     x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1, *, _depthwise_fast_path=True
 ):
-    return ConvACL()(x, weight, bias, stride, padding, dilation, groups)
+    global _CONV_ACL
+    if ConvACL is _ORIG_CONV_ACL:
+        runner = _CONV_ACL
+        if runner is None:
+            runner = _CONV_ACL = ConvACL()
+    else:
+        runner = ConvACL()
+    return runner(x, weight, bias, stride, padding, dilation, groups)
 
 
 def conv3d_acl(x, weight, stride=1, padding=0, dilation=1, groups=1):
@@ -119,19 +143,32 @@ def grid_sample_acl(input, grid, mode="bilinear", padding_mode="zeros", align_co
 
 
 def matmul_acl(x1, x2, trans_a=False, trans_b=False):
+    global _MATMUL_ACL_FALSE, _MATMUL_ACL_TRUE
     if trans_a:
         x1 = _transpose_last_two(x1)
     if trans_b:
-        return MatmulACL(True)(x1, x2)
+        if MatmulACL is _ORIG_MATMUL_ACL:
+            runner = _MATMUL_ACL_TRUE
+            if runner is None:
+                runner = _MATMUL_ACL_TRUE = MatmulACL(True)
+        else:
+            runner = MatmulACL(True)
+        return runner(x1, x2)
+    if MatmulACL is _ORIG_MATMUL_ACL:
+        runner = _MATMUL_ACL_FALSE
+        if runner is None:
+            runner = _MATMUL_ACL_FALSE = MatmulACL()
+    else:
+        runner = MatmulACL()
     if x1.ndim == 1 and x2.ndim == 1:
-        return MatmulACL()(x1.reshape((1, -1)), x2.reshape((-1, 1))).reshape((1,))
+        return runner(x1.reshape((1, -1)), x2.reshape((-1, 1))).reshape((1,))
     if x1.ndim == 1:
         output_shape = x2.shape[:-2] + x2.shape[-1:]
-        return MatmulACL()(x1.reshape((1, -1)), x2).reshape(output_shape)
+        return runner(x1.reshape((1, -1)), x2).reshape(output_shape)
     if x2.ndim == 1:
         output_shape = x1.shape[:-1]
-        return MatmulACL()(x1, x2.reshape((-1, 1))).reshape(output_shape)
-    return MatmulACL()(x1, x2)
+        return runner(x1, x2.reshape((-1, 1))).reshape(output_shape)
+    return runner(x1, x2)
 
 
 def _transpose_last_two(x):
@@ -186,7 +223,14 @@ def resize_acl(input, size, mode="nearest", align_corners=False, tf_mode=False):
 
 
 def relu(x, inplace=False):
-    return ReLUACL()(x)
+    global _RELU_ACL
+    if ReLUACL is _ORIG_RELU_ACL:
+        runner = _RELU_ACL
+        if runner is None:
+            runner = _RELU_ACL = ReLUACL()
+    else:
+        runner = ReLUACL()
+    return runner(x)
 
 
 def leaky_relu(x, scale=0.01, inplace=False):
@@ -195,6 +239,7 @@ def leaky_relu(x, scale=0.01, inplace=False):
 
 def gelu_acl(x, approximate="none"):
     """CANN V2 preserves the requested exact or tanh algorithm and its gradient."""
+    global _GELU_ACL
     if approximate not in ("none", "tanh"):
         return None
     if isinstance(x, jt.Var) and _dtype_in(x, _F16_F32_BF16):
@@ -202,7 +247,13 @@ def gelu_acl(x, approximate="none"):
         # to the FP16/FP32 algorithms verified on the real ACL device.
         if approximate == "tanh" and _dtype_in(x, ("bfloat16",)):
             return None
-        return GeluACL()(x, approximate)
+        if GeluACL is _ORIG_GELU_ACL:
+            runner = _GELU_ACL
+            if runner is None:
+                runner = _GELU_ACL = GeluACL()
+        else:
+            runner = GeluACL()
+        return runner(x, approximate)
     return None
 
 
@@ -293,6 +344,10 @@ def softmax_acl(x, log=False, zero_all_neg_inf=False, dim=None):
         m = jt.max(x, dim, keepdims=True)
         shifted = x - m
         return shifted - jt.log(jt.exp(shifted).sum(dim, keepdims=True))
+    if SoftmaxACL is _ORIG_SOFTMAX_ACL and _SOFTMAX_TRY_FAST is not None:
+        fast = _SOFTMAX_TRY_FAST(x, dim)
+        if fast is not None:
+            return fast
     return SoftmaxACL()(x, dim)
 
 

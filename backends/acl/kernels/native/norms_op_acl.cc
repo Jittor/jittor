@@ -40,20 +40,23 @@ namespace jittor
         vector<aclTensor *> &tensors,
         int nchwPrefix)
     {
-        for (auto *var : vars)
+        shapes.resize(vars.size());
+        for (size_t idx = 0; idx < vars.size(); idx++)
         {
-            vector<int64_t> shape;
-            for (int j = 0; j < var->shape.size(); j++)
-                shape.push_back(var->shape[j]);
-            shapes.push_back(shape);
+            auto &shape = shapes[idx];
+            const auto &var_shape = vars[idx]->shape;
+            shape.resize(var_shape.size());
+            for (int j = 0; j < var_shape.size(); j++)
+                shape[j] = var_shape[j];
         }
-        for (int idx = 0; idx < vars.size(); idx++)
+        tensors.resize(vars.size(), nullptr);
+        for (size_t idx = 0; idx < vars.size(); idx++)
         {
-            tensors.push_back(nullptr);
+            tensors[idx] = nullptr;
             auto ret = CreateAclTensor(
                 shapes[idx], vars[idx]->mem_ptr, vars[idx]->size,
                 get_dtype(vars[idx]->dtype()), &tensors[idx],
-                idx < nchwPrefix);
+                int(idx) < nchwPrefix);
             if (ret != ACL_SUCCESS) LOGf << name << ": normalization input tensor creation failed. ERROR:" << ret;
         }
     }

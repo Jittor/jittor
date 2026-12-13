@@ -9,6 +9,7 @@
 #include <Python.h>
 #include <pystate.h>
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <cstdio>
 #include <exception>
@@ -369,33 +370,62 @@ namespace jittor
         op->do_run();
     }
 
-    static string binary_acl_name(BinaryOp *op)
+    static inline OpId optional_op_id(const char *name) {
+        return has_op(name) ? get_op_id(name) : OpId(0);
+    }
+    static inline bool matches_optional_op(const Op *op, OpId id) {
+        return id != 0 && op->is_op(id);
+    }
+    static inline OpId op_id_ternary() {
+        static const OpId id = optional_op_id("ternary");
+        return id;
+    }
+    static inline OpId op_id_fuse_transpose() {
+        static const OpId id = optional_op_id("fuse_transpose");
+        return id;
+    }
+    static inline OpId op_id_argsort() {
+        static const OpId id = optional_op_id("argsort");
+        return id;
+    }
+    static inline OpId op_id_arg_reduce() {
+        static const OpId id = optional_op_id("arg_reduce");
+        return id;
+    }
+    static inline OpId op_id_random() {
+        static const OpId id = optional_op_id("random");
+        return id;
+    }
+    static inline OpId op_id_curand_random() {
+        static const OpId id = optional_op_id("curand_random");
+        return id;
+    }
+
+    static const char *binary_acl_cstr(BinaryOp *op)
     {
-        auto found = opname_map.find(op->ns);
-        if (found == opname_map.end()) return {};
         if (op->x->dtype() == ns_bool && op->y->dtype() == ns_bool)
         {
             if (op->ns == ns_bitwise_or) return "LogicalOr";
             if (op->ns == ns_bitwise_and) return "LogicalAnd";
             if (op->ns == ns_bitwise_xor) return "LogicalXor";
         }
-        return found->second;
+        auto found = opname_map.find(op->ns);
+        return found == opname_map.end() ? nullptr : found->second.c_str();
     }
 
-    static string fused_acl_name(Op *op)
+    static const char *fused_acl_cstr(Op *op)
     {
-        const string name = op->name();
-        if (name == "contiguous") return "Cast";
-        if (name == "unary")
+        if (op->is_op(op_ids::contiguous())) return "Cast";
+        if (op->is_op(op_ids::unary()))
         {
             auto found = opname_map.find(op->ns);
-            return found == opname_map.end() ? string() : found->second;
+            return found == opname_map.end() ? nullptr : found->second.c_str();
         }
-        if (name == "binary") return binary_acl_name(static_cast<BinaryOp *>(op));
-        if (name == "ternary") return "Select";
-        if (name == "broadcast_to") return "Expand";
-        if (name == "fuse_transpose") return "Transpose";
-        if (name == "reduce")
+        if (op->is_op(op_ids::binary())) return binary_acl_cstr(static_cast<BinaryOp *>(op));
+        if (matches_optional_op(op, op_id_ternary())) return "Select";
+        if (op->is_op(op_ids::broadcast_to())) return "Expand";
+        if (matches_optional_op(op, op_id_fuse_transpose())) return "Transpose";
+        if (op->is_op(op_ids::reduce()))
         {
             if (op->ns == ns_add) return "ReduceSum";
             if (op->ns == ns_mean) return "ReduceMean";
@@ -403,10 +433,16 @@ namespace jittor
             if (op->ns == ns_minimum) return "ReduceMin";
             if (op->ns == ns_multiply) return "ReduceProd";
         }
-        return {};
+        return nullptr;
     }
 
-    static bool acl_has_dtype(NanoString dtype)
+    static string fused_acl_name(Op *op)
+    {
+        const char *name = fused_acl_cstr(op);
+        return name ? string(name) : string();
+    }
+
+    static inline bool acl_has_dtype(NanoString dtype)
     {
         return dtype == ns_bfloat16 || dtype == ns_float32 || dtype == ns_float16
             || dtype == ns_int64 || dtype == ns_int32 || dtype == ns_int8
@@ -414,76 +450,164 @@ namespace jittor
             || dtype == ns_uint32 || dtype == ns_bool || dtype == ns_complex64;
     }
 
+    static AclOpRegistry::const_iterator find_acl_registry_cstr(const char *name)
+    {
+        // Avoid constructing a temporary heap string on every check by caching
+        // the small fixed set of literal/opname_map pointers to their immutable
+        // AclOpRegistry iterators.
+        static const auto &reg = acl_op_registry();
+        static thread_local std::unordered_map<const char *, AclOpRegistry::const_iterator> cache;
+        auto hit = cache.find(name);
+        if (hit != cache.end()) return hit->second;
+        auto it = reg.find(string(name));
+        cache.emplace(name, it);
+        return it;
+    }
+
+    static string single_acl_unsupported(Op *op, AclOpRegistry::const_iterator *out_entry = nullptr,
+                                         const char **out_name = nullptr)
+    {
+        if (op->is_op(op_ids::array())) return {};
+        const char *cname = fused_acl_cstr(op);
+        if (!cname)
+            return string("unregistered fused operator variant: ") + op->name() + "/" + string(op->ns.to_cstring());
+        auto found = find_acl_registry_cstr(cname);
+        if (found == acl_op_registry().end())
+            return string("unregistered ACL launcher: ") + cname;
+        INTERNAL_ASSERT(found->second.launcher()) << "Empty registered ACL launcher:" << cname;
+        if (op->is_op(op_ids::unary()) || op->is_op(op_ids::contiguous()))
+            INTERNAL_ASSERT(found->second.supports(std::strcmp(cname, "Cast") == 0
+                ? AclOpFunctions::QueryKind::Cast : AclOpFunctions::QueryKind::Unary))
+                << "Wrong registered unary launcher signature:" << cname;
+        if (op->is_op(op_ids::binary()))
+            INTERNAL_ASSERT(found->second.supports(
+                std::strcmp(cname, "Add") == 0 || std::strcmp(cname, "Sub") == 0
+                ? AclOpFunctions::QueryKind::Add : AclOpFunctions::QueryKind::Binary))
+                << "Wrong registered binary launcher signature:" << cname;
+        for (auto *input : op->inputs())
+            if (!acl_has_dtype(input->dtype()))
+                return string(cname) + " does not support input dtype " + string(input->dtype().to_cstring());
+        for (auto *output : op->outputs())
+            if (!acl_has_dtype(output->dtype()))
+                return string(cname) + " does not support output dtype " + string(output->dtype().to_cstring());
+        if ((std::strcmp(cname, "Add") == 0 || std::strcmp(cname, "Sub") == 0)
+            && (op->input(0)->dtype() == ns_complex64
+                || op->input(1)->dtype() == ns_complex64
+                || op->output(0)->dtype() == ns_complex64))
+            return string(cname) + " has no complex alpha-scalar implementation";
+        if (out_entry) *out_entry = found;
+        if (out_name) *out_name = cname;
+        return {};
+    }
+
     static string fused_acl_unsupported(const vector<Op *> &ops)
     {
         for (auto *op : ops)
         {
-            if (op->name() == string("array")) continue;
-            const auto name = fused_acl_name(op);
-            if (name.empty()) return string("unregistered fused operator variant: ") + op->name() + "/" + string(op->ns.to_cstring());
-            auto found = acl_op_registry().find(name);
-            if (found == acl_op_registry().end()) return "unregistered ACL launcher: " + name;
-            INTERNAL_ASSERT(found->second.launcher()) << "Empty registered ACL launcher:" << name;
-            if (op->name() == string("unary") || op->name() == string("contiguous"))
-                INTERNAL_ASSERT(found->second.supports(name == "Cast"
-                    ? AclOpFunctions::QueryKind::Cast : AclOpFunctions::QueryKind::Unary))
-                    << "Wrong registered unary launcher signature:" << name;
-            if (op->name() == string("binary"))
-                INTERNAL_ASSERT(found->second.supports(name == "Add" || name == "Sub"
-                    ? AclOpFunctions::QueryKind::Add : AclOpFunctions::QueryKind::Binary))
-                    << "Wrong registered binary launcher signature:" << name;
-            for (auto *input : op->inputs())
-                if (!acl_has_dtype(input->dtype())) return name + " does not support input dtype " + string(input->dtype().to_cstring());
-            for (auto *output : op->outputs())
-                if (!acl_has_dtype(output->dtype())) return name + " does not support output dtype " + string(output->dtype().to_cstring());
-            if ((name == "Add" || name == "Sub")
-                && (op->input(0)->dtype() == ns_complex64
-                    || op->input(1)->dtype() == ns_complex64
-                    || op->output(0)->dtype() == ns_complex64))
-                return name + " has no complex alpha-scalar implementation";
+            string reason = single_acl_unsupported(op);
+            if (!reason.empty()) return reason;
         }
         return {};
     }
 
+    template<class Runner>
+    class AclResolvedRunner : public Runner
+    {
+    public:
+        using Runner::Runner;
+
+        void run_entry(AclOpRegistry::const_iterator entry)
+        {
+            try
+            {
+                this->setupInputDesc();
+                this->setupOutputDesc();
+                this->executeOp(entry);
+                this->cleanupDesc();
+            }
+            catch (...)
+            {
+                aclrtSynchronizeStream(aclstream);
+                for (auto *tensor : this->inputTensors)
+                    if (tensor) aclDestroyTensor(tensor);
+                for (auto *tensor : this->outputTensors)
+                    if (tensor) aclDestroyTensor(tensor);
+                throw;
+            }
+        }
+    };
+
+    struct SmallOpQueue
+    {
+        SmallVector<Op *, 32> buf;
+        size_t head = 0;
+        bool empty() const { return head >= buf.size(); }
+        Op *front() const { return buf[head]; }
+        void pop() { ++head; }
+        void push(Op *op) { buf.push_back(op); }
+    };
+
     static void exec_acl_sequence(Op *op, const vector<Op *> &ops)
     {
-        std::set<Var *> new_alloced;
-        map<Op *, int> op_indeg;
-        map<Var *, int> var_outdeg;
-        std::queue<Op *> queue;
-
-        for (Op *op : ops)
-            op_indeg[op] = 0;
-
-        map<Op *, vector<Op *>> out_map;
-        map<Var *, vector<Op *>> from;
-
-        int len = 0;
-        for (Op *v : ops)
-        {
-            for (auto in : v->inputs())
-                from[in].push_back(v);
-            ++len;
+        const int len = static_cast<int>(ops.size());
+        SmallVector<int, 32> op_indeg;
+        SmallVector<SmallVector<int, 4>, 32> out_edges;
+        op_indeg.reserve(len);
+        out_edges.reserve(len);
+        for (int i = 0; i < len; ++i) {
+            op_indeg.push_back(0);
+            out_edges.emplace_back();
         }
-        for (Op *u : ops)
+        SmallVector<Var *, 32> internal_vars;
+        SmallVector<int, 32> var_outdeg;
+        SmallVector<uint8_t, 32> var_alloced;
+        SmallOpQueue queue;
+
+        auto find_op_idx = [&](Op *target) -> int {
+            for (int i = 0; i < len; ++i)
+                if (ops[i] == target) return i;
+            return -1;
+        };
+        auto find_internal_var = [&](Var *v) -> int {
+            for (size_t i = 0; i < internal_vars.size(); ++i)
+                if (internal_vars[i] == v) return static_cast<int>(i);
+            return -1;
+        };
+
+        for (int u = 0; u < len; ++u)
         {
-            for (auto out : u->outputs())
+            for (auto *out : ops[u]->outputs())
             {
-                if (from.find(out) != from.end())
+                int vid = -1;
+                for (int v = 0; v < len; ++v)
                 {
-                    for (auto v : from[out])
+                    for (auto *in : ops[v]->inputs())
                     {
-                        ++op_indeg[v];
-                        ++var_outdeg[out];
-                        out_map[u].push_back(v);
+                        if (in == out)
+                        {
+                            if (vid < 0)
+                            {
+                                vid = find_internal_var(out);
+                                if (vid < 0)
+                                {
+                                    vid = static_cast<int>(internal_vars.size());
+                                    internal_vars.push_back(out);
+                                    var_outdeg.push_back(0);
+                                    var_alloced.push_back(0);
+                                }
+                            }
+                            ++op_indeg[v];
+                            ++var_outdeg[vid];
+                            out_edges[u].push_back(v);
+                        }
                     }
                 }
             }
         }
-        for (Op *op : ops)
+        for (int i = 0; i < len; ++i)
         {
-            if (op_indeg[op] == 0)
-                queue.push(op);
+            if (op_indeg[i] == 0)
+                queue.push(ops[i]);
         }
 
         int total = 0;
@@ -494,6 +618,7 @@ namespace jittor
                 total++;
                 auto *current_op = queue.front();
                 queue.pop();
+                const int cur_idx = find_op_idx(current_op);
                 for (auto in : current_op->inputs())
                 {
                     ASSERT(in->mem_ptr)
@@ -504,17 +629,27 @@ namespace jittor
                 {
                     if (out->mem_ptr)
                         continue;
-                    new_alloced.insert(out);
+                    int vid = find_internal_var(out);
+                    if (vid < 0)
+                    {
+                        vid = static_cast<int>(internal_vars.size());
+                        internal_vars.push_back(out);
+                        var_outdeg.push_back(0);
+                        var_alloced.push_back(1);
+                    }
+                    else
+                    {
+                        var_alloced[vid] = 1;
+                    }
                     INTERNAL_ASSERT(out->alloc(runtime_executor().allocator))
                         << "ACL fused output allocation returned no storage";
                 }
-                for (auto out : out_map[current_op])
+                for (int next_idx : out_edges[cur_idx])
                 {
-                    --op_indeg[out];
-                    if (op_indeg[out] == 0)
-                        queue.push(out);
+                    if (--op_indeg[next_idx] == 0)
+                        queue.push(ops[next_idx]);
                 }
-                if (current_op->name() == string("contiguous"))
+                if (current_op->is_op(op_ids::contiguous()))
                 {
                     AclExecutionRunner<UnaryOpRunner> runner;
                     runner.add(current_op->inputs().front(), true);
@@ -523,7 +658,7 @@ namespace jittor
                     runner.jt_name = current_op->name();
                     runner.run();
                 }
-                else if (current_op->name() == string("unary"))
+                else if (current_op->is_op(op_ids::unary()))
                 {
                     auto uop = (UnaryOp *)current_op;
                     AclExecutionRunner<UnaryOpRunner> op;
@@ -533,7 +668,7 @@ namespace jittor
                     op.jt_name = uop->name();
                     op.run();
                 }
-                else if (current_op->name() == string("binary"))
+                else if (current_op->is_op(op_ids::binary()))
                 {
                     auto bop = (BinaryOp *)current_op;
                     AclExecutionRunner<BinaryOpRunner> op;
@@ -544,7 +679,7 @@ namespace jittor
                     op.jt_name = bop->name();
                     op.run();
                 }
-                else if (current_op->name() == string("ternary"))
+                else if (matches_optional_op(current_op, op_id_ternary()))
                 {
                     auto top = (TernaryOp *)current_op;
                     AclExecutionRunner<TernaryOpRunner> op;
@@ -555,7 +690,7 @@ namespace jittor
                     op.add(top->z, false);
                     op.run();
                 }
-                else if (current_op->name() == string("array"))
+                else if (current_op->is_op(op_ids::array()))
                 {
                     auto aop = (ArrayOp *)current_op;
                     // The fused allocator can reuse a consumed constant's
@@ -577,7 +712,7 @@ namespace jittor
                             "aclrtMemcpyAsync failed: " +
                             acl_error_to_string(ret));
                 }
-                else if (current_op->name() == string("reduce"))
+                else if (current_op->is_op(op_ids::reduce()))
                 {
                     auto rop = (ReduceOp *)current_op;
                     AclExecutionRunner<ReduceOpRunner> op;
@@ -613,7 +748,7 @@ namespace jittor
                     // stalled the pipeline on every reduce (LayerNorm/softmax
                     // backward/Adam), which dominated NPU step time.
                 }
-                else if (current_op->name() == string("broadcast_to"))
+                else if (current_op->is_op(op_ids::broadcast_to()))
                 {
                     auto bop = (BroadcastToOp *)current_op;
                     AclExecutionRunner<ExpandOpRunner> op;
@@ -637,7 +772,7 @@ namespace jittor
                     op.add(bop->z, false);
                     op.run();
                 }
-                else if (current_op->name() == string("fuse_transpose"))
+                else if (matches_optional_op(current_op, op_id_fuse_transpose()))
                 {
                     // replace fuse_transpose with transpose
                     auto top = (TransposeOp *)current_op;
@@ -661,23 +796,22 @@ namespace jittor
 
                 for (auto in : current_op->inputs())
                 {
-                    --var_outdeg[in];
-                    if (var_outdeg[in] == 0)
+                    const int vid = find_internal_var(in);
+                    if (vid >= 0 && --var_outdeg[vid] == 0 && var_alloced[vid])
                     {
-                        if (new_alloced.find(in) != new_alloced.end())
-                        {
-                            new_alloced.erase(in);
-                            free_var_mem(in);
-                        }
+                        var_alloced[vid] = 0;
+                        free_var_mem(in);
                     }
                 }
             }
             INTERNAL_ASSERT(total == len) << "ACL fused graph has unresolved dependencies";
-            while (!new_alloced.empty())
+            for (size_t vid = 0; vid < internal_vars.size(); ++vid)
             {
-                auto *value = *new_alloced.begin();
-                new_alloced.erase(new_alloced.begin());
-                free_var_mem(value);
+                if (var_alloced[vid])
+                {
+                    var_alloced[vid] = 0;
+                    free_var_mem(internal_vars[vid]);
+                }
             }
         }, [&](const string &reason)
         {
@@ -689,9 +823,10 @@ namespace jittor
             auto status = aclrtSynchronizeStream(aclstream);
             if (status != ACL_SUCCESS)
                 std::fprintf(stderr, "ACL failure cleanup drain returned %d\n", int(status));
-            for (auto *value : new_alloced)
+            for (size_t vid = 0; vid < internal_vars.size(); ++vid)
             {
-                try { if (value->allocator) free_var_mem(value); }
+                if (!var_alloced[vid]) continue;
+                try { if (internal_vars[vid]->allocator) free_var_mem(internal_vars[vid]); }
                 catch (...) { std::fprintf(stderr, "ACL temporary cleanup failed\n"); }
             }
         });
@@ -709,7 +844,141 @@ namespace jittor
 
     static void exec_single_acl(Op *op)
     {
-        exec_acl_sequence(op, {op});
+        AclOpRegistry::const_iterator entry = acl_op_registry().end();
+        const char *acl_name = nullptr;
+        const string unsupported = single_acl_unsupported(op, &entry, &acl_name);
+        dispatch_acl_checked(unsupported, [&]
+        {
+            for (auto *in : op->inputs())
+            {
+                ASSERT(in->mem_ptr)
+                    << "current operator input is not allocated:"
+                    << op->name() << in;
+            }
+            for (auto *out : op->outputs())
+            {
+                if (!out->mem_ptr)
+                    INTERNAL_ASSERT(out->alloc(runtime_executor().allocator))
+                        << "ACL output allocation returned no storage";
+            }
+            if (op->is_op(op_ids::binary()))
+            {
+                auto *bop = static_cast<BinaryOp *>(op);
+                AclResolvedRunner<BinaryOpRunner> runner;
+                runner.add(bop->x, true);
+                runner.add(bop->y, true);
+                runner.add(bop->z, false);
+                runner.name = acl_name;
+                runner.jt_name = bop->name();
+                runner.run_entry(entry);
+            }
+            else if (op->is_op(op_ids::unary()))
+            {
+                auto *uop = static_cast<UnaryOp *>(op);
+                AclResolvedRunner<UnaryOpRunner> runner;
+                runner.add(uop->x, true);
+                runner.add(uop->y, false);
+                runner.name = acl_name;
+                runner.jt_name = uop->name();
+                runner.run_entry(entry);
+            }
+            else if (op->is_op(op_ids::contiguous()))
+            {
+                AclResolvedRunner<UnaryOpRunner> runner;
+                runner.add(op->inputs().front(), true);
+                runner.add(op->outputs().front(), false);
+                runner.name = "Cast";
+                runner.jt_name = op->name();
+                runner.run_entry(entry);
+            }
+            else if (op->is_op(op_ids::reduce()))
+            {
+                auto *rop = static_cast<ReduceOp *>(op);
+                AclResolvedRunner<ReduceOpRunner> runner;
+                runner.name = acl_name;
+                if (rop->ns == ns_add) runner.op_idx = 9;
+                else if (rop->ns == ns_multiply) runner.op_idx = 13;
+                else if (rop->ns == ns_maximum) runner.op_idx = 11;
+                else if (rop->ns == ns_minimum) runner.op_idx = 12;
+                else if (rop->ns == ns_mean) runner.op_idx = 10;
+                else LOGf << "op " << rop->ns << " not supported";
+                runner.add(rop->x, true);
+                auto *attr = new ReduceAttr();
+                for (int i = 0; i < rop->x->shape.size(); i++)
+                    if (rop->reduce_mask & (1 << i))
+                        attr->axes.push_back(i);
+                attr->keepdims = (rop->x->shape.size() == rop->y->shape.size());
+                runner.op_attr.reset(attr);
+                runner.add(rop->y, false);
+                runner.run_entry(entry);
+            }
+            else if (op->is_op(op_ids::broadcast_to()))
+            {
+                auto *bop = static_cast<BroadcastToOp *>(op);
+                AclResolvedRunner<ExpandOpRunner> runner;
+                runner.name = acl_name;
+                runner.jt_name = "expand";
+                NanoVector xshape;
+                NanoVector zshape = bop->z->shape;
+                for (int i = 0; i < zshape.size(); i++)
+                    xshape.push_back((bop->bcast_mask & (1 << i)) ? 1 : zshape[i]);
+                runner.setInputShapeOverride(xshape, bop->bcast_mask, bop->keepdims_mask);
+                runner.add(bop->x, true);
+                runner.add(bop->z, false);
+                runner.run_entry(entry);
+            }
+            else if (matches_optional_op(op, op_id_ternary()))
+            {
+                auto *top = static_cast<TernaryOp *>(op);
+                AclResolvedRunner<TernaryOpRunner> runner;
+                runner.name = acl_name;
+                runner.add(top->cond, true);
+                runner.add(top->x, true);
+                runner.add(top->y, true);
+                runner.add(top->z, false);
+                runner.run_entry(entry);
+            }
+            else if (matches_optional_op(op, op_id_fuse_transpose()))
+            {
+                auto *top = static_cast<TransposeOp *>(op);
+                AclResolvedRunner<TransposeOpRunner> runner;
+                runner.name = acl_name;
+                runner.add(top->x, true);
+                runner.add(top->y, false);
+                runner.jt_name = "transpose";
+                auto *attr = new ReduceAttr();
+                for (int i = 0; i < top->axes.size(); i++)
+                    attr->axes.push_back(top->axes[i]);
+                runner.op_attr.reset(attr);
+                runner.run_entry(entry);
+            }
+            else if (op->is_op(op_ids::array()))
+            {
+                auto *aop = static_cast<ArrayOp *>(op);
+                const void *source = aop->ptr<void>();
+                if (aop->output->num == 1)
+                    source = persistent_acl_scalar_data(source, aop->output->size);
+                auto ret = aclrtMemcpyAsync(
+                    aop->output->mem_ptr, aop->output->size,
+                    source, aop->output->size,
+                    ACL_MEMCPY_HOST_TO_DEVICE, aclstream);
+                if (ret != ACL_SUCCESS)
+                    throw std::runtime_error(
+                        "aclrtMemcpyAsync failed: " + acl_error_to_string(ret));
+            }
+            else
+            {
+                LOGf << "op " << op->name() << " not supported";
+            }
+        }, [&](const string &reason)
+        {
+            fallback_cpu(op, reason);
+        }, [&]
+        {
+            auto status = aclrtSynchronizeStream(aclstream);
+            if (status != ACL_SUCCESS)
+                std::fprintf(stderr, "ACL failure cleanup drain returned %d\n", int(status));
+        });
     }
 
     static void exec_acl_random(Op *op)
@@ -952,29 +1221,48 @@ namespace jittor
          }},
     };
 
-    static bool is_acl_random(const string &name)
+    static const std::function<void(Op *)> *lookup_mapped_acl_fn(Op *op)
     {
-        return name == string("random") || name == string("curand_random");
+        static constexpr size_t kCacheSlots = 256;
+        static std::atomic<const std::function<void(Op *)> *> fn_cache[kCacheSlots];
+        static std::atomic<uint8_t> fn_state[kCacheSlots]; // 0=unknown, 1=hit, 2=miss
+        const OpId id = op->type_id();
+        if (id < kCacheSlots)
+        {
+            const uint8_t st = fn_state[id].load(std::memory_order_acquire);
+            if (st == 1) return fn_cache[id].load(std::memory_order_relaxed);
+            if (st == 2) return nullptr;
+        }
+        auto iter = acl_ops.find(op->name());
+        const std::function<void(Op *)> *fn = (iter == acl_ops.end()) ? nullptr : &iter->second;
+        if (id < kCacheSlots)
+        {
+            fn_cache[id].store(fn, std::memory_order_relaxed);
+            fn_state[id].store(fn ? 1 : 2, std::memory_order_release);
+        }
+        return fn;
     }
 
-    static string mapped_acl_unsupported(Op *op, bool throw_invalid_variant)
+    static string mapped_acl_unsupported(Op *op, bool throw_invalid_variant,
+                                         const std::function<void(Op *)> **out_fn = nullptr)
     {
-        auto iter = acl_ops.find(op->name());
-        string unsupported;
-        if (iter == acl_ops.end())
+        const auto *fn = lookup_mapped_acl_fn(op);
+        if (!fn)
             return string("no registered ACL implementation for ") + op->name();
-        INTERNAL_ASSERT(iter->second) << "Empty ACL implementation for" << op->name();
+        INTERNAL_ASSERT(*fn) << "Empty ACL implementation for" << op->name();
+        if (out_fn) *out_fn = fn;
+        string unsupported;
         for (auto *input : op->inputs())
             if (!acl_has_dtype(input->dtype()))
                 unsupported = string(op->name()) + " does not support input dtype " + string(input->dtype().to_cstring());
         for (auto *output : op->outputs())
             if (!acl_has_dtype(output->dtype()))
                 unsupported = string(op->name()) + " does not support output dtype " + string(output->dtype().to_cstring());
-        if (unsupported.empty() && op->name() == string("getitem"))
+        if (unsupported.empty() && op->is_op(op_ids::getitem()))
             unsupported = acl_getitem_unsupported_reason(op, /*check_storage=*/throw_invalid_variant);
-        if (unsupported.empty() && op->name() == string("setitem"))
+        else if (unsupported.empty() && op->is_op(op_ids::setitem()))
             unsupported = acl_setitem_unsupported_reason(op, /*check_storage=*/throw_invalid_variant);
-        if (op->name() == string("argsort"))
+        else if (matches_optional_op(op, op_id_argsort()))
         {
             auto *sort = static_cast<ArgsortOp *>(op);
             const auto dtype = sort->x->dtype();
@@ -985,7 +1273,7 @@ namespace jittor
             if (sort->y->dtype() != ns_int64)
                 unsupported = "argsort ACL indices must be int64 before output cast";
         }
-        if (op->name() == string("arg_reduce"))
+        else if (matches_optional_op(op, op_id_arg_reduce()))
         {
             auto *reduce = static_cast<ArgReduceOp *>(op);
             if (throw_invalid_variant)
@@ -994,7 +1282,7 @@ namespace jittor
             else if (reduce->op != ns_maximum && reduce->op != ns_minimum)
                 unsupported = "arg_reduce requires min or max";
         }
-        if (is_acl_random(op->name()))
+        else if (matches_optional_op(op, op_id_random()) || matches_optional_op(op, op_id_curand_random()))
         {
             auto *random = static_cast<RandomOp *>(op);
             if (throw_invalid_variant)
@@ -1005,20 +1293,21 @@ namespace jittor
             const auto dtype = random->output->dtype();
             if (dtype != ns_float16 && dtype != ns_bfloat16 && dtype != ns_float32)
                 unsupported = "random requires float16, bfloat16 or float32 output";
-            const string name = random->type == ns_uniform ? "RandomUniform" : "RandomNormal";
-            if (!acl_op_registry().count(name)) unsupported = "unregistered ACL launcher: " + name;
+            const char *cname = random->type == ns_uniform ? "RandomUniform" : "RandomNormal";
+            if (find_acl_registry_cstr(cname) == acl_op_registry().end())
+                unsupported = string("unregistered ACL launcher: ") + cname;
         }
         return unsupported;
     }
 
     static void exec_mapped_acl_ops(Op *op)
     {
-        auto iter = acl_ops.find(op->name());
-        const string unsupported = mapped_acl_unsupported(op, /*throw_invalid_variant=*/true);
+        const std::function<void(Op *)> *fn = nullptr;
+        const string unsupported = mapped_acl_unsupported(op, /*throw_invalid_variant=*/true, &fn);
         dispatch_acl_checked(unsupported, [&]
         {
             LOGv << "exec acl op " << op->name() << op;
-            iter->second(op);
+            (*fn)(op);
         }, [&](const string &reason)
         {
             fallback_cpu(op, reason);
@@ -1034,11 +1323,13 @@ namespace jittor
             return false;
         if (op->is_op(op_ids::code()))
             return static_cast<const CodeOp *>(op)->backend != "acl";
+        if (op->is_op(op_ids::fused()))
+            return !fused_acl_unsupported(static_cast<FusedOp *>(op)->ops).empty();
         const auto &impl = op->implementation_on(BackendId::Acl);
         if (impl.kernel.fallback_only)
             return true;
         if (impl.kernel.native == exec_single_acl)
-            return !fused_acl_unsupported({op}).empty();
+            return !single_acl_unsupported(op).empty();
         if (impl.kernel.native == exec_mapped_acl_ops)
             return !mapped_acl_unsupported(op, /*throw_invalid_variant=*/false).empty();
         return false;

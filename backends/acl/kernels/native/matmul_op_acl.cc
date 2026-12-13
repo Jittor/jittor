@@ -37,26 +37,29 @@ namespace jittor
     void MatMulOpRunner::setupInputDesc()
     {
         auto input_num = in_.size();
-        for (int input_idx = 0; input_idx < input_num; input_idx++)
+        inputShapes.resize(input_num);
+        for (size_t input_idx = 0; input_idx < input_num; input_idx++)
         {
-            std::vector<int64_t> shape;
-            for (int j = 0; j < in_[input_idx]->shape.size(); j++)
+            auto &shape = inputShapes[input_idx];
+            const auto &var_shape = in_[input_idx]->shape;
+            shape.resize(var_shape.size());
+            for (int j = 0; j < var_shape.size(); j++)
             {
-                shape.push_back(in_[input_idx]->shape[j]);
+                shape[j] = var_shape[j];
             }
-            inputShapes.push_back(shape);
         }
-        for (int idx = 0; idx < input_num; idx++)
+        inputTensors.resize(input_num, nullptr);
+        for (size_t idx = 0; idx < input_num; idx++)
         {
-            inputTensors.push_back(nullptr);
+            inputTensors[idx] = nullptr;
             if ((jt_name == "matmul_trans_1" && idx == 1) || (jt_name == "matmul_trans_0" && idx == 0))
             {
-                auto ret = CreateFakeTransAclTensor(inputShapes[idx], in_[idx]->mem_ptr, in_[idx]->size, get_dtype(in_[idx]->dtype()), &inputTensors[idx], use_nchw, in_[idx]);
+                auto ret = AcquireFakeTransAclTensor(scratch->descriptors, inputShapes[idx], in_[idx]->mem_ptr, in_[idx]->size, get_dtype(in_[idx]->dtype()), &inputTensors[idx], use_nchw, in_[idx]);
                 if (ret != ACL_SUCCESS) LOGf << name << ": transposed input tensor creation failed. ERROR:" << ret;
             }
             else
             {
-                auto ret = CreateAclTensor(inputShapes[idx], in_[idx]->mem_ptr, in_[idx]->size, get_dtype(in_[idx]->dtype()), &inputTensors[idx], use_nchw, in_[idx]);
+                auto ret = AcquireAclTensor(scratch->descriptors, inputShapes[idx], in_[idx]->mem_ptr, in_[idx]->size, get_dtype(in_[idx]->dtype()), &inputTensors[idx], use_nchw, in_[idx]);
                 if (ret != ACL_SUCCESS) LOGf << name << ": input tensor creation failed. ERROR:" << ret;
             }
         }
@@ -91,16 +94,16 @@ namespace jittor
         inputShapes[0] = {x->num / k, k};
         inputShapes[1] = {k, n};
         inputTensors.resize(2, nullptr);
-        auto status = CreateAclTensor(inputShapes[0], x->mem_ptr, x->size,
+        auto status = AcquireAclTensor(scratch->descriptors, inputShapes[0], x->mem_ptr, x->size,
             ACL_FLOAT16, &inputTensors[0], false, x);
         CHECK(status == ACL_SUCCESS) << "PackedMatMul input descriptor failed: " << status;
         // NZ packs the original weight [N,K]; [1,K] describes its logical
         // transpose without transposing or repacking the stored coefficients.
-        std::vector<int64_t> strides{1, k};
-        std::vector<int64_t> storage{weight->shape[0], weight->shape[1], 16, 16};
+        int64_t strides[2] = {1, k};
+        int64_t storage[4] = {weight->shape[0], weight->shape[1], 16, 16};
         inputTensors[1] = aclCreateTensor(inputShapes[1].data(), 2, ACL_FLOAT16,
-            strides.data(), 0, ACL_FORMAT_FRACTAL_NZ,
-            storage.data(), storage.size(), weight->mem_ptr);
+            strides, 0, ACL_FORMAT_FRACTAL_NZ,
+            storage, 4, weight->mem_ptr);
         CHECK(inputTensors[1] != nullptr) << "PackedMatMul NZ descriptor failed";
     }
 
@@ -118,8 +121,26 @@ namespace jittor
 
     void PackedMatMulOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
-        ret = aclnnMatmulGetWorkspaceSize(inputTensors[0], inputTensors[1],
-            outputTensors[0], 0, &workspaceSize, &executor);
-        launch(ret, aclnnMatmul, true);
+        auto destroy_nz = [&]() {
+            // inputTensors[1] is ACL_FORMAT_FRACTAL_NZ; destroy it directly
+            // rather than returning it to the shared ND descriptor pool.
+            if (inputTensors.size() > 1 && inputTensors[1])
+            {
+                aclDestroyTensor(inputTensors[1]);
+                inputTensors[1] = nullptr;
+            }
+        };
+        try
+        {
+            ret = aclnnMatmulGetWorkspaceSize(inputTensors[0], inputTensors[1],
+                outputTensors[0], 0, &workspaceSize, &executor);
+            launch(ret, aclnnMatmul, true);
+        }
+        catch (...)
+        {
+            destroy_nz();
+            throw;
+        }
+        destroy_nz();
     }
 }

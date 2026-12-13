@@ -5,8 +5,8 @@
 
 namespace jittor
 {
-    using AclExecuteLauncher = std::function<aclnnStatus(
-        void *, uint64_t, aclOpExecutor *, aclrtStream)>;
+    using AclExecuteLauncher = aclnnStatus (*)(
+        void *, uint64_t, aclOpExecutor *, aclrtStream);
 
     // A runner is a fresh stack object for every operator, so its six working
     // vectors used to allocate and release their buffers once per launch. The
@@ -90,7 +90,7 @@ namespace jittor
         // typed workspace query; this method owns allocation, launch errors,
         // and the optional diagnostic synchronization policy.
         void launch(aclnnStatus workspace_ret,
-                    const AclExecuteLauncher &launcher,
+                    AclExecuteLauncher launcher,
                     bool synchronize = true);
 
         // Base run method with common operator lookup logic
