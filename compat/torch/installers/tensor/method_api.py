@@ -1233,7 +1233,15 @@ def _align_advanced_index(data, index):
     return index
 
 
-def _normalize_getitem_index(data, index):
+def _normalize_getitem_index(data, index, *, scalar_views=False):
+    if (scalar_views and isinstance(index, _NativeVar) and index.ndim == 0
+            and _jittor_dtype_name(index.dtype) in (
+                "int8", "int16", "int32", "int64", "uint16", "uint32", "uint64")):
+        # Torch treats a scalar integer tensor as a basic index, hence a view.
+        # Use the public scalar read so captured steps retain its value guard
+        # (or refuse replay), rather than baking an unguarded device value in.
+        # bool/uint8 remain masks, and vector indices remain advanced copies.
+        return int(index.item())
     if isinstance(index, (bool, _owner.np.bool_)):
         torch = get_install_context(_owner.jt).target_namespace
         return torch.tensor(bool(index), dtype=torch.bool, device=data.device)
@@ -1252,7 +1260,8 @@ def _normalize_getitem_index(data, index):
         torch = get_install_context(_owner.jt).target_namespace
         return torch.as_tensor(index, device=data.device)
     if isinstance(index, tuple):
-        return tuple(_normalize_getitem_index(data, item) for item in index)
+        return tuple(_normalize_getitem_index(data, item, scalar_views=scalar_views)
+                     for item in index)
     return index
 
 
@@ -1299,8 +1308,8 @@ def _torch_getitem(self, slices):
             return fast
     original = slices
     slices = _normalize_index_sequence(slices)
-    # Convert advanced masks before the native fast path or dispatcher.
-    slices = _normalize_getitem_index(self, slices)
+    # Convert advanced masks and scalar basic indices before native dispatch.
+    slices = _normalize_getitem_index(self, slices, scalar_views=True)
     slices = _drop_trailing_full_slices(self, slices)
     slices = _align_advanced_index(self, slices)
     if (isinstance(slices, _NativeVar) and slices.ndim == 0
