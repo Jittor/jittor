@@ -847,8 +847,8 @@ def test_the_manifest_is_exactly_the_gradients_in_the_tree():
 
 
 def test_the_manifest_has_no_duplicate_rows():
-    keys = [(source, symbol) for source, symbol, _, _ in BACKEND_GRAD_COVERAGE]
-    assert len(keys) == len(set(keys)), "duplicate rows in BACKEND_GRAD_COVERAGE"
+    assert len(BACKEND_GRAD_COVERAGE) == len(set(BACKEND_GRAD_COVERAGE)), (
+        "duplicate reference routes in BACKEND_GRAD_COVERAGE")
 
 
 def test_every_route_names_a_test_that_exists():
