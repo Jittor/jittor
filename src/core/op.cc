@@ -17,6 +17,7 @@
 #include "runtime/profiler/profiler.h"
 #include "mem/allocator.h"
 #include "runtime/device.h"
+#include "runtime/async_exec.h"
 #include "runtime/jit_policy.h"
 #include "runtime/tier0_ops.h"
 #include "runtime/launch_diagnostics.h"
@@ -671,6 +672,9 @@ void Op::init() {
 }
 
 vector<Var*> saved_storage_readers(const vector<Var*>& written, Op* writer) {
+    std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
+    if (async_exec_inflight.load(std::memory_order_acquire) != 0)
+        ring_lock.lock();
     vector<Var*> pending(written), saved;
     auto preserve = [&](Var* value) {
         if (std::find(saved.begin(), saved.end(), value) == saved.end())
@@ -778,6 +782,9 @@ void order_after_readers(Op* op, const vector<Var*>& written) {
         if (after_members.insert(node).second) after.push_back(node);
     };
     {
+        std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
+        if (async_exec_inflight.load(std::memory_order_acquire) != 0)
+            ring_lock.lock();
         vector<Var*> aliases;
         TraversalQueueMarks marks("order_after_readers");
         auto alias = [&](Var* value) {
@@ -959,7 +966,7 @@ void Op::prepare_codegen_key(JK& jk) {
             // TODO: 64bit index in CUDA
             // use_int64_t = false;
         } else {
-            if (runtime_use_cuda()==2 && requested_backend() != BackendId::Cpu) {
+            if (!op_tls.host_execution_forced && runtime_use_cuda()==2 && requested_backend() != BackendId::Cpu) {
                 if (flag(OpFlags::_cuda))
                     LOGf << "Op" << name() >> "'s vars are not allocated in cuda";
                 else

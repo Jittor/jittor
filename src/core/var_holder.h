@@ -1232,6 +1232,10 @@ PyObject* state_capture_end();
 
 // @pyjt(sync)
 void sync(const vector<VarHolder*>& vh=vector<VarHolder*>(), bool device_sync=false, bool weak_sync=true);
+// @pyjt(_sync_before_backward)
+void sync_before_backward(const vector<VarHolder*>& vh, VarHolder* loss);
+// @pyjt(_flush_after_step)
+void flush_after_step(const vector<VarHolder*>& vh);
 // @pyjt(fetch_sync)
 vector<ArrayArgs> fetch_sync(const vector<VarHolder*>& vh);
 

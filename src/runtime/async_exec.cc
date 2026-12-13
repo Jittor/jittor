@@ -180,6 +180,7 @@ std::atomic<bool> job_posted{false};
 // one batch, and with an occasional batch let through so a step that grows
 // heavier is noticed.
 std::chrono::steady_clock::time_point submitted_at;
+bool unmeasured_submission = false;
 int64 caller_work_ns = -1;
 int declines_since_probe = 0;
 
@@ -220,6 +221,8 @@ struct SpinBudget {
             }
 #if defined(__x86_64__) || defined(__i386__)
             __builtin_ia32_pause();
+#elif defined(__aarch64__)
+            asm volatile("yield" ::: "memory");
 #endif
         }
         auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(current_us);
@@ -234,6 +237,8 @@ struct SpinBudget {
             }
 #if defined(__x86_64__) || defined(__i386__)
             __builtin_ia32_pause();
+#elif defined(__aarch64__)
+            asm volatile("yield" ::: "memory");
 #endif
         }
     }
@@ -354,6 +359,7 @@ void in_child() {
     placement->pinned = -2;
     placement->affinity_valid = false;
     async_exec_inflight.store(0);
+    unmeasured_submission = false;
     job_posted.store(false, std::memory_order_relaxed);
     error_pending.store(false);
 }
@@ -497,6 +503,7 @@ void async_exec_run_python_releases() {
 
 void async_exec_submit(std::function<void()>&& job) {
     submitted_at = std::chrono::steady_clock::now();
+    unmeasured_submission = true;
     bool need_wake;
     {
         std::lock_guard<std::mutex> lock(worker->mutex);
@@ -513,8 +520,11 @@ void async_exec_submit(std::function<void()>&& job) {
 void async_exec_wait() {
     if (async_tls.is_worker) return;
     async_exec_run_python_releases();
-    if (async_exec_inflight.load(std::memory_order_acquire)) {
+    if (unmeasured_submission) {
+        unmeasured_submission = false;
         note_caller_work();
+    }
+    if (async_exec_inflight.load(std::memory_order_acquire)) {
         wait_for_worker_unlocked();
     }
     if (!error_pending.load(std::memory_order_acquire)) return;

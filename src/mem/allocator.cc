@@ -24,6 +24,7 @@
 #include <algorithm>
 
 #include "core/var.h"
+#include "core/op.h"
 
 namespace jittor {
 
@@ -225,7 +226,8 @@ vector<Allocation> end_capture_hold() {
 Allocator* get_allocator(bool temp_allocator) {
     int device = -1;
 #ifdef HAS_ACCELERATOR
-    if (runtime_use_cuda()) device = current_device();
+    if (execution_target_backend() != BackendId::Cpu && runtime_use_cuda())
+        device = current_device();
 #endif
     return get_allocator(device, temp_allocator);
 }
@@ -233,7 +235,7 @@ Allocator* get_allocator(bool temp_allocator) {
 Allocator* get_allocator(int device, bool temp_allocator) {
     Device target{BackendId::Cpu, 0};
 #ifdef HAS_ACCELERATOR
-    if (runtime_use_cuda() && device >= 0)
+    if (execution_target_backend() != BackendId::Cpu && runtime_use_cuda() && device >= 0)
         target = {accelerator_backend_id(), device};
 #endif
     return get_allocator(target, temp_allocator);

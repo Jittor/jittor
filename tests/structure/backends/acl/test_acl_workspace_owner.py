@@ -172,7 +172,9 @@ int main() {
     events.clear();
     expect_error([] { mallocWorkSpace(80); }, "allocation failure");
     assert(acl_workspace_address() == nullptr && first.blocks.empty());
-    assert((events == std::vector<std::string>{"sync0", "free0", "gc0"}));
+    // Growth returns the old block to the shared device pool without flushing
+    // unrelated cached tensor segments via gc(); explicit release still calls gc().
+    assert((events == std::vector<std::string>{"sync0", "free0"}));
     first.fail_alloc = false;
     mallocWorkSpace(80);
     first.fail_free = true;

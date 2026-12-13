@@ -1000,6 +1000,7 @@ BackendOps make_acl_backend() {
     ops.graph_capture_end = graph_capture_end;
     ops.graph_launch = graph_launch;
     ops.graph_release = graph_release;
+    ops.op_may_fallback = acl_op_may_fallback;
     ops.stream_create = create_stream;
     ops.stream_destroy = destroy_stream;
     ops.stream_synchronize = synchronize_stream;
@@ -1018,8 +1019,12 @@ BackendOps make_acl_backend() {
     // was slower than none, an extra batch costing the Python thread more
     // than the device time it hides.
     ops.execution.async_auto_flush_only = true;
-    // AclCpuFallbackScope flips `runtime_device_state().use_cuda`.
-    ops.execution.async_requires_strict_fallback = true;
+    // AclCpuFallbackScope uses thread-local ExecutionBackendScope and
+    // HostExecutionScope without mutating process-wide `use_cuda`, and
+    // `may_run_async` rejects any plan with an op where `op_may_fallback`
+    // is true, so native ACL plans safely run on the async worker under the
+    // default `backend_fallback="warn"` policy too.
+    ops.execution.async_requires_strict_fallback = false;
     // Measured: the worker is worth a third of a Qwen3 decode step and a
     // fifth of a ResNet50 batch-32 inference, and costs 2-5% on the steps
     // short enough that the caller waits right after handing over.
@@ -1029,6 +1034,8 @@ BackendOps make_acl_backend() {
     // was relying on: measured over the four training workloads, the peak
     // moved between -4.6% and +3.7% while the step got 8-18% faster.
     ops.execution.async_admits_grad = true;
+    ops.execution.raw_free_is_synchronous = true;
+    ops.execution.per_thread_compute_stream = false;
     ops.execution.preserve_reduction_dtype = true;
     ops.execution.native_low_precision_reduction = true;
     ops.execution.supports_generated_device_kernels = false;

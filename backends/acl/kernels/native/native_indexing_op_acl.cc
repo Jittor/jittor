@@ -1,4 +1,5 @@
 #include "native_indexing_op_acl.h"
+#include <limits>
 #include "acl_jittor.h"
 #include "ops/composite/getitem_op.h"
 #include "ops/composite/setitem_op.h"
@@ -97,7 +98,47 @@ string acl_storage(Var* value, int& device) {
     return {};
 }
 
-string prepare_getitem(GetitemOp* op, PreparedIndex& prepared) {
+bool planned_share_info(const Var* v, const Var*& root, size_t& offset) {
+    offset = 0;
+    int guard = 0;
+    while (v && v->share_src && guard < 64) {
+        if (v->share_offset < 0) return false;
+        const size_t step = static_cast<size_t>(v->share_offset);
+        if (step > std::numeric_limits<size_t>::max() - offset) return false;
+        offset += step;
+        v = v->share_src;
+        ++guard;
+    }
+    if (!v || v->share_src) return false;
+    if (v->storage_offset_bytes > std::numeric_limits<size_t>::max() - offset)
+        return false;
+    offset += v->storage_offset_bytes;
+    root = v;
+    return true;
+}
+
+bool same_planned_allocation(const Var* ra, const Var* rb) {
+    return ra == rb || ra->shares_allocation_with(rb);
+}
+
+bool may_alias_pending(const Var* a, const Var* b) {
+    if (!a || !b) return false;
+    if (a == b || a->shares_allocation_with(b)) return true;
+    const Var *ra = nullptr, *rb = nullptr;
+    size_t oa = 0, ob = 0;
+    if (!planned_share_info(a, ra, oa) || !planned_share_info(b, rb, ob)) return true;
+    return same_planned_allocation(ra, rb);
+}
+
+bool planned_full_share(const Var* input, const Var* output) {
+    const Var *ri = nullptr, *ro = nullptr;
+    size_t oi = 0, oo = 0;
+    return output->size == input->size
+        && planned_share_info(input, ri, oi) && planned_share_info(output, ro, oo)
+        && same_planned_allocation(ri, ro) && oi == oo;
+}
+
+string prepare_getitem(GetitemOp* op, PreparedIndex& prepared, bool check_storage = true) {
     if (op->inputs().size() != 1 || op->outputs().size() == 0 || op->outputs().size() > 2)
         return "advanced or invalid getitem arity";
     auto* input = op->input(0);
@@ -113,6 +154,42 @@ string prepare_getitem(GetitemOp* op, PreparedIndex& prepared) {
     if (!reason.empty()) return reason;
     if (!selection.elements && op->outputs().size() == 1) return {};
     int device = -1;
+    if (!check_storage) {
+        if (input->mem_ptr && input->allocator) {
+            reason = acl_storage(input, device);
+            if (!reason.empty()) return reason;
+        }
+        if (output->mem_ptr && output->allocator) {
+            reason = acl_storage(output, device);
+            if (!reason.empty()) return reason;
+        }
+        if (prepared.copies.elements) {
+            const Var *ri = nullptr, *ro = nullptr;
+            size_t oi = 0, oo = 0;
+            const bool inplace_ok = op->ns.get(GetitemOp::_inplace)
+                && planned_share_info(input, ri, oi) && planned_share_info(output, ro, oo)
+                && same_planned_allocation(ri, ro)
+                && acl_indexing::identical_mapping(prepared.copies, oi, oo);
+            if (!inplace_ok && (output->share_src || output->share_next || may_alias_pending(input, output)))
+                return "pending aliased getitem storage requires runtime address check";
+        }
+        if (op->outputs().size() == 2) {
+            auto* original = op->output(1);
+            reason = shape_of(original, shape);
+            if (!reason.empty()) return reason;
+            if (original->shape != input->shape || original->dtype() != input->dtype())
+                return "getitem return_x metadata differs from its input";
+            if (original->mem_ptr && original->allocator) {
+                reason = acl_storage(original, device);
+                if (!reason.empty()) return reason;
+            }
+            if (!planned_full_share(input, original)
+                    && (original->share_src || original->share_next
+                        || may_alias_pending(input, original) || may_alias_pending(output, original)))
+                return "pending aliased getitem return_x storage requires runtime address check";
+        }
+        return {};
+    }
     for (auto* value : {input, output}) {
         reason = acl_storage(value, device);
         if (!reason.empty()) return reason;
@@ -146,7 +223,7 @@ string prepare_getitem(GetitemOp* op, PreparedIndex& prepared) {
     return {};
 }
 
-string prepare_setitem(SetitemOp* op, PreparedIndex& prepared) {
+string prepare_setitem(SetitemOp* op, PreparedIndex& prepared, bool check_storage = true) {
     if (op->inputs().size() != 2 || op->outputs().size() != 1)
         return "advanced or invalid setitem arity";
     if (op->op != ns_void) return "native ACL setitem reduction is not implemented";
@@ -168,6 +245,28 @@ string prepare_setitem(SetitemOp* op, PreparedIndex& prepared) {
     reason = acl_indexing::make_set_plan(selection, value_shape, prepared.copies);
     if (!reason.empty()) return reason;
     int device = -1;
+    if (!check_storage) {
+        for (auto* tensor : {input, value, output}) {
+            if (tensor->mem_ptr && tensor->allocator) {
+                reason = acl_storage(tensor, device);
+                if (!reason.empty()) return reason;
+            }
+        }
+        const bool full_share = planned_full_share(input, output);
+        if (!full_share && (output->share_src || output->share_next || may_alias_pending(input, output)))
+            return "pending aliased setitem output storage requires runtime address check";
+        if (prepared.copies.elements) {
+            const Var *ri = nullptr, *rv = nullptr;
+            size_t oi = 0, ov = 0;
+            const bool inplace_ok = op->ns.get(GetitemOp::_inplace)
+                && planned_share_info(input, ri, oi) && planned_share_info(value, rv, ov)
+                && same_planned_allocation(ri, rv)
+                && acl_indexing::identical_mapping(prepared.copies, ov, oi);
+            if (!inplace_ok && (may_alias_pending(value, input) || may_alias_pending(value, output)))
+                return "pending aliased setitem value storage requires runtime address check";
+        }
+        return {};
+    }
     for (auto* tensor : {input, output}) {
         reason = acl_storage(tensor, device);
         if (!reason.empty()) return reason;
@@ -210,14 +309,14 @@ void finish_copies(Var* output, bool copied) {
 
 } // namespace
 
-std::string acl_getitem_unsupported_reason(Op* op) {
+std::string acl_getitem_unsupported_reason(Op* op, bool check_storage) {
     PreparedIndex prepared;
-    return prepare_getitem(static_cast<GetitemOp*>(op), prepared);
+    return prepare_getitem(static_cast<GetitemOp*>(op), prepared, check_storage);
 }
 
-std::string acl_setitem_unsupported_reason(Op* op) {
+std::string acl_setitem_unsupported_reason(Op* op, bool check_storage) {
     PreparedIndex prepared;
-    return prepare_setitem(static_cast<SetitemOp*>(op), prepared);
+    return prepare_setitem(static_cast<SetitemOp*>(op), prepared, check_storage);
 }
 
 void exec_native_acl_getitem(Op* base) {

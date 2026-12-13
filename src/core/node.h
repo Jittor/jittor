@@ -253,11 +253,26 @@ private:
 
     inline void set_bit(int f, int a, int nbits) {
         nf_t mask = (((1u<<nbits)-1)<<f);
-        flags = (flags & ~mask) | ((a<<f)&mask);
+        nf_t val = (static_cast<nf_t>(a)<<f) & mask;
+        if (nbits == 1) {
+            nf_t cur = __atomic_load_n(&flags, __ATOMIC_RELAXED);
+            if ((cur & mask) == val) return;
+            if (val) __atomic_fetch_or(&flags, mask, __ATOMIC_RELAXED);
+            else __atomic_fetch_and(&flags, ~mask, __ATOMIC_RELAXED);
+            return;
+        }
+        nf_t cur = __atomic_load_n(&flags, __ATOMIC_RELAXED);
+        for (;;) {
+            nf_t next = (cur & ~mask) | val;
+            if (next == cur) return;
+            if (__atomic_compare_exchange_n(&flags, &cur, next, true,
+                    __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                return;
+        }
     }
 
     inline nf_t get_bit(int f, int nbits) const {
-        return (flags>>f) & ((1u<<nbits)-1);
+        return (__atomic_load_n(&flags, __ATOMIC_RELAXED)>>f) & ((1u<<nbits)-1);
     }
 };
 

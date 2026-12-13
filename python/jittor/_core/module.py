@@ -10,6 +10,7 @@ from builtins import int as ori_int
 import jittor_core as _jittor_core
 from jittor_core import Var, ops
 _TRY_COLLECT_MODULE_PARAMS = getattr(_jittor_core, "_try_collect_module_params", None)
+_FLUSH_AT_MODULE_BOUNDARY = getattr(_jittor_core, "_flush_at_module_boundary", None)
 from .hooks import _ModuleBackwardHooks, _RemovableHandle, grad_hooker
 
 #: jittor's flags object and the automatic-replay policy, bound on first use.
@@ -445,7 +446,11 @@ class Module:
         # submodule -- 56 of the 57 module calls in an 8-layer transformer
         # forward -- and it has to stay one attribute read and a jump.
         if _CALL_STATE.depth:
-            return self._dispatch_call(*args, **kw)
+            res = self._dispatch_call(*args, **kw)
+            flush = _FLUSH_AT_MODULE_BOUNDARY
+            if flush is not None:
+                flush()
+            return res
         flags = _FLAGS
         if flags is None:
             # Bound on first use, not imported at the top: this module is
@@ -465,7 +470,11 @@ class Module:
         try:
             if replay is not None:
                 return replay(*args, **kw)
-            return self._dispatch_call(*args, **kw)
+            res = self._dispatch_call(*args, **kw)
+            flush = _FLUSH_AT_MODULE_BOUNDARY
+            if flush is not None:
+                flush()
+            return res
         finally:
             _CALL_STATE.depth = 0
 

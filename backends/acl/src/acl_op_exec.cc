@@ -45,6 +45,7 @@
 #include "mem/allocator.h"
 #include "codegen/op_compiler.h"
 #include "ops/op_register.h"
+#include "ops/composite/op_capability.h"
 #include "codegen/opt/tuner_manager.h"
 #include "utils/str_utils.h"
 #include "aclnn/aclnn.h"
@@ -61,6 +62,7 @@ namespace jittor
     // scans the core source tree, and a DEFINE here would leave
     // `jt.flags.acl_allow_hf32` unbound.
     DECLARE_FLAG(int, acl_allow_hf32);
+    DECLARE_FLAG(int, enable_tuner);
 
     void free_var_mem(Var *v);
 
@@ -241,7 +243,8 @@ namespace jittor
     {
         ExecutionBackendScope execution_scope{BackendId::Cpu};
         HostExecutionScope host_execution;
-        int previous_mode;
+        Allocator *prev_allocator = nullptr;
+        Allocator *prev_temp_allocator = nullptr;
         FusedOp *fused = nullptr;
         FusedOpContext *context = nullptr;
         loop_options_t tuned;
@@ -252,8 +255,12 @@ namespace jittor
         AclCpuFallbackScope &operator=(const AclCpuFallbackScope &) = delete;
 
         explicit AclCpuFallbackScope(Op *op)
-            : previous_mode(runtime_device_state().use_cuda)
         {
+            auto &exec = runtime_executor();
+            prev_allocator = exec.allocator;
+            prev_temp_allocator = exec.temp_allocator;
+            exec.allocator = get_allocator(Device{BackendId::Cpu, 0}, false);
+            exec.temp_allocator = get_allocator(Device{BackendId::Cpu, 0}, true);
             if (op->name() == string("fused"))
             {
                 fused = static_cast<FusedOp *>(op);
@@ -261,18 +268,19 @@ namespace jittor
                 tuned = fused->loop_options_tuned;
                 options = fused->loop_options;
             }
-            runtime_device_state().use_cuda = 0;
         }
 
         ~AclCpuFallbackScope()
         {
+            auto &exec = runtime_executor();
+            exec.allocator = prev_allocator;
+            exec.temp_allocator = prev_temp_allocator;
             if (fused)
             {
                 fused->context = context;
                 fused->loop_options_tuned.swap(tuned);
                 fused->loop_options = options;
             }
-            runtime_device_state().use_cuda = previous_mode;
         }
     };
 
@@ -343,18 +351,19 @@ namespace jittor
             USER_CHECK(!static_cast<CodeOp *>(op)->cpu_src.empty())
                 << "No CPU source for unsupported ACL code operator";
         AclCpuFallbackScope restore(op);
+        Allocator *host_allocator = runtime_executor().allocator;
         for (auto v : op->inputs())
         {
             if (v->mem_ptr && v->allocator->is_cuda())
             {
-                migrate_to_cpu(v, runtime_executor().allocator);
+                migrate_to_cpu(v, host_allocator);
             }
         }
         for (auto v : op->outputs())
         {
             if (v->mem_ptr && v->allocator->is_cuda())
             {
-                migrate_to_cpu(v, runtime_executor().allocator);
+                migrate_to_cpu(v, host_allocator);
             }
         }
         op->do_run();
@@ -427,7 +436,10 @@ namespace jittor
                 if (!acl_has_dtype(input->dtype())) return name + " does not support input dtype " + string(input->dtype().to_cstring());
             for (auto *output : op->outputs())
                 if (!acl_has_dtype(output->dtype())) return name + " does not support output dtype " + string(output->dtype().to_cstring());
-            if ((name == "Add" || name == "Sub") && op->input(0)->dtype() == ns_complex64)
+            if ((name == "Add" || name == "Sub")
+                && (op->input(0)->dtype() == ns_complex64
+                    || op->input(1)->dtype() == ns_complex64
+                    || op->output(0)->dtype() == ns_complex64))
                 return name + " has no complex alpha-scalar implementation";
         }
         return {};
@@ -607,14 +619,8 @@ namespace jittor
                     AclExecutionRunner<ExpandOpRunner> op;
                     op.name = fused_acl_name(current_op);
                     op.jt_name = "expand";
-                    NanoVector xshape, xshape_bk = bop->x->shape;
+                    NanoVector xshape;
                     NanoVector zshape = bop->z->shape;
-                    struct RestoreShape {
-                        Var *value;
-                        NanoVector shape;
-                        ~RestoreShape() { value->shape = shape; }
-                    } restore_shape{bop->x, xshape_bk};
-
                     for (int i = 0; i < zshape.size(); i++)
                     {
                         if (bop->bcast_mask & (1 << i))
@@ -626,15 +632,10 @@ namespace jittor
                             xshape.push_back(zshape[i]);
                         }
                     }
-                    bop->x->shape = xshape;
+                    op.setInputShapeOverride(xshape, bop->bcast_mask, bop->keepdims_mask);
                     op.add(bop->x, true);
                     op.add(bop->z, false);
                     op.run();
-                    // shape is copied into the aclTensor synchronously during
-                    // op.run() (CreateAclTensor), so restoring it right after
-                    // is safe without draining the stream. sync removed for the
-                    // same reason as the reduce case above.
-                    bop->x->shape = xshape_bk;
                 }
                 else if (current_op->name() == string("fuse_transpose"))
                 {
@@ -956,54 +957,64 @@ namespace jittor
         return name == string("random") || name == string("curand_random");
     }
 
-    static void exec_mapped_acl_ops(Op *op)
+    static string mapped_acl_unsupported(Op *op, bool throw_invalid_variant)
     {
         auto iter = acl_ops.find(op->name());
         string unsupported;
         if (iter == acl_ops.end())
-            unsupported = string("no registered ACL implementation for ") + op->name();
-        else
+            return string("no registered ACL implementation for ") + op->name();
+        INTERNAL_ASSERT(iter->second) << "Empty ACL implementation for" << op->name();
+        for (auto *input : op->inputs())
+            if (!acl_has_dtype(input->dtype()))
+                unsupported = string(op->name()) + " does not support input dtype " + string(input->dtype().to_cstring());
+        for (auto *output : op->outputs())
+            if (!acl_has_dtype(output->dtype()))
+                unsupported = string(op->name()) + " does not support output dtype " + string(output->dtype().to_cstring());
+        if (unsupported.empty() && op->name() == string("getitem"))
+            unsupported = acl_getitem_unsupported_reason(op, /*check_storage=*/throw_invalid_variant);
+        if (unsupported.empty() && op->name() == string("setitem"))
+            unsupported = acl_setitem_unsupported_reason(op, /*check_storage=*/throw_invalid_variant);
+        if (op->name() == string("argsort"))
         {
-            INTERNAL_ASSERT(iter->second) << "Empty ACL implementation for" << op->name();
-            for (auto *input : op->inputs())
-                if (!acl_has_dtype(input->dtype()))
-                    unsupported = string(op->name()) + " does not support input dtype " + string(input->dtype().to_cstring());
-            for (auto *output : op->outputs())
-                if (!acl_has_dtype(output->dtype()))
-                    unsupported = string(op->name()) + " does not support output dtype " + string(output->dtype().to_cstring());
-            if (unsupported.empty() && op->name() == string("getitem"))
-                unsupported = acl_getitem_unsupported_reason(op);
-            if (unsupported.empty() && op->name() == string("setitem"))
-                unsupported = acl_setitem_unsupported_reason(op);
-            if (op->name() == string("argsort"))
-            {
-                auto *sort = static_cast<ArgsortOp *>(op);
-                const auto dtype = sort->x->dtype();
-                if (dtype != ns_float16 && dtype != ns_float32 &&
-                    dtype != ns_int8 && dtype != ns_int16 &&
-                    dtype != ns_int32 && dtype != ns_int64 && dtype != ns_uint8)
-                    unsupported = "argsort requires a CANN Sort input dtype";
-                if (sort->y->dtype() != ns_int64)
-                    unsupported = "argsort ACL indices must be int64 before output cast";
-            }
-            if (op->name() == string("arg_reduce"))
-            {
-                auto *reduce = static_cast<ArgReduceOp *>(op);
+            auto *sort = static_cast<ArgsortOp *>(op);
+            const auto dtype = sort->x->dtype();
+            if (dtype != ns_float16 && dtype != ns_float32 &&
+                dtype != ns_int8 && dtype != ns_int16 &&
+                dtype != ns_int32 && dtype != ns_int64 && dtype != ns_uint8)
+                unsupported = "argsort requires a CANN Sort input dtype";
+            if (sort->y->dtype() != ns_int64)
+                unsupported = "argsort ACL indices must be int64 before output cast";
+        }
+        if (op->name() == string("arg_reduce"))
+        {
+            auto *reduce = static_cast<ArgReduceOp *>(op);
+            if (throw_invalid_variant)
                 USER_CHECK(reduce->op == ns_maximum || reduce->op == ns_minimum)
                     << "arg_reduce requires min or max";
-            }
-            if (is_acl_random(op->name()))
-            {
-                auto *random = static_cast<RandomOp *>(op);
+            else if (reduce->op != ns_maximum && reduce->op != ns_minimum)
+                unsupported = "arg_reduce requires min or max";
+        }
+        if (is_acl_random(op->name()))
+        {
+            auto *random = static_cast<RandomOp *>(op);
+            if (throw_invalid_variant)
                 USER_CHECK(random->type == ns_uniform || random->type == ns_normal)
                     << "random requires uniform or normal";
-                const auto dtype = random->output->dtype();
-                if (dtype != ns_float16 && dtype != ns_bfloat16 && dtype != ns_float32)
-                    unsupported = "random requires float16, bfloat16 or float32 output";
-                const string name = random->type == ns_uniform ? "RandomUniform" : "RandomNormal";
-                if (!acl_op_registry().count(name)) unsupported = "unregistered ACL launcher: " + name;
-            }
+            else if (random->type != ns_uniform && random->type != ns_normal)
+                unsupported = "random requires uniform or normal";
+            const auto dtype = random->output->dtype();
+            if (dtype != ns_float16 && dtype != ns_bfloat16 && dtype != ns_float32)
+                unsupported = "random requires float16, bfloat16 or float32 output";
+            const string name = random->type == ns_uniform ? "RandomUniform" : "RandomNormal";
+            if (!acl_op_registry().count(name)) unsupported = "unregistered ACL launcher: " + name;
         }
+        return unsupported;
+    }
+
+    static void exec_mapped_acl_ops(Op *op)
+    {
+        auto iter = acl_ops.find(op->name());
+        const string unsupported = mapped_acl_unsupported(op, /*throw_invalid_variant=*/true);
         dispatch_acl_checked(unsupported, [&]
         {
             LOGv << "exec acl op " << op->name() << op;
@@ -1017,9 +1028,51 @@ namespace jittor
         });
     }
 
+    bool acl_op_may_fallback(Op *op)
+    {
+        if (!op || op->is_storage_view() || op->is_op(op_ids::array()))
+            return false;
+        if (op->is_op(op_ids::code()))
+            return static_cast<const CodeOp *>(op)->backend != "acl";
+        const auto &impl = op->implementation_on(BackendId::Acl);
+        if (impl.kernel.fallback_only)
+            return true;
+        if (impl.kernel.native == exec_single_acl)
+            return !fused_acl_unsupported({op}).empty();
+        if (impl.kernel.native == exec_mapped_acl_ops)
+            return !mapped_acl_unsupported(op, /*throw_invalid_variant=*/false).empty();
+        return false;
+    }
+
+    static bool acl_fused_may_relay(const FusedOp *fop)
+    {
+        if (!fop || !enable_tuner) return false;
+        // Only MatmulTuner and ConvTuner create relay groups, and only when
+        // the backend registers the corresponding OpCapability.
+        const bool has_matmul = has_op_capability(BackendId::Acl, OpCapability::Matmul);
+        const bool has_conv = has_op_capability(BackendId::Acl, OpCapability::Conv2d)
+            || has_op_capability(BackendId::Acl, OpCapability::Conv2dBackwardInput)
+            || has_op_capability(BackendId::Acl, OpCapability::Conv2dBackwardWeight);
+        if (!has_matmul && !has_conv) return false;
+        bool has_reduce_add = false;
+        bool has_mul = false;
+        for (Op *sub : fop->ops)
+        {
+            if (sub->is_op(op_ids::reduce()) && sub->ns == ns_add) has_reduce_add = true;
+            else if (sub->is_op(op_ids::binary()) && sub->ns == ns_multiply) has_mul = true;
+        }
+        return has_reduce_add && has_mul;
+    }
+
     static jit_op_entry_t compile_acl_fused(Op *op)
     {
         LOGv << "compile" << op;
+        auto *fop = static_cast<FusedOp *>(op);
+        // Segments executed by exec_fused_acl (including exec_fused_ascendc)
+        // never use generated CUDA/CPU C++ source or KernelIR tuning; skip
+        // OpCompiler/post_pass/TunerManager unless a relay tuner can apply.
+        if (!acl_fused_may_relay(fop))
+            return &exec_fused_acl;
         OpCompiler oc(op);
         string *src = &oc.src;
         for (auto op_type : get_op_types())
@@ -1033,7 +1086,6 @@ namespace jittor
             src = &src_after_passes;
         }
         op->optimize_generated_source(*src);
-        auto *fop = static_cast<FusedOp *>(op);
         // Tuning creates relay groups. Choose the executable only after the
         // registered passes have finished, preserving their source and key.
         if (!fop->context->vrm.relay_groups.empty())

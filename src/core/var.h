@@ -192,37 +192,16 @@ struct Var final : Node {
     int64 numel();
     void set_shape(NanoVector shape);
     bool alloc(Allocator* allocator);
-    inline void share_with(Var* x, int64 offset = 0) {
-        CHECK_EXIST;
-        int64 new_offset = static_cast<int64>(x->storage_offset_bytes) + offset;
-        CHECK(new_offset >= 0) << "share_with negative storage offset" << new_offset;
-        set_storage_version(x->storage_version_token());
-        share_src = x;
-        share_offset = offset;
-        storage_offset_bytes = static_cast<size_t>(new_offset);
-        int64 src_cap = x->storage_capacity_bytes;
-        if (src_cap < 0 && x->num >= 0) {
-            int64 span = x->storage_span_bytes();
-            int64 off = static_cast<int64>(x->storage_offset_bytes);
-            if (span > 0 && off >= 0 && off <= std::numeric_limits<int64>::max() - span)
-                src_cap = off + span;
-        }
-        if (src_cap >= 0 && src_cap > storage_capacity_bytes)
-            storage_capacity_bytes = src_cap;
-    }
+    void share_with(Var* x, int64 offset = 0);
     // Whether alloc() still owes this var an aliased buffer.
-    inline bool is_sharing() const { CHECK_EXIST; return share_src != nullptr; }
-    // Whether two distinct vars are members of the same established share ring.
-    inline bool shares_allocation_with(const Var* other) const {
+    inline bool is_sharing() const {
         CHECK_EXIST;
-        if (!other || other == this || !share_next) return false;
-        auto* member = share_next;
-        while (member != this) {
-            if (member == other) return true;
-            member = member->share_next;
-        }
-        return false;
+        return __atomic_load_n(&share_src, __ATOMIC_ACQUIRE) != nullptr;
     }
+    // Synchronized read of storage_offset_bytes when an async batch may be in flight.
+    size_t current_storage_offset_bytes() const;
+    // Whether two distinct vars are members of the same established share ring.
+    bool shares_allocation_with(const Var* other) const;
 };
 
 // Maintain the share ring described above. Linking happens once, in
@@ -232,7 +211,8 @@ void share_group_link(Var* parent, Var* child);
 void share_group_unlink(Var* v);
 // Held by every change to and walk of a share ring (see var.cc).
 EXTERN_LIB std::mutex& share_ring_mutex();
-// share_group_unlink for a caller that holds share_ring_mutex().
+// share_group_link / share_group_unlink for a caller that holds share_ring_mutex().
+void share_group_link_locked(Var* parent, Var* child);
 void share_group_unlink_locked(Var* v);
 
 struct VarPtr {

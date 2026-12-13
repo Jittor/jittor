@@ -505,6 +505,7 @@ class Optimizer(object):
         params = []
         params_has_grad = []
         tp_parameters = None
+        has_ddp_params = False
         for pg in self.param_groups:
             for p in pg['params']:
                 params.append(p)
@@ -515,6 +516,8 @@ class Optimizer(object):
                         tp_parameters = [p]
                     else:
                         tp_parameters.append(p)
+                if not has_ddp_params and getattr(p, "_jittor_ddp_state", None) is not None:
+                    has_ddp_params = True
         n_param_grads = len(params_has_grad)
         if self.__input_params:
             for p in self.__input_params:
@@ -542,7 +545,18 @@ class Optimizer(object):
 
         # Gathered parameters own this forward's graph; native optimizers still
         # consume only the resulting rank-local gradient and master shards.
-        jt.sync(grad_targets)
+        sync_before_bwd = getattr(jt.core, "_sync_before_backward", None)
+        if (
+            sync_before_bwd is not None
+            and not fsdp_parameter_ids
+            and not tp_parameters
+            and not has_ddp_params
+            and not jt.in_mpi
+            and isinstance(loss, jt.Var)
+        ):
+            sync_before_bwd(grad_targets, loss)
+        else:
+            jt.sync(grad_targets)
         # get gradient. `grad_optional` says which parameters the loss does not
         # reach at all (None) instead of handing back a zero indistinguishable
         # from a real one: torch.optim skips such a parameter for the step
@@ -714,6 +728,38 @@ class Optimizer(object):
         """
         jt.flags.node_order = 0
         self.zero_grad()
+        flush_after = getattr(jt.core, "_flush_after_step", None)
+        if (
+            flush_after is not None
+            and jt.flags.async_execution
+            and not jt.in_mpi
+            and not jt.flags.keep_graph
+            and not jt.core.graph_capture_active()
+        ):
+            step_vars = []
+            has_distributed = False
+            for pg in self.param_groups:
+                for p in pg["params"]:
+                    if (
+                        getattr(p, "_jittor_ddp_state", None) is not None
+                        or getattr(p, "_jittor_tp_spec", None) is not None
+                        or getattr(p, "_jittor_fsdp_state", None) is not None
+                        or getattr(p, "_jittor_fsdp2_entry", None) is not None
+                    ):
+                        has_distributed = True
+                        break
+                    if isinstance(p, jt.Var):
+                        step_vars.append(p)
+                if has_distributed:
+                    break
+                for key in ("values", "m", "v"):
+                    bufs = pg.get(key)
+                    if bufs:
+                        for b in bufs:
+                            if isinstance(b, jt.Var):
+                                step_vars.append(b)
+            if not has_distributed and step_vars:
+                flush_after(step_vars)
 
 
     def step(self, loss=None, retain_graph=False):

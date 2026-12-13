@@ -126,6 +126,8 @@ _RERECORD_LIMIT = 8
 
 #: Cached C++ fast-replay argument matcher, avoiding per-call getattr.
 _MATCH_FAST_CUDA_STEP_REPLAY_ARGS = getattr(_core, "_match_fast_cuda_step_replay_args", None)
+#: Cached non-blocking flush for pending post-replay ops.
+_FLUSH_PENDING_NON_KEPT = getattr(_core, "_flush_pending_non_kept", None)
 
 
 #: Ops whose output depends on more than their inputs. A captured graph
@@ -185,7 +187,7 @@ class _no_auto:
 
 class _Capture:
     __slots__ = ("inputs", "host_inputs", "outputs", "template", "params", "bindings",
-                 "training", "amp_state", "signature")
+                 "training", "amp_state", "signature", "graph_bytes", "output_bytes")
 
 
 class _Unreplayable(Exception):
@@ -823,6 +825,7 @@ class GraphReplay:
         # engages on its own, and a recording holds every intermediate.
         self._max_retained_bytes = max_retained_bytes
         self._graph_bytes = 0
+        self._pending_out_bytes = 0
         # The device-side recording of a replay, once there is one. Replaying
         # through the executor still costs about 4 us of host time per
         # operator -- the plan walk, the per-operator scopes, the allocation
@@ -908,7 +911,9 @@ class GraphReplay:
         # times by the view ops of channels-last activations, captured 0.5 GB
         # above its eager peak.
         flush_before = jt.flags.auto_flush_ops
+        async_flush_before = jt.flags.async_flush_ops
         jt.flags.auto_flush_ops = 0
+        jt.flags.async_flush_ops = 0
         rank_before = jt.flags.auto_compile_shapes_rank
         if rank_before > 4:
             jt.flags.auto_compile_shapes_rank = 4
@@ -949,6 +954,12 @@ class GraphReplay:
                 private_inputs = _input_vars((private_args, private_kwargs), [])
                 guarded_leaves = [p for p in params if isinstance(p, jt.Var)]
                 _core._fold_graph_constants(outputs, private_inputs, guarded_leaves)
+                # Measure the captured call's own working set (after all inputs
+                # and parameters are materialized, with weak_sync=False and
+                # keep_graph=2 matching recording block reuse). Measuring on the
+                # earlier warm-up call included lazy parameter initializations
+                # and unrelated pending work swept by weak sync.
+                working = _WorkingSet()
                 # These vars' own graph and nothing else. A plain `sync()` is a
                 # weak sync: it also sweeps in whatever other holder vars happen
                 # to be pending, and with `keep_graph` on those become part of
@@ -956,6 +967,7 @@ class GraphReplay:
                 # replay. Measured through nsys, a capture taken with unrelated
                 # work pending executed 219 kernels a call instead of 132.
                 jt.sync(outputs, False, False)
+                graph_bytes = max(0, working.bytes())
             if any(o.is_finished for o in outputs):
                 # Nothing outside this method has touched the graph yet, so
                 # what can have finished it is the traced call reading a value
@@ -968,6 +980,7 @@ class GraphReplay:
         finally:
             _TRACING[0] -= 1
             jt.flags.auto_compile_shapes_rank = rank_before
+            jt.flags.async_flush_ops = async_flush_before
             jt.flags.auto_flush_ops = flush_before
             jt.flags.keep_graph = before
 
@@ -986,6 +999,8 @@ class GraphReplay:
         cap.training = _training(self._module)
         cap.amp_state = (int(jt.flags.amp_reg), _amp_context.torch_autocast_active())
         cap.signature = _signature(args, kwargs)
+        cap.graph_bytes = graph_bytes
+        cap.output_bytes = sum(o.numel() * _element_size(o.dtype) for o in outputs)
         return cap
 
     # -- guards --------------------------------------------------------
@@ -1252,7 +1267,21 @@ class GraphReplay:
         # `model(x).sync(False)`, which is how an inference loop is written,
         # then destroyed the capture on every single call: 13 captures for 14
         # replays, and the whole thing 3.5x slower than eager.
+        # Replay bypasses lazy op construction, so post-replay pending ops
+        # (such as `.sum()` or `.argmax()` chained onto large outputs) do not
+        # trip `auto_flush_ops` on their own and would otherwise pin every
+        # previous replay's output buffer until an explicit sync. Flush
+        # pending non-kept roots non-blockingly before staging fresh output
+        # buffers once cumulative replay output bytes cross `auto_flush_bytes`.
+        if self._pending_out_bytes >= (1 << 20):
+            flush_bytes = flags.auto_flush_bytes
+            if (flush_bytes > 0 and flags.auto_flush_ops > 0
+                    and self._pending_out_bytes >= flush_bytes):
+                self._pending_out_bytes = 0
+                if _FLUSH_PENDING_NON_KEPT is not None:
+                    _FLUSH_PENDING_NON_KEPT()
         outs = [_empty_like(o) for o in cap.outputs]
+        self._pending_out_bytes += cap.output_bytes
 
         # A recorded device graph re-issues the whole step with one call. The
         # input copies above are on the same stream, so they are ordered ahead
@@ -1319,7 +1348,6 @@ class GraphReplay:
             argument_state = (_signature(args, kwargs), _host_state((args, kwargs)))
             given_inputs = _input_vars((args, kwargs), [])
             input_versions = [(v.var_ptr, v._saved_storage_version()) for v in given_inputs]
-            working = _WorkingSet()
             with _capture_barriers() as barriers, _no_auto(), jt.no_grad():
                 result = self._module(*args, **kwargs)
                 _sync_result(result)
@@ -1340,14 +1368,14 @@ class GraphReplay:
                     "argument, which graph replay cannot reproduce")
                 self.stats["rebuilt"] += 1
                 return result
-            # What a device recording of this graph would hold.
-            self._graph_bytes = working.bytes()
             cap = self._capture = self._capture_now(args, kwargs)
             self.stats["captured"] += 1
             if cap is None:
                 # The warm-up already computed this call's answer.
                 self.stats["rebuilt"] += 1
                 return result
+            # What a device recording of this graph would hold.
+            self._graph_bytes = cap.graph_bytes
             if self._worth_it is None:
                 self._measure(args, kwargs)
                 if self._refused is not None:
@@ -1357,6 +1385,7 @@ class GraphReplay:
                 self.stats["captured"] += 1
                 if cap is None:
                     return self._eager(args, kwargs)
+                self._graph_bytes = cap.graph_bytes
 
         # The results are copies, not the captured Vars: reading a captured
         # output directly would finish the graph -- `clone()` here finished it
@@ -1401,6 +1430,7 @@ class GraphReplay:
         self._graph_host_prefix_bytes = 0
         self._graph_out = None
         self._graph_refused = None
+        self._pending_out_bytes = 0
         cap, self._capture = self._capture, None
         if cap is None:
             return

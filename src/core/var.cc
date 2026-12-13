@@ -14,6 +14,7 @@
 #include "bindings/pybind/py_var_tracer.h"
 #include "mem/swap.h"
 #include "runtime/device.h"
+#include "runtime/async_exec.h"
 #include "ops/op_register.h"
 
 namespace jittor {
@@ -120,16 +121,22 @@ std::mutex& share_ring_mutex() {
     return *mutex;
 }
 
-void share_group_link(Var* parent, Var* child) {
-    std::lock_guard<std::mutex> guard(share_ring_mutex());
+void share_group_link_locked(Var* parent, Var* child) {
     if (PREDICT_BRANCH_NOT_TAKEN(child->share_next != nullptr))
         share_group_unlink_locked(child);
-    if (!parent->share_next)
-        parent->share_next = parent->share_prev = parent;
+    if (!parent->share_next) {
+        parent->share_prev = parent;
+        __atomic_store_n(&parent->share_next, parent, __ATOMIC_RELEASE);
+    }
     child->share_prev = parent;
-    child->share_next = parent->share_next;
+    __atomic_store_n(&child->share_next, parent->share_next, __ATOMIC_RELEASE);
     parent->share_next->share_prev = child;
-    parent->share_next = child;
+    __atomic_store_n(&parent->share_next, child, __ATOMIC_RELEASE);
+}
+
+void share_group_link(Var* parent, Var* child) {
+    std::lock_guard<std::mutex> guard(share_ring_mutex());
+    share_group_link_locked(parent, child);
 }
 
 void share_group_unlink(Var* v) {
@@ -148,18 +155,21 @@ void share_group_unlink_locked(Var* v) {
     if (!v->share_next) return;
     Var* nxt = v->share_next;
     Var* prv = v->share_prev;
-    v->share_next = v->share_prev = nullptr;
+    v->share_prev = nullptr;
+    __atomic_store_n(&v->share_next, static_cast<Var*>(nullptr), __ATOMIC_RELEASE);
     if (nxt == v) return;
-    prv->share_next = nxt;
+    __atomic_store_n(&prv->share_next, nxt, __ATOMIC_RELEASE);
     nxt->share_prev = prv;
-    if (nxt->share_next == nxt)
-        nxt->share_next = nxt->share_prev = nullptr;
+    if (nxt->share_next == nxt) {
+        nxt->share_prev = nullptr;
+        __atomic_store_n(&nxt->share_next, static_cast<Var*>(nullptr), __ATOMIC_RELEASE);
+    }
 }
 
 void free_var(Var* v) {
     if (PREDICT_BRANCH_NOT_TAKEN((bool)_var_free_hook)) _var_free_hook(v);
     Var::number_of_lived_vars.fetch_sub(1, std::memory_order_relaxed);
-    if (PREDICT_BRANCH_NOT_TAKEN(v->share_next != nullptr))
+    if (PREDICT_BRANCH_NOT_TAKEN(__atomic_load_n(&v->share_next, __ATOMIC_ACQUIRE) != nullptr))
         share_group_unlink(v);
     if (save_mem)
         free_with_swap(v);
@@ -182,7 +192,7 @@ void free_var_mem(Var* v) {
     // was running", and the only place that can answer is here.
     if (PREDICT_BRANCH_NOT_TAKEN(batch_released_vars != nullptr))
         batch_released_vars->push_back(v);
-    if (PREDICT_BRANCH_NOT_TAKEN(v->share_next != nullptr))
+    if (PREDICT_BRANCH_NOT_TAKEN(__atomic_load_n(&v->share_next, __ATOMIC_ACQUIRE) != nullptr))
         share_group_unlink(v);
     if (save_mem)
         free_with_swap(v);
@@ -356,71 +366,162 @@ void Var::set_storage_strides(NanoVector strides) {
     set_storage_strides(expanded);
 }
 
+void Var::share_with(Var* x, int64 offset) {
+    CHECK_EXIST;
+    std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
+    if (async_exec_inflight.load(std::memory_order_acquire) != 0)
+        ring_lock.lock();
+    int64 new_offset = static_cast<int64>(x->storage_offset_bytes) + offset;
+    CHECK(new_offset >= 0) << "share_with negative storage offset" << new_offset;
+    set_storage_version(x->storage_version_token());
+    __atomic_store_n(&share_src, x, __ATOMIC_RELEASE);
+    share_offset = offset;
+    storage_offset_bytes = static_cast<size_t>(new_offset);
+    int64 src_cap = x->storage_capacity_bytes;
+    if (src_cap < 0 && x->num >= 0) {
+        int64 span = x->storage_span_bytes();
+        int64 off = static_cast<int64>(x->storage_offset_bytes);
+        if (span > 0 && off >= 0 && off <= std::numeric_limits<int64>::max() - span)
+            src_cap = off + span;
+    }
+    if (src_cap >= 0 && src_cap > storage_capacity_bytes)
+        storage_capacity_bytes = src_cap;
+}
+
+size_t Var::current_storage_offset_bytes() const {
+    CHECK_EXIST;
+    if (async_exec_inflight.load(std::memory_order_acquire) == 0)
+        return storage_offset_bytes;
+    std::lock_guard<std::mutex> guard(share_ring_mutex());
+    return storage_offset_bytes;
+}
+
+bool Var::shares_allocation_with(const Var* other) const {
+    CHECK_EXIST;
+    if (!other || other == this) return false;
+    std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
+    if (async_exec_inflight.load(std::memory_order_acquire) != 0)
+        ring_lock.lock();
+    if (!share_next) return false;
+    auto* member = share_next;
+    while (member != this) {
+        if (member == other) return true;
+        member = member->share_next;
+    }
+    return false;
+}
+
 bool Var::alloc(Allocator* allocator) {
     if (mem_ptr) return true;
-    if (auto* x = share_src) {
+    const bool async_inflight = async_exec_inflight.load(std::memory_order_acquire) != 0;
+    if (auto* x = __atomic_load_n(&share_src, __ATOMIC_ACQUIRE)) {
         // x->allocator used to be dereferenced unconditionally: sharing with a
         // var that has not been allocated yet (nothing forces the source to be
         // allocated first) called a virtual function through a null pointer.
         // With the request in its own field the source's state can be asked
         // about, and an unusable source simply falls through to a real alloc.
-        int64 abs_offset = static_cast<int64>(x->storage_offset_bytes) + share_offset;
+        // Snapshot shared metadata under share_ring_mutex when an async batch
+        // may be running concurrently with graph construction, and perform the
+        // allocator->share_with() call outside the mutex to preserve lock order.
         const size_t span = static_cast<size_t>(storage_span_bytes());
         const bool empty_view = (span == 0);
+        int64 rel_offset = 0;
+        size_t x_storage_offset = 0;
+        int64 abs_offset = 0;
+        Allocator* x_alloc = nullptr;
+        size_t x_allocation = 0;
+        void* x_mem_ptr = nullptr;
+        int64 x_storage_cap = -1;
+        int64 x_span = 0;
+        int64 x_num = 0;
+        {
+            std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
+            if (async_inflight) ring_lock.lock();
+            rel_offset = share_offset;
+            x_storage_offset = x->storage_offset_bytes;
+            abs_offset = static_cast<int64>(x_storage_offset) + rel_offset;
+            x_alloc = x->allocator;
+            x_allocation = x->allocation;
+            x_mem_ptr = x->mem_ptr;
+            x_storage_cap = x->storage_capacity_bytes;
+            x_span = x->storage_span_bytes();
+            x_num = x->num;
+        }
         const size_t share_check_offset = empty_view ? 0 : static_cast<size_t>(abs_offset);
-        const bool src_backed = (x->mem_ptr != nullptr);
-        if (abs_offset >= 0 && x->allocator && (src_backed || empty_view)
-                && x->allocator->share_with(span, x->allocation, share_check_offset)) {
+        const bool src_backed = (x_mem_ptr != nullptr);
+        if (abs_offset >= 0 && x_alloc && (src_backed || empty_view)
+                && x_alloc->share_with(span, x_allocation, share_check_offset)) {
+            void* new_ptr = nullptr;
             if (src_backed) {
-                char* base_ptr = x->storage_span_bytes() == 0
-                    ? static_cast<char*>(x->mem_ptr)
-                    : static_cast<char*>(x->mem_ptr) - x->storage_offset_bytes;
-                mem_ptr = empty_view ? base_ptr : base_ptr + abs_offset;
-            } else {
-                mem_ptr = nullptr;
+                char* base_ptr = x_span == 0
+                    ? static_cast<char*>(x_mem_ptr)
+                    : static_cast<char*>(x_mem_ptr) - x_storage_offset;
+                new_ptr = empty_view ? base_ptr : base_ptr + abs_offset;
             }
-            storage_offset_bytes = static_cast<size_t>(abs_offset);
-            int64 src_cap = x->storage_capacity_bytes;
-            if (src_cap < 0 && x->num >= 0) {
-                int64 src_span = x->storage_span_bytes();
-                int64 off = static_cast<int64>(x->storage_offset_bytes);
-                if (src_span > 0 && off >= 0 && off <= std::numeric_limits<int64>::max() - src_span)
-                    src_cap = off + src_span;
+            int64 src_cap = x_storage_cap;
+            if (src_cap < 0 && x_num >= 0) {
+                int64 off = static_cast<int64>(x_storage_offset);
+                if (x_span > 0 && off >= 0 && off <= std::numeric_limits<int64>::max() - x_span)
+                    src_cap = off + x_span;
             }
-            if (src_cap >= 0)
-                storage_capacity_bytes = src_cap;
-            else if (empty_view)
-                storage_capacity_bytes = -1;
-            allocation = x->allocation;
-            this->allocator = x->allocator;
-            // The request is consumed. This is what overwriting `allocator`
-            // used to do implicitly; keeping it would re-alias on a later
-            // alloc of the same var (free_var_mem then realloc).
-            share_src = nullptr;
-            share_offset = 0;
-            // The request is gone but the *relationship* has to outlive it:
-            // from here on this var is a sub-range of x's block and nothing
-            // else records that, so migration would move it alone and drop
-            // the alias. A parent with no block (a zero-sized var: see the
-            // size==0 branch in the raw allocators) has no sub-ranges.
-            if (mem_ptr) share_group_link(x, this);
+            {
+                std::lock_guard<std::mutex> ring_guard(share_ring_mutex());
+                storage_offset_bytes = static_cast<size_t>(abs_offset);
+                if (src_cap >= 0)
+                    storage_capacity_bytes = src_cap;
+                else if (empty_view)
+                    storage_capacity_bytes = -1;
+                allocation = x_allocation;
+                this->allocator = x_alloc;
+                // The request is consumed. This is what overwriting `allocator`
+                // used to do implicitly; keeping it would re-alias on a later
+                // alloc of the same var (free_var_mem then realloc).
+                __atomic_store_n(&share_src, static_cast<Var*>(nullptr), __ATOMIC_RELEASE);
+                share_offset = 0;
+                mem_ptr = new_ptr;
+                // The request is gone but the *relationship* has to outlive it:
+                // from here on this var is a sub-range of x's block and nothing
+                // else records that, so migration would move it alone and drop
+                // the alias. A parent with no block (a zero-sized var: see the
+                // size==0 branch in the raw allocators) has no sub-ranges.
+                if (mem_ptr) share_group_link_locked(x, this);
+            }
             return true;
         }
-        share_src = nullptr;
-        share_offset = 0;
+        {
+            std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
+            if (async_inflight) ring_lock.lock();
+            __atomic_store_n(&share_src, static_cast<Var*>(nullptr), __ATOMIC_RELEASE);
+            share_offset = 0;
+            storage_offset_bytes = 0;
+            storage_capacity_bytes = -1;
+        }
         // Independent storage gets an independent mutation version token so
         // writes here do not bump the untouched source's saved version.
         set_storage_version(StorageVersionPtr::make(id));
         USER_CHECK(size == 0 || (is_contiguous() && (!input() || !input()->is_storage_view())))
             << "Allocator cannot represent shared strided storage";
     }
+    void* new_ptr = nullptr;
+    size_t new_allocation = 0;
     {
         StepTraceVarScope trace_var(this);
-        mem_ptr = allocator->alloc(storage_span_bytes(), allocation);
+        new_ptr = allocator->alloc(storage_span_bytes(), new_allocation);
     }
-    storage_offset_bytes = 0;
-    storage_capacity_bytes = storage_span_bytes();
-    this->allocator = allocator;
+    const int64 span_bytes = storage_span_bytes();
+    auto commit = [&]() {
+        storage_offset_bytes = 0;
+        storage_capacity_bytes = span_bytes;
+        allocation = new_allocation;
+        this->allocator = allocator;
+        mem_ptr = new_ptr;
+    };
+    if (async_inflight) {
+        std::lock_guard<std::mutex> ring_guard(share_ring_mutex());
+        commit();
+    } else {
+        commit();
+    }
     // A failed allocation throws (see AlignedAllocator::alloc and
     // CudaDeviceAllocator::alloc), so a null pointer here only means a
     // zero-sized var, which is allocated as far as callers are concerned.
