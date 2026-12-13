@@ -1279,7 +1279,7 @@ def _make_ast_source(ASTSource, jitfn, signature, constants, aligned=()):
             type(last).__name__ if last else "?", last))
 
 
-def _compile(jitfn, signature, constants, options=None, device=0, aligned=()):
+def _compile(jitfn, signature, constants, options=None, device=0, aligned=(), *, warmup=False):
     """Compile (cached) and return a dict with cubin/name/launch metadata.
 
     ``options`` is an optional dict of launch options forwarded to triton
@@ -1369,7 +1369,28 @@ def _compile(jitfn, signature, constants, options=None, device=0, aligned=()):
             "ttir": compiled.asm.get("ttir", ""),
         }
         _COMPILE_CACHE[key] = info
-        return info
+
+    # Direct triton.compile bypasses JITFunction.run. As in Triton, publish
+    # first, then notify outside the lock: hooks can launch kernels or raise.
+    runtime = getattr(getattr(triton, "knobs", None), "runtime", None)
+    hook = getattr(runtime, "jit_post_compile_hook", None)
+    if hook is not None:
+        from triton.compiler.compiler import make_backend
+        from triton.runtime.jit import compute_cache_key
+
+        # Reconstruct the binder's specialization from the actual ASTSource.
+        # The bridge's internal cache key contains process-local identities.
+        specialization = [
+            (kind, src.constants[(i,)] if kind == "constexpr" else
+             "D" if (i,) in src.attrs else "")
+            for i, kind in enumerate(src.signature.values())
+        ]
+        raw_options = dict(sorted((options or {}).items()))
+        hook_key = compute_cache_key({}, specialization, raw_options)
+        parsed = make_backend(target).parse_options({**raw_options, **src.parse_options()})
+        jitfn._call_hook(hook, hook_key, src.signature, target, device,
+                         src.constants, parsed, [src.attrs], warmup)
+    return info
 
 
 # --------------------------------------------------------------------------- #
@@ -2517,7 +2538,7 @@ def _run(jitfn, args, kwargs, grid, *, warmup=False, _bound_arguments=None):
     alignment = _launch_alignment(jitfn, runtime_vals, pointers)
     compile_started = time.perf_counter() if _stats_t0 else 0.0
     info = _compile(jitfn, signature, constants, options, device=_launch_dev,
-                    aligned=alignment)
+                    aligned=alignment, warmup=warmup)
     compile_time = time.perf_counter() - compile_started if compile_started else 0.0
     if info.get("launch_pdl"):
         raise JittorTritonError("CUDA programmatic dependent launch is not supported")
