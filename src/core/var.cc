@@ -186,12 +186,18 @@ void free_var(Var* v) {
 }
 
 vector<Var*>* batch_released_vars = nullptr;
+std::atomic<DeviceStorageInvalidateHook> device_storage_invalidate_hook{nullptr};
 
 void free_var_mem(Var* v) {
     // See var.h. The executor asks "did this var's storage go while my batch
     // was running", and the only place that can answer is here.
     if (PREDICT_BRANCH_NOT_TAKEN(batch_released_vars != nullptr))
         batch_released_vars->push_back(v);
+    if (v->allocator && v->allocator->is_cuda() && v->mem_ptr) {
+        const int64 span = v->storage_span_bytes();
+        notify_device_storage_invalidated(
+            v->allocator->device(), v->mem_ptr, span > 0 ? static_cast<size_t>(span) : 0u);
+    }
     if (PREDICT_BRANCH_NOT_TAKEN(__atomic_load_n(&v->share_next, __ATOMIC_ACQUIRE) != nullptr))
         share_group_unlink(v);
     if (save_mem)
@@ -374,6 +380,8 @@ void Var::share_with(Var* x, int64 offset) {
     int64 new_offset = static_cast<int64>(x->storage_offset_bytes) + offset;
     CHECK(new_offset >= 0) << "share_with negative storage offset" << new_offset;
     set_storage_version(x->storage_version_token());
+    if (x->flag(VarFlags::_capture_dynamic_input))
+        set_flag(VarFlags::_capture_dynamic_input, 1);
     __atomic_store_n(&share_src, x, __ATOMIC_RELEASE);
     share_offset = offset;
     storage_offset_bytes = static_cast<size_t>(new_offset);

@@ -46,8 +46,14 @@ uint64_t kernel_registry_epoch();
 // not restrict it away from the current runtime mode.
 bool kernel_cuda_sole_candidate(const char* op, PyObject* expected_impl);
 
+// Same contract for the ACL candidate list for `op`.
+bool kernel_acl_sole_candidate(const char* op, PyObject* expected_impl);
+
 // True iff the CUDA candidate list for `op` is empty (or `op` is unregistered).
 bool kernel_cuda_has_no_candidates(const char* op);
+
+// Same contract for the ACL candidate list for `op`.
+bool kernel_acl_has_no_candidates(const char* op);
 
 // True iff every CUDA candidate for `op` declines under `no_grad` via the
 // native `rms_training` rule (or `op` has no CUDA candidates).

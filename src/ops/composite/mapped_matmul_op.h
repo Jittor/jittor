@@ -45,6 +45,11 @@ struct MappedMatmulOp : Op {
     // products, and a gradient has to use the arithmetic of the forward it
     // differentiates rather than whatever the flag says when it is built.
     bool allow_reduced_precision;
+    // True when constructed under `no_grad` (excluding backward products built
+    // by `grad()`). Captured on the constructing thread so async execution
+    // workers observe the exact inference mode without reading thread-local
+    // `no_grad` or post-backward `_graph_freed` state on `c`.
+    bool constructed_no_grad = false;
 
     MappedMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b, bool allow_reduced_precision, vector<Var*>&& bias={});
 

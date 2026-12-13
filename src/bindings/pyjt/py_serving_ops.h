@@ -124,4 +124,26 @@ PyObject* wrap_mapped_matmul_operand_grads(
     PyObject* product_obj, PyObject* a_obj, PyObject* b_obj,
     PyObject* aa_obj, PyObject* bb_obj);
 
+// General C++ batch helpers for Optimizer host loops (100% backend-agnostic).
+// @pyjt(_optim_params_plain)
+bool optim_params_plain(PyObject* params, PyObject* exact_var_type, bool require_trainable);
+
+// @pyjt(_optim_state_buffers_aligned)
+bool optim_state_buffers_aligned(PyObject* params, PyObject* state_lists, PyObject* var_type);
+
+// @pyjt(_optim_batch_update_vars)
+bool optim_batch_update_vars(PyObject* targets, PyObject* values, PyObject* exact_var_type);
+
+// @pyjt(_optim_batch_store_grads)
+bool optim_batch_store_grads(PyObject* slots, PyObject* grads, PyObject* exact_var_type);
+
+// @pyjt(_optim_batch_zero_grad)
+bool optim_batch_zero_grad(PyObject* grads, PyObject* zeros, PyObject* exact_var_type);
+
+// @pyjt(_optim_fused_sgd_acl_fast)
+PyObject* optim_fused_sgd_acl_fast(
+    PyObject* params, PyObject* velocities, PyObject* gradients,
+    double lr, double momentum, double weight_decay, double dampening,
+    bool nesterov, bool first_step);
+
 } // namespace jittor

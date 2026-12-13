@@ -2,6 +2,7 @@
 #include "acl_runtime.h"
 #include "acl_jittor.h"
 #include "acl_workspace.h"
+#include "core/var.h"
 #include "runtime/backend.h"
 #include "runtime/backend_streams.h"
 #include "runtime/device_state.h"
@@ -24,6 +25,7 @@
 namespace jittor {
 
 EXTERN_LIB void init_acl_ops();
+void acl_weight_nz_cache_clear() noexcept;
 
 namespace {
 
@@ -601,6 +603,8 @@ void copy_async(void* destination, Device destination_device, const void* source
         check_acl(aclrtMemcpyAsync(destination, size, source, size, kind,
                                    static_cast<aclrtStream>(stream.handle)), "aclrtMemcpyAsync");
     });
+    if (destination_device.backend == BackendId::Acl)
+        notify_device_storage_invalidated(destination_device.index, destination, size);
 }
 
 void copy(void* destination, Device destination_device, const void* source,
@@ -1013,6 +1017,7 @@ void shutdown_acl_backend() noexcept {
     owner->drained = true;
     release_all_acl_workspaces();
     release_all_acl_foreach_coefficients();
+    acl_weight_nz_cache_clear();
     for (const auto& stream : owner->streams) {
         report_acl(aclrtSetDevice(stream.second.device), "select ACL unsubscribe device");
         if (stream.second.subscribed)

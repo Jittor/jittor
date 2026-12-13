@@ -43,6 +43,8 @@ MappedAddLayerNormOp::MappedAddLayerNormOp(
         set_flag(OpFlags::_grads);
         mean = create_output(nullptr, a->dtype());
         rstd = create_output(nullptr, a->dtype());
+        mean->set_stop_grad();
+        rstd->set_stop_grad();
         // Backward reads x_out (= a + b), never a or b separately.
         x_out->set_flag(VarFlags::_needed_by_backward);
         weight->set_flag(VarFlags::_needed_by_backward);

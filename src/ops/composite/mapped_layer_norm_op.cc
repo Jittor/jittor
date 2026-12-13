@@ -42,6 +42,8 @@ MappedLayerNormOp::MappedLayerNormOp(
         set_flag(OpFlags::_grads);
         mean = create_output(nullptr, x->dtype());
         rstd = create_output(nullptr, x->dtype());
+        mean->set_stop_grad();
+        rstd->set_stop_grad();
         x->set_flag(VarFlags::_needed_by_backward);
         weight->set_flag(VarFlags::_needed_by_backward);
         bias->set_flag(VarFlags::_needed_by_backward);

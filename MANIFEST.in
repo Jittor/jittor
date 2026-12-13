@@ -963,6 +963,10 @@ include src/ops/composite/mapped_layer_norm_op.cc
 include src/ops/composite/mapped_layer_norm_op.h
 include src/ops/composite/mapped_matmul_op.cc
 include src/ops/composite/mapped_matmul_op.h
+include src/ops/composite/mapped_max_pool2d_bwd_op.cc
+include src/ops/composite/mapped_max_pool2d_bwd_op.h
+include src/ops/composite/mapped_max_pool2d_op.cc
+include src/ops/composite/mapped_max_pool2d_op.h
 include src/ops/composite/mapped_packed_matmul_op.cc
 include src/ops/composite/mapped_packed_matmul_op.h
 include src/ops/composite/mapped_relu_bwd_op.cc

@@ -148,6 +148,10 @@ struct VarFlags {
         // materializes it so precomputed cross-step tensors neither recompute
         // every step nor trigger mid-run JIT invalidation on a later sync_all.
         _fused_before,
+        // Dynamic input leaf allocated by GraphReplay / StepCapture /
+        // GraphedModule whose bytes are overwritten on every replay. Backend
+        // static-weight layout caches must never cache or freeze this storage.
+        _capture_dynamic_input,
         _end,
     };
 };

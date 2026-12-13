@@ -673,8 +673,16 @@ def _matmul_kernel_dispatch(op, a, b, trans_a, trans_b):
 def _transpose_base_last2(x):
     query = getattr(x, "_is_last2_transpose_view", None)
     if query is not None and query():
-        return x._transpose_view_base()
-    return None
+        base = x._transpose_view_base()
+    else:
+        pending = getattr(x, "_is_pending_last2_transpose", None)
+        if pending is not None and pending():
+            base = x._pending_last2_transpose_base()
+        else:
+            return None
+    if x.is_stop_grad() and not base.is_stop_grad():
+        base = base.detach()
+    return base
 
 
 class _AdjointOfTransposeView(jt.Function):

@@ -498,4 +498,16 @@ EXTERN_LIB vector<Var*>* batch_released_vars;
 // here rather than calling `allocator->free` itself.
 void free_var_mem(Var* v);
 
+// Optional backend-registered hook notified when device storage is freed or
+// overwritten in place (e.g. ACL's FRACTAL_NZ weight layout cache). Null when
+// inactive, costing a single relaxed atomic load on the hot path.
+using DeviceStorageInvalidateHook = void (*)(int device_id, const void* ptr, size_t bytes);
+EXTERN_LIB std::atomic<DeviceStorageInvalidateHook> device_storage_invalidate_hook;
+inline void notify_device_storage_invalidated(int device_id, const void* ptr, size_t bytes) {
+    if (PREDICT_BRANCH_NOT_TAKEN(ptr != nullptr)) {
+        if (auto fn = device_storage_invalidate_hook.load(std::memory_order_acquire))
+            fn(device_id, ptr, bytes);
+    }
+}
+
 } // jittor

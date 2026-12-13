@@ -14,7 +14,7 @@ from typing import Union
 from collections.abc import Sequence, Iterable
 
 
-from ._code import acl_emit, acl_program
+from ._code import acl_emit, acl_program, canonical_dtype_name
 from .._soc import kernel_available
 
 #: `jittor.nn.functional.pooling.average` imports jittor.nn, so this cannot be
@@ -39,6 +39,8 @@ _POOL_PROGRAMS = {}
 _POOL_GRAD_PROGRAMS = {}
 _ORIG_ACL_EMIT = acl_emit
 _ORIG_FUNCTION = getattr(jt, "Function", None)
+_MAPPED_MAX_POOL2D = getattr(getattr(getattr(jt, "core", None), "ops", None), "mapped_max_pool2d", None)
+_MAPPED_MAX_POOL2D_DTYPES = ("float32", "float16", "bfloat16")
 
 _MAXPOOL_GRAD_PREFIX = """
 // aclop
@@ -93,9 +95,45 @@ def _pool_grad_program(name, kernel, stride, padding, dilation, ceil_mode,
     return program
 
 
+def _try_mapped_max_pool2d(pool, input):
+    if (
+        _MAPPED_MAX_POOL2D is None
+        or acl_emit is not _ORIG_ACL_EMIT
+        or getattr(jt, "Function", None) is not _ORIG_FUNCTION
+        or pool.op != "maximum"
+        or not kernel_available("Maxpool")
+    ):
+        return None
+    if len(input.shape) != 4:
+        return None
+    if canonical_dtype_name(input.dtype) not in _MAPPED_MAX_POOL2D_DTYPES:
+        return None
+    if (
+        pool.padding[0] * 2 > pool.kernel_size[0]
+        or pool.padding[1] * 2 > pool.kernel_size[1]
+    ):
+        return None
+    res = _MAPPED_MAX_POOL2D(
+        input,
+        list(pool.kernel_size),
+        list(pool.stride),
+        list(pool.padding),
+        list(pool.dilation),
+        bool(pool.ceil_mode),
+        bool(pool.return_indices),
+    )
+    if pool.return_indices:
+        return res[0], res[1]
+    return res[0]
+
+
 def _pool_fast_call(pool, input):
     if acl_emit is not _ORIG_ACL_EMIT or getattr(jt, "Function", None) is not _ORIG_FUNCTION:
         return None
+    if pool.op == "maximum":
+        mapped = _try_mapped_max_pool2d(pool, input)
+        if mapped is not None:
+            return mapped
     runner = "Maxpool" if pool.op == "maximum" else "Avgpool"
     if not kernel_available(runner):
         return None
@@ -177,11 +215,23 @@ class PoolACL(jt.Function):
                 bool(self.ceil_mode), bool(self.count_include_pad))
 
     def __call__(self, input):
-        fast = globals().get("_pool_fast_call")
-        if fast is not None and not self.return_indices and self.op in ("maximum", "mean"):
-            out = fast(self, input)
-            if out is not None:
-                return out
+        if self.op == "maximum":
+            if self.return_indices:
+                mapped = _try_mapped_max_pool2d(self, input)
+                if mapped is not None:
+                    return mapped
+            else:
+                fast = globals().get("_pool_fast_call")
+                if fast is not None:
+                    out = fast(self, input)
+                    if out is not None:
+                        return out
+        elif self.op == "mean" and not self.return_indices:
+            fast = globals().get("_pool_fast_call")
+            if fast is not None:
+                out = fast(self, input)
+                if out is not None:
+                    return out
         return super().__call__(input)
 
     def execute(self, input):

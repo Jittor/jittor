@@ -899,6 +899,7 @@ class GraphReplay:
         # inputs to be on the same device, but found 0 and 1".
         def private_copy(value):
             copy = _empty_like(value)
+            copy._mark_capture_dynamic()
             copy._copy_into(value)
             return copy
         private_args, private_kwargs = _map_inputs((args, kwargs), private_copy)

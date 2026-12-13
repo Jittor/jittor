@@ -21,6 +21,11 @@ from copy import deepcopy
 
 _NATIVE_DISPATCH_CONTEXT = dispatch_context
 _EFFECTIVE_DEVICE_FAST = getattr(jt.core, "_effective_device_fast", None)
+_OPTIM_PARAMS_PLAIN = getattr(jt.core, "_optim_params_plain", None)
+_OPTIM_STATE_BUFFERS_ALIGNED = getattr(jt.core, "_optim_state_buffers_aligned", None)
+_OPTIM_BATCH_UPDATE_VARS = getattr(jt.core, "_optim_batch_update_vars", None)
+_OPTIM_BATCH_STORE_GRADS = getattr(jt.core, "_optim_batch_store_grads", None)
+_OPTIM_BATCH_ZERO_GRAD = getattr(jt.core, "_optim_batch_zero_grad", None)
 
 
 def _grad_matches_param(p, g):
@@ -119,6 +124,11 @@ def _realign_state_buffers(param_groups):
                 state_lists.append(buffers)
         if not state_lists:
             continue
+        if (
+            _OPTIM_STATE_BUFFERS_ALIGNED is not None
+            and _OPTIM_STATE_BUFFERS_ALIGNED(params, state_lists, var_type)
+        ):
+            continue
         for i, param in enumerate(params):
             if not isinstance(param, var_type):
                 continue
@@ -184,7 +194,13 @@ def _update_many_preserve_dtype(targets, values):
     if not targets:
         return
     first_t = type(targets[0])
-    if first_t is not jt.Var:
+    if first_t is jt.Var:
+        if (
+            _OPTIM_BATCH_UPDATE_VARS is not None
+            and _OPTIM_BATCH_UPDATE_VARS(targets, values, jt.Var)
+        ):
+            return
+    else:
         writer = getattr(first_t, "_optimizer_update", None)
         batch_commit = getattr(writer, "_batch_commit", None)
         if batch_commit is not None and all(
@@ -449,9 +465,23 @@ class Optimizer(object):
             # per class: a class attribute would be shared by every optimizer
             # in the process and would never be released.
             cache = self.__dict__.setdefault("_zero_grad_cache", {})
+            zero_lists = self.__dict__.setdefault("_zero_grad_lists", {})
             for pg in self.param_groups:
-                for g in pg.get("grads", ()):
+                pg_grads = pg.get("grads")
+                if not pg_grads:
+                    continue
+                zlist = zero_lists.get(id(pg))
+                if (
+                    zlist is not None
+                    and _OPTIM_BATCH_ZERO_GRAD is not None
+                    and _OPTIM_BATCH_ZERO_GRAD(pg_grads, zlist, jt.Var)
+                ):
+                    continue
+                new_zlist = []
+                all_plain = True
+                for g in pg_grads:
                     if g is None:
+                        all_plain = False
                         continue
                     key = id(g)
                     zero = cache.get(key)
@@ -462,9 +492,23 @@ class Optimizer(object):
                                 and _effective_device(zero) != _effective_device(g))):
                         zero = cache[key] = jt.zeros_like(g).stop_grad()
                     g.update(zero)
+                    if type(g) is jt.Var and type(zero) is jt.Var:
+                        new_zlist.append(zero)
+                    else:
+                        all_plain = False
+                if all_plain and len(new_zlist) == len(pg_grads):
+                    zero_lists[id(pg)] = new_zlist
+                else:
+                    zero_lists.pop(id(pg), None)
         seen_ddp_states = None
         for pg in self.param_groups:
-            for p in pg["params"]:
+            pg_params = pg["params"]
+            if (
+                _OPTIM_PARAMS_PLAIN is not None
+                and _OPTIM_PARAMS_PLAIN(pg_params, jt.Var, False)
+            ):
+                continue
+            for p in pg_params:
                 state = getattr(p, "_jittor_ddp_state", None)
                 if state is not None:
                     if seen_ddp_states is None:
@@ -510,6 +554,39 @@ class Optimizer(object):
 
 
         '''
+        precomputed_grads = None
+        # Fast path for plain single-group non-distributed trainable params with
+        # already-allocated grad slots and fresh zero_grad state.
+        if (
+            _OPTIM_PARAMS_PLAIN is not None
+            and _OPTIM_BATCH_STORE_GRADS is not None
+            and self.__zero_grad
+            and not self.__input_params
+            and not jt.in_mpi
+            and len(self.param_groups) == 1
+            and type(loss) is jt.Var
+        ):
+            pg0 = self.param_groups[0]
+            pg0_params = pg0["params"]
+            pg0_grads = pg0.get("grads")
+            if (
+                pg0_grads is not None
+                and len(pg0_grads) == len(pg0_params)
+                and _OPTIM_PARAMS_PLAIN(pg0_params, jt.Var, True)
+            ):
+                sync_before_bwd = getattr(jt.core, "_sync_before_backward", None)
+                if sync_before_bwd is not None:
+                    sync_before_bwd(pg0_params, loss)
+                else:
+                    jt.sync(pg0_params)
+                grads = jt.core.grad_optional(loss, pg0_params, retain_graph)
+                if _OPTIM_BATCH_STORE_GRADS(pg0_grads, grads, jt.Var):
+                    if self._absent_grads:
+                        self._absent_grads = set()
+                    self.__zero_grad = False
+                    self.n_step += 1
+                    return
+                precomputed_grads = grads
         # clean prev grads
         params = []
         params_has_grad = []
@@ -554,18 +631,19 @@ class Optimizer(object):
 
         # Gathered parameters own this forward's graph; native optimizers still
         # consume only the resulting rank-local gradient and master shards.
-        sync_before_bwd = getattr(jt.core, "_sync_before_backward", None)
-        if (
-            sync_before_bwd is not None
-            and not fsdp_parameter_ids
-            and not tp_parameters
-            and not has_ddp_params
-            and not jt.in_mpi
-            and isinstance(loss, jt.Var)
-        ):
-            sync_before_bwd(grad_targets, loss)
-        else:
-            jt.sync(grad_targets)
+        if precomputed_grads is None:
+            sync_before_bwd = getattr(jt.core, "_sync_before_backward", None)
+            if (
+                sync_before_bwd is not None
+                and not fsdp_parameter_ids
+                and not tp_parameters
+                and not has_ddp_params
+                and not jt.in_mpi
+                and isinstance(loss, jt.Var)
+            ):
+                sync_before_bwd(grad_targets, loss)
+            else:
+                jt.sync(grad_targets)
         # get gradient. `grad_optional` says which parameters the loss does not
         # reach at all (None) instead of handing back a zero indistinguishable
         # from a real one: torch.optim skips such a parameter for the step
@@ -573,7 +651,9 @@ class Optimizer(object):
         # do the same -- SGD seeded a momentum buffer from the stand-in zero.
         # Native FSDP's shard reduction consumes a gradient for every
         # gathered parameter, so it keeps the dense `jt.grad` result.
-        if fsdp_parameter_ids:
+        if precomputed_grads is not None:
+            grads = precomputed_grads
+        elif fsdp_parameter_ids:
             grads = jt.grad(loss, grad_targets, retain_graph)
         else:
             grads = jt.core.grad_optional(loss, grad_targets, retain_graph)
@@ -720,8 +800,13 @@ class Optimizer(object):
             finally:
                 self._in_pre_step = prev
         _realign_state_buffers(self.param_groups)
-        _get_ddp_mod()._assert_ddp_step_ready(self)
-        _get_fsdp_opt_mod()._assert_step_ready(self)
+        all_plain = (
+            _OPTIM_PARAMS_PLAIN is not None
+            and all(_OPTIM_PARAMS_PLAIN(pg["params"], jt.Var, False) for pg in self.param_groups)
+        )
+        if not all_plain:
+            _get_ddp_mod()._assert_ddp_step_ready(self)
+            _get_fsdp_opt_mod()._assert_step_ready(self)
         jt.flags.node_order = 1
 
     def post_step(self):
@@ -748,7 +833,23 @@ class Optimizer(object):
             step_vars = []
             has_distributed = False
             for pg in self.param_groups:
-                for p in pg["params"]:
+                pg_params = pg["params"]
+                if (
+                    _OPTIM_PARAMS_PLAIN is not None
+                    and _OPTIM_PARAMS_PLAIN(pg_params, jt.Var, False)
+                ):
+                    step_vars.extend(pg_params)
+                    for key in ("values", "m", "v"):
+                        bufs = pg.get(key)
+                        if bufs:
+                            if _OPTIM_PARAMS_PLAIN(bufs, jt.Var, False):
+                                step_vars.extend(bufs)
+                            else:
+                                for b in bufs:
+                                    if isinstance(b, jt.Var):
+                                        step_vars.append(b)
+                    continue
+                for p in pg_params:
                     if (
                         getattr(p, "_jittor_ddp_state", None) is not None
                         or getattr(p, "_jittor_tp_spec", None) is not None

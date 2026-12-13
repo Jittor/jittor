@@ -331,10 +331,10 @@ uint64_t kernel_registry_epoch() {
     return registry_epoch;
 }
 
-bool kernel_cuda_sole_candidate(const char* op, PyObject* expected_impl) {
+static bool kernel_backend_sole_candidate(const char* backend, const char* op, PyObject* expected_impl) {
     if (!candidates_fn || !registered_ops || !expected_impl) return false;
     if (!kernel_op_registered(op)) return false;
-    const auto& entries = lookup(op, "cuda");
+    const auto& entries = lookup(op, backend);
     if (entries.size() != 1 || entries[0].implementation != expected_impl) return false;
     if (entries[0].runtime_modes) {
         long mode = runtime_use_cuda() ? runtime_use_cuda() : 1;
@@ -345,10 +345,25 @@ bool kernel_cuda_sole_candidate(const char* op, PyObject* expected_impl) {
     return true;
 }
 
+bool kernel_cuda_sole_candidate(const char* op, PyObject* expected_impl) {
+    return kernel_backend_sole_candidate("cuda", op, expected_impl);
+}
+
+bool kernel_acl_sole_candidate(const char* op, PyObject* expected_impl) {
+    return kernel_backend_sole_candidate("acl", op, expected_impl);
+}
+
 bool kernel_cuda_has_no_candidates(const char* op) {
     if (!candidates_fn || !registered_ops) return false;
     if (!kernel_op_registered(op)) return true;
     const auto& entries = lookup(op, "cuda");
+    return entries.empty();
+}
+
+bool kernel_acl_has_no_candidates(const char* op) {
+    if (!candidates_fn || !registered_ops) return false;
+    if (!kernel_op_registered(op)) return true;
+    const auto& entries = lookup(op, "acl");
     return entries.empty();
 }
 

@@ -2,12 +2,14 @@
 #include "bindings/pyjt/py_converter.h"
 #include "bindings/pyjt/py_tensor_frontend.h"
 #include "core/executor.h"
+#include "core/graph.h"
 #include "core/op.h"
 #include "core/var_holder.h"
 #include "mem/allocator.h"
 #include "ops/composite/code_op.h"
 #include "ops/composite/mapped_matmul_op.h"
 #include "ops/composite/tape_op.h"
+#include "ops/layout_propagation.h"
 #include "ops/op_register.h"
 #include "runtime/async_exec.h"
 #include "runtime/backend.h"
@@ -2754,19 +2756,65 @@ PyObject* effective_device_fast(PyObject* var_obj) {
 
 namespace {
 
+struct NativeVarRootPin {
+    VarPtr ptr;
+    NativeVarRootPin() = default;
+    explicit NativeVarRootPin(Var* v) : ptr(v) {
+        if (ptr.ptr) register_native_var_root(ptr.ptr);
+    }
+    ~NativeVarRootPin() {
+        if (ptr.ptr) unregister_native_var_root(ptr.ptr);
+    }
+    NativeVarRootPin(const NativeVarRootPin&) = delete;
+    NativeVarRootPin& operator=(const NativeVarRootPin&) = delete;
+    void reset(Var* v) {
+        VarPtr next(v);
+        if (next.ptr) register_native_var_root(next.ptr);
+        Var* old = ptr.ptr;
+        if (old) unregister_native_var_root(old);
+        ptr = move(next);
+    }
+    Var* get() const { return ptr.ptr; }
+};
+
+inline bool var_needs_grad(const Var* v) {
+    return v && !v->is_stop_grad() && !v->flag(VarFlags::_requires_grad_disabled);
+}
+
+inline void save_var_version(Tapes* tapes, Var* v) {
+    if (!v) return;
+    auto tok = v->storage_version_token();
+    const uint64 ver = tok->value.load(std::memory_order_relaxed);
+    for (auto& existing : tapes->saved_storage_versions) {
+        if (existing.original_id == v->id) {
+            existing.token = move(tok);
+            existing.version = ver;
+            return;
+        }
+    }
+    tapes->saved_storage_versions.push_back({move(tok), ver, v->id});
+}
+
 struct MappedMatmulAdjointState {
-    VarPtr x;
-    VarPtr y;
-    VarPtr base;
+    // Non-transposed operand (bytes needed by 2nd-order backward) and base of
+    // transposed operand. The transposed view itself is pinned in `Tapes::_inputs`
+    // (owning backward liveness without pending liveness so `_no_input_storage`
+    // keeps the unused transpose copy lazy).
+    Var* view_raw = nullptr;
+    NativeVarRootPin live_operand;
+    NativeVarRootPin base;
     NanoString prod_dtype;
     bool arp = false;
 };
 
 struct MappedMatmulGradState {
-    VarPtr a;
-    VarPtr b;
-    VarPtr aa;
-    VarPtr bb;
+    // Raw pointers to the caller's operands, kept alive by `Tapes::_inputs`
+    // without owning `pending` liveness (otherwise `exec_plan`'s weak_sync
+    // eagerly executes the unused forward transpose view!).
+    Var* a_raw = nullptr;
+    Var* b_raw = nullptr;
+    NativeVarRootPin aa;
+    NativeVarRootPin bb;
     NanoString prod_dtype;
     bool trans_a = false;
     bool trans_b = false;
@@ -2780,15 +2828,22 @@ inline Var* cast_if_needed(Var* v, NanoString dtype, VarPtr& hold) {
     return hold.ptr;
 }
 
+inline VarPtr make_bwd_mapped_matmul(Var* a, Var* b, bool trans_a, bool trans_b, bool arp) {
+    static auto make_mapped_matmul =
+        op_constructor<VarPtr, Var*, Var*, bool, bool, bool, vector<Var*>&&>("mapped_matmul");
+    VarPtr out = make_mapped_matmul(a, b, trans_a, trans_b, arp, {});
+    if (auto* mm = dynamic_cast<MappedMatmulOp*>(out->input()))
+        mm->constructed_no_grad = false;
+    return out;
+}
+
 VarPtr wrap_adjoint_b_t(Var* da, Var* g, Var* b, Var* bb, bool arp) {
     // da = g @ b^T = g @ bb (where b = bb^T).
     static auto make_tape = op_constructor<VarPtr, Var*>("tape");
-    static auto make_mapped_matmul =
-        op_constructor<VarPtr, Var*, Var*, bool, bool, bool, vector<Var*>&&>("mapped_matmul");
     auto st = std::make_shared<MappedMatmulAdjointState>();
-    st->x = VarPtr(g);
-    st->y = VarPtr(b);
-    st->base = VarPtr(bb);
+    st->view_raw = b;
+    st->live_operand.reset(g);
+    st->base.reset(bb);
     st->prod_dtype = da->dtype();
     st->arp = arp;
 
@@ -2798,21 +2853,20 @@ VarPtr wrap_adjoint_b_t(Var* da, Var* g, Var* b, Var* bb, bool arp) {
         [st](int, Var** douts, int, VarPtr* dins) {
             VarPtr h_cast;
             Var* h = cast_if_needed(douts[0], st->prod_dtype, h_cast);
-            if (!st->x->is_stop_grad()) {
+            if (var_needs_grad(st->live_operand.get())) {
                 // d(g) = h @ b = h @ bb^T
-                dins[0] = make_mapped_matmul(h, st->base.ptr, false, true, st->arp, {});
+                dins[0] = make_bwd_mapped_matmul(h, st->base.get(), false, true, st->arp);
             }
-            if (!st->y->is_stop_grad()) {
+            if (var_needs_grad(st->view_raw)) {
                 // d(b) = h^T @ g
-                dins[1] = make_mapped_matmul(h, st->x.ptr, true, false, st->arp, {});
+                dins[1] = make_bwd_mapped_matmul(h, st->live_operand.get(), true, false, st->arp);
             }
         },
         []() {});
     auto* tapes = new Tapes(vector<Var*>{g, b}, &taped_h, move(cb));
-    if (!runtime_flag_no_grad() && bb != b) {
-        auto tok = bb->storage_version_token();
-        tapes->saved_storage_versions.push_back(
-            {tok, tok->value.load(std::memory_order_relaxed), bb->id});
+    if (!runtime_flag_no_grad()) {
+        save_var_version(tapes, g);
+        save_var_version(tapes, bb);
     }
     return taped_ptr;
 }
@@ -2820,12 +2874,10 @@ VarPtr wrap_adjoint_b_t(Var* da, Var* g, Var* b, Var* bb, bool arp) {
 VarPtr wrap_adjoint_a_t(Var* db, Var* a, Var* aa, Var* g, bool arp) {
     // db = a^T @ g = aa @ g (where a = aa^T).
     static auto make_tape = op_constructor<VarPtr, Var*>("tape");
-    static auto make_mapped_matmul =
-        op_constructor<VarPtr, Var*, Var*, bool, bool, bool, vector<Var*>&&>("mapped_matmul");
     auto st = std::make_shared<MappedMatmulAdjointState>();
-    st->x = VarPtr(a);
-    st->y = VarPtr(g);
-    st->base = VarPtr(aa);
+    st->view_raw = a;
+    st->live_operand.reset(g);
+    st->base.reset(aa);
     st->prod_dtype = db->dtype();
     st->arp = arp;
 
@@ -2835,21 +2887,20 @@ VarPtr wrap_adjoint_a_t(Var* db, Var* a, Var* aa, Var* g, bool arp) {
         [st](int, Var** douts, int, VarPtr* dins) {
             VarPtr h_cast;
             Var* h = cast_if_needed(douts[0], st->prod_dtype, h_cast);
-            if (!st->x->is_stop_grad()) {
+            if (var_needs_grad(st->view_raw)) {
                 // d(a) = g @ h^T
-                dins[0] = make_mapped_matmul(st->y.ptr, h, false, true, st->arp, {});
+                dins[0] = make_bwd_mapped_matmul(st->live_operand.get(), h, false, true, st->arp);
             }
-            if (!st->y->is_stop_grad()) {
+            if (var_needs_grad(st->live_operand.get())) {
                 // d(g) = a @ h = aa^T @ h
-                dins[1] = make_mapped_matmul(st->base.ptr, h, true, false, st->arp, {});
+                dins[1] = make_bwd_mapped_matmul(st->base.get(), h, true, false, st->arp);
             }
         },
         []() {});
     auto* tapes = new Tapes(vector<Var*>{a, g}, &taped_h, move(cb));
-    if (!runtime_flag_no_grad() && aa != a) {
-        auto tok = aa->storage_version_token();
-        tapes->saved_storage_versions.push_back(
-            {tok, tok->value.load(std::memory_order_relaxed), aa->id});
+    if (!runtime_flag_no_grad()) {
+        save_var_version(tapes, aa);
+        save_var_version(tapes, g);
     }
     return taped_ptr;
 }
@@ -2898,13 +2949,11 @@ PyObject* wrap_mapped_matmul_operand_grads(
     if (a->shape[ndim - 1] != b->shape[ndim - 2]) Py_RETURN_NONE;
 
     static auto make_tape = op_constructor<VarPtr, Var*>("tape");
-    static auto make_mapped_matmul =
-        op_constructor<VarPtr, Var*, Var*, bool, bool, bool, vector<Var*>&&>("mapped_matmul");
     auto st = std::make_shared<MappedMatmulGradState>();
-    st->a = VarPtr(a);
-    st->b = VarPtr(b);
-    st->aa = VarPtr(aa);
-    st->bb = VarPtr(bb);
+    st->a_raw = a;
+    st->b_raw = b;
+    st->aa.reset(aa);
+    st->bb.reset(bb);
     st->prod_dtype = prod->dtype();
     st->trans_a = mm->trans_a;
     st->trans_b = mm->trans_b;
@@ -2916,42 +2965,262 @@ PyObject* wrap_mapped_matmul_operand_grads(
         [st](int, Var** douts, int, VarPtr* dins) {
             VarPtr g_cast;
             Var* g = cast_if_needed(douts[0], st->prod_dtype, g_cast);
-            if (!st->a->is_stop_grad()) {
+            if (var_needs_grad(st->a_raw)) {
                 if (st->trans_b) {
-                    VarPtr da = make_mapped_matmul(g, st->bb.ptr, false, false, st->arp, {});
-                    if (!runtime_flag_no_grad() && !st->b->is_stop_grad()) {
-                        da = wrap_adjoint_b_t(da.ptr, g, st->b.ptr, st->bb.ptr, st->arp);
+                    VarPtr da = make_bwd_mapped_matmul(g, st->bb.get(), false, false, st->arp);
+                    if (!runtime_flag_no_grad() && var_needs_grad(st->b_raw)) {
+                        da = wrap_adjoint_b_t(da.ptr, g, st->b_raw, st->bb.get(), st->arp);
                     }
                     dins[0] = move(da);
                 } else {
-                    dins[0] = make_mapped_matmul(g, st->bb.ptr, false, true, st->arp, {});
+                    dins[0] = make_bwd_mapped_matmul(g, st->bb.get(), false, true, st->arp);
                 }
             }
-            if (!st->b->is_stop_grad()) {
+            if (var_needs_grad(st->b_raw)) {
                 if (st->trans_a) {
-                    VarPtr db = make_mapped_matmul(st->aa.ptr, g, false, false, st->arp, {});
-                    if (!runtime_flag_no_grad() && !st->a->is_stop_grad()) {
-                        db = wrap_adjoint_a_t(db.ptr, st->a.ptr, st->aa.ptr, g, st->arp);
+                    VarPtr db = make_bwd_mapped_matmul(st->aa.get(), g, false, false, st->arp);
+                    if (!runtime_flag_no_grad() && var_needs_grad(st->a_raw)) {
+                        db = wrap_adjoint_a_t(db.ptr, st->a_raw, st->aa.get(), g, st->arp);
                     }
                     dins[1] = move(db);
                 } else {
-                    dins[1] = make_mapped_matmul(st->aa.ptr, g, true, false, st->arp, {});
+                    dins[1] = make_bwd_mapped_matmul(st->aa.get(), g, true, false, st->arp);
                 }
             }
         },
         []() {});
     auto* tapes = new Tapes(vector<Var*>{a, b}, taped.get(), move(cb));
-    if (aa != a) {
-        auto tok = aa->storage_version_token();
-        tapes->saved_storage_versions.push_back(
-            {tok, tok->value.load(std::memory_order_relaxed), aa->id});
-    }
-    if (bb != b) {
-        auto tok = bb->storage_version_token();
-        tapes->saved_storage_versions.push_back(
-            {tok, tok->value.load(std::memory_order_relaxed), bb->id});
-    }
+    save_var_version(tapes, aa);
+    save_var_version(tapes, bb);
     return to_py_object<VarHolder*>(taped.release());
+}
+
+bool optim_params_plain(PyObject* params, PyObject* exact_var_type, bool require_trainable) {
+    if (!PyList_CheckExact(params) && !PyTuple_CheckExact(params)) return false;
+    if (!PyType_Check(exact_var_type)) return false;
+    auto* vtype = reinterpret_cast<PyTypeObject*>(exact_var_type);
+    const Py_ssize_t n = PySequence_Fast_GET_SIZE(params);
+    PyObject** items = PySequence_Fast_ITEMS(params);
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        PyObject* p = items[i];
+        if (Py_TYPE(p) != vtype) return false;
+        PyObject** dp = _PyObject_GetDictPtr(p);
+        if (dp && *dp && PyDict_GET_SIZE(*dp) > 0) return false;
+        if (require_trainable && GET_RAW_PTR(VarHolder, p)->var->is_stop_grad())
+            return false;
+    }
+    return true;
+}
+
+bool optim_state_buffers_aligned(PyObject* params, PyObject* state_lists, PyObject* var_type) {
+    if (!PyList_CheckExact(params) || !PyList_CheckExact(state_lists)) return false;
+    const Py_ssize_t n = PyList_GET_SIZE(params);
+    const Py_ssize_t m = PyList_GET_SIZE(state_lists);
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        PyObject* p = PyList_GET_ITEM(params, i);
+        if (!PyObject_TypeCheck(p, &PyjtVarHolder.ht_type)) return false;
+        Var* pv = GET_RAW_PTR(VarHolder, p)->var;
+        for (Py_ssize_t j = 0; j < m; ++j) {
+            PyObject* sl = PyList_GET_ITEM(state_lists, j);
+            if (!PyList_CheckExact(sl) || PyList_GET_SIZE(sl) != n) return false;
+            PyObject* b = PyList_GET_ITEM(sl, i);
+            if (!PyObject_TypeCheck(b, &PyjtVarHolder.ht_type)) return false;
+            Var* bv = GET_RAW_PTR(VarHolder, b)->var;
+            if (bv->placement != pv->placement || bv->device_id != pv->device_id)
+                return false;
+        }
+    }
+    (void)var_type;
+    return true;
+}
+
+bool optim_batch_update_vars(PyObject* targets, PyObject* values, PyObject* exact_var_type) {
+    if (!PyList_CheckExact(targets) || !PyList_CheckExact(values) || !PyType_Check(exact_var_type))
+        return false;
+    const Py_ssize_t n = PyList_GET_SIZE(targets);
+    if (PyList_GET_SIZE(values) != n) return false;
+    auto* vtype = reinterpret_cast<PyTypeObject*>(exact_var_type);
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        PyObject* t = PyList_GET_ITEM(targets, i);
+        PyObject* v = PyList_GET_ITEM(values, i);
+        if (Py_TYPE(t) != vtype || !PyObject_TypeCheck(v, &PyjtVarHolder.ht_type))
+            return false;
+        if (GET_RAW_PTR(VarHolder, t)->var->dtype() != GET_RAW_PTR(VarHolder, v)->var->dtype())
+            return false;
+    }
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        auto* th = GET_RAW_PTR(VarHolder, PyList_GET_ITEM(targets, i));
+        auto* vh = GET_RAW_PTR(VarHolder, PyList_GET_ITEM(values, i));
+        th->update(vh);
+    }
+    return true;
+}
+
+bool optim_batch_store_grads(PyObject* slots, PyObject* grads, PyObject* exact_var_type) {
+    if (!PyList_CheckExact(slots) || (!PyList_CheckExact(grads) && !PyTuple_CheckExact(grads))
+            || !PyType_Check(exact_var_type))
+        return false;
+    const Py_ssize_t n = PyList_GET_SIZE(slots);
+    if (PySequence_Fast_GET_SIZE(grads) != n) return false;
+    auto* vtype = reinterpret_cast<PyTypeObject*>(exact_var_type);
+    PyObject** g_items = PySequence_Fast_ITEMS(grads);
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        PyObject* s = PyList_GET_ITEM(slots, i);
+        PyObject* g = g_items[i];
+        if (Py_TYPE(s) != vtype || !g || g == Py_None
+                || !PyObject_TypeCheck(g, &PyjtVarHolder.ht_type))
+            return false;
+    }
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        auto* sh = GET_RAW_PTR(VarHolder, PyList_GET_ITEM(slots, i));
+        auto* gh = GET_RAW_PTR(VarHolder, g_items[i]);
+        gh->stop_grad();
+        sh->update(gh);
+    }
+    return true;
+}
+
+bool optim_batch_zero_grad(PyObject* grads, PyObject* zeros, PyObject* exact_var_type) {
+    if (!PyList_CheckExact(grads) || !PyList_CheckExact(zeros) || !PyType_Check(exact_var_type))
+        return false;
+    const Py_ssize_t n = PyList_GET_SIZE(grads);
+    if (PyList_GET_SIZE(zeros) != n) return false;
+    auto* vtype = reinterpret_cast<PyTypeObject*>(exact_var_type);
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        PyObject* g = PyList_GET_ITEM(grads, i);
+        PyObject* z = PyList_GET_ITEM(zeros, i);
+        if (Py_TYPE(g) != vtype || Py_TYPE(z) != vtype)
+            return false;
+        PyObject** gdp = _PyObject_GetDictPtr(g);
+        if (gdp && *gdp && PyDict_GET_SIZE(*gdp) > 0) return false;
+        PyObject** zdp = _PyObject_GetDictPtr(z);
+        if (zdp && *zdp && PyDict_GET_SIZE(*zdp) > 0) return false;
+        Var* gv = GET_RAW_PTR(VarHolder, g)->var;
+        Var* zv = GET_RAW_PTR(VarHolder, z)->var;
+        if (zv->shape != gv->shape || zv->dtype() != gv->dtype()
+                || zv->placement != gv->placement || zv->device_id != gv->device_id)
+            return false;
+    }
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        auto* gh = GET_RAW_PTR(VarHolder, PyList_GET_ITEM(grads, i));
+        auto* zh = GET_RAW_PTR(VarHolder, PyList_GET_ITEM(zeros, i));
+        gh->update(zh);
+    }
+    return true;
+}
+
+PyObject* optim_fused_sgd_acl_fast(
+    PyObject* params, PyObject* velocities, PyObject* gradients,
+    double lr, double momentum, double weight_decay, double dampening,
+    bool nesterov, bool first_step) {
+    if (!runtime_use_cuda() || accelerator_backend_id() != BackendId::Acl)
+        Py_RETURN_NONE;
+    if (!PyList_CheckExact(params) || !PyList_CheckExact(velocities)
+            || !PyList_CheckExact(gradients))
+        Py_RETURN_NONE;
+    const Py_ssize_t n = PyList_GET_SIZE(params);
+    if (n <= 0 || PyList_GET_SIZE(velocities) != n || PyList_GET_SIZE(gradients) != n)
+        Py_RETURN_NONE;
+
+    auto ambient = current_tensor_placement();
+    if (ambient.explicit_backend && ambient.device.backend != BackendId::Acl)
+        Py_RETURN_NONE;
+    const int cur_dev = current_device();
+    int batch_dev = -1;
+    auto check_acl_var = [&](Var* v) -> bool {
+        if (v->placement.explicit_backend && v->placement.device.backend != BackendId::Acl)
+            return false;
+        if (v->allocator && !v->allocator->is_cuda())
+            return false;
+        if (v->flag(VarFlags::_host_resident))
+            return false;
+        const int dev = v->placement.explicit_backend
+            ? v->placement.device.index
+            : (v->allocator ? v->allocator->device() : (v->device_id >= 0 ? v->device_id : cur_dev));
+        if (dev < 0) return false;
+        if (batch_dev < 0) batch_dev = dev;
+        else if (dev != batch_dev) return false;
+        return true;
+    };
+
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        PyObject* po = PyList_GET_ITEM(params, i);
+        PyObject* vo = PyList_GET_ITEM(velocities, i);
+        PyObject* go = PyList_GET_ITEM(gradients, i);
+        if (!PyObject_TypeCheck(po, &PyjtVarHolder.ht_type)
+                || !PyObject_TypeCheck(vo, &PyjtVarHolder.ht_type)
+                || !PyObject_TypeCheck(go, &PyjtVarHolder.ht_type))
+            Py_RETURN_NONE;
+        Var* pv = GET_RAW_PTR(VarHolder, po)->var;
+        Var* vv = GET_RAW_PTR(VarHolder, vo)->var;
+        Var* gv = GET_RAW_PTR(VarHolder, go)->var;
+        if (pv->dtype() != ns_float32 || vv->dtype() != ns_float32 || gv->dtype() != ns_float32)
+            Py_RETURN_NONE;
+        if (vv->shape != pv->shape || gv->shape != pv->shape)
+            Py_RETURN_NONE;
+        if (!check_acl_var(pv) || !check_acl_var(vv) || !check_acl_var(gv))
+            Py_RETURN_NONE;
+    }
+
+    vector<VarPtr> keep_alive;
+    vector<Var*> p_vars, v_vars, g_vars;
+    p_vars.reserve(static_cast<size_t>(n));
+    v_vars.reserve(static_cast<size_t>(n));
+    g_vars.reserve(static_cast<size_t>(n));
+
+    auto ensure_contig = [&](Var* v) -> Var* {
+        if (v->is_contiguous()) return v;
+        VarPtr c = contiguous_storage(v);
+        Var* raw = c.ptr;
+        keep_alive.push_back(move(c));
+        return raw;
+    };
+
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        Var* pv = GET_RAW_PTR(VarHolder, PyList_GET_ITEM(params, i))->var;
+        Var* vv = GET_RAW_PTR(VarHolder, PyList_GET_ITEM(velocities, i))->var;
+        Var* gv = GET_RAW_PTR(VarHolder, PyList_GET_ITEM(gradients, i))->var;
+        p_vars.push_back(ensure_contig(pv));
+        v_vars.push_back(ensure_contig(vv));
+        g_vars.push_back(ensure_contig(gv));
+    }
+
+    static auto make_fused_sgd =
+        op_constructor<vector<VarPtr>, vector<Var*>&&, vector<Var*>&&, vector<Var*>&&,
+                       float64, float64, float64, float64, bool, bool, bool, vector<Var*>&&>(
+            "fused_sgd");
+
+    PyTensorFrontendScope frontend(Py_TYPE(PyList_GET_ITEM(params, 0)));
+    vector<Var*> no_rate;
+    auto res = make_fused_sgd(
+        move(p_vars), move(v_vars), move(g_vars),
+        lr, momentum, weight_decay, dampening, nesterov, false, first_step, move(no_rate));
+    if (static_cast<Py_ssize_t>(res.size()) != 2 * n)
+        Py_RETURN_NONE;
+
+    PyObjHolder out_p(PyList_New(n));
+    PyObjHolder out_v(PyList_New(n));
+    if (!out_p.obj || !out_v.obj)
+        return nullptr;
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        PyObject* np_obj = to_py_object<VarHolder*>(new VarHolder(move(res[i])));
+        if (!np_obj) return nullptr;
+        PyList_SET_ITEM(out_p.obj, i, np_obj);
+        if (momentum == 0.0) {
+            PyObject* old_v = PyList_GET_ITEM(velocities, i);
+            Py_INCREF(old_v);
+            PyList_SET_ITEM(out_v.obj, i, old_v);
+        } else {
+            PyObject* nv_obj = to_py_object<VarHolder*>(new VarHolder(move(res[n + i])));
+            if (!nv_obj) return nullptr;
+            PyList_SET_ITEM(out_v.obj, i, nv_obj);
+        }
+    }
+    PyObjHolder tup(PyTuple_New(2));
+    if (!tup.obj) return nullptr;
+    PyTuple_SET_ITEM(tup.obj, 0, out_p.release());
+    PyTuple_SET_ITEM(tup.obj, 1, out_v.release());
+    return tup.release();
 }
 
 } // namespace jittor

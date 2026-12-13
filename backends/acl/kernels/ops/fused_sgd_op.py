@@ -17,8 +17,34 @@ def _with_storage(tensor):
     return tensor if tensor._storage_is_contiguous() else tensor.contiguous()
 
 
+_OPTIM_FUSED_SGD_ACL_FAST = getattr(jt.core, "_optim_fused_sgd_acl_fast", None)
+_ORIG_FUSED_SGD_OP = getattr(jt, "fused_sgd", None)
+
+
 def fused_sgd_acl(parameters, velocities, gradients, lr, momentum,
                   weight_decay, dampening, nesterov, step=1):
+    if (
+        _OPTIM_FUSED_SGD_ACL_FAST is not None
+        and jt.flags.use_acl
+        and getattr(jt, "fused_sgd", None) is _ORIG_FUSED_SGD_OP
+        and type(lr) in (float, int)
+        and type(momentum) in (float, int)
+        and type(weight_decay) in (float, int)
+        and type(dampening) in (float, int)
+    ):
+        fast = _OPTIM_FUSED_SGD_ACL_FAST(
+            parameters,
+            velocities,
+            gradients,
+            float(lr),
+            float(momentum),
+            float(weight_decay),
+            float(dampening),
+            bool(nesterov),
+            bool(step <= 1),
+        )
+        if fast is not None:
+            return fast
     count = len(parameters)
     if count == 0 or len(velocities) != count or len(gradients) != count:
         raise ValueError("fused SGD TensorLists must have one or more entries")

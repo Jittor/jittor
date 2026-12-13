@@ -1054,6 +1054,10 @@ public:
     // in-place update then writes into it rather than beside it.
     // @pyjt(_capture_owned)
     bool capture_owned() { return var->capture_owners != 0; }
+    // Mark a GraphReplay / StepCapture / GraphedModule dynamic input leaf so
+    // backend static-weight layout caches never freeze its storage.
+    // @pyjt(_mark_capture_dynamic)
+    void mark_capture_dynamic() { var->set_flag(VarFlags::_capture_dynamic_input, 1); }
     // Read-only operand for a native kernel that honors the original strides.
     // @pyjt(_physical_storage_window)
     VarHolder* physical_storage_window();
@@ -1072,6 +1076,12 @@ public:
 
     // @pyjt(_transpose_view_base)
     VarHolder* transpose_view_base();
+
+    // @pyjt(_is_pending_last2_transpose)
+    bool is_pending_last2_transpose();
+
+    // @pyjt(_pending_last2_transpose_base)
+    VarHolder* pending_last2_transpose_base();
 
     /**
      * The axes of this view's last step when it is a transpose, else empty.

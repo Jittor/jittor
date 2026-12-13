@@ -10,6 +10,9 @@ from jittor._runtime.dispatch import dispatch_context, optional_kernel, select_k
 
 from ._amp import align_mixed_float_operands, bias_for_compute_dtype
 
+_ORIG_SELECT_KERNEL = select_kernel
+_ACL_FAST_CONV2D = getattr(jt.core, "_acl_fast_conv2d", None)
+
 def same_padding_pairs(kernel_size, dilation):
     """Torch's per-dimension ``(before, after)`` split for ``padding='same'``.
 
@@ -102,6 +105,18 @@ def conv2d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1,
     >>> w = jt.randn(32, 24, 3, 3)
     >>> y = nn.conv2d(x, w)
     '''
+    try:
+        if (
+            _ACL_FAST_CONV2D is not None
+            and _depthwise_fast_path
+            and select_kernel is _ORIG_SELECT_KERNEL
+            and type(groups) is int
+        ):
+            fast = _ACL_FAST_CONV2D(x, weight, bias, stride, padding, dilation, groups)
+            if fast is not None:
+                return fast
+    except NameError:
+        pass
     stride = tuple(map(index, _pair(stride)))
     dilation = tuple(map(index, _pair(dilation)))
     if weight.ndim != 4:

@@ -11,12 +11,14 @@ namespace jittor {
 
 #ifndef JIT
 
+DECLARE_RUNTIME_FLAG(bool, no_grad);
+
 static auto make_mapped_matmul =
     op_constructor<VarPtr, Var*, Var*, bool, bool, bool, vector<Var*>&&>("mapped_matmul");
 static auto make_reduce_mask =
     op_constructor<VarPtr, Var*, NanoString, uint, uint>("reduce");
 
-MappedMatmulOp::MappedMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b, bool allow_reduced_precision, vector<Var*>&& bias) : a(a), b(b), bias(bias), trans_a(trans_a), trans_b(trans_b), allow_reduced_precision(allow_reduced_precision) {
+MappedMatmulOp::MappedMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b, bool allow_reduced_precision, vector<Var*>&& bias) : a(a), b(b), bias(bias), trans_a(trans_a), trans_b(trans_b), allow_reduced_precision(allow_reduced_precision), constructed_no_grad(runtime_flag_no_grad()) {
     set_flag(OpFlags::_cuda, 1);
     set_flag(OpFlags::_cpu, 0);
     set_flag(OpFlags::_manual_set_vnbb);
@@ -50,17 +52,23 @@ VarPtr MappedMatmulOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     // dB = A^T @ dout, and dbias = sum(dout, dim=0). A transposed operand
     // receives the transpose of its own gradient in pre-transpose layout, and
     // with the reduced-precision setting of the forward.
+    auto make_bwd_matmul = [&](Var* lhs, Var* rhs, bool ta, bool tb) {
+        VarPtr res = make_mapped_matmul(lhs, rhs, ta, tb, allow_reduced_precision, {});
+        if (auto* mm = dynamic_cast<MappedMatmulOp*>(res->input()))
+            mm->constructed_no_grad = false;
+        return res;
+    };
     if (v_index == 2) {
         return make_reduce_mask(dout, ns_add, 1u, 0u);
     }
     if (v_index == 0) {
         if (trans_a)
-            return make_mapped_matmul(b, dout, trans_b, 1, allow_reduced_precision, {});
-        return make_mapped_matmul(dout, b, 0, trans_b^1, allow_reduced_precision, {});
+            return make_bwd_matmul(b, dout, trans_b, 1);
+        return make_bwd_matmul(dout, b, 0, trans_b^1);
     }
     if (trans_b)
-        return make_mapped_matmul(dout, a, 1, trans_a, allow_reduced_precision, {});
-    return make_mapped_matmul(a, dout, trans_a^1, 0, allow_reduced_precision, {});
+        return make_bwd_matmul(dout, a, 1, trans_a);
+    return make_bwd_matmul(a, dout, trans_a^1, 0);
 }
 
 void MappedMatmulOp::infer_shape() {

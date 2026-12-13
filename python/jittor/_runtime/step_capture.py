@@ -1081,6 +1081,7 @@ class StepCapture:
 
         def private_copy(value):
             copy = _empty_like(value)
+            copy._mark_capture_dynamic()
             with jt.no_grad():
                 copy._copy_into(value)
             return copy

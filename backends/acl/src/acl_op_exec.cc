@@ -46,6 +46,8 @@
 #include "ops/composite/mapped_layer_norm_op.h"
 #include "ops/composite/mapped_add_layer_norm_op.h"
 #include "ops/composite/mapped_layer_norm_bwd_op.h"
+#include "ops/composite/mapped_max_pool2d_op.h"
+#include "ops/composite/mapped_max_pool2d_bwd_op.h"
 #include "ops/composite/write_back_op.h"
 #include "core/fused_op.h"
 #include "ops/unary_op.h"
@@ -193,6 +195,7 @@ namespace jittor
     {
         scalar_host_cache().release_retired();
         acl_binary_scalar_pool_release_retired();
+        acl_weight_nz_cache_release_retired();
     }
 
     unordered_map<uint32, string> opname_map = {
@@ -1297,7 +1300,17 @@ namespace jittor
 
     static unordered_map<string, std::function<void(Op *)>> acl_ops = {
         {"getitem", exec_native_acl_getitem},
-        {"setitem", exec_native_acl_setitem},
+        {"setitem", [](Op *op)
+         {
+             exec_native_acl_setitem(op);
+             const int dev = acl_runtime_current_device();
+             for (auto *o : op->outputs())
+                 if (o && o->mem_ptr) {
+                     const int64 span = o->storage_span_bytes();
+                     acl_weight_nz_cache_invalidate(
+                         dev, o->mem_ptr, span > 0 ? static_cast<size_t>(span) : static_cast<size_t>(o->size));
+                 }
+         }},
         // jittor's own transpose op is one aclnnPermute -- exactly what the ACL
         // CodeOp override used to build, but through jt.code: several us of
         // python plus a 26-entry string->double attribute map per node, against
@@ -1341,6 +1354,21 @@ namespace jittor
              for (auto value : _op->new_moments) runner.add(value, false);
              for (auto value : _op->new_variances) runner.add(value, false);
              runner.run();
+             const int dev = acl_runtime_current_device();
+             for (auto value : _op->new_parameters)
+                 if (value && value->mem_ptr) {
+                     const int64 span = value->storage_span_bytes();
+                     acl_weight_nz_cache_invalidate(
+                         dev, value->mem_ptr,
+                         span > 0 ? static_cast<size_t>(span) : static_cast<size_t>(value->size));
+                 }
+             for (auto value : _op->parameters)
+                 if (value && value->mem_ptr) {
+                     const int64 span = value->storage_span_bytes();
+                     acl_weight_nz_cache_invalidate(
+                         dev, value->mem_ptr,
+                         span > 0 ? static_cast<size_t>(span) : static_cast<size_t>(value->size));
+                 }
          }},
         {"fused_sgd", [](Op *op)
          {
@@ -1370,6 +1398,21 @@ namespace jittor
              for (auto value : _op->new_parameters) runner.add(value, false);
              for (auto value : _op->new_velocities) runner.add(value, false);
              runner.run();
+             const int dev = acl_runtime_current_device();
+             for (auto value : _op->new_parameters)
+                 if (value && value->mem_ptr) {
+                     const int64 span = value->storage_span_bytes();
+                     acl_weight_nz_cache_invalidate(
+                         dev, value->mem_ptr,
+                         span > 0 ? static_cast<size_t>(span) : static_cast<size_t>(value->size));
+                 }
+             for (auto value : _op->parameters)
+                 if (value && value->mem_ptr) {
+                     const int64 span = value->storage_span_bytes();
+                     acl_weight_nz_cache_invalidate(
+                         dev, value->mem_ptr,
+                         span > 0 ? static_cast<size_t>(span) : static_cast<size_t>(value->size));
+                 }
          }},
         {"mapped_matmul", [](Op *op)
          {
@@ -1408,6 +1451,7 @@ namespace jittor
                  runner.cube_math_type = cube_math_type;
                  runner.trans_a = _op->trans_a;
                  runner.trans_b = _op->trans_b;
+                 runner.inference_mode = _op->constructed_no_grad;
                  runner.add(_op->a, true);
                  runner.add(_op->b, true);
                  runner.add(_op->bias[0], true);
@@ -1420,6 +1464,7 @@ namespace jittor
                  runner.jt_name = _op->trans_b ? "matmul_trans_1"
                      : _op->trans_a ? "matmul_trans_0" : "matmul";
                  runner.cube_math_type = cube_math_type;
+                 runner.inference_mode = _op->constructed_no_grad;
                  runner.add(_op->a, true);
                  runner.add(_op->b, true);
                  runner.add(_op->c, false);
@@ -1744,6 +1789,71 @@ namespace jittor
                  add_runner.run();
              }
          }},
+        {"mapped_max_pool2d", [](Op *op)
+         {
+             auto *_op = static_cast<MappedMaxPool2dOp *>(op);
+             if (!_op->y->num) return;
+             const int64_t ks[2] = {_op->kernel_size[0], _op->kernel_size[1]};
+             const int64_t st[2] = {_op->stride[0], _op->stride[1]};
+             const int64_t pd[2] = {_op->padding[0], _op->padding[1]};
+             const int64_t dl[2] = {_op->dilation[0], _op->dilation[1]};
+             if (try_run_ascendc_max_pool2d_fwd(
+                     _op->x, _op->y, _op->indices, ks, st, pd, dl, _op->ceil_mode))
+                 return;
+             AclExecutionRunner<MaxpoolOpRunner, false> runner;
+             auto *attr = new PoolAttr();
+             attr->kernel_size = {ks[0], ks[1]};
+             attr->poolStrides = {st[0], st[1]};
+             attr->poolPads = {pd[0], pd[1]};
+             attr->poolDilations = {dl[0], dl[1]};
+             attr->poolCeil = _op->ceil_mode;
+             runner.jt_name = "mapped_max_pool2d";
+             runner.op_attr.reset(attr);
+             runner.add(_op->x, true);
+             runner.add(_op->y, false);
+             if (_op->indices)
+                 runner.add(_op->indices, false);
+             runner.run();
+         }},
+        {"mapped_max_pool2d_bwd", [](Op *op)
+         {
+             auto *_op = static_cast<MappedMaxPool2dBwdOp *>(op);
+             if (!_op->dx->num) return;
+             if (!_op->dout->num)
+             {
+                 if (_op->dx->size > 0)
+                 {
+                     auto ret = aclrtMemsetAsync(
+                         _op->dx->mem_ptr, _op->dx->size, 0, _op->dx->size, aclstream);
+                     if (ret != ACL_SUCCESS)
+                         throw std::runtime_error(
+                             "mapped_max_pool2d_bwd(dx): aclrtMemsetAsync failed: "
+                             + acl_error_to_string(ret));
+                 }
+                 return;
+             }
+             const int64_t ks[2] = {_op->kernel_size[0], _op->kernel_size[1]};
+             const int64_t st[2] = {_op->stride[0], _op->stride[1]};
+             const int64_t pd[2] = {_op->padding[0], _op->padding[1]};
+             const int64_t dl[2] = {_op->dilation[0], _op->dilation[1]};
+             if (try_run_ascendc_max_pool2d_bwd(
+                     _op->dout, _op->x, _op->indices, _op->dx, ks, st, pd, dl, _op->ceil_mode))
+                 return;
+             AclExecutionRunner<MaxpoolBackwardOpRunner, false> runner;
+             auto *attr = new PoolAttr();
+             attr->kernel_size = {ks[0], ks[1]};
+             attr->poolStrides = {st[0], st[1]};
+             attr->poolPads = {pd[0], pd[1]};
+             attr->poolDilations = {dl[0], dl[1]};
+             attr->poolCeil = _op->ceil_mode;
+             runner.jt_name = "mapped_max_pool2d_bwd";
+             runner.op_attr.reset(attr);
+             runner.add(_op->dout, true);
+             runner.add(_op->x, true);
+             runner.add(_op->indices, true);
+             runner.add(_op->dx, false);
+             runner.run();
+         }},
         {"mapped_packed_matmul", [](Op *op)
          {
              auto *_op = static_cast<MappedPackedMatmulOp *>(op);
@@ -1829,6 +1939,9 @@ namespace jittor
                      throw std::runtime_error(
                          "aclrtMemcpyAsync failed: " +
                          acl_error_to_string(ret));
+                 acl_weight_nz_cache_invalidate(
+                     acl_runtime_current_device(), _op->written[i]->mem_ptr,
+                     static_cast<size_t>(bytes));
              }
          }},
     };

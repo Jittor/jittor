@@ -2346,6 +2346,31 @@ bool try_run_single_cuda_op_fast(
                 native_fn(op);
             } else {
                 jit_entry(op);
+                if (PREDICT_BRANCH_NOT_TAKEN(
+                        device_storage_invalidate_hook.load(std::memory_order_relaxed) != nullptr)) {
+                    const bool is_code = op->is_op(op_ids::code());
+                    const bool is_hccl = !is_code && std::strncmp(op->name(), "hccl_", 5) == 0;
+                    for (Var* out : op->outputs()) {
+                        if (!out || !out->mem_ptr || !out->allocator || !out->allocator->is_cuda())
+                            continue;
+                        if (is_code || is_hccl || out->share_next != nullptr || out->share_src != nullptr) {
+                            const int64 span = out->storage_span_bytes();
+                            notify_device_storage_invalidated(
+                                out->allocator->device(), out->mem_ptr,
+                                span > 0 ? static_cast<size_t>(span) : 0u);
+                        }
+                    }
+                    if (is_hccl) {
+                        for (Var* in : op->inputs()) {
+                            if (!in || !in->mem_ptr || !in->allocator || !in->allocator->is_cuda())
+                                continue;
+                            const int64 span = in->storage_span_bytes();
+                            notify_device_storage_invalidated(
+                                in->allocator->device(), in->mem_ptr,
+                                span > 0 ? static_cast<size_t>(span) : 0u);
+                        }
+                    }
+                }
             }
             finish_unfused(op, fast_outputs_bk);
         } catch (const std::exception& e) {

@@ -1682,8 +1682,76 @@ VarHolder* VarHolder::storage_permute(NanoVector axes) {
     return new VarHolder(storage_view_transpose(grad_input(), axes));
 }
 
+static bool axes_swap_last2(const NanoVector& axes) {
+    const int rank = static_cast<int>(axes.size());
+    if (rank < 2) return false;
+    for (int i = 0; i < rank - 2; ++i)
+        if (axes[i] != i) return false;
+    return axes[rank - 2] == rank - 1 && axes[rank - 1] == rank - 2;
+}
+
+static Var* unwrap_pending_last2_transpose(Var* v) {
+    if (!v || v->is_finished() || !v->input() || v->num <= 0
+            || !v->is_contiguous() || v->shape.size() < 2)
+        return nullptr;
+    const size_t ndim = v->shape.size();
+    Var* base = nullptr;
+    Op* prod = v->input();
+    if (auto* tp = dynamic_cast<TransposeOp*>(prod)) {
+        if (!tp->storage_view && axes_swap_last2(tp->axes))
+            base = tp->x;
+    } else if (auto* r_out = dynamic_cast<ReshapeOp*>(prod)) {
+        Var* mid = r_out->x;
+        if (mid && !mid->is_finished() && mid->input() && mid->is_contiguous()
+                && (v->is_stop_grad() || !mid->is_stop_grad())) {
+            if (auto* tp = dynamic_cast<TransposeOp*>(mid->input())) {
+                if (!tp->storage_view && axes_swap_last2(tp->axes)
+                        && tp->x && !tp->x->is_finished() && tp->x->input()
+                        && tp->x->is_contiguous()
+                        && (v->is_stop_grad() || !tp->x->is_stop_grad())) {
+                    if (auto* r_in = dynamic_cast<ReshapeOp*>(tp->x->input())) {
+                        Var* cand = r_in->x;
+                        const size_t tr = tp->axes.size();
+                        if (cand && cand->shape.size() == ndim
+                                && tp->x->shape[tr - 2] == cand->shape[ndim - 2]
+                                && tp->x->shape[tr - 1] == cand->shape[ndim - 1]) {
+                            base = cand;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!base || base->shape.size() != ndim || base->dtype() != v->dtype()
+            || !base->is_contiguous() || base->num != v->num
+            || base->placement != v->placement
+            || (!v->is_stop_grad() && base->is_stop_grad()))
+        return nullptr;
+    for (size_t i = 0; i + 2 < ndim; ++i)
+        if (base->shape[i] != v->shape[i]) return nullptr;
+    if (base->shape[ndim - 2] != v->shape[ndim - 1]
+            || base->shape[ndim - 1] != v->shape[ndim - 2])
+        return nullptr;
+    if (auto ver = base->peek_storage_version()) {
+        if (ver->externally_visible.load(std::memory_order_relaxed))
+            return nullptr;
+    }
+    return base;
+}
+
 VarHolder* VarHolder::transpose_view_base() {
     USER_CHECK(is_last2_transpose_view()) << "tensor is not a live last-two-axis transpose view";
+    // When this view's current pending graph node is already a contiguous
+    // last-2-axis transpose of `base` (already refreshed by refresh_views on
+    // any base reassignment), return a zero-copy reshape alias of `base`
+    // directly instead of replaying every earlier view step (which would
+    // duplicate an upstream permute/slice chain).
+    if (Var* base = unwrap_pending_last2_transpose(var)) {
+        if (var->is_stop_grad() && !base->is_stop_grad())
+            return new VarHolder(jittor::detach(base));
+        static auto make_reshape = op_constructor<VarPtr, Var*, NanoVector>("reshape");
+        return new VarHolder(make_reshape(base, base->shape));
+    }
     VarPtr value(view->base->var);
     // Give the Python result its own Var/holder identity. The full basic view
     // aliases storage without stealing the source Var's holder back-pointer.
@@ -1691,7 +1759,22 @@ VarHolder* VarHolder::transpose_view_base() {
         value = make_getitem(value.ptr, VarSlices(0));
     for (size_t i=0; i+1<view->steps.size(); ++i)
         value = apply_view_step(value.ptr, view->steps[i]);
+    if (var->is_stop_grad() && !value->is_stop_grad())
+        value = jittor::detach(value.ptr);
     return new VarHolder(move(value));
+}
+
+bool VarHolder::is_pending_last2_transpose() {
+    return !is_view() && unwrap_pending_last2_transpose(var) != nullptr;
+}
+
+VarHolder* VarHolder::pending_last2_transpose_base() {
+    Var* base = is_view() ? nullptr : unwrap_pending_last2_transpose(var);
+    USER_CHECK(base) << "tensor is not a pending last-two-axis transpose";
+    if (var->is_stop_grad() && !base->is_stop_grad())
+        return new VarHolder(jittor::detach(base));
+    static auto make_reshape = op_constructor<VarPtr, Var*, NanoVector>("reshape");
+    return new VarHolder(make_reshape(base, base->shape));
 }
 
 NanoVector VarHolder::transpose_view_axes() {
