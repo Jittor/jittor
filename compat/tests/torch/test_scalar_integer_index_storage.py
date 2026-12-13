@@ -120,3 +120,45 @@ def test_boolean_scalar_indices_remain_advanced_copies(device, truth):
     assert tuple(selected.shape) == ((1, 2, 3) if truth else (0, 2, 3))
     selected.fill_(37.)
     np.testing.assert_array_equal(values(base), original)
+
+
+@pytest.mark.parametrize("dtype", [torch.uint16, torch.uint32, torch.uint64])
+def test_unsigned_scalar_index_views(device, dtype):
+    base = torch.arange(12, dtype=torch.float32, device=device).reshape(4, 3).clone()
+    selected = base[torch.tensor(1, dtype=dtype, device=device)]
+    assert selected.untyped_storage().data_ptr() == base.untyped_storage().data_ptr()
+    selected.fill_(7.)
+    np.testing.assert_array_equal(values(base), [[0., 1., 2.], [7., 7., 7.],
+                                              [6., 7., 8.], [9., 10., 11.]])
+
+
+def test_uint64_index_overflow_fails_before_write(device):
+    base = torch.arange(6, dtype=torch.float32, device=device).reshape(2, 3).clone()
+    original = values(base)
+    pointer, version = base.data_ptr(), base._version
+    for value in (1 << 63, (1 << 64) - 1):
+        with pytest.raises(RuntimeError, match="int64_t.*overflow"):
+            base[torch.tensor(value, dtype=torch.uint64, device=device)].fill_(9.)
+        np.testing.assert_array_equal(values(base), original)
+        assert base.data_ptr() == pointer and base._version == version
+
+
+def test_mixed_scalar_basic_and_vector_advanced_index_is_a_copy(device):
+    base = torch.arange(24, dtype=torch.float32, device=device).reshape(4, 2, 3).clone()
+    original = values(base)
+    selected = base[:, torch.tensor(1, dtype=torch.int16, device=device),
+                    torch.tensor([1, 0], dtype=torch.int64, device=device)]
+    np.testing.assert_array_equal(values(selected), [[4., 3.], [10., 9.], [16., 15.], [22., 21.]])
+    assert selected.untyped_storage().data_ptr() != base.untyped_storage().data_ptr()
+    selected.fill_(0.)
+    np.testing.assert_array_equal(values(base), original)
+
+
+def test_scalar_index_leaf_write_rejects_before_mutation(device):
+    base = torch.arange(12, dtype=torch.float32, device=device).reshape(4, 3).clone().requires_grad_()
+    original = values(base)
+    pointer, version = base.data_ptr(), base._version
+    with pytest.raises(RuntimeError, match="leaf"):
+        base[torch.tensor(1, dtype=torch.int64, device=device)].fill_(0.)
+    np.testing.assert_array_equal(values(base), original)
+    assert base.data_ptr() == pointer and base._version == version

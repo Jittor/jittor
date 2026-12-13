@@ -1241,7 +1241,10 @@ def _normalize_getitem_index(data, index, *, scalar_views=False):
         # Use the public scalar read so captured steps retain its value guard
         # (or refuse replay), rather than baking an unguarded device value in.
         # bool/uint8 remain masks, and vector indices remain advanced copies.
-        return int(index.item())
+        value = int(index.item())
+        if value > (1 << 63) - 1:
+            raise RuntimeError("value cannot be converted to type int64_t without overflow")
+        return value
     if isinstance(index, (bool, _owner.np.bool_)):
         torch = get_install_context(_owner.jt).target_namespace
         return torch.tensor(bool(index), dtype=torch.bool, device=data.device)

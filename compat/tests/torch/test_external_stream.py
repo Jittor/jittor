@@ -67,6 +67,7 @@ def test_external_stream_rejects_unsupported_arguments(monkeypatch):
         external(2, unexpected_kw=True)
     with pytest.raises(ValueError, match="priority"):
         external(2, priority=-1)
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    from jittor.compat.torch.installers.cuda import api
+    monkeypatch.setattr(api, "is_available", lambda: False)
     with pytest.raises(RuntimeError, match="CUDA backend"):
         external(2)
