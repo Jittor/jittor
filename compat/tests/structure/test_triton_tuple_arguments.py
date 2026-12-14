@@ -118,3 +118,16 @@ def test_tuple_rejects_bad_launch_before_driver_submission(bridge):
         b._run(kernel, ((x,),), {}, (1,))
     bridge.driver.launch.assert_not_called()
     assert not b._COMPILE_CACHE
+
+
+def test_folded_tuple_cannot_retain_tensor_in_compile_cache(bridge):
+    x, y = Tensor(0x1000), Tensor(0x2000)
+    ref = weakref.ref(y)
+    with pytest.raises(bridge.backend.JittorTritonError, match="compile-time constant"):
+        bridge.backend._run(bridge.kernel, ((x, bridge.ce(((y,),))),), {}, (1,))
+    del y
+    gc.collect()
+    assert ref() is None
+    assert not bridge.compiled
+    assert not bridge.backend._COMPILE_CACHE
+    bridge.driver.launch.assert_not_called()

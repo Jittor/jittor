@@ -986,14 +986,23 @@ def _tuple_signature(name, value, index, constants, runtime):
     """
     from triton.language import constexpr
 
+    def contains_tensor(item):
+        if isinstance(item, constexpr):
+            return contains_tensor(item.value)
+        if isinstance(item, tuple):
+            return any(contains_tensor(child) for child in item)
+        return _is_tensor(item)
+
     def visit(item, path):
         if isinstance(item, tuple):
             if type(item) is not tuple:
                 raise JittorTritonError("unsupported tuple subclass for kernel argument %r" % name)
             return tuple(visit(child, path + (i,)) for i, child in enumerate(item))
+        # Triton specializes 1 inside a tuple even for do_not_specialize
+        # parameters. A bool is a runtime u1, including True.
         if item is None or isinstance(item, constexpr) or (type(item) is int and item == 1):
             constant = item.value if isinstance(item, constexpr) else item
-            if _is_tensor(constant):
+            if contains_tensor(constant):
                 raise JittorTritonError("tensor cannot be a compile-time constant")
             constants[(index,) + path] = constant
             return "constexpr"
