@@ -1075,7 +1075,13 @@ def cat(tensors, dim=0, out=None, axis=None):
 
 
 def _cat_impl(tensors, dim=0, out=None, axis=None):
-    if out is None and axis is None and type(dim) is int:
+    # Check placement before any fused provider can construct the result.
+    # Leave tensor-like objects to __torch_function__ below.
+    fast_inputs = (out is None and axis is None and type(dim) is int
+                   and type(tensors) in (list, tuple)
+                   and all(isinstance(t, jt.Var) for t in tensors))
+    if fast_inputs:
+        jt.core.dispatch_context(tensors)
         if (dim in (2, -2) and jt.flags.keep_graph == 2 and jt.flags.no_grad
                 and not jt.flags.amp_reg and type(tensors) in (list, tuple) and len(tensors) == 2
                 and isinstance(tensors[1], jt.Var) and tensors[1].ndim == 4
@@ -1168,6 +1174,9 @@ def _cat_impl(tensors, dim=0, out=None, axis=None):
                 _types = tuple(dict.fromkeys(type(_x) for _x in _seq))
                 return _tf(g.cat, _types, (_seq,), _kw)
     tensors = [t for t in tensors if t is not None]
+    if not fast_inputs:
+        # Even skipped empty inputs and a write-through out= must agree.
+        jt.core.dispatch_context(tensors if out is None else [*tensors, out])
     nonempty = [t for t in tensors if t.numel() > 0]
     out_dtype = tensors[0].dtype
     for t in tensors[1:]:
