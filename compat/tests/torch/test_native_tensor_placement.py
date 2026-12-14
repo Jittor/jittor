@@ -804,3 +804,112 @@ def test_ndarray_operand_keeps_nondefault_cuda_ordinal():
         np.testing.assert_array_equal(result.cpu().numpy(), [3.0, 4.0])
         assert torch.cuda.current_device() == 0
         assert torch.get_default_device().type == "cpu"
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("materialized", [False, True])
+def test_native_var_wrapping_preserves_alias_copy_and_pending_readers(device, materialized):
+    import jittor as jt
+    import torch
+    from jittor._runtime.fallback import forbid_backend_fallbacks
+
+    runtime = _cuda_runtime() if device == "cuda" else jt.flag_scope(use_cuda=0, auto_flush_ops=0)
+    with runtime, forbid_backend_fallbacks():
+        source = jt.array([8., 9.], dtype="float64") + 1
+        assert type(source) is jt.Var and source.placement_backend == -1
+        if materialized:
+            source.sync()
+        reader = source * 2
+        independent = torch.arange(7, dtype=torch.float32, device=device).square()
+        if device == "cuda":
+            assert not independent.is_finished and not reader.is_finished
+        before = source.is_finished
+        alias = torch.as_tensor(source)
+        view = torch.Tensor(source)
+        copied = torch.tensor(source, requires_grad=True)
+        assert source.is_finished == before
+        if device == "cuda":
+            assert not independent.is_finished and not reader.is_finished
+        assert source.placement_backend == -1
+        assert all(type(t) is torch.Tensor and t.device.type == device and
+                   t.dtype == torch.float64 for t in (alias, view, copied))
+        assert alias.data_ptr() == view.data_ptr() == source._storage_address
+        assert copied.data_ptr() != alias.data_ptr()
+        assert copied.is_leaf and copied.requires_grad and copied.grad_fn is None
+        (copied * 3).sum().backward()
+        np.testing.assert_array_equal(copied.grad.cpu().numpy(), [3., 3.])
+        np.testing.assert_array_equal(reader.numpy(), [18., 20.])
+        del source
+        with torch.no_grad():
+            alias.fill_(4)
+        np.testing.assert_array_equal(view.cpu().numpy(), [4., 4.])
+        np.testing.assert_array_equal(copied.detach().cpu().numpy(), [9., 10.])
+
+
+@pytest.mark.parametrize("device, ambient", [("cpu", "cuda"), ("cuda", "cpu")])
+def test_native_var_source_and_requested_device_are_independent(device, ambient):
+    import jittor as jt
+    import torch
+    from jittor._runtime.fallback import forbid_backend_fallbacks
+
+    with _cuda_runtime(), forbid_backend_fallbacks(), jt.flag_scope(use_cuda=int(device == "cuda")):
+        source = jt.array([9., 10.], dtype="float64")
+        assert type(source) is jt.Var and source.placement_backend == -1
+        with torch.device(ambient):
+            view = torch.Tensor(source)
+            converted = torch.as_tensor(source)
+            copied = torch.tensor(source, dtype=torch.float32)
+            alias = torch.as_tensor(source, device=device)
+            assert torch.empty(1).device.type == ambient
+        assert view.device.type == alias.device.type == device
+        assert converted.device.type == copied.device.type == ambient
+        assert copied.dtype == torch.float32
+        assert alias.data_ptr() == source._storage_address == view.data_ptr()
+        assert converted.data_ptr() != alias.data_ptr()
+        assert torch.empty(1).device.type == "cpu"
+        for result in (converted, copied):
+            np.testing.assert_array_equal(result.cpu().numpy(), [9., 10.])
+
+
+def test_native_var_host_staging_and_explicit_host_copy():
+    import jittor as jt
+    import torch
+    from jittor._runtime.fallback import forbid_backend_fallbacks
+
+    with _cuda_runtime(), forbid_backend_fallbacks():
+        source = jt.array([9., 10.], dtype="float64")
+        source.migrate_to_cpu()
+        assert source.placement_backend == -1 and source.location() == "cpu"
+        alias = torch.as_tensor(source)
+        copied = torch.tensor(source, device="cpu")
+        assert alias.device.type == "cuda"
+        assert copied.device.type == "cpu"
+        host = source._copy_to_cpu()
+        assert host.placement_backend == 0
+        host_alias = torch.as_tensor(host)
+        assert host_alias.device.type == "cpu"
+        assert host_alias.data_ptr() == host._storage_address
+        for result in (alias, copied, host_alias):
+            np.testing.assert_array_equal(result.cpu().numpy(), [9., 10.])
+
+
+@pytest.mark.parametrize("factory", ["as_tensor", "tensor"])
+def test_native_var_conversion_rejection_restores_scope(factory):
+    import jittor as jt
+    import torch
+
+    with _cuda_runtime():
+        source = jt.array([9., 10.], dtype="float64") + 1
+        before = (source.placement_backend, source.device_id, source.is_finished,
+                  jt.core._current_tensor_placement(), jt.current_device())
+        construct = getattr(torch, factory)
+        with pytest.raises(RuntimeError, match="Invalid cuda device index"):
+            construct(source, device="cuda:9999")
+        with pytest.raises(NotImplementedError, match="does not support device"):
+            construct(source, device="unknown")
+        with pytest.raises(NotImplementedError, match="metadata-only dtype"):
+            construct(source, dtype=torch.float8_e4m3fn)
+        assert before == (source.placement_backend, source.device_id, source.is_finished,
+                          jt.core._current_tensor_placement(), jt.current_device())
+        assert torch.empty(1).device.type == "cpu"
+        np.testing.assert_array_equal(torch.as_tensor(source).cpu().numpy(), [10., 11.])

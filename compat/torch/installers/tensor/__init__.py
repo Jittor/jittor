@@ -432,7 +432,7 @@ def _install_reductions(g):
 from .methods import _install_tensor_methods
 
 from ...tensor_state import compatibility_owner
-from ...frontend import tensor_frontend
+from ...frontend import _native_var_device, _placement_request, tensor_frontend
 
 _native_grad = jt.grad
 _native_index_select = jt.index_select
@@ -686,11 +686,29 @@ def _cuda_scalar_sequence(data, Var, device):
                and item.device == source_device and item.dtype == source_dtype for item in data)
 
 
+def _input_devices(data, requested, meta):
+    """Copy or alias at source placement, then perform any requested transfer."""
+    if meta:
+        return "cpu", requested
+    source = _native_var_device(jt, data)
+    if source is None:
+        return requested, requested
+    if requested is None:
+        from ...types import active_device_context
+        requested = active_device_context()
+    if requested is not None:
+        if not (_device_is_cpu(requested) or _device_is_cuda(requested)):
+            return requested, requested
+        _placement_request(jt, requested)
+    return source, requested
+
+
 def tensor(data, dtype=None, device=None, requires_grad=False, **kw):
     g = compatibility_owner(jt)
     Var = g.Var
     meta = _is_meta_device_request(device) or (device is None and in_meta_device_context())
-    with tensor_frontend(Var, device="cpu" if meta else device, like=data):
+    source_device, device = _input_devices(data, device, meta)
+    with tensor_frontend(Var, device=source_device, like=data):
         if type(data) in (list, tuple) and not data and not kw:
             # There are no host bytes to convert or migrate. Construct fresh
             # storage metadata directly in the requested frontend/device scope.
@@ -781,7 +799,8 @@ def as_tensor(data, dtype=None, device=None):
     g = compatibility_owner(jt)
     Var = g.Var
     meta = _is_meta_device_request(device)
-    with tensor_frontend(Var, device="cpu" if meta else device, like=data):
+    source_device, device = _input_devices(data, device, meta)
+    with tensor_frontend(Var, device=source_device, like=data):
         if isinstance(data, jt.Var):
             r = data if isinstance(data, Var) else g.Tensor(data)
             if dtype is not None and _jittor_dtype_name(r.dtype) != _dtype_to_str(dtype):

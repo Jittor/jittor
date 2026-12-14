@@ -255,6 +255,17 @@ def frontend_factory(function, tensor_type):
     return FrontendFactory(function, tensor_type)
 
 
+def _native_var_device(backend, value):
+    """Read FollowRuntime placement before wrapping a native, unplaced Var."""
+    if type(value) is not backend.Var or value.placement_backend >= 0:
+        return None
+    if any(name not in ("cpu", "cuda") for name in backend.core.registered_backends()):
+        return None
+    # Native Var.device follows the runtime even when its allocation was
+    # temporarily staged on the host. Querying it does not evaluate the graph.
+    return value.device
+
+
 class _TensorMeta(type):
     def __call__(cls, *args, **kwargs):
         backend = vars(cls).get("_frontend_backend")
@@ -284,7 +295,10 @@ class _TensorMeta(type):
             )
         from .nested import _TorchSize
         dtype = requested_dtype if requested_dtype is not None else _default_tensor_dtype(backend)
-        with tensor_frontend(cls, like=args[0] if len(args) == 1 else None, device=device):
+        like = args[0] if len(args) == 1 else None
+        if device is None:
+            device = _native_var_device(backend, like)
+        with tensor_frontend(cls, like=like, device=device):
             if not args:
                 result = backend.empty((0,), dtype=dtype)
             elif all(_is_size_argument(arg) for arg in args):
