@@ -1437,13 +1437,18 @@ def core_source_signature(root=None):
         roots.append(("backends/" + backend, backend_directory))
     for top, root_dir in roots:
         for directory, _, names in os.walk(root_dir):
+            # Only the directory prefix needs normalizing. Repeating relpath
+            # for every file re-splits the same absolute roots in hot source
+            # checks; each file still gets a fresh stat on every invocation.
+            relative = os.path.relpath(directory, root_dir)
+            prefix = top if relative == "." else os.path.join(top, relative)
             for name in names:
                 path = os.path.join(directory, name)
                 try:
                     info = os.stat(path)
                 except OSError:
                     continue
-                signature[os.path.join(top, os.path.relpath(path, root_dir))] = \
+                signature[os.path.join(prefix, name)] = \
                     [info.st_mtime_ns, info.st_size]
     return signature
 
