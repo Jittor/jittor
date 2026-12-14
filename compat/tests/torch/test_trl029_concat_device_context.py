@@ -109,3 +109,49 @@ def test_cat_rejects_mixed_devices_before_writing(left, right, output):
         if out is not None:
             np.testing.assert_array_equal(out.cpu().numpy(), [-1.] * 4)
             np.testing.assert_array_equal(reader.cpu().numpy(), [2.] * 4)
+
+
+@pytest.mark.parametrize('device', ['cpu', 'cuda'])
+@pytest.mark.parametrize('parameter', [False, True])
+def test_cat_delegates_to_tensor_subclasses_before_device_checks(device, parameter):
+    import jittor as jt
+    import torch
+    if device == 'cuda' and not _test_capability.check_accelerator('cuda', backend=jt).enabled:
+        pytest.skip('CUDA runtime unavailable')
+    calls = []
+    keywords = []
+    sentinel = object()
+
+    class Hooked(torch.nn.Parameter if parameter else torch.Tensor):
+        @classmethod
+        def __torch_function__(cls, func, types, args=(), kwargs=None):
+            if func is torch.cat:
+                assert types == (cls,) and len(args) == 1
+                calls.append(args[0])
+                keywords.append(kwargs or {})
+                return sentinel
+            return super().__torch_function__(func, types, args, kwargs or {})
+
+    with jt.flag_scope(use_cuda=int(device == 'cuda'), auto_flush_ops=0):
+        cpu = torch.tensor([1., 2.], device='cpu')
+        hooked = torch.Tensor._make_subclass(Hooked, cpu, False)
+        plain = torch.tensor([3., 4.], device=device)
+        for pair in ((hooked, plain), (plain, hooked)):
+            calls.clear()
+            assert torch.cat(pair) is sentinel
+            assert len(calls) == 1 and all(a is b for a, b in zip(calls[0], pair))
+            assert calls[0] is pair and not keywords[-1]
+            if device == 'cuda':
+                with pytest.raises(RuntimeError, match='same backend and device'):
+                    torch._C._disabled_torch_function_impl(torch.cat, (), (pair,))
+                assert len(calls) == 1
+
+        target = torch.full((4,), -1., device='cpu')
+        hooked_out = torch.Tensor._make_subclass(Hooked, target, False)
+        for values, out in (([plain, hooked], target), ((plain, plain), hooked_out)):
+            calls.clear()
+            assert torch.cat(values, dim=-1, out=out) is sentinel
+            assert len(calls) == 1 and calls[0] is values
+            assert set(keywords[-1]) == {'dim', 'out'}
+            assert keywords[-1]['dim'] == -1 and keywords[-1]['out'] is out
+        np.testing.assert_array_equal(target.numpy(), [-1.] * 4)

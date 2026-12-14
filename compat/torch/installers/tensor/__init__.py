@@ -1076,10 +1076,13 @@ def cat(tensors, dim=0, out=None, axis=None):
 
 def _cat_impl(tensors, dim=0, out=None, axis=None):
     # Check placement before any fused provider can construct the result.
-    # Leave tensor-like objects to __torch_function__ below.
+    # An active __torch_function__ owns the call even for Var subclasses
+    # and may accept combinations that the dense implementation rejects.
+    from ..cuda.api import _torch_function_override
     fast_inputs = (out is None and axis is None and type(dim) is int
                    and type(tensors) in (list, tuple)
-                   and all(isinstance(t, jt.Var) for t in tensors))
+                   and all(isinstance(t, jt.Var) and _torch_function_override(type(t)) is None
+                           for t in tensors))
     if fast_inputs:
         jt.core.dispatch_context(tensors)
         if (dim in (2, -2) and jt.flags.keep_graph == 2 and jt.flags.no_grad
@@ -1161,18 +1164,22 @@ def _cat_impl(tensors, dim=0, out=None, axis=None):
                 [_jt_concat([_t.unbind(0)[i] for _t in _seq], dim=dim - 1) for i in range(len(_seq[0]))],
                 ragged_idx=getattr(_seq[0], "_ragged_idx", _seq[0].dim() - 1),
             )
-        for _t in _seq:
+        overrides = {}
+        for _t in _seq if out is None else [*_seq, out]:
             _tp = type(_t)
-            if _tp is jt.Var or _tp is g.Var:
+            if _tp is jt.Var or _tp is g.Var or _tp in overrides:
                 continue
-            from ..cuda.api import _torch_function_override
             _tf = _torch_function_override(_tp)
             if _tf is not None:
-                _kw = {}
-                if dim != 0: _kw["dim"] = dim
-                if out is not None: _kw["out"] = out
-                _types = tuple(dict.fromkeys(type(_x) for _x in _seq))
-                return _tf(g.cat, _types, (_seq,), _kw)
+                overrides[_tp] = _tf
+        if overrides:
+            _kw = {}
+            if dim != 0: _kw["dim"] = dim
+            if out is not None: _kw["out"] = out
+            # Only overriding types participate. Keep the caller's sequence
+            # and the existing first-override dispatch order.
+            values = tensors if isinstance(tensors, (list, tuple)) else _seq
+            return next(iter(overrides.values()))(g.cat, tuple(overrides), (values,), _kw)
     tensors = [t for t in tensors if t is not None]
     if not fast_inputs:
         # Even skipped empty inputs and a write-through out= must agree.
