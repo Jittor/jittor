@@ -139,3 +139,21 @@ changing them needs special review:
 
 **A move is complete only when the source checkout, sdist, wheel, cold JIT build and installed
 smoke test all agree.** Directory tidiness alone is not a reason to move these resources.
+
+## ACL source-current checks
+
+For ACL configurations, `core_source_signature()` walks independent source roots
+using at most four Host threads per call and merges complete signatures in the
+original order. CPU and other backends retain serial traversal. Every invocation
+resolves roots, enumerates directories and reads every file's timestamp and size
+again; no file inventory or successful verdict survives a call. The pool closes
+before returning or raising, and worker errors propagate rather than yielding a
+partial signature. Neither parallel nor serial traversal is an atomic filesystem
+snapshot in the presence of external writers.
+
+`core_build_is_current()` still reads the stamp, Core output metadata, build
+ingredients and generator content digests on every call. Reacquiring a writable
+Host view still requires full validation; request or allocation lifetime alone
+cannot justify reusing a positive verdict. The compiler file itself contributes
+to generator identity: changed sources require normal source-matching bootstrap
+qualification, never a manually edited old stamp.

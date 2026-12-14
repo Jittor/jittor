@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -35,7 +37,8 @@ class TestCoreSourceWalkPaths(unittest.TestCase):
         self.output.write_bytes(b"Host metadata fixture, never a loaded Core")
         self.stamp = self.tree / "stamp.json"
         self.namespace = {"os": os, "json": json, "jittor_path": str(self.tree),
-                          "core_output_path": str(self.output), "CORE_BUILD_STAMP_VERSION": 2}
+                          "core_output_path": str(self.output), "CORE_BUILD_STAMP_VERSION": 2,
+                          "build_config": SimpleNamespace(backend="acl")}
         load_functions(ROOT / "python/jittor/build/utils/backend_resources.py",
                        ("core_root", "backend_root"), self.namespace)
         load_functions(ROOT / "python/jittor/build/compiler.py",
@@ -124,6 +127,75 @@ class TestCoreSourceWalkPaths(unittest.TestCase):
         os.environ["JITTOR_CORE_BUILD_STAMP_PATH"] = str(self.stamp)
         self.stamp.write_text(json.dumps(self.record))
         self.assertEqual(self.current(), self.record)
+
+    def test_parallel_and_serial_fresh_signatures_match(self):
+        for backend in ("cpu", "cuda", "rocm", "acl"):
+            self.namespace["build_config"].backend = backend
+            self.assertEqual(self.signature(), self.record["sources"])
+            self.assertEqual(self.current(), self.record)
+
+    def test_same_size_source_edit_is_not_cached(self):
+        path = self.tree / "src/nested space/value.cc"
+        original = path.stat()
+        self.assertTrue(self.current())
+        path.write_text("other")
+        os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns + 1000000))
+        self.assertFalse(self.current())
+
+    def test_backend_addition_and_marker_removal_are_observed(self):
+        self.assertTrue(self.current())
+        backend = self.tree / "backends/cpu"
+        backend.mkdir()
+        (backend / "__init__.py").write_text("")
+        (backend / "kernel.cc").write_text("new")
+        self.assertFalse(self.current())
+        self.record_stamp()
+        (backend / "__init__.py").unlink()
+        self.assertFalse(self.current())
+
+    def test_unexpected_worker_failure_propagates(self):
+        actual_stat = os.stat
+
+        def failing_stat(path, *args, **kwargs):
+            if str(path).endswith("value.cc"):
+                raise RuntimeError("unexpected filesystem failure")
+            return actual_stat(path, *args, **kwargs)
+
+        with patch.object(os, "stat", failing_stat):
+            with self.assertRaisesRegex(RuntimeError, "unexpected filesystem failure"):
+                self.current()
+        self.assertEqual(self.current(), self.record)
+
+    def test_workers_finish_before_return_and_do_not_survive(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        pools = []
+
+        def create_pool(*args, **kwargs):
+            pool = ThreadPoolExecutor(*args, **kwargs)
+            pools.append(pool)
+            return pool
+
+        with patch("concurrent.futures.ThreadPoolExecutor", create_pool):
+            self.assertTrue(self.current())
+            self.assertTrue(self.current())
+        self.assertEqual(len(pools), 2)
+        self.assertTrue(all(pool._max_workers <= 4 for pool in pools))
+        self.assertTrue(all(not thread.is_alive() for pool in pools for thread in pool._threads))
+        self.assertFalse(any(thread in threading.enumerate() for pool in pools for thread in pool._threads))
+
+    def test_non_acl_never_creates_pool(self):
+        for backend in ("cpu", "cuda", "rocm", "corex"):
+            self.namespace["build_config"].backend = backend
+            with patch("concurrent.futures.ThreadPoolExecutor", side_effect=AssertionError("pool")):
+                self.assertEqual(self.current(), self.record)
+
+    def test_explicit_snapshot_arguments_keep_existing_semantics(self):
+        current = self.namespace["core_build_is_current"]
+        self.assertEqual(current(signature=self.record["sources"],
+                                 ingredients=self.record["ingredients"]), self.record)
+        self.assertFalse(current(signature={"invalid": [0, 0]}))
+
 
 
 if __name__ == "__main__":

@@ -1423,11 +1423,12 @@ def core_source_signature(root=None):
     deliberately absent. ``cache_path`` is already partitioned by compiler
     version, Python version and cuda key, so a toolchain change lands in a
     different cache directory and gets a cold build rather than a stale one.
-    Costs about 3 ms for ~600 files, which is what makes it affordable on
-    every import.
+    ACL metadata views also use this check during requests. Independent
+    roots are scanned concurrently on ACL, bounded to four Host threads per
+    call; every invocation still walks and stats every file. No filesystem
+    observation or successful validation is retained between calls.
     """
     tree = jittor_path if root is None else root
-    signature = {}
     roots = [("src", core_root(tree) if root is None else os.path.join(tree, "src"))]
     for backend in ("cpu", "cuda", "acl", "rocm", "corex", "comm"):
         try:
@@ -1435,7 +1436,9 @@ def core_source_signature(root=None):
         except FileNotFoundError:
             continue
         roots.append(("backends/" + backend, backend_directory))
-    for top, root_dir in roots:
+    def scan_root(item):
+        top, root_dir = item
+        signature = {}
         for directory, _, names in os.walk(root_dir):
             # Only the directory prefix needs normalizing. Repeating relpath
             # for every file re-splits the same absolute roots in hot source
@@ -1450,6 +1453,22 @@ def core_source_signature(root=None):
                     continue
                 signature[os.path.join(prefix, name)] = \
                     [info.st_mtime_ns, info.st_size]
+        return signature
+
+    # Source validation precedes each publication of a writable Host alias.
+    # Reusing a positive verdict across those accesses would miss external
+    # writers. Overlap independent filesystem I/O instead, without adding a
+    # persistent pool (or inheritable validation state) to the Runtime.
+    if build_config.backend == "acl" and len(roots) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(4, len(roots))) as pool:
+            parts = list(pool.map(scan_root, roots))
+    else:
+        parts = map(scan_root, roots)
+    signature = {}
+    # Preserve root order and propagate worker errors before a result escapes.
+    for part in parts:
+        signature.update(part)
     return signature
 
 
