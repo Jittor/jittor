@@ -41,6 +41,30 @@ def test_library_impl_accepts_the_torch_2_6_call_form():
     assert result.tolist() == [2.0, 4.0]
 
 
+def test_custom_op_definition_matches_its_importable_type():
+    def annotated(op: torch._ops.OpOverload | torch._ops.OpOverloadPacket
+                  | torch._library.custom_ops.CustomOpDef):
+        return op
+
+    from torch._library.custom_ops import CustomOpDef
+
+    assert importlib.import_module("torch._library.custom_ops") is torch._library.custom_ops
+    assert torch._library.custom_ops.CustomOpDef is CustomOpDef
+    assert CustomOpDef in typing.get_args(typing.get_type_hints(annotated)["op"])
+
+    def increment(x: torch.Tensor) -> torch.Tensor:
+        return x + 2
+
+    op = torch.library.custom_op("definition_probe::increment", increment, mutates_args=())
+    assert type(op) is CustomOpDef
+    assert isinstance(op, CustomOpDef)
+    assert not isinstance(increment, CustomOpDef)
+    x = torch.tensor([3], device="cpu")
+    assert not isinstance(x, CustomOpDef)
+    assert op(x).tolist() == [5]
+    assert torch.ops.definition_probe.increment(x).tolist() == [5]
+
+
 def test_infer_schema_accepts_the_optional_scalar_union():
     from torch._library.infer_schema import infer_schema
 
