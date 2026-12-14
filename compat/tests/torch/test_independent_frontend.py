@@ -44,6 +44,7 @@ def test_independent_tensor_installation_preserves_native_type():
 import os
 import copy
 import pickle
+import sys
 import numpy as np
 import jittor as jt
 if os.environ.get("use_cuda") == "1":
@@ -67,8 +68,11 @@ from jittor.compat.shim.runtime import activate
 from jittor.compat import torch as compatibility
 required = compatibility._REQUIRED_STEPS
 failed_types = []
+failed_prims = []
 def fail_after_install(context):
     failed_types.append(context.state["Var"])
+    failed_prims.append(context.registry.module_map["torch._prims_common"])
+    assert failed_prims[-1].TensorLikeType is failed_types[-1]
     assert failed_types[-1]._frontend_native_requires_grad is vars(jt.Var)["requires_grad"]
     raise RuntimeError("injected frontend install failure")
 compatibility._REQUIRED_STEPS = required + (("frontend.failure", fail_after_install),)
@@ -86,6 +90,7 @@ try:
 finally:
     compatibility._REQUIRED_STEPS = required
 assert len(failed_types) == 1
+assert "torch._prims_common" not in sys.modules
 assert "_frontend_native_requires_grad" not in vars(failed_types[0])
 torch = activate(
     independent_namespace=True, auto_scan_extensions=False,
@@ -94,6 +99,11 @@ torch = activate(
 )["torch"]
 assert torch.Tensor is not jt.Var
 assert issubclass(torch.Tensor, jt.Var)
+from torch._prims_common import TensorLikeType
+assert torch._prims_common is not failed_prims[0]
+assert TensorLikeType is torch.Tensor
+assert compatibility.install(torch) is torch
+assert torch._prims_common.TensorLikeType is TensorLikeType
 descriptor = torch.Tensor._frontend_native_requires_grad
 assert descriptor is vars(jt.Var)["requires_grad"]
 probe = torch.ones(2, requires_grad=True)

@@ -66,6 +66,17 @@ def test_pytree_register_constant_returns_the_class():
     assert torch.utils._pytree.register_constant(Constant) is Constant
 
 
+def test_prims_tensor_like_type_is_the_public_tensor_class():
+    from torch._prims_common import TensorLikeType
+
+    assert TensorLikeType is torch.Tensor
+    assert typing.get_args(typing.Optional[TensorLikeType]) == (torch.Tensor, type(None))
+    assert isinstance(torch.tensor([1]), TensorLikeType)
+    assert issubclass(torch.nn.Parameter, TensorLikeType)
+    assert not isinstance([1], TensorLikeType)
+    assert not issubclass(int, TensorLikeType)
+
+
 def test_prims_common_layout_helpers():
     from torch._prims_common import make_contiguous_strides_for, suggest_memory_format
 

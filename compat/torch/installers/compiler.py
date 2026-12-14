@@ -1296,6 +1296,7 @@ def install(ctx):
     # arithmetic and do not need a prims interpreter.
     _prims_common = _types2.ModuleType("torch._prims_common")
 
+    _prims_common.TensorLikeType = g.Tensor
     _prims_common.suggest_memory_format = _prims_suggest_memory_format
     _prims_common.make_contiguous_strides_for = _prims_make_contiguous_strides_for
     _prims_common.compute_required_storage_length = _prims_compute_required_storage_length
