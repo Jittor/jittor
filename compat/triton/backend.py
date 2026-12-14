@@ -978,6 +978,35 @@ def _scalar_sig(v):
         "scalars, jittor Vars, and tl.constexpr are supported." % (type(v).__name__, v))
 
 
+def _tuple_signature(name, value, index, constants, runtime):
+    """Keep Triton's signature tree, emitting only ABI slots in depth-first order.
+
+    ASTSource keys constexprs by integer path. Runtime names start with the
+    Python parameter name so two leaves of one tuple never share a pointer slot.
+    """
+    from triton.language import constexpr
+
+    def visit(item, path):
+        if isinstance(item, tuple):
+            if type(item) is not tuple:
+                raise JittorTritonError("unsupported tuple subclass for kernel argument %r" % name)
+            return tuple(visit(child, path + (i,)) for i, child in enumerate(item))
+        if item is None or isinstance(item, constexpr) or (type(item) is int and item == 1):
+            constant = item.value if isinstance(item, constexpr) else item
+            if _is_tensor(constant):
+                raise JittorTritonError("tensor cannot be a compile-time constant")
+            constants[(index,) + path] = constant
+            return "constexpr"
+        if _is_tensor(item):
+            kind = _ptr_sig(item)
+        else:
+            kind = "u1" if isinstance(item, bool) else _scalar_sig(item)
+        runtime.append(((name,) + path, kind, item))
+        return kind
+
+    return visit(value, ())
+
+
 def _pack_scalar(sig, v):
     """ctypes value object whose bytes are the kernel arg (width per ``sig``)."""
     if sig == "i64":
@@ -1202,7 +1231,7 @@ def _sync_before_launch_enabled(fast_sync=None):
 
 
 def _looks_like_output_arg(name):
-    n = str(name).lower()
+    n = str(name[0] if isinstance(name, tuple) else name).lower()
     return (
         n in ("out", "output", "y", "dst", "grad_input", "grad_weight", "grad_bias")
         or n.endswith("_out")
@@ -1221,9 +1250,11 @@ def _launch_alignment(jitfn, runtime_vals, pointers):
                  and not getattr(param, "do_not_specialize_on_alignment", False)}
     aligned = []
     for name, sig, value in runtime_vals:
-        index = positions.get(name)
+        index = positions.get(name[0] if isinstance(name, tuple) else name)
         if index is None:
             continue
+        if isinstance(name, tuple):
+            index = (index,) + name[1:]
         if sig.startswith("*"):
             ptr = pointers[name]
             if ptr and ptr % 16 == 0:
@@ -1257,7 +1288,8 @@ def _make_ast_source(ASTSource, jitfn, signature, constants, aligned=()):
         swallowed("triton/backend.py _make_ast_source: from triton.compiler import AttrsDescriptor as _AD", exc)
     if aligned:
         return ASTSource(jitfn, signature, constants,
-                         {(index,): [("tt.divisibility", 16)] for index in aligned})
+                         {index if isinstance(index, tuple) else (index,): [("tt.divisibility", 16)]
+                          for index in aligned})
     # 3.2+: attrs defaults to None (ASTSource auto-builds an empty descriptor);
     # constants stays positional, but the keyword name drifted across releases.
     last = None
@@ -1293,7 +1325,21 @@ def _compile(jitfn, signature, constants, options=None, device=0, aligned=(), *,
     device 0 in a rank that uses another device and may not be allowed near
     that one.
     """
-    if {name for name, kind in signature.items() if kind == "constexpr"} != set(constants):
+    expected = {name for name, kind in signature.items() if kind == "constexpr"}
+    tuple_abi = any(isinstance(kind, tuple) for kind in signature.values())
+    if tuple_abi:
+        def count_runtime(kind, path):
+            if isinstance(kind, tuple):
+                return sum(count_runtime(child, path + (i,)) for i, child in enumerate(kind))
+            if kind == "constexpr":
+                expected.add(path)
+                return 0
+            return 1
+
+        runtime_count = sum(count_runtime(kind, (i,)) if isinstance(kind, tuple)
+                            else int(kind != "constexpr")
+                            for i, kind in enumerate(signature.values()))
+    if expected != set(constants):
         raise JittorTritonError("Triton constants must match the constexpr signature slots")
 
     def _const_key(v):
@@ -1313,7 +1359,7 @@ def _compile(jitfn, signature, constants, options=None, device=0, aligned=(), *,
         return (type(v), v)
 
     drv = _Driver.get(device)
-    const_items = tuple(sorted((k, _const_key(v)) for k, v in constants.items()))
+    const_items = frozenset((k, _const_key(v)) for k, v in constants.items())
     opt_items = tuple(sorted((k, _const_key(v)) for k, v in (options or {}).items()))
     key = (id(jitfn), tuple(sorted(signature.items())),
            const_items, opt_items, drv.arch, aligned)
@@ -1368,6 +1414,12 @@ def _compile(jitfn, signature, constants, options=None, device=0, aligned=(), *,
             "n_ptx_params": _ptx_param_count(ptx, name),
             "ttir": compiled.asm.get("ttir", ""),
         }
+        if tuple_abi:
+            expected_count = runtime_count + info["has_scratch"] + info["has_profile_scratch"]
+            if info["n_ptx_params"] != expected_count:
+                raise JittorTritonError(
+                    "triton tuple arg-count mismatch for %r: expected %d PTX parameters, verified %d"
+                    % (name, expected_count, info["n_ptx_params"]))
         _COMPILE_CACHE[key] = info
 
     # Direct triton.compile bypasses JITFunction.run. As in Triton, publish
@@ -1380,11 +1432,17 @@ def _compile(jitfn, signature, constants, options=None, device=0, aligned=(), *,
 
         # Reconstruct the binder's specialization from the actual ASTSource.
         # The bridge's internal cache key contains process-local identities.
-        specialization = [
-            (kind, src.constants[(i,)] if kind == "constexpr" else
-             "D" if (i,) in src.attrs else "")
-            for i, kind in enumerate(src.signature.values())
-        ]
+        def specialization_value(kind, path):
+            if isinstance(kind, tuple):
+                return tuple(specialization_value(child, path + (i,)) for i, child in enumerate(kind))
+            if kind == "constexpr":
+                return src.constants[path]
+            if len(path) > 1 and kind in ("u1", "i1", "fp32", "fp64"):
+                return None
+            return "D" if path in src.attrs else ""
+
+        specialization = [(kind, specialization_value(kind, (i,)))
+                          for i, kind in enumerate(src.signature.values())]
         raw_options = dict(sorted((options or {}).items()))
         hook_key = compute_cache_key({}, specialization, raw_options)
         parsed = make_backend(target).parse_options({**raw_options, **src.parse_options()})
@@ -2028,7 +2086,30 @@ def _try_graph_node_launch(jitfn, args, kwargs, grid, _resolved=None):
             signature[name] = "constexpr"
             constants[name] = getattr(val, "value", val)
             continue
-        if _is_var(val):
+        start = len(runtime_vals)
+        if isinstance(val, tuple):
+            signature[name] = _tuple_signature(name, val, index, constants, runtime_vals)
+        elif _is_var(val):
+            signature[name] = _ptr_sig(val)
+            runtime_vals.append((name, signature[name], val))
+        elif _is_tensor(val):
+            return False
+        else:
+            val = getattr(val, "value", val)
+            ann = getattr(p, "annotation_type", None)
+            sig = ann if (isinstance(ann, str) and ann) else _scalar_sig(val)
+            signature[name] = sig
+            runtime_vals.append((name, sig, val))
+
+        for rt_idx in range(start, len(runtime_vals)):
+            key, sig, val = runtime_vals[rt_idx]
+            position = (index,) + key[1:] if isinstance(key, tuple) else index
+            if not sig.startswith("*"):
+                if allow_align and type(val) is int and val % 16 == 0:
+                    aligned.append(position)
+                continue
+            if not _is_var(val):
+                return False
             pb = val.placement_backend
             if pb == 0 or pb > 1 or (pb == -1 and not jt.flags.use_cuda):
                 return False
@@ -2043,24 +2124,10 @@ def _try_graph_node_launch(jitfn, args, kwargs, grid, _resolved=None):
                 launch_dev = dev
             elif launch_dev != dev:
                 return False
-            sig = _ptr_sig(val)
-            signature[name] = sig
-            rt_idx = len(runtime_vals)
-            runtime_vals.append((name, sig, val))
             saw_var = True
             if allow_align and _var_is_aligned_16(val):
-                aligned.append(index)
+                aligned.append(position)
                 aligned_rt_indices.add(rt_idx)
-        elif _is_tensor(val):
-            return False
-        else:
-            val = getattr(val, "value", val)
-            ann = getattr(p, "annotation_type", None)
-            sig = ann if (isinstance(ann, str) and ann) else _scalar_sig(val)
-            signature[name] = sig
-            runtime_vals.append((name, sig, val))
-            if allow_align and type(val) is int and val % 16 == 0:
-                aligned.append(index)
 
     if not saw_var or launch_dev is None:
         return False
@@ -2358,7 +2425,7 @@ def _run(jitfn, args, kwargs, grid, *, warmup=False, _bound_arguments=None):
         val = getattr(v, "value", v)
         return val
 
-    for name, val in bound_arguments.items():
+    for index, (name, val) in enumerate(bound_arguments.items()):
         if name in constexpr_names or val is None:
             # Upstream specializes an unannotated Python None as constexpr
             # None. A null runtime pointer is different: `ptr is not None`
@@ -2370,7 +2437,19 @@ def _run(jitfn, args, kwargs, grid, *, warmup=False, _bound_arguments=None):
             signature[name] = "constexpr"
             constants[name] = _unwrap_constexpr(val)
             continue
+        if isinstance(val, tuple):
+            signature[name] = _tuple_signature(name, val, index, constants, runtime_vals)
+            continue
         if _is_tensor(val):
+            sig = _ptr_sig(val)
+        else:
+            val = _unwrap_constexpr(val)
+            sig = param_annotations.get(name) or _scalar_sig(val)
+        signature[name] = sig
+        runtime_vals.append((name, sig, val))
+
+    for rt_idx, (name, sig, val) in enumerate(runtime_vals):
+        if sig.startswith("*"):
             if os.environ.get("JT_TRITON_PTRTRACE") and _is_var(val) and \
                tuple(getattr(val, "shape", ())) == (64,) and "int" in _jittor_dtype_name(val.dtype):
                 import sys as _sys
@@ -2433,15 +2512,9 @@ def _run(jitfn, args, kwargs, grid, *, warmup=False, _bound_arguments=None):
                         "`jt.flags.use_cuda = 1` before allocating the tensors (or "
                         "move them to GPU)." % (kname, name))
                 if orig_host_val is not None:
-                    migrated_host.append((len(runtime_vals), orig_host_val, val))
-            signature[name] = _ptr_sig(val)
-            runtime_vals.append((name, signature[name], val))
+                    migrated_host.append((rt_idx, orig_host_val, val))
+                    runtime_vals[rt_idx] = (name, sig, val)
             out_vars.append(val)
-        else:
-            val = _unwrap_constexpr(val)
-            sig = param_annotations.get(name) or _scalar_sig(val)
-            signature[name] = sig
-            runtime_vals.append((name, sig, val))
 
     # Device the launch must happen on: the operands'. The driver context, its
     # module/function handles and the guard buffers are all per-device.
