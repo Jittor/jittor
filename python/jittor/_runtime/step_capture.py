@@ -2123,7 +2123,7 @@ def capture_step(fn, *, record=True):
 
 
 def _lt_fp32_nn_linear(value, w_t, bias, rows, cin, cout, orig_weight=None):
-    """Run pre-transposed FP32 NN cuBLASLt linear (zero runtime transpose)."""
+    """Use the packed weight directly, or a standalone pre-transposed weight."""
     from jittor.backends.cuda.kernels.cublas.lt_linear_cuda import (
         _HEADER,
         _gemm_source,
@@ -2141,7 +2141,7 @@ def _lt_fp32_nn_linear(value, w_t, bias, rows, cin, cout, orig_weight=None):
     shape = [int(d) for d in value.shape]
     src = _gemm_source(
         "fwd", rows, cin, cout, "float32",
-        capture_tuning=True, transposed_weight=True, forward_bias=True,
+        capture_tuning=True, transposed_weight=orig_weight is not None, forward_bias=True,
     )
     out = jt.code(shape[:-1] + [cout], "float32", [value, w_t, bias],
                   cuda_header=_HEADER, cuda_src=src).stop_grad()
@@ -2327,9 +2327,9 @@ def _make_capture_packed_linears(groups, fp32_nn_candidates, max_retained_bytes)
                     rows *= int(d)
                 nbytes = cin * cout * 4
                 if rows >= 48 and min(cin, cout) >= 128 and nbytes <= budget:
-                    wt = weights.transpose((1, 0)).contiguous().stop_grad()
-                    jt.sync([wt])
-                    self._packed_fp32_wt[weights.var_ptr] = (wt, rows, cin, cout)
+                    # The packed matrix already duplicates the parameters.
+                    # Reuse it in its native layout instead of retaining both.
+                    self._packed_fp32_wt[weights.var_ptr] = (weights, rows, cin, cout)
                     budget -= nbytes
 
             for key, (weight, bias, checks, device) in nn_cands:

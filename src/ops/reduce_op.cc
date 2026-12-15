@@ -284,6 +284,9 @@ static VarPtr make_mean_via_sum(
     } else {
         n = make_number(float(red_num), sum);
     }
+    // The divisor is shape metadata. A trainable scalar here makes a mean
+    // over frozen data retain the entire downstream backward graph.
+    n->set_stop_grad();
     return make_binary(sum, n, ns_divide);
 }
 
