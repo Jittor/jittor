@@ -48,6 +48,16 @@ class TestDualPackageReleaseWorkflow(unittest.TestCase):
         cls.job_blocks = _split_jobs_stdlib(cls.raw)
         cls.parsed = yaml.safe_load(cls.raw) if yaml is not None else None
 
+    def test_triggers_support_tag_release_and_dry_run_dispatch(self):
+        self.assertIn("workflow_dispatch:", self.raw)
+        self.assertIn("expected_version:", self.raw)
+        if self.parsed is not None:
+            triggers = self.parsed.get("on", self.parsed.get(True))
+            self.assertIn("v*", triggers["push"]["tags"])
+            dispatch_inputs = triggers["workflow_dispatch"]["inputs"]
+            self.assertIn("expected_version", dispatch_inputs)
+            self.assertFalse(dispatch_inputs["expected_version"].get("required", False))
+
     def test_expected_jobs_and_dependency_graph(self):
         expected_jobs = (
             "baseline",
@@ -70,11 +80,14 @@ class TestDualPackageReleaseWorkflow(unittest.TestCase):
                 jobs["gpu-validation"]["runs-on"],
                 "${{ fromJSON(needs.baseline.outputs.cuda_runner_labels) }}",
             )
-            for publish_job in ("publish-pypi", "publish-github"):
-                self.assertEqual(
-                    jobs[publish_job]["needs"],
-                    ["baseline", "canonical", "platform-validation", "gpu-validation"],
-                )
+            self.assertEqual(
+                jobs["publish-pypi"]["needs"],
+                ["baseline", "canonical", "platform-validation", "gpu-validation"],
+            )
+            self.assertEqual(
+                jobs["publish-github"]["needs"],
+                ["baseline", "canonical", "platform-validation", "gpu-validation", "publish-pypi"],
+            )
 
     def test_canonical_builds_verifies_and_audits_both_distributions(self):
         canonical = self.job_blocks["canonical"]
@@ -82,7 +95,8 @@ class TestDualPackageReleaseWorkflow(unittest.TestCase):
             "tools/build/generate_manifest.py --check",
             "python -m build --no-isolation --sdist --wheel --outdir dist",
             "python -m build --no-isolation --sdist --wheel --outdir dist compat",
-            'os.environ["GITHUB_REF_NAME"][1:]',
+            "INPUT_EXPECTED_VERSION",
+            'github_ref.startswith("refs/tags/v")',
             "jittor-{expected_version}-py3-none-any.whl",
             "jittor-{expected_version}.tar.gz",
             "jittor_compat-{expected_version}-py3-none-any.whl",
@@ -105,7 +119,7 @@ class TestDualPackageReleaseWorkflow(unittest.TestCase):
             with self.subTest(token=token):
                 self.assertIn(token, canonical)
 
-    def test_platform_validation_installs_both_wheels_and_runs_shim_and_torch_smoke(self):
+    def test_platform_validation_handles_windows_msvc_boundary_and_linux_torch_shim(self):
         validation = self.job_blocks["platform-validation"]
         required_tokens = (
             "fromJSON(needs.baseline.outputs.release_platform_matrix)",
@@ -114,7 +128,20 @@ class TestDualPackageReleaseWorkflow(unittest.TestCase):
             'distribution("jittor")',
             'distribution("jittor-compat")',
             "jittor/src/core/common.h",
+            '("jittor/compat/", "torch/")',
             "torch/__init__.py",
+            'PYTHONPATH: ""',
+            "VsDevCmd.bat",
+            "cl.exe",
+            "JT_BUILD_CC_PATH=cl.exe",
+            'DISABLE_MULTIPROCESSING: "1"',
+            'JT_USE_PARALLEL_OP_COMPILER: "0"',
+            'JITTOR_TORCH_SHIM: "0"',
+            "if: runner.os == 'Windows'",
+            "if: runner.os != 'Windows'",
+            "if: runner.os == 'Linux'",
+            "Path(jt.__file__).resolve()",
+            "Path(module.__file__).resolve()",
             'cd "${RUNNER_TEMP}"',
             'JT_BUILD_NVCC_PATH=""',
             "-m jittor.selftest",
@@ -126,6 +153,38 @@ class TestDualPackageReleaseWorkflow(unittest.TestCase):
             with self.subTest(token=token):
                 self.assertIn(token, validation)
 
+        if self.parsed is not None:
+            steps = self.parsed["jobs"]["platform-validation"]["steps"]
+            install_step = next(
+                s for s in steps if "Install and verify canonical wheels" in s["name"]
+            )
+            self.assertEqual(install_step["env"]["PYTHONPATH"], "")
+            self.assertIn('("jittor/compat/", "torch/")', install_step["run"])
+
+            unix_step = next(s for s in steps if "(Unix)" in s["name"])
+            self.assertEqual(unix_step["if"], "runner.os != 'Windows'")
+            self.assertEqual(unix_step["env"]["PYTHONPATH"], "")
+            self.assertIn("venv_root not in jt_path.parents", unix_step["run"])
+
+            win_step = next(s for s in steps if "(Windows MSVC)" in s["name"])
+            self.assertEqual(win_step["if"], "runner.os == 'Windows'")
+            self.assertEqual(win_step["shell"], "cmd")
+            self.assertEqual(win_step["working-directory"], "${{ runner.temp }}")
+            self.assertEqual(win_step["env"]["PYTHONPATH"], "")
+            self.assertEqual(win_step["env"]["DISABLE_MULTIPROCESSING"], "1")
+            self.assertEqual(win_step["env"]["JT_USE_PARALLEL_OP_COMPILER"], "0")
+            self.assertEqual(win_step["env"]["JITTOR_TORCH_SHIM"], "0")
+            self.assertIn("VsDevCmd.bat", win_step["run"])
+            self.assertIn("JT_BUILD_CC_PATH=cl.exe", win_step["run"])
+            self.assertIn("assert venv in p.parents", win_step["run"])
+
+            linux_step = next(s for s in steps if "Deploy torch shim" in s["name"])
+            self.assertEqual(linux_step["if"], "runner.os == 'Linux'")
+            self.assertEqual(linux_step["env"]["PYTHONPATH"], "")
+            self.assertIn("venv_root not in mod_path.parents", linux_step["run"])
+            self.assertIn("jittor-torch-shim", linux_step["run"])
+            self.assertIn("--check", linux_step["run"])
+
     def test_gpu_validation_runs_real_cuda_selftest_and_torch_matmul(self):
         gpu = self.job_blocks["gpu-validation"]
         required_tokens = (
@@ -135,7 +194,11 @@ class TestDualPackageReleaseWorkflow(unittest.TestCase):
             "nvidia-smi",
             "nvcc",
             "--find-links canonical-dist",
-            "distribution(dist_name)",
+            'PYTHONPATH: ""',
+            "Path(jt.__file__).resolve()",
+            "Path(module.__file__).resolve()",
+            "venv_root not in jt_path.parents",
+            "venv_root not in mod_path.parents",
             'cd "${RUNNER_TEMP}"',
             "JT_USE_CUDA=1",
             "-m jittor.selftest",
@@ -150,15 +213,47 @@ class TestDualPackageReleaseWorkflow(unittest.TestCase):
             with self.subTest(token=token):
                 self.assertIn(token, gpu)
 
-    def test_publish_jobs_distribute_all_canonical_artifacts(self):
+        if self.parsed is not None:
+            steps = self.parsed["jobs"]["gpu-validation"]["steps"]
+            cuda_step = next(s for s in steps if "run CUDA validation" in s["name"])
+            self.assertEqual(cuda_step["env"]["PYTHONPATH"], "")
+            self.assertIn("venv_root not in jt_path.parents", cuda_step["run"])
+            self.assertIn("venv_root not in mod_path.parents", cuda_step["run"])
+
+    def test_publish_jobs_are_tag_gated_ordered_and_idempotent(self):
         pypi = self.job_blocks["publish-pypi"]
         github = self.job_blocks["publish-github"]
         self.assertIn("pypa/gh-action-pypi-publish@release/v1", pypi)
         self.assertIn("packages-dir: canonical-dist/", pypi)
+        self.assertIn("skip-existing: true", pypi)
         self.assertIn("canonical-dist/*", github)
+        self.assertNotIn("https://pypi.org/p/jittor", pypi)
         for block in (pypi, github):
+            self.assertIn("startsWith(github.ref, 'refs/tags/v')", block)
             self.assertIn("platform-validation", block)
             self.assertIn("gpu-validation", block)
+        self.assertIn("publish-pypi", github)
+
+        if self.parsed is not None:
+            pypi_job = self.parsed["jobs"]["publish-pypi"]
+            github_job = self.parsed["jobs"]["publish-github"]
+
+            self.assertEqual(pypi_job["permissions"], {"id-token": "write"})
+            self.assertEqual(pypi_job["environment"], "pypi")
+            self.assertIn("startsWith(github.ref, 'refs/tags/v')", pypi_job["if"])
+            self.assertIn("github.event_name == 'push'", pypi_job["if"])
+            publish_step = next(
+                s
+                for s in pypi_job["steps"]
+                if s.get("uses") == "pypa/gh-action-pypi-publish@release/v1"
+            )
+            self.assertEqual(publish_step["with"]["packages-dir"], "canonical-dist/")
+            self.assertIs(publish_step["with"]["skip-existing"], True)
+
+            self.assertEqual(github_job["permissions"], {"contents": "write"})
+            self.assertIn("publish-pypi", github_job["needs"])
+            self.assertIn("startsWith(github.ref, 'refs/tags/v')", github_job["if"])
+            self.assertIn("github.event_name == 'push'", github_job["if"])
 
 
 if __name__ == "__main__":

@@ -4,6 +4,13 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      expected_version:
+        description: "Optional version override for dry-run verification (leave empty to read from built wheel metadata)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -42,6 +49,8 @@ jobs:
           python -m build --no-isolation --sdist --wheel --outdir dist compat
       - name: Verify canonical artifact shape, version parity, and metadata
         shell: bash
+        env:
+          INPUT_EXPECTED_VERSION: ${{ inputs.expected_version || '' }}
         run: |
           set -euo pipefail
           python - <<'PY'
@@ -52,7 +61,32 @@ jobs:
           import re
           from zipfile import ZipFile
 
-          expected_version = os.environ["GITHUB_REF_NAME"][1:]
+          def _wheel_metadata(wheel_path):
+              with ZipFile(str(wheel_path)) as archive:
+                  metadata_path = next(
+                      name for name in archive.namelist() if name.endswith(".dist-info/METADATA")
+                  )
+                  return BytesParser().parsebytes(archive.read(metadata_path))
+
+          github_ref = os.environ.get("GITHUB_REF", "")
+          github_ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          input_version = os.environ.get("INPUT_EXPECTED_VERSION", "").strip()
+          if github_ref.startswith("refs/tags/v") or (
+              not github_ref and github_ref_name.startswith("v")
+          ):
+              expected_version = github_ref_name[1:]
+          elif input_version:
+              expected_version = input_version
+          else:
+              core_wheels = sorted(Path("dist").glob("jittor-*-py3-none-any.whl"))
+              if len(core_wheels) != 1:
+                  raise SystemExit(
+                      "expected exactly one jittor wheel in dist for dry-run: %r" % core_wheels
+                  )
+              expected_version = _wheel_metadata(core_wheels[0])["Version"]
+              if not expected_version:
+                  raise SystemExit("jittor wheel METADATA has no Version field")
+
           expected_artifacts = {
               f"jittor-{expected_version}-py3-none-any.whl",
               f"jittor-{expected_version}.tar.gz",
@@ -69,7 +103,10 @@ jobs:
 
           expected_wheels = (
               ("jittor", Path("dist") / f"jittor-{expected_version}-py3-none-any.whl"),
-              ("jittor-compat", Path("dist") / f"jittor_compat-{expected_version}-py3-none-any.whl"),
+              (
+                  "jittor-compat",
+                  Path("dist") / f"jittor_compat-{expected_version}-py3-none-any.whl",
+              ),
           )
           for dist_name, wheel in expected_wheels:
               if not wheel.name.endswith("-py3-none-any.whl"):
@@ -102,7 +139,11 @@ jobs:
                               % (expected_pin, metadata.get_all("Requires-Dist"))
                           )
                       entry_points_path = next(
-                          (name for name in names if name.endswith(".dist-info/entry_points.txt")),
+                          (
+                              name
+                              for name in names
+                              if name.endswith(".dist-info/entry_points.txt")
+                          ),
                           None,
                       )
                       if entry_points_path is None:
@@ -110,7 +151,9 @@ jobs:
                       parser = configparser.ConfigParser()
                       parser.read_string(archive.read(entry_points_path).decode("utf-8"))
                       if not parser.has_section("console_scripts"):
-                          raise SystemExit("jittor-compat wheel has no [console_scripts] section")
+                          raise SystemExit(
+                              "jittor-compat wheel has no [console_scripts] section"
+                          )
                       scripts = dict(parser.items("console_scripts"))
                       expected_scripts = {
                           "jittor-torch-shim": "jittor.compat.shim.deploy:main",
@@ -123,7 +166,10 @@ jobs:
                                   % (script, target, scripts.get(script))
                               )
 
-          print("canonical artifacts:", ", ".join(path.name for path in artifacts))
+          print(
+              "canonical artifacts (%s): %s"
+              % (expected_version, ", ".join(path.name for path in artifacts))
+          )
           PY
       - name: Audit canonical jittor wheel contents
         shell: bash
@@ -228,6 +274,9 @@ jobs:
           grep -Fq "pure Python wheel was generated" cibuildwheel.log
       - name: Install and verify canonical wheels in a clean environment
         shell: bash
+        env:
+          PYTHONPATH: ""
+          INPUT_EXPECTED_VERSION: ${{ inputs.expected_version || '' }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -251,9 +300,21 @@ jobs:
           from importlib.metadata import distribution
           import os
 
-          expected_version = os.environ["GITHUB_REF_NAME"][1:]
           core = distribution("jittor")
           compat = distribution("jittor-compat")
+
+          github_ref = os.environ.get("GITHUB_REF", "")
+          github_ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          input_version = os.environ.get("INPUT_EXPECTED_VERSION", "").strip()
+          if github_ref.startswith("refs/tags/v") or (
+              not github_ref and github_ref_name.startswith("v")
+          ):
+              expected_version = github_ref_name[1:]
+          elif input_version:
+              expected_version = input_version
+          else:
+              expected_version = core.version
+
           for dist_name, installed in (("jittor", core), ("jittor-compat", compat)):
               if installed.version != expected_version:
                   raise SystemExit(
@@ -283,30 +344,91 @@ jobs:
                   raise SystemExit("installed compat resource is missing: %s" % relative)
           print("installed canonical wheels", core.version, compat.version)
           PY
-      - name: Run self-test, torch shim, and torch smoke against installed wheels
+      - name: Run self-test against installed wheel (Unix)
+        if: runner.os != 'Windows'
         shell: bash
+        env:
+          JITTOR_HOME: ${{ runner.temp }}/jittor-home
+          JITTOR_TORCH_SHIM: "0"
+          PYTHONPATH: ""
         run: |
           set -euo pipefail
-          # Compile the C++ core, run three CPU training steps, deploy/check
-          # jittor-torch-shim, and run a Torch frontend autograd smoke test out
-          # of the checkout directory so nothing imports ./python/jittor.
+          # Compile the C++ core and run three CPU training steps outside the
+          # checkout directory, proving `jittor` imports from the clean venv.
           venv_dir="${RUNNER_TEMP}/release-venv"
-          if [[ -x "${venv_dir}/bin/python" ]]; then
-            venv_python="${venv_dir}/bin/python"
-            shim_cli="${venv_dir}/bin/jittor-torch-shim"
-          else
-            venv_python="${venv_dir}/Scripts/python.exe"
-            shim_cli="${venv_dir}/Scripts/jittor-torch-shim.exe"
-          fi
+          venv_python="${venv_dir}/bin/python"
 
           cd "${RUNNER_TEMP}"
+          JT_BUILD_NVCC_PATH="" RELEASE_VENV="${venv_dir}" "${venv_python}" - <<'PY'
+          import os
+          from pathlib import Path
+          import jittor as jt
+
+          venv_root = Path(os.environ["RELEASE_VENV"]).resolve()
+          jt_path = Path(jt.__file__).resolve()
+          if venv_root not in jt_path.parents:
+              raise SystemExit(
+                  f"jittor imported outside release venv: {jt_path} not under {venv_root}"
+              )
+          print("verified jittor import path:", jt_path)
+          PY
           JT_BUILD_NVCC_PATH="" "${venv_python}" -m jittor.selftest
+      - name: Run self-test against installed wheel (Windows MSVC)
+        if: runner.os == 'Windows'
+        shell: cmd
+        working-directory: ${{ runner.temp }}
+        env:
+          JITTOR_HOME: ${{ runner.temp }}\jittor-home
+          JITTOR_TORCH_SHIM: "0"
+          JT_BACKEND: cpu
+          JT_USE_CUDA: "0"
+          JT_BUILD_NVCC_PATH: ""
+          JT_BUILD_USE_MKL: "0"
+          JT_BUILD_USE_MPI: "0"
+          JT_BUILD_USE_NCCL: "0"
+          JT_BUILD_USE_CUTT: "0"
+          DISABLE_MULTIPROCESSING: "1"
+          JT_USE_PARALLEL_OP_COMPILER: "0"
+          PYTHONPATH: ""
+          RELEASE_VENV: ${{ runner.temp }}\release-venv
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\Common7\Tools\VsDevCmd.bat" -no_logo -arch=x64 -host_arch=x64
+          if errorlevel 1 exit /b 1
+          where cl.exe
+          if errorlevel 1 exit /b 1
+          set "JT_BUILD_CC_PATH=cl.exe"
+          "%RELEASE_VENV%\Scripts\python.exe" -c "import os; from pathlib import Path; import jittor as jt; venv = Path(os.environ['RELEASE_VENV']).resolve(); p = Path(jt.__file__).resolve(); assert venv in p.parents, f'jittor imported outside release venv: {p} not under {venv}'; print('verified jittor import path:', p)"
+          if errorlevel 1 exit /b 1
+          "%RELEASE_VENV%\Scripts\python.exe" -m jittor.selftest
+          if errorlevel 1 exit /b 1
+      - name: Deploy torch shim and run Torch smoke test (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          JITTOR_HOME: ${{ runner.temp }}/jittor-home
+          PYTHONPATH: ""
+        run: |
+          set -euo pipefail
+          venv_dir="${RUNNER_TEMP}/release-venv"
+          venv_python="${venv_dir}/bin/python"
+          shim_cli="${venv_dir}/bin/jittor-torch-shim"
+
+          cd "${RUNNER_TEMP}"
           JT_BUILD_NVCC_PATH="" "${shim_cli}"
           JT_BUILD_NVCC_PATH="" "${shim_cli}" --check
-          JT_BUILD_NVCC_PATH="" "${venv_python}" - <<'PY'
+          JT_BUILD_NVCC_PATH="" RELEASE_VENV="${venv_dir}" "${venv_python}" - <<'PY'
+          import os
+          from pathlib import Path
           import jittor as jt
           import torch
 
+          venv_root = Path(os.environ["RELEASE_VENV"]).resolve()
+          for name, module in (("jittor", jt), ("torch", torch)):
+              mod_path = Path(module.__file__).resolve()
+              if venv_root not in mod_path.parents:
+                  raise SystemExit(
+                      f"{name} imported outside release venv: {mod_path} not under {venv_root}"
+                  )
           assert torch is not jt
           x = torch.tensor([2.0, 3.0], requires_grad=True)
           y = (x * x).sum()
@@ -314,8 +436,6 @@ jobs:
           assert x.grad.tolist() == [4.0, 6.0], x.grad
           print("torch CPU smoke OK:", torch.__file__)
           PY
-        env:
-          JITTOR_HOME: ${{ runner.temp }}/jittor-home
 
   gpu-validation:
     name: Validate CUDA wheels
@@ -356,6 +476,8 @@ jobs:
         env:
           JITTOR_HOME: ${{ runner.temp }}/jittor-cuda-home
           JT_BUILD_NVCC_FLAGS: ${{ vars.JITTOR_CI_NVCC_FLAGS || '' }}
+          PYTHONPATH: ""
+          INPUT_EXPECTED_VERSION: ${{ inputs.expected_version || '' }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -376,9 +498,21 @@ jobs:
           from importlib.metadata import distribution
           import os
 
-          expected_version = os.environ["GITHUB_REF_NAME"][1:]
-          for dist_name in ("jittor", "jittor-compat"):
-              installed = distribution(dist_name)
+          core = distribution("jittor")
+          compat = distribution("jittor-compat")
+          github_ref = os.environ.get("GITHUB_REF", "")
+          github_ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          input_version = os.environ.get("INPUT_EXPECTED_VERSION", "").strip()
+          if github_ref.startswith("refs/tags/v") or (
+              not github_ref and github_ref_name.startswith("v")
+          ):
+              expected_version = github_ref_name[1:]
+          elif input_version:
+              expected_version = input_version
+          else:
+              expected_version = core.version
+
+          for dist_name, installed in (("jittor", core), ("jittor-compat", compat)):
               if installed.version != expected_version:
                   raise SystemExit(
                       "installed version mismatch for %s: %s != %s"
@@ -387,13 +521,36 @@ jobs:
           PY
 
           cd "${RUNNER_TEMP}"
+          JT_USE_CUDA=1 RELEASE_VENV="${venv_dir}" "${venv_python}" - <<'PY'
+          import os
+          from pathlib import Path
+          import jittor as jt
+
+          venv_root = Path(os.environ["RELEASE_VENV"]).resolve()
+          jt_path = Path(jt.__file__).resolve()
+          if venv_root not in jt_path.parents:
+              raise SystemExit(
+                  f"jittor imported outside release venv: {jt_path} not under {venv_root}"
+              )
+          print("verified CUDA jittor import path:", jt_path)
+          PY
           JT_USE_CUDA=1 "${venv_python}" -m jittor.selftest | tee "${RUNNER_TEMP}/cuda-selftest.log"
           grep -Fq "Jittor self-test passed (cuda):" "${RUNNER_TEMP}/cuda-selftest.log"
           JT_USE_CUDA=1 "${shim_cli}"
           JT_USE_CUDA=1 "${shim_cli}" --check
-          JT_USE_CUDA=1 "${venv_python}" - <<'PY'
+          JT_USE_CUDA=1 RELEASE_VENV="${venv_dir}" "${venv_python}" - <<'PY'
+          import os
+          from pathlib import Path
+          import jittor as jt
           import torch
 
+          venv_root = Path(os.environ["RELEASE_VENV"]).resolve()
+          for name, module in (("jittor", jt), ("torch", torch)):
+              mod_path = Path(module.__file__).resolve()
+              if venv_root not in mod_path.parents:
+                  raise SystemExit(
+                      f"{name} imported outside release venv: {mod_path} not under {venv_root}"
+                  )
           assert torch.cuda.is_available(), "CUDA must be available on GPU release runner"
           a = torch.tensor([[1.0, 2.0], [3.0, 4.0]], device="cuda")
           b = torch.tensor([[5.0, 6.0], [7.0, 8.0]], device="cuda")
@@ -407,11 +564,10 @@ jobs:
   publish-pypi:
     name: Publish to PyPI
     needs: [baseline, canonical, platform-validation, gpu-validation]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ${{ needs.baseline.outputs.host_runner }}
     timeout-minutes: 15
-    environment:
-      name: pypi
-      url: https://pypi.org/p/jittor
+    environment: pypi
     permissions:
       id-token: write
     steps:
@@ -424,10 +580,12 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: canonical-dist/
+          skip-existing: true
 
   publish-github:
     name: Publish GitHub Release
-    needs: [baseline, canonical, platform-validation, gpu-validation]
+    needs: [baseline, canonical, platform-validation, gpu-validation, publish-pypi]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ${{ needs.baseline.outputs.host_runner }}
     timeout-minutes: 15
     permissions:
