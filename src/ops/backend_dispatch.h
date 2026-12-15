@@ -156,16 +156,22 @@ inline int silu_decomposed_ops(NanoString dtype) {
     return dtype == ns_float32 ? 2 : 7;
 }
 
+// Returns the decomposed fuser op budget (> 0) for NVRTC-fusible FastUnaryOp
+// codes, or 0 to keep the precompiled fast_unary_ext kernel.
+EXTERN_LIB int nvrtc_fusible_unary_ext_budget(int op_code, NanoString dtype, int flags_arg = 0);
+
 // Returns true when `x` is a gradient-free, unmaterialized, contiguous
 // elementwise/broadcast Var whose fused decomposition (`decomposed_ops` ops)
 // fits within `fuse_op_limit` (half precision) and `fuse_op_hard_limit`.
-// Holds `GraphEntryScope` so async worker completion cannot race with
-// inspecting `x->is_finished()`, `x->mem_ptr`, or `x->input()`.
+// Bails out whenever `async_exec_inflight != 0` and holds `GraphEntryScope`
+// so async worker allocation/completion cannot race with reading `mem_ptr`
+// or `input()`.
 EXTERN_LIB bool can_fuse_lazy_unary_input(Var* x, int decomposed_ops);
 
-// Python-accessible wrapper so Python CUDA fallbacks (e.g. pointwise_cuda.py)
-// share the exact same thread-safe eligibility and budget check.
-// @pyjt(_can_fuse_lazy_unary_input)
-bool py_can_fuse_lazy_unary_input(PyObject* x, int decomposed_ops);
+// Python-accessible single-source-of-truth wrapper so Python CUDA fallbacks
+// (e.g. pointwise_cuda.py) reuse `nvrtc_fusible_unary_ext_budget` and
+// `can_fuse_lazy_unary_input` without duplicating op budgets.
+// @pyjt(_can_fuse_lazy_unary_ext)
+bool py_can_fuse_lazy_unary_ext(PyObject* x, int op_code, int flags_arg = 0);
 
 } // namespace jittor

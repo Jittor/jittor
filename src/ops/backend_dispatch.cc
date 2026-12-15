@@ -10,6 +10,7 @@
 #include "core/var.h"
 #include "core/var_holder.h"
 #include "runtime/async_exec.h"
+#include "runtime/cuda_fast_ops.h"
 #include "runtime/device.h"
 #include "runtime/runtime.h"
 #include <algorithm>
@@ -338,8 +339,41 @@ string backend_op_impl_name(const string& backend, const string& slot_name) {
     return entry.py_fn ? string(entry.impl_name) : string();
 }
 
+int nvrtc_fusible_unary_ext_budget(int op_code, NanoString dtype, int flags_arg) {
+    const bool is_f32 = (dtype == ns_float32);
+    switch (static_cast<FastUnaryOp>(op_code)) {
+        // Safe across fp32/fp16/bf16: bit-exact in fp16/bf16 (verified over
+        // all 65,536 bit patterns) and <= 1 ULP on fp32 extremes/boundaries.
+        // Hardswish is excluded: its multiplicative fallback overflows 1e38
+        // and yields -inf -> NaN unlike fast_unary_ext's piecewise branch.
+        case FastUnaryOp::Gelu:        return is_f32 ? 10 : 12;
+        case FastUnaryOp::Hardsigmoid: return 14;
+        case FastUnaryOp::Clamp:       return (flags_arg == 3) ? 6 : 3;
+        case FastUnaryOp::Hardtanh:    return 6;
+        // Safe in fp32 only: in fp16/bf16 their decompositions exceed
+        // fuse_op_limit=16, materialize widened intermediates, or introduce
+        // double-rounding / constant quantization drift vs fast_unary_ext.
+        case FastUnaryOp::GeluTanh:    return is_f32 ? 18 : 0;
+        case FastUnaryOp::LeakyRelu:   return is_f32 ? 7  : 0;
+        case FastUnaryOp::Softplus:    return is_f32 ? 14 : 0;
+        case FastUnaryOp::Mish:        return is_f32 ? 14 : 0;
+        case FastUnaryOp::Logsigmoid:  return is_f32 ? 18 : 0;
+        case FastUnaryOp::Softsign:    return is_f32 ? 5  : 0;
+        case FastUnaryOp::Tanhshrink:  return is_f32 ? 2  : 0;
+        case FastUnaryOp::Rsqrt:       return is_f32 ? 5  : 0;
+        case FastUnaryOp::Log2:        return is_f32 ? 4  : 0;
+        case FastUnaryOp::Deg2Rad:     return is_f32 ? 4  : 0;
+        case FastUnaryOp::Rad2Deg:     return is_f32 ? 4  : 0;
+        default:                       return 0;
+    }
+}
+
 bool can_fuse_lazy_unary_input(Var* x, int decomposed_ops) {
+    // Do not read non-atomic `mem_ptr` while an async worker batch is in flight
+    // (`Var::alloc()` publishes `mem_ptr` without holding the graph lock).
+    if (async_exec_inflight.load(std::memory_order_acquire) != 0) return false;
     GraphEntryScope graph_entry{true};
+    if (async_exec_inflight.load(std::memory_order_acquire) != 0) return false;
     if (!x || decomposed_ops <= 0) return false;
     if (x->is_finished() || x->mem_ptr != nullptr) return false;
     if (x->flag(VarFlags::_stop_fuse)) return false;
@@ -434,11 +468,12 @@ bool can_fuse_lazy_unary_input(Var* x, int decomposed_ops) {
     return limit == 0 || (upstream_ops + decomposed_ops <= limit);
 }
 
-bool py_can_fuse_lazy_unary_input(PyObject* x, int decomposed_ops) {
+bool py_can_fuse_lazy_unary_ext(PyObject* x, int op_code, int flags_arg) {
     if (!x || !PyObject_TypeCheck(x, &PyjtVarHolder.ht_type)) return false;
     VarHolder* vh = GET_RAW_PTR(VarHolder, x);
     if (!vh || !vh->var) return false;
-    return can_fuse_lazy_unary_input(vh->var, decomposed_ops);
+    const int budget = nvrtc_fusible_unary_ext_budget(op_code, vh->var->dtype(), flags_arg);
+    return budget > 0 && can_fuse_lazy_unary_input(vh->var, budget);
 }
 
 } // namespace jittor

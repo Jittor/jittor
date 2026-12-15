@@ -110,38 +110,6 @@ inline bool dsize_1_2_4_8(const Var* v) {
 
 // ---------------- Elementwise ----------------
 
-// Returns the decomposed fuser op budget (> 0) for NVRTC-fusible unary_ext
-// codes, or 0 to keep the precompiled fast_unary_ext kernel.
-// Hardswish is intentionally excluded: its multiplicative lazy fallback
-// `x * clamp(x + 3, 0, 6) / 6` overflows `1e38 -> inf` and yields `-inf -> NaN`
-// unlike fast_unary_ext's piecewise branch.
-inline int nvrtc_fusible_unary_ext_budget(int op_code, NanoString dtype, int flags_arg) {
-    const bool is_f32 = (dtype == ns_float32);
-    switch (static_cast<FastUnaryOp>(op_code)) {
-        // Safe across fp32/fp16/bf16: bit-exact in fp16/bf16 (verified over
-        // all 65,536 bit patterns) and <= 1 ULP on fp32 extremes.
-        case FastUnaryOp::Gelu:        return is_f32 ? 10 : 12;
-        case FastUnaryOp::Hardsigmoid: return 14;
-        case FastUnaryOp::Clamp:       return (flags_arg == 3) ? 6 : 3;
-        case FastUnaryOp::Hardtanh:    return 6;
-        // Safe in fp32 only: in fp16/bf16 their decompositions exceed
-        // fuse_op_limit=16, materialize widened intermediates, or introduce
-        // double-rounding / constant quantization drift vs fast_unary_ext.
-        case FastUnaryOp::GeluTanh:    return is_f32 ? 18 : 0;
-        case FastUnaryOp::LeakyRelu:   return is_f32 ? 7  : 0;
-        case FastUnaryOp::Softplus:    return is_f32 ? 14 : 0;
-        case FastUnaryOp::Mish:        return is_f32 ? 14 : 0;
-        case FastUnaryOp::Logsigmoid:  return is_f32 ? 18 : 0;
-        case FastUnaryOp::Softsign:    return is_f32 ? 5  : 0;
-        case FastUnaryOp::Tanhshrink:  return is_f32 ? 2  : 0;
-        case FastUnaryOp::Rsqrt:       return is_f32 ? 5  : 0;
-        case FastUnaryOp::Log2:        return is_f32 ? 4  : 0;
-        case FastUnaryOp::Deg2Rad:     return is_f32 ? 4  : 0;
-        case FastUnaryOp::Rad2Deg:     return is_f32 ? 4  : 0;
-        default:                       return 0;
-    }
-}
-
 PyObject* cuda_dispatch_unary_ext(PyObject* const* args, Py_ssize_t nargs) {
     if (nargs < 2 || nargs > 5) return nullptr;
     VarHolder* x = check_cuda_vh(args[0], kDtypeFloat3);

@@ -187,7 +187,12 @@ class TestVerticalActivationFusion(unittest.TestCase):
         with jt.flag_scope(use_cuda=1, auto_graph_replay=0), torch.no_grad():
             vals_f32 = np.array([
                 3.4028235e38, -3.4028235e38, 1e38, -1e38, 1e20, -1e20,
-                100.0, -100.0, 20.0, -20.0, 6.0, -6.0, 3.0, -3.0,
+                100.0, -100.0, 20.0, -20.0,
+                np.nextafter(np.float32(-6.0), np.float32(-np.inf)), -6.0, np.nextafter(np.float32(-6.0), np.float32(0.0)),
+                np.nextafter(np.float32(6.0), np.float32(0.0)), 6.0, np.nextafter(np.float32(6.0), np.float32(np.inf)),
+                np.nextafter(np.float32(-3.0), np.float32(-np.inf)), -3.0, np.nextafter(np.float32(-3.0), np.float32(0.0)),
+                np.nextafter(np.float32(3.0), np.float32(0.0)), 3.0, np.nextafter(np.float32(3.0), np.float32(np.inf)),
+                np.nextafter(np.float32(0.0), np.float32(-1.0)), np.nextafter(np.float32(0.0), np.float32(1.0)),
                 1.0, -1.0, 1e-6, -1e-6, 1e-38, -1e-38, 1.4e-45, -1.4e-45,
                 0.0, -0.0, float("inf"), float("-inf"), float("nan"),
                 -2.724609375, 0.5, -0.5,
@@ -202,8 +207,10 @@ class TestVerticalActivationFusion(unittest.TestCase):
             hw_ref = F.hardswish(x32)
             hw_l = hw_lazy.cpu().numpy()
             hw_r = hw_ref.cpu().numpy()
-            self.assertTrue(np.isfinite(hw_l[2]) and hw_l[2] == hw_r[2], f"hardswish(1e38)={hw_l[2]}")
-            self.assertEqual(float(hw_l[25]), 0.0, f"hardswish(-inf)={hw_l[25]}")
+            idx_1e38 = int(np.where(vals_f32 == np.float32(1e38))[0][0])
+            idx_ninf = int(np.where(np.isneginf(vals_f32))[0][0])
+            self.assertTrue(np.isfinite(hw_l[idx_1e38]) and hw_l[idx_1e38] == hw_r[idx_1e38], f"hardswish(1e38)={hw_l[idx_1e38]}")
+            self.assertEqual(float(hw_l[idx_ninf]), 0.0, f"hardswish(-inf)={hw_l[idx_ninf]}")
             np.testing.assert_array_equal(np.isnan(hw_l), np.isnan(hw_r))
 
             # Every allowlisted FP32 op matches materialized fast_* on extremes (<= 1 ULP).
