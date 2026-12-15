@@ -769,7 +769,8 @@ PyObject* neox_rope(PyObject* x, PyObject* cos, PyObject* sin, PyObject* source_
         static auto make_cached_code = op_constructor<VarPtr, NanoVector, NanoString,
             vector<Var*>&&, const string*, const string*, CodeScalars&&, DataMap&&,
             string&&, std::shared_ptr<CodeEntrySlot>, vector<string>&&, string&&,
-            vector<string>&&, string&&>("code");
+            vector<string>&&, string&&, std::shared_ptr<CodeGradCache>,
+            std::shared_ptr<const DataMap>>("code");
         EntryKey abi{code, uint32(dtype), int(source->shape.size()),
                      int(c->shape.size()), int(s->shape.size())};
         auto entry = entries.find(abi);
@@ -778,7 +779,7 @@ PyObject* neox_rope(PyObject* x, PyObject* cos, PyObject* sin, PyObject* source_
             entry = entries.emplace(abi, std::make_shared<CodeEntrySlot>()).first;
         }
         result = make_cached_code(shape, dtype, {source.ptr, c, s}, nullptr, code,
-            {}, {}, "", entry->second, {}, "", {}, "");
+            {}, {}, "", entry->second, {}, "", {}, "", nullptr, nullptr);
     } else
 #endif
     result = make_prepared_code(shape, dtype, {source.ptr, c, s}, code, {}, "");

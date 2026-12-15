@@ -100,6 +100,13 @@ Var* repeated_source(Var* v) {
     if (s[1] <= 0 || s[2] <= 1 || s[0] != v->shape[0] || s[1] * s[2] != v->shape[1]
             || s[3] != v->shape[2] || s[4] != v->shape[3]
             || singleton->shape != singleton_shape) return nullptr;
+    if (singleton->is_finished() && !singleton->input()) {
+        if (singleton->storage_offset_bytes == 0
+                && singleton->dtype() == v->dtype()
+                && can_read_original_storage(singleton))
+            return singleton;
+        return nullptr;
+    }
     auto* src = pure_input(singleton, op_ids::getitem());
     if (src && !singleton->input()->is_storage_view()) return nullptr;
     if (!src) src = pure_input(singleton, reshape);
@@ -117,6 +124,18 @@ Layout4 layout(Var* v, int rank) {
     Layout4 result{};
     for (int i = 0; i < rank; ++i) result.stride[4 - rank + i] = v->storage_stride(i);
     return result;
+}
+
+Layout4 kv_layout(Var* v) {
+    if (v->shape.size() == 5) {
+        Layout4 result{};
+        result.stride[0] = v->storage_stride(0);
+        result.stride[1] = v->storage_stride(1);
+        result.stride[2] = v->storage_stride(3);
+        result.stride[3] = v->storage_stride(4);
+        return result;
+    }
+    return layout(v, 4);
 }
 
 bool dense_channels_last(Var* v) {
@@ -284,8 +303,10 @@ PyObject* rocm_fast_sdpa_decode(PyObject* q, PyObject* k, PyObject* v, PyObject*
     args.q_scale = float(factor);
     args.k_scale = args.score_scale = 1.f;
     if (type != Type::Float && !m && !causal
-            && a->storage_stride(3) == 1 && b->storage_stride(3) == 1
-            && c->storage_stride(3) == 1 && std::abs(factor - default_scale) <= 1e-12) {
+            && a->storage_stride(3) == 1
+            && b->storage_stride(b->shape.size() - 1) == 1
+            && c->storage_stride(c->shape.size() - 1) == 1
+            && std::abs(factor - default_scale) <= 1e-12) {
         args.q_scale = 1.f;
         args.score_scale = float(factor);
     } else if (type == Type::Float && std::abs(factor) > 1.) {
@@ -293,8 +314,8 @@ PyObject* rocm_fast_sdpa_decode(PyObject* q, PyObject* k, PyObject* v, PyObject*
         args.q_scale = std::copysign(args.k_scale, factor);
     }
     args.q = layout(a, 4);
-    args.k = layout(b, 4);
-    args.v = layout(c, 4);
+    args.k = kv_layout(b);
+    args.v = kv_layout(c);
     args.heads = heads;
     args.group = group;
     args.length = length;
@@ -434,7 +455,8 @@ PyObject* rocm_pending_sdpa(PyObject* q, PyObject* k, PyObject* v, PyObject* sca
     if (inputs[0] != a || inputs[1] != b || inputs[2] != c) Py_RETURN_NONE;
     static auto build = op_constructor<vector<VarPtr>, vector<NanoVector>&&, vector<NanoString>&&,
         vector<Var*>&&, const string*, const string*, CodeScalars&&, DataMap&&, string&&,
-        std::shared_ptr<CodeEntrySlot>, vector<string>&&, string&&, vector<string>&&, string&&>("code");
+        std::shared_ptr<CodeEntrySlot>, vector<string>&&, string&&, vector<string>&&, string&&,
+        std::shared_ptr<CodeGradCache>, std::shared_ptr<const DataMap>>("code");
     vector<NanoVector> shapes{a->shape};
     vector<NanoString> dtypes{dtype};
     if (split) {
@@ -442,7 +464,8 @@ PyObject* rocm_pending_sdpa(PyObject* q, PyObject* k, PyObject* v, PyObject* sca
         dtypes.push_back(ns_float32);
     }
     auto out = build(std::move(shapes), std::move(dtypes), std::move(inputs), nullptr,
-                     it->second.token, {}, {}, "rocm", it->second.slot, {}, "", {}, "");
+                     it->second.token, {}, {}, "rocm", it->second.slot, {}, "", {}, "",
+                     nullptr, nullptr);
     for (auto& item : out) item->set_stop_grad();
     return make_py_var_typed(type, std::move(out[0]), true);
 #else

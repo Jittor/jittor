@@ -317,6 +317,7 @@ def scatter_(x, dim, index, src=None, reduce='void', *, value=None):
         if result is not None:
             return result
     if reduce in ("void", "add") and isinstance(x, Var) and isinstance(index, Var) and isinstance(src, Var):
+        import jittor as jt
         d = _indexing_dim("scatter", x, dim)
         _indexing_index("scatter", x, d, index, bounded=True)
         if (x.dtype == src.dtype and tuple(index.shape) == tuple(src.shape)

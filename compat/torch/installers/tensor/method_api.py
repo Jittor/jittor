@@ -703,6 +703,11 @@ _optimizer_update._batch_commit = _optimizer_write_batch
 
 
 def _copy_(self, other, non_blocking=False):
+    if not isinstance(non_blocking, bool):
+        raise TypeError(
+            "copy_(): argument 'non_blocking' (position 2) must be bool, not %s"
+            % type(non_blocking).__name__
+        )
     if getattr(self, "_torch_wrapper_meta", None) is not None:
         from ...wrapper_subclass import _w_copy_
         return _w_copy_(self, other, non_blocking=non_blocking)

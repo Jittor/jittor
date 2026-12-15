@@ -60,7 +60,8 @@ std::map<std::tuple<int, int, int, uint32>, std::shared_ptr<CodeEntrySlot>> rocm
 std::map<PyTypeObject*, unsigned int> rocm_join_type_versions;
 auto make_rocm_join_code = op_constructor<VarPtr, NanoVector, NanoString, vector<Var*>&&,
     const string*, const string*, CodeScalars&&, DataMap&&, string&&,
-    std::shared_ptr<CodeEntrySlot>, vector<string>&&, string&&, vector<string>&&, string&&>("code");
+    std::shared_ptr<CodeEntrySlot>, vector<string>&&, string&&, vector<string>&&, string&&,
+    std::shared_ptr<CodeGradCache>, std::shared_ptr<const DataMap>>("code");
 #endif
 auto make_rocm_getitem = op_constructor<VarPtr, Var*, VarSlices&&>("getitem");
 auto make_rocm_setitem = op_constructor<VarPtr, Var*, VarSlices&&, Var*, NanoString>("setitem");
@@ -164,7 +165,7 @@ PyObject* rocm_silu_provider_call(PyObject* state, PyObject* const* args,
         }
         v = holder->grad_input();
         auto out = make_rocm_join_code(v->shape, dtype, {v}, nullptr, token,
-            {}, {}, "rocm", slot->second, {}, "", {}, "");
+            {}, {}, "rocm", slot->second, {}, "", {}, "", nullptr, nullptr);
         out->set_stop_grad();
         PyObjHolder result;
         result.obj = make_py_var_typed(Py_TYPE(x), move(out), true);
@@ -492,7 +493,7 @@ PyObject* try_rocm_join(PyObject** items, Py_ssize_t count, vector<Var*>& vars,
     // Existing CodeOps hold the slot across binding changes. Each launch still
     // reads live shape and storage from the current graph operands.
     auto out = make_rocm_join_code(output_shape, dtype, vector<Var*>(vars),
-        nullptr, source->second, {}, {}, "rocm", entry->second, {}, "", {}, "");
+        nullptr, source->second, {}, {}, "rocm", entry->second, {}, "", {}, "", nullptr, nullptr);
     out->set_stop_grad();
     return make_py_var_typed(Py_TYPE(items[0]), move(out), true);
 #endif

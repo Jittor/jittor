@@ -1090,30 +1090,33 @@ def test_rocm_review_regressions_edge_cases():
     rocprim_ops = get_library_ops('rocprim')
 
     # 1. Segmented rocm_arg_reduce VJP with non-zero/empty/uneven offsets & strided input
-    x = jt.array(np.array([0.0, 1.0, 9.0, 2.0, 3.0, 4.0, 8.0, 5.0], dtype=np.float32))
+    x = jt.array(np.array([[0.0, 1.0, 9.0], [2.0, 3.0, 4.0], [8.0, 5.0, 0.0]], dtype=np.float32))
     offsets = jt.array(np.array([1, 1, 3, 8], dtype=np.int32))
-    idx, val = rocprim_ops.rocm_arg_reduce(x, offsets, 'max')
+    idx, val = rocprim_ops.rocm_arg_reduce(x, offsets, 'maximum', False)
     dout = jt.array(np.array([10.0, 2.5, -3.0], dtype=np.float32))
     dx = jt.grad((val * dout).sum(), x)
     jt.sync([idx, val, dx])
-    np.testing.assert_array_equal(idx.numpy(), np.array([-1, 1, 3], dtype=np.int64))
-    np.testing.assert_allclose(dx.numpy(), np.array([0.0, 0.0, 2.5, 0.0, 0.0, 0.0, -3.0, 0.0], dtype=np.float32))
+    np.testing.assert_array_equal(idx.numpy(), np.array([-1, 1, 3], dtype=np.int32))
+    np.testing.assert_allclose(
+        dx.numpy(),
+        np.array([[0.0, 0.0, 2.5], [0.0, 0.0, 0.0], [-3.0, 0.0, 0.0]], dtype=np.float32),
+    )
 
-    # Non-contiguous strided inputs to rocprim_argsort and rocm_arg_reduce
-    mat = jt.array(np.array([[4.0, 1.0], [2.0, 5.0], [3.0, 0.0]], dtype=np.float32)).transpose(1, 0)
-    assert not mat.is_contiguous()
+    # Non-contiguous strided inputs to rocprim_argsort
+    mat = jt.array(np.array([[4.0, 2.0, 3.0]], dtype=np.float32)).broadcast((2, 3))
+    assert not mat._storage_is_contiguous()
     s_idx, s_val = rocprim_ops.rocprim_argsort(
         mat, jt.array(np.array([[10, 20, 30], [40, 50, 60]], dtype=np.int32)),
         jt.array(np.array([0, 3, 6], dtype=np.int32)), False, 'int32', True)
-    np.testing.assert_array_equal(s_val.numpy(), np.array([[2.0, 3.0, 4.0], [0.0, 1.0, 5.0]], dtype=np.float32))
-    np.testing.assert_array_equal(s_idx.numpy(), np.array([[20, 30, 10], [60, 40, 50]], dtype=np.int32))
+    np.testing.assert_array_equal(s_val.numpy(), np.array([[2.0, 3.0, 4.0], [2.0, 3.0, 4.0]], dtype=np.float32))
+    np.testing.assert_array_equal(s_idx.numpy(), np.array([[20, 30, 10], [50, 60, 40]], dtype=np.int32))
 
     # 2. Non-contiguous mask in jt.where
-    mask_t = jt.array(np.array([[0, 1, 0], [0, 0, 1]], dtype=np.int32)).transpose(1, 0)
-    assert not mask_t.is_contiguous()
+    mask_t = jt.array(np.array([[0, 1, 0]], dtype=np.int32)).broadcast((3, 3))
+    assert not mask_t._storage_is_contiguous()
     r_idx, c_idx = jt.where(mask_t)
-    np.testing.assert_array_equal(r_idx.numpy(), np.array([1, 2]))
-    np.testing.assert_array_equal(c_idx.numpy(), np.array([0, 1]))
+    np.testing.assert_array_equal(r_idx.numpy(), np.array([0, 1, 2]))
+    np.testing.assert_array_equal(c_idx.numpy(), np.array([1, 1, 1]))
 
     # 3. Cumprod backward underflow (FP32) and intermediate overflow prevention (FP16)
     u = jt.array(np.array([1e-30, 1e-20], dtype=np.float32))
@@ -1125,9 +1128,10 @@ def test_rocm_review_regressions_edge_cases():
     np.testing.assert_allclose(dh.numpy().astype(np.float32), np.array([256.0, 0.0], dtype=np.float32))
 
     # 4. Hardswish large finite positive input (2**126) without value*6 overflow
-    big = jt.array(np.array([np.float32(2.0 ** 126), np.float32(-4.0)], dtype=np.float32))
-    hs = jt.nn.hardswish(big)
-    np.testing.assert_array_equal(hs.numpy(), np.array([np.float32(2.0 ** 126), np.float32(0.0)], dtype=np.float32))
+    with jt.no_grad():
+        big = jt.array(np.array([np.float32(2.0 ** 126), np.float32(-4.0)], dtype=np.float32))
+        hs = jt.nn.hardswish(big)
+        np.testing.assert_array_equal(hs.numpy(), np.array([np.float32(2.0 ** 126), np.float32(0.0)], dtype=np.float32))
 
     # 5. Unmasked single-query attention overflow (-Inf scores -> NaN, not 0)
     with jt.no_grad():

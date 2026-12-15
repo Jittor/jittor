@@ -1311,6 +1311,17 @@ def _install_functional(ctx):
             and hasattr(jt.core, "_rocm_eager_gelu")):
         F.gelu, F.layer_norm, F.softmax = _rocm_eager_functionals(
             Var, ctx.state["Parameter"], _DTYPE_OBJS, F.gelu, F.layer_norm, F.softmax)
+    else:
+        if hasattr(F, "gelu"):
+            _orig_gelu = F.gelu
+            def _torch_gelu(input, approximate="none"):
+                return _orig_gelu(input, approximate=approximate)
+            F.gelu = _torch_gelu
+        if hasattr(F, "layer_norm"):
+            _orig_ln = F.layer_norm
+            def _torch_layer_norm(input, normalized_shape, weight=1, bias=0, eps=1e-5, elementwise_affine=True):
+                return _orig_ln(input, normalized_shape, weight, bias, eps, elementwise_affine)
+            F.layer_norm = _torch_layer_norm
     if hasattr(nn, "embedding"): F.embedding = _embedding_compat
     if getattr(jt.compiler, "has_rocm", False):
         from .pooling import install as install_pooling

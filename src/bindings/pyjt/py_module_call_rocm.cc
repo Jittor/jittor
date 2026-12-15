@@ -119,7 +119,8 @@ struct RmsSource {
 std::map<std::tuple<int64, double, uint64, int>, RmsSource> rocm_rms_sources;
 auto make_rocm_rms_code = op_constructor<VarPtr, NanoVector, NanoString, vector<Var*>&&,
     const string*, const string*, CodeScalars&&, DataMap&&, string&&,
-    std::shared_ptr<CodeEntrySlot>, vector<string>&&, string&&, vector<string>&&, string&&>("code");
+    std::shared_ptr<CodeEntrySlot>, vector<string>&&, string&&, vector<string>&&, string&&,
+    std::shared_ptr<CodeGradCache>, std::shared_ptr<const DataMap>>("code");
 
 auto make_rocm_bias_add = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
 auto make_rocm_code = op_constructor<VarPtr, NanoVector, NanoString, vector<Var*>&&, string&&,
@@ -1023,7 +1024,7 @@ PyObject* rocm_bfloat16_rms_inference(PyObject* module, PyObject* dict, PyObject
     }
     PyTensorFrontendScope scope(x, nullptr, 0, false);
     unique_ptr<VarHolder> out(new VarHolder(make_rocm_rms_code(a->shape, a->dtype(), {a, w},
-        nullptr, it->second.token, {}, {}, "", it->second.entry, {}, "", {}, "")));
+        nullptr, it->second.token, {}, {}, "", it->second.entry, {}, "", {}, "", nullptr, nullptr)));
     out->stop_grad();
     return to_py_object<VarHolder*>(out.release());
 }

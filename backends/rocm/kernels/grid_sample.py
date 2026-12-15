@@ -11,7 +11,8 @@ _BORDER_HEADER = r'''
 namespace jittor {
 
 __device__ static inline float border_position(float normalized, unsigned extent, bool align) {
-    if (isnan(normalized) || (align && extent <= 1u)) return 0.f;
+    if (isnan(normalized)) return normalized;
+    if (align && extent <= 1u) return 0.f;
     float position = align ? ((normalized + 1.f) * .5f) * float(extent - 1)
                            : ((normalized + 1.f) * float(extent) - 1.f) * .5f;
     return position < 0.f ? 0.f : position > float(extent - 1) ? float(extent - 1) : position;
@@ -29,6 +30,11 @@ __global__ __launch_bounds__(128) void rocm_border_grid_sample(const T* input, c
     unsigned position = 2 * (batch * points + point);
     float x = border_position(float(grid[position]), width, align);
     float y = border_position(float(grid[position + 1]), height, align);
+    if (isnan(x) || isnan(y)) {
+        for (unsigned c = channel; c < channels && c < channel + CHANNELS; ++c)
+            output[(batch * channels + c) * points + point] = T(x + y);
+        return;
+    }
     unsigned ix = unsigned(x), iy = unsigned(y);
     float dx = x - float(ix), dy = y - float(iy);
     float dnx = float(ix + 1) - x, dny = float(iy + 1) - y;
@@ -97,6 +103,7 @@ struct GridBorderPoint {
 };
 
 __device__ __forceinline__ float position(float coord, int extent, bool align) {
+    if (isnan(coord)) return coord;
     if (align && extent <= 1) return 0.f;
     return align ? (coord + 1.f) * .5f * (extent - 1)
                  : ((coord + 1.f) * extent - 1.f) * .5f;
@@ -104,16 +111,17 @@ __device__ __forceinline__ float position(float coord, int extent, bool align) {
 
 __device__ __forceinline__ GridBorderPoint grid_border_point(
     const float* xy, int h, int w, bool align) {
-    float x = isnan(xy[0]) ? -1.f : position(xy[0], w, align);
-    float y = isnan(xy[1]) ? -1.f : position(xy[1], h, align);
-    if (isnan(x)) x = -1.f;
-    if (isnan(y)) y = -1.f;
+    float x = position(xy[0], w, align), y = position(xy[1], h, align);
     GridBorderPoint point{};
-    if (x > 0.f && x < (float)(w - 1)) point.sx = .5f * (align ? w - 1 : w);
-    if (y > 0.f && y < (float)(h - 1)) point.sy = .5f * (align ? h - 1 : h);
-    x = fminf(fmaxf(x, 0.f), (float)(w - 1));
-    y = fminf(fmaxf(y, 0.f), (float)(h - 1));
-    point.x0 = (int)x; point.y0 = (int)y;
+    if (x >= 0.f && x <= (float)(w - 1)) point.sx = .5f * (align ? w - 1 : w);
+    if (y >= 0.f && y <= (float)(h - 1)) point.sy = .5f * (align ? h - 1 : h);
+    // Clamp leaves NaN coordinates on the non-differentiable branch.
+    // The gfx928 float-to-index conversion in floor_int maps NaN to zero.
+    // Preserve the NaN weights so those indexed neighbors get the same VJP.
+    const bool xn = isnan(x), yn = isnan(y);
+    if (!xn) x = fminf(fmaxf(x, 0.f), (float)(w - 1));
+    if (!yn) y = fminf(fmaxf(y, 0.f), (float)(h - 1));
+    point.x0 = xn ? 0 : (int)x; point.y0 = yn ? 0 : (int)y;
     point.x1 = point.x0 + 1; point.y1 = point.y0 + 1;
     point.dx = x - point.x0; point.dy = y - point.y0;
     point.ux = point.x1 - x; point.uy = point.y1 - y;

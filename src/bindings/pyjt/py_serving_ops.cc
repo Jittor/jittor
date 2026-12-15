@@ -363,13 +363,14 @@ PyObject* try_rocm_clip_grad_l2(PyObject* grads, PyObject* tensor_type,
     }
     static auto build = op_constructor<vector<VarPtr>, vector<NanoVector>&&, vector<NanoString>&&,
         vector<Var*>&&, const string*, const string*, CodeScalars&&, DataMap&&, string&&,
-        std::shared_ptr<CodeEntrySlot>, vector<string>&&, string&&, vector<string>&&, string&&>("code");
+        std::shared_ptr<CodeEntrySlot>, vector<string>&&, string&&, vector<string>&&, string&&,
+        std::shared_ptr<CodeGradCache>, std::shared_ptr<const DataMap>>("code");
     PyTensorFrontendScope frontend(snapshot[0].obj, nullptr, 0, false);
     CodeScalars scalars;
     scalars.push_back(max_norm);
     auto results = build(move(shapes), vector<NanoString>(count + 2, ns_float32), move(inputs),
                          nullptr, found->second.token, move(scalars), {}, "rocm",
-                         found->second.entry, {}, "", {}, "");
+                         found->second.entry, {}, "", {}, "", nullptr, nullptr);
     for (auto& result : results) result->set_stop_grad();
     for (Py_ssize_t i = 0; i < count; ++i) {
         VarHolder replacement(move(results[i + 1]));
