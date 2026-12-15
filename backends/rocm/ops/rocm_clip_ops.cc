@@ -126,7 +126,7 @@ bool collect(PyObject* seq, int device, Var* norm, vector<Var*>& vars, bool& fp6
     const auto count = list ? PyList_GET_SIZE(seq) : PyTuple_GET_SIZE(seq);
     if (!count) return false;
     vars.reserve(count);
-    narrow_round = false;
+    narrow_round = true;
     std::unordered_set<Var*> seen;
     if (norm) {
         seen.reserve(count + 1);
@@ -139,7 +139,6 @@ bool collect(PyObject* seq, int device, Var* norm, vector<Var*>& vars, bool& fp6
         auto* v = holder->var;
         if (norm && (!can_write(item, holder) || !seen.insert(v).second)) return false;
         fp64 |= v->dtype() == ns_float64;
-        narrow_round |= Py_TYPE(item) != &PyjtVarHolder.ht_type;
         vars.push_back(v);
     }
     return true;

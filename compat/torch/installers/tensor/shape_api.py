@@ -386,6 +386,13 @@ def _scatter_inplace(self, dim, index, src=None, reduce=None, *, value=None):
         src = value
     elif value is not None:
         raise TypeError("scatter_() received both 'src' and 'value'")
+    if (type(dim) is int and -(1 << 63) <= dim < (1 << 63)
+            and (reduce is None or (type(reduce) is str and reduce in ("void", "add")))):
+        rocm_eager = getattr(jt.core, "_rocm_eager_scatter_inplace", None)
+        if rocm_eager is not None:
+            res = rocm_eager(self, dim, index, src, reduce == "add")
+            if res is not None:
+                return res
     if (jt.flags.no_grad and not jt.flags.amp_reg and self.placement_backend == 1
             and not self.__dict__ and not self._is_view()
             and (reduce is None or reduce in ("void", "add"))

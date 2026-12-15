@@ -24,7 +24,7 @@ inline uint32_t rocm_clip_tiles(uint64_t size) {
 void rocm_multi_tensor_norm(const RocmClipTensor* tensors, size_t count,
     void* scratch, void* out, bool out_is_f64, bool take_sqrt, bool round_tensor_norms);
 void rocm_multi_tensor_scale(const RocmClipTensor* tensors, size_t count,
-    RocmClipTensor norm, double limit, double eps, bool round_narrow_coef = false);
+    RocmClipTensor norm, double limit, double eps, bool round_narrow_coef = true);
 bool rocm_clip_has_fp64(int device);
 
 } // namespace jittor

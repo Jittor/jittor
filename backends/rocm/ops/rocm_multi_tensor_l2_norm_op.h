@@ -10,7 +10,7 @@ struct RocmMultiTensorL2NormOp : Op {
     bool take_sqrt;
     bool narrow_round;
 
-    RocmMultiTensorL2NormOp(vector<Var*>&& tensors, bool out_is_f64, bool take_sqrt, bool narrow_round = false);
+    RocmMultiTensorL2NormOp(vector<Var*>&& tensors, bool out_is_f64, bool take_sqrt, bool narrow_round = true);
     const char* name() const override { return "rocm_multi_tensor_l2_norm"; }
     void infer_shape() override;
     void run() override;

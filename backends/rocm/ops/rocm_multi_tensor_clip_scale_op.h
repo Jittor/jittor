@@ -14,7 +14,7 @@ struct RocmMultiTensorClipScaleOp : Op {
     bool ordered = false;
 
     // @attrs(multiple_outputs)
-    RocmMultiTensorClipScaleOp(vector<Var*>&& grads, Var* norm, float64 limit, float64 eps, bool narrow_round = false);
+    RocmMultiTensorClipScaleOp(vector<Var*>&& grads, Var* norm, float64 limit, float64 eps, bool narrow_round = true);
     const char* name() const override { return "rocm_multi_tensor_clip_scale"; }
     void infer_shape() override;
     void run() override;

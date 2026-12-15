@@ -55,7 +55,7 @@ def _ulp_diff_f32(a, b):
 
 class TestVerticalActivationFusion(unittest.TestCase):
     def setUp(self):
-        if not jt.has_cuda:
+        if not jt.has_cuda or getattr(jt.compiler, "has_rocm", False):
             self.skipTest("CUDA required")
 
     def test_single_kernel_nvrtc_fusion_and_materialized_fast_paths(self):

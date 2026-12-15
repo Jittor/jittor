@@ -170,9 +170,7 @@ def _backward_source(dim, dtype):
     narrow_prefix = int(dtype in ('float16', 'bfloat16'))
     prefix_arg = ', float* prefix_buf' if narrow_prefix else ''
     prefix_pass = ', out1_p' if narrow_prefix else ''
-    write_prefix = 'prefix_buf[offset] = running;' if narrow_prefix else ''
-    read_prefix = ('prefix_buf[offset]' if narrow_prefix
-                   else '(i > 0 ? Acc(y[base + unsigned(i - 1) * inner]) : Acc(1))')
+    prefix_slot = 'prefix_buf[offset]' if narrow_prefix else 'dx[offset]'
     return r'''
 __global__ static void hip_cumprod_backward(const in0_type* x, const in1_type* y,
         const in2_type* g, out0_type* dx%(prefix_arg)s, unsigned int width,
@@ -181,42 +179,64 @@ __global__ static void hip_cumprod_backward(const in0_type* x, const in1_type* y
     const unsigned int step = gridDim.x * blockDim.x;
     for (unsigned int scan = blockIdx.x * blockDim.x + threadIdx.x; scan < scans; scan += step) {
         const unsigned int base = scan / inner * width * inner + scan %% inner;
-        unsigned int first_zero = width, second_zero = width;
-        Acc running = Acc(1);
+        unsigned int first_zero = width;
         for (unsigned int i = 0; i < width; ++i) {
-            const unsigned int offset = base + i * inner;
-            %(write_prefix)s
-            const Acc xi = Acc(x[offset]);
-            if (xi == Acc(0)) {
-                if (first_zero == width) {
-                    first_zero = i;
-                } else if (second_zero == width) {
-                    second_zero = i;
-                    if (!%(narrow_prefix)d) break;
-                }
+            if (Acc(x[base + i * inner]) == Acc(0)) {
+                first_zero = i;
+                break;
             }
-            running *= xi;
         }
-        // Mask factors and seeds at and after the second zero: every omitted
-        // product there still retains at least one exact zero factor, avoiding
-        // spurious NaNs from unrelated nonfinite values past two zeros while
-        // preserving single-zero Inf*0 and NaN*0 boundary behavior.
-        for (unsigned int i = second_zero; i < width; ++i)
-            dx[base + i * inner] = out0_type(0);
-        if (second_zero > 0) {
-            const unsigned int last = (second_zero < width ? second_zero : width) - 1;
-            Acc suffix = Acc(0);
-            for (int i = int(last); i >= 0; --i) {
+        // Before the first zero use the weighted reverse-prefix sum divided by x
+        // so nonfinite divisions (e.g. Inf/Inf -> NaN) match standard opmath.
+        // Fall back to the division-free prefix*suffix recurrence only when a
+        // purely nonzero prefix underflowed y to zero.
+        const bool underflowed = (first_zero > 0
+                                  && Acc(y[base + (first_zero - 1) * inner]) == Acc(0));
+        Acc zero_prefix = first_zero ? Acc(y[base + (first_zero - 1) * inner]) : Acc(1);
+        if (!underflowed) {
+            Acc acc = Acc(0);
+            for (int i = int(first_zero) - 1; i >= 0; --i) {
                 const unsigned int offset = base + unsigned(i) * inner;
-                if (unsigned(i) == last) {
+                acc += Acc(y[offset]) * Acc(g[offset]);
+                dx[offset] = out0_type(acc / Acc(x[offset]));
+            }
+        } else {
+            Acc running = Acc(1);
+            for (unsigned int i = 0; i < first_zero; ++i) {
+                const unsigned int offset = base + i * inner;
+                %(prefix_slot)s = running;
+                running *= Acc(x[offset]);
+            }
+            zero_prefix = running;
+            Acc suffix = Acc(0);
+            for (int i = int(first_zero) - 1; i >= 0; --i) {
+                const unsigned int offset = base + unsigned(i) * inner;
+                if (unsigned(i) + 1 == first_zero) {
                     suffix = Acc(g[offset]);
                 } else {
                     suffix = Acc(g[offset]) + Acc(x[base + unsigned(i + 1) * inner]) * suffix;
                 }
-                const Acc pref = %(read_prefix)s;
+                const Acc pref = Acc(%(prefix_slot)s);
                 dx[offset] = out0_type(pref * suffix);
             }
         }
+        if (first_zero == width) continue;
+        Acc product = Acc(1), total = Acc(0);
+        bool past_second_zero = false;
+        for (unsigned int i = first_zero; i < width; ++i) {
+            const unsigned int offset = base + i * inner;
+            if (i != first_zero) {
+                const Acc item = Acc(x[offset]);
+                past_second_zero = past_second_zero || item == Acc(0);
+                // Mask factors and seeds after the second zero. Preserve
+                // Inf*0 and NaN*0 at that boundary, but do not introduce a NaN
+                // from an unrelated nonfinite factor or seed after two zeros.
+                product *= past_second_zero ? Acc(0) : item;
+                dx[offset] = out0_type(0);
+            }
+            total += product * (past_second_zero ? Acc(0) : Acc(g[offset]));
+        }
+        dx[base + first_zero * inner] = out0_type(zero_prefix * total);
     }
 }
 const unsigned int width = in0->shape[%(dim)d];
@@ -228,9 +248,9 @@ if (scans) {
     hip_cumprod_backward<<<blocks,256>>>(in0_p,in1_p,in2_p,out0_p%(prefix_pass)s,width,inner,scans);
     CHECK(hipGetLastError()==hipSuccess);
 }
-''' % dict(dim=dim, acc=_acc_type(dtype), narrow_prefix=narrow_prefix,
+''' % dict(dim=dim, acc=_acc_type(dtype),
            prefix_arg=prefix_arg, prefix_pass=prefix_pass,
-           write_prefix=write_prefix, read_prefix=read_prefix)
+           prefix_slot=prefix_slot)
 
 
 def _slice(x, dim, begin, end):
