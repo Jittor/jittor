@@ -132,6 +132,10 @@ const void* nvrtc_find_code_kernel(const char* jit_key, size_t len);
 // @pyjt(_nvrtc_stats)
 vector<int64> nvrtc_stats();
 
+// Validate whether a serialized jit_key `choices` string permits NVRTC compilation.
+// @pyjt(_nvrtc_choices_allowed)
+bool nvrtc_choices_allowed(const string& choices);
+
 // CodeOp auto-NVRTC diagnostic counters:
 // [code_compile_count, code_disk_hit_count, code_launch_count, code_fallback_count]
 // @pyjt(_nvrtc_code_stats)

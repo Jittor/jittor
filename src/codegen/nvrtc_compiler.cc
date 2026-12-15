@@ -86,6 +86,41 @@ std::atomic<int64> g_nvrtc_code_fallback_count{0};
 constexpr uint32_t kNvrtcCacheMagic = 0x4A544E56u;  // "JTNV"
 constexpr uint32_t kNvrtcCacheVersion = 1u;
 
+// Parse comma-separated `key:val,` loop choices, matching the fop->loop_options
+// check (allow empty, zero-valued entries, CPU-only "FLAGS: -O3 ", and optional
+// ROCm HIPRTC `compile_shapes:1`). Rejects empty tokens (e.g. ",", ",,"),
+// missing keys (":0"), empty values ("FLAGS: -O3 :,"), and non-integer values.
+bool parse_rtc_choices_allowed(const string& choices, bool allow_compile_shapes) {
+    if (choices.empty()) return true;
+    size_t end = choices.size();
+    if (choices.back() == ',') {
+        --end;
+        if (end == 0) return false;
+    }
+    size_t pos = 0;
+    while (pos <= end) {
+        size_t comma = choices.find(',', pos);
+        if (comma == std::string::npos || comma > end) comma = end;
+        if (comma == pos) return false;
+        size_t colon = choices.rfind(':', comma - 1);
+        if (colon == std::string::npos || colon <= pos || colon + 1 >= comma) return false;
+        const std::string key = choices.substr(pos, colon - pos);
+        const std::string val = choices.substr(colon + 1, comma - colon - 1);
+        size_t vi = (val[0] == '-' || val[0] == '+') ? 1 : 0;
+        if (vi >= val.size()) return false;
+        for (; vi < val.size(); ++vi) {
+            if (val[vi] < '0' || val[vi] > '9') return false;
+        }
+        if (val != "0" && key != "FLAGS: -O3 "
+                && !(allow_compile_shapes && key == "compile_shapes" && val == "1")) {
+            return false;
+        }
+        if (comma == end) break;
+        pos = comma + 1;
+    }
+    return true;
+}
+
 #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
 
 thread_local bool g_nvrtc_skip_code_compile = false;
@@ -1109,9 +1144,9 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
 #endif
 
     bool use_fixed_shapes = false;
-    // Do not bypass tuning choices or user compiler flags. ROCm capture can
-    // request compile_shapes for strided elementwise kernels; keep the shape
-    // key and specialize its coordinate divisions just as hipcc would.
+    // Loop options: allow empty, zero-valued options, or CPU-specific "FLAGS: -O3 "
+    // (plus `compile_shapes:1` on ROCm HIPRTC, which specializes shape constants in-process).
+    // Check both serialized jit_key choices (when provided) and fop->loop_options.
     if (jit_key && !jit_key->empty()) {
         for (const auto& kv : parse_jit_keys(*jit_key)) {
             if (kv.first == "shapes") {
@@ -1121,16 +1156,18 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
                 return false;
 #endif
             }
-            if (kv.first == "choices" && !kv.second.empty() && kv.second != "FLAGS: -O3 :1,") {
 #ifdef IS_ROCM
-                if (kv.second == "compile_shapes:1," ||
-                    kv.second == "compile_shapes:1,FLAGS: -O3 :1," ||
-                    kv.second == "FLAGS: -O3 :1,compile_shapes:1,") continue;
+            constexpr bool allow_compile_shapes = true;
+#else
+            constexpr bool allow_compile_shapes = false;
 #endif
+            if (kv.first == "choices" && !kv.second.empty()
+                    && !parse_rtc_choices_allowed(kv.second, allow_compile_shapes)) {
                 return false;
             }
         }
-    } else if (fop->loop_options && !fop->loop_options->empty()) {
+    }
+    if (fop->loop_options && !fop->loop_options->empty()) {
         for (const auto& kv : *fop->loop_options) {
             if (kv.second == 0) continue;
             if (kv.first == "FLAGS: -O3 ") continue;
@@ -2415,6 +2452,10 @@ bool nvrtc_try_compile_and_run(FusedOp* fop, JK& jk) {
     (void)fop; (void)jk;
     return false;
 #endif
+}
+
+bool nvrtc_choices_allowed(const string& choices) {
+    return parse_rtc_choices_allowed(choices, /*allow_compile_shapes=*/false);
 }
 
 std::vector<int64> nvrtc_stats() {

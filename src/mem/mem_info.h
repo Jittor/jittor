@@ -54,6 +54,22 @@ int64 device_memory_used(int device);
 int64 device_memory_reserved(int device);
 
 /**
+ * Driver-reported ``(free_bytes, total_bytes)`` for one accelerator device
+ * (defaulting to the active device when ``device < 0``). Returns an empty
+ * vector when no accelerator is present or the backend query fails.
+ */
+// @pyjt(_device_driver_mem_info)
+vector<int64> device_driver_mem_info(int device = -1);
+
+/**
+ * Cached-but-unused bytes held by globally reusable SFRL allocators on one
+ * accelerator device, excluding private ``GraphPool`` allocators and pinned
+ * pools whose segments cannot be reclaimed for general allocations.
+ */
+// @pyjt(_device_global_unused_memory)
+int64 device_global_unused_memory(int device = -1);
+
+/**
  * The most bytes held by Vars on one accelerator device at any instant since
  * the process started or :func:`reset_device_memory_peak`, recorded by the
  * pools on every allocation -- torch's ``max_memory_allocated(N)``. Zero when

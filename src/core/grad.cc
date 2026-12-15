@@ -766,7 +766,7 @@ vector<VarPtr> grad(
     }
 
     auto& consumed_grouped_ops = scratch.consumed_grouped_ops;
-    consumed_grouped_ops.reset(sorted.size());
+    bool has_consumed_grouped_ops = false;
 
     auto& single_slice_info = scratch.single_slice_info;
     bool any_single_slice = false;
@@ -789,7 +789,7 @@ vector<VarPtr> grad(
             if (!grad_nodes.has(op)) continue;
             if (is_requires_grad_disabled_edge(var, op)) continue;
             const bool is_grouped = op->flag(OpFlags::_grads);
-            if (is_grouped && consumed_grouped_ops.has(op))
+            if (is_grouped && has_consumed_grouped_ops && consumed_grouped_ops.has(op))
                 continue;
 
             const size_t ob = snapshot_outputs.size();
@@ -799,6 +799,10 @@ vector<VarPtr> grad(
 
             const size_t ib = snapshot_input_grad_ids.size();
             if (is_grouped) {
+                if (!has_consumed_grouped_ops) {
+                    consumed_grouped_ops.reset(sorted.size() - gvars.size());
+                    has_consumed_grouped_ops = true;
+                }
                 consumed_grouped_ops[op] = 1;
                 for (Var* in : op->inputs())
                     snapshot_input_grad_ids.push_back(

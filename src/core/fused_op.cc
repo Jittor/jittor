@@ -318,7 +318,7 @@ void FusedOp::prepare_fused_key(JK& jk) {
     const bool shared_reduce_runs = shared_reduce != 0
         && (para_opt_level >= 4 || shared_reduce == 2);
     if (on_accelerator && auto_compile_shapes_rank > 0 && !shared_reduce_runs
-            && !(has_loop_options && get_loop_option("compile_shapes"))) {
+            && !(has_loop_options && loop_options->count("compile_shapes"))) {
         bool high_rank_strided = false;
         for (auto& vi : vars)
             if (vi.type == 0 && (int)vi.var->shape.size() >= auto_compile_shapes_rank
@@ -326,7 +326,10 @@ void FusedOp::prepare_fused_key(JK& jk) {
                 high_rank_strided = true;
                 break;
             }
-        if (high_rank_strided) {
+        // Pure elementwise/broadcast CUDA graphs eligible for NVRTC already
+        // handle dynamic strided/broadcast shapes with __umulhi fast-divmod
+        // and vec4/vec8 vectorization without per-shape nvcc recompilation.
+        if (high_rank_strided && !nvrtc_can_compile(this)) {
             if (loop_options_origin != &loop_options_merged) {
                 for (auto& kv : *loop_options_origin) loop_options_merged.emplace(kv);
                 loop_options_origin = &loop_options_merged;
