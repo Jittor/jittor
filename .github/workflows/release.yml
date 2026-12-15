@@ -32,64 +32,151 @@ jobs:
           python-version: ${{ needs.baseline.outputs.python_version }}
       - name: Install pinned release tools
         run: python -m pip install -r requirements/release.txt
-      - name: Build canonical sdist and universal wheel
-        run: python -m build --no-isolation --sdist --wheel --outdir dist
-      - name: Verify canonical artifact shape and tag
+      - name: Verify generated packaging manifests
+        run: python tools/build/generate_manifest.py --check
+      - name: Build canonical jittor and jittor-compat distributions
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m build --no-isolation --sdist --wheel --outdir dist
+          python -m build --no-isolation --sdist --wheel --outdir dist compat
+      - name: Verify canonical artifact shape, version parity, and metadata
         shell: bash
         run: |
           set -euo pipefail
           python - <<'PY'
+          import configparser
           from email.parser import BytesParser
           import os
           from pathlib import Path
+          import re
           from zipfile import ZipFile
 
-          artifacts = sorted(path for path in Path("dist").iterdir() if path.is_file())
-          wheels = [path for path in artifacts if path.suffix == ".whl"]
-          sdists = [path for path in artifacts if path.name.endswith(".tar.gz")]
-          if len(artifacts) != 2 or len(wheels) != 1 or len(sdists) != 1:
-              raise SystemExit("expected exactly one wheel and one sdist: %r" % artifacts)
-          wheel = wheels[0]
-          if not wheel.name.endswith("-py3-none-any.whl"):
-              raise SystemExit("canonical wheel must be universal: %s" % wheel.name)
-          with ZipFile(str(wheel)) as archive:
-              metadata_path = next(
-                  name for name in archive.namelist() if name.endswith(".dist-info/METADATA")
-              )
-              metadata = BytesParser().parsebytes(archive.read(metadata_path))
           expected_version = os.environ["GITHUB_REF_NAME"][1:]
-          if metadata["Version"] != expected_version:
+          expected_artifacts = {
+              f"jittor-{expected_version}-py3-none-any.whl",
+              f"jittor-{expected_version}.tar.gz",
+              f"jittor_compat-{expected_version}-py3-none-any.whl",
+              f"jittor_compat-{expected_version}.tar.gz",
+          }
+          artifacts = sorted(path for path in Path("dist").iterdir() if path.is_file())
+          actual_names = {path.name for path in artifacts}
+          if len(artifacts) != 4 or actual_names != expected_artifacts:
               raise SystemExit(
-                  "tag/version mismatch: %s != %s"
-                  % (expected_version, metadata["Version"])
+                  "expected exact 4 canonical artifacts %r, found %r"
+                  % (sorted(expected_artifacts), [path.name for path in artifacts])
               )
-          print("canonical artifacts:", wheel.name, sdists[0].name)
+
+          expected_wheels = (
+              ("jittor", Path("dist") / f"jittor-{expected_version}-py3-none-any.whl"),
+              ("jittor-compat", Path("dist") / f"jittor_compat-{expected_version}-py3-none-any.whl"),
+          )
+          for dist_name, wheel in expected_wheels:
+              if not wheel.name.endswith("-py3-none-any.whl"):
+                  raise SystemExit("canonical wheel must be universal: %s" % wheel.name)
+              with ZipFile(str(wheel)) as archive:
+                  names = archive.namelist()
+                  metadata_path = next(
+                      name for name in names if name.endswith(".dist-info/METADATA")
+                  )
+                  metadata = BytesParser().parsebytes(archive.read(metadata_path))
+                  if metadata["Name"] != dist_name:
+                      raise SystemExit(
+                          "distribution name mismatch for %s: expected %s, got %s"
+                          % (wheel.name, dist_name, metadata["Name"])
+                      )
+                  if metadata["Version"] != expected_version:
+                      raise SystemExit(
+                          "tag/version mismatch for %s: %s != %s"
+                          % (wheel.name, expected_version, metadata["Version"])
+                      )
+                  if dist_name == "jittor-compat":
+                      requires = [
+                          re.sub(r"\s+", "", req)
+                          for req in (metadata.get_all("Requires-Dist") or [])
+                      ]
+                      expected_pin = f"jittor=={expected_version}"
+                      if expected_pin not in requires:
+                          raise SystemExit(
+                              "jittor-compat wheel must pin %s in Requires-Dist: %r"
+                              % (expected_pin, metadata.get_all("Requires-Dist"))
+                          )
+                      entry_points_path = next(
+                          (name for name in names if name.endswith(".dist-info/entry_points.txt")),
+                          None,
+                      )
+                      if entry_points_path is None:
+                          raise SystemExit("jittor-compat wheel is missing entry_points.txt")
+                      parser = configparser.ConfigParser()
+                      parser.read_string(archive.read(entry_points_path).decode("utf-8"))
+                      if not parser.has_section("console_scripts"):
+                          raise SystemExit("jittor-compat wheel has no [console_scripts] section")
+                      scripts = dict(parser.items("console_scripts"))
+                      expected_scripts = {
+                          "jittor-torch-shim": "jittor.compat.shim.deploy:main",
+                          "jittor-triton-shim": "jittor.compat.triton.deploy:main",
+                      }
+                      for script, target in expected_scripts.items():
+                          if scripts.get(script) != target:
+                              raise SystemExit(
+                                  "jittor-compat entry point mismatch for %s: expected %s, got %r"
+                                  % (script, target, scripts.get(script))
+                              )
+
+          print("canonical artifacts:", ", ".join(path.name for path in artifacts))
           PY
-      - name: Audit canonical wheel contents
+      - name: Audit canonical jittor wheel contents
         shell: bash
         run: |
           set -euo pipefail
-          wheel="$(find dist -maxdepth 1 -type f -name 'jittor-*-py3-none-any.whl' -print)"
-          test -n "${wheel}"
-          python tools/release/check_wheel_contents.py compare "${wheel}"
-      - name: Audit canonical source distribution contents
+          shopt -s nullglob
+          wheels=(dist/jittor-*-py3-none-any.whl)
+          test "${#wheels[@]}" -eq 1
+          python tools/release/check_wheel_contents.py compare "${wheels[0]}"
+      - name: Audit canonical jittor source distribution contents
         shell: bash
         run: |
           set -euo pipefail
-          sdist="$(find dist -maxdepth 1 -type f -name 'jittor-*.tar.gz' -print)"
-          test -n "${sdist}"
-          python tools/release/check_sdist_contents.py "${sdist}"
-      - name: Rebuild and audit the wheel from the source distribution
+          shopt -s nullglob
+          sdists=(dist/jittor-*.tar.gz)
+          test "${#sdists[@]}" -eq 1
+          python tools/release/check_sdist_contents.py "${sdists[0]}"
+      - name: Audit canonical jittor-compat wheel and source distribution contents
         shell: bash
         run: |
           set -euo pipefail
-          sdist="$(find dist -maxdepth 1 -type f -name 'jittor-*.tar.gz' -print)"
-          test -n "${sdist}"
+          shopt -s nullglob
+          compat_wheels=(dist/jittor_compat-*-py3-none-any.whl)
+          compat_sdists=(dist/jittor_compat-*.tar.gz)
+          test "${#compat_wheels[@]}" -eq 1
+          test "${#compat_sdists[@]}" -eq 1
+          python tools/release/check_wheel_contents.py audit "${compat_wheels[0]}" --profile compat
+          python tools/release/check_sdist_contents.py --profile compat "${compat_sdists[0]}"
+      - name: Rebuild and audit wheels from source distributions
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          jittor_sdists=(dist/jittor-*.tar.gz)
+          compat_wheels=(dist/jittor_compat-*-py3-none-any.whl)
+          compat_sdists=(dist/jittor_compat-*.tar.gz)
+          test "${#jittor_sdists[@]}" -eq 1
+          test "${#compat_wheels[@]}" -eq 1
+          test "${#compat_sdists[@]}" -eq 1
+
           python -m pip wheel --no-deps --no-build-isolation \
-            --wheel-dir sdist-wheel "${sdist}"
-          wheel="$(find sdist-wheel -maxdepth 1 -type f -name 'jittor-*-py3-none-any.whl' -print)"
-          test -n "${wheel}"
-          python tools/release/check_wheel_contents.py compare "${wheel}"
+            --wheel-dir sdist-wheel "${jittor_sdists[0]}"
+          rebuilt_jittor=(sdist-wheel/jittor-*-py3-none-any.whl)
+          test "${#rebuilt_jittor[@]}" -eq 1
+          python tools/release/check_wheel_contents.py compare "${rebuilt_jittor[0]}"
+
+          python -m pip wheel --no-deps --no-build-isolation \
+            --wheel-dir compat-sdist-wheel "${compat_sdists[0]}"
+          rebuilt_compat=(compat-sdist-wheel/jittor_compat-*-py3-none-any.whl)
+          test "${#rebuilt_compat[@]}" -eq 1
+          python tools/release/check_wheel_contents.py audit "${rebuilt_compat[0]}" --profile compat
+          python tools/release/check_wheel_contents.py compare \
+            "${rebuilt_compat[0]}" --old-wheel "${compat_wheels[0]}" --profile compat
       - name: Upload canonical artifacts
         uses: actions/upload-artifact@v6
         with:
@@ -139,58 +226,187 @@ jobs:
             exit 1
           fi
           grep -Fq "pure Python wheel was generated" cibuildwheel.log
-      - name: Install and verify the canonical wheel
+      - name: Install and verify canonical wheels in a clean environment
         shell: bash
         run: |
           set -euo pipefail
-          wheel="$(find canonical-dist -maxdepth 1 -type f -name 'jittor-*-py3-none-any.whl' -print)"
-          test -n "${wheel}"
-          python -m pip install --no-deps --force-reinstall "${wheel}"
-          python - <<'PY'
+          shopt -s nullglob
+          jittor_wheels=(canonical-dist/jittor-*-py3-none-any.whl)
+          compat_wheels=(canonical-dist/jittor_compat-*-py3-none-any.whl)
+          test "${#jittor_wheels[@]}" -eq 1
+          test "${#compat_wheels[@]}" -eq 1
+
+          venv_dir="${RUNNER_TEMP}/release-venv"
+          rm -rf "${venv_dir}"
+          python -m venv "${venv_dir}"
+          if [[ -x "${venv_dir}/bin/python" ]]; then
+            venv_python="${venv_dir}/bin/python"
+          else
+            venv_python="${venv_dir}/Scripts/python.exe"
+          fi
+
+          "${venv_python}" -m pip install --find-links canonical-dist \
+            "${jittor_wheels[0]}" "${compat_wheels[0]}"
+          "${venv_python}" - <<'PY'
           from importlib.metadata import distribution
           import os
 
-          installed = distribution("jittor")
           expected_version = os.environ["GITHUB_REF_NAME"][1:]
-          if installed.version != expected_version:
-              raise SystemExit(
-                  "installed version mismatch: %s != %s"
-                  % (expected_version, installed.version)
-              )
-          required = (
+          core = distribution("jittor")
+          compat = distribution("jittor-compat")
+          for dist_name, installed in (("jittor", core), ("jittor-compat", compat)):
+              if installed.version != expected_version:
+                  raise SystemExit(
+                      "installed version mismatch for %s: %s != %s"
+                      % (dist_name, expected_version, installed.version)
+                  )
+
+          core_required = (
               "jittor/src/core/common.h",
               "jittor/backends/cuda/__init__.py",
               "jittor/build/compiler.py",
           )
-          for relative in required:
-              if not installed.locate_file(relative).is_file():
-                  raise SystemExit("installed resource is missing: %s" % relative)
-          print("installed canonical wheel", installed.version)
+          for relative in core_required:
+              if not core.locate_file(relative).is_file():
+                  raise SystemExit("installed core resource is missing: %s" % relative)
+          core_files = {path.as_posix() for path in (core.files or ())}
+          if any(path.startswith(("jittor/compat/", "torch/")) for path in core_files):
+              raise SystemExit("core jittor distribution must not own compat/torch files")
+
+          compat_required = (
+              "jittor/compat/__init__.py",
+              "jittor/compat/shim/deploy.py",
+              "torch/__init__.py",
+          )
+          for relative in compat_required:
+              if not compat.locate_file(relative).is_file():
+                  raise SystemExit("installed compat resource is missing: %s" % relative)
+          print("installed canonical wheels", core.version, compat.version)
           PY
-      - name: Run the self-test against the installed wheel
+      - name: Run self-test, torch shim, and torch smoke against installed wheels
         shell: bash
         run: |
           set -euo pipefail
-          # Everything above this step reads the wheel as an archive: version,
-          # member list, three resource files. None of it runs Jittor, so a
-          # wheel whose C++ core does not compile passed the whole release
-          # pipeline. This step compiles it and trains for three steps.
-          # Nothing here needs a GPU; the CPU build is what a released wheel
-          # falls back to and is what every user gets first.
-          # The install above is --no-deps on purpose, so the runtime
-          # dependencies have to be added before anything can import Jittor.
-          wheel="$(find canonical-dist -maxdepth 1 -type f -name 'jittor-*-py3-none-any.whl' -print)"
-          python -m pip install "${wheel}"
-          # Out of the checkout: importing from the repository root picks up
-          # ./python/jittor and tests the source tree instead of the wheel.
+          # Compile the C++ core, run three CPU training steps, deploy/check
+          # jittor-torch-shim, and run a Torch frontend autograd smoke test out
+          # of the checkout directory so nothing imports ./python/jittor.
+          venv_dir="${RUNNER_TEMP}/release-venv"
+          if [[ -x "${venv_dir}/bin/python" ]]; then
+            venv_python="${venv_dir}/bin/python"
+            shim_cli="${venv_dir}/bin/jittor-torch-shim"
+          else
+            venv_python="${venv_dir}/Scripts/python.exe"
+            shim_cli="${venv_dir}/Scripts/jittor-torch-shim.exe"
+          fi
+
           cd "${RUNNER_TEMP}"
-          JT_BUILD_NVCC_PATH="" python -m jittor.selftest
+          JT_BUILD_NVCC_PATH="" "${venv_python}" -m jittor.selftest
+          JT_BUILD_NVCC_PATH="" "${shim_cli}"
+          JT_BUILD_NVCC_PATH="" "${shim_cli}" --check
+          JT_BUILD_NVCC_PATH="" "${venv_python}" - <<'PY'
+          import jittor as jt
+          import torch
+
+          assert torch is not jt
+          x = torch.tensor([2.0, 3.0], requires_grad=True)
+          y = (x * x).sum()
+          y.backward()
+          assert x.grad.tolist() == [4.0, 6.0], x.grad
+          print("torch CPU smoke OK:", torch.__file__)
+          PY
         env:
           JITTOR_HOME: ${{ runner.temp }}/jittor-home
 
+  gpu-validation:
+    name: Validate CUDA wheels
+    needs: [baseline, canonical]
+    runs-on: ${{ fromJSON(needs.baseline.outputs.cuda_runner_labels) }}
+    timeout-minutes: 60
+    steps:
+      - name: Verify CUDA runner capability
+        shell: bash
+        env:
+          REQUIRED_CUDA_VERSION: ${{ needs.baseline.outputs.cuda_version }}
+        run: |
+          set -euo pipefail
+          test "$(uname -s)" = "Linux"
+          test "$(uname -m)" = "x86_64"
+          test -e /dev/nvidiactl
+          : "${JITTOR_CI_PYTHON:?JITTOR_CI_PYTHON must name the runner Python}"
+          command -v "${JITTOR_CI_PYTHON}" >/dev/null
+          command -v nvidia-smi >/dev/null
+          command -v nvcc >/dev/null
+          "${JITTOR_CI_PYTHON}" --version
+          nvidia-smi --query-gpu=name --format=csv,noheader
+
+          nvcc_version="$(nvcc --version)"
+          required_pattern="${REQUIRED_CUDA_VERSION//./\\.}"
+          if ! grep -Eq "release ${required_pattern}([,[:space:]]|$)" <<<"${nvcc_version}"; then
+            printf 'CUDA %s nvcc required; detected:\n%s\n' \
+              "${REQUIRED_CUDA_VERSION}" "${nvcc_version}" >&2
+            exit 1
+          fi
+      - name: Download canonical artifacts
+        uses: actions/download-artifact@v6
+        with:
+          name: canonical-distributions
+          path: canonical-dist
+      - name: Install canonical wheels and run CUDA validation
+        shell: bash
+        env:
+          JITTOR_HOME: ${{ runner.temp }}/jittor-cuda-home
+          JT_BUILD_NVCC_FLAGS: ${{ vars.JITTOR_CI_NVCC_FLAGS || '' }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          jittor_wheels=(canonical-dist/jittor-*-py3-none-any.whl)
+          compat_wheels=(canonical-dist/jittor_compat-*-py3-none-any.whl)
+          test "${#jittor_wheels[@]}" -eq 1
+          test "${#compat_wheels[@]}" -eq 1
+
+          venv_dir="${RUNNER_TEMP}/release-cuda-venv"
+          rm -rf "${venv_dir}"
+          "${JITTOR_CI_PYTHON}" -m venv "${venv_dir}"
+          venv_python="${venv_dir}/bin/python"
+          shim_cli="${venv_dir}/bin/jittor-torch-shim"
+
+          "${venv_python}" -m pip install --find-links canonical-dist \
+            "${jittor_wheels[0]}" "${compat_wheels[0]}"
+          "${venv_python}" - <<'PY'
+          from importlib.metadata import distribution
+          import os
+
+          expected_version = os.environ["GITHUB_REF_NAME"][1:]
+          for dist_name in ("jittor", "jittor-compat"):
+              installed = distribution(dist_name)
+              if installed.version != expected_version:
+                  raise SystemExit(
+                      "installed version mismatch for %s: %s != %s"
+                      % (dist_name, expected_version, installed.version)
+                  )
+          PY
+
+          cd "${RUNNER_TEMP}"
+          JT_USE_CUDA=1 "${venv_python}" -m jittor.selftest | tee "${RUNNER_TEMP}/cuda-selftest.log"
+          grep -Fq "Jittor self-test passed (cuda):" "${RUNNER_TEMP}/cuda-selftest.log"
+          JT_USE_CUDA=1 "${shim_cli}"
+          JT_USE_CUDA=1 "${shim_cli}" --check
+          JT_USE_CUDA=1 "${venv_python}" - <<'PY'
+          import torch
+
+          assert torch.cuda.is_available(), "CUDA must be available on GPU release runner"
+          a = torch.tensor([[1.0, 2.0], [3.0, 4.0]], device="cuda")
+          b = torch.tensor([[5.0, 6.0], [7.0, 8.0]], device="cuda")
+          c = a @ b
+          assert c.is_cuda, "matmul output must execute on CUDA"
+          expected = [[19.0, 22.0], [43.0, 50.0]]
+          assert c.cpu().tolist() == expected, (c.cpu().tolist(), expected)
+          print("torch CUDA smoke OK:", torch.cuda.get_device_name(0))
+          PY
+
   publish-pypi:
     name: Publish to PyPI
-    needs: [baseline, canonical, platform-validation]
+    needs: [baseline, canonical, platform-validation, gpu-validation]
     runs-on: ${{ needs.baseline.outputs.host_runner }}
     timeout-minutes: 15
     environment:
@@ -211,7 +427,7 @@ jobs:
 
   publish-github:
     name: Publish GitHub Release
-    needs: [baseline, canonical, platform-validation]
+    needs: [baseline, canonical, platform-validation, gpu-validation]
     runs-on: ${{ needs.baseline.outputs.host_runner }}
     timeout-minutes: 15
     permissions:

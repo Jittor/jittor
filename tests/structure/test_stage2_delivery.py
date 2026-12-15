@@ -102,10 +102,12 @@ class TestStage2Delivery(unittest.TestCase):
         self.assertIn("canonical wheel must be universal", release)
         self.assertIn("-py3-none-any.whl", release)
         # Core `jittor` wheel no longer bundles `jittor-compat` or removed
-        # `torch_init.py`; release verification must check core wheel members.
+        # `torch_init.py`; release verification checks core members on `jittor`
+        # and verifies `jittor-compat` as a separate distribution.
         self.assertIn("jittor/src/core/common.h", release)
         self.assertNotIn("torch_init.py", release)
-        self.assertNotIn("jittor/compat/", release)
+        self.assertIn('distribution("jittor-compat")', release)
+        self.assertIn("--profile compat", release)
         self.assertIn('JT_BUILD_NVCC_PATH=""', release)
         self.assertNotIn('nvcc_path=""', release)
 
