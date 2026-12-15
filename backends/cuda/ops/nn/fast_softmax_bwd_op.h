@@ -11,6 +11,7 @@ namespace jittor {
 // Precompiled CUDA Softmax / LogSoftmax backward op (FP32/FP16/BF16),
 // with full 2nd-order grad() support for create_graph=True.
 struct FastSoftmaxBwdOp : Op {
+    static constexpr bool accepts_storage_strides = true;
     Var* y;
     Var* dy;
     Var* out;

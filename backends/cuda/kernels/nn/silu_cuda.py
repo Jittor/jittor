@@ -70,6 +70,8 @@ if (VEC > 1 && n >= VEC && ((((size_t)in0_p | (size_t)out0_p) & 15) == 0)) {
 def _silu_no_grad_cuda(x, inplace=False):
     out = _BACKEND_SILU(x)
     if out is None:
+        if jt.core.backend_op_impl_name("cuda", "silu"):
+            return None
         out = jt.code(x.shape, x.dtype, [x], cuda_src=_SILU_CUDA_SRC).stop_grad()
     if jt.flags.no_grad and not jt.flags.amp_reg and x.placement_backend == 1 and not out.is_finished:
         out._jt_silu_operand = (x, x.var_ptr, x._saved_storage_version(), out.var_ptr, out._saved_storage_version())

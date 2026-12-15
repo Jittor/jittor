@@ -8,6 +8,7 @@
 #include <limits>
 #include "core/var.h"
 #include "ops/reduce_op.h"
+#include "ops/unary_op.h"
 #include "ops/op_register.h"
 #include "core/executor.h"
 #include "runtime/backend.h"
@@ -250,6 +251,78 @@ unordered_set<string> reduce_ops = {
 
 EXTERN_LIB int amp_reg;
 
+// Matches the precompiled CUDA ReduceLastdim / ReduceStrided `ns_mean` kernels
+// in exec_runner.cc so eligible contiguous CUDA fp32/fp16/bf16 means run as a
+// single overflow-safe kernel instead of lowering to `sum(x) / count`.
+static bool can_use_cuda_fast_mean(
+    Var* x,
+    uint reduce_mask,
+    NanoString y_dtype
+) {
+    if (construction_target_backend(x) != BackendId::Cuda) return false;
+    if (!x->is_contiguous() || x->num <= 0 || reduce_mask == 0) return false;
+    const NanoString x_dt = x->dtype();
+    if (y_dtype != x_dt) return false;
+    if (x_dt != ns_float32 && x_dt != ns_float16 && x_dt != ns_bfloat16) return false;
+    const int rank = (int)x->shape.size();
+    if (rank <= 0 || rank > 30) return false;
+    for (int i = 0; i < rank; ++i) {
+        if (x->shape[i] <= 0) return false;
+    }
+    auto is_standalone_src = [](Var* v) -> bool {
+        return v && (v->is_finished() || (v->input() && v->input()->type_id() == op_ids::array()));
+    };
+    bool is_16f_src = (x_dt == ns_float16 || x_dt == ns_bfloat16);
+    bool src_ready = is_standalone_src(x);
+    if (!src_ready && x_dt == ns_float32 && x->input() && x->input()->type_id() == op_ids::unary()) {
+        auto* uop = static_cast<UnaryOp*>(x->input());
+        if (uop->ns == ns_cast && uop->x
+                && (uop->x->dtype() == ns_float16 || uop->x->dtype() == ns_bfloat16)
+                && uop->x->is_contiguous() && is_standalone_src(uop->x)) {
+            src_ready = true;
+        }
+    }
+    if (!src_ready) return false;
+    int first_red = -1, last_red = -1;
+    for (int i = 0; i < rank; ++i) {
+        if (((reduce_mask >> i) & 1u) && x->shape[i] != 1) {
+            if (first_red < 0) first_red = i;
+            last_red = i;
+        }
+    }
+    if (first_red >= 0) {
+        bool contiguous_block = true;
+        for (int i = first_red; i <= last_red; ++i) {
+            if (!((reduce_mask >> i) & 1u) && x->shape[i] != 1) {
+                contiguous_block = false;
+                break;
+            }
+        }
+        if (!contiguous_block) return false;
+        int64_t outer = 1, dim_size = 1, inner = 1;
+        for (int i = 0; i < first_red; ++i) outer *= x->shape[i];
+        for (int i = first_red; i <= last_red; ++i) dim_size *= x->shape[i];
+        for (int i = last_red + 1; i < rank; ++i) inner *= x->shape[i];
+        if (inner > 1) {
+            const int64_t col_tiles = outer * ((inner + 31) >> 5);
+            return (col_tiles >= 16 || dim_size <= 8192)
+                || (is_16f_src && col_tiles >= 4 && dim_size <= 32768);
+        }
+    }
+    int64_t width = 1;
+    int dim = rank - 1;
+    while (dim >= 0 && ((reduce_mask >> dim) & 1u)) {
+        width *= x->shape[dim];
+        --dim;
+    }
+    if (width <= 0) return false;
+    for (int i = 0; i <= dim; ++i) {
+        if (((reduce_mask >> i) & 1u) && x->shape[i] != 1) return false;
+    }
+    const int64_t rows = x->num / width;
+    return rows > 0 && rows * width == x->num && (rows >= 16 || width <= 65536);
+}
+
 static VarPtr make_mean_via_sum(
     Var* x,
     uint reduce_mask,
@@ -341,9 +414,12 @@ ReduceOp::ReduceOp(Var* x, NanoString op, NanoVector dims, bool keepdims)
             forward(make_reduce2(x_f32, ns_mean, reduce_mask, keepdims_mask));
             return;
         }
-        if (VarPtr mean = make_mean_via_sum(x, reduce_mask, keepdims_mask, policy.preserve_reduction_dtype)) {
-            forward(mean);
-            return;
+        NanoString y_dt = reduce_dtype_infer(ns_mean, x->ns, policy.preserve_reduction_dtype);
+        if (!can_use_cuda_fast_mean(x, reduce_mask, y_dt)) {
+            if (VarPtr mean = make_mean_via_sum(x, reduce_mask, keepdims_mask, policy.preserve_reduction_dtype)) {
+                forward(mean);
+                return;
+            }
         }
     }
     // if (x->dtype() == ns_bool && ns == ns_add)
@@ -397,9 +473,12 @@ ReduceOp::ReduceOp(Var* x, NanoString op, uint dims_mask, uint keepdims_mask)
             forward(make_reduce2(x_f32, ns_mean, reduce_mask, keepdims_mask));
             return;
         }
-        if (VarPtr mean = make_mean_via_sum(x, reduce_mask, keepdims_mask, policy.preserve_reduction_dtype)) {
-            forward(mean);
-            return;
+        NanoString y_dt = reduce_dtype_infer(ns_mean, x->ns, policy.preserve_reduction_dtype);
+        if (!can_use_cuda_fast_mean(x, reduce_mask, y_dt)) {
+            if (VarPtr mean = make_mean_via_sum(x, reduce_mask, keepdims_mask, policy.preserve_reduction_dtype)) {
+                forward(mean);
+                return;
+            }
         }
     }
     y = create_output(nullptr, reduce_dtype_infer(ns, x->ns, policy.preserve_reduction_dtype));
@@ -495,6 +574,13 @@ VarPtr ReduceOp::grad(Var* out, Var* dout, Var* v, int v_index) {
             n->device_id = a->device_id;
             if (a->placement.explicit_backend) n->placement = a->placement;
             return make_binary(a, n, ns_multiply);
+        }
+        if (a->dtype() == ns_float32 && out->num > 0) {
+            float count = float(v->num / out->num);
+            VarPtr n = make_array(&count, {}, ns_float32);
+            n->device_id = a->device_id;
+            if (a->placement.explicit_backend) n->placement = a->placement;
+            return make_binary(a, n, ns_divide);
         }
         VarPtr n = make_number(1.0f*out->num / v->num, a);
         return make_binary(a, n, ns_multiply);

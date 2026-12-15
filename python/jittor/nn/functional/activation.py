@@ -593,6 +593,12 @@ def silu(x, inplace=False):     # inplace: accepted for torch/mmcv compat, ignor
             with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
                 wide = x.float32()
                 result = (wide * wide.sigmoid()).cast(dtype)
+        elif jt.flags.no_grad or x.is_stop_grad():
+            # Match fast_silu's exact `xf / (1.0f + expf(-xf))` formula so
+            # vertically fused half-precision inference is bit-exact across
+            # all 65,536 FP16/BF16 bit patterns.
+            wide = x.float32()
+            result = (wide / ((-wide).exp() + 1.0)).cast(dtype)
         else:
             wide = x.float32()
             result = (wide * wide.sigmoid()).cast(dtype)
@@ -699,7 +705,9 @@ def hardsigmoid(x):
         eager = _CUDA_EAGER_UNARY(x, 29)
         if eager is not None:
             return eager
-    return jt.clamp(x / 6 + 0.5, min_v=0.0, max_v=1.0)
+    # Match fast_unary_ext's `(x + 3.0f) * (1.0f / 6.0f)` order to avoid
+    # catastrophic cancellation near x = -3 (e.g. nextafter(-3, 0)).
+    return jt.clamp(x + 3.0, min_v=0.0, max_v=6.0) * (1.0 / 6.0)
 
 
 def rrelu(x, lower=1./8, upper=1./3, training=False):

@@ -28,13 +28,18 @@ struct PlanScratch {
     vector<int> readers, read_by;
     vector<char> done, fusible;
     vector<pair<int64,int64>> ready;
+    vector<int> terminal_ready;
     vector<int> subgraph, sharegraph, sharegraph_q, shared_id;
+    vector<uint8_t> var_has_control_consumer;
     // count_fuse
     vector<int> father, fuse_level, fuse_queue, unvisited_consumers, group_size;
     vector<BackendId> op_backend;
     vector<char> op_scalar;
     vector<int8_t> op_scalar_rank, op_tiny_numel;
     vector<char> forced_material, half_union, bounded;
+    vector<int> gm_head, gm_tail, gm_next;
+    vector<int> fuser_seen, fuser_stack, fuser_component, fuser_topo;
+    vector<int> fuser_fwd_groups, fuser_bwd_groups, fuser_merged_vals;
     // schedule_hold_release
     vector<int> last_use;
 };

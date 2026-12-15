@@ -19,6 +19,7 @@
 #include "mem/allocator/sfrl_allocator.h"
 #include "runtime/device.h"
 #include "runtime/backend.h"
+#include "runtime/graph_pool.h"
 #include "runtime/profiler/step_trace.h"
 #include "runtime/profiler/memory_history.h"
 
@@ -1388,6 +1389,17 @@ void SFRLAllocator::fence_capture(vector<Allocation>& held) {
     std::unique_lock<std::recursive_mutex> lock(mutex);
     flush_fast_bin();
     if (capture_touched.empty()) return;
+#ifdef HAS_ACCELERATOR
+    // A private graph pool already owns its segments exclusively and pins them
+    // via `retain_free_segments = true` in `graph_pool_capture_complete()`,
+    // which immediately frees every block in `held` belonging to the active
+    // pool. Skipping carve+occupy avoids spiking `sfrl_device_peak_bytes` and
+    // keeps the pool's free blocks coalesced for subsequent shape captures.
+    if (is_cuda() && this == graph_pool_allocator(allocation_device(this))) {
+        capture_touched.clear();
+        return;
+    }
+#endif
     auto& spans = capture_touched;
     std::sort(spans.begin(), spans.end());
     size_t n = 0;

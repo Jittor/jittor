@@ -536,14 +536,20 @@ void count_fuse(int64_t tt, int start_var_num, const vector<Op*>& ops, const vec
         // It stays inside the level component: a group path that left the
         // component and came back would be a cycle of the unbounded partition
         // too, which the argument above rules out.
-        vector<int> component(ops.size());
+        vector<int>& component = work.fuser_component;
+        component.resize(ops.size());
         for (uint i = 0; i < ops.size(); i++) component[i] = find_father(i);
-        vector<vector<int>> members(ops.size());
+        vector<int>& gm_head = work.gm_head;
+        vector<int>& gm_tail = work.gm_tail;
+        vector<int>& gm_next = work.gm_next;
+        gm_head.assign(ops.size(), -1);
+        gm_tail.assign(ops.size(), -1);
+        gm_next.assign(ops.size(), -1);
         for (uint i = 0; i < ops.size(); i++) {
             if (!bounded[i]) continue;
             father[i] = i;
             group_size[i] = 1;
-            members[i].assign(1, i);
+            gm_head[i] = gm_tail[i] = (int)i;
         }
         // The consumers of `op` in this batch, over exactly the edges phase 4
         // counts: control edges order ops as surely as data edges do.
@@ -557,9 +563,11 @@ void count_fuse(int64_t tt, int start_var_num, const vector<Op*>& ops, const vec
                 }
             }
         };
-        vector<int> seen(ops.size(), 0);
+        vector<int>& seen = work.fuser_seen;
+        seen.assign(ops.size(), 0);
         int seen_stamp = 0;
-        vector<int> stack;
+        vector<int>& stack = work.fuser_stack;
+        stack.clear();
         // Pass 2's queue lists consumers before producers, so an op's position
         // in it strictly decreases along every edge. Each group in a bounded
         // component maintains an exact group-level topological rank `topo[g]`
@@ -570,7 +578,8 @@ void count_fuse(int64_t tt, int start_var_num, const vector<Op*>& ops, const vec
         // sound on the current quotient DAG, prunes tightly, and only needs to
         // search the high->low direction.
         ASSERTop(queue.size(), ==, ops.size());
-        vector<int> topo(ops.size(), 0);
+        vector<int>& topo = work.fuser_topo;
+        topo.assign(ops.size(), 0);
         for (uint p = 0; p < queue.size(); p++) topo[queue[p]] = (int)p;
         auto for_each_producer = [&](Op* op, auto&& func) {
             for (auto e : op->_inputs) {
@@ -585,7 +594,9 @@ void count_fuse(int64_t tt, int start_var_num, const vector<Op*>& ops, const vec
         // edges, not groups: a group's members can read vars that hundreds of
         // ops read.)
         constexpr int walk_budget = 1024;
-        vector<int> fwd_groups, bwd_groups, merged_vals;
+        vector<int>& fwd_groups = work.fuser_fwd_groups;
+        vector<int>& bwd_groups = work.fuser_bwd_groups;
+        vector<int>& merged_vals = work.fuser_merged_vals;
         // Does a group path `hi -> (a third group) -> ... -> lo` exist (given
         // `topo[hi] > topo[lo]`), or does either walk exceed `walk_budget`? A
         // direct `hi -> lo` edge is fine: it becomes internal. On false,
@@ -604,7 +615,7 @@ void count_fuse(int64_t tt, int start_var_num, const vector<Op*>& ops, const vec
             while (stack.size()) {
                 int g = stack.back();
                 stack.pop_back();
-                for (int m : members[g]) {
+                for (int m = gm_head[g]; m >= 0; m = gm_next[m]) {
                     bool found = false;
                     for_each_consumer(ops[m], [&](int y) {
                         if (found) return;
@@ -628,7 +639,7 @@ void count_fuse(int64_t tt, int start_var_num, const vector<Op*>& ops, const vec
             while (stack.size()) {
                 int g = stack.back();
                 stack.pop_back();
-                for (int m : members[g]) {
+                for (int m = gm_head[g]; m >= 0; m = gm_next[m]) {
                     bool overflow = false;
                     for_each_producer(ops[m], [&](int y) {
                         if (overflow) return;
@@ -721,9 +732,12 @@ void count_fuse(int64_t tt, int start_var_num, const vector<Op*>& ops, const vec
                 for (int g : bwd_groups) topo[g] = merged_vals[k++];
                 father[other_root] = root;
                 group_size[root] += group_size[other_root];
-                auto& into = members[root];
-                into.insert(into.end(), members[other_root].begin(), members[other_root].end());
-                vector<int>().swap(members[other_root]);
+                if (gm_head[other_root] >= 0) {
+                    if (gm_tail[root] >= 0) gm_next[gm_tail[root]] = gm_head[other_root];
+                    else gm_head[root] = gm_head[other_root];
+                    gm_tail[root] = gm_tail[other_root];
+                    gm_head[other_root] = gm_tail[other_root] = -1;
+                }
             });
         }
     }
@@ -760,8 +774,18 @@ void count_fuse(int64_t tt, int start_var_num, const vector<Op*>& ops, const vec
             }
         }
     if (reduce_candidate) {
-        vector<vector<int>> gm(ops.size());
-        for (uint i = 0; i < ops.size(); i++) gm[find_father(i)].push_back(i);
+        vector<int>& gm_head = work.gm_head;
+        vector<int>& gm_tail = work.gm_tail;
+        vector<int>& gm_next = work.gm_next;
+        gm_head.assign(ops.size(), -1);
+        gm_tail.assign(ops.size(), -1);
+        gm_next.assign(ops.size(), -1);
+        for (uint i = 0; i < ops.size(); i++) {
+            int r = find_father(i);
+            if (gm_tail[r] >= 0) gm_next[gm_tail[r]] = (int)i;
+            else gm_head[r] = (int)i;
+            gm_tail[r] = (int)i;
+        }
         auto consumers_of = [&](int op_index, auto&& func) {
             for (auto e : ops[op_index]->_outputs) {
                 auto var = e.node->var();
@@ -772,9 +796,11 @@ void count_fuse(int64_t tt, int start_var_num, const vector<Op*>& ops, const vec
                 }
             }
         };
-        vector<int> seen(ops.size(), 0);
+        vector<int>& seen = work.fuser_seen;
+        seen.assign(ops.size(), 0);
         int stamp = 0;
-        vector<int> stack;
+        vector<int>& stack = work.fuser_stack;
+        stack.clear();
         auto reaches_via_third = [&](int src, int dst) -> bool {
             stamp++;
             stack.clear();
@@ -784,12 +810,12 @@ void count_fuse(int64_t tt, int start_var_num, const vector<Op*>& ops, const vec
                 seen[r] = stamp;
                 stack.push_back(r);
             };
-            for (int m : gm[src]) consumers_of(m, visit);
+            for (int m = gm_head[src]; m >= 0; m = gm_next[m]) consumers_of(m, visit);
             while (stack.size()) {
                 int g = stack.back();
                 stack.pop_back();
                 bool found = false;
-                for (int m : gm[g]) consumers_of(m, [&](int y) {
+                for (int m = gm_head[g]; m >= 0; m = gm_next[m]) consumers_of(m, [&](int y) {
                     if (find_father(y) == dst) found = true;
                     else visit(y);
                 });
@@ -821,7 +847,7 @@ void count_fuse(int64_t tt, int start_var_num, const vector<Op*>& ops, const vec
                 // shares the reduction's loop: elementwise work and the
                 // broadcasts that feed it constants.
                 bool shares_loop = true;
-                for (int m : gm[gp]) {
+                for (int m = gm_head[gp]; m >= 0; m = gm_next[m]) {
                     Op* o = ops[m];
                     if ((o->type() != OpType::element && o->type() != OpType::broadcast)
                             || o->outputs().size() != 1) { shares_loop = false; break; }
@@ -840,8 +866,12 @@ void count_fuse(int64_t tt, int start_var_num, const vector<Op*>& ops, const vec
                 if (reaches_via_third(gp, gr) || reaches_via_third(gr, gp)) continue;
                 father[gp] = gr;
                 group_size[gr] += group_size[gp];
-                gm[gr].insert(gm[gr].end(), gm[gp].begin(), gm[gp].end());
-                vector<int>().swap(gm[gp]);
+                if (gm_head[gp] >= 0) {
+                    if (gm_tail[gr] >= 0) gm_next[gm_tail[gr]] = gm_head[gp];
+                    else gm_head[gr] = gm_head[gp];
+                    gm_tail[gr] = gm_tail[gp];
+                    gm_head[gp] = gm_tail[gp] = -1;
+                }
             }
         }
     }
