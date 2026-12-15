@@ -288,13 +288,13 @@ def norm(x, ord=None, dim=None, keepdim=False):
     if dim is None:
         if ord is None:
             # flatten and take the 2-norm (== Frobenius for matrices)
-            return vector_norm(x, ord=2, dim=None)
+            return vector_norm(x, ord=2, dim=None, keepdim=keepdim)
         if len(x.shape) == 2:
             # ord given, 2-D input, dim=None -> matrix norm (torch/numpy rule)
             return matrix_norm(x, ord=ord, dim=(-2, -1), keepdim=keepdim)
         # 1-D, or higher-rank with ord set but no dim -> vector norm over the
         # flattened input (matches numpy.linalg.norm).
-        return vector_norm(x, ord=ord, dim=None)
+        return vector_norm(x, ord=ord, dim=None, keepdim=keepdim)
     if isinstance(dim, (tuple, list)) and len(dim) == 2:
         m_ord = 'fro' if ord is None else ord
         return matrix_norm(x, ord=m_ord, dim=tuple(dim), keepdim=keepdim)

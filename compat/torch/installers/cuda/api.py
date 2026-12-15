@@ -1382,33 +1382,53 @@ def _parse_to(*args, **kwargs):
     return dev, dtype_arg, non_blocking, kwargs.get("memory_format", None)
 
 
+def _native_cudnn():
+    return getattr(jt, "cudnn", None)
+
+
 class _CudnnBackendModule(_types.ModuleType):
-    # `allow_tf32` is a *view* of the jittor flag, not a stored
-    # attribute, so it cannot disagree with the other two spellings of
-    # the same switch (`cudnn.conv.fp32_precision`, `cudnn.rnn.
-    # fp32_precision`). Reading goes through __getattribute__ because a
-    # module cannot carry a property.
+    # `allow_tf32` and `benchmark` are *views* of live runtime state, not static
+    # stored attributes, so reading them cannot disagree with native jittor
+    # switches (`cudnn.conv.fp32_precision`, `jt.cudnn.get_benchmark()`).
+    # Reading goes through __getattribute__ because a module cannot carry a
+    # property.
     def __getattribute__(self, name):
         if name == "allow_tf32":
             return _tf32_get("cudnn")
+        if name == "benchmark":
+            cudnn_mod = _native_cudnn()
+            if cudnn_mod is not None and hasattr(cudnn_mod, "get_benchmark"):
+                try:
+                    return bool(cudnn_mod.get_benchmark() != 0)
+                except EXPECTED as exc:
+                    swallowed("torch/installers/cuda/api.py cudnn.__getattribute__: "
+                              "jt.cudnn.get_benchmark()", exc,
+                              "falling back to stored benchmark flag")
+            try:
+                return bool(super().__getattribute__("_jittor_benchmark"))
+            except AttributeError:
+                return False
         return super().__getattribute__(name)
 
     def __setattr__(self, name, value):
-        # `benchmark` is the one setting whose write has a side effect
-        # on the runtime rather than on a flag, so the install-time
-        # default assignment below must not fire it: writing the
-        # default back would call set_benchmark(0) and clobber whatever
-        # the process had already chosen. `allow_tf32` needs no such
-        # gate -- it reads and writes the same flag, so assigning its
-        # own current value at install time is a no-op by construction.
-        if name == "benchmark" and not getattr(self, "_jittor_cudnn_init", False):
-            try:
-                if getattr(jt, "cudnn", None) is not None and hasattr(jt.cudnn, "set_benchmark"):
-                    jt.cudnn.set_benchmark(int(bool(value)))
-            except EXPECTED as exc:
-                swallowed("torch/installers/cuda/api.py cudnn.__setattr__: "
-                          "jt.cudnn.set_benchmark(%r)" % (value,), exc,
-                          "cuDNN autotuning stays as it was")
+        # `benchmark` writes have a side effect on the cuDNN runtime, so the
+        # install-time fallback initialization must not call set_benchmark(0)
+        # and clobber whatever the process had already chosen. Outside init,
+        # update both the fallback attribute (for CPU-only builds without
+        # jt.cudnn) and jt.cudnn.set_benchmark.
+        if name == "benchmark":
+            flag = bool(value)
+            super().__setattr__("_jittor_benchmark", flag)
+            if not getattr(self, "_jittor_cudnn_init", False):
+                try:
+                    cudnn_mod = _native_cudnn()
+                    if cudnn_mod is not None and hasattr(cudnn_mod, "set_benchmark"):
+                        cudnn_mod.set_benchmark(int(flag))
+                except EXPECTED as exc:
+                    swallowed("torch/installers/cuda/api.py cudnn.__setattr__: "
+                              "jt.cudnn.set_benchmark(%r)" % (value,), exc,
+                              "cuDNN autotuning stays as it was")
+            return None
         if name == "allow_tf32":
             _tf32_set("cudnn", value)
             return None

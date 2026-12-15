@@ -140,7 +140,8 @@ class Categorical(Distribution):
 
     @property
     def mode(self):
-        return self.probs.argmax(dim=-1)
+        res = self.probs.argmax(dim=-1)
+        return res[0] if isinstance(res, tuple) else res
 
     def expand(self, batch_shape, _instance=None):
         batch_shape = tuple(batch_shape)

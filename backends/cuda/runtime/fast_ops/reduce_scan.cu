@@ -1014,9 +1014,9 @@ __global__ __launch_bounds__(256) void k_cosine_sim_lastdim_warp(
         n1  = warp_allsum_f32(n1);
         n2  = warp_allsum_f32(n2);
         if (lane == 0) {
-            float prod = n1 * n2;
-            float denom = ::sqrtf(prod > eps_sq ? prod : eps_sq);
-            store_elem_f32<DTYPE>(outp, row, dot / denom);
+            float d1 = ::sqrtf(n1 > eps_sq ? n1 : eps_sq);
+            float d2 = ::sqrtf(n2 > eps_sq ? n2 : eps_sq);
+            store_elem_f32<DTYPE>(outp, row, dot / (d1 * d2));
         }
     }
 }
@@ -1042,9 +1042,9 @@ __global__ void k_cosine_sim_strided(
             n1  = ::fmaf(a, a, n1);
             n2  = ::fmaf(b, b, n2);
         }
-        float prod = n1 * n2;
-        float denom = ::sqrtf(prod > eps_sq ? prod : eps_sq);
-        store_elem_f32<DTYPE>(outp, idx, dot / denom);
+        float d1 = ::sqrtf(n1 > eps_sq ? n1 : eps_sq);
+        float d2 = ::sqrtf(n2 > eps_sq ? n2 : eps_sq);
+        store_elem_f32<DTYPE>(outp, idx, dot / (d1 * d2));
     }
 }
 

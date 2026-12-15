@@ -645,7 +645,7 @@ def prelu(x, weight):
         w = weight.broadcast(x, dims) if dims else weight
     else:
         w = weight
-    return jt.maximum(0, x) + w * jt.minimum(0, x)
+    return jt.ternary(x > 0, x, w * x)
 
 
 def _hard_activation_low_precision(x, swish):

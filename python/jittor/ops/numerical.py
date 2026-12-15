@@ -246,8 +246,12 @@ def hypot(a,b):
         any_inf = jt.isinf(a) | jt.isinf(b)
         safe_aa = jt.ternary(any_inf, jt.ones_like(aa).stop_grad(), aa)
         safe_bb = jt.ternary(any_inf, jt.ones_like(bb).stop_grad(), bb)
-        mx = jt.maximum(safe_aa, safe_bb)
-        mn = jt.minimum(safe_aa, safe_bb)
+        # Use a single complementary mask so ties (|a| == |b|) route one
+        # operand to mx and the other to mn instead of sending both gradients
+        # to the second operand via BinaryOp::grad(maximum/minimum).
+        swap = safe_aa >= safe_bb
+        mx = jt.ternary(swap, safe_aa, safe_bb)
+        mn = jt.ternary(swap, safe_bb, safe_aa)
         is_zero = (mx == 0)
         safe_mx = jt.ternary(is_zero, jt.ones_like(mx).stop_grad(), mx)
         r = mn / safe_mx

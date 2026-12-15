@@ -65,7 +65,7 @@ Call `torch.cuda.synchronize()` before and after the measurement loop on the PyT
 and `jt.sync_all(True)` at the same points on the Jittor side. Verify these fairness
 invariants so configuration differences are not mistaken for framework speedups:
 
-- **Align backend and math flags**: keep `cudnn_benchmark`, TF32, and `dtype` settings identical on both sides. Note that Jittor defaults to `cudnn_benchmark=-1` (auto-tuning enabled), whereas reading `torch.backends.cudnn.benchmark` in `jittor-compat` currently returns a static `False`; always **assign** `torch.backends.cudnn.benchmark = True` (or `False`) explicitly on both sides (the setter forwards to `jt.cudnn.set_benchmark`) rather than reading the getter to verify alignment;
+- **Align backend and math flags**: keep `cudnn_benchmark`, TF32, and `dtype` settings identical on both sides. Note that Jittor defaults to `cudnn_benchmark=-1` (auto-tuning enabled), whereas PyTorch defaults to `torch.backends.cudnn.benchmark = False` (`torch.backends.cudnn.benchmark` in `jittor-compat` reflects `jt.cudnn.get_benchmark() != 0` and forwards assignments to `jt.cudnn.set_benchmark`); always **assign** the same value explicitly on both sides before timing;
 - **Compare strong baselines**: when benchmarking `torch.compile`, check both `reduce-overhead` and `max-autotune` on the reference side and report graph break counts honestly;
 - **Report complete single-commit evidence**: measure from one commit SHA across repeated rounds and report steady-state median latency, peak VRAM, cold compile/warmup time, numerical parity, hardware/software versions, exact command, and dispersion.
 
