@@ -13,8 +13,8 @@ Jittor 提供 Python 动态图、自动微分和神经网络接口，按实际�
 [快速开始](#quickstart) · [安装](#install) · [Torch 兼容与生态](#ecosystem) ·
 [文档与教程](#tutorials) · [贡献](#contributing)
 
-> 本页对应 **`2.0-refactor` 开发分支**。PyPI 发布版与本分支可能不同；
-> 需要本分支功能时，请按下面的源码安装步骤操作。
+> 本页面向 **Jittor 2.0 发布线**（升级变化与破坏性变更见 [Jittor 2.0 发布说明](docs/project/releases/2.0.md)）。
+> 依赖 1.x 原生语义的项目请在升级前锁定 `pip install "jittor<2"`；需要本分支最新改动时可按下方源码方式安装。
 
 ## 项目组成
 
@@ -42,19 +42,21 @@ Jittor 在本机编译内核，需要 **Python、C++ 编译器与 OpenMP**。
 > ```
 > 安装后 Jittor 会自动发现环境内的 `jittor-gcc` 与 OpenMP 运行库；如需指定系统编译器，设置 `JT_BUILD_CC_PATH` 即可覆盖。
 
-### 安装当前开发分支
+### 从 PyPI 安装
+
+```bash
+python -m pip install jittor
+python -m jittor.selftest
+```
+
+> 仍需停留在 1.x 旧语义的项目请显式锁定版本：`python -m pip install "jittor<2"`。
+
+### 从源码安装（最新 2.0 分支）
 
 ```bash
 git clone --branch 2.0-refactor https://github.com/Jittor/jittor.git
 cd jittor
 python -m pip install --config-settings editable_mode=compat -e .
-python -m jittor.selftest
-```
-
-只需要 PyPI 发布版时：
-
-```bash
-python -m pip install jittor
 python -m jittor.selftest
 ```
 
@@ -98,9 +100,9 @@ JT_USE_CUDA=1 python -m jittor.selftest
 
 ### 首次运行与缓存
 
-首次导入和首次使用算子时会编译，耗时取决于机器与工作负载；后续运行复用缓存。
+首次导入和首次使用算子时会编译 C++ 核心与算子内核（通常需 1–2 分钟，视机器与模型规模而定）；后续运行直接复用缓存。
 按启用的后端，构建过程可能下载第三方依赖。缓存也会随模型和编译配置增长，
-请为它预留磁盘空间。
+请为它预留磁盘空间（通常建议预留 2 GB 以上）。
 
 - `JITTOR_HOME`：调整缓存根位置；并行验证可用不同目录或 `cache_name` 隔离。
 - `python -m jittor_utils.preflight`：检查编译器、依赖与运行条件。
@@ -144,15 +146,23 @@ print(model(x).numpy())
 ## Torch 兼容与生态
 
 `jittor-compat` 是独立发行物，源码在本仓库的 [`compat/`](compat/)。
-使用当前分支时，在安装好核心的专用环境中执行：
+在安装好对应版本 `jittor` 的专用环境中执行：
 
 ```bash
+# PyPI 安装（正式发布后）
+python -m pip install jittor-compat
+
+# 或从本仓库源码安装
 python -m pip install -e ./compat
+
+# 部署环境级 import torch 入口并校验
+jittor-torch-shim
+jittor-torch-shim --check
 ```
 
-随后按[Torch 兼容指南](docs/compatibility/torch.md)运行训练示例；让已有应用直接
-`import torch` 的部署方式见[安装与部署](docs/compatibility/torch-shim.md)。
-真实 PyTorch 与 Jittor 的 Torch 入口应使用不同环境。
+随后按[Torch 兼容指南](docs/compatibility/torch.md)运行训练示例；在 CUDA 稳态推理或训练中，
+可通过 `torch.compile(model, mode="reduce-overhead")` 启用整步设备图捕获（详见[静态图重放](docs/development/runtime/static-graph-replay.md)）。
+详细部署与排查见[安装与部署](docs/compatibility/torch-shim.md)。真实 PyTorch 与 Jittor 的 Torch 入口应使用不同环境。
 
 vLLM、Transformers、verl 等下游集成在
 **[JittorEcosystem](https://github.com/JittorEcosystem)** 独立维护。
@@ -164,6 +174,7 @@ vLLM、Transformers、verl 等下游集成在
 
 | 你要做什么 | 从这里开始 |
 | --- | --- |
+| 了解 Jittor 2.0 升级变更与迁移清单 | [2.0 发布说明](docs/project/releases/2.0.md) |
 | 安装并训练第一个模型 | [入门指南](docs/getting-started/index.md) |
 | 系统学习原生 Jittor 或 Torch 兼容接口 | [教程目录](examples/notebooks/README.md) |
 | 查 API、设备、精度与执行机制 | [API 参考](docs/api/index.md) · [核心概念](docs/notes/index.md) |
@@ -171,7 +182,7 @@ vLLM、Transformers、verl 等下游集成在
 | 分析性能和显存 | [性能优化](docs/performance/index.md) · [基准仓库](https://github.com/JittorEcosystem/jittor-benchmark) |
 | 查看可运行示例和社区模型 | [示例](examples/README.md) · [社区项目](docs/project/community/projects.md) |
 
-完整入口：[当前分支文档](docs/index.md)。教程以 Markdown 维护，生成 notebook 的方法见
+完整入口：[Jittor 2.0 文档](docs/index.md)。教程以 Markdown 维护，生成 notebook 的方法见
 [示例说明](examples/README.md#怎么跑教程)。官网资源与历史教程见
 [Jittor 官网](https://cg.cs.tsinghua.edu.cn/jittor/)。
 

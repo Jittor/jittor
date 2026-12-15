@@ -28,6 +28,8 @@
 | `KI-EXEC-010` | 反向构图不参与流水提交 | 构反向图期间设备空闲 |
 | `KI-DIST-001` | FSDP2 扁平分片的峰值高于未分片模型 | 数值正确；省不下显存，见 `compat/tests/fsdp2/test_fsdp_memory.py` |
 | `KI-BACKEND-011` | oneDNN CPU 路径只有 float32，单次调用开销未测 | 非 float32 的 CPU 卷积/矩阵乘走通用 kernel |
+| — | 首次冷编译耗时显著高于热缓存稳态运行 | 首次导入/编译核心与大型模型需预留数分钟和 2 GB+ 缓存空间，后续复用缓存 |
+| — | 部分大模型在图捕获（`StepCapture` / `torch.compile`）或流水执行下的峰值显存高于 PyTorch | 可先用 `jt.profile()` 排查并对比 `jt.flags.auto_flush_ops = 0` 与 `runner.invalidate()` + `jt.gc()`，见[显存优化](../performance/memory-optimization.md) |
 
 ## Torch 兼容缺口
 

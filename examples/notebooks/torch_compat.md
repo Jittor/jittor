@@ -36,7 +36,8 @@ activate()                       # 第一次激活会部署并编译兼容层，
 
 import torch
 print("torch 来自:", type(torch).__module__ + "." + type(torch).__name__)
-print("torch.__version__ =", torch.__version__)
+print("torch.__version__       =", torch.__version__, "(Jittor 发行版本)")
+print("torch.__torch_version__ =", getattr(torch, "__torch_version__", "unknown"), "(模拟的目标 PyTorch API 级别)")
 ```
 
 激活有两种等价方式，选一种即可：
@@ -161,6 +162,33 @@ print(tok.decode(mdl.generate(**tok("你好", return_tensors="pt").to("cuda"),
                               max_new_tokens=16)[0], skip_special_tokens=True))
 ```
 
+在 CUDA 上运行形状稳定的推理或训练步时，还可以用 `torch.compile(..., mode="reduce-overhead")` 走 Jittor 2.0 的整步图捕获（`StepCapture` + 共享 `GraphPool`），减少逐算子 Python 派发开销：
+
+```{code-cell} ipython3
+:tags: [cuda, skip-execution]
+
+import torch
+import torch.nn as nn
+
+mlp = nn.Sequential(nn.Linear(256, 512), nn.GELU(), nn.Linear(512, 256)).cuda().eval()
+x_cuda = torch.randn(32, 256, device="cuda")
+
+# 包装步骤函数会返回 StepCapture runner（暴露 .stats / .invalidate()）；
+# 直接包装 nn.Module 则返回与 PyTorch 一致的 OptimizedModule 包装器。
+def infer_step(x):
+    return mlp(x)
+
+compiled_step = torch.compile(infer_step, mode="reduce-overhead")
+
+with torch.no_grad():
+    for _ in range(6):
+        torch.compiler.cudagraph_mark_step_begin()
+        y_cuda = compiled_step(x_cuda)
+torch.cuda.synchronize()
+print("compiled_step stats:", compiled_step.stats)
+compiled_step.invalidate()
+```
+
 已收录进验证报告的生态与对拍结论见
 [用 PyTorch API 写 Jittor](https://github.com/Jittor/jittor/blob/2.0-refactor/docs/compatibility/torch.md)。
 
@@ -173,7 +201,7 @@ print(tok.decode(mdl.generate(**tok("你好", return_tensors="pt").to("cuda"),
 | `import torch`（无激活） | 必须先 `activate()` 或设 `JITTOR_TORCH_SHIM=1`，否则 import 的是真的 PyTorch |
 | `optimizer.step()` 前手写 `zero_grad()`/`backward()` | **保持原样**，兼容层就是 PyTorch 语义 |
 | 混用原生 `jt.xxx` 与 `torch.xxx` | 尽量别混：两套前端的 Tensor/Module 类型是分开的 |
-| 依赖 `torch.cuda` 的具体版本号 | 以 `torch.__version__` 与文档为准，不要假设与官方 PyTorch 逐位相同 |
+| 依赖 PyTorch 版本号判断 | `torch.__version__` 报告已安装的 Jittor 版本；查询模拟的 PyTorch API 级别请用 `torch.__torch_version__` / `torch.version.__version__` |
 
 原生写法的对照版见 [模型定义与训练](example.md)：那边是 `execute` + `optim.step(loss)`，
 这边是 `forward` + `zero_grad/backward/step`。

@@ -55,6 +55,10 @@ jittor-torch-shim --check
 
 命令会改动当前环境的包文件，应使用为该应用准备的独立环境。安装来源、入口优先级和排查方法见[安装与部署](torch-shim.md)。
 
+## 设备图捕获（`torch.compile`）
+
+对于形状稳定的 CUDA 推理或训练步，可以使用 `torch.compile(fn, mode="reduce-overhead")` 将步骤函数包装为 `StepCapture`（支持 `.stats` 与 `.invalidate()`）走整步图捕获与共享 `GraphPool`，也可以直接包装 `nn.Module` 返回 `OptimizedModule`（`eval()` + `no_grad` 走 `GraphReplay`，`train()` + `no_grad` 走 `StepCapture`）；每步开始前按 PyTorch CUDA Graph 约定调用 `torch.compiler.cudagraph_mark_step_begin()`。启用兼容层后，`torch.__version__` 报告已安装的 Jittor 版本，模拟的目标 PyTorch API 级别通过 `torch.__torch_version__` / `torch.version.__version__` 查询。
+
 ## 设备与混合精度
 
 Jittor 的设备执行方式与原生 PyTorch 不完全相同。当前兼容层的 `cuda` 接口也可映射到 ACL 加速后端；因此 `torch.cuda.is_available()` 的结果不能单独说明芯片厂商。NPU 的具体配置与支持状态应以对应后端和集成文档为准。

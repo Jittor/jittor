@@ -55,6 +55,10 @@ jittor-torch-shim --check
 
 This writes package files into the current environment; use an environment dedicated to the application. See [installation and deployment](torch-shim.en.md) for installation sources, import precedence and troubleshooting.
 
+## Device graph capture (`torch.compile`)
+
+For shape-stable CUDA inference or training steps, `torch.compile(fn, mode="reduce-overhead")` wraps a step function in `StepCapture` (exposing `.stats` and `.invalidate()`) backed by a shared `GraphPool`, while wrapping an `nn.Module` directly returns an `OptimizedModule` (`GraphReplay` under `eval()` + `no_grad`, `StepCapture` under `train()` + `no_grad`). Call `torch.compiler.cudagraph_mark_step_begin()` at the start of each step just as with PyTorch CUDA graphs. Under `jittor-compat`, `torch.__version__` reports the installed Jittor version while `torch.__torch_version__` and `torch.version.__version__` report the targeted PyTorch API level.
+
 ## Devices and mixed precision
 
 Jittor's device execution model is not identical to PyTorch's. The compatibility frontend's `cuda` interface can also map to the ACL backend, so `torch.cuda.is_available()` alone does not identify the chip vendor. Consult the backend and integration documentation for NPU configuration and support.
