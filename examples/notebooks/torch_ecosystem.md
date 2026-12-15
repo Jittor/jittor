@@ -323,9 +323,12 @@ python -m pip install accelerate==1.10.1
 判断方法很简单：**看这个包有没有编译产物**。
 
 ```{code-block} text
-纯 Python（能用）        : transformers、diffusers、peft、mmengine、mmcv.cnn
-带 torch 链接的 .so（不能用）: mmcv.ops、flash-attn、apex、xformers
+纯 Python（能用）              : transformers、diffusers、peft、mmengine、mmcv.cnn
+带 libtorch ABI 的 .so（不能用）: 上游 PyPI 的 mmcv.ops、flash-attn、apex、xformers
+Jittor 纯 C-ABI 预编译扩展（可用）: jittor-flash-attn-cu12、jittor-tcnn-cu12、jittor-gsplat-cu12
 ```
+
+对于 FlashAttention 2、`tiny-cuda-nn` 与 `gsplat` 这三类高频重型 CUDA 扩展，Jittor 2.0 提供了无 PyTorch 依赖的纯 C-ABI 预编译 wheel，具体安装与启用方式见安装指南及对应扩展仓库说明。
 
 ### 6.2 自己掌管设备的运行时
 

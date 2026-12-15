@@ -21,6 +21,49 @@ constexpr size_t alignment = 32;
 struct VarHolder;
 struct GradCallback;
 
+template <class T>
+inline T* atomic_load_acquire_ptr(T* const* addr) noexcept {
+#ifdef _MSC_VER
+    T* val = *reinterpret_cast<T* const volatile*>(addr);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return val;
+#else
+    return __atomic_load_n(addr, __ATOMIC_ACQUIRE);
+#endif
+}
+
+template <class T>
+inline void atomic_store_release_ptr(T** addr, T* val) noexcept {
+#ifdef _MSC_VER
+    std::atomic_thread_fence(std::memory_order_release);
+    *reinterpret_cast<T* volatile*>(addr) = val;
+#else
+    __atomic_store_n(addr, val, __ATOMIC_RELEASE);
+#endif
+}
+
+// Optional backend-registered hooks notified when device storage is freed,
+// overwritten in place, or reclaimed under GC/OOM (e.g. ACL's FRACTAL_NZ
+// weight layout cache). Null when inactive, costing a single relaxed atomic
+// load on the hot path.
+using DeviceStorageInvalidateHook = void (*)(int device_id, const void* ptr, size_t bytes);
+EXTERN_LIB std::atomic<DeviceStorageInvalidateHook> device_storage_invalidate_hook;
+inline void notify_device_storage_invalidated(int device_id, const void* ptr, size_t bytes) {
+    if (PREDICT_BRANCH_NOT_TAKEN(ptr != nullptr)) {
+        if (auto fn = device_storage_invalidate_hook.load(std::memory_order_acquire))
+            fn(device_id, ptr, bytes);
+    }
+}
+EXTERN_LIB void notify_var_storage_mutated_slow(const Var* v);
+
+using DeviceStorageGcHook = bool (*)();
+EXTERN_LIB std::atomic<DeviceStorageGcHook> device_storage_gc_hook;
+inline bool notify_device_storage_gc() {
+    if (auto fn = device_storage_gc_hook.load(std::memory_order_acquire))
+        return fn();
+    return false;
+}
+
 // Autograd view provenance is independent of both graph-node liveness and the
 // weak storage writeback owner. Keeping only small policy objects here lets an
 // alias outlive its source's Python wrapper without keeping any Var alive.
@@ -124,6 +167,10 @@ struct Var final : Node {
     }
     inline void note_storage_mutation() {
         storage_version_token()->value.fetch_add(1, std::memory_order_relaxed);
+        if (PREDICT_BRANCH_NOT_TAKEN(
+                mem_ptr != nullptr
+                && device_storage_invalidate_hook.load(std::memory_order_relaxed) != nullptr))
+            notify_var_storage_mutated_slow(this);
     }
     int64 size, num;
     // A live representative of the exact-Var holder ring, or nullptr when
@@ -194,37 +241,16 @@ struct Var final : Node {
     int64 numel();
     void set_shape(NanoVector shape);
     bool alloc(Allocator* allocator);
-    inline void share_with(Var* x, int64 offset = 0) {
-        CHECK_EXIST;
-        int64 new_offset = static_cast<int64>(x->storage_offset_bytes) + offset;
-        CHECK(new_offset >= 0) << "share_with negative storage offset" << new_offset;
-        set_storage_version(x->storage_version_token());
-        share_src = x;
-        share_offset = offset;
-        storage_offset_bytes = static_cast<size_t>(new_offset);
-        int64 src_cap = x->storage_capacity_bytes;
-        if (src_cap < 0 && x->num >= 0) {
-            int64 span = x->storage_span_bytes();
-            int64 off = static_cast<int64>(x->storage_offset_bytes);
-            if (span > 0 && off >= 0 && off <= std::numeric_limits<int64>::max() - span)
-                src_cap = off + span;
-        }
-        if (src_cap >= 0 && src_cap > storage_capacity_bytes)
-            storage_capacity_bytes = src_cap;
-    }
+    void share_with(Var* x, int64 offset = 0);
     // Whether alloc() still owes this var an aliased buffer.
-    inline bool is_sharing() const { CHECK_EXIST; return share_src != nullptr; }
-    // Whether two distinct vars are members of the same established share ring.
-    inline bool shares_allocation_with(const Var* other) const {
+    inline bool is_sharing() const {
         CHECK_EXIST;
-        if (!other || other == this || !share_next) return false;
-        auto* member = share_next;
-        while (member != this) {
-            if (member == other) return true;
-            member = member->share_next;
-        }
-        return false;
+        return atomic_load_acquire_ptr(&share_src) != nullptr;
     }
+    // Synchronized read of storage_offset_bytes when an async batch may be in flight.
+    size_t current_storage_offset_bytes() const;
+    // Whether two distinct vars are members of the same established share ring.
+    bool shares_allocation_with(const Var* other) const;
 };
 
 // Maintain the share ring described above. Linking happens once, in
@@ -234,7 +260,8 @@ void share_group_link(Var* parent, Var* child);
 void share_group_unlink(Var* v);
 // Held by every change to and walk of a share ring (see var.cc).
 EXTERN_LIB std::mutex& share_ring_mutex();
-// share_group_unlink for a caller that holds share_ring_mutex().
+// share_group_link / share_group_unlink for a caller that holds share_ring_mutex().
+void share_group_link_locked(Var* parent, Var* child);
 void share_group_unlink_locked(Var* v);
 
 struct VarPtr {

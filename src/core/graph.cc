@@ -36,6 +36,32 @@ string ss_convert(T x) {
     return ss.str();
 }
 
+static std::mutex& native_var_root_mutex() {
+    static auto* mu = new std::mutex();
+    return *mu;
+}
+
+static unordered_map<Var*, int>& native_var_root_counts() {
+    static auto* counts = new unordered_map<Var*, int>();
+    return *counts;
+}
+
+void register_native_var_root(Var* v) {
+    if (!v) return;
+    std::lock_guard<std::mutex> lk(native_var_root_mutex());
+    ++native_var_root_counts()[v];
+}
+
+void unregister_native_var_root(Var* v) {
+    if (!v) return;
+    std::lock_guard<std::mutex> lk(native_var_root_mutex());
+    auto& counts = native_var_root_counts();
+    auto it = counts.find(v);
+    if (it != counts.end()) {
+        if (--it->second <= 0) counts.erase(it);
+    }
+}
+
 int64 do_graph_check() {
     vector<Node*> queue;
     unordered_map<Node*,int> visited;
@@ -48,6 +74,14 @@ int64 do_graph_check() {
     // these are not exemptions from the liveness invariant.
     for (Var* value : graph_capture_held_vars()) {
         if (0 == visited[value]++) queue.push_back(value);
+    }
+    {
+        std::lock_guard<std::mutex> lk(native_var_root_mutex());
+        for (const auto& kv : native_var_root_counts()) {
+            for (int c = 0; c < kv.second; ++c) {
+                if (0 == visited[kv.first]++) queue.push_back(kv.first);
+            }
+        }
     }
     LOGvv << "Check hold_vars size" << queue.size();
     int vhsize = queue.size();
@@ -77,9 +111,14 @@ int64 do_graph_check() {
             f ++;
         }
         for (auto* o : node->outputs()) {
-            if (o->liveness.backward.active())
+            const bool backward_withdrawn = o->is_finished()
+                && (o->is_var() || o->is_stop_grad())
+                && (!node->liveness.forward.active() || o->is_stop_grad());
+            if (o->liveness.backward.active() && !backward_withdrawn)
                 b ++;
-            if (o->liveness.pending.active() && !o->is_finished())
+            const bool propagates_pending = o->is_var()
+                || !o->op()->flag(OpFlags::_no_input_storage);
+            if (o->liveness.pending.active() && !o->is_finished() && propagates_pending)
                 p++;
         }
         // if (f>0 && b>0 && !node->is_finished()) p++;

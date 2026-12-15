@@ -155,9 +155,12 @@ static void stat_peek_bandwidth(uint64 in, uint64 out, uint64 loop, uint64& peek
     uint64 shift = std::min<uint64>(loop, 30);
     loop = 1ULL << shift;
     int warmup = std::max(loop/8, (uint64)1);
+    #ifdef HAS_ACCELERATOR
+    const bool temp_on_accelerator = temp1.allocator && temp1.allocator->is_cuda();
+    #endif
     for (int i=0; i<warmup; i++)
     #ifdef HAS_ACCELERATOR
-        if (runtime_use_cuda())
+        if (temp_on_accelerator)
             backend_copy_async(temp1.ptr, allocation_device(temp1.allocator),
                 temp2.ptr, allocation_device(temp2.allocator), size,
                 backend_stream(allocation_device(temp1.allocator), BackendStreamKind::Compute));
@@ -165,13 +168,13 @@ static void stat_peek_bandwidth(uint64 in, uint64 out, uint64 loop, uint64& peek
     #endif
             std::memcpy(temp1.ptr, temp2.ptr, size);
     #ifdef HAS_ACCELERATOR
-    if (runtime_use_cuda())
+    if (temp_on_accelerator)
         backend_synchronize(allocation_device(temp1.allocator));
     #endif
     auto start = std::chrono::high_resolution_clock::now();
     for (int i=0; i<loop; i++)
     #ifdef HAS_ACCELERATOR
-        if (runtime_use_cuda())
+        if (temp_on_accelerator)
             backend_copy_async(temp1.ptr, allocation_device(temp1.allocator),
                 temp2.ptr, allocation_device(temp2.allocator), size,
                 backend_stream(allocation_device(temp1.allocator), BackendStreamKind::Compute));
@@ -179,7 +182,7 @@ static void stat_peek_bandwidth(uint64 in, uint64 out, uint64 loop, uint64& peek
     #endif
             std::memcpy(temp1.ptr, temp2.ptr, size);
     #ifdef HAS_ACCELERATOR
-    if (runtime_use_cuda())
+    if (temp_on_accelerator)
         backend_synchronize(allocation_device(temp1.allocator));
     #endif
     auto finish = std::chrono::high_resolution_clock::now();
@@ -326,6 +329,9 @@ void Profiler::record_and_run(
         int64_t shift = std::max<int64_t>(0, std::min<int64_t>(rerun - loop, 30));
         int64 num = 1LL << shift;
 
+        #ifdef HAS_ACCELERATOR
+        const bool on_accelerator = op->executes_on_accelerator();
+        #endif
         {
             profiler_enable = 0;
             Deleter del([&]() { profiler_enable = 1;});
@@ -334,7 +340,7 @@ void Profiler::record_and_run(
                 jit_entry(op);
             }
             #ifdef HAS_ACCELERATOR
-            if (runtime_use_cuda())
+            if (on_accelerator)
                 backend_synchronize({accelerator_backend_id(), current_device()});
             #endif
         }
@@ -344,7 +350,7 @@ void Profiler::record_and_run(
             jit_entry(op);
         }
         #ifdef HAS_ACCELERATOR
-        if (runtime_use_cuda())
+        if (on_accelerator)
             backend_synchronize({accelerator_backend_id(), current_device()});
         #endif
         auto finish = std::chrono::high_resolution_clock::now();

@@ -1478,17 +1478,17 @@ PyObject* try_collect_module_params(PyObject* root, bool recurse,
 
         PyObject* buffer_names = PyDict_GetItem(d, k_buffer_names);
         if (buffer_names) {
-            if (!PySet_CheckExact(buffer_names)) Py_RETURN_NONE;
+            if (Py_TYPE(buffer_names) != &PySet_Type) Py_RETURN_NONE;
             if (PySet_GET_SIZE(buffer_names) == 0) buffer_names = nullptr;
         }
         PyObject* non_param_names = PyDict_GetItem(d, k_non_param_names);
         if (non_param_names) {
-            if (!PySet_CheckExact(non_param_names)) Py_RETURN_NONE;
+            if (Py_TYPE(non_param_names) != &PySet_Type) Py_RETURN_NONE;
             if (PySet_GET_SIZE(non_param_names) == 0) non_param_names = nullptr;
         }
         PyObject* param_names = PyDict_GetItem(d, k_param_names);
         if (param_names) {
-            if (!PySet_CheckExact(param_names)) Py_RETURN_NONE;
+            if (Py_TYPE(param_names) != &PySet_Type) Py_RETURN_NONE;
             if (PySet_GET_SIZE(param_names) == 0) param_names = nullptr;
         }
 

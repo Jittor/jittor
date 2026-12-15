@@ -9,8 +9,8 @@
 namespace jittor {
 struct Op;
 
-std::string acl_getitem_unsupported_reason(Op* op);
-std::string acl_setitem_unsupported_reason(Op* op);
+std::string acl_getitem_unsupported_reason(Op* op, bool check_storage = true);
+std::string acl_setitem_unsupported_reason(Op* op, bool check_storage = true);
 void exec_native_acl_getitem(Op* op);
 void exec_native_acl_setitem(Op* op);
 

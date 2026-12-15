@@ -6,15 +6,19 @@
 // ***************************************************************
 #include <algorithm>
 #include "ops/composite/transpose_op.h"
+#include "ops/composite/mapped_matmul_op.h"
+#include "ops/composite/reshape_op.h"
 #include "ops/layout_propagation.h"
 #include "core/var.h"
 #include "ops/op_register.h"
 #include "ops/composite/op_capability.h"
 #include "runtime/device.h"
+#include "runtime/float32_precision.h"
 
 namespace jittor {
 
 #ifndef JIT
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 static auto make_transpose = op_constructor<VarPtr, Var*, NanoVector>("transpose");
 
 DEFINE_FLAG(int, transpose_storage_view, 0,
@@ -99,6 +103,77 @@ TransposeOp::TransposeOp(Var* x, NanoVector axes_) : x(x), axes(axes_) {
         auto dense = contiguous_storage(x);
         forward(make_transpose(dense, axes));
         return;
+    }
+    // Algebraic transpose-of-GEMM fold: (op(A) @ op(B))^T == op(B)^T @ op(A)^T.
+    // When trans_a != trans_b, swapping operands and inverting both flags keeps
+    // !(trans_a && trans_b) valid for MappedMatmulOp and removes the transpose
+    // kernel altogether (e.g. backward of K.transpose(-1, -2) in attention).
+    // Skip when a live Python holder owns the intermediate under grad so
+    // `jt.grad(y, intermediate)` still sees a path to it.
+    if (!as_view && runtime_use_cuda() && x->num > 0 && x->is_contiguous()
+            && axes.size() == xdim && xdim >= 2 && !x->is_finished() && x->input()) {
+        bool swaps_last2 = (axes[xdim - 2] == (int)xdim - 1 && axes[xdim - 1] == (int)xdim - 2);
+        for (uint j = 0; swaps_last2 && j + 2 < xdim; ++j)
+            if (axes[j] != (int)j) swaps_last2 = false;
+        if (swaps_last2) {
+            Var* mm_var = x;
+            bool via_reshape = false;
+            if (auto* rop = dynamic_cast<ReshapeOp*>(x->input())) {
+                Var* src = rop->x;
+                if (src && !src->is_finished() && src->is_contiguous()
+                        && src->shape.size() >= 2 && src->dtype() == x->dtype()
+                        && src->is_stop_grad() == x->is_stop_grad()
+                        && src->shape[src->shape.size() - 2] == x->shape[xdim - 2]
+                        && src->shape[src->shape.size() - 1] == x->shape[xdim - 1]
+                        && x->_outputs.empty()) {
+                    mm_var = src;
+                    via_reshape = true;
+                }
+            }
+            auto* mm = (!mm_var->is_finished() && mm_var->input())
+                ? dynamic_cast<MappedMatmulOp*>(mm_var->input()) : nullptr;
+            const bool holder_safe = runtime_flag_no_grad() || x->is_stop_grad()
+                || (mm_var->holder == nullptr && x->holder == nullptr);
+            const bool single_consumer = via_reshape
+                ? (mm_var->_outputs.size() == 1 && x->_outputs.empty())
+                : mm_var->_outputs.empty();
+            if (mm && holder_safe && single_consumer
+                    && mm->bias.empty() && (mm->trans_a != mm->trans_b)
+                    && mm->a->num > 0 && mm->b->num > 0
+                    && mm->a->is_contiguous() && mm->b->is_contiguous()
+                    && mm->a->dtype() == x->dtype() && mm->b->dtype() == x->dtype()
+                    && mm->a->placement == mm->b->placement
+                    && mm->a->placement == mm_var->placement
+                    && !mm_var->flag(VarFlags::_requires_grad_disabled)
+                    && !x->flag(VarFlags::_requires_grad_disabled)
+                    && !mm->a->flag(VarFlags::_requires_grad_disabled)
+                    && !mm->b->flag(VarFlags::_requires_grad_disabled)
+                    && !mm_var->grad_hook && !x->grad_hook
+                    && (runtime_flag_no_grad()
+                        || mm_var->is_stop_grad() == (mm->a->is_stop_grad() && mm->b->is_stop_grad()))) {
+                static auto make_mapped_matmul =
+                    op_constructor<VarPtr, Var*, Var*, bool, bool, bool, vector<Var*>&&>("mapped_matmul");
+                VarPtr folded;
+                {
+                    Float32PrecisionScope prec_scope(mm->float32_precision);
+                    folded = make_mapped_matmul(
+                        mm->b, mm->a, !mm->trans_b, !mm->trans_a,
+                        mm->allow_reduced_precision, {});
+                    if (auto* fmm = dynamic_cast<MappedMatmulOp*>(folded->input()))
+                        fmm->constructed_no_grad = mm->constructed_no_grad;
+                }
+                if (via_reshape) {
+                    static auto make_reshape =
+                        op_constructor<VarPtr, Var*, NanoVector>("reshape");
+                    NanoVector out_shape;
+                    for (uint j = 0; j < xdim; ++j)
+                        out_shape.push_back(x->shape[axes[j]]);
+                    folded = make_reshape(folded, out_shape);
+                }
+                forward(folded);
+                return;
+            }
+        }
     }
     // Axes that stay adjacent and in order are one axis to every transpose
     // kernel, and unit axes none: each kernel below pays per-element index

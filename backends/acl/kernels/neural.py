@@ -1,6 +1,8 @@
 """ACL neural-network kernels without Module or facade replacement."""
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
+import ctypes
+import os
 from numbers import Integral
 
 import jittor as jt
@@ -10,14 +12,14 @@ from .ops.bmm_op import BmmACL
 from .ops.cross_entropy_loss_op import CrossEntropyLossACL
 from .ops.gelu_op import GeluACL
 from .ops.grid_sample_op import GridSampler2DACL
-from .ops.matmul_op import MatmulACL
+from .ops.matmul_op import LinearBiasACL, MatmulACL
 from .ops.upsample_op import UpsampleNearest2dACL, UpsampleBicubic2dACL, UpsampleBilinear2dACL
 from .ops.relu_op import ReLUACL, LeakyReLUACL
 from .ops.silu_op import SiLUACL, SwishACL, SwiGluACL
 from .ops.softmax_op import SoftmaxACL
 from .ops.pool_op import PoolACL, AdaptiveAvgPool2dACL
 from .ops.rope_op import RotaryPositionEmbeddingACL
-from ._soc import soc_name, allow_reduced_precision
+from ._soc import soc_name, allow_reduced_precision, supports_bfloat16, supports_fp32_cube
 
 
 #: Dtype sets the decline guards below test membership in. A Var's dtype is a
@@ -39,10 +41,69 @@ def _dtype_in(value, names):
     return str(dtype) in names or _jittor_dtype_name(dtype) in names
 
 
+_CE_SANITIZE_AVAILABLE = None
+
+
+def _ce_sanitize_available():
+    """Probe and pre-warm the C++ AscendC CE target sanitizer on the caller thread.
+
+    Returns False cleanly if ccec/toolchain/dlopen is unavailable or when
+    ACL_CE_SANITIZE_ASCENDC=0 is set, so cross_entropy_loss_acl falls back to
+    the pure-ACLNN path instead of aborting inside CrossEntropyLossOpRunner.
+    """
+    global _CE_SANITIZE_AVAILABLE
+    if os.environ.get("ACL_CE_SANITIZE_ASCENDC") == "0":
+        return False
+    if _CE_SANITIZE_AVAILABLE is not None:
+        return _CE_SANITIZE_AVAILABLE
+    ok = False
+    try:
+        core_path = getattr(getattr(jt, "core", None), "__file__", None)
+        if core_path:
+            fn = getattr(ctypes.CDLL(core_path), "jt_acl_ce_sanitize_available", None)
+            if fn is not None:
+                fn.restype = ctypes.c_int
+                ok = bool(fn())
+    except Exception:
+        ok = False
+    _CE_SANITIZE_AVAILABLE = ok
+    return ok
+
+
+def _is_real_runner(cls, suffix):
+    return isinstance(cls, type) and getattr(cls, "__module__", "").endswith(suffix)
+
+
+_ORIG_MATMUL_ACL = MatmulACL if _is_real_runner(MatmulACL, ".matmul_op") else None
+_MATMUL_ACL_FALSE = None
+_MATMUL_ACL_TRUE = None
+_MATMUL_ACL_TRANS_A = None
+_ORIG_LINEAR_BIAS_ACL = LinearBiasACL if _is_real_runner(LinearBiasACL, ".matmul_op") else None
+_LINEAR_BIAS_ACL = None
+_ORIG_CONV_ACL = ConvACL if _is_real_runner(ConvACL, ".conv_op") else None
+_CONV_ACL = None
+_ORIG_RELU_ACL = ReLUACL if _is_real_runner(ReLUACL, ".relu_op") else None
+_RELU_ACL = None
+_ORIG_GELU_ACL = GeluACL if _is_real_runner(GeluACL, ".gelu_op") else None
+_GELU_ACL = None
+_ORIG_SOFTMAX_ACL = SoftmaxACL if _is_real_runner(SoftmaxACL, ".softmax_op") else None
+_SOFTMAX_TRY_FAST = getattr(_ORIG_SOFTMAX_ACL, "_try_fast", None)
+_ORIG_CROSS_ENTROPY_ACL = CrossEntropyLossACL if _is_real_runner(CrossEntropyLossACL, ".cross_entropy_loss_op") else None
+_CROSS_ENTROPY_ACL = None
+_ORIG_POOL_ACL = PoolACL if _is_real_runner(PoolACL, ".pool_op") else None
+
+
 def conv_acl(
     x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1, *, _depthwise_fast_path=True
 ):
-    return ConvACL()(x, weight, bias, stride, padding, dilation, groups)
+    global _CONV_ACL
+    if ConvACL is _ORIG_CONV_ACL:
+        runner = _CONV_ACL
+        if runner is None:
+            runner = _CONV_ACL = ConvACL()
+    else:
+        runner = ConvACL()
+    return runner(x, weight, bias, stride, padding, dilation, groups)
 
 
 def conv3d_acl(x, weight, stride=1, padding=0, dilation=1, groups=1):
@@ -99,9 +160,67 @@ def conv_transpose2d_acl(x, weight, bias, stride, padding, output_padding,
 
 
 def bmm_acl(x1, x2, trans_a=False, trans_b=False):
-    if trans_a:
+    if trans_a and trans_b:
         x1 = _transpose_last_two(x1)
+        return BmmACL(True)(x1, x2)
+    if trans_a:
+        return BmmACL(False, True)(x1, x2)
     return BmmACL(trans_b)(x1, x2)
+
+
+def linear_bias_supported(x, weight, bias):
+    if (
+        not isinstance(x, jt.Var)
+        or not isinstance(weight, jt.Var)
+        or not isinstance(bias, jt.Var)
+        or getattr(jt.flags, "amp_reg", 0)
+    ):
+        return False
+    x_shape = x.shape
+    w_shape = weight.shape
+    b_shape = bias.shape
+    if (
+        len(x_shape) < 1
+        or len(w_shape) != 2
+        or len(b_shape) != 1
+        or b_shape[0] != w_shape[0]
+        or x_shape[-1] != w_shape[1]
+        or w_shape[0] <= 0
+        or w_shape[1] <= 0
+    ):
+        return False
+    for size in x_shape:
+        if size <= 0:
+            return False
+    dt = str(x.dtype)
+    if dt not in _F16_F32_BF16:
+        dt = _jittor_dtype_name(x.dtype)
+        if dt not in _F16_F32_BF16:
+            return False
+    if str(weight.dtype) != dt and _jittor_dtype_name(weight.dtype) != dt:
+        return False
+    if str(bias.dtype) != dt and _jittor_dtype_name(bias.dtype) != dt:
+        return False
+    if dt == "bfloat16" and not supports_bfloat16():
+        return False
+    if dt == "float32" and not (supports_fp32_cube() or allow_reduced_precision()):
+        return False
+    return (
+        x._storage_is_contiguous()
+        and weight._storage_is_contiguous()
+        and bias._storage_is_contiguous()
+    )
+
+
+def linear_bias_acl(x, weight, bias):
+    global _LINEAR_BIAS_ACL
+    if LinearBiasACL is _ORIG_LINEAR_BIAS_ACL:
+        runner = _LINEAR_BIAS_ACL
+        if runner is None:
+            runner = _LINEAR_BIAS_ACL = LinearBiasACL()
+    else:
+        runner = LinearBiasACL()
+    return runner(x, weight, bias)
 
 
 def grid_sample_supported(input, grid, mode="bilinear", padding_mode="zeros", align_corners=False):
@@ -119,19 +238,40 @@ def grid_sample_acl(input, grid, mode="bilinear", padding_mode="zeros", align_co
 
 
 def matmul_acl(x1, x2, trans_a=False, trans_b=False):
+    global _MATMUL_ACL_FALSE, _MATMUL_ACL_TRUE, _MATMUL_ACL_TRANS_A
+    if trans_a and not trans_b and x1.ndim >= 2 and x2.ndim >= 2:
+        if MatmulACL is _ORIG_MATMUL_ACL:
+            runner = _MATMUL_ACL_TRANS_A
+            if runner is None:
+                runner = _MATMUL_ACL_TRANS_A = MatmulACL(False, True)
+        else:
+            runner = MatmulACL(False, True)
+        return runner(x1, x2)
     if trans_a:
         x1 = _transpose_last_two(x1)
     if trans_b:
-        return MatmulACL(True)(x1, x2)
+        if MatmulACL is _ORIG_MATMUL_ACL:
+            runner = _MATMUL_ACL_TRUE
+            if runner is None:
+                runner = _MATMUL_ACL_TRUE = MatmulACL(True)
+        else:
+            runner = MatmulACL(True)
+        return runner(x1, x2)
+    if MatmulACL is _ORIG_MATMUL_ACL:
+        runner = _MATMUL_ACL_FALSE
+        if runner is None:
+            runner = _MATMUL_ACL_FALSE = MatmulACL()
+    else:
+        runner = MatmulACL()
     if x1.ndim == 1 and x2.ndim == 1:
-        return MatmulACL()(x1.reshape((1, -1)), x2.reshape((-1, 1))).reshape((1,))
+        return runner(x1.reshape((1, -1)), x2.reshape((-1, 1))).reshape((1,))
     if x1.ndim == 1:
         output_shape = x2.shape[:-2] + x2.shape[-1:]
-        return MatmulACL()(x1.reshape((1, -1)), x2).reshape(output_shape)
+        return runner(x1.reshape((1, -1)), x2).reshape(output_shape)
     if x2.ndim == 1:
         output_shape = x1.shape[:-1]
-        return MatmulACL()(x1, x2.reshape((-1, 1))).reshape(output_shape)
-    return MatmulACL()(x1, x2)
+        return runner(x1, x2.reshape((-1, 1))).reshape(output_shape)
+    return runner(x1, x2)
 
 
 def _transpose_last_two(x):
@@ -186,7 +326,14 @@ def resize_acl(input, size, mode="nearest", align_corners=False, tf_mode=False):
 
 
 def relu(x, inplace=False):
-    return ReLUACL()(x)
+    global _RELU_ACL
+    if ReLUACL is _ORIG_RELU_ACL:
+        runner = _RELU_ACL
+        if runner is None:
+            runner = _RELU_ACL = ReLUACL()
+    else:
+        runner = ReLUACL()
+    return runner(x)
 
 
 def leaky_relu(x, scale=0.01, inplace=False):
@@ -195,6 +342,7 @@ def leaky_relu(x, scale=0.01, inplace=False):
 
 def gelu_acl(x, approximate="none"):
     """CANN V2 preserves the requested exact or tanh algorithm and its gradient."""
+    global _GELU_ACL
     if approximate not in ("none", "tanh"):
         return None
     if isinstance(x, jt.Var) and _dtype_in(x, _F16_F32_BF16):
@@ -202,7 +350,13 @@ def gelu_acl(x, approximate="none"):
         # to the FP16/FP32 algorithms verified on the real ACL device.
         if approximate == "tanh" and _dtype_in(x, ("bfloat16",)):
             return None
-        return GeluACL()(x, approximate)
+        if GeluACL is _ORIG_GELU_ACL:
+            runner = _GELU_ACL
+            if runner is None:
+                runner = _GELU_ACL = GeluACL()
+        else:
+            runner = GeluACL()
+        return runner(x, approximate)
     return None
 
 
@@ -235,6 +389,32 @@ def cross_entropy_loss_acl(output, target, weight=None, ignore_index=None,
     target = target.reshape((-1,))
     if int(target.shape[0]) != int(output.shape[0]):
         return None
+
+    global _CROSS_ENTROPY_ACL
+    if (
+        CrossEntropyLossACL is _ORIG_CROSS_ENTROPY_ACL
+        and _ce_sanitize_available()
+        and (ignore_index is None or isinstance(ignore_index, Integral))
+        and int(output.shape[0]) <= 0x7FFFFFFF
+    ):
+        ignore_val = -1
+        if ignore_index is not None:
+            ign = int(ignore_index)
+            if 0 <= ign < classes:
+                ignore_val = ign
+        runner = _CROSS_ENTROPY_ACL
+        if runner is None:
+            runner = _CROSS_ENTROPY_ACL = CrossEntropyLossACL()
+        raw_loss, target_weight, denom = runner.sanitized(output, target, ignore_val)
+        loss = raw_loss * target_weight
+        if reduction == "sum":
+            return loss.sum()
+        if reduction == "mean":
+            loss_sum = loss.sum()
+            if denom.shape != loss_sum.shape:
+                denom = denom.reshape(loss_sum.shape)
+            return loss_sum / denom
+        return loss.reshape(target_shape)
 
     # jittor gives an out-of-range label -- and one equal to ignore_index --
     # weight zero and keeps it out of the mean's denominator. aclnnCrossEntropy
@@ -293,6 +473,10 @@ def softmax_acl(x, log=False, zero_all_neg_inf=False, dim=None):
         m = jt.max(x, dim, keepdims=True)
         shifted = x - m
         return shifted - jt.log(jt.exp(shifted).sum(dim, keepdims=True))
+    if SoftmaxACL is _ORIG_SOFTMAX_ACL and _SOFTMAX_TRY_FAST is not None:
+        fast = _SOFTMAX_TRY_FAST(x, dim)
+        if fast is not None:
+            return fast
     return SoftmaxACL()(x, dim)
 
 

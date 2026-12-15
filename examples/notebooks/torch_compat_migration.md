@@ -51,7 +51,8 @@ print("一致 ✅")
 
 ```{code-cell} ipython3
 print("torch.is_tensor(jt.array([1.0])) =", torch.is_tensor(jt.array([1.0])))
-print("torch.__version__ =", torch.__version__, "（这是 Jittor 的实现，不是真 PyTorch）")
+print("torch.__version__       =", torch.__version__, "（已安装的 Jittor 版本）")
+print("torch.__torch_version__ =", getattr(torch, "__torch_version__", "unknown"), "（目标 PyTorch API 级别）")
 ```
 
 这就是「别混用」的含义——在同一个模型里一半用 `jt.nn`、一半用 `torch.nn`，类型对不上。

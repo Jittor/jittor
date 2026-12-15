@@ -58,6 +58,17 @@ struct BackendExecutionPolicy {
     // its readers. A backend admits this when overlapping fresh submissions
     // with graph construction pays for those extra materializations.
     bool async_admits_grad = false;
+    // Releasing a raw segment back to the backend forces a full device
+    // synchronize (ACL's `aclrtFree` does not wait for queued kernels, so
+    // its raw free drains the device first). Speculative pool trimming on
+    // growth would stall the pipeline on every freed segment; only OOM
+    // retries and explicit `gc()` return cached segments when set.
+    bool raw_free_is_synchronous = false;
+    // True when `BackendStreamKind::Compute` resolves to a per-thread stream
+    // (such as CUDA's `cudaStreamPerThread`) that requires explicit event
+    // handoffs when another thread enters the executor. False when all
+    // threads share one in-order compute stream per device (such as ACL).
+    bool per_thread_compute_stream = true;
 };
 
 // The registry copies this versioned table; callback code and allocator pools
@@ -133,6 +144,10 @@ struct BackendOps {
     void* (*graph_capture_end)(int) = nullptr;
     void (*graph_launch)(void*, int) = nullptr;
     void (*graph_release)(void*, int) = nullptr;
+    // Optional preflight: return true when `op` may trigger a host fallback on
+    // this backend, so the async worker and single-op accelerator fast path
+    // leave it to the main-thread execution path.
+    bool (*op_may_fallback)(Op*) = nullptr;
     BackendExecutionPolicy execution;
 };
 

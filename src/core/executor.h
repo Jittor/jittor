@@ -66,8 +66,11 @@ struct Executor {
     // restarts; a nested batch overwrites it for its parent.
     bool last_is_cuda = false;
     // `may_defer`: an auto-flush, which may run on the worker thread and return
-    // before it is done (runtime/async_exec.h).
-    void run_sync(vector<Var*> vars, bool device_sync, bool weak_sync=true, bool may_defer=false);
+    // before it is done (runtime/async_exec.h). `defer_only`: skip execution
+    // rather than running synchronously on the calling thread if the plan
+    // cannot run on the async worker.
+    void run_sync(vector<Var*> vars, bool device_sync, bool weak_sync=true,
+                  bool may_defer=false, bool defer_only=false);
     // Submit from a Python return boundary. `force` is the explicit API;
     // otherwise lazy/eager/auto-flush flags retain their scheduling policy.
     // *When* to submit is the pipeline's decision and its state lives there
@@ -79,6 +82,22 @@ struct Executor {
     // worker thread (runtime/async_exec.h), once `async_flush_ops` operators
     // are pending.
     void flush_at_module_boundary();
+    // Called on entry to `grad(loss, ...)` on non-fusing backends whose async
+    // worker admits training forwards: hands the remaining forward graph up to
+    // `loss` to the worker while the calling thread constructs the backward.
+    void flush_before_grad(Var* loss);
+    // Called by Optimizer.backward before `grad(loss, grad_targets)`: syncs
+    // `grad_targets` and, on non-fusing backends whose async worker admits
+    // training, defers `[grad_targets, loss]` to the worker so backward graph
+    // construction overlaps with forward execution.
+    void sync_before_backward(vector<Var*> grad_targets, Var* loss);
+    // Called at Optimizer.post_step on non-fusing backends whose async worker
+    // admits training: if the worker is idle, hands the backward + optimizer
+    // update graph to the worker so it overlaps with the next step's forward.
+    void flush_after_step(vector<Var*> params);
+    // Non-blocking flush of pending non-kept, non-elementwise holder roots
+    // (used by GraphReplay so post-replay ops do not pin large replay outputs).
+    void flush_pending_non_kept();
 
     inline Allocation alloc_temp(size_t size) {
         return Allocation(temp_allocator, size);
@@ -86,6 +105,12 @@ struct Executor {
 };
 
 EXTERN_LIB Executor& runtime_executor();
+
+// @pyjt(_flush_at_module_boundary)
+void flush_at_module_boundary_entry();
+
+// @pyjt(_flush_pending_non_kept)
+void flush_pending_non_kept_entry();
 
 Op* load_fused_op(FusedOp& fused_op, vector<int>& fuse_ops, vector<Op*>& ops, int ll, int rr, int64 tt);
     

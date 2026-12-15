@@ -17,7 +17,7 @@ ReinterpretViewOp::ReinterpretViewOp(Var* x, NanoVector shape, NanoString dtype)
     set_flag(OpFlags::_cuda);
     set_flag(OpFlags::_manual_set_vnbb);
     USER_CHECK(dtype.is_dtype()) << "reinterpret_view expects dtype, got" << dtype;
-    USER_CHECK(x->storage_offset_bytes % dtype.dsize() == 0)
+    USER_CHECK(x->current_storage_offset_bytes() % dtype.dsize() == 0)
         << "reinterpret_view requires an aligned storage offset";
     y = create_output(nullptr, dtype);
 }

@@ -27,11 +27,13 @@ Once installed in the active environment, Jittor automatically discovers `jittor
 
 ## Choose an installation source
 
-To use a published release:
+To use a published release (until 2.0 is uploaded to PyPI, PyPI still serves 1.3.x; use the source checkout commands below for this branch's 2.0 implementation):
 
 ```bash
 python -m pip install jittor
 ```
+
+> Existing projects relying on legacy 1.x native semantics should pin `python -m pip install "jittor<2"` before 2.0 lands on PyPI; see the [Jittor 2.0 release notes](../project/releases/2.0.en.md).
 
 To use the implementation described by this branch's documentation, run this from an existing repository checkout:
 
@@ -176,11 +178,19 @@ python tools/release/build_gsplat_wheel.py \
 
 ## Add Torch compatibility when needed
 
-`jittor-compat` is a separate distribution. For this checkout, install both projects from the repository root in a new dedicated environment:
+`jittor-compat` is a separate distribution. Install matching core and compatibility packages in a new dedicated environment:
 
 ```bash
+# From PyPI (once published)
+python -m pip install jittor jittor-compat
+
+# Or from a repository checkout
 python -m pip install --config-settings editable_mode=compat -e .
 python -m pip install -e ./compat
+
+# Deploy the environment-wide torch entry point and verify
+jittor-torch-shim
+jittor-torch-shim --check
 ```
 
 The compatibility package provides the `torch` entry point. Keep genuine PyTorch in a separate environment because both runtimes use that module name. Matching wheels declare their core version requirements in package metadata. Continue with the [Torch compatibility guide](../compatibility/torch.en.md).

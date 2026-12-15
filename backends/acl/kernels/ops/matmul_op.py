@@ -37,9 +37,19 @@ def _allow_reduced_precision():
     return allow_reduced_precision()
 
 
-def mapped_matmul(x1, x2, trans_a=False, trans_b=False):
+def mapped_matmul(x1, x2, trans_a=False, trans_b=False, bias=None):
+    # BatchMatMulOpRunner collapses leading batch axes past rank 3 into a
+    # rank-3 descriptor; non-contiguous rank>3 views cannot have their batch
+    # strides folded in place, so materialize them before dispatch.
+    if x1.ndim > 3 and not x1._storage_is_contiguous():
+        x1 = x1.contiguous()
+    if x2.ndim > 3 and not x2._storage_is_contiguous():
+        x2 = x2.contiguous()
+    if bias is None:
+        return jt.core.ops.mapped_matmul(x1, x2, trans_a, trans_b,
+                                         _allow_reduced_precision())
     return jt.core.ops.mapped_matmul(x1, x2, trans_a, trans_b,
-                                     _allow_reduced_precision())
+                                     _allow_reduced_precision(), [bias])
 
 
 def align_operands(x1, x2):
@@ -78,14 +88,15 @@ def align_operands(x1, x2):
 
 
 class MatmulACL:
-    def __init__(self, trans_x2=False):
+    def __init__(self, trans_x2=False, trans_x1=False):
         self.trans_x2 = trans_x2
+        self.trans_x1 = trans_x1
 
     def __call__(self, x1, x2):
         return self.execute(x1, x2)
 
     def execute(self, x1, x2):
-        if x1.ndim > 2 and x2.ndim == 2:
+        if not self.trans_x1 and x1.ndim > 2 and x2.ndim == 2:
             # A stack of matrices times one matrix is a single 2-D product
             # over the flattened stack: one GEMM rather than a batch of them,
             # and both reshapes are views.
@@ -93,7 +104,21 @@ class MatmulACL:
             out = mapped_matmul(flat, x2, False, self.trans_x2)
             return out.reshape(list(x1.shape[:-1]) + [out.shape[-1]])
         x1, x2 = align_operands(x1, x2)
-        return mapped_matmul(x1, x2, False, self.trans_x2)
+        return mapped_matmul(x1, x2, self.trans_x1, self.trans_x2)
+
+
+class LinearBiasACL:
+    """Fused Linear + 1-D bias via MappedMatmulOp (aclnnAddmm)."""
+
+    def __call__(self, x, weight, bias):
+        ndim = x.ndim
+        if ndim == 2:
+            return mapped_matmul(x, weight, False, True, bias)
+        if ndim == 1:
+            return mapped_matmul(x.reshape((1, x.shape[0])), weight, False, True, bias).reshape((weight.shape[0],))
+        flat = x.reshape((-1, x.shape[-1]))
+        out = mapped_matmul(flat, weight, False, True, bias)
+        return out.reshape(list(x.shape[:-1]) + [weight.shape[0]])
 
 
 class PackedMatmulACL:
@@ -103,4 +128,4 @@ class PackedMatmulACL:
         return jt.core.ops.mapped_packed_matmul(x, packed_weight, in_features, out_features)
 
 
-__all__ = ["MatmulACL", "PackedMatmulACL", "align_operands", "mapped_matmul"]
+__all__ = ["LinearBiasACL", "MatmulACL", "PackedMatmulACL", "align_operands", "mapped_matmul"]

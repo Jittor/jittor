@@ -126,6 +126,12 @@ Tapes::Tapes(
     // as ordinary Ops. In particular a publicly trainable, unrecorded view
     // must not acquire an input edge just because another taped input has one.
     init();
+    // Clear _must_stay_pending on output tapes only after Tapes is fully wired
+    // and initialized so an exception above leaves them protected from early flush.
+    for (int i=0; i<taped_outputs.size(); i++) {
+        if (auto* op = taped_outputs[i]->var->input())
+            op->set_flag(OpFlags::_must_stay_pending, 0);
+    }
     // stop grad for input and output
     for (int i=0; i<taped_inputs.size(); i++) {
         taped_inputs[i]->var->set_stop_grad();
@@ -162,6 +168,7 @@ Tapes::Tapes(
 
     add_inputs(raw_inputs);
     init();
+    op->set_flag(OpFlags::_must_stay_pending, 0);
     taped_output->var->input()->inputs().front()->set_stop_grad();
 }
 

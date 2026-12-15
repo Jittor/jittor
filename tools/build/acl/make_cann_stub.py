@@ -34,11 +34,15 @@ typedef int aclnnStatus;
 typedef void *aclrtStream;
 typedef void *aclrtEvent;
 typedef void *aclrtContext;
+typedef void *aclmdlRI;
 typedef void (*aclrtCallback)(void *userData);
 typedef enum { ACL_CALLBACK_NO_BLOCK = 0, ACL_CALLBACK_BLOCK = 1 } aclrtCallbackBlockType;
+typedef enum { ACL_MODEL_RI_CAPTURE_MODE_GLOBAL = 0, ACL_MODEL_RI_CAPTURE_MODE_THREAD_LOCAL = 1, ACL_MODEL_RI_CAPTURE_MODE_RELAXED = 2 } aclmdlRICaptureMode;
+typedef enum { ACL_OPT_DETERMINISTIC = 0 } aclrtSysParamOpt;
 
 #define ACL_SUCCESS 0
 #define ACL_ERROR_NONE 0
+#define ACL_EVENT_SYNC 0x04
 #define ACL_EVENT_TIME_LINE 0x08
 #define ACL_DDR_MEM 0
 
@@ -51,7 +55,8 @@ typedef enum {
 
 typedef enum {
     ACL_FORMAT_UNDEFINED = -1, ACL_FORMAT_NCHW = 0, ACL_FORMAT_NHWC = 1,
-    ACL_FORMAT_ND = 2, ACL_FORMAT_NC1HWC0 = 3, ACL_FORMAT_NCDHW = 30,
+    ACL_FORMAT_ND = 2, ACL_FORMAT_NC1HWC0 = 3, ACL_FORMAT_FRACTAL_NZ = 29,
+    ACL_FORMAT_NCDHW = 30,
 } aclFormat;
 
 typedef enum {
@@ -59,7 +64,7 @@ typedef enum {
     ACL_MEMCPY_DEVICE_TO_HOST = 2, ACL_MEMCPY_DEVICE_TO_DEVICE = 3,
 } aclrtMemcpyKind;
 
-typedef enum { ACL_MEM_MALLOC_HUGE_FIRST = 0, ACL_MEM_MALLOC_NORMAL_ONLY = 2 } aclrtMemMallocPolicy;
+typedef enum { ACL_MEM_MALLOC_HUGE_FIRST = 0, ACL_MEM_MALLOC_NORMAL_ONLY = 2, ACL_MEM_MALLOC_HUGE_FIRST_P2P = 4 } aclrtMemMallocPolicy;
 
 struct aclTensor; struct aclScalar; struct aclIntArray; struct aclFloatArray;
 struct aclBoolArray; struct aclTensorList; struct aclScalarList; struct aclOpExecutor;
@@ -67,6 +72,10 @@ struct aclBoolArray; struct aclTensorList; struct aclScalarList; struct aclOpExe
 aclTensor *aclCreateTensor(const int64_t *viewDims, uint64_t viewDimsNum, aclDataType dataType,
                            const int64_t *stride, int64_t offset, aclFormat format,
                            const int64_t *storageDims, uint64_t storageDimsNum, void *addr);
+aclError aclInitTensor(aclTensor *tensor, const int64_t *viewDims, uint64_t viewDimsNum,
+                       aclDataType dataType, const int64_t *stride, int64_t offset,
+                       aclFormat format, const int64_t *storageDims, uint64_t storageDimsNum,
+                       void *addr);
 int aclDestroyTensor(const aclTensor *tensor);
 aclScalar *aclCreateScalar(void *value, aclDataType dataType);
 int aclDestroyScalar(const aclScalar *scalar);
@@ -84,6 +93,7 @@ int aclSetTensorAddr(aclOpExecutor *executor, int index, aclTensor *tensor, void
 
 const char *aclGetRecentErrMsg();
 const char *aclGetErrorMessage(aclError code);
+const char *aclrtGetSocName();
 aclError aclrtMalloc(void **devPtr, size_t size, aclrtMemMallocPolicy policy);
 aclError aclrtFree(void *devPtr);
 aclError aclrtMemcpy(void *dst, size_t destMax, const void *src, size_t count, aclrtMemcpyKind kind);
@@ -100,12 +110,21 @@ aclError aclrtResetDevice(int32_t deviceId);
 aclError aclrtSynchronizeDevice();
 aclError aclrtCreateEvent(aclrtEvent *event);
 aclError aclrtCreateEventWithFlag(aclrtEvent *event, uint32_t flag);
+aclError aclrtCreateEventExWithFlag(aclrtEvent *event, uint32_t flag);
 aclError aclrtDestroyEvent(aclrtEvent event);
 aclError aclrtRecordEvent(aclrtEvent event, aclrtStream stream);
 aclError aclrtStreamWaitEvent(aclrtStream stream, aclrtEvent event);
 aclError aclrtSynchronizeEvent(aclrtEvent event);
 aclError aclrtEventElapsedTime(float *ms, aclrtEvent start, aclrtEvent end);
 aclError aclrtGetMemInfo(int attr, size_t *free, size_t *total);
+aclError aclrtDeviceCanAccessPeer(int32_t *canAccessPeer, int32_t deviceId, int32_t peerDeviceId);
+aclError aclrtDeviceEnablePeerAccess(int32_t peerDeviceId, uint32_t flags);
+aclError aclrtGetSysParamOpt(aclrtSysParamOpt opt, int64_t *value);
+aclError aclrtSetSysParamOpt(aclrtSysParamOpt opt, int64_t value);
+aclError aclmdlRICaptureBegin(aclrtStream stream, aclmdlRICaptureMode mode);
+aclError aclmdlRICaptureEnd(aclrtStream stream, aclmdlRI *modelRI);
+aclError aclmdlRIExecuteAsync(aclmdlRI modelRI, aclrtStream stream);
+aclError aclmdlRIDestroy(aclmdlRI modelRI);
 aclError aclrtMallocHost(void **hostPtr, size_t size);
 aclError aclrtFreeHost(void *hostPtr);
 aclError aclrtProcessReport(int32_t timeout);

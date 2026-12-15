@@ -1055,6 +1055,10 @@ void SFRLAllocator::trim_before_growing(size_t need) {
     constexpr size_t kTrimFraction = 8;
     if (retain_free_segments || !sfrl_trim_before_grow || !is_cuda()
             || capture_hold_active.load(std::memory_order_acquire)) return;
+#ifdef HAS_ACCELERATOR
+    if (backend_ops(accelerator_backend_id()).execution.raw_free_is_synchronous)
+        return;
+#endif
     if (used_memory + unused_memory + (int64)need <= held_high) return;
     const size_t cuda_large_seg = sfrl_large_block_size_device > 0
         ? size_t(sfrl_large_block_size_device) : 0;

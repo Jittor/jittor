@@ -7,6 +7,7 @@
 #include "bindings/pybind/py_var_tracer.h"
 #include "bindings/pyjt/py_converter.h"
 #include "core/grad.h"
+#include "core/executor.h"
 #include "runtime/launch_diagnostics.h"
 #include "core/var.h"
 #include "core/op.h"
@@ -541,9 +542,6 @@ vector<VarPtr> grad(
     bool retain_graph,
     bool materialize_grads
 ) {
-    // No auto-flush while the backward graph is half built; see
-    // `SubmissionPipeline::grad_construction_depth`.
-    GradConstructionScope construction(runtime_submission_pipeline());
     LOGvv << "loss:" >> loss << "targets:" >> targets;
     USER_CHECK(loss->is_float()) << "Loss should be float, got dtype"
         << loss->dtype() << "with shape" << loss->shape
@@ -557,6 +555,12 @@ vector<VarPtr> grad(
             << "Targets of grad should be float or complex, got target[" >> idx
             >> "] with dtype" << var->dtype() << "and shape" << var->shape >> ".";
     }
+    // Hand off the unflushed forward tail on non-fusing backends (e.g. ACL)
+    // to the async worker so forward launches overlap with backward building.
+    runtime_executor().flush_before_grad(loss);
+    // No auto-flush while the backward graph is half built; see
+    // `SubmissionPipeline::grad_construction_depth`.
+    GradConstructionScope construction(runtime_submission_pipeline());
     // A var whose differentiability an earlier backward gave up (see the
     // retain_graph branch at the end of this function). Reaching one means the
     // caller is backwarding through a graph that was already released.
@@ -1193,6 +1197,12 @@ vector<VarPtr> grad(
         }
     }
     if (!retain_graph) {
+        // Safe to run concurrently with an in-flight forward async batch:
+        // NodeFlags uses atomic loads/RMWs, Var::alloc/share-ring accesses
+        // synchronize via share_ring_mutex(), and batch_hold +
+        // outputs_need_recomputing pin all in-flight batch vars/ops against
+        // Node::free() under graph_mutation_mutex(). Avoiding async_exec_wait()
+        // here lets forward execution keep overlapping optimizer construction.
         unordered_set<Var*> held_vars;
         held_vars.reserve(runtime_holder_state().holders().size() + results.size());
         for (auto& vh : runtime_holder_state().holders())

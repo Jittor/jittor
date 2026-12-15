@@ -48,6 +48,15 @@ jt.flags.auto_flush_ops = 0
 
 支持低精度的部分可以通过[混合精度](../guides/mixed-precision.md)减少张量存储。检查输出与梯度容差，并计入 FP32 主参数或优化器状态，不能假定所有分配都会减半。
 
+## 图捕获（`StepCapture` / `torch.compile`）的显存与释放
+
+启用 `torch.compile(..., mode="reduce-overhead")` 或 `jt.capture_step` 后，录制的设备图会把静态输入/输出和中间缓冲区保留在共享设备图显存池中。相比 eager 执行，多形状录制或大模型训练可能看到更高的峰值显存保留量：
+
+- 先用 `jt.profile()` 区分**真实活跃张量**与**分配器池/图池缓存**；
+- 输入形状变化多时尽量固定常用 bucket，避免重复录制多份静态图；
+- 切换模型、阶段或不再需要已录制的图时，函数级 `StepCapture` runner 可调用 `runner.invalidate()` 后释放引用，模块级 `OptimizedModule` 释放包装器引用后执行 `jt.gc()` 归还图池显存（自动推理回放的设备图保留上限由 `jt.flags.auto_graph_replay_retain_bytes` 控制，默认 256 MiB）；
+- 显存吃紧的训练步可对比关闭流水预发射（`jt.flags.auto_flush_ops = 0`）或回退到 eager 模式的峰值占用。
+
 
 ## 自动换出（实验性）
 

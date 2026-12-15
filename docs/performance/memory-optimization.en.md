@@ -52,6 +52,15 @@ Measure both peak memory and step time; less overlap may cost throughput. Smalle
 
 [Mixed precision](../guides/mixed-precision.en.md) can reduce tensor storage where lower precision is supported. Check output and gradient tolerances, and account for FP32 master parameters or optimizer state rather than assuming every allocation is halved.
 
+## Graph capture (`StepCapture` / `torch.compile`) memory and cleanup
+
+When using `torch.compile(..., mode="reduce-overhead")` or `jt.capture_step`, recorded device graphs retain static input/output and intermediate arenas inside a shared device-graph memory pool. Compared with eager execution, multi-shape recordings or large training models can peak higher in reserved VRAM:
+
+- Use `jt.profile()` first to separate **live active tensors** from **allocator and graph-pool caching**;
+- Keep input shapes bucketed to avoid recording redundant static arenas;
+- When switching models or phases, call `runner.invalidate()` on function-level `StepCapture` runners (or drop references to module-level `OptimizedModule` wrappers) and run `jt.gc()` to reclaim captured arenas (automatic inference replay caps retained device-graph bytes via `jt.flags.auto_graph_replay_retain_bytes`, default 256 MiB);
+- On tight VRAM budgets, compare `jt.flags.auto_flush_ops = 0` or eager mode against captured execution.
+
 
 ## Automatic swapping (experimental)
 

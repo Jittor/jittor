@@ -680,8 +680,16 @@ def _matmul_kernel_dispatch(op, a, b, trans_a, trans_b):
 def _transpose_base_last2(x):
     query = getattr(x, "_is_last2_transpose_view", None)
     if query is not None and query():
-        return x._transpose_view_base()
-    return None
+        base = x._transpose_view_base()
+    else:
+        pending = getattr(x, "_is_pending_last2_transpose", None)
+        if pending is not None and pending():
+            base = x._pending_last2_transpose_base()
+        else:
+            return None
+    if x.is_stop_grad() and not base.is_stop_grad():
+        base = base.detach()
+    return base
 
 
 class _AdjointOfTransposeView(jt.Function):
@@ -845,20 +853,27 @@ class _MatmulSavedVersionGuard(jt.Function):
         return gradient
 
 
+_WRAP_MAPPED_MATMUL_OPERAND_GRADS = getattr(jt.core, "_wrap_mapped_matmul_operand_grads", None)
+
+
 def _keep_operand_grads(a, b, aa, bb, product):
     """``product`` (a GEMM of ``aa``/``bb``) with its gradient routed to
     ``a``/``b`` when an operand was replaced by its transpose base."""
     if product is None or (aa is a and bb is b) or jt.flags.no_grad:
         return product
-    if (aa is a or a.is_stop_grad()) and (bb is b or b.is_stop_grad()):
-        from jittor.autograd.policy import get_policy
+    from jittor.autograd.policy import get_policy
 
-        # A frozen transposed value can still be needed for the other input's
-        # derivative. The explicit policy must retain its original version.
-        if (
-            a.is_stop_grad() and b.is_stop_grad()
-        ) or not get_policy().preserve_requires_grad_on_assignment:
-            return product
+    check_saved_values = get_policy().preserve_requires_grad_on_assignment
+    if (a.is_stop_grad() and b.is_stop_grad()) or (
+        not check_saved_values and (aa is a or a.is_stop_grad()) and (bb is b or b.is_stop_grad())
+    ):
+        return product
+    # The mapped callback saves the substituted bases. The assignment policy
+    # also needs the original operands and must distinguish independent copies.
+    if not check_saved_values and _WRAP_MAPPED_MATMUL_OPERAND_GRADS is not None:
+        wrapped = _WRAP_MAPPED_MATMUL_OPERAND_GRADS(product, a, b, aa, bb)
+        if wrapped is not None:
+            return wrapped
     wrapped = _ProductOfOperands(a, b, aa, bb, product)(a, b)
     if (
         wrapped.placement_backend == 1

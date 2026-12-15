@@ -679,6 +679,45 @@ UNPROBED_REASONS = {
     "mapped_rms_norm": "declared for the accelerator only "
                        "(`backend_mask = OpBackendAccelerator`) and executed by "
                        "the ACL backend's own op table; no ACL device here",
+    "mapped_relu": "declared for the accelerator only "
+                   "(`backend_mask = OpBackendAccelerator`) and executed by "
+                   "the ACL backend's own op table; no ACL device here",
+    "mapped_relu_bwd": "declared for the accelerator only "
+                       "(`backend_mask = OpBackendAccelerator`) and executed by "
+                       "the ACL backend's own op table; no ACL device here",
+    "mapped_gelu": "declared for the accelerator only "
+                   "(`backend_mask = OpBackendAccelerator`) and executed by "
+                   "the ACL backend's own op table; no ACL device here",
+    "mapped_gelu_bwd": "declared for the accelerator only "
+                       "(`backend_mask = OpBackendAccelerator`) and executed by "
+                       "the ACL backend's own op table; no ACL device here",
+    "mapped_softmax": "declared for the accelerator only "
+                      "(`backend_mask = OpBackendAccelerator`) and executed by "
+                      "the ACL backend's own op table; no ACL device here",
+    "mapped_softmax_bwd": "declared for the accelerator only "
+                          "(`backend_mask = OpBackendAccelerator`) and executed by "
+                          "the ACL backend's own op table; no ACL device here",
+    "mapped_conv2d": "declared for the accelerator only "
+                     "(`backend_mask = OpBackendAccelerator`) and executed by "
+                     "the ACL backend's own op table; no ACL device here",
+    "mapped_conv2d_bwd": "declared for the accelerator only "
+                         "(`backend_mask = OpBackendAccelerator`) and executed by "
+                         "the ACL backend's own op table; no ACL device here",
+    "mapped_layer_norm": "declared for the accelerator only "
+                         "(`backend_mask = OpBackendAccelerator`) and executed by "
+                         "the ACL backend's own op table; no ACL device here",
+    "mapped_add_layer_norm": "declared for the accelerator only "
+                             "(`backend_mask = OpBackendAccelerator`) and executed by "
+                             "the ACL backend's own op table; no ACL device here",
+    "mapped_layer_norm_bwd": "declared for the accelerator only "
+                             "(`backend_mask = OpBackendAccelerator`) and executed by "
+                             "the ACL backend's own op table; no ACL device here",
+    "mapped_max_pool2d": "declared for the accelerator only "
+                         "(`backend_mask = OpBackendAccelerator`) and executed by "
+                         "the ACL backend's own op table; no ACL device here",
+    "mapped_max_pool2d_bwd": "declared for the accelerator only "
+                             "(`backend_mask = OpBackendAccelerator`) and executed by "
+                             "the ACL backend's own op table; no ACL device here",
     # Library self-tests: these exist to prove a library links and are not
     # numerical contracts, so there is no cross-backend result to compare.
     "cub_test": "library link self-test, not a numerical contract",

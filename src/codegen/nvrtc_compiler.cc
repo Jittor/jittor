@@ -2140,8 +2140,9 @@ struct LaunchExprPool {
             case LaunchExpr::kInNum: return static_cast<int64_t>(cop->_inputs[n.idx0]->num);
             case LaunchExpr::kOutNum: return static_cast<int64_t>(cop->_outputs[n.idx0]->num);
             case LaunchExpr::kDataKey: {
-                auto it = cop->data.find(n.key);
-                return it == cop->data.end() ? 0 : static_cast<int64_t>(it->second);
+                const auto& d = cop->effective_data();
+                auto it = d.find(n.key);
+                return it == d.end() ? 0 : static_cast<int64_t>(it->second);
             }
             case LaunchExpr::kScalarArg:
                 return n.idx0 < static_cast<int>(cop->scalar_args.size())

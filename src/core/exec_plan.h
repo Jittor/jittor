@@ -111,6 +111,10 @@ struct ExecPlan {
     // node again, which is all the hold was protecting.
     VarPtrBatch* batch_hold = nullptr;
     vector<vector<int>> release_after;
+    // Bytes of `release_after[rid]` that are actually reclaimable when the
+    // batch's pending hold drops (neither pinned by backward liveness nor by a
+    // live Python holder), computed on the main thread before async handoff.
+    vector<int64> release_bytes;
     // ops.size(), kept because the Runner reports it after `ops` has been
     // consumed.
     int op_num = 0;

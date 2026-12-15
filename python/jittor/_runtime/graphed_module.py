@@ -622,6 +622,7 @@ class GraphedModule(_Module):
 
         def make_static(value):
             buf = _empty_like(value)
+            buf._mark_capture_dynamic()
             with jt.no_grad():
                 buf._copy_into(value, False)
             return buf

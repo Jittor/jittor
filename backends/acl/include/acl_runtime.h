@@ -4,9 +4,13 @@
 
 namespace jittor {
 
+struct Op;
+
 EXTERN_LIB int acl_runtime_current_device();
 EXTERN_LIB aclrtStream acl_current_stream();
+EXTERN_LIB bool acl_backend_is_alive() noexcept;
 EXTERN_LIB void shutdown_acl_backend() noexcept;
+EXTERN_LIB bool acl_op_may_fallback(Op* op);
 
 // Recorded device graphs (aclmdlRI) alive or being recorded. A recording
 // re-issues the addresses it saw -- the operator workspace, the host scalars
