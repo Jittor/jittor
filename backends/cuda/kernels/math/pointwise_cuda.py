@@ -386,6 +386,15 @@ def _dispatch_pw_unary(x, op_id, p0=0.0, p1=0.0):
     dname = _dtype_name(x.dtype)
     if dname not in ("float32", "float64", "float16", "bfloat16") or x.numel() == 0:
         return None
+    # When fast_unary_ext declined a gradient-free lazy elementwise/broadcast
+    # input to enable vertical NVRTC fusion, do not intercept with a CodeOp.
+    if (op_id in (0, 3, 4, 5)
+            and dname == "float32"
+            and not jt.flags.amp_reg
+            and (jt.flags.no_grad or x.is_stop_grad())
+            and not x.is_finished
+            and jt.core.backend_op_impl_name("cuda", "unary_ext")):
+        return None
     if jt.flags.no_grad:
         return _pw_unary_fwd_code(x, op_id, p0, p1)
     return _PointwiseUnaryCuda(op_id, p0, p1)(x)
