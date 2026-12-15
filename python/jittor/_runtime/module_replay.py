@@ -413,12 +413,16 @@ class ModuleRegions:
             return eager(module, args, kwargs)
         if region is _MISSING:
             return self.observe(variants, key, module, args, kwargs, eager, state, arguments)
+        created_feeds = 0
         if isinstance(region, tuple):
             remaining = self.budget - self.retained
             feeds = sum(value.numel() * _element_size(value.dtype) for value in arguments.tensors)
             if self.variants >= _MAX_VARIANTS or remaining < 3 * feeds:
                 return eager(module, args, kwargs)
-            limit = max(1, min(jt.flags.auto_graph_replay_retain_bytes or remaining, remaining - feeds))
+            # StepCapture.graph_bytes already includes private_input_bytes (== feeds),
+            # outputs, scratch, and packed_bytes, so pass the full remaining region
+            # budget rather than deducting feeds a second time.
+            limit = max(1, min(jt.flags.auto_graph_replay_retain_bytes or remaining, remaining))
             if self.pool is None:
                 # Sequential regions can recycle scratch while their own
                 # input and output slots stay live for later calls.
@@ -426,6 +430,7 @@ class ModuleRegions:
             region = variants[key] = _Region(module, eager, arguments, region, limit, self.pool)
             entry[3] = True
             self.retained += feeds
+            created_feeds = feeds
             self.variants += 1
             self._step_progress = True
 
@@ -434,21 +439,29 @@ class ModuleRegions:
             result = region.run(arguments)
         except _Unreplayable:
             region.step.invalidate()
+            if created_feeds:
+                self.retained = max(0, self.retained - created_feeds)
             variants[key] = False
         else:
-            if region.step._capture is not None and not before["captured"]:
-                cap = region.step._capture
-                out_bytes = sum(o.numel() * _element_size(o.dtype) for o in cap.outputs)
-                scratch = max(0, cap.graph_bytes - out_bytes)
-                extra_scratch = max(0, scratch - self._pool_scratch)
-                self._pool_scratch += extra_scratch
-                self.retained += out_bytes + extra_scratch
             for label in ("graph", "captured", "replayed"):
                 self.stats["region_" + label] += region.step.stats[label] - before[label]
             if region.step.refused or region.step.graph_refused:
                 region.step.invalidate()
+                if created_feeds:
+                    self.retained = max(0, self.retained - created_feeds)
                 variants[key] = False
             else:
+                if region.step._capture is not None and not before["captured"]:
+                    cap = region.step._capture
+                    out_bytes = sum(o.numel() * _element_size(o.dtype) for o in cap.outputs)
+                    # private_input_bytes was already charged via `feeds` above;
+                    # packed_bytes is persistent per-region storage; only the
+                    # remaining working-set bytes share the region scratch pool.
+                    persistent = out_bytes + cap.packed_bytes
+                    scratch = max(0, cap.graph_bytes - cap.private_input_bytes - persistent)
+                    extra_scratch = max(0, scratch - self._pool_scratch)
+                    self._pool_scratch += extra_scratch
+                    self.retained += persistent + extra_scratch
                 self._step_progress = True
             return result
         return eager(module, args, kwargs)

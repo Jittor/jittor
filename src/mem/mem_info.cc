@@ -27,6 +27,7 @@
 #include "core/graph.h"
 #include "runtime/device.h"
 #include "runtime/backend.h"
+#include "runtime/graph_pool.h"
 #include "mem/allocator/sfrl_allocator.h"
 #include "mem/allocator/stat_allocator.h"
 #include "mem/allocator/temp_allocator.h"
@@ -372,6 +373,42 @@ int64 device_memory_reserved(int device) {
     int64 used = 0, reserved = 0;
     device_pool_bytes(device, used, reserved);
     return reserved;
+}
+
+vector<int64> device_driver_mem_info(int device) {
+#ifdef HAS_ACCELERATOR
+    int count = get_device_count();
+    if (count <= 0) return {};
+    if (device < 0) device = current_device();
+    if (device < 0 || device >= count) return {};
+    size_t free_bytes = 0, total_bytes = 0;
+    try {
+        backend_ops(accelerator_backend_id()).memory_info(device, free_bytes, total_bytes);
+    } catch (const std::exception&) {
+        return {};
+    }
+    if (total_bytes == 0) return {};
+    return {(int64)free_bytes, (int64)total_bytes};
+#else
+    (void)device;
+    return {};
+#endif
+}
+
+int64 device_global_unused_memory(int device) {
+    if (device < 0) device = current_device();
+    if (device < 0) return 0;
+    int64 unused = 0;
+    std::lock_guard<std::mutex> list_lk(SFRLAllocator::sfrl_allocators_mu);
+    for (auto* a : SFRLAllocator::sfrl_allocators) {
+        if (!a->is_cuda() || a->device() != device) continue;
+        if (is_graph_pool_allocator(a)
+                || a->retain_free_segments.load(std::memory_order_acquire))
+            continue;
+        std::unique_lock<std::recursive_mutex> lock(a->mutex);
+        unused += a->unused_memory;
+    }
+    return unused;
 }
 
 int64 device_memory_peak(int device) {
