@@ -12,10 +12,12 @@
 #include <unordered_set>
 #include "ops/backend_dispatch.h"
 #include "bindings/pyjt/py_converter.h"
+#include "core/op.h"
 #include "core/var.h"
 #include "core/var_holder.h"
 #include "ops/op_register.h"
 #include "runtime/backend.h"
+#include "runtime/cuda_fast_ops.h"
 #include "runtime/device.h"
 #include "runtime/runtime.h"
 
@@ -118,6 +120,10 @@ PyObject* cuda_dispatch_unary_ext(PyObject* const* args, Py_ssize_t nargs) {
     if (nargs >= 3 && !parse_double(args[2], p0)) return nullptr;
     if (nargs >= 4 && !parse_double(args[3], p1)) return nullptr;
     if (nargs >= 5 && !parse_int(args[4], flags_arg)) return nullptr;
+    const int budget = nvrtc_fusible_unary_ext_budget(op_code, x->var->dtype(), flags_arg);
+    if (budget > 0 && can_fuse_lazy_unary_input(x->var, budget)) {
+        return nullptr;
+    }
     static auto ctor = op_constructor<VarPtr, Var*, int, float64, float64, int>("fast_unary_ext");
     return wrap_one(ctor(x->grad_input(), op_code, p0, p1, flags_arg));
 }
@@ -139,6 +145,8 @@ PyObject* cuda_dispatch_silu(PyObject* const* args, Py_ssize_t nargs) {
     if (nargs == 1) {
         VarHolder* x = check_cuda_vh(args[0], kDtypeFloat3);
         if (!x) return nullptr;
+        if (can_fuse_lazy_unary_input(x->var, silu_decomposed_ops(x->var->dtype())))
+            return nullptr;
         static auto ctor = op_constructor<VarPtr, Var*>("fast_silu");
         return wrap_one(ctor(x->grad_input()));
     }

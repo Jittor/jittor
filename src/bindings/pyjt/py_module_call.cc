@@ -4,6 +4,7 @@
 #include "bindings/pyjt/py_converter.h"
 #include "bindings/pyjt/py_kernel_select.h"
 #include "bindings/pyjt/py_compat_fast.h"
+#include "ops/backend_dispatch.h"
 #include "ops/op_register.h"
 #include "ops/binary_op.h"
 #include "ops/composite/array_op.h"
@@ -1932,8 +1933,7 @@ PyObject* activation_module(const TypeInfo& info, PyObject* dict, PyObject* x) {
     }
     // Precompiled CUDA SiLU (FP32 opmath for f32/f16/bf16, zero JIT, CUDA-Graph safe).
     if (runtime_flag_use_cuda() && accelerator_backend_id() == BackendId::Cuda
-            && !amp_reg && !state_capture_active() && (runtime_flag_no_grad() || v->is_stop_grad())
-            && v->num > 0 && v->is_contiguous()
+            && !amp_reg && !state_capture_active()
             && var_on_cuda_or_ambient(v) && is_fast_norm_dtype(v->dtype())
             && has_op("fast_silu")) {
         uint64_t cur = kernel_registry_epoch();
@@ -1946,7 +1946,14 @@ PyObject* activation_module(const TypeInfo& info, PyObject* dict, PyObject* x) {
                 || (silu_impl.obj && kernel_cuda_sole_candidate("nn.silu", silu_impl.obj));
         }
         if (silu_fast_cuda_ok) {
-            return wrap_like_input(x, make_fast_silu(v));
+            // Hold GraphEntryScope across both the fusion eligibility check and
+            // op creation so an in-flight async batch cannot detach `v->input()`.
+            GraphEntryScope graph_entry{true};
+            if ((runtime_flag_no_grad() || v->is_stop_grad())
+                    && v->num > 0 && v->is_contiguous()
+                    && !can_fuse_lazy_unary_input(v, silu_decomposed_ops(v->dtype()))) {
+                return wrap_like_input(x, make_fast_silu(v));
+            }
         }
     }
     if (kernel_op_registered("nn.silu")) return nullptr;
