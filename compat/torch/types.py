@@ -10,6 +10,7 @@ from typing import cast
 import jittor as jt
 from ..diagnostics import EXPECTED, swallowed
 from ..stub_policy import unimplemented as _unimplemented
+from .dtype_metadata import _PYTHON_SCALAR_DTYPES, _dtype_is_signed
 
 class _CallableBool(int):
     """A bool that also answers a call, for the two APIs that read it.
@@ -69,6 +70,10 @@ class dtype:
     @property
     def is_complex(self):
         return _CallableBool(self.name.startswith("complex"))
+
+    @property
+    def is_signed(self):
+        return _dtype_is_signed(self)
 
     @property
     def itemsize(self):
@@ -173,12 +178,6 @@ def _make_dtypes(ns):
     from jittor._core.dtypes import register_dtype_type
     register_dtype_type(dtype)
     return objs
-
-
-#: What torch reads a Python scalar type as where it takes a dtype
-#: (``torch.zeros(3, dtype=int)``, ``x.to(float)``): the 64-bit types, not
-#: jittor's default ``int``/``float``, which are 32-bit.
-_PYTHON_SCALAR_DTYPES = {bool: "bool", int: "int64", float: "float64"}
 
 
 def _dtype_to_str(d, *, require_compute=True):
