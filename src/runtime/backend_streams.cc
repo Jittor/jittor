@@ -312,7 +312,8 @@ void backend_compute_stream_acquire() {
     // Waiting on an outside event here would make it part of the recording.
     if (graph_capture_active()) return;
     const auto& ops = backend_ops(accelerator_backend_id());
-    if (handoff_owner_known && handoff_owner != std::this_thread::get_id()) {
+    if (ops.execution.per_thread_compute_stream
+            && handoff_owner_known && handoff_owner != std::this_thread::get_id()) {
         if (!handoff_multi_thread) {
             // The first time a second thread reaches the executor. Nothing was
             // recorded for it to wait on, because until this moment there was
@@ -349,6 +350,8 @@ void backend_compute_stream_acquire() {
 
 bool backend_compute_stream_owned_here() {
     if (tl_user_streams.active_mask != 0) return false;
+    if (!backend_ops(accelerator_backend_id()).execution.per_thread_compute_stream)
+        return true;
     return !handoff_owner_known || handoff_owner == std::this_thread::get_id();
 }
 
@@ -362,26 +365,28 @@ void backend_compute_stream_release(uint64 devices) {
     // Kernels recorded into a graph have yet to run. Publish a live event
     // when the graph launches, keeping the previous relay event usable.
     if (!devices || graph_capture_active()) return;
-    handoff_devices |= devices;
-    handoff_owner = std::this_thread::get_id();
-    handoff_owner_known = true;
     const auto& ops = backend_ops(accelerator_backend_id());
-    if (handoff_multi_thread) {
-        for (int device = 0; device < 64; ++device) {
-            if (!(devices & (1ull << device))) continue;
-            if ((int)handoffs.size() <= device) handoffs.resize(device + 1);
-            auto& item = handoffs[device];
-            if (!item.created) {
-                item.event = backend_event({ops.id, device});
-                item.created = true;
-                if (!handoff_cleanup_registered) {
-                    register_cleanup_callback(&cleanup_handoffs);
-                    handoff_cleanup_registered = true;
+    if (ops.execution.per_thread_compute_stream) {
+        handoff_devices |= devices;
+        handoff_owner = std::this_thread::get_id();
+        handoff_owner_known = true;
+        if (handoff_multi_thread) {
+            for (int device = 0; device < 64; ++device) {
+                if (!(devices & (1ull << device))) continue;
+                if ((int)handoffs.size() <= device) handoffs.resize(device + 1);
+                auto& item = handoffs[device];
+                if (!item.created) {
+                    item.event = backend_event({ops.id, device});
+                    item.created = true;
+                    if (!handoff_cleanup_registered) {
+                        register_cleanup_callback(&cleanup_handoffs);
+                        handoff_cleanup_registered = true;
+                    }
                 }
+                ops.event_record(item.event,
+                                 backend_stream({ops.id, device}, BackendStreamKind::Compute));
+                item.recorded = true;
             }
-            ops.event_record(item.event,
-                             backend_stream({ops.id, device}, BackendStreamKind::Compute));
-            item.recorded = true;
         }
     }
     uint64 active = devices & tl_user_streams.active_mask;

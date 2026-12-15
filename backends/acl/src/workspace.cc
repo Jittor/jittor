@@ -65,7 +65,15 @@ void release_workspace(Workspace& workspace) {
     workspace = Workspace();
     ASSERT(previous.allocator != nullptr);
     previous.allocator->free(previous.address, previous.size, previous.allocation);
-    previous.allocator->gc();
+}
+
+void release_workspace_and_gc(Workspace& workspace) {
+    if (!workspace.address)
+        return;
+    Allocator* allocator = workspace.allocator;
+    release_workspace(workspace);
+    if (allocator)
+        allocator->gc();
 }
 
 } // namespace
@@ -78,7 +86,7 @@ void* acl_workspace_address() {
 void releaseWorkSpace() {
     const int device = acl_runtime_current_device();
     if (device >= 0)
-        release_workspace(workspace_for(device));
+        release_workspace_and_gc(workspace_for(device));
 }
 
 void* mallocWorkSpace(uint64_t size) {
@@ -98,6 +106,10 @@ void* mallocWorkSpace(uint64_t size) {
         if (workspace.address) retired_workspaces.push_back(workspace);
         workspace = Workspace();
     } else {
+        // Workspace shares the device's caching pool with tensors: do not flush
+        // every cached tensor segment (forcing device-wide syncs on ACL) right
+        // before requesting a larger block from that same pool. OOM retries in
+        // SFRLAllocator already reclaim cached segments when HBM is tight.
         release_workspace(workspace);
     }
     Allocator* allocator = runtime_executor().temp_allocator;
@@ -129,7 +141,7 @@ void* mallocWorkSpace(uint64_t size) {
 }
 
 void acl_workspace_release_retired() {
-    for (auto& retired : retired_workspaces) release_workspace(retired);
+    for (auto& retired : retired_workspaces) release_workspace_and_gc(retired);
     retired_workspaces.clear();
 }
 
@@ -151,7 +163,7 @@ void release_all_acl_workspaces() noexcept {
             continue;
         }
         try {
-            release_workspace(entry.second);
+            release_workspace_and_gc(entry.second);
         } catch (const std::exception& error) {
             std::fprintf(stderr, "ACL workspace release failed during shutdown on device %d: %s\n",
                          entry.first, error.what());

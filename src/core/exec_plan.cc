@@ -45,6 +45,7 @@ void ExecPlan::clear() {
     // Kept as vectors: `schedule_hold_release` resizes this to the batch's
     // segment count and clears each one it keeps.
     for (auto& segment : release_after) segment.clear();
+    release_bytes.clear();
     op_num = 0;
     start_var_num = 0;
     var_fused.clear();

@@ -14,9 +14,28 @@ from ._amp import bias_for_compute_dtype
 from ._parallel_linear import try_parallel_linear
 from .matrix import _bfloat16_matmul_accumulator, _check_matmul_shapes
 
+_ORIG_LT_LINEAR_CUDA = _lt_linear_cuda
+_ORIG_LT_LINEAR_CAPTURE_CUDA = _lt_linear_capture_cuda
+_ORIG_LT_LINEAR_TRAIN_CUDA = _lt_linear_train_cuda
+_ORIG_SELECT_KERNEL = select_kernel
+_ACL_FAST_LINEAR = getattr(jt.core, "_acl_fast_linear", None)
+
 
 def linear(x, weight, bias=None):
     """Return ``x * weight.T`` with an optional bias."""
+    try:
+        if (
+            _ACL_FAST_LINEAR is not None
+            and select_kernel is _ORIG_SELECT_KERNEL
+            and _lt_linear_cuda is _ORIG_LT_LINEAR_CUDA
+            and _lt_linear_capture_cuda is _ORIG_LT_LINEAR_CAPTURE_CUDA
+            and _lt_linear_train_cuda is _ORIG_LT_LINEAR_TRAIN_CUDA
+        ):
+            fast = _ACL_FAST_LINEAR(x, weight, bias)
+            if fast is not None:
+                return fast
+    except NameError:
+        pass
     dispatch = getattr(weight, "_jt_op_dispatch", None) or getattr(x, "_jt_op_dispatch", None)
     if dispatch is not None:
         return dispatch("linear", x, weight, bias)

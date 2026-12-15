@@ -22,7 +22,8 @@ PyObject* make_compiled_code(
     vector<string>&& cuda_grad_src = {},
     vector<string>&& scalar_names = {},
     const string& backend = "",
-    bool multi_grad = false);
+    bool multi_grad = false,
+    PyObject* default_data = nullptr);
 
 // Return a zero-overhead C++ vectorcall wrapper around jt.ops.code that caches
 // (cuda_src_py, cuda_header_py) -> interned token by PyObject* pointer identity

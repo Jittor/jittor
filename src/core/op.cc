@@ -5,6 +5,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #include <limits>
+#include <cstring>
 
 #include "core/node.h"
 #include "core/op.h"
@@ -17,6 +18,7 @@
 #include "runtime/profiler/profiler.h"
 #include "mem/allocator.h"
 #include "runtime/device.h"
+#include "runtime/async_exec.h"
 #include "runtime/jit_policy.h"
 #include "runtime/tier0_ops.h"
 #include "runtime/launch_diagnostics.h"
@@ -671,6 +673,9 @@ void Op::init() {
 }
 
 vector<Var*> saved_storage_readers(const vector<Var*>& written, Op* writer) {
+    std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
+    if (async_exec_inflight.load(std::memory_order_acquire) != 0)
+        ring_lock.lock();
     vector<Var*> pending(written), saved;
     auto preserve = [&](Var* value) {
         if (std::find(saved.begin(), saved.end(), value) == saved.end())
@@ -778,6 +783,9 @@ void order_after_readers(Op* op, const vector<Var*>& written) {
         if (after_members.insert(node).second) after.push_back(node);
     };
     {
+        std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
+        if (async_exec_inflight.load(std::memory_order_acquire) != 0)
+            ring_lock.lock();
         vector<Var*> aliases;
         TraversalQueueMarks marks("order_after_readers");
         auto alias = [&](Var* value) {
@@ -959,7 +967,7 @@ void Op::prepare_codegen_key(JK& jk) {
             // TODO: 64bit index in CUDA
             // use_int64_t = false;
         } else {
-            if (runtime_use_cuda()==2 && requested_backend() != BackendId::Cpu) {
+            if (!op_tls.host_execution_forced && runtime_use_cuda()==2 && requested_backend() != BackendId::Cpu) {
                 if (flag(OpFlags::_cuda))
                     LOGf << "Op" << name() >> "'s vars are not allocated in cuda";
                 else
@@ -1080,9 +1088,36 @@ string Op::file_name_to_class_name(const string& s) {
 void Op::jit_run(JK& jk) {
     if (PREDICT_BRANCH_NOT_TAKEN(jit_tier_mode() == 0) && tier0_try_execute_op(this, jk))
         return;
+    auto notify_jit_storage_writes = [](Op* op, bool is_code) {
+        if (!PREDICT_BRANCH_NOT_TAKEN(
+                device_storage_invalidate_hook.load(std::memory_order_relaxed) != nullptr))
+            return;
+        const bool is_hccl = !is_code && std::strncmp(op->name(), "hccl_", 5) == 0;
+        for (Var* out : op->outputs()) {
+            if (!out || !out->mem_ptr || !out->allocator || !out->allocator->is_cuda())
+                continue;
+            if (is_code || is_hccl || out->share_next != nullptr || out->share_src != nullptr) {
+                const int64 span = out->storage_span_bytes();
+                notify_device_storage_invalidated(
+                    out->allocator->device(), out->mem_ptr,
+                    span > 0 ? static_cast<size_t>(span) : 0u);
+            }
+        }
+        if (is_hccl) {
+            for (Var* in : op->inputs()) {
+                if (!in || !in->mem_ptr || !in->allocator || !in->allocator->is_cuda())
+                    continue;
+                const int64 span = in->storage_span_bytes();
+                notify_device_storage_invalidated(
+                    in->allocator->device(), in->mem_ptr,
+                    span > 0 ? static_cast<size_t>(span) : 0u);
+            }
+        }
+    };
     CodeOp* code_op = is_op(op_ids::code()) ? static_cast<CodeOp*>(this) : nullptr;
     if (code_op && !profiler_enable && code_op->cached_entry_matches(execution_backend())) {
         code_op->cached_jit_entry(this);
+        notify_jit_storage_writes(this, true);
         return;
     }
     jit_op_entry_t entry = nullptr;
@@ -1108,10 +1143,12 @@ void Op::jit_run(JK& jk) {
             string jit_key = jk.to_string();
             LOGvvv <<  "Jit op key found:" << jit_key << "jit op entry:" << (void*)entry;
             Profiler::record_and_run(entry, this, jit_key.c_str());
+            notify_jit_storage_writes(this, code_op != nullptr);
             return;
         }
         LOGvvv <<  "Jit op key found:" << jk.to_cstring() << "jit op entry:" << (void*)entry;
         entry(this);
+        notify_jit_storage_writes(this, code_op != nullptr);
         return;
     }
     if (tier0_try_execute_op(this, jk))
@@ -1143,6 +1180,7 @@ void Op::jit_run(JK& jk) {
     }
     LOGvv << "Get jit op entry:" << (void*)op_entry;
     Profiler::record_and_run(op_entry, this, jit_key.c_str());
+    notify_jit_storage_writes(this, code_op != nullptr);
 }
 
 void Op::statistics(uint64_t& in, uint64_t& out, uint64_t& compute) {

@@ -7,6 +7,7 @@
 #pragma once
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include "core/node_pool.h"
 #include "core/op.h"
 
@@ -63,6 +64,46 @@ struct CodeEntrySlot {
     }
 };
 
+struct CodeGradCache {
+    vector<string> cpu_grad_src;
+    string cpu_header;
+    vector<string> cuda_grad_src;
+    string cuda_header;
+
+    struct TokenEntry {
+        int v_index = 0;
+        int n_in = 0;
+        int n_out = 0;
+        int out_index = 0;
+        const string* cpu_tok = nullptr;
+        const string* cuda_tok = nullptr;
+    };
+    struct SlotEntry {
+        uint64 key = 0;
+        std::shared_ptr<CodeEntrySlot> slot;
+    };
+
+    std::mutex mu;
+    SmallVector<TokenEntry, 8> token_entries;
+    SmallVector<SlotEntry, 16> slot_entries;
+    std::shared_ptr<const DataMap> forward_default_data;
+    std::shared_ptr<const DataMap> single_grad_data;
+    std::shared_ptr<const DataMap> multi_grad_data;
+
+    bool has_grad() const { return !cpu_grad_src.empty() || !cuda_grad_src.empty(); }
+
+    std::shared_ptr<CodeEntrySlot> get_or_create_slot(uint64 key) {
+        std::lock_guard<std::mutex> lock(mu);
+        for (const auto& e : slot_entries) {
+            if (e.key == key) return e.slot;
+        }
+        if (slot_entries.size() >= 32) return nullptr;
+        auto slot = std::make_shared<CodeEntrySlot>();
+        slot_entries.push_back({key, slot});
+        return slot;
+    }
+};
+
 struct NativeCudaCode {
     void (*launch)(Var* const*, Var*, const NativeCudaCode&);
     int64 first = 0;
@@ -81,7 +122,9 @@ struct CodeOp : Op {
     vector<string> cuda_grad_src;
     string cuda_header;
     DataMap data;
+    std::shared_ptr<const DataMap> shared_data;
     CodeScalars scalar_args;
+    inline const DataMap& effective_data() const { return shared_data ? *shared_data : data; }
     string backend;
     bool order_bound_outputs = false;
     bool is_code_backward = false;
@@ -93,6 +136,7 @@ struct CodeOp : Op {
     int cached_entry_use_int64 = -1;
     int cached_entry_math_tag = -1;
     std::shared_ptr<CodeEntrySlot> entry_cache_slot;
+    std::shared_ptr<CodeGradCache> grad_cache;
     NativeCudaCode native_cuda_code{};
     bool has_custom_loop_options() const;
     bool cached_entry_matches(BackendId actual_backend);
@@ -353,9 +397,11 @@ struct CodeOp : Op {
     CodeOp(NanoVector shape, NanoString dtype, vector<Var*>&& inputs,
            const string* cpu_token, const string* cuda_token,
            CodeScalars&& scalar_args, DataMap&& data, string&& backend,
-           std::shared_ptr<CodeEntrySlot> cache_slot = nullptr,
-           vector<string>&& cpu_grad_src = {}, string&& cpu_header = "",
-           vector<string>&& cuda_grad_src = {}, string&& cuda_header = "");
+           std::shared_ptr<CodeEntrySlot> cache_slot,
+           vector<string>&& cpu_grad_src, string&& cpu_header,
+           vector<string>&& cuda_grad_src, string&& cuda_header,
+           std::shared_ptr<CodeGradCache> grad_cache,
+           std::shared_ptr<const DataMap> shared_data);
 
     // @attrs(multiple_outputs)
     CodeOp(vector<NanoVector>&& shapes, vector<NanoString>&& dtypes, vector<Var*>&& inputs={}, string&& cpu_src="", vector<string>&& cpu_grad_src={}, string&& cpu_header="", string&& cuda_src="", vector<string>&& cuda_grad_src={}, string&& cuda_header="", DataMap&& data={}, string&& backend="");
@@ -371,9 +417,11 @@ struct CodeOp : Op {
     CodeOp(vector<NanoVector>&& shapes, vector<NanoString>&& dtypes, vector<Var*>&& inputs,
            const string* cpu_token, const string* cuda_token,
            CodeScalars&& scalar_args, DataMap&& data, string&& backend,
-           std::shared_ptr<CodeEntrySlot> cache_slot = nullptr,
-           vector<string>&& cpu_grad_src = {}, string&& cpu_header = "",
-           vector<string>&& cuda_grad_src = {}, string&& cuda_header = "");
+           std::shared_ptr<CodeEntrySlot> cache_slot,
+           vector<string>&& cpu_grad_src, string&& cpu_header,
+           vector<string>&& cuda_grad_src, string&& cuda_header,
+           std::shared_ptr<CodeGradCache> grad_cache,
+           std::shared_ptr<const DataMap> shared_data);
 
     // Internal CUDA source which reads every strided input through its layout.
     // @pybind(None)

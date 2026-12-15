@@ -23,6 +23,8 @@ op.add(out0, false);
 #: An immutable program per algorithm. Forward and gradient attribute payloads
 #: occupy different namespaces so an alternating none/tanh call cannot mix them.
 _PROGRAMS = {}
+_ORIG_ACL_EMIT = acl_emit
+_MAPPED_GELU = getattr(getattr(getattr(jt, "core", None), "ops", None), "mapped_gelu", None)
 
 
 def _gelu_program(approximate="none"):
@@ -49,4 +51,8 @@ class GeluACL:
 
     def execute(self, x, approximate="none"):
         check_acl_float_dtype(x, "gelu")
+        if approximate not in ("none", "tanh"):
+            raise ValueError("GELU approximation must be 'none' or 'tanh'")
+        if acl_emit is _ORIG_ACL_EMIT and _MAPPED_GELU is not None:
+            return _MAPPED_GELU(x, approximate == "tanh")
         return acl_emit(_gelu_program(approximate), [x], [x.dtype], [x.shape])[0]

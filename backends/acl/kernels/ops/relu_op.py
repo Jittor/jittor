@@ -35,6 +35,8 @@ def _leaky_relu_backward(name, negative_slope):
 _RELU_PROGRAM = None
 #: One program per negative slope; a model normally uses a single value.
 _LEAKY_RELU_PROGRAMS = {}
+_ORIG_ACL_EMIT = acl_emit
+_MAPPED_RELU = getattr(getattr(getattr(jt, "core", None), "ops", None), "mapped_relu", None)
 
 
 def _relu_program():
@@ -68,6 +70,8 @@ def _leaky_relu_program(slope):
 class ReLUACL:
     def __call__(self, x):
         input_value = check_acl_float_dtype(x, "relu")
+        if acl_emit is _ORIG_ACL_EMIT and _MAPPED_RELU is not None:
+            return _MAPPED_RELU(input_value)
         return acl_emit(
             _relu_program(), [input_value], [input_value.dtype], [input_value.shape]
         )[0]

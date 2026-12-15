@@ -41,9 +41,20 @@ def vector_norm_acl(x, ord=2, dim=None, keepdim=False):
     return VectorNormACL()(x.contiguous(), keepdim)
 
 
+_ORIG_LAYER_NORM_ACL = (
+    LayerNormACL
+    if isinstance(LayerNormACL, type)
+    and getattr(LayerNormACL, "__module__", "").endswith(".norms_op")
+    else None
+)
+_LAYER_NORM_FAST = getattr(_ORIG_LAYER_NORM_ACL, "_fast_call", None)
+
+
 def layer_norm_acl(x, normalized_shape, weight, bias, eps, *, allow_bfloat16=False):
     if not isinstance(weight, jt.Var) or not isinstance(bias, jt.Var):
         return None
+    if LayerNormACL is _ORIG_LAYER_NORM_ACL and _LAYER_NORM_FAST is not None:
+        return _LAYER_NORM_FAST(x, normalized_shape, weight, bias, eps)
     return LayerNormACL(normalized_shape, eps, True)(x, weight, bias)
 
 
