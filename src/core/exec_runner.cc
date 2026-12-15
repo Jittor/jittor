@@ -618,22 +618,56 @@ DEFINE_FLAG(int, reuse_dying_inputs, 1, "Let an elementwise kernel write an outp
 // the batch's hold on its last use wants it -- a holder, a consumer elsewhere
 // -- and then so does its producer, which will run again to recompute it,
 // reading the same inputs.
-// Reusable host-only scratch for `dying_stream_mask` and `reuse_dying_inputs_of`.
-// Lives on `execute_plan`'s stack frame (no persistent host RAM, no GPU memory,
-// no VarHolder/VarPtr retention) so checking in-place reuse across segments
-// allocates nothing on the heap and runs in O(|E|) rather than O(|V| * |E|).
+// Reusable host-only scratch for `dying_stream_mask` and `reuse_dying_inputs_of`,
+// leased per `run_exec_plan` via a bounded re-entrant `thread_local` slot.
+// Holds exclusively integer indices/stamps (zero Var*/Op*/Node* pointers, zero
+// GPU memory, capped capacity on lease exit) and builds a segment-local consumer
+// CSR from `fused.ops` so `dies_after`, `releases_pending`, and
+// `reads_before_writing` run in O(|fused_edges|) independent of global fanout.
 struct ReuseScratch {
+    bool in_use = false;
+    bool local_consumers_built = false;
     vector<int8_t> releases_memo;
     vector<uint32_t> op_feeds_stamp;
     vector<uint32_t> op_seen_stamp;
     vector<uint32_t> var_last_used_stamp;
     vector<uint32_t> var_taken_stamp;
-    vector<Op*> op_stack;
-    vector<Var*> var_stack;
+    vector<int> var_cons_begin;
+    vector<int> var_cons_ops;
+    vector<int> var_cons_cursor;
+    vector<int> op_idx_stack;
+    vector<int> var_idx_stack;
     uint32_t feeds_gen = 0;
     uint32_t seen_gen = 0;
     uint32_t last_used_gen = 0;
     uint32_t taken_gen = 0;
+
+    template <class Vec>
+    static inline void clear_and_cap(Vec& v, size_t max_cap = 65536) {
+        v.clear();
+        if (v.capacity() > max_cap) Vec().swap(v);
+    }
+
+    static inline void cap_stamp_vec(vector<uint32_t>& arr, uint32_t& gen, size_t max_cap = 65536) {
+        if (arr.capacity() > max_cap) {
+            vector<uint32_t>().swap(arr);
+            gen = 0;
+        }
+    }
+
+    void release() {
+        local_consumers_built = false;
+        clear_and_cap(releases_memo);
+        clear_and_cap(var_cons_begin);
+        clear_and_cap(var_cons_ops);
+        clear_and_cap(var_cons_cursor);
+        clear_and_cap(op_idx_stack);
+        clear_and_cap(var_idx_stack);
+        cap_stamp_vec(op_feeds_stamp, feeds_gen);
+        cap_stamp_vec(op_seen_stamp, seen_gen);
+        cap_stamp_vec(var_last_used_stamp, last_used_gen);
+        cap_stamp_vec(var_taken_stamp, taken_gen);
+    }
 
     static inline uint32_t bump_stamp(vector<uint32_t>& arr, uint32_t& gen, size_t n) {
         if (arr.size() < n) arr.resize(n, 0);
@@ -659,8 +693,36 @@ struct ReuseScratch {
     }
 
     inline void begin_reuse(size_t n_ops, size_t n_vars) {
+        local_consumers_built = false;
         releases_memo.assign(n_ops, -1);
         bump_stamp(var_taken_stamp, taken_gen, n_vars);
+    }
+
+    // Build segment-local Var -> consuming Op indices CSR from `fused.ops`
+    // (preserving duplicate input edges and control edges identically to
+    // scanning `for (Op* op : fused.ops) for (Var* in : op->inputs())`).
+    inline void ensure_local_consumers(const FusedOp& fused) {
+        if (local_consumers_built) return;
+        const int n_ops = (int)fused.ops.size();
+        const int n_vars = (int)fused.vars.size();
+        var_cons_begin.assign(n_vars + 1, 0);
+        for (int op_idx = 0; op_idx < n_ops; ++op_idx) {
+            for (Var* in : fused.ops[op_idx]->inputs()) {
+                int vi = fused.var_index.get(in);
+                if (vi >= 0) var_cons_begin[vi + 1]++;
+            }
+        }
+        for (int vi = 0; vi < n_vars; ++vi)
+            var_cons_begin[vi + 1] += var_cons_begin[vi];
+        var_cons_ops.resize(var_cons_begin[n_vars]);
+        var_cons_cursor.assign(var_cons_begin.begin(), var_cons_begin.begin() + n_vars);
+        for (int op_idx = 0; op_idx < n_ops; ++op_idx) {
+            for (Var* in : fused.ops[op_idx]->inputs()) {
+                int vi = fused.var_index.get(in);
+                if (vi >= 0) var_cons_ops[var_cons_cursor[vi]++] = op_idx;
+            }
+        }
+        local_consumers_built = true;
     }
 
     inline bool is_taken(int var_idx) const {
@@ -681,6 +743,31 @@ struct ReuseScratch {
     }
 };
 
+struct ReuseScratchLease {
+    ReuseScratch* ptr = nullptr;
+    unique_ptr<ReuseScratch> owned;
+
+    ReuseScratchLease() {
+        static thread_local ReuseScratch tl_scratch;
+        if (!tl_scratch.in_use) {
+            tl_scratch.in_use = true;
+            ptr = &tl_scratch;
+        } else {
+            owned.reset(new ReuseScratch());
+            ptr = owned.get();
+        }
+    }
+    ~ReuseScratchLease() {
+        if (!owned && ptr) {
+            ptr->release();
+            ptr->in_use = false;
+        }
+    }
+    ReuseScratchLease(const ReuseScratchLease&) = delete;
+    ReuseScratchLease& operator=(const ReuseScratchLease&) = delete;
+    ReuseScratch& operator*() { return *ptr; }
+};
+
 static bool releases_pending(Op* op, int op_idx, FusedOp& fused, ReuseScratch& scratch) {
     int8_t cached = scratch.releases_memo[op_idx];
     if (cached >= 0) return cached != 0;
@@ -695,17 +782,25 @@ static bool releases_pending(Op* op, int op_idx, FusedOp& fused, ReuseScratch& s
             continue;
         }
         if (type != 1 || out->holder) { releases = false; break; }
-        int edges = 0;
-        for (Op* consumer : out->outputs()) {
-            int c_idx = fused.op_index.get(consumer);
-            if (c_idx < 0 || !releases_pending(consumer, c_idx, fused, scratch)) {
+        const int begin = scratch.var_cons_begin[index];
+        const int end = scratch.var_cons_begin[index + 1];
+        const int edges = end - begin;
+        const int hold = scratch.is_last_used(index);
+        // `fused.ops` has distinct Ops and `op->_inputs` <-> `out->_outputs` is
+        // a 1-to-1 bijection, so any consumer outside `fused.ops` makes
+        // `out->outputs().size() != edges` in O(1) without walking global outputs.
+        if ((int)out->outputs().size() != edges || out->liveness.pending.count() != edges + hold) {
+            releases = false;
+            break;
+        }
+        for (int e = begin; e < end; ++e) {
+            int c_idx = scratch.var_cons_ops[e];
+            if (!releases_pending(fused.ops[c_idx], c_idx, fused, scratch)) {
                 releases = false;
                 break;
             }
-            edges += 1;
         }
-        int hold = scratch.is_last_used(index);
-        if (!releases || out->liveness.pending.count() != edges + hold) { releases = false; break; }
+        if (!releases) break;
     }
     scratch.releases_memo[op_idx] = releases ? 1 : 0;
     return releases;
@@ -728,17 +823,18 @@ static bool dies_after(Var* v, int v_idx, FusedOp& fused,
                        ReuseScratch& scratch) {
     bool last_use = scratch.is_last_used(v_idx);
     if (keep_graph == 2) return last_use && may_release_kept(v, kept_pinned);
-    if (v->holder) return false;
-    int edges = 0;
-    for (Op* op : v->outputs()) {
-        int op_idx = fused.op_index.get(op);
-        if (op_idx < 0) continue;
-        if (!releases_pending(op, op_idx, fused, scratch)) return false;
-        edges += 1;
-    }
-    int hold = last_use;
+    if (v->holder || v->flag(VarFlags::_needed_by_backward)) return false;
+    scratch.ensure_local_consumers(fused);
+    const int begin = scratch.var_cons_begin[v_idx];
+    const int end = scratch.var_cons_begin[v_idx + 1];
+    const int edges = end - begin;
+    const int hold = last_use;
     if (v->liveness.pending.count() != edges + hold) return false;
-    return !v->flag(VarFlags::_needed_by_backward);
+    for (int e = begin; e < end; ++e) {
+        int op_idx = scratch.var_cons_ops[e];
+        if (!releases_pending(fused.ops[op_idx], op_idx, fused, scratch)) return false;
+    }
+    return true;
 }
 
 // Stamp every op inside `fused` that feeds `out` (reachable backward from
@@ -752,12 +848,12 @@ static bool compute_feeds_for_output(Var* out, FusedOp& fused, ReuseScratch& scr
     if (prod_idx < 0)
         return false;
     feeds_stamp = scratch.next_feeds_stamp(fused.ops.size());
-    auto& op_stack = scratch.op_stack;
+    auto& op_stack = scratch.op_idx_stack;
     op_stack.clear();
     scratch.op_feeds_stamp[prod_idx] = feeds_stamp;
-    op_stack.push_back(producer);
+    op_stack.push_back(prod_idx);
     while (!op_stack.empty()) {
-        Op* op = op_stack.back();
+        Op* op = fused.ops[op_stack.back()];
         op_stack.pop_back();
         for (Var* in : op->inputs()) {
             Op* p = in->input();
@@ -765,7 +861,7 @@ static bool compute_feeds_for_output(Var* out, FusedOp& fused, ReuseScratch& scr
             int p_idx = fused.op_index.get(p);
             if (p_idx >= 0 && scratch.op_feeds_stamp[p_idx] != feeds_stamp) {
                 scratch.op_feeds_stamp[p_idx] = feeds_stamp;
-                op_stack.push_back(p);
+                op_stack.push_back(p_idx);
             }
         }
     }
@@ -778,22 +874,25 @@ static bool compute_feeds_for_output(Var* out, FusedOp& fused, ReuseScratch& scr
 // segment reachable forward from `v` (up to `out`) is elementwise over `v`'s
 // own shape and feeds `out`. A read after the store would see the new value,
 // and an intervening transpose/reindex would read another thread's index.
-static bool reads_before_writing(Var* v, Var* out, FusedOp& fused,
+static bool reads_before_writing(int v_idx, Var* v, Var* out, FusedOp& fused,
                                  ReuseScratch& scratch, uint32_t feeds_stamp) {
+    scratch.ensure_local_consumers(fused);
     const uint32_t seen_stamp = scratch.next_seen_stamp(fused.ops.size());
-    auto& var_stack = scratch.var_stack;
+    auto& var_stack = scratch.var_idx_stack;
     var_stack.clear();
-    var_stack.push_back(v);
+    var_stack.push_back(v_idx);
     bool has_reader = false;
     while (!var_stack.empty()) {
-        Var* cur = var_stack.back();
+        int cur_idx = var_stack.back();
         var_stack.pop_back();
-        for (Op* op : cur->outputs()) {
-            int op_idx = fused.op_index.get(op);
-            if (op_idx < 0) continue;
-            if (cur == v) has_reader = true;
+        const int begin = scratch.var_cons_begin[cur_idx];
+        const int end = scratch.var_cons_begin[cur_idx + 1];
+        if (cur_idx == v_idx && begin < end) has_reader = true;
+        for (int e = begin; e < end; ++e) {
+            int op_idx = scratch.var_cons_ops[e];
             if (scratch.op_seen_stamp[op_idx] == seen_stamp) continue;
             scratch.op_seen_stamp[op_idx] = seen_stamp;
+            Op* op = fused.ops[op_idx];
             if (op->type() != OpType::element || scratch.op_feeds_stamp[op_idx] != feeds_stamp) {
                 var_stack.clear();
                 return false;
@@ -803,7 +902,10 @@ static bool reads_before_writing(Var* v, Var* out, FusedOp& fused,
                     var_stack.clear();
                     return false;
                 }
-                if (o != out) var_stack.push_back(o);
+                if (o != out) {
+                    int o_idx = fused.var_index.get(o);
+                    if (o_idx >= 0) var_stack.push_back(o_idx);
+                }
             }
         }
     }
@@ -901,7 +1003,7 @@ static void reuse_dying_inputs_of(FusedOp& fused,
                 if (!compute_feeds_for_output(out, fused, scratch, feeds_stamp)) break;
                 feeds_ready = true;
             }
-            if (reads_before_writing(v, out, fused, scratch, feeds_stamp)) {
+            if (reads_before_writing(in_idx, v, out, fused, scratch, feeds_stamp)) {
                 best = v;
                 best_idx = in_idx;
             }
@@ -1066,9 +1168,10 @@ struct DeferredGraphWork {
         front = 0;
         lag_bytes = 0;
     }
-    // Apply what is queued if the lock is free, and keep holding it then.
-    bool try_apply_and_hold() {
-        if (!graph_mutation_mutex().try_lock()) return false;
+    // Apply what is queued if the lock is free, transferring ownership of the
+    // held lock to `graph_lock` so unwinding on any exception releases it.
+    bool try_apply_and_hold(std::unique_lock<GraphMutationMutex>& graph_lock) {
+        if (!graph_lock.try_lock()) return false;
         apply();
         return true;
     }
@@ -1081,8 +1184,9 @@ struct DeferredGraphWork {
     void step() {
         if (lag_bytes > async_release_lag_bytes) {
             apply_now();
-        } else if (items.size() - front >= 32 && try_apply_and_hold()) {
-            graph_mutation_mutex().unlock();
+        } else if (items.size() - front >= 32) {
+            std::unique_lock<GraphMutationMutex> graph_lock(graph_mutation_mutex(), std::defer_lock);
+            try_apply_and_hold(graph_lock);
         }
     }
     ~DeferredGraphWork() {
@@ -1161,7 +1265,8 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
     SetupFreeBuffer setup_free_buffer;
     vector<Var*> outputs_bk;
     vector<Var*> fused_outputs_buf;
-    ReuseScratch reuse_scratch;
+    ReuseScratchLease reuse_scratch_lease;
+    auto& reuse_scratch = *reuse_scratch_lease;
     #ifdef HAS_ACCELERATOR
     int sync_times = 0;
     #endif
@@ -1378,27 +1483,28 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
             // otherwise peaked 24 MiB higher; waiting for every reuse instead
             // (or a smaller lag) slowed a batch-1 ResNet-50 step 2.29 ->
             // 2.42 ms, whose largest activation is 1.6 MB.
-            bool holding = false;
-            if (on_worker && (reuse || stream)) {
-                holding = deferred.try_apply_and_hold();
-                if (!holding && reuse
-                        && largest_reuse_candidate(fused_op) * 4 >= async_release_lag_bytes) {
-                    graph_mutation_mutex().lock();
-                    deferred.apply();
-                    holding = true;
+            {
+                std::unique_lock<GraphMutationMutex> reuse_lock(graph_mutation_mutex(), std::defer_lock);
+                if (on_worker && (reuse || stream)) {
+                    bool holding = deferred.try_apply_and_hold(reuse_lock);
+                    if (!holding && reuse
+                            && largest_reuse_candidate(fused_op) * 4 >= async_release_lag_bytes) {
+                        reuse_lock.lock();
+                        deferred.apply();
+                        holding = true;
+                    }
+                    if (!holding) reuse = stream = false;
                 }
-                if (!holding) reuse = stream = false;
+                if (reuse || stream) {
+                    reuse_scratch.mark_last_used(fused_op, plan.release_after[rid], plan.all_vars);
+                    // What running the segment would flag anyway (see below), so
+                    // that `_needed_by_backward` is final when it is read.
+                    propergate_needed_flags(fused_op);
+                    const std::unordered_set<Var*>* pinned_ptr = kept_state ? &kept_state->pinned : nullptr;
+                    if (stream) fused_op.streamed_inputs = dying_stream_mask(fused_op, pinned_ptr, reuse_scratch);
+                    if (reuse) reuse_dying_inputs_of(fused_op, pinned_ptr, allocator, reused_inputs, reuse_scratch);
+                }
             }
-            if (reuse || stream) {
-                reuse_scratch.mark_last_used(fused_op, plan.release_after[rid], plan.all_vars);
-                // What running the segment would flag anyway (see below), so
-                // that `_needed_by_backward` is final when it is read.
-                propergate_needed_flags(fused_op);
-                const std::unordered_set<Var*>* pinned_ptr = kept_state ? &kept_state->pinned : nullptr;
-                if (stream) fused_op.streamed_inputs = dying_stream_mask(fused_op, pinned_ptr, reuse_scratch);
-                if (reuse) reuse_dying_inputs_of(fused_op, pinned_ptr, allocator, reused_inputs, reuse_scratch);
-            }
-            if (holding) graph_mutation_mutex().unlock();
             for (auto* var : op->outputs()) {
                 // the return value used to be discarded: a CPU OOM reached the
                 // generated kernel as a null pointer and crashed there

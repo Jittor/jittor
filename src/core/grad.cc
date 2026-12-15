@@ -541,10 +541,10 @@ namespace {
 struct GradOpSnapshot {
     Op* op;
     int input_index;
-    uint32 out_begin;
-    uint32 out_size;
-    uint32 in_begin;
-    uint32 in_size;
+    size_t out_begin;
+    size_t out_size;
+    size_t in_begin;
+    size_t in_size;
 };
 
 struct SingleSliceGradInfo {
@@ -609,12 +609,12 @@ struct GradScratch {
         clear_and_cap(batched, 4096);
         clear_and_cap(single_slice_info);
         clear_and_cap(cands, 4096);
-        successors.release_excess(131072);
-        topo_deps.release_excess(131072);
-        grad_nodes.release_excess(131072);
-        gvar_index.release_excess(131072);
-        consumed_grouped_ops.release_excess(131072);
-        grad_held_idx.release_excess(131072);
+        successors.clear_and_cap(131072);
+        topo_deps.clear_and_cap(131072);
+        grad_nodes.clear_and_cap(131072);
+        gvar_index.clear_and_cap(131072);
+        consumed_grouped_ops.clear_and_cap(131072);
+        grad_held_idx.clear_and_cap(131072);
     }
 };
 
@@ -792,19 +792,19 @@ vector<VarPtr> grad(
             if (is_grouped && consumed_grouped_ops.has(op))
                 continue;
 
-            const uint32 ob = (uint32)snapshot_outputs.size();
+            const size_t ob = snapshot_outputs.size();
             for (Var* out : op->outputs())
                 snapshot_outputs.emplace_back(out, gvar_index.get(out));
-            const uint32 osz = (uint32)snapshot_outputs.size() - ob;
+            const size_t osz = snapshot_outputs.size() - ob;
 
-            const uint32 ib = (uint32)snapshot_input_grad_ids.size();
+            const size_t ib = snapshot_input_grad_ids.size();
             if (is_grouped) {
                 consumed_grouped_ops[op] = 1;
                 for (Var* in : op->inputs())
                     snapshot_input_grad_ids.push_back(
                         is_requires_grad_disabled_edge(in, op) ? -1 : gvar_index.get(in));
             }
-            const uint32 isz = (uint32)snapshot_input_grad_ids.size() - ib;
+            const size_t isz = snapshot_input_grad_ids.size() - ib;
             outgoing.push_back({op, it.index, ob, osz, ib, isz});
         }
 
@@ -1191,7 +1191,7 @@ vector<VarPtr> grad(
                     }
                 }
             } else {
-                for (uint32 oi = 0; oi < snapshot.out_size; ++oi) {
+                for (size_t oi = 0; oi < snapshot.out_size; ++oi) {
                     const auto& output = snapshot_outputs[snapshot.out_begin + oi];
                     Var* out = output.first;
                     int id = output.second;

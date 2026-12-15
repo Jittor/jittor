@@ -180,6 +180,35 @@ class TestReuseDyingInputsEdgeCases(JittorTestCase):
         for flag in (1, 2):
             np.testing.assert_allclose(run_chain(flag), ref, rtol=1e-5, atol=1e-5)
 
+    def test_high_fanout_shared_input_across_many_segments(self, device):
+        # One shared >=256 KiB unheld input consumed by 256 separate fused
+        # segments (exceeding fuser sibling cutoff of 16): must not clobber
+        # early, must release cleanly on the final reader (flag=2), and must
+        # not scale quadratically in global fanout.
+        a = _randn(15, 256, 256) * 0.05
+        n_readers = 256
+
+        def run(flag):
+            with jt.flag_scope(reuse_dying_inputs=flag, auto_graph_replay=0):
+                shared = jt.array(a) + 0.1
+                jt.sync([shared])
+                outs = []
+                for k in range(n_readers):
+                    # Each consumer produces a 256 KiB elementwise output and
+                    # stops fusion into a single segment via stop_fuse so each
+                    # triggers `reuse_dying_inputs_of` independently.
+                    y = (shared * (1.0 + 0.001 * k) + 0.01 * k).stop_fuse()
+                    outs.append(y.sum())
+                del shared
+                total = outs[0]
+                for o in outs[1:]:
+                    total = total + o
+                return float(total.item())
+
+        ref = run(0)
+        for flag in (1, 2):
+            np.testing.assert_allclose(run(flag), ref, rtol=1e-4, atol=1e-3)
+
 
 class TestGradZeroAllocEdgeCases(JittorTestCase):
     """Edge cases for flat CSR `GradOpSnapshot`, `GradScratch`, and `held_vars`."""
@@ -240,7 +269,7 @@ class TestGradZeroAllocEdgeCases(JittorTestCase):
         g1_b = jt.grad(y, x, retain_graph=False)
         # Third backward after retain_graph=False (while graph edges are still
         # pending) must raise on the released graph instead of returning zeros.
-        with self.assertRaises(Exception):
+        with self.assertRaisesRegex(RuntimeError, r"backward through the graph a second time"):
             jt.grad(y, x)
         np.testing.assert_allclose(g1_a.numpy(), 3 * x_np**2 + 4 * x_np - 5, rtol=1e-5, atol=1e-5)
         np.testing.assert_allclose(g1_b.numpy(), g1_a.numpy(), rtol=1e-5, atol=1e-5)
@@ -395,6 +424,33 @@ class TestGradZeroAllocEdgeCases(JittorTestCase):
             np.testing.assert_allclose(got[0], ref[0], rtol=1e-4, atol=1e-4)
             for a, b in zip(got[1:], ref[1:]):
                 np.testing.assert_allclose(a, b, rtol=1e-4, atol=1e-4)
+
+    def test_grad_scratch_recovers_after_exception_in_hook_or_custom_backward(self, device):
+        class _BoomFn(jt.Function):
+            def execute(self, x):
+                return x * 2.0
+            def grad(self, g):
+                raise RuntimeError("intentional backward boom")
+
+        # 1. Exception inside custom op backward unwinds GradScratchLease cleanly
+        x = jt.array([1.0, 2.0, 3.0], dtype="float32")
+        y = _BoomFn.apply(x).sum()
+        with self.assertRaisesRegex(RuntimeError, "intentional backward boom"):
+            jt.grad(y, x)
+
+        # 2. Exception inside tensor hook unwinds GradScratchLease cleanly
+        x2 = jt.array([2.0, -1.0, 4.0], dtype="float32")
+        m2 = x2 * x2
+        def boom_hook(g):
+            raise RuntimeError("intentional hook boom")
+        m2.register_hook(boom_hook)
+        with self.assertRaisesRegex(RuntimeError, "intentional hook boom"):
+            jt.grad(m2.sum(), x2)
+
+        # 3. Subsequent grad() calls must work cleanly with zero stale NodeIndex keys
+        x3 = jt.array([1.5, -2.5, 3.5], dtype="float32")
+        g3 = jt.grad((x3 * x3 * x3).sum(), x3)
+        np.testing.assert_allclose(g3.numpy(), [6.75, 18.75, 36.75], rtol=1e-5, atol=1e-5)
 
 
 instantiate_device_type_tests(TestReuseDyingInputsEdgeCases, globals())

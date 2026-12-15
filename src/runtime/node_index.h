@@ -52,6 +52,7 @@ struct NodeIndex {
     // That is what makes reset() O(1): clearing a table that is reused for
     // every fused op of a run would otherwise memset it thousands of times.
     uint32 generation = 0;
+    bool dirty = false;
 
     inline void reset(size_t n) {
         size_t capacity = 8;
@@ -62,6 +63,7 @@ struct NodeIndex {
         if (slots.size() < capacity || generation == 0xffffffffu) {
             slots.assign(capacity, Slot{nullptr, 0, 0});
             generation = 0;
+            dirty = false;
         }
         // Reusing a larger table than asked for is fine and saves the realloc,
         // so the mask always follows the table that is actually there.
@@ -89,6 +91,7 @@ struct NodeIndex {
             slots[i].value = 0;
             slots[i].gen = generation;
             count++;
+            dirty = true;
         }
         return slots[i].value;
     }
@@ -106,11 +109,13 @@ struct NodeIndex {
         slots[i].value = new_val;
         slots[i].gen = generation;
         count++;
+        dirty = true;
         return {new_val, true};
     }
 
     /// This node's value, or `_default` when it was never indexed.
     inline int get(Node* node, int _default=-1) const {
+        if (PREDICT_BRANCH_NOT_TAKEN(slots.empty())) return _default;
         size_t i = probe(node);
         while (slots[i].gen == generation) {
             if (slots[i].key == node) return slots[i].value;
@@ -120,6 +125,7 @@ struct NodeIndex {
     }
 
     inline bool has(Node* node) const {
+        if (PREDICT_BRANCH_NOT_TAKEN(slots.empty())) return false;
         size_t i = probe(node);
         while (slots[i].gen == generation) {
             if (slots[i].key == node) return true;
@@ -130,6 +136,7 @@ struct NodeIndex {
 
     /// Update an existing entry in a single probe; returns true if found.
     inline bool set_if_present(Node* node, int32 val) {
+        if (PREDICT_BRANCH_NOT_TAKEN(slots.empty())) return false;
         size_t i = probe(node);
         while (slots[i].gen == generation) {
             if (slots[i].key == node) {
@@ -141,6 +148,28 @@ struct NodeIndex {
         return false;
     }
 
+    /// Wipe every stored Node* key while keeping bounded capacity for zero-alloc
+    /// reuse. Releases oversized or severely under-utilized backing storage.
+    inline void clear_and_cap(size_t max_slots) {
+        if (slots.size() > max_slots || (slots.size() > 8192 && count * 16 < slots.size())) {
+            vector<Slot>().swap(slots);
+            mask = 0;
+            limit = 0;
+            count = 0;
+            generation = 0;
+            dirty = false;
+            return;
+        }
+        if (dirty && !slots.empty()) {
+            std::fill(slots.begin(), slots.end(), Slot{nullptr, 0, 0});
+            dirty = false;
+        }
+        count = 0;
+        // Keep generation != 0 while backing slots exist so every zeroed slot
+        // (gen == 0) compares unequal if queried before the next reset().
+        generation = slots.empty() ? 0 : 1;
+    }
+
     /// Release oversized backing storage on reusable scratch tables.
     inline void release_excess(size_t max_slots) {
         if (slots.size() > max_slots) {
@@ -149,6 +178,7 @@ struct NodeIndex {
             limit = 0;
             count = 0;
             generation = 0;
+            dirty = false;
         }
     }
 };
