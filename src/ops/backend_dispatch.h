@@ -11,6 +11,8 @@
 
 namespace jittor {
 
+struct Var;
+
 // Unified backend operator slots. Frontends (python/jittor and compat/torch)
 // dispatch through these backend-neutral slots rather than naming backend-
 // specific operators (e.g. CUDA fast_* ops). Each backend registers its own
@@ -147,5 +149,23 @@ vector<string> backend_op_dtypes(const string& backend, const string& slot_name)
 
 // @pyjt(backend_op_impl_name)
 string backend_op_impl_name(const string& backend, const string& slot_name);
+
+// Decomposed op budget for vertical NVRTC fusion of SiLU (`x * sigmoid(x)` in
+// fp32, `wide / (exp(-wide) + 1.0)` with fp32 opmath casts in fp16/bf16).
+inline int silu_decomposed_ops(NanoString dtype) {
+    return dtype == ns_float32 ? 2 : 7;
+}
+
+// Returns true when `x` is a gradient-free, unmaterialized, contiguous
+// elementwise/broadcast Var whose fused decomposition (`decomposed_ops` ops)
+// fits within `fuse_op_limit` (half precision) and `fuse_op_hard_limit`.
+// Holds `GraphEntryScope` so async worker completion cannot race with
+// inspecting `x->is_finished()`, `x->mem_ptr`, or `x->input()`.
+EXTERN_LIB bool can_fuse_lazy_unary_input(Var* x, int decomposed_ops);
+
+// Python-accessible wrapper so Python CUDA fallbacks (e.g. pointwise_cuda.py)
+// share the exact same thread-safe eligibility and budget check.
+// @pyjt(_can_fuse_lazy_unary_input)
+bool py_can_fuse_lazy_unary_input(PyObject* x, int decomposed_ops);
 
 } // namespace jittor

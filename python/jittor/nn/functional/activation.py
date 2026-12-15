@@ -593,6 +593,12 @@ def silu(x, inplace=False):     # inplace: accepted for torch/mmcv compat, ignor
             with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
                 wide = x.float32()
                 result = (wide * wide.sigmoid()).cast(dtype)
+        elif jt.flags.no_grad or x.is_stop_grad():
+            # Match fast_silu's exact `xf / (1.0f + expf(-xf))` formula so
+            # vertically fused half-precision inference is bit-exact across
+            # all 65,536 FP16/BF16 bit patterns.
+            wide = x.float32()
+            result = (wide / ((-wide).exp() + 1.0)).cast(dtype)
         else:
             wide = x.float32()
             result = (wide * wide.sigmoid()).cast(dtype)

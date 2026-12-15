@@ -3,17 +3,21 @@
 Verifies:
 1. Gradient-free lazy elementwise/broadcast producers fuse vertically with
    NVRTC-compatible activations (F.silu, nn.SiLU, F.gelu, nn.GELU, F.relu,
-   F.leaky_relu, F.hardswish, F.hardsigmoid, F.hardtanh, F.softplus, F.mish,
-   F.logsigmoid, F.softsign, F.tanhshrink, torch.clamp, torch.rsqrt, torch.log2)
-   into a single NVRTC kernel with strictly lower allocated VRAM than two-step
-   materialized execution.
+   F.leaky_relu, F.hardsigmoid, F.hardtanh, F.softplus, F.mish,
+   F.logsigmoid, F.softsign, F.tanhshrink, torch.clamp, torch.rsqrt, torch.log2,
+   torch.deg2rad, torch.rad2deg) into a single NVRTC kernel with strictly lower
+   allocated VRAM than two-step materialized execution.
 2. Materialized standalone inputs, non-fusible producers (e.g. F.linear),
-   stop_fuse() inputs, and grad-enabled training inputs stay on precompiled
-   fast_silu / fast_unary_ext paths (zero standalone or training VRAM regression).
-3. Exact numerical parity (forward & backward across fp32/fp16/bf16, multi-consumer
-   DAGs, 0-size, scalars, >8D, non-contiguous views, in-place, and torch.compile).
+   stop_fuse() inputs, excluded ops (e.g. F.hardswish), tight fuse_op_limit /
+   fuse_op_hard_limit budgets, and grad-enabled training inputs stay on
+   precompiled fast_silu / fast_unary_ext / cuda_eager_gelu paths.
+3. Extreme-value parity across all allowlisted FP32 ops (<= 1 ULP, zero NaN/inf
+   divergence), exhaustive 65,536-value bit-exact FP16 & BF16 sweeps, forward &
+   backward parity, multi-consumer DAGs, 0-size, scalars, >8D, non-contiguous
+   views, in-place identity & aliasing, and torch.compile.
 """
 
+import math
 import re
 import unittest
 
@@ -25,7 +29,7 @@ import torch.nn.functional as F
 
 
 def _profile_region(fn):
-    """Warm up once, then return (kernel_count, total_alloc_mib, summary_text)."""
+    """Warm up once, then return (kernel_count, total_alloc_mib, summary_text, out)."""
     out = fn()
     torch.cuda.synchronize()
     del out
@@ -39,6 +43,14 @@ def _profile_region(fn):
     m_alloc = re.search(r"allocations / frees in region\s+\d+\s*/\s*\d+\s*\(([0-9.]+)\s+MiB allocated", txt)
     alloc_mib = float(m_alloc.group(1)) if m_alloc else 0.0
     return kernels, alloc_mib, txt, out
+
+
+def _ulp_diff_f32(a, b):
+    ai = a.view(np.int32)
+    bi = b.view(np.int32)
+    ai = np.where(ai < 0, np.int32(-2147483648) - ai, ai)
+    bi = np.where(bi < 0, np.int32(-2147483648) - bi, bi)
+    return np.abs(ai.astype(np.int64) - bi.astype(np.int64))
 
 
 class TestVerticalActivationFusion(unittest.TestCase):
@@ -68,11 +80,13 @@ class TestVerticalActivationFusion(unittest.TestCase):
             bd_16 = b_d.to(torch.float16)
             mb_16 = m_bs.to(torch.float16)
 
-            silu_mod = nn.SiLU()
-            gelu_mod = nn.GELU()
+            x_pos = x_nchw.abs() + 0.5
             jt.sync_all(True)
 
-            # 1. Lazy elementwise/broadcast chains MUST fuse into 1 NVRTC kernel.
+            silu_mod = nn.SiLU()
+            gelu_mod = nn.GELU()
+
+            # 1. Lazy elementwise/broadcast chains fuse into 1 single NVRTC kernel.
             fused_cases = [
                 ("F.silu fp32", lambda: F.silu(x_nchw * sc + bi)),
                 ("F.silu bf16", lambda: F.silu(x_bf * sc_bf + bi_bf)),
@@ -85,57 +99,174 @@ class TestVerticalActivationFusion(unittest.TestCase):
                 ("F.gelu(tanh) fp32", lambda: F.gelu((x_bsd + b_d) * m_bs, approximate="tanh")),
                 ("nn.GELU fp32", lambda: gelu_mod((x_bsd + b_d) * m_bs)),
                 ("F.relu fp32", lambda: F.relu(x_nchw * sc + bi)),
-                ("F.leaky_relu fp32", lambda: F.leaky_relu((x_bsd + b_d) * m_bs, 0.1)),
-                ("F.hardswish fp32", lambda: F.hardswish((x_bsd + b_d) * m_bs)),
-                ("F.hardsigmoid fp32", lambda: F.hardsigmoid((x_bsd + b_d) * m_bs)),
-                ("F.hardsigmoid bf16", lambda: F.hardsigmoid((xb_bf + bd_bf) * mb_bf)),
-                ("F.hardtanh fp32", lambda: F.hardtanh((x_bsd + b_d) * m_bs, -1.0, 1.0)),
-                ("F.hardtanh bf16", lambda: F.hardtanh((xb_bf + bd_bf) * mb_bf, -1.0, 1.0)),
-                ("F.softplus fp32", lambda: F.softplus((x_bsd + b_d) * m_bs, beta=1.5, threshold=15.0)),
-                ("F.mish fp32", lambda: F.mish((x_bsd + b_d) * m_bs)),
-                ("F.logsigmoid fp32", lambda: F.logsigmoid((x_bsd + b_d) * m_bs)),
-                ("F.softsign fp32", lambda: F.softsign((x_bsd + b_d) * m_bs)),
-                ("F.tanhshrink fp32", lambda: F.tanhshrink((x_bsd + b_d) * m_bs)),
+                ("F.leaky_relu fp32", lambda: F.leaky_relu(x_nchw * sc + bi, 0.1)),
+                ("F.hardsigmoid fp32", lambda: F.hardsigmoid(x_nchw * sc + bi)),
+                ("F.hardsigmoid bf16", lambda: F.hardsigmoid(x_bf * sc_bf + bi_bf)),
+                ("F.hardsigmoid fp16", lambda: F.hardsigmoid(x_16 * sc_16 + bi_16)),
+                ("F.hardtanh fp32", lambda: F.hardtanh(x_nchw * sc + bi, -1.0, 1.0)),
+                ("F.hardtanh bf16", lambda: F.hardtanh(x_bf * sc_bf + bi_bf, -1.0, 1.0)),
+                ("F.hardtanh fp16", lambda: F.hardtanh(x_16 * sc_16 + bi_16, -1.0, 1.0)),
+                ("F.softplus fp32", lambda: F.softplus(x_nchw * sc + bi)),
+                ("F.mish fp32", lambda: F.mish(x_nchw * sc + bi)),
+                ("F.logsigmoid fp32", lambda: F.logsigmoid(x_nchw * sc + bi)),
+                ("F.softsign fp32", lambda: F.softsign(x_nchw * sc + bi)),
+                ("F.tanhshrink fp32", lambda: F.tanhshrink(x_nchw * sc + bi)),
                 ("torch.clamp fp32", lambda: torch.clamp((x_bsd + b_d) * m_bs, -1.0, 1.0)),
                 ("torch.clamp bf16", lambda: torch.clamp((xb_bf + bd_bf) * mb_bf, -1.0, 1.0)),
+                ("torch.clamp fp16", lambda: torch.clamp((xb_16 + bd_16) * mb_16, -1.0, 1.0)),
+                ("torch.rsqrt fp32", lambda: torch.rsqrt(x_pos * 1.5 + 0.25)),
+                ("torch.log2 fp32", lambda: torch.log2(x_pos * 1.5 + 0.25)),
+                ("torch.deg2rad fp32", lambda: torch.deg2rad(x_nchw * sc + bi)),
+                ("torch.rad2deg fp32", lambda: torch.rad2deg(x_nchw * sc + bi)),
             ]
             for label, fn in fused_cases:
                 kcnt, _, txt, _ = _profile_region(fn)
                 self.assertEqual(kcnt, 1, msg=f"{label}: expected 1 fused kernel, got {kcnt}\n{txt}")
                 self.assertIn("jittor_nvrtc_kernel", txt, msg=f"{label}: expected NVRTC kernel\n{txt}")
-                self.assertNotIn("fast_silu", txt, msg=f"{label}: unexpected fast_silu launch\n{txt}")
-                self.assertNotIn("fast_unary_ext", txt, msg=f"{label}: unexpected fast_unary_ext launch\n{txt}")
 
-            xp = x_bsd.abs() + 0.5
-            bp = b_d.abs() + 0.5
-            mp = m_bs + 0.5
-            jt.sync_all(True)
-            for label, fn in (
-                ("torch.rsqrt fp32", lambda: torch.rsqrt((xp + bp) * mp)),
-                ("torch.log2 fp32", lambda: torch.log2((xp + bp) * mp)),
-            ):
-                kcnt, _, txt, _ = _profile_region(fn)
-                self.assertEqual(kcnt, 1, msg=f"{label}: expected 1 fused kernel, got {kcnt}\n{txt}")
-                self.assertIn("jittor_nvrtc_kernel", txt, msg=f"{label}: expected NVRTC kernel\n{txt}")
-
-            # 2. Standalone materialized inputs MUST remain on precompiled fast_* ops.
-            for label, fn in (
-                ("standalone F.silu fp32", lambda: F.silu(x_nchw)),
-                ("standalone F.silu bf16", lambda: F.silu(x_bf)),
-                ("standalone nn.SiLU fp32", lambda: silu_mod(x_nchw)),
-                ("standalone F.gelu fp32", lambda: F.gelu(x_bsd)),
-                ("standalone F.gelu bf16", lambda: F.gelu(xb_bf)),
-            ):
+            # 2. Standalone materialized inputs MUST stay on precompiled fast_* kernels.
+            materialized_cases = [
+                ("standalone F.silu fp32", lambda: F.silu(x_nchw), "k_fast_unary_f32_vec4<38>"),
+                ("standalone F.silu bf16", lambda: F.silu(x_bf), "k_silu_16f_vec2<true>"),
+                ("standalone nn.SiLU fp32", lambda: silu_mod(x_nchw), "k_fast_unary_f32_vec4<38>"),
+                ("standalone F.gelu fp32", lambda: F.gelu(x_bsd), "k_fast_unary_f32_vec4<37>"),
+                ("standalone F.gelu bf16", lambda: F.gelu(xb_bf), "k_fast_unary_16f_vec8<37, true>"),
+                ("standalone F.hardtanh fp16", lambda: F.hardtanh(x_16, -1.0, 1.0), "k_fast_unary_16f_vec8<30, false>"),
+            ]
+            for label, fn, expected_kernel in materialized_cases:
                 kcnt, _, txt, _ = _profile_region(fn)
                 self.assertEqual(kcnt, 1, msg=f"{label}: expected 1 kernel, got {kcnt}\n{txt}")
-                self.assertNotIn("jittor_nvrtc_kernel", txt, msg=f"{label}: should stay on precompiled fast path\n{txt}")
+                self.assertIn(expected_kernel, txt, msg=f"{label}: expected precompiled {expected_kernel}\n{txt}")
+                self.assertNotIn("jittor_nvrtc_kernel", txt, msg=f"{label}: should not use NVRTC\n{txt}")
 
-            # 3. stop_fuse() and non-fusible producers (F.linear) keep fast_silu.
+            # 3. Excluded op (F.hardswish), stop_fuse(), and non-fusible producers keep fast_*.
+            self.assertEqual(F.hardswish(x_nchw * sc + bi)._producer_op(), "fast_unary_ext")
             zf = (x_nchw * sc + bi).stop_fuse()
             self.assertEqual(F.silu(zf)._producer_op(), "fast_silu")
             w_lin = torch.randn(128, 128, device="cuda", dtype=torch.float32)
             lin_out = F.linear(x_bsd, w_lin)
             self.assertEqual(F.silu(lin_out)._producer_op(), "fast_silu")
+
+    def test_fuse_op_limit_does_not_increase_launches(self):
+        """Under tight fuse_op_limit / fuse_op_hard_limit, keep precompiled fast_* ops."""
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0), torch.no_grad():
+            x16 = torch.randn(4, 16, 16, 16, device="cuda", dtype=torch.float16)
+            s16 = torch.randn(1, 16, 1, 1, device="cuda", dtype=torch.float16)
+            b16 = torch.randn(1, 16, 1, 1, device="cuda", dtype=torch.float16)
+            x32, s32, b32 = x16.float(), s16.float(), b16.float()
+            jt.sync_all(True)
+
+            with jt.flag_scope(fuse_op_limit=2):
+                for label, fn, expected_op in (
+                    ("fp16 hardtanh L=2", lambda: F.hardtanh(x16 * s16 + b16, -1.0, 1.0), "fast_unary_ext"),
+                    ("fp16 clamp L=2", lambda: torch.clamp((x16 + b16) * s16, -1.0, 1.0), "fast_unary_ext"),
+                    ("fp16 silu L=2", lambda: F.silu(x16 * s16 + b16), "fast_silu"),
+                    ("fp16 gelu L=2", lambda: F.gelu(x16 * s16 + b16), "fast_unary_ext"),
+                    ("fp16 hardsigmoid L=2", lambda: F.hardsigmoid(x16 * s16 + b16), "fast_unary_ext"),
+                ):
+                    self.assertEqual(fn()._producer_op(), expected_op, msg=f"{label}: should keep {expected_op}")
+                    kcnt, _, txt, _ = _profile_region(fn)
+                    self.assertLessEqual(
+                        kcnt, 2, msg=f"{label}: expected <= 2 launches under fuse_op_limit=2, got {kcnt}\n{txt}"
+                    )
+
+            with jt.flag_scope(fuse_op_hard_limit=4):
+                for label, fn in (
+                    ("fp32 gelu H=4", lambda: F.gelu(x32 * s32 + b32)),
+                    ("fp32 softplus H=4", lambda: F.softplus(x32 * s32 + b32)),
+                    ("fp32 logsigmoid H=4", lambda: F.logsigmoid(x32 * s32 + b32)),
+                ):
+                    self.assertEqual(fn()._producer_op(), "fast_unary_ext", msg=f"{label}: should keep fast_unary_ext")
+                    kcnt, _, txt, _ = _profile_region(fn)
+                    self.assertLessEqual(
+                        kcnt, 2, msg=f"{label}: expected <= 2 launches under fuse_op_hard_limit=4, got {kcnt}\n{txt}"
+                    )
+
+    def test_extreme_values_and_exhaustive_fp16_bf16_parity(self):
+        """Audit extreme FP32 values (including Hardswish) and all 65,536 FP16/BF16 values."""
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0), torch.no_grad():
+            vals_f32 = np.array([
+                3.4028235e38, -3.4028235e38, 1e38, -1e38, 1e20, -1e20,
+                100.0, -100.0, 20.0, -20.0, 6.0, -6.0, 3.0, -3.0,
+                1.0, -1.0, 1e-6, -1e-6, 1e-38, -1e-38, 1.4e-45, -1.4e-45,
+                0.0, -0.0, float("inf"), float("-inf"), float("nan"),
+                -2.724609375, 0.5, -0.5,
+            ], dtype=np.float32)
+            x32 = torch.tensor(vals_f32, device="cuda", dtype=torch.float32)
+            one32 = torch.ones((1,), device="cuda", dtype=torch.float32)
+            jt.sync_all(True)
+
+            # Hardswish stays on fast_unary_ext: 1e38 -> 1e38 (not inf), -inf -> 0.0 (not NaN).
+            hw_lazy = F.hardswish(x32 * one32)
+            self.assertEqual(hw_lazy._producer_op(), "fast_unary_ext")
+            hw_ref = F.hardswish(x32)
+            hw_l = hw_lazy.cpu().numpy()
+            hw_r = hw_ref.cpu().numpy()
+            self.assertTrue(np.isfinite(hw_l[2]) and hw_l[2] == hw_r[2], f"hardswish(1e38)={hw_l[2]}")
+            self.assertEqual(float(hw_l[25]), 0.0, f"hardswish(-inf)={hw_l[25]}")
+            np.testing.assert_array_equal(np.isnan(hw_l), np.isnan(hw_r))
+
+            # Every allowlisted FP32 op matches materialized fast_* on extremes (<= 1 ULP).
+            for name, fn in (
+                ("silu", F.silu),
+                ("gelu_none", lambda t: F.gelu(t, approximate="none")),
+                ("gelu_tanh", lambda t: F.gelu(t, approximate="tanh")),
+                ("hardsigmoid", F.hardsigmoid),
+                ("clamp", lambda t: torch.clamp(t, -2.0, 3.0)),
+                ("hardtanh", lambda t: F.hardtanh(t, -2.0, 3.0)),
+                ("leaky_relu", lambda t: F.leaky_relu(t, 0.1)),
+                ("softplus", F.softplus),
+                ("mish", F.mish),
+                ("logsigmoid", F.logsigmoid),
+                ("softsign", F.softsign),
+                ("tanhshrink", F.tanhshrink),
+                ("rsqrt", torch.rsqrt),
+                ("log2", torch.log2),
+                ("deg2rad", torch.deg2rad),
+                ("rad2deg", torch.rad2deg),
+            ):
+                r_np = fn(x32).cpu().numpy()
+                l_np = fn(x32 * one32).cpu().numpy()
+                nan_r, nan_l = np.isnan(r_np), np.isnan(l_np)
+                inf_r, inf_l = np.isinf(r_np), np.isinf(l_np)
+                np.testing.assert_array_equal(nan_l, nan_r, err_msg=f"fp32:{name} NaN mismatch")
+                np.testing.assert_array_equal(inf_l, inf_r, err_msg=f"fp32:{name} inf mismatch")
+                both_inf = inf_r & inf_l
+                if np.any(both_inf):
+                    np.testing.assert_array_equal(
+                        np.sign(l_np[both_inf]), np.sign(r_np[both_inf]),
+                        err_msg=f"fp32:{name} inf sign mismatch",
+                    )
+                fin = ~(nan_r | inf_r)
+                if np.any(fin):
+                    max_ulp = int(np.max(_ulp_diff_f32(r_np[fin], l_np[fin])))
+                    self.assertLessEqual(max_ulp, 1, msg=f"fp32:{name} exceeded 1 ULP on extremes (max={max_ulp})")
+
+            # Exhaustive 65,536-value FP16 & BF16 bit-exact sweep for all half-precision allowlisted ops.
+            all_u16 = np.arange(65536, dtype=np.uint16)
+            x16 = torch.tensor(all_u16.view(np.float16), device="cuda", dtype=torch.float16)
+            one16 = torch.ones((1,), device="cuda", dtype=torch.float16)
+            all_f32_bf16 = (all_u16.astype(np.uint32) << 16).view(np.float32)
+            xbf = torch.tensor(all_f32_bf16, device="cuda", dtype=torch.float32).bfloat16()
+            onebf = torch.ones((1,), device="cuda", dtype=torch.bfloat16)
+            jt.sync_all(True)
+
+            half_ops = (
+                ("silu", F.silu),
+                ("gelu_none", lambda t: F.gelu(t, approximate="none")),
+                ("hardsigmoid", F.hardsigmoid),
+                ("clamp", lambda t: torch.clamp(t, -2.0, 3.0)),
+                ("hardtanh", lambda t: F.hardtanh(t, -2.0, 3.0)),
+            )
+            for dt_label, xt, onet in (("fp16", x16, one16), ("bf16", xbf, onebf)):
+                for name, fn in half_ops:
+                    r_np = fn(xt).float().cpu().numpy()
+                    l_np = fn(xt * onet).float().cpu().numpy()
+                    nan_r, nan_l = np.isnan(r_np), np.isnan(l_np)
+                    np.testing.assert_array_equal(nan_l, nan_r, err_msg=f"{dt_label}:{name} NaN mismatch")
+                    non_nan = ~nan_r
+                    diff_cnt = int(np.sum(r_np.view(np.uint32)[non_nan] != l_np.view(np.uint32)[non_nan]))
+                    self.assertEqual(diff_cnt, 0, msg=f"{dt_label}:{name} had {diff_cnt} bit diffs across 65,536 values")
 
     def test_lazy_chain_strictly_reduces_allocated_vram(self):
         with jt.flag_scope(use_cuda=1), torch.no_grad():
@@ -225,12 +356,13 @@ class TestVerticalActivationFusion(unittest.TestCase):
                     ("logsigmoid", F.logsigmoid),
                     ("softsign", F.softsign),
                     ("tanhshrink", F.tanhshrink),
+                    ("clamp", lambda z: torch.clamp(z, -1.0, 1.0)),
                 ):
                     with torch.no_grad():
-                        y_inf = fn(xg * sg + bg)
-                        z_mat = xg * sg + bg
+                        z_mat = xg.detach() * sg.detach() + bg.detach()
                         z_mat.sync()
                         y_mat = fn(z_mat)
+                        y_inf = fn(xg.detach() * sg.detach() + bg.detach())
                         np.testing.assert_allclose(
                             y_inf.float().cpu().numpy(),
                             y_mat.float().cpu().numpy(),
@@ -241,15 +373,28 @@ class TestVerticalActivationFusion(unittest.TestCase):
 
                     y_tr = fn(xg * sg + bg)
                     gx, gs, gb = torch.autograd.grad(y_tr.float().sum(), [xg, sg, bg])
-                    xc = xg.detach().float().cpu().requires_grad_(True)
-                    sc_c = sg.detach().float().cpu().requires_grad_(True)
-                    bc_c = bg.detach().float().cpu().requires_grad_(True)
-                    yc = fn(xc * sc_c + bc_c)
-                    gxc, gsc, gbc = torch.autograd.grad(yc.sum(), [xc, sc_c, bc_c])
-                    np.testing.assert_allclose(y_tr.float().cpu().numpy(), yc.detach().numpy(), rtol=rtol, atol=atol, err_msg=f"train fwd {name} {dt}")
-                    np.testing.assert_allclose(gx.float().cpu().numpy(), gxc.numpy(), rtol=rtol, atol=atol, err_msg=f"train gx {name} {dt}")
-                    np.testing.assert_allclose(gs.float().cpu().numpy(), gsc.numpy(), rtol=rtol, atol=atol, err_msg=f"train gs {name} {dt}")
-                    np.testing.assert_allclose(gb.float().cpu().numpy(), gbc.numpy(), rtol=rtol, atol=atol, err_msg=f"train gb {name} {dt}")
+                    # Materialized-intermediate GPU reference (identical dtype quantization).
+                    z_tr_mat = xg * sg + bg
+                    z_tr_mat.sync()
+                    y_tr_mat = fn(z_tr_mat)
+                    gxm, gsm, gbm = torch.autograd.grad(y_tr_mat.float().sum(), [xg, sg, bg])
+                    np.testing.assert_allclose(y_tr.float().cpu().numpy(), y_tr_mat.float().cpu().numpy(), rtol=rtol, atol=atol, err_msg=f"train mat fwd {name} {dt}")
+                    np.testing.assert_allclose(gx.float().cpu().numpy(), gxm.float().cpu().numpy(), rtol=rtol, atol=atol, err_msg=f"train mat gx {name} {dt}")
+                    np.testing.assert_allclose(gs.float().cpu().numpy(), gsm.float().cpu().numpy(), rtol=rtol, atol=atol, err_msg=f"train mat gs {name} {dt}")
+                    np.testing.assert_allclose(gb.float().cpu().numpy(), gbm.float().cpu().numpy(), rtol=rtol, atol=atol, err_msg=f"train mat gb {name} {dt}")
+
+                    # CPU fp32 reference for fp32 and smooth low-precision ops (piecewise
+                    # kink ops like clamp/hardtanh can quantize across exact boundaries in bf16/fp16).
+                    if dt == torch.float32 or name not in ("clamp", "hardtanh", "leaky_relu", "hardsigmoid", "hardswish"):
+                        xc = xg.detach().float().cpu().requires_grad_(True)
+                        sc_c = sg.detach().float().cpu().requires_grad_(True)
+                        bc_c = bg.detach().float().cpu().requires_grad_(True)
+                        yc = fn(xc * sc_c + bc_c)
+                        gxc, gsc, gbc = torch.autograd.grad(yc.sum(), [xc, sc_c, bc_c])
+                        np.testing.assert_allclose(y_tr.float().cpu().numpy(), yc.detach().numpy(), rtol=rtol, atol=atol, err_msg=f"train cpu fwd {name} {dt}")
+                        np.testing.assert_allclose(gx.float().cpu().numpy(), gxc.numpy(), rtol=rtol, atol=atol, err_msg=f"train cpu gx {name} {dt}")
+                        np.testing.assert_allclose(gs.float().cpu().numpy(), gsc.numpy(), rtol=rtol, atol=atol, err_msg=f"train cpu gs {name} {dt}")
+                        np.testing.assert_allclose(gb.float().cpu().numpy(), gbc.numpy(), rtol=rtol, atol=atol, err_msg=f"train cpu gb {name} {dt}")
 
             # 2. Multi-consumer, 0-size, scalar, >8D, non-contiguous, in-place, torch.compile
             with torch.no_grad():
@@ -291,14 +436,19 @@ class TestVerticalActivationFusion(unittest.TestCase):
                 np.testing.assert_allclose(F.silu(x9 * s9 + 0.1).cpu().numpy(), F.silu(z9).cpu().numpy(), rtol=1e-5, atol=1e-6)
                 np.testing.assert_allclose(F.gelu(x9 * s9 + 0.1).cpu().numpy(), F.gelu(z9).cpu().numpy(), rtol=1e-5, atol=1e-6)
 
-                # Non-contiguous view + in-place
+                # Non-contiguous view + in-place identity & alias visibility
                 xt = x.transpose(1, 2)
                 np.testing.assert_allclose(F.silu(xt).cpu().numpy(), F.silu(xt.contiguous()).cpu().numpy(), rtol=1e-5, atol=1e-6)
                 np.testing.assert_allclose(F.gelu(xt).cpu().numpy(), F.gelu(xt.contiguous()).cpu().numpy(), rtol=1e-5, atol=1e-6)
 
                 z_ip = x * s + b
+                alias_ip = z_ip.view_as(z_ip)
                 r_ip = F.hardtanh(z_ip, -0.5, 0.5, inplace=True)
-                np.testing.assert_allclose(r_ip.cpu().numpy(), np.clip(z_ref.cpu().numpy(), -0.5, 0.5), rtol=1e-5, atol=1e-6)
+                expected_ip = np.clip(z_ref.cpu().numpy(), -0.5, 0.5)
+                self.assertIs(r_ip, z_ip)
+                np.testing.assert_allclose(r_ip.cpu().numpy(), expected_ip, rtol=1e-5, atol=1e-6)
+                np.testing.assert_allclose(z_ip.cpu().numpy(), expected_ip, rtol=1e-5, atol=1e-6)
+                np.testing.assert_allclose(alias_ip.cpu().numpy(), expected_ip, rtol=1e-5, atol=1e-6)
 
                 # torch.compile(mode="reduce-overhead")
                 def compiled_block(a, sc_, bi_):

@@ -110,55 +110,35 @@ inline bool dsize_1_2_4_8(const Var* v) {
 
 // ---------------- Elementwise ----------------
 
-// Defer opaque OpType::other CUDA unary/activation kernels when the input is an
-// unmaterialized gradient-free elementwise/broadcast Var so the fuser + NVRTC
-// can emit a single vertically fused kernel and eliminate the intermediate
-// allocation. Materialized inputs, non-fusible producers (Conv/Linear/Norm),
-// and grad-enabled training inputs stay on the precompiled fast_* ops to keep
-// standalone op latency unchanged and avoid extra saved backward intermediates.
-inline bool can_fuse_lazy_unary_input(Var* x) {
-    if (!x || x->is_finished() || x->mem_ptr != nullptr) return false;
-    if (x->flag(VarFlags::_stop_fuse)) return false;
-    const bool grad_off = runtime_flag_no_grad()
-        || x->is_stop_grad()
-        || x->flag(VarFlags::_requires_grad_disabled);
-    if (!grad_off) return false;
-    if (x->num <= 1 || x->num >= std::numeric_limits<int32_t>::max()) return false;
-    if (x->shape.size() > 8 || !x->is_contiguous()) return false;
-    Op* prod = x->input();
-    if (!prod) return false;
-    const uint ptype = prod->type();
-    return ptype == OpType::element || ptype == OpType::broadcast;
-}
-
-inline bool is_nvrtc_fusible_unary_ext(int op_code, NanoString dtype) {
+// Returns the decomposed fuser op budget (> 0) for NVRTC-fusible unary_ext
+// codes, or 0 to keep the precompiled fast_unary_ext kernel.
+// Hardswish is intentionally excluded: its multiplicative lazy fallback
+// `x * clamp(x + 3, 0, 6) / 6` overflows `1e38 -> inf` and yields `-inf -> NaN`
+// unlike fast_unary_ext's piecewise branch.
+inline int nvrtc_fusible_unary_ext_budget(int op_code, NanoString dtype, int flags_arg) {
     const bool is_f32 = (dtype == ns_float32);
     switch (static_cast<FastUnaryOp>(op_code)) {
-        // Safe across fp32/fp16/bf16: single-rounding fp32 opmath fallbacks
-        // (or exact min/max bounds) that stay under fuse_op_limit=16.
-        case FastUnaryOp::Gelu:
-        case FastUnaryOp::Hardsigmoid:
-        case FastUnaryOp::Clamp:
-        case FastUnaryOp::Hardtanh:
-            return true;
-        // Safe in fp32 only: in fp16/bf16 their primitive decompositions either
-        // trip fuse_op_limit=16, materialize widened intermediates, or introduce
+        // Safe across fp32/fp16/bf16: bit-exact in fp16/bf16 (verified over
+        // all 65,536 bit patterns) and <= 1 ULP on fp32 extremes.
+        case FastUnaryOp::Gelu:        return is_f32 ? 10 : 12;
+        case FastUnaryOp::Hardsigmoid: return 14;
+        case FastUnaryOp::Clamp:       return (flags_arg == 3) ? 6 : 3;
+        case FastUnaryOp::Hardtanh:    return 6;
+        // Safe in fp32 only: in fp16/bf16 their decompositions exceed
+        // fuse_op_limit=16, materialize widened intermediates, or introduce
         // double-rounding / constant quantization drift vs fast_unary_ext.
-        case FastUnaryOp::GeluTanh:
-        case FastUnaryOp::LeakyRelu:
-        case FastUnaryOp::Hardswish:
-        case FastUnaryOp::Softplus:
-        case FastUnaryOp::Mish:
-        case FastUnaryOp::Logsigmoid:
-        case FastUnaryOp::Softsign:
-        case FastUnaryOp::Tanhshrink:
-        case FastUnaryOp::Rsqrt:
-        case FastUnaryOp::Log2:
-        case FastUnaryOp::Deg2Rad:
-        case FastUnaryOp::Rad2Deg:
-            return is_f32;
-        default:
-            return false;
+        case FastUnaryOp::GeluTanh:    return is_f32 ? 18 : 0;
+        case FastUnaryOp::LeakyRelu:   return is_f32 ? 7  : 0;
+        case FastUnaryOp::Softplus:    return is_f32 ? 14 : 0;
+        case FastUnaryOp::Mish:        return is_f32 ? 14 : 0;
+        case FastUnaryOp::Logsigmoid:  return is_f32 ? 18 : 0;
+        case FastUnaryOp::Softsign:    return is_f32 ? 5  : 0;
+        case FastUnaryOp::Tanhshrink:  return is_f32 ? 2  : 0;
+        case FastUnaryOp::Rsqrt:       return is_f32 ? 5  : 0;
+        case FastUnaryOp::Log2:        return is_f32 ? 4  : 0;
+        case FastUnaryOp::Deg2Rad:     return is_f32 ? 4  : 0;
+        case FastUnaryOp::Rad2Deg:     return is_f32 ? 4  : 0;
+        default:                       return 0;
     }
 }
 
@@ -172,8 +152,8 @@ PyObject* cuda_dispatch_unary_ext(PyObject* const* args, Py_ssize_t nargs) {
     if (nargs >= 3 && !parse_double(args[2], p0)) return nullptr;
     if (nargs >= 4 && !parse_double(args[3], p1)) return nullptr;
     if (nargs >= 5 && !parse_int(args[4], flags_arg)) return nullptr;
-    if (is_nvrtc_fusible_unary_ext(op_code, x->var->dtype())
-            && can_fuse_lazy_unary_input(x->var)) {
+    const int budget = nvrtc_fusible_unary_ext_budget(op_code, x->var->dtype(), flags_arg);
+    if (budget > 0 && can_fuse_lazy_unary_input(x->var, budget)) {
         return nullptr;
     }
     static auto ctor = op_constructor<VarPtr, Var*, int, float64, float64, int>("fast_unary_ext");
@@ -197,7 +177,8 @@ PyObject* cuda_dispatch_silu(PyObject* const* args, Py_ssize_t nargs) {
     if (nargs == 1) {
         VarHolder* x = check_cuda_vh(args[0], kDtypeFloat3);
         if (!x) return nullptr;
-        if (can_fuse_lazy_unary_input(x->var)) return nullptr;
+        if (can_fuse_lazy_unary_input(x->var, silu_decomposed_ops(x->var->dtype())))
+            return nullptr;
         static auto ctor = op_constructor<VarPtr, Var*>("fast_silu");
         return wrap_one(ctor(x->grad_input()));
     }
