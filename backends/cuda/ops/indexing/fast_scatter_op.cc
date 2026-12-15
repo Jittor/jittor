@@ -4,6 +4,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #include "ops/indexing/fast_scatter_op.h"
+#include "ops/indexing/fast_strided_layout.h"
 #include "core/var.h"
 #include "ops/composite/index_bounds.h"
 #include "ops/op_register.h"
@@ -27,29 +28,6 @@ static inline int fast_scatter_dtype_id(NanoString dt) {
 }
 
 
-static bool build_flat_layout_scatter(const Var* v, FastStridedLayout& layout) {
-    layout.ndim = 0;
-    int ndim = static_cast<int>(v->shape.size());
-    for (int i = 0; i < ndim; ++i) {
-        int64_t sz = v->shape[i];
-        if (sz == 1) continue;
-        int64_t st = v->storage_stride(i);
-        if (st < 0) return false;
-        if (layout.ndim > 0) {
-            int prev = layout.ndim - 1;
-            if (layout.stride[prev] == st * sz) {
-                layout.shape[prev] *= sz;
-                layout.stride[prev] = st;
-                continue;
-            }
-        }
-        if (layout.ndim >= kFastOpMaxDims) return false;
-        layout.shape[layout.ndim] = sz;
-        layout.stride[layout.ndim] = st;
-        layout.ndim++;
-    }
-    return true;
-}
 
 static bool build_scatter_coalesced(
     const NanoVector& out_shape_v, const Var* idx, const Var* src, int dim, int mode,
@@ -160,7 +138,7 @@ FastScatterOp::FastScatterOp(Var* x, Var* idx, Var* src, int d, double alpha, in
     }
     if (!x->is_contiguous() || !idx->is_contiguous() || !src->is_contiguous()) {
         FastStridedLayout xl{};
-        bool x_ok = x->is_contiguous() || build_flat_layout_scatter(x, xl);
+        bool x_ok = x->is_contiguous() || build_flat_strided_layout(x, xl);
         int c_ndim = 0, c_dim = 0;
         int64_t ssh[kFastOpMaxDims], ost[kFastOpMaxDims], ist[kFastOpMaxDims], sst[kFastOpMaxDims];
         int64_t i1d = 0;
@@ -280,7 +258,7 @@ void FastScatterOp::run() {
     FastStridedLayout xl{};
     const FastStridedLayout* xl_ptr = nullptr;
     if (!x_c) {
-        CHECK(build_flat_layout_scatter(x, xl));
+        CHECK(build_flat_strided_layout(x, xl));
         xl_ptr = &xl;
     }
     int c_ndim = 0, c_dim = 0;

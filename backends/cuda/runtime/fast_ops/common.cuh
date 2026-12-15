@@ -191,14 +191,21 @@ struct FastDivmod {
     uint32_t shift;
 };
 
+// Precompute Granlund-Montgomery unsigned 32-bit division-by-constant state.
+// Supported divisor range: 1 <= d <= 0x7fffffffu (INT32_MAX) for non-power-of-two
+// divisors (and power-of-two divisors up to 0x80000000u). Keeping non-power-of-two
+// divisors <= 0x7fffffffu guarantees s <= 31 so (1ull << (32 + s)) never shifts by 64.
 static inline FastDivmod make_fast_divmod(uint32_t d) {
-    if (d <= 1u) return FastDivmod{1u, 0u, 0u};
+    CHECK(d >= 1u) << "make_fast_divmod requires d >= 1";
+    if (d == 1u) return FastDivmod{1u, 0u, 0u};
     if ((d & (d - 1u)) == 0u) {
         uint32_t s = 0;
         uint32_t t = d;
         while (t > 1u) { t >>= 1; ++s; }
         return FastDivmod{d, 0u, s};
     }
+    CHECK(d <= 0x7fffffffu)
+        << "make_fast_divmod requires non-power-of-two d <= 0x7fffffffu, got " << d;
     uint32_t s = 0;
     uint64_t p = 1ull;
     while (p < d) { p <<= 1; ++s; }

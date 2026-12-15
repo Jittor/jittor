@@ -61,12 +61,13 @@ struct ConvPlan {
     std::shared_ptr<fe::graph::Tensor_attributes> x, w, scale, bias, residual, y;
     std::unordered_map<fe::graph::Tensor_attributes::uid_t, void*> bindings;
     std::mutex plan_mutex;
+    int64_t default_plan_idx = 0;
+    int64_t default_workspace_size = 0;
     int64_t workspace_size = 0;
     int64_t bench_workspace_size = 0;
     int64_t best_plan_idx = 0;
     bool benchmarked = false;
     bool bench_cands_ready = false;
-    bool bench_ws_issued = false;
     std::vector<BenchCand> bench_cands;
 };
 
@@ -241,7 +242,9 @@ std::shared_ptr<ConvPlan> build_plan(
             return nullptr;
         }
     }
-    entry->workspace_size = graph.get_workspace_size();
+    entry->default_plan_idx = 0;
+    entry->default_workspace_size = graph.get_workspace_size();
+    entry->workspace_size = entry->default_workspace_size;
     entry->bench_workspace_size = entry->workspace_size;
     entry->best_plan_idx = 0;
     entry->benchmarked = false;
@@ -359,12 +362,10 @@ int64_t jt_cudnn_conv_epilogue_workspace(
             prepare_bench_candidates(
                 *plan, n, cin, h, w, cout, kh, kw, sh, sw, ph, pw, dh, dw);
             if (plan->bench_cands.size() > 1) {
-                plan->bench_ws_issued = true;
                 return plan->bench_workspace_size;
             }
         }
     }
-    plan->bench_ws_issued = false;
     return plan->workspace_size;
 }
 
@@ -375,7 +376,7 @@ int jt_cudnn_conv_epilogue_forward(
         int64_t sh, int64_t sw, int64_t ph, int64_t pw,
         int64_t dh, int64_t dw,
         void* x, void* weight, void* scale, void* bias, void* residual,
-        void* y, void* workspace) {
+        void* y, void* workspace, size_t workspace_bytes) {
     try {
         auto plan = build_plan(handle, dtype, act, flags,
                                n, cin, h, w, cout, kh, kw, sh, sw, ph, pw, dh, dw);
@@ -389,61 +390,107 @@ int jt_cudnn_conv_epilogue_forward(
         if (plan->bias) pack.at(plan->bias->get_uid()) = bias;
         if (plan->residual) pack.at(plan->residual->get_uid()) = residual;
 
+        // Effective caller-provided workspace capacity (nullptr implies 0 usable bytes).
+        const int64_t avail_ws = (workspace == nullptr)
+            ? 0
+            : static_cast<int64_t>(std::min<size_t>(
+                  workspace_bytes,
+                  static_cast<size_t>(std::numeric_limits<int64_t>::max())));
+
         if ((flags & FLAG_BENCHMARK) && !plan->benchmarked) {
             cudaStream_t stream = nullptr;
             if (stream_can_benchmark(handle, stream)) {
-                plan->benchmarked = true;
-                // Reuse the single allocator-tracked workspace buffer passed by
-                // the caller (sized to bench_workspace_size when _workspace
-                // prepared the benchmark candidates, or plan->workspace_size
-                // otherwise) instead of stacking a second raw cudaMalloc
-                // workspace on top of it.
-                const int64_t avail_ws = plan->bench_ws_issued
-                    ? plan->bench_workspace_size : plan->workspace_size;
-                plan->bench_ws_issued = false;
                 if (!plan->bench_cands_ready) {
                     prepare_bench_candidates(
                         *plan, n, cin, h, w, cout, kh, kw, sh, sw, ph, pw, dh, dw);
                 }
-                if (plan->bench_cands.size() > 1) {
-                    cudaEvent_t ev_start = nullptr, ev_stop = nullptr;
-                    cudaEventCreate(&ev_start);
-                    cudaEventCreate(&ev_stop);
-                    int64_t best_idx = plan->best_plan_idx;
-                    int64_t best_ws = plan->workspace_size;
-                    float best_ms = std::numeric_limits<float>::max();
+                if (plan->bench_cands.size() <= 1) {
+                    plan->benchmarked = true;
+                } else {
+                    // Reuse the caller's single allocator-tracked workspace buffer
+                    // instead of stacking a second raw cudaMalloc workspace on top.
+                    // Validate every candidate against the caller's actual
+                    // workspace_bytes; if any candidate does not fit, keep
+                    // plan->benchmarked = false so a caller with full
+                    // bench_workspace_size still evaluates all candidates.
+                    bool any_fits = false;
+                    bool skipped_for_ws = false;
                     for (const auto& c : plan->bench_cands) {
-                        if (c.ws > avail_ws) continue;
-                        if (plan->graph->execute_plan_at_index(handle, pack, workspace, c.idx).is_bad())
-                            continue;
-                        cudaEventRecord(ev_start, stream);
-                        bool ok = plan->graph->execute_plan_at_index(handle, pack, workspace, c.idx).is_good()
-                            && plan->graph->execute_plan_at_index(handle, pack, workspace, c.idx).is_good();
-                        cudaEventRecord(ev_stop, stream);
-                        cudaEventSynchronize(ev_stop);
-                        if (ok) {
-                            float ms = std::numeric_limits<float>::max();
-                            cudaEventElapsedTime(&ms, ev_start, ev_stop);
-                            if (ms < best_ms) {
-                                best_ms = ms;
-                                best_idx = c.idx;
-                                best_ws = c.ws;
+                        if (c.ws <= avail_ws) any_fits = true;
+                        else skipped_for_ws = true;
+                    }
+                    if (any_fits && !skipped_for_ws) {
+                        cudaEvent_t ev_start = nullptr, ev_stop = nullptr;
+                        cudaEventCreate(&ev_start);
+                        cudaEventCreate(&ev_stop);
+                        int64_t best_idx = plan->best_plan_idx;
+                        int64_t best_ws = plan->workspace_size;
+                        float best_ms = std::numeric_limits<float>::max();
+                        for (const auto& c : plan->bench_cands) {
+                            if (c.ws > avail_ws) {
+                                skipped_for_ws = true;
+                                continue;
+                            }
+                            if (plan->graph->execute_plan_at_index(handle, pack, workspace, c.idx).is_bad())
+                                continue;
+                            cudaEventRecord(ev_start, stream);
+                            bool ok = plan->graph->execute_plan_at_index(handle, pack, workspace, c.idx).is_good()
+                                && plan->graph->execute_plan_at_index(handle, pack, workspace, c.idx).is_good();
+                            cudaEventRecord(ev_stop, stream);
+                            cudaEventSynchronize(ev_stop);
+                            if (ok) {
+                                float ms = std::numeric_limits<float>::max();
+                                cudaEventElapsedTime(&ms, ev_start, ev_stop);
+                                if (ms < best_ms) {
+                                    best_ms = ms;
+                                    best_idx = c.idx;
+                                    best_ws = c.ws;
+                                }
                             }
                         }
-                    }
-                    cudaEventDestroy(ev_start);
-                    cudaEventDestroy(ev_stop);
-                    if (best_ms < std::numeric_limits<float>::max()) {
-                        plan->best_plan_idx = best_idx;
-                        plan->workspace_size = best_ws;
+                        cudaEventDestroy(ev_start);
+                        cudaEventDestroy(ev_stop);
+                        if (best_ms < std::numeric_limits<float>::max()) {
+                            plan->best_plan_idx = best_idx;
+                            plan->workspace_size = best_ws;
+                        }
+                        if (!skipped_for_ws) {
+                            plan->benchmarked = true;
+                        }
                     }
                 }
-                plan->bench_cands.clear();
-                plan->bench_cands.shrink_to_fit();
             }
         }
 
-        auto status = plan->graph->execute_plan_at_index(handle, pack, workspace, plan->best_plan_idx);
+        // Validate final execution plan against the caller's actual workspace_bytes.
+        // Never invoke cuDNN with an undersized workspace even under overlapping
+        // callers with different workspace allocations or benchmark flags.
+        int64_t exec_idx = plan->best_plan_idx;
+        int64_t exec_ws = plan->workspace_size;
+        if (exec_ws > avail_ws) {
+            exec_idx = -1;
+            if (plan->default_workspace_size >= 0 && plan->default_workspace_size <= avail_ws) {
+                exec_idx = plan->default_plan_idx;
+                exec_ws = plan->default_workspace_size;
+            }
+            if (exec_idx < 0) {
+                for (const auto& c : plan->bench_cands) {
+                    if (c.ws >= 0 && c.ws <= avail_ws) {
+                        exec_idx = c.idx;
+                        exec_ws = c.ws;
+                        break;
+                    }
+                }
+            }
+            if (exec_idx < 0) {
+                last_error = "workspace buffer (" + std::to_string(avail_ws)
+                    + " bytes) is smaller than required plan workspace ("
+                    + std::to_string(plan->workspace_size) + " bytes)";
+                return 1;
+            }
+        }
+
+        auto status = plan->graph->execute_plan_at_index(handle, pack, workspace, exec_idx);
         if (status.is_good()) return 0;
         last_error = status.get_message();
         return 1;

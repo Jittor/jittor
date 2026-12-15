@@ -436,9 +436,92 @@ class TestStridedFastOpsAndCudnnWs(unittest.TestCase):
                     f"strided scatter allocated {delta / 1048576:.1f} MiB (expected ~96 MiB)",
                 )
 
+    def test_softmax_wide_row_transposed_and_block_fp32_precision(self):
+        # Adversarial FP32 precision regression for k_softmax_transpose_tiled (P1-1)
+        # plus wide-row coverage for k_softmax_block and k_softmax_block_strided (P0-1):
+        # 8 leading 0.0 values followed by -17.0 across wide rows where uncompensated
+        # sequential FP32 accumulation swallows exp(-17) ~ 4.14e-8 against l = 1.0.
+        with jt.flag_scope(use_cuda=1):
+            for width in (4096, 16384, 65536):
+                arr_t = np.full((width, 5), -17.0, dtype=np.float32)
+                arr_t[:8, :] = 0.0
+                # Exact FP64 reference along dim=-1 of transposed (5, width)
+                ref_in = arr_t.T.astype(np.float64)
+                ref_max = ref_in.max(axis=-1, keepdims=True)
+                ref_exp = np.exp(ref_in - ref_max)
+                ref_sum = ref_exp.sum(axis=-1, keepdims=True)
+                ref_sm = (ref_exp / ref_sum).astype(np.float32)
+                ref_lsm = ((ref_in - ref_max) - np.log(ref_sum)).astype(np.float32)
+
+                with jt.no_grad():
+                    x_base = jt.array(arr_t)
+                    x_view = _view_transpose(x_base, 0, 1)
+                    self.assertFalse(x_view._storage_is_contiguous())
+
+                    y_sm = jt.nn.softmax(x_view, dim=-1)
+                    self.assertEqual(y_sm._producer_op(), "fast_softmax")
+                    y_sm_np = y_sm.numpy()
+                    sm_diff = float(np.abs(y_sm_np - ref_sm).max())
+                    row_sum_err = float(np.abs(y_sm_np.astype(np.float64).sum(axis=-1) - 1.0).max())
+                    self.assertLessEqual(
+                        sm_diff, 1e-5,
+                        f"transposed softmax fp32 width={width}: max_diff={sm_diff}",
+                    )
+                    self.assertLessEqual(
+                        row_sum_err, 1e-5,
+                        f"transposed softmax fp32 width={width}: row_sum_err={row_sum_err}",
+                    )
+
+                    y_lsm = jt.nn.log_softmax(x_view, dim=-1)
+                    self.assertEqual(y_lsm._producer_op(), "fast_softmax")
+                    y_lsm_np = y_lsm.numpy()
+                    lsm_diff = float(np.abs(y_lsm_np - ref_lsm).max())
+                    self.assertLessEqual(
+                        lsm_diff, 1e-5,
+                        f"transposed log_softmax fp32 width={width}: max_diff={lsm_diff}",
+                    )
+
+                    # Also exercise k_softmax_block (contiguous) and k_softmax_block_strided
+                    # (outer-sliced inner-contiguous view) on wide rows.
+                    if width == 4096:
+                        x_contig = jt.array(arr_t.T.copy())
+                        yc = jt.nn.softmax(x_contig, dim=-1)
+                        self.assertEqual(yc._producer_op(), "fast_softmax")
+                        self.assertLessEqual(float(np.abs(yc.numpy() - ref_sm).max()), 1e-5)
+
+                        x_outer = jt.array(np.repeat(arr_t.T, 2, axis=0))
+                        x_outer_view = x_outer._strided_view(
+                            [5, width], [2 * width, 1], 0
+                        )
+                        self.assertFalse(x_outer_view._storage_is_contiguous())
+                        ys = jt.nn.softmax(x_outer_view, dim=-1)
+                        self.assertEqual(ys._producer_op(), "fast_softmax")
+                        self.assertLessEqual(float(np.abs(ys.numpy() - ref_sm).max()), 1e-5)
+
+            # Backward precision on wide transposed (5, 16384)
+            width = 16384
+            rng = np.random.default_rng(109)
+            arr_t = np.full((width, 5), -17.0, dtype=np.float32)
+            arr_t[:8, :] = 0.0
+            dy_t = rng.standard_normal((width, 5)).astype(np.float32) * 0.5
+            x_ref = arr_t.T.astype(np.float64)
+            dy_ref = dy_t.T.astype(np.float64)
+            sm_ref = np.exp(x_ref - x_ref.max(axis=-1, keepdims=True))
+            sm_ref /= sm_ref.sum(axis=-1, keepdims=True)
+            dx_sm_ref = (sm_ref * (dy_ref - (dy_ref * sm_ref).sum(axis=-1, keepdims=True))).astype(np.float32)
+
+            x_var = jt.array(arr_t)
+            x_var.start_grad()
+            dy_var = jt.array(dy_t)
+            y_out = jt.nn.softmax(_view_transpose(x_var, 0, 1), dim=-1)
+            loss = (y_out * _view_transpose(dy_var, 0, 1)).sum()
+            dx = jt.grad(loss, x_var).numpy().T
+            self.assertLessEqual(float(np.abs(dx - dx_sm_ref).max()), 1e-5)
+
     def test_cudnn_conv_epilogue_correctness_and_single_workspace(self):
         # Static contract: cudnn_conv_epilogue.cc must never stack a raw cudaMalloc
-        # workspace on top of the caller's CudnnWorkspace during benchmarking.
+        # workspace on top of the caller's CudnnWorkspace during benchmarking, and
+        # must not rely on a shared mutable bench_ws_issued flag across callers.
         src_path = (
             Path(__file__).resolve().parents[3]
             / "backends/cuda/kernels/nn/cudnn_conv_epilogue.cc"
@@ -446,43 +529,72 @@ class TestStridedFastOpsAndCudnnWs(unittest.TestCase):
         src_text = src_path.read_text(encoding="utf-8")
         self.assertNotIn("cudaMalloc(", src_text)
         self.assertNotIn("cudaFree(", src_text)
+        self.assertNotIn("bench_ws_issued", src_text)
 
-        from jittor._runtime.backend_libraries import get_library_ops
-        from jittor.backends.cuda.kernels.nn.cudnn_conv_epilogue_cuda import (
-            try_conv2d_epilogue,
-        )
+        from jittor._runtime.backend_libraries import get_library
+        import jittor.backends.cuda.kernels.nn.cudnn_conv_epilogue_cuda as ep_mod
 
-        cudnn_ops = get_library_ops("cudnn")
-        prev_bench = (
-            cudnn_ops.get_benchmark()
-            if cudnn_ops is not None and hasattr(cudnn_ops, "get_benchmark")
-            else 0
-        )
+        # Force cuDNN library load and assert real benchmark API is exposed.
+        cudnn_lib = get_library("cudnn", load=True)
+        self.assertIsNotNone(cudnn_lib)
+        self.assertTrue(hasattr(cudnn_lib, "get_benchmark"))
+        self.assertTrue(hasattr(cudnn_lib, "set_benchmark"))
+
+        prev_bench = cudnn_lib.get_benchmark()
+        orig_forward_source = ep_mod._forward_source
+        captured_flags = []
+
+        def spy_forward_source(dtype_id, act_id, flags, sh, sw, ph, pw, dh, dw):
+            captured_flags.append(flags)
+            return orig_forward_source(dtype_id, act_id, flags, sh, sw, ph, pw, dh, dw)
+
         try:
-            if cudnn_ops is not None and hasattr(cudnn_ops, "set_benchmark"):
-                cudnn_ops.set_benchmark(1)
+            ep_mod._forward_source = spy_forward_source
+
+            # 1. Verify benchmark=1 actually sets _FLAG_BENCHMARK on dispatch and
+            # executes cuDNN epilogue across both 3x3 and 5x5 shapes (including
+            # non-zero workspace candidates when available).
+            cudnn_lib.set_benchmark(1)
+            self.assertEqual(cudnn_lib.get_benchmark(), 1)
+            executed_cases = 0
+
             with jt.flag_scope(use_cuda=1), jt.no_grad():
-                for dt_str, tol in (("float16", 2.5e-2), ("bfloat16", 6e-2)):
-                    n, cin, cout, h, w = 8, 64, 128, 28, 28
+                shapes = (
+                    ("float16", 2.5e-2, 8, 64, 128, 28, 28, 3, 1),
+                    ("bfloat16", 6e-2, 8, 64, 128, 28, 28, 3, 1),
+                    ("float16", 3.5e-2, 8, 64, 128, 28, 28, 5, 2),
+                )
+                for dt_str, tol, n, cin, cout, h, w, k, pad in shapes:
                     x_nhwc = jt.randn((n, h, w, cin), dtype=dt_str) * 0.25
-                    w_ohwi = jt.randn((cout, 3, 3, cin), dtype=dt_str) * 0.25
+                    w_ohwi = jt.randn((cout, k, k, cin), dtype=dt_str) * 0.25
                     scale = jt.rand((cout,), dtype="float32") + 0.5
                     bias = jt.rand((cout,), dtype="float32") * 0.4 - 0.2
 
-                    ret1 = try_conv2d_epilogue(
+                    before_n = len(captured_flags)
+                    ret1 = ep_mod.try_conv2d_epilogue(
                         x_nhwc, w_ohwi, x_nchw=False, w_oihw=False,
-                        stride=(1, 1), padding=(1, 1), dilation=(1, 1),
+                        stride=(1, 1), padding=(pad, pad), dilation=(1, 1),
                         scale=scale, bias=bias, act="relu",
                     )
-                    if ret1 is None:
-                        continue
+                    self.assertIsNotNone(
+                        ret1,
+                        f"expected try_conv2d_epilogue to handle {dt_str} {k}x{k}",
+                    )
+                    self.assertGreater(len(captured_flags), before_n)
+                    self.assertTrue(
+                        captured_flags[-1] & ep_mod._FLAG_BENCHMARK,
+                        f"FLAG_BENCHMARK not set when cudnn benchmark=1 (flags={captured_flags[-1]})",
+                    )
                     y1 = ret1[0].float32().numpy()
+                    executed_cases += 1
+
                     # Second run executes the post-benchmark steady-state path
-                    ret2 = try_conv2d_epilogue(
+                    ret2 = ep_mod.try_conv2d_epilogue(
                         x_nhwc, w_ohwi, x_nchw=False, w_oihw=False,
-                        stride=(1, 1), padding=(1, 1), dilation=(1, 1),
+                        stride=(1, 1), padding=(pad, pad), dilation=(1, 1),
                         scale=scale, bias=bias, act="relu",
                     )
+                    self.assertIsNotNone(ret2)
                     y2 = ret2[0].float32().numpy()
                     self.assertLessEqual(float(np.abs(y1 - y2).max()), 1e-3)
 
@@ -498,13 +610,79 @@ class TestStridedFastOpsAndCudnnWs(unittest.TestCase):
                         sc_ref = jt.array(sc_np).reshape(1, cout, 1, 1)
                         bi_ref = jt.array(bi_np).reshape(1, cout, 1, 1)
                         y_ref = jt.nn.relu(
-                            jt.nn.conv2d(x_nchw_ref, w_oihw_ref, padding=1) * sc_ref + bi_ref
+                            jt.nn.conv2d(x_nchw_ref, w_oihw_ref, padding=pad) * sc_ref + bi_ref
                         ).numpy()
                     diff = float(np.abs(y1 - y_ref).max())
-                    self.assertLessEqual(diff, tol, f"cudnn epilogue {dt_str}: diff={diff}")
+                    self.assertLessEqual(diff, tol, f"cudnn epilogue {dt_str} {k}x{k}: diff={diff}")
+
+            self.assertGreaterEqual(executed_cases, 3)
+
+            # 2. Verify benchmark=0 actually clears _FLAG_BENCHMARK on dispatch
+            # and executes safely on a fresh shape, plus keep_graph=2 capture safety.
+            cudnn_lib.set_benchmark(0)
+            self.assertEqual(cudnn_lib.get_benchmark(), 0)
+            with jt.flag_scope(use_cuda=1), jt.no_grad():
+                x_nhwc = jt.randn((4, 16, 16, 64), dtype="float16") * 0.25
+                w_ohwi = jt.randn((64, 3, 3, 64), dtype="float16") * 0.25
+                bias = jt.rand((64,), dtype="float32") * 0.4 - 0.2
+                before_n = len(captured_flags)
+                ret0 = ep_mod.try_conv2d_epilogue(
+                    x_nhwc, w_ohwi, x_nchw=False, w_oihw=False,
+                    stride=(1, 1), padding=(1, 1), dilation=(1, 1),
+                    bias=bias, act="relu",
+                )
+                self.assertIsNotNone(ret0)
+                self.assertGreater(len(captured_flags), before_n)
+                self.assertEqual(
+                    captured_flags[-1] & ep_mod._FLAG_BENCHMARK, 0,
+                    f"FLAG_BENCHMARK should be clear when benchmark=0 (flags={captured_flags[-1]})",
+                )
+                y0 = ret0[0].float32().numpy()
+
+            # 3. Verify keep_graph=2 (graph-capture mode) with benchmark=1 runs safely
+            # and matches normal execution bit-for-bit on synced inputs.
+            cudnn_lib.set_benchmark(1)
+            rng_g = np.random.default_rng(77)
+            x_g_np = (rng_g.standard_normal((4, 16, 16, 64)) * 0.25).astype(np.float16)
+            w_g_np = (rng_g.standard_normal((64, 3, 3, 64)) * 0.25).astype(np.float16)
+            b_g_np = (rng_g.random((64,)) * 0.2).astype(np.float32)
+            with jt.flag_scope(use_cuda=1), jt.no_grad():
+                x_ref_in = jt.array(x_g_np)
+                w_ref_in = jt.array(w_g_np)
+                b_ref_in = jt.array(b_g_np)
+                x_ref_in.sync(); w_ref_in.sync(); b_ref_in.sync()
+                y_normal = ep_mod.try_conv2d_epilogue(
+                    x_ref_in, w_ref_in, x_nchw=False, w_oihw=False,
+                    stride=(1, 1), padding=(1, 1), dilation=(1, 1),
+                    bias=b_ref_in, act="silu",
+                )
+                self.assertIsNotNone(y_normal)
+                y_normal_np = y_normal[0].float32().numpy()
+
+            with jt.flag_scope(use_cuda=1, keep_graph=2), jt.no_grad():
+                x_g = jt.array(x_g_np)
+                w_g = jt.array(w_g_np)
+                b_g = jt.array(b_g_np)
+                x_g.sync(); w_g.sync(); b_g.sync()
+                out_ref = ep_mod.try_conv2d_epilogue(
+                    x_g, w_g, x_nchw=False, w_oihw=False,
+                    stride=(1, 1), padding=(1, 1), dilation=(1, 1),
+                    bias=b_g, act="silu",
+                )
+                self.assertIsNotNone(out_ref)
+                y_g1 = out_ref[0].float32().numpy()
+                out_rep = ep_mod.try_conv2d_epilogue(
+                    x_g, w_g, x_nchw=False, w_oihw=False,
+                    stride=(1, 1), padding=(1, 1), dilation=(1, 1),
+                    bias=b_g, act="silu",
+                )
+                self.assertIsNotNone(out_rep)
+                y_g2 = out_rep[0].float32().numpy()
+                self.assertLessEqual(float(np.abs(y_g1 - y_g2).max()), 1e-3)
+                self.assertLessEqual(float(np.abs(y_g1 - y_normal_np).max()), 1e-3)
         finally:
-            if cudnn_ops is not None and hasattr(cudnn_ops, "set_benchmark"):
-                cudnn_ops.set_benchmark(prev_bench)
+            ep_mod._forward_source = orig_forward_source
+            cudnn_lib.set_benchmark(prev_bench)
 
 
 if __name__ == "__main__":

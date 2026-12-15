@@ -225,6 +225,8 @@ __global__ void k_softmax_block(
     const void* __restrict__ xp, void* __restrict__ yp, int64_t rows, int64_t width
 ) {
     __shared__ float s[8];
+    __shared__ float s_max;
+    __shared__ float s_scale;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int wid = tid >> 5;
@@ -241,10 +243,10 @@ __global__ void k_softmax_block(
         if (wid == 0) {
             float v = (lane < 8) ? s[lane] : -CUDART_INF_F;
             v = warp_allmax_nan_f32(v);
-            if (lane == 0) s[0] = v;
+            if (lane == 0) s_max = v;
         }
         __syncthreads();
-        float row_max = s[0];
+        float row_max = s_max;
         float sum = 0.0f;
         for (int64_t j = tid; j < width; j += 256) {
             sum += ::expf(load_elem_f32<DTYPE>(xp, base + j) - row_max);
@@ -255,10 +257,10 @@ __global__ void k_softmax_block(
         if (wid == 0) {
             float v = (lane < 8) ? s[lane] : 0.0f;
             v = warp_allsum_f32(v);
-            if (lane == 0) s[0] = IS_LOG ? ::logf(v) : (1.0f / v);
+            if (lane == 0) s_scale = IS_LOG ? ::logf(v) : (1.0f / v);
         }
         __syncthreads();
-        float scale = s[0];
+        float scale = s_scale;
         for (int64_t j = tid; j < width; j += 256) {
             float d = load_elem_f32<DTYPE>(xp, base + j) - row_max;
             float out_v = IS_LOG ? (d - scale) : (::expf(d) * scale);
@@ -675,12 +677,30 @@ __global__ __launch_bounds__(256) void k_softmax_warp_strided(
     }
 }
 
+__device__ __forceinline__ void neumaier_add_nonneg_f32(float& s, float& c, float x) {
+    float t = __fadd_rn(s, x);
+    float err = (s >= x) ? __fadd_rn(__fsub_rn(s, t), x)
+                         : __fadd_rn(__fsub_rn(x, t), s);
+    c = __fadd_rn(c, err);
+    s = t;
+}
+
+__device__ __forceinline__ void neumaier_add_f32(float& s, float& c, float x) {
+    float t = __fadd_rn(s, x);
+    float err = (fabsf(s) >= fabsf(x)) ? __fadd_rn(__fsub_rn(s, t), x)
+                                       : __fadd_rn(__fsub_rn(x, t), s);
+    c = __fadd_rn(c, err);
+    s = t;
+}
+
 template <int DTYPE, int IS_LOG>
 __global__ void k_softmax_block_strided(
     const void* __restrict__ xp, void* __restrict__ yp,
     FastStridedDesc outer_desc, int64_t rows, int64_t width, int64_t inner_stride
 ) {
     __shared__ float s[8];
+    __shared__ float s_max;
+    __shared__ float s_scale;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int wid = tid >> 5;
@@ -698,10 +718,10 @@ __global__ void k_softmax_block_strided(
         if (wid == 0) {
             float v = (lane < 8) ? s[lane] : -CUDART_INF_F;
             v = warp_allmax_nan_f32(v);
-            if (lane == 0) s[0] = v;
+            if (lane == 0) s_max = v;
         }
         __syncthreads();
-        float row_max = s[0];
+        float row_max = s_max;
         float sum = 0.0f;
         for (int64_t j = tid; j < width; j += 256) {
             sum += ::expf(load_elem_f32<DTYPE>(xp, x_base + j * inner_stride) - row_max);
@@ -712,10 +732,10 @@ __global__ void k_softmax_block_strided(
         if (wid == 0) {
             float v = (lane < 8) ? s[lane] : 0.0f;
             v = warp_allsum_f32(v);
-            if (lane == 0) s[0] = IS_LOG ? ::logf(v) : (1.0f / v);
+            if (lane == 0) s_scale = IS_LOG ? ::logf(v) : (1.0f / v);
         }
         __syncthreads();
-        float scale = s[0];
+        float scale = s_scale;
         for (int64_t j = tid; j < width; j += 256) {
             float d = load_elem_f32<DTYPE>(xp, x_base + j * inner_stride) - row_max;
             float out_v = IS_LOG ? (d - scale) : (::expf(d) * scale);
@@ -727,6 +747,8 @@ __global__ void k_softmax_block_strided(
 
 // Coalesced 32x32 shared-memory tiled softmax when inner_stride != 1 and the
 // innermost outer dim has unit stride (e.g., x.transpose(-2, -1)).
+// Uses Neumaier-compensated FP32 summation so wide rows with many small
+// exponential terms retain full FP32 accuracy without FP64 throughput loss.
 template <int DTYPE, int IS_LOG>
 __global__ __launch_bounds__(256) void k_softmax_transpose_tiled(
     const void* __restrict__ xp, void* __restrict__ yp,
@@ -734,6 +756,7 @@ __global__ __launch_bounds__(256) void k_softmax_transpose_tiled(
 ) {
     __shared__ float sm_m[8][33];
     __shared__ float sm_l[8][33];
+    __shared__ float sm_c[8][33];
     __shared__ float row_max[32];
     __shared__ float row_scale[32];
     __shared__ float tile[32][33];
@@ -752,51 +775,74 @@ __global__ __launch_bounds__(256) void k_softmax_transpose_tiled(
 
         float m = -CUDART_INF_F;
         float l = 0.0f;
+        float comp = 0.0f;
         if (r < R) {
             for (int64_t c = ty; c < width; c += 8) {
                 float v = load_elem_f32<DTYPE>(xp, row_in_base + c * inner_stride);
                 if (isnan(v) || isnan(m) || v == CUDART_INF_F) {
                     m = CUDART_NAN_F;
                     l = CUDART_NAN_F;
+                    comp = CUDART_NAN_F;
                 } else if (v > m) {
-                    l = (l == 0.0f) ? 1.0f : (l * ::expf(m - v) + 1.0f);
+                    if (l == 0.0f) {
+                        l = 1.0f;
+                        comp = 0.0f;
+                    } else {
+                        float sc = ::expf(m - v);
+                        l *= sc;
+                        comp *= sc;
+                        neumaier_add_nonneg_f32(l, comp, 1.0f);
+                    }
                     m = v;
                 } else if (v == m) {
-                    if (v != -CUDART_INF_F) l += 1.0f;
+                    if (v != -CUDART_INF_F) neumaier_add_nonneg_f32(l, comp, 1.0f);
                 } else {
-                    l += ::expf(v - m);
+                    neumaier_add_nonneg_f32(l, comp, ::expf(v - m));
                 }
             }
         }
         sm_m[ty][tx] = m;
         sm_l[ty][tx] = l;
+        sm_c[ty][tx] = comp;
         __syncthreads();
         if (ty == 0) {
             float bm = sm_m[0][tx];
             float bl = sm_l[0][tx];
+            float bc = sm_c[0][tx];
             #pragma unroll
             for (int k = 1; k < 8; ++k) {
                 float km = sm_m[k][tx];
                 float kl = sm_l[k][tx];
+                float kc = sm_c[k][tx];
                 if (isnan(bm) || isnan(km) || isnan(bl) || isnan(kl)) {
                     bm = CUDART_NAN_F;
                     bl = CUDART_NAN_F;
+                    bc = CUDART_NAN_F;
                 } else if (kl == 0.0f) {
                     // strip k had no finite elements
                 } else if (bl == 0.0f) {
                     bm = km;
                     bl = kl;
+                    bc = kc;
                 } else if (km > bm) {
-                    bl = bl * ::expf(bm - km) + kl;
+                    float sc = ::expf(bm - km);
+                    bl *= sc;
+                    bc *= sc;
+                    neumaier_add_nonneg_f32(bl, bc, kl);
+                    bc = __fadd_rn(bc, kc);
                     bm = km;
                 } else if (km == bm) {
-                    bl += kl;
+                    neumaier_add_nonneg_f32(bl, bc, kl);
+                    bc = __fadd_rn(bc, kc);
                 } else {
-                    bl += kl * ::expf(km - bm);
+                    float sc = ::expf(km - bm);
+                    neumaier_add_nonneg_f32(bl, bc, kl * sc);
+                    bc = __fadd_rn(bc, kc * sc);
                 }
             }
+            float total_l = __fadd_rn(bl, bc);
             row_max[tx] = bm;
-            row_scale[tx] = IS_LOG ? ::logf(bl) : (1.0f / bl);
+            row_scale[tx] = IS_LOG ? ::logf(total_l) : (1.0f / total_l);
         }
         __syncthreads();
 
@@ -1090,6 +1136,7 @@ __global__ __launch_bounds__(256) void k_softmax_bwd_transpose_tiled(
     __shared__ float tile_y[32][33];
     __shared__ float tile_dy[32][33];
     __shared__ float sm_acc[8][33];
+    __shared__ float sm_comp[8][33];
     __shared__ float row_acc[32];
 
     const int tx = threadIdx.x; // 0..31
@@ -1103,8 +1150,9 @@ __global__ __launch_bounds__(256) void k_softmax_bwd_transpose_tiled(
         const int64_t y_b_off = strided_offset(b, y_batch_desc);
         const int64_t dy_b_off = strided_offset(b, dy_batch_desc);
 
-        // Pass 1: accumulate per-row dot product / sum of dy
+        // Pass 1: accumulate per-row dot product / sum of dy with Neumaier compensation
         float acc = 0.0f;
+        float acc_c = 0.0f;
         for (int64_t c_tile = 0; c_tile < width; c_tile += 32) {
             #pragma unroll
             for (int k = 0; k < 32; k += 8) {
@@ -1146,19 +1194,25 @@ __global__ __launch_bounds__(256) void k_softmax_bwd_transpose_tiled(
                     const int c_local = k + ty;
                     if (c_tile + c_local < width) {
                         float dv = tile_dy[tx][c_local];
-                        acc = IS_LOG ? (acc + dv) : ::fmaf(dv, tile_y[tx][c_local], acc);
+                        float term = IS_LOG ? dv : (dv * tile_y[tx][c_local]);
+                        neumaier_add_f32(acc, acc_c, term);
                     }
                 }
             }
             __syncthreads();
         }
         sm_acc[ty][tx] = acc;
+        sm_comp[ty][tx] = acc_c;
         __syncthreads();
         if (ty == 0) {
             float sum = 0.0f;
+            float sum_c = 0.0f;
             #pragma unroll
-            for (int k = 0; k < 8; ++k) sum += sm_acc[k][tx];
-            row_acc[tx] = sum;
+            for (int k = 0; k < 8; ++k) {
+                neumaier_add_f32(sum, sum_c, sm_acc[k][tx]);
+                sum_c = __fadd_rn(sum_c, sm_comp[k][tx]);
+            }
+            row_acc[tx] = __fadd_rn(sum, sum_c);
         }
         __syncthreads();
 
@@ -1452,6 +1506,7 @@ __global__ void k_ce_fwd_t(
     int has_ignore, int64_t ignore_idx, IndexFault* fault
 ) {
     __shared__ float s_buf[8];
+    __shared__ float s_row_max;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int wid = tid >> 5;
@@ -1494,10 +1549,10 @@ __global__ void k_ce_fwd_t(
         if (wid == 0) {
             float v = (lane < 8) ? s_buf[lane] : -CUDART_INF_F;
             v = warp_allmax_nan_f32(v);
-            if (lane == 0) s_buf[0] = v;
+            if (lane == 0) s_row_max = v;
         }
         __syncthreads();
-        float row_max = s_buf[0];
+        float row_max = s_row_max;
 
         float s = 0.0f;
         for (int64_t c = tid; c < C; c += 256) {

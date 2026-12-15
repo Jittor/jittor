@@ -4,6 +4,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #include "ops/indexing/fast_gather_op.h"
+#include "ops/indexing/fast_strided_layout.h"
 #include "core/var.h"
 #include "ops/composite/index_bounds.h"
 #include "ops/op_register.h"
@@ -17,29 +18,6 @@ JT_DEFINE_NODE_POOL(FastGatherOp)
 DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 
-static bool build_flat_layout_gather(const Var* v, FastStridedLayout& layout) {
-    layout.ndim = 0;
-    int ndim = static_cast<int>(v->shape.size());
-    for (int i = 0; i < ndim; ++i) {
-        int64_t sz = v->shape[i];
-        if (sz == 1) continue;
-        int64_t st = v->storage_stride(i);
-        if (st < 0) return false;
-        if (layout.ndim > 0) {
-            int prev = layout.ndim - 1;
-            if (layout.stride[prev] == st * sz) {
-                layout.shape[prev] *= sz;
-                layout.stride[prev] = st;
-                continue;
-            }
-        }
-        if (layout.ndim >= kFastOpMaxDims) return false;
-        layout.shape[layout.ndim] = sz;
-        layout.stride[layout.ndim] = st;
-        layout.ndim++;
-    }
-    return true;
-}
 
 static bool build_gather_coalesced(
     const Var* x, const Var* idx, int dim, int mode,
@@ -125,8 +103,8 @@ FastGatherOp::FastGatherOp(Var* x, Var* idx, int d, int mode)
         bool i_ok = true;
         if (mode == 2) {
             FastStridedLayout xl{}, il{};
-            x_ok = x->is_contiguous() || build_flat_layout_gather(x, xl);
-            i_ok = idx->is_contiguous() || build_flat_layout_gather(idx, il);
+            x_ok = x->is_contiguous() || build_flat_strided_layout(x, xl);
+            i_ok = idx->is_contiguous() || build_flat_strided_layout(idx, il);
         } else {
             int c_ndim = 0, c_dim = 0;
             int64_t osh[kFastOpMaxDims], xst[kFastOpMaxDims], ist[kFastOpMaxDims];
@@ -185,8 +163,8 @@ void FastGatherOp::run() {
             FastStridedLayout xl{}, il{};
             int x_c = x->is_contiguous() ? 1 : 0;
             int i_c = idx->is_contiguous() ? 1 : 0;
-            if (!x_c) CHECK(build_flat_layout_gather(x, xl));
-            if (!i_c) CHECK(build_flat_layout_gather(idx, il));
+            if (!x_c) CHECK(build_flat_strided_layout(x, xl));
+            if (!i_c) CHECK(build_flat_strided_layout(idx, il));
             cuda_fast_take_strided(
                 x->mem_ptr, idx->mem_ptr, out->mem_ptr,
                 xl, x_c, x->num, il, i_c, idx->num,
