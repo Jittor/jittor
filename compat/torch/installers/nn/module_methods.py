@@ -1053,10 +1053,16 @@ def _train(self, mode=True):
     # empty filters and zero output). For ordinary modules this is
     # behaviourally identical to the old flat sweep.
     mode = bool(mode)
+    was_training = self.__dict__.get("is_train", True)
     try:
         self._set_training_mode(mode)
     except (AttributeError, TypeError) as exc:
         swallowed("torch/installers/nn.py _train: self.is_train = mode", exc)
+    if was_training and not mode:
+        # Waiting for the next compiled call would pin the training graph's
+        # private workspace throughout an intervening validation pass.
+        from ..compiler import _release_training_steps
+        _release_training_steps(self)
     kids = None
     try:
         kids = list(self.children())

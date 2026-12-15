@@ -66,3 +66,33 @@ def test_functional_gelu_preserves_input_grad_policy(device):
     x.requires_grad_(True)
     torch.nn.functional.gelu(x).sum().backward()
     np.testing.assert_allclose(x.grad.cpu().numpy(), 0.5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_validation_releases_guarded_training_graph_and_can_resume():
+    model = torch.nn.Linear(4, 1, bias=False, device="cuda")
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.125)
+    x = torch.ones((1, 4), device="cuda")
+    initial = model.weight.detach().cpu().numpy().copy()
+
+    def step(inputs):
+        loss = model(inputs).sum()
+        loss.backward()
+        optimizer.step()
+        optimizer.zero_grad()
+        return loss.detach()
+
+    run = torch.compile(step, mode="reduce-overhead", dynamic=False)
+    for _ in range(8):
+        run(x).item()
+    assert run.stats["graph"] > 0
+    torch.nn.Identity().eval()
+    assert run._cuda_graph
+    model.eval()
+    assert not run._cuda_graph
+    np.testing.assert_allclose(model.weight.detach().cpu().numpy(), initial - 1, atol=1e-6)
+    model.train()
+    for _ in range(8):
+        run(x).item()
+    assert run._cuda_graph
+    np.testing.assert_allclose(model.weight.detach().cpu().numpy(), initial - 2, atol=1e-6)
