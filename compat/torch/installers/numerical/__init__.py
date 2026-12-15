@@ -1217,18 +1217,50 @@ def _int_mm(mat1, mat2, *, out=None):
     dt1, dt2 = _jittor_dtype_name(mat1.dtype), _jittor_dtype_name(mat2.dtype)
     if dt1 not in ("int8", "uint8") or dt2 not in ("int8", "uint8") or dt1 != dt2:
         raise RuntimeError("_int_mm requires matching int8 inputs")
-    if dt1 == "int8":
-        from jittor._runtime.dispatch import select_kernel
-        left = mat1 if mat1._storage_is_contiguous() else mat1.contiguous()
-        right = mat2 if mat2._storage_is_contiguous() else mat2.contiguous()
-        kernel = select_kernel("int8_matmul", left, right, False, False)
-        if kernel is not None:
-            result = kernel(left, right, False, False)
+    m, k, n = int(mat1.shape[0]), int(mat1.shape[1]), int(mat2.shape[1])
+    from ...context import get_install_context
+    from ...frontend import tensor_frontend
+    from jittor._core.var import device_scope_like
+    from jittor._runtime.dispatch import dispatch_context, select_kernel
+    Var = get_install_context(jt).state["Var"]
+    with device_scope_like(mat1, prefer_reference=True), tensor_frontend(Var, like=mat1):
+        if m == 0 or k == 0 or n == 0:
+            result = jt.zeros((m, n), dtype="int32")
             return result if out is None else out.copy_(result)
-    # float64 has 53 bits of exact integer significand, guaranteeing bit-exact
-    # int32 sums for int8/uint8 inner dimensions up to ~5e11 on both CPU and CUDA.
-    result = jt.matmul(mat1.cast("float64"), mat2.cast("float64")).cast("int32")
-    return result if out is None else out.copy_(result)
+        if dt1 == "int8":
+            left = mat1 if mat1._storage_is_contiguous() else mat1.contiguous()
+            right = mat2 if mat2._storage_is_contiguous() else mat2.contiguous()
+            kernel = select_kernel("int8_matmul", left, right, False, False)
+            if kernel is not None:
+                result = kernel(left, right, False, False)
+                return result if out is None else out.copy_(result)
+        else:
+            a_s8 = (mat1.cast("int16") - 128).cast("int8")
+            b_s8 = (mat2.cast("int16") - 128).cast("int8")
+            left = a_s8 if a_s8._storage_is_contiguous() else a_s8.contiguous()
+            right = b_s8 if b_s8._storage_is_contiguous() else b_s8.contiguous()
+            kernel = select_kernel("int8_matmul", left, right, False, False)
+            if kernel is not None:
+                base = kernel(left, right, False, False)
+                row_sum = left.cast("int32").reduce("add", [1], keepdims=True)
+                col_sum = right.cast("int32").reduce("add", [0], keepdims=True)
+                result = (base + row_sum * 128 + col_sum * 128 + (16384 * k)).cast("int32")
+                return result if out is None else out.copy_(result)
+        ctx = dispatch_context(mat1, mat2)
+        has_fp64 = True
+        if ctx.backend == "rocm":
+            from jittor._runtime.backend_libraries import get_library
+            hipblas_lib = get_library("hipblas")
+            has_fp64 = bool(hipblas_lib is not None and hipblas_lib.rocm_volume_has_fp64(ctx.device_id))
+        if not has_fp64:
+            a_i32 = mat1.cast("int32").broadcast((m, k, n), [2])
+            b_i32 = mat2.cast("int32").broadcast((m, k, n), [0])
+            result = (a_i32 * b_i32).reduce("add", [1])
+            return result if out is None else out.copy_(result)
+        # float64 has 53 bits of exact integer significand, guaranteeing bit-exact
+        # int32 sums for int8/uint8 inner dimensions up to ~5e11 on both CPU and CUDA.
+        result = jt.matmul(mat1.cast("float64"), mat2.cast("float64")).cast("int32")
+        return result if out is None else out.copy_(result)
 
 
 def _out_dtype(first, second, *args, **kwargs):
@@ -1247,7 +1279,27 @@ def _out_dtype(first, second, *args, **kwargs):
         if a.ndim == 2 and b.ndim == 2:
             a_dt = _jittor_dtype_name(a.dtype)
             b_dt = _jittor_dtype_name(b.dtype)
+            if dt_str == "int32" and a_dt in ("int8", "uint8") and a_dt == b_dt and a.device == b.device:
+                return _int_mm(a, b)
             if a_dt in ("int8", "uint8", "int16", "int32") and b_dt in ("int8", "uint8", "int16", "int32"):
+                from jittor._runtime.dispatch import dispatch_context
+                ctx = dispatch_context(a, b)
+                has_fp64 = True
+                if ctx.backend == "rocm":
+                    from jittor._runtime.backend_libraries import get_library
+                    hipblas_lib = get_library("hipblas")
+                    has_fp64 = bool(hipblas_lib is not None and hipblas_lib.rocm_volume_has_fp64(ctx.device_id))
+                if not has_fp64 and int(a.shape[1]) == int(b.shape[0]):
+                    from ...context import get_install_context
+                    from ...frontend import tensor_frontend
+                    from jittor._core.var import device_scope_like
+                    m, k, n = int(a.shape[0]), int(a.shape[1]), int(b.shape[1])
+                    Var = get_install_context(jt).state["Var"]
+                    with device_scope_like(a, prefer_reference=True), tensor_frontend(Var, like=a):
+                        if m == 0 or k == 0 or n == 0:
+                            return jt.zeros((m, n), dtype=dt_str)
+                        return (a.cast(dt_str).broadcast((m, k, n), [2])
+                                * b.cast(dt_str).broadcast((m, k, n), [0])).reduce("add", [1])
                 return jt.matmul(a.cast("float64"), b.cast("float64")).cast(dt_str)
     result = op(*args, **kwargs)
     try:

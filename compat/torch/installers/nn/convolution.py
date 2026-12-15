@@ -11,6 +11,8 @@ def _with_batch(function, ndim, input, *args):
 
 
 def _public(fn):
+    name = fn.__name__
+
     @wraps(fn)
     def public(*args, **kwargs):
         # Invoke a Tensor/duck-type override on the original public call,
@@ -18,8 +20,11 @@ def _public(fn):
         from ..cuda.api import _torch_function_override
         operands = args[:3] + tuple(kwargs[k] for k in ('input', 'weight', 'bias') if k in kwargs)
         overloaded = []
+        has_dispatch = False
         for operand in operands:
             typ = type(operand)
+            if isinstance(operand, jt.Var) and getattr(typ, '__torch_dispatch__', None) is not None:
+                has_dispatch = True
             if getattr(typ, '__torch_function__', None) is None or typ in overloaded:
                 continue
             if _torch_function_override(typ) is not None:
@@ -31,7 +36,14 @@ def _public(fn):
                 value = typ.__torch_function__(public, types, args, kwargs)
                 if value is not NotImplemented:
                     return value
-            raise TypeError(f'no implementation found for {fn.__name__} on {types}')
+            raise TypeError(f'no implementation found for {name} on {types}')
+        if has_dispatch:
+            from ...context import get_install_context
+            from ...wrapper_subclass import dispatch_torch_dispatch
+            aten_op = getattr(get_install_context(jt).target_namespace.ops.aten, name).default
+            handled, value = dispatch_torch_dispatch(aten_op, args, kwargs)
+            if handled:
+                return value
         return fn(*args, **kwargs)
     return public
 

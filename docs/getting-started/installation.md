@@ -62,7 +62,7 @@ PYCPU
 
 ```bash
 export JT_BACKEND=rocm
-export ROCM_HOME="${ROCM_PATH:-/opt/rocm}"
+export ROCM_HOME="${ROCM_HOME:-${ROCM_PATH:-/opt/rocm}}"
 export JITTOR_HOME="${STATE:-../jittor-lab/_state/getting-started}/rocm"
 DISABLE_MULTIPROCESSING=1 python - <<'PYHIP'
 import jittor as jt

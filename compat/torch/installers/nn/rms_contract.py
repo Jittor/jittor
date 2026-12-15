@@ -108,9 +108,13 @@ def _uses_silu(namespace, torch_module):
     if type(lookup) is not _types.FunctionType:
         return False
     ns = lookup.__globals__
-    if (not _matches_function(lookup, _ReferenceActivationRegistry.__getitem__, ns, class_owner=kind)
-            or any(ns.get(key, lookup.__builtins__.get(key)) is not getattr(builtins,key)
-                   for key in ('isinstance','tuple','super'))):
+    raw_builtins = ns.get('__builtins__', builtins.__dict__)
+    builtins_ns = raw_builtins if type(raw_builtins) is dict else (
+        builtins.__dict__ if raw_builtins is builtins else None)
+    if (builtins_ns is None
+            or not _matches_function(lookup, _ReferenceActivationRegistry.__getitem__, ns, class_owner=kind)
+            or any((ns[key] if key in ns else builtins_ns.get(key)) is not builtins.__dict__.get(key)
+                   for key in ('isinstance', 'tuple', 'super'))):
         return False
     cls = _collections.OrderedDict.get(registry, 'silu')
     base = torch_module.nn.Module

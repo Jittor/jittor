@@ -586,22 +586,22 @@ def _rocm_eager_functionals(tensor_type, parameter_type, dtypes, gelu, layer_nor
     launch_sm = core._rocm_eager_softmax
 
     @wraps(gelu)
-    def direct_gelu(x, approximate='none'):
-        if (type(x) is tensor_type and type(approximate) is str and approximate == 'tanh'
-                and x.placement_backend == 3 and x.is_finished and x.dtype in narrow
+    def direct_gelu(input, approximate='none'):
+        if (type(input) is tensor_type and type(approximate) is str and approximate == 'tanh'
+                and input.placement_backend == 3 and input.is_finished and input.dtype in narrow
                 and gelu_admitted()
                 and gelu_provider.gelu is gelu_impl and gelu_provider.supported is gelu_support
                 and gelu_provider.supports_training is gelu_training_support
                 and core._rocm_eager_gelu is launch_gelu):
-            result = launch_gelu(x, True)
+            result = launch_gelu(input, True)
             if result is not None:
                 return result
-        return gelu(x, approximate=approximate)
+        return gelu(input, approximate=approximate)
 
     @wraps(layer_norm)
-    def direct_layer_norm(x, normalized_shape, weight=1, bias=0, eps=1e-5, elementwise_affine=True):
-        if (elementwise_affine is True and type(x) is tensor_type
-                and x.placement_backend == 3 and x.is_finished
+    def direct_layer_norm(input, normalized_shape, weight=1, bias=0, eps=1e-5, elementwise_affine=True):
+        if (elementwise_affine is True and type(input) is tensor_type
+                and input.placement_backend == 3 and input.is_finished
                 and type(normalized_shape) in (tuple, list)
                 and (len(normalized_shape) == 1 and type(normalized_shape[0]) is int
                      and 0 < normalized_shape[0] <= 4096
@@ -614,16 +614,16 @@ def _rocm_eager_functionals(tensor_type, parameter_type, dtypes, gelu, layer_nor
                 and normalization.layer_norm is ln_impl
                 and normalization.supports_layer_norm is ln_support
                 and core._rocm_eager_layer_norm is launch_ln):
-            result = launch_ln(x, normalized_shape, weight, bias, eps)
+            result = launch_ln(input, normalized_shape, weight, bias, eps)
             if result is not None:
                 # The provider publishes this offer for a subsequent modulated
                 # normalization. Keep the same provenance for scalar affine.
-                if (len(normalized_shape) == 1 and x.ndim in (2, 3)
+                if (len(normalized_shape) == 1 and input.ndim in (2, 3)
                         and (weight is None or type(weight) in (int, float) and weight == 1)
                         and (bias is None or type(bias) in (int, float) and bias == 0)):
-                    result._jt_plain_ln = (x, float(eps))
+                    result._jt_plain_ln = (input, float(eps))
                 return result
-        return layer_norm(x, normalized_shape, weight, bias, eps, elementwise_affine)
+        return layer_norm(input, normalized_shape, weight, bias, eps, elementwise_affine)
 
     @wraps(softmax)
     def direct_softmax(input, dim=-1, _stacklevel=3, dtype=None):

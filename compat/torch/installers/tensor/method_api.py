@@ -1656,6 +1656,12 @@ def _to(self, *args, **kwargs):
                 dev = _normalize_device_arg(a, "torch.Tensor.to")
     if dev is None:
         dev = self.device
+    if getattr(self, "_jittor_torch_meta", False) and not _owner._is_meta_device_request(dev):
+        raise NotImplementedError(
+            "Cannot copy out of meta tensor; no data! Please use "
+            "torch.nn.Module.to_empty() instead of torch.nn.Module.to() "
+            "when moving module from meta to a different device."
+        )
     channels_last = memory_format == CHANNELS_LAST_3D
     out = self.clone() if copy and not channels_last else self
     if ds is not None:
@@ -1664,12 +1670,6 @@ def _to(self, *args, **kwargs):
     # (the common .to(dtype) call) leaves placement on the global default.
     if _owner._device_is_cpu(dev):
         out = _owner._make_cpu_resident(out)
-        if getattr(out, "_jittor_torch_meta", False):
-            # Emulated meta tensors already own host storage. A request for a
-            # real CPU tensor must not change the device identity of the source.
-            if out is self:
-                out = out.clone()
-            out._jittor_torch_meta = False
     elif _owner._device_is_cuda(dev):
         if out.placement_backend >= 0:
             out = _owner._make_cuda_resident(out, force=True, device=dev)
@@ -1677,11 +1677,16 @@ def _to(self, *args, **kwargs):
         out = _owner._make_cuda_resident(out, force=True, device=dev)
         if out is not self and getattr(self, "_torch_0d", False):
             out._torch_0d = True
-    elif _owner._is_meta_device_request(dev) and getattr(self, "_jittor_torch_meta", False):
+    elif _owner._is_meta_device_request(dev):
+        if out is self and not getattr(self, "_jittor_torch_meta", False):
+            out = _owner._make_cpu_resident(out.clone())
         out._jittor_torch_meta = True
     if getattr(self, "_torch_0d", False):
         out._torch_0d = True
-    return _to_channels_last_3d(self, out, copy) if channels_last else out
+    res = _to_channels_last_3d(self, out, copy) if channels_last else out
+    if _owner._is_meta_device_request(dev):
+        res._jittor_torch_meta = True
+    return res
 
 
 
@@ -1771,6 +1776,12 @@ def _var_item(self):
 
 
 def _var_cpu(self, *a, **k):
+    if getattr(self, "_jittor_torch_meta", False):
+        raise NotImplementedError(
+            "Cannot copy out of meta tensor; no data! Please use "
+            "torch.nn.Module.to_empty() instead of torch.nn.Module.to() "
+            "when moving module from meta to a different device."
+        )
     out = _owner._make_cpu_resident(self)
     if out.placement_backend >= 0:
         return out
@@ -1784,6 +1795,12 @@ def _var_cpu(self, *a, **k):
 
 
 def _var_cuda(self, device=None, *a, **k):
+    if getattr(self, "_jittor_torch_meta", False):
+        raise NotImplementedError(
+            "Cannot copy out of meta tensor; no data! Please use "
+            "torch.nn.Module.to_empty() instead of torch.nn.Module.to() "
+            "when moving module from meta to a different device."
+        )
     # `.cuda()` with no argument is `.to("cuda")`, and a bare "cuda" is the
     # *current* device in torch. Passing `device=None` down instead made the
     # placed branch below read the Var's own device and keep it there, so

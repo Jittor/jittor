@@ -609,7 +609,8 @@ def _install_version(g, registry=None):
     if not hasattr(build_info, "parallel_info"):
         build_info.parallel_info = lambda: (
             f"Jittor parallel backend (HIP {version.hip})" if version.hip
-            else f"Jittor parallel backend (CUDA {version.cuda})"
+            else f"Jittor parallel backend (CUDA {version.cuda})" if version.cuda
+            else "Jittor parallel backend (CPU)"
         )
     if not hasattr(build_info, "_cxx_flags"):
         build_info._cxx_flags = lambda: ""

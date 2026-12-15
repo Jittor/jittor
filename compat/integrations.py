@@ -162,9 +162,16 @@ def _transformers_grouped_mm_fallback(input, weight, offs=None, *, offsets=None)
             if end > start:
                 pieces.append(jt.matmul(input[start:end], weight[index]))
             start = end
+        has_active = bool(pieces)
         if start < rows or not pieces:
             pieces.append(jt.zeros((rows - start, width), dtype=input.dtype))
-        return pieces[0] if len(pieces) == 1 else jt.concat(pieces, dim=0)
+        out = pieces[0] if len(pieces) == 1 else jt.concat(pieces, dim=0)
+        if not has_active and not jt.flags.no_grad:
+            if input.requires_grad:
+                out = out + input[:0].sum().cast(input.dtype)
+            if weight.requires_grad:
+                out = out + weight[:, :0, :].sum().cast(input.dtype)
+        return out
 
 
 _CUSTOM_OP_OVERRIDES = {

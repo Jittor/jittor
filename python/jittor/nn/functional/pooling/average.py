@@ -145,6 +145,8 @@ def _avg_pool_nd(x, rank, kernel_size, stride, padding, ceil_mode,
             overflow_value=0.0,
         ).reduce("add", list(range(2 + rank, 2 + 2 * rank)))
         if div_override is not None:
+            if _jittor_dtype_name(summed.dtype) in ("float16", "bfloat16"):
+                return (summed.float32() / float(div_override)).cast(summed.dtype)
             return summed / jt.array(div_override, dtype=summed.dtype)
         if count_include_pad and not any(pads) and not ceil_mode:
             # Every window is full, so the divisor is a scalar and the whole

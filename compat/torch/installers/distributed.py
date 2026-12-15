@@ -208,7 +208,7 @@ def _bootstrap_native_distributed(rank, world_size, backend=None, store=None, *,
     elif visible_count == 1:
         local_rank = 0
     else:
-        local_rank = int(os.environ.get("LOCAL_RANK", rank))
+        local_rank = int(os.environ.get("LOCAL_RANK", os.environ.get("JT_NCCL_LOCAL_RANK", rank)))
     set_env("JT_NCCL_WORLD_SIZE", world_size)
     set_env("JT_NCCL_RANK", rank)
     set_env("JT_NCCL_LOCAL_RANK", local_rank)
@@ -218,9 +218,11 @@ def _bootstrap_native_distributed(rank, world_size, backend=None, store=None, *,
     set_env("use_mpi", "0")
 
     set_flag(jt.flags, "use_cuda", 1)
-    preselected = bool(get_install_context(jt).state.get("cuda_device_selected"))
-    if (explicit_device_index is None and not preselected
-            and visible_count > 1 and "LOCAL_RANK" in os.environ):
+    preselected = (
+        bool(get_install_context(jt).state.get("cuda_device_selected"))
+        or (callable(getattr(jt, "current_device", None)) and int(jt.current_device()) > 0)
+    )
+    if explicit_device_index is None and not preselected and visible_count > 1:
         jt.set_device(local_rank % visible_count)
     # An external launcher may choose a different GPU before its first
     # CUDA collective. Keep the eager path for a single visible device or

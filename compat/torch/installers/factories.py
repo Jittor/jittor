@@ -95,6 +95,23 @@ def _invoke_factory(name, args, kwargs):
     if tensor_frontend is None:
         from ..frontend import tensor_frontend
         _TENSOR_FRONTEND = tensor_frontend
+    like = args[0] if args and (name.endswith("_like") or name in _TENSOR_FIRST_ARGUMENT) else None
+    if not args and (name.endswith("_like") or name in _TENSOR_FIRST_ARGUMENT):
+        like = kwargs.get("input", kwargs.get("x"))
+    elif name == "normal":
+        mean = kwargs.get("mean", args[0] if args else None)
+        std = kwargs.get("std", args[1] if len(args) > 1 else None)
+        like = mean if isinstance(mean, jt.Var) else std if isinstance(std, jt.Var) else None
+    if like is not None:
+        like_tp = type(like)
+        if like_tp is not context.target_namespace.Var and like_tp is not jt.Var:
+            from .cuda.api import _torch_function_override
+            tf = _torch_function_override(like_tp)
+            if tf is not None:
+                public_api = getattr(context.target_namespace, name)
+                result = tf(public_api, (like_tp,), args, kwargs)
+                if result is not NotImplemented:
+                    return result
     if "layout" in kwargs:
         from .tensor import _SPARSE_LAYOUTS
         if any(kwargs["layout"] is value for value in _SPARSE_LAYOUTS.values()):
@@ -125,21 +142,6 @@ def _invoke_factory(name, args, kwargs):
                     output.stop_grad()
                 output._jittor_torch_ext_mutable = True
                 return output
-    like = args[0] if args and (name.endswith("_like") or name in _TENSOR_FIRST_ARGUMENT) else None
-    if name == "randn_like" and not args:
-        like = kwargs.get("input", kwargs.get("x"))
-    elif name == "normal":
-        mean = kwargs.get("mean", args[0] if args else None)
-        std = kwargs.get("std", args[1] if len(args) > 1 else None)
-        like = mean if isinstance(mean, jt.Var) else std if isinstance(std, jt.Var) else None
-    if like is not None:
-        like_tp = type(like)
-        if like_tp is not context.target_namespace.Var and like_tp is not jt.Var:
-            from .cuda.api import _torch_function_override
-            tf = _torch_function_override(like_tp)
-            if tf is not None:
-                public_api = getattr(context.target_namespace, name)
-                return tf(public_api, (like_tp,), args, kwargs)
     requested = kwargs.get("device")
     # ``torch.arange(tensor_bound)`` inherits the bound tensor's device when no
     # explicit device is supplied. This matters for CUDA scalar bounds used by

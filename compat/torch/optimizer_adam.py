@@ -406,7 +406,7 @@ def _get_step_capture():
     return _CACHED_STEP_CAPTURE
 
 
-def _bf16_replay_signature(opt, group):
+def _bf16_replay_signature(opt, group, decoupled_weight_decay=True):
     # Replacing a list slot is different from changing its existing tensor:
     # the retained step graph owns the old Python holder, not the mapping.
     params = group['params']
@@ -416,6 +416,7 @@ def _bf16_replay_signature(opt, group):
                    bool(getattr(p, '_torch_post_accumulate_hooks', None)),
                    hasattr(p, '_jittor_ddp_state'), hasattr(p, '_jittor_fsdp2_entry')) for p in params),
             tuple(map(id, group['m'])), tuple(map(id, group['values'])), int(jt.flags.amp_reg),
+            bool(group.get('decoupled_weight_decay', decoupled_weight_decay)),
             tuple(group.get(k) for k in ('fused', 'foreach', 'amsgrad', 'maximize',
                                          'differentiable', 'capturable')),
             opt.__dict__.get('_amp_found_inf') is None)
@@ -578,7 +579,9 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                                     # .grad objects on every replay. Do not extend admission to it.
                                     if not step_capture.captures_gradients_of([row[0] for row in active]):
                                         step_capture.refuse('BF16 AdamW needs gradients from the captured backward')
-                                    step_capture.guard(lambda g=pg: _bf16_replay_signature(self, g))
+                                    step_capture.guard(
+                                        lambda g=pg, d=decoupled_weight_decay: _bf16_replay_signature(self, g, d)
+                                    )
                     elif all(dev >= 0 and _dispatch.dispatch_context(dev_entries[0][0]).backend == "cuda"
                              for dev, dev_entries in by_dev.items()):
                         chosen = None

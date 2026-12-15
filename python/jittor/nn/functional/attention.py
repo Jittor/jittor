@@ -805,6 +805,7 @@ def _composite(query, key, value, attn_mask, probability, is_causal, scale_facto
     fast_softmax = select_kernel("nn.softmax", scores, **softmax_options)
     skip_row_valid = fast_softmax is not None and (is_causal or attn_mask is not None)
     valid_positions = None
+    causal = None
     if is_causal or attn_mask is not None:
         negative = _make_on_device(
             scores,
@@ -860,6 +861,29 @@ def _composite(query, key, value, attn_mask, probability, is_causal, scale_facto
         else None
     )
     if weights is None:
+        if skip_row_valid:
+            if is_causal and causal is not None:
+                valid_positions = jt.logical_not(causal)
+            if attn_mask is not None:
+                if _jittor_dtype_name(attn_mask.dtype) == "bool":
+                    valid_positions = (
+                        attn_mask if valid_positions is None else valid_positions & attn_mask
+                    )
+                else:
+                    negative_infinity = jt.isinf(attn_mask) & (attn_mask < 0)
+                    finite_positions = jt.logical_not(negative_infinity)
+                    valid_positions = (
+                        finite_positions
+                        if valid_positions is None
+                        else valid_positions & finite_positions
+                    )
+            row_valid = (
+                valid_positions.sum(-1, keepdims=True) > 0
+                if valid_positions is not None
+                else None
+            )
+            if row_valid is not None:
+                scores = jt.ternary(row_valid, scores, jt.zeros_like(scores))
         weights = jt.nn.softmax(scores, dim=-1)
     if row_valid is not None:
         weights = jt.ternary(row_valid, weights, jt.zeros_like(weights))

@@ -191,25 +191,38 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
     if len(by_device) > 1:
         anchor = grads[0]
         anchor_dev = getattr(anchor, "device", None)
-        per_dev_norms = []
-        for dev_grads in by_device.values():
-            n_d = _get_total_norm_device(
-                dev_grads, norm_type, error_if_nonfinite=False, shard_reduce=False)
-            if anchor_dev is not None and hasattr(n_d, "to"):
-                n_d = n_d.to(device=anchor_dev)
-            per_dev_norms.append(n_d.cast(acc_dtype).reshape((1,)))
-        with _device_scope_like(anchor):
-            stacked = jt.concat(per_dev_norms)
-            if p == float("inf"):
-                total = _across(stacked.max(), "max")
-            elif p == float("-inf"):
-                total = _across(stacked.min(), "min")
-            elif p == 0.0:
-                total = _across(stacked.sum(), "sum")
-            elif p == 2.0:
-                total = jt.sqrt(_across((stacked * stacked).sum(), "sum"))
-            else:
-                total = _across((stacked ** p).sum(), "sum") ** (1.0 / p)
+        if p == 0.0 and shard_reduce:
+            local_indicators = []
+            for g in grads:
+                with _device_scope_like(g):
+                    x = g.abs() if "complex" in _jittor_dtype_name(g.dtype) else g
+                    ind = ((x != 0).sum() != 0).cast(acc_dtype)
+                if anchor_dev is not None and hasattr(ind, "to"):
+                    ind = ind.to(device=anchor_dev)
+                local_indicators.append(ind)
+            with _device_scope_like(anchor):
+                nonempty = [(_across(ind, "max") != 0).reshape((1,)) for ind in local_indicators]
+                total = jt.concat(nonempty).sum().cast(acc_dtype)
+        else:
+            per_dev_norms = []
+            for dev_grads in by_device.values():
+                n_d = _get_total_norm_device(
+                    dev_grads, norm_type, error_if_nonfinite=False, shard_reduce=False)
+                if anchor_dev is not None and hasattr(n_d, "to"):
+                    n_d = n_d.to(device=anchor_dev)
+                per_dev_norms.append(n_d.cast(acc_dtype).reshape((1,)))
+            with _device_scope_like(anchor):
+                stacked = jt.concat(per_dev_norms)
+                if p == float("inf"):
+                    total = _across(stacked.max(), "max")
+                elif p == float("-inf"):
+                    total = _across(stacked.min(), "min")
+                elif p == 0.0:
+                    total = _across(stacked.sum(), "sum")
+                elif p == 2.0:
+                    total = jt.sqrt(_across((stacked * stacked).sum(), "sum"))
+                else:
+                    total = _across((stacked ** p).sum(), "sum") ** (1.0 / p)
         if out_dtype != acc_dtype:
             total = total.cast(out_dtype)
         if error_if_nonfinite:
