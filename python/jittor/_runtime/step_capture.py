@@ -2175,7 +2175,7 @@ def _make_capture_linear_discovery(inputs):
             self._small_half = {}
             self._wide_half = {}
             self._fp32_nn = {}
-            self._fp32_uses = {}
+            self._fp32_rows = {}
 
         def __call__(self, value, weight, bias, unpacked=None):
             out = super().__call__(value, weight, bias, unpacked)
@@ -2211,7 +2211,7 @@ def _make_capture_linear_discovery(inputs):
                     and min(cin, cout) >= 128
                     and rows * cin * cout >= (1 << 20)
                     and cin * cout * 4 <= (32 << 20)):
-                self._fp32_uses[key] = self._fp32_uses.get(key, 0) + 1
+                self._fp32_rows[key] = self._fp32_rows.get(key, 0) + rows
                 if key not in self._fp32_nn:
                     self._fp32_nn[key] = (
                         weight, bias, tuple(_version(t) for t in operands), context.device_id)
@@ -2240,8 +2240,8 @@ def _make_capture_linear_discovery(inputs):
 
         def fp32_nn_candidates(self):
             return tuple(
-                (key, entry) for key, entry in self._fp32_nn.items()
-                if self._fp32_uses.get(key, 0) >= 1
+                (key, (*entry, self._fp32_rows[key]))
+                for key, entry in self._fp32_nn.items()
             )
 
     return _CaptureLinearDiscovery(inputs)
@@ -2342,27 +2342,39 @@ def _make_capture_packed_linears(groups, fp32_nn_candidates, max_retained_bytes)
                     self._packed_fp32_wt[wt.var_ptr] = (wt, rows, cin, cout)
                     budget -= nbytes
 
-            # Keep the tuned code path after the copy budget is spent. The
-            # native layout can still use the same bias and activation fusions.
-            limit = 320 << 20
-            if max_bytes is not None:
-                limit = min(limit, max_bytes)
-            copy_budget = max(0, limit - packed_bytes)
-            for key, (weight, bias, checks, device) in nn_cands:
+            # Native TN avoids a second model-sized set of parameters. Only
+            # consider NN when input + output traffic can amortize the extra
+            # layout. Prioritize the most rows per weight element stored.
+            copies = []
+            standalone_bytes = 0
+            for key, (weight, bias, checks, device, *usage) in nn_cands:
                 if key in self.by_parameter:
                     continue
                 live = (weight, bias)
-                nbytes = int(weight.numel()) * 4
                 if (tuple(_version(t) for t in live) != checks
                         or any(not t._step_guarded_storage_version() for t in live)):
                     continue
-                wt = weight
-                if nbytes <= copy_budget:
-                    wt = weight.transpose((1, 0)).contiguous().stop_grad()
-                    jt.sync([wt])
-                    copy_budget -= nbytes
-                self._fp32_nn_map[key] = (
-                    wt, bias, int(weight.shape[1]), int(weight.shape[0]), device, live, checks)
+                cin, cout = int(weight.shape[1]), int(weight.shape[0])
+                self._fp32_nn_map[key] = (weight, bias, cin, cout, device, live, checks)
+                nbytes = cin * cout * 4
+                standalone_bytes += nbytes
+                rows = usage[0] if usage else 0
+                if rows * (cin + cout) >= cin * cout:
+                    copies.append((rows, nbytes, key))
+
+            # Bound the fraction duplicated on small graphs as well as the
+            # absolute cost on deep ones. Packs consume the caller's limit first.
+            copy_budget = min(40 << 20, standalone_bytes // 6)
+            if max_bytes is not None:
+                copy_budget = min(copy_budget, max_bytes - packed_bytes)
+            for _, nbytes, key in sorted(copies, key=lambda item: (-item[0], item[1])):
+                if nbytes > copy_budget:
+                    continue
+                entry = self._fp32_nn_map[key]
+                wt = entry[0].transpose((1, 0)).contiguous().stop_grad()
+                jt.sync([wt])
+                self._fp32_nn_map[key] = (wt, *entry[1:])
+                copy_budget -= nbytes
 
         def __call__(self, value, weight, bias, unpacked=None):
             key = _signature(weight, bias)
