@@ -1228,6 +1228,7 @@ struct PrecompiledDesc {
 };
 
 static bool match_precompiled_single_cuda_op(Op* op, PrecompiledDesc& d);
+static bool match_precompiled_cast_reduce_cuda_op(FusedOp& fused_op, PrecompiledDesc& d);
 static void launch_precompiled_single_cuda_op(const PrecompiledDesc& d);
 #endif
 } // namespace
@@ -1520,21 +1521,32 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
         PrecompiledDesc precompiled_in_plan;
         bool use_precompiled_in_plan = false;
         if (!storage_view && execution_backend == BackendId::Cuda
-                && !V_ON(1) && !trace_py_var && !profiler_enable
-                && (!is_fused_op || (fused_op.ops.size() == 1 && fused_op.streamed_inputs == 0))) {
-            Op* single_cand = is_fused_op ? fused_op.ops[0] : op;
-            if (single_cand && single_cand->type_id() == op_ids::reduce()
-                    && !single_cand->flag(OpFlags::_has_gopt)
-                    && !single_cand->flag(OpFlags::_no_input_storage)
-                    && !single_cand->flag(OpFlags::_manual_device)
-                    && match_precompiled_single_cuda_op(single_cand, precompiled_in_plan)
-                    && precompiled_in_plan.a && precompiled_in_plan.out
-                    && precompiled_in_plan.a->mem_ptr && precompiled_in_plan.out->mem_ptr
-                    && !precompiled_in_plan.out->flag(VarFlags::_host_resident)
-                    && precompiled_in_plan.a->storage_offset_bytes == 0
-                    && precompiled_in_plan.out->storage_offset_bytes == 0
-                    && precompiled_in_plan.a->mem_ptr != precompiled_in_plan.out->mem_ptr) {
-                use_precompiled_in_plan = true;
+                && !V_ON(1) && !trace_py_var && !profiler_enable) {
+            if (!is_fused_op || fused_op.ops.size() == 1) {
+                Op* single_cand = is_fused_op ? fused_op.ops[0] : op;
+                if (single_cand && single_cand->type_id() == op_ids::reduce()
+                        && !single_cand->flag(OpFlags::_has_gopt)
+                        && !single_cand->flag(OpFlags::_no_input_storage)
+                        && !single_cand->flag(OpFlags::_manual_device)
+                        && match_precompiled_single_cuda_op(single_cand, precompiled_in_plan)
+                        && precompiled_in_plan.a && precompiled_in_plan.out
+                        && precompiled_in_plan.a->mem_ptr && precompiled_in_plan.out->mem_ptr
+                        && !precompiled_in_plan.out->flag(VarFlags::_host_resident)
+                        && precompiled_in_plan.a->storage_offset_bytes == 0
+                        && precompiled_in_plan.out->storage_offset_bytes == 0
+                        && precompiled_in_plan.a->mem_ptr != precompiled_in_plan.out->mem_ptr) {
+                    use_precompiled_in_plan = true;
+                }
+            } else if (is_fused_op && fused_op.ops.size() == 2) {
+                if (match_precompiled_cast_reduce_cuda_op(fused_op, precompiled_in_plan)
+                        && precompiled_in_plan.a && precompiled_in_plan.out
+                        && precompiled_in_plan.a->mem_ptr && precompiled_in_plan.out->mem_ptr
+                        && !precompiled_in_plan.out->flag(VarFlags::_host_resident)
+                        && precompiled_in_plan.a->storage_offset_bytes == 0
+                        && precompiled_in_plan.out->storage_offset_bytes == 0
+                        && precompiled_in_plan.a->mem_ptr != precompiled_in_plan.out->mem_ptr) {
+                    use_precompiled_in_plan = true;
+                }
             }
         }
         #endif
@@ -2129,14 +2141,16 @@ static bool match_precompiled_single_cuda_op(Op* op, PrecompiledDesc& d) {
             if (inner > 1) {
                 const int dt = fast_dtype_id(x->dtype());
                 if (dt >= 0 && dt <= 2 && y->dtype() == x->dtype()
-                        && outer * inner == y->num && outer * dim_size * inner == x->num
-                        && (outer * ((inner + 31) >> 5) >= 16 || dim_size <= 8192)) {
+                        && outer * inner == y->num && outer * dim_size * inner == x->num) {
                     int op_code = -1;
                     if (rop->ns == ns_add) op_code = 0;
                     else if (rop->ns == ns_mean) op_code = 1;
                     else if (rop->ns == ns_maximum) op_code = 2;
                     else if (rop->ns == ns_minimum) op_code = 3;
-                    if (op_code >= 0) {
+                    const int64_t col_tiles = outer * ((inner + 31) >> 5);
+                    const bool within_budget = (col_tiles >= 16 || dim_size <= 8192)
+                        || (dt >= 1 && op_code <= 1 && col_tiles >= 4 && dim_size <= 32768);
+                    if (op_code >= 0 && within_budget) {
                         d.kind = PrecompiledKind::ReduceStrided;
                         d.op_code = op_code;
                         d.dtype_id = dt;
@@ -2257,6 +2271,114 @@ static bool match_precompiled_single_cuda_op(Op* op, PrecompiledDesc& d) {
         return false;
     }
     return false;
+}
+
+// Matches the default `amp_reg=0` fp16/bf16 reduction segment
+// `[UnaryOp(cast fp16/bf16 -> fp32), ReduceOp(add|mean, fp32 -> fp32)]`
+// so it executes directly on the vectorized FP32-accumulating (with cold FP64
+// overflow fallback) precompiled kernels instead of a generated JIT kernel.
+static bool match_precompiled_cast_reduce_cuda_op(FusedOp& fused_op, PrecompiledDesc& d) {
+    if (fused_op.ops.size() != 2) return false;
+    Op* op0 = fused_op.ops[0];
+    Op* op1 = fused_op.ops[1];
+    if (!op0 || !op1 || op0->type_id() != op_ids::unary() || op1->type_id() != op_ids::reduce())
+        return false;
+    if (op0->flag(OpFlags::_has_gopt) || op0->flag(OpFlags::_no_input_storage) || op0->flag(OpFlags::_manual_device)
+            || op1->flag(OpFlags::_has_gopt) || op1->flag(OpFlags::_no_input_storage) || op1->flag(OpFlags::_manual_device))
+        return false;
+    auto* uop = static_cast<UnaryOp*>(op0);
+    auto* rop = static_cast<ReduceOp*>(op1);
+    if (uop->ns != ns_cast) return false;
+    if (rop->ns != ns_add && rop->ns != ns_mean) return false;
+    Var* in_x = uop->x;
+    Var* mid = uop->y;
+    Var* out_y = rop->y;
+    if (!in_x || !mid || !out_y || rop->x != mid) return false;
+    const int in_dt = fast_dtype_id(in_x->dtype());
+    if ((in_dt != 1 && in_dt != 2) || mid->dtype() != ns_float32 || out_y->dtype() != ns_float32)
+        return false;
+    if (!in_x->is_contiguous() || !out_y->is_contiguous() || in_x->num <= 0 || out_y->num <= 0)
+        return false;
+    if (in_x->shape != mid->shape || in_x->num != mid->num) return false;
+
+    // Require `in_x` to be the sole external input and `out_y` the sole external output.
+    int n_in = 0, n_out = 0;
+    for (const auto& vi : fused_op.vars) {
+        if (vi.type == 0) {
+            if (vi.var != in_x) return false;
+            ++n_in;
+        } else if (vi.type == 2) {
+            if (vi.var != out_y) return false;
+            ++n_out;
+        }
+    }
+    if (n_in != 1 || n_out != 1) return false;
+
+    const int rank = (int)in_x->shape.size();
+    if (rank <= 0 || rank > 30) return false;
+    const uint32 mask = rop->reduce_mask;
+    if (mask == 0) return false;
+    const int op_code = (rop->ns == ns_mean) ? 1 : 0;
+    const int mixed_dt = in_dt | 16; // 17 = fp16->fp32, 18 = bf16->fp32
+
+    int first_red = -1, last_red = -1;
+    for (int i = 0; i < rank; ++i) {
+        if (((mask >> i) & 1u) && in_x->shape[i] != 1) {
+            if (first_red < 0) first_red = i;
+            last_red = i;
+        }
+    }
+    if (first_red >= 0) {
+        bool contiguous_block = true;
+        for (int i = first_red; i <= last_red; ++i) {
+            if (!((mask >> i) & 1u) && in_x->shape[i] != 1) {
+                contiguous_block = false;
+                break;
+            }
+        }
+        if (!contiguous_block) return false;
+        int64_t outer = 1, dim_size = 1, inner = 1;
+        for (int i = 0; i < first_red; ++i) outer *= in_x->shape[i];
+        for (int i = first_red; i <= last_red; ++i) dim_size *= in_x->shape[i];
+        for (int i = last_red + 1; i < rank; ++i) inner *= in_x->shape[i];
+        if (inner > 1) {
+            if (outer * inner != out_y->num || outer * dim_size * inner != in_x->num) return false;
+            const int64_t col_tiles = outer * ((inner + 31) >> 5);
+            const bool within_budget = (col_tiles >= 16 || dim_size <= 8192);
+            if (!within_budget) return false;
+            d.kind = PrecompiledKind::ReduceStrided;
+            d.op_code = op_code;
+            d.dtype_id = mixed_dt;
+            d.n = outer;
+            d.width = dim_size;
+            d.inner = inner;
+            d.a = in_x;
+            d.out = out_y;
+            return true;
+        }
+    }
+    int64_t width = 1;
+    int dim = rank - 1;
+    while (dim >= 0 && ((mask >> dim) & 1u)) {
+        width *= in_x->shape[dim];
+        --dim;
+    }
+    if (width <= 0) return false;
+    for (int i = 0; i <= dim; ++i) {
+        if (((mask >> i) & 1u) && in_x->shape[i] != 1) return false;
+    }
+    const int64_t rows = in_x->num / width;
+    if (rows != out_y->num || rows * width != in_x->num) return false;
+    if (!(rows >= 16 || width <= 65536)) return false;
+    d.kind = PrecompiledKind::ReduceLastdim;
+    d.op_code = op_code;
+    d.dtype_id = mixed_dt;
+    d.extra = 0;
+    d.n = rows;
+    d.width = width;
+    d.a = in_x;
+    d.out = out_y;
+    return true;
 }
 
 static void launch_precompiled_single_cuda_op(const PrecompiledDesc& d) {
