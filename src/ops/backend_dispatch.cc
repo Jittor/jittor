@@ -6,18 +6,26 @@
 #include "ops/backend_dispatch.h"
 #include "bindings/pyjt/py_converter.h"
 #include "bindings/pyjt/py_tensor_frontend.h"
+#include "core/op.h"
 #include "core/var.h"
 #include "core/var_holder.h"
+#include "runtime/async_exec.h"
+#include "runtime/cuda_fast_ops.h"
 #include "runtime/device.h"
 #include "runtime/runtime.h"
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <unordered_map>
 
 namespace jittor {
 
 DECLARE_FLAG(int, amp_reg);
+DECLARE_FLAG(int, fuse_op_limit);
+DECLARE_FLAG(int, fuse_op_hard_limit);
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 namespace {
 
@@ -115,6 +123,7 @@ inline PyObject* dispatch_slot_fast(BackendOpSlot slot, PyObject* const* args, P
     if (!entry.py_fn) Py_RETURN_NONE;
     if (!entry.allow_amp && amp_reg != 0) Py_RETURN_NONE;
     try {
+        GraphEntryScope graph_entry{true};
         PyTensorFrontendScope frontend_scope(
             nullptr, const_cast<PyObject**>(args), static_cast<int64>(nargs), true);
         PyObject* res = entry.py_fn(args, nargs);
@@ -328,6 +337,143 @@ string backend_op_impl_name(const string& backend, const string& slot_name) {
     if (bidx >= kBackendSlotBackendCount) return "";
     const auto& entry = op_table()[bidx][static_cast<size_t>(slot)];
     return entry.py_fn ? string(entry.impl_name) : string();
+}
+
+int nvrtc_fusible_unary_ext_budget(int op_code, NanoString dtype, int flags_arg) {
+    const bool is_f32 = (dtype == ns_float32);
+    switch (static_cast<FastUnaryOp>(op_code)) {
+        // Safe across fp32/fp16/bf16: bit-exact in fp16/bf16 (verified over
+        // all 65,536 bit patterns) and <= 1 ULP on fp32 extremes/boundaries.
+        // Hardswish is excluded: its multiplicative fallback overflows 1e38
+        // and yields -inf -> NaN unlike fast_unary_ext's piecewise branch.
+        case FastUnaryOp::Gelu:        return is_f32 ? 10 : 12;
+        case FastUnaryOp::Hardsigmoid: return 14;
+        case FastUnaryOp::Clamp:       return (flags_arg == 3) ? 6 : 3;
+        case FastUnaryOp::Hardtanh:    return 6;
+        // Safe in fp32 only: in fp16/bf16 their decompositions exceed
+        // fuse_op_limit=16, materialize widened intermediates, or introduce
+        // double-rounding / constant quantization drift vs fast_unary_ext.
+        case FastUnaryOp::GeluTanh:    return is_f32 ? 18 : 0;
+        case FastUnaryOp::LeakyRelu:   return is_f32 ? 7  : 0;
+        case FastUnaryOp::Softplus:    return is_f32 ? 14 : 0;
+        case FastUnaryOp::Mish:        return is_f32 ? 14 : 0;
+        case FastUnaryOp::Logsigmoid:  return is_f32 ? 18 : 0;
+        case FastUnaryOp::Softsign:    return is_f32 ? 5  : 0;
+        case FastUnaryOp::Tanhshrink:  return is_f32 ? 2  : 0;
+        case FastUnaryOp::Rsqrt:       return is_f32 ? 5  : 0;
+        case FastUnaryOp::Log2:        return is_f32 ? 4  : 0;
+        case FastUnaryOp::Deg2Rad:     return is_f32 ? 4  : 0;
+        case FastUnaryOp::Rad2Deg:     return is_f32 ? 4  : 0;
+        default:                       return 0;
+    }
+}
+
+bool can_fuse_lazy_unary_input(Var* x, int decomposed_ops) {
+    // Do not read non-atomic `mem_ptr` while an async worker batch is in flight
+    // (`Var::alloc()` publishes `mem_ptr` without holding the graph lock).
+    if (async_exec_inflight.load(std::memory_order_acquire) != 0) return false;
+    GraphEntryScope graph_entry{true};
+    if (async_exec_inflight.load(std::memory_order_acquire) != 0) return false;
+    if (!x || decomposed_ops <= 0) return false;
+    if (x->is_finished() || x->mem_ptr != nullptr) return false;
+    if (x->flag(VarFlags::_stop_fuse)) return false;
+    const bool grad_off = runtime_flag_no_grad()
+        || x->is_stop_grad()
+        || x->flag(VarFlags::_requires_grad_disabled);
+    if (!grad_off) return false;
+    if (x->num <= 1 || x->num >= std::numeric_limits<int32_t>::max()) return false;
+    if (x->shape.size() > 8 || !x->is_contiguous()) return false;
+    Op* prod = x->input();
+    if (!prod) return false;
+    const uint ptype = prod->type();
+    if (ptype != OpType::element && ptype != OpType::broadcast) return false;
+
+    // Respect fuser.cc's op-count limits (`fuse_op_limit` on half-precision
+    // chains, `fuse_op_hard_limit` on all chains) so declining an opaque fast
+    // op never forces fuser.cc to split into extra kernel launches.
+    const int hard_lim = fuse_op_hard_limit > 0 ? fuse_op_hard_limit : 0;
+    const int half_lim = fuse_op_limit > 0 ? fuse_op_limit : 0;
+    if (hard_lim == 0 && half_lim == 0) return true;
+
+    auto is_half_dtype = [](NanoString d) {
+        return d == ns_float16 || d == ns_bfloat16;
+    };
+    bool has_half = is_half_dtype(x->dtype());
+    auto active_limit = [&]() {
+        int lim = hard_lim;
+        if (has_half && half_lim > 0)
+            lim = (lim > 0) ? std::min(lim, half_lim) : half_lim;
+        return lim;
+    };
+    int limit = active_limit();
+    if (limit > 0 && decomposed_ops + 1 > limit) return false;
+
+    // Bounded walk over upstream unmaterialized element/broadcast ops using
+    // stack-local buffers (zero heap allocation on the hot path).
+    constexpr int kMaxStack = 64;
+    constexpr int kMaxSeen = 128;
+    Var* stack_buf[kMaxStack];
+    Var* seen_buf[kMaxSeen];
+    int sp = 0;
+    int seen_n = 0;
+    auto mark_seen = [&](Var* v) -> int {
+        for (int i = 0; i < seen_n; ++i)
+            if (seen_buf[i] == v) return 0; // already visited
+        if (seen_n >= kMaxSeen) return -1;   // overflow
+        seen_buf[seen_n++] = v;
+        return 1;
+    };
+    mark_seen(x);
+    stack_buf[sp++] = x;
+    int upstream_ops = 0;
+    while (sp > 0) {
+        Var* cur = stack_buf[--sp];
+        if (is_half_dtype(cur->dtype())) {
+            has_half = true;
+            limit = active_limit();
+        }
+        Op* op = cur->input();
+        if (!op) continue;
+        const uint ot = op->type();
+        if (ot != OpType::element && ot != OpType::broadcast) continue;
+        // Broadcast of a materialized leaf folds into strided indexing without
+        // inflating fuser.cc's group_size; count element ops and the root
+        // broadcast (if `x` itself is a broadcast_to).
+        if (ot == OpType::element || cur == x) {
+            upstream_ops++;
+            if (limit > 0 && upstream_ops + decomposed_ops > limit)
+                return false;
+        }
+        for (Var* inp : op->inputs()) {
+            if (!inp || inp->is_finished() || inp->mem_ptr != nullptr) continue;
+            if (inp->flag(VarFlags::_stop_fuse)) continue;
+            if (is_half_dtype(inp->dtype())) {
+                has_half = true;
+                limit = active_limit();
+                if (limit > 0 && upstream_ops + decomposed_ops > limit)
+                    return false;
+            }
+            Op* iop = inp->input();
+            if (!iop) continue;
+            const uint iot = iop->type();
+            if (iot != OpType::element && iot != OpType::broadcast) continue;
+            int status = mark_seen(inp);
+            if (status < 0) return limit == 0;
+            if (status > 0) {
+                if (sp >= kMaxStack) return limit == 0;
+                stack_buf[sp++] = inp;
+            }
+        }
+    }
+    return limit == 0 || (upstream_ops + decomposed_ops <= limit);
+}
+
+bool py_can_fuse_lazy_unary_ext(PyObject* x, int op_code, int flags_arg) {
+    if (!x || !PyObject_TypeCheck(x, &PyjtVarHolder.ht_type)) return false;
+    VarHolder* vh = GET_RAW_PTR(VarHolder, x);
+    if (!vh || !vh->var) return false;
+    const int budget = nvrtc_fusible_unary_ext_budget(op_code, vh->var->dtype(), flags_arg);
+    return budget > 0 && can_fuse_lazy_unary_input(vh->var, budget);
 }
 
 } // namespace jittor

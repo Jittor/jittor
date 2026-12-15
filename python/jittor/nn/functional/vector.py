@@ -86,6 +86,10 @@ def normalize(input, p=2, dim=1, eps=1e-12):
         norm = input.abs().sum(dim, keepdims=True)
     elif p == float("inf"):
         norm = input.abs().max(dim, keepdims=True)
+    elif p == float("-inf"):
+        norm = input.abs().min(dim, keepdims=True)
+    elif p == 0:
+        norm = (input != 0).cast(input.dtype).sum(dim, keepdims=True)
     else:
         norm = (input.abs() ** p).sum(dim, keepdims=True) ** (1.0 / p)
     # A scalar clamp retains the norm's dtype, including on ACL where a
@@ -147,8 +151,10 @@ def cosine_similarity(x1, x2, dim=1, eps=1e-8):
     w12 = (x1 * x2).sum(dim)
     w1 = (x1 * x1).sum(dim)
     w2 = (x2 * x2).sum(dim)
-    n12 = (w1 * w2).maximum(eps * eps).sqrt()
-    return w12 / n12
+    eps_sq = eps * eps
+    n1 = w1.maximum(eps_sq).sqrt()
+    n2 = w2.maximum(eps_sq).sqrt()
+    return w12 / (n1 * n2)
 
 
 def pairwise_distance(x1, x2, p=2.0, eps=1e-6, keepdim=False):
@@ -187,6 +193,10 @@ def pairwise_distance(x1, x2, p=2.0, eps=1e-6, keepdim=False):
         out = adiff.sum(-1, keepdims=keepdim)
     elif p == float("inf"):
         out = adiff.max(-1, keepdims=keepdim)
+    elif p == float("-inf"):
+        out = adiff.min(-1, keepdims=keepdim)
+    elif p == 0:
+        out = (diff != 0).cast(diff.dtype).sum(-1, keepdims=keepdim)
     else:
         out = (adiff ** p).sum(-1, keepdims=keepdim) ** (1.0 / p)
     return out

@@ -1,12 +1,16 @@
 #include "bindings/pyjt/py_serving_ops.h"
 #include "bindings/pyjt/py_converter.h"
 #include "bindings/pyjt/py_tensor_frontend.h"
+#include "core/executor.h"
+#include "core/graph.h"
 #include "core/op.h"
 #include "core/var_holder.h"
 #include "mem/allocator.h"
 #include "ops/composite/code_op.h"
 #include "ops/composite/code_source.h"
+#include "ops/composite/mapped_matmul_op.h"
 #include "ops/composite/tape_op.h"
+#include "ops/layout_propagation.h"
 #include "ops/op_register.h"
 #include "runtime/async_exec.h"
 #include "runtime/backend.h"
@@ -31,8 +35,27 @@ namespace jittor {
 DECLARE_RUNTIME_FLAG(bool, no_grad);
 DECLARE_FLAG(int, amp_reg);
 DECLARE_FLAG(int, keep_graph);
+DECLARE_FLAG(int, auto_flush_ops);
+DECLARE_FLAG(int64, auto_flush_bytes);
 
 namespace {
+struct NullablePyObj {
+    PyObject* obj = nullptr;
+    explicit NullablePyObj(PyObject* p = nullptr) noexcept : obj(p) {}
+    ~NullablePyObj() { Py_XDECREF(obj); }
+    NullablePyObj(const NullablePyObj&) = delete;
+    NullablePyObj& operator=(const NullablePyObj&) = delete;
+    PyObject* release() noexcept {
+        PyObject* out = obj;
+        obj = nullptr;
+        return out;
+    }
+};
+
+inline bool is_graph_accel_backend(BackendId backend) {
+    return backend != BackendId::Cpu && backend == accelerator_backend_id();
+}
+
 auto make_code = op_constructor<VarPtr, NanoVector, NanoString, vector<Var*>&&,
     string&&, vector<string>&&, string&&, string&&, vector<string>&&, string&&,
     DataMap&&, string&&>("code");
@@ -60,6 +83,12 @@ uint64 cuda_graph_direct_output_ptr(PyObject* output, PyObject* protected_vars) 
 
     // Must be a computed kept output of this capture (or a ready_storage_alias
     // sharing a computed kept root such as a captured backward gradient).
+    // An unfinished output that already shares storage with another Var cannot
+    // be claimed as a private direct-output buffer.
+    if (!v->is_finished()) {
+        std::lock_guard<std::mutex> guard(share_ring_mutex());
+        if (v->share_next != nullptr) return 0;
+    }
     bool is_computed_kept = (!v->is_finished() && v->flag(VarFlags::_kept)
         && v->input() && !v->input()->is_op(op_ids::array()));
     if (!is_computed_kept && v->is_finished() && v->share_next) {
@@ -362,7 +391,7 @@ PyObject* try_snapshot_cuda_step_output(PyObject* source, bool allow_grad, bool 
             || !value->mem_ptr || !value->allocator || value->flag(VarFlags::_execution_failed))
         Py_RETURN_NONE;
     const Device device = allocation_device(value->allocator);
-    if (device.backend != BackendId::Cuda && device.backend != BackendId::Rocm) Py_RETURN_NONE;
+    if (!is_graph_accel_backend(device.backend)) Py_RETURN_NONE;
 
     PyTensorFrontendScope frontend(Py_TYPE(source));
     if (allow_direct && !allow_grad && value->is_stop_grad() && value->allocator->can_share()) {
@@ -586,7 +615,9 @@ struct CudaStepDirectOutState {
     bool multi_thread = false;
     uint64 creation_epoch = 0;
     uint64 last_direct_out_epoch = 0;
-    std::unordered_set<Var*> internal_vars;
+    // Keyed by (Var*, Var::id) so NodePool address reuse cannot alias a fresh
+    // external caller Var with an earlier internal share-ring member.
+    std::unordered_map<Var*, int64> internal_vars;
 };
 
 constexpr const char* kCudaStepDirectOutCapsuleName = "jittor.cuda_step_direct_out_state";
@@ -608,10 +639,10 @@ std::shared_ptr<CudaStepDirectOutState> make_direct_out_state(
     for (VarHolder* h : graph_outs) {
         if (!h || !h->var) continue;
         Var* v = h->var;
-        st->internal_vars.insert(v);
+        st->internal_vars[v] = v->id;
         if (Var* m = v->share_next) {
             while (m && m != v) {
-                st->internal_vars.insert(m);
+                st->internal_vars[m] = m->id;
                 m = m->share_next;
             }
         }
@@ -648,25 +679,27 @@ bool detach_and_bump_cuda_step_direct_outputs(
     bool stream_acquired
 ) {
     if (!st) return false;
-    bool transitioned_multi_thread = false;
-    if (!st->multi_thread && std::this_thread::get_id() != st->owner_thread) {
+    const bool became_multi_thread = !st->multi_thread
+        && std::this_thread::get_id() != st->owner_thread;
+    if (became_multi_thread)
         st->multi_thread = true;
-        transitioned_multi_thread = true;
-    }
     const uint64 cur_epoch = g_cudagraph_step_epoch;
     const bool allow_direct = !force_detach && !st->multi_thread
         && (cur_epoch != st->creation_epoch);
-    const bool need_cow = force_detach
-        || (transitioned_multi_thread && st->last_direct_out_epoch != st->creation_epoch)
+    const bool need_cow = force_detach || became_multi_thread
         || (!st->multi_thread && cur_epoch != st->creation_epoch
             && cur_epoch == st->last_direct_out_epoch);
+    auto is_internal = [&](Var* m) {
+        auto it = st->internal_vars.find(m);
+        return it != st->internal_vars.end() && it->second == m->id;
+    };
 
     if (need_cow) {
         for (VarHolder* out_h : graph_outs) {
             Var* val = out_h ? out_h->var : nullptr;
             if (!val || !val->mem_ptr || !val->allocator) continue;
             Device dev = allocation_device(val->allocator);
-            if (dev.backend != BackendId::Cuda && dev.backend != BackendId::Rocm) continue;
+            if (!is_graph_accel_backend(dev.backend)) continue;
             Allocator* old_alloc = val->allocator;
             size_t old_allocation = val->allocation;
             char* base_ptr = val->storage_span_bytes() == 0
@@ -682,7 +715,7 @@ bool detach_and_bump_cuda_step_direct_outputs(
                         (static_cast<char*>(val->mem_ptr) - base_ptr) + val->storage_span_bytes());
                     total_bytes = val_end;
                     while (m && m != val) {
-                        if (!st->internal_vars.count(m) && m->mem_ptr
+                        if (!is_internal(m) && m->mem_ptr
                                 && m->allocator == old_alloc && m->allocation == old_allocation) {
                             has_ext = true;
                             size_t m_end = static_cast<size_t>(
@@ -717,7 +750,7 @@ bool detach_and_bump_cuda_step_direct_outputs(
                 if (Var* m = val->share_next) {
                     while (m && m != val) {
                         Var* nxt = m->share_next;
-                        if (!st->internal_vars.count(m) && m->mem_ptr
+                        if (!is_internal(m) && m->mem_ptr
                                 && m->allocator == old_alloc && m->allocation == old_allocation) {
                             ext_members.push_back(m);
                         }
@@ -808,6 +841,11 @@ struct FastCudaStepReplay {
     vector<PyObject*> seen_scratch;
     vector<FastPtrGuard> leaf_ptr_guards;
     vector<FastScalarGuard> scalar_guards;
+    struct FastModuleMode {
+        PyObject* weakref_obj = nullptr;
+        bool expected = true;
+    };
+    vector<FastModuleMode> fast_module_modes;
     vector<std::pair<PyObject*, PyObject*>> guards;
     vector<PyObject*> prologue_hooks;
     vector<bool> out_requires_grad;
@@ -827,6 +865,7 @@ struct FastCudaStepReplay {
         for (auto* o : obj_arg_roots) Py_XDECREF(o);
         for (auto& pg : leaf_ptr_guards) Py_XDECREF(pg.holder_obj);
         for (auto& sg : scalar_guards) Py_XDECREF(sg.holder_obj);
+        for (auto& fm : fast_module_modes) Py_XDECREF(fm.weakref_obj);
         for (auto& g : guards) {
             Py_XDECREF(g.first);
             Py_XDECREF(g.second);
@@ -1385,7 +1424,7 @@ PyObject* build_fast_cuda_step_replay(
     PyObject* guards, PyObject* prologue_hooks, PyObject* out_requires_grad,
     PyObject* diff_leaves, PyObject* graph_outs, int output_kind,
     PyObject* object_arguments, PyObject* scalar_guards, PyObject* leaf_ptr_guards,
-    PyObject* direct_out_state) {
+    PyObject* direct_out_state, PyObject* fast_module_modes) {
     if (!graph_handle || output_kind < 0 || output_kind > 3) Py_RETURN_NONE;
     if (!PyTuple_Check(pos_args)) Py_RETURN_NONE;
     if (kwargs != Py_None && !PyDict_Check(kwargs)) Py_RETURN_NONE;
@@ -1690,6 +1729,27 @@ PyObject* build_fast_cuda_step_replay(
         }
     }
 
+    if (fast_module_modes != nullptr && fast_module_modes != Py_None) {
+        NullablePyObj seq(PySequence_Fast(fast_module_modes, "fast_module_modes"));
+        if (!seq.obj) { PyErr_Clear(); Py_RETURN_NONE; }
+        Py_ssize_t n = PySequence_Fast_GET_SIZE(seq.obj);
+        PyObject** items = PySequence_Fast_ITEMS(seq.obj);
+        state->fast_module_modes.reserve(n);
+        for (Py_ssize_t i = 0; i < n; ++i) {
+            NullablePyObj pair(PySequence_Fast(items[i], "fast_module_mode"));
+            if (!pair.obj || PySequence_Fast_GET_SIZE(pair.obj) != 2) {
+                PyErr_Clear();
+                Py_RETURN_NONE;
+            }
+            PyObject** kv = PySequence_Fast_ITEMS(pair.obj);
+            if (!PyWeakref_CheckRef(kv[0])) Py_RETURN_NONE;
+            int exp = PyObject_IsTrue(kv[1]);
+            if (exp < 0) { PyErr_Clear(); Py_RETURN_NONE; }
+            Py_INCREF(kv[0]);
+            state->fast_module_modes.push_back({kv[0], exp != 0});
+        }
+    }
+
     PyObject* cap = PyCapsule_New(
         state.get(), kFastCudaStepReplayCapsule, fast_cuda_step_replay_destructor);
     if (!cap) return nullptr;
@@ -1707,10 +1767,10 @@ bool match_fast_cuda_step_replay_args(PyObject* capsule, PyObject* args, PyObjec
 }
 
 PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject* kwargs) {
-    const auto backend = accelerator_backend_id();
+    const BackendId backend = accelerator_backend_id();
     if (graph_capture_active() || state_capture_active()
             || !runtime_flag_use_cuda()
-            || (backend != BackendId::Cuda && backend != BackendId::Rocm))
+            || backend == BackendId::Cpu || !backend_graph_supported())
         Py_RETURN_NONE;
     auto* state = static_cast<FastCudaStepReplay*>(
         PyCapsule_GetPointer(capsule, kFastCudaStepReplayCapsule));
@@ -1765,6 +1825,23 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
                 || gl.holder->get_requires_grad() != gl.requires_grad)
             Py_RETURN_NONE;
     }
+    if (!state->fast_module_modes.empty()) {
+        static PyObject* kIsTrain = PyUnicode_InternFromString("is_train");
+        for (const auto& fm : state->fast_module_modes) {
+            PyObject* mod = PyWeakref_GetObject(fm.weakref_obj);
+            if (!mod || mod == Py_None) Py_RETURN_NONE;
+            PyObject** dptr = _PyObject_GetDictPtr(mod);
+            if (!dptr || !*dptr || !PyDict_Check(*dptr)) Py_RETURN_NONE;
+            PyObject* val = PyDict_GetItem(*dptr, kIsTrain);
+            bool cur = true;
+            if (val) {
+                int t = PyObject_IsTrue(val);
+                if (t < 0) { PyErr_Clear(); Py_RETURN_NONE; }
+                cur = (t == 1);
+            }
+            if (cur != fm.expected) Py_RETURN_NONE;
+        }
+    }
     for (const auto& g : state->guards) {
         PyObjHolder cur(PyObject_CallNoArgs(g.first));
         if (!cur.obj) return nullptr;
@@ -1803,8 +1880,11 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
 
     {
         ExecutorEntryScope entry;
-        if (graph_leaves_moved(state->graph_handle)) Py_RETURN_NONE;
         async_exec_wait();
+        for (VarHolder* root : state->pending_roots) {
+            if (root->var->is_finished()) Py_RETURN_NONE;
+        }
+        if (graph_leaves_moved(state->graph_handle)) Py_RETURN_NONE;
 
         for (VarHolder* out_h : state->graph_outs) {
             if (!ready_on_device(out_h->var)) Py_RETURN_NONE;
@@ -2024,6 +2104,1337 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
         PyList_SET_ITEM(lst, i, item);
     }
     return lst;
+}
+
+namespace {
+
+constexpr const char* kFastGraphReplayCapsule = "jittor.fast_graph_replay";
+
+struct FastBindingEntry {
+    PyObject* child_ref = nullptr; // owned weakref
+    bool expected_mode = true;
+    PyObject* expected_keys = nullptr; // owned frozenset
+    vector<std::pair<PyObject*, PyObject*>> var_slots; // owned key, owned Var
+    vector<std::pair<PyObject*, PyObject*>> mod_slots; // owned key, owned weakref
+    vector<PyObject*> none_slots; // owned keys
+    vector<PyObject*> other_keys; // owned keys
+
+    FastBindingEntry() = default;
+    FastBindingEntry(const FastBindingEntry&) = delete;
+    FastBindingEntry& operator=(const FastBindingEntry&) = delete;
+    FastBindingEntry(FastBindingEntry&& o) noexcept
+        : child_ref(o.child_ref), expected_mode(o.expected_mode),
+          expected_keys(o.expected_keys), var_slots(move(o.var_slots)),
+          mod_slots(move(o.mod_slots)), none_slots(move(o.none_slots)),
+          other_keys(move(o.other_keys)) {
+        o.child_ref = nullptr;
+        o.expected_keys = nullptr;
+    }
+    ~FastBindingEntry() {
+        Py_XDECREF(child_ref);
+        Py_XDECREF(expected_keys);
+        for (auto& kv : var_slots) { Py_XDECREF(kv.first); Py_XDECREF(kv.second); }
+        for (auto& kv : mod_slots) { Py_XDECREF(kv.first); Py_XDECREF(kv.second); }
+        for (auto* k : none_slots) Py_XDECREF(k);
+        for (auto* k : other_keys) Py_XDECREF(k);
+    }
+};
+
+struct FastBindingContainer {
+    enum class Kind : uint8_t { Layers, Params, ValuesDict, ValuesList };
+    PyObject* child_ref = nullptr; // owned weakref
+    Kind kind = Kind::Layers;
+    PyObject* attr_key = nullptr; // owned interned attr name
+    vector<PyObject*> keys; // owned keys (empty for ValuesList)
+    vector<PyObject*> vals; // owned values (weakrefs for Module entries in Layers)
+    vector<uint8_t> val_is_weakref;
+
+    FastBindingContainer() = default;
+    FastBindingContainer(const FastBindingContainer&) = delete;
+    FastBindingContainer& operator=(const FastBindingContainer&) = delete;
+    FastBindingContainer(FastBindingContainer&& o) noexcept
+        : child_ref(o.child_ref), kind(o.kind), attr_key(o.attr_key),
+          keys(move(o.keys)), vals(move(o.vals)), val_is_weakref(move(o.val_is_weakref)) {
+        o.child_ref = nullptr;
+        o.attr_key = nullptr;
+    }
+    ~FastBindingContainer() {
+        Py_XDECREF(child_ref);
+        Py_XDECREF(attr_key);
+        for (auto* k : keys) Py_XDECREF(k);
+        for (auto* v : vals) Py_XDECREF(v);
+    }
+};
+
+struct FastGraphParam {
+    PyObject* holder_obj = nullptr;
+    VarHolder* holder = nullptr;
+    int64 var_ptr = 0;
+    uint64 var_id = 0;
+    uint64 identity = 0;
+    uint64 version = 0;
+};
+
+struct FastGraphReplay {
+    int64 graph_handle = 0;
+    int expected_amp_reg = 0;
+    bool expected_autocast = false;
+    int64 output_bytes = 0;
+    int64 pending_out_bytes = 0;
+    int output_kind = 3; // 0=single var, 1=tuple, 2=list, 3=list for _rebuild
+
+    PyObject* module_cls = nullptr;
+    PyObject* autocast_state = nullptr;
+
+    vector<FastArgSlot> pos_slots;
+    vector<FastKwargSlot> kw_slots;
+    vector<PyObject*> target_objs;
+    vector<VarHolder*> targets;
+    vector<PyObject*> cap_output_objs;
+    vector<VarHolder*> cap_outputs;
+    vector<PyObject*> graph_out_objs;
+    vector<VarHolder*> graph_outs;
+    vector<PyTypeObject*> graph_out_types;
+    vector<FastGraphParam> params;
+    vector<FastBindingEntry> binding_entries;
+    vector<FastBindingContainer> binding_containers;
+
+    ~FastGraphReplay() {
+        Py_XDECREF(module_cls);
+        Py_XDECREF(autocast_state);
+        for (auto* o : target_objs) Py_XDECREF(o);
+        for (auto* o : cap_output_objs) Py_XDECREF(o);
+        for (auto* o : graph_out_objs) Py_XDECREF(o);
+        for (auto& p : params) Py_XDECREF(p.holder_obj);
+    }
+};
+
+void fast_graph_replay_destructor(PyObject* capsule) {
+    auto* state = static_cast<FastGraphReplay*>(
+        PyCapsule_GetPointer(capsule, kFastGraphReplayCapsule));
+    delete state;
+}
+
+bool match_graph_call_args(const FastGraphReplay& state, PyObject* args, PyObject* kwargs,
+                           vector<VarHolder*>* given) {
+    if (!PyTuple_Check(args) || PyTuple_GET_SIZE(args) != (Py_ssize_t)state.pos_slots.size())
+        return false;
+    if (kwargs == nullptr || kwargs == Py_None) {
+        if (!state.kw_slots.empty()) return false;
+    } else {
+        if (!PyDict_Check(kwargs)
+                || PyDict_GET_SIZE(kwargs) != (Py_ssize_t)state.kw_slots.size())
+            return false;
+    }
+    for (size_t i = 0; i < state.pos_slots.size(); ++i) {
+        if (!match_arg_slot(PyTuple_GET_ITEM(args, i), state.pos_slots[i], false, given))
+            return false;
+    }
+    if (!state.kw_slots.empty()) {
+        PyObject *key = nullptr, *val = nullptr;
+        Py_ssize_t pos = 0;
+        size_t idx = 0;
+        while (PyDict_Next(kwargs, &pos, &key, &val)) {
+            if (idx >= state.kw_slots.size()) return false;
+            const auto& kw = state.kw_slots[idx];
+            if (!same_scalar_or_key(key, kw.key)) return false;
+            if (!match_arg_slot(val, kw.slot, false, given)) return false;
+            ++idx;
+        }
+        if (idx != state.kw_slots.size()) return false;
+    }
+    return true;
+}
+
+bool read_torch_autocast_active(PyObject* autocast_state) {
+    static PyObject* kActive = PyUnicode_InternFromString("active");
+    PyObject* attr = PyObject_GetAttr(autocast_state, kActive);
+    if (!attr) {
+        if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
+            PyErr_Clear();
+            return false;
+        }
+        PyErr_Clear();
+        return false;
+    }
+    int truth = PyObject_IsTrue(attr);
+    Py_DECREF(attr);
+    if (truth < 0) { PyErr_Clear(); return false; }
+    return truth == 1;
+}
+
+PyObject* cached_ordered_dict_type() {
+    static PyObject* od_type = nullptr;
+    static bool looked_up = false;
+    if (!looked_up) {
+        looked_up = true;
+        PyObject* mod = PyImport_ImportModule("collections");
+        if (mod) {
+            od_type = PyObject_GetAttrString(mod, "OrderedDict");
+            Py_DECREF(mod);
+        }
+        if (PyErr_Occurred()) PyErr_Clear();
+    }
+    return od_type;
+}
+
+bool verify_fast_graph_bindings(const FastGraphReplay& state) {
+    static PyObject* kIsTrain = PyUnicode_InternFromString("is_train");
+    PyObject* module_cls = state.module_cls;
+
+    for (const auto& e : state.binding_entries) {
+        PyObject* child = PyWeakref_GetObject(e.child_ref);
+        if (!child || child == Py_None) return false;
+        PyObject** dptr = _PyObject_GetDictPtr(child);
+        if (!dptr || !*dptr || !PyDict_Check(*dptr)) return false;
+        PyObject* attrs = *dptr;
+
+        PyObject* tr = PyDict_GetItem(attrs, kIsTrain);
+        bool cur_mode = true;
+        if (tr) {
+            if (PyBool_Check(tr)) {
+                cur_mode = (tr == Py_True);
+            } else {
+                Py_INCREF(tr);
+                PyObjHolder tr_guard(tr);
+                int t = PyObject_IsTrue(tr);
+                if (t < 0) { PyErr_Clear(); return false; }
+                cur_mode = (t == 1);
+            }
+        }
+        if (cur_mode != e.expected_mode) return false;
+
+        Py_ssize_t present = 0;
+        for (const auto& kv : e.var_slots) {
+            if (PyDict_GetItem(attrs, kv.first) != kv.second) return false;
+            ++present;
+        }
+        for (const auto& kv : e.mod_slots) {
+            PyObject* mod = PyWeakref_GetObject(kv.second);
+            if (!mod || mod == Py_None) return false;
+            if (PyDict_GetItem(attrs, kv.first) != mod) return false;
+            ++present;
+        }
+        for (PyObject* k : e.none_slots) {
+            if (PyDict_GetItem(attrs, k) != Py_None) return false;
+            ++present;
+        }
+        for (PyObject* k : e.other_keys) {
+            PyObject* v = PyDict_GetItem(attrs, k);
+            if (v) {
+                if (PyObject_TypeCheck(v, &PyjtVarHolder.ht_type)) return false;
+                Py_INCREF(v);
+                PyObjHolder v_guard(v);
+                int is_mod = PyObject_IsInstance(v, module_cls);
+                if (is_mod != 0) {
+                    if (is_mod < 0) PyErr_Clear();
+                    return false;
+                }
+                ++present;
+            }
+        }
+        if (present != PyDict_GET_SIZE(attrs)) {
+            SmallVector<PyObject*, 8> extra_vals;
+            struct DecrefExtras {
+                SmallVector<PyObject*, 8>& vals;
+                ~DecrefExtras() { for (PyObject* o : vals) Py_DECREF(o); }
+            } extras_guard{extra_vals};
+            PyObject *k = nullptr, *v = nullptr;
+            Py_ssize_t pos = 0;
+            while (PyDict_Next(attrs, &pos, &k, &v)) {
+                int in_exp = PySet_Contains(e.expected_keys, k);
+                if (in_exp < 0) { PyErr_Clear(); return false; }
+                if (in_exp == 0) {
+                    if (PyObject_TypeCheck(v, &PyjtVarHolder.ht_type)) return false;
+                    Py_INCREF(v);
+                    extra_vals.push_back(v);
+                }
+            }
+            for (PyObject* ev : extra_vals) {
+                int is_mod = PyObject_IsInstance(ev, module_cls);
+                if (is_mod != 0) {
+                    if (is_mod < 0) PyErr_Clear();
+                    return false;
+                }
+            }
+        }
+    }
+
+    PyObject* od_type = cached_ordered_dict_type();
+    for (const auto& c : state.binding_containers) {
+        PyObject* child = PyWeakref_GetObject(c.child_ref);
+        if (!child || child == Py_None) return false;
+        PyObject** dptr = _PyObject_GetDictPtr(child);
+        if (!dptr || !*dptr || !PyDict_Check(*dptr)) return false;
+        PyObject* cur = PyDict_GetItem(*dptr, c.attr_key);
+        if (!cur) return false;
+
+        if (c.kind == FastBindingContainer::Kind::ValuesList) {
+            if (!PyList_Check(cur) || PyList_GET_SIZE(cur) != (Py_ssize_t)c.vals.size())
+                return false;
+            for (size_t i = 0; i < c.vals.size(); ++i) {
+                if (PyList_GET_ITEM(cur, i) != c.vals[i]) return false;
+            }
+        } else if (PyDict_CheckExact(cur)) {
+            if (PyDict_GET_SIZE(cur) != (Py_ssize_t)c.keys.size())
+                return false;
+            PyObject *k = nullptr, *v = nullptr;
+            Py_ssize_t pos = 0;
+            size_t idx = 0;
+            while (PyDict_Next(cur, &pos, &k, &v)) {
+                if (idx >= c.keys.size()) return false;
+                if (!same_scalar_or_key(k, c.keys[idx])) return false;
+                if (c.val_is_weakref[idx]) {
+                    PyObject* exp = PyWeakref_GetObject(c.vals[idx]);
+                    if (!exp || exp == Py_None || v != exp) return false;
+                } else {
+                    if (v != c.vals[idx]) return false;
+                }
+                ++idx;
+            }
+            if (idx != c.keys.size()) return false;
+        } else if (od_type && reinterpret_cast<PyObject*>(Py_TYPE(cur)) == od_type) {
+            // OrderedDict stores its logical order in a linked list separate
+            // from the underlying dict hash table, so iterate via OrderedDict's
+            // own iterator to detect move_to_end() reorderings (e.g. nn.Sequential).
+            if (PyDict_GET_SIZE(cur) != (Py_ssize_t)c.keys.size())
+                return false;
+            PyObject* iter_raw = PyObject_GetIter(cur);
+            if (!iter_raw) { PyErr_Clear(); return false; }
+            PyObjHolder iter(iter_raw);
+            size_t idx = 0;
+            while (true) {
+                PyObject* k_raw = PyIter_Next(iter.obj);
+                if (!k_raw) {
+                    if (PyErr_Occurred()) { PyErr_Clear(); return false; }
+                    break;
+                }
+                PyObjHolder k_hold(k_raw);
+                if (idx >= c.keys.size()) return false;
+                if (!same_scalar_or_key(k_hold.obj, c.keys[idx])) return false;
+                PyObject* v = PyDict_GetItem(cur, k_hold.obj);
+                if (!v) return false;
+                if (c.val_is_weakref[idx]) {
+                    PyObject* exp = PyWeakref_GetObject(c.vals[idx]);
+                    if (!exp || exp == Py_None || v != exp) return false;
+                } else {
+                    if (v != c.vals[idx]) return false;
+                }
+                ++idx;
+            }
+            if (idx != c.keys.size()) return false;
+        } else {
+            // Custom dict subclass: fall back to Python _ModuleBindings.valid().
+            return false;
+        }
+    }
+    return true;
+}
+
+bool verify_fast_graph_guards(const FastGraphReplay& state, PyObject* args, PyObject* kwargs,
+                              vector<VarHolder*>* given) {
+    for (VarHolder* out_h : state.cap_outputs) {
+        if (out_h->var->is_finished()) return false;
+    }
+    if (!match_graph_call_args(state, args, kwargs, given)) return false;
+    if (amp_reg != state.expected_amp_reg) return false;
+    if (read_torch_autocast_active(state.autocast_state) != state.expected_autocast)
+        return false;
+    if (!verify_fast_graph_bindings(state)) return false;
+    for (const auto& p : state.params) {
+        Var* v = p.holder->var;
+        if (reinterpret_cast<int64>(v) != p.var_ptr || uint64(v->id) != p.var_id)
+            return false;
+        auto tok = v->storage_version_token();
+        if (tok->identity != p.identity
+                || tok->value.load(std::memory_order_relaxed) != p.version)
+            return false;
+    }
+    return true;
+}
+
+} // namespace
+
+PyObject* build_fast_graph_replay(
+    int64 graph_handle, PyObject* pos_args, PyObject* kwargs,
+    PyObject* targets, PyObject* cap_outputs, PyObject* graph_outs,
+    PyObject* params, PyObject* binding_entries, PyObject* binding_containers,
+    PyObject* module_cls, PyObject* autocast_state,
+    int expected_amp_reg, bool expected_autocast,
+    int64 output_bytes, int output_kind) {
+    if (!graph_handle || output_kind < 0 || output_kind > 3) Py_RETURN_NONE;
+    if (!PyTuple_Check(pos_args)) Py_RETURN_NONE;
+    if (kwargs != Py_None && !PyDict_Check(kwargs)) Py_RETURN_NONE;
+    if (!module_cls || module_cls == Py_None || !autocast_state || autocast_state == Py_None)
+        Py_RETURN_NONE;
+
+    unique_ptr<FastGraphReplay> state(new FastGraphReplay());
+    state->graph_handle = graph_handle;
+    state->expected_amp_reg = expected_amp_reg;
+    state->expected_autocast = expected_autocast;
+    state->output_bytes = output_bytes;
+    state->output_kind = output_kind;
+    Py_INCREF(module_cls);
+    state->module_cls = module_cls;
+    Py_INCREF(autocast_state);
+    state->autocast_state = autocast_state;
+
+    int next_input_idx = 0;
+    std::unordered_map<VarHolder*, int> seen_vars;
+    Py_ssize_t n_pos = PyTuple_GET_SIZE(pos_args);
+    state->pos_slots.reserve(n_pos);
+    for (Py_ssize_t i = 0; i < n_pos; ++i) {
+        FastArgSlot slot;
+        if (!build_arg_slot(PyTuple_GET_ITEM(pos_args, i), next_input_idx, seen_vars, slot))
+            Py_RETURN_NONE;
+        state->pos_slots.push_back(move(slot));
+    }
+    if (kwargs != Py_None) {
+        Py_ssize_t n_kw = PyDict_GET_SIZE(kwargs);
+        state->kw_slots.reserve(n_kw);
+        PyObject *key = nullptr, *val = nullptr;
+        Py_ssize_t pos = 0;
+        while (PyDict_Next(kwargs, &pos, &key, &val)) {
+            if (!PyUnicode_CheckExact(key)) Py_RETURN_NONE;
+            FastKwargSlot kw;
+            if (!build_arg_slot(val, next_input_idx, seen_vars, kw.slot)) Py_RETURN_NONE;
+            Py_INCREF(key);
+            kw.key = key;
+            state->kw_slots.push_back(move(kw));
+        }
+    }
+
+    auto collect_var_holders = [](PyObject* seq_obj, vector<PyObject*>& objs,
+                                  vector<VarHolder*>& ptrs) -> bool {
+        NullablePyObj seq(PySequence_Fast(seq_obj, "var sequence"));
+        if (!seq.obj) { PyErr_Clear(); return false; }
+        Py_ssize_t n = PySequence_Fast_GET_SIZE(seq.obj);
+        PyObject** items = PySequence_Fast_ITEMS(seq.obj);
+        objs.reserve(n);
+        ptrs.reserve(n);
+        for (Py_ssize_t i = 0; i < n; ++i) {
+            if (!PyObject_TypeCheck(items[i], &PyjtVarHolder.ht_type)) return false;
+            Py_INCREF(items[i]);
+            objs.push_back(items[i]);
+            ptrs.push_back(GET_RAW_PTR(VarHolder, items[i]));
+        }
+        return true;
+    };
+
+    if (!collect_var_holders(targets, state->target_objs, state->targets)) Py_RETURN_NONE;
+    if ((int)state->targets.size() != next_input_idx) Py_RETURN_NONE;
+    if (!collect_var_holders(cap_outputs, state->cap_output_objs, state->cap_outputs))
+        Py_RETURN_NONE;
+    if (!collect_var_holders(graph_outs, state->graph_out_objs, state->graph_outs))
+        Py_RETURN_NONE;
+    if (state->cap_outputs.size() != state->graph_outs.size()) Py_RETURN_NONE;
+    if (output_kind == 0 && state->graph_outs.size() != 1) Py_RETURN_NONE;
+    state->graph_out_types.reserve(state->graph_out_objs.size());
+    for (PyObject* o : state->graph_out_objs) state->graph_out_types.push_back(Py_TYPE(o));
+
+    // Parse cap.params: sequence of (holder, var_ptr, saved_storage_version)
+    {
+        NullablePyObj seq(PySequence_Fast(params, "params"));
+        if (!seq.obj) { PyErr_Clear(); Py_RETURN_NONE; }
+        Py_ssize_t n = PySequence_Fast_GET_SIZE(seq.obj);
+        PyObject** items = PySequence_Fast_ITEMS(seq.obj);
+        state->params.reserve(n);
+        for (Py_ssize_t i = 0; i < n; ++i) {
+            NullablePyObj entry(PySequence_Fast(items[i], "param"));
+            if (!entry.obj || PySequence_Fast_GET_SIZE(entry.obj) != 3) {
+                PyErr_Clear();
+                Py_RETURN_NONE;
+            }
+            PyObject** p = PySequence_Fast_ITEMS(entry.obj);
+            if (!PyObject_TypeCheck(p[0], &PyjtVarHolder.ht_type)) Py_RETURN_NONE;
+            int64 ptr = PyLong_AsLongLong(p[1]);
+            if (PyErr_Occurred()) { PyErr_Clear(); Py_RETURN_NONE; }
+            FastGraphParam fp;
+            if (!parse_version3(p[2], fp.var_id, fp.identity, fp.version)) Py_RETURN_NONE;
+            Py_INCREF(p[0]);
+            fp.holder_obj = p[0];
+            fp.holder = GET_RAW_PTR(VarHolder, p[0]);
+            fp.var_ptr = ptr;
+            state->params.push_back(fp);
+        }
+    }
+
+    // Parse _ModuleBindings.entries
+    {
+        NullablePyObj seq(PySequence_Fast(binding_entries, "binding_entries"));
+        if (!seq.obj) { PyErr_Clear(); Py_RETURN_NONE; }
+        Py_ssize_t n = PySequence_Fast_GET_SIZE(seq.obj);
+        PyObject** items = PySequence_Fast_ITEMS(seq.obj);
+        state->binding_entries.reserve(n);
+        for (Py_ssize_t i = 0; i < n; ++i) {
+            NullablePyObj entry(PySequence_Fast(items[i], "binding_entry"));
+            if (!entry.obj || PySequence_Fast_GET_SIZE(entry.obj) != 8) {
+                PyErr_Clear();
+                Py_RETURN_NONE;
+            }
+            PyObject** f = PySequence_Fast_ITEMS(entry.obj);
+            if (!PyWeakref_CheckRef(f[0])) Py_RETURN_NONE;
+            int fast_mode = PyObject_IsTrue(f[1]);
+            int mode = PyObject_IsTrue(f[2]);
+            if (fast_mode != 1 || mode < 0) { PyErr_Clear(); Py_RETURN_NONE; }
+            if (f[3] == Py_None || !PyAnySet_Check(f[3])) Py_RETURN_NONE;
+
+            FastBindingEntry be;
+            Py_INCREF(f[0]); be.child_ref = f[0];
+            be.expected_mode = (mode != 0);
+            Py_INCREF(f[3]); be.expected_keys = f[3];
+
+            NullablePyObj vs(PySequence_Fast(f[4], "var_slots"));
+            NullablePyObj ms(PySequence_Fast(f[5], "mod_slots"));
+            NullablePyObj ns(PySequence_Fast(f[6], "none_slots"));
+            NullablePyObj os(PySequence_Fast(f[7], "other_keys"));
+            if (!vs.obj || !ms.obj || !ns.obj || !os.obj) { PyErr_Clear(); Py_RETURN_NONE; }
+
+            Py_ssize_t nv = PySequence_Fast_GET_SIZE(vs.obj);
+            be.var_slots.reserve(nv);
+            for (Py_ssize_t j = 0; j < nv; ++j) {
+                NullablePyObj kv(PySequence_Fast(PySequence_Fast_GET_ITEM(vs.obj, j), "kv"));
+                if (!kv.obj || PySequence_Fast_GET_SIZE(kv.obj) != 2) {
+                    PyErr_Clear(); Py_RETURN_NONE;
+                }
+                PyObject* k = PySequence_Fast_GET_ITEM(kv.obj, 0);
+                PyObject* v = PySequence_Fast_GET_ITEM(kv.obj, 1);
+                Py_INCREF(k); Py_INCREF(v);
+                be.var_slots.emplace_back(k, v);
+            }
+
+            Py_ssize_t nm = PySequence_Fast_GET_SIZE(ms.obj);
+            be.mod_slots.reserve(nm);
+            for (Py_ssize_t j = 0; j < nm; ++j) {
+                NullablePyObj kv(PySequence_Fast(PySequence_Fast_GET_ITEM(ms.obj, j), "kv"));
+                if (!kv.obj || PySequence_Fast_GET_SIZE(kv.obj) != 2) {
+                    PyErr_Clear(); Py_RETURN_NONE;
+                }
+                PyObject* k = PySequence_Fast_GET_ITEM(kv.obj, 0);
+                PyObject* v = PySequence_Fast_GET_ITEM(kv.obj, 1);
+                if (!PyWeakref_CheckRef(v)) Py_RETURN_NONE;
+                Py_INCREF(k); Py_INCREF(v);
+                be.mod_slots.emplace_back(k, v);
+            }
+
+            Py_ssize_t nn = PySequence_Fast_GET_SIZE(ns.obj);
+            be.none_slots.reserve(nn);
+            for (Py_ssize_t j = 0; j < nn; ++j) {
+                PyObject* k = PySequence_Fast_GET_ITEM(ns.obj, j);
+                Py_INCREF(k);
+                be.none_slots.push_back(k);
+            }
+
+            Py_ssize_t no = PySequence_Fast_GET_SIZE(os.obj);
+            be.other_keys.reserve(no);
+            for (Py_ssize_t j = 0; j < no; ++j) {
+                PyObject* k = PySequence_Fast_GET_ITEM(os.obj, j);
+                Py_INCREF(k);
+                be.other_keys.push_back(k);
+            }
+            state->binding_entries.push_back(move(be));
+        }
+    }
+
+    // Parse _ModuleBindings.containers
+    {
+        NullablePyObj seq(PySequence_Fast(binding_containers, "binding_containers"));
+        if (!seq.obj) { PyErr_Clear(); Py_RETURN_NONE; }
+        Py_ssize_t n = PySequence_Fast_GET_SIZE(seq.obj);
+        PyObject** items = PySequence_Fast_ITEMS(seq.obj);
+        state->binding_containers.reserve(n);
+        static PyObject* kLayers = PyUnicode_InternFromString("layers");
+        static PyObject* kParams = PyUnicode_InternFromString("params");
+        static PyObject* kValues = PyUnicode_InternFromString("_values");
+        for (Py_ssize_t i = 0; i < n; ++i) {
+            NullablePyObj entry(PySequence_Fast(items[i], "binding_container"));
+            if (!entry.obj || PySequence_Fast_GET_SIZE(entry.obj) != 4) {
+                PyErr_Clear(); Py_RETURN_NONE;
+            }
+            PyObject** f = PySequence_Fast_ITEMS(entry.obj);
+            if (!PyWeakref_CheckRef(f[0]) || !PyUnicode_CheckExact(f[1])) Py_RETURN_NONE;
+            const char* kind_s = PyUnicode_AsUTF8(f[1]);
+            if (!kind_s) { PyErr_Clear(); Py_RETURN_NONE; }
+
+            FastBindingContainer bc;
+            Py_INCREF(f[0]); bc.child_ref = f[0];
+            if (std::strcmp(kind_s, "layers") == 0) {
+                bc.kind = FastBindingContainer::Kind::Layers;
+                Py_INCREF(kLayers); bc.attr_key = kLayers;
+            } else if (std::strcmp(kind_s, "params") == 0) {
+                bc.kind = FastBindingContainer::Kind::Params;
+                Py_INCREF(kParams); bc.attr_key = kParams;
+            } else if (std::strcmp(kind_s, "_values_dict") == 0) {
+                bc.kind = FastBindingContainer::Kind::ValuesDict;
+                Py_INCREF(kValues); bc.attr_key = kValues;
+            } else if (std::strcmp(kind_s, "_values_list") == 0) {
+                bc.kind = FastBindingContainer::Kind::ValuesList;
+                Py_INCREF(kValues); bc.attr_key = kValues;
+            } else {
+                Py_RETURN_NONE;
+            }
+
+            NullablePyObj vseq(PySequence_Fast(f[3], "vals"));
+            if (!vseq.obj) { PyErr_Clear(); Py_RETURN_NONE; }
+            Py_ssize_t nv = PySequence_Fast_GET_SIZE(vseq.obj);
+            bc.vals.reserve(nv);
+            bc.val_is_weakref.reserve(nv);
+            for (Py_ssize_t j = 0; j < nv; ++j) {
+                PyObject* v = PySequence_Fast_GET_ITEM(vseq.obj, j);
+                Py_INCREF(v);
+                bc.vals.push_back(v);
+                bool is_wr = (bc.kind == FastBindingContainer::Kind::Layers)
+                    && PyWeakref_CheckRef(v);
+                bc.val_is_weakref.push_back(is_wr ? 1 : 0);
+            }
+
+            if (bc.kind != FastBindingContainer::Kind::ValuesList) {
+                NullablePyObj kseq(PySequence_Fast(f[2], "keys"));
+                if (!kseq.obj || PySequence_Fast_GET_SIZE(kseq.obj) != nv) {
+                    PyErr_Clear(); Py_RETURN_NONE;
+                }
+                bc.keys.reserve(nv);
+                for (Py_ssize_t j = 0; j < nv; ++j) {
+                    PyObject* k = PySequence_Fast_GET_ITEM(kseq.obj, j);
+                    Py_INCREF(k);
+                    bc.keys.push_back(k);
+                }
+            }
+            state->binding_containers.push_back(move(bc));
+        }
+    }
+
+    PyObject* cap = PyCapsule_New(
+        state.get(), kFastGraphReplayCapsule, fast_graph_replay_destructor);
+    if (!cap) return nullptr;
+    state.release();
+    return cap;
+}
+
+bool check_fast_graph_replay_auto(PyObject* capsule, PyObject* args, PyObject* kwargs) {
+    auto* state = static_cast<FastGraphReplay*>(
+        PyCapsule_GetPointer(capsule, kFastGraphReplayCapsule));
+    if (!state) { PyErr_Clear(); return false; }
+    vector<VarHolder*> given(state->targets.size(), nullptr);
+    return verify_fast_graph_guards(*state, args, kwargs, &given);
+}
+
+PyObject* try_fast_graph_replay(PyObject* capsule, PyObject* args, PyObject* kwargs) {
+    const BackendId accel = accelerator_backend_id();
+    if (graph_capture_active() || state_capture_active()
+            || !runtime_flag_use_cuda()
+            || accel == BackendId::Cpu || !backend_graph_supported())
+        Py_RETURN_NONE;
+    auto* state = static_cast<FastGraphReplay*>(
+        PyCapsule_GetPointer(capsule, kFastGraphReplayCapsule));
+    if (!state) { PyErr_Clear(); Py_RETURN_NONE; }
+
+    // Flush pending non-kept work BEFORE checking guards so any queued op that
+    // mutates a captured parameter/buffer or finishes a captured output is
+    // visible to verify_fast_graph_guards().
+    if (state->pending_out_bytes >= (1LL << 20)) {
+        const int64 flush_bytes = auto_flush_bytes;
+        if (flush_bytes > 0 && auto_flush_ops > 0
+                && state->pending_out_bytes >= flush_bytes) {
+            state->pending_out_bytes = 0;
+            flush_pending_non_kept_entry();
+        }
+    }
+
+    const size_t n_inputs = state->targets.size();
+    vector<VarHolder*> given(n_inputs, nullptr);
+    if (!verify_fast_graph_guards(*state, args, kwargs, &given))
+        Py_RETURN_NONE;
+
+    const Device device{accel, current_device()};
+    auto ready_on_device = [device](Var* value) {
+        if (!value->is_finished() || !value->is_contiguous() || !value->size
+                || !value->mem_ptr || !value->allocator
+                || value->flag(VarFlags::_execution_failed))
+            return false;
+        const Device owner = allocation_device(value->allocator);
+        return owner.backend == device.backend && owner.index == device.index;
+    };
+    auto overlaps = [](const Var* a, const Var* b) {
+        auto x = reinterpret_cast<uintptr_t>(a->mem_ptr);
+        auto y = reinterpret_cast<uintptr_t>(b->mem_ptr);
+        return x <= y ? y - x < a->size : x - y < b->size;
+    };
+
+    const size_t n_outs = state->graph_outs.size();
+    vector<VarPtr> outputs;
+    outputs.reserve(n_outs);
+    {
+        ExecutorEntryScope entry;
+        async_exec_wait();
+        for (VarHolder* cap_out : state->cap_outputs) {
+            if (cap_out->var->is_finished()) Py_RETURN_NONE;
+        }
+        if (graph_leaves_moved(state->graph_handle)) Py_RETURN_NONE;
+
+        for (VarHolder* out_h : state->graph_outs) {
+            if (!ready_on_device(out_h->var)) Py_RETURN_NONE;
+        }
+
+        vector<Var*> destinations;
+        destinations.reserve(n_inputs);
+        vector<Var*> pending;
+        for (size_t i = 0; i < n_inputs; ++i) {
+            VarHolder* target_h = state->targets[i];
+            Var* target = target_h->var;
+            Var* source = given[i]->var;
+            if (target_h->is_view() || !ready_on_device(target)
+                    || target->shape != source->shape || target->dtype() != source->dtype())
+                Py_RETURN_NONE;
+            destinations.push_back(target);
+            if (ready_on_device(source)) continue;
+            if (source->is_finished() || source->flag(VarFlags::_kept)
+                    || source->flag(VarFlags::_execution_failed) || !source->is_contiguous()
+                    || (source->device_id != device.index && source->device_id != -1)
+                    || (source->placement.explicit_backend
+                        && source->placement.device.backend != device.backend))
+                Py_RETURN_NONE;
+            pending.push_back(source);
+        }
+
+        if (!pending.empty()) {
+            if (!saved_storage_readers(destinations).empty()) Py_RETURN_NONE;
+            for (Var* source : pending) {
+                auto owner = source->peek_storage_version();
+                if (owner)
+                    for (Var* target : destinations)
+                        if (target->peek_storage_version() == owner) Py_RETURN_NONE;
+            }
+            struct KeepZeroScope {
+                int previous = keep_graph;
+                KeepZeroScope() { keep_graph = 0; }
+                ~KeepZeroScope() { keep_graph = previous; }
+            } keep_zero;
+            materialize_step_values(pending, false);
+            if (!std::all_of(pending.begin(), pending.end(), ready_on_device))
+                Py_RETURN_NONE;
+            for (VarHolder* out_h : state->cap_outputs) {
+                if (out_h->var->is_finished()) Py_RETURN_NONE;
+            }
+            if (graph_leaves_moved(state->graph_handle)) Py_RETURN_NONE;
+        }
+
+        for (size_t i = 0; i < n_inputs; ++i)
+            for (size_t j = 0; j < n_inputs; ++j)
+                if (overlaps(destinations[i], given[j]->var)
+                        || (i < j && overlaps(destinations[i], destinations[j])))
+                    Py_RETURN_NONE;
+        if (!destinations.empty() && !saved_storage_readers(destinations).empty())
+            Py_RETURN_NONE;
+
+        struct NoGradScope {
+            bool previous = runtime_flag_no_grad();
+            NoGradScope() { runtime_flag_no_grad() = true; }
+            ~NoGradScope() { runtime_flag_no_grad() = previous; }
+        } no_grad_scope;
+
+        vector<VarPtr> held_sources;
+        vector<VarPtr> held_targets;
+        held_sources.reserve(n_inputs);
+        held_targets.reserve(n_inputs);
+        for (size_t i = 0; i < n_inputs; ++i) {
+            state->targets[i]->check_inplace_autograd();
+            held_targets.emplace_back(destinations[i]);
+            held_sources.emplace_back(given[i]->var);
+        }
+
+        Allocator* regular_alloc = get_regular_allocator(device, false);
+        {
+            struct StreamScope {
+                int dev_index;
+                explicit StreamScope(int d) : dev_index(d) {
+                    backend_compute_stream_acquire();
+                }
+                ~StreamScope() {
+                    if (dev_index >= 0 && dev_index < 64) {
+                        try {
+                            backend_compute_stream_release(1ull << dev_index);
+                        } catch (const std::exception& error) {
+                            LOGe << "Fast graph replay stream release failed: " << error.what();
+                        }
+                    }
+                }
+            } stream_scope(device.index);
+
+            for (size_t i = 0; i < n_inputs; ++i) {
+                state->targets[i]->record_inplace_write();
+                if (held_targets[i]->mem_ptr != held_sources[i]->mem_ptr) {
+                    backend_copy(held_targets[i]->mem_ptr, device, held_sources[i]->mem_ptr,
+                                 device, held_targets[i]->size, true);
+                }
+            }
+
+            int64 launch_scope = graph_pool_enter_launch(state->graph_handle);
+            try {
+                note_graph_launch_begin();
+                backend_graph_launch(reinterpret_cast<void*>(state->graph_handle));
+                note_graph_launch_end();
+            } catch (...) {
+                graph_pool_leave_launch(launch_scope);
+                throw;
+            }
+            graph_pool_leave_launch(launch_scope);
+
+            for (size_t i = 0; i < n_outs; ++i) {
+                Var* val = state->graph_outs[i]->var;
+                VarPtr snap(val->shape, val->dtype());
+                snap->placement = val->placement;
+                snap->device_id = val->device_id;
+                snap->set_stop_grad();
+                CHECK(snap->alloc(regular_alloc));
+                backend_copy(snap->mem_ptr, device, val->mem_ptr, device, val->size, true);
+                snap->finish_pending_liveness();
+                outputs.push_back(move(snap));
+            }
+        }
+    }
+
+    state->pending_out_bytes += state->output_bytes;
+
+    auto wrap_out = [&](size_t i) -> PyObject* {
+        PyTensorFrontendScope frontend(state->graph_out_types[i]);
+        return to_py_object<VarHolder*>(new VarHolder(move(outputs[i])));
+    };
+
+    if (state->output_kind == 0) return wrap_out(0);
+    if (state->output_kind == 1) {
+        PyObject* tup = PyTuple_New(n_outs);
+        if (!tup) return nullptr;
+        for (size_t i = 0; i < n_outs; ++i) {
+            PyObject* item = wrap_out(i);
+            if (!item) { Py_DECREF(tup); return nullptr; }
+            PyTuple_SET_ITEM(tup, i, item);
+        }
+        return tup;
+    }
+    PyObject* lst = PyList_New(n_outs);
+    if (!lst) return nullptr;
+    for (size_t i = 0; i < n_outs; ++i) {
+        PyObject* item = wrap_out(i);
+        if (!item) { Py_DECREF(lst); return nullptr; }
+        PyList_SET_ITEM(lst, i, item);
+    }
+    return lst;
+}
+
+PyObject* effective_device_fast(PyObject* var_obj) {
+    if (!PyObject_TypeCheck(var_obj, &PyjtVarHolder.ht_type)) {
+        PyErr_SetString(PyExc_TypeError, "_effective_device_fast expects a Var");
+        return nullptr;
+    }
+    VarHolder* vh = GET_RAW_PTR(VarHolder, var_obj);
+    Var* v = vh->var;
+    int backend = vh->placement_backend();
+    if (backend == 0) return PyLong_FromLong(-1);
+    if (backend > 0) return PyLong_FromLong(v->device_id);
+
+    static PyObject* kPendingHostCopy = PyUnicode_InternFromString("_pending_host_copy");
+    bool pending_host = false;
+    if (Py_TYPE(var_obj) == &PyjtVarHolder.ht_type) {
+        PyObject** dptr = _PyObject_GetDictPtr(var_obj);
+        if (dptr && *dptr) {
+            PyObject* attr = PyDict_GetItem(*dptr, kPendingHostCopy);
+            if (attr) {
+                int truth = PyObject_IsTrue(attr);
+                if (truth < 0) return nullptr;
+                pending_host = (truth == 1);
+            }
+        }
+    } else {
+        NullablePyObj attr(PyObject_GetAttr(var_obj, kPendingHostCopy));
+        if (attr.obj) {
+            int truth = PyObject_IsTrue(attr.obj);
+            if (truth < 0) return nullptr;
+            pending_host = (truth == 1);
+        } else if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
+            PyErr_Clear();
+        } else {
+            return nullptr;
+        }
+    }
+    if (pending_host) return PyLong_FromLong(-1);
+    auto ctx = query_dispatch_context(&v, 1);
+    if (ctx.backend == "cpu") return PyLong_FromLong(-1);
+    int idx = v->device_id;
+    return PyLong_FromLong(idx >= 0 ? idx : current_device());
+}
+
+namespace {
+
+struct NativeVarRootPin {
+    VarPtr ptr;
+    NativeVarRootPin() = default;
+    explicit NativeVarRootPin(Var* v) : ptr(v) {
+        if (ptr.ptr) register_native_var_root(ptr.ptr);
+    }
+    ~NativeVarRootPin() {
+        if (ptr.ptr) unregister_native_var_root(ptr.ptr);
+    }
+    NativeVarRootPin(const NativeVarRootPin&) = delete;
+    NativeVarRootPin& operator=(const NativeVarRootPin&) = delete;
+    void reset(Var* v) {
+        VarPtr next(v);
+        if (next.ptr) register_native_var_root(next.ptr);
+        Var* old = ptr.ptr;
+        if (old) unregister_native_var_root(old);
+        ptr = move(next);
+    }
+    Var* get() const { return ptr.ptr; }
+};
+
+inline bool var_needs_grad(const Var* v) {
+    return v && !v->is_stop_grad() && !v->flag(VarFlags::_requires_grad_disabled);
+}
+
+inline void save_var_version(Tapes* tapes, Var* v) {
+    if (!v) return;
+    auto tok = v->storage_version_token();
+    const uint64 ver = tok->value.load(std::memory_order_relaxed);
+    for (auto& existing : tapes->saved_storage_versions) {
+        if (existing.original_id == v->id) {
+            existing.token = move(tok);
+            existing.version = ver;
+            return;
+        }
+    }
+    tapes->saved_storage_versions.push_back({move(tok), ver, v->id});
+}
+
+struct MappedMatmulAdjointState {
+    // Non-transposed operand (bytes needed by 2nd-order backward) and base of
+    // transposed operand. The transposed view itself is pinned in `Tapes::_inputs`
+    // (owning backward liveness without pending liveness so `_no_input_storage`
+    // keeps the unused transpose copy lazy).
+    Var* view_raw = nullptr;
+    NativeVarRootPin live_operand;
+    NativeVarRootPin base;
+    NanoString prod_dtype;
+    bool arp = false;
+};
+
+struct MappedMatmulGradState {
+    // Raw pointers to the caller's operands, kept alive by `Tapes::_inputs`
+    // without owning `pending` liveness (otherwise `exec_plan`'s weak_sync
+    // eagerly executes the unused forward transpose view!).
+    Var* a_raw = nullptr;
+    Var* b_raw = nullptr;
+    NativeVarRootPin aa;
+    NativeVarRootPin bb;
+    NanoString prod_dtype;
+    bool trans_a = false;
+    bool trans_b = false;
+    bool arp = false;
+};
+
+inline Var* cast_if_needed(Var* v, NanoString dtype, VarPtr& hold) {
+    if (v->dtype() == dtype) return v;
+    static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
+    hold = make_unary(v, dtype);
+    return hold.ptr;
+}
+
+inline VarPtr make_bwd_mapped_matmul(Var* a, Var* b, bool trans_a, bool trans_b, bool arp) {
+    static auto make_mapped_matmul =
+        op_constructor<VarPtr, Var*, Var*, bool, bool, bool, vector<Var*>&&>("mapped_matmul");
+    VarPtr out = make_mapped_matmul(a, b, trans_a, trans_b, arp, {});
+    if (auto* mm = dynamic_cast<MappedMatmulOp*>(out->input()))
+        mm->constructed_no_grad = false;
+    return out;
+}
+
+VarPtr wrap_adjoint_b_t(Var* da, Var* g, Var* b, Var* bb, bool arp) {
+    // da = g @ b^T = g @ bb (where b = bb^T).
+    static auto make_tape = op_constructor<VarPtr, Var*>("tape");
+    auto st = std::make_shared<MappedMatmulAdjointState>();
+    st->view_raw = b;
+    st->live_operand.reset(g);
+    st->base.reset(bb);
+    st->prod_dtype = da->dtype();
+    st->arp = arp;
+
+    VarPtr taped_ptr = make_tape(da);
+    VarHolder taped_h(taped_ptr.ptr);
+    GradCallback cb(
+        [st](int, Var** douts, int, VarPtr* dins) {
+            VarPtr h_cast;
+            Var* h = cast_if_needed(douts[0], st->prod_dtype, h_cast);
+            if (var_needs_grad(st->live_operand.get())) {
+                // d(g) = h @ b = h @ bb^T
+                dins[0] = make_bwd_mapped_matmul(h, st->base.get(), false, true, st->arp);
+            }
+            if (var_needs_grad(st->view_raw)) {
+                // d(b) = h^T @ g
+                dins[1] = make_bwd_mapped_matmul(h, st->live_operand.get(), true, false, st->arp);
+            }
+        },
+        []() {});
+    auto* tapes = new Tapes(vector<Var*>{g, b}, &taped_h, move(cb));
+    if (!runtime_flag_no_grad()) {
+        save_var_version(tapes, g);
+        save_var_version(tapes, bb);
+    }
+    return taped_ptr;
+}
+
+VarPtr wrap_adjoint_a_t(Var* db, Var* a, Var* aa, Var* g, bool arp) {
+    // db = a^T @ g = aa @ g (where a = aa^T).
+    static auto make_tape = op_constructor<VarPtr, Var*>("tape");
+    auto st = std::make_shared<MappedMatmulAdjointState>();
+    st->view_raw = a;
+    st->live_operand.reset(g);
+    st->base.reset(aa);
+    st->prod_dtype = db->dtype();
+    st->arp = arp;
+
+    VarPtr taped_ptr = make_tape(db);
+    VarHolder taped_h(taped_ptr.ptr);
+    GradCallback cb(
+        [st](int, Var** douts, int, VarPtr* dins) {
+            VarPtr h_cast;
+            Var* h = cast_if_needed(douts[0], st->prod_dtype, h_cast);
+            if (var_needs_grad(st->view_raw)) {
+                // d(a) = g @ h^T
+                dins[0] = make_bwd_mapped_matmul(st->live_operand.get(), h, false, true, st->arp);
+            }
+            if (var_needs_grad(st->live_operand.get())) {
+                // d(g) = a @ h = aa^T @ h
+                dins[1] = make_bwd_mapped_matmul(st->base.get(), h, true, false, st->arp);
+            }
+        },
+        []() {});
+    auto* tapes = new Tapes(vector<Var*>{a, g}, &taped_h, move(cb));
+    if (!runtime_flag_no_grad()) {
+        save_var_version(tapes, aa);
+        save_var_version(tapes, g);
+    }
+    return taped_ptr;
+}
+
+} // namespace
+
+PyObject* wrap_mapped_matmul_operand_grads(
+    PyObject* product_obj, PyObject* a_obj, PyObject* b_obj,
+    PyObject* aa_obj, PyObject* bb_obj) {
+    if (runtime_flag_no_grad()) Py_RETURN_NONE;
+    if (!PyObject_TypeCheck(product_obj, &PyjtVarHolder.ht_type)
+            || !PyObject_TypeCheck(a_obj, &PyjtVarHolder.ht_type)
+            || !PyObject_TypeCheck(b_obj, &PyjtVarHolder.ht_type)
+            || !PyObject_TypeCheck(aa_obj, &PyjtVarHolder.ht_type)
+            || !PyObject_TypeCheck(bb_obj, &PyjtVarHolder.ht_type))
+        Py_RETURN_NONE;
+    Var* prod = GET_RAW_PTR(VarHolder, product_obj)->var;
+    Var* a = GET_RAW_PTR(VarHolder, a_obj)->var;
+    Var* b = GET_RAW_PTR(VarHolder, b_obj)->var;
+    Var* aa = GET_RAW_PTR(VarHolder, aa_obj)->var;
+    Var* bb = GET_RAW_PTR(VarHolder, bb_obj)->var;
+    if (prod->is_finished()) Py_RETURN_NONE;
+    auto* mm = dynamic_cast<MappedMatmulOp*>(prod->input());
+    if (!mm || !mm->bias.empty() || mm->a != aa || mm->b != bb) Py_RETURN_NONE;
+    if (!a->dtype().is_float() || a->dtype() != b->dtype() || a->dtype() != prod->dtype())
+        Py_RETURN_NONE;
+    const size_t ndim = a->shape.size();
+    if (ndim < 2 || b->shape.size() != ndim || aa->shape.size() != ndim || bb->shape.size() != ndim)
+        Py_RETURN_NONE;
+    for (size_t i = 0; i + 2 < ndim; ++i) {
+        if (a->shape[i] != b->shape[i] || a->shape[i] != aa->shape[i] || b->shape[i] != bb->shape[i])
+            Py_RETURN_NONE;
+    }
+    if (mm->trans_a) {
+        if (a->shape[ndim - 2] != aa->shape[ndim - 1] || a->shape[ndim - 1] != aa->shape[ndim - 2])
+            Py_RETURN_NONE;
+    } else if (a != aa) {
+        Py_RETURN_NONE;
+    }
+    if (mm->trans_b) {
+        if (b->shape[ndim - 2] != bb->shape[ndim - 1] || b->shape[ndim - 1] != bb->shape[ndim - 2])
+            Py_RETURN_NONE;
+    } else if (b != bb) {
+        Py_RETURN_NONE;
+    }
+    if (a->shape[ndim - 1] != b->shape[ndim - 2]) Py_RETURN_NONE;
+
+    static auto make_tape = op_constructor<VarPtr, Var*>("tape");
+    auto st = std::make_shared<MappedMatmulGradState>();
+    st->a_raw = a;
+    st->b_raw = b;
+    st->aa.reset(aa);
+    st->bb.reset(bb);
+    st->prod_dtype = prod->dtype();
+    st->trans_a = mm->trans_a;
+    st->trans_b = mm->trans_b;
+    st->arp = mm->allow_reduced_precision;
+
+    PyTensorFrontendScope frontend(Py_TYPE(product_obj));
+    unique_ptr<VarHolder> taped(new VarHolder(make_tape(prod)));
+    GradCallback cb(
+        [st](int, Var** douts, int, VarPtr* dins) {
+            VarPtr g_cast;
+            Var* g = cast_if_needed(douts[0], st->prod_dtype, g_cast);
+            if (var_needs_grad(st->a_raw)) {
+                if (st->trans_b) {
+                    VarPtr da = make_bwd_mapped_matmul(g, st->bb.get(), false, false, st->arp);
+                    if (!runtime_flag_no_grad() && var_needs_grad(st->b_raw)) {
+                        da = wrap_adjoint_b_t(da.ptr, g, st->b_raw, st->bb.get(), st->arp);
+                    }
+                    dins[0] = move(da);
+                } else {
+                    dins[0] = make_bwd_mapped_matmul(g, st->bb.get(), false, true, st->arp);
+                }
+            }
+            if (var_needs_grad(st->b_raw)) {
+                if (st->trans_a) {
+                    VarPtr db = make_bwd_mapped_matmul(st->aa.get(), g, false, false, st->arp);
+                    if (!runtime_flag_no_grad() && var_needs_grad(st->a_raw)) {
+                        db = wrap_adjoint_a_t(db.ptr, st->a_raw, st->aa.get(), g, st->arp);
+                    }
+                    dins[1] = move(db);
+                } else {
+                    dins[1] = make_bwd_mapped_matmul(st->aa.get(), g, true, false, st->arp);
+                }
+            }
+        },
+        []() {});
+    auto* tapes = new Tapes(vector<Var*>{a, b}, taped.get(), move(cb));
+    save_var_version(tapes, aa);
+    save_var_version(tapes, bb);
+    return to_py_object<VarHolder*>(taped.release());
+}
+
+bool optim_params_plain(PyObject* params, PyObject* exact_var_type, bool require_trainable) {
+    if (!PyList_CheckExact(params) && !PyTuple_CheckExact(params)) return false;
+    if (!PyType_Check(exact_var_type)) return false;
+    auto* vtype = reinterpret_cast<PyTypeObject*>(exact_var_type);
+    if (!PyType_IsSubtype(vtype, &PyjtVarHolder.ht_type)) return false;
+    const Py_ssize_t n = PySequence_Fast_GET_SIZE(params);
+    PyObject** items = PySequence_Fast_ITEMS(params);
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        PyObject* p = items[i];
+        if (Py_TYPE(p) != vtype) return false;
+        PyObject** dp = _PyObject_GetDictPtr(p);
+        if (dp && *dp && PyDict_GET_SIZE(*dp) > 0) return false;
+        if (require_trainable && !GET_RAW_PTR(VarHolder, p)->get_requires_grad())
+            return false;
+    }
+    return true;
+}
+
+bool optim_state_buffers_aligned(PyObject* params, PyObject* state_lists, PyObject* var_type) {
+    (void)var_type;
+    if (!PyList_CheckExact(params) || !PyList_CheckExact(state_lists)) return false;
+    const Py_ssize_t n = PyList_GET_SIZE(params);
+    const Py_ssize_t m = PyList_GET_SIZE(state_lists);
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        PyObject* p = PyList_GET_ITEM(params, i);
+        if (!PyObject_TypeCheck(p, &PyjtVarHolder.ht_type)) return false;
+        Var* pv = GET_RAW_PTR(VarHolder, p)->var;
+        for (Py_ssize_t j = 0; j < m; ++j) {
+            PyObject* sl = PyList_GET_ITEM(state_lists, j);
+            if (!PyList_CheckExact(sl) || PyList_GET_SIZE(sl) != n) return false;
+            PyObject* b = PyList_GET_ITEM(sl, i);
+            if (!PyObject_TypeCheck(b, &PyjtVarHolder.ht_type)) return false;
+            Var* bv = GET_RAW_PTR(VarHolder, b)->var;
+            if (bv->placement != pv->placement || bv->device_id != pv->device_id)
+                return false;
+        }
+    }
+    return true;
+}
+
+bool optim_batch_update_vars(PyObject* targets, PyObject* values, PyObject* exact_var_type) {
+    if (!PyList_CheckExact(targets) || !PyList_CheckExact(values) || !PyType_Check(exact_var_type))
+        return false;
+    auto* vtype = reinterpret_cast<PyTypeObject*>(exact_var_type);
+    if (!PyType_IsSubtype(vtype, &PyjtVarHolder.ht_type)) return false;
+    const Py_ssize_t n = PyList_GET_SIZE(targets);
+    if (PyList_GET_SIZE(values) != n) return false;
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        PyObject* t = PyList_GET_ITEM(targets, i);
+        PyObject* v = PyList_GET_ITEM(values, i);
+        if (Py_TYPE(t) != vtype || !PyObject_TypeCheck(v, &PyjtVarHolder.ht_type))
+            return false;
+        if (GET_RAW_PTR(VarHolder, t)->var->dtype() != GET_RAW_PTR(VarHolder, v)->var->dtype())
+            return false;
+    }
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        auto* th = GET_RAW_PTR(VarHolder, PyList_GET_ITEM(targets, i));
+        auto* vh = GET_RAW_PTR(VarHolder, PyList_GET_ITEM(values, i));
+        th->update(vh);
+    }
+    return true;
+}
+
+bool optim_batch_store_grads(PyObject* slots, PyObject* grads, PyObject* exact_var_type) {
+    if (!PyList_CheckExact(slots) || (!PyList_CheckExact(grads) && !PyTuple_CheckExact(grads))
+            || !PyType_Check(exact_var_type))
+        return false;
+    auto* vtype = reinterpret_cast<PyTypeObject*>(exact_var_type);
+    if (!PyType_IsSubtype(vtype, &PyjtVarHolder.ht_type)) return false;
+    const Py_ssize_t n = PyList_GET_SIZE(slots);
+    if (PySequence_Fast_GET_SIZE(grads) != n) return false;
+    PyObject** g_items = PySequence_Fast_ITEMS(grads);
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        PyObject* s = PyList_GET_ITEM(slots, i);
+        PyObject* g = g_items[i];
+        if (Py_TYPE(s) != vtype || !g || g == Py_None
+                || !PyObject_TypeCheck(g, &PyjtVarHolder.ht_type))
+            return false;
+    }
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        auto* sh = GET_RAW_PTR(VarHolder, PyList_GET_ITEM(slots, i));
+        auto* gh = GET_RAW_PTR(VarHolder, g_items[i]);
+        gh->stop_grad();
+        sh->update(gh);
+    }
+    return true;
+}
+
+bool optim_batch_zero_grad(PyObject* grads, PyObject* zeros, PyObject* exact_var_type) {
+    if (!PyList_CheckExact(grads) || !PyList_CheckExact(zeros) || !PyType_Check(exact_var_type))
+        return false;
+    auto* vtype = reinterpret_cast<PyTypeObject*>(exact_var_type);
+    if (!PyType_IsSubtype(vtype, &PyjtVarHolder.ht_type)) return false;
+    const Py_ssize_t n = PyList_GET_SIZE(grads);
+    if (PyList_GET_SIZE(zeros) != n) return false;
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        PyObject* g = PyList_GET_ITEM(grads, i);
+        PyObject* z = PyList_GET_ITEM(zeros, i);
+        if (Py_TYPE(g) != vtype || Py_TYPE(z) != vtype)
+            return false;
+        PyObject** gdp = _PyObject_GetDictPtr(g);
+        if (gdp && *gdp && PyDict_GET_SIZE(*gdp) > 0) return false;
+        PyObject** zdp = _PyObject_GetDictPtr(z);
+        if (zdp && *zdp && PyDict_GET_SIZE(*zdp) > 0) return false;
+        Var* gv = GET_RAW_PTR(VarHolder, g)->var;
+        Var* zv = GET_RAW_PTR(VarHolder, z)->var;
+        if (zv->shape != gv->shape || zv->dtype() != gv->dtype()
+                || zv->placement != gv->placement || zv->device_id != gv->device_id)
+            return false;
+    }
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        auto* gh = GET_RAW_PTR(VarHolder, PyList_GET_ITEM(grads, i));
+        auto* zh = GET_RAW_PTR(VarHolder, PyList_GET_ITEM(zeros, i));
+        gh->update(zh);
+    }
+    return true;
+}
+
+PyObject* optim_fused_sgd_acl_fast(
+    PyObject* params, PyObject* velocities, PyObject* gradients,
+    double lr, double momentum, double weight_decay, double dampening,
+    bool nesterov, bool first_step) {
+    if (!runtime_use_cuda() || accelerator_backend_id() != BackendId::Acl)
+        Py_RETURN_NONE;
+    if (!PyList_CheckExact(params) || !PyList_CheckExact(velocities)
+            || !PyList_CheckExact(gradients))
+        Py_RETURN_NONE;
+    const Py_ssize_t n = PyList_GET_SIZE(params);
+    if (n <= 0 || PyList_GET_SIZE(velocities) != n || PyList_GET_SIZE(gradients) != n)
+        Py_RETURN_NONE;
+
+    auto ambient = current_tensor_placement();
+    if (ambient.explicit_backend && ambient.device.backend != BackendId::Acl)
+        Py_RETURN_NONE;
+    const int cur_dev = current_device();
+    int batch_dev = -1;
+    auto check_acl_var = [&](Var* v) -> bool {
+        if (v->placement.explicit_backend && v->placement.device.backend != BackendId::Acl)
+            return false;
+        if (v->allocator && !v->allocator->is_cuda())
+            return false;
+        if (v->flag(VarFlags::_host_resident))
+            return false;
+        const int dev = v->placement.explicit_backend
+            ? v->placement.device.index
+            : (v->allocator ? v->allocator->device() : (v->device_id >= 0 ? v->device_id : cur_dev));
+        if (dev < 0) return false;
+        if (batch_dev < 0) batch_dev = dev;
+        else if (dev != batch_dev) return false;
+        return true;
+    };
+
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        PyObject* po = PyList_GET_ITEM(params, i);
+        PyObject* vo = PyList_GET_ITEM(velocities, i);
+        PyObject* go = PyList_GET_ITEM(gradients, i);
+        if (!PyObject_TypeCheck(po, &PyjtVarHolder.ht_type)
+                || !PyObject_TypeCheck(vo, &PyjtVarHolder.ht_type)
+                || !PyObject_TypeCheck(go, &PyjtVarHolder.ht_type))
+            Py_RETURN_NONE;
+        Var* pv = GET_RAW_PTR(VarHolder, po)->var;
+        Var* vv = GET_RAW_PTR(VarHolder, vo)->var;
+        Var* gv = GET_RAW_PTR(VarHolder, go)->var;
+        if (pv->dtype() != ns_float32 || vv->dtype() != ns_float32 || gv->dtype() != ns_float32)
+            Py_RETURN_NONE;
+        if (vv->shape != pv->shape || gv->shape != pv->shape)
+            Py_RETURN_NONE;
+        if (!check_acl_var(pv) || !check_acl_var(vv) || !check_acl_var(gv))
+            Py_RETURN_NONE;
+    }
+
+    vector<VarPtr> keep_alive;
+    vector<Var*> p_vars, v_vars, g_vars;
+    p_vars.reserve(static_cast<size_t>(n));
+    v_vars.reserve(static_cast<size_t>(n));
+    g_vars.reserve(static_cast<size_t>(n));
+
+    auto ensure_contig = [&](Var* v) -> Var* {
+        if (v->is_contiguous()) return v;
+        VarPtr c = contiguous_storage(v);
+        Var* raw = c.ptr;
+        keep_alive.push_back(move(c));
+        return raw;
+    };
+
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        Var* pv = GET_RAW_PTR(VarHolder, PyList_GET_ITEM(params, i))->var;
+        Var* vv = GET_RAW_PTR(VarHolder, PyList_GET_ITEM(velocities, i))->var;
+        Var* gv = GET_RAW_PTR(VarHolder, PyList_GET_ITEM(gradients, i))->var;
+        p_vars.push_back(ensure_contig(pv));
+        v_vars.push_back(ensure_contig(vv));
+        g_vars.push_back(ensure_contig(gv));
+    }
+
+    static auto make_fused_sgd =
+        op_constructor<vector<VarPtr>, vector<Var*>&&, vector<Var*>&&, vector<Var*>&&,
+                       float64, float64, float64, float64, bool, bool, bool, vector<Var*>&&>(
+            "fused_sgd");
+
+    PyTensorFrontendScope frontend(Py_TYPE(PyList_GET_ITEM(params, 0)));
+    vector<Var*> no_rate;
+    auto res = make_fused_sgd(
+        move(p_vars), move(v_vars), move(g_vars),
+        lr, momentum, weight_decay, dampening, nesterov, false, first_step, move(no_rate));
+    if (static_cast<Py_ssize_t>(res.size()) != 2 * n)
+        Py_RETURN_NONE;
+
+    NullablePyObj out_p(PyList_New(n));
+    NullablePyObj out_v(PyList_New(n));
+    if (!out_p.obj || !out_v.obj)
+        return nullptr;
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        PyObject* np_obj = to_py_object<VarHolder*>(new VarHolder(move(res[i])));
+        if (!np_obj) return nullptr;
+        PyList_SET_ITEM(out_p.obj, i, np_obj);
+        if (momentum == 0.0) {
+            PyObject* old_v = PyList_GET_ITEM(velocities, i);
+            Py_INCREF(old_v);
+            PyList_SET_ITEM(out_v.obj, i, old_v);
+        } else {
+            PyObject* nv_obj = to_py_object<VarHolder*>(new VarHolder(move(res[n + i])));
+            if (!nv_obj) return nullptr;
+            PyList_SET_ITEM(out_v.obj, i, nv_obj);
+        }
+    }
+    NullablePyObj tup(PyTuple_New(2));
+    if (!tup.obj) return nullptr;
+    PyTuple_SET_ITEM(tup.obj, 0, out_p.release());
+    PyTuple_SET_ITEM(tup.obj, 1, out_v.release());
+    return tup.release();
 }
 
 } // namespace jittor

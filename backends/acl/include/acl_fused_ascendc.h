@@ -37,4 +37,18 @@ namespace jittor
     // the acl_ascendc_report environment variable was set.
     string acl_ascendc_reject_report();
 
+    // Compile (or reuse from the JITTOR_HOME disk/memory cache) an AscendC
+    // kernel source with ccec and resolve `symbol_name`. Returns nullptr if
+    // the toolchain is unavailable or compilation fails so callers can keep
+    // their ACLNN path.
+    void *acl_compile_ascendc_kernel(const string &tag_prefix,
+                                     const string &src,
+                                     const char *symbol_name);
+
+    // Number of AI vector cores on the active Ascend SoC.
+    int acl_ascendc_vector_cores();
+
+    // Synchronize aclstream when diagnostic sync_run mode is enabled.
+    void acl_ascendc_maybe_sync();
+
 } // jittor

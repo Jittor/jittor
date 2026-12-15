@@ -9,6 +9,7 @@ download data, initialize a device, open a port, or create a Jittor cache.
 | 目录 | 内容 |
 | --- | --- |
 | [`notebooks/`](notebooks/README.md) | 可执行教程。MyST Markdown 是唯一权威来源，notebook 由 Jupytext 生成 |
+| [`torch_compat/`](torch_compat/README.md) | Jittor 2.0 Torch 兼容训练与 `StepCapture`（`torch.compile`）稳态测速独立脚本 |
 | [`gan/`](gan/README.md) | 可直接运行的 Web 应用示例（启动时自训练，不依赖外部权重） |
 | [`distributed/`](distributed/) | 原生 Jittor DDP 训练示例 |
 

@@ -82,8 +82,8 @@ VarPtr FastCosineSimOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
     (void)out_v;
     (void)v;
     // Matches native cosine_similarity:
-    // w12 = sum(x1*x2, dim), w1 = sum(x1^2, dim), w2 = sum(x2^2, dim),
-    // prod = w1*w2, denom = sqrt(max(prod, eps^2)), sim = w12 / denom.
+    // w12 = sum(x1*x2, dim), wa = sum(a^2, dim), wb = sum(b^2, dim),
+    // na = sqrt(max(wa, eps^2)), nb = sqrt(max(wb, eps^2)), sim = w12 / (na * nb).
     static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
     static auto make_binary = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
     static auto make_ternary = op_constructor<VarPtr, Var*, Var*, Var*>("ternary");
@@ -119,18 +119,20 @@ VarPtr FastCosineSimOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
     VarPtr w12 = make_reduce(make_binary(a, b, ns_multiply).ptr, ns_add, NanoVector(dim), true);
     VarPtr wa = make_reduce(make_binary(a, a, ns_multiply).ptr, ns_add, NanoVector(dim), true);
     VarPtr wb = make_reduce(make_binary(b, b, ns_multiply).ptr, ns_add, NanoVector(dim), true);
-    VarPtr prod = make_binary(wa.ptr, wb.ptr, ns_multiply);
-    VarPtr eps2 = make_number(eps * eps, prod.ptr);
-    VarPtr clamped = make_binary(prod.ptr, eps2.ptr, ns_maximum);
-    VarPtr denom = make_unary(clamped.ptr, ns_sqrt);
+    VarPtr eps2 = make_number(eps * eps, wa.ptr);
+    VarPtr wa_c = make_binary(wa.ptr, eps2.ptr, ns_maximum);
+    VarPtr wb_c = make_binary(wb.ptr, eps2.ptr, ns_maximum);
+    VarPtr na = make_unary(wa_c.ptr, ns_sqrt);
+    VarPtr nb = make_unary(wb_c.ptr, ns_sqrt);
+    VarPtr denom = make_binary(na.ptr, nb.ptr, ns_multiply);
     VarPtr denom_b = make_broadcast(denom.ptr, x1->shape, NanoVector());
 
-    // d/da (w12 / denom) = b / denom - (prod > eps^2 ? (w12 * wb / denom^3) * a : 0)
+    // d/da (w12 / (na * nb)) = b / (na * nb) - (wa > eps^2 ? (w12 / (wa * na * nb)) * a : 0)
     VarPtr term1 = make_binary(b, denom_b.ptr, ns_divide);
-    VarPtr denom3 = make_binary(clamped.ptr, denom.ptr, ns_multiply);
-    VarPtr coeff_raw = make_binary(make_binary(w12.ptr, wb.ptr, ns_multiply).ptr, denom3.ptr, ns_divide);
-    VarPtr z = make_number(0.0f, prod.ptr);
-    VarPtr coeff = make_ternary(make_binary(prod.ptr, eps2.ptr, ns_greater).ptr, coeff_raw.ptr, z.ptr);
+    VarPtr wa_denom = make_binary(wa_c.ptr, denom.ptr, ns_multiply);
+    VarPtr coeff_raw = make_binary(w12.ptr, wa_denom.ptr, ns_divide);
+    VarPtr z = make_number(0.0f, wa.ptr);
+    VarPtr coeff = make_ternary(make_binary(wa.ptr, eps2.ptr, ns_greater).ptr, coeff_raw.ptr, z.ptr);
     VarPtr coeff_b = make_broadcast(coeff.ptr, x1->shape, NanoVector());
     VarPtr term2 = make_binary(coeff_b.ptr, a, ns_multiply);
     VarPtr da = make_binary(g_b.ptr, make_binary(term1.ptr, term2.ptr, ns_subtract).ptr, ns_multiply);

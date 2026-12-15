@@ -27,11 +27,13 @@ python -m pip install jittor-gcc --extra-index-url https://cg.cs.tsinghua.edu.cn
 
 ## 选择安装来源
 
-只使用已发布版本：
+只使用已发布版本（2.0 发布到 PyPI 之前，PyPI 上仍为 1.3.x；需要本分支 2.0 实现请使用下方源码安装）：
 
 ```bash
 python -m pip install jittor
 ```
+
+> 依赖 1.x 原生语义的已有项目请在 2.0 发版前锁定 `python -m pip install "jittor<2"`；2.0 升级清单见[2.0 发布说明](../project/releases/2.0.md)。
 
 阅读本分支文档并需要对应实现时，从已下载的仓库根目录安装源码：
 
@@ -203,11 +205,19 @@ python tools/release/build_gsplat_wheel.py \
 
 ## 需要 Torch 兼容接口时
 
-`jittor-compat` 是独立发行物。使用本仓源码时，在新建的专用环境中从仓库根目录同时安装两部分：
+`jittor-compat` 是独立发行物。在新建的专用环境中安装配套核心与兼容包：
 
 ```bash
+# 从 PyPI 安装（正式发布后）
+python -m pip install jittor jittor-compat
+
+# 或从本仓源码安装
 python -m pip install --config-settings editable_mode=compat -e .
 python -m pip install -e ./compat
+
+# 部署环境级 torch 入口并校验
+jittor-torch-shim
+jittor-torch-shim --check
 ```
 
 兼容包提供 `torch` 入口。为了避免与真实 PyTorch 争用模块名，请把两种运行时放在不同环境中；配套 wheel 的核心版本要求由包元数据约束。接着阅读[Torch 兼容使用指南](../compatibility/torch.md)。

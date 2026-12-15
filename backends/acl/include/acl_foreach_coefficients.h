@@ -15,6 +15,7 @@ namespace jittor {
 // caller destroys; the memory behind them belongs to the ring.
 EXTERN_LIB void acl_stage_foreach_coefficients(const float* values, int count,
                                                aclTensor** tensors);
+EXTERN_LIB void acl_foreach_coefficients_release_retired();
 EXTERN_LIB void release_all_acl_foreach_coefficients() noexcept;
 
 } // namespace jittor

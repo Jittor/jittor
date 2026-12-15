@@ -143,6 +143,17 @@ def _momentum_buffer(param):
     return _state_buffer(param).contiguous().stop_grad()
 
 
+_FUSED_SGD_ACL_FN = None
+
+
+def _get_fused_sgd_acl():
+    global _FUSED_SGD_ACL_FN
+    if _FUSED_SGD_ACL_FN is None:
+        from jittor.backends.acl.kernels.ops.fused_sgd_op import fused_sgd_acl
+        _FUSED_SGD_ACL_FN = fused_sgd_acl
+    return _FUSED_SGD_ACL_FN
+
+
 def _acl_fused_sgd_updates(entries, lr, momentum, weight_decay, dampening, nesterov, step=1):
     """One op for the whole parameter list.
 
@@ -150,7 +161,7 @@ def _acl_fused_sgd_updates(entries, lr, momentum, weight_decay, dampening, neste
     every pass is its own graph node and its own launch, so the optimizer --
     not the model -- was the bulk of a training step.
     """
-    from jittor.backends.acl.kernels.ops.fused_sgd_op import fused_sgd_acl
+    fused_sgd_acl = _get_fused_sgd_acl()
 
     parameters = [entry[0] for entry in entries]
     gradients = [entry[1] for entry in entries]
@@ -406,6 +417,21 @@ class SGD(Optimizer):
                     ]
                 for step, batch in zip((1, 2), batches):
                     if not batch:
+                        continue
+                    if (
+                        fused is _acl_fused_sgd_updates
+                        and len(batch) == len(pg["params"])
+                        and type(rate) in (float, int)
+                    ):
+                        params_b = pg["params"]
+                        grads_b = pg["grads"]
+                        vels_b = pg["values"]
+                        new_params, new_vels = _get_fused_sgd_acl()(
+                            params_b, vels_b, grads_b, rate, momentum, weight_decay, dampening, nesterov, step
+                        )
+                        if momentum != 0:
+                            _update_many_preserve_dtype(vels_b, new_vels)
+                        _update_many_preserve_dtype(params_b, new_params)
                         continue
                     entries = [(pg["params"][i], pg["grads"][i], pg["values"][i]) for i in batch]
                     updates = fused(

@@ -673,8 +673,16 @@ def _matmul_kernel_dispatch(op, a, b, trans_a, trans_b):
 def _transpose_base_last2(x):
     query = getattr(x, "_is_last2_transpose_view", None)
     if query is not None and query():
-        return x._transpose_view_base()
-    return None
+        base = x._transpose_view_base()
+    else:
+        pending = getattr(x, "_is_pending_last2_transpose", None)
+        if pending is not None and pending():
+            base = x._pending_last2_transpose_base()
+        else:
+            return None
+    if x.is_stop_grad() and not base.is_stop_grad():
+        base = base.detach()
+    return base
 
 
 class _AdjointOfTransposeView(jt.Function):
@@ -754,6 +762,9 @@ class _ProductOfOperands(jt.Function):
         return da, db
 
 
+_WRAP_MAPPED_MATMUL_OPERAND_GRADS = getattr(jt.core, "_wrap_mapped_matmul_operand_grads", None)
+
+
 def _keep_operand_grads(a, b, aa, bb, product):
     """``product`` (a GEMM of ``aa``/``bb``) with its gradient routed to
     ``a``/``b`` when an operand was replaced by its transpose base."""
@@ -761,6 +772,10 @@ def _keep_operand_grads(a, b, aa, bb, product):
         return product
     if ((aa is a or a.is_stop_grad()) and (bb is b or b.is_stop_grad())):
         return product
+    if _WRAP_MAPPED_MATMUL_OPERAND_GRADS is not None:
+        wrapped = _WRAP_MAPPED_MATMUL_OPERAND_GRADS(product, a, b, aa, bb)
+        if wrapped is not None:
+            return wrapped
     wrapped = _ProductOfOperands(a, b, product)(a, b)
     if wrapped.placement_backend == 1 and wrapped.ndim == 3 and _jittor_dtype_name(product.dtype) == "float32":
         from jittor.backends.cuda.kernels.nn.batched_matmul_cuda import (

@@ -11,6 +11,9 @@ namespace jittor
         void executeOp(AclOpRegistry::const_iterator &it) override;
 
     public:
+        // Label value to mask out alongside out-of-range labels (< 0 or >= C).
+        // -1 means no in-range label is ignored.
+        int64_t ignore_index = -1;
         CrossEntropyLossOpRunner();
     };
 

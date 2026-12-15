@@ -12,8 +12,8 @@ from ..base import (
 
 def _all_same_gpu_device(active):
     first = active[0][0]
-    backend = dispatch_context(first).backend
-    if backend not in ("cuda", "rocm"):
+    backend0 = dispatch_context(first).backend
+    if backend0 not in ("cuda", "acl", "rocm"):
         return False
     pb0 = first.placement_backend
     dev0 = first.device_id
@@ -25,8 +25,33 @@ def _all_same_gpu_device(active):
             if eff0 is None:
                 eff0 = _effective_device(first)
             if (_effective_device(tensor) != eff0
-                    or dispatch_context(tensor).backend != backend):
+                    or dispatch_context(tensor).backend != backend0):
                 return False
+    return True
+
+
+_all_same_cuda_device = _all_same_gpu_device
+
+
+def _supports_acl_fused_adamw(active):
+    if not active or not _all_same_cuda_device(active):
+        return False
+    for p, m, v, g, step_val in active:
+        if not (isinstance(p, jt.Var) and isinstance(m, jt.Var)
+                and isinstance(v, jt.Var) and isinstance(g, jt.Var)):
+            return False
+        if isinstance(step_val, jt.Var):
+            return False
+        if p.numel() <= 0:
+            return False
+        dt = dtype_name(p.dtype)
+        if dt not in ("float16", "bfloat16", "float32"):
+            return False
+        if (dtype_name(m.dtype) != dt or dtype_name(v.dtype) != dt
+                or dtype_name(g.dtype) != dt):
+            return False
+        if not p._storage_is_contiguous():
+            return False
     return True
 
 
@@ -36,8 +61,12 @@ def _acl_fused_adamw_updates(entries, lr, beta1, beta2, weight_decay, eps):
     results = [None] * len(entries)
     buckets = {}
     for index, entry in enumerate(entries):
-        buckets.setdefault(int(entry[4]), []).append((index,) + entry[:4])
-    for step_value, bucket in buckets.items():
+        buckets.setdefault((dtype_name(entry[0].dtype), int(entry[4])), []).append(
+            (index,) + entry[:4])
+    for (_, step_value), bucket in buckets.items():
+        # CANN aclnnApplyAdamWV2 treats step as 0-based (increments step ->
+        # step + 1 internally for bias correction), matching
+        # test_native_fused_adamw_bfloat16_two_steps.
         step = jt.array(float(step_value), dtype="float32").stop_grad()
         # Newly initialized moments are broadcast-zero views. The in-place
         # CANN update needs independent dense state; returned states are
@@ -55,7 +84,12 @@ def _acl_fused_adamw_updates(entries, lr, beta1, beta2, weight_decay, eps):
     return results
 
 
-register_kernel("optim.adamw_fused", "acl", _acl_fused_adamw_updates)
+register_kernel(
+    "optim.adamw_fused",
+    "acl",
+    _acl_fused_adamw_updates,
+    supports=_supports_acl_fused_adamw,
+)
 # Publishes the CUDA `optim.adamw_fused` kernel by import, as sgd.py does for
 # fused SGD.
 from jittor.backends.cuda.kernels.optim import fused_adamw_cuda as _fused_adamw_cuda  # noqa: E402,F401
@@ -282,7 +316,12 @@ class AdamW(Optimizer):
                     or (not isinstance(lr, jt.Var)
                         and _all_same_gpu_device(active))
                 ):
-                    fused = select_kernel("optim.adamw_fused", active)
+                    candidate = select_kernel("optim.adamw_fused", active)
+                    if candidate is not None and (
+                        not isinstance(lr, jt.Var)
+                        or getattr(candidate, "accepts_live_hyperparameters", False)
+                    ):
+                        fused = candidate
             if fused is not None:
                 updates = fused(
                     active, lr, b0, b1, weight_decay, eps)

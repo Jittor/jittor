@@ -48,8 +48,10 @@ REQUIRED_MEMBERS = (
 COMPAT_REQUIRED_MEMBERS = (
     "jittor/compat/__init__.py",
     "jittor/compat/shim/__init__.py",
+    "jittor/compat/shim/deploy.py",
     "jittor/compat/shim/cpp_extension/include/ATen/cuda/detail/UnpackRaw.cuh",
     "jittor/compat/shim/resources/stubs/flash_attn/flash_attn_interface.py",
+    "jittor/compat/triton/deploy.py",
     "torch/__init__.py",
 )
 
@@ -82,6 +84,7 @@ FORBIDDEN_TOP_LEVEL_NAMES = frozenset(
 )
 
 FORBIDDEN_MEMBER_PREFIXES = (
+    "jittor/compat/tests/",
     "jittor/compat/vllm/",
     "jittor_vllm/",
     "jittor_adapters/",

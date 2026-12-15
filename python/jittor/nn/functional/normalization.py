@@ -20,6 +20,10 @@ from jittor.backends.cuda.kernels.nn.group_norm_cuda import _group_norm_cuda
 from jittor.backends.cuda.kernels.nn.layer_norm_cuda import _layer_norm_no_grad_cuda
 from jittor.backends.cuda.kernels.nn.layer_norm_training_cuda import _layer_norm_cuda
 
+_ORIG_LN_CUDA = _layer_norm_cuda
+_ORIG_LN_NO_GRAD_CUDA = _layer_norm_no_grad_cuda
+_ACL_FAST_LAYER_NORM = getattr(jt.core, "_acl_fast_layer_norm", None)
+
 
 @lru_cache(maxsize=128)
 def _bn_function_cls(dims, eps):
@@ -588,6 +592,19 @@ def layer_norm(
     eps: float = 1e-5,
     elementwise_affine: bool = True,
 ):
+    try:
+        if (
+            _ACL_FAST_LAYER_NORM is not None
+            and elementwise_affine
+            and _layer_norm_cuda is _ORIG_LN_CUDA
+            and _layer_norm_no_grad_cuda is _ORIG_LN_NO_GRAD_CUDA
+            and type(eps) in (float, int)
+        ):
+            fast = _ACL_FAST_LAYER_NORM(x, normalized_shape, weight, bias, float(eps))
+            if fast is not None:
+                return fast
+    except NameError:
+        pass
     normalized_shape = tuple(normalized_shape)
     rank = len(normalized_shape)
     if not rank or rank > x.ndim:

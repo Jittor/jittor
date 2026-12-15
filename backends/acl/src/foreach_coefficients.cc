@@ -1,8 +1,11 @@
 #include "acl_foreach_coefficients.h"
 #include "acl_runtime.h"
 
+#include <atomic>
 #include <cstdio>
 #include <map>
+#include <mutex>
+#include <vector>
 
 namespace jittor {
 namespace {
@@ -35,6 +38,51 @@ struct CoefficientRing {
     }
 };
 
+struct RetiredCoefficientRing {
+    int device_id = 0;
+    void* device = nullptr;
+    float* host = nullptr;
+};
+
+struct DeviceRestoreGuard {
+    int32_t previous = 0;
+    bool active = false;
+    const char* context = nullptr;
+
+    explicit DeviceRestoreGuard(const char* ctx) : context(ctx) {
+        const auto status = aclrtGetDevice(&previous);
+        if (status == ACL_SUCCESS) {
+            active = true;
+        } else {
+            std::fprintf(stderr,
+                         "ACL foreach coefficient %s: cannot query current device (%d)\n",
+                         context, static_cast<int>(status));
+        }
+    }
+
+    ~DeviceRestoreGuard() {
+        if (!active) return;
+        const auto status = aclrtSetDevice(previous);
+        if (status != ACL_SUCCESS) {
+            std::fprintf(stderr,
+                         "ACL foreach coefficient %s: cannot restore device %d (%d)\n",
+                         context, previous, static_cast<int>(status));
+        }
+    }
+};
+
+std::mutex& ring_mutex() {
+    static std::mutex* mu = new std::mutex();
+    return *mu;
+}
+
+std::vector<RetiredCoefficientRing>& retired_rings() {
+    static std::vector<RetiredCoefficientRing>* retired = new std::vector<RetiredCoefficientRing>();
+    return *retired;
+}
+
+std::atomic<size_t> g_retired_rings_count{0};
+
 std::map<int, CoefficientRing>*& ring_state() {
     // The backend drains these before it destroys CANN's resources.
     static std::map<int, CoefficientRing>* state = nullptr;
@@ -60,13 +108,33 @@ void release_ring(CoefficientRing& ring) {
     const CoefficientRing previous = ring;
     ring = CoefficientRing();
     if (previous.device) {
-        drain(previous.stream);
+        const auto sync_status = aclrtSynchronizeDevice();
+        if (sync_status != ACL_SUCCESS)
+            LOGf << "ACL foreach coefficient drain failed, return code" << sync_status;
         const auto status = aclrtFree(previous.device);
         if (status != ACL_SUCCESS)
             LOGf << "ACL foreach coefficient device release failed, return code" << status;
     }
     if (previous.host) {
         const auto status = aclrtFreeHost(previous.host);
+        if (status != ACL_SUCCESS)
+            LOGf << "ACL foreach coefficient host release failed, return code" << status;
+    }
+}
+
+void release_retired_entry(const RetiredCoefficientRing& entry) {
+    if (entry.device) {
+        // Synchronize the selected device rather than a cached stream handle,
+        // which may have been destroyed while this ring sat retired.
+        const auto sync_status = aclrtSynchronizeDevice();
+        if (sync_status != ACL_SUCCESS)
+            LOGf << "ACL foreach coefficient retired drain failed, return code" << sync_status;
+        const auto status = aclrtFree(entry.device);
+        if (status != ACL_SUCCESS)
+            LOGf << "ACL foreach coefficient device release failed, return code" << status;
+    }
+    if (entry.host) {
+        const auto status = aclrtFreeHost(entry.host);
         if (status != ACL_SUCCESS)
             LOGf << "ACL foreach coefficient host release failed, return code" << status;
     }
@@ -97,20 +165,39 @@ void acl_stage_foreach_coefficients(const float* values, int count,
     if (count > coefficient_slots)
         LOGf << "ACL foreach coefficient staging asked for" << count
              << "coefficients, the ring holds" << coefficient_slots;
-    auto& ring = rings()[acl_runtime_current_device()];
-    if (!ring.device)
-        allocate_ring(ring);
+    std::lock_guard<std::mutex> lock(ring_mutex());
+    const int device_id = acl_runtime_current_device();
+    auto& ring = rings()[device_id];
     const aclrtStream stream = acl_current_stream();
-    if (ring.stream != stream) {
-        // A different stream cannot be ordered against the copies already in
-        // flight on the old one, so retire those before reusing any slot.
-        drain(ring.stream);
+    if (!ring.device) {
+        allocate_ring(ring);
         ring.stream = stream;
-        ring.cursor = coefficient_slots;
-    }
-    if (ring.cursor + count > coefficient_slots) {
-        drain(stream);
         ring.cursor = 0;
+    } else if (ring.stream != stream || ring.cursor + count > coefficient_slots) {
+        if (acl_live_graphs() > 0) {
+            // Kept, and nothing waited on: the stream may be the one recording
+            // and live recorded graphs replay H2D copies from these addresses.
+            retired_rings().push_back({device_id, ring.device, ring.host});
+            g_retired_rings_count.store(retired_rings().size(), std::memory_order_release);
+            ring.device = nullptr;
+            ring.host = nullptr;
+            allocate_ring(ring);
+            ring.stream = stream;
+            ring.cursor = 0;
+        } else {
+            // A different stream cannot be ordered against copies in flight on
+            // the old one (whose handle may already have been destroyed); a wrap
+            // on the current stream only needs that stream drained.
+            if (ring.stream != stream) {
+                const auto sync_status = aclrtSynchronizeDevice();
+                if (sync_status != ACL_SUCCESS)
+                    LOGf << "ACL foreach coefficient drain failed, return code" << sync_status;
+            } else {
+                drain(stream);
+            }
+            ring.stream = stream;
+            ring.cursor = 0;
+        }
     }
     const int base = ring.cursor;
     ring.cursor += count;
@@ -132,43 +219,81 @@ void acl_stage_foreach_coefficients(const float* values, int count,
     }
 }
 
-void release_all_acl_foreach_coefficients() noexcept {
-    if (!ring_state())
+void acl_foreach_coefficients_release_retired() {
+    if (g_retired_rings_count.load(std::memory_order_acquire) == 0)
         return;
-    int32_t previous_device = 0;
-    const auto previous_status = aclrtGetDevice(&previous_device);
-    if (previous_status != ACL_SUCCESS)
-        std::fprintf(stderr,
-                     "ACL foreach coefficient shutdown: cannot query current device (%d)\n",
-                     static_cast<int>(previous_status));
-    for (auto& entry : rings()) {
-        if (!entry.second.device && !entry.second.host)
-            continue;
-        const auto selected = aclrtSetDevice(entry.first);
+    std::vector<RetiredCoefficientRing> pending;
+    {
+        std::lock_guard<std::mutex> lock(ring_mutex());
+        if (acl_live_graphs() > 0 || retired_rings().empty())
+            return;
+        pending.swap(retired_rings());
+        g_retired_rings_count.store(0, std::memory_order_release);
+    }
+    DeviceRestoreGuard restore("retired release");
+    for (const auto& entry : pending) {
+        const auto selected = aclrtSetDevice(entry.device_id);
+        if (selected != ACL_SUCCESS)
+            LOGf << "ACL foreach coefficient retired release: cannot select device"
+                 << entry.device_id << "status" << selected;
+        release_retired_entry(entry);
+    }
+}
+
+void release_all_acl_foreach_coefficients() noexcept {
+    std::vector<RetiredCoefficientRing> pending;
+    {
+        std::lock_guard<std::mutex> lock(ring_mutex());
+        pending.swap(retired_rings());
+        g_retired_rings_count.store(0, std::memory_order_release);
+    }
+    if (!ring_state() && pending.empty())
+        return;
+    DeviceRestoreGuard restore("shutdown");
+    for (const auto& entry : pending) {
+        const auto selected = aclrtSetDevice(entry.device_id);
         if (selected != ACL_SUCCESS) {
             std::fprintf(stderr,
                          "ACL foreach coefficient shutdown: cannot select device %d (%d)\n",
-                         entry.first, static_cast<int>(selected));
+                         entry.device_id, static_cast<int>(selected));
             continue;
         }
         try {
-            release_ring(entry.second);
+            release_retired_entry(entry);
         } catch (const std::exception& error) {
             std::fprintf(stderr,
-                         "ACL foreach coefficient release failed on device %d: %s\n",
-                         entry.first, error.what());
+                         "ACL foreach coefficient retired release failed on device %d: %s\n",
+                         entry.device_id, error.what());
         } catch (...) {
             std::fprintf(stderr,
-                         "ACL foreach coefficient release failed on device %d\n",
-                         entry.first);
+                         "ACL foreach coefficient retired release failed on device %d\n",
+                         entry.device_id);
         }
     }
-    if (previous_status == ACL_SUCCESS) {
-        const auto status = aclrtSetDevice(previous_device);
-        if (status != ACL_SUCCESS)
-            std::fprintf(stderr,
-                         "ACL foreach coefficient shutdown: cannot restore device %d (%d)\n",
-                         previous_device, static_cast<int>(status));
+    if (ring_state()) {
+        std::lock_guard<std::mutex> lock(ring_mutex());
+        for (auto& entry : rings()) {
+            if (!entry.second.device && !entry.second.host)
+                continue;
+            const auto selected = aclrtSetDevice(entry.first);
+            if (selected != ACL_SUCCESS) {
+                std::fprintf(stderr,
+                             "ACL foreach coefficient shutdown: cannot select device %d (%d)\n",
+                             entry.first, static_cast<int>(selected));
+                continue;
+            }
+            try {
+                release_ring(entry.second);
+            } catch (const std::exception& error) {
+                std::fprintf(stderr,
+                             "ACL foreach coefficient release failed on device %d: %s\n",
+                             entry.first, error.what());
+            } catch (...) {
+                std::fprintf(stderr,
+                             "ACL foreach coefficient release failed on device %d\n",
+                             entry.first);
+            }
+        }
     }
 }
 

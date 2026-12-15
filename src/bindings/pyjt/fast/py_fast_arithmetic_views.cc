@@ -25,6 +25,29 @@ auto make_reshape = op_constructor<VarPtr, Var*, NanoVector>("reshape");
 auto make_transpose = op_constructor<VarPtr, Var*, NanoVector>("transpose");
 
 
+// Mirror PyTensorFrontendScope's float32 precision policy on the
+// `no_outer_placement` fast binary shortcuts so ops created there carry the
+// same Float32PrecisionPolicy as sibling Torch frontend ops and stay fusible
+// in `count_fuse` (fuser.cc compares `op->float32_precision`).
+struct FrontendPrecisionGuard {
+    Float32PrecisionPolicy previous;
+    bool active = false;
+    explicit FrontendPrecisionGuard(PyTypeObject* type) {
+        previous = current_float32_precision_policy();
+        if (previous.matmul >= 0) return;
+        int matmul = 0, cudnn = 0;
+        if (frontend_precision_tiers(reinterpret_cast<PyObject*>(type), matmul, cudnn)) {
+            set_float32_precision_policy({matmul, cudnn});
+            active = true;
+        }
+    }
+    ~FrontendPrecisionGuard() {
+        if (active) set_float32_precision_policy(previous);
+    }
+    FrontendPrecisionGuard(const FrontendPrecisionGuard&) = delete;
+    FrontendPrecisionGuard& operator=(const FrontendPrecisionGuard&) = delete;
+};
+
 // `_mark_cpu_like`: a result without an explicit placement may still have to
 // inherit a CPU residency hint from an operand, which the Python side keeps.
 PyObject* mark_like(PyObject* out, PyObject* a, PyObject* b) {
@@ -577,6 +600,7 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
                             return PyObject_CallFunctionObjArgs(eager_binary_fallback[Code], self, other, nullptr);
                     } else if (no_outer_placement) {
                         TensorPlacementScope placement_scope(a->placement);
+                        FrontendPrecisionGuard precision_scope(Py_TYPE(self));
                         result.assign(make_py_var_typed(
                             Py_TYPE(self), make_eager_binary(a, b, op), true));
                     } else {
@@ -630,6 +654,7 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
                             : Code < B_MUL ? ns_subtract : ns_multiply;
                         if (!frontend_placement_request().explicit_backend) {
                             TensorPlacementScope placement_scope(a->placement);
+                            FrontendPrecisionGuard precision_scope(Py_TYPE(self));
                             VarPtr scalar;
                             if (dtype == ns_float32) {
                                 float fval = static_cast<float>(val);
@@ -1392,6 +1417,7 @@ PyObject* fast_gelu(PyObject* x) {
         }
     } compute, scaled, inner, erf, shifted, out;
     auto bail = []() { return PyErr_Occurred() ? nullptr : none(); };
+    PyTensorFrontendScope frontend_scope(x, nullptr, 0, false);
     if (low) {
         compute.obj = wrap_like(x, new VarHolder(
             make_unary(GET_RAW_PTR(VarHolder, x)->var, ns_float32)));

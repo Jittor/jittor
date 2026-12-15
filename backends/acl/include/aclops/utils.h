@@ -6,6 +6,7 @@
 #include <Python.h>
 #include <pystate.h>
 #include "type/nano_string.h"
+#include "mem/allocator.h"
 #include "aclnn/aclnn.h"
 
 namespace jittor
@@ -44,5 +45,59 @@ namespace jittor
                               const std::vector<int64_t> &shape, void *deviceAddr, int64_t size,
                               aclDataType dataType, aclTensor **tensor, bool use_nchw = false,
                               const Var* storage = nullptr);
+    aclError AcquireFakeTransAclTensor(std::vector<aclTensor *> &pool,
+                                       std::vector<int64_t> &shape, void *deviceAddr, int64_t size,
+                                       aclDataType dataType, aclTensor **tensor, bool use_nchw = false,
+                                       const Var* storage = nullptr);
     void RecycleAclTensor(std::vector<aclTensor *> &pool, aclTensor *tensor);
+
+    struct ScopedDeviceScratch
+    {
+        Allocator *alloc = nullptr;
+        void *ptr = nullptr;
+        size_t size = 0;
+        size_t allocation = 0;
+
+        void init(Allocator *a, size_t bytes, const char *label = "ACL")
+        {
+            alloc = a;
+            size = bytes;
+            if (size > 0)
+            {
+                ptr = alloc->alloc(size, allocation);
+                INTERNAL_ASSERT(ptr != nullptr)
+                    << label << ": failed to allocate device scratch (" << size << " bytes)";
+            }
+        }
+        ~ScopedDeviceScratch()
+        {
+            if (!ptr || !alloc)
+                return;
+            if (PREDICT_BRANCH_NOT_TAKEN(capture_held_frees != nullptr)
+                && hold_free_for_capture(alloc, ptr, size, allocation))
+                return;
+            alloc->free(ptr, size, allocation);
+        }
+    };
+
+    struct ScopedRecycledTensor
+    {
+        std::vector<aclTensor *> *pool = nullptr;
+        aclTensor *tensor = nullptr;
+        ~ScopedRecycledTensor()
+        {
+            if (pool && tensor)
+                RecycleAclTensor(*pool, tensor);
+        }
+    };
+
+    struct ScopedIntArrayGuard
+    {
+        aclIntArray *&ref;
+        ~ScopedIntArrayGuard()
+        {
+            if (ref)
+                aclDestroyIntArray(ref);
+        }
+    };
 }

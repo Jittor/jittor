@@ -111,9 +111,22 @@ static bool worker_admits_grad() {
 }
 
 static bool deferrable_flush() {
-    return async_execution && worker_admits_grad() && async_flush_ops > 0
+    return async_execution && worker_admits_grad()
+        && auto_flush_ops > 0 && async_flush_ops > 0 && lazy_execution
+        && !keep_graph && !save_mem && !check_graph
+        && !graph_capture_active() && !state_capture_active()
+        && !profiler_enable && !profile_memory_enable
+        && !trace_py_var && !step_trace_active()
         && async_exec_single_thread() && worker_admits_accelerator();
 }
+
+#ifdef HAS_ACCELERATOR
+static inline bool is_non_fusing_async_train() {
+    if (runtime_flag_no_grad()) return false;
+    const auto& policy = backend_ops(accelerator_backend_id()).execution;
+    return !policy.supports_generated_device_kernels && policy.async_admits_grad;
+}
+#endif
 
 bool step_readout_ready(Node* node) {
     if (!runtime_submission_pipeline().step_readout_depth || !node->is_var()) return false;
@@ -131,19 +144,26 @@ void Executor::auto_flush() {
     if (pipeline.flush_active || !runtime_use_cuda() || pipeline.grad_construction_depth
             || pipeline.step_readout_depth)
         return;
+    // Inside Optimizer.step() (`node_order != 0`), let `flush_after_step` hand
+    // off backward + optimizer updates as one batch instead of splitting them.
+    if (is_non_fusing_async_train() && construction_node_order() != 0)
+        return;
     const auto& policy = backend_ops(accelerator_backend_id()).execution;
     const bool deferrable = deferrable_flush();
     if (!policy.supports_auto_flush && !(policy.async_auto_flush_only && deferrable))
         return;
-    // If the previous CUDA inference batch still has work, let Python build
-    // a little more before entering the executor and waiting on it. Bound
-    // the extension in operators. Explicit synchronization still submits
+    // If the previous accelerator inference batch still has work, let Python
+    // build a little more before entering the executor and waiting on it.
+    // Bound the extension in operators. Explicit synchronization still submits
     // its roots immediately, and capture keeps its fixed boundaries.
-    if (deferrable && runtime_flag_no_grad() && !keep_graph && lazy_execution
-            && accelerator_backend_id() == BackendId::Cuda
+    const BackendId accel = accelerator_backend_id();
+    const int64 inflight_limit = is_non_fusing_async_train()
+        ? 4LL * std::max(auto_flush_ops, async_flush_ops)
+        : 2LL * std::max(auto_flush_ops, async_flush_ops);
+    if (deferrable && worker_admits_grad() && !keep_graph && lazy_execution
+            && (accel == BackendId::Cuda || accel == BackendId::Acl || accel == BackendId::Rocm)
             && async_exec_inflight.load(std::memory_order_acquire)
-            && Op::number_of_created_ops - pipeline.last_run_ops
-                < 2LL * std::max(auto_flush_ops, async_flush_ops))
+            && Op::number_of_created_ops - pipeline.last_run_ops < inflight_limit)
         return;
     vector<Var*> vars;
     int64 pending_bytes = 0;
@@ -205,19 +225,178 @@ void Executor::flush_at_module_boundary() {
     // At a module's return rather than mid-module, so a block -- a residual
     // unit, a transformer layer -- stays in one batch where it can.
     auto& pipeline = runtime_submission_pipeline();
+    int64 threshold = async_flush_ops;
+#ifdef HAS_ACCELERATOR
+    if (auto_flush_ops > 0 && is_non_fusing_async_train())
+        threshold = std::max<int64>(threshold, 4LL * auto_flush_ops);
+#endif
     if (async_flush_ops > 0
-            && Op::number_of_created_ops - pipeline.last_run_ops >= async_flush_ops
+            && Op::number_of_created_ops - pipeline.last_run_ops >= threshold
             && deferrable_flush()) {
         const auto previous = pipeline.last_run_ops;
         const int calls = exec_called;
         auto_flush();
         // An elementwise-only module has no eligible root to submit. Keep
-        // its pending work in the CUDA budget so the next module's matmul
-        // can hand it off. Per-op auto_flush still re-arms empty scans;
-        // module boundaries must not pretend that such a scan ran a batch.
-        if (exec_called == calls && accelerator_backend_id() == BackendId::Cuda)
+        // its pending work in the accelerator budget so the next module's
+        // matmul or conv can hand it off. Per-op auto_flush still re-arms
+        // empty scans; module boundaries must not pretend such a scan ran.
+        const BackendId accel = accelerator_backend_id();
+        if (exec_called == calls && (accel == BackendId::Cuda || accel == BackendId::Acl || accel == BackendId::Rocm))
             pipeline.last_run_ops = previous;
     }
+}
+
+static bool has_dynamic_inputs(const vector<Var*>& roots);
+
+#ifdef HAS_ACCELERATOR
+static bool can_async_pipeline_train() {
+    auto& pipeline = runtime_submission_pipeline();
+    if (pipeline.flush_active || !runtime_use_cuda() || !lazy_execution
+            || pipeline.grad_construction_depth || pipeline.step_readout_depth
+            || keep_graph || save_mem || check_graph
+            || graph_capture_active() || state_capture_active()
+            || auto_flush_ops <= 0 || profiler_enable || profile_memory_enable
+            || trace_py_var || step_trace_active())
+        return false;
+    const auto& policy = backend_ops(accelerator_backend_id()).execution;
+    // Only on backends where cutting before backward loses no forward/backward
+    // fusion (supports_generated_device_kernels == false, e.g. ACL) and the
+    // worker admits training graphs.
+    if (policy.supports_generated_device_kernels || !policy.async_admits_grad)
+        return false;
+    return deferrable_flush() && use_pinned_host_memory()
+        && !backend_compute_stream_has_active_user_stream();
+}
+
+static bool is_deferrable_root(Var* v) {
+    if (!v || v->is_finished() || v->flag(VarFlags::_kept)
+            || v->flag(VarFlags::_execution_failed)
+            || v->flag(VarFlags::_graph_freed))
+        return false;
+    Op* producer = v->input();
+    return producer && !producer->flag(OpFlags::_must_stay_pending);
+}
+
+static bool has_at_least_n_pending_ops(Var* root, int limit) {
+    if (!root || root->is_finished() || !root->input()) return false;
+    TraversalEpoch epoch("flush_before_grad");
+    SmallVector<Op*, 16> stack;
+    Op* start = root->input();
+    epoch.mark(start);
+    stack.push_back(start);
+    int count = 0;
+    while (!stack.empty()) {
+        Op* op = stack.back();
+        stack.pop_back();
+        if (++count >= limit) return true;
+        if (op->flag(OpFlags::_no_input_storage)) continue;
+        for (Var* in : op->inputs()) {
+            if (!in->is_finished() && in->input() && !epoch.marked(in->input())) {
+                epoch.mark(in->input());
+                stack.push_back(in->input());
+            }
+        }
+    }
+    return false;
+}
+#endif
+
+void Executor::flush_before_grad(Var* loss) {
+#ifdef HAS_ACCELERATOR
+    if (!is_deferrable_root(loss) || !can_async_pipeline_train())
+        return;
+    // Never stall on an earlier async batch that is still running.
+    if (async_exec_inflight.load(std::memory_order_acquire))
+        return;
+    // Skip tiny micro-graphs where handover overhead outweighs backward build.
+    if (!has_at_least_n_pending_ops(loss, 8))
+        return;
+    if (has_dynamic_inputs({loss}))
+        return;
+    PendingSubmissionScope scope(runtime_submission_pipeline());
+    run_sync({loss}, false, false, /*may_defer=*/true, /*defer_only=*/true);
+#else
+    (void)loss;
+#endif
+}
+
+void Executor::sync_before_backward(vector<Var*> grad_targets, Var* loss) {
+#ifdef HAS_ACCELERATOR
+    if (can_async_pipeline_train()) {
+        if (is_deferrable_root(loss))
+            grad_targets.push_back(loss);
+        PendingSubmissionScope scope(runtime_submission_pipeline());
+        run_sync(move(grad_targets), /*device_sync=*/false, /*weak_sync=*/true,
+                 /*may_defer=*/true, /*defer_only=*/false);
+        return;
+    }
+#else
+    (void)loss;
+#endif
+    run_sync(move(grad_targets), /*device_sync=*/false, /*weak_sync=*/true);
+}
+
+void Executor::flush_after_step(vector<Var*> params) {
+#ifdef HAS_ACCELERATOR
+    if (params.empty() || !can_async_pipeline_train())
+        return;
+    // Never stall the caller if the worker is still finishing the forward.
+    if (async_exec_inflight.load(std::memory_order_acquire))
+        return;
+    vector<Var*> pending;
+    pending.reserve(params.size());
+    for (Var* v : params) {
+        if (is_deferrable_root(v))
+            pending.push_back(v);
+    }
+    if (pending.empty() || has_dynamic_inputs(pending))
+        return;
+    PendingSubmissionScope scope(runtime_submission_pipeline());
+    run_sync(move(pending), /*device_sync=*/false, /*weak_sync=*/false,
+             /*may_defer=*/true, /*defer_only=*/true);
+#else
+    (void)params;
+#endif
+}
+
+void Executor::flush_pending_non_kept() {
+#ifdef HAS_ACCELERATOR
+    auto& pipeline = runtime_submission_pipeline();
+    if (pipeline.flush_active || !runtime_use_cuda() || pipeline.grad_construction_depth
+            || pipeline.step_readout_depth || keep_graph || graph_capture_active())
+        return;
+    vector<Var*> vars;
+    auto& holder_state = runtime_holder_state();
+    holder_state.for_each_pending([&](VarHolder* holder) -> bool {
+        auto var = holder->var;
+        if (var->is_finished()) return false;
+        if (var->_outputs.size()) return true;
+        if (var->flag(VarFlags::_execution_failed)) return true;
+        if (var->flag(VarFlags::_kept)) return true;
+        auto op = var->input();
+        if (op && op->flag(OpFlags::_must_stay_pending)) return true;
+        if (runtime_flag_no_grad()) {
+            while (op && op->is_storage_view() && op->inputs().size() == 1)
+                op = op->inputs().front()->input();
+        }
+        if (op && (op->type() == OpType::element || op->type() == OpType::broadcast))
+            return true;
+        vars.push_back(var);
+        return true;
+    });
+    if (!vars.empty()) {
+        PendingSubmissionScope scope(pipeline);
+        run_sync(vars, false, false, false);
+    }
+#endif
+}
+
+void flush_at_module_boundary_entry() {
+    runtime_executor().flush_at_module_boundary();
+}
+
+void flush_pending_non_kept_entry() {
+    runtime_executor().flush_pending_non_kept();
 }
 
 static bool has_dynamic_shape(const Var* v) {
@@ -239,8 +418,12 @@ void Executor::submit_pending(Var* target, bool force) {
     }
 
 #ifdef HAS_ACCELERATOR
-    if (auto_flush_ops > 0 && Op::number_of_created_ops - pipeline.last_run_ops >= auto_flush_ops)
-        auto_flush();
+    if (auto_flush_ops > 0) {
+        const int64 threshold = is_non_fusing_async_train()
+            ? 4LL * auto_flush_ops : int64(auto_flush_ops);
+        if (Op::number_of_created_ops - pipeline.last_run_ops >= threshold)
+            auto_flush();
+    }
 #endif
 
     // Under `keep_graph`, flushing leaves every captured op unfinished and
@@ -509,8 +692,17 @@ static void schedule_hold_release(ExecPlan& plan) {
     }
     // `ExecPlan::clear` emptied each segment's list and kept its storage.
     plan.release_after.resize(n);
-    for (int i = 0; i < (int)last_use.size(); i++)
-        if (last_use[i] >= 0) plan.release_after[last_use[i]].push_back(i);
+    plan.release_bytes.assign(n, 0);
+    for (int i = 0; i < (int)last_use.size(); i++) {
+        if (last_use[i] >= 0) {
+            plan.release_after[last_use[i]].push_back(i);
+            Var* v = plan.all_vars[i];
+            if (!v->holder && (v->is_stop_grad()
+                    || !v->flag(VarFlags::_needed_by_backward)
+                    || v->liveness.backward.count() <= plan.batch_hold_per_var))
+                plan.release_bytes[last_use[i]] += v->size;
+        }
+    }
 }
 
 // Everything a batch is, kept together so that its execution can be handed
@@ -595,24 +787,29 @@ shared_ptr<BatchState> acquire_batch_state() {
 // allocator, whose delayed frees go back in the order their stream callbacks
 // fire -- an order that only holds while every free is on one stream.
 static bool may_run_async(const ExecPlan& plan) {
-    // CUDA, plus ROCm and ACL under `backend_fallback=error`: an ACL host fallback
-    // flips the process-wide `use_cuda` under the Python thread's feet, and
-    // only that policy rules a fallback out entirely
-    // (`async_requires_strict_fallback`). The worker needs no device binding
-    // of its own; `BackendOps::set_device` says why. `use_cuda` alone is set
-    // on every accelerator.
-    if (!async_execution || !worker_admits_grad() || keep_graph || save_mem || use_threading
+    // Admit batches on CUDA, ROCm, and ACL once every op executes natively on
+    // the accelerator (`op_may_fallback` rejects any plan with a host fallback).
+    // Backends that still require strict fallback policy opt in via
+    // `async_requires_strict_fallback`. The worker needs no device binding of
+    // its own; `BackendOps::set_device` says why. `use_cuda` alone is set on
+    // every accelerator.
+    if (!async_execution || !worker_admits_grad() || keep_graph || save_mem
+            || check_graph || use_threading
             || !runtime_use_cuda() || !worker_admits_accelerator()
-            || graph_capture_recording || profiler_enable
+            || graph_capture_recording || graph_capture_active()
+            || state_capture_active() || profiler_enable
             || profile_memory_enable || trace_py_var || step_trace_active()
             || !use_pinned_host_memory())
         return false;
     static const OpId numpy_code = get_op_id("numpy_code");
     static const OpId fetch = get_op_id("fetch");
     static const OpId external_kernel = get_op_id("external_kernel");
+    const auto op_may_fallback = backend_ops(accelerator_backend_id()).op_may_fallback;
     for (Op* op : plan.ops) {
         if (!op->executes_on_accelerator() || op->is_op(numpy_code) || op->is_op(fetch)
                 || op->is_op(external_kernel))
+            return false;
+        if (op_may_fallback && op_may_fallback(op))
             return false;
         for (Var* out : op->outputs())
             if (has_dynamic_shape(out)) return false;
@@ -620,7 +817,8 @@ static bool may_run_async(const ExecPlan& plan) {
     return plan.ops.size() > 0 && async_exec_single_thread() && async_exec_placed();
 }
 
-void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync, bool may_defer) {
+void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync,
+                        bool may_defer, bool defer_only) {
     // Waiting can release Python-owned Function contexts left by the worker.
     // Their saved tensors may be roots collected by sync_all, so own those
     // roots before draining callbacks or releasing the graph lock. The batch
@@ -639,20 +837,22 @@ void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync, boo
     ExecutorEntryScope entry;
     // Automatic flush selected pending roots while the preceding batch was
     // in flight. Some of them may have finished while we waited for it.
-    if (may_defer)
+    if (may_defer) {
         vars.erase(std::remove_if(vars.begin(), vars.end(), [](Var* root) {
             return root->is_finished();
         }), vars.end());
-    // A strong, nonblocking sync of successfully materialized roots has no
-    // work to submit. Optimizer stores repeatedly reach this case for both
-    // sides of an already completed storage-alias update. Keep the worker
-    // wait and entry lock above, but do not plan an empty batch or reset the
-    // pending-operator budget. A keep_graph=2 replay also synchronizes its
-    // already-materialized copy buffers while staging inputs and results.
-    // Those roots have no kept work to re-execute; the predicate below still
-    // excludes kept roots, unresolved shapes and failed execution.
-    if (!device_sync && !weak_sync && !may_defer
-            && (!keep_graph || (keep_graph == 2 && fetcher_to_free.empty()))
+        if (vars.empty())
+            return;
+    }
+    // A nonblocking sync of successfully materialized roots has no work to
+    // submit (even with `weak_sync=true`, `top_weak_sync` computes max_id=0
+    // when every requested root is already finished and adds nothing).
+    // Keep the worker wait and entry lock above, but do not plan an empty
+    // batch or reset the pending-operator budget. A keep_graph=2 replay also
+    // synchronizes its already-materialized copy buffers while staging inputs
+    // and results; those roots have no kept work to re-execute.
+    if (!device_sync && !may_defer
+            && (!keep_graph || (keep_graph == 2 && !weak_sync && fetcher_to_free.empty()))
             && !graph_capture_active() && !vars.empty()
             && std::all_of(vars.begin(), vars.end(), [](Var* v) {
                 return v->is_finished() && !v->flag(VarFlags::_kept)
@@ -664,6 +864,7 @@ void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync, boo
     StepTraceBatchScope trace_batch;
     exec_called ++;
     auto& pipeline = runtime_submission_pipeline();
+    const int64 prev_last_run_ops = pipeline.last_run_ops;
     pipeline.last_run_ops = Op::number_of_created_ops;
     if (weak_sync && !use_threading)
         top_weak_sync(vars);
@@ -685,7 +886,10 @@ void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync, boo
         }
         if (single_candidate && single_op
                 && try_run_single_cuda_op_fast(*this, single_op, vars, device_sync, weak_sync, entry_device)) {
-            pipeline.last_run_ops = Op::number_of_created_ops;
+            // A non-weak EmptyOp sync (e.g. GraphReplay output staging) does
+            // not flush unrelated pending ops, so preserve the auto-flush count.
+            pipeline.last_run_ops = (!weak_sync && !may_defer && single_op->is_op(op_ids::empty()))
+                ? prev_last_run_ops : int64(Op::number_of_created_ops);
             return;
         }
     }
@@ -826,6 +1030,10 @@ void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync, boo
             state.reset();
         });
         pipeline.last_run_ops = Op::number_of_created_ops;
+        return;
+    }
+    if (defer_only) {
+        pipeline.last_run_ops = prev_last_run_ops;
         return;
     }
     run_exec_plan(*this, plan, fused_op, vars, device_sync, entry_device);

@@ -80,4 +80,31 @@ PyObject* lt_linear_act_build(PyObject* x, PyObject* weight, PyObject* bias,
 // @pyjt(_group_norm_rocm_build)
 PyObject* group_norm_rocm_build(PyObject* source, PyObject* weight, PyObject* bias, int64 groups, double eps, const string& act);
 
+// Native C++ ACL fast paths shared between torch-frontend `Module.__call__`
+// and native `jittor.nn` functionals. Each returns `None` on decline (never
+// raises) and enforces live registry-epoch, monkeypatch, placement, dtype,
+// Ascend310*, AMP, and autograd/hook invariants.
+// @pyjt(_acl_fast_linear)
+PyObject* acl_fast_linear(PyObject* x, PyObject* weight, PyObject* bias);
+
+// @pyjt(_acl_fast_conv2d)
+PyObject* acl_fast_conv2d(PyObject* x, PyObject* weight, PyObject* bias,
+                          PyObject* stride, PyObject* padding,
+                          PyObject* dilation, int64 groups);
+
+// @pyjt(_acl_fast_layer_norm)
+PyObject* acl_fast_layer_norm(PyObject* x, PyObject* normalized_shape,
+                              PyObject* weight, PyObject* bias, double eps);
+
+// @pyjt(_acl_fast_relu)
+PyObject* acl_fast_relu(PyObject* x);
+
+// @pyjt(_acl_fast_gelu)
+PyObject* acl_fast_gelu(PyObject* x, PyObject* approximate);
+
+// @pyjt(_acl_fast_max_pool2d)
+PyObject* acl_fast_max_pool2d(PyObject* x, PyObject* kernel_size,
+                              PyObject* stride, PyObject* padding,
+                              bool ceil_mode, bool return_indices);
+
 } // namespace jittor

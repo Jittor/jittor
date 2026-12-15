@@ -12,7 +12,7 @@
 import math
 import numpy as np
 from .base import Distribution
-from ._utils import (_bshape, _full_shape, _as_var, _lgamma, _digamma, _LOG2PI)
+from ._utils import (_bshape, _full_shape, _broadcast_var, _as_var, _lgamma, _digamma, _LOG2PI)
 
 
 class Normal(Distribution):
@@ -56,28 +56,33 @@ class Normal(Distribution):
         import jittor as jt
         return self.mu + self.sigma * math.sqrt(2.0) * jt.erfinv(2.0 * value - 1.0)
 
+    def _broadcast_param(self, value):
+        if not self.batch_shape:
+            return value
+        return _broadcast_var(value, self.batch_shape)
+
     def entropy(self):
         import jittor as jt
-        ent = 0.5 + 0.5 * np.log(2 * np.pi) + jt.safe_log(self.sigma)
+        ent = 0.5 + 0.5 * np.log(2 * np.pi) + jt.safe_log(self._broadcast_param(self.sigma))
         if isinstance(ent, jt.Var) and tuple(ent.shape) != tuple(self.batch_shape):
-            ent = jt.broadcast(ent, self.batch_shape)
+            ent = _broadcast_var(ent, self.batch_shape)
         return ent
 
     @property
     def mode(self):
-        return self.mu
+        return self._broadcast_param(self.mu)
 
     @property
     def mean(self):
-        return self.mu
+        return self._broadcast_param(self.mu)
 
     @property
     def variance(self):
-        return self.sigma ** 2
+        return self._broadcast_param(self.sigma) ** 2
 
     @property
     def stddev(self):
-        return self.sigma
+        return self._broadcast_param(self.sigma)
 
     def expand(self, batch_shape, _instance=None):
         import jittor as jt
@@ -177,11 +182,15 @@ class GammaDistribution(Distribution):
 
     def _sample_impl(self, shape):
         from jittor.math_util.gamma import sample_gamma
-        return sample_gamma(self.concentration, shape)
+        return sample_gamma(self.concentration, shape) / self.rate
 
     def cdf(self, value):
-        from jittor import lgamma, igamma
-        return igamma(self.concentration, value)
+        import jittor as jt
+        from jittor import igamma
+        scaled = self.rate * value
+        if not isinstance(scaled, jt.Var):
+            scaled = jt.array(scaled, dtype="float32")
+        return igamma(self.concentration, scaled)
 
     def log_prob(self, value):
         import jittor as jt
@@ -193,7 +202,11 @@ class GammaDistribution(Distribution):
         return self.concentration / self.rate
 
     def mode(self):
-        return np.minimum((self.concentration - 1) / self.rate, 1)
+        import jittor as jt
+        val = (self.concentration - 1) / self.rate
+        if isinstance(val, jt.Var):
+            return jt.maximum(val, 0.0)
+        return np.maximum(val, 0.0)
 
     def variance(self):
         return self.concentration / (self.rate * self.rate)
@@ -306,7 +319,10 @@ class Beta(Distribution):
         denom = a + b - 2.0
         safe_denom = jt.ternary(denom > 0, denom, jt.ones_like(denom))
         interior = (a - 1.0) / safe_denom
-        return jt.ternary((a > 1.0) & (b > 1.0), interior, jt.full_like(interior, float("nan")))
+        res = jt.full_like(interior, float("nan"))
+        res = jt.ternary((a > 1.0) & (b <= 1.0), jt.ones_like(interior), res)
+        res = jt.ternary((a <= 1.0) & (b > 1.0), jt.zeros_like(interior), res)
+        return jt.ternary((a > 1.0) & (b > 1.0), interior, res)
 
     @property
     def variance(self):

@@ -25,7 +25,6 @@ namespace jittor {
 
 static auto make_number = op_constructor<VarPtr, float, Var*>("number");
 static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
-static auto make_empty = op_constructor<VarPtr, NanoVector, NanoString>("empty");
 static auto make_setitem = op_constructor<VarPtr, Var*, VarSlices&&, Var*, NanoString>("setitem");
 static auto make_reindex = op_constructor<VarPtr, Var*, NanoVector, vector<string>&&, float64, vector<string>&&, vector<Var*>&&>("reindex");
 
@@ -429,9 +428,9 @@ void GetitemOp::grads(Var** dout, VarPtr* dins) {
     VarPtr y = dout[0];
     if (!x) {
         auto in = inputs().front();
-        // Subsequent slices in this chain accumulate with ns_add (dout[1] != nullptr),
-        // so the base buffer must be zero-initialized rather than left uninitialized
-        // via make_empty even when ns.data marks the final split slice.
+        // Zero-initialize whenever allocating a fresh accumulator: earlier
+        // split stages accumulate via ns_add when dout[1] is present, so
+        // leaving uninitialized memory via make_empty would corrupt them.
         x = make_number(0, in);
     }
     if (!y) {

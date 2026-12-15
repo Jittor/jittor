@@ -8,6 +8,7 @@
 #include "core/common.h"
 #include "core/op.h"
 #include "acl_jittor.h"
+#include "acl_runtime.h"
 #include "ops/composite/random_op.h"
 #include "ops/reduce_op.h"
 #include "ops/binary_op.h"
@@ -38,10 +39,37 @@ namespace jittor
         // another runner's executeOp therefore holds a different block.
         constexpr size_t kMaxPooledScratch = 32;
 
+        void destroy_scratch(AclRunnerScratch *scratch) noexcept
+        {
+            if (!scratch)
+                return;
+            if (acl_backend_is_alive())
+            {
+                for (aclTensor *desc : scratch->descriptors)
+                {
+                    if (desc)
+                        aclDestroyTensor(desc);
+                }
+            }
+            scratch->descriptors.clear();
+            delete scratch;
+        }
+
+        struct ThreadScratchPool
+        {
+            std::vector<AclRunnerScratch *> pool;
+            ~ThreadScratchPool()
+            {
+                for (AclRunnerScratch *scratch : pool)
+                    destroy_scratch(scratch);
+                pool.clear();
+            }
+        };
+
         std::vector<AclRunnerScratch *> &scratch_pool()
         {
-            static thread_local std::vector<AclRunnerScratch *> pool;
-            return pool;
+            static thread_local ThreadScratchPool holder;
+            return holder.pool;
         }
     }
 
@@ -67,14 +95,14 @@ namespace jittor
             auto &pool = scratch_pool();
             if (pool.size() >= kMaxPooledScratch)
             {
-                delete scratch;
+                destroy_scratch(scratch);
                 return;
             }
             pool.push_back(scratch);
         }
         catch (...)
         {
-            delete scratch;
+            destroy_scratch(scratch);
         }
     }
 
@@ -84,8 +112,8 @@ namespace jittor
     // the `array` op wrote.
     static inline bool is_scalar_expansion(Var *v)
     {
-        return v && v->num > 1 && !v->is_contiguous() &&
-               v->storage_span_bytes() == v->dsize();
+        return v && ((v->num > 1 && !v->is_contiguous() && v->storage_span_bytes() == v->dsize())
+                     || (v->num == 1 && v->is_contiguous() && v->shape.size() == 0));
     }
 
     // Common functionality for adding input/output variables
@@ -167,10 +195,9 @@ namespace jittor
         {
             inputTensors[idx] = nullptr;
             // A collapsed input is described as a contiguous one-element
-            // tensor, so it must not carry the expanded var as its storage --
-            // apply_storage_strides would put the stride-0 view back.
-            const bool collapsed = inputShapes[idx].size() == 1 && inputShapes[idx][0] == 1
-                                   && in_[idx]->num > 1;
+            // tensor, so it must not carry the expanded/rank-0 var as its
+            // storage -- apply_storage_strides expects matching logical rank.
+            const bool collapsed = collapse && is_scalar_expansion(in_[idx]);
             auto ret = AcquireAclTensor(scratch->descriptors, inputShapes[idx], in_[idx]->mem_ptr, in_[idx]->size, get_dtype(in_[idx]->dtype()), &inputTensors[idx], use_nchw, (collapsed || flattened) ? nullptr : in_[idx]);
             if (ret != ACL_SUCCESS) LOGf << name << ": input tensor creation failed. ERROR:" << ret;
         }
@@ -251,7 +278,7 @@ namespace jittor
     }
 
     void BaseOpRunner::launch(aclnnStatus workspace_ret,
-                              const AclExecuteLauncher &launcher,
+                              AclExecuteLauncher launcher,
                               bool synchronize)
     {
         checkRet(workspace_ret);

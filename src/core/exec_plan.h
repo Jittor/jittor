@@ -28,13 +28,21 @@ struct PlanScratch {
     vector<int> readers, read_by;
     vector<char> done, fusible;
     vector<pair<int64,int64>> ready;
+    vector<int> terminal_ready;
     vector<int> subgraph, sharegraph, sharegraph_q, shared_id;
+    vector<uint8_t> var_has_control_consumer;
     // count_fuse
     vector<int> father, fuse_level, fuse_queue, unvisited_consumers, group_size;
     vector<BackendId> op_backend;
     vector<char> op_scalar;
     vector<int8_t> op_scalar_rank, op_tiny_numel;
     vector<char> forced_material, half_union, bounded;
+    vector<int> gm_head, gm_tail, gm_next;
+    vector<int> fuser_seen, fuser_stack, fuser_component, fuser_topo;
+    vector<int> fuser_fwd_groups, fuser_bwd_groups, fuser_merged_vals;
+    vector<char> fuser_tree;
+    vector<int> fuser_tree_sinks;
+    vector<pair<int, Var*>> fuser_children;
     // schedule_hold_release
     vector<int> last_use;
 };
@@ -111,6 +119,10 @@ struct ExecPlan {
     // node again, which is all the hold was protecting.
     VarPtrBatch* batch_hold = nullptr;
     vector<vector<int>> release_after;
+    // Bytes of `release_after[rid]` that are actually reclaimable when the
+    // batch's pending hold drops (neither pinned by backward liveness nor by a
+    // live Python holder), computed on the main thread before async handoff.
+    vector<int64> release_bytes;
     // ops.size(), kept because the Runner reports it after `ops` has been
     // consumed.
     int op_num = 0;

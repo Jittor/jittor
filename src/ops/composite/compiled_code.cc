@@ -59,12 +59,14 @@ struct PyInputKeepAlive {
 static auto make_code_prepared_single = op_constructor<
     VarPtr, NanoVector, NanoString, vector<Var*>&&,
     const string*, const string*, CodeScalars&&, DataMap&&, string&&,
-    std::shared_ptr<CodeEntrySlot>, vector<string>&&, string&&, vector<string>&&, string&&>("code");
+    std::shared_ptr<CodeEntrySlot>, vector<string>&&, string&&, vector<string>&&, string&&,
+    std::shared_ptr<CodeGradCache>, std::shared_ptr<const DataMap>>("code");
 
 static auto make_code_prepared_multi = op_constructor<
     vector<VarPtr>, vector<NanoVector>&&, vector<NanoString>&&, vector<Var*>&&,
     const string*, const string*, CodeScalars&&, DataMap&&, string&&,
-    std::shared_ptr<CodeEntrySlot>, vector<string>&&, string&&, vector<string>&&, string&&>("code");
+    std::shared_ptr<CodeEntrySlot>, vector<string>&&, string&&, vector<string>&&, string&&,
+    std::shared_ptr<CodeGradCache>, std::shared_ptr<const DataMap>>("code");
 
 std::atomic<int64> g_py_src_cache_hits{0};
 std::atomic<int64> g_py_src_cache_misses{0};
@@ -330,13 +332,12 @@ static int infer_target_backend_tag(const vector<Var*>& inputs, bool has_cuda_sr
 struct CompiledCodeImpl {
     const string* cpu_token = nullptr;
     const string* cuda_token = nullptr;
-    string cpu_header;
-    string cuda_header;
-    vector<string> cpu_grad_src;
-    vector<string> cuda_grad_src;
     vector<string> scalar_names;
     string backend;
     bool multi_grad = false;
+    bool default_has_order_writes = false;
+    std::shared_ptr<const DataMap> default_data_ptr;
+    std::shared_ptr<CodeGradCache> grad_cache;
 
     static constexpr size_t kMaxCachedSigs = 16;
     struct SigCacheEntry {
@@ -449,12 +450,30 @@ static PyObject* compiled_code_call_impl(
     }
 
     DataMap data;
-    if (!parse_data_dict(data_obj, data)) {
-        PyErr_SetString(PyExc_TypeError, "CompiledCodeHandle data must be a dict[str, float]");
-        return nullptr;
-    }
-    if (impl->multi_grad && !data.count("multi_grad")) {
-        data["multi_grad"] = 1.0;
+    std::shared_ptr<const DataMap> shared_data;
+    bool can_use_slot = !impl->default_has_order_writes;
+    if (data_obj && data_obj != Py_None) {
+        if (impl->default_data_ptr) {
+            data = *impl->default_data_ptr;
+        }
+        DataMap override_data;
+        if (!parse_data_dict(data_obj, override_data)) {
+            PyErr_SetString(PyExc_TypeError, "CompiledCodeHandle data must be a dict[str, float]");
+            return nullptr;
+        }
+        for (auto& kv : override_data) {
+            data[kv.first] = kv.second;
+        }
+        if (impl->multi_grad && !data.count("multi_grad")) {
+            data["multi_grad"] = 1.0;
+        }
+        can_use_slot = !data.count("_order_prepared_storage_writes");
+    } else if (impl->backend == "acl") {
+        shared_data = impl->default_data_ptr;
+    } else if (impl->default_data_ptr) {
+        // Non-ACL user kernels may read/write `data["k"]` (non-const), so give
+        // each CodeOp its own mutable DataMap copy rather than aliasing shared_data.
+        data = *impl->default_data_ptr;
     }
 
     try {
@@ -467,7 +486,6 @@ static PyObject* compiled_code_call_impl(
         const int btag = infer_target_backend_tag(inputs, impl->cuda_token != nullptr);
         const int mtag = (btag != static_cast<int>(BackendId::Cpu))
             ? current_code_math_policy_tag() : 0;
-        const bool can_use_slot = data.empty();
 
         if (is_single_shape_and_dtype(shape_obj, dtype_obj)) {
             NanoVector shape = from_py_object<NanoVector>(shape_obj);
@@ -482,9 +500,7 @@ static PyObject* compiled_code_call_impl(
                 move(shape), dtype, move(inputs),
                 impl->cpu_token, impl->cuda_token,
                 move(scalars), move(data), string(impl->backend),
-                move(slot),
-                vector<string>(impl->cpu_grad_src), string(impl->cpu_header),
-                vector<string>(impl->cuda_grad_src), string(impl->cuda_header));
+                move(slot), {}, "", {}, "", impl->grad_cache, move(shared_data));
             return to_py_object<VarHolder*>(new VarHolder(move(out)));
         }
 
@@ -505,9 +521,7 @@ static PyObject* compiled_code_call_impl(
             move(shapes), move(dtypes), move(inputs),
             impl->cpu_token, impl->cuda_token,
             move(scalars), move(data), string(impl->backend),
-            move(slot),
-            vector<string>(impl->cpu_grad_src), string(impl->cpu_header),
-            vector<string>(impl->cuda_grad_src), string(impl->cuda_header));
+            move(slot), {}, "", {}, "", impl->grad_cache, move(shared_data));
         return to_py_object<vector_to_tuple<VarHolder*>>(make_vh_vector(move(outs)));
     } catch (const std::exception& e) {
         if (!PyErr_Occurred()) PyErr_SetString(python_error_class(e), e.what());
@@ -739,9 +753,10 @@ static PyObject* fast_code_vectorcall(
         if (!bp) { PyErr_Clear(); return fallback(); }
         backend_str.assign(bp, static_cast<size_t>(blen));
         // Prepared CodeOp carries the explicit backend through unchanged.
-        // ROCm providers use backend="rocm" to reject cross-backend execution;
-        // that must not force them through the string-copying legacy overload.
-        if (!backend_str.empty() && backend_str != "cuda" && backend_str != "rocm")
+        // ROCm and ACL providers use explicit backend tags to reject cross-backend
+        // execution; that must not force them through the string-copying legacy overload.
+        if (!backend_str.empty() && backend_str != "cuda"
+                && backend_str != "rocm" && backend_str != "acl")
             return fallback();
     }
 
@@ -786,13 +801,13 @@ static PyObject* fast_code_vectorcall(
             VarPtr out = make_code_prepared_single(
                 move(shape), dtype, move(inputs),
                 nullptr, tok, CodeScalars{}, move(data), move(backend_str),
-                nullptr, {}, "", {}, "");
+                nullptr, {}, "", {}, "", nullptr, nullptr);
             return to_py_object<VarHolder*>(new VarHolder(move(out)));
         }
         vector<VarPtr> outs = make_code_prepared_multi(
             move(multi_shapes), move(multi_dtypes), move(inputs),
             nullptr, tok, CodeScalars{}, move(data), move(backend_str),
-            nullptr, {}, "", {}, "");
+            nullptr, {}, "", {}, "", nullptr, nullptr);
         return to_py_object<vector_to_tuple<VarHolder*>>(make_vh_vector(move(outs)));
     } catch (const std::exception& e) {
         if (!PyErr_Occurred()) PyErr_SetString(python_error_class(e), e.what());
@@ -856,7 +871,8 @@ PyObject* make_compiled_code(
     vector<string>&& cuda_grad_src,
     vector<string>&& scalar_names,
     const string& backend,
-    bool multi_grad
+    bool multi_grad,
+    PyObject* default_data
 ) {
     USER_CHECK(!cpu_src.empty() || !cuda_src.empty())
         << "compile_code requires at least one of cpu_src or cuda_src";
@@ -870,11 +886,23 @@ PyObject* make_compiled_code(
     if (!ensure_types_ready()) return nullptr;
 
     auto impl = std::make_unique<CompiledCodeImpl>();
-    impl->cpu_header = cpu_header;
-    impl->cuda_header = cuda_header;
     impl->scalar_names = scalar_names;
     impl->backend = backend;
     impl->multi_grad = multi_grad;
+    DataMap parsed_default;
+    if (default_data && default_data != Py_None) {
+        if (!parse_data_dict(default_data, parsed_default)) {
+            PyErr_SetString(PyExc_TypeError, "compile_code default_data must be a dict[str, float]");
+            return nullptr;
+        }
+    }
+    if (multi_grad && !parsed_default.count("multi_grad")) {
+        parsed_default["multi_grad"] = 1.0;
+    }
+    if (!parsed_default.empty()) {
+        impl->default_has_order_writes = parsed_default.count("_order_prepared_storage_writes") != 0;
+        impl->default_data_ptr = std::make_shared<DataMap>(move(parsed_default));
+    }
 
     if (!cpu_src.empty()) {
         string eff_cpu = inject_scalar_bindings(cpu_src, impl->scalar_names);
@@ -884,13 +912,37 @@ PyObject* make_compiled_code(
         string eff_cuda = inject_scalar_bindings(cuda_src, impl->scalar_names);
         impl->cuda_token = &code_source_token(cuda_header, eff_cuda);
     }
-    impl->cpu_grad_src.reserve(cpu_grad_src.size());
-    for (const auto& g : cpu_grad_src) {
-        impl->cpu_grad_src.push_back(inject_scalar_bindings(g, impl->scalar_names));
-    }
-    impl->cuda_grad_src.reserve(cuda_grad_src.size());
-    for (const auto& g : cuda_grad_src) {
-        impl->cuda_grad_src.push_back(inject_scalar_bindings(g, impl->scalar_names));
+    if (!cpu_grad_src.empty() || !cuda_grad_src.empty()) {
+        auto gcache = std::make_shared<CodeGradCache>();
+        gcache->cpu_header = cpu_header;
+        gcache->cuda_header = cuda_header;
+        gcache->cpu_grad_src.reserve(cpu_grad_src.size());
+        for (const auto& g : cpu_grad_src) {
+            gcache->cpu_grad_src.push_back(inject_scalar_bindings(g, impl->scalar_names));
+        }
+        gcache->cuda_grad_src.reserve(cuda_grad_src.size());
+        for (const auto& g : cuda_grad_src) {
+            gcache->cuda_grad_src.push_back(inject_scalar_bindings(g, impl->scalar_names));
+        }
+        gcache->forward_default_data = impl->default_data_ptr;
+        if (impl->default_data_ptr) {
+            auto sg = std::make_shared<DataMap>(*impl->default_data_ptr);
+            (*sg)["code_backward"] = 1;
+            gcache->single_grad_data = move(sg);
+
+            auto mg = std::make_shared<DataMap>(*impl->default_data_ptr);
+            mg->erase("multi_grad");
+            mg->erase("multi_grad_output");
+            mg->erase("multi_grad_input_count");
+            (*mg)["code_backward"] = 1;
+            gcache->multi_grad_data = move(mg);
+        } else {
+            auto bg = std::make_shared<DataMap>();
+            (*bg)["code_backward"] = 1;
+            gcache->single_grad_data = bg;
+            gcache->multi_grad_data = bg;
+        }
+        impl->grad_cache = move(gcache);
     }
 
     auto* obj = PyObject_New(CompiledCodeObject, &CompiledCodeType);

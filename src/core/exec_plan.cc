@@ -45,6 +45,7 @@ void ExecPlan::clear() {
     // Kept as vectors: `schedule_hold_release` resizes this to the batch's
     // segment count and clears each one it keeps.
     for (auto& segment : release_after) segment.clear();
+    release_bytes.clear();
     op_num = 0;
     start_var_num = 0;
     var_fused.clear();
@@ -525,7 +526,8 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
             return true;
         };
         int preferred = -1;
-        vector<int> terminal_ready;
+        vector<int>& terminal_ready = scratch.terminal_ready;
+        terminal_ready.clear();
         #endif
         #ifdef JT_bfs_executor
         for (uint s=0; s<queue.size(); s++)
@@ -623,7 +625,7 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
         vector<int>& sharegraph_q = scratch.sharegraph_q;
         sharegraph_q.reserve(16);
         vector<int>& shared_id = refill(scratch.shared_id, op_num, -1);
-        vector<uint8_t> var_has_control_consumer(var_num, 0);
+        vector<uint8_t>& var_has_control_consumer = refill(scratch.var_has_control_consumer, var_num, (uint8_t)0);
         for (int i = 0; i < op_num; ++i)
             for (int k = in_begin[i]; k < in_begin[i + 1]; ++k)
                 if (plan.op_inputs[k].second < 0 && in_var[k] >= 0)

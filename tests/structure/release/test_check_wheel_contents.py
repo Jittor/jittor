@@ -80,6 +80,21 @@ class TestWheelContents(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("torch/__init__.py", errors)
 
+    def test_compat_profile_rejects_leaked_tests_and_missing_deploy_module(self):
+        members = dict.fromkeys(checker.COMPAT_REQUIRED_MEMBERS, b"resource\n")
+        members["jittor/compat/tests/test_leak.py"] = b"assert True\n"
+        leaked = self._wheel("compat-leaked-tests.whl", members)
+        status, _stdout, errors = self._run(["audit", leaked, "--profile", "compat"])
+        self.assertEqual(status, 1)
+        self.assertIn("jittor/compat/tests/test_leak.py", errors)
+
+        missing = dict.fromkeys(checker.COMPAT_REQUIRED_MEMBERS, b"resource\n")
+        del missing["jittor/compat/shim/deploy.py"]
+        incomplete = self._wheel("compat-missing-deploy.whl", missing)
+        status, _stdout, errors = self._run(["audit", incomplete, "--profile", "compat"])
+        self.assertEqual(status, 1)
+        self.assertIn("jittor/compat/shim/deploy.py", errors)
+
     def test_repository_default_policy_is_the_clean_final_baseline(self):
         self.assertEqual(checker.DEFAULT_BASELINE.name, "wheel-contents-final.txt")
         self.assertEqual(

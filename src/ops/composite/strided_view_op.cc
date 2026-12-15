@@ -228,7 +228,7 @@ void StridedViewOp::infer_shape() {
             if (shape[i] > 1) hi += (shape[i] - 1) * strides[i];
         }
         int64 elem_bytes = static_cast<int64>(x->dsize());
-        int64 x_offset_bytes = static_cast<int64>(x->storage_offset_bytes);
+        int64 x_offset_bytes = static_cast<int64>(x->current_storage_offset_bytes());
         int64 max_elems = allocation_numel >= 0
             ? allocation_numel
             : static_cast<int64>(x->storage_span_bytes() / x->dsize());

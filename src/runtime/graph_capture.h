@@ -4,6 +4,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #pragma once
+#include <atomic>
 #include "core/common.h"
 #include "core/var_holder.h"
 
@@ -177,6 +178,8 @@ bool graph_capture_launches_nothing(Op* op);
 /// executor sets the second, and `graph_capture_end` refuses such a recording.
 EXTERN_LIB bool graph_capture_recording;
 EXTERN_LIB bool graph_capture_saw_host_work;
+EXTERN_LIB std::atomic<uint64> graph_external_cache_invalidation_gen;
+EXTERN_LIB bool graph_capture_used_external_cache;
 
 /**
     Refuse the open recording, saying why. Like setting

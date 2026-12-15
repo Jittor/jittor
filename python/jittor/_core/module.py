@@ -10,6 +10,7 @@ from builtins import int as ori_int
 import jittor_core as _jittor_core
 from jittor_core import Var, ops
 _TRY_COLLECT_MODULE_PARAMS = getattr(_jittor_core, "_try_collect_module_params", None)
+_FLUSH_AT_MODULE_BOUNDARY = getattr(_jittor_core, "_flush_at_module_boundary", None)
 from .hooks import _ModuleBackwardHooks, _RemovableHandle, grad_hooker
 
 #: jittor's flags object and the automatic-replay policy, bound on first use.
@@ -17,6 +18,8 @@ from .hooks import _ModuleBackwardHooks, _RemovableHandle, grad_hooker
 #: can be imported at the top.
 _FLAGS = None
 _auto_replay_for = None
+_try_fast_auto_replay = None
+_NO_AUTO_FAST = None
 
 
 class _ModuleCallState:
@@ -445,27 +448,49 @@ class Module:
         # submodule -- 56 of the 57 module calls in an 8-layer transformer
         # forward -- and it has to stay one attribute read and a jump.
         if _CALL_STATE.depth:
-            return self._dispatch_call(*args, **kw)
+            res = self._dispatch_call(*args, **kw)
+            flush = _FLUSH_AT_MODULE_BOUNDARY
+            flags = _FLAGS
+            if (
+                flush is not None
+                and flags is not None
+                and flags.async_execution
+                and flags.use_cuda
+            ):
+                flush()
+            return res
         flags = _FLAGS
         if flags is None:
             # Bound on first use, not imported at the top: this module is
             # imported while jittor itself is still being built up.
             import jittor
             flags = globals()["_FLAGS"] = jittor.flags
-            globals()["_auto_replay_for"] = \
-                __import__("jittor._runtime.graph_replay", fromlist=["x"]).auto_replay_for
+            gr_mod = __import__("jittor._runtime.graph_replay", fromlist=["x"])
+            globals()["_auto_replay_for"] = gr_mod.auto_replay_for
+            globals()["_try_fast_auto_replay"] = gr_mod.try_fast_auto_replay
+            globals()["_NO_AUTO_FAST"] = gr_mod._NO_AUTO_FAST
         # The depth is kept with the policy off too: submodules at depth 1
         # are what the native module call takes without the Python dispatch
         # (see `shortcut` in py_module_call.cc), and with the depth left at 0
         # every one of BERT-base's 218 module calls went through it: its
         # inference graph took 4.1 ms of host time to build, 3.6 with the
         # depth kept.
-        replay = _auto_replay_for(self, args, kw) if flags.auto_graph_replay else None
+        if flags.auto_graph_replay:
+            fast_res = _try_fast_auto_replay(self, args, kw)
+            if fast_res is not _NO_AUTO_FAST:
+                return fast_res
+            replay = _auto_replay_for(self, args, kw)
+        else:
+            replay = None
         _CALL_STATE.depth = 1
         try:
             if replay is not None:
                 return replay(*args, **kw)
-            return self._dispatch_call(*args, **kw)
+            res = self._dispatch_call(*args, **kw)
+            flush = _FLUSH_AT_MODULE_BOUNDARY
+            if flush is not None and flags.async_execution and flags.use_cuda:
+                flush()
+            return res
         finally:
             _CALL_STATE.depth = 0
 

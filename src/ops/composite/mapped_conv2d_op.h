@@ -1,0 +1,31 @@
+// ***************************************************************
+// Copyright (c) 2026 Jittor. All Rights Reserved.
+// This file is subject to the terms and conditions defined in
+// file 'LICENSE.txt', which is part of this source code package.
+// ***************************************************************
+#pragma once
+#include "core/op.h"
+
+namespace jittor {
+
+// Native accelerator 2-D / 3-D convolution with optional bias and joint
+// backward (`MappedConv2dBwdOp`) via `OpFlags::_grads`.
+struct MappedConv2dOp : Op {
+    static constexpr uint32 backend_mask = OpBackendAccelerator;
+    Var* x, * weight, * y;
+    vector<Var*> bias;
+    NanoVector stride;
+    NanoVector padding;
+    NanoVector dilation;
+    int groups;
+    bool allow_reduced_precision;
+
+    MappedConv2dOp(Var* x, Var* weight, vector<Var*>&& bias, NanoVector stride, NanoVector padding, NanoVector dilation, int groups=1, bool allow_reduced_precision=false);
+
+    const char* name() const override { return "mapped_conv2d"; }
+    void grads(Var** douts, VarPtr* dins) override;
+    void infer_shape() override;
+    DECLARE_jit_run;
+};
+
+} // jittor
