@@ -95,63 +95,28 @@ class _GraphPool:
         self._release = weakref.finalize(self, _core._graph_pool_release, self.handle)
 
 
-_CUDA_MEM_GET_INFO = [None]
-
-
-def _query_cuda_driver_mem_info():
-    fn = _CUDA_MEM_GET_INFO[0]
-    if fn is None:
-        fn = False
-        try:
-            import ctypes
-            lib = None
-            for name in (None, "libcudart.so", "libcudart.so.13", "libcudart.so.12", "libcudart.so.11.0"):
-                try:
-                    cand = ctypes.CDLL(name)
-                    if hasattr(cand, "cudaMemGetInfo"):
-                        lib = cand
-                        break
-                except OSError:
-                    continue
-            if lib is not None:
-                lib.cudaMemGetInfo.argtypes = [
-                    ctypes.POINTER(ctypes.c_size_t),
-                    ctypes.POINTER(ctypes.c_size_t),
-                ]
-                lib.cudaMemGetInfo.restype = ctypes.c_int
-
-                def _call(_lib=lib, _ct=ctypes):
-                    free_v, total_v = _ct.c_size_t(0), _ct.c_size_t(0)
-                    if _lib.cudaMemGetInfo(_ct.byref(free_v), _ct.byref(total_v)) != 0:
-                        return None
-                    return int(free_v.value), int(total_v.value)
-
-                fn = _call
-        except (OSError, AttributeError, ImportError):
-            fn = False
-        _CUDA_MEM_GET_INFO[0] = fn
-    return fn() if fn else None
-
-
 def _cuda_free_and_total_bytes():
+    """Return ``(available_bytes, total_bytes)`` for the active CUDA device,
+    or ``(None, None)`` when CUDA is disabled or driver telemetry is unavailable.
+
+    ``available_bytes`` is driver-reported free VRAM plus cached-but-unused bytes
+    held by Jittor's globally reusable SFRL allocators on the active device;
+    private ``GraphPool`` allocators and pinned pools are excluded so private
+    graph pool reservations are never miscounted as globally free VRAM.
+    """
     if not jt.flags.use_cuda:
-        return 0, 0
+        return None, None
     dev = int(_core.current_device())
-    jittor_reserved = int(_core.device_memory_reserved(dev))
-    jittor_used = int(_core.device_memory_used(dev))
-    driver = _query_cuda_driver_mem_info()
-    if driver is not None and driver[1] > 0:
-        driver_free, total = driver
-        # Unused cached blocks inside Jittor's own allocator are reusable by Jittor.
-        reclaimable = max(0, jittor_reserved - jittor_used)
-        avail = min(total - jittor_used, driver_free + reclaimable)
-        return max(0, avail), total
-    info = _core.get_mem_info()
-    total = int(info.total_cuda_ram)
+    info = _core._device_driver_mem_info(dev)
+    if len(info) != 2:
+        return None, None
+    driver_free = max(0, int(info[0]))
+    total = int(info[1])
     if total <= 0:
-        return 0, 0
-    reserved = max(jittor_reserved, int(info.total_cuda_used))
-    return max(0, total - reserved), total
+        return None, None
+    reclaimable = max(0, int(_core._device_global_unused_memory(dev)))
+    avail = max(0, min(total, driver_free + reclaimable))
+    return avail, total
 
 
 def _function_pool(fn):
@@ -1605,15 +1570,23 @@ class StepCapture:
                 if not inplace:
                     old._copy_into(new, False)
 
+    def _refuse_if_over_budget(self, cap):
+        limit = self._max_retained_bytes
+        if limit and cap.graph_bytes > limit:
+            # Replays through the executor free as they go; a recording or
+            # private graph pool would keep it alive for the capture's lifetime.
+            self._pool = None
+            if self._graph_refused is None:
+                self._graph_refused = (
+                    "a recording would keep %.1f MiB alive, over the %.1f MiB allowed"
+                    % (cap.graph_bytes / 2**20, limit / 2**20))
+            return True
+        return False
+
     def _record_cuda_graph(self, cap):
         """Record one replay -- the step and its write-backs -- as a device graph."""
         limit = self._max_retained_bytes
-        if limit and cap.graph_bytes > limit:
-            # Replays through the executor free as they go; a recording would
-            # keep all of it, for as long as the capture lives.
-            self._graph_refused = (
-                "a recording would keep %.1f MiB alive, over the %.1f MiB allowed"
-                % (cap.graph_bytes / 2**20, limit / 2**20))
+        if self._refuse_if_over_budget(cap):
             return
         if not _core.graph_capture_supported():
             self._graph_refused = "this build cannot record device graphs"
@@ -1729,10 +1702,10 @@ class StepCapture:
         _core.graph_bind_leaves(handle, cap.roots)
 
     def _replay(self, cap, args, kwargs):
-        limit = self._max_retained_bytes
-        if (self._pool is None and self._graph_refused is None
-                and not (limit and cap.graph_bytes > limit)
-                and not cap.frozen_random and jt.flags.use_cuda
+        if (self._refuse_if_over_budget(cap) or cap.frozen_random
+                or self._graph_refused is not None):
+            self._pool = None
+        elif (self._pool is None and jt.flags.use_cuda
                 and _core.graph_capture_supported()):
             # Eager warmup and capture allocated scratch in the default device
             # pool; reclaim its idle cached segments before entering a private
@@ -2017,17 +1990,23 @@ class StepCapture:
                 self._seen = signature
                 self._internal_no_grad = False
                 if jt.flags.no_grad and jt.flags.use_cuda and self._graph_refused is None:
+                    inputs = _input_vars((args, kwargs), [])
+                    limit = self._max_retained_bytes
+                    input_bytes = sum(
+                        int(v.numel()) * _element_size(v.dtype) for v in inputs
+                    )
                     # When ample GPU memory is free before the first eager step,
                     # create the function's private graph pool now while the
                     # default allocator has no idle eager scratch segments to
                     # cudaFree (avoiding multi-second gc_all stalls on replay 1).
-                    if self._pool is None and _core.graph_capture_supported():
+                    if (self._pool is None and _core.graph_capture_supported()
+                            and not (limit and input_bytes > limit)):
                         free_bytes, total_bytes = _cuda_free_and_total_bytes()
-                        if free_bytes >= max(8 << 30, (total_bytes * 9) // 20):
+                        if (free_bytes is not None and total_bytes is not None
+                                and free_bytes >= max(8 << 30, (total_bytes * 9) // 20)):
                             self._pool = _function_pool(self._fn)
                     from jittor.nn.functional._parallel_linear import parallel_linear_scope
                     from jittor.backends.cuda.kernels.cublas.lt_linear_cuda import _GATED_DISCOVERY
-                    inputs = _input_vars((args, kwargs), [])
                     discovery = _make_capture_linear_discovery(inputs)
                     gated_pairs = []
                     gated_token = _GATED_DISCOVERY.set(gated_pairs)
@@ -2057,8 +2036,12 @@ class StepCapture:
             cap, result = self._capture_now(args, kwargs)
             self.stats["captured"] += 1
             if cap is None:
+                self._pool = None
                 self.stats["eager"] += 1
                 return result
+            if (self._refuse_if_over_budget(cap) or cap.frozen_random
+                    or self._graph_refused is not None):
+                self._pool = None
             self._capture = cap
             self._record_at = self.stats["replayed"] + self._record_delay
             return result
@@ -2311,12 +2294,29 @@ def _make_capture_linear_discovery(inputs):
 def _make_capture_packed_linears(groups, fp32_nn_candidates, max_retained_bytes, reserved_bytes=0):
     from jittor._core.dtypes import dtype_name
     from jittor._runtime.dispatch import dispatch_context
-    from jittor.nn.functional._parallel_linear import PackedLinears, _signature, _version
+    from jittor.nn.functional._parallel_linear import (
+        PackedLinears,
+        _packed_group_bytes,
+        _signature,
+        _version,
+    )
+
+    def _pack_bytes(pack):
+        weights, bias, _, dtype, _, _, _ = pack
+        elem = 4 if dtype == "float32" else 2
+        total = int(weights.numel()) * elem
+        if bias is not None:
+            total += int(bias.numel()) * elem
+        return total
 
     class _CapturePackedLinears(PackedLinears):
         def __init__(self, grp, nn_cands, max_bytes, res_bytes=0):
             free_bytes, _ = _cuda_free_and_total_bytes()
-            vram_cap = min(3072 << 20, free_bytes // 4) if free_bytes > 0 else (512 << 20)
+            if free_bytes is None:
+                # Telemetry unavailable: be conservative and skip speculative packing.
+                vram_cap = 0
+            else:
+                vram_cap = min(3072 << 20, max(0, int(free_bytes)) // 4)
             if max_bytes is not None and max_bytes > 0:
                 total_cap = min(vram_cap, max(0, int(max_bytes) - int(res_bytes)))
             else:
@@ -2327,9 +2327,7 @@ def _make_capture_packed_linears(groups, fp32_nn_candidates, max_retained_bytes,
             for pack, _, _ in self.by_parameter.values():
                 if id(pack) not in seen_p:
                     seen_p.add(id(pack))
-                    used_bytes += sum(
-                        int(t.numel()) for t in pack[5]
-                    ) * (4 if pack[3] == "float32" else 2)
+                    used_bytes += _pack_bytes(pack)
             # PackedLinears caps total packed parameter bytes at 512 MiB by
             # default, which truncates deep LLMs and multi-stream DiTs with
             # >1 GiB of MLP/QKV projections (leaving QKV or late layers
@@ -2349,7 +2347,7 @@ def _make_capture_packed_linears(groups, fp32_nn_candidates, max_retained_bytes,
                         live = tuple(t for _, operands, _ in calls for t in operands)
                         checks = tuple(v for _, _, versions in calls for v in versions)
                         has_bias = any(len(operands) == 2 for _, operands, _ in calls)
-                        size = sum(int(t.numel()) for t in live) * (4 if dtype == "float32" else 2)
+                        size = _packed_group_bytes(calls, dtype)
                         if (size > extra_budget
                                 or tuple(_version(t) for t in live) != checks
                                 or any(not t._step_guarded_storage_version() for t in live)):

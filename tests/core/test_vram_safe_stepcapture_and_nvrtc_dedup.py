@@ -88,21 +88,88 @@ def test_dynamic_shape_4d_strided_dedup_uses_nvrtc():
             ref = (q_np + b_np) * m_np + 0.5
             np.testing.assert_allclose(got, ref, rtol=1e-5, atol=1e-5)
 
+        # Genuine realized non-contiguous 4D strided views (triggers high_rank_strided=true
+        # in FusedOp::prepare_fused_key, directly exercising the !nvrtc_can_compile(this) guard).
+        strided_shapes = [
+            (2, 8, 24, 16),
+            (2, 8, 32, 24),
+            (2, 8, 40, 32),
+            (2, 8, 48, 20),
+            (2, 8, 56, 28),
+            (2, 8, 64, 36),
+        ]
+        for B, C, H, W in strided_shapes:
+            base_np = rng.standard_normal((B, C, H, W)).astype("float32")
+            base = jt.array(base_np)
+            jt.sync([base])
+            sliced = base[:, :, ::2, :]
+            jt.sync([sliced])
+            assert not sliced._storage_is_contiguous(), "expected non-contiguous 4D sliced view"
+            out_s = sliced * 1.5 - 0.25
+            np.testing.assert_allclose(out_s.numpy(), base_np[:, :, ::2, :] * 1.5 - 0.25, rtol=1e-5, atol=1e-5)
+
+            exp_base_np = rng.standard_normal((B, 1, H // 2, W)).astype("float32")
+            exp_base = jt.array(exp_base_np)
+            jt.sync([exp_base])
+            expanded = exp_base.expand((B, C, H // 2, W))
+            jt.sync([expanded])
+            assert not expanded._storage_is_contiguous(), "expected non-contiguous 4D expanded view"
+            out_e = expanded * 0.75 + 0.125
+            ref_e = np.broadcast_to(exp_base_np, (B, C, H // 2, W)) * 0.75 + 0.125
+            np.testing.assert_allclose(out_e.numpy(), ref_e, rtol=1e-5, atol=1e-5)
+
         jt.sync_all(True)
         so_after = _count_jit_so()
         _, comp1, _, launch1, _ = jt.core._nvrtc_stats()
 
         # Every dynamic shape execution must launch via NVRTC without per-shape .so proliferation.
-        total_shapes = len(nchw_shapes) + len(attn_shapes)
+        total_shapes = len(nchw_shapes) + len(attn_shapes) + 2 * len(strided_shapes)
         assert launch1 - launch0 >= total_shapes, (
             f"Expected >= {total_shapes} NVRTC launches, got {launch1 - launch0}"
         )
-        assert comp1 - comp0 <= 4, (
-            f"Expected at most 4 NVRTC compiles across {total_shapes} shapes, got {comp1 - comp0}"
+        assert comp1 - comp0 <= 8, (
+            f"Expected at most 8 NVRTC compiles across {total_shapes} shapes, got {comp1 - comp0}"
         )
         assert so_after - so_before == 0, (
             f"Expected 0 new nvcc .so artifacts for NVRTC-eligible dynamic 4D ops, got {so_after - so_before}"
         )
+
+
+def test_nvrtc_choices_allowed_parser_edge_cases():
+    """Tightened nvrtc_choices_allowed rejects malformed tokens/values and non-zero custom options."""
+    fn = jt.core._nvrtc_choices_allowed
+    for allowed in (
+        "",
+        "compile_shapes:0,",
+        "compile_shapes:0",
+        "FLAGS: -O3 :1,",
+        "FLAGS: -O3 :0,",
+        "FLAGS: -O2 :0,",
+        "compile_shapes:0,FLAGS: -O3 :1,",
+        "compile_shapes:0,FLAGS: -O3 :1",
+    ):
+        assert fn(allowed) is True, f"Expected allowed for {allowed!r}"
+
+    for rejected in (
+        "compile_shapes:1,",
+        "compile_shapes:1",
+        "compile_shapes:-1,",
+        "FLAGS: -O2 :1,",
+        "compile_shapes:0,unroll:4,",
+        ",",
+        ",,",
+        ",compile_shapes:0,",
+        "compile_shapes:0,,",
+        "compile_shapes:0,,FLAGS: -O3 :1,",
+        "FLAGS: -O3 :,",
+        "compile_shapes:,",
+        ":0,",
+        "FLAGS: -O3 :abc,",
+        "FLAGS: -O3 :+,",
+        "compile_shapes",
+    ):
+        assert fn(rejected) is False, f"Expected rejected for {rejected!r}"
+
 
 
 @pytest.mark.cuda
@@ -261,39 +328,106 @@ def test_step_capture_vram_safe_fence_pool_reclaim_and_shape_switch():
 
 
 @pytest.mark.cuda
-def test_step_capture_packed_linears_and_retained_budget():
-    """PackedLinears + FP32 transposed weights and graph_bytes strictly respect max_retained_bytes."""
+def test_cuda_free_and_total_bytes_excludes_private_graph_pool_and_handles_unavailable():
+    """Native driver mem info excludes private GraphPool reservations (live & cached) and never inflates on error."""
     require_accelerator("cuda")
     if not jt.core.graph_capture_supported():
         pytest.skip("CUDA graph capture unavailable")
+    with jt.flag_scope(use_cuda=1, auto_graph_replay=0):
+        jt.sync_all(True)
+        jt.gc()
+        free_before, total = _cuda_free_and_total_bytes()
+        assert free_before is not None and total is not None
+        assert total > 0 and 0 <= free_before <= total
 
-    with jt.flag_scope(use_cuda=1):
+        # Allocate 64 MiB inside a private GraphPool and verify available VRAM drops by ~64 MiB
+        # both while live AND after freeing inside the private pool (unused private segments).
+        alloc_bytes = 64 << 20
+        pool = jt.core._graph_pool_create()
+        try:
+            tok = jt.core._graph_pool_scope_begin(pool, True)
+            try:
+                buf = jt.ones((16, 1024, 1024), dtype="float32")
+                jt.sync([buf])
+            finally:
+                jt.core._graph_pool_scope_end(tok)
+
+            free_live, total_live = _cuda_free_and_total_bytes()
+            assert total_live == total
+            assert free_before - free_live >= alloc_bytes - (8 << 20), (
+                f"Expected ~64 MiB drop while private pool tensor live: "
+                f"before={free_before}, live={free_live}"
+            )
+
+            # Drop the tensor while keeping the private pool open: its 64 MiB segment now sits
+            # in private PoolAllocator.unused_memory and must NOT be counted as globally reclaimable.
+            del buf
+            jt.sync_all(True)
+            pool_used, pool_res, _, _ = jt.core._graph_pool_stats(pool)
+            assert pool_used == 0 and pool_res >= alloc_bytes, (
+                f"Expected 64 MiB cached inside private pool, got used={pool_used}, res={pool_res}"
+            )
+            free_cached_private, _ = _cuda_free_and_total_bytes()
+            assert free_before - free_cached_private >= alloc_bytes - (8 << 20), (
+                f"Private pool unused bytes must not inflate available VRAM: "
+                f"before={free_before}, cached_private={free_cached_private}"
+            )
+        finally:
+            jt.core._graph_pool_release(pool)
+
+        jt.sync_all(True)
+        jt.gc()
+        free_after, _ = _cuda_free_and_total_bytes()
+        assert free_after >= free_live + (alloc_bytes - (8 << 20)), (
+            f"Expected available VRAM to recover after releasing private pool: "
+            f"live={free_live}, after={free_after}"
+        )
+
+        # When driver telemetry is unavailable, return (None, None) without inflating to total_cuda_ram.
+        with patch.object(jt.core, "_device_driver_mem_info", return_value=[]):
+            assert _cuda_free_and_total_bytes() == (None, None)
+
+
+@pytest.mark.cuda
+def test_step_capture_packed_linears_and_retained_budget():
+    """PackedLinears + FP32 transposed weights and early/replay pools strictly enforce VRAM & retention budgets."""
+    require_accelerator("cuda")
+    if not jt.core.graph_capture_supported():
+        pytest.skip("CUDA graph capture unavailable")
+    from jittor.nn.functional._parallel_linear import parallel_linear_scope
+
+    rng = np.random.default_rng(777)
+    with jt.flag_scope(use_cuda=1, auto_graph_replay=0):
+        jt.sync_all(True)
+        jt.gc()
         free_b, total_b = _cuda_free_and_total_bytes()
+        assert free_b is not None and total_b is not None
         assert total_b > 0 and 0 <= free_b <= total_b
 
-        # Build parallel FP32 biased linears (3 x 256x256 = 768 KiB weights) + 1 standalone (256 KiB).
-        x = jt.randn((64, 256), dtype="float32").stop_grad()
-        w1 = jt.randn((256, 256), dtype="float32").stop_grad()
-        b1 = jt.randn((256,), dtype="float32").stop_grad()
-        w2 = jt.randn((256, 256), dtype="float32").stop_grad()
-        b2 = jt.randn((256,), dtype="float32").stop_grad()
-        w3 = jt.randn((256, 256), dtype="float32").stop_grad()
-        b3 = jt.randn((256,), dtype="float32").stop_grad()
-        w4 = jt.randn((256, 256), dtype="float32").stop_grad()
-        b4 = jt.randn((256,), dtype="float32").stop_grad()
+        # Build 4 parallel FP32 projections (~1 MiB each = 4 MiB total) + 1 standalone projection.
+        x = jt.array(rng.standard_normal((64, 512)).astype("float32"))
+        w1 = jt.array(rng.standard_normal((512, 512)).astype("float32"))
+        b1 = jt.array(rng.standard_normal((512,)).astype("float32"))
+        w2 = jt.array(rng.standard_normal((512, 512)).astype("float32"))
+        b2 = jt.array(rng.standard_normal((512,)).astype("float32"))
+        w3 = jt.array(rng.standard_normal((512, 512)).astype("float32"))
+        b3 = jt.array(rng.standard_normal((512,)).astype("float32"))
+        w4 = jt.array(rng.standard_normal((512, 512)).astype("float32"))
+        b4 = jt.array(rng.standard_normal((512,)).astype("float32"))
         jt.sync([x, w1, b1, w2, b2, w3, b3, w4, b4])
 
-        disc = _make_capture_linear_discovery([x])
-        disc(x, w1, b1)
-        disc(x, w2, b2)
-        disc(x, w3, b3)
-        disc(x + 1.0, w4, b4)  # separate input mark -> standalone fp32_nn candidate
-        groups = disc.groups()
-        nn_cands = disc.fp32_nn_candidates()
-        assert len(groups) == 1
-        assert len(nn_cands) >= 1
+        discovery = _make_capture_linear_discovery([x])
+        with jt.no_grad(), parallel_linear_scope(discovery):
+            q = nn.linear(x, w1, b1)
+            k = nn.linear(x, w2, b2)
+            v = nn.linear(x, w3, b3)
+            out = nn.linear(nn.relu(q + k + v), w4, b4)
+            jt.sync([out])
+        groups = discovery.groups()
+        nn_cands = discovery.fp32_nn_candidates()
+        assert groups or nn_cands
 
-        # Tight budget (1 MiB) with 256 KiB reserved for private inputs -> <= 768 KiB available.
+        # Tight max_retained_bytes (1 MiB) with 256 KiB reserved_bytes -> retained <= 768 KiB.
         tight_cap = 1 << 20
         reserved_in = 256 << 10
         packed = _make_capture_packed_linears(
@@ -314,26 +448,121 @@ def test_step_capture_packed_linears_and_retained_budget():
             packed_tight_free = _make_capture_packed_linears(groups, nn_cands, max_retained_bytes=None)
             assert packed_tight_free.retained_bytes <= (1 << 20)
 
-        # End-to-end StepCapture with tiny max_retained_bytes skips creating a wasted _GraphPool
-        # while still replaying numerically accurately through the executor.
-        def linear_block(inp):
-            q = nn.linear(inp, w1, b1)
-            k = nn.linear(inp, w2, b2)
-            v = nn.linear(inp, w3, b3)
-            return nn.linear(nn.relu(q + k + v), w4, b4)
+        # P1.2: Valid free_bytes == 0 must yield vram_cap == 0 (never fall back to 512 MiB).
+        with patch("jittor._runtime.step_capture._cuda_free_and_total_bytes", return_value=(0, 24 << 30)):
+            packed_exhausted = _make_capture_packed_linears(groups, nn_cands, max_retained_bytes=None)
+            assert packed_exhausted.retained_bytes == 0
+            assert not packed_exhausted.by_parameter
+            assert packed_exhausted.used_retained_bytes() == 0
 
-        cap_limited = StepCapture(linear_block, max_retained_bytes=4096)
-        try:
-            with jt.no_grad():
-                ref = linear_block(x).numpy()
-                for _ in range(5):
-                    got = cap_limited(x).numpy()
-                    np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-4)
-            assert cap_limited._pool is None, "Over-budget capture must not allocate a private graph pool"
-            assert cap_limited.stats["graph"] == 0
-            assert cap_limited._graph_refused is not None
-        finally:
-            cap_limited.invalidate()
+        # P1.2: Unavailable telemetry (None, None) conservatively disables speculative packing.
+        with patch("jittor._runtime.step_capture._cuda_free_and_total_bytes", return_value=(None, None)):
+            packed_unavail = _make_capture_packed_linears(groups, nn_cands, max_retained_bytes=None)
+            assert packed_unavail.retained_bytes == 0
+            assert not packed_unavail.by_parameter
+            assert packed_unavail.used_retained_bytes() == 0
+
+        # P1.3 + Opus M2: Over-budget StepCapture must NEVER allocate/use a private graph pool
+        # on calls 2, 3, 4, OR 5 under BOTH high free VRAM (16 GiB) and low free VRAM (2 GiB),
+        # even when inputs alone fit within max_retained_bytes while intermediates exceed it.
+        x_small = jt.array(rng.standard_normal((4, 64)).astype("float32"))  # 1024 B <= 4096 B
+        w_expand = jt.array(rng.standard_normal((4096, 64)).astype("float32"))
+        w_proj = jt.array(rng.standard_normal((64, 4096)).astype("float32"))
+        jt.sync([x_small, w_expand, w_proj])
+
+        def large_intermediate_block(inp):
+            h = nn.relu(nn.linear(inp, w_expand))  # 4 * 4096 * 4 = 64 KiB >> 4096 B
+            return nn.linear(h, w_proj)
+
+        dev = int(jt.core.current_device())
+        for label, fake_mem in (("high_vram", (16 << 30, 24 << 30)), ("low_vram", (2 << 30, 24 << 30))):
+            jt.sync_all(True)
+            jt.gc()
+            priv_before = max(
+                0,
+                int(jt.core.device_memory_reserved(dev))
+                - int(jt.core.device_memory_used(dev))
+                - int(jt.core._device_global_unused_memory(dev)),
+            )
+            cap_limited = StepCapture(large_intermediate_block, max_retained_bytes=4096)
+            try:
+                with jt.no_grad(), patch(
+                    "jittor._runtime.step_capture._cuda_free_and_total_bytes",
+                    return_value=fake_mem,
+                ):
+                    ref = large_intermediate_block(x_small).numpy()
+                    for call_idx in range(1, 6):
+                        got = cap_limited(x_small).numpy()
+                        np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-4)
+                        priv_now = max(
+                            0,
+                            int(jt.core.device_memory_reserved(dev))
+                            - int(jt.core.device_memory_used(dev))
+                            - int(jt.core._device_global_unused_memory(dev)),
+                        )
+                        assert priv_now <= priv_before, (
+                            f"[{label}] call {call_idx}: private pool reserved grew from {priv_before} to {priv_now}"
+                        )
+                        if call_idx >= 2:
+                            assert cap_limited._pool is None, (
+                                f"[{label}] call {call_idx}: over-budget capture must not hold a private pool"
+                            )
+                            assert cap_limited.graph_refused is not None, (
+                                f"[{label}] call {call_idx}: expected graph_refused reason to be recorded"
+                            )
+                            assert "recording would keep" in cap_limited.graph_refused
+                            assert cap_limited.stats["graph"] == 0
+            finally:
+                cap_limited.invalidate()
+
+
+@pytest.mark.cuda
+def test_mixed_biased_and_biasless_packed_linears_budget():
+    """Mixed biased + biasless packed linears count synthesized zero-bias bytes uniformly across all accounting."""
+    require_accelerator("cuda")
+    from jittor.nn.functional._parallel_linear import PackedLinears, parallel_linear_scope
+
+    rng = np.random.default_rng(2026)
+    with jt.flag_scope(use_cuda=1, auto_graph_replay=0):
+        # 2 FP32 256x256 weights: w1 has bias b1 (256,), w2 has no bias.
+        # Actual packed bytes = 2 * (256*256*4) + 2 * (256*4) = 526,336 (includes 1024 B synthesized zero bias).
+        x = jt.array(rng.standard_normal((32, 256)).astype("float32"))  # 32 <= rows < 48 -> packed, no FP32 wt transpose
+        w1 = jt.array(rng.standard_normal((256, 256)).astype("float32"))
+        b1 = jt.array(rng.standard_normal((256,)).astype("float32"))
+        w2 = jt.array(rng.standard_normal((256, 256)).astype("float32"))
+        jt.sync([x, w1, b1, w2])
+
+        discovery = _make_capture_linear_discovery([x])
+        with jt.no_grad(), parallel_linear_scope(discovery):
+            y1_ref = nn.linear(x, w1, b1)
+            y2_ref = nn.linear(x, w2, None)
+            jt.sync([y1_ref, y2_ref])
+        groups = discovery.groups()
+        assert len(groups) == 1
+
+        exact_bytes = 2 * 256 * 256 * 4 + 2 * 256 * 4  # 526,336
+        short_bytes = exact_bytes - 256 * 4             # 525,312 (omits synthesized zero bias)
+
+        # 1 KiB short of synthesized zero-bias cost: must NOT pack in either PackedLinears or _CapturePackedLinears.
+        base_short = PackedLinears(groups, short_bytes)
+        assert not base_short.by_parameter
+        cap_short = _make_capture_packed_linears(groups, (), max_retained_bytes=short_bytes)
+        assert not cap_short.by_parameter
+        assert cap_short.retained_bytes == 0
+        assert cap_short.used_retained_bytes() == 0
+
+        # Exact budget (526,336): packs cleanly, retained_bytes == used_retained_bytes() == exact_bytes, exact parity.
+        cap_exact = _make_capture_packed_linears(groups, (), max_retained_bytes=exact_bytes)
+        assert len(cap_exact.by_parameter) == 2
+        assert cap_exact.retained_bytes == exact_bytes
+        with jt.no_grad():
+            y1_got = cap_exact(x, w1, b1)
+            y2_got = cap_exact(x, w2, None)
+            assert y1_got is not None and y2_got is not None
+            np.testing.assert_allclose(y1_got.numpy(), y1_ref.numpy(), rtol=1e-4, atol=1e-4)
+            np.testing.assert_allclose(y2_got.numpy(), y2_ref.numpy(), rtol=1e-4, atol=1e-4)
+        assert cap_exact.used_retained_bytes() == exact_bytes
+        assert cap_exact.used_retained_bytes() == cap_exact.retained_bytes <= exact_bytes
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.cuda)])

@@ -877,25 +877,6 @@ __device__ __forceinline__ long long _jt_fmod_i64(long long x, long long y) {
 }
 )CUDA";
 
-// Parse comma-separated `key:val,` loop choices, matching the fop->loop_options
-// check below (allow zero-valued entries and CPU-only "FLAGS: -O3 ").
-static bool nvrtc_choices_allowed(const std::string& choices) {
-    size_t pos = 0;
-    while (pos < choices.size()) {
-        size_t comma = choices.find(',', pos);
-        if (comma == std::string::npos) comma = choices.size();
-        if (comma > pos) {
-            size_t colon = choices.rfind(':', comma - 1);
-            if (colon == std::string::npos || colon < pos) return false;
-            const std::string key = choices.substr(pos, colon - pos);
-            const std::string val = choices.substr(colon + 1, comma - colon - 1);
-            if (val != "0" && key != "FLAGS: -O3 ") return false;
-        }
-        pos = comma + 1;
-    }
-    return true;
-}
-
 // Validate eligibility and optionally build the complete snapshot.
 static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCompileSnapshot* out) {
     if (!use_nvrtc || profiler_enable || jit_search_kernel) return false;
@@ -903,14 +884,16 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
     if (fop->execution_backend() != BackendId::Cuda) return false;
     if (!nvrtc_api().available) return false;
 
-    // Loop options: allow empty, zero-valued options, or only CPU-specific "FLAGS: -O3 "
+    // Loop options: allow empty, zero-valued options, or only CPU-specific "FLAGS: -O3 ".
+    // Check both serialized jit_key choices (when provided) and fop->loop_options.
     if (jit_key && !jit_key->empty()) {
         for (const auto& kv : parse_jit_keys(*jit_key)) {
             if (kv.first == "shapes") return false;
             if (kv.first == "choices" && !kv.second.empty() && !nvrtc_choices_allowed(kv.second))
                 return false;
         }
-    } else if (fop->loop_options && !fop->loop_options->empty()) {
+    }
+    if (fop->loop_options && !fop->loop_options->empty()) {
         for (const auto& kv : *fop->loop_options) {
             if (kv.second == 0) continue;
             if (kv.first == "FLAGS: -O3 ") continue;
@@ -1892,6 +1875,38 @@ bool nvrtc_try_compile_and_run(FusedOp* fop, JK& jk) {
     (void)fop; (void)jk;
     return false;
 #endif
+}
+
+// Parse comma-separated `key:val,` loop choices, matching the fop->loop_options
+// check (allow empty, zero-valued entries, and CPU-only "FLAGS: -O3 ").
+// Rejects empty tokens (e.g. ",", ",,"), missing keys (":0"), empty values
+// ("FLAGS: -O3 :,"), and non-integer values.
+bool nvrtc_choices_allowed(const string& choices) {
+    if (choices.empty()) return true;
+    size_t end = choices.size();
+    if (choices.back() == ',') {
+        --end;
+        if (end == 0) return false;
+    }
+    size_t pos = 0;
+    while (pos <= end) {
+        size_t comma = choices.find(',', pos);
+        if (comma == std::string::npos || comma > end) comma = end;
+        if (comma == pos) return false;
+        size_t colon = choices.rfind(':', comma - 1);
+        if (colon == std::string::npos || colon <= pos || colon + 1 >= comma) return false;
+        const std::string key = choices.substr(pos, colon - pos);
+        const std::string val = choices.substr(colon + 1, comma - colon - 1);
+        size_t vi = (val[0] == '-' || val[0] == '+') ? 1 : 0;
+        if (vi >= val.size()) return false;
+        for (; vi < val.size(); ++vi) {
+            if (val[vi] < '0' || val[vi] > '9') return false;
+        }
+        if (val != "0" && key != "FLAGS: -O3 ") return false;
+        if (comma == end) break;
+        pos = comma + 1;
+    }
+    return true;
 }
 
 std::vector<int64> nvrtc_stats() {
