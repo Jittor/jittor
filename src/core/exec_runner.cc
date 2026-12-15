@@ -2129,14 +2129,16 @@ static bool match_precompiled_single_cuda_op(Op* op, PrecompiledDesc& d) {
             if (inner > 1) {
                 const int dt = fast_dtype_id(x->dtype());
                 if (dt >= 0 && dt <= 2 && y->dtype() == x->dtype()
-                        && outer * inner == y->num && outer * dim_size * inner == x->num
-                        && (outer * ((inner + 31) >> 5) >= 16 || dim_size <= 8192)) {
+                        && outer * inner == y->num && outer * dim_size * inner == x->num) {
                     int op_code = -1;
                     if (rop->ns == ns_add) op_code = 0;
                     else if (rop->ns == ns_mean) op_code = 1;
                     else if (rop->ns == ns_maximum) op_code = 2;
                     else if (rop->ns == ns_minimum) op_code = 3;
-                    if (op_code >= 0) {
+                    const int64_t col_tiles = outer * ((inner + 31) >> 5);
+                    const bool within_budget = (col_tiles >= 16 || dim_size <= 8192)
+                        || (op_code <= 1 && col_tiles >= 4 && dim_size <= 32768);
+                    if (op_code >= 0 && within_budget) {
                         d.kind = PrecompiledKind::ReduceStrided;
                         d.op_code = op_code;
                         d.dtype_id = dt;

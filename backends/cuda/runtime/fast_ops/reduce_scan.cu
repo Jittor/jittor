@@ -462,7 +462,212 @@ __global__ void k_normalize_p2_block(
     }
 }
 
-// ---- Last-dim Reductions (sum / mean / amax / amin / logsumexp / any / all / count_nonzero) ----
+// ---- Last-dim & Strided Reductions (sum / mean / amax / amin / logsumexp / any / all / count_nonzero) ----
+__device__ __forceinline__ float fmax_nan_f32(float a, float b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    float r;
+    asm("max.NaN.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+    return r;
+#else
+    return (isnan(a) || isnan(b)) ? __int_as_float(0x7fc00000) : (a > b ? a : b);
+#endif
+}
+
+__device__ __forceinline__ float fmin_nan_f32(float a, float b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    float r;
+    asm("min.NaN.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+    return r;
+#else
+    return (isnan(a) || isnan(b)) ? __int_as_float(0x7fc00000) : (a < b ? a : b);
+#endif
+}
+
+__device__ __forceinline__ float warp_allmax_fast_f32(float v) {
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        v = fmax_nan_f32(v, __shfl_xor_sync(0xffffffffu, v, o));
+    }
+    return v;
+}
+
+__device__ __forceinline__ float warp_allmin_fast_f32(float v) {
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        v = fmin_nan_f32(v, __shfl_xor_sync(0xffffffffu, v, o));
+    }
+    return v;
+}
+
+template <int OP>
+__device__ __forceinline__ float reduce_combine_f32(float a, float b) {
+    if constexpr (OP == 0 || OP == 1) return a + b;
+    else if constexpr (OP == 2) return fmax_nan_f32(a, b);
+    else return fmin_nan_f32(a, b);
+}
+
+template <int OP>
+__device__ __forceinline__ float reduce_init_f32() {
+    if constexpr (OP == 0 || OP == 1) return 0.0f;
+    else if constexpr (OP == 2) return -CUDART_INF_F;
+    else return CUDART_INF_F;
+}
+
+// Per-row 128-bit vectorized reduction passes with arbitrary alignment & width peeling.
+// STRIDE >= 32 (warp=32, block=256/512/1024), so lead < 8 and tail < 8 are covered in 1 step.
+template <int DTYPE, int STRIDE>
+__device__ __forceinline__ float row_sum_f32(
+    const void* __restrict__ xp, int64_t base, int64_t width, int idx
+) {
+    float acc = 0.0f;
+    if constexpr (DTYPE == 0) {
+        const float* p = static_cast<const float*>(xp) + base;
+        if (width >= 8 && (reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
+            int64_t mis = static_cast<int64_t>((reinterpret_cast<uintptr_t>(p) >> 2) & 3u);
+            int64_t lead = mis ? (4 - mis) : 0;
+            int64_t n4 = (width - lead) >> 2;
+            int64_t tail = lead + (n4 << 2);
+            if (idx < lead) acc += p[idx];
+            const float4* p4 = reinterpret_cast<const float4*>(p + lead);
+            for (int64_t c = idx; c < n4; c += STRIDE) {
+                float4 v = p4[c];
+                acc += (v.x + v.y) + (v.z + v.w);
+            }
+            if (tail + idx < width) acc += p[tail + idx];
+        } else {
+            for (int64_t c = idx; c < width; c += STRIDE) acc += p[c];
+        }
+    } else {
+        constexpr bool IS_BF16 = (DTYPE == 2);
+        const uint16_t* p = static_cast<const uint16_t*>(xp) + base;
+        if (width >= 16 && (reinterpret_cast<uintptr_t>(p) & 1u) == 0u) {
+            int64_t mis = static_cast<int64_t>((reinterpret_cast<uintptr_t>(p) >> 1) & 7u);
+            int64_t lead = mis ? (8 - mis) : 0;
+            int64_t n8 = (width - lead) >> 3;
+            int64_t tail = lead + (n8 << 3);
+            if (idx < lead) acc += load_elem_f32<DTYPE>(p, idx);
+            const uint4* p8 = reinterpret_cast<const uint4*>(p + lead);
+            for (int64_t c = idx; c < n8; c += STRIDE) {
+                uint4 v = p8[c];
+                float a, b;
+                unpack_pair_16f<IS_BF16>(v.x, a, b); acc += a + b;
+                unpack_pair_16f<IS_BF16>(v.y, a, b); acc += a + b;
+                unpack_pair_16f<IS_BF16>(v.z, a, b); acc += a + b;
+                unpack_pair_16f<IS_BF16>(v.w, a, b); acc += a + b;
+            }
+            if (tail + idx < width) acc += load_elem_f32<DTYPE>(p, tail + idx);
+        } else {
+            for (int64_t c = idx; c < width; c += STRIDE) acc += load_elem_f32<DTYPE>(p, c);
+        }
+    }
+    return acc;
+}
+
+template <int DTYPE, bool IS_MIN, int STRIDE>
+__device__ __forceinline__ float row_minmax_f32(
+    const void* __restrict__ xp, int64_t base, int64_t width, int idx
+) {
+    float m = IS_MIN ? CUDART_INF_F : -CUDART_INF_F;
+    auto comb = [](float a, float b) -> float {
+        return IS_MIN ? fmin_nan_f32(a, b) : fmax_nan_f32(a, b);
+    };
+    if constexpr (DTYPE == 0) {
+        const float* p = static_cast<const float*>(xp) + base;
+        if (width >= 8 && (reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
+            int64_t mis = static_cast<int64_t>((reinterpret_cast<uintptr_t>(p) >> 2) & 3u);
+            int64_t lead = mis ? (4 - mis) : 0;
+            int64_t n4 = (width - lead) >> 2;
+            int64_t tail = lead + (n4 << 2);
+            if (idx < lead) m = comb(m, p[idx]);
+            const float4* p4 = reinterpret_cast<const float4*>(p + lead);
+            for (int64_t c = idx; c < n4; c += STRIDE) {
+                float4 v = p4[c];
+                m = comb(m, comb(comb(v.x, v.y), comb(v.z, v.w)));
+            }
+            if (tail + idx < width) m = comb(m, p[tail + idx]);
+        } else {
+            for (int64_t c = idx; c < width; c += STRIDE) m = comb(m, p[c]);
+        }
+    } else {
+        constexpr bool IS_BF16 = (DTYPE == 2);
+        const uint16_t* p = static_cast<const uint16_t*>(xp) + base;
+        if (width >= 16 && (reinterpret_cast<uintptr_t>(p) & 1u) == 0u) {
+            int64_t mis = static_cast<int64_t>((reinterpret_cast<uintptr_t>(p) >> 1) & 7u);
+            int64_t lead = mis ? (8 - mis) : 0;
+            int64_t n8 = (width - lead) >> 3;
+            int64_t tail = lead + (n8 << 3);
+            if (idx < lead) m = comb(m, load_elem_f32<DTYPE>(p, idx));
+            const uint4* p8 = reinterpret_cast<const uint4*>(p + lead);
+            for (int64_t c = idx; c < n8; c += STRIDE) {
+                uint4 v = p8[c];
+                float a0, b0, a1, b1, a2, b2, a3, b3;
+                unpack_pair_16f<IS_BF16>(v.x, a0, b0);
+                unpack_pair_16f<IS_BF16>(v.y, a1, b1);
+                unpack_pair_16f<IS_BF16>(v.z, a2, b2);
+                unpack_pair_16f<IS_BF16>(v.w, a3, b3);
+                float m0 = comb(comb(a0, b0), comb(a1, b1));
+                float m1 = comb(comb(a2, b2), comb(a3, b3));
+                m = comb(m, comb(m0, m1));
+            }
+            if (tail + idx < width) m = comb(m, load_elem_f32<DTYPE>(p, tail + idx));
+        } else {
+            for (int64_t c = idx; c < width; c += STRIDE) m = comb(m, load_elem_f32<DTYPE>(p, c));
+        }
+    }
+    return m;
+}
+
+template <int DTYPE, int STRIDE>
+__device__ __forceinline__ float row_exp_sum_f32(
+    const void* __restrict__ xp, int64_t base, int64_t width, float shift, int idx
+) {
+    float s = 0.0f;
+    if constexpr (DTYPE == 0) {
+        const float* p = static_cast<const float*>(xp) + base;
+        if (width >= 8 && (reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
+            int64_t mis = static_cast<int64_t>((reinterpret_cast<uintptr_t>(p) >> 2) & 3u);
+            int64_t lead = mis ? (4 - mis) : 0;
+            int64_t n4 = (width - lead) >> 2;
+            int64_t tail = lead + (n4 << 2);
+            if (idx < lead) s += ::expf(p[idx] - shift);
+            const float4* p4 = reinterpret_cast<const float4*>(p + lead);
+            for (int64_t c = idx; c < n4; c += STRIDE) {
+                float4 v = p4[c];
+                s += (::expf(v.x - shift) + ::expf(v.y - shift))
+                   + (::expf(v.z - shift) + ::expf(v.w - shift));
+            }
+            if (tail + idx < width) s += ::expf(p[tail + idx] - shift);
+        } else {
+            for (int64_t c = idx; c < width; c += STRIDE) s += ::expf(p[c] - shift);
+        }
+    } else {
+        constexpr bool IS_BF16 = (DTYPE == 2);
+        const uint16_t* p = static_cast<const uint16_t*>(xp) + base;
+        if (width >= 16 && (reinterpret_cast<uintptr_t>(p) & 1u) == 0u) {
+            int64_t mis = static_cast<int64_t>((reinterpret_cast<uintptr_t>(p) >> 1) & 7u);
+            int64_t lead = mis ? (8 - mis) : 0;
+            int64_t n8 = (width - lead) >> 3;
+            int64_t tail = lead + (n8 << 3);
+            if (idx < lead) s += ::expf(load_elem_f32<DTYPE>(p, idx) - shift);
+            const uint4* p8 = reinterpret_cast<const uint4*>(p + lead);
+            for (int64_t c = idx; c < n8; c += STRIDE) {
+                uint4 v = p8[c];
+                float a, b;
+                unpack_pair_16f<IS_BF16>(v.x, a, b); s += ::expf(a - shift) + ::expf(b - shift);
+                unpack_pair_16f<IS_BF16>(v.y, a, b); s += ::expf(a - shift) + ::expf(b - shift);
+                unpack_pair_16f<IS_BF16>(v.z, a, b); s += ::expf(a - shift) + ::expf(b - shift);
+                unpack_pair_16f<IS_BF16>(v.w, a, b); s += ::expf(a - shift) + ::expf(b - shift);
+            }
+            if (tail + idx < width) s += ::expf(load_elem_f32<DTYPE>(p, tail + idx) - shift);
+        } else {
+            for (int64_t c = idx; c < width; c += STRIDE) {
+                s += ::expf(load_elem_f32<DTYPE>(p, c) - shift);
+            }
+        }
+    }
+    return s;
+}
+
 template <int DTYPE, int OP>
 __global__ __launch_bounds__(256) void k_reduce_fp_warp(
     const void* __restrict__ xp, void* __restrict__ out, int64_t rows, int64_t width
@@ -474,93 +679,50 @@ __global__ __launch_bounds__(256) void k_reduce_fp_warp(
     for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < rows; row += total_w) {
         const int64_t base = row * width;
         if constexpr (OP == 0 || OP == 1) {
-            float acc = 0.0f;
-            if constexpr (DTYPE == 0) {
-                if ((width & 3) == 0 && is_aligned16(xp)) {
-                    const float4* p4 = reinterpret_cast<const float4*>(static_cast<const float*>(xp) + base);
-                    int64_t w4 = width >> 2;
-                    for (int64_t c = lane; c < w4; c += 32) {
-                        float4 v = p4[c];
-                        acc += (v.x + v.y) + (v.z + v.w);
-                    }
-                } else {
-                    const float* p = static_cast<const float*>(xp) + base;
-                    for (int64_t c = lane; c < width; c += 32) acc += p[c];
-                }
-            } else {
-                constexpr bool IS_BF16 = (DTYPE == 2);
-                if ((width & 7) == 0 && is_aligned16(xp)) {
-                    const uint4* p8 = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(xp) + base);
-                    int64_t w8 = width >> 3;
-                    for (int64_t c = lane; c < w8; c += 32) {
-                        uint4 v = p8[c];
-                        float a, b;
-                        unpack_pair_16f<IS_BF16>(v.x, a, b); acc += a + b;
-                        unpack_pair_16f<IS_BF16>(v.y, a, b); acc += a + b;
-                        unpack_pair_16f<IS_BF16>(v.z, a, b); acc += a + b;
-                        unpack_pair_16f<IS_BF16>(v.w, a, b); acc += a + b;
-                    }
-                } else {
-                    for (int64_t c = lane; c < width; c += 32) acc += load_elem_f32<DTYPE>(xp, base + c);
-                }
-            }
+            float acc = row_sum_f32<DTYPE, 32>(xp, base, width, lane);
             acc = warp_allsum_f32(acc);
             if (lane == 0) {
                 if constexpr (OP == 1) acc /= static_cast<float>(width);
                 store_elem_f32<DTYPE>(out, row, acc);
             }
         } else if constexpr (OP == 2) {
-            float m = -CUDART_INF_F;
-            for (int64_t c = lane; c < width; c += 32) {
-                float v = load_elem_f32<DTYPE>(xp, base + c);
-                m = (isnan(v) || isnan(m)) ? __int_as_float(0x7fc00000) : (v > m ? v : m);
-            }
-            m = warp_allmax_nan_f32(m);
+            float m = row_minmax_f32<DTYPE, false, 32>(xp, base, width, lane);
+            m = warp_allmax_fast_f32(m);
             if (lane == 0) store_elem_f32<DTYPE>(out, row, m);
         } else if constexpr (OP == 3) {
-            float m = CUDART_INF_F;
-            for (int64_t c = lane; c < width; c += 32) {
-                float v = load_elem_f32<DTYPE>(xp, base + c);
-                m = (isnan(v) || isnan(m)) ? __int_as_float(0x7fc00000) : (v < m ? v : m);
-            }
-            m = warp_allmin_nan_f32(m);
+            float m = row_minmax_f32<DTYPE, true, 32>(xp, base, width, lane);
+            m = warp_allmin_fast_f32(m);
             if (lane == 0) store_elem_f32<DTYPE>(out, row, m);
         } else {
-            float m = -CUDART_INF_F;
-            for (int64_t c = lane; c < width; c += 32) {
-                float v = load_elem_f32<DTYPE>(xp, base + c);
-                m = (isnan(v) || isnan(m)) ? __int_as_float(0x7fc00000) : (v > m ? v : m);
-            }
-            m = warp_allmax_nan_f32(m);
+            float m = row_minmax_f32<DTYPE, false, 32>(xp, base, width, lane);
+            m = warp_allmax_fast_f32(m);
             float shift = isinf(m) ? 0.0f : m;
-            float s = 0.0f;
-            for (int64_t c = lane; c < width; c += 32) {
-                s += ::expf(load_elem_f32<DTYPE>(xp, base + c) - shift);
-            }
+            float s = row_exp_sum_f32<DTYPE, 32>(xp, base, width, shift, lane);
             s = warp_allsum_f32(s);
             if (lane == 0) store_elem_f32<DTYPE>(out, row, shift + ::logf(s));
         }
     }
 }
 
-template <int DTYPE, int OP>
-__global__ void k_reduce_fp_block(
+template <int DTYPE, int OP, int BLOCK_THREADS>
+__global__ __launch_bounds__(BLOCK_THREADS) void k_reduce_fp_block(
     const void* __restrict__ xp, void* __restrict__ out, int64_t rows, int64_t width
 ) {
-    __shared__ float s[8];
+    constexpr int NUM_WARPS = BLOCK_THREADS >> 5;
+    __shared__ float s_buf[NUM_WARPS];
+    __shared__ float s_max; // Dedicated slot for OP == 4 max broadcast (no aliasing with s_buf).
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int wid = tid >> 5;
     for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
         const int64_t base = row * width;
         if constexpr (OP == 0 || OP == 1) {
-            float acc = 0.0f;
-            for (int64_t c = tid; c < width; c += 256) acc += load_elem_f32<DTYPE>(xp, base + c);
+            float acc = row_sum_f32<DTYPE, BLOCK_THREADS>(xp, base, width, tid);
             acc = warp_allsum_f32(acc);
-            if (lane == 0) s[wid] = acc;
+            if (lane == 0) s_buf[wid] = acc;
             __syncthreads();
             if (wid == 0) {
-                float v = (lane < 8) ? s[lane] : 0.0f;
+                float v = (lane < NUM_WARPS) ? s_buf[lane] : 0.0f;
                 v = warp_allsum_f32(v);
                 if (lane == 0) {
                     if constexpr (OP == 1) v /= static_cast<float>(width);
@@ -568,47 +730,35 @@ __global__ void k_reduce_fp_block(
                 }
             }
         } else if constexpr (OP == 2 || OP == 3) {
-            float m = (OP == 2) ? -CUDART_INF_F : CUDART_INF_F;
-            for (int64_t c = tid; c < width; c += 256) {
-                float v = load_elem_f32<DTYPE>(xp, base + c);
-                if constexpr (OP == 2)
-                    m = (isnan(v) || isnan(m)) ? __int_as_float(0x7fc00000) : (v > m ? v : m);
-                else
-                    m = (isnan(v) || isnan(m)) ? __int_as_float(0x7fc00000) : (v < m ? v : m);
-            }
-            m = (OP == 2) ? warp_allmax_nan_f32(m) : warp_allmin_nan_f32(m);
-            if (lane == 0) s[wid] = m;
+            constexpr bool IS_MIN = (OP == 3);
+            float m = row_minmax_f32<DTYPE, IS_MIN, BLOCK_THREADS>(xp, base, width, tid);
+            m = IS_MIN ? warp_allmin_fast_f32(m) : warp_allmax_fast_f32(m);
+            if (lane == 0) s_buf[wid] = m;
             __syncthreads();
             if (wid == 0) {
-                float v = (lane < 8) ? s[lane] : ((OP == 2) ? -CUDART_INF_F : CUDART_INF_F);
-                v = (OP == 2) ? warp_allmax_nan_f32(v) : warp_allmin_nan_f32(v);
+                float v = (lane < NUM_WARPS) ? s_buf[lane] : (IS_MIN ? CUDART_INF_F : -CUDART_INF_F);
+                v = IS_MIN ? warp_allmin_fast_f32(v) : warp_allmax_fast_f32(v);
                 if (lane == 0) store_elem_f32<DTYPE>(out, row, v);
             }
         } else {
-            float m = -CUDART_INF_F;
-            for (int64_t c = tid; c < width; c += 256) {
-                float v = load_elem_f32<DTYPE>(xp, base + c);
-                m = (isnan(v) || isnan(m)) ? __int_as_float(0x7fc00000) : (v > m ? v : m);
-            }
-            m = warp_allmax_nan_f32(m);
-            if (lane == 0) s[wid] = m;
+            float m = row_minmax_f32<DTYPE, false, BLOCK_THREADS>(xp, base, width, tid);
+            m = warp_allmax_fast_f32(m);
+            if (lane == 0) s_buf[wid] = m;
             __syncthreads();
             if (wid == 0) {
-                float v = (lane < 8) ? s[lane] : -CUDART_INF_F;
-                v = warp_allmax_nan_f32(v);
-                if (lane == 0) s[0] = v;
+                float v = (lane < NUM_WARPS) ? s_buf[lane] : -CUDART_INF_F;
+                v = warp_allmax_fast_f32(v);
+                if (lane == 0) s_max = v;
             }
             __syncthreads();
-            float shift = isinf(s[0]) ? 0.0f : s[0];
-            float sum = 0.0f;
-            for (int64_t c = tid; c < width; c += 256) {
-                sum += ::expf(load_elem_f32<DTYPE>(xp, base + c) - shift);
-            }
+            float m_val = s_max;
+            float shift = isinf(m_val) ? 0.0f : m_val;
+            float sum = row_exp_sum_f32<DTYPE, BLOCK_THREADS>(xp, base, width, shift, tid);
             sum = warp_allsum_f32(sum);
-            if (lane == 0) s[wid] = sum;
+            if (lane == 0) s_buf[wid] = sum;
             __syncthreads();
             if (wid == 0) {
-                float v = (lane < 8) ? s[lane] : 0.0f;
+                float v = (lane < NUM_WARPS) ? s_buf[lane] : 0.0f;
                 v = warp_allsum_f32(v);
                 if (lane == 0) store_elem_f32<DTYPE>(out, row, shift + ::logf(v));
             }
@@ -624,79 +774,359 @@ static void dispatch_reduce_fp(const void* x, void* out, int64_t rows, int64_t w
         k_reduce_fp_warp<DTYPE, OP><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width);
     } else {
         int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
-        k_reduce_fp_block<DTYPE, OP><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width);
+        if (rows <= 32 && width >= 4096) {
+            k_reduce_fp_block<DTYPE, OP, 1024><<<blocks, 1024, 0, cudaStreamPerThread>>>(x, out, rows, width);
+        } else if (rows <= 256 && width >= 8192) {
+            k_reduce_fp_block<DTYPE, OP, 512><<<blocks, 512, 0, cudaStreamPerThread>>>(x, out, rows, width);
+        } else {
+            k_reduce_fp_block<DTYPE, OP, 256><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width);
+        }
     }
 }
 
+// ---- Strided Reductions (zero extra workspace, 100% deterministic) ----
+
+template <typename T>
+__device__ __forceinline__ T ld_stream(const T* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
+    return __ldcs(p);
+#else
+    return *p;
+#endif
+}
+
+// Fast path for tiny dim_size (1..8) with plenty of (outer * inner) outputs:
+// 1 thread per output, zero shared memory, zero block barriers.
 template <int DTYPE, int OP>
-__global__ __launch_bounds__(256) void k_reduce_strided_fp(
+__global__ __launch_bounds__(256) void k_reduce_strided_small_k(
     const void* __restrict__ xp, void* __restrict__ out,
     int64_t outer, int64_t dim_size, int64_t inner
 ) {
-    __shared__ float s[8][33];
+    const int64_t total = outer * inner;
+    const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total; idx += step) {
+        const int64_t o = idx / inner;
+        const int64_t col = idx - o * inner;
+        const int64_t base = o * dim_size * inner + col;
+        float acc = reduce_init_f32<OP>();
+        for (int64_t k = 0; k < dim_size; ++k) {
+            acc = reduce_combine_f32<OP>(acc, load_elem_f32<DTYPE>(xp, base + k * inner));
+        }
+        if constexpr (OP == 1) acc /= static_cast<float>(dim_size);
+        store_elem_f32<DTYPE>(out, idx, acc);
+    }
+}
+
+// Full-warp (TX = 32) coalesced strided reduction for any alignment & odd inner.
+// Each warp loads a contiguous 32-element slice (128B for fp32, 64B for fp16/bf16)
+// with 4x k-unrolling and L2-streaming loads (__ldcs).
+template <int DTYPE, int OP, int TY>
+__global__ __launch_bounds__(32 * TY) void k_reduce_strided_fp_32(
+    const void* __restrict__ xp, void* __restrict__ out,
+    int64_t outer, int64_t dim_size, int64_t inner
+) {
+    __shared__ float s[TY][33];
     const int tx = threadIdx.x;
     const int ty = threadIdx.y;
     const int64_t col_tiles = (inner + 31) >> 5;
     const int64_t total_tiles = outer * col_tiles;
     const int64_t stride_o = dim_size * inner;
-    const int active_w = (dim_size < 8) ? static_cast<int>(dim_size) : 8;
+    const int64_t step1 = static_cast<int64_t>(TY) * inner;
+    const int64_t step2 = step1 * 2;
+    const int64_t step3 = step1 * 3;
+    const int64_t step4 = step1 * 4;
+    const int64_t k_stride4 = static_cast<int64_t>(TY) * 4;
+    const int64_t k_lim4 = dim_size - static_cast<int64_t>(TY) * 3;
 
     for (int64_t tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
         const int64_t o = tile / col_tiles;
         const int64_t col = ((tile - o * col_tiles) << 5) + tx;
+        float acc = reduce_init_f32<OP>();
         if (col < inner) {
-            const int64_t base = o * stride_o + col;
-            if constexpr (OP == 0 || OP == 1) {
-                float acc = 0.0f;
-                for (int64_t k = ty; k < dim_size; k += 8) {
-                    acc += load_elem_f32<DTYPE>(xp, base + k * inner);
+            int64_t k = ty;
+            if constexpr (DTYPE == 0) {
+                const float* ptr = static_cast<const float*>(xp) + o * stride_o + col + k * inner;
+                for (; k < k_lim4; k += k_stride4) {
+                    float v0 = ld_stream(ptr);
+                    float v1 = ld_stream(ptr + step1);
+                    float v2 = ld_stream(ptr + step2);
+                    float v3 = ld_stream(ptr + step3);
+                    ptr += step4;
+                    acc = reduce_combine_f32<OP>(
+                        acc, reduce_combine_f32<OP>(
+                            reduce_combine_f32<OP>(v0, v1),
+                            reduce_combine_f32<OP>(v2, v3)));
                 }
-                s[ty][tx] = acc;
-            } else if constexpr (OP == 2) {
-                float acc = -CUDART_INF_F;
-                for (int64_t k = ty; k < dim_size; k += 8) {
-                    float v = load_elem_f32<DTYPE>(xp, base + k * inner);
-                    acc = (isnan(v) || isnan(acc)) ? __int_as_float(0x7fc00000) : (v > acc ? v : acc);
+                for (; k < dim_size; k += TY) {
+                    acc = reduce_combine_f32<OP>(acc, ld_stream(ptr));
+                    ptr += step1;
                 }
-                s[ty][tx] = acc;
             } else {
-                float acc = CUDART_INF_F;
-                for (int64_t k = ty; k < dim_size; k += 8) {
-                    float v = load_elem_f32<DTYPE>(xp, base + k * inner);
-                    acc = (isnan(v) || isnan(acc)) ? __int_as_float(0x7fc00000) : (v < acc ? v : acc);
+                const uint16_t* ptr = static_cast<const uint16_t*>(xp) + o * stride_o + col + k * inner;
+                auto cvt = [](uint16_t b) -> float {
+                    if constexpr (DTYPE == 1) return fp16_bits_to_f32(b);
+                    else return bf16_bits_to_f32(b);
+                };
+                for (; k < k_lim4; k += k_stride4) {
+                    float v0 = cvt(ld_stream(ptr));
+                    float v1 = cvt(ld_stream(ptr + step1));
+                    float v2 = cvt(ld_stream(ptr + step2));
+                    float v3 = cvt(ld_stream(ptr + step3));
+                    ptr += step4;
+                    acc = reduce_combine_f32<OP>(
+                        acc, reduce_combine_f32<OP>(
+                            reduce_combine_f32<OP>(v0, v1),
+                            reduce_combine_f32<OP>(v2, v3)));
                 }
-                s[ty][tx] = acc;
+                for (; k < dim_size; k += TY) {
+                    acc = reduce_combine_f32<OP>(acc, cvt(ld_stream(ptr)));
+                    ptr += step1;
+                }
             }
         }
+        s[ty][tx] = acc;
         __syncthreads();
         if (ty == 0 && col < inner) {
             float res = s[0][tx];
-            if constexpr (OP == 0 || OP == 1) {
-                #pragma unroll
-                for (int w = 1; w < 8; ++w) {
-                    if (w < active_w) res += s[w][tx];
-                }
-                if constexpr (OP == 1) res /= static_cast<float>(dim_size);
-            } else if constexpr (OP == 2) {
-                #pragma unroll
-                for (int w = 1; w < 8; ++w) {
-                    if (w < active_w) {
-                        float v = s[w][tx];
-                        res = (isnan(v) || isnan(res)) ? __int_as_float(0x7fc00000) : (v > res ? v : res);
-                    }
-                }
-            } else {
-                #pragma unroll
-                for (int w = 1; w < 8; ++w) {
-                    if (w < active_w) {
-                        float v = s[w][tx];
-                        res = (isnan(v) || isnan(res)) ? __int_as_float(0x7fc00000) : (v < res ? v : res);
-                    }
-                }
+            #pragma unroll
+            for (int w = 1; w < TY; ++w) {
+                res = reduce_combine_f32<OP>(res, s[w][tx]);
             }
+            if constexpr (OP == 1) res /= static_cast<float>(dim_size);
             store_elem_f32<DTYPE>(out, o * inner + col, res);
         }
         __syncthreads();
+    }
+}
+
+// Vectorized float2 full-warp (TX = 32 -> 64 floats = 256B = 2 full cache lines per warp)
+// strided reduction for aligned wide even inner (FP32).
+template <int OP, int TY>
+__global__ __launch_bounds__(32 * TY) void k_reduce_strided_f32_32_vec2(
+    const float2* __restrict__ xp2, float2* __restrict__ out2,
+    int64_t outer, int64_t dim_size, int64_t inner2
+) {
+    __shared__ float s0[TY][33];
+    __shared__ float s1[TY][33];
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int64_t col_tiles = (inner2 + 31) >> 5;
+    const int64_t total_tiles = outer * col_tiles;
+    const int64_t stride_o = dim_size * inner2;
+    const int64_t step1 = static_cast<int64_t>(TY) * inner2;
+    const int64_t step2 = step1 * 2;
+    const int64_t step3 = step1 * 3;
+    const int64_t step4 = step1 * 4;
+    const int64_t k_stride4 = static_cast<int64_t>(TY) * 4;
+    const int64_t k_lim4 = dim_size - static_cast<int64_t>(TY) * 3;
+
+    for (int64_t tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
+        const int64_t o = tile / col_tiles;
+        const int64_t col2 = ((tile - o * col_tiles) << 5) + tx;
+        float a0 = reduce_init_f32<OP>();
+        float a1 = a0;
+        if (col2 < inner2) {
+            int64_t k = ty;
+            const float2* ptr = xp2 + o * stride_o + col2 + k * inner2;
+            for (; k < k_lim4; k += k_stride4) {
+                float2 v0 = ld_stream(ptr);
+                float2 v1 = ld_stream(ptr + step1);
+                float2 v2 = ld_stream(ptr + step2);
+                float2 v3 = ld_stream(ptr + step3);
+                ptr += step4;
+                a0 = reduce_combine_f32<OP>(
+                    a0, reduce_combine_f32<OP>(
+                        reduce_combine_f32<OP>(v0.x, v1.x),
+                        reduce_combine_f32<OP>(v2.x, v3.x)));
+                a1 = reduce_combine_f32<OP>(
+                    a1, reduce_combine_f32<OP>(
+                        reduce_combine_f32<OP>(v0.y, v1.y),
+                        reduce_combine_f32<OP>(v2.y, v3.y)));
+            }
+            for (; k < dim_size; k += TY) {
+                float2 v0 = ld_stream(ptr);
+                ptr += step1;
+                a0 = reduce_combine_f32<OP>(a0, v0.x);
+                a1 = reduce_combine_f32<OP>(a1, v0.y);
+            }
+        }
+        s0[ty][tx] = a0;
+        s1[ty][tx] = a1;
+        __syncthreads();
+        if (ty == 0 && col2 < inner2) {
+            float r0 = s0[0][tx];
+            float r1 = s1[0][tx];
+            #pragma unroll
+            for (int w = 1; w < TY; ++w) {
+                r0 = reduce_combine_f32<OP>(r0, s0[w][tx]);
+                r1 = reduce_combine_f32<OP>(r1, s1[w][tx]);
+            }
+            if constexpr (OP == 1) {
+                r0 /= static_cast<float>(dim_size);
+                r1 /= static_cast<float>(dim_size);
+            }
+            out2[o * inner2 + col2] = make_float2(r0, r1);
+        }
+        __syncthreads();
+    }
+}
+
+// Vectorized 16-bit pair (uint32_t = 2x fp16/bf16) full-warp (TX = 32 -> 64 elems = 128B full cache line)
+// strided reduction for aligned even inner. Accumulates in fp32 using fast hardware fadd / max.NaN.f32 / min.NaN.f32.
+template <int DTYPE, int OP, int TY>
+__global__ __launch_bounds__(32 * TY) void k_reduce_strided_16f_32_vec2(
+    const uint32_t* __restrict__ xp2, uint32_t* __restrict__ out2,
+    int64_t outer, int64_t dim_size, int64_t inner2
+) {
+    constexpr bool IS_BF16 = (DTYPE == 2);
+    __shared__ float s0[TY][33];
+    __shared__ float s1[TY][33];
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int64_t col_tiles = (inner2 + 31) >> 5;
+    const int64_t total_tiles = outer * col_tiles;
+    const int64_t stride_o = dim_size * inner2;
+    const int64_t step1 = static_cast<int64_t>(TY) * inner2;
+    const int64_t step2 = step1 * 2;
+    const int64_t step3 = step1 * 3;
+    const int64_t step4 = step1 * 4;
+    const int64_t k_stride4 = static_cast<int64_t>(TY) * 4;
+    const int64_t k_lim4 = dim_size - static_cast<int64_t>(TY) * 3;
+
+    for (int64_t tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
+        const int64_t o = tile / col_tiles;
+        const int64_t col2 = ((tile - o * col_tiles) << 5) + tx;
+        float a0 = reduce_init_f32<OP>();
+        float a1 = a0;
+        if (col2 < inner2) {
+            int64_t k = ty;
+            const uint32_t* ptr = xp2 + o * stride_o + col2 + k * inner2;
+            for (; k < k_lim4; k += k_stride4) {
+                uint32_t u0 = ld_stream(ptr);
+                uint32_t u1 = ld_stream(ptr + step1);
+                uint32_t u2 = ld_stream(ptr + step2);
+                uint32_t u3 = ld_stream(ptr + step3);
+                ptr += step4;
+                float x0, y0, x1, y1, x2, y2, x3, y3;
+                unpack_pair_16f<IS_BF16>(u0, x0, y0);
+                unpack_pair_16f<IS_BF16>(u1, x1, y1);
+                unpack_pair_16f<IS_BF16>(u2, x2, y2);
+                unpack_pair_16f<IS_BF16>(u3, x3, y3);
+                a0 = reduce_combine_f32<OP>(
+                    a0, reduce_combine_f32<OP>(
+                        reduce_combine_f32<OP>(x0, x1),
+                        reduce_combine_f32<OP>(x2, x3)));
+                a1 = reduce_combine_f32<OP>(
+                    a1, reduce_combine_f32<OP>(
+                        reduce_combine_f32<OP>(y0, y1),
+                        reduce_combine_f32<OP>(y2, y3)));
+            }
+            for (; k < dim_size; k += TY) {
+                float x0, y0;
+                unpack_pair_16f<IS_BF16>(ld_stream(ptr), x0, y0);
+                ptr += step1;
+                a0 = reduce_combine_f32<OP>(a0, x0);
+                a1 = reduce_combine_f32<OP>(a1, y0);
+            }
+        }
+        s0[ty][tx] = a0;
+        s1[ty][tx] = a1;
+        __syncthreads();
+        if (ty == 0 && col2 < inner2) {
+            float r0 = s0[0][tx];
+            float r1 = s1[0][tx];
+            #pragma unroll
+            for (int w = 1; w < TY; ++w) {
+                r0 = reduce_combine_f32<OP>(r0, s0[w][tx]);
+                r1 = reduce_combine_f32<OP>(r1, s1[w][tx]);
+            }
+            if constexpr (OP == 1) {
+                r0 /= static_cast<float>(dim_size);
+                r1 /= static_cast<float>(dim_size);
+            }
+            out2[o * inner2 + col2] = pack_pair_16f<IS_BF16>(r0, r1);
+        }
+        __syncthreads();
+    }
+}
+
+template <int DTYPE, int OP>
+static void dispatch_reduce_strided_fp_op(
+    const void* x, void* out, int64_t outer, int64_t dim_size, int64_t inner
+) {
+    // 1. Tiny dim_size with ample outer*inner parallelism -> 1 thread per output, zero sync.
+    if (dim_size <= 8 && outer * inner >= 4096) {
+        int blocks = grid_blocks(outer * inner, 256);
+        k_reduce_strided_small_k<DTYPE, OP><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            x, out, outer, dim_size, inner);
+        return;
+    }
+
+    if constexpr (DTYPE == 0) {
+        // Aligned wide even inner: TX=32 float2 (256B = 2 full cache lines per warp) beats 128B on wide rows.
+        const bool can_vec2 = (inner >= 64) && ((inner & 1) == 0)
+            && ((reinterpret_cast<uintptr_t>(x) & 7u) == 0u)
+            && ((reinterpret_cast<uintptr_t>(out) & 7u) == 0u);
+        int64_t inner2 = inner >> 1;
+        int64_t tiles_v2 = outer * ((inner2 + 31) >> 5);
+        if (can_vec2 && tiles_v2 >= 64 && dim_size >= 128) {
+            int blocks = static_cast<int>(std::min<int64_t>(tiles_v2, 65535));
+            const float2* xp2 = static_cast<const float2*>(x);
+            float2* out2 = static_cast<float2*>(out);
+            k_reduce_strided_f32_32_vec2<OP, 16><<<blocks, dim3(32, 16), 0, cudaStreamPerThread>>>(
+                xp2, out2, outer, dim_size, inner2);
+            return;
+        }
+        // Full 128B cache-line TX=32 path (works for any alignment & odd inner).
+        int64_t total_tiles = outer * ((inner + 31) >> 5);
+        int blocks = static_cast<int>(std::min<int64_t>(total_tiles, 65535));
+        if (dim_size <= 32) {
+            k_reduce_strided_fp_32<0, OP, 8><<<blocks, dim3(32, 8), 0, cudaStreamPerThread>>>(
+                x, out, outer, dim_size, inner);
+        } else if (total_tiles <= 64 && dim_size >= 256) {
+            k_reduce_strided_fp_32<0, OP, 32><<<blocks, dim3(32, 32), 0, cudaStreamPerThread>>>(
+                x, out, outer, dim_size, inner);
+        } else {
+            k_reduce_strided_fp_32<0, OP, 16><<<blocks, dim3(32, 16), 0, cudaStreamPerThread>>>(
+                x, out, outer, dim_size, inner);
+        }
+    } else {
+        // Aligned even inner: TX=32 uint32_t pairs (64 elems = 128B full cache line per warp).
+        const bool can_vec2 = (inner >= 32) && ((inner & 1) == 0)
+            && ((reinterpret_cast<uintptr_t>(x) & 3u) == 0u)
+            && ((reinterpret_cast<uintptr_t>(out) & 3u) == 0u);
+        if (can_vec2) {
+            int64_t inner2 = inner >> 1;
+            int64_t total_tiles = outer * ((inner2 + 31) >> 5);
+            int blocks = static_cast<int>(std::min<int64_t>(total_tiles, 65535));
+            const uint32_t* xp2 = static_cast<const uint32_t*>(x);
+            uint32_t* out2 = static_cast<uint32_t*>(out);
+            if (dim_size <= 32) {
+                k_reduce_strided_16f_32_vec2<DTYPE, OP, 8><<<blocks, dim3(32, 8), 0, cudaStreamPerThread>>>(
+                    xp2, out2, outer, dim_size, inner2);
+            } else if (total_tiles <= 32 && dim_size >= 256) {
+                k_reduce_strided_16f_32_vec2<DTYPE, OP, 32><<<blocks, dim3(32, 32), 0, cudaStreamPerThread>>>(
+                    xp2, out2, outer, dim_size, inner2);
+            } else {
+                k_reduce_strided_16f_32_vec2<DTYPE, OP, 16><<<blocks, dim3(32, 16), 0, cudaStreamPerThread>>>(
+                    xp2, out2, outer, dim_size, inner2);
+            }
+            return;
+        }
+        // Odd/small/unaligned inner: TX=32 scalar with __ldcs & 4x unroll.
+        int64_t total_tiles = outer * ((inner + 31) >> 5);
+        int blocks = static_cast<int>(std::min<int64_t>(total_tiles, 65535));
+        if (dim_size <= 32) {
+            k_reduce_strided_fp_32<DTYPE, OP, 8><<<blocks, dim3(32, 8), 0, cudaStreamPerThread>>>(
+                x, out, outer, dim_size, inner);
+        } else if (total_tiles <= 64 && dim_size >= 256) {
+            k_reduce_strided_fp_32<DTYPE, OP, 32><<<blocks, dim3(32, 32), 0, cudaStreamPerThread>>>(
+                x, out, outer, dim_size, inner);
+        } else {
+            k_reduce_strided_fp_32<DTYPE, OP, 16><<<blocks, dim3(32, 16), 0, cudaStreamPerThread>>>(
+                x, out, outer, dim_size, inner);
+        }
     }
 }
 
@@ -704,20 +1134,17 @@ template <int DTYPE>
 static void dispatch_reduce_strided_fp(
     const void* x, void* out, int64_t outer, int64_t dim_size, int64_t inner, int op
 ) {
-    int64_t col_tiles = (inner + 31) >> 5;
-    int blocks = static_cast<int>(std::min<int64_t>(outer * col_tiles, 65535));
-    dim3 block(32, 8);
     switch (op) {
-        case 0: k_reduce_strided_fp<DTYPE, 0><<<blocks, block, 0, cudaStreamPerThread>>>(x, out, outer, dim_size, inner); break;
-        case 1: k_reduce_strided_fp<DTYPE, 1><<<blocks, block, 0, cudaStreamPerThread>>>(x, out, outer, dim_size, inner); break;
-        case 2: k_reduce_strided_fp<DTYPE, 2><<<blocks, block, 0, cudaStreamPerThread>>>(x, out, outer, dim_size, inner); break;
-        case 3: k_reduce_strided_fp<DTYPE, 3><<<blocks, block, 0, cudaStreamPerThread>>>(x, out, outer, dim_size, inner); break;
+        case 0: dispatch_reduce_strided_fp_op<DTYPE, 0>(x, out, outer, dim_size, inner); break;
+        case 1: dispatch_reduce_strided_fp_op<DTYPE, 1>(x, out, outer, dim_size, inner); break;
+        case 2: dispatch_reduce_strided_fp_op<DTYPE, 2>(x, out, outer, dim_size, inner); break;
+        case 3: dispatch_reduce_strided_fp_op<DTYPE, 3>(x, out, outer, dim_size, inner); break;
         default: break;
     }
 }
 
 template <typename InT, typename OutT, int OP>
-__global__ void k_reduce_int_warp(
+__global__ __launch_bounds__(256) void k_reduce_int_warp(
     const InT* __restrict__ xp, OutT* __restrict__ out, int64_t rows, int64_t width
 ) {
     const int wid = threadIdx.x >> 5;
@@ -728,15 +1155,68 @@ __global__ void k_reduce_int_warp(
         const InT* r = xp + row * width;
         if constexpr (OP == 0) {
             int64_t acc = 0;
-            for (int64_t c = lane; c < width; c += 32) acc += static_cast<int64_t>(r[c]);
+            if constexpr (sizeof(InT) == 4) {
+                if (width >= 8 && (reinterpret_cast<uintptr_t>(r) & 3u) == 0u) {
+                    int64_t mis = static_cast<int64_t>((reinterpret_cast<uintptr_t>(r) >> 2) & 3u);
+                    int64_t lead = mis ? (4 - mis) : 0;
+                    int64_t n4 = (width - lead) >> 2;
+                    int64_t tail = lead + (n4 << 2);
+                    if (lane < lead) acc += static_cast<int64_t>(r[lane]);
+                    const int4* p4 = reinterpret_cast<const int4*>(r + lead);
+                    for (int64_t c = lane; c < n4; c += 32) {
+                        int4 v = p4[c];
+                        acc += static_cast<int64_t>(v.x) + static_cast<int64_t>(v.y)
+                             + static_cast<int64_t>(v.z) + static_cast<int64_t>(v.w);
+                    }
+                    if (tail + lane < width) acc += static_cast<int64_t>(r[tail + lane]);
+                } else {
+                    for (int64_t c = lane; c < width; c += 32) acc += static_cast<int64_t>(r[c]);
+                }
+            } else {
+                if (width >= 4 && (reinterpret_cast<uintptr_t>(r) & 7u) == 0u) {
+                    int64_t lead = static_cast<int64_t>((reinterpret_cast<uintptr_t>(r) >> 3) & 1u);
+                    int64_t n2 = (width - lead) >> 1;
+                    int64_t tail = lead + (n2 << 1);
+                    if (lane < lead) acc += static_cast<int64_t>(r[lane]);
+                    const longlong2* p2 = reinterpret_cast<const longlong2*>(r + lead);
+                    for (int64_t c = lane; c < n2; c += 32) {
+                        longlong2 v = p2[c];
+                        acc += static_cast<int64_t>(v.x) + static_cast<int64_t>(v.y);
+                    }
+                    if (tail + lane < width) acc += static_cast<int64_t>(r[tail + lane]);
+                } else {
+                    for (int64_t c = lane; c < width; c += 32) acc += static_cast<int64_t>(r[c]);
+                }
+            }
             acc = warp_allsum_i64(acc);
             if (lane == 0) out[row] = static_cast<OutT>(acc);
         } else {
             bool has = false;
             long long best = 0;
-            for (int64_t c = lane; c < width; c += 32) {
-                long long v = static_cast<long long>(r[c]);
+            auto upd = [&](long long v) {
                 if (!has || (OP == 2 ? (v > best) : (v < best))) { best = v; has = true; }
+            };
+            if constexpr (sizeof(InT) == 4) {
+                if (width >= 8 && (reinterpret_cast<uintptr_t>(r) & 3u) == 0u) {
+                    int64_t mis = static_cast<int64_t>((reinterpret_cast<uintptr_t>(r) >> 2) & 3u);
+                    int64_t lead = mis ? (4 - mis) : 0;
+                    int64_t n4 = (width - lead) >> 2;
+                    int64_t tail = lead + (n4 << 2);
+                    if (lane < lead) upd(static_cast<long long>(r[lane]));
+                    const int4* p4 = reinterpret_cast<const int4*>(r + lead);
+                    for (int64_t c = lane; c < n4; c += 32) {
+                        int4 v = p4[c];
+                        upd(static_cast<long long>(v.x));
+                        upd(static_cast<long long>(v.y));
+                        upd(static_cast<long long>(v.z));
+                        upd(static_cast<long long>(v.w));
+                    }
+                    if (tail + lane < width) upd(static_cast<long long>(r[tail + lane]));
+                } else {
+                    for (int64_t c = lane; c < width; c += 32) upd(static_cast<long long>(r[c]));
+                }
+            } else {
+                for (int64_t c = lane; c < width; c += 32) upd(static_cast<long long>(r[c]));
             }
             #pragma unroll
             for (int o = 16; o > 0; o >>= 1) {
