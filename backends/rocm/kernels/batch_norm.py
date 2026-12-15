@@ -46,6 +46,15 @@ __device__ static float2 bn_sum(float2 v, float2* scratch) {
     __syncthreads();
     return v;
 }
+__device__ static float bn_max(float v, float2* scratch) {
+    int lane = threadIdx.x % 64, wave = threadIdx.x / 64;
+    for (int d = 32; d; d >>= 1) v = fmaxf(v, __shfl_down(v, d, 64));
+    if (!lane) scratch[wave].x = v;
+    __syncthreads();
+    v = fmaxf(scratch[0].x, scratch[1].x);
+    __syncthreads();
+    return v;
+}
 // Per-plane tile reductions with channel-major partials for the merge.
 template<int Pack> struct alignas(Pack == 1 ? 4 : 16) BnPack { float v[Pack]; };
 
@@ -83,18 +92,47 @@ __global__ __launch_bounds__(bn_threads) static void bn_stats(const float* x,
     __shared__ float2 scratch[2];
     v = bn_sum(v, scratch);
     float m = v.x / count, sq = v.y / count, variance = fmaf(-m, m, sq);
-    // The anchor removes large common offsets. If it is an outlier,
-    // recompute centered squares rather than subtract close raw moments.
-    if (variance <= .03125f * sq) {
+    float out_mean = anchor + m, out_var = variance;
+    float out_inv = rsqrtf(variance + eps), out_center = m;
+    // The anchor removes large common offsets. If centered squares overflow or
+    // the first-element anchor is an outlier cancelling against m, recompute
+    // unanchored moments scaled by max_abs; otherwise refine variance when close.
+    if (!isfinite(m) || !isfinite(sq) || !isfinite(variance)
+            || (anchor != 0.f && fabsf(out_mean) < .25f * fabsf(anchor))) {
+        float local_max = 0.f;
+        for (int i = threadIdx.x; i < count; i += bn_threads) {
+            float xi = x[(i / spatial * channels + c) * spatial + i % spatial];
+            local_max = fmaxf(local_max, fabsf(xi));
+        }
+        const float max_abs = bn_max(local_max, scratch);
+        if (isfinite(max_abs) && max_abs > 0.f) {
+            float s1 = 0.f;
+            for (int i = threadIdx.x; i < count; i += bn_threads)
+                s1 += x[(i / spatial * channels + c) * spatial + i % spatial] / max_abs;
+            const float ms = bn_sum({s1, 0.f}, scratch).x / count;
+            float s2 = 0.f;
+            for (int i = threadIdx.x; i < count; i += bn_threads) {
+                float d = x[(i / spatial * channels + c) * spatial + i % spatial] / max_abs - ms;
+                s2 = fmaf(d, d, s2);
+            }
+            const float vs = bn_sum({s2, 0.f}, scratch).x / count;
+            const float inv_s = rsqrtf(vs + (eps / max_abs) / max_abs);
+            out_mean = ms * max_abs;
+            out_var = (vs * max_abs) * max_abs;
+            out_inv = -(inv_s / max_abs);
+            out_center = ms * inv_s;
+        }
+    } else if (variance <= .03125f * sq) {
         float z = 0.f;
         for (int i = threadIdx.x; i < count; i += bn_threads) {
             float d = (x[(i / spatial * channels + c) * spatial + i % spatial] - anchor) - m;
             z = fmaf(d, d, z);
         }
-        variance = bn_sum({z, 0.f}, scratch).x / count;
+        out_var = bn_sum({z, 0.f}, scratch).x / count;
+        out_inv = rsqrtf(out_var + eps);
     }
     if (!threadIdx.x) {
-        mean[c] = anchor + m; var[c] = variance; inv[c] = rsqrtf(variance + eps); center[c] = m;
+        mean[c] = out_mean; var[c] = out_var; inv[c] = out_inv; center[c] = out_center;
     }
     return;
 }
@@ -105,11 +143,16 @@ __global__ __launch_bounds__(bn_threads) static void bn_apply(const float* x,
         float* y, int spatial, int channels, int tiles) {
     const int plane = blockIdx.x / tiles, t = blockIdx.x % tiles, c = plane % channels;
     const int begin = t * bn_tile, end = min(begin + bn_tile, spatial), base = plane * spatial;
-    const float a = x[c * spatial], m = center[c], r = inv[c], scale = w[c], shift = b[c];
+    const float a = x[c * spatial], m = center[c], raw_r = inv[c], scale = w[c], shift = b[c];
+    const bool scaled_c = raw_r < 0.f;
+    const float r = scaled_c ? -raw_r : raw_r;
     for (int i = begin + threadIdx.x * Pack; i < end; i += bn_threads * Pack) {
         auto p = *reinterpret_cast<const BnPack<Pack>*>(x + base + i);
         #pragma unroll
-        for (int k = 0; k < Pack; k++) p.v[k] = ((p.v[k] - a) - m) * r * scale + shift;
+        for (int k = 0; k < Pack; k++) {
+            float h = scaled_c ? (p.v[k] * r - m) : (((p.v[k] - a) - m) * r);
+            p.v[k] = h * scale + shift;
+        }
         *reinterpret_cast<BnPack<Pack>*>(y + base + i) = p;
     }
     return;
@@ -122,14 +165,17 @@ __global__ __launch_bounds__(bn_threads) static void bn_grad_partial(const float
     const int plane = blockIdx.x / tiles, t = blockIdx.x % tiles;
     const int c = plane % channels, n = plane / channels;
     const int begin = t * bn_tile, end = min(begin + bn_tile, spatial), base = plane * spatial;
-    const float a = x[c * spatial], m = center[c], r = inv[c];
+    const float a = x[c * spatial], m = center[c], raw_r = inv[c];
+    const bool scaled_c = raw_r < 0.f;
+    const float r = scaled_c ? -raw_r : raw_r;
     float2 v = {0.f, 0.f};
     for (int i = begin + threadIdx.x * Pack; i < end; i += bn_threads * Pack) {
         auto p = *reinterpret_cast<const BnPack<Pack>*>(x + base + i);
         auto d = *reinterpret_cast<const BnPack<Pack>*>(dy + base + i);
         #pragma unroll
         for (int k = 0; k < Pack; k++) {
-            float h = ((p.v[k] - a) - m) * r; v.x += d.v[k]; v.y = fmaf(d.v[k], h, v.y);
+            float h = scaled_c ? (p.v[k] * r - m) : (((p.v[k] - a) - m) * r);
+            v.x += d.v[k]; v.y = fmaf(d.v[k], h, v.y);
         }
     }
     __shared__ float2 scratch[2];
@@ -157,14 +203,17 @@ __global__ __launch_bounds__(bn_threads) static void bn_grad_apply(const float* 
         const float* dw, const float* db, float* dx, int spatial, int channels, int tiles, int batch) {
     const int plane = blockIdx.x / tiles, t = blockIdx.x % tiles, c = plane % channels;
     const int begin = t * bn_tile, end = min(begin + bn_tile, spatial), base = plane * spatial;
-    const float a = x[c * spatial], m = center[c], r = inv[c], scale = w[c] * r;
+    const float a = x[c * spatial], m = center[c], raw_r = inv[c];
+    const bool scaled_c = raw_r < 0.f;
+    const float r = scaled_c ? -raw_r : raw_r, scale = w[c] * r;
     const float aa = db[c] / (batch * spatial), bb = dw[c] / (batch * spatial);
     for (int i = begin + threadIdx.x * Pack; i < end; i += bn_threads * Pack) {
         auto p = *reinterpret_cast<const BnPack<Pack>*>(x + base + i);
         auto d = *reinterpret_cast<const BnPack<Pack>*>(dy + base + i);
         #pragma unroll
         for (int k = 0; k < Pack; k++) {
-            float h = ((p.v[k] - a) - m) * r; d.v[k] = scale * (d.v[k] - aa - h * bb);
+            float h = scaled_c ? (p.v[k] * r - m) : (((p.v[k] - a) - m) * r);
+            d.v[k] = scale * (d.v[k] - aa - h * bb);
         }
         *reinterpret_cast<BnPack<Pack>*>(dx + base + i) = d;
     }
@@ -226,7 +275,8 @@ class _Backward(jt.Function):
             wide = x.float32()
             dout = dy.cast(x.dtype).float32()
             dims = (0, 2, 3)
-            centered = wide - wide.mean(dims, keepdims=True)
+            shifted = wide - wide[:1, :, :1, :1]
+            centered = shifted - shifted.mean(dims, keepdims=True)
             rstd = (centered.sqr().mean(dims, keepdims=True) + self.eps).rsqrt()
             xhat = centered * rstd
             weighted = dout * weight.reshape((1, -1, 1, 1))

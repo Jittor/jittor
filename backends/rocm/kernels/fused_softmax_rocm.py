@@ -168,7 +168,8 @@ class _Scores:
                 key = self._temp(f'bounded_index(int64({emit(index)}), {src.shape[axis]}, {axis}, fault)')
                 expr = self._leaf(src, coords[:axis] + (key,) + coords[axis+1:])
                 query_axis = len(self.shape) - 2
-                if (self.transposed_gather is None and axis == len(shape) - 1
+                if (self.transposed_gather is None and dtype_name(src.dtype) in _FLOATS
+                        and axis == len(shape) - 1
                         and len(shape) >= 2 and coords[-2:] == ('col', f'r{query_axis}')
                         and self.shape[-2] >= 16 and 256 <= self.shape[-1] <= 1024):
                     # A transposed gather sends adjacent lanes to different
@@ -188,7 +189,8 @@ class _Scores:
 
 
 def supported(x, log=False, zero_all_neg_inf=False, dim=-1):
-    return (not log and not jt.flags.amp_reg and not x.is_finished and x.ndim >= 2
+    return (isinstance(x, jt.Var) and dtype_name(x.dtype) in _FLOATS
+            and not log and not jt.flags.amp_reg and not x.is_finished and x.ndim >= 2
             and dim in (-1, x.ndim - 1) and 32 <= x.shape[-1] <= 2048
             and (1 << 16) <= x.numel() <= 2147483647
             and x._producer_op() in (*_ARITHMETIC, 'ternary', 'unary.cast', 'reshape'))
@@ -206,12 +208,14 @@ def _source(shape, lines, expression, ninputs, indexed, transposed_gather, zero)
                        for i, coord in enumerate(_coords('row', shape[:-1])))
     body = '\n            '.join(lines)
     if transposed_gather is None:
-        setup = '''
-    const unsigned row = blockIdx.x * (256 / group) + threadIdx.x / group;
-    if (row >= @ROWS@) return;
-'''.replace('@ROWS@', str(rows))
-        loop, end = '', ''
         blocks = (rows + 3) // 4  # Conservatively overlaunch on wave32.
+        setup = f'''
+    const unsigned rows_per_block = 256 / group;
+    for (unsigned row = blockIdx.x * rows_per_block + threadIdx.x / group;
+         row < {rows}u; row += gridDim.x * rows_per_block) {{
+'''
+        loop = ''
+        end = '}'
     else:
         staged_lines, staged_value = transposed_gather
         staged_body = '\n        '.join(staged_lines)
@@ -224,8 +228,9 @@ def _source(shape, lines, expression, ninputs, indexed, transposed_gather, zero)
     constexpr unsigned tile_rows = 8;
     // Pad to distribute the transposed writes across the 32 LDS banks.
     __shared__ float staged[tile_rows][(width + 31) / 32 * 32 + 4];
-    const unsigned batch = blockIdx.x / tiles;
-    const unsigned start = blockIdx.x % tiles * tile_rows;
+    for (unsigned blk = blockIdx.x; blk < {blocks}u; blk += gridDim.x) {{
+    const unsigned batch = blk / tiles;
+    const unsigned start = blk % tiles * tile_rows;
     const unsigned row_base = batch * queries + start;
     for (unsigned item = threadIdx.x; item < width * tile_rows; item += 256) {{
         const unsigned local = item % tile_rows, col = item / tile_rows;
@@ -240,50 +245,58 @@ def _source(shape, lines, expression, ninputs, indexed, transposed_gather, zero)
         loop = '''
     for (unsigned local_row = threadIdx.x / group; local_row < tile_rows;
          local_row += 256 / group) {
-        if (start + local_row >= queries) return;
+        if (start + local_row >= queries) break;
         const unsigned row = row_base + local_row;
 '''
-        end = '}'
+        end = '}\n    __syncthreads();\n    }'
+    launch_blocks = max(1, min(blocks, 65535))
     return f'''
 __global__ __launch_bounds__(256) static void hip_fused_row_softmax(
         {args}, out0_type* output{fault_arg}) {{
     #pragma clang fp contract(off)
     constexpr unsigned width = {width};
+    constexpr unsigned max_items = (width + 31) / 32;
     const unsigned group = warpSize;
     const unsigned lane = threadIdx.x % group;
-    constexpr unsigned items = (width + warpSize - 1) / warpSize;
+    const unsigned items = (width + group - 1) / group;
 {setup}
 {loop}
     {prefix}
-    float values[items], maximum = -INFINITY;
+    float values[max_items], maximum = -INFINITY;
     #pragma unroll
-    for (unsigned i = 0; i < items; ++i) {{
-        const unsigned col = lane + i * group;
-        float v = -INFINITY;
-        if (col < width) {{
-            {body}
-            v = float({expression});
+    for (unsigned i = 0; i < max_items; ++i) {{
+        if (i < items) {{
+            const unsigned col = lane + i * group;
+            float v = -INFINITY;
+            if (col < width) {{
+                {body}
+                v = float({expression});
+            }}
+            values[i] = v;
+            maximum = fmaxf(maximum, v);
         }}
-        values[i] = v;
-        maximum = fmaxf(maximum, v);
     }}
     maximum = hip_softmax_shift(__shfl(hip_softmax_group_max(maximum, group), 0, group), {int(zero)});
     float sum = 0.f;
     #pragma unroll
-    for (unsigned i = 0; i < items; ++i) {{
-        values[i] = expf(values[i] - maximum);
-        sum += values[i];
+    for (unsigned i = 0; i < max_items; ++i) {{
+        if (i < items) {{
+            values[i] = expf(values[i] - maximum);
+            sum += values[i];
+        }}
     }}
     const float inverse = hip_softmax_inverse(__shfl(hip_softmax_group_sum(sum, group), 0, group), {int(zero)});
     #pragma unroll
-    for (unsigned i = 0; i < items; ++i) {{
-        const unsigned col = lane + i * group;
-        if (col < width) output[row * width + col] = out0_type(values[i] * inverse);
+    for (unsigned i = 0; i < max_items; ++i) {{
+        if (i < items) {{
+            const unsigned col = lane + i * group;
+            if (col < width) output[uint64_t(row) * width + col] = out0_type(values[i] * inverse);
+        }}
     }}
     {end}
     return;
 }}
-hip_fused_row_softmax<<<{blocks}, 256>>>({pointers}, out0_p{fault});
+hip_fused_row_softmax<<<{launch_blocks}, 256>>>({pointers}, out0_p{fault});
 CHECK(hipGetLastError() == hipSuccess);
 '''
 

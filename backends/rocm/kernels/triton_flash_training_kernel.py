@@ -77,9 +77,33 @@ def flash_attn_bwd_preprocess(O,DO,DELTA,M,H,OBS,OHS,ORS,DBS,DHS,DRS,
 
 
 @triton.jit
-def _prob(q,k,l,m,n,M,N,SCALE,CAUSAL:tl.constexpr,FULL:tl.constexpr=False):
+def _row_stats(q,K,b,hk,m,d,M,N,KBS,KHS,KRS,SCALE,k_end,BM:tl.constexpr,BN:tl.constexpr,CAUSAL:tl.constexpr):
+    rmx=tl.full((BM,),float('-inf'),tl.float32)
+    rtotal=tl.full((BM,),0.0,tl.float32)
+    for k_start in range(0,k_end,BN):
+        kn=k_start+tl.arange(0,BN)
+        kk=_rows(K,b,hk,kn,d,KBS,KHS,KRS,N,False)
+        s=tl.dot(q,tl.trans(kk))*(SCALE*1.4426950408889634)
+        valid=(m[:,None]<M)&(kn[None,:]<N)
+        if CAUSAL:
+            valid=valid&(m[:,None]>=kn[None,:])
+        s=tl.where(valid,s,float('-inf'))
+        new_mx=tl.maximum(rmx,tl.max(s,1))
+        norm_mx=new_mx
+        if BN < 64:
+            split_first=(k_start+BN<64)&(k_end>k_start+BN)
+            norm_mx=tl.where(split_first&(new_mx==float('-inf')),0.,new_mx)
+        alpha=tl.math.exp2(rmx-norm_mx)
+        p=tl.math.exp2(s-norm_mx[:,None])
+        rtotal=rtotal*alpha+tl.sum(p,1)
+        rmx=new_mx
+    return rmx,tl.math.log2(rtotal)
+
+
+@triton.jit
+def _prob(q,k,mx,log_total,m,n,M,N,SCALE,CAUSAL:tl.constexpr,FULL:tl.constexpr=False):
     s=tl.dot(q,tl.trans(k))*(SCALE*1.4426950408889634)
-    s=s-l[:,None]
+    s=(s-mx[:,None])-log_total[:,None]
     if not FULL:
         valid=(m[:,None]<M)&(n[None,:]<N)
         if CAUSAL:
@@ -89,13 +113,13 @@ def _prob(q,k,l,m,n,M,N,SCALE,CAUSAL:tl.constexpr,FULL:tl.constexpr=False):
 
 
 @triton.jit
-def _dq_step(q,dy,K,V,b,hk,m,d,l,delta,M,N,KBS,KHS,KRS,VBS,VHS,VRS,SCALE,start,acc,BN:tl.constexpr,CAUSAL:tl.constexpr,FULL:tl.constexpr):
+def _dq_step(q,dy,K,V,b,hk,m,d,mx,log_total,delta,M,N,KBS,KHS,KRS,VBS,VHS,VRS,SCALE,ds_scale,start,acc,BN:tl.constexpr,CAUSAL:tl.constexpr,FULL:tl.constexpr):
     n=start+tl.arange(0,BN)
     k=_rows(K,b,hk,n,d,KBS,KHS,KRS,N,FULL)
     v=_rows(V,b,hk,n,d,VBS,VHS,VRS,N,FULL)
-    p=_prob(q,k,l,m,n,M,N,SCALE,CAUSAL,FULL)
+    p=_prob(q,k,mx,log_total,m,n,M,N,SCALE,CAUSAL,FULL)
     dp=tl.dot(dy,tl.trans(v))
-    ds=p*(dp-delta[:,None])
+    ds=(p*(dp-delta[:,None]))*ds_scale
     acc+=tl.dot(ds.to(k.dtype),k)
     return acc
 
@@ -109,37 +133,56 @@ def flash_attn_bwd_dq(Q,K,V,DO,L,DELTA,DQ,M,N,H,G,QBS,QHS,QRS,KBS,KHS,KRS,VBS,VH
     m=block*BM+tl.arange(0,BM)
     d=tl.arange(0,D)
     q=_rows(Q,b,h,m,d,QBS,QHS,QRS,M)
-    dy=_rows(DO,b,h,m,d,DBS,DHS,DRS,M)
     l=tl.load(L+bh*M+m,m<M,other=0)
-    delta=tl.load(DELTA+bh*M+m,m<M,other=0)
-    acc=tl.full((BM,D),0,tl.float32)
     end=N
     if CAUSAL:
         end=tl.minimum(N,(block*BM//64+1)*64)
+    mx=l
+    log_total=tl.full((BM,),0.0,tl.float32)
+    need=(m<M)&(tl.abs(l)>=4096.0)&(tl.abs(l)!=float('inf'))
+    if tl.max(need.to(tl.int32),0)!=0:
+        rmx,rlog=_row_stats(q,K,b,h//G,m,d,M,N,KBS,KHS,KRS,SCALE,end,BM,BN,CAUSAL)
+        mx=tl.where(need,rmx,mx)
+        log_total=tl.where(need,rlog,log_total)
+    dy=_rows(DO,b,h,m,d,DBS,DHS,DRS,M)
+    delta=tl.load(DELTA+bh*M+m,m<M,other=0)
+    acc=tl.full((BM,D),0,tl.float32)
+    ds_scale=tl.minimum(tl.maximum(SCALE,0.015625),1.0)
+    post_scale=SCALE/ds_scale
     interior=N//BN*BN
     if CAUSAL:
         interior=tl.minimum(interior,block*BM//BN*BN)
     for start in range(0,interior,BN):
-        acc = _dq_step(q,dy,K,V,b,h//G,m,d,l,delta,M,N,KBS,KHS,KRS,VBS,VHS,VRS,SCALE,start,acc,BN,CAUSAL,True)
+        acc = _dq_step(q,dy,K,V,b,h//G,m,d,mx,log_total,delta,M,N,KBS,KHS,KRS,VBS,VHS,VRS,SCALE,ds_scale,start,acc,BN,CAUSAL,True)
     for start in range(interior,end,BN):
-        acc = _dq_step(q,dy,K,V,b,h//G,m,d,l,delta,M,N,KBS,KHS,KRS,VBS,VHS,VRS,SCALE,start,acc,BN,CAUSAL,False)
-    tl.store(DQ+(bh*M+m[:,None])*D+d[None,:],acc*SCALE,m[:,None]<M)
+        acc = _dq_step(q,dy,K,V,b,h//G,m,d,mx,log_total,delta,M,N,KBS,KHS,KRS,VBS,VHS,VRS,SCALE,ds_scale,start,acc,BN,CAUSAL,False)
+    tl.store(DQ+(bh*M+m[:,None])*D+d[None,:],acc*post_scale,m[:,None]<M)
 
 
 @triton.jit
-def _dkdv_step(Q,DO,L,DELTA,k,v,b,h,bh,n,d,M,N,QBS,QHS,QRS,DBS,DHS,DRS,SCALE,start,dk,dv,BM:tl.constexpr,CAUSAL:tl.constexpr,FULL:tl.constexpr):
+def _dkdv_step(Q,K,DO,L,DELTA,k,v,b,h,hk,bh,n,d,M,N,QBS,QHS,QRS,KBS,KHS,KRS,DBS,DHS,DRS,SCALE,ds_scale,start,dk,dv,BM:tl.constexpr,BN:tl.constexpr,CAUSAL:tl.constexpr,FULL:tl.constexpr):
     m=start+tl.arange(0,BM)
     q=_rows(Q,b,h,m,d,QBS,QHS,QRS,M,FULL)
-    dy=_rows(DO,b,h,m,d,DBS,DHS,DRS,M,FULL)
     if FULL:
         l=tl.load(L+bh*M+m)
-        delta=tl.load(DELTA+bh*M+m)
     else:
         l=tl.load(L+bh*M+m,m<M,other=0)
+    mx=l
+    log_total=tl.full((BM,),0.0,tl.float32)
+    need=(m<M)&(tl.abs(l)>=4096.0)&(tl.abs(l)!=float('inf'))
+    if tl.max(need.to(tl.int32),0)!=0:
+        k_end=tl.minimum(N,((start+BM-1)//64+1)*64) if CAUSAL else N
+        rmx,rlog=_row_stats(q,K,b,hk,m,d,M,N,KBS,KHS,KRS,SCALE,k_end,BM,BN,CAUSAL)
+        mx=tl.where(need,rmx,mx)
+        log_total=tl.where(need,rlog,log_total)
+    dy=_rows(DO,b,h,m,d,DBS,DHS,DRS,M,FULL)
+    if FULL:
+        delta=tl.load(DELTA+bh*M+m)
+    else:
         delta=tl.load(DELTA+bh*M+m,m<M,other=0)
-    p=_prob(q,k,l,m,n,M,N,SCALE,CAUSAL,FULL)
+    p=_prob(q,k,mx,log_total,m,n,M,N,SCALE,CAUSAL,FULL)
     dp=tl.dot(dy,tl.trans(v))
-    ds=p*(dp-delta[:,None])
+    ds=(p*(dp-delta[:,None]))*ds_scale
     dk+=tl.dot(tl.trans(ds.to(q.dtype)),q)
     dv+=tl.dot(tl.trans(p.to(dy.dtype)),dy)
     return dk,dv
@@ -158,6 +201,8 @@ def flash_attn_bwd_dkdv(Q,K,V,DO,L,DELTA,DK,DV,M,N,H,G,QBS,QHS,QRS,KBS,KHS,KRS,V
     v=_rows(V,b,hk,n,d,VBS,VHS,VRS,N)
     dk=tl.full((BN,D),0,tl.float32)
     dv=tl.full((BN,D),0,tl.float32)
+    ds_scale=tl.minimum(tl.maximum(SCALE,0.015625),1.0)
+    post_scale=SCALE/ds_scale
     begin=0
     if CAUSAL:
         # Keep the original 64-key tile's causal query traversal even
@@ -172,10 +217,10 @@ def flash_attn_bwd_dkdv(Q,K,V,DO,L,DELTA,DK,DV,M,N,H,G,QBS,QHS,QRS,KBS,KHS,KRS,V
             interior_begin=tl.minimum(M,tl.cdiv((block+1)*BN,BM)*BM)
         interior_end=M//BM*BM
         for start in range(begin,interior_begin,BM):
-            dk,dv = _dkdv_step(Q,DO,L,DELTA,k,v,b,h,bh,n,d,M,N,QBS,QHS,QRS,DBS,DHS,DRS,SCALE,start,dk,dv,BM,CAUSAL,False)
+            dk,dv = _dkdv_step(Q,K,DO,L,DELTA,k,v,b,h,hk,bh,n,d,M,N,QBS,QHS,QRS,KBS,KHS,KRS,DBS,DHS,DRS,SCALE,ds_scale,start,dk,dv,BM,BN,CAUSAL,False)
         for start in range(interior_begin,interior_end,BM):
-            dk,dv = _dkdv_step(Q,DO,L,DELTA,k,v,b,h,bh,n,d,M,N,QBS,QHS,QRS,DBS,DHS,DRS,SCALE,start,dk,dv,BM,CAUSAL,True)
+            dk,dv = _dkdv_step(Q,K,DO,L,DELTA,k,v,b,h,hk,bh,n,d,M,N,QBS,QHS,QRS,KBS,KHS,KRS,DBS,DHS,DRS,SCALE,ds_scale,start,dk,dv,BM,BN,CAUSAL,True)
         for start in range(tl.maximum(interior_begin,interior_end),M,BM):
-            dk,dv = _dkdv_step(Q,DO,L,DELTA,k,v,b,h,bh,n,d,M,N,QBS,QHS,QRS,DBS,DHS,DRS,SCALE,start,dk,dv,BM,CAUSAL,False)
-    tl.store(DK+(bkh*N+n[:,None])*D+d[None,:],dk*SCALE,n[:,None]<N)
+            dk,dv = _dkdv_step(Q,K,DO,L,DELTA,k,v,b,h,hk,bh,n,d,M,N,QBS,QHS,QRS,KBS,KHS,KRS,DBS,DHS,DRS,SCALE,ds_scale,start,dk,dv,BM,BN,CAUSAL,False)
+    tl.store(DK+(bkh*N+n[:,None])*D+d[None,:],dk*post_scale,n[:,None]<N)
     tl.store(DV+(bkh*N+n[:,None])*D+d[None,:],dv,n[:,None]<N)

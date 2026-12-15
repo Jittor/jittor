@@ -18,7 +18,7 @@ def _source(kind):
     # fminf/fmaxf otherwise choose the non-NaN operand). The multiply by 1/6
     # is the same FP32 arithmetic used by the native HIP activation.
     expr = {
-        'hardswish': 'value * clipped * (1.f / 6.f)',
+        'hardswish': '(value >= 3.f ? value : (value <= -3.f ? 0.f : value * (value + 3.f) * (1.f / 6.f)))',
         'hardsigmoid': 'clipped * (1.f / 6.f)',
         'silu': 'value / (1.f + expf(-value))',
     }[kind]
@@ -51,9 +51,15 @@ def _fusible_activation(x, kind):
     wide = ops.float32(x)
     if kind == 'silu':
         result = ops.divide(wide, ops.add(1., ops.exp(ops.negative(wide))))
+    elif kind == 'hardswish':
+        inner = ops.multiply(ops.multiply(wide, ops.add(wide, 3.)), 1. / 6.)
+        result = ops.ternary(
+            ops.unary(wide, 'isnan'), wide,
+            ops.ternary(ops.greater_equal(wide, 3.), wide,
+                        ops.ternary(ops.less_equal(wide, -3.), 0., inner)))
     else:
         clipped = ops.minimum(6., ops.maximum(0., ops.add(wide, 3.)))
-        result = ops.multiply(ops.multiply(wide, clipped) if kind == 'hardswish' else clipped, 1. / 6.)
+        result = ops.ternary(ops.unary(wide, 'isnan'), wide, ops.multiply(clipped, 1. / 6.))
     return _stop_grad_outputs(result.cast(x.dtype))
 
 

@@ -81,7 +81,9 @@ def fused_attention(Q, K, V, O, length, dim, group, log2_scale,
         score = tl.where(valid, score, float("-inf"))
         new_max = tl.maximum(row_max, tl.max(score, 1))
         norm_max = new_max
-        if BN == 32 and not KEY_LENGTH:
+        if KEY_LENGTH:
+            norm_max = tl.where(new_max == float('-inf'), 0., new_max)
+        elif BN == 32:
             # Splitting the first logical 64-key tile must not introduce
             # -Inf - -Inf if only its first half lacks a finite score.
             # Keep the running max at -Inf: an entirely -Inf logical tile

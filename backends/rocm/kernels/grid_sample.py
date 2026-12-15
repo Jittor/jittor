@@ -11,6 +11,7 @@ _BORDER_HEADER = r'''
 namespace jittor {
 
 __device__ static inline float border_position(float normalized, unsigned extent, bool align) {
+    if (isnan(normalized) || (align && extent <= 1u)) return 0.f;
     float position = align ? ((normalized + 1.f) * .5f) * float(extent - 1)
                            : ((normalized + 1.f) * float(extent) - 1.f) * .5f;
     return position < 0.f ? 0.f : position > float(extent - 1) ? float(extent - 1) : position;
@@ -28,11 +29,6 @@ __global__ __launch_bounds__(128) void rocm_border_grid_sample(const T* input, c
     unsigned position = 2 * (batch * points + point);
     float x = border_position(float(grid[position]), width, align);
     float y = border_position(float(grid[position + 1]), height, align);
-    if (isnan(x) || isnan(y)) {
-        for (unsigned c = channel; c < channels && c < channel + CHANNELS; ++c)
-            output[(batch * channels + c) * points + point] = T(x + y);
-        return;
-    }
     unsigned ix = unsigned(x), iy = unsigned(y);
     float dx = x - float(ix), dy = y - float(iy);
     float dnx = float(ix + 1) - x, dny = float(iy + 1) - y;
@@ -101,27 +97,39 @@ struct GridBorderPoint {
 };
 
 __device__ __forceinline__ float position(float coord, int extent, bool align) {
+    if (align && extent <= 1) return 0.f;
     return align ? (coord + 1.f) * .5f * (extent - 1)
                  : ((coord + 1.f) * extent - 1.f) * .5f;
 }
 
 __device__ __forceinline__ GridBorderPoint grid_border_point(
     const float* xy, int h, int w, bool align) {
-    float x = position(xy[0], w, align), y = position(xy[1], h, align);
+    float x = isnan(xy[0]) ? -1.f : position(xy[0], w, align);
+    float y = isnan(xy[1]) ? -1.f : position(xy[1], h, align);
+    if (isnan(x)) x = -1.f;
+    if (isnan(y)) y = -1.f;
     GridBorderPoint point{};
-    if (x >= 0.f && x <= (float)(w - 1)) point.sx = .5f * (align ? w - 1 : w);
-    if (y >= 0.f && y <= (float)(h - 1)) point.sy = .5f * (align ? h - 1 : h);
-    // Clamp leaves NaN coordinates on the non-differentiable branch.
-    // The gfx928 float-to-index conversion in floor_int maps NaN to zero.
-    // Preserve the NaN weights so those indexed neighbors get the same VJP.
-    const bool xn = isnan(x), yn = isnan(y);
-    if (!xn) x = fminf(fmaxf(x, 0.f), (float)(w - 1));
-    if (!yn) y = fminf(fmaxf(y, 0.f), (float)(h - 1));
-    point.x0 = xn ? 0 : (int)x; point.y0 = yn ? 0 : (int)y;
+    if (x > 0.f && x < (float)(w - 1)) point.sx = .5f * (align ? w - 1 : w);
+    if (y > 0.f && y < (float)(h - 1)) point.sy = .5f * (align ? h - 1 : h);
+    x = fminf(fmaxf(x, 0.f), (float)(w - 1));
+    y = fminf(fmaxf(y, 0.f), (float)(h - 1));
+    point.x0 = (int)x; point.y0 = (int)y;
     point.x1 = point.x0 + 1; point.y1 = point.y0 + 1;
     point.dx = x - point.x0; point.dy = y - point.y0;
     point.ux = point.x1 - x; point.uy = point.y1 - y;
     return point;
+}
+
+__device__ __forceinline__ float border_grad_term(
+        float neg0, float pos0, float w0, float neg1, float pos1, float w1, float g, float s) {
+    const float gs = g * s;
+    if (isfinite(gs) && (gs != 0.f || g == 0.f)) {
+        const float k0 = w0 * gs, k1 = w1 * gs;
+        return (pos0 * k0 - neg0 * k0) + (pos1 * k1 - neg1 * k1);
+    }
+    const float d0 = (pos0 - neg0) * w0 + (pos1 - neg1) * w1;
+    if (isfinite(d0)) return (d0 * g) * s;
+    return (((pos0 * w0) * g - (neg0 * w0) * g) + ((pos1 * w1) * g - (neg1 * w1) * g)) * s;
 }
 
 __device__ __forceinline__ float read_border_neighbor(const float* plane, int y, int x, int h, int w) {
@@ -158,7 +166,8 @@ __global__ void grid_border_dgrid(const float* x, const float* grid, const float
     const int record = 2 * (batch * points + pt);
     auto p = grid_border_point(grid + record, h, w, align);
     float u = 0.f, v = 0.f;
-    for (int channel = 0; channel < channels; ++channel) {
+    if (p.sx != 0.f || p.sy != 0.f) {
+        for (int channel = 0; channel < channels; ++channel) {
             const int plane_id = batch * channels + channel;
             const float* src = x + plane_id * h * w;
             const float g = dy[plane_id * points + pt];
@@ -166,11 +175,10 @@ __global__ void grid_border_dgrid(const float* x, const float* grid, const float
             const float b = read_border_neighbor(src, p.y1, p.x0, h, w);
             const float c = read_border_neighbor(src, p.y0, p.x1, h, w);
             const float d = read_border_neighbor(src, p.y1, p.x1, h, w);
-            u += (((c - a) * p.uy + (d - b) * p.dy) * g);
-            v += (((b - a) * p.ux + (d - c) * p.dx) * g);
+            if (p.sx != 0.f) u += border_grad_term(a, c, p.uy, b, d, p.dy, g, p.sx);
+            if (p.sy != 0.f) v += border_grad_term(a, b, p.ux, c, d, p.dx, g, p.sy);
+        }
     }
-    u = p.sx ? u * p.sx : 0.f;
-    v = p.sy ? v * p.sy : 0.f;
     dgrid[record] = u;
     dgrid[record+1] = v;
 }

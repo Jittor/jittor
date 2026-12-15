@@ -193,7 +193,20 @@ def _forward_source(width, group, groups, pack, centered, residual, weight, bias
     # Like the unfused inference LayerNorm, recover finite extreme rows by
     # rescaling in FP32. All rows in a block must participate in the LDS
     # reductions on devices where a row spans multiple hardware waves.
+    eps_scale = 'eps = eps / magnitude;' if multihead else 'eps = (eps / magnitude) / magnitude;'
+    rec_mean = f'''float sum2 = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < items; ++i) {{
+                int col = (tid + i * {group}) * N;
+                if (do_scale && col < width) {{
+                    #pragma unroll
+                    for (int k = 0; k < N; ++k) sum2 += float(cache[i].value[k]) / divisor;
+                }}
+            }}
+            float m = hip_row_reduce<{group}>(sum2, scratch) / width;''' if centered else 'float m = 0.0f;'
     recovery = f'''
+        float divisor = 1.0f;
+        bool do_scale = false;
         bool recover = active && (!isfinite(mu) || !isfinite(sq));
         if ({group} == warpSize ? recover : __syncthreads_or(recover)) {{
             float magnitude = 0.0f;
@@ -207,26 +220,18 @@ def _forward_source(width, group, groups, pack, centered, residual, weight, bias
                 }}
             }}
             magnitude = hip_row_reduce<{group}, true>(magnitude, scratch);
-            if (recover) {{
+            do_scale = recover && isfinite(magnitude) && magnitude > 0.0f;
+            if (do_scale) {{
                 divisor = magnitude;
                 anchor = 0.0f;
-                eps = (eps / magnitude) / magnitude;
+                {eps_scale}
             }}
-            float sum2 = 0.0f;
-            #pragma unroll
-            for (int i = 0; i < items; ++i) {{
-                int col = (tid + i * {group}) * N;
-                if (recover && col < width) {{
-                    #pragma unroll
-                    for (int k = 0; k < N; ++k) sum2 += float(cache[i].value[k]) / divisor;
-                }}
-            }}
-            float m = hip_row_reduce<{group}>(sum2, scratch) / width;
+            {rec_mean}
             float sq2 = 0.0f;
             #pragma unroll
             for (int i = 0; i < items; ++i) {{
                 int col = (tid + i * {group}) * N;
-                if (recover && col < width) {{
+                if (do_scale && col < width) {{
                     #pragma unroll
                     for (int k = 0; k < N; ++k) {{
                         float d = float(cache[i].value[k]) / divisor - m;
@@ -235,14 +240,14 @@ def _forward_source(width, group, groups, pack, centered, residual, weight, bias
                 }}
             }}
             sq2 = hip_row_reduce<{group}>(sq2, scratch);
-            if (recover) {{ mu = m; sq = sq2; }}
+            if (do_scale) {{ mu = m; sq = sq2; }}
         }}
-    ''' if modulated else ''
+    '''
     value = 'float(cache[i].value[k])'
-    inference_value = f'(divisor == 1.0f ? {value} : {value} / divisor)' if modulated else value
+    scaled_value = f'(do_scale ? {value} / divisor : {value})'
     inv = ('float norm = sqrtf(sq);\n        float r = scale / (norm < eps ? eps : norm);' if multihead
            else f'float r = rsqrtf(sq / {width}.0f + eps);')
-    norm = ('float(cache[i].value[k]) * float(wv.value[k]) * r' if multihead else 'd * r')
+    norm = (f'{scaled_value} * float(wv.value[k]) * r' if multihead else 'd * r')
     affine_load = '' if modulated else (
         ('auto wv = hip_norm_affine_load<N>(weight + col);' if weight else '') +
         ('auto bv = hip_norm_affine_load<N>(bias + col);' if bias else ''))
@@ -266,7 +271,8 @@ def _forward_source(width, group, groups, pack, centered, residual, weight, bias
                'weight += (row / repeat) * sw; bias += (row / repeat) * sb;' if modulated else '')
     save = ''
     if stats:
-        save = 'if (!tid) { rstd[row] = r; ' + ('mean[row] = mu; ' if centered else '') + '}'
+        save = ('if (!tid) { rstd[row] = do_scale ? -(r / divisor) : r; '
+                + ('mean[row] = do_scale ? (mu * r) : mu; ' if centered else '') + '}')
     src = f'''
     template <int N>
     __global__ static void __launch_bounds__({group * groups}) hip_{'modulated_layer' if modulated else 'layer' if centered else 'rms'}_norm_forward(
@@ -303,7 +309,6 @@ def _forward_source(width, group, groups, pack, centered, residual, weight, bias
             }}
         }}
         sq = hip_row_reduce<{group}>(sq, scratch);
-        {'float divisor = 1.0f;' if modulated else ''}
         {recovery}
         {inv}
         if (!active) return;
@@ -317,7 +322,7 @@ def _forward_source(width, group, groups, pack, centered, residual, weight, bias
                 {affine_load}
                 #pragma unroll
                 for (int k = 0; k < N; ++k) {{
-                    float d = ({inference_value} - anchor) - mu;
+                    float d = ({scaled_value} - anchor) - mu;
                     {epilogue}
                 }}
                 hip_norm_store(y + base + col, result);
@@ -390,7 +395,8 @@ def _backward_source(width, group, groups, pack, centered, weight, round_norm,
     mean = 'mean[row]' if centered else '0.0f'
     accum = ''
     if need_x or need_w:
-        accum += f'float h = ((float(vx.value[k]) - anchor) - mu) * r;\n                    '
+        accum += ('float h = scaled_row ? (float(vx.value[k]) * r - mu)'
+                  ' : (((float(vx.value[k]) - anchor) - mu) * r);\n                    ')
     if need_x:
         accum += f'''float g = {scaled};
                     xhat[i][k] = h;
@@ -444,8 +450,10 @@ def _backward_source(width, group, groups, pack, centered, weight, round_norm,
             const long long row = first + slot;
             const bool active = row < rows;
             const long long base = row * width;
-            const float r = active ? rstd[row] : 0.0f;
-            const float anchor = active ? {center} : 0.0f;
+            const float raw_r = active ? rstd[row] : 0.0f;
+            const bool scaled_row = raw_r < 0.0f;
+            const float r = scaled_row ? -raw_r : raw_r;
+            const float anchor = active && !scaled_row ? {center} : 0.0f;
             const float mu = active ? {mean} : 0.0f;
             float xhat[items][N], weighted[items][N];
             float cross = 0.0f, sum = 0.0f;
@@ -581,7 +589,11 @@ class _RowBackward(jt.Function):
                 return v.mean(-1, keepdims=True)
             def center(v):
                 return v - avg(v) if self.centered else v
-            cx = center(wide)
+            if self.centered:
+                shifted = wide - wide[..., :1]
+                cx = shifted - avg(shifted)
+            else:
+                cx = wide
             r = (avg(cx.sqr()) + self.eps).rsqrt()
             h = cx * r
             def project(v):

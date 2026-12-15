@@ -65,8 +65,9 @@ def _depthwise_source(kh, kw, stride, padding, dilation, with_bias):
             #pragma unroll
             for (int c = 0; c < %(kw)d; ++c) {
                 const long long x = x0 + (long long)c * %(dw)d;
-                if (y >= 0 && y < height && x >= 0 && x < width)
-                    sum = fmaf(float(image[y * width + x]), float(filter[r * %(kw)d + c]), sum);
+                const float val = (y >= 0 && y < height && x >= 0 && x < width)
+                    ? float(image[y * width + x]) : 0.f;
+                sum = fmaf(val, float(filter[r * %(kw)d + c]), sum);
             }
         }
         %(bias_value)s
@@ -74,7 +75,8 @@ def _depthwise_source(kh, kw, stride, padding, dilation, with_bias):
     }
     constexpr int threads = 128;
     const int count = out0->num;
-    hip_depthwise_conv2d<<<(count + (long long)threads - 1) / threads, threads>>>(
+    auto stream = static_cast<hipStream_t>(backend_ops(BackendId::Rocm).compute_stream(current_device()));
+    hip_depthwise_conv2d<<<(count + (long long)threads - 1) / threads, threads, 0, stream>>>(
         in0_p, in1_p, out0_p%(bias_input)s, count,
         in0->shape[1], in0->shape[2], in0->shape[3], out0->shape[2], out0->shape[3]);
     CHECK(hipGetLastError() == hipSuccess);
@@ -83,13 +85,16 @@ def _depthwise_source(kh, kw, stride, padding, dilation, with_bias):
                bias_value=bias_value)
 
 
+_STREAM_HEADER = '#include "runtime/backend.h"\n#include "runtime/device.h"\n#include <hip/hip_runtime.h>'
+
+
 def _depthwise_conv2d(x, weight, bias, stride, padding, dilation, shape):
     inputs = [x, weight] + ([bias] if bias is not None else [])
     # Conv1d reaches here with a singleton width and may come from a transpose.
     inputs = [v if v._storage_is_contiguous() else v.contiguous() for v in inputs]
-    src = _depthwise_source(*weight.shape[-2:], stride, padding, dilation, bias is not None)
+    src = _depthwise_source(*map(int, weight.shape[-2:]), stride, padding, dilation, bias is not None)
     return _stop_grad_outputs(jt.code(shape, x.dtype, inputs,
-        cuda_header='#include <hip/hip_runtime.h>', cuda_src=src))
+        cuda_header=_STREAM_HEADER, cuda_src=src, backend='rocm'))
 
 
 def _pointwise_vector_shape(x, weight, bias, stride, padding, dilation, groups):
@@ -132,14 +137,15 @@ __global__ static void pointwise_vector(const in0_type* x,const in1_type* w,
 const int batch=in0->shape[0],channels=in0->shape[1],oc=in1->shape[0];
 // More independent blocks for the small output vectors, without changing
 // the per-row arithmetic or the logical 32-lane reduction.
-pointwise_vector<<<(batch*oc+3)/4,128>>>(in0_p,in1_p,in2_p,out0_p,batch,channels,oc);
+auto stream = static_cast<hipStream_t>(backend_ops(BackendId::Rocm).compute_stream(current_device()));
+pointwise_vector<<<(batch*oc+3)/4,128,0,stream>>>(in0_p,in1_p,in2_p,out0_p,batch,channels,oc);
 CHECK(hipGetLastError()==hipSuccess);
 '''
 
 
 def _pointwise_vector(x, weight, bias, shape):
     return _stop_grad_outputs(jt.code(shape, x.dtype, [x, weight, bias],
-        cuda_header='#include <hip/hip_runtime.h>', cuda_src=_POINTWISE_VECTOR_SOURCE))
+        cuda_header=_STREAM_HEADER, cuda_src=_POINTWISE_VECTOR_SOURCE, backend='rocm'))
 
 
 def _narrow_grouped_shape(x, weight, bias, stride, padding, dilation, groups):
@@ -208,8 +214,10 @@ def _grouped_gemm_conv2d(x, weight, bias, stride, padding, dilation, groups, sha
 
 def supports_fast_path(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1,
               *, _depthwise_fast_path=True):
-    from jittor.misc import _pair
-    stride, padding, dilation = map(_pair, (stride, padding, dilation))
+    params = _normalize_params(stride, padding, dilation, groups)
+    if params is None:
+        return False
+    stride, padding, dilation, groups = params
     if groups != 1:
         return (_depthwise_shape(x, weight, bias, stride, padding, dilation, groups,
                                  _depthwise_fast_path) is not None
@@ -268,15 +276,31 @@ def _ordinary_integer(v):
     return type(v) is int or (isinstance(v, Integral) and not isinstance(v, bool))
 
 
+def _normalize_params(stride, padding, dilation, groups):
+    from jittor.misc import _pair
+    stride, padding, dilation = map(_pair, (stride, padding, dilation))
+    if (not _ordinary_integer(groups)
+            or any(len(dims) != 2 for dims in (stride, padding, dilation))
+            or any(not _ordinary_integer(v) for v in (*stride, *padding, *dilation))):
+        return None
+    return tuple(map(int, stride)), tuple(map(int, padding)), tuple(map(int, dilation)), int(groups)
+
+
 def _geometry(x, weight, bias, stride, padding, dilation, groups):
     # Shape/precision validity is independent of the chosen device plan.
     # Ordinary integer geometry is by far the common case: avoid invoking
     # numbers.Integral's ABC machinery for every dimension on every layer.
     if (x.ndim != 4 or weight.ndim != 4
-            or not _ordinary_integer(groups) or not 1 <= groups <= _I64_MAX
+            or not _ordinary_integer(groups)
             or any(len(dims) != 2 for dims in (stride, padding, dilation))
-            or any(not _ordinary_integer(v) or v > _I64_MAX
-                   for v in (*stride, *padding, *dilation))
+            or any(not _ordinary_integer(v) for v in (*stride, *padding, *dilation))):
+        return None
+    stride = tuple(map(int, stride))
+    padding = tuple(map(int, padding))
+    dilation = tuple(map(int, dilation))
+    groups = int(groups)
+    if (not 1 <= groups <= _I64_MAX
+            or any(v > _I64_MAX for v in (*stride, *padding, *dilation))
             or min(*stride, *dilation) <= 0 or min(padding) < 0):
         return None
     xd, wd = dtype_name(x.dtype), dtype_name(weight.dtype)
@@ -287,8 +311,8 @@ def _geometry(x, weight, bias, stride, padding, dilation, groups):
         from .convolution3d import precision_supported
         if not precision_supported(x, weight, bias):
             return None
-    n, ci, h, w = x.shape
-    co, ci_group, kh, kw = weight.shape
+    n, ci, h, w = map(int, x.shape)
+    co, ci_group, kh, kw = map(int, weight.shape)
     if (max(n, ci, h, w, co, ci_group, kh, kw) > _I64_MAX
             or min(ci, h, w, co, kh, kw) <= 0 or n < 0
             or ci != ci_group * groups or co % groups
@@ -301,8 +325,10 @@ def _geometry(x, weight, bias, stride, padding, dilation, groups):
 
 def supported(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1,
               *, _depthwise_fast_path=True):
-    from jittor.misc import _pair
-    stride, padding, dilation = map(_pair, (stride, padding, dilation))
+    params = _normalize_params(stride, padding, dilation, groups)
+    if params is None:
+        return False
+    stride, padding, dilation, groups = params
     return _geometry(x, weight, bias, stride, padding, dilation, groups) is not None
 
 
@@ -344,8 +370,10 @@ def _grouped(x, weight, stride, padding, dilation, groups, shape, need_grad):
 
 def conv2d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1,
            *, _depthwise_fast_path=True):
-    from jittor.misc import _pair
-    stride, padding, dilation = map(_pair, (stride, padding, dilation))
+    params = _normalize_params(stride, padding, dilation, groups)
+    if params is None:
+        return None
+    stride, padding, dilation, groups = params
     shape = _geometry(x, weight, bias, stride, padding, dilation, groups)
     if shape is None:
         return None

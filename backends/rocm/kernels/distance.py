@@ -59,9 +59,17 @@ def supported(x, y):
 
 _HEADER = r'''
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <hip/hip_runtime.h>
 namespace jittor {
+__device__ __forceinline__ static float cdist_abs(float v) { return fabsf(v); }
+__device__ __forceinline__ static double cdist_abs(double v) { return fabs(v); }
+__device__ __forceinline__ static float cdist_max(float a, float b) { return fmaxf(a, b); }
+__device__ __forceinline__ static double cdist_max(double a, double b) { return fmax(a, b); }
+__device__ __forceinline__ static float cdist_sqrt(float v) { return sqrtf(v); }
+__device__ __forceinline__ static double cdist_sqrt(double v) { return sqrt(v); }
+
 template<class I> struct CdistEqualBatches {
     __device__ void offsets(I batch, I& xb, I& yb) const { xb=batch; yb=batch; }
 };
@@ -92,13 +100,24 @@ __device__ static void cdist_short_tile(const T* x,const T* y,T* out,I p,I r,
     for(int d=0;d<D;++d) ys[d]=y[(yb*r+key)*D+d];
     #pragma unroll
     for(int q=0;q<4;++q) if(first+q<p) {
-        T sum=0;
+        T sum=0, max_abs=0;
         #pragma unroll
         for(int d=0;d<D;++d) {
             T delta=x[(xb*p+first+q)*D+d]-ys[d];
+            max_abs=cdist_max(max_abs,cdist_abs(delta));
             sum+=delta*delta;
         }
-        out[(batch*p+first+q)*r+key]=sqrt(sum);
+        T dist=cdist_sqrt(sum);
+        if((!isfinite(sum) || sum==T(0)) && isfinite(max_abs) && max_abs>T(0)) {
+            T scaled=0;
+            #pragma unroll
+            for(int d=0;d<D;++d) {
+                T s=(x[(xb*p+first+q)*D+d]-ys[d])/max_abs;
+                scaled+=s*s;
+            }
+            dist=max_abs*cdist_sqrt(scaled);
+        }
+        out[(batch*p+first+q)*r+key]=dist;
     }
 }
 
@@ -124,27 +143,43 @@ __global__ static void hip_cdist_short_flat(const T* x,const T* y,T* out,I p,I r
 template<int D>
 __global__ __launch_bounds__(128) static void hip_cdist_packed(
         const float* x,const float* y,float* out,uint32_t p,uint32_t r) {
-    const uint32_t key=(blockIdx.x*128+threadIdx.x)*4;
     const uint32_t first=blockIdx.y*2, batch=blockIdx.z;
-    if(key<r) {
-        float ys[4*D];
-        const float* yp=y+(batch*r+key)*D;
-        __builtin_memcpy(ys,__builtin_assume_aligned(yp,16),sizeof(ys));
-        #pragma unroll
-        for(int q=0;q<2;++q) if(first+q<p) {
-            float sum[4]={};
+    const uint32_t key_tiles=(r+511)/512;
+    for(uint32_t bx=blockIdx.x;bx<key_tiles;bx+=gridDim.x) {
+        const uint32_t key=(bx*128+threadIdx.x)*4;
+        if(key<r) {
+            float ys[4*D];
+            const float* yp=y+(uint64_t(batch)*r+key)*D;
+            __builtin_memcpy(ys,__builtin_assume_aligned(yp,16),sizeof(ys));
             #pragma unroll
-            for(int d=0;d<D;++d) {
-                const float v=x[(batch*p+first+q)*D+d];
+            for(int q=0;q<2;++q) if(first+q<p) {
+                float sum[4]={}, max_abs[4]={};
+                #pragma unroll
+                for(int d=0;d<D;++d) {
+                    const float v=x[(uint64_t(batch)*p+first+q)*D+d];
+                    #pragma unroll
+                    for(int k=0;k<4;++k) {
+                        const float delta=v-ys[k*D+d];
+                        max_abs[k]=fmaxf(max_abs[k],fabsf(delta));
+                        sum[k]+=delta*delta;
+                    }
+                }
                 #pragma unroll
                 for(int k=0;k<4;++k) {
-                    const float delta=v-ys[k*D+d];
-                    sum[k]+=delta*delta;
+                    float dist=sqrtf(sum[k]);
+                    if((!isfinite(sum[k]) || sum[k]==0.f) && isfinite(max_abs[k]) && max_abs[k]>0.f) {
+                        float scaled=0.f;
+                        #pragma unroll
+                        for(int d=0;d<D;++d) {
+                            const float s=(x[(uint64_t(batch)*p+first+q)*D+d]-ys[k*D+d])/max_abs[k];
+                            scaled+=s*s;
+                        }
+                        dist=max_abs[k]*sqrtf(scaled);
+                    }
+                    sum[k]=dist;
                 }
+                __builtin_memcpy(__builtin_assume_aligned(out+(uint64_t(batch)*p+first+q)*r+key,16),sum,16);
             }
-            #pragma unroll
-            for(int k=0;k<4;++k) sum[k]=sqrtf(sum[k]);
-            __builtin_memcpy(__builtin_assume_aligned(out+(batch*p+first+q)*r+key,16),sum,16);
         }
     }
     return;
@@ -161,12 +196,28 @@ __global__ static void hip_cdist_wide(const T* x,const T* y,T* out,I pairs,
         I xb,yb; desc.offsets(batch,xb,yb);
         const auto* xp=x+(xb*p+point)*dim;
         const auto* yp=y+(yb*r+key)*dim;
-        T sum=0;
+        T sum=0, max_abs=0;
         for(I i=lane;i<dim;i+=width) {
-            T delta=xp[i]-yp[i]; sum+=delta*delta;
+            T delta=xp[i]-yp[i];
+            max_abs=cdist_max(max_abs,cdist_abs(delta));
+            sum+=delta*delta;
         }
-        for(int shift=width/2;shift;shift/=2) sum+=__shfl_down(sum,shift,width);
-        if(!lane) out[pair]=sqrt(sum);
+        for(int shift=width/2;shift;shift/=2) sum+=__shfl_xor(sum,shift,width);
+        T dist=cdist_sqrt(sum);
+        if(!isfinite(sum) || sum==T(0)) {
+            for(int shift=width/2;shift;shift/=2)
+                max_abs=cdist_max(max_abs,__shfl_xor(max_abs,shift,width));
+            if(isfinite(max_abs) && max_abs>T(0)) {
+                T scaled=0;
+                for(I i=lane;i<dim;i+=width) {
+                    T s=(xp[i]-yp[i])/max_abs;
+                    scaled+=s*s;
+                }
+                for(int shift=width/2;shift;shift/=2) scaled+=__shfl_xor(scaled,shift,width);
+                dist=max_abs*cdist_sqrt(scaled);
+            }
+        }
+        if(!lane) out[pair]=dist;
     }
 }
 }
@@ -205,7 +256,7 @@ def _source(broadcast, wide_index, fp32):
     if(dim<=8 && r%%4==0 && pairs>=262144 && r>=128 && (p+1)/2<=65535 && batch<=65535
             && (reinterpret_cast<uintptr_t>(in1_p)&15)==0
             && (reinterpret_cast<uintptr_t>(out0_p)&15)==0) {
-        dim3 grid((r+511)/512,(p+1)/2,batch);
+        dim3 grid(std::min<uint32_t>(65535u,(r+511)/512),(p+1)/2,batch);
         switch(dim) { %s }
     } else
     ''' % packed_cases
@@ -215,7 +266,7 @@ def _source(broadcast, wide_index, fp32):
     Index dim=in0->shape[in0->shape.size()-1];
     Index pairs=out0->num, batch=pairs/(p*r), tiles=(p+3)/4, key_tiles=(r+127)/128;
     %s
-    %s if(dim<=16 && tiles<=65535 && batch<=65535) {
+    %s if(dim<=16 && key_tiles<=65535 && tiles<=65535 && batch<=65535) {
         dim3 grid(key_tiles,tiles,batch);
         switch(dim) { %s }
     } else if(dim<=16) {

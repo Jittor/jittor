@@ -50,7 +50,7 @@ def _acc_type(dtype):
             'int64': 'uint64_t', 'uint64': 'uint64_t'}[dtype]
 
 
-_HEADER = '#include <hip/hip_runtime.h>\n#include <stdint.h>'
+_HEADER = '#include <hip/hip_runtime.h>\n#include <stdint.h>\n#include <algorithm>'
 
 
 # Last-axis scans have a different memory access pattern from column scans:
@@ -167,56 +167,70 @@ def scan_rows(x, reverse=False):
 
 @lru_cache(maxsize=64)
 def _backward_source(dim, dtype):
+    narrow_prefix = int(dtype in ('float16', 'bfloat16'))
+    prefix_arg = ', float* prefix_buf' if narrow_prefix else ''
+    prefix_pass = ', out1_p' if narrow_prefix else ''
+    write_prefix = 'prefix_buf[offset] = running;' if narrow_prefix else ''
+    read_prefix = ('prefix_buf[offset]' if narrow_prefix
+                   else '(i > 0 ? Acc(y[base + unsigned(i - 1) * inner]) : Acc(1))')
     return r'''
 __global__ static void hip_cumprod_backward(const in0_type* x, const in1_type* y,
-        const in2_type* g, out0_type* dx, unsigned int width,
+        const in2_type* g, out0_type* dx%(prefix_arg)s, unsigned int width,
         unsigned int inner, unsigned int scans) {
     using Acc = %(acc)s;
-    using T = in0_type;
-    const unsigned int scan = blockIdx.x*blockDim.x+threadIdx.x;
-    if (scan >= scans) return;
-    const unsigned int base = scan / inner * width * inner + scan %% inner;
-    unsigned int first_zero = width;
-    for (unsigned int i = 0; i < width; ++i)
-        if (Acc(x[base+i*inner]) == Acc(0)) { first_zero = i; break; }
-    // Before the first zero use the weighted reverse-prefix sum divided by x.
-    // After the first zero every nonzero input and subsequent zero has zero
-    // derivative for finite data. Do not divide by zero at the first zero:
-    // compute its omitted-factor product and weighted suffix instead.
-    Acc acc = Acc(0);
-    for (int i = int(first_zero)-1; i >= 0; --i) {
-        const unsigned int offset = base+i*inner;
-        acc += Acc(T(Acc(y[offset])*Acc(g[offset])));
-        dx[offset] = out0_type(Acc(T(acc))/Acc(x[offset]));
-    }
-    if (first_zero == width) return;
-    Acc product = Acc(1), total = Acc(0);
-    bool past_second_zero = false;
-    for (unsigned int i = first_zero; i < width; ++i) {
-        const unsigned int offset = base+i*inner;
-        if (i != first_zero) {
-            const Acc item = Acc(x[offset]);
-            past_second_zero = past_second_zero || item == Acc(0);
-            // Mask factors and seeds after the second zero. Preserve
-            // Inf*0 and NaN*0 at that boundary, but do not introduce a NaN
-            // from an unrelated nonfinite factor or seed after two zeros.
-            product *= past_second_zero ? Acc(0) : item;
-            dx[offset] = out0_type(0);
+    const unsigned int step = gridDim.x * blockDim.x;
+    for (unsigned int scan = blockIdx.x * blockDim.x + threadIdx.x; scan < scans; scan += step) {
+        const unsigned int base = scan / inner * width * inner + scan %% inner;
+        unsigned int first_zero = width, second_zero = width;
+        Acc running = Acc(1);
+        for (unsigned int i = 0; i < width; ++i) {
+            const unsigned int offset = base + i * inner;
+            %(write_prefix)s
+            const Acc xi = Acc(x[offset]);
+            if (xi == Acc(0)) {
+                if (first_zero == width) {
+                    first_zero = i;
+                } else if (second_zero == width) {
+                    second_zero = i;
+                    if (!%(narrow_prefix)d) break;
+                }
+            }
+            running *= xi;
         }
-        total += Acc(T(Acc(T(product))*(past_second_zero ? Acc(0) : Acc(g[offset]))));
+        // Mask factors and seeds at and after the second zero: every omitted
+        // product there still retains at least one exact zero factor, avoiding
+        // spurious NaNs from unrelated nonfinite values past two zeros while
+        // preserving single-zero Inf*0 and NaN*0 boundary behavior.
+        for (unsigned int i = second_zero; i < width; ++i)
+            dx[base + i * inner] = out0_type(0);
+        if (second_zero > 0) {
+            const unsigned int last = (second_zero < width ? second_zero : width) - 1;
+            Acc suffix = Acc(0);
+            for (int i = int(last); i >= 0; --i) {
+                const unsigned int offset = base + unsigned(i) * inner;
+                if (unsigned(i) == last) {
+                    suffix = Acc(g[offset]);
+                } else {
+                    suffix = Acc(g[offset]) + Acc(x[base + unsigned(i + 1) * inner]) * suffix;
+                }
+                const Acc pref = %(read_prefix)s;
+                dx[offset] = out0_type(pref * suffix);
+            }
+        }
     }
-    const Acc prefix = first_zero ? Acc(y[base+(first_zero-1)*inner]) : Acc(1);
-    dx[base+first_zero*inner] = out0_type(prefix*Acc(T(total)));
 }
 const unsigned int width = in0->shape[%(dim)d];
 unsigned int inner = 1;
 for (int d = %(dim)d + 1; d < in0->shape.size(); ++d) inner *= in0->shape[d];
 const unsigned int scans = in0->num / width;
 if (scans) {
-    hip_cumprod_backward<<<(scans+255)/256,256>>>(in0_p,in1_p,in2_p,out0_p,width,inner,scans);
+    const unsigned int blocks = std::min<unsigned int>((scans + 255) / 256, 65535u);
+    hip_cumprod_backward<<<blocks,256>>>(in0_p,in1_p,in2_p,out0_p%(prefix_pass)s,width,inner,scans);
     CHECK(hipGetLastError()==hipSuccess);
 }
-''' % dict(dim=dim, acc=_acc_type(dtype))
+''' % dict(dim=dim, acc=_acc_type(dtype), narrow_prefix=narrow_prefix,
+           prefix_arg=prefix_arg, prefix_pass=prefix_pass,
+           write_prefix=write_prefix, read_prefix=read_prefix)
 
 
 def _slice(x, dim, begin, end):
@@ -253,9 +267,15 @@ class _ProductGrad(jt.Function):
 
     def execute(self, x, seed, y):
         self.x, self.seed = x, seed
+        dtype = dtype_name(x.dtype)
         tensors = [v if v._storage_is_contiguous() else v.contiguous() for v in (x, y, seed)]
+        if dtype in ('float16', 'bfloat16'):
+            dx, _ = jt.code([x.shape, x.shape], [x.dtype, 'float32'], tensors,
+                            cuda_header=_HEADER, cuda_src=_backward_source(self.dim, dtype),
+                            backend='rocm')
+            return dx
         return jt.code(x.shape, x.dtype, tensors, cuda_header=_HEADER,
-                       cuda_src=_backward_source(self.dim, dtype_name(x.dtype)), backend='rocm')
+                       cuda_src=_backward_source(self.dim, dtype), backend='rocm')
 
     def grad(self, h):
         if h is None:

@@ -489,6 +489,17 @@ __device__ static float2 group_pair_sum(float2 v, float2* scratch) {
     __syncthreads();  // All waves have consumed the LDS partials.
     return v;
 }
+__device__ static float group_max(float v, float2* scratch) {
+    const int lane = threadIdx.x % warpSize, wave = threadIdx.x / warpSize;
+    for (int d = warpSize / 2; d; d /= 2)
+        v = fmaxf(v, __shfl_down(v, d, warpSize));
+    if (!lane) scratch[wave].x = v;
+    __syncthreads();
+    v = 0.f;
+    for (int i = 0; i < threads / warpSize; ++i) v = fmaxf(v, scratch[i].x);
+    __syncthreads();
+    return v;
+}
 }
 '''
 
@@ -516,7 +527,39 @@ __global__ __launch_bounds__(threads) static void gn_train_row(const in0_type* x
     v = group_pair_sum(v, scratch);
     float center = v.x / width;
     float variance = fmaf(-center, center, v.y / width);
-    if (variance <= .03125f * (v.y / width)) {
+    float divisor = 1.f;
+    bool scaled_row = false;
+    if (!isfinite(center) || !isfinite(variance)) {
+        float local_max = 0.f;
+        for (int i = threadIdx.x * Pack; i < width; i += threads * Pack) {
+            P p = *reinterpret_cast<const P*>(x + base + i);
+            #pragma unroll
+            for (int k = 0; k < Pack; ++k) local_max = fmaxf(local_max, fabsf(float(p.values[k])));
+        }
+        const float max_abs = group_max(local_max, scratch);
+        if (isfinite(max_abs) && max_abs > 0.f) {
+            scaled_row = true;
+            divisor = max_abs;
+            float s1 = 0.f;
+            for (int i = threadIdx.x * Pack; i < width; i += threads * Pack) {
+                P p = *reinterpret_cast<const P*>(x + base + i);
+                #pragma unroll
+                for (int k = 0; k < Pack; ++k) s1 += float(p.values[k]) / divisor;
+            }
+            center = group_pair_sum({s1, 0.f}, scratch).x / width;
+            float s2 = 0.f;
+            for (int i = threadIdx.x * Pack; i < width; i += threads * Pack) {
+                P p = *reinterpret_cast<const P*>(x + base + i);
+                #pragma unroll
+                for (int k = 0; k < Pack; ++k) {
+                    float d = float(p.values[k]) / divisor - center;
+                    s2 = fmaf(d, d, s2);
+                }
+            }
+            variance = group_pair_sum({s2, 0.f}, scratch).x / width;
+            eps = (eps / divisor) / divisor;
+        }
+    } else if (variance <= .03125f * (v.y / width)) {
         float sum = 0.f;
         for (int i = threadIdx.x * Pack; i < width; i += threads * Pack) {
             P p = *reinterpret_cast<const P*>(x + base + i);
@@ -530,7 +573,8 @@ __global__ __launch_bounds__(threads) static void gn_train_row(const in0_type* x
     }
     float inv = rsqrtf(variance + eps);
     if (!threadIdx.x) {
-        stats[2 * row] = center; stats[2 * row + 1] = inv;
+        stats[2 * row] = scaled_row ? (center * inv) : center;
+        stats[2 * row + 1] = scaled_row ? -(inv / divisor) : inv;
     }
     for (int i = threadIdx.x * Pack; i < width; i += threads * Pack) {
         int channel = (row * cpg + i / spatial) % channels;
@@ -538,8 +582,11 @@ __global__ __launch_bounds__(threads) static void gn_train_row(const in0_type* x
         P p = *reinterpret_cast<const P*>(x + base + i);
         Q q;
         #pragma unroll
-        for (int k = 0; k < Pack; ++k)
-            q.values[k] = out0_type(((float(p.values[k]) - anchor) - center) * inv * scale + shift);
+        for (int k = 0; k < Pack; ++k) {
+            float d = scaled_row ? (float(p.values[k]) / divisor - center)
+                                 : ((float(p.values[k]) - anchor) - center);
+            q.values[k] = out0_type(d * inv * scale + shift);
+        }
         *reinterpret_cast<Q*>(y + base + i) = q;
     }
     return;
@@ -579,7 +626,29 @@ __global__ __launch_bounds__(threads) static void gn_train_stats(const in0_type*
     v = group_pair_sum(v, scratch);
     float center = v.x / width;
     float variance = fmaf(-center, center, v.y / width);
-    if (variance <= .03125f * (v.y / width)) {
+    float divisor = 1.f;
+    bool scaled_row = false;
+    if (!isfinite(center) || !isfinite(variance)) {
+        float local_max = 0.f;
+        for (int i = threadIdx.x; i < width; i += threads)
+            local_max = fmaxf(local_max, fabsf(float(x[blockIdx.x * width + i])));
+        const float max_abs = group_max(local_max, scratch);
+        if (isfinite(max_abs) && max_abs > 0.f) {
+            scaled_row = true;
+            divisor = max_abs;
+            float s1 = 0.f;
+            for (int i = threadIdx.x; i < width; i += threads)
+                s1 += float(x[blockIdx.x * width + i]) / divisor;
+            center = group_pair_sum({s1, 0.f}, scratch).x / width;
+            float s2 = 0.f;
+            for (int i = threadIdx.x; i < width; i += threads) {
+                float d = float(x[blockIdx.x * width + i]) / divisor - center;
+                s2 = fmaf(d, d, s2);
+            }
+            variance = group_pair_sum({s2, 0.f}, scratch).x / width;
+            eps = (eps / divisor) / divisor;
+        }
+    } else if (variance <= .03125f * (v.y / width)) {
         // Recover accurately when the first sample is an outlier relative
         // to the variance. All waves enter the same block-wide reduction.
         float anchor = float(x[blockIdx.x * width]);
@@ -591,8 +660,9 @@ __global__ __launch_bounds__(threads) static void gn_train_stats(const in0_type*
         variance = group_pair_sum({sum, 0.f}, scratch).x / width;
     }
     if (!threadIdx.x) {
-        stats[2 * blockIdx.x] = center;
-        stats[2 * blockIdx.x + 1] = rsqrtf(variance + eps);
+        const float inv = rsqrtf(variance + eps);
+        stats[2 * blockIdx.x] = scaled_row ? (center * inv) : center;
+        stats[2 * blockIdx.x + 1] = scaled_row ? -(inv / divisor) : inv;
     }
     return;
 }
@@ -602,7 +672,9 @@ __global__ __launch_bounds__(threads) static void gn_train_apply(const in0_type*
         out0_type* y, int spatial, int tiles, int channels, int cpg) {
     int plane = blockIdx.x / tiles, t = blockIdx.x % tiles, row = plane / cpg;
     float anchor = float(x[row * cpg * spatial]);
-    float center = stats[2 * row], inv = stats[2 * row + 1];
+    float center = stats[2 * row], raw_inv = stats[2 * row + 1];
+    const bool scaled_row = raw_inv < 0.f;
+    const float inv = scaled_row ? -raw_inv : raw_inv;
     float scale = float(w[plane % channels]), shift = float(b[plane % channels]);
     using P = GroupTrainPack<in0_type, Pack>;
     using Q = GroupTrainPack<out0_type, Pack>;
@@ -611,8 +683,11 @@ __global__ __launch_bounds__(threads) static void gn_train_apply(const in0_type*
         P p = *reinterpret_cast<const P*>(x + j);
         Q q;
         #pragma unroll
-        for (int k = 0; k < Pack; ++k)
-            q.values[k] = out0_type(((float(p.values[k]) - anchor) - center) * inv * scale + shift);
+        for (int k = 0; k < Pack; ++k) {
+            float h = scaled_row ? (float(p.values[k]) * inv - center)
+                                 : (((float(p.values[k]) - anchor) - center) * inv);
+            q.values[k] = out0_type(h * scale + shift);
+        }
         *reinterpret_cast<Q*>(y + j) = q;
     }
     return;
@@ -654,7 +729,9 @@ __global__ __launch_bounds__(threads) static void gn_grad_row(const in0_type* x,
     const int row = blockIdx.x, width = spatial * cpg, base = row * width;
     const int lane = threadIdx.x % warpSize, wave = threadIdx.x / warpSize;
     const int waves = threads / warpSize;
-    float anchor = float(x[base]), center = stats[2 * row], inv = stats[2 * row + 1];
+    float anchor = float(x[base]), center = stats[2 * row], raw_inv = stats[2 * row + 1];
+    const bool scaled_row = raw_inv < 0.f;
+    const float inv = scaled_row ? -raw_inv : raw_inv;
     using P = GroupTrainPack<in0_type, Pack>;
     using D = GroupTrainPack<in1_type, Pack>;
     using Q = GroupTrainPack<out0_type, Pack>;
@@ -667,7 +744,8 @@ __global__ __launch_bounds__(threads) static void gn_grad_row(const in0_type* x,
             D d = *reinterpret_cast<const D*>(dy + start + i);
             #pragma unroll
             for (int k = 0; k < Pack; ++k) {
-                float h = ((float(p.values[k]) - anchor) - center) * inv;
+                float h = scaled_row ? (float(p.values[k]) * inv - center)
+                                     : (((float(p.values[k]) - anchor) - center) * inv);
                 float g = float(d.values[k]);
                 v.x += g; v.y = fmaf(g, h, v.y);
             }
@@ -700,7 +778,8 @@ __global__ __launch_bounds__(threads) static void gn_grad_row(const in0_type* x,
         Q q;
         #pragma unroll
         for (int k = 0; k < Pack; ++k) {
-            float h = ((float(p.values[k]) - anchor) - center) * inv;
+            float h = scaled_row ? (float(p.values[k]) * inv - center)
+                                 : (((float(p.values[k]) - anchor) - center) * inv);
             q.values[k] = out0_type(inv * (float(d.values[k]) * scale - a - h * b));
         }
         *reinterpret_cast<Q*>(dx + base + i) = q;
@@ -713,7 +792,9 @@ __global__ __launch_bounds__(threads) static void gn_grad_partial(const in0_type
         int spatial, int tiles, int cpg) {
     int plane = blockIdx.x / tiles, t = blockIdx.x % tiles, row = plane / cpg;
     float anchor = float(x[row * cpg * spatial]);
-    float center = stats[2 * row], inv = stats[2 * row + 1];
+    float center = stats[2 * row], raw_inv = stats[2 * row + 1];
+    const bool scaled_row = raw_inv < 0.f;
+    const float inv = scaled_row ? -raw_inv : raw_inv;
     float2 v = {0.f, 0.f};
     using P = GroupTrainPack<in0_type, Pack>;
     using D = GroupTrainPack<in1_type, Pack>;
@@ -723,7 +804,8 @@ __global__ __launch_bounds__(threads) static void gn_grad_partial(const in0_type
         const D d = *reinterpret_cast<const D*>(dy + j);
         #pragma unroll
         for (int k = 0; k < Pack; ++k) {
-            float h = ((float(p.values[k]) - anchor) - center) * inv;
+            float h = scaled_row ? (float(p.values[k]) * inv - center)
+                                 : (((float(p.values[k]) - anchor) - center) * inv);
             float g = float(d.values[k]);
             v.x += g; v.y = fmaf(g, h, v.y);
         }
@@ -773,7 +855,9 @@ __global__ __launch_bounds__(threads) static void gn_grad_apply(const in0_type* 
         out0_type* dx, int spatial, int tiles, int channels, int cpg) {
     int plane = blockIdx.x / tiles, t = blockIdx.x % tiles, row = plane / cpg;
     float anchor = float(x[row * cpg * spatial]);
-    float center = stats[2 * row], inv = stats[2 * row + 1];
+    float center = stats[2 * row], raw_inv = stats[2 * row + 1];
+    const bool scaled_row = raw_inv < 0.f;
+    const float inv = scaled_row ? -raw_inv : raw_inv;
     float scale = float(w[plane % channels]);
     float a = sums[2 * row], b = sums[2 * row + 1];
     using P = GroupTrainPack<in0_type, Pack>;
@@ -786,7 +870,8 @@ __global__ __launch_bounds__(threads) static void gn_grad_apply(const in0_type* 
         Q q;
         #pragma unroll
         for (int k = 0; k < Pack; ++k) {
-            float h = ((float(p.values[k]) - anchor) - center) * inv;
+            float h = scaled_row ? (float(p.values[k]) * inv - center)
+                                 : (((float(p.values[k]) - anchor) - center) * inv);
             q.values[k] = out0_type(inv * (float(d.values[k]) * scale - a - h * b));
         }
         *reinterpret_cast<Q*>(dx + j) = q;
@@ -849,6 +934,19 @@ __device__ static float2 cached_train_sum(float2 v, float2* scratch) {
     return v;
 }
 
+template<int Threads>
+__device__ static float cached_train_max(float v, float2* scratch) {
+    const int lane = threadIdx.x % 64, wave = threadIdx.x / 64;
+    for (int d = 32; d; d >>= 1) v = fmaxf(v, __shfl_down(v, d, 64));
+    if (!lane) scratch[wave].x = v;
+    __syncthreads();
+    v = 0.f;
+    #pragma unroll
+    for (int i = 0; i < Threads / 64; ++i) v = fmaxf(v, scratch[i].x);
+    __syncthreads();
+    return v;
+}
+
 template<int Cpg, int Spatial, int Lanes>
 __global__ __launch_bounds__(Cpg * Lanes) static void gn_cached_train(
         const float* x, const float* w, const float* b, float* stats,
@@ -872,9 +970,42 @@ __global__ __launch_bounds__(Cpg * Lanes) static void gn_cached_train(
     }
     __shared__ float2 scratch[nth / 64];
     v = cached_train_sum<nth>(v, scratch);
-    const float center = v.x / width;
+    float center = v.x / width;
     float variance = fmaf(-center, center, v.y / width);
-    if (variance <= .03125f * (v.y / width)) {
+    float divisor = 1.f;
+    bool scaled_row = false;
+    if (!isfinite(center) || !isfinite(variance)) {
+        float local_max = 0.f;
+        #pragma unroll
+        for (int i = 0; i < packs; ++i) {
+            float4 p = reinterpret_cast<const float4*>(x + base)[lane + i * Lanes];
+            local_max = fmaxf(local_max, fmaxf(fmaxf(fabsf(p.x), fabsf(p.y)), fmaxf(fabsf(p.z), fabsf(p.w))));
+        }
+        const float max_abs = cached_train_max<nth>(local_max, scratch);
+        if (isfinite(max_abs) && max_abs > 0.f) {
+            scaled_row = true;
+            divisor = max_abs;
+            float s1 = 0.f;
+            #pragma unroll
+            for (int i = 0; i < packs; ++i) {
+                float4 p = reinterpret_cast<const float4*>(x + base)[lane + i * Lanes];
+                p.x /= divisor; p.y /= divisor; p.z /= divisor; p.w /= divisor;
+                values[i] = p;
+                s1 += (p.x + p.y) + (p.z + p.w);
+            }
+            center = cached_train_sum<nth>({s1, 0.f}, scratch).x / width;
+            float s2 = 0.f;
+            #pragma unroll
+            for (int i = 0; i < packs; ++i) {
+                float4 p = values[i];
+                p.x -= center; p.y -= center; p.z -= center; p.w -= center;
+                s2 = fmaf(p.x,p.x,s2); s2 = fmaf(p.y,p.y,s2);
+                s2 = fmaf(p.z,p.z,s2); s2 = fmaf(p.w,p.w,s2);
+            }
+            variance = cached_train_sum<nth>({s2, 0.f}, scratch).x / width;
+            eps = (eps / divisor) / divisor;
+        }
+    } else if (variance <= .03125f * (v.y / width)) {
         float sum = 0.f;
         #pragma unroll
         for (int i = 0; i < packs; ++i) {
@@ -886,7 +1017,10 @@ __global__ __launch_bounds__(Cpg * Lanes) static void gn_cached_train(
         variance = cached_train_sum<nth>({sum,0.f}, scratch).x / width;
     }
     const float inv = rsqrtf(variance + eps);
-    if (!threadIdx.x) { stats[row * 2] = center; stats[row * 2 + 1] = inv; }
+    if (!threadIdx.x) {
+        stats[row * 2] = scaled_row ? (center * inv) : center;
+        stats[row * 2 + 1] = scaled_row ? -(inv / divisor) : inv;
+    }
     const int c = (row * Cpg + channel) % channels;
     const float scale = w[c], shift = b[c];
     #pragma unroll
@@ -910,7 +1044,9 @@ __global__ __launch_bounds__(Cpg * Lanes) static void gn_cached_grad(
     const int row = blockIdx.x, channel = threadIdx.x / Lanes;
     const int lane = threadIdx.x % Lanes;
     const int base = row * width + channel * Spatial;
-    const float anchor = x[row * width], center = stats[2 * row], inv = stats[2 * row + 1];
+    const float anchor = x[row * width], center = stats[2 * row], raw_inv = stats[2 * row + 1];
+    const bool scaled_row = raw_inv < 0.f;
+    const float inv = scaled_row ? -raw_inv : raw_inv;
     const float scale = w[(row * Cpg + channel) % channels];
     float4 h[packs], g[packs];
     float2 v = {0.f,0.f};
@@ -918,8 +1054,13 @@ __global__ __launch_bounds__(Cpg * Lanes) static void gn_cached_grad(
     for (int i = 0; i < packs; ++i) {
         float4 p = reinterpret_cast<const float4*>(x + base)[lane + i * Lanes];
         float4 d = reinterpret_cast<const float4*>(dy + base)[lane + i * Lanes];
-        p.x = ((p.x-anchor)-center)*inv; p.y = ((p.y-anchor)-center)*inv;
-        p.z = ((p.z-anchor)-center)*inv; p.w = ((p.w-anchor)-center)*inv;
+        if (scaled_row) {
+            p.x = p.x * inv - center; p.y = p.y * inv - center;
+            p.z = p.z * inv - center; p.w = p.w * inv - center;
+        } else {
+            p.x = ((p.x-anchor)-center)*inv; p.y = ((p.y-anchor)-center)*inv;
+            p.z = ((p.z-anchor)-center)*inv; p.w = ((p.w-anchor)-center)*inv;
+        }
         h[i] = p; g[i] = d;
         v.x += (d.x+d.y)+(d.z+d.w);
         v.y = fmaf(d.x,p.x,v.y); v.y = fmaf(d.y,p.y,v.y);
@@ -1071,7 +1212,8 @@ class _GroupBackward(jt.Function):
         with jt.enable_grad(), jt.flag_scope(amp_reg=0):
             z = x.float32().reshape(shape)
             d = dy.float32()
-            c = z - z.mean(-1, keepdims=True)
+            delta = z - z[..., :1]
+            c = delta - delta.mean(-1, keepdims=True)
             r = (c.sqr().mean(-1, keepdims=True) + self.eps).rsqrt()
             h = c * r
             def avg(v):

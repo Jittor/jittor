@@ -509,11 +509,11 @@ def join_mean(x, divisor=None):
         return None
     size = max(v.numel() for v in inputs)
     blocks = min(_MEAN_MAX_BLOCKS, (size + _MEAN_TILE - 1) // _MEAN_TILE)
-    # Match the native FP32 mean's per-element scaling, avoiding overflow
-    # from summing before division. As with parallel native reductions, a
-    # different legal reduction tree can change the last bits of the mean.
+    # Accumulate unscaled partial sums first so tiny normal/subnormal values
+    # do not underflow when pre-multiplied by 1/total, and retain a power-of-two
+    # pre-scaled fallback chain for finite sums that overflow FP32.
     result, _ = _stop_grad_outputs(jt.code(
-        [(), (blocks * len(inputs),)], ['float32', 'float32'], inputs,
+        [(), (blocks * len(inputs), 2)], ['float32', 'float32'], inputs,
         cuda_header=_MEAN_HEADER, cuda_src=_mean_source(len(inputs)), backend='rocm'))
     return result
 
@@ -524,12 +524,13 @@ def _mean_source(count):
     sizes = ', '.join(f'unsigned(in{i}->num)' for i in range(count))
     return r'''
     __global__ __launch_bounds__(256) static void join_mean_partial(JoinMeanArgs<%(count)d> args,
-                                              float* partial, float scale) {
+                                              float2* partial, float pre_scale) {
         constexpr unsigned tile = %(tile)d;
         const unsigned input = blockIdx.y;
         const float* source = args.ptr[input];
         const unsigned length = args.size[input];
         float accumulators[8] = {};
+        float scaled[8] = {};
         const bool aligned = (reinterpret_cast<uintptr_t>(source) & 15) == 0;
         for (unsigned base = blockIdx.x * tile; base < length; base += gridDim.x * tile) {
             if (aligned && length - base >= tile) {
@@ -538,41 +539,69 @@ def _mean_source(count):
                 const auto* packed = reinterpret_cast<const float4*>(source + base);
                 const float4 a = packed[threadIdx.x];
                 const float4 b = packed[threadIdx.x + blockDim.x];
-                accumulators[0] += a.x * scale;
-                accumulators[1] += a.y * scale;
-                accumulators[2] += a.z * scale;
-                accumulators[3] += a.w * scale;
-                accumulators[4] += b.x * scale;
-                accumulators[5] += b.y * scale;
-                accumulators[6] += b.z * scale;
-                accumulators[7] += b.w * scale;
+                accumulators[0] += a.x;
+                accumulators[1] += a.y;
+                accumulators[2] += a.z;
+                accumulators[3] += a.w;
+                accumulators[4] += b.x;
+                accumulators[5] += b.y;
+                accumulators[6] += b.z;
+                accumulators[7] += b.w;
+                scaled[0] += a.x * pre_scale;
+                scaled[1] += a.y * pre_scale;
+                scaled[2] += a.z * pre_scale;
+                scaled[3] += a.w * pre_scale;
+                scaled[4] += b.x * pre_scale;
+                scaled[5] += b.y * pre_scale;
+                scaled[6] += b.z * pre_scale;
+                scaled[7] += b.w * pre_scale;
             } else {
                 #pragma unroll
                 for (unsigned item = 0; item < 8; ++item) {
                     const unsigned index = base + item * blockDim.x + threadIdx.x;
-                    if (index < length) accumulators[item] += source[index] * scale;
+                    if (index < length) {
+                        const float v = source[index];
+                        accumulators[item] += v;
+                        scaled[item] += v * pre_scale;
+                    }
                 }
             }
         }
         float total = ((accumulators[0] + accumulators[1]) + (accumulators[2] + accumulators[3]))
                     + ((accumulators[4] + accumulators[5]) + (accumulators[6] + accumulators[7]));
-        total = join_mean_block_sum(total);
-        if (threadIdx.x == 0) partial[input * gridDim.x + blockIdx.x] = total;
+        float total_scaled = ((scaled[0] + scaled[1]) + (scaled[2] + scaled[3]))
+                           + ((scaled[4] + scaled[5]) + (scaled[6] + scaled[7]));
+        const float2 reduced = join_mean_block_sum(float2{total, total_scaled});
+        if (threadIdx.x == 0) partial[input * gridDim.x + blockIdx.x] = reduced;
         return;
     }
-    __global__ __launch_bounds__(256) static void join_mean_finish(const float* partial, float* out, unsigned count) {
-        float total = 0.f;
-        for (unsigned index = threadIdx.x; index < count; index += blockDim.x) total += partial[index];
-        total = join_mean_block_sum(total);
-        if (threadIdx.x == 0) out[0] = total;
+    __global__ __launch_bounds__(256) static void join_mean_finish(
+            const float2* partial, float* out, unsigned count, unsigned total_elements, double post_scale) {
+        float2 acc{0.f, 0.f};
+        for (unsigned index = threadIdx.x; index < count; index += blockDim.x) {
+            const float2 p = partial[index];
+            acc.x += p.x;
+            acc.y += p.y;
+        }
+        acc = join_mean_block_sum(acc);
+        if (threadIdx.x == 0) {
+            out[0] = isfinite(acc.x)
+                ? float(double(acc.x) / double(total_elements))
+                : float(double(acc.y) * post_scale);
+        }
         return;
     }
     JoinMeanArgs<%(count)d> args{{%(pointers)s}, {%(sizes)s}};
     unsigned total = 0, longest = 0;
     for (unsigned n : args.size) { total += n; longest = std::max(longest, n); }
     const unsigned blocks = std::min(%(max_blocks)du, (longest + %(tile)d - 1) / %(tile)d);
-    join_mean_partial<<<dim3(blocks, %(count)d), 256>>>(args, out1_p, float(1.0 / total));
-    join_mean_finish<<<1, 256>>>(out1_p, out0_p, blocks * %(count)d);
+    double pow2 = 1.0;
+    while (pow2 < double(total)) pow2 *= 2.0;
+    const float pre_scale = float(1.0 / pow2);
+    const double post_scale = pow2 / double(total);
+    auto* partial_ptr = reinterpret_cast<float2*>(out1_p);
+    join_mean_partial<<<dim3(blocks, %(count)d), 256>>>(args, partial_ptr, pre_scale);
+    join_mean_finish<<<1, 256>>>(partial_ptr, out0_p, blocks * %(count)d, total, post_scale);
     CHECK(hipGetLastError() == hipSuccess);
     ''' % dict(count=count, pointers=pointers, sizes=sizes,
                tile=_MEAN_TILE, max_blocks=_MEAN_MAX_BLOCKS)
@@ -581,20 +610,27 @@ def _mean_source(count):
 _MEAN_HEADER = r'''
 #include <hip/hip_runtime.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 namespace jittor {
 template<int N> struct JoinMeanArgs { const float* ptr[N]; unsigned size[N]; };
-__device__ static float join_mean_block_sum(float value) {
+__device__ static float2 join_mean_block_sum(float2 value) {
     constexpr unsigned width = 32;
     const unsigned lane = threadIdx.x % width;
     const unsigned wave = threadIdx.x / width;
-    __shared__ float sums[8];
-    for (unsigned step = width / 2; step; step /= 2) value += __shfl_down(value, step, width);
+    __shared__ float2 sums[8];
+    for (unsigned step = width / 2; step; step /= 2) {
+        value.x += __shfl_down(value.x, step, width);
+        value.y += __shfl_down(value.y, step, width);
+    }
     if (lane == 0) sums[wave] = value;
     __syncthreads();
     if (wave == 0) {
-        value = lane < 8 ? sums[lane] : 0.f;
-        for (unsigned step = width / 2; step; step /= 2) value += __shfl_down(value, step, width);
+        value = lane < 8 ? sums[lane] : float2{0.f, 0.f};
+        for (unsigned step = width / 2; step; step /= 2) {
+            value.x += __shfl_down(value.x, step, width);
+            value.y += __shfl_down(value.y, step, width);
+        }
     }
     return value;
 }

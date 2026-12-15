@@ -4,6 +4,7 @@
 #include "mem/allocator.h"
 #include "runtime/device.h"
 #include "runtime/backend.h"
+#include "runtime/graph_capture.h"
 @if(NDIM==1,
 #if __has_include(<rocprim/device/device_select.hpp>) && __has_include(<rocprim/iterator/counting_iterator.hpp>)
 #include <rocprim/device/device_select.hpp>
@@ -25,6 +26,8 @@ constexpr int where_threads = 256;
 __global__ __launch_bounds__(where_threads) static void rocm_where_kernel(
     uint64_t count,
     @for(i, 0, NDIM, 1, uint64_t shape@i, )
+    @for(i, 0, NDIM, 1, int64_t stride@i, )
+    bool contiguous,
     const Ti* condp,
     @for(i, 0, NDIM, 1, To* outs@i@@p, )
     uint64_t* selected_count
@@ -34,7 +37,17 @@ __global__ __launch_bounds__(where_threads) static void rocm_where_kernel(
     uint64_t total = 0;
     for (uint64_t base = 0; base < count; base += where_threads) {
         uint64_t linear = base + tid;
-        bool present = linear < count && !!condp[linear];
+        bool present = false;
+        if (linear < count) {
+            if (contiguous) {
+                present = !!condp[linear];
+            } else {
+                uint64_t rem = linear;
+                int64_t offset = 0;
+                @for(i, NDIM-1, -1, -1, offset += int64_t(rem % shape@i) * stride@i; rem /= shape@i;)
+                present = !!condp[offset];
+            }
+        }
         prefixes[tid] = present;
         __syncthreads();
         for (int step = 1; step < where_threads; step *= 2) {
@@ -66,11 +79,14 @@ struct WhereNonzero {
 } // namespace
 
 void WhereOp::jit_run() {
+    USER_CHECK(!graph_capture_active())
+        << "WhereOp with data-dependent output shape cannot be captured in a device graph";
     if (!cond->num) {
         @for(i, 0, NDIM, outs[@i]->set_shape({0});)
         return;
     }
     CHECK(cond->num > 0);
+    const bool contiguous = cond->is_contiguous();
     auto* condp = cond->ptr<Ti>();
     @for(i, 0, NDIM, auto* outs@i@@p = outs[@i]->ptr<To>();)
     Allocation selected(runtime_executor().temp_allocator, sizeof(uint64_t));
@@ -80,7 +96,7 @@ void WhereOp::jit_run() {
     // The coordinates of a 1-D mask are just stable selected linear offsets.
     // For large vectors rocPRIM distributes compaction across workgroups;
     // neither a generated iota buffer nor a second coordinates pass is needed.
-    if (cond->num >= 4096) {
+    if (cond->num >= 4096 && contiguous) {
         const size_t n = cond->num;
         size_t bytes = 0;
         auto ids = rocprim::counting_iterator<uint64_t>(0);
@@ -97,6 +113,8 @@ void WhereOp::jit_run() {
         rocm_where_kernel<<<1, where_threads, 0, stream>>>(
             uint64_t(cond->num),
             @for(i, 0, NDIM, 1, uint64_t(cond->shape[@i]), )
+            @for(i, 0, NDIM, 1, int64_t(cond->storage_stride(@i)), )
+            contiguous,
             condp,
             @for(i, 0, NDIM, 1, outs@i@@p, )
             count_ptr);

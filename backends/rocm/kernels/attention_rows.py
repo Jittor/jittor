@@ -216,8 +216,9 @@ __global__ __launch_bounds__(256) static void short_attention_rows(
         bool nan = isnan(a[0]) || isnan(a[1]) || isnan(a[2]) || isnan(a[3]);
         for (int step = 32; step; step >>= 1) mx = fmaxf(mx, __shfl_down(mx, step, 64));
         mx = __shfl(mx, 0, 64);
-        if (isinf(mx)) mx = 0.f;
-        if (__any(nan)) mx = NAN;
+        const bool any_nan = __any(nan);
+        if (mx == -INFINITY) mx = 0.f;
+        if (mx == INFINITY || any_nan) mx = NAN;
         #pragma unroll
         for (int i = 0; i < 4; ++i) a[i] = expf(a[i] - mx);
     }

@@ -49,7 +49,7 @@ def supports_gated(x, weight, gate, epsilon=1e-6):
 
 @lru_cache(maxsize=128)
 def _source(width, threads, epsilon, single_round, weight_offset, gated=False):
-    normalized = 'float(x[index]) * inverse'
+    normalized = '(scale > 0.0f ? (float(x[index]) / scale) : float(x[index])) * inverse'
     if not single_round:
         normalized = 'float(in0_type(' + normalized + '))'
     affine = 'float(weight[i])' if weight_offset == 0.0 else '(1.0f + float(weight[i]))'
@@ -90,7 +90,57 @@ def _source(width, threads, epsilon, single_round, weight_offset, gated=False):
             }
             sum = sums[0];
         }
-        float inverse = rsqrtf(sum / %(width)d.0f + %(epsilon).9ef);
+        float scale = 0.0f;
+        if (!isfinite(sum)) {
+            __syncthreads();
+            float max_abs = 0.0f;
+            for (int i = tid; i < %(width)d; i += %(threads)d)
+                max_abs = fmaxf(max_abs, fabsf(float(x[row * %(width)d + i])));
+            if (%(threads)d >= warpSize) {
+                for (int offset = warpSize / 2; offset; offset >>= 1)
+                    max_abs = fmaxf(max_abs, __shfl_down(max_abs, offset, warpSize));
+                if (tid %% warpSize == 0) sums[tid / warpSize] = max_abs;
+                __syncthreads();
+                max_abs = 0.0f;
+                for (int i = 0; i < %(threads)d / warpSize; ++i) max_abs = fmaxf(max_abs, sums[i]);
+            } else {
+                sums[tid] = max_abs;
+                __syncthreads();
+                for (int stride = %(threads)d / 2; stride; stride >>= 1) {
+                    if (tid < stride) sums[tid] = fmaxf(sums[tid], sums[tid + stride]);
+                    __syncthreads();
+                }
+                max_abs = sums[0];
+            }
+            if (isfinite(max_abs) && max_abs > 0.0f) {
+                __syncthreads();
+                scale = max_abs;
+                float scaled_sum = 0.0f;
+                for (int i = tid; i < %(width)d; i += %(threads)d) {
+                    float v = float(x[row * %(width)d + i]) / scale;
+                    scaled_sum += v * v;
+                }
+                if (%(threads)d >= warpSize) {
+                    for (int offset = warpSize / 2; offset; offset >>= 1)
+                        scaled_sum += __shfl_down(scaled_sum, offset, warpSize);
+                    if (tid %% warpSize == 0) sums[tid / warpSize] = scaled_sum;
+                    __syncthreads();
+                    scaled_sum = 0.0f;
+                    for (int i = 0; i < %(threads)d / warpSize; ++i) scaled_sum += sums[i];
+                } else {
+                    sums[tid] = scaled_sum;
+                    __syncthreads();
+                    for (int stride = %(threads)d / 2; stride; stride >>= 1) {
+                        if (tid < stride) sums[tid] += sums[tid + stride];
+                        __syncthreads();
+                    }
+                    scaled_sum = sums[0];
+                }
+                sum = scaled_sum;
+            }
+        }
+        const float eff_eps = scale > 0.0f ? (%(epsilon).9ef / scale) / scale : %(epsilon).9ef;
+        float inverse = rsqrtf(sum / %(width)d.0f + eff_eps);
         for (int i = tid; i < %(width)d; i += %(threads)d) {
             const long long index = row * %(width)d + i;
             const float normalized = %(normalized)s;
@@ -156,7 +206,26 @@ def _wave_source(width, epsilon, single_round, weight_offset):
         }
         for (int offset = group / 2; offset; offset >>= 1)
             sum += __shfl_xor(sum, offset, group);
-        const float inverse = rsqrtf(sum / width + %(epsilon).9ef);
+        float eps = %(epsilon).9ef;
+        if (!isfinite(sum)) {
+            float max_abs = 0.f;
+            #pragma unroll
+            for (int j = 0; j < items; ++j) max_abs = fmaxf(max_abs, fabsf(values[j]));
+            for (int offset = group / 2; offset; offset >>= 1)
+                max_abs = fmaxf(max_abs, __shfl_xor(max_abs, offset, group));
+            if (isfinite(max_abs) && max_abs > 0.f) {
+                sum = 0.f;
+                #pragma unroll
+                for (int j = 0; j < items; ++j) {
+                    values[j] /= max_abs;
+                    sum += values[j] * values[j];
+                }
+                for (int offset = group / 2; offset; offset >>= 1)
+                    sum += __shfl_xor(sum, offset, group);
+                eps = (eps / max_abs) / max_abs;
+            }
+        }
+        const float inverse = rsqrtf(sum / width + eps);
         #pragma unroll
         for (int j = 0; j < items; ++j) {
             const int i = lane + j * group;
@@ -209,7 +278,51 @@ def _packed_source(width, threads, epsilon, single_round, weight_offset):
             sum = 0.f;
             for (int g = 0; g < threads / warpSize; ++g) sum += sums[g];
         }
-        const float inverse = rsqrtf(sum / width + %(epsilon).9ef);
+        float eps = %(epsilon).9ef;
+        if (!isfinite(sum)) {
+            float max_abs = 0.f;
+            #pragma unroll
+            for (int j = 0; j < items; ++j)
+                #pragma unroll
+                for (int k = 0; k < pack; ++k)
+                    max_abs = fmaxf(max_abs, fabsf(values[j][k]));
+            if (threads == warpSize) {
+                for (int offset = warpSize / 2; offset; offset >>= 1)
+                    max_abs = fmaxf(max_abs, __shfl_xor(max_abs, offset, warpSize));
+            } else {
+                __syncthreads();
+                for (int offset = warpSize / 2; offset; offset >>= 1)
+                    max_abs = fmaxf(max_abs, __shfl_down(max_abs, offset, warpSize));
+                if (tid %% warpSize == 0) sums[tid / warpSize] = max_abs;
+                __syncthreads();
+                max_abs = 0.f;
+                for (int g = 0; g < threads / warpSize; ++g) max_abs = fmaxf(max_abs, sums[g]);
+            }
+            if (isfinite(max_abs) && max_abs > 0.f) {
+                sum = 0.f;
+                #pragma unroll
+                for (int j = 0; j < items; ++j)
+                    #pragma unroll
+                    for (int k = 0; k < pack; ++k) {
+                        values[j][k] /= max_abs;
+                        sum += values[j][k] * values[j][k];
+                    }
+                if (threads == warpSize) {
+                    for (int offset = warpSize / 2; offset; offset >>= 1)
+                        sum += __shfl_xor(sum, offset, warpSize);
+                } else {
+                    __syncthreads();
+                    for (int offset = warpSize / 2; offset; offset >>= 1)
+                        sum += __shfl_down(sum, offset, warpSize);
+                    if (tid %% warpSize == 0) sums[tid / warpSize] = sum;
+                    __syncthreads();
+                    sum = 0.f;
+                    for (int g = 0; g < threads / warpSize; ++g) sum += sums[g];
+                }
+                eps = (eps / max_abs) / max_abs;
+            }
+        }
+        const float inverse = rsqrtf(sum / width + eps);
         #pragma unroll
         for (int j = 0; j < items; ++j) {
             const int i = (tid + j * threads) * pack;
@@ -289,10 +402,44 @@ def _residual_source(width, threads, epsilon, packed=False):
         if (group==0) {
             float total=lane<%(groups)d ? sums[lane] : 0.f;
             for (int offset=16;offset;offset>>=1) total += __shfl_down(total,offset,32);
-            if (lane==0) sums[0]=rsqrtf(total/%(width)d.0f+%(epsilon).9ef);
+            if (lane==0) sums[0]=total;
         }
         __syncthreads();
-        const float inverse=sums[0];
+        float total=sums[0], eps=%(epsilon).9ef;
+        if (!isfinite(total)) {
+            __syncthreads();
+            float max_abs=0.f;
+            #pragma unroll
+            for (int j=0;j<%(items)d;++j) max_abs=fmaxf(max_abs,fabsf(values[j]));
+            for (int offset=16;offset;offset>>=1) max_abs=fmaxf(max_abs,__shfl_down(max_abs,offset,32));
+            if (lane==0) sums[group]=max_abs;
+            __syncthreads();
+            if (group==0) {
+                float m=lane<%(groups)d ? sums[lane] : 0.f;
+                for (int offset=16;offset;offset>>=1) m=fmaxf(m,__shfl_down(m,offset,32));
+                if (lane==0) sums[0]=m;
+            }
+            __syncthreads();
+            const float max_v=sums[0];
+            if (isfinite(max_v) && max_v>0.f) {
+                __syncthreads();
+                sum=0.f;
+                #pragma unroll
+                for (int j=0;j<%(items)d;++j) { values[j]/=max_v; sum+=values[j]*values[j]; }
+                for (int offset=16;offset;offset>>=1) sum+=__shfl_down(sum,offset,32);
+                if (lane==0) sums[group]=sum;
+                __syncthreads();
+                if (group==0) {
+                    float s=lane<%(groups)d ? sums[lane] : 0.f;
+                    for (int offset=16;offset;offset>>=1) s+=__shfl_down(s,offset,32);
+                    if (lane==0) sums[0]=s;
+                }
+                __syncthreads();
+                total=sums[0];
+                eps=(eps/max_v)/max_v;
+            }
+        }
+        const float inverse=rsqrtf(total/%(width)d.0f+eps);
         #pragma unroll
         for (int j=0;j<%(items)d;++j) {
             const int i=tid+j*%(threads)d;
@@ -352,7 +499,42 @@ def _packed_residual_source(width, epsilon, pack):
         sum = sums[0];
         #pragma unroll
         for (int g = 1; g < groups; ++g) sum += sums[g];
-        const float inverse = rsqrtf(sum / width + %(epsilon).9ef);
+        float eps = %(epsilon).9ef;
+        if (!isfinite(sum)) {
+            __syncthreads();
+            float max_abs = 0.f;
+            #pragma unroll
+            for (int j = 0; j < items; ++j)
+                #pragma unroll
+                for (int k = 0; k < pack; ++k)
+                    max_abs = fmaxf(max_abs, fabsf(values[j][k]));
+            for (int offset = 32; offset; offset >>= 1)
+                max_abs = fmaxf(max_abs, __shfl_down(max_abs, offset, 64));
+            if (lane == 0) sums[tid / 64] = max_abs;
+            __syncthreads();
+            max_abs = sums[0];
+            #pragma unroll
+            for (int g = 1; g < groups; ++g) max_abs = fmaxf(max_abs, sums[g]);
+            if (isfinite(max_abs) && max_abs > 0.f) {
+                __syncthreads();
+                sum = 0.f;
+                #pragma unroll
+                for (int j = 0; j < items; ++j)
+                    #pragma unroll
+                    for (int k = 0; k < pack; ++k) {
+                        values[j][k] /= max_abs;
+                        sum += values[j][k] * values[j][k];
+                    }
+                for (int offset = 32; offset; offset >>= 1) sum += __shfl_down(sum, offset, 64);
+                if (lane == 0) sums[tid / 64] = sum;
+                __syncthreads();
+                sum = sums[0];
+                #pragma unroll
+                for (int g = 1; g < groups; ++g) sum += sums[g];
+                eps = (eps / max_abs) / max_abs;
+            }
+        }
+        const float inverse = rsqrtf(sum / width + eps);
         #pragma unroll
         for (int j = 0; j < items; ++j) {
             const int i = (tid + j * threads) * pack;

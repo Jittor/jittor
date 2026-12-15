@@ -77,6 +77,9 @@ def _source(kind, strict_fp32, split, tile, exact):
     # The unmasked vendor fused path scales the completed dot, whereas an
     # explicit mask takes the FP32 math path with a scaled query. This
     # ordering matters for finite inputs near the FP32 overflow limit.
+    zero_neg_inf = kind != 'none'
+    max_shift = 'if (maximum == -INFINITY) maximum = 0.f;' if zero_neg_inf else ''
+    inv_expr = 'sum == 0.f ? 0.f : 1.f / sum' if zero_neg_inf else '1.f / sum'
     prescale = kind != 'none' or strict_fp32
     scale_expr = str(1./math.sqrt(tile)) + 'f' if exact else 'scale'
     query_scale = (' * ' + scale_expr) if prescale else ''
@@ -165,7 +168,7 @@ __global__ __launch_bounds__(BLOCK) static void FUNCTION(const in0_type* q, cons
     maximum = maxima[0];
     #pragma unroll
     for (int i=1; i<Groups; ++i) maximum = fmaxf(maximum,maxima[i]);
-    if (isinf(maximum)) maximum = 0.f;
+    %(max_shift)s
     float sum = 0.f;
     for (int i=tid; i<length; i+=Threads) {
         const float w = expf(scores[i]-maximum);
@@ -178,7 +181,7 @@ __global__ __launch_bounds__(BLOCK) static void FUNCTION(const in0_type* q, cons
     sum = sums[0];
     #pragma unroll
     for (int i=1; i<Groups; ++i) sum += sums[i];
-    const float inverse = sum > 0.f ? 1.f / sum : 1.f;
+    const float inverse = %(inv_expr)s;
     for (int i=tid; i<length; i+=Threads) scores[i] *= inverse;
     __syncthreads();
     if (Stage==2 || Stage==3) {
@@ -204,6 +207,7 @@ __global__ __launch_bounds__(BLOCK) static void FUNCTION(const in0_type* q, cons
 }
 ''' % dict(query_scale=query_scale, score_scale=score_scale, mask_args=mask_args, apply_mask=apply_mask,
            width=width, tile=tile, load_valid=load_valid, load_else=load_else,
+           max_shift=max_shift, inv_expr=inv_expr,
            guard='' if exact else 'if (d<dim)')
     variants = ((1,'scores',256), (2,'values',256)) if split else ((0,'direct',256), (3,'fused',1024))
     return ''.join(kernel.replace('FUNCTION','hip_single_query_'+name).replace('STAGE',str(stage))

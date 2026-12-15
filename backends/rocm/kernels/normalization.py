@@ -467,7 +467,7 @@ def _modulation_repeat(shape, mod_shape):
         return math.prod(shape[:-1])
     if mod_shape == shape:
         return 1
-    if len(shape) == 3 and mod_shape in ((shape[0], shape[-1]), (shape[0], 1, shape[-1])):
+    if len(shape) == 3 and mod_shape == (shape[0], 1, shape[-1]):
         return shape[1]
     return None
 
