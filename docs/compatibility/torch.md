@@ -57,7 +57,7 @@ jittor-torch-shim --check
 
 ## 设备图捕获（`torch.compile`）
 
-对于形状稳定的 CUDA 推理或训练步，可以使用 `torch.compile(fn, mode="reduce-overhead")` 将步骤函数包装为 `StepCapture`（支持 `.stats` 与 `.invalidate()`）走整步图捕获与共享 `GraphPool`，也可以直接包装 `nn.Module` 返回 `OptimizedModule`（`eval()` + `no_grad` 走 `GraphReplay`，`train()` + `no_grad` 走 `StepCapture`）；每步开始前按 PyTorch CUDA Graph 约定调用 `torch.compiler.cudagraph_mark_step_begin()`。启用兼容层后，`torch.__version__` 报告已安装的 Jittor 版本，模拟的目标 PyTorch API 级别通过 `torch.__torch_version__` / `torch.version.__version__` 查询。
+对于形状稳定的 CUDA 执行：`torch.compile(model, mode="reduce-overhead")` 会将 `nn.Module` 包装为 `OptimizedModule`，仅在 `no_grad` 下重放（`eval()` 走 `GraphReplay`，`train()` 走 `StepCapture`；需要记录梯度的调用仍按原样 eager 执行）。若要加速训练，需把完整训练步（前向、反向与 `optimizer.step()`）封装为步骤函数后调用 `torch.compile(train_step, mode="reduce-overhead")`，返回 `StepCapture` runner（支持 `.stats` 与 `.invalidate()` 并复用共享设备图显存池）；每步开始前按 PyTorch CUDA Graph 约定调用 `torch.compiler.cudagraph_mark_step_begin()`。启用兼容层后，`torch.__version__` 默认报告已安装的 Jittor 版本（可通过 `torch.compat_report_torch_api_version(True)` 切换），模拟的目标 PyTorch API 级别通过 `torch.__torch_version__` / `torch.version.__version__` 查询。
 
 ## 设备与混合精度
 

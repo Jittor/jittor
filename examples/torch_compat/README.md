@@ -16,12 +16,12 @@ python examples/torch_compat/train_compat_demo.py --device cpu --steps 60
 python examples/torch_compat/train_compat_demo.py --device cuda --compile --steps 60
 ```
 
-## 2. Eager vs `StepCapture` 对拍与稳态测速：`step_capture_benchmark.py`
+## 2. Jittor 内部 Eager vs `StepCapture` 对拍与稳态测速：`step_capture_benchmark.py`
 
-按[性能对比指南](../../docs/performance/comparison.md)的测量规范演示：
-- 先在计时区间外核对 eager 与 `torch.compile(..., mode="reduce-overhead")` 的数值一致性（`max_abs_diff`）；
+本脚本对比的是 **Jittor 内部纯 eager（`auto_graph_replay=0`）与 Jittor `torch.compile(fn, mode="reduce-overhead")`**（而非 Jittor 对比 PyTorch），按[性能对比指南](../../docs/performance/comparison.md)的测量规范演示：
+- 在计时区间外用独立前向核对 eager 与 `torch.compile(..., mode="reduce-overhead")` 的数值一致性（`max_abs_diff`）；
 - 使用 4 组轮换输入 batch（避免固定输入掩盖输入拷贝错误）；
-- 分开记录冷编译/预热耗时、稳态中位每步耗时与 CUDA 峰值显存，并在结束时调用 `invalidate()` + `jt.gc()` 释放图池。
+- 每阶段测速前执行 `jt.gc()` + `torch.cuda.empty_cache()` 隔离显存池统计，分开记录冷编译/预热耗时、稳态中位每步耗时与 CUDA 峰值显存，并在结束时调用 `invalidate()` + `jt.gc()` 释放图池。
 
 ```bash
 # CPU 对拍与计时自检

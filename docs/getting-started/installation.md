@@ -27,13 +27,13 @@ python -m pip install jittor-gcc --extra-index-url https://cg.cs.tsinghua.edu.cn
 
 ## 选择安装来源
 
-只使用已发布版本：
+只使用已发布版本（2.0 发布到 PyPI 之前，PyPI 上仍为 1.3.x；需要本分支 2.0 实现请使用下方源码安装）：
 
 ```bash
 python -m pip install jittor
 ```
 
-> 依赖 1.x 原生语义的已有项目请先锁定 `python -m pip install "jittor<2"`；2.0 升级清单见[2.0 发布说明](../project/releases/2.0.md)。
+> 依赖 1.x 原生语义的已有项目请在 2.0 发版前锁定 `python -m pip install "jittor<2"`；2.0 升级清单见[2.0 发布说明](../project/releases/2.0.md)。
 
 阅读本分支文档并需要对应实现时，从已下载的仓库根目录安装源码：
 

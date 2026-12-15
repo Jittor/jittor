@@ -50,14 +50,17 @@ def main(argv=None):
     import torch.nn as nn
     import torch.nn.functional as F
 
+    use_compile = bool(args.compile and args.device == "cuda")
     print(
         "jittor={} torch_api={} device={} compile={}".format(
             jt.__version__,
             getattr(torch, "__torch_version__", "unknown"),
             args.device,
-            args.compile,
+            use_compile,
         )
     )
+    if args.compile and not use_compile:
+        print("note: --compile CUDA graph capture is only active on --device cuda; running eager on CPU.")
 
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
@@ -104,7 +107,7 @@ def main(argv=None):
 
     runner = train_step
     compiled_runner = None
-    if args.compile and args.device == "cuda":
+    if use_compile:
         compiled_runner = torch.compile(train_step, mode="reduce-overhead")
         runner = compiled_runner
 
@@ -120,14 +123,15 @@ def main(argv=None):
             torch.compiler.cudagraph_mark_step_begin()
         return runner(xb, yb)
 
-    # Cold compile + warmup (excluded from steady-state timing)
+    # Cold compile + warmup (excluded from steady-state timing; respects --warmup 0)
     t_warm0 = time.perf_counter()
     first_loss = None
-    for i in range(max(1, args.warmup)):
+    for i in range(args.warmup):
         lv = run_one(i)
         if first_loss is None:
             first_loss = float(lv.item())
-    sync()
+    if args.warmup > 0:
+        sync()
     warmup_ms = (time.perf_counter() - t_warm0) * 1000.0
 
     step_times_ms = []
@@ -137,6 +141,8 @@ def main(argv=None):
         lv = run_one(i + args.warmup)
         sync()
         step_times_ms.append((time.perf_counter() - t0) * 1000.0)
+        if first_loss is None:
+            first_loss = float(lv.item())
         if i == args.steps - 1:
             last_loss = float(lv.item())
 

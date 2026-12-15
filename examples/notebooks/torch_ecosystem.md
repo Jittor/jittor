@@ -328,7 +328,7 @@ python -m pip install accelerate==1.10.1
 Jittor 纯 C-ABI 预编译扩展（可用）: jittor-flash-attn-cu12、jittor-tcnn-cu12、jittor-gsplat-cu12
 ```
 
-对于 FlashAttention 2、`tiny-cuda-nn` 与 `gsplat` 这三类高频重型 CUDA 扩展，Jittor 2.0 提供了无 PyTorch 依赖的纯 C-ABI 预编译 wheel（安装命令见安装指南），安装后即可零编译启用（例如 `jittor-flash-attn-cu12` 会自动接管 `import flash_attn` 与 `scaled_dot_product_attention`）。
+对于 FlashAttention 2、`tiny-cuda-nn` 与 `gsplat` 这三类高频重型 CUDA 扩展，Jittor 2.0 提供了无 PyTorch 依赖的纯 C-ABI 预编译 wheel，具体安装与启用方式见安装指南及对应扩展仓库说明。
 
 ### 6.2 自己掌管设备的运行时
 

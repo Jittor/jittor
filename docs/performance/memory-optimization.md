@@ -50,7 +50,7 @@ jt.flags.auto_flush_ops = 0
 
 ## 图捕获（`StepCapture` / `torch.compile`）的显存与释放
 
-启用 `torch.compile(..., mode="reduce-overhead")` 或 `jt.capture_step` 后，录制的设备图会把静态输入/输出和中间缓冲区保留在共享的 `GraphPool` 中。相比 eager 执行，多形状录制或大模型训练可能看到更高的峰值显存保留量：
+启用 `torch.compile(..., mode="reduce-overhead")` 或 `jt.capture_step` 后，录制的设备图会把静态输入/输出和中间缓冲区保留在共享设备图显存池中。相比 eager 执行，多形状录制或大模型训练可能看到更高的峰值显存保留量：
 
 - 先用 `jt.profile()` 区分**真实活跃张量**与**分配器池/图池缓存**；
 - 输入形状变化多时尽量固定常用 bucket，避免重复录制多份静态图；

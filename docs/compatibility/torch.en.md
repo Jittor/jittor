@@ -57,7 +57,7 @@ This writes package files into the current environment; use an environment dedic
 
 ## Device graph capture (`torch.compile`)
 
-For shape-stable CUDA inference or training steps, `torch.compile(fn, mode="reduce-overhead")` wraps a step function in `StepCapture` (exposing `.stats` and `.invalidate()`) backed by a shared `GraphPool`, while wrapping an `nn.Module` directly returns an `OptimizedModule` (`GraphReplay` under `eval()` + `no_grad`, `StepCapture` under `train()` + `no_grad`). Call `torch.compiler.cudagraph_mark_step_begin()` at the start of each step just as with PyTorch CUDA graphs. Under `jittor-compat`, `torch.__version__` reports the installed Jittor version while `torch.__torch_version__` and `torch.version.__version__` report the targeted PyTorch API level.
+For shape-stable CUDA execution, `torch.compile(model, mode="reduce-overhead")` wraps an `nn.Module` in `OptimizedModule`, which replays only under `no_grad` (`GraphReplay` in `eval()`, `StepCapture` in `train()`; calls recording gradients run eagerly as written). To accelerate training, wrap the full training step (forward, backward, and `optimizer.step()`) in a function and call `torch.compile(train_step, mode="reduce-overhead")`, which returns a `StepCapture` runner (exposing `.stats` and `.invalidate()`, backed by a shared device-graph memory pool). Call `torch.compiler.cudagraph_mark_step_begin()` at the start of each step just as with PyTorch CUDA graphs. Under `jittor-compat`, `torch.__version__` reports the installed Jittor version by default (switchable via `torch.compat_report_torch_api_version(True)`), while `torch.__torch_version__` and `torch.version.__version__` report the targeted PyTorch API level.
 
 ## Devices and mixed precision
 

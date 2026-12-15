@@ -13,8 +13,8 @@ or use Torch-style interfaces through `jittor-compat`, with computation executed
 [Quickstart](#quickstart) · [Install](#install) · [Torch compatibility and ecosystem](#ecosystem) ·
 [Documentation and tutorials](#tutorials) · [Contributing](#contributing)
 
-> This page targets the **Jittor 2.0 release line** (see the [Jittor 2.0 release notes](docs/project/releases/2.0.en.md) for upgrades and breaking changes).
-> Projects relying on 1.x native semantics should pin `pip install "jittor<2"` before upgrading; use the source checkout steps below when tracking the latest 2.0 branch commits.
+> This page describes the **`2.0-refactor` release branch** (see the [Jittor 2.0 release notes](docs/project/releases/2.0.en.md) for upgrades and breaking changes).
+> Until 2.0 is published to PyPI, PyPI still serves 1.3.x; install from source below to use the 2.0 implementation documented here, and pin `pip install "jittor<2"` if your project depends on 1.x native semantics.
 
 ## Project components
 
@@ -43,16 +43,7 @@ uses Python 3.11. Use a dedicated virtual environment. See the
 > ```
 > Jittor automatically discovers `jittor-gcc` and its bundled OpenMP runtime in the active environment; set `JT_BUILD_CC_PATH` to override with a specific host compiler.
 
-### Install from PyPI
-
-```bash
-python -m pip install jittor
-python -m jittor.selftest
-```
-
-> Projects that need legacy 1.x semantics should pin `python -m pip install "jittor<2"`.
-
-### Install from source (latest 2.0 branch)
+### Install from source (current 2.0 branch)
 
 ```bash
 git clone --branch 2.0-refactor https://github.com/Jittor/jittor.git
@@ -60,6 +51,15 @@ cd jittor
 python -m pip install --config-settings editable_mode=compat -e .
 python -m jittor.selftest
 ```
+
+### Install from PyPI (once 2.0 is published; PyPI currently serves 1.3.x)
+
+```bash
+python -m pip install jittor
+python -m jittor.selftest
+```
+
+> Projects that need legacy 1.x semantics should pin `python -m pip install "jittor<2"`.
 
 ### Use CUDA
 
@@ -101,7 +101,7 @@ For Ascend, see the [910B guide](docs/guides/hardware/ascend-910b.en.md) and
 
 ### What the first run does
 
-The first import and first use of operators compile the C++ core and kernels (typically 1–2 minutes depending on machine and workload); subsequent runs reuse the cache. Depending on the enabled backend, the build may download third-party dependencies. Reserve disk space (at least 2 GB recommended) as the cache grows with models and build configurations.
+The first import and first use of operators compile the C++ core and kernels (typically several minutes for the core build, and up to 10–20 minutes on a cold cache for large diffusion or vision models, depending on machine and workload); subsequent runs reuse the cache. Depending on the enabled backend, the build may download third-party dependencies. Reserve disk space (at least 2 GB recommended) as the cache grows with models and build configurations.
 
 - `JITTOR_HOME`: choose the cache root; isolate parallel validation with separate roots or `cache_name` values.
 - `python -m jittor_utils.preflight`: check compilers, dependencies, and runtime prerequisites.
@@ -161,8 +161,8 @@ jittor-torch-shim --check
 ```
 
 Follow the [Torch compatibility guide](docs/compatibility/torch.en.md) for a training example.
-For steady-state CUDA inference or training, `torch.compile(model, mode="reduce-overhead")`
-enables whole-step device graph capture (see [static graph replay](docs/development/runtime/static-graph-replay.en.md)).
+For steady-state CUDA execution, compile inference modules with `torch.compile(model, mode="reduce-overhead")`
+(replayed under `no_grad`), or wrap an entire training step (forward, backward, and `optimizer.step()`) in a function and compile it with `torch.compile(train_step, mode="reduce-overhead")` for whole-step device graph capture (see [static graph replay](docs/development/runtime/static-graph-replay.en.md)).
 See [installation and deployment](docs/compatibility/torch-shim.en.md) for setup and troubleshooting.
 Use separate environments for real PyTorch and Jittor's Torch entry point.
 

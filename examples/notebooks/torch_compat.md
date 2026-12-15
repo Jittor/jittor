@@ -162,7 +162,7 @@ print(tok.decode(mdl.generate(**tok("你好", return_tensors="pt").to("cuda"),
                               max_new_tokens=16)[0], skip_special_tokens=True))
 ```
 
-在 CUDA 上运行形状稳定的推理或训练步时，还可以用 `torch.compile(..., mode="reduce-overhead")` 走 Jittor 2.0 的整步图捕获（`StepCapture` + 共享 `GraphPool`），减少逐算子 Python 派发开销：
+在 CUDA 上运行形状稳定的步骤函数（推理步或包含反向与优化器更新的完整训练步）时，还可以用 `torch.compile(step_fn, mode="reduce-overhead")` 走 Jittor 2.0 的整步图捕获（`StepCapture` + 共享设备图显存池），减少逐算子 Python 派发开销：
 
 ```{code-cell} ipython3
 :tags: [cuda, skip-execution]
@@ -201,7 +201,7 @@ compiled_step.invalidate()
 | `import torch`（无激活） | 必须先 `activate()` 或设 `JITTOR_TORCH_SHIM=1`，否则 import 的是真的 PyTorch |
 | `optimizer.step()` 前手写 `zero_grad()`/`backward()` | **保持原样**，兼容层就是 PyTorch 语义 |
 | 混用原生 `jt.xxx` 与 `torch.xxx` | 尽量别混：两套前端的 Tensor/Module 类型是分开的 |
-| 依赖 PyTorch 版本号判断 | `torch.__version__` 报告已安装的 Jittor 版本；查询模拟的 PyTorch API 级别请用 `torch.__torch_version__` / `torch.version.__version__` |
+| 依赖 PyTorch 版本号判断 | `torch.__version__` 默认报告已安装的 Jittor 版本（可用 `torch.compat_report_torch_api_version(True)` 切换）；查询模拟的 PyTorch API 级别请用 `torch.__torch_version__` / `torch.version.__version__` |
 
 原生写法的对照版见 [模型定义与训练](example.md)：那边是 `execute` + `optim.step(loss)`，
 这边是 `forward` + `zero_grad/backward/step`。

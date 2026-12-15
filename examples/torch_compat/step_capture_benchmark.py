@@ -1,8 +1,10 @@
-"""Fair eager vs torch.compile(mode='reduce-overhead') parity & steady-state benchmark example.
+"""Jittor-internal eager vs torch.compile(mode='reduce-overhead') parity & steady-state benchmark.
 
-Separates cold compile/warmup from steady-state median latency, checks numerical
-parity outside the timed loop, rotates inputs across a 4-batch pool, and reports
-CUDA peak memory when running on GPU. Import-side-effect-free.
+Compares Jittor eager (auto_graph_replay=0) against Jittor StepCapture on the same
+model (not a Jittor-vs-PyTorch benchmark). Separates cold compile/warmup from
+steady-state median latency, flushes the cache pool before resetting CUDA peak
+stats, rotates inputs across a 4-batch pool, and checks numerical parity in a
+dedicated untimed pass outside the measurement loop. Import-side-effect-free.
 """
 
 from __future__ import print_function
@@ -79,9 +81,11 @@ def main(argv=None):
             jt.sync_all()
 
     def measure(label, fn, use_mark_step=False, disable_auto_replay=False):
-        if args.device == "cuda":
-            torch.cuda.reset_peak_memory_stats()
         sync()
+        if args.device == "cuda":
+            jt.gc()
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats()
         flag_ctx = (
             jt.flag_scope(auto_graph_replay=0)
             if disable_auto_replay
@@ -92,7 +96,7 @@ def main(argv=None):
             for i in range(args.warmup):
                 if use_mark_step:
                     torch.compiler.cudagraph_mark_step_begin()
-                out = fn(pool[i % len(pool)])
+                _ = fn(pool[i % len(pool)])
             sync()
         warmup_ms = (time.perf_counter() - t_warm) * 1000.0
 
@@ -102,7 +106,7 @@ def main(argv=None):
                 t0 = time.perf_counter()
                 if use_mark_step:
                     torch.compiler.cudagraph_mark_step_begin()
-                out = fn(pool[i % len(pool)])
+                _ = fn(pool[i % len(pool)])
                 sync()
                 samples.append((time.perf_counter() - t0) * 1000.0)
 
@@ -118,10 +122,10 @@ def main(argv=None):
                 label, warmup_ms, med, low, vram
             )
         )
-        return med, out.detach().cpu().numpy()
+        return med
 
     print(
-        "jittor={} torch_api={} device={} shape=({},{},{}) layers={}".format(
+        "jittor-internal benchmark: jittor={} torch_api={} device={} shape=({},{},{}) layers={}".format(
             jt.__version__,
             getattr(torch, "__torch_version__", "unknown"),
             args.device,
@@ -132,7 +136,11 @@ def main(argv=None):
         )
     )
 
-    eager_ms, eager_ref = measure(
+    # Dedicated untimed reference pass outside the timing loop.
+    with jt.flag_scope(auto_graph_replay=0), torch.no_grad():
+        eager_ref = model(pool[0]).detach().cpu().numpy()
+
+    eager_ms = measure(
         "eager (no replay)", model, use_mark_step=False, disable_auto_replay=True
     )
 
@@ -144,10 +152,14 @@ def main(argv=None):
             return model(x)
 
         compiled = torch.compile(infer_step, mode="reduce-overhead")
-        comp_ms, comp_out = measure("reduce-overhead", compiled, use_mark_step=True)
+        comp_ms = measure("reduce-overhead", compiled, use_mark_step=True)
+        # Dedicated untimed parity pass on pool[0] outside the timing loop.
+        with torch.no_grad():
+            torch.compiler.cudagraph_mark_step_begin()
+            comp_out = compiled(pool[0]).detach().cpu().numpy()
         max_diff = float(np.max(np.abs(eager_ref - comp_out)))
         print(
-            "parity max_abs_diff={:.3e} | speedup={:.2f}x | stats={}".format(
+            "parity max_abs_diff={:.3e} | jittor-internal speedup={:.2f}x | stats={}".format(
                 max_diff, eager_ms / max(comp_ms, 1e-9), getattr(compiled, "stats", None)
             )
         )

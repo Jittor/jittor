@@ -27,13 +27,13 @@ Once installed in the active environment, Jittor automatically discovers `jittor
 
 ## Choose an installation source
 
-To use a published release:
+To use a published release (until 2.0 is uploaded to PyPI, PyPI still serves 1.3.x; use the source checkout commands below for this branch's 2.0 implementation):
 
 ```bash
 python -m pip install jittor
 ```
 
-> Existing projects relying on legacy 1.x native semantics should pin `python -m pip install "jittor<2"`; see the [Jittor 2.0 release notes](../project/releases/2.0.en.md).
+> Existing projects relying on legacy 1.x native semantics should pin `python -m pip install "jittor<2"` before 2.0 lands on PyPI; see the [Jittor 2.0 release notes](../project/releases/2.0.en.md).
 
 To use the implementation described by this branch's documentation, run this from an existing repository checkout:
 

@@ -13,8 +13,8 @@ Jittor 提供 Python 动态图、自动微分和神经网络接口，按实际�
 [快速开始](#quickstart) · [安装](#install) · [Torch 兼容与生态](#ecosystem) ·
 [文档与教程](#tutorials) · [贡献](#contributing)
 
-> 本页面向 **Jittor 2.0 发布线**（升级变化与破坏性变更见 [Jittor 2.0 发布说明](docs/project/releases/2.0.md)）。
-> 依赖 1.x 原生语义的项目请在升级前锁定 `pip install "jittor<2"`；需要本分支最新改动时可按下方源码方式安装。
+> 本页对应 **`2.0-refactor` 发布分支**（升级变化与破坏性变更见 [Jittor 2.0 发布说明](docs/project/releases/2.0.md)）。
+> 2.0 正式发版到 PyPI 之前，PyPI 上仍为 1.3.x；请按下方源码步骤安装本分支，依赖 1.x 原生语义的项目请在 2.0 发版前锁定 `pip install "jittor<2"`。
 
 ## 项目组成
 
@@ -42,16 +42,7 @@ Jittor 在本机编译内核，需要 **Python、C++ 编译器与 OpenMP**。
 > ```
 > 安装后 Jittor 会自动发现环境内的 `jittor-gcc` 与 OpenMP 运行库；如需指定系统编译器，设置 `JT_BUILD_CC_PATH` 即可覆盖。
 
-### 从 PyPI 安装
-
-```bash
-python -m pip install jittor
-python -m jittor.selftest
-```
-
-> 仍需停留在 1.x 旧语义的项目请显式锁定版本：`python -m pip install "jittor<2"`。
-
-### 从源码安装（最新 2.0 分支）
+### 从源码安装（当前 2.0 分支）
 
 ```bash
 git clone --branch 2.0-refactor https://github.com/Jittor/jittor.git
@@ -59,6 +50,15 @@ cd jittor
 python -m pip install --config-settings editable_mode=compat -e .
 python -m jittor.selftest
 ```
+
+### 从 PyPI 安装（2.0 发布到 PyPI 后；发布前 PyPI 仍为 1.3.x）
+
+```bash
+python -m pip install jittor
+python -m jittor.selftest
+```
+
+> 仍需停留在 1.x 旧语义的项目请显式锁定版本：`python -m pip install "jittor<2"`。
 
 ### 使用 CUDA
 
@@ -100,7 +100,7 @@ JT_USE_CUDA=1 python -m jittor.selftest
 
 ### 首次运行与缓存
 
-首次导入和首次使用算子时会编译 C++ 核心与算子内核（通常需 1–2 分钟，视机器与模型规模而定）；后续运行直接复用缓存。
+首次导入和首次使用算子时会编译 C++ 核心与算子内核（核心首次构建通常需要数分钟，大型扩散/视觉模型冷编译可达 10–20 分钟，视机器与模型规模而定）；后续运行直接复用缓存。
 按启用的后端，构建过程可能下载第三方依赖。缓存也会随模型和编译配置增长，
 请为它预留磁盘空间（通常建议预留 2 GB 以上）。
 
@@ -160,8 +160,8 @@ jittor-torch-shim
 jittor-torch-shim --check
 ```
 
-随后按[Torch 兼容指南](docs/compatibility/torch.md)运行训练示例；在 CUDA 稳态推理或训练中，
-可通过 `torch.compile(model, mode="reduce-overhead")` 启用整步设备图捕获（详见[静态图重放](docs/development/runtime/static-graph-replay.md)）。
+随后按[Torch 兼容指南](docs/compatibility/torch.md)运行训练示例；在 CUDA 稳态执行中，
+推理可用 `torch.compile(model, mode="reduce-overhead")`（`no_grad` 下走图重放），训练则需把完整训练步（前向、反向与 `optimizer.step()`）封装为函数后调用 `torch.compile(train_step, mode="reduce-overhead")` 启用整步设备图捕获（详见[静态图重放](docs/development/runtime/static-graph-replay.md)）。
 详细部署与排查见[安装与部署](docs/compatibility/torch-shim.md)。真实 PyTorch 与 Jittor 的 Torch 入口应使用不同环境。
 
 vLLM、Transformers、verl 等下游集成在
