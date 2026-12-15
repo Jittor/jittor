@@ -708,7 +708,7 @@ def test_random_seed_replay_and_odd_lengths(dtype, kind, count):
     assert not np.array_equal(values, second.numpy())
     assert np.isfinite(values).all()
     if kind == "uniform":
-        assert ((values >= 0) & (values <= 1)).all()
+        assert ((values >= 0) & (values < 1)).all()
     if count == 4097:
         assert abs(values.mean() - (0.5 if kind == "uniform" else 0)) < 0.1
         assert abs(values.std() - (np.sqrt(1 / 12) if kind == "uniform" else 1)) < 0.1
@@ -1051,8 +1051,7 @@ def test_rocm_argsort_custom_input_indices_and_nccl_test_op_compile(tmp_path):
         jt.sync([indices, values])
         assert indices.location() == values.location() == 'device'
         np.testing.assert_array_equal(indices.numpy(), custom_idx[:, ::-1])
-        if width <= 2048:
-            np.testing.assert_array_equal(values.numpy(), raw[:, ::-1])
+        np.testing.assert_array_equal(values.numpy(), raw[:, ::-1])
 
     root = jt.compiler.jittor_path
     repo_root = os.path.abspath(os.path.join(root, '..', '..'))
@@ -1085,3 +1084,71 @@ def test_rocm_argsort_custom_input_indices_and_nccl_test_op_compile(tmp_path):
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     assert proc.returncode == 0, proc.stderr
+
+
+def test_rocm_review_regressions_edge_cases():
+    rocprim_ops = get_library_ops('rocprim')
+
+    # 1. Segmented rocm_arg_reduce VJP with non-zero/empty/uneven offsets & strided input
+    x = jt.array(np.array([0.0, 1.0, 9.0, 2.0, 3.0, 4.0, 8.0, 5.0], dtype=np.float32))
+    offsets = jt.array(np.array([1, 1, 3, 8], dtype=np.int32))
+    idx, val = rocprim_ops.rocm_arg_reduce(x, offsets, 'max')
+    dout = jt.array(np.array([10.0, 2.5, -3.0], dtype=np.float32))
+    dx = jt.grad((val * dout).sum(), x)
+    jt.sync([idx, val, dx])
+    np.testing.assert_array_equal(idx.numpy(), np.array([-1, 1, 3], dtype=np.int64))
+    np.testing.assert_allclose(dx.numpy(), np.array([0.0, 0.0, 2.5, 0.0, 0.0, 0.0, -3.0, 0.0], dtype=np.float32))
+
+    # Non-contiguous strided inputs to rocprim_argsort and rocm_arg_reduce
+    mat = jt.array(np.array([[4.0, 1.0], [2.0, 5.0], [3.0, 0.0]], dtype=np.float32)).transpose(1, 0)
+    assert not mat.is_contiguous()
+    s_idx, s_val = rocprim_ops.rocprim_argsort(
+        mat, jt.array(np.array([[10, 20, 30], [40, 50, 60]], dtype=np.int32)),
+        jt.array(np.array([0, 3, 6], dtype=np.int32)), False, 'int32', True)
+    np.testing.assert_array_equal(s_val.numpy(), np.array([[2.0, 3.0, 4.0], [0.0, 1.0, 5.0]], dtype=np.float32))
+    np.testing.assert_array_equal(s_idx.numpy(), np.array([[20, 30, 10], [60, 40, 50]], dtype=np.int32))
+
+    # 2. Non-contiguous mask in jt.where
+    mask_t = jt.array(np.array([[0, 1, 0], [0, 0, 1]], dtype=np.int32)).transpose(1, 0)
+    assert not mask_t.is_contiguous()
+    r_idx, c_idx = jt.where(mask_t)
+    np.testing.assert_array_equal(r_idx.numpy(), np.array([1, 2]))
+    np.testing.assert_array_equal(c_idx.numpy(), np.array([0, 1]))
+
+    # 3. Cumprod backward underflow (FP32) and intermediate overflow prevention (FP16)
+    u = jt.array(np.array([1e-30, 1e-20], dtype=np.float32))
+    du = jt.grad((jt.cumprod(u, dim=0) * jt.array(np.array([0.0, 1.0], dtype=np.float32))).sum(), u)
+    np.testing.assert_allclose(du.numpy(), np.array([1e-20, 1e-30], dtype=np.float32), rtol=1e-5)
+
+    h = jt.array(np.array([256.0, 1.0], dtype=np.float16))
+    dh = jt.grad((jt.cumprod(h, dim=0) * jt.array(np.array([256.0, 0.0], dtype=np.float16))).sum(), h)
+    np.testing.assert_allclose(dh.numpy().astype(np.float32), np.array([256.0, 0.0], dtype=np.float32))
+
+    # 4. Hardswish large finite positive input (2**126) without value*6 overflow
+    big = jt.array(np.array([np.float32(2.0 ** 126), np.float32(-4.0)], dtype=np.float32))
+    hs = jt.nn.hardswish(big)
+    np.testing.assert_array_equal(hs.numpy(), np.array([np.float32(2.0 ** 126), np.float32(0.0)], dtype=np.float32))
+
+    # 5. Unmasked single-query attention overflow (-Inf scores -> NaN, not 0)
+    with jt.no_grad():
+        q_inf = jt.full((1, 1, 1, 64), -1e30, dtype='float32')
+        k_inf = jt.full((1, 1, 256, 64), 1e30, dtype='float32')
+        v_one = jt.ones((1, 1, 256, 64), dtype='float32')
+        out_sq = jt.nn.scaled_dot_product_attention(q_inf, k_inf, v_one)
+        assert np.isnan(out_sq.numpy()).all()
+
+    # 6. Rotary fusion explicit middle-axis broadcast equivalence
+    with jt.no_grad():
+        rx = jt.randn((128, 128, 8), dtype='float16')
+        rcos_tbl = jt.randn((128, 8), dtype='float16')
+        rsin_tbl = jt.randn((128, 8), dtype='float16')
+        rcos_mat = rcos_tbl.broadcast((128, 128, 8), dims=[1]).clone()
+        rsin_mat = rsin_tbl.broadcast((128, 128, 8), dims=[1]).clone()
+        jt.sync([rx, rcos_tbl, rsin_tbl, rcos_mat, rsin_mat])
+
+        def _rot(t):
+            return jt.concat([-t[..., 4:], t[..., :4]], dim=-1)
+
+        fused_cand = rx * rcos_tbl.broadcast((128, 128, 8), dims=[1]) + _rot(rx) * rsin_tbl.broadcast((128, 128, 8), dims=[1])
+        ref_out = rx * rcos_mat + _rot(rx) * rsin_mat
+        np.testing.assert_allclose(fused_cand.numpy().astype(np.float32), ref_out.numpy().astype(np.float32), atol=1e-2, rtol=1e-2)
