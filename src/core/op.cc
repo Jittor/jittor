@@ -639,14 +639,16 @@ void Op::init() {
     // the data-dependent shape. Construction only publishes that graph state;
     // the Python result/submission boundary materializes it when required.
     if (first_init && _inputs.size()) {
-        if (all_inputs_stopped && has_disabled_input) {
+        // A temporary freeze is reversible on the input leaf. The edges
+        // recorded during that freeze stay disabled even after it thaws.
+        // Propagating the leaf's reversible flag through a frozen subgraph
+        // keeps its producers forward-live and retains their activations.
+        if (all_inputs_stopped && autograd_policy.stop_outputs_when_inputs_stopped) {
+            for (Var* v : outputs())
+                v->set_stop_grad();
+        } else if (all_inputs_stopped && has_disabled_input) {
             for (Var* v : outputs())
                 v->set_flag(VarFlags::_requires_grad_disabled);
-        } else if (all_inputs_stopped
-                && autograd_policy.stop_outputs_when_inputs_stopped) {
-            for (Var* v : outputs()) {
-                v->set_stop_grad();
-            }
         }
     }
     // Record values, never owning the saved Vars. The read scope below the

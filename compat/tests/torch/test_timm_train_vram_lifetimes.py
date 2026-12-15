@@ -1,0 +1,68 @@
+"""Frozen feature extractors inside a gradient-enabled training step."""
+
+import numpy as np
+import pytest
+
+import jittor as jt
+import torch
+
+
+devices = ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA required"))]
+
+
+@pytest.mark.parametrize("device", devices)
+def test_freeze_only_cuts_edges_built_while_frozen(device):
+    weight = torch.nn.Parameter(torch.tensor([2., 3.], device=device))
+    old = weight * weight
+    weight.requires_grad_(False)
+    features = weight * weight + weight
+    assert features.is_leaf and not features.requires_grad
+    head = torch.nn.Parameter(torch.ones_like(features))
+    prediction = features * head
+    weight.requires_grad_(True)
+    (prediction + old).sum().backward()
+    np.testing.assert_array_equal(head.grad.cpu().numpy(), [6., 12.])
+    np.testing.assert_array_equal(weight.grad.cpu().numpy(), [4., 6.])
+
+
+@pytest.mark.parametrize("device", devices)
+def test_frozen_features_can_become_independent_leaves(device):
+    source = torch.nn.Parameter(torch.tensor([2., 3.], device=device))
+    source.requires_grad_(False)
+    features = (source * 2).requires_grad_(True)
+    source.requires_grad_(True)
+    (features * source).sum().backward()
+    np.testing.assert_array_equal(features.grad.cpu().numpy(), [2., 3.])
+    np.testing.assert_array_equal(source.grad.cpu().numpy(), [4., 6.])
+
+
+@pytest.mark.parametrize("device", devices)
+def test_frozen_residuals_release_intermediate_activations(device):
+    # Each branch expands the input, then reduces it to a residual.
+    up = torch.nn.Linear(64, 256, bias=False, device=device)
+    down = torch.nn.Linear(256, 64, bias=False, device=device)
+    up.requires_grad_(False)
+    down.requires_grad_(False)
+    x = torch.ones((2048, 64), device=device)
+    index = -1 if device == "cpu" else torch.cuda.current_device()
+    jt.sync_all(True)
+    before = jt.core.device_memory_used(index)
+    jt.core.reset_device_memory_peak(index)
+    for _ in range(16):
+        x = x + down(torch.nn.functional.gelu(up(x)))
+    jt.sync([x], device_sync=True)
+    assert not x.requires_grad
+    # Allow several live buffers and workspace, but not one expansion
+    # per layer. No allocator cache flush or intermediate sync is needed.
+    expansion = x.shape[0] * up.out_features * x.element_size()
+    assert jt.core.device_memory_peak(index) - before < 10 * expansion
+
+
+@pytest.mark.parametrize("device", devices)
+def test_functional_gelu_preserves_input_grad_policy(device):
+    x = torch.zeros(16, device=device)
+    assert not torch.nn.functional.gelu(x).requires_grad
+    x.requires_grad_(True)
+    torch.nn.functional.gelu(x).sum().backward()
+    np.testing.assert_allclose(x.grad.cpu().numpy(), 0.5)

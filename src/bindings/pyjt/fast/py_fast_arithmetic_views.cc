@@ -1164,6 +1164,9 @@ PyObject* fast_gelu(PyObject* x) {
             return to_py_object<VarHolder*>(out.release());
         }
     }
+    // The direct unary calls below bypass the Python tensor slots. Give
+    // them the same autograd policy as the surrounding binary operations.
+    PyTensorFrontendScope scope(x);
     static PyObject* half = PyFloat_FromDouble(0.5);
     static PyObject* one = PyFloat_FromDouble(1.0);
     static PyObject* inv_sqrt2 = PyFloat_FromDouble(0.7071067811865476);
