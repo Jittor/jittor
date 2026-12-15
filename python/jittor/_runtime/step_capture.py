@@ -935,6 +935,7 @@ class StepCapture:
         self._linear_groups = ()
         self._fp32_nn_candidates = ()
         self._gated_mlp_pairs = ()
+        self._gated_fallback_scope = None
         self._recaptures = 0
         self._cap_replays = 0
         self._cuda_graph = 0
@@ -1053,11 +1054,9 @@ class StepCapture:
     # -- capture -------------------------------------------------------
     def _capture_now(self, args, kwargs):
         """Run the step once, capturing it. Returns (capture or None, result)."""
-        global _ACTIVE
         # Everything that exists now becomes a leaf of the graph: a replay
         # re-runs whatever is still pending, including a leaf's own producer.
         jt.sync_all()
-        from jittor.nn.functional._parallel_linear import parallel_linear_scope
 
         grouping = (
             _make_capture_packed_linears(
@@ -1067,9 +1066,14 @@ class StepCapture:
         self._linear_groups = ()
         self._fp32_nn_candidates = ()
         if self._gated_mlp_pairs:
-            from jittor.backends.cuda.kernels.cublas.lt_linear_cuda import prepack_gated_mlp_weights
-            prepack_gated_mlp_weights(self._gated_mlp_pairs)
-            self._gated_mlp_pairs = ()
+            from jittor.backends.cuda.kernels.cublas.gated_pack import capture_with_gated_packs
+            return capture_with_gated_packs(self, grouping, args, kwargs)
+        return self._capture_prepared(grouping, args, kwargs)
+
+    def _capture_prepared(self, grouping, args, kwargs):
+        global _ACTIVE
+        from jittor.nn.functional._parallel_linear import parallel_linear_scope
+
         effective_no_grad = bool(jt.flags.no_grad) or self._internal_no_grad
         scalar_epoch = _core._step_scalar_epoch() if effective_no_grad else None
         objects = []
@@ -1917,6 +1921,9 @@ class StepCapture:
             self.invalidate()
             self._grad_refused = "whole-step replay cannot preserve differentiable input gradients"
         if self._refused is not None:
+            if self._gated_fallback_scope is not None:
+                with self._gated_fallback_scope():
+                    return self._eager(args, kwargs)
             return self._eager(args, kwargs)
         if not jt.flags.no_grad and self._grad_refused is not None:
             return self._eager(args, kwargs)
@@ -2063,6 +2070,7 @@ class StepCapture:
         self._linear_groups = ()
         self._fp32_nn_candidates = ()
         self._gated_mlp_pairs = ()
+        self._gated_fallback_scope = None
         self._internal_no_grad = False
         cap, self._capture = self._capture, None
         if cap is None:
