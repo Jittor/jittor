@@ -2122,8 +2122,8 @@ def capture_step(fn, *, record=True):
     return StepCapture(fn, record=record)
 
 
-def _lt_fp32_nn_linear(value, w_t, bias, rows, cin, cout, orig_weight=None):
-    """Use the packed weight directly, or a standalone pre-transposed weight."""
+def _lt_fp32_nn_linear(value, w_t, bias, rows, cin, cout, orig_weight=None, packed_transpose=False):
+    """Run a guarded projection using its selected physical weight layout."""
     from jittor.backends.cuda.kernels.cublas.lt_linear_cuda import (
         _HEADER,
         _gemm_source,
@@ -2141,7 +2141,8 @@ def _lt_fp32_nn_linear(value, w_t, bias, rows, cin, cout, orig_weight=None):
     shape = [int(d) for d in value.shape]
     src = _gemm_source(
         "fwd", rows, cin, cout, "float32",
-        capture_tuning=True, transposed_weight=orig_weight is not None and w_t is not orig_weight,
+        capture_tuning=True,
+        transposed_weight=packed_transpose or (orig_weight is not None and w_t is not orig_weight),
         forward_bias=True,
     )
     out = jt.code(shape[:-1] + [cout], "float32", [value, w_t, bias],
@@ -2315,32 +2316,35 @@ def _make_capture_packed_linears(groups, fp32_nn_candidates, max_retained_bytes)
             self._packed_fp32_wt = {}
 
             budget = (512 << 20) if max_bytes is None else min(512 << 20, max_bytes // 2)
-            seen_packs = set()
-            for _, (pack, _, _) in self.by_parameter.items():
+            # Keep one layout per pack. Rewrite all entries together so
+            # the original concatenation dies before converting the next.
+            keys_by_pack = {}
+            for key, (pack, _, _) in self.by_parameter.items():
+                keys_by_pack.setdefault(id(pack), []).append(key)
+            packed_bytes = 0
+            for keys in keys_by_pack.values():
+                pack = self.by_parameter[keys[0]][0]
                 weights, bias, shape, dtype, device, live, checks = pack
-                if id(pack) in seen_packs or dtype != "float32" or bias is None:
+                packed_bytes += sum(t.numel() for t in pack[:2] if t is not None) * (4 if dtype == "float32" else 2)
+                if dtype != "float32" or bias is None:
                     continue
-                seen_packs.add(id(pack))
-                cin = int(weights.shape[1])
-                cout = int(weights.shape[0])
+                cin, cout = int(weights.shape[1]), int(weights.shape[0])
                 rows = 1
                 for d in shape[:-1]:
                     rows *= int(d)
                 nbytes = cin * cout * 4
                 if rows >= 48 and min(cin, cout) >= 128 and nbytes <= budget:
-                    # The packed matrix already duplicates the parameters.
-                    # Reuse it in its native layout instead of retaining both.
-                    self._packed_fp32_wt[weights.var_ptr] = (weights, rows, cin, cout)
+                    wt = weights.transpose((1, 0)).contiguous().stop_grad()
+                    jt.sync([wt])
+                    converted = (wt, *pack[1:])
+                    for key in keys:
+                        self.by_parameter[key] = (converted, *self.by_parameter[key][1:])
+                    self._packed_fp32_wt[wt.var_ptr] = (wt, rows, cin, cout)
                     budget -= nbytes
 
             # Keep the tuned code path after the copy budget is spent. The
             # native layout can still use the same bias and activation fusions.
-            # Account for the actual packs, including non-FP32 projections.
-            packs = {id(pack): pack for pack, _, _ in self.by_parameter.values()}
-            packed_bytes = sum(
-                t.numel() * (4 if pack[3] == "float32" else 2)
-                for pack in packs.values() for t in pack[:2] if t is not None)
-            limit = 256 << 20
+            limit = 320 << 20
             if max_bytes is not None:
                 limit = min(limit, max_bytes)
             copy_budget = max(0, limit - packed_bytes)
@@ -2379,11 +2383,13 @@ def _make_capture_packed_linears(groups, fp32_nn_candidates, max_retained_bytes)
                         if result is None:
                             wt, rows, cin, cout = wt_info
                             result = self.memo[mkey] = _lt_fp32_nn_linear(
-                                value, wt, pbias, rows, cin, cout)
+                                value, wt, pbias, rows, cin, cout, packed_transpose=True)
                             self.used[weights.var_ptr] = (live, checks)
                         out = result[..., start:stop].contiguous()
                         self.slices[out.id] = (result, start, stop)
                         return out
+                if wt_info is not None:
+                    return None
                 return super().__call__(value, weight, bias, unpacked)
 
             nn_entry = self._fp32_nn_map.get(key)

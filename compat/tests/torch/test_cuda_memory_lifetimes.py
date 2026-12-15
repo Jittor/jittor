@@ -57,7 +57,7 @@ def test_adam_materializes_frozen_state_on_first_update():
 
 
 @cuda
-def test_capture_does_not_retain_transposed_linear_weights():
+def test_capture_retains_one_layout_for_parallel_projections():
     from jittor._runtime.step_capture import _make_capture_packed_linears
     from jittor.nn.functional._parallel_linear import _signature, _version
 
@@ -72,6 +72,10 @@ def test_capture_does_not_retain_transposed_linear_weights():
     with torch.no_grad():
         planner = _make_capture_packed_linears([(mark, calls)], (), None)
     assert len(planner.by_parameter) == len(layers)
+    packed = planner.by_parameter[calls[0][0]][0]
+    assert all(entry[0] is packed for entry in planner.by_parameter.values())
+    assert tuple(packed[0].shape) == (512, 1536)
+    assert planner._packed_fp32_wt[packed[0].var_ptr][0] is packed[0]
     assert 3 << 20 <= torch.cuda.memory_allocated() - before < 4 << 20
 
 
