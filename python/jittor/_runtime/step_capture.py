@@ -649,7 +649,8 @@ def _replayed_result(value, sources):
 class _Capture:
     __slots__ = ("inputs", "host_inputs", "outputs", "template", "roots", "state",
                  "state_lists", "prologue", "guards", "fast_module_modes", "leaf_ptr_guards", "signature", "refused", "random",
-                 "frozen_random", "exact", "graph_bytes", "published_gradients",
+                 "frozen_random", "exact", "graph_bytes", "private_input_bytes",
+                 "packed_bytes", "published_gradients",
                  "gradient_leaves", "differentiable_leaves", "dynamic_prefix",
                  "shape_dependencies", "pending_roots", "folded_leaves", "extra_folded_leaves",
                  "scalar_epoch", "scalar_guards",
@@ -666,6 +667,8 @@ class _Capture:
         self.random = None
         self.exact = False
         self.graph_bytes = 0
+        self.private_input_bytes = 0
+        self.packed_bytes = 0
         self.published_gradients = []
         self.gradient_leaves = []
         self.differentiable_leaves = []
@@ -961,6 +964,7 @@ class StepCapture:
         self._graph_has_dynamic_prefix = False
         self._graph_host_prefix_bytes = 0
         self._graph_refused = None if record else "recording was turned off"
+        self._graph_refused_by_budget = False
         self._record_at = 2
         self._rerecords = 0
         #: Why the last capture was thrown away, for diagnosis.
@@ -1459,6 +1463,8 @@ class StepCapture:
         # input copies and any packed/pre-transposed linear weights kept alive
         # by the capture.
         packed_bytes = grouping.used_retained_bytes() if grouping is not None else 0
+        cap.private_input_bytes = private_input_bytes
+        cap.packed_bytes = packed_bytes
         cap.graph_bytes = working.bytes() + private_input_bytes + packed_bytes
         if cap.dynamic_prefix is not None:
             cap.dynamic_prefix.seal()
@@ -1580,6 +1586,7 @@ class StepCapture:
                 self._graph_refused = (
                     "a recording would keep %.1f MiB alive, over the %.1f MiB allowed"
                     % (cap.graph_bytes / 2**20, limit / 2**20))
+                self._graph_refused_by_budget = True
             return True
         return False
 
@@ -1602,6 +1609,7 @@ class StepCapture:
                 "a recording with its host prefix would keep %.1f MiB alive, "
                 "over the %.1f MiB allowed" %
                 ((cap.graph_bytes + prefix_bytes) / 2**20, limit / 2**20))
+            self._graph_refused_by_budget = True
             return
         if cap.frozen_random:
             self._graph_refused = ("the step draws from the host generator, which a "
@@ -1989,6 +1997,9 @@ class StepCapture:
                 # be executed -- before a capture can treat it as a leaf.
                 self._seen = signature
                 self._internal_no_grad = False
+                if self._graph_refused_by_budget:
+                    self._graph_refused = None
+                    self._graph_refused_by_budget = False
                 if jt.flags.no_grad and jt.flags.use_cuda and self._graph_refused is None:
                     inputs = _input_vars((args, kwargs), [])
                     limit = self._max_retained_bytes
@@ -2110,6 +2121,9 @@ class StepCapture:
         self._fp32_nn_candidates = ()
         self._gated_mlp_pairs = ()
         self._internal_no_grad = False
+        if self._graph_refused_by_budget:
+            self._graph_refused = None
+            self._graph_refused_by_budget = False
         cap, self._capture = self._capture, None
         if cap is None:
             self._pool = None

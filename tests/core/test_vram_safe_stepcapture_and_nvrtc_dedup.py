@@ -565,6 +565,133 @@ def test_mixed_biased_and_biasless_packed_linears_budget():
         assert cap_exact.used_retained_bytes() == cap_exact.retained_bytes <= exact_bytes
 
 
+@pytest.mark.cuda
+def test_step_capture_over_budget_refusal_clears_on_smaller_shape_and_preserves_record_false():
+    """P1.6: Over-budget refusal is capture-scoped and clears on smaller shapes, while record=False persists."""
+    require_accelerator("cuda")
+    if not jt.core.graph_capture_supported():
+        pytest.skip("CUDA graph capture unavailable")
+
+    rng = np.random.default_rng(1616)
+
+    def elem_step(x):
+        return nn.relu(x * 1.5 + 0.25)
+
+    with jt.flag_scope(use_cuda=1, auto_graph_replay=0), jt.no_grad():
+        x_big = jt.array(rng.standard_normal((512, 512)).astype("float32"))  # 1 MiB >> 64 KiB
+        x_small = jt.array(rng.standard_normal((16, 32)).astype("float32"))  # 2 KiB << 64 KiB
+        jt.sync([x_big, x_small])
+        ref_big = elem_step(x_big).numpy()
+        ref_small = elem_step(x_small).numpy()
+
+        runner = StepCapture(elem_step, max_retained_bytes=64 << 10)
+        try:
+            for _ in range(2):
+                got_big = runner(x_big).numpy()
+                np.testing.assert_allclose(got_big, ref_big, rtol=1e-5, atol=1e-5)
+            assert runner._pool is None
+            assert runner.graph_refused is not None and "recording would keep" in runner.graph_refused
+            assert runner.stats["graph"] == 0
+
+            for _ in range(7):
+                got_small = runner(x_small).numpy()
+                np.testing.assert_allclose(got_small, ref_small, rtol=1e-5, atol=1e-5)
+            assert runner.graph_refused is None, f"Budget refusal leaked across shape change: {runner.graph_refused}"
+            assert runner.stats["graph"] >= 3, f"Expected >= 3 graph launches on small shape, got {runner.stats}"
+        finally:
+            runner.invalidate()
+
+        # Explicit record=False must remain refused even after switching from oversized to small shapes.
+        runner_norec = StepCapture(elem_step, record=False, max_retained_bytes=64 << 10)
+        try:
+            for _ in range(2):
+                np.testing.assert_allclose(runner_norec(x_big).numpy(), ref_big, rtol=1e-5, atol=1e-5)
+            for _ in range(7):
+                np.testing.assert_allclose(runner_norec(x_small).numpy(), ref_small, rtol=1e-5, atol=1e-5)
+            assert runner_norec.stats["graph"] == 0
+            assert runner_norec.graph_refused == "recording was turned off"
+        finally:
+            runner_norec.invalidate()
+
+
+@pytest.mark.cuda
+def test_module_regions_budget_does_not_double_count_private_inputs():
+    """P1.7: ModuleRegions accounts feeds once and captures two 1 MiB-in/1 MiB-out regions under a 5 MiB budget."""
+    require_accelerator("cuda")
+    if not jt.core.graph_capture_supported():
+        pytest.skip("CUDA graph capture unavailable")
+    from jittor._runtime.module_replay import ModuleRegions
+
+    class _LeafOp(nn.Module):
+        def __init__(self, scale, bias):
+            super().__init__()
+            self.scale = jt.array(np.float32(scale)).stop_grad()
+            self.bias = jt.array(np.float32(bias)).stop_grad()
+
+        def execute(self, x):
+            return nn.relu(x * self.scale + self.bias)
+
+    class _RegionMod(nn.Module):
+        def __init__(self, scale, bias):
+            super().__init__()
+            self.leaf = _LeafOp(scale, bias)
+
+        def execute(self, x):
+            return self.leaf(x)
+
+    rng = np.random.default_rng(1717)
+    with jt.flag_scope(use_cuda=1, auto_graph_replay=0), jt.no_grad():
+        reg1 = _RegionMod(1.25, 0.5)
+        reg2 = _RegionMod(0.75, -0.1)
+        reg1.eval()
+        reg2.eval()
+        x = jt.array(rng.standard_normal((256, 1024)).astype("float32"))  # 1 MiB input
+        jt.sync([x, reg1.leaf.scale, reg1.leaf.bias, reg2.leaf.scale, reg2.leaf.bias])
+        ref = reg2(reg1(x)).numpy()
+
+        stats = {}
+        regions = ModuleRegions.__new__(ModuleRegions)
+        regions.stats = stats
+        stats.update(region_graph=0, region_captured=0, region_replayed=0)
+        regions.modules = {}
+        regions._composite = {}
+        regions._observing = False
+        regions._empty_steps = 0
+        regions._step_progress = False
+        regions.variants = 0
+        regions.retained = 0
+        regions._pool_scratch = 0
+        regions.pool = None
+        regions.scalar_types = (type(None), bool, int, float, str)
+        regions.precision = lambda: ()
+        regions.device = int(jt.core.current_device())
+        regions.budget = 5 << 20  # 5 MiB total budget for two 1 MiB-in + 1 MiB-out regions
+
+        def eager(mod, args, kwargs):
+            return mod.execute(*args, **kwargs)
+
+        try:
+            with patch("jittor._runtime.module_replay._MIN_HOST_TIME", 0.0):
+                for _ in range(4):
+                    regions.begin_step()
+                    h = regions.call(reg1, (x,), {}, eager)
+                    y = regions.call(reg2, (h,), {}, eager)
+                    regions.end_step()
+                    np.testing.assert_allclose(y.numpy(), ref, rtol=1e-5, atol=1e-5)
+
+            assert stats["region_captured"] == 2, f"Expected both regions captured, got stats={stats}, retained={regions.retained}"
+            assert stats["region_graph"] >= 4, f"Expected >= 4 CUDA graph launches across 2 regions, got stats={stats}"
+            assert regions.retained <= regions.budget, f"retained={regions.retained} exceeded budget={regions.budget}"
+            assert regions._pool_scratch == 0, f"Expected 0 fake shared scratch, got {regions._pool_scratch}"
+        finally:
+            for entry in list(regions.modules.values()):
+                for variant in entry[2].values():
+                    if hasattr(variant, "step"):
+                        variant.step.invalidate()
+            regions.modules.clear()
+            regions.pool = None
+
+
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.cuda)])
 def test_grad_lazy_consumed_grouped_ops_nongrouped_and_grouped(device):
     """Lazy consumed_grouped_ops works cleanly on large non-grouped graphs and interleaved grouped ops."""
