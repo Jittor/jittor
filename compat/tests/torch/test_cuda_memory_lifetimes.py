@@ -97,3 +97,67 @@ def test_convolution_search_does_not_allocate_gigabyte_scratch():
     finally:
         cudnn.set_benchmark(previous)
         cudnn.cudnn_clear_plan_cache()
+
+
+@cuda
+def test_pending_fusion_metadata_releases_gather_and_matmul_operands():
+    import weakref
+    from jittor.backends.cuda.kernels.indexing.gather_cuda import lookup_pending_last_dim_gather
+    from jittor.backends.cuda.kernels.nn.batched_matmul_cuda import lookup_pending_bmm_nn
+
+    with torch.no_grad(), jt.flag_scope(auto_graph_replay=0):
+        a = torch.ones((4, 128, 64), device="cuda")
+        b = torch.ones((4, 64, 256), device="cuda")
+        indices = torch.zeros((1, 128, 128), dtype=torch.long, device="cuda")
+        jt.sync_all(True)
+        scores = torch.bmm(a, b)
+        match = lookup_pending_bmm_nn(scores)
+        assert match is not None
+        assert [v.var_ptr for v in match] == [a.var_ptr, b.var_ptr]
+        del match
+        gathered = torch.gather(scores, -1, indices.expand(4, 128, 128))
+        match = lookup_pending_last_dim_gather(gathered)
+        assert match is not None and match[0].var_ptr == scores.var_ptr
+        del match
+        refs = [weakref.ref(t) for t in (a, b, scores)]
+        del a, b, scores
+        assert all(ref() is None for ref in refs)
+        # A new Python holder for the same pending Var can still match.
+        source = lookup_pending_last_dim_gather(gathered)[0]
+        assert lookup_pending_bmm_nn(source) is not None
+        np.testing.assert_array_equal(gathered.cpu().numpy(), 64)
+        assert lookup_pending_last_dim_gather(gathered) is None
+
+
+@cuda
+def test_capture_uses_native_storage_after_projection_budget_is_spent():
+    from jittor._runtime.step_capture import _make_capture_packed_linears
+    from jittor.nn.functional._parallel_linear import _signature, _version
+
+    layer = torch.nn.Linear(512, 1024).cuda()
+    pair = layer.weight, layer.bias
+    key = _signature(*pair)
+    candidates = [(key, (*pair, tuple(map(_version, pair)), layer.weight.device_id))]
+    jt.sync_all(True)
+    before = torch.cuda.memory_allocated()
+    with torch.no_grad():
+        planner = _make_capture_packed_linears([], candidates, 0)
+    assert planner._fp32_nn_map[key][0].var_ptr == layer.weight.var_ptr
+    assert torch.cuda.memory_allocated() == before
+
+
+@cuda
+def test_large_depthwise_filters_use_row_kernel_and_preserve_values():
+    from jittor.backends.cuda.kernels.nn.depthwise_nhwc_cuda import supports_depthwise_nhwc
+    from jittor.nn.functional._layout import channels_last_view
+
+    with torch.no_grad():
+        dense = torch.ones((8, 32, 32, 128), device="cuda")
+        x = channels_last_view(dense)
+        for size in (3, 7):
+            weight = torch.ones((128, 1, size, size), device="cuda")
+            pad = size // 2
+            assert supports_depthwise_nhwc(
+                x, weight, None, (1, 1), (pad, pad), (1, 1), 128) == (size == 3)
+            y = torch.nn.functional.conv2d(x, weight, padding=pad, groups=128)
+            np.testing.assert_allclose(y.cpu().numpy()[:, :, pad:-pad, pad:-pad], size * size)

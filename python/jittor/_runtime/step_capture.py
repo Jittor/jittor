@@ -2141,7 +2141,8 @@ def _lt_fp32_nn_linear(value, w_t, bias, rows, cin, cout, orig_weight=None):
     shape = [int(d) for d in value.shape]
     src = _gemm_source(
         "fwd", rows, cin, cout, "float32",
-        capture_tuning=True, transposed_weight=orig_weight is not None, forward_bias=True,
+        capture_tuning=True, transposed_weight=orig_weight is not None and w_t is not orig_weight,
+        forward_bias=True,
     )
     out = jt.code(shape[:-1] + [cout], "float32", [value, w_t, bias],
                   cuda_header=_HEADER, cuda_src=src).stop_grad()
@@ -2332,19 +2333,32 @@ def _make_capture_packed_linears(groups, fp32_nn_candidates, max_retained_bytes)
                     self._packed_fp32_wt[weights.var_ptr] = (weights, rows, cin, cout)
                     budget -= nbytes
 
+            # Keep the tuned code path after the copy budget is spent. The
+            # native layout can still use the same bias and activation fusions.
+            # Account for the actual packs, including non-FP32 projections.
+            packs = {id(pack): pack for pack, _, _ in self.by_parameter.values()}
+            packed_bytes = sum(
+                t.numel() * (4 if pack[3] == "float32" else 2)
+                for pack in packs.values() for t in pack[:2] if t is not None)
+            limit = 256 << 20
+            if max_bytes is not None:
+                limit = min(limit, max_bytes)
+            copy_budget = max(0, limit - packed_bytes)
             for key, (weight, bias, checks, device) in nn_cands:
                 if key in self.by_parameter:
                     continue
                 live = (weight, bias)
                 nbytes = int(weight.numel()) * 4
-                if (nbytes > budget or tuple(_version(t) for t in live) != checks
+                if (tuple(_version(t) for t in live) != checks
                         or any(not t._step_guarded_storage_version() for t in live)):
                     continue
-                wt = weight.transpose((1, 0)).contiguous().stop_grad()
-                jt.sync([wt])
+                wt = weight
+                if nbytes <= copy_budget:
+                    wt = weight.transpose((1, 0)).contiguous().stop_grad()
+                    jt.sync([wt])
+                    copy_budget -= nbytes
                 self._fp32_nn_map[key] = (
                     wt, bias, int(weight.shape[1]), int(weight.shape[0]), device, live, checks)
-                budget -= nbytes
 
         def __call__(self, value, weight, bias, unpacked=None):
             key = _signature(weight, bias)
@@ -2388,7 +2402,7 @@ def _make_capture_packed_linears(groups, fp32_nn_candidates, max_retained_bytes)
             if tuple(_version(t) for t in live) != checks:
                 return None
             self._fp32_nn_used[wt.var_ptr] = (live, checks)
-            return _lt_fp32_nn_linear(value, wt, bias, rows, cin, cout, orig_weight=weight)
+            return _lt_fp32_nn_linear(value, wt, bias, rows, cin, cout, orig_weight=live[0])
 
         def guarded_leaves(self):
             leaves = list(super().guarded_leaves())

@@ -320,6 +320,11 @@ def supports_depthwise_nhwc(x, weight, bias, stride, padding, dilation, groups, 
         return False
     n, c, h, w = map(int, x.shape)
     kh, kw = map(int, weight.shape[-2:])
+    # A width tile reads four channels per lane for every filter tap.
+    # With a large FP32 footprint and enough spatial work, the row kernel
+    # amortizes its layout conversion and avoids repeated float4 loads.
+    if xd == "float32" and kh * kw > 32 and x.numel() >= (1 << 20):
+        return False
     oh = (h + 2 * padding[0] - kh) // stride[0] + 1
     ow = (w + 2 * padding[1] - kw) // stride[1] + 1
     return oh > 0 and ow > 0 and n * c * oh * ow <= 2147483647
