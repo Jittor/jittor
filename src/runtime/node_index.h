@@ -127,6 +127,30 @@ struct NodeIndex {
         }
         return false;
     }
+
+    /// Update an existing entry in a single probe; returns true if found.
+    inline bool set_if_present(Node* node, int32 val) {
+        size_t i = probe(node);
+        while (slots[i].gen == generation) {
+            if (slots[i].key == node) {
+                slots[i].value = val;
+                return true;
+            }
+            i = (i+1) & mask;
+        }
+        return false;
+    }
+
+    /// Release oversized backing storage on reusable scratch tables.
+    inline void release_excess(size_t max_slots) {
+        if (slots.size() > max_slots) {
+            vector<Slot>().swap(slots);
+            mask = 0;
+            limit = 0;
+            count = 0;
+            generation = 0;
+        }
+    }
 };
 
 } // jittor
