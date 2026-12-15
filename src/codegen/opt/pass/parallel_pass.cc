@@ -659,9 +659,37 @@ static void vectorize_flat_loop(KernelIR* ir, KernelIR* func, KernelIR* call, co
                         break;
                     }
                 }
-                if (valid && !offset.empty()) {
+                string src_var = src.substr(0, src.size() - 1);
+                auto* host_var = ir->find_define(src_var);
+                auto* launch = call->children.size() ? call->children.back().get() : nullptr;
+                if (valid && !offset.empty() && host_var && host_var->father == ir
+                        && launch && launch->has_attr(kir::code)
+                        && endswith(launch->attrs[kir::code], ");")) {
+                    auto bind_live_meta = [&](const string& rhs, const string& arg_name) -> string {
+                        for (auto& param : func->inner) {
+                            if (param->type != KernelIRType::define || !param->has_attr(kir::lvalue))
+                                continue;
+                            const string& pname = param->attrs[kir::lvalue];
+                            auto* hdef = ir->find_define(pname);
+                            if (hdef && hdef->father == ir && hdef->has_attr(kir::rvalue)
+                                    && compact_index(hdef->attrs[kir::rvalue]) == compact_index(rhs)) {
+                                param->attrs.erase(kir::used);
+                                param->attrs[kir::raw] = "1";
+                                return pname;
+                            }
+                        }
+                        func->push_back(index_t + " " + arg_name + ";", &func->inner, true);
+                        auto& lcode = launch->attrs[kir::code];
+                        lcode.insert(lcode.size() - 2, ",(" + index_t + ")(" + rhs + ")");
+                        return arg_name;
+                    };
+                    string inner_extent = bind_live_meta(
+                        src_var + "->shape[" + S(rank - 1) + "]", "jt_bcopy_ext");
+                    string inner_stride = bind_live_meta(
+                        src_var + "->storage_stride(" + S(rank - 1) + ")", "jt_bcopy_str");
                     blocked_copy = "{\n" + index_t + " " + lv + " = jt_iv * " + V + ";\n"
-                        + prefix + "if ((size_t)(" + src + " + " + offset + ") % 16 == 0) {\n"
+                        + prefix + "if (" + inner_extent + " >= 16 && (" + inner_extent + " % " + V + ") == 0 && "
+                        + inner_stride + " == 1 && (size_t)(" + src + " + " + offset + ") % 16 == 0) {\n"
                         + "*reinterpret_cast<uint4*>(" + dst + " + jt_iv * " + V + ") = "
                         + "*reinterpret_cast<const uint4*>(" + src + " + " + offset + ");\n"
                         + "continue;\n}\n}\n";

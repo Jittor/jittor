@@ -186,7 +186,35 @@ PyObject* finish(PyObject* x, VarPtr&& result) {
     return make_py_var_typed(Py_TYPE(x), std::move(result), false);
 }
 
-bool affine(PyObject* value, Var* x, const NanoVector& shape, Var*& tensor, float& scalar) {
+VarHolder* still_plain(PyObject* value, Var* expected) {
+    if (!expected || !is_plain_frontend_var(value) || !GET_INITED_FLAG(VarHolder, 1, value)
+            || Py_TYPE(value)->tp_getattro != PyObject_GenericGetAttr) return nullptr;
+    static auto* wrapper = PyUnicode_InternFromString("_torch_wrapper_meta");
+    static auto* scalar = PyUnicode_InternFromString("_torch_0d");
+    static auto* data_owner = PyUnicode_InternFromString("_torch_data_owner");
+    static auto* cpu = PyUnicode_InternFromString("_jittor_torch_force_cpu");
+    if (!wrapper || !scalar || !data_owner || !cpu) return nullptr;
+    auto* wrap_attr = _PyType_Lookup(Py_TYPE(value), wrapper);
+    if (wrap_attr && wrap_attr != Py_None) return nullptr;
+    if (auto** dict = _PyObject_GetDictPtr(value); dict && *dict) {
+        for (auto* marker : {wrapper, scalar, data_owner, cpu}) {
+            auto* attr = PyDict_GetItem(*dict, marker);
+            if (attr && attr != Py_None && attr != Py_False) return nullptr;
+        }
+    }
+    auto* holder = GET_RAW_PTR(VarHolder, value);
+    auto* v = holder->var;
+    if (v != expected || holder->has_view_provenance()
+            || (v->autograd_alias && v->autograd_alias->source) || v->grad_hook
+            || v->flag(VarFlags::_kept) || v->flag(VarFlags::_execution_failed)
+            || v->flag(VarFlags::_first_order_only) || v->capture_owners
+            || v->num <= 0 || v->num > INT_MAX || !v->is_contiguous() || v->storage_offset_bytes
+            || (!runtime_flag_no_grad() && (holder->get_requires_grad() || !v->is_stop_grad())))
+        return nullptr;
+    return holder;
+}
+
+bool affine(PyObject* value, NanoString x_dtype, const NanoVector& shape, VarPtr& tensor, float& scalar) {
     tensor = nullptr;
     if (value == Py_None) return true;
     if (PyFloat_CheckExact(value) || PyLong_CheckExact(value)) {
@@ -194,8 +222,8 @@ bool affine(PyObject* value, Var* x, const NanoVector& shape, Var*& tensor, floa
         return !PyErr_Occurred() && std::isfinite(scalar);
     }
     auto* holder = plain(value);
-    if (!holder || holder->var->dtype() != x->dtype() || holder->var->shape != shape) return false;
-    tensor = holder->var;
+    if (!holder || holder->var->dtype() != x_dtype || holder->var->shape != shape) return false;
+    tensor = VarPtr(holder->var);
     return true;
 }
 
@@ -207,16 +235,32 @@ PyObject* run_index(PyObject* x_obj, int64 dim, PyObject* idx_obj, PyObject* src
         Py_RETURN_NONE;
     }
     auto* xh = plain(x_obj);
-    auto* ih = plain(idx_obj);
-    auto* sh = src_obj ? plain(src_obj) : nullptr;
-    if (!xh || !ih || (src_obj && !sh)) {
+    if (!xh) {
         if (PyErr_Occurred()) return nullptr;
         Py_RETURN_NONE;
     }
+    VarPtr x_guard(xh->var);
+    auto* ih = plain(idx_obj);
+    if (!ih) {
+        if (PyErr_Occurred()) return nullptr;
+        Py_RETURN_NONE;
+    }
+    VarPtr ids_guard(ih->var);
+    auto* sh = src_obj ? plain(src_obj) : nullptr;
+    if (src_obj && !sh) {
+        if (PyErr_Occurred()) return nullptr;
+        Py_RETURN_NONE;
+    }
+    VarPtr src_guard(sh ? sh->var : nullptr);
+    if (!active()) Py_RETURN_NONE;
+    xh = still_plain(x_obj, x_guard.ptr);
+    ih = still_plain(idx_obj, ids_guard.ptr);
+    sh = src_obj ? still_plain(src_obj, src_guard.ptr) : nullptr;
+    if (!xh || !ih || (src_obj && !sh)) Py_RETURN_NONE;
     if (Py_TYPE(x_obj) != Py_TYPE(idx_obj) || (src_obj && Py_TYPE(x_obj) != Py_TYPE(src_obj))) Py_RETURN_NONE;
-    auto* x = xh->var;
-    auto* ids = ih->var;
-    auto* src = sh ? sh->var : nullptr;
+    auto* x = x_guard.ptr;
+    auto* ids = ids_guard.ptr;
+    auto* src = src_guard.ptr;
     const int rank = x->shape.size();
     if (dim < 0) dim += rank;
     Dtype dtype;
@@ -319,7 +363,7 @@ PyObject* rocm_eager_factory(PyObject* reference_or_shape, PyObject* tensor_type
     NanoString dtype;
     if (Py_TYPE(reference_or_shape) == type) {
         auto* h = plain(reference_or_shape);
-        if (!h || !h->var->placement.explicit_backend
+        if (!h || !active() || !h->var->placement.explicit_backend
                 || h->var->placement.device.backend != BackendId::Rocm) {
             if (PyErr_Occurred()) return nullptr;
             Py_RETURN_NONE;
@@ -433,7 +477,7 @@ PyObject* rocm_eager_gelu(PyObject* input, bool tanh) {
     }
     auto* holder = plain(input);
     Dtype dtype;
-    if (!holder || !dtype_for(holder->var->dtype(), dtype)) {
+    if (!holder || !active() || !dtype_for(holder->var->dtype(), dtype)) {
         if (PyErr_Occurred()) return nullptr;
         Py_RETURN_NONE;
     }
@@ -459,7 +503,7 @@ PyObject* rocm_eager_softmax(PyObject* input, int64 dim, bool zero_neg_inf) {
     }
     auto* holder = plain(input);
     Dtype dtype;
-    if (!holder || !dtype_for(holder->var->dtype(), dtype)) {
+    if (!holder || !active() || !dtype_for(holder->var->dtype(), dtype)) {
         if (PyErr_Occurred()) return nullptr;
         Py_RETURN_NONE;
     }
@@ -492,11 +536,13 @@ PyObject* rocm_eager_layer_norm(PyObject* input, NanoVector normalized, PyObject
     }
     auto* holder = plain(input);
     Dtype dtype;
-    if (!holder || !dtype_for(holder->var->dtype(), dtype)) {
+    if (!holder || !active() || !dtype_for(holder->var->dtype(), dtype)) {
         if (PyErr_Occurred()) return nullptr;
         Py_RETURN_NONE;
     }
-    auto* x = holder->var;
+    VarPtr x_guard(holder->var);
+    auto* x = x_guard.ptr;
+    const NanoString x_dtype = x->dtype();
     const int dims = normalized.size();
     const int rank = x->shape.size();
     if (!dims || dims > rank) Py_RETURN_NONE;
@@ -506,15 +552,22 @@ PyObject* rocm_eager_layer_norm(PyObject* input, NanoVector normalized, PyObject
         width *= normalized[axis];
         if (width > 4096) Py_RETURN_NONE;
     }
-    Var *w, *b;
+    VarPtr w_guard, b_guard;
     float scale = 1.f, shift = 0.f;
-    if (!affine(weight, x, normalized, w, scale) || !affine(bias, x, normalized, b, shift)) {
+    if (!affine(weight, x_dtype, normalized, w_guard, scale)
+            || !affine(bias, x_dtype, normalized, b_guard, shift)) {
         if (PyErr_Occurred()) return nullptr;
         Py_RETURN_NONE;
     }
-    if (holder->var != x || (w && GET_RAW_PTR(VarHolder, weight)->var != w)
-            || (b && GET_RAW_PTR(VarHolder, bias)->var != b))
+    Var* w = w_guard.ptr;
+    Var* b = b_guard.ptr;
+    if (!active() || !still_plain(input, x)
+            || x->dtype() != x_dtype || (int)x->shape.size() != rank
+            || (w && (!still_plain(weight, w) || w->dtype() != x_dtype || w->shape != normalized))
+            || (b && (!still_plain(bias, b) || b->dtype() != x_dtype || b->shape != normalized)))
         Py_RETURN_NONE;
+    for (int axis = 0; axis < dims; ++axis)
+        if (normalized[axis] != x->shape[rank - dims + axis]) Py_RETURN_NONE;
     LaunchScope scope;
     if (!scope.alloc || !ready(x, scope.device, scope.alloc)
             || (w && !ready(w, scope.device, scope.alloc))

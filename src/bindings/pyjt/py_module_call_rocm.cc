@@ -515,13 +515,14 @@ bool torch_conv2d_bindings_match(PyObject* module, PyObject* dict, PyObject* x) 
             || PyDict_GetItem(dict, interned(k_execute, "execute"))) return false;
     auto* types = PyTuple_GET_ITEM(state, 2);
     auto* hooks = PyTuple_GET_ITEM(state, 3);
-    PyObjHolder hook_name(PyUnicode_InternFromString("__torch_function__"));
+    static auto* hook_name = PyUnicode_InternFromString("__torch_function__");
+    if (!hook_name) return false;
     auto ordinary = [&](PyObject* arg) {
         if (!arg) return false;
         if (arg == Py_None) return true;
         for (int i = 0; i < 2; ++i) {
             if ((PyObject*)Py_TYPE(arg) != PyTuple_GET_ITEM(types, i)) continue;
-            auto* current = _PyType_Lookup(Py_TYPE(arg), hook_name.obj);
+            auto* current = _PyType_Lookup(Py_TYPE(arg), hook_name);
             return (current ? current : Py_None) == PyTuple_GET_ITEM(hooks, i);
         }
         return false;
@@ -529,13 +530,14 @@ bool torch_conv2d_bindings_match(PyObject* module, PyObject* dict, PyObject* x) 
     if (x == Py_None || !ordinary(x)
             || !ordinary(PyDict_GetItem(dict, interned(k_weight, "weight")))
             || !ordinary(PyDict_GetItem(dict, interned(k_bias, "bias")))) return false;
-    PyObjHolder function(PyUnicode_InternFromString("_torch_conv_name"));
-    PyObjHolder scope(PyUnicode_InternFromString("_torch_conv_namespace"));
-    auto* name = _PyType_Lookup(Py_TYPE(module), function.obj);
+    static auto* function = PyUnicode_InternFromString("_torch_conv_name");
+    static auto* scope = PyUnicode_InternFromString("_torch_conv_namespace");
+    if (!function || !scope) return false;
+    auto* name = _PyType_Lookup(Py_TYPE(module), function);
     auto* ns = PyTuple_GET_ITEM(state, 1);
     return name && PyUnicode_CheckExact(name) && !PyUnicode_CompareWithASCIIString(name, "conv2d")
-        && !PyDict_GetItem(dict, function.obj) && !PyDict_GetItem(dict, scope.obj)
-        && _PyType_Lookup(Py_TYPE(module), scope.obj) == ns
+        && !PyDict_GetItem(dict, function) && !PyDict_GetItem(dict, scope)
+        && _PyType_Lookup(Py_TYPE(module), scope) == ns
         && PyDict_GetItem(PyModule_GetDict(ns), interned(k_conv2d, "conv2d")) == PyTuple_GET_ITEM(state, 6)
         && rocm_dispatch_bindings_match(PyTuple_GET_ITEM(state, 7));
 }
@@ -562,14 +564,39 @@ PyObject* rocm_conv_inference(PyObject* module, PyObject* dict, PyObject* x, boo
     PyObject* bias = PyDict_GetItemString(dict, "bias");
     PyObject* groups = PyDict_GetItemString(dict, "groups");
     PyObject* mode = PyDict_GetItemString(dict, "padding_mode");
-    if (!weight || !bias || !groups || !mode) return nullptr;
+    PyObject* stride = PyDict_GetItemString(dict, "stride");
+    PyObject* padding = PyDict_GetItemString(dict, "padding");
+    PyObject* dilation = PyDict_GetItemString(dict, "dilation");
+    if (!weight || !bias || !groups || !mode || !stride || !padding || !dilation) return nullptr;
     Py_INCREF(weight);
     PyObjHolder weight_ref;
     weight_ref.obj = weight;
     Py_INCREF(bias);
     PyObjHolder bias_ref;
     bias_ref.obj = bias;
+    Py_INCREF(groups);
+    PyObjHolder groups_ref;
+    groups_ref.obj = groups;
+    Py_INCREF(mode);
+    PyObjHolder mode_ref;
+    mode_ref.obj = mode;
+    Py_INCREF(stride);
+    PyObjHolder stride_ref;
+    stride_ref.obj = stride;
+    Py_INCREF(padding);
+    PyObjHolder padding_ref;
+    padding_ref.obj = padding;
+    Py_INCREF(dilation);
+    PyObjHolder dilation_ref;
+    dilation_ref.obj = dilation;
     if (!is_ordinary_rocm_var(weight) || (bias != Py_None && !is_ordinary_rocm_var(bias))
+            || PyDict_GetItemString(dict, "weight") != weight
+            || PyDict_GetItemString(dict, "bias") != bias
+            || PyDict_GetItemString(dict, "groups") != groups
+            || PyDict_GetItemString(dict, "padding_mode") != mode
+            || PyDict_GetItemString(dict, "stride") != stride
+            || PyDict_GetItemString(dict, "padding") != padding
+            || PyDict_GetItemString(dict, "dilation") != dilation
             || !PyLong_CheckExact(groups)
             || !PyUnicode_CheckExact(mode) || PyUnicode_CompareWithASCIIString(mode, "zeros"))
         return nullptr;
@@ -577,12 +604,8 @@ PyObject* rocm_conv_inference(PyObject* module, PyObject* dict, PyObject* x, boo
     long long group_count = PyLong_AsLongLongAndOverflow(groups, &overflow);
     if (PyErr_Occurred()) { PyErr_Clear(); return nullptr; }
     if (overflow || group_count != 1) return nullptr;
-    PyObject* stride = PyDict_GetItemString(dict, "stride");
-    PyObject* padding = PyDict_GetItemString(dict, "padding");
-    PyObject* dilation = PyDict_GetItemString(dict, "dilation");
     int sh, sw, ph, pw, dh, dw;
-    if (!stride || !padding || !dilation
-            || !small_pair(stride, sh, sw) || !small_pair(padding, ph, pw)
+    if (!small_pair(stride, sh, sw) || !small_pair(padding, ph, pw)
             || !small_pair(dilation, dh, dw)
             || sh <= 0 || sw <= 0 || dh <= 0 || dw <= 0 || ph < 0 || pw < 0) return nullptr;
     auto* xh = GET_RAW_PTR(VarHolder, x);
@@ -788,16 +811,25 @@ void rocm_module_call_bind(PyObject* dispatch_parts) {
     part(rocm_linear_kernel, "rocm_linear_kernel");
     part(rocm_matmul_kernel, "rocm_matmul_kernel");
     part(rocm_int8_kernel, "rocm_int8_kernel");
-    part(rocm_int8_bindings, "rocm_int8_bindings");
-    part(rocm_linear_bindings, "rocm_linear_bindings");
-    for (PyObject** slot : {&rocm_linear_bindings, &rocm_int8_bindings}) {
-        if (!*slot) continue;
-        try {
-            validate_dispatch_bindings(*slot, "invalid ROCm dispatch bindings");
-        } catch (...) {
-            assign_ref(*slot, nullptr);
-            throw;
+    {
+        auto fetch_part = [&](const char* key) -> PyObject* {
+            PyObject* value = dispatch_parts && PyDict_Check(dispatch_parts)
+                ? PyDict_GetItemString(dispatch_parts, key) : nullptr;
+            return value == Py_None ? nullptr : value;
+        };
+        PyObjHolder next_int8, next_linear;
+        if (PyObject* raw_int8 = fetch_part("rocm_int8_bindings")) {
+            Py_INCREF(raw_int8);
+            next_int8.obj = raw_int8;
+            validate_dispatch_bindings(next_int8.obj, "invalid ROCm dispatch bindings");
         }
+        if (PyObject* raw_linear = fetch_part("rocm_linear_bindings")) {
+            Py_INCREF(raw_linear);
+            next_linear.obj = raw_linear;
+            validate_dispatch_bindings(next_linear.obj, "invalid ROCm dispatch bindings");
+        }
+        assign_ref(rocm_int8_bindings, next_int8.obj);
+        assign_ref(rocm_linear_bindings, next_linear.obj);
     }
     part(rocm_conv_kernel, "rocm_conv_kernel");
     part(torch_conv2d_state, "torch_conv2d_state");
@@ -1106,9 +1138,37 @@ PyObject* rocm_norm_module_inference(PyObject* module, PyObject* dict, PyObject*
     if (!result || !group) return result;
     PyObjHolder out;
     out.obj = result;
+    if (!is_var(result) || !is_var(x) || !is_var(weight) || !is_var(bias)) return nullptr;
+    auto* xh = GET_RAW_PTR(VarHolder, x);
+    auto* wh = GET_RAW_PTR(VarHolder, weight);
+    auto* bh = GET_RAW_PTR(VarHolder, bias);
+    const auto x_ver = xh->saved_storage_version();
+    const auto w_ver = wh->saved_storage_version();
+    const auto b_ver = bh->saved_storage_version();
+    PyObjHolder stamped;
+    stamped.obj = PyTuple_New(13);
+    if (!stamped.obj) return nullptr;
+    Py_INCREF(x);
+    PyTuple_SET_ITEM(stamped.obj, 0, x);
+    auto set_u64 = [&](Py_ssize_t idx, uint64 val) {
+        PyObject* item = PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(val));
+        if (!item) return false;
+        PyTuple_SET_ITEM(stamped.obj, idx, item);
+        return true;
+    };
+    auto set_i64 = [&](Py_ssize_t idx, int64 val) {
+        PyObject* item = PyLong_FromLongLong(static_cast<long long>(val));
+        if (!item) return false;
+        PyTuple_SET_ITEM(stamped.obj, idx, item);
+        return true;
+    };
+    if (!set_i64(1, xh->var_ptr()) || !set_u64(2, x_ver[0]) || !set_u64(3, x_ver[1]) || !set_u64(4, x_ver[2])
+            || !set_i64(5, wh->var_ptr()) || !set_u64(6, w_ver[0]) || !set_u64(7, w_ver[1]) || !set_u64(8, w_ver[2])
+            || !set_i64(9, bh->var_ptr()) || !set_u64(10, b_ver[0]) || !set_u64(11, b_ver[1]) || !set_u64(12, b_ver[2]))
+        return nullptr;
     PyObjHolder build;
     build.obj = PyObject_CallFunction(partial_type, "OOOOLd", rocm_group_build,
-        x, weight, bias, (long long)size, epsilon);
+        stamped.obj, weight, bias, (long long)size, epsilon);
     if (!build.obj || !is_var(result)) return nullptr;
     PyObjHolder id;
     id.obj = PyLong_FromLongLong(GET_RAW_PTR(VarHolder, result)->var->id);
@@ -1124,11 +1184,109 @@ PyObject* rocm_norm_module_inference(PyObject* module, PyObject* dict, PyObject*
 PyObject* group_norm_rocm_build(PyObject* source, PyObject* weight, PyObject* bias,
                                 int64 groups, double eps, const string& act) {
     if (act != "" && act != "silu") { Py_INCREF(Py_None); return Py_None; }
-    if (!is_var(source) || !is_var(weight) || !is_var(bias) || !rocm_norm_source)
+    const bool stamped_call = source && PyTuple_CheckExact(source) && PyTuple_GET_SIZE(source) == 13;
+    PyObject* raw_source = stamped_call ? PyTuple_GET_ITEM(source, 0) : source;
+    if (stamped_call) {
+        if (amp_reg || auto_mixed_precision_level || !runtime_flag_no_grad()
+                || !runtime_flag_use_cuda() || accelerator_backend_id() != BackendId::Rocm
+                || !rocm_norm_source || !raw_source || !weight || !bias) {
+            Py_INCREF(Py_None);
+            return Py_None;
+        }
+        Py_INCREF(raw_source);
+        PyObjHolder x_ref;
+        x_ref.obj = raw_source;
+        Py_INCREF(weight);
+        PyObjHolder w_ref;
+        w_ref.obj = weight;
+        Py_INCREF(bias);
+        PyObjHolder b_ref;
+        b_ref.obj = bias;
+        if (!is_ordinary_rocm_var(raw_source) || !is_ordinary_rocm_var(weight)
+                || !is_ordinary_rocm_var(bias)) {
+            if (PyErr_Occurred()) return nullptr;
+            Py_INCREF(Py_None);
+            return Py_None;
+        }
+        auto read_i64 = [&](Py_ssize_t idx, int64& out) {
+            PyObject* item = PyTuple_GET_ITEM(source, idx);
+            if (!PyLong_CheckExact(item)) return false;
+            out = PyLong_AsLongLong(item);
+            if (PyErr_Occurred()) { PyErr_Clear(); return false; }
+            return true;
+        };
+        auto read_u64 = [&](Py_ssize_t idx, uint64& out) {
+            PyObject* item = PyTuple_GET_ITEM(source, idx);
+            if (!PyLong_CheckExact(item)) return false;
+            out = PyLong_AsUnsignedLongLong(item);
+            if (PyErr_Occurred()) { PyErr_Clear(); return false; }
+            return true;
+        };
+        int64 x_ptr = 0, w_ptr = 0, b_ptr = 0;
+        vector<uint64> x_exp(3), w_exp(3), b_exp(3);
+        if (!read_i64(1, x_ptr) || !read_u64(2, x_exp[0]) || !read_u64(3, x_exp[1]) || !read_u64(4, x_exp[2])
+                || !read_i64(5, w_ptr) || !read_u64(6, w_exp[0]) || !read_u64(7, w_exp[1]) || !read_u64(8, w_exp[2])
+                || !read_i64(9, b_ptr) || !read_u64(10, b_exp[0]) || !read_u64(11, b_exp[1]) || !read_u64(12, b_exp[2])) {
+            Py_INCREF(Py_None);
+            return Py_None;
+        }
+        auto stamps_match = [&]() {
+            if (!is_var(raw_source) || !is_var(weight) || !is_var(bias)) return false;
+            auto* xh = GET_RAW_PTR(VarHolder, raw_source);
+            auto* wh = GET_RAW_PTR(VarHolder, weight);
+            auto* bh = GET_RAW_PTR(VarHolder, bias);
+            if (xh->var_ptr() != x_ptr || wh->var_ptr() != w_ptr || bh->var_ptr() != b_ptr)
+                return false;
+            return xh->saved_storage_version() == x_exp
+                && wh->saved_storage_version() == w_exp
+                && bh->saved_storage_version() == b_exp;
+        };
+        if (!stamps_match()) {
+            Py_INCREF(Py_None);
+            return Py_None;
+        }
+        Var* x = GET_RAW_PTR(VarHolder, raw_source)->var;
+        Var* w = GET_RAW_PTR(VarHolder, weight)->var;
+        Var* b = GET_RAW_PTR(VarHolder, bias)->var;
+        if ((x->dtype() != ns_float32 && x->dtype() != ns_float16 && x->dtype() != ns_bfloat16)
+                || w->dtype() != x->dtype() || b->dtype() != x->dtype()
+                || x->shape.size() < 2 || groups <= 0 || x->shape[1] <= 0 || x->shape[1] % groups
+                || w->shape != NanoVector{x->shape[1]} || b->shape != NanoVector{x->shape[1]}
+                || !x->is_contiguous() || !w->is_contiguous() || !b->is_contiguous()
+                || x->device_id != w->device_id || x->device_id != b->device_id
+                || !std::isfinite(eps) || eps <= 0) {
+            Py_INCREF(Py_None);
+            return Py_None;
+        }
+        int64 width = x->shape[1] / groups;
+        for (size_t i = 2; i < x->shape.size(); ++i) {
+            if (x->shape[i] <= 0 || width > 1048576 / x->shape[i]) {
+                Py_INCREF(Py_None);
+                return Py_None;
+            }
+            width *= x->shape[i];
+        }
+        if (width > 1048576 || x->shape[0] <= 0 || x->shape[0] > INT_MAX / groups) {
+            Py_INCREF(Py_None);
+            return Py_None;
+        }
+        PyObjHolder built;
+        built.obj = build_rocm_norm(raw_source, weight, bias, "group", groups, eps, act);
+        if (!built.obj) return nullptr;
+        if (!stamps_match() || amp_reg || auto_mixed_precision_level || !runtime_flag_no_grad()) {
+            Py_INCREF(Py_None);
+            return Py_None;
+        }
+        return built.release();
+    }
+    if (!is_var(raw_source) || !is_var(weight) || !is_var(bias) || !rocm_norm_source)
         throw std::invalid_argument("_group_norm_rocm_build needs three tensors and a bound ROCm provider");
-    Var* x = GET_RAW_PTR(VarHolder, source)->var;
-    Var* w = GET_RAW_PTR(VarHolder, weight)->var;
-    Var* b = GET_RAW_PTR(VarHolder, bias)->var;
+    auto* xh = GET_RAW_PTR(VarHolder, raw_source);
+    auto* wh = GET_RAW_PTR(VarHolder, weight);
+    auto* bh = GET_RAW_PTR(VarHolder, bias);
+    Var* x = xh->var;
+    Var* w = wh->var;
+    Var* b = bh->var;
     if ((x->dtype() != ns_float32 && x->dtype() != ns_float16 && x->dtype() != ns_bfloat16)
             || w->dtype() != x->dtype() || b->dtype() != x->dtype()
             || x->shape.size() < 2 || groups <= 0 || x->shape[1] <= 0 || x->shape[1] % groups
@@ -1143,7 +1301,12 @@ PyObject* group_norm_rocm_build(PyObject* source, PyObject* weight, PyObject* bi
     }
     if (width > 1048576 || x->shape[0] > INT_MAX / groups)
         throw std::invalid_argument("unsupported ROCm group normalization shape");
-    return build_rocm_norm(source, weight, bias, "group", groups, eps, act);
+    if (amp_reg || auto_mixed_precision_level || !runtime_flag_no_grad()
+            || !runtime_flag_use_cuda() || accelerator_backend_id() != BackendId::Rocm) {
+        Py_INCREF(Py_None);
+        return Py_None;
+    }
+    return build_rocm_norm(raw_source, weight, bias, "group", groups, eps, act);
 }
 
 PyObject* rocm_linear_inference_forward(PyObject* x, PyObject* weight, PyObject* bias) {

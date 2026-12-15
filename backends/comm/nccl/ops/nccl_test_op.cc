@@ -3,6 +3,7 @@
 // This file is subject to the terms and conditions defined in
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
+#include <vector>
 #include "core/var.h"
 #include "nccl_test_op.h"
 #include "utils/str_utils.h"
@@ -67,33 +68,35 @@ void NcclTestOp::jit_run() {
 
     
     //managing 4 devices
+    int previous_device = 0;
+    checkNcclErrors(JT_NCCL_RUNTIME(GetDevice)(&previous_device));
     int nDev;
     checkNcclErrors(JT_NCCL_RUNTIME(GetDeviceCount)(&nDev));
     nDev = std::min(nDev, 2);
 
-    ncclComm_t comms[nDev];
+    std::vector<ncclComm_t> comms(nDev);
     int size = 32*1024*1024;
     int devs[4] = { 0, 1, 2, 3 };
 
 
     //allocating and initializing device buffers
-    float** sendbuff = (float**)malloc(nDev * sizeof(float*));
-    float** recvbuff = (float**)malloc(nDev * sizeof(float*));
-    NcclStream* s = (NcclStream*)malloc(sizeof(NcclStream)*nDev);
+    std::vector<float*> sendbuff(nDev, nullptr);
+    std::vector<float*> recvbuff(nDev, nullptr);
+    std::vector<NcclStream> s(nDev);
 
 
     for (int i = 0; i < nDev; ++i) {
         checkNcclErrors(JT_NCCL_RUNTIME(SetDevice)(i));
-        checkNcclErrors(JT_NCCL_RUNTIME(Malloc)(sendbuff + i, size * sizeof(float)));
-        checkNcclErrors(JT_NCCL_RUNTIME(Malloc)(recvbuff + i, size * sizeof(float)));
+        checkNcclErrors(JT_NCCL_RUNTIME(Malloc)(&sendbuff[i], size * sizeof(float)));
+        checkNcclErrors(JT_NCCL_RUNTIME(Malloc)(&recvbuff[i], size * sizeof(float)));
         checkNcclErrors(JT_NCCL_RUNTIME(Memset)(sendbuff[i], 1, size * sizeof(float)));
         checkNcclErrors(JT_NCCL_RUNTIME(Memset)(recvbuff[i], 0, size * sizeof(float)));
-        checkNcclErrors(JT_NCCL_RUNTIME(StreamCreate)(s+i));
+        checkNcclErrors(JT_NCCL_RUNTIME(StreamCreate)(&s[i]));
     }
 
 
     //initializing NCCL
-    checkNcclErrors(ncclCommInitAll(comms, nDev, devs));
+    checkNcclErrors(ncclCommInitAll(comms.data(), nDev, devs));
 
 
     //calling NCCL communication API. Group API is required when using
@@ -112,18 +115,19 @@ void NcclTestOp::jit_run() {
     }
 
 
-    //free device buffers
+    //free device buffers and streams
     for (int i = 0; i < nDev; ++i) {
         checkNcclErrors(JT_NCCL_RUNTIME(SetDevice)(i));
         checkNcclErrors(JT_NCCL_RUNTIME(Free)(sendbuff[i]));
         checkNcclErrors(JT_NCCL_RUNTIME(Free)(recvbuff[i]));
+        checkNcclErrors(JT_NCCL_RUNTIME(StreamDestroy)(s[i]));
     }
 
 
     //finalizing NCCL
-    for(int i = 0; i < nDev; ++i)
-    ncclCommDestroy(comms[i]);
-    checkNcclErrors(JT_NCCL_RUNTIME(SetDevice)(0));
+    for (int i = 0; i < nDev; ++i)
+        ncclCommDestroy(comms[i]);
+    checkNcclErrors(JT_NCCL_RUNTIME(SetDevice)(previous_device));
 }
 
 #endif

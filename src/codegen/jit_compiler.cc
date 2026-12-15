@@ -1008,7 +1008,7 @@ static string build_hip_pch_cmd(const string& dev_h, const string& host_h, bool 
         + (has_werror ? "" : " -Winvalid-pch")
         + " -Xarch_device --include=" + dev_h
         + " -Xarch_host --include=" + host_h
-        + " \"" + jit_src_path + "\""
+        + " \"" + jit_src_path + "\" -x none"
         + strip_hip_runtime_include(fix_cl_flags(kernel_flags, false))
         + " -o \"" + jit_lib_path + "\"";
 }
@@ -1349,6 +1349,7 @@ jit_op_entry_t compile(const string& jit_key, const string& src, const bool is_c
         base_cmd = "\"" + accelerator_compiler.path + "\""
             + (accelerator_compiler.language == "hip" ? " -x hip" : "")
             + " \"" + jit_src_path + "\""
+            + (accelerator_compiler.language == "hip" ? " -x none" : "")
             + fix_cl_flags(kernel_flags, accelerator_compiler.language == "cuda")
             + " -o \"" + jit_lib_path + "\"";
         if (device_link) {
@@ -1365,6 +1366,7 @@ jit_op_entry_t compile(const string& jit_key, const string& src, const bool is_c
         base_cmd = "\"" + accelerator_compiler.path + "\""
             + (accelerator_compiler.language == "hip" ? " -x hip" : "")
             + " \"" + jit_src_path + "\""
+            + (accelerator_compiler.language == "hip" ? " -x none" : "")
             + kernel_flags
             + " -o \"" + jit_lib_path + "\""
             +  " -Xlinker -EXPORT:\""

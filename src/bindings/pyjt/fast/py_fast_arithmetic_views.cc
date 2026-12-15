@@ -735,8 +735,9 @@ PyObject* eager_cat(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObje
                                 source = nullptr;
                         }
                         if (!rocm) {
-                            PyObjHolder out(source ? eager_rotate_half(items[1], source)
-                                                   : fast_cat(tensors, axis));
+                            PyObjHolder out;
+                            out.obj = source ? eager_rotate_half(items[1], source)
+                                             : fast_cat(tensors, axis);
                             if (!out.obj || out.obj != Py_NotImplemented) return out.release();
                         } else if (owners_match(rocm_cat_checks) && concat_selector_unchanged()) {
                             auto* a = GET_RAW_PTR(VarHolder, items[0])->var;
@@ -747,16 +748,22 @@ PyObject* eager_cat(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObje
                             if ((!a->is_finished() || !b->is_finished())
                                     && kernel_is_sole_provider("tensor.concat", "rocm",
                                         rocm_cat_provider, rocm_cat_supports, a->dtype())) {
-                                PyObjHolder out(source ? eager_rotate_half(items[1], source) : not_implemented());
-                                if (!out.obj) return nullptr;
-                                if (out.obj != Py_NotImplemented) return out.release();
-                                out.assign(fast_cat(tensors, axis));
+                                PyObjHolder out;
+                                if (source) {
+                                    out.obj = eager_rotate_half(items[1], source);
+                                    if (!out.obj) return nullptr;
+                                    if (out.obj != Py_NotImplemented) return out.release();
+                                    Py_DECREF(out.obj);
+                                    out.obj = nullptr;
+                                }
+                                out.obj = fast_cat(tensors, axis);
                                 if (!out.obj) return nullptr;
                                 if (out.obj != Py_NotImplemented && is_var(out.obj)) {
                                     if (!GET_RAW_PTR(VarHolder, out.obj)->var->is_stop_grad())
                                         GET_RAW_PTR(VarHolder, out.obj)->stop_grad();
                                     if ((axis == -1 || axis == 3) && GET_RAW_PTR(VarHolder, out.obj)->var->shape.size() == 4) {
-                                        PyObjHolder original(rotate_half_source(items[0], items[1], 3));
+                                        PyObjHolder original;
+                                        original.obj = rotate_half_source(items[0], items[1], 3);
                                         if (!original.obj) return nullptr;
                                         if (original.obj != Py_None && PyObject_SetAttr(out.obj,
                                                 rotate_half_key, original.obj) < 0) return nullptr;
@@ -804,10 +811,11 @@ bool graph_replay_stack_active() {
 
 PyObject* eager_copy_call(PyObject* self, PyObject* const* args, Py_ssize_t n, PyObject* keywords) {
     if (PREDICT_BRANCH_NOT_TAKEN(!eager_mean_checked)) install_eager_mean_if_ready();
-    bool copy_args_ok = (n == 1 && !keywords) || (n == 2 && !keywords);
+    bool copy_args_ok = (n == 1 && !keywords) || (n == 2 && !keywords && PyBool_Check(args[1]));
     if (!copy_args_ok && n == 1 && keywords && PyTuple_GET_SIZE(keywords) == 1) {
         PyObject* kw = PyTuple_GET_ITEM(keywords, 0);
-        if (PyUnicode_CheckExact(kw) && PyUnicode_CompareWithASCIIString(kw, "non_blocking") == 0)
+        if (PyUnicode_CheckExact(kw) && PyUnicode_CompareWithASCIIString(kw, "non_blocking") == 0
+                && PyBool_Check(args[1]))
             copy_args_ok = true;
     }
     if (copy_args_ok
@@ -828,7 +836,8 @@ PyObject* eager_copy_call(PyObject* self, PyObject* const* args, Py_ssize_t n, P
             return nullptr;
         }
     }
-    PyObjHolder method(PyMethod_New(eager_copy_fallback, self));
+    PyObjHolder method;
+    method.obj = PyMethod_New(eager_copy_fallback, self);
     if (!method.obj) return nullptr;
     return PyObject_Vectorcall(method.obj, args, size_t(n), keywords);
 }
@@ -1344,6 +1353,9 @@ PyObject* fast_gelu(PyObject* x) {
     if (PyObject* rocm_gelu = try_rocm_fast_gelu(x, var, own, low))
         return rocm_gelu;
     if (PyErr_Occurred()) return nullptr;
+    if (!is_var(x)) return none();
+    var = GET_RAW_PTR(VarHolder, x)->var;
+    if (var->dtype() != own) return none();
     Op* producer = var->input();
     // A CUDA kernel source: only where the accelerator is CUDA (`use_cuda` is
     // also set on ACL).

@@ -2,6 +2,7 @@
 #include "core/var.h"
 #include <algorithm>
 #include <cfloat>
+#include <cmath>
 #include <cstring>
 #include <type_traits>
 
@@ -393,8 +394,9 @@ template <int Threads>
 __global__ void __launch_bounds__(Threads) fused_adamw_kernel(
     const AdamwLaunch launch, const StepT* step, double lr,
     bool lr_in_step, bool skip_in_step, bool hyper_in_step,
-    bool correction_in_step, double beta1,
-    double beta2, double weight_decay, double eps) {
+    bool correction_in_step, bool complement_in_step, double beta1,
+    double beta2, double one_minus_beta1, double one_minus_beta2,
+    float log_beta1, float log_beta2, double weight_decay, double eps) {
     // The step's scalars, once per block. Every thread used to compute them,
     // and in double: two `pow`s per thread, 1.5e8 of them for a 0.6B-parameter
     // model, on parts where double runs at 1/64 the float rate -- the update
@@ -425,6 +427,10 @@ __global__ void __launch_bounds__(Threads) fused_adamw_kernel(
         shared_skip = skip_in_step && step[2] != 0.f;
         // Preserve the precision of the configured betas until after
         // computing their complements and bias corrections.
+        const double one_minus_b1 = complement_in_step ? double(step[9])
+            : (hyper_in_step ? (1.0 - b1) : one_minus_beta1);
+        const double one_minus_b2 = complement_in_step ? double(step[10])
+            : (hyper_in_step ? (1.0 - b2) : one_minus_beta2);
         if (correction_in_step) {
             shared_scalars.step_size = step[7];
             shared_scalars.correction = step[8];
@@ -432,10 +438,19 @@ __global__ void __launch_bounds__(Threads) fused_adamw_kernel(
 #ifdef IS_ROCM
             // Some ROCm devices do not implement FP64 arithmetic. The normal
             // ROCm provider supplies host-computed corrections; direct dynamic
-            // calls use expm1f to avoid subtracting nearly equal FP32 numbers.
-            shared_scalars.step_size = float(rate) / -expm1f(float(*step) * logf(float(b1)));
-            shared_scalars.correction = sqrtf(-expm1f(float(*step) * logf(float(b2))));
+            // calls use expm1f with host-FP64 log(beta) (or log1pf(-one_minus_b)
+            // for live headers) so near-1 betas never round to 1.0f before logf.
+            const float lb1 = hyper_in_step
+                ? ((b1 > 0.0 && b1 < 1.0) ? log1pf(-float(one_minus_b1)) : logf(float(b1)))
+                : log_beta1;
+            const float lb2 = hyper_in_step
+                ? ((b2 > 0.0 && b2 < 1.0) ? log1pf(-float(one_minus_b2)) : logf(float(b2)))
+                : log_beta2;
+            shared_scalars.step_size = float(rate) / -expm1f(float(*step) * lb1);
+            shared_scalars.correction = sqrtf(-expm1f(float(*step) * lb2));
 #else
+            (void)log_beta1;
+            (void)log_beta2;
             const double n = *step;
             shared_scalars.step_size = rate / (1.0 - ::pow(b1, n));
             shared_scalars.correction = sqrt(1.0 - ::pow(b2, n));
@@ -444,8 +459,8 @@ __global__ void __launch_bounds__(Threads) fused_adamw_kernel(
         shared_scalars.decay = 1.0 - rate * decay;
         shared_scalars.beta1 = b1;
         shared_scalars.beta2 = b2;
-        shared_scalars.one_minus_beta1 = 1.0 - b1;
-        shared_scalars.one_minus_beta2 = 1.0 - b2;
+        shared_scalars.one_minus_beta1 = one_minus_b1;
+        shared_scalars.one_minus_beta2 = one_minus_b2;
         constexpr AccT kMinPos = (sizeof(AccT) == 8) ? AccT(DBL_MIN) : AccT(FLT_MIN);
         shared_zero_update = shared_scalars.beta1 >= AccT(0) && shared_scalars.beta1 <= AccT(1)
             && shared_scalars.beta2 >= AccT(0) && shared_scalars.beta2 <= AccT(1)
@@ -606,8 +621,17 @@ void FusedAdamwOp::jit_run() {
 #if !defined(IS_ROCM) || !defined(BF16_STAGED)
     const bool lr_in_step = step->num >= 2;
     const bool skip_in_step = step->num >= 3;
-    const bool correction_in_step = step->num == 9;
+    const bool complement_in_step = step->num == 11;
+    const bool correction_in_step = step->num == 9 || complement_in_step;
     const bool hyper_in_step = step->num == 7 || correction_in_step;
+    const double host_one_minus_b1 = 1.0 - beta1;
+    const double host_one_minus_b2 = 1.0 - beta2;
+    const float host_log_b1 = (beta1 > 0.0 && beta1 < 1.0)
+        ? static_cast<float>(std::log1p(-host_one_minus_b1))
+        : static_cast<float>(std::log(beta1));
+    const float host_log_b2 = (beta2 > 0.0 && beta2 < 1.0)
+        ? static_cast<float>(std::log1p(-host_one_minus_b2))
+        : static_cast<float>(std::log(beta2));
 #endif
     AdamwLaunch launch;
     launch.count = 0;
@@ -673,7 +697,8 @@ void FusedAdamwOp::jit_run() {
             constexpr int block_threads = decltype(block_size)::value;
             fused_adamw_kernel<block_threads><<<grid, block_threads>>>(launch, step_ptr, lr,
                 lr_in_step, skip_in_step, hyper_in_step, correction_in_step,
-                beta1, beta2, weight_decay, eps);
+                complement_in_step, beta1, beta2, host_one_minus_b1, host_one_minus_b2,
+                host_log_b1, host_log_b2, weight_decay, eps);
         };
 #ifdef IS_ROCM
         if constexpr (sizeof(T) == sizeof(float)) {

@@ -147,7 +147,8 @@ PyObject* rocm_silu_provider_call(PyObject* state, PyObject* const* args,
         auto request = frontend_placement_request();
         if (request.explicit_backend && request != v->placement) return fallback();
         PyTensorFrontendScope scope(x, nullptr, 0, false);
-        PyObjHolder frontend(current_tensor_frontend_type());
+        PyObjHolder frontend;
+        frontend.obj = current_tensor_frontend_type();
         if (frontend.obj != reinterpret_cast<PyObject*>(Py_TYPE(x))) return fallback();
         // The provider's fixed source is shared across shapes. The compiled
         // ABI depends on rank and dtype; CodeOp separately checks math/index policy.
@@ -165,16 +166,19 @@ PyObject* rocm_silu_provider_call(PyObject* state, PyObject* const* args,
         auto out = make_rocm_join_code(v->shape, dtype, {v}, nullptr, token,
             {}, {}, "rocm", slot->second, {}, "", {}, "");
         out->set_stop_grad();
-        PyObjHolder result(make_py_var_typed(Py_TYPE(x), move(out), true));
+        PyObjHolder result;
+        result.obj = make_py_var_typed(Py_TYPE(x), move(out), true);
         if (!result.obj) return nullptr;
         auto* output = GET_RAW_PTR(VarHolder, result.obj);
-        PyObjHolder input_ptr(PyLong_FromLongLong(holder->var_ptr()));
-        PyObjHolder input_version(to_py_object(holder->saved_storage_version()));
-        PyObjHolder output_ptr(PyLong_FromLongLong(output->var_ptr()));
-        PyObjHolder output_version(to_py_object(output->saved_storage_version()));
+        PyObjHolder input_ptr, input_version, output_ptr, output_version;
+        input_ptr.obj = PyLong_FromLongLong(holder->var_ptr());
+        input_version.obj = to_py_object(holder->saved_storage_version());
+        output_ptr.obj = PyLong_FromLongLong(output->var_ptr());
+        output_version.obj = to_py_object(output->saved_storage_version());
         if (!input_ptr.obj || !input_version.obj || !output_ptr.obj || !output_version.obj) return nullptr;
-        PyObjHolder tag(PyTuple_Pack(5, x, input_ptr.obj, input_version.obj,
-            output_ptr.obj, output_version.obj));
+        PyObjHolder tag;
+        tag.obj = PyTuple_Pack(5, x, input_ptr.obj, input_version.obj,
+            output_ptr.obj, output_version.obj);
         if (!tag.obj || PyObject_SetAttrString(result.obj, "_jt_silu_operand", tag.obj) < 0) return nullptr;
         return result.release();
     } catch (const std::exception& error) {
@@ -199,7 +203,8 @@ bool rocm_join_owners_match() {
 #endif
 
 int gather_logical_scalar(PyObject* obj) {
-    PyObjHolder marker(PyObject_GetAttrString(obj, "_torch_0d"));
+    PyObjHolder marker;
+    marker.obj = PyObject_GetAttrString(obj, "_torch_0d");
     if (!marker.obj) {
         if (!PyErr_ExceptionMatches(PyExc_AttributeError)) return -1;
         PyErr_Clear();
@@ -319,11 +324,14 @@ PyObject* bind_rocm_clone(PyObject* tensor_type, PyObject* fallback) {
     static PyMethodDef method = {
         "clone", reinterpret_cast<PyCFunction>(rocm_clone_call),
         METH_FASTCALL | METH_KEYWORDS, "Copy Tensor storage, preserving gradients."};
-    PyObjHolder state(PyTuple_Pack(2, tensor_type, fallback));
+    PyObjHolder state;
+    state.obj = PyTuple_Pack(2, tensor_type, fallback);
     if (!state.obj) return nullptr;
-    PyObjHolder module(PyUnicode_FromString("torch"));
+    PyObjHolder module;
+    module.obj = PyUnicode_FromString("torch");
     if (!module.obj) return nullptr;
-    PyObjHolder function(PyCFunction_NewEx(&method, state.obj, module.obj));
+    PyObjHolder function;
+    function.obj = PyCFunction_NewEx(&method, state.obj, module.obj);
     return function.obj ? PyInstanceMethod_New(function.obj) : nullptr;
 #else
     (void)tensor_type; (void)fallback;
@@ -359,9 +367,11 @@ PyObject* bind_rocm_silu_provider(PyObject* fallback, PyObject* checks, PyObject
     const char* s = PyUnicode_AsUTF8(source);
     if (!h || !s) return nullptr;
     const auto& token = code_source_token(h, s);
-    PyObjHolder capsule(PyCapsule_New(const_cast<string*>(&token), "jittor.rocm_silu_source", nullptr));
+    PyObjHolder capsule;
+    capsule.obj = PyCapsule_New(const_cast<string*>(&token), "jittor.rocm_silu_source", nullptr);
     if (!capsule.obj) return nullptr;
-    PyObjHolder state(PyTuple_Pack(5, fallback, checks, types, tracing, capsule.obj));
+    PyObjHolder state;
+    state.obj = PyTuple_Pack(5, fallback, checks, types, tracing, capsule.obj);
     if (!state.obj) return nullptr;
     static PyMethodDef method = {"silu", reinterpret_cast<PyCFunction>(rocm_silu_provider_call),
         METH_FASTCALL | METH_KEYWORDS, "Dense ROCm inference SiLU provider."};
@@ -399,9 +409,11 @@ PyObject* try_rocm_join(PyObject** items, Py_ssize_t count, vector<Var*>& vars,
         if (dense && num >= rocm_join_mean_min && !has_view) return nullptr;
     }
     if (!rocm_join_owners_match()) return nullptr;
-    PyObjHolder frontend(current_tensor_frontend_type());
+    PyObjHolder frontend;
+    frontend.obj = current_tensor_frontend_type();
     if (frontend.obj != reinterpret_cast<PyObject*>(Py_TYPE(items[0]))) return nullptr;
-    PyObjHolder capture(PyObject_CallObject(tracing_fn, nullptr));
+    PyObjHolder capture;
+    capture.obj = PyObject_CallObject(tracing_fn, nullptr);
     if (!capture.obj) return nullptr;
     int active = PyObject_IsTrue(capture.obj);
     if (active != 0) return nullptr;
@@ -421,7 +433,8 @@ PyObject* try_rocm_join(PyObject** items, Py_ssize_t count, vector<Var*>& vars,
                 || (int)v->shape.size() != rank || v->num > INT_MAX - num) return nullptr;
         for (int d = 0; d < rank; ++d)
             if (v->shape[d] <= 0 || (d != dim && v->shape[d] != shape[d])) return nullptr;
-        PyObjHolder hint(PyObject_GetAttrString(items[i], "_jittor_torch_force_cpu"));
+        PyObjHolder hint;
+        hint.obj = PyObject_GetAttrString(items[i], "_jittor_torch_force_cpu");
         if (hint.obj) {
             int truth = PyObject_IsTrue(hint.obj);
             if (truth != 0) return nullptr;
@@ -460,7 +473,8 @@ PyObject* try_rocm_join(PyObject** items, Py_ssize_t count, vector<Var*>& vars,
     const auto key = std::make_tuple(int(count), rank, int(dim));
     auto source = rocm_join_sources.find(key);
     if (source == rocm_join_sources.end()) {
-        PyObjHolder text(PyObject_CallFunction(PyTuple_GET_ITEM(rocm_join_state, 2), "iii", int(count), rank, int(dim)));
+        PyObjHolder text;
+        text.obj = PyObject_CallFunction(PyTuple_GET_ITEM(rocm_join_state, 2), "iii", int(count), rank, int(dim));
         if (!text.obj) return nullptr;
         Py_ssize_t length = 0;
         const char* ptr = PyUnicode_AsUTF8AndSize(text.obj, &length);
@@ -490,7 +504,8 @@ int rocm_clamp_tensor_admitted(PyObject* self, Var* x) {
     if (x->dtype() != ns_float32 || !x->shape.size() || !placement.explicit_backend
             || placement.device.backend != BackendId::Rocm
             || placement.device.index != current_device()) return 0;
-    PyObjHolder frontend(current_tensor_frontend_type());
+    PyObjHolder frontend;
+    frontend.obj = current_tensor_frontend_type();
     auto* native = reinterpret_cast<PyObject*>(&PyjtVarHolder.ht_type);
     if (frontend.obj != native && frontend.obj != reinterpret_cast<PyObject*>(Py_TYPE(self)))
         return 0;
@@ -540,15 +555,21 @@ PyObject* try_rocm_fast_gelu(PyObject* x, Var* var, NanoString own, bool low) {
 #ifdef IS_ROCM
         int st = check_inactive_object_state(x, PyDict_GetItem(*attrs, state_key),
                                              {wrapper_key, scalar_0d_key, data_owner_key, force_cpu_key});
-        if (st <= 0) {
-            if (st < 0) PyErr_Clear();
-            return nullptr;
-        }
+        if (st <= 0) return nullptr;
 #endif
     }
+    if (amp_reg || !runtime_flag_no_grad() || !runtime_flag_use_cuda()
+            || accelerator_backend_id() != BackendId::Rocm
+            || !GET_INITED_FLAG(VarHolder, 1, x)
+            || Py_TYPE(x)->tp_getattro != PyObject_GenericGetAttr)
+        return nullptr;
+    var = GET_RAW_PTR(VarHolder, x)->var;
+    if (!var || var->dtype() != own || var->num <= 0 || !var->is_contiguous()
+            || var->storage_offset_bytes || !var->placement.explicit_backend
+            || var->placement.device.backend != BackendId::Rocm)
+        return nullptr;
     PyTensorFrontendScope scope(x, nullptr, 0, false);
     GET_RAW_PTR(VarHolder, x)->observe_alias_history();
-    var = GET_RAW_PTR(VarHolder, x)->var;
     VarPtr compute = low ? make_rocm_unary(var, ns_float32) : VarPtr(var);
     auto half = make_rocm_number(0.5f, compute);
     auto inv_sqrt2 = make_rocm_number(0.7071067811865476f, compute);
@@ -707,7 +728,8 @@ PyObject* jt_gather(PyObject* self, PyObject* dim, PyObject* index, PyObject* fr
         return not_implemented();
     PyObject* actual_type = reinterpret_cast<PyObject*>(Py_TYPE(self));
     PyObject* native_type = reinterpret_cast<PyObject*>(&PyjtVarHolder.ht_type);
-    PyObjHolder active_type(current_tensor_frontend_type());
+    PyObjHolder active_type;
+    active_type.obj = current_tensor_frontend_type();
     if (frontend == Py_None) {
         if (actual_type != native_type && actual_type != active_type.obj) return not_implemented();
     } else if (!PyType_Check(frontend) || actual_type != frontend
@@ -740,7 +762,8 @@ PyObject* jt_gather(PyObject* self, PyObject* dim, PyObject* index, PyObject* fr
         return not_implemented();
     if (frontend != Py_None && !xp.explicit_backend) return not_implemented();
     if (!gather_bindings_match(backend_name(construction_target_backend(x)))) return not_implemented();
-    PyObjHolder method(PyObject_GetAttrString(self, "getitem"));
+    PyObjHolder method;
+    method.obj = PyObject_GetAttrString(self, "getitem");
     if (!method.obj) {
         if (!PyErr_ExceptionMatches(PyExc_AttributeError)) return nullptr;
         PyErr_Clear();
@@ -830,7 +853,8 @@ PyObject* jt_scatter_add_update(PyObject* self, PyObject* dim, PyObject* index, 
         if (!p.explicit_backend || p.device.backend != place.device.backend
                 || p.device.index != place.device.index) return not_implemented();
     }
-    PyObjHolder frontend(current_tensor_frontend_type());
+    PyObjHolder frontend;
+    frontend.obj = current_tensor_frontend_type();
     PyObject* native = reinterpret_cast<PyObject*>(&PyjtVarHolder.ht_type);
     if (frontend.obj != native && frontend.obj != reinterpret_cast<PyObject*>(Py_TYPE(self)))
         return not_implemented();
@@ -848,7 +872,8 @@ PyObject* jt_scatter_add_update(PyObject* self, PyObject* dim, PyObject* index, 
             if (scalar) return not_implemented();
         }
     }
-    PyObjHolder method(PyObject_GetAttrString(self, "setitem"));
+    PyObjHolder method;
+    method.obj = PyObject_GetAttrString(self, "setitem");
     if (!method.obj) {
         if (!PyErr_ExceptionMatches(PyExc_AttributeError)) return nullptr;
         PyErr_Clear();

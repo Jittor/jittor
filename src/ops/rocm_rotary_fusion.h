@@ -122,13 +122,24 @@ Var* rotary_table(Var* table, Var* shape_owner, NanoString dtype) {
     // The repeated period must be a contiguous suffix of the output. A
     // broadcast through a middle axis where a leading dimension varies does
     // not have that form.
+    if (expand->needs_shape_reinfer() || shape.size() > 32 ||
+        ((expand->bcast_mask >> (shape.size() - 1)) & 1u)) return nullptr;
     bool broadcasting = false;
-    for (size_t d=0; d<source_shape.size(); ++d) {
-        auto s = source_shape[source_shape.size()-1-d], x = shape[shape.size()-1-d];
-        if (s != x && s != 1) return nullptr;
-        broadcasting |= s != x;
-        if (broadcasting && s != 1) return nullptr;
+    int xi = int(source_shape.size()) - 1;
+    for (int i = int(shape.size()) - 1; i >= 0; --i) {
+        if ((expand->bcast_mask >> i) & 1u) {
+            if ((expand->keepdims_mask >> i) & 1u) {
+                if (xi < 0 || source_shape[xi] != 1) return nullptr;
+                --xi;
+            }
+            broadcasting |= shape[i] != 1;
+        } else {
+            if (xi < 0 || source_shape[xi] != shape[i]) return nullptr;
+            if (broadcasting && source_shape[xi] != 1) return nullptr;
+            --xi;
+        }
     }
+    if (xi != -1) return nullptr;
     return source;
 }
 

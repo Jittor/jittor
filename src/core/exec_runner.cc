@@ -2502,12 +2502,13 @@ VarPtr try_eager_rocm_clone(Var* value) {
     out->device_id = value->device_id;
     out->set_stop_grad();
     CHECK(out->alloc(allocator));
-    uint64 touched = 1ull << device.index;
+    uint64 touched = 0;
     OutstandingDevicesPublishGuard publish{touched};
     backend_compute_stream_acquire();
+    ComputeHandoffScope compute_handoff{touched};
+    touched = 1ull << device.index;
     backend_copy_async(out->mem_ptr, device, value->mem_ptr, device, value->size,
                        backend_stream(device, BackendStreamKind::Compute));
-    backend_compute_stream_release(touched);
     out->finish_pending_liveness();
     return out;
 #else

@@ -1731,17 +1731,11 @@ struct JtIndexDivisor {
         ss << "    }\n";
     }
     // Scalar tail and the fallback for layouts that cannot load a pack.
-#ifdef IS_ROCM
     // The final grid-stride increment (or first tail index) can pass INT_MAX
     // even when every live index fits in the signed 32-bit launch ABI.
     ss << "    for (unsigned int i = ";
     if (vec_width > 1) ss << "(unsigned int)vec_num * " << vec_width << " + ";
     ss << "tid; i < (unsigned int)num; i += gstride) {\n";
-#else
-    ss << "    for (int i = ";
-    if (vec_width > 1) ss << "vec_num * " << vec_width << " + ";
-    ss << "tid; i < num; i += gstride) {\n";
-#endif
     emit_offsets();
     for (size_t k = 0; k < plan.inputs.size(); ++k) {
         ss << "        " << storage_ctype(plan.inputs[k].dtype) << " iv" << k

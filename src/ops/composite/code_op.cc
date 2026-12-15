@@ -562,7 +562,8 @@ const string& rotate_half_code_token() {
                 i += (long long)gridDim.x * blockDim.x) {
             const int d = i % width;
             const long long row = i / width;
-            const long long start = row / (h * s) * strides.x
+            const long long hs = static_cast<long long>(h) * s;
+            const long long start = row / hs * strides.x
                 + row / s % h * strides.y + row % s * strides.z;
             const int half = width / 2;
             out[i] = d < half ? out0_type(-float(input[start + d + half]))

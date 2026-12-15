@@ -544,21 +544,54 @@ bool kernel_backend_has_no_candidates(const char* op, const char* backend) {
     return entries.empty();
 }
 
-bool kernel_backend_sole_named_candidate(const char* op, const char* backend,
-                                         const char* module_name, const char* func_name) {
-    if (!candidates_fn || !registered_ops || !module_name || !func_name) return false;
-    if (!kernel_op_registered(op)) return false;
-    const auto& entries = lookup(op, backend);
-    if (entries.size() != 1 || entries[0].runtime_modes) return false;
-    PyObject* impl = entries[0].implementation;
-    if (!impl) return false;
-    PyObjHolder mod(PyObject_GetAttrString(impl, "__module__"));
-    PyObjHolder name(PyObject_GetAttrString(impl, "__name__"));
-    if (!mod.obj || !name.obj) { PyErr_Clear(); return false; }
+static bool callable_matches_unwrapped_name(PyObject* fn, const char* module_name,
+                                            const char* func_name) {
+    if (!fn || !PyFunction_Check(fn)) return false;
+    PyObjHolder wrapped;
+    wrapped.obj = PyObject_GetAttrString(fn, "__wrapped__");
+    if (wrapped.obj) return false;
+    if (!PyErr_ExceptionMatches(PyExc_AttributeError)) {
+        PyErr_Clear();
+        return false;
+    }
+    PyErr_Clear();
+    PyObjHolder mod, name;
+    mod.obj = PyObject_GetAttrString(fn, "__module__");
+    if (!mod.obj) { PyErr_Clear(); return false; }
+    name.obj = PyObject_GetAttrString(fn, "__name__");
+    if (!name.obj) { PyErr_Clear(); return false; }
+    if (!PyUnicode_Check(mod.obj) || !PyUnicode_Check(name.obj)) return false;
     const char* m = PyUnicode_AsUTF8(mod.obj);
     const char* n = PyUnicode_AsUTF8(name.obj);
     if (!m || !n) { PyErr_Clear(); return false; }
     return std::strcmp(m, module_name) == 0 && std::strcmp(n, func_name) == 0;
+}
+
+bool kernel_backend_sole_named_candidate(const char* op, const char* backend,
+                                         const char* module_name, const char* func_name,
+                                         const char* supports_func_name,
+                                         std::initializer_list<NanoString> expected_dtypes) {
+    if (!candidates_fn || !registered_ops || !module_name || !func_name) return false;
+    if (!kernel_op_registered(op)) return false;
+    const auto& entries = lookup(op, backend);
+    if (entries.size() != 1 || entries[0].runtime_modes) return false;
+    const auto& entry = entries[0];
+    if (!callable_matches_unwrapped_name(entry.implementation, module_name, func_name))
+        return false;
+    if (supports_func_name) {
+        if (!callable_matches_unwrapped_name(entry.supports, module_name, supports_func_name))
+            return false;
+    }
+    if (expected_dtypes.size() > 0) {
+        if (!entry.dtypes || !PyAnySet_Check(entry.dtypes)
+                || PySet_GET_SIZE(entry.dtypes) != static_cast<Py_ssize_t>(expected_dtypes.size()))
+            return false;
+        for (NanoString dt : expected_dtypes) {
+            int in = PySet_Contains(entry.dtypes, canonical_dtype(dt));
+            if (in <= 0) { PyErr_Clear(); return false; }
+        }
+    }
+    return true;
 }
 
 bool kernel_cuda_declines_no_grad_rms_training(const char* op) {

@@ -40,12 +40,18 @@ static std::unordered_map<int64, vector<Allocation>> held_by_graph;
 // The leaves each recording reads and where they were; see `graph_bind_leaves`.
 // Native liveness pins are enumerated for graph_check below; creating a
 // second VarHolder would overwrite the Var's primary holder representative.
+struct RecordedMutation {
+    uint64 op_id;
+    VarPtr target;
+};
+
 struct GraphLeaves {
     vector<VarPtr> vars;
     vector<void*> addresses;
-    vector<VarPtr> mutated_targets;
+    vector<RecordedMutation> mutated_targets;
 };
 static std::unordered_map<int64, GraphLeaves> leaves_by_graph;
+static vector<RecordedMutation> recording_mutated_targets;
 
 
 // Host work is never silently frozen. A closed CPU/H2D prefix, or an admitted
@@ -403,8 +409,9 @@ vector<Var*> graph_capture_held_vars() {
     vector<Var*> roots;
     for (const auto& item : leaves_by_graph) {
         for (const auto& value : item.second.vars) roots.push_back(value.ptr);
-        for (const auto& value : item.second.mutated_targets) roots.push_back(value.ptr);
+        for (const auto& entry : item.second.mutated_targets) roots.push_back(entry.target.ptr);
     }
+    for (const auto& entry : recording_mutated_targets) roots.push_back(entry.target.ptr);
     auto prefix_roots = [&](const HostPrefix& prefix) {
         for (const auto& value : prefix.root_owners) roots.push_back(value.ptr);
     };
@@ -415,8 +422,19 @@ vector<Var*> graph_capture_held_vars() {
     return roots;
 }
 
+void graph_record_mutated_storage(uint64 op_id, Var* target) {
+    if (!graph_capture_recording || !target) return;
+    for (const auto& entry : recording_mutated_targets) {
+        if (entry.op_id && entry.op_id == op_id) return;
+    }
+    recording_mutated_targets.push_back({op_id, VarPtr(target)});
+}
+
 void graph_bind_leaves(int64 graph, const vector<VarHolder*>& roots) {
     GraphLeaves leaves;
+    auto existing = leaves_by_graph.find(graph);
+    if (existing != leaves_by_graph.end())
+        leaves.mutated_targets = std::move(existing->second.mutated_targets);
     std::unordered_set<Var*> seen;
     std::unordered_set<Op*> seen_ops;
     vector<Var*> stack;
@@ -436,7 +454,17 @@ void graph_bind_leaves(int64 graph, const vector<VarHolder*>& roots) {
         }
         if (seen_ops.insert(op).second) {
             if (auto* store = dynamic_cast<IndexedStorageWriteOp*>(op)) {
-                if (store->x) leaves.mutated_targets.emplace_back(store->x);
+                if (store->x) {
+                    bool already_recorded = false;
+                    for (const auto& entry : leaves.mutated_targets) {
+                        if (entry.op_id && entry.op_id == store->mutation_id) {
+                            already_recorded = true;
+                            break;
+                        }
+                    }
+                    if (!already_recorded)
+                        leaves.mutated_targets.push_back({store->mutation_id, VarPtr(store->x)});
+                }
             }
             for (Var* in : op->inputs())
                 if (seen.insert(in).second) stack.push_back(in);
@@ -449,10 +477,10 @@ void graph_note_mutated_storage(int64 graph) {
     auto found = leaves_by_graph.find(graph);
     if (found == leaves_by_graph.end()) return;
     const auto& leaves = found->second;
-    for (const auto& target : leaves.mutated_targets) {
-        target.ptr->note_storage_mutation();
-        if (target.ptr->autograd_alias && target.ptr->autograd_alias->version)
-            ++*target.ptr->autograd_alias->version;
+    for (const auto& entry : leaves.mutated_targets) {
+        entry.target.ptr->note_storage_mutation();
+        if (entry.target.ptr->autograd_alias && entry.target.ptr->autograd_alias->version)
+            ++*entry.target.ptr->autograd_alias->version;
     }
 }
 
@@ -526,6 +554,7 @@ bool graph_capture_begin() {
     join_async_batch();
     if (!backend_graph_capture_begin()) return false;
     begin_capture_hold();
+    recording_mutated_targets.clear();
     graph_capture_recording = true;
     graph_capture_saw_host_work = false;
     graph_capture_refusal_reason.clear();
@@ -570,6 +599,7 @@ int64 graph_capture_end() {
         graph = reinterpret_cast<int64>(backend_graph_capture_end());
     } catch (...) {
         graph_capture_recording = false;
+        recording_mutated_targets.clear();
         recording_host_prefix.reset();
         auto held = end_capture_hold();
         throw;
@@ -588,9 +618,13 @@ int64 graph_capture_end() {
     if (graph) {
         graph_pool_capture_complete(graph, held);
         held_by_graph[graph] = std::move(held);
+        if (!recording_mutated_targets.empty())
+            leaves_by_graph[graph].mutated_targets = std::move(recording_mutated_targets);
+        recording_mutated_targets.clear();
         if (recording_host_prefix)
             host_prefix_by_graph[graph] = std::move(recording_host_prefix);
     } else {
+        recording_mutated_targets.clear();
         recording_host_prefix.reset();
     }
     return graph;

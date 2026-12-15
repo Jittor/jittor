@@ -26,7 +26,9 @@ struct IndexRegistry {
             if (kernel_backend_has_no_candidates("tensor.gather", "rocm"))
                 gather = Gather::Empty;
             else if (kernel_backend_sole_named_candidate(
-                    "tensor.gather", "rocm", "jittor.backends.rocm.kernels", "_core.axis_gather_gather"))
+                    "tensor.gather", "rocm", "jittor.backends.rocm.kernels",
+                    "_core.axis_gather_gather", "_core.axis_gather_supported",
+                    {ns_float16, ns_bfloat16, ns_float32, ns_int32, ns_int64}))
                 gather = Gather::Axis;
         }
         scatter = kernel_backend_has_no_candidates("tensor.scatter", "rocm")

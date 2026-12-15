@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Python.h>
+#include <initializer_list>
 #include "core/common.h"
 #include "type/nano_string.h"
 
@@ -56,10 +57,14 @@ bool kernel_cuda_has_no_candidates(const char* op);
 // True iff the candidate list for `op` on `backend` is empty (or `op` is unregistered).
 bool kernel_backend_has_no_candidates(const char* op, const char* backend);
 
-// True iff the candidate list for `op` on `backend` has exactly one unrestricted
-// registration whose implementation matches `(module_name, func_name)`.
-bool kernel_backend_sole_named_candidate(const char* op, const char* backend,
-                                         const char* module_name, const char* func_name);
+// True iff the candidate list for `op` on `backend` has exactly one unrestricted,
+// unwrapped function registration matching `(module_name, func_name)` (and, when
+// supplied, `supports_func_name` and `expected_dtypes`).
+bool kernel_backend_sole_named_candidate(
+    const char* op, const char* backend,
+    const char* module_name, const char* func_name,
+    const char* supports_func_name = nullptr,
+    std::initializer_list<NanoString> expected_dtypes = {});
 
 // True iff every CUDA candidate for `op` declines under `no_grad` via the
 // native `rms_training` rule (or `op` has no CUDA candidates).

@@ -32,12 +32,30 @@ def _dense(tensor):
     return tensor if tensor._storage_is_contiguous() else tensor.contiguous()
 
 
+def _one_minus_pow(beta, step):
+    beta = float(beta)
+    if 0.0 < beta < 1.0:
+        return -math.expm1(float(step) * math.log1p(-(1.0 - beta)))
+    return 1.0 - (beta ** step)
+
+
 def _adamw_header(step, lr, betas, decay, eps):
     # Compute the bias corrections in host FP64 and pass their FP32 values
     # to the same kernel on eager calls and on executor replay.
-    beta1, beta2 = betas
+    beta1, beta2 = float(betas[0]), float(betas[1])
+    step = float(step)
+    lr = float(lr)
+    decay = float(decay)
+    eps = float(eps)
     return [step, lr, 0., beta1, beta2, decay, eps,
-            lr / (1. - beta1 ** step), math.sqrt(1. - beta2 ** step)]
+            lr / _one_minus_pow(beta1, step),
+            math.sqrt(_one_minus_pow(beta2, step))]
+
+
+def _adamw_live_header(step, lr, betas, decay, eps):
+    beta1, beta2 = float(betas[0]), float(betas[1])
+    return [*_adamw_header(step, lr, (beta1, beta2), decay, eps),
+            1.0 - beta1, 1.0 - beta2]
 
 
 def fused_adamw_updates(entries, lr, beta1, beta2, weight_decay, eps):
@@ -46,7 +64,7 @@ def fused_adamw_updates(entries, lr, beta1, beta2, weight_decay, eps):
     if isinstance(lr, jt.Var):
         from jittor._core.dtypes import dtype_name
         from jittor._runtime import step_capture
-        live = (step_capture.active() and lr.ndim == 1 and lr.shape[0] == 9
+        live = (step_capture.active() and lr.ndim == 1 and lr.shape[0] in (9, 11)
                 and dtype_name(lr.dtype) == 'float32')
     rate = 0. if live else float(lr)
     beta1, beta2 = float(beta1), float(beta2)
@@ -57,7 +75,7 @@ def fused_adamw_updates(entries, lr, beta1, beta2, weight_decay, eps):
         buckets.setdefault(0 if live else int(entry[4]) + 1, []).append(index)
     for step, indices in buckets.items():
         header = lr if live else jt.array(
-            _adamw_header(step, rate, (beta1, beta2), decay, eps), dtype="float32").stop_grad()
+            _adamw_live_header(step, rate, (beta1, beta2), decay, eps), dtype="float32").stop_grad()
         for start in range(0, len(indices), _MAX_ENTRIES):
             batch = indices[start:start + _MAX_ENTRIES]
             count = len(batch)
@@ -74,7 +92,7 @@ def fused_adamw_updates(entries, lr, beta1, beta2, weight_decay, eps):
 
 fused_adamw_updates.accepts_live_step = True
 fused_adamw_updates.accepts_live_hyperparameters = True
-fused_adamw_updates.pack_live_adam_hyperparameters = _adamw_header
+fused_adamw_updates.pack_live_adam_hyperparameters = _adamw_live_header
 
 
 def _storage_root(tensor):
@@ -146,9 +164,13 @@ def _bf16_packed_header(step, lr, betas, decay, eps):
     # Python eager computes these scalar products and pow in host double.
     # Passing their FP32 representations (not powf on rounded betas) keeps
     # bias correction exact at BF16 rounding boundaries on gfx928.
-    b1, b2 = betas
-    return [float(b1), 1. - b1, float(b2), 1. - b2, 1. - lr * decay,
-            lr / (1. - b1 ** step), math.sqrt(1. - b2 ** step), float(eps)]
+    b1, b2 = float(betas[0]), float(betas[1])
+    step = float(step)
+    lr = float(lr)
+    decay = float(decay)
+    eps = float(eps)
+    return [b1, 1. - b1, b2, 1. - b2, 1. - lr * decay,
+            lr / _one_minus_pow(b1, step), math.sqrt(_one_minus_pow(b2, step)), eps]
 
 
 def bf16_adamw_updates(entries, lr, beta1, beta2, weight_decay, eps):

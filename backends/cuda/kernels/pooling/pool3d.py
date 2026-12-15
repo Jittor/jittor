@@ -25,9 +25,9 @@ def pool3d_cuda_options(forward_body, backward_body):
                         for (int i2 = p2; i2 < out_shape2; i2 += s2)
                             {{ {forward_body} }}
                     }}
-                    int tx = std::min(1024, out_shape4);
-                    int ty = std::min(1024 / tx, out_shape3);
-                    int tz = std::min(1024 / tx / ty, out_shape2);
+                    int tx = int(std::min<index_t>(1024, out_shape4));
+                    int ty = int(std::min<index_t>(1024 / tx, out_shape3));
+                    int tz = int(std::min<index_t>(1024 / tx / ty, out_shape2));
                     int bx = (out_shape2 - 1) / tz + 1;
                     int by = out_shape1;
                     int bz = out_shape0;
@@ -63,9 +63,9 @@ def pool3d_cuda_options(forward_body, backward_body):
                     #else
                     cudaMemsetAsync(out_p, 0, out->size);
                     #endif
-                    int tx = std::min(1024, pout_shape4);
-                    int ty = std::min(1024 / tx, pout_shape3);
-                    int tz = std::min(1024 / tx / ty, pout_shape2);
+                    int tx = int(std::min<index_t>(1024, pout_shape4));
+                    int ty = int(std::min<index_t>(1024 / tx, pout_shape3));
+                    int tz = int(std::min<index_t>(1024 / tx / ty, pout_shape2));
                     int bx = (pout_shape2 - 1) / tz + 1;
                     int by = pout_shape1;
                     int bz = pout_shape0;

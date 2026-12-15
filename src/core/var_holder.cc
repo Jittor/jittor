@@ -3059,6 +3059,25 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
                 || allocation_device(allocation->allocator).backend != BackendId::Rocm
                 || allocation_device(allocation->allocator).index != target->device_id)
             return false;
+        if (!capturing_step) {
+            if (allocation->flag(VarFlags::_kept)) return false;
+            if (allocation != target && allocation->input()
+                    && !allocation->input()->saved_storage_versions.empty())
+                return false;
+            const auto target_ver = target->peek_storage_version();
+            const auto root_alias_ver = root->var->autograd_alias
+                ? root->var->autograd_alias->version : nullptr;
+            std::lock_guard<std::mutex> guard(share_ring_mutex());
+            for (Var* peer = allocation->share_next;
+                 peer && peer != allocation;
+                 peer = peer->share_next) {
+                if (peer->flag(VarFlags::_kept)
+                        || peer->peek_storage_version() != target_ver
+                        || (peer->autograd_alias
+                            && peer->autograd_alias->version != root_alias_ver))
+                    return false;
+            }
+        }
     } else if (!allocation->mem_ptr) {
         // Outside step capture, allow writing directly into a freshly created,
         // unaliased, unread tensor (e.g. StaticCache prefill into torch.zeros)
@@ -3147,6 +3166,13 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
         extent = item.first * item.second;
     }
     check_inplace_autograd();
+    if (hip_slice && !capturing_step) {
+        auto readers = saved_storage_readers({allocation});
+        if (!readers.empty()) {
+            materialize_step_values(readers, false);
+            if (!allocation->mem_ptr) return false;
+        }
+    }
     if (!allocation->mem_ptr)
         allocation->set_flag(VarFlags::_stop_fuse, 1);
     static auto make_store = op_constructor<VarPtr, Var*, Var*, Var*, vector<Var*>&&, NanoVector>(

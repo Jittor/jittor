@@ -94,7 +94,7 @@ __device__ inline T cuda_atomic_narrow_rmw(T* address, T val) {
         assumed = old;
         T current = (T)((assumed & mask) >> shift);
         T next = op == 0 ? (T)(current + val) :
-                 op == 1 ? (T)(current * val) :
+                 op == 1 ? (T)((unsigned int)current * (unsigned int)val) :
                  op == 2 ? (val > current ? val : current) :
                  op == 3 ? (val < current ? val : current) :
                  op == 4 ? (T)(current | val) :

@@ -204,10 +204,16 @@ PyObject* try_rocm_clip_grad_l2(PyObject* grads, PyObject* tensor_type,
             && (!PyType_Check(tensor_type) || !PyType_IsSubtype(type, &PyjtVarHolder.ht_type)
                 || type->tp_getattro != PyObject_GenericGetAttr
                 || _PyType_Lookup(type, update_key) != update)) Py_RETURN_NONE;
+    vector<PyObjHolder> snapshot(count);
+    vector<VarPtr> pinned_vars;
+    pinned_vars.reserve(count);
+    bool has_object_state = false;
     for (Py_ssize_t i = 0; i < count; ++i) {
         auto* obj = PyList_GET_ITEM(grads, i);
         if ((Py_TYPE(obj) != type && Py_TYPE(obj) != &PyjtVarHolder.ht_type)
                 || !GET_INITED_FLAG(VarHolder, 1, obj)) Py_RETURN_NONE;
+        Py_INCREF(obj);
+        snapshot[i].obj = obj;
         auto** attrs = _PyObject_GetDictPtr(obj);
         if (attrs && *attrs) {
             if (PyDict_GetItem(*attrs, update_key)
@@ -215,35 +221,66 @@ PyObject* try_rocm_clip_grad_l2(PyObject* grads, PyObject* tensor_type,
                     || PyDict_GetItem(*attrs, force_cpu_key))
                 Py_RETURN_NONE;
             if (auto* raw_state = PyDict_GetItem(*attrs, object_state_key);
-                    raw_state && raw_state != Py_None) {
-                Py_INCREF(obj);
-                PyObjHolder obj_ref(obj);
-                Py_INCREF(raw_state);
-                PyObjHolder state_ref(raw_state);
-                for (const char* field : {"data_owner", "force_cpu"}) {
-                    PyObject* attr = PyObject_GetAttrString(state_ref.obj, field);
-                    if (!attr) {
-                        if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
-                            PyErr_Clear();
-                            Py_RETURN_NONE;
-                        }
-                        return nullptr;
+                    raw_state && raw_state != Py_None)
+                has_object_state = true;
+        }
+        Var* value = GET_RAW_PTR(VarHolder, obj)->var;
+        if (!value) Py_RETURN_NONE;
+        pinned_vars.emplace_back(value);
+    }
+    if (has_object_state) {
+        for (Py_ssize_t i = 0; i < count; ++i) {
+            auto* obj = snapshot[i].obj;
+            auto** attrs = _PyObject_GetDictPtr(obj);
+            if (!attrs || !*attrs) continue;
+            auto* raw_state = PyDict_GetItem(*attrs, object_state_key);
+            if (!raw_state || raw_state == Py_None) continue;
+            Py_INCREF(raw_state);
+            PyObjHolder state_ref;
+            state_ref.obj = raw_state;
+            for (const char* field : {"data_owner", "force_cpu"}) {
+                PyObject* attr = PyObject_GetAttrString(state_ref.obj, field);
+                if (!attr) {
+                    if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
+                        PyErr_Clear();
+                        Py_RETURN_NONE;
                     }
-                    bool active = (attr != Py_None && attr != Py_False);
-                    Py_DECREF(attr);
-                    if (active) Py_RETURN_NONE;
+                    return nullptr;
                 }
-                if (!GET_INITED_FLAG(VarHolder, 1, obj)) Py_RETURN_NONE;
-                attrs = _PyObject_GetDictPtr(obj);
-                if (attrs && *attrs && (PyDict_GetItem(*attrs, update_key)
-                        || PyDict_GetItem(*attrs, data_owner_key)
-                        || PyDict_GetItem(*attrs, force_cpu_key)))
-                    Py_RETURN_NONE;
+                bool active = (attr != Py_None && attr != Py_False);
+                Py_DECREF(attr);
+                if (active) Py_RETURN_NONE;
             }
         }
+        if (!runtime_flag_use_cuda() || accelerator_backend_id() != BackendId::Rocm
+                || amp_reg || keep_graph || graph_capture_active() || state_capture_active()
+                || step_trace_active() || current_device() != device.index
+                || PyList_GET_SIZE(grads) != count)
+            Py_RETURN_NONE;
+        const auto cur_requested = frontend_placement_request();
+        if (cur_requested.explicit_backend && (cur_requested.device.backend != device.backend
+                || cur_requested.device.index != device.index))
+            Py_RETURN_NONE;
+        if ((PyObject*)type != (PyObject*)&PyjtVarHolder.ht_type
+                && (type->tp_getattro != PyObject_GenericGetAttr
+                    || _PyType_Lookup(type, update_key) != update))
+            Py_RETURN_NONE;
+    }
+    for (Py_ssize_t i = 0; i < count; ++i) {
+        auto* obj = snapshot[i].obj;
+        if (PyList_GET_ITEM(grads, i) != obj
+                || (Py_TYPE(obj) != type && Py_TYPE(obj) != &PyjtVarHolder.ht_type)
+                || !GET_INITED_FLAG(VarHolder, 1, obj))
+            Py_RETURN_NONE;
+        auto** attrs = _PyObject_GetDictPtr(obj);
+        if (attrs && *attrs && (PyDict_GetItem(*attrs, update_key)
+                || PyDict_GetItem(*attrs, data_owner_key)
+                || PyDict_GetItem(*attrs, force_cpu_key)))
+            Py_RETURN_NONE;
         auto* holder = GET_RAW_PTR(VarHolder, obj);
         Var* value = holder->var;
-        if (holder->has_view_provenance() || holder->get_requires_grad()
+        if (value != pinned_vars[i].ptr
+                || holder->has_view_provenance() || holder->get_requires_grad()
                 || holder->views || value->share_src || value->share_next
                 || value->dtype() != ns_float32 || value->num <= 0
                 || !value->is_contiguous() || value->storage_offset_bytes
@@ -298,7 +335,7 @@ PyObject* try_rocm_clip_grad_l2(PyObject* grads, PyObject* tensor_type,
     static auto build = op_constructor<vector<VarPtr>, vector<NanoVector>&&, vector<NanoString>&&,
         vector<Var*>&&, const string*, const string*, CodeScalars&&, DataMap&&, string&&,
         std::shared_ptr<CodeEntrySlot>, vector<string>&&, string&&, vector<string>&&, string&&>("code");
-    PyTensorFrontendScope frontend(PyList_GET_ITEM(grads, 0), nullptr, 0, false);
+    PyTensorFrontendScope frontend(snapshot[0].obj, nullptr, 0, false);
     CodeScalars scalars;
     scalars.push_back(max_norm);
     auto results = build(move(shapes), vector<NanoString>(count + 2, ns_float32), move(inputs),
@@ -611,12 +648,16 @@ bool detach_and_bump_cuda_step_direct_outputs(
     bool stream_acquired
 ) {
     if (!st) return false;
-    if (!st->multi_thread && std::this_thread::get_id() != st->owner_thread)
+    bool transitioned_multi_thread = false;
+    if (!st->multi_thread && std::this_thread::get_id() != st->owner_thread) {
         st->multi_thread = true;
+        transitioned_multi_thread = true;
+    }
     const uint64 cur_epoch = g_cudagraph_step_epoch;
     const bool allow_direct = !force_detach && !st->multi_thread
         && (cur_epoch != st->creation_epoch);
     const bool need_cow = force_detach
+        || (transitioned_multi_thread && st->last_direct_out_epoch != st->creation_epoch)
         || (!st->multi_thread && cur_epoch != st->creation_epoch
             && cur_epoch == st->last_direct_out_epoch);
 

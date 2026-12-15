@@ -151,6 +151,7 @@ void graph_bind_leaves(int64 graph, const vector<VarHolder*>& roots);
 
 // Record in-place storage/version mutations performed by recorded ops
 // (such as IndexedStorageWriteOp) when a device graph launches directly.
+EXTERN_LIB void graph_record_mutated_storage(uint64 op_id, Var* target);
 EXTERN_LIB void graph_note_mutated_storage(int64 graph);
 
 /**
