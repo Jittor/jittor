@@ -22,6 +22,35 @@ static inline int fast_sm_dtype_id(NanoString dt) {
     return -1;
 }
 
+static bool build_softmax_outer_layout(
+    const Var* v, int dim, FastStridedLayout& out_layout, int64_t& inner_stride
+) {
+    out_layout.ndim = 0;
+    int64_t width = v->shape[dim];
+    int64_t is = (width <= 1) ? 1 : v->storage_stride(dim);
+    if (is < 0) return false;
+    inner_stride = is;
+    for (int i = 0; i < dim; ++i) {
+        int64_t sz = v->shape[i];
+        if (sz <= 1) continue;
+        int64_t st = v->storage_stride(i);
+        if (st < 0) return false;
+        if (out_layout.ndim > 0) {
+            int prev = out_layout.ndim - 1;
+            if (out_layout.stride[prev] == st * sz) {
+                out_layout.shape[prev] *= sz;
+                out_layout.stride[prev] = st;
+                continue;
+            }
+        }
+        if (out_layout.ndim >= kFastOpMaxDims) return false;
+        out_layout.shape[out_layout.ndim] = sz;
+        out_layout.stride[out_layout.ndim] = st;
+        out_layout.ndim++;
+    }
+    return true;
+}
+
 FastSoftmaxOp::FastSoftmaxOp(Var* x, int d, bool is_log)
     : x(x), out(nullptr), dim(d), is_log(is_log) {
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_softmax requires CUDA";
@@ -33,10 +62,14 @@ FastSoftmaxOp::FastSoftmaxOp(Var* x, int d, bool is_log)
         USER_CHECK(x->shape[i] == 1) << "fast_softmax requires trailing contiguous dim";
     }
     if (!x->is_contiguous()) {
-        VarPtr xc = contiguous_storage(x);
-        static auto ctor = op_constructor<VarPtr, Var*, int, bool>("fast_softmax");
-        forward(ctor(xc.ptr, dim, is_log));
-        return;
+        FastStridedLayout outer_layout{};
+        int64_t inner_stride = 1;
+        if (!build_softmax_outer_layout(x, dim, outer_layout, inner_stride)) {
+            VarPtr xc = contiguous_storage(x);
+            static auto ctor = op_constructor<VarPtr, Var*, int, bool>("fast_softmax");
+            forward(ctor(xc.ptr, dim, is_log));
+            return;
+        }
     }
     int dt = fast_sm_dtype_id(x->dtype());
     USER_CHECK(dt >= 0) << "fast_softmax requires float32/float16/bfloat16";
@@ -61,7 +94,18 @@ void FastSoftmaxOp::run() {
     int64_t width = x->shape[dim];
     if (width <= 0) return;
     int64_t rows = x->num / width;
-    cuda_fast_softmax(x->mem_ptr, out->mem_ptr, rows, width, is_log ? 1 : 0, fast_sm_dtype_id(x->dtype()));
+    int dt = fast_sm_dtype_id(x->dtype());
+    if (x->is_contiguous()) {
+        cuda_fast_softmax(x->mem_ptr, out->mem_ptr, rows, width, is_log ? 1 : 0, dt);
+    } else {
+        FastStridedLayout outer_layout{};
+        int64_t inner_stride = 1;
+        bool ok = build_softmax_outer_layout(x, dim, outer_layout, inner_stride);
+        CHECK(ok) << "fast_softmax strided layout unexpectedly ineligible at run()";
+        cuda_fast_softmax_strided(
+            x->mem_ptr, out->mem_ptr, outer_layout, rows, width, inner_stride,
+            is_log ? 1 : 0, dt);
+    }
 #else
     USER_ERROR << "fast_softmax requires CUDA";
 #endif

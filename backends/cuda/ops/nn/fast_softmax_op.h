@@ -14,6 +14,7 @@ namespace jittor {
 // precompiled FastSoftmaxBwdOp (which itself supports 2nd-order grad()).
 struct FastSoftmaxOp : Op {
     JT_DECLARE_NODE_POOL()
+    static constexpr bool accepts_storage_strides = true;
     Var* x;
     Var* out;
     int dim;

@@ -185,6 +185,105 @@ __device__ __forceinline__ void cumminmax_combine(
     }
 }
 
+struct FastDivmod {
+    uint32_t d;
+    uint32_t mul;
+    uint32_t shift;
+};
+
+// Precompute Granlund-Montgomery unsigned 32-bit division-by-constant state.
+// Supported divisor range: 1 <= d <= 0x7fffffffu (INT32_MAX) for non-power-of-two
+// divisors (and power-of-two divisors up to 0x80000000u). Keeping non-power-of-two
+// divisors <= 0x7fffffffu guarantees s <= 31 so (1ull << (32 + s)) never shifts by 64.
+static inline FastDivmod make_fast_divmod(uint32_t d) {
+    CHECK(d >= 1u) << "make_fast_divmod requires d >= 1";
+    if (d == 1u) return FastDivmod{1u, 0u, 0u};
+    if ((d & (d - 1u)) == 0u) {
+        uint32_t s = 0;
+        uint32_t t = d;
+        while (t > 1u) { t >>= 1; ++s; }
+        return FastDivmod{d, 0u, s};
+    }
+    CHECK(d <= 0x7fffffffu)
+        << "make_fast_divmod requires non-power-of-two d <= 0x7fffffffu, got " << d;
+    uint32_t s = 0;
+    uint64_t p = 1ull;
+    while (p < d) { p <<= 1; ++s; }
+    uint64_t m = ((1ull << (32 + s)) + d - 1ull) / d;
+    return FastDivmod{d, static_cast<uint32_t>(m - (1ull << 32)), s};
+}
+
+__device__ __forceinline__ uint32_t fast_divmod_u32(
+    uint32_t n, const FastDivmod& dm, uint32_t& rem
+) {
+    if (dm.d <= 1u) { rem = 0u; return n; }
+    uint32_t q;
+    if (dm.mul == 0u) {
+        q = n >> dm.shift;
+    } else {
+        uint32_t t = __umulhi(n, dm.mul);
+        q = (t + ((n - t) >> 1)) >> (dm.shift - 1u);
+    }
+    rem = n - q * dm.d;
+    return q;
+}
+
+struct FastStridedDesc {
+    int ndim;
+    int use_u32;
+    FastDivmod dm[kFastOpMaxDims];
+    int64_t shape[kFastOpMaxDims];
+    int64_t stride[kFastOpMaxDims];
+};
+
+static inline FastStridedDesc make_strided_desc(
+    const FastStridedLayout& layout, int64_t total_elems
+) {
+    FastStridedDesc desc{};
+    desc.ndim = layout.ndim;
+    bool u32_ok = (total_elems >= 0 && total_elems <= 0xffffffffLL);
+    for (int i = 0; i < layout.ndim; ++i) {
+        desc.shape[i] = layout.shape[i];
+        desc.stride[i] = layout.stride[i];
+        if (layout.shape[i] <= 0 || layout.shape[i] > 0x7fffffffLL) u32_ok = false;
+    }
+    desc.use_u32 = u32_ok ? 1 : 0;
+    if (u32_ok) {
+        for (int i = 0; i < layout.ndim; ++i) {
+            desc.dm[i] = make_fast_divmod(static_cast<uint32_t>(layout.shape[i]));
+        }
+    }
+    return desc;
+}
+
+__device__ __forceinline__ int64_t strided_offset(
+    int64_t linear_idx, const FastStridedDesc& desc
+) {
+    if (desc.ndim <= 0) return 0;
+    if (desc.ndim == 1) return linear_idx * desc.stride[0];
+    if (desc.use_u32) {
+        uint32_t rem = static_cast<uint32_t>(linear_idx);
+        int64_t off = 0;
+        for (int d = desc.ndim - 1; d > 0; --d) {
+            uint32_t c;
+            rem = fast_divmod_u32(rem, desc.dm[d], c);
+            off += static_cast<int64_t>(c) * desc.stride[d];
+        }
+        off += static_cast<int64_t>(rem) * desc.stride[0];
+        return off;
+    }
+    int64_t rem = linear_idx;
+    int64_t off = 0;
+    for (int d = desc.ndim - 1; d > 0; --d) {
+        int64_t s = desc.shape[d];
+        int64_t c = rem % s;
+        rem /= s;
+        off += c * desc.stride[d];
+    }
+    off += rem * desc.stride[0];
+    return off;
+}
+
 struct FastOpsScratch {
     void* buf = nullptr;
     size_t cap = 0;

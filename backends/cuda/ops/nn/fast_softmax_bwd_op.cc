@@ -20,6 +20,56 @@ static inline int fast_smb_dtype_id(NanoString dt) {
     return -1;
 }
 
+static bool build_softmax_bwd_outer(
+    const Var* y, const Var* dy, int dim,
+    int& outer_ndim, int64_t outer_shape[kFastOpMaxDims],
+    int64_t y_outer_strides[kFastOpMaxDims], int64_t& y_inner_stride,
+    int64_t dy_outer_strides[kFastOpMaxDims], int64_t& dy_inner_stride
+) {
+    outer_ndim = 0;
+    if (y->shape != dy->shape) return false;
+    int64_t width = y->shape[dim];
+    int64_t y_is = (width <= 1) ? 1 : y->storage_stride(dim);
+    int64_t dy_is = (width <= 1) ? 1 : dy->storage_stride(dim);
+    if (y_is < 0 || dy_is < 0) return false;
+    y_inner_stride = y_is;
+    dy_inner_stride = dy_is;
+
+    // Collect non-singleton outer axes, coalescing jointly contiguous dims.
+    // Preserve the innermost non-singleton outer dim when either input has
+    // non-unit inner stride and unit row stride so the 32x32 transpose-tiled
+    // backward kernel can read both inputs coalesced.
+    int last_non1 = -1;
+    for (int i = dim - 1; i >= 0; --i) {
+        if (y->shape[i] > 1) { last_non1 = i; break; }
+    }
+    const bool keep_last_sep = (last_non1 >= 0) && (y_is != 1 || dy_is != 1)
+        && (y->storage_stride(last_non1) == 1 || dy->storage_stride(last_non1) == 1);
+
+    for (int i = 0; i < dim; ++i) {
+        int64_t sz = y->shape[i];
+        if (sz <= 1) continue;
+        int64_t ys = y->storage_stride(i);
+        int64_t dys = dy->storage_stride(i);
+        if (ys < 0 || dys < 0) return false;
+        if (outer_ndim > 0 && !(keep_last_sep && i == last_non1)) {
+            int prev = outer_ndim - 1;
+            if (y_outer_strides[prev] == ys * sz && dy_outer_strides[prev] == dys * sz) {
+                outer_shape[prev] *= sz;
+                y_outer_strides[prev] = ys;
+                dy_outer_strides[prev] = dys;
+                continue;
+            }
+        }
+        if (outer_ndim >= kFastOpMaxDims) return false;
+        outer_shape[outer_ndim] = sz;
+        y_outer_strides[outer_ndim] = ys;
+        dy_outer_strides[outer_ndim] = dys;
+        outer_ndim++;
+    }
+    return true;
+}
+
 FastSoftmaxBwdOp::FastSoftmaxBwdOp(Var* y, Var* dy, int d, bool is_log)
     : y(y), dy(dy), out(nullptr), dim(d), is_log(is_log) {
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_softmax_bwd requires CUDA";
@@ -32,11 +82,18 @@ FastSoftmaxBwdOp::FastSoftmaxBwdOp(Var* y, Var* dy, int d, bool is_log)
     }
     USER_CHECK(y->dtype() == dy->dtype()) << "fast_softmax_bwd dtype mismatch";
     if (!y->is_contiguous() || !dy->is_contiguous()) {
-        VarPtr yc = y->is_contiguous() ? VarPtr() : contiguous_storage(y);
-        VarPtr dyc = dy->is_contiguous() ? VarPtr() : contiguous_storage(dy);
-        static auto ctor = op_constructor<VarPtr, Var*, Var*, int, bool>("fast_softmax_bwd");
-        forward(ctor(yc ? yc.ptr : y, dyc ? dyc.ptr : dy, dim, is_log));
-        return;
+        int outer_ndim = 0;
+        int64_t outer_shape[kFastOpMaxDims];
+        int64_t y_os[kFastOpMaxDims], dy_os[kFastOpMaxDims];
+        int64_t y_is = 1, dy_is = 1;
+        if (y->shape == dy->shape && !build_softmax_bwd_outer(
+                y, dy, dim, outer_ndim, outer_shape, y_os, y_is, dy_os, dy_is)) {
+            VarPtr yc = y->is_contiguous() ? VarPtr() : contiguous_storage(y);
+            VarPtr dyc = dy->is_contiguous() ? VarPtr() : contiguous_storage(dy);
+            static auto ctor = op_constructor<VarPtr, Var*, Var*, int, bool>("fast_softmax_bwd");
+            forward(ctor(yc ? yc.ptr : y, dyc ? dyc.ptr : dy, dim, is_log));
+            return;
+        }
     }
     int dt = fast_smb_dtype_id(y->dtype());
     USER_CHECK(dt >= 0) << "fast_softmax_bwd requires float32/float16/bfloat16";
@@ -64,9 +121,24 @@ void FastSoftmaxBwdOp::run() {
     int64_t width = y->shape[dim];
     if (width <= 0) return;
     int64_t rows = y->num / width;
-    cuda_fast_softmax_bwd(
-        y->mem_ptr, dy->mem_ptr, out->mem_ptr,
-        rows, width, is_log ? 1 : 0, fast_smb_dtype_id(y->dtype()));
+    int dt = fast_smb_dtype_id(y->dtype());
+    if (y->is_contiguous() && dy->is_contiguous()) {
+        cuda_fast_softmax_bwd(
+            y->mem_ptr, dy->mem_ptr, out->mem_ptr,
+            rows, width, is_log ? 1 : 0, dt);
+    } else {
+        int outer_ndim = 0;
+        int64_t outer_shape[kFastOpMaxDims];
+        int64_t y_os[kFastOpMaxDims], dy_os[kFastOpMaxDims];
+        int64_t y_is = 1, dy_is = 1;
+        bool ok = build_softmax_bwd_outer(
+            y, dy, dim, outer_ndim, outer_shape, y_os, y_is, dy_os, dy_is);
+        CHECK(ok) << "fast_softmax_bwd strided layout unexpectedly ineligible at run()";
+        cuda_fast_softmax_bwd_strided(
+            y->mem_ptr, dy->mem_ptr, out->mem_ptr,
+            outer_ndim, outer_shape, y_os, y_is, dy_os, dy_is,
+            rows, width, is_log ? 1 : 0, dt);
+    }
 #else
     USER_ERROR << "fast_softmax_bwd requires CUDA";
 #endif

@@ -357,6 +357,7 @@ include backends/cuda/ops/indexing/fast_shape_op.cc
 include backends/cuda/ops/indexing/fast_shape_op.h
 include backends/cuda/ops/indexing/fast_slice_fill_op.cc
 include backends/cuda/ops/indexing/fast_slice_fill_op.h
+include backends/cuda/ops/indexing/fast_strided_layout.h
 include backends/cuda/ops/linalg/fast_dot_op.cc
 include backends/cuda/ops/linalg/fast_dot_op.h
 include backends/cuda/ops/linalg/fast_linalg_pair_op.cc
