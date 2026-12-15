@@ -13,8 +13,8 @@ or use Torch-style interfaces through `jittor-compat`, with computation executed
 [Quickstart](#quickstart) · [Install](#install) · [Torch compatibility and ecosystem](#ecosystem) ·
 [Documentation and tutorials](#tutorials) · [Contributing](#contributing)
 
-> This page describes the **`2.0-refactor` development branch**. The PyPI release may differ
-> from this branch. Install from source below to use the implementation documented here.
+> This page describes the **`2.0-refactor` release branch** (see the [Jittor 2.0 release notes](docs/project/releases/2.0.en.md) for upgrades and breaking changes).
+> Until 2.0 is published to PyPI, PyPI still serves 1.3.x; install from source below to use the 2.0 implementation documented here, and pin `pip install "jittor<2"` if your project depends on 1.x native semantics.
 
 ## Project components
 
@@ -43,7 +43,7 @@ uses Python 3.11. Use a dedicated virtual environment. See the
 > ```
 > Jittor automatically discovers `jittor-gcc` and its bundled OpenMP runtime in the active environment; set `JT_BUILD_CC_PATH` to override with a specific host compiler.
 
-### Install this development branch
+### Install from source (current 2.0 branch)
 
 ```bash
 git clone --branch 2.0-refactor https://github.com/Jittor/jittor.git
@@ -52,12 +52,14 @@ python -m pip install --config-settings editable_mode=compat -e .
 python -m jittor.selftest
 ```
 
-For the published PyPI release instead:
+### Install from PyPI (once 2.0 is published; PyPI currently serves 1.3.x)
 
 ```bash
 python -m pip install jittor
 python -m jittor.selftest
 ```
+
+> Projects that need legacy 1.x semantics should pin `python -m pip install "jittor<2"`.
 
 ### Use CUDA
 
@@ -99,10 +101,7 @@ For Ascend, see the [910B guide](docs/guides/hardware/ascend-910b.en.md) and
 
 ### What the first run does
 
-The first import and first use of operators trigger compilation. Time depends on the machine
-and workload; subsequent runs reuse the cache. Depending on the enabled backend, the build
-may download third-party dependencies. Reserve disk space as the cache grows with models and
-build configurations.
+The first import and first use of operators compile the C++ core and kernels (typically several minutes for the core build, and up to 10–20 minutes on a cold cache for large diffusion or vision models, depending on machine and workload); subsequent runs reuse the cache. Depending on the enabled backend, the build may download third-party dependencies. Reserve disk space (at least 2 GB recommended) as the cache grows with models and build configurations.
 
 - `JITTOR_HOME`: choose the cache root; isolate parallel validation with separate roots or `cache_name` values.
 - `python -m jittor_utils.preflight`: check compilers, dependencies, and runtime prerequisites.
@@ -147,15 +146,24 @@ Continue with the [complete introductory tutorial](examples/notebooks/getting_st
 ## Torch compatibility and ecosystem
 
 `jittor-compat` is a separate distribution, with source under [`compat/`](compat/).
-After installing the core from this branch in a dedicated environment, run:
+In a dedicated environment with the matching `jittor` core installed, run:
 
 ```bash
+# From PyPI (once published)
+python -m pip install jittor-compat
+
+# Or from a source checkout
 python -m pip install -e ./compat
+
+# Deploy the environment-wide import torch entry point and verify
+jittor-torch-shim
+jittor-torch-shim --check
 ```
 
 Follow the [Torch compatibility guide](docs/compatibility/torch.en.md) for a training example.
-For existing applications that directly `import torch`, see
-[installation and deployment](docs/compatibility/torch-shim.en.md).
+For steady-state CUDA execution, compile inference modules with `torch.compile(model, mode="reduce-overhead")`
+(replayed under `no_grad`), or wrap an entire training step (forward, backward, and `optimizer.step()`) in a function and compile it with `torch.compile(train_step, mode="reduce-overhead")` for whole-step device graph capture (see [static graph replay](docs/development/runtime/static-graph-replay.en.md)).
+See [installation and deployment](docs/compatibility/torch-shim.en.md) for setup and troubleshooting.
 Use separate environments for real PyTorch and Jittor's Torch entry point.
 
 Downstream integrations such as vLLM, Transformers, and verl are maintained independently in
@@ -169,6 +177,7 @@ not establish support for every training, inference, or distributed path.
 
 | Task | Start here |
 | --- | --- |
+| Review Jittor 2.0 upgrade and migration notes | [2.0 release notes](docs/project/releases/2.0.en.md) |
 | Install and train a first model | [Getting started](docs/getting-started/index.en.md) |
 | Learn native Jittor or Torch-compatible APIs | [Tutorial catalog](examples/notebooks/README.md) |
 | Look up APIs, devices, precision, and execution | [API reference](docs/api/index.en.md) · [Core concepts](docs/notes/index.en.md) |
@@ -176,7 +185,7 @@ not establish support for every training, inference, or distributed path.
 | Investigate speed and memory | [Performance](docs/performance/index.en.md) · [Benchmark repository](https://github.com/JittorEcosystem/jittor-benchmark) |
 | Find runnable examples and community models | [Examples](examples/README.md) · [Community projects](docs/project/community/projects.en.md) |
 
-Full entry point: [branch documentation](docs/index.en.md). Tutorials are maintained as Markdown;
+Full entry point: [Jittor 2.0 documentation](docs/index.en.md). Tutorials are maintained as Markdown;
 see the [examples guide](examples/README.md) to generate notebooks. Website resources and historical
 tutorials are available on the [Jittor website](https://cg.cs.tsinghua.edu.cn/jittor/).
 

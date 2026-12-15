@@ -60,8 +60,11 @@ print("Jittor images/s:", repetitions * batch_size / elapsed)
 5. 盯住显存，别让换出或分配压力只拖慢其中一边。
 
 PyTorch 侧在测量循环前后调用 `torch.cuda.synchronize()`，Jittor 侧在相同位置调用
-`jt.sync_all(True)`。报告结果时给出硬件、软件版本、确切命令、样本数和离散度，而不是
-一个没有说明的吞吐数字。
+`jt.sync_all(True)`。同时确认以下公平性条件，避免把配置差异误读成框架差距：
+
+- **对齐后端与精度开关**：两侧保持一致的 `cudnn_benchmark`、TF32 与 `dtype` 设置。注意 Jittor 默认 `cudnn_benchmark=-1`（开启自动调优），而 `jittor-compat` 中 `torch.backends.cudnn.benchmark` 的读取属性目前返回静态 `False`，不要通过读取该属性判断两边是否一致，应在两侧**显式赋值**（赋值会透传到 `jt.cudnn.set_benchmark`）；
+- **对齐执行模式**：对比 `torch.compile` 时在参考侧评估 `reduce-overhead` 与 `max-autotune`，并如实记录 graph break 次数；
+- **同提交、多指标报告**：来自同一提交 SHA、至少两轮重复测量，同时给出稳态中位耗时、峰值显存、首次编译/预热时间与数值对齐（parity）结论，以及硬件、软件版本、确切命令和离散度。
 
 CPU 上的对比**必须绑核**（`OMP_PROC_BIND=close`、`OMP_PLACES=cores`）：不绑核的同一个
 步能测出相差 25% 的两个簇，足以把结论倒过来。实测数字见

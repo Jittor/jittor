@@ -28,6 +28,8 @@ Update this summary when a limitation is fixed, with a link to its verification.
 | `KI-EXEC-010` | backward graph construction does not participate in pipeline submission | the device is idle while the backward graph is built |
 | `KI-DIST-001` | FSDP2 flat sharding peaks higher than the unsharded model | numerically correct; no memory savings, see `compat/tests/fsdp2/test_fsdp_memory.py` |
 | `KI-BACKEND-011` | the oneDNN CPU path only handles float32, and per-call overhead is unmeasured | non-float32 CPU convolution/matmul goes through the generic kernel |
+| — | First-run cold compilation takes significantly longer than steady-state cached runs | Reserve several minutes for the core build, up to 10–20 minutes on a cold cache for large diffusion/vision models, and 2 GB+ disk cache; subsequent runs reuse the cache |
+| — | Peak VRAM on some large models (such as `vit_huge` / `convnextv2_huge` training) under graph capture (`StepCapture` / `torch.compile`) or pipelining can reach 2.8–5.3x PyTorch | Profile with `jt.profile()` and compare `jt.flags.auto_flush_ops = 0` plus `runner.invalidate()` + `jt.gc()`; see [memory optimization](../performance/memory-optimization.en.md) |
 
 ## Torch compatibility gaps
 
