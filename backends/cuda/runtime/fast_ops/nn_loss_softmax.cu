@@ -452,6 +452,868 @@ static void dispatch_softmax_bwd(
     }
 }
 
+
+// ---- Strided Softmax / LogSoftmax Forward (outer-strided, transpose-tiled, and general) ----
+static inline bool outer_strides_aligned(const FastStridedLayout& layout, int64_t align_elems) {
+    int64_t mask = align_elems - 1;
+    for (int i = 0; i < layout.ndim; ++i) {
+        if ((layout.stride[i] & mask) != 0) return false;
+    }
+    return true;
+}
+
+template <int IS_LOG, int PER4>
+__global__ __launch_bounds__(256) void k_softmax_warp_f32_vec4_strided(
+    const float* __restrict__ xp, float* __restrict__ yp,
+    FastStridedDesc outer_desc, int64_t rows, int64_t width
+) {
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int wpb = blockDim.x >> 5;
+    const int64_t total_w = static_cast<int64_t>(gridDim.x) * wpb;
+    const int w4 = static_cast<int>(width >> 2);
+    for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < rows; row += total_w) {
+        const int64_t x_base = strided_offset(row, outer_desc);
+        const float4* xrow = reinterpret_cast<const float4*>(xp + x_base);
+        float4* yrow = reinterpret_cast<float4*>(yp + row * width);
+        float4 cache[PER4];
+        float max_v = -CUDART_INF_F;
+        auto upd = [&](float a) {
+            max_v = (isnan(a) || isnan(max_v)) ? CUDART_NAN_F : (a > max_v ? a : max_v);
+        };
+        #pragma unroll
+        for (int i = 0; i < PER4; ++i) {
+            int j = lane + (i << 5);
+            if (j < w4) {
+                float4 v = xrow[j];
+                cache[i] = v;
+                upd(v.x); upd(v.y); upd(v.z); upd(v.w);
+            }
+        }
+        max_v = warp_allmax_nan_f32(max_v);
+        float sum = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < PER4; ++i) {
+            int j = lane + (i << 5);
+            if (j < w4) {
+                float4 v = cache[i];
+                if constexpr (IS_LOG) {
+                    v.x -= max_v; v.y -= max_v; v.z -= max_v; v.w -= max_v;
+                    cache[i] = v;
+                    sum += ::expf(v.x) + ::expf(v.y) + ::expf(v.z) + ::expf(v.w);
+                } else {
+                    v.x = ::expf(v.x - max_v);
+                    v.y = ::expf(v.y - max_v);
+                    v.z = ::expf(v.z - max_v);
+                    v.w = ::expf(v.w - max_v);
+                    cache[i] = v;
+                    sum += v.x + v.y + v.z + v.w;
+                }
+            }
+        }
+        sum = warp_allsum_f32(sum);
+        if constexpr (IS_LOG) {
+            float lse = ::logf(sum);
+            #pragma unroll
+            for (int i = 0; i < PER4; ++i) {
+                int j = lane + (i << 5);
+                if (j < w4) {
+                    float4 v = cache[i];
+                    yrow[j] = make_float4(v.x - lse, v.y - lse, v.z - lse, v.w - lse);
+                }
+            }
+        } else {
+            float inv = 1.0f / sum;
+            #pragma unroll
+            for (int i = 0; i < PER4; ++i) {
+                int j = lane + (i << 5);
+                if (j < w4) {
+                    float4 v = cache[i];
+                    yrow[j] = make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
+                }
+            }
+        }
+    }
+}
+
+template <bool IS_BF16, int IS_LOG, int PER8>
+__global__ __launch_bounds__(256) void k_softmax_warp_16f_vec8_strided(
+    const uint16_t* __restrict__ xp, uint16_t* __restrict__ yp,
+    FastStridedDesc outer_desc, int64_t rows, int64_t width
+) {
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int wpb = blockDim.x >> 5;
+    const int64_t total_w = static_cast<int64_t>(gridDim.x) * wpb;
+    const int w8 = static_cast<int>(width >> 3);
+    for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < rows; row += total_w) {
+        const int64_t x_base = strided_offset(row, outer_desc);
+        const uint4* xrow = reinterpret_cast<const uint4*>(xp + x_base);
+        uint4* yrow = reinterpret_cast<uint4*>(yp + row * width);
+        float c0[PER8], c1[PER8], c2[PER8], c3[PER8], c4[PER8], c5[PER8], c6[PER8], c7[PER8];
+        float max_v = -CUDART_INF_F;
+        auto upd = [&](float a) {
+            max_v = (isnan(a) || isnan(max_v)) ? CUDART_NAN_F : (a > max_v ? a : max_v);
+        };
+        #pragma unroll
+        for (int i = 0; i < PER8; ++i) {
+            int j = lane + (i << 5);
+            if (j < w8) {
+                uint4 v = xrow[j];
+                unpack_pair_16f<IS_BF16>(v.x, c0[i], c1[i]);
+                unpack_pair_16f<IS_BF16>(v.y, c2[i], c3[i]);
+                unpack_pair_16f<IS_BF16>(v.z, c4[i], c5[i]);
+                unpack_pair_16f<IS_BF16>(v.w, c6[i], c7[i]);
+                upd(c0[i]); upd(c1[i]); upd(c2[i]); upd(c3[i]);
+                upd(c4[i]); upd(c5[i]); upd(c6[i]); upd(c7[i]);
+            }
+        }
+        max_v = warp_allmax_nan_f32(max_v);
+        float sum = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < PER8; ++i) {
+            int j = lane + (i << 5);
+            if (j < w8) {
+                if constexpr (IS_LOG) {
+                    c0[i] -= max_v; c1[i] -= max_v; c2[i] -= max_v; c3[i] -= max_v;
+                    c4[i] -= max_v; c5[i] -= max_v; c6[i] -= max_v; c7[i] -= max_v;
+                    sum += ::expf(c0[i]) + ::expf(c1[i]) + ::expf(c2[i]) + ::expf(c3[i])
+                         + ::expf(c4[i]) + ::expf(c5[i]) + ::expf(c6[i]) + ::expf(c7[i]);
+                } else {
+                    c0[i] = ::expf(c0[i] - max_v); c1[i] = ::expf(c1[i] - max_v);
+                    c2[i] = ::expf(c2[i] - max_v); c3[i] = ::expf(c3[i] - max_v);
+                    c4[i] = ::expf(c4[i] - max_v); c5[i] = ::expf(c5[i] - max_v);
+                    c6[i] = ::expf(c6[i] - max_v); c7[i] = ::expf(c7[i] - max_v);
+                    sum += c0[i] + c1[i] + c2[i] + c3[i] + c4[i] + c5[i] + c6[i] + c7[i];
+                }
+            }
+        }
+        sum = warp_allsum_f32(sum);
+        if constexpr (IS_LOG) {
+            float lse = ::logf(sum);
+            #pragma unroll
+            for (int i = 0; i < PER8; ++i) {
+                int j = lane + (i << 5);
+                if (j < w8) {
+                    yrow[j] = make_uint4(
+                        pack_pair_16f<IS_BF16>(c0[i] - lse, c1[i] - lse),
+                        pack_pair_16f<IS_BF16>(c2[i] - lse, c3[i] - lse),
+                        pack_pair_16f<IS_BF16>(c4[i] - lse, c5[i] - lse),
+                        pack_pair_16f<IS_BF16>(c6[i] - lse, c7[i] - lse));
+                }
+            }
+        } else {
+            float inv = 1.0f / sum;
+            #pragma unroll
+            for (int i = 0; i < PER8; ++i) {
+                int j = lane + (i << 5);
+                if (j < w8) {
+                    yrow[j] = make_uint4(
+                        pack_pair_16f<IS_BF16>(c0[i] * inv, c1[i] * inv),
+                        pack_pair_16f<IS_BF16>(c2[i] * inv, c3[i] * inv),
+                        pack_pair_16f<IS_BF16>(c4[i] * inv, c5[i] * inv),
+                        pack_pair_16f<IS_BF16>(c6[i] * inv, c7[i] * inv));
+                }
+            }
+        }
+    }
+}
+
+template <int DTYPE, int IS_LOG>
+__global__ __launch_bounds__(256) void k_softmax_warp_strided(
+    const void* __restrict__ xp, void* __restrict__ yp,
+    FastStridedDesc outer_desc, int64_t rows, int64_t width, int64_t inner_stride
+) {
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int wpb = blockDim.x >> 5;
+    const int64_t total_w = static_cast<int64_t>(gridDim.x) * wpb;
+    const int per = static_cast<int>((width + 31) >> 5);
+    for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < rows; row += total_w) {
+        const int64_t x_base = strided_offset(row, outer_desc);
+        const int64_t y_base = row * width;
+        float cache[16];
+        float max_v = -CUDART_INF_F;
+        for (int i = 0; i < per; ++i) {
+            int j = lane + (i << 5);
+            if (j < width) {
+                float v = load_elem_f32<DTYPE>(xp, x_base + static_cast<int64_t>(j) * inner_stride);
+                cache[i] = v;
+                max_v = (isnan(v) || isnan(max_v)) ? CUDART_NAN_F : (v > max_v ? v : max_v);
+            }
+        }
+        max_v = warp_allmax_nan_f32(max_v);
+        float sum = 0.0f;
+        for (int i = 0; i < per; ++i) {
+            int j = lane + (i << 5);
+            if (j < width) {
+                float d = cache[i] - max_v;
+                if constexpr (IS_LOG) {
+                    cache[i] = d;
+                    sum += ::expf(d);
+                } else {
+                    float e = ::expf(d);
+                    cache[i] = e;
+                    sum += e;
+                }
+            }
+        }
+        sum = warp_allsum_f32(sum);
+        if constexpr (IS_LOG) {
+            float lse = ::logf(sum);
+            for (int i = 0; i < per; ++i) {
+                int j = lane + (i << 5);
+                if (j < width) store_elem_f32<DTYPE>(yp, y_base + j, cache[i] - lse);
+            }
+        } else {
+            float inv = 1.0f / sum;
+            for (int i = 0; i < per; ++i) {
+                int j = lane + (i << 5);
+                if (j < width) store_elem_f32<DTYPE>(yp, y_base + j, cache[i] * inv);
+            }
+        }
+    }
+}
+
+template <int DTYPE, int IS_LOG>
+__global__ void k_softmax_block_strided(
+    const void* __restrict__ xp, void* __restrict__ yp,
+    FastStridedDesc outer_desc, int64_t rows, int64_t width, int64_t inner_stride
+) {
+    __shared__ float s[8];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const int64_t x_base = strided_offset(row, outer_desc);
+        const int64_t y_base = row * width;
+        float max_v = -CUDART_INF_F;
+        for (int64_t j = tid; j < width; j += 256) {
+            float v = load_elem_f32<DTYPE>(xp, x_base + j * inner_stride);
+            max_v = (isnan(v) || isnan(max_v)) ? CUDART_NAN_F : (v > max_v ? v : max_v);
+        }
+        max_v = warp_allmax_nan_f32(max_v);
+        if (lane == 0) s[wid] = max_v;
+        __syncthreads();
+        if (wid == 0) {
+            float v = (lane < 8) ? s[lane] : -CUDART_INF_F;
+            v = warp_allmax_nan_f32(v);
+            if (lane == 0) s[0] = v;
+        }
+        __syncthreads();
+        float row_max = s[0];
+        float sum = 0.0f;
+        for (int64_t j = tid; j < width; j += 256) {
+            sum += ::expf(load_elem_f32<DTYPE>(xp, x_base + j * inner_stride) - row_max);
+        }
+        sum = warp_allsum_f32(sum);
+        if (lane == 0) s[wid] = sum;
+        __syncthreads();
+        if (wid == 0) {
+            float v = (lane < 8) ? s[lane] : 0.0f;
+            v = warp_allsum_f32(v);
+            if (lane == 0) s[0] = IS_LOG ? ::logf(v) : (1.0f / v);
+        }
+        __syncthreads();
+        float scale = s[0];
+        for (int64_t j = tid; j < width; j += 256) {
+            float d = load_elem_f32<DTYPE>(xp, x_base + j * inner_stride) - row_max;
+            float out_v = IS_LOG ? (d - scale) : (::expf(d) * scale);
+            store_elem_f32<DTYPE>(yp, y_base + j, out_v);
+        }
+        __syncthreads();
+    }
+}
+
+// Coalesced 32x32 shared-memory tiled softmax when inner_stride != 1 and the
+// innermost outer dim has unit stride (e.g., x.transpose(-2, -1)).
+template <int DTYPE, int IS_LOG>
+__global__ __launch_bounds__(256) void k_softmax_transpose_tiled(
+    const void* __restrict__ xp, void* __restrict__ yp,
+    FastStridedDesc batch_desc, int64_t B, int64_t R, int64_t width, int64_t inner_stride
+) {
+    __shared__ float sm_m[8][33];
+    __shared__ float sm_l[8][33];
+    __shared__ float row_max[32];
+    __shared__ float row_scale[32];
+    __shared__ float tile[32][33];
+
+    const int tx = threadIdx.x; // 0..31
+    const int ty = threadIdx.y; // 0..7
+    const int64_t tiles_r = (R + 31) >> 5;
+    const int64_t total_tiles = B * tiles_r;
+
+    for (int64_t tile_id = blockIdx.x; tile_id < total_tiles; tile_id += gridDim.x) {
+        const int64_t b = tile_id / tiles_r;
+        const int64_t r_base = (tile_id - b * tiles_r) << 5;
+        const int64_t r = r_base + tx;
+        const int64_t batch_off = strided_offset(b, batch_desc);
+        const int64_t row_in_base = batch_off + r;
+
+        float m = -CUDART_INF_F;
+        float l = 0.0f;
+        if (r < R) {
+            for (int64_t c = ty; c < width; c += 8) {
+                float v = load_elem_f32<DTYPE>(xp, row_in_base + c * inner_stride);
+                if (isnan(v) || isnan(m) || v == CUDART_INF_F) {
+                    m = CUDART_NAN_F;
+                    l = CUDART_NAN_F;
+                } else if (v > m) {
+                    l = (l == 0.0f) ? 1.0f : (l * ::expf(m - v) + 1.0f);
+                    m = v;
+                } else if (v == m) {
+                    if (v != -CUDART_INF_F) l += 1.0f;
+                } else {
+                    l += ::expf(v - m);
+                }
+            }
+        }
+        sm_m[ty][tx] = m;
+        sm_l[ty][tx] = l;
+        __syncthreads();
+        if (ty == 0) {
+            float bm = sm_m[0][tx];
+            float bl = sm_l[0][tx];
+            #pragma unroll
+            for (int k = 1; k < 8; ++k) {
+                float km = sm_m[k][tx];
+                float kl = sm_l[k][tx];
+                if (isnan(bm) || isnan(km) || isnan(bl) || isnan(kl)) {
+                    bm = CUDART_NAN_F;
+                    bl = CUDART_NAN_F;
+                } else if (kl == 0.0f) {
+                    // strip k had no finite elements
+                } else if (bl == 0.0f) {
+                    bm = km;
+                    bl = kl;
+                } else if (km > bm) {
+                    bl = bl * ::expf(bm - km) + kl;
+                    bm = km;
+                } else if (km == bm) {
+                    bl += kl;
+                } else {
+                    bl += kl * ::expf(km - bm);
+                }
+            }
+            row_max[tx] = bm;
+            row_scale[tx] = IS_LOG ? ::logf(bl) : (1.0f / bl);
+        }
+        __syncthreads();
+
+        const float rm = row_max[tx];
+        const float rs = row_scale[tx];
+        const int64_t b_out_base = b * R;
+        for (int64_t c_tile = 0; c_tile < width; c_tile += 32) {
+            #pragma unroll
+            for (int k = 0; k < 32; k += 8) {
+                const int c_local = k + ty;
+                const int64_t c = c_tile + c_local;
+                if (r < R && c < width) {
+                    float v = load_elem_f32<DTYPE>(xp, row_in_base + c * inner_stride);
+                    float d = v - rm;
+                    tile[tx][c_local] = IS_LOG ? (d - rs) : (::expf(d) * rs);
+                }
+            }
+            __syncthreads();
+            const int64_t c_out = c_tile + tx;
+            if (c_out < width) {
+                #pragma unroll
+                for (int k = 0; k < 32; k += 8) {
+                    const int r_local = k + ty;
+                    const int64_t r_out = r_base + r_local;
+                    if (r_out < R) {
+                        store_elem_f32<DTYPE>(yp, (b_out_base + r_out) * width + c_out, tile[r_local][tx]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+template <int DTYPE>
+static void dispatch_softmax_strided(
+    const void* x, void* y, const FastStridedLayout& outer_layout,
+    int64_t rows, int64_t width, int64_t inner_stride, int is_log
+) {
+    if (inner_stride == 1) {
+        FastStridedDesc outer_desc = make_strided_desc(outer_layout, rows);
+        if constexpr (DTYPE == 0) {
+            if (width <= 1024 && (width & 3) == 0 && rows >= 8
+                    && is_aligned16(x) && is_aligned16(y)
+                    && outer_strides_aligned(outer_layout, 4)) {
+                int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
+                const float* xf = static_cast<const float*>(x);
+                float* yf = static_cast<float*>(y);
+                int per4 = static_cast<int>(((width >> 2) + 31) >> 5);
+                if (per4 <= 1) {
+                    if (is_log) k_softmax_warp_f32_vec4_strided<1, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(xf, yf, outer_desc, rows, width);
+                    else        k_softmax_warp_f32_vec4_strided<0, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(xf, yf, outer_desc, rows, width);
+                } else if (per4 == 2) {
+                    if (is_log) k_softmax_warp_f32_vec4_strided<1, 2><<<blocks, 256, 0, cudaStreamPerThread>>>(xf, yf, outer_desc, rows, width);
+                    else        k_softmax_warp_f32_vec4_strided<0, 2><<<blocks, 256, 0, cudaStreamPerThread>>>(xf, yf, outer_desc, rows, width);
+                } else if (per4 <= 4) {
+                    if (is_log) k_softmax_warp_f32_vec4_strided<1, 4><<<blocks, 256, 0, cudaStreamPerThread>>>(xf, yf, outer_desc, rows, width);
+                    else        k_softmax_warp_f32_vec4_strided<0, 4><<<blocks, 256, 0, cudaStreamPerThread>>>(xf, yf, outer_desc, rows, width);
+                } else {
+                    if (is_log) k_softmax_warp_f32_vec4_strided<1, 8><<<blocks, 256, 0, cudaStreamPerThread>>>(xf, yf, outer_desc, rows, width);
+                    else        k_softmax_warp_f32_vec4_strided<0, 8><<<blocks, 256, 0, cudaStreamPerThread>>>(xf, yf, outer_desc, rows, width);
+                }
+                return;
+            }
+        } else {
+            constexpr bool IS_BF16 = (DTYPE == 2);
+            if (width <= 1024 && (width & 7) == 0 && rows >= 8
+                    && is_aligned16(x) && is_aligned16(y)
+                    && outer_strides_aligned(outer_layout, 8)) {
+                int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
+                const uint16_t* xh = static_cast<const uint16_t*>(x);
+                uint16_t* yh = static_cast<uint16_t*>(y);
+                int per8 = static_cast<int>(((width >> 3) + 31) >> 5);
+                if (per8 <= 1) {
+                    if (is_log) k_softmax_warp_16f_vec8_strided<IS_BF16, 1, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(xh, yh, outer_desc, rows, width);
+                    else        k_softmax_warp_16f_vec8_strided<IS_BF16, 0, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(xh, yh, outer_desc, rows, width);
+                } else if (per8 == 2) {
+                    if (is_log) k_softmax_warp_16f_vec8_strided<IS_BF16, 1, 2><<<blocks, 256, 0, cudaStreamPerThread>>>(xh, yh, outer_desc, rows, width);
+                    else        k_softmax_warp_16f_vec8_strided<IS_BF16, 0, 2><<<blocks, 256, 0, cudaStreamPerThread>>>(xh, yh, outer_desc, rows, width);
+                } else {
+                    if (is_log) k_softmax_warp_16f_vec8_strided<IS_BF16, 1, 4><<<blocks, 256, 0, cudaStreamPerThread>>>(xh, yh, outer_desc, rows, width);
+                    else        k_softmax_warp_16f_vec8_strided<IS_BF16, 0, 4><<<blocks, 256, 0, cudaStreamPerThread>>>(xh, yh, outer_desc, rows, width);
+                }
+                return;
+            }
+        }
+        if (width <= 512 && rows >= 8) {
+            int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
+            if (is_log) k_softmax_warp_strided<DTYPE, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, y, outer_desc, rows, width, 1);
+            else        k_softmax_warp_strided<DTYPE, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, y, outer_desc, rows, width, 1);
+        } else {
+            int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+            if (is_log) k_softmax_block_strided<DTYPE, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, y, outer_desc, rows, width, 1);
+            else        k_softmax_block_strided<DTYPE, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, y, outer_desc, rows, width, 1);
+        }
+        return;
+    }
+
+    if (outer_layout.ndim >= 1
+            && outer_layout.stride[outer_layout.ndim - 1] == 1
+            && outer_layout.shape[outer_layout.ndim - 1] >= 4) {
+        int64_t R = outer_layout.shape[outer_layout.ndim - 1];
+        int64_t B = rows / R;
+        FastStridedLayout batch_layout{};
+        batch_layout.ndim = outer_layout.ndim - 1;
+        for (int i = 0; i < batch_layout.ndim; ++i) {
+            batch_layout.shape[i] = outer_layout.shape[i];
+            batch_layout.stride[i] = outer_layout.stride[i];
+        }
+        FastStridedDesc batch_desc = make_strided_desc(batch_layout, B);
+        int64_t total_tiles = B * ((R + 31) >> 5);
+        int blocks = static_cast<int>(std::min<int64_t>(total_tiles, 65535));
+        if (blocks < 1) blocks = 1;
+        dim3 threads(32, 8);
+        if (is_log) k_softmax_transpose_tiled<DTYPE, 1><<<blocks, threads, 0, cudaStreamPerThread>>>(x, y, batch_desc, B, R, width, inner_stride);
+        else        k_softmax_transpose_tiled<DTYPE, 0><<<blocks, threads, 0, cudaStreamPerThread>>>(x, y, batch_desc, B, R, width, inner_stride);
+        return;
+    }
+
+    FastStridedDesc outer_desc = make_strided_desc(outer_layout, rows);
+    if (width <= 512 && rows >= 8) {
+        int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
+        if (is_log) k_softmax_warp_strided<DTYPE, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, y, outer_desc, rows, width, inner_stride);
+        else        k_softmax_warp_strided<DTYPE, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, y, outer_desc, rows, width, inner_stride);
+    } else {
+        int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+        if (is_log) k_softmax_block_strided<DTYPE, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, y, outer_desc, rows, width, inner_stride);
+        else        k_softmax_block_strided<DTYPE, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, y, outer_desc, rows, width, inner_stride);
+    }
+}
+
+// ---- Strided Softmax / LogSoftmax Backward ----
+template <int DTYPE, int IS_LOG>
+__global__ __launch_bounds__(256) void k_softmax_bwd_warp_strided_inner1(
+    const void* __restrict__ yp, const void* __restrict__ dyp, void* __restrict__ dxp,
+    FastStridedDesc y_desc, FastStridedDesc dy_desc,
+    int64_t rows, int64_t width, int vec4_ok
+) {
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int wpb = blockDim.x >> 5;
+    const int64_t total_w = static_cast<int64_t>(gridDim.x) * wpb;
+    for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < rows; row += total_w) {
+        const int64_t y_base = strided_offset(row, y_desc);
+        const int64_t dy_base = strided_offset(row, dy_desc);
+        const int64_t dx_base = row * width;
+        float acc = 0.0f;
+        if constexpr (DTYPE == 0) {
+            if (vec4_ok) {
+                const float4* y4 = reinterpret_cast<const float4*>(static_cast<const float*>(yp) + y_base);
+                const float4* dy4 = reinterpret_cast<const float4*>(static_cast<const float*>(dyp) + dy_base);
+                int64_t w4 = width >> 2;
+                for (int64_t j = lane; j < w4; j += 32) {
+                    float4 d = dy4[j];
+                    if constexpr (IS_LOG) {
+                        acc += (d.x + d.y) + (d.z + d.w);
+                    } else {
+                        float4 y = y4[j];
+                        acc = ::fmaf(d.x, y.x, ::fmaf(d.y, y.y, ::fmaf(d.z, y.z, ::fmaf(d.w, y.w, acc))));
+                    }
+                }
+            } else {
+                const float* y = static_cast<const float*>(yp) + y_base;
+                const float* dy = static_cast<const float*>(dyp) + dy_base;
+                for (int64_t j = lane; j < width; j += 32) {
+                    acc = IS_LOG ? (acc + dy[j]) : ::fmaf(dy[j], y[j], acc);
+                }
+            }
+        } else {
+            for (int64_t j = lane; j < width; j += 32) {
+                float d = load_elem_f32<DTYPE>(dyp, dy_base + j);
+                acc = IS_LOG ? (acc + d) : ::fmaf(d, load_elem_f32<DTYPE>(yp, y_base + j), acc);
+            }
+        }
+        acc = warp_allsum_f32(acc);
+        if constexpr (DTYPE == 0) {
+            if (vec4_ok && is_aligned16(dxp)) {
+                const float4* y4 = reinterpret_cast<const float4*>(static_cast<const float*>(yp) + y_base);
+                const float4* dy4 = reinterpret_cast<const float4*>(static_cast<const float*>(dyp) + dy_base);
+                float4* dx4 = reinterpret_cast<float4*>(static_cast<float*>(dxp) + dx_base);
+                int64_t w4 = width >> 2;
+                for (int64_t j = lane; j < w4; j += 32) {
+                    float4 y = y4[j];
+                    float4 d = dy4[j];
+                    if constexpr (IS_LOG) {
+                        dx4[j] = make_float4(
+                            d.x - ::expf(y.x) * acc, d.y - ::expf(y.y) * acc,
+                            d.z - ::expf(y.z) * acc, d.w - ::expf(y.w) * acc);
+                    } else {
+                        dx4[j] = make_float4(
+                            y.x * (d.x - acc), y.y * (d.y - acc),
+                            y.z * (d.z - acc), y.w * (d.w - acc));
+                    }
+                }
+            } else {
+                const float* y = static_cast<const float*>(yp) + y_base;
+                const float* dy = static_cast<const float*>(dyp) + dy_base;
+                float* dx = static_cast<float*>(dxp) + dx_base;
+                for (int64_t j = lane; j < width; j += 32) {
+                    dx[j] = IS_LOG ? (dy[j] - ::expf(y[j]) * acc) : (y[j] * (dy[j] - acc));
+                }
+            }
+        } else {
+            for (int64_t j = lane; j < width; j += 32) {
+                float y = load_elem_f32<DTYPE>(yp, y_base + j);
+                float d = load_elem_f32<DTYPE>(dyp, dy_base + j);
+                float out_v = IS_LOG ? (d - ::expf(y) * acc) : (y * (d - acc));
+                store_elem_f32<DTYPE>(dxp, dx_base + j, out_v);
+            }
+        }
+    }
+}
+
+template <int DTYPE, int IS_LOG>
+__global__ __launch_bounds__(256) void k_softmax_bwd_warp_strided_gen(
+    const void* __restrict__ yp, const void* __restrict__ dyp, void* __restrict__ dxp,
+    FastStridedDesc y_desc, int64_t y_inner_stride,
+    FastStridedDesc dy_desc, int64_t dy_inner_stride,
+    int64_t rows, int64_t width
+) {
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int wpb = blockDim.x >> 5;
+    const int64_t total_w = static_cast<int64_t>(gridDim.x) * wpb;
+    for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < rows; row += total_w) {
+        const int64_t y_base = strided_offset(row, y_desc);
+        const int64_t dy_base = strided_offset(row, dy_desc);
+        const int64_t dx_base = row * width;
+        float acc = 0.0f;
+        for (int64_t j = lane; j < width; j += 32) {
+            float d = load_elem_f32<DTYPE>(dyp, dy_base + j * dy_inner_stride);
+            acc = IS_LOG ? (acc + d) : ::fmaf(d, load_elem_f32<DTYPE>(yp, y_base + j * y_inner_stride), acc);
+        }
+        acc = warp_allsum_f32(acc);
+        for (int64_t j = lane; j < width; j += 32) {
+            float y = load_elem_f32<DTYPE>(yp, y_base + j * y_inner_stride);
+            float d = load_elem_f32<DTYPE>(dyp, dy_base + j * dy_inner_stride);
+            float out_v = IS_LOG ? (d - ::expf(y) * acc) : (y * (d - acc));
+            store_elem_f32<DTYPE>(dxp, dx_base + j, out_v);
+        }
+    }
+}
+
+template <int DTYPE, int IS_LOG>
+__global__ void k_softmax_bwd_block_strided(
+    const void* __restrict__ yp, const void* __restrict__ dyp, void* __restrict__ dxp,
+    FastStridedDesc y_desc, int64_t y_inner_stride,
+    FastStridedDesc dy_desc, int64_t dy_inner_stride,
+    int64_t rows, int64_t width
+) {
+    __shared__ float s[8];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const int64_t y_base = strided_offset(row, y_desc);
+        const int64_t dy_base = strided_offset(row, dy_desc);
+        const int64_t dx_base = row * width;
+        float acc = 0.0f;
+        for (int64_t j = tid; j < width; j += 256) {
+            float d = load_elem_f32<DTYPE>(dyp, dy_base + j * dy_inner_stride);
+            acc = IS_LOG ? (acc + d) : ::fmaf(d, load_elem_f32<DTYPE>(yp, y_base + j * y_inner_stride), acc);
+        }
+        acc = warp_allsum_f32(acc);
+        if (lane == 0) s[wid] = acc;
+        __syncthreads();
+        if (wid == 0) {
+            float v = (lane < 8) ? s[lane] : 0.0f;
+            v = warp_allsum_f32(v);
+            if (lane == 0) s[0] = v;
+        }
+        __syncthreads();
+        float row_acc = s[0];
+        for (int64_t j = tid; j < width; j += 256) {
+            float y = load_elem_f32<DTYPE>(yp, y_base + j * y_inner_stride);
+            float d = load_elem_f32<DTYPE>(dyp, dy_base + j * dy_inner_stride);
+            float out_v = IS_LOG ? (d - ::expf(y) * row_acc) : (y * (d - row_acc));
+            store_elem_f32<DTYPE>(dxp, dx_base + j, out_v);
+        }
+        __syncthreads();
+    }
+}
+
+template <int DTYPE, int IS_LOG, bool Y_TRANS, bool DY_TRANS>
+__global__ __launch_bounds__(256) void k_softmax_bwd_transpose_tiled(
+    const void* __restrict__ yp, const void* __restrict__ dyp, void* __restrict__ dxp,
+    FastStridedDesc y_batch_desc, int64_t y_row_s, int64_t y_col_s,
+    FastStridedDesc dy_batch_desc, int64_t dy_row_s, int64_t dy_col_s,
+    int64_t B, int64_t R, int64_t width
+) {
+    __shared__ float tile_y[32][33];
+    __shared__ float tile_dy[32][33];
+    __shared__ float sm_acc[8][33];
+    __shared__ float row_acc[32];
+
+    const int tx = threadIdx.x; // 0..31
+    const int ty = threadIdx.y; // 0..7
+    const int64_t tiles_r = (R + 31) >> 5;
+    const int64_t total_tiles = B * tiles_r;
+
+    for (int64_t tile_id = blockIdx.x; tile_id < total_tiles; tile_id += gridDim.x) {
+        const int64_t b = tile_id / tiles_r;
+        const int64_t r_base = (tile_id - b * tiles_r) << 5;
+        const int64_t y_b_off = strided_offset(b, y_batch_desc);
+        const int64_t dy_b_off = strided_offset(b, dy_batch_desc);
+
+        // Pass 1: accumulate per-row dot product / sum of dy
+        float acc = 0.0f;
+        for (int64_t c_tile = 0; c_tile < width; c_tile += 32) {
+            #pragma unroll
+            for (int k = 0; k < 32; k += 8) {
+                const int idx_k = k + ty;
+                if constexpr (DY_TRANS) {
+                    const int64_t r = r_base + tx;
+                    const int64_t c = c_tile + idx_k;
+                    if (r < R && c < width) {
+                        tile_dy[tx][idx_k] = load_elem_f32<DTYPE>(dyp, dy_b_off + r + c * dy_col_s);
+                    }
+                } else {
+                    const int64_t r = r_base + idx_k;
+                    const int64_t c = c_tile + tx;
+                    if (r < R && c < width) {
+                        tile_dy[idx_k][tx] = load_elem_f32<DTYPE>(dyp, dy_b_off + r * dy_row_s + c);
+                    }
+                }
+                if constexpr (!IS_LOG) {
+                    if constexpr (Y_TRANS) {
+                        const int64_t r = r_base + tx;
+                        const int64_t c = c_tile + idx_k;
+                        if (r < R && c < width) {
+                            tile_y[tx][idx_k] = load_elem_f32<DTYPE>(yp, y_b_off + r + c * y_col_s);
+                        }
+                    } else {
+                        const int64_t r = r_base + idx_k;
+                        const int64_t c = c_tile + tx;
+                        if (r < R && c < width) {
+                            tile_y[idx_k][tx] = load_elem_f32<DTYPE>(yp, y_b_off + r * y_row_s + c);
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+            const int64_t r = r_base + tx;
+            if (r < R) {
+                #pragma unroll
+                for (int k = 0; k < 32; k += 8) {
+                    const int c_local = k + ty;
+                    if (c_tile + c_local < width) {
+                        float dv = tile_dy[tx][c_local];
+                        acc = IS_LOG ? (acc + dv) : ::fmaf(dv, tile_y[tx][c_local], acc);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        sm_acc[ty][tx] = acc;
+        __syncthreads();
+        if (ty == 0) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) sum += sm_acc[k][tx];
+            row_acc[tx] = sum;
+        }
+        __syncthreads();
+
+        // Pass 2: compute dx and write coalesced
+        const int64_t b_out_base = b * R;
+        for (int64_t c_tile = 0; c_tile < width; c_tile += 32) {
+            #pragma unroll
+            for (int k = 0; k < 32; k += 8) {
+                const int idx_k = k + ty;
+                if constexpr (DY_TRANS) {
+                    const int64_t r = r_base + tx;
+                    const int64_t c = c_tile + idx_k;
+                    if (r < R && c < width) {
+                        tile_dy[tx][idx_k] = load_elem_f32<DTYPE>(dyp, dy_b_off + r + c * dy_col_s);
+                    }
+                } else {
+                    const int64_t r = r_base + idx_k;
+                    const int64_t c = c_tile + tx;
+                    if (r < R && c < width) {
+                        tile_dy[idx_k][tx] = load_elem_f32<DTYPE>(dyp, dy_b_off + r * dy_row_s + c);
+                    }
+                }
+                if constexpr (Y_TRANS) {
+                    const int64_t r = r_base + tx;
+                    const int64_t c = c_tile + idx_k;
+                    if (r < R && c < width) {
+                        tile_y[tx][idx_k] = load_elem_f32<DTYPE>(yp, y_b_off + r + c * y_col_s);
+                    }
+                } else {
+                    const int64_t r = r_base + idx_k;
+                    const int64_t c = c_tile + tx;
+                    if (r < R && c < width) {
+                        tile_y[idx_k][tx] = load_elem_f32<DTYPE>(yp, y_b_off + r * y_row_s + c);
+                    }
+                }
+            }
+            __syncthreads();
+            const int64_t c_out = c_tile + tx;
+            if (c_out < width) {
+                #pragma unroll
+                for (int k = 0; k < 32; k += 8) {
+                    const int r_local = k + ty;
+                    const int64_t r_out = r_base + r_local;
+                    if (r_out < R) {
+                        float yv = tile_y[r_local][tx];
+                        float dv = tile_dy[r_local][tx];
+                        float ra = row_acc[r_local];
+                        float out_v = IS_LOG ? (dv - ::expf(yv) * ra) : (yv * (dv - ra));
+                        store_elem_f32<DTYPE>(dxp, (b_out_base + r_out) * width + c_out, out_v);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+static FastStridedLayout coalesce_1tensor_outer(
+    int ndim, const int64_t* shape, const int64_t* strides
+) {
+    FastStridedLayout layout{};
+    layout.ndim = 0;
+    for (int i = 0; i < ndim; ++i) {
+        int64_t sz = shape[i];
+        int64_t st = strides[i];
+        if (sz <= 1) continue;
+        if (layout.ndim > 0) {
+            int prev = layout.ndim - 1;
+            if (layout.stride[prev] == st * sz) {
+                layout.shape[prev] *= sz;
+                layout.stride[prev] = st;
+                continue;
+            }
+        }
+        layout.shape[layout.ndim] = sz;
+        layout.stride[layout.ndim] = st;
+        layout.ndim++;
+    }
+    return layout;
+}
+
+template <int DTYPE>
+static void dispatch_softmax_bwd_strided(
+    const void* y, const void* dy, void* dx,
+    int outer_ndim, const int64_t* outer_shape,
+    const int64_t* y_outer_strides, int64_t y_inner_stride,
+    const int64_t* dy_outer_strides, int64_t dy_inner_stride,
+    int64_t rows, int64_t width, int is_log
+) {
+    if (y_inner_stride == 1 && dy_inner_stride == 1) {
+        FastStridedLayout y_layout = coalesce_1tensor_outer(outer_ndim, outer_shape, y_outer_strides);
+        FastStridedLayout dy_layout = coalesce_1tensor_outer(outer_ndim, outer_shape, dy_outer_strides);
+        FastStridedDesc y_desc = make_strided_desc(y_layout, rows);
+        FastStridedDesc dy_desc = make_strided_desc(dy_layout, rows);
+        if (width <= 1024 && rows >= 8) {
+            int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
+            int vec4_ok = (DTYPE == 0 && (width & 3) == 0
+                && is_aligned16(y) && is_aligned16(dy)
+                && outer_strides_aligned(y_layout, 4)
+                && outer_strides_aligned(dy_layout, 4)) ? 1 : 0;
+            if (is_log) k_softmax_bwd_warp_strided_inner1<DTYPE, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(y, dy, dx, y_desc, dy_desc, rows, width, vec4_ok);
+            else        k_softmax_bwd_warp_strided_inner1<DTYPE, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(y, dy, dx, y_desc, dy_desc, rows, width, vec4_ok);
+        } else {
+            int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+            if (is_log) k_softmax_bwd_block_strided<DTYPE, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(y, dy, dx, y_desc, 1, dy_desc, 1, rows, width);
+            else        k_softmax_bwd_block_strided<DTYPE, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(y, dy, dx, y_desc, 1, dy_desc, 1, rows, width);
+        }
+        return;
+    }
+
+    if (outer_ndim >= 1 && outer_shape[outer_ndim - 1] >= 4) {
+        int64_t y_row_s = y_outer_strides[outer_ndim - 1];
+        int64_t dy_row_s = dy_outer_strides[outer_ndim - 1];
+        if ((y_inner_stride == 1 || y_row_s == 1) && (dy_inner_stride == 1 || dy_row_s == 1)) {
+            int64_t R = outer_shape[outer_ndim - 1];
+            int64_t B = rows / R;
+            FastStridedLayout y_bl = coalesce_1tensor_outer(outer_ndim - 1, outer_shape, y_outer_strides);
+            FastStridedLayout dy_bl = coalesce_1tensor_outer(outer_ndim - 1, outer_shape, dy_outer_strides);
+            FastStridedDesc y_bd = make_strided_desc(y_bl, B);
+            FastStridedDesc dy_bd = make_strided_desc(dy_bl, B);
+            int64_t total_tiles = B * ((R + 31) >> 5);
+            int blocks = static_cast<int>(std::min<int64_t>(total_tiles, 65535));
+            if (blocks < 1) blocks = 1;
+            dim3 threads(32, 8);
+            bool y_tr = (y_inner_stride != 1);
+            bool dy_tr = (dy_inner_stride != 1);
+            if (!y_tr && dy_tr) {
+                if (is_log) k_softmax_bwd_transpose_tiled<DTYPE, 1, false, true><<<blocks, threads, 0, cudaStreamPerThread>>>(y, dy, dx, y_bd, y_row_s, y_inner_stride, dy_bd, dy_row_s, dy_inner_stride, B, R, width);
+                else        k_softmax_bwd_transpose_tiled<DTYPE, 0, false, true><<<blocks, threads, 0, cudaStreamPerThread>>>(y, dy, dx, y_bd, y_row_s, y_inner_stride, dy_bd, dy_row_s, dy_inner_stride, B, R, width);
+            } else if (y_tr && !dy_tr) {
+                if (is_log) k_softmax_bwd_transpose_tiled<DTYPE, 1, true, false><<<blocks, threads, 0, cudaStreamPerThread>>>(y, dy, dx, y_bd, y_row_s, y_inner_stride, dy_bd, dy_row_s, dy_inner_stride, B, R, width);
+                else        k_softmax_bwd_transpose_tiled<DTYPE, 0, true, false><<<blocks, threads, 0, cudaStreamPerThread>>>(y, dy, dx, y_bd, y_row_s, y_inner_stride, dy_bd, dy_row_s, dy_inner_stride, B, R, width);
+            } else {
+                if (is_log) k_softmax_bwd_transpose_tiled<DTYPE, 1, true, true><<<blocks, threads, 0, cudaStreamPerThread>>>(y, dy, dx, y_bd, y_row_s, y_inner_stride, dy_bd, dy_row_s, dy_inner_stride, B, R, width);
+                else        k_softmax_bwd_transpose_tiled<DTYPE, 0, true, true><<<blocks, threads, 0, cudaStreamPerThread>>>(y, dy, dx, y_bd, y_row_s, y_inner_stride, dy_bd, dy_row_s, dy_inner_stride, B, R, width);
+            }
+            return;
+        }
+    }
+
+    FastStridedLayout y_layout = coalesce_1tensor_outer(outer_ndim, outer_shape, y_outer_strides);
+    FastStridedLayout dy_layout = coalesce_1tensor_outer(outer_ndim, outer_shape, dy_outer_strides);
+    FastStridedDesc y_desc = make_strided_desc(y_layout, rows);
+    FastStridedDesc dy_desc = make_strided_desc(dy_layout, rows);
+    if (width <= 1024 && rows >= 8) {
+        int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
+        if (is_log) k_softmax_bwd_warp_strided_gen<DTYPE, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(y, dy, dx, y_desc, y_inner_stride, dy_desc, dy_inner_stride, rows, width);
+        else        k_softmax_bwd_warp_strided_gen<DTYPE, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(y, dy, dx, y_desc, y_inner_stride, dy_desc, dy_inner_stride, rows, width);
+    } else {
+        int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+        if (is_log) k_softmax_bwd_block_strided<DTYPE, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(y, dy, dx, y_desc, y_inner_stride, dy_desc, dy_inner_stride, rows, width);
+        else        k_softmax_bwd_block_strided<DTYPE, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(y, dy, dx, y_desc, y_inner_stride, dy_desc, dy_inner_stride, rows, width);
+    }
+}
+
 // ---- Pointwise Losses (smooth_l1, huber, bce, mse, l1, kl_div, bce_with_logits) ----
 template <int KIND>
 __device__ __forceinline__ float eval_pointwise_loss(float x, float t, float param) {
@@ -747,6 +1609,32 @@ void cuda_fast_softmax_bwd(
     if (dtype_id == 0)      dispatch_softmax_bwd<0>(y, dy, dx, rows, width, is_log);
     else if (dtype_id == 1) dispatch_softmax_bwd<1>(y, dy, dx, rows, width, is_log);
     else if (dtype_id == 2) dispatch_softmax_bwd<2>(y, dy, dx, rows, width, is_log);
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_fast_softmax_strided(
+    const void* x, void* y,
+    const FastStridedLayout& outer_layout, int64_t rows, int64_t width,
+    int64_t inner_stride, int is_log, int dtype_id
+) {
+    if (rows <= 0 || width <= 0) return;
+    if (dtype_id == 0)      dispatch_softmax_strided<0>(x, y, outer_layout, rows, width, inner_stride, is_log);
+    else if (dtype_id == 1) dispatch_softmax_strided<1>(x, y, outer_layout, rows, width, inner_stride, is_log);
+    else if (dtype_id == 2) dispatch_softmax_strided<2>(x, y, outer_layout, rows, width, inner_stride, is_log);
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_fast_softmax_bwd_strided(
+    const void* y, const void* dy, void* dx,
+    int outer_ndim, const int64_t* outer_shape,
+    const int64_t* y_outer_strides, int64_t y_inner_stride,
+    const int64_t* dy_outer_strides, int64_t dy_inner_stride,
+    int64_t rows, int64_t width, int is_log, int dtype_id
+) {
+    if (rows <= 0 || width <= 0) return;
+    if (dtype_id == 0)      dispatch_softmax_bwd_strided<0>(y, dy, dx, outer_ndim, outer_shape, y_outer_strides, y_inner_stride, dy_outer_strides, dy_inner_stride, rows, width, is_log);
+    else if (dtype_id == 1) dispatch_softmax_bwd_strided<1>(y, dy, dx, outer_ndim, outer_shape, y_outer_strides, y_inner_stride, dy_outer_strides, dy_inner_stride, rows, width, is_log);
+    else if (dtype_id == 2) dispatch_softmax_bwd_strided<2>(y, dy, dx, outer_ndim, outer_shape, y_outer_strides, y_inner_stride, dy_outer_strides, dy_inner_stride, rows, width, is_log);
     checkCudaErrors(cudaGetLastError());
 }
 

@@ -13,6 +13,7 @@ namespace jittor {
 // mode: 0=gather(x, dim, idx), 1=index_select(x, dim, idx), 2=take(x, idx)
 struct FastGatherOp : Op {
     JT_DECLARE_NODE_POOL()
+    static constexpr bool accepts_storage_strides = true;
     Var* x;
     Var* idx;
     Var* out;

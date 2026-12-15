@@ -12,6 +12,14 @@ namespace jittor {
 
 struct IndexFault;
 
+static constexpr int kFastOpMaxDims = 8;
+
+struct FastStridedLayout {
+    int ndim;
+    int64_t shape[kFastOpMaxDims];
+    int64_t stride[kFastOpMaxDims];
+};
+
 enum class FastUnaryOp : int {
     Exp = 0,
     Log = 1,
@@ -425,6 +433,18 @@ EXTERN_LIB void cuda_fast_softmax_bwd(
     const void* y, const void* dy, void* dx,
     int64_t rows, int64_t width, int is_log, int dtype_id);
 
+EXTERN_LIB void cuda_fast_softmax_strided(
+    const void* x, void* y,
+    const FastStridedLayout& outer_layout, int64_t rows, int64_t width,
+    int64_t inner_stride, int is_log, int dtype_id);
+
+EXTERN_LIB void cuda_fast_softmax_bwd_strided(
+    const void* y, const void* dy, void* dx,
+    int outer_ndim, const int64_t* outer_shape,
+    const int64_t* y_outer_strides, int64_t y_inner_stride,
+    const int64_t* dy_outer_strides, int64_t dy_inner_stride,
+    int64_t rows, int64_t width, int is_log, int dtype_id);
+
 // Pointwise losses:
 // loss_kind: 0=smooth_l1(beta), 1=huber(delta), 2=bce, 3=mse, 4=l1,
 //            5=kl_div(log_target=0), 6=kl_div(log_target=1), 7=bce_with_logits
@@ -530,6 +550,44 @@ EXTERN_LIB void cuda_fast_take(
     const void* x, const void* idx, void* out,
     int64_t x_num, int64_t idx_num, int idx_is_i64, int elem_bytes,
     IndexFault* fault = nullptr);
+
+EXTERN_LIB void cuda_fast_gather_strided(
+    const void* x, const void* idx, void* out,
+    int ndim, int dim, const int64_t* out_shape,
+    const int64_t* x_strides, const int64_t* idx_strides,
+    int64_t x_dim, int idx_is_i64, int elem_bytes,
+    int orig_dim = 0, IndexFault* fault = nullptr);
+
+EXTERN_LIB void cuda_fast_index_select_strided(
+    const void* x, const void* idx, void* out,
+    int ndim, int dim, const int64_t* out_shape,
+    const int64_t* x_strides, int64_t idx_stride,
+    int64_t x_dim, int idx_is_i64, int elem_bytes,
+    int orig_dim = 0, IndexFault* fault = nullptr);
+
+EXTERN_LIB void cuda_fast_take_strided(
+    const void* x, const void* idx, void* out,
+    const FastStridedLayout& x_layout, int x_is_contig, int64_t x_num,
+    const FastStridedLayout& idx_layout, int idx_is_contig, int64_t idx_num,
+    int idx_is_i64, int elem_bytes, IndexFault* fault = nullptr);
+
+EXTERN_LIB void cuda_fast_scatter_strided(
+    const void* x, const FastStridedLayout* x_layout, int x_is_contig,
+    const void* idx, const void* src, void* out,
+    int64_t x_bytes, int ndim, int dim,
+    const int64_t* src_shape, const int64_t* out_strides,
+    const int64_t* idx_strides, const int64_t* src_strides,
+    int64_t x_dim, int idx_is_i64, int is_add, int dtype_id,
+    int orig_dim = 0, IndexFault* fault = nullptr);
+
+EXTERN_LIB void cuda_fast_index_add_strided(
+    const void* x, const FastStridedLayout* x_layout, int x_is_contig,
+    const void* idx, const void* src, void* out,
+    int64_t x_bytes, int ndim, int dim,
+    const int64_t* src_shape, const int64_t* out_strides,
+    int64_t idx_stride, const int64_t* src_strides,
+    int64_t x_dim, int idx_is_i64, double alpha, int dtype_id,
+    int orig_dim = 0, IndexFault* fault = nullptr);
 
 EXTERN_LIB void cuda_fast_masked_fill(
     const void* x, const uint8_t* mask, void* out,

@@ -16,6 +16,7 @@ namespace jittor {
 // already have been released.
 struct FastScatterOp : Op {
     JT_DECLARE_NODE_POOL()
+    static constexpr bool accepts_storage_strides = true;
     Var* x;
     Var* idx;
     Var* src;
