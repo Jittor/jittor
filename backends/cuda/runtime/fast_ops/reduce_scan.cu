@@ -496,9 +496,16 @@ __device__ __forceinline__ uint64_t warp_allsum_u64(uint64_t v) {
     return static_cast<uint64_t>(uv);
 }
 
-// Cold FP64 recompute helpers invoked ONLY when fast FP32 accumulation produces
-// a non-finite result (NaN / +-inf), guaranteeing zero hot-path overhead while
-// preventing false overflow on extreme finite cancellations and large-value means.
+// Conditional cold FP64 recompute helpers triggered only when fast FP32
+// accumulation produces a non-finite result (NaN / +-inf), avoiding extra work
+// on finite rows/columns while preventing false overflow on extreme finite
+// cancellations and large-value means.
+template <int DTYPE, bool OUT_F32>
+__device__ __forceinline__ void store_reduce_out(void* out, int64_t idx, float val) {
+    if constexpr (OUT_F32) static_cast<float*>(out)[idx] = val;
+    else store_elem_f32<DTYPE>(out, idx, val);
+}
+
 template <int DTYPE, int OP>
 __device__ __forceinline__ float recompute_row_sum_or_mean_f64(
     const void* __restrict__ xp, int64_t base, int64_t width
@@ -708,7 +715,7 @@ __device__ __forceinline__ float row_exp_sum_f32(
     return s;
 }
 
-template <int DTYPE, int OP>
+template <int DTYPE, int OP, bool OUT_F32 = false>
 __global__ __launch_bounds__(256) void k_reduce_fp_warp(
     const void* __restrict__ xp, void* __restrict__ out, int64_t rows, int64_t width
 ) {
@@ -727,29 +734,29 @@ __global__ __launch_bounds__(256) void k_reduce_fp_warp(
                 } else if constexpr (OP == 1) {
                     acc /= static_cast<float>(width);
                 }
-                store_elem_f32<DTYPE>(out, row, acc);
+                store_reduce_out<DTYPE, OUT_F32>(out, row, acc);
             }
         } else if constexpr (OP == 2) {
             float m = row_minmax_f32<DTYPE, false, 32>(xp, base, width, lane);
             m = warp_allmax_fast_f32(m);
-            if (lane == 0) store_elem_f32<DTYPE>(out, row, m);
+            if (lane == 0) store_reduce_out<DTYPE, OUT_F32>(out, row, m);
         } else if constexpr (OP == 3) {
             float m = row_minmax_f32<DTYPE, true, 32>(xp, base, width, lane);
             m = warp_allmin_fast_f32(m);
-            if (lane == 0) store_elem_f32<DTYPE>(out, row, m);
+            if (lane == 0) store_reduce_out<DTYPE, OUT_F32>(out, row, m);
         } else {
             float m = row_minmax_f32<DTYPE, false, 32>(xp, base, width, lane);
             m = warp_allmax_fast_f32(m);
             float shift = isinf(m) ? 0.0f : m;
             float s = row_exp_sum_f32<DTYPE, 32>(xp, base, width, shift, lane);
             s = warp_allsum_f32(s);
-            if (lane == 0) store_elem_f32<DTYPE>(out, row, shift + ::logf(s));
+            if (lane == 0) store_reduce_out<DTYPE, OUT_F32>(out, row, shift + ::logf(s));
         }
     }
 }
 
-template <int DTYPE, int OP, int BLOCK_THREADS>
-__global__ __launch_bounds__(BLOCK_THREADS) void k_reduce_fp_block(
+template <int DTYPE, int OP, int BLOCK_THREADS, bool OUT_F32 = false>
+__global__ __launch_bounds__(BLOCK_THREADS, (BLOCK_THREADS == 512 ? 2 : 1)) void k_reduce_fp_block(
     const void* __restrict__ xp, void* __restrict__ out, int64_t rows, int64_t width
 ) {
     constexpr int NUM_WARPS = BLOCK_THREADS >> 5;
@@ -774,7 +781,7 @@ __global__ __launch_bounds__(BLOCK_THREADS) void k_reduce_fp_block(
                     } else if constexpr (OP == 1) {
                         v /= static_cast<float>(width);
                     }
-                    store_elem_f32<DTYPE>(out, row, v);
+                    store_reduce_out<DTYPE, OUT_F32>(out, row, v);
                 }
             }
         } else if constexpr (OP == 2 || OP == 3) {
@@ -786,7 +793,7 @@ __global__ __launch_bounds__(BLOCK_THREADS) void k_reduce_fp_block(
             if (wid == 0) {
                 float v = (lane < NUM_WARPS) ? s_buf[lane] : (IS_MIN ? CUDART_INF_F : -CUDART_INF_F);
                 v = IS_MIN ? warp_allmin_fast_f32(v) : warp_allmax_fast_f32(v);
-                if (lane == 0) store_elem_f32<DTYPE>(out, row, v);
+                if (lane == 0) store_reduce_out<DTYPE, OUT_F32>(out, row, v);
             }
         } else {
             float m = row_minmax_f32<DTYPE, false, BLOCK_THREADS>(xp, base, width, tid);
@@ -808,26 +815,26 @@ __global__ __launch_bounds__(BLOCK_THREADS) void k_reduce_fp_block(
             if (wid == 0) {
                 float v = (lane < NUM_WARPS) ? s_buf[lane] : 0.0f;
                 v = warp_allsum_f32(v);
-                if (lane == 0) store_elem_f32<DTYPE>(out, row, shift + ::logf(v));
+                if (lane == 0) store_reduce_out<DTYPE, OUT_F32>(out, row, shift + ::logf(v));
             }
         }
         __syncthreads();
     }
 }
 
-template <int DTYPE, int OP>
+template <int DTYPE, int OP, bool OUT_F32 = false>
 static void dispatch_reduce_fp(const void* x, void* out, int64_t rows, int64_t width) {
     if (width <= 1024 && rows >= 8) {
         int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-        k_reduce_fp_warp<DTYPE, OP><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width);
+        k_reduce_fp_warp<DTYPE, OP, OUT_F32><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width);
     } else {
         int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
         if (rows <= 32 && width >= 4096) {
-            k_reduce_fp_block<DTYPE, OP, 1024><<<blocks, 1024, 0, cudaStreamPerThread>>>(x, out, rows, width);
+            k_reduce_fp_block<DTYPE, OP, 1024, OUT_F32><<<blocks, 1024, 0, cudaStreamPerThread>>>(x, out, rows, width);
         } else if (rows <= 256 && width >= 8192) {
-            k_reduce_fp_block<DTYPE, OP, 512><<<blocks, 512, 0, cudaStreamPerThread>>>(x, out, rows, width);
+            k_reduce_fp_block<DTYPE, OP, 512, OUT_F32><<<blocks, 512, 0, cudaStreamPerThread>>>(x, out, rows, width);
         } else {
-            k_reduce_fp_block<DTYPE, OP, 256><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width);
+            k_reduce_fp_block<DTYPE, OP, 256, OUT_F32><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width);
         }
     }
 }
@@ -849,7 +856,7 @@ __device__ __forceinline__ T ld_strided(const T* p) {
 
 // Fast path for tiny dim_size (1..8) with plenty of (outer * inner) outputs:
 // 1 thread per output, zero shared memory, zero block barriers.
-template <int DTYPE, int OP>
+template <int DTYPE, int OP, bool OUT_F32 = false>
 __global__ __launch_bounds__(256) void k_reduce_strided_small_k(
     const void* __restrict__ xp, void* __restrict__ out,
     int64_t outer, int64_t dim_size, int64_t inner
@@ -872,15 +879,15 @@ __global__ __launch_bounds__(256) void k_reduce_strided_small_k(
                 acc /= static_cast<float>(dim_size);
             }
         }
-        store_elem_f32<DTYPE>(out, idx, acc);
+        store_reduce_out<DTYPE, OUT_F32>(out, idx, acc);
     }
 }
 
 // Full-warp (TX = 32) coalesced strided reduction for any alignment & odd inner.
 // Each warp loads a contiguous 32-element slice (128B for fp32, 64B for fp16/bf16)
 // with 4x k-unrolling; STREAM selects L2 evict-first (__ldcs) only for large tensors.
-template <int DTYPE, int OP, int TY, bool STREAM>
-__global__ __launch_bounds__(32 * TY) void k_reduce_strided_fp_32(
+template <int DTYPE, int OP, int TY, bool STREAM, bool OUT_F32 = false>
+__global__ __launch_bounds__(32 * TY, (TY == 16 ? 2 : 1)) void k_reduce_strided_fp_32(
     const void* __restrict__ xp, void* __restrict__ out,
     int64_t outer, int64_t dim_size, int64_t inner
 ) {
@@ -958,7 +965,7 @@ __global__ __launch_bounds__(32 * TY) void k_reduce_strided_fp_32(
                     res /= static_cast<float>(dim_size);
                 }
             }
-            store_elem_f32<DTYPE>(out, o * inner + col, res);
+            store_reduce_out<DTYPE, OUT_F32>(out, o * inner + col, res);
         }
         __syncthreads();
     }
@@ -967,7 +974,7 @@ __global__ __launch_bounds__(32 * TY) void k_reduce_strided_fp_32(
 // Vectorized float2 full-warp (TX = 32 -> 64 floats = 256B = 2 full cache lines per warp)
 // strided reduction for aligned wide even inner (FP32).
 template <int OP, int TY, bool STREAM>
-__global__ __launch_bounds__(32 * TY) void k_reduce_strided_f32_32_vec2(
+__global__ __launch_bounds__(32 * TY, (TY == 16 ? 2 : 1)) void k_reduce_strided_f32_32_vec2(
     const float2* __restrict__ xp2, float2* __restrict__ out2,
     int64_t outer, int64_t dim_size, int64_t inner2
 ) {
@@ -1048,9 +1055,9 @@ __global__ __launch_bounds__(32 * TY) void k_reduce_strided_f32_32_vec2(
 
 // Vectorized 16-bit pair (uint32_t = 2x fp16/bf16) full-warp (TX = 32 -> 64 elems = 128B full cache line)
 // strided reduction for aligned even inner. Accumulates in fp32 using fast hardware fadd / max.NaN.f32 / min.NaN.f32.
-template <int DTYPE, int OP, int TY, bool STREAM>
-__global__ __launch_bounds__(32 * TY) void k_reduce_strided_16f_32_vec2(
-    const uint32_t* __restrict__ xp2, uint32_t* __restrict__ out2,
+template <int DTYPE, int OP, int TY, bool STREAM, bool OUT_F32 = false>
+__global__ __launch_bounds__(32 * TY, (TY == 16 ? 2 : 1)) void k_reduce_strided_16f_32_vec2(
+    const uint32_t* __restrict__ xp2, void* __restrict__ out,
     int64_t outer, int64_t dim_size, int64_t inner2
 ) {
     constexpr bool IS_BF16 = (DTYPE == 2);
@@ -1129,20 +1136,27 @@ __global__ __launch_bounds__(32 * TY) void k_reduce_strided_16f_32_vec2(
                     r1 /= static_cast<float>(dim_size);
                 }
             }
-            out2[o * inner2 + col2] = pack_pair_16f<IS_BF16>(r0, r1);
+            if constexpr (OUT_F32) {
+                float* out_f = static_cast<float*>(out);
+                const int64_t out_base = (o * inner2 + col2) << 1;
+                out_f[out_base] = r0;
+                out_f[out_base + 1] = r1;
+            } else {
+                static_cast<uint32_t*>(out)[o * inner2 + col2] = pack_pair_16f<IS_BF16>(r0, r1);
+            }
         }
         __syncthreads();
     }
 }
 
-template <int DTYPE, int OP>
+template <int DTYPE, int OP, bool OUT_F32 = false>
 static void dispatch_reduce_strided_fp_op(
     const void* x, void* out, int64_t outer, int64_t dim_size, int64_t inner
 ) {
     // 1. Tiny dim_size with ample outer*inner parallelism -> 1 thread per output, zero sync.
     if (dim_size <= 8 && outer * inner >= 4096) {
         int blocks = grid_blocks(outer * inner, 256);
-        k_reduce_strided_small_k<DTYPE, OP><<<blocks, 256, 0, cudaStreamPerThread>>>(
+        k_reduce_strided_small_k<DTYPE, OP, OUT_F32><<<blocks, 256, 0, cudaStreamPerThread>>>(
             x, out, outer, dim_size, inner);
         return;
     }
@@ -1176,22 +1190,22 @@ static void dispatch_reduce_strided_fp_op(
         int64_t total_tiles = outer * ((inner + 31) >> 5);
         int blocks = static_cast<int>(std::min<int64_t>(total_tiles, 65535));
         if (dim_size <= 32) {
-            k_reduce_strided_fp_32<0, OP, 8, false><<<blocks, dim3(32, 8), 0, cudaStreamPerThread>>>(
+            k_reduce_strided_fp_32<0, OP, 8, false, false><<<blocks, dim3(32, 8), 0, cudaStreamPerThread>>>(
                 x, out, outer, dim_size, inner);
         } else if (total_tiles <= 64 && dim_size >= 256) {
             if (use_stream) {
-                k_reduce_strided_fp_32<0, OP, 32, true><<<blocks, dim3(32, 32), 0, cudaStreamPerThread>>>(
+                k_reduce_strided_fp_32<0, OP, 32, true, false><<<blocks, dim3(32, 32), 0, cudaStreamPerThread>>>(
                     x, out, outer, dim_size, inner);
             } else {
-                k_reduce_strided_fp_32<0, OP, 32, false><<<blocks, dim3(32, 32), 0, cudaStreamPerThread>>>(
+                k_reduce_strided_fp_32<0, OP, 32, false, false><<<blocks, dim3(32, 32), 0, cudaStreamPerThread>>>(
                     x, out, outer, dim_size, inner);
             }
         } else {
             if (use_stream) {
-                k_reduce_strided_fp_32<0, OP, 16, true><<<blocks, dim3(32, 16), 0, cudaStreamPerThread>>>(
+                k_reduce_strided_fp_32<0, OP, 16, true, false><<<blocks, dim3(32, 16), 0, cudaStreamPerThread>>>(
                     x, out, outer, dim_size, inner);
             } else {
-                k_reduce_strided_fp_32<0, OP, 16, false><<<blocks, dim3(32, 16), 0, cudaStreamPerThread>>>(
+                k_reduce_strided_fp_32<0, OP, 16, false, false><<<blocks, dim3(32, 16), 0, cudaStreamPerThread>>>(
                     x, out, outer, dim_size, inner);
             }
         }
@@ -1205,25 +1219,24 @@ static void dispatch_reduce_strided_fp_op(
             int64_t total_tiles = outer * ((inner2 + 31) >> 5);
             int blocks = static_cast<int>(std::min<int64_t>(total_tiles, 65535));
             const uint32_t* xp2 = static_cast<const uint32_t*>(x);
-            uint32_t* out2 = static_cast<uint32_t*>(out);
             if (dim_size <= 32) {
-                k_reduce_strided_16f_32_vec2<DTYPE, OP, 8, false><<<blocks, dim3(32, 8), 0, cudaStreamPerThread>>>(
-                    xp2, out2, outer, dim_size, inner2);
+                k_reduce_strided_16f_32_vec2<DTYPE, OP, 8, false, OUT_F32><<<blocks, dim3(32, 8), 0, cudaStreamPerThread>>>(
+                    xp2, out, outer, dim_size, inner2);
             } else if (total_tiles <= 32 && dim_size >= 256) {
                 if (use_stream) {
-                    k_reduce_strided_16f_32_vec2<DTYPE, OP, 32, true><<<blocks, dim3(32, 32), 0, cudaStreamPerThread>>>(
-                        xp2, out2, outer, dim_size, inner2);
+                    k_reduce_strided_16f_32_vec2<DTYPE, OP, 32, true, OUT_F32><<<blocks, dim3(32, 32), 0, cudaStreamPerThread>>>(
+                        xp2, out, outer, dim_size, inner2);
                 } else {
-                    k_reduce_strided_16f_32_vec2<DTYPE, OP, 32, false><<<blocks, dim3(32, 32), 0, cudaStreamPerThread>>>(
-                        xp2, out2, outer, dim_size, inner2);
+                    k_reduce_strided_16f_32_vec2<DTYPE, OP, 32, false, OUT_F32><<<blocks, dim3(32, 32), 0, cudaStreamPerThread>>>(
+                        xp2, out, outer, dim_size, inner2);
                 }
             } else {
                 if (use_stream) {
-                    k_reduce_strided_16f_32_vec2<DTYPE, OP, 16, true><<<blocks, dim3(32, 16), 0, cudaStreamPerThread>>>(
-                        xp2, out2, outer, dim_size, inner2);
+                    k_reduce_strided_16f_32_vec2<DTYPE, OP, 16, true, OUT_F32><<<blocks, dim3(32, 16), 0, cudaStreamPerThread>>>(
+                        xp2, out, outer, dim_size, inner2);
                 } else {
-                    k_reduce_strided_16f_32_vec2<DTYPE, OP, 16, false><<<blocks, dim3(32, 16), 0, cudaStreamPerThread>>>(
-                        xp2, out2, outer, dim_size, inner2);
+                    k_reduce_strided_16f_32_vec2<DTYPE, OP, 16, false, OUT_F32><<<blocks, dim3(32, 16), 0, cudaStreamPerThread>>>(
+                        xp2, out, outer, dim_size, inner2);
                 }
             }
             return;
@@ -1232,22 +1245,22 @@ static void dispatch_reduce_strided_fp_op(
         int64_t total_tiles = outer * ((inner + 31) >> 5);
         int blocks = static_cast<int>(std::min<int64_t>(total_tiles, 65535));
         if (dim_size <= 32) {
-            k_reduce_strided_fp_32<DTYPE, OP, 8, false><<<blocks, dim3(32, 8), 0, cudaStreamPerThread>>>(
+            k_reduce_strided_fp_32<DTYPE, OP, 8, false, OUT_F32><<<blocks, dim3(32, 8), 0, cudaStreamPerThread>>>(
                 x, out, outer, dim_size, inner);
         } else if (total_tiles <= 64 && dim_size >= 256) {
             if (use_stream) {
-                k_reduce_strided_fp_32<DTYPE, OP, 32, true><<<blocks, dim3(32, 32), 0, cudaStreamPerThread>>>(
+                k_reduce_strided_fp_32<DTYPE, OP, 32, true, OUT_F32><<<blocks, dim3(32, 32), 0, cudaStreamPerThread>>>(
                     x, out, outer, dim_size, inner);
             } else {
-                k_reduce_strided_fp_32<DTYPE, OP, 32, false><<<blocks, dim3(32, 32), 0, cudaStreamPerThread>>>(
+                k_reduce_strided_fp_32<DTYPE, OP, 32, false, OUT_F32><<<blocks, dim3(32, 32), 0, cudaStreamPerThread>>>(
                     x, out, outer, dim_size, inner);
             }
         } else {
             if (use_stream) {
-                k_reduce_strided_fp_32<DTYPE, OP, 16, true><<<blocks, dim3(32, 16), 0, cudaStreamPerThread>>>(
+                k_reduce_strided_fp_32<DTYPE, OP, 16, true, OUT_F32><<<blocks, dim3(32, 16), 0, cudaStreamPerThread>>>(
                     x, out, outer, dim_size, inner);
             } else {
-                k_reduce_strided_fp_32<DTYPE, OP, 16, false><<<blocks, dim3(32, 16), 0, cudaStreamPerThread>>>(
+                k_reduce_strided_fp_32<DTYPE, OP, 16, false, OUT_F32><<<blocks, dim3(32, 16), 0, cudaStreamPerThread>>>(
                     x, out, outer, dim_size, inner);
             }
         }
@@ -1818,6 +1831,17 @@ void cuda_fast_reduce_lastdim(
     const void* x, void* out, int64_t rows, int64_t width, int op, int dtype_id, int out_i64
 ) {
     if (rows <= 0 || width <= 0) return;
+    if ((dtype_id == 17 || dtype_id == 18) && (op == 0 || op == 1)) {
+        if (dtype_id == 17) {
+            if (op == 0) dispatch_reduce_fp<1, 0, true>(x, out, rows, width);
+            else         dispatch_reduce_fp<1, 1, true>(x, out, rows, width);
+        } else {
+            if (op == 0) dispatch_reduce_fp<2, 0, true>(x, out, rows, width);
+            else         dispatch_reduce_fp<2, 1, true>(x, out, rows, width);
+        }
+        checkCudaErrors(cudaGetLastError());
+        return;
+    }
     if (op <= 4 && dtype_id <= 2) {
         if (dtype_id == 0) {
             switch (op) {
@@ -1913,6 +1937,13 @@ void cuda_fast_reduce_strided(
     if (dtype_id == 0)      dispatch_reduce_strided_fp<0>(x, out, outer, dim_size, inner, op);
     else if (dtype_id == 1) dispatch_reduce_strided_fp<1>(x, out, outer, dim_size, inner, op);
     else if (dtype_id == 2) dispatch_reduce_strided_fp<2>(x, out, outer, dim_size, inner, op);
+    else if (dtype_id == 17 && (op == 0 || op == 1)) {
+        if (op == 0) dispatch_reduce_strided_fp_op<1, 0, true>(x, out, outer, dim_size, inner);
+        else         dispatch_reduce_strided_fp_op<1, 1, true>(x, out, outer, dim_size, inner);
+    } else if (dtype_id == 18 && (op == 0 || op == 1)) {
+        if (op == 0) dispatch_reduce_strided_fp_op<2, 0, true>(x, out, outer, dim_size, inner);
+        else         dispatch_reduce_strided_fp_op<2, 1, true>(x, out, outer, dim_size, inner);
+    }
     checkCudaErrors(cudaGetLastError());
 }
 

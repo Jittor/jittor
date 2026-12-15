@@ -19,7 +19,10 @@ pytestmark = pytest.mark.skipif(not jt.has_cuda, reason="requires CUDA")
 
 
 def _to_cuda(arr, dtype):
-    v = jt.array(arr).cast(dtype)
+    if dtype in ("int64", "float64"):
+        v = jt.array(arr, dtype=dtype)
+    else:
+        v = jt.array(arr).cast(dtype)
     v.sync(device_sync=True)
     return v
 
@@ -342,7 +345,9 @@ def test_lastdim_int_reduce_vectorized():
             wrap[:, 1] = 1
             wrap[:, 2] = i64_min
             wrap[:, 3] = 0
-            xw = _to_cuda(wrap, "int64")
+            xw = jt.array(wrap, dtype="int64")
+            xw.sync(device_sync=True)
+            np.testing.assert_array_equal(xw.numpy(), wrap)
             sw = xw.sum(dim=-1); sw.sync(device_sync=True)
             np.testing.assert_array_equal(sw.numpy(), np.zeros((9,), dtype=np.int64))
             del xw, sw
@@ -576,15 +581,15 @@ def test_fp_extreme_finite_cancellation_and_large_mean_no_false_overflow(dtype):
                 rtol=1e-5 if dtype == "float32" else 2e-2,
                 msg=f"P0.1 lastdim sum {dtype} {shape}",
             )
-            # Note: under default amp_reg=0 fp32 hits reduce_scan mean; bfloat16 hits mean under amp_reg=32
-            # Wait: Jittor lowers x.mean to sum/n for bf16 under amp_reg=32 only when sum is finite;
-            # test exact ReduceOp mean directly for fp32 (and finite-sum rows for bf16).
-            if dtype == "float32":
-                got_mean = _run_standalone(lambda x=x: x.mean(dim=-1), amp_native_16f=False)
-                _assert_close_with_specials(
-                    got_mean, ref_mean, atol=1e-5, rtol=1e-5,
-                    msg=f"P0.1 lastdim mean {dtype} {shape}",
-                )
+            # Eligible CUDA fp32/fp16/bf16 means route directly to reduce_scan.cu OP==1
+            # (or fused cast+mean under amp_reg=0) without sum/n intermediate overflow.
+            got_mean = _run_standalone(lambda x=x: x.mean(dim=-1), amp_native_16f=native_16f)
+            _assert_close_with_specials(
+                got_mean, ref_mean,
+                atol=1e-5 if dtype == "float32" else 1e-2,
+                rtol=1e-5 if dtype == "float32" else 2e-2,
+                msg=f"P0.1 lastdim mean {dtype} {shape}",
+            )
             del x
 
         # Strided finite cancellation: scalar/fp_32 (1, 65, 2), small_k (64, 4, 64), and vec2 (16, 129, 256)
@@ -670,6 +675,81 @@ def test_signed_zero_signbit_parity_lastdim_and_strided(dtype):
                 np.signbit(got_mn[0, :4]), np.array([True, True, True, False]),
                 err_msg=f"strided amin signbit {dtype} inner={inner}",
             )
+            del x
+    jt.sync_all(True)
+    jt.gc()
+
+
+def test_public_mean_extreme_constant_no_overflow_and_grad():
+    """P0.1: public x.mean() must not overflow finite representable means (fp32/bf16/fp16) and preserves exact grad."""
+    with jt.flag_scope(use_cuda=1):
+        for shape, dim in [((9, 9), 1), ((9, 1025), 1), ((1, 65, 2), 1), ((16, 129, 256), 1)]:
+            # 1. FP32 2e38 (both synced and unsynced ArrayOp inputs)
+            arr32 = np.full(shape, 2e38, dtype=np.float32)
+            x32_lazy = jt.array(arr32)
+            m32_lazy = x32_lazy.mean(dim=dim).numpy()
+            np.testing.assert_allclose(m32_lazy, np.full(m32_lazy.shape, 2e38, dtype=np.float32), rtol=1e-5, atol=0.0)
+
+            x32 = _to_cuda(arr32, "float32")
+            m32 = x32.mean(dim=dim).numpy()
+            np.testing.assert_allclose(m32, np.full(m32.shape, 2e38, dtype=np.float32), rtol=1e-5, atol=0.0)
+            del x32_lazy, x32
+
+            # 2. BF16 2e38 under BOTH default amp_reg=0 and amp_reg=32
+            xbf = _to_cuda(arr32, "bfloat16")
+            bf_val = float(xbf.cast("float32").numpy().flat[0])
+            for amp in (0, 32):
+                with jt.flag_scope(amp_reg=amp):
+                    mbf = xbf.mean(dim=dim).cast("float32").numpy()
+                np.testing.assert_allclose(mbf, np.full(mbf.shape, bf_val, dtype=np.float32), rtol=2e-2, atol=0.0)
+            del xbf
+
+            # 3. FP16 60000 under BOTH default amp_reg=0 and amp_reg=32
+            arr16 = np.full(shape, 60000.0, dtype=np.float32)
+            x16 = _to_cuda(arr16, "float16")
+            for amp in (0, 32):
+                with jt.flag_scope(amp_reg=amp):
+                    m16 = x16.mean(dim=dim).cast("float32").numpy()
+                np.testing.assert_allclose(m16, np.full(m16.shape, 60000.0, dtype=np.float32), rtol=1e-3, atol=0.0)
+            del x16
+
+        # 4. Autograd parity on fast CUDA mean (lastdim + strided)
+        for dtype, tol in [("float32", 1e-6), ("float16", 1e-2), ("bfloat16", 2e-2)]:
+            for shape, dim in [((9, 17), 1), ((4, 15, 32), 1)]:
+                xg = _to_cuda(np.ones(shape, dtype=np.float32), dtype)
+                xg.start_grad()
+                loss = xg.mean(dim=dim).sum()
+                g = jt.grad(loss, xg).cast("float32").numpy()
+                expected = np.full(shape, 1.0 / shape[dim], dtype=np.float32)
+                np.testing.assert_allclose(g, expected, rtol=tol, atol=tol)
+                del xg, loss
+    jt.sync_all(True)
+    jt.gc()
+
+
+@pytest.mark.parametrize("amp_reg", [0, 32])
+def test_bf16_extreme_cancellation_default_and_native_amp(amp_reg):
+    """P0.2: default amp_reg=0 and amp_reg=32 BF16 sum/mean must cancel extremes cleanly without +-inf."""
+    with jt.flag_scope(use_cuda=1, amp_reg=amp_reg):
+        for shape in [(9, 9), (9, 1025)]:
+            arr = np.zeros(shape, dtype=np.float32)
+            arr[:, :4] = [2e38, 2e38, -2e38, -2e38]
+            x = _to_cuda(arr, "bfloat16")
+            s = x.sum(dim=1).cast("float32").numpy()
+            m = x.mean(dim=1).cast("float32").numpy()
+            np.testing.assert_array_equal(s, np.zeros((shape[0],), dtype=np.float32))
+            np.testing.assert_array_equal(m, np.zeros((shape[0],), dtype=np.float32))
+            del x
+
+        for shape in [(1, 65, 2), (16, 129, 256)]:
+            arr = np.zeros(shape, dtype=np.float32)
+            arr[:, 0:32:8, 0] = [2e38, -2e38, 2e38, -2e38]
+            arr[:, :4, 1] = [2e38, 2e38, -2e38, -2e38]
+            x = _to_cuda(arr, "bfloat16")
+            s = x.sum(dim=1).cast("float32").numpy()
+            m = x.mean(dim=1).cast("float32").numpy()
+            np.testing.assert_array_equal(s, np.zeros((shape[0], shape[2]), dtype=np.float32))
+            np.testing.assert_array_equal(m, np.zeros((shape[0], shape[2]), dtype=np.float32))
             del x
     jt.sync_all(True)
     jt.gc()
