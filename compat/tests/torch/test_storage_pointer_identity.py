@@ -59,4 +59,39 @@ class TestStoragePointerIdentity:
                                       np.arange(12).reshape(3, 4))
 
 
+class TestSnapshotDtypeViewBits:
+    def test_safetensors_float_dtype_view_preserves_bits(self, device):
+        import struct
+        safetensors = pytest.importorskip("safetensors.torch")
+        expected = np.array([0x80000000, 0x3f800000, 0x7fc01234, 0xff800000], dtype=np.uint32)
+        backing = torch.tensor(expected, dtype=torch.uint32, device=device)
+        value = backing.view(torch.float32)
+        pointer, origin = value.data_ptr(), value.untyped_storage().data_ptr()
+        encoded = safetensors.save({"value": value})
+        header_bytes = struct.unpack("<Q", encoded[:8])[0]
+        np.testing.assert_array_equal(np.frombuffer(encoded[8 + header_bytes:], dtype=np.uint32), expected)
+        restored = safetensors.load(encoded)["value"]
+        np.testing.assert_array_equal(restored.view(torch.uint32).cpu().numpy(), expected)
+        assert value.data_ptr() == pointer and value.untyped_storage().data_ptr() == origin
+        assert value.device.type == device
+        np.testing.assert_array_equal(backing.cpu().numpy(), expected)
+
+    def test_safetensors_bf16_dtype_view_preserves_nan_and_zero_bits(self, device):
+        import struct
+        safetensors = pytest.importorskip("safetensors.torch")
+        expected = np.array([0x8000, 0x7fc1, 0x7f80, 0xff80, 0x3f80, 0x0001], dtype=np.uint16)
+        backing = torch.tensor(expected, dtype=torch.uint16, device=device)
+        value = backing.view(torch.bfloat16)
+        pointer, origin = value.data_ptr(), value.untyped_storage().data_ptr()
+        encoded = safetensors.save({"value": value})
+        header_bytes = struct.unpack("<Q", encoded[:8])[0]
+        np.testing.assert_array_equal(np.frombuffer(encoded[8 + header_bytes:], dtype=np.uint16), expected)
+        restored = safetensors.load(encoded)["value"]
+        np.testing.assert_array_equal(restored.view(torch.uint16).cpu().numpy(), expected)
+        assert value.data_ptr() == pointer and value.untyped_storage().data_ptr() == origin
+        assert value.device.type == device
+        np.testing.assert_array_equal(backing.cpu().numpy(), expected)
+
+
 instantiate_device_type_tests(TestStoragePointerIdentity, globals())
+instantiate_device_type_tests(TestSnapshotDtypeViewBits, globals(), only_for=("cpu", "cuda"))

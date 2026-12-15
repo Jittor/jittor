@@ -1,6 +1,7 @@
 """Expand the real backend indexing prefix on the host, without launching a kernel."""
 
 from pathlib import Path
+import re
 
 import pytest
 
@@ -25,7 +26,12 @@ def test_cuda_scatter_update_expands_the_selected_atomic_implementation(operatio
     # Macro declarations contain every atomic spelling even in the broken
     # implementation. Inspect the expanded function, not the prefix or defines.
     body = expanded.split("void indexing_probe()", 1)[1]
-    assert expected in body, body
+    # Compare C++ tokens: preprocessing may insert whitespace after a cast.
+    expected_tokens = re.findall(r"[A-Za-z_][A-Za-z_0-9]*|[0-9]+|\S", expected)
+    body_tokens = re.findall(r"[A-Za-z_][A-Za-z_0-9]*|[0-9]+|\S", body)
+    width = len(expected_tokens)
+    assert any(body_tokens[i:i + width] == expected_tokens
+               for i in range(len(body_tokens) - width + 1)), body
     if operation != "void":
         assert "op[iid] =" not in body, body
 

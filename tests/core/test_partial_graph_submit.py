@@ -3,6 +3,7 @@ import pytest
 
 import jittor as jt
 from _helpers import capability as _test_capability
+from _helpers.backend_probe import _backend_probe
 
 
 @pytest.fixture(params=["cpu", "cuda"])
@@ -50,14 +51,54 @@ def test_ready_strong_sync_does_not_submit_empty_batches_or_siblings(sync_device
     np.testing.assert_array_equal(sibling.numpy(), [6., 8.])
 
 
-def test_ready_root_preserves_explicit_device_and_weak_syncs(sync_device):
+def test_ready_root_preserves_explicit_device_sync_boundary(sync_device):
+    probe = _backend_probe(jt)
     ready = jt.array(np.array([1., 2.], dtype="float32")) + 1
     ready.sync(False, False)
-    for device_sync, weak_sync in [(True, False), (False, True)]:
-        before = jt.runtime.exec_called
-        ready.sync(device_sync, weak_sync)
-        assert jt.runtime.exec_called > before
+    expected_location = "device" if sync_device == "cuda" else "cpu"
+    assert ready.location() == expected_location
+    probe.native_backend_probe_install(int(sync_device == "cuda"))
+    try:
+        before = probe.native_backend_probe_counts()[3]
+        ready.sync(False, False)
+        assert probe.native_backend_probe_counts()[3] == before
+        ready.sync(True, False)
+        assert probe.native_backend_probe_counts()[3] > before
+        assert ready.location() == expected_location
+        before = probe.native_backend_probe_counts()[3]
+        # With no pending roots this weak call need not enter the Executor,
+        # and its device_sync=False must not introduce a backend device wait.
+        ready.sync(False, True)
+        assert probe.native_backend_probe_counts()[3] == before
+        assert ready.location() == expected_location
+    finally:
+        probe.native_backend_probe_restore()
     np.testing.assert_array_equal(ready.numpy(), [2., 3.])
+
+
+def test_weak_sync_with_ready_and_pending_root_submits_older_sibling(sync_device):
+    # top_weak_sync's cutoff comes from unfinished requested roots. A finished
+    # ready root alone gives max_id=0 and does not promise to submit siblings.
+    # use_threading=0 is the existing documented weak-sweep mode (as in
+    # test_hold_vars_sync_ptr.py), not a fallback or altered numeric path.
+    with jt.flag_scope(use_threading=0):
+        ready = jt.array(np.array([1., 2.], dtype="float32")) + 1
+        ready.sync(False, False)
+        older = jt.array(np.array([3., 4.], dtype="float32")) * 2
+        requested = jt.array(np.array([5., 6.], dtype="float32")) + 3
+        newer = jt.array(np.array([7., 8.], dtype="float32")) * 4
+        assert older.location() == requested.location() == newer.location() == "none"
+        before = jt.runtime.exec_called
+        jt.sync([ready, requested], False, True)
+        assert jt.runtime.exec_called > before
+        expected_location = "device" if sync_device == "cuda" else "cpu"
+        assert ready.location() == older.location() == requested.location() == expected_location
+        assert newer.location() == "none"
+        np.testing.assert_array_equal(ready.numpy(), [2., 3.])
+        np.testing.assert_array_equal(older.numpy(), [6., 8.])
+        np.testing.assert_array_equal(requested.numpy(), [8., 9.])
+        newer.sync(False, False)
+        np.testing.assert_array_equal(newer.numpy(), [28., 32.])
 
 
 @pytest.mark.parametrize("include_ready_and_duplicate", [False, True])

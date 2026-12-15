@@ -63,10 +63,15 @@ def bind_launch():
 
 
 def test_cached_signature_binds_defaults_keywords_and_constexpr_without_inspection(bind_launch):
-    def function(pointer, /, count=3, *, optional=None, BLOCK: "tl.constexpr" = 64):
+    def function(pointer, count=3, *, optional=None, BLOCK: "tl.constexpr" = 64):
         pass
 
-    kernel = types.SimpleNamespace(fn=function, signature=inspect.signature(function))
+    # The kernel's public cached Signature still requires a positional pointer.
+    signature = inspect.signature(function)
+    parameters = list(signature.parameters.values())
+    parameters[0] = parameters[0].replace(kind=inspect.Parameter.POSITIONAL_ONLY)
+    signature = signature.replace(parameters=parameters)
+    kernel = types.SimpleNamespace(fn=function, signature=signature)
     with mock.patch.object(inspect, "signature", side_effect=AssertionError("reinspected kernel")):
         signature, constants, options, device = bind_launch(kernel, (Operand(),), {"num_warps": 4})
         assert signature == {"pointer": "*fp32", "count": "i32", "optional": "constexpr", "BLOCK": "constexpr"}

@@ -1052,14 +1052,13 @@ class _Storage:
     def size(self):
         return int(self._var.numel())
     def nbytes(self):
-        """Bytes from the allocation's origin to this tensor's last element.
+        """Logical backing capacity shared by every physical storage view.
 
-        Not `numel * dsize`: a shard of a fused allocation addresses its own
-        elements from an offset, and callers (`PinnedModuleStager`) place it at
-        `storage_offset()` inside these bytes. Reporting only the shard's own
-        bytes put that placement past the end of the buffer it was given.
+        A prefix, interior or empty view retains the whole backing allocation.
+        Use its native byte extent, not view reach or a dtype-rounded element
+        count: a detached int16 view may still own a five-byte uint8 storage.
         """
-        return _storage_reach_elements(self._var) * _storage_dsize(self._var)
+        return int(self._var._physical_storage_nbytes())
     def _root_var(self):
         cur = self._var
         seen = set()
@@ -1234,7 +1233,18 @@ def _align_advanced_index(data, index):
     return index
 
 
-def _normalize_getitem_index(data, index):
+def _normalize_getitem_index(data, index, *, scalar_views=False):
+    if (scalar_views and isinstance(index, _NativeVar) and index.ndim == 0
+            and _jittor_dtype_name(index.dtype) in (
+                "int8", "int16", "int32", "int64", "uint16", "uint32", "uint64")):
+        # Torch treats a scalar integer tensor as a basic index, hence a view.
+        # Use the public scalar read so captured steps retain its value guard
+        # (or refuse replay), rather than baking an unguarded device value in.
+        # bool/uint8 remain masks, and vector indices remain advanced copies.
+        value = int(index.item())
+        if value > (1 << 63) - 1:
+            raise RuntimeError("value cannot be converted to type int64_t without overflow")
+        return value
     if isinstance(index, (bool, _owner.np.bool_)):
         torch = get_install_context(_owner.jt).target_namespace
         return torch.tensor(bool(index), dtype=torch.bool, device=data.device)
@@ -1253,7 +1263,8 @@ def _normalize_getitem_index(data, index):
         torch = get_install_context(_owner.jt).target_namespace
         return torch.as_tensor(index, device=data.device)
     if isinstance(index, tuple):
-        return tuple(_normalize_getitem_index(data, item) for item in index)
+        return tuple(_normalize_getitem_index(data, item, scalar_views=scalar_views)
+                     for item in index)
     return index
 
 
@@ -1281,14 +1292,14 @@ def _torch_getitem(self, slices):
                 and _jittor_dtype_name(slices.dtype) != "bool"
                 and _owner.jt.flags.no_grad
                 and self.ndim >= 1
-                and (slices.ndim == 0 or (slices.ndim == 1 and int(slices.shape[0]) == 1))):
+                and slices.ndim == 0):
             ok_k, k_val = _read_host_scalar(slices, allow_sync=_capture_allows_host_eval())
             if ok_k and isinstance(k_val, int) and not isinstance(k_val, bool):
                 dim0 = int(self.shape[0])
                 if k_val < 0:
                     k_val += dim0
                 if 0 <= k_val < dim0:
-                    slices = k_val if slices.ndim == 0 else slice(k_val, k_val + 1)
+                    slices = k_val
     fast_getitem = _owner.jt.core._fast_getitem
     fast = fast_getitem(self, slices)
     if fast is not NotImplemented:
@@ -1300,8 +1311,8 @@ def _torch_getitem(self, slices):
             return fast
     original = slices
     slices = _normalize_index_sequence(slices)
-    # Convert advanced masks before the native fast path or dispatcher.
-    slices = _normalize_getitem_index(self, slices)
+    # Convert advanced masks and scalar basic indices before native dispatch.
+    slices = _normalize_getitem_index(self, slices, scalar_views=True)
     slices = _drop_trailing_full_slices(self, slices)
     slices = _align_advanced_index(self, slices)
     if (isinstance(slices, _NativeVar) and slices.ndim == 0
@@ -1851,10 +1862,13 @@ def _ndarray_operand_var(value, like):
     default), so ``np_array / t`` reported requires_grad=True for constant
     inputs and NumPy then refused to convert the result.
     """
-    var = _owner.jt.array(_owner.np.ascontiguousarray(value), dtype=str(value.dtype)).stop_grad()
-    if bool(getattr(like, "is_cuda", False)):
-        var = var.cuda()
-    return var
+    from jittor._core.var import device_scope_like
+
+    # This is an internal operand, so the reference tensor's placement wins
+    # over both the runtime default and an outer public device context.
+    with device_scope_like(like, prefer_reference=True):
+        return _owner.jt.array(
+            _owner.np.ascontiguousarray(value), dtype=str(value.dtype)).stop_grad()
 
 
 def _truediv_target(da, db):
@@ -2112,7 +2126,8 @@ def _set_(self, source, storage_offset=0, size=None, stride=None):
                 % (start, start + n, origin, origin + avail))
         seg = view[start - origin : start - origin + n]
         flat = (seg.view(self.dtype) if dsize != 1 else seg).reshape(-1)
-        result = flat[_strided_index(size, stride, lo)].reshape(size)
+        with _new_scope(flat, flat.device):
+            result = flat[_strided_index(size, stride, lo)].reshape(size)
     else:
         result = base.as_strided(size, stride, int(storage_offset))
     self._update(result)
@@ -2736,7 +2751,39 @@ def _promoting_binary(self, other, opname, reflected):
     return out
 
 
+def _cuda_fp32_right_scalar_division(input, divisor):
+    """Match CUDA's FP32 Python-scalar divisor lowering only."""
+    if (not isinstance(input, _NativeVar)
+            or _jittor_dtype_name(input.dtype) != "float32"
+            or type(divisor) not in (int, float)):
+        return None
+    # Preserve the existing conversion/error path for out-of-range Python ints.
+    if type(divisor) is int and not -(1 << 63) <= divisor < (1 << 63):
+        return None
+    from jittor._runtime.dispatch import dispatch_context
+    from ...amp import autocast_dtype
+    if dispatch_context(input).backend != "cuda" or autocast_dtype() is not None:
+        return None
+    # ATen's CUDA CPU-scalar divisor specialization computes 1/b in double,
+    # rounds to opmath, then multiplies. Keep IEEE zero/Inf/NaN behavior here;
+    # Python's ordinary 1.0/0.0 would raise instead of yielding signed infinity.
+    with _owner.np.errstate(divide="ignore", invalid="ignore",
+                            over="ignore", under="ignore"):
+        reciprocal = _owner.np.float32(
+            _owner.np.float64(1.0) / _owner.np.float64(divisor))
+    context = get_install_context(_owner.jt)
+    from ...frontend import tensor_frontend
+    with tensor_frontend(context.state["Var"], like=input):
+        with _owner.jt.no_grad():
+            factor = _owner.jt.array(reciprocal, dtype="float32").stop_grad()
+        return _binary_native("__mul__", input, factor)
+
+
 def _true_division(self, other, opname):
+    if opname == "__truediv__":
+        scalar_result = _cuda_fp32_right_scalar_division(self, other)
+        if scalar_result is not None:
+            return scalar_result
     if isinstance(other, _owner.np.generic) and other.dtype.kind in "biuf":
         other = other.item()
     if isinstance(other, _owner.np.ndarray) and other.dtype.kind in "biufc":
@@ -3728,7 +3775,10 @@ def _api_clamp(self, min=None, max=None, min_v=None, max_v=None):
 
 
 def _api_clamp_alias(self, min=None, max=None, min_v=None, max_v=None):
-    return _ip(self, _clamp(self, min, max, min_v, max_v))
+    value = _clamp(_inplace_saved_input(self, self), min, max, min_v, max_v)
+    if not _owner.jt.flags.no_grad and (self.requires_grad or value.requires_grad):
+        return _copy_(self, value)
+    return _ip(self, value, preserve_storage=True)
 
 
 def _api_ne(self, other):
@@ -4225,7 +4275,10 @@ def _api_reciprocal_(self):
 
 
 def _api_rsqrt_(self):
-    return _ip(self, 1.0 / _owner.jt.sqrt(self))
+    value = _owner.jt.rsqrt(_inplace_saved_input(self, self))
+    if not _owner.jt.flags.no_grad and (self.requires_grad or value.requires_grad):
+        return _copy_(self, value)
+    return _ip(self, value, preserve_storage=True)
 
 
 _UNARY_INPLACE_APIS = {

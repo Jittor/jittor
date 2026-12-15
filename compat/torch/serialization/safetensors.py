@@ -10,6 +10,7 @@ import jittor as jt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from ..context import get_install_context, registry_for
 from .portable import _snapshot_tensors
+from .torch_archive import _restore_strided
 from ..fidelity import Fidelity, register_api_bindings
 from ...diagnostics import EXPECTED, swallowed
 from ...transaction import runtime_hook, set_attr, _MISSING
@@ -329,6 +330,28 @@ def _reject_shared_storage(tensors):
             % [set(group) for group in shared])
 
 
+def _snapshot_array(value, snapshots, shared_storages, tensor_groups):
+    """Resolve one logical tensor from an owning host storage snapshot."""
+    if id(value) in snapshots:
+        return snapshots[id(value)]
+    storage = shared_storages[tensor_groups[id(value)]]
+    backing = np.ascontiguousarray(storage["data"])
+    if storage["dtype"] == "bfloat16":
+        # Native fetch widens BF16 by shifting its bits into FP32. Recover
+        # the backing bytes before interpreting a possibly different view dtype.
+        backing = (backing.view(np.uint32) >> np.uint32(16)).astype(np.uint16)
+    dtype_name = _jittor_dtype_name(value.dtype)
+    dtype = np.dtype("uint16" if dtype_name == "bfloat16" else dtype_name)
+    raw = backing.view(np.uint8).reshape(-1)
+    flat = np.frombuffer(raw, dtype=dtype, count=raw.nbytes // dtype.itemsize)
+    array = _restore_strided(flat, int(value.storage_offset()),
+                             tuple(int(d) for d in value.shape),
+                             tuple(int(s) for s in value.stride()), id(value))
+    if dtype_name == "bfloat16":
+        array = np.left_shift(array.astype(np.uint32), np.uint32(16)).view(np.float32)
+    return array
+
+
 def _serialize_parts(tensors, metadata=None):
     _reject_shared_storage(tensors)
     # A state_dict's entries alias live parameters, and `numpy()` would move
@@ -342,14 +365,15 @@ def _serialize_parts(tensors, metadata=None):
                 snapshot_input[key] = bf16_views[key]
                 continue
         snapshot_input[key] = value
-    snapshots = _snapshot_tensors(snapshot_input)
+    snapshots, shared_storages, tensor_groups = _snapshot_tensors(snapshot_input)
     header = {}
     parts = []
     offset = 0
     for key, value in tensors.items():
         tensor_dtype = _jittor_dtype_name(value.dtype) if isinstance(value, jt.Var) else None
         snapshot_object = bf16_views.get(key, value)
-        arr = (snapshots[id(snapshot_object)] if isinstance(value, jt.Var) else
+        arr = (_snapshot_array(snapshot_object, snapshots, shared_storages, tensor_groups)
+               if isinstance(value, jt.Var) else
                value.numpy() if hasattr(value, "numpy") else np.asarray(value))
         arr = np.asarray(arr)
         shape = list(arr.shape)

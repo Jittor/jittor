@@ -176,13 +176,37 @@ class _ConvParity:
                                          dilation=2, bias=False)
         self._assert_module_matches_functional(layer, x)
 
+    def _assert_unbatched_matches_batched(self, call, weight, bias=None):
+        source = self.rng.standard_normal((4, 9, 10)).astype("float32")
+        x = jt.array(source)
+        inputs = [x, weight] + ([] if bias is None else [bias])
+        snapshots = []
+        for value, host_value in zip(inputs, jt.fetch_sync(inputs)):
+            snapshot = host_value.copy()
+            pointer = value.device_raw_ptr if self.use_cuda else value.raw_ptr
+            snapshots.append((snapshot, tuple(value.shape), value.dtype,
+                              pointer, value.is_stop_grad()))
+        unbatched = call(x)
+        batched = call(x.unsqueeze(0)).squeeze(0)
+        self.assertEqual(tuple(unbatched.shape), (6, 7, 8))
+        self.assertEqual(unbatched.dtype, batched.dtype)
+        self.assertEqual(unbatched.dtype, x.dtype)
+        np.testing.assert_array_equal(unbatched.numpy(), batched.numpy())
+        for value, (_, shape, dtype, pointer, stopped) in zip(inputs, snapshots):
+            # Check storage before fetching owning host copies for comparison.
+            actual_pointer = value.device_raw_ptr if self.use_cuda else value.raw_ptr
+            self.assertEqual((tuple(value.shape), value.dtype, actual_pointer,
+                              value.is_stop_grad()), (shape, dtype, pointer, stopped))
+        for host_value, snapshot in zip(jt.fetch_sync(inputs), snapshots):
+            np.testing.assert_array_equal(host_value, snapshot[0])
+
     def test_functional_validates_what_the_module_used_to_validate_alone(self):
         weight = jt.array(self.rng.standard_normal((6, 4, 3, 3)).astype("float32"))
         with jt.flag_scope(use_cuda=self.use_cuda):
             with self.assertRaises(ValueError) as ctx:
                 jt.nn.conv2d(jt.array(self.rng.standard_normal(
-                    (4, 9, 10)).astype("float32")), weight)
-            self.assertIn("4-D input", str(ctx.exception))
+                    (9, 10)).astype("float32")), weight)
+            self.assertIn("3-D or 4-D input", str(ctx.exception))
 
             with self.assertRaises(ValueError) as ctx:
                 jt.nn.conv2d(jt.array(self.rng.standard_normal(
@@ -193,12 +217,14 @@ class _ConvParity:
                 jt.nn.conv2d(jt.array(self.rng.standard_normal(
                     (2, 4, 2, 2)).astype("float32")), weight)
             self.assertIn("non-positive", str(ctx.exception))
+            self._assert_unbatched_matches_batched(
+                lambda x: jt.nn.conv2d(x, weight), weight)
 
     def test_module_raises_the_same_way_as_the_functional(self):
         layer, _ = self._layer_and_input(4, 6, 1)
         with jt.flag_scope(use_cuda=self.use_cuda):
             for bad, needle in (
-                ((4, 9, 10), "4-D input"),
+                ((9, 10), "3-D or 4-D input"),
                 ((2, 5, 9, 10), "4 channels"),
                 ((2, 4, 2, 2), "non-positive"),
             ):
@@ -207,6 +233,7 @@ class _ConvParity:
                         layer(jt.array(
                             self.rng.standard_normal(bad).astype("float32")))
                     self.assertIn(needle, str(ctx.exception))
+            self._assert_unbatched_matches_batched(layer, layer.weight, layer.bias)
 
 
     def test_padding_modes_and_same_padding_match_explicit_padding(self):

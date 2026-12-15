@@ -427,6 +427,8 @@ def _args_have_jittor_var(args, kwargs):
     def _is_t(v):
         if native_buffers and isinstance(v, native_buffers):
             return False
+        if isinstance(v, tuple):
+            return any(_is_t(item) for item in v)
         if Var and isinstance(v, Var):
             return True
         return hasattr(v, "data_ptr") and hasattr(v, "dtype") and hasattr(v, "shape")

@@ -110,6 +110,7 @@ class BatchNorm(Module):
                 _batch_statistics_with_count,
                 _bn_normalize,
             )
+
             x_stats = x.float32() if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16") else x
             xmean, xvar, total_count = _batch_statistics_with_count(
                 x_stats, dims, True, process_group=process_group

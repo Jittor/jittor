@@ -1,11 +1,15 @@
 """Family implementations are importable objects rather than install closures."""
 import ast
+import gc
 import importlib
 import inspect
 import pickle
 import textwrap
+import types
+import weakref
 
 import numpy as np
+import pytest
 
 import jittor as jt
 from jittor.compat.torch.tensor_state import compatibility_owner
@@ -36,6 +40,12 @@ def test_family_installers_only_bind_objects():
             assert not nested, (family, name, [getattr(child, "name", "lambda") for child in nested])
 
 
+def _assert_importable_and_pickleable(actual):
+    assert "<locals>" not in actual.__qualname__
+    assert getattr(importlib.import_module(actual.__module__), actual.__name__) is actual
+    assert pickle.loads(pickle.dumps(actual)) is actual
+
+
 def test_public_family_objects_have_real_importable_owners():
     torch = compatibility_owner(jt)
     tensor = importlib.import_module("jittor.compat.torch.installers.tensor")
@@ -45,11 +55,9 @@ def test_public_family_objects_have_real_importable_owners():
     functional = importlib.import_module("jittor.compat.torch.installers.nn.functional")
     attention = importlib.import_module("jittor.compat.torch.installers.nn.attention")
     pairs = [(getattr(torch, name), getattr(tensor, name))
-             for name in ("tensor", "as_tensor", "from_numpy", "frombuffer", "cat",
+             for name in ("tensor", "as_tensor", "from_numpy", "frombuffer",
                           "stack", "no_grad", "enable_grad", "inference_mode", "FloatTensor")]
     pairs += [(torch.Var.backward, autograd._backward),
-              (torch.Var.__add__, methods._tensor_add),
-              (torch.Var.copy_, methods._copy_),
               (torch.utils.data.DataLoader, data._DataLoader),
               (torch.utils.data.default_collate, data._default_collate),
               (torch.nn.functional.softmax, functional._softmax),
@@ -67,9 +75,33 @@ def test_public_family_objects_have_real_importable_owners():
               (torch.vmap, batching.vmap)]
     for actual, expected in pairs:
         assert actual is expected
-        assert "<locals>" not in actual.__qualname__
-        assert getattr(importlib.import_module(actual.__module__), actual.__name__) is actual
-        assert pickle.loads(pickle.dumps(actual)) is actual
+        _assert_importable_and_pickleable(actual)
+    # Native eager entry points own their real public binding; their Python
+    # implementations remain importable fallbacks, not forced replacements.
+    _assert_importable_and_pickleable(tensor.cat)
+    _assert_importable_and_pickleable(methods._tensor_add)
+    _assert_importable_and_pickleable(torch.cat)
+    if torch.cat is not tensor.cat:
+        assert inspect.isbuiltin(torch.cat)
+        assert torch.cat.__module__ == torch.__name__
+        assert torch.cat.__self__ is not torch
+    _assert_importable_and_pickleable(methods._copy_)
+    copy_method = torch.Var.copy_
+    if inspect.ismethoddescriptor(copy_method):
+        assert copy_method.__objclass__ is torch.Var
+        assert copy_method.__name__ == "copy_"
+        assert vars(torch.Var)["copy_"] is copy_method
+        assert pickle.loads(pickle.dumps(copy_method)) is copy_method
+    else:
+        assert copy_method is methods._copy_
+        _assert_importable_and_pickleable(copy_method)
+    addition = torch.Var.__add__
+    if inspect.ismethoddescriptor(addition):
+        assert addition.__objclass__ is torch.Var
+        assert addition.__name__ == "__add__"
+        assert pickle.loads(pickle.dumps(addition)) is addition
+    else:
+        assert addition is methods._tensor_add
 
 
 def test_imported_apis_preserve_training_shapes_and_data_values():
@@ -139,3 +171,142 @@ def test_module_templates_keep_frontend_parameters_and_functional_values(monkeyp
         parameter.requires_grad_(False)
     from jittor.compat.torch.nested import _torch_prune_leaf_registry
     _torch_prune_leaf_registry()
+
+
+
+def _native_cat_binding(fallback):
+    from jittor.compat.torch.amp import _autocast_state
+    from jittor.compat.torch.installers.tensor.method_api import _BINARY_APIS, _FAST_BINARY_OPERATORS
+    torch = compatibility_owner(jt)
+    return jt.core._compat_eager_arithmetic(
+        torch.Var, tuple(_BINARY_APIS[name] for name in _FAST_BINARY_OPERATORS[:6]),
+        _autocast_state.order, fallback, torch.__name__)
+
+
+def test_native_cat_aliases_roundtrip_through_the_public_namespace():
+    torch = compatibility_owner(jt)
+    assert torch.cat is torch.concat is torch.concatenate
+    for value in (torch.cat, torch.concat, torch.concatenate):
+        assert pickle.loads(pickle.dumps(value)) is torch.cat
+    first = torch.tensor([[1., 2.]])
+    second = torch.tensor([[3., 4.]])
+    np.testing.assert_array_equal(torch.cat((first, second), dim=0).numpy(), [[1., 2.], [3., 4.]])
+
+
+def test_native_cat_keeps_old_bindings_and_unpublished_functions_isolated():
+    if not inspect.isbuiltin(compatibility_owner(jt).cat):
+        pytest.skip("native eager binding requires Python 3.9+")
+    calls = []
+
+    def first(value):
+        calls.append(("first", value))
+        return "first result"
+
+    def second(value):
+        calls.append(("second", value))
+        return "second result"
+
+    one = _native_cat_binding(first)
+    two = _native_cat_binding(second)
+    assert one.__self__ is not two.__self__
+    assert isinstance(one.__self__, types.ModuleType)
+    # Python attributes cannot replace the private C-owned immutable state.
+    one.__self__._state = None
+    two.__self__._state = "unrelated Python attribute"
+    marker = object()
+    assert two(marker) == "second result"
+    assert one(marker) == "first result"
+    assert calls == [("second", marker), ("first", marker)]
+    # These two private bindings have never replaced published torch.cat.
+    # Do not silently restore a different installation/function when pickled.
+    for value in (one, two):
+        with pytest.raises(pickle.PicklingError):
+            pickle.dumps(value)
+    owner = weakref.ref(one.__self__)
+    del one
+    gc.collect()
+    assert owner() is None
+
+
+def test_native_cat_retains_state_across_reentrant_callback_and_gc():
+    if not inspect.isbuiltin(compatibility_owner(jt).cat):
+        pytest.skip("native eager binding requires Python 3.9+")
+    owners = []
+
+    def callback(value):
+        owners[0].__dict__.clear()
+        gc.collect()
+        return value
+
+    function = _native_cat_binding(callback)
+    owners.append(function.__self__)
+    marker = object()
+    assert function(marker) is marker
+    assert function(marker) is marker
+    owner = weakref.ref(function.__self__)
+    del function
+    owners.clear()
+    gc.collect()
+    assert owner() is None
+
+
+def test_native_cat_invalid_binding_is_rejected_before_mutating_public_state():
+    torch = compatibility_owner(jt)
+    if not inspect.isbuiltin(torch.cat):
+        pytest.skip("native eager binding requires Python 3.9+")
+    from jittor.compat.torch.amp import _autocast_state
+    from jittor.compat.torch.installers.tensor.method_api import _BINARY_APIS, _FAST_BINARY_OPERATORS
+    operators = tuple(_BINARY_APIS[name] for name in _FAST_BINARY_OPERATORS[:6])
+    arguments = (torch.Var, operators, _autocast_state.order, torch.cat, torch.__name__)
+    invalid = [(0, object), (1, ()), (1, (None,) + operators[1:]),
+               (2, None), (3, None), (4, None), (4, "")]
+    published = torch.cat
+    addition = torch.Var.__add__
+    for index, value in invalid:
+        current = list(arguments)
+        current[index] = value
+        with pytest.raises(RuntimeError, match="invalid eager arithmetic binding"):
+            jt.core._compat_eager_arithmetic(*current)
+        assert torch.cat is published
+        assert torch.Var.__add__ is addition
+    assert pickle.loads(pickle.dumps(published)) is published
+
+
+
+def test_native_cat_gc_collects_its_private_state_cycle():
+    if not inspect.isbuiltin(compatibility_owner(jt).cat):
+        pytest.skip("native eager binding requires Python 3.9+")
+
+    def make_cycle():
+        owners = []
+
+        def callback(value):
+            return owners[0], value
+
+        function = _native_cat_binding(callback)
+        owners.append(function.__self__)
+        return weakref.ref(function.__self__)
+
+    owner = make_cycle()
+    gc.collect()
+    assert owner() is None
+
+
+
+def test_native_cat_rebinding_does_not_serialize_an_obsolete_public_function(monkeypatch):
+    torch = compatibility_owner(jt)
+    if not inspect.isbuiltin(torch.cat):
+        pytest.skip("native eager binding requires Python 3.9+")
+    from jittor.compat.torch.installers.tensor import cat
+    previous = torch.cat
+    replacement = _native_cat_binding(cat)
+    with monkeypatch.context() as scope:
+        scope.setattr(torch, "cat", replacement)
+        assert pickle.loads(pickle.dumps(replacement)) is replacement
+        with pytest.raises(pickle.PicklingError):
+            pickle.dumps(previous)
+        one = torch.tensor([1., 2.])
+        two = torch.tensor([3., 4.])
+        np.testing.assert_array_equal(previous((one, two)).numpy(), [1., 2., 3., 4.])
+    assert torch.cat is previous
+    assert pickle.loads(pickle.dumps(previous)) is previous

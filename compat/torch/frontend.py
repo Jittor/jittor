@@ -4,10 +4,11 @@ from jittor_core import ops as _native_ops
 
 from functools import update_wrapper
 import numbers as _numbers
+import sys
 import operator as _operator
 from types import MethodType
 import weakref
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Dict, Tuple, FrozenSet, cast
 
 
 def _is_size_argument(value):
@@ -84,7 +85,7 @@ def set_default_device_spelling(device):
 
 
 _BACKEND_IDS = {"cuda": 1, "acl": 2, "acl_legacy": 2, "rocm": 3, "corex": 4}
-_PLACEMENT_CACHE = {}
+_PLACEMENT_CACHE: Dict[Tuple[int, Callable[..., Any]], Tuple[FrozenSet[str], str, Dict[str, int]]] = {}
 
 
 def _backend_accel_info(core):
@@ -129,7 +130,7 @@ def _placement_request(backend, device, like=None, default_placement=True):
         if active_device_context is None:
             from .types import active_device_context
             _active_device_context = active_device_context
-        device = active_device_context()
+        device = cast(Callable[..., Any], active_device_context)()
         if device is None:
             if not default_placement:
                 return None
@@ -254,6 +255,17 @@ def frontend_factory(function, tensor_type):
     return FrontendFactory(function, tensor_type)
 
 
+def _native_var_device(backend, value):
+    """Read FollowRuntime placement before wrapping a native, unplaced Var."""
+    if type(value) is not backend.Var or value.placement_backend >= 0:
+        return None
+    if any(name not in ("cpu", "cuda") for name in backend.core.registered_backends()):
+        return None
+    # Native Var.device follows the runtime even when its allocation was
+    # temporarily staged on the host. Querying it does not evaluate the graph.
+    return value.device
+
+
 class _TensorMeta(type):
     def __call__(cls, *args, **kwargs):
         backend = vars(cls).get("_frontend_backend")
@@ -283,7 +295,10 @@ class _TensorMeta(type):
             )
         from .nested import _TorchSize
         dtype = requested_dtype if requested_dtype is not None else _default_tensor_dtype(backend)
-        with tensor_frontend(cls, like=args[0] if len(args) == 1 else None, device=device):
+        like = args[0] if len(args) == 1 else None
+        if device is None:
+            device = _native_var_device(backend, like)
+        with tensor_frontend(cls, like=like, device=device):
             if not args:
                 result = backend.empty((0,), dtype=dtype)
             elif all(_is_size_argument(arg) for arg in args):
@@ -477,11 +492,13 @@ def buffer_new(cls, data=None, *, persistent=True):
 
 def make_parameter_type(backend, tensor_type):
     """Bind the native backend and Tensor subtype to stable parameter methods."""
+    from .installers.cuda.api import _api_c_mod__disabled_torch_function_impl
     return _ParameterMeta("Parameter", (tensor_type,), {
         "__module__": "torch.nn.parameter", "__slots__": (),
         "_parameter_backend": backend, "_frontend_result_type": tensor_type,
         "_torch_compat_type": True, "_torch_is_base_parameter": True,
         "__new__": parameter_new, "__init__": parameter_init,
+        "__torch_function__": staticmethod(_api_c_mod__disabled_torch_function_impl),
     })
 
 
@@ -567,10 +584,17 @@ def _shared_numpy_dtype(dtype):
     }.get(dtype)
 
 
+def _shared_memory_module():
+    if sys.version_info >= (3, 8):
+        from multiprocessing import shared_memory
+        return shared_memory
+    raise NotImplementedError("CPU shared memory requires Python 3.8 or later")
+
+
 def _tensor_from_shared_memory(tensor_type, name, shape, dtype):
     """Open name and make a CPU Var that aliases its bytes without a copy."""
     import numpy as np
-    from multiprocessing import shared_memory
+    shared_memory = _shared_memory_module()
 
     backend = tensor_type._frontend_backend
     np_dtype = _shared_numpy_dtype(dtype)
@@ -612,7 +636,7 @@ def share_tensor_memory(value):
             "call it before creating views or detached aliases")
 
     import numpy as np
-    from multiprocessing import shared_memory
+    shared_memory = _shared_memory_module()
 
     dtype = _jittor_dtype_name(value.dtype)
     np_dtype = _shared_numpy_dtype(dtype)

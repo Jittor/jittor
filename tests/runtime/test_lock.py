@@ -8,6 +8,7 @@
 # file 'LICENSE.txt', which is part of this source code package.
 # ***************************************************************
 import unittest
+from contextlib import contextmanager
 import os, subprocess, tempfile
 import select
 import jittor as jt
@@ -89,6 +90,42 @@ def _lock_state(path):
     return out.stdout.decode().strip()
 
 
+@contextmanager
+def _private_build_lock(lock):
+    """Keep this fork contract independent of other workers' build activity.
+
+    Rebind the existing Lock object so its existing at-fork callback still
+    reopens exactly the descriptor used by the real C++ lock implementation.
+    The caller must have joined its child before leaving this scope.
+    """
+    core = lock.core
+    if core is None or lock.is_locked:
+        raise AssertionError("private build-lock fixture requires an idle bound lock")
+    old_fd, old_path, old_py_state = lock.fd, lock.filename, lock._py_is_locked
+    old_core_state = core.lock_is_held()
+    with tempfile.TemporaryDirectory() as directory:
+        path = os.path.join(directory, "jittor.lock")
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            lock.fd, lock.filename, lock._py_is_locked = fd, path, False
+            lock.bind_core(core)
+            yield
+        finally:
+            try:
+                if lock.is_locked:
+                    lock.unlock()
+            finally:
+                lock.fd, lock.filename = old_fd, old_path
+                # After bind_core, _py_is_locked can be stale: the real state
+                # lives in core. Restore that state before restoring the field.
+                lock._py_is_locked = old_core_state
+                try:
+                    lock.bind_core(core)
+                finally:
+                    lock._py_is_locked = old_py_state
+                    os.close(fd)
+
+
 @unittest.skipIf(os.name == 'nt', "flock semantics are POSIX only")
 @unittest.skipIf(os.environ.get("disable_lock", "0") == "1",
                  "the build lock is disabled in this environment")
@@ -163,85 +200,86 @@ class TestBuildLockIsShared(unittest.TestCase):
         if self.lock.is_locked:
             self.skipTest("the parent already holds the session build lock")
 
-        attempting_r, attempting_w = os.pipe()
-        acquired_r, acquired_w = os.pipe()
-        release_r, release_w = os.pipe()
-        child = None
-        parent_holds_lock = False
-        try:
-            jt.core.lock_acquire()
-            parent_holds_lock = True
-            child = os.fork()
-            if child == 0:
-                try:
-                    os.close(attempting_r)
-                    os.close(acquired_r)
-                    os.close(release_w)
-                    os.write(attempting_w, b"A")
-                    jt.core.lock_acquire()
-                    os.write(acquired_w, b"L")
-                    os.read(release_r, 1)
-                    jt.core.lock_release()
-                except BaseException as error:
-                    try:
-                        os.write(acquired_w, b"E" + repr(error).encode("utf8"))
-                    except OSError:
-                        pass
-                os._exit(0)
-
-            os.close(attempting_w)
-            attempting_w = -1
-            os.close(acquired_w)
-            acquired_w = -1
-            os.close(release_r)
-            release_r = -1
-
-            ready, _, _ = select.select([attempting_r], [], [], 10)
-            self.assertTrue(ready, "fork child did not reach lock acquisition")
-            self.assertEqual(os.read(attempting_r, 1), b"A")
-
-            # Keep the parent lock held for a bounded observation window. An
-            # inherited OFD or stale C++ _has_lock lets the child through here.
-            ready, _, _ = select.select([acquired_r], [], [], 0.25)
-            entered_before_release = os.read(acquired_r, 4096) if ready else b""
-
-            jt.core.lock_release()
-            parent_holds_lock = False
-            if entered_before_release:
-                entered_after_release = b""
-            else:
-                ready, _, _ = select.select([acquired_r], [], [], 10)
-                self.assertTrue(ready, "fork child did not acquire after parent release")
-                entered_after_release = os.read(acquired_r, 4096)
-            os.write(release_w, b"R")
-            _, status = os.waitpid(child, 0)
+        with _private_build_lock(self.lock):
+            attempting_r, attempting_w = os.pipe()
+            acquired_r, acquired_w = os.pipe()
+            release_r, release_w = os.pipe()
             child = None
-            entered = entered_before_release or entered_after_release
-            self.assertFalse(
-                entered_before_release,
-                "fork child entered the build critical section before parent release: "
-                + repr(entered_before_release),
-            )
-            self.assertEqual(entered, b"L")
-            self.assertTrue(os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status)
-        finally:
-            if parent_holds_lock:
-                jt.core.lock_release()
-            if child is not None:
-                try:
-                    os.write(release_w, b"R")
-                except OSError:
-                    pass
-                try:
-                    os.waitpid(child, 0)
-                except ChildProcessError:
-                    pass
-            for fd in (attempting_r, attempting_w, acquired_r, acquired_w, release_r, release_w):
-                if fd >= 0:
+            parent_holds_lock = False
+            try:
+                jt.core.lock_acquire()
+                parent_holds_lock = True
+                child = os.fork()
+                if child == 0:
                     try:
-                        os.close(fd)
+                        os.close(attempting_r)
+                        os.close(acquired_r)
+                        os.close(release_w)
+                        os.write(attempting_w, b"A")
+                        jt.core.lock_acquire()
+                        os.write(acquired_w, b"L")
+                        os.read(release_r, 1)
+                        jt.core.lock_release()
+                    except BaseException as error:
+                        try:
+                            os.write(acquired_w, b"E" + repr(error).encode("utf8"))
+                        except OSError:
+                            pass
+                    os._exit(0)
+
+                os.close(attempting_w)
+                attempting_w = -1
+                os.close(acquired_w)
+                acquired_w = -1
+                os.close(release_r)
+                release_r = -1
+
+                ready, _, _ = select.select([attempting_r], [], [], 10)
+                self.assertTrue(ready, "fork child did not reach lock acquisition")
+                self.assertEqual(os.read(attempting_r, 1), b"A")
+
+                # Keep the parent lock held for a bounded observation window. An
+                # inherited OFD or stale C++ _has_lock lets the child through here.
+                ready, _, _ = select.select([acquired_r], [], [], 0.25)
+                entered_before_release = os.read(acquired_r, 4096) if ready else b""
+
+                jt.core.lock_release()
+                parent_holds_lock = False
+                if entered_before_release:
+                    entered_after_release = b""
+                else:
+                    ready, _, _ = select.select([acquired_r], [], [], 10)
+                    self.assertTrue(ready, "fork child did not acquire after parent release")
+                    entered_after_release = os.read(acquired_r, 4096)
+                os.write(release_w, b"R")
+                _, status = os.waitpid(child, 0)
+                child = None
+                entered = entered_before_release or entered_after_release
+                self.assertFalse(
+                    entered_before_release,
+                    "fork child entered the build critical section before parent release: "
+                    + repr(entered_before_release),
+                )
+                self.assertEqual(entered, b"L")
+                self.assertTrue(os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status)
+            finally:
+                if parent_holds_lock:
+                    jt.core.lock_release()
+                if child is not None:
+                    try:
+                        os.write(release_w, b"R")
                     except OSError:
                         pass
+                    try:
+                        os.waitpid(child, 0)
+                    except ChildProcessError:
+                        pass
+                for fd in (attempting_r, attempting_w, acquired_r, acquired_w, release_r, release_w):
+                    if fd >= 0:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
 
     @unittest.skipUnless(hasattr(os, "fork"), "fork is required")
     def test_fork_child_lock_reopen_failure_is_reported_without_releasing_parent(self):

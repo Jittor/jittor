@@ -2,7 +2,7 @@
 
 from collections import OrderedDict
 from collections.abc import Mapping
-from typing import Any, cast
+from typing import Any, Iterable, Tuple, cast
 
 
 def _as_parameter(container, value):
@@ -30,19 +30,19 @@ class ParameterListAdapter:
     def _get_var_slot(self, name):
         if isinstance(name, str) and name.isdigit() and int(name) < len(self._values):
             return self._values[int(name)]
-        return super()._get_var_slot(name)
+        return cast(Any, super())._get_var_slot(name)
 
     def _set_var_slot(self, name, value):
         if isinstance(name, str) and name.isdigit() and int(name) < len(self._values):
             self._values[int(name)] = value
             return
-        super()._set_var_slot(name, value)
+        cast(Any, super())._set_var_slot(name, value)
 
     def _del_var_slot(self, name):
         if isinstance(name, str) and name.isdigit() and int(name) < len(self._values):
             del self._values[int(name)]
             return
-        super()._del_var_slot(name)
+        cast(Any, super())._del_var_slot(name)
 
     def __len__(self):
         return len(self._values)
@@ -107,19 +107,19 @@ class ParameterDictAdapter:
     def _get_var_slot(self, name):
         if name in self._values:
             return self._values[name]
-        return super()._get_var_slot(name)
+        return cast(Any, super())._get_var_slot(name)
 
     def _set_var_slot(self, name, value):
         if name in self._values or name not in self.__dict__:
             self._values[name] = value
             return
-        super()._set_var_slot(name, value)
+        cast(Any, super())._set_var_slot(name, value)
 
     def _del_var_slot(self, name):
         if name in self._values:
             del self._values[name]
             return
-        super()._del_var_slot(name)
+        cast(Any, super())._del_var_slot(name)
 
     def __len__(self):
         return len(self._values)
@@ -172,7 +172,7 @@ class ParameterDictAdapter:
 
     def update(self, values):
         if isinstance(values, Mapping) and not isinstance(values, (OrderedDict, ParameterDictAdapter)):
-            entries = sorted(values.items())
+            entries: Iterable[Tuple[Any, Any]] = sorted(values.items())
         elif isinstance(values, (Mapping, ParameterDictAdapter)):
             entries = values.items()
         else:

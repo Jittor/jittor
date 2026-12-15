@@ -35,6 +35,59 @@ _STORAGE_DTYPE_BYTES = {
 }
 
 
+class _StorageLayout:
+    """Private snapshot boundary; keep the real owner alive through fetch.
+
+    Native Vars do not expose Torch's public Storage or layout methods. Their
+    reach is only a candidate-selection bound, not the allocator's capacity.
+    The native flat carrier supplies and validates the actual exported extent.
+    """
+    def __init__(self, owner):
+        self.owner = owner
+        self.dtype = _jittor_dtype_name(owner.dtype)
+        self.width = _STORAGE_DTYPE_BYTES.get(self.dtype)
+        if self.width is None:
+            raise TypeError("unsupported checkpoint storage dtype: " + self.dtype)
+        self.device = str(getattr(owner, "device", "cpu"))
+        self.frontend = isinstance(owner, get_install_context(jt).target_namespace.Tensor)
+        self.storage = owner.untyped_storage() if self.frontend else None
+        self.carrier = None
+        if self.frontend:
+            self.stride = tuple(int(s) for s in owner.stride())
+            self.offset = int(owner.storage_offset())
+            self.contiguous = bool(owner.is_contiguous())
+            self.nbytes = int(self.storage.nbytes())
+        else:
+            self.stride = tuple(int(s) for s in owner._storage_strides())
+            self.offset = int(owner._storage_offset())
+            self.contiguous = bool(owner._storage_is_contiguous())
+            self.nbytes = (0 if int(owner.numel()) == 0 else self.width * (
+                self.offset + 1 + sum(max(0, (int(n) - 1) * s)
+                                      for n, s in zip(owner.shape, self.stride))))
+
+    def flat(self):
+        if self.carrier is None:
+            flat_fn = getattr(self.owner, "_storage_flat_view", None)
+            self.carrier = flat_fn() if callable(flat_fn) else self.owner
+        return self.carrier
+
+    def origin(self):
+        if getattr(self.owner, "is_meta", False):
+            return 0
+        if self.storage is not None:
+            return int(self.storage.data_ptr())
+        if self.nbytes == 0:
+            # Independent empty allocations can share a nonzero allocator
+            # sentinel. Only an empty view with real backing bytes has a
+            # physical origin suitable for alias grouping.
+            if int(self.flat().numel()) == 0:
+                return 0
+        jt.graph_replay_barrier(
+            "checkpoint storage exposes storage to an external consumer")
+        first = int(self.owner._storage_address)
+        return first - self.offset * self.width if first else 0
+
+
 def _storage_root(tensor):
     cur = tensor
     seen = set()
@@ -95,16 +148,17 @@ def _to_portable(obj, snapshots, shared_storages=None, _obj_memo=None, _tensor_g
         # display string or an importable Python dtype class reference.
         gkey = _tensor_groups.get(oid) if _tensor_groups is not None else id(_storage_root(obj))
         if gkey in shared_storages:
+            layout = _StorageLayout(obj)
             entry = {
                 _VAR_TAG: True,
                 "storage": shared_storages[gkey],
                 "shape": tuple(int(d) for d in obj.shape),
-                "stride": tuple(int(s) for s in obj.stride()),
-                "storage_offset": int(obj.storage_offset()),
-                "dtype": _jittor_dtype_name(obj.dtype),
+                "stride": layout.stride,
+                "storage_offset": layout.offset,
+                "dtype": layout.dtype,
                 "requires_grad": bool(obj.requires_grad),
                 "parameter": isinstance(obj, g.nn.Parameter),
-                "device": str(getattr(obj, "device", "cpu")),
+                "device": layout.device,
             }
         else:
             entry = {_VAR_TAG: True, "data": snapshots[id(obj)],
@@ -268,27 +322,40 @@ def _snapshot_tensors(obj):
                 to_sync.append(cand)
     if to_sync:
         jt.sync(to_sync, device_sync=False, weak_sync=False)
+    layouts = {}
+
+    def layout(value):
+        if id(value) not in layouts:
+            layouts[id(value)] = _StorageLayout(value)
+        return layouts[id(value)]
+
     tensor_groups = {}
     group_members = {}
     view_groups = set()
     for v in snapshot.tensors:
         root = _storage_root(v)
-        v_ptr = 0 if getattr(v, "is_meta", False) else int(v.untyped_storage().data_ptr())
-        r_ptr = 0 if getattr(root, "is_meta", False) else int(root.untyped_storage().data_ptr())
+        info = layout(v)
+        native_carrier = layout(info.flat()) if not info.frontend else None
+        v_ptr = info.origin()
+        r_ptr = layout(root).origin()
         if root is not v:
             phys = bool(getattr(v, "_storage_view_is_physical", lambda: False)())
-            same_dev = str(getattr(root, "device", "cpu")) == str(getattr(v, "device", "cpu"))
+            same_dev = layout(root).device == info.device
             if not phys or not same_dev or (v_ptr != 0 and v_ptr != r_ptr):
                 root = v
                 r_ptr = v_ptr
         ptr = v_ptr if v_ptr != 0 else r_ptr
-        gkey = ("ptr", str(getattr(v, "device", "cpu")), ptr) if ptr != 0 else ("id", id(root))
+        gkey = ("ptr", info.device, ptr) if ptr != 0 else ("id", id(root))
         tensor_groups[id(v)] = gkey
         group_members.setdefault(gkey, []).append((v, root))
         if (root is not v
-                or int(v.storage_offset()) != 0
+                or info.offset != 0
                 or getattr(v, "_jittor_torch_meta_layout", None) is not None
-                or not bool(v.is_contiguous())):
+                or not info.contiguous
+                # A sole surviving prefix (including an empty prefix) still
+                # owns backing bytes after its Python parent is released.
+                or (native_carrier is not None and native_carrier.nbytes > info.nbytes)
+                or (not info.frontend and info.dtype == "bfloat16")):
             view_groups.add(gkey)
     shared_groups = {gk for gk, members in group_members.items() if len(members) > 1} | view_groups
     fetch_keys = []
@@ -305,18 +372,30 @@ def _snapshot_tensors(obj):
         best = max(
             cands,
             key=lambda t: (
-                int(t.untyped_storage().nbytes()),
-                int(t.storage_offset()) == 0,
-                bool(t.is_contiguous()),
+                layout(t).nbytes,
+                layout(t).offset == 0,
+                layout(t).contiguous,
             ),
         )
-        flat_fn = getattr(best, "_storage_flat_view", None)
-        flat_var = flat_fn() if callable(flat_fn) else best
+        flat_var = layout(best).flat()
+        flat_layout = layout(flat_var)
+        required = max(layout(v).nbytes for v, _ in group_members[gkey])
+        if (flat_layout.offset != 0 or not flat_layout.contiguous
+                or flat_layout.device != layout(best).device
+                or int(flat_var.numel()) * flat_layout.width < required
+                or (required and flat_layout.origin() != layout(best).origin())):
+            raise RuntimeError("checkpoint storage carrier does not cover saved views")
+        if (flat_layout.dtype == "bfloat16"
+                and any(not layout(v).frontend for v, _ in group_members[gkey])):
+            # The native fetch converts BF16 to float32. Export its physical
+            # words instead so NaN payloads survive, using the existing typed
+            # storage schema and loader, without copying individual views.
+            flat_var = jt.reinterpret_view(flat_var, flat_var.shape, "uint16")
         fetch_keys.append(("storage", gkey))
         fetch_vars.append(flat_var)
         storage_meta[gkey] = (
             _jittor_dtype_name(flat_var.dtype),
-            str(getattr(best, "device", "cpu")),
+            layout(best).device,
         )
     for v in snapshot.tensors:
         if tensor_groups[id(v)] not in shared_groups:

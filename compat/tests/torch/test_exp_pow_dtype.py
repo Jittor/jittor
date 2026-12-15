@@ -42,8 +42,10 @@ def _close_contraction(value, expected, dtype, device):
 
 @pytest.fixture(autouse=True)
 def _device_scope_and_no_fallbacks(request):
-    before = jt.core.backend_fallback_count()
     device = request.node.callspec.params['device']
+    if device != 'cpu' and not _test_capability.any_accelerator_enabled(backend=jt):
+        pytest.skip('No accelerator backend enabled')
+    before = jt.core.backend_fallback_count()
     # Native scalar factories follow the ambient backend. Exercise each
     # declared device under its own runtime scope, including on NPU hosts.
     with jt.runtime.scope(use_cuda=int(device != 'cpu')):

@@ -426,7 +426,10 @@ print("2e-4（小 10 倍）    %+7.3f   %3d/128   %s"
       % (weak_w, weak_recognised, weak_counts))
 
 assert weak_w < 0, "对照组的 W 估计没有落到负值，这次对照没成立"
-assert weak_recognised < recognised, "对照组反而更好，说明对照变量没起作用"
+# Total hits alone do not distinguish diversity from mode collapse.
+assert sum(counts.values()) == recognised, "基线模式计数与识别总数不一致"
+assert sum(weak_counts.values()) == weak_recognised, "对照模式计数与识别总数不一致"
+assert len(weak_counts) < len(counts), "对照组模式覆盖没有减少，这次对照没成立"
 ```
 
 两列读数的差别不在大小，而在**符号**：

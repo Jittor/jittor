@@ -71,17 +71,18 @@ class TestOfflineSafeExternDeps(unittest.TestCase):
         self.assertEqual(called, ["cublas", "curand", "cudnn"])
 
     def test_pyproject_cuda13_extra_includes_complete_math_and_comm_stack(self):
-        text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        # Extract the cuda13 list block and verify core CUDA 13 libraries exist.
-        start = text.index("cuda13 = [")
-        end = text.index("]", start)
-        block = text[start:end]
-        for pkg in (
-            "nvidia-cuda-nvcc", "nvidia-cuda-runtime", "nvidia-cublas",
-            "nvidia-curand", "nvidia-cufft", "nvidia-cusparse",
-            "nvidia-cuda-nvrtc", "nvidia-cudnn-cu13", "nvidia-nccl-cu13",
-        ):
-            self.assertIn(pkg, block, f"cuda13 extra missing {pkg}")
+        from tools.build.generate_manifest import config_at
+
+        extras = config_at(ROOT)["project"]["optional-dependencies"]
+        for extra in ("cu13", "cu130"):
+            with self.subTest(extra=extra):
+                block = "\n".join(extras[extra])
+                for pkg in (
+                    "nvidia-cuda-nvcc", "nvidia-cuda-runtime", "nvidia-cublas",
+                    "nvidia-curand", "nvidia-cufft", "nvidia-cusparse",
+                    "nvidia-cuda-nvrtc", "nvidia-cudnn-cu13", "nvidia-nccl-cu13",
+                ):
+                    self.assertIn(pkg, block, f"{extra} extra missing {pkg}")
 
 
 if __name__ == "__main__":

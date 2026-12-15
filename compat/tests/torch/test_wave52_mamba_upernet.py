@@ -32,6 +32,13 @@ import jittor as jt
 from jittor._runtime.fallback import forbid_backend_fallbacks
 from jittor.nn.functional._layout import channels_last_source, channels_last_view
 
+from _helpers.capability import require_accelerator
+
+
+@pytest.fixture(autouse=True)
+def _require_cuda_backend():
+    require_accelerator("cuda")
+
 
 def _make_nhwc(arr_nchw, dtype, device="cuda"):
     arr_nhwc = np.ascontiguousarray(np.transpose(arr_nchw, (0, 2, 3, 1)))

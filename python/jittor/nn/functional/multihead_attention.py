@@ -145,7 +145,13 @@ def multi_head_attention_forward(
         )
         if query is key and key is value:
             proj = jt.nn.linear(query, in_proj_weight, in_proj_bias)
-            if not need_weights and bias_k is None and not add_zero_attn and static_k is None and static_v is None:
+            if (
+                not need_weights
+                and bias_k is None
+                and not add_zero_attn
+                and static_k is None
+                and static_v is None
+            ):
                 proj_5d = proj.reshape(target_length, batch_size, 3, int(num_heads), head_dim)
                 q = proj_5d[:, :, 0].permute(1, 2, 0, 3)
                 k = proj_5d[:, :, 1].permute(1, 2, 0, 3)
@@ -172,7 +178,9 @@ def multi_head_attention_forward(
                         else:
                             attention_bias = attn_mask
                         if attention_bias.ndim == 2:
-                            attention_bias = attention_bias.reshape(1, 1, target_length, source_length)
+                            attention_bias = attention_bias.reshape(
+                                1, 1, target_length, source_length
+                            )
                         else:
                             attention_bias = attention_bias.reshape(
                                 batch_size, int(num_heads), target_length, source_length
@@ -185,10 +193,14 @@ def multi_head_attention_forward(
                             padding_bias = key_padding_mask
                         padding_bias = padding_bias.reshape(batch_size, 1, 1, source_length)
                         attention_bias = (
-                            padding_bias if attention_bias is None else attention_bias + padding_bias
+                            padding_bias
+                            if attention_bias is None
+                            else attention_bias + padding_bias
                         )
                 output = jt.nn.scaled_dot_product_attention(
-                    q, k, v,
+                    q,
+                    k,
+                    v,
                     attn_mask=attention_bias,
                     dropout_p=dropout_probability if training else 0.0,
                     is_causal=causal_hint,

@@ -432,7 +432,7 @@ def _install_reductions(g):
 from .methods import _install_tensor_methods
 
 from ...tensor_state import compatibility_owner
-from ...frontend import tensor_frontend
+from ...frontend import _native_var_device, _placement_request, tensor_frontend
 
 _native_grad = jt.grad
 _native_index_select = jt.index_select
@@ -686,11 +686,29 @@ def _cuda_scalar_sequence(data, Var, device):
                and item.device == source_device and item.dtype == source_dtype for item in data)
 
 
+def _input_devices(data, requested, meta):
+    """Copy or alias at source placement, then perform any requested transfer."""
+    if meta:
+        return "cpu", requested
+    source = _native_var_device(jt, data)
+    if source is None:
+        return requested, requested
+    if requested is None:
+        from ...types import active_device_context
+        requested = active_device_context()
+    if requested is not None:
+        if not (_device_is_cpu(requested) or _device_is_cuda(requested)):
+            return requested, requested
+        _placement_request(jt, requested)
+    return source, requested
+
+
 def tensor(data, dtype=None, device=None, requires_grad=False, **kw):
     g = compatibility_owner(jt)
     Var = g.Var
     meta = _is_meta_device_request(device) or (device is None and in_meta_device_context())
-    with tensor_frontend(Var, device="cpu" if meta else device, like=data):
+    source_device, device = _input_devices(data, device, meta)
+    with tensor_frontend(Var, device=source_device, like=data):
         if type(data) in (list, tuple) and not data and not kw:
             # There are no host bytes to convert or migrate. Construct fresh
             # storage metadata directly in the requested frontend/device scope.
@@ -781,7 +799,8 @@ def as_tensor(data, dtype=None, device=None):
     g = compatibility_owner(jt)
     Var = g.Var
     meta = _is_meta_device_request(device)
-    with tensor_frontend(Var, device="cpu" if meta else device, like=data):
+    source_device, device = _input_devices(data, device, meta)
+    with tensor_frontend(Var, device=source_device, like=data):
         if isinstance(data, jt.Var):
             r = data if isinstance(data, Var) else g.Tensor(data)
             if dtype is not None and _jittor_dtype_name(r.dtype) != _dtype_to_str(dtype):
@@ -1056,7 +1075,16 @@ def cat(tensors, dim=0, out=None, axis=None):
 
 
 def _cat_impl(tensors, dim=0, out=None, axis=None):
-    if out is None and axis is None and type(dim) is int:
+    # Check placement before any fused provider can construct the result.
+    # An active __torch_function__ owns the call even for Var subclasses
+    # and may accept combinations that the dense implementation rejects.
+    from ..cuda.api import _torch_function_override
+    fast_inputs = (out is None and axis is None and type(dim) is int
+                   and type(tensors) in (list, tuple)
+                   and all(isinstance(t, jt.Var) and _torch_function_override(type(t)) is None
+                           for t in tensors))
+    if fast_inputs:
+        jt.core.dispatch_context(tensors)
         if (dim in (2, -2) and jt.flags.keep_graph == 2 and jt.flags.no_grad
                 and not jt.flags.amp_reg and type(tensors) in (list, tuple) and len(tensors) == 2
                 and isinstance(tensors[1], jt.Var) and tensors[1].ndim == 4
@@ -1136,19 +1164,26 @@ def _cat_impl(tensors, dim=0, out=None, axis=None):
                 [_jt_concat([_t.unbind(0)[i] for _t in _seq], dim=dim - 1) for i in range(len(_seq[0]))],
                 ragged_idx=getattr(_seq[0], "_ragged_idx", _seq[0].dim() - 1),
             )
-        for _t in _seq:
+        overrides = {}
+        for _t in _seq if out is None else [*_seq, out]:
             _tp = type(_t)
-            if _tp is jt.Var or _tp is g.Var:
+            if _tp is jt.Var or _tp is g.Var or _tp in overrides:
                 continue
-            from ..cuda.api import _torch_function_override
             _tf = _torch_function_override(_tp)
             if _tf is not None:
-                _kw = {}
-                if dim != 0: _kw["dim"] = dim
-                if out is not None: _kw["out"] = out
-                _types = tuple(dict.fromkeys(type(_x) for _x in _seq))
-                return _tf(g.cat, _types, (_seq,), _kw)
+                overrides[_tp] = _tf
+        if overrides:
+            _kw = {}
+            if dim != 0: _kw["dim"] = dim
+            if out is not None: _kw["out"] = out
+            # Only overriding types participate. Keep the caller's sequence
+            # and the existing first-override dispatch order.
+            values = tensors if isinstance(tensors, (list, tuple)) else _seq
+            return next(iter(overrides.values()))(g.cat, tuple(overrides), (values,), _kw)
     tensors = [t for t in tensors if t is not None]
+    if not fast_inputs:
+        # Even skipped empty inputs and a write-through out= must agree.
+        jt.core.dispatch_context(tensors if out is None else [*tensors, out])
     nonempty = [t for t in tensors if t.numel() > 0]
     out_dtype = tensors[0].dtype
     for t in tensors[1:]:
@@ -1678,7 +1713,7 @@ def install_methods(ctx):
 
     g.cat = g.concat = g.concatenate = jt.core._compat_eager_arithmetic(
         Var, tuple(_BINARY_APIS[name] for name in _FAST_BINARY_OPERATORS[:6]),
-        _autocast_state.order, cat)
+        _autocast_state.order, cat, g.__name__)
     # torch's Tensor.size() returns a torch.Size (tuple subclass) when called with
     # no arg, and an int for size(dim); jittor's native size() returns a NanoVector,
     # which breaks torch idioms like `(n,) + data.size()[1:]` (mmdet's unmap()).

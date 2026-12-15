@@ -110,6 +110,77 @@ class TestDtypeObjects(Base):
         self.assertFalse(x.dtype == "torch.float32")
         self.assertFalse(x.dtype == torch.int32)
 
+    def test_is_signed_metadata(self):
+        # Native Torch metadata, including already-published shell dtypes.
+        signed = (
+            "int8", "int16", "int32", "int64", "float16", "bfloat16",
+            "float32", "float64", "complex32", "complex64", "complex128",
+            "float8_e4m3fn", "float8_e4m3fnuz", "float8_e5m2",
+            "float8_e5m2fnuz", "float4_e2m1fn_x2",
+            "int1", "int2", "int3", "int4", "int5", "int6", "int7",
+        )
+        unsigned = (
+            "bool", "uint8", "uint16", "uint32", "uint64", "float8_e8m0fnu",
+            "uint1", "uint2", "uint3", "uint4", "uint5", "uint6", "uint7",
+        )
+        for names, expected in ((signed, True), (unsigned, False)):
+            for name in names:
+                with self.subTest(dtype=name):
+                    result = getattr(torch, name).is_signed
+                    self.assertIs(result, expected)
+                    self.assertFalse(callable(result))
+
+    def test_is_signed_aliases(self):
+        aliases = (
+            ("float", "float32"), ("double", "float64"), ("half", "float16"),
+            ("short", "int16"), ("int", "int32"), ("long", "int64"),
+            ("cfloat", "complex64"), ("cdouble", "complex128"),
+        )
+        for alias, canonical in aliases:
+            with self.subTest(alias=alias):
+                self.assertIs(getattr(torch, alias), getattr(torch, canonical))
+                self.assertIs(getattr(torch, alias).is_signed, True)
+
+    def test_is_signed_quantized_metadata_raises(self):
+        for name in ("qint8", "qint32", "quint8", "quint4x2", "quint2x4"):
+            with self.subTest(dtype=name):
+                with self.assertRaisesRegex(
+                        RuntimeError, "^isSignedType not supported for quantized types$"):
+                    getattr(torch, name).is_signed
+
+    def test_is_signed_is_immutable(self):
+        from jittor.compat.torch.types import dtype as dtype_type
+
+        self.assertIs(type(torch.int64), dtype_type)
+        self.assertEqual(dtype_type.__module__, "jittor.compat.torch.types")
+        descriptor = vars(dtype_type)["is_signed"]
+        self.assertIsInstance(descriptor, property)
+        self.assertEqual(descriptor.fget.__module__, dtype_type.__module__)
+        self.assertIsNone(descriptor.fset)
+        self.assertIsNone(descriptor.fdel)
+        for name in dir(torch):
+            value = getattr(torch, name)
+            if isinstance(value, torch.dtype):
+                with self.subTest(dtype=name):
+                    with self.assertRaises(AttributeError):
+                        value.is_signed = False
+                    with self.assertRaises(AttributeError):
+                        del value.is_signed
+
+    def test_signed_metadata_does_not_enable_shell_dtype_allocation(self):
+        # These objects expose metadata, but still have no Jittor compute path.
+        names = (
+            "complex32", "qint8", "quint8", "qint32", "quint4x2", "quint2x4",
+            "float8_e4m3fn", "float8_e4m3fnuz", "float8_e5m2",
+            "float8_e5m2fnuz", "float8_e8m0fnu", "float4_e2m1fn_x2",
+            "uint1", "uint2", "uint3", "uint4", "uint5", "uint6", "uint7",
+            "int1", "int2", "int3", "int4", "int5", "int6", "int7",
+        )
+        for name in names:
+            with self.subTest(dtype=name):
+                with self.assertRaisesRegex(NotImplementedError, "metadata-only dtype"):
+                    torch.empty(0, device="cpu", dtype=getattr(torch, name))
+
     def test_is_floating_point(self):
         self.assertTrue(torch.float32.is_floating_point)
         self.assertTrue(torch.float64.is_floating_point)

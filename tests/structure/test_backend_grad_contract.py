@@ -355,6 +355,18 @@ BACKEND_GRAD_COVERAGE = (
     ("backends/cuda/kernels/nn/loss_cuda.py", "_NllLossCuda",
      "compat/tests/torch/test_fused_loss_and_avg_pool_cuda.py::test_cross_entropy_and_nll_cuda_cpu_parity",
      "cuda_cpu_jittor"),
+    ("backends/cuda/kernels/nn/resize_cuda.py", "_ResizeBilinear2dBwdCuda",
+     "compat/tests/torch/test_fused_loss_and_avg_pool_cuda.py::test_backward_kernel_gradients_have_exact_numpy_references",
+     "cuda_numpy"),
+    ("backends/cuda/kernels/pooling/avg_pool_cuda.py", "_AdaptiveAvgPool2dBwdCuda",
+     "compat/tests/torch/test_fused_loss_and_avg_pool_cuda.py::test_backward_kernel_gradients_have_exact_numpy_references",
+     "cuda_numpy"),
+    ("backends/cuda/kernels/pooling/avg_pool_cuda.py", "_AvgPool2dBwdCuda",
+     "compat/tests/torch/test_fused_loss_and_avg_pool_cuda.py::test_backward_kernel_gradients_have_exact_numpy_references",
+     "cuda_numpy"),
+    ("backends/cuda/kernels/pooling/avg_pool_cuda.py", "_AvgPool3dBwdCuda",
+     "compat/tests/torch/test_fused_loss_and_avg_pool_cuda.py::test_backward_kernel_gradients_have_exact_numpy_references",
+     "cuda_numpy"),
     ("backends/cuda/kernels/nn/resize_cuda.py", "_ResizeBilinear2dCuda",
      "compat/tests/torch/test_grid_sample_and_resize_cuda.py::test_interpolate_bilinear_cuda_cpu_parity",
      "cuda_cpu_jittor"),
@@ -835,8 +847,8 @@ def test_the_manifest_is_exactly_the_gradients_in_the_tree():
 
 
 def test_the_manifest_has_no_duplicate_rows():
-    keys = [(source, symbol) for source, symbol, _, _ in BACKEND_GRAD_COVERAGE]
-    assert len(keys) == len(set(keys)), "duplicate rows in BACKEND_GRAD_COVERAGE"
+    assert len(BACKEND_GRAD_COVERAGE) == len(set(BACKEND_GRAD_COVERAGE)), (
+        "duplicate reference routes in BACKEND_GRAD_COVERAGE")
 
 
 def test_every_route_names_a_test_that_exists():

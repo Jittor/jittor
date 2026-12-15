@@ -86,6 +86,19 @@ class _ScaledInt8Weight(torch.Tensor):
         raise NotImplementedError("Unhandled op %r" % (func,))
 
 
+def _positional_only_fixture(function):
+    """Keep native positional-only binding without Python 3.8 source syntax."""
+    code = function.__code__
+    if hasattr(code, "co_posonlyargcount"):
+        function.__code__ = code.replace(co_posonlyargcount=code.co_argcount)
+        return function
+
+    def positional(*args):
+        return function(*args)
+
+    return positional
+
+
 class _PositionalUnflattenWrapper(torch.Tensor):
     """Wrapper subclass implementing positional-only __tensor_unflatten__."""
 
@@ -101,7 +114,8 @@ class _PositionalUnflattenWrapper(torch.Tensor):
         return ["inner"], None
 
     @staticmethod
-    def __tensor_unflatten__(inner, ctx, size, stride, /):
+    @_positional_only_fixture
+    def __tensor_unflatten__(inner, ctx, size, stride):
         return _PositionalUnflattenWrapper(inner["inner"])
 
     @classmethod
@@ -270,6 +284,17 @@ class TestWrapperSubclassAndDispatch(unittest.TestCase):
     def test_portable_load_supports_positional_only_tensor_unflatten(self):
         # D-9: torch.save/torch.load must invoke __tensor_unflatten__ positionally.
         import io
+        import inspect
+
+        unflatten = _PositionalUnflattenWrapper.__tensor_unflatten__
+        with self.assertRaises(TypeError):
+            unflatten(inner={}, ctx=None, size=(), stride=())
+        if hasattr(unflatten.__code__, "co_posonlyargcount"):
+            self.assertEqual(unflatten.__code__.co_posonlyargcount, 4)
+            self.assertTrue(all(
+                parameter.kind == inspect.Parameter.POSITIONAL_ONLY
+                for parameter in inspect.signature(unflatten).parameters.values()
+            ))
 
         buf = io.BytesIO()
         original = _PositionalUnflattenWrapper(torch.tensor([3.0, 5.0]))

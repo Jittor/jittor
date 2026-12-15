@@ -1062,7 +1062,13 @@ VarHolder::VarHolder(VarPtr&& v) {
 }
 
 VarHolder::VarHolder(VarHolder* v) : var(v->var) {
-    own_holder();
+    // The source is freed without a destructor below. Unlink it while its
+    // address is valid, then publish this replacement without changing Var
+    // liveness. An explicitly released source must remain unpublished.
+    if (v->var_holder_prev) {
+        v->release_holder();
+        own_holder();
+    }
     runtime_holder_state().replace(v->holder_link, holder_link,
                                    v->pending_link, pending_link, this);
     capture_record = v->capture_record;
@@ -2568,15 +2574,14 @@ VarHolder* VarHolder::strided_view_from(
     return out;
 }
 
-int64 VarHolder::physical_storage_numel() {
+int64 VarHolder::physical_storage_nbytes() {
     size_t elem_bytes = var->dsize();
-    if (elem_bytes == 0) return var->num;
     std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
     if (async_exec_inflight.load(std::memory_order_acquire) != 0)
         ring_lock.lock();
     if (view && !view->physical_storage && view->physical_root_bytes >= 0) {
         int64 cap_bytes = std::max(view->physical_root_bytes, var->storage_capacity_bytes);
-        return cap_bytes / static_cast<int64>(elem_bytes);
+        return cap_bytes;
     }
     int64 cap_bytes = var->storage_capacity_bytes;
     if (view && view->physical_storage && view->base) {
@@ -2598,8 +2603,14 @@ int64 VarHolder::physical_storage_numel() {
         if (reach_bytes > cap_bytes) cap_bytes = reach_bytes;
     }
     return cap_bytes >= 0
-        ? (cap_bytes / static_cast<int64>(elem_bytes))
-        : (var->is_contiguous() ? var->num : 0);
+        ? cap_bytes
+        : (var->is_contiguous() ? var->num * static_cast<int64>(elem_bytes) : 0);
+}
+
+int64 VarHolder::physical_storage_numel() {
+    size_t elem_bytes = var->dsize();
+    if (elem_bytes == 0) return var->num;
+    return physical_storage_nbytes() / static_cast<int64>(elem_bytes);
 }
 
 VarHolder* VarHolder::strided_view_in_allocation(

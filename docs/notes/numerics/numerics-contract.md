@@ -357,7 +357,11 @@ dim 0：改前改后同为 2.47e-3。这不是退化——**NumPy 在同一形�
 - 上次复查：2026-09-11
 - 基线：`2d716db31`
 - 复查触发：本页任何一条对应的测试文件变红、或其断言被放宽时
+<!-- github-only -->
 <a id="rmsnorm-rounding-order"></a>
+<!-- /github-only -->
+
+(rmsnorm-rounding-order)=
 
 ## RMSNorm 的舍入顺序
 

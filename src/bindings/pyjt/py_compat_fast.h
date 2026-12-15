@@ -175,7 +175,7 @@ void compat_fast_bind_binary(PyObject* natives, PyObject* mark_cpu_like,
 // frontend implementations for promotion, overrides and autograd.
 // @pyjt(_compat_eager_arithmetic)
 PyObject* compat_eager_arithmetic(PyObject* tensor_type, PyObject* operators,
-                                  PyObject* autocast_order, PyObject* cat);
+                                  PyObject* autocast_order, PyObject* cat, PyObject* module_name);
 
 // `tensor <op> other` for the common case of `method_api._promoting_binary`
 // and `_true_division`: a Var of the same dtype (not unsigned; floating for a

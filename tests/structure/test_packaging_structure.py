@@ -19,7 +19,8 @@ class TestPackagingStructure(unittest.TestCase):
         # Core package-data maps resources outside python/. A pip install can
         # otherwise succeed while the installed JIT compiler lacks its sources.
         spec = importlib.util.spec_from_file_location(
-            "manifest_container_contract", self.repo_root / "tools/build/generate_manifest.py")
+            "manifest_container_contract", self.repo_root / "tools/build/generate_manifest.py"
+        )
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         roots = {Path(path).parts[0] for path in module.runtime_resources(self.repo_root)}
@@ -114,10 +115,15 @@ class TestPackagingStructure(unittest.TestCase):
         from packaging.utils import canonicalize_name
 
         tree = ast.parse((self.python_root / "jittor/__init__.py").read_text())
-        versions = [ast.literal_eval(node.value) for node in tree.body
-                    if isinstance(node, ast.Assign)
-                    and any(isinstance(target, ast.Name) and target.id == "__version__"
-                            for target in node.targets)]
+        versions = [
+            ast.literal_eval(node.value)
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Name) and target.id == "__version__"
+                for target in node.targets
+            )
+        ]
         self.assertEqual(len(versions), 1, "core version must remain a single literal")
         core_version = versions[0]
         with (self.repo_root / "compat/pyproject.toml").open("rb") as stream:

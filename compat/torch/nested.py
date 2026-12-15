@@ -16,7 +16,7 @@ class _TorchSize(tuple):
     def __new__(cls, sizes=()):
         # torch.Size stores plain ints read through __index__, so
         # torch.Size((2, np.int64(1))) compares equal to a tensor's shape.
-        return super().__new__(cls, map(index, sizes))
+        return super().__new__(cls, cast(Any, tuple(index(size) for size in sizes)))
 
     def numel(self):
         n = 1

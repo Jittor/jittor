@@ -10,6 +10,7 @@ from ...diagnostics import swallowed
 from ...permissive import install_permissive_package
 from ...transaction import active_transaction
 from ..fidelity import Fidelity, register_api_bindings, register_fidelity
+from ..library import _CustomOpDef
 from ..library import infer_schema as _api_library_infer_schema
 from ..library import install_torch_library
 from ..quantization import (
@@ -1290,12 +1291,16 @@ def install(ctx):
     _library_infer_schema.infer_schema = _api_library_infer_schema
     _library_module.infer_schema = _library_infer_schema
     _modules["torch._library.infer_schema"] = _library_infer_schema
+    _library_custom_ops = _types2.ModuleType("torch._library.custom_ops")
+    _library_custom_ops.CustomOpDef = _CustomOpDef
+    _modules["torch._library.custom_ops"] = _library_custom_ops
     # torch._prims_common: reference/prim metadata helpers. Libraries import
     # `suggest_memory_format`, `make_contiguous_strides_for` and the wrapper
     # `_maybe_convert_to_dtype` at module scope; the answers are layout
     # arithmetic and do not need a prims interpreter.
     _prims_common = _types2.ModuleType("torch._prims_common")
 
+    _prims_common.TensorLikeType = g.Tensor
     _prims_common.suggest_memory_format = _prims_suggest_memory_format
     _prims_common.make_contiguous_strides_for = _prims_make_contiguous_strides_for
     _prims_common.compute_required_storage_length = _prims_compute_required_storage_length

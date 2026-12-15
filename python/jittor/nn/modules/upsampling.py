@@ -42,8 +42,10 @@ class Upsample(jt.Module):
             # integer factors and rejects fractional ones instead of silently
             # substituting the rounded output-size ratio.
             from jittor.nn.functional.interpolation import interpolate
-            return interpolate(x, scale_factor=self.scale_factor, mode=self.mode,
-                               align_corners=self.align_corners)
+
+            return interpolate(
+                x, scale_factor=self.scale_factor, mode=self.mode, align_corners=self.align_corners
+            )
         if isinstance(self.scale_factor, float):
             return jt.nn.upsample(
                 x,
