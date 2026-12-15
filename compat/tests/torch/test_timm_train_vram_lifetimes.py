@@ -96,3 +96,31 @@ def test_validation_releases_guarded_training_graph_and_can_resume():
         run(x).item()
     assert run._cuda_graph
     np.testing.assert_allclose(model.weight.detach().cpu().numpy(), initial - 2, atol=1e-6)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_large_channels_last_depthwise_handles_partial_tiles(with_bias):
+    from jittor.nn.functional._layout import channels_last_view
+    from jittor.backends.cuda.kernels.nn.depthwise_nhwc_cuda import supports_depthwise_nhwc
+
+    rng = np.random.default_rng(748)
+    values = rng.normal(size=(17, 35, 37, 128)).astype(np.float32)
+    kernels = rng.normal(size=(128, 1, 5, 7)).astype(np.float32)
+    offsets = rng.normal(size=128).astype(np.float32) if with_bias else None
+    with torch.no_grad():
+        x = channels_last_view(torch.tensor(values, device="cuda"))
+        w = torch.tensor(kernels, device="cuda")
+        bias = torch.tensor(offsets, device="cuda") if with_bias else None
+        assert supports_depthwise_nhwc(x, w, bias, (1, 1), (2, 3), (1, 1), 128)
+        y = torch.nn.functional.conv2d(x, w, bias, padding=(2, 3), groups=128)
+        assert y.is_cuda
+        actual = y.cpu().numpy().transpose(0, 2, 3, 1)
+    expected = np.zeros_like(values, dtype=np.float64)
+    padded = np.pad(values, ((0, 0), (2, 2), (3, 3), (0, 0)))
+    for row in range(5):
+        for col in range(7):
+            expected += padded[:, row:row + 35, col:col + 37] * kernels[:, 0, row, col]
+    if with_bias:
+        expected += offsets
+    np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=1e-5)

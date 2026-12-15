@@ -298,6 +298,72 @@ def _source(n, c, h, w, kh, kw, sh, sw, ph, pw, dh, dw, elem_bytes, has_bias, ha
     return header, launch
 
 
+def _use_spatial_tile(n, c, h, w, kh, kw, stride, dilation):
+    # Each warp computes the same spatial tile across adjacent channels.
+    # Require enough full tiles to hide the latency of the filter loads.
+    return (kh * kw > 32 and tuple(stride) == tuple(dilation) == (1, 1)
+            and c % 32 == 0 and n * c * (h // 4) * (w // 4) >= 128 * 128 * 8)
+
+
+@lru_cache(maxsize=128)
+def _spatial_source(n, c, h, w, kh, kw, ph, pw, has_bias, weight_khwc):
+    oh, ow = h + 2 * ph - kh + 1, w + 2 * pw - kw + 1
+    rows, cols = (oh + 3) // 4, (ow + 3) // 4
+    blocks = (n * rows * cols * c + 127) // 128
+    # Reuse one row of the input footprint across four output rows. Keep
+    # filter traversal in row-major order for every output accumulator.
+    header = f"""
+    __global__ void depthwise_spatial(const float* x, const float* weight,
+                                      const float* bias, float* y) {{
+        const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+        const unsigned tile = i / {c};
+        const int ch = i % {c};
+        const int b = tile / {rows * cols};
+        if (b >= {n}) return;
+        const int row = tile / {cols} % {rows} * 4;
+        const int col = tile % {cols} * 4;
+        float acc[4][4] = {{}};
+        #pragma unroll
+        for (int r = 0; r < {kh + 3}; ++r) {{
+            const int iy = row + r - {ph};
+            if ((unsigned)iy >= {h}) continue;
+            float pixels[{kw + 3}];
+            #pragma unroll
+            for (int j = 0; j < {kw + 3}; ++j) {{
+                const int ix = col + j - {pw};
+                pixels[j] = (unsigned)ix < {w} ? x[((b * {h} + iy) * {w} + ix) * {c} + ch] : 0.f;
+            }}
+            #pragma unroll
+            for (int a = 0; a < 4; ++a) {{
+                if (r < a || r >= a + {kh}) continue;
+                #pragma unroll
+                for (int k = 0; k < {kw}; ++k) {{
+                    const int tap = (r - a) * {kw} + k;
+                    const float f = weight[{'tap * ' + str(c) + ' + ch' if weight_khwc else 'ch * ' + str(kh * kw) + ' + tap'}];
+                    #pragma unroll
+                    for (int d = 0; d < 4; ++d)
+                        acc[a][d] = fmaf(pixels[k + d], f, acc[a][d]);
+                }}
+            }}
+        }}
+        #pragma unroll
+        for (int a = 0; a < 4; ++a) {{
+            #pragma unroll
+            for (int d = 0; d < 4; ++d) {{
+                if (row + a < {oh} && col + d < {ow})
+                    y[((b * {oh} + row + a) * {ow} + col + d) * {c} + ch] =
+                        acc[a][d]{' + bias[ch]' if has_bias else ''};
+            }}
+        }}
+    }}
+    """
+    launch = f"""
+    depthwise_spatial<<<{blocks}, 128>>>(in0_p, in1_p, {'in2_p' if has_bias else 'nullptr'}, out0_p);
+    CHECK(cudaGetLastError() == cudaSuccess);
+    """
+    return header, launch
+
+
 def supports_depthwise_nhwc(x, weight, bias, stride, padding, dilation, groups, **kwargs):
     from jittor.nn.functional._layout import channels_last_source
 
@@ -323,7 +389,8 @@ def supports_depthwise_nhwc(x, weight, bias, stride, padding, dilation, groups, 
     # A width tile reads four channels per lane for every filter tap.
     # With a large FP32 footprint and enough spatial work, the row kernel
     # amortizes its layout conversion and avoids repeated float4 loads.
-    if xd == "float32" and kh * kw > 32 and x.numel() >= (1 << 20):
+    if (xd == "float32" and kh * kw > 32 and x.numel() >= (1 << 20)
+            and not _use_spatial_tile(n, c, h, w, kh, kw, stride, dilation)):
         return False
     oh = (h + 2 * padding[0] - kh) // stride[0] + 1
     ow = (w + 2 * padding[1] - kw) // stride[1] + 1
@@ -344,10 +411,14 @@ def _run_depthwise_nhwc(dense, weight_c, bias_c, stride, padding, dilation,
         inputs.append(bias_c)
     elif has_affine:
         inputs.extend(affine)
-    header, launch = _source(
-        n, c, h, w, kh, kw, *stride, *padding, *dilation,
-        elem_bytes, has_bias, has_affine, bool(silu), bool(weight_khwc),
-    )
+    if (elem_bytes == 4 and not has_affine and not silu
+            and _use_spatial_tile(n, c, h, w, kh, kw, stride, dilation)):
+        header, launch = _spatial_source(n, c, h, w, kh, kw, *padding, has_bias, weight_khwc)
+    else:
+        header, launch = _source(
+            n, c, h, w, kh, kw, *stride, *padding, *dilation,
+            elem_bytes, has_bias, has_affine, bool(silu), bool(weight_khwc),
+        )
     return jt.code((n, oh, ow, c), dense.dtype, inputs,
                    cuda_header=header, cuda_src=launch).stop_grad()
 
