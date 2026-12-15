@@ -3,8 +3,10 @@
 #include "core/var.h"
 #include "ops/composite/op_capability.h"
 #include "runtime/async_exec.h"
+#include "runtime/backend.h"
 #include "runtime/device.h"
 #include "runtime/executor_entry.h"
+#include "runtime/graph_capture.h"
 #include "runtime/init.h"
 #include "runtime/rematerialization_scope.h"
 #include "runtime/rng_state.h"
@@ -142,6 +144,16 @@ HiprandRandomOp::HiprandRandomOp(NanoVector shape, NanoString dtype, NanoString 
 }
 
 void HiprandRandomOp::run() {
+    auto stream = static_cast<hipStream_t>(
+        backend_ops(BackendId::Rocm).compute_stream(output->device_id));
+    hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+    const auto query = hipStreamIsCapturing(stream, &capture);
+    CHECK(query == hipSuccess) << "HIP random capture query: " << hipGetErrorString(query);
+    if (graph_capture_active() || capture != hipStreamCaptureStatusNone) {
+        constexpr auto reason = "hiprand_random cannot be recorded into a HIP graph";
+        graph_capture_refuse(reason, false);
+        USER_CHECK(false) << reason;
+    }
     if (has_run && !from_generator && !preserve_rng) {
         std::lock_guard<std::mutex> lock(generator_mutex());
         auto& state = default_generator_locked(output->device_id);
@@ -149,8 +161,6 @@ void HiprandRandomOp::run() {
         offset = uint64(state.reserve_cuda(raw_count));
     }
     has_run = true;
-    auto stream = static_cast<hipStream_t>(
-        backend_ops(BackendId::Rocm).compute_stream(output->device_id));
     const auto status = hiprand_generate(output->mem_ptr, output->num,
         output->dtype() == ns_float64, normal, seed, offset, stream);
     CHECK(status == hipSuccess) << "HIP random generation: " << hipGetErrorString(status);

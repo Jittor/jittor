@@ -27,10 +27,12 @@ __device__ __forceinline__ Key sort_key(Key bits, Key infinity, bool descending)
 
 template<class Key>
 __global__ __launch_bounds__(256) void pack_sort_keys(const Key* input, Key* keys,
-    int64_t count, Key infinity, bool descending) {
-    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-         i += int64_t(gridDim.x) * blockDim.x)
+    unsigned int* perm, unsigned int count, unsigned int width, Key infinity, bool descending) {
+    for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
+         i += gridDim.x * blockDim.x) {
         keys[i] = sort_key(input[i], infinity, descending);
+        perm[i] = i % width;
+    }
     return;
 }
 
@@ -139,56 +141,75 @@ hipError_t launch_block_sort(const void* input, const void* input_indices, int r
 }
 
 template<class Key, class Index>
-__global__ __launch_bounds__(256) void gather_sorted_values(const Key* input, const Index* indices,
-                                     Key* values, unsigned int count, unsigned int width) {
+__global__ __launch_bounds__(256) void gather_sorted_rows(const Key* input,
+    const Index* input_indices, const unsigned int* perm, Key* values, Index* indices,
+    unsigned int count, unsigned int width) {
     // The caller bounds count by INT_MAX. Unsigned 32-bit indexing can also
     // accommodate the final grid-stride increment without overflowing, and
     // avoids a 64-bit division per element on the wide-row gather path.
     for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
          i += gridDim.x * blockDim.x) {
-        const Index idx = indices[i];
-        values[i] = (idx >= 0 && static_cast<uint64_t>(idx) < width)
-            ? input[i / width * width + static_cast<unsigned int>(idx)]
-            : Key(0);
+        const unsigned int col = perm[i];
+        const unsigned int base = (i / width) * width;
+        if (col < width) {
+            values[i] = input[base + col];
+            indices[i] = input_indices[base + col];
+        } else {
+            values[i] = Key(0);
+            indices[i] = Index(0);
+        }
     }
     return;
 }
 
-template<class Key, class Index>
+template<class Key>
 hipError_t sort_rows(void* workspace, size_t& bytes, void* keys_in, void* keys_out,
+    unsigned int* perm_in, unsigned int* perm_out,
     const void* input, const void* input_indices, const int* offsets, int rows,
-    int width, void* values, void* indices, Key infinity, bool descending, hipStream_t stream) {
+    int width, void* values, void* indices, Key infinity, bool index64, bool descending,
+    hipStream_t stream) {
     auto* packed = static_cast<Key*>(keys_in);
     const auto* source = static_cast<const Key*>(input);
     const int count = rows * width;
     const int blocks = (int64_t(count) + 255) / 256;
     const int grid = blocks < 65535 ? blocks : 65535;
     if (workspace) {
-        pack_sort_keys<Key><<<grid, 256, 0, stream>>>(source, packed, count, infinity, descending);
+        pack_sort_keys<Key><<<grid, 256, 0, stream>>>(
+            source, packed, perm_in, unsigned(count), unsigned(width), infinity, descending);
         auto status = hipGetLastError();
         if (status != hipSuccess) return status;
     }
     auto status = rocprim::segmented_radix_sort_pairs(workspace, bytes, packed,
-        static_cast<Key*>(keys_out), static_cast<const Index*>(input_indices),
-        static_cast<Index*>(indices), count, rows, offsets, offsets + 1,
+        static_cast<Key*>(keys_out), static_cast<const unsigned int*>(perm_in),
+        perm_out, count, rows, offsets, offsets + 1,
         0, sizeof(Key) * 8, stream);
     if (!workspace || status != hipSuccess) return status;
-    gather_sorted_values<<<grid, 256, 0, stream>>>(source, static_cast<const Index*>(indices),
-        static_cast<Key*>(values), count, width);
+    if (index64) {
+        gather_sorted_rows<Key, int64_t><<<grid, 256, 0, stream>>>(
+            source, static_cast<const int64_t*>(input_indices), perm_out,
+            static_cast<Key*>(values), static_cast<int64_t*>(indices),
+            unsigned(count), unsigned(width));
+    } else {
+        gather_sorted_rows<Key, int32_t><<<grid, 256, 0, stream>>>(
+            source, static_cast<const int32_t*>(input_indices), perm_out,
+            static_cast<Key*>(values), static_cast<int32_t*>(indices),
+            unsigned(count), unsigned(width));
+    }
     return hipGetLastError();
 }
 
 template<class Key>
 hipError_t dispatch_indices(void* workspace, size_t& bytes, void* keys_in, void* keys_out,
+    unsigned int* perm_in, unsigned int* perm_out,
     const void* input, const void* input_indices, const int* offsets, int rows,
     int width, void* values, void* indices, Key infinity, bool index64, bool descending,
     hipStream_t stream) {
     if (width <= rocprim_block_sort_max_width)
         return launch_block_sort<Key>(input, input_indices, rows, width, values, indices,
             infinity, index64, descending, stream);
-    auto sort = index64 ? sort_rows<Key, int64_t> : sort_rows<Key, int32_t>;
-    return sort(workspace, bytes, keys_in, keys_out, input, input_indices, offsets,
-        rows, width, values, indices, infinity, descending, stream);
+    return sort_rows<Key>(workspace, bytes, keys_in, keys_out, perm_in, perm_out,
+        input, input_indices, offsets, rows, width, values, indices, infinity,
+        index64, descending, stream);
 }
 
 } // namespace rocprim_sort_detail

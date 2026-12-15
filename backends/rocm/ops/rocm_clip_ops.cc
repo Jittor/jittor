@@ -34,8 +34,64 @@ void configure_clip_op(Op* op) {
     op->set_flag(OpFlags::_manual_set_vnbb);
 }
 
+bool can_read_plain(PyObject* obj) {
+    // Admit only exact native jt.Var or stock Torch compat Tensor, never
+    // user Tensor subclasses, wrapper payloads, or custom op dispatchers.
+    static auto* marker = PyUnicode_InternFromString("_frontend_autograd_policy");
+    static auto* data_owner = PyUnicode_InternFromString("_torch_data_owner");
+    static auto* jt_dispatch = PyUnicode_InternFromString("_jt_op_dispatch");
+    static auto* wrapper_meta = PyUnicode_InternFromString("_torch_wrapper_meta");
+    static auto* tf_key = PyUnicode_InternFromString("__torch_function__");
+    static auto* td_key = PyUnicode_InternFromString("__torch_dispatch__");
+    static auto* force_cpu = PyUnicode_InternFromString("_jittor_torch_force_cpu");
+    static auto* obj_state = PyUnicode_InternFromString("_torch_object_state");
+    if (!marker || !data_owner || !jt_dispatch || !wrapper_meta
+            || !tf_key || !td_key || !force_cpu || !obj_state)
+        return false;
+    auto* type = Py_TYPE(obj);
+    if (type != &PyjtVarHolder.ht_type
+            && (!type->tp_dict || !PyDict_GetItem(type->tp_dict, marker)
+                || type->tp_getattro != PyObject_GenericGetAttr))
+        return false;
+    for (PyObject* hook_key : {jt_dispatch, wrapper_meta, tf_key, td_key}) {
+        auto* hook = _PyType_Lookup(type, hook_key);
+        if (hook && hook != Py_None) return false;
+    }
+    auto** attrs = _PyObject_GetDictPtr(obj);
+    if (!attrs || !*attrs) return true;
+    for (PyObject* flag_key : {data_owner, jt_dispatch, wrapper_meta, tf_key, td_key, force_cpu}) {
+        auto* flag = PyDict_GetItem(*attrs, flag_key);
+        if (flag && flag != Py_None && flag != Py_False) return false;
+    }
+    if (auto* raw_state = PyDict_GetItem(*attrs, obj_state); raw_state && raw_state != Py_None) {
+        Py_INCREF(obj);
+        PyObjHolder obj_ref(obj);
+        Py_INCREF(raw_state);
+        PyObjHolder state_ref(raw_state);
+        for (const char* field : {"data_owner", "force_cpu"}) {
+            PyObject* attr = PyObject_GetAttrString(state_ref.obj, field);
+            if (!attr) {
+                if (PyErr_ExceptionMatches(PyExc_AttributeError)) PyErr_Clear();
+                return false;
+            }
+            const bool active = (attr != Py_None && attr != Py_False);
+            Py_DECREF(attr);
+            if (active) return false;
+        }
+        attrs = _PyObject_GetDictPtr(obj);
+        if (attrs && *attrs) {
+            for (PyObject* flag_key : {data_owner, jt_dispatch, wrapper_meta, tf_key, td_key, force_cpu}) {
+                auto* flag = PyDict_GetItem(*attrs, flag_key);
+                if (flag && flag != Py_None && flag != Py_False) return false;
+            }
+        }
+    }
+    return true;
+}
+
 VarHolder* check_tensor(PyObject* obj, int device) {
     if (!PyObject_TypeCheck(obj, &PyjtVarHolder.ht_type)
+            || !can_read_plain(obj)
             || !GET_INITED_FLAG(VarHolder, 1, obj)) return nullptr;
     auto* holder = GET_RAW_PTR(VarHolder, obj);
     const auto* v = holder->var;
@@ -57,27 +113,20 @@ bool can_write(PyObject* obj, VarHolder* holder) {
             || v->share_src || v->share_next || v->storage_offset_bytes) return false;
     auto version = v->peek_storage_version();
     if (version && version->externally_visible.load(std::memory_order_relaxed)) return false;
-    // Preserve custom update hooks and Tensor subclasses. The stock frontend
-    // opts in with its class-local marker; inherited markers are insufficient.
-    static auto* marker = PyUnicode_InternFromString("_frontend_autograd_policy");
     static auto* update = PyUnicode_InternFromString("update");
-    static auto* data_owner = PyUnicode_InternFromString("_torch_data_owner");
-    const auto* type = Py_TYPE(obj);
-    if (type != &PyjtVarHolder.ht_type
-            && (!PyDict_GetItem(type->tp_dict, marker)
-                || type->tp_getattro != PyObject_GenericGetAttr
-                || _PyType_Lookup(Py_TYPE(obj), update) != _PyType_Lookup(&PyjtVarHolder.ht_type, update)))
+    if (!update || _PyType_Lookup(Py_TYPE(obj), update) != _PyType_Lookup(&PyjtVarHolder.ht_type, update))
         return false;
     auto** attrs = _PyObject_GetDictPtr(obj);
-    return !attrs || !*attrs || (!PyDict_GetItem(*attrs, update) && !PyDict_GetItem(*attrs, data_owner));
+    return !attrs || !*attrs || !PyDict_GetItem(*attrs, update);
 }
 
-bool collect(PyObject* seq, int device, Var* norm, vector<Var*>& vars, bool& fp64) {
+bool collect(PyObject* seq, int device, Var* norm, vector<Var*>& vars, bool& fp64, bool& narrow_round) {
     const bool list = PyList_CheckExact(seq);
     if (!list && !PyTuple_CheckExact(seq)) return false;
     const auto count = list ? PyList_GET_SIZE(seq) : PyTuple_GET_SIZE(seq);
     if (!count) return false;
     vars.reserve(count);
+    narrow_round = false;
     std::unordered_set<Var*> seen;
     if (norm) {
         seen.reserve(count + 1);
@@ -90,6 +139,7 @@ bool collect(PyObject* seq, int device, Var* norm, vector<Var*>& vars, bool& fp6
         auto* v = holder->var;
         if (norm && (!can_write(item, holder) || !seen.insert(v).second)) return false;
         fp64 |= v->dtype() == ns_float64;
+        narrow_round |= Py_TYPE(item) != &PyjtVarHolder.ht_type;
         vars.push_back(v);
     }
     return true;
@@ -102,10 +152,11 @@ PyObject* dispatch_norm(PyObject* const* args, Py_ssize_t nargs) {
     const bool take_sqrt = nargs < 3 || args[2] == Py_True;
     const auto device = current_device();
     vector<Var*> vars;
-    if (!collect(args[0], device, nullptr, vars, fp64) || (fp64 && !rocm_clip_has_fp64(device)))
+    bool narrow_round = false;
+    if (!collect(args[0], device, nullptr, vars, fp64, narrow_round) || (fp64 && !rocm_clip_has_fp64(device)))
         return nullptr;
-    static auto ctor = op_constructor<VarPtr, vector<Var*>&&, bool, bool>("rocm_multi_tensor_l2_norm");
-    return to_py_object<VarHolder*>(new VarHolder(ctor(move(vars), fp64, take_sqrt)));
+    static auto ctor = op_constructor<VarPtr, vector<Var*>&&, bool, bool, bool>("rocm_multi_tensor_l2_norm");
+    return to_py_object<VarHolder*>(new VarHolder(ctor(move(vars), fp64, take_sqrt, narrow_round)));
 }
 
 PyObject* dispatch_scale(PyObject* const* args, Py_ssize_t nargs) {
@@ -120,11 +171,14 @@ PyObject* dispatch_scale(PyObject* const* args, Py_ssize_t nargs) {
     if (PyErr_Occurred()) return nullptr;
     bool fp64 = holder->var->dtype() == ns_float64;
     vector<Var*> vars;
-    if (!collect(args[0], device, holder->var, vars, fp64) || (fp64 && !rocm_clip_has_fp64(device)))
+    bool narrow_round = false;
+    if (!collect(args[0], device, holder->var, vars, fp64, narrow_round)
+            || (fp64 && !rocm_clip_has_fp64(device)))
         return nullptr;
-    static auto ctor = op_constructor<vector<VarPtr>, vector<Var*>&&, Var*, float64, float64>(
+    static auto ctor = op_constructor<vector<VarPtr>, vector<Var*>&&, Var*, float64, float64, bool>(
         "rocm_multi_tensor_clip_scale");
-    return to_py_object<vector_to_tuple<VarHolder*>>(make_vh_vector(ctor(move(vars), holder->var, limit, eps)));
+    return to_py_object<vector_to_tuple<VarHolder*>>(
+        make_vh_vector(ctor(move(vars), holder->var, limit, eps, narrow_round)));
 }
 
 RegisterBackendOp reg_rocm_clip_l2(BackendId::Rocm, BackendOpSlot::MultiTensorL2Norm,
@@ -133,8 +187,8 @@ RegisterBackendOp reg_rocm_clip_scale(BackendId::Rocm, BackendOpSlot::MultiTenso
     dispatch_scale, "rocm_multi_tensor_clip_scale", kDtypeFloat4, /*allow_amp=*/true);
 } // namespace
 
-RocmMultiTensorL2NormOp::RocmMultiTensorL2NormOp(vector<Var*>&& tensors, bool fp64, bool take_sqrt)
-    : tensors(tensors), take_sqrt(take_sqrt) {
+RocmMultiTensorL2NormOp::RocmMultiTensorL2NormOp(vector<Var*>&& tensors, bool fp64, bool take_sqrt, bool narrow_round)
+    : tensors(tensors), take_sqrt(take_sqrt), narrow_round(narrow_round) {
     configure_clip_op(this);
     out = create_output(nullptr, fp64 ? ns_float64 : ns_float32);
     out->set_stop_grad();
@@ -158,11 +212,12 @@ void RocmMultiTensorL2NormOp::run() {
     }
     auto scratch = tiles ? runtime_executor().alloc_temp(tiles * out->dsize()) : Allocation();
     rocm_multi_tensor_norm(batch.data(), batch.size(), scratch.ptr, out->mem_ptr,
-        out->dtype() == ns_float64, take_sqrt, narrow && take_sqrt);
+        out->dtype() == ns_float64, take_sqrt, narrow && take_sqrt && narrow_round);
 }
 
-RocmMultiTensorClipScaleOp::RocmMultiTensorClipScaleOp(vector<Var*>&& grads, Var* norm, float64 limit, float64 eps)
-    : grads(grads), norm(norm), limit(limit), eps(eps) {
+RocmMultiTensorClipScaleOp::RocmMultiTensorClipScaleOp(
+    vector<Var*>&& grads, Var* norm, float64 limit, float64 eps, bool narrow_round)
+    : grads(grads), norm(norm), limit(limit), eps(eps), narrow_round(narrow_round) {
     configure_clip_op(this);
     outs.reserve(grads.size());
     for (auto* v : grads) {
@@ -187,7 +242,7 @@ void RocmMultiTensorClipScaleOp::run() {
     vector<RocmClipTensor> batch;
     batch.reserve(outs.size());
     for (auto* v : outs) batch.push_back(describe(v));
-    rocm_multi_tensor_scale(batch.data(), batch.size(), describe(norm), limit, eps);
+    rocm_multi_tensor_scale(batch.data(), batch.size(), describe(norm), limit, eps, narrow_round);
 }
 } // namespace jittor
 #endif

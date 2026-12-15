@@ -113,11 +113,11 @@ __global__ __launch_bounds__(256) void softmax_small(float* scores, int width, i
         float value=load_score<Masked,Causal,KeepMask>(scores,base,col,width,mask,mb,last_visible);
         values[i]=value;maxval=fmaxf(maxval,value);
     }
-    const float maximum=softmax_shift(__shfl(group_max(maxval,group),0,group), Masked);
+    const float maximum=softmax_shift(__shfl(group_max(maxval,group),0,group), Causal || Masked);
     float total=0.f;
     #pragma unroll
     for (int i=0;i<per_thread;i++) {values[i]=expf(values[i]-maximum);total+=values[i];}
-    const float inverse=softmax_inverse(__shfl(group_sum(total,group),0,group), Masked);
+    const float inverse=softmax_inverse(__shfl(group_sum(total,group),0,group), Causal || Masked);
     // All reads for this subgroup's row are complete before it writes its
     // disjoint locations back in place.
     #pragma unroll
@@ -152,7 +152,7 @@ __global__ __launch_bounds__(256) void softmax_large(float* scores, int width, M
         if(lane==0)maxima[0]=m;
     }
     __syncthreads();
-    const float maximum=softmax_shift(maxima[0], Masked);
+    const float maximum=softmax_shift(maxima[0], Causal || Masked);
     float total=0.f;
     #pragma unroll
     for(int i=0;i<Items;i++){values[i]=expf(values[i]-maximum);total+=values[i];}
@@ -164,7 +164,7 @@ __global__ __launch_bounds__(256) void softmax_large(float* scores, int width, M
         if(lane==0)sums[0]=s;
     }
     __syncthreads();
-    const float inverse=softmax_inverse(sums[0], Masked);
+    const float inverse=softmax_inverse(sums[0], Causal || Masked);
     #pragma unroll
     for(int i=0;i<Items;i++) {
         const int col=tid+i*256;
@@ -353,7 +353,7 @@ __global__ __launch_bounds__(threads) void training_rows(float* scores, const fl
         maximum=maxima[0];
         #pragma unroll
         for (int i=1; i<8; ++i) maximum=fmaxf(maximum,maxima[i]);
-        if ((Causal || Masked) && maximum == -INFINITY) maximum=0.f;
+        if (maximum == -INFINITY) maximum=0.f;
         if (any_nan) maximum=NAN;
     }
     float total=0.f;
@@ -420,7 +420,7 @@ __global__ __launch_bounds__(threads) void training_paired_rows(float* scores,co
             maximum=fmaxf(maximum,maxima[row_in_block][i]);
             any_nan=any_nan||invalids[row_in_block][i];
         }
-        if((Causal || Masked) && maximum == -INFINITY)maximum=0.f;
+        if(maximum == -INFINITY)maximum=0.f;
         if(any_nan)maximum=NAN;
     }
     float total=0.f;
@@ -490,7 +490,7 @@ __global__ __launch_bounds__(threads) void training_wave_rows(float* scores, con
         }
         for (int s=Wave/2;s;s>>=1) maxval=fmaxf(maxval,__shfl_down(maxval,s,Wave));
         maxval=__shfl(maxval,0,Wave);
-        if ((Causal || Masked) && maxval == -INFINITY) maxval=0.f;
+        if (maxval == -INFINITY) maxval=0.f;
         if (__any(invalid)) maxval=NAN;
     }
     float total=0.f;

@@ -3,6 +3,7 @@
 namespace jittor {
 namespace rocprim_sort_detail {
 template hipError_t dispatch_indices<uint16_t>(void* workspace, size_t& bytes, void* keys_in, void* keys_out,
+    unsigned int* perm_in, unsigned int* perm_out,
     const void* input, const void* input_indices, const int* offsets, int rows,
     int width, void* values, void* indices, uint16_t infinity, bool index64, bool descending,
     hipStream_t stream);

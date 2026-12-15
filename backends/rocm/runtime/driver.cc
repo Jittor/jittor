@@ -260,8 +260,21 @@ void copy(void* dst, Device target, const void* src, Device source, size_t size,
         // A synchronous caller must not consume a buffer we did not fill.
         USER_CHECK(false) << reason;
     }
+    if (graph_capture_active() && source.backend == BackendId::Cpu && target.backend != BackendId::Cpu) {
+        constexpr auto reason = "ROCm H2D copy during graph capture";
+        graph_capture_refuse(reason, false);
+        // Transient host staging buffers may be freed as soon as copy() returns.
+        USER_CHECK(false) << reason;
+    }
     int device = target.backend == BackendId::Cpu ? source.index : target.index;
     on_device_void(device, [&] {
+        if (capturing() && (target.backend == BackendId::Cpu || source.backend == BackendId::Cpu)) {
+            const auto* reason = target.backend == BackendId::Cpu
+                ? "ROCm D2H copy during graph capture"
+                : "ROCm H2D copy during graph capture";
+            graph_capture_refuse(reason, false);
+            USER_CHECK(false) << reason;
+        }
         if (ordered && source.backend != BackendId::Cpu && target.backend != BackendId::Cpu) {
             if (source.index == target.index) {
                 copy_async(dst, target, src, source, size,
@@ -270,6 +283,7 @@ void copy(void* dst, Device target, const void* src, Device source, size_t size,
             }
             if (source.index != device) enable_peer(source.index, device);
             auto stream = backend_stream(target, BackendStreamKind::Copy);
+            backend_side_stream_wait_default(BackendStreamKind::Copy, device, device);
             backend_side_stream_wait_default(BackendStreamKind::Copy, device, source.index);
             copy_async(dst, target, src, source, size, stream);
             backend_default_stream_wait_side(BackendStreamKind::Copy, device, device);
@@ -284,9 +298,6 @@ void copy(void* dst, Device target, const void* src, Device source, size_t size,
                                      hipStreamPerThread), "hipMemcpyAsync D2D");
             if (!capturing() && target.index != source.index)
                 hip_check(hipStreamSynchronize(hipStreamPerThread), "hipStreamSynchronize D2D");
-        } else if (capturing()) {
-            hip_check(hipMemcpyAsync(dst, src, size, copy_kind(target, source),
-                                     hipStreamPerThread), "hipMemcpyAsync capture");
         } else {
             hip_check(hipMemcpyAsync(dst, src, size, copy_kind(target, source),
                                      hipStreamPerThread), "hipMemcpyAsync H2D");

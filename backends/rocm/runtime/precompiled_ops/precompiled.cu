@@ -76,7 +76,7 @@ template<int Op> __device__ inline float binary(float a, float b) {
         case B::Maximum: return _max(a,b);
         case B::Minimum: return _min(a,b);
         case B::Pow:
-            if (a < 0.f && floorf(b) == b)
+            if (a < 0.f && isfinite(b) && floorf(b) == b)
                 return powf(-a,b) * (fmodf(b,2.f) != 0.f ? -1.f : 1.f);
             return powf(a,b);
         case B::FloorDiv: return _floor_divide_float(a,b);
@@ -225,19 +225,87 @@ template<class T, class A, int Op> __device__ inline A reduction_value(T x) {
     if constexpr (Op==5 || Op==6) return A(bool(widen(x)));
     else return A(widen(x));
 }
+
+__device__ inline void twosum_add(float& s, float& c, float v) {
+#pragma clang fp contract(off)
+    const float t = s + v;
+    if (isfinite(t)) {
+        const float err = fabsf(s) >= fabsf(v) ? ((s - t) + v) : ((v - t) + s);
+        const float y = c + err;
+        const float sn = t + y;
+        c = (t - sn) + y;
+        s = sn;
+    } else {
+        s = t;
+        c = 0.f;
+    }
+}
+
+template<int Op>
+__device__ inline void combine_ordered_minmax(float& a_val, int64_t& a_idx,
+                                              float b_val, int64_t b_idx) {
+    if (b_idx < 0) return;
+    if (a_idx < 0) {
+        a_val = b_val;
+        a_idx = b_idx;
+        return;
+    }
+    if (a_idx > b_idx) {
+        const float tv = a_val; a_val = b_val; b_val = tv;
+        const int64_t ti = a_idx; a_idx = b_idx; b_idx = ti;
+    }
+    const bool keep_a = Op == 2 ? ((a_val > b_val) | (a_val != a_val))
+                                : ((a_val < b_val) | (a_val != a_val));
+    if (!keep_a) {
+        a_val = b_val;
+        a_idx = b_idx;
+    }
+}
+
 template<class T, class O, class A, int Op>
 __global__ __launch_bounds__(256) void reduce_rows(const T* x,O* out,int64_t rows,int64_t width) {
     const int lane=threadIdx.x%warpSize, wave=threadIdx.x/warpSize;
     const int waves=256/warpSize;
     for (int64_t row=int64_t(blockIdx.x)*waves+wave; row<rows; row+=int64_t(gridDim.x)*waves) {
-        A acc=identity<Op,A>();
-        for (int64_t i=lane; i<width; i+=warpSize)
-            acc=combine<Op>(acc,reduction_value<T,A,Op>(x[row*width+i]));
-        for (int offset=warpSize/2; offset; offset>>=1)
-            acc=combine<Op>(acc,A(__shfl_down(acc,offset)));
-        if (!lane) {
-            if constexpr (Op==1) acc/=A(width);
-            out[row]=O(acc);
+        if constexpr (std::is_same_v<A, float> && (Op==0 || Op==1)) {
+            float acc=0.f, comp=0.f;
+            for (int64_t i=lane; i<width; i+=warpSize)
+                twosum_add(acc, comp, reduction_value<T,A,Op>(x[row*width+i]));
+            for (int offset=warpSize/2; offset; offset>>=1) {
+                const float other_acc=__shfl_down(acc,offset);
+                const float other_comp=__shfl_down(comp,offset);
+                twosum_add(acc, comp, other_acc);
+                twosum_add(acc, comp, other_comp);
+            }
+            if (!lane) {
+                float res=acc+comp;
+                if constexpr (Op==1) res/=float(width);
+                out[row]=O(res);
+            }
+        } else if constexpr (floating<T> && (Op==2 || Op==3)) {
+            float acc=identity<Op,float>();
+            int64_t idx=-1;
+            for (int64_t i=lane; i<width; i+=warpSize) {
+                const float v=reduction_value<T,float,Op>(x[row*width+i]);
+                const bool keep=Op==2 ? ((acc>v)|(acc!=acc)) : ((acc<v)|(acc!=acc));
+                if (!keep) { acc=v; idx=i; }
+            }
+            for (int offset=warpSize/2; offset; offset>>=1) {
+                const float other_acc=__shfl_down(acc,offset);
+                const int64_t other_idx=__shfl_down(idx,offset);
+                combine_ordered_minmax<Op>(acc, idx, other_acc, other_idx);
+            }
+            if (!lane) out[row]=O(acc);
+        } else {
+            A acc=identity<Op,A>();
+            for (int64_t i=lane; i<width; i+=warpSize)
+                acc=combine<Op>(acc,reduction_value<T,A,Op>(x[row*width+i]));
+            for (int offset=warpSize/2; offset; offset>>=1)
+                acc=combine<Op>(acc,A(__shfl_down(acc,offset)));
+            if (!lane) {
+                if constexpr (Op==1) acc/=A(width);
+                out[row]=O(acc);
+            }
         }
     }
     return;
@@ -249,10 +317,19 @@ template<class T, class O, class A, int Op>
 __global__ __launch_bounds__(256) void reduce_strided(const T* x,O* out,int64_t n,int64_t width,int64_t inner) {
     for (int64_t i=int64_t(blockIdx.x)*256+threadIdx.x;i<n*inner;i+=int64_t(gridDim.x)*256) {
         const int64_t base=(i/inner)*width*inner+i%inner;
-        A acc=identity<Op,A>();
-        for (int64_t k=0;k<width;++k) acc=combine<Op>(acc,reduction_value<T,A,Op>(x[base+k*inner]));
-        if constexpr (Op==1) acc/=A(width);
-        out[i]=O(acc);
+        if constexpr (std::is_same_v<A, float> && (Op==0 || Op==1)) {
+            float acc=0.f, comp=0.f;
+            for (int64_t k=0;k<width;++k)
+                twosum_add(acc, comp, reduction_value<T,A,Op>(x[base+k*inner]));
+            float res=acc+comp;
+            if constexpr (Op==1) res/=float(width);
+            out[i]=O(res);
+        } else {
+            A acc=identity<Op,A>();
+            for (int64_t k=0;k<width;++k) acc=combine<Op>(acc,reduction_value<T,A,Op>(x[base+k*inner]));
+            if constexpr (Op==1) acc/=A(width);
+            out[i]=O(acc);
+        }
     }
     return;
 }

@@ -212,7 +212,7 @@ __global__ __launch_bounds__(256) void generate_f32(float* output, int64_t count
             output[2 * first] = value.x;
             if (2 * first + 1 < count) output[2 * first + 1] = value.y;
         } else {
-            output[first] = hiprand_uniform(&state);
+            output[first] = static_cast<float>(hiprand(&state) >> 8) * 0x1.0p-24f;
         }
     }
     return;

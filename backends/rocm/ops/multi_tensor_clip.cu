@@ -90,7 +90,7 @@ __device__ __forceinline__ A visit_tiles(T* ptr, uint64_t n, unsigned tile,
 }
 
 template<class A, bool scale>
-__device__ __forceinline__ A visit(const Batch& b, unsigned t, A coef) {
+__device__ __forceinline__ A visit(const Batch& b, unsigned t, A coef, bool round_narrow = false) {
     const auto tile = blockIdx.x - b.first[t], count = b.first[t + 1] - b.first[t];
     switch (b.dtype[t]) {
         case ClipF32:
@@ -101,13 +101,13 @@ __device__ __forceinline__ A visit(const Batch& b, unsigned t, A coef) {
         case ClipF16:
             if constexpr (scale)
                 return visit_tiles<__half, float, true>(static_cast<__half*>(b.ptr[t]), b.size[t], tile, count,
-                    float(__half(float(coef))));
+                    round_narrow ? float(__half(float(coef))) : float(coef));
             else
                 return visit_tiles<__half, A, false>(static_cast<__half*>(b.ptr[t]), b.size[t], tile, count, A(0));
         case ClipBF16:
             if constexpr (scale)
                 return visit_tiles<hip_bfloat16, float, true>(static_cast<hip_bfloat16*>(b.ptr[t]), b.size[t], tile, count,
-                    float(hip_bfloat16(float(coef))));
+                    round_narrow ? float(hip_bfloat16(float(coef))) : float(coef));
             else
                 return visit_tiles<hip_bfloat16, A, false>(static_cast<hip_bfloat16*>(b.ptr[t]), b.size[t], tile, count, A(0));
         case ClipF64:
@@ -161,14 +161,15 @@ __device__ __forceinline__ A read_norm(RocmClipTensor norm) {
 }
 
 template<class A>
-__global__ __launch_bounds__(threads) void hip_clip_scale_tiles(Batch batch, RocmClipTensor norm, A limit, A eps) {
+__global__ __launch_bounds__(threads) void hip_clip_scale_tiles(Batch batch, RocmClipTensor norm, A limit, A eps,
+                                                                bool round_narrow_coef) {
     __shared__ A coefficient;
     if (!threadIdx.x) {
         const A raw = limit / (read_norm<A>(norm) + eps);
         coefficient = raw >= A(1) ? A(1) : raw; // NaN propagates.
     }
     __syncthreads();
-    if (coefficient != A(1)) visit<A, true>(batch, tensor_at(batch), coefficient);
+    if (coefficient != A(1)) visit<A, true>(batch, tensor_at(batch), coefficient, round_narrow_coef);
     return;
 }
 
@@ -230,12 +231,14 @@ void rocm_multi_tensor_norm(const RocmClipTensor* tensors, size_t count,
 }
 
 void rocm_multi_tensor_scale(const RocmClipTensor* tensors, size_t count,
-    RocmClipTensor norm, double limit, double eps) {
+    RocmClipTensor norm, double limit, double eps, bool round_narrow_coef) {
     const bool fp64 = norm.dtype == ClipF64 || std::any_of(tensors, tensors + count,
         [](const RocmClipTensor& t) { return t.dtype == ClipF64; });
     batches(tensors, count, [&](const Batch& batch, unsigned blocks) {
-        if (fp64) hip_clip_scale_tiles<<<blocks, threads, 0, hipStreamPerThread>>>(batch, norm, limit, eps);
-        else hip_clip_scale_tiles<<<blocks, threads, 0, hipStreamPerThread>>>(batch, norm, float(limit), float(eps));
+        if (fp64) hip_clip_scale_tiles<<<blocks, threads, 0, hipStreamPerThread>>>(
+            batch, norm, limit, eps, round_narrow_coef);
+        else hip_clip_scale_tiles<<<blocks, threads, 0, hipStreamPerThread>>>(
+            batch, norm, float(limit), float(eps), round_narrow_coef);
         return;
     });
     check_hip(hipGetLastError());

@@ -36,21 +36,25 @@ __device__ bool prefer<double>(double candidate, int candidate_index, double bes
 }
 
 template<class T>
-__global__ __launch_bounds__(256) void reduce_rows(const T* input, const int* offsets, int rows,
+__global__ __launch_bounds__(256) void reduce_rows(const T* input, int64_t input_count,
+                           const int* offsets, int rows,
                            T* values, int* indices, bool minimum) {
     __shared__ T partial_values[256];
     __shared__ int partial_indices[256];
     const int thread = threadIdx.x;
-    for (int row = blockIdx.x; row < rows; row += gridDim.x) {
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
         const int begin = offsets[row], end = offsets[row + 1];
+        const bool valid = begin >= 0 && begin <= end && int64_t(end) <= input_count;
         T best = T(0);
         int best_index = -1;
-        for (int64_t position = int64_t(begin) + thread; position < end; position += blockDim.x) {
-            const T candidate = input[position];
-            const int index = int(position - begin);
-            if (prefer(candidate, index, best, best_index, minimum)) {
-                best = candidate;
-                best_index = index;
+        if (valid) {
+            for (int64_t position = int64_t(begin) + thread; position < end; position += blockDim.x) {
+                const T candidate = input[position];
+                const int index = int(position - begin);
+                if (prefer(candidate, index, best, best_index, minimum)) {
+                    best = candidate;
+                    best_index = index;
+                }
             }
         }
         partial_values[thread] = best;
@@ -79,20 +83,24 @@ __global__ __launch_bounds__(256) void reduce_rows(const T* input, const int* of
 // into logical 32-lane tiles instead. The actual offsets still determine
 // each segment's bounds (including an empty segment); the width passed by
 // the caller is a scheduling hint, not an alternative source of bounds.
-__global__ __launch_bounds__(256) void reduce_short_rows(const float* input, const int* offsets, int rows,
+__global__ __launch_bounds__(256) void reduce_short_rows(const float* input, int64_t input_count,
+                                  const int* offsets, int rows,
                                   float* values, int* indices, bool minimum) {
     const int lane = threadIdx.x % 32;
     const int group = threadIdx.x / 32;
-    for (int64_t row = int64_t(blockIdx.x) * 8 + group; row < rows; row += gridDim.x * 8) {
+    for (int64_t row = int64_t(blockIdx.x) * 8 + group; row < rows; row += int64_t(gridDim.x) * 8) {
         const int begin = offsets[row], end = offsets[row + 1];
+        const bool valid = begin >= 0 && begin <= end && int64_t(end) <= input_count;
         float best = 0.0f;
         int index = -1;
-        for (int64_t pos = int64_t(begin) + lane; pos < end; pos += 32) {
-            float candidate = input[pos];
-            int id = int(pos - begin);
-            if (prefer(candidate, id, best, index, minimum)) {
-                best = candidate;
-                index = id;
+        if (valid) {
+            for (int64_t pos = int64_t(begin) + lane; pos < end; pos += 32) {
+                float candidate = input[pos];
+                int id = int(pos - begin);
+                if (prefer(candidate, id, best, index, minimum)) {
+                    best = candidate;
+                    index = id;
+                }
             }
         }
         #pragma unroll
@@ -152,10 +160,20 @@ constexpr int tile_elems = 1024;
 
 template<class T>
 __global__ __launch_bounds__(256) void reduce_rows_tiles(
-        const T* input, const int* offsets, T* values, int* indices, bool minimum) {
+        const T* input, int64_t input_count, const int* offsets,
+        T* values, int* indices, bool minimum) {
     const int row = blockIdx.y;
-    const T* src = input + offsets[row];
-    const int length = offsets[row + 1] - offsets[row];
+    const int begin = offsets[row], end = offsets[row + 1];
+    if (begin < 0 || begin >= end || int64_t(end) > input_count) {
+        if (!threadIdx.x) {
+            const int slot = row * gridDim.x + blockIdx.x;
+            values[slot] = T(0);
+            indices[slot] = -1;
+        }
+        return;
+    }
+    const T* src = input + begin;
+    const int length = end - begin;
     constexpr int pack = 16 / sizeof(T);
     // Align to the actual segment address (input can be an offset view).
     const int misalignment = (reinterpret_cast<uintptr_t>(src) & 15) / sizeof(T);
@@ -209,20 +227,21 @@ __global__ __launch_bounds__(256) void reduce_rows_combine(
 }
 
 template<class T>
-hipError_t launch(const void* input, const int* offsets, int rows, void* values,
-                  int* indices, bool minimum, hipStream_t stream, int tiles, void* workspace) {
+hipError_t launch(const void* input, int64_t input_count, const int* offsets, int rows,
+                  void* values, int* indices, bool minimum, hipStream_t stream,
+                  int tiles, void* workspace) {
     if (tiles > 1) {
         auto* partial_values = static_cast<T*>(workspace);
         auto* partial_indices = reinterpret_cast<int*>(partial_values + rows * tiles);
         reduce_rows_tiles<T><<<dim3(tiles, rows), 256, 0, stream>>>(
-            static_cast<const T*>(input), offsets, partial_values, partial_indices, minimum);
+            static_cast<const T*>(input), input_count, offsets, partial_values, partial_indices, minimum);
         const auto status = hipGetLastError();
         if (status != hipSuccess) return status;
         reduce_rows_combine<T><<<rows, 256, 0, stream>>>(
             partial_values, partial_indices, tiles, static_cast<T*>(values), indices, minimum);
     } else {
         reduce_rows<T><<<rows < 65535 ? rows : 65535, 256, 0, stream>>>(
-            static_cast<const T*>(input), offsets, rows, static_cast<T*>(values), indices, minimum);
+            static_cast<const T*>(input), input_count, offsets, rows, static_cast<T*>(values), indices, minimum);
     }
     return hipGetLastError();
 }
@@ -236,21 +255,22 @@ int rocm_arg_reduce_tiles(int rows, int width) {
     return needed < cap ? needed : cap;
 }
 
-hipError_t rocm_arg_reduce(const void* input, const int* offsets, int rows, int width,
-                          void* values, int* indices, RocprimScanType dtype,
+hipError_t rocm_arg_reduce(const void* input, int64_t input_count, const int* offsets,
+                          int rows, int width, void* values, int* indices, RocprimScanType dtype,
                           bool minimum, hipStream_t stream, int tiles, void* workspace) {
     if (!rows) return hipSuccess;
     if (dtype == RocprimScanType::Float32 && width <= 32 && rows >= 1024) {
         int blocks = int((int64_t(rows) + 7) / 8);
         reduce_short_rows<<<blocks < 65535 ? blocks : 65535, 256, 0, stream>>>(
-            static_cast<const float*>(input), offsets, rows, static_cast<float*>(values), indices, minimum);
+            static_cast<const float*>(input), input_count, offsets, rows,
+            static_cast<float*>(values), indices, minimum);
         return hipGetLastError();
     }
     switch (dtype) {
-        case RocprimScanType::Float32: return launch<float>(input, offsets, rows, values, indices, minimum, stream, tiles, workspace);
-        case RocprimScanType::Float64: return launch<double>(input, offsets, rows, values, indices, minimum, stream, tiles, workspace);
-        case RocprimScanType::Int32: return launch<int32_t>(input, offsets, rows, values, indices, minimum, stream, tiles, workspace);
-        case RocprimScanType::Int64: return launch<int64_t>(input, offsets, rows, values, indices, minimum, stream, tiles, workspace);
+        case RocprimScanType::Float32: return launch<float>(input, input_count, offsets, rows, values, indices, minimum, stream, tiles, workspace);
+        case RocprimScanType::Float64: return launch<double>(input, input_count, offsets, rows, values, indices, minimum, stream, tiles, workspace);
+        case RocprimScanType::Int32: return launch<int32_t>(input, input_count, offsets, rows, values, indices, minimum, stream, tiles, workspace);
+        case RocprimScanType::Int64: return launch<int64_t>(input, input_count, offsets, rows, values, indices, minimum, stream, tiles, workspace);
         default: return hipErrorInvalidValue;
     }
 }

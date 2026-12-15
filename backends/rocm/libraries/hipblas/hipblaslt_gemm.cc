@@ -79,6 +79,10 @@ struct Plan {
     bool observed = false, settled = false;
     bool unfused_ex = false;
 
+    Plan() = default;
+    Plan(const Plan&) = delete;
+    Plan& operator=(const Plan&) = delete;
+
     ~Plan() {
         if (desc) hipblasLtMatmulDescDestroy(desc);
         if (a) hipblasLtMatrixLayoutDestroy(a);
@@ -187,14 +191,17 @@ void build_plan(DeviceState& state, Plan& p, const Gemm& g, int requested,
     check_hipblas(hipblasLtMatmulPreferenceCreate(&pref.value), "hipblasLt preference");
     check_hipblas(hipblasLtMatmulPreferenceSetAttribute(pref.value,
         HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &limit, sizeof(limit)), "hipblasLt workspace preference");
+    requested = std::min<int>(requested, int(p.candidates.size()));
     int count = 0;
     auto status = hipblasLtMatmulAlgoGetHeuristic(state.handle, p.desc,
         p.a, p.b, p.c, p.c, pref.value, requested, p.candidates.data(), &count);
     if (!unavailable(status)) {
         check_hipblas(status, "hipblasLtMatmulAlgoGetHeuristic");
-        for (int i = 0; i < count; ++i) {
+        const int n = std::min<int>(count, int(p.candidates.size()));
+        for (int i = 0; i < n; ++i) {
             const auto& result = p.candidates[i];
-            if (result.state == HIPBLAS_STATUS_SUCCESS && result.workspaceSize <= limit)
+            if (result.state == HIPBLAS_STATUS_SUCCESS && result.workspaceSize <= limit
+                    && p.count < int(p.candidates.size()))
                 p.candidates[p.count++] = result;
         }
     }
@@ -315,11 +322,12 @@ void tune(DeviceState& state, Plan& p, const Gemm& g, int device, hipStream_t st
     }
     // Compare against a warm baseline as well, especially on a device that
     // entered the sweep at a lower clock. Keep the incumbent on a near tie.
+    bool unfused_ex = false;
     if (strict_bias) {
         baseline = std::min(baseline, timing.measure(stream, launch_baseline));
         const auto ex = timing.measure(stream, launch_unfused_ex);
-        p.unfused_ex = ex > 0 && ex < 0.95f * baseline;
-        const float unfused = p.unfused_ex ? ex : baseline;
+        unfused_ex = ex > 0 && ex < 0.95f * baseline;
+        const float unfused = unfused_ex ? ex : baseline;
         if (chosen >= 0) {
             // Retest the winning fused candidate after clocks have settled.
             const auto warm = timing.measure(stream, [&] {
@@ -333,14 +341,15 @@ void tune(DeviceState& state, Plan& p, const Gemm& g, int device, hipStream_t st
                 chosen = -1;
             else best = warm;
         }
-        p.unfused_ex = chosen < 0 && p.unfused_ex;
-        LOGv << "hipBLASLt strict FP32 bias plan" << chosen << "GemmEx" << p.unfused_ex
+        unfused_ex = chosen < 0 && unfused_ex;
+        LOGv << "hipBLASLt strict FP32 bias plan" << chosen << "GemmEx" << unfused_ex
              << "geometry" << g.m << g.n << g.k << "SGEMM+bias ms" << baseline / 2
              << "GemmEx+bias ms" << ex / 2 << "selected ms" << (chosen < 0 ? unfused : best) / 2;
     } else if (compare_ex && g.output == HIP_R_16BF && chosen >= 0) {
         baseline = std::min(baseline, timing.measure(stream, launch_baseline));
         if (best >= 0.9f * baseline) chosen = -1;
     }
+    p.unfused_ex = unfused_ex;
     p.selected = chosen;
     p.settled = true;
     if (compare_ex && g.output == HIP_R_16BF)
@@ -414,16 +423,20 @@ bool try_gemm(int device, hipStream_t stream, const Gemm& g, bool mixed,
         }
         found = plans.emplace(key, std::move(p)).first;
     }
-    auto& p = *found->second;
-    p.last_use = ++state.calls;
-    if (plain && !p.settled) {
+    found->second->last_use = ++state.calls;
+    if (plain && !found->second->settled) {
         if (capturing()) return false;
-        // Prefer only scratch-free plans for ordinary BF16. This also keeps
-        // the same settled algorithm usable inside externally recorded graphs.
-        build_plan(state, p, g, g.batch > 1 ? candidate_limit : large_candidate_limit, 0);
-        if (p.count) tune(state, p, g, device, stream, true, {});
-        p.settled = true;
+        // Prefer only scratch-free plans for ordinary BF16. Build and tune into
+        // a clean temporary Plan so an exception during tuning never leaves a
+        // partially populated cached Plan to overflow candidates or leak handles.
+        auto candidate = std::make_unique<Plan>();
+        candidate->last_use = found->second->last_use;
+        build_plan(state, *candidate, g, g.batch > 1 ? candidate_limit : large_candidate_limit, 0);
+        if (candidate->count) tune(state, *candidate, g, device, stream, true, {});
+        candidate->settled = true;
+        found->second = std::move(candidate);
     }
+    auto& p = *found->second;
     if (p.unfused_ex) return fp32_bias_ex(device, stream, g);
     if (p.selected < 0) return false;
     p.set_bias(g.bias);

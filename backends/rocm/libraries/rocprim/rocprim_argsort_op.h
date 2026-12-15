@@ -11,6 +11,7 @@ struct RocprimArgsortOp : Op {
     Var* indices;
     Var* values;
     bool descending;
+    bool standard_indices = true;
     // @attrs(multiple_outputs)
     RocprimArgsortOp(Var* input, Var* input_indices, Var* offsets, bool descending,
                     NanoString dtype, bool uniform_rows);

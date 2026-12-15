@@ -122,21 +122,18 @@ def _hipblas_linear_bias(x, weight, bias):
     from jittor._runtime.core_api import _output_requires_grad, _stop_grad_outputs
     from jittor._runtime.backend_libraries import get_library_ops
     if not _output_requires_grad(x, weight, bias):
-        if dtype_name(x.dtype) == 'float32':
-            if _fp32_expansion(x, weight):
-                from jittor._runtime.dispatch import select_kernel
-                if select_kernel('matmul', x, weight, False, True) is not _hipblas_matmul:
-                    return _stop_grad_outputs(jt.nn.matmul_transpose(x, weight) + bias)
-                fused = getattr(get_library_ops('hipblas'), 'hipblas_linear_bias', None)
-                if fused is not None:
-                    return _stop_grad_outputs(fused(x, weight, bias))
-            return _stop_grad_outputs(_hipblas_matmul(x, weight, False, True) + bias)
         # Preserve the public matmul override contract. An application that
         # replaced or disabled this registered primitive still owns its
         # contraction, rather than being silently bypassed by the epilogue.
         from jittor._runtime.dispatch import select_kernel
         if select_kernel('matmul', x, weight, False, True) is not _hipblas_matmul:
             return _stop_grad_outputs(jt.nn.matmul_transpose(x, weight) + bias)
+        if dtype_name(x.dtype) == 'float32':
+            if _fp32_expansion(x, weight):
+                fused = getattr(get_library_ops('hipblas'), 'hipblas_linear_bias', None)
+                if fused is not None:
+                    return _stop_grad_outputs(fused(x, weight, bias))
+            return _stop_grad_outputs(_hipblas_matmul(x, weight, False, True) + bias)
         # Like Torch, round a low-precision GEMM with bias only once. The
         # native provider owns the fused epilogue and its same-device fallback.
         ops = get_library_ops('hipblas')

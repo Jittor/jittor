@@ -10,6 +10,9 @@
 #ifdef HAS_ROCM_HIPBLASLT
 #include "hipblaslt_gemm.h"
 #endif
+#include <algorithm>
+#include <climits>
+#include <cstdint>
 
 namespace jittor {
 
@@ -37,20 +40,26 @@ void HipblasBatchedMatmulOp::infer_shape() {
         a->shape[rank-2], a->shape[rank-1], b->shape[rank-2], b->shape[rank-1],
         trans_a, trans_b);
     NanoVector shape;
-    for (uint axis=0; axis<rank-2; ++axis)
-        shape.push_back(a->shape[axis]);
+    int64 batch = 1;
+    for (uint axis=0; axis<rank-2; ++axis) {
+        const int64 extent = a->shape[axis];
+        USER_CHECK(extent >= 0) << "hipBLAS batched matmul batch dimensions must be nonnegative";
+        shape.push_back(extent);
+        if (!extent) {
+            batch = 0;
+        } else if (batch) {
+            USER_CHECK(batch <= INT_MAX / extent)
+                << "hipBLAS batched matmul batch count must fit int32";
+            batch *= extent;
+        }
+    }
     shape.push_back(layout.rows);
     shape.push_back(layout.columns);
+    const int64 max_elements = INT64_MAX / std::max<int64>(1, c->dsize());
+    USER_CHECK(__int128(batch) * layout.rows * layout.columns <= max_elements)
+        << "hipBLAS batched matmul output size overflows int64";
     c->set_shape(shape);
-    batch_count = 0;
-    if (!c->num) return;
-    int64 count = 1;
-    for (uint axis=0; axis<rank-2; ++axis) {
-        USER_CHECK(a->shape[axis] > 0 && count <= INT_MAX / a->shape[axis])
-            << "hipBLAS batched matmul batch count must fit int32";
-        count *= a->shape[axis];
-    }
-    batch_count = int(count);
+    batch_count = (layout.rows && layout.columns) ? int(batch) : 0;
 }
 
 void HipblasBatchedMatmulOp::run() {
