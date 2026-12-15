@@ -64,7 +64,18 @@ def log_sigmoid(x):
     res = _BACKEND_UNARY_EXT(x, 36, 0.0, 0.0, 0)
     if res is not None:
         return res
-    return jt.log(jt.sigmoid(x))
+    # Split at 0 with masked operands so neither branch overflows exp() (avoiding
+    # -inf/NaN for large negative x and 0 * inf = NaN in ternary backward) and
+    # the derivative at x == 0 stays exact (0.5, not 0 from min/abs subgradients).
+    neg = x < 0
+    zeros = jt.zeros_like(x)
+    neg_x = jt.ternary(neg, x, zeros)
+    pos_x = jt.ternary(neg, zeros, x)
+    result = jt.ternary(neg, neg_x - jt.log1p(jt.exp(neg_x)), -jt.log1p(jt.exp(-pos_x)))
+    if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16") and \
+            _jittor_dtype_name(result.dtype) != _jittor_dtype_name(x.dtype):
+        result = result.cast(x.dtype)
+    return result
 
 
 def logsumexp(x, dim, keepdims=False, keepdim=False):

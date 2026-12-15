@@ -482,7 +482,9 @@ def _install_cuda(g, registry=None):
         cudnn.__class__ = _CudnnBackendModule
     cudnn._jittor_cudnn_init = True
     cudnn.enabled = getattr(cudnn, "enabled", True)
-    cudnn.benchmark = getattr(cudnn, "benchmark", False)
+    cudnn._jittor_benchmark = bool(
+        cudnn.__dict__.pop("benchmark", getattr(cudnn, "_jittor_benchmark", False))
+    )
     cudnn.deterministic = getattr(cudnn, "deterministic", False)
     cudnn.is_available = _api_cudnn_is_available
     cudnn.version = getattr(cudnn, "version", _api_cudnn_version)

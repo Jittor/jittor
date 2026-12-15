@@ -807,14 +807,14 @@ def std(x, dim=None, keepdim=False, keepdims=None):
             matsize *= i
         out=_abs_sq(x - x.mean()).sum()
         out=out/(matsize-1)
-        out=out.maximum(1e-6).sqrt()
+        out=_std_sqrt(out)
         return out
     else:
         dimsize=x.size(dim)
         mean=jt.mean(x, dim, keepdim=True)
         out=_abs_sq(x - mean).sum(dim=dim, keepdim=keepdim)
         out=out/(dimsize-1)
-        out=out.maximum(1e-6).sqrt()
+        out=_std_sqrt(out)
         return out
 
 Var.std = std

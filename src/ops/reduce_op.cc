@@ -455,20 +455,32 @@ VarPtr ReduceOp::grad(Var* out, Var* dout, Var* v, int v_index) {
         VarPtr pnz_b = make_broadcast_to(prod_nonzero, v, reduce_mask, keepdims_mask);
         VarPtr dout_b = make_broadcast_to(dout, v, reduce_mask, keepdims_mask);
         VarPtr out_b = make_broadcast_to(out, v, reduce_mask, keepdims_mask);
-        VarPtr zero_i = make_number(0, zc_b);
         VarPtr one_i = make_number(1, zc_b);
-        VarPtr no_zeros = make_binary(zc_b, zero_i, ns_equal);
+        VarPtr two_i = make_number(2, zc_b);
         VarPtr single_zero = make_binary(zc_b, one_i, ns_equal);
+        VarPtr two_zeros = make_binary(zc_b, two_i, ns_equal);
+        // For non-zero entries, out / v_nonzero stays 0 when any other entry is 0
+        // while preserving dependence on the zero entry for 2nd derivatives.
+        // For zero entries: 1 zero -> prod(nonzeros); 2 zeros -> (other_zero) * prod(nonzeros)
+        // via (sum_of_zeros - v) * prod_nonzero so cross-terms survive 2nd differentiation.
+        VarPtr v_only_zeros = make_ternary(is_zero, v, zero);
+        VarPtr zero_sum = make_reduce2(v_only_zeros, ns_add, reduce_mask, keepdims_mask);
+        VarPtr zs_b = make_broadcast_to(zero_sum, v, reduce_mask, keepdims_mask);
         VarPtr other = make_binary(out_b, v_nonzero, ns_divide);
         VarPtr other_at_zero = pnz_b;
+        VarPtr other_at_two_zeros = make_binary(
+            make_binary(zs_b, v, ns_subtract), pnz_b, ns_multiply);
         if (v->dtype().is_complex()) {
             other = make_unary(other, ns_conj);
             other_at_zero = make_unary(other_at_zero, ns_conj);
+            other_at_two_zeros = make_unary(other_at_two_zeros, ns_conj);
         }
         VarPtr normal = make_binary(dout_b, other, ns_multiply);
         VarPtr at_zero = make_binary(dout_b, other_at_zero, ns_multiply);
-        VarPtr single_mask = make_binary(single_zero, is_zero, ns_logical_and);
-        return make_ternary(no_zeros, normal, make_ternary(single_mask, at_zero, zero));
+        VarPtr at_two_zeros = make_binary(dout_b, other_at_two_zeros, ns_multiply);
+        VarPtr zero_branch = make_ternary(
+            single_zero, at_zero, make_ternary(two_zeros, at_two_zeros, zero));
+        return make_ternary(is_zero, zero_branch, normal);
     }
     if (ns == ns_mean) {
         VarPtr a = make_broadcast_to(dout, v, reduce_mask, keepdims_mask);

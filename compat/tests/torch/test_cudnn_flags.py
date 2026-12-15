@@ -70,6 +70,45 @@ class TestCudnnFlags(unittest.TestCase):
             self.assertFalse(self.cudnn.enabled)
         self.assertEqual(self.cudnn.enabled, self.before[0])
 
+    def test_benchmark_getter_reflects_live_runtime_and_setter_syncs(self):
+        cudnn_rt = getattr(jt, "cudnn", None)
+        if cudnn_rt is not None and hasattr(cudnn_rt, "get_benchmark") and hasattr(cudnn_rt, "set_benchmark"):
+            saved_raw = cudnn_rt.get_benchmark()
+            self.addCleanup(cudnn_rt.set_benchmark, saved_raw)
+            cudnn_rt.set_benchmark(-1)
+            self.assertIs(self.cudnn.benchmark, True)
+            cudnn_rt.set_benchmark(0)
+            self.assertIs(self.cudnn.benchmark, False)
+            cudnn_rt.set_benchmark(1)
+            self.assertIs(self.cudnn.benchmark, True)
+
+            self.cudnn.benchmark = False
+            self.assertEqual(cudnn_rt.get_benchmark(), 0)
+            self.assertIs(self.cudnn.benchmark, False)
+            self.cudnn.benchmark = True
+            self.assertEqual(cudnn_rt.get_benchmark(), 1)
+            self.assertIs(self.cudnn.benchmark, True)
+
+            with self.cudnn.flags(benchmark=False):
+                self.assertEqual(cudnn_rt.get_benchmark(), 0)
+                self.assertIs(self.cudnn.benchmark, False)
+            self.assertEqual(cudnn_rt.get_benchmark(), 1)
+            self.assertIs(self.cudnn.benchmark, True)
+
+    def test_benchmark_falls_back_when_native_cudnn_unavailable(self):
+        import importlib
+        from unittest import mock
+
+        cuda_api = importlib.import_module("jittor.compat.torch.installers.cuda.api")
+        with mock.patch.object(cuda_api, "_native_cudnn", return_value=None):
+            self.cudnn.benchmark = False
+            self.assertIs(self.cudnn.benchmark, False)
+            self.cudnn.benchmark = True
+            self.assertIs(self.cudnn.benchmark, True)
+            with self.cudnn.flags(benchmark=False):
+                self.assertIs(self.cudnn.benchmark, False)
+            self.assertIs(self.cudnn.benchmark, True)
+
 
 if __name__ == "__main__":
     unittest.main()
