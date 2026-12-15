@@ -82,9 +82,9 @@ def _assert_close_with_specials(got, ref, atol, rtol=1e-3, msg=""):
     assert np.array_equal(neg_g, neg_r), f"-inf mask mismatch ({msg}): got={got_f} ref={ref_f}"
     fin = np.isfinite(ref_f)
     if np.any(fin):
-        err = np.max(np.abs(got_f[fin] - ref_f[fin]))
-        lim = atol + rtol * np.max(np.abs(ref_f[fin]))
-        assert err <= lim, f"max_err={err:.3e} > lim={lim:.3e} ({msg})"
+        np.testing.assert_allclose(
+            got_f[fin], ref_f[fin], rtol=rtol, atol=atol, err_msg=msg
+        )
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float16", "bfloat16"])
@@ -333,6 +333,19 @@ def test_lastdim_int_reduce_vectorized():
                 np.testing.assert_array_equal(mx.numpy(), arr.max(axis=-1))
                 np.testing.assert_array_equal(mn.numpy(), arr.min(axis=-1))
                 del x, s, mx, mn
+        # P1.2: modular wraparound without signed int64 overflow UB
+        i64_max = np.iinfo(np.int64).max
+        i64_min = np.iinfo(np.int64).min
+        for w in (4, 5, 17):
+            wrap = np.zeros((9, w), dtype=np.int64)
+            wrap[:, 0] = i64_max
+            wrap[:, 1] = 1
+            wrap[:, 2] = i64_min
+            wrap[:, 3] = 0
+            xw = _to_cuda(wrap, "int64")
+            sw = xw.sum(dim=-1); sw.sync(device_sync=True)
+            np.testing.assert_array_equal(sw.numpy(), np.zeros((9,), dtype=np.int64))
+            del xw, sw
     jt.sync_all(True)
     jt.gc()
 
@@ -351,21 +364,29 @@ def test_zero_extra_workspace_vram_for_fast_reductions():
         ):
             t = fn(); t.sync(device_sync=True); del t
         jt.gc()
-        used_before = int(jt.get_mem_info().total_cuda_used)
-
-        for name, fn in (
-            ("ld_sum", lambda: x_ld.sum(dim=-1)),
-            ("ld_max", lambda: x_ld.max(dim=-1)),
-            ("ld_lse", lambda: reduce_ext(x_ld, 3, 0.0, False)),
-            ("st_sum", lambda: x_st.sum(dims=(0, 1))),
-            ("st_max", lambda: x_st.max(dims=(0, 1))),
+        for name, fn, expected_out_bytes in (
+            ("ld_sum", lambda: x_ld.sum(dim=-1), 64 * 4),
+            ("ld_max", lambda: x_ld.max(dim=-1), 64 * 4),
+            ("ld_lse", lambda: reduce_ext(x_ld, 3, 0.0, False), 64 * 4),
+            ("st_sum", lambda: x_st.sum(dims=(0, 1)), 1024 * 4),
+            ("st_max", lambda: x_st.max(dims=(0, 1)), 1024 * 4),
         ):
+            jt.sync_all(True)
+            jt.gc()
+            jt.core.reset_device_memory_peak(0)
+            peak_before = int(jt.core.device_memory_peak(0))
+            alloc_total_before = int(jt.core.device_memory_allocated_total(0))
             out = fn()
             out.sync(device_sync=True)
-            used_now = int(jt.get_mem_info().total_cuda_used)
-            delta = used_now - used_before
-            # Output is <= 4 KB; strictly below any input-sized workspace copy (8-32 MiB).
-            assert delta <= 4 * 1024 * 1024, f"{name}: unexpected extra VRAM delta={delta} bytes"
+            peak_after = int(jt.core.device_memory_peak(0))
+            alloc_total_after = int(jt.core.device_memory_allocated_total(0))
+            peak_delta = peak_after - peak_before
+            alloc_delta = alloc_total_after - alloc_total_before
+            # Output is <= 4 KB (pool block granularity <= 64 KB); strictly catches any
+            # transient workspace allocation freed before sync (e.g. 8-32 MiB copy/partial buf).
+            budget = max(64 * 1024, expected_out_bytes * 4)
+            assert peak_delta <= budget, f"{name}: transient peak VRAM delta={peak_delta} > {budget}"
+            assert alloc_delta <= budget, f"{name}: cumulative alloc delta={alloc_delta} > {budget}"
             del out
             jt.gc()
         del x_ld, x_st
@@ -434,10 +455,13 @@ def test_non_nvrtc_strided_and_broadcast_fast_divmod_codegen(use_cuda, dtype):
         x1 = jt.array(rng.randn(37).astype(np.float32)).cast(dtype)
         out_u1 = (-x1[::3]).cast("float32").numpy()
         np.testing.assert_allclose(out_u1, -(x1.cast("float32").numpy()[::3]), atol=0.0)
+        x4_np = x4.cast("float32").numpy()
         out_u4 = (-x4.permute(0, 2, 3, 1)).cast("float32").numpy()
-        np.testing.assert_allclose(
-            out_u4, -np.transpose(x4.cast("float32").numpy(), (0, 2, 3, 1)), atol=0.0
-        )
+        np.testing.assert_allclose(out_u4, -np.transpose(x4_np, (0, 2, 3, 1)), atol=0.0)
+        out_u4_step = (-x4[:, :, :, ::2]).cast("float32").numpy()
+        np.testing.assert_allclose(out_u4_step, -x4_np[:, :, :, ::2], atol=0.0)
+        out_u4_mstep = (-x4[:, ::2, 1::3, ::2]).cast("float32").numpy()
+        np.testing.assert_allclose(out_u4_mstep, -x4_np[:, ::2, 1::3, ::2], atol=0.0)
 
         # 4. Size-1 and zero-size (empty) strided tensors: must NOT SIGFPE in host divisor setup!
         e_a = jt.zeros((4, 0, 5), dtype=dtype)
@@ -515,5 +539,137 @@ def test_32bit_reciprocal_formula_exact_and_pow2_size1_strided_cuda():
             np.testing.assert_allclose(out, ref, atol=tol, rtol=tol)
             del x
         del a, b, c
+    jt.sync_all(True)
+    jt.gc()
+
+
+@pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
+def test_fp_extreme_finite_cancellation_and_large_mean_no_false_overflow(dtype):
+    """P0.1: pairwise/unrolled FP32 sums must not produce NaN/+-inf on finite extreme cancellation or mean."""
+    native_16f = (dtype != "float32")
+    with jt.flag_scope(use_cuda=1):
+        # Last-dim warp (9, 9) and block (9, 1025) finite cancellation + large-value mean + true specials
+        for shape in [(9, 9), (9, 1025), (2, 4099)]:
+            arr = np.zeros(shape, dtype=np.float32)
+            # Row 0..2: cancelling extremes across alignment boundaries
+            arr[0, :4] = [2e38, 2e38, -2e38, -2e38]
+            arr[1, 1:5] = [2e38, 2e38, -2e38, -2e38]
+            if shape[0] > 2:
+                arr[2, :4] = [2e38, 2e38, 2e38, -3e38]  # pairwise overflows to +inf, true sum=3e38 (finite!)
+            if shape[0] > 3:
+                arr[3, 0] = np.inf
+                arr[3, 1] = -np.inf
+            if shape[0] > 4:
+                arr[4, 0] = np.nan
+            if shape[0] > 5:
+                arr[5, 0] = np.inf
+                arr[5, 1] = -2e38
+            x = _to_cuda(arr, dtype)
+            ref_in = x.cast("float32").numpy().astype(np.float64)
+            ref_sum = ref_in.sum(axis=-1).astype(np.float32)
+            ref_mean = ref_in.mean(axis=-1).astype(np.float32)
+
+            got_sum = _run_standalone(lambda x=x: x.sum(dim=-1), amp_native_16f=native_16f)
+            _assert_close_with_specials(
+                got_sum, ref_sum,
+                atol=1e-5 if dtype == "float32" else 1e-2,
+                rtol=1e-5 if dtype == "float32" else 2e-2,
+                msg=f"P0.1 lastdim sum {dtype} {shape}",
+            )
+            # Note: under default amp_reg=0 fp32 hits reduce_scan mean; bfloat16 hits mean under amp_reg=32
+            # Wait: Jittor lowers x.mean to sum/n for bf16 under amp_reg=32 only when sum is finite;
+            # test exact ReduceOp mean directly for fp32 (and finite-sum rows for bf16).
+            if dtype == "float32":
+                got_mean = _run_standalone(lambda x=x: x.mean(dim=-1), amp_native_16f=False)
+                _assert_close_with_specials(
+                    got_mean, ref_mean, atol=1e-5, rtol=1e-5,
+                    msg=f"P0.1 lastdim mean {dtype} {shape}",
+                )
+            del x
+
+        # Strided finite cancellation: scalar/fp_32 (1, 65, 2), small_k (64, 4, 64), and vec2 (16, 129, 256)
+        a_st1 = np.zeros((1, 65, 2), dtype=np.float32)
+        a_st1[0, 0:32:8, 0] = [2e38, -2e38, 2e38, -2e38]
+        a_st1[0, 0:32:8, 1] = [2e38, 2e38, -2e38, -2e38]
+        x1 = _to_cuda(a_st1, dtype)
+        got1_sum = _run_standalone(lambda x=x1: x.sum(dim=1), amp_native_16f=native_16f)
+        np.testing.assert_allclose(got1_sum, np.zeros((1, 2), dtype=np.float32), atol=0.0, rtol=0.0)
+        if dtype == "float32":
+            got1_mean = _run_standalone(lambda x=x1: x.mean(dim=1), amp_native_16f=False)
+            np.testing.assert_allclose(got1_mean, np.zeros((1, 2), dtype=np.float32), atol=0.0, rtol=0.0)
+        del x1
+
+        # Strided small_k + vec2 finite cancellation & large-value mean
+        for shape in [(64, 4, 64), (16, 129, 256)]:
+            a_st2 = np.zeros(shape, dtype=np.float32)
+            a_st2[:, :4, 0] = [2e38, 2e38, -2e38, -2e38]
+            a_st2[:, :4, 1] = [2e38, 2e38, 2e38, -3e38]
+            x2 = _to_cuda(a_st2, dtype)
+            ref2_in = x2.cast("float32").numpy().astype(np.float64)
+            got2_sum = _run_standalone(lambda x=x2: x.sum(dim=1), amp_native_16f=native_16f)
+            _assert_close_with_specials(
+                got2_sum, ref2_in.sum(axis=1).astype(np.float32),
+                atol=1e-5 if dtype == "float32" else 1e-2,
+                rtol=1e-5 if dtype == "float32" else 2e-2,
+                msg=f"P0.1 strided sum {dtype} {shape}",
+            )
+            if dtype == "float32":
+                got2_mean = _run_standalone(lambda x=x2: x.mean(dim=1), amp_native_16f=False)
+                _assert_close_with_specials(
+                    got2_mean, ref2_in.mean(axis=1).astype(np.float32),
+                    atol=1e-5, rtol=1e-5,
+                    msg=f"P0.1 strided mean {dtype} {shape}",
+                )
+            del x2
+    jt.sync_all(True)
+    jt.gc()
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float16", "bfloat16"])
+def test_signed_zero_signbit_parity_lastdim_and_strided(dtype):
+    """P1.1 / P2.1: verify exact IEEE signed-zero signbit for amax/amin in both operand orders."""
+    with jt.flag_scope(use_cuda=1):
+        for width in (2, 3, 9, 33, 1025):
+            arr = np.full((4, width), -0.0, dtype=np.float32)
+            arr[0, 0] = +0.0           # [+0.0, -0.0, ...]
+            arr[1, -1] = +0.0          # [-0.0, ..., +0.0]
+            arr[2, :] = -0.0           # all -0.0
+            arr[3, :] = +0.0           # all +0.0
+            x = _to_cuda(arr, dtype)
+            got_mx = _run_standalone(lambda x=x: x.max(dim=-1))
+            got_mn = _run_standalone(lambda x=x: x.min(dim=-1))
+            np.testing.assert_array_equal(got_mx, np.zeros((4,), dtype=np.float32))
+            np.testing.assert_array_equal(got_mn, np.zeros((4,), dtype=np.float32))
+            # max(+0.0, -0.0) == +0.0 (signbit False); only all -0.0 keeps signbit True
+            np.testing.assert_array_equal(
+                np.signbit(got_mx), np.array([False, False, True, False]),
+                err_msg=f"lastdim amax signbit {dtype} w={width}",
+            )
+            # min(+0.0, -0.0) == -0.0 (signbit True); only all +0.0 keeps signbit False
+            np.testing.assert_array_equal(
+                np.signbit(got_mn), np.array([True, True, True, False]),
+                err_msg=f"lastdim amin signbit {dtype} w={width}",
+            )
+            del x
+
+        # Strided signed-zero parity across odd inner (scalar) & even aligned inner (vec2)
+        for inner in (5, 64):
+            arr = np.full((1, 17, inner), -0.0, dtype=np.float32)
+            arr[0, 0, 0] = +0.0        # col 0: [+0.0, -0.0, ...]
+            arr[0, 16, 1] = +0.0       # col 1: [-0.0, ..., +0.0]
+            arr[0, :, 2] = -0.0        # col 2: all -0.0
+            arr[0, :, 3] = +0.0        # col 3: all +0.0
+            x = _to_cuda(arr, dtype)
+            got_mx = _run_standalone(lambda x=x: x.max(dim=1))
+            got_mn = _run_standalone(lambda x=x: x.min(dim=1))
+            np.testing.assert_array_equal(
+                np.signbit(got_mx[0, :4]), np.array([False, False, True, False]),
+                err_msg=f"strided amax signbit {dtype} inner={inner}",
+            )
+            np.testing.assert_array_equal(
+                np.signbit(got_mn[0, :4]), np.array([True, True, True, False]),
+                err_msg=f"strided amin signbit {dtype} inner={inner}",
+            )
+            del x
     jt.sync_all(True)
     jt.gc()

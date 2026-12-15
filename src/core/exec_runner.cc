@@ -2137,7 +2137,7 @@ static bool match_precompiled_single_cuda_op(Op* op, PrecompiledDesc& d) {
                     else if (rop->ns == ns_minimum) op_code = 3;
                     const int64_t col_tiles = outer * ((inner + 31) >> 5);
                     const bool within_budget = (col_tiles >= 16 || dim_size <= 8192)
-                        || (op_code <= 1 && col_tiles >= 4 && dim_size <= 32768);
+                        || (dt >= 1 && op_code <= 1 && col_tiles >= 4 && dim_size <= 32768);
                     if (op_code >= 0 && within_budget) {
                         d.kind = PrecompiledKind::ReduceStrided;
                         d.op_code = op_code;
