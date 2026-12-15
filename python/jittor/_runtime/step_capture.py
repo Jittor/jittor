@@ -95,17 +95,62 @@ class _GraphPool:
         self._release = weakref.finalize(self, _core._graph_pool_release, self.handle)
 
 
+_CUDA_MEM_GET_INFO = [None]
+
+
+def _query_cuda_driver_mem_info():
+    fn = _CUDA_MEM_GET_INFO[0]
+    if fn is None:
+        fn = False
+        try:
+            import ctypes
+            lib = None
+            for name in (None, "libcudart.so", "libcudart.so.13", "libcudart.so.12", "libcudart.so.11.0"):
+                try:
+                    cand = ctypes.CDLL(name)
+                    if hasattr(cand, "cudaMemGetInfo"):
+                        lib = cand
+                        break
+                except OSError:
+                    continue
+            if lib is not None:
+                lib.cudaMemGetInfo.argtypes = [
+                    ctypes.POINTER(ctypes.c_size_t),
+                    ctypes.POINTER(ctypes.c_size_t),
+                ]
+                lib.cudaMemGetInfo.restype = ctypes.c_int
+
+                def _call(_lib=lib, _ct=ctypes):
+                    free_v, total_v = _ct.c_size_t(0), _ct.c_size_t(0)
+                    if _lib.cudaMemGetInfo(_ct.byref(free_v), _ct.byref(total_v)) != 0:
+                        return None
+                    return int(free_v.value), int(total_v.value)
+
+                fn = _call
+        except (OSError, AttributeError, ImportError):
+            fn = False
+        _CUDA_MEM_GET_INFO[0] = fn
+    return fn() if fn else None
+
+
 def _cuda_free_and_total_bytes():
     if not jt.flags.use_cuda:
         return 0, 0
+    dev = int(_core.current_device())
+    jittor_reserved = int(_core.device_memory_reserved(dev))
+    jittor_used = int(_core.device_memory_used(dev))
+    driver = _query_cuda_driver_mem_info()
+    if driver is not None and driver[1] > 0:
+        driver_free, total = driver
+        # Unused cached blocks inside Jittor's own allocator are reusable by Jittor.
+        reclaimable = max(0, jittor_reserved - jittor_used)
+        avail = min(total - jittor_used, driver_free + reclaimable)
+        return max(0, avail), total
     info = _core.get_mem_info()
     total = int(info.total_cuda_ram)
     if total <= 0:
         return 0, 0
-    reserved = max(
-        int(_core.device_memory_reserved(int(_core.current_device()))),
-        int(info.total_cuda_used),
-    )
+    reserved = max(jittor_reserved, int(info.total_cuda_used))
     return max(0, total - reserved), total
 
 
@@ -1057,11 +1102,21 @@ class StepCapture:
         # Everything that exists now becomes a leaf of the graph: a replay
         # re-runs whatever is still pending, including a leaf's own producer.
         jt.sync_all()
+        # Reclaim idle warmup segments before capture allocates long-lived
+        # leaves (private inputs, packed weights, published gradients) so they
+        # do not pin fragmented warmup segments in the default device pool.
+        if jt.flags.use_cuda:
+            jt.gc()
         from jittor.nn.functional._parallel_linear import parallel_linear_scope
 
+        original_inputs = _input_vars((args, kwargs), [])
+        private_input_bytes = sum(
+            int(v.numel()) * _element_size(v.dtype) for v in original_inputs
+        )
         grouping = (
             _make_capture_packed_linears(
-                self._linear_groups, self._fp32_nn_candidates, self._max_retained_bytes)
+                self._linear_groups, self._fp32_nn_candidates, self._max_retained_bytes,
+                reserved_bytes=private_input_bytes)
             if (self._linear_groups or self._fp32_nn_candidates) else None
         )
         self._linear_groups = ()
@@ -1076,8 +1131,6 @@ class StepCapture:
         if effective_no_grad:
             _auto_inputs((args, kwargs), None, objects)
         host_state = _host_state(objects) if objects else None
-
-        original_inputs = _input_vars((args, kwargs), [])
 
         def private_copy(value):
             copy = _empty_like(value)
@@ -1437,8 +1490,11 @@ class StepCapture:
             cap.gradient_leaves = (leaves, [v.var_ptr for v in leaves],
                                    [bool(v.requires_grad) for v in leaves])
         cap.signature = self._call_signature(args, kwargs)
-        # What a device recording of this step would hold.
-        cap.graph_bytes = working.bytes()
+        # What a device recording of this step would hold, including private
+        # input copies and any packed/pre-transposed linear weights kept alive
+        # by the capture.
+        packed_bytes = grouping.used_retained_bytes() if grouping is not None else 0
+        cap.graph_bytes = working.bytes() + private_input_bytes + packed_bytes
         if cap.dynamic_prefix is not None:
             cap.dynamic_prefix.seal()
         if cap.mutated_inputs:
@@ -1673,9 +1729,16 @@ class StepCapture:
         _core.graph_bind_leaves(handle, cap.roots)
 
     def _replay(self, cap, args, kwargs):
+        limit = self._max_retained_bytes
         if (self._pool is None and self._graph_refused is None
+                and not (limit and cap.graph_bytes > limit)
                 and not cap.frozen_random and jt.flags.use_cuda
                 and _core.graph_capture_supported()):
+            # Eager warmup and capture allocated scratch in the default device
+            # pool; reclaim its idle cached segments before entering a private
+            # graph pool (C++ graph_pool_create skips gc_all() when reusing a
+            # previously retired pool).
+            jt.gc()
             self._pool = _function_pool(self._fn)
         with _pool_scope(self._pool):
             return self._replay_in_pool(cap, args, kwargs)
@@ -2245,47 +2308,48 @@ def _make_capture_linear_discovery(inputs):
     return _CaptureLinearDiscovery(inputs)
 
 
-def _make_capture_packed_linears(groups, fp32_nn_candidates, max_retained_bytes):
+def _make_capture_packed_linears(groups, fp32_nn_candidates, max_retained_bytes, reserved_bytes=0):
     from jittor._core.dtypes import dtype_name
     from jittor._runtime.dispatch import dispatch_context
     from jittor.nn.functional._parallel_linear import PackedLinears, _signature, _version
 
     class _CapturePackedLinears(PackedLinears):
-        def __init__(self, grp, nn_cands, max_bytes):
-            super().__init__(grp, max_bytes)
+        def __init__(self, grp, nn_cands, max_bytes, res_bytes=0):
+            free_bytes, _ = _cuda_free_and_total_bytes()
+            vram_cap = min(3072 << 20, free_bytes // 4) if free_bytes > 0 else (512 << 20)
+            if max_bytes is not None and max_bytes > 0:
+                total_cap = min(vram_cap, max(0, int(max_bytes) - int(res_bytes)))
+            else:
+                total_cap = vram_cap
+            super().__init__(grp, min(512 << 20, total_cap))
+            used_bytes = 0
+            seen_p = set()
+            for pack, _, _ in self.by_parameter.values():
+                if id(pack) not in seen_p:
+                    seen_p.add(id(pack))
+                    used_bytes += sum(
+                        int(t.numel()) for t in pack[5]
+                    ) * (4 if pack[3] == "float32" else 2)
             # PackedLinears caps total packed parameter bytes at 512 MiB by
             # default, which truncates deep LLMs and multi-stream DiTs with
             # >1 GiB of MLP/QKV projections (leaving QKV or late layers
             # unpacked). When plenty of GPU VRAM is free and max_bytes allows,
-            # extend the pack budget up to min(3 GiB, free_vram // 4) for
-            # remaining eligible groups.
-            if grp:
+            # extend the pack budget up to total_cap for remaining eligible groups.
+            if grp and total_cap > used_bytes:
                 packed_keys = set(self.by_parameter.keys())
                 remaining = [
                     (mark, calls) for mark, calls in grp
                     if any(key not in packed_keys for key, _, _ in calls)
                 ]
                 if remaining:
-                    free_bytes, _ = _cuda_free_and_total_bytes()
-                    target_cap = min(3072 << 20, free_bytes // 4)
-                    if max_bytes is not None:
-                        target_cap = min(target_cap, max_bytes)
-                    used_bytes = 0
-                    seen_p = set()
-                    for pack, _, _ in self.by_parameter.values():
-                        if id(pack) not in seen_p:
-                            seen_p.add(id(pack))
-                            used_bytes += sum(
-                                t.numel() for t in pack[5]
-                            ) * (4 if pack[3] == "float32" else 2)
-                    extra_budget = target_cap - used_bytes
+                    extra_budget = total_cap - used_bytes
                     for (_, shape, dtype, device), calls in remaining:
                         if any(key in self.by_parameter for key, _, _ in calls):
                             continue
                         live = tuple(t for _, operands, _ in calls for t in operands)
                         checks = tuple(v for _, _, versions in calls for v in versions)
                         has_bias = any(len(operands) == 2 for _, operands, _ in calls)
-                        size = sum(t.numel() for t in live) * (4 if dtype == "float32" else 2)
+                        size = sum(int(t.numel()) for t in live) * (4 if dtype == "float32" else 2)
                         if (size > extra_budget
                                 or tuple(_version(t) for t in live) != checks
                                 or any(not t._step_guarded_storage_version() for t in live)):
@@ -2309,12 +2373,19 @@ def _make_capture_packed_linears(groups, fp32_nn_candidates, max_retained_bytes)
                             self.by_parameter[key] = pack, start, stop
                             start = stop
                         extra_budget -= size
+                        used_bytes += size
             self._fp32_nn_map = {}
             self._fp32_nn_used = {}
             self._packed_fp32_wt = {}
 
-            budget = (512 << 20) if max_bytes is None else min(512 << 20, max_bytes // 2)
+            # Deduce already-packed bytes from the unified cap so packed weights
+            # and FP32 pre-transposed weights together never exceed total_cap.
+            remaining_cap = max(0, total_cap - used_bytes)
+            budget = min(512 << 20, remaining_cap)
+            if max_bytes is not None and max_bytes > 0:
+                budget = min(budget, max(0, int(max_bytes) // 2))
             seen_packs = set()
+            wt_bytes = 0
             for _, (pack, _, _) in self.by_parameter.items():
                 weights, bias, shape, dtype, device, live, checks = pack
                 if id(pack) in seen_packs or dtype != "float32" or bias is None:
@@ -2331,6 +2402,7 @@ def _make_capture_packed_linears(groups, fp32_nn_candidates, max_retained_bytes)
                     jt.sync([wt])
                     self._packed_fp32_wt[weights.var_ptr] = (wt, rows, cin, cout)
                     budget -= nbytes
+                    wt_bytes += nbytes
 
             for key, (weight, bias, checks, device) in nn_cands:
                 if key in self.by_parameter:
@@ -2345,6 +2417,8 @@ def _make_capture_packed_linears(groups, fp32_nn_candidates, max_retained_bytes)
                 self._fp32_nn_map[key] = (
                     wt, bias, int(weight.shape[1]), int(weight.shape[0]), device, live, checks)
                 budget -= nbytes
+                wt_bytes += nbytes
+            self.retained_bytes = used_bytes + wt_bytes
 
         def __call__(self, value, weight, bias, unpacked=None):
             key = _signature(weight, bias)
@@ -2397,4 +2471,26 @@ def _make_capture_packed_linears(groups, fp32_nn_candidates, max_retained_bytes)
                     leaves.append((tensor, pointer, version))
             return leaves
 
-    return _CapturePackedLinears(groups, fp32_nn_candidates, max_retained_bytes)
+        def used_retained_bytes(self):
+            total = 0
+            seen_packs = set()
+            for pack, _, _ in self.by_parameter.values():
+                weights, bias, _, dtype, _, _, _ = pack
+                wptr = weights.var_ptr
+                if wptr not in self.used or wptr in seen_packs:
+                    continue
+                seen_packs.add(wptr)
+                elem = 4 if dtype == "float32" else 2
+                wt_info = self._packed_fp32_wt.get(wptr)
+                if wt_info is not None:
+                    total += int(wt_info[0].numel()) * 4
+                else:
+                    total += int(weights.numel()) * elem
+                if bias is not None:
+                    total += int(bias.numel()) * elem
+            for wt, _, cin, cout, _, _, _ in self._fp32_nn_map.values():
+                if wt.var_ptr in self._fp32_nn_used:
+                    total += cin * cout * 4
+            return total
+
+    return _CapturePackedLinears(groups, fp32_nn_candidates, max_retained_bytes, reserved_bytes)
