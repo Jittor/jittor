@@ -679,6 +679,11 @@ __global__ __launch_bounds__(256) void k_softmax_warp_strided(
 
 __device__ __forceinline__ void neumaier_add_nonneg_f32(float& s, float& c, float x) {
     float t = __fadd_rn(s, x);
+    if (!isfinite(t)) {
+        s = t;
+        c = 0.0f;
+        return;
+    }
     float err = (s >= x) ? __fadd_rn(__fsub_rn(s, t), x)
                          : __fadd_rn(__fsub_rn(x, t), s);
     c = __fadd_rn(c, err);
@@ -687,6 +692,11 @@ __device__ __forceinline__ void neumaier_add_nonneg_f32(float& s, float& c, floa
 
 __device__ __forceinline__ void neumaier_add_f32(float& s, float& c, float x) {
     float t = __fadd_rn(s, x);
+    if (!isfinite(t)) {
+        s = t;
+        c = 0.0f;
+        return;
+    }
     float err = (fabsf(s) >= fabsf(x)) ? __fadd_rn(__fsub_rn(s, t), x)
                                        : __fadd_rn(__fsub_rn(x, t), s);
     c = __fadd_rn(c, err);
@@ -747,15 +757,15 @@ __global__ void k_softmax_block_strided(
 
 // Coalesced 32x32 shared-memory tiled softmax when inner_stride != 1 and the
 // innermost outer dim has unit stride (e.g., x.transpose(-2, -1)).
-// Uses Neumaier-compensated FP32 summation so wide rows with many small
-// exponential terms retain full FP32 accuracy without FP64 throughput loss.
+// Uses a fixed-max pass followed by a Neumaier-compensated FP32 sum pass so
+// wide rows (including monotonically increasing logits or small exponential
+// tails) retain full FP32 accuracy without online rescaling drift.
 template <int DTYPE, int IS_LOG>
 __global__ __launch_bounds__(256) void k_softmax_transpose_tiled(
     const void* __restrict__ xp, void* __restrict__ yp,
     FastStridedDesc batch_desc, int64_t B, int64_t R, int64_t width, int64_t inner_stride
 ) {
-    __shared__ float sm_m[8][33];
-    __shared__ float sm_l[8][33];
+    __shared__ float sm_buf[8][33];
     __shared__ float sm_c[8][33];
     __shared__ float row_max[32];
     __shared__ float row_scale[32];
@@ -773,80 +783,55 @@ __global__ __launch_bounds__(256) void k_softmax_transpose_tiled(
         const int64_t batch_off = strided_offset(b, batch_desc);
         const int64_t row_in_base = batch_off + r;
 
+        // Pass 1: exact per-row max (coalesced across tx = 0..31)
         float m = -CUDART_INF_F;
-        float l = 0.0f;
+        if (r < R) {
+            for (int64_t c = ty; c < width; c += 8) {
+                float v = load_elem_f32<DTYPE>(xp, row_in_base + c * inner_stride);
+                m = (isnan(v) || isnan(m)) ? CUDART_NAN_F : (v > m ? v : m);
+            }
+        }
+        sm_buf[ty][tx] = m;
+        __syncthreads();
+        if (ty == 0) {
+            float bm = sm_buf[0][tx];
+            #pragma unroll
+            for (int k = 1; k < 8; ++k) {
+                float km = sm_buf[k][tx];
+                bm = (isnan(bm) || isnan(km)) ? CUDART_NAN_F : (km > bm ? km : bm);
+            }
+            row_max[tx] = bm;
+        }
+        __syncthreads();
+
+        // Pass 2: Neumaier-compensated sum of exp(v - row_max)
+        const float rm = row_max[tx];
+        float sum = 0.0f;
         float comp = 0.0f;
         if (r < R) {
             for (int64_t c = ty; c < width; c += 8) {
                 float v = load_elem_f32<DTYPE>(xp, row_in_base + c * inner_stride);
-                if (isnan(v) || isnan(m) || v == CUDART_INF_F) {
-                    m = CUDART_NAN_F;
-                    l = CUDART_NAN_F;
-                    comp = CUDART_NAN_F;
-                } else if (v > m) {
-                    if (l == 0.0f) {
-                        l = 1.0f;
-                        comp = 0.0f;
-                    } else {
-                        float sc = ::expf(m - v);
-                        l *= sc;
-                        comp *= sc;
-                        neumaier_add_nonneg_f32(l, comp, 1.0f);
-                    }
-                    m = v;
-                } else if (v == m) {
-                    if (v != -CUDART_INF_F) neumaier_add_nonneg_f32(l, comp, 1.0f);
-                } else {
-                    neumaier_add_nonneg_f32(l, comp, ::expf(v - m));
-                }
+                neumaier_add_nonneg_f32(sum, comp, ::expf(v - rm));
             }
         }
-        sm_m[ty][tx] = m;
-        sm_l[ty][tx] = l;
+        sm_buf[ty][tx] = sum;
         sm_c[ty][tx] = comp;
         __syncthreads();
         if (ty == 0) {
-            float bm = sm_m[0][tx];
-            float bl = sm_l[0][tx];
-            float bc = sm_c[0][tx];
+            float bl = 0.0f;
+            float bc = 0.0f;
             #pragma unroll
-            for (int k = 1; k < 8; ++k) {
-                float km = sm_m[k][tx];
-                float kl = sm_l[k][tx];
-                float kc = sm_c[k][tx];
-                if (isnan(bm) || isnan(km) || isnan(bl) || isnan(kl)) {
-                    bm = CUDART_NAN_F;
-                    bl = CUDART_NAN_F;
-                    bc = CUDART_NAN_F;
-                } else if (kl == 0.0f) {
-                    // strip k had no finite elements
-                } else if (bl == 0.0f) {
-                    bm = km;
-                    bl = kl;
-                    bc = kc;
-                } else if (km > bm) {
-                    float sc = ::expf(bm - km);
-                    bl *= sc;
-                    bc *= sc;
-                    neumaier_add_nonneg_f32(bl, bc, kl);
-                    bc = __fadd_rn(bc, kc);
-                    bm = km;
-                } else if (km == bm) {
-                    neumaier_add_nonneg_f32(bl, bc, kl);
-                    bc = __fadd_rn(bc, kc);
-                } else {
-                    float sc = ::expf(km - bm);
-                    neumaier_add_nonneg_f32(bl, bc, kl * sc);
-                    bc = __fadd_rn(bc, kc * sc);
+            for (int k = 0; k < 8; ++k) {
+                neumaier_add_nonneg_f32(bl, bc, sm_buf[k][tx]);
+                if (isfinite(bl)) {
+                    neumaier_add_nonneg_f32(bl, bc, sm_c[k][tx]);
                 }
             }
-            float total_l = __fadd_rn(bl, bc);
-            row_max[tx] = bm;
+            float total_l = isfinite(bl) ? __fadd_rn(bl, bc) : bl;
             row_scale[tx] = IS_LOG ? ::logf(total_l) : (1.0f / total_l);
         }
         __syncthreads();
 
-        const float rm = row_max[tx];
         const float rs = row_scale[tx];
         const int64_t b_out_base = b * R;
         for (int64_t c_tile = 0; c_tile < width; c_tile += 32) {
@@ -1210,9 +1195,11 @@ __global__ __launch_bounds__(256) void k_softmax_bwd_transpose_tiled(
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
                 neumaier_add_f32(sum, sum_c, sm_acc[k][tx]);
-                sum_c = __fadd_rn(sum_c, sm_comp[k][tx]);
+                if (isfinite(sum)) {
+                    neumaier_add_f32(sum, sum_c, sm_comp[k][tx]);
+                }
             }
-            row_acc[tx] = __fadd_rn(sum, sum_c);
+            row_acc[tx] = isfinite(sum) ? __fadd_rn(sum, sum_c) : sum;
         }
         __syncthreads();
 

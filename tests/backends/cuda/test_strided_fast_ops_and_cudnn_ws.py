@@ -498,6 +498,45 @@ class TestStridedFastOpsAndCudnnWs(unittest.TestCase):
                         self.assertEqual(ys._producer_op(), "fast_softmax")
                         self.assertLessEqual(float(np.abs(ys.numpy() - ref_sm).max()), 1e-5)
 
+            # Monotonically increasing wide-row sequences where online rescaling
+            # drifts (P1-2): fixed-max + Neumaier sum must keep error <= 1e-5.
+            for width in (4096, 16384, 65536):
+                seq1 = ((np.arange(width) // 8) * (2.0**-25)).astype(np.float32)
+                seq2 = (np.arange(width) * 1e-6).astype(np.float32)
+                for tag, seq in (("step_2m25", seq1), ("linear_1e6", seq2)):
+                    arr_t = np.broadcast_to(seq[:, None], (width, 5)).copy()
+                    ref_in = arr_t.T.astype(np.float64)
+                    ref_max = ref_in.max(axis=-1, keepdims=True)
+                    ref_exp = np.exp(ref_in - ref_max)
+                    ref_sum = ref_exp.sum(axis=-1, keepdims=True)
+                    ref_sm = (ref_exp / ref_sum).astype(np.float32)
+                    ref_lsm = ((ref_in - ref_max) - np.log(ref_sum)).astype(np.float32)
+                    with jt.no_grad():
+                        x_view = _view_transpose(jt.array(arr_t), 0, 1)
+                        self.assertFalse(x_view._storage_is_contiguous())
+
+                        y_sm = jt.nn.softmax(x_view, dim=-1)
+                        self.assertEqual(y_sm._producer_op(), "fast_softmax")
+                        y_sm_np = y_sm.numpy()
+                        sm_diff = float(np.abs(y_sm_np - ref_sm).max())
+                        row_sum_err = float(np.abs(y_sm_np.astype(np.float64).sum(axis=-1) - 1.0).max())
+                        self.assertLessEqual(
+                            sm_diff, 1e-5,
+                            f"monotonic {tag} softmax fp32 width={width}: max_diff={sm_diff}",
+                        )
+                        self.assertLessEqual(
+                            row_sum_err, 1e-5,
+                            f"monotonic {tag} softmax fp32 width={width}: row_sum_err={row_sum_err}",
+                        )
+
+                        y_lsm = jt.nn.log_softmax(x_view, dim=-1)
+                        self.assertEqual(y_lsm._producer_op(), "fast_softmax")
+                        lsm_diff = float(np.abs(y_lsm.numpy() - ref_lsm).max())
+                        self.assertLessEqual(
+                            lsm_diff, 1e-5,
+                            f"monotonic {tag} log_softmax fp32 width={width}: max_diff={lsm_diff}",
+                        )
+
             # Backward precision on wide transposed (5, 16384)
             width = 16384
             rng = np.random.default_rng(109)
@@ -517,6 +556,92 @@ class TestStridedFastOpsAndCudnnWs(unittest.TestCase):
             loss = (y_out * _view_transpose(dy_var, 0, 1)).sum()
             dx = jt.grad(loss, x_var).numpy().T
             self.assertLessEqual(float(np.abs(dx - dx_sm_ref).max()), 1e-5)
+
+    def test_softmax_and_log_softmax_nonfinite_fwd_and_bwd_parity(self):
+        # Regression for P1-1: non-finite upstream gradients (+inf, -inf, +/-inf, NaN)
+        # and non-finite forward logits on transposed views must match contiguous
+        # fast_softmax / fast_softmax_bwd bit-for-bit (including NaN positions & +/-inf signs).
+        with jt.flag_scope(use_cuda=1), jt.no_grad():
+            # 1. Non-finite forward logits on transposed (5, 33)
+            x_nf = np.zeros((5, 33), dtype=np.float32)
+            x_nf[0, 0] = np.inf
+            x_nf[1, :] = -np.inf
+            x_nf[2, 3] = -np.inf
+            x_nf[2, 7] = 1.5
+            x_nf[3, 5] = np.nan
+            x_nf[4, 0] = np.inf
+            x_nf[4, 1] = -np.inf
+
+            for is_log, fn in ((False, jt.nn.softmax), (True, jt.nn.log_softmax)):
+                yc = fn(jt.array(x_nf), dim=-1).numpy()
+                xt = _view_transpose(jt.array(x_nf.T.copy()), 0, 1)
+                self.assertFalse(xt._storage_is_contiguous())
+                yt_var = fn(xt, dim=-1)
+                self.assertEqual(yt_var._producer_op(), "fast_softmax")
+                yt = yt_var.numpy()
+                np.testing.assert_array_equal(np.isnan(yt), np.isnan(yc))
+                np.testing.assert_array_equal(np.isposinf(yt), np.isposinf(yc))
+                np.testing.assert_array_equal(np.isneginf(yt), np.isneginf(yc))
+                fin = np.isfinite(yc)
+                self.assertLessEqual(float(np.abs(yt[fin] - yc[fin]).max(initial=0.0)), 1e-6)
+
+            # 2. Non-finite upstream gradients in backward across all 3 transposed layouts:
+            # (contiguous y, transposed dy), (transposed y, contiguous dy), (both transposed).
+            x_uni = np.zeros((5, 33), dtype=np.float32)
+            dy_np = np.zeros((5, 33), dtype=np.float32)
+            dy_np[0, 0] = np.inf
+            dy_np[1, 0] = -np.inf
+            dy_np[2, 0] = np.inf
+            dy_np[2, 1] = -np.inf
+            dy_np[3, 0] = np.nan
+            dy_np[4, 0] = np.inf
+            dy_np[4, 1] = 1.25
+            dy_np[4, 2] = -2.5
+
+            for is_log, fn in ((0, jt.nn.softmax), (1, jt.nn.log_softmax)):
+                y_np = fn(jt.array(x_uni), dim=-1).numpy()
+                ref_dx = jt.ops.fast_softmax_bwd(
+                    jt.array(y_np), jt.array(dy_np), -1, is_log
+                ).numpy()
+                # Sanity check expected +/-inf signs on rows 0 and 1
+                self.assertTrue(np.isnan(ref_dx[0, 0]) and np.all(np.isneginf(ref_dx[0, 1:])))
+                self.assertTrue(np.isnan(ref_dx[1, 0]) and np.all(np.isposinf(ref_dx[1, 1:])))
+                self.assertTrue(np.all(np.isnan(ref_dx[2])))
+                self.assertTrue(np.all(np.isnan(ref_dx[3])))
+
+                for y_trans, dy_trans in ((False, True), (True, False), (True, True)):
+                    y_v = (
+                        _view_transpose(jt.array(y_np.T.copy()), 0, 1)
+                        if y_trans
+                        else jt.array(y_np)
+                    )
+                    dy_v = (
+                        _view_transpose(jt.array(dy_np.T.copy()), 0, 1)
+                        if dy_trans
+                        else jt.array(dy_np)
+                    )
+                    if y_trans:
+                        self.assertFalse(y_v._storage_is_contiguous())
+                    if dy_trans:
+                        self.assertFalse(dy_v._storage_is_contiguous())
+                    dx_var = jt.ops.fast_softmax_bwd(y_v, dy_v, -1, is_log)
+                    self.assertEqual(dx_var._producer_op(), "fast_softmax_bwd")
+                    dx = dx_var.numpy()
+                    np.testing.assert_array_equal(
+                        np.isnan(dx), np.isnan(ref_dx),
+                        err_msg=f"NaN mismatch is_log={is_log} y_trans={y_trans} dy_trans={dy_trans}",
+                    )
+                    np.testing.assert_array_equal(
+                        np.isposinf(dx), np.isposinf(ref_dx),
+                        err_msg=f"+inf mismatch is_log={is_log} y_trans={y_trans} dy_trans={dy_trans}",
+                    )
+                    np.testing.assert_array_equal(
+                        np.isneginf(dx), np.isneginf(ref_dx),
+                        err_msg=f"-inf mismatch is_log={is_log} y_trans={y_trans} dy_trans={dy_trans}",
+                    )
+                    fin = np.isfinite(ref_dx)
+                    if np.any(fin):
+                        self.assertLessEqual(float(np.abs(dx[fin] - ref_dx[fin]).max()), 1e-6)
 
     def test_cudnn_conv_epilogue_correctness_and_single_workspace(self):
         # Static contract: cudnn_conv_epilogue.cc must never stack a raw cudaMalloc
