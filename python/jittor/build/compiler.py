@@ -248,6 +248,9 @@ def preload_cuda_library(name, required=False):
     if cuda_wheel_stack:
         paths = cuda_wheel_stack.preload_paths(name)
     else:
+        paths = []
+    if not paths:
+        # Minimal wheel stacks need not own separately installed math libraries.
         path = find_cuda_library(name)
         paths = [path] if path else []
     if required and not paths:
