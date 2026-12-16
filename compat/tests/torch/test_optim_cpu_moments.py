@@ -43,3 +43,32 @@ def test_dense_cpu_adamw_matches_unfused_state(monkeypatch):
 def test_other_moment_layouts_keep_generic_path(shape, dtype):
     x = torch.ones(shape, dtype=dtype, device="cpu")
     assert not adam._dense_cpu_moments(x, x, x, 0.9, 0.999)
+
+
+@jt.flag_scope(use_cuda=0)
+def test_fsdp_adamw_shard_matches_cpu_state(monkeypatch):
+    from jittor.compat.fsdp2 import optimizer
+    from jittor.compat.torch.optimizer_adam import _AdamStep
+
+    rng = np.random.default_rng(71)
+    inputs = [rng.standard_normal(262147).astype("float32") for _ in range(4)]
+    inputs[2] = np.abs(inputs[2])
+    fused = optimizer._cpu_adamw_shard
+    calls = []
+
+    def checked(*args):
+        calls.append(float(args[-1]))
+        return fused(*args)
+
+    monkeypatch.setattr(optimizer, "_cpu_adamw_shard", checked)
+    p, g, v, m = [torch.tensor(x.copy(), device="cpu") for x in inputs]
+    ref, grad, var, mean = [torch.tensor(x.copy(), device="cpu") for x in inputs]
+    for step, (lr, decay) in enumerate(((1e-4, 0.01), (1e-5, 0.), (0., 0.01)), 1):
+        group = dict(lr=lr, eps=1e-8, weight_decay=decay, betas=(0.9, 0.95))
+        p, v, m = optimizer._adam_update_for_param(
+            None, group, p, g, v, m, decoupled_weight_decay=True, n_step=_AdamStep(step))
+        ref = adam.adam_update(ref, grad, var, mean, **group, step=step,
+                               decoupled_weight_decay=True, torch_math=True).stop_grad()
+        for actual, expected in ((p, ref), (v, var), (m, mean)):
+            np.testing.assert_array_equal(actual.numpy(), expected.numpy())
+    assert calls == [1, 2, 3]
