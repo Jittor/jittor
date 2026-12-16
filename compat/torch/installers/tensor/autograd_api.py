@@ -263,7 +263,7 @@ def _accumulate_replayed_leaves(values, leaves, gradients):
         for i, (parameter, leaf, grad) in enumerate(zip(values, leaves, gradients)):
             # Only original hook-managed leaves can be accumulated here.
             # Detached inputs and functional parameters use the outer tape.
-            if (grad is None or leaf is not parameter or tuple(parameter.shape) != (0,)
+            if (grad is None or leaf is not parameter
                     or not parameter.__dict__.get("_torch_post_accumulate_hooks")):
                 continue
             if grad.dtype != parameter.dtype:

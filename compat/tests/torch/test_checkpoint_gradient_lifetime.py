@@ -40,8 +40,8 @@ def test_replay_releases_wide_intermediates_between_layers():
     assert samples[-1] - samples[8] < 2 * 1024 * 1024 * 4, samples
 
 
-@pytest.mark.parametrize("checkpointed", [False, True])
-def test_hook_managed_parameter_keeps_full_gradient(checkpointed):
+@pytest.mark.parametrize("checkpointed,prefetched", [(False, False), (True, False), (True, True)])
+def test_hook_managed_parameter_keeps_full_gradient(checkpointed, prefetched):
     class Block(torch.nn.Module):
         def __init__(self):
             super().__init__()
@@ -64,6 +64,8 @@ def test_hook_managed_parameter_keeps_full_gradient(checkpointed):
     block.register_forward_hook(release)
     p.register_post_accumulate_grad_hook(lambda leaf: published.append(tuple(leaf.grad.shape)))
     x = torch.ones((2, 3), requires_grad=True)
+    if prefetched:
+        p.data = torch.ones((2, 3))
     if checkpointed:
         y = torch.utils.checkpoint.checkpoint(block, x, use_reentrant=True)
     else:

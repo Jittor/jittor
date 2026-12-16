@@ -93,11 +93,16 @@ def _make_detached_leaves(capture, needs_grad):
     import jittor as jt
 
     parameter_ids = {key for _, _, key in capture.slots}
+    managed_ids = {key for owner, _, key in capture.slots
+                   if vars(owner).get("_forward_pre_hooks") and vars(owner).get("_forward_hooks")}
     leaves = []
     for value, enabled in zip(capture.values, needs_grad):
-        if value.id in parameter_ids and value.numel() == 0 and value.is_backward_leaf:
+        if (value.id in parameter_ids and value.is_backward_leaf
+                and (value.numel() == 0 or (value.id in managed_ids
+                     and value.__dict__.get("_torch_post_accumulate_hooks")))):
             # A pre-forward hook may materialize storage on the original
-            # holder. A detached placeholder would never see the new data.
+            # holder. This includes prefetched storage which is full at
+            # capture time but may be released before replay.
             leaves.append(value)
             continue
         if not enabled and value.id in parameter_ids and not value.requires_grad:
