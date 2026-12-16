@@ -374,7 +374,7 @@ BACKEND_GRAD_COVERAGE = (
      "tests/backends/cuda/test_cuda_nd_ops_acceleration.py::TestIstftCudaOverlapAdd::test_istft_second_derivatives_frames_and_window",
      "cuda_cpu_jittor"),
     ("backends/cuda/kernels/misc/istft_cuda.py", "_IstftOverlapAddCudaBwdFramesOnly",
-     "tests/backends/cuda/test_cuda_nd_ops_acceleration.py::TestIstftCudaOverlapAdd::test_istft_second_derivatives_frames_and_window",
+     "tests/backends/cuda/test_cuda_nd_ops_acceleration.py::TestIstftCudaOverlapAdd::test_istft_second_derivatives_fixed_window",
      "cuda_cpu_jittor"),
     ("backends/cuda/kernels/nn/pad_nd_cuda.py", "_Pad3dCuda",
      "tests/backends/cuda/test_cuda_nd_ops_acceleration.py::TestPadNDCuda::test_pad_3d_all_modes_dtypes_and_double_grad",

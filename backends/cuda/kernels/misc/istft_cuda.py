@@ -625,7 +625,7 @@ def _istft_ola_double_backward(
     win_sq = (w_p * w_p).reshape((1, n_fft)).broadcast([n_frames, n_fft])
     env_full = win_sq.reindex_reduce("add", [expected_len], [f"i0*{hop}+i1"])
     env = env_full[start:slice_end]
-    inv_env = jt.where(env > 1e-11, 1.0 / jt.maximum(env, 1e-11), jt.zeros_like(env))
+    inv_env = 1.0 / env
 
     if is_complex:
         inv_view = inv_env.reshape((1, out_len, 1))

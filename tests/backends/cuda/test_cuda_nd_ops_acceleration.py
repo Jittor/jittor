@@ -269,6 +269,33 @@ class TestGroupNormNDCuda(unittest.TestCase):
         for got, ref in zip(run_nhwc_hvp(1), run_nhwc_hvp(0)):
             self.assertLessEqual(_rel_err(got, ref), 1e-4, "nhwc_hvp")
 
+        # Constant-input HVP must not suffer catastrophic mean cancellation.
+        for val in (0.0, 0.9, 1000.0, 1000.1):
+            with self.subTest(const_hvp_val=val):
+                x_c = np.full((2, 4, 7), val, dtype="float32")
+                c_c = rng.randn(2, 4, 7).astype("float32")
+                v_c = rng.randn(2, 4, 7).astype("float32")
+                with jt.flag_scope(use_cuda=1):
+                    x = jt.array(x_c).start_grad()
+                    y = nn.group_norm(x, 2, None, None, 1e-5)
+                    (g,) = jt.grad((y * jt.array(c_c)).sum(), [x])
+                    (h,) = jt.grad((g * jt.array(v_c)).sum(), [x])
+                    self.assertLess(float(np.max(np.abs(h.numpy()))), 1e-5, f"const val={val}")
+        # Constant-input 4D NHWC HVP (no SiLU).
+        x_nhwc_c = np.full((1, 4, 4, 8), 1000.1, dtype="float32")
+        w_c = np.ones((8,), dtype="float32")
+        b_c = np.full((8,), 0.01, dtype="float32")
+        c_nhwc = rng.randn(1, 8, 4, 4).astype("float32")
+        v_nhwc = rng.randn(1, 4, 4, 8).astype("float32")
+        with jt.flag_scope(use_cuda=1):
+            x_nhwc = jt.array(x_nhwc_c).start_grad()
+            w = jt.array(w_c).start_grad()
+            b = jt.array(b_c).start_grad()
+            y = nn.group_norm(x_nhwc.transpose(0, 3, 1, 2), 2, w, b, 1e-5)
+            (gx,) = jt.grad((y * jt.array(c_nhwc)).sum(), [x_nhwc])
+            (hx,) = jt.grad((gx * jt.array(v_nhwc)).sum(), [x_nhwc])
+            self.assertLess(float(np.max(np.abs(hx.numpy()))), 1e-5, "nhwc const 1000.1")
+
     def test_large_numel_grid_stride_no_overflow(self):
         # Exercises total > 2**31 - stride (2,076,313,536 fp16 elems = ~4.15 GB input + 4.15 GB output).
         total_ram = int(jt.get_mem_info().total_cuda_ram)
@@ -504,6 +531,85 @@ class TestIstftCudaOverlapAdd(unittest.TestCase):
                     self.assertGreater(float(np.max(np.abs(cpu_h[-1]))), 1e-2)
                     for got, ref in zip(gpu_h, cpu_h):
                         self.assertLessEqual(_rel_err(got, ref), 1e-4, (is_complex, win_first_order))
+
+
+    def test_istft_second_derivatives_small_positive_window(self):
+        rng = np.random.RandomState(137)
+        for is_complex in (False, True):
+            with self.subTest(is_complex=is_complex):
+                n_fft, hop, n_frames = 8, 4, 3
+                n_freq = n_fft if is_complex else (n_fft // 2 + 1)
+                sp_np = rng.randn(1, n_freq, n_frames, 2).astype("float32")
+                w_np = np.full((n_fft,), 1e-6, dtype="float32")
+                vs_np = rng.randn(*sp_np.shape).astype("float32")
+                vw_np = rng.randn(n_fft).astype("float32")
+
+                def run_hvp(use_cuda):
+                    with jt.flag_scope(use_cuda=use_cuda):
+                        sp = jt.array(sp_np).start_grad()
+                        w = jt.array(w_np).start_grad()
+                        y = jt.fft.istft(
+                            sp, n_fft=n_fft, hop_length=hop, window=w, center=True,
+                            onesided=not is_complex, return_complex=is_complex,
+                        )
+                        y_real = jt.nn.view_as_real(y) if is_complex else y
+                        c_np = np.random.RandomState(141).randn(*y_real.shape).astype("float32")
+                        gs, gw = jt.grad((y_real * jt.array(c_np)).sum(), [sp, w])
+                        h_loss = (gs * jt.array(vs_np)).sum() + (gw * jt.array(vw_np)).sum()
+                        hs, hw = jt.grad(h_loss, [sp, w])
+                        return hs.numpy(), hw.numpy()
+
+                cpu_hs, cpu_hw = run_hvp(0)
+                gpu_hs, gpu_hw = run_hvp(1)
+                self.assertGreater(float(np.max(np.abs(cpu_hs))), 1e2)
+                self.assertGreater(float(np.max(np.abs(cpu_hw))), 1e2)
+                self.assertLessEqual(_rel_err(gpu_hs, cpu_hs), 1e-4, f"small_win hs complex={is_complex}")
+                self.assertLessEqual(_rel_err(gpu_hw, cpu_hw), 1e-4, f"small_win hw complex={is_complex}")
+
+    def test_istft_second_derivatives_fixed_window(self):
+        from jittor.backends.cuda.kernels.misc.istft_cuda import _IstftOverlapAddCudaBwdFramesOnly
+        rng = np.random.RandomState(149)
+        for is_complex in (False, True):
+            with self.subTest(is_complex=is_complex):
+                n_fft, hop, n_frames = 32, 8, 10
+                n_freq = n_fft if is_complex else (n_fft // 2 + 1)
+                sp_np = rng.randn(1, n_freq, n_frames, 2).astype("float32")
+                w_np = np.hanning(n_fft + 1)[:-1].astype("float32")
+                vs_np = rng.randn(*sp_np.shape).astype("float32")
+                c_len = n_fft + hop * (n_frames - 1) - n_fft
+                c_shape = (1, c_len, 2) if is_complex else (1, c_len)
+                c_np = rng.randn(*c_shape).astype("float32")
+
+                def run_fixed_win_hvp(use_cuda):
+                    with jt.flag_scope(use_cuda=use_cuda):
+                        sp = jt.array(sp_np).start_grad()
+                        w = jt.array(w_np).stop_grad()
+                        c = jt.array(c_np).start_grad()
+                        y = jt.fft.istft(
+                            sp, n_fft=n_fft, hop_length=hop, window=w, center=True,
+                            onesided=not is_complex, return_complex=is_complex,
+                        )
+                        y_real = jt.nn.view_as_real(y) if is_complex else y
+                        (gs,) = jt.grad((y_real * c).sum(), [sp])
+                        (hc,) = jt.grad((gs * jt.array(vs_np)).sum(), [c])
+                        return hc.numpy()
+
+                cpu_hc = run_fixed_win_hvp(0)
+                calls = [0]
+                orig_grad = _IstftOverlapAddCudaBwdFramesOnly.grad
+
+                def traced_grad(fn_self, gg_frames):
+                    calls[0] += 1
+                    return orig_grad(fn_self, gg_frames)
+
+                _IstftOverlapAddCudaBwdFramesOnly.grad = traced_grad
+                try:
+                    gpu_hc = run_fixed_win_hvp(1)
+                finally:
+                    _IstftOverlapAddCudaBwdFramesOnly.grad = orig_grad
+                self.assertEqual(calls[0], 1, f"expected _IstftOverlapAddCudaBwdFramesOnly.grad to run (complex={is_complex})")
+                self.assertGreater(float(np.max(np.abs(cpu_hc))), 1e-2)
+                self.assertLessEqual(_rel_err(gpu_hc, cpu_hc), 1e-4, f"fixed_win hc complex={is_complex}")
 
 
 @unittest.skipUnless(_HAS_CUDA, "CUDA required")

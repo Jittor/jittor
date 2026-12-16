@@ -136,8 +136,9 @@ def _group_norm_double_backward(
         return (None, None, None, None, None, None)
 
     x_g = x_p.reshape((batch, num_groups, cpg, spatial))
-    mean = x_g.mean(dims=[2, 3], keepdims=True)
-    dx = x_g - mean
+    ref = x_g[:, :, :1, :1].detach()
+    shifted = x_g - ref
+    dx = shifted - shifted.mean(dims=[2, 3], keepdims=True)
     var = (dx * dx).mean(dims=[2, 3], keepdims=True)
     rstd = jt.rsqrt(var + float(eps))
     xhat = dx * rstd
