@@ -17,6 +17,7 @@
 // Kernels share the implementation here. Persistent cache storage is owned by
 // cudnn_wrapper.cc, so separately loaded JIT translation units share one bank
 // per device and teardown has one explicit owner.
+#include <algorithm>
 #include <cudnn.h>
 #include <cstring>
 #include <cstdint>
@@ -239,6 +240,17 @@ inline void build(const ConvPlanRequest& r, ConvPlanEntry& e, void* x, void* w, 
     struct Candidate { cudnnBackendDescriptor_t plan; int64 ws; };
     std::vector<Candidate> candidates;
     Candidate first_with_workspace{nullptr, 0};
+    // A search allocation counts towards the peak even if its plan loses.
+    // Scale scratch with the working set, leaving room for small GEMM plans
+    // and bounding speculative allocations on large devices. Keep the least
+    // expensive alternative if no engine fits this soft budget.
+    const auto elements = [](const int64* dim) {
+        return dim[0] * dim[1] * dim[2] * dim[3];
+    };
+    const int64 operand_bytes = (elements(r.xdim) + elements(r.wdim) + elements(r.ydim))
+        * (fp32 ? 4 : 2);
+    const int64 search_budget = std::min<int64>(1024 << 20, std::max<int64>(16 << 20, 8 * operand_bytes));
+    Candidate smallest_over_budget{nullptr, 0};
     const auto singleton_axis = [&](int axis) {
         return r.xdim[axis] == 1 && r.wdim[axis] == 1 && r.ydim[axis] == 1;
     };
@@ -285,6 +297,14 @@ inline void build(const ConvPlanRequest& r, ConvPlanEntry& e, void* x, void* w, 
             int64_t n = 0, ws = 0;
             if (cudnnBackendGetAttribute(plan.d, CUDNN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE, CUDNN_TYPE_INT64,
                     1, &n, &ws) != CUDNN_STATUS_SUCCESS || ws > limit) continue;
+            if (can_time && ws > search_budget) {
+                if (!smallest_over_budget.plan || ws < smallest_over_budget.ws) {
+                    if (smallest_over_budget.plan)
+                        cudnnBackendDestroyDescriptor(smallest_over_budget.plan);
+                    smallest_over_budget = {plan.release(), ws};
+                }
+                continue;
+            }
             if (prefer_no_workspace && ws > 0) {
                 if (!first_with_workspace.plan)
                     first_with_workspace = {plan.release(), ws};
@@ -294,6 +314,10 @@ inline void build(const ConvPlanRequest& r, ConvPlanEntry& e, void* x, void* w, 
         }
         for (auto c : cfgs) if (c) cudnnBackendDestroyDescriptor(c);
         if (!can_time && !candidates.empty()) break;
+    }
+    if (smallest_over_budget.plan) {
+        if (candidates.empty()) candidates.push_back(smallest_over_budget);
+        else cudnnBackendDestroyDescriptor(smallest_over_budget.plan);
     }
     if (first_with_workspace.plan) {
         if (candidates.empty()) candidates.push_back(first_with_workspace);

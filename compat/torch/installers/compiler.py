@@ -3,6 +3,8 @@
 import collections as _collections
 import contextlib as _contextlib
 import sys as _sys
+import threading as _threading
+import weakref as _weakref
 
 import jittor as jt
 
@@ -32,6 +34,22 @@ from .factories import _install_empty_like
 
 
 _COMPILE_DEFAULT_BACKENDS = (None, "", "inductor", "eager", "aot_eager")
+
+_compiled_steps = _weakref.WeakSet()
+
+
+def _release_training_steps(module):
+    """Drop stateful CUDA graphs whose training guard just became stale."""
+    if not _compiled_steps or jt.core.graph_capture_active():
+        return
+    for step in list(_compiled_steps):
+        if not step._cuda_graph or step._owner_thread != _threading.get_ident():
+            continue
+        cap = step._capture
+        if cap is None or not cap.state_lists[1]:
+            continue
+        if any(training and ref() is module for ref, training in cap.fast_module_modes):
+            step.invalidate()
 
 
 #: `torch.compile` modes that ask for CUDA graphs. PyTorch's answer to host
@@ -98,7 +116,9 @@ def compile(model=None, *args, **kwargs):
         release_auto_replay(owner)
     # A function -- typically a whole training step, forward, backward and
     # optimizer update -- is captured and replayed as one graph.
-    return StepCapture(model, _guard_external_backward=True, _module_regions=True)
+    step = StepCapture(model, _guard_external_backward=True, _module_regions=True)
+    _compiled_steps.add(step)
+    return step
 
 
 def script(obj=None, **kwargs):

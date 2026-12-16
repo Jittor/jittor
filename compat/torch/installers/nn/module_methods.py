@@ -475,7 +475,7 @@ def _state_source_to_var(value):
         return jt.array(value)
 
 
-def _preserve_target_dtypes_for_load(root, state_dict):
+def _preserve_target_dtypes_for_load(root, state_dict, *, defer_upload=False):
     """Match source dtype and placement to the live destination."""
     # torch.load_state_dict(assign=False) copies checkpoint values into
     # existing parameters/buffers, preserving both destination dtype and
@@ -508,7 +508,7 @@ def _preserve_target_dtypes_for_load(root, state_dict):
                 or (target_backend > 0 and source_index != target_index)):
             if target_backend == 0:
                 src = _make_cpu_resident(src)
-            else:
+            elif not (defer_upload and source_backend == 0):
                 src = _make_cuda_resident(
                     src, force=True, device=target.device)
         if src is value:
@@ -682,7 +682,8 @@ def _apply_loaded_parameters(self, state_dict, assign, recurse=True):
     if any(is_lazy(value) for value in state_dict.values()):
         state_dict = {key: value for key, value in state_dict.items() if not is_lazy(value)}
     from ...wrapper_subclass import is_wrapper_subclass
-    load_state = state_dict if assign else _preserve_target_dtypes_for_load(self, state_dict)
+    load_state = state_dict if assign else _preserve_target_dtypes_for_load(
+        self, state_dict, defer_upload=True)
     if assign:
         from ...context import get_install_context
         remaining = {}
@@ -723,8 +724,13 @@ def _apply_loaded_parameters(self, state_dict, assign, recurse=True):
                 with jt.no_grad():
                     if is_wrapper_subclass(target):
                         target.copy_(value)
-                    elif not target._copy_view_into(value):
-                        target._copy_into(value)
+                    else:
+                        # Stage one host tensor at a time. Holding every upload
+                        # in load_state doubles device memory for a CPU checkpoint.
+                        if target.placement_backend > 0 and value.placement_backend == 0:
+                            value = _make_cuda_resident(value, force=True, device=target.device)
+                        if not target._copy_view_into(value):
+                            target._copy_into(value)
             else:
                 remaining[key] = value
         # Passing a copied target to the native loader would call update() on
@@ -1047,10 +1053,16 @@ def _train(self, mode=True):
     # empty filters and zero output). For ordinary modules this is
     # behaviourally identical to the old flat sweep.
     mode = bool(mode)
+    was_training = self.__dict__.get("is_train", True)
     try:
         self._set_training_mode(mode)
     except (AttributeError, TypeError) as exc:
         swallowed("torch/installers/nn.py _train: self.is_train = mode", exc)
+    if was_training and not mode:
+        # Waiting for the next compiled call would pin the training graph's
+        # private workspace throughout an intervening validation pass.
+        from ..compiler import _release_training_steps
+        _release_training_steps(self)
     kids = None
     try:
         kids = list(self.children())

@@ -1,7 +1,6 @@
 """Broadcast-aware CUDA gather and fused relative-bias masked softmax kernels."""
 
 from functools import lru_cache
-import weakref
 
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _dtype_name
@@ -22,18 +21,14 @@ _PENDING_LAST_DIM_GATHER_MAX = 16
 
 def _record_pending_gather(out, x, base_idx, meta, out_shape):
     if len(_PENDING_LAST_DIM_GATHER) >= _PENDING_LAST_DIM_GATHER_MAX:
-        stale = [k for k, v in _PENDING_LAST_DIM_GATHER.items() if v[3].is_finished]
-        for k in stale:
-            _PENDING_LAST_DIM_GATHER.pop(k, None)
-        while len(_PENDING_LAST_DIM_GATHER) >= _PENDING_LAST_DIM_GATHER_MAX:
-            _PENDING_LAST_DIM_GATHER.pop(next(iter(_PENDING_LAST_DIM_GATHER)))
-    key = out.var_ptr
-    _PENDING_LAST_DIM_GATHER[key] = (
-        out._saved_storage_version(),
-        x._saved_storage_version(),
-        base_idx._saved_storage_version(),
-        x,
-        base_idx,
+        _PENDING_LAST_DIM_GATHER.pop(next(iter(_PENDING_LAST_DIM_GATHER)))
+    # The pending CUDA op already owns both operands. Retaining another
+    # holder here pins every score matrix through execution. Autograd's
+    # getitem may instead read an expanded view of the index.
+    _PENDING_LAST_DIM_GATHER[out.var_ptr] = (
+        out.id, out._saved_storage_version(),
+        x._saved_storage_version(), base_idx._saved_storage_version(),
+        None if out._producer_op() == "code" else (x, base_idx),
         meta,
         out_shape,
     )
@@ -46,7 +41,14 @@ def lookup_pending_last_dim_gather(var):
     entry = _PENDING_LAST_DIM_GATHER.get(var.var_ptr)
     if entry is None:
         return None
-    ver, x_ver, idx_ver, x, base_idx, idx_outer_stride, out_shape = entry
+    node_id, ver, x_ver, idx_ver, operands, idx_outer_stride, out_shape = entry
+    if var.id != node_id:
+        return None
+    if operands is None:
+        operands = var._inputs()
+        if len(operands) != 2:
+            return None
+    x, base_idx = operands
     if (var._saved_storage_version() != ver
             or x._saved_storage_version() != x_ver
             or base_idx._saved_storage_version() != idx_ver
