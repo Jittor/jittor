@@ -151,6 +151,8 @@ __device__ __forceinline__ float apply_unary_f32(float x, float p0, float p1, in
         }
         case (int)FastUnaryOp::Hardtanh: {
             if (::isnan(x)) return x;
+            if (::isnan(p0)) return p0;
+            if (::isnan(p1)) return p1;
             return x < p0 ? p0 : (x > p1 ? p1 : x);
         }
         case (int)FastUnaryOp::Elu:         return x > 0.0f ? x : p0 * ::expm1f(x);

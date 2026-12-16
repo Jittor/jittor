@@ -2089,7 +2089,16 @@ bool VarHolder::write_through_view(Var* value, bool preserve_grad_policy) {
     if (!view || !view->base) return false;
     auto updated = view_assignment_value(view->base->var, view->steps, value);
     record_inplace_write();
-    view->base->rebind_view_result(move(updated), preserve_grad_policy);
+    VarHolder* base = view->base;
+    base->rebind_view_result(move(updated), preserve_grad_policy);
+    if (value && autograd_policy.preserve_requires_grad_on_assignment
+            && !runtime_flag_no_grad() && !value->is_stop_grad()) {
+        auto token = base->var->storage_version_token();
+        if (view && view->base == base && var && var->peek_storage_version() != token)
+            var->set_storage_version(token);
+        value->set_storage_version(token);
+        rebase_saved_storage_versions(value);
+    }
     return true;
 }
 
