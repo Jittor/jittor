@@ -75,24 +75,26 @@ def test_reshard_submits_without_host_wait(monkeypatch):
         np.testing.assert_array_equal(value.numpy(), 4. * i)
 
 
-def test_checkpoint_replay_stages_one_unit_and_accumulates_used_gradients(monkeypatch):
+def test_checkpoint_replay_materializes_each_used_gradient_before_publication(monkeypatch):
     from jittor.compat.fsdp2 import common, shard
 
     entries = [common.StateRecord(requires_grad=train) for train in (True, False, True, True)]
     gather = shard._CheckpointGather()
     gather.state = common.StateRecord(true_fsdp_params=entries)
-    calls = []
-    sync = jt.sync
-
-    def record(values, *args, **kwargs):
-        calls.append(len(values))
-        return sync(values, *args, **kwargs)
-
-    monkeypatch.setattr(jt, "sync", record)
     grad = torch.tensor([2., -3.])
+    synced = []
+    sync = type(grad).sync
+
+    def record(value, *args, **kwargs):
+        result = sync(value, *args, **kwargs)
+        synced.append(id(value))
+        return result
+
+    monkeypatch.setattr(type(grad), "sync", record)
     for _ in range(2):
+        synced.clear()
         assert gather.grad(grad, grad, None, -grad) == (None,) * 4
-    assert calls == [2, 2]
+        assert synced == [id(entries[i].backward_contribution) for i in (0, 3)]
     assert not hasattr(entries[1], "backward_contribution")
     assert not hasattr(entries[2], "backward_contribution")
     for index, expected in [(0, [4., -6.]), (3, [-4., 6.])]:
