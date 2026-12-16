@@ -411,7 +411,7 @@ class CudaRuntimeState:
         self.cudnn_precision = "high"
         self.matmul_refinement = "high"
         self.empty_cache_mode = str(os.environ.get(
-            "JITTOR_TORCH_CUDA_EMPTY_CACHE", "0")).strip().lower()
+            "JITTOR_TORCH_CUDA_EMPTY_CACHE", "device")).strip().lower()
 
 
 def _identity(value):
@@ -560,22 +560,20 @@ class _CudaDeviceOf(_CudaDeviceContext):
 
 
 def _empty_cache():
-    if _cuda_runtime().empty_cache_mode in ("0", "false", "no", "off", "none", "noop"):
-        return
-    if _cuda_runtime().empty_cache_mode in ("", "1", "true", "yes", "on", "gc"):
-        try:
+    mode = _cuda_runtime().empty_cache_mode
+    if mode == "device":
+        # Large CPU staging pools can retain an entire checkpoint in pinned
+        # memory. Reclaim those too at explicit release boundaries, without
+        # destroying small reusable host caches in the inference hot path.
+        if jt.core.device_memory_reserved(-1) - jt.core.device_memory_used(-1) >= 1 << 30:
             jt.gc()
-        except EXPECTED as exc:
-            swallowed("torch/installers/cuda/api.py _empty_cache: jt.gc()", exc)
-    elif _cuda_runtime().empty_cache_mode in ("sync", "full"):
-        try:
-            jt.sync_all(True)
-        except EXPECTED as exc:
-            swallowed("torch/installers/cuda/api.py _empty_cache: jt.sync_all(True)", exc)
-        try:
-            jt.gc()
-        except EXPECTED as exc:
-            swallowed("torch/installers/cuda/api.py _empty_cache: jt.gc()", exc)
+        else:
+            jt.core._empty_device_cache()
+    elif mode in ("", "1", "true", "yes", "on", "gc"):
+        jt.gc()
+    elif mode in ("sync", "full"):
+        jt.sync_all(True)
+        jt.gc()
 
 
 def _device_name(device=None, *a, **k):
