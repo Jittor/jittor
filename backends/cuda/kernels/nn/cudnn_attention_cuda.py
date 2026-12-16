@@ -153,6 +153,12 @@ int64_t jt_cudnn_sdpa_backward_workspace(cudnnHandle_t, int, int64_t, int64_t, i
 int jt_cudnn_sdpa_backward(cudnnHandle_t, int, int64_t, int64_t, int64_t, int64_t, int64_t,
     int64_t, float, int, int, int64_t, int64_t, void*, void*, void*, void*, void*, void*,
     void*, void*, void*, void*, void*);
+int jt_cudnn_sdpa_varlen_supported(cudnnHandle_t, int, int64_t, int64_t, int64_t, int64_t,
+    int64_t, int64_t, float, int, int64_t*);
+int64_t jt_cudnn_sdpa_varlen_forward_workspace(cudnnHandle_t, int, int64_t, int64_t, int64_t,
+    int64_t, int64_t, int64_t, float, int);
+int jt_cudnn_sdpa_varlen_forward(cudnnHandle_t, int, int64_t, int64_t, int64_t, int64_t,
+    int64_t, int64_t, float, int, void*, void*, void*, void*, void*, void*, void*, void*, void*);
 }}
 """
 
@@ -1969,3 +1975,320 @@ def _cudnn_fused_attention_gqa(query, key, value, **kwargs):
 # kernels per layer of every decoded token.
 register_kernel("nn.fused_attention_gqa", "cuda", _cudnn_fused_attention_gqa,
                 supports=_supports)
+
+
+_supported_varlen_shapes = {}
+
+
+def _validate_varlen_inputs(query, key, value, batch, max_sq, max_skv, scale,
+                            seq_lens_q=None, seq_lens_kv=None,
+                            ragged_q=None, ragged_kv=None, *, raise_on_error=True):
+    """Validate packed [total_t, H, D] inputs and INT32 ragged metadata."""
+    def _fail(msg):
+        if raise_on_error:
+            raise ValueError(msg)
+        return None
+
+    if not isinstance(query, jt.Var) or not isinstance(key, jt.Var):
+        return _fail("cuDNN varlen SDPA requires Jittor Var inputs for query and key")
+    if value is not None and not isinstance(value, jt.Var):
+        return _fail("cuDNN varlen SDPA requires Jittor Var input for value")
+    dtype_name = _jittor_dtype_name(query.dtype)
+    if dtype_name not in _DTYPES:
+        return _fail(f"cuDNN varlen SDPA only supports float16/bfloat16, got {dtype_name}")
+    if _jittor_dtype_name(key.dtype) != dtype_name:
+        return _fail(f"cuDNN varlen SDPA requires query and key dtypes to match, got {dtype_name} vs {_jittor_dtype_name(key.dtype)}")
+    if value is not None and _jittor_dtype_name(value.dtype) != dtype_name:
+        return _fail(f"cuDNN varlen SDPA requires query and value dtypes to match, got {dtype_name} vs {_jittor_dtype_name(value.dtype)}")
+    if query.ndim != 3 or key.ndim != 3 or (value is not None and value.ndim != 3):
+        return _fail("cuDNN varlen SDPA requires 3D [total_tokens, heads, head_dim] tensors")
+    q_tok, h, d = (int(x) for x in query.shape)
+    k_tok, hk, dk = (int(x) for x in key.shape)
+    if dk != d or h <= 0 or hk <= 0 or d <= 0 or h % hk != 0:
+        return _fail(f"incompatible Q/K head shapes: query={tuple(query.shape)}, key={tuple(key.shape)}")
+    if value is not None and tuple(int(x) for x in value.shape) != (k_tok, hk, d):
+        return _fail(f"cuDNN varlen SDPA requires key and value shapes to match, got {tuple(key.shape)} vs {tuple(value.shape)}")
+    batch = int(batch)
+    max_sq = int(max_sq)
+    max_skv = int(max_skv)
+    scale_f = float(scale)
+    if batch <= 0 or max_sq <= 0 or max_skv <= 0 or not math.isfinite(scale_f):
+        return _fail(f"invalid varlen SDPA parameters: batch={batch}, max_sq={max_sq}, max_skv={max_skv}, scale={scale_f}")
+    if q_tok * h * d >= (1 << 31) - 1 or k_tok * hk * d >= (1 << 31) - 1:
+        return _fail("packed token element count exceeds cuDNN INT32 ragged offset range")
+    if seq_lens_q is not None:
+        meta = (
+            ("seq_lens_q", seq_lens_q, (batch,)),
+            ("seq_lens_kv", seq_lens_kv, (batch,)),
+            ("ragged_q", ragged_q, (batch + 1,)),
+            ("ragged_kv", ragged_kv, (batch + 1,)),
+        )
+        for name, tensor, expected_shape in meta:
+            if not isinstance(tensor, jt.Var):
+                return _fail(f"cuDNN varlen SDPA requires Jittor Var for {name}")
+            if _jittor_dtype_name(tensor.dtype) != "int32":
+                return _fail(f"cuDNN varlen SDPA requires int32 {name}, got {_jittor_dtype_name(tensor.dtype)}")
+            if tuple(int(x) for x in tensor.shape) != expected_shape:
+                return _fail(f"cuDNN varlen SDPA requires {name}.shape == {expected_shape}, got {tuple(tensor.shape)}")
+    return (dtype_name, batch, h, hk, max_sq, max_skv, d, scale_f)
+
+
+def _align16_contiguous(tensor):
+    """Return a 16-byte aligned contiguous view/copy for 2-byte FP16/BF16 tensors."""
+    if (not tensor._storage_is_contiguous()
+            or ((int(tensor._storage_offset()) * 2) & 15) != 0):
+        return tensor.clone()
+    return tensor
+
+
+def varlen_supported(query, key, batch, max_sq, max_skv, scale, causal=True, value=None):
+    """Whether cuDNN 9 supports packed ragged [total_t, H, D] forward SDPA."""
+    validated = _validate_varlen_inputs(
+        query, key, value, batch, max_sq, max_skv, scale, raise_on_error=False)
+    if validated is None:
+        return False
+    lib = _library()
+    if lib is None:
+        return False
+    dtype_name, batch, h, hk, max_sq, max_skv, d, scale_f = validated
+    shape = (dtype_name, batch, h, hk, max_sq, max_skv, d,
+             scale_f, bool(causal), jt.flags.device_id)
+    answer = _supported_varlen_shapes.get(shape)
+    if answer is None:
+        dtype = _DTYPES[dtype_name]
+        fn = getattr(lib, "jt_cudnn_sdpa_varlen_supported_host", None)
+        if fn is not None:
+            fn.argtypes = [
+                ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64,
+                ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+                ctypes.c_float, ctypes.c_int,
+            ]
+            fn.restype = ctypes.c_int
+            dev = int(jt.core.current_device()) if hasattr(jt.core, "current_device") else int(jt.flags.device_id)
+            answer = bool(fn(dev, dtype, batch, h, hk, max_sq, max_skv, d,
+                             scale_f, int(bool(causal))))
+        else:
+            from jittor._runtime import step_capture
+            if step_capture.tracing():
+                return False
+            if _HEADER_TEXT[0] is None:
+                _HEADER_TEXT[0] = _header()
+            probe = jt.code(
+                (1,), "int32", [query, key],
+                cuda_header=_HEADER_TEXT[0],
+                cuda_src=f"""
+                cudnnHandle_t handle = jittor::cudnn_bind_stream();
+                int64_t workspace = 0;
+                int ok = jt_cudnn_sdpa_varlen_supported(
+                    handle, {dtype}, {batch}LL, in0->shape[1], in1->shape[1],
+                    {max_sq}LL, {max_skv}LL, in0->shape[2],
+                    {scale_f!r}f, {int(bool(causal))}, &workspace);
+                cudaMemcpy(out0_p, &ok, sizeof(int), cudaMemcpyHostToDevice);
+                """)
+            answer = bool(probe.item())
+        _supported_varlen_shapes[shape] = answer
+    return answer
+
+
+@functools.lru_cache(maxsize=256)
+def _varlen_forward_source(dtype, batch, max_sq, max_skv, scale, causal):
+    return f"""
+        cudnnHandle_t handle = jittor::cudnn_bind_stream();
+        int64_t workspace_size = jt_cudnn_sdpa_varlen_forward_workspace(
+            handle, {dtype}, {int(batch)}LL, in0->shape[1], in1->shape[1],
+            {int(max_sq)}LL, {int(max_skv)}LL, in0->shape[2],
+            {float(scale)!r}f, {int(bool(causal))});
+        CHECK(workspace_size >= 0) << "cuDNN varlen attention graph failed: "
+                                   << jt_cudnn_sdpa_last_error();
+        jittor::CudnnWorkspace workspace(workspace_size);
+        checkCudaErrors(cudaMemsetAsync(out0_p, 0, out0->size, cudaStreamPerThread));
+        int err = jt_cudnn_sdpa_varlen_forward(
+            handle, {dtype}, {int(batch)}LL, in0->shape[1], in1->shape[1],
+            {int(max_sq)}LL, {int(max_skv)}LL, in0->shape[2],
+            {float(scale)!r}f, {int(bool(causal))},
+            in0_p, in1_p, in2_p, in3_p, in4_p, in5_p, in6_p, out0_p, workspace.ptr);
+        CHECK(err == 0) << "cuDNN varlen attention forward failed: "
+                        << jt_cudnn_sdpa_last_error();
+    """
+
+
+_VALIDATED_VARLEN_META = {}
+
+
+def _varlen_ver_key(t):
+    guarded = t._step_guarded_storage_version() if hasattr(t, "_step_guarded_storage_version") else ()
+    if not guarded:
+        return None
+    return (
+        tuple(guarded),
+        int(t._storage_offset()),
+        tuple(int(s) for s in t._storage_strides()),
+    )
+
+
+def _check_varlen_metadata_values_now(seq_lens_q, seq_lens_kv, ragged_q, ragged_kv,
+                                      batch, max_sq, max_skv, q_tok, k_tok, h, hk, d,
+                                      use_cache=True):
+    q_row = h * d
+    kv_row = hk * d
+    q_elems = q_tok * q_row
+    kv_elems = k_tok * kv_row
+    meta_key = None
+    if use_cache:
+        k_sq = _varlen_ver_key(seq_lens_q)
+        k_skv = _varlen_ver_key(seq_lens_kv)
+        k_rq = _varlen_ver_key(ragged_q)
+        k_rkv = _varlen_ver_key(ragged_kv)
+        if None not in (k_sq, k_skv, k_rq, k_rkv):
+            meta_key = (k_sq, k_skv, k_rq, k_rkv, batch, max_sq, max_skv, q_elems, kv_elems, q_row, kv_row)
+            if meta_key in _VALIDATED_VARLEN_META:
+                return
+    sq_vals, skv_vals, rq_vals, rkv_vals = jt.fetch_sync(
+        [seq_lens_q, seq_lens_kv, ragged_q, ragged_kv]
+    )
+    sq_list = sq_vals.reshape(-1).tolist()
+    skv_list = skv_vals.reshape(-1).tolist()
+    rq_list = rq_vals.reshape(-1).tolist()
+    rkv_list = rkv_vals.reshape(-1).tolist()
+
+    def _check_axis(name, lens, offsets, max_len, row_elems, total_elems):
+        if offsets[0] < 0:
+            raise ValueError(f"cuDNN varlen SDPA requires non-negative {name} offsets, got {offsets[0]}")
+        for i in range(batch):
+            length = int(lens[i])
+            start = int(offsets[i])
+            end = int(offsets[i + 1])
+            if length < 0 or length > max_len:
+                raise ValueError(
+                    f"cuDNN varlen SDPA {name} seq_len[{i}]={length} exceeds [0, {max_len}]"
+                )
+            if start < 0 or end < start or end > total_elems:
+                raise ValueError(
+                    f"cuDNN varlen SDPA {name} ragged_offset[{i}:{i + 2}]=({start}, {end}) "
+                    f"out of bounds for {total_elems} elements"
+                )
+            if (start % row_elems) != 0 or (end % row_elems) != 0:
+                raise ValueError(
+                    f"cuDNN varlen SDPA {name} ragged_offset[{i}:{i + 2}]=({start}, {end}) "
+                    f"must align to token stride {row_elems}"
+                )
+            if start + length * row_elems > end:
+                raise ValueError(
+                    f"cuDNN varlen SDPA {name} seq_len[{i}]={length} overflows segment "
+                    f"({start}, {end}) with token stride {row_elems}"
+                )
+
+    _check_axis("query", sq_list, rq_list, max_sq, q_row, q_elems)
+    _check_axis("kv", skv_list, rkv_list, max_skv, kv_row, kv_elems)
+    if meta_key is not None:
+        if len(_VALIDATED_VARLEN_META) >= 64:
+            _VALIDATED_VARLEN_META.clear()
+        _VALIDATED_VARLEN_META[meta_key] = True
+
+
+def _validate_varlen_metadata_values(seq_lens_q, seq_lens_kv, ragged_q, ragged_kv,
+                                     batch, max_sq, max_skv, q_tok, k_tok, h, hk, d,
+                                     use_cache=True):
+    """Verify sequence lengths, maxima, and ragged offsets before cuDNN op construction."""
+    from jittor._runtime import step_capture
+    if step_capture.tracing():
+        derived_key = (
+            "cudnn_varlen_meta",
+            id(seq_lens_q), seq_lens_q.var_ptr,
+            id(seq_lens_kv), seq_lens_kv.var_ptr,
+            id(ragged_q), ragged_q.var_ptr,
+            id(ragged_kv), ragged_kv.var_ptr,
+            batch, max_sq, max_skv, q_tok, k_tok, h, hk, d,
+        )
+        if step_capture.is_replay_validated(derived_key):
+            return
+        meta_vars = (seq_lens_q, seq_lens_kv, ragged_q, ragged_kv)
+        check_now = lambda: _check_varlen_metadata_values_now(
+            seq_lens_q, seq_lens_kv, ragged_q, ragged_kv,
+            batch, max_sq, max_skv, q_tok, k_tok, h, hk, d,
+            use_cache=False,
+        )
+        if all(t.is_finished for t in meta_vars):
+            leaf_key = (
+                "cudnn_varlen_leaf",
+                tuple((id(t), t.var_ptr, _varlen_ver_key(t)) for t in meta_vars),
+                batch, max_sq, max_skv, q_tok, k_tok, h, hk, d,
+            )
+            step_capture.validate_capture_leaves(leaf_key, check_now, watched_vars=meta_vars)
+            return
+        step_capture.validate_refused_now(
+            "dynamic varlen attention metadata requires eager validation",
+            check_now,
+        )
+        return
+    _check_varlen_metadata_values_now(
+        seq_lens_q, seq_lens_kv, ragged_q, ragged_kv,
+        batch, max_sq, max_skv, q_tok, k_tok, h, hk, d,
+        use_cache=use_cache,
+    )
+
+
+def varlen_forward(query, key, value, seq_lens_q, seq_lens_kv, ragged_q, ragged_kv,
+                   max_sq, max_skv, scale, causal=True):
+    """Packed ragged [total_t, H, D] forward SDPA via cuDNN 9 FlashAttention."""
+    if not isinstance(seq_lens_q, jt.Var) or seq_lens_q.ndim != 1:
+        raise ValueError("cuDNN varlen SDPA requires 1D int32 seq_lens_q")
+    batch = int(seq_lens_q.shape[0])
+    dtype_name, batch, h, hk, max_sq, max_skv, d, scale_f = _validate_varlen_inputs(
+        query, key, value, batch, max_sq, max_skv, scale,
+        seq_lens_q=seq_lens_q, seq_lens_kv=seq_lens_kv,
+        ragged_q=ragged_q, ragged_kv=ragged_kv, raise_on_error=True)
+    if _library() is None:
+        raise RuntimeError("cuDNN varlen SDPA library is unavailable")
+    if not varlen_supported(query, key, batch, max_sq, max_skv, scale_f, causal, value=value):
+        raise RuntimeError(
+            f"cuDNN varlen SDPA unsupported for shape query={tuple(query.shape)}, "
+            f"key={tuple(key.shape)}, batch={batch}, max_sq={max_sq}, max_skv={max_skv}, "
+            f"causal={bool(causal)}")
+    _validate_varlen_metadata_values(
+        seq_lens_q, seq_lens_kv, ragged_q, ragged_kv,
+        batch, max_sq, max_skv, int(query.shape[0]), int(key.shape[0]), h, hk, d)
+    query = _align16_contiguous(query)
+    key = _align16_contiguous(key)
+    value = _align16_contiguous(value)
+    if not seq_lens_q._storage_is_contiguous():
+        seq_lens_q = seq_lens_q.contiguous()
+    if not seq_lens_kv._storage_is_contiguous():
+        seq_lens_kv = seq_lens_kv.contiguous()
+    if not ragged_q._storage_is_contiguous():
+        ragged_q = ragged_q.contiguous()
+    if not ragged_kv._storage_is_contiguous():
+        ragged_kv = ragged_kv.contiguous()
+    dtype = _DTYPES[dtype_name]
+    if _HEADER_TEXT[0] is None:
+        _HEADER_TEXT[0] = _header()
+    return jt.code(
+        query.shape, query.dtype,
+        [query, key, value, seq_lens_q, seq_lens_kv, ragged_q, ragged_kv],
+        cuda_header=_HEADER_TEXT[0],
+        cuda_src=_varlen_forward_source(
+            dtype, batch, max_sq, max_skv, scale_f, bool(causal)))
+
+
+def _cudnn_varlen_attention(query, key, value, *, seq_lens_q, seq_lens_kv,
+                            ragged_q, ragged_kv, max_seqlen_q, max_seqlen_kv,
+                            scale, is_causal=False):
+    if not jt.flags.no_grad:
+        return None
+    if not isinstance(seq_lens_q, jt.Var) or seq_lens_q.ndim != 1:
+        return None
+    batch = int(seq_lens_q.shape[0])
+    if _validate_varlen_inputs(
+            query, key, value, batch, max_seqlen_q, max_seqlen_kv, scale,
+            seq_lens_q=seq_lens_q, seq_lens_kv=seq_lens_kv,
+            ragged_q=ragged_q, ragged_kv=ragged_kv, raise_on_error=False) is None:
+        return None
+    if not varlen_supported(query, key, batch, max_seqlen_q, max_seqlen_kv,
+                            scale, is_causal, value=value):
+        return None
+    return varlen_forward(query, key, value, seq_lens_q, seq_lens_kv,
+                          ragged_q, ragged_kv, max_seqlen_q, max_seqlen_kv,
+                          scale, is_causal)
+
+
+register_kernel("nn.varlen_scaled_dot_product_attention", "cuda", _cudnn_varlen_attention)

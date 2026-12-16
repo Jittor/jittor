@@ -112,3 +112,72 @@ def test_cat_dispatches_only_while_dispatch_is_on():
     assert torch.cat([_Hooked()]) == "hooked"
     with pytest.raises((TypeError, AttributeError)):
         torch._C._disabled_torch_function_impl(torch.cat, (), ([_Hooked()],))
+
+
+def test_parameter_and_buffer_expose_disabled_torch_function_impl():
+    overrides = _overrides()
+    impl = torch._C._disabled_torch_function_impl
+    param = torch.nn.Parameter(torch.randn(2, 3))
+    buf = torch.nn.Buffer(torch.randn(2, 3))
+
+    assert torch.nn.Parameter.__torch_function__ is impl
+    assert param.__torch_function__ is impl
+    assert torch.nn.Buffer.__torch_function__ is impl
+    assert buf.__torch_function__ is impl
+    assert not overrides.has_torch_function((param,))
+    assert not overrides.has_torch_function((buf,))
+
+
+def test_parameter_subclass_super_torch_function_delegates_linear():
+    calls = []
+
+    class _VLLMStyleParameter(torch.nn.Parameter):
+        @classmethod
+        def __torch_function__(cls, func, types, args=(), kwargs=None):
+            calls.append(func)
+            if kwargs is None:
+                kwargs = {}
+            return super().__torch_function__(func, types, args, kwargs)
+
+    weight = _VLLMStyleParameter(torch.ones(2, 3), requires_grad=False)
+    x = torch.ones(4, 3)
+    out = torch.nn.functional.linear(x, weight)
+    assert len(calls) == 1
+    assert tuple(out.shape) == (4, 2)
+    assert float(out.sum().item()) == 24.0
+
+
+def test_buffer_subclass_super_torch_function_delegates_once():
+    calls = []
+
+    class _CustomBuffer(torch.nn.Buffer):
+        @classmethod
+        def __torch_function__(cls, func, types, args=(), kwargs=None):
+            calls.append(func)
+            if kwargs is None:
+                kwargs = {}
+            return super().__torch_function__(func, types, args, kwargs)
+
+    buf = _CustomBuffer(torch.ones(4, 3))
+    out = torch.add(buf, 2.0)
+    assert len(calls) == 1
+    assert tuple(out.shape) == (4, 3)
+    assert float(out.sum().item()) == 36.0
+
+
+def test_varlen_sdpa_accepts_torch_int32_metadata_on_cuda():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    with torch.no_grad():
+        q = torch.ones((24, 4, 64), dtype=torch.bfloat16, device="cuda")
+        k = torch.ones((24, 4, 64), dtype=torch.bfloat16, device="cuda")
+        v = torch.ones((24, 4, 64), dtype=torch.bfloat16, device="cuda")
+        cu = torch.tensor([0, 8, 24], dtype=torch.int32, device="cuda")
+        try:
+            out = torch.nn.functional.varlen_scaled_dot_product_attention(
+                q, k, v, cu_seqlens_q=cu, max_seqlen_q=16, is_causal=True,
+            )
+        except NotImplementedError:
+            pytest.skip("cuDNN 9 varlen SDPA unavailable on this stack")
+        assert tuple(out.shape) == (24, 4, 64)
+        assert abs(float(out.float().mean().item()) - 1.0) < 1e-2
