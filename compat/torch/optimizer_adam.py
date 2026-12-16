@@ -63,6 +63,45 @@ def _can_fast_clear_grads(opt, frontend):
     return ()
 
 
+def _clear_module_grad_slots(params):
+    """Clear stock gradient slots only for parameters in this module."""
+    states = {}
+    for p in params:
+        attrs = p.__dict__
+        if "_jittor_fsdp2_entry" in attrs:
+            return False
+        state = attrs.get("_torch_object_state")
+        if state is None and "_torch_grad" not in attrs:
+            continue
+        if type(state) is not _TENSOR_OBJECT_STATE:
+            return False
+        if state.grad is not None:
+            states[id(p)] = state
+    if not states:
+        return True
+
+    # Re-read groups on every call so parameter replacements, aliases and
+    # multiple optimizers are all reflected. Invalidate each index just once.
+    for ref in get_tensor_state(jt).active_optimizers:
+        opt = ref() if callable(ref) else ref
+        if opt is None:
+            continue
+        changed = False
+        for group in opt.param_groups:
+            grads = group.get("grads")
+            for i, p in enumerate(group["params"]):
+                if id(p) in states:
+                    if grads is not None and i < len(grads):
+                        grads[i] = None
+                    changed = True
+        if changed:
+            object.__setattr__(opt, "_grad_map", {})
+            object.__setattr__(opt, "_torch_backward_advanced_n_step", False)
+    for state in states.values():
+        state.grad = None
+    return True
+
+
 def _fast_clear_param_grads(params, canonical_types):
     for param in params:
         if type(param) in canonical_types:

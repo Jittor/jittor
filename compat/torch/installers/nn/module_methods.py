@@ -21,6 +21,7 @@ from jittor.backends.cuda.kernels.nn.rms_norm_cuda import (
 )
 from ...context import registry_for
 from ...fidelity import Fidelity, register_fidelity
+from ...parameter_containers import ParameterDictAdapter
 from ...nested import _torch_register_leaf
 from ...tensor_state import get_tensor_state
 from ...types import _DEVICE_CTX_STACK, _device_is_cpu, _device_is_cuda, _device_type_name, _is_index, _make_cpu_resident, _make_cuda_resident, _normalize_device_arg, current_accelerator_index, device, dtype, _cuda_index_of
@@ -375,14 +376,16 @@ def _named_parameters(self, prefix="", recurse=True, remove_duplicate=True):
     seen = set()
     for name, v in self._iter_named_vars(
             "parameters", recurse, remove_duplicate=False):
-        if remove_duplicate and id(v) in seen:
-            continue
-        seen.add(id(v))
+        vid = id(v)
+        if remove_duplicate:
+            if vid in seen:
+                continue
+            seen.add(vid)
         # register trainable params as autograd leaves so the no-optimizer
         # loss.backward() path can populate their .grad (see parameters()).
         try:
-            if isinstance(v, jt.Var) and v.requires_grad:
-                reg[id(v)] = v
+            if vid not in reg and isinstance(v, jt.Var) and v.requires_grad:
+                reg[vid] = v
         except EXPECTED as exc:
             swallowed("torch/installers/nn.py _named_parameters: if isinstance(v, jt.Var) and v.requires_grad:", exc)
         yield (prefix + ("." if prefix else "") + name, v)
@@ -406,7 +409,12 @@ def _named_buffers(self, prefix="", recurse=True, remove_duplicate=True):
 def _named_modules(self, memo=None, prefix="", remove_duplicate=True):
     """Torch's ``named_modules``, accepting memo/prefix/remove_duplicate."""
     seen = set() if memo is None else memo
-    for item in self._iter_named_modules(memo=seen if remove_duplicate else None):
+    modules = self._iter_named_modules(memo=seen if remove_duplicate else None)
+    if (not prefix and type(self)._iter_named_modules is jt.Module._iter_named_modules
+            and "_iter_named_modules" not in vars(self)):
+        yield from modules
+        return
+    for item in modules:
         # jittor yields (name, module) pairs
         if isinstance(item, tuple) and len(item) == 2:
             name, mod = item
@@ -841,7 +849,8 @@ class _ParamList:
         owner = self._owner
         if owner is None or self._source is not None or self._items:
             return False
-        fast = owner._collect_param_vars_fast(self._recurse, self._leaf_reg)
+        fast = owner._collect_param_vars_fast(
+            self._recurse, self._leaf_reg, ParameterDictAdapter._var_attrs)
         if fast is None:
             return False
         if type(fast) is list:
@@ -1041,6 +1050,8 @@ def _train(self, mode=True):
     # empty filters and zero output). For ordinary modules this is
     # behaviourally identical to the old flat sweep.
     mode = bool(mode)
+    if self.__dict__.get("is_train") is mode and _training_matches(self, mode):
+        return self
     was_training = self.__dict__.get("is_train", True)
     try:
         self._set_training_mode(mode)
@@ -1070,6 +1081,22 @@ def _train(self, mode=True):
                 swallowed("torch/installers/nn.py _train: tr(mode)", exc)
         _set_is_train(child, mode)
     return self
+
+
+_TRAIN_METHODS = {
+    "train": _train, "children": jt.Module.children, "dfs": jt.Module.dfs,
+    "_set_training_mode": jt.Module._set_training_mode,
+    "__getattribute__": object.__getattribute__,
+}
+
+
+def _training_matches(module, mode):
+    from ...nn_modules import module_setattr
+    from jittor.nn.modules.container import Sequential
+    return jt.core._module_training_matches(
+        module, mode, jt.Module, _TRAIN_METHODS,
+        (module_setattr, ParameterDictAdapter.__setattr__, Sequential.__setattr__),
+        Sequential.dfs)
 
 
 def _eval(self):
@@ -1486,6 +1513,18 @@ def _zero_grad(self, set_to_none=True):
         if (set_to_none is True and type(parameters) is _types.MethodType
                 and parameters.__self__ is self and parameters.__func__ is original
                 and original.__code__ is code and original.__defaults__ is defaults):
+            # Use the same native walk as list(parameters()) only for stock
+            # gradient slots. A user setter can change the remaining tree.
+            from ...optimizer_adam import _clear_module_grad_slots, _grad_slot_protocol_intact
+            from ...context import get_install_context
+            frontend = get_install_context(jt).target_namespace
+            if _grad_slot_protocol_intact(frontend, check_grad_setter=True):
+                view = parameters()
+                canonical = (frontend.Tensor, frontend.nn.Parameter)
+                if (view._try_fast_materialize()
+                        and all(type(p) in canonical for p in view._items)
+                        and _clear_module_grad_slots(view._items)):
+                    return None
             # This internal one-shot consumer needs neither indexing nor a
             # second parameter generator. Keep the same current walk, leaf
             # publication, per-parameter setter and temporary holder lifetime
