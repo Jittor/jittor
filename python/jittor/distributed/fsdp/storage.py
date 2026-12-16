@@ -255,6 +255,7 @@ def _execute_with_true_fsdp(module, orig_execute, *args, api, **kwargs):
             args = _cast_floating_tree(args, target, device)
             kwargs = _cast_floating_tree(kwargs, target, device)
         api._unshard_module_params(module)
+        detached_frozen = False
         try:
             out = orig_execute(*args, **kwargs)
             entries = getattr(state, "true_fsdp_params", ())
@@ -265,15 +266,21 @@ def _execute_with_true_fsdp(module, orig_execute, *args, api, **kwargs):
                 if (not jt.flags.no_grad
                         and not any(entry.requires_grad for entry in entries)
                         and not common._primary_input_requires_grad(args, kwargs)
-                        and not any(p.requires_grad for p in module.parameters())):
+                        and not any(p.requires_grad for p in getattr(module, "parameters", tuple)())):
                     out = common._materialize_frozen_output(out)
+                    detached_frozen = True
                 roots = common._tensor_values(out)
                 if roots:
-                    jt.submit_pending(*roots, device_sync=True)
+                    # Submit consumers before releasing the gathered leaves.
+                    # Stream ordering protects storage until their last use.
+                    jt.submit_pending(*roots)
             return out
         finally:
             if getattr(state, "reshard_after_forward", True):
                 api._reshard_module_params(module)
+                if detached_frozen:
+                    # Only this path severs a taped graph with a copied output.
+                    jt.gc()
     finally:
         setattr(state, "true_fsdp_execute_depth", depth)
 
