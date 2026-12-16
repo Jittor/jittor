@@ -477,20 +477,24 @@ def buffer_new(cls, data=None, *, persistent=True):
 
 def make_parameter_type(backend, tensor_type):
     """Bind the native backend and Tensor subtype to stable parameter methods."""
+    from .installers.cuda.api import _api_c_mod__disabled_torch_function_impl
     return _ParameterMeta("Parameter", (tensor_type,), {
         "__module__": "torch.nn.parameter", "__slots__": (),
         "_parameter_backend": backend, "_frontend_result_type": tensor_type,
         "_torch_compat_type": True, "_torch_is_base_parameter": True,
+        "__torch_function__": staticmethod(_api_c_mod__disabled_torch_function_impl),
         "__new__": parameter_new, "__init__": parameter_init,
     })
 
 
 def make_buffer_type(backend, tensor_type):
     """Bind the native backend and Tensor subtype to stable buffer methods."""
+    from .installers.cuda.api import _api_c_mod__disabled_torch_function_impl
     return type("Buffer", (tensor_type,), {
         "__module__": "torch.nn.parameter", "__slots__": (),
         "_parameter_backend": backend, "_frontend_result_type": tensor_type,
         "_torch_compat_type": True, "_torch_is_buffer": True,
+        "__torch_function__": staticmethod(_api_c_mod__disabled_torch_function_impl),
         "__new__": buffer_new, "__init__": parameter_init,
     })
 

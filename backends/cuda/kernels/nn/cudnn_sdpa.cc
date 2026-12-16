@@ -53,6 +53,12 @@ struct Forward {
     std::unordered_map<int64_t, void*> bindings;
 };
 
+struct VarlenForward {
+    std::shared_ptr<fe::graph::Graph> graph;
+    std::shared_ptr<fe::graph::Tensor_attributes> q, k, v, o;
+    std::shared_ptr<fe::graph::Tensor_attributes> seq_q, seq_kv, ro_q, ro_kv;
+};
+
 struct Backward {
     std::shared_ptr<fe::graph::Graph> graph;
     std::shared_ptr<fe::graph::Tensor_attributes> q, k, v, bias, o, dout, stats, dq, dk, dv;
@@ -60,6 +66,7 @@ struct Backward {
 
 std::mutex cache_mutex;
 std::map<Key, std::shared_ptr<Forward>> forward_cache;
+std::map<Key, std::shared_ptr<VarlenForward>> varlen_forward_cache;
 std::map<Key, std::shared_ptr<Backward>> backward_cache;
 std::map<Key, bool> unsupported;
 thread_local std::string last_error;
@@ -245,6 +252,61 @@ std::shared_ptr<Backward> backward_graph(cudnnHandle_t handle, int dtype, int64_
     return entry;
 }
 
+
+std::shared_ptr<VarlenForward> varlen_forward_graph(cudnnHandle_t handle, int dtype,
+        int64_t b, int64_t h, int64_t hk, int64_t max_sq, int64_t max_skv, int64_t d,
+        float scale, int causal) {
+    Key key{2, dtype, b, h, hk, max_sq, max_skv, d, causal, bits(scale), 0, 0, handle};
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    auto found = varlen_forward_cache.find(key);
+    if (found != varlen_forward_cache.end()) return found->second;
+    if (unsupported.count(key)) return nullptr;
+    auto entry = std::make_shared<VarlenForward>();
+    entry->graph = std::make_shared<fe::graph::Graph>();
+    auto& graph = *entry->graph;
+    graph.set_io_data_type(io_type(dtype))
+        .set_intermediate_data_type(fe::DataType_t::FLOAT)
+        .set_compute_data_type(fe::DataType_t::FLOAT);
+    entry->seq_q = graph.tensor(fe::graph::Tensor_attributes()
+        .set_name("seq_q").set_dim({b, 1, 1, 1}).set_stride({1, 1, 1, 1})
+        .set_data_type(fe::DataType_t::INT32));
+    entry->seq_kv = graph.tensor(fe::graph::Tensor_attributes()
+        .set_name("seq_kv").set_dim({b, 1, 1, 1}).set_stride({1, 1, 1, 1})
+        .set_data_type(fe::DataType_t::INT32));
+    entry->ro_q = graph.tensor(fe::graph::Tensor_attributes()
+        .set_name("ro_q").set_dim({b + 1, 1, 1, 1}).set_stride({1, 1, 1, 1})
+        .set_data_type(fe::DataType_t::INT32));
+    entry->ro_kv = graph.tensor(fe::graph::Tensor_attributes()
+        .set_name("ro_kv").set_dim({b + 1, 1, 1, 1}).set_stride({1, 1, 1, 1})
+        .set_data_type(fe::DataType_t::INT32));
+    // Packed [total_tokens, heads, head_dim] layout described via ragged_offset.
+    entry->q = graph.tensor(fe::graph::Tensor_attributes()
+        .set_name("q").set_dim(dims(b, h, max_sq, d))
+        .set_stride(strides(true, h, max_sq, d)).set_ragged_offset(entry->ro_q));
+    entry->k = graph.tensor(fe::graph::Tensor_attributes()
+        .set_name("k").set_dim(dims(b, hk, max_skv, d))
+        .set_stride(strides(true, hk, max_skv, d)).set_ragged_offset(entry->ro_kv));
+    entry->v = graph.tensor(fe::graph::Tensor_attributes()
+        .set_name("v").set_dim(dims(b, hk, max_skv, d))
+        .set_stride(strides(true, hk, max_skv, d)).set_ragged_offset(entry->ro_kv));
+    auto options = fe::graph::SDPA_attributes().set_name("sdpa_varlen")
+        .set_generate_stats(false).set_attn_scale(scale)
+        .set_padding_mask(true)
+        .set_seq_len_q(entry->seq_q)
+        .set_seq_len_kv(entry->seq_kv);
+    if (causal) options.set_causal_mask(true);
+    auto outputs = graph.sdpa(entry->q, entry->k, entry->v, options);
+    entry->o = outputs[0];
+    entry->o->set_output(true).set_dim(dims(b, h, max_sq, d))
+        .set_stride(strides(true, h, max_sq, d)).set_ragged_offset(entry->ro_q);
+    if (!build(graph, handle)) {
+        unsupported[key] = true;
+        return nullptr;
+    }
+    varlen_forward_cache[key] = entry;
+    return entry;
+}
+
 int run(fe::graph::Graph& graph, cudnnHandle_t handle,
         std::unordered_map<std::shared_ptr<fe::graph::Tensor_attributes>, void*>& pack,
         void* workspace) {
@@ -290,18 +352,47 @@ int jt_cudnn_sdpa_supported(cudnnHandle_t handle, int dtype, int64_t b, int64_t 
     }
 }
 
+static std::mutex& host_probe_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+struct ScopedCudaDevice {
+    int prev = -1;
+    bool switched = false;
+    explicit ScopedCudaDevice(int target) {
+        if (target < 0) return;
+        if (cudaGetDevice(&prev) == cudaSuccess && prev != target) {
+            if (cudaSetDevice(target) == cudaSuccess) switched = true;
+        }
+    }
+    ~ScopedCudaDevice() {
+        if (switched && prev >= 0) cudaSetDevice(prev);
+    }
+};
+
+static cudnnHandle_t host_probe_handle_locked(int device_id = -1) {
+    int target = device_id;
+    if (target < 0) {
+        if (cudaGetDevice(&target) != cudaSuccess) return nullptr;
+    }
+    static std::map<int, cudnnHandle_t> probe_handles;
+    auto found = probe_handles.find(target);
+    if (found != probe_handles.end()) return found->second;
+    cudnnHandle_t handle = nullptr;
+    if (cudnnCreate(&handle) != CUDNN_STATUS_SUCCESS) return nullptr;
+    probe_handles.emplace(target, handle);
+    return handle;
+}
+
 int jt_cudnn_sdpa_supported_host(int dtype, int64_t b, int64_t h, int64_t hk, int64_t sq,
         int64_t skv, int64_t d, float scale, int causal, int training, int layout,
         int64_t bias_b, int64_t bias_h) {
-    static std::mutex probe_mutex;
-    static cudnnHandle_t probe_handle = nullptr;
-    std::lock_guard<std::mutex> lock(probe_mutex);
-    if (!probe_handle) {
-        if (cudnnCreate(&probe_handle) != CUDNN_STATUS_SUCCESS) {
-            probe_handle = nullptr;
-            return 0;
-        }
-    }
+    std::lock_guard<std::mutex> lock(host_probe_mutex());
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) return 0;
+    cudnnHandle_t probe_handle = host_probe_handle_locked(dev);
+    if (!probe_handle) return 0;
     int64_t workspace = 0;
     return jt_cudnn_sdpa_supported(probe_handle, dtype, b, h, hk, sq, skv, d, scale, causal,
                                    training, layout, bias_b, bias_h, &workspace);
@@ -384,6 +475,76 @@ int jt_cudnn_sdpa_backward(cudnnHandle_t handle, int dtype, int64_t b, int64_t h
             {backward->dq, dq}, {backward->dk, dk}, {backward->dv, dv}};
         if (bias_b) pack[backward->bias] = bias;
         return run(*backward->graph, handle, pack, workspace);
+    } catch (const std::exception& e) {
+        last_error = e.what();
+        return 1;
+    }
+}
+
+
+int jt_cudnn_sdpa_varlen_supported(cudnnHandle_t handle, int dtype, int64_t b, int64_t h,
+        int64_t hk, int64_t max_sq, int64_t max_skv, int64_t d, float scale, int causal,
+        int64_t* workspace) {
+    try {
+        auto forward = varlen_forward_graph(handle, dtype, b, h, hk, max_sq, max_skv, d,
+                                            scale, causal);
+        if (!forward) return 0;
+        if (workspace) *workspace = forward->graph->get_workspace_size();
+        return 1;
+    } catch (const std::exception& e) {
+        last_error = e.what();
+        return 0;
+    }
+}
+
+int jt_cudnn_sdpa_varlen_supported_host(int device_id, int dtype, int64_t b, int64_t h,
+        int64_t hk, int64_t max_sq, int64_t max_skv, int64_t d, float scale, int causal) {
+    std::lock_guard<std::mutex> lock(host_probe_mutex());
+    int target = device_id;
+    if (target < 0) {
+        if (cudaGetDevice(&target) != cudaSuccess) return 0;
+    }
+    ScopedCudaDevice guard(target);
+    int active = -1;
+    if (cudaGetDevice(&active) != cudaSuccess || active != target) return 0;
+    cudnnHandle_t probe_handle = host_probe_handle_locked(target);
+    if (!probe_handle) return 0;
+    int64_t workspace = 0;
+    return jt_cudnn_sdpa_varlen_supported(probe_handle, dtype, b, h, hk, max_sq, max_skv, d,
+                                          scale, causal, &workspace);
+}
+
+int64_t jt_cudnn_sdpa_varlen_forward_workspace(cudnnHandle_t handle, int dtype, int64_t b,
+        int64_t h, int64_t hk, int64_t max_sq, int64_t max_skv, int64_t d, float scale,
+        int causal) {
+    auto forward = varlen_forward_graph(handle, dtype, b, h, hk, max_sq, max_skv, d,
+                                        scale, causal);
+    return forward ? forward->graph->get_workspace_size() : -1;
+}
+
+int jt_cudnn_sdpa_varlen_forward(cudnnHandle_t handle, int dtype, int64_t b, int64_t h,
+        int64_t hk, int64_t max_sq, int64_t max_skv, int64_t d, float scale, int causal,
+        void* q, void* k, void* v, void* seq_q, void* seq_kv, void* ro_q, void* ro_kv,
+        void* o, void* workspace) {
+    try {
+        if (((reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(k)
+              | reinterpret_cast<uintptr_t>(v) | reinterpret_cast<uintptr_t>(o)) & 15u) != 0) {
+            last_error = "cuDNN varlen SDPA requires 16-byte aligned Q/K/V/O pointers";
+            return 1;
+        }
+        if (((reinterpret_cast<uintptr_t>(seq_q) | reinterpret_cast<uintptr_t>(seq_kv)
+              | reinterpret_cast<uintptr_t>(ro_q) | reinterpret_cast<uintptr_t>(ro_kv)) & 3u) != 0) {
+            last_error = "cuDNN varlen SDPA requires 4-byte aligned INT32 metadata pointers";
+            return 1;
+        }
+        auto forward = varlen_forward_graph(handle, dtype, b, h, hk, max_sq, max_skv, d,
+                                            scale, causal);
+        if (!forward) return 1;
+        std::unordered_map<std::shared_ptr<fe::graph::Tensor_attributes>, void*> pack = {
+            {forward->q, q}, {forward->k, k}, {forward->v, v}, {forward->o, o},
+            {forward->seq_q, seq_q}, {forward->seq_kv, seq_kv},
+            {forward->ro_q, ro_q}, {forward->ro_kv, ro_kv}};
+        return run(*forward->graph, handle, pack, workspace);
     } catch (const std::exception& e) {
         last_error = e.what();
         return 1;

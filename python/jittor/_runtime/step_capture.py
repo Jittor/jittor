@@ -271,6 +271,60 @@ def on_replay(hook):
         _ACTIVE.prologue.append(hook)
 
 
+def validate_capture_leaves(key, hook, watched_vars=()):
+    """Validate finished leaves immediately during capture and on every replay.
+
+    Runs `hook()` right away (before any downstream custom op is constructed)
+    while discounting its internal host readback from the capture's data-dependent
+    readback counter, and registers `hook` to re-run after input staging on every
+    subsequent replay. Any mutation of `watched_vars` inside the captured step
+    refuses capture so stale pre-mutation bytes can never pass replay validation.
+    """
+    if _ACTIVE is None:
+        hook()
+        return
+    if key in _ACTIVE.post_stage_check_keys:
+        return
+    before_keep = jt.flags.keep_graph
+    before_rb = _core._host_readback_count()
+    jt.flags.keep_graph = 0
+    try:
+        hook()
+    finally:
+        jt.flags.keep_graph = before_keep
+        _ACTIVE.ignored_readbacks += _core._host_readback_count() - before_rb
+    _ACTIVE.post_stage_check_keys.add(key)
+    _ACTIVE.post_stage_checks.append(hook)
+    for v in watched_vars:
+        ver = (
+            tuple(v._step_guarded_storage_version())
+            if hasattr(v, "_step_guarded_storage_version") else ()
+        )
+        _ACTIVE.post_stage_watched_vars.append((v, v.var_ptr, ver))
+
+
+def validate_refused_now(reason, hook):
+    """Refuse capture and validate dynamic non-leaf inputs immediately."""
+    refuse(reason)
+    before_keep = jt.flags.keep_graph
+    jt.flags.keep_graph = 0
+    try:
+        hook()
+    finally:
+        jt.flags.keep_graph = before_keep
+
+
+def mark_replay_validated(key):
+    """Record a validated-metadata key scoped to the active capture."""
+    if _ACTIVE is not None:
+        _ACTIVE.post_stage_check_keys.add(key)
+
+
+def is_replay_validated(key):
+    """Return whether `key` was already validated in the active capture."""
+    return _ACTIVE is not None and key in _ACTIVE.post_stage_check_keys
+
+
 class _PrefixChanged(Exception):
     """Unwind references to a stale kept graph before rebuilding Python."""
 
@@ -601,7 +655,7 @@ def capture_already_refused():
     if cap.refused is not None:
         return True
     start_rb = cap.start_readbacks
-    if start_rb is not None and _core._host_readback_count() != start_rb:
+    if start_rb is not None and (_core._host_readback_count() - cap.ignored_readbacks) != start_rb:
         cap.refused = (
             "the step read a value back to the host, so its path depends on "
             "tensor values and cannot be replayed")
@@ -656,10 +710,16 @@ class _Capture:
                  "scalar_epoch", "scalar_guards",
                  "used_guarded_scalar", "short_attention", "mask_terms", "pure_unary",
                  "object_arguments", "pure_code", "constant_inputs", "start_readbacks",
-                 "mutated_inputs", "non_input_leaves")
+                 "mutated_inputs", "non_input_leaves",
+                 "post_stage_checks", "post_stage_check_keys",
+                 "post_stage_watched_vars", "ignored_readbacks")
 
     def __init__(self):
         self.prologue = []
+        self.post_stage_checks = []
+        self.post_stage_check_keys = set()
+        self.post_stage_watched_vars = []
+        self.ignored_readbacks = 0
         self.guards = []
         self.fast_module_modes = ()
         self.leaf_ptr_guards = None
@@ -1189,7 +1249,7 @@ class StepCapture:
                     cap.short_attention.clear()
                     cap.mask_terms.clear()
                     cap.pure_unary.clear()
-            if _core._host_readback_count() != readbacks:
+            if (_core._host_readback_count() - cap.ignored_readbacks) != readbacks:
                 if (self._module_regions and (jt.flags.no_grad or cap_internal_no_grad)
                         and jt.flags.use_cuda and _core.graph_capture_supported()):
                     from .module_replay import ModuleRegions
@@ -1281,6 +1341,27 @@ class StepCapture:
                 if any(ptr in written or tensor.var_ptr != ptr or tensor._saved_storage_version() != version
                        for tensor, ptr, version in packed_leaves):
                     cap.refused = cap.refused or "the step writes a packed projection parameter"
+            if cap.post_stage_watched_vars:
+                written_holders = {id(holder) for holder, _, _ in records}
+                written_ptrs = {old.var_ptr for _, old, _ in records}
+                for tensor, ptr, version in cap.post_stage_watched_vars:
+                    cur_ver = (
+                        tuple(tensor._step_guarded_storage_version())
+                        if hasattr(tensor, "_step_guarded_storage_version") else ()
+                    )
+                    if (id(tensor) in written_holders
+                            or tensor.var_ptr != ptr
+                            or tensor.var_ptr in written_ptrs
+                            or ptr in written_ptrs
+                            or cur_ver != version
+                            or any(_vars_alias_storage(tensor, holder)
+                                   or _vars_alias_storage(tensor, old)
+                                   or _vars_alias_storage(tensor, new)
+                                   for holder, old, new in records)):
+                        cap.refused = cap.refused or (
+                            "the step updates validated replay metadata in place"
+                        )
+                        break
             if cap.refused is None and not roots:
                 cap.refused = "the step computes nothing"
             # A host-generator draw left in the graph re-runs, and so draws again,
@@ -1309,7 +1390,7 @@ class StepCapture:
                 cap.pure_code.clear()
                 if ((mutated_arg_aliased
                      or (cap_grad_refused is not None and not cap_consumed and not records))
-                        and _core._host_readback_count() == readbacks
+                        and (_core._host_readback_count() - cap.ignored_readbacks) == readbacks
                         and not barriers):
                     # Private input copies separated an argument from another
                     # argument or captured leaf it aliases. Nothing ran yet:
@@ -1529,6 +1610,10 @@ class StepCapture:
             for holder, ptr, ver in cap.folded_leaves:
                 if holder.var_ptr != ptr or holder._step_guarded_storage_version() != ver:
                     return "a folded constant leaf was replaced or mutated"
+        if cap.post_stage_watched_vars:
+            for holder, ptr, _ in cap.post_stage_watched_vars:
+                if holder.var_ptr != ptr:
+                    return "validated replay metadata was rebound"
         if not _scalar_guards_unchanged(cap):
             return "a scalar dependency was replaced or mutated"
         # Adopt rebound state holders (e.g. a StaticCache reset/prefill between
@@ -1813,6 +1898,9 @@ class StepCapture:
                     if not staged:
                         for target, source in zip(cap.inputs, given):
                             target._copy_into(source)
+            if cap.post_stage_checks:
+                for check in cap.post_stage_checks:
+                    check()
             if self._cuda_graph and not _core.graph_leaves_moved(self._cuda_graph):
                 allow_direct = False
                 if self._direct_out_state is not None and self._graph_out:
@@ -1894,7 +1982,8 @@ class StepCapture:
         if (not self._cuda_graph or self._graph_out is None
                 or self._graph_has_host_prefix or cap.host_inputs
                 or cap.dynamic_prefix is not None
-                or cap.mutated_inputs):
+                or cap.mutated_inputs
+                or cap.post_stage_checks):
             return
         builder = getattr(_core, "_build_fast_cuda_step_replay", None)
         if builder is None:

@@ -452,5 +452,37 @@ class TestLtLinearTraining(unittest.TestCase):
         with jt.flag_scope(use_cuda=0):
             self.assertIsNone(_lt.lt_linear_train_cuda(x, w, b))
 
+    def test_capture_dispatch_boundaries_for_bf16_shared_short_gemm(self):
+        from unittest.mock import patch
+        with jt.flag_scope(use_cuda=1), jt.no_grad():
+            # rows=8, cout=1024, cin=4096 (product=2^25): delegates to _get_cublas_matmul and offers ReLU fusion.
+            w_big = jt.array(self.rs.randn(1024, 4096).astype("float32") * 0.05).cast("bfloat16")
+            x8 = jt.array(self.rs.randn(8, 4096).astype("float32") * 0.05).cast("bfloat16")
+            x15 = jt.array(self.rs.randn(15, 4096).astype("float32") * 0.05).cast("bfloat16")
+            x16 = jt.array(self.rs.randn(16, 4096).astype("float32") * 0.05).cast("bfloat16")
+            # rows=8, cout=512, cin=8192 (product=2^25): cout < 1024 stays on rows>=16 policy -> None at rows=8.
+            w_small = jt.array(self.rs.randn(512, 8192).astype("float32") * 0.05).cast("bfloat16")
+            x8_s = jt.array(self.rs.randn(8, 8192).astype("float32") * 0.05).cast("bfloat16")
+            x16_s = jt.array(self.rs.randn(16, 8192).astype("float32") * 0.05).cast("bfloat16")
+
+            for x_in in (x8, x15, x16):
+                with jt.flag_scope(keep_graph=2), patch.object(_lt, "_gemm_source", wraps=_lt._gemm_source) as gs:
+                    out = _lt.lt_linear_capture_cuda(x_in, w_big)
+                    self.assertIsNotNone(out)
+                    self.assertEqual(gs.call_count, 0)
+                    # Activation fusion offer still produces fused ReLU when consumed.
+                    act_out = jt.nn.relu(out)
+                    self.assertGreaterEqual(gs.call_count, 1)
+                ref = jt.nn.relu(jt.nn.matmul_transpose(x_in, w_big)).float32().numpy()
+                np.testing.assert_allclose(act_out.float32().numpy(), ref, rtol=4e-2, atol=4e-2)
+
+            with jt.flag_scope(keep_graph=2):
+                self.assertIsNone(_lt.lt_linear_capture_cuda(x8_s, w_small))
+            with jt.flag_scope(keep_graph=2), patch.object(_lt, "_gemm_source", wraps=_lt._gemm_source) as gs:
+                out16 = _lt.lt_linear_capture_cuda(x16_s, w_small)
+                self.assertIsNotNone(out16)
+                self.assertEqual(gs.call_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -221,6 +221,7 @@ def _install_nn_extras(nn, registry=None):
     _install_init_aliases(registry)
     import types as _types_nn_private
 
+    from ..cuda.api import _api_c_mod__disabled_torch_function_impl
     if not getattr(getattr(nn, "Parameter", None), "_torch_compat_type", False):
         # One implementation, not two: jittor.nn's Parameter already runs torch's
         # construction protocol, so a subclass gets its own __new__/__init__, its
@@ -232,11 +233,19 @@ def _install_nn_extras(nn, registry=None):
         param_mod = _types_nn_private.ModuleType("torch.nn.parameter")
         param_mod.Parameter = Parameter
         nn.parameter = param_mod
+    if getattr(nn.Parameter, "__torch_function__", None) is None:
+        nn.Parameter.__torch_function__ = staticmethod(
+            _api_c_mod__disabled_torch_function_impl
+        )
 
     param_mod = getattr(nn, "parameter", None)
     Buffer = getattr(nn, "Buffer", None)
     if getattr(Buffer, "_frontend_result_type", None) is not _torch_target.Tensor:
         Buffer = make_buffer_type(jt, _torch_target.Tensor)
+    if getattr(Buffer, "__torch_function__", None) is None:
+        Buffer.__torch_function__ = staticmethod(
+            _api_c_mod__disabled_torch_function_impl
+        )
     nn.Buffer = Buffer
     UninitializedParameter = getattr(nn, "UninitializedParameter", None)
     if getattr(UninitializedParameter, "cls_to_become", None) is not nn.Parameter:
