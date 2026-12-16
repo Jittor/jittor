@@ -261,7 +261,7 @@ def register_module_forward_pre_hook(hook, *, prepend=False, with_kwargs=False):
         _GLOBAL_HOOK_META.pop(key, None)
         _notify_global_hook_listeners()
 
-    return _RemovableHandle(_remove)
+    return _RemovableHandle(_remove, key)
 
 
 def register_module_forward_hook(hook, *, prepend=False, with_kwargs=False, always_call=False):
@@ -283,7 +283,7 @@ def register_module_forward_hook(hook, *, prepend=False, with_kwargs=False, alwa
         _GLOBAL_HOOK_META.pop(key, None)
         _notify_global_hook_listeners()
 
-    return _RemovableHandle(_remove)
+    return _RemovableHandle(_remove, key)
 
 
 class _ModuleVars(MutableMapping):
@@ -1155,7 +1155,7 @@ class Module:
             hooks.pop(key, None)
             meta.pop(key, None)
 
-        return _RemovableHandle(_remove)
+        return _RemovableHandle(_remove, key)
 
     def _unpack_hook(self, key, entry, meta):
         if isinstance(entry, tuple) and len(entry) == 2 and isinstance(entry[1], dict):
@@ -1420,7 +1420,7 @@ Returns a handle that removes both halves.
         def _remove_both():
             bi.remove()
             bo.remove()
-        return _RemovableHandle(_remove_both)
+        return _RemovableHandle(_remove_both, bi.id)
 
     def remove_backward_hook(self):
         ''' Removes the backward input and output hooks.
