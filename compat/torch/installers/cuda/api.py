@@ -561,6 +561,11 @@ class _CudaDeviceOf(_CudaDeviceContext):
 
 def _empty_cache():
     mode = _cuda_runtime().empty_cache_mode
+    if mode in ("device", "", "1", "true", "yes", "on", "gc", "sync", "full"):
+        import sys
+        linear = sys.modules.get("jittor.backends.cuda.kernels.cublas.lt_linear_cuda")
+        if linear is not None:
+            linear.clear_gated_weight_cache()
     if mode == "device":
         # Large CPU staging pools can retain an entire checkpoint in pinned
         # memory. Reclaim those too at explicit release boundaries, without

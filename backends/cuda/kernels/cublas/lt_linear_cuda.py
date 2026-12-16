@@ -2864,6 +2864,15 @@ def _get_cublas_matmul():
     return fn
 
 
+def clear_gated_weight_cache():
+    """Release redundant projections at explicit allocator trim boundaries."""
+    global _GATED_PACKED_BYTES, _EAGER_PACK_CHECK_COUNT, _EAGER_CACHED_FREE_BYTES
+    _GATED_WEIGHT_CACHE.clear()
+    _GATED_PACKED_BYTES = 0
+    _EAGER_PACK_CHECK_COUNT = 0
+    _EAGER_CACHED_FREE_BYTES = 0
+
+
 def _lookup_or_pack_gate_up_eager(w_gate, w_up):
     """Lookup packed ``[w_gate; w_up]`` or pack lazily once in eager inference."""
     global _GATED_PACKED_BYTES, _EAGER_PACK_CHECK_COUNT, _EAGER_CACHED_FREE_BYTES
@@ -2885,7 +2894,11 @@ def _lookup_or_pack_gate_up_eager(w_gate, w_up):
     if _EAGER_PACK_CHECK_COUNT == 0 or _EAGER_CACHED_FREE_BYTES < need_bytes * 2 + _GATED_MIN_FREE_BYTES:
         _EAGER_CACHED_FREE_BYTES = _cuda_free_bytes()
     _EAGER_PACK_CHECK_COUNT = (_EAGER_PACK_CHECK_COUNT + 1) & 31
+    # A speculative pack duplicates two live matrices. Leave most of the
+    # available headroom for activations and other processes on this device.
     if _EAGER_CACHED_FREE_BYTES < need_bytes * 2 + _GATED_MIN_FREE_BYTES:
+        return None
+    if (_GATED_PACKED_BYTES + need_bytes) * 8 > _EAGER_CACHED_FREE_BYTES + _GATED_PACKED_BYTES:
         return None
     with jt.no_grad():
         packed = jt.concat([w_gate, w_up], dim=0).stop_grad()

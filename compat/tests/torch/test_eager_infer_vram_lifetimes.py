@@ -80,3 +80,26 @@ def test_refused_capture_releases_only_speculative_gated_packs(monkeypatch):
         assert lt._GATED_PACKED_BYTES <= baseline + size
         assert lt._GATED_MAX_PACK_BYTES == previous_limit
         np.testing.assert_allclose(result.cpu().float().numpy(), reference, atol=0.01, rtol=0.01)
+
+
+def test_empty_cache_releases_packed_weights_while_parameters_are_live(monkeypatch):
+    from jittor.backends.cuda.kernels.cublas import lt_linear_cuda as lt
+
+    layer = _GatedMLP().cuda().half().eval()
+    gate, up = layer.gate_proj.weight, layer.up_proj.weight
+    with torch.no_grad():
+        jt.sync_all(True)
+        torch.cuda.empty_cache()
+        lt.prepack_gated_mlp_weights([(gate, up)])
+        assert lt._lookup_packed_gate_up(gate, up) is not None
+        torch.cuda.empty_cache()
+        assert not lt._GATED_PACKED_BYTES
+        assert lt._lookup_packed_gate_up(gate, up) is None
+        monkeypatch.setattr(lt, "_GATED_MIN_FREE_BYTES", 0)
+        size = (gate.numel() + up.numel()) * 2
+        monkeypatch.setattr(lt, "_cuda_free_bytes", lambda: 4 * size)
+        assert lt._lookup_or_pack_gate_up_eager(gate, up) is None
+        torch.cuda.empty_cache()
+        monkeypatch.setattr(lt, "_cuda_free_bytes", lambda: 16 * size)
+        assert lt._lookup_or_pack_gate_up_eager(gate, up) is not None
+        torch.cuda.empty_cache()
