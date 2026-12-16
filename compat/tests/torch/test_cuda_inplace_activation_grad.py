@@ -267,6 +267,16 @@ def test_cuda_oop_elu_celu_selu_analytic_precision_and_nan(dtype):
         np.testing.assert_allclose(g_ip.float().cpu().numpy()[5], exp_nan, atol=0)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_cpu_elu_oop_nan_grad(dtype):
+    """P2.1: CPU out-of-place F.elu sends NaN to the positive branch (grad=1.0), matching CUDA & in-place."""
+    x = torch.tensor([-1.0, 0.0, 1.0, float("nan")], device="cpu", dtype=dtype, requires_grad=True)
+    (g_oop,) = torch.autograd.grad(F.elu(x, 1.1).sum(), x)
+    (g_ip,) = torch.autograd.grad(F.elu_(x * 1.0, 1.1).sum(), x)
+    np.testing.assert_allclose(g_oop.float().numpy()[3], 1.0, atol=0)
+    np.testing.assert_allclose(g_ip.float().numpy()[3], 1.0, atol=0)
+
+
 @pytest.mark.parametrize("device", _DEVICES)
 def test_hardsigmoid_nextafter_three_exact_grad(device):
     """P0.2: x = nextafter(3.0, -inf) rounds y to 1.0 in fp32 yet must keep grad 1/6."""
@@ -275,9 +285,8 @@ def test_hardsigmoid_nextafter_three_exact_grad(device):
         x = torch.tensor([v, 3.0], device=device, dtype=torch.float32, requires_grad=True)
         y = fn(x * 1.0)
         (g,) = torch.autograd.grad(y.sum(), x)
-        if device == "cuda" or fn is not None:
-            # On CPU out-of-place hardsigmoid uses clamp tie (1/6 at 3.0); in-place & CUDA match PyTorch.
-            np.testing.assert_allclose(g.cpu().numpy()[0], 1.0 / 6.0, rtol=1e-6, atol=1e-7)
+        # Interior predecessor of 3.0 must always retain slope 1/6 on both CPU and CUDA.
+        np.testing.assert_allclose(g.cpu().numpy()[0], 1.0 / 6.0, rtol=1e-6, atol=1e-7)
     # Explicit strict check on both endpoints for CUDA OOP, CUDA IP, and CPU IP
     for label, fn in (("ip", lambda z: z.hardsigmoid_()),) + (
         (("oop", lambda z: F.hardsigmoid(z)),) if device == "cuda" else ()
@@ -405,35 +414,66 @@ def test_special_values_inf_nan_and_equal_bounds(device):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_cuda_pytorch_version_counter_mutation_matrix():
-    """P1.1 + P1.6: Exact PyTorch input-mutation & output-mutation contract on CUDA."""
-    # Output mutation y.add_(1.0) after op:
+@pytest.mark.parametrize(
+    "view_kind,mutate_base",
+    [
+        ("contiguous", False),
+        ("view_flat", False),
+        ("view_flat", True),
+        ("transpose", False),
+        ("transpose", True),
+        ("strided_slice", False),
+        ("strided_slice", True),
+    ],
+)
+def test_cuda_pytorch_version_counter_mutation_matrix(view_kind, mutate_base):
+    """P1.1 + P1.6 + view P1.2: Exact PyTorch input/output mutation contract across contiguous & strided views."""
+
+    def make_input():
+        x = torch.tensor(
+            [[0.25, 0.5, 0.75, 1.0], [1.25, 0.4, 0.8, 1.5]],
+            device="cuda",
+            requires_grad=True,
+        )
+        base = x * 1.0
+        if view_kind == "contiguous":
+            return x, base, base
+        if view_kind == "view_flat":
+            return x, base, base.view(-1)
+        if view_kind == "transpose":
+            return x, base, base.t()
+        return x, base, base[:, ::2]
+
+    # Output mutation (y.add_(1.0) or base.add_(1.0) for in-place ops) after op:
     output_mut_cases = [
-        ("hardtanh_oop", lambda z: F.hardtanh(z, -0.5, 0.5, inplace=False), False),
-        ("hardtanh_ip", lambda z: F.hardtanh(z, -0.5, 0.5, inplace=True), False),
-        ("hardsigmoid_oop", lambda z: F.hardsigmoid(z), False),
-        ("hardsigmoid_ip", lambda z: z.hardsigmoid_(), False),
-        ("leaky_relu_oop", lambda z: F.leaky_relu(z, 0.1), False),
-        ("leaky_relu_ip", lambda z: F.leaky_relu_(z, 0.1), True),
-        ("elu_oop", lambda z: F.elu(z, 1.0), False),
-        ("elu_ip", lambda z: F.elu_(z, 1.0), True),
-        ("celu_oop", lambda z: F.celu(z, 1.0, inplace=False), False),
-        ("celu_ip", lambda z: F.celu(z, 1.0, inplace=True), True),
-        ("selu_oop", lambda z: F.selu(z, inplace=False), False),
-        ("selu_ip", lambda z: F.selu(z, inplace=True), True),
-        ("clamp_oop", lambda z: z.clamp(-0.5, 0.5), False),
-        ("clamp_ip", lambda z: z.clamp_(-0.5, 0.5), False),
-        ("reciprocal_oop", lambda z: torch.reciprocal(z), True),
-        ("reciprocal_ip", lambda z: z.reciprocal_(), True),
-        ("rsqrt_oop", lambda z: torch.rsqrt(z), True),
-        ("rsqrt_ip", lambda z: z.rsqrt_(), True),
-        ("exp2_oop", lambda z: torch.exp2(z), True),
-        ("expm1_oop", lambda z: torch.expm1(z), True),
+        ("hardtanh_oop", False, lambda z: F.hardtanh(z, -0.5, 0.5, inplace=False), False),
+        ("hardtanh_ip", True, lambda z: F.hardtanh(z, -0.5, 0.5, inplace=True), False),
+        ("hardsigmoid_oop", False, lambda z: F.hardsigmoid(z), False),
+        ("hardsigmoid_ip", True, lambda z: z.hardsigmoid_(), False),
+        ("leaky_relu_oop", False, lambda z: F.leaky_relu(z, 0.1), False),
+        ("leaky_relu_ip", True, lambda z: F.leaky_relu_(z, 0.1), True),
+        ("elu_oop", False, lambda z: F.elu(z, 1.1), False),
+        ("elu_ip", True, lambda z: F.elu_(z, 1.1), True),
+        ("celu_oop", False, lambda z: F.celu(z, 1.1, inplace=False), False),
+        ("celu_ip", True, lambda z: F.celu(z, 1.1, inplace=True), True),
+        ("selu_oop", False, lambda z: F.selu(z, inplace=False), False),
+        ("selu_ip", True, lambda z: F.selu(z, inplace=True), True),
+        ("clamp_oop", False, lambda z: z.clamp(-0.5, 0.5), False),
+        ("clamp_ip", True, lambda z: z.clamp_(-0.5, 0.5), False),
+        ("reciprocal_oop", False, lambda z: torch.reciprocal(z), True),
+        ("reciprocal_ip", True, lambda z: z.reciprocal_(), True),
+        ("rsqrt_oop", False, lambda z: torch.rsqrt(z), True),
+        ("rsqrt_ip", True, lambda z: z.rsqrt_(), True),
+        ("exp2_oop", False, lambda z: torch.exp2(z), True),
+        ("expm1_oop", False, lambda z: torch.expm1(z), True),
     ]
-    for name, fn, expect_err in output_mut_cases:
-        x = torch.tensor([0.25, 0.5, 1.0], device="cuda", requires_grad=True)
-        y = fn(x * 1.0)
-        y.add_(1.0)
+    for name, is_ip, fn, expect_err in output_mut_cases:
+        if mutate_base and not is_ip:
+            continue  # mutating base after an OOP op is an input mutation (tested below)
+        x, base, z = make_input()
+        y = fn(z)
+        target = base if mutate_base else y
+        target.add_(1.0)
         if expect_err:
             with pytest.raises(RuntimeError, match="inplace"):
                 torch.autograd.grad(y.sum(), x)
@@ -441,13 +481,13 @@ def test_cuda_pytorch_version_counter_mutation_matrix():
             (g,) = torch.autograd.grad(y.sum(), x)
             assert g.shape == x.shape
 
-    # Input mutation z.add_(1.0) after out-of-place op:
+    # Input mutation (z.add_(1.0) or base.add_(1.0)) after out-of-place op:
     input_mut_cases = [
         ("hardtanh_oop", lambda z: F.hardtanh(z, -0.5, 0.5, inplace=False), True),
         ("hardsigmoid_oop", lambda z: F.hardsigmoid(z), True),
         ("leaky_relu_oop", lambda z: F.leaky_relu(z, 0.1), True),
-        ("elu_oop", lambda z: F.elu(z, 1.0), True),
-        ("celu_oop", lambda z: F.celu(z, 1.0, inplace=False), True),
+        ("elu_oop", lambda z: F.elu(z, 1.1), True),
+        ("celu_oop", lambda z: F.celu(z, 1.1, inplace=False), True),
         ("selu_oop", lambda z: F.selu(z, inplace=False), True),
         ("clamp_oop", lambda z: z.clamp(-0.5, 0.5), True),
         ("reciprocal_oop", lambda z: torch.reciprocal(z), False),
@@ -456,10 +496,10 @@ def test_cuda_pytorch_version_counter_mutation_matrix():
         ("expm1_oop", lambda z: torch.expm1(z), False),
     ]
     for name, fn, expect_err in input_mut_cases:
-        x = torch.tensor([0.25, 0.5, 1.0], device="cuda", requires_grad=True)
-        z = x * 1.0
+        x, base, z = make_input()
         y = fn(z)
-        z.add_(1.0)
+        target = base if mutate_base else z
+        target.add_(1.0)
         if expect_err:
             with pytest.raises(RuntimeError, match="inplace"):
                 torch.autograd.grad(y.sum(), x)
@@ -577,6 +617,52 @@ def test_retain_graph_and_default_double_backward(device):
         np.testing.assert_allclose(
             g2.cpu().numpy(), exp_g2, rtol=1e-5, atol=1e-5,
             err_msg=f"2nd-order grad mismatch for {name} on {device}",
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_cuda_elu_family_extreme_and_zero_boundary_double_backward():
+    """P1.1: ELU/CELU/SELU 2nd derivatives at +-0.0, large positives, +-inf, NaN, and small CELU alpha."""
+    vals = [-0.0, 0.0, 1.0, 100.0, float("inf"), float("-inf"), float("nan")]
+    zero_expected = [0.0] * len(vals)
+    cases = [
+        ("elu_oop_a1", lambda z: F.elu(z, 1.0)),
+        ("elu_ip_a1", lambda z: F.elu_(z, 1.0)),
+        ("elu_oop_a1.5", lambda z: F.elu(z, 1.5)),
+        ("elu_ip_a1.5", lambda z: F.elu_(z, 1.5)),
+        ("celu_oop_a0.01", lambda z: F.celu(z, 0.01, inplace=False)),
+        ("celu_ip_a0.01", lambda z: F.celu(z, 0.01, inplace=True)),
+        ("selu_oop", lambda z: F.selu(z, inplace=False)),
+        ("selu_ip", lambda z: F.selu(z, inplace=True)),
+    ]
+    for name, fn in cases:
+        x = torch.tensor(vals, device="cuda", dtype=torch.float32, requires_grad=True)
+        y = fn(x * 1.0)
+        (g1,) = torch.autograd.grad(y.sum(), x, create_graph=True)
+        (g2,) = torch.autograd.grad(g1.sum(), x)
+        np.testing.assert_allclose(
+            g2.cpu().numpy(), zero_expected, rtol=0, atol=0,
+            err_msg=f"extreme/zero 2nd deriv mismatch for {name}: got {g2.cpu().numpy()}",
+        )
+
+    # Also verify strictly negative inputs + nonlinear loss (y*y).sum() at +-0.0
+    for name, fn, alpha, scale in (
+        ("elu_oop", lambda z: F.elu(z, 1.1), 1.1, 1.0),
+        ("elu_ip", lambda z: F.elu_(z, 1.1), 1.1, 1.0),
+        ("celu_oop", lambda z: F.celu(z, 0.01, inplace=False), 0.01, 1.0),
+        ("celu_ip", lambda z: F.celu(z, 0.01, inplace=True), 0.01, 1.0),
+        ("selu_oop", lambda z: F.selu(z, inplace=False), _SELU_ALPHA, _SELU_SCALE),
+        ("selu_ip", lambda z: F.selu(z, inplace=True), _SELU_ALPHA, _SELU_SCALE),
+    ):
+        x = torch.tensor([-0.0, 0.0], device="cuda", dtype=torch.float32, requires_grad=True)
+        y = fn(x * 1.0)
+        (g1,) = torch.autograd.grad((y * y).sum(), x, create_graph=True)
+        (g2,) = torch.autograd.grad(g1.sum(), x)
+        d1 = 1.0 if name.startswith("celu") else (scale * alpha)
+        exp_nl = [2.0 * d1 * d1, 2.0 * d1 * d1]
+        np.testing.assert_allclose(
+            g2.cpu().numpy(), exp_nl, rtol=1e-5, atol=1e-5,
+            err_msg=f"nonlinear 2nd deriv at +-0 mismatch for {name}",
         )
 
 

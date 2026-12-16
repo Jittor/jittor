@@ -6,6 +6,7 @@
 #include <cmath>
 #include "ops/elementwise/fast_unary_ext_op.h"
 #include "core/var.h"
+#include "core/grad.h"
 #include "ops/op_register.h"
 #include "runtime/cuda_fast_ops.h"
 #include "runtime/device.h"
@@ -76,6 +77,11 @@ FastUnaryExtOp::FastUnaryExtOp(
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_unary_ext requires CUDA";
     if (!x->is_contiguous()) {
         VarPtr xc = contiguous_storage(x);
+        bool grad_off = runtime_flag_no_grad() || x->is_stop_grad() || x->flag(VarFlags::_requires_grad_disabled);
+        if (!grad_off && autograd_policy.preserve_requires_grad_on_assignment
+                && fast_uext_grad_dep(static_cast<FastUnaryOp>(op_code), flags_arg) == FastUextGradDep::Input) {
+            xc->set_storage_version(x->storage_version_token());
+        }
         static auto ctor = op_constructor<VarPtr, Var*, int, float64, float64, int>("fast_unary_ext");
         forward(ctor(xc.ptr, op_code, p0, p1, flags_arg));
         return;
@@ -267,47 +273,62 @@ VarPtr FastUnaryExtOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
             return finish(attach_zero_grad_edge(make_ternary(clamped.ptr, z.ptr, df), xf));
         }
         case FastUnaryOp::Elu: {
+            VarPtr z = num(0.0f);
             if (dep == FastUextGradDep::Output) {
                 USER_CHECK(!std::isnan(p0) && p0 >= 0.0f)
                     << "In-place elu backward calculation is triggered with a negative slope which is not supported.";
-                VarPtr le_zero = make_binary(yf, num(0.0f).ptr, ns_less_equal);
+                VarPtr le_zero = make_binary(yf, z.ptr, ns_less_equal);
+                VarPtr lt_zero = make_binary(yf, z.ptr, ns_less);
+                VarPtr safe_y = make_ternary(lt_zero.ptr, yf, z.ptr);
                 VarPtr neg_branch = make_binary(
-                    df, make_binary(yf, num(p0).ptr, ns_add).ptr, ns_multiply);
+                    df, make_binary(safe_y.ptr, num(p0).ptr, ns_add).ptr, ns_multiply);
                 return finish(make_ternary(le_zero.ptr, neg_branch.ptr, df));
             }
-            VarPtr le_zero = make_binary(xf, num(0.0f).ptr, ns_less_equal);
+            VarPtr le_zero = make_binary(xf, z.ptr, ns_less_equal);
+            VarPtr lt_zero = make_binary(xf, z.ptr, ns_less);
+            VarPtr safe_x = make_ternary(lt_zero.ptr, xf, z.ptr);
             VarPtr neg_branch = make_binary(
-                df, make_binary(num(p0).ptr, make_unary(xf, ns_exp).ptr, ns_multiply).ptr, ns_multiply);
+                df, make_binary(num(p0).ptr, make_unary(safe_x.ptr, ns_exp).ptr, ns_multiply).ptr, ns_multiply);
             return finish(make_ternary(le_zero.ptr, neg_branch.ptr, df));
         }
         case FastUnaryOp::Celu: {
+            VarPtr z = num(0.0f);
             if (dep == FastUextGradDep::Output) {
                 USER_CHECK(!std::isnan(p0) && p0 > 0.0f)
                     << "In-place elu backward calculation is triggered with a negative slope which is not supported.";
-                VarPtr le_zero = make_binary(yf, num(0.0f).ptr, ns_less_equal);
+                VarPtr le_zero = make_binary(yf, z.ptr, ns_less_equal);
+                VarPtr lt_zero = make_binary(yf, z.ptr, ns_less);
+                VarPtr safe_y = make_ternary(lt_zero.ptr, yf, z.ptr);
                 VarPtr neg_scale = make_binary(
-                    make_binary(yf, num(p0).ptr, ns_divide).ptr, num(1.0f).ptr, ns_add);
+                    make_binary(safe_y.ptr, num(p0).ptr, ns_divide).ptr, num(1.0f).ptr, ns_add);
                 VarPtr neg_branch = make_binary(df, neg_scale.ptr, ns_multiply);
                 return finish(make_ternary(le_zero.ptr, neg_branch.ptr, df));
             }
-            VarPtr le_zero = make_binary(xf, num(0.0f).ptr, ns_less_equal);
-            VarPtr scaled_x = make_binary(xf, num(1.0f / p0).ptr, ns_multiply);
+            VarPtr le_zero = make_binary(xf, z.ptr, ns_less_equal);
+            VarPtr lt_zero = make_binary(xf, z.ptr, ns_less);
+            VarPtr safe_x = make_ternary(lt_zero.ptr, xf, z.ptr);
+            VarPtr scaled_x = make_binary(safe_x.ptr, num(1.0f / p0).ptr, ns_multiply);
             VarPtr neg_branch = make_binary(df, make_unary(scaled_x.ptr, ns_exp).ptr, ns_multiply);
             return finish(make_ternary(le_zero.ptr, neg_branch.ptr, df));
         }
         case FastUnaryOp::Selu: {
             constexpr float s = 1.0507009873554804934193349852946f;
             constexpr float sa = s * 1.6732632423543772848170429916717f;
+            VarPtr z = num(0.0f);
             VarPtr pos_b = make_binary(df, num(s).ptr, ns_multiply);
             if (dep == FastUextGradDep::Output) {
-                VarPtr le_zero = make_binary(yf, num(0.0f).ptr, ns_less_equal);
+                VarPtr le_zero = make_binary(yf, z.ptr, ns_less_equal);
+                VarPtr lt_zero = make_binary(yf, z.ptr, ns_less);
+                VarPtr safe_y = make_ternary(lt_zero.ptr, yf, z.ptr);
                 VarPtr neg_b = make_binary(
-                    df, make_binary(yf, num(sa).ptr, ns_add).ptr, ns_multiply);
+                    df, make_binary(safe_y.ptr, num(sa).ptr, ns_add).ptr, ns_multiply);
                 return finish(make_ternary(le_zero.ptr, neg_b.ptr, pos_b.ptr));
             }
-            VarPtr le_zero = make_binary(xf, num(0.0f).ptr, ns_less_equal);
+            VarPtr le_zero = make_binary(xf, z.ptr, ns_less_equal);
+            VarPtr lt_zero = make_binary(xf, z.ptr, ns_less);
+            VarPtr safe_x = make_ternary(lt_zero.ptr, xf, z.ptr);
             VarPtr neg_b = make_binary(
-                df, make_binary(num(sa).ptr, make_unary(xf, ns_exp).ptr, ns_multiply).ptr, ns_multiply);
+                df, make_binary(num(sa).ptr, make_unary(safe_x.ptr, ns_exp).ptr, ns_multiply).ptr, ns_multiply);
             return finish(make_ternary(le_zero.ptr, neg_b.ptr, pos_b.ptr));
         }
         case FastUnaryOp::Softplus: {
