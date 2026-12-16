@@ -2634,13 +2634,13 @@ inline void nop_replace_ref(PyObject*& slot, PyObject* val) {
 //   100 + op_id = eager unary, 200 + op_id = eager binary
 PyObject* fast_native_op_call(PyObject* self, PyObject* const* args,
                               Py_ssize_t n, PyObject* kwnames) {
+    try {
     PyObject** dict_ptr = _PyObject_GetDictPtr(self);
     PyObject* dict = dict_ptr ? *dict_ptr : nullptr;
     PyObject* kind_obj = (dict && nop_kind_key) ? PyDict_GetItem(dict, nop_kind_key) : nullptr;
     if ((kind_obj && PyLong_CheckExact(kind_obj))) {
         const long kind = PyLong_AS_LONG(kind_obj);
         PyObject* res = nullptr;
-        try {
             if (kind == 1 && n == 2 && !kwnames) {
                 GraphEntryScope entry{true};
                 res = fast_matmul_dispatch(args[0], args[1], false,
@@ -2659,16 +2659,18 @@ PyObject* fast_native_op_call(PyObject* self, PyObject* const* args,
                     nop_tensor_type, nop_param_type, nop_autocast_order, nop_thread_id);
             } else if (kind == 5 && n >= 1 && n <= 3) {
                 PyObject* x_obj = args[0];
-                PyObject* chunks_obj = (n >= 2) ? args[1] : nullptr;
-                PyObject* dim_obj = (n >= 3) ? args[2] : nullptr;
+                bool has_chunks = (n >= 2);
+                bool has_dim = (n >= 3);
+                PyObject* chunks_obj = has_chunks ? args[1] : nullptr;
+                PyObject* dim_obj = has_dim ? args[2] : nullptr;
                 bool ok = true;
                 if (kwnames) {
                     Py_ssize_t nkw = PyTuple_GET_SIZE(kwnames);
                     for (Py_ssize_t i = 0; i < nkw; ++i) {
                         PyObject* k = PyTuple_GET_ITEM(kwnames, i);
                         PyObject* v = args[n + i];
-                        if (k == nop_kw_dim && !dim_obj) dim_obj = v;
-                        else if (k == nop_kw_chunks && !chunks_obj) chunks_obj = v;
+                        if (k == nop_kw_dim && !has_dim) { has_dim = true; dim_obj = v; }
+                        else if (k == nop_kw_chunks && !has_chunks) { has_chunks = true; chunks_obj = v; }
                         else { ok = false; break; }
                     }
                 }
@@ -2680,16 +2682,18 @@ PyObject* fast_native_op_call(PyObject* self, PyObject* const* args,
                 }
             } else if (kind == 6 && n >= 1 && n <= 3) {
                 PyObject* x_obj = args[0];
-                PyObject* sz_obj = (n >= 2) ? args[1] : nullptr;
-                PyObject* dim_obj = (n >= 3) ? args[2] : nullptr;
+                bool has_sz = (n >= 2);
+                bool has_dim = (n >= 3);
+                PyObject* sz_obj = has_sz ? args[1] : nullptr;
+                PyObject* dim_obj = has_dim ? args[2] : nullptr;
                 bool ok = true;
                 if (kwnames) {
                     Py_ssize_t nkw = PyTuple_GET_SIZE(kwnames);
                     for (Py_ssize_t i = 0; i < nkw; ++i) {
                         PyObject* k = PyTuple_GET_ITEM(kwnames, i);
                         PyObject* v = args[n + i];
-                        if (k == nop_kw_dim && !dim_obj) dim_obj = v;
-                        else if (k == nop_kw_split_size && !sz_obj) sz_obj = v;
+                        if (k == nop_kw_dim && !has_dim) { has_dim = true; dim_obj = v; }
+                        else if (k == nop_kw_split_size && !has_sz) { has_sz = true; sz_obj = v; }
                         else { ok = false; break; }
                     }
                 }
@@ -2746,10 +2750,6 @@ PyObject* fast_native_op_call(PyObject* self, PyObject* const* args,
                 if (eager != Py_None) return eager;
                 Py_DECREF(eager);
             }
-        } catch (const std::exception& error) {
-            if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
-            return nullptr;
-        }
         if (res || PyErr_Occurred()) return res;
     }
 
@@ -2764,6 +2764,13 @@ PyObject* fast_native_op_call(PyObject* self, PyObject* const* args,
     argv[0] = self;
     for (Py_ssize_t i = 0; i < total; ++i) argv[i + 1] = args[i];
     return PyObject_Vectorcall(nop_fallback, argv, static_cast<size_t>(n + 1), kwnames);
+    } catch (const std::exception& error) {
+        if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+        return nullptr;
+    } catch (...) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, "unknown C++ exception in NativeOperation call");
+        return nullptr;
+    }
 }
 
 // ---- Hot torch.nn.functional C++ METH_FASTCALL dispatchers ----
@@ -2781,6 +2788,7 @@ enum FuncOpKind {
 };
 
 static PyObject* fk_p = nullptr;
+static PyObject* fk_is_train = nullptr;
 static PyObject* fk_training = nullptr;
 static PyObject* fk_inplace = nullptr;
 static PyObject* fk_approximate = nullptr;
@@ -2799,6 +2807,7 @@ static PyObject* fk_fuse_act = nullptr;
 inline void ensure_func_kw_interns() {
     if (PREDICT_BRANCH_NOT_TAKEN(!fk_p)) {
         fk_p = PyUnicode_InternFromString("p");
+        fk_is_train = PyUnicode_InternFromString("is_train");
         fk_training = PyUnicode_InternFromString("training");
         fk_inplace = PyUnicode_InternFromString("inplace");
         fk_approximate = PyUnicode_InternFromString("approximate");
@@ -2880,6 +2889,7 @@ inline bool parse_int_single(PyObject* obj, int& a) {
 template <int Kind>
 PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                                Py_ssize_t n, PyObject* kwnames) {
+    try {
     PyObject* fallback = PyTuple_GET_ITEM(state, 0);
     PyObject* ttype = PyTuple_GET_ITEM(state, 1);
     PyObject* ptype = PyTuple_GET_ITEM(state, 2);
@@ -2889,21 +2899,23 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
 
     if (n >= 1 && is_plain_compat_var(args[0], ttype, ptype)
             && !has_blocking_torch_wrapper_state(args[0])) {
-        try {
+        {
             if constexpr (Kind == FOP_DROPOUT) {
-                // F.dropout(input, p=0.5, training=True/False, inplace=False)
-                // Also accepts native `is_train`.
+                // Exact native signature: dropout(x, p=0.5, is_train=False, training=None)
                 double p = 0.5;
-                int is_train = 0;  // matches native dropout(x, p=0.5, is_train=False, training=None)
-                bool has_training = false;
+                int is_train = 0;
+                bool has_p = (n >= 2);
+                bool has_is_train = (n >= 3);
+                bool has_training = (n >= 4);
+                bool training_set = false;
                 bool ok = (n <= 4);
-                if (ok && n >= 2) ok = exact_double_arg(args[1], p);
-                if (ok && n >= 3) { is_train = PyObject_IsTrue(args[2]); if (is_train < 0) { PyErr_Clear(); ok = false; } }
-                if (ok && n >= 4) {
+                if (ok && has_p) ok = exact_double_arg(args[1], p);
+                if (ok && has_is_train) { is_train = PyObject_IsTrue(args[2]); if (is_train < 0) { PyErr_Clear(); ok = false; } }
+                if (ok && has_training) {
                     if (args[3] != Py_None) {
                         is_train = PyObject_IsTrue(args[3]);
                         if (is_train < 0) { PyErr_Clear(); ok = false; }
-                        has_training = true;
+                        training_set = true;
                     }
                 }
                 if (ok && kwnames) {
@@ -2912,38 +2924,44 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                     for (Py_ssize_t i = 0; i < nkw; ++i) {
                         PyObject* k = PyTuple_GET_ITEM(kwnames, i);
                         PyObject* v = args[n + i];
-                        if (k == fk_p) {
+                        if (k == fk_p && !has_p) {
+                            has_p = true;
                             if (!exact_double_arg(v, p)) { ok = false; break; }
-                        } else if (k == fk_training) {
+                        } else if (k == fk_is_train && !has_is_train) {
+                            has_is_train = true;
+                            if (!training_set) {
+                                is_train = PyObject_IsTrue(v);
+                                if (is_train < 0) { PyErr_Clear(); ok = false; break; }
+                            }
+                        } else if (k == fk_training && !has_training) {
+                            has_training = true;
                             if (v != Py_None) {
                                 is_train = PyObject_IsTrue(v);
                                 if (is_train < 0) { PyErr_Clear(); ok = false; break; }
-                                has_training = true;
+                                training_set = true;
                             }
-                        } else if (k == fk_inplace) {
-                            int ip = PyObject_IsTrue(v);
-                            if (ip != 0) { PyErr_Clear(); ok = false; break; }
                         } else {
                             ok = false; break;
                         }
                     }
                 }
-                (void)has_training;
                 if (ok && p >= 0.0 && p <= 1.0 && (!is_train || p == 0.0)) {
                     Py_INCREF(args[0]);
                     return args[0];
                 }
             } else if constexpr (Kind == FOP_RELU) {
                 bool inplace = false;
+                bool has_inplace = (n >= 2);
                 bool ok = (n <= 2);
-                if (ok && n == 2) {
+                if (ok && has_inplace) {
                     int ip = PyObject_IsTrue(args[1]);
                     if (ip < 0) { PyErr_Clear(); ok = false; }
                     else inplace = (ip != 0);
                 }
                 if (ok && kwnames) {
                     ensure_func_kw_interns();
-                    if (PyTuple_GET_SIZE(kwnames) == 1 && PyTuple_GET_ITEM(kwnames, 0) == fk_inplace) {
+                    if (!has_inplace && PyTuple_GET_SIZE(kwnames) == 1
+                            && PyTuple_GET_ITEM(kwnames, 0) == fk_inplace) {
                         int ip = PyObject_IsTrue(args[n]);
                         if (ip < 0) { PyErr_Clear(); ok = false; }
                         else inplace = (ip != 0);
@@ -2976,15 +2994,17 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                 }
             } else if constexpr (Kind == FOP_SILU) {
                 bool inplace = false;
+                bool has_inplace = (n >= 2);
                 bool ok = (n <= 2);
-                if (ok && n == 2) {
+                if (ok && has_inplace) {
                     int ip = PyObject_IsTrue(args[1]);
                     if (ip < 0) { PyErr_Clear(); ok = false; }
                     else inplace = (ip != 0);
                 }
                 if (ok && kwnames) {
                     ensure_func_kw_interns();
-                    if (PyTuple_GET_SIZE(kwnames) == 1 && PyTuple_GET_ITEM(kwnames, 0) == fk_inplace) {
+                    if (!has_inplace && PyTuple_GET_SIZE(kwnames) == 1
+                            && PyTuple_GET_ITEM(kwnames, 0) == fk_inplace) {
                         int ip = PyObject_IsTrue(args[n]);
                         if (ip < 0) { PyErr_Clear(); ok = false; }
                         else inplace = (ip != 0);
@@ -2992,10 +3012,18 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                         ok = false;
                     }
                 }
+                PyObject* silu_offers = (extra && PyTuple_CheckExact(extra) && PyTuple_GET_SIZE(extra) >= 1)
+                    ? PyTuple_GET_ITEM(extra, 0) : extra;
+                PyObject* def_silu = (extra && PyTuple_CheckExact(extra) && PyTuple_GET_SIZE(extra) >= 2)
+                    ? PyTuple_GET_ITEM(extra, 1) : nullptr;
+                bool silu_override_ok = kernel_cuda_has_no_candidates("nn.silu")
+                    || (def_silu && def_silu != Py_None
+                        && kernel_cuda_sole_candidate("nn.silu", def_silu));
                 if (ok && !inplace && !amp_reg && !graph_capture_active()
                         && PyThreadState_GetID(PyThreadState_Get()) == tid
                         && PyList_GET_SIZE(ac) == 0
-                        && !has_activation_fusion_offer(args[0], extra)) {
+                        && !has_activation_fusion_offer(args[0], silu_offers)
+                        && silu_override_ok) {
                     auto* xh = GET_RAW_PTR(VarHolder, args[0]);
                     Var* xv = xh->var;
                     NanoString dt = xv->dtype();
@@ -3011,8 +3039,7 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                             Py_DECREF(eager);
                         }
                         if ((!runtime_flag_no_grad() || !state_capture_active())
-                                && has_op("fast_silu")
-                                && kernel_cuda_has_no_candidates("nn.silu")) {
+                                && has_op("fast_silu")) {
                             GraphEntryScope entry{true};
                             static auto make_fsilu = op_constructor<VarPtr, Var*>("fast_silu");
                             PyTensorFrontendScope frontend(reinterpret_cast<PyTypeObject*>(ttype));
@@ -3023,11 +3050,13 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                 }
             } else if constexpr (Kind == FOP_GELU) {
                 bool is_tanh = false;
+                bool has_approx = (n >= 2);
                 bool ok = (n <= 2);
-                PyObject* approx_obj = (n == 2) ? args[1] : nullptr;
+                PyObject* approx_obj = has_approx ? args[1] : nullptr;
                 if (ok && kwnames) {
                     ensure_func_kw_interns();
-                    if (PyTuple_GET_SIZE(kwnames) == 1 && PyTuple_GET_ITEM(kwnames, 0) == fk_approximate && !approx_obj) {
+                    if (!has_approx && PyTuple_GET_SIZE(kwnames) == 1
+                            && PyTuple_GET_ITEM(kwnames, 0) == fk_approximate) {
                         approx_obj = args[n];
                     } else {
                         ok = false;
@@ -3042,11 +3071,13 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                         ok = false;
                     }
                 }
-                // `extra` is tuple(residual_offers_dict, default_gelu_train_impl_or_None)
+                // `extra` is tuple(residual_offers_dict, default_gelu_train_impl_or_None, default_gelu_inf_impl_or_None)
                 PyObject* res_offers = (extra && PyTuple_CheckExact(extra) && PyTuple_GET_SIZE(extra) >= 1)
                     ? PyTuple_GET_ITEM(extra, 0) : nullptr;
                 PyObject* def_gelu_train = (extra && PyTuple_CheckExact(extra) && PyTuple_GET_SIZE(extra) >= 2)
                     ? PyTuple_GET_ITEM(extra, 1) : nullptr;
+                PyObject* def_gelu_inf = (extra && PyTuple_CheckExact(extra) && PyTuple_GET_SIZE(extra) >= 3)
+                    ? PyTuple_GET_ITEM(extra, 2) : nullptr;
                 if (ok && !amp_reg && !graph_capture_active()
                         && PyThreadState_GetID(PyThreadState_Get()) == tid
                         && PyList_GET_SIZE(ac) == 0
@@ -3060,12 +3091,14 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                             && runtime_use_cuda() && accelerator_backend_id() == BackendId::Cuda
                             && xv->num > 0 && has_op("fast_unary_ext")
                             && kernel_cuda_has_no_candidates("nn.gelu")) {
-                        // Respect any custom override on nn.gelu.training (only accelerate
-                        // when no custom provider replaced the built-in one).
+                        // Respect any custom override on BOTH nn.gelu.training and nn.gelu.inference.
                         bool train_ok = kernel_cuda_has_no_candidates("nn.gelu.training")
                             || (def_gelu_train && def_gelu_train != Py_None
                                 && kernel_cuda_sole_candidate("nn.gelu.training", def_gelu_train));
-                        if (train_ok) {
+                        bool inf_override_ok = kernel_cuda_has_no_candidates("nn.gelu.inference")
+                            || (def_gelu_inf && def_gelu_inf != Py_None
+                                && kernel_cuda_sole_candidate("nn.gelu.inference", def_gelu_inf));
+                        if (train_ok && inf_override_ok) {
                             const int op_id = is_tanh ? static_cast<int>(FastUnaryOp::GeluTanh)
                                                       : static_cast<int>(FastUnaryOp::Gelu);
                             if (runtime_flag_no_grad() && dt == ns_float32) {
@@ -3075,8 +3108,6 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                                 Py_DECREF(eager);
                             }
                             // Precompiled zero-JIT CUDA FastUnaryExtOp (exact FP32-opmath fwd & bwd!)
-                            // Note: under no_grad with half tanh, let Python remember _jt_gelu_operand
-                            // only for large tensors (>=4096) if needed; for grad & exact gelu & fp32, always fast!
                             // Under no_grad, defer pending tensors (e.g. Linear -> GELU fusion
                             // via nn.gelu.inference) and large >=1M-elem half tensors to Python.
                             bool inf_gelu_ok = !runtime_flag_no_grad()
@@ -3093,8 +3124,11 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                     }
                 }
             } else if constexpr (Kind == FOP_SOFTMAX || Kind == FOP_LOG_SOFTMAX) {
-                PyObject* dim_obj = (n >= 2) ? args[1] : Py_None;
-                PyObject* dtype_obj = (n >= 4) ? args[3] : Py_None;
+                bool has_dim = (n >= 2);
+                bool has_stacklevel = (n >= 3);
+                bool has_dtype = (n >= 4);
+                PyObject* dim_obj = has_dim ? args[1] : nullptr;
+                PyObject* dtype_obj = has_dtype ? args[3] : Py_None;
                 bool ok = (n <= 4);
                 if (ok && kwnames) {
                     ensure_func_kw_interns();
@@ -3102,9 +3136,9 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                     for (Py_ssize_t i = 0; i < nkw; ++i) {
                         PyObject* k = PyTuple_GET_ITEM(kwnames, i);
                         PyObject* v = args[n + i];
-                        if (k == fk_dim) dim_obj = v;
-                        else if (k == fk_dtype) dtype_obj = v;
-                        else if (k == fk_stacklevel) continue;
+                        if (k == fk_dim && !has_dim) { has_dim = true; dim_obj = v; }
+                        else if (k == fk_dtype && !has_dtype) { has_dtype = true; dtype_obj = v; }
+                        else if (k == fk_stacklevel && !has_stacklevel) { has_stacklevel = true; }
                         else { ok = false; break; }
                     }
                 }
@@ -3116,9 +3150,19 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                     int nd = static_cast<int>(xv->shape.size());
                     int64 dim = -1;
                     bool dim_ok = false;
-                    if (dim_obj == Py_None) {
-                        dim = (nd == 0 || nd == 1 || nd == 3) ? 0 : 1;
-                        dim_ok = (nd > 0);
+                    if (!dim_obj) {
+                        if constexpr (Kind == FOP_SOFTMAX) {
+                            dim = nd - 1;
+                            dim_ok = (nd > 0);
+                        } else {
+                            dim = (nd == 0 || nd == 1 || nd == 3) ? 0 : 1;
+                            dim_ok = (nd > 0);
+                        }
+                    } else if (dim_obj == Py_None) {
+                        if constexpr (Kind == FOP_LOG_SOFTMAX) {
+                            dim = (nd == 0 || nd == 1 || nd == 3) ? 0 : 1;
+                            dim_ok = (nd > 0);
+                        }
                     } else if (exact_int_arg(dim_obj, dim)) {
                         if (dim < 0) dim += nd;
                         dim_ok = (nd > 0 && dim >= 0 && dim < nd);
@@ -3153,8 +3197,10 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
             } else if constexpr (Kind == FOP_RMS_NORM) {
                 // F.rms_norm(input, normalized_shape, weight=None, eps=None)
                 PyObject* shape_obj = (n >= 2) ? args[1] : nullptr;
-                PyObject* weight_obj = (n >= 3) ? args[2] : Py_None;
-                PyObject* eps_obj = (n >= 4) ? args[3] : Py_None;
+                bool has_weight = (n >= 3);
+                bool has_eps = (n >= 4);
+                PyObject* weight_obj = has_weight ? args[2] : Py_None;
+                PyObject* eps_obj = has_eps ? args[3] : Py_None;
                 bool ok = (n >= 2 && n <= 4);
                 if (ok && kwnames) {
                     ensure_func_kw_interns();
@@ -3162,8 +3208,8 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                     for (Py_ssize_t i = 0; i < nkw; ++i) {
                         PyObject* k = PyTuple_GET_ITEM(kwnames, i);
                         PyObject* v = args[n + i];
-                        if (k == fk_weight && n < 3) weight_obj = v;
-                        else if (k == fk_eps && n < 4) eps_obj = v;
+                        if (k == fk_weight && !has_weight) { has_weight = true; weight_obj = v; }
+                        else if (k == fk_eps && !has_eps) { has_eps = true; eps_obj = v; }
                         else { ok = false; break; }
                     }
                 }
@@ -3184,7 +3230,25 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                             Var* wv = GET_RAW_PTR(VarHolder, weight_obj)->var;
                             w_ok = (wv->dtype() == xv->dtype() && wv->shape.size() == 1 && wv->shape[0] == width);
                         }
-                        if (w_ok) {
+                        PyObject* rms_sr_impl = (extra && PyTuple_CheckExact(extra) && PyTuple_GET_SIZE(extra) >= 1)
+                            ? PyTuple_GET_ITEM(extra, 0) : nullptr;
+                        PyObject* rms_src_fn = (extra && PyTuple_CheckExact(extra) && PyTuple_GET_SIZE(extra) >= 2)
+                            ? PyTuple_GET_ITEM(extra, 1) : nullptr;
+                        PyObject* rms_inf_impl = (extra && PyTuple_CheckExact(extra) && PyTuple_GET_SIZE(extra) >= 3)
+                            ? PyTuple_GET_ITEM(extra, 2) : nullptr;
+                        PyObject* rms_wl_impl = (extra && PyTuple_CheckExact(extra) && PyTuple_GET_SIZE(extra) >= 4)
+                            ? PyTuple_GET_ITEM(extra, 3) : nullptr;
+                        bool sr_default_ok = kernel_cuda_has_no_candidates("nn.rms_norm.single_round.inference")
+                            || (rms_sr_impl && rms_sr_impl != Py_None
+                                && kernel_cuda_sole_candidate("nn.rms_norm.single_round.inference", rms_sr_impl));
+                        bool inf_default_ok = kernel_cuda_has_no_candidates("nn.rms_norm.inference")
+                            || (rms_inf_impl && rms_inf_impl != Py_None
+                                && kernel_cuda_sole_candidate("nn.rms_norm.inference", rms_inf_impl));
+                        bool wl_default_ok = (weight_obj != Py_None)
+                            || kernel_cuda_has_no_candidates("nn.rms_norm.weightless.inference")
+                            || (rms_wl_impl && rms_wl_impl != Py_None
+                                && kernel_cuda_sole_candidate("nn.rms_norm.weightless.inference", rms_wl_impl));
+                        if (w_ok && sr_default_ok && inf_default_ok && wl_default_ok) {
                             PyObject* eager = cuda_eager_rms_norm(args[0], weight_obj, eps, false);
                             if (!eager) return nullptr;
                             if (eager != Py_None) return eager;
@@ -3198,14 +3262,9 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                                 Var* wv = GET_RAW_PTR(VarHolder, weight_obj)->var;
                                 if (wv->is_contiguous() && wv->placement == xv->placement
                                         && wv->device_id == xv->device_id) {
-                                    PyObject* rms_sr_impl = (extra && PyTuple_CheckExact(extra) && PyTuple_GET_SIZE(extra) >= 1)
-                                        ? PyTuple_GET_ITEM(extra, 0) : nullptr;
-                                    PyObject* rms_src_fn = (extra && PyTuple_CheckExact(extra) && PyTuple_GET_SIZE(extra) >= 2)
-                                        ? PyTuple_GET_ITEM(extra, 1) : nullptr;
                                     bool sr_ok = rms_sr_impl && rms_sr_impl != Py_None
                                         && kernel_cuda_sole_candidate("nn.rms_norm.single_round.inference", rms_sr_impl);
-                                    if (dt == ns_float32 && has_op("fast_rms_norm")
-                                            && (sr_ok || kernel_cuda_has_no_candidates("nn.rms_norm.single_round.inference"))) {
+                                    if (dt == ns_float32 && has_op("fast_rms_norm")) {
                                         GraphEntryScope entry{true};
                                         static auto make_frms = op_constructor<VarPtr, Var*, Var*, float64>("fast_rms_norm");
                                         PyTensorFrontendScope frontend(reinterpret_cast<PyTypeObject*>(ttype));
@@ -3255,9 +3314,12 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
             } else if constexpr (Kind == FOP_LAYER_NORM) {
                 // F.layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5)
                 PyObject* shape_obj = (n >= 2) ? args[1] : nullptr;
-                PyObject* weight_obj = (n >= 3) ? args[2] : Py_None;
-                PyObject* bias_obj = (n >= 4) ? args[3] : Py_None;
-                PyObject* eps_obj = (n >= 5) ? args[4] : nullptr;
+                bool has_weight = (n >= 3);
+                bool has_bias = (n >= 4);
+                bool has_eps = (n >= 5);
+                PyObject* weight_obj = has_weight ? args[2] : Py_None;
+                PyObject* bias_obj = has_bias ? args[3] : Py_None;
+                PyObject* eps_obj = has_eps ? args[4] : nullptr;
                 bool ok = (n >= 2 && n <= 5);
                 if (ok && kwnames) {
                     ensure_func_kw_interns();
@@ -3265,15 +3327,19 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                     for (Py_ssize_t i = 0; i < nkw; ++i) {
                         PyObject* k = PyTuple_GET_ITEM(kwnames, i);
                         PyObject* v = args[n + i];
-                        if (k == fk_weight && n < 3) weight_obj = v;
-                        else if (k == fk_bias && n < 4) bias_obj = v;
-                        else if (k == fk_eps && n < 5) eps_obj = v;
+                        if (k == fk_weight && !has_weight) { has_weight = true; weight_obj = v; }
+                        else if (k == fk_bias && !has_bias) { has_bias = true; bias_obj = v; }
+                        else if (k == fk_eps && !has_eps) { has_eps = true; eps_obj = v; }
                         else { ok = false; break; }
                     }
                 }
                 int64 width = 0;
                 double eps = 1e-5;
-                if (ok && shape_obj && parse_norm_1d_width(shape_obj, width)
+                bool ln_override_ok = kernel_cuda_has_no_candidates("nn.layer_norm")
+                    && (kernel_cuda_has_no_candidates("nn.layer_norm.inference")
+                        || (extra && extra != Py_None
+                            && kernel_cuda_sole_candidate("nn.layer_norm.inference", extra)));
+                if (ok && ln_override_ok && shape_obj && parse_norm_1d_width(shape_obj, width)
                         && (!eps_obj || (exact_double_arg(eps_obj, eps) && std::isfinite(eps) && eps >= 0.0))
                         && (weight_obj == Py_None || (is_plain_compat_var(weight_obj, ttype, ptype)
                             && !has_blocking_torch_wrapper_state(weight_obj)))
@@ -3332,11 +3398,16 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
             } else if constexpr (Kind == FOP_CONV2D || Kind == FOP_CONV1D) {
                 // F.conv2d / F.conv1d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1)
                 PyObject* w_obj = (n >= 2) ? args[1] : nullptr;
-                PyObject* b_obj = (n >= 3) ? args[2] : Py_None;
-                PyObject* stride_obj = (n >= 4) ? args[3] : nullptr;
-                PyObject* pad_obj = (n >= 5) ? args[4] : nullptr;
-                PyObject* dil_obj = (n >= 6) ? args[5] : nullptr;
-                PyObject* grp_obj = (n >= 7) ? args[6] : nullptr;
+                bool has_b = (n >= 3);
+                bool has_stride = (n >= 4);
+                bool has_pad = (n >= 5);
+                bool has_dil = (n >= 6);
+                bool has_grp = (n >= 7);
+                PyObject* b_obj = has_b ? args[2] : Py_None;
+                PyObject* stride_obj = has_stride ? args[3] : nullptr;
+                PyObject* pad_obj = has_pad ? args[4] : nullptr;
+                PyObject* dil_obj = has_dil ? args[5] : nullptr;
+                PyObject* grp_obj = has_grp ? args[6] : nullptr;
                 bool ok = (n >= 2 && n <= 7);
                 if (ok && kwnames) {
                     ensure_func_kw_interns();
@@ -3344,11 +3415,11 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                     for (Py_ssize_t i = 0; i < nkw; ++i) {
                         PyObject* k = PyTuple_GET_ITEM(kwnames, i);
                         PyObject* v = args[n + i];
-                        if (k == fk_bias && n < 3) b_obj = v;
-                        else if (k == fk_stride && n < 4) stride_obj = v;
-                        else if (k == fk_padding && n < 5) pad_obj = v;
-                        else if (k == fk_dilation && n < 6) dil_obj = v;
-                        else if (k == fk_groups && n < 7) grp_obj = v;
+                        if (k == fk_bias && !has_b) { has_b = true; b_obj = v; }
+                        else if (k == fk_stride && !has_stride) { has_stride = true; stride_obj = v; }
+                        else if (k == fk_padding && !has_pad) { has_pad = true; pad_obj = v; }
+                        else if (k == fk_dilation && !has_dil) { has_dil = true; dil_obj = v; }
+                        else if (k == fk_groups && !has_grp) { has_grp = true; grp_obj = v; }
                         else { ok = false; break; }
                     }
                 }
@@ -3464,12 +3535,16 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                     }
                 }
             }
-        } catch (const std::exception& error) {
-            if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
-            return nullptr;
         }
     }
     return PyObject_Vectorcall(fallback, args, static_cast<size_t>(n), kwnames);
+    } catch (const std::exception& error) {
+        if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+        return nullptr;
+    } catch (...) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, "unknown C++ exception in functional dispatch");
+        return nullptr;
+    }
 }
 
 } // namespace
@@ -3497,7 +3572,7 @@ void install_fast_native_ops(PyObject* native_op_cls, PyObject* tensor_type,
         "__call__",
         reinterpret_cast<PyCFunction>(fast_native_op_call),
         METH_FASTCALL | METH_KEYWORDS,
-        nullptr
+        "__call__($self, /, *args, **kwargs)\n--\n\nExecute native operation."
     };
     auto* cls = reinterpret_cast<PyTypeObject*>(native_op_cls);
     PyObject* existing = cls->tp_dict ? PyDict_GetItemString(cls->tp_dict, "__call__") : nullptr;
@@ -3525,16 +3600,26 @@ PyObject* make_fast_functional_dispatch(PyObject* name_obj, PyObject* fallback,
     if (!name) return nullptr;
 
     static PyMethodDef defs[10] = {
-        {"dropout",     reinterpret_cast<PyCFunction>(fast_functional_call<FOP_DROPOUT>),     METH_FASTCALL | METH_KEYWORDS, nullptr},
-        {"relu",        reinterpret_cast<PyCFunction>(fast_functional_call<FOP_RELU>),        METH_FASTCALL | METH_KEYWORDS, nullptr},
-        {"silu",        reinterpret_cast<PyCFunction>(fast_functional_call<FOP_SILU>),        METH_FASTCALL | METH_KEYWORDS, nullptr},
-        {"gelu",        reinterpret_cast<PyCFunction>(fast_functional_call<FOP_GELU>),        METH_FASTCALL | METH_KEYWORDS, nullptr},
-        {"softmax",     reinterpret_cast<PyCFunction>(fast_functional_call<FOP_SOFTMAX>),     METH_FASTCALL | METH_KEYWORDS, nullptr},
-        {"log_softmax", reinterpret_cast<PyCFunction>(fast_functional_call<FOP_LOG_SOFTMAX>), METH_FASTCALL | METH_KEYWORDS, nullptr},
-        {"rms_norm",    reinterpret_cast<PyCFunction>(fast_functional_call<FOP_RMS_NORM>),    METH_FASTCALL | METH_KEYWORDS, nullptr},
-        {"layer_norm",  reinterpret_cast<PyCFunction>(fast_functional_call<FOP_LAYER_NORM>),  METH_FASTCALL | METH_KEYWORDS, nullptr},
-        {"conv2d",      reinterpret_cast<PyCFunction>(fast_functional_call<FOP_CONV2D>),      METH_FASTCALL | METH_KEYWORDS, nullptr},
-        {"conv1d",      reinterpret_cast<PyCFunction>(fast_functional_call<FOP_CONV1D>),      METH_FASTCALL | METH_KEYWORDS, nullptr},
+        {"dropout",     reinterpret_cast<PyCFunction>(fast_functional_call<FOP_DROPOUT>),     METH_FASTCALL | METH_KEYWORDS,
+         "dropout($self, /, x, p=0.5, is_train=False, training=None)\n--\n\nRandomly zeroes some elements of the input tensor during training."},
+        {"relu",        reinterpret_cast<PyCFunction>(fast_functional_call<FOP_RELU>),        METH_FASTCALL | METH_KEYWORDS,
+         "relu($self, /, x, inplace=False)\n--\n\nApplies the rectified linear unit function element-wise."},
+        {"silu",        reinterpret_cast<PyCFunction>(fast_functional_call<FOP_SILU>),        METH_FASTCALL | METH_KEYWORDS,
+         "silu($self, /, x, inplace=False)\n--\n\nApplies the Sigmoid Linear Unit (SiLU) function element-wise."},
+        {"gelu",        reinterpret_cast<PyCFunction>(fast_functional_call<FOP_GELU>),        METH_FASTCALL | METH_KEYWORDS,
+         "gelu($self, /, x, approximate='none')\n--\n\nApplies the Gaussian Error Linear Units function."},
+        {"softmax",     reinterpret_cast<PyCFunction>(fast_functional_call<FOP_SOFTMAX>),     METH_FASTCALL | METH_KEYWORDS,
+         "softmax($self, /, input, dim=-1, _stacklevel=3, dtype=None)\n--\n\nApplies a softmax function."},
+        {"log_softmax", reinterpret_cast<PyCFunction>(fast_functional_call<FOP_LOG_SOFTMAX>), METH_FASTCALL | METH_KEYWORDS,
+         "log_softmax($self, /, input, dim=None, _stacklevel=3, dtype=None)\n--\n\nApplies a softmax followed by a logarithm."},
+        {"rms_norm",    reinterpret_cast<PyCFunction>(fast_functional_call<FOP_RMS_NORM>),    METH_FASTCALL | METH_KEYWORDS,
+         "rms_norm($self, /, input, normalized_shape, weight=None, eps=None)\n--\n\nApplies Root Mean Square Layer Normalization."},
+        {"layer_norm",  reinterpret_cast<PyCFunction>(fast_functional_call<FOP_LAYER_NORM>),  METH_FASTCALL | METH_KEYWORDS,
+         "layer_norm($self, /, x, normalized_shape, weight=1, bias=0, eps=1e-05, elementwise_affine=True)\n--\n\nApplies Layer Normalization."},
+        {"conv2d",      reinterpret_cast<PyCFunction>(fast_functional_call<FOP_CONV2D>),      METH_FASTCALL | METH_KEYWORDS,
+         "conv2d($self, /, input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1)\n--\n\nApplies a 2D convolution."},
+        {"conv1d",      reinterpret_cast<PyCFunction>(fast_functional_call<FOP_CONV1D>),      METH_FASTCALL | METH_KEYWORDS,
+         "conv1d($self, /, input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1)\n--\n\nApplies a 1D convolution."},
     };
     int idx = -1;
     if (strcmp(name, "dropout") == 0) idx = FOP_DROPOUT;

@@ -1371,12 +1371,24 @@ PyObject* storage_view(PyObject* self, const NanoVector& shape) {
                     vp->device_id = src->device_id;
                     vp->set_storage_version(src->storage_version_token());
                     share_group_link(src, vp.ptr);
+                    AutogradPolicyOverride policy_scope({true, true});
                     vp->set_flag(VarFlags::_stop_fuse, 1);
-                    vp->set_stop_grad();
+                    if (autograd_policy.stop_outputs_when_inputs_stopped
+                            && (vp->dtype().is_float() || vp->dtype().is_complex())) {
+                        vp->flags.set(NodeFlags::_stop_grad, 0);
+                    } else {
+                        vp->set_stop_grad();
+                    }
                     vp->finish_pending_liveness();
 
-                    PyObjHolder result(make_py_var_typed(Py_TYPE(self), std::move(vp), false));
-                    if (!result.obj) return nullptr;
+                    PyTypeObject* wrap_type = Py_TYPE(self);
+                    if (eager_param_type && wrap_type == reinterpret_cast<PyTypeObject*>(eager_param_type)
+                            && eager_tensor_type) {
+                        wrap_type = reinterpret_cast<PyTypeObject*>(eager_tensor_type);
+                    }
+                    PyObject* raw_res = make_py_var_typed(wrap_type, std::move(vp), false);
+                    if (!raw_res) return nullptr;
+                    PyObjHolder result(raw_res);
                     auto* out_holder = GET_RAW_PTR(VarHolder, result.obj);
                     out_holder->attach_view(
                         holder,
@@ -1681,8 +1693,14 @@ PyObject* storage_permute_by(PyObject* self, VarHolder* holder, const NanoVector
                 vp->device_id = src->device_id;
                 vp->set_storage_version(src->storage_version_token());
                 share_group_link(src, vp.ptr);
+                AutogradPolicyOverride policy_scope({true, true});
                 vp->set_flag(VarFlags::_stop_fuse, 1);
-                vp->set_stop_grad();
+                if (autograd_policy.stop_outputs_when_inputs_stopped
+                        && (vp->dtype().is_float() || vp->dtype().is_complex())) {
+                    vp->flags.set(NodeFlags::_stop_grad, 0);
+                } else {
+                    vp->set_stop_grad();
+                }
                 vp->finish_pending_liveness();
 
                 PyTypeObject* wrap_type = Py_TYPE(self);
@@ -1690,8 +1708,9 @@ PyObject* storage_permute_by(PyObject* self, VarHolder* holder, const NanoVector
                         && eager_tensor_type) {
                     wrap_type = reinterpret_cast<PyTypeObject*>(eager_tensor_type);
                 }
-                PyObjHolder result(make_py_var_typed(wrap_type, std::move(vp), false));
-                if (!result.obj) return nullptr;
+                PyObject* raw_res = make_py_var_typed(wrap_type, std::move(vp), false);
+                if (!raw_res) return nullptr;
+                PyObjHolder result(raw_res);
                 auto* out_holder = GET_RAW_PTR(VarHolder, result.obj);
                 out_holder->set_transpose_view_of(holder, axes);
                 return result.release();
@@ -2021,9 +2040,9 @@ inline bool is_fast_view_self(PyObject* self) {
 
 template <int Slot>
 PyObject* fast_tensor_view_call(PyObject* self, PyObject* const* args, Py_ssize_t n, PyObject* kwnames) {
+    try {
     if ((!kwnames && is_fast_view_self(self))) {
         PyObject* out = nullptr;
-        try {
             if constexpr (Slot == FV_VIEW || Slot == FV_RESHAPE) {
                 if (n >= 1) {
                     GraphEntryScope entry{true};
@@ -2078,13 +2097,16 @@ PyObject* fast_tensor_view_call(PyObject* self, PyObject* const* args, Py_ssize_
                     }
                 }
             }
-        } catch (const std::exception& error) {
-            if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
-            return nullptr;
-        }
         if (out || PyErr_Occurred()) return out;
     }
     return call_method_fallback(fast_view_fallbacks[Slot], self, args, n, kwnames);
+    } catch (const std::exception& error) {
+        if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+        return nullptr;
+    } catch (...) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, "unknown C++ exception in tensor view");
+        return nullptr;
+    }
 }
 
 static PyObject* kw_alpha = nullptr;
@@ -2110,100 +2132,115 @@ inline void ensure_op_kw_interns() {
 }
 
 PyObject* fast_add_call(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObject* kwnames) {
-    PyObject* fallback = PyTuple_GET_ITEM(state, 0);
-    if ((n == 2 && !kwnames)) {
+    try {
+        PyObject* fallback = PyTuple_GET_ITEM(state, 0);
+        if (n == 2 && !kwnames) {
+            PyObject* ttype = PyTuple_GET_ITEM(state, 1);
+            PyObject* ptype = PyTuple_GET_ITEM(state, 2);
+            PyObject* ac = PyTuple_GET_ITEM(state, 3);
+            uint64 tid = PyLong_AsUnsignedLongLong(PyTuple_GET_ITEM(state, 4));
+            PyObject* res = compat_fast_detail::fast_binary_plain_op(
+                args[0], args[1], 0, ttype, ptype, ac, tid);
+            if (res || PyErr_Occurred()) return res;
+        }
+        return PyObject_Vectorcall(fallback, args, static_cast<size_t>(n), kwnames);
+    } catch (const std::exception& error) {
+        if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+        return nullptr;
+    } catch (...) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, "unknown C++ exception in add");
+        return nullptr;
+    }
+}
+
+PyObject* fast_clamp_call(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObject* kwnames) {
+    try {
+        PyObject* fallback = PyTuple_GET_ITEM(state, 0);
         PyObject* ttype = PyTuple_GET_ITEM(state, 1);
         PyObject* ptype = PyTuple_GET_ITEM(state, 2);
         PyObject* ac = PyTuple_GET_ITEM(state, 3);
         uint64 tid = PyLong_AsUnsignedLongLong(PyTuple_GET_ITEM(state, 4));
-        PyObject* res = compat_fast_detail::fast_binary_plain_op(
-            args[0], args[1], 0, ttype, ptype, ac, tid);
-        if (res || PyErr_Occurred()) return res;
-    }
-    return PyObject_Vectorcall(fallback, args, static_cast<size_t>(n), kwnames);
-}
 
-PyObject* fast_clamp_call(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObject* kwnames) {
-    PyObject* fallback = PyTuple_GET_ITEM(state, 0);
-    PyObject* ttype = PyTuple_GET_ITEM(state, 1);
-    PyObject* ptype = PyTuple_GET_ITEM(state, 2);
-    PyObject* ac = PyTuple_GET_ITEM(state, 3);
-    uint64 tid = PyLong_AsUnsignedLongLong(PyTuple_GET_ITEM(state, 4));
-
-    if (n >= 1 && n <= 3
-            && compat_fast_detail::is_plain_frontend_obj(args[0], ttype, ptype)
-            && !amp_reg && PyThreadState_GetID(PyThreadState_Get()) == tid
-            && PyList_GET_SIZE(ac) == 0) {
-        PyObject* x_obj = args[0];
-        PyObject* min_v = (n >= 2) ? args[1] : Py_None;
-        PyObject* max_v = (n >= 3) ? args[2] : Py_None;
-        bool kw_ok = true;
-        if (kwnames) {
-            ensure_op_kw_interns();
-            Py_ssize_t nkw = PyTuple_GET_SIZE(kwnames);
-            for (Py_ssize_t i = 0; i < nkw; ++i) {
-                PyObject* k = PyTuple_GET_ITEM(kwnames, i);
-                PyObject* v = args[n + i];
-                if (k == kw_min || k == kw_min_v) {
-                    if (min_v != Py_None && v != Py_None) { kw_ok = false; break; }
-                    if (v != Py_None) min_v = v;
-                } else if (k == kw_max || k == kw_max_v) {
-                    if (max_v != Py_None && v != Py_None) { kw_ok = false; break; }
-                    if (v != Py_None) max_v = v;
-                } else {
-                    kw_ok = false;
-                    break;
+        if (n >= 1 && n <= 3
+                && compat_fast_detail::is_plain_frontend_obj(args[0], ttype, ptype)
+                && !amp_reg && PyThreadState_GetID(PyThreadState_Get()) == tid
+                && PyList_GET_SIZE(ac) == 0) {
+            PyObject* x_obj = args[0];
+            bool has_min = (n >= 2);
+            bool has_max = (n >= 3);
+            PyObject* min_v = has_min ? args[1] : Py_None;
+            PyObject* max_v = has_max ? args[2] : Py_None;
+            bool kw_ok = true;
+            if (kwnames) {
+                ensure_op_kw_interns();
+                Py_ssize_t nkw = PyTuple_GET_SIZE(kwnames);
+                for (Py_ssize_t i = 0; i < nkw; ++i) {
+                    PyObject* k = PyTuple_GET_ITEM(kwnames, i);
+                    PyObject* v = args[n + i];
+                    if (k == kw_min || k == kw_min_v) {
+                        if (has_min) { kw_ok = false; break; }
+                        has_min = true;
+                        min_v = v;
+                    } else if (k == kw_max || k == kw_max_v) {
+                        if (has_max) { kw_ok = false; break; }
+                        has_max = true;
+                        max_v = v;
+                    } else {
+                        kw_ok = false;
+                        break;
+                    }
                 }
             }
-        }
-        auto scalar_bound_ok = [](PyObject* obj, bool x_is_float) -> bool {
-            if (obj == Py_None) return true;
-            if (PyLong_CheckExact(obj)) return true;
-            if (PyFloat_CheckExact(obj)) return x_is_float;
-            return false;
-        };
-        if (kw_ok && (min_v != Py_None || max_v != Py_None)
-                && !has_blocking_torch_wrapper_state(x_obj)) {
-            Var* xv = GET_RAW_PTR(VarHolder, x_obj)->var;
-            NanoString dt = xv->dtype();
-            bool is_fl = is_floating(dt);
-            bool is_si = dt == ns_int8 || dt == ns_int16 || dt == ns_int32 || dt == ns_int64;
-            if ((is_fl || is_si) && scalar_bound_ok(min_v, is_fl) && scalar_bound_ok(max_v, is_fl)) {
-                try {
+            auto scalar_bound_ok = [](PyObject* obj, bool x_is_float) -> bool {
+                if (obj == Py_None) return true;
+                if (PyLong_CheckExact(obj)) return true;
+                if (PyFloat_CheckExact(obj)) return x_is_float;
+                return false;
+            };
+            if (kw_ok && (min_v != Py_None || max_v != Py_None)
+                    && !has_blocking_torch_wrapper_state(x_obj)) {
+                Var* xv = GET_RAW_PTR(VarHolder, x_obj)->var;
+                NanoString dt = xv->dtype();
+                bool is_fl = is_floating(dt);
+                bool is_si = dt == ns_int8 || dt == ns_int16 || dt == ns_int32 || dt == ns_int64;
+                if ((is_fl || is_si) && scalar_bound_ok(min_v, is_fl) && scalar_bound_ok(max_v, is_fl)) {
                     GraphEntryScope entry{true};
                     PyObject* res = fast_clamp(x_obj, min_v, max_v);
                     if (!res) return nullptr;
                     if (res != Py_NotImplemented) return res;
                     Py_DECREF(res);
-                } catch (const std::exception& error) {
-                    if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
-                    return nullptr;
                 }
             }
         }
+        return PyObject_Vectorcall(fallback, args, static_cast<size_t>(n), kwnames);
+    } catch (const std::exception& error) {
+        if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+        return nullptr;
+    } catch (...) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, "unknown C++ exception in clamp");
+        return nullptr;
     }
-    return PyObject_Vectorcall(fallback, args, static_cast<size_t>(n), kwnames);
 }
 
 PyObject* fast_where_call(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObject* kwnames) {
-    PyObject* fallback = PyTuple_GET_ITEM(state, 0);
-    if ((n == 3 && !kwnames)) {
-        PyObject* ttype = PyTuple_GET_ITEM(state, 1);
-        PyObject* ptype = PyTuple_GET_ITEM(state, 2);
-        PyObject* ac = PyTuple_GET_ITEM(state, 3);
-        uint64 tid = PyLong_AsUnsignedLongLong(PyTuple_GET_ITEM(state, 4));
-        PyObject* c_obj = args[0];
-        PyObject* a_obj = args[1];
-        PyObject* b_obj = args[2];
-        if (!amp_reg && PyThreadState_GetID(PyThreadState_Get()) == tid
-                && PyList_GET_SIZE(ac) == 0
-                && compat_fast_detail::is_plain_frontend_obj(c_obj, ttype, ptype)
-                && compat_fast_detail::is_plain_frontend_obj(a_obj, ttype, ptype)
-                && compat_fast_detail::is_plain_frontend_obj(b_obj, ttype, ptype)
-                && !has_blocking_torch_wrapper_state(c_obj)
-                && !has_blocking_torch_wrapper_state(a_obj)
-                && !has_blocking_torch_wrapper_state(b_obj)) {
-            try {
+    try {
+        PyObject* fallback = PyTuple_GET_ITEM(state, 0);
+        if (n == 3 && !kwnames) {
+            PyObject* ttype = PyTuple_GET_ITEM(state, 1);
+            PyObject* ptype = PyTuple_GET_ITEM(state, 2);
+            PyObject* ac = PyTuple_GET_ITEM(state, 3);
+            uint64 tid = PyLong_AsUnsignedLongLong(PyTuple_GET_ITEM(state, 4));
+            PyObject* c_obj = args[0];
+            PyObject* a_obj = args[1];
+            PyObject* b_obj = args[2];
+            if (!amp_reg && PyThreadState_GetID(PyThreadState_Get()) == tid
+                    && PyList_GET_SIZE(ac) == 0
+                    && compat_fast_detail::is_plain_frontend_obj(c_obj, ttype, ptype)
+                    && compat_fast_detail::is_plain_frontend_obj(a_obj, ttype, ptype)
+                    && compat_fast_detail::is_plain_frontend_obj(b_obj, ttype, ptype)
+                    && !has_blocking_torch_wrapper_state(c_obj)
+                    && !has_blocking_torch_wrapper_state(a_obj)
+                    && !has_blocking_torch_wrapper_state(b_obj)) {
                 if (runtime_flag_no_grad() && runtime_use_cuda()
                         && accelerator_backend_id() == BackendId::Cuda) {
                     PyObject* eager = cuda_eager_where(c_obj, a_obj, b_obj);
@@ -2234,16 +2271,20 @@ PyObject* fast_where_call(PyObject* state, PyObject* const* args, Py_ssize_t n, 
                     VarPtr out = make_ternary(ch->grad_input(), ah->grad_input(), bh->grad_input());
                     return to_py_object<VarHolder*>(new VarHolder(std::move(out)));
                 }
-            } catch (const std::exception& error) {
-                if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
-                return nullptr;
             }
         }
+        return PyObject_Vectorcall(fallback, args, static_cast<size_t>(n), kwnames);
+    } catch (const std::exception& error) {
+        if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+        return nullptr;
+    } catch (...) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, "unknown C++ exception in where");
+        return nullptr;
     }
-    return PyObject_Vectorcall(fallback, args, static_cast<size_t>(n), kwnames);
 }
 
 PyObject* fast_stack_call(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObject* kwnames) {
+    try {
     PyObject* fallback = PyTuple_GET_ITEM(state, 0);
     PyObject* ttype = PyTuple_GET_ITEM(state, 1);
     PyObject* ptype = PyTuple_GET_ITEM(state, 2);
@@ -2254,6 +2295,8 @@ PyObject* fast_stack_call(PyObject* state, PyObject* const* args, Py_ssize_t n, 
             && PyList_GET_SIZE(ac) == 0) {
         PyObject* seq_obj = args[0];
         int64 dim = 0;
+        bool has_dim = (n >= 2);
+        bool has_out = false;
         bool ok = (PyTuple_CheckExact(seq_obj) || PyList_CheckExact(seq_obj));
         if (ok && n == 2) {
             if (!exact_int(args[1], dim)) { PyErr_Clear(); ok = false; }
@@ -2264,10 +2307,11 @@ PyObject* fast_stack_call(PyObject* state, PyObject* const* args, Py_ssize_t n, 
             for (Py_ssize_t i = 0; i < nkw; ++i) {
                 PyObject* k = PyTuple_GET_ITEM(kwnames, i);
                 PyObject* v = args[n + i];
-                if ((k == kw_dim || k == kw_axis) && n == 1) {
+                if ((k == kw_dim || k == kw_axis) && !has_dim) {
+                    has_dim = true;
                     if (!exact_int(v, dim)) { PyErr_Clear(); ok = false; break; }
-                } else if (k == kw_out && v == Py_None) {
-                    continue;
+                } else if (k == kw_out && !has_out && v == Py_None) {
+                    has_out = true;
                 } else {
                     ok = false;
                     break;
@@ -2368,6 +2412,13 @@ PyObject* fast_stack_call(PyObject* state, PyObject* const* args, Py_ssize_t n, 
         }
     }
     return PyObject_Vectorcall(fallback, args, static_cast<size_t>(n), kwnames);
+    } catch (const std::exception& error) {
+        if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+        return nullptr;
+    } catch (...) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, "unknown C++ exception in stack");
+        return nullptr;
+    }
 }
 
 PyObject* make_op_cfunc(PyMethodDef* def, PyObject* fallback, PyObject* tensor_type,
@@ -2396,13 +2447,20 @@ void install_fast_tensor_views(PyObject* tensor_type, PyObject* param_type) {
     replace_reference(fast_view_param_type, param_type == Py_None ? nullptr : param_type);
     replace_reference(eager_param_type, param_type == Py_None ? nullptr : param_type);
     static PyMethodDef view_defs[FV_COUNT] = {
-        {"view",       reinterpret_cast<PyCFunction>(fast_tensor_view_call<FV_VIEW>),       METH_FASTCALL | METH_KEYWORDS, nullptr},
-        {"reshape",    reinterpret_cast<PyCFunction>(fast_tensor_view_call<FV_RESHAPE>),    METH_FASTCALL | METH_KEYWORDS, nullptr},
-        {"transpose",  reinterpret_cast<PyCFunction>(fast_tensor_view_call<FV_TRANSPOSE>),  METH_FASTCALL | METH_KEYWORDS, nullptr},
-        {"permute",    reinterpret_cast<PyCFunction>(fast_tensor_view_call<FV_PERMUTE>),    METH_FASTCALL | METH_KEYWORDS, nullptr},
-        {"unsqueeze",  reinterpret_cast<PyCFunction>(fast_tensor_view_call<FV_UNSQUEEZE>),  METH_FASTCALL | METH_KEYWORDS, nullptr},
-        {"squeeze",    reinterpret_cast<PyCFunction>(fast_tensor_view_call<FV_SQUEEZE>),    METH_FASTCALL | METH_KEYWORDS, nullptr},
-        {"contiguous", reinterpret_cast<PyCFunction>(fast_tensor_view_call<FV_CONTIGUOUS>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+        {"view",       reinterpret_cast<PyCFunction>(fast_tensor_view_call<FV_VIEW>),       METH_FASTCALL | METH_KEYWORDS,
+         "view($self, /, *shape)\n--\n\nReturns a new tensor with the same data as the self tensor but of a different shape."},
+        {"reshape",    reinterpret_cast<PyCFunction>(fast_tensor_view_call<FV_RESHAPE>),    METH_FASTCALL | METH_KEYWORDS,
+         "reshape($self, /, *shape)\n--\n\nReturns a tensor with the same data and number of elements as self, with the specified shape."},
+        {"transpose",  reinterpret_cast<PyCFunction>(fast_tensor_view_call<FV_TRANSPOSE>),  METH_FASTCALL | METH_KEYWORDS,
+         "transpose($self, /, dim0, dim1)\n--\n\nReturns a tensor that is a transposed version of self."},
+        {"permute",    reinterpret_cast<PyCFunction>(fast_tensor_view_call<FV_PERMUTE>),    METH_FASTCALL | METH_KEYWORDS,
+         "permute($self, /, *dims)\n--\n\nReturns a view of the original tensor with its dimensions permuted."},
+        {"unsqueeze",  reinterpret_cast<PyCFunction>(fast_tensor_view_call<FV_UNSQUEEZE>),  METH_FASTCALL | METH_KEYWORDS,
+         "unsqueeze($self, /, dim)\n--\n\nReturns a new tensor with a dimension of size one inserted at the specified position."},
+        {"squeeze",    reinterpret_cast<PyCFunction>(fast_tensor_view_call<FV_SQUEEZE>),    METH_FASTCALL | METH_KEYWORDS,
+         "squeeze($self, /, dim=None)\n--\n\nReturns a tensor with all specified dimensions of input of size 1 removed."},
+        {"contiguous", reinterpret_cast<PyCFunction>(fast_tensor_view_call<FV_CONTIGUOUS>), METH_FASTCALL | METH_KEYWORDS,
+         "contiguous($self, /, memory_format=None)\n--\n\nReturns a contiguous in memory tensor containing the same data as self tensor."},
     };
     auto* ttype = reinterpret_cast<PyTypeObject*>(tensor_type);
     if (!ttype->tp_dict) return;

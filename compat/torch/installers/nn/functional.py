@@ -15,6 +15,30 @@ from jittor._runtime.dispatch import backend_op
 _CUDA_EAGER_UNARY = getattr(jt.core, "_cuda_eager_unary", None)
 _CUDA_EAGER_RMS_NORM = getattr(jt.core, "_cuda_eager_rms_norm", None)
 _BACKEND_UNARY_EXT = backend_op("unary_ext")
+_DEFAULT_RMS_NORM_IMPLS = None
+
+
+def _rms_norm_inference_overridden(has_weight):
+    global _DEFAULT_RMS_NORM_IMPLS
+    from jittor._runtime import dispatch as _jt_dispatch
+    if _DEFAULT_RMS_NORM_IMPLS is None:
+        def _snap(op):
+            e = _jt_dispatch._kernels.get((op, "cuda"))
+            return tuple(getattr(x, 'implementation', x) for x in e) if e else ()
+        _DEFAULT_RMS_NORM_IMPLS = (
+            _snap("nn.rms_norm.single_round.inference"),
+            _snap("nn.rms_norm.inference"),
+            _snap("nn.rms_norm.weightless.inference"),
+        )
+    ops = (("nn.rms_norm.single_round.inference", 0), ("nn.rms_norm.inference", 1))
+    if not has_weight:
+        ops = ops + (("nn.rms_norm.weightless.inference", 2),)
+    for op_name, idx in ops:
+        e = _jt_dispatch._kernels.get((op_name, "cuda"))
+        cur = tuple(getattr(x, 'implementation', x) for x in e) if e else ()
+        if cur != _DEFAULT_RMS_NORM_IMPLS[idx]:
+            return True
+    return False
 
 def _embedding_compat(input, weight, padding_idx=None, max_norm=None,
                       norm_type=2.0, scale_grad_by_freq=False, sparse=False):
@@ -150,7 +174,8 @@ def _rms_norm(input, normalized_shape, weight=None, eps=None):
             and tuple(input.shape[-1:]) == normalized
             and (weight is None or (
                 _dtype_to_str(weight.dtype) == name
-                and tuple(weight.shape) == normalized))):
+                and tuple(weight.shape) == normalized))
+            and not _rms_norm_inference_overridden(weight is not None)):
         eager = _CUDA_EAGER_RMS_NORM(input, weight, float(eps), False)
         if eager is not None:
             return eager

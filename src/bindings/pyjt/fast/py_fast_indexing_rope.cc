@@ -423,7 +423,9 @@ PyObject* fast_getitem(PyObject* self, PyObject* index) {
                             rec.slices[i].set_none();
                             if (out_nd >= 10) { ok = false; break; }
                             out_shape_arr[out_nd] = 1;
-                            out_strides_arr[out_nd] = 0;
+                            out_strides_arr[out_nd] = (cur_dim < nd)
+                                ? (src_strides[cur_dim] * var->shape[cur_dim])
+                                : 1;
                             out_nd++;
                         } else if (PyLong_CheckExact(it)) {
                             int overflow = 0;
@@ -502,8 +504,14 @@ PyObject* fast_getitem(PyObject* self, PyObject* index) {
                             vp->device_id = var->device_id;
                             vp->set_storage_version(var->storage_version_token());
                             share_group_link(var, vp.ptr);
+                            AutogradPolicyOverride policy_scope({true, true});
                             vp->set_flag(VarFlags::_stop_fuse, 1);
-                            vp->set_stop_grad();
+                            if (autograd_policy.stop_outputs_when_inputs_stopped
+                                    && (vp->dtype().is_float() || vp->dtype().is_complex())) {
+                                vp->flags.set(NodeFlags::_stop_grad, 0);
+                            } else {
+                                vp->set_stop_grad();
+                            }
                             vp->finish_pending_liveness();
 
                             PyTypeObject* wrap_type = Py_TYPE(self);
@@ -511,8 +519,9 @@ PyObject* fast_getitem(PyObject* self, PyObject* index) {
                                     && eager_tensor_type) {
                                 wrap_type = reinterpret_cast<PyTypeObject*>(eager_tensor_type);
                             }
-                            PyObjHolder obj(make_py_var_typed(wrap_type, std::move(vp), false));
-                            if (!obj.obj) return nullptr;
+                            PyObject* raw_obj = make_py_var_typed(wrap_type, std::move(vp), false);
+                            if (!raw_obj) return nullptr;
+                            PyObjHolder obj(raw_obj);
                             auto* out_holder = GET_RAW_PTR(VarHolder, obj.obj);
                             out_holder->set_view_of(holder, move(rec));
                             return obj.release();
@@ -1876,8 +1885,10 @@ PyObject* build_split_views_by_extents(PyObject* self, int64 dim,
             if (extents[i] <= 0) all_pos = false;
         }
         if (all_pos) {
-            PyObjHolder outputs(PyTuple_New(count));
-            if (!outputs.obj) return nullptr;
+            AutogradPolicyOverride policy_scope({true, true});
+            PyObject* raw_outputs = PyTuple_New(count);
+            if (!raw_outputs) return nullptr;
+            PyObjHolder outputs(raw_outputs);
             int64 src_cap = var->storage_capacity_bytes;
             if (src_cap < 0) {
                 int64 sspan = var->storage_span_bytes();
@@ -1919,11 +1930,17 @@ PyObject* build_split_views_by_extents(PyObject* self, int64 dim,
                 vp->set_storage_version(var->storage_version_token());
                 share_group_link(var, vp.ptr);
                 vp->set_flag(VarFlags::_stop_fuse, 1);
-                vp->set_stop_grad();
+                if (autograd_policy.stop_outputs_when_inputs_stopped
+                        && (vp->dtype().is_float() || vp->dtype().is_complex())) {
+                    vp->flags.set(NodeFlags::_stop_grad, 0);
+                } else {
+                    vp->set_stop_grad();
+                }
                 vp->finish_pending_liveness();
 
-                PyObjHolder part(make_py_var_typed(wrap_type, std::move(vp), false));
-                if (!part.obj) return nullptr;
+                PyObject* raw_part = make_py_var_typed(wrap_type, std::move(vp), false);
+                if (!raw_part) return nullptr;
+                PyObjHolder part(raw_part);
                 VarSlices rec(static_cast<int>(dim) + 1);
                 for (int a = 0; a < dim; ++a) rec.slices[a].slice = {0, 0, 1, 7};
                 rec.slices[dim].slice = {offset, offset + ext, 1, 4};
@@ -1974,81 +1991,91 @@ inline void ensure_cs_kw_interns() {
 }
 
 PyObject* fast_chunk_cfunc(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObject* kwnames) {
-    PyObject* fallback = PyTuple_GET_ITEM(state, 0);
-    PyObject* ttype = PyTuple_GET_ITEM(state, 1);
-    PyObject* ptype = PyTuple_GET_ITEM(state, 2);
-    if (n >= 1 && n <= 3) {
-        PyObject* self = args[0];
-        PyObject* chunks_obj = (n >= 2) ? args[1] : nullptr;
-        PyObject* dim_obj = (n >= 3) ? args[2] : nullptr;
-        bool ok = true;
-        if (kwnames) {
-            ensure_cs_kw_interns();
-            Py_ssize_t nkw = PyTuple_GET_SIZE(kwnames);
-            for (Py_ssize_t i = 0; i < nkw; ++i) {
-                PyObject* k = PyTuple_GET_ITEM(kwnames, i);
-                PyObject* v = args[n + i];
-                if (k == cs_kw_dim && !dim_obj) dim_obj = v;
-                else if (k == cs_kw_chunks && !chunks_obj) chunks_obj = v;
-                else { ok = false; break; }
+    try {
+        PyObject* fallback = PyTuple_GET_ITEM(state, 0);
+        PyObject* ttype = PyTuple_GET_ITEM(state, 1);
+        PyObject* ptype = PyTuple_GET_ITEM(state, 2);
+        if (n >= 1 && n <= 3) {
+            PyObject* self = args[0];
+            bool has_chunks = (n >= 2);
+            bool has_dim = (n >= 3);
+            PyObject* chunks_obj = has_chunks ? args[1] : nullptr;
+            PyObject* dim_obj = has_dim ? args[2] : nullptr;
+            bool ok = true;
+            if (kwnames) {
+                ensure_cs_kw_interns();
+                Py_ssize_t nkw = PyTuple_GET_SIZE(kwnames);
+                for (Py_ssize_t i = 0; i < nkw; ++i) {
+                    PyObject* k = PyTuple_GET_ITEM(kwnames, i);
+                    PyObject* v = args[n + i];
+                    if (k == cs_kw_dim && !has_dim) { has_dim = true; dim_obj = v; }
+                    else if (k == cs_kw_chunks && !has_chunks) { has_chunks = true; chunks_obj = v; }
+                    else { ok = false; break; }
+                }
             }
-        }
-        if (ok && chunks_obj) {
-            int64 chunks = 0, dim = 0;
-            if (exact_int(chunks_obj, chunks) && (!dim_obj || exact_int(dim_obj, dim))) {
-                try {
+            if (ok && chunks_obj) {
+                int64 chunks = 0, dim = 0;
+                if (exact_int(chunks_obj, chunks) && (!dim_obj || exact_int(dim_obj, dim))) {
                     GraphEntryScope entry{true};
                     PyObject* res = compat_fast_detail::fast_chunk_impl(self, chunks, dim, ttype, ptype);
                     if (res || PyErr_Occurred()) return res;
-                } catch (const std::exception& error) {
-                    if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
-                    return nullptr;
+                } else {
+                    PyErr_Clear();
                 }
-            } else {
-                PyErr_Clear();
             }
         }
+        return PyObject_Vectorcall(fallback, args, static_cast<size_t>(n), kwnames);
+    } catch (const std::exception& error) {
+        if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+        return nullptr;
+    } catch (...) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, "unknown C++ exception in chunk");
+        return nullptr;
     }
-    return PyObject_Vectorcall(fallback, args, static_cast<size_t>(n), kwnames);
 }
 
 PyObject* fast_split_cfunc(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObject* kwnames) {
-    PyObject* fallback = PyTuple_GET_ITEM(state, 0);
-    PyObject* ttype = PyTuple_GET_ITEM(state, 1);
-    PyObject* ptype = PyTuple_GET_ITEM(state, 2);
-    if (n >= 1 && n <= 3) {
-        PyObject* self = args[0];
-        PyObject* sz_obj = (n >= 2) ? args[1] : nullptr;
-        PyObject* dim_obj = (n >= 3) ? args[2] : nullptr;
-        bool ok = true;
-        if (kwnames) {
-            ensure_cs_kw_interns();
-            Py_ssize_t nkw = PyTuple_GET_SIZE(kwnames);
-            for (Py_ssize_t i = 0; i < nkw; ++i) {
-                PyObject* k = PyTuple_GET_ITEM(kwnames, i);
-                PyObject* v = args[n + i];
-                if (k == cs_kw_dim && !dim_obj) dim_obj = v;
-                else if (k == cs_kw_split_size && !sz_obj) sz_obj = v;
-                else { ok = false; break; }
+    try {
+        PyObject* fallback = PyTuple_GET_ITEM(state, 0);
+        PyObject* ttype = PyTuple_GET_ITEM(state, 1);
+        PyObject* ptype = PyTuple_GET_ITEM(state, 2);
+        if (n >= 1 && n <= 3) {
+            PyObject* self = args[0];
+            bool has_sz = (n >= 2);
+            bool has_dim = (n >= 3);
+            PyObject* sz_obj = has_sz ? args[1] : nullptr;
+            PyObject* dim_obj = has_dim ? args[2] : nullptr;
+            bool ok = true;
+            if (kwnames) {
+                ensure_cs_kw_interns();
+                Py_ssize_t nkw = PyTuple_GET_SIZE(kwnames);
+                for (Py_ssize_t i = 0; i < nkw; ++i) {
+                    PyObject* k = PyTuple_GET_ITEM(kwnames, i);
+                    PyObject* v = args[n + i];
+                    if (k == cs_kw_dim && !has_dim) { has_dim = true; dim_obj = v; }
+                    else if (k == cs_kw_split_size && !has_sz) { has_sz = true; sz_obj = v; }
+                    else { ok = false; break; }
+                }
             }
-        }
-        if (ok && sz_obj) {
-            int64 dim = 0;
-            if (!dim_obj || exact_int(dim_obj, dim)) {
-                try {
+            if (ok && sz_obj) {
+                int64 dim = 0;
+                if (!dim_obj || exact_int(dim_obj, dim)) {
                     GraphEntryScope entry{true};
                     PyObject* res = compat_fast_detail::fast_split_impl(self, sz_obj, dim, ttype, ptype);
                     if (res || PyErr_Occurred()) return res;
-                } catch (const std::exception& error) {
-                    if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
-                    return nullptr;
+                } else {
+                    PyErr_Clear();
                 }
-            } else {
-                PyErr_Clear();
             }
         }
+        return PyObject_Vectorcall(fallback, args, static_cast<size_t>(n), kwnames);
+    } catch (const std::exception& error) {
+        if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+        return nullptr;
+    } catch (...) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, "unknown C++ exception in split");
+        return nullptr;
     }
-    return PyObject_Vectorcall(fallback, args, static_cast<size_t>(n), kwnames);
 }
 
 } // namespace

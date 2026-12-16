@@ -569,7 +569,13 @@ def silu(x, inplace=False):     # inplace: accepted for torch/mmcv compat, ignor
                         return cached
                 if len(cse_cap.pure_unary) >= 64:
                     cse_key = None
-    if (not jt.flags.amp_reg and (jt.flags.no_grad or x.is_stop_grad())
+    from jittor._runtime import dispatch as _jt_dispatch
+    _silu_entries = _jt_dispatch._kernels.get(("nn.silu", "cuda"))
+    _silu_overridden = bool(_silu_entries and not (
+        len(_silu_entries) == 1
+        and getattr(getattr(_silu_entries[0], "implementation", None), "__name__", "") == "_silu_no_grad_cuda"
+    ))
+    if (not _silu_overridden and not jt.flags.amp_reg and (jt.flags.no_grad or x.is_stop_grad())
             and _CUDA_EAGER_SILU is not None
             and dtype_name in ("float32", "float16", "bfloat16")):
         eager = _CUDA_EAGER_SILU(x)

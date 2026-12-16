@@ -4,6 +4,7 @@ Each exported operation is a stable module object. Its implementation remains
 the native backend's function, executed under the frontend's result-type and
 autograd policy. Native-only utilities are not exposed through missing reads.
 """
+import functools
 from typing import Any
 from .api_delegates import bind_delegates
 from .context import get_install_context
@@ -456,10 +457,67 @@ def _install_cpp_fast_dispatch(context, target):
     from .amp import _autocast_state
     autocast_order = _autocast_state.order
 
+    _plain_types = {tensor_type, jt.Var, int, float, bool, str, type(None)}
+    if param_type is not None:
+        _plain_types.add(param_type)
+
+    def _has_non_plain(args, kwargs, _plain=_plain_types):
+        for a in args:
+            t = type(a)
+            if t not in _plain:
+                if t is tuple or t is list:
+                    for e in a:
+                        if type(e) not in _plain:
+                            return True
+                else:
+                    return True
+        if kwargs:
+            for v in kwargs.values():
+                t = type(v)
+                if t not in _plain:
+                    if t is tuple or t is list:
+                        for e in v:
+                            if type(e) not in _plain:
+                                return True
+                    else:
+                        return True
+        return False
+
+    def _wrap_fallback_with_tf(pub_ref, orig_fn):
+        @functools.wraps(orig_fn)
+        def _tf_fallback(*args, **kwargs):
+            if _has_non_plain(args, kwargs):
+                from .wrapper_subclass import dispatch_torch_function
+                handled, res = dispatch_torch_function(pub_ref[0], args, kwargs)
+                if handled:
+                    return res
+            return orig_fn(*args, **kwargs)
+        return _tf_fallback
+
+    def _sole_cuda_impl(op_name):
+        try:
+            from jittor._runtime import dispatch as _jt_dispatch
+            entries = _jt_dispatch._kernels.get((op_name, "cuda"))
+            if entries and len(entries) == 1:
+                fn = getattr(entries[0], 'implementation', None)
+                return getattr(fn, "__wrapped__", fn)
+        except ImportError as exc:
+            swallowed("torch/native_api.py _sole_cuda_impl", exc)
+        return None
+
     # 1. Direct C++ METH_FASTCALL descriptors for Tensor view/shape methods
     install_views = getattr(core, "_install_fast_tensor_views", None)
     if install_views is not None:
+        _view_pub_refs = {}
+        for _vname in ("view", "reshape", "transpose", "permute", "unsqueeze", "squeeze", "contiguous"):
+            _orig_v = getattr(tensor_type, _vname, None)
+            if callable(_orig_v):
+                _ref = [_orig_v]
+                _view_pub_refs[_vname] = _ref
+                setattr(tensor_type, _vname, _wrap_fallback_with_tf(_ref, _orig_v))
         install_views(tensor_type, param_type)
+        for _vname, _ref in _view_pub_refs.items():
+            _ref[0] = getattr(tensor_type, _vname)
 
     # 2. Resolve cuBLAS / cuDNN / activation providers for registry-safe C++ checks
     cublas_mm = None
@@ -481,21 +539,32 @@ def _install_cpp_fast_dispatch(context, target):
     make_tmm = getattr(core, "_make_fast_tensor_matmul", None)
     if make_tmm is not None and hasattr(tensor_type, "__matmul__"):
         orig_tmm = getattr(tensor_type, "__matmul__")
-        tensor_type.__matmul__ = make_tmm(
-            orig_tmm, tensor_type, param_type, autocast_order, cublas_mm, cublas_bmm
+        tmm_ref = [orig_tmm]
+        tmm_fb = _wrap_fallback_with_tf(tmm_ref, orig_tmm)
+        wrapped_tmm = make_tmm(
+            tmm_fb, tensor_type, param_type, autocast_order, cublas_mm, cublas_bmm
         )
+        tmm_ref[0] = wrapped_tmm
+        tensor_type.__matmul__ = wrapped_tmm
 
     # 5. Hot top-level torch.* C++ METH_FASTCALL wrappers
-    for attr_name, builder_name in (
-        ("add", "_make_fast_add"),
-        ("clamp", "_make_fast_clamp"),
-        ("where", "_make_fast_where"),
-        ("stack", "_make_fast_stack"),
+    # Note: torch.stack's Python fallback already dispatches __torch_function__.
+    for attr_name, builder_name, need_tf in (
+        ("add", "_make_fast_add", True),
+        ("clamp", "_make_fast_clamp", True),
+        ("where", "_make_fast_where", True),
+        ("stack", "_make_fast_stack", False),
     ):
         builder = getattr(core, builder_name, None)
         orig = getattr(target, attr_name, None)
         if builder is not None and callable(orig):
-            wrapped = builder(orig, tensor_type, param_type, autocast_order)
+            if need_tf:
+                pub_ref = [orig]
+                fb = _wrap_fallback_with_tf(pub_ref, orig)
+                wrapped = builder(fb, tensor_type, param_type, autocast_order)
+                pub_ref[0] = wrapped
+            else:
+                wrapped = builder(orig, tensor_type, param_type, autocast_order)
             setattr(target, attr_name, wrapped)
             if attr_name == "clamp" and hasattr(target, "clip"):
                 setattr(target, "clip", wrapped)
@@ -599,10 +668,21 @@ def _install_cpp_fast_dispatch(context, target):
                 _rms_sr = getattr(_jt_rms_c, "_rms_norm_single_round_cuda", None)
                 _rms_sr = getattr(_rms_sr, "__wrapped__", _rms_sr)
                 _rms_src = getattr(_jt_rms_c, "_rms_norm_source", None)
-                if _rms_sr is not None and _rms_src is not None:
-                    rms_sr_extra = (_rms_sr, _rms_src)
+                _rms_inf = _sole_cuda_impl("nn.rms_norm.inference")
+                _rms_wl = _sole_cuda_impl("nn.rms_norm.weightless.inference")
+                rms_sr_extra = (_rms_sr, _rms_src, _rms_inf, _rms_wl)
             except ImportError as exc:
                 swallowed("torch/native_api.py _install_cpp_fast_dispatch", exc)
+            gelu_inf_impl = _sole_cuda_impl("nn.gelu.inference")
+            ln_inf_impl = _sole_cuda_impl("nn.layer_norm.inference")
+            silu_impl = _sole_cuda_impl("nn.silu")
+            if silu_impl is None:
+                try:
+                    from jittor.backends.cuda.kernels.nn import silu_cuda as _jt_silu_c
+                    _sn = getattr(_jt_silu_c, "_silu_no_grad_cuda", None)
+                    silu_impl = getattr(_sn, "__wrapped__", _sn)
+                except ImportError as exc:
+                    swallowed("torch/native_api.py _install_cpp_fast_dispatch", exc)
             cfg_conv = getattr(core, "_configure_compat_conv_fast", None)
             if cfg_conv is not None and cudnn_conv2d_impl is not None and conv2d_allowed:
                 conv1d_cls = getattr(jt.nn, "Conv1d", None)
@@ -613,20 +693,24 @@ def _install_cpp_fast_dispatch(context, target):
             extras = {
                 "dropout": None,
                 "relu": res_offers,
-                "silu": res_offers,
-                "gelu": (res_offers, gelu_train_impl),
+                "silu": (res_offers, silu_impl),
+                "gelu": (res_offers, gelu_train_impl, gelu_inf_impl),
                 "softmax": softmax_v1_impl,
                 "log_softmax": softmax_v1_impl,
                 "rms_norm": rms_sr_extra,
-                "layer_norm": None,
+                "layer_norm": ln_inf_impl,
                 "conv2d": conv_extra,
                 "conv1d": conv_extra,
             }
             for fname, extra in extras.items():
                 orig_f = getattr(F, fname, None)
                 if callable(orig_f):
-                    setattr(F, fname, make_fn(fname, orig_f, tensor_type, param_type,
-                                              autocast_order, extra))
+                    f_ref = [orig_f]
+                    f_fb = _wrap_fallback_with_tf(f_ref, orig_f)
+                    wrapped_f = make_fn(fname, f_fb, tensor_type, param_type,
+                                        autocast_order, extra)
+                    f_ref[0] = wrapped_f
+                    setattr(F, fname, wrapped_f)
 
 
 __all__ = [*_NATIVE_NAMES, "NativeOperation", "operation", "install"]

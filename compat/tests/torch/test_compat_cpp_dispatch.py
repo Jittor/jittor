@@ -7,7 +7,10 @@ leak stability on both normal and error paths.
 """
 
 import gc
+import inspect
 import sys
+import threading
+from _helpers.child_process import run_python_child
 import pytest
 import jittor as jt
 import torch
@@ -383,37 +386,69 @@ class _TrackingTensor(torch.Tensor):
         return func(*unwrapped_args, **unwrapped_kw)
 
 
+class _SentinelTensor(torch.Tensor):
+    calls = []
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        name = getattr(func, "__name__", str(func))
+        cls.calls.append(name)
+        return f"intercept:{name}"
+
+
 def test_torch_function_subclass_fallback():
     base = torch.randn(2, 4, 8)
     sub = base.as_subclass(_TrackingTensor)
     w = torch.randn(8, 8)
     b = torch.randn(8)
 
-    def check_tf(op):
-        _TrackingTensor.calls.clear()
-        _ = op()
-        assert len(_TrackingTensor.calls) >= 1, f"__torch_function__ was bypassed for {op}"
+    # Sentinel interception check: every accelerated op must invoke __torch_function__
+    # and return its sentinel value with exact call count == 1.
+    xs = torch.randn(4, 4).as_subclass(_SentinelTensor)
+    w4 = torch.randn(4, 4)
+    x4s = torch.randn(1, 4, 6, 6).as_subclass(_SentinelTensor)
+    x3s = torch.randn(1, 4, 8).as_subclass(_SentinelTensor)
+    w2c = torch.randn(4, 4, 3, 3)
+    w1c = torch.randn(4, 4, 3)
+    cond = (torch.randn(4, 4) > 0)
 
-    # NativeOperation & __torch_function__-aware ops must invoke subclass __torch_function__
-    check_tf(lambda: torch.mul(sub, sub))
-    check_tf(lambda: torch.chunk(sub, 2, dim=-1))
-    check_tf(lambda: torch.split(sub, 4, dim=-1))
-    check_tf(lambda: torch.matmul(sub, w))
-    check_tf(lambda: torch.bmm(sub, sub.transpose(1, 2)))
-    check_tf(lambda: torch.squeeze(sub))
-    check_tf(lambda: torch.unsqueeze(sub, 0))
-    # Verify remaining shape ops fall back cleanly on Tensor subclasses
-    assert torch.transpose(sub, 1, 2).shape == (2, 8, 4)
-    assert torch.permute(sub, (0, 2, 1)).shape == (2, 8, 4)
-    assert torch.reshape(sub, (2, 32)).shape == (2, 32)
+    sentinel_cases = [
+        ("add", lambda: torch.add(xs, w4)),
+        ("mul", lambda: torch.mul(xs, w4)),
+        ("clamp", lambda: torch.clamp(xs, -1.0, 1.0)),
+        ("where", lambda: torch.where(cond, xs, w4)),
+        ("stack", lambda: torch.stack((xs, w4), dim=0)),
+        ("chunk", lambda: torch.chunk(xs, 2, dim=0)),
+        ("split", lambda: torch.split(xs, 2, dim=0)),
+        ("matmul", lambda: torch.matmul(xs, w4)),
+        ("bmm", lambda: torch.bmm(x3s, torch.randn(1, 8, 4))),
+        ("__matmul__", lambda: xs @ w4),
+        ("linear", lambda: F.linear(xs, w4)),
+        ("relu", lambda: F.relu(xs)),
+        ("silu", lambda: F.silu(xs)),
+        ("gelu", lambda: F.gelu(xs)),
+        ("softmax", lambda: F.softmax(xs, dim=-1)),
+        ("log_softmax", lambda: F.log_softmax(xs, dim=-1)),
+        ("rms_norm", lambda: F.rms_norm(xs, (4,))),
+        ("layer_norm", lambda: F.layer_norm(xs, (4,))),
+        ("dropout", lambda: F.dropout(xs, 0.5, False)),
+        ("conv2d", lambda: F.conv2d(x4s, w2c)),
+        ("conv1d", lambda: F.conv1d(x3s, w1c)),
+        ("view", lambda: xs.view(16)),
+        ("reshape", lambda: xs.reshape(16)),
+        ("transpose", lambda: xs.transpose(0, 1)),
+        ("permute", lambda: xs.permute(1, 0)),
+        ("unsqueeze", lambda: xs.unsqueeze(0)),
+        ("squeeze", lambda: xs.squeeze()),
+        ("contiguous", lambda: xs.contiguous()),
+    ]
+    for expected_name, op in sentinel_cases:
+        _SentinelTensor.calls.clear()
+        out = op()
+        assert out == f"intercept:{expected_name}", f"{expected_name}: got {out!r}"
+        assert _SentinelTensor.calls == [expected_name], f"{expected_name}: calls={_SentinelTensor.calls!r}"
 
-    # Functional/compat C++ wrappers must cleanly fall back to Python on Tensor subclasses
-    assert torch.add(sub, sub).shape == base.shape
-    assert torch.sub(sub, sub).shape == base.shape
-    assert torch.clamp(sub, -1.0, 1.0).shape == base.shape
-    assert torch.where(base > 0, sub, base).shape == base.shape
-    check_tf(lambda: torch.stack((sub, base), dim=0))
-    assert (sub @ w).shape == (2, 4, 8)
+    # Verify pass-through subclass unwrapping still computes valid shapes end-to-end
     assert F.linear(sub, w, b).shape == (2, 4, 8)
     assert F.relu(sub).shape == base.shape
     assert F.silu(sub).shape == base.shape
@@ -680,3 +715,296 @@ def test_10k_iter_refcount_and_vram_leak_free():
     gc.collect()
     rc_err_after = [sys.getrefcount(o) for o in tracked]
     assert rc_err_after == rc_err_before, f"Error-path refcount leak! before={rc_err_before} after={rc_err_after}"
+
+
+# ---------------------------------------------------------------------------
+# 5. Regression tests for Pass-1 review findings (P0-1 .. P2-3)
+# ---------------------------------------------------------------------------
+
+def test_module_call_cpp_exceptions_do_not_abort_subprocess():
+    """P0-1: C++ exceptions in nn.Module.__call__ translate to Python errors (never SIGABRT)."""
+    cases = [
+        (
+            "custom_module_value_error",
+            "import torch, torch.nn as nn\n"
+            "class Bad(nn.Module):\n"
+            "    def forward(self, x):\n"
+            "        raise ValueError('boom_from_forward')\n"
+            "m = Bad()\n"
+            "for _ in range(3):\n"
+            "    try:\n"
+            "        m(torch.randn(2, 2))\n"
+            "        raise AssertionError('expected ValueError')\n"
+            "    except ValueError as e:\n"
+            "        assert str(e) == 'boom_from_forward'\n",
+        ),
+        (
+            "linear_shape_mismatch_warmed",
+            "import torch, torch.nn as nn\n"
+            "m = nn.Linear(4, 3)\n"
+            "_ = m(torch.randn(2, 4))\n"
+            "try:\n"
+            "    m(torch.randn(2, 5))\n"
+            "    raise AssertionError('expected shape error')\n"
+            "except (ValueError, RuntimeError):\n"
+            "    pass\n",
+        ),
+    ]
+    if _has_cuda():
+        cases.append((
+            "cuda_conv2d_mixed_device_warmed",
+            "import torch, torch.nn as nn\n"
+            "m = nn.Conv2d(3, 4, 3, padding=1).cuda()\n"
+            "with torch.no_grad():\n"
+            "    _ = m(torch.randn(1, 3, 8, 8, device='cuda'))\n"
+            "    try:\n"
+            "        y = m(torch.randn(1, 3, 8, 8))\n"
+            "        y.sync()\n"
+            "        raise AssertionError('expected device mismatch')\n"
+            "    except RuntimeError:\n"
+            "        pass\n",
+        ))
+    for label, code in cases:
+        proc = run_python_child(["-c", code], env={"JITTOR_TORCH_SHIM": "1"})
+        assert proc.returncode == 0, (
+            f"Subprocess {label} aborted/failed (rc={proc.returncode})\n"
+            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
+
+
+@pytest.mark.skipif(not _has_cuda(), reason="CUDA required to test CPU-under-CUDA and mixed-device Conv")
+def test_conv2d_conv1d_cpu_under_cuda_and_mixed_device():
+    """P0-2: FP32/FP16/BF16 Conv2d/Conv1d never route CPU or mixed-device operands to cuDNN."""
+    for replay in (0, 1):
+        with jt.flag_scope(auto_graph_replay=replay):
+            c2_cpu = nn.Conv2d(3, 4, 3, padding=1)
+            x2_cpu = torch.randn(2, 3, 8, 8)
+            with torch.no_grad():
+                for _ in range(3):
+                    y2 = c2_cpu(x2_cpu)
+                    assert y2.device.type == "cpu" and tuple(y2.shape) == (2, 4, 8, 8)
+                    y2.sync()
+            c1_cpu = nn.Conv1d(3, 4, 3, padding=1)
+            x1_cpu = torch.randn(2, 3, 8)
+            with torch.no_grad():
+                for _ in range(3):
+                    y1 = c1_cpu(x1_cpu)
+                    assert y1.device.type == "cpu" and tuple(y1.shape) == (2, 4, 8)
+                    y1.sync()
+
+            c2_cuda = nn.Conv2d(3, 4, 3, padding=1).cuda()
+            with torch.no_grad():
+                _ = c2_cuda(torch.randn(1, 3, 8, 8, device="cuda"))
+                with pytest.raises(RuntimeError):
+                    bad = c2_cuda(torch.randn(1, 3, 8, 8))
+                    bad.sync()
+
+
+def test_materialized_zero_op_views_preserve_requires_grad_and_version():
+    """P1-1: Materialized zero-op views preserve requires_grad and shared logical _version."""
+    view_ops = [
+        ("transpose", lambda t: t.transpose(0, 1)),
+        ("permute", lambda t: t.permute(1, 0)),
+        ("slice", lambda t: t[:, 1:3]),
+        ("chunk", lambda t: torch.chunk(t, 2, dim=0)[0]),
+        ("split", lambda t: torch.split(t, 2, dim=0)[0]),
+        ("view", lambda t: t.view(2, 8)),
+        ("reshape", lambda t: t.reshape(2, 8)),
+        ("unsqueeze", lambda t: t.unsqueeze(0)),
+    ]
+    for dev in _devices():
+        for op_name, fn in view_ops:
+            x = torch.randn(4, 4, device=dev, requires_grad=True)
+            x.sync()
+            assert x._version == 0
+            with torch.no_grad():
+                v = fn(x)
+                assert v.requires_grad is True, f"{dev} {op_name}: lost requires_grad"
+                assert v._version == 0 and x._version == 0
+                v.add_(1.0)
+                assert x._version == 1 and v._version == 1, (
+                    f"{dev} {op_name}: version mismatch x={x._version} v={v._version}"
+                )
+        _sync(dev)
+
+
+@pytest.mark.skipif(not _has_cuda(), reason="CUDA required for CUDA inference override checks")
+def test_cuda_inference_kernel_overrides_honored_before_and_after_warmup():
+    """P1-2: override_kernel on inference providers wins on finished & pending inputs even after warmup."""
+    dev = torch.device("cuda")
+    x = torch.randn(4, 16, device=dev)
+    w = torch.ones(16, device=dev)
+    b = torch.zeros(16, device=dev)
+    x.sync()
+    w.sync()
+    b.sync()
+
+    with torch.no_grad():
+        _ = F.gelu(x)
+        _ = F.layer_norm(x, (16,), w, b)
+        _ = F.silu(x)
+        _ = F.rms_norm(x, (16,), w)
+
+    hits = {"gelu": 0, "ln": 0, "silu": 0, "rms": 0}
+
+    def custom_gelu(t, approximate="none"):
+        hits["gelu"] += 1
+        return t * 0.0 + 7.0
+
+    def custom_ln(t, normalized_shape, weight=None, bias=None, eps=1e-5):
+        hits["ln"] += 1
+        return t * 0.0 + 11.0
+
+    def custom_silu(t, inplace=False):
+        hits["silu"] += 1
+        return t * 0.0 + 13.0
+
+    def custom_rms(t, weight, eps):
+        hits["rms"] += 1
+        return t * 0.0 + 17.0
+
+    with torch.no_grad():
+        with override_kernel("nn.gelu.inference", "cuda", custom_gelu):
+            assert float(F.gelu(x).mean().item()) == 7.0
+            assert float(F.gelu(x + 1.0).mean().item()) == 7.0
+        assert hits["gelu"] == 2
+        assert abs(float(F.gelu(x).mean().item()) - 7.0) > 1.0
+
+        with override_kernel("nn.layer_norm.inference", "cuda", custom_ln):
+            assert float(F.layer_norm(x, (16,), w, b).mean().item()) == 11.0
+            assert float(F.layer_norm(x + 1.0, (16,), w, b).mean().item()) == 11.0
+        assert hits["ln"] == 2
+        assert abs(float(F.layer_norm(x, (16,), w, b).mean().item()) - 11.0) > 1.0
+
+        with override_kernel("nn.silu", "cuda", custom_silu):
+            assert float(F.silu(x).mean().item()) == 13.0
+            assert float(F.silu(x + 1.0).mean().item()) == 13.0
+        assert hits["silu"] == 2
+
+        x_bf = x.to(torch.bfloat16)
+        w_bf = w.to(torch.bfloat16)
+        x_bf.sync()
+        w_bf.sync()
+        with override_kernel("nn.rms_norm.single_round.inference", "cuda", custom_rms):
+            assert float(F.rms_norm(x_bf, (16,), w_bf).float().mean().item()) == 17.0
+            assert float(F.rms_norm(x_bf + 1.0, (16,), w_bf).float().mean().item()) == 17.0
+        assert hits["rms"] == 2
+    _sync(dev)
+
+
+def test_shared_grad_mode_ctx_cross_thread_isolation():
+    """P1-3: Sharing a single grad-mode context manager across threads never corrupts TLS state."""
+    for factory in (torch.no_grad, torch.enable_grad, torch.inference_mode):
+        ctx = factory()
+        entered_main = threading.Event()
+        entered_worker = threading.Event()
+        exited_main = threading.Event()
+        worker_after = {}
+
+        def worker():
+            torch.set_grad_enabled(False)
+            entered_main.wait()
+            with ctx:
+                entered_worker.set()
+                exited_main.wait()
+            worker_after["grad"] = torch.is_grad_enabled()
+
+        t = threading.Thread(target=worker)
+        t.start()
+        assert torch.is_grad_enabled() is True
+        with ctx:
+            entered_main.set()
+            entered_worker.wait()
+        main_after = torch.is_grad_enabled()
+        exited_main.set()
+        t.join()
+        assert main_after is True, f"{factory.__name__}: main_after={main_after}"
+        assert worker_after["grad"] is False, f"{factory.__name__}: worker_after={worker_after}"
+
+
+def test_duplicate_positional_and_keyword_arguments_raise_type_error():
+    """P1-4: Duplicate positional + keyword arguments raise TypeError (never silently override)."""
+    for dev in _devices():
+        x2 = torch.randn(4, 4, device=dev)
+        x4 = torch.randn(1, 4, 6, 6, device=dev)
+        w2 = torch.randn(4, 4, 3, 3, device=dev)
+        x3 = torch.randn(1, 4, 8, device=dev)
+        w1 = torch.randn(4, 4, 3, device=dev)
+        dup_calls = [
+            lambda: F.relu(x2, True, inplace=False),
+            lambda: F.silu(x2, True, inplace=False),
+            lambda: F.dropout(x2, 0.3, p=0.0),
+            lambda: F.gelu(x2, "none", approximate="tanh"),
+            lambda: F.softmax(x2, 0, dim=1),
+            lambda: F.log_softmax(x2, 0, dim=1),
+            lambda: torch.clamp(x2, None, 2, min=1),
+            lambda: torch.stack((x2, x2), 0, dim=0),
+            lambda: torch.chunk(x2, 2, chunks=2),
+            lambda: torch.split(x2, 2, split_size_or_sections=2),
+            lambda: F.layer_norm(x2, (4,), None, weight=None),
+            lambda: F.rms_norm(x2, (4,), None, weight=None),
+            lambda: F.conv2d(x4, w2, None, bias=None),
+            lambda: F.conv1d(x3, w1, None, bias=None),
+        ]
+        for fn in dup_calls:
+            with pytest.raises(TypeError):
+                fn()
+        _sync(dev)
+
+
+def test_cpp_descriptors_have_inspectable_signatures():
+    """P2-2: inspect.signature() succeeds on all C++ METH_FASTCALL descriptors."""
+    from jittor.compat.torch.native_api import NativeOperation
+
+    descriptors = [
+        nn.Module.__call__,
+        NativeOperation.__call__,
+        torch.Tensor.__matmul__,
+        torch.Tensor.view,
+        torch.Tensor.reshape,
+        torch.Tensor.transpose,
+        torch.Tensor.permute,
+        torch.Tensor.unsqueeze,
+        torch.Tensor.squeeze,
+        torch.Tensor.contiguous,
+        F.dropout,
+        F.relu,
+        F.silu,
+        F.gelu,
+        F.softmax,
+        F.log_softmax,
+        F.rms_norm,
+        F.layer_norm,
+        F.conv2d,
+        F.conv1d,
+        F.linear,
+        torch.add,
+        torch.clamp,
+        torch.where,
+        torch.stack,
+        torch.chunk,
+        torch.split,
+        torch.no_grad,
+        torch.enable_grad,
+        torch.inference_mode,
+    ]
+    for obj in descriptors:
+        sig = inspect.signature(obj)
+        assert sig is not None
+
+
+def test_basic_indexing_none_axis_strides_match_pytorch():
+    """P2-3: Basic indexing inserted None-axis strides match PyTorch unsqueeze semantics."""
+    for dev in _devices():
+        x = torch.arange(8, device=dev).reshape(2, 4)
+        x.sync()
+        with torch.no_grad():
+            assert x[None].stride() == (8, 4, 1)
+            assert x[:, None, :].stride() == (4, 4, 1)
+            assert x[:, :, None].stride() == (4, 1, 1)
+            assert x[None, None].stride() == (8, 8, 4, 1)
+            assert x[:, None, ::2].stride() == (4, 4, 2)
+            assert x[::2, None, :].stride() == (8, 4, 1)
+            assert x[0, None, :].stride() == (4, 1)
+            assert x[None, 0, :].stride() == (8, 1)
+        _sync(dev)

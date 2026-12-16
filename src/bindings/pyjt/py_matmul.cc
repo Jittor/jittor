@@ -288,33 +288,37 @@ inline void tmm_replace_ref(PyObject*& slot, PyObject* val) {
 
 PyObject* fast_tensor_matmul_method(PyObject* self, PyObject* const* args,
                                     Py_ssize_t n, PyObject* kwnames) {
-    if ((n == 1 && !kwnames)) {
-        try {
+    try {
+        if (n == 1 && !kwnames) {
             GraphEntryScope entry{true};
             PyObject* out = compat_fast_detail::fast_matmul_dispatch(
                 self, args[0], false, tmm_tensor_type, tmm_param_type,
                 tmm_autocast_order, tmm_thread_id, tmm_mm_prov, tmm_bmm_prov);
             if (out || PyErr_Occurred()) return out;
-        } catch (const std::exception& error) {
-            if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
-            return nullptr;
         }
+        Py_ssize_t total = n + (kwnames ? PyTuple_GET_SIZE(kwnames) : 0);
+        PyObject* stack_buf[8];
+        vector<PyObject*> heap_buf;
+        PyObject** argv = stack_buf;
+        if (total + 1 > 8) {
+            heap_buf.resize(total + 1);
+            argv = heap_buf.data();
+        }
+        argv[0] = self;
+        for (Py_ssize_t i = 0; i < total; ++i) argv[i + 1] = args[i];
+        return PyObject_Vectorcall(tmm_fallback, argv, static_cast<size_t>(n + 1), kwnames);
+    } catch (const std::exception& error) {
+        if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+        return nullptr;
+    } catch (...) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, "unknown C++ exception in __matmul__");
+        return nullptr;
     }
-    Py_ssize_t total = n + (kwnames ? PyTuple_GET_SIZE(kwnames) : 0);
-    PyObject* stack_buf[8];
-    vector<PyObject*> heap_buf;
-    PyObject** argv = stack_buf;
-    if (total + 1 > 8) {
-        heap_buf.resize(total + 1);
-        argv = heap_buf.data();
-    }
-    argv[0] = self;
-    for (Py_ssize_t i = 0; i < total; ++i) argv[i + 1] = args[i];
-    return PyObject_Vectorcall(tmm_fallback, argv, static_cast<size_t>(n + 1), kwnames);
 }
 
 PyObject* fast_linear_call(PyObject* state, PyObject* const* args,
                            Py_ssize_t n, PyObject* kwnames) {
+    try {
     PyObject* fallback = PyTuple_GET_ITEM(state, 0);
     PyObject* ttype = PyTuple_GET_ITEM(state, 1);
     PyObject* ptype = PyTuple_GET_ITEM(state, 2);
@@ -448,6 +452,13 @@ PyObject* fast_linear_call(PyObject* state, PyObject* const* args,
         }
     }
     return PyObject_Vectorcall(fallback, args, static_cast<size_t>(n), kwnames);
+    } catch (const std::exception& error) {
+        if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+        return nullptr;
+    } catch (...) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, "unknown C++ exception in linear");
+        return nullptr;
+    }
 }
 
 } // namespace
@@ -465,7 +476,8 @@ PyObject* make_fast_tensor_matmul(PyObject* fallback, PyObject* tensor_type,
     tmm_replace_ref(tmm_bmm_prov, cublas_bmm_provider == Py_None ? nullptr : cublas_bmm_provider);
     tmm_thread_id = PyThreadState_GetID(PyThreadState_Get());
     static PyMethodDef def = {"__matmul__", reinterpret_cast<PyCFunction>(fast_tensor_matmul_method),
-        METH_FASTCALL | METH_KEYWORDS, nullptr};
+        METH_FASTCALL | METH_KEYWORDS,
+        "__matmul__($self, /, other)\n--\n\nReturn self@other."};
     return PyDescr_NewMethod(reinterpret_cast<PyTypeObject*>(tensor_type), &def);
 }
 
