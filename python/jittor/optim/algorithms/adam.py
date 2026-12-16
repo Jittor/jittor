@@ -114,6 +114,35 @@ register_kernel(
 from jittor.backends.cuda.kernels.optim import fused_adamw_cuda as _fused_adamw_cuda  # noqa: E402,F401
 
 
+def _dense_cpu_moments(grad, value, momentum, b0, b1):
+    """Fuse the FP32 moment passes for large contiguous CPU vectors."""
+    if (len(grad.shape) != 1 or grad.numel() < 262144
+            or not isinstance(b0, (int, float)) or not isinstance(b1, (int, float))
+            or not all(x.placement_backend == 0 and dtype_name(x.dtype) == "float32"
+                       and tuple(x.shape) == tuple(grad.shape) and x._storage_is_contiguous()
+                       for x in (grad, value, momentum))):
+        return False
+    mean, variance = jt.code(
+        [grad.shape] * 2, ["float32"] * 2, [grad, momentum, value],
+        data={"b0": b0, "b1": b1, "a0": 1 - b0, "a1": 1 - b1},
+        cpu_src="""
+            const float b0 = data["b0"], b1 = data["b1"];
+            const float a0 = data["a0"], a1 = data["a1"];
+            #pragma omp parallel for schedule(static)
+            for (int64_t i = 0; i < in0_shape0; ++i) {
+                const float g = in0_p[i];
+                // Round both summands separately, as in the unfused CPU path.
+                const volatile float m0 = b0 * in1_p[i], m1 = a0 * g;
+                const volatile float v0 = b1 * in2_p[i], v1 = a1 * (g * g);
+                out0_p[i] = m0 + m1;
+                out1_p[i] = v0 + v1;
+            }
+        """)
+    _update_preserve_dtype(momentum, mean)
+    _update_preserve_dtype(value, variance)
+    return True
+
+
 def adam_update(param, grad, value, momentum, *, lr, eps, weight_decay,
                 betas, step, decoupled_weight_decay=False, torch_math=False):
     """Shared Adam arithmetic; callers own gradient sourcing and step counters.
@@ -141,12 +170,13 @@ def adam_update(param, grad, value, momentum, *, lr, eps, weight_decay,
         # summands, so identical gradients/state round alike in both graphs.
         # These are lazy materialization boundaries, not a graph-wide sync.
         grad.stop_fuse()
-        old_m = (b0 * momentum).stop_fuse()
-        new_m = ((1 - b0) * grad).stop_fuse()
-        old_v = (b1 * value).stop_fuse()
-        new_v = ((1 - b1) * grad_sq).stop_fuse()
-        _update_preserve_dtype(momentum, old_m + new_m)
-        _update_preserve_dtype(value, old_v + new_v)
+        if not _dense_cpu_moments(grad, value, momentum, b0, b1):
+            old_m = (b0 * momentum).stop_fuse()
+            new_m = ((1 - b0) * grad).stop_fuse()
+            old_v = (b1 * value).stop_fuse()
+            new_v = ((1 - b1) * grad_sq).stop_fuse()
+            _update_preserve_dtype(momentum, old_m + new_m)
+            _update_preserve_dtype(value, old_v + new_v)
         momentum.stop_fuse()
         value.stop_fuse()
     else:

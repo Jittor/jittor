@@ -1753,7 +1753,10 @@ static PyObject* fast_grad_ctx_call(PyObject* self_obj, PyObject* args, PyObject
             PyObjHolder ctx(raw_ctx);
             return PyObject_CallOneArg(ctx.obj, func);
         }
-        return PyObject_CallOneArg(self->fallback, func);
+        PyObject* raw_ctx = PyObject_CallNoArgs(self->fallback);
+        if (!raw_ctx) return nullptr;
+        PyObjHolder ctx(raw_ctx);
+        return PyObject_CallOneArg(ctx.obj, func);
     } catch (const std::exception& error) {
         if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
         return nullptr;

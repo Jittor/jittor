@@ -4,6 +4,8 @@ Split out of ``optimizer_api`` by size. Helpers that stay there are reached
 through a call-time import of that module: ``optimizer_api`` imports this one,
 and an import at module level here would put both on an import-time cycle.
 """
+from contextlib import nullcontext
+
 import jittor as jt
 from types import GetSetDescriptorType
 from jittor.optim.algorithms.adam import adam_update
@@ -658,7 +660,12 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                         p.start_grad()
             continue
         step_capture.refuse("the per-parameter Adam update bakes its step count in")
-        with _optimizer_write_scope():
+        # A single unfused update uses the ordinary storage-preserving
+        # tensor writers. They order pending readers of each destination
+        # themselves, without draining unrelated graphs on every step.
+        single = (len(pg["params"]) == 1 and not step_capture.active()
+                  and not step_capture.tracing())
+        with nullcontext() if single else _optimizer_write_scope():
             for i, (p, g, v, m) in enumerate(zip(
                     pg["params"], grads, pg["values"], pg["m"])):
                 was_trainable = bool(p.requires_grad)
