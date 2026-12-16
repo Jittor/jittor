@@ -114,7 +114,7 @@ struct FusedOp final : Op {
     // as this op exists, so an eviction cannot free the context underneath a
     // running kernel; it is null when the context is not the cache's --
     // src/tests/test_op_relay.cc puts one on the stack.
-    FusedOpContext* context;
+    FusedOpContext* context = nullptr;
     shared_ptr<FusedOpContext> context_owner;
     // Bit k: this run reads `vars[k]` for the last time, so its CUDA kernel
     // loads it evict-first (StreamLoadPass) and it does not push out of the

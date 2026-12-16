@@ -191,20 +191,18 @@ struct ExecPlanCache {
     // Lock-free preliminary gate: returns true if the batch may be resident or
     // has already been seen once (so full key extraction + lookup should run).
     // Returns false on first observation of an unseen one-shot dynamic batch.
-    inline bool quick_should_probe(uint64_t qh, bool& seen_before) noexcept {
+    inline bool quick_should_probe(uint64_t qh) noexcept {
         const uint64_t sh = qh ? qh : 1ULL;
-        const bool maybe_res = bloom_may_contain(sh);
+        if (bloom_may_contain(sh)) return true;
         const size_t set = (size_t)((sh >> 12) & (kQuickSets - 1));
         if (quick_seen0[set].load(std::memory_order_relaxed) == sh
                 || quick_seen1[set].load(std::memory_order_relaxed) == sh) {
-            seen_before = true;
             return true;
         }
-        seen_before = false;
         uint32_t w = quick_way[set].fetch_add(1, std::memory_order_relaxed) & 1u;
         if (w == 0) quick_seen0[set].store(sh, std::memory_order_relaxed);
         else quick_seen1[set].store(sh, std::memory_order_relaxed);
-        return maybe_res;
+        return false;
     }
 
     static ExecPlanCache& instance() {
@@ -261,9 +259,15 @@ struct ExecPlanCache {
     }
 
     void rehash_unlocked(size_t new_cap) {
-        buckets.assign(new_cap, Bucket{0, kEmpty});
-        for (int32_t i = 0; i < (int32_t)entries.size(); ++i)
-            insert_bucket_unlocked(entries[i].hash, i);
+        vector<Bucket> new_buckets(new_cap, Bucket{0, kEmpty});
+        const size_t mask = new_cap - 1;
+        for (int32_t i = 0; i < (int32_t)entries.size(); ++i) {
+            size_t pos = (size_t)entries[i].hash & mask;
+            while (new_buckets[pos].idx != kEmpty) pos = (pos + 1) & mask;
+            new_buckets[pos].hash = entries[i].hash;
+            new_buckets[pos].idx = i;
+        }
+        buckets.swap(new_buckets);
     }
 
     void erase_bucket_unlocked(uint64_t h, int32_t idx) noexcept {
@@ -309,7 +313,7 @@ struct ExecPlanCache {
         entries.pop_back();
     }
 
-    void shrink_tables_if_oversized_unlocked() {
+    void shrink_tables_if_oversized_unlocked() noexcept {
         if (entries.empty()) {
             vector<Entry>().swap(entries);
             vector<Bucket>().swap(buckets);
@@ -320,15 +324,32 @@ struct ExecPlanCache {
         if (buckets.size() > 128 && entries.size() * 8 < buckets.size()) {
             size_t new_cap = 64;
             while (entries.size() * 2 > new_cap) new_cap *= 2;
-            vector<Bucket>().swap(buckets);
-            rehash_unlocked(new_cap);
-            entries.shrink_to_fit();
+            try {
+                rehash_unlocked(new_cap);
+                entries.shrink_to_fit();
+            } catch (const std::bad_alloc&) {
+                // Optional compaction failed: retain existing valid table intact.
+            }
+            bloom_rebuild_unlocked();
+        }
+    }
+
+    void enforce_limits_unlocked() noexcept {
+        const size_t limit = max_entries();
+        bool evicted = false;
+        while (!entries.empty()
+                && (entries.size() > limit || effective_bytes_unlocked() > kMaxPlanCacheBytes)) {
+            evict_lru_one_unlocked();
+            evicted = true;
+        }
+        if (evicted) {
+            shrink_tables_if_oversized_unlocked();
             bloom_rebuild_unlocked();
         }
     }
 
     shared_ptr<CachedExecPlan> lookup(
-            const ExecPlanKey& key, uint64_t h, bool quick_seen_before, bool& admit_on_miss) {
+            const ExecPlanKey& key, uint64_t h, bool& admit_on_miss) {
         std::lock_guard<std::mutex> lock(mu);
         int32_t idx = find_index_unlocked(key, h);
         if (idx != kEmpty) {
@@ -336,9 +357,11 @@ struct ExecPlanCache {
             admit_on_miss = false;
             return entries[idx].plan;
         }
+        // Strictly require observing the exact full-key hash twice before admission
+        // so ambiguous quick hashes can never admit one-shot scans or evict hot plans.
         const uint64_t sh = h ? h : 1ULL;
         SeenSet& st = seen[(size_t)(sh >> 16) & (kSeenSets - 1)];
-        if (quick_seen_before || st.h0 == sh || st.h1 == sh) {
+        if (st.h0 == sh || st.h1 == sh) {
             admit_on_miss = true;
         } else {
             if (st.next_way == 0) st.h0 = sh;
@@ -364,9 +387,7 @@ struct ExecPlanCache {
             total_bytes += bytes;
             touch_unlocked(idx);
             bloom_add_unlocked(qh);
-            while (entries.size() > limit
-                    || (entries.size() > 1 && effective_bytes_unlocked() > kMaxPlanCacheBytes))
-                evict_lru_one_unlocked();
+            enforce_limits_unlocked();
             return;
         }
         while (!entries.empty()
@@ -389,6 +410,8 @@ struct ExecPlanCache {
         insert_bucket_unlocked(h, idx);
         push_front_unlocked(idx);
         bloom_add_unlocked(qh);
+        // Enforce strict byte cap AFTER entries.push_back() capacity growth too.
+        enforce_limits_unlocked();
     }
 
     void account_inline_kernel_bytes(
@@ -415,29 +438,12 @@ struct ExecPlanCache {
         size_t adj_old = old_bytes <= cur ? old_bytes : cur;
         entries[found].bytes = cur - adj_old + new_bytes;
         total_bytes = total_bytes - adj_old + new_bytes;
-        const size_t limit = max_entries();
-        while (!entries.empty()
-                && (entries.size() > limit || effective_bytes_unlocked() > kMaxPlanCacheBytes)) {
-            if (entries.size() == 1 && effective_bytes_unlocked() <= kMaxPlanCacheBytes) break;
-            evict_lru_one_unlocked();
-        }
-        shrink_tables_if_oversized_unlocked();
+        enforce_limits_unlocked();
     }
 
     void trim_to_limits() {
         std::lock_guard<std::mutex> lock(mu);
-        const size_t limit = max_entries();
-        bool evicted = false;
-        while (!entries.empty()
-                && (entries.size() > limit
-                    || (entries.size() > 1 && effective_bytes_unlocked() > kMaxPlanCacheBytes))) {
-            evict_lru_one_unlocked();
-            evicted = true;
-        }
-        if (evicted) {
-            shrink_tables_if_oversized_unlocked();
-            bloom_rebuild_unlocked();
-        }
+        enforce_limits_unlocked();
     }
 
     pair<size_t, size_t> stats() {
@@ -498,7 +504,7 @@ static inline bool verify_order_and_sizes(
     return true;
 }
 
-static inline uint64_t compute_quick_plan_hash(const ExecPlan& plan) noexcept {
+static inline uint64_t compute_quick_plan_hash(const ExecPlan& plan, int64 tt) noexcept {
     const auto& ops = plan.ops;
     const auto& all_vars = plan.all_vars;
     const int op_num = plan.op_num;
@@ -536,6 +542,33 @@ static inline uint64_t compute_quick_plan_hash(const ExecPlan& plan) noexcept {
             | ((uint64_t)(v->shape.size() & 0x1fu) << 3);
         acc = (acc << 8) ^ vf ^ (acc >> 56);
         if ((i & 7) == 7) { mix(acc); acc = 0; }
+    }
+    if (acc) mix(acc);
+    // Fold canonical input wiring (internal batch indices + small stack table for
+    // canonical external-input aliasing) so alias-only scans get distinct quick hashes.
+    Var* ext_seen[16];
+    int ext_cnt = 0;
+    acc = 0;
+    const size_t n_in = plan.op_inputs.size();
+    for (size_t k = 0; k < n_in; ++k) {
+        Var* v = plan.op_inputs[k].first;
+        const uint64_t is_ctrl = plan.op_inputs[k].second < 0 ? 1ULL : 0ULL;
+        uint64_t enc = 0;
+        if (v->tflag == tt) {
+            enc = ((uint64_t)(uint32_t)v->batch_index_at(tt) << 2) | (is_ctrl << 1);
+        } else {
+            int eid = -1;
+            for (int e = 0; e < ext_cnt; ++e) {
+                if (ext_seen[e] == v) { eid = e; break; }
+            }
+            if (eid < 0) {
+                if (ext_cnt < 16) { eid = ext_cnt; ext_seen[ext_cnt++] = v; }
+                else eid = 16;
+            }
+            enc = ((uint64_t)(uint32_t)eid << 2) | (is_ctrl << 1) | 1ULL;
+        }
+        acc = (acc * 1315423911ULL) ^ (enc + 0x9e3779b9ULL);
+        if ((k & 7) == 7) { mix(acc); acc = 0; }
     }
     if (acc) mix(acc);
     h ^= h >> 47;
@@ -1309,9 +1342,8 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
     uint64_t plan_quick_hash = 0;
     uint64_t plan_key_hash = 0;
     if (plan_cache_eligible) {
-        plan_quick_hash = compute_quick_plan_hash(plan);
-        bool quick_seen_before = false;
-        if (!ExecPlanCache::instance().quick_should_probe(plan_quick_hash, quick_seen_before)) {
+        plan_quick_hash = compute_quick_plan_hash(plan, tt);
+        if (!ExecPlanCache::instance().quick_should_probe(plan_quick_hash)) {
             g_plan_misses.fetch_add(1, std::memory_order_relaxed);
         } else {
             try {
@@ -1320,7 +1352,7 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
                     edges_prebuilt = true;
                     plan_key_hash = hash_exec_plan_key(scratch.key_scratch);
                     auto hit = ExecPlanCache::instance().lookup(
-                        scratch.key_scratch, plan_key_hash, quick_seen_before, plan_cache_admit);
+                        scratch.key_scratch, plan_key_hash, plan_cache_admit);
                     if (hit && verify_order_and_sizes(*hit, ops, all_vars)) {
                         g_plan_hits.fetch_add(1, std::memory_order_relaxed);
                         // Replay exact count_fuse flag side-effects.

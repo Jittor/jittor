@@ -62,7 +62,7 @@ def _run_parity(fn, rtol=1e-5, atol=1e-5):
     ref = fn()
     jt.core._exec_plan_cache_set_config(1, 512, 2048)
     jt.core._exec_plan_cache_clear()
-    outs = [fn(), fn(), fn()]
+    outs = [fn(), fn(), fn(), fn()]
     for out in outs:
         if isinstance(ref, (list, tuple)):
             for r, o in zip(ref, out):
@@ -100,7 +100,7 @@ class TestStructuredExecPlanCache(JittorTestCase):
             return out.numpy()
 
         # Different shapes sharing the exact same rank & shape-equality classes
-        shapes = [(64, 64), (72, 80), (80, 96), (96, 72), (68, 84), (76, 88)]
+        shapes = [(64, 64), (72, 80), (80, 96), (96, 72), (68, 84), (76, 88), (60, 76)]
         refs = []
         jt.core._exec_plan_cache_set_config(0, 512, 2048)
         for i, sh in enumerate(shapes):
@@ -113,8 +113,8 @@ class TestStructuredExecPlanCache(JittorTestCase):
             outs.append(run_step(_randn(100 + i, *sh), _randn(200 + i, 1, sh[1])))
 
         st = _stats()
-        # 2-hit admission: 1st miss records hash, 2nd miss admits plan, 3rd..Nth hit
-        self.assertGreaterEqual(st["plan_hits"], len(shapes) - 2)
+        # Quick prefilter + exact full-hash admission: 1st quick miss, 2nd exact seen, 3rd admit, 4th..Nth hit
+        self.assertGreaterEqual(st["plan_hits"], len(shapes) - 3)
         self.assertGreater(st["seg_wire_hits"], 0)
         self.assertGreater(st["seg_kernel_inline_hits"], 0)
         for r, o in zip(refs, outs):
@@ -134,13 +134,13 @@ class TestStructuredExecPlanCache(JittorTestCase):
 
         refs = []
         jt.core._exec_plan_cache_set_config(0, 512, 2048)
-        for i, sh in enumerate([(6, 10), (8, 12), (7, 9)]):
+        for i, sh in enumerate([(6, 10), (8, 12), (7, 9), (9, 11)]):
             refs.append(step(300 + i, sh))
 
         jt.core._exec_plan_cache_set_config(1, 512, 2048)
         jt.core._exec_plan_cache_clear()
         outs = []
-        for i, sh in enumerate([(6, 10), (8, 12), (7, 9)]):
+        for i, sh in enumerate([(6, 10), (8, 12), (7, 9), (9, 11)]):
             outs.append(step(300 + i, sh))
 
         st = _stats()
@@ -501,13 +501,13 @@ _epc_mul3<<<_nb, 64>>>(@ARGS);
             jt.sync([z])
             return z
 
-        for _ in range(3):
+        for _ in range(4):
             run_hot()
         hits_before_scan = _stats()["plan_hits"]
         self.assertGreaterEqual(hits_before_scan, 1)
 
         # 3100 distinct one-shot stop_fuse topologies (12-bit patterns).
-        # 2-hit admission must keep one-shot scans from thrashing the hot plan!
+        # Admission filter must keep one-shot scans from thrashing the hot plan!
         expected = x_np + 12.0 * 0.25
         for pat in range(3100):
             z = x
@@ -519,15 +519,30 @@ _epc_mul3<<<_nb, 64>>>(@ARGS);
             if pat % 500 == 0 or pat == 3099:
                 np.testing.assert_allclose(z.numpy(), expected, rtol=1e-5, atol=1e-5)
 
-        # Verify scan resistance: hot plan still hits immediately after 3100 one-shot misses!
+        # Verify scan resistance after 3100 stop_fuse one-shot misses!
         hits_after_scan = _stats()["plan_hits"]
         run_hot()
         self.assertEqual(_stats()["plan_hits"], hits_after_scan + 1)
 
-        # Now repeat 150 distinct topologies (> plan_cap=64) twice each to exercise
+        # P1-2: External-input alias-pattern one-shot scan (1024 distinct bit patterns)
+        # sharing identical op counts/types/ranks/flags must NOT admit or evict hot plan!
+        y = jt.array(x_np * 0.5)
+        jt.sync([y])
+        entries_before_alias = _stats()["plan_entries"]
+        for pat in range(1024):
+            z = (x + y).stop_fuse()
+            for bit in range(10):
+                z = (z + (x if ((pat >> bit) & 1) else y)).stop_fuse()
+            jt.sync([z])
+        self.assertEqual(_stats()["plan_entries"], entries_before_alias)
+        hits_after_alias = _stats()["plan_hits"]
+        run_hot()
+        self.assertEqual(_stats()["plan_hits"], hits_after_alias + 1)
+
+        # Now repeat 120 distinct topologies (> plan_cap=64) 4x each to exercise
         # genuine bounded LRU eviction under admission.
-        for _rep in range(2):
-            for pat in range(150):
+        for _rep in range(4):
+            for pat in range(120):
                 z = x
                 for bit in range(12):
                     z = z + 0.25
@@ -617,7 +632,7 @@ _epc_mul3<<<_nb, 64>>>(@ARGS);
             a = jt.array(_randn(77, 4, 6))
             jt.sync([a])
             # Prime a valid cached CUDA plan first
-            for _ in range(3):
+            for _ in range(4):
                 ok = jt.nn.relu(a * 0.5 + 0.25)
                 jt.sync([ok])
             # Trigger an execution-time runtime error inside a CUDA graph
@@ -737,7 +752,7 @@ _epc_p22<<<_nb, 64>>>(@ARGS);
         jt.core._exec_plan_cache_set_config(1, 64, 128)
         jt.core._exec_plan_cache_clear()
         for pat in range(12):
-            for _rep in range(3):
+            for _rep in range(4):
                 z = x
                 for bit in range(5):
                     z = z + 0.1
@@ -752,18 +767,44 @@ _epc_p22<<<_nb, 64>>>(@ARGS);
         self.assertLessEqual(st_after["plan_entries"], 1)
         self.assertLessEqual(st_after["seg_kernel_entries"], 1)
 
-        # P1-1: Verify high-segment plans stay strictly <= 32 MiB including inline CachedSegmentKernels
+        # P2-1: Verify inline CachedSegmentKernel population visibly increases plan_bytes
         jt.core._exec_plan_cache_set_config(1, 512, 16)
         jt.core._exec_plan_cache_clear()
-        for p_idx in range(32):
+        with jt.flag_scope(jit_tier="0"):
             for _rep in range(3):
                 z = x
-                for s_idx in range(40):
-                    z = (z * 0.99 + 0.01).stop_fuse() if (s_idx != p_idx % 40) else (z + 0.02).stop_fuse()
+                for _s in range(24):
+                    z = (z * 0.99 + 0.01).stop_fuse()
                 jt.sync([z])
-        st_mem = _stats()
-        self.assertLessEqual(st_mem["plan_bytes"], 32 * 1024 * 1024)
-        self.assertGreater(st_mem["plan_bytes"], 0)
+        bytes_tier0 = _stats()["plan_bytes"]
+        self.assertGreater(bytes_tier0, 0)
+        with jt.flag_scope(jit_tier="1"):
+            z = x
+            for _s in range(24):
+                z = (z * 0.99 + 0.01).stop_fuse()
+            jt.sync([z])
+        bytes_tier1 = _stats()["plan_bytes"]
+        self.assertGreater(bytes_tier1, bytes_tier0)
+
+        # P1-3: Boundary-crossing 32 MiB byte-cap stress (256x296 + 355 stopped unary plans
+        # varying fuse_op_limit) must never exceed 33,554,432 bytes even across vector growth!
+        if not jt.flags.use_cuda:
+            jt.core._exec_plan_cache_set_config(1, 512, 16)
+            jt.core._exec_plan_cache_clear()
+            with jt.flag_scope(jit_tier="0"):
+                for p_idx in range(260):
+                    n_segs = 296 if p_idx < 256 else 355
+                    with jt.flag_scope(fuse_op_limit=4 + p_idx):
+                        for _rep in range(3):
+                            z = x
+                            for _s in range(n_segs):
+                                z = (z + 0.01).stop_fuse()
+                            jt.sync([z])
+                    st_b = _stats()
+                    self.assertLessEqual(
+                        st_b["plan_bytes"], 32 * 1024 * 1024,
+                        f"plan_bytes {st_b['plan_bytes']} exceeded 32 MiB at p_idx={p_idx}",
+                    )
 
 
 instantiate_device_type_tests(TestStructuredExecPlanCache, globals())

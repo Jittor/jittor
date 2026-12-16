@@ -106,8 +106,10 @@ static void update_ops_impl(FusedOp& fop, bool build_edges) {
     if (!fop.loop_options_merged.empty()) fop.loop_options_merged.clear();
     if (!fop.loop_options_tuned.empty()) fop.loop_options_tuned.clear();
     fop.loop_options = fop.loop_options_origin = nullptr;
-    fop.context_owner.reset();
-    fop.context = nullptr;
+    if (fop.context_owner) {
+        fop.context_owner.reset();
+        fop.context = nullptr;
+    }
     fop.streamed_inputs = 0;
 
     fop._inputs.clear();
@@ -674,9 +676,15 @@ struct FusedKernelCache {
     }
 
     void rehash_unlocked(size_t new_cap) {
-        buckets.assign(new_cap, Bucket{0, kEmpty});
-        for (int32_t i = 0; i < (int32_t)entries.size(); ++i)
-            insert_bucket_unlocked(entries[i].hash, i);
+        vector<Bucket> new_buckets(new_cap, Bucket{0, kEmpty});
+        const size_t mask = new_cap - 1;
+        for (int32_t i = 0; i < (int32_t)entries.size(); ++i) {
+            size_t pos = (size_t)entries[i].hash & mask;
+            while (new_buckets[pos].idx != kEmpty) pos = (pos + 1) & mask;
+            new_buckets[pos].hash = entries[i].hash;
+            new_buckets[pos].idx = i;
+        }
+        buckets.swap(new_buckets);
     }
 
     void erase_bucket_unlocked(uint64_t h, int32_t idx) noexcept {
@@ -738,7 +746,7 @@ struct FusedKernelCache {
             + (buckets.capacity() ? buckets.capacity() * sizeof(Bucket) + 32u : 0u);
     }
 
-    void shrink_tables_if_oversized_unlocked() {
+    void shrink_tables_if_oversized_unlocked() noexcept {
         if (entries.empty()) {
             vector<Entry>().swap(entries);
             vector<Bucket>().swap(buckets);
@@ -748,10 +756,25 @@ struct FusedKernelCache {
         if (buckets.size() > 256 && entries.size() * 8 < buckets.size()) {
             size_t new_cap = 128;
             while (entries.size() * 2 > new_cap) new_cap *= 2;
-            vector<Bucket>().swap(buckets);
-            rehash_unlocked(new_cap);
-            entries.shrink_to_fit();
+            try {
+                rehash_unlocked(new_cap);
+                entries.shrink_to_fit();
+            } catch (const std::bad_alloc&) {
+                // Optional compaction failed: retain existing valid table intact.
+            }
         }
+    }
+
+    void enforce_limits_unlocked() noexcept {
+        const size_t limit = max_entries();
+        bool evicted = false;
+        while (!entries.empty()
+                && (entries.size() > limit
+                    || effective_bytes_unlocked() > kMaxFusedKernelCacheBytes)) {
+            evict_lru_one_unlocked();
+            evicted = true;
+        }
+        if (evicted) shrink_tables_if_oversized_unlocked();
     }
 
     void insert(const FusedKernelKey& key_in, uint64_t h, const shared_ptr<FusedOpContext>& ctx) {
@@ -767,9 +790,7 @@ struct FusedKernelCache {
         if (idx != kEmpty) {
             entries[idx].ctx_weak = ctx;
             touch_unlocked(idx);
-            while (entries.size() > limit
-                    || (entries.size() > 1 && effective_bytes_unlocked() > kMaxFusedKernelCacheBytes))
-                evict_lru_one_unlocked();
+            enforce_limits_unlocked();
             return;
         }
         while (!entries.empty()
@@ -791,19 +812,13 @@ struct FusedKernelCache {
         total_bytes += bytes;
         insert_bucket_unlocked(h, idx);
         push_front_unlocked(idx);
+        // Enforce strict cap AFTER entries.push_back() capacity growth too.
+        enforce_limits_unlocked();
     }
 
     void trim_to_limits() {
         std::lock_guard<std::mutex> lock(mu);
-        const size_t limit = max_entries();
-        bool evicted = false;
-        while (!entries.empty()
-                && (entries.size() > limit
-                    || (entries.size() > 1 && effective_bytes_unlocked() > kMaxFusedKernelCacheBytes))) {
-            evict_lru_one_unlocked();
-            evicted = true;
-        }
-        if (evicted) shrink_tables_if_oversized_unlocked();
+        enforce_limits_unlocked();
     }
 
     size_t size() {
