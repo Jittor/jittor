@@ -683,7 +683,8 @@ class TestFSDP2Compat(unittest.TestCase):
         self.assertEqual(optimizer.param_groups[0]["_torch_steps"], [1, 0])
         jt.sync_all(True)
 
-    def test_unresharded_full_grad_is_visible_and_controls_step(self):
+    @mock.patch.object(fsdp_grad_sync.common, "_world_size", return_value=2)
+    def test_unresharded_full_grad_is_visible_and_controls_step(self, _world_size):
         fsdp, state, entries, full = self._fake_fsdp_state(([1.0, 2.0],))
         state.true_fsdp_unsharded = True
         fsdp._mark_fsdp_param_var(full[0], state, entries[0], "full")

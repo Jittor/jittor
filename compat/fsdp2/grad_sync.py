@@ -108,7 +108,7 @@ def _visible_full_grads_from_shards(state):
                 (int(state.true_fsdp_flat_shard_numel) - real_numel,),
                 dtype=state.true_fsdp_flat_shard.dtype))
         local_flat = parts[0] if len(parts) == 1 else jt.concat(parts, dim=0)
-        full_flat = local_flat if common._world_size() <= 1 else common._all_gather_shards(local_flat, getattr(state, "shard_group", None))
+        full_flat = local_flat if state.true_fsdp_world_size <= 1 else common._all_gather_shards(local_flat, getattr(state, "shard_group", None))
         return [
             common._slice_flat(full_flat, entry.flat_offset, entry.numel).reshape(entry.shape)
             if used else None
@@ -120,7 +120,7 @@ def _visible_full_grads_from_shards(state):
             out.append(None)
             continue
         local = getattr(entry.shard, "_torch_grad")
-        gathered = local if common._world_size() <= 1 else common._all_gather_shards(local, getattr(state, "shard_group", None))
+        gathered = local if state.true_fsdp_world_size <= 1 else common._all_gather_shards(local, getattr(state, "shard_group", None))
         gathered = common._slice_flat(common._flatten_var(gathered), 0, entry.numel)
         out.append(gathered.reshape(entry.shape))
     return out
