@@ -56,7 +56,7 @@ def _stats():
 
 
 def _run_parity(fn, rtol=1e-5, atol=1e-5):
-    """Run `fn()` with cache OFF and ON (3x under 2-hit admission to exercise actual plan hit)."""
+    """Run `fn()` with cache OFF and ON (4x: quick prefilter -> exact seen -> admit -> plan hit)."""
     jt.core._exec_plan_cache_set_config(0, 512, 2048)
     jt.core._exec_plan_cache_clear()
     ref = fn()
@@ -493,7 +493,7 @@ _epc_mul3<<<_nb, 64>>>(@ARGS);
         x = jt.array(x_np)
         jt.sync([x])
 
-        # First prime one hot repeated graph (3 runs: seen -> admitted -> hit)
+        # First prime one hot repeated graph (4 runs: quick prefilter -> exact seen -> admit -> hit)
         def run_hot():
             z = x
             for _ in range(5):
@@ -786,8 +786,9 @@ _epc_p22<<<_nb, 64>>>(@ARGS);
         bytes_tier1 = _stats()["plan_bytes"]
         self.assertGreater(bytes_tier1, bytes_tier0)
 
-        # P1-3: Boundary-crossing 32 MiB byte-cap stress (256x296 + 355 stopped unary plans
-        # varying fuse_op_limit) must never exceed 33,554,432 bytes even across vector growth!
+        # P1-3: Exact boundary-crossing 32 MiB byte-cap stress (256x296 + 355 stopped unary
+        # jt.sin plans varying fuse_op_limit) exercises the 256->512 vector-capacity growth
+        # right at the 32 MiB boundary and must never exceed 33,554,432 bytes!
         if not jt.flags.use_cuda:
             jt.core._exec_plan_cache_set_config(1, 512, 16)
             jt.core._exec_plan_cache_clear()
@@ -798,9 +799,11 @@ _epc_p22<<<_nb, 64>>>(@ARGS);
                         for _rep in range(3):
                             z = x
                             for _s in range(n_segs):
-                                z = (z + 0.01).stop_fuse()
+                                z = jt.sin(z).stop_fuse()
                             jt.sync([z])
                     st_b = _stats()
+                    if p_idx == 255:
+                        self.assertEqual(st_b["plan_entries"], 256)
                     self.assertLessEqual(
                         st_b["plan_bytes"], 32 * 1024 * 1024,
                         f"plan_bytes {st_b['plan_bytes']} exceeded 32 MiB at p_idx={p_idx}",

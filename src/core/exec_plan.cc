@@ -126,13 +126,16 @@ struct ExecPlanCache {
     size_t total_bytes = 0;
 
     // Lock-free preliminary filter (P1-4):
-    // - `resident_bloom` (4096 bits = 512 B): marks quick hashes currently resident
-    //   in `entries` so hot plans hit immediately even after thousands of one-shot scans.
+    // - `resident_bloom` (8192 bits = 1 KiB, 3 hashes): marks quick hashes currently
+    //   resident in `entries` so hot plans hit immediately even after thousands of
+    //   one-shot scans; periodically rebuilt from `entries` after bounded evictions
+    //   so stale evicted bits never saturate the filter.
     // - `quick_seen` (1024 x 2-way atomic relaxed slots = 16 KB): rejects first-seen
     //   one-shot dynamic graphs BEFORE full ExecPlanKey extraction or mutex locking.
-    static constexpr size_t kBloomWords = 64;
+    static constexpr size_t kBloomWords = 128;
     static constexpr size_t kBloomBits = kBloomWords * 64;
     std::atomic<uint64_t> resident_bloom[kBloomWords];
+    uint64_t evictions_since_bloom_rebuild = 0;
 
     static constexpr size_t kQuickSets = 1024;
     std::atomic<uint64_t> quick_seen0[kQuickSets];
@@ -168,24 +171,47 @@ struct ExecPlanCache {
         if (!qh) return;
         const size_t b0 = (size_t)(qh & (kBloomBits - 1));
         const size_t b1 = (size_t)((qh >> 17) & (kBloomBits - 1));
+        const size_t b2 = (size_t)((qh >> 35) & (kBloomBits - 1));
         resident_bloom[b0 >> 6].fetch_or(1ULL << (b0 & 63), std::memory_order_relaxed);
         resident_bloom[b1 >> 6].fetch_or(1ULL << (b1 & 63), std::memory_order_relaxed);
+        resident_bloom[b2 >> 6].fetch_or(1ULL << (b2 & 63), std::memory_order_relaxed);
     }
 
     inline void bloom_rebuild_unlocked() noexcept {
+        uint64_t tmp[kBloomWords] = {};
+        for (const auto& e : entries) {
+            const uint64_t qh = e.plan->quick_hash;
+            if (!qh) continue;
+            const size_t b0 = (size_t)(qh & (kBloomBits - 1));
+            const size_t b1 = (size_t)((qh >> 17) & (kBloomBits - 1));
+            const size_t b2 = (size_t)((qh >> 35) & (kBloomBits - 1));
+            tmp[b0 >> 6] |= (1ULL << (b0 & 63));
+            tmp[b1 >> 6] |= (1ULL << (b1 & 63));
+            tmp[b2 >> 6] |= (1ULL << (b2 & 63));
+        }
         for (size_t i = 0; i < kBloomWords; ++i)
-            resident_bloom[i].store(0, std::memory_order_relaxed);
-        for (const auto& e : entries)
-            bloom_add_unlocked(e.plan->quick_hash);
+            resident_bloom[i].store(tmp[i], std::memory_order_relaxed);
+        evictions_since_bloom_rebuild = 0;
+    }
+
+    inline void maybe_rebuild_bloom_unlocked() noexcept {
+        if (evictions_since_bloom_rebuild == 0) return;
+        const size_t lim = max_entries();
+        const size_t thresh = std::min<size_t>(64u, std::max<size_t>(16u, lim / 4u));
+        if (entries.empty() || evictions_since_bloom_rebuild >= thresh)
+            bloom_rebuild_unlocked();
     }
 
     inline bool bloom_may_contain(uint64_t qh) const noexcept {
         const size_t b0 = (size_t)(qh & (kBloomBits - 1));
-        const size_t b1 = (size_t)((qh >> 17) & (kBloomBits - 1));
         const uint64_t w0 = resident_bloom[b0 >> 6].load(std::memory_order_relaxed);
         if ((w0 & (1ULL << (b0 & 63))) == 0) return false;
+        const size_t b1 = (size_t)((qh >> 17) & (kBloomBits - 1));
         const uint64_t w1 = resident_bloom[b1 >> 6].load(std::memory_order_relaxed);
-        return (w1 & (1ULL << (b1 & 63))) != 0;
+        if ((w1 & (1ULL << (b1 & 63))) == 0) return false;
+        const size_t b2 = (size_t)((qh >> 35) & (kBloomBits - 1));
+        const uint64_t w2 = resident_bloom[b2 >> 6].load(std::memory_order_relaxed);
+        return (w2 & (1ULL << (b2 & 63))) != 0;
     }
 
     // Lock-free preliminary gate: returns true if the batch may be resident or
@@ -311,6 +337,7 @@ struct ExecPlanCache {
             update_bucket_idx_unlocked(entries[victim].hash, last, victim);
         }
         entries.pop_back();
+        ++evictions_since_bloom_rebuild;
     }
 
     void shrink_tables_if_oversized_unlocked() noexcept {
@@ -345,6 +372,8 @@ struct ExecPlanCache {
         if (evicted) {
             shrink_tables_if_oversized_unlocked();
             bloom_rebuild_unlocked();
+        } else {
+            maybe_rebuild_bloom_unlocked();
         }
     }
 
@@ -403,7 +432,11 @@ struct ExecPlanCache {
             while (!entries.empty() && effective_bytes_unlocked() + bytes > kMaxPlanCacheBytes)
                 evict_lru_one_unlocked();
         }
-        if (effective_bytes_unlocked() + bytes > kMaxPlanCacheBytes) return;
+        if (effective_bytes_unlocked() + bytes > kMaxPlanCacheBytes) {
+            shrink_tables_if_oversized_unlocked();
+            maybe_rebuild_bloom_unlocked();
+            return;
+        }
         idx = (int32_t)entries.size();
         entries.push_back(Entry{std::move(plan), h, bytes, -1, -1});
         total_bytes += bytes;
@@ -460,6 +493,7 @@ struct ExecPlanCache {
         std::memset(seen, 0, sizeof(seen));
         for (size_t i = 0; i < kBloomWords; ++i)
             resident_bloom[i].store(0, std::memory_order_relaxed);
+        evictions_since_bloom_rebuild = 0;
         for (size_t i = 0; i < kQuickSets; ++i) {
             quick_seen0[i].store(0, std::memory_order_relaxed);
             quick_seen1[i].store(0, std::memory_order_relaxed);
