@@ -47,7 +47,7 @@ __global__ void k_gemv_16f(
 
     #pragma unroll 4
     for (int64_t idx = lane; idx < K8; idx += 32) {
-        int4 bv = __ldg(b_row + idx);
+        int4 bv = __ldcs(b_row + idx);
         float b0, b1, b2, b3, b4, b5, b6, b7;
         unpack_pair_16f<IS_BF16>(static_cast<uint32_t>(bv.x), b0, b1);
         unpack_pair_16f<IS_BF16>(static_cast<uint32_t>(bv.y), b2, b3);
@@ -169,23 +169,113 @@ __global__ void k_gemv_16f_m1_2w(
     }
 }
 
+// Multi-warp-per-row streaming-weight (__ldcs) GEMV for M=1..4.
+// Each block processes 1 output row with WARPS_PER_ROW warps (128 or 256
+// threads) cooperating across K8 with zero inner-loop __syncthreads().
+// Streaming weights via __ldcs avoids L1 pollution so activations (__ldg)
+// stay L1/L2 resident without dynamic shared memory limits (works for any K).
+template <bool IS_BF16, bool OUT_F32, bool HAS_BIAS, int M_CONST, int WARPS_PER_ROW>
+__global__ void k_gemv_16f_mw(
+    const int4* __restrict__ a,
+    const int4* __restrict__ b,
+    const void* __restrict__ bias,
+    void* __restrict__ c,
+    int64_t N,
+    int64_t K8
+) {
+    __shared__ float s_red[WARPS_PER_ROW * M_CONST];
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    if (row >= N) return;
+
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int4* b_row = b + row * K8;
+
+    float acc[M_CONST];
+    #pragma unroll
+    for (int m = 0; m < M_CONST; ++m) acc[m] = 0.0f;
+
+    constexpr int STRIDE = WARPS_PER_ROW * 32;
+    #pragma unroll 2
+    for (int64_t idx = static_cast<int64_t>(wid) * 32 + lane; idx < K8; idx += STRIDE) {
+        int4 bv = __ldcs(b_row + idx);
+        float b0, b1, b2, b3, b4, b5, b6, b7;
+        unpack_pair_16f<IS_BF16>(static_cast<uint32_t>(bv.x), b0, b1);
+        unpack_pair_16f<IS_BF16>(static_cast<uint32_t>(bv.y), b2, b3);
+        unpack_pair_16f<IS_BF16>(static_cast<uint32_t>(bv.z), b4, b5);
+        unpack_pair_16f<IS_BF16>(static_cast<uint32_t>(bv.w), b6, b7);
+
+        #pragma unroll
+        for (int m = 0; m < M_CONST; ++m) {
+            int4 av = __ldg(a + static_cast<int64_t>(m) * K8 + idx);
+            float a0, a1, a2, a3, a4, a5, a6, a7;
+            unpack_pair_16f<IS_BF16>(static_cast<uint32_t>(av.x), a0, a1);
+            unpack_pair_16f<IS_BF16>(static_cast<uint32_t>(av.y), a2, a3);
+            unpack_pair_16f<IS_BF16>(static_cast<uint32_t>(av.z), a4, a5);
+            unpack_pair_16f<IS_BF16>(static_cast<uint32_t>(av.w), a6, a7);
+            acc[m] = ::fmaf(a0, b0, acc[m]);
+            acc[m] = ::fmaf(a1, b1, acc[m]);
+            acc[m] = ::fmaf(a2, b2, acc[m]);
+            acc[m] = ::fmaf(a3, b3, acc[m]);
+            acc[m] = ::fmaf(a4, b4, acc[m]);
+            acc[m] = ::fmaf(a5, b5, acc[m]);
+            acc[m] = ::fmaf(a6, b6, acc[m]);
+            acc[m] = ::fmaf(a7, b7, acc[m]);
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < M_CONST; ++m) {
+        float v = acc[m];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            v += __shfl_down_sync(0xffffffffU, v, off);
+        }
+        if (lane == 0) {
+            s_red[wid * M_CONST + m] = v;
+        }
+    }
+    __syncthreads();
+
+    if (wid == 0 && lane < M_CONST) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < WARPS_PER_ROW; ++w) {
+            sum += s_red[w * M_CONST + lane];
+        }
+        if constexpr (HAS_BIAS) {
+            uint16_t raw = __ldg(static_cast<const uint16_t*>(bias) + row);
+            sum += IS_BF16 ? bf16_bits_to_f32(raw) : fp16_bits_to_f32(raw);
+        }
+        int64_t out_idx = static_cast<int64_t>(lane) * N + row;
+        if constexpr (OUT_F32) {
+            static_cast<float*>(c)[out_idx] = sum;
+        } else if constexpr (IS_BF16) {
+            static_cast<uint16_t*>(c)[out_idx] = f32_to_bf16_bits(sum);
+        } else {
+            static_cast<uint16_t*>(c)[out_idx] = f32_to_fp16_bits(sum);
+        }
+    }
+}
+
 template <bool IS_BF16, bool OUT_F32, bool HAS_BIAS, int M_CONST>
 void launch_gemv_16f_m(
     const void* a, const void* b, const void* bias, void* c,
     int64_t N, int64_t K8, cudaStream_t stream
 ) {
-    if constexpr (M_CONST == 1) {
-        // Use 2-warps/row split-K when N is small/medium AND K >= 2048 so
-        // each warp still performs >= 4 int4 loads to amortize __syncthreads.
-        if (N <= 2048 && K8 >= 256) {
-            constexpr int R = 2;
-            int blocks = static_cast<int>((N + R - 1) / R);
-            k_gemv_16f_m1_2w<IS_BF16, OUT_F32, HAS_BIAS, R><<<blocks, R * 64, 0, stream>>>(
-                static_cast<const int4*>(a), static_cast<const int4*>(b), bias, c, N, K8);
-            return;
-        }
-    }
-    if (N <= 1024) {
+    if (N >= 1024 && K8 >= 256) {
+        k_gemv_16f_mw<IS_BF16, OUT_F32, HAS_BIAS, M_CONST, 8><<<static_cast<int>(N), 256, 0, stream>>>(
+            static_cast<const int4*>(a), static_cast<const int4*>(b), bias, c, N, K8);
+    } else if (N >= 1024 && K8 >= 128) {
+        k_gemv_16f_mw<IS_BF16, OUT_F32, HAS_BIAS, M_CONST, 4><<<static_cast<int>(N), 128, 0, stream>>>(
+            static_cast<const int4*>(a), static_cast<const int4*>(b), bias, c, N, K8);
+    } else if (M_CONST == 1 && N <= 2048 && K8 >= 256) {
+        constexpr int R = 2;
+        int blocks = static_cast<int>((N + R - 1) / R);
+        k_gemv_16f_m1_2w<IS_BF16, OUT_F32, HAS_BIAS, R><<<blocks, R * 64, 0, stream>>>(
+            static_cast<const int4*>(a), static_cast<const int4*>(b), bias, c, N, K8);
+    } else if (N <= 1024) {
         constexpr int W = 2;
         int blocks = static_cast<int>((N + W - 1) / W);
         k_gemv_16f<IS_BF16, OUT_F32, HAS_BIAS, M_CONST, W><<<blocks, W * 32, 0, stream>>>(
