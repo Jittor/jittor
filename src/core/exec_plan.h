@@ -4,14 +4,218 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #pragma once
+#include <atomic>
+#include <cstring>
+#include <tuple>
 #include "core/common.h"
 #include "runtime/traversal_epoch.h"
 #include "runtime/backend.h"
 #include "runtime/node_index.h"
+#include "type/nano_vector.h"
 
 namespace jittor {
 
 struct VarPtrBatch;
+struct CachedSegmentKernel;
+
+EXTERN_LIB std::atomic<int> exec_plan_cache_enable;
+EXTERN_LIB std::atomic<int> exec_plan_cache_size;
+EXTERN_LIB std::atomic<int> fused_kernel_cache_size;
+
+// Exact, pointer-free structural signature of a planned batch (Phases 3-5 +
+// hold release schedule). Stores ONLY pure value descriptors and dense integer
+// indices -- ZERO Var*/Op*/Node*/VarHolder* or device pointers.
+struct PlanHeader {
+    uint32_t op_num = 0;
+    uint32_t var_num = 0;
+    uint32_t start_var_num = 0;
+    uint32_t op_inputs_size = 0;
+    uint32_t op_outputs_size = 0;
+    uint32_t consumers_size = 0;
+    uint32_t sibling_edges_size = 0;
+    int32_t fuse_op_limit = 0;
+    int32_t fuse_scalar_chains = 0;
+    int32_t fuse_tiny_op_limit = 0;
+    int32_t fuse_op_hard_limit = 0;
+    int32_t fuse_into_reduce = 0;
+    uint8_t backend = 0;
+    uint8_t uniform_backend = 1;
+    uint16_t pad = 0;
+
+    bool operator==(const PlanHeader& o) const noexcept {
+        return std::memcmp(this, &o, sizeof(PlanHeader)) == 0;
+    }
+};
+
+struct PlanOpDesc {
+    uint8_t op_type = 0;
+    uint8_t float32_precision = 0;
+    uint8_t op_backend = 0;
+    // bit0: order_low, bit1: order_high, bit2: is_optimizer_seg, bit3: op_scalar,
+    // bit4: inputs_empty, bit5: inputs_gt_2, bit6: two_in_bcast_prod, bit7: outputs_eq_1
+    uint8_t flags = 0;
+    int8_t op_scalar_rank = -1;
+    int8_t op_tiny_numel = 0;
+    uint16_t in_count = 0;
+    uint32_t reduce_mask = 0;
+    uint16_t out_count = 0;
+    uint16_t first_out_shape_class = 0;
+};
+
+struct PlanVarDesc {
+    int32_t producer_op_idx = -1;
+    // bit0: is_half, bit1: is_bool, bit2: stop_fuse, bit3: out_hint,
+    // bit4: force_fuse, bit5: is_kept, bit6: has_holder, bit7: fused_before,
+    // bit8: needed_by_bwd_active, bit9: outputs_ge_16, bit10: has_ext_data_cons,
+    // bit11: has_int_ctrl_cons, bit12: is_number_const, bit13: size_ge_16k,
+    // bit14: num_eq_0, bit15: num_le_1
+    uint16_t flags = 0;
+    uint8_t num_class = 0; // 0, 1..16, 17 (>16)
+    uint8_t rank = 0;
+    uint16_t shape_class = 0;
+    uint16_t consumers_count = 0;
+    uint16_t producer_out_slot = 0;
+    uint16_t pad = 0;
+};
+
+struct PlanSiblingEdge {
+    uint32_t op_i = 0;
+    uint32_t other_id = 0;
+    uint32_t var_props = 0;
+};
+
+struct ExecPlanKey {
+    PlanHeader hdr;
+    vector<PlanOpDesc> ops;
+    vector<PlanVarDesc> vars;
+    // Non-negative: (in_var_idx << 1) | is_control
+    // Strictly negative: -((ext_var_canonical_id << 1) | is_control) - 1
+    vector<int32_t> op_in_edges;
+    vector<int32_t> op_out_edges;
+    vector<uint32_t> consumers_edges;
+    vector<PlanSiblingEdge> sibling_edges;
+
+    bool operator==(const ExecPlanKey& o) const noexcept {
+        if (!(hdr == o.hdr)) return false;
+        if (ops.size() != o.ops.size()
+                || vars.size() != o.vars.size()
+                || op_in_edges.size() != o.op_in_edges.size()
+                || op_out_edges.size() != o.op_out_edges.size()
+                || consumers_edges.size() != o.consumers_edges.size()
+                || sibling_edges.size() != o.sibling_edges.size())
+            return false;
+        if (!ops.empty() && std::memcmp(ops.data(), o.ops.data(), ops.size() * sizeof(PlanOpDesc)) != 0)
+            return false;
+        if (!vars.empty() && std::memcmp(vars.data(), o.vars.data(), vars.size() * sizeof(PlanVarDesc)) != 0)
+            return false;
+        if (!op_in_edges.empty() && std::memcmp(op_in_edges.data(), o.op_in_edges.data(), op_in_edges.size() * sizeof(int32_t)) != 0)
+            return false;
+        if (!op_out_edges.empty() && std::memcmp(op_out_edges.data(), o.op_out_edges.data(), op_out_edges.size() * sizeof(int32_t)) != 0)
+            return false;
+        if (!consumers_edges.empty() && std::memcmp(consumers_edges.data(), o.consumers_edges.data(), consumers_edges.size() * sizeof(uint32_t)) != 0)
+            return false;
+        if (!sibling_edges.empty() && std::memcmp(sibling_edges.data(), o.sibling_edges.data(), sibling_edges.size() * sizeof(PlanSiblingEdge)) != 0)
+            return false;
+        return true;
+    }
+
+    static inline size_t vec_bytes(size_t cap, size_t elem_sz) noexcept {
+        return cap ? (cap * elem_sz + 32u) : 0u;
+    }
+
+    size_t approx_bytes() const noexcept {
+        return sizeof(ExecPlanKey)
+            + vec_bytes(ops.capacity(), sizeof(PlanOpDesc))
+            + vec_bytes(vars.capacity(), sizeof(PlanVarDesc))
+            + vec_bytes(op_in_edges.capacity(), sizeof(int32_t))
+            + vec_bytes(op_out_edges.capacity(), sizeof(int32_t))
+            + vec_bytes(consumers_edges.capacity(), sizeof(uint32_t))
+            + vec_bytes(sibling_edges.capacity(), sizeof(PlanSiblingEdge));
+    }
+};
+
+struct SegmentVarRef {
+    uint32_t edge_idx = 0; // flat index into plan.op_inputs (from_input=1) or plan.op_outputs (0)
+    uint8_t from_input = 0;
+    uint8_t var_type = 0;  // 0: input, 1: intermediate, 2: output
+};
+
+// Pure-index wiring template for one segment of a cached execution plan.
+// Allows `FusedOp::load_from_wire` to populate `ops`, `vars`, `_inputs`, and
+// `_outputs` in O(segment_size) with ZERO NodeIndex hash tables and ZERO edge
+// construction on kernel cache hits.
+struct CachedSegmentWire {
+    bool is_fused_segment = false;
+    int ll = 0;
+    int rr = 0;
+    vector<SegmentVarRef> vars_plan;
+    vector<uint32_t> input_edge_indices;
+    vector<uint32_t> output_edge_indices;
+    vector<uint32_t> all_out_edge_indices;
+    vector<std::tuple<uint,uint,uint,uint>> edges_plan;
+};
+
+struct SizeCmpCheck {
+    int a = 0;
+    int b = 0;
+    bool strict_gt = true;
+};
+
+// Immutable cached output of Phases 3-5 + hold-release schedule + per-segment
+// wiring templates. Holds ZERO Var*/Op*/Node*/VarHolder* or device pointers.
+struct CachedExecPlan {
+    ExecPlanKey key;
+    uint64_t hash = 0;
+    uint64_t quick_hash = 0;
+    size_t approx_bytes = 0;
+
+    vector<int> var_fused;
+    vector<int> queue;
+    vector<int> fuse_ops;
+    vector<int> range;
+
+    // Flattened CSR of `release_after[0 .. queue.size()-1]`
+    vector<int> release_after_flat;
+    vector<int> release_after_begin;
+
+    // Exact Phase 4 ordering verification predicates:
+    vector<int> id_sorted_ops;
+    vector<SizeCmpCheck> size_cmp_checks;
+
+    // Exact count_fuse flag side-effect replay lists:
+    vector<int> clear_force_fuse_vars;
+    vector<int> set_fused_before_vars;
+
+    // Immutable per-segment wiring templates (indexed by rid):
+    vector<CachedSegmentWire> seg_wires;
+
+    // Per-segment inline cached kernel handles (immutable CachedSegmentKernel
+    // holding only weak_ptr<FusedOpContext>, zero extra VRAM/lifetime).
+    mutable std::atomic_flag seg_kernel_lock = ATOMIC_FLAG_INIT;
+    vector<shared_ptr<const CachedSegmentKernel>> seg_kernels;
+    vector<size_t> seg_kernel_bytes;
+
+    shared_ptr<const CachedSegmentKernel> load_seg_kernel(size_t rid) const noexcept {
+        if (rid >= seg_kernels.size()) return nullptr;
+        while (seg_kernel_lock.test_and_set(std::memory_order_acquire)) {}
+        shared_ptr<const CachedSegmentKernel> res = seg_kernels[rid];
+        seg_kernel_lock.clear(std::memory_order_release);
+        return res;
+    }
+
+    // Swaps slot `rid` under `seg_kernel_lock` and returns {old_bytes, new_bytes}
+    // so callers update ExecPlanCache byte accounting AFTER releasing the spinlock.
+    pair<size_t, size_t> swap_seg_kernel(
+            size_t rid, shared_ptr<const CachedSegmentKernel> sk, size_t new_bytes) noexcept {
+        if (rid >= seg_kernels.size() || rid >= seg_kernel_bytes.size()) return {0, 0};
+        while (seg_kernel_lock.test_and_set(std::memory_order_acquire)) {}
+        size_t old_bytes = seg_kernel_bytes[rid];
+        seg_kernels[rid] = std::move(sk);
+        seg_kernel_bytes[rid] = new_bytes;
+        seg_kernel_lock.clear(std::memory_order_release);
+        return {old_bytes, new_bytes};
+    }
+};
 
 // Working storage of `build_exec_plan`, `count_fuse` and the hold schedule:
 // nothing in it is read once the plan is built. It lives in the plan so that
@@ -42,6 +246,16 @@ struct PlanScratch {
     vector<int> fuser_fwd_groups, fuser_bwd_groups, fuser_merged_vals;
     // schedule_hold_release
     vector<int> last_use;
+    // ExecPlanCache scratch (reused across batches, never retains Node* past planning)
+    ExecPlanKey key_scratch;
+    NodeIndex ext_var_index;
+    vector<NanoVector> shape_classes;
+    vector<uint8_t> pre_force_fuse;
+    vector<uint8_t> pre_fused_before;
+    vector<pair<int64, int>> id_order_buf;
+    vector<SizeCmpCheck> size_cmp_buf;
+    NodeIndex wire_op_index;
+    NodeIndex wire_var_index;
 };
 
 // What the Planner hands the Runner: one batch, already cut into fused
@@ -70,21 +284,8 @@ struct ExecPlan {
     vector<Var*> all_vars;
     // The edges the batch was collected from, recorded *then*.
     //
-    // The planner used to read them live, all the way through execution:
-    // `load_fused_op` walks an op's inputs to build `edges` and asks each input
-    // var for its producer, and `FusedOp::update_ops` walks an op's outputs to
-    // decide which of a segment's outputs have to stay in memory. `Node::free()`
-    // clears exactly those lists, and it runs on other threads, so a node the
-    // batch had numbered could be emptied underneath the planner -- `outputs=0`
-    // and the "no in-memory output" assert, or, worse, incomplete edges and a
-    // kernel reading the wrong vars. `build_exec_plan` walks these same lists
-    // once; recording what it saw costs one vector per op and makes the batch
-    // independent of any concurrent `free()`, with no lock and no deferral.
-    //
     // Indexed by an op's batch index, flattened: op `i`'s outputs are
-    // `op_outputs[op_outputs_begin[i] .. op_outputs_begin[i+1])`. One vector
-    // per op was an allocation per op per batch -- with the map below, a tenth
-    // of an eager decode token's executor time went to malloc and free.
+    // `op_outputs[op_outputs_begin[i] .. op_outputs_begin[i+1])`.
     vector<Var*> op_outputs;
     vector<int> op_outputs_begin;
     // Same, per op: its input vars and the argument position each occupies on
@@ -93,81 +294,68 @@ struct ExecPlan {
     vector<pair<Var*, int>> op_inputs;
     vector<int> op_inputs_begin;
     // For every var the BFS touched, by its batch index (like `all_vars`), the
-    // op that produces it and the slot it occupies in that op's output list --
-    // that is `Var::_inputs.front().reverse().index`, read while the edge
-    // still existed. A segment asks both questions to decide whether an input
-    // is produced inside it (and under which output index), instead of asking
-    // the var, whose `_inputs` may have been cleared by now.
+    // op that produces it and the slot it occupies in that op's output list.
     vector<pair<Op*, int>> var_producer;
     // Backward liveness `Executor::run_sync` contributes to every var above,
-    // for the batch's duration -- one per var once the hold is taken, zero
-    // before that and for a plan built by anything else. Phase 7 subtracts it
-    // before asking whether anyone still needs a var; see the assert there.
+    // for the batch's duration.
     int batch_hold_per_var = 0;
-    // The hold itself, and when each part of it may go. `release_after[rid]`
-    // lists the `all_vars` indices whose last use in this batch is the
-    // segment executed at queue position `rid`; the Runner drops their hold
-    // once that segment has run. Held to the end of the batch, a var's memory
-    // could not be freed until every kernel of the batch had run -- for a
-    // backward, the whole backward -- so the peak was the sum of every
-    // intermediate rather than the most alive at once: 13.07 GB against
-    // PyTorch's 9.17 GB on an 8-layer Qwen3 step, and the 28-layer one did
-    // not fit a 24 GB card. After its last use nothing in the batch reads the
-    // node again, which is all the hold was protecting.
+    // The hold itself, and when each part of it may go.
     VarPtrBatch* batch_hold = nullptr;
     vector<vector<int>> release_after;
-    // Bytes of `release_after[rid]` that are actually reclaimable when the
-    // batch's pending hold drops (neither pinned by backward liveness nor by a
-    // live Python holder), computed on the main thread before async handoff.
     vector<int64> release_bytes;
-    // ops.size(), kept because the Runner reports it after `ops` has been
-    // consumed.
     int op_num = 0;
-    // How many of `all_vars` were the Vars the caller actually asked for.
-    // They head the BFS queue, so they are exactly `all_vars[0:start_var_num]`
-    // -- `count_fuse` treats them as boundaries that must stay in memory.
     int start_var_num = 0;
 
     // Per var (indexed like `all_vars`), whether it may stay inside a kernel:
     //   0 can be fused   1 cannot be fused
-    //   2 weak shared (may still become 1 or 3 when a shared op is cut)
-    //   3 strong shared (forced to be materialised)
-    // FusedOp reads this through `batch_var_fused` while generating code, so
-    // it must outlive execution of the batch.
+    //   2 weak shared    3 strong shared
     vector<int> var_fused;
 
-    // The fused segments, identified by their union-find root, in the order
-    // they will be executed. Independent segments are ordered by `Op::order`.
+    // The fused segments, identified by their union-find root, in execution order.
     vector<int> queue;
-    // Every segment's ops concatenated: [000|1111|22|3333]
-    // with `range` holding the split points: ^   ^    ^  ^   ^
-    // `range` is indexed by position from the *end* of `queue`: the segment
-    // `queue[queue.size()-1-rid]` occupies
-    // `fuse_ops[rid ? range[rid-1] : 0 .. range[rid])`.
-    // An op feeding several segments is duplicated into each of them rather
-    // than cut out, so `fuse_ops` can be longer than `ops`.
     vector<int> fuse_ops;
     vector<int> range;
+
+    // Optional immutable cached plan matched or populated for this batch.
+    // Always cleared in `ExecPlan::clear()` before recycling `BatchState`.
+    shared_ptr<CachedExecPlan> cached_plan;
 
     PlanScratch scratch;
 
     // Empty the plan for another batch, keeping the storage of every vector.
-    // `build_exec_plan` starts from here, so a plan may be built again.
     void clear();
 };
 
-// Planner: graph -> plan. `vars` is the batch's roots, already widened by the
-// weak sync; `weak_sync` additionally lets the collection walk forward into
-// pending consumers of a collected node, not only backward into its inputs.
-// Leaves `plan.epoch` held; the caller releases it once the batch is compiled.
+// Planner: graph -> plan.
 void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan);
 void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
                      VarPtrBatch& planning_hold);
 
-// A batch that failed before running all of its ops leaves the rest pending.
-// Mark every unfinished var so the next sync does not plan and execute them
-// again and re-raise this batch's error from a caller that built none of
-// them. Outputs that already finished keep their bytes and are untouched.
 void mark_failed_batch(const ExecPlan& plan);
+
+// Internal diagnostic counters & cache reset for tests/benchmarks.
+// Returns: [plan_hits, plan_misses, plan_bypasses, plan_entries, plan_bytes,
+//           seg_wire_hits, seg_kernel_inline_hits, seg_kernel_table_hits,
+//           seg_kernel_misses, seg_kernel_entries, code_fast_skips]
+// @pyjt(_exec_plan_cache_stats)
+vector<int64> exec_plan_cache_stats();
+
+// @pyjt(_exec_plan_cache_clear)
+void exec_plan_cache_clear();
+
+// @pyjt(_exec_plan_cache_set_config)
+void exec_plan_cache_set_config(int enable, int plan_cap = 512, int kernel_cap = 2048);
+
+// Internal counter hooks used by fused_op.cc / exec_runner.cc / parallel_compiler.cc
+void exec_plan_cache_note_seg_wire_hit() noexcept;
+void exec_plan_cache_note_seg_kernel_inline_hit() noexcept;
+void exec_plan_cache_note_seg_kernel_table_hit() noexcept;
+void exec_plan_cache_note_seg_kernel_miss() noexcept;
+void exec_plan_cache_note_code_fast_skip() noexcept;
+void exec_plan_cache_account_inline_kernel_bytes(
+    const CachedExecPlan* plan, size_t old_bytes, size_t new_bytes);
+size_t fused_kernel_cache_entry_count() noexcept;
+void fused_kernel_cache_clear();
+void fused_kernel_cache_trim();
 
 } // jittor
