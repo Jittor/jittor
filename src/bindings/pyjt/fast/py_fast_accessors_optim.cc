@@ -1414,6 +1414,33 @@ PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
 #endif
 }
 
+// Filter a single live attribute dictionary. Keep the outer traversal lazy:
+// a caller may replace children and parameters between generator yields.
+PyObject* module_attr_pairs(PyObject* attrs, PyObject* cls) {
+    if (!PyDict_CheckExact(attrs)) Py_RETURN_NONE;
+    PyObjHolder pairs(PyList_New(0));
+    Py_ssize_t pos = 0;
+    PyObject *key, *value;
+    const auto size = PyDict_GET_SIZE(attrs);
+    while (PyDict_Next(attrs, &pos, &key, &value)) {
+        // __class__ proxies may execute Python during isinstance.
+        Py_INCREF(key);
+        Py_INCREF(value);
+        PyObjHolder name(key), item(value);
+        int matches = PyObject_IsInstance(value, cls);
+        if (matches < 0) return nullptr;
+        if (PyDict_GET_SIZE(attrs) != size) {
+            PyErr_SetString(PyExc_RuntimeError, "dictionary changed size during iteration");
+            return nullptr;
+        }
+        if (matches) {
+            PyObjHolder pair(PyTuple_Pack(2, key, value));
+            if (PyList_Append(pairs.obj, pair.obj) < 0) return nullptr;
+        }
+    }
+    return pairs.release();
+}
+
 PyObject* try_collect_module_params(PyObject* root, bool recurse,
     PyObject* module_cls, PyObject* module_dfs, PyObject* seq_dfs,
     PyObject* default_roles, PyObject* default_attrs, PyObject* leaf_reg) {
