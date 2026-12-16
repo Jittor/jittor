@@ -1066,6 +1066,11 @@ void SFRLAllocator::trim_before_growing(size_t need) {
     // the same driver headroom as allocation_size(), even on a cache
     // miss below held_high. Release only the shortfall, avoiding a failed
     // device allocation and a global GC of unrelated pools.
+    if (!device_capacity) {
+        size_t available = 0;
+        auto target = allocation_device(this);
+        backend_ops(target.backend).memory_info(target.index, available, device_capacity);
+    }
     if (device_capacity && size_t(used_memory + unused_memory) >= device_capacity * 3 / 4
             && unused_memory > 0) {
         size_t available = 0, total = 0;
@@ -1201,8 +1206,14 @@ void* SFRLAllocator::alloc(size_t size, size_t& allocation) {
                 auto target = allocation_device(this);
                 backend_ops(target.backend).memory_info(target.index, available, device_capacity);
             }
-            if (device_capacity && size_t(used_memory + unused_memory) >= device_capacity / 3)
-                return nullptr;
+            if (device_capacity && size_t(used_memory + unused_memory) >= device_capacity / 3) {
+                // Every later whole segment has at least as much slack.
+                // A split tail, however, is already pinned by a live neighbour.
+                do {
+                    candidate = IntrusiveBlockTree::next_node(candidate);
+                    if (!candidate) return nullptr;
+                } while (!candidate->prev && !candidate->next);
+            }
         }
         #endif
         blocks->erase(candidate);

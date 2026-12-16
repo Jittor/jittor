@@ -12,6 +12,7 @@ from _helpers import capability
 @pytest.mark.parametrize("batch,width,kernel,padding,stride,dilation,transposed", [
     (1, 512, 4, 3, 1, 1, True),
     (1, 129, 3, 1, 1, 1, False),
+    (2, 129, 3, 1, 1, 1, False),
     (2, 257, 5, 2, 2, 2, True),
     (1, 7, 3, 0, 1, 1, False),
 ])

@@ -43,12 +43,61 @@ def test_reclaim_dedicated_segments_between_gather_rounds():
         jt.gc()
 
 
-def test_reuse_dedicated_segment_with_rounding_slack():
+def test_first_large_miss_trims_for_driver_headroom():
     jt.gc()
+    free, total = torch.cuda.mem_get_info()
+    if free < total * 7 // 8 or free < 4096 * _MIB:
+        pytest.skip("requires an idle CUDA device")
+    ballast = _buffer(free // _MIB - 768)
+    try:
+        cached = _buffer(128)
+        del cached
+        before = torch.cuda.memory_reserved()
+        large = _buffer(512)
+        assert torch.cuda.memory_reserved() <= before + 384 * _MIB
+        del large
+    finally:
+        del ballast
+        jt.gc()
+
+
+@pytest.fixture
+def pressure():
+    jt.gc()
+    free, total = torch.cuda.mem_get_info()
+    if free < total // 2:
+        pytest.skip("requires an idle CUDA device")
+    reserve = _buffer(total // (3 * _MIB) + 1)
+    yield
+    del reserve
+    jt.gc()
+
+
+def test_reuse_dedicated_segment_with_rounding_slack(pressure):
     first = _buffer(48)
     ptr = first.data_ptr()
     del first
     second = _buffer(47)
     assert second.data_ptr() == ptr
-    del second
+
+
+def test_skip_whole_segment_to_reuse_split_tail():
     jt.gc()
+    free, total = torch.cuda.mem_get_info()
+    if free < total // 2:
+        pytest.skip("requires an idle CUDA device")
+    whole = _buffer(48)
+    large = _buffer(80)
+    ptr = large.data_ptr()
+    del large
+    prefix = _buffer(24)
+    assert prefix.data_ptr() == ptr
+    del whole
+    # This miss flushes the whole segment from the fast bin into the tree.
+    ballast = _buffer(total // (3 * _MIB) + 1)
+    try:
+        part = _buffer(32)
+        assert part.data_ptr() == ptr + 24 * _MIB
+    finally:
+        del ballast, prefix
+        jt.gc()

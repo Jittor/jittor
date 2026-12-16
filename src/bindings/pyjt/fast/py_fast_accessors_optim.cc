@@ -1414,6 +1414,13 @@ PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
 #endif
 }
 
+// Avoid executing user code while deciding whether a subtype check suffices.
+static bool may_proxy_class(PyTypeObject* type) {
+    static PyObject* key = PyUnicode_InternFromString("__class__");
+    static auto* builtin = _PyType_Lookup(&PyBaseObject_Type, key);
+    return type->tp_getattro != PyObject_GenericGetAttr || _PyType_Lookup(type, key) != builtin;
+}
+
 // Filter a single live attribute dictionary. Keep the outer traversal lazy:
 // a caller may replace children and parameters between generator yields.
 PyObject* module_attr_pairs(PyObject* attrs, PyObject* cls) {
@@ -1425,9 +1432,7 @@ PyObject* module_attr_pairs(PyObject* attrs, PyObject* cls) {
     // For a plain class, isinstance only needs a subtype check unless
     // __class__ can differ from the actual type. Keep the full protocol
     // for proxies, user descriptors and custom metaclasses.
-    static PyObject* class_key = PyUnicode_InternFromString("__class__");
     auto* plain = Py_TYPE(cls) == &PyType_Type ? reinterpret_cast<PyTypeObject*>(cls) : nullptr;
-    auto* builtin_class = _PyType_Lookup(&PyBaseObject_Type, class_key);
     while (PyDict_Next(attrs, &pos, &key, &value)) {
         if (plain) {
             if (PyObject_TypeCheck(value, plain)) {
@@ -1435,9 +1440,7 @@ PyObject* module_attr_pairs(PyObject* attrs, PyObject* cls) {
                 if (!pair.obj || PyList_Append(pairs.obj, pair.obj) < 0) return nullptr;
                 continue;
             }
-            auto* tp = Py_TYPE(value);
-            if (tp->tp_getattro == PyObject_GenericGetAttr
-                    && _PyType_Lookup(tp, class_key) == builtin_class) continue;
+            if (!may_proxy_class(Py_TYPE(value))) continue;
         }
         // __class__ proxies may execute Python during isinstance.
         Py_INCREF(key);
@@ -1512,7 +1515,7 @@ bool module_training_matches(PyObject* root, PyObject* mode, PyObject* module_cl
         pos = 0;
         while (PyDict_Next(items, &pos, &key, &value)) {
             if (PyObject_TypeCheck(value, base)) todo.push_back(value);
-            else if (PyWeakref_CheckProxy(value)) return false;
+            else if (may_proxy_class(Py_TYPE(value))) return false;
         }
     }
     return true;
@@ -1582,7 +1585,8 @@ PyObject* try_collect_module_params(PyObject* root, bool recurse,
         if (attrs_fn != default_attrs) {
             static PyObject* values = PyUnicode_InternFromString("_values");
             auto* mapping = PyDict_GetItem(d, values);
-            if (!mapping || Py_TYPE(mapping) != &PyODict_Type || PyDict_GET_SIZE(mapping))
+            if (PyDict_GetItem(d, k_var_attrs) || PyDict_GetItem(d, k_var_roles)
+                    || !mapping || Py_TYPE(mapping) != &PyODict_Type || PyDict_GET_SIZE(mapping))
                 Py_RETURN_NONE;
         }
         PyObject* param_override = PyDict_GetItem(d, k_param_override);

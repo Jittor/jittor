@@ -5,6 +5,7 @@ import weakref
 
 import jittor as jt
 from jittor._core.module import Module
+from jittor._core.var import amp_flags
 from jittor._runtime.graph_replay import _capture_barriers, _empty_like, _dense, _training
 from jittor._runtime.step_capture import _GraphPool, _pool_scope, active
 from jittor.autograd._checkpoint_capture import flatten
@@ -45,6 +46,7 @@ def _unsafe(value):
 
 def _site(ctx):
     c = ctx.capture
+    amp = ctx.amp_flags["amp_reg"]
     if (
         not jt.flags.use_cuda
         or not jt.compiler.is_cuda
@@ -53,6 +55,9 @@ def _site(ctx):
         or active()
         or jt.core.graph_capture_active()
         or jt.core._state_capture_active()
+        # Staged masks compare FP32 draws. Eager random() rounds first here.
+        or (amp & amp_flags.array_prefer and not amp & amp_flags.prefer32
+            and amp & (amp_flags.prefer16 | amp_flags.prefer_bfloat16))
         or not ctx.preserve_rng_state
         or jt.core._cuda_user_stream_get_current(jt.current_device())
         or c.buffer_slots
@@ -70,7 +75,7 @@ def _site(ctx):
         return
     modules = []
     for m in c.modules:
-        if _unsafe(m) or not _training(m):
+        if Module._has_hooks(m) or _unsafe(m) or not _training(m):
             return
         modules.append((id(m), m.__dict__.get("p")))
     device = jt.current_device()
@@ -170,6 +175,7 @@ class _MaskBatch:
 class _Plan:
     def __init__(self, values):
         device = jt.current_device()
+        self.device = device
         self.arena = _arenas.get(device)
         if self.arena is None:
             self.arena = _arenas[device] = _Arena()
@@ -226,7 +232,10 @@ def run(ctx, grads=None):
     values = ctx.capture.values
     sources = [values[i] for i in site.moving]
     if backward:
-        if not site.plans.get(False) or jt.core._cuda_user_stream_get_current(jt.current_device()):
+        forward = site.plans.get(False)
+        if (not forward or forward.device != jt.current_device()
+                or active() or jt.core.graph_capture_active() or jt.core._state_capture_active()
+                or jt.core._cuda_user_stream_get_current(forward.device)):
             return
         sources.extend(v for v in grads if v is not None)
     sig = tuple(_meta(v) if v is not None else None for v in grads or ())
@@ -286,7 +295,9 @@ def run(ctx, grads=None):
                     plan.meta = ctx.output_spec, ctx.output_diff, ctx.output_meta
             finally:
                 _checkpoint_draw.reset(token)
-            if not barriers and before == jt.core._host_readback_count():
+            # Snapshots are dense. Preserve the caller-visible layout of views.
+            if (not barriers and before == jt.core._host_readback_count()
+                    and (backward or all(v._storage_is_contiguous() for v in roots))):
                 plan.record(roots)
 
         site.plans[backward] = plan if plan.handle else None

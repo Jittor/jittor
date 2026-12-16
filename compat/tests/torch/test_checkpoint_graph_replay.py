@@ -157,3 +157,106 @@ def test_compile_respects_replay_switch(device):
             checkpoint(layer, x, use_reentrant=True).sum().backward()
             assert x.grad is not None
     assert layer not in replay._sites
+
+
+def test_amp_dropout_matches_seeded_eager(monkeypatch, device):
+    def run(enabled):
+        monkeypatch.setenv("JITTOR_CHECKPOINT_REPLAY", str(int(enabled)))
+        layer = MultiDropout().to(device)
+        torch.manual_seed(782)
+        with jt.flag_scope(auto_mixed_precision_level=5):
+            for _ in range(3):
+                x = torch.ones(4096, 17, device=device, requires_grad=True)
+                a, b = checkpoint(layer, x, use_reentrant=True)
+                (a.float().sum() + b.float().sum()).backward()
+                yield [v.detach().float().cpu().numpy().copy() for v in (a, b, x.grad)]
+
+    expected = list(run(False))
+    for step, actual in enumerate(run(True)):
+        for value, reference in zip(actual, expected[step]):
+            np.testing.assert_array_equal(value, reference)
+
+
+class Scale(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.ones(8))
+
+    def forward(self, x):
+        return x * self.weight
+
+
+def _warm_scale(device):
+    layer = Scale().to(device)
+    x = torch.ones(4, 8, device=device, requires_grad=True)
+    for _ in range(2):
+        checkpoint(layer, x, use_reentrant=True).sum().backward()
+    if device == "cuda":
+        assert replay._sites[layer].plans[True].replays == 1
+    return layer, x
+
+
+def test_global_hook_after_warmup(device):
+    layer, x = _warm_scale(device)
+    hook = torch.nn.modules.module.register_module_forward_hook(
+        lambda module, args, out: out * 2 if module is layer else None)
+    try:
+        y = checkpoint(layer, x, use_reentrant=True)
+        np.testing.assert_array_equal(y.detach().cpu().numpy(), 2.)
+    finally:
+        hook.remove()
+
+
+def test_transposed_checkpoint_preserves_strides(device):
+    class Transposed(Scale):
+        def forward(self, x):
+            return super().forward(x).transpose(0, 1)
+
+    layer = Transposed().to(device)
+    with jt.flag_scope(transpose_storage_view=1):
+        for _ in range(3):
+            x = torch.ones(4, 8, device=device, requires_grad=True)
+            y = checkpoint(layer, x, use_reentrant=True)
+            assert tuple(y.stride()) == (1, 8)
+            y.sum().backward()
+
+
+@pytest.mark.parametrize("guard", ["graph_capture_active", "_state_capture_active", "device"])
+def test_backward_rechecks_capture_context(device, monkeypatch, guard):
+    if device != "cuda" or (guard == "device" and torch.cuda.device_count() < 2):
+        pytest.skip("requires CUDA and a second device for the device switch")
+    layer, x = _warm_scale(device)
+    loss = checkpoint(layer, x, use_reentrant=True).sum()
+    plan = replay._sites[layer].plans[True]
+    if guard == "device":
+        with torch.cuda.device(1):
+            loss.backward()
+    else:
+        monkeypatch.setattr(jt.core, guard, lambda: True)
+        loss.backward()
+    assert plan.replays == 1
+    np.testing.assert_array_equal(x.grad.cpu().numpy(), 3.)
+
+
+def test_shared_pool_preserves_array_constants(device):
+    if device != "cuda" or torch.cuda.device_count() < 2:
+        pytest.skip("requires a device outside the dual allocator")
+
+    def record(root):
+        plan = replay._Plan([])
+        plan.draws = []
+        plan.record([root])
+        assert plan.handle
+        return plan
+
+    with torch.cuda.device(1), jt.no_grad(), jt.flag_scope(use_cuda_host_allocator=0):
+        x = torch.full((4096,), 2., device="cuda:1")
+        x.sync()
+        with jt.flag_scope(keep_graph=2, auto_flush_ops=0, async_flush_ops=0):
+            first = record(x * x)
+            constant = jt.array(np.full(4096, 7., dtype=np.float32))
+            second = record(x + constant)
+        assert first.arena.pool is second.arena.pool
+        for _ in range(2):
+            first.launch()
+            np.testing.assert_array_equal(second.launch()[0].cpu().numpy(), 9.)

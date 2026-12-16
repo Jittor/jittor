@@ -248,7 +248,7 @@ def depthwise_forward(x, weight, output_shape, stride, padding, dilation):
             const int length = out0_shape2 * out0_shape3;
             if (out0->num > 0)
                 depthwise_signal<in0_type, {k}, false>
-                    <<<dim3((length + 127) / 128, in0_shape1, in0_shape0), 128>>>(
+                    <<<dim3((int64_t(length) + 127) / 128, in0_shape1, in0_shape0), 128>>>(
                         in0_p, in1_p, out0_p, in0_shape2 * in0_shape3, length, {pad});
         """)
     return jt.code(
@@ -387,7 +387,7 @@ def depthwise_backward(x, weight, grad, kernel_size, stride, padding, dilation,
         const int length = input_height * input_width;
         if (input_grad->num > 0)
             depthwise_signal<input_type, {k}, true>
-                <<<dim3((length + 127) / 128, input_channels, batch_size), 128>>>(
+                <<<dim3((int64_t(length) + 127) / 128, input_channels, batch_size), 128>>>(
                     output_grad_p, filter_p, input_grad_p,
                     output_height * output_width, length, {k - 1 - pad});
         """

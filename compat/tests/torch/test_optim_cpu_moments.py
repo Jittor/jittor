@@ -72,3 +72,17 @@ def test_fsdp_adamw_shard_matches_cpu_state(monkeypatch):
         for actual, expected in ((p, ref), (v, var), (m, mean)):
             np.testing.assert_array_equal(actual.numpy(), expected.numpy())
     assert calls == [1, 2, 3]
+
+
+@jt.flag_scope(use_cuda=0)
+def test_fsdp_adamw_shared_moments_follow_generic_update_order():
+    from jittor.compat.fsdp2 import optimizer
+
+    p, g, state, ref = [torch.ones(262144, device="cpu") * x for x in (1., 2., 0., 0.)]
+    group = dict(lr=0.01, eps=1e-8, weight_decay=0., betas=(0.9, 0.999))
+    actual, _, _ = optimizer._adam_update_for_param(
+        None, group, p, g, state, state, decoupled_weight_decay=True, n_step=1)
+    expected = adam.adam_update(p, g, ref, ref, **group, step=1,
+                                decoupled_weight_decay=True, torch_math=True)
+    np.testing.assert_array_equal(state.numpy(), ref.numpy())
+    np.testing.assert_array_equal(actual.numpy(), expected.numpy())

@@ -24,6 +24,7 @@ def test_manifest_preserves_order_and_declines_nested_state():
     assert manifest({"a": tensor, "b": [tensor]}) is None
     assert manifest({0: tensor}) is None
     assert manifest({}) == []
+    assert manifest({"signed": tensor.to(torch.int8)}) is None
 
 
 @two_ranks
@@ -136,3 +137,12 @@ def test_replicated_cpu_checkpoint_only_transfers_local_slice(monkeypatch, flat)
     assert transferred == [2 if flat else 3]
     np.testing.assert_array_equal(target.cpu().numpy(), [3., 4., 0.])
     np.testing.assert_array_equal(source.numpy(), np.arange(5))
+
+
+@two_ranks
+def test_signed_bytes_use_object_broadcast():
+    state = {"signed": torch.tensor([-128, 0, 127], dtype=torch.int8, device="cpu")} if jt.rank == 0 else {}
+    result = checkpoint_state._broadcast_state(
+        state, StateDictOptions(full_state_dict=True, broadcast_from_rank0=True))
+    assert result["signed"].dtype == torch.int8
+    np.testing.assert_array_equal(result["signed"].numpy(), [-128, 0, 127])

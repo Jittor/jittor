@@ -166,6 +166,8 @@ def _adam_update_for_param(opt, pg, param, grad, value, momentum, *,
         momentum = jt.zeros_like(param).stop_grad()
     if (decoupled_weight_decay and param.placement_backend == 0
             and len(param.shape) == 1 and param.numel() >= 262144
+            # The fused path publishes the two moments in reverse order.
+            and value.id != momentum.id
             and all(isinstance(x, (int, float)) for x in (lr, eps, weight_decay, *betas))
             and all(x.placement_backend == 0 and dtype_name(x.dtype) == "float32"
                     and tuple(x.shape) == tuple(param.shape) and x._storage_is_contiguous()

@@ -265,7 +265,7 @@ def _tensor_manifest(state):
             return None
         dtype = dtype_name(value.dtype)
         if dtype not in ("float16", "bfloat16", "float32", "float64",
-                         "int8", "uint8", "int32", "int64", "bool"):
+                         "uint8", "int32", "int64", "bool"):
             return None
         manifest.append((key, tuple(value.shape), dtype))
     return manifest

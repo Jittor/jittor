@@ -112,3 +112,34 @@ def test_module_zero_grad_updates_all_current_optimizer_slots(device):
         assert opt.find_grad(q) is q.grad
     assert p.grad is None
     assert q.grad.item() == 1
+
+
+def test_repeated_train_follows_class_proxy():
+    child = torch.nn.Dropout()
+
+    class Proxy:
+        @property
+        def __class__(self):
+            return type(child)
+
+        def __getattr__(self, name):
+            return getattr(child, name)
+
+    root = torch.nn.Module()
+    root.proxy = Proxy()
+    root.train()
+    child.eval()
+    root.train()
+    assert child.training
+
+
+@pytest.mark.parametrize("method", ["_var_attrs", "_var_roles"])
+def test_empty_parameter_dict_instance_override(method):
+    module = torch.nn.ParameterDict()
+    p = torch.nn.Parameter(torch.ones(1))
+    entry = ("p", p) if method == "_var_attrs" else ("p", p, "parameter")
+    setattr(module, method, lambda: [entry])
+    p.grad = torch.ones_like(p)
+    assert len(module.parameters()) == 1
+    module.zero_grad()
+    assert p.grad is None
