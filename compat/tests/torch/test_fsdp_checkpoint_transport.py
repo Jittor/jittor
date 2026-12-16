@@ -73,3 +73,64 @@ def test_reshard_submits_without_host_wait(monkeypatch):
     assert model._fsdp_state.true_fsdp_params[0].full_param is None
     for i, value in reversed(list(enumerate(outputs))):
         np.testing.assert_array_equal(value.numpy(), 4. * i)
+
+
+def test_checkpoint_replay_stages_one_unit_and_accumulates_used_gradients(monkeypatch):
+    from jittor.compat.fsdp2 import common, shard
+
+    entries = [common.StateRecord(requires_grad=train) for train in (True, False, True, True)]
+    gather = shard._CheckpointGather()
+    gather.state = common.StateRecord(true_fsdp_params=entries)
+    calls = []
+    sync = jt.sync
+
+    def record(values, *args, **kwargs):
+        calls.append(len(values))
+        return sync(values, *args, **kwargs)
+
+    monkeypatch.setattr(jt, "sync", record)
+    grad = torch.tensor([2., -3.])
+    for _ in range(2):
+        assert gather.grad(grad, grad, None, -grad) == (None,) * 4
+    assert calls == [2, 2]
+    assert not hasattr(entries[1], "backward_contribution")
+    assert not hasattr(entries[2], "backward_contribution")
+    for index, expected in [(0, [4., -6.]), (3, [-4., 6.])]:
+        result = entries[index].backward_contribution
+        assert result.device.type == "cpu"
+        np.testing.assert_array_equal(result.numpy(), expected)
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("flat", [False, True])
+def test_replicated_cpu_checkpoint_only_transfers_local_slice(monkeypatch, flat):
+    from _helpers import capability
+    from jittor.compat.fsdp2 import _state_dict, common, shard
+
+    capability.require_accelerator("cuda")
+    module = torch.nn.Module()
+    target = torch.zeros(3, dtype=torch.float32, device="cuda")
+    entry = common.StateRecord(owner=module, attr="weight", name="weight", shape=(5,),
+                               numel=5, padded_numel=6, shard_numel=3, flat_offset=0,
+                               shard=target)
+    state = common.StateRecord(true_fsdp_rank=1, true_fsdp_world_size=2, true_fsdp_flat=flat,
+                               true_fsdp_initialized=True, true_fsdp_params=[entry],
+                               true_fsdp_flat_shard_numel=3, true_fsdp_flat_shard=target,
+                               true_fsdp_module=module, mesh=object())
+    module._is_fsdp_module = True
+    module._fsdp_state = state
+    module.weight = shard._mark_fsdp_param_var(target, state, entry, "shard")
+    monkeypatch.setattr(module, "state_dict", lambda: {"weight": target})
+    transferred = []
+    convert = _state_dict._checkpoint_tensor
+
+    def record(value, reference):
+        transferred.append(value.numel())
+        return convert(value, reference)
+
+    monkeypatch.setattr(_state_dict, "_checkpoint_tensor", record)
+    source = torch.arange(5, dtype=torch.float16, device="cpu")
+    _state_dict._load_full_state_dict(module, {"weight": source}, already_replicated=True)
+    assert transferred == [2 if flat else 3]
+    np.testing.assert_array_equal(target.cpu().numpy(), [3., 4., 0.])
+    np.testing.assert_array_equal(source.numpy(), np.arange(5))

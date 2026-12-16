@@ -529,6 +529,7 @@ class _CheckpointGather(jt.Function):
         # Autograd may visit independent branches in different orders on
         # different ranks. Stage local contributions here and perform NCCL
         # in the optimizer's deterministic state order once replay finishes.
+        staged = []
         for entry, grad in zip(self.state.true_fsdp_params, grads):
             if grad is None or not entry.requires_grad:
                 continue
@@ -536,8 +537,13 @@ class _CheckpointGather(jt.Function):
             previous = getattr(entry, "backward_contribution", None)
             if previous is not None:
                 contribution = previous + contribution
-            contribution.sync()
-            entry.backward_contribution = contribution
+            staged.append((entry, contribution))
+        # Submit all branches of this replay together. Keep the unit boundary
+        # so no full-size graph survives into the next checkpoint callback.
+        if staged:
+            jt.sync([value for _, value in staged])
+            for entry, value in staged:
+                entry.backward_contribution = value
         return (None,) * len(grads)
 
 
