@@ -370,6 +370,20 @@ static const char* vec4_ctype(NvrtcDType dt) {
     }
 }
 
+static const char* nvrtc_raw_pack_ctype(NvrtcDType dt, int vec_width) {
+    const int bytes = nvrtc_dtype_size(dt) * vec_width;
+    if (bytes == 16) return "uint4";
+    if (bytes == 8) return "uint2";
+    if (bytes == 4) return "unsigned int";
+    if (bytes == 2) return "unsigned short";
+    return nullptr;
+}
+
+static const char* nvrtc_pack_ctype(NvrtcDType dt, int vec_width) {
+    if (vec_width == 4) return vec4_ctype(dt);
+    return nvrtc_raw_pack_ctype(dt, vec_width);
+}
+
 static bool unary_op_supported(NanoString op, NvrtcDType tx, NvrtcDType ty) {
     if (tx == NvrtcDType::INVALID || ty == NvrtcDType::INVALID) return false;
     if (op == ns_cast || op == ns_conj || op == ns_logical_not) return true;
@@ -1162,18 +1176,29 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
     const auto lane_broadcast = [&](const auto& input) {
         return input.is_scalar || (input.is_strided && !(input.stride_mask & inner_axis));
     };
-    bool all_vec4 = true;
-    bool all_2byte = true;
+    int max_dsize = 0;
+    bool all_valid_dsize = true;
+    auto track_dsize = [&](NvrtcDType dt) {
+        const int ds = nvrtc_dtype_size(dt);
+        if (ds != 1 && ds != 2 && ds != 4 && ds != 8) {
+            all_valid_dsize = false;
+            return;
+        }
+        if (ds > max_dsize) max_dsize = ds;
+    };
     for (const auto& input : plan.inputs) {
         if (lane_broadcast(input)) continue;
-        all_vec4 &= vec4_ctype(input.dtype) != nullptr;
-        all_2byte &= nvrtc_dtype_size(input.dtype) == 2;
+        track_dsize(input.dtype);
     }
     for (const auto& output : plan.outputs) {
-        all_vec4 &= vec4_ctype(output.dtype) != nullptr;
-        all_2byte &= nvrtc_dtype_size(output.dtype) == 2;
+        track_dsize(output.dtype);
     }
-    const int vec_width = all_2byte ? 8 : (all_vec4 ? 4 : 1);
+    int vec_width = 1;
+    if (all_valid_dsize && max_dsize > 0) {
+        if (max_dsize <= 2) vec_width = 8;
+        else if (max_dsize == 4) vec_width = 4;
+        else if (max_dsize == 8) vec_width = 2;
+    }
     plan.vec_width = vec_width;
 
     if (!out) return true;
@@ -1193,7 +1218,9 @@ struct JtIndexDivisor {
     }
 
     __device__ __forceinline__ unsigned int mod(unsigned int n) const {
-        return n - div(n) * value;
+        unsigned int quotient = __umulhi(n, reciprocal);
+        unsigned int rem = n - quotient * value;
+        return rem >= value ? rem - value : rem;
     }
 };
 )CUDA";
@@ -1251,7 +1278,7 @@ struct JtIndexDivisor {
     ss << "}\n\n";
 
     // Kernel signature: flat typed parameters matching launch trampoline exact order
-    ss << "extern \"C\" __global__ void jittor_nvrtc_kernel(\n";
+    ss << "extern \"C\" __global__ void __launch_bounds__(256) jittor_nvrtc_kernel(\n";
     ss << "    int num";
     if (plan.vec_width > 1) ss << ",\n    int vec_num";
     for (size_t k = 0; k < plan.inputs.size(); ++k) {
@@ -1279,8 +1306,8 @@ struct JtIndexDivisor {
         }
     }
     ss << "\n) {\n";
-    ss << "    int tid = (int)(blockIdx.x * blockDim.x + threadIdx.x);\n";
-    ss << "    int gstride = (int)(gridDim.x * blockDim.x);\n";
+    ss << "    long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n";
+    ss << "    long long gstride = (long long)gridDim.x * blockDim.x;\n";
 
     // Use the same indexing for the first lane of a pack and each
     // scalar lane. Stride metadata remains a launch argument.
@@ -1311,12 +1338,11 @@ struct JtIndexDivisor {
         if (input.is_scalar) return "0";
         return input.is_strided ? "off" + std::to_string(k) : "i";
     };
-    const bool wide = vec_width == 8;
-    const auto emit_eval = [&](int lane) {
+    const auto emit_eval = [&](int lane, bool use_raw) {
         constexpr const char* fields[] = {".x", ".y", ".z", ".w"};
         std::string suffix;
         if (lane >= 0)
-            suffix = wide ? "[" + std::to_string(lane) + "]" : fields[lane];
+            suffix = use_raw ? "[" + std::to_string(lane) + "]" : fields[lane];
         ss << "        _jt_eval_elem(";
         bool first = true;
         const auto sep = [&]() { if (!first) ss << ", "; first = false; };
@@ -1336,11 +1362,11 @@ struct JtIndexDivisor {
         ss << ");\n";
     };
 
-    if (vec_width > 1) {
+    const auto emit_vec_loop = [&](int w, bool use_raw, const char* count_expr) {
         // Load every input before storing outputs so a dying input buffer
         // can also serve as an output.
-        ss << "    for (int vi = tid; vi < vec_num; vi += gstride) {\n";
-        ss << "        int i = vi * " << vec_width << ";\n";
+        ss << "    for (long long vi = tid; vi < (long long)" << count_expr << "; vi += gstride) {\n";
+        ss << "        int i = (int)(vi * " << w << ");\n";
         emit_offsets();
         for (size_t k = 0; k < plan.inputs.size(); ++k) {
             auto dtype = plan.inputs[k].dtype;
@@ -1349,10 +1375,10 @@ struct JtIndexDivisor {
                 ss << "        " << storage_ctype(dtype) << " iv" << k
                    << " = in" << k << "[" << offset << "];\n";
             } else {
-                const char* pack = wide ? "uint4" : vec4_ctype(dtype);
-                ss << "        " << pack << " iv" << k << (wide ? "_raw" : "")
+                const char* pack = use_raw ? nvrtc_raw_pack_ctype(dtype, w) : nvrtc_pack_ctype(dtype, w);
+                ss << "        " << pack << " iv" << k << (use_raw ? "_raw" : "")
                    << " = *reinterpret_cast<const " << pack << "*>(in" << k << " + " << offset << ");\n";
-                if (wide) {
+                if (use_raw) {
                     ss << "        const auto* iv" << k << " = reinterpret_cast<const "
                        << storage_ctype(dtype) << "*>(&iv" << k << "_raw);\n";
                 }
@@ -1360,24 +1386,47 @@ struct JtIndexDivisor {
         }
         for (size_t k = 0; k < plan.outputs.size(); ++k) {
             auto dtype = plan.outputs[k].dtype;
-            ss << "        " << (wide ? "uint4" : vec4_ctype(dtype))
-               << " ov" << k << (wide ? "_raw" : "") << ";\n";
-            if (wide) {
+            const char* pack = use_raw ? nvrtc_raw_pack_ctype(dtype, w) : nvrtc_pack_ctype(dtype, w);
+            ss << "        " << pack << " ov" << k << (use_raw ? "_raw" : "") << ";\n";
+            if (use_raw) {
                 ss << "        auto* ov" << k << " = reinterpret_cast<"
                    << storage_ctype(dtype) << "*>(&ov" << k << "_raw);\n";
             }
         }
-        for (int lane = 0; lane < vec_width; ++lane) emit_eval(lane);
+        for (int lane = 0; lane < w; ++lane) emit_eval(lane, use_raw);
         for (size_t k = 0; k < plan.outputs.size(); ++k) {
-            ss << "        reinterpret_cast<" << (wide ? "uint4" : vec4_ctype(plan.outputs[k].dtype))
-               << "*>(out" << k << ")[vi] = ov" << k << (wide ? "_raw" : "") << ";\n";
+            const char* pack = use_raw ? nvrtc_raw_pack_ctype(plan.outputs[k].dtype, w)
+                                       : nvrtc_pack_ctype(plan.outputs[k].dtype, w);
+            ss << "        reinterpret_cast<" << pack
+               << "*>(out" << k << ")[vi] = ov" << k << (use_raw ? "_raw" : "") << ";\n";
         }
         ss << "    }\n";
+    };
+
+    const bool has_v4_fallback = (vec_width == 8 && plan.any_strided);
+    if (has_v4_fallback) {
+        ss << "    if (vec_num > 0) {\n";
+        emit_vec_loop(8, true, "vec_num");
+        ss << "    } else if (vec_num < 0) {\n";
+        ss << "        int v4_num = -vec_num;\n";
+        emit_vec_loop(4, true, "v4_num");
+        ss << "    }\n";
+        ss << "    long long tail_start = (vec_num > 0) ? ((long long)vec_num * 8LL) : ((vec_num < 0) ? ((long long)(-vec_num) * 4LL) : 0LL);\n";
+        ss << "    long long remaining = (long long)num - tail_start;\n";
+        ss << "    for (long long t = tid; t < remaining; t += gstride) {\n";
+        ss << "        int i = (int)(tail_start + t);\n";
+    } else {
+        if (vec_width > 1) {
+            emit_vec_loop(vec_width, vec_width != 4, "vec_num");
+        }
+        // Scalar tail and the fallback for layouts that cannot load a pack.
+        ss << "    long long tail_start = ";
+        if (vec_width > 1) ss << "(long long)vec_num * " << vec_width << "LL;\n";
+        else ss << "0LL;\n";
+        ss << "    long long remaining = (long long)num - tail_start;\n";
+        ss << "    for (long long t = tid; t < remaining; t += gstride) {\n";
+        ss << "        int i = (int)(tail_start + t);\n";
     }
-    // Scalar tail and the fallback for layouts that cannot load a pack.
-    ss << "    for (int i = ";
-    if (vec_width > 1) ss << "vec_num * " << vec_width << " + ";
-    ss << "tid; i < num; i += gstride) {\n";
     emit_offsets();
     for (size_t k = 0; k < plan.inputs.size(); ++k) {
         ss << "        " << storage_ctype(plan.inputs[k].dtype) << " iv" << k
@@ -1385,7 +1434,7 @@ struct JtIndexDivisor {
     }
     for (size_t k = 0; k < plan.outputs.size(); ++k)
         ss << "        " << storage_ctype(plan.outputs[k].dtype) << " ov" << k << ";\n";
-    emit_eval(-1);
+    emit_eval(-1, false);
     for (size_t k = 0; k < plan.outputs.size(); ++k)
         ss << "        out" << k << "[i] = ov" << k << ";\n";
     ss << "    }\n";
@@ -1706,40 +1755,69 @@ void nvrtc_fused_entry(Op* op) {
     void* out_ptrs[16];
     const int inner_dim = plan.rank - 1;
     const int width = plan.vec_width;
-    bool aligned_vec = width > 1 && num >= width;
-    if (aligned_vec && plan.any_strided)
-        aligned_vec = ref_out->shape[inner_dim] % width == 0;
-
     for (size_t k = 0; k < plan.inputs.size(); ++k) {
-        const auto& input = plan.inputs[k];
-        Var* v = fop->vars[input.fop_var_idx].var;
-        void* p = v->ptr<void>();
-        in_ptrs[k] = p;
-        if (!aligned_vec || input.is_scalar) continue;
-        if (input.is_strided) {
-            // A broadcast over the innermost axis needs just one scalar
-            // load. Other inputs need a contiguous, aligned pack on every row.
-            if (!(input.stride_mask & (1u << inner_dim))) continue;
-            aligned_vec = v->storage_stride(inner_dim) == 1;
-            for (int d = 0; d < inner_dim && aligned_vec; ++d) {
-                if (input.stride_mask & (1u << d))
-                    aligned_vec = v->storage_stride(d) % width == 0;
-            }
-        }
-        size_t align_req = (size_t)nvrtc_dtype_size(input.dtype) * width;
-        aligned_vec = aligned_vec && (reinterpret_cast<uintptr_t>(p) & (align_req - 1u)) == 0;
+        Var* v = fop->vars[plan.inputs[k].fop_var_idx].var;
+        in_ptrs[k] = v->ptr<void>();
     }
     for (size_t k = 0; k < plan.outputs.size(); ++k) {
         Var* v = fop->vars[plan.outputs[k].fop_var_idx].var;
-        void* p = v->ptr<void>();
-        out_ptrs[k] = p;
-        if (aligned_vec) {
-            size_t align_req = (size_t)nvrtc_dtype_size(plan.outputs[k].dtype) * (size_t)plan.vec_width;
-            if ((reinterpret_cast<uintptr_t>(p) & (align_req - 1u)) != 0) aligned_vec = false;
-        }
+        out_ptrs[k] = v->ptr<void>();
     }
 
-    int vec_num = aligned_vec ? (num / plan.vec_width) : 0;
+    auto check_vec_align = [&](int w) -> bool {
+        if (w <= 1 || num < w) return false;
+        if (plan.any_strided && plan.rank <= 0) return false;
+        for (size_t k = 0; k < plan.inputs.size(); ++k) {
+            const auto& input = plan.inputs[k];
+            if (input.is_scalar) continue;
+            Var* v = fop->vars[input.fop_var_idx].var;
+            if (input.is_strided) {
+                if (!(input.stride_mask & (1u << inner_dim))) {
+                    int d_last = -1;
+                    for (int d = inner_dim - 1; d >= 0; --d) {
+                        if (input.stride_mask & (1u << d)) { d_last = d; break; }
+                    }
+                    if (d_last >= 0) {
+                        int64_t trailing_span = 1;
+                        for (int d = d_last + 1; d <= inner_dim; ++d)
+                            trailing_span *= (int64_t)ref_out->shape[d];
+                        if (trailing_span % w != 0) return false;
+                    }
+                    continue;
+                }
+                if (v->storage_stride(inner_dim) != 1) return false;
+                int d_contig = inner_dim;
+                int64_t contig_span = (int64_t)ref_out->shape[inner_dim];
+                while (d_contig > 0 && (input.stride_mask & (1u << (d_contig - 1)))
+                       && v->storage_stride(d_contig - 1) == contig_span) {
+                    --d_contig;
+                    contig_span *= (int64_t)ref_out->shape[d_contig];
+                }
+                if (contig_span % w != 0) return false;
+                for (int d = 0; d < d_contig; ++d) {
+                    if (input.stride_mask & (1u << d)) {
+                        if ((v->storage_stride(d) % w) != 0) return false;
+                    }
+                }
+            }
+            size_t align_req = (size_t)nvrtc_dtype_size(input.dtype) * (size_t)w;
+            if ((reinterpret_cast<uintptr_t>(in_ptrs[k]) & (align_req - 1u)) != 0) return false;
+        }
+        for (size_t k = 0; k < plan.outputs.size(); ++k) {
+            size_t align_req = (size_t)nvrtc_dtype_size(plan.outputs[k].dtype) * (size_t)w;
+            if ((reinterpret_cast<uintptr_t>(out_ptrs[k]) & (align_req - 1u)) != 0) return false;
+        }
+        return true;
+    };
+
+    int vec_num = 0;
+    if (width > 1) {
+        if (check_vec_align(width)) {
+            vec_num = num / width;
+        } else if (width == 8 && plan.any_strided && check_vec_align(4)) {
+            vec_num = -(num / 4);
+        }
+    }
 
     // Read scalar ArrayOp payloads (up to 8 bytes each)
     alignas(8) char scalar_buf[32][8];
@@ -1808,10 +1886,13 @@ void nvrtc_fused_entry(Op* op) {
         backend_stream({BackendId::Cuda, dev >= 0 ? dev : 0}, BackendStreamKind::Compute).handle);
 
     const unsigned int block = 256u;
-    int work_items = (plan.vec_width > 1 && vec_num > 0) ? vec_num : num;
-    unsigned int grid = (unsigned int)((work_items + (int)block - 1) / (int)block);
-    if (grid == 0) grid = 1;
-    if (grid > 65535u) grid = 65535u;
+    int64_t work_items = (plan.vec_width > 1 && vec_num != 0)
+        ? static_cast<int64_t>(vec_num > 0 ? vec_num : -vec_num)
+        : static_cast<int64_t>(num);
+    int64_t grid64 = (work_items + static_cast<int64_t>(block) - 1) / static_cast<int64_t>(block);
+    if (grid64 < 1) grid64 = 1;
+    if (grid64 > 65535) grid64 = 65535;
+    unsigned int grid = static_cast<unsigned int>(grid64);
 
     auto& api = nvrtc_api();
     CUresult rc = api.cuLaunchKernel(func, grid, 1, 1, block, 1, 1, 0, stream, params, nullptr);

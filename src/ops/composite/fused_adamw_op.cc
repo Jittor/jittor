@@ -67,7 +67,6 @@ void FusedAdamwOp::infer_shape() {
 }
 
 void FusedAdamwOp::jit_prepare(JK& jk) {
-    jk << "«N=" << parameters.size();
     add_jit_define(jk, "T", parameters[0]->dtype());
     add_jit_define(jk, "StepT", step->dtype());
 }
@@ -89,7 +88,11 @@ void FusedAdamwOp::jit_prepare(JK& jk) {
 // computed in float and stored in the parameter's type. The outputs share the
 // inputs' storage (see infer_shape), so the update is in place.
 namespace {
+#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 1))
+constexpr int kTensors = 256;
+#else
 constexpr int kTensors = 64;
+#endif
 constexpr int kThreads = 512;
 constexpr int kPerThread = (sizeof(T) == 2 ? 8 : 4);
 constexpr int64 kPerBlock = (int64)kThreads * kPerThread;

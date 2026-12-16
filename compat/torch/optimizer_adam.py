@@ -84,6 +84,7 @@ def _fast_clear_param_grads(params, canonical_types):
 _NATIVE_SHAPE = jt.core.Var.__dict__["shape"]
 _NATIVE_GETATTRIBUTE = jt.core.Var.__getattribute__
 _NATIVE_REQUIRES_GRAD = jt.core.Var.__dict__["requires_grad"]
+_BUILTIN_CUDA_FUSED_ADAMW_MOD = None
 
 
 def _class_descriptor(cls, name):
@@ -517,9 +518,13 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                       and (fused is True or pg.get("foreach") is not False)
                       and not pg.get("amsgrad") and not pg.get("maximize"))
         active = []
+        metadata_batched = False
+        unpatched_builtin_selection = False
         if want_fused:
             active = _adam_metadata_batch(pg, grads, param_steps)
-            if active is None:
+            if active is not None:
+                metadata_batched = True
+            else:
                 active = []
                 for i, (p, g, v, m) in enumerate(zip(
                         pg["params"], grads, pg["values"], pg["m"])):
@@ -530,53 +535,94 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
             if active:
                 # With zero decay Adam and AdamW have the same update. The
                 # CUDA provider also accepts Adam's live step/LR accounting.
-                by_dev = {}
-                aligned = True
-                for entry in active:
-                    dev = _effective_device(entry[0])
-                    if (_effective_device(entry[1]) != dev
-                            or _effective_device(entry[2]) != dev
-                            or _effective_device(entry[3]) != dev):
-                        aligned = False
-                        break
-                    by_dev.setdefault(dev, []).append(entry)
-                if aligned:
-                    if len(by_dev) == 1:
-                        if group_decoupled or _dispatch.dispatch_context(active[0][0]).backend == "cuda":
-                            fused_impl = _dispatch.select_kernel("optim.adamw_fused", active)
-                    elif all(dev >= 0 and _dispatch.dispatch_context(dev_entries[0][0]).backend == "cuda"
-                             for dev, dev_entries in by_dev.items()):
-                        chosen = None
-                        for dev_entries in by_dev.values():
-                            cand = _dispatch.select_kernel("optim.adamw_fused", dev_entries)
-                            if cand is None or (chosen is not None and cand is not chosen):
-                                chosen = None
-                                break
-                            chosen = cand
-                        fused_impl = chosen
+                first_p = active[0][0]
+                pb0 = first_p.placement_backend
+                dev0 = first_p.device_id
+                single_dev_fast = (pb0 >= 0)
+                if single_dev_fast:
+                    for p_e, m_e, v_e, g_e, _ in active:
+                        if (p_e.placement_backend != pb0 or p_e.device_id != dev0
+                                or m_e.placement_backend != pb0 or m_e.device_id != dev0
+                                or v_e.placement_backend != pb0 or v_e.device_id != dev0
+                                or g_e.placement_backend != pb0 or g_e.device_id != dev0):
+                            single_dev_fast = False
+                            break
+                if single_dev_fast:
+                    if group_decoupled or _dispatch.dispatch_context(first_p).backend == "cuda":
+                        fused_impl = _dispatch.select_kernel("optim.adamw_fused", active)
+                        if (fused_impl is not None
+                                and _dispatch.select_kernel is _dispatch._NATIVE_SELECT_OWNER
+                                and _dispatch.dispatch_context is _dispatch._NATIVE_DISPATCH_CONTEXT):
+                            reg = _dispatch._kernels.get(("optim.adamw_fused", "cuda"))
+                            if (reg and len(reg) == 1 and reg[0].implementation is fused_impl
+                                    and getattr(fused_impl, "_is_builtin_cuda_fused_adamw", False)):
+                                global _BUILTIN_CUDA_FUSED_ADAMW_MOD
+                                if _BUILTIN_CUDA_FUSED_ADAMW_MOD is None:
+                                    from jittor.backends.cuda.kernels.optim import fused_adamw_cuda as _fac
+                                    _BUILTIN_CUDA_FUSED_ADAMW_MOD = _fac
+                                _fac = _BUILTIN_CUDA_FUSED_ADAMW_MOD
+                                if (fused_impl is _fac._cuda_fused_adamw_updates
+                                        and reg[0].supports is _fac._supports):
+                                    unpatched_builtin_selection = True
+                else:
+                    by_dev = {}
+                    aligned = True
+                    for entry in active:
+                        dev = _effective_device(entry[0])
+                        if (_effective_device(entry[1]) != dev
+                                or _effective_device(entry[2]) != dev
+                                or _effective_device(entry[3]) != dev):
+                            aligned = False
+                            break
+                        by_dev.setdefault(dev, []).append(entry)
+                    if aligned:
+                        if len(by_dev) == 1:
+                            if group_decoupled or _dispatch.dispatch_context(active[0][0]).backend == "cuda":
+                                fused_impl = _dispatch.select_kernel("optim.adamw_fused", active)
+                        elif all(dev >= 0 and _dispatch.dispatch_context(dev_entries[0][0]).backend == "cuda"
+                                 for dev, dev_entries in by_dev.items()):
+                            chosen = None
+                            for dev_entries in by_dev.values():
+                                cand = _dispatch.select_kernel("optim.adamw_fused", dev_entries)
+                                if cand is None or (chosen is not None and cand is not chosen):
+                                    chosen = None
+                                    break
+                                chosen = cand
+                            fused_impl = chosen
         if fused_impl is not None:
             # Provider selection is an observable callback boundary: rebuild
-            # eligibility and read counters after it, independently of active.
-            stepped = _adam_metadata_batch(pg, grads, param_steps, advance=True)
-            if stepped is not None:
-                params_l, moments_l, values_l = pg["params"], pg["m"], pg["values"]
-                active = [
-                    (params_l[i], moments_l[i], values_l[i], grads[i],
-                     param_steps[i]._value - 1)
-                    for i in stepped
-                ]
+            # eligibility and read counters after it whenever any user hook or
+            # override could have run. For the unpatched builtin CUDA provider
+            # with all entries active outside capture, selection is pure read-only
+            # and we can advance the already-validated private counters directly.
+            if (metadata_batched and unpatched_builtin_selection
+                    and not step_capture.active() and not step_capture.tracing()
+                    and len(active) == len(pg["params"])
+                    and all(type(c) is _AdamStep for c in list.__iter__(param_steps))):
+                for counter in list.__iter__(param_steps):
+                    counter._value += 1
+                stepped = None
             else:
-                stepped = []
-                active = []
-                for i, (p, g, v, m) in enumerate(zip(
-                        pg["params"], grads, pg["values"], pg["m"])):
-                    if not p.requires_grad or not isinstance(g, jt.Var) \
-                            or g.shape != p.shape:
-                        continue
-                    cur_step = int(param_steps[i])
-                    param_steps[i] = cur_step + 1
-                    stepped.append(i)
-                    active.append((p, m, v, g, cur_step))
+                stepped = _adam_metadata_batch(pg, grads, param_steps, advance=True)
+                if stepped is not None:
+                    params_l, moments_l, values_l = pg["params"], pg["m"], pg["values"]
+                    active = [
+                        (params_l[i], moments_l[i], values_l[i], grads[i],
+                         param_steps[i]._value - 1)
+                        for i in stepped
+                    ]
+                else:
+                    stepped = []
+                    active = []
+                    for i, (p, g, v, m) in enumerate(zip(
+                            pg["params"], grads, pg["values"], pg["m"])):
+                        if not p.requires_grad or not isinstance(g, jt.Var) \
+                                or g.shape != p.shape:
+                            continue
+                        cur_step = int(param_steps[i])
+                        param_steps[i] = cur_step + 1
+                        stepped.append(i)
+                        active.append((p, m, v, g, cur_step))
             lr_arg = lr
             if (not step_capture.active() and not step_capture.tracing()
                     and not isinstance(lr_arg, jt.Var)
