@@ -239,7 +239,9 @@ def get_model_state_dict(model, *, submodules=None, options=None):
 def _broadcast_state(state, options):
     dist = _torch().distributed
     if options.broadcast_from_rank0 and dist.is_initialized():
-        payload = [state]
+        # CUDA device ordinals are rank local. Never unpickle the source
+        # rank's CUDA storage on the receiving process.
+        payload = [_map_tree(state, _offload_to_cpu) if dist.get_rank() == 0 else None]
         dist.broadcast_object_list(payload, src=0)
         return payload[0]
     return state
@@ -260,7 +262,9 @@ def set_model_state_dict(model, state_dict, *, options=None):
         state = expanded
     provider = _fsdp(model)
     if provider is not None and options.full_state_dict:
-        provider._load_full_state_dict(model, state, strict=options.strict)
+        provider._load_full_state_dict(
+            model, state, strict=options.strict,
+            already_replicated=options.broadcast_from_rank0)
         return None
     loader = model.load_state_dict
     if getattr(loader, "__func__", None) is jt.Module.load_state_dict:

@@ -186,6 +186,12 @@ PyObject* compat_eager_arithmetic(PyObject* tensor_type, PyObject* operators,
 // @pyjt(_fast_binary)
 PyObject* fast_binary(PyObject* self, PyObject* other, int code);
 
+// @pyjt(_cuda_half_scalar_product)
+PyObject* cuda_half_scalar_product(PyObject* self, PyObject* scalar);
+
+// @pyjt(_autocast_tensor_binary)
+PyObject* autocast_tensor_binary(PyObject* self, PyObject* other, int code);
+
 // `nn.gelu(x)` (exact) as its Python body builds it, operator for operator:
 // `0.5 * x * (1.0 + erf(x * 0.7071067811865476))`, x widened to float32 for a
 // half type and the result cast back, each product and sum taken as
@@ -415,6 +421,9 @@ PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
 // Direct eager CUDA contiguous tensor clone via stream-ordered D2D memcpy.
 // @pyjt(_cuda_eager_clone)
 PyObject* cuda_eager_clone(PyObject* x_obj, PyObject* result_type);
+// @pyjt(_module_attr_pairs)
+PyObject* module_attr_pairs(PyObject* attrs, PyObject* cls);
+
 // Fast C++ DFS collection of deduplicated Module parameter Vars matching
 // Module._iter_param_vars() semantics. Returns a list of parameter Vars (or
 // (params, unregistered) when leaf_reg is provided and has missing entries),

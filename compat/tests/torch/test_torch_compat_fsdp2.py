@@ -683,7 +683,8 @@ class TestFSDP2Compat(unittest.TestCase):
         self.assertEqual(optimizer.param_groups[0]["_torch_steps"], [1, 0])
         jt.sync_all(True)
 
-    def test_unresharded_full_grad_is_visible_and_controls_step(self):
+    @mock.patch.object(fsdp_grad_sync.common, "_world_size", return_value=2)
+    def test_unresharded_full_grad_is_visible_and_controls_step(self, _world_size):
         fsdp, state, entries, full = self._fake_fsdp_state(([1.0, 2.0],))
         state.true_fsdp_unsharded = True
         fsdp._mark_fsdp_param_var(full[0], state, entries[0], "full")
@@ -921,7 +922,7 @@ class TestFSDP2Compat(unittest.TestCase):
         self.assertEqual(DataParallelMeshDims(shard="dp").shard_names, ("dp",))
 
         module = torch.nn.Linear(3, 2)
-        x = jt.array(np.random.RandomState(11).randn(4, 3).astype("float32"))
+        x = torch.tensor(np.random.RandomState(11).randn(4, 3).astype("float32"), device="cpu")
         ref = module(x).numpy()
         param_ids = [id(p) for p in module.parameters()]
 
@@ -1000,11 +1001,12 @@ class TestFSDP2Compat(unittest.TestCase):
             self.assertIs(wrapped._fsdp_state_dict_type[0], StateDictType.SHARDED_STATE_DICT)
         self.assertIs(wrapped._fsdp_state_dict_type[0], StateDictType.LOCAL_STATE_DICT)
         scaler = ShardedGradScaler(enabled=False)
-        self.assertEqual(scaler.state_dict(), {"enabled": False})
-        scaler.load_state_dict({"enabled": True})
-        self.assertEqual(scaler.state_dict(), {"enabled": True})
+        self.assertEqual(scaler.state_dict(), {})
+        scaler.load_state_dict({})
+        self.assertFalse(scaler.is_enabled())
+        self.assertEqual(scaler.state_dict(), {})
         self.assertIsNot(checkpoint_wrapper(module), module)
-        self.assertEqual(tuple(checkpoint(module, jt.ones((1, 3))).shape), (1, 2))
+        self.assertEqual(tuple(checkpoint(module, torch.ones((1, 3), device="cpu")).shape), (1, 2))
 
     def test_fsdp_module_metaclass_composes_with_abc(self):
         from torch.distributed.fsdp import FSDPModule

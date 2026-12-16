@@ -13,6 +13,7 @@ from jittor._core.function import Function
 from ._checkpoint_capture import Capture, flatten, unflatten, structure
 
 
+_replay_accumulator = ContextVar("jittor_checkpoint_accumulator", default=None)
 _rematerializing = ContextVar("jittor_checkpoint_rematerializing", default=False)
 _checkpoint_forward = ContextVar("jittor_checkpoint_forward", default=False)
 
@@ -49,13 +50,24 @@ def _active_accelerator_devices(values=()):
     return tuple(sorted(devices))
 
 
+def _ordered_cuda_rng(devices):
+    import jittor as jt
+
+    # On the default compute stream the executor has advanced all RNG
+    # cursors by submission time. Keep the device barrier for other streams
+    # and cross-device replay.
+    return (jt.has_cuda and jt.flags.use_cuda and not jt.compiler.has_acl
+            and devices == (int(jt.current_device()),)
+            and not jt.core._cuda_user_stream_get_current(devices[0]))
+
+
 def _rng_snapshot(devices=None):
     import jittor as jt
 
-    jt.sync_all(True)
-    cpu = jt.core.rng_state("cpu")
     if devices is None:
         devices = (int(jt.current_device()),) if jt.flags.use_cuda else ()
+    cpu = (jt.core._checkpoint_cpu_rng_state() if _ordered_cuda_rng(devices)
+           else jt.core.rng_state("cpu"))
     if devices and jt.compiler.has_acl:
         return cpu, "acl", tuple((dev, jt.core.rng_state("acl", dev)) for dev in devices)
     if devices and jt.has_cuda:
@@ -71,9 +83,11 @@ def _rng_snapshot(devices=None):
 def _rng_restore(state):
     import jittor as jt
 
-    jt.sync_all(True)
     cpu, backend, payload = state
-    jt.core.set_rng_state("cpu", cpu)
+    if backend == "cuda" and _ordered_cuda_rng(tuple(item[0] for item in payload)):
+        jt.core._set_checkpoint_cpu_rng_state(cpu)
+    else:
+        jt.core.set_rng_state("cpu", cpu)
     if backend == "acl":
         for device, data in payload:
             jt.core.set_rng_state("acl", data, device)
@@ -92,8 +106,18 @@ def _make_detached_leaves(capture, needs_grad):
     import jittor as jt
 
     parameter_ids = {key for _, _, key in capture.slots}
+    managed_ids = {key for owner, _, key in capture.slots
+                   if vars(owner).get("_forward_pre_hooks") and vars(owner).get("_forward_hooks")}
     leaves = []
     for value, enabled in zip(capture.values, needs_grad):
+        if (value.id in parameter_ids and value.is_backward_leaf
+                and (value.numel() == 0 or (value.id in managed_ids
+                     and value.__dict__.get("_torch_post_accumulate_hooks")))):
+            # A pre-forward hook may materialize storage on the original
+            # holder. This includes prefetched storage which is full at
+            # capture time but may be released before replay.
+            leaves.append(value)
+            continue
         if not enabled and value.id in parameter_ids and not value.requires_grad:
             # Frozen parameters do not need new autograd leaves. Reuse
             # their holders so replay can read subtype metadata.
@@ -114,6 +138,9 @@ def _make_detached_leaves(capture, needs_grad):
 
 class _Rematerialize(Function):
     def execute(self, *values):
+        return self.__dict__.pop("_boundary")
+
+    def forward_boundary(self):
         import jittor as jt
 
         leaves = _make_detached_leaves(self.capture, self.needs_grad)
@@ -179,13 +206,22 @@ class _Rematerialize(Function):
                 indices = [i for i, enabled in enumerate(self.needs_grad) if enabled]
                 # Missing (unused) captures are ordinary zero derivatives, not
                 # parameters to accumulate into as a side effect of this VJP.
-                computed = jt.core.grad_optional(loss, [leaves[i] for i in indices], True)
+                # Only the outer tape can be replayed. Keep no graph edges
+                # from its first-order results into this private VJP, including
+                # custom Functions whose contexts own saved activations.
+                computed = jt.core.grad_optional(loss, [leaves[i] for i in indices], False)
                 result = [None] * len(leaves)
                 for index, gradient in zip(indices, computed):
                     if gradient is not None:
-                        gradient.sync()
+                        gradient = gradient.detach()
                         gradient._set_first_order_only()
                     result[index] = gradient
+                jt.sync([g for g in result if g is not None], False, False)
+                # Reentrant backward can publish hook-managed leaves now.
+                # Do not also return those gradients to the outer engine.
+                accumulate = _replay_accumulator.get()
+                if accumulate is not None:
+                    accumulate(self.capture.values, leaves, result)
                 return tuple(result)
         finally:
             if self.preserve_rng_state:
@@ -221,6 +257,10 @@ def checkpoint(function, *args, preserve_rng_state=True, context_fn=None, **kwar
     op.amp_flags = {key: int(getattr(jt.flags, key))
                     for key in ("amp_reg", "auto_mixed_precision_level")}
     ctx = op._new_call_context()
+    # Let module hooks establish each parameter's real gradient shape
+    # before Function creates input tapes. Otherwise the temporary tape
+    # is a consumer of an empty placeholder when the first gather runs.
+    ctx._boundary = ctx.forward_boundary()
     flat = list(ctx._run_call(*capture.values))
     for i, diff in enumerate(ctx.output_diff):
         if not diff:

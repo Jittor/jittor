@@ -6,7 +6,7 @@ import types
 from contextlib import contextmanager
 
 from jittor_core import Var
-from jittor._core.module import Module, _walk
+from jittor._core.module import Module, _walk_modules
 
 
 def flatten(value, tensors, memo):
@@ -171,7 +171,7 @@ class Capture:
         if isinstance(value, Var):
             self._add(value)
         elif isinstance(value, Module):
-            for _, owner in _walk(value):
+            for owner in _walk_modules(value):
                 for name, tensor, role in owner._var_roles():
                     key = (id(owner), name)
                     if key in self._slot_seen:

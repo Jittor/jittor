@@ -378,3 +378,26 @@ def test_checkpoint_replays_parameter_dict_and_parameter_list(native_device):
         rtol=1e-5,
         atol=1e-6,
     )
+
+
+def test_checkpoint_preserves_pending_random_draws(native_device):
+    # Leave draws on both sides of each boundary lazy. Capturing a cursor
+    # before submission would shift the replay mask or the next draw.
+    def block(x):
+        return x * torch.rand(17, device=native_device)
+
+    def run(rematerialize):
+        torch.manual_seed(431)
+        x = torch.ones(17, device=native_device, requires_grad=True)
+        before = torch.rand(17, device=native_device)
+        y = checkpoint(block, x) if rematerialize else block(x)
+        if not rematerialize:
+            y.sync()
+        after = torch.rand(17, device=native_device)
+        y.sum().backward()
+        jt.sync_all(True)
+        return [snapshot(t) for t in (before, y, x.grad, after, torch.rand(17, device=native_device))]
+
+    expected = run(False)
+    for actual, reference in zip(run(True), expected):
+        np.testing.assert_array_equal(actual, reference)

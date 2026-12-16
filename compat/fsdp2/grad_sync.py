@@ -68,16 +68,36 @@ def _sync_sharded_grads_from_full_grads(state, full_grads, *, divide_by_world_si
         state, full_grads, divide_by_world_size=divide_by_world_size, api=shard)
 
 
+def _state_has_peers(state):
+    if state is None:
+        return common._world_size() > 1
+    shard_size = int(getattr(state, "true_fsdp_world_size", 1))
+    replicate = getattr(state, "replicate_group", None)
+    replicate_size = replicate.size() if replicate is not None else 1
+    return shard_size > 1 or replicate_size > 1
+
+
 def _globally_used_grads(local_used, state=None):
-    if common._world_size() <= 1:
+    if not _state_has_peers(state):
         return list(local_used)
     flags = jt.array(np.asarray(local_used, dtype=np.int32))
-    if not callable(getattr(flags, "mpi_all_reduce", None)):
-        raise RuntimeError("FSDP2 unused-gradient synchronization requires all_reduce")
-    group = getattr(state, "shard_group", None)
-    reduced = flags.mpi_all_reduce("sum") if group is None else group._all_reduce(flags, "sum")
+    reduced = flags
+    shard_group = getattr(state, "shard_group", None)
+    if state is None or int(getattr(state, "true_fsdp_world_size", 1)) > 1:
+        if shard_group is None:
+            if not callable(getattr(reduced, "mpi_all_reduce", None)):
+                raise RuntimeError("FSDP2 unused-gradient synchronization requires all_reduce")
+            reduced = reduced.mpi_all_reduce("sum")
+        elif shard_group.size() > 1:
+            if (shard_group._get_backend_name() == "nccl"
+                    and getattr(reduced, "placement_backend", None) == 0):
+                reduced = reduced.cuda(jt.current_device())
+            reduced = shard_group._all_reduce(reduced, "sum")
     replicate = getattr(state, "replicate_group", None)
-    if replicate is not None:
+    if replicate is not None and replicate.size() > 1:
+        if (replicate._get_backend_name() == "nccl"
+                and getattr(reduced, "placement_backend", None) == 0):
+            reduced = reduced.cuda(jt.current_device())
         reduced = replicate._all_reduce(reduced, "sum")
     return [bool(value) for value in np.asarray(reduced.numpy()).reshape(-1)]
 
@@ -108,7 +128,7 @@ def _visible_full_grads_from_shards(state):
                 (int(state.true_fsdp_flat_shard_numel) - real_numel,),
                 dtype=state.true_fsdp_flat_shard.dtype))
         local_flat = parts[0] if len(parts) == 1 else jt.concat(parts, dim=0)
-        full_flat = local_flat if common._world_size() <= 1 else common._all_gather_shards(local_flat, getattr(state, "shard_group", None))
+        full_flat = local_flat if state.true_fsdp_world_size <= 1 else common._all_gather_shards(local_flat, getattr(state, "shard_group", None))
         return [
             common._slice_flat(full_flat, entry.flat_offset, entry.numel).reshape(entry.shape)
             if used else None
@@ -120,7 +140,7 @@ def _visible_full_grads_from_shards(state):
             out.append(None)
             continue
         local = getattr(entry.shard, "_torch_grad")
-        gathered = local if common._world_size() <= 1 else common._all_gather_shards(local, getattr(state, "shard_group", None))
+        gathered = local if state.true_fsdp_world_size <= 1 else common._all_gather_shards(local, getattr(state, "shard_group", None))
         gathered = common._slice_flat(common._flatten_var(gathered), 0, entry.numel)
         out.append(gathered.reshape(entry.shape))
     return out
@@ -253,10 +273,39 @@ def optimizer_has_non_fsdp_params(opt):
     return False
 
 
+class _OffloadReplay:
+    """Return gathered weights and their completed gradients to host after replay."""
+
+    def __init__(self, accumulate):
+        self.accumulate = accumulate
+
+    def __call__(self, values, leaves, gradients):
+        self.accumulate(values, leaves, gradients)
+        for value, grad in zip(values, gradients):
+            if getattr(value, "_jittor_fsdp2_role", None) != "full":
+                continue
+            state = value._jittor_fsdp2_state
+            if state.offload_params and state.reshard_after_forward:
+                if grad is not None:
+                    grad.migrate_to_cpu()
+                value.migrate_to_cpu()
+
+
 def collect_fsdp_full_params_for_backward(optimizers):
+    from jittor.autograd.checkpoint import _replay_accumulator
+    states = _fsdp_states_from_optimizers(optimizers)
+    accumulate = _replay_accumulator.get()
+    if (accumulate is not None and not isinstance(accumulate, _OffloadReplay)
+            and any(getattr(state, "offload_params", False) for state in states)):
+        # The Torch backward scope owns the token and resets it on exit.
+        _replay_accumulator.set(_OffloadReplay(accumulate))
     targets = []
     seen = set()
-    for state in _fsdp_states_from_optimizers(optimizers):
+    for state in states:
+        if getattr(state, "checkpoint_backward", False):
+            targets.extend(e.shard for e in state.true_fsdp_params if e.requires_grad)
+            if not any(getattr(e, "pending_full_params", None) for e in state.true_fsdp_params):
+                continue
         has_forward_params = all(
             (getattr(entry, "full_param", None) is not None
              or bool(getattr(entry, "pending_full_params", None)))
@@ -290,6 +339,8 @@ def fill_fsdp_optimizer_grads_from_grad_map(optimizers, grad_by_id, *,
         return False
     entry_grad = {}
     for state in states:
+        staged = getattr(state, "checkpoint_backward", False)
+        state.checkpoint_backward = False
         pending = getattr(state, "true_fsdp_pending_full_grads", None)
         if pending is not None:
             for opt in optimizers or ():
@@ -332,7 +383,7 @@ def fill_fsdp_optimizer_grads_from_grad_map(optimizers, grad_by_id, *,
                 else:
                     saved_one = getattr(entry, "_jittor_fsdp_full_param_id", None)
                     full_ids = [saved_one] if saved_one is not None else []
-            grad = None
+            grad = vars(entry).pop("backward_contribution", None) if staged else None
             for full_id in full_ids:
                 part = grad_by_id.get(full_id)
                 if part is not None:
@@ -350,7 +401,7 @@ def fill_fsdp_optimizer_grads_from_grad_map(optimizers, grad_by_id, *,
                 state, full_grads, divide_by_world_size=divide_by_world_size)
             shard._release_full_params(state)
             continue
-        if not any(local_used) and common._world_size() <= 1:
+        if not any(local_used) and not _state_has_peers(state):
             # This backward pass never reached the state's parameters -- a second
             # optimizer's loss, say, while a sharded model sits idle in the same
             # process. On one rank there is no peer waiting on a collective, so
@@ -416,3 +467,55 @@ def fill_fsdp_optimizer_grads_from_grad_map(optimizers, grad_by_id, *,
     for opt in optimizers or ():
         refresh_visible_full_grads(opt)
     return True
+
+
+def _foreach_norm(self, ord=2, dtype=None):
+    """Combine per-rank powers before returning an offloaded DTensor norm."""
+    from ..torch.foreach import _foreach_norm as local_norm
+    norms = list(local_norm(self, ord, dtype))
+    groups = {}
+    for index, grad in enumerate(self):
+        group = getattr(grad, "_fsdp_norm_group", None)
+        if group is not None and group.size() > 1:
+            groups.setdefault(group, []).append(index)
+    p = float(ord)
+    for group, indices in groups.items():
+        values = jt.concat([norms[i].reshape((1,)) for i in indices])
+        if group._get_backend_name() == "nccl":
+            values = values.cuda(jt.current_device())
+        if abs(p) == float("inf"):
+            values = group._all_reduce(values, "max" if p > 0 else "min")
+        elif p == 0:
+            values = group._all_reduce(values, "sum")
+        else:
+            values = group._all_reduce(values ** p, "sum") ** (1 / p)
+        values = values.to(norms[indices[0]].device)
+        for offset, index in enumerate(indices):
+            norms[index] = values[offset].reshape(norms[index].shape)
+    return tuple(norms)
+
+
+def _clip_grads_with_norm_(parameters, max_norm, total_norm, foreach=None):
+    from ..torch.installers.nn.norm_utils import _clip_grads_with_norm_ as clip
+    parameters = [parameters] if isinstance(parameters, jt.Var) else list(parameters)
+    if parameters:
+        total_norm = total_norm.to(parameters[0].device)
+    return clip(parameters, max_norm, total_norm, foreach)
+
+
+def _clip_grad_norm_(parameters, max_norm, norm_type=2.0, error_if_nonfinite=False, **kwargs):
+    """Reduce offloaded shards' norms on their mesh before scaling CPU gradients."""
+    from ..torch.installers.nn.extra_api import _grads_of, clip_grad_norm_
+    from ..torch.grad import _clip_grads_with_norm_device, _get_total_norm_device
+
+    params = [parameters] if isinstance(parameters, jt.Var) else list(parameters)
+    if not any(getattr(getattr(p, "_jittor_fsdp2_state", None), "offload_params", False)
+               for p in params):
+        return clip_grad_norm_(params, max_norm, norm_type, error_if_nonfinite, **kwargs)
+    grads = _grads_of(params)
+    # NCCL cannot gather a CPU scalar. The mesh-aware foreach implementation
+    # stages only the vector of local norms, keeping the shards on the host.
+    norms = _foreach_norm(grads, norm_type) if grads else ()
+    total = _get_total_norm_device(norms, norm_type, error_if_nonfinite)
+    _clip_grads_with_norm_device(grads, max_norm, total)
+    return total

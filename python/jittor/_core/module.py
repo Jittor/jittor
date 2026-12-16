@@ -81,6 +81,7 @@ _VIEW_ROLES = {
 #: override it; only the implementations listed here are followed lazily, and
 #: any other override is left to walk its own subtree (see `_walk`).
 _WALK_CHILDREN = {}
+_attr_pairs = _jittor_core._module_attr_pairs
 _SEQ_DFS = None
 
 
@@ -261,7 +262,7 @@ def register_module_forward_pre_hook(hook, *, prepend=False, with_kwargs=False):
         _GLOBAL_HOOK_META.pop(key, None)
         _notify_global_hook_listeners()
 
-    return _RemovableHandle(_remove)
+    return _RemovableHandle(_remove, key)
 
 
 def register_module_forward_hook(hook, *, prepend=False, with_kwargs=False, always_call=False):
@@ -283,7 +284,7 @@ def register_module_forward_hook(hook, *, prepend=False, with_kwargs=False, alwa
         _GLOBAL_HOOK_META.pop(key, None)
         _notify_global_hook_listeners()
 
-    return _RemovableHandle(_remove)
+    return _RemovableHandle(_remove, key)
 
 
 class _ModuleVars(MutableMapping):
@@ -526,9 +527,13 @@ class Module:
         d = self.__dict__
         buffer_names = d.get("_buffer_names", ())
         parameter_names = d.get("_parameter_names", ())
-        return [(k, v) for k, v in d.items()
-                if isinstance(v, Var)
-                and (not (type(k) is str and k[:1] == "_")
+        pairs = _attr_pairs(d, Var)
+        if pairs is None:
+            pairs = [(k, v) for k, v in d.items() if isinstance(v, Var)]
+        if not pairs:
+            return pairs
+        return [(k, v) for k, v in pairs
+                if (not (type(k) is str and k[:1] == "_")
                      or k in buffer_names
                      or k in parameter_names)]
 
@@ -1155,7 +1160,7 @@ class Module:
             hooks.pop(key, None)
             meta.pop(key, None)
 
-        return _RemovableHandle(_remove)
+        return _RemovableHandle(_remove, key)
 
     def _unpack_hook(self, key, entry, meta):
         if isinstance(entry, tuple) and len(entry) == 2 and isinstance(entry[1], dict):
@@ -1420,7 +1425,7 @@ Returns a handle that removes both halves.
         def _remove_both():
             bi.remove()
             bo.remove()
-        return _RemovableHandle(_remove_both)
+        return _RemovableHandle(_remove_both, bi.id)
 
     def remove_backward_hook(self):
         ''' Removes the backward input and output hooks.
@@ -1439,6 +1444,16 @@ Returns a handle that removes both halves.
 
     def children(self) -> List:
         ''' Returns an List of the children modules. '''
+        # Standard dfs computes each child's own children before invoking
+        # the callback, even though it immediately prunes that subtree.
+        children = _WALK_CHILDREN.get(type(self).dfs)
+        if children is not None and "dfs" not in self.__dict__:
+            pairs = children(self)
+            if not pairs:
+                return []
+            if all(type(child).dfs in _WALK_CHILDREN and "dfs" not in child.__dict__
+                   for _, child in pairs):
+                return _uniq(child for _, child in pairs)
         cd = []
         seen = set()
         def callback(parents, k, v, n):
@@ -1841,8 +1856,11 @@ Returns a handle that removes both halves.
 
 def _module_children(module):
     """The ``(key, submodule)`` pairs `Module.dfs` descends into."""
-    return [(key, value) for key, value in module.__dict__.items()
-            if isinstance(value, Module)]
+    attrs = module.__dict__
+    pairs = _attr_pairs(attrs, Module)
+    if pairs is not None:
+        return pairs
+    return [(key, value) for key, value in attrs.items() if isinstance(value, Module)]
 
 
 _WALK_CHILDREN[Module.dfs] = _module_children

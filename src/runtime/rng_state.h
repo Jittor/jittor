@@ -43,6 +43,13 @@ struct AclRngSpan { int64 seed; int64 offset; };
 // already own the executor (kernel launchers) or enter from a host generator.
 EXTERN_LIB AclRngSpan reserve_acl_random(int device, int64 elements);
 
+// Internal activation replay only. Flush lazy draws and finish host-side
+// reservations without waiting for unrelated device work to complete.
+// @pyjt(_checkpoint_cpu_rng_state)
+string checkpoint_cpu_rng_state();
+// @pyjt(_set_checkpoint_cpu_rng_state)
+void set_checkpoint_cpu_rng_state(const string& state);
+
 // These checkpoint APIs are synchronized state operations, not passive
 // jt.introspection getters. Payloads are versioned and runtime-format specific.
 // backend is exactly "cpu" or "acl"; cpu device is 0, -1 selects current ACL.

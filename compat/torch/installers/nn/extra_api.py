@@ -346,11 +346,50 @@ _GRADS_OF_STATE_CLS = None
 _GRADS_OF_PROTOCOL_FN = None
 
 
+def _single_optimizer_grads(opt, frontend, params):
+    """Resolve optimizer and published gradients once per clipping call."""
+    from jittor.optim.base import Optimizer
+    from ...tensor_state import get_tensor_state
+    from ..tensor.autograd_api import _grad_get
+
+    if getattr(opt.find_grad, "__func__", None) is not Optimizer.find_grad:
+        return None
+    # A missing .grad consults every other live optimizer in registration
+    # order. Keep that protocol, and any custom accessors, on the slow path.
+    for ref in get_tensor_state(jt).active_optimizers:
+        other = ref()
+        if other is not None and other is not opt:
+            return None
+    canonical = (frontend.Tensor, frontend.nn.Parameter)
+    if any(type(p) not in canonical for p in params):
+        return None
+    if any(getattr(cls.grad, "fget", None) is not _grad_get for cls in canonical):
+        return None
+
+    # find_grad rebuilds the entire map on each miss so that in-place edits
+    # to parameter groups are visible. Take one fresh snapshot here. Never
+    # cache negative results across calls.
+    opt._build_grad_map()
+    by_id = opt._grad_map
+    out = []
+    for p in params:
+        grad = by_id.get(id(p))
+        if grad is None:
+            grad = getattr(p, "_torch_grad", None)
+        if grad is not None:
+            out.append(grad)
+    return out
+
+
 def _grads_of(params):
     global _GRADS_OF_STATE_CLS, _GRADS_OF_PROTOCOL_FN
     _context = get_install_context(jt)
     _torch_target = _context.target_namespace
     opt = latest_optimizer(_torch_target)
+    if opt is not None and isinstance(params, (list, tuple)) and len(params) > 1:
+        batch = _single_optimizer_grads(opt, _torch_target, params)
+        if batch is not None:
+            return batch
     if opt is None:
         state_cls = _GRADS_OF_STATE_CLS
         proto_fn = _GRADS_OF_PROTOCOL_FN
