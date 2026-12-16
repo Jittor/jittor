@@ -11,12 +11,11 @@ from jittor.backends.cuda.kernels.nn.complex_views import (
 )
 
 # Native complex64 <-> float32[..., 2] bridge. This lets FFT / linalg use the native
-# complex64 dtype while the internal kernels still consume a real/imag float pair:
-#   _complex64_to_real2 : complex64[...]   -> float32[..., 2]   (torch.view_as_real)
-#   _real2_to_complex64 : float32[..., 2]  -> complex64[...]     (torch.view_as_complex)
-# view_as_real/view_as_complex prefer the zero-copy reinterpret_view core op when available,
-# and fall back to isolated jt.code kernels otherwise. Both are wrapped as jt.Function with
-# each other as the adjoint backward, so the bridge is autograd-transparent on CPU+CUDA.
+# complex64 dtype while internal kernels consume a real/imag float pair:
+#   _complex64_to_real2_raw : complex64[...]  -> float32[..., 2]  (raw conversion / adjoint backward)
+#   _real2_to_complex64     : float32[..., 2] -> complex64[...]    (jt.Function wrapper)
+# Conversions prefer the zero-copy reinterpret_view core op when available, and fall back
+# to isolated jt.code kernels otherwise, using _complex64_to_real2_raw as the adjoint backward.
 def _complex64_to_real2_raw(z):
     reinterpret_view = getattr(jt, "reinterpret_view", None)
     if reinterpret_view is not None:
@@ -94,12 +93,12 @@ def _real2_to_complex64(x):
     return _Real2ToComplex64.apply(x)
 
 
-# Width-generic versions of the two bridges above: float32 pair <-> complex64
+# Width-generic versions of the complex/real-pair bridges above: float32 pair <-> complex64
 # *or* float64 pair <-> complex128, picking the target/expected width from
 # whichever side is already concrete (the component dtype on the way in,
-# the complex dtype on the way out). `_real2_to_complex64`/`_complex64_to_real2`
-# stay float32-only above; the public view and linalg bridges use the
-# width-generic helpers below to preserve float64 components as complex128.
+# the complex dtype on the way out). `_real2_to_complex64` stays float32-only
+# above; the public view and linalg bridges use the width-generic helpers
+# (`_complex_to_real2` / `_real2_to_complex`) below to preserve float64 as complex128.
 _COMPLEX_REAL_DTYPE = {"complex64": "float32", "complex128": "float64"}
 _REAL_COMPLEX_DTYPE = {"float32": "complex64", "float64": "complex128"}
 
