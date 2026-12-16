@@ -236,14 +236,38 @@ def get_model_state_dict(model, *, submodules=None, options=None):
     return result
 
 
+_STATE_BATCH_BYTES = 64 * 1024 * 1024
+
+
+def _state_batches(state):
+    # Keep the pickle, receive buffers and deserialized copy bounded by one
+    # batch (or a single large tensor), even for multi-gigabyte checkpoints.
+    batch = {}
+    size = 0
+    for key, value in state.items():
+        batch[key] = _map_tree(value, _offload_to_cpu)
+        if isinstance(value, jt.Var):
+            size += value.numel() * value.element_size()
+        if size >= _STATE_BATCH_BYTES:
+            yield batch
+            batch, size = {}, 0
+    if batch:
+        yield batch
+
+
 def _broadcast_state(state, options):
     dist = _torch().distributed
     if options.broadcast_from_rank0 and dist.is_initialized():
         # CUDA device ordinals are rank local. Never unpickle the source
         # rank's CUDA storage on the receiving process.
-        payload = [_map_tree(state, _offload_to_cpu) if dist.get_rank() == 0 else None]
-        dist.broadcast_object_list(payload, src=0)
-        return payload[0]
+        batches = _state_batches(state) if dist.get_rank() == 0 else iter(())
+        result = {}
+        while True:
+            payload = [next(batches, None)]
+            dist.broadcast_object_list(payload, src=0)
+            if payload[0] is None:
+                return result
+            result.update(payload[0])
     return state
 
 

@@ -192,3 +192,33 @@ def test_checkpoint_apis_have_importable_owner_and_require_location(monkeypatch)
         assert not hasattr(function, "_jittor_unimplemented")
         with pytest.raises(ValueError, match="checkpoint_id"):
             function({})
+
+
+@pytest.mark.parametrize("backend", ["cpu:gloo,cuda:nccl", "CUDA:NCCL, cpu:gloo"])
+def test_compound_backend_bootstraps_nccl(distributed_state, monkeypatch, backend):
+    def bootstrap(rank, world_size, **kwargs):
+        assert (rank, world_size, kwargs["backend"]) == (2, 4, backend)
+        monkeypatch.setattr(owner, "_native_distributed_active", lambda: True)
+        return True
+
+    monkeypatch.setattr(owner, "_bootstrap_native_distributed", bootstrap)
+    monkeypatch.setattr(owner._process_group, "init_process_group",
+                        lambda **kwargs: pytest.fail("unexpected CPU bootstrap"))
+    owner._init_process_group(backend, rank=2, world_size=4)
+    assert distributed_state[0]["initialized"]
+
+
+def test_ray_single_device_local_size_requires_launcher_metadata(monkeypatch):
+    pg = owner._process_group
+    assert pg._is_gloo_request("cpu:gloo") and pg._is_gloo_request("gloo")
+    monkeypatch.delenv("RAY_JOB_ID", raising=False)
+    monkeypatch.delenv("RAY_LOCAL_WORLD_SIZE", raising=False)
+    with pytest.raises(ValueError):
+        pg._local_world_size(1, 1, 2)
+    monkeypatch.setenv("RAY_JOB_ID", "job")
+    assert pg._local_world_size(1, 1, 2) == 2
+    monkeypatch.setenv("RAY_LOCAL_WORLD_SIZE", "2")
+    assert pg._local_world_size(1, 1, 8) == 2
+    for rank, size in ((-1, 1), (2, 1), (0, 0), (2, 2)):
+        with pytest.raises(ValueError):
+            pg._local_world_size(rank, size, 2)

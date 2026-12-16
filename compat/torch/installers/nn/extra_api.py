@@ -1677,7 +1677,13 @@ def linear_init(self, in_features, out_features, bias=True,
     native_linear_init = _context.state["nn_extra_native"]['native_linear_init']
     native_linear_init(self, in_features, out_features, bias)
     target_dtype = dtype if dtype is not None else _torch_target.get_default_dtype()
-    self.to(device=device, dtype=target_dtype)
+    # Freshly constructed weights have no earlier readers. A dtype-only
+    # conversion can rebind them directly, without Module.to's global fence.
+    from .module_methods import _MODULE_FLOAT_DTYPES, _module_cast_float_dtype
+    if device is None and isinstance(target_dtype, _torch_target.dtype) and target_dtype.name in _MODULE_FLOAT_DTYPES:
+        _module_cast_float_dtype(self, target_dtype.name)
+    else:
+        self.to(device=device, dtype=target_dtype)
 
 
 def embedding_init(self, num_embeddings, embedding_dim, padding_idx=None,

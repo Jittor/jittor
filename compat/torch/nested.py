@@ -68,7 +68,8 @@ class _NestedTensor:
         offs = [0]
         for length in lengths:
             offs.append(offs[-1] + length)
-        self._offsets = jt.array(np.asarray(offs, dtype=np.int64)).int64()
+        owner = compatibility_owner(jt)
+        self._offsets = owner.tensor(offs, dtype=owner.int64, device=self._values.device)
         self._lengths = None
 
     @classmethod
@@ -78,7 +79,12 @@ class _NestedTensor:
     @classmethod
     def from_jagged(cls, values, offsets, ragged_idx=None, lengths=None):
         values = values if isinstance(values, jt.Var) else jt.array(values)
-        offsets = offsets if isinstance(offsets, jt.Var) else jt.array(offsets)
+        owner = compatibility_owner(jt)
+        if not isinstance(offsets, jt.Var):
+            offsets = owner.tensor(offsets, dtype=owner.int64, device=values.device)
+        elif type(offsets) is jt.Var:
+            from .frontend import tensor_as_subclass
+            offsets = tensor_as_subclass(offsets, owner.Tensor)
         lengths = None if lengths is None else (
             lengths if isinstance(lengths, jt.Var) else jt.array(lengths))
         offs = [int(x) for x in np.asarray(

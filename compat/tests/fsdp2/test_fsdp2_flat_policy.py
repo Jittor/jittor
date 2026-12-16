@@ -46,6 +46,11 @@ class TestFsdp2FlatPolicy(unittest.TestCase):
         self.assertTrue(_fsdp2_flat_enabled(4, 1_000_000))
         self.assertFalse(_fsdp2_flat_enabled(4, 1_000_001))
 
+    def test_large_units_avoid_full_gradient_packing(self):
+        self.assertFalse(_fsdp2_flat_enabled(2, 128 * 1024 * 1024))
+        os.environ["JITTOR_FSDP2_FLAT"] = "1"
+        self.assertTrue(_fsdp2_flat_enabled(2, 128 * 1024 * 1024))
+
     def test_the_rank_threshold_moves(self):
         os.environ["JITTOR_FSDP2_FLAT_MAX_WORLD_SIZE"] = "8"
         self.assertTrue(_fsdp2_flat_enabled(8, 10_000_000))

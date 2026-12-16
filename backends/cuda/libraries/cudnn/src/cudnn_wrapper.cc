@@ -163,9 +163,6 @@ void cudnn_shutdown() {
 }
 
 struct cudnn_initer {
-    cudnn_initer() {
-        if (get_device_count()) add_device_switch_hook(cudnn_switch_device);
-    }
     ~cudnn_initer() { cudnn_shutdown(); }
 } init;
 

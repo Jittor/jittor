@@ -73,20 +73,6 @@ static void curand_seed_generator(curandGenerator_t g, uint64 seed) {
     checkCudaErrors( curandSetGeneratorOffset(g, 0) );
 }
 
-curandGenerator_t curand_bind_stream() {
-    int device = current_device();
-    checkCudaErrors(curandSetStream(gen, cuda_compute_stream(device)));
-    if ((int)curand_stream_binds.size() <= device)
-        curand_stream_binds.resize(device + 1);
-    curand_stream_binds[device]++;
-    return gen;
-}
-
-uint64 curand_stream_bind_count(int device) {
-    return device >= 0 && device < (int)curand_stream_binds.size()
-        ? curand_stream_binds[device] : 0;
-}
-
 static void curand_switch_device(int device) {
     if ((int)gens.size() <= device) gens.resize(device+1, nullptr);
     if (!gens[device]) {
@@ -101,6 +87,21 @@ static void curand_switch_device(int device) {
         curand_seed_generator(gens[device], curand_seeds[device]);
     }
     gen = gens[device];
+}
+
+curandGenerator_t curand_bind_stream() {
+    int device = current_device();
+    curand_switch_device(device);
+    checkCudaErrors(curandSetStream(gen, cuda_compute_stream(device)));
+    if ((int)curand_stream_binds.size() <= device)
+        curand_stream_binds.resize(device + 1);
+    curand_stream_binds[device]++;
+    return gen;
+}
+
+uint64 curand_stream_bind_count(int device) {
+    return device >= 0 && device < (int)curand_stream_binds.size()
+        ? curand_stream_binds[device] : 0;
 }
 
 // Put a device's generator back where a checkpoint left it.
@@ -162,7 +163,6 @@ struct curand_initer {
 inline curand_initer() {
     if (!get_device_count()) return;
     curand_last_seed = runtime_rng_state().global_seed;
-    add_device_switch_hook(curand_switch_device);
     add_set_seed_callback([](int) {
         const uint64 seed = runtime_rng_state().global_seed;
         curand_last_seed = seed;
@@ -175,7 +175,6 @@ inline curand_initer() {
         for (auto g : gens)
             if (g) curand_seed_generator(g, seed);
     });
-    LOGv << "curandCreate finished";
 }
 
 inline ~curand_initer() {

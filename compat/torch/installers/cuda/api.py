@@ -411,7 +411,7 @@ class CudaRuntimeState:
         self.cudnn_precision = "high"
         self.matmul_refinement = "high"
         self.empty_cache_mode = str(os.environ.get(
-            "JITTOR_TORCH_CUDA_EMPTY_CACHE", "0")).strip().lower()
+            "JITTOR_TORCH_CUDA_EMPTY_CACHE", "device")).strip().lower()
 
 
 def _identity(value):
@@ -560,22 +560,24 @@ class _CudaDeviceOf(_CudaDeviceContext):
 
 
 def _empty_cache():
-    if _cuda_runtime().empty_cache_mode in ("0", "false", "no", "off", "none", "noop"):
-        return
-    if _cuda_runtime().empty_cache_mode in ("", "1", "true", "yes", "on", "gc"):
-        try:
+    mode = _cuda_runtime().empty_cache_mode
+    if mode in ("device", "", "1", "true", "yes", "on", "gc", "sync", "full"):
+        if jt.has_cuda and not jt.compiler.has_acl:
+            from jittor.backends.cuda.kernels.cublas.lt_linear_cuda import clear_gated_weight_cache
+            clear_gated_weight_cache()
+    if mode == "device":
+        # Large CPU staging pools can retain an entire checkpoint in pinned
+        # memory. Reclaim those too at explicit release boundaries, without
+        # destroying small reusable host caches in the inference hot path.
+        if jt.core.device_memory_reserved(-1) - jt.core.device_memory_used(-1) >= 1 << 30:
             jt.gc()
-        except EXPECTED as exc:
-            swallowed("torch/installers/cuda/api.py _empty_cache: jt.gc()", exc)
-    elif _cuda_runtime().empty_cache_mode in ("sync", "full"):
-        try:
-            jt.sync_all(True)
-        except EXPECTED as exc:
-            swallowed("torch/installers/cuda/api.py _empty_cache: jt.sync_all(True)", exc)
-        try:
-            jt.gc()
-        except EXPECTED as exc:
-            swallowed("torch/installers/cuda/api.py _empty_cache: jt.gc()", exc)
+        else:
+            jt.core._empty_device_cache()
+    elif mode in ("", "1", "true", "yes", "on", "gc"):
+        jt.gc()
+    elif mode in ("sync", "full"):
+        jt.sync_all(True)
+        jt.gc()
 
 
 def _device_name(device=None, *a, **k):
@@ -2448,7 +2450,7 @@ _CUDA_FIDELITY_DETAILS = {
     _api_cudnn_is_available: "Reports whether the native Jittor cuDNN library is usable.",
     _api_cuda_get_device_capability: "Queried per device ordinal from the CUDA driver; falls back to (8, 0) where the driver query is unavailable.",
     _api_cuda_get_device_properties: "Name, compute capability, total memory, SM count and UUID are real and per ordinal; the remaining fields are class defaults.",
-    _empty_cache: "Environment-selected no-op, GC or synchronized GC; default is a memory hint.",
+    _empty_cache: "Releases idle device blocks and cached projections by default. Large host staging pools are also trimmed.",
     _get_float32_matmul_precision: "Frontend-owned CUDA matmul policy; native Jittor and cuDNN policies are independent.",
     _set_float32_matmul_precision: "Frontend-owned highest/high/medium CUDA matmul accumulation; does not change cuDNN or native Jittor.",
 }

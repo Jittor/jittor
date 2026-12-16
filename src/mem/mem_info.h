@@ -25,7 +25,7 @@ struct MemInfo {
 
     inline MemInfo(const MemInfo&) = default;
 
-    MemInfo();
+    explicit MemInfo(bool query_device = true);
 };
 
 EXTERN_LIB MemInfo mem_info;
