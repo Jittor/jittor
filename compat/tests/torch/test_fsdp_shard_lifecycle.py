@@ -193,3 +193,27 @@ def test_offloaded_foreach_norm_uses_all_ranks():
     model(torch.tensor([[1., 2., 3., 4.]], device="cuda")).sum().backward()
     norms = torch._foreach_norm([model.weight.grad], 2.)
     np.testing.assert_allclose(norms[0].item(), np.sqrt(120), rtol=1e-5)
+
+
+@two_ranks
+def test_reduce_scatter_offloads_before_master_dtype_conversion(monkeypatch):
+    from jittor.compat.fsdp2 import grad_sync
+    from torch.distributed.fsdp import MixedPrecisionPolicy
+
+    model = fully_shard(torch.nn.Linear(4, 4, bias=False),
+                        offload_policy=CPUOffloadPolicy(),
+                        mp_policy=MixedPrecisionPolicy(reduce_dtype=torch.bfloat16))
+    state = model._fsdp_state
+    source = torch.ones((4, 4), dtype=torch.bfloat16, device="cuda")
+    original = type(source).cpu
+    transfers = []
+
+    def record(self, *args, **kwargs):
+        transfers.append(self.dtype)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(source), "cpu", record)
+    grad, = grad_sync._sync_sharded_grads_from_full_grads(state, [source])
+    assert transfers == [torch.bfloat16]
+    assert grad.dtype == torch.float32 and grad.device.type == "cpu"
+    np.testing.assert_allclose(grad.numpy(), 1.)

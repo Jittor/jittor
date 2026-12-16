@@ -96,12 +96,14 @@ def _sync_sharded_grads_from_full_grads(state, full_grads, *, divide_by_world_si
         divisor = _effective_gradient_divisor(state, divide_by_world_size)
         if divisor is not None:
             flat_shard_grad = flat_shard_grad / divisor
+        if offload:
+            # Transfer the reduced dtype before widening to the optimizer
+            # dtype so both allocations never coexist on the accelerator.
+            flat_shard_grad = flat_shard_grad.cpu()
+            flat_shard_grad.sync()
         if flat_shard_grad.dtype != state.true_fsdp_flat_shard.dtype:
             flat_shard_grad = flat_shard_grad.cast(state.true_fsdp_flat_shard.dtype)
         flat_shard_grad = flat_shard_grad.stop_grad()
-        if offload:
-            flat_shard_grad = flat_shard_grad.cpu()
-            flat_shard_grad.sync()
         state.true_fsdp_last_flat_grad = flat_shard_grad
         sharded = [
             shard._mark_fsdp_param_var(grad.stop_grad(), state, entry, "grad_shard")
@@ -123,11 +125,13 @@ def _sync_sharded_grads_from_full_grads(state, full_grads, *, divide_by_world_si
         divisor = _effective_gradient_divisor(state, divide_by_world_size)
         if divisor is not None:
             shard_grad = shard_grad / divisor
-        if shard_grad.dtype != entry.shard.dtype:
-            shard_grad = shard_grad.cast(entry.shard.dtype)
         if offload:
+            # Transfer the reduced dtype before widening to the optimizer
+            # dtype so both allocations never coexist on the accelerator.
             shard_grad = shard_grad.cpu()
             shard_grad.sync()
+        if shard_grad.dtype != entry.shard.dtype:
+            shard_grad = shard_grad.cast(entry.shard.dtype)
         shard_grad = shard._mark_fsdp_param_var(shard_grad.stop_grad(), state, entry, "grad_shard")
         sharded.append(shard_grad)
     for grad in sharded:
