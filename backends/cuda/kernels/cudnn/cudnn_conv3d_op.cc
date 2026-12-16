@@ -11,6 +11,7 @@
 #include "cudnn_wrapper.h"
 #include "cudnn_user_checks.h"
 #include "cudnn_conv_algo_key.h"
+#include "cudnn_conv_plan.h"
 #include "core/executor.h"
 #include "ops/op_register.h"
 #include "mem/mem_info.h"
@@ -104,6 +105,7 @@ VarPtr CudnnConv3dOp::grad(Var* out, Var* dout, Var* v, int v_index) {
 
 #pragma clang diagnostic ignored "-Wtautological-compare"
 
+DECLARE_FLAG(int, keep_graph);
 EXTERN_LIB int cudnn_benchmark;
 
 template <typename T_ELEM> __inline__  cudnnDataType_t getDataType();
@@ -113,14 +115,6 @@ template <typename T_ELEM> __inline__  cudnnDataType_t getDataType();
 void CudnnConv3dOp::jit_run() {
     cudnnHandle_t handle_ = cudnn_bind_stream();
     auto& fwd_algo_cache = cudnn_fwd_algo_cache();
-
-    // Owned, so a throw anywhere below releases them. There is no backend
-    // fast path for 3-D yet (6.B14 left these on the legacy API), so unlike
-    // the 2-D ops they are built unconditionally.
-    CudnnTensorDescriptor cudnnIdesc;
-    CudnnFilterDescriptor cudnnFdesc;
-    CudnnTensorDescriptor cudnnOdesc;
-    CudnnConvolutionDescriptor cudnnConvDesc;
 
     int xn, xc, xd, xh, xw, wd, wh, ww, wci, wco, yn, yc, yd, yh, yw;
     int sx[] = {0,0,0,0,1};
@@ -132,51 +126,26 @@ void CudnnConv3dOp::jit_run() {
         memcpy(strideX, tmp, sizeof(tmp));
     } else {
         x->shape.unpack(xn, xd, xh, xw, xc);
-        int tmp[5] = {sx[0],sx[2],sx[3],sx[4],sx[1]};
+        int tmp[5] = {sx[0],sx[4],sx[1],sx[2],sx[3]};
         memcpy(strideX, tmp, sizeof(tmp));
     }
     int dimX[] = {xn, xc, xd, xh, xw};
-    // dimX: ncdhw
-    checkCudaErrors(cudnnSetTensorNdDescriptor(
-        cudnnIdesc, getDataType<Tx>(),
-        5, dimX, strideX
-    ));
 
     auto ws = w->shape;
     int dimW[] = {(int)ws[0],(int)ws[1],(int)ws[2],(int)ws[3],(int)ws[4]};
-    // cudnn only support this two format
-    // https://docs.nvidia.com/deeplearning/sdk/cudnn-api/index.html#cudnnSetFilterNdDescriptor
     #define filterFormat_oihw CUDNN_TENSOR_NCHW
     #define filterFormat_ohwi CUDNN_TENSOR_NHWC
-
-    // dimW: KCRS(oihw)
-    checkCudaErrors(cudnnSetFilterNdDescriptor(
-        cudnnFdesc, getDataType<Tw>(),
-        // filterFormat_@WFORMAT, 5, dimW
-        filterFormat_oihw, 5, dimW
-    ));
 
     int padA[] = {paddingd, paddingh, paddingw};
     int convstrideA[] = {strided, strideh, stridew};
     int dilationA[] = {dilationd, dilationh, dilationw};
-    // difference between
-    // CUDNN_CONVOLUTION and CUDNN_CROSS_CORRELATION
-    // is the kernel rc order
-    // currently, No perf difference is observed between
-    // this two mode
+
     bool has_fp16_or_bf16 = x->dtype() == ns_float16
         || y->dtype() == ns_float16 || w->dtype() == ns_float16
         || x->dtype() == ns_bfloat16
         || y->dtype() == ns_bfloat16 || w->dtype() == ns_bfloat16;
     cudnnDataType_t conv_compute_type =
         cudnn_conv_compute_type(has_fp16_or_bf16, getDataType<Ty>());
-    checkCudaErrors(cudnnSetConvolutionNdDescriptor(
-        cudnnConvDesc, 3,
-        padA, convstrideA, dilationA,
-        CUDNN_CROSS_CORRELATION, conv_compute_type
-    ));
-    // MIOpen requires groups to be set after descriptor initialization
-    checkCudaErrors(cudnnSetConvolutionGroupCount( cudnnConvDesc, groups ));
 
     int conv_math_key = 0;
 #ifndef IS_ROCM
@@ -184,14 +153,12 @@ void CudnnConv3dOp::jit_run() {
         && y->dtype() == ns_float32 && w->dtype() == ns_float32;
     cudnnMathType_t conv_math_type =
         cudnn_conv_math_type(has_fp16_or_bf16, fp32_conv);
-    checkCudaErrors(cudnnSetConvolutionMathType(cudnnConvDesc, conv_math_type));
     conv_math_key = static_cast<int>(conv_math_type);
 #endif
     LOGvvv << "cudnn_conv3d precision select:"
         << "precision=" >> float32_precision_tier_name(float32_cudnn_tier())
         << "computeType=" >> cudnn_data_type_name(conv_compute_type)
         << "mathType=" >> cudnn_math_type_name(conv_math_key);
-
 
     int sy[] = {0,0,0,0,1};
     for (int i=3; i>=0; i--) sy[i] = sy[i+1] * y->shape[i+1];
@@ -202,15 +169,58 @@ void CudnnConv3dOp::jit_run() {
         memcpy(strideY, tmp, sizeof(tmp));
     } else {
         y->shape.unpack(yn, yd, yh, yw, yc);
-        int tmp[5] = {sy[0],sy[2],sy[3],sy[4],sy[1]};
+        int tmp[5] = {sy[0],sy[4],sy[1],sy[2],sy[3]};
         memcpy(strideY, tmp, sizeof(tmp));
     }
     int dimY[] = {yn, yc, yd, yh, yw};
 
+#ifndef IS_ROCM
+    {
+        // Backend-API plan cache; falls through to the legacy path below when
+        // no plan can be built for this configuration.
+        const ConvPlanRequest req = [&]() {
+            const int saved_benchmark = cudnn_benchmark;
+            if (keep_graph == 2 && cudnn_benchmark == 0) cudnn_benchmark = 1;
+            ConvPlanRequest built = conv_plan_request_3d(
+                CONV_PLAN_FWD,
+                getDataType<Tx>(), getDataType<Tw>(), getDataType<Ty>(),
+                dimX, strideX, dimW, false,
+                dimY, strideY, padA, convstrideA, dilationA, conv_math_type);
+            cudnn_benchmark = saved_benchmark;
+            return built;
+        }();
+        LOGvvv << "cudnn_conv3d fwd algo cache key:"
+            << "conv3d.fwd;x=" >> x->dtype().to_cstring()
+            >> ";w=" >> w->dtype().to_cstring()
+            >> ";y=" >> y->dtype().to_cstring()
+            >> ";workspace_ratio=" >> max_workspace_ratio
+            >> ";hash=" >> ConvPlanRequestHash()(req);
+        if (cudnn_conv_backend_run(req, x->ptr<Tx>(), w->ptr<Tw>(), y->ptr<Ty>())) {
+            return;
+        }
+    }
+#endif
+
+    // ---- legacy cuDNN API fallback: from here on descriptors are needed ----
+    CudnnTensorDescriptor cudnnIdesc;
+    CudnnFilterDescriptor cudnnFdesc;
+    CudnnTensorDescriptor cudnnOdesc;
+    CudnnConvolutionDescriptor cudnnConvDesc;
+
     checkCudaErrors(cudnnSetTensorNdDescriptor(
-        cudnnOdesc, getDataType<Ty>(),
-        5, dimY, strideY
-    ));
+        cudnnIdesc, getDataType<Tx>(), 5, dimX, strideX));
+    checkCudaErrors(cudnnSetFilterNdDescriptor(
+        cudnnFdesc, getDataType<Tw>(), filterFormat_oihw, 5, dimW));
+    checkCudaErrors(cudnnSetTensorNdDescriptor(
+        cudnnOdesc, getDataType<Ty>(), 5, dimY, strideY));
+    checkCudaErrors(cudnnSetConvolutionNdDescriptor(
+        cudnnConvDesc, 3, padA, convstrideA, dilationA,
+        CUDNN_CROSS_CORRELATION, conv_compute_type));
+    // MIOpen requires groups to be set after descriptor initialization
+    checkCudaErrors(cudnnSetConvolutionGroupCount(cudnnConvDesc, groups));
+#ifndef IS_ROCM
+    checkCudaErrors(cudnnSetConvolutionMathType(cudnnConvDesc, conv_math_type));
+#endif
 
     cudnnConvolutionFwdAlgo_t algos[] = {
          CUDNN_CONVOLUTION_FWD_ALGO_GEMM,
