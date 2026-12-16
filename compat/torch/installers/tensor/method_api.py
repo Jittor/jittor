@@ -296,11 +296,37 @@ def _try_scalar_slice_fill(self, slices, value):
     return self._try_slice_fill_write(starts, lens, steps, float(value))
 
 
+def _basic_assignment_rank(index, ndim):
+    """Region rank for an already normalized tuple, or -1 for the general path."""
+    rank = ndim
+    ellipsis = False
+    for part in index:
+        if type(part) is int:
+            rank -= 1
+        elif part is Ellipsis and not ellipsis:
+            ellipsis = True
+        elif type(part) is not slice:
+            return -1
+    if len(index) - ellipsis > ndim:
+        return -1
+    return rank
+
+
 def _torch_setitem(self, slices, value):
     if _try_captured_indexed_store(self, slices, value):
         return self
     if _try_scalar_slice_fill(self, slices, value):
         return self
+    # Same-device, rank-matched basic slices need no mask conversion,
+    # leading singleton removal or advanced index migration. Leave detached
+    # storage writes and first-time gradient acquisition to the paths below.
+    if (type(slices) is tuple and isinstance(value, _NativeVar)
+            and not _owner.jt.flags.no_grad and self.requires_grad
+            and self.placement_backend >= 0
+            and self.placement_backend == value.placement_backend
+            and _basic_assignment_rank(slices, self.ndim) == value.ndim):
+        self._check_inplace_autograd()
+        return self.assign(self.setitem(slices, value))
     slices = _normalize_index_sequence(slices)
     slices = _normalize_getitem_index(self, slices)
     _context = get_install_context(_owner.jt)
