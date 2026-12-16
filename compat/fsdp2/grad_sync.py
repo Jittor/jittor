@@ -68,16 +68,36 @@ def _sync_sharded_grads_from_full_grads(state, full_grads, *, divide_by_world_si
         state, full_grads, divide_by_world_size=divide_by_world_size, api=shard)
 
 
+def _state_has_peers(state):
+    if state is None:
+        return common._world_size() > 1
+    shard_size = int(getattr(state, "true_fsdp_world_size", 1))
+    replicate = getattr(state, "replicate_group", None)
+    replicate_size = replicate.size() if replicate is not None else 1
+    return shard_size > 1 or replicate_size > 1
+
+
 def _globally_used_grads(local_used, state=None):
-    if common._world_size() <= 1:
+    if not _state_has_peers(state):
         return list(local_used)
     flags = jt.array(np.asarray(local_used, dtype=np.int32))
-    if not callable(getattr(flags, "mpi_all_reduce", None)):
-        raise RuntimeError("FSDP2 unused-gradient synchronization requires all_reduce")
-    group = getattr(state, "shard_group", None)
-    reduced = flags.mpi_all_reduce("sum") if group is None else group._all_reduce(flags, "sum")
+    reduced = flags
+    shard_group = getattr(state, "shard_group", None)
+    if state is None or int(getattr(state, "true_fsdp_world_size", 1)) > 1:
+        if shard_group is None:
+            if not callable(getattr(reduced, "mpi_all_reduce", None)):
+                raise RuntimeError("FSDP2 unused-gradient synchronization requires all_reduce")
+            reduced = reduced.mpi_all_reduce("sum")
+        elif shard_group.size() > 1:
+            if (shard_group._get_backend_name() == "nccl"
+                    and getattr(reduced, "placement_backend", None) == 0):
+                reduced = reduced.cuda(jt.current_device())
+            reduced = shard_group._all_reduce(reduced, "sum")
     replicate = getattr(state, "replicate_group", None)
-    if replicate is not None:
+    if replicate is not None and replicate.size() > 1:
+        if (replicate._get_backend_name() == "nccl"
+                and getattr(reduced, "placement_backend", None) == 0):
+            reduced = reduced.cuda(jt.current_device())
         reduced = replicate._all_reduce(reduced, "sum")
     return [bool(value) for value in np.asarray(reduced.numpy()).reshape(-1)]
 
@@ -381,7 +401,7 @@ def fill_fsdp_optimizer_grads_from_grad_map(optimizers, grad_by_id, *,
                 state, full_grads, divide_by_world_size=divide_by_world_size)
             shard._release_full_params(state)
             continue
-        if not any(local_used) and common._world_size() <= 1:
+        if not any(local_used) and not _state_has_peers(state):
             # This backward pass never reached the state's parameters -- a second
             # optimizer's loss, say, while a sharded model sits idle in the same
             # process. On one rank there is no peer waiting on a collective, so

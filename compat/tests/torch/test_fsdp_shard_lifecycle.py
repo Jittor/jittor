@@ -271,3 +271,29 @@ def test_checkpoint_inside_offloaded_unit_evicts_completed_replay(monkeypatch):
     assert _replay_accumulator.get() is None
     np.testing.assert_allclose(model.projection.weight.grad.numpy(), 1.5)
     np.testing.assert_allclose(x.grad.numpy(), 4.)
+
+
+def test_globally_used_grads_respects_state_mesh_and_group_all_reduce(monkeypatch):
+    from types import SimpleNamespace
+    from jittor.compat.fsdp2 import grad_sync
+
+    monkeypatch.setattr(grad_sync.common, "_world_size", lambda: 2)
+    local_only = SimpleNamespace(true_fsdp_world_size=1, shard_group=None, replicate_group=None)
+    assert grad_sync._globally_used_grads([True, False], local_only) == [True, False]
+
+    calls = []
+
+    class _FakeGroup:
+        def size(self):
+            return 2
+
+        def _get_backend_name(self):
+            return "gloo"
+
+        def _all_reduce(self, tensor, op):
+            calls.append(op)
+            return tensor + jt.array(np.asarray([0, 1], dtype=np.int32))
+
+    grouped = SimpleNamespace(true_fsdp_world_size=2, shard_group=_FakeGroup(), replicate_group=None)
+    assert grad_sync._globally_used_grads([True, False], grouped) == [True, True]
+    assert calls == ["sum"]
