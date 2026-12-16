@@ -1659,7 +1659,11 @@ void cuda_tier0_reduce(T0ReduceOp op, T0DType tx, T0DType ty,
                     k_reduce_block_half<true, float><<<blocks, 256, 0, cudaStreamPerThread>>>(op, x, y, meta);
                 }
             } else {
-                k_reduce_block_half<false, float><<<blocks, 256, 0, cudaStreamPerThread>>>(op, x, y, meta);
+                if (op == T0ReduceOp::Add || op == T0ReduceOp::Mean) {
+                    k_reduce_block_half<false, double><<<blocks, 256, 0, cudaStreamPerThread>>>(op, x, y, meta);
+                } else {
+                    k_reduce_block_half<false, float><<<blocks, 256, 0, cudaStreamPerThread>>>(op, x, y, meta);
+                }
             }
         } else {
             k_reduce_block<<<blocks, 256, 0, cudaStreamPerThread>>>(op, tx, ty, x, y, meta);

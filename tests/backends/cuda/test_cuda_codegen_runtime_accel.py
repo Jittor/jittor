@@ -20,6 +20,7 @@ Covers:
         path + zero peak VRAM growth).
 """
 
+import functools
 import glob
 import json
 import os
@@ -401,14 +402,22 @@ def test_p0_large_count_no_int32_tail_overflow_tier0_and_nvrtc():
         del out_bcast
         jt.gc()
 
-        # Also exercise k_fill_scalar_vec16 with large odd count
+        del src
+        jt.gc()
+
+    # Exercise cuda_tier0_fill_scalar -> k_fill_scalar_vec16 directly via fused
+    # scalar ArrayOp -> BroadcastToOp (no_fuse=0) with large odd count + guard buffers.
+    with jt.flag_scope(use_cuda=1, jit_tier="0", use_nvrtc=0, no_fuse=0), jt.no_grad():
+        s0_fill = jt.core._jit_tier_stats()
         out_fill = jt.full((n_big + 7,), 77, dtype="uint8")
         jt.sync([out_fill], True)
+        s1_fill = jt.core._jit_tier_stats()
+        assert s1_fill[2] > s0_fill[2], f"Expected Tier-0 fused fill_scalar path, got {s0_fill} -> {s1_fill}"
         assert np.all(guard_pre.numpy() == 0xA5), "Prefix guard corrupted by fill!"
         assert np.all(guard_post.numpy() == 0x5A), "Suffix guard corrupted by fill!"
         assert np.all(out_fill[:32].numpy() == 77)
         assert np.all(out_fill[n_big + 7 - 32:].numpy() == 77)
-        del out_fill, guard_pre, guard_post, src
+        del out_fill, guard_pre, guard_post
         jt.gc()
 
     # Exercise NVRTC generated vectorized tail with large odd count
@@ -424,6 +433,56 @@ def test_p0_large_count_no_int32_tail_overflow_tier0_and_nvrtc():
         assert np.all(y[n_big + 3 - 32:].numpy() == 15)
         del x, y
         jt.gc()
+
+
+def test_p0_nvcc_large_count_flat_and_inner_loop_no_int32_overflow():
+    """Pass-2 P0-1: Verify NVCC-generated vectorized remainder loops in BOTH
+    vectorize_flat_loop and vectorize_inner_loop use 64-bit induction arithmetic
+    and never wrap signed 32-bit index_t near INT32_MAX (n = (1<<31) - 2)."""
+    script = textwrap.dedent("""
+        import os
+        import numpy as np
+        import jittor as jt
+
+        n = (1 << 31) - 2  # 2147483646: jt_vecs * 16 + tid16 == 2^31 in uint8!
+        with jt.flag_scope(use_cuda=1, jit_tier="1", use_nvrtc=0, no_fuse=0), jt.no_grad():
+            x = jt.full((n,), 10, dtype="uint8")
+            jt.sync([x], True)
+
+            # 1. Flat vectorized loop (vectorize_flat_loop) with 14-byte remainder
+            with jt.profile_scope() as rep_flat:
+                y_flat = x + x
+                jt.sync([y_flat], True)
+            cc_flat = [r[1] for r in rep_flat[1:] if isinstance(r[1], str) and r[1].endswith(".cc") and os.path.isfile(r[1])]
+            assert cc_flat and any("jt_tail_start" in open(f).read() and "jt_remaining" in open(f).read() for f in cc_flat), (
+                f"Expected 64-bit tail loop in vectorize_flat_loop, checked {cc_flat}"
+            )
+            assert np.all(y_flat[:32].numpy() == 20)
+            assert np.all(y_flat[n - 32:].numpy() == 20)
+            del y_flat
+            jt.gc()
+
+            # 2. Non-collapsed inner loop (vectorize_inner_loop) with 14-byte remainder
+            x2 = x.reshape((1, n))
+            with jt.profile_scope() as rep_inner:
+                y_inner = x2 + jt.index((1, n), 1).uint8()
+                jt.sync([y_inner], True)
+            cc_inner = [r[1] for r in rep_inner[1:] if isinstance(r[1], str) and r[1].endswith(".cc") and os.path.isfile(r[1])]
+            assert cc_inner and any(
+                "jt_base_" in open(f).read() and "jt_tail_start" in open(f).read() and "jt_remaining" in open(f).read()
+                for f in cc_inner
+            ), f"Expected 64-bit tail loop in vectorize_inner_loop, checked {cc_inner}"
+            head_exp = ((10 + np.arange(32, dtype=np.int64)) & 0xFF).astype(np.uint8)
+            tail_exp = ((10 + np.arange(n - 32, n, dtype=np.int64)) & 0xFF).astype(np.uint8)
+            np.testing.assert_array_equal(y_inner[0, :32].numpy(), head_exp)
+            np.testing.assert_array_equal(y_inner[0, n - 32:].numpy(), tail_exp)
+            del x, x2, y_inner
+            jt.gc()
+        print("NVCC_LARGE_COUNT_OK")
+    """).strip()
+    proc = _child_process.run_child_script(script, timeout=180, text=True)
+    assert proc.returncode == 0, f"NVCC large-count child failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "NVCC_LARGE_COUNT_OK" in proc.stdout
 
 
 # ---------------------------------------------------------------------------
@@ -565,6 +624,71 @@ def test_g2_tier0_bf16_large_magnitude_cancellation_strict_math():
         jt.gc()
 
 
+def test_g2_tier0_fp16_strict_double_accum_parity():
+    """Pass-2 P2-3: Verify FP16 Add/Mean in k_reduce_block_half accumulates in
+    double (matching baseline strict math), preserving small exact terms (2^-10)
+    even when large opposing FP16 values (32768 + 32768 - 32768 - 32768) would
+    swamp float32 accumulation."""
+    tiny = np.float16(2.0 ** -10)
+    arr = np.zeros((4, 1280), dtype=np.float16)
+    arr[:, 0] = np.float16(32768.0)
+    arr[:, 256] = np.float16(32768.0)
+    arr[:, 512] = tiny
+    arr[:, 768] = np.float16(-32768.0)
+    arr[:, 1024] = np.float16(-32768.0)
+
+    with jt.flag_scope(use_cuda=1, jit_tier="0", use_nvrtc=0, cuda_kernel_math="strict", amp_reg=32), jt.no_grad():
+        x = jt.array(arr)
+        b = jt.zeros((4, 1), dtype="float16")
+        jt.sync([x, b], True)
+        s0 = jt.core._jit_tier_stats()
+        sm = (x + b).sum(dim=-1)
+        mn = (x + b).mean(dim=-1)
+        jt.sync([sm, mn], True)
+        s1 = jt.core._jit_tier_stats()
+        assert (s1[1] + s1[2]) > (s0[1] + s0[2]), f"Expected Tier-0 execution, got {s0} -> {s1}"
+        np.testing.assert_array_equal(_to_f32_np(sm), np.full(4, float(tiny), dtype=np.float32))
+        expected_mean = np.float16(float(tiny) / 1280.0).astype(np.float32)
+        np.testing.assert_array_equal(_to_f32_np(mn), np.full(4, expected_mean, dtype=np.float32))
+        del x, b, sm, mn
+        jt.gc()
+
+
+def test_g2_tier0_cuda_fill_scalar_vec16_all_dsizes_and_boundaries():
+    """Pass-2 P2-1: Directly exercise cuda_tier0_fill_scalar / k_fill_scalar_vec16
+    across all element sizes (1, 2, 4, 8 bytes) and tail boundaries via fused
+    Tier-0 scalar ArrayOp -> BroadcastToOp."""
+    cases = [
+        ("uint8", 0xAB, np.uint8(0xAB)),
+        ("float16", -3.25, np.float16(-3.25)),
+        ("bfloat16", 6.5, np.float32(6.5)),
+        ("float32", -123.5, np.float32(-123.5)),
+        ("int32", -0x1234567, np.int32(-0x1234567)),
+        ("float64", 1.23456789012345, np.float64(1.23456789012345)),
+        ("int64", 0x1122334455667788, np.int64(0x1122334455667788)),
+    ]
+    lengths = (1, 7, 15, 16, 17, 31, 33, 4099)
+    with jt.flag_scope(use_cuda=1, jit_tier="0", use_nvrtc=0, no_fuse=0), jt.no_grad():
+        s0 = jt.core._jit_tier_stats()
+        for dtype, val, expected in cases:
+            for length in lengths:
+                if dtype in ("float64", "int64"):
+                    # Preserve full 64-bit raw pattern (distinct low/high 32-bit words)
+                    t = jt.array(np.array([expected], dtype=dtype)).broadcast((length,))
+                else:
+                    t = jt.full((length,), val, dtype=dtype)
+                jt.sync([t], True)
+                got = _to_f32_np(t) if dtype == "bfloat16" else t.numpy()
+                assert got.shape == (length,)
+                np.testing.assert_array_equal(got, np.full((length,), expected, dtype=got.dtype))
+                del t
+        s1 = jt.core._jit_tier_stats()
+        assert s1[2] - s0[2] >= len(cases) * len(lengths), (
+            f"Expected Tier-0 fused fill_scalar executions, got {s0} -> {s1}"
+        )
+        jt.gc()
+
+
 def test_g2_tier0_broadcast_elision_multiconsumer_stop_fuse_and_slice_offsets():
     """P2-2: Directly exercise fused broadcast elision, multi-consumer broadcasts,
     stop_fuse() boundaries, and non-zero source/destination slice offsets in Tier-0."""
@@ -648,15 +772,13 @@ def test_g2_tier0_broadcast_elision_multiconsumer_stop_fuse_and_slice_offsets():
 @pytest.mark.parametrize("dtype", ["float32", "bfloat16", "float16"])
 def test_g4_native_adamw_eager_and_graph_200_params_parity(dtype, monkeypatch):
     """P2-3: Directly instrument eager vs graph dispatch and verify full 200-param parity."""
-    from jittor._runtime import dispatch as jt_dispatch
-
     rng = np.random.RandomState(2026)
     shapes = [(64, 64), (64,), (12,), (17,), (0, 8)] * 40  # 200 parameters
     init_p = [rng.randn(*s).astype(np.float32) for s in shapes]
     init_g = [rng.randn(*s).astype(np.float32) * 0.1 for s in shapes]
 
     orig_eager = jt.core._try_cuda_eager_fused_adamw
-    orig_select = jt_dispatch.select_kernel
+    orig_fused_op = jt.fused_adamw
 
     def run_native(fused_flag, eager_ready):
         eager_hits = [0]
@@ -668,19 +790,13 @@ def test_g4_native_adamw_eager_and_graph_200_params_parity(dtype, monkeypatch):
                 eager_hits[0] += 1
             return ok
 
-        def spy_select(op_name, ctx=None):
-            fn = orig_select(op_name, ctx) if ctx is not None else orig_select(op_name)
-            if op_name == "optim.adamw_fused" and fn is not None:
-                def wrapped(*a, **kw):
-                    graph_hits[0] += 1
-                    return fn(*a, **kw)
-                wrapped._is_builtin_cuda_fused_adamw = getattr(fn, "_is_builtin_cuda_fused_adamw", False)
-                return wrapped
-            return fn
+        def spy_fused_op(*args, **kwargs):
+            graph_hits[0] += 1
+            return orig_fused_op(*args, **kwargs)
 
         with monkeypatch.context() as mp:
             mp.setattr(jt.core, "_try_cuda_eager_fused_adamw", spy_eager)
-            mp.setattr("jittor.optim.algorithms.adam.select_kernel", spy_select)
+            mp.setattr(jt, "fused_adamw", spy_fused_op)
             with jt.flag_scope(use_cuda=1):
                 params = [jt.array(a).cast(dtype) for a in init_p]
                 grads = [jt.array(a).cast(dtype).stop_grad() for a in init_g]
@@ -794,12 +910,128 @@ def test_g4_native_adamw_iterator_provider_not_double_consumed():
             jt.gc()
 
 
+def test_g4_native_adamw_custom_optimizer_update_subclass_parity():
+    """Pass-2 P1-1: Native AdamW eager dispatch must NOT bypass a jt.Var subclass
+    overriding _optimizer_update on either materialized (eager-ready) or pending grads."""
+    p_init = np.array([1.0, -2.0, 3.0, -4.0], dtype=np.float32)
+    g_init = np.array([0.25, -0.5, 0.75, -1.0], dtype=np.float32)
+
+    def run_case(eager_ready):
+        calls = [0]
+
+        class TrackedParam(jt.Var):
+            def _optimizer_update(self, value):
+                calls[0] += 1
+                jt.Var.update(self, value)
+
+        with jt.flag_scope(use_cuda=1):
+            p = TrackedParam(p_init)
+            p.start_grad()
+            g_base = jt.array(g_init).stop_grad()
+            opt = jt.optim.AdamW([p], lr=0.1, betas=(0.9, 0.999), eps=1e-8,
+                                 weight_decay=0.01, fused=True)
+            jt.sync_all(True)
+            opt.param_groups[0]["grads"] = [g_base if eager_ready else (g_base * 1.0)]
+            opt.step()
+            jt.sync_all(True)
+            out_p = p.numpy().copy()
+            steps = list(opt.param_groups[0]["param_steps"])
+            del p, g_base, opt
+            jt.gc()
+            return out_p, calls[0], steps
+
+    out_mat, calls_mat, steps_mat = run_case(True)
+    out_pend, calls_pend, steps_pend = run_case(False)
+    assert calls_mat == 1, f"Expected custom _optimizer_update on materialized grad, got calls={calls_mat}"
+    assert calls_pend == 1, f"Expected custom _optimizer_update on pending grad, got calls={calls_pend}"
+    assert steps_mat == [1] and steps_pend == [1]
+    np.testing.assert_allclose(out_mat, out_pend, rtol=1e-6, atol=1e-6)
+
+
+def test_g4_native_adamw_functools_wraps_provider_override():
+    """Pass-2 P1-2: Native AdamW must NOT bypass an overridden provider decorated
+    with @functools.wraps(original_provider) on either materialized or pending grads."""
+    from jittor.backends.cuda.kernels.optim import fused_adamw_cuda
+
+    orig_provider = fused_adamw_cuda._cuda_fused_adamw_updates
+    p_init = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+    g_init = np.array([0.5, 0.5, 0.5, 0.5], dtype=np.float32)
+
+    for eager_ready in (True, False):
+        calls = [0]
+
+        @functools.wraps(orig_provider)
+        def wrapped_provider(active, lr, b0, b1, wd, eps):
+            calls[0] += 1
+            return [(pi - 10.0 * lr * gi, mi + gi, vi + gi * gi) for (pi, mi, vi, gi, _st) in active]
+
+        with jt.flag_scope(use_cuda=1):
+            p = jt.array(p_init)
+            p.start_grad()
+            g_base = jt.array(g_init).stop_grad()
+            opt = jt.optim.AdamW([p], lr=0.1, weight_decay=0.0, fused=True)
+            jt.sync_all(True)
+            try:
+                with override_kernel("optim.adamw_fused", "cuda", wrapped_provider):
+                    opt.param_groups[0]["grads"] = [g_base if eager_ready else (g_base * 1.0)]
+                    opt.step()
+                    jt.sync_all(True)
+                assert calls[0] == 1, (
+                    f"@functools.wraps provider bypassed on eager_ready={eager_ready}: calls={calls[0]}"
+                )
+                assert list(opt.param_groups[0]["param_steps"]) == [1]
+                np.testing.assert_allclose(p.numpy(), p_init - 1.0 * g_init, atol=1e-6)
+                np.testing.assert_allclose(opt.param_groups[0]["m"][0].numpy(), g_init, atol=1e-6)
+                np.testing.assert_allclose(opt.param_groups[0]["values"][0].numpy(), g_init * g_init, atol=1e-6)
+            finally:
+                del p, g_base, opt
+                jt.gc()
+
+
+def test_g4_realign_state_buffers_does_not_invoke_var_eq_with_none():
+    """Pass-2 P1-3: _realign_state_buffers must use identity checks (g is None)
+    instead of buffers.count(None), never invoking overloaded Var.__eq__(None)."""
+    class StrictEqGrad(jt.Var):
+        def __eq__(self, other):
+            if other is None:
+                raise TypeError("Var.__eq__ must not be called against None")
+            return super().__eq__(other)
+
+    with jt.flag_scope(use_cuda=1):
+        # 1. Mixed [None, StrictEqGrad]
+        p0 = jt.array(np.array([1.0, 2.0], dtype=np.float32))
+        p1 = jt.array(np.array([3.0, 4.0], dtype=np.float32))
+        p0.start_grad()
+        p1.start_grad()
+        opt = jt.optim.AdamW([p0, p1], lr=0.1, weight_decay=0.0, fused=True)
+        g1 = StrictEqGrad(np.array([0.5, 0.5], dtype=np.float32)).stop_grad()
+        jt.sync_all(True)
+        opt.param_groups[0]["grads"] = [None, g1]
+        opt.step()
+        jt.sync_all(True)
+        assert list(opt.param_groups[0]["param_steps"]) == [0, 1]
+        np.testing.assert_array_equal(p0.numpy(), np.array([1.0, 2.0], dtype=np.float32))
+        assert not np.allclose(p1.numpy(), np.array([3.0, 4.0], dtype=np.float32))
+
+        # 2. All-populated [StrictEqGrad, StrictEqGrad]
+        g0 = StrictEqGrad(np.array([0.25, 0.25], dtype=np.float32)).stop_grad()
+        g1b = StrictEqGrad(np.array([0.5, 0.5], dtype=np.float32)).stop_grad()
+        jt.sync_all(True)
+        opt.param_groups[0]["grads"] = [g0, g1b]
+        opt.step()
+        jt.sync_all(True)
+        assert list(opt.param_groups[0]["param_steps"]) == [1, 2]
+        assert not np.allclose(p0.numpy(), np.array([1.0, 2.0], dtype=np.float32))
+        del p0, p1, g0, g1, g1b, opt
+        jt.gc()
+
+
 def test_g4_fused_adamw_over_256_tensors_and_dynamic_n_reuse():
-    """P2-3: Exercise N = 1 -> 256 -> 300 -> 1 in one process, verify EVERY
-    param, moment, and variance against NumPy, and verify zero recompilations
-    across changing N."""
+    """Pass-2 P2-2: Exercise N = 1 -> 256 -> 300 -> 1 in one process, verify EVERY
+    param, moment, and variance against NumPy, assert matching fused_adamw*.so
+    artifact set is non-empty, and verify exact artifact set & mtimes are unchanged."""
     rng = np.random.RandomState(77)
-    cdir = jt.compiler.cache_path + "/jit"
+    cache_root = jt.compiler.cache_path
 
     def np_adamw_step1(p, g):
         p_new = p * (1.0 - 1e-3 * 0.01)
@@ -826,12 +1058,18 @@ def test_g4_fused_adamw_over_256_tensors_and_dynamic_n_reuse():
             out = jt.fused_adamw(params, moments, variances, grads, step, 1e-3, 0.9, 0.999, 0.01, 1e-8)
             jt.sync(list(out), True)
 
-            cur_so = set(glob.glob(cdir + "/*fused_adamw*.so"))
+            cur_so = {
+                path: os.stat(path).st_mtime_ns
+                for path in glob.glob(cache_root + "/**/*fused_adamw*.so", recursive=True)
+            }
             if so_after_first is None:
+                assert len(cur_so) >= 1, f"Expected compiled fused_adamw*.so under {cache_root}"
                 so_after_first = cur_so
             else:
-                new_so = cur_so - so_after_first
-                assert not new_so, f"Dynamic-N JIT key should reuse compiled FusedAdamwOp across N={n_tensors}, got new {new_so}"
+                assert cur_so == so_after_first, (
+                    f"Dynamic-N JIT key should reuse compiled FusedAdamwOp across N={n_tensors}: "
+                    f"before={so_after_first}, after={cur_so}"
+                )
 
             for idx in range(n_tensors):
                 rp, rm, rv = np_adamw_step1(p_np[idx], g_np[idx])

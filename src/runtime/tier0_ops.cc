@@ -1753,10 +1753,40 @@ bool tier0_try_execute_fused(FusedOp* fop, JK& jk) {
         }
     }
 
+    static const OpId id_array = op_ids::array();
+    std::unordered_map<Var*, std::pair<int, uint64_t>> host_scalars;
     for (Op* sub : fop->ops) {
-        if (sub->type_id() == id_broadcast && elided_bcast.count(static_cast<BroadcastToOp*>(sub)->z))
+        OpId sid = sub->type_id();
+        if (sid == id_broadcast && elided_bcast.count(static_cast<BroadcastToOp*>(sub)->z))
             continue;
+#if defined(IS_CUDA) && !defined(IS_COREX)
+        if (is_cuda && sid == id_broadcast) {
+            auto* btop = static_cast<BroadcastToOp*>(sub);
+            auto hs = host_scalars.find(btop->x);
+            if (hs != host_scalars.end() && btop->z->is_contiguous()
+                    && btop->x->num == 1 && btop->x->dtype() == btop->z->dtype()
+                    && btop->z->num > 0 && btop->z->num <= INT32_MAX) {
+                cuda_tier0_fill_scalar(
+                    btop->z->mem_ptr, hs->second.first, hs->second.second, (int32_t)btop->z->num);
+                host_scalars.erase(btop->z);
+                continue;
+            }
+        }
+#endif
         execute_tier0_subop(sub, backend, &elided_bcast);
+        if (is_cuda) {
+            if (sid == id_array) {
+                auto* aop = static_cast<ArrayOp*>(sub);
+                int dsize = aop->output->dsize();
+                if (aop->output->num == 1 && (dsize == 1 || dsize == 2 || dsize == 4 || dsize == 8)) {
+                    uint64_t raw = 0;
+                    std::memcpy(&raw, aop->ptr<char>(), (size_t)dsize);
+                    host_scalars[aop->output] = {dsize, raw};
+                }
+            } else {
+                for (Var* o : sub->outputs()) host_scalars.erase(o);
+            }
+        }
     }
 
     if (!deferred_copies.empty()) {

@@ -296,7 +296,10 @@ static void vectorize_flat_loop(KernelIR* ir, KernelIR* func, KernelIR* call, co
                                 FusedOp* fop, PassManager* pm) {
     if (!func->children.size()) return;
     KernelIR* loop = func->children.back().get();
-    if (loop->type != KernelIRType::loop || !loop->has_attr(kir::lvalue)) return;
+    if (loop->type != KernelIRType::loop || !loop->has_attr(kir::lvalue) || !loop->has_attr(kir::rvalue)) return;
+    if (loop->inner.size() < 3 || loop->inner[0]->type != KernelIRType::define
+            || loop->inner[1]->type != KernelIRType::none
+            || loop->inner[2]->type != KernelIRType::none) return;
     const string lv = loop->attrs[kir::lvalue];
     // The kernel's pointer arguments, by name, and their element types.
     unordered_map<string, string> pointers;
@@ -600,7 +603,7 @@ static void vectorize_flat_loop(KernelIR* ir, KernelIR* func, KernelIR* call, co
                     + ") * (int64)(" + s.dim_expr[inner_dim] + ")) % " + V + " == 0) && (" + outer_prev + ")))";
             }
             hoist_aligned += " && " + span_guard;
-            strided_loads += index_t + " jt_off_" + s.tag + ";\n{\n" + index_t + " " + lv + " = jt_iv * " + V + ";\n";
+            strided_loads += index_t + " jt_off_" + s.tag + ";\n{\n" + index_t + " " + lv + " = (" + index_t + ")(jt_iv * " + V + ");\n";
             for (const auto& st : s.stmts) strided_loads += st + "\n";
             strided_loads += "jt_off_" + s.tag + " = " + s.idx_var + ";\n}\n";
             strided_loads += vtype + " jt_raw_" + s.tag + " = *reinterpret_cast<const " + vtype + "*>(" + s.ptr + " + jt_off_" + s.tag + ");\n";
@@ -615,34 +618,40 @@ static void vectorize_flat_loop(KernelIR* ir, KernelIR* func, KernelIR* call, co
                     span += " * (int64)(" + s.dim_expr[d] + ")";
                 hoist_aligned += " && ((" + span + ") % " + V + " == 0)";
             }
-            strided_loads += index_t + " jt_off_" + s.tag + ";\n{\n" + index_t + " " + lv + " = jt_iv * " + V + ";\n";
+            strided_loads += index_t + " jt_off_" + s.tag + ";\n{\n" + index_t + " " + lv + " = (" + index_t + ")(jt_iv * " + V + ");\n";
             for (const auto& st : s.stmts) strided_loads += st + "\n";
             strided_loads += "jt_off_" + s.tag + " = " + s.idx_var + ";\n}\n";
             strided_loads += pointers[s.ptr] + " jt_bcast_" + s.tag + " = " + s.ptr + "[jt_off_" + s.tag + "];\n";
         }
     }
-    string vec_code;
+    const string range_expr = loop->attrs[kir::rvalue];
+    string vec_code = "const int64 jt_vecs = (" + aligned + ") ? (int64)(" + range_expr + ") / " + V + " : 0;\n";
     if (strided_sites.empty()) {
-        vec_code = index_t + " jt_vecs = (" + aligned + ") ? (" + loop->attrs[kir::rvalue] + ") / " + V + " : 0;\n"
-            "for (" + index_t + " jt_iv = tid0; jt_iv < jt_vecs; jt_iv += tnum0) {\n" + direct_loads +
+        vec_code += "for (int64 jt_iv = (int64)tid0; jt_iv < jt_vecs; jt_iv += (int64)tnum0) {\n" + direct_loads +
             "#pragma unroll\nfor (int jt_k = 0; jt_k < " + V + "; jt_k++) {\n" +
-            index_t + " " + lv + " = jt_iv * " + V + " + jt_k;\n" + body + "}\n" + stores + "}\n";
+            index_t + " " + lv + " = (" + index_t + ")(jt_iv * " + V + " + jt_k);\n" + body + "}\n" + stores + "}\n";
     } else {
-        vec_code = index_t + " jt_vecs = (" + aligned + ") ? (" + loop->attrs[kir::rvalue] + ") / " + V + " : 0;\n"
-            "if (" + hoist_aligned + ") {\n"
-            "for (" + index_t + " jt_iv = tid0; jt_iv < jt_vecs; jt_iv += tnum0) {\n" + direct_loads + strided_loads +
+        vec_code += "if (" + hoist_aligned + ") {\n"
+            "for (int64 jt_iv = (int64)tid0; jt_iv < jt_vecs; jt_iv += (int64)tnum0) {\n" + direct_loads + strided_loads +
             "#pragma unroll\nfor (int jt_k = 0; jt_k < " + V + "; jt_k++) {\n" +
-            index_t + " " + lv + " = jt_iv * " + V + " + jt_k;\n" + body + "}\n" + stores + "}\n"
+            index_t + " " + lv + " = (" + index_t + ")(jt_iv * " + V + " + jt_k);\n" + body + "}\n" + stores + "}\n"
             "} else {\n"
-            "for (" + index_t + " jt_iv = tid0; jt_iv < jt_vecs; jt_iv += tnum0) {\n" + direct_loads +
+            "for (int64 jt_iv = (int64)tid0; jt_iv < jt_vecs; jt_iv += (int64)tnum0) {\n" + direct_loads +
             "#pragma unroll\nfor (int jt_k = 0; jt_k < " + V + "; jt_k++) {\n" +
-            index_t + " " + lv + " = jt_iv * " + V + " + jt_k;\n" + body_direct_only + "}\n" + stores + "}\n"
+            index_t + " " + lv + " = (" + index_t + ")(jt_iv * " + V + " + jt_k);\n" + body_direct_only + "}\n" + stores + "}\n"
             "}\n";
     }
-    // The scalar loop strides by the threads actually launched: fewer than
-    // its range when it does everything, the grid being sized for vectors.
-    loop->inner[0]->attrs[kir::rvalue] = "jt_vecs * " + V + " + tid0";
-    loop->inner[2]->attrs[kir::code] = lv + "+=(" + index_t + ")gridDim.x*blockDim.x;";
+    vec_code += "const int64 jt_tail_start = jt_vecs * " + V + ";\n"
+        "const int64 jt_remaining = (int64)(" + range_expr + ") - jt_tail_start;\n";
+    // The scalar remainder/fallback loop strides in 64-bit arithmetic so
+    // `jt_tail_start + tid0` and `jt_t + stride` never wrap signed 32-bit
+    // index_t when `range` is near INT32_MAX, while keeping `lv` as `index_t`.
+    const string tail_var = "jt_t_" + lv;
+    loop->attrs[kir::lvalue] = tail_var;
+    loop->inner[0]->try_parse_define("int64 " + tail_var + " = (int64)tid0;");
+    loop->inner[1]->attrs[kir::code] = tail_var + " < jt_remaining;";
+    loop->inner[2]->attrs[kir::code] = tail_var + "+=(int64)gridDim.x*blockDim.x;";
+    loop->push_front(index_t + " " + lv + " = (" + index_t + ")(jt_tail_start + " + tail_var + ");");
     func->insert(func->children.size() - 1, vec_code, true);
 
     // A grid for the vectors.
@@ -788,6 +797,9 @@ static void vectorize_inner_loop(KernelIR* func, KernelIR* call,
     if (inner->type != KernelIRType::loop || !inner->has_attr(kir::lvalue) || !inner->has_attr(kir::rvalue))
         return;
     if (parent->children.empty() || parent->children.back().get() != inner) return;
+    if (inner->inner.size() < 3 || inner->inner[0]->type != KernelIRType::define
+            || inner->inner[1]->type != KernelIRType::none
+            || inner->inner[2]->type != KernelIRType::none) return;
     const string lv = inner->attrs[kir::lvalue];
     const string inner_range = inner->attrs[kir::rvalue];
 
@@ -955,7 +967,7 @@ static void vectorize_inner_loop(KernelIR* func, KernelIR* call,
         pm->oc->try_get_op_var_by_name(p.substr(0, p.size() - 1), op_id, opvar_id, vop, var);
         int bytes = lanes * (int)var->dsize();
         string vtype = vec_type_for_bytes(bytes);
-        base_defs += index_t + " jt_base_" + p + " = (" + unit_base[p] + ");\n";
+        base_defs += "const int64 jt_base_" + p + " = (int64)(" + unit_base[p] + ");\n";
         aligned += " && (size_t)(" + p + " + jt_base_" + p + ") % " + S(bytes) + " == 0";
         loads += vtype + " jt_raw_" + p;
         if (!stored.count(p))
@@ -969,14 +981,21 @@ static void vectorize_inner_loop(KernelIR* func, KernelIR* call,
     }
 
     string vec_code = base_defs
-        + index_t + " jt_vecs = (" + aligned + ") ? (" + inner_range + ") / " + V + " : 0;\n"
-        + "for (" + index_t + " jt_iv = " + tid + "; jt_iv < jt_vecs; jt_iv += " + tnum + ") {\n"
+        + "const int64 jt_vecs = (" + aligned + ") ? (int64)(" + inner_range + ") / " + V + " : 0;\n"
+        + "for (int64 jt_iv = (int64)" + tid + "; jt_iv < jt_vecs; jt_iv += (int64)" + tnum + ") {\n"
         + loads
         + "#pragma unroll\nfor (int jt_k = 0; jt_k < " + V + "; jt_k++) {\n"
-        + index_t + " " + lv + " = jt_iv * " + V + " + jt_k;\n"
-        + body + "}\n" + stores + "}\n";
+        + index_t + " " + lv + " = (" + index_t + ")(jt_iv * " + V + " + jt_k);\n"
+        + body + "}\n" + stores + "}\n"
+        + "const int64 jt_tail_start = jt_vecs * " + V + ";\n"
+        + "const int64 jt_remaining = (int64)(" + inner_range + ") - jt_tail_start;\n";
 
-    inner->inner[0]->attrs[kir::rvalue] = "jt_vecs * " + V + " + " + tid;
+    const string tail_var = "jt_t_" + lv;
+    inner->attrs[kir::lvalue] = tail_var;
+    inner->inner[0]->try_parse_define("int64 " + tail_var + " = (int64)" + tid + ";");
+    inner->inner[1]->attrs[kir::code] = tail_var + " < jt_remaining;";
+    inner->inner[2]->attrs[kir::code] = tail_var + "+=(int64)" + tnum + ";";
+    inner->push_front(index_t + " " + lv + " = (" + index_t + ")(jt_tail_start + " + tail_var + ");");
     parent->insert(parent->children.size() - 1, vec_code, true);
 
     // Rebalance thread budget: innermost loop needs range/V threads, freeing

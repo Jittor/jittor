@@ -162,5 +162,6 @@ _cuda_fused_adamw_updates.accepts_live_step = True
 _cuda_fused_adamw_updates.accepts_live_hyperparameters = True
 _cuda_fused_adamw_updates.live_hyperparameter_dtype = "float64"
 _cuda_fused_adamw_updates._is_builtin_cuda_fused_adamw = True
+_cuda_fused_adamw_updates._builtin_cuda_fused_adamw_identity = _cuda_fused_adamw_updates
 
 register_kernel("optim.adamw_fused", "cuda", _cuda_fused_adamw_updates, supports=_supports)

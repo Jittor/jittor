@@ -10,6 +10,23 @@ from ..base import (
     _state_buffer, _update_preserve_dtype,
 )
 
+_ORIG_UPDATE_PRESERVE_DTYPE = _update_preserve_dtype
+_ORIG_VAR_UPDATE = jt.core.Var.update
+_ORIG_VAR_OPTIMIZER_UPDATE = getattr(jt.core.Var, "_optimizer_update", None)
+
+
+def _native_eager_cuda_adamw_writers_intact(active):
+    """True when canonical Var writers have not been patched or subclassed."""
+    if (_update_preserve_dtype is not _ORIG_UPDATE_PRESERVE_DTYPE
+            or jt.core.Var.update is not _ORIG_VAR_UPDATE
+            or getattr(jt.core.Var, "_optimizer_update", None) is not _ORIG_VAR_OPTIMIZER_UPDATE):
+        return False
+    var_cls = jt.core.Var
+    for p, m, v, _, _ in active:
+        if type(p) is not var_cls or type(m) is not var_cls or type(v) is not var_cls:
+            return False
+    return True
+
 
 def _all_same_cuda_device(active):
     first = active[0][0]
@@ -324,7 +341,8 @@ class AdamW(Optimizer):
                 step_capture = _get_step_capture()
                 if (not step_capture.active() and not step_capture.tracing()
                         and not isinstance(lr, jt.Var)
-                        and getattr(fused, "_is_builtin_cuda_fused_adamw", False)):
+                        and getattr(fused, "_builtin_cuda_fused_adamw_identity", None) is fused
+                        and _native_eager_cuda_adamw_writers_intact(active)):
                     eager_adamw = getattr(jt.core, "_try_cuda_eager_fused_adamw", None)
                     if eager_adamw is not None:
                         with jt.no_grad():

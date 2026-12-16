@@ -117,7 +117,7 @@ def _realign_state_buffers(param_groups):
         for key, buffers in group.items():
             if key in _NON_STATE_KEYS or type(buffers) is not list or len(buffers) != n_params:
                 continue
-            if key == "grads" and buffers.count(None) == n_params:
+            if key == "grads" and all(g is None for g in buffers):
                 continue
             if state_lists is None:
                 state_lists = [buffers]
