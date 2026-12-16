@@ -33,6 +33,8 @@
 #include "runtime/tier0_ops.h"
 #include "codegen/opt/jit_searcher.h"
 #include "core/fused_op.h"
+#include "ops/composite/code_op.h"
+#include "ops/composite/contiguous_op.h"
 #include "runtime/backend.h"
 
 
@@ -183,10 +185,14 @@ void parallel_compile_all_ops(vector<int>& queue, vector<int>& range, FusedOp& f
     vector<unique_ptr<FusedOp>> fop_needs_compile;
     auto& jkl = get_jk();
     
+    const ExecPlan* batch_plan = fused_op.batch_plan;
+    CachedExecPlan* cached_plan = (!force_compile && batch_plan) ? batch_plan->cached_plan.get() : nullptr;
+    const bool uniform_placement = !explicit_tensor_placement_made.load(std::memory_order_relaxed);
     for (uint rid=0; rid<queue.size(); rid++) {
         int root = queue[rid];
         Op* op = ops[root];
         bool is_fused_op = false;
+        const CachedSegmentWire* seg_wire = nullptr;
         // Filled below, as soon as the operator is settled and while its
         // pointers are known live. Both failure handlers in this function print
         // this string instead of walking `Op*`s of their own; see CompileTask.
@@ -201,8 +207,33 @@ void parallel_compile_all_ops(vector<int>& queue, vector<int>& range, FusedOp& f
         if (op->type() != OpType::other) {
             int ll = (rid<queue.size()-1)?range[queue.size()-rid-2]:0, rr = range[queue.size()-rid-1];
             root = fuse_ops[rr-1];
-            op = load_fused_op(fused_op, fuse_ops, ops, ll, rr, tt);
-            is_fused_op = op == &fused_op;
+            bool use_wire = false;
+            if (cached_plan && rid < cached_plan->seg_wires.size()) {
+                const auto& cand_wire = cached_plan->seg_wires[rid];
+                bool single_contig = false;
+                if (rr - ll == 1) {
+                    Op* sop = ops[fuse_ops[ll]];
+                    if (sop->is_op(op_ids::contiguous())) {
+                        const auto cb = sop->execution_backend();
+                        if (cb == BackendId::Cpu) single_contig = true;
+                        else if (cb == BackendId::Cuda) {
+                            const auto* contig = static_cast<ContiguousOp*>(sop);
+                            if (contig->cuda_copy_width > 1 || contig->cuda_transpose_axis >= 0)
+                                single_contig = true;
+                        }
+                    }
+                }
+                if (!single_contig && fused_op.load_from_wire(*batch_plan, cand_wire)) {
+                    op = &fused_op;
+                    is_fused_op = true;
+                    seg_wire = &cand_wire;
+                    use_wire = true;
+                }
+            }
+            if (!use_wire) {
+                op = load_fused_op(fused_op, fuse_ops, ops, ll, rr, tt);
+                is_fused_op = op == &fused_op;
+            }
         }
         // `op`, never `fused_op.ops`. Printing the sub-operator list walks
         // every `Op*` in it, and that is exactly what was crashing in both
@@ -240,10 +271,38 @@ void parallel_compile_all_ops(vector<int>& queue, vector<int>& range, FusedOp& f
         TensorPlacementScope placement_scope(placement);
         Float32PrecisionScope precision_scope(op->float32_precision);
         LaunchOriginScope origin_scope(op->launch_origin);
-        op->prepare_execution_on(jkl, op->execution_backend_for(requested_backend));
+        const auto exec_backend = op->execution_backend_for(requested_backend);
+        if (!force_compile && is_fused_op && exec_plan_cache_enable.load(std::memory_order_relaxed)
+                && fused_op.try_resolve_cached_kernel(
+                    exec_backend, uniform_placement, requested_backend,
+                    cached_plan, rid, seg_wire)) {
+            continue;
+        }
+        if (!force_compile && !is_fused_op && jit_tier_mode() != 0
+                && op->is_op(op_ids::code())
+                && static_cast<CodeOp*>(op)->cached_entry_matches(exec_backend)) {
+            exec_plan_cache_note_code_fast_skip();
+            continue;
+        }
+        if (is_fused_op && seg_wire) {
+            if (!fused_op.edges_valid) {
+                fused_op.edges = seg_wire->edges_plan;
+                fused_op.edges_valid = true;
+            }
+            if (!fused_op.indices_valid) fused_op.ensure_indices();
+        }
+        op->prepare_execution_on(jkl, exec_backend);
         if (jkl.empty()) continue;
 
-        if (jit_key_mapper.contains(jkl.to_cstring(), (size_t)jkl.size)) continue;
+        if (jit_key_mapper.contains(jkl.to_cstring(), (size_t)jkl.size)) {
+            if (!force_compile && is_fused_op && exec_plan_cache_enable.load(std::memory_order_relaxed)
+                    && jit_fused_ops.find_copy(jkl.to_cstring(), (size_t)jkl.size, fused_op.context_owner)) {
+                fused_op.store_resolved_kernel(
+                    exec_backend, uniform_placement, requested_backend,
+                    cached_plan, rid, seg_wire);
+            }
+            continue;
+        }
         if (tier0_should_skip_parallel_compile(op, is_fused_op)) continue;
 
         // Copy the key only on cache miss; JK is reusable scratch storage

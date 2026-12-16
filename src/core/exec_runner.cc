@@ -22,6 +22,7 @@
 #include "ops/op_register.h"
 #include "ops/composite/array_op.h"
 #include "ops/composite/code_op.h"
+#include "ops/composite/contiguous_op.h"
 #include "codegen/nvrtc_compiler.h"
 #include "ops/composite/fetch_op.h"
 #include "ops/composite/tape_op.h"
@@ -1338,13 +1339,40 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
         int root = queue[rid];
         Op* op = ops[root];
         bool is_fused_op = false;
+        const CachedSegmentWire* seg_wire = nullptr;
         if (PREDICT_BRANCH_NOT_TAKEN(V_ON(1))) prepared_jit_key.clear();
         try {
         if (op->type() != OpType::other) {
             int ll = (rid<queue.size()-1)?range[queue.size()-rid-2]:0, rr = range[queue.size()-rid-1];
             root = fuse_ops[rr-1];
-            op = load_fused_op(fused_op, fuse_ops, ops, ll, rr, tt);
-            is_fused_op = op == &fused_op;
+            bool use_wire = false;
+            if (plan.cached_plan && rid < plan.cached_plan->seg_wires.size()) {
+                const auto& cand_wire = plan.cached_plan->seg_wires[rid];
+                bool single_contig = false;
+                if (rr - ll == 1) {
+                    Op* sop = ops[fuse_ops[ll]];
+                    if (sop->is_op(op_ids::contiguous())) {
+                        const auto cb = sop->execution_backend();
+                        if (cb == BackendId::Cpu) {
+                            single_contig = true;
+                        } else if (cb == BackendId::Cuda) {
+                            const auto* contig = static_cast<ContiguousOp*>(sop);
+                            if (contig->cuda_copy_width > 1 || contig->cuda_transpose_axis >= 0)
+                                single_contig = true;
+                        }
+                    }
+                }
+                if (!single_contig && fused_op.load_from_wire(plan, cand_wire)) {
+                    op = &fused_op;
+                    is_fused_op = true;
+                    seg_wire = &cand_wire;
+                    use_wire = true;
+                }
+            }
+            if (!use_wire) {
+                op = load_fused_op(fused_op, fuse_ops, ops, ll, rr, tt);
+                is_fused_op = op == &fused_op;
+            }
         }
         // A kept graph run again: an in-graph constant has already moved its
         // data into its output (ArrayOp::run), so there is nothing to run --
@@ -1497,6 +1525,7 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
                     if (!holding) reuse = stream = false;
                 }
                 if (reuse || stream) {
+                    if (!fused_op.indices_valid) fused_op.ensure_indices();
                     reuse_scratch.mark_last_used(fused_op, plan.release_after[rid], plan.all_vars);
                     // What running the segment would flag anyway (see below), so
                     // that `_needed_by_backward` is final when it is read.
@@ -1550,10 +1579,49 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
             }
         }
         #endif
+        bool use_cached_fused_kernel = false;
+        bool should_store_fused_kernel = false;
+        bool use_cached_code_op = false;
+        CodeOp* fast_code_op = nullptr;
+        const bool uniform_placement = !explicit_tensor_placement_made.load(std::memory_order_relaxed);
+        const bool fast_key_allowed = !storage_view
+        #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+            && !use_precompiled_in_plan
+        #endif
+            && !V_ON(1) && !profiler_enable && trace_py_var < 2;
+        if (fast_key_allowed && is_fused_op && exec_plan_cache_enable.load(std::memory_order_relaxed)) {
+            if (fused_op.try_resolve_cached_kernel(
+                    execution_backend, uniform_placement, requested_backend,
+                    plan.cached_plan.get(), rid, seg_wire)) {
+                use_cached_fused_kernel = true;
+            } else {
+                should_store_fused_kernel = true;
+                if (seg_wire && !fused_op.edges_valid) {
+                    fused_op.edges = seg_wire->edges_plan;
+                    fused_op.edges_valid = true;
+                }
+                if (!fused_op.indices_valid) fused_op.ensure_indices();
+            }
+        } else if (is_fused_op && seg_wire) {
+            if (!fused_op.edges_valid) {
+                fused_op.edges = seg_wire->edges_plan;
+                fused_op.edges_valid = true;
+            }
+            if (!fused_op.indices_valid) fused_op.ensure_indices();
+        } else if (fast_key_allowed && !is_fused_op && jit_tier_mode() != 0
+                && op->is_op(op_ids::code())) {
+            CodeOp* cand = static_cast<CodeOp*>(op);
+            if (cand->cached_entry_matches(execution_backend)) {
+                fast_code_op = cand;
+                use_cached_code_op = true;
+                exec_plan_cache_note_code_fast_skip();
+            }
+        }
         if (storage_view
         #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
                 || use_precompiled_in_plan
         #endif
+                || use_cached_fused_kernel || use_cached_code_op
            )
             jkl.clear();
         else
@@ -1662,7 +1730,29 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
                 launch_precompiled_single_cuda_op(precompiled_in_plan);
             else
             #endif
+            if (use_cached_fused_kernel) {
+                fused_op.context->entry(&fused_op);
+            } else if (use_cached_code_op) {
+                fast_code_op->cached_jit_entry(op);
+                if (PREDICT_BRANCH_NOT_TAKEN(
+                        device_storage_invalidate_hook.load(std::memory_order_relaxed) != nullptr)) {
+                    for (Var* out : op->outputs()) {
+                        if (!out || !out->mem_ptr || !out->allocator || !out->allocator->is_cuda())
+                            continue;
+                        const int64 span = out->storage_span_bytes();
+                        notify_device_storage_invalidated(
+                            out->allocator->device(), out->mem_ptr,
+                            span > 0 ? static_cast<size_t>(span) : 0u);
+                    }
+                }
+            } else {
                 op->execute_prepared_on(jkl, execution_backend);
+                if (should_store_fused_kernel) {
+                    fused_op.store_resolved_kernel(
+                        execution_backend, uniform_placement, requested_backend,
+                        plan.cached_plan.get(), rid, seg_wire);
+                }
+            }
             // An integer `//`, `%` or fmod by zero in a host kernel (see
             // type/floor_divide_compute.h) must surface at that operation.
             if (!is_cuda && PREDICT_BRANCH_NOT_TAKEN(
