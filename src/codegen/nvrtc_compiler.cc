@@ -1306,8 +1306,8 @@ struct JtIndexDivisor {
         }
     }
     ss << "\n) {\n";
-    ss << "    int tid = (int)(blockIdx.x * blockDim.x + threadIdx.x);\n";
-    ss << "    int gstride = (int)(gridDim.x * blockDim.x);\n";
+    ss << "    long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n";
+    ss << "    long long gstride = (long long)gridDim.x * blockDim.x;\n";
 
     // Use the same indexing for the first lane of a pack and each
     // scalar lane. Stride metadata remains a launch argument.
@@ -1365,8 +1365,8 @@ struct JtIndexDivisor {
     const auto emit_vec_loop = [&](int w, bool use_raw, const char* count_expr) {
         // Load every input before storing outputs so a dying input buffer
         // can also serve as an output.
-        ss << "    for (int vi = tid; vi < " << count_expr << "; vi += gstride) {\n";
-        ss << "        int i = vi * " << w << ";\n";
+        ss << "    for (long long vi = tid; vi < (long long)" << count_expr << "; vi += gstride) {\n";
+        ss << "        int i = (int)(vi * " << w << ");\n";
         emit_offsets();
         for (size_t k = 0; k < plan.inputs.size(); ++k) {
             auto dtype = plan.inputs[k].dtype;
@@ -1411,16 +1411,21 @@ struct JtIndexDivisor {
         ss << "        int v4_num = -vec_num;\n";
         emit_vec_loop(4, true, "v4_num");
         ss << "    }\n";
-        ss << "    int tail_start = (vec_num > 0) ? (vec_num * 8) : ((vec_num < 0) ? ((-vec_num) * 4) : 0);\n";
-        ss << "    for (int i = tail_start + tid; i < num; i += gstride) {\n";
+        ss << "    long long tail_start = (vec_num > 0) ? ((long long)vec_num * 8LL) : ((vec_num < 0) ? ((long long)(-vec_num) * 4LL) : 0LL);\n";
+        ss << "    long long remaining = (long long)num - tail_start;\n";
+        ss << "    for (long long t = tid; t < remaining; t += gstride) {\n";
+        ss << "        int i = (int)(tail_start + t);\n";
     } else {
         if (vec_width > 1) {
             emit_vec_loop(vec_width, vec_width != 4, "vec_num");
         }
         // Scalar tail and the fallback for layouts that cannot load a pack.
-        ss << "    for (int i = ";
-        if (vec_width > 1) ss << "vec_num * " << vec_width << " + ";
-        ss << "tid; i < num; i += gstride) {\n";
+        ss << "    long long tail_start = ";
+        if (vec_width > 1) ss << "(long long)vec_num * " << vec_width << "LL;\n";
+        else ss << "0LL;\n";
+        ss << "    long long remaining = (long long)num - tail_start;\n";
+        ss << "    for (long long t = tid; t < remaining; t += gstride) {\n";
+        ss << "        int i = (int)(tail_start + t);\n";
     }
     emit_offsets();
     for (size_t k = 0; k < plan.inputs.size(); ++k) {
@@ -1881,10 +1886,13 @@ void nvrtc_fused_entry(Op* op) {
         backend_stream({BackendId::Cuda, dev >= 0 ? dev : 0}, BackendStreamKind::Compute).handle);
 
     const unsigned int block = 256u;
-    int work_items = (plan.vec_width > 1 && vec_num != 0) ? (vec_num > 0 ? vec_num : -vec_num) : num;
-    unsigned int grid = (unsigned int)((work_items + (int)block - 1) / (int)block);
-    if (grid == 0) grid = 1;
-    if (grid > 65535u) grid = 65535u;
+    int64_t work_items = (plan.vec_width > 1 && vec_num != 0)
+        ? static_cast<int64_t>(vec_num > 0 ? vec_num : -vec_num)
+        : static_cast<int64_t>(num);
+    int64_t grid64 = (work_items + static_cast<int64_t>(block) - 1) / static_cast<int64_t>(block);
+    if (grid64 < 1) grid64 = 1;
+    if (grid64 > 65535) grid64 = 65535;
+    unsigned int grid = static_cast<unsigned int>(grid64);
 
     auto& api = nvrtc_api();
     CUresult rc = api.cuLaunchKernel(func, grid, 1, 1, block, 1, 1, 0, stream, params, nullptr);

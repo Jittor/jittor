@@ -336,23 +336,38 @@ class AdamW(Optimizer):
                 updates = fused(
                     active, lr, b0, b1, weight_decay, eps)
                 copied = False
-                if _OPTIM_BATCH_UPDATE_VARS is not None:
+                # Providers may return single-pass iterators/generators; only
+                # attempt speculative batch writeback on concrete sequences.
+                if (_OPTIM_BATCH_UPDATE_VARS is not None
+                        and type(updates) in (list, tuple)
+                        and len(updates) == len(active)):
                     targets = []
                     values = []
-                    for (p, m, v, _, _), (new_p, new_m, new_v) in zip(active, updates):
+                    valid = True
+                    for (p, m, v, _, _), triple in zip(active, updates):
+                        if type(triple) not in (list, tuple) or len(triple) != 3:
+                            valid = False
+                            break
+                        new_p, new_m, new_v = triple
                         targets.append(p); values.append(new_p)
                         targets.append(m); values.append(new_m)
                         targets.append(v); values.append(new_v)
-                    copied = _OPTIM_BATCH_UPDATE_VARS(targets, values, jt.core.Var)
-                for i, ((p, m, v, _, _), (new_p, new_m, new_v)) in zip(
-                        active_indices, zip(active, updates)):
-                    if not copied:
+                    if valid:
+                        copied = _OPTIM_BATCH_UPDATE_VARS(targets, values, jt.core.Var)
+                if copied:
+                    for i, (p, _, _, _, _) in zip(active_indices, active):
+                        param_steps[i] += 1
+                        if p.is_stop_grad():
+                            p.start_grad()
+                else:
+                    for i, ((p, m, v, _, _), (new_p, new_m, new_v)) in zip(
+                            active_indices, zip(active, updates)):
                         _update_preserve_dtype(p, new_p)
                         _update_preserve_dtype(m, new_m)
                         _update_preserve_dtype(v, new_v)
-                    param_steps[i] += 1
-                    if p.is_stop_grad():
-                        p.start_grad()
+                        param_steps[i] += 1
+                        if p.is_stop_grad():
+                            p.start_grad()
                 continue
             for i in active_indices:
                 p = pg["params"][i]

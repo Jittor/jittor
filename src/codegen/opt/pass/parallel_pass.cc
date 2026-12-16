@@ -659,6 +659,124 @@ static void vectorize_flat_loop(KernelIR* ir, KernelIR* func, KernelIR* call, co
 // keeps >= 2 loops). Each thread processes `V` consecutive inner elements with
 // 16-byte loads/stores for unit-stride operands and a single hoisted scalar load
 // for inner-broadcast operands; unaligned rows and tails fall back to the scalar loop.
+static bool expr_mentions_sym(const expr::Expr* e, const string& sym) {
+    if (!e) return false;
+    if (e->is_sym()) return e->str == sym;
+    for (const auto& ch : e->children) {
+        if (expr_mentions_sym(ch.get(), sym)) return true;
+    }
+    return false;
+}
+
+static bool expr_is_zero_lit(const expr::Expr* e) {
+    return e && e->is(expr::_int) && e->as_int() == 0;
+}
+
+static bool expr_has_call(const expr::Expr* e) {
+    if (!e) return false;
+    if (e->is(expr::_call)) return true;
+    for (const auto& ch : e->children) {
+        if (expr_has_call(ch.get())) return true;
+    }
+    return false;
+}
+
+// Structural affine matcher proving `e == base_out + coeff_out * lv` where
+// `base_out` has zero occurrences of `lv`. Handles collapsed n-ary `+`/`*`,
+// binary `-`, unary `+/-`, and constant integer multipliers on `lv` without
+// relying on symbolic cancellation in `Expr::simplify()`.
+static bool match_affine_in_lv(const expr::Expr* e, const string& lv,
+                               int64_t& coeff_out, unique_ptr<expr::Expr>& base_out) {
+    if (!e || expr_has_call(e)) return false;
+    if (!expr_mentions_sym(e, lv)) {
+        coeff_out = 0;
+        base_out = const_cast<expr::Expr*>(e)->clone();
+        return true;
+    }
+    if (e->is_sym()) {
+        if (e->str != lv) return false;
+        coeff_out = 1;
+        base_out = expr::make("0");
+        return true;
+    }
+    if (e->is(expr::_unary_op) && e->children.size() == 1) {
+        if (e->str == "+") {
+            return match_affine_in_lv(e->children[0].get(), lv, coeff_out, base_out);
+        }
+        if (e->str == "-") {
+            if (!match_affine_in_lv(e->children[0].get(), lv, coeff_out, base_out))
+                return false;
+            coeff_out = -coeff_out;
+            if (!expr_is_zero_lit(base_out.get())) {
+                base_out = expr::make_op("-", expr::make("0"), std::move(base_out));
+            }
+            return true;
+        }
+        return false;
+    }
+    if (e->is(expr::_binary_op)) {
+        if (e->str == "+" && e->children.size() >= 2) {
+            int64_t total_c = 0;
+            unique_ptr<expr::Expr> total_b;
+            for (const auto& ch : e->children) {
+                int64_t c = 0;
+                unique_ptr<expr::Expr> b;
+                if (!match_affine_in_lv(ch.get(), lv, c, b)) return false;
+                total_c += c;
+                if (!expr_is_zero_lit(b.get())) {
+                    if (!total_b) total_b = std::move(b);
+                    else total_b = expr::make_op("+", std::move(total_b), std::move(b));
+                }
+            }
+            coeff_out = total_c;
+            base_out = total_b ? std::move(total_b) : expr::make("0");
+            return true;
+        }
+        if (e->str == "-" && e->children.size() == 2) {
+            int64_t c0 = 0, c1 = 0;
+            unique_ptr<expr::Expr> b0, b1;
+            if (!match_affine_in_lv(e->children[0].get(), lv, c0, b0)) return false;
+            if (!match_affine_in_lv(e->children[1].get(), lv, c1, b1)) return false;
+            coeff_out = c0 - c1;
+            if (expr_is_zero_lit(b1.get())) {
+                base_out = std::move(b0);
+            } else if (expr_is_zero_lit(b0.get())) {
+                base_out = expr::make_op("-", expr::make("0"), std::move(b1));
+            } else {
+                base_out = expr::make_op("-", std::move(b0), std::move(b1));
+            }
+            return true;
+        }
+        if (e->str == "*" && e->children.size() >= 2) {
+            int lv_idx = -1;
+            int64_t factor = 1;
+            for (size_t i = 0; i < e->children.size(); ++i) {
+                if (expr_mentions_sym(e->children[i].get(), lv)) {
+                    if (lv_idx >= 0) return false; // non-linear in lv
+                    lv_idx = (int)i;
+                } else {
+                    if (!e->children[i]->is(expr::_int)) return false;
+                    factor *= (int64_t)e->children[i]->as_int();
+                }
+            }
+            if (lv_idx < 0) return false;
+            int64_t c = 0;
+            unique_ptr<expr::Expr> b;
+            if (!match_affine_in_lv(e->children[lv_idx].get(), lv, c, b)) return false;
+            coeff_out = factor * c;
+            if (factor == 0 || expr_is_zero_lit(b.get())) {
+                base_out = expr::make("0");
+            } else if (factor == 1) {
+                base_out = std::move(b);
+            } else {
+                base_out = expr::make_op("*", expr::make(S(factor)), std::move(b));
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
 static void vectorize_inner_loop(KernelIR* func, KernelIR* call,
                                  const vector<KernelIR*>& new_loops,
                                  const vector<string>& ranges,
@@ -730,10 +848,20 @@ static void vectorize_inner_loop(KernelIR* func, KernelIR* call,
         for (const char* attr : {kir::code, kir::rvalue}) {
             if (!c->has_attr(attr)) continue;
             auto& code = c->attrs[attr];
+            // Never hoist loads/stores out of conditional expressions (?:, &&, ||),
+            // e.g. ReindexOp bounds guards `check_overflow ? 0 : xp[xid]`.
+            const bool is_guarded_expr =
+                (code.find('?') != string::npos) ||
+                (code.find("&&") != string::npos) ||
+                (code.find("||") != string::npos);
             for (auto& a : vec_accesses(code, pointers)) {
                 bool is_store = (attr == kir::code && a.begin == 0);
                 access_cnt[a.name]++;
                 if (is_store) stored[a.name]++;
+                if (is_guarded_expr) {
+                    rejected.insert(a.name);
+                    continue;
+                }
                 string index = vec_trim(code.substr(a.begin + a.name.size() + 1, a.close - a.begin - a.name.size() - 1));
                 string resolved = vec_substitute(index, defs);
                 if (resolved.find_first_not_of(" +*-()_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") != string::npos) {
@@ -741,20 +869,26 @@ static void vectorize_inner_loop(KernelIR* func, KernelIR* call,
                     continue;
                 }
                 auto e = expr::make(resolved)->simplify();
-                string es = e->to_string();
-                if (!vec_contains_ident(es, lv)) {
+                int64_t coeff = 0;
+                unique_ptr<expr::Expr> base_expr;
+                if (!match_affine_in_lv(e.get(), lv, coeff, base_expr)) {
+                    rejected.insert(a.name);
+                    continue;
+                }
+                auto e0 = base_expr->simplify();
+                string e0s = e0->to_string(true);
+                if (coeff == 0) {
                     if (is_store) return; // loop-invariant store cannot be vectorized safely
-                    if (mentions_inner_local(es) || unit_base.count(a.name) || (bcast_idx.count(a.name) && bcast_idx[a.name] != es)) {
+                    if (vec_contains_ident(e0s, lv) || mentions_inner_local(e0s)
+                            || unit_base.count(a.name)
+                            || (bcast_idx.count(a.name) && bcast_idx[a.name] != e0s)) {
                         rejected.insert(a.name);
                     } else {
-                        bcast_idx[a.name] = es;
+                        bcast_idx[a.name] = e0s;
                     }
                     continue;
                 }
-                auto e0 = e->assign_symbol({{lv, "0"}})->simplify();
-                string e0s = e0->to_string();
-                auto diff = expr::make_op("-", e->clone(), expr::make_op("+", e0->clone(), expr::make(lv)))->simplify();
-                if (diff->to_string() != "0" || vec_contains_ident(e0s, lv) || mentions_inner_local(e0s)) {
+                if (coeff != 1 || vec_contains_ident(e0s, lv) || mentions_inner_local(e0s)) {
                     rejected.insert(a.name);
                     continue;
                 }

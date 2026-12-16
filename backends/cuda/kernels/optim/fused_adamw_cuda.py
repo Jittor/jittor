@@ -21,10 +21,11 @@ from jittor._runtime.dispatch import register_kernel
 from jittor.optim.base import _effective_device
 
 _DTYPES = frozenset(("float32", "float16", "bfloat16"))
-# Keep each mapped op small enough for nvcc and the JIT argument table.  The
-# CUDA kernel can process up to 64 tensors per launch; batching 64 entries
-# per op cuts launch and graph-node overhead while keeping JIT compilation
-# bounded.
+# Chunk sizes for the graph FusedAdamwOp path (src/ops/composite/fused_adamw_op.cc),
+# which launches up to 256 tensors per kernel on CUDA 12.1+ (64 on older CUDA
+# toolkits, and 64 in the precompiled eager fast path `kAdamwMaxTensors`).
+# When DDP bucket overlap `order` is active, keep 64-tensor chunks so earlier
+# buckets launch promptly; otherwise batch up to 256 entries per single launch.
 _MAX_FUSED_ENTRIES = 64
 _MAX_SINGLE_LAUNCH_ENTRIES = 256
 _NATIVE_DTYPE_GETTER = None
