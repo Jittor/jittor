@@ -1,0 +1,219 @@
+"""FSDP placement, streaming assignment and descendant dispatch on two NCCL ranks."""
+
+import os
+import weakref
+
+import jittor as jt
+import numpy as np
+import pytest
+import torch
+from torch.distributed.fsdp import CPUOffloadPolicy, fully_shard
+
+from jittor.compat.fsdp2 import dtensor
+
+
+two_ranks = pytest.mark.skipif(os.getenv("JT_NCCL_WORLD_SIZE") != "2",
+                                reason="requires two NCCL ranks")
+
+
+def test_cpu_offload_defaults_to_parameters():
+    assert CPUOffloadPolicy().offload_params
+    assert not CPUOffloadPolicy(offload_params=False).offload_params
+
+
+@two_ranks
+@pytest.mark.parametrize("flat", ["0", "1"])
+def test_cpu_shards_gradients_and_adam_state(monkeypatch, flat):
+    monkeypatch.setenv("JITTOR_FSDP2_FLAT", flat)
+    model = torch.nn.Linear(4, 4, bias=False)
+    model.weight.data.fill_(1.)
+    fully_shard(model, offload_policy=CPUOffloadPolicy())
+    assert model.weight.device.type == "cpu"
+    opt = torch.optim.AdamW(model.parameters(), lr=0.1, weight_decay=0.)
+    for step in range(2):
+        opt.zero_grad()
+        x = torch.full((1, 4), float(jt.rank + 1), device="cuda")
+        y = model(x)
+        assert y.device.type == "cuda"
+        np.testing.assert_allclose(y.numpy(), (4 - step * .4) * (jt.rank + 1), atol=1e-5)
+        y.sum().backward()
+        assert model.weight.grad.device.type == "cpu"
+        np.testing.assert_allclose(model.weight.grad.numpy(), 1.5)
+        opt.step()
+        assert model.weight.device.type == "cpu"
+        for key in ("values", "m"):
+            assert opt.param_groups[0][key][0].device.type == "cpu"
+
+
+@two_ranks
+def test_no_grad_releases_all_gathers():
+    model = fully_shard(torch.nn.Linear(8, 8))
+    with torch.no_grad():
+        for _ in range(2):
+            model(torch.ones((2, 8), device="cuda")).sync()
+    state = model._fsdp_state
+    assert getattr(state, "true_fsdp_flat_full_param", None) is None
+    for entry in state.true_fsdp_params:
+        assert entry.full_param is None
+        assert not getattr(entry, "pending_full_params", ())
+
+
+@two_ranks
+def test_assign_dtensors_consumes_one_gather_at_a_time(monkeypatch):
+    import jittor.distributed as dist
+
+    model = fully_shard(torch.nn.Sequential(*[
+        torch.nn.Linear(4, 4, bias=False) for _ in range(4)]))
+    mesh = model._fsdp_state.mesh
+    state = {name: dtensor.DTensor.from_local(
+        torch.full((2, 4), float(i + 1), device="cuda"), mesh, [dtensor.Shard(0)],
+        shape=(4, 4)) for i, name in enumerate(model.state_dict())}
+    original = dist.all_gather
+    alive = weakref.WeakSet()
+
+    class Token:
+        pass
+
+    def gather(*args, **kwargs):
+        assert not alive
+        result = original(*args, **kwargs)
+        result.token = Token()
+        alive.add(result.token)
+        return result
+
+    monkeypatch.setattr(dist, "all_gather", gather)
+    model.load_state_dict(state, assign=True)
+    assert all(v.location() != "device" for v in state.values())
+    for i, parameter in enumerate(model.parameters()):
+        np.testing.assert_array_equal(parameter.full_tensor().numpy(), i + 1)
+
+
+@two_ranks
+def test_direct_descendant_conv3d_and_functional_weight():
+    class Block(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = torch.nn.Conv3d(1, 2, 2, bias=False)
+            self.proj.weight.data.fill_(1.)
+
+        def forward(self, x):
+            return torch.nn.functional.conv3d(x, self.proj.weight)
+
+    block = Block()
+    fully_shard(torch.nn.Sequential(block))
+    x = torch.ones((1, 1, 2, 2, 2), device="cuda")
+    with torch.no_grad():
+        for call in (block, block.proj, block.forward):
+            np.testing.assert_array_equal(call(x).numpy(), np.full((1, 2, 1, 1, 1), 8.))
+            assert block.proj.weight.ndim == 1
+
+
+@two_ranks
+def test_broadcast_stages_tensor_payload_on_cpu():
+    from jittor.compat.torch.checkpoint_state import _broadcast_state
+    from torch.distributed.checkpoint.state_dict import StateDictOptions
+
+    state = {"a": [torch.ones(2, device="cuda"), 7]} if jt.rank == 0 else {}
+    values = _broadcast_state(state, StateDictOptions(
+        full_state_dict=True, broadcast_from_rank0=True))
+    assert values["a"][0].device.type == "cpu"
+    np.testing.assert_array_equal(values["a"][0].numpy(), 1.)
+    assert values["a"][1] == 7
+
+
+@two_ranks
+def test_checkpoint_replay_reduces_into_cpu_shards():
+    from torch.utils.checkpoint import checkpoint
+
+    model = torch.nn.Linear(4, 4, bias=False)
+    model.weight.data.fill_(1.)
+    fully_shard(model, offload_policy=CPUOffloadPolicy())
+    opt = torch.optim.SGD(model.parameters(), lr=.1)
+    opt.zero_grad()
+    x = torch.full((1, 4), float(jt.rank + 1), device="cuda", requires_grad=True)
+    checkpoint(model, x, use_reentrant=False).sum().backward()
+    assert model.weight.grad is not None
+    np.testing.assert_allclose(model.weight.grad.numpy(), 1.5)
+    np.testing.assert_allclose(x.grad.numpy(), 4.)
+
+
+@two_ranks
+def test_cpu_offload_moves_subtree_inputs_to_compute_device():
+    child = torch.nn.Linear(4, 4, bias=False)
+    child.weight.data.fill_(1.)
+    fully_shard(torch.nn.Sequential(child), offload_policy=CPUOffloadPolicy())
+    with torch.no_grad():
+        output = child(torch.ones((1, 4), device="cpu"))
+        assert output.device.type == "cuda"
+        np.testing.assert_allclose(output.numpy(), 4.)
+
+
+@two_ranks
+def test_checkpoint_with_uneven_flat_shard_ownership(monkeypatch):
+    from torch.utils.checkpoint import checkpoint
+    from jittor.compat.fsdp2 import grad_sync
+
+    monkeypatch.setenv("JITTOR_FSDP2_FLAT", "1")
+    model = torch.nn.Linear(4, 4)
+    model.weight.data.fill_(1.)
+    model.bias.data.fill_(0.)
+    fully_shard(model, offload_policy=CPUOffloadPolicy())
+    opt = torch.optim.SGD(model.parameters(), lr=.1)
+    opt.zero_grad()
+    x = torch.full((1, 4), float(jt.rank + 1), device="cuda", requires_grad=True)
+    original = grad_sync._globally_used_grads
+
+    def check_order(*args, **kwargs):
+        from jittor.autograd.checkpoint import _rematerializing
+        assert not _rematerializing.get()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(grad_sync, "_globally_used_grads", check_order)
+    checkpoint(model, x, use_reentrant=False).sum().backward()
+    np.testing.assert_allclose(model.weight.grad.numpy(), 1.5)
+    np.testing.assert_allclose(model.bias.grad.numpy(), 1.)
+
+
+def test_public_norm_and_clip_helpers():
+    fully_shard(torch.nn.Linear(2, 2), offload_policy=CPUOffloadPolicy())
+    param = torch.nn.Parameter(torch.ones(2))
+    param.grad = torch.tensor([3., 4.])
+    total = torch.nn.utils.get_total_norm([param.grad])
+    assert total.item() == pytest.approx(5.)
+    torch.nn.utils.clip_grads_with_norm_([param], 1., total)
+    np.testing.assert_allclose(param.grad.numpy(), [.6, .8], atol=1e-6)
+
+
+@two_ranks
+def test_offloaded_foreach_norm_uses_all_ranks():
+    model = fully_shard(torch.nn.Linear(4, 4, bias=False),
+                        offload_policy=CPUOffloadPolicy())
+    opt = torch.optim.SGD(model.parameters(), lr=.1)
+    opt.zero_grad()
+    model(torch.tensor([[1., 2., 3., 4.]], device="cuda")).sum().backward()
+    norms = torch._foreach_norm([model.weight.grad], 2.)
+    np.testing.assert_allclose(norms[0].item(), np.sqrt(120), rtol=1e-5)
+
+
+@two_ranks
+def test_reduce_scatter_offloads_before_master_dtype_conversion(monkeypatch):
+    from jittor.compat.fsdp2 import grad_sync
+    from torch.distributed.fsdp import MixedPrecisionPolicy
+
+    model = fully_shard(torch.nn.Linear(4, 4, bias=False),
+                        offload_policy=CPUOffloadPolicy(),
+                        mp_policy=MixedPrecisionPolicy(reduce_dtype=torch.bfloat16))
+    state = model._fsdp_state
+    source = torch.ones((4, 4), dtype=torch.bfloat16, device="cuda")
+    original = type(source).cpu
+    transfers = []
+
+    def record(self, *args, **kwargs):
+        transfers.append(self.dtype)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(source), "cpu", record)
+    grad, = grad_sync._sync_sharded_grads_from_full_grads(state, [source])
+    assert transfers == [torch.bfloat16]
+    assert grad.dtype == torch.float32 and grad.device.type == "cpu"
+    np.testing.assert_allclose(grad.numpy(), 1.)

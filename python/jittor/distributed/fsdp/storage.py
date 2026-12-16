@@ -37,6 +37,8 @@ def _flat_local_overlap(state, entry):
 
 def _compute_shard(state, master_shard):
     """Cast a temporary collective input, preserving the optimizer's shard."""
+    if getattr(state, "offload_params", False) and state.mesh.device_type == "cuda":
+        master_shard = master_shard.cuda(jt.current_device())
     policy = getattr(state, "mp_policy", None)
     target = getattr(policy, "param_dtype", None)
     if target is None:
@@ -47,21 +49,23 @@ def _compute_shard(state, master_shard):
     )
 
 
-def _cast_floating_tree(value, target):
+def _cast_floating_tree(value, target, device=None):
     """Convert floating tensors inside forward inputs/outputs without detaching."""
     if isinstance(value, jt.Var):
+        if device is not None and value.placement_backend == 0:
+            value = value.cuda(device)
         source = _jittor_dtype_name(value.dtype)
-        return value.cast(target) if "float" in source and source != target else value
+        return value.cast(target) if target is not None and "float" in source and source != target else value
     if isinstance(value, tuple):
-        values = tuple(_cast_floating_tree(item, target) for item in value)
+        values = tuple(_cast_floating_tree(item, target, device) for item in value)
         if hasattr(value, "_fields"):
             return type(value)(*values)
         return values if type(value) is tuple else type(value)(values)
     if isinstance(value, list):
-        values = [_cast_floating_tree(item, target) for item in value]
+        values = [_cast_floating_tree(item, target, device) for item in value]
         return values if type(value) is list else type(value)(values)
     if isinstance(value, dict):
-        values = {key: _cast_floating_tree(item, target) for key, item in value.items()}
+        values = {key: _cast_floating_tree(item, target, device) for key, item in value.items()}
         return values if type(value) is dict else type(value)(values)
     return value
 
@@ -74,19 +78,14 @@ def _reshard_module_params(module):
         return module
     for entry in state.true_fsdp_params:
         object.__setattr__(entry.owner, entry.attr, entry.shard)
-        if not getattr(entry, "requires_grad", True):
-            # A frozen parameter is not a sync_sharded_grads() target. Drop the
-            # state's explicit full reference after forward so an entirely
-            # frozen prefix can release each all-gather before the next layer.
-            # If an upstream trainable input needs this weight for its gradient,
-            # Jittor's forward graph retains the Var independently.
+        full = entry.full_param
+        if full is not None and full.placement_backend > 0:
+            # Backward needs the same Var identity, but its allocation may
+            # reside on the host. The executor restores storage on first use.
+            full.migrate_to_cpu()
+        if jt.flags.no_grad or not getattr(entry, "requires_grad", True):
             entry.full_param = None
-    if getattr(state, "true_fsdp_flat", False) and not any(
-        getattr(entry, "requires_grad", True) for entry in state.true_fsdp_params
-    ):
-        state.true_fsdp_flat_full_param = None
-    # Trainable full Vars stay alive for sync_sharded_grads(loss): Jittor's
-    # autograd needs the exact objects that participated in the forward graph.
+    state.true_fsdp_flat_full_param = None
     state.true_fsdp_unsharded = False
     return module
 
@@ -168,11 +167,9 @@ def _unshard_module_params_impl(module, *, api):
                 entry.shape
             )
             entry.full_param = full
-            pending = getattr(entry, "pending_full_params", None)
-            if pending is None:
-                entry.pending_full_params = [full]
-            else:
-                pending.append(full)
+            if not jt.flags.no_grad and entry.requires_grad:
+                entry.pending_full_params = getattr(entry, "pending_full_params", [])
+                entry.pending_full_params.append(full)
             api._mark_fsdp_param_var(full, state, entry, "full")
             if getattr(entry, "requires_grad", True):
                 if full.is_stop_grad():
@@ -192,11 +189,9 @@ def _unshard_module_params_impl(module, *, api):
             )
             full = full_flat.reshape(entry.shape)
             entry.full_param = full
-            pending = getattr(entry, "pending_full_params", None)
-            if pending is None:
-                entry.pending_full_params = [full]
-            else:
-                pending.append(full)
+            if not jt.flags.no_grad and entry.requires_grad:
+                entry.pending_full_params = getattr(entry, "pending_full_params", [])
+                entry.pending_full_params.append(full)
             api._mark_fsdp_param_var(full, state, entry, "full")
             if getattr(entry, "requires_grad", True):
                 if full.is_stop_grad():
@@ -247,10 +242,13 @@ def _execute_with_true_fsdp(module, orig_execute, *args, api, **kwargs):
     try:
         policy = getattr(state, "mp_policy", None)
         param_dtype = getattr(policy, "param_dtype", None)
-        if param_dtype is not None and getattr(policy, "cast_forward_inputs", True):
-            target = _jittor_dtype_name(param_dtype)
-            args = _cast_floating_tree(args, target)
-            kwargs = _cast_floating_tree(kwargs, target)
+        device = (jt.current_device() if getattr(state, "offload_params", False)
+                  and state.mesh.device_type == "cuda" else None)
+        target = (_jittor_dtype_name(param_dtype) if param_dtype is not None
+                  and getattr(policy, "cast_forward_inputs", True) else None)
+        if device is not None or target is not None:
+            args = _cast_floating_tree(args, target, device)
+            kwargs = _cast_floating_tree(kwargs, target, device)
         api._unshard_module_params(module)
         try:
             out = orig_execute(*args, **kwargs)
@@ -275,6 +273,10 @@ def _execute_with_true_fsdp(module, orig_execute, *args, api, **kwargs):
                 if roots:
                     jt.submit_pending(*roots, device_sync=True)
                 frozen_forward_synced = True
+            if entries and getattr(state, "reshard_after_forward", True) and not frozen_forward_synced:
+                roots = common._tensor_values(out)
+                if roots:
+                    jt.submit_pending(*roots, device_sync=True)
             return out
         finally:
             if getattr(state, "reshard_after_forward", True):

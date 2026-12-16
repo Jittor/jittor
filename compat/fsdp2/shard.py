@@ -382,7 +382,7 @@ def _init_true_fsdp_state_impl(module, state):
         params,
         world_size=ws,
         rank=rank,
-        flat=common._fsdp2_flat_enabled(ws, total_numel),
+        flat=common._fsdp2_flat_enabled(ws, total_numel, offload=state.offload_params),
         api=sys.modules[__name__],
     )
     for entry, (_, owner, attr, param) in zip(state.true_fsdp_params, params):
@@ -405,8 +405,25 @@ def _cast_floating_tree(value, target):
 
 
 def _unshard_module_params_impl(module):
-    result = _storage._unshard_module_params_impl(module, api=sys.modules[__name__])
     state = getattr(module, "_fsdp_state", None)
+    entries = getattr(state, "true_fsdp_params", ())
+    captured = [getattr(e.owner, e.attr) for e in entries]
+    from jittor.autograd.checkpoint import _rematerializing
+    replay = (entries and not state.true_fsdp_unsharded and not jt.flags.no_grad
+              and _rematerializing.get()
+              and state.reshard_after_forward and any(e.requires_grad for e in entries))
+    result = _storage._unshard_module_params_impl(module, api=sys.modules[__name__])
+    if replay:
+        state.checkpoint_shards = captured
+        state.checkpoint_backward = True
+        op = _CheckpointGather()
+        op.state = state
+        for entry, full in zip(entries, op(*captured)):
+            if entry.requires_grad:
+                entry.pending_full_params.pop()
+            else:
+                full.stop_grad()
+            entry.full_param = full
     if state is not None and getattr(state, "true_fsdp_unsharded", False):
         _bind_parameter_aliases(state, "full")
     return result
@@ -416,7 +433,13 @@ def _reshard_module_params(module):
     result = _storage._reshard_module_params(module)
     state = getattr(module, "_fsdp_state", None)
     if state is not None and not getattr(state, "true_fsdp_unsharded", False):
-        _bind_parameter_aliases(state, "shard")
+        captured = vars(state).pop("checkpoint_shards", None)
+        if captured is not None:
+            for entry, value in zip(state.true_fsdp_params, captured):
+                _bind_entry_aliases(entry, value)
+                entry.full_param = None
+        else:
+            _bind_parameter_aliases(state, "shard")
     return result
 
 
@@ -430,6 +453,19 @@ def _release_full_params(state):
 
 
 def _execute_with_true_fsdp(module, orig_execute, *args, **kwargs):
+    from jittor.autograd.checkpoint import _rematerializing
+    if _rematerializing.get():
+        state = getattr(module, "_fsdp_state", None)
+        entries = getattr(state, "true_fsdp_params", ())
+        # A checkpoint taken inside an unsharded unit has already rebound
+        # the full leaves. Replacing them would disconnect its VJP.
+        if any(tuple(getattr(e.owner, e.attr).shape) != tuple(e.shard.shape) for e in entries):
+            if getattr(state, "offload_params", False) and not state.true_fsdp_execute_depth:
+                for entry in entries:
+                    value = getattr(entry.owner, entry.attr)
+                    if value.requires_grad and value.placement_backend > 0:
+                        value.register_hook(_evict_replay_gradient)
+            return orig_execute(*args, **kwargs)
     return _storage._execute_with_true_fsdp(
         module, orig_execute, *args, api=sys.modules[__name__], **kwargs
     )
@@ -451,4 +487,58 @@ def _install_true_fsdp_execute(module):
     object.__setattr__(module, "_fsdp_orig_execute", orig_execute)
 
     object.__setattr__(module, "execute", types.MethodType(_wrapped_execute, module))
+    if getattr(state, "true_fsdp_params", None):
+        _install_managed_forward(module, state)
     return module
+
+
+def _install_managed_forward(module, state):
+    """Route direct subtree calls through the unit owning its parameters."""
+    from functools import wraps
+
+    def visit(child):
+        if child is not module and "_fsdp_state" in vars(child):
+            return False
+        owns = id(child) in owners
+        for _, nested in child.named_children():
+            owns |= visit(nested)
+        if owns:
+            object.__setattr__(child, "_fsdp_owner_state", state)
+            forward = getattr(child, "forward", None)
+            if callable(forward) and ("forward" in vars(child) or
+                    getattr(forward, "__func__", None) is not getattr(nn.Module, "forward", None)):
+                @wraps(forward)
+                def wrapped(*args, **kwargs):
+                    return _execute_with_true_fsdp(module, forward, *args, **kwargs)
+                object.__setattr__(child, "forward", wrapped)
+        return owns
+
+    owners = {id(owner) for entry in state.true_fsdp_params for owner, _ in entry.aliases}
+    visit(module)
+
+
+class _CheckpointGather(jt.Function):
+    """Connect a checkpoint's detached shard leaves to this unit's gathers."""
+
+    def execute(self, *shards):
+        state = self.state
+        return tuple(entry.full_param for entry in state.true_fsdp_params)
+
+    def grad(self, *grads):
+        # Autograd may visit independent branches in different orders on
+        # different ranks. Stage local contributions here and perform NCCL
+        # in the optimizer's deterministic state order once replay finishes.
+        for entry, grad in zip(self.state.true_fsdp_params, grads):
+            if grad is None or not entry.requires_grad:
+                continue
+            contribution = grad.detach().cpu()
+            previous = getattr(entry, "backward_contribution", None)
+            if previous is not None:
+                contribution = previous + contribution
+            contribution.sync()
+            entry.backward_contribution = contribution
+        return (None,) * len(grads)
+
+
+def _evict_replay_gradient(gradient):
+    gradient.migrate_to_cpu()
