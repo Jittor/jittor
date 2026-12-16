@@ -15,28 +15,41 @@ from jittor._runtime.dispatch import backend_op
 _CUDA_EAGER_UNARY = getattr(jt.core, "_cuda_eager_unary", None)
 _CUDA_EAGER_RMS_NORM = getattr(jt.core, "_cuda_eager_rms_norm", None)
 _BACKEND_UNARY_EXT = backend_op("unary_ext")
-_DEFAULT_RMS_NORM_IMPLS = None
+_CANONICAL_RMS_NORM_IMPLS = None
+
+
+def _get_canonical_rms_norm_impls():
+    global _CANONICAL_RMS_NORM_IMPLS
+    if _CANONICAL_RMS_NORM_IMPLS is None:
+        try:
+            from jittor.backends.cuda.kernels.nn import rms_norm_cuda as _rc
+            def _raw(attr):
+                fn = getattr(_rc, attr, None)
+                return getattr(fn, "__wrapped__", fn)
+            _CANONICAL_RMS_NORM_IMPLS = (
+                _raw("_rms_norm_single_round_cuda"),
+                _raw("_rms_norm_cuda"),
+                _raw("_rms_norm_weightless_cuda"),
+            )
+        except ImportError as exc:
+            from ...diagnostics import swallowed
+            swallowed("torch/installers/nn/functional.py _get_canonical_rms_norm_impls", exc)
+            _CANONICAL_RMS_NORM_IMPLS = (None, None, None)
+    return _CANONICAL_RMS_NORM_IMPLS
 
 
 def _rms_norm_inference_overridden(has_weight):
-    global _DEFAULT_RMS_NORM_IMPLS
     from jittor._runtime import dispatch as _jt_dispatch
-    if _DEFAULT_RMS_NORM_IMPLS is None:
-        def _snap(op):
-            e = _jt_dispatch._kernels.get((op, "cuda"))
-            return tuple(getattr(x, 'implementation', x) for x in e) if e else ()
-        _DEFAULT_RMS_NORM_IMPLS = (
-            _snap("nn.rms_norm.single_round.inference"),
-            _snap("nn.rms_norm.inference"),
-            _snap("nn.rms_norm.weightless.inference"),
-        )
+    canonical = _get_canonical_rms_norm_impls()
     ops = (("nn.rms_norm.single_round.inference", 0), ("nn.rms_norm.inference", 1))
     if not has_weight:
         ops = ops + (("nn.rms_norm.weightless.inference", 2),)
     for op_name, idx in ops:
-        e = _jt_dispatch._kernels.get((op_name, "cuda"))
-        cur = tuple(getattr(x, 'implementation', x) for x in e) if e else ()
-        if cur != _DEFAULT_RMS_NORM_IMPLS[idx]:
+        entries = _jt_dispatch._kernels.get((op_name, "cuda"))
+        if not entries:
+            continue
+        expected = canonical[idx]
+        if len(entries) != 1 or getattr(entries[0], "implementation", None) is not expected:
             return True
     return False
 
@@ -1159,6 +1172,21 @@ def _install_functional(ctx):
     if hasattr(F, "batch_norm"):
         from ...fx.proxy import wrap
         F.batch_norm = wrap(F.batch_norm)
+    if hasattr(nn, "dropout"):
+        def _dropout(input, p=0.5, training=True, inplace=False):
+            if p < 0.0 or p > 1.0:
+                raise ValueError(
+                    "dropout probability has to be between 0 and 1, but got %s" % (p,)
+                )
+            if not training or p == 0.0:
+                return input
+            if inplace:
+                _check_inplace_trainable(input)
+                out = nn.dropout(input, p=p, is_train=True)
+                input.copy_(out)
+                return input
+            return nn.dropout(input, p=p, is_train=True)
+        F.dropout = _dropout
     if hasattr(nn, "relu"): F.relu = nn.relu
     if hasattr(nn, "gelu"): F.gelu = nn.gelu
     if hasattr(nn, "softmax"):

@@ -2901,22 +2901,21 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
             && !has_blocking_torch_wrapper_state(args[0])) {
         {
             if constexpr (Kind == FOP_DROPOUT) {
-                // Exact native signature: dropout(x, p=0.5, is_train=False, training=None)
+                // Exact PyTorch signature: dropout(input, p=0.5, training=True, inplace=False)
                 double p = 0.5;
-                int is_train = 0;
+                int training = 1;
                 bool has_p = (n >= 2);
-                bool has_is_train = (n >= 3);
-                bool has_training = (n >= 4);
-                bool training_set = false;
+                bool has_training = (n >= 3);
+                bool has_inplace = (n >= 4);
                 bool ok = (n <= 4);
                 if (ok && has_p) ok = exact_double_arg(args[1], p);
-                if (ok && has_is_train) { is_train = PyObject_IsTrue(args[2]); if (is_train < 0) { PyErr_Clear(); ok = false; } }
                 if (ok && has_training) {
-                    if (args[3] != Py_None) {
-                        is_train = PyObject_IsTrue(args[3]);
-                        if (is_train < 0) { PyErr_Clear(); ok = false; }
-                        training_set = true;
-                    }
+                    training = PyObject_IsTrue(args[2]);
+                    if (training < 0) { PyErr_Clear(); ok = false; }
+                }
+                if (ok && has_inplace) {
+                    int ip = PyObject_IsTrue(args[3]);
+                    if (ip < 0) { PyErr_Clear(); ok = false; }
                 }
                 if (ok && kwnames) {
                     ensure_func_kw_interns();
@@ -2927,25 +2926,20 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                         if (k == fk_p && !has_p) {
                             has_p = true;
                             if (!exact_double_arg(v, p)) { ok = false; break; }
-                        } else if (k == fk_is_train && !has_is_train) {
-                            has_is_train = true;
-                            if (!training_set) {
-                                is_train = PyObject_IsTrue(v);
-                                if (is_train < 0) { PyErr_Clear(); ok = false; break; }
-                            }
                         } else if (k == fk_training && !has_training) {
                             has_training = true;
-                            if (v != Py_None) {
-                                is_train = PyObject_IsTrue(v);
-                                if (is_train < 0) { PyErr_Clear(); ok = false; break; }
-                                training_set = true;
-                            }
+                            training = PyObject_IsTrue(v);
+                            if (training < 0) { PyErr_Clear(); ok = false; break; }
+                        } else if (k == fk_inplace && !has_inplace) {
+                            has_inplace = true;
+                            int ip = PyObject_IsTrue(v);
+                            if (ip < 0) { PyErr_Clear(); ok = false; break; }
                         } else {
                             ok = false; break;
                         }
                     }
                 }
-                if (ok && p >= 0.0 && p <= 1.0 && (!is_train || p == 0.0)) {
+                if (ok && p >= 0.0 && p <= 1.0 && (!training || p == 0.0)) {
                     Py_INCREF(args[0]);
                     return args[0];
                 }
@@ -3601,7 +3595,7 @@ PyObject* make_fast_functional_dispatch(PyObject* name_obj, PyObject* fallback,
 
     static PyMethodDef defs[10] = {
         {"dropout",     reinterpret_cast<PyCFunction>(fast_functional_call<FOP_DROPOUT>),     METH_FASTCALL | METH_KEYWORDS,
-         "dropout($self, /, x, p=0.5, is_train=False, training=None)\n--\n\nRandomly zeroes some elements of the input tensor during training."},
+         "dropout($self, /, input, p=0.5, training=True, inplace=False)\n--\n\nRandomly zeroes some elements of the input tensor during training."},
         {"relu",        reinterpret_cast<PyCFunction>(fast_functional_call<FOP_RELU>),        METH_FASTCALL | METH_KEYWORDS,
          "relu($self, /, x, inplace=False)\n--\n\nApplies the rectified linear unit function element-wise."},
         {"silu",        reinterpret_cast<PyCFunction>(fast_functional_call<FOP_SILU>),        METH_FASTCALL | METH_KEYWORDS,

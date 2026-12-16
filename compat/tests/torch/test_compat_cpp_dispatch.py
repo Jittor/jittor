@@ -6,6 +6,7 @@ override_kernel, FX tracing, invalid args), and 10,000-iteration refcount & VRAM
 leak stability on both normal and error paths.
 """
 
+import functools
 import gc
 import inspect
 import sys
@@ -994,17 +995,202 @@ def test_cpp_descriptors_have_inspectable_signatures():
 
 
 def test_basic_indexing_none_axis_strides_match_pytorch():
-    """P2-3: Basic indexing inserted None-axis strides match PyTorch unsqueeze semantics."""
+    """P2-3 / Pass-2 P2-1: Inserted None-axis strides match PyTorch across materialized, pending, and grad tensors."""
+    def _check_all(t):
+        assert t[None].stride() == (8, 4, 1), t[None].stride()
+        assert t[:, None, :].stride() == (4, 4, 1), t[:, None, :].stride()
+        assert t[:, :, None].stride() == (4, 1, 1), t[:, :, None].stride()
+        assert t[None, None].stride() == (8, 8, 4, 1), t[None, None].stride()
+        assert t[:, None, ::2].stride() == (4, 4, 2), t[:, None, ::2].stride()
+        assert t[::2, None, :].stride() == (8, 4, 1), t[::2, None, :].stride()
+        assert t[0, None, :].stride() == (4, 1), t[0, None, :].stride()
+        assert t[None, 0, :].stride() == (8, 1), t[None, 0, :].stride()
+
     for dev in _devices():
-        x = torch.arange(8, device=dev).reshape(2, 4)
-        x.sync()
+        # 1. Materialized under no_grad (zero-op path)
+        x_mat = torch.arange(8, device=dev).reshape(2, 4)
+        x_mat.sync()
         with torch.no_grad():
-            assert x[None].stride() == (8, 4, 1)
-            assert x[:, None, :].stride() == (4, 4, 1)
-            assert x[:, :, None].stride() == (4, 1, 1)
-            assert x[None, None].stride() == (8, 8, 4, 1)
-            assert x[:, None, ::2].stride() == (4, 4, 2)
-            assert x[::2, None, :].stride() == (8, 4, 1)
-            assert x[0, None, :].stride() == (4, 1)
-            assert x[None, 0, :].stride() == (8, 1)
+            _check_all(x_mat)
+        # 2. Pending under no_grad (GetitemOp graph path)
+        with torch.no_grad():
+            x_pend = (x_mat + 1).reshape(2, 4)
+            _check_all(x_pend)
+        # 3. Grad-enabled materialized & pending (GetitemOp graph path)
+        xg_mat = torch.randn(2, 4, device=dev, requires_grad=True)
+        xg_mat.sync()
+        _check_all(xg_mat)
+        xg_pend = xg_mat * 2.0
+        _check_all(xg_pend)
+        _sync(dev)
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression tests for Pass-2 review findings (P1-1 .. P1-5)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.skipif(not _has_cuda(), reason="CUDA required for isolated RMSNorm override subprocess test")
+def test_rms_norm_override_works_in_isolated_fresh_process():
+    """Pass-2 P1-1: RMSNorm override detection uses canonical provider identity, independent of call order."""
+    code = (
+        "import torch, torch.nn.functional as F\n"
+        "from jittor._runtime.dispatch import override_kernel\n"
+        "x = torch.randn(4, 16, device='cuda', dtype=torch.bfloat16)\n"
+        "w = torch.ones(16, device='cuda', dtype=torch.bfloat16)\n"
+        "x.sync(); w.sync()\n"
+        "hits = [0]\n"
+        "def custom_rms(t, weight, eps):\n"
+        "    hits[0] += 1\n"
+        "    return t * 0.0 + 17.0\n"
+        "with torch.no_grad():\n"
+        "    _ = F.rms_norm(x, (16,), w)\n"
+        "    with override_kernel('nn.rms_norm.single_round.inference', 'cuda', custom_rms):\n"
+        "        y_fin = F.rms_norm(x, (16,), w)\n"
+        "        y_pend = F.rms_norm(x + 1.0, (16,), w)\n"
+        "        assert float(y_fin.float().mean().item()) == 17.0, y_fin.float().mean().item()\n"
+        "        assert float(y_pend.float().mean().item()) == 17.0, y_pend.float().mean().item()\n"
+        "    assert hits[0] == 2, hits\n"
+        "    assert abs(float(F.rms_norm(x, (16,), w).float().mean().item()) - 17.0) > 1.0\n"
+    )
+    proc = run_python_child(["-c", code], env={"JITTOR_TORCH_SHIM": "1"})
+    assert proc.returncode == 0, f"Isolated RMSNorm override failed:\n{proc.stdout}\n{proc.stderr}"
+
+
+def test_dynamic_conv1d_conv2d_getattribute_not_bypassed():
+    """Pass-2 P1-2: Warmed Conv1d/Conv2d shortcuts never bypass dynamic __getattribute__ or property weights."""
+    class DynamicConv1d(nn.Conv1d):
+        def __getattribute__(self, name):
+            val = super().__getattribute__(name)
+            if name == "weight":
+                return torch.zeros_like(val)
+            return val
+
+    class DynamicConv2d(nn.Conv2d):
+        def __getattribute__(self, name):
+            val = super().__getattribute__(name)
+            if name == "weight":
+                return torch.zeros_like(val)
+            return val
+
+    for dev in _devices():
+        c1 = DynamicConv1d(4, 4, 3, padding=1, bias=False).to(dev)
+        c2 = DynamicConv2d(4, 4, 3, padding=1, bias=False).to(dev)
+        with torch.no_grad():
+            c1.weight.fill_(1.0)
+            c2.weight.fill_(1.0)
+        x1 = torch.ones(2, 4, 8, device=dev)
+        x2 = torch.ones(2, 4, 6, 6, device=dev)
+        for no_grad in (True, False):
+            ctx = torch.no_grad() if no_grad else torch.enable_grad()
+            with ctx:
+                for _ in range(4):
+                    y1 = c1(x1)
+                    y2 = c2(x2)
+                    assert float(y1.abs().max().item()) == 0.0, f"{dev} Conv1d no_grad={no_grad} bypassed __getattribute__"
+                    assert float(y2.abs().max().item()) == 0.0, f"{dev} Conv2d no_grad={no_grad} bypassed __getattribute__"
+        _sync(dev)
+
+
+@pytest.mark.skipif(not _has_cuda(), reason="CUDA required for SiLU functools.wraps override test")
+def test_silu_override_with_functools_wraps_honored():
+    """Pass-2 P1-3: SiLU override detection uses provider identity, not __name__."""
+    from jittor.backends.cuda.kernels.nn.silu_cuda import _silu_no_grad_cuda
+
+    dev = torch.device("cuda")
+    x = torch.randn(4, 16, device=dev, dtype=torch.bfloat16)
+    x.sync()
+    with torch.no_grad():
+        _ = F.silu(x)
+
+    hits = [0]
+
+    @functools.wraps(_silu_no_grad_cuda)
+    def wrapped_silu(t, inplace=False):
+        hits[0] += 1
+        return t * 0.0 + 19.0
+
+    with torch.no_grad():
+        with override_kernel("nn.silu", "cuda", wrapped_silu):
+            assert float(F.silu(x).float().mean().item()) == 19.0
+            assert float(F.silu(x + 1.0).float().mean().item()) == 19.0
+        assert hits[0] == 2
+        assert abs(float(F.silu(x).float().mean().item()) - 19.0) > 1.0
+    _sync(dev)
+
+
+class _DeclineTensor(torch.Tensor):
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        return NotImplemented
+
+
+def test_torch_function_returning_not_implemented_raises_type_error():
+    """Pass-2 P1-4: __torch_function__ returning NotImplemented raises TypeError instead of executing fallback."""
+    xd = torch.randn(4, 4).as_subclass(_DeclineTensor)
+    w = torch.randn(4, 4)
+    x4d = torch.randn(1, 4, 6, 6).as_subclass(_DeclineTensor)
+    x3d = torch.randn(1, 4, 8).as_subclass(_DeclineTensor)
+    w2 = torch.randn(4, 4, 3, 3)
+    w1 = torch.randn(4, 4, 3)
+    cond = (torch.randn(4, 4) > 0)
+
+    declined_ops = [
+        lambda: torch.add(xd, w),
+        lambda: torch.mul(xd, w),
+        lambda: torch.clamp(xd, -1.0, 1.0),
+        lambda: torch.where(cond, xd, w),
+        lambda: torch.stack((xd, w), dim=0),
+        lambda: torch.chunk(xd, 2, dim=0),
+        lambda: torch.split(xd, 2, dim=0),
+        lambda: torch.matmul(xd, w),
+        lambda: xd @ w,
+        lambda: F.linear(xd, w),
+        lambda: F.relu(xd),
+        lambda: F.silu(xd),
+        lambda: F.gelu(xd),
+        lambda: F.softmax(xd, dim=-1),
+        lambda: F.log_softmax(xd, dim=-1),
+        lambda: F.rms_norm(xd, (4,)),
+        lambda: F.layer_norm(xd, (4,)),
+        lambda: F.dropout(xd, p=0.5, training=False),
+        lambda: F.conv2d(x4d, w2),
+        lambda: F.conv1d(x3d, w1),
+        lambda: xd.view(16),
+        lambda: xd.reshape(16),
+        lambda: xd.transpose(0, 1),
+        lambda: xd.permute(1, 0),
+        lambda: xd.unsqueeze(0),
+        lambda: xd.squeeze(),
+        lambda: xd.contiguous(),
+    ]
+    for fn in declined_ops:
+        with pytest.raises(TypeError):
+            fn()
+
+
+def test_dropout_pytorch_signature_defaults_and_inplace():
+    """Pass-2 P1-5: F.dropout follows PyTorch (input, p=0.5, training=True, inplace=False) contract."""
+    sig = inspect.signature(F.dropout)
+    assert list(sig.parameters.keys()) == ["input", "p", "training", "inplace"]
+    assert sig.parameters["p"].default == 0.5
+    assert sig.parameters["training"].default is True
+    assert sig.parameters["inplace"].default is False
+
+    for dev in _devices():
+        x = torch.ones(8, device=dev)
+        # Default training=True with p=1.0 must zero out
+        assert float(F.dropout(x, p=1.0).sum().item()) == 0.0
+        # Positional (input, p, training, inplace)
+        assert float(F.dropout(x, 1.0, True, False).sum().item()) == 0.0
+        # Duplicate positional + keyword 'training' must raise TypeError
+        with pytest.raises(TypeError):
+            F.dropout(x, 1.0, True, training=False)
+        # inplace=False kwarg accepted cleanly
+        assert float(F.dropout(x, p=0.0, training=False, inplace=False).sum().item()) == 8.0
+        assert float(F.dropout(x, p=0.5, training=False, inplace=False).sum().item()) == 8.0
+        # inplace=True zeroes in-place during training
+        x_ip = torch.ones(8, device=dev)
+        out_ip = F.dropout(x_ip, p=1.0, training=True, inplace=True)
+        assert out_ip is x_ip
+        assert float(x_ip.sum().item()) == 0.0
         _sync(dev)

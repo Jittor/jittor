@@ -553,7 +553,7 @@ def _install_cpp_fast_dispatch(context, target):
         ("add", "_make_fast_add", True),
         ("clamp", "_make_fast_clamp", True),
         ("where", "_make_fast_where", True),
-        ("stack", "_make_fast_stack", False),
+        ("stack", "_make_fast_stack", True),
     ):
         builder = getattr(core, builder_name, None)
         orig = getattr(target, attr_name, None)
@@ -668,21 +668,30 @@ def _install_cpp_fast_dispatch(context, target):
                 _rms_sr = getattr(_jt_rms_c, "_rms_norm_single_round_cuda", None)
                 _rms_sr = getattr(_rms_sr, "__wrapped__", _rms_sr)
                 _rms_src = getattr(_jt_rms_c, "_rms_norm_source", None)
-                _rms_inf = _sole_cuda_impl("nn.rms_norm.inference")
-                _rms_wl = _sole_cuda_impl("nn.rms_norm.weightless.inference")
+                _rms_inf_fn = getattr(_jt_rms_c, "_rms_norm_cuda", None)
+                _rms_inf = getattr(_rms_inf_fn, "__wrapped__", _rms_inf_fn)
+                _rms_wl_fn = getattr(_jt_rms_c, "_rms_norm_weightless_cuda", None)
+                _rms_wl = getattr(_rms_wl_fn, "__wrapped__", _rms_wl_fn)
                 rms_sr_extra = (_rms_sr, _rms_src, _rms_inf, _rms_wl)
             except ImportError as exc:
                 swallowed("torch/native_api.py _install_cpp_fast_dispatch", exc)
             gelu_inf_impl = _sole_cuda_impl("nn.gelu.inference")
-            ln_inf_impl = _sole_cuda_impl("nn.layer_norm.inference")
-            silu_impl = _sole_cuda_impl("nn.silu")
-            if silu_impl is None:
-                try:
-                    from jittor.backends.cuda.kernels.nn import silu_cuda as _jt_silu_c
-                    _sn = getattr(_jt_silu_c, "_silu_no_grad_cuda", None)
-                    silu_impl = getattr(_sn, "__wrapped__", _sn)
-                except ImportError as exc:
-                    swallowed("torch/native_api.py _install_cpp_fast_dispatch", exc)
+            ln_inf_impl = None
+            try:
+                from jittor.backends.cuda.kernels.nn import layer_norm_cuda as _jt_ln_c
+                _ln_ng = getattr(_jt_ln_c, "_layer_norm_no_grad_cuda", None)
+                ln_inf_impl = getattr(_ln_ng, "__wrapped__", _ln_ng)
+            except ImportError as exc:
+                swallowed("torch/native_api.py _install_cpp_fast_dispatch", exc)
+            if ln_inf_impl is None:
+                ln_inf_impl = _sole_cuda_impl("nn.layer_norm.inference")
+            silu_impl = None
+            try:
+                from jittor.backends.cuda.kernels.nn import silu_cuda as _jt_silu_c
+                _sn = getattr(_jt_silu_c, "_silu_no_grad_cuda", None)
+                silu_impl = getattr(_sn, "__wrapped__", _sn)
+            except ImportError as exc:
+                swallowed("torch/native_api.py _install_cpp_fast_dispatch", exc)
             cfg_conv = getattr(core, "_configure_compat_conv_fast", None)
             if cfg_conv is not None and cudnn_conv2d_impl is not None and conv2d_allowed:
                 conv1d_cls = getattr(jt.nn, "Conv1d", None)

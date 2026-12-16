@@ -569,11 +569,14 @@ def silu(x, inplace=False):     # inplace: accepted for torch/mmcv compat, ignor
                         return cached
                 if len(cse_cap.pure_unary) >= 64:
                     cse_key = None
+    # Register lazily, then retain the shared dispatch entry for every backend.
+    from jittor.backends.cuda.kernels.nn.silu_cuda import _silu_no_grad_cuda
     from jittor._runtime import dispatch as _jt_dispatch
+    _canonical_silu = getattr(_silu_no_grad_cuda, "__wrapped__", _silu_no_grad_cuda)
     _silu_entries = _jt_dispatch._kernels.get(("nn.silu", "cuda"))
     _silu_overridden = bool(_silu_entries and not (
         len(_silu_entries) == 1
-        and getattr(getattr(_silu_entries[0], "implementation", None), "__name__", "") == "_silu_no_grad_cuda"
+        and getattr(_silu_entries[0], "implementation", None) is _canonical_silu
     ))
     if (not _silu_overridden and not jt.flags.amp_reg and (jt.flags.no_grad or x.is_stop_grad())
             and _CUDA_EAGER_SILU is not None
@@ -583,8 +586,6 @@ def silu(x, inplace=False):     # inplace: accepted for torch/mmcv compat, ignor
             if cse_key is not None:
                 cse_cap.pure_unary[cse_key] = (x, eager, tuple(eager._saved_storage_version()))
             return eager
-    # Register lazily, then retain the shared dispatch entry for every backend.
-    from jittor.backends.cuda.kernels.nn.silu_cuda import _silu_no_grad_cuda  # noqa: F401
     fast = try_dispatch("nn.silu", x, inplace=inplace)
     if fast is not None:
         result = fast if inplace else _remember_silu_operand(x, fast)

@@ -1599,6 +1599,48 @@ PyObject* wrap_like_input(PyObject* x, VarPtr&& value) {
     return to_py_object<VarHolder*>(new VarHolder(move(value)));
 }
 
+inline bool conv_attrs_canonical(PyObject* module, bool is_conv1d) {
+    PyTypeObject* module_type = Py_TYPE(module);
+    PyObject* ga_key = interned(getattribute_key, "__getattribute__");
+    static PyObject* base_ga = nullptr;
+    if (!base_ga) base_ga = _PyType_Lookup(&PyBaseObject_Type, ga_key);
+    if (_PyType_Lookup(module_type, ga_key) != base_ga)
+        return false;
+    static PyObject* k_groups = nullptr;
+    static PyObject* k_padding_mode = nullptr;
+    static PyObject* k_stride = nullptr;
+    static PyObject* k_padding = nullptr;
+    static PyObject* k_dilation = nullptr;
+    static PyObject* k_conv = nullptr;
+    static PyObject* k_in_channels = nullptr;
+    if (!k_groups) {
+        k_groups = PyUnicode_InternFromString("groups");
+        k_padding_mode = PyUnicode_InternFromString("padding_mode");
+        k_stride = PyUnicode_InternFromString("stride");
+        k_padding = PyUnicode_InternFromString("padding");
+        k_dilation = PyUnicode_InternFromString("dilation");
+        k_conv = PyUnicode_InternFromString("_conv");
+        k_in_channels = PyUnicode_InternFromString("in_channels");
+    }
+    if (_PyType_Lookup(module_type, name_weight())
+            || _PyType_Lookup(module_type, name_bias())
+            || _PyType_Lookup(module_type, k_groups)
+            || _PyType_Lookup(module_type, k_stride)
+            || _PyType_Lookup(module_type, k_padding)
+            || _PyType_Lookup(module_type, k_dilation))
+        return false;
+    PyObject* pm_attr = _PyType_Lookup(module_type, k_padding_mode);
+    if (pm_attr && !(PyUnicode_CheckExact(pm_attr)
+            && PyUnicode_CompareWithASCIIString(pm_attr, "zeros") == 0))
+        return false;
+    if (is_conv1d) {
+        if (_PyType_Lookup(module_type, k_conv)
+                || _PyType_Lookup(module_type, k_in_channels))
+            return false;
+    }
+    return true;
+}
+
 inline bool conv_cuda_operands_ok(const Var* a, const Var* w, const Var* b,
                                   bool require_explicit_cuda) {
     if (!runtime_flag_use_cuda() || accelerator_backend_id() != BackendId::Cuda)
@@ -1624,10 +1666,10 @@ inline bool conv_cuda_operands_ok(const Var* a, const Var* w, const Var* b,
 // NCHW view. 12.6 us of host time in Python a call, 53 of them a ResNet-50
 // forward. nullptr for anything else -- the first call, which moves the
 // filter, among it.
-PyObject* conv2d_inference(PyObject* dict, PyObject* x) {
+PyObject* conv2d_inference(PyObject* module, PyObject* dict, PyObject* x) {
     if (!conv_cudnn_kernel || !cudnn_backend || !conv_filter_key || !runtime_flag_no_grad() || amp_reg
             || !runtime_flag_use_cuda() || accelerator_backend_id() != BackendId::Cuda
-            || !dict || !is_var(x))
+            || !dict || !is_var(x) || !conv_attrs_canonical(module, false))
         return nullptr;
     PyObject* weight = PyDict_GetItem(dict, name_weight());
     PyObject* bias = PyDict_GetItem(dict, name_bias());
@@ -1768,11 +1810,11 @@ PyObject* conv2d_inference(PyObject* dict, PyObject* x) {
 // and shift it keeps on the tracked variance: x * scale + shift, broadcast over
 // (0, 2, 3). nullptr when the kept pair is not for these parameters, or for a
 // dense input.
-PyObject* conv2d_training(PyObject* dict, PyObject* x) {
+PyObject* conv2d_training(PyObject* module, PyObject* dict, PyObject* x) {
     if (runtime_flag_no_grad() || amp_reg || keep_graph || graph_capture_active()
             || !runtime_flag_use_cuda() || accelerator_backend_id() != BackendId::Cuda
             || !dict || !is_var(x) || !has_op("cudnn_conv")
-            || !conv2d_builtin_kernels_ok())
+            || !conv2d_builtin_kernels_ok() || !conv_attrs_canonical(module, false))
         return nullptr;
     PyObject* weight = PyDict_GetItem(dict, name_weight());
     PyObject* bias = PyDict_GetItem(dict, name_bias());
@@ -1835,11 +1877,12 @@ PyObject* conv2d_training(PyObject* dict, PyObject* x) {
     return wrap_like_input(x, move(y));
 }
 
-PyObject* conv1d_dispatch(PyObject* dict, PyObject* x) {
+PyObject* conv1d_dispatch(PyObject* module, PyObject* dict, PyObject* x) {
     if (amp_reg || keep_graph || graph_capture_active()
             || !runtime_flag_use_cuda() || accelerator_backend_id() != BackendId::Cuda
             || !dict || !is_var(x) || !has_op("cudnn_conv")
-            || !conv2d_builtin_kernels_ok() || !conv1d_width_kernels_ok())
+            || !conv2d_builtin_kernels_ok() || !conv1d_width_kernels_ok()
+            || !conv_attrs_canonical(module, true))
         return nullptr;
     PyObject* weight = PyDict_GetItem(dict, name_weight());
     PyObject* bias = PyDict_GetItem(dict, name_bias());
@@ -1854,6 +1897,7 @@ PyObject* conv1d_dispatch(PyObject* dict, PyObject* x) {
             || (has_bias && has_op_dispatch_attr(bias)))
         return nullptr;
     PyObject* inner = PyList_GET_ITEM(inner_list, 0);
+    if (!conv_attrs_canonical(inner, false)) return nullptr;
     PyObject** inner_dptr = _PyObject_GetDictPtr(inner);
     if (!inner_dptr || !*inner_dptr) return nullptr;
     PyObject* idict = *inner_dptr;
@@ -3821,12 +3865,12 @@ PyObject* dispatch_native(PyObject* module, TypeInfo& info, PyObject* args, PyOb
             case FastExecuteKind::Conv:
                 fast = acl_conv2d_module_fast(dict, x);
                 if (!fast && !PyErr_Occurred())
-                    fast = conv2d_inference(dict, x);
+                    fast = conv2d_inference(module, dict, x);
                 if (!fast && !PyErr_Occurred())
-                    fast = conv2d_training(dict, x);
+                    fast = conv2d_training(module, dict, x);
                 break;
             case FastExecuteKind::Conv1d:
-                fast = conv1d_dispatch(dict, x);
+                fast = conv1d_dispatch(module, dict, x);
                 break;
             case FastExecuteKind::BatchNorm:
                 fast = batch_norm_eval_channels_last(dict, x);
@@ -4347,12 +4391,12 @@ PyObject* dispatch_native_vec(PyObject* module, TypeInfo& info,
             case FastExecuteKind::Conv:
                 fast = acl_conv2d_module_fast(dict, x);
                 if (!fast && !PyErr_Occurred())
-                    fast = conv2d_inference(dict, x);
+                    fast = conv2d_inference(module, dict, x);
                 if (!fast && !PyErr_Occurred())
-                    fast = conv2d_training(dict, x);
+                    fast = conv2d_training(module, dict, x);
                 break;
             case FastExecuteKind::Conv1d:
-                fast = conv1d_dispatch(dict, x);
+                fast = conv1d_dispatch(module, dict, x);
                 break;
             case FastExecuteKind::BatchNorm:
                 fast = batch_norm_eval_channels_last(dict, x);
