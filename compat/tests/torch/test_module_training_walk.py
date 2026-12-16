@@ -133,6 +133,22 @@ def test_repeated_train_follows_class_proxy():
     assert child.training
 
 
+def test_repeated_train_fast_path_accepts_params_and_non_module_getattribute():
+    from jittor.compat.torch.installers.nn.module_methods import _training_matches
+
+    class ConfigLike:
+        def __getattribute__(self, name):
+            return object.__getattribute__(self, name)
+
+    root = torch.nn.Module()
+    root.linear = torch.nn.Linear(4, 2)
+    root.config = ConfigLike()
+    root.train()
+    assert _training_matches(root, True)
+    root.eval()
+    assert _training_matches(root, False)
+
+
 @pytest.mark.parametrize("method", ["_var_attrs", "_var_roles"])
 def test_empty_parameter_dict_instance_override(method):
     module = torch.nn.ParameterDict()

@@ -1418,7 +1418,15 @@ PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
 static bool may_proxy_class(PyTypeObject* type) {
     static PyObject* key = PyUnicode_InternFromString("__class__");
     static auto* builtin = _PyType_Lookup(&PyBaseObject_Type, key);
-    return type->tp_getattro != PyObject_GenericGetAttr || _PyType_Lookup(type, key) != builtin;
+    if (_PyType_Lookup(type, key) != builtin) return true;
+    auto* getattro = type->tp_getattro;
+    if (getattro == PyObject_GenericGetAttr
+            || getattro == PyjtVarHolder.ht_type.tp_getattro
+            || getattro == PyType_Type.tp_getattro
+            || getattro == PyModule_Type.tp_getattro
+            || getattro == PyMethod_Type.tp_getattro)
+        return false;
+    return true;
 }
 
 // Filter a single live attribute dictionary. Keep the outer traversal lazy:
@@ -1474,6 +1482,12 @@ bool module_training_matches(PyObject* root, PyObject* mode, PyObject* module_cl
     static PyObject* values = PyUnicode_InternFromString("_values");
     std::unordered_map<PyTypeObject*, bool> types;
     std::unordered_set<PyObject*> seen;
+    std::unordered_set<PyObject*> non_module;
+    PyObjHolder non_module_refs(PyList_New(0));
+    if (!non_module_refs.obj) {
+        PyErr_Clear();
+        return false;
+    }
     vector<PyObject*> todo{root};
     while (!todo.empty()) {
         auto* mod = todo.back();
@@ -1513,9 +1527,26 @@ bool module_training_matches(PyObject* root, PyObject* mode, PyObject* module_cl
         while (PyDict_Next(methods, &pos, &key, &value))
             if (PyDict_GetItem(attrs, key)) return false;
         pos = 0;
+        const auto items_size = PyDict_GET_SIZE(items);
         while (PyDict_Next(items, &pos, &key, &value)) {
             if (PyObject_TypeCheck(value, base)) todo.push_back(value);
-            else if (may_proxy_class(Py_TYPE(value))) return false;
+            else if (may_proxy_class(Py_TYPE(value))) {
+                if (PyWeakref_CheckProxy(value)) return false;
+                if (non_module.find(value) != non_module.end()) continue;
+                Py_INCREF(value);
+                PyObjHolder hold(value);
+                int matches = PyObject_IsInstance(value, module_cls);
+                if (matches < 0) {
+                    PyErr_Clear();
+                    return false;
+                }
+                if (matches != 0 || PyDict_GET_SIZE(items) != items_size) return false;
+                if (PyList_Append(non_module_refs.obj, value) < 0) {
+                    PyErr_Clear();
+                    return false;
+                }
+                non_module.insert(value);
+            }
         }
     }
     return true;
