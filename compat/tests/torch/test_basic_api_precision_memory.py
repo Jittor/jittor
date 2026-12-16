@@ -220,6 +220,14 @@ class TestDeviceMemory(unittest.TestCase):
             self._allocated() - baseline, self.NBYTES * 0.5,
             "device memory was not reclaimed by an explicit collection")
 
+    def test_rsqrt_backward_preserves_fp32_under_half_autocast(self):
+        x = torch.full((2,), 0.000344, dtype=torch.float32, device="cuda", requires_grad=True)
+        upstream = torch.tensor([0., 1.], dtype=torch.float32, device="cuda")
+        with torch.autocast("cuda", dtype=torch.float16):
+            y = torch.rsqrt(x)
+            grad, = torch.autograd.grad(y, (x,), grad_outputs=upstream)
+        np.testing.assert_allclose(grad.cpu().numpy(), [0., -0.5 * 0.000344 ** -1.5], rtol=1e-5)
+
     def test_empty_cache_releases_unused_blocks_and_preserves_live_tensors(self):
         from unittest.mock import patch
         from jittor.compat.torch.installers.cuda.api import _cuda_runtime
