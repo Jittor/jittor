@@ -5,8 +5,9 @@ from ..._core.dtypes import dtype_name
 from ..._runtime.dispatch import dispatch_context, register_kernel, select_kernel
 
 from ..base import (
-    Optimizer, _effective_device, _grad_matches_param, _normalize_param_group,
-    _param_requires_grad, _state_buffer, _update_preserve_dtype,
+    Optimizer, _OPTIM_BATCH_UPDATE_VARS, _effective_device, _get_step_capture,
+    _grad_matches_param, _normalize_param_group, _param_requires_grad,
+    _state_buffer, _update_preserve_dtype,
 )
 
 
@@ -320,13 +321,35 @@ class AdamW(Optimizer):
                     ):
                         fused = candidate
             if fused is not None:
+                step_capture = _get_step_capture()
+                if (not step_capture.active() and not step_capture.tracing()
+                        and not isinstance(lr, jt.Var)
+                        and getattr(fused, "_is_builtin_cuda_fused_adamw", False)):
+                    eager_adamw = getattr(jt.core, "_try_cuda_eager_fused_adamw", None)
+                    if eager_adamw is not None:
+                        with jt.no_grad():
+                            if eager_adamw(active, float(lr), float(b0), float(b1),
+                                           float(weight_decay), float(eps)):
+                                for i in active_indices:
+                                    param_steps[i] += 1
+                                continue
                 updates = fused(
                     active, lr, b0, b1, weight_decay, eps)
+                copied = False
+                if _OPTIM_BATCH_UPDATE_VARS is not None:
+                    targets = []
+                    values = []
+                    for (p, m, v, _, _), (new_p, new_m, new_v) in zip(active, updates):
+                        targets.append(p); values.append(new_p)
+                        targets.append(m); values.append(new_m)
+                        targets.append(v); values.append(new_v)
+                    copied = _OPTIM_BATCH_UPDATE_VARS(targets, values, jt.core.Var)
                 for i, ((p, m, v, _, _), (new_p, new_m, new_v)) in zip(
                         active_indices, zip(active, updates)):
-                    _update_preserve_dtype(p, new_p)
-                    _update_preserve_dtype(m, new_m)
-                    _update_preserve_dtype(v, new_v)
+                    if not copied:
+                        _update_preserve_dtype(p, new_p)
+                        _update_preserve_dtype(m, new_m)
+                        _update_preserve_dtype(v, new_v)
                     param_steps[i] += 1
                     if p.is_stop_grad():
                         p.start_grad()

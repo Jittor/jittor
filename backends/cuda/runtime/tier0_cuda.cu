@@ -19,19 +19,33 @@
 namespace jittor {
 namespace {
 
-__device__ __forceinline__ int32_t t0_offset(int32_t idx, int32_t rank,
-                                             const int32_t* shape,
-                                             const int32_t* above,
+__device__ __forceinline__ uint32_t t0_udiv(uint32_t n, uint32_t d, uint32_t recip) {
+    uint32_t q = __umulhi(n, recip);
+    return q + (n - q * d >= d);
+}
+
+__device__ __forceinline__ uint32_t t0_umod(uint32_t n, uint32_t d, uint32_t recip) {
+    uint32_t q = __umulhi(n, recip);
+    uint32_t r = n - q * d;
+    return r >= d ? r - d : r;
+}
+
+__device__ __forceinline__ int32_t t0_offset(int32_t idx, const T0ShapeMeta& meta,
                                              const int32_t* stride) {
+    const uint32_t uidx = static_cast<uint32_t>(idx);
     int32_t off = 0;
+    const int32_t rank = meta.rank;
     for (int32_t d = 0; d < rank; ++d) {
         if (stride[d] == 0) continue;
-        int32_t c;
-        if (rank == 1) c = idx;
-        else if (d == 0) c = idx / above[0];
-        else if (d == rank - 1) c = idx % shape[d];
-        else c = (idx / above[d]) % shape[d];
-        off += c * stride[d];
+        uint32_t c;
+        if (rank == 1) c = uidx;
+        else if (d == 0) c = t0_udiv(uidx, static_cast<uint32_t>(meta.above[0]), meta.above_recip[0]);
+        else if (d == rank - 1) c = t0_umod(uidx, static_cast<uint32_t>(meta.shape[d]), meta.shape_recip[d]);
+        else {
+            uint32_t q = t0_udiv(uidx, static_cast<uint32_t>(meta.above[d]), meta.above_recip[d]);
+            c = t0_umod(q, static_cast<uint32_t>(meta.shape[d]), meta.shape_recip[d]);
+        }
+        off += static_cast<int32_t>(c) * stride[d];
     }
     return off;
 }
@@ -316,7 +330,7 @@ __global__ void k_unary_generic(T0UnaryOp op, T0DType tx, T0DType ty,
     int32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     int32_t stride = gridDim.x * blockDim.x;
     for (int32_t i = tid; i < meta.num; i += stride) {
-        int32_t xi = meta.xstrided ? t0_offset(i, meta.rank, meta.shape, meta.above, meta.xstride) : i;
+        int32_t xi = meta.xstrided ? t0_offset(i, meta, meta.xstride) : i;
         if (op == T0UnaryOp::LogicalNot) {
             static_cast<uint8_t*>(y)[i] = t0_load_bool(x, xi, tx) ? 0 : 1;
         } else if (op == T0UnaryOp::BitwiseNot) {
@@ -368,8 +382,8 @@ __global__ void k_binary_generic(T0BinaryOp op, T0DType tx, T0DType ty, T0DType 
     int32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     int32_t stride = gridDim.x * blockDim.x;
     for (int32_t i = tid; i < meta.num; i += stride) {
-        int32_t xi = meta.xstrided ? t0_offset(i, meta.rank, meta.shape, meta.above, meta.xstride) : i;
-        int32_t yi = meta.ystrided ? t0_offset(i, meta.rank, meta.shape, meta.above, meta.ystride) : i;
+        int32_t xi = meta.xstrided ? t0_offset(i, meta, meta.xstride) : i;
+        int32_t yi = meta.ystrided ? t0_offset(i, meta, meta.ystride) : i;
 
         if (op == T0BinaryOp::LogicalAnd || op == T0BinaryOp::LogicalOr || op == T0BinaryOp::LogicalXor) {
             bool a = t0_load_bool(x, xi, tx);
@@ -555,9 +569,9 @@ __global__ void k_ternary_generic(T0DType tc, T0DType tx, T0DType ty, T0DType tz
     int32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     int32_t stride = gridDim.x * blockDim.x;
     for (int32_t i = tid; i < meta.num; i += stride) {
-        int32_t ci = meta.cstrided ? t0_offset(i, meta.rank, meta.shape, meta.above, meta.cstride) : i;
-        int32_t xi = meta.xstrided ? t0_offset(i, meta.rank, meta.shape, meta.above, meta.xstride) : i;
-        int32_t yi = meta.ystrided ? t0_offset(i, meta.rank, meta.shape, meta.above, meta.ystride) : i;
+        int32_t ci = meta.cstrided ? t0_offset(i, meta, meta.cstride) : i;
+        int32_t xi = meta.xstrided ? t0_offset(i, meta, meta.xstride) : i;
+        int32_t yi = meta.ystrided ? t0_offset(i, meta, meta.ystride) : i;
         bool c = t0_load_bool(cond, ci, tc);
         if (tz == T0DType::F64) {
             static_cast<double*>(z)[i] = c ? t0_load_f64(x, xi, tx) : t0_load_f64(y, yi, ty);
@@ -575,7 +589,7 @@ __global__ void k_broadcast_generic(T0DType tx, const void* x, void* z, T0ShapeM
     int32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     int32_t stride = gridDim.x * blockDim.x;
     for (int32_t i = tid; i < meta.num; i += stride) {
-        int32_t xi = meta.xstrided ? t0_offset(i, meta.rank, meta.shape, meta.above, meta.xstride) : 0;
+        int32_t xi = meta.xstrided ? t0_offset(i, meta, meta.xstride) : 0;
         switch (tx) {
             case T0DType::BOOL:
             case T0DType::I8:
@@ -596,29 +610,37 @@ __global__ void k_broadcast_generic(T0DType tx, const void* x, void* z, T0ShapeM
 }
 
 __device__ __forceinline__ int32_t t0_red_base_offset(int32_t out_idx, const T0ReduceMeta& m) {
+    const uint32_t uidx = static_cast<uint32_t>(out_idx);
     int32_t off = 0;
     for (int32_t d = 0; d < m.out_rank; ++d) {
         if (m.out_xstride[d] == 0) continue;
-        int32_t c;
-        if (m.out_rank == 1) c = out_idx;
-        else if (d == 0) c = out_idx / m.out_above[0];
-        else if (d == m.out_rank - 1) c = out_idx % m.out_shape[d];
-        else c = (out_idx / m.out_above[d]) % m.out_shape[d];
-        off += c * m.out_xstride[d];
+        uint32_t c;
+        if (m.out_rank == 1) c = uidx;
+        else if (d == 0) c = t0_udiv(uidx, static_cast<uint32_t>(m.out_above[0]), m.out_above_recip[0]);
+        else if (d == m.out_rank - 1) c = t0_umod(uidx, static_cast<uint32_t>(m.out_shape[d]), m.out_shape_recip[d]);
+        else {
+            uint32_t q = t0_udiv(uidx, static_cast<uint32_t>(m.out_above[d]), m.out_above_recip[d]);
+            c = t0_umod(q, static_cast<uint32_t>(m.out_shape[d]), m.out_shape_recip[d]);
+        }
+        off += static_cast<int32_t>(c) * m.out_xstride[d];
     }
     return off;
 }
 
 __device__ __forceinline__ int32_t t0_red_step_offset(int32_t red_idx, const T0ReduceMeta& m) {
+    if (m.red_rank == 1) return red_idx * m.red_xstride[0];
+    const uint32_t uidx = static_cast<uint32_t>(red_idx);
     int32_t off = 0;
     for (int32_t d = 0; d < m.red_rank; ++d) {
         if (m.red_xstride[d] == 0) continue;
-        int32_t c;
-        if (m.red_rank == 1) c = red_idx;
-        else if (d == 0) c = red_idx / m.red_above[0];
-        else if (d == m.red_rank - 1) c = red_idx % m.red_shape[d];
-        else c = (red_idx / m.red_above[d]) % m.red_shape[d];
-        off += c * m.red_xstride[d];
+        uint32_t c;
+        if (d == 0) c = t0_udiv(uidx, static_cast<uint32_t>(m.red_above[0]), m.red_above_recip[0]);
+        else if (d == m.red_rank - 1) c = t0_umod(uidx, static_cast<uint32_t>(m.red_shape[d]), m.red_shape_recip[d]);
+        else {
+            uint32_t q = t0_udiv(uidx, static_cast<uint32_t>(m.red_above[d]), m.red_above_recip[d]);
+            c = t0_umod(q, static_cast<uint32_t>(m.red_shape[d]), m.red_shape_recip[d]);
+        }
+        off += static_cast<int32_t>(c) * m.red_xstride[d];
     }
     return off;
 }
@@ -882,6 +904,401 @@ __global__ void k_reduce_thread(T0ReduceOp op, T0DType tx, T0DType ty,
     }
 }
 
+__device__ __forceinline__ float t0_apply_binary_f32(T0BinaryOp op, float a, float b) {
+    switch (op) {
+        case T0BinaryOp::Add:         return a + b;
+        case T0BinaryOp::Subtract:    return a - b;
+        case T0BinaryOp::Multiply:    return a * b;
+        case T0BinaryOp::Divide:      return a / b;
+        case T0BinaryOp::FloorDivide: return t0_floor_div_f32(a, b);
+        case T0BinaryOp::Mod:         return t0_floor_mod_f32(a, b);
+        case T0BinaryOp::Fmod:        return ::fmodf(a, b);
+        case T0BinaryOp::Pow:         return t0_signed_pow_f32(a, b);
+        case T0BinaryOp::Maximum:     return t0_max_f32(a, b);
+        case T0BinaryOp::Minimum:     return t0_min_f32(a, b);
+        default:                      return 0.0f;
+    }
+}
+
+template <T0DType DT>
+struct T0VecTraits;
+
+template <>
+struct T0VecTraits<T0DType::F32> {
+    using Elem = float;
+    using Vec = float4;
+    using BoolVec = uchar4;
+    static constexpr int V = 4;
+    __device__ __forceinline__ static float to_f32(float v) { return v; }
+    __device__ __forceinline__ static float from_f32(float v) { return v; }
+};
+
+template <>
+struct T0VecTraits<T0DType::F16> {
+    using Elem = __half;
+    using Vec = uint4;
+    using BoolVec = uint2;
+    static constexpr int V = 8;
+    __device__ __forceinline__ static float to_f32(__half v) { return __half2float(v); }
+    __device__ __forceinline__ static __half from_f32(float v) { return __float2half_rn(v); }
+};
+
+template <>
+struct T0VecTraits<T0DType::BF16> {
+    using Elem = __nv_bfloat16;
+    using Vec = uint4;
+    using BoolVec = uint2;
+    static constexpr int V = 8;
+    __device__ __forceinline__ static float to_f32(__nv_bfloat16 v) { return __bfloat162float(v); }
+    __device__ __forceinline__ static __nv_bfloat16 from_f32(float v) { return __float2bfloat16_rn(v); }
+};
+
+__device__ __forceinline__ uint4 t0_splat_u4(int dsize, uint64_t raw_bytes) {
+    uint32_t w0 = 0, w1 = 0;
+    if (dsize == 1) {
+        uint32_t b = static_cast<uint32_t>(raw_bytes & 0xffu);
+        w0 = b | (b << 8) | (b << 16) | (b << 24);
+        w1 = w0;
+    } else if (dsize == 2) {
+        uint32_t h = static_cast<uint32_t>(raw_bytes & 0xffffu);
+        w0 = h | (h << 16);
+        w1 = w0;
+    } else if (dsize == 4) {
+        w0 = static_cast<uint32_t>(raw_bytes & 0xffffffffu);
+        w1 = w0;
+    } else {
+        w0 = static_cast<uint32_t>(raw_bytes & 0xffffffffu);
+        w1 = static_cast<uint32_t>(raw_bytes >> 32);
+    }
+    return make_uint4(w0, w1, w0, w1);
+}
+
+__global__ void __launch_bounds__(256) k_fill_scalar_vec16(void* dst, int dsize, uint64_t raw_bytes,
+                                                           int32_t count, int32_t vec_num) {
+    const int32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int32_t stride = gridDim.x * blockDim.x;
+    const uint4 packed = t0_splat_u4(dsize, raw_bytes);
+    uint4* dst_v = static_cast<uint4*>(dst);
+    for (int32_t vi = tid; vi < vec_num; vi += stride) {
+        dst_v[vi] = packed;
+    }
+    const int32_t elems_per_vec = 16 / dsize;
+    for (int32_t i = vec_num * elems_per_vec + tid; i < count; i += stride) {
+        switch (dsize) {
+            case 1: static_cast<uint8_t*>(dst)[i] = static_cast<uint8_t>(raw_bytes); break;
+            case 2: static_cast<uint16_t*>(dst)[i] = static_cast<uint16_t>(raw_bytes); break;
+            case 4: static_cast<uint32_t*>(dst)[i] = static_cast<uint32_t>(raw_bytes); break;
+            case 8: static_cast<uint64_t*>(dst)[i] = raw_bytes; break;
+        }
+    }
+}
+
+template <T0DType DT>
+__global__ void __launch_bounds__(256) k_unary_vec(T0UnaryOp op,
+                                                   const typename T0VecTraits<DT>::Elem* x,
+                                                   typename T0VecTraits<DT>::Elem* y,
+                                                   int32_t num, int32_t vec_num) {
+    using Tr = T0VecTraits<DT>;
+    using Elem = typename Tr::Elem;
+    using Vec = typename Tr::Vec;
+    constexpr int V = Tr::V;
+    const int32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int32_t stride = gridDim.x * blockDim.x;
+    for (int32_t vi = tid; vi < vec_num; vi += stride) {
+        Vec xv = reinterpret_cast<const Vec*>(x)[vi];
+        Vec yv;
+        const Elem* xe = reinterpret_cast<const Elem*>(&xv);
+        Elem* ye = reinterpret_cast<Elem*>(&yv);
+        #pragma unroll
+        for (int k = 0; k < V; ++k) {
+            ye[k] = Tr::from_f32(t0_apply_unary_f32(op, Tr::to_f32(xe[k]), DT));
+        }
+        reinterpret_cast<Vec*>(y)[vi] = yv;
+    }
+    for (int32_t i = vec_num * V + tid; i < num; i += stride) {
+        y[i] = Tr::from_f32(t0_apply_unary_f32(op, Tr::to_f32(x[i]), DT));
+    }
+}
+
+template <T0DType DT>
+__global__ void __launch_bounds__(256) k_binary_vec_contig(T0BinaryOp op,
+                                                           const typename T0VecTraits<DT>::Elem* x,
+                                                           const typename T0VecTraits<DT>::Elem* y,
+                                                           typename T0VecTraits<DT>::Elem* z,
+                                                           int32_t num, int32_t vec_num) {
+    using Tr = T0VecTraits<DT>;
+    using Elem = typename Tr::Elem;
+    using Vec = typename Tr::Vec;
+    constexpr int V = Tr::V;
+    const int32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int32_t stride = gridDim.x * blockDim.x;
+    for (int32_t vi = tid; vi < vec_num; vi += stride) {
+        Vec xv = reinterpret_cast<const Vec*>(x)[vi];
+        Vec yv = reinterpret_cast<const Vec*>(y)[vi];
+        Vec zv;
+        const Elem* xe = reinterpret_cast<const Elem*>(&xv);
+        const Elem* ye = reinterpret_cast<const Elem*>(&yv);
+        Elem* ze = reinterpret_cast<Elem*>(&zv);
+        #pragma unroll
+        for (int k = 0; k < V; ++k) {
+            ze[k] = Tr::from_f32(t0_apply_binary_f32(op, Tr::to_f32(xe[k]), Tr::to_f32(ye[k])));
+        }
+        reinterpret_cast<Vec*>(z)[vi] = zv;
+    }
+    for (int32_t i = vec_num * V + tid; i < num; i += stride) {
+        z[i] = Tr::from_f32(t0_apply_binary_f32(op, Tr::to_f32(x[i]), Tr::to_f32(y[i])));
+    }
+}
+
+// `SWAP == false`: `a` is x (contiguous), `b` is y (scalar/bcast/inner-contig).
+// `SWAP == true`:  `a` is y (contiguous), `b` is x (scalar/bcast/inner-contig).
+// `B_MODE`: 1 = scalar (b[0]), 2 = inner-broadcast (1 scalar per pack), 3 = inner-contig (16B Vec load).
+template <T0DType DT, int B_MODE, bool SWAP>
+__global__ void __launch_bounds__(256) k_binary_vec_bcast(T0BinaryOp op,
+                                                          const typename T0VecTraits<DT>::Elem* a,
+                                                          const typename T0VecTraits<DT>::Elem* b,
+                                                          typename T0VecTraits<DT>::Elem* z,
+                                                          T0ShapeMeta meta, int32_t vec_num) {
+    using Tr = T0VecTraits<DT>;
+    using Elem = typename Tr::Elem;
+    using Vec = typename Tr::Vec;
+    constexpr int V = Tr::V;
+    const int32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int32_t stride = gridDim.x * blockDim.x;
+    const int32_t* bstride = SWAP ? meta.xstride : meta.ystride;
+
+    float scalar_b = 0.0f;
+    if constexpr (B_MODE == 1) {
+        scalar_b = Tr::to_f32(b[0]);
+    }
+
+    for (int32_t vi = tid; vi < vec_num; vi += stride) {
+        const int32_t i = vi * V;
+        Vec av = reinterpret_cast<const Vec*>(a)[vi];
+        const Elem* ae = reinterpret_cast<const Elem*>(&av);
+        Vec zv;
+        Elem* ze = reinterpret_cast<Elem*>(&zv);
+
+        if constexpr (B_MODE == 1) {
+            #pragma unroll
+            for (int k = 0; k < V; ++k) {
+                float af = Tr::to_f32(ae[k]);
+                float r = SWAP ? t0_apply_binary_f32(op, scalar_b, af)
+                               : t0_apply_binary_f32(op, af, scalar_b);
+                ze[k] = Tr::from_f32(r);
+            }
+        } else if constexpr (B_MODE == 2) {
+            const int32_t bi = t0_offset(i, meta, bstride);
+            const float bf = Tr::to_f32(b[bi]);
+            #pragma unroll
+            for (int k = 0; k < V; ++k) {
+                float af = Tr::to_f32(ae[k]);
+                float r = SWAP ? t0_apply_binary_f32(op, bf, af)
+                               : t0_apply_binary_f32(op, af, bf);
+                ze[k] = Tr::from_f32(r);
+            }
+        } else {
+            const int32_t bi = t0_offset(i, meta, bstride);
+            Vec bv = *reinterpret_cast<const Vec*>(b + bi);
+            const Elem* be = reinterpret_cast<const Elem*>(&bv);
+            #pragma unroll
+            for (int k = 0; k < V; ++k) {
+                float af = Tr::to_f32(ae[k]);
+                float bf = Tr::to_f32(be[k]);
+                float r = SWAP ? t0_apply_binary_f32(op, bf, af)
+                               : t0_apply_binary_f32(op, af, bf);
+                ze[k] = Tr::from_f32(r);
+            }
+        }
+        reinterpret_cast<Vec*>(z)[vi] = zv;
+    }
+
+    for (int32_t i = vec_num * V + tid; i < meta.num; i += stride) {
+        float af = Tr::to_f32(a[i]);
+        float bf = (B_MODE == 1) ? scalar_b : Tr::to_f32(b[t0_offset(i, meta, bstride)]);
+        float r = SWAP ? t0_apply_binary_f32(op, bf, af)
+                       : t0_apply_binary_f32(op, af, bf);
+        z[i] = Tr::from_f32(r);
+    }
+}
+
+// Mode per operand: 0 = contig, 1 = scalar, 2 = inner-broadcast, 3 = inner-contig.
+template <T0DType DT>
+__global__ void __launch_bounds__(256) k_ternary_vec(const uint8_t* cond,
+                                                     const typename T0VecTraits<DT>::Elem* x,
+                                                     const typename T0VecTraits<DT>::Elem* y,
+                                                     typename T0VecTraits<DT>::Elem* z,
+                                                     T0ShapeMeta meta, int32_t vec_num,
+                                                     uint8_t cmode, uint8_t xmode, uint8_t ymode) {
+    using Tr = T0VecTraits<DT>;
+    using Elem = typename Tr::Elem;
+    using Vec = typename Tr::Vec;
+    using BVec = typename Tr::BoolVec;
+    constexpr int V = Tr::V;
+    const int32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int32_t stride = gridDim.x * blockDim.x;
+
+    uint8_t c_sc = (cmode == 1) ? cond[0] : 0;
+    Elem x_sc{};
+    Elem y_sc{};
+    if (xmode == 1) x_sc = x[0];
+    if (ymode == 1) y_sc = y[0];
+
+    for (int32_t vi = tid; vi < vec_num; vi += stride) {
+        const int32_t i = vi * V;
+        BVec cv{};
+        uint8_t c_val = c_sc;
+        if (cmode == 0) cv = reinterpret_cast<const BVec*>(cond)[vi];
+        else if (cmode == 2) c_val = cond[t0_offset(i, meta, meta.cstride)];
+        else if (cmode == 3) cv = *reinterpret_cast<const BVec*>(cond + t0_offset(i, meta, meta.cstride));
+        const uint8_t* ce = reinterpret_cast<const uint8_t*>(&cv);
+
+        Vec xv{};
+        Elem x_val = x_sc;
+        if (xmode == 0) xv = reinterpret_cast<const Vec*>(x)[vi];
+        else if (xmode == 2) x_val = x[t0_offset(i, meta, meta.xstride)];
+        else if (xmode == 3) xv = *reinterpret_cast<const Vec*>(x + t0_offset(i, meta, meta.xstride));
+        const Elem* xe = reinterpret_cast<const Elem*>(&xv);
+
+        Vec yv{};
+        Elem y_val = y_sc;
+        if (ymode == 0) yv = reinterpret_cast<const Vec*>(y)[vi];
+        else if (ymode == 2) y_val = y[t0_offset(i, meta, meta.ystride)];
+        else if (ymode == 3) yv = *reinterpret_cast<const Vec*>(y + t0_offset(i, meta, meta.ystride));
+        const Elem* ye = reinterpret_cast<const Elem*>(&yv);
+
+        Vec zv;
+        Elem* ze = reinterpret_cast<Elem*>(&zv);
+        #pragma unroll
+        for (int k = 0; k < V; ++k) {
+            bool c = (cmode == 0 || cmode == 3) ? (ce[k] != 0) : (c_val != 0);
+            Elem xv_k = (xmode == 0 || xmode == 3) ? xe[k] : x_val;
+            Elem yv_k = (ymode == 0 || ymode == 3) ? ye[k] : y_val;
+            ze[k] = c ? xv_k : yv_k;
+        }
+        reinterpret_cast<Vec*>(z)[vi] = zv;
+    }
+
+    for (int32_t i = vec_num * V + tid; i < meta.num; i += stride) {
+        int32_t ci = meta.cstrided ? t0_offset(i, meta, meta.cstride) : i;
+        int32_t xi = meta.xstrided ? t0_offset(i, meta, meta.xstride) : i;
+        int32_t yi = meta.ystrided ? t0_offset(i, meta, meta.ystride) : i;
+        z[i] = (cond[ci] != 0) ? x[xi] : y[yi];
+    }
+}
+
+// Vectorized broadcast for 1/2/4/8-byte elements.
+// `X_MODE`: 1 = scalar (x[0]), 2 = inner-broadcast (splat x[xi]), 3 = inner-contig (uint4 copy).
+template <int DSIZE, int X_MODE>
+__global__ void __launch_bounds__(256) k_broadcast_vec16(const void* x, void* z,
+                                                         T0ShapeMeta meta, int32_t vec_num) {
+    constexpr int V = 16 / DSIZE;
+    const int32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int32_t stride = gridDim.x * blockDim.x;
+    auto read_raw = [](const void* ptr, int32_t idx) -> uint64_t {
+        if constexpr (DSIZE == 1) return static_cast<const uint8_t*>(ptr)[idx];
+        else if constexpr (DSIZE == 2) return static_cast<const uint16_t*>(ptr)[idx];
+        else if constexpr (DSIZE == 4) return static_cast<const uint32_t*>(ptr)[idx];
+        else return static_cast<const uint64_t*>(ptr)[idx];
+    };
+    auto write_raw = [](void* ptr, int32_t idx, uint64_t val) {
+        if constexpr (DSIZE == 1) static_cast<uint8_t*>(ptr)[idx] = static_cast<uint8_t>(val);
+        else if constexpr (DSIZE == 2) static_cast<uint16_t*>(ptr)[idx] = static_cast<uint16_t>(val);
+        else if constexpr (DSIZE == 4) static_cast<uint32_t*>(ptr)[idx] = static_cast<uint32_t>(val);
+        else static_cast<uint64_t*>(ptr)[idx] = val;
+    };
+
+    uint64_t sc_raw = 0;
+    uint4 sc_pack{};
+    if constexpr (X_MODE == 1) {
+        sc_raw = read_raw(x, 0);
+        sc_pack = t0_splat_u4(DSIZE, sc_raw);
+    }
+
+    uint4* zv = static_cast<uint4*>(z);
+    for (int32_t vi = tid; vi < vec_num; vi += stride) {
+        if constexpr (X_MODE == 1) {
+            zv[vi] = sc_pack;
+        } else if constexpr (X_MODE == 2) {
+            const int32_t xi = t0_offset(vi * V, meta, meta.xstride);
+            zv[vi] = t0_splat_u4(DSIZE, read_raw(x, xi));
+        } else {
+            const int32_t xi = t0_offset(vi * V, meta, meta.xstride);
+            const char* xp = static_cast<const char*>(x) + static_cast<size_t>(xi) * DSIZE;
+            zv[vi] = *reinterpret_cast<const uint4*>(xp);
+        }
+    }
+
+    for (int32_t i = vec_num * V + tid; i < meta.num; i += stride) {
+        uint64_t v = (X_MODE == 1) ? sc_raw : read_raw(x, meta.xstrided ? t0_offset(i, meta, meta.xstride) : 0);
+        write_raw(z, i, v);
+    }
+}
+
+// Fast FP16/BF16 warp-shuffle block reduction in FP32 accumulation (for Add/Mean/Max/Min).
+template <bool IS_BF16>
+__global__ void __launch_bounds__(256) k_reduce_block_half(T0ReduceOp op,
+                                                           const void* __restrict__ x_void,
+                                                           void* __restrict__ y_void,
+                                                           T0ReduceMeta m) {
+    using Elem = typename std::conditional<IS_BF16, __nv_bfloat16, __half>::type;
+    const Elem* __restrict__ x = static_cast<const Elem*>(x_void);
+    Elem* __restrict__ y = static_cast<Elem*>(y_void);
+    auto load_f32 = [](Elem v) -> float {
+        if constexpr (IS_BF16) return __bfloat162float(v);
+        else return __half2float(v);
+    };
+    auto store_f32 = [](float v) -> Elem {
+        if constexpr (IS_BF16) return __float2bfloat16_rn(v);
+        else return __float2half_rn(v);
+    };
+
+    __shared__ float s_warp[8];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const bool contig_red = (m.red_rank == 1 && m.red_xstride[0] == 1);
+
+    for (int32_t out_idx = blockIdx.x; out_idx < m.out_num; out_idx += gridDim.x) {
+        if (m.red_num == 0) {
+            if (tid == 0) {
+                y[out_idx] = store_f32((op == T0ReduceOp::Mean) ? ::nanf("") : t0_reduce_init_f32(op));
+            }
+            continue;
+        }
+        const int32_t base = t0_red_base_offset(out_idx, m);
+        float acc = t0_reduce_init_f32(op);
+        if (contig_red) {
+            const Elem* row = x + base;
+            for (int32_t r = tid; r < m.red_num; r += blockDim.x) {
+                acc = t0_reduce_combine_f32(op, acc, load_f32(row[r]));
+            }
+        } else {
+            for (int32_t r = tid; r < m.red_num; r += blockDim.x) {
+                acc = t0_reduce_combine_f32(op, acc, load_f32(x[base + t0_red_step_offset(r, m)]));
+            }
+        }
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            acc = t0_reduce_combine_f32(op, acc, __shfl_down_sync(0xffffffffu, acc, d));
+        }
+        if (lane == 0) s_warp[wid] = acc;
+        __syncthreads();
+        if (wid == 0) {
+            float v = (lane < 8) ? s_warp[lane] : t0_reduce_init_f32(op);
+            #pragma unroll
+            for (int d = 4; d > 0; d >>= 1) {
+                v = t0_reduce_combine_f32(op, v, __shfl_down_sync(0xffffffffu, v, d));
+            }
+            if (lane == 0) {
+                if (op == T0ReduceOp::Mean) v /= (float)m.red_num;
+                y[out_idx] = store_f32(v);
+            }
+        }
+        __syncthreads();
+    }
+}
+
 static inline int choose_blocks(int32_t num) {
     int b = (num + 255) / 256;
     if (b < 1) b = 1;
@@ -889,10 +1306,175 @@ static inline int choose_blocks(int32_t num) {
     return b;
 }
 
+static inline bool t0_ptr_aligned(const void* ptr, size_t align_bytes) {
+    return (reinterpret_cast<uintptr_t>(ptr) & (align_bytes - 1u)) == 0;
+}
+
+// Classify an operand for V-element vectorization:
+//   0 = contiguous (aligned to V * elem_bytes)
+//   1 = scalar broadcast (all strides == 0)
+//   2 = inner-broadcast (stride[inner] == 0, trailing zero-stride span % V == 0)
+//   3 = inner-contiguous broadcast (stride[inner] == 1, contig_span % V == 0,
+//       active outer strides % V == 0, pointer aligned to V * elem_bytes)
+//  -1 = incompatible with V-element vectorization
+static inline int t0_classify_operand(const T0ShapeMeta& meta, const int32_t* stride,
+                                      uint8_t is_strided, const void* ptr,
+                                      size_t elem_bytes, int V) {
+    const size_t align_bytes = elem_bytes * static_cast<size_t>(V);
+    if (!is_strided) {
+        return t0_ptr_aligned(ptr, align_bytes) ? 0 : -1;
+    }
+    if (meta.rank <= 0) return -1;
+    const int inner = meta.rank - 1;
+    bool all_zero = true;
+    for (int d = 0; d < meta.rank; ++d) {
+        if (stride[d] != 0) { all_zero = false; break; }
+    }
+    if (all_zero) return 1;
+    if (stride[inner] == 0) {
+        int d_last = -1;
+        for (int d = inner - 1; d >= 0; --d) {
+            if (stride[d] != 0) { d_last = d; break; }
+        }
+        int64_t trailing_span = 1;
+        for (int d = d_last + 1; d <= inner; ++d) trailing_span *= static_cast<int64_t>(meta.shape[d]);
+        return (trailing_span % V == 0) ? 2 : -1;
+    }
+    if (stride[inner] == 1) {
+        if (!t0_ptr_aligned(ptr, align_bytes)) return -1;
+        int d_contig = inner;
+        int64_t contig_span = static_cast<int64_t>(meta.shape[inner]);
+        while (d_contig > 0 && stride[d_contig - 1] == contig_span) {
+            --d_contig;
+            contig_span *= static_cast<int64_t>(meta.shape[d_contig]);
+        }
+        if (contig_span % V != 0) return -1;
+        for (int d = 0; d < d_contig; ++d) {
+            if (stride[d] != 0 && (stride[d] % V) != 0) return -1;
+        }
+        return 3;
+    }
+    return -1;
+}
+
+template <T0DType DT>
+static inline void launch_tier0_binary_vec_typed(T0BinaryOp op, const void* x, const void* y,
+                                                 void* z, const T0ShapeMeta& meta) {
+    using Tr = T0VecTraits<DT>;
+    using Elem = typename Tr::Elem;
+    constexpr int V = Tr::V;
+    if (meta.num >= V && t0_ptr_aligned(z, 16)) {
+        const int xm = t0_classify_operand(meta, meta.xstride, meta.xstrided, x, sizeof(Elem), V);
+        const int ym = t0_classify_operand(meta, meta.ystride, meta.ystrided, y, sizeof(Elem), V);
+        const int32_t vec_num = meta.num / V;
+        const int blocks = choose_blocks(vec_num);
+        if (xm == 0 && ym == 0) {
+            k_binary_vec_contig<DT><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                op, static_cast<const Elem*>(x), static_cast<const Elem*>(y),
+                static_cast<Elem*>(z), meta.num, vec_num);
+            return;
+        }
+        if (xm == 0 && ym >= 1) {
+            if (ym == 1) {
+                k_binary_vec_bcast<DT, 1, false><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                    op, static_cast<const Elem*>(x), static_cast<const Elem*>(y),
+                    static_cast<Elem*>(z), meta, vec_num);
+            } else if (ym == 2) {
+                k_binary_vec_bcast<DT, 2, false><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                    op, static_cast<const Elem*>(x), static_cast<const Elem*>(y),
+                    static_cast<Elem*>(z), meta, vec_num);
+            } else {
+                k_binary_vec_bcast<DT, 3, false><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                    op, static_cast<const Elem*>(x), static_cast<const Elem*>(y),
+                    static_cast<Elem*>(z), meta, vec_num);
+            }
+            return;
+        }
+        if (ym == 0 && xm >= 1) {
+            if (xm == 1) {
+                k_binary_vec_bcast<DT, 1, true><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                    op, static_cast<const Elem*>(y), static_cast<const Elem*>(x),
+                    static_cast<Elem*>(z), meta, vec_num);
+            } else if (xm == 2) {
+                k_binary_vec_bcast<DT, 2, true><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                    op, static_cast<const Elem*>(y), static_cast<const Elem*>(x),
+                    static_cast<Elem*>(z), meta, vec_num);
+            } else {
+                k_binary_vec_bcast<DT, 3, true><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                    op, static_cast<const Elem*>(y), static_cast<const Elem*>(x),
+                    static_cast<Elem*>(z), meta, vec_num);
+            }
+            return;
+        }
+    }
+    const int blocks = choose_blocks(meta.num);
+    if constexpr (DT == T0DType::F32) {
+        if (!meta.xstrided && !meta.ystrided) {
+            k_binary_f32_contig<<<blocks, 256, 0, cudaStreamPerThread>>>(
+                op, static_cast<const float*>(x), static_cast<const float*>(y),
+                static_cast<float*>(z), meta.num);
+            return;
+        }
+    }
+    k_binary_generic<<<blocks, 256, 0, cudaStreamPerThread>>>(op, DT, DT, DT, x, y, z, meta);
+}
+
+template <T0DType DT>
+static inline bool try_launch_tier0_ternary_vec(const void* cond, const void* x, const void* y,
+                                                void* z, const T0ShapeMeta& meta) {
+    using Tr = T0VecTraits<DT>;
+    using Elem = typename Tr::Elem;
+    constexpr int V = Tr::V;
+    if (meta.num < V || !t0_ptr_aligned(z, 16)) return false;
+    const int cm = t0_classify_operand(meta, meta.cstride, meta.cstrided, cond, 1, V);
+    const int xm = t0_classify_operand(meta, meta.xstride, meta.xstrided, x, sizeof(Elem), V);
+    const int ym = t0_classify_operand(meta, meta.ystride, meta.ystrided, y, sizeof(Elem), V);
+    if (cm < 0 || xm < 0 || ym < 0) return false;
+    const int32_t vec_num = meta.num / V;
+    k_ternary_vec<DT><<<choose_blocks(vec_num), 256, 0, cudaStreamPerThread>>>(
+        static_cast<const uint8_t*>(cond), static_cast<const Elem*>(x),
+        static_cast<const Elem*>(y), static_cast<Elem*>(z), meta, vec_num,
+        static_cast<uint8_t>(cm), static_cast<uint8_t>(xm), static_cast<uint8_t>(ym));
+    return true;
+}
+
+template <int DSIZE>
+static inline bool try_launch_tier0_broadcast_vec(const void* x, void* z, const T0ShapeMeta& meta) {
+    constexpr int V = 16 / DSIZE;
+    if (meta.num < V || !t0_ptr_aligned(z, 16)) return false;
+    int xm;
+    if (!meta.xstrided) {
+        xm = 1; // Tier-0 broadcast convention: !xstrided means 1-element scalar x[0].
+    } else {
+        xm = t0_classify_operand(meta, meta.xstride, 1, x, DSIZE, V);
+    }
+    if (xm < 1) return false;
+    const int32_t vec_num = meta.num / V;
+    const int blocks = choose_blocks(vec_num);
+    if (xm == 1) {
+        k_broadcast_vec16<DSIZE, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, z, meta, vec_num);
+    } else if (xm == 2) {
+        k_broadcast_vec16<DSIZE, 2><<<blocks, 256, 0, cudaStreamPerThread>>>(x, z, meta, vec_num);
+    } else {
+        k_broadcast_vec16<DSIZE, 3><<<blocks, 256, 0, cudaStreamPerThread>>>(x, z, meta, vec_num);
+    }
+    return true;
+}
+
 } // namespace
 
 void cuda_tier0_fill_scalar(void* dst, int dsize, uint64_t raw_bytes, int32_t count) {
     if (count <= 0) return;
+    if ((dsize == 1 || dsize == 2 || dsize == 4 || dsize == 8) && t0_ptr_aligned(dst, 16)) {
+        const int elems_per_vec = 16 / dsize;
+        if (count >= elems_per_vec) {
+            const int32_t vec_num = count / elems_per_vec;
+            k_fill_scalar_vec16<<<choose_blocks(vec_num), 256, 0, cudaStreamPerThread>>>(
+                dst, dsize, raw_bytes, count, vec_num);
+            checkCudaErrors(cudaGetLastError());
+            return;
+        }
+    }
     k_fill_scalar<<<choose_blocks(count), 256, 0, cudaStreamPerThread>>>(dst, dsize, raw_bytes, count);
     checkCudaErrors(cudaGetLastError());
 }
@@ -900,30 +1482,61 @@ void cuda_tier0_fill_scalar(void* dst, int dsize, uint64_t raw_bytes, int32_t co
 void cuda_tier0_unary(T0UnaryOp op, T0DType tx, T0DType ty,
                       const void* x, void* y, const T0ShapeMeta& meta) {
     if (meta.num <= 0) return;
-    int blocks = choose_blocks(meta.num);
-    if (!meta.xstrided && tx == T0DType::F32 && ty == T0DType::F32 &&
+    if (!meta.xstrided && tx == ty &&
         op != T0UnaryOp::LogicalNot && op != T0UnaryOp::BitwiseNot) {
-        k_unary_f32_contig<<<blocks, 256, 0, cudaStreamPerThread>>>(
-            op, static_cast<const float*>(x), static_cast<float*>(y), meta.num);
-    } else {
-        k_unary_generic<<<blocks, 256, 0, cudaStreamPerThread>>>(op, tx, ty, x, y, meta);
+        if (tx == T0DType::F32) {
+            const int32_t vec_num = (meta.num >= 4 && t0_ptr_aligned(x, 16) && t0_ptr_aligned(y, 16))
+                ? (meta.num / 4) : 0;
+            const int blocks = choose_blocks(vec_num > 0 ? vec_num : meta.num);
+            k_unary_vec<T0DType::F32><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                op, static_cast<const float*>(x), static_cast<float*>(y), meta.num, vec_num);
+            checkCudaErrors(cudaGetLastError());
+            return;
+        }
+        if (tx == T0DType::F16) {
+            const int32_t vec_num = (meta.num >= 8 && t0_ptr_aligned(x, 16) && t0_ptr_aligned(y, 16))
+                ? (meta.num / 8) : 0;
+            const int blocks = choose_blocks(vec_num > 0 ? vec_num : meta.num);
+            k_unary_vec<T0DType::F16><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                op, static_cast<const __half*>(x), static_cast<__half*>(y), meta.num, vec_num);
+            checkCudaErrors(cudaGetLastError());
+            return;
+        }
+        if (tx == T0DType::BF16) {
+            const int32_t vec_num = (meta.num >= 8 && t0_ptr_aligned(x, 16) && t0_ptr_aligned(y, 16))
+                ? (meta.num / 8) : 0;
+            const int blocks = choose_blocks(vec_num > 0 ? vec_num : meta.num);
+            k_unary_vec<T0DType::BF16><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                op, static_cast<const __nv_bfloat16*>(x), static_cast<__nv_bfloat16*>(y), meta.num, vec_num);
+            checkCudaErrors(cudaGetLastError());
+            return;
+        }
     }
+    k_unary_generic<<<choose_blocks(meta.num), 256, 0, cudaStreamPerThread>>>(op, tx, ty, x, y, meta);
     checkCudaErrors(cudaGetLastError());
 }
 
 void cuda_tier0_binary(T0BinaryOp op, T0DType tx, T0DType ty, T0DType tz,
                        const void* x, const void* y, void* z, const T0ShapeMeta& meta) {
     if (meta.num <= 0) return;
-    int blocks = choose_blocks(meta.num);
-    if (!meta.xstrided && !meta.ystrided &&
-        tx == T0DType::F32 && ty == T0DType::F32 && tz == T0DType::F32 &&
-        op >= T0BinaryOp::Add && op <= T0BinaryOp::Minimum) {
-        k_binary_f32_contig<<<blocks, 256, 0, cudaStreamPerThread>>>(
-            op, static_cast<const float*>(x), static_cast<const float*>(y),
-            static_cast<float*>(z), meta.num);
-    } else {
-        k_binary_generic<<<blocks, 256, 0, cudaStreamPerThread>>>(op, tx, ty, tz, x, y, z, meta);
+    if (tx == ty && ty == tz && op >= T0BinaryOp::Add && op <= T0BinaryOp::Minimum) {
+        if (tz == T0DType::F32) {
+            launch_tier0_binary_vec_typed<T0DType::F32>(op, x, y, z, meta);
+            checkCudaErrors(cudaGetLastError());
+            return;
+        }
+        if (tz == T0DType::F16) {
+            launch_tier0_binary_vec_typed<T0DType::F16>(op, x, y, z, meta);
+            checkCudaErrors(cudaGetLastError());
+            return;
+        }
+        if (tz == T0DType::BF16) {
+            launch_tier0_binary_vec_typed<T0DType::BF16>(op, x, y, z, meta);
+            checkCudaErrors(cudaGetLastError());
+            return;
+        }
     }
+    k_binary_generic<<<choose_blocks(meta.num), 256, 0, cudaStreamPerThread>>>(op, tx, ty, tz, x, y, z, meta);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -931,6 +1544,20 @@ void cuda_tier0_ternary(T0DType tc, T0DType tx, T0DType ty, T0DType tz,
                         const void* cond, const void* x, const void* y, void* z,
                         const T0ShapeMeta& meta) {
     if (meta.num <= 0) return;
+    if (tc == T0DType::BOOL && tx == ty && ty == tz) {
+        if (tz == T0DType::F32 && try_launch_tier0_ternary_vec<T0DType::F32>(cond, x, y, z, meta)) {
+            checkCudaErrors(cudaGetLastError());
+            return;
+        }
+        if (tz == T0DType::F16 && try_launch_tier0_ternary_vec<T0DType::F16>(cond, x, y, z, meta)) {
+            checkCudaErrors(cudaGetLastError());
+            return;
+        }
+        if (tz == T0DType::BF16 && try_launch_tier0_ternary_vec<T0DType::BF16>(cond, x, y, z, meta)) {
+            checkCudaErrors(cudaGetLastError());
+            return;
+        }
+    }
     k_ternary_generic<<<choose_blocks(meta.num), 256, 0, cudaStreamPerThread>>>(
         tc, tx, ty, tz, cond, x, y, z, meta);
     checkCudaErrors(cudaGetLastError());
@@ -938,7 +1565,31 @@ void cuda_tier0_ternary(T0DType tc, T0DType tx, T0DType ty, T0DType tz,
 
 void cuda_tier0_broadcast(T0DType tx, const void* x, void* z, const T0ShapeMeta& meta) {
     if (meta.num <= 0) return;
-    k_broadcast_generic<<<choose_blocks(meta.num), 256, 0, cudaStreamPerThread>>>(tx, x, z, meta);
+    bool launched = false;
+    switch (tx) {
+        case T0DType::BOOL:
+        case T0DType::I8:
+        case T0DType::U8:
+            launched = try_launch_tier0_broadcast_vec<1>(x, z, meta);
+            break;
+        case T0DType::F16:
+        case T0DType::BF16:
+            launched = try_launch_tier0_broadcast_vec<2>(x, z, meta);
+            break;
+        case T0DType::F32:
+        case T0DType::I32:
+            launched = try_launch_tier0_broadcast_vec<4>(x, z, meta);
+            break;
+        case T0DType::F64:
+        case T0DType::I64:
+            launched = try_launch_tier0_broadcast_vec<8>(x, z, meta);
+            break;
+        default:
+            break;
+    }
+    if (!launched) {
+        k_broadcast_generic<<<choose_blocks(meta.num), 256, 0, cudaStreamPerThread>>>(tx, x, z, meta);
+    }
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -949,11 +1600,20 @@ void cuda_tier0_reduce(T0ReduceOp op, T0DType tx, T0DType ty,
         (op == T0ReduceOp::Add || op == T0ReduceOp::Mean ||
          op == T0ReduceOp::Multiply || op == T0ReduceOp::Maximum ||
          op == T0ReduceOp::Minimum));
+    const bool is_half_warp_arith = (tx == ty && (tx == T0DType::F16 || tx == T0DType::BF16) &&
+        (op == T0ReduceOp::Add || op == T0ReduceOp::Mean ||
+         op == T0ReduceOp::Maximum || op == T0ReduceOp::Minimum));
     if (meta.red_num >= 16 || meta.out_num < 1024) {
         int blocks = std::min<int>(meta.out_num, 65535);
         if (is_f32_arith) {
             k_reduce_block_f32<<<blocks, 256, 0, cudaStreamPerThread>>>(
                 op, static_cast<const float*>(x), static_cast<float*>(y), meta);
+        } else if (is_half_warp_arith) {
+            if (tx == T0DType::BF16) {
+                k_reduce_block_half<true><<<blocks, 256, 0, cudaStreamPerThread>>>(op, x, y, meta);
+            } else {
+                k_reduce_block_half<false><<<blocks, 256, 0, cudaStreamPerThread>>>(op, x, y, meta);
+            }
         } else {
             k_reduce_block<<<blocks, 256, 0, cudaStreamPerThread>>>(op, tx, ty, x, y, meta);
         }

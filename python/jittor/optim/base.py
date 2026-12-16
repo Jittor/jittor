@@ -41,7 +41,7 @@ def _param_requires_grad(p):
     return bool(p.requires_grad)
 
 #: Group-dict keys that are not per-parameter state buffers.
-_NON_STATE_KEYS = frozenset(("params", "_adagrad_steps"))
+_NON_STATE_KEYS = frozenset(("params", "grads", "param_steps", "_adagrad_steps"))
 _EMPTY_FROZENSET = frozenset()
 
 # Lazily cached submodules to avoid per-step import overhead while preserving
