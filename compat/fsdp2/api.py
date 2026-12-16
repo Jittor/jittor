@@ -244,6 +244,14 @@ def fully_shard(module, *, mesh=None, reshard_after_forward=True,
         mp_policy if mp_policy is not None else config.MixedPrecisionPolicy())
     st.offload_policy = (
         offload_policy if offload_policy is not None else config.NoOffloadPolicy())
+    st.offload_params = bool(getattr(st.offload_policy, "offload_params", False))
+    if st.offload_params:
+        from ..torch.context import get_install_context
+        from ..torch.installers.nn.norm_utils import _get_total_norm
+        torch = get_install_context(jt).target_namespace
+        torch.nn.utils.get_total_norm = _get_total_norm
+        torch.nn.utils.clip_grads_with_norm_ = grad_sync._clip_grads_with_norm_
+        torch._foreach_norm = grad_sync._foreach_norm
     st.ignored_params = tuple(ignored_params or ())
     st.dp_mesh_dims = dp_mesh_dims
     st.kwargs = dict(kwargs)
@@ -281,7 +289,11 @@ def fully_shard(module, *, mesh=None, reshard_after_forward=True,
                         shard.is_fsdp_managed_param(param)):
                     continue
                 visited_vars.add(identity)
-                move_managed(param)
+                if st.offload_params:
+                    if param.device.type != "cpu":
+                        optimizer._assign_preserve_trainability(param, param.cpu())
+                else:
+                    move_managed(param)
             for _, buffer in current.named_buffers(recurse=False):
                 identity = id(buffer)
                 if identity in visited_vars:

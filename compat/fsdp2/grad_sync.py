@@ -257,6 +257,10 @@ def collect_fsdp_full_params_for_backward(optimizers):
     targets = []
     seen = set()
     for state in _fsdp_states_from_optimizers(optimizers):
+        if getattr(state, "checkpoint_backward", False):
+            targets.extend(e.shard for e in state.true_fsdp_params if e.requires_grad)
+            if not any(getattr(e, "pending_full_params", None) for e in state.true_fsdp_params):
+                continue
         has_forward_params = all(
             (getattr(entry, "full_param", None) is not None
              or bool(getattr(entry, "pending_full_params", None)))
@@ -290,6 +294,8 @@ def fill_fsdp_optimizer_grads_from_grad_map(optimizers, grad_by_id, *,
         return False
     entry_grad = {}
     for state in states:
+        staged = getattr(state, "checkpoint_backward", False)
+        state.checkpoint_backward = False
         pending = getattr(state, "true_fsdp_pending_full_grads", None)
         if pending is not None:
             for opt in optimizers or ():
@@ -332,7 +338,7 @@ def fill_fsdp_optimizer_grads_from_grad_map(optimizers, grad_by_id, *,
                 else:
                     saved_one = getattr(entry, "_jittor_fsdp_full_param_id", None)
                     full_ids = [saved_one] if saved_one is not None else []
-            grad = None
+            grad = vars(entry).pop("backward_contribution", None) if staged else None
             for full_id in full_ids:
                 part = grad_by_id.get(full_id)
                 if part is not None:
@@ -416,3 +422,37 @@ def fill_fsdp_optimizer_grads_from_grad_map(optimizers, grad_by_id, *,
     for opt in optimizers or ():
         refresh_visible_full_grads(opt)
     return True
+
+
+def _foreach_norm(self, ord=2, dtype=None):
+    """Combine per-rank powers before returning an offloaded DTensor norm."""
+    from ..torch.foreach import _foreach_norm as local_norm
+    norms = list(local_norm(self, ord, dtype))
+    groups = {}
+    for index, grad in enumerate(self):
+        group = getattr(grad, "_fsdp_norm_group", None)
+        if group is not None and group.size() > 1:
+            groups.setdefault(group, []).append(index)
+    p = float(ord)
+    for group, indices in groups.items():
+        values = jt.concat([norms[i].reshape((1,)) for i in indices])
+        if group._get_backend_name() == "nccl":
+            values = values.cuda(jt.current_device())
+        if abs(p) == float("inf"):
+            values = group._all_reduce(values, "max" if p > 0 else "min")
+        elif p == 0:
+            values = group._all_reduce(values, "sum")
+        else:
+            values = group._all_reduce(values ** p, "sum") ** (1 / p)
+        values = values.to(norms[indices[0]].device)
+        for offset, index in enumerate(indices):
+            norms[index] = values[offset].reshape(norms[index].shape)
+    return tuple(norms)
+
+
+def _clip_grads_with_norm_(parameters, max_norm, total_norm, foreach=None):
+    from ..torch.installers.nn.norm_utils import _clip_grads_with_norm_ as clip
+    parameters = [parameters] if isinstance(parameters, jt.Var) else list(parameters)
+    if parameters:
+        total_norm = total_norm.to(parameters[0].device)
+    return clip(parameters, max_norm, total_norm, foreach)

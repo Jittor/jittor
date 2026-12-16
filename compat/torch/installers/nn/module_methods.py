@@ -355,12 +355,12 @@ def _call(self, *args, **kwargs):
     # `_fsdp_state` is set only by fsdp2, so a module carrying one is proof
     # that fsdp2 was imported and therefore registered -- see
     # jittor/compat/fsdp_hooks.py for why this file must not import it.
-    state = self.__dict__.get("_fsdp_state")
+    state = self.__dict__.get("_fsdp_state") or self.__dict__.get("_fsdp_owner_state")
     if state is not None and getattr(state, "true_fsdp_initialized", False):
         _fsdp = _fsdp_hooks.provider()
         if _fsdp is not None:
             return _maybe_pipeline(_fsdp._execute_with_true_fsdp(
-                self, _functools.partial(_dispatch_module_call, self),
+                state.true_fsdp_module, _functools.partial(_dispatch_module_call, self),
                 *args, **kwargs))
     return _maybe_pipeline(_dispatch_module_call(self, *args, **kwargs))
 
@@ -535,22 +535,10 @@ def _load_fsdp_assigned_dtensor_state(root, state_dict, strict):
             for value in state_dict.values()):
         return None
 
-    full_state = dict(state_dict)
-    for key, value in state_dict.items():
-        global_shape = getattr(value, "_dtensor_global_shape", None)
-        if global_shape is None:
-            continue
-        mesh = getattr(value, "_dtensor_device_mesh")
-        local = value.to_local()
-        if mesh.size() > 1:
-            from jittor.distributed import all_gather
-            local = all_gather(local, group=mesh.get_group())
-        if tuple(local.shape) != tuple(global_shape):
-            local = local.reshape(global_shape)
-        full_state[key] = local
-
+    # The shard owner consumes each DTensor as it writes that parameter.
+    # Keeping even lazy gathers in a second dictionary pins every full value.
     provider._load_full_state_dict(
-        root, full_state, strict=strict, already_replicated=True)
+        root, state_dict, strict=strict, already_replicated=True)
     return _IncompatibleKeys([], [])
 
 

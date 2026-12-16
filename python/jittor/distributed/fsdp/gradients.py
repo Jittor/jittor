@@ -31,6 +31,10 @@ def _sync_sharded_grads_from_full_grads(state, full_grads, *, divide_by_world_si
             "needs partial-gradient accumulation; reducing only shard "
             "gradients would silently produce incorrect optimizer updates"
         )
+    offload = getattr(state, "offload_params", False)
+    if offload and state.mesh.device_type == "cuda":
+        full_grads = [grad.cuda(jt.current_device()) if grad is not None else None
+                      for grad in full_grads]
     policy = getattr(state, "mp_policy", None)
     reduce_dtype = getattr(policy, "reduce_dtype", None)
     if reduce_dtype is None:
@@ -95,6 +99,9 @@ def _sync_sharded_grads_from_full_grads(state, full_grads, *, divide_by_world_si
         if flat_shard_grad.dtype != state.true_fsdp_flat_shard.dtype:
             flat_shard_grad = flat_shard_grad.cast(state.true_fsdp_flat_shard.dtype)
         flat_shard_grad = flat_shard_grad.stop_grad()
+        if offload:
+            flat_shard_grad = flat_shard_grad.cpu()
+            flat_shard_grad.sync()
         state.true_fsdp_last_flat_grad = flat_shard_grad
         sharded = [
             shard._mark_fsdp_param_var(grad.stop_grad(), state, entry, "grad_shard")
@@ -118,6 +125,9 @@ def _sync_sharded_grads_from_full_grads(state, full_grads, *, divide_by_world_si
             shard_grad = shard_grad / divisor
         if shard_grad.dtype != entry.shard.dtype:
             shard_grad = shard_grad.cast(entry.shard.dtype)
+        if offload:
+            shard_grad = shard_grad.cpu()
+            shard_grad.sync()
         shard_grad = shard._mark_fsdp_param_var(shard_grad.stop_grad(), state, entry, "grad_shard")
         sharded.append(shard_grad)
     for grad in sharded:

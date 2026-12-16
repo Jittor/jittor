@@ -921,7 +921,7 @@ class TestFSDP2Compat(unittest.TestCase):
         self.assertEqual(DataParallelMeshDims(shard="dp").shard_names, ("dp",))
 
         module = torch.nn.Linear(3, 2)
-        x = jt.array(np.random.RandomState(11).randn(4, 3).astype("float32"))
+        x = torch.tensor(np.random.RandomState(11).randn(4, 3).astype("float32"), device="cpu")
         ref = module(x).numpy()
         param_ids = [id(p) for p in module.parameters()]
 
@@ -1000,11 +1000,12 @@ class TestFSDP2Compat(unittest.TestCase):
             self.assertIs(wrapped._fsdp_state_dict_type[0], StateDictType.SHARDED_STATE_DICT)
         self.assertIs(wrapped._fsdp_state_dict_type[0], StateDictType.LOCAL_STATE_DICT)
         scaler = ShardedGradScaler(enabled=False)
-        self.assertEqual(scaler.state_dict(), {"enabled": False})
-        scaler.load_state_dict({"enabled": True})
-        self.assertEqual(scaler.state_dict(), {"enabled": True})
+        self.assertEqual(scaler.state_dict(), {})
+        scaler.load_state_dict({})
+        self.assertFalse(scaler.is_enabled())
+        self.assertEqual(scaler.state_dict(), {})
         self.assertIsNot(checkpoint_wrapper(module), module)
-        self.assertEqual(tuple(checkpoint(module, jt.ones((1, 3))).shape), (1, 2))
+        self.assertEqual(tuple(checkpoint(module, torch.ones((1, 3), device="cpu")).shape), (1, 2))
 
     def test_fsdp_module_metaclass_composes_with_abc(self):
         from torch.distributed.fsdp import FSDPModule

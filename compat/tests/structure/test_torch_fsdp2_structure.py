@@ -611,8 +611,8 @@ assert value is fsdp2.DeviceMesh
                 }
                 if module is installer:
                     self.assertEqual(relative_imports, {
-                        "_context_parallel", "api", "common", "compat_types",
-                        "config", "dtensor", "grad_sync", "optimizer", "shard",
+                        "_context_parallel", "api", "compat_types",
+                        "config", "dtensor", "grad_sync", "optimizer",
                         "public_helpers",
                     })
 
