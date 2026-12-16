@@ -50,13 +50,24 @@ def _active_accelerator_devices(values=()):
     return tuple(sorted(devices))
 
 
+def _ordered_cuda_rng(devices):
+    import jittor as jt
+
+    # On the default compute stream the executor has advanced all RNG
+    # cursors by submission time. Keep the device barrier for other streams
+    # and cross-device replay.
+    return (jt.has_cuda and jt.flags.use_cuda and not jt.compiler.has_acl
+            and devices == (int(jt.current_device()),)
+            and not jt.core._cuda_user_stream_get_current(devices[0]))
+
+
 def _rng_snapshot(devices=None):
     import jittor as jt
 
-    jt.sync_all(True)
-    cpu = jt.core.rng_state("cpu")
     if devices is None:
         devices = (int(jt.current_device()),) if jt.flags.use_cuda else ()
+    cpu = (jt.core._checkpoint_cpu_rng_state() if _ordered_cuda_rng(devices)
+           else jt.core.rng_state("cpu"))
     if devices and jt.compiler.has_acl:
         return cpu, "acl", tuple((dev, jt.core.rng_state("acl", dev)) for dev in devices)
     if devices and jt.has_cuda:
@@ -72,9 +83,11 @@ def _rng_snapshot(devices=None):
 def _rng_restore(state):
     import jittor as jt
 
-    jt.sync_all(True)
     cpu, backend, payload = state
-    jt.core.set_rng_state("cpu", cpu)
+    if backend == "cuda" and _ordered_cuda_rng(tuple(item[0] for item in payload)):
+        jt.core._set_checkpoint_cpu_rng_state(cpu)
+    else:
+        jt.core.set_rng_state("cpu", cpu)
     if backend == "acl":
         for device, data in payload:
             jt.core.set_rng_state("acl", data, device)
