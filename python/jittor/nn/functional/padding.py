@@ -6,6 +6,15 @@ from jittor._core.dtypes import dtype_name
 from jittor._runtime.dispatch import backend_op, dispatch_context
 
 _BACKEND_PAD4D = backend_op("pad4d")
+_PAD_ND_CUDA = None
+
+
+def _get_pad_nd_cuda():
+    global _PAD_ND_CUDA
+    if _PAD_ND_CUDA is None:
+        from jittor.backends.cuda.kernels.nn.pad_nd_cuda import _pad_nd_cuda
+        _PAD_ND_CUDA = _pad_nd_cuda
+    return _PAD_ND_CUDA
 
 from ..backends import hooks as _backend_hooks
 from ._layout import channels_last_source, channels_last_view
@@ -149,6 +158,10 @@ def pad(x, padding=None, mode="constant", value=0, pad=None):
             res = _BACKEND_PAD4D(x, pl, pr, pt, pb_pad, _pm, 0.0 if value is None else float(value))
             if res is not None:
                 return res
+    if source is None and x.ndim in (3, 5) and all(w >= 0 for w in padding):
+        res = _get_pad_nd_cuda()(x, padding, mode, value)
+        if res is not None:
+            return res
     if source is not None:
         x = source
         left = [left[i] for i in (0, 2, 3, 1)]

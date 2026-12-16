@@ -9,6 +9,15 @@ from jittor._core.dtypes import dtype_name
 #: every one of them is transformed in float32 -- what the NumPy implementation
 #: this replaced returned for all of them as well.
 _REAL_DTYPES = ("float16", "bfloat16", "float32", "float64")
+_ISTFT_OLA_CUDA = None
+
+
+def _get_istft_overlap_add_cuda():
+    global _ISTFT_OLA_CUDA
+    if _ISTFT_OLA_CUDA is None:
+        from jittor.backends.cuda.kernels.misc.istft_cuda import _istft_overlap_add_cuda
+        _ISTFT_OLA_CUDA = _istft_overlap_add_cuda
+    return _ISTFT_OLA_CUDA
 
 
 def _positive_size(name, value):
@@ -176,24 +185,7 @@ def istft(
         if not return_complex:
             frames = frames.real
 
-    frames = frames * window.reshape((1, 1, n_fft))
     expected_len = n_fft + hop * (n_frames - 1)
-    if return_complex:
-        real_ola = frames.real.reindex_reduce(
-            "add", [batch, expected_len], ["i0", "i1*{}+i2".format(hop)]
-        )
-        imag_ola = frames.imag.reindex_reduce(
-            "add", [batch, expected_len], ["i0", "i1*{}+i2".format(hop)]
-        )
-        output = jt.nn.view_as_complex(jt.stack([real_ola, imag_ola], dim=-1))
-    else:
-        output = frames.reindex_reduce(
-            "add", [batch, expected_len], ["i0", "i1*{}+i2".format(hop)]
-        )
-
-    win_sq = (window * window).reshape((1, n_fft)).broadcast([n_frames, n_fft])
-    envelope = win_sq.reindex_reduce("add", [expected_len], ["i0*{}+i1".format(hop)])
-
     if center:
         start = n_fft // 2
         end = expected_len - n_fft // 2 if length is None else start + length
@@ -204,8 +196,35 @@ def istft(
     slice_end = min(end, expected_len)
     if slice_end <= start:
         raise RuntimeError("istft: output length is non-positive")
-    env_slice = envelope[start:slice_end]
-    out_slice = output[:, start:slice_end] / env_slice.reshape((1, slice_end - start))
+    out_len = slice_end - start
+
+    ola_cuda = _get_istft_overlap_add_cuda()
+    if return_complex:
+        frames_ri = jt.nn.view_as_real(frames)
+        fast = ola_cuda(frames_ri, window, hop, start, out_len, True)
+        out_slice = jt.nn.view_as_complex(fast) if fast is not None else None
+    else:
+        out_slice = ola_cuda(frames, window, hop, start, out_len, False)
+
+    if out_slice is None:
+        frames = frames * window.reshape((1, 1, n_fft))
+        if return_complex:
+            real_ola = frames.real.reindex_reduce(
+                "add", [batch, expected_len], ["i0", "i1*{}+i2".format(hop)]
+            )
+            imag_ola = frames.imag.reindex_reduce(
+                "add", [batch, expected_len], ["i0", "i1*{}+i2".format(hop)]
+            )
+            output = jt.nn.view_as_complex(jt.stack([real_ola, imag_ola], dim=-1))
+        else:
+            output = frames.reindex_reduce(
+                "add", [batch, expected_len], ["i0", "i1*{}+i2".format(hop)]
+            )
+
+        win_sq = (window * window).reshape((1, n_fft)).broadcast([n_frames, n_fft])
+        envelope = win_sq.reindex_reduce("add", [expected_len], ["i0*{}+i1".format(hop)])
+        env_slice = envelope[start:slice_end]
+        out_slice = output[:, start:slice_end] / env_slice.reshape((1, out_len))
     if end > expected_len:
         pad_right = end - expected_len
         out_slice = jt.nn.pad(out_slice, (0, pad_right))

@@ -137,11 +137,14 @@ class TestCudnnConv3dAlgoCache(unittest.TestCase):
         w_np = np.random.RandomState(3).randn(4, 3, 3, 3, 3).astype("float32")
         with jt.flag_scope(use_cuda=0):
             want = jt.nn.conv3d(jt.array(x_np), jt.array(w_np)).numpy()
-        for dtype, tol in (("float32", 1e-3), ("float16", 6e-2)):
-            got = jt.nn.conv3d(jt.array(x_np).cast(dtype),
-                               jt.array(w_np).cast(dtype)).float32().numpy()
-            np.testing.assert_allclose(got, want, atol=tol,
-                                       rtol=tol, err_msg=dtype)
+        # Default float32_cudnn_precision="high" allows TF32 on cuDNN backend
+        # plans; pin "highest" when asserting strict 1e-3 fp32 parity vs CPU.
+        with jt.runtime.scope(float32_cudnn_precision="highest"):
+            for dtype, tol in (("float32", 1e-3), ("float16", 6e-2)):
+                got = jt.nn.conv3d(jt.array(x_np).cast(dtype),
+                                   jt.array(w_np).cast(dtype)).float32().numpy()
+                np.testing.assert_allclose(got, want, atol=tol,
+                                           rtol=tol, err_msg=dtype)
 
     def test_forward_and_gradients_match_cpu_reference(self):
         """The 3-D forward and both backend backward ops share one CPU oracle."""
@@ -149,7 +152,8 @@ class TestCudnnConv3dAlgoCache(unittest.TestCase):
         x_np = rng.randn(1, 2, 4, 4, 4).astype("float32")
         w_np = rng.randn(3, 2, 2, 2, 2).astype("float32")
         reference = _forward_and_gradients(x_np, w_np, use_cuda=0)
-        actual = _forward_and_gradients(x_np, w_np, use_cuda=1)
+        with jt.runtime.scope(float32_cudnn_precision="highest"):
+            actual = _forward_and_gradients(x_np, w_np, use_cuda=1)
         for name, got, expected in zip(("forward", "dx", "dw"), actual, reference):
             np.testing.assert_allclose(got, expected, atol=2e-3, rtol=2e-3,
                                        err_msg=name)
