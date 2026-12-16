@@ -296,11 +296,37 @@ def _try_scalar_slice_fill(self, slices, value):
     return self._try_slice_fill_write(starts, lens, steps, float(value))
 
 
+def _basic_assignment_rank(index, ndim):
+    """Region rank for an already normalized tuple, or -1 for the general path."""
+    rank = ndim
+    ellipsis = False
+    for part in index:
+        if type(part) is int:
+            rank -= 1
+        elif part is Ellipsis and not ellipsis:
+            ellipsis = True
+        elif type(part) is not slice:
+            return -1
+    if len(index) - ellipsis > ndim:
+        return -1
+    return rank
+
+
 def _torch_setitem(self, slices, value):
     if _try_captured_indexed_store(self, slices, value):
         return self
     if _try_scalar_slice_fill(self, slices, value):
         return self
+    # Same-device, rank-matched basic slices need no mask conversion,
+    # leading singleton removal or advanced index migration. Leave detached
+    # storage writes and first-time gradient acquisition to the paths below.
+    if (type(slices) is tuple and isinstance(value, _NativeVar)
+            and not _owner.jt.flags.no_grad and self.requires_grad
+            and self.placement_backend >= 0
+            and self.placement_backend == value.placement_backend
+            and _basic_assignment_rank(slices, self.ndim) == value.ndim):
+        self._check_inplace_autograd()
+        return self.assign(self.setitem(slices, value))
     slices = _normalize_index_sequence(slices)
     slices = _normalize_getitem_index(self, slices)
     _context = get_install_context(_owner.jt)
@@ -2974,7 +3000,9 @@ def _tensor_add(self, other):
         if fused is not None:
             return fused
     fast = _FAST_BINARY
-    if fast is not None and not _autocast_state.order:
+    if fast is not None:
+        if _autocast_state.order:
+            fast = _owner.jt.core._autocast_tensor_binary
         out = fast(self, other, 0)
         if out is not None:
             if host_tag_pair:
@@ -3027,7 +3055,9 @@ def _tensor_radd(self, other):
         if fused is not None:
             return fused
     fast = _FAST_BINARY
-    if fast is not None and not _autocast_state.order:
+    if fast is not None:
+        if _autocast_state.order:
+            fast = _owner.jt.core._autocast_tensor_binary
         out = fast(self, other, 1)
         if out is not None:
             if host_tag_pair:
@@ -3041,7 +3071,9 @@ def _tensor_radd(self, other):
 
 def _tensor_sub(self, other):
     fast = _FAST_BINARY
-    if fast is not None and not _autocast_state.order:
+    if fast is not None:
+        if _autocast_state.order:
+            fast = _owner.jt.core._autocast_tensor_binary
         out = fast(self, other, 2)
         if out is not None:
             return out
@@ -3050,7 +3082,9 @@ def _tensor_sub(self, other):
 
 def _tensor_rsub(self, other):
     fast = _FAST_BINARY
-    if fast is not None and not _autocast_state.order:
+    if fast is not None:
+        if _autocast_state.order:
+            fast = _owner.jt.core._autocast_tensor_binary
         out = fast(self, other, 3)
         if out is not None:
             return out
@@ -3066,6 +3100,10 @@ def _cuda_scalar_multiply(self, other):
     """
     if type(other) is not float:
         return None
+    if not self.__dict__:
+        product = _owner.jt.core._cuda_half_scalar_product(self, other)
+        if product is not None:
+            return product
     context = get_install_context(_owner.jt)
     native_api = context.state["tensor_native_api"]
     own = _own_dtype_name(self, native_api)
@@ -3238,7 +3276,9 @@ def _tensor_mul(self, other):
         if other.placement_backend == 1:
             other = _read_broadcast_add_slice(other, self)
     fast = _FAST_BINARY
-    if fast is not None and not _autocast_state.order:
+    if fast is not None:
+        if _autocast_state.order:
+            fast = _owner.jt.core._autocast_tensor_binary
         out = fast(self, other, 4)
         if out is not None:
             return _tag_rope_sin_mul(self, other, out) if has_tags else out
@@ -3275,7 +3315,9 @@ def _tensor_rmul(self, other):
         if other.placement_backend == 1:
             other = _read_broadcast_add_slice(other, self)
     fast = _FAST_BINARY
-    if fast is not None and not _autocast_state.order:
+    if fast is not None:
+        if _autocast_state.order:
+            fast = _owner.jt.core._autocast_tensor_binary
         out = fast(self, other, 5)
         if out is not None:
             return _tag_rope_sin_mul(other, self, out) if has_tags else out

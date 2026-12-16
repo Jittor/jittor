@@ -125,6 +125,56 @@ PyObject* scalar_division(PyObject* self, PyObject* other, NanoString own) {
 }
 } // namespace
 
+// Keep the CUDA coefficient and product in FP32, with one rounding at
+// the output. Use ordinary differentiable cast and multiply nodes so the
+// fuser and the backward see the same expression as the Python frontend.
+PyObject* cuda_half_scalar_product(PyObject* self, PyObject* scalar) {
+    if (!is_var(self) || !PyFloat_CheckExact(scalar) || !binary_slots[B_MUL])
+        return none();
+    auto* holder = GET_RAW_PTR(VarHolder, self);
+    auto* x = holder->var;
+    NanoString dtype = x->dtype();
+    if ((dtype != ns_float16 && dtype != ns_bfloat16)
+            || !x->placement.explicit_backend || x->placement.device.backend != BackendId::Cuda)
+        return none();
+    PyTensorFrontendScope frontend(self, nullptr, 0, false);
+    struct DisableAmp {
+        int saved = amp_reg;
+        DisableAmp() { amp_reg = 0; }
+        ~DisableAmp() { amp_reg = saved; }
+    } disable;
+    PyObjHolder wide(wrap_like(self, new VarHolder(make_unary(holder->grad_input(), ns_float32))));
+    PyObjHolder product;
+    product.obj = binary_slots[B_MUL](wide.obj, scalar);
+    if (!product.obj || !is_var(product.obj)) return product.release();
+    auto* result = GET_RAW_PTR(VarHolder, product.obj);
+    return wrap_like(self, new VarHolder(make_unary(result->grad_input(), dtype)));
+}
+
+// Torch autocast preserves elementwise arithmetic. Restrict this shortcut
+// to tensors with identical floating dtype and placement. In particular,
+// mixed-device scalar migration and Python number promotion stay in Python.
+PyObject* autocast_tensor_binary(PyObject* self, PyObject* other, int code) {
+    if (code < B_ADD || code > B_RMUL || !is_var(self) || !is_var(other))
+        return none();
+    Var* a = GET_RAW_PTR(VarHolder, self)->var;
+    Var* b = GET_RAW_PTR(VarHolder, other)->var;
+    if (!is_floating(a->dtype()) || a->dtype() != b->dtype()
+            || construction_target_backend(a) != construction_target_backend(b)
+            || !a->shape.size() || !b->shape.size())
+        return none();
+    // Mirror _preserve_autocast_arithmetic, including contraction internals.
+    struct ArithmeticScope {
+        int saved = amp_reg;
+        ArithmeticScope() {
+            if ((saved & (amp_prefer16 | amp_prefer_bfloat16)) && !(saved & amp_keep_reduce))
+                amp_reg = 0;
+        }
+        ~ArithmeticScope() { amp_reg = saved; }
+    } scope;
+    return fast_binary(self, other, code);
+}
+
 PyObject* fast_binary(PyObject* self, PyObject* other, int code) {
     if (code < 0 || code >= B_COUNT || !binary_slots[code] || !mark_cpu_like_fn
             || !is_var(self))
@@ -704,7 +754,7 @@ PyObject* eager_inplace_call(PyObject* self, PyObject* const* args, Py_ssize_t n
         if (n == 1 && !keywords) {
             other_obj = args[0];
             args_ok = true;
-        } else if constexpr (OpCode == 0 || OpCode == 1) {
+        } else if (OpCode == 0 || OpCode == 1) {
             if (n == 2 && !keywords) {
                 other_obj = args[0];
                 alpha_obj = args[1];
