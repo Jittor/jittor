@@ -311,3 +311,31 @@ def test_globally_used_grads_respects_state_mesh_and_group_all_reduce(monkeypatc
     grouped = SimpleNamespace(true_fsdp_world_size=2, shard_group=_FakeGroup(), replicate_group=None)
     assert grad_sync._globally_used_grads([True, False], grouped) == [True, True]
     assert calls == ["sum"]
+
+
+@two_ranks
+@pytest.mark.parametrize("flat", ["0", "1"])
+@pytest.mark.parametrize("defer", [True, False])
+def test_checkpoint_accumulation_restores_only_reduced_device_gradients(monkeypatch, flat, defer):
+    from torch.utils.checkpoint import checkpoint
+
+    monkeypatch.setenv("JITTOR_FSDP2_FLAT", flat)
+    model = torch.nn.Linear(4, 4, bias=False).cuda()
+    model.weight.data.fill_(1.)
+    fully_shard(model)
+    opt = torch.optim.SGD(model.parameters(), lr=.1)
+    state = model._fsdp_state
+    opt.zero_grad()
+    for step in range(2):
+        model.set_requires_gradient_sync(not defer or step == 1)
+        x = torch.full((1, 4), float(jt.rank + 1 + step), device="cuda", requires_grad=True)
+        checkpoint(model, x, use_reentrant=False).sum().backward()
+        np.testing.assert_array_equal(x.grad.numpy(), 4.)
+        if defer and not step:
+            assert state.true_fsdp_pending_full_grads[0].placement_backend == 0
+    np.testing.assert_array_equal(model.weight.grad.numpy(), 4.)
+    assert model.weight.grad.device.type == "cuda"
+    opt.zero_grad(set_to_none=True)
+    assert model.weight.grad is None
+    assert state.true_fsdp_last_grads == [None]
+    assert getattr(state, "true_fsdp_last_flat_grad", None) is None

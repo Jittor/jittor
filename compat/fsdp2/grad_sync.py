@@ -224,6 +224,16 @@ def refresh_visible_full_grads(opt):
     for state in _fsdp_states_from_optimizers([opt]):
         if getattr(opt, "_Optimizer__zero_grad", False):
             _clear_pending_full_grads_for_optimizer(state, opt)
+            # A gradient may also be held by the DTensor lookup cache.
+            # Only discard entries actually cleared by this optimizer.
+            cached = getattr(state, "true_fsdp_last_grads", None)
+            for index, entry in enumerate(state.true_fsdp_params):
+                if getattr(entry.shard, "_torch_grad", None) is None:
+                    entry.last_grad = None
+                    if cached is not None:
+                        cached[index] = None
+            if cached is not None and all(grad is None for grad in cached):
+                state.true_fsdp_last_flat_grad = None
         for entry, full_grad in zip(
                 state.true_fsdp_params,
                 _visible_full_grads_from_shards(state)):
@@ -338,6 +348,15 @@ def fill_fsdp_optimizer_grads_from_grad_map(optimizers, grad_by_id, *,
     if not states:
         return False
     entry_grad = {}
+    # A second microbatch can reuse a published gradient immediately. Only
+    # consume slots that this optimizer actually owns and is accumulating.
+    accumulating = {}
+    for opt in optimizers or ():
+        if not getattr(opt, "_Optimizer__zero_grad", True):
+            for group in opt.param_groups:
+                for param, grad in zip(group["params"], group.get("grads") or ()):
+                    if isinstance(grad, jt.Var):
+                        accumulating[id(param)] = grad
     for state in states:
         staged = getattr(state, "checkpoint_backward", False)
         state.checkpoint_backward = False
@@ -411,6 +430,16 @@ def fill_fsdp_optimizer_grads_from_grad_map(optimizers, grad_by_id, *,
         globally_used = _globally_used_grads(local_used, state)
         sharded = _sync_sharded_grads_from_full_grads(
             state, full_grads, divide_by_world_size=divide_by_world_size)
+        if staged and not state.true_fsdp_flat:
+            for i, (entry, used) in enumerate(zip(state.true_fsdp_params, globally_used)):
+                existing = accumulating.get(id(entry.shard))
+                if used and existing is not None and tuple(existing.shape) == tuple(sharded[i].shape):
+                    existing.update((sharded[i] + existing).stop_grad())
+                    sharded[i] = existing
+        if staged:
+            # Finish this unit before staging the next full gradients from
+            # the host. Only the reduced shards should survive this loop.
+            jt.sync([g for g in sharded if g is not None], False, False)
         for entry, grad, used in zip(state.true_fsdp_params, sharded, globally_used):
             entry.last_grad = grad if used else None
             if used:
@@ -446,7 +475,9 @@ def fill_fsdp_optimizer_grads_from_grad_map(optimizers, grad_by_id, *,
                 existing = grads_list[i]
                 if not isinstance(existing, jt.Var):
                     existing = getattr(param, "_torch_grad", None)
-                if isinstance(existing, jt.Var) \
+                if existing is grad:
+                    stored = existing
+                elif isinstance(existing, jt.Var) \
                         and list(existing.shape) == list(grad.shape):
                     if not zero:
                         grad = grad + existing

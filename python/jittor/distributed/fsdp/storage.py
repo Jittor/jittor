@@ -18,6 +18,9 @@ def _parameter_requires_grad(param):
 
 def _materialize_initial_shard(shard):
     """Own only a rank-local copy, not the sliced full parameter storage."""
+    if shard.placement_backend > 0 and shard.numel() >= 8 * 1024 * 1024:
+        # Do not split cached full-parameter blocks around long-lived shards.
+        jt.core._empty_device_cache()
     shard = jt.Var.copy(shard).stop_grad()
     shard.sync()
     return shard

@@ -32,12 +32,6 @@ def _sync_sharded_grads_from_full_grads(state, full_grads, *, divide_by_world_si
             "gradients would silently produce incorrect optimizer updates"
         )
     offload = getattr(state, "offload_params", False)
-    # Checkpoint replay stages contributions on the host independently of
-    # shard placement. Restore this unit only, before its NCCL collectives.
-    if getattr(getattr(state, "mesh", None), "device_type", None) == "cuda":
-        full_grads = [grad.cuda(jt.current_device())
-                      if grad is not None and (offload or grad.placement_backend == 0) else grad
-                      for grad in full_grads]
     policy = getattr(state, "mp_policy", None)
     reduce_dtype = getattr(policy, "reduce_dtype", None)
     if reduce_dtype is None:
@@ -63,6 +57,15 @@ def _sync_sharded_grads_from_full_grads(state, full_grads, *, divide_by_world_si
             accumulated.append(value)
         state.true_fsdp_pending_full_grads = accumulated
         return [None] * len(full_grads)
+    # Checkpoint replay stages contributions on the host independently of
+    # shard placement. Restore this unit only, before its NCCL collectives.
+    if getattr(getattr(state, "mesh", None), "device_type", None) == "cuda":
+        full_grads = [grad.cuda(jt.current_device())
+                      if grad is not None and (offload or grad.placement_backend == 0) else grad
+                      for grad in full_grads]
+        if pending is not None:
+            pending = [g.cuda(jt.current_device()) if g is not None and g.placement_backend == 0 else g
+                       for g in pending]
     if pending is not None:
         full_grads = [
             old + grad if old is not None and grad is not None else (old if grad is None else grad)

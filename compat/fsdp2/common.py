@@ -158,7 +158,10 @@ def _fsdp2_flat_enabled(world_size, total_numel, *, offload=False):
         return True
     # With CPU offload a per-parameter partition keeps the optimizer's
     # master dtype and the checkpoint leaf layout identical on every rank.
-    if offload:
+    # A very large unit otherwise needs a second full contiguous buffer
+    # for both gathering and gradient packing, and leaves some ranks with
+    # empty optimizer parameters. Keep per-parameter shards in that case.
+    if offload or total_numel > 64 * 1024 * 1024:
         return False
     max_world = _flat_threshold("JITTOR_FSDP2_FLAT_MAX_WORLD_SIZE",
                                 _FLAT_MAX_WORLD_SIZE)
