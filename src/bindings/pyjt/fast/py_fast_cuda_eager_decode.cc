@@ -2910,8 +2910,8 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                 bool ok = (n <= 4);
                 if (ok && has_p) ok = exact_double_arg(args[1], p);
                 if (ok && has_training) {
-                    training = PyObject_IsTrue(args[2]);
-                    if (training < 0) { PyErr_Clear(); ok = false; }
+                    if (!PyBool_Check(args[2])) ok = false;
+                    else training = (args[2] == Py_True) ? 1 : 0;
                 }
                 if (ok && has_inplace) {
                     int ip = PyObject_IsTrue(args[3]);
@@ -2928,8 +2928,8 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                             if (!exact_double_arg(v, p)) { ok = false; break; }
                         } else if (k == fk_training && !has_training) {
                             has_training = true;
-                            training = PyObject_IsTrue(v);
-                            if (training < 0) { PyErr_Clear(); ok = false; break; }
+                            if (!PyBool_Check(v)) { ok = false; break; }
+                            training = (v == Py_True) ? 1 : 0;
                         } else if (k == fk_inplace && !has_inplace) {
                             has_inplace = true;
                             int ip = PyObject_IsTrue(v);

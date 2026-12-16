@@ -32,7 +32,7 @@ def _get_canonical_rms_norm_impls():
                 _raw("_rms_norm_weightless_cuda"),
             )
         except ImportError as exc:
-            from ...diagnostics import swallowed
+            from ....diagnostics import swallowed
             swallowed("torch/installers/nn/functional.py _get_canonical_rms_norm_impls", exc)
             _CANONICAL_RMS_NORM_IMPLS = (None, None, None)
     return _CANONICAL_RMS_NORM_IMPLS
@@ -1178,8 +1178,28 @@ def _install_functional(ctx):
                 raise ValueError(
                     "dropout probability has to be between 0 and 1, but got %s" % (p,)
                 )
+            if not isinstance(training, bool):
+                raise TypeError(
+                    "dropout(): argument 'train' (position 3) must be bool, not %s"
+                    % (type(training).__name__,)
+                )
+            if math.isnan(p):
+                raise RuntimeError(
+                    "dropout probability has to be between 0 and 1, but got %s" % (p,)
+                )
             if not training or p == 0.0:
                 return input
+            dtype_name = _dtype_to_str(input.dtype)
+            is_float = dtype_name in ("float16", "bfloat16", "float32", "float64")
+            if p < 1.0 and not is_float:
+                if getattr(getattr(input, "device", None), "type", None) == "cuda" and not inplace:
+                    raise NotImplementedError(
+                        '"dropout" not implemented for \'%s\'' % (dtype_name,)
+                    )
+                raise RuntimeError(
+                    "result type Float can't be cast to the desired output type %s"
+                    % (dtype_name,)
+                )
             if inplace:
                 _check_inplace_trainable(input)
                 out = nn.dropout(input, p=p, is_train=True)

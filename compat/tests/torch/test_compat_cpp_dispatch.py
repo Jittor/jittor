@@ -1193,4 +1193,78 @@ def test_dropout_pytorch_signature_defaults_and_inplace():
         out_ip = F.dropout(x_ip, p=1.0, training=True, inplace=True)
         assert out_ip is x_ip
         assert float(x_ip.sum().item()) == 0.0
+
+        # Pass-3 P1-1: training must be strictly bool (positional & keyword, even when p=0.0)
+        for bad_train in (None, 0, 1, "false"):
+            with pytest.raises(TypeError):
+                F.dropout(x, p=0.5, training=bad_train)
+            with pytest.raises(TypeError):
+                F.dropout(x, p=0.0, training=bad_train)
+            with pytest.raises(TypeError):
+                F.dropout(x, p=1.0, training=bad_train)
+            with pytest.raises(TypeError):
+                F.dropout(x, 0.5, bad_train)
+            with pytest.raises(TypeError):
+                F.dropout(x, 0.0, bad_train)
+        # p validation parity with PyTorch 2.11
+        with pytest.raises(RuntimeError):
+            F.dropout(x, p=float("nan"), training=False)
+        with pytest.raises(RuntimeError):
+            F.dropout(x, p=float("nan"), training=True)
+        for bad_p in (-0.1, 1.1, float("inf")):
+            with pytest.raises(ValueError):
+                F.dropout(x, p=bad_p, training=False)
+        for bad_p_type in (None, "0.5"):
+            with pytest.raises(TypeError):
+                F.dropout(x, p=bad_p_type, training=False)
+        assert F.dropout(x, p=False, training=True) is x
+        assert F.dropout(x, p=True, training=False) is x
+        # inplace follows truthiness as in PyTorch 2.11
+        assert F.dropout(x, p=0.5, training=False, inplace=0) is x
+        assert F.dropout(x, p=0.5, training=False, inplace=None) is x
+
+        # Pass-3 P2-1: Non-floating dtypes match PyTorch 2.11 matrix on CPU & CUDA
+        for dt in (torch.int64, torch.int32, torch.uint8, torch.bool):
+            for tr in (False, True):
+                for prob in (0.0, 0.5, 1.0):
+                    for ip in (False, True):
+                        t = torch.ones(16, dtype=dt, device=dev)
+                        if not tr or prob == 0.0:
+                            out = F.dropout(t, p=prob, training=tr, inplace=ip)
+                            assert out is t and out.dtype == dt
+                        elif prob == 1.0:
+                            out = F.dropout(t, p=prob, training=tr, inplace=ip)
+                            assert out.dtype == dt
+                            assert (out is t) == ip
+                            assert int(out.to(torch.int64).sum().item()) == 0
+                        else:
+                            expected_exc = NotImplementedError if (dev.type == "cuda" and not ip) else RuntimeError
+                            with pytest.raises(expected_exc):
+                                F.dropout(t, p=prob, training=tr, inplace=ip)
         _sync(dev)
+
+
+def test_canonical_rms_norm_impls_import_error_fallback():
+    """Pass-3 P2-2: Missing CUDA RMSNorm provider swallows ImportError cleanly without ModuleNotFoundError."""
+    import builtins
+    from unittest import mock
+    from jittor.compat.torch.installers.nn import functional as fn_mod
+
+    orig_import = builtins.__import__
+    triggered = [False]
+
+    def fake_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "jittor.backends.cuda.kernels.nn" and fromlist and "rms_norm_cuda" in fromlist:
+            triggered[0] = True
+            raise ImportError("simulated unavailable CUDA rms_norm provider")
+        return orig_import(name, globals, locals, fromlist, level)
+
+    saved_cache = fn_mod._CANONICAL_RMS_NORM_IMPLS
+    try:
+        fn_mod._CANONICAL_RMS_NORM_IMPLS = None
+        with mock.patch.object(builtins, "__import__", side_effect=fake_import):
+            res = fn_mod._get_canonical_rms_norm_impls()
+        assert triggered[0] is True
+        assert res == (None, None, None)
+    finally:
+        fn_mod._CANONICAL_RMS_NORM_IMPLS = saved_cache
