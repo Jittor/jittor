@@ -141,6 +141,11 @@ class _Rematerialize(Function):
     def execute(self, *values):
         return self.__dict__.pop("_boundary")
 
+    def _rebind_saved_inputs(self, taped_inputs, input_sources=None):
+        # execute only hands off the precomputed boundary. Capture already
+        # holds the original inputs and never sees Function's temporary tapes.
+        pass
+
     def forward_boundary(self):
         import jittor as jt
 
@@ -261,6 +266,9 @@ def checkpoint(function, *args, preserve_rng_state=True, context_fn=None, **kwar
     JITTOR_CHECKPOINT_REPLAY=1 opts pure, static CUDA training modules into
     graph replay. Python control flow, configuration, and non-tensor state
     must remain fixed. A hit skips the body of the callable entirely.
+    Requires auto_graph_replay and RNG preservation. Default torch.compile
+    leaves this opt-in unchanged. An active whole-step capture takes precedence.
+    Dropout uses the eager CUDA RNG stream on both passes.
     """
     import jittor as jt
 

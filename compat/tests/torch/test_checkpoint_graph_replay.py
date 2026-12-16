@@ -107,3 +107,53 @@ def test_shape_mode_and_managed_parameters(device):
     if site is not None:
         assert site.plans[False].replays == 1
         assert not replay._sites[layer].plans
+
+
+class MultiDropout(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.ones(17))
+        self.first = torch.nn.Dropout(0.25)
+        self.second = torch.nn.Dropout(0.5)
+
+    def forward(self, x):
+        return self.first(x) * self.weight, self.second(x)
+
+
+def test_mask_stream_and_replay_guards(monkeypatch, device):
+    def run(enabled):
+        monkeypatch.setenv("JITTOR_CHECKPOINT_REPLAY", str(int(enabled)))
+        layer = MultiDropout().to(device=device)
+        torch.manual_seed(782)
+        for step in range(6):
+            if step == 3:
+                layer.first.p = 0.0
+            x = torch.ones(7, 17, device=device, requires_grad=True)
+            a, b = checkpoint(layer, x, use_reentrant=True)
+            (a.sum() + b.sum()).backward()
+            np.testing.assert_array_equal(x.grad.cpu().numpy(), (a + b).detach().cpu().numpy())
+            tail = torch.rand(19, device=device)
+            yield [v.detach().cpu().numpy().copy() for v in (a, b, tail)]
+            if enabled and device == "cuda" and step in (2, 5):
+                plans = replay._sites[layer].plans
+                for backward in (False, True):
+                    plan = plans[backward]
+                    assert plan.replays == 2
+                    assert len(plan.draws) == (2 if step == 2 else 1)
+                    assert (plan.batch is not None) == (step == 2)
+
+    expected = list(run(False))
+    for step, actual in enumerate(run(True)):
+        for value, reference in zip(actual, expected[step]):
+            np.testing.assert_array_equal(value, reference)
+
+
+def test_compile_respects_replay_switch(device):
+    layer = LowRank(0.0).to(device=device)
+    assert torch.compile(layer) is layer
+    with jt.flag_scope(auto_graph_replay=0):
+        for _ in range(3):
+            x = torch.ones(8, 64, device=device, requires_grad=True)
+            checkpoint(layer, x, use_reentrant=True).sum().backward()
+            assert x.grad is not None
+    assert layer not in replay._sites

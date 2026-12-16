@@ -26,7 +26,7 @@ def _meta(v):
 
 
 def _unsafe(value):
-    attrs = vars(value)
+    attrs = value.__dict__
     return (
         "ds_id" in attrs
         or "_is_fsdp_module" in attrs
@@ -34,17 +34,12 @@ def _unsafe(value):
         or "_hf_hook" in attrs
         or "_jittor_fsdp2_state" in attrs
         or "_jittor_fsdp2_entry" in attrs
-        or any(
-            attrs.get(key)
-            for key in (
-                "_forward_hooks",
-                "_forward_pre_hooks",
-                "_backward_hooks",
-                "_backward_pre_hooks",
-                "_grad_hooks",
-                "_torch_post_accumulate_hooks",
-            )
-        )
+        or attrs.get("_forward_hooks")
+        or attrs.get("_forward_pre_hooks")
+        or attrs.get("_backward_hooks")
+        or attrs.get("_backward_pre_hooks")
+        or attrs.get("_grad_hooks")
+        or attrs.get("_torch_post_accumulate_hooks")
     )
 
 
@@ -73,14 +68,18 @@ def _site(ctx):
     module = f if isinstance(f, Module) else getattr(f, "__self__", None)
     if not isinstance(module, Module) or not _training(module):
         return
-    if any(_unsafe(m) or not _training(m) for m in c.modules):
-        return
+    modules = []
+    for m in c.modules:
+        if _unsafe(m) or not _training(m):
+            return
+        modules.append((id(m), m.__dict__.get("p")))
+    device = jt.current_device()
     params = {key for _, _, key in c.slots}
     if any(
         _unsafe(v)
         or not v.numel()
         or v.placement_backend == 0
-        or v.device_id not in (-1, jt.current_device())
+        or v.device_id not in (-1, device)
         for v in c.values
     ):
         return
@@ -92,7 +91,7 @@ def _site(ctx):
         getattr(f, "__name__", None),
         c.spec,
         bound,
-        tuple((id(m), vars(m).get("p")) for m in c.modules),
+        device, tuple(modules),
         tuple((id(owner), name, key) for owner, name, key in c.slots),
         tuple(map(_meta, c.values)),
         tuple(ctx.amp_flags.items()),
@@ -128,6 +127,46 @@ class _Arena:
         return buf
 
 
+class _MaskBatch:
+    """Refresh staged masks from one contiguous piece of the eager cuRAND stream.
+
+    Uniform float draws consume exactly numel positions, including odd sizes.
+    Bind the existing mask storage as CodeOp outputs. Only the float draw is
+    temporary, and no comparison result needs a second device copy.
+    """
+
+    def __init__(self, draws):
+        self.buffers = [buf for buf, _, _ in draws]
+        self.size = 0
+        arguments = []
+        params = []
+        branches = []
+        for i, (buf, _, prob) in enumerate(draws):
+            params.append(f"bool* dst{i}")
+            arguments.append(f"out{i}_p")
+            start = self.size
+            self.size += buf.numel()
+            branches.append(
+                f"if (i < {self.size}) {{ dst{i}[i - {start}] = x[i] > {float(prob):.17e}f; return; }}"
+            )
+        self.header = f"""
+        __global__ void checkpoint_keep(const float* x, {', '.join(params)}) {{
+            const int i = blockIdx.x * blockDim.x + threadIdx.x;
+            {' '.join(branches)}
+        }}
+        """
+        self.source = f"""
+        checkpoint_keep<<<{(self.size + 255) // 256}, 256>>>(in0_p, {', '.join(arguments)});
+        """
+
+    def refresh(self):
+        from jittor._core.var import ops
+
+        uniform = ops.random((self.size,), "float32", "uniform", None)
+        masks = jt.code([uniform], self.buffers, cuda_header=self.header, cuda_src=self.source)
+        jt.sync(masks, False, False)
+
+
 class _Plan:
     def __init__(self, values):
         device = jt.current_device()
@@ -160,6 +199,10 @@ class _Plan:
             weakref.finalize(self, core.graph_release, self.handle)
             core.graph_bind_leaves(self.handle, roots)
         self.count = len(outputs)
+        # Bound kernel arguments and temporary storage for very large modules.
+        self.batch = None
+        if 1 < len(self.draws) <= 32 and 0 < sum(v.numel() for v, _, _ in self.draws) <= 1 << 24:
+            self.batch = _MaskBatch(self.draws)
 
     def launch(self):
         jt.core.graph_launch(self.handle)
@@ -202,8 +245,11 @@ def run(ctx, grads=None):
         for dst, src in zip(plan.inputs, sources):
             dst._copy_into(src, not src.is_finished)
         if plan.handle:
-            for dst, shape, prob in plan.draws:
-                dst._copy_into(ops.random(shape, "float32", "uniform", None) > prob)
+            if plan.batch is not None:
+                plan.batch.refresh()
+            else:
+                for dst, shape, prob in plan.draws:
+                    dst._copy_into(ops.random(shape, "float32", "uniform", None) > prob)
             if not backward:
                 ctx.output_spec, ctx.output_diff, ctx.output_meta = plan.meta
             return plan.launch()
