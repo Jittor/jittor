@@ -1538,7 +1538,12 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
             for (auto* var : op->outputs()) {
                 // the return value used to be discarded: a CPU OOM reached the
                 // generated kernel as a null pointer and crashed there
-                CHECK(var->alloc(output_allocator(var, allocator)))
+                // Kept constants are initialized during warmup and skipped by
+                // recording. Earlier graphs may overwrite any shared scratch
+                // address, including a fused scalar gradient seed.
+                auto* output_alloc = keep_graph && var->input() && var->input()->is_op(op_ids::array())
+                    ? get_regular_allocator(allocation_target, false) : allocator;
+                CHECK(var->alloc(output_allocator(var, output_alloc)))
                     << "Unable to allocate memory for" << var;
             }
         }

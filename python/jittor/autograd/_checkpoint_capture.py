@@ -147,7 +147,8 @@ def _write_slot(owner, name, value):
 
 
 class Capture:
-    def __init__(self, function, args, kwargs):
+    def __init__(self, function, args, kwargs, *, track_modules=False):
+        self.modules = [] if track_modules else None
         self.function = function
         self.values = []
         self.memo = {}
@@ -172,6 +173,8 @@ class Capture:
             self._add(value)
         elif isinstance(value, Module):
             for owner in _walk_modules(value):
+                if self.modules is not None:
+                    self.modules.append(owner)
                 for name, tensor, role in owner._var_roles():
                     key = (id(owner), name)
                     if key in self._slot_seen:
