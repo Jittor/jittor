@@ -263,18 +263,22 @@ def checkpoint(function, *args, preserve_rng_state=True, context_fn=None, **kwar
     per unique tensor. ``context_fn`` optionally creates a fresh context manager
     for each backward replay (e.g. a frontend's autocast context).
 
-    JITTOR_CHECKPOINT_REPLAY=1 opts pure, static CUDA training modules into
-    graph replay. Python control flow, configuration, and non-tensor state
-    must remain fixed. A hit skips the body of the callable entirely.
-    Requires auto_graph_replay and RNG preservation. Default torch.compile
-    leaves this opt-in unchanged. An active whole-step capture takes precedence.
+    Pure, static CUDA training modules can use graph replay by default with
+    auto_graph_replay and RNG preservation enabled. A hit skips the Python
+    body entirely. Set JITTOR_CHECKPOINT_REPLAY=0 for callables with side
+    effects or changing Python state. Default torch.compile leaves this
+    policy unchanged. An active whole-step capture takes precedence.
     Dropout uses the eager CUDA RNG stream on both passes.
     """
     import jittor as jt
 
     if jt.flags.no_grad or _checkpoint_forward.get():
         return function(*args, **kwargs)
-    replay = jt.flags.use_cuda and os.environ.get("JITTOR_CHECKPOINT_REPLAY") == "1"
+    replay = (
+        jt.flags.use_cuda
+        and jt.flags.auto_graph_replay
+        and os.environ.get("JITTOR_CHECKPOINT_REPLAY", "1") != "0"
+    )
     capture = Capture(function, args, kwargs, track_modules=replay)
     needs_grad = [_is_differentiable_dtype(value.dtype) and bool(value.requires_grad)
                   for value in capture.values]

@@ -1,4 +1,4 @@
-"""CUDA Graphs for explicitly opted-in, static, pure checkpoint modules."""
+"""CUDA Graphs for static, pure checkpoint modules."""
 
 import functools
 import weakref
@@ -12,6 +12,7 @@ from jittor.autograd._checkpoint_capture import flatten
 
 _sites = weakref.WeakKeyDictionary()
 _arenas = weakref.WeakValueDictionary()
+_SCALAR_TYPES = frozenset((bool, int, float, complex, str, bytes, type(None)))
 
 
 def _meta(v):
@@ -44,6 +45,18 @@ def _unsafe(value):
     )
 
 
+def _static_spec(spec):
+    # flatten() keeps opaque constants by reference. Comparing them may
+    # invoke user equality or miss an in-place update (e.g. a NumPy array).
+    if spec[0] == "constant":
+        return type(spec[1]) in _SCALAR_TYPES
+    if spec[0] == "tensor":
+        return True
+    if spec[0] == "dict" and any(type(key) not in _SCALAR_TYPES for key in spec[2]):
+        return False
+    return all(_static_spec(child) for child in spec[-1])
+
+
 def _site(ctx):
     c = ctx.capture
     amp = ctx.amp_flags["amp_reg"]
@@ -73,11 +86,19 @@ def _site(ctx):
     module = f if isinstance(f, Module) else getattr(f, "__self__", None)
     if not isinstance(module, Module) or not _training(module):
         return
+    if not _static_spec(c.spec) or (bound and not _static_spec(bound)):
+        return
     modules = []
     for m in c.modules:
         if Module._has_hooks(m) or _unsafe(m) or not _training(m):
             return
-        modules.append((id(m), m.__dict__.get("p")))
+        # Replay skips Python, so changing a scalar such as a dropout
+        # probability or residual scale must invalidate both recordings.
+        scalars = tuple(
+            (name, type(value), value) for name, value in m.__dict__.items()
+            if type(value) in _SCALAR_TYPES
+        )
+        modules.append((id(m), scalars))
     device = jt.current_device()
     params = {key for _, _, key in c.slots}
     if any(
