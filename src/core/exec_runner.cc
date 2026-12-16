@@ -1609,6 +1609,7 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
             }
             if (!fused_op.indices_valid) fused_op.ensure_indices();
         } else if (fast_key_allowed && !is_fused_op && jit_tier_mode() != 0
+                && exec_plan_cache_enable.load(std::memory_order_relaxed)
                 && op->is_op(op_ids::code())) {
             CodeOp* cand = static_cast<CodeOp*>(op);
             if (cand->cached_entry_matches(execution_backend)) {

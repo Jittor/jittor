@@ -85,6 +85,13 @@ struct CachedSegmentKernel {
     // Non-owning weak reference to the FusedOpContext managed by `jit_fused_ops`:
     // zero extra lifetime extension, zero GPU VRAM retention, auto-invalidates on eviction.
     std::weak_ptr<FusedOpContext> ctx_weak;
+    size_t approx_bytes = 0;
+
+    size_t compute_approx_bytes() const noexcept {
+        return sizeof(CachedSegmentKernel) + 64u
+            + (ops.capacity() ? ops.capacity() * sizeof(PackedOpKey) + 32u : 0u)
+            + (var_ranks.capacity() ? var_ranks.capacity() * sizeof(uint8_t) + 32u : 0u);
+    }
 };
 
 struct FusedOp final : Op {

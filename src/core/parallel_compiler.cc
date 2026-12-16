@@ -279,6 +279,7 @@ void parallel_compile_all_ops(vector<int>& queue, vector<int>& range, FusedOp& f
             continue;
         }
         if (!force_compile && !is_fused_op && jit_tier_mode() != 0
+                && exec_plan_cache_enable.load(std::memory_order_relaxed)
                 && op->is_op(op_ids::code())
                 && static_cast<CodeOp*>(op)->cached_entry_matches(exec_backend)) {
             exec_plan_cache_note_code_fast_skip();
@@ -295,11 +296,15 @@ void parallel_compile_all_ops(vector<int>& queue, vector<int>& range, FusedOp& f
         if (jkl.empty()) continue;
 
         if (jit_key_mapper.contains(jkl.to_cstring(), (size_t)jkl.size)) {
-            if (!force_compile && is_fused_op && exec_plan_cache_enable.load(std::memory_order_relaxed)
-                    && jit_fused_ops.find_copy(jkl.to_cstring(), (size_t)jkl.size, fused_op.context_owner)) {
-                fused_op.store_resolved_kernel(
-                    exec_backend, uniform_placement, requested_backend,
-                    cached_plan, rid, seg_wire);
+            if (!force_compile && is_fused_op && exec_plan_cache_enable.load(std::memory_order_relaxed)) {
+                shared_ptr<FusedOpContext> resolved_ctx;
+                if (jit_fused_ops.find_copy(jkl.to_cstring(), (size_t)jkl.size, resolved_ctx) && resolved_ctx) {
+                    fused_op.context_owner = std::move(resolved_ctx);
+                    fused_op.context = fused_op.context_owner.get();
+                    fused_op.store_resolved_kernel(
+                        exec_backend, uniform_placement, requested_backend,
+                        cached_plan, rid, seg_wire);
+                }
             }
             continue;
         }

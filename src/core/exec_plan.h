@@ -119,14 +119,18 @@ struct ExecPlanKey {
         return true;
     }
 
+    static inline size_t vec_bytes(size_t cap, size_t elem_sz) noexcept {
+        return cap ? (cap * elem_sz + 32u) : 0u;
+    }
+
     size_t approx_bytes() const noexcept {
         return sizeof(ExecPlanKey)
-            + ops.size() * sizeof(PlanOpDesc)
-            + vars.size() * sizeof(PlanVarDesc)
-            + op_in_edges.size() * sizeof(int32_t)
-            + op_out_edges.size() * sizeof(int32_t)
-            + consumers_edges.size() * sizeof(uint32_t)
-            + sibling_edges.size() * sizeof(PlanSiblingEdge);
+            + vec_bytes(ops.capacity(), sizeof(PlanOpDesc))
+            + vec_bytes(vars.capacity(), sizeof(PlanVarDesc))
+            + vec_bytes(op_in_edges.capacity(), sizeof(int32_t))
+            + vec_bytes(op_out_edges.capacity(), sizeof(int32_t))
+            + vec_bytes(consumers_edges.capacity(), sizeof(uint32_t))
+            + vec_bytes(sibling_edges.capacity(), sizeof(PlanSiblingEdge));
     }
 };
 
@@ -162,6 +166,7 @@ struct SizeCmpCheck {
 struct CachedExecPlan {
     ExecPlanKey key;
     uint64_t hash = 0;
+    uint64_t quick_hash = 0;
     size_t approx_bytes = 0;
 
     vector<int> var_fused;
@@ -188,6 +193,7 @@ struct CachedExecPlan {
     // holding only weak_ptr<FusedOpContext>, zero extra VRAM/lifetime).
     mutable std::atomic_flag seg_kernel_lock = ATOMIC_FLAG_INIT;
     vector<shared_ptr<const CachedSegmentKernel>> seg_kernels;
+    vector<size_t> seg_kernel_bytes;
 
     shared_ptr<const CachedSegmentKernel> load_seg_kernel(size_t rid) const noexcept {
         if (rid >= seg_kernels.size()) return nullptr;
@@ -197,11 +203,17 @@ struct CachedExecPlan {
         return res;
     }
 
-    void store_seg_kernel(size_t rid, shared_ptr<const CachedSegmentKernel> sk) noexcept {
-        if (rid >= seg_kernels.size()) return;
+    // Swaps slot `rid` under `seg_kernel_lock` and returns {old_bytes, new_bytes}
+    // so callers update ExecPlanCache byte accounting AFTER releasing the spinlock.
+    pair<size_t, size_t> swap_seg_kernel(
+            size_t rid, shared_ptr<const CachedSegmentKernel> sk, size_t new_bytes) noexcept {
+        if (rid >= seg_kernels.size() || rid >= seg_kernel_bytes.size()) return {0, 0};
         while (seg_kernel_lock.test_and_set(std::memory_order_acquire)) {}
+        size_t old_bytes = seg_kernel_bytes[rid];
         seg_kernels[rid] = std::move(sk);
+        seg_kernel_bytes[rid] = new_bytes;
         seg_kernel_lock.clear(std::memory_order_release);
+        return {old_bytes, new_bytes};
     }
 };
 
@@ -340,7 +352,10 @@ void exec_plan_cache_note_seg_kernel_inline_hit() noexcept;
 void exec_plan_cache_note_seg_kernel_table_hit() noexcept;
 void exec_plan_cache_note_seg_kernel_miss() noexcept;
 void exec_plan_cache_note_code_fast_skip() noexcept;
+void exec_plan_cache_account_inline_kernel_bytes(
+    const CachedExecPlan* plan, size_t old_bytes, size_t new_bytes);
 size_t fused_kernel_cache_entry_count() noexcept;
 void fused_kernel_cache_clear();
+void fused_kernel_cache_trim();
 
 } // jittor

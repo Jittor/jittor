@@ -125,10 +125,22 @@ struct ExecPlanCache {
     int32_t tail = -1; // LRU
     size_t total_bytes = 0;
 
-    // Fixed-size 2-way seen-hash admission filter (zero heap alloc, ~24 KB).
-    // Requires observing a graph signature twice before paying CachedExecPlan +
-    // CachedSegmentWire allocation and LRU insertion, eliminating one-shot miss
-    // overhead and protecting hot cached plans from dynamic scan thrashing.
+    // Lock-free preliminary filter (P1-4):
+    // - `resident_bloom` (4096 bits = 512 B): marks quick hashes currently resident
+    //   in `entries` so hot plans hit immediately even after thousands of one-shot scans.
+    // - `quick_seen` (1024 x 2-way atomic relaxed slots = 16 KB): rejects first-seen
+    //   one-shot dynamic graphs BEFORE full ExecPlanKey extraction or mutex locking.
+    static constexpr size_t kBloomWords = 64;
+    static constexpr size_t kBloomBits = kBloomWords * 64;
+    std::atomic<uint64_t> resident_bloom[kBloomWords];
+
+    static constexpr size_t kQuickSets = 1024;
+    std::atomic<uint64_t> quick_seen0[kQuickSets];
+    std::atomic<uint64_t> quick_seen1[kQuickSets];
+    std::atomic<uint32_t> quick_way[kQuickSets];
+
+    // Exact full-hash 2-way admission filter (under `mu`) used when resident_bloom
+    // has a rare false positive on an unseen graph.
     static constexpr size_t kSeenSets = 1024;
     struct SeenSet {
         uint64_t h0 = 0;
@@ -136,6 +148,64 @@ struct ExecPlanCache {
         uint8_t next_way = 0;
     };
     SeenSet seen[kSeenSets] = {};
+
+    ExecPlanCache() {
+        for (size_t i = 0; i < kBloomWords; ++i) resident_bloom[i].store(0, std::memory_order_relaxed);
+        for (size_t i = 0; i < kQuickSets; ++i) {
+            quick_seen0[i].store(0, std::memory_order_relaxed);
+            quick_seen1[i].store(0, std::memory_order_relaxed);
+            quick_way[i].store(0, std::memory_order_relaxed);
+        }
+    }
+
+    inline size_t effective_bytes_unlocked() const noexcept {
+        return total_bytes
+            + (entries.capacity() ? entries.capacity() * sizeof(Entry) + 32u : 0u)
+            + (buckets.capacity() ? buckets.capacity() * sizeof(Bucket) + 32u : 0u);
+    }
+
+    inline void bloom_add_unlocked(uint64_t qh) noexcept {
+        if (!qh) return;
+        const size_t b0 = (size_t)(qh & (kBloomBits - 1));
+        const size_t b1 = (size_t)((qh >> 17) & (kBloomBits - 1));
+        resident_bloom[b0 >> 6].fetch_or(1ULL << (b0 & 63), std::memory_order_relaxed);
+        resident_bloom[b1 >> 6].fetch_or(1ULL << (b1 & 63), std::memory_order_relaxed);
+    }
+
+    inline void bloom_rebuild_unlocked() noexcept {
+        for (size_t i = 0; i < kBloomWords; ++i)
+            resident_bloom[i].store(0, std::memory_order_relaxed);
+        for (const auto& e : entries)
+            bloom_add_unlocked(e.plan->quick_hash);
+    }
+
+    inline bool bloom_may_contain(uint64_t qh) const noexcept {
+        const size_t b0 = (size_t)(qh & (kBloomBits - 1));
+        const size_t b1 = (size_t)((qh >> 17) & (kBloomBits - 1));
+        const uint64_t w0 = resident_bloom[b0 >> 6].load(std::memory_order_relaxed);
+        if ((w0 & (1ULL << (b0 & 63))) == 0) return false;
+        const uint64_t w1 = resident_bloom[b1 >> 6].load(std::memory_order_relaxed);
+        return (w1 & (1ULL << (b1 & 63))) != 0;
+    }
+
+    // Lock-free preliminary gate: returns true if the batch may be resident or
+    // has already been seen once (so full key extraction + lookup should run).
+    // Returns false on first observation of an unseen one-shot dynamic batch.
+    inline bool quick_should_probe(uint64_t qh, bool& seen_before) noexcept {
+        const uint64_t sh = qh ? qh : 1ULL;
+        const bool maybe_res = bloom_may_contain(sh);
+        const size_t set = (size_t)((sh >> 12) & (kQuickSets - 1));
+        if (quick_seen0[set].load(std::memory_order_relaxed) == sh
+                || quick_seen1[set].load(std::memory_order_relaxed) == sh) {
+            seen_before = true;
+            return true;
+        }
+        seen_before = false;
+        uint32_t w = quick_way[set].fetch_add(1, std::memory_order_relaxed) & 1u;
+        if (w == 0) quick_seen0[set].store(sh, std::memory_order_relaxed);
+        else quick_seen1[set].store(sh, std::memory_order_relaxed);
+        return maybe_res;
+    }
 
     static ExecPlanCache& instance() {
         static auto* cache = new ExecPlanCache();
@@ -239,7 +309,26 @@ struct ExecPlanCache {
         entries.pop_back();
     }
 
-    shared_ptr<CachedExecPlan> lookup(const ExecPlanKey& key, uint64_t h, bool& admit_on_miss) {
+    void shrink_tables_if_oversized_unlocked() {
+        if (entries.empty()) {
+            vector<Entry>().swap(entries);
+            vector<Bucket>().swap(buckets);
+            head = tail = -1;
+            bloom_rebuild_unlocked();
+            return;
+        }
+        if (buckets.size() > 128 && entries.size() * 8 < buckets.size()) {
+            size_t new_cap = 64;
+            while (entries.size() * 2 > new_cap) new_cap *= 2;
+            vector<Bucket>().swap(buckets);
+            rehash_unlocked(new_cap);
+            entries.shrink_to_fit();
+            bloom_rebuild_unlocked();
+        }
+    }
+
+    shared_ptr<CachedExecPlan> lookup(
+            const ExecPlanKey& key, uint64_t h, bool quick_seen_before, bool& admit_on_miss) {
         std::lock_guard<std::mutex> lock(mu);
         int32_t idx = find_index_unlocked(key, h);
         if (idx != kEmpty) {
@@ -249,7 +338,7 @@ struct ExecPlanCache {
         }
         const uint64_t sh = h ? h : 1ULL;
         SeenSet& st = seen[(size_t)(sh >> 16) & (kSeenSets - 1)];
-        if (st.h0 == sh || st.h1 == sh) {
+        if (quick_seen_before || st.h0 == sh || st.h1 == sh) {
             admit_on_miss = true;
         } else {
             if (st.next_way == 0) st.h0 = sh;
@@ -262,9 +351,11 @@ struct ExecPlanCache {
 
     void insert(shared_ptr<CachedExecPlan> plan) {
         const uint64_t h = plan->hash;
+        const uint64_t qh = plan->quick_hash;
         const size_t bytes = plan->approx_bytes;
         if (bytes > kMaxPlanCacheBytes) return;
         std::lock_guard<std::mutex> lock(mu);
+        const size_t limit = max_entries();
         int32_t idx = find_index_unlocked(plan->key, h);
         if (idx != kEmpty) {
             total_bytes -= entries[idx].bytes;
@@ -272,37 +363,102 @@ struct ExecPlanCache {
             entries[idx].bytes = bytes;
             total_bytes += bytes;
             touch_unlocked(idx);
-            while (entries.size() > 1 && total_bytes > kMaxPlanCacheBytes)
+            bloom_add_unlocked(qh);
+            while (entries.size() > limit
+                    || (entries.size() > 1 && effective_bytes_unlocked() > kMaxPlanCacheBytes))
                 evict_lru_one_unlocked();
             return;
         }
-        const size_t limit = max_entries();
-        while (!entries.empty() && (entries.size() >= limit || total_bytes + bytes > kMaxPlanCacheBytes))
+        while (!entries.empty()
+                && (entries.size() >= limit
+                    || effective_bytes_unlocked() + bytes + sizeof(Entry) > kMaxPlanCacheBytes))
             evict_lru_one_unlocked();
         if (buckets.empty() || (entries.size() + 1) * 2 > buckets.size()) {
             size_t new_cap = buckets.empty() ? 64 : buckets.size() * 2;
             while ((entries.size() + 1) * 2 > new_cap) new_cap *= 2;
             rehash_unlocked(new_cap);
         }
+        if (effective_bytes_unlocked() + bytes > kMaxPlanCacheBytes && !entries.empty()) {
+            while (!entries.empty() && effective_bytes_unlocked() + bytes > kMaxPlanCacheBytes)
+                evict_lru_one_unlocked();
+        }
+        if (effective_bytes_unlocked() + bytes > kMaxPlanCacheBytes) return;
         idx = (int32_t)entries.size();
         entries.push_back(Entry{std::move(plan), h, bytes, -1, -1});
         total_bytes += bytes;
         insert_bucket_unlocked(h, idx);
         push_front_unlocked(idx);
+        bloom_add_unlocked(qh);
+    }
+
+    void account_inline_kernel_bytes(
+            const CachedExecPlan* plan_ptr, size_t old_bytes, size_t new_bytes) {
+        if (!plan_ptr || old_bytes == new_bytes) return;
+        std::lock_guard<std::mutex> lock(mu);
+        const size_t cap = buckets.size();
+        if (!cap) return;
+        const uint64_t h = plan_ptr->hash;
+        const size_t mask = cap - 1;
+        size_t pos = (size_t)h & mask;
+        int32_t found = kEmpty;
+        for (;;) {
+            const Bucket& b = buckets[pos];
+            if (b.idx == kEmpty) break;
+            if (b.hash == h && entries[b.idx].plan.get() == plan_ptr) {
+                found = b.idx;
+                break;
+            }
+            pos = (pos + 1) & mask;
+        }
+        if (found == kEmpty) return;
+        size_t cur = entries[found].bytes;
+        size_t adj_old = old_bytes <= cur ? old_bytes : cur;
+        entries[found].bytes = cur - adj_old + new_bytes;
+        total_bytes = total_bytes - adj_old + new_bytes;
+        const size_t limit = max_entries();
+        while (!entries.empty()
+                && (entries.size() > limit || effective_bytes_unlocked() > kMaxPlanCacheBytes)) {
+            if (entries.size() == 1 && effective_bytes_unlocked() <= kMaxPlanCacheBytes) break;
+            evict_lru_one_unlocked();
+        }
+        shrink_tables_if_oversized_unlocked();
+    }
+
+    void trim_to_limits() {
+        std::lock_guard<std::mutex> lock(mu);
+        const size_t limit = max_entries();
+        bool evicted = false;
+        while (!entries.empty()
+                && (entries.size() > limit
+                    || (entries.size() > 1 && effective_bytes_unlocked() > kMaxPlanCacheBytes))) {
+            evict_lru_one_unlocked();
+            evicted = true;
+        }
+        if (evicted) {
+            shrink_tables_if_oversized_unlocked();
+            bloom_rebuild_unlocked();
+        }
     }
 
     pair<size_t, size_t> stats() {
         std::lock_guard<std::mutex> lock(mu);
-        return {entries.size(), total_bytes};
+        return {entries.size(), effective_bytes_unlocked()};
     }
 
     void clear() {
         std::lock_guard<std::mutex> lock(mu);
-        entries.clear();
-        buckets.clear();
+        vector<Entry>().swap(entries);
+        vector<Bucket>().swap(buckets);
         head = tail = -1;
         total_bytes = 0;
         std::memset(seen, 0, sizeof(seen));
+        for (size_t i = 0; i < kBloomWords; ++i)
+            resident_bloom[i].store(0, std::memory_order_relaxed);
+        for (size_t i = 0; i < kQuickSets; ++i) {
+            quick_seen0[i].store(0, std::memory_order_relaxed);
+            quick_seen1[i].store(0, std::memory_order_relaxed);
+            quick_way[i].store(0, std::memory_order_relaxed);
+        }
     }
 };
 
@@ -340,6 +496,52 @@ static inline bool verify_order_and_sizes(
             return false;
     }
     return true;
+}
+
+static inline uint64_t compute_quick_plan_hash(const ExecPlan& plan) noexcept {
+    const auto& ops = plan.ops;
+    const auto& all_vars = plan.all_vars;
+    const int op_num = plan.op_num;
+    const int var_num = (int)all_vars.size();
+    uint64_t h = 0x517cc1b727220a95ULL;
+    auto mix = [&](uint64_t v) noexcept {
+        v *= 0xc6a4a7935bd1e995ULL;
+        v ^= v >> 47;
+        h ^= v;
+        h *= 0xc6a4a7935bd1e995ULL;
+    };
+    mix(((uint64_t)(uint32_t)op_num << 32) | (uint32_t)var_num);
+    mix(((uint64_t)(uint32_t)plan.start_var_num << 32) | (uint32_t)plan.op_inputs.size());
+    mix(((uint64_t)(uint32_t)plan.op_outputs.size() << 32) | (uint32_t)plan.backend);
+    mix(((uint64_t)(uint32_t)fuse_op_limit << 32) | (uint32_t)fuse_op_hard_limit);
+    mix(((uint64_t)(uint32_t)fuse_scalar_chains << 40)
+        | ((uint64_t)(uint32_t)fuse_tiny_op_limit << 8)
+        | (uint64_t)(fuse_into_reduce & 0xff));
+    uint64_t acc = 0;
+    for (int i = 0; i < op_num; ++i) {
+        Op* o = ops[i];
+        uint64_t t = (uint64_t)o->type();
+        if (o->type() == OpType::reduce && o->is_op(op_ids::reduce()))
+            t ^= ((uint64_t)static_cast<ReduceOp*>(o)->reduce_mask << 8);
+        acc = (acc * 1315423911ULL) ^ (t + 0x9e3779b9ULL);
+        if ((i & 7) == 7) { mix(acc); acc = 0; }
+    }
+    if (acc) mix(acc);
+    acc = 0;
+    for (int i = 0; i < var_num; ++i) {
+        Var* v = all_vars[i];
+        uint64_t vf = (uint64_t)(v->flag(VarFlags::_stop_fuse) ? 1u : 0u)
+            | (uint64_t)(v->flag(VarFlags::_out_hint) ? 2u : 0u)
+            | (uint64_t)(v->holder ? 4u : 0u)
+            | ((uint64_t)(v->shape.size() & 0x1fu) << 3);
+        acc = (acc << 8) ^ vf ^ (acc >> 56);
+        if ((i & 7) == 7) { mix(acc); acc = 0; }
+    }
+    if (acc) mix(acc);
+    h ^= h >> 47;
+    h *= 0xc6a4a7935bd1e995ULL;
+    h ^= h >> 47;
+    return h ? h : 1ULL;
 }
 
 static bool extract_exec_plan_key(
@@ -692,6 +894,7 @@ static void populate_cached_release_and_wires(
     // 2. Precompute per-segment pure-index wiring templates (zero Var*/Op* pointers).
     entry.seg_wires.resize(n_seg);
     entry.seg_kernels.resize(n_seg);
+    entry.seg_kernel_bytes.assign(n_seg, 0);
     NodeIndex& wire_op_index = scratch.wire_op_index;
     NodeIndex& wire_var_index = scratch.wire_var_index;
     for (int rid = 0; rid < n_seg; ++rid) {
@@ -771,20 +974,57 @@ static void populate_cached_release_and_wires(
     wire_var_index.clear_and_cap(8192);
     (void)tt;
 
-    size_t bytes = sizeof(CachedExecPlan)
+    // Compact retained buffers so allocated capacity matches live size and
+    // charge actual capacities + per-allocation allocator overhead.
+    entry.key.ops.shrink_to_fit();
+    entry.key.vars.shrink_to_fit();
+    entry.key.op_in_edges.shrink_to_fit();
+    entry.key.op_out_edges.shrink_to_fit();
+    entry.key.consumers_edges.shrink_to_fit();
+    entry.key.sibling_edges.shrink_to_fit();
+    entry.var_fused.shrink_to_fit();
+    entry.queue.shrink_to_fit();
+    entry.fuse_ops.shrink_to_fit();
+    entry.range.shrink_to_fit();
+    entry.release_after_flat.shrink_to_fit();
+    entry.release_after_begin.shrink_to_fit();
+    entry.id_sorted_ops.shrink_to_fit();
+    entry.size_cmp_checks.shrink_to_fit();
+    entry.clear_force_fuse_vars.shrink_to_fit();
+    entry.set_fused_before_vars.shrink_to_fit();
+    entry.seg_wires.shrink_to_fit();
+    entry.seg_kernels.shrink_to_fit();
+    entry.seg_kernel_bytes.shrink_to_fit();
+
+    auto vbytes = [](size_t cap, size_t esz) noexcept -> size_t {
+        return cap ? (cap * esz + 32u) : 0u;
+    };
+    size_t bytes = sizeof(CachedExecPlan) + 64u
         + entry.key.approx_bytes()
-        + (entry.var_fused.size() + entry.queue.size() + entry.fuse_ops.size()
-           + entry.range.size() + entry.release_after_flat.size()
-           + entry.release_after_begin.size() + entry.id_sorted_ops.size()
-           + entry.clear_force_fuse_vars.size() + entry.set_fused_before_vars.size()) * sizeof(int)
-        + entry.size_cmp_checks.size() * sizeof(SizeCmpCheck)
-        + entry.seg_wires.size() * sizeof(CachedSegmentWire)
-        + entry.seg_kernels.size() * sizeof(shared_ptr<const CachedSegmentKernel>);
-    for (const auto& w : entry.seg_wires) {
-        bytes += w.vars_plan.size() * sizeof(SegmentVarRef)
-            + (w.input_edge_indices.size() + w.output_edge_indices.size()
-               + w.all_out_edge_indices.size()) * sizeof(uint32_t)
-            + w.edges_plan.size() * sizeof(std::tuple<uint,uint,uint,uint>);
+        + vbytes(entry.var_fused.capacity(), sizeof(int))
+        + vbytes(entry.queue.capacity(), sizeof(int))
+        + vbytes(entry.fuse_ops.capacity(), sizeof(int))
+        + vbytes(entry.range.capacity(), sizeof(int))
+        + vbytes(entry.release_after_flat.capacity(), sizeof(int))
+        + vbytes(entry.release_after_begin.capacity(), sizeof(int))
+        + vbytes(entry.id_sorted_ops.capacity(), sizeof(int))
+        + vbytes(entry.clear_force_fuse_vars.capacity(), sizeof(int))
+        + vbytes(entry.set_fused_before_vars.capacity(), sizeof(int))
+        + vbytes(entry.size_cmp_checks.capacity(), sizeof(SizeCmpCheck))
+        + vbytes(entry.seg_wires.capacity(), sizeof(CachedSegmentWire))
+        + vbytes(entry.seg_kernels.capacity(), sizeof(shared_ptr<const CachedSegmentKernel>))
+        + vbytes(entry.seg_kernel_bytes.capacity(), sizeof(size_t));
+    for (auto& w : entry.seg_wires) {
+        w.vars_plan.shrink_to_fit();
+        w.input_edge_indices.shrink_to_fit();
+        w.output_edge_indices.shrink_to_fit();
+        w.all_out_edge_indices.shrink_to_fit();
+        w.edges_plan.shrink_to_fit();
+        bytes += vbytes(w.vars_plan.capacity(), sizeof(SegmentVarRef))
+            + vbytes(w.input_edge_indices.capacity(), sizeof(uint32_t))
+            + vbytes(w.output_edge_indices.capacity(), sizeof(uint32_t))
+            + vbytes(w.all_out_edge_indices.capacity(), sizeof(uint32_t))
+            + vbytes(w.edges_plan.capacity(), sizeof(std::tuple<uint,uint,uint,uint>));
     }
     entry.approx_bytes = bytes;
 }
@@ -837,10 +1077,17 @@ void exec_plan_cache_clear() {
     g_code_fast_skips.store(0, std::memory_order_relaxed);
 }
 
+void exec_plan_cache_account_inline_kernel_bytes(
+        const CachedExecPlan* plan, size_t old_bytes, size_t new_bytes) {
+    ExecPlanCache::instance().account_inline_kernel_bytes(plan, old_bytes, new_bytes);
+}
+
 void exec_plan_cache_set_config(int enable, int plan_cap, int kernel_cap) {
     exec_plan_cache_enable.store(enable ? 1 : 0, std::memory_order_relaxed);
     if (plan_cap > 0) exec_plan_cache_size.store(plan_cap, std::memory_order_relaxed);
     if (kernel_cap > 0) fused_kernel_cache_size.store(kernel_cap, std::memory_order_relaxed);
+    ExecPlanCache::instance().trim_to_limits();
+    fused_kernel_cache_trim();
 }
 
 // bfs_q below holds vars and ops together, so this question has to be asked of
@@ -1055,38 +1302,56 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
 
     // == Structured Execution Plan Cache probe ==
     bool plan_cache_eligible = exec_plan_cache_enable.load(std::memory_order_relaxed) && !keep_graph
-        && !graph_capture_recording && !V_ON(100) && !V_ON(1000);
+        && !graph_capture_recording && !V_ON(100) && !V_ON(1000)
+        && (size_t)op_num <= kMaxPlanCacheOps && (size_t)var_num <= kMaxPlanCacheVars;
     bool plan_cache_admit = false;
     bool edges_prebuilt = false;
+    uint64_t plan_quick_hash = 0;
     uint64_t plan_key_hash = 0;
     if (plan_cache_eligible) {
-        const bool uniform_backend = !explicit_tensor_placement_made.load(std::memory_order_relaxed);
-        if (extract_exec_plan_key(plan, tt, uniform_backend, scratch.key_scratch)) {
-            edges_prebuilt = true;
-            plan_key_hash = hash_exec_plan_key(scratch.key_scratch);
-            auto hit = ExecPlanCache::instance().lookup(
-                scratch.key_scratch, plan_key_hash, plan_cache_admit);
-            if (hit && verify_order_and_sizes(*hit, ops, all_vars)) {
-                g_plan_hits.fetch_add(1, std::memory_order_relaxed);
-                // Replay exact count_fuse flag side-effects.
-                for (int vi : hit->clear_force_fuse_vars)
-                    all_vars[vi]->set_flag(VarFlags::_force_fuse, 0);
-                for (int vi : hit->set_fused_before_vars)
-                    all_vars[vi]->set_flag(VarFlags::_fused_before, 1);
-                plan.var_fused = hit->var_fused;
-                plan.queue = hit->queue;
-                plan.fuse_ops = hit->fuse_ops;
-                plan.range = hit->range;
-                plan.cached_plan = std::move(hit);
-                return;
-            }
-            // If an existing key failed verify_order_and_sizes, refresh it immediately.
-            if (hit) plan_cache_admit = true;
+        plan_quick_hash = compute_quick_plan_hash(plan);
+        bool quick_seen_before = false;
+        if (!ExecPlanCache::instance().quick_should_probe(plan_quick_hash, quick_seen_before)) {
             g_plan_misses.fetch_add(1, std::memory_order_relaxed);
         } else {
-            plan_cache_eligible = false;
-            g_plan_bypasses.fetch_add(1, std::memory_order_relaxed);
+            try {
+                const bool uniform_backend = !explicit_tensor_placement_made.load(std::memory_order_relaxed);
+                if (extract_exec_plan_key(plan, tt, uniform_backend, scratch.key_scratch)) {
+                    edges_prebuilt = true;
+                    plan_key_hash = hash_exec_plan_key(scratch.key_scratch);
+                    auto hit = ExecPlanCache::instance().lookup(
+                        scratch.key_scratch, plan_key_hash, quick_seen_before, plan_cache_admit);
+                    if (hit && verify_order_and_sizes(*hit, ops, all_vars)) {
+                        g_plan_hits.fetch_add(1, std::memory_order_relaxed);
+                        // Replay exact count_fuse flag side-effects.
+                        for (int vi : hit->clear_force_fuse_vars)
+                            all_vars[vi]->set_flag(VarFlags::_force_fuse, 0);
+                        for (int vi : hit->set_fused_before_vars)
+                            all_vars[vi]->set_flag(VarFlags::_fused_before, 1);
+                        plan.var_fused = hit->var_fused;
+                        plan.queue = hit->queue;
+                        plan.fuse_ops = hit->fuse_ops;
+                        plan.range = hit->range;
+                        plan.cached_plan = std::move(hit);
+                        return;
+                    }
+                    // If an existing key failed verify_order_and_sizes, refresh it immediately.
+                    if (hit) plan_cache_admit = true;
+                    g_plan_misses.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    plan_cache_eligible = false;
+                    g_plan_bypasses.fetch_add(1, std::memory_order_relaxed);
+                }
+            } catch (const std::bad_alloc&) {
+                plan_cache_eligible = false;
+                plan_cache_admit = false;
+                edges_prebuilt = false;
+                g_plan_bypasses.fetch_add(1, std::memory_order_relaxed);
+            }
         }
+    } else if (exec_plan_cache_enable.load(std::memory_order_relaxed) && !keep_graph
+            && !graph_capture_recording && !V_ON(100) && !V_ON(1000)) {
+        g_plan_bypasses.fetch_add(1, std::memory_order_relaxed);
     }
 
     // Snapshot pre-count_fuse flags only when admitting a repeated miss so
@@ -1368,13 +1633,13 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
                                 const int64 sz = all_vars[vi]->size;
                                 if (preferred_vi >= 0) {
                                     if (sz > preferred_size) {
-                                        if (plan_cache_eligible)
+                                        if (plan_cache_admit)
                                             scratch.size_cmp_buf.push_back({vi, preferred_vi, true});
                                         preferred = op2_id;
                                         preferred_size = sz;
                                         preferred_vi = vi;
                                     } else {
-                                        if (plan_cache_eligible)
+                                        if (plan_cache_admit)
                                             scratch.size_cmp_buf.push_back({preferred_vi, vi, false});
                                     }
                                 } else {
@@ -1519,9 +1784,11 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
 
     // == Populate and publish immutable CachedExecPlan on admitted miss ==
     if (plan_cache_admit) {
+      try {
         auto entry = std::make_shared<CachedExecPlan>();
         entry->key = scratch.key_scratch;
         entry->hash = plan_key_hash;
+        entry->quick_hash = plan_quick_hash;
         entry->var_fused = plan.var_fused;
         entry->queue = plan.queue;
         entry->fuse_ops = plan.fuse_ops;
@@ -1550,8 +1817,13 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
         }
 
         populate_cached_release_and_wires(plan, tt, scratch, *entry);
-        plan.cached_plan = entry;
-        ExecPlanCache::instance().insert(std::move(entry));
+        if (entry->approx_bytes <= kMaxPlanCacheBytes) {
+            plan.cached_plan = entry;
+            ExecPlanCache::instance().insert(std::move(entry));
+        }
+      } catch (const std::bad_alloc&) {
+        plan.cached_plan.reset();
+      }
     }
 }
 

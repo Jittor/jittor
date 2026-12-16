@@ -56,21 +56,19 @@ def _stats():
 
 
 def _run_parity(fn, rtol=1e-5, atol=1e-5):
-    """Run `fn()` with cache OFF and ON (twice to exercise hit path) and compare."""
+    """Run `fn()` with cache OFF and ON (3x under 2-hit admission to exercise actual plan hit)."""
     jt.core._exec_plan_cache_set_config(0, 512, 2048)
     jt.core._exec_plan_cache_clear()
     ref = fn()
     jt.core._exec_plan_cache_set_config(1, 512, 2048)
     jt.core._exec_plan_cache_clear()
-    out_miss = fn()
-    out_hit = fn()
-    if isinstance(ref, (list, tuple)):
-        for r, om, oh in zip(ref, out_miss, out_hit):
-            np.testing.assert_allclose(om, r, rtol=rtol, atol=atol)
-            np.testing.assert_allclose(oh, r, rtol=rtol, atol=atol)
-    else:
-        np.testing.assert_allclose(out_miss, ref, rtol=rtol, atol=atol)
-        np.testing.assert_allclose(out_hit, ref, rtol=rtol, atol=atol)
+    outs = [fn(), fn(), fn()]
+    for out in outs:
+        if isinstance(ref, (list, tuple)):
+            for r, o in zip(ref, out):
+                np.testing.assert_allclose(o, r, rtol=rtol, atol=atol)
+        else:
+            np.testing.assert_allclose(out, ref, rtol=rtol, atol=atol)
     return ref
 
 
@@ -434,12 +432,12 @@ class TestStructuredExecPlanCache(JittorTestCase):
             q1 = (b1 * 0.7 + 0.2).sum(0)
             o1 = p1 + q1
             jt.sync([o1])
-            # Flip sizes of the two branches (triggers size_cmp_checks!)
+            # Flip sizes AND genuinely reverse branch creation order (q2 before p2)
             a2 = jt.array(_randn(63, 16, 8))
             b2 = jt.array(_randn(64, 4, 8))
             jt.sync([a2, b2])
-            p2 = (a2 * 0.5 + 0.1).sum(0)
             q2 = (b2 * 0.7 + 0.2).sum(0)
+            p2 = (a2 * 0.5 + 0.1).sum(0)
             o2 = p2 + q2
             jt.sync([o2])
             return [o1.numpy(), o2.numpy()]
@@ -522,8 +520,9 @@ _epc_mul3<<<_nb, 64>>>(@ARGS);
                 np.testing.assert_allclose(z.numpy(), expected, rtol=1e-5, atol=1e-5)
 
         # Verify scan resistance: hot plan still hits immediately after 3100 one-shot misses!
+        hits_after_scan = _stats()["plan_hits"]
         run_hot()
-        self.assertGreater(_stats()["plan_hits"], hits_before_scan)
+        self.assertEqual(_stats()["plan_hits"], hits_after_scan + 1)
 
         # Now repeat 150 distinct topologies (> plan_cap=64) twice each to exercise
         # genuine bounded LRU eviction under admission.
@@ -601,7 +600,7 @@ _epc_mul3<<<_nb, 64>>>(@ARGS);
 
     def test_exception_safety_and_multithread_concurrency(self, device):
         """Exceptions leave cache consistent; concurrent threads hit & evict safely."""
-        # 1. Exception safety (CPU int div by zero; on CUDA test bad custom Function)
+        # 1. Exception safety on both CPU (int div by zero) and CUDA (invalid reshape / bad custom op)
         if not jt.flags.use_cuda:
             a = jt.array([10, 20, 30], dtype="int32")
             z = jt.array([2, 0, 5], dtype="int32")
@@ -609,12 +608,31 @@ _epc_mul3<<<_nb, 64>>>(@ARGS);
             with self.assertRaises(RuntimeError):
                 bad = a // z
                 jt.sync([bad])
-            # Subsequent identical topology with non-zero divisor must succeed cleanly
             nz = jt.array([2, 4, 5], dtype="int32")
             jt.sync([nz])
             good = a // nz
             jt.sync([good])
             np.testing.assert_array_equal(good.numpy(), np.array([5, 5, 6], dtype="int32"))
+        else:
+            a = jt.array(_randn(77, 4, 6))
+            jt.sync([a])
+            # Prime a valid cached CUDA plan first
+            for _ in range(3):
+                ok = jt.nn.relu(a * 0.5 + 0.25)
+                jt.sync([ok])
+            # Trigger an execution-time runtime error inside a CUDA graph
+            with self.assertRaises(RuntimeError):
+                bad = jt.code(
+                    a.shape, a.dtype, [a],
+                    cuda_src="USER_ERROR << \"intentional_cuda_cache_exception\";",
+                )
+                jt.sync([bad])
+            # Cache must remain consistent and immediately serve subsequent valid runs
+            hits_before = _stats()["plan_hits"]
+            ok2 = jt.nn.relu(a * 0.5 + 0.25)
+            jt.sync([ok2])
+            self.assertGreater(_stats()["plan_hits"], hits_before)
+            np.testing.assert_allclose(ok2.numpy(), np.maximum(a.numpy() * 0.5 + 0.25, 0.0), rtol=1e-5, atol=1e-5)
 
         # 2. Multi-threaded concurrency on shared cache (identical + dynamic graphs)
         # Pre-warm kernels on main thread before spawning worker threads
@@ -662,6 +680,90 @@ _epc_mul3<<<_nb, 64>>>(@ARGS);
         st = _stats()
         self.assertLessEqual(st["plan_entries"], 32)
         self.assertLessEqual(st["seg_kernel_entries"], 64)
+
+
+
+    def test_auto_jit_tier_no_stale_context_poisoning(self, device):
+        """P0-1: Under jit_tier='auto', Tier-0 execution must never publish prior segment's FusedOpContext."""
+        x_np = np.linspace(0.1, 1.9, 32, dtype="float32").reshape(4, 8)
+        expected = np.cos(np.cos(np.sin(np.sin(x_np))))
+
+        with jt.flag_scope(jit_tier="1"):
+            x = jt.array(x_np)
+            jt.sync([x])
+            # Warm only the sin(sin(x)) segment in Tier-1
+            a = jt.sin(jt.sin(x)).stop_fuse()
+            jt.sync([a])
+
+        with jt.flag_scope(jit_tier="auto"):
+            jt.core._exec_plan_cache_set_config(1, 512, 2048)
+            jt.core._exec_plan_cache_clear()
+            for step in range(5):
+                y = jt.cos(jt.cos(jt.sin(jt.sin(x)).stop_fuse()))
+                jt.sync([y])
+                np.testing.assert_allclose(
+                    y.numpy(), expected, rtol=1e-5, atol=1e-5,
+                    err_msg=f"stale context poisoning at jit_tier=auto step {step}",
+                )
+
+    def test_capacity_shrink_code_off_guard_and_inline_byte_accounting(self, device):
+        """P1-1, P1-2, P2-2: Lowering caps trims immediately, cache-off disables CodeOp skip, inline bytes accounted."""
+        x_np = _randn(91, 8, 8)
+        x = jt.array(x_np)
+        jt.sync([x])
+
+        # P2-2: CodeOp fast skip MUST stay 0 when exec_plan_cache_enable == 0
+        jt.core._exec_plan_cache_set_config(0, 512, 2048)
+        jt.core._exec_plan_cache_clear()
+        handle = jt.compile_code(
+            cpu_src="for (int i=0; i<in0->num; i++) out0_p[i] = in0_p[i] + 3.0f;",
+            cuda_src="""
+__global__ void _epc_p22(@ARGS_DEF) {
+    @PRECALC
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int n = in0_shape0 * in0_shape1; if (i < n) out0_p[i] = in0_p[i] + 3.0f;
+}
+int _nb = (in0->num + 63) / 64;
+_epc_p22<<<_nb, 64>>>(@ARGS);
+""",
+        )
+        for _ in range(4):
+            c = handle(x.shape, x.dtype, [x])
+            jt.sync([c])
+            np.testing.assert_allclose(c.numpy(), x_np + 3.0, rtol=1e-5, atol=1e-5)
+        self.assertEqual(_stats()["code_fast_skips"], 0)
+
+        # P1-2: Populate multiple distinct plans & kernels, then shrink cap to 1 -> must trim immediately!
+        jt.core._exec_plan_cache_set_config(1, 64, 128)
+        jt.core._exec_plan_cache_clear()
+        for pat in range(12):
+            for _rep in range(3):
+                z = x
+                for bit in range(5):
+                    z = z + 0.1
+                    if (pat >> bit) & 1:
+                        z = z.stop_fuse()
+                jt.sync([z])
+        st_before = _stats()
+        self.assertGreater(st_before["plan_entries"], 1)
+        self.assertGreater(st_before["seg_kernel_entries"], 0)
+        jt.core._exec_plan_cache_set_config(1, 1, 1)
+        st_after = _stats()
+        self.assertLessEqual(st_after["plan_entries"], 1)
+        self.assertLessEqual(st_after["seg_kernel_entries"], 1)
+
+        # P1-1: Verify high-segment plans stay strictly <= 32 MiB including inline CachedSegmentKernels
+        jt.core._exec_plan_cache_set_config(1, 512, 16)
+        jt.core._exec_plan_cache_clear()
+        for p_idx in range(32):
+            for _rep in range(3):
+                z = x
+                for s_idx in range(40):
+                    z = (z * 0.99 + 0.01).stop_fuse() if (s_idx != p_idx % 40) else (z + 0.02).stop_fuse()
+                jt.sync([z])
+        st_mem = _stats()
+        self.assertLessEqual(st_mem["plan_bytes"], 32 * 1024 * 1024)
+        self.assertGreater(st_mem["plan_bytes"], 0)
 
 
 instantiate_device_type_tests(TestStructuredExecPlanCache, globals())

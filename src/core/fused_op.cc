@@ -106,6 +106,8 @@ static void update_ops_impl(FusedOp& fop, bool build_edges) {
     if (!fop.loop_options_merged.empty()) fop.loop_options_merged.clear();
     if (!fop.loop_options_tuned.empty()) fop.loop_options_tuned.clear();
     fop.loop_options = fop.loop_options_origin = nullptr;
+    fop.context_owner.reset();
+    fop.context = nullptr;
     fop.streamed_inputs = 0;
 
     fop._inputs.clear();
@@ -439,6 +441,10 @@ void FusedOp::prepare_fused_key(JK& jk) {
 }
 
 void FusedOp::execute_fused_prepared(JK& jk) {
+    // Always clear any prior segment's resolved context on this reused FusedOp
+    // before executing so Tier-0 cannot leave a stale context_owner behind.
+    context_owner.reset();
+    context = nullptr;
     if (PREDICT_BRANCH_NOT_TAKEN(jit_tier_mode() == 0) && tier0_try_execute_fused(this, jk))
         return;
     if (jit_fused_ops.find_copy(jk.to_cstring(), (size_t)jk.size, context_owner)) {
@@ -538,9 +544,9 @@ struct FusedKernelKey {
 
     size_t approx_bytes() const noexcept {
         return sizeof(FusedKernelKey)
-            + ops.size() * sizeof(PackedOpKey)
-            + var_type_rank.size() * sizeof(uint16_t)
-            + edges_flat.size() * sizeof(uint32_t);
+            + (ops.capacity() ? ops.capacity() * sizeof(PackedOpKey) + 32u : 0u)
+            + (var_type_rank.capacity() ? var_type_rank.capacity() * sizeof(uint16_t) + 32u : 0u)
+            + (edges_flat.capacity() ? edges_flat.capacity() * sizeof(uint32_t) + 32u : 0u);
     }
 };
 
@@ -726,29 +732,78 @@ struct FusedKernelCache {
         return ctx;
     }
 
-    void insert(const FusedKernelKey& key, uint64_t h, const shared_ptr<FusedOpContext>& ctx) {
+    inline size_t effective_bytes_unlocked() const noexcept {
+        return total_bytes
+            + (entries.capacity() ? entries.capacity() * sizeof(Entry) + 32u : 0u)
+            + (buckets.capacity() ? buckets.capacity() * sizeof(Bucket) + 32u : 0u);
+    }
+
+    void shrink_tables_if_oversized_unlocked() {
+        if (entries.empty()) {
+            vector<Entry>().swap(entries);
+            vector<Bucket>().swap(buckets);
+            head = tail = -1;
+            return;
+        }
+        if (buckets.size() > 256 && entries.size() * 8 < buckets.size()) {
+            size_t new_cap = 128;
+            while (entries.size() * 2 > new_cap) new_cap *= 2;
+            vector<Bucket>().swap(buckets);
+            rehash_unlocked(new_cap);
+            entries.shrink_to_fit();
+        }
+    }
+
+    void insert(const FusedKernelKey& key_in, uint64_t h, const shared_ptr<FusedOpContext>& ctx) {
+        FusedKernelKey key = key_in;
+        key.ops.shrink_to_fit();
+        key.var_type_rank.shrink_to_fit();
+        key.edges_flat.shrink_to_fit();
         const size_t bytes = key.approx_bytes() + sizeof(Entry);
         if (bytes > kMaxFusedKernelCacheBytes) return;
         std::lock_guard<std::mutex> lock(mu);
+        const size_t limit = max_entries();
         int32_t idx = find_index_unlocked(key, h);
         if (idx != kEmpty) {
             entries[idx].ctx_weak = ctx;
             touch_unlocked(idx);
+            while (entries.size() > limit
+                    || (entries.size() > 1 && effective_bytes_unlocked() > kMaxFusedKernelCacheBytes))
+                evict_lru_one_unlocked();
             return;
         }
-        const size_t limit = max_entries();
-        while (!entries.empty() && (entries.size() >= limit || total_bytes + bytes > kMaxFusedKernelCacheBytes))
+        while (!entries.empty()
+                && (entries.size() >= limit
+                    || effective_bytes_unlocked() + bytes > kMaxFusedKernelCacheBytes))
             evict_lru_one_unlocked();
         if (buckets.empty() || (entries.size() + 1) * 2 > buckets.size()) {
             size_t new_cap = buckets.empty() ? 128 : buckets.size() * 2;
             while ((entries.size() + 1) * 2 > new_cap) new_cap *= 2;
             rehash_unlocked(new_cap);
         }
+        if (effective_bytes_unlocked() + bytes > kMaxFusedKernelCacheBytes) {
+            while (!entries.empty() && effective_bytes_unlocked() + bytes > kMaxFusedKernelCacheBytes)
+                evict_lru_one_unlocked();
+            if (effective_bytes_unlocked() + bytes > kMaxFusedKernelCacheBytes) return;
+        }
         idx = (int32_t)entries.size();
-        entries.push_back(Entry{key, ctx, h, bytes, -1, -1});
+        entries.push_back(Entry{std::move(key), ctx, h, bytes, -1, -1});
         total_bytes += bytes;
         insert_bucket_unlocked(h, idx);
         push_front_unlocked(idx);
+    }
+
+    void trim_to_limits() {
+        std::lock_guard<std::mutex> lock(mu);
+        const size_t limit = max_entries();
+        bool evicted = false;
+        while (!entries.empty()
+                && (entries.size() > limit
+                    || (entries.size() > 1 && effective_bytes_unlocked() > kMaxFusedKernelCacheBytes))) {
+            evict_lru_one_unlocked();
+            evicted = true;
+        }
+        if (evicted) shrink_tables_if_oversized_unlocked();
     }
 
     size_t size() {
@@ -758,8 +813,8 @@ struct FusedKernelCache {
 
     void clear() {
         std::lock_guard<std::mutex> lock(mu);
-        entries.clear();
-        buckets.clear();
+        vector<Entry>().swap(entries);
+        vector<Bucket>().swap(buckets);
         head = tail = -1;
         total_bytes = 0;
     }
@@ -949,7 +1004,7 @@ static inline bool build_fused_kernel_key(
         bool uniform_backend,
         BackendId requested_backend,
         const vector<std::tuple<uint,uint,uint,uint>>& edges_src,
-        FusedKernelKey& key) noexcept {
+        FusedKernelKey& key) {
     if (!exec_plan_cache_enable.load(std::memory_order_relaxed) || profiler_enable || jit_search_kernel
             || jit_tier_mode() == 0 || fop.ops.empty()
             || fop.ops.size() > kMaxCachedFusedOps)
@@ -1028,6 +1083,10 @@ void fused_kernel_cache_clear() {
     FusedKernelCache::instance().clear();
 }
 
+void fused_kernel_cache_trim() {
+    FusedKernelCache::instance().trim_to_limits();
+}
+
 void FusedOp::ensure_indices() {
     if (indices_valid) return;
     const uint n_ops = ops.size();
@@ -1071,6 +1130,8 @@ bool FusedOp::load_from_wire(const ExecPlan& plan, const CachedSegmentWire& wire
     if (!loop_options_merged.empty()) loop_options_merged.clear();
     if (!loop_options_tuned.empty()) loop_options_tuned.clear();
     loop_options = loop_options_origin = single_opt_ptr ? single_opt_ptr : &loop_options_merged;
+    context_owner.reset();
+    context = nullptr;
     streamed_inputs = 0;
 
     _outputs.clear();
@@ -1163,53 +1224,71 @@ bool FusedOp::try_resolve_cached_kernel(
 
     // Tier 2B: Standalone bounded structural kernel table (serves dynamic graphs
     // and first-time population of CachedExecPlan inline slots).
-    const auto& edges_src = (wire && !edges_valid) ? wire->edges_plan : edges;
-    thread_local FusedKernelKey tl_key;
-    if (!build_fused_kernel_key(*this, seg_backend, uniform_backend, requested_backend, edges_src, tl_key))
-        return false;
-    const uint64_t h = hash_fused_kernel_key(tl_key);
-    auto ctx = FusedKernelCache::instance().lookup(tl_key, h);
-    if (!ctx) {
-        exec_plan_cache_note_seg_kernel_miss();
+    try {
+        const auto& edges_src = (wire && !edges_valid) ? wire->edges_plan : edges;
+        thread_local FusedKernelKey tl_key;
+        if (!build_fused_kernel_key(*this, seg_backend, uniform_backend, requested_backend, edges_src, tl_key))
+            return false;
+        const uint64_t h = hash_fused_kernel_key(tl_key);
+        auto ctx = FusedKernelCache::instance().lookup(tl_key, h);
+        if (!ctx) {
+            exec_plan_cache_note_seg_kernel_miss();
+            return false;
+        }
+        if (cached_plan && wire) {
+            auto sk = std::make_shared<CachedSegmentKernel>();
+            sk->hdr = tl_key.hdr;
+            sk->ops = tl_key.ops;
+            sk->ops.shrink_to_fit();
+            sk->var_ranks.resize(vars.size());
+            for (size_t k = 0; k < vars.size(); ++k)
+                sk->var_ranks[k] = (uint8_t)vars[k].var->shape.size();
+            sk->var_ranks.shrink_to_fit();
+            sk->ctx_weak = ctx;
+            sk->approx_bytes = sk->compute_approx_bytes();
+            const size_t new_b = sk->approx_bytes;
+            auto delta = cached_plan->swap_seg_kernel(rid, std::move(sk), new_b);
+            exec_plan_cache_account_inline_kernel_bytes(cached_plan, delta.first, delta.second);
+        }
+        context_owner = std::move(ctx);
+        context = context_owner.get();
+        exec_plan_cache_note_seg_kernel_table_hit();
+        return true;
+    } catch (const std::bad_alloc&) {
         return false;
     }
-    if (cached_plan && wire) {
-        auto sk = std::make_shared<CachedSegmentKernel>();
-        sk->hdr = tl_key.hdr;
-        sk->ops = tl_key.ops;
-        sk->var_ranks.resize(vars.size());
-        for (size_t k = 0; k < vars.size(); ++k)
-            sk->var_ranks[k] = (uint8_t)vars[k].var->shape.size();
-        sk->ctx_weak = ctx;
-        cached_plan->store_seg_kernel(rid, std::move(sk));
-    }
-    context_owner = std::move(ctx);
-    context = context_owner.get();
-    exec_plan_cache_note_seg_kernel_table_hit();
-    return true;
 }
 
 void FusedOp::store_resolved_kernel(
         BackendId seg_backend, bool uniform_backend, BackendId requested_backend,
         CachedExecPlan* cached_plan, size_t rid, const CachedSegmentWire* wire) {
-    if (!context_owner) return;
+    if (!context_owner || context != context_owner.get()) return;
     // Never cache if prepare_fused_key enabled compile_shapes or any custom loop option.
     if (classify_loop_options(loop_options) == 255) return;
-    const auto& edges_src = (wire && !edges_valid) ? wire->edges_plan : edges;
-    thread_local FusedKernelKey tl_key;
-    if (!build_fused_kernel_key(*this, seg_backend, uniform_backend, requested_backend, edges_src, tl_key))
-        return;
-    const uint64_t h = hash_fused_kernel_key(tl_key);
-    FusedKernelCache::instance().insert(tl_key, h, context_owner);
-    if (cached_plan && wire) {
-        auto sk = std::make_shared<CachedSegmentKernel>();
-        sk->hdr = tl_key.hdr;
-        sk->ops = tl_key.ops;
-        sk->var_ranks.resize(vars.size());
-        for (size_t k = 0; k < vars.size(); ++k)
-            sk->var_ranks[k] = (uint8_t)vars[k].var->shape.size();
-        sk->ctx_weak = context_owner;
-        cached_plan->store_seg_kernel(rid, std::move(sk));
+    try {
+        const auto& edges_src = (wire && !edges_valid) ? wire->edges_plan : edges;
+        thread_local FusedKernelKey tl_key;
+        if (!build_fused_kernel_key(*this, seg_backend, uniform_backend, requested_backend, edges_src, tl_key))
+            return;
+        const uint64_t h = hash_fused_kernel_key(tl_key);
+        FusedKernelCache::instance().insert(tl_key, h, context_owner);
+        if (cached_plan && wire) {
+            auto sk = std::make_shared<CachedSegmentKernel>();
+            sk->hdr = tl_key.hdr;
+            sk->ops = tl_key.ops;
+            sk->ops.shrink_to_fit();
+            sk->var_ranks.resize(vars.size());
+            for (size_t k = 0; k < vars.size(); ++k)
+                sk->var_ranks[k] = (uint8_t)vars[k].var->shape.size();
+            sk->var_ranks.shrink_to_fit();
+            sk->ctx_weak = context_owner;
+            sk->approx_bytes = sk->compute_approx_bytes();
+            const size_t new_b = sk->approx_bytes;
+            auto delta = cached_plan->swap_seg_kernel(rid, std::move(sk), new_b);
+            exec_plan_cache_account_inline_kernel_bytes(cached_plan, delta.first, delta.second);
+        }
+    } catch (const std::bad_alloc&) {
+        // Optional cache insertion: ignore OOM and continue normally.
     }
 }
 
