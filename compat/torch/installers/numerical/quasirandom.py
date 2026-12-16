@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import numpy as np
 
 # Joe & Kuo (2010) direction numbers for dimensions 2..40 (s, a, m_i):

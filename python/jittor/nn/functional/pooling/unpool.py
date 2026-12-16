@@ -1,7 +1,5 @@
 """Stateless unpool pooling implementation."""
 
-import math
-import jittor as jt
 from ._checks import expect_rank
 from .core_3d import _triple
 

@@ -1693,23 +1693,6 @@ def _unwrap_single_op_train(v, ops=("clone", "reshape")):
     return cur
 
 
-def _collect_add_leaves_train(v, leaves, depth=0):
-    if depth <= 6 and _is_bypassable_intermediate(v):
-        op = v._producer_op()
-        ins = v._inputs()
-        if op == "binary.add" and len(ins) == 2:
-            _collect_add_leaves_train(ins[0], leaves, depth + 1)
-            _collect_add_leaves_train(ins[1], leaves, depth + 1)
-            return
-        if op == "write_back" and len(ins) == 2:
-            _collect_add_leaves_train(ins[1], leaves, depth + 1)
-            return
-        if op in ("clone", "reshape") and len(ins) == 1:
-            _collect_add_leaves_train(ins[0], leaves, depth + 1)
-            return
-    leaves.append(v)
-
-
 def _extract_scale_op_train(var, device_id):
     """Peel an optional outer ``* s`` or ``/ s`` (non-grad scalar) in training."""
     if not _is_bypassable_intermediate(var):

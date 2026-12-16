@@ -1,19 +1,12 @@
-from ._code import acl_emit, acl_program, code_with_attributes, scalar_key
-from ._attributes import attribute_program, code_program, runner_for_alias
+from ._code import acl_emit, acl_program, scalar_key
+from ._attributes import attribute_program, code_program
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
-import os
-from jittor_utils import env_or_try_find
-import jittor_utils
-import ctypes
-import glob
 import jittor.compiler as compiler
 import jittor as jt
 import math
 import numpy as np
 
-from typing import Union
 from collections import OrderedDict
-from collections.abc import Sequence, Iterable
 
 
 _causal_mask_cache = OrderedDict()
@@ -377,10 +370,6 @@ def _supports_prompt_full_910b(q_shape, k_shape, dtype_name, training, is_causal
         and soc_name().startswith("Ascend910B")
         and kernel_available("PromptFlashAttention")
     )
-
-
-def _prompt_causal_mask(query, query_length, padded_length):
-    return _prompt_mask(query, query_length, padded_length, True)
 
 
 def _prompt_mask(query, query_length, padded_length, is_causal):

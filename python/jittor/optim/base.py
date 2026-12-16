@@ -16,7 +16,6 @@ from jittor._runtime.dispatch import dispatch_context
 import jittor as jt
 import numpy as np
 import warnings
-from copy import deepcopy
 
 
 _NATIVE_DISPATCH_CONTEXT = dispatch_context

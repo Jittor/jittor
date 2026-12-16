@@ -1,19 +1,9 @@
-from ._code import code_with_attributes
-from ._attributes import attribute_program, code_program, runner_for_alias
+from ._attributes import attribute_program, code_program
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
-import os
-from jittor_utils import env_or_try_find
-import jittor_utils
-import ctypes
-import glob
-import jittor.compiler as compiler
 import jittor as jt
-import math
 import numpy as np
 
-from typing import Union
 from collections import OrderedDict
-from collections.abc import Sequence, Iterable
 
 
 from ._code import acl_code as getitem_cmd

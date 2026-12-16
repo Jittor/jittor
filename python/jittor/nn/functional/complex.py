@@ -2,8 +2,6 @@
 
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
-import numpy as np
-
 import jittor as jt
 from jittor.backends.cuda.kernels.nn.complex_views import (
     COMPLEX64_TO_REAL2_CUDA_SOURCE,
@@ -19,16 +17,6 @@ from jittor.backends.cuda.kernels.nn.complex_views import (
 # view_as_real/view_as_complex prefer the zero-copy reinterpret_view core op when available,
 # and fall back to isolated jt.code kernels otherwise. Both are wrapped as jt.Function with
 # each other as the adjoint backward, so the bridge is autograd-transparent on CPU+CUDA.
-_complex64_imag_unit_cache = None
-
-
-def _complex64_imag_unit():
-    global _complex64_imag_unit_cache
-    if _complex64_imag_unit_cache is None:
-        _complex64_imag_unit_cache = jt.array(np.array(1j, dtype="complex64"))
-    return _complex64_imag_unit_cache
-
-
 def _complex64_to_real2_raw(z):
     reinterpret_view = getattr(jt, "reinterpret_view", None)
     if reinterpret_view is not None:
@@ -94,24 +82,12 @@ def _real2_to_complex64_raw(x):
     return flat.reshape(out_shape)
 
 
-class _Complex64ToReal2(jt.Function):
-    def execute(self, z):
-        return _complex64_to_real2_raw(z)
-
-    def grad(self, g):  # adjoint of view_as_real is view_as_complex
-        return _real2_to_complex64_raw(g)
-
-
 class _Real2ToComplex64(jt.Function):
     def execute(self, x):
         return _real2_to_complex64_raw(x)
 
     def grad(self, g):  # adjoint of view_as_complex is view_as_real
         return _complex64_to_real2_raw(g)
-
-
-def _complex64_to_real2(z):
-    return _Complex64ToReal2.apply(z)
 
 
 def _real2_to_complex64(x):

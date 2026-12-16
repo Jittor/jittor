@@ -1,6 +1,5 @@
 """Stateless core 2d pooling implementation."""
 
-import math
 import jittor as jt
 from jittor._core.dtypes import dtype_name
 from jittor._runtime.dispatch import backend_op, dispatch_context, try_dispatch

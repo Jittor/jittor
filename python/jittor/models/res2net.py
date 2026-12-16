@@ -1,9 +1,5 @@
 import jittor as jt
 from jittor import nn
-from jittor import Module
-from jittor import init
-from jittor.misc import concat
-from jittor.pool import argmax_pool
 import math
 
 

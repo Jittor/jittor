@@ -234,12 +234,6 @@ namespace jittor
             return (int)e;
         }
 
-        bool var_is_plain_float32(Var *v)
-        {
-            return v && v->dtype() == ns_float32 && v->is_contiguous()
-                && v->storage_offset_bytes == 0;
-        }
-
         bool var_on_device(Var *v)
         {
             return v->mem_ptr && v->allocator && v->allocator->is_cuda()

@@ -8,7 +8,6 @@
 # file 'LICENSE.txt', which is part of this source code package.
 # ***************************************************************
 import jittor as jt
-import os
 import ctypes
 
 nvtx_lib_path = None

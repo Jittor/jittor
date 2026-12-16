@@ -1,17 +1,5 @@
-from ._code import code_with_attributes
-from ._attributes import attribute_program, code_program, runner_for_alias
-import os
-from jittor_utils import env_or_try_find
-import jittor_utils
-import ctypes
-import glob
-import jittor.compiler as compiler
+from ._attributes import attribute_program, code_program
 import jittor as jt
-import math
-import numpy as np
-
-from typing import Union
-from collections.abc import Sequence, Iterable
 
 
 from ._code import acl_code as nantonum_cmd

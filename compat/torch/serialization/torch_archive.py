@@ -72,22 +72,6 @@ def _checked_layout(offset, size, stride, storage_size, key):
     return numel, stride
 
 
-def _restore_strided(arr, offset, size, stride, key):
-    """Read a tensor using the checkpoint's storage offset and strides."""
-    numel, stride = _checked_layout(offset, size, stride, arr.size, key)
-    if numel == 0:
-        return _np_pt.empty(size, dtype=arr.dtype)
-    if not size:
-        return arr[offset:offset + 1].reshape(())
-    if tuple(stride) == _contiguous_stride(size):
-        return _np_pt.ascontiguousarray(
-            arr[offset:offset + numel]).reshape(size)
-    view = _np_pt.lib.stride_tricks.as_strided(
-        arr[offset:], shape=size,
-        strides=tuple(int(s) * arr.itemsize for s in stride))
-    return _np_pt.ascontiguousarray(view)
-
-
 def _cpu_device(*args, **kwargs):
     return "cpu"
 
