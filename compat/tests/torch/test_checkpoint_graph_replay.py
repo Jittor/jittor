@@ -14,7 +14,7 @@ from torch.utils.checkpoint import checkpoint
 
 @pytest.fixture
 def device(monkeypatch):
-    monkeypatch.setenv("JITTOR_CHECKPOINT_REPLAY", "1")
+    monkeypatch.delenv("JITTOR_CHECKPOINT_REPLAY", raising=False)
     name = os.environ.get("JITTOR_TEST_DEVICES", "cpu").split(",")[0]
     with jt.flag_scope(use_cuda=int(name == "cuda")), forbid_backend_fallbacks():
         yield name
@@ -148,7 +148,8 @@ def test_mask_stream_and_replay_guards(monkeypatch, device):
             np.testing.assert_array_equal(value, reference)
 
 
-def test_compile_respects_replay_switch(device):
+def test_compile_respects_replay_switch(device, monkeypatch):
+    monkeypatch.setenv("JITTOR_CHECKPOINT_REPLAY", "1")
     layer = LowRank(0.0).to(device=device)
     assert torch.compile(layer) is layer
     with jt.flag_scope(auto_graph_replay=0):
@@ -194,6 +195,65 @@ def _warm_scale(device):
     if device == "cuda":
         assert replay._sites[layer].plans[True].replays == 1
     return layer, x
+
+
+def test_default_replay_and_opt_outs(device, monkeypatch):
+    layer = Scale().to(device)
+    assert torch.compile(layer) is layer
+
+    def step(expected_replays):
+        x = torch.ones(4, 8, device=device, requires_grad=True)
+        checkpoint(layer, x, use_reentrant=True).sum().backward()
+        np.testing.assert_array_equal(x.grad.cpu().numpy(), 1.)
+        if device == "cuda":
+            plans = replay._sites[layer].plans
+            if not expected_replays:
+                assert not plans
+                return
+            assert [plans[b].replays for b in (False, True)] == [expected_replays] * 2
+        else:
+            assert layer not in replay._sites
+
+    step(0)  # First call only registers the signature.
+    step(1)
+    monkeypatch.setenv("JITTOR_CHECKPOINT_REPLAY", "0")
+    step(1)
+    monkeypatch.delenv("JITTOR_CHECKPOINT_REPLAY")
+    with jt.flag_scope(auto_graph_replay=0):
+        step(1)
+    step(2)
+
+
+def test_changed_scalar_invalidates_replay(device):
+    class Scaled(Scale):
+        def forward(self, x):
+            return super().forward(x) * self.factor
+
+    layer = Scaled().to(device)
+    for factor in (1., 1., 2., 2., 3.):
+        layer.factor = factor
+        x = torch.ones(4, 8, device=device, requires_grad=True)
+        y = checkpoint(layer, x, use_reentrant=True)
+        y.sum().backward()
+        np.testing.assert_array_equal(y.detach().cpu().numpy(), factor)
+        np.testing.assert_array_equal(x.grad.cpu().numpy(), factor)
+
+
+def test_mutable_checkpoint_argument_bypasses_replay(device):
+    class Scaled(Scale):
+        def forward(self, x, options):
+            return super().forward(x) * float(options[0])
+
+    layer = Scaled().to(device)
+    options = np.ones(2)
+    for factor in (1., 1., 3.):
+        options[0] = factor
+        x = torch.ones(4, 8, device=device, requires_grad=True)
+        y = checkpoint(layer, x, options, use_reentrant=True)
+        y.sum().backward()
+        np.testing.assert_array_equal(y.detach().cpu().numpy(), factor)
+        np.testing.assert_array_equal(x.grad.cpu().numpy(), factor)
+    assert layer not in replay._sites
 
 
 def test_global_hook_after_warmup(device):
