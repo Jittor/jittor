@@ -1060,6 +1060,24 @@ void SFRLAllocator::trim_before_growing(size_t need) {
     if (backend_ops(accelerator_backend_id()).execution.raw_free_is_synchronous)
         return;
 #endif
+    #ifdef HAS_ACCELERATOR
+    // Near capacity a previous high water mark is not a safe budget:
+    // library workspaces and other pools can grow between steps. Keep
+    // the same driver headroom as allocation_size(), even on a cache
+    // miss below held_high. Release only the shortfall, avoiding a failed
+    // device allocation and a global GC of unrelated pools.
+    if (device_capacity && size_t(used_memory + unused_memory) >= device_capacity * 3 / 4
+            && unused_memory > 0) {
+        size_t available = 0, total = 0;
+        auto target = allocation_device(this);
+        backend_ops(target.backend).memory_info(target.index, available, total);
+        const size_t headroom = std::min(size_t(1) << 29, total / 32);
+        if (available < need + headroom) {
+            release_cached(large_blocks, need + headroom - available);
+            return;
+        }
+    }
+    #endif
     if (used_memory + unused_memory + (int64)need <= held_high) return;
     const size_t cuda_large_seg = sfrl_large_block_size_device > 0
         ? size_t(sfrl_large_block_size_device) : 0;
@@ -1163,15 +1181,37 @@ void* SFRLAllocator::alloc(size_t size, size_t& allocation) {
             return fb->memory_ptr;
         }
     }
-    //search cached block
-    CachingBlock* block = restrict_origin
-        ? blocks->pop_block_max_origin(size, cuda_large_seg)
-        : blocks->pop_block(size);
+    // Splitting a dedicated segment for a much smaller allocation pins
+    // the whole segment until the last piece dies. Under pressure, prefer
+    // a new segment if splitting would strand more than rounding slack.
+    // First give the fast bin a chance to supply a closer fit. Already
+    // split segments cost no additional reservation and remain reusable.
+    auto take_cached = [&]() -> CachingBlock* {
+        if (restrict_origin)
+            return blocks->pop_block_max_origin(size, cuda_large_seg);
+        auto* candidate = blocks->blocks.lower_bound(size);
+        if (!candidate) return nullptr;
+        #ifdef HAS_ACCELERATOR
+        if (cuda_large_seg && !retain_free_segments && blocks == &large_blocks
+                && candidate->size - size >= LARGE_ALIGN_SIZE
+                && !candidate->prev && !candidate->next
+                && !capture_hold_active.load(std::memory_order_acquire)) {
+            if (!device_capacity) {
+                size_t available = 0;
+                auto target = allocation_device(this);
+                backend_ops(target.backend).memory_info(target.index, available, device_capacity);
+            }
+            if (device_capacity && size_t(used_memory + unused_memory) >= device_capacity / 3)
+                return nullptr;
+        }
+        #endif
+        blocks->erase(candidate);
+        return candidate;
+    };
+    CachingBlock* block = take_cached();
     if (block == nullptr && fast_bin_n > 0) {
         flush_fast_bin();
-        block = restrict_origin
-            ? blocks->pop_block_max_origin(size, cuda_large_seg)
-            : blocks->pop_block(size);
+        block = take_cached();
     }
     int64 popped_split_size = -1;
     //alloc from GPU
