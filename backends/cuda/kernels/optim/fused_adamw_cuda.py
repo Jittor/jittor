@@ -21,20 +21,24 @@ from jittor._runtime.dispatch import register_kernel
 from jittor.optim.base import _effective_device
 
 _DTYPES = frozenset(("float32", "float16", "bfloat16"))
-# Keep each mapped op small enough for nvcc and the JIT argument table.  The
-# CUDA kernel can process up to 64 tensors per launch; batching 64 entries
-# per op cuts launch and graph-node overhead while keeping JIT compilation
-# bounded.
+# Chunk sizes for the graph FusedAdamwOp path (src/ops/composite/fused_adamw_op.cc),
+# which launches up to 256 tensors per kernel on CUDA 12.1+ (64 on older CUDA
+# toolkits, and 64 in the precompiled eager fast path `kAdamwMaxTensors`).
+# When DDP bucket overlap `order` is active, keep 64-tensor chunks so earlier
+# buckets launch promptly; otherwise batch up to 256 entries per single launch.
 _MAX_FUSED_ENTRIES = 64
+_MAX_SINGLE_LAUNCH_ENTRIES = 256
 _NATIVE_DTYPE_GETTER = None
 _ALLOWED_NATIVE_DTYPES = None
+_STORAGE_IS_CONTIGUOUS = None
 
 
 def _bind_native_dtypes():
-    global _NATIVE_DTYPE_GETTER, _ALLOWED_NATIVE_DTYPES
+    global _NATIVE_DTYPE_GETTER, _ALLOWED_NATIVE_DTYPES, _STORAGE_IS_CONTIGUOUS
     cls = jt.core.Var
     getter = getattr(cls, "_frontend_native_dtype", None) or cls.__dict__["dtype"]
     _NATIVE_DTYPE_GETTER = getter.__get__
+    _STORAGE_IS_CONTIGUOUS = cls._storage_is_contiguous
     _ALLOWED_NATIVE_DTYPES = (
         jt.core.NanoString("float32"),
         jt.core.NanoString("float16"),
@@ -51,13 +55,14 @@ def _supports(entries, *args, **kwargs):
         _bind_native_dtypes()
         get_dtype = _NATIVE_DTYPE_GETTER
     f32, f16, bf16 = _ALLOWED_NATIVE_DTYPES
+    is_contig = _STORAGE_IS_CONTIGUOUS
     for parameter, moment, variance, gradient, _ in entries:
         dtype = get_dtype(parameter)
         if dtype != f32 and dtype != f16 and dtype != bf16:
             return False
-        if (not parameter._storage_is_contiguous()
-                or get_dtype(moment) != dtype or not moment._storage_is_contiguous()
-                or get_dtype(variance) != dtype or not variance._storage_is_contiguous()
+        if (not is_contig(parameter)
+                or get_dtype(moment) != dtype or not is_contig(moment)
+                or get_dtype(variance) != dtype or not is_contig(variance)
                 or get_dtype(gradient) != dtype):
             return False
     return True
@@ -132,8 +137,9 @@ def _cuda_fused_adamw_updates(entries, lr, beta1, beta2, weight_decay, eps):
             if order:
                 overlap_step = jt.array(float(steps + 1), dtype="float64").stop_grad()
                 overlap_step.compile_options = {"adamw_collective_overlap": 1}
-            for start in range(0, len(indices), _MAX_FUSED_ENTRIES):
-                batch = indices[start:start + _MAX_FUSED_ENTRIES]
+            batch_limit = _MAX_FUSED_ENTRIES if order else _MAX_SINGLE_LAUNCH_ENTRIES
+            for start in range(0, len(indices), batch_limit):
+                batch = indices[start:start + batch_limit]
                 count = len(batch)
                 batch_step = step
                 # Leave full bandwidth for updates with little communication
@@ -156,5 +162,6 @@ _cuda_fused_adamw_updates.accepts_live_step = True
 _cuda_fused_adamw_updates.accepts_live_hyperparameters = True
 _cuda_fused_adamw_updates.live_hyperparameter_dtype = "float64"
 _cuda_fused_adamw_updates._is_builtin_cuda_fused_adamw = True
+_cuda_fused_adamw_updates._builtin_cuda_fused_adamw_identity = _cuda_fused_adamw_updates
 
 register_kernel("optim.adamw_fused", "cuda", _cuda_fused_adamw_updates, supports=_supports)
