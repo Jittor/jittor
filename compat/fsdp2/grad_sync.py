@@ -253,10 +253,35 @@ def optimizer_has_non_fsdp_params(opt):
     return False
 
 
+class _OffloadReplay:
+    """Return gathered weights and their completed gradients to host after replay."""
+
+    def __init__(self, accumulate):
+        self.accumulate = accumulate
+
+    def __call__(self, values, leaves, gradients):
+        self.accumulate(values, leaves, gradients)
+        for value, grad in zip(values, gradients):
+            if getattr(value, "_jittor_fsdp2_role", None) != "full":
+                continue
+            state = value._jittor_fsdp2_state
+            if state.offload_params and state.reshard_after_forward:
+                if grad is not None:
+                    grad.migrate_to_cpu()
+                value.migrate_to_cpu()
+
+
 def collect_fsdp_full_params_for_backward(optimizers):
+    from jittor.autograd.checkpoint import _replay_accumulator
+    states = _fsdp_states_from_optimizers(optimizers)
+    accumulate = _replay_accumulator.get()
+    if (accumulate is not None and not isinstance(accumulate, _OffloadReplay)
+            and any(getattr(state, "offload_params", False) for state in states)):
+        # The Torch backward scope owns the token and resets it on exit.
+        _replay_accumulator.set(_OffloadReplay(accumulate))
     targets = []
     seen = set()
-    for state in _fsdp_states_from_optimizers(optimizers):
+    for state in states:
         if getattr(state, "checkpoint_backward", False):
             targets.extend(e.shard for e in state.true_fsdp_params if e.requires_grad)
             if not any(getattr(e, "pending_full_params", None) for e in state.true_fsdp_params):
@@ -456,3 +481,21 @@ def _clip_grads_with_norm_(parameters, max_norm, total_norm, foreach=None):
     if parameters:
         total_norm = total_norm.to(parameters[0].device)
     return clip(parameters, max_norm, total_norm, foreach)
+
+
+def _clip_grad_norm_(parameters, max_norm, norm_type=2.0, error_if_nonfinite=False, **kwargs):
+    """Reduce offloaded shards' norms on their mesh before scaling CPU gradients."""
+    from ..torch.installers.nn.extra_api import _grads_of, clip_grad_norm_
+    from ..torch.grad import _clip_grads_with_norm_device, _get_total_norm_device
+
+    params = [parameters] if isinstance(parameters, jt.Var) else list(parameters)
+    if not any(getattr(getattr(p, "_jittor_fsdp2_state", None), "offload_params", False)
+               for p in params):
+        return clip_grad_norm_(params, max_norm, norm_type, error_if_nonfinite, **kwargs)
+    grads = _grads_of(params)
+    # NCCL cannot gather a CPU scalar. The mesh-aware foreach implementation
+    # stages only the vector of local norms, keeping the shards on the host.
+    norms = _foreach_norm(grads, norm_type) if grads else ()
+    total = _get_total_norm_device(norms, norm_type, error_if_nonfinite)
+    _clip_grads_with_norm_device(grads, max_norm, total)
+    return total

@@ -217,3 +217,57 @@ def test_reduce_scatter_offloads_before_master_dtype_conversion(monkeypatch):
     assert transfers == [torch.bfloat16]
     assert grad.dtype == torch.float32 and grad.device.type == "cpu"
     np.testing.assert_allclose(grad.numpy(), 1.)
+
+
+@two_ranks
+def test_clip_cpu_shards_before_adamw_uses_global_norm():
+    model = fully_shard(torch.nn.Linear(4, 4, bias=False),
+                        offload_policy=CPUOffloadPolicy())
+    opt = torch.optim.AdamW(model.parameters(), lr=.01)
+    opt.zero_grad()
+    x = torch.tensor([[1., 2., 3., 4.]], device="cuda")
+    # Different row weights make the local norms different across ranks.
+    weights = torch.tensor([[1., 1., 2., 2.]], device="cuda")
+    (model(x) * weights).sum().backward()
+    total = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.)
+    opt.step()
+    np.testing.assert_allclose(total.item(), np.sqrt(300), rtol=1e-5)
+    expected = np.tile([1., 2., 3., 4.], 2) * (1 + jt.rank) / (np.sqrt(300) + 1e-6)
+    np.testing.assert_allclose(model.weight.grad.numpy().reshape(-1), expected, rtol=1e-5)
+    assert model.weight.grad.device.type == "cpu"
+
+
+@two_ranks
+def test_checkpoint_inside_offloaded_unit_evicts_completed_replay(monkeypatch):
+    from jittor.autograd.checkpoint import _replay_accumulator
+    from jittor.compat.fsdp2 import grad_sync
+    from torch.utils.checkpoint import checkpoint
+
+    class Block(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.projection = torch.nn.Linear(4, 4, bias=False)
+            self.projection.weight.data.fill_(1.)
+
+        def forward(self, x):
+            return checkpoint(self.projection, x, use_reentrant=True)
+
+    model = fully_shard(Block(), offload_policy=CPUOffloadPolicy())
+    opt = torch.optim.SGD(model.parameters(), lr=.1)
+    original = grad_sync._OffloadReplay.__call__
+    completed = []
+
+    def record(self, values, leaves, gradients):
+        for value, grad in zip(values, gradients):
+            if getattr(value, "_jittor_fsdp2_role", None) == "full":
+                completed.append(grad is not None and grad.is_finished)
+        original(self, values, leaves, gradients)
+
+    monkeypatch.setattr(grad_sync._OffloadReplay, "__call__", record)
+    opt.zero_grad()
+    x = torch.full((1, 4), float(jt.rank + 1), device="cuda", requires_grad=True)
+    model(x).sum().backward()
+    assert completed == [True]
+    assert _replay_accumulator.get() is None
+    np.testing.assert_allclose(model.projection.weight.grad.numpy(), 1.5)
+    np.testing.assert_allclose(x.grad.numpy(), 4.)

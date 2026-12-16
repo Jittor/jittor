@@ -251,6 +251,7 @@ def fully_shard(module, *, mesh=None, reshard_after_forward=True,
         torch = get_install_context(jt).target_namespace
         torch.nn.utils.get_total_norm = _get_total_norm
         torch.nn.utils.clip_grads_with_norm_ = grad_sync._clip_grads_with_norm_
+        torch.nn.utils.clip_grad_norm_ = grad_sync._clip_grad_norm_
         torch._foreach_norm = grad_sync._foreach_norm
     st.ignored_params = tuple(ignored_params or ())
     st.dp_mesh_dims = dp_mesh_dims

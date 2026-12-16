@@ -82,7 +82,7 @@ def _register_backward_hook(self, hook):
         native_handle.remove()
         hooks.pop(key, None)
 
-    return _RemovableHandle(remove)
+    return _RemovableHandle(remove, key)
 
 
 def _remove_backward_hook(self):
