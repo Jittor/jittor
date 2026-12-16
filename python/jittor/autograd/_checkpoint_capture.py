@@ -189,6 +189,11 @@ class Capture:
             self._visit(value.func)
             self._visit(value.args)
             self._visit(value.keywords)
+        elif isinstance(value, types.BuiltinMethodType) and isinstance(value.__self__, Module):
+            # PyJT exposes Module.__call__ as a bound C function, including
+            # super().__call__ wrapped by functools.partial. Its receiver still
+            # owns the parameter and buffer slots needed by rematerialization.
+            self._visit(value.__self__)
         elif isinstance(value, types.MethodType):
             self._visit(value.__self__)
             self._visit(value.__func__)
