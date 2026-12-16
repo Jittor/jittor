@@ -292,6 +292,7 @@ struct SFRLAllocator : Allocator {
     // The most this allocator has held from the underlying one, and the trim
     // that keeps a new segment from raising it (see `sfrl_trim_before_grow`).
     int64 held_high = 0;
+    size_t device_capacity = 0;
     // Allocations served so far, the clock `CachingBlock::freed_at` reads.
     uint64 alloc_count = 0;
     // Recycled CachingBlock structs (guarded by `mutex`) so split/merge avoids
