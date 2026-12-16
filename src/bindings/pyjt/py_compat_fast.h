@@ -440,4 +440,62 @@ bool module_state_valid(PyObject* members, PyObject* list_containers,
 // @pyjt(_region_tensor_specs)
 PyObject* region_tensor_specs(PyObject* tensors);
 
+// Install METH_FASTCALL C++ descriptors directly on `tensor_type` for hot
+// shape/view methods (view, reshape, transpose, permute, unsqueeze, squeeze,
+// contiguous), keeping original Python methods as fallbacks for subclasses,
+// wrapper metadata, kwargs, or exotic inputs.
+// @pyjt(_install_fast_tensor_views)
+void install_fast_tensor_views(PyObject* tensor_type, PyObject* param_type);
+
+// C++ METH_FASTCALL dispatchers for hot top-level Torch compat operations.
+// Each validates exact frontend types, thread-local autocast, and AMP state,
+// delegating any non-standard call to `fallback`.
+// @pyjt(_make_fast_add)
+PyObject* make_fast_add(PyObject* fallback, PyObject* tensor_type,
+                        PyObject* param_type, PyObject* autocast_order);
+// @pyjt(_make_fast_clamp)
+PyObject* make_fast_clamp(PyObject* fallback, PyObject* tensor_type,
+                          PyObject* param_type, PyObject* autocast_order);
+// @pyjt(_make_fast_where)
+PyObject* make_fast_where(PyObject* fallback, PyObject* tensor_type,
+                          PyObject* param_type, PyObject* autocast_order);
+// @pyjt(_make_fast_stack)
+PyObject* make_fast_stack(PyObject* fallback, PyObject* tensor_type,
+                          PyObject* param_type, PyObject* autocast_order);
+// @pyjt(_make_fast_chunk)
+PyObject* make_fast_chunk(PyObject* fallback, PyObject* tensor_type,
+                          PyObject* param_type);
+// @pyjt(_make_fast_split)
+PyObject* make_fast_split(PyObject* fallback, PyObject* tensor_type,
+                          PyObject* param_type);
+// @pyjt(_make_fast_grad_mode)
+PyObject* make_fast_grad_mode(PyObject* fallback, int mode);
+
+// Install METH_FASTCALL `__call__` on `NativeOperation` for hot native-backed
+// torch.* ops (matmul, bmm, mul, sub, chunk, split, shape views, unary/binary).
+// @pyjt(_install_fast_native_ops)
+void install_fast_native_ops(PyObject* native_op_cls, PyObject* tensor_type,
+                             PyObject* param_type, PyObject* autocast_order,
+                             PyObject* cublas_matmul_provider,
+                             PyObject* cublas_bmm_provider);
+
+// Direct METH_FASTCALL wrappers for Tensor.__matmul__, F.linear, and hot
+// torch.nn.functional operators.
+// @pyjt(_make_fast_tensor_matmul)
+PyObject* make_fast_tensor_matmul(PyObject* fallback, PyObject* tensor_type,
+                                  PyObject* param_type, PyObject* autocast_order,
+                                  PyObject* cublas_matmul_provider,
+                                  PyObject* cublas_bmm_provider);
+// @pyjt(_make_fast_linear)
+PyObject* make_fast_linear(PyObject* fallback, PyObject* tensor_type,
+                           PyObject* param_type, PyObject* autocast_order,
+                           PyObject* cublas_matmul_provider,
+                           PyObject* lt_linear_header,
+                           PyObject* lt_linear_source);
+// @pyjt(_make_fast_functional_dispatch)
+PyObject* make_fast_functional_dispatch(PyObject* name, PyObject* fallback,
+                                        PyObject* tensor_type, PyObject* param_type,
+                                        PyObject* autocast_order,
+                                        PyObject* extra=nullptr);
+
 } // namespace jittor

@@ -567,6 +567,56 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
                 }
             }
         }
+    } else if (!amp_reg
+            && PyThreadState_GetID(PyThreadState_Get()) == eager_binding_thread
+            && eager_autocast_order && PyList_GET_SIZE(eager_autocast_order) == 0
+            && (Py_TYPE(self) == reinterpret_cast<PyTypeObject*>(eager_tensor_type)
+                || (eager_param_type && Py_TYPE(self) == reinterpret_cast<PyTypeObject*>(eager_param_type)))
+            && (Py_TYPE(other) == reinterpret_cast<PyTypeObject*>(eager_tensor_type)
+                || (eager_param_type && Py_TYPE(other) == reinterpret_cast<PyTypeObject*>(eager_param_type)))) {
+        try {
+            GraphEntryScope entry{true};
+            auto* sh = GET_RAW_PTR(VarHolder, self);
+            auto* oh = GET_RAW_PTR(VarHolder, other);
+            Var* a = sh->var;
+            Var* b = oh->var;
+            const auto dtype = a->dtype();
+            const bool same_place = a->placement.explicit_backend && b->placement.explicit_backend
+                && a->placement == b->placement && a->device_id == b->device_id
+                && (a->placement.device.backend == BackendId::Cuda
+                    || a->placement.device.backend == BackendId::Cpu);
+            bool plain = same_place && dtype == b->dtype()
+                && (is_floating(dtype) || (dtype.is_int() && !is_uint(dtype)))
+                && !has_blocking_torch_wrapper_state(self)
+                && !has_blocking_torch_wrapper_state(other);
+            if (plain && (Code == B_ADD || Code == B_RADD)) {
+                plain = !has_any_offer(self, add_offers, 2)
+                    && !has_any_offer(other, add_offers, 2);
+            }
+            if (plain && (Code == B_MUL || Code == B_RMUL)) {
+                if (dtype == ns_float32 && a->placement.device.backend == BackendId::Cuda
+                        && ((a->shape.size() == 3 && !a->is_contiguous())
+                            || (b->shape.size() == 3 && !b->is_contiguous()))) {
+                    plain = false;
+                }
+                plain = plain && !has_any_offer(self, mul_offers, 5)
+                    && !has_any_offer(other, mul_offers, 5);
+            }
+            if (plain) {
+                const NanoString op = Code < B_SUB ? ns_add
+                    : Code < B_MUL ? ns_subtract : ns_multiply;
+                VarHolder* lh = (Code % 2) ? oh : sh;
+                VarHolder* rh = (Code % 2) ? sh : oh;
+                PyTensorFrontendScope scope(reinterpret_cast<PyTypeObject*>(eager_tensor_type));
+                TensorPlacementScope place_scope(a->placement);
+                Var* av = lh->grad_input();
+                Var* bv = rh->grad_input();
+                return to_py_object<VarHolder*>(new VarHolder(make_eager_binary(av, bv, op)));
+            }
+        } catch (const std::exception& error) {
+            if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+            return nullptr;
+        }
     }
     return PyObject_CallFunctionObjArgs(eager_binary_fallback[Code], self, other, nullptr);
 }
@@ -1571,6 +1621,83 @@ PyObject* fast_unsqueeze(PyObject* self, int64 dim) {
 
 namespace {
 PyObject* storage_permute_by(PyObject* self, VarHolder* holder, const NanoVector& axes) {
+    Var* src = holder->var;
+    const bool detached_or_ng = runtime_flag_no_grad()
+        || (src->is_stop_grad()
+            && (!holder->view || !holder->view->base || !holder->view->base->var
+                || holder->view->base->var->is_stop_grad()));
+    const int nd = static_cast<int>(src->shape.size());
+    if (detached_or_ng && !keep_graph && !graph_capture_active() && !state_capture_active()
+            && async_exec_inflight.load(std::memory_order_acquire) == 0
+            && is_plain_frontend_var(self)
+            && !has_blocking_torch_wrapper_state(self)
+            && src->mem_ptr && src->is_finished() && src->allocator
+            && src->num > 0 && nd > 0 && nd <= 10
+            && !src->flag(VarFlags::_kept) && !src->flag(VarFlags::_execution_failed)
+            && (static_cast<int>(src->storage_strides.size()) == nd || src->is_contiguous())) {
+        int64 src_strides[10];
+        if (static_cast<int>(src->storage_strides.size()) == nd) {
+            for (int i = 0; i < nd; ++i) src_strides[i] = src->storage_strides[i];
+        } else {
+            int64 st = 1;
+            for (int i = nd - 1; i >= 0; --i) {
+                src_strides[i] = st;
+                st *= src->shape[i];
+            }
+        }
+        bool nonneg = true;
+        NanoVector out_shape;
+        int64 out_strides_arr[10];
+        for (int i = 0; i < nd; ++i) {
+            int ax = static_cast<int>(axes[i]);
+            out_shape.push_back(src->shape[ax]);
+            out_strides_arr[i] = src_strides[ax];
+            if (out_strides_arr[i] < 0) { nonneg = false; break; }
+        }
+        if (nonneg) {
+            int64 span_elems = 1;
+            for (int i = 0; i < nd; ++i)
+                span_elems += (out_shape[i] - 1) * out_strides_arr[i];
+            const size_t span_bytes = static_cast<size_t>(span_elems * src->dsize());
+            if (span_bytes > 0 && src->allocator->share_with(
+                    span_bytes, src->allocation, src->storage_offset_bytes)) {
+                NanoVector out_strides;
+                for (int i = 0; i < nd; ++i) out_strides.push_back(out_strides_arr[i]);
+                VarPtr vp(out_shape, src->dtype());
+                vp->set_storage_strides(out_strides);
+                vp->storage_offset_bytes = src->storage_offset_bytes;
+                int64 src_cap = src->storage_capacity_bytes;
+                if (src_cap < 0) {
+                    int64 sspan = src->storage_span_bytes();
+                    int64 off = static_cast<int64>(src->storage_offset_bytes);
+                    if (sspan > 0 && off <= std::numeric_limits<int64>::max() - sspan)
+                        src_cap = off + sspan;
+                }
+                vp->storage_capacity_bytes = src_cap;
+                vp->mem_ptr = src->mem_ptr;
+                vp->allocation = src->allocation;
+                vp->allocator = src->allocator;
+                vp->placement = src->placement;
+                vp->device_id = src->device_id;
+                vp->set_storage_version(src->storage_version_token());
+                share_group_link(src, vp.ptr);
+                vp->set_flag(VarFlags::_stop_fuse, 1);
+                vp->set_stop_grad();
+                vp->finish_pending_liveness();
+
+                PyTypeObject* wrap_type = Py_TYPE(self);
+                if (eager_param_type && wrap_type == reinterpret_cast<PyTypeObject*>(eager_param_type)
+                        && eager_tensor_type) {
+                    wrap_type = reinterpret_cast<PyTypeObject*>(eager_tensor_type);
+                }
+                PyObjHolder result(make_py_var_typed(wrap_type, std::move(vp), false));
+                if (!result.obj) return nullptr;
+                auto* out_holder = GET_RAW_PTR(VarHolder, result.obj);
+                out_holder->set_transpose_view_of(holder, axes);
+                return result.release();
+            }
+        }
+    }
     PyTensorFrontendScope scope(self, nullptr, 0, false);
     unique_ptr<VarHolder> out(holder->storage_permute(axes));
     out->set_transpose_view_of(holder, axes);
@@ -1681,5 +1808,653 @@ PyObject* fast_permute(PyObject* self, PyObject* axes) {
     return transpose_by(self, holder, order);
 }
 
+// ============================================================================
+// Direct METH_FASTCALL C++ Tensor view methods & elementwise/stack dispatchers
+// ============================================================================
+namespace compat_fast_detail {
+
+PyObject* eager_param_type = nullptr;
+
+inline bool is_plain_frontend_obj(PyObject* obj, PyObject* tensor_type, PyObject* param_type) {
+    PyTypeObject* tp = Py_TYPE(obj);
+    return tp == reinterpret_cast<PyTypeObject*>(tensor_type)
+        || (param_type && param_type != Py_None && tp == reinterpret_cast<PyTypeObject*>(param_type));
+}
+
+PyObject* fast_view_from_vec(PyObject* self, PyObject* const* args, Py_ssize_t n) {
+    if (!is_var(self) || n <= 0) return nullptr;
+    PyObject* const* items = args;
+    Py_ssize_t count = n;
+    PyObjHolder seq_hold;
+    if (n == 1) {
+        PyObject* first = args[0];
+        if (PyTuple_CheckExact(first) || PyList_CheckExact(first)
+                || (PyTuple_Check(first) && Py_TYPE(first)->tp_iter == PyTuple_Type.tp_iter)) {
+            seq_hold.assign(PySequence_Fast(first, "shape"));
+            if (!seq_hold.obj) { PyErr_Clear(); return nullptr; }
+            items = PySequence_Fast_ITEMS(seq_hold.obj);
+            count = PySequence_Fast_GET_SIZE(seq_hold.obj);
+        }
+    }
+    if (count <= 0 || count > 10) return nullptr;
+    NanoVector target;
+    int inferred = 0;
+    for (Py_ssize_t i = 0; i < count; ++i) {
+        int64 size;
+        if (!exact_int(items[i], size)) { PyErr_Clear(); return nullptr; }
+        if (size < -1) return nullptr;
+        if (size == -1 && inferred++) return nullptr;
+        target.push_back(size);
+    }
+    Var* var = GET_RAW_PTR(VarHolder, self)->var;
+    if (!var->is_contiguous()) return nullptr;
+    int64 num = var->num;
+    if (num < 0) return nullptr;
+    int64 known = 1;
+    for (int i = 0; i < target.size(); ++i) {
+        int64 d = target[i];
+        if (d < 0) continue;
+        if (d == 0) { known = 0; break; }
+        if (known > std::numeric_limits<int64>::max() / d) return nullptr;
+        known *= d;
+    }
+    if (inferred) {
+        if (known == 0 || (num % known) != 0) return nullptr;
+    } else if (known != num) {
+        return nullptr;
+    }
+    if (has_blocking_torch_wrapper_state(self)) return nullptr;
+    return storage_view(self, target);
+}
+
+PyObject* fast_transpose_two_ints(PyObject* self, int64 first, int64 second) {
+    if (!is_var(self) || has_blocking_torch_wrapper_state(self)) return nullptr;
+    auto* holder = GET_RAW_PTR(VarHolder, self);
+    int ndim = static_cast<int>(holder->var->shape.size());
+    if (!ndim || first < -ndim || first >= ndim || second < -ndim || second >= ndim)
+        return nullptr;
+    if (first < 0) first += ndim;
+    if (second < 0) second += ndim;
+    NanoVector axes;
+    for (int i = 0; i < ndim; ++i)
+        axes.push_back(i == first ? second : i == second ? first : i);
+    return storage_permute_by(self, holder, axes);
+}
+
+PyObject* fast_permute_from_vec(PyObject* self, PyObject* const* args, Py_ssize_t n) {
+    if (!is_var(self) || n <= 0 || has_blocking_torch_wrapper_state(self)) return nullptr;
+    PyObject* const* items = args;
+    Py_ssize_t count = n;
+    PyObjHolder seq_hold;
+    if (n == 1 && (PyTuple_CheckExact(args[0]) || PyList_CheckExact(args[0]))) {
+        seq_hold.assign(PySequence_Fast(args[0], "axes"));
+        if (!seq_hold.obj) { PyErr_Clear(); return nullptr; }
+        items = PySequence_Fast_ITEMS(seq_hold.obj);
+        count = PySequence_Fast_GET_SIZE(seq_hold.obj);
+    }
+    auto* holder = GET_RAW_PTR(VarHolder, self);
+    int ndim = static_cast<int>(holder->var->shape.size());
+    if (ndim <= 0 || ndim > 64 || count != ndim) return nullptr;
+    NanoVector order;
+    uint64 seen = 0;
+    for (int i = 0; i < ndim; ++i) {
+        int64 axis;
+        if (!exact_int(items[i], axis)) { PyErr_Clear(); return nullptr; }
+        if (axis < -ndim || axis >= ndim) return nullptr;
+        if (axis < 0) axis += ndim;
+        if ((seen >> axis) & 1) return nullptr;
+        seen |= uint64(1) << axis;
+        order.push_back(axis);
+    }
+    return storage_permute_by(self, holder, order);
+}
+
+PyObject* fast_unsqueeze_int(PyObject* self, int64 dim) {
+    if (!is_var(self) || has_blocking_torch_wrapper_state(self)) return nullptr;
+    Var* var = GET_RAW_PTR(VarHolder, self)->var;
+    int ndim = static_cast<int>(var->shape.size());
+    if (dim < 0) dim += ndim + 1;
+    if (dim < 0 || dim > ndim || ndim >= 10 || !var->is_contiguous()) return nullptr;
+    NanoVector target;
+    for (int i = 0; i < ndim; ++i) {
+        if (i == dim) target.push_back(1);
+        target.push_back(var->shape[i]);
+    }
+    if (dim == ndim) target.push_back(1);
+    return storage_view(self, target);
+}
+
+PyObject* fast_squeeze_opt(PyObject* self, PyObject* dim_obj) {
+    if (!is_var(self) || has_blocking_torch_wrapper_state(self)) return nullptr;
+    Var* var = GET_RAW_PTR(VarHolder, self)->var;
+    int ndim = static_cast<int>(var->shape.size());
+    if (ndim <= 0 || ndim > 10 || var->num <= 0) return nullptr;
+    if (dim_obj && dim_obj != Py_None) {
+        int64 d = 0;
+        if (!exact_int(dim_obj, d)) { PyErr_Clear(); return nullptr; }
+        if (d < -ndim || d >= ndim) return nullptr;
+        if (d < 0) d += ndim;
+        if (var->shape[d] != 1) {
+            if (var->is_contiguous()) return storage_view(self, var->shape);
+            return nullptr;
+        }
+        if (ndim == 1) return nullptr;
+        if (!var->is_contiguous()) return nullptr;
+        NanoVector target;
+        for (int i = 0; i < ndim; ++i) {
+            if (i != d) target.push_back(var->shape[i]);
+        }
+        return storage_view(self, target);
+    }
+    if (!var->is_contiguous()) return nullptr;
+    NanoVector target;
+    for (int i = 0; i < ndim; ++i) {
+        if (var->shape[i] != 1) target.push_back(var->shape[i]);
+    }
+    if (target.size() == 0) return nullptr;
+    return storage_view(self, target);
+}
+
+PyObject* fast_binary_plain_op(PyObject* a_obj, PyObject* b_obj, int op_kind,
+                               PyObject* tensor_type, PyObject* param_type,
+                               PyObject* autocast_order, uint64 thread_id) {
+#if PY_VERSION_HEX >= 0x03090000
+    if (amp_reg || !autocast_order || !eager_binary_fallback[0]
+            || PyThreadState_GetID(PyThreadState_Get()) != thread_id
+            || PyList_GET_SIZE(autocast_order) != 0)
+        return nullptr;
+    if (!is_plain_frontend_obj(a_obj, tensor_type, param_type)) return nullptr;
+    if (is_plain_frontend_obj(b_obj, tensor_type, param_type)) {
+        switch (op_kind) {
+            case 0: return eager_binary_method<B_ADD>(a_obj, b_obj);
+            case 1: return eager_binary_method<B_SUB>(a_obj, b_obj);
+            case 2: return eager_binary_method<B_MUL>(a_obj, b_obj);
+            default: return nullptr;
+        }
+    }
+#else
+    (void)a_obj; (void)b_obj; (void)op_kind; (void)tensor_type;
+    (void)param_type; (void)autocast_order; (void)thread_id;
+#endif
+    return nullptr;
+}
+
+} // namespace compat_fast_detail
+
+namespace {
+
+enum FastViewSlot {
+    FV_VIEW = 0,
+    FV_RESHAPE = 1,
+    FV_TRANSPOSE = 2,
+    FV_PERMUTE = 3,
+    FV_UNSQUEEZE = 4,
+    FV_SQUEEZE = 5,
+    FV_CONTIGUOUS = 6,
+    FV_COUNT = 7
+};
+
+PyObject* fast_view_fallbacks[FV_COUNT] = {};
+PyObject* fast_view_tensor_type = nullptr;
+PyObject* fast_view_param_type = nullptr;
+
+inline PyObject* call_method_fallback(PyObject* fn, PyObject* self,
+                                      PyObject* const* args, Py_ssize_t n, PyObject* kwnames) {
+    Py_ssize_t total = n + (kwnames ? PyTuple_GET_SIZE(kwnames) : 0);
+    PyObject* stack_buf[10];
+    vector<PyObject*> heap_buf;
+    PyObject** argv = stack_buf;
+    if (total + 1 > 10) {
+        heap_buf.resize(total + 1);
+        argv = heap_buf.data();
+    }
+    argv[0] = self;
+    for (Py_ssize_t i = 0; i < total; ++i) argv[i + 1] = args[i];
+    return PyObject_Vectorcall(fn, argv, static_cast<size_t>(n + 1), kwnames);
+}
+
+inline bool is_fast_view_self(PyObject* self) {
+    PyTypeObject* tp = Py_TYPE(self);
+    return tp == reinterpret_cast<PyTypeObject*>(fast_view_tensor_type)
+        || (fast_view_param_type && tp == reinterpret_cast<PyTypeObject*>(fast_view_param_type));
+}
+
+template <int Slot>
+PyObject* fast_tensor_view_call(PyObject* self, PyObject* const* args, Py_ssize_t n, PyObject* kwnames) {
+    if ((!kwnames && is_fast_view_self(self))) {
+        PyObject* out = nullptr;
+        try {
+            if constexpr (Slot == FV_VIEW || Slot == FV_RESHAPE) {
+                if (n >= 1) {
+                    GraphEntryScope entry{true};
+                    out = compat_fast_detail::fast_view_from_vec(self, args, n);
+                }
+            } else if constexpr (Slot == FV_TRANSPOSE) {
+                if (n == 2) {
+                    int64 d0, d1;
+                    if (exact_int(args[0], d0) && exact_int(args[1], d1)) {
+                        GraphEntryScope entry{true};
+                        out = compat_fast_detail::fast_transpose_two_ints(self, d0, d1);
+                    } else {
+                        PyErr_Clear();
+                    }
+                }
+            } else if constexpr (Slot == FV_PERMUTE) {
+                if (n >= 1) {
+                    GraphEntryScope entry{true};
+                    out = compat_fast_detail::fast_permute_from_vec(self, args, n);
+                }
+            } else if constexpr (Slot == FV_UNSQUEEZE) {
+                if (n == 1) {
+                    int64 d;
+                    if (exact_int(args[0], d)) {
+                        GraphEntryScope entry{true};
+                        out = compat_fast_detail::fast_unsqueeze_int(self, d);
+                    } else {
+                        PyErr_Clear();
+                    }
+                }
+            } else if constexpr (Slot == FV_SQUEEZE) {
+                if (n == 0 || n == 1) {
+                    GraphEntryScope entry{true};
+                    out = compat_fast_detail::fast_squeeze_opt(self, n == 1 ? args[0] : Py_None);
+                }
+            } else if constexpr (Slot == FV_CONTIGUOUS) {
+                if (n == 0 && !has_blocking_torch_wrapper_state(self)) {
+                    Var* v = GET_RAW_PTR(VarHolder, self)->var;
+                    if (v->is_contiguous()) {
+                        Py_INCREF(self);
+                        return self;
+                    }
+                    if (v->placement.explicit_backend
+                            && (v->placement.device.backend == BackendId::Cpu
+                                || v->placement.device.backend == BackendId::Cuda)) {
+                        GraphEntryScope entry{true};
+                        PyTensorFrontendScope frontend(
+                            reinterpret_cast<PyTypeObject*>(fast_view_tensor_type));
+                        TensorPlacementScope place(v->placement);
+                        out = to_py_object<VarHolder*>(
+                            new VarHolder(contiguous_storage(GET_RAW_PTR(VarHolder, self)->grad_input())));
+                    }
+                }
+            }
+        } catch (const std::exception& error) {
+            if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+            return nullptr;
+        }
+        if (out || PyErr_Occurred()) return out;
+    }
+    return call_method_fallback(fast_view_fallbacks[Slot], self, args, n, kwnames);
+}
+
+static PyObject* kw_alpha = nullptr;
+static PyObject* kw_out = nullptr;
+static PyObject* kw_min = nullptr;
+static PyObject* kw_max = nullptr;
+static PyObject* kw_min_v = nullptr;
+static PyObject* kw_max_v = nullptr;
+static PyObject* kw_dim = nullptr;
+static PyObject* kw_axis = nullptr;
+
+inline void ensure_op_kw_interns() {
+    if (PREDICT_BRANCH_NOT_TAKEN(!kw_alpha)) {
+        kw_alpha = PyUnicode_InternFromString("alpha");
+        kw_out = PyUnicode_InternFromString("out");
+        kw_min = PyUnicode_InternFromString("min");
+        kw_max = PyUnicode_InternFromString("max");
+        kw_min_v = PyUnicode_InternFromString("min_v");
+        kw_max_v = PyUnicode_InternFromString("max_v");
+        kw_dim = PyUnicode_InternFromString("dim");
+        kw_axis = PyUnicode_InternFromString("axis");
+    }
+}
+
+PyObject* fast_add_call(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObject* kwnames) {
+    PyObject* fallback = PyTuple_GET_ITEM(state, 0);
+    if ((n == 2 && !kwnames)) {
+        PyObject* ttype = PyTuple_GET_ITEM(state, 1);
+        PyObject* ptype = PyTuple_GET_ITEM(state, 2);
+        PyObject* ac = PyTuple_GET_ITEM(state, 3);
+        uint64 tid = PyLong_AsUnsignedLongLong(PyTuple_GET_ITEM(state, 4));
+        PyObject* res = compat_fast_detail::fast_binary_plain_op(
+            args[0], args[1], 0, ttype, ptype, ac, tid);
+        if (res || PyErr_Occurred()) return res;
+    }
+    return PyObject_Vectorcall(fallback, args, static_cast<size_t>(n), kwnames);
+}
+
+PyObject* fast_clamp_call(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObject* kwnames) {
+    PyObject* fallback = PyTuple_GET_ITEM(state, 0);
+    PyObject* ttype = PyTuple_GET_ITEM(state, 1);
+    PyObject* ptype = PyTuple_GET_ITEM(state, 2);
+    PyObject* ac = PyTuple_GET_ITEM(state, 3);
+    uint64 tid = PyLong_AsUnsignedLongLong(PyTuple_GET_ITEM(state, 4));
+
+    if (n >= 1 && n <= 3
+            && compat_fast_detail::is_plain_frontend_obj(args[0], ttype, ptype)
+            && !amp_reg && PyThreadState_GetID(PyThreadState_Get()) == tid
+            && PyList_GET_SIZE(ac) == 0) {
+        PyObject* x_obj = args[0];
+        PyObject* min_v = (n >= 2) ? args[1] : Py_None;
+        PyObject* max_v = (n >= 3) ? args[2] : Py_None;
+        bool kw_ok = true;
+        if (kwnames) {
+            ensure_op_kw_interns();
+            Py_ssize_t nkw = PyTuple_GET_SIZE(kwnames);
+            for (Py_ssize_t i = 0; i < nkw; ++i) {
+                PyObject* k = PyTuple_GET_ITEM(kwnames, i);
+                PyObject* v = args[n + i];
+                if (k == kw_min || k == kw_min_v) {
+                    if (min_v != Py_None && v != Py_None) { kw_ok = false; break; }
+                    if (v != Py_None) min_v = v;
+                } else if (k == kw_max || k == kw_max_v) {
+                    if (max_v != Py_None && v != Py_None) { kw_ok = false; break; }
+                    if (v != Py_None) max_v = v;
+                } else {
+                    kw_ok = false;
+                    break;
+                }
+            }
+        }
+        auto scalar_bound_ok = [](PyObject* obj, bool x_is_float) -> bool {
+            if (obj == Py_None) return true;
+            if (PyLong_CheckExact(obj)) return true;
+            if (PyFloat_CheckExact(obj)) return x_is_float;
+            return false;
+        };
+        if (kw_ok && (min_v != Py_None || max_v != Py_None)
+                && !has_blocking_torch_wrapper_state(x_obj)) {
+            Var* xv = GET_RAW_PTR(VarHolder, x_obj)->var;
+            NanoString dt = xv->dtype();
+            bool is_fl = is_floating(dt);
+            bool is_si = dt == ns_int8 || dt == ns_int16 || dt == ns_int32 || dt == ns_int64;
+            if ((is_fl || is_si) && scalar_bound_ok(min_v, is_fl) && scalar_bound_ok(max_v, is_fl)) {
+                try {
+                    GraphEntryScope entry{true};
+                    PyObject* res = fast_clamp(x_obj, min_v, max_v);
+                    if (!res) return nullptr;
+                    if (res != Py_NotImplemented) return res;
+                    Py_DECREF(res);
+                } catch (const std::exception& error) {
+                    if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+                    return nullptr;
+                }
+            }
+        }
+    }
+    return PyObject_Vectorcall(fallback, args, static_cast<size_t>(n), kwnames);
+}
+
+PyObject* fast_where_call(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObject* kwnames) {
+    PyObject* fallback = PyTuple_GET_ITEM(state, 0);
+    if ((n == 3 && !kwnames)) {
+        PyObject* ttype = PyTuple_GET_ITEM(state, 1);
+        PyObject* ptype = PyTuple_GET_ITEM(state, 2);
+        PyObject* ac = PyTuple_GET_ITEM(state, 3);
+        uint64 tid = PyLong_AsUnsignedLongLong(PyTuple_GET_ITEM(state, 4));
+        PyObject* c_obj = args[0];
+        PyObject* a_obj = args[1];
+        PyObject* b_obj = args[2];
+        if (!amp_reg && PyThreadState_GetID(PyThreadState_Get()) == tid
+                && PyList_GET_SIZE(ac) == 0
+                && compat_fast_detail::is_plain_frontend_obj(c_obj, ttype, ptype)
+                && compat_fast_detail::is_plain_frontend_obj(a_obj, ttype, ptype)
+                && compat_fast_detail::is_plain_frontend_obj(b_obj, ttype, ptype)
+                && !has_blocking_torch_wrapper_state(c_obj)
+                && !has_blocking_torch_wrapper_state(a_obj)
+                && !has_blocking_torch_wrapper_state(b_obj)) {
+            try {
+                if (runtime_flag_no_grad() && runtime_use_cuda()
+                        && accelerator_backend_id() == BackendId::Cuda) {
+                    PyObject* eager = cuda_eager_where(c_obj, a_obj, b_obj);
+                    if (!eager) return nullptr;
+                    if (eager != Py_None) return eager;
+                    Py_DECREF(eager);
+                }
+                GraphEntryScope entry{true};
+                auto* ch = GET_RAW_PTR(VarHolder, c_obj);
+                auto* ah = GET_RAW_PTR(VarHolder, a_obj);
+                auto* bh = GET_RAW_PTR(VarHolder, b_obj);
+                Var* cv = ch->var;
+                Var* av = ah->var;
+                Var* bv = bh->var;
+                if (cv->dtype() == ns_bool && av->dtype() == bv->dtype()
+                        && cv->placement.explicit_backend
+                        && av->placement.explicit_backend
+                        && bv->placement.explicit_backend
+                        && cv->placement == av->placement
+                        && av->placement == bv->placement
+                        && cv->device_id == av->device_id
+                        && av->device_id == bv->device_id
+                        && (av->placement.device.backend == BackendId::Cuda
+                            || av->placement.device.backend == BackendId::Cpu)) {
+                    static auto make_ternary = op_constructor<VarPtr, Var*, Var*, Var*>("ternary");
+                    PyTensorFrontendScope scope(reinterpret_cast<PyTypeObject*>(ttype));
+                    TensorPlacementScope place(av->placement);
+                    VarPtr out = make_ternary(ch->grad_input(), ah->grad_input(), bh->grad_input());
+                    return to_py_object<VarHolder*>(new VarHolder(std::move(out)));
+                }
+            } catch (const std::exception& error) {
+                if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+                return nullptr;
+            }
+        }
+    }
+    return PyObject_Vectorcall(fallback, args, static_cast<size_t>(n), kwnames);
+}
+
+PyObject* fast_stack_call(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObject* kwnames) {
+    PyObject* fallback = PyTuple_GET_ITEM(state, 0);
+    PyObject* ttype = PyTuple_GET_ITEM(state, 1);
+    PyObject* ptype = PyTuple_GET_ITEM(state, 2);
+    PyObject* ac = PyTuple_GET_ITEM(state, 3);
+    uint64 tid = PyLong_AsUnsignedLongLong(PyTuple_GET_ITEM(state, 4));
+    if (n >= 1 && n <= 2 && !amp_reg && !graph_capture_active()
+            && PyThreadState_GetID(PyThreadState_Get()) == tid
+            && PyList_GET_SIZE(ac) == 0) {
+        PyObject* seq_obj = args[0];
+        int64 dim = 0;
+        bool ok = (PyTuple_CheckExact(seq_obj) || PyList_CheckExact(seq_obj));
+        if (ok && n == 2) {
+            if (!exact_int(args[1], dim)) { PyErr_Clear(); ok = false; }
+        }
+        if (ok && kwnames) {
+            ensure_op_kw_interns();
+            Py_ssize_t nkw = PyTuple_GET_SIZE(kwnames);
+            for (Py_ssize_t i = 0; i < nkw; ++i) {
+                PyObject* k = PyTuple_GET_ITEM(kwnames, i);
+                PyObject* v = args[n + i];
+                if ((k == kw_dim || k == kw_axis) && n == 1) {
+                    if (!exact_int(v, dim)) { PyErr_Clear(); ok = false; break; }
+                } else if (k == kw_out && v == Py_None) {
+                    continue;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (ok) {
+            Py_ssize_t count = PySequence_Fast_GET_SIZE(seq_obj);
+            if (count >= 2 && count <= 32) {
+                PyObject** items = PySequence_Fast_ITEMS(seq_obj);
+                bool all_plain = true;
+                for (Py_ssize_t i = 0; i < count; ++i) {
+                    if (!compat_fast_detail::is_plain_frontend_obj(items[i], ttype, ptype)
+                            || has_blocking_torch_wrapper_state(items[i])) {
+                        all_plain = false;
+                        break;
+                    }
+                }
+                if (all_plain) {
+                    Var* v0 = GET_RAW_PTR(VarHolder, items[0])->var;
+                    int nd = static_cast<int>(v0->shape.size());
+                    int64 d = dim < 0 ? dim + nd + 1 : dim;
+                    if (d >= 0 && d <= nd && v0->num > 0 && v0->placement.explicit_backend
+                            && (v0->placement.device.backend == BackendId::Cuda
+                                || v0->placement.device.backend == BackendId::Cpu)) {
+                        bool maybe_rope_tag = (count == 2 && d == nd && runtime_flag_no_grad()
+                            && v0->placement.device.backend == BackendId::Cuda && !v0->is_finished());
+                        bool maybe_ssm = (count >= 4 && runtime_flag_no_grad()
+                            && v0->placement.device.backend == BackendId::Cuda
+                            && nd == 2 && !GET_RAW_PTR(VarHolder, items[count - 1])->var->is_finished());
+                        if (!maybe_rope_tag && !maybe_ssm) {
+                            bool compat = true;
+                            for (Py_ssize_t i = 1; i < count; ++i) {
+                                Var* vi = GET_RAW_PTR(VarHolder, items[i])->var;
+                                if (vi->dtype() != v0->dtype() || vi->shape != v0->shape
+                                        || !vi->placement.explicit_backend
+                                        || vi->placement != v0->placement
+                                        || vi->device_id != v0->device_id) {
+                                    compat = false;
+                                    break;
+                                }
+                            }
+                            if (compat) {
+                                try {
+                                    if (count <= 8 && runtime_flag_no_grad()
+                                            && v0->placement.device.backend == BackendId::Cuda) {
+                                        PyObject* eager = cuda_eager_stack(seq_obj, static_cast<int>(d));
+                                        if (!eager) return nullptr;
+                                        if (eager != Py_None) return eager;
+                                        Py_DECREF(eager);
+                                    }
+                                    GraphEntryScope entry{true};
+                                    NanoVector unsqueezed_shape;
+                                    for (int i = 0; i < nd; ++i) {
+                                        if (i == d) unsqueezed_shape.push_back(1);
+                                        unsqueezed_shape.push_back(v0->shape[i]);
+                                    }
+                                    if (d == nd) unsqueezed_shape.push_back(1);
+                                    PyTensorFrontendScope scope(reinterpret_cast<PyTypeObject*>(ttype));
+                                    TensorPlacementScope place(v0->placement);
+                                    vector<VarPtr> holders_u;
+                                    holders_u.reserve(count);
+                                    vector<Var*> uvars;
+                                    uvars.reserve(count);
+                                    bool all_contig = true;
+                                    for (Py_ssize_t i = 0; i < count; ++i) {
+                                        Var* gi = GET_RAW_PTR(VarHolder, items[i])->grad_input();
+                                        if (!gi->is_contiguous()) all_contig = false;
+                                        holders_u.push_back(make_reshape(gi, unsqueezed_shape));
+                                        uvars.push_back(holders_u.back().ptr);
+                                    }
+                                    if (v0->placement.device.backend == BackendId::Cuda
+                                            && runtime_use_cuda()
+                                            && accelerator_backend_id() == BackendId::Cuda
+                                            && !kernel_op_registered("tensor.concat")
+                                            && (v0->dsize() == 1 || v0->dsize() == 2
+                                                || v0->dsize() == 4 || v0->dsize() == 8)) {
+                                        if (count == 2 && has_op("fast_cat2")
+                                                && (all_contig || nd + 1 <= 4)) {
+                                            VarPtr out = make_fast_cat2(uvars[0], uvars[1], static_cast<int>(d), false);
+                                            return to_py_object<VarHolder*>(new VarHolder(std::move(out)));
+                                        }
+                                        if (count >= 3 && all_contig && has_op("fast_cat_n")) {
+                                            static auto make_fcn = op_constructor<VarPtr, vector<Var*>&&, int>("fast_cat_n");
+                                            VarPtr out = make_fcn(std::move(uvars), static_cast<int>(d));
+                                            return to_py_object<VarHolder*>(new VarHolder(std::move(out)));
+                                        }
+                                    }
+                                } catch (const std::exception& error) {
+                                    if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+                                    return nullptr;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return PyObject_Vectorcall(fallback, args, static_cast<size_t>(n), kwnames);
+}
+
+PyObject* make_op_cfunc(PyMethodDef* def, PyObject* fallback, PyObject* tensor_type,
+                        PyObject* param_type, PyObject* autocast_order) {
+    uint64 tid = PyThreadState_GetID(PyThreadState_Get());
+    PyObjHolder tid_obj(PyLong_FromUnsignedLongLong(tid));
+    PyObjHolder state(PyTuple_Pack(5, fallback, tensor_type,
+        param_type ? param_type : Py_None, autocast_order, tid_obj.obj));
+    if (!state.obj) return nullptr;
+    PyObject* owner = PyObject_GetAttrString(fallback, "__module__");
+    if (!owner) {
+        PyErr_Clear();
+        owner = Py_None;
+        Py_INCREF(owner);
+    }
+    PyObjHolder owner_hold(owner);
+    return PyCFunction_NewEx(def, state.obj, owner_hold.obj);
+}
+
+} // namespace
+
+void install_fast_tensor_views(PyObject* tensor_type, PyObject* param_type) {
+#if PY_VERSION_HEX >= 0x03090000
+    USER_CHECK(PyType_Check(tensor_type)) << "tensor_type must be a type";
+    replace_reference(fast_view_tensor_type, tensor_type);
+    replace_reference(fast_view_param_type, param_type == Py_None ? nullptr : param_type);
+    replace_reference(eager_param_type, param_type == Py_None ? nullptr : param_type);
+    static PyMethodDef view_defs[FV_COUNT] = {
+        {"view",       reinterpret_cast<PyCFunction>(fast_tensor_view_call<FV_VIEW>),       METH_FASTCALL | METH_KEYWORDS, nullptr},
+        {"reshape",    reinterpret_cast<PyCFunction>(fast_tensor_view_call<FV_RESHAPE>),    METH_FASTCALL | METH_KEYWORDS, nullptr},
+        {"transpose",  reinterpret_cast<PyCFunction>(fast_tensor_view_call<FV_TRANSPOSE>),  METH_FASTCALL | METH_KEYWORDS, nullptr},
+        {"permute",    reinterpret_cast<PyCFunction>(fast_tensor_view_call<FV_PERMUTE>),    METH_FASTCALL | METH_KEYWORDS, nullptr},
+        {"unsqueeze",  reinterpret_cast<PyCFunction>(fast_tensor_view_call<FV_UNSQUEEZE>),  METH_FASTCALL | METH_KEYWORDS, nullptr},
+        {"squeeze",    reinterpret_cast<PyCFunction>(fast_tensor_view_call<FV_SQUEEZE>),    METH_FASTCALL | METH_KEYWORDS, nullptr},
+        {"contiguous", reinterpret_cast<PyCFunction>(fast_tensor_view_call<FV_CONTIGUOUS>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+    };
+    auto* ttype = reinterpret_cast<PyTypeObject*>(tensor_type);
+    if (!ttype->tp_dict) return;
+    for (int i = 0; i < FV_COUNT; ++i) {
+        PyObject* existing = PyDict_GetItemString(ttype->tp_dict, view_defs[i].ml_name);
+        if (!existing) {
+            PyObjHolder name_key(PyUnicode_FromString(view_defs[i].ml_name));
+            if (name_key.obj) existing = _PyType_Lookup(ttype, name_key.obj);
+        }
+        if (existing && !(Py_TYPE(existing) == &PyMethodDescr_Type
+                && reinterpret_cast<PyMethodDescrObject*>(existing)->d_method == &view_defs[i])) {
+            replace_reference(fast_view_fallbacks[i], existing);
+            PyObjHolder descr(PyDescr_NewMethod(ttype, &view_defs[i]));
+            if (!descr.obj || PyObject_SetAttrString(tensor_type, view_defs[i].ml_name, descr.obj) < 0)
+                return;
+        }
+    }
+#else
+    (void)tensor_type; (void)param_type;
+#endif
+}
+
+PyObject* make_fast_add(PyObject* fallback, PyObject* tensor_type,
+                        PyObject* param_type, PyObject* autocast_order) {
+    static PyMethodDef def = {"add", reinterpret_cast<PyCFunction>(fast_add_call),
+        METH_FASTCALL | METH_KEYWORDS,
+        "add($self, /, input, other, *, alpha=1, out=None)\n--\n\nElementwise addition."};
+    return make_op_cfunc(&def, fallback, tensor_type, param_type, autocast_order);
+}
+
+PyObject* make_fast_clamp(PyObject* fallback, PyObject* tensor_type,
+                          PyObject* param_type, PyObject* autocast_order) {
+    static PyMethodDef def = {"clamp", reinterpret_cast<PyCFunction>(fast_clamp_call),
+        METH_FASTCALL | METH_KEYWORDS,
+        "clamp($self, /, input, min=None, max=None, min_v=None, max_v=None)\n--\n\nClamp elements into [min, max]."};
+    return make_op_cfunc(&def, fallback, tensor_type, param_type, autocast_order);
+}
+
+PyObject* make_fast_where(PyObject* fallback, PyObject* tensor_type,
+                          PyObject* param_type, PyObject* autocast_order) {
+    static PyMethodDef def = {"where", reinterpret_cast<PyCFunction>(fast_where_call),
+        METH_FASTCALL | METH_KEYWORDS,
+        "where($self, /, condition, input=None, other=None, *, out=None)\n--\n\nSelect elements by condition."};
+    return make_op_cfunc(&def, fallback, tensor_type, param_type, autocast_order);
+}
+
+PyObject* make_fast_stack(PyObject* fallback, PyObject* tensor_type,
+                          PyObject* param_type, PyObject* autocast_order) {
+    static PyMethodDef def = {"stack", reinterpret_cast<PyCFunction>(fast_stack_call),
+        METH_FASTCALL | METH_KEYWORDS,
+        "stack($self, /, tensors, dim=0, *, axis=None, out=None)\n--\n\nConcatenate tensors along a new dimension."};
+    return make_op_cfunc(&def, fallback, tensor_type, param_type, autocast_order);
+}
 
 } // namespace jittor

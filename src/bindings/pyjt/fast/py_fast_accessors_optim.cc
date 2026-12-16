@@ -1586,4 +1586,181 @@ PyObject* try_collect_module_params(PyObject* root, bool recurse,
     return out.release();
 }
 
+namespace {
+
+// C++ context manager for torch.no_grad() / torch.enable_grad() /
+// torch.inference_mode(). Uses a 64-entry bitstack for reentrant nesting
+// (e.g. recursive decorated calls or nested `with ctx: with ctx:`) with zero
+// heap allocation and a small freelist to eliminate Python object churn.
+struct FastGradModeCtx {
+    PyObject_HEAD
+    PyObject* fallback;
+    uint64_t saved_bits;
+    int depth;
+    bool target_no_grad;
+    int mode;  // 0=no_grad, 1=enable_grad, 2=inference_mode
+};
+
+constexpr int kGradCtxFreelistCap = 32;
+static FastGradModeCtx* grad_ctx_freelist[kGradCtxFreelistCap];
+static int grad_ctx_freelist_len = 0;
+
+static void fast_grad_ctx_dealloc(PyObject* self_obj) {
+    auto* self = reinterpret_cast<FastGradModeCtx*>(self_obj);
+    Py_CLEAR(self->fallback);
+    if (grad_ctx_freelist_len < kGradCtxFreelistCap) {
+        grad_ctx_freelist[grad_ctx_freelist_len++] = self;
+        return;
+    }
+    PyObject_Del(self_obj);
+}
+
+static PyObject* fast_grad_ctx_enter(PyObject* self_obj, PyObject* Py_UNUSED(ignored)) {
+    auto* self = reinterpret_cast<FastGradModeCtx*>(self_obj);
+    if (PREDICT_BRANCH_NOT_TAKEN(self->depth >= 64)) {
+        PyErr_SetString(PyExc_RuntimeError, "grad mode context nesting depth exceeded 64");
+        return nullptr;
+    }
+    bool prev = runtime_flag_no_grad();
+    if (prev) self->saved_bits |= (uint64_t(1) << self->depth);
+    else self->saved_bits &= ~(uint64_t(1) << self->depth);
+    self->depth += 1;
+    runtime_flag_no_grad() = self->target_no_grad;
+    Py_RETURN_NONE;
+}
+
+static PyObject* fast_grad_ctx_exit(PyObject* self_obj, PyObject* const* args, Py_ssize_t nargs) {
+    (void)args; (void)nargs;
+    auto* self = reinterpret_cast<FastGradModeCtx*>(self_obj);
+    if ((self->depth > 0)) {
+        self->depth -= 1;
+        bool prev = ((self->saved_bits >> self->depth) & 1u) != 0;
+        runtime_flag_no_grad() = prev;
+    }
+    Py_RETURN_FALSE;
+}
+
+static PyObject* fast_grad_ctx_call(PyObject* self_obj, PyObject* args, PyObject* kwargs) {
+    auto* self = reinterpret_cast<FastGradModeCtx*>(self_obj);
+    if (kwargs && PyDict_GET_SIZE(kwargs) > 0) {
+        PyErr_SetString(PyExc_TypeError, "grad mode decorator takes no keyword arguments");
+        return nullptr;
+    }
+    if (PyTuple_GET_SIZE(args) != 1 || !self->fallback) {
+        PyErr_SetString(PyExc_TypeError, "grad mode decorator expects a single callable");
+        return nullptr;
+    }
+    PyObject* func = PyTuple_GET_ITEM(args, 0);
+    if (self->mode == 2) {
+        // inference_mode(bool)(func)
+        PyObjHolder mode_obj(PyBool_FromLong(self->target_no_grad ? 1 : 0));
+        PyObjHolder ctx(PyObject_CallOneArg(self->fallback, mode_obj.obj));
+        if (!ctx.obj) return nullptr;
+        return PyObject_CallOneArg(ctx.obj, func);
+    }
+    return PyObject_CallOneArg(self->fallback, func);
+}
+
+static PyMethodDef fast_grad_ctx_methods[] = {
+    {"__enter__", fast_grad_ctx_enter, METH_NOARGS, nullptr},
+    {"__exit__", reinterpret_cast<PyCFunction>(fast_grad_ctx_exit), METH_FASTCALL, nullptr},
+    {nullptr, nullptr, 0, nullptr},
+};
+
+static PyTypeObject FastGradModeCtxType = {
+    PyVarObject_HEAD_INIT(nullptr, 0)
+    "_FastGradModeCtx",
+    sizeof(FastGradModeCtx),
+    0,
+    fast_grad_ctx_dealloc,
+    0, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr,
+    nullptr,
+    fast_grad_ctx_call,
+    nullptr, nullptr, nullptr, nullptr,
+    Py_TPFLAGS_DEFAULT,
+    nullptr,
+    nullptr, nullptr, nullptr, 0, nullptr, nullptr,
+    fast_grad_ctx_methods,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0,
+    nullptr, nullptr, nullptr,
+};
+
+static bool fast_grad_ctx_ready = false;
+
+static PyObject* alloc_grad_ctx(PyObject* fallback, bool target_no_grad, int mode) {
+    if (PREDICT_BRANCH_NOT_TAKEN(!fast_grad_ctx_ready)) {
+        if (PyType_Ready(&FastGradModeCtxType) < 0) return nullptr;
+        fast_grad_ctx_ready = true;
+    }
+    FastGradModeCtx* obj = nullptr;
+    if (grad_ctx_freelist_len > 0) {
+        obj = grad_ctx_freelist[--grad_ctx_freelist_len];
+        Py_SET_REFCNT(obj, 1);
+    } else {
+        obj = PyObject_New(FastGradModeCtx, &FastGradModeCtxType);
+        if (!obj) return nullptr;
+    }
+    Py_XINCREF(fallback);
+    obj->fallback = fallback;
+    obj->saved_bits = 0;
+    obj->depth = 0;
+    obj->target_no_grad = target_no_grad;
+    obj->mode = mode;
+    return reinterpret_cast<PyObject*>(obj);
+}
+
+static PyObject* fast_grad_mode_call(PyObject* state, PyObject* const* args,
+                                     Py_ssize_t nargs, PyObject* kwnames) {
+    PyObject* fallback = PyTuple_GET_ITEM(state, 0);
+    int mode = static_cast<int>(PyLong_AS_LONG(PyTuple_GET_ITEM(state, 1)));
+    if ((!kwnames || PyTuple_GET_SIZE(kwnames) == 0)) {
+        if (nargs == 0) {
+            return alloc_grad_ctx(fallback, mode != 1, mode);
+        }
+        if (nargs == 1) {
+            PyObject* a0 = args[0];
+            if (a0 == Py_None && mode != 2) {
+                return alloc_grad_ctx(fallback, mode != 1, mode);
+            }
+            if (mode == 2 && PyBool_Check(a0)) {
+                return alloc_grad_ctx(fallback, a0 == Py_True, mode);
+            }
+        }
+    }
+    return PyObject_Vectorcall(fallback, args, static_cast<size_t>(nargs), kwnames);
+}
+
+} // namespace
+
+PyObject* make_fast_grad_mode(PyObject* fallback, int mode) {
+    if (!PyCallable_Check(fallback)) {
+        PyErr_SetString(PyExc_TypeError, "fallback must be callable");
+        return nullptr;
+    }
+    static PyMethodDef defs[3] = {
+        {"no_grad", reinterpret_cast<PyCFunction>(fast_grad_mode_call),
+         METH_FASTCALL | METH_KEYWORDS,
+         "no_grad($self, /, func=None)\n--\n\nContext-manager that disables gradient calculation."},
+        {"enable_grad", reinterpret_cast<PyCFunction>(fast_grad_mode_call),
+         METH_FASTCALL | METH_KEYWORDS,
+         "enable_grad($self, /, func=None)\n--\n\nContext-manager that enables gradient calculation."},
+        {"inference_mode", reinterpret_cast<PyCFunction>(fast_grad_mode_call),
+         METH_FASTCALL | METH_KEYWORDS,
+         "inference_mode($self, /, mode=True)\n--\n\nContext-manager that enables or disables inference mode."},
+    };
+    int idx = (mode >= 0 && mode <= 2) ? mode : 0;
+    PyObjHolder mode_obj(PyLong_FromLong(idx));
+    PyObjHolder state(PyTuple_Pack(2, fallback, mode_obj.obj));
+    if (!state.obj) return nullptr;
+    PyObject* owner = PyObject_GetAttrString(fallback, "__module__");
+    if (!owner) {
+        PyErr_Clear();
+        owner = Py_None;
+        Py_INCREF(owner);
+    }
+    PyObjHolder owner_hold(owner);
+    return PyCFunction_NewEx(&defs[idx], state.obj, owner_hold.obj);
+}
+
 } // namespace jittor
