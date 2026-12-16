@@ -79,12 +79,15 @@ def _reshard_module_params(module):
     for entry in state.true_fsdp_params:
         object.__setattr__(entry.owner, entry.attr, entry.shard)
         full = entry.full_param
-        if full is not None and full.placement_backend > 0:
+        # Inference and checkpoint gathers are disposable. A normal taped
+        # forward still needs the original leaf, including when a later
+        # no-grad invocation of the same module precedes its backward.
+        if jt.flags.no_grad or not entry.requires_grad or hasattr(state, "checkpoint_shards"):
+            entry.full_param = None
+        elif full is not None and full.placement_backend > 0:
             # Backward needs the same Var identity, but its allocation may
             # reside on the host. The executor restores storage on first use.
             full.migrate_to_cpu()
-        if jt.flags.no_grad or not getattr(entry, "requires_grad", True):
-            entry.full_param = None
     state.true_fsdp_flat_full_param = None
     state.true_fsdp_unsharded = False
     return module
@@ -238,7 +241,6 @@ def _execute_with_true_fsdp(module, orig_execute, *args, api, **kwargs):
     if depth:
         return orig_execute(*args, **kwargs)
     setattr(state, "true_fsdp_execute_depth", depth + 1)
-    frozen_forward_synced = False
     try:
         policy = getattr(state, "mp_policy", None)
         param_dtype = getattr(policy, "param_dtype", None)
@@ -256,24 +258,12 @@ def _execute_with_true_fsdp(module, orig_execute, *args, api, **kwargs):
             output_dtype = getattr(policy, "output_dtype", None)
             if output_dtype is not None:
                 out = _cast_floating_tree(out, _jittor_dtype_name(output_dtype))
-            module_parameters = getattr(module, "parameters", None)
-            has_trainable_module_param = bool(
-                module_parameters is not None
-                and any(param.requires_grad for param in module_parameters())
-            )
-            if (
-                entries
-                and not any(getattr(entry, "requires_grad", True) for entry in entries)
-                and not has_trainable_module_param
-                and getattr(state, "reshard_after_forward", True)
-            ):
-                if not common._primary_input_requires_grad(args, kwargs):
+            if entries and getattr(state, "reshard_after_forward", True):
+                if (not jt.flags.no_grad
+                        and not any(entry.requires_grad for entry in entries)
+                        and not common._primary_input_requires_grad(args, kwargs)
+                        and not any(p.requires_grad for p in module.parameters())):
                     out = common._materialize_frozen_output(out)
-                roots = common._tensor_values(out)
-                if roots:
-                    jt.submit_pending(*roots, device_sync=True)
-                frozen_forward_synced = True
-            if entries and getattr(state, "reshard_after_forward", True) and not frozen_forward_synced:
                 roots = common._tensor_values(out)
                 if roots:
                     jt.submit_pending(*roots, device_sync=True)
@@ -281,8 +271,6 @@ def _execute_with_true_fsdp(module, orig_execute, *args, api, **kwargs):
         finally:
             if getattr(state, "reshard_after_forward", True):
                 api._reshard_module_params(module)
-                if frozen_forward_synced:
-                    jt.gc()
     finally:
         setattr(state, "true_fsdp_execute_depth", depth)
 

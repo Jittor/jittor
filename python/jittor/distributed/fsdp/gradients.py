@@ -32,8 +32,11 @@ def _sync_sharded_grads_from_full_grads(state, full_grads, *, divide_by_world_si
             "gradients would silently produce incorrect optimizer updates"
         )
     offload = getattr(state, "offload_params", False)
-    if offload and state.mesh.device_type == "cuda":
-        full_grads = [grad.cuda(jt.current_device()) if grad is not None else None
+    # Checkpoint replay stages contributions on the host independently of
+    # shard placement. Restore this unit only, before its NCCL collectives.
+    if getattr(getattr(state, "mesh", None), "device_type", None) == "cuda":
+        full_grads = [grad.cuda(jt.current_device())
+                      if grad is not None and (offload or grad.placement_backend == 0) else grad
                       for grad in full_grads]
     policy = getattr(state, "mp_policy", None)
     reduce_dtype = getattr(policy, "reduce_dtype", None)

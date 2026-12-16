@@ -460,7 +460,7 @@ def _execute_with_true_fsdp(module, orig_execute, *args, **kwargs):
         # A checkpoint taken inside an unsharded unit has already rebound
         # the full leaves. Replacing them would disconnect its VJP.
         if any(tuple(getattr(e.owner, e.attr).shape) != tuple(e.shard.shape) for e in entries):
-            if (getattr(state, "offload_params", False) and not state.true_fsdp_execute_depth
+            if (getattr(state, "reshard_after_forward", False) and not state.true_fsdp_execute_depth
                     and _replay_accumulator.get() is None):
                 for entry in entries:
                     value = getattr(entry.owner, entry.attr)

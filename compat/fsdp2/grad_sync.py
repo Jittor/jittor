@@ -285,7 +285,7 @@ class _OffloadReplay:
             if getattr(value, "_jittor_fsdp2_role", None) != "full":
                 continue
             state = value._jittor_fsdp2_state
-            if state.offload_params and state.reshard_after_forward:
+            if state.reshard_after_forward:
                 if grad is not None:
                     grad.migrate_to_cpu()
                 value.migrate_to_cpu()
@@ -296,7 +296,7 @@ def collect_fsdp_full_params_for_backward(optimizers):
     states = _fsdp_states_from_optimizers(optimizers)
     accumulate = _replay_accumulator.get()
     if (accumulate is not None and not isinstance(accumulate, _OffloadReplay)
-            and any(getattr(state, "offload_params", False) for state in states)):
+            and any(getattr(state, "reshard_after_forward", False) for state in states)):
         # The Torch backward scope owns the token and resets it on exit.
         _replay_accumulator.set(_OffloadReplay(accumulate))
     targets = []

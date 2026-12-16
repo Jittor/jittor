@@ -109,29 +109,42 @@ def test_direct_descendant_conv3d_and_functional_weight():
 
 
 @two_ranks
-def test_broadcast_stages_tensor_payload_on_cpu():
+def test_broadcast_stages_tensor_payload_on_cpu(monkeypatch):
+    from jittor.compat.torch import checkpoint_state
+    from jittor.compat.torch.installers import distributed
+    monkeypatch.setattr(checkpoint_state, "_STATE_BATCH_BYTES", 8)
+    monkeypatch.setattr(distributed, "_OBJECT_COLLECTIVE_CHUNK_BYTES", 31)
     from jittor.compat.torch.checkpoint_state import _broadcast_state
     from torch.distributed.checkpoint.state_dict import StateDictOptions
 
-    state = {"a": [torch.ones(2, device="cuda"), 7]} if jt.rank == 0 else {}
+    state = {"first": torch.arange(5, device="cuda"),
+             "a": [torch.ones(2, device="cuda"), 7]} if jt.rank == 0 else {}
     values = _broadcast_state(state, StateDictOptions(
         full_state_dict=True, broadcast_from_rank0=True))
+    assert values["first"].device.type == "cpu"
+    np.testing.assert_array_equal(values["first"].numpy(), np.arange(5))
     assert values["a"][0].device.type == "cpu"
     np.testing.assert_array_equal(values["a"][0].numpy(), 1.)
     assert values["a"][1] == 7
 
 
 @two_ranks
-def test_checkpoint_replay_reduces_into_cpu_shards():
+@pytest.mark.parametrize("offload", [True, False])
+def test_checkpoint_replay_reduces_into_shards(offload):
     from torch.utils.checkpoint import checkpoint
 
     model = torch.nn.Linear(4, 4, bias=False)
     model.weight.data.fill_(1.)
-    fully_shard(model, offload_policy=CPUOffloadPolicy())
+    fully_shard(model.cuda(), offload_policy=CPUOffloadPolicy() if offload else None)
     opt = torch.optim.SGD(model.parameters(), lr=.1)
     opt.zero_grad()
     x = torch.full((1, 4), float(jt.rank + 1), device="cuda", requires_grad=True)
-    checkpoint(model, x, use_reentrant=False).sum().backward()
+    loss = checkpoint(model, x, use_reentrant=False).sum()
+    entry, = model._fsdp_state.true_fsdp_params
+    assert entry.full_param is None and not entry.pending_full_params
+    loss.backward()
+    assert entry.full_param is None and not entry.pending_full_params
+    assert model.weight.grad.device.type == ("cpu" if offload else "cuda")
     assert model.weight.grad is not None
     np.testing.assert_allclose(model.weight.grad.numpy(), 1.5)
     np.testing.assert_allclose(x.grad.numpy(), 4.)
@@ -238,7 +251,8 @@ def test_clip_cpu_shards_before_adamw_uses_global_norm():
 
 
 @two_ranks
-def test_checkpoint_inside_offloaded_unit_evicts_completed_replay(monkeypatch):
+@pytest.mark.parametrize("offload", [True, False])
+def test_checkpoint_inside_resharded_unit_evicts_completed_replay(monkeypatch, offload):
     from jittor.autograd.checkpoint import _replay_accumulator
     from jittor.compat.fsdp2 import grad_sync
     from torch.utils.checkpoint import checkpoint
@@ -252,7 +266,7 @@ def test_checkpoint_inside_offloaded_unit_evicts_completed_replay(monkeypatch):
         def forward(self, x):
             return checkpoint(self.projection, x, use_reentrant=True)
 
-    model = fully_shard(Block(), offload_policy=CPUOffloadPolicy())
+    model = fully_shard(Block().cuda(), offload_policy=CPUOffloadPolicy() if offload else None)
     opt = torch.optim.SGD(model.parameters(), lr=.1)
     original = grad_sync._OffloadReplay.__call__
     completed = []
