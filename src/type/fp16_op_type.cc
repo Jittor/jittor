@@ -15,8 +15,6 @@ namespace jittor {
 
 extern unordered_map<string,string> common_op_type_cuda_map;
 
-static bool isvar(char x) { return isalnum(x) || x == '_' || x == ':'; }
-
 struct FP16OpType : OpByType {
     FP16OpType() {
         types = {

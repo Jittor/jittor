@@ -1,5 +1,5 @@
 """Stable optimizer state and update adapters, sharing native mathematics."""
-from jittor._core.dtypes import dtype_name as _jittor_dtype_name, var_dtype_name
+from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from collections.abc import Mapping
 import weakref as _weakref
 import jittor as jt
@@ -14,9 +14,9 @@ from typing import Any, Dict, List
 from .. import fsdp_hooks as _fsdp_hooks
 from .optimizer_state import (
     _OptState, _ParamState, _TORCH_TO_NATIVE_STATE, _NATIVE_TO_TORCH_STATE,
-    _adagrad_step_tensor, _native_optimizer_buffer, _torch_optimizer_kind,
-    _load_custom_parameter_state, _optimizer_extra_state, _uses_native_state,
-    _restore_state_buffer, _rmsprop_state_enabled,
+    _adagrad_step_tensor, _torch_optimizer_kind, _load_custom_parameter_state,
+    _optimizer_extra_state, _uses_native_state, _restore_state_buffer,
+    _rmsprop_state_enabled,
 )
 from jittor.optim.algorithms.sgd import (
     MOMENTUM_INITIALIZED as _MOMENTUM_INITIALIZED,
@@ -298,21 +298,6 @@ def _state_dict_torch(self):
     for key, value in _optimizer_extra_state(self).items():
         state[param_ids[id(key)] if isinstance(key, jt.Var) else key] = value
     return {"state": state, "param_groups": param_groups}
-
-
-def _owned_state(value):
-    """A loaded state tensor as a buffer of the optimizer's own, as torch's
-    ``load_state_dict`` deep-copies the dict it is given.
-
-    Adopting the Var itself shared it with whoever else holds it -- typically
-    the optimizer whose ``state_dict()`` it came from -- and the fused CUDA
-    kernels update their state buffers in place, so each optimizer's step
-    rewrote the other's momentum. ``clone()`` copies into storage of its own
-    and keeps the frontend Tensor type an SGD momentum buffer must have.
-    """
-    if isinstance(value, jt.Var):
-        return value.clone().stop_grad()
-    return value
 
 
 def _load_state_dict_torch(self, state_dict):

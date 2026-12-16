@@ -217,6 +217,4 @@ void toplogical_sort_backward(vector<Node*>& nodes, vector<Node*>& sorted, Func&
     toplogical_sort_backward(nodes, sorted, deps, std::forward<Func>(func));
 }
 
-void check_circle(Node* s);
-
 } // jittor

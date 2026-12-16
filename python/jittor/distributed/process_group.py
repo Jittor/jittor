@@ -34,10 +34,6 @@ def _jittor_error():
     return getattr(jt, "JittorError", RuntimeError)
 
 
-def _jittor_type_error():
-    return getattr(jt, "JittorTypeError", TypeError)
-
-
 _STATE = {
     "initialized": False,
     "destroyed": False,

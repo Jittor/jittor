@@ -2,7 +2,6 @@
 
 import jittor as jt
 from jittor._core.dtypes import dtype_name
-from jittor._runtime.backend_libraries import library_resource
 
 
 def depthwise_forward_nhwc(x_nhwc, weight, output_shape_nhwc, stride, padding, dilation,

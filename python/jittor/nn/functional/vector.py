@@ -1,7 +1,6 @@
 """Vector functional implementations exposed through :mod:`jittor.nn`."""
 
 import jittor as jt
-from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._runtime.dispatch import backend_op
 
 _BACKEND_GLU = backend_op("glu")

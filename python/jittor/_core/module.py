@@ -51,36 +51,6 @@ def _uniq(x):
     return b
 
 
-class _WriteThroughDict(dict):
-    ''' A dict view of a Module's Var attributes whose item-assignment writes back
-    to the owning module. jittor's ``_parameters``/``_buffers`` are properties that
-    build a fresh dict each access, so torch/accelerate's idiom
-    ``module._parameters[name] = value`` (used by accelerate's
-    set_module_tensor_to_device on the from_pretrained meta/low_cpu_mem_usage fast
-    path) would write into a throwaway dict and be LOST -> the model keeps its
-    construction-time weights instead of the checkpoint's. Writing through to
-    ``setattr(owner, name, value)`` makes the assignment actually take effect. '''
-    def __init__(self, owner, items):
-        super().__init__(items)
-        object.__setattr__(self, "_owner", owner)
-    def __setitem__(self, k, v):
-        super().__setitem__(k, v)
-        # Preserve the buffer/persistent classification of the attribute being
-        # replaced, so a registered buffer stays a buffer (not reclassified as a
-        # trainable parameter) when accelerate reassigns it from the checkpoint.
-        old = getattr(self._owner, k, None)
-        if old is not None and isinstance(v, Var):
-            for _flag in ("is_buffer", "persistent"):
-                if hasattr(old, _flag):
-                    try: setattr(v, _flag, getattr(old, _flag))
-                    except Exception: pass
-        object.__setattr__(self._owner, k, v)
-    def __delitem__(self, k):
-        super().__delitem__(k)
-        if hasattr(self._owner, k):
-            object.__delattr__(self._owner, k)
-
-
 _ROLE_PARAMETER = "parameter"
 
 
@@ -1191,16 +1161,6 @@ class Module:
         if isinstance(entry, tuple) and len(entry) == 2 and isinstance(entry[1], dict):
             return entry[0], entry[1]
         return entry, meta.get(key, _EMPTY_HOOK_INFO)
-
-    def _run_forward_hooks(self, hooks, args, kw, ret):
-        for func, info in hooks:
-            if info.get("with_kwargs"):
-                res = func(self, args, kw, ret)
-            else:
-                res = func(self, args, ret)
-            if res is not None:
-                ret = res
-        return ret
 
     def _run_always_call_forward_hooks(self, hooks, args, kw, exc, ret=None):
         for func, info in hooks:

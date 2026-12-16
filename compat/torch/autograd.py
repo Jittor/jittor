@@ -599,9 +599,6 @@ def _normalize_index(idx):
     return idx
 
 
-    setattr(_call_record_inputs, "_torch_records_inputs", True)
-
-
 class Function(jt.Function):
     """Torch-style callbacks with native per-call tape and context ownership."""
 

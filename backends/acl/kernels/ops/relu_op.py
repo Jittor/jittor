@@ -1,8 +1,7 @@
-from ._code import acl_emit, acl_program, code_with_attributes, scalar_key
+from ._code import acl_emit, acl_program, scalar_key
 from ._attributes import attribute_program, code_program, runner_for_alias
 import jittor as jt
 
-from ._code import acl_code
 from ._code import check_acl_float_dtype
 
 

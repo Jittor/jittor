@@ -8,7 +8,6 @@ from .distribution_api import CONSTRAINTS, _scope_like, _tensor_type
 from .distribution_extra import (
     _EULER_GAMMA,
     _broadcast_vars,
-    _clamp_probs,
     _device_of,
     _extend_shape,
     _same_device_like,

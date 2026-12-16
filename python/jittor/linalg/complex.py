@@ -10,7 +10,6 @@
 # ***************************************************************
 """Legacy ComplexNumber matrix decompositions and inversion."""
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
-from functools import partial
 from ..nn import ComplexNumber
 from ._helpers import (
     _cn_to_native, _complex_to_stack, _native_to_cn, _stack_to_complex,
