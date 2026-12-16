@@ -2914,8 +2914,7 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                     else training = (args[2] == Py_True) ? 1 : 0;
                 }
                 if (ok && has_inplace) {
-                    int ip = PyObject_IsTrue(args[3]);
-                    if (ip < 0) { PyErr_Clear(); ok = false; }
+                    if (!PyBool_Check(args[3])) ok = false;
                 }
                 if (ok && kwnames) {
                     ensure_func_kw_interns();
@@ -2932,8 +2931,7 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                             training = (v == Py_True) ? 1 : 0;
                         } else if (k == fk_inplace && !has_inplace) {
                             has_inplace = true;
-                            int ip = PyObject_IsTrue(v);
-                            if (ip < 0) { PyErr_Clear(); ok = false; break; }
+                            if (!PyBool_Check(v)) { ok = false; break; }
                         } else {
                             ok = false; break;
                         }
@@ -2948,17 +2946,15 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                 bool has_inplace = (n >= 2);
                 bool ok = (n <= 2);
                 if (ok && has_inplace) {
-                    int ip = PyObject_IsTrue(args[1]);
-                    if (ip < 0) { PyErr_Clear(); ok = false; }
-                    else inplace = (ip != 0);
+                    if (!PyBool_Check(args[1])) ok = false;
+                    else inplace = (args[1] == Py_True);
                 }
                 if (ok && kwnames) {
                     ensure_func_kw_interns();
                     if (!has_inplace && PyTuple_GET_SIZE(kwnames) == 1
                             && PyTuple_GET_ITEM(kwnames, 0) == fk_inplace) {
-                        int ip = PyObject_IsTrue(args[n]);
-                        if (ip < 0) { PyErr_Clear(); ok = false; }
-                        else inplace = (ip != 0);
+                        if (!PyBool_Check(args[n])) ok = false;
+                        else inplace = (args[n] == Py_True);
                     } else {
                         ok = false;
                     }
@@ -2991,17 +2987,15 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                 bool has_inplace = (n >= 2);
                 bool ok = (n <= 2);
                 if (ok && has_inplace) {
-                    int ip = PyObject_IsTrue(args[1]);
-                    if (ip < 0) { PyErr_Clear(); ok = false; }
-                    else inplace = (ip != 0);
+                    if (!PyBool_Check(args[1])) ok = false;
+                    else inplace = (args[1] == Py_True);
                 }
                 if (ok && kwnames) {
                     ensure_func_kw_interns();
                     if (!has_inplace && PyTuple_GET_SIZE(kwnames) == 1
                             && PyTuple_GET_ITEM(kwnames, 0) == fk_inplace) {
-                        int ip = PyObject_IsTrue(args[n]);
-                        if (ip < 0) { PyErr_Clear(); ok = false; }
-                        else inplace = (ip != 0);
+                        if (!PyBool_Check(args[n])) ok = false;
+                        else inplace = (args[n] == Py_True);
                     } else {
                         ok = false;
                     }

@@ -545,9 +545,11 @@ def silu(x, inplace=False):     # inplace: accepted for torch/mmcv compat, ignor
         >>> nn.silu(a)
         jt.Var([-0.15552104 -0.27603802  1.9016962 ], dtype=float32)
     '''
-    if inplace:
+    is_inplace = bool(inplace)
+    if is_inplace:
         _arg_policy.ignored("jittor.nn.silu", "inplace", inplace,
                             _INPLACE_CONSEQUENCE)
+    inplace = is_inplace
     # A normalization that can apply the activation in its own last pass
     # (group norm, see `group_norm_cuda.py`) says so on its unexecuted output.
     fused = _fused_activation(x, "silu")

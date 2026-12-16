@@ -1241,6 +1241,132 @@ def test_dropout_pytorch_signature_defaults_and_inplace():
                             expected_exc = NotImplementedError if (dev.type == "cuda" and not ip) else RuntimeError
                             with pytest.raises(expected_exc):
                                 F.dropout(t, p=prob, training=tr, inplace=ip)
+
+        # Pass-4 P1-1: inplace __bool__ evaluated strictly once and never swallows exceptions
+        class _FlipBool:
+            def __init__(self, first=False):
+                self.calls = 0
+                self.val = first
+
+            def __bool__(self):
+                self.calls += 1
+                v = self.val
+                self.val = not self.val
+                return v
+
+        class _BoomBool:
+            def __init__(self):
+                self.calls = 0
+
+            def __bool__(self):
+                self.calls += 1
+                raise RuntimeError("boom-inplace")
+
+        # Stateful __bool__: must run once and must NOT flip False->True to mutate x
+        for call_kwargs in (
+            dict(p=1.0, training=True),
+            dict(p=0.0, training=True),
+            dict(p=0.5, training=False),
+        ):
+            fb = _FlipBool(False)
+            x_fb = torch.ones(8, device=dev)
+            out_fb = F.dropout(x_fb, inplace=fb, **call_kwargs)
+            assert fb.calls == 1
+            assert float(x_fb.sum().item()) == 8.0
+            if call_kwargs["p"] == 1.0:
+                assert out_fb is not x_fb
+                assert float(out_fb.sum().item()) == 0.0
+            else:
+                assert out_fb is x_fb
+
+        fb_pos = _FlipBool(False)
+        x_fb_pos = torch.ones(8, device=dev)
+        out_fb_pos = F.dropout(x_fb_pos, 1.0, True, fb_pos)
+        assert fb_pos.calls == 1
+        assert out_fb_pos is not x_fb_pos
+        assert float(x_fb_pos.sum().item()) == 8.0
+
+        fb_true = _FlipBool(True)
+        x_fb_true = torch.ones(8, device=dev)
+        out_fb_true = F.dropout(x_fb_true, p=1.0, training=True, inplace=fb_true)
+        assert fb_true.calls == 1
+        assert out_fb_true is x_fb_true
+        assert float(x_fb_true.sum().item()) == 0.0
+
+        # F.relu / F.silu also must not double-evaluate custom __bool__ or swallow exceptions on inplace
+        for act_fn in (F.relu, F.silu):
+            fb_act = _FlipBool(True)
+            x_act = torch.tensor([-1.0, 2.0], device=dev)
+            out_act = act_fn(x_act, inplace=fb_act)
+            assert fb_act.calls == 1
+            assert out_act.shape == x_act.shape
+            with pytest.raises(RuntimeError, match="boom-inplace"):
+                act_fn(x_act, inplace=_BoomBool())
+
+        # Raising __bool__ & ambiguous multi-element tensor inplace must propagate even on identity paths
+        for bad_call in (
+            lambda: F.dropout(x, p=0.5, training=False, inplace=_BoomBool()),
+            lambda: F.dropout(x, p=0.0, training=True, inplace=_BoomBool()),
+            lambda: F.dropout(x, 0.5, False, _BoomBool()),
+            lambda: F.dropout(x, 0.0, True, _BoomBool()),
+            lambda: F.dropout(x, p=0.5, training=None, inplace=_BoomBool()),
+            lambda: F.dropout(x, p=float("nan"), training=None, inplace=_BoomBool()),
+        ):
+            with pytest.raises(RuntimeError, match="boom-inplace"):
+                bad_call()
+        # p out-of-range check still precedes inplace __bool__ (matching PyTorch 2.11)
+        boom_after_p = _BoomBool()
+        with pytest.raises(ValueError):
+            F.dropout(x, p=-0.1, training=False, inplace=boom_after_p)
+        assert boom_after_p.calls == 0
+
+        ambig = torch.tensor([1, 0], device=dev)
+        for bad_ambig in (
+            lambda: F.dropout(x, p=0.5, training=False, inplace=ambig),
+            lambda: F.dropout(x, p=0.0, training=True, inplace=ambig),
+            lambda: F.dropout(x, 0.5, False, ambig),
+            lambda: F.dropout(x, 0.0, True, ambig),
+        ):
+            with pytest.raises(RuntimeError):
+                bad_ambig()
+        assert F.dropout(x, p=0.5, training=False, inplace=torch.tensor([1], device=dev)) is x
+
+        # Pass-4 P2-1: Empty tensors return input unchanged without version bump or dtype error
+        empty_dtypes = (torch.float32, torch.float16, torch.bfloat16, torch.int64, torch.int32, torch.uint8, torch.bool)
+        for dt in empty_dtypes:
+            for tr in (False, True):
+                for prob in (0.0, 0.5, 1.0):
+                    for ip in (False, True):
+                        et = torch.empty((0, 4), dtype=dt, device=dev)
+                        v0 = et._version
+                        out_e = F.dropout(et, p=prob, training=tr, inplace=ip)
+                        assert out_e is et
+                        assert et._version == v0
+                        assert out_e.dtype == dt
+
+        # Empty float32 requires_grad leaf & non-leaf return input unchanged without leaf-inplace error
+        for kind in ("leaf", "nonleaf"):
+            for tr in (False, True):
+                for prob in (0.0, 0.5, 1.0):
+                    for ip in (False, True):
+                        base = torch.empty((0, 4), dtype=torch.float32, device=dev, requires_grad=True)
+                        et = base if kind == "leaf" else (base * 2.0)
+                        v0 = et._version
+                        out_e = F.dropout(et, p=prob, training=tr, inplace=ip)
+                        assert out_e is et
+                        assert et._version == v0
+                        assert out_e.requires_grad is True
+
+        # Argument validation still runs before the empty-tensor early return
+        e0 = torch.empty((0, 4), dtype=torch.float32, device=dev)
+        with pytest.raises(ValueError):
+            F.dropout(e0, p=-0.1)
+        with pytest.raises(TypeError):
+            F.dropout(e0, p=0.5, training=None)
+        with pytest.raises(RuntimeError):
+            F.dropout(e0, p=float("nan"), training=True)
+        with pytest.raises(RuntimeError, match="boom-inplace"):
+            F.dropout(e0, p=0.5, training=True, inplace=_BoomBool())
         _sync(dev)
 
 

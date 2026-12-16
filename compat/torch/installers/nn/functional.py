@@ -1178,20 +1178,22 @@ def _install_functional(ctx):
                 raise ValueError(
                     "dropout probability has to be between 0 and 1, but got %s" % (p,)
                 )
+            inplace = bool(inplace)
             if not isinstance(training, bool):
                 raise TypeError(
                     "dropout(): argument 'train' (position 3) must be bool, not %s"
                     % (type(training).__name__,)
                 )
-            if math.isnan(p):
+            p_val = float(p)
+            if math.isnan(p_val):
                 raise RuntimeError(
                     "dropout probability has to be between 0 and 1, but got %s" % (p,)
                 )
-            if not training or p == 0.0:
+            if not training or p_val == 0.0 or input.numel() == 0:
                 return input
             dtype_name = _dtype_to_str(input.dtype)
             is_float = dtype_name in ("float16", "bfloat16", "float32", "float64")
-            if p < 1.0 and not is_float:
+            if p_val < 1.0 and not is_float:
                 if getattr(getattr(input, "device", None), "type", None) == "cuda" and not inplace:
                     raise NotImplementedError(
                         '"dropout" not implemented for \'%s\'' % (dtype_name,)
@@ -1202,10 +1204,15 @@ def _install_functional(ctx):
                 )
             if inplace:
                 _check_inplace_trainable(input)
-                out = nn.dropout(input, p=p, is_train=True)
+            if not input.requires_grad and not jt.flags.no_grad:
+                with jt.no_grad():
+                    out = nn.dropout(input, p=p_val, is_train=True)
+            else:
+                out = nn.dropout(input, p=p_val, is_train=True)
+            if inplace:
                 input.copy_(out)
                 return input
-            return nn.dropout(input, p=p, is_train=True)
+            return out
         F.dropout = _dropout
     if hasattr(nn, "relu"): F.relu = nn.relu
     if hasattr(nn, "gelu"): F.gelu = nn.gelu
