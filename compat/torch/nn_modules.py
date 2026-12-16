@@ -23,7 +23,7 @@ from jittor._core.module import (
 
 
 def _on_global_hook_state_change(active):
-    _nn_frontend._GLOBAL_HOOKS_ACTIVE = active
+    _nn_frontend.set_global_hooks_active(active)
 
 
 if _on_global_hook_state_change not in _GLOBAL_HOOK_LISTENERS:
