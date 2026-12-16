@@ -4235,15 +4235,52 @@ def _api_neg_(self):
     return _ip(self, -self)
 
 
+class _InplaceHardsigmoidMask(_owner.jt.Function):
+    """In-place Hardsigmoid saving only a pre-mutation 1-byte bool mask.
+
+    Matches PyTorch FP32 opmath bounds (-3 < x < 3, so nextafter(3.0, -inf)
+    keeps grad 1/6) and leaves `y` unpinned so `y.add_(1)` succeeds.
+    """
+
+    def execute(self, x):
+        from jittor._runtime.dispatch import backend_op
+        dtype = _jittor_dtype_name(x.dtype)
+        compare = x.float32() if dtype in ("float16", "bfloat16") else x
+        self._in_range = ((compare > -3.0) & (compare < 3.0)).detach()
+        xd = x.detach()
+        res = backend_op("unary_ext")(xd, 29, 0.0, 0.0, 0)
+        if res is None:
+            res = _owner.jt.nn.hardsigmoid(xd)
+        res.start_grad()
+        return res
+
+    def grad(self, grad_out):
+        scaled = grad_out * (1.0 / 6.0)
+        return _owner.jt.ternary(self._in_range, scaled, _owner.jt.zeros_like(grad_out))
+
+
 def _api_reciprocal_(self):
-    return _ip(self, 1.0 / _inplace_saved_input(self, self))
+    from jittor._runtime.dispatch import backend_op
+    self._check_inplace_autograd()
+    res = backend_op("unary_ext")(self, 8, 0.0, 0.0, 0)
+    if res is not None:
+        return _ip(self, res, preserve_storage=True)
+    return _ip(self, 1.0 / _inplace_saved_input(self, self), preserve_storage=True)
 
 
 def _api_rsqrt_(self):
+    self._check_inplace_autograd()
     return _ip(self, _owner.jt.rsqrt(self), preserve_storage=True)
 
 
 def _api_hardsigmoid_(self):
+    if not _owner.jt.flags.no_grad and self.requires_grad:
+        self._check_inplace_autograd()
+        if self._view_base_is_trainable_leaf():
+            raise RuntimeError(
+                "a view of a leaf Variable that requires grad is being used in an in-place operation."
+            )
+        return _ip(self, _InplaceHardsigmoidMask.apply(self), preserve_storage=True)
     return _ip(self, _owner.jt.nn.hardsigmoid(self), preserve_storage=True)
 
 
