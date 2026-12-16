@@ -424,6 +424,10 @@ PyObject* cuda_eager_clone(PyObject* x_obj, PyObject* result_type);
 // @pyjt(_module_attr_pairs)
 PyObject* module_attr_pairs(PyObject* attrs, PyObject* cls);
 
+// @pyjt(_module_training_matches)
+bool module_training_matches(PyObject* root, PyObject* mode, PyObject* module_cls,
+    PyObject* methods, PyObject* setters, PyObject* seq_dfs);
+
 // Fast C++ DFS collection of deduplicated Module parameter Vars matching
 // Module._iter_param_vars() semantics. Returns a list of parameter Vars (or
 // (params, unregistered) when leaf_reg is provided and has missing entries),
@@ -431,7 +435,7 @@ PyObject* module_attr_pairs(PyObject* attrs, PyObject* cls);
 // @pyjt(_try_collect_module_params)
 PyObject* try_collect_module_params(PyObject* root, bool recurse,
     PyObject* module_cls, PyObject* module_dfs, PyObject* seq_dfs,
-    PyObject* default_roles, PyObject* default_attrs, PyObject* leaf_reg);
+    PyObject* default_roles, PyObject* default_attrs, PyObject* leaf_reg, PyObject* dict_attrs);
 // @pyjt(_cuda_upload_packed_slices_i64)
 PyObject* cuda_upload_packed_slices_i64(PyObject* arr_obj, PyObject* bounds_obj,
     PyObject* tensor_type, int dev_id);

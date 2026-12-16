@@ -101,7 +101,8 @@ def _walk(module, recurse=True, memo=None):
         if descend is None:
             ancestors.remove(id(current))
             continue
-        if id(current) in ancestors:
+        cid = id(current)
+        if cid in ancestors:
             continue
         if memo is not None:
             if current in memo:
@@ -118,7 +119,7 @@ def _walk(module, recurse=True, memo=None):
                 del child_pairs
                 continue
             dot = prefix + "." if prefix else ""
-            ancestors.add(id(current))
+            ancestors.add(cid)
             todo.append(("", current, None))
             for key, child in reversed(child_pairs):
                 todo.append((dot + str(key), child, True))
@@ -525,13 +526,13 @@ class Module:
         carry its own ``if isinstance(v, ParameterList): dc = v.params``.
         '''
         d = self.__dict__
-        buffer_names = d.get("_buffer_names", ())
-        parameter_names = d.get("_parameter_names", ())
         pairs = _attr_pairs(d, Var)
         if pairs is None:
             pairs = [(k, v) for k, v in d.items() if isinstance(v, Var)]
         if not pairs:
             return pairs
+        buffer_names = d.get("_buffer_names", ())
+        parameter_names = d.get("_parameter_names", ())
         return [(k, v) for k, v in pairs
                 if (not (type(k) is str and k[:1] == "_")
                      or k in buffer_names
@@ -562,10 +563,15 @@ class Module:
         modules that set them directly.
         '''
         d = self.__dict__
+        param_override = d.get("_torch_parameter_mapping_override")
+        # Most nodes in large trees own no direct Vars. In the default
+        # mapping, avoid preparing buffer aliases and role sets for them.
+        pairs = self._var_attrs() if param_override is None else None
+        if type(pairs) is list and not pairs:
+            return pairs
         buffer_names = d.get("_buffer_names", ())
         non_persistent = d.get("_non_persistent_buffer_names", ())
         non_parameters = d.get("_non_parameter_names", ())
-        param_override = d.get("_torch_parameter_mapping_override")
         # A second attribute pointing at a Var that register_buffer() already named
         # is an ALIAS of that buffer -- not a second buffer, and not a parameter.
         # torch has no such case at all: only the _buffers entry counts there.
@@ -576,7 +582,7 @@ class Module:
             for key, var in param_override.items():
                 if isinstance(var, Var):
                     out.append((key, var, _ROLE_PARAMETER))
-        for key, var in self._var_attrs():
+        for key, var in (self._var_attrs() if pairs is None else pairs):
             attrs = var.__dict__
             if key in buffer_names:
                 role = (_ROLE_NON_PERSISTENT_BUFFER if key in non_persistent
@@ -666,13 +672,13 @@ class Module:
                     seen.add(vid)
                     yield var
 
-    def _collect_param_vars_fast(self, recurse=True, leaf_reg=None):
+    def _collect_param_vars_fast(self, recurse=True, leaf_reg=None, dict_attrs=None):
         """Fast C++ parameter collection; returns list, (list, unregistered), or None."""
         fn = _TRY_COLLECT_MODULE_PARAMS
         if fn is None:
             return None
         return fn(self, True if recurse else False, Module, Module.dfs, _SEQ_DFS,
-                  Module._var_roles, Module._var_attrs, leaf_reg)
+                  Module._var_roles, Module._var_attrs, leaf_reg, dict_attrs)
 
     def parameters(self, recurse=True) -> List:
         ''' Returns a list of module parameters.

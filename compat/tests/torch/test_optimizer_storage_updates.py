@@ -112,3 +112,27 @@ class TestOptimizerStorageUpdates:
 
 
 instantiate_device_type_tests(TestOptimizerStorageUpdates, globals(), only_for=("cpu", "cuda"))
+
+
+def test_single_adamw_preserves_readers_without_global_sync(monkeypatch):
+    import jittor as jt
+
+    param = torch.nn.Parameter(torch.tensor([1., -2.]))
+    opt = torch.optim.AdamW([param], lr=.125, betas=(.5, .5), weight_decay=0.,
+                            eps=.25, foreach=False)
+    param.grad = torch.tensor([.25, -.25])
+    alias = param.detach()
+    before = alias.clone()
+    calls = []
+    sync = jt.sync_all
+
+    def record(*args, **kwargs):
+        calls.append(True)
+        return sync(*args, **kwargs)
+
+    monkeypatch.setattr(jt, "sync_all", record)
+    opt.step()
+    assert not calls
+    np.testing.assert_array_equal(before.cpu().numpy(), [1., -2.])
+    np.testing.assert_array_equal(alias.cpu().numpy(), [.9375, -1.9375])
+    assert opt.state[param]["step"].item() == 1

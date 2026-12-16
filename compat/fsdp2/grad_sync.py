@@ -350,6 +350,7 @@ def fill_fsdp_optimizer_grads_from_grad_map(optimizers, grad_by_id, *,
     entry_grad = {}
     # A second microbatch can reuse a published gradient immediately. Only
     # consume slots that this optimizer actually owns and is accumulating.
+    accumulated_shards = set()
     accumulating = {}
     for opt in optimizers or ():
         if not getattr(opt, "_Optimizer__zero_grad", True):
@@ -436,6 +437,7 @@ def fill_fsdp_optimizer_grads_from_grad_map(optimizers, grad_by_id, *,
                 if used and existing is not None and tuple(existing.shape) == tuple(sharded[i].shape):
                     existing.update((sharded[i] + existing).stop_grad())
                     sharded[i] = existing
+                    accumulated_shards.add(id(entry.shard))
         if staged:
             # Finish this unit before staging the next full gradients from
             # the host. Only the reduced shards should survive this loop.
@@ -475,7 +477,9 @@ def fill_fsdp_optimizer_grads_from_grad_map(optimizers, grad_by_id, *,
                 existing = grads_list[i]
                 if not isinstance(existing, jt.Var):
                     existing = getattr(param, "_torch_grad", None)
-                if existing is grad:
+                # Identity alone does not imply accumulation. Two backward
+                # calls may return the same gradient object (e.g. a constant).
+                if existing is grad and id(entry.shard) in accumulated_shards:
                     stored = existing
                 elif isinstance(existing, jt.Var) \
                         and list(existing.shape) == list(grad.shape):

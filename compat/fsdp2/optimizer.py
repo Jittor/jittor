@@ -1,9 +1,10 @@
 """FSDP2 optimizer updates and local sharded state helpers."""
 
 import jittor as jt
+from jittor._core.dtypes import dtype_name
 from jittor.optim.algorithms.adam import adam_update
 from jittor.optim.algorithms.sgd import momentum_initialized_flags, sgd_update
-from jittor.optim.base import _realign_state_buffers
+from jittor.optim.base import _realign_state_buffers, _update_preserve_dtype
 
 from . import common, grad_sync, shard
 from .. import optimizer_kinds
@@ -122,6 +123,40 @@ def _adam_hparams(opt, pg):
     )
 
 
+def _cpu_adamw_shard(param, grad, value, momentum, lr, eps, weight_decay, betas, step):
+    """Compute dense FP32 shard updates without materializing each summand."""
+    b0, b1 = betas
+    step = float(step)
+    inputs = [param, grad, value, momentum]
+    # Preserve the separate rounding boundaries of the Torch CPU state
+    # update. In particular, do not fuse a moment product into its sum.
+    updated, variance, mean = jt.code(
+        [param.shape] * 3, ["float32"] * 3, inputs,
+        data={"decay": 1 - lr * weight_decay, "scale": lr / (1 - b0 ** step),
+              "correction": (1 - b1 ** step) ** 0.5, "eps": eps,
+              "b0": b0, "b1": b1, "a0": 1 - b0, "a1": 1 - b1},
+        cpu_src="""
+            const float decay = data["decay"], scale = data["scale"];
+            const float correction = data["correction"], eps = data["eps"];
+            const float b0 = data["b0"], b1 = data["b1"];
+            const float a0 = data["a0"], a1 = data["a1"];
+            #pragma omp parallel for schedule(static)
+            for (int64_t i = 0; i < in0_shape0; ++i) {
+                const float g = in1_p[i];
+                const volatile float m0 = b0 * in3_p[i], m1 = a0 * g;
+                const volatile float v0 = b1 * in2_p[i], v1 = a1 * (g * g);
+                const float m = m0 + m1, v = v0 + v1;
+                out2_p[i] = m;
+                out1_p[i] = v;
+                const float delta = m * scale / (sqrtf(v) / correction + eps);
+                out0_p[i] = in0_p[i] * decay - delta;
+            }
+        """)
+    _update_preserve_dtype(value, variance)
+    _update_preserve_dtype(momentum, mean)
+    return updated.stop_grad(), value, momentum
+
+
 def _adam_update_for_param(opt, pg, param, grad, value, momentum, *,
                            decoupled_weight_decay, n_step):
     lr, eps, weight_decay, betas = _adam_hparams(opt, pg)
@@ -129,6 +164,15 @@ def _adam_update_for_param(opt, pg, param, grad, value, momentum, *,
         value = jt.zeros_like(param).stop_grad()
     if not isinstance(momentum, jt.Var) or list(momentum.shape) != list(param.shape):
         momentum = jt.zeros_like(param).stop_grad()
+    if (decoupled_weight_decay and param.placement_backend == 0
+            and len(param.shape) == 1 and param.numel() >= 262144
+            # The fused path publishes the two moments in reverse order.
+            and value.id != momentum.id
+            and all(isinstance(x, (int, float)) for x in (lr, eps, weight_decay, *betas))
+            and all(x.placement_backend == 0 and dtype_name(x.dtype) == "float32"
+                    and tuple(x.shape) == tuple(param.shape) and x._storage_is_contiguous()
+                    for x in (param, grad, value, momentum))):
+        return _cpu_adamw_shard(param, grad, value, momentum, lr, eps, weight_decay, betas, n_step)
     updated = adam_update(
         param, grad, value, momentum, lr=lr, eps=eps, weight_decay=weight_decay,
         betas=betas, step=n_step, decoupled_weight_decay=decoupled_weight_decay,

@@ -1414,6 +1414,21 @@ PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
 #endif
 }
 
+// Avoid executing user code while deciding whether a subtype check suffices.
+static bool may_proxy_class(PyTypeObject* type) {
+    static PyObject* key = PyUnicode_InternFromString("__class__");
+    static auto* builtin = _PyType_Lookup(&PyBaseObject_Type, key);
+    if (_PyType_Lookup(type, key) != builtin) return true;
+    auto* getattro = type->tp_getattro;
+    if (getattro == PyObject_GenericGetAttr
+            || getattro == PyjtVarHolder.ht_type.tp_getattro
+            || getattro == PyType_Type.tp_getattro
+            || getattro == PyModule_Type.tp_getattro
+            || getattro == PyMethod_Type.tp_getattro)
+        return false;
+    return true;
+}
+
 // Filter a single live attribute dictionary. Keep the outer traversal lazy:
 // a caller may replace children and parameters between generator yields.
 PyObject* module_attr_pairs(PyObject* attrs, PyObject* cls) {
@@ -1422,7 +1437,19 @@ PyObject* module_attr_pairs(PyObject* attrs, PyObject* cls) {
     Py_ssize_t pos = 0;
     PyObject *key, *value;
     const auto size = PyDict_GET_SIZE(attrs);
+    // For a plain class, isinstance only needs a subtype check unless
+    // __class__ can differ from the actual type. Keep the full protocol
+    // for proxies, user descriptors and custom metaclasses.
+    auto* plain = Py_TYPE(cls) == &PyType_Type ? reinterpret_cast<PyTypeObject*>(cls) : nullptr;
     while (PyDict_Next(attrs, &pos, &key, &value)) {
+        if (plain) {
+            if (PyObject_TypeCheck(value, plain)) {
+                PyObjHolder pair(PyTuple_Pack(2, key, value));
+                if (!pair.obj || PyList_Append(pairs.obj, pair.obj) < 0) return nullptr;
+                continue;
+            }
+            if (!may_proxy_class(Py_TYPE(value))) continue;
+        }
         // __class__ proxies may execute Python during isinstance.
         Py_INCREF(key);
         Py_INCREF(value);
@@ -1441,9 +1468,93 @@ PyObject* module_attr_pairs(PyObject* attrs, PyObject* cls) {
     return pairs.release();
 }
 
+// Check the live tree without invoking user code. Only skip repeated mode
+// assignments when every visited module uses the stock training protocol.
+bool module_training_matches(PyObject* root, PyObject* mode, PyObject* module_cls,
+                             PyObject* methods, PyObject* setters, PyObject* seq_dfs) {
+    if (!PyType_Check(module_cls) || !PyDict_CheckExact(methods)
+            || !PyTuple_CheckExact(setters) || !PyBool_Check(mode)) return false;
+    auto* base = reinterpret_cast<PyTypeObject*>(module_cls);
+    static PyObject* flag = PyUnicode_InternFromString("is_train");
+    static PyObject* dfs = PyUnicode_InternFromString("dfs");
+    static PyObject* layers = PyUnicode_InternFromString("layers");
+    static PyObject* setter = PyUnicode_InternFromString("__setattr__");
+    static PyObject* values = PyUnicode_InternFromString("_values");
+    std::unordered_map<PyTypeObject*, bool> types;
+    std::unordered_set<PyObject*> seen;
+    std::unordered_set<PyObject*> non_module;
+    PyObjHolder non_module_refs(PyList_New(0));
+    if (!non_module_refs.obj) {
+        PyErr_Clear();
+        return false;
+    }
+    vector<PyObject*> todo{root};
+    while (!todo.empty()) {
+        auto* mod = todo.back();
+        todo.pop_back();
+        auto* type = Py_TYPE(mod);
+        auto** ptr = _PyObject_GetDictPtr(mod);
+        if (!ptr || !*ptr || !PyDict_CheckExact(*ptr)) return false;
+        auto* attrs = *ptr;
+        if (PyDict_GetItem(attrs, flag) != mode) return false;
+        if (!seen.insert(mod).second) continue;
+        auto known = types.find(type);
+        if (known == types.end()) {
+            if (_PyType_Lookup(type, flag) || _PyType_Lookup(type, layers)) return false;
+            auto* set = _PyType_Lookup(type, setter);
+            bool allowed = false;
+            for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(setters); ++i)
+                allowed |= set == PyTuple_GET_ITEM(setters, i);
+            if (!allowed) return false;
+            Py_ssize_t pos = 0;
+            PyObject *key, *value;
+            while (PyDict_Next(methods, &pos, &key, &value)) {
+                auto* impl = _PyType_Lookup(type, key);
+                if (impl != value && !(key == dfs && impl == seq_dfs)) return false;
+            }
+            known = types.emplace(type, _PyType_Lookup(type, dfs) == seq_dfs).first;
+        }
+        auto* items = attrs;
+        if (known->second) {
+            items = PyDict_GetItem(attrs, layers);
+            if (!items || (!PyDict_CheckExact(items) && Py_TYPE(items) != &PyODict_Type)
+                    || PyDict_GetItem(items, flag)) return false;
+        }
+        auto* mapping = PyDict_GetItem(attrs, values);
+        if (mapping && (!PyDict_Check(mapping) || PyDict_GetItem(mapping, flag))) return false;
+        Py_ssize_t pos = 0;
+        PyObject *key, *value;
+        while (PyDict_Next(methods, &pos, &key, &value))
+            if (PyDict_GetItem(attrs, key)) return false;
+        pos = 0;
+        const auto items_size = PyDict_GET_SIZE(items);
+        while (PyDict_Next(items, &pos, &key, &value)) {
+            if (PyObject_TypeCheck(value, base)) todo.push_back(value);
+            else if (may_proxy_class(Py_TYPE(value))) {
+                if (PyWeakref_CheckProxy(value)) return false;
+                if (non_module.find(value) != non_module.end()) continue;
+                Py_INCREF(value);
+                PyObjHolder hold(value);
+                int matches = PyObject_IsInstance(value, module_cls);
+                if (matches < 0) {
+                    PyErr_Clear();
+                    return false;
+                }
+                if (matches != 0 || PyDict_GET_SIZE(items) != items_size) return false;
+                if (PyList_Append(non_module_refs.obj, value) < 0) {
+                    PyErr_Clear();
+                    return false;
+                }
+                non_module.insert(value);
+            }
+        }
+    }
+    return true;
+}
+
 PyObject* try_collect_module_params(PyObject* root, bool recurse,
     PyObject* module_cls, PyObject* module_dfs, PyObject* seq_dfs,
-    PyObject* default_roles, PyObject* default_attrs, PyObject* leaf_reg) {
+    PyObject* default_roles, PyObject* default_attrs, PyObject* leaf_reg, PyObject* dict_attrs) {
     if (!PyType_Check(module_cls) || !module_dfs || !default_roles || !default_attrs)
         Py_RETURN_NONE;
     auto* module_type = reinterpret_cast<PyTypeObject*>(module_cls);
@@ -1488,9 +1599,9 @@ PyObject* try_collect_module_params(PyObject* root, bool recurse,
 
         PyTypeObject* mtype = Py_TYPE(mod);
         if (Py_TYPE(mtype)->tp_getattro != PyType_Type.tp_getattro) Py_RETURN_NONE;
-        if (_PyType_Lookup(mtype, k_var_roles) != default_roles
-                || _PyType_Lookup(mtype, k_var_attrs) != default_attrs)
-            Py_RETURN_NONE;
+        if (_PyType_Lookup(mtype, k_var_roles) != default_roles) Py_RETURN_NONE;
+        auto* attrs_fn = _PyType_Lookup(mtype, k_var_attrs);
+        if (attrs_fn != default_attrs && attrs_fn != dict_attrs) Py_RETURN_NONE;
         PyObject* dfs_fn = _PyType_Lookup(mtype, k_dfs);
         const bool is_mod_dfs = (dfs_fn == module_dfs);
         const bool is_seq_dfs = (!is_mod_dfs && seq_dfs && seq_dfs != Py_None && dfs_fn == seq_dfs);
@@ -1500,6 +1611,15 @@ PyObject* try_collect_module_params(PyObject* root, bool recurse,
         if (!dptr || !*dptr || !PyDict_CheckExact(*dptr)) Py_RETURN_NONE;
         PyObject* d = *dptr;
 
+        // An empty parameter dictionary has no direct Vars. Check its live
+        // storage every time and delegate populated mappings to their owner.
+        if (attrs_fn != default_attrs) {
+            static PyObject* values = PyUnicode_InternFromString("_values");
+            auto* mapping = PyDict_GetItem(d, values);
+            if (PyDict_GetItem(d, k_var_attrs) || PyDict_GetItem(d, k_var_roles)
+                    || !mapping || Py_TYPE(mapping) != &PyODict_Type || PyDict_GET_SIZE(mapping))
+                Py_RETURN_NONE;
+        }
         PyObject* param_override = PyDict_GetItem(d, k_param_override);
         if (param_override && param_override != Py_None) Py_RETURN_NONE;
 
@@ -1526,6 +1646,7 @@ PyObject* try_collect_module_params(PyObject* root, bool recurse,
         PyObject *k = nullptr, *v = nullptr;
         while (PyDict_Next(d, &pos, &k, &v)) {
             if (PyObject_TypeCheck(v, &PyjtVarHolder.ht_type)) {
+                if (attrs_fn != default_attrs) continue;
                 if (PyUnicode_CheckExact(k) && PyUnicode_GET_LENGTH(k) > 0
                         && PyUnicode_READ_CHAR(k, 0) == '_') {
                     if (!param_names) continue;
@@ -1753,7 +1874,10 @@ static PyObject* fast_grad_ctx_call(PyObject* self_obj, PyObject* args, PyObject
             PyObjHolder ctx(raw_ctx);
             return PyObject_CallOneArg(ctx.obj, func);
         }
-        return PyObject_CallOneArg(self->fallback, func);
+        PyObject* raw_ctx = PyObject_CallNoArgs(self->fallback);
+        if (!raw_ctx) return nullptr;
+        PyObjHolder ctx(raw_ctx);
+        return PyObject_CallOneArg(ctx.obj, func);
     } catch (const std::exception& error) {
         if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
         return nullptr;

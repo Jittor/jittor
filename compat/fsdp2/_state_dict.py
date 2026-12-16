@@ -168,7 +168,7 @@ def _checkpoint_value(value, reference):
     return _checkpoint_tensor(local.reshape(shape), reference)
 
 
-def _write_local_parameter(state, entry, full):
+def _write_local_parameter(state, entry, full, *, from_host=False):
     flat = common._flatten_var(full)
     if state.true_fsdp_flat:
         start, length = shard._flat_local_overlap(state, entry)
@@ -182,6 +182,8 @@ def _write_local_parameter(state, entry, full):
         padded = common._pad_flat(flat, entry.padded_numel)
         source = common._slice_flat(padded, state.true_fsdp_rank * entry.shard_numel,
                                     entry.shard_numel)
+    if from_host:
+        source = _checkpoint_tensor(source, target)
     target.sync()
     source.sync()
     target._copy_into(source)
@@ -216,7 +218,14 @@ def _load_full_state_dict(module, state_dict, strict=True, *, already_replicated
                     "missing exported FSDP parameter for state-dict entry: {}".format(entry.name))
             if key not in state_dict:
                 continue
-            full = _checkpoint_value(state_dict[key], entry.shard)
+            value = state_dict[key]
+            # A replicated host tensor can be partitioned before transfer.
+            # DTensor inputs and rank-zero-only loads still need collective
+            # reconstruction in the original order on every rank.
+            from_host = (already_replicated and isinstance(value, jt.Var)
+                         and value.placement_backend == 0 and entry.shard.placement_backend > 0
+                         and getattr(value, "_dtensor_global_shape", None) is None)
+            full = value.detach() if from_host else _checkpoint_value(value, entry.shard)
             if tuple(full.shape) != tuple(entry.shape):
                 raise RuntimeError("FSDP checkpoint parameter shape mismatch: {}".format(key))
             # set_model_state_dict is authoritative on rank 0: torch's own
@@ -227,7 +236,7 @@ def _load_full_state_dict(module, state_dict, strict=True, *, already_replicated
                 full = full.mpi_broadcast(0)
                 full.sync()
             with common._frontend_scope(state), jt.no_grad():
-                _write_local_parameter(state, entry, full)
+                _write_local_parameter(state, entry, full, from_host=from_host)
             del full
             consumed.add(key)
         state.true_fsdp_unsharded = False

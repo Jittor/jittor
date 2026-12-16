@@ -6,6 +6,7 @@ Registered buffers are replayed on copies; other Python side effects run twice.
 Higher-order differentiation and non-reentrant early-stop replay are unsupported.
 """
 
+import os
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 
@@ -140,10 +141,32 @@ class _Rematerialize(Function):
     def execute(self, *values):
         return self.__dict__.pop("_boundary")
 
+    def _rebind_saved_inputs(self, taped_inputs, input_sources=None):
+        # execute only hands off the precomputed boundary. Capture already
+        # holds the original inputs and never sees Function's temporary tapes.
+        pass
+
     def forward_boundary(self):
         import jittor as jt
 
-        leaves = _make_detached_leaves(self.capture, self.needs_grad)
+        boundary = None
+        if self.site:
+            from jittor._runtime.checkpoint_replay import run
+            boundary = run(self)
+        if boundary is None:
+            boundary = self._forward(_make_detached_leaves(self.capture, self.needs_grad))
+            for output in boundary:
+                output.sync()
+        for output, diff in zip(boundary, self.output_diff):
+            if diff:
+                output.start_grad()
+            else:
+                output.stop_grad()
+        return tuple(boundary)
+
+    def _forward(self, leaves):
+        import jittor as jt
+
         args, kwargs = unflatten(self.capture.spec, leaves)
         # Run forward with detached probe leaves under enable_grad so genuine
         # .detach()/no_grad() outputs stay non-differentiable, while nested
@@ -162,17 +185,7 @@ class _Rematerialize(Function):
             # Function.tape_together stops execute's outputs. Never lend it an
             # original input/parameter returned by an identity function.
             boundary = [output.detach() for output in flat]
-            del outputs, flat, leaves, args, kwargs
-            # Submit the unrecorded forward now: no Python reference to an
-            # internal activation or its graph survives this boundary.
-            for output in boundary:
-                output.sync()
-        for output, diff in zip(boundary, self.output_diff):
-            if diff:
-                output.start_grad()
-            else:
-                output.stop_grad()
-        return tuple(boundary)
+            return boundary
 
     def grad(self, *grad_outputs):
         import jittor as jt
@@ -180,52 +193,66 @@ class _Rematerialize(Function):
         if ([(value.id, value._autograd_version()) for value in self.capture.values]
                 != self.input_versions):
             raise RuntimeError("checkpoint input or captured parameter was modified before backward")
-        leaves = _make_detached_leaves(self.capture, self.needs_grad)
         current_rng = _rng_snapshot(self.rng_devices) if self.preserve_rng_state else None
         try:
             if self.preserve_rng_state:
                 _rng_restore(self.rng_before)
-            with _rematerialization_scope(), jt.enable_grad(), jt.flag_scope(
-                auto_graph_replay=0, **self.amp_flags
-            ), self.context_fn(), self.capture.replay(leaves) as fn:
-                args, kwargs = unflatten(self.capture.spec, leaves)
-                outputs = fn(*args, **kwargs)
-                flat = []
-                spec = flatten(outputs, flat, {})
-                if structure(spec) != structure(self.output_spec):
-                    raise RuntimeError("checkpoint replay changed the output container structure")
-                if [(tuple(v.shape), str(v.dtype)) for v in flat] != self.output_meta:
-                    raise RuntimeError("checkpoint replay changed output shapes or dtypes")
-                terms = [(out * grad.detach()).sum() for out, grad in zip(flat, grad_outputs)
-                         if grad is not None and _is_differentiable_dtype(out.dtype) and not out.is_stop_grad()]
-                if not terms:
-                    raise RuntimeError("checkpoint replay has no differentiable output")
-                loss = terms[0]
-                for term in terms[1:]:
-                    loss = loss + term
-                indices = [i for i, enabled in enumerate(self.needs_grad) if enabled]
-                # Missing (unused) captures are ordinary zero derivatives, not
-                # parameters to accumulate into as a side effect of this VJP.
-                # Only the outer tape can be replayed. Keep no graph edges
-                # from its first-order results into this private VJP, including
-                # custom Functions whose contexts own saved activations.
-                computed = jt.core.grad_optional(loss, [leaves[i] for i in indices], False)
-                result = [None] * len(leaves)
-                for index, gradient in zip(indices, computed):
-                    if gradient is not None:
-                        gradient = gradient.detach()
-                        gradient._set_first_order_only()
-                    result[index] = gradient
-                jt.sync([g for g in result if g is not None], False, False)
-                # Reentrant backward can publish hook-managed leaves now.
-                # Do not also return those gradients to the outer engine.
-                accumulate = _replay_accumulator.get()
-                if accumulate is not None:
-                    accumulate(self.capture.values, leaves, result)
-                return tuple(result)
+            if self.site:
+                from jittor._runtime.checkpoint_replay import run
+                result = run(self, grad_outputs)
+                if result is not None:
+                    for g in result:
+                        if g is not None:
+                            g._set_first_order_only()
+                    return tuple(result)
+            leaves = _make_detached_leaves(self.capture, self.needs_grad)
+            result = self._vjp(leaves, grad_outputs)
+            jt.sync([g for g in result if g is not None], False, False)
+            # Reentrant backward can publish hook-managed leaves now.
+            # Do not also return those gradients to the outer engine.
+            accumulate = _replay_accumulator.get()
+            if accumulate is not None:
+                accumulate(self.capture.values, leaves, result)
+            return tuple(result)
         finally:
             if self.preserve_rng_state:
                 _rng_restore(current_rng)
+
+    def _vjp(self, leaves, grad_outputs):
+        import jittor as jt
+
+        with _rematerialization_scope(), jt.enable_grad(), jt.flag_scope(
+            auto_graph_replay=0, **self.amp_flags
+        ), self.context_fn(), self.capture.replay(leaves) as fn:
+            args, kwargs = unflatten(self.capture.spec, leaves)
+            outputs = fn(*args, **kwargs)
+            flat = []
+            spec = flatten(outputs, flat, {})
+            if structure(spec) != structure(self.output_spec):
+                raise RuntimeError("checkpoint replay changed the output container structure")
+            if [(tuple(v.shape), str(v.dtype)) for v in flat] != self.output_meta:
+                raise RuntimeError("checkpoint replay changed output shapes or dtypes")
+            terms = [(out * grad.detach()).sum() for out, grad in zip(flat, grad_outputs)
+                     if grad is not None and _is_differentiable_dtype(out.dtype) and not out.is_stop_grad()]
+            if not terms:
+                raise RuntimeError("checkpoint replay has no differentiable output")
+            loss = terms[0]
+            for term in terms[1:]:
+                loss = loss + term
+            indices = [i for i, enabled in enumerate(self.needs_grad) if enabled]
+            # Missing (unused) captures are ordinary zero derivatives, not
+            # parameters to accumulate into as a side effect of this VJP.
+            # Only the outer tape can be replayed. Keep no graph edges
+            # from its first-order results into this private VJP, including
+            # custom Functions whose contexts own saved activations.
+            computed = jt.core.grad_optional(loss, [leaves[i] for i in indices], False)
+            result = [None] * len(leaves)
+            for index, gradient in zip(indices, computed):
+                if gradient is not None:
+                    gradient = gradient.detach()
+                    gradient._set_first_order_only()
+                result[index] = gradient
+            return result
 
 
 def checkpoint(function, *args, preserve_rng_state=True, context_fn=None, **kwargs):
@@ -235,12 +262,20 @@ def checkpoint(function, *args, preserve_rng_state=True, context_fn=None, **kwar
     closure-captured modules and Python function tensor captures are taped once
     per unique tensor. ``context_fn`` optionally creates a fresh context manager
     for each backward replay (e.g. a frontend's autocast context).
+
+    JITTOR_CHECKPOINT_REPLAY=1 opts pure, static CUDA training modules into
+    graph replay. Python control flow, configuration, and non-tensor state
+    must remain fixed. A hit skips the body of the callable entirely.
+    Requires auto_graph_replay and RNG preservation. Default torch.compile
+    leaves this opt-in unchanged. An active whole-step capture takes precedence.
+    Dropout uses the eager CUDA RNG stream on both passes.
     """
     import jittor as jt
 
     if jt.flags.no_grad or _checkpoint_forward.get():
         return function(*args, **kwargs)
-    capture = Capture(function, args, kwargs)
+    replay = jt.flags.use_cuda and os.environ.get("JITTOR_CHECKPOINT_REPLAY") == "1"
+    capture = Capture(function, args, kwargs, track_modules=replay)
     needs_grad = [_is_differentiable_dtype(value.dtype) and bool(value.requires_grad)
                   for value in capture.values]
     if not any(needs_grad):
@@ -257,6 +292,10 @@ def checkpoint(function, *args, preserve_rng_state=True, context_fn=None, **kwar
     op.amp_flags = {key: int(getattr(jt.flags, key))
                     for key in ("amp_reg", "auto_mixed_precision_level")}
     ctx = op._new_call_context()
+    ctx.site = None
+    if replay:
+        from jittor._runtime.checkpoint_replay import _site
+        ctx.site = _site(ctx)
     # Let module hooks establish each parameter's real gradient shape
     # before Function creates input tapes. Otherwise the temporary tape
     # is a consumer of an empty placeholder when the first gather runs.

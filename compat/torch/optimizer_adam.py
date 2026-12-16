@@ -4,6 +4,8 @@ Split out of ``optimizer_api`` by size. Helpers that stay there are reached
 through a call-time import of that module: ``optimizer_api`` imports this one,
 and an import at module level here would put both on an import-time cycle.
 """
+from contextlib import nullcontext
+
 import jittor as jt
 from types import GetSetDescriptorType
 from jittor.optim.algorithms.adam import adam_update
@@ -59,6 +61,45 @@ def _can_fast_clear_grads(opt, frontend):
     if _grad_slot_protocol_intact(frontend, check_grad_setter=True):
         return (frontend.Tensor, frontend.nn.Parameter)
     return ()
+
+
+def _clear_module_grad_slots(params):
+    """Clear stock gradient slots only for parameters in this module."""
+    states = {}
+    for p in params:
+        attrs = p.__dict__
+        if "_jittor_fsdp2_entry" in attrs:
+            return False
+        state = attrs.get("_torch_object_state")
+        if state is None and "_torch_grad" not in attrs:
+            continue
+        if type(state) is not _TENSOR_OBJECT_STATE:
+            return False
+        if state.grad is not None:
+            states[id(p)] = state
+    if not states:
+        return True
+
+    # Re-read groups on every call so parameter replacements, aliases and
+    # multiple optimizers are all reflected. Invalidate each index just once.
+    for ref in get_tensor_state(jt).active_optimizers:
+        opt = ref() if callable(ref) else ref
+        if opt is None:
+            continue
+        changed = False
+        for group in opt.param_groups:
+            grads = group.get("grads")
+            for i, p in enumerate(group["params"]):
+                if id(p) in states:
+                    if grads is not None and i < len(grads):
+                        grads[i] = None
+                    changed = True
+        if changed:
+            object.__setattr__(opt, "_grad_map", {})
+            object.__setattr__(opt, "_torch_backward_advanced_n_step", False)
+    for state in states.values():
+        state.grad = None
+    return True
 
 
 def _fast_clear_param_grads(params, canonical_types):
@@ -658,7 +699,12 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                         p.start_grad()
             continue
         step_capture.refuse("the per-parameter Adam update bakes its step count in")
-        with _optimizer_write_scope():
+        # A single unfused update uses the ordinary storage-preserving
+        # tensor writers. They order pending readers of each destination
+        # themselves, without draining unrelated graphs on every step.
+        single = (len(pg["params"]) == 1 and not step_capture.active()
+                  and not step_capture.tracing())
+        with nullcontext() if single else _optimizer_write_scope():
             for i, (p, g, v, m) in enumerate(zip(
                     pg["params"], grads, pg["values"], pg["m"])):
                 was_trainable = bool(p.requires_grad)
