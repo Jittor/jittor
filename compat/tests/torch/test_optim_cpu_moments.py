@@ -1,5 +1,6 @@
 """Large CPU Adam states must retain the scalar update's rounding."""
 
+import jittor as jt
 import numpy as np
 import pytest
 import torch
@@ -7,6 +8,7 @@ import torch
 from jittor.optim.algorithms import adam
 
 
+@jt.flag_scope(use_cuda=0)
 def test_dense_cpu_adamw_matches_unfused_state(monkeypatch):
     rng = np.random.default_rng(43)
     inputs = [rng.standard_normal(262147).astype("float32") for _ in range(4)]
