@@ -579,6 +579,182 @@ _BWD_FRAMES_ONLY_COMPLEX_SRC = r"""
 """
 
 
+def _istft_ola_double_backward(
+    grad_out, frames, window, frames_shape, hop, start, out_len, is_complex,
+    gg_frames, gg_window, want_go, want_frames, want_window,
+):
+    """Exact second-order VJP for ISTFT overlap-add backward.
+
+    Only invoked on second-order differentiation; first-order forward and
+    backward execute on the fast CUDA kernels.
+    """
+    if gg_frames is None and gg_window is None:
+        return None, None, None
+
+    batch = int(frames_shape[0])
+    n_frames = int(frames_shape[1])
+    n_fft = int(frames_shape[2])
+    expected_len = n_fft + hop * (n_frames - 1)
+    slice_end = start + out_len
+
+    go_p = grad_out.detach().float32()
+    fr_p = frames.detach().float32() if frames is not None else None
+    w_p = window.detach().float32()
+
+    dep_go = (gg_frames is not None) or (gg_window is not None)
+    dep_fr = (frames is not None) and (gg_window is not None)
+    dep_w = (gg_frames is not None) or (gg_window is not None)
+
+    targets = []
+    target_slots = []
+    if want_go and dep_go:
+        go_p = go_p.start_grad()
+        targets.append(go_p)
+        target_slots.append(0)
+    if want_frames and dep_fr:
+        fr_p = fr_p.start_grad()
+        targets.append(fr_p)
+        target_slots.append(1)
+    if want_window and dep_w:
+        w_p = w_p.start_grad()
+        targets.append(w_p)
+        target_slots.append(2)
+    if not targets:
+        return None, None, None
+
+    win_sq = (w_p * w_p).reshape((1, n_fft)).broadcast([n_frames, n_fft])
+    env_full = win_sq.reindex_reduce("add", [expected_len], [f"i0*{hop}+i1"])
+    env = env_full[start:slice_end]
+    inv_env = jt.where(env > 1e-11, 1.0 / jt.maximum(env, 1e-11), jt.zeros_like(env))
+
+    if is_complex:
+        inv_view = inv_env.reshape((1, out_len, 1))
+        w_view = w_p.reshape((1, 1, n_fft, 1))
+        ge = go_p * inv_view
+        ge_full = ge.reindex(
+            [batch, expected_len, 2],
+            ["i0", f"i1-{start}", "i2"],
+            overflow_conditions=[f"i1<{start}", f"i1>={slice_end}"],
+            overflow_value=0.0,
+        )
+        ge_frames = ge_full.reindex([batch, n_frames, n_fft, 2], ["i0", f"i1*{hop}+i2", "i3"])
+    else:
+        inv_view = inv_env.reshape((1, out_len))
+        w_view = w_p.reshape((1, 1, n_fft))
+        ge = go_p * inv_view
+        ge_full = ge.reindex(
+            [batch, expected_len],
+            ["i0", f"i1-{start}"],
+            overflow_conditions=[f"i1<{start}", f"i1>={slice_end}"],
+            overflow_value=0.0,
+        )
+        ge_frames = ge_full.reindex([batch, n_frames, n_fft], ["i0", f"i1*{hop}+i2"])
+
+    loss = None
+    if gg_frames is not None:
+        grad_frames_ref = ge_frames * w_view
+        term = (grad_frames_ref * gg_frames.float32()).sum()
+        loss = term if loss is None else (loss + term)
+
+    if gg_window is not None and fr_p is not None:
+        wf = fr_p * w_view
+        if is_complex:
+            ola = wf.reindex_reduce(
+                "add", [batch, expected_len, 2], ["i0", f"i1*{hop}+i2", "i3"]
+            )[:, start:slice_end, :]
+            y_ref = ola * inv_view
+            y_full = y_ref.reindex(
+                [batch, expected_len, 2],
+                ["i0", f"i1-{start}", "i2"],
+                overflow_conditions=[f"i1<{start}", f"i1>={slice_end}"],
+                overflow_value=0.0,
+            )
+            y_frames = y_full.reindex([batch, n_frames, n_fft, 2], ["i0", f"i1*{hop}+i2", "i3"])
+            grad_win_ref = (ge_frames * (fr_p - (2.0 * w_view) * y_frames)).sum(dims=[0, 1, 3])
+        else:
+            ola = wf.reindex_reduce(
+                "add", [batch, expected_len], ["i0", f"i1*{hop}+i2"]
+            )[:, start:slice_end]
+            y_ref = ola * inv_view
+            y_full = y_ref.reindex(
+                [batch, expected_len],
+                ["i0", f"i1-{start}"],
+                overflow_conditions=[f"i1<{start}", f"i1>={slice_end}"],
+                overflow_value=0.0,
+            )
+            y_frames = y_full.reindex([batch, n_frames, n_fft], ["i0", f"i1*{hop}+i2"])
+            grad_win_ref = (ge_frames * (fr_p - (2.0 * w_view) * y_frames)).sum(dims=[0, 1])
+        term = (grad_win_ref * gg_window.float32()).sum()
+        loss = term if loss is None else (loss + term)
+
+    if loss is None:
+        return None, None, None
+
+    raw_grads = jt.grad(loss, targets)
+    res = [None, None, None]
+    for slot, g in zip(target_slots, raw_grads):
+        res[slot] = g
+    return res[0], res[1], res[2]
+
+
+class _IstftOverlapAddCudaBwdFramesOnly(jt.Function):
+    def execute(self, grad_out, window, frames_shape, hop, start, out_len, is_complex):
+        grad_frames, _inv_env = jt.code(
+            [frames_shape, (out_len,)],
+            ["float32", "float32"],
+            [grad_out, window],
+            cuda_header=_HEADER,
+            cuda_src=_BWD_FRAMES_ONLY_COMPLEX_SRC if is_complex else _BWD_FRAMES_ONLY_REAL_SRC,
+            data={"hop": hop, "start": start},
+        )
+        self.saved = (grad_out, window, frames_shape, hop, start, out_len, is_complex)
+        return grad_frames
+
+    def grad(self, gg_frames):
+        grad_out, window, frames_shape, hop, start, out_len, is_complex = self.saved
+        if gg_frames is None:
+            return None, None, None, None, None, None, None
+        want_go = self.input_mask[0] >= 0
+        want_w = self.input_mask[1] >= 0
+        if want_go and not want_w:
+            d_go = _IstftOverlapAddCuda.apply(
+                gg_frames.float32(), window, hop, start, out_len, is_complex
+            )
+            return d_go, None, None, None, None, None, None
+        d_go, _, d_w = _istft_ola_double_backward(
+            grad_out, None, window, frames_shape, hop, start, out_len, is_complex,
+            gg_frames, None, want_go, False, want_w,
+        )
+        return d_go, d_w, None, None, None, None, None
+
+
+class _IstftOverlapAddCudaBwd(jt.Function):
+    def execute(self, grad_out, frames, window, out, frames_shape, hop, start, out_len, is_complex):
+        batch = int(frames_shape[0])
+        n_frames = int(frames_shape[1])
+        n_fft = int(frames_shape[2])
+        win_segs = min(128, max(1, (batch * n_frames + 31) // 32))
+        grad_frames, grad_window, _inv_env, _partial = jt.code(
+            [frames_shape, window.shape, (out_len,), (win_segs, n_fft)],
+            ["float32", "float32", "float32", "float32"],
+            [grad_out, frames, window, out],
+            cuda_header=_HEADER,
+            cuda_src=_BWD_COMPLEX_SRC if is_complex else _BWD_REAL_SRC,
+            data={"hop": hop, "start": start},
+        )
+        self.saved = (grad_out, frames, window, frames_shape, hop, start, out_len, is_complex)
+        return grad_frames, grad_window
+
+    def grad(self, gg_frames, gg_window):
+        grad_out, frames, window, frames_shape, hop, start, out_len, is_complex = self.saved
+        d_go, d_fr, d_w = _istft_ola_double_backward(
+            grad_out, frames, window, frames_shape, hop, start, out_len, is_complex,
+            gg_frames, gg_window,
+            self.input_mask[0] >= 0, self.input_mask[1] >= 0, self.input_mask[2] >= 0,
+        )
+        return d_go, d_fr, d_w, None, None, None, None, None, None
+
+
 class _IstftOverlapAddCuda(jt.Function):
     def execute(self, frames, window, hop, start, out_len, is_complex):
         batch = int(frames.shape[0])
@@ -603,26 +779,12 @@ class _IstftOverlapAddCuda(jt.Function):
         if _dtype_name(grad_out.dtype) != "float32":
             grad_out = grad_out.float32()
         if not need_win_grad or self.input_mask[1] < 0:
-            grad_frames, _inv_env = jt.code(
-                [frames_shape, (out_len,)],
-                ["float32", "float32"],
-                [grad_out, window],
-                cuda_header=_HEADER,
-                cuda_src=_BWD_FRAMES_ONLY_COMPLEX_SRC if is_complex else _BWD_FRAMES_ONLY_REAL_SRC,
-                data={"hop": hop, "start": start},
+            grad_frames = _IstftOverlapAddCudaBwdFramesOnly.apply(
+                grad_out, window, frames_shape, hop, start, out_len, is_complex
             )
             return grad_frames, None, None, None, None, None
-        batch = int(frames_shape[0])
-        n_frames = int(frames_shape[1])
-        n_fft = int(frames_shape[2])
-        win_segs = min(128, max(1, (batch * n_frames + 31) // 32))
-        grad_frames, grad_window, _inv_env, _partial = jt.code(
-            [frames_shape, window.shape, (out_len,), (win_segs, n_fft)],
-            ["float32", "float32", "float32", "float32"],
-            [grad_out, frames, window, out],
-            cuda_header=_HEADER,
-            cuda_src=_BWD_COMPLEX_SRC if is_complex else _BWD_REAL_SRC,
-            data={"hop": hop, "start": start},
+        grad_frames, grad_window = _IstftOverlapAddCudaBwd.apply(
+            grad_out, frames, window, out.detach(), frames_shape, hop, start, out_len, is_complex
         )
         return grad_frames, grad_window, None, None, None, None
 

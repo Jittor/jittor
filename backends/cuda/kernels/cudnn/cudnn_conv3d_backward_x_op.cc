@@ -324,6 +324,56 @@ void CudnnConv3dBackwardXOp::jit_run() {
                 best_algo_idx=i;
                 break;
         }
+#ifndef IS_ROCM
+        if (best_algo_idx == -1 && xformat != "ncdhw") {
+            // Legacy cuDNN lacks some channels-last 3D kernels (e.g. float64
+            // NDHWC backward-data). Transform via contiguous NCDHW scratch.
+            int ncdhwStrideX[5] = {xc*xd*xh*xw, xd*xh*xw, xh*xw, xw, 1};
+            int ncdhwStrideY[5] = {yc*yd*yh*yw, yd*yh*yw, yh*yw, yw, 1};
+            CudnnTensorDescriptor cudnnIdescNc, cudnnOdescNc;
+            checkCudaErrors(cudnnSetTensorNdDescriptor(
+                cudnnIdescNc, getDataType<Tx>(), 5, dimX, ncdhwStrideX));
+            checkCudaErrors(cudnnSetTensorNdDescriptor(
+                cudnnOdescNc, getDataType<Ty>(), 5, dimY, ncdhwStrideY));
+            checkCudaErrors(cudnnGetConvolutionBackwardDataAlgorithm_v7(
+                handle_, cudnnFdesc, cudnnOdescNc, cudnnConvDesc, cudnnIdescNc,
+                num_algos, &perf_count, perf_results));
+            for (int i = 0; i < perf_count; i++) {
+                if (perf_results[i].status == CUDNN_STATUS_SUCCESS
+                    && (!deterministic || perf_results[i].determinism == CUDNN_DETERMINISTIC)) {
+                    best_algo_idx = i;
+                    break;
+                }
+            }
+            if (best_algo_idx != -1) {
+                cudnnConvolutionBwdDataAlgo_t nc_algo = perf_results[best_algo_idx].algo;
+                size_t nc_ws_size = 0;
+                checkCudaErrors(cudnnGetConvolutionBackwardDataWorkspaceSize(
+                    handle_, cudnnFdesc, cudnnOdescNc, cudnnConvDesc, cudnnIdescNc,
+                    nc_algo, &nc_ws_size));
+                CudnnWorkspace y_nc((size_t)y->num * sizeof(Ty));
+                CudnnWorkspace x_nc((size_t)x->num * sizeof(Tx));
+                CudnnWorkspace workSpaceNc(nc_ws_size);
+                CudnnScalingType<Ty> alpha_y = 1, beta_y = 0;
+                CudnnScalingType<Tx> alpha_x = 1, beta_x = 0;
+                checkCudaErrors(cudnnTransformTensor(
+                    handle_, (void*)(&alpha_y), cudnnOdesc, y->ptr<Ty>(),
+                    (void*)(&beta_y), cudnnOdescNc, y_nc.ptr));
+                checkCudaErrors(cudnnConvolutionBackwardData(
+                    handle_, (void*)(&alpha_y),
+                    cudnnFdesc, w->ptr<Tw>(),
+                    cudnnOdescNc, y_nc.ptr,
+                    cudnnConvDesc, nc_algo,
+                    workSpaceNc.ptr, workSpaceNc.size,
+                    (void*)(&beta_y),
+                    cudnnIdescNc, x_nc.ptr));
+                checkCudaErrors(cudnnTransformTensor(
+                    handle_, (void*)(&alpha_x), cudnnIdescNc, x_nc.ptr,
+                    (void*)(&beta_x), cudnnIdesc, x->ptr<Tx>()));
+                return;
+            }
+        }
+#endif
         ASSERT(best_algo_idx!=-1);
         algo=perf_results[best_algo_idx].algo;
         if (cache_algo) {

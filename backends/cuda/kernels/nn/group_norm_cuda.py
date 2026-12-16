@@ -85,6 +85,105 @@ _ACTIVATIONS = {
 }
 
 
+def _group_norm_double_backward(
+    grad_y, x, weight, bias, batch, channels, spatial, num_groups, eps, act,
+    weight_val, bias_val, gg_x, gg_w, gg_b, input_mask, nhwc=False,
+):
+    """Exact second-order VJP for GroupNorm (+ optional SiLU) backward.
+
+    Only invoked when a caller differentiates through the first-order backward;
+    first-order forward and backward remain on the fast CUDA kernels.
+    """
+    has_weight = weight_val is None
+    has_bias = bias_val is None
+    if gg_x is None and gg_w is None and gg_b is None:
+        return (None, None, None, None, None, None)
+
+    cpg = channels // num_groups
+    go_in = grad_y.permute(0, 3, 1, 2) if nhwc else grad_y
+    x_in = x.permute(0, 3, 1, 2) if nhwc else x
+    gg_x_in = gg_x.permute(0, 3, 1, 2) if (nhwc and gg_x is not None) else gg_x
+
+    go_p = go_in.detach().float32()
+    x_p = x_in.detach().float32()
+    w_p = weight.detach().float32() if has_weight else None
+    b_p = bias.detach().float32() if has_bias else None
+
+    dep_go = True
+    dep_x = (gg_x is not None) or (gg_w is not None) or (act != "" and gg_b is not None)
+    dep_w = has_weight and ((gg_x is not None) or (act != "" and (gg_w is not None or gg_b is not None)))
+    dep_b = has_bias and (act != "")
+
+    targets = []
+    target_slots = []
+    if dep_go and input_mask[0] >= 0:
+        go_p = go_p.start_grad()
+        targets.append(go_p)
+        target_slots.append(0)
+    if dep_x and input_mask[1] >= 0:
+        x_p = x_p.start_grad()
+        targets.append(x_p)
+        target_slots.append(1)
+    if dep_w and input_mask[2] >= 0:
+        w_p = w_p.start_grad()
+        targets.append(w_p)
+        target_slots.append(2)
+    if dep_b and input_mask[3] >= 0:
+        b_p = b_p.start_grad()
+        targets.append(b_p)
+        target_slots.append(3)
+    if not targets:
+        return (None, None, None, None, None, None)
+
+    x_g = x_p.reshape((batch, num_groups, cpg, spatial))
+    mean = x_g.mean(dims=[2, 3], keepdims=True)
+    dx = x_g - mean
+    var = (dx * dx).mean(dims=[2, 3], keepdims=True)
+    rstd = jt.rsqrt(var + float(eps))
+    xhat = dx * rstd
+    w_g = w_p.reshape((1, num_groups, cpg, 1)) if has_weight else float(weight_val)
+    b_g = b_p.reshape((1, num_groups, cpg, 1)) if has_bias else float(bias_val)
+    go_g = go_p.reshape((batch, num_groups, cpg, spatial))
+    if act == "silu":
+        z = xhat * w_g + b_g
+        sig = jt.sigmoid(z)
+        dz = go_g * (sig * (1.0 + z * (1.0 - sig)))
+    else:
+        dz = go_g
+
+    loss = None
+    if gg_x_in is not None:
+        g_hat = dz * w_g
+        mean_g = g_hat.mean(dims=[2, 3], keepdims=True)
+        mean_gx = (g_hat * xhat).mean(dims=[2, 3], keepdims=True)
+        gx_g = rstd * (g_hat - mean_g - xhat * mean_gx)
+        term = (gx_g * gg_x_in.float32().reshape((batch, num_groups, cpg, spatial))).sum()
+        loss = term if loss is None else (loss + term)
+    if has_weight and gg_w is not None:
+        gw_f = (dz * xhat).sum(dims=[0, 3]).reshape((channels,))
+        term = (gw_f * gg_w.float32().reshape((channels,))).sum()
+        loss = term if loss is None else (loss + term)
+    if has_bias and gg_b is not None:
+        gb_f = dz.sum(dims=[0, 3]).reshape((channels,))
+        term = (gb_f * gg_b.float32().reshape((channels,))).sum()
+        loss = term if loss is None else (loss + term)
+
+    if loss is None:
+        return (None, None, None, None, None, None)
+
+    raw_grads = jt.grad(loss, targets)
+    out = [None, None, None, None, None, None]
+    orig_inputs = (grad_y, x, weight, bias)
+    for slot, g in zip(target_slots, raw_grads):
+        if nhwc and slot in (0, 1):
+            g = g.permute(0, 2, 3, 1)
+        orig = orig_inputs[slot]
+        if g.dtype != orig.dtype:
+            g = g.cast(orig.dtype)
+        out[slot] = g
+    return tuple(out)
+
+
 def _group_norm_cuda_cls(
     shape, num_groups, eps, vector=1, act="", dtype="float32",
     weight_val=None, bias_val=None,
@@ -173,13 +272,21 @@ def _group_norm_cuda_cls_by_dims(
     bwd_partial_idx = 1 + int(has_weight) + int(has_bias)
     bwd_coef_idx = bwd_partial_idx + 1
 
+    def _grid_blocks(items):
+        return max(1, min(-(-items // _THREADS), 65535 * 8))
+
+    def _idx_type(items, blocks):
+        # Grid-stride `i += stride` must not overflow signed 32-bit int.
+        return "int" if (items + blocks * _THREADS) < (1 << 31) else "long long"
+
     # For an item i of the tensor: its (sample, group) row and its channel.
     def _locate(width):
         items = total // width
-        idx_t = "int" if items < (1 << 31) else "long long"
+        idx_t = _idx_type(items, _grid_blocks(items))
+        sfx = "LL" if idx_t == "long long" else ""
         gplane = group_size // width
         return f"""
-        {idx_t} row = i / {gplane};
+        {idx_t} row = i / {gplane}{sfx};
         int channel = c;
         """
 
@@ -187,9 +294,12 @@ def _group_norm_cuda_cls_by_dims(
         return _locate(width) + text
 
     apply_scalar = body(1, f"""
-        float k = static_cast<float>(rstd[row]) * {w_expr};
-        float b = {b_expr} - static_cast<float>(mean[row]) * k;
-        y[i] = out0_type(jt_gn_act(static_cast<float>(x[i]) * k + b));
+        float m = static_cast<float>(mean[row]);
+        float r = static_cast<float>(rstd[row]);
+        float w = {w_expr};
+        float b = {b_expr};
+        float xhat = (static_cast<float>(x[i]) - m) * r;
+        y[i] = out0_type(jt_gn_act(xhat * w + b));
     """)
     u2f = "jt_gn_u32_to_f2_fp16" if dtype == "float16" else "jt_gn_u32_to_f2_bf16"
     f2u = "jt_gn_f2_to_u32_fp16" if dtype == "float16" else "jt_gn_f2_to_u32_bf16"
@@ -197,27 +307,25 @@ def _group_norm_cuda_cls_by_dims(
         vec_t = "uint4"
         vec_bytes = 16
         apply_vec = body(8, f"""
-        float k = rstd[row] * {w_expr};
-        float b = {b_expr} - mean[row] * k;
+        float m = mean[row], r = rstd[row], w = {w_expr}, b = {b_expr};
         uint4 raw = reinterpret_cast<const uint4*>(x)[i];
         float2 p0 = {u2f}(raw.x), p1 = {u2f}(raw.y), p2 = {u2f}(raw.z), p3 = {u2f}(raw.w);
         uint4 out_raw;
-        out_raw.x = {f2u}(jt_gn_act(p0.x * k + b), jt_gn_act(p0.y * k + b));
-        out_raw.y = {f2u}(jt_gn_act(p1.x * k + b), jt_gn_act(p1.y * k + b));
-        out_raw.z = {f2u}(jt_gn_act(p2.x * k + b), jt_gn_act(p2.y * k + b));
-        out_raw.w = {f2u}(jt_gn_act(p3.x * k + b), jt_gn_act(p3.y * k + b));
+        out_raw.x = {f2u}(jt_gn_act(((p0.x - m) * r) * w + b), jt_gn_act(((p0.y - m) * r) * w + b));
+        out_raw.y = {f2u}(jt_gn_act(((p1.x - m) * r) * w + b), jt_gn_act(((p1.y - m) * r) * w + b));
+        out_raw.z = {f2u}(jt_gn_act(((p2.x - m) * r) * w + b), jt_gn_act(((p2.y - m) * r) * w + b));
+        out_raw.w = {f2u}(jt_gn_act(((p3.x - m) * r) * w + b), jt_gn_act(((p3.y - m) * r) * w + b));
         reinterpret_cast<uint4*>(y)[i] = out_raw;
         """)
     else:
         vec_t = "float4"
         vec_bytes = 16
         apply_vec = body(4, f"""
-        float k = rstd[row] * {w_expr};
-        float b = {b_expr} - mean[row] * k;
+        float m = mean[row], r = rstd[row], w = {w_expr}, b = {b_expr};
         float4 v = reinterpret_cast<const float4*>(x)[i];
         reinterpret_cast<float4*>(y)[i] = make_float4(
-            jt_gn_act(v.x * k + b), jt_gn_act(v.y * k + b),
-            jt_gn_act(v.z * k + b), jt_gn_act(v.w * k + b));
+            jt_gn_act(((v.x - m) * r) * w + b), jt_gn_act(((v.y - m) * r) * w + b),
+            jt_gn_act(((v.z - m) * r) * w + b), jt_gn_act(((v.w - m) * r) * w + b));
         """)
 
     grad_scalar = body(1, f"""
@@ -387,34 +495,36 @@ def _group_norm_cuda_cls_by_dims(
 
     def _nchw_apply_kernels():
         items_s = total
-        idx_s = "int" if items_s < (1 << 31) else "long long"
+        b_s = _grid_blocks(items_s)
+        idx_s = _idx_type(items_s, b_s)
+        sfx_s = "LL" if idx_s == "long long" else ""
         k_scalar = f"""
         __global__ static void group_norm_apply({fwd_apply_sig}) {{
             {idx_s} stride = ({idx_s})gridDim.x * blockDim.x;
             for ({idx_s} i = ({idx_s})blockIdx.x * blockDim.x + threadIdx.x;
-                    i < ({idx_s}){items_s}; i += stride) {{
-                int c = (int)((i / {spatial}) % {channels});
+                    i < {items_s}{sfx_s}; i += stride) {{
+                int c = (int)((i / {spatial}{sfx_s}) % {channels});
                 {apply_scalar}
             }}
         }}
         """
-        b_s = max(1, min(-(-total // _THREADS), 65535 * 8))
         if vector == 1:
             return k_scalar, f"group_norm_apply<<<{b_s}, {_THREADS}>>>({fwd_apply_call});"
         items_v = total // vector
-        idx_v = "int" if items_v < (1 << 31) else "long long"
+        b_v = _grid_blocks(items_v)
+        idx_v = _idx_type(items_v, b_v)
+        sfx_v = "LL" if idx_v == "long long" else ""
         plane_v = spatial // vector
         k_vec = f"""
         __global__ static void group_norm_apply_vec({fwd_apply_sig}) {{
             {idx_v} stride = ({idx_v})gridDim.x * blockDim.x;
             for ({idx_v} i = ({idx_v})blockIdx.x * blockDim.x + threadIdx.x;
-                    i < ({idx_v}){items_v}; i += stride) {{
-                int c = (int)((i / {plane_v}) % {channels});
+                    i < {items_v}{sfx_v}; i += stride) {{
+                int c = (int)((i / {plane_v}{sfx_v}) % {channels});
                 {apply_vec}
             }}
         }}
         """
-        b_v = max(1, min(-(-items_v // _THREADS), 65535 * 8))
         launch_str = (
             f"if ((((size_t)in0_p | (size_t)out0_p) & {vec_bytes - 1}) == 0) "
             f"group_norm_apply_vec<<<{b_v}, {_THREADS}>>>({fwd_apply_call});\n"
@@ -440,34 +550,36 @@ def _group_norm_cuda_cls_by_dims(
         call = ", ".join(bwd_call)
 
         items_s = total
-        idx_s = "int" if items_s < (1 << 31) else "long long"
+        b_s = _grid_blocks(items_s)
+        idx_s = _idx_type(items_s, b_s)
+        sfx_s = "LL" if idx_s == "long long" else ""
         k_scalar = f"""
         __global__ static void group_norm_backward_apply({sig}) {{
             {idx_s} stride = ({idx_s})gridDim.x * blockDim.x;
             for ({idx_s} i = ({idx_s})blockIdx.x * blockDim.x + threadIdx.x;
-                    i < ({idx_s}){items_s}; i += stride) {{
-                int c = (int)((i / {spatial}) % {channels});
+                    i < {items_s}{sfx_s}; i += stride) {{
+                int c = (int)((i / {spatial}{sfx_s}) % {channels});
                 {grad_scalar}
             }}
         }}
         """
-        b_s = max(1, min(-(-total // _THREADS), 65535 * 8))
         if bwd_vector == 1:
             return k_scalar, f"group_norm_backward_apply<<<{b_s}, {_THREADS}>>>({call});"
         items_v = total // bwd_vector
-        idx_v = "int" if items_v < (1 << 31) else "long long"
+        b_v = _grid_blocks(items_v)
+        idx_v = _idx_type(items_v, b_v)
+        sfx_v = "LL" if idx_v == "long long" else ""
         plane_v = spatial // bwd_vector
         k_vec = f"""
         __global__ static void group_norm_backward_apply_vec({sig}) {{
             {idx_v} stride = ({idx_v})gridDim.x * blockDim.x;
             for ({idx_v} i = ({idx_v})blockIdx.x * blockDim.x + threadIdx.x;
-                    i < ({idx_v}){items_v}; i += stride) {{
-                int c = (int)((i / {plane_v}) % {channels});
+                    i < {items_v}{sfx_v}; i += stride) {{
+                int c = (int)((i / {plane_v}{sfx_v}) % {channels});
                 {grad_vec}
             }}
         }}
         """
-        b_v = max(1, min(-(-items_v // _THREADS), 65535 * 8))
         launch_str = (
             f"if ((((size_t)in0_p | (size_t)in1_p | (size_t)out0_p) & 15) == 0) "
             f"group_norm_backward_apply_vec<<<{b_v}, {_THREADS}>>>({call});\n"
@@ -610,10 +722,10 @@ def _group_norm_cuda_cls_by_dims(
                     typedef cub::BlockReduce<JtBnWelford, {_THREADS}> BlockReduce;
                     __shared__ typename BlockReduce::TempStorage storage;
                     int row = blockIdx.x;
-                    long long begin = (long long)blockIdx.y * {per_row_segment};
-                    long long end = begin + {per_row_segment};
-                    if (end > {group_size}) end = {group_size};
-                    const long long base = (long long)row * {group_size};
+                    long long begin = (long long)blockIdx.y * {per_row_segment}LL;
+                    long long end = begin + {per_row_segment}LL;
+                    if (end > {group_size}LL) end = {group_size}LL;
+                    const long long base = (long long)row * {group_size}LL;
                     JtBnWelford local{{0.0f, 0.0f, 0.0f}};
                     {stats_body}
                     JtBnWelford total = BlockReduce(storage).Reduce(local, JtBnWelfordSum());
@@ -680,6 +792,48 @@ def _group_norm_cuda_cls_by_dims(
                 CHECK(0 == cudaGetLastError());
                 """
 
+    class GroupNormCUDABwd(jt.Function):
+        def execute(self, grad_y, x, weight, bias, mean, rstd):
+            bwd_inputs = [grad_y, x, mean, rstd]
+            out_shapes = [grad_y.shape]
+            out_dtypes = [grad_y.dtype]
+            if has_weight:
+                bwd_inputs.append(weight)
+                out_shapes.append(weight.shape)
+                out_dtypes.append(weight.dtype)
+            if has_bias:
+                bwd_inputs.append(bias)
+                out_shapes.append(bias.shape)
+                out_dtypes.append(bias.dtype)
+            out_shapes.extend([(2 * plane_parts,), (2 * rows,)])
+            out_dtypes.extend(["float32", "float32"])
+            outs = jt.code(
+                out_shapes,
+                out_dtypes,
+                bwd_inputs,
+                cuda_header=header,
+                cuda_src=backward_src,
+            )
+            self.saved = grad_y, x, weight, bias
+            n_active = 1 + int(has_weight) + int(has_bias)
+            if n_active == 1:
+                return outs[0]
+            return tuple(outs[:n_active])
+
+        def grad(self, *gg_outs):
+            grad_y, x, weight, bias = self.saved
+            gg_x = gg_outs[0]
+            idx = 1
+            gg_w = gg_outs[idx] if has_weight else None
+            if has_weight:
+                idx += 1
+            gg_b = gg_outs[idx] if has_bias else None
+            return _group_norm_double_backward(
+                grad_y, x, weight, bias, batch, channels, spatial, num_groups,
+                eps, act, weight_val, bias_val, gg_x, gg_w, gg_b, self.input_mask,
+                nhwc=False,
+            )
+
     class GroupNormCUDA(jt.Function):
         def execute(self, x, weight, bias):
             # Only the two per-group statistics are carried to the backward,
@@ -709,37 +863,18 @@ def _group_norm_cuda_cls_by_dims(
             x, mean, rstd, weight, bias = self.saved
             if _dtype_name(grad_y.dtype) != dtype:
                 grad_y = grad_y.cast(dtype)
-            bwd_inputs = [grad_y, x, mean, rstd]
-            out_shapes = [grad_y.shape]
-            out_dtypes = [grad_y.dtype]
-            if has_weight:
-                bwd_inputs.append(weight)
-                out_shapes.append(weight.shape)
-                out_dtypes.append(weight.dtype)
-            if has_bias:
-                bwd_inputs.append(bias)
-                out_shapes.append(bias.shape)
-                out_dtypes.append(bias.dtype)
-            out_shapes.extend([(2 * plane_parts,), (2 * rows,)])
-            out_dtypes.extend(["float32", "float32"])
-            outs = jt.code(
-                out_shapes,
-                out_dtypes,
-                bwd_inputs,
-                cuda_header=header,
-                cuda_src=backward_src,
+            res = GroupNormCUDABwd.apply(
+                grad_y, x, weight, bias, mean.detach(), rstd.detach(),
             )
-            grad_x = outs[0]
+            n_active = 1 + int(has_weight) + int(has_bias)
+            if n_active == 1:
+                return res, None, None
+            grad_x = res[0]
             idx = 1
+            grad_weight = res[idx] if has_weight else None
             if has_weight:
-                grad_weight = outs[idx]
                 idx += 1
-            else:
-                grad_weight = None
-            if has_bias:
-                grad_bias = outs[idx]
-            else:
-                grad_bias = None
+            grad_bias = res[idx] if has_bias else None
             return grad_x, grad_weight, grad_bias
 
     return GroupNormCUDA
@@ -823,15 +958,16 @@ def _emit_nhwc_vec_kernels(suffix, elem_bytes, plan, batch, spatial, channels,
             float2 p0 = jt_gn_u32_to_f2(x, in_raw.x), p1 = jt_gn_u32_to_f2(x, in_raw.y);
             float2 p2 = jt_gn_u32_to_f2(x, in_raw.z), p3 = jt_gn_u32_to_f2(x, in_raw.w);
             uint4 out_raw;
-            out_raw.x = jt_gn_f2_to_u32(y, jt_gn_act(p0.x * K0 + B0), jt_gn_act(p0.y * K1 + B1));
-            out_raw.y = jt_gn_f2_to_u32(y, jt_gn_act(p1.x * K2 + B2), jt_gn_act(p1.y * K3 + B3));
-            out_raw.z = jt_gn_f2_to_u32(y, jt_gn_act(p2.x * K4 + B4), jt_gn_act(p2.y * K5 + B5));
-            out_raw.w = jt_gn_f2_to_u32(y, jt_gn_act(p3.x * K6 + B6), jt_gn_act(p3.y * K7 + B7));
+            out_raw.x = jt_gn_f2_to_u32(y, jt_gn_act(((p0.x - M0) * R0) * W0 + B0), jt_gn_act(((p0.y - M1) * R1) * W1 + B1));
+            out_raw.y = jt_gn_f2_to_u32(y, jt_gn_act(((p1.x - M2) * R2) * W2 + B2), jt_gn_act(((p1.y - M3) * R3) * W3 + B3));
+            out_raw.z = jt_gn_f2_to_u32(y, jt_gn_act(((p2.x - M4) * R4) * W4 + B4), jt_gn_act(((p2.y - M5) * R5) * W5 + B5));
+            out_raw.w = jt_gn_f2_to_u32(y, jt_gn_act(((p3.x - M6) * R6) * W6 + B6), jt_gn_act(((p3.y - M7) * R7) * W7 + B7));
             *reinterpret_cast<uint4*>(y + off) = out_raw;
         """
         kb_init = "\n".join(
-            f"        float K{k} = rstd[sample * {num_groups} + (c0 + {k}) / {channels_per_group}] * static_cast<float>(weight[c0 + {k}]);\n"
-            f"        float B{k} = static_cast<float>(bias[c0 + {k}]) - mean[sample * {num_groups} + (c0 + {k}) / {channels_per_group}] * K{k};"
+            f"        float M{k} = mean[sample * {num_groups} + (c0 + {k}) / {channels_per_group}], "
+            f"R{k} = rstd[sample * {num_groups} + (c0 + {k}) / {channels_per_group}], "
+            f"W{k} = static_cast<float>(weight[c0 + {k}]), B{k} = static_cast<float>(bias[c0 + {k}]);"
             for k in range(8)
         )
     elif elem_bytes == 2 and vec == 4:
@@ -844,13 +980,14 @@ def _emit_nhwc_vec_kernels(suffix, elem_bytes, plan, batch, spatial, channels,
             uint2 in_raw = *reinterpret_cast<const uint2*>(x + off);
             float2 p0 = jt_gn_u32_to_f2(x, in_raw.x), p1 = jt_gn_u32_to_f2(x, in_raw.y);
             uint2 out_raw;
-            out_raw.x = jt_gn_f2_to_u32(y, jt_gn_act(p0.x * K0 + B0), jt_gn_act(p0.y * K1 + B1));
-            out_raw.y = jt_gn_f2_to_u32(y, jt_gn_act(p1.x * K2 + B2), jt_gn_act(p1.y * K3 + B3));
+            out_raw.x = jt_gn_f2_to_u32(y, jt_gn_act(((p0.x - M0) * R0) * W0 + B0), jt_gn_act(((p0.y - M1) * R1) * W1 + B1));
+            out_raw.y = jt_gn_f2_to_u32(y, jt_gn_act(((p1.x - M2) * R2) * W2 + B2), jt_gn_act(((p1.y - M3) * R3) * W3 + B3));
             *reinterpret_cast<uint2*>(y + off) = out_raw;
         """
         kb_init = "\n".join(
-            f"        float K{k} = rstd[sample * {num_groups} + (c0 + {k}) / {channels_per_group}] * static_cast<float>(weight[c0 + {k}]);\n"
-            f"        float B{k} = static_cast<float>(bias[c0 + {k}]) - mean[sample * {num_groups} + (c0 + {k}) / {channels_per_group}] * K{k};"
+            f"        float M{k} = mean[sample * {num_groups} + (c0 + {k}) / {channels_per_group}], "
+            f"R{k} = rstd[sample * {num_groups} + (c0 + {k}) / {channels_per_group}], "
+            f"W{k} = static_cast<float>(weight[c0 + {k}]), B{k} = static_cast<float>(bias[c0 + {k}]);"
             for k in range(4)
         )
     else:
@@ -861,12 +998,13 @@ def _emit_nhwc_vec_kernels(suffix, elem_bytes, plan, batch, spatial, channels,
         apply_step = """
             float4 in_raw = *reinterpret_cast<const float4*>(x + off);
             *reinterpret_cast<float4*>(y + off) = make_float4(
-                jt_gn_act(in_raw.x * K0 + B0), jt_gn_act(in_raw.y * K1 + B1),
-                jt_gn_act(in_raw.z * K2 + B2), jt_gn_act(in_raw.w * K3 + B3));
+                jt_gn_act(((in_raw.x - M0) * R0) * W0 + B0), jt_gn_act(((in_raw.y - M1) * R1) * W1 + B1),
+                jt_gn_act(((in_raw.z - M2) * R2) * W2 + B2), jt_gn_act(((in_raw.w - M3) * R3) * W3 + B3));
         """
         kb_init = "\n".join(
-            f"        float K{k} = rstd[sample * {num_groups} + (c0 + {k}) / {channels_per_group}] * static_cast<float>(weight[c0 + {k}]);\n"
-            f"        float B{k} = static_cast<float>(bias[c0 + {k}]) - mean[sample * {num_groups} + (c0 + {k}) / {channels_per_group}] * K{k};"
+            f"        float M{k} = mean[sample * {num_groups} + (c0 + {k}) / {channels_per_group}], "
+            f"R{k} = rstd[sample * {num_groups} + (c0 + {k}) / {channels_per_group}], "
+            f"W{k} = static_cast<float>(weight[c0 + {k}]), B{k} = static_cast<float>(bias[c0 + {k}]);"
             for k in range(4)
         )
 
@@ -999,8 +1137,9 @@ def _emit_nhwc_vec_kernels(suffix, elem_bytes, plan, batch, spatial, channels,
     apply_blocks_y = max(1, min(-(-spatial // ty_dim), max(1, 2048 // max(1, batch * tiles))))
     if segments == 1:
         kb_fused = "\n".join(
-            f"        float K{k} = s_rstd[(tx * {vec} + {k}) / {channels_per_group}] * static_cast<float>(weight[c0 + {k}]);\n"
-            f"        float B{k} = static_cast<float>(bias[c0 + {k}]) - s_mean[(tx * {vec} + {k}) / {channels_per_group}] * K{k};"
+            f"        float M{k} = s_mean[(tx * {vec} + {k}) / {channels_per_group}], "
+            f"R{k} = s_rstd[(tx * {vec} + {k}) / {channels_per_group}], "
+            f"W{k} = static_cast<float>(weight[c0 + {k}]), B{k} = static_cast<float>(bias[c0 + {k}]);"
             for k in range(vec)
         )
         kernels = f"""
@@ -1094,8 +1233,8 @@ def _emit_nhwc_vec_kernels(suffix, elem_bytes, plan, batch, spatial, channels,
         const int c0 = tile * {tile_c} + tx * {vec};
 {kb_init}
         const long long base = (long long)sample * {spatial} * {channels} + c0;
-        const int stride = gridDim.y * {ty_dim};
-        for (int p = blockIdx.y * {ty_dim} + ty; p < {spatial}; p += stride) {{
+        const long long stride = (long long)gridDim.y * {ty_dim};
+        for (long long p = (long long)blockIdx.y * {ty_dim} + ty; p < {spatial}LL; p += stride) {{
             const long long off = base + (long long)p * {channels};
             {apply_step}
         }}
@@ -1215,9 +1354,8 @@ def _group_norm_nhwc_source(shape, num_groups, eps, act=""):
             int channel = (int)(i % {channels});
             long long row = (i / ((long long){spatial} * {channels})) * {num_groups}
                 + channel / {channels_per_group};
-            float k = rstd[row] * static_cast<float>(weight[channel]);
-            float b = static_cast<float>(bias[channel]) - mean[row] * k;
-            y[i] = out0_type(jt_gn_act(static_cast<float>(x[i]) * k + b));
+            float xhat = (static_cast<float>(x[i]) - mean[row]) * rstd[row];
+            y[i] = out0_type(jt_gn_act(xhat * static_cast<float>(weight[channel]) + static_cast<float>(bias[channel])));
         }}
     }}
     """
@@ -1368,25 +1506,7 @@ def _group_norm_nhwc_training_cls(shape, num_groups, eps, act=""):
     tx, ty, tiles, segments, parts, rows, group_size, total, spatial, cpg = dims
     elementwise_blocks = max(1, min(-(-(total // 4) // _THREADS), 65535 * 8))
 
-    class GroupNormNHWC(jt.Function):
-        def execute(self, x, weight, bias):
-            y, mean, rstd, _ = jt.code(
-                [x.shape, (rows,), (rows,), (fwd_parts,)],
-                [x.dtype, "float32", "float32", "float32"],
-                [x, weight, bias], cuda_header=fwd_header, cuda_src=fwd_src)
-            self.saved = x, mean, rstd, weight, bias
-            return y
-
-        def grad(self, grad_y):
-            x, mean, rstd, weight, bias = self.saved
-            if not grad_y._storage_is_contiguous() or grad_y._storage_offset():
-                grad_y = grad_y.clone()
-            grad_x, grad_weight, grad_bias, _, _ = jt.code(
-                [grad_y.shape, weight.shape, weight.shape, (2 * parts,), (2 * rows,)],
-                [grad_y.dtype, weight.dtype, weight.dtype, "float32", "float32"],
-                [grad_y, x, mean, rstd, weight, bias],
-                cuda_header=header,
-                cuda_src=f"""
+    nhwc_bwd_src = f"""
                 {sums}
                 __global__ static void group_norm_nhwc_backward_finish(
                         const float* partial, const in4_type* weight,
@@ -1448,9 +1568,44 @@ def _group_norm_nhwc_training_cls(shape, num_groups, eps, act=""):
                 group_norm_nhwc_backward_apply<<<{elementwise_blocks}, {_THREADS}>>>(
                     in0_p, in1_p, in2_p, in3_p, in4_p, in5_p, out4_p, out0_p);
                 CHECK(0 == cudaGetLastError());
-                """,
+                """
+
+    class GroupNormNHWCBwd(jt.Function):
+        def execute(self, grad_y, x, weight, bias, mean, rstd):
+            grad_x, grad_weight, grad_bias, _, _ = jt.code(
+                [grad_y.shape, weight.shape, weight.shape, (2 * parts,), (2 * rows,)],
+                [grad_y.dtype, weight.dtype, weight.dtype, "float32", "float32"],
+                [grad_y, x, mean, rstd, weight, bias],
+                cuda_header=header,
+                cuda_src=nhwc_bwd_src,
             )
+            self.saved = grad_y, x, weight, bias
             return grad_x, grad_weight, grad_bias
+
+        def grad(self, gg_x, gg_w, gg_b):
+            grad_y, x, weight, bias = self.saved
+            return _group_norm_double_backward(
+                grad_y, x, weight, bias, batch, channels, spatial, num_groups,
+                eps, act, None, None, gg_x, gg_w, gg_b, self.input_mask,
+                nhwc=True,
+            )
+
+    class GroupNormNHWC(jt.Function):
+        def execute(self, x, weight, bias):
+            y, mean, rstd, _ = jt.code(
+                [x.shape, (rows,), (rows,), (fwd_parts,)],
+                [x.dtype, "float32", "float32", "float32"],
+                [x, weight, bias], cuda_header=fwd_header, cuda_src=fwd_src)
+            self.saved = x, mean, rstd, weight, bias
+            return y
+
+        def grad(self, grad_y):
+            x, mean, rstd, weight, bias = self.saved
+            if not grad_y._storage_is_contiguous() or grad_y._storage_offset():
+                grad_y = grad_y.clone()
+            return GroupNormNHWCBwd.apply(
+                grad_y, x, weight, bias, mean.detach(), rstd.detach(),
+            )
 
     return GroupNormNHWC
 

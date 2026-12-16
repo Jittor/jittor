@@ -173,6 +173,122 @@ class TestGroupNormNDCuda(unittest.TestCase):
             self.assertLessEqual(peak_fast, peak_generic)
 
 
+    def test_constant_input_affine_bias_no_cancellation(self):
+        cases = (
+            ("float32", (2, 4, 7), 1000.0, 1e-6),
+            ("float32", (2, 4, 7), 100000.0, 1e-6),
+            ("float16", (2, 4, 8), 1024.0, 1e-4),
+            ("bfloat16", (2, 4, 8), 1024.0, 1e-4),
+            ("float32", (1, 4, 2, 4, 4), 1000.0, 1e-6),
+        )
+        for dt, shape, val, tol in cases:
+            with self.subTest(dtype=dt, shape=shape, val=val):
+                with jt.flag_scope(use_cuda=1):
+                    x = jt.array(np.full(shape, val, dtype="float32")).cast(dt)
+                    w = jt.ones((shape[1],)).cast(dt)
+                    b = jt.full((shape[1],), 0.01).cast(dt)
+                    y = nn.group_norm(x, 2, w, b, 1e-5).float32().numpy()
+                    want = float(b[0].float32().numpy())
+                    self.assertLessEqual(float(np.max(np.abs(y - want))), tol)
+        # Also verify 4D NHWC channels-last path has no affine bias cancellation.
+        with jt.flag_scope(use_cuda=1):
+            x_nhwc = jt.array(np.full((1, 4, 4, 8), 1000.0, dtype="float32"))
+            x_view = x_nhwc.transpose(0, 3, 1, 2)
+            w = jt.ones((8,))
+            b = jt.full((8,), 0.01)
+            y_nhwc = nn.group_norm(x_view, 2, w, b, 1e-5).float32().numpy()
+            self.assertLessEqual(float(np.max(np.abs(y_nhwc - 0.01))), 1e-6)
+
+    def test_nd_second_derivatives_match_cpu(self):
+        rng = np.random.RandomState(109)
+        cases = (
+            ("3d_no_wb", (2, 4, 5), 2, False, False, False),
+            ("3d_wb", (2, 4, 5), 2, True, True, False),
+            ("4d_wb_silu", (2, 8, 4, 4), 4, True, True, True),
+            ("5d_wb_silu", (2, 8, 3, 4, 4), 4, True, True, True),
+            ("5d_w_only", (2, 8, 3, 4, 4), 4, True, False, True),
+            ("5d_b_only", (2, 8, 3, 4, 4), 4, False, True, True),
+        )
+        for label, shape, num_groups, has_w, has_b, silu in cases:
+            with self.subTest(case=label):
+                x_np = rng.randn(*shape).astype("float32")
+                w_np = rng.randn(shape[1]).astype("float32")
+                b_np = rng.randn(shape[1]).astype("float32")
+                c_np = rng.randn(*shape).astype("float32")
+                vx_np = rng.randn(*shape).astype("float32")
+                vw_np = rng.randn(shape[1]).astype("float32")
+                vb_np = rng.randn(shape[1]).astype("float32")
+
+                def run_hvp(use_cuda):
+                    with jt.flag_scope(use_cuda=use_cuda):
+                        x = jt.array(x_np).start_grad()
+                        w = jt.array(w_np).start_grad() if has_w else None
+                        b = jt.array(b_np).start_grad() if has_b else None
+                        y = nn.group_norm(x, num_groups, w, b, 1e-5)
+                        if silu:
+                            y = nn.silu(y)
+                        targets = [x] + ([w] if has_w else []) + ([b] if has_b else [])
+                        grads = jt.grad((y * jt.array(c_np)).sum(), targets)
+                        h_loss = (grads[0] * jt.array(vx_np)).sum()
+                        idx = 1
+                        if has_w:
+                            h_loss = h_loss + (grads[idx] * jt.array(vw_np)).sum()
+                            idx += 1
+                        if has_b:
+                            h_loss = h_loss + (grads[idx] * jt.array(vb_np)).sum()
+                        h_targets = [x] + ([w] if has_w else []) + ([b] if (has_b and silu) else [])
+                        hvps = jt.grad(h_loss, h_targets)
+                        return [h.numpy() for h in hvps]
+
+                cpu_h = run_hvp(0)
+                gpu_h = run_hvp(1)
+                self.assertGreater(float(np.max(np.abs(cpu_h[0]))), 1e-2)
+                for got, ref in zip(gpu_h, cpu_h):
+                    self.assertLessEqual(_rel_err(got, ref), 1e-4, label)
+
+        # Also verify 4D NHWC training path second derivatives.
+        x_np = rng.randn(2, 4, 4, 8).astype("float32")
+        w_np = rng.randn(8).astype("float32")
+        b_np = rng.randn(8).astype("float32")
+        c_np = rng.randn(2, 8, 4, 4).astype("float32")
+        vx_np = rng.randn(2, 4, 4, 8).astype("float32")
+        vw_np = rng.randn(8).astype("float32")
+        vb_np = rng.randn(8).astype("float32")
+
+        def run_nhwc_hvp(use_cuda):
+            with jt.flag_scope(use_cuda=use_cuda):
+                x_nhwc = jt.array(x_np).start_grad()
+                w = jt.array(w_np).start_grad()
+                b = jt.array(b_np).start_grad()
+                y = nn.silu(nn.group_norm(x_nhwc.transpose(0, 3, 1, 2), 4, w, b, 1e-5))
+                gx, gw, gb = jt.grad((y * jt.array(c_np)).sum(), [x_nhwc, w, b])
+                h_loss = (gx * jt.array(vx_np)).sum() + (gw * jt.array(vw_np)).sum() + (gb * jt.array(vb_np)).sum()
+                hx, hw, hb = jt.grad(h_loss, [x_nhwc, w, b])
+                return hx.numpy(), hw.numpy(), hb.numpy()
+
+        for got, ref in zip(run_nhwc_hvp(1), run_nhwc_hvp(0)):
+            self.assertLessEqual(_rel_err(got, ref), 1e-4, "nhwc_hvp")
+
+    def test_large_numel_grid_stride_no_overflow(self):
+        # Exercises total > 2**31 - stride (2,076,313,536 fp16 elems = ~4.15 GB input + 4.15 GB output).
+        total_ram = int(jt.get_mem_info().total_cuda_ram)
+        if total_ram < 12 * (1024 ** 3):
+            self.skipTest("needs >= 12 GiB CUDA memory for 2B-element fp16 tensor")
+        with jt.flag_scope(use_cuda=1):
+            jt.sync_all(True)
+            jt.gc()
+            x = jt.zeros((1, 64, 1023, 1023, 31), dtype="float16")
+            w = jt.ones((64,), dtype="float16")
+            b = jt.full((64,), 0.5, dtype="float16")
+            y = nn.group_norm(x, 8, w, b, 1e-5)
+            y.sync(True)
+            np.testing.assert_allclose(y[0, 0, 0, 0, :4].float32().numpy(), 0.5, atol=1e-3)
+            np.testing.assert_allclose(y[0, 63, 1022, 1022, -4:].float32().numpy(), 0.5, atol=1e-3)
+            del x, w, b, y
+            jt.sync_all(True)
+            jt.gc()
+
+
 @_test_preserve_policy(jt, "use_cuda", "cuda_allow_cudnn_tf32", "float32_cudnn_precision")
 @unittest.skipUnless(_HAS_CUDA, "CUDA required")
 @_test_capability.library_required("cudnn", backend=jt)
@@ -243,6 +359,31 @@ class TestConv3dBackendPlan(unittest.TestCase):
             cudnn.set_max_workspace_ratio(0.1)
             nn.conv3d(x, w, padding=1).sync()
             self.assertEqual(cudnn.cudnn_plan_cache_size(), 2)
+
+
+    def test_conv3d_fp64_ndhwc_fwd_and_backward(self):
+        rng = np.random.RandomState(47)
+        x_np = rng.randn(2, 4, 5, 6, 7).astype("float64")
+        w_np = rng.randn(6, 2, 3, 2, 3).astype("float64")
+        with jt.flag_scope(use_cuda=1, auto_convert_64_to_32=0):
+            x_nc = jt.array(x_np, dtype="float64").start_grad()
+            w_nc = jt.array(w_np, dtype="float64").start_grad()
+            y_nc = jt.cudnn.ops.cudnn_conv3d(x_nc, w_nc, 1, 2, 1, 1, 0, 2, 2, 1, 2, 2, "ncdhw")
+            c_np = rng.randn(*y_nc.shape).astype("float64")
+            gx_nc, gw_nc = jt.grad((y_nc * jt.array(c_np, dtype="float64")).sum(), [x_nc, w_nc])
+
+            x_nd = jt.array(x_np.transpose(0, 2, 3, 4, 1).copy(), dtype="float64").start_grad()
+            w_nd = jt.array(w_np, dtype="float64").start_grad()
+            y_nd = jt.cudnn.ops.cudnn_conv3d(x_nd, w_nd, 1, 2, 1, 1, 0, 2, 2, 1, 2, 2, "ndhwc")
+            c_nd = jt.array(c_np.transpose(0, 2, 3, 4, 1).copy(), dtype="float64")
+            gx_nd, gw_nd = jt.grad((y_nd * c_nd).sum(), [x_nd, w_nd])
+
+            self.assertEqual(str(y_nd.dtype), "float64")
+            self.assertEqual(str(gx_nd.dtype), "float64")
+            self.assertEqual(str(gw_nd.dtype), "float64")
+            np.testing.assert_allclose(y_nd.numpy().transpose(0, 4, 1, 2, 3), y_nc.numpy(), atol=1e-11, rtol=1e-11)
+            np.testing.assert_allclose(gx_nd.numpy().transpose(0, 4, 1, 2, 3), gx_nc.numpy(), atol=1e-11, rtol=1e-11)
+            np.testing.assert_allclose(gw_nd.numpy(), gw_nc.numpy(), atol=1e-11, rtol=1e-11)
 
 
 @unittest.skipUnless(_HAS_CUDA, "CUDA required")
@@ -327,6 +468,44 @@ class TestIstftCudaOverlapAdd(unittest.TestCase):
             self.assertLessEqual(peak(True), peak(False))
 
 
+    def test_istft_second_derivatives_frames_and_window(self):
+        rng = np.random.RandomState(83)
+        for is_complex in (False, True):
+            with self.subTest(is_complex=is_complex):
+                n_fft, hop, n_frames = 32, 8, 10
+                n_freq = n_fft if is_complex else (n_fft // 2 + 1)
+                sp_np = rng.randn(1, n_freq, n_frames, 2).astype("float32")
+                w_np = np.hanning(n_fft + 1)[:-1].astype("float32")
+                vs_np = rng.randn(*sp_np.shape).astype("float32")
+                vw_np = rng.randn(n_fft).astype("float32")
+
+                def run_hvp(use_cuda, win_first_order):
+                    with jt.flag_scope(use_cuda=use_cuda):
+                        sp = jt.array(sp_np).start_grad()
+                        w = jt.array(w_np).start_grad()
+                        y = jt.fft.istft(
+                            sp, n_fft=n_fft, hop_length=hop, window=w, center=True,
+                            onesided=not is_complex, return_complex=is_complex,
+                        )
+                        y_real = jt.nn.view_as_real(y) if is_complex else y
+                        c_np = np.random.RandomState(99).randn(*y_real.shape).astype("float32")
+                        if win_first_order:
+                            gs, gw = jt.grad((y_real * jt.array(c_np)).sum(), [sp, w])
+                            h_loss = (gs * jt.array(vs_np)).sum() + (gw * jt.array(vw_np)).sum()
+                            hs, hw = jt.grad(h_loss, [sp, w])
+                            return hs.numpy(), hw.numpy()
+                        (gs,) = jt.grad((y_real * jt.array(c_np)).sum(), [sp])
+                        (hw,) = jt.grad((gs * jt.array(vs_np)).sum(), [w])
+                        return (hw.numpy(),)
+
+                for win_first_order in (True, False):
+                    cpu_h = run_hvp(0, win_first_order)
+                    gpu_h = run_hvp(1, win_first_order)
+                    self.assertGreater(float(np.max(np.abs(cpu_h[-1]))), 1e-2)
+                    for got, ref in zip(gpu_h, cpu_h):
+                        self.assertLessEqual(_rel_err(got, ref), 1e-4, (is_complex, win_first_order))
+
+
 @unittest.skipUnless(_HAS_CUDA, "CUDA required")
 class TestPadNDCuda(unittest.TestCase):
     def tearDown(self):
@@ -376,14 +555,24 @@ class TestPadNDCuda(unittest.TestCase):
                 for lbl, g, r in zip(("y", "gx", "gdy"), got, ref):
                     self.assertLessEqual(_rel_err(g, r), tol, f"3D {mode} {dt} {lbl}")
 
-        for dt in ("int32", "int64"):
-            x_np = np.arange(2 * 3 * 16, dtype=dt).reshape(2, 3, 16)
-            for mode in ("constant", "replicate", "reflect", "circular"):
-                with jt.flag_scope(use_cuda=0):
-                    ref = nn.pad(jt.array(x_np), (4, 4), mode=mode, value=9).numpy()
-                with jt.flag_scope(use_cuda=1):
-                    got = nn.pad(jt.array(x_np), (4, 4), mode=mode, value=9).numpy()
-                np.testing.assert_array_equal(got, ref)
+        with jt.flag_scope(auto_convert_64_to_32=0):
+            for dt in ("int32", "int64"):
+                base = (1 << 45) if dt == "int64" else 0
+                x_np = (np.arange(2 * 3 * 16, dtype=dt) + base).reshape(2, 3, 16)
+                for mode in ("constant", "replicate", "reflect", "circular"):
+                    with jt.flag_scope(use_cuda=0):
+                        xc = jt.array(x_np, dtype=dt)
+                        self.assertEqual(str(xc.dtype), dt)
+                        ref = nn.pad(xc, (4, 4), mode=mode, value=9)
+                        self.assertEqual(str(ref.dtype), dt)
+                        ref_np = ref.numpy()
+                    with jt.flag_scope(use_cuda=1):
+                        xg = jt.array(x_np, dtype=dt)
+                        self.assertEqual(str(xg.dtype), dt)
+                        got = nn.pad(xg, (4, 4), mode=mode, value=9)
+                        self.assertEqual(str(got.dtype), dt)
+                        got_np = got.numpy()
+                    np.testing.assert_array_equal(got_np, ref_np)
 
     def test_pad_5d_all_modes_dtypes_and_double_grad(self):
         cases = (
@@ -436,14 +625,24 @@ class TestPadNDCuda(unittest.TestCase):
                 for lbl, g, r in zip(("y", "gx", "gdy"), got, ref):
                     self.assertLessEqual(_rel_err(g, r), tol, f"5D {mode} {dt} {lbl}")
 
-        for dt in ("int32", "int64"):
-            x_np = np.arange(2 * 3 * 4 * 5 * 6, dtype=dt).reshape(2, 3, 4, 5, 6)
-            for mode in ("constant", "replicate", "reflect", "circular"):
-                with jt.flag_scope(use_cuda=0):
-                    ref = nn.pad(jt.array(x_np), (1, 2, 1, 1, 2, 0), mode=mode, value=7).numpy()
-                with jt.flag_scope(use_cuda=1):
-                    got = nn.pad(jt.array(x_np), (1, 2, 1, 1, 2, 0), mode=mode, value=7).numpy()
-                np.testing.assert_array_equal(got, ref)
+        with jt.flag_scope(auto_convert_64_to_32=0):
+            for dt in ("int32", "int64"):
+                base = (1 << 45) if dt == "int64" else 0
+                x_np = (np.arange(2 * 3 * 4 * 5 * 6, dtype=dt) + base).reshape(2, 3, 4, 5, 6)
+                for mode in ("constant", "replicate", "reflect", "circular"):
+                    with jt.flag_scope(use_cuda=0):
+                        xc = jt.array(x_np, dtype=dt)
+                        self.assertEqual(str(xc.dtype), dt)
+                        ref = nn.pad(xc, (1, 2, 1, 1, 2, 0), mode=mode, value=7)
+                        self.assertEqual(str(ref.dtype), dt)
+                        ref_np = ref.numpy()
+                    with jt.flag_scope(use_cuda=1):
+                        xg = jt.array(x_np, dtype=dt)
+                        self.assertEqual(str(xg.dtype), dt)
+                        got = nn.pad(xg, (1, 2, 1, 1, 2, 0), mode=mode, value=7)
+                        self.assertEqual(str(got.dtype), dt)
+                        got_np = got.numpy()
+                    np.testing.assert_array_equal(got_np, ref_np)
 
 
 if __name__ == "__main__":

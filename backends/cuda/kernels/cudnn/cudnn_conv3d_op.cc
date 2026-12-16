@@ -327,6 +327,54 @@ void CudnnConv3dOp::jit_run() {
                 best_algo_idx=i;
                 break;
         }
+#ifndef IS_ROCM
+        if (best_algo_idx == -1 && xformat != "ncdhw") {
+            int ncdhwStrideX[5] = {xc*xd*xh*xw, xd*xh*xw, xh*xw, xw, 1};
+            int ncdhwStrideY[5] = {yc*yd*yh*yw, yd*yh*yw, yh*yw, yw, 1};
+            CudnnTensorDescriptor cudnnIdescNc, cudnnOdescNc;
+            checkCudaErrors(cudnnSetTensorNdDescriptor(
+                cudnnIdescNc, getDataType<Tx>(), 5, dimX, ncdhwStrideX));
+            checkCudaErrors(cudnnSetTensorNdDescriptor(
+                cudnnOdescNc, getDataType<Ty>(), 5, dimY, ncdhwStrideY));
+            checkCudaErrors(cudnnGetConvolutionForwardAlgorithm_v7(
+                handle_, cudnnIdescNc, cudnnFdesc, cudnnConvDesc, cudnnOdescNc,
+                num_algos, &perf_count, perf_results));
+            for (int i = 0; i < perf_count; i++) {
+                if (perf_results[i].status == CUDNN_STATUS_SUCCESS
+                    && (!deterministic || perf_results[i].determinism == CUDNN_DETERMINISTIC)) {
+                    best_algo_idx = i;
+                    break;
+                }
+            }
+            if (best_algo_idx != -1) {
+                cudnnConvolutionFwdAlgo_t nc_algo = perf_results[best_algo_idx].algo;
+                size_t nc_ws_size = 0;
+                checkCudaErrors(cudnnGetConvolutionForwardWorkspaceSize(
+                    handle_, cudnnIdescNc, cudnnFdesc, cudnnConvDesc, cudnnOdescNc,
+                    nc_algo, &nc_ws_size));
+                CudnnWorkspace x_nc((size_t)x->num * sizeof(Tx));
+                CudnnWorkspace y_nc((size_t)y->num * sizeof(Ty));
+                CudnnWorkspace workSpaceNc(nc_ws_size);
+                CudnnScalingType<Tx> alpha_x = 1, beta_x = 0;
+                CudnnScalingType<Ty> alpha_y = 1, beta_y = 0;
+                checkCudaErrors(cudnnTransformTensor(
+                    handle_, (void*)(&alpha_x), cudnnIdesc, x->ptr<Tx>(),
+                    (void*)(&beta_x), cudnnIdescNc, x_nc.ptr));
+                checkCudaErrors(cudnnConvolutionForward(
+                    handle_, (void*)(&alpha_y),
+                    cudnnIdescNc, x_nc.ptr,
+                    cudnnFdesc, w->ptr<Tw>(),
+                    cudnnConvDesc, nc_algo,
+                    workSpaceNc.ptr, workSpaceNc.size,
+                    (void*)(&beta_y),
+                    cudnnOdescNc, y_nc.ptr));
+                checkCudaErrors(cudnnTransformTensor(
+                    handle_, (void*)(&alpha_y), cudnnOdescNc, y_nc.ptr,
+                    (void*)(&beta_y), cudnnOdesc, y->ptr<Ty>()));
+                return;
+            }
+        }
+#endif
         ASSERT(best_algo_idx!=-1);
         algo=perf_results[best_algo_idx].algo;
         if (cache_algo) {
