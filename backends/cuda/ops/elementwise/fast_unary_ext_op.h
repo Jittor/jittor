@@ -12,6 +12,7 @@ namespace jittor {
 // Unified differentiable CUDA extended unary math & activation op
 // (FP32 / FP16 / BF16, zero JIT, exact FP32-opmath grad()).
 struct FastUnaryExtOp : Op {
+    static constexpr bool accepts_storage_strides = true;
     JT_DECLARE_NODE_POOL()
     Var* x;
     Var* out;

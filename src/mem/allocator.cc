@@ -141,8 +141,6 @@ void setter_use_cuda_host_allocator(const int& old_value, const int& value) {
     #endif
 }
 
-extern int64 sfrl_large_block_size_device;
-
 bool use_pinned_host_memory() {
     if (use_cuda_host_allocator) return true;
 #ifdef HAS_ACCELERATOR

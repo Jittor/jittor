@@ -16,7 +16,6 @@ from jittor._runtime.dispatch import dispatch_context
 import jittor as jt
 import numpy as np
 import warnings
-from copy import deepcopy
 
 
 _NATIVE_DISPATCH_CONTEXT = dispatch_context
@@ -132,6 +131,12 @@ def _realign_state_buffers(param_groups):
         for i, param in enumerate(params):
             if not isinstance(param, var_type):
                 continue
+            # Frozen leaves have no update to run. Leave dormant state where
+            # it was until the leaf is unfrozen or receives an explicit grad.
+            if not _param_requires_grad(param) and getattr(param, "_torch_grad", None) is None:
+                grads = group.get("grads")
+                if not grads or i >= len(grads) or grads[i] is None:
+                    continue
             p_backend = param.placement_backend
             p_device = param.device_id
             target = None

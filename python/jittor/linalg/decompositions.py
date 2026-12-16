@@ -15,9 +15,8 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._core.function import Function
 from ._helpers import (
     _cuda_eigh, _cuda_svd_reduced, _cusolver_ops, _dense, _host_lapack, _is_cupy,
-    _batching_aware, _conj_T, _diag_embed, _diag_of, _eye_like, _linalg_errors_raise,
-    _cn_to_native, _is_native_complex, _matmul, _native_to_cn, _reconnect,
-    _transpose,
+    _batching_aware, _conj_T, _diag_embed, _diag_of, _eye_like,
+    _linalg_errors_raise, _is_native_complex, _reconnect,
 )
 from .results import SVD
 from jittor._runtime.dispatch import select_kernel

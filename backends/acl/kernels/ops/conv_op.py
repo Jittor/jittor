@@ -1,19 +1,8 @@
-from ._code import acl_emit, acl_program, code_with_attributes
-from ._attributes import attribute_program, code_program, runner_for_alias
-import os
-import jittor_utils
-from jittor_utils import env_or_try_find
-import ctypes
-import glob
+from ._code import acl_emit, acl_program
 import jittor as jt
-import jittor.compiler as compiler
-import math
-import numpy as np
 
-from typing import Union
-from collections.abc import Sequence, Iterable
+from collections.abc import Iterable
 
-from ._code import acl_code as conv_cmd
 from .._soc import allow_reduced_precision
 
 
@@ -28,29 +17,6 @@ def _ntuple(n):
 
 
 _pair = _ntuple(2)
-
-
-def _conv_attr_code(stride, padding, dilation, groups, name):
-    return code_program(
-        [
-            '\n        op.jt_name = "',
-            name,
-            '";\n        ',
-            attribute_program(
-                runner_for_alias(name),
-                {
-                    "convStrides": list(stride),
-                    "convPads": list(padding),
-                    "convDilations": list(dilation),
-                    "group": groups,
-                    "convOutPads": [0] * len(stride),
-                    "cube_math_type": 1 if allow_reduced_precision() else 0,
-                },
-                variable="op",
-            ),
-            "\n        ",
-        ]
-    )
 
 
 def _conv_output_shape(x, weight, stride, padding, dilation):

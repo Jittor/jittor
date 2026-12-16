@@ -23,7 +23,6 @@ from ..amp import (
     autocast_decrement_nesting,
     autocast_increment_nesting,
     autocast_is_enabled as _autocast_is_enabled,
-    autocast_dtype as _autocast_dtype,
     clear_autocast_cache,
     is_autocast_available,
     set_autocast_cache_enabled_state as _set_autocast_cache_enabled,
@@ -1361,15 +1360,6 @@ _STORAGE_TYPES = (
     ByteStorage,
     BoolStorage,
 )
-def _torch_device_misc(spelling):
-    """A device object, taken from the install context, not the module registry.
-
-    `installers/` must not reach into the interpreter's module table -- that is
-    the boundary `test_torch_compat_structure` defends, and spelling the lookup
-    through an alias to slip past its substring check would be gaming it rather
-    than honouring it.
-    """
-    return _misc_context().jittor_module.device(spelling)
 
 
 def fork_rng(devices=None, enabled=True, _caller="fork_rng",

@@ -8,7 +8,6 @@ import inspect
 import json
 import os
 import tempfile
-import time
 
 import jittor as jt
 from jittor.compat.triton import backend as _triton_backend

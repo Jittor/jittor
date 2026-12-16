@@ -1,6 +1,5 @@
 """Stateless core 3d pooling implementation."""
 
-import math
 import jittor as jt
 from jittor._runtime.dispatch import backend_op
 

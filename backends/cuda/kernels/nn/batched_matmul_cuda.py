@@ -307,96 +307,77 @@ _PENDING_BMM_MAX = 16
 
 def _record_pending_bmm(table, out, a, b):
     if len(table) >= _PENDING_BMM_MAX:
-        stale = [k for k, v in table.items() if v[3].is_finished or v[4].is_finished]
-        for k in stale:
-            table.pop(k, None)
-        while len(table) >= _PENDING_BMM_MAX:
-            table.pop(next(iter(table)))
-    key = out.var_ptr
-    table[key] = (
-        out._saved_storage_version(),
-        a._saved_storage_version(),
-        b._saved_storage_version(),
-        a,
-        b,
+        table.pop(next(iter(table)))
+    # Direct products expose their inputs on the pending op. A tape can
+    # map a transposed operand back to a different base for backward.
+    table[out.var_ptr] = (
+        out.id, out._saved_storage_version(),
+        a._saved_storage_version(), b._saved_storage_version(),
+        (a, b) if out._producer_op() == "tape" else None,
     )
+
+
+def _pending_bmm_operands(table, var):
+    entry = table.get(var.var_ptr)
+    if entry is None or var.is_finished:
+        return None
+    node_id, ver, ver_a, ver_b, operands = entry
+    if (var.id != node_id or var._saved_storage_version() != ver
+            or var._producer_op() not in ("cublas_batched_matmul", "code", "tape")):
+        return None
+    if operands is None:
+        operands = var._inputs()
+        if len(operands) != 2:
+            return None
+    a, b = operands
+    if a._saved_storage_version() != ver_a or b._saved_storage_version() != ver_b:
+        return None
+    return a, b
 
 
 def record_wrapped_pending_bmm(wrapped, inner, a_call, b_call):
     """Propagate BMM provenance specifically across Jittor's ``_ProductOfOperands`` wrapper."""
     if wrapped is None or inner is None or wrapped.is_finished or inner.is_finished:
         return
-    inner_ptr = inner.var_ptr
-    entry = _PENDING_BMM_NT.get(inner_ptr)
+    entry = lookup_pending_bmm_nt(inner)
     if entry is not None:
-        ver, ver_a, ver_b, a_fwd, b_fwd = entry
-        if (inner._saved_storage_version() == ver
-                and a_fwd._saved_storage_version() == ver_a
-                and b_fwd._saved_storage_version() == ver_b):
-            b_out = b_fwd
-            # If _keep_operand_grads peeled a last-2 transpose view/op into a
-            # zero-copy getitem, recover the original contiguous b_orig.
-            if (not b_fwd.is_finished and b_fwd._producer_op() == "getitem"
-                    and len(b_fwd._inputs()) == 1):
-                bt = b_call
-                if not bt.is_finished and bt._producer_op() in ("contiguous", "clone") and len(bt._inputs()) == 1:
-                    bt = bt._inputs()[0]
-                if not bt.is_finished and bt._producer_op() == "transpose" and len(bt._inputs()) == 1:
-                    b_cand = bt._inputs()[0]
-                    if (b_cand.var_ptr == b_fwd._inputs()[0].var_ptr
+        a_fwd, b_fwd = entry
+        b_out = b_fwd
+        # If _keep_operand_grads peeled a last-2 transpose view/op into a
+        # zero-copy getitem, recover the original contiguous b_orig.
+        if (not b_fwd.is_finished and b_fwd._producer_op() == "getitem"
+                and len(b_fwd._inputs()) == 1):
+            bt = b_call
+            if not bt.is_finished and bt._producer_op() in ("contiguous", "clone") and len(bt._inputs()) == 1:
+                bt = bt._inputs()[0]
+            if not bt.is_finished and bt._producer_op() == "transpose" and len(bt._inputs()) == 1:
+                b_cand = bt._inputs()[0]
+                if (b_cand.var_ptr == b_fwd._inputs()[0].var_ptr
+                        and tuple(int(d) for d in b_cand.shape) == tuple(int(d) for d in b_fwd.shape)):
+                    b_out = b_cand
+            else:
+                is_t_fn = getattr(bt, "_is_last2_transpose_view", None)
+                if is_t_fn is not None and is_t_fn():
+                    b_cand = bt._transpose_view_base()
+                    if (b_cand is not None
+                            and b_cand.var_ptr == b_fwd._inputs()[0].var_ptr
                             and tuple(int(d) for d in b_cand.shape) == tuple(int(d) for d in b_fwd.shape)):
                         b_out = b_cand
-                else:
-                    is_t_fn = getattr(bt, "_is_last2_transpose_view", None)
-                    if is_t_fn is not None and is_t_fn():
-                        b_cand = bt._transpose_view_base()
-                        if (b_cand is not None
-                                and b_cand.var_ptr == b_fwd._inputs()[0].var_ptr
-                                and tuple(int(d) for d in b_cand.shape) == tuple(int(d) for d in b_fwd.shape)):
-                            b_out = b_cand
-            _record_pending_bmm(_PENDING_BMM_NT, wrapped, a_fwd, b_out)
-            return
-    entry = _PENDING_BMM_NN.get(inner_ptr)
+        _record_pending_bmm(_PENDING_BMM_NT, wrapped, a_fwd, b_out)
+        return
+    entry = lookup_pending_bmm_nn(inner)
     if entry is not None:
-        ver, ver_a, ver_b, a_fwd, b_fwd = entry
-        if (inner._saved_storage_version() == ver
-                and a_fwd._saved_storage_version() == ver_a
-                and b_fwd._saved_storage_version() == ver_b):
-            _record_pending_bmm(_PENDING_BMM_NN, wrapped, a_fwd, b_fwd)
+        _record_pending_bmm(_PENDING_BMM_NN, wrapped, *entry)
 
 
 def lookup_pending_bmm_nt(var):
-    """Return ``(a, b)`` if ``var`` is a live pending ``a @ b^T`` (alpha=1) BMM."""
-    if not _PENDING_BMM_NT or var.is_finished:
-        return None
-    entry = _PENDING_BMM_NT.get(var.var_ptr)
-    if entry is None:
-        return None
-    ver, ver_a, ver_b, a, b = entry
-    if (var._saved_storage_version() != ver
-            or a._saved_storage_version() != ver_a
-            or b._saved_storage_version() != ver_b):
-        return None
-    if var._producer_op() not in ("cublas_batched_matmul", "code", "tape"):
-        return None
-    return a, b
+    """Return operands of a pending a @ b.T product with unit scale."""
+    return _pending_bmm_operands(_PENDING_BMM_NT, var)
 
 
 def lookup_pending_bmm_nn(var):
-    """Return ``(a, b)`` if ``var`` is a live pending ``a @ b`` (alpha=1) BMM."""
-    if not _PENDING_BMM_NN or var.is_finished:
-        return None
-    entry = _PENDING_BMM_NN.get(var.var_ptr)
-    if entry is None:
-        return None
-    ver, ver_a, ver_b, a, b = entry
-    if (var._saved_storage_version() != ver
-            or a._saved_storage_version() != ver_a
-            or b._saved_storage_version() != ver_b):
-        return None
-    if var._producer_op() not in ("cublas_batched_matmul", "code", "tape"):
-        return None
-    return a, b
+    """Return operands of a pending a @ b product with unit scale."""
+    return _pending_bmm_operands(_PENDING_BMM_NN, var)
 
 
 # ---------------------------------------------------------------------------

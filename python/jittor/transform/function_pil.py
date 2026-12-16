@@ -11,7 +11,7 @@
 # file 'LICENSE.txt', which is part of this source code package.
 # ***************************************************************
 from typing import Sequence
-from PIL import Image, ImageOps, ImageEnhance, __version__ as PILLOW_VERSION
+from PIL import Image, ImageEnhance, __version__ as PILLOW_VERSION
 
 
 def _version_tuple(version):

@@ -41,11 +41,6 @@ _NATIVE_TO_TORCH_STATE = {
 }
 
 
-def _torch_state_key(kind, native):
-    """The Torch spelling of a native buffer key, or None."""
-    return _NATIVE_TO_TORCH_STATE.get(kind, {}).get(native)
-
-
 def _native_state_key(kind, torch):
     """The native buffer key for a Torch state key, or None."""
     return _TORCH_TO_NATIVE_STATE.get(kind, {}).get(torch)

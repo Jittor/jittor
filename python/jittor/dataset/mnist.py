@@ -14,8 +14,7 @@ import gzip
 from PIL import Image
 # our lib jittor import
 from jittor.dataset.dataset import Dataset, dataset_root
-from jittor_utils.misc import ensure_dir, download_url_to_local
-import jittor as jt 
+from jittor_utils.misc import download_url_to_local
 import jittor.transform as trans
 
 class MNIST(Dataset):

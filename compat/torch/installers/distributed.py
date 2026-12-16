@@ -33,7 +33,6 @@ from ..gradient_task import (
 from ...diagnostics import EXPECTED, swallowed
 from ...transaction import set_env, set_flag
 from ... import collectives as _collectives
-from ... import fsdp_hooks as _fsdp_hooks
 from jittor.distributed.store import (
     FileStore,
     PrefixStore,

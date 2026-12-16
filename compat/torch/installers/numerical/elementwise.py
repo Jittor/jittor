@@ -313,8 +313,7 @@ def relu_(input):
 def selu_(input):
     """In-place SELU activation matching ``torch.selu_`` / ``F.selu_``."""
     from ..nn.functional import _selu
-    from ..tensor.method_api import _ip
-    return _ip(input, _selu(input))
+    return _selu(input, inplace=True)
 
 
 # Tail polynomials from Wichura's Algorithm AS 241 (1988), in descending

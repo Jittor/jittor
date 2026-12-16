@@ -27,7 +27,7 @@ from .torch_metadata import (
 )
 from jittor.compat._aliases import torch_namespace_claimable, torch_namespace_owned
 from jittor.compat.torch.publication import (
-    bind_published_namespace, independent_torch_namespace,
+    independent_torch_namespace,
     publish_independent_namespace,
     namespace_owner,
 )

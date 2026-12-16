@@ -1,19 +1,11 @@
 from ._code import acl_emit, acl_program, canonical_dtype_name, scalar_key, structured_program
-from ._attributes import attribute_program, code_program, runner_for_alias
+from ._attributes import code_program
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 import os
 import sys
-from jittor_utils import env_or_try_find
-import jittor_utils
-import ctypes
-import glob
-import jittor.compiler as compiler
 import jittor as jt
-import math
 import numpy as np
 
-from typing import Union
-from collections.abc import Sequence, Iterable
 
 from ._code import acl_code as norms_cmd
 from ._code import check_acl_float_dtype

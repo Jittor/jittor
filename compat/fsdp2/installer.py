@@ -5,8 +5,8 @@ import types
 
 from .. import functional_collectives
 from . import (
-    _context_parallel, api, common, compat_types, config, dtensor, grad_sync,
-    optimizer, shard, public_helpers,
+    _context_parallel, api, compat_types, config, dtensor, grad_sync, optimizer,
+    public_helpers,
 )
 
 

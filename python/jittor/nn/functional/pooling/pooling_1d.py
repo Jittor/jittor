@@ -1,6 +1,5 @@
 """Stateless pooling 1d pooling implementation."""
 
-import math
 import jittor as jt
 from jittor._core.var import device_scope_like
 from jittor._runtime.dispatch import backend_op

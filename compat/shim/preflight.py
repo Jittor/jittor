@@ -13,7 +13,6 @@ import pathlib
 import sys
 import tempfile
 import importlib.util
-from ..diagnostics import EXPECTED, swallowed
 
 
 _TRUTHY = frozenset(("1", "true", "yes", "on"))

@@ -256,8 +256,9 @@ def elu(x: jt.Var, alpha: float = 1.0) -> jt.Var:
     fast = try_dispatch("nn.elu", x, alpha=alpha)
     if fast is not None:
         return fast
-    negative_x = jt.ternary(x > 0, 0.0, x)
-    return jt.ternary(x > 0, x, alpha * jt.expm1(negative_x))
+    le_zero = x <= 0
+    negative_x = jt.ternary(le_zero, x, 0.0)
+    return jt.ternary(le_zero, alpha * jt.expm1(negative_x), x)
 
 
 def _stable_expm1(x):

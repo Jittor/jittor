@@ -1,20 +1,5 @@
-import os
-from jittor_utils import env_or_try_find
-import jittor_utils
-import ctypes
-import glob
-import jittor.compiler as compiler
-import jittor as jt
-import math
-import numpy as np
-
-from typing import Union
-from collections.abc import Sequence, Iterable
-
-
 from ._code import acl_emit, acl_program
 from ._code import check_acl_float_dtype
-from ._attributes import attribute_program
 
 _SILU_ATTR_CODE = """
         op.jt_name = "silu";

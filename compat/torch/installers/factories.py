@@ -1245,12 +1245,6 @@ def _is_dim(value):
     return isinstance(value, (int, np.integer)) and not isinstance(value, bool)
 
 
-def _is_number(value):
-    """True for a python/numpy scalar -- not a tensor, which draws elementwise."""
-    return (isinstance(value, (int, float, np.integer, np.floating))
-            and not isinstance(value, bool))
-
-
 def _shape_tuple(value):
     """``value`` read as a shape, or None when it is not one.
 
