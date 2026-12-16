@@ -864,7 +864,10 @@ def _shape_square(self):
 
 
 def _shape_square_(self):
-    return self.assign(self * self)
+    from .method_api import _inplace_saved_input, _ip
+    self._check_inplace_autograd()
+    src = _inplace_saved_input(self, self)
+    return _ip(self, src * src, preserve_storage=True)
 
 
 def _shape_clamp_min(self, v):

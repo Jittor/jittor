@@ -1,5 +1,6 @@
 import math
 import operator
+import struct
 
 from jittor.nn.functional.interpolation import _interpolate_antialiased
 from jittor.nn.functional.loss import _checked_class_target, _legacy_reduction, smooth_l1_loss as _native_smooth_l1
@@ -186,14 +187,45 @@ def _selu(input, inplace=False):
     return _activation_result(input, output, inplace)
 
 
+def _scalar_exact_in_half(val, dtype):
+    fval = float(val)
+    if math.isnan(fval):
+        return False
+    if dtype == "bfloat16":
+        bits = struct.unpack("<I", struct.pack("<f", fval))[0]
+        return (bits & 0xFFFF) == 0
+    if dtype == "float16":
+        import numpy as _np
+        return float(_np.float16(fval)) == fval
+    return True
+
+
+def _inplace_saved_cuda_input(input):
+    if not jt.flags.no_grad and input.requires_grad and input.device.type == "cuda":
+        input._check_inplace_autograd()
+        if input._view_base_is_trainable_leaf():
+            raise RuntimeError(
+                "a view of a leaf Variable that requires grad is being used in an in-place operation."
+            )
+        return input.clone()
+    return input
+
+
 def _hardtanh(input, min_val=-1.0, max_val=1.0, inplace=False):
     _check_activation_input(input, "hardtanh")
     if min_val > max_val:
         raise ValueError("min_val cannot be greater than max_val")
-    res = _BACKEND_UNARY_EXT(input, 30, float(min_val), float(max_val), 0)
+    dtype = _dtype_to_str(input.dtype)
+    src = input
+    if (inplace and dtype in ("float16", "bfloat16")
+            and not (_scalar_exact_in_half(min_val, dtype)
+                     and _scalar_exact_in_half(max_val, dtype))):
+        # FastUnaryExtOp differentiates from `out` only when both bounds round
+        # losslessly in half/bf16; otherwise grad() reads pre-mutation input.
+        src = _inplace_saved_cuda_input(input)
+    res = _BACKEND_UNARY_EXT(src, 30, float(min_val), float(max_val), 0)
     if res is not None:
         return _activation_result(input, res, inplace)
-    dtype = _dtype_to_str(input.dtype)
     if dtype == "bool" or dtype.startswith("complex"):
         raise NotImplementedError(f"hardtanh does not support {dtype} inputs")
     if "int" in dtype:
@@ -455,13 +487,15 @@ def _celu_(input, alpha=1.0):
 
 def _leaky_relu_(input, negative_slope=0.01):
     _check_activation_input(input, "leaky_relu_")
-    out = jt.nn.leaky_relu(input, scale=negative_slope)
+    src = _inplace_saved_cuda_input(input) if negative_slope < 0 else input
+    out = jt.nn.leaky_relu(src, scale=negative_slope)
     return _activation_result(input, out, True)
 
 
 def _elu_(input, alpha=1.0):
     _check_activation_input(input, "elu_")
-    out = jt.nn.elu(input, alpha=alpha)
+    src = _inplace_saved_cuda_input(input) if alpha < 0 else input
+    out = jt.nn.elu(src, alpha=alpha)
     return _activation_result(input, out, True)
 
 
@@ -935,7 +969,8 @@ def _api_F_celu(input, alpha=1.0, inplace=False):
     _check_activation_input(input, "celu")
     if alpha == 0:
         raise RuntimeError("ZeroDivisionError: alpha cannot be 0 for CELU")
-    res = _BACKEND_UNARY_EXT(input, 32, float(alpha), 0.0, 0)
+    src = _inplace_saved_cuda_input(input) if (inplace and alpha < 0) else input
+    res = _BACKEND_UNARY_EXT(src, 32, float(alpha), 0.0, 0)
     if res is not None:
         return _activation_result(input, res, inplace)
     from jittor._runtime.dispatch import try_dispatch

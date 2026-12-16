@@ -2556,7 +2556,9 @@ def _api_true_divide_(self, other):
 
 
 def _api_log1p_(self):
-    return _ip(self, _owner.jt.log1p(self).cast(self.dtype))
+    self._check_inplace_autograd()
+    return _ip(self, _owner.jt.log1p(_inplace_saved_input(self, self)).cast(self.dtype),
+               preserve_storage=True)
 
 
 def _var_norm(self, p="fro", dim=None, keepdims=None, *rest,
@@ -3715,12 +3717,24 @@ def _api_clamp_max(input, v):
     return _clamp(input, max=v)
 
 
+def _inplace_saved_cuda_self(self):
+    if (not _owner.jt.flags.no_grad and isinstance(self, _NativeVar)
+            and self.requires_grad and self.device.type == "cuda"):
+        self._check_inplace_autograd()
+        if self._view_base_is_trainable_leaf():
+            raise RuntimeError(
+                "a view of a leaf Variable that requires grad is being used in an in-place operation."
+            )
+        return self.clone()
+    return self
+
+
 def _api_clamp_min_(self, min):
-    return _ip(self, _clamp(self, min=min), preserve_storage=True)
+    return _ip(self, _clamp(_inplace_saved_cuda_self(self), min=min), preserve_storage=True)
 
 
 def _api_clamp_max_(self, max):
-    return _ip(self, _clamp(self, max=max), preserve_storage=True)
+    return _ip(self, _clamp(_inplace_saved_cuda_self(self), max=max), preserve_storage=True)
 
 
 def _api_clamp(self, min=None, max=None, min_v=None, max_v=None):
@@ -3728,7 +3742,8 @@ def _api_clamp(self, min=None, max=None, min_v=None, max_v=None):
 
 
 def _api_clamp_alias(self, min=None, max=None, min_v=None, max_v=None):
-    return _ip(self, _clamp(self, min, max, min_v, max_v))
+    return _ip(self, _clamp(_inplace_saved_cuda_self(self), min, max, min_v, max_v),
+               preserve_storage=True)
 
 
 def _api_ne(self, other):
@@ -4225,13 +4240,32 @@ def _api_reciprocal_(self):
 
 
 def _api_rsqrt_(self):
-    return _ip(self, 1.0 / _owner.jt.sqrt(self))
+    return _ip(self, _owner.jt.rsqrt(self), preserve_storage=True)
+
+
+def _api_hardsigmoid_(self):
+    return _ip(self, _owner.jt.nn.hardsigmoid(self), preserve_storage=True)
+
+
+def _api_hardswish_(self):
+    self._check_inplace_autograd()
+    return _ip(self, _owner.jt.nn.hardswish(_inplace_saved_input(self, self)),
+               preserve_storage=True)
+
+
+def _api_log2_(self):
+    self._check_inplace_autograd()
+    return _ip(self, _owner.jt.log2(_inplace_saved_input(self, self)),
+               preserve_storage=True)
 
 
 _UNARY_INPLACE_APIS = {
     'neg_': _api_neg_,
     'reciprocal_': _api_reciprocal_,
     'rsqrt_': _api_rsqrt_,
+    'hardsigmoid_': _api_hardsigmoid_,
+    'hardswish_': _api_hardswish_,
+    'log2_': _api_log2_,
 }
 
 from .autograd_api import (

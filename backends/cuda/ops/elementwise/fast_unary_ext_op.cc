@@ -3,11 +3,15 @@
 // This file is subject to the terms and conditions defined in
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
+#include <cmath>
+#include <cstdint>
+#include <cstring>
 #include "ops/elementwise/fast_unary_ext_op.h"
 #include "core/var.h"
 #include "ops/op_register.h"
 #include "runtime/cuda_fast_ops.h"
 #include "runtime/device.h"
+#include "type/fp16_compute.h"
 
 namespace jittor {
 
@@ -20,6 +24,61 @@ static inline int fast_uext_dtype_id(NanoString dt) {
     if (dt == ns_float16) return 1;
     if (dt == ns_bfloat16) return 2;
     return -1;
+}
+
+enum class FastUextGradDep {
+    None,
+    Input,
+    Output,
+};
+
+static inline bool fast_uext_exact_in_dtype(float val, NanoString dt) {
+    if (std::isnan(val)) return false;
+    if (dt == ns_float32) return true;
+    if (dt == ns_bfloat16) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &val, sizeof(bits));
+        return (bits & 0xFFFFu) == 0u;
+    }
+    if (dt == ns_float16) {
+        return static_cast<float>(float16(val)) == val;
+    }
+    return false;
+}
+
+// Classify which tensor (if any) each op reads in grad(). Differentiating
+// from `out` (or neither tensor) avoids keeping `x` alive during training and
+// makes in-place ops safe on non-leaf trainable tensors without extra VRAM.
+static inline FastUextGradDep fast_uext_grad_dep(
+    FastUnaryOp op, NanoString dt, float p0, float p1
+) {
+    switch (op) {
+        case FastUnaryOp::Trunc:
+        case FastUnaryOp::Sign:
+        case FastUnaryOp::Deg2Rad:
+        case FastUnaryOp::Rad2Deg:
+            return FastUextGradDep::None;
+        case FastUnaryOp::Exp2:
+        case FastUnaryOp::Expm1:
+        case FastUnaryOp::Rsqrt:
+        case FastUnaryOp::Reciprocal:
+        case FastUnaryOp::Hardsigmoid:
+        case FastUnaryOp::Selu:
+            return FastUextGradDep::Output;
+        case FastUnaryOp::Hardtanh:
+            return (p0 <= p1
+                    && fast_uext_exact_in_dtype(p0, dt)
+                    && fast_uext_exact_in_dtype(p1, dt))
+                ? FastUextGradDep::Output
+                : FastUextGradDep::Input;
+        case FastUnaryOp::LeakyRelu:
+        case FastUnaryOp::Elu:
+            return p0 >= 0.0f ? FastUextGradDep::Output : FastUextGradDep::Input;
+        case FastUnaryOp::Celu:
+            return p0 > 0.0f ? FastUextGradDep::Output : FastUextGradDep::Input;
+        default:
+            return FastUextGradDep::Input;
+    }
 }
 
 FastUnaryExtOp::FastUnaryExtOp(
@@ -41,7 +100,13 @@ FastUnaryExtOp::FastUnaryExtOp(
     out = create_output(nullptr, x->dtype());
     bool grad_off = runtime_flag_no_grad() || x->is_stop_grad() || x->flag(VarFlags::_requires_grad_disabled);
     if (!grad_off) {
-        x->set_flag(VarFlags::_needed_by_backward);
+        const auto dep = fast_uext_grad_dep(
+            static_cast<FastUnaryOp>(op_code), x->dtype(), this->p0, this->p1);
+        if (dep == FastUextGradDep::Input) {
+            x->set_flag(VarFlags::_needed_by_backward);
+        } else if (dep == FastUextGradDep::Output) {
+            out->set_flag(VarFlags::_needed_by_backward);
+        }
     }
 }
 
@@ -71,7 +136,6 @@ void FastUnaryExtOp::run() {
 }
 
 VarPtr FastUnaryExtOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
-    (void)out_v;
     (void)v;
     (void)v_index;
     static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
@@ -80,51 +144,68 @@ VarPtr FastUnaryExtOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
     static auto make_number = op_constructor<VarPtr, float, Var*>("number");
     static auto make_uext = op_constructor<VarPtr, Var*, int, float64, float64, int>("fast_unary_ext");
 
-    const bool widen = (x->dtype() == ns_float16 || x->dtype() == ns_bfloat16);
-    VarPtr xf_hold, df_hold;
-    Var* xf = x;
+    const NanoString dt = out_v->dtype();
+    const bool widen = (dt == ns_float16 || dt == ns_bfloat16);
+    const auto op = static_cast<FastUnaryOp>(op_code);
+    const auto dep = fast_uext_grad_dep(op, dt, p0, p1);
+
+    VarPtr srcf_hold, df_hold;
     Var* df = dout;
     if (widen) {
-        xf_hold = make_unary(x, ns_float32);
-        xf = xf_hold.ptr;
         if (dout->dtype() != ns_float32) {
             df_hold = make_unary(dout, ns_float32);
             df = df_hold.ptr;
         }
-    } else if (dout->dtype() != x->dtype()) {
-        df_hold = make_unary(dout, x->dtype());
+    } else if (dout->dtype() != dt) {
+        df_hold = make_unary(dout, dt);
         df = df_hold.ptr;
     }
 
-    auto finish = [&](VarPtr dx) -> VarPtr {
-        return widen ? make_unary(dx.ptr, x->dtype()) : dx;
-    };
-    auto num = [&](float val) -> VarPtr { return make_number(val, xf); };
+    Var* xf = nullptr;
+    Var* yf = nullptr;
+    if (dep == FastUextGradDep::Input) {
+        if (widen) {
+            srcf_hold = make_unary(x, ns_float32);
+            xf = srcf_hold.ptr;
+        } else {
+            xf = x;
+        }
+    } else if (dep == FastUextGradDep::Output) {
+        if (widen) {
+            srcf_hold = make_unary(out_v, ns_float32);
+            yf = srcf_hold.ptr;
+        } else {
+            yf = out_v;
+        }
+    }
 
-    switch (static_cast<FastUnaryOp>(op_code)) {
+    auto finish = [&](VarPtr dx) -> VarPtr {
+        return widen ? make_unary(dx.ptr, dt) : dx;
+    };
+    auto num = [&](float val) -> VarPtr { return make_number(val, df); };
+
+    switch (op) {
         case FastUnaryOp::Log2: {
             VarPtr c = num(1.4426950408889634f); // 1 / ln(2)
             return finish(make_binary(make_binary(df, c.ptr, ns_multiply).ptr, xf, ns_divide));
         }
         case FastUnaryOp::Exp2: {
-            VarPtr e2 = make_uext(xf, (int)FastUnaryOp::Exp2, 0.0, 0.0, 0);
             VarPtr c = num(0.6931471805599453f);
-            return finish(make_binary(df, make_binary(e2.ptr, c.ptr, ns_multiply).ptr, ns_multiply));
+            return finish(make_binary(df, make_binary(yf, c.ptr, ns_multiply).ptr, ns_multiply));
         }
         case FastUnaryOp::Expm1: {
-            VarPtr ex = make_unary(xf, ns_exp);
+            VarPtr ex = make_binary(yf, num(1.0f).ptr, ns_add);
             return finish(make_binary(df, ex.ptr, ns_multiply));
         }
         case FastUnaryOp::Rsqrt: {
-            VarPtr rs = make_uext(xf, (int)FastUnaryOp::Rsqrt, 0.0, 0.0, 0);
-            VarPtr rs3 = make_binary(make_binary(rs.ptr, rs.ptr, ns_multiply).ptr, rs.ptr, ns_multiply);
+            VarPtr y3 = make_binary(make_binary(yf, yf, ns_multiply).ptr, yf, ns_multiply);
             VarPtr c = num(-0.5f);
-            return finish(make_binary(make_binary(df, c.ptr, ns_multiply).ptr, rs3.ptr, ns_multiply));
+            return finish(make_binary(make_binary(df, c.ptr, ns_multiply).ptr, y3.ptr, ns_multiply));
         }
         case FastUnaryOp::Reciprocal: {
-            VarPtr x2 = make_binary(xf, xf, ns_multiply);
+            VarPtr y2 = make_binary(yf, yf, ns_multiply);
             VarPtr neg_df = make_unary(df, ns_negative);
-            return finish(make_binary(neg_df.ptr, x2.ptr, ns_divide));
+            return finish(make_binary(neg_df.ptr, y2.ptr, ns_multiply));
         }
         case FastUnaryOp::Trunc:
         case FastUnaryOp::Sign:
@@ -145,12 +226,12 @@ VarPtr FastUnaryExtOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
             VarPtr z = num(0.0f);
             VarPtr cur = df;
             if (flags_arg & 1) {
-                VarPtr cond_lo = make_binary(xf, num(p0).ptr, ns_less);
-                cur = make_ternary(cond_lo.ptr, z.ptr, cur.ptr);
+                VarPtr in_lo = make_binary(xf, num(p0).ptr, ns_greater_equal);
+                cur = make_ternary(in_lo.ptr, cur.ptr, z.ptr);
             }
             if (flags_arg & 2) {
-                VarPtr cond_hi = make_binary(xf, num(p1).ptr, ns_greater);
-                cur = make_ternary(cond_hi.ptr, z.ptr, cur.ptr);
+                VarPtr in_hi = make_binary(xf, num(p1).ptr, ns_less_equal);
+                cur = make_ternary(in_hi.ptr, cur.ptr, z.ptr);
             }
             return finish(cur);
         }
@@ -169,26 +250,40 @@ VarPtr FastUnaryExtOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
         case FastUnaryOp::Hardsigmoid: {
             VarPtr z = num(0.0f);
             VarPtr in_range = make_binary(
-                make_binary(xf, num(-3.0f).ptr, ns_greater).ptr,
-                make_binary(xf, num(3.0f).ptr, ns_less).ptr,
+                make_binary(yf, z.ptr, ns_greater).ptr,
+                make_binary(yf, num(1.0f).ptr, ns_less).ptr,
                 ns_logical_and);
             VarPtr scaled = make_binary(df, num(1.0f / 6.0f).ptr, ns_multiply);
             return finish(make_ternary(in_range.ptr, scaled.ptr, z.ptr));
         }
         case FastUnaryOp::Hardtanh: {
+            Var* ref = (dep == FastUextGradDep::Output) ? yf : xf;
             VarPtr z = num(0.0f);
-            VarPtr out_lo = make_binary(xf, num(p0).ptr, ns_less_equal);
-            VarPtr out_hi = make_binary(xf, num(p1).ptr, ns_greater_equal);
+            VarPtr out_lo = make_binary(ref, num(p0).ptr, ns_less_equal);
+            VarPtr out_hi = make_binary(ref, num(p1).ptr, ns_greater_equal);
             VarPtr clamped = make_binary(out_lo.ptr, out_hi.ptr, ns_logical_or);
             return finish(make_ternary(clamped.ptr, z.ptr, df));
         }
         case FastUnaryOp::Elu: {
+            if (dep == FastUextGradDep::Output) {
+                VarPtr pos = make_binary(yf, num(0.0f).ptr, ns_greater);
+                VarPtr neg_branch = make_binary(
+                    df, make_binary(yf, num(p0).ptr, ns_add).ptr, ns_multiply);
+                return finish(make_ternary(pos.ptr, df, neg_branch.ptr));
+            }
             VarPtr pos = make_binary(xf, num(0.0f).ptr, ns_greater);
             VarPtr neg_branch = make_binary(
                 df, make_binary(num(p0).ptr, make_unary(xf, ns_exp).ptr, ns_multiply).ptr, ns_multiply);
             return finish(make_ternary(pos.ptr, df, neg_branch.ptr));
         }
         case FastUnaryOp::Celu: {
+            if (dep == FastUextGradDep::Output) {
+                VarPtr pos = make_binary(yf, num(0.0f).ptr, ns_greater);
+                VarPtr neg_scale = make_binary(
+                    make_binary(yf, num(p0).ptr, ns_divide).ptr, num(1.0f).ptr, ns_add);
+                VarPtr neg_branch = make_binary(df, neg_scale.ptr, ns_multiply);
+                return finish(make_ternary(pos.ptr, df, neg_branch.ptr));
+            }
             VarPtr pos = make_binary(xf, num(0.0f).ptr, ns_greater);
             VarPtr scaled_x = make_binary(xf, num(1.0f / p0).ptr, ns_multiply);
             VarPtr neg_branch = make_binary(df, make_unary(scaled_x.ptr, ns_exp).ptr, ns_multiply);
@@ -197,10 +292,10 @@ VarPtr FastUnaryExtOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
         case FastUnaryOp::Selu: {
             constexpr float s = 1.0507009873554804934193349852946f;
             constexpr float sa = s * 1.6732632423543772848170429916717f;
-            VarPtr pos = make_binary(xf, num(0.0f).ptr, ns_greater);
+            VarPtr pos = make_binary(yf, num(0.0f).ptr, ns_greater);
             VarPtr pos_b = make_binary(df, num(s).ptr, ns_multiply);
             VarPtr neg_b = make_binary(
-                df, make_binary(num(sa).ptr, make_unary(xf, ns_exp).ptr, ns_multiply).ptr, ns_multiply);
+                df, make_binary(yf, num(sa).ptr, ns_add).ptr, ns_multiply);
             return finish(make_ternary(pos.ptr, pos_b.ptr, neg_b.ptr));
         }
         case FastUnaryOp::Softplus: {
@@ -270,7 +365,8 @@ VarPtr FastUnaryExtOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
             return finish(make_binary(df, dgelu.ptr, ns_multiply));
         }
         case FastUnaryOp::LeakyRelu: {
-            VarPtr pos = make_binary(xf, num(0.0f).ptr, ns_greater);
+            Var* ref = (dep == FastUextGradDep::Output) ? yf : xf;
+            VarPtr pos = make_binary(ref, num(0.0f).ptr, ns_greater);
             VarPtr neg_b = make_binary(df, num(p0).ptr, ns_multiply);
             return finish(make_ternary(pos.ptr, df, neg_b.ptr));
         }
