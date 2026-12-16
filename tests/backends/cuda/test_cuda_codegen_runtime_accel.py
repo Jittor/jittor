@@ -668,7 +668,7 @@ def test_g2_tier0_cuda_fill_scalar_vec16_all_dsizes_and_boundaries():
         ("int64", 0x1122334455667788, np.int64(0x1122334455667788)),
     ]
     lengths = (1, 7, 15, 16, 17, 31, 33, 4099)
-    with jt.flag_scope(use_cuda=1, jit_tier="0", use_nvrtc=0, no_fuse=0), jt.no_grad():
+    with jt.flag_scope(use_cuda=1, jit_tier="0", use_nvrtc=0, no_fuse=0, auto_convert_64_to_32=0), jt.no_grad():
         s0 = jt.core._jit_tier_stats()
         for dtype, val, expected in cases:
             for length in lengths:
@@ -678,6 +678,7 @@ def test_g2_tier0_cuda_fill_scalar_vec16_all_dsizes_and_boundaries():
                 else:
                     t = jt.full((length,), val, dtype=dtype)
                 jt.sync([t], True)
+                assert str(t.dtype) == dtype, f"Expected exact dtype {dtype}, got {t.dtype}"
                 got = _to_f32_np(t) if dtype == "bfloat16" else t.numpy()
                 assert got.shape == (length,)
                 np.testing.assert_array_equal(got, np.full((length,), expected, dtype=got.dtype))
@@ -944,6 +945,70 @@ def test_g4_native_adamw_custom_optimizer_update_subclass_parity():
     out_pend, calls_pend, steps_pend = run_case(False)
     assert calls_mat == 1, f"Expected custom _optimizer_update on materialized grad, got calls={calls_mat}"
     assert calls_pend == 1, f"Expected custom _optimizer_update on pending grad, got calls={calls_pend}"
+    assert steps_mat == [1] and steps_pend == [1]
+    np.testing.assert_allclose(out_mat, out_pend, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize("patch_kind", ["update_preserve_dtype", "var_update", "instance_update"])
+def test_g4_native_adamw_writer_patches_respected_on_eager_and_batch_paths(patch_kind, monkeypatch):
+    """Pass-3 P1-1: Patching _update_preserve_dtype, jt.core.Var.update, or an
+    instance-level p.update must disable BOTH eager CUDA AdamW and batch
+    _OPTIM_BATCH_UPDATE_VARS writeback under materialized and pending grads."""
+    from jittor.optim.algorithms import adam as adam_mod
+
+    p_init = np.array([1.0, -2.0, 3.0, -4.0], dtype=np.float32)
+    g_init = np.array([0.25, -0.5, 0.75, -1.0], dtype=np.float32)
+    orig_upd_preserve = adam_mod._update_preserve_dtype
+    orig_var_update = jt.core.Var.update
+
+    def run_case(eager_ready):
+        calls = [0]
+        with jt.flag_scope(use_cuda=1):
+            p = jt.array(p_init)
+            p.start_grad()
+            g_base = jt.array(g_init).stop_grad()
+            opt = jt.optim.AdamW([p], lr=0.1, betas=(0.9, 0.999), eps=1e-8,
+                                 weight_decay=0.01, fused=True)
+            jt.sync_all(True)
+            try:
+                with monkeypatch.context() as mp:
+                    if patch_kind == "update_preserve_dtype":
+                        def tracked_preserve(target, value):
+                            calls[0] += 1
+                            return orig_upd_preserve(target, value)
+                        mp.setattr(adam_mod, "_update_preserve_dtype", tracked_preserve)
+                    elif patch_kind == "var_update":
+                        def tracked_var_update(self, value):
+                            calls[0] += 1
+                            return orig_var_update(self, value)
+                        mp.setattr(jt.core.Var, "update", tracked_var_update)
+                    elif patch_kind == "instance_update":
+                        def tracked_inst_update(value, _p=p):
+                            calls[0] += 1
+                            return orig_var_update(_p, value)
+                        p.update = tracked_inst_update
+
+                    opt.param_groups[0]["grads"] = [g_base if eager_ready else (g_base * 1.0)]
+                    opt.step()
+                    jt.sync_all(True)
+                out_p = p.numpy().copy()
+                steps = list(opt.param_groups[0]["param_steps"])
+                return out_p, calls[0], steps
+            finally:
+                if patch_kind == "instance_update" and "update" in getattr(p, "__dict__", {}):
+                    del p.update
+                del p, g_base, opt
+                jt.gc()
+
+    out_mat, calls_mat, steps_mat = run_case(True)
+    out_pend, calls_pend, steps_pend = run_case(False)
+    expected_calls = 1 if patch_kind == "instance_update" else 3
+    assert calls_mat == expected_calls, (
+        f"{patch_kind} on materialized grad: expected {expected_calls} calls, got {calls_mat}"
+    )
+    assert calls_pend == expected_calls, (
+        f"{patch_kind} on pending grad: expected {expected_calls} calls, got {calls_pend}"
+    )
     assert steps_mat == [1] and steps_pend == [1]
     np.testing.assert_allclose(out_mat, out_pend, rtol=1e-6, atol=1e-6)
 

@@ -1263,9 +1263,9 @@ __global__ void __launch_bounds__(256) k_broadcast_vec16(const void* x, void* z,
 }
 
 // Fast FP16/BF16 warp-shuffle block reduction (for Add/Mean/Max/Min).
-// BF16 Add/Mean accumulates in double to avoid FP32 overflow -> (+inf)+(-inf)=NaN
-// on finite large-magnitude inputs (BF16 shares FP32's exponent range), while
-// FP16 (max 65504) and Max/Min accumulate in float.
+// Both FP16 and BF16 Add/Mean accumulate in double to match baseline strict-math
+// precision and prevent BF16 FP32 overflow -> (+inf)+(-inf)=NaN on finite
+// large-magnitude inputs, while Maximum/Minimum accumulate in float.
 template <bool IS_BF16, typename AccT>
 __global__ void __launch_bounds__(256) k_reduce_block_half(T0ReduceOp op,
                                                            const void* __restrict__ x_void,
