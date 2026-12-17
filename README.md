@@ -14,7 +14,8 @@ Jittor 提供 Python 动态图、自动微分和神经网络接口，按实际�
 [文档与教程](#tutorials) · [贡献](#contributing)
 
 > 本页对应 **`master` 主分支（Jittor 2.0）**（升级变化与破坏性变更见 [Jittor 2.0 发布说明](docs/project/releases/2.0.md)）。
-> 2.0 正式发版到 PyPI 之前，PyPI 上仍为 1.3.x；请按下方源码步骤安装，依赖 1.x 原生语义的项目请锁定 `pip install "jittor<2"` 或改用 `1.3.11` 分支。
+> 当前源码树版本为 `2.0.0rc0`（预发布版，`pip` 默认不会选中）。2.0 正式发版到 PyPI 之前，PyPI 上仍为 1.3.x；
+> 请按下方源码步骤安装，依赖 1.x 原生语义的项目请锁定 `pip install "jittor<2"` 或改用 `1.3.11` 分支。
 
 > [!IMPORTANT]
 > **分支调整（2026-12）**：`master` 已指向 Jittor 2.0 代码线；原 1.x 代码线保留在 [`1.3.11`](https://github.com/Jittor/jittor/tree/1.3.11) 分支。
