@@ -34,62 +34,62 @@ The contracts retain their original review baseline `e3c369acb`; reorganizing th
 ```text
 python/
 ├── jittor/
-│   ├── __init__.py              # 根组合与运行时初始化
-│   ├── __init__.pyi             # 公开根的类型标注面
-│   ├── _core/                   # 原生 Python API 的实现域
-│   │   ├── api.py               # 编译核心引导之后的显式组合
-│   │   ├── var.py               # 张量构造、运算与 Var 绑定
-│   │   ├── module.py            # Module 与参数/缓冲归属
-│   │   ├── function.py          # 自定义自动微分上下文与梯度钩子
-│   │   ├── hooks.py             # 可移除句柄与钩子支持
-│   │   ├── flags.py             # 原生作用域与共享运行时状态
-│   │   ├── arg_policy.py        # 显式的不支持/忽略参数策略
-│   │   └── diagnostics.py       # 日志、性能分析、进程作用域与退出清理
+│   ├── __init__.py              # root composition and runtime initialization
+│   ├── __init__.pyi             # typing surface for the public root
+│   ├── _core/                   # implementation domain of the native Python API
+│   │   ├── api.py               # explicit composition after the compiled core boots
+│   │   ├── var.py               # tensor construction, operations and Var bindings
+│   │   ├── module.py            # Module, and parameter/buffer ownership
+│   │   ├── function.py          # custom autograd contexts and gradient hooks
+│   │   ├── hooks.py             # removable handles and hook support
+│   │   ├── flags.py             # native scopes and shared runtime state
+│   │   ├── arg_policy.py        # explicit unsupported/ignored argument policy
+│   │   └── diagnostics.py       # logging, profiling, process scopes and exit cleanup
 │   ├── _runtime/
-│   │   ├── core_api.py          # _core.api 的同对象历史别名
-│   │   ├── composition.py       # 显式的命名空间发布
-│   │   ├── install_order.py     # 有序的安装器注册与校验
-│   │   └── state.py             # 注入的原生 Flags 视图，不做引导期导入
+│   │   ├── core_api.py          # same-object historical alias of _core.api
+│   │   ├── composition.py       # explicit namespace publication
+│   │   ├── install_order.py     # ordered installer registration and validation
+│   │   └── state.py             # injected native Flags view, no bootstrap-time import
 │   ├── serialization/
-│   │   └── native.py            # 原生 save/load 与安全 pickle 实现
-│   ├── build/                   # 编译器/引导的实现归属
-│   │   ├── compiler.py          # 启动状态与构建编排
-│   │   ├── codegen.py           # 原生绑定/注册的源码生成
-│   │   ├── compilation.py       # 编译与自定义扩展操作
-│   │   └── utils/               # 独立工具，以 jittor_utils 名义导入
-│   ├── contrib/                 # 贡献算法与组合助手
-│   │   ├── ccl/                 # 连通域标记
-│   │   ├── loss3d/              # Chamfer 与推土机损失
-│   │   ├── math_util/           # gamma 函数与共享原生资源
-│   │   └── einops/              # 内置的张量表达式算法
-│   ├── nn/                      # 神经网络公开 API
-│   │   ├── modules/             # 有状态的 Module 实现
-│   │   ├── functional/          # 无状态的张量函数
-│   │   ├── backends/            # cuDNN 与只读的钩子调用适配
-│   │   ├── utils/               # weight norm 等构造助手
+│   │   └── native.py            # native save/load and safe pickle implementation
+│   ├── build/                   # compiler/bootstrap implementation ownership
+│   │   ├── compiler.py          # startup state and build orchestration
+│   │   ├── codegen.py           # source generation for native bindings/registration
+│   │   ├── compilation.py       # compilation and custom extension operations
+│   │   └── utils/               # standalone utilities, imported as jittor_utils
+│   ├── contrib/                 # contributed algorithms and composition helpers
+│   │   ├── ccl/                 # connected-component labeling
+│   │   ├── loss3d/              # Chamfer and earth mover's distance losses
+│   │   ├── math_util/           # gamma functions and shared native resources
+│   │   └── einops/              # built-in tensor expression algorithms
+│   ├── nn/                      # public neural network API
+│   │   ├── modules/             # stateful Module implementations
+│   │   ├── functional/          # stateless tensor functions
+│   │   ├── backends/            # cuDNN, and read-only hook-call adaptation
+│   │   ├── utils/               # construction helpers such as weight norm
 │   │   └── attention.py
-│   ├── autograd/                # 函数式自动微分
-│   ├── fft/                     # 可导的原生 FFT 命名空间
-│   ├── linalg/                  # 分解、求解、范数与缩并
-│   ├── distributions/           # 概率分布族与共享约束
-│   ├── init/                    # 初始化族与共享的 fan/gain 规则
-│   ├── ops/                     # 张量、索引、归约与形状实现
-│   ├── misc/                    # 已弃用的同对象张量 API 门面
-│   ├── pool/                    # 已弃用的同对象池化 API 门面
-│   ├── optim/                   # 优化器门面与算法模块
-│   ├── sparse/                  # COO 稀疏张量与稀疏卷积
+│   ├── autograd/                # functional autograd
+│   ├── fft/                     # differentiable native FFT namespace
+│   ├── linalg/                  # decompositions, solvers, norms and contractions
+│   ├── distributions/           # distribution families and shared constraints
+│   ├── init/                    # initializer families and shared fan/gain rules
+│   ├── ops/                     # tensor, indexing, reduction and shape implementations
+│   ├── misc/                    # deprecated same-object facade for the tensor API
+│   ├── pool/                    # deprecated same-object facade for the pooling API
+│   ├── optim/                   # optimizer facade and algorithm modules
+│   ├── sparse/                  # COO sparse tensors and sparse convolution
 │   ├── compat/
-│   │   ├── torch/               # 规范的 Torch 风格 API 兼容
-│   │   ├── fsdp2/               # 分布式 FSDP2 兼容
-│   │   ├── triton/              # Triton API 桥接与部署命令
-│   │   ├── shim/                # Torch shim 运行时与部署命令
+│   │   ├── torch/               # canonical Torch-style API compatibility
+│   │   ├── fsdp2/               # distributed FSDP2 compatibility
+│   │   ├── triton/              # Triton API bridge and deployment commands
+│   │   ├── shim/                # Torch shim runtime and deployment commands
 │   │   ├── module_patcher.py
 │   │   └── external_backend.py
-│   ├── selftest.py              # 安装后的冒烟测试
-│   ├── tools/                   # 用户工具，含 benchmarking.py
-│   ├── backends/                # 源码 checkout 的包路径桥接
-│   └── distributed/             # 原生启动、rendezvous 与通信助手
-└── jittor_utils/                # 通向 jittor/build/utils 的独立导入桥
+│   ├── selftest.py              # post-install smoke test
+│   ├── tools/                   # user-facing tools, including benchmarking.py
+│   ├── backends/                # package path bridge for a source checkout
+│   └── distributed/             # native launch, rendezvous and communication helpers
+└── jittor_utils/                # standalone import bridge to jittor/build/utils
 ```
 
 ## Package composition contract
@@ -107,8 +107,8 @@ API contract.
 The dependency direction is:
 
 ```text
-nn.modules -> nn.functional -> Jittor 张量/核心运算
-nn.backends ----------------> 显式的后端/编译器接口
+nn.modules -> nn.functional -> Jittor tensor/core operations
+nn.backends ----------------> explicit backend/compiler interfaces
 ```
 
 **A functional module must not import a stateful layer implementation.** Backend adapters must
