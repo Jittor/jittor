@@ -2544,10 +2544,11 @@ PyObject* rms_norm_registered_inference(PyObject* module, PyObject* dict, PyObje
     NanoString input_dtype = GET_RAW_PTR(VarHolder, x)->var->dtype();
     NanoString weight_dtype = GET_RAW_PTR(VarHolder, weight)->var->dtype();
     if (input_dtype != weight_dtype) return nullptr;
-    // BF16 has a separately rounded, weight-after-normalization ACL path.
-    // Its Python owner stays in charge, as does every gradient-enabled call.
-    if ((input_dtype != ns_float16 && input_dtype != ns_float32)
-            || (weight_dtype != ns_float16 && weight_dtype != ns_float32)) return nullptr;
+    // Gradient-enabled calls stay with the Python owner; inference with
+    // matching FP16/BF16/FP32 weight reaches the registered RMSNorm kernel directly.
+    if ((input_dtype != ns_float16 && input_dtype != ns_bfloat16 && input_dtype != ns_float32)
+            || (weight_dtype != ns_float16 && weight_dtype != ns_bfloat16 && weight_dtype != ns_float32))
+        return nullptr;
     PyObjHolder call_args(PyTuple_Pack(3, x, weight, eps));
     for (PyObject* name : {rms_training_name, rms_inference_name}) {
         PyObject* selected = kernel_select(name, call_args.obj, nullptr);

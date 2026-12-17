@@ -53,14 +53,26 @@ def nan_to_num(input, nan=0.0, posinf=None, neginf=None):
     else:
         upper = posinf
         lower = neginf
+    nan_val = 0.0 if nan is None else float(nan)
+    upper_f = float(upper)
+    lower_f = float(lower)
+    if (dname in ("float16", "bfloat16", "float32")
+            and getattr(input, "placement_backend", 0) == 2
+            and int(input.numel()) > 0):
+        import math
+        if math.isfinite(nan_val) and math.isfinite(upper_f) and math.isfinite(lower_f):
+            from jittor.backends.acl.kernels.ops.nantonum_op import nan_to_num_acl
+            acl_out = nan_to_num_acl(input, nan_val, upper_f, lower_f)
+            if acl_out is not None:
+                return acl_out
     from jittor._core.var import device_scope_like
     with device_scope_like(input, prefer_reference=True):
         is_nan = jt.isnan(input)
         is_posinf = input == float("inf")
         is_neginf = input == float("-inf")
-        out = jt.ternary(is_nan, jt.full_like(input, nan).stop_grad(), input)
-        out = jt.ternary(is_posinf, jt.full_like(input, upper).stop_grad(), out)
-        out = jt.ternary(is_neginf, jt.full_like(input, lower).stop_grad(), out)
+        out = jt.ternary(is_nan, jt.full_like(input, nan_val).stop_grad(), input)
+        out = jt.ternary(is_posinf, jt.full_like(input, upper_f).stop_grad(), out)
+        out = jt.ternary(is_neginf, jt.full_like(input, lower_f).stop_grad(), out)
     return out
 
 

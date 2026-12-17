@@ -781,7 +781,7 @@ class _Event:
         elif not isinstance(stream, _Stream):
             raise TypeError("record expects a torch.cuda.Stream or None")
         dev_idx = stream._device_index()
-        if _has_native_cuda_device(dev_idx):
+        if _has_native_cuda_device(dev_idx) and not (jt.compiler.has_acl and int(stream.cuda_stream) == 0):
             create_fn = getattr(jt.core, "_cuda_user_event_create", None)
             record_fn = getattr(jt.core, "_cuda_user_event_record", None)
             if callable(create_fn) and callable(record_fn):
@@ -1185,6 +1185,31 @@ def _cuda_mem_get_info_fn():
     return fn
 
 
+_ACL_MEM_GET_INFO_CACHE = [False, None]
+
+
+def _acl_mem_get_info_fn():
+    if _ACL_MEM_GET_INFO_CACHE[0]:
+        return _ACL_MEM_GET_INFO_CACHE[1]
+    _ACL_MEM_GET_INFO_CACHE[0] = True
+    try:
+        import ctypes as _ct
+        _lib = _ct.CDLL("libascendcl.so")
+        _fn = _lib.aclrtGetMemInfo
+        _fn.argtypes = [_ct.c_int, _ct.POINTER(_ct.c_size_t), _ct.POINTER(_ct.c_size_t)]
+        _fn.restype = _ct.c_int
+        def _query():
+            free_b, total_b = _ct.c_size_t(), _ct.c_size_t()
+            if _fn(1, _ct.byref(free_b), _ct.byref(total_b)) == 0 and total_b.value > 0:
+                return (int(free_b.value), int(total_b.value))
+            return None
+        _ACL_MEM_GET_INFO_CACHE[1] = _query
+        return _query
+    except (OSError, AttributeError, TypeError, ValueError) as exc:
+        swallowed("torch/installers/cuda/api.py _acl_mem_get_info_fn: aclrtGetMemInfo", exc)
+        return None
+
+
 def _mem_get_info(device=None, *a, **k):
     """torch.cuda.mem_get_info(device): the driver's free/total for *that* card.
 
@@ -1195,6 +1220,8 @@ def _mem_get_info(device=None, *a, **k):
     """
     fn = _cuda_mem_get_info_fn()
     index = _cuda_device_index(device)
+    if not fn and jt.compiler.has_acl:
+        fn = _acl_mem_get_info_fn()
     if fn:
         previous = current_device()
         try:

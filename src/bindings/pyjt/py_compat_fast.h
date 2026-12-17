@@ -413,10 +413,19 @@ PyObject* cuda_eager_scatter_inplace(PyObject* x_obj, int dim, PyObject* idx_obj
 // @pyjt(_try_cuda_eager_fused_adamw)
 bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta1,
     double beta2, double weight_decay, double eps);
+// Direct eager in-place ACL multi-tensor AdamW step via aclnnApplyAdamWV2.
+// @pyjt(_try_acl_eager_fused_adamw)
+bool try_acl_eager_fused_adamw(PyObject* active_entries, double lr, double beta1,
+    double beta2, double weight_decay, double eps);
 // Direct eager precompiled CUDA multi-tensor L2 clip_grad_norm_.
 // Returns (total_norm_scalar, out_dtype_kind) on success, or None to fall back.
 // @pyjt(_try_cuda_eager_clip_grad_norm)
 PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
+    double eps, PyObject* result_type);
+// Direct eager ACL multi-tensor L2 clip_grad_norm_ via aclnnForeachNorm + aclnnForeachMulScalar.
+// Returns (total_norm_scalar, out_dtype_kind) on success, or None to fall back.
+// @pyjt(_try_acl_eager_clip_grad_norm)
+PyObject* try_acl_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
     double eps, PyObject* result_type);
 // Direct eager CUDA contiguous tensor clone via stream-ordered D2D memcpy.
 // @pyjt(_cuda_eager_clone)

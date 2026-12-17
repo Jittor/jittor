@@ -123,18 +123,30 @@ def manual_seed_all(seed):
 
 
 def npu_rms_norm(input, weight, epsilon=1e-6):
-    """``torch_npu.npu_rms_norm``, as an ACL tensor graph.
+    """``torch_npu.npu_rms_norm``, dispatched to fused ACL RMSNorm when eligible.
 
     Returns the pair torch_npu returns, with None for the reciprocal-norm
     output the fused kernel also produces and callers rarely read.
     """
     _require_acl()
+    if isinstance(input, jt.Var) and input.ndim >= 1:
+        from .nn.extra_api import _try_acl_rms_norm
+        fused = _try_acl_rms_norm(input, (int(input.shape[-1]),), weight, epsilon)
+        if fused is not None:
+            return fused, None
     mean_square = jt.mean(input * input, dim=-1, keepdims=True)
-    return input * jt.rsqrt(mean_square + epsilon) * weight, None
+    out = input * jt.rsqrt(mean_square + epsilon)
+    if weight is not None:
+        out = out * weight
+    return out, None
 
 
 def npu_rotary_mul(input, cos, sin):
     _require_acl()
+    from jittor._runtime.dispatch import try_dispatch
+    fused = try_dispatch("nn.neox_rope.inference", input, cos, sin)
+    if fused is not None:
+        return fused
     half = input.shape[-1] // 2
     rotated = jt.concat((-input[..., half:], input[..., :half]), dim=-1)
     return input * cos + rotated * sin
@@ -142,6 +154,22 @@ def npu_rotary_mul(input, cos, sin):
 
 def npu_swiglu(input, dim=-1):
     _require_acl()
+    if isinstance(input, jt.Var) and input.ndim > 0:
+        axis = int(dim) % int(input.ndim)
+        if axis == input.ndim - 1:
+            from jittor._runtime.dispatch import try_dispatch
+            fused = try_dispatch("nn.silu_and_mul", input)
+            if fused is not None:
+                return fused
+        elif int(input.shape[axis]) > 0 and int(input.shape[axis]) % 2 == 0:
+            from jittor._core.dtypes import dtype_name as _dtype_name
+            from jittor._runtime.dispatch import dispatch_context
+            if (_dtype_name(input.dtype) in ("float16", "bfloat16", "float32")
+                    and dispatch_context((input,)).backend == "acl"):
+                from jittor.backends.acl.kernels.ops.silu_op import SwiGluACL
+                from jittor.backends.acl.kernels._soc import kernel_available
+                if getattr(jt.flags, "no_grad", 0) or kernel_available("SwiGluBackward"):
+                    return SwiGluACL()(input, axis)
     gate, value = jt.chunk(input, 2, dim=dim)
     return (gate * jt.sigmoid(gate)) * value
 

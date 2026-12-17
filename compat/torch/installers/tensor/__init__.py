@@ -1066,6 +1066,57 @@ def _cat_impl(tensors, dim=0, out=None, axis=None):
             fused = try_dispatch("nn.neox_rope_concat.inference", *tensors)
             if fused is not None:
                 return fused
+        if (dim in (-1, 3) and jt.flags.use_cuda and jt.flags.no_grad
+                and not jt.flags.amp_reg and type(tensors) in (list, tuple) and len(tensors) == 2
+                and isinstance(tensors[0], jt.Var) and isinstance(tensors[1], jt.Var)
+                and tensors[0].ndim == 4 and tensors[1].ndim == 4
+                and hasattr(tensors[0], "_jt_partial_neox_rope")):
+            meta = getattr(tensors[0], "_jt_partial_neox_rope", None)
+            if isinstance(meta, tuple) and len(meta) == 12:
+                (base, base_ptr, base_ver, cos_t, cos_ptr, cos_ver,
+                 sin_t, sin_ptr, sin_ver, rdim, out_ptr, out_ver) = meta
+                tail = tensors[1]
+                tail_base = tail._view_base_object() if hasattr(tail, "_view_base_object") else None
+                if (tensors[0].var_ptr == out_ptr
+                        and tensors[0]._saved_storage_version() == out_ver
+                        and tail_base is base
+                        and base.var_ptr == base_ptr
+                        and base._saved_storage_version() == base_ver
+                        and cos_t.var_ptr == cos_ptr
+                        and cos_t._saved_storage_version() == cos_ver
+                        and sin_t.var_ptr == sin_ptr
+                        and sin_t._saved_storage_version() == sin_ver
+                        and tuple(int(d) for d in tail.shape[:3]) == tuple(int(d) for d in base.shape[:3])
+                        and int(tail.shape[3]) == int(base.shape[3]) - rdim
+                        and tail._storage_offset() == rdim
+                        and tuple(int(s) for s in tail._storage_strides()) == tuple(int(s) for s in base._storage_strides())):
+                    from jittor.backends.acl.kernels.ops.qk_norm_rope_op import rms_norm_partial_neox_rope_acl
+                    rms_meta = getattr(base, "_jt_rms_norm_src", None)
+                    fused_pr = None
+                    if isinstance(rms_meta, tuple) and len(rms_meta) == 9:
+                        (rms_x, rms_x_ptr, rms_x_ver, rms_w, rms_w_ptr, rms_w_ver,
+                         rms_eps, rms_out_ptr, rms_out_ver) = rms_meta
+                        w_ok = (rms_w is None) or (
+                            isinstance(rms_w, jt.Var)
+                            and rms_w.var_ptr == rms_w_ptr
+                            and rms_w._saved_storage_version() == rms_w_ver
+                        )
+                        if (base.var_ptr == rms_out_ptr
+                                and base._saved_storage_version() == rms_out_ver
+                                and isinstance(rms_x, jt.Var)
+                                and rms_x.var_ptr == rms_x_ptr
+                                and rms_x._saved_storage_version() == rms_x_ver
+                                and w_ok
+                                and tuple(int(d) for d in rms_x.shape) == tuple(int(d) for d in base.shape)):
+                            fused_pr = rms_norm_partial_neox_rope_acl(
+                                rms_x, rms_w, cos_t, sin_t, rms_eps, rotary_dim=rdim, do_norm=True
+                            )
+                    if fused_pr is None:
+                        fused_pr = rms_norm_partial_neox_rope_acl(
+                            base, None, cos_t, sin_t, 0.0, rotary_dim=rdim, do_norm=False
+                        )
+                    if fused_pr is not None:
+                        return fused_pr
         if (jt.flags.use_cuda and type(tensors) in (list, tuple) and len(tensors) == 2
                 and isinstance(tensors[0], jt.Var) and isinstance(tensors[1], jt.Var)
                 and tensors[0].ndim > 0 and -tensors[0].ndim <= dim < tensors[0].ndim
@@ -1222,6 +1273,11 @@ def _maybe_tag_rotate_half(result, tensors, dim):
         src = _detect_rotate_half_source(tensors, 3)
         if src is not None:
             result._jt_rotate_half_src = src
+            if (not src.is_stop_grad()
+                    and (result.is_stop_grad()
+                         or tensors[0].is_stop_grad()
+                         or tensors[1].is_stop_grad())):
+                result._jt_rotate_half_no_grad = True
     return result
 
 

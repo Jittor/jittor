@@ -1315,6 +1315,38 @@ def _torch_getitem(self, slices):
                     k_val += dim0
                 if 0 <= k_val < dim0:
                     slices = k_val if slices.ndim == 0 else slice(k_val, k_val + 1)
+    if slices is None:
+        out = self.unsqueeze(0)
+        if _owner._var_has_cpu_residency_hint(self):
+            out = _owner._mark_cpu_like(out, self)
+        return out
+    if type(slices) is tuple:
+        dim_idx = 0
+        none_positions = None
+        pure_unsqueeze = True
+        ndim = self.ndim
+        for item in slices:
+            if item is None:
+                pos = dim_idx if none_positions is None else dim_idx + len(none_positions)
+                if none_positions is None:
+                    none_positions = [pos]
+                else:
+                    none_positions.append(pos)
+            elif type(item) is slice and item.start is None and item.stop is None and item.step is None:
+                dim_idx += 1
+                if dim_idx > ndim:
+                    pure_unsqueeze = False
+                    break
+            else:
+                pure_unsqueeze = False
+                break
+        if pure_unsqueeze and none_positions is not None:
+            out = self
+            for pos in none_positions:
+                out = out.unsqueeze(pos)
+            if _owner._var_has_cpu_residency_hint(self):
+                out = _owner._mark_cpu_like(out, self)
+            return out
     fast_getitem = _owner.jt.core._fast_getitem
     fast = fast_getitem(self, slices)
     if fast is not NotImplemented:
@@ -1510,14 +1542,25 @@ def _to_channels_last_3d(source, result, copy):
         return copy_channels_last_3d(result)
 
 
+_FAST_REAL_DTYPES = frozenset((
+    "float32", "float16", "bfloat16", "float64",
+    "int64", "int32", "int16", "int8", "uint8", "bool",
+))
+
+
 def _to(self, *args, **kwargs):
     d = getattr(self, "__dict__", None)
     if not d:
         if len(args) == 1 and not kwargs and isinstance(args[0], _owner.dtype):
-            if _jittor_dtype_name(self.dtype) == args[0].name:
-                placement = self.placement_backend
+            tgt_name = args[0].name
+            src_name = _jittor_dtype_name(self.dtype)
+            placement = self.placement_backend
+            if src_name == tgt_name:
                 if placement == 0 or (placement > 0 and self.location() != "cpu"):
                     return self
+            elif (tgt_name in _FAST_REAL_DTYPES and src_name in _FAST_REAL_DTYPES
+                  and placement > 0 and self.location() != "cpu"):
+                return self.cast(tgt_name)
     elif d.get("_torch_wrapper_meta") is not None:
         from ...wrapper_subclass import _w_to
         return _w_to(self, *args, **kwargs)
@@ -1682,36 +1725,39 @@ def _type_as(self, other):
     # CUDA constants created by Transformers on the host.
     return _to(self, other)
 
+from ...frontend import shared_memory_owner as _shared_memory_owner
+
+
 def _var_detach(self):
-    if getattr(self, "_torch_wrapper_meta", None) is not None:
+    sd = self.__dict__
+    if sd and sd.get("_torch_wrapper_meta") is not None:
         from ...wrapper_subclass import _w_detach
         return _w_detach(self)
     _context = get_install_context(_owner.jt)
-    Var = _context.state["Var"]
-    _native = _context.state["tensor_native_api"]
-    _native_detach = _native['_native_detach']
+    state = _context.state
+    _native_detach = state["tensor_native_api"]["_native_detach"]
     out = _native_detach(self)
     # Jittor's native detach marks the producing clone op as stopped while
     # leaving the returned Var's requires_grad bit set.  Torch's detached
     # tensor is a stopped leaf.  The torch-facing runtime selects
     # EXPLICIT_REQUIRES_GRAD, so apply that policy at this API boundary;
     # native Jittor callers retain the native behavior.
-    policy = getattr(getattr(_owner.jt, "autograd", None), "get_policy", None)
-    if Var is not _NativeVar or (
-            policy is not None and policy().stop_outputs_when_inputs_stopped):
-        # This Python method runs after the native binding's policy scope
-        # has restored its caller. Its frontend owner determines detach's
-        # contract even when the surrounding native policy is unchanged.
+    if state["Var"] is not _NativeVar:
         out = out.stop_grad()
-    if getattr(self, "_torch_0d", False):
-        out._torch_0d = True
-    from ...frontend import shared_memory_owner
-    shared = shared_memory_owner(self)
-    if shared is self:
-        for name in ("_torch_shared_memory_handle", "_torch_shared_memory_spec"):
-            setattr(out, name, getattr(self, name))
-    elif shared is not None:
-        out._torch_shared_memory_view_owner = shared
+    else:
+        policy = getattr(getattr(_owner.jt, "autograd", None), "get_policy", None)
+        if policy is not None and policy().stop_outputs_when_inputs_stopped:
+            out = out.stop_grad()
+    if sd:
+        if sd.get("_torch_0d", False):
+            out._torch_0d = True
+        if "_torch_shared_memory_handle" in sd or "_torch_shared_memory_view_owner" in sd:
+            shared = _shared_memory_owner(self)
+            if shared is self:
+                out._torch_shared_memory_handle = sd["_torch_shared_memory_handle"]
+                out._torch_shared_memory_spec = sd["_torch_shared_memory_spec"]
+            elif shared is not None:
+                out._torch_shared_memory_view_owner = shared
     return out
 
 
@@ -1877,9 +1923,18 @@ def _ndarray_operand_var(value, like):
     default), so ``np_array / t`` reported requires_grad=True for constant
     inputs and NumPy then refused to convert the result.
     """
-    var = _owner.jt.array(_owner.np.ascontiguousarray(value), dtype=str(value.dtype)).stop_grad()
+    arr = _owner.np.ascontiguousarray(value)
     if bool(getattr(like, "is_cuda", False)):
-        var = var.cuda()
+        var = _owner.jt.array(arr, dtype=str(value.dtype)).stop_grad()
+        var = _move_to_accel_like(var, like)
+    else:
+        _prev = _owner.jt.core._set_construction_placement(0, 0)
+        try:
+            var = _owner.jt.array(arr, dtype=str(value.dtype)).stop_grad()
+        finally:
+            _owner.jt.core._restore_construction_placement(_prev)
+        if getattr(var, "placement_backend", 0) != 0:
+            var = var.cpu()
     return var
 
 
@@ -2615,14 +2670,15 @@ def _var_norm(self, p="fro", dim=None, keepdims=None, *rest,
 
 
 def _binary_native(opname, left, right, native_api=None):
+    owner = _owner
     if native_api is None:
-        native_api = get_install_context(_owner.jt).state["tensor_native_api"]
+        native_api = get_install_context(owner.jt).state["tensor_native_api"]
     if _preserve_autocast_arithmetic():
-        with _owner.jt.flag_scope(amp_reg=0):
+        with owner.jt.flag_scope(amp_reg=0):
             result = native_api["operators"][opname](left, right)
     else:
         result = native_api["operators"][opname](left, right)
-    return _owner._mark_cpu_like(result, left, right)
+    return owner._mark_cpu_like(result, left, right)
 
 
 #: A Python scalar of these kinds against a tensor of these dtypes leaves the
@@ -2648,6 +2704,13 @@ def _own_dtype_name(value, native_api):
         return _jittor_dtype_name(value.dtype)
     return str(descriptor.__get__(value, type(value)))
 
+
+
+def _move_to_accel_like(var, ref):
+    dev_idx = getattr(ref, "device_id", None)
+    if dev_idx is None or int(dev_idx) < 0:
+        dev_idx = _owner.jt.current_device()
+    return var.to_device(int(dev_idx))
 
 def _promoting_binary(self, other, opname, reflected):
     context = get_install_context(_owner.jt)
@@ -2690,9 +2753,9 @@ def _promoting_binary(self, other, opname, reflected):
         other_cuda = bool(getattr(other, "is_cuda", False))
         if self_cuda != other_cuda and (self_scalar or other_scalar):
             if self_scalar and not other_scalar:
-                self = self.cuda() if other_cuda else self.cpu()
+                self = _move_to_accel_like(self, other) if other_cuda else self.cpu()
             elif other_scalar and not self_scalar:
-                other = other.cuda() if self_cuda else other.cpu()
+                other = _move_to_accel_like(other, self) if self_cuda else other.cpu()
         da, db = _own_dtype_name(self, native_api), _own_dtype_name(other, native_api)
         if da == db and not da.startswith("uint"):
             out = _binary_native(opname, self, other, native_api)
@@ -2736,7 +2799,7 @@ def _promoting_binary(self, other, opname, reflected):
             scalar_dtype = _owner._dtype_to_str(g.result_type(self, other))
         scalar = _owner.jt.array(other, dtype=scalar_dtype)
         if bool(getattr(self, "is_cuda", False)):
-            scalar = scalar.cuda()
+            scalar = _move_to_accel_like(scalar, self)
         elif bool(getattr(self, "is_cpu", False)):
             scalar = scalar.cpu()
         # Python numbers are constants in Torch autograd. Placement conversion
@@ -2865,10 +2928,20 @@ _FAST_BINARY_OPERATORS = ('__add__', '__radd__', '__sub__', '__rsub__',
                           '__mul__', '__rmul__', '__truediv__', '__rtruediv__')
 
 
-def _try_fused_neox_rope_add(cos_term, src, sin_tensor):
-    """Fuse ``(x * cos) + (rotate_half(x) * sin)`` into one CUDA RoPE kernel."""
+def _try_fused_neox_rope_add(cos_term, src, sin_tensor, sin_term=None):
+    """Fuse ``(x * cos) + (rotate_half(x) * sin)`` into one CUDA/ACL RoPE kernel."""
+    if not _owner.jt.flags.no_grad:
+        if not src.is_stop_grad() and (
+            cos_term.is_stop_grad()
+            or (sin_term is not None and sin_term.is_stop_grad())
+        ):
+            return None
+        if sin_term is not None and not sin_tensor.is_stop_grad() and sin_term.is_stop_grad():
+            return None
     cos_tensor = _owner.jt.core._neox_rope_cosine(cos_term, src)
     if cos_tensor is None:
+        return None
+    if not _owner.jt.flags.no_grad and not cos_tensor.is_stop_grad() and cos_term.is_stop_grad():
         return None
     from jittor._runtime.dispatch import try_dispatch
     fused = try_dispatch("nn.neox_rope.inference", src, cos_tensor, sin_tensor)
@@ -2940,7 +3013,7 @@ def _tag_one_plus(var_operand, scalar_operand, out):
 
 def _try_rope_add(self, other, cos_term, sin_term, tag, reflected=False):
     if len(tag) == 2:
-        return _try_fused_neox_rope_add(cos_term, tag[0], tag[1])
+        return _try_fused_neox_rope_add(cos_term, tag[0], tag[1], sin_term=sin_term)
     if _autocast_state.order:
         return None
     operands = interleaved_rope.sum_operands(cos_term, sin_term, tag)
@@ -3119,11 +3192,21 @@ def _cuda_scalar_multiply(self, other):
 def _tag_rope_sin_mul(left, right, out):
     rh_src = getattr(left, "_jt_rotate_half_src", None)
     if rh_src is not None and isinstance(right, _owner.jt.Var):
-        out._jt_rope_sin = (rh_src, right)
+        if _owner.jt.flags.no_grad or not (
+            getattr(left, "_jt_rotate_half_no_grad", False)
+            or (not rh_src.is_stop_grad() and (left.is_stop_grad() or out.is_stop_grad()))
+            or (not right.is_stop_grad() and out.is_stop_grad())
+        ):
+            out._jt_rope_sin = (rh_src, right)
     elif isinstance(right, _owner.jt.Var):
         rh_src = getattr(right, "_jt_rotate_half_src", None)
         if rh_src is not None:
-            out._jt_rope_sin = (rh_src, left)
+            if _owner.jt.flags.no_grad or not (
+                getattr(right, "_jt_rotate_half_no_grad", False)
+                or (not rh_src.is_stop_grad() and (right.is_stop_grad() or out.is_stop_grad()))
+                or (not left.is_stop_grad() and out.is_stop_grad())
+            ):
+                out._jt_rope_sin = (rh_src, left)
     plain_ln = getattr(left, "_jt_plain_ln", None)
     if (isinstance(plain_ln, tuple) and len(plain_ln) >= 2
             and isinstance(right, _owner.jt.Var)):
@@ -3159,7 +3242,8 @@ def _try_split_silu_mul(activated, value, tag):
             or id(activated) in _owner.get_tensor_state(_owner.jt).retained):
         return None
     from jittor._runtime.dispatch import try_dispatch
-    from jittor.backends.cuda.kernels.nn import swiglu_cuda  # noqa: F401
+    if gate.placement_backend == 1:
+        from jittor.backends.cuda.kernels.nn import swiglu_cuda  # noqa: F401
 
     return try_dispatch("nn.silu_and_mul.split", gate, value)
 

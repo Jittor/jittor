@@ -1022,7 +1022,7 @@ def _native_generator(generator):
     backend, ordinal = placement if placement is not None else (0, 0)
     selected = str(getattr(native, "device", "cpu"))
     kind = selected.split(":", 1)[0]
-    expected = "cpu" if backend == 0 else "cuda" if backend == 1 else "unsupported"
+    expected = "cpu" if backend == 0 else "cuda" if backend in (1, 2) else "unsupported"
     if kind != expected:
         raise RuntimeError("Expected a '%s' device type for generator but found '%s'" % (expected, kind))
     if kind == "cuda":

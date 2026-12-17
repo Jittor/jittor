@@ -388,15 +388,17 @@ def _skip_clones(var):
     """Unwrap pending zero-copy ``clone`` nodes without dropping a grad barrier."""
     flags = getattr(jt, "flags", None)
     no_grad = bool(getattr(flags, "no_grad", False))
+    # Native detach() attaches a grad barrier to the producing clone op while
+    # leaving the output Var is_stop_grad() False, so never unwrap clone ops
+    # when autograd is active.
+    if not no_grad:
+        return var
     while (
         getattr(var, "_producer_name", None) is not None
         and not var.is_finished
         and var._producer_name() == "clone"
     ):
-        inp = var._input(0)
-        if not no_grad and var.is_stop_grad() and not inp.is_stop_grad():
-            break
-        var = inp
+        var = var._input(0)
     return var
 
 
@@ -405,22 +407,41 @@ def _repeated_heads(tensor):
 
     Transformers' ``repeat_kv`` -- ``x[:, :, None].expand(b, h, group, s, d)
     .reshape(b, h * group, s, d)`` -- which it calls before attention whenever
-    it builds an explicit mask, as it does under ``torch.compile``. Read in
-    place, the copy of every key and value head `group` times is never made,
-    and the backward does not keep it.
+    it builds an explicit mask, as it does under ``torch.compile`` or on NPU.
+    Read in place, the copy of every key and value head `group` times is never
+    made, and the backward does not keep it.
     """
+    flags = getattr(jt, "flags", None)
+    no_grad = bool(getattr(flags, "no_grad", False))
+    orig = tensor
+    if not no_grad and getattr(orig, "retains_grad", False):
+        return None
     tensor = _skip_clones(tensor)
+    while (
+        getattr(tensor, "_producer_name", None) is not None
+        and not tensor.is_finished
+        and tensor._producer_name() == "contiguous"
+    ):
+        if not no_grad and getattr(tensor, "retains_grad", False):
+            return None
+        tensor = _skip_clones(tensor._input(0))
     producer_name = getattr(tensor, "_producer_name", None)
     if producer_name is None or tensor.is_finished or producer_name() != "reshape":
+        return None
+    if not no_grad and getattr(tensor, "retains_grad", False):
         return None
     expanded = _skip_clones(tensor._input(0))
     if expanded.is_finished:
         return None
     if expanded._producer_name() == "contiguous":
+        if not no_grad and getattr(expanded, "retains_grad", False):
+            return None
         expanded = _skip_clones(expanded._input(0))
         if expanded.is_finished:
             return None
     if expanded._producer_name() != "broadcast_to":
+        return None
+    if not no_grad and getattr(expanded, "retains_grad", False):
         return None
     shape = _shape(expanded)
     if len(shape) != 5 or _shape(tensor) != (shape[0], shape[1] * shape[2]) + shape[3:]:
@@ -428,14 +449,28 @@ def _repeated_heads(tensor):
     b, heads, group, length, dim = shape
     unsqueezed = _skip_clones(expanded._input(0))
     while not unsqueezed.is_finished and unsqueezed._producer_name() == "contiguous":
+        if not no_grad and getattr(unsqueezed, "retains_grad", False):
+            return None
         unsqueezed = _skip_clones(unsqueezed._input(0))
     if _shape(unsqueezed) != (b, heads, 1, length, dim):
         return None
-    if not unsqueezed.is_finished and unsqueezed._producer_name() == "getitem":
-        src = _skip_clones(unsqueezed._input(0))
-        if _shape(src) == (b, heads, length, dim):
-            return src, group
-    return unsqueezed.reshape((b, heads, length, dim)), group
+    if not no_grad and getattr(unsqueezed, "retains_grad", False):
+        return None
+    src = None
+    if not unsqueezed.is_finished and unsqueezed._producer_name() in ("getitem", "reshape", "unsqueeze"):
+        cand = _skip_clones(unsqueezed._input(0))
+        if _shape(cand) == (b, heads, length, dim):
+            src = cand
+    if src is None:
+        src = unsqueezed.reshape((b, heads, length, dim))
+    if not no_grad:
+        orig_stop = orig.is_stop_grad()
+        src_stop = src.is_stop_grad()
+        if orig_stop and not src_stop:
+            src = src.stop_grad()
+        elif not orig_stop and src_stop:
+            return None
+    return src, group
 
 
 #: The `nn.fused_attention` kernel that answered the last call this module
