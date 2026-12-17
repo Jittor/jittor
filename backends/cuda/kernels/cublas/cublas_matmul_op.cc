@@ -23,6 +23,19 @@
 #include "core/executor.h"
 #include "runtime/device.h"
 #include <map>
+#include <cstddef>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <vector>
+#ifndef _WIN32
+#include <cerrno>
+#include <unistd.h>
+#else
+#include <atomic>
+#include <process.h>
+#include <windows.h>
+#endif
 #include <tuple>
 #endif
 
@@ -33,7 +46,7 @@ namespace jittor {
 #if defined(IS_CUDA) && !defined(IS_ROCM) && !defined(IS_COREX) && CUDART_VERSION >= 11000
 static bool tune_bfloat16_product(int64 rows, int64 inner, int64 columns) {
     if (inner < 512 || columns < 512 || inner % 8 || columns % 8) return false;
-    return rows >= 128 && rows <= 1024 && columns >= 1536;
+    return rows >= 8 && rows <= 16384 && columns >= 1024;
 }
 
 static bool tune_wide_float32_projection(int64 rows, int64 inner, int64 columns) {
@@ -339,7 +352,108 @@ static void launch_gemm_bias(float* output, const float* bias, int64 size, int c
 #endif
 
 #if defined(JIT_cuda) && !defined(IS_ROCM) && CUDART_VERSION >= 11000
+DECLARE_FLAG(string, cache_path);
 namespace {
+
+constexpr uint32_t kShortGemmDiskMagic = 0x53474D50u;
+constexpr uint32_t kShortGemmDiskVersion = 2u;
+constexpr uint32_t kShortGemmPolicyVersion = 1u; // 32 candidates, 5 timed repeats, 0.990f BF16 / 1.0f FP32
+
+struct ShortGemmDiskRecord {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t policy_version;
+    uint32_t reserved;
+    size_t cublas_ver;
+    size_t workspace_budget;
+    int major;
+    int minor;
+    int sm_count;
+    int m;
+    int n;
+    int k;
+    int dtype;
+    int trans_a;
+    int has_bias;
+    int selected;
+    size_t bytes;
+    cublasLtMatmulAlgo_t algo;
+    uint64_t checksum;
+};
+
+static uint64_t short_gemm_record_checksum(const ShortGemmDiskRecord& rec) {
+    const uint8_t* ptr = reinterpret_cast<const uint8_t*>(&rec);
+    const size_t len = offsetof(ShortGemmDiskRecord, checksum);
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= static_cast<uint64_t>(ptr[i]);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static std::string short_gemm_cache_file(
+        size_t cublas_ver, size_t workspace_budget, int major, int minor, int sm_count,
+        int m, int n, int k, int dtype, bool transpose_a, bool has_bias) {
+    if (cache_path.empty()) return "";
+    std::string dir = cache_path;
+    while (!dir.empty() && (dir.back() == '"' || dir.back() == '\'' || dir.back() == '/'))
+        dir.pop_back();
+    while (!dir.empty() && (dir.front() == '"' || dir.front() == '\''))
+        dir.erase(dir.begin());
+    if (dir.empty()) return "";
+    char buf[256];
+    std::snprintf(buf, sizeof(buf),
+        "/short_gemm_v%u_p%u_%zu_ws%zu_sm%d%d_%d_%d_%d_%d_%d_%d%d.bin",
+        kShortGemmDiskVersion, kShortGemmPolicyVersion, cublas_ver, workspace_budget,
+        major, minor, sm_count, m, n, k, dtype,
+        transpose_a ? 1 : 0, has_bias ? 1 : 0);
+    return dir + buf;
+}
+
+static bool short_gemm_write_record_atomic(const std::string& cfile,
+                                           const ShortGemmDiskRecord& rec) {
+#ifndef _WIN32
+    std::string tmpl = cfile + ".tmp.XXXXXX";
+    std::vector<char> path_buf(tmpl.begin(), tmpl.end());
+    path_buf.push_back('\0');
+    int fd = ::mkstemp(path_buf.data());
+    if (fd < 0) return false;
+    const char* data = reinterpret_cast<const char*>(&rec);
+    size_t remaining = sizeof(rec);
+    bool ok = true;
+    while (remaining > 0) {
+        ssize_t n = ::write(fd, data, remaining);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ok = false;
+            break;
+        }
+        data += n;
+        remaining -= static_cast<size_t>(n);
+    }
+    if (::close(fd) != 0) ok = false;
+    if (!ok || std::rename(path_buf.data(), cfile.c_str()) != 0) {
+        ::unlink(path_buf.data());
+        return false;
+    }
+    return true;
+#else
+    static std::atomic<uint64_t> win_seq{0};
+    std::string tmp = cfile + ".tmp." + std::to_string(_getpid()) + "."
+        + std::to_string(++win_seq);
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    if (!out.good()) return false;
+    out.write(reinterpret_cast<const char*>(&rec), sizeof(rec));
+    out.close();
+    if (!out.good() || !MoveFileExA(tmp.c_str(), cfile.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        std::remove(tmp.c_str());
+        return false;
+    }
+    return true;
+#endif
+}
+
 struct ShortGemmPlan {
     cublasLtMatmulDesc_t operation = nullptr;
     cublasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr;
@@ -360,14 +474,14 @@ bool short_gemm(cublasHandle_t blas, int m, int n, int k,
         bool transpose_a, const float* bias) {
     static std::map<std::tuple<int, int, int, int, int, bool, bool>, ShortGemmPlan> plans;
     static cublasLtHandle_t lt = nullptr;
-    constexpr size_t workspace = 8 << 20;
+    constexpr size_t workspace = 32 << 20;
     const float alpha = 1.f, beta = 0.f;
     const auto key = std::make_tuple(current_device(), m, n, k, dtype, transpose_a, bias != nullptr);
     auto found = plans.find(key);
     if (found == plans.end()) {
         cudaStreamCaptureStatus capture;
         checkCudaErrors(cudaStreamIsCapturing(cudaStreamPerThread, &capture));
-        if (capture != cudaStreamCaptureStatusNone || plans.size() >= 128) return false;
+        if (capture != cudaStreamCaptureStatusNone || plans.size() >= 256) return false;
         auto& plan = plans[key];
         if ((!lt && cublasLtCreate(&lt) != CUBLAS_STATUS_SUCCESS)
                 || cublasLtMatmulDescCreate(&plan.operation, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS
@@ -386,6 +500,59 @@ bool short_gemm(cublasHandle_t blas, int m, int n, int k,
             checkCudaErrors(cublasLtMatmulDescSetAttribute(plan.operation,
                 CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)));
         }
+        cudaDeviceProp prop{};
+        const int dev = current_device();
+        checkCudaErrors(cudaGetDeviceProperties(&prop, dev));
+        const size_t cublas_ver = cublasLtGetVersion();
+        const std::string cfile = short_gemm_cache_file(
+            cublas_ver, workspace, prop.major, prop.minor, prop.multiProcessorCount,
+            m, n, k, static_cast<int>(dtype), transpose_a, bias != nullptr);
+        bool loaded_from_disk = false;
+        if (!cfile.empty()) {
+            ShortGemmDiskRecord rec;
+            std::memset(&rec, 0, sizeof(rec));
+            std::ifstream in(cfile, std::ios::binary);
+            char extra = 0;
+            if (in.good()
+                    && in.read(reinterpret_cast<char*>(&rec), sizeof(rec)).good()
+                    && in.gcount() == static_cast<std::streamsize>(sizeof(rec))
+                    && !in.read(&extra, 1)
+                    && rec.magic == kShortGemmDiskMagic
+                    && rec.version == kShortGemmDiskVersion
+                    && rec.policy_version == kShortGemmPolicyVersion
+                    && rec.reserved == 0u
+                    && rec.checksum == short_gemm_record_checksum(rec)
+                    && rec.cublas_ver == cublas_ver
+                    && rec.workspace_budget == workspace
+                    && rec.major == prop.major && rec.minor == prop.minor
+                    && rec.sm_count == prop.multiProcessorCount
+                    && rec.m == m && rec.n == n && rec.k == k
+                    && rec.dtype == static_cast<int>(dtype)
+                    && rec.trans_a == (transpose_a ? 1 : 0)
+                    && rec.has_bias == (bias != nullptr ? 1 : 0)
+                    && (rec.selected == 0 || rec.selected == 1)
+                    && rec.bytes <= workspace) {
+                if (rec.selected == 0) {
+                    if (rec.bytes == 0) {
+                        plan.selected = false;
+                        plan.bytes = 0;
+                        loaded_from_disk = true;
+                    }
+                } else {
+                    cublasLtMatmulHeuristicResult_t chk{};
+                    if (cublasLtMatmulAlgoCheck(lt, plan.operation, plan.a, plan.b,
+                                                plan.c, plan.c, &rec.algo, &chk) == CUBLAS_STATUS_SUCCESS
+                            && chk.state == CUBLAS_STATUS_SUCCESS
+                            && chk.workspaceSize <= workspace) {
+                        plan.algorithm = rec.algo;
+                        plan.bytes = chk.workspaceSize;
+                        plan.selected = true;
+                        loaded_from_disk = true;
+                    }
+                }
+            }
+        }
+        if (!loaded_from_disk) {
         auto scratch = runtime_executor().alloc_temp(workspace);
         cublasLtMatmulPreference_t preference = nullptr;
         checkCudaErrors(cublasLtMatmulPreferenceCreate(&preference));
@@ -404,10 +571,10 @@ bool short_gemm(cublasHandle_t blas, int m, int n, int k,
             checkCudaErrors(cublasLtMatmulPreferenceSetAttribute(preference,
                 CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &schemes, sizeof(schemes)));
         }
-        cublasLtMatmulHeuristicResult_t candidates[8];
+        cublasLtMatmulHeuristicResult_t candidates[32];
         int count = 0;
         auto status = cublasLtMatmulAlgoGetHeuristic(lt, plan.operation, plan.a, plan.b,
-            plan.c, plan.c, preference, 8, candidates, &count);
+            plan.c, plan.c, preference, 32, candidates, &count);
         cublasLtMatmulPreferenceDestroy(preference);
         if (status != CUBLAS_STATUS_SUCCESS || !count) return false;
 
@@ -417,7 +584,7 @@ bool short_gemm(cublasHandle_t blas, int m, int n, int k,
         auto measure = [&](auto launch) {
             if (launch() != CUBLAS_STATUS_SUCCESS) return 1.e30f;
             checkCudaErrors(cudaEventRecord(start, cudaStreamPerThread));
-            for (int repeat = 0; repeat < 3; ++repeat)
+            for (int repeat = 0; repeat < 5; ++repeat)
                 if (launch() != CUBLAS_STATUS_SUCCESS) return 1.e30f;
             checkCudaErrors(cudaEventRecord(end, cudaStreamPerThread));
             checkCudaErrors(cudaEventSynchronize(end));
@@ -442,7 +609,7 @@ bool short_gemm(cublasHandle_t blas, int m, int n, int k,
                     c, plan.c, c, plan.c, &candidate.algo, scratch.ptr,
                     candidate.workspaceSize, cudaStreamPerThread);
             });
-            if (elapsed < best * (dtype == CUDA_R_16BF ? 0.985f : 1.0f)) {
+            if (elapsed < best * (dtype == CUDA_R_16BF ? 0.990f : 1.0f)) {
                 best = elapsed;
                 plan.algorithm = candidate.algo;
                 plan.bytes = candidate.workspaceSize;
@@ -451,6 +618,29 @@ bool short_gemm(cublasHandle_t blas, int m, int n, int k,
         }
         checkCudaErrors(cudaEventDestroy(start));
         checkCudaErrors(cudaEventDestroy(end));
+        if (!cfile.empty()) {
+            ShortGemmDiskRecord rec;
+            std::memset(&rec, 0, sizeof(rec));
+            rec.magic = kShortGemmDiskMagic;
+            rec.version = kShortGemmDiskVersion;
+            rec.policy_version = kShortGemmPolicyVersion;
+            rec.reserved = 0u;
+            rec.cublas_ver = cublas_ver;
+            rec.workspace_budget = workspace;
+            rec.major = prop.major;
+            rec.minor = prop.minor;
+            rec.sm_count = prop.multiProcessorCount;
+            rec.m = m; rec.n = n; rec.k = k;
+            rec.dtype = static_cast<int>(dtype);
+            rec.trans_a = transpose_a ? 1 : 0;
+            rec.has_bias = bias != nullptr ? 1 : 0;
+            rec.selected = plan.selected ? 1 : 0;
+            rec.bytes = plan.selected ? plan.bytes : 0;
+            if (plan.selected) rec.algo = plan.algorithm;
+            rec.checksum = short_gemm_record_checksum(rec);
+            short_gemm_write_record_atomic(cfile, rec);
+        }
+        } // !loaded_from_disk
         found = plans.find(key);
     }
     const auto& plan = found->second;

@@ -15,6 +15,43 @@ from jittor._runtime.dispatch import backend_op
 _CUDA_EAGER_UNARY = getattr(jt.core, "_cuda_eager_unary", None)
 _CUDA_EAGER_RMS_NORM = getattr(jt.core, "_cuda_eager_rms_norm", None)
 _BACKEND_UNARY_EXT = backend_op("unary_ext")
+_CANONICAL_RMS_NORM_IMPLS = None
+
+
+def _get_canonical_rms_norm_impls():
+    global _CANONICAL_RMS_NORM_IMPLS
+    if _CANONICAL_RMS_NORM_IMPLS is None:
+        try:
+            from jittor.backends.cuda.kernels.nn import rms_norm_cuda as _rc
+            def _raw(attr):
+                fn = getattr(_rc, attr, None)
+                return getattr(fn, "__wrapped__", fn)
+            _CANONICAL_RMS_NORM_IMPLS = (
+                _raw("_rms_norm_single_round_cuda"),
+                _raw("_rms_norm_cuda"),
+                _raw("_rms_norm_weightless_cuda"),
+            )
+        except ImportError as exc:
+            from ....diagnostics import swallowed
+            swallowed("torch/installers/nn/functional.py _get_canonical_rms_norm_impls", exc)
+            _CANONICAL_RMS_NORM_IMPLS = (None, None, None)
+    return _CANONICAL_RMS_NORM_IMPLS
+
+
+def _rms_norm_inference_overridden(has_weight):
+    from jittor._runtime import dispatch as _jt_dispatch
+    canonical = _get_canonical_rms_norm_impls()
+    ops = (("nn.rms_norm.single_round.inference", 0), ("nn.rms_norm.inference", 1))
+    if not has_weight:
+        ops = ops + (("nn.rms_norm.weightless.inference", 2),)
+    for op_name, idx in ops:
+        entries = _jt_dispatch._kernels.get((op_name, "cuda"))
+        if not entries:
+            continue
+        expected = canonical[idx]
+        if len(entries) != 1 or getattr(entries[0], "implementation", None) is not expected:
+            return True
+    return False
 
 def _embedding_compat(input, weight, padding_idx=None, max_norm=None,
                       norm_type=2.0, scale_grad_by_freq=False, sparse=False):
@@ -150,7 +187,8 @@ def _rms_norm(input, normalized_shape, weight=None, eps=None):
             and tuple(input.shape[-1:]) == normalized
             and (weight is None or (
                 _dtype_to_str(weight.dtype) == name
-                and tuple(weight.shape) == normalized))):
+                and tuple(weight.shape) == normalized))
+            and not _rms_norm_inference_overridden(weight is not None)):
         eager = _CUDA_EAGER_RMS_NORM(input, weight, float(eps), False)
         if eager is not None:
             return eager
@@ -1300,6 +1338,48 @@ def _install_functional(ctx):
     if hasattr(F, "batch_norm"):
         from ...fx.proxy import wrap
         F.batch_norm = wrap(F.batch_norm)
+    if hasattr(nn, "dropout"):
+        def _dropout(input, p=0.5, training=True, inplace=False):
+            if p < 0.0 or p > 1.0:
+                raise ValueError(
+                    "dropout probability has to be between 0 and 1, but got %s" % (p,)
+                )
+            inplace = bool(inplace)
+            if not isinstance(training, bool):
+                raise TypeError(
+                    "dropout(): argument 'train' (position 3) must be bool, not %s"
+                    % (type(training).__name__,)
+                )
+            p_val = float(p)
+            if math.isnan(p_val):
+                raise RuntimeError(
+                    "dropout probability has to be between 0 and 1, but got %s" % (p,)
+                )
+            if not training or p_val == 0.0 or input.numel() == 0:
+                return input
+            dtype_name = _dtype_to_str(input.dtype)
+            is_float = dtype_name in ("float16", "bfloat16", "float32", "float64")
+            if p_val < 1.0 and not is_float:
+                if getattr(getattr(input, "device", None), "type", None) == "cuda" and not inplace:
+                    raise NotImplementedError(
+                        '"dropout" not implemented for \'%s\'' % (dtype_name,)
+                    )
+                raise RuntimeError(
+                    "result type Float can't be cast to the desired output type %s"
+                    % (dtype_name,)
+                )
+            if inplace:
+                _check_inplace_trainable(input)
+            if not input.requires_grad and not jt.flags.no_grad:
+                with jt.no_grad():
+                    out = nn.dropout(input, p=p_val, is_train=True)
+            else:
+                out = nn.dropout(input, p=p_val, is_train=True)
+            if inplace:
+                input.copy_(out)
+                return input
+            return out
+        F.dropout = _dropout
     if hasattr(nn, "relu"): F.relu = nn.relu
     if hasattr(nn, "gelu"): F.gelu = nn.gelu
     if hasattr(nn, "softmax"):

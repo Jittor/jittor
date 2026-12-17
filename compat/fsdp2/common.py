@@ -46,6 +46,9 @@ def _state_frontend(function):
     return invoke
 
 def _all_gather_shards(value, group=None):
+    if (getattr(value, "placement_backend", None) == 0 and group is not None
+            and group.size() > 1 and group._get_backend_name() == "nccl"):
+        value = value.cuda(jt.current_device())
     if group is None or group.ranks is None:
         return _world_all_gather_shards(value)
     if group.rank() < 0:
@@ -140,7 +143,7 @@ def _flat_threshold(name, default):
             "count) at which FSDP2 stops using flat sharding; leave it unset "
             "for {}.".format(name, raw, default))
 
-def _fsdp2_flat_enabled(world_size, total_numel):
+def _fsdp2_flat_enabled(world_size, total_numel, *, offload=False):
     """Whether to shard this module flat, and why.
 
     ``JITTOR_FSDP2_FLAT`` forces the answer (1/0). Left at "auto", the two
@@ -153,6 +156,13 @@ def _fsdp2_flat_enabled(world_size, total_numel):
         return False
     if value in ("1", "true", "yes"):
         return True
+    # With CPU offload a per-parameter partition keeps the optimizer's
+    # master dtype and the checkpoint leaf layout identical on every rank.
+    # A very large unit otherwise needs a second full contiguous buffer
+    # for both gathering and gradient packing, and leaves some ranks with
+    # empty optimizer parameters. Keep per-parameter shards in that case.
+    if offload or total_numel > 64 * 1024 * 1024:
+        return False
     max_world = _flat_threshold("JITTOR_FSDP2_FLAT_MAX_WORLD_SIZE",
                                 _FLAT_MAX_WORLD_SIZE)
     max_numel = _flat_threshold("JITTOR_FSDP2_FLAT_MAX_NUMEL",

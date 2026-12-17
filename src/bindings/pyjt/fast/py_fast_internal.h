@@ -71,7 +71,27 @@ void maybe_install_eager_mean();
 #endif
 
 // Shared helpers across fast modules
+extern PyObject* eager_param_type;
 bool extract_pending_host_f32(Var* v, float& out_f32);
+PyObject* fast_chunk_impl(PyObject* self, int64 chunks, int64 dim,
+                          PyObject* tensor_type, PyObject* param_type);
+PyObject* fast_split_impl(PyObject* self, PyObject* split_size_or_sections, int64 dim,
+                          PyObject* tensor_type, PyObject* param_type);
+PyObject* fast_binary_plain_op(PyObject* a, PyObject* b, int op_kind,
+                               PyObject* tensor_type, PyObject* param_type,
+                               PyObject* autocast_order, uint64 thread_id);
+PyObject* fast_view_from_vec(PyObject* self, PyObject* const* args, Py_ssize_t n);
+PyObject* fast_transpose_two_ints(PyObject* self, int64 d0, int64 d1);
+PyObject* fast_permute_from_vec(PyObject* self, PyObject* const* args, Py_ssize_t n);
+PyObject* fast_unsqueeze_int(PyObject* self, int64 dim);
+PyObject* fast_squeeze_opt(PyObject* self, PyObject* dim_obj);
+PyObject* fast_matmul_dispatch(PyObject* a, PyObject* b, bool is_bmm,
+                               PyObject* tensor_type, PyObject* param_type,
+                               PyObject* autocast_order, uint64 thread_id,
+                               PyObject* cublas_matmul_provider,
+                               PyObject* cublas_bmm_provider);
+PyObject* build_lt_linear_inference_shared(PyObject* x, PyObject* weight, PyObject* bias,
+                                           PyObject* header, PyObject* source_fn);
 bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj);
 #if defined(IS_ROCM) && !defined(IS_COREX) && PY_VERSION_HEX >= 0x03090000
 bool try_rocm_fresh_copy(PyObject* dst_obj, PyObject* src_obj);

@@ -315,7 +315,10 @@ struct AmpGradGuard {
         // the field by width rather than shifting the raw word is what keeps
         // _custom_flag and the requires_grad bookkeeping bits out of amp_reg;
         // the two sides now name the same field instead of the same number.
-        amp_reg |= op->flag(OpFlags::_prefer_32, OpFlags::_amp_nbits);
+        // Restore the forward operation's precision, including an explicit
+        // opt-out inside autocast. Inheriting the caller's half-precision
+        // bits can overflow FP32 intermediates such as rsqrt(x) cubed.
+        amp_reg = op->flag(OpFlags::_prefer_32, OpFlags::_amp_nbits);
     }
 
     ~AmpGradGuard() {

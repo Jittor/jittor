@@ -20,6 +20,16 @@
 
 namespace jittor {
 
+#ifdef HAS_ACCELERATOR
+DECLARE_FLAG(int, keep_graph);
+
+// A kept constant survives other recordings that reuse the pool's scratch.
+static Allocator* array_device_allocator(int device) {
+    Device target{accelerator_backend_id(), device};
+    return keep_graph ? get_regular_allocator(target, false) : get_allocator(target, false);
+}
+#endif
+
 ArrayOp::ArrayOp(const void* ptr, NanoVector shape, NanoString dtype)
     : ArrayOp(ArrayArgs{ptr, shape, dtype}) {}
 
@@ -117,7 +127,7 @@ void ArrayOp::run() {
             // delay free this allocation
             allocation.allocator = &delay_free;
         } else {
-            Allocator* dev_alloc = get_allocator({accelerator_backend_id(), device}, false);
+            Allocator* dev_alloc = array_device_allocator(device);
             Allocation dev_buf(dev_alloc, allocation.size);
             backend_copy(dev_buf.ptr, {accelerator_backend_id(), device},
                          host_ptr, {}, allocation.size, true);
@@ -129,7 +139,7 @@ void ArrayOp::run() {
         int device = output->placement.explicit_backend
             ? output->placement.device.index : output->device_id;
         if (device < 0) device = current_device();
-        Allocator* dev_alloc = get_allocator({accelerator_backend_id(), device}, false);
+        Allocator* dev_alloc = array_device_allocator(device);
         Allocation dev_buf(dev_alloc, allocation.size);
         backend_copy(dev_buf.ptr, {accelerator_backend_id(), device},
                      allocation.ptr, {}, allocation.size, true);

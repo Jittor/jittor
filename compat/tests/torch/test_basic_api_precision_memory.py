@@ -66,6 +66,17 @@ class TestBasicPrecision(unittest.TestCase):
     def _ref(self, tensor):
         return np.asarray(tensor.detach().cpu().numpy())
 
+    def test_linear_dtype_conversion_does_not_submit_unrelated_graphs(self):
+        from unittest.mock import patch
+        import jittor as jt
+
+        with patch.object(jt, "sync_all", wraps=jt.sync_all) as submit:
+            layer = torch.nn.Linear(3, 2, dtype=torch.float64)
+            submit.assert_not_called()
+        for parameter in layer.parameters():
+            self.assertEqual(parameter.dtype, torch.float64)
+            self.assertTrue(parameter.requires_grad)
+
     def test_float32_arithmetic_matches_numpy(self):
         rng = np.random.RandomState(0)
         a = rng.rand(64, 32).astype("float32")
@@ -192,15 +203,6 @@ class TestDeviceMemory(unittest.TestCase):
         del t
 
     def test_explicit_release_returns_device_memory(self):
-        """Release is available; ``empty_cache()`` is deliberately not it.
-
-        ``torch.cuda.empty_cache()`` defaults to a hint that does nothing,
-        because TRELLIS calls it inside its inference path where a collection
-        costs seconds; the opt-in is ``JITTOR_TORCH_CUDA_EMPTY_CACHE=gc``.
-        This asserts that the underlying release actually works, so a future
-        change to that default is a decision about cost rather than a guess
-        about whether anything is reclaimable.
-        """
         import gc as _gc
         import jittor as jt
 
@@ -218,12 +220,53 @@ class TestDeviceMemory(unittest.TestCase):
             self._allocated() - baseline, self.NBYTES * 0.5,
             "device memory was not reclaimed by an explicit collection")
 
-    def test_default_empty_cache_is_a_hint_that_does_not_grow_memory(self):
-        t = self._materialize(torch.ones(1024 * 1024, device="cuda"))
-        before = self._allocated()
+    def test_rsqrt_backward_preserves_fp32_under_half_autocast(self):
+        x = torch.full((2,), 0.000344, dtype=torch.float32, device="cuda", requires_grad=True)
+        upstream = torch.tensor([0., 1.], dtype=torch.float32, device="cuda")
+        with torch.autocast("cuda", dtype=torch.float16):
+            y = torch.rsqrt(x)
+            grad, = torch.autograd.grad(y, (x,), grad_outputs=upstream)
+        np.testing.assert_allclose(grad.cpu().numpy(), [0., -0.5 * 0.000344 ** -1.5], rtol=1e-5)
+
+    def test_empty_cache_releases_unused_blocks_and_preserves_live_tensors(self):
+        from unittest.mock import patch
+        from jittor.compat.torch.installers.cuda.api import _cuda_runtime
+
+        live = self._materialize(torch.ones(8, device="cuda"))
         torch.cuda.empty_cache()
-        self.assertLessEqual(self._allocated(), before)
+        t = self._materialize(torch.ones(self.ELEMENTS, device="cuda"))
         del t
+        torch.cuda.synchronize()
+        before = torch.cuda.memory_reserved()
+        with patch.object(_cuda_runtime(), "empty_cache_mode", "0"):
+            torch.cuda.empty_cache()
+            self.assertEqual(torch.cuda.memory_reserved(), before)
+        torch.cuda.empty_cache()
+        self.assertGreaterEqual(before - torch.cuda.memory_reserved(), self.NBYTES)
+        self.assertEqual(live.sum().item(), 8)
+
+    def test_cuda_discovery_and_cpu_tensors_leave_context_uninitialized(self):
+        import subprocess
+        from _helpers.child_process import PYTHON, child_env
+
+        code = """
+import ctypes
+import torch
+driver = ctypes.CDLL("libcuda.so.1")
+ctx = ctypes.c_void_p()
+available = torch.cuda.is_available()
+assert (torch.cuda.device_count() > 0) == available
+assert torch.tensor([3.], device="cpu").sum().item() == 3.
+torch.cuda.empty_cache()
+assert driver.cuCtxGetCurrent(ctypes.byref(ctx)) in (0, 3)
+assert not ctx.value
+if available:
+    a = torch.ones((2, 2), device="cuda")
+    assert (a @ a).sum().item() == 8.
+    assert driver.cuCtxGetCurrent(ctypes.byref(ctx)) == 0 and ctx.value
+"""
+        for extra in ({}, {"CUDA_VISIBLE_DEVICES": ""}):
+            subprocess.run([PYTHON, "-c", code], env=child_env(extra), check=True)
 
     def test_moving_to_cpu_does_not_allocate_another_device_buffer(self):
         """``.cpu()`` must not need a second device-side buffer.

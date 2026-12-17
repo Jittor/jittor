@@ -34,6 +34,7 @@ namespace jittor {
 
 DECLARE_RUNTIME_FLAG(bool, no_grad);
 DECLARE_FLAG(int, amp_reg);
+DECLARE_FLAG(int, auto_graph_replay);
 DECLARE_FLAG(int, auto_mixed_precision_level);
 DECLARE_FLAG(int, keep_graph);
 DECLARE_FLAG(int, acl_allow_hf32);
@@ -954,7 +955,36 @@ PyObject* rms_inference_name = nullptr;
 // `channels_last_activations` switch; and the key a weight keeps its OHWI
 // filter under. See `conv2d_inference`.
 PyObject* conv_execute = nullptr;
+PyObject* conv1d_execute = nullptr;
 PyObject* conv_cudnn_kernel = nullptr;
+PyObject* conv2d_allowed_kernels = nullptr;
+PyObject* conv1d_width_kernel = nullptr;
+uint64_t conv2d_subset_epoch = 0;
+bool conv2d_subset_ok = false;
+uint64_t conv1d_width_epoch = 0;
+bool conv1d_width_ok = false;
+
+bool conv2d_builtin_kernels_ok() {
+    if (!conv_cudnn_kernel || !conv2d_allowed_kernels) return false;
+    uint64_t cur = kernel_registry_epoch();
+    if (conv2d_subset_epoch != cur) {
+        conv2d_subset_epoch = cur;
+        conv2d_subset_ok = kernel_cuda_candidates_subset(
+            "conv2d", conv_cudnn_kernel, conv2d_allowed_kernels);
+    }
+    return conv2d_subset_ok;
+}
+
+bool conv1d_width_kernels_ok() {
+    uint64_t cur = kernel_registry_epoch();
+    if (conv1d_width_epoch != cur) {
+        conv1d_width_epoch = cur;
+        conv1d_width_ok = kernel_cuda_has_no_candidates("conv1d_width")
+            || (conv1d_width_kernel
+                && kernel_cuda_sole_candidate("conv1d_width", conv1d_width_kernel));
+    }
+    return conv1d_width_ok;
+}
 PyObject* cudnn_backend = nullptr;
 PyObject* conv_filter_key = nullptr;
 PyObject* conv2d_name = nullptr;
@@ -1042,6 +1072,7 @@ enum class FastExecuteKind : uint8_t {
     None = 0,
     Linear,
     Conv,
+    Conv1d,
     BatchNorm,
     LayerNorm,
     Dropout,
@@ -1137,6 +1168,7 @@ void refresh_frontend_dispatch(PyTypeObject* type, TypeInfo& info) {
     if (execute) {
         if (execute == linear_execute) info.fast_execute = FastExecuteKind::Linear;
         else if (execute == conv_execute) info.fast_execute = FastExecuteKind::Conv;
+        else if (conv1d_execute && execute == conv1d_execute) info.fast_execute = FastExecuteKind::Conv1d;
         else if (execute == batch_norm_execute) info.fast_execute = FastExecuteKind::BatchNorm;
         else if (execute == layer_norm_execute) info.fast_execute = FastExecuteKind::LayerNorm;
         else if (execute == dropout_execute) info.fast_execute = FastExecuteKind::Dropout;
@@ -1486,10 +1518,12 @@ PyObject* linear_with_bias_training(PyObject* module, PyObject* dict, PyObject* 
         // Its live alias history is observed below before building the Ops.
         // Parameter views retain the Python owner's more general handling.
         if (wh->view || bh->view) return false;
+        NanoString dt = xh->var->dtype();
+        if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16) return false;
         for (auto* holder : {xh, wh, bh}) {
             Var* value = holder->var;
             if (value->storage_offset_bytes || !value->is_contiguous()
-                    || value->dtype() != ns_float32
+                    || value->dtype() != dt
                     || (value->placement.explicit_backend
                         && value->placement.device.backend != BackendId::Cuda))
                 return false;
@@ -1499,6 +1533,7 @@ PyObject* linear_with_bias_training(PyObject* module, PyObject* dict, PyObject* 
         if (rank < 2 || w->shape.size() != 2 || b->shape.size() != 1
                 || a->num <= 0 || w->shape[0] <= 0 || w->shape[1] <= 0
                 || a->shape[rank - 1] != w->shape[1] || b->shape[0] != w->shape[0]
+                || a->placement != w->placement || a->placement != b->placement
                 || a->device_id != w->device_id || a->device_id != b->device_id
                 || !wh->get_requires_grad())
             return false;
@@ -1515,8 +1550,17 @@ PyObject* linear_with_bias_training(PyObject* module, PyObject* dict, PyObject* 
     for (auto* holder : {xh, wh, bh}) holder->observe_alias_history();
     if (!eligible()) return nullptr;
     PyTensorFrontendScope scope(x, nullptr, 0, false);
+    NanoString dt = xh->var->dtype();
     const int64 rows = xh->var->num / wh->var->shape[1];
-    if (rows >= 64 && rows <= 512 && wh->var->shape[0] >= 512 && wh->var->shape[1] >= 512) {
+    if (dt == ns_bfloat16) {
+        // Match _linear_bias_accumulator: single rounding via FP32 matmul accumulator + FP32 bias.
+        static auto make_cast_lt = op_constructor<VarPtr, Var*, NanoString>("unary");
+        auto product32 = make_cublas_matmul(xh->var, wh->var, false, true, true);
+        auto bias32 = make_cast_lt(bh->var, ns_float32);
+        auto sum32 = make_linear_bias_add(product32.ptr, bias32.ptr, ns_add);
+        return to_py_object<VarHolder*>(new VarHolder(make_cast_lt(sum32.ptr, ns_bfloat16)));
+    }
+    if (dt == ns_float32 && rows >= 64 && rows <= 512 && wh->var->shape[0] >= 512 && wh->var->shape[1] >= 512) {
         static auto make_biased = op_constructor<VarPtr, Var*, Var*, bool, bool, bool, Var*>(
             "cublas_matmul");
         return to_py_object<VarHolder*>(new VarHolder(
@@ -1556,6 +1600,66 @@ PyObject* wrap_like_input(PyObject* x, VarPtr&& value) {
     return to_py_object<VarHolder*>(new VarHolder(move(value)));
 }
 
+inline bool conv_attrs_canonical(PyObject* module, bool is_conv1d) {
+    PyTypeObject* module_type = Py_TYPE(module);
+    PyObject* ga_key = interned(getattribute_key, "__getattribute__");
+    static PyObject* base_ga = nullptr;
+    if (!base_ga) base_ga = _PyType_Lookup(&PyBaseObject_Type, ga_key);
+    if (_PyType_Lookup(module_type, ga_key) != base_ga)
+        return false;
+    static PyObject* k_groups = nullptr;
+    static PyObject* k_padding_mode = nullptr;
+    static PyObject* k_stride = nullptr;
+    static PyObject* k_padding = nullptr;
+    static PyObject* k_dilation = nullptr;
+    static PyObject* k_conv = nullptr;
+    static PyObject* k_in_channels = nullptr;
+    if (!k_groups) {
+        k_groups = PyUnicode_InternFromString("groups");
+        k_padding_mode = PyUnicode_InternFromString("padding_mode");
+        k_stride = PyUnicode_InternFromString("stride");
+        k_padding = PyUnicode_InternFromString("padding");
+        k_dilation = PyUnicode_InternFromString("dilation");
+        k_conv = PyUnicode_InternFromString("_conv");
+        k_in_channels = PyUnicode_InternFromString("in_channels");
+    }
+    if (_PyType_Lookup(module_type, name_weight())
+            || _PyType_Lookup(module_type, name_bias())
+            || _PyType_Lookup(module_type, k_groups)
+            || _PyType_Lookup(module_type, k_stride)
+            || _PyType_Lookup(module_type, k_padding)
+            || _PyType_Lookup(module_type, k_dilation))
+        return false;
+    PyObject* pm_attr = _PyType_Lookup(module_type, k_padding_mode);
+    if (pm_attr && !(PyUnicode_CheckExact(pm_attr)
+            && PyUnicode_CompareWithASCIIString(pm_attr, "zeros") == 0))
+        return false;
+    if (is_conv1d) {
+        if (_PyType_Lookup(module_type, k_conv)
+                || _PyType_Lookup(module_type, k_in_channels))
+            return false;
+    }
+    return true;
+}
+
+inline bool conv_cuda_operands_ok(const Var* a, const Var* w, const Var* b,
+                                  bool require_explicit_cuda) {
+    if (!runtime_flag_use_cuda() || accelerator_backend_id() != BackendId::Cuda)
+        return false;
+    auto on_cuda = [&](const Var* v) {
+        if (require_explicit_cuda)
+            return v->placement.explicit_backend && v->placement.device.backend == BackendId::Cuda;
+        return !v->placement.explicit_backend || v->placement.device.backend == BackendId::Cuda;
+    };
+    if (!on_cuda(a) || !on_cuda(w) || (b && !on_cuda(b)))
+        return false;
+    if (a->placement != w->placement || a->device_id != w->device_id)
+        return false;
+    if (b && (b->placement != a->placement || b->device_id != a->device_id))
+        return false;
+    return true;
+}
+
 // A half-precision `nn.Conv2d` on an inference call, as `_try_cudnn_conv2d`
 // builds it with channels-last activations: its filter already moved to OHWI
 // (or a 1x1 one relabelled), the input read as NHWC where it lies so, one
@@ -1563,9 +1667,10 @@ PyObject* wrap_like_input(PyObject* x, VarPtr&& value) {
 // NCHW view. 12.6 us of host time in Python a call, 53 of them a ResNet-50
 // forward. nullptr for anything else -- the first call, which moves the
 // filter, among it.
-PyObject* conv2d_inference(PyObject* dict, PyObject* x) {
+PyObject* conv2d_inference(PyObject* module, PyObject* dict, PyObject* x) {
     if (!conv_cudnn_kernel || !cudnn_backend || !conv_filter_key || !runtime_flag_no_grad() || amp_reg
-            || !runtime_flag_use_cuda() || !dict || !is_var(x))
+            || !runtime_flag_use_cuda() || accelerator_backend_id() != BackendId::Cuda
+            || !dict || !is_var(x) || !conv_attrs_canonical(module, false))
         return nullptr;
     PyObject* weight = PyDict_GetItem(dict, name_weight());
     PyObject* bias = PyDict_GetItem(dict, name_bias());
@@ -1590,9 +1695,53 @@ PyObject* conv2d_inference(PyObject* dict, PyObject* x) {
     if (sh <= 0 || sw <= 0 || dh <= 0 || dw <= 0 || ph < 0 || pw < 0) return nullptr;
     Var* a = GET_RAW_PTR(VarHolder, x)->var;
     Var* w = GET_RAW_PTR(VarHolder, weight)->var;
+    Var* bv_opt = has_bias ? GET_RAW_PTR(VarHolder, bias)->var : nullptr;
     NanoString dtype = a->dtype();
+    if (dtype == ns_float32 && w->dtype() == ns_float32
+            && (!has_bias || bv_opt->dtype() == ns_float32)
+            && conv_cuda_operands_ok(a, w, bv_opt, /*require_explicit_cuda=*/true)
+            && a->is_contiguous() && w->is_contiguous() && (!has_bias || bv_opt->is_contiguous())
+            && !has_op_dispatch_attr(x) && !has_op_dispatch_attr(weight)
+            && (!has_bias || !has_op_dispatch_attr(bias))
+            && a->shape.size() == 4 && w->shape.size() == 4 && a->shape[1] == w->shape[1]
+            && a->num > 0 && w->num > 0
+            && (!has_bias || (bv_opt->shape.size() == 1 && bv_opt->shape[0] == w->shape[0]))) {
+        int64 oh = (a->shape[2] + 2 * ph - dh * (w->shape[2] - 1) - 1) / sh + 1;
+        int64 ow = (a->shape[3] + 2 * pw - dw * (w->shape[3] - 1) - 1) / sw + 1;
+        // Skip 1x1 N=1 dense FP32 (handled by SGEMM in convolution.py) and
+        // channels-last FP32 chains (handled by _try_cudnn_conv2d).
+        bool is_1x1_n1 = (w->shape[2] == 1 && w->shape[3] == 1 && sh == 1 && sw == 1
+                          && ph == 0 && pw == 0 && a->shape[0] == 1 && oh * ow > 1);
+        if (oh > 0 && ow > 0 && !is_1x1_n1 && keep_graph != 2
+                && !channels_last_source(a) && has_op("cudnn_conv")) {
+            bool sel_ok = conv2d_builtin_kernels_ok();
+            if (!sel_ok) {
+                PyObjHolder st(Py_BuildValue("(ii)", sh, sw)), pd(Py_BuildValue("(ii)", ph, pw)),
+                    dl(Py_BuildValue("(ii)", dh, dw));
+                PyObjHolder call_args(PyTuple_Pack(7, x, weight, bias, st.obj, pd.obj, dl.obj, groups));
+                PyObjHolder kernel(kernel_select(conv2d_name, call_args.obj, depthwise_kwargs));
+                if (kernel.obj == conv_cudnn_kernel) sel_ok = true;
+                else PyErr_Clear();
+            }
+            if (sel_ok) {
+                static auto make_cudnn_conv_f32 = op_constructor<VarPtr, Var*, Var*, int, int, int, int, int, int, int,
+                                                                 string, string, string>("cudnn_conv");
+                TensorPlacementScope place(a->placement);
+                VarPtr y = make_cudnn_conv_f32(a, w, sh, sw, ph, pw, dh, dw, 1, "abcd", "oihw", "abcd");
+                if (has_bias) {
+                    static auto make_bcast_b = op_constructor<VarPtr, Var*, NanoVector, NanoVector>("broadcast_to");
+                    NanoVector ysh = {a->shape[0], w->shape[0], oh, ow};
+                    VarPtr bb = make_bcast_b(bv_opt, ysh, NanoVector{0, 2, 3});
+                    y = make_linear_bias_add(y.ptr, bb.ptr, ns_add);
+                }
+                return wrap_like_input(x, move(y));
+            }
+        }
+        return nullptr;
+    }
     if ((dtype != ns_float16 && dtype != ns_bfloat16) || w->dtype() != dtype) return nullptr;
-    if (has_bias && GET_RAW_PTR(VarHolder, bias)->var->dtype() != dtype) return nullptr;
+    if (has_bias && bv_opt->dtype() != dtype) return nullptr;
+    if (!conv_cuda_operands_ok(a, w, bv_opt, /*require_explicit_cuda=*/false)) return nullptr;
     if (a->shape.size() != 4 || w->shape.size() != 4 || a->shape[1] != w->shape[1]) return nullptr;
     int64 oh = (a->shape[2] + 2 * ph - dh * (w->shape[2] - 1) - 1) / sh + 1;
     int64 ow = (a->shape[3] + 2 * pw - dw * (w->shape[3] - 1) - 1) / sw + 1;
@@ -1607,7 +1756,9 @@ PyObject* conv2d_inference(PyObject* dict, PyObject* x) {
         if (!on.obj || PyObject_IsTrue(on.obj) != 1) { PyErr_Clear(); return nullptr; }
     }
     // The dispatcher's answer, as `conv2d` asks for it.
-    {
+    bool is_pointwise_half = (w->shape[2] == 1 && w->shape[3] == 1
+                              && sh == 1 && sw == 1 && ph == 0 && pw == 0);
+    if (is_pointwise_half || !conv2d_builtin_kernels_ok()) {
         PyObjHolder st(Py_BuildValue("(ii)", sh, sw)), pd(Py_BuildValue("(ii)", ph, pw)),
             dl(Py_BuildValue("(ii)", dh, dw));
         PyObjHolder call_args(PyTuple_Pack(7, x, weight, bias, st.obj, pd.obj, dl.obj, groups));
@@ -1660,6 +1811,156 @@ PyObject* conv2d_inference(PyObject* dict, PyObject* x) {
 // and shift it keeps on the tracked variance: x * scale + shift, broadcast over
 // (0, 2, 3). nullptr when the kept pair is not for these parameters, or for a
 // dense input.
+PyObject* conv2d_training(PyObject* module, PyObject* dict, PyObject* x) {
+    if (runtime_flag_no_grad() || amp_reg || keep_graph || graph_capture_active()
+            || !runtime_flag_use_cuda() || accelerator_backend_id() != BackendId::Cuda
+            || !dict || !is_var(x) || !has_op("cudnn_conv")
+            || !conv2d_builtin_kernels_ok() || !conv_attrs_canonical(module, false))
+        return nullptr;
+    PyObject* weight = PyDict_GetItem(dict, name_weight());
+    PyObject* bias = PyDict_GetItem(dict, name_bias());
+    PyObject* groups = PyDict_GetItemString(dict, "groups");
+    PyObject* mode = PyDict_GetItemString(dict, "padding_mode");
+    if (!weight || !is_var(weight) || !bias || !groups || !PyLong_Check(groups)
+            || PyLong_AsLong(groups) != 1)
+        return nullptr;
+    if (mode && !(PyUnicode_Check(mode) && PyUnicode_CompareWithASCIIString(mode, "zeros") == 0))
+        return nullptr;
+    bool has_bias = (bias != Py_None);
+    if (has_bias && !is_var(bias)) return nullptr;
+    if (has_op_dispatch_attr(x) || has_op_dispatch_attr(weight)
+            || (has_bias && has_op_dispatch_attr(bias)))
+        return nullptr;
+    int sh, sw, ph, pw, dh, dw;
+    PyObject* stride = PyDict_GetItemString(dict, "stride");
+    PyObject* padding = PyDict_GetItemString(dict, "padding");
+    PyObject* dilation = PyDict_GetItemString(dict, "dilation");
+    if (!stride || !padding || !dilation || !pair_of_ints(stride, sh, sw)
+            || !pair_of_ints(padding, ph, pw) || !pair_of_ints(dilation, dh, dw)) {
+        PyErr_Clear();
+        return nullptr;
+    }
+    if (sh <= 0 || sw <= 0 || dh <= 0 || dw <= 0 || ph < 0 || pw < 0) return nullptr;
+    auto* xh = GET_RAW_PTR(VarHolder, x);
+    auto* wh = GET_RAW_PTR(VarHolder, weight);
+    auto* bh = has_bias ? GET_RAW_PTR(VarHolder, bias) : nullptr;
+    Var* a = xh->var; Var* w = wh->var; Var* b = bh ? bh->var : nullptr;
+    NanoString dt = a->dtype();
+    if ((dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16)
+            || w->dtype() != dt || (b && b->dtype() != dt))
+        return nullptr;
+    if (!a->is_contiguous() || !w->is_contiguous() || (b && !b->is_contiguous()))
+        return nullptr;
+    if (!conv_cuda_operands_ok(a, w, b, /*require_explicit_cuda=*/true))
+        return nullptr;
+    if (a->shape.size() != 4 || w->shape.size() != 4 || a->shape[1] != w->shape[1]
+            || a->num <= 0 || w->num <= 0)
+        return nullptr;
+    if (b && (b->shape.size() != 1 || b->shape[0] != w->shape[0]))
+        return nullptr;
+    if (dt != ns_float32 && w->shape[2] == 1 && w->shape[3] == 1
+            && sh == 1 && sw == 1 && ph == 0 && pw == 0)
+        return nullptr;
+    int64 oh = (a->shape[2] + 2 * ph - dh * (w->shape[2] - 1) - 1) / sh + 1;
+    int64 ow = (a->shape[3] + 2 * pw - dw * (w->shape[3] - 1) - 1) / sw + 1;
+    if (oh <= 0 || ow <= 0) return nullptr;
+    static auto make_cudnn_conv_tr = op_constructor<VarPtr, Var*, Var*, int, int, int, int, int, int, int,
+                                                    string, string, string>("cudnn_conv");
+    static auto make_bcast_tr = op_constructor<VarPtr, Var*, NanoVector, NanoVector>("broadcast_to");
+    TensorPlacementScope place(a->placement);
+    VarPtr y = make_cudnn_conv_tr(xh->grad_input(), wh->grad_input(),
+        sh, sw, ph, pw, dh, dw, 1, "abcd", "oihw", "abcd");
+    if (has_bias) {
+        NanoVector ysh = {a->shape[0], w->shape[0], oh, ow};
+        VarPtr bb = make_bcast_tr(bh->grad_input(), ysh, NanoVector{0, 2, 3});
+        y = make_linear_bias_add(y.ptr, bb.ptr, ns_add);
+    }
+    return wrap_like_input(x, move(y));
+}
+
+PyObject* conv1d_dispatch(PyObject* module, PyObject* dict, PyObject* x) {
+    if (amp_reg || keep_graph || graph_capture_active()
+            || !runtime_flag_use_cuda() || accelerator_backend_id() != BackendId::Cuda
+            || !dict || !is_var(x) || !has_op("cudnn_conv")
+            || !conv2d_builtin_kernels_ok() || !conv1d_width_kernels_ok()
+            || !conv_attrs_canonical(module, true))
+        return nullptr;
+    PyObject* weight = PyDict_GetItem(dict, name_weight());
+    PyObject* bias = PyDict_GetItem(dict, name_bias());
+    PyObject* inner_list = PyDict_GetItemString(dict, "_conv");
+    PyObject* in_ch_obj = PyDict_GetItemString(dict, "in_channels");
+    if (!weight || !is_var(weight) || !bias || !inner_list || !PyList_Check(inner_list)
+            || PyList_GET_SIZE(inner_list) != 1 || !in_ch_obj || !PyLong_Check(in_ch_obj))
+        return nullptr;
+    bool has_bias = (bias != Py_None);
+    if (has_bias && !is_var(bias)) return nullptr;
+    if (has_op_dispatch_attr(x) || has_op_dispatch_attr(weight)
+            || (has_bias && has_op_dispatch_attr(bias)))
+        return nullptr;
+    PyObject* inner = PyList_GET_ITEM(inner_list, 0);
+    if (!conv_attrs_canonical(inner, false)) return nullptr;
+    PyObject** inner_dptr = _PyObject_GetDictPtr(inner);
+    if (!inner_dptr || !*inner_dptr) return nullptr;
+    PyObject* idict = *inner_dptr;
+    PyObject* groups = PyDict_GetItemString(idict, "groups");
+    PyObject* mode = PyDict_GetItemString(idict, "padding_mode");
+    if (!groups || !PyLong_Check(groups) || PyLong_AsLong(groups) != 1) return nullptr;
+    if (!mode || !PyUnicode_Check(mode) || PyUnicode_CompareWithASCIIString(mode, "zeros") != 0)
+        return nullptr;
+    int s, dummy_s, p, dummy_p, d, dummy_d;
+    PyObject* stride = PyDict_GetItemString(idict, "stride");
+    PyObject* padding = PyDict_GetItemString(idict, "padding");
+    PyObject* dilation = PyDict_GetItemString(idict, "dilation");
+    if (!stride || !padding || !dilation || PyUnicode_Check(padding)
+            || !pair_of_ints(stride, s, dummy_s)
+            || !pair_of_ints(padding, p, dummy_p)
+            || !pair_of_ints(dilation, d, dummy_d)) {
+        PyErr_Clear();
+        return nullptr;
+    }
+    if (s <= 0 || d <= 0 || p < 0) return nullptr;
+    auto* xh = GET_RAW_PTR(VarHolder, x);
+    auto* wh = GET_RAW_PTR(VarHolder, weight);
+    auto* bh = has_bias ? GET_RAW_PTR(VarHolder, bias) : nullptr;
+    Var* a = xh->var; Var* w = wh->var; Var* b = bh ? bh->var : nullptr;
+    NanoString dt = a->dtype();
+    if ((dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16)
+            || w->dtype() != dt || (b && b->dtype() != dt))
+        return nullptr;
+    if (!a->is_contiguous() || !w->is_contiguous() || (b && !b->is_contiguous()))
+        return nullptr;
+    if (!conv_cuda_operands_ok(a, w, b, /*require_explicit_cuda=*/true))
+        return nullptr;
+    int64 in_c = PyLong_AsLongLong(in_ch_obj);
+    if (a->shape.size() != 3 || w->shape.size() != 3 || a->shape[1] != in_c
+            || w->shape[1] != in_c || a->num <= 0 || w->num <= 0)
+        return nullptr;
+    if (b && (b->shape.size() != 1 || b->shape[0] != w->shape[0]))
+        return nullptr;
+    if (dt != ns_float32 && w->shape[2] == 1 && s == 1 && p == 0)
+        return nullptr;
+    int64 ol = (a->shape[2] + 2 * p - d * (w->shape[2] - 1) - 1) / s + 1;
+    if (ol <= 0) return nullptr;
+    if (runtime_flag_no_grad() && dt != ns_float32
+            && a->shape[0] * w->shape[0] * ol >= (int64(1) << 19))
+        return nullptr;
+    static auto make_reshape_c1 = op_constructor<VarPtr, Var*, NanoVector>("reshape");
+    static auto make_cudnn_conv_c1 = op_constructor<VarPtr, Var*, Var*, int, int, int, int, int, int, int,
+                                                    string, string, string>("cudnn_conv");
+    static auto make_bcast_c1 = op_constructor<VarPtr, Var*, NanoVector, NanoVector>("broadcast_to");
+    TensorPlacementScope place(a->placement);
+    VarPtr x4 = make_reshape_c1(xh->grad_input(), NanoVector{a->shape[0], a->shape[1], 1, a->shape[2]});
+    VarPtr w4 = make_reshape_c1(wh->grad_input(), NanoVector{w->shape[0], w->shape[1], 1, w->shape[2]});
+    VarPtr y4 = make_cudnn_conv_c1(x4.ptr, w4.ptr, 1, s, 0, p, 1, d, 1, "abcd", "oihw", "abcd");
+    if (has_bias) {
+        NanoVector y4_sh = {a->shape[0], w->shape[0], 1, ol};
+        VarPtr bb = make_bcast_c1(bh->grad_input(), y4_sh, NanoVector{0, 2, 3});
+        y4 = make_linear_bias_add(y4.ptr, bb.ptr, ns_add);
+    }
+    VarPtr y3 = make_reshape_c1(y4.ptr, NanoVector{a->shape[0], w->shape[0], ol});
+    return wrap_like_input(x, move(y3));
+}
+
 PyObject* batch_norm_eval_channels_last(PyObject* dict, PyObject* x) {
     if (!bn_coefficients_key || !dict || !is_var(x) || acl_possible) return nullptr;
     PyObject* train = PyDict_GetItemString(dict, "is_train");
@@ -3578,10 +3879,15 @@ PyObject* dispatch_native(PyObject* module, TypeInfo& info, PyObject* args, PyOb
                 break;
             case FastExecuteKind::Conv:
                 fast = acl_conv2d_module_fast(dict, x);
-                if (fast || PyErr_Occurred()) return fast;
-                fast = rocm_conv_module_inference(module, dict, x);
-                if (fast || PyErr_Occurred()) return fast;
-                fast = conv2d_inference(dict, x);
+                if (!fast && !PyErr_Occurred())
+                    fast = rocm_conv_module_inference(module, dict, x);
+                if (!fast && !PyErr_Occurred())
+                    fast = conv2d_inference(module, dict, x);
+                if (!fast && !PyErr_Occurred())
+                    fast = conv2d_training(module, dict, x);
+                break;
+            case FastExecuteKind::Conv1d:
+                fast = conv1d_dispatch(module, dict, x);
                 break;
             case FastExecuteKind::BatchNorm:
                 fast = batch_norm_eval_channels_last(dict, x);
@@ -3623,6 +3929,33 @@ bool set_parallel_linear_scope(bool enabled) {
     parallel_linear_scope = enabled;
     return previous;
 }
+
+bool is_parallel_linear_scope_active() {
+    return parallel_linear_scope;
+}
+
+namespace compat_fast_detail {
+PyObject* build_lt_linear_inference_shared(PyObject* x, PyObject* weight, PyObject* bias,
+                                           PyObject* header, PyObject* source_fn) {
+    if (!lt_linear_source_fn && source_fn && source_fn != Py_None) {
+        assign_ref(lt_linear_source_fn, source_fn);
+    }
+    if (lt_linear_header_text.empty() && header && PyUnicode_Check(header)) {
+        Py_ssize_t sz = 0;
+        const char* ptr = PyUnicode_AsUTF8AndSize(header, &sz);
+        if (ptr) lt_linear_header_text.assign(ptr, sz);
+    }
+    if (!lt_linear_source_fn || lt_linear_header_text.empty()) return nullptr;
+    Var* a = GET_RAW_PTR(VarHolder, x)->var;
+    Var* w = GET_RAW_PTR(VarHolder, weight)->var;
+    int64 cin = w->shape[1], cout = w->shape[0];
+    int64 rows = cin ? a->num / cin : 0;
+    if (rows * cout * cin < (int64(1) << 18)) return nullptr;
+    bool half = (a->dtype() == ns_float16);
+    bool capture = half && keep_graph == 2;
+    return build_lt_linear_inference(x, weight, bias, rows, cin, cout, half, capture, "");
+}
+} // namespace compat_fast_detail
 
 void module_call_bind(PyObject* module_cls_, PyObject* dispatch_call_,
                       PyObject* dispatch_module_call_, PyObject* published_,
@@ -3897,6 +4230,412 @@ PyObject* module_call_native(PyObject* module, PyObject* args, PyObject* kwargs)
     Py_DECREF(type_token);
     PyErr_Restore(error_type, error_value, error_tb);
     return result;
+}
+
+namespace {
+
+bool fast_module_call_bypass = false;
+PyObject* fast_module_call_fallback = nullptr;
+PyObject* py_int_zero = nullptr;
+PyObject* py_int_one = nullptr;
+
+inline bool auto_graph_replay_is_off() {
+    return !auto_graph_replay
+        || !runtime_flag_no_grad()
+        || (!runtime_flag_use_cuda() && accelerator_backend_id() != BackendId::Acl);
+}
+
+// Fast check of module shortcut prerequisites; sets `is_depth_zero` when the
+// call is outermost so the caller can manage depth=1 without Python frames.
+inline bool shortcut_vec(PyObject* module, const TypeInfo& info,
+                         bool& is_depth_zero, PyObject*& depth_holder_out) {
+    is_depth_zero = false;
+    depth_holder_out = nullptr;
+    if (!info.frontend_dispatch) return false;
+    PyObject** dict_ptr = _PyObject_GetDictPtr(module);
+    PyObject* dict = dict_ptr ? *dict_ptr : nullptr;
+    if (!dict) return false;
+    const char* hooks[] = {"_forward_pre_hooks", "_forward_hooks",
+                           "_input_backward_hooks", "_output_backward_hooks",
+                           "_full_backward_hooks"};
+    for (size_t i = 0; i < sizeof(hooks) / sizeof(hooks[0]); ++i) {
+        PyObject* table = PyDict_GetItem(dict, interned(hook_keys[i], hooks[i]));
+        if (!table) continue;
+        if (PyDict_CheckExact(table)
+                || (ordered_dict_type && (PyObject*)Py_TYPE(table) == ordered_dict_type)) {
+            if (PyDict_GET_SIZE(table) != 0) return false;
+        } else {
+            Py_INCREF(dict);
+            PyObjHolder dict_holder(dict);
+            if (PyObject_IsTrue(table)) return false;
+        }
+    }
+    if (PyDict_GetItem(dict, interned(fsdp_state_key, "_fsdp_state"))) return false;
+    PyObject* depth_borrowed = nullptr;
+    if (call_depth_state_cached && module_cls_depth_version && PyType_Check(module_cls)
+            && PyType_HasFeature((PyTypeObject*)module_cls, Py_TPFLAGS_VALID_VERSION_TAG)
+            && ((PyTypeObject*)module_cls)->tp_version_tag == module_cls_depth_version) {
+        depth_borrowed = call_depth_state_cached;
+    } else if (PyType_Check(module_cls)) {
+        depth_borrowed = _PyType_Lookup(
+            (PyTypeObject*)module_cls, interned(call_depth_key, "_call_depth"));
+        if (depth_borrowed && depth_borrowed == call_depth_state_cached
+                && PyType_HasFeature((PyTypeObject*)module_cls, Py_TPFLAGS_VALID_VERSION_TAG)) {
+            module_cls_depth_version = ((PyTypeObject*)module_cls)->tp_version_tag;
+        }
+    }
+    if (depth_borrowed && depth_borrowed == call_depth_state_cached) {
+        PyObject* raw_d = PyObject_GetAttr(
+            depth_borrowed, interned(call_depth_slot_key, "depth"));
+        if (!raw_d) { PyErr_Clear(); return false; }
+        int nz = PyObject_IsTrue(raw_d);
+        Py_DECREF(raw_d);
+        if (nz < 0) { PyErr_Clear(); return false; }
+        if (nz == 0) {
+            if (!auto_graph_replay_is_off()) return false;
+            is_depth_zero = true;
+            depth_holder_out = depth_borrowed;
+        }
+    } else {
+        PyObject* raw_depth = PyObject_GetAttr(
+            module_cls, interned(call_depth_key, "_call_depth"));
+        if (!raw_depth) { PyErr_Clear(); return false; }
+        int nz = PyObject_IsTrue(raw_depth);
+        Py_DECREF(raw_depth);
+        if (nz <= 0) { PyErr_Clear(); return false; }
+    }
+    PyObjHolder id(PyLong_FromVoidPtr(module));
+    int done = PySet_Contains(published, id.obj);
+    if (done <= 0) { PyErr_Clear(); return false; }
+    PyObject* threshold = PyDict_GetItem(pipeline, interned(threshold_key, "threshold"));
+    if (!threshold || !PyLong_Check(threshold) || PyLong_AsLong(threshold) > 0) return false;
+    return true;
+}
+
+inline PyObject* call_with_vec(PyObject* fn, PyObject* module,
+                               PyObject* const* args, Py_ssize_t n) {
+    PyObject* local[9];
+    vector<PyObject*> large;
+    PyObject** values = local;
+    if (n + 1 > 9) {
+        large.resize(n + 1);
+        values = large.data();
+    }
+    values[0] = module;
+    for (Py_ssize_t i = 0; i < n; ++i) values[i + 1] = args[i];
+    GraphLockSuspend python_call;
+    return PyObject_Vectorcall(fn, values, static_cast<size_t>(n + 1), nullptr);
+}
+
+inline PyObject* first_var_vec(PyObject* const* args, Py_ssize_t n) {
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        if (is_var(args[i])) return args[i];
+    }
+    return nullptr;
+}
+
+PyObject* dispatch_native_vec(PyObject* module, TypeInfo& info,
+                              PyObject* const* args, Py_ssize_t n) {
+    PyObject** dict_ptr = _PyObject_GetDictPtr(module);
+    PyObject* dict = dict_ptr ? *dict_ptr : nullptr;
+    if (dict) {
+        PyObject* own = PyDict_GetItem(dict, name_forward());
+        if (own && PyCallable_Check(own)) {
+            GraphLockSuspend python_call;
+            return PyObject_Vectorcall(own, args, static_cast<size_t>(n), nullptr);
+        }
+    }
+    if (info.rms_named) {
+        bool providers_declined = false;
+        if (n == 1) {
+            PyObject* fast = rms_norm_inference(module, info, dict, args[0]);
+            if (fast == Py_None) {
+                Py_DECREF(fast);
+                providers_declined = true;
+            } else if (fast || PyErr_Occurred()) return fast;
+        }
+        if (!providers_declined) {
+            PyObjHolder args_tup(PyTuple_New(n));
+            if (!args_tup.obj) return nullptr;
+            for (Py_ssize_t i = 0; i < n; ++i) {
+                Py_INCREF(args[i]);
+                PyTuple_SET_ITEM(args_tup.obj, i, args[i]);
+            }
+            PyObject* standard = standard_rms_norm;
+            if (rms_selector_state) {
+                PyObject* current = PyDict_GetItemString(
+                    PyTuple_GET_ITEM(rms_selector_state, 0), "_standard_rms_norm");
+                if (current) standard = current;
+            }
+            PyObject* fused = PyObject_CallFunctionObjArgs(standard, module, args_tup.obj,
+                                                           empty_kwargs, nullptr);
+            if (!fused || fused != Py_None) return fused;
+            Py_DECREF(fused);
+        }
+    }
+    if (info.prefer_forward) {
+        if (n == 1) {
+            PyObject* x0 = args[0];
+            PyObject* gelu_out = fused_gelu_module_inference(module, info, dict, x0);
+            if (gelu_out || PyErr_Occurred()) return gelu_out;
+            PyObject* grn_out = grn_module_inference(module, info, dict, x0);
+            if (grn_out || PyErr_Occurred()) return grn_out;
+            PyObject* mlp_out = gated_mlp_inference(module, info, dict, x0);
+            if (mlp_out || PyErr_Occurred()) return mlp_out;
+        }
+        PyObject* forward = info.cached_forward;
+        if (forward) {
+            Py_INCREF(forward);
+            PyObjHolder hold(forward);
+            return call_with_vec(forward, module, args, n);
+        }
+    }
+    if (n == 1 && info.fast_execute != FastExecuteKind::None
+            && !(dict && PyDict_GetItem(dict, name_execute()))) {
+        PyObject* x = args[0];
+        PyObject* fast = nullptr;
+        switch (info.fast_execute) {
+            case FastExecuteKind::Linear:
+                if (is_var(x)) {
+                    maybe_fuse_post_norm_residual(x);
+                    if (PyErr_Occurred()) return nullptr;
+                }
+                if (!parallel_linear_scope) {
+                    fast = acl_linear_module_fast(dict, x);
+                    if (fast || PyErr_Occurred()) return fast;
+                    fast = linear_without_bias(module, dict, x);
+                    if (fast || PyErr_Occurred()) return fast;
+                    fast = linear_with_bias_inference(dict, x);
+                    if (fast || PyErr_Occurred()) return fast;
+                    fast = linear_with_bias_training(module, dict, x);
+                }
+                break;
+            case FastExecuteKind::Conv:
+                fast = acl_conv2d_module_fast(dict, x);
+                if (!fast && !PyErr_Occurred())
+                    fast = conv2d_inference(module, dict, x);
+                if (!fast && !PyErr_Occurred())
+                    fast = conv2d_training(module, dict, x);
+                break;
+            case FastExecuteKind::Conv1d:
+                fast = conv1d_dispatch(module, dict, x);
+                break;
+            case FastExecuteKind::BatchNorm:
+                fast = batch_norm_eval_channels_last(dict, x);
+                break;
+            case FastExecuteKind::LayerNorm:
+                fast = acl_layer_norm_module_fast(dict, x);
+                if (!fast && !PyErr_Occurred())
+                    fast = layer_norm_inference(dict, x);
+                break;
+            case FastExecuteKind::Dropout:
+                fast = dropout_passthrough(dict, x);
+                break;
+            case FastExecuteKind::FunctionModule:
+                fast = acl_activation_module_fast(info, dict, x);
+                if (!fast && !PyErr_Occurred())
+                    fast = activation_module(info, dict, x);
+                break;
+            case FastExecuteKind::GroupNorm:
+                fast = group_norm_inference(dict, x);
+                break;
+            case FastExecuteKind::None:
+                break;
+        }
+        if (fast || PyErr_Occurred()) return fast;
+    }
+    PyObjHolder execute(PyObject_GetAttr(module, name_execute()));
+    if (!execute.obj) return nullptr;
+    GraphLockSuspend python_call;
+    return PyObject_Vectorcall(execute.obj, args, static_cast<size_t>(n), nullptr);
+}
+
+struct FastModuleCallScopeGuard {
+    PyObject* type_token = nullptr;
+    PyObject* placement_token = nullptr;
+    Float32PrecisionPolicy previous_precision{};
+    bool precision_changed = false;
+    int previous_policy = -1;
+    bool depth_bumped = false;
+    PyObject* depth_holder = nullptr;
+
+    ~FastModuleCallScopeGuard() {
+        PyObject *et = nullptr, *ev = nullptr, *etb = nullptr;
+        PyErr_Fetch(&et, &ev, &etb);
+        if (depth_bumped && depth_holder && py_int_zero) {
+            if (PyObject_SetAttr(depth_holder, interned(call_depth_slot_key, "depth"), py_int_zero) < 0)
+                PyErr_Clear();
+        }
+        if (previous_policy >= 0) set_autograd_policy(previous_policy & 1, previous_policy & 2);
+        if (precision_changed) set_float32_precision_policy(previous_precision);
+        if (placement_token) {
+            leave_module_tensor_placement(placement_token);
+            Py_DECREF(placement_token);
+        }
+        if (type_token) {
+            leave_module_tensor_type(type_token);
+            Py_DECREF(type_token);
+        }
+        PyErr_Restore(et, ev, etb);
+    }
+};
+
+PyObject* fast_module_call_method(PyObject* module, PyObject* const* args,
+                                  Py_ssize_t n, PyObject* kwnames) {
+    try {
+        if (PREDICT_BRANCH_NOT_TAKEN(fast_module_call_bypass || !slow)) {
+            Py_ssize_t total = n + (kwnames ? PyTuple_GET_SIZE(kwnames) : 0);
+            PyObject* stack_buf[10];
+            vector<PyObject*> heap_buf;
+            PyObject** argv = stack_buf;
+            if (total + 1 > 10) {
+                heap_buf.resize(total + 1);
+                argv = heap_buf.data();
+            }
+            argv[0] = module;
+            for (Py_ssize_t i = 0; i < total; ++i) argv[i + 1] = args[i];
+            return PyObject_Vectorcall(fast_module_call_fallback, argv,
+                                       static_cast<size_t>(n + 1), kwnames);
+        }
+        if (PREDICT_BRANCH_NOT_TAKEN(kwnames != nullptr && PyTuple_GET_SIZE(kwnames) > 0)) {
+            // Pack args + kwargs and run standard module_call_native
+            PyObject* raw_tup = PyTuple_New(n);
+            if (!raw_tup) return nullptr;
+            PyObjHolder args_tup(raw_tup);
+            for (Py_ssize_t i = 0; i < n; ++i) {
+                Py_INCREF(args[i]);
+                PyTuple_SET_ITEM(args_tup.obj, i, args[i]);
+            }
+            Py_ssize_t nkw = PyTuple_GET_SIZE(kwnames);
+            PyObject* raw_kw = PyDict_New();
+            if (!raw_kw) return nullptr;
+            PyObjHolder kw_dict(raw_kw);
+            for (Py_ssize_t i = 0; i < nkw; ++i) {
+                if (PyDict_SetItem(kw_dict.obj, PyTuple_GET_ITEM(kwnames, i), args[n + i]) < 0)
+                    return nullptr;
+            }
+            return module_call_native(module, args_tup.obj, kw_dict.obj);
+        }
+
+        // Zero-allocation positional fast path
+        TypeInfo& info = info_of(Py_TYPE(module));
+        PyObject* like = first_var_vec(args, n);
+        Var* like_var = like ? GET_RAW_PTR(VarHolder, like)->var : nullptr;
+        if (!like_var || !like_var->placement.explicit_backend) {
+            PyObject* raw_active = PyObject_CallObject(device_context, nullptr);
+            if (!raw_active) return nullptr;
+            PyObjHolder active(raw_active);
+            if (active.obj != Py_None) {
+                return call_with_vec(slow, module, args, n);
+            }
+            if (Var* placed = first_placed_module_var(module)) like_var = placed;
+        }
+
+        FastModuleCallScopeGuard scope;
+        scope.previous_precision = current_float32_precision_policy();
+        scope.type_token = enter_module_tensor_type(info.tensor_type);
+        if (!scope.type_token) return nullptr;
+
+        int matmul, cudnn;
+        if (!frontend_precision_tiers(info.tensor_type, matmul, cudnn)) {
+            PyObject* raw_tiers = PyObject_CallMethod(info.tensor_type, "_frontend_precision_policy", nullptr);
+            if (!raw_tiers) return nullptr;
+            PyObjHolder tiers(raw_tiers);
+            matmul = int(PyLong_AsLong(PyTuple_GET_ITEM(tiers.obj, 0)));
+            cudnn = int(PyLong_AsLong(PyTuple_GET_ITEM(tiers.obj, 1)));
+            if (PyErr_Occurred()) return nullptr;
+        }
+        if (scope.previous_precision.matmul != matmul || scope.previous_precision.cudnn != cudnn) {
+            set_float32_precision_policy({matmul, cudnn});
+            scope.precision_changed = true;
+        }
+        if (like_var && like_var->placement.explicit_backend) {
+            scope.placement_token = enter_module_tensor_placement(
+                int(like_var->placement.device.backend), std::max(like_var->device_id, 0));
+            if (!scope.placement_token) return nullptr;
+        }
+        int cur_policy = get_autograd_policy();
+        if (cur_policy != 3) {
+            scope.previous_policy = cur_policy;
+            set_autograd_policy(true, true);
+        }
+        PyObject* result = nullptr;
+        bool is_d0 = false;
+        if (!shortcut_vec(module, info, is_d0, scope.depth_holder)) {
+            result = call_with_vec(info.native_call, module, args, n);
+            if (result && parallel_linear_scope && n == 1)
+                maybe_record_gated_mlp_discovery(module, args[0]);
+        } else {
+            if (is_d0 && scope.depth_holder) {
+                if (!py_int_one) { py_int_one = PyLong_FromLong(1); py_int_zero = PyLong_FromLong(0); }
+                if (PyObject_SetAttr(scope.depth_holder, interned(call_depth_slot_key, "depth"), py_int_one) == 0) {
+                    scope.depth_bumped = true;
+                } else {
+                    PyErr_Clear();
+                }
+            }
+            if (prefer_forward_fn && standard_rms_norm)
+                result = dispatch_native_vec(module, info, args, n);
+            else
+                result = call_with_vec(dispatch_module_call, module, args, n);
+        }
+        if (result && !PyErr_Occurred()) {
+            // Restore depth & autograd policy before flushing at module boundary,
+            // matching module_call_native ordering while keeping precision/placement/type active.
+            if (scope.depth_bumped && scope.depth_holder && py_int_zero) {
+                if (PyObject_SetAttr(scope.depth_holder, interned(call_depth_slot_key, "depth"), py_int_zero) < 0)
+                    PyErr_Clear();
+                scope.depth_bumped = false;
+            }
+            if (scope.previous_policy >= 0) {
+                set_autograd_policy(scope.previous_policy & 1, scope.previous_policy & 2);
+                scope.previous_policy = -1;
+            }
+            try {
+                runtime_executor().flush_at_module_boundary();
+            } catch (...) {
+                Py_CLEAR(result);
+                throw;
+            }
+        }
+        return result;
+    } catch (const std::exception& error) {
+        if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+        return nullptr;
+    } catch (...) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, "unknown C++ exception in module call");
+        return nullptr;
+    }
+}
+
+} // namespace
+
+void configure_compat_conv_fast(PyObject* conv1d_exec, PyObject* conv2d_allowed,
+                                PyObject* conv1d_width_impl) {
+    assign_ref(conv1d_execute, conv1d_exec == Py_None ? nullptr : conv1d_exec);
+    assign_ref(conv2d_allowed_kernels, conv2d_allowed == Py_None ? nullptr : conv2d_allowed);
+    assign_ref(conv1d_width_kernel, conv1d_width_impl == Py_None ? nullptr : conv1d_width_impl);
+    conv2d_subset_epoch = 0;
+    conv1d_width_epoch = 0;
+    for (auto& kv : type_info) kv.second.dispatch_version = 0;
+    last_type_key = nullptr;
+    last_type_info = nullptr;
+}
+
+PyObject* make_fast_module_call(PyObject* module_cls_, PyObject* fallback) {
+    USER_CHECK(PyType_Check(module_cls_)) << "module_cls must be a type";
+    assign_ref(fast_module_call_fallback, fallback);
+    static PyMethodDef def = {
+        "__call__",
+        reinterpret_cast<PyCFunction>(fast_module_call_method),
+        METH_FASTCALL | METH_KEYWORDS,
+        "__call__($self, /, *args, **kwargs)\n--\n\nCall self as a function."
+    };
+    return PyDescr_NewMethod(reinterpret_cast<PyTypeObject*>(module_cls_), &def);
+}
+
+void set_module_call_bypass(bool bypass) {
+    fast_module_call_bypass = bypass;
 }
 
 PyObject* acl_fast_linear(PyObject* x, PyObject* weight, PyObject* bias) {

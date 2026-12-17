@@ -532,8 +532,10 @@ def group_norm(x,
             if fast is not None:
                 return fast
     backend = _backend_hooks.group_norm_cuda or _group_norm_cuda
-    fast = _restore_half_dtype(backend(x, num_groups, weight, bias, eps), x)
+    fast = backend(x, num_groups, weight, bias, eps)
     if fast is not None:
+        if _jittor_dtype_name(fast.dtype) != _jittor_dtype_name(x.dtype):
+            return _restore_half_dtype(fast, x)
         return fast
     xg = x.reshape((N, num_groups, C//num_groups, -1))
     xhat = _ln_normalize(xg, [2,3], eps).reshape(output_shape)  # stable custom backward

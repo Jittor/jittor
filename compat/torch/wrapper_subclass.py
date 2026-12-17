@@ -155,7 +155,11 @@ def dispatch_torch_function(torch_fn, args, kwargs=None):
         res = override(torch_fn, ordered_types, args, kwargs)
         if res is not NotImplemented:
             return True, res
-    return False, _NOT_DISPATCHED
+    raise TypeError(
+        "no implementation found for '{}' on types that implement __torch_function__: {}".format(
+            torch_fn, list(ordered_types)
+        )
+    )
 
 
 def dispatch_torch_dispatch(aten_op, args, kwargs=None):

@@ -130,6 +130,24 @@ class TestTorchShimDeploy(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertIn("all files present and match source", output.getvalue())
 
+    def test_default_redeploy_disables_previously_enabled_xla(self):
+        from importlib.machinery import PathFinder
+
+        target = self._deployed_target()
+        deploy_module.deploy(target, include_xla=True)
+        self.assertIsNotNone(PathFinder.find_spec("torch_xla", [str(target)]))
+        deploy_module.deploy(target)
+        self.assertIsNone(PathFinder.find_spec("torch_xla", [str(target)]))
+
+    def test_default_redeploy_preserves_foreign_xla_package(self):
+        target = self._deployed_target()
+        package = target / "torch_xla"
+        package.mkdir()
+        initializer = package / "__init__.py"
+        initializer.write_text("# independently installed", encoding="utf-8")
+        deploy_module.deploy(target)
+        self.assertEqual(initializer.read_text(encoding="utf-8"), "# independently installed")
+
     def test_with_xla_opt_in_deploys_and_checks_torch_xla_stub(self):
         temporary_directory = tempfile.TemporaryDirectory()
         self.addCleanup(temporary_directory.cleanup)

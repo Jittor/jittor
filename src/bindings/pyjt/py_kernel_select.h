@@ -57,6 +57,10 @@ bool kernel_acl_sole_candidate(const char* op, PyObject* expected_impl);
 // True iff the CUDA candidate list for `op` is empty (or `op` is unregistered).
 bool kernel_cuda_has_no_candidates(const char* op);
 
+// True iff `op` has >=1 CUDA candidate, every CUDA candidate's implementation
+// is in `allowed_tuple`, and `required_impl` is present and active.
+bool kernel_cuda_candidates_subset(const char* op, PyObject* required_impl, PyObject* allowed_tuple);
+
 // Same contract for the ACL candidate list for `op`.
 bool kernel_acl_has_no_candidates(const char* op);
 

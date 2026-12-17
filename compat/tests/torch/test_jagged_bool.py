@@ -8,6 +8,14 @@ from _helpers.device_types import instantiate_device_type_tests
 
 
 class TestJaggedBool(cu.JittorTestCase):
+    def test_row_selection_preserves_offset_tensor_methods(self, device):
+        rows = [torch.arange(n, device=device) for n in (2, 3, 4)]
+        nested = torch.nested.nested_tensor(rows, layout=torch.jagged)
+        offsets = nested.offsets()
+        self.assertTrue(offsets.device == rows[0].device)
+        self.assertEqual(offsets.diff().tolist(), [2, 3, 4])
+        self.assertEqual(nested[[2, 0]].offsets().diff().tolist(), [4, 2])
+
     def test_holes_offsets_lengths_dtype_and_placement(self, device):
         with forbid_backend_fallbacks():
             values = torch.tensor([0., -2., 0., 4., 5.], device=device)

@@ -35,7 +35,7 @@ def register(module, table_name, hook, **options):
         table.pop(key, None)
         info.pop((table_name, key), None)
 
-    return _RemovableHandle(remove)
+    return _RemovableHandle(remove, key)
 
 
 def _hooks(module, table_name):

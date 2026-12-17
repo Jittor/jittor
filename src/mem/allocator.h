@@ -132,6 +132,8 @@ Allocator* get_allocator(Device device, bool temp_allocator);
 Allocator* get_regular_allocator(Device device, bool temp_allocator);
 // @pyjt(gc)
 void gc_all();
+// @pyjt(_empty_device_cache)
+void empty_device_cache();
 
 void migrate_to_cpu(Var* var, Allocator* allocator);
 void migrate_to_gpu(Var* var, Allocator* allocator);

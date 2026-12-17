@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstring>
 #include <set>
+#include <unordered_set>
 #include <omp.h>
 #include "core/var.h"
 #include "codegen/opt/expr.h"
@@ -471,11 +472,204 @@ static string pack_strided_reads(FlatCoordinatePack& pack, KernelIR* loop,
 
 DEFINE_FLAG(int, vectorize_flat_loops, 1, "Give a flat elementwise CUDA kernel a second version that moves every tensor it reads or writes at the loop index in 16-byte vectors, launched when the pointers are aligned for it.");
 
+static string vec_trim(const string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\t')) a++;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t')) b--;
+    return s.substr(a, b - a);
+}
+
+static bool vec_is_ident(const string& s) {
+    if (s.empty() || isdigit((unsigned char)s[0])) return false;
+    for (char c : s) if (!vec_ident_char(c)) return false;
+    return true;
+}
+
+static bool vec_contains_ident(const string& s, const string& id) {
+    for (size_t i = 0; i < s.size();) {
+        if (vec_ident_char(s[i]) && !isdigit((unsigned char)s[i])) {
+            size_t j = i;
+            while (j < s.size() && vec_ident_char(s[j])) j++;
+            if (s.substr(i, j - i) == id) return true;
+            i = j;
+        } else {
+            i++;
+        }
+    }
+    return false;
+}
+
+static string vec_type_for_bytes(int bytes) {
+    if (bytes == 16) return "uint4";
+    if (bytes == 8) return "uint2";
+    if (bytes == 4) return "unsigned int";
+    return "unsigned short";
+}
+
+// Parse `op<K>_<role>i` (role in {'x','y','c'}) produced by binary/unary/ternary
+// strided templates. Returns false for any other identifier.
+static bool parse_strided_idx_name(const string& idx_var, uint& op_id, char& role) {
+    if (idx_var.size() < 6 || idx_var.compare(0, 2, "op") != 0 || idx_var.back() != 'i')
+        return false;
+    size_t us = idx_var.find('_', 2);
+    if (us == string::npos || us == 2 || us + 3 != idx_var.size()) return false;
+    char r = idx_var[us + 1];
+    if (r != 'x' && r != 'y' && r != 'c') return false;
+    uint id = 0;
+    for (size_t k = 2; k < us; k++) {
+        if (!isdigit((unsigned char)idx_var[k])) return false;
+        id = id * 10 + (uint)(idx_var[k] - '0');
+    }
+    op_id = id;
+    role = r;
+    return true;
+}
+
+// Extract the loop statements computing `idx_var` up to `first_use` in
+// `loop->children`, verifying none of them touch pointers or external side effects.
+static bool collect_index_stmts(KernelIR* loop, size_t first_use, const string& idx_var,
+                                const string& lv,
+                                const unordered_map<string, string>& pointers,
+                                vector<string>& out_stmts) {
+    std::unordered_set<string> local_defs;
+    for (size_t i = 0; i < first_use; i++) {
+        auto& c = loop->children[i];
+        if (c->type == KernelIRType::define && c->has_attr(kir::lvalue))
+            local_defs.insert(c->attrs[kir::lvalue]);
+    }
+    if (!local_defs.count(idx_var)) return false;
+    // Reject if idx_var is modified at or after first_use.
+    for (size_t i = first_use; i < loop->children.size(); i++) {
+        auto& c = loop->children[i];
+        if (c->type == KernelIRType::none && c->has_attr(kir::code)) {
+            const string& code = c->attrs[kir::code];
+            size_t j = 0;
+            while (j < code.size() && vec_ident_char(code[j])) j++;
+            if (j > 0 && code.substr(0, j) == idx_var) return false;
+        }
+    }
+    std::unordered_set<string> needed{idx_var};
+    vector<size_t> picked;
+    auto scan_rhs_locals = [&](const string& rhs) -> bool {
+        if (!vec_accesses(rhs, pointers).empty()) return false;
+        for (size_t i = 0; i < rhs.size();) {
+            if (vec_ident_char(rhs[i]) && !isdigit((unsigned char)rhs[i])) {
+                size_t j = i;
+                while (j < rhs.size() && vec_ident_char(rhs[j])) j++;
+                string id = rhs.substr(i, j - i);
+                if (pointers.count(id)) return false;
+                if (local_defs.count(id)) needed.insert(id);
+                i = j;
+            } else {
+                i++;
+            }
+        }
+        return true;
+    };
+    for (int i = (int)first_use - 1; i >= 0; i--) {
+        auto& c = loop->children[i];
+        if (c->type == KernelIRType::define && c->has_attr(kir::lvalue) && c->has_attr(kir::rvalue)) {
+            const string& lhs = c->attrs[kir::lvalue];
+            if (!needed.count(lhs)) continue;
+            if (!scan_rhs_locals(c->attrs[kir::rvalue])) return false;
+            picked.push_back((size_t)i);
+        } else if (c->type == KernelIRType::none && c->has_attr(kir::code)) {
+            const string& code = c->attrs[kir::code];
+            size_t j = 0;
+            while (j < code.size() && vec_ident_char(code[j])) j++;
+            size_t k = j;
+            while (k < code.size() && code[k] == ' ') k++;
+            if (!j || k + 1 >= code.size() || code[k + 1] != '=' || !strchr("+-*/%&|^", code[k]))
+                continue;
+            string lhs = code.substr(0, j);
+            if (!needed.count(lhs)) continue;
+            if (!scan_rhs_locals(code.substr(k + 2))) return false;
+            picked.push_back((size_t)i);
+        }
+    }
+    if (picked.empty()) return false;
+    std::reverse(picked.begin(), picked.end());
+    // Every picked local must be defined before use (lv is provided by the hoisted wrapper).
+    std::unordered_set<string> defined{lv};
+    out_stmts.clear();
+    for (size_t idx : picked) {
+        auto& c = loop->children[idx];
+        if (c->type == KernelIRType::define) {
+            const string& rhs = c->attrs[kir::rvalue];
+            for (size_t i = 0; i < rhs.size();) {
+                if (vec_ident_char(rhs[i]) && !isdigit((unsigned char)rhs[i])) {
+                    size_t j = i;
+                    while (j < rhs.size() && vec_ident_char(rhs[j])) j++;
+                    string id = rhs.substr(i, j - i);
+                    if (local_defs.count(id) && !defined.count(id)) return false;
+                    i = j;
+                } else {
+                    i++;
+                }
+            }
+            defined.insert(c->attrs[kir::lvalue]);
+        } else {
+            const string& code = c->attrs[kir::code];
+            size_t j = 0;
+            while (j < code.size() && vec_ident_char(code[j])) j++;
+            string lhs = code.substr(0, j);
+            if (!defined.count(lhs)) return false;
+            size_t eq = code.find('=');
+            const string rhs = code.substr(eq + 1);
+            for (size_t i = 0; i < rhs.size();) {
+                if (vec_ident_char(rhs[i]) && !isdigit((unsigned char)rhs[i])) {
+                    size_t m = i;
+                    while (m < rhs.size() && vec_ident_char(rhs[m])) m++;
+                    string id = rhs.substr(i, m - i);
+                    if (local_defs.count(id) && !defined.count(id)) return false;
+                    i = m;
+                } else {
+                    i++;
+                }
+            }
+        }
+        out_stmts.push_back(c->to_string());
+    }
+    return defined.count(idx_var) != 0;
+}
+
+// Extract per-axis dimension expressions `dim_expr[1..rank-1]` from the
+// kernel's pre-loop `zstride` (or `ystride` for UnaryOp) chain so every
+// runtime guard references only identifiers provably in scope inside `func`.
+static bool extract_op_dim_exprs(KernelIR* func, const unordered_map<string, string>& defs,
+                                 const string& stride_prefix, int rank,
+                                 vector<string>& dim_expr) {
+    dim_expr.assign(rank, "");
+    if (rank <= 0) return false;
+    auto it_last = defs.find(stride_prefix + S(rank - 1));
+    if (it_last == defs.end() || vec_trim(it_last->second) != "1") return false;
+    if (func->find_define("range0")) dim_expr[0] = "range0";
+    for (int d = rank - 1; d >= 1; d--) {
+        auto it = defs.find(stride_prefix + S(d - 1));
+        if (it == defs.end()) return false;
+        string rhs = vec_trim(it->second);
+        string expected_lhs = stride_prefix + S(d);
+        size_t star = rhs.find('*');
+        if (star == string::npos) return false;
+        string lhs = vec_trim(rhs.substr(0, star));
+        string factor = vec_trim(rhs.substr(star + 1));
+        if (lhs != expected_lhs) return false;
+        bool is_num = !factor.empty() && std::all_of(factor.begin(), factor.end(),
+            [](char c) { return isdigit((unsigned char)c); });
+        if (!is_num && (!vec_is_ident(factor) || !func->find_define(factor))) return false;
+        dim_expr[d] = factor;
+    }
+    return true;
+}
+
 static void vectorize_flat_loop(KernelIR* ir, KernelIR* func, KernelIR* call, const string& range,
-                                PassManager* pm) {
+                                FusedOp* fop, PassManager* pm) {
     if (!func->children.size()) return;
     KernelIR* loop = func->children.back().get();
-    if (loop->type != KernelIRType::loop || !loop->has_attr(kir::lvalue)) return;
+    if (loop->type != KernelIRType::loop || !loop->has_attr(kir::lvalue) || !loop->has_attr(kir::rvalue)) return;
+    if (loop->inner.size() < 3 || loop->inner[0]->type != KernelIRType::define
+            || loop->inner[1]->type != KernelIRType::none
+            || loop->inner[2]->type != KernelIRType::none) return;
     const string lv = loop->attrs[kir::lvalue];
     // The kernel's pointer arguments, by name, and their element types.
     unordered_map<string, string> pointers;
@@ -494,7 +688,7 @@ static void vectorize_flat_loop(KernelIR* ir, KernelIR* func, KernelIR* call, co
         if (c.get() != loop && c->type == KernelIRType::define && c->has_attr(kir::rvalue))
             defs[c->attrs[kir::lvalue]] = c->attrs[kir::rvalue];
     for (auto& c : loop->children) {
-        if (c->type == KernelIRType::loop || c->type == KernelIRType::func) return;
+        if (c->type == KernelIRType::loop || c->type == KernelIRType::func || c->type == KernelIRType::branch) return;
         if (c->type == KernelIRType::define && c->has_attr(kir::rvalue))
             defs[c->attrs[kir::lvalue]] = c->attrs[kir::rvalue];
     }
@@ -510,13 +704,28 @@ static void vectorize_flat_loop(KernelIR* ir, KernelIR* func, KernelIR* call, co
             defs.erase(code.substr(0, j));
     }
     // Classify the accesses: at the loop index, or anywhere else.
+    struct StridedSite {
+        string ptr;
+        string idx_var;
+        size_t first_use = 0;
+        bool inner_contig = false;
+        int dsize = 0;
+        uint32_t smask = 0;
+        int rank = 0;
+        string stride_prefix;
+        vector<string> dim_expr;
+        vector<string> stmts;
+        string tag;
+    };
     unordered_map<string, int> direct, other, stored;
-    for (auto& c : loop->children) {
+    unordered_map<string, size_t> strided_first_use;
+    for (size_t ci = 0; ci < loop->children.size(); ci++) {
+        auto& c = loop->children[ci];
         for (const char* attr : {kir::code, kir::rvalue}) {
             if (!c->has_attr(attr)) continue;
             auto& code = c->attrs[attr];
             for (auto& a : vec_accesses(code, pointers)) {
-                string index = code.substr(a.begin + a.name.size() + 1, a.close - a.begin - a.name.size() - 1);
+                string index = vec_trim(code.substr(a.begin + a.name.size() + 1, a.close - a.begin - a.name.size() - 1));
                 string resolved = vec_substitute(index, defs);
                 bool at_index = false;
                 if (resolved.find_first_not_of(" +*()_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") == string::npos) {
@@ -525,6 +734,10 @@ static void vectorize_flat_loop(KernelIR* ir, KernelIR* func, KernelIR* call, co
                 }
                 (at_index ? direct : other)[a.name]++;
                 if (attr == kir::code && a.begin == 0) stored[a.name]++;
+                if (!at_index && vec_is_ident(index)) {
+                    string key = a.name + "@" + index;
+                    if (!strided_first_use.count(key)) strided_first_use[key] = ci;
+                }
             }
         }
     }
@@ -556,17 +769,135 @@ static void vectorize_flat_loop(KernelIR* ir, KernelIR* func, KernelIR* call, co
                 && op->type() == OpType::reduce)
             return;
     }
+
+    // Analyze read-only strided/broadcast accesses (`opK_xi`, `opK_yi`, `opK_ci`)
+    // from BinaryOp/UnaryOp/TernaryOp: hoist inner-broadcast loads to one scalar
+    // load per vector pack, and promote inner-contiguous broadcast loads to
+    // 16-byte vector loads (guarded at runtime with clean scalar fallback).
+    static const OpId id_unary = get_op_id("unary");
+    static const OpId id_binary = get_op_id("binary");
+    static const OpId id_ternary = get_op_id("ternary");
+    vector<StridedSite> strided_sites;
+    for (auto& kv : strided_first_use) {
+        size_t at = kv.first.find('@');
+        string pname = kv.first.substr(0, at);
+        string idx_var = kv.first.substr(at + 1);
+        if (stored.count(pname) || direct.count(pname)) continue;
+        uint op_id = 0;
+        char role = 0;
+        if (!parse_strided_idx_name(idx_var, op_id, role)) continue;
+        if (op_id >= fop->ops.size()) continue;
+        Op* vop = fop->ops[op_id];
+        OpId oid = vop->type_id();
+        Var* ivar = nullptr;
+        string out_stride_prefix;
+        if (oid == id_unary && role == 'x') {
+            ivar = vop->input(0);
+            out_stride_prefix = "op" + S(op_id) + "_ystride";
+        } else if (oid == id_binary && (role == 'x' || role == 'y')) {
+            ivar = (role == 'x') ? vop->input(0) : vop->input(1);
+            out_stride_prefix = "op" + S(op_id) + "_zstride";
+        } else if (oid == id_ternary && (role == 'c' || role == 'x' || role == 'y')) {
+            ivar = (role == 'c') ? vop->input(0) : (role == 'x' ? vop->input(1) : vop->input(2));
+            out_stride_prefix = "op" + S(op_id) + "_zstride";
+        } else {
+            continue;
+        }
+        uint p_op_id, p_opvar_id; Op* p_op; Var* p_var;
+        if (!pm->oc->try_get_op_var_by_name(pname.substr(0, pname.size() - 1), p_op_id, p_opvar_id, p_op, p_var))
+            continue;
+        if (!ivar || ivar != p_var || ivar->is_contiguous()) continue;
+        Var* ref_out = vop->output(0);
+        if (!ref_out || !ref_out->is_contiguous()) continue;
+        int rank = (int)ref_out->shape.size();
+        if (rank <= 0 || rank > 32) continue;
+
+        // Confirm `opK_i` simplifies to `lv` and dim expressions are in scope.
+        string op_i_name = "op" + S(op_id) + "_i";
+        auto it_opi = defs.find(op_i_name);
+        if (it_opi == defs.end()) continue;
+        string opi_res = vec_substitute(it_opi->second, defs);
+        if (opi_res.find_first_not_of(" +*()_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") != string::npos)
+            continue;
+        if (expr::make(opi_res)->simplify()->to_string() != lv) continue;
+
+        vector<string> dim_expr;
+        if (!extract_op_dim_exprs(func, defs, out_stride_prefix, rank, dim_expr)) continue;
+
+        uint32_t smask = ivar->stride_pattern();
+        int inner_dim = rank - 1;
+        bool inner_contig = (smask & (1u << inner_dim)) != 0;
+        int ds = (int)ivar->dsize();
+        if (ds != 1 && ds != 2 && ds != 4 && ds != 8) continue;
+
+        string sprefix = "op" + S(op_id) + "_" + string(1, role) + "stride";
+        if (inner_contig) {
+            if (ds > 8) continue;
+            if (rank == 1 && dim_expr[0].empty()) dim_expr[0] = loop->attrs[kir::rvalue];
+            if (dim_expr[inner_dim].empty()) continue;
+            if (!func->find_define(sprefix + S(inner_dim))) continue;
+            bool ok_strides = true;
+            for (int d = 0; d < inner_dim; d++) {
+                if ((smask & (1u << d)) && !func->find_define(sprefix + S(d))) {
+                    ok_strides = false;
+                    break;
+                }
+            }
+            if (!ok_strides) continue;
+        } else if (smask != 0) {
+            int d_last = -1;
+            for (int d = inner_dim - 1; d >= 0; d--) {
+                if (smask & (1u << d)) { d_last = d; break; }
+            }
+            bool ok_dims = true;
+            for (int d = d_last + 1; d <= inner_dim; d++) {
+                if (dim_expr[d].empty()) { ok_dims = false; break; }
+            }
+            if (!ok_dims) continue;
+        }
+
+        vector<string> stmts;
+        if (!collect_index_stmts(loop, kv.second, idx_var, lv, pointers, stmts)) continue;
+
+        StridedSite site;
+        site.ptr = pname;
+        site.idx_var = idx_var;
+        site.first_use = kv.second;
+        site.inner_contig = inner_contig;
+        site.dsize = ds;
+        site.smask = smask;
+        site.rank = rank;
+        site.stride_prefix = sprefix;
+        site.dim_expr = std::move(dim_expr);
+        site.stmts = std::move(stmts);
+        site.tag = pname + "_" + idx_var;
+        strided_sites.push_back(std::move(site));
+    }
+    std::sort(strided_sites.begin(), strided_sites.end(),
+              [](const StridedSite& a, const StridedSite& b) { return a.tag < b.tag; });
+    for (auto& s : strided_sites) {
+        if (s.inner_contig && s.dsize > widest && 16 / s.dsize >= 2)
+            widest = s.dsize;
+    }
     int lanes = 16 / widest;
     if (lanes < 2) return;
+    // Drop any inner-contiguous strided site whose element size cannot fit 16B at `lanes`.
+    strided_sites.erase(
+        std::remove_if(strided_sites.begin(), strided_sites.end(),
+                       [lanes](const StridedSite& s) { return s.inner_contig && lanes * s.dsize > 16; }),
+        strided_sites.end());
     std::sort(vec_ptrs.begin(), vec_ptrs.end());
     string V = S(lanes);
     string index_t = loop->inner.size() && loop->inner[0]->type == KernelIRType::define
         ? loop->inner[0]->get_attr(kir::dtype) : "int";
 
+    unordered_map<string, const StridedSite*> site_by_key;
+    for (const auto& s : strided_sites) site_by_key[s.ptr + "@" + s.idx_var] = &s;
+
     string coordinate_prefix, coordinate_guard;
 #ifdef IS_ROCM
     FlatCoordinatePack pack;
-    if (pm->oc->op->execution_backend() == BackendId::Rocm) {
+    if (strided_sites.empty() && pm->oc->op->execution_backend() == BackendId::Rocm) {
         pack = pack_flat_coordinates(loop, lv, V, defs);
         coordinate_prefix = pack.prefix + pack_strided_reads(pack, loop, pointers, other, direct, stored, pm, lanes);
         coordinate_guard = pack.guard;
@@ -574,50 +905,72 @@ static void vectorize_flat_loop(KernelIR* ir, KernelIR* func, KernelIR* call, co
 #endif
     // The kernel is rewritten in place: a thread takes `V` consecutive
     // elements while whole vectors last, and the scalar loop does the rest.
-    // Where a pointer is not aligned for its vector, the vector part does
-    // nothing and the scalar loop does everything -- with a grid sized for
-    // vectors, so slower, but the host needs no second kernel.
-    string body;
+    // Where a pointer or broadcast span is not aligned for its vector, the
+    // vector part does nothing and the scalar loop does everything -- with a
+    // grid sized for vectors, so slower, but the host needs no second kernel.
+    string body, body_direct_only;
     for (auto& c : loop->children) {
         string text = c->to_string();
 #ifdef IS_ROCM
-        if (c->type == KernelIRType::define && pack.hoisted.count(c->attrs[kir::lvalue])) {
+        if (strided_sites.empty() && c->type == KernelIRType::define && pack.hoisted.count(c->attrs[kir::lvalue])) {
             auto lane = pack.lane_coordinates.find(c->attrs[kir::lvalue]);
             if (lane != pack.lane_coordinates.end())
                 body += c->attrs[kir::dtype] + " " + lane->second + " = " + lane->first + " + jt_k;\n";
             continue;
         }
-        text = vec_substitute(text, pack.lane_coordinates);
+        if (strided_sites.empty())
+            text = vec_substitute(text, pack.lane_coordinates);
 #endif
+        string text_direct = text;
         auto acc = vec_accesses(text, pointers);
         for (int i = (int)acc.size() - 1; i >= 0; i--) {
             auto& a = acc[i];
 #ifdef IS_ROCM
-            auto packed = pack.packed_reads.find(a.name);
-            if (packed != pack.packed_reads.end()) {
-                text = text.substr(0, a.begin) + packed->second + text.substr(a.close + 1);
-                continue;
+            if (strided_sites.empty()) {
+                auto packed = pack.packed_reads.find(a.name);
+                if (packed != pack.packed_reads.end()) {
+                    text = text.substr(0, a.begin) + packed->second + text.substr(a.close + 1);
+                    continue;
+                }
             }
 #endif
-            if (std::find(vec_ptrs.begin(), vec_ptrs.end(), a.name) == vec_ptrs.end()) continue;
-            text = text.substr(0, a.begin) + "reinterpret_cast<" + pointers[a.name] + "*>(&jt_raw_"
-                + a.name + ")[jt_k]" + text.substr(a.close + 1);
+            if (std::find(vec_ptrs.begin(), vec_ptrs.end(), a.name) != vec_ptrs.end()) {
+                string repl = "reinterpret_cast<" + pointers[a.name] + "*>(&jt_raw_"
+                    + a.name + ")[jt_k]";
+                text = text.substr(0, a.begin) + repl + text.substr(a.close + 1);
+                text_direct = text_direct.substr(0, a.begin) + repl + text_direct.substr(a.close + 1);
+                continue;
+            }
+            string idx = vec_trim(text.substr(a.begin + a.name.size() + 1, a.close - a.begin - a.name.size() - 1));
+            auto sit = site_by_key.find(a.name + "@" + idx);
+            if (sit != site_by_key.end()) {
+                const StridedSite* s = sit->second;
+                string repl = s->inner_contig
+                    ? ("reinterpret_cast<const " + pointers[a.name] + "*>(&jt_raw_" + s->tag + ")[jt_k]")
+                    : ("jt_bcast_" + s->tag);
+                text = text.substr(0, a.begin) + repl + text.substr(a.close + 1);
+            }
         }
         body += text + "\n";
+        if (!strided_sites.empty()) body_direct_only += text_direct + "\n";
     }
     // Each tensor's lanes travel as one CUDA vector type of their size; the
     // body reads and writes them as an array of its element type.
-    string aligned = "true", loads, stores;
+    // Keep contiguous pointer alignment (`aligned`) separate from strided/broadcast
+    // hoisting eligibility (`hoist_aligned`) so non-divisible broadcast spans
+    // (e.g. 14x14 fp16) still vectorize the contiguous inputs/outputs cleanly.
+    string aligned = "true", hoist_aligned = "true";
+    string direct_loads, strided_loads, stores;
     for (auto& p : vec_ptrs) {
         uint op_id, opvar_id; Op* op; Var* var;
         pm->oc->try_get_op_var_by_name(p.substr(0, p.size() - 1), op_id, opvar_id, op, var);
         int bytes = lanes * (int)var->dsize();
-        string vtype = bytes == 16 ? "uint4" : bytes == 8 ? "uint2" : bytes == 4 ? "unsigned int" : "unsigned short";
+        string vtype = vec_type_for_bytes(bytes);
         aligned += " && (size_t)" + p + " % " + S(bytes) + " == 0";
-        loads += vtype + " jt_raw_" + p;
+        direct_loads += vtype + " jt_raw_" + p;
         if (!stored.count(p))
-            loads += " = *reinterpret_cast<const " + vtype + "*>(" + p + " + jt_iv * " + V + ")";
-        loads += ";\n";
+            direct_loads += " = *reinterpret_cast<const " + vtype + "*>(" + p + " + jt_iv * " + V + ")";
+        direct_loads += ";\n";
         if (stored.count(p))
             stores += "*reinterpret_cast<" + vtype + "*>(" + p + " + jt_iv * " + V + ") = jt_raw_" + p + ";\n";
     }
@@ -628,7 +981,7 @@ static void vectorize_flat_loop(KernelIR* ir, KernelIR* func, KernelIR* call, co
     // rather than evaluating that offset and loading each element separately.
     string blocked_copy;
 #ifdef IS_ROCM
-    if (pm->oc->op && pm->oc->op->ops.size() == 1
+    if (strided_sites.empty() && pm->oc->op && pm->oc->op->ops.size() == 1
             && pm->oc->op->ops[0]->is_op(op_ids::contiguous())
             && pm->oc->op->execution_backend() == BackendId::Rocm
             && vec_ptrs.size() == 1 && direct.size() == 1 && other.size() == 1) {
@@ -687,7 +1040,7 @@ static void vectorize_flat_loop(KernelIR* ir, KernelIR* func, KernelIR* call, co
                         src_var + "->shape[" + S(rank - 1) + "]", "jt_bcopy_ext");
                     string inner_stride = bind_live_meta(
                         src_var + "->storage_stride(" + S(rank - 1) + ")", "jt_bcopy_str");
-                    blocked_copy = "{\n" + index_t + " " + lv + " = jt_iv * " + V + ";\n"
+                    blocked_copy = "{\n" + index_t + " " + lv + " = (" + index_t + ")(jt_iv * " + V + ");\n"
                         + prefix + "if (" + inner_extent + " >= 16 && (" + inner_extent + " % " + V + ") == 0 && "
                         + inner_stride + " == 1 && (size_t)(" + src + " + " + offset + ") % 16 == 0) {\n"
                         + "*reinterpret_cast<uint4*>(" + dst + " + jt_iv * " + V + ") = "
@@ -698,19 +1051,87 @@ static void vectorize_flat_loop(KernelIR* ir, KernelIR* func, KernelIR* call, co
         }
     }
 #endif
-    string vector_stride = "tnum0";
+    for (const auto& s : strided_sites) {
+        int inner_dim = s.rank - 1;
+        if (s.inner_contig) {
+            int bytes = lanes * s.dsize;
+            string vtype = vec_type_for_bytes(bytes);
+            hoist_aligned += " && (size_t)" + s.ptr + " % " + S(bytes) + " == 0";
+            hoist_aligned += " && (" + s.stride_prefix + S(inner_dim) + " == 1)";
+            // Check either inner_dim % V == 0 with outer active strides % V == 0,
+            // or (when inner_dim-1 is active & contiguous with inner_dim) the 2D
+            // trailing span (dim[inner-1] * dim[inner]) % V == 0 with earlier strides % V == 0.
+            string outer_all = "true";
+            for (int d = 0; d < inner_dim; d++) {
+                if (s.smask & (1u << d))
+                    outer_all += " && ((int64)(" + s.stride_prefix + S(d) + ") % " + V + " == 0)";
+            }
+            string span_guard = "(((int64)(" + s.dim_expr[inner_dim] + ") % " + V + " == 0) && (" + outer_all + "))";
+            if (inner_dim >= 1 && (s.smask & (1u << (inner_dim - 1))) && !s.dim_expr[inner_dim - 1].empty()) {
+                string outer_prev = "true";
+                for (int d = 0; d < inner_dim - 1; d++) {
+                    if (s.smask & (1u << d))
+                        outer_prev += " && ((int64)(" + s.stride_prefix + S(d) + ") % " + V + " == 0)";
+                }
+                span_guard = "(" + span_guard + " || ((" + s.stride_prefix + S(inner_dim - 1)
+                    + " == " + s.dim_expr[inner_dim] + ") && (((int64)(" + s.dim_expr[inner_dim - 1]
+                    + ") * (int64)(" + s.dim_expr[inner_dim] + ")) % " + V + " == 0) && (" + outer_prev + ")))";
+            }
+            hoist_aligned += " && " + span_guard;
+            strided_loads += index_t + " jt_off_" + s.tag + ";\n{\n" + index_t + " " + lv + " = (" + index_t + ")(jt_iv * " + V + ");\n";
+            for (const auto& st : s.stmts) strided_loads += st + "\n";
+            strided_loads += "jt_off_" + s.tag + " = " + s.idx_var + ";\n}\n";
+            strided_loads += vtype + " jt_raw_" + s.tag + " = *reinterpret_cast<const " + vtype + "*>(" + s.ptr + " + jt_off_" + s.tag + ");\n";
+        } else {
+            if (s.smask != 0) {
+                int d_last = -1;
+                for (int d = inner_dim - 1; d >= 0; d--) {
+                    if (s.smask & (1u << d)) { d_last = d; break; }
+                }
+                string span = "(int64)(" + s.dim_expr[d_last + 1] + ")";
+                for (int d = d_last + 2; d <= inner_dim; d++)
+                    span += " * (int64)(" + s.dim_expr[d] + ")";
+                hoist_aligned += " && ((" + span + ") % " + V + " == 0)";
+            }
+            strided_loads += index_t + " jt_off_" + s.tag + ";\n{\n" + index_t + " " + lv + " = (" + index_t + ")(jt_iv * " + V + ");\n";
+            for (const auto& st : s.stmts) strided_loads += st + "\n";
+            strided_loads += "jt_off_" + s.tag + " = " + s.idx_var + ";\n}\n";
+            strided_loads += pointers[s.ptr] + " jt_bcast_" + s.tag + " = " + s.ptr + "[jt_off_" + s.tag + "];\n";
+        }
+    }
+    string vector_stride = "(int64)tnum0";
 #ifdef IS_ROCM
     if (pm->oc->op->execution_backend() == BackendId::Rocm)
-        vector_stride = "(" + index_t + ")gridDim.x*blockDim.x";
+        vector_stride = "(int64)gridDim.x*blockDim.x";
 #endif
-    string vec_code = index_t + " jt_vecs = (" + aligned + coordinate_guard + ") ? (" + loop->attrs[kir::rvalue] + ") / " + V + " : 0;\n"
-        "for (" + index_t + " jt_iv = tid0; jt_iv < jt_vecs; jt_iv += " + vector_stride + ") {\n" + blocked_copy + loads + coordinate_prefix +
-        "#pragma unroll\nfor (int jt_k = 0; jt_k < " + V + "; jt_k++) {\n" +
-        index_t + " " + lv + " = jt_iv * " + V + " + jt_k;\n" + body + "}\n" + stores + "}\n";
-    // The scalar loop strides by the threads actually launched: fewer than
-    // its range when it does everything, the grid being sized for vectors.
-    loop->inner[0]->attrs[kir::rvalue] = "jt_vecs * " + V + " + tid0";
-    loop->inner[2]->attrs[kir::code] = lv + "+=(" + index_t + ")gridDim.x*blockDim.x;";
+    const string range_expr = loop->attrs[kir::rvalue];
+    string vec_code = "const int64 jt_vecs = (" + aligned + coordinate_guard + ") ? (int64)(" + range_expr + ") / " + V + " : 0;\n";
+    if (strided_sites.empty()) {
+        vec_code += "for (int64 jt_iv = (int64)tid0; jt_iv < jt_vecs; jt_iv += " + vector_stride + ") {\n" + blocked_copy + direct_loads + coordinate_prefix +
+            "#pragma unroll\nfor (int jt_k = 0; jt_k < " + V + "; jt_k++) {\n" +
+            index_t + " " + lv + " = (" + index_t + ")(jt_iv * " + V + " + jt_k);\n" + body + "}\n" + stores + "}\n";
+    } else {
+        vec_code += "if (" + hoist_aligned + ") {\n"
+            "for (int64 jt_iv = (int64)tid0; jt_iv < jt_vecs; jt_iv += " + vector_stride + ") {\n" + direct_loads + strided_loads +
+            "#pragma unroll\nfor (int jt_k = 0; jt_k < " + V + "; jt_k++) {\n" +
+            index_t + " " + lv + " = (" + index_t + ")(jt_iv * " + V + " + jt_k);\n" + body + "}\n" + stores + "}\n"
+            "} else {\n"
+            "for (int64 jt_iv = (int64)tid0; jt_iv < jt_vecs; jt_iv += " + vector_stride + ") {\n" + direct_loads +
+            "#pragma unroll\nfor (int jt_k = 0; jt_k < " + V + "; jt_k++) {\n" +
+            index_t + " " + lv + " = (" + index_t + ")(jt_iv * " + V + " + jt_k);\n" + body_direct_only + "}\n" + stores + "}\n"
+            "}\n";
+    }
+    vec_code += "const int64 jt_tail_start = jt_vecs * " + V + ";\n"
+        "const int64 jt_remaining = (int64)(" + range_expr + ") - jt_tail_start;\n";
+    // The scalar remainder/fallback loop strides in 64-bit arithmetic so
+    // `jt_tail_start + tid0` and `jt_t + stride` never wrap signed 32-bit
+    // index_t when `range` is near INT32_MAX, while keeping `lv` as `index_t`.
+    const string tail_var = "jt_t_" + lv;
+    loop->attrs[kir::lvalue] = tail_var;
+    loop->inner[0]->try_parse_define("int64 " + tail_var + " = (int64)tid0;");
+    loop->inner[1]->attrs[kir::code] = tail_var + " < jt_remaining;";
+    loop->inner[2]->attrs[kir::code] = tail_var + "+=(int64)gridDim.x*blockDim.x;";
+    loop->push_front(index_t + " " + lv + " = (" + index_t + ")(jt_tail_start + " + tail_var + ");");
     func->insert(func->children.size() - 1, vec_code, true);
 
     // A grid for the vectors.
@@ -733,6 +1154,349 @@ static void vectorize_flat_loop(KernelIR* ir, KernelIR* func, KernelIR* call, co
         tid->attrs[kir::rvalue] = "thread_id";
     }
 #endif
+}
+
+// Vectorize the contiguous innermost loop of a multi-dimensional CUDA loop nest
+// (e.g. non-collapsed BroadcastToOp + elementwise nests where MergeLoopVarPass
+// keeps >= 2 loops). Each thread processes `V` consecutive inner elements with
+// 16-byte loads/stores for unit-stride operands and a single hoisted scalar load
+// for inner-broadcast operands; unaligned rows and tails fall back to the scalar loop.
+static bool expr_mentions_sym(const expr::Expr* e, const string& sym) {
+    if (!e) return false;
+    if (e->is_sym()) return e->str == sym;
+    for (const auto& ch : e->children) {
+        if (expr_mentions_sym(ch.get(), sym)) return true;
+    }
+    return false;
+}
+
+static bool expr_is_zero_lit(const expr::Expr* e) {
+    return e && e->is(expr::_int) && e->as_int() == 0;
+}
+
+static bool expr_has_call(const expr::Expr* e) {
+    if (!e) return false;
+    if (e->is(expr::_call)) return true;
+    for (const auto& ch : e->children) {
+        if (expr_has_call(ch.get())) return true;
+    }
+    return false;
+}
+
+// Structural affine matcher proving `e == base_out + coeff_out * lv` where
+// `base_out` has zero occurrences of `lv`. Handles collapsed n-ary `+`/`*`,
+// binary `-`, unary `+/-`, and constant integer multipliers on `lv` without
+// relying on symbolic cancellation in `Expr::simplify()`.
+static bool match_affine_in_lv(const expr::Expr* e, const string& lv,
+                               int64_t& coeff_out, unique_ptr<expr::Expr>& base_out) {
+    if (!e || expr_has_call(e)) return false;
+    if (!expr_mentions_sym(e, lv)) {
+        coeff_out = 0;
+        base_out = const_cast<expr::Expr*>(e)->clone();
+        return true;
+    }
+    if (e->is_sym()) {
+        if (e->str != lv) return false;
+        coeff_out = 1;
+        base_out = expr::make("0");
+        return true;
+    }
+    if (e->is(expr::_unary_op) && e->children.size() == 1) {
+        if (e->str == "+") {
+            return match_affine_in_lv(e->children[0].get(), lv, coeff_out, base_out);
+        }
+        if (e->str == "-") {
+            if (!match_affine_in_lv(e->children[0].get(), lv, coeff_out, base_out))
+                return false;
+            coeff_out = -coeff_out;
+            if (!expr_is_zero_lit(base_out.get())) {
+                base_out = expr::make_op("-", expr::make("0"), std::move(base_out));
+            }
+            return true;
+        }
+        return false;
+    }
+    if (e->is(expr::_binary_op)) {
+        if (e->str == "+" && e->children.size() >= 2) {
+            int64_t total_c = 0;
+            unique_ptr<expr::Expr> total_b;
+            for (const auto& ch : e->children) {
+                int64_t c = 0;
+                unique_ptr<expr::Expr> b;
+                if (!match_affine_in_lv(ch.get(), lv, c, b)) return false;
+                total_c += c;
+                if (!expr_is_zero_lit(b.get())) {
+                    if (!total_b) total_b = std::move(b);
+                    else total_b = expr::make_op("+", std::move(total_b), std::move(b));
+                }
+            }
+            coeff_out = total_c;
+            base_out = total_b ? std::move(total_b) : expr::make("0");
+            return true;
+        }
+        if (e->str == "-" && e->children.size() == 2) {
+            int64_t c0 = 0, c1 = 0;
+            unique_ptr<expr::Expr> b0, b1;
+            if (!match_affine_in_lv(e->children[0].get(), lv, c0, b0)) return false;
+            if (!match_affine_in_lv(e->children[1].get(), lv, c1, b1)) return false;
+            coeff_out = c0 - c1;
+            if (expr_is_zero_lit(b1.get())) {
+                base_out = std::move(b0);
+            } else if (expr_is_zero_lit(b0.get())) {
+                base_out = expr::make_op("-", expr::make("0"), std::move(b1));
+            } else {
+                base_out = expr::make_op("-", std::move(b0), std::move(b1));
+            }
+            return true;
+        }
+        if (e->str == "*" && e->children.size() >= 2) {
+            int lv_idx = -1;
+            int64_t factor = 1;
+            for (size_t i = 0; i < e->children.size(); ++i) {
+                if (expr_mentions_sym(e->children[i].get(), lv)) {
+                    if (lv_idx >= 0) return false; // non-linear in lv
+                    lv_idx = (int)i;
+                } else {
+                    if (!e->children[i]->is(expr::_int)) return false;
+                    factor *= (int64_t)e->children[i]->as_int();
+                }
+            }
+            if (lv_idx < 0) return false;
+            int64_t c = 0;
+            unique_ptr<expr::Expr> b;
+            if (!match_affine_in_lv(e->children[lv_idx].get(), lv, c, b)) return false;
+            coeff_out = factor * c;
+            if (factor == 0 || expr_is_zero_lit(b.get())) {
+                base_out = expr::make("0");
+            } else if (factor == 1) {
+                base_out = std::move(b);
+            } else {
+                base_out = expr::make_op("*", expr::make(S(factor)), std::move(b));
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+static void vectorize_inner_loop(KernelIR* func, KernelIR* call,
+                                 const vector<KernelIR*>& new_loops,
+                                 const vector<string>& ranges,
+                                 PassManager* pm) {
+    if (new_loops.size() < 2) return;
+    const uint d_in = (uint)new_loops.size() - 1;
+    KernelIR* parent = new_loops[d_in - 1];
+    KernelIR* inner = new_loops[d_in];
+    if (inner->type != KernelIRType::loop || !inner->has_attr(kir::lvalue) || !inner->has_attr(kir::rvalue))
+        return;
+    if (parent->children.empty() || parent->children.back().get() != inner) return;
+    if (inner->inner.size() < 3 || inner->inner[0]->type != KernelIRType::define
+            || inner->inner[1]->type != KernelIRType::none
+            || inner->inner[2]->type != KernelIRType::none) return;
+    const string lv = inner->attrs[kir::lvalue];
+    const string inner_range = inner->attrs[kir::rvalue];
+
+    unordered_map<string, string> pointers;
+    for (auto& a : func->inner) {
+        if (a->type != KernelIRType::define) continue;
+        string dtype = a->get_attr(kir::dtype), name = a->get_attr(kir::lvalue);
+        if (name.size() < 2 || name.back() != 'p' || dtype.find('*') == string::npos) continue;
+        dtype = dtype.substr(0, dtype.find('*'));
+        while (dtype.size() && dtype.back() == ' ') dtype.pop_back();
+        pointers[name] = dtype;
+    }
+    if (pointers.empty()) return;
+
+    unordered_map<string, string> defs;
+    for (auto& c : func->children)
+        if (c.get() != new_loops[0] && c->type == KernelIRType::define && c->has_attr(kir::rvalue))
+            defs[c->attrs[kir::lvalue]] = c->attrs[kir::rvalue];
+    for (uint d = 0; d < d_in; d++) {
+        for (auto& c : new_loops[d]->children) {
+            if (c.get() == new_loops[d + 1]) break;
+            if (c->type == KernelIRType::define && c->has_attr(kir::rvalue))
+                defs[c->attrs[kir::lvalue]] = c->attrs[kir::rvalue];
+        }
+    }
+    for (auto& c : inner->children) {
+        if (c->type == KernelIRType::loop || c->type == KernelIRType::func || c->type == KernelIRType::branch)
+            return;
+        if (c->type == KernelIRType::define && c->has_attr(kir::rvalue))
+            defs[c->attrs[kir::lvalue]] = c->attrs[kir::rvalue];
+    }
+    for (auto& c : inner->children) {
+        if (c->type != KernelIRType::none) continue;
+        auto& code = c->get_attr(kir::code);
+        size_t j = 0;
+        while (j < code.size() && vec_ident_char(code[j])) j++;
+        size_t k = j;
+        while (k < code.size() && code[k] == ' ') k++;
+        if (j && k + 1 < code.size() && code[k + 1] == '=' && strchr("+-*/%&|^", code[k]))
+            defs.erase(code.substr(0, j));
+    }
+
+    std::unordered_set<string> inner_locals;
+    for (auto& c : inner->children)
+        if (c->type == KernelIRType::define && c->has_attr(kir::lvalue))
+            inner_locals.insert(c->attrs[kir::lvalue]);
+    auto mentions_inner_local = [&](const string& expr_s) -> bool {
+        for (const auto& loc : inner_locals)
+            if (vec_contains_ident(expr_s, loc)) return true;
+        return false;
+    };
+
+    unordered_map<string, string> unit_base;
+    unordered_map<string, string> bcast_idx;
+    unordered_map<string, int> access_cnt, stored;
+    std::unordered_set<string> rejected;
+    for (auto& c : inner->children) {
+        for (const char* attr : {kir::code, kir::rvalue}) {
+            if (!c->has_attr(attr)) continue;
+            auto& code = c->attrs[attr];
+            // Never hoist loads/stores out of conditional expressions (?:, &&, ||),
+            // e.g. ReindexOp bounds guards `check_overflow ? 0 : xp[xid]`.
+            const bool is_guarded_expr =
+                (code.find('?') != string::npos) ||
+                (code.find("&&") != string::npos) ||
+                (code.find("||") != string::npos);
+            for (auto& a : vec_accesses(code, pointers)) {
+                bool is_store = (attr == kir::code && a.begin == 0);
+                access_cnt[a.name]++;
+                if (is_store) stored[a.name]++;
+                if (is_guarded_expr) {
+                    rejected.insert(a.name);
+                    continue;
+                }
+                string index = vec_trim(code.substr(a.begin + a.name.size() + 1, a.close - a.begin - a.name.size() - 1));
+                string resolved = vec_substitute(index, defs);
+                if (resolved.find_first_not_of(" +*-()_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") != string::npos) {
+                    rejected.insert(a.name);
+                    continue;
+                }
+                auto e = expr::make(resolved)->simplify();
+                int64_t coeff = 0;
+                unique_ptr<expr::Expr> base_expr;
+                if (!match_affine_in_lv(e.get(), lv, coeff, base_expr)) {
+                    rejected.insert(a.name);
+                    continue;
+                }
+                auto e0 = base_expr->simplify();
+                string e0s = e0->to_string(true);
+                if (coeff == 0) {
+                    if (is_store) return; // loop-invariant store cannot be vectorized safely
+                    if (vec_contains_ident(e0s, lv) || mentions_inner_local(e0s)
+                            || unit_base.count(a.name)
+                            || (bcast_idx.count(a.name) && bcast_idx[a.name] != e0s)) {
+                        rejected.insert(a.name);
+                    } else {
+                        bcast_idx[a.name] = e0s;
+                    }
+                    continue;
+                }
+                if (coeff != 1 || vec_contains_ident(e0s, lv) || mentions_inner_local(e0s)) {
+                    rejected.insert(a.name);
+                    continue;
+                }
+                if (bcast_idx.count(a.name) || (unit_base.count(a.name) && unit_base[a.name] != e0s)) {
+                    rejected.insert(a.name);
+                } else {
+                    unit_base[a.name] = e0s;
+                }
+            }
+        }
+    }
+
+    int widest = 0;
+    vector<string> vec_ptrs, bcast_ptrs;
+    for (auto& kv : unit_base) {
+        const string& pname = kv.first;
+        if (rejected.count(pname)) continue;
+        // Read-after-write on same pointer inside body: leave the loop alone.
+        if (stored.count(pname) && stored[pname] != access_cnt[pname]) return;
+        uint op_id, opvar_id; Op* vop; Var* var;
+        if (!pm->oc->try_get_op_var_by_name(pname.substr(0, pname.size() - 1), op_id, opvar_id, vop, var))
+            return;
+        if (stored.count(pname) && vop->type() == OpType::reduce) return;
+        int ds = (int)var->dsize();
+        if (ds != 1 && ds != 2 && ds != 4 && ds != 8) continue;
+        widest = std::max(widest, ds);
+        vec_ptrs.push_back(pname);
+    }
+    if (vec_ptrs.empty() || widest == 0 || widest > 8) return;
+    int lanes = 16 / widest;
+    if (lanes < 2) return;
+    for (auto& kv : bcast_idx) {
+        if (!rejected.count(kv.first) && !stored.count(kv.first))
+            bcast_ptrs.push_back(kv.first);
+    }
+    std::sort(vec_ptrs.begin(), vec_ptrs.end());
+    std::sort(bcast_ptrs.begin(), bcast_ptrs.end());
+
+    const string V = S(lanes);
+    const string index_t = inner->inner.size() && inner->inner[0]->type == KernelIRType::define
+        ? inner->inner[0]->get_attr(kir::dtype) : "int";
+    const string tid = "tid" + S(d_in);
+    const string tnum = "tnum" + S(d_in);
+
+    string body;
+    for (auto& c : inner->children) {
+        string text = c->to_string();
+        auto acc = vec_accesses(text, pointers);
+        for (int i = (int)acc.size() - 1; i >= 0; i--) {
+            auto& a = acc[i];
+            if (std::find(vec_ptrs.begin(), vec_ptrs.end(), a.name) != vec_ptrs.end()) {
+                text = text.substr(0, a.begin) + "reinterpret_cast<" + pointers[a.name] + "*>(&jt_raw_"
+                    + a.name + ")[jt_k]" + text.substr(a.close + 1);
+            } else if (std::find(bcast_ptrs.begin(), bcast_ptrs.end(), a.name) != bcast_ptrs.end()) {
+                text = text.substr(0, a.begin) + "jt_bcast_" + a.name + text.substr(a.close + 1);
+            }
+        }
+        body += text + "\n";
+    }
+
+    string base_defs, aligned = "true", loads, stores;
+    for (const auto& p : vec_ptrs) {
+        uint op_id, opvar_id; Op* vop; Var* var;
+        pm->oc->try_get_op_var_by_name(p.substr(0, p.size() - 1), op_id, opvar_id, vop, var);
+        int bytes = lanes * (int)var->dsize();
+        string vtype = vec_type_for_bytes(bytes);
+        base_defs += "const int64 jt_base_" + p + " = (int64)(" + unit_base[p] + ");\n";
+        aligned += " && (size_t)(" + p + " + jt_base_" + p + ") % " + S(bytes) + " == 0";
+        loads += vtype + " jt_raw_" + p;
+        if (!stored.count(p))
+            loads += " = *reinterpret_cast<const " + vtype + "*>(" + p + " + jt_base_" + p + " + jt_iv * " + V + ")";
+        loads += ";\n";
+        if (stored.count(p))
+            stores += "*reinterpret_cast<" + vtype + "*>(" + p + " + jt_base_" + p + " + jt_iv * " + V + ") = jt_raw_" + p + ";\n";
+    }
+    for (const auto& p : bcast_ptrs) {
+        loads += pointers[p] + " jt_bcast_" + p + " = " + p + "[" + bcast_idx[p] + "];\n";
+    }
+
+    string vec_code = base_defs
+        + "const int64 jt_vecs = (" + aligned + ") ? (int64)(" + inner_range + ") / " + V + " : 0;\n"
+        + "for (int64 jt_iv = (int64)" + tid + "; jt_iv < jt_vecs; jt_iv += (int64)" + tnum + ") {\n"
+        + loads
+        + "#pragma unroll\nfor (int jt_k = 0; jt_k < " + V + "; jt_k++) {\n"
+        + index_t + " " + lv + " = (" + index_t + ")(jt_iv * " + V + " + jt_k);\n"
+        + body + "}\n" + stores + "}\n"
+        + "const int64 jt_tail_start = jt_vecs * " + V + ";\n"
+        + "const int64 jt_remaining = (int64)(" + inner_range + ") - jt_tail_start;\n";
+
+    const string tail_var = "jt_t_" + lv;
+    inner->attrs[kir::lvalue] = tail_var;
+    inner->inner[0]->try_parse_define("int64 " + tail_var + " = (int64)" + tid + ";");
+    inner->inner[1]->attrs[kir::code] = tail_var + " < jt_remaining;";
+    inner->inner[2]->attrs[kir::code] = tail_var + "+=(int64)" + tnum + ";";
+    inner->push_front(index_t + " " + lv + " = (" + index_t + ")(jt_tail_start + " + tail_var + ");");
+    parent->insert(parent->children.size() - 1, vec_code, true);
+
+    // Rebalance thread budget: innermost loop needs range/V threads, freeing
+    // the remaining factor of V threads for the outer loops.
+    if (auto tn_in = call->find_define("tn" + S(d_in))) {
+        tn_in->attrs[kir::rvalue] = "get_thread_range_log(thread_num_left, std::max((int64)("
+            + ranges[d_in] + ") / " + V + ", (int64)1))";
+    }
 }
 
 
@@ -1303,7 +2067,10 @@ void ParallelPass::run() {
                     p1->attrs[kir::rvalue] = "(int)std::max(std::min((" + range + "+" + block + "-1)/" + block
                         + ", (int64)std::max(thread_num/" + block + ", 1)), (int64)1)";
                     if (vectorize_flat_loops)
-                        vectorize_flat_loop(ir, func, call.get(), total_range, pm);
+                        vectorize_flat_loop(ir, func.get(), call.get(), total_range, op, pm);
+                } else if (is_cuda && new_loops.size() >= 2 && unit_step) {
+                    if (vectorize_flat_loops)
+                        vectorize_inner_loop(func.get(), call.get(), new_loops, ranges, pm);
                 }
                 if (!is_cuda) {
                     // The atomic heuristic's minimum must not exceed the CPU

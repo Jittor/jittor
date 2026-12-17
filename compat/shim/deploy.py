@@ -332,6 +332,37 @@ def _reported_path(requested_target, normalised_target, path):
     return os.path.join(os.fspath(requested_target), relative)
 
 
+def _remove_stale_xla(target, resource_root):
+    """Retire a previous opt-in deployment, leaving foreign packages intact."""
+    package = os.path.join(target, "torch_xla")
+    if not os.path.isdir(package) or os.path.islink(package):
+        return
+    source = os.path.join(resource_root or resources_root(), "stubs", "torch_xla")
+    # Leaving even an empty directory makes find_spec see a namespace package.
+    # Only remove a tree matching our shipped stub, including after import.
+    if (not os.path.isfile(os.path.join(package, "__init__.py"))
+            or not os.path.isfile(os.path.join(source, "__init__.py"))
+            or os.path.samefile(source, package)):
+        return
+    for root, dirs, files in os.walk(package):
+        relative = os.path.relpath(root, package)
+        for name in dirs + files:
+            if os.path.islink(os.path.join(root, name)):
+                return
+        for name in dirs:
+            if name != "__pycache__" and not os.path.isdir(os.path.join(source, relative, name)):
+                return
+        for name in files:
+            if os.path.basename(root) == "__pycache__" and name.endswith(".pyc"):
+                continue
+            original = os.path.join(source, relative, name)
+            deployed = os.path.join(root, name)
+            if (not os.path.isfile(original) or not os.path.isfile(deployed)
+                    or _sha256(original) != _sha256(deployed)):
+                return
+    shutil.rmtree(package)
+
+
 def deploy(target=None, resource_root=None, include_xla=False):
     requested_target = target or _default_site_packages()
     normalised_target = _normalise_target(requested_target)
@@ -349,6 +380,8 @@ def deploy(target=None, resource_root=None, include_xla=False):
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         shutil.copyfile(src, dst)
         done.append(_reported_path(requested_target, normalised_target, dst))
+    if not include_xla:
+        _remove_stale_xla(normalised_target, resource_root)
     return requested_target, done
 
 

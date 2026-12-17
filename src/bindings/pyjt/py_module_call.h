@@ -57,6 +57,18 @@ PyObject* rocm_int8_matmul_forward(PyObject* x, PyObject* weight);
 // @pyjt(_module_call)
 PyObject* module_call_native(PyObject* module, PyObject* args, PyObject* kwargs);
 
+// Direct METH_FASTCALL | METH_KEYWORDS descriptor for `Module.__call__`
+// avoiding Python `*args, **kwargs` tuple/dict allocation on every call.
+// @pyjt(_make_fast_module_call)
+PyObject* make_fast_module_call(PyObject* module_cls, PyObject* fallback);
+
+// Toggle fast-call bypass when global hooks or module replay regions are active.
+// @pyjt(_set_module_call_bypass)
+void set_module_call_bypass(bool bypass);
+
+// Shared internal helpers for fast functional linear dispatch.
+bool is_parallel_linear_scope_active();
+
 // The inference group norm of a dense [N, H, W, C] `source` with activation
 // `act` ("" for none) applied in its last pass, as the NCHW view of its
 // storage -- what `group_norm_cuda._group_norm_nhwc`'s `build(act)` makes. None
@@ -101,6 +113,11 @@ PyObject* acl_fast_relu(PyObject* x);
 
 // @pyjt(_acl_fast_gelu)
 PyObject* acl_fast_gelu(PyObject* x, PyObject* approximate);
+
+// Configures built-in Conv1d/Conv2d C++ dispatch metadata from compat install.
+// @pyjt(_configure_compat_conv_fast)
+void configure_compat_conv_fast(PyObject* conv1d_exec, PyObject* conv2d_allowed,
+                                PyObject* conv1d_width_impl);
 
 // @pyjt(_acl_fast_max_pool2d)
 PyObject* acl_fast_max_pool2d(PyObject* x, PyObject* kernel_size,

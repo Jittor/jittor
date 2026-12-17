@@ -16,10 +16,8 @@ namespace jittor {
 
 cublasHandle_t cublas_handle;
 // A cuBLAS handle belongs to the device that was current when it was created
-// and cannot be used from another, so there is one per device and the global
-// name always refers to the current device's. The device-switch hook is what
-// keeps that true: every op reads `cublas_handle` without knowing about any
-// of this.
+// and cannot be used from another. Select it at stream binding time so
+// merely loading the library does not create a primary CUDA context.
 static vector<cublasHandle_t> cublas_handles;
 static vector<uint64> cublas_stream_binds;
 
@@ -103,6 +101,7 @@ static void cublas_switch_device(int device) {
 
 cublasHandle_t cublas_bind_stream() {
     int device = current_device();
+    cublas_switch_device(device);
     // Only when it changes: `cublasSetStream` puts the handle back on its
     // default workspace pool -- and a second `cublasSetWorkspace` with the
     // same buffer is then refused (CUBLAS_STATUS_INVALID_VALUE). The compute
@@ -165,13 +164,6 @@ void cublas_shutdown() {
 }
 
 struct cublas_initer {
-
-inline cublas_initer() {
-    if (!get_device_count()) return;
-    // Runs the hook once for the device that is current now, so the global
-    // handle is live from here on exactly as it used to be.
-    add_device_switch_hook(cublas_switch_device);
-}
 
 inline ~cublas_initer() {
     cublas_shutdown();

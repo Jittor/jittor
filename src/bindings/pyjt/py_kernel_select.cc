@@ -541,6 +541,37 @@ bool kernel_acl_sole_candidate(const char* op, PyObject* expected_impl) {
     return kernel_backend_sole_candidate("acl", op, expected_impl);
 }
 
+bool kernel_cuda_candidates_subset(const char* op, PyObject* required_impl, PyObject* allowed_tuple) {
+    if (!candidates_fn || !registered_ops || !required_impl || !allowed_tuple
+            || !PyTuple_Check(allowed_tuple))
+        return false;
+    if (!kernel_op_registered(op)) return false;
+    const auto& entries = lookup(op, "cuda");
+    if (entries.empty()) return false;
+    const Py_ssize_t n_allowed = PyTuple_GET_SIZE(allowed_tuple);
+    bool found_required = false;
+    for (const auto& e : entries) {
+        bool in_allowed = false;
+        for (Py_ssize_t i = 0; i < n_allowed; ++i) {
+            if (e.implementation == PyTuple_GET_ITEM(allowed_tuple, i)) {
+                in_allowed = true;
+                break;
+            }
+        }
+        if (!in_allowed) return false;
+        if (e.implementation == required_impl) {
+            if (e.runtime_modes) {
+                long mode = runtime_use_cuda() ? runtime_use_cuda() : 1;
+                PyObjHolder boxed(PyLong_FromLong(mode));
+                int in = PySet_Contains(e.runtime_modes, boxed.obj);
+                if (in <= 0) { PyErr_Clear(); return false; }
+            }
+            found_required = true;
+        }
+    }
+    return found_required;
+}
+
 bool kernel_cuda_has_no_candidates(const char* op) {
     return kernel_backend_has_no_candidates(op, "cuda");
 }
