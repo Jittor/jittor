@@ -67,15 +67,32 @@ def _dispatch_order(residency):
     return (key,) + order
 
 
+_JT_MOD = None
+_JT_VAR_CLS = None
+_VAR_IS_CPU_FN = None
+
+
 def _argument_residency(args, kwargs):
     """"cuda" or "cpu", from the first tensor argument -- as torch dispatches."""
-    import jittor as jt
+    global _JT_MOD, _JT_VAR_CLS, _VAR_IS_CPU_FN
+    jt = _JT_MOD
+    if jt is None:
+        import jittor as jt
+        from .types import _var_is_cpu_resident
+        _JT_MOD = jt
+        _JT_VAR_CLS = jt.Var
+        _VAR_IS_CPU_FN = _var_is_cpu_resident
 
-    from .types import _var_is_cpu_resident
+    var_cls = _JT_VAR_CLS
+    is_cpu = _VAR_IS_CPU_FN
+    if args:
+        first = args[0]
+        if type(first) is var_cls or isinstance(first, var_cls):
+            return "cpu" if is_cpu(first) else "cuda"
 
     def walk(value):
-        if isinstance(value, jt.Var):
-            return "cpu" if _var_is_cpu_resident(value) else "cuda"
+        if isinstance(value, var_cls):
+            return "cpu" if is_cpu(value) else "cuda"
         if isinstance(value, (list, tuple)):
             for item in value:
                 found = walk(item)
@@ -83,10 +100,15 @@ def _argument_residency(args, kwargs):
                     return found
         return None
 
-    for value in list(args) + list((kwargs or {}).values()):
+    for value in args:
         found = walk(value)
         if found is not None:
             return found
+    if kwargs:
+        for value in kwargs.values():
+            found = walk(value)
+            if found is not None:
+                return found
     return "cuda" if getattr(jt.flags, "use_cuda", 0) else "cpu"
 
 

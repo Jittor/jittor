@@ -374,7 +374,7 @@ def clone(input, *, memory_format=None):
     target = compatibility_owner(backend)
     core = backend.core
     if type(input) is target.Var and memory_format is None:
-        if _sys.version_info < (3, 9) and backend.compiler.has_rocm:
+        if backend.compiler.has_rocm:
             result = core._try_eager_rocm_clone(input)
             if result is not None:
                 return result

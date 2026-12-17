@@ -176,13 +176,8 @@ def _adam_state_shape_changes(params, moments, variances):
 
 
 class _CaptureStepEpoch:
-    """A shared increment for private integer slots, with no tensor owners."""
-
     def __init__(self, indices, uniform):
-        self.indices = indices
-        self.count = 0
-        self.uniform = uniform
-        self.valid = True
+        self.indices, self.count, self.uniform, self.valid = indices, 0, uniform, True
 
 
 class _AdamStep:
@@ -448,22 +443,6 @@ def _get_step_capture():
     return _CACHED_STEP_CAPTURE
 
 
-def _bf16_replay_signature(opt, group, decoupled_weight_decay=True):
-    # Replacing a list slot is different from changing its existing tensor:
-    # the retained step graph owns the old Python holder, not the mapping.
-    params = group['params']
-    return (tuple(map(id, opt.param_groups)), id(group.get('_torch_steps')),
-            tuple((id(p), p.requires_grad,
-                   bool(getattr(getattr(p, '_jittor_gradient_hooks', None), 'hooks', None)),
-                   bool(getattr(p, '_torch_post_accumulate_hooks', None)),
-                   hasattr(p, '_jittor_ddp_state'), hasattr(p, '_jittor_fsdp2_entry')) for p in params),
-            tuple(map(id, group['m'])), tuple(map(id, group['values'])), int(jt.flags.amp_reg),
-            bool(group.get('decoupled_weight_decay', decoupled_weight_decay)),
-            tuple(group.get(k) for k in ('fused', 'foreach', 'amsgrad', 'maximize',
-                                         'differentiable', 'capturable')),
-            opt.__dict__.get('_amp_found_inf') is None)
-
-
 def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay):
     _api = _get_opt_api()
     for group in self.param_groups:
@@ -607,7 +586,7 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                 single_dev_aligned = False
                 if single_dev_fast:
                     single_dev_aligned = True
-                    if group_decoupled or _dispatch.dispatch_context(first_p).backend == "cuda":
+                    if group_decoupled or _dispatch.dispatch_context(first_p).backend in ("cuda", "rocm"):
                         fused_impl = _dispatch.select_kernel("optim.adamw_fused", active)
                         if (fused_impl is not None
                                 and _dispatch.select_kernel is _dispatch._NATIVE_SELECT_OWNER
@@ -637,9 +616,9 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                     if aligned:
                         if len(by_dev) == 1:
                             single_dev_aligned = True
-                            if group_decoupled or _dispatch.dispatch_context(active[0][0]).backend == "cuda":
+                            if group_decoupled or _dispatch.dispatch_context(active[0][0]).backend in ("cuda", "rocm"):
                                 fused_impl = _dispatch.select_kernel("optim.adamw_fused", active)
-                        elif all(dev >= 0 and _dispatch.dispatch_context(dev_entries[0][0]).backend == "cuda"
+                        elif all(dev >= 0 and _dispatch.dispatch_context(dev_entries[0][0]).backend in ("cuda", "rocm")
                                  for dev, dev_entries in by_dev.items()):
                             chosen = None
                             for dev_entries in by_dev.values():
@@ -649,34 +628,15 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                                     break
                                 chosen = cand
                             fused_impl = chosen
-                # Narrow Torch AdamW has more rounding boundaries than the
-                # FP32/native fused update. Keep custom kernels above first,
-                # and retain the original sharded/scaled optimizer paths.
                 if (fused_impl is None and single_dev_aligned and group_decoupled
-                        and _fsdp2_step is None
-                        and closure is None and self.__dict__.get('_amp_found_inf') is None
-                        and all(type(x) in (float, int) for x in (lr, b0, b1, weight_decay, eps))
-                        and _dispatch.dispatch_context(active[0][0]).backend == 'rocm'):
-                    frontend = get_install_context(jt).target_namespace
-                    types = (jt.core.Var, frontend.Tensor, frontend.nn.Parameter)
-                    if (all(type(t) in types for row in active for t in row[:4])
-                            and all(type(t) is jt.Var or getattr(type(t), '_optimizer_update', None)
-                                    is _optimizer_update for row in active for t in row[:3])):
-                        fused_impl = _dispatch.select_kernel('optim.torch_adamw_bf16', active)
-                    if fused_impl is not None and step_capture.active():
-                        # An optimizer-only closure could be reading stale external
-                        # .grad objects on every replay. Do not extend admission to it.
-                        if not step_capture.captures_gradients_of([row[0] for row in active]):
-                            step_capture.refuse('BF16 AdamW needs gradients from the captured backward')
-                        step_capture.guard(
-                            lambda g=pg, d=decoupled_weight_decay: _bf16_replay_signature(self, g, d)
-                        )
+                        and _fsdp2_step is None and closure is None):
+                    from .optimizer_state import _select_rocm_bf16_adamw
+                    fused_impl = _select_rocm_bf16_adamw(
+                        self, pg, active, decoupled_weight_decay, lr, b0, b1,
+                        weight_decay, eps, step_capture, _optimizer_update)
         if fused_impl is not None:
-            # Provider selection is an observable callback boundary: rebuild
-            # eligibility and read counters after it whenever any user hook or
-            # override could have run. For the unpatched builtin CUDA provider
-            # with all entries active outside capture, selection is pure read-only
-            # and we can advance the already-validated private counters directly.
+            # Provider selection is an observable callback boundary; rebuild
+            # unless the unpatched builtin CUDA provider ran outside capture.
             if (metadata_batched and unpatched_builtin_selection
                     and not step_capture.active() and not step_capture.tracing()
                     and len(active) == len(pg["params"])

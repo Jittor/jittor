@@ -12,7 +12,12 @@ import copy as _copy2
 import types as _types_nn_private
 import warnings
 from ...context import get_install_context
-from ...types import _dtype_to_str
+from ...types import (
+    _device_type_name,
+    _dtype_to_str,
+    _normalize_device_arg,
+    in_meta_device_context,
+)
 from jittor._core.flags import _output_requires_grad as _output_requires_grad_fn
 from jittor._runtime.dispatch import try_dispatch as _try_dispatch
 from ...tensor_state import latest_optimizer
@@ -1293,9 +1298,10 @@ def _call_for_per_sample_grads(module, batch_size=None, loss_reduction="sum", ba
 def _try_single_round_rms_norm(x, normalized_shape, weight, eps):
     """Fuse CUDA normalization over a trailing row (inference and training)."""
     name = _dtype_to_str(x.dtype)
+    wname = None if weight is None else _dtype_to_str(weight.dtype)
     if (
         weight is None
-        or _dtype_to_str(weight.dtype) != name
+        or (wname != name and not (wname == "float32" and name in ("float16", "bfloat16")))
         or len(normalized_shape) != 1
         or tuple(x.shape[-1:]) != normalized_shape
         or tuple(weight.shape) != normalized_shape
@@ -1629,15 +1635,32 @@ def _adaptive_max_pool2d(input, output_size, return_indices=False):
     return nn.AdaptiveMaxPool2d(output_size, return_indices=return_indices)(input)
 
 
+_PLAIN_LINEAR_TYPES = set()
+
+
+def _is_plain_linear_type(tp, base_types):
+    if tp in base_types or tp in _PLAIN_LINEAR_TYPES:
+        return True
+    if not issubclass(tp, jt.Var):
+        return False
+    if getattr(tp, "__torch_dispatch__", None) is not None:
+        return False
+    from ..cuda.api import _torch_function_override
+    if _torch_function_override(tp) is not None:
+        return False
+    _PLAIN_LINEAR_TYPES.add(tp)
+    return True
+
+
 @_fx_wrap
 def _linear(input, weight, bias=None):
     _context = get_install_context(jt)
-    target = _context.target_namespace
-    tensor_type = _context.state["Var"]
-    param_type = _context.state.get("Parameter")
-    if (type(weight) not in (jt.Var, tensor_type, param_type)
-            or type(input) not in (jt.Var, tensor_type, param_type)
-            or (bias is not None and type(bias) not in (jt.Var, tensor_type, param_type))):
+    state = _context.state
+    base_types = (jt.Var, state["Var"], state.get("Parameter"))
+    if (not _is_plain_linear_type(type(weight), base_types)
+            or not _is_plain_linear_type(type(input), base_types)
+            or (bias is not None and not _is_plain_linear_type(type(bias), base_types))):
+        target = _context.target_namespace
         from ...wrapper_subclass import dispatch_subclass_op
         lin_args = (input, weight) if bias is None else (input, weight, bias)
         handled, res = dispatch_subclass_op(
@@ -1648,7 +1671,7 @@ def _linear(input, weight, bias=None):
         )
         if handled:
             return res
-    _jt_linear = _context.state["nn_extra_native"]['_jt_linear']
+    _jt_linear = state["nn_extra_native"]['_jt_linear']
     if hasattr(weight, "ndim") and weight.ndim == 1:
         out = (input * weight).sum(-1)
         return out if bias is None else out + bias
@@ -1670,13 +1693,49 @@ def _upsample(input, size=None, scale_factor=None, mode="nearest",
                          mode=mode, align_corners=align_corners)
 
 
+def _is_meta_init_device(device, api_name):
+    if device is None:
+        return in_meta_device_context()
+    return _device_type_name(_normalize_device_arg(device, api_name)) == "meta"
+
+
+def _wrap_meta_parameter(torch_target, tensor, requires_grad=True):
+    layout = getattr(tensor, "_jittor_torch_meta_layout", None)
+    param = torch_target.nn.Parameter(tensor, requires_grad=requires_grad)
+    param._jittor_torch_meta = True
+    if layout is not None:
+        param._jittor_torch_meta_layout = layout
+    return param
+
+
 def linear_init(self, in_features, out_features, bias=True,
                 device=None, dtype=None):
     _context = get_install_context(jt)
     _torch_target = _context.target_namespace
+    target_dtype = dtype if dtype is not None else _torch_target.get_default_dtype()
+    if _is_meta_init_device(device, "torch.nn.Linear"):
+        self.in_features = in_features
+        self.out_features = out_features
+        self.weight = _wrap_meta_parameter(
+            _torch_target,
+            _torch_target.empty(
+                (out_features, in_features), dtype=target_dtype, device="meta",
+            ),
+            requires_grad=True,
+        )
+        if bias:
+            self.bias = _wrap_meta_parameter(
+                _torch_target,
+                _torch_target.empty(
+                    (out_features,), dtype=target_dtype, device="meta",
+                ),
+                requires_grad=True,
+            )
+        else:
+            self.bias = None
+        return
     native_linear_init = _context.state["nn_extra_native"]['native_linear_init']
     native_linear_init(self, in_features, out_features, bias)
-    target_dtype = dtype if dtype is not None else _torch_target.get_default_dtype()
     # Freshly constructed weights have no earlier readers. A dtype-only
     # conversion can rebind them directly, without Module.to's global fence.
     from .module_methods import _MODULE_FLOAT_DTYPES, _module_cast_float_dtype
@@ -1702,18 +1761,24 @@ def embedding_init(self, num_embeddings, embedding_dim, padding_idx=None,
         target_dtype = _weight.dtype
     else:
         target_dtype = _torch_target.get_default_dtype()
+    is_meta = needs_initialization and _is_meta_init_device(device, "torch.nn.Embedding")
     if needs_initialization:
         # The Torch constructor dispatches initialization through the module
         # hook once the weight exists. A subclass can defer the initialization.
         _weight = _torch_target.empty(
             (num_embeddings, embedding_dim), dtype=target_dtype,
-            device=device, requires_grad=not _freeze,
+            device="meta" if is_meta else device, requires_grad=not _freeze,
         )
     native_embedding_init(
         self, num_embeddings, embedding_dim, padding_idx,
         _dtype_to_str(target_dtype), max_norm, norm_type,
         scale_grad_by_freq, sparse, _weight, _freeze, device,
     )
+    if is_meta:
+        self.weight = _wrap_meta_parameter(
+            _torch_target, self.weight, requires_grad=not _freeze,
+        )
+        return
     if device is not None or dtype is not None or needs_initialization:
         self.to(device=device, dtype=target_dtype)
     if not needs_initialization:

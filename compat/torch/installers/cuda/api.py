@@ -57,6 +57,54 @@ def _cuda_device_index(device=None):
     return current_device()
 
 
+def _hip_driver():
+    if not getattr(jt.compiler, "has_rocm", False):
+        return None, None
+    try:
+        import ctypes
+        for n in ("libamdhip64.so", "libamdhip64.so.6", "/opt/dtk/lib/libamdhip64.so"):
+            try:
+                lib = ctypes.CDLL(n)
+                return lib, ctypes
+            except OSError as exc:
+                swallowed("torch/installers/cuda/api.py _hip_driver: lib = ctypes.CDLL(n)", exc)
+    except EXPECTED as exc:
+        swallowed("torch/installers/cuda/api.py _hip_driver: import ctypes", exc)
+    return None, None
+
+
+def _hip_gcn_arch_name(device=None):
+    if not getattr(jt.compiler, "has_rocm", False):
+        return None
+    index = _cuda_device_index(device)
+    key = ("gcn_arch", index)
+    cached = _cuda_props_cache.get(key)
+    if cached is not None:
+        return cached
+    import os
+    arch = ""
+    try:
+        hlib, ctypes = _hip_driver()
+        if hlib is not None:
+            buf = ctypes.create_string_buffer(4096)
+            if hlib.hipGetDeviceProperties(buf, index) == 0:
+                import re
+                m = re.search(rb"gfx[0-9a-fA-F]{3,4}[a-zA-Z0-9:+-]*", buf.raw)
+                if m is not None:
+                    arch = m.group(0).decode("ascii", "ignore")
+    except EXPECTED as exc:
+        swallowed("torch/installers/cuda/api.py _hip_gcn_arch_name: hipGetDeviceProperties", exc)
+    if not arch:
+        env_arch = (os.environ.get("AMDGPU_TARGETS")
+                    or os.environ.get("PYTORCH_ROCM_ARCH")
+                    or os.environ.get("JT_ROCM_ARCH")
+                    or "")
+        if env_arch:
+            arch = env_arch.replace(";", ",").split(",")[0].strip()
+    _cuda_props_cache[key] = arch
+    return arch
+
+
 def _cuda_device_name(device=None):
     """The marketing name of one device, queried per ordinal.
 
@@ -81,6 +129,14 @@ def _cuda_device_name(device=None):
             got = buf.value.decode("utf-8", "ignore")
             if got:
                 name = got
+        else:
+            hlib, ctypes = _hip_driver()
+            if hlib is not None:
+                buf = ctypes.create_string_buffer(256)
+                if hlib.hipDeviceGetName(buf, len(buf), index) == 0:
+                    got = buf.value.decode("utf-8", "ignore")
+                    if got:
+                        name = got
     except EXPECTED as exc:
         swallowed("torch/installers/cuda/api.py _cuda_device_name: lib, ctypes = _cuda_driver()", exc)
     _cuda_props_cache[key] = name
@@ -109,6 +165,12 @@ def _cuda_capability(device=None):
             lib.cuDeviceComputeCapability(ctypes.byref(maj), ctypes.byref(mino), dev)
             if maj.value > 0:
                 cc = (maj.value, mino.value)
+        else:
+            hlib, ctypes = _hip_driver()
+            if hlib is not None:
+                maj = ctypes.c_int(0); mino = ctypes.c_int(0)
+                if hlib.hipDeviceComputeCapability(ctypes.byref(maj), ctypes.byref(mino), index) == 0 and maj.value > 0:
+                    cc = (maj.value, mino.value)
     except EXPECTED as exc:
         swallowed("torch/installers/cuda/api.py _cuda_capability: lib, ctypes = _cuda_driver()", exc)
     _cuda_props_cache[key] = cc
@@ -139,6 +201,13 @@ def _cuda_sm_count(device=None):
             lib.cuDeviceGetAttribute(ctypes.byref(val), CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev)
             if val.value > 0:
                 n = val.value
+        else:
+            hlib, ctypes = _hip_driver()
+            if hlib is not None:
+                val = ctypes.c_int(0)
+                HIP_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT = 32
+                if hlib.hipDeviceGetAttribute(ctypes.byref(val), HIP_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, index) == 0 and val.value > 0:
+                    n = val.value
     except EXPECTED as exc:
         swallowed("torch/installers/cuda/api.py _cuda_sm_count: lib, ctypes = _cuda_driver()", exc)
     _cuda_props_cache[key] = n
@@ -163,6 +232,12 @@ def _cuda_total_memory(device=None):
                 fn(ctypes.byref(val), dev)
             if val.value > 0:
                 total = int(val.value)
+        else:
+            hlib, ctypes = _hip_driver()
+            if hlib is not None:
+                val = ctypes.c_size_t(0)
+                if hlib.hipDeviceTotalMem(ctypes.byref(val), index) == 0 and val.value > 0:
+                    total = int(val.value)
     except EXPECTED as exc:
         swallowed("torch/installers/cuda/api.py _cuda_total_memory: lib, ctypes = _cuda_driver()", exc)
     _cuda_props_cache[key] = total
@@ -227,7 +302,10 @@ class _DeviceProps:
         self.total_memory = _cuda_total_memory(index)
         self.multi_processor_count = _cuda_sm_count(index)
         self.multiprocessor_count = self.multi_processor_count
-        self.warp_size = 32
+        is_rocm = bool(getattr(jt.compiler, "has_rocm", False))
+        self.warp_size = 64 if is_rocm else 32
+        if is_rocm:
+            self.gcnArchName = _hip_gcn_arch_name(index) or ""
         self.max_threads_per_multi_processor = 2048
         self.max_threads_per_block = 1024
         self.is_integrated = 0

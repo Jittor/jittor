@@ -1,6 +1,7 @@
 """Recognize the operation order of offset and gated RMSNorm forwards."""
 import builtins
 import collections as _collections
+from functools import lru_cache as _lru_cache
 import inspect
 import types as _types
 from typing import TYPE_CHECKING
@@ -47,6 +48,16 @@ def _reference_gate(self, hidden_states, gate):
     return hidden_states.to(input_dtype)
 
 
+def _reference_gate_silu(self, hidden_states, gate=None):
+    input_dtype = hidden_states.dtype
+    hidden_states = hidden_states.to(torch.float32)
+    variance = hidden_states.pow(2).mean(-1, keepdim=True)
+    hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
+    hidden_states = self.weight * hidden_states.to(input_dtype)
+    hidden_states = hidden_states * F.silu(gate.to(torch.float32))
+    return hidden_states.to(input_dtype)
+
+
 def _reference_silu_forward(self, input):
     return nn.functional.silu(input)
 
@@ -56,6 +67,16 @@ class _ReferenceActivationRegistry:
         content = super().__getitem__(key)
         cls, kwargs = content if isinstance(content, tuple) else (content, {})
         return cls(**kwargs)
+
+
+@_lru_cache(maxsize=256)
+def _code_ops_equal(code, expected):
+    if code.co_code == expected.co_code:
+        return True
+    import dis as _dis
+    fn_ops = [(i.opname, type(i.argval), i.argval) for i in _dis.get_instructions(code)]
+    ex_ops = [(i.opname, type(i.argval), i.argval) for i in _dis.get_instructions(expected)]
+    return fn_ops == ex_ops
 
 
 def _matches_function(fn, reference, namespace, *, class_owner=None):
@@ -77,9 +98,12 @@ def _matches_function(fn, reference, namespace, *, class_owner=None):
                 return False
         except ValueError:
             return False
-    return (fn.__defaults__ is None and fn.__kwdefaults__ is None and not code.co_cellvars
-            and code.co_code == expected.co_code and code.co_consts == expected.co_consts
-            and code.co_names == expected.co_names and code.co_nlocals == expected.co_nlocals
+    if not _code_ops_equal(code, expected):
+        return False
+    return (fn.__defaults__ == reference.__defaults__ and fn.__kwdefaults__ is None and not code.co_cellvars
+            and code.co_consts == expected.co_consts
+            and code.co_names == expected.co_names and code.co_varnames == expected.co_varnames
+            and code.co_nlocals == expected.co_nlocals
             and code.co_argcount == expected.co_argcount and code.co_flags == expected.co_flags
             and code.co_posonlyargcount == expected.co_posonlyargcount
             and code.co_kwonlyargcount == expected.co_kwonlyargcount
@@ -174,7 +198,8 @@ def _uses_default_tensor_operations(context, operands):
 
 
 def contract_rms_norm(module, fields, args, *, weighted=False):
-    if not getattr(jt.compiler, 'has_rocm', False) or not jt.flags.use_cuda or jt.flags.amp_reg:
+    from jittor._runtime.amp_context import torch_autocast_active
+    if not getattr(jt.compiler, 'has_rocm', False) or not jt.flags.use_cuda or (jt.flags.amp_reg and not torch_autocast_active()):
         return None
     cls = type(module)
     if (type(cls) is not type or cls.__getattribute__ is not object.__getattribute__
@@ -182,8 +207,9 @@ def contract_rms_norm(module, fields, args, *, weighted=False):
             or inspect.getattr_static(cls, 'forward_native', None) is not None):
         return None
     gated = len(args) == 2
-    attributes = ('weight', 'variance_epsilon') if weighted else ('weight', 'eps')
-    if gated:
+    gated_silu = gated and 'activation' not in fields and 'variance_epsilon' in fields and 'weight' in fields
+    attributes = ('weight', 'variance_epsilon') if (weighted or gated_silu) else ('weight', 'eps')
+    if gated and not gated_silu:
         attributes = ('weight', 'variance_epsilon', 'activation')
     if any(key in vars(base) for base in cls.__mro__ for key in attributes):
         return None
@@ -193,30 +219,56 @@ def contract_rms_norm(module, fields, args, *, weighted=False):
     namespace = forward.__globals__
     context = get_install_context(jt)
     torch_module = context.target_namespace
-    reference = _reference_weighted if weighted else (_reference_gate if gated else _reference_offset)
+    reference = (_reference_weighted if weighted
+                 else (_reference_gate_silu if gated_silu
+                       else (_reference_gate if gated else _reference_offset)))
     if (namespace.get('torch') is not torch_module or torch_module.rsqrt is not operation('rsqrt')
             or context.state['native_torch_operations'].get('rsqrt') is not jt.rsqrt
             or not _matches_function(forward, reference, namespace)):
         return None
     weight, value = fields.get('weight'), args[0]
+    requires_grad = _output_requires_grad(weight, *args)
     if (type(value) is not torch_module.Tensor or type(weight) is not torch_module.nn.Parameter
             or (gated and type(args[1]) is not torch_module.Tensor)
-            or _output_requires_grad(weight, *args)
             or not _uses_default_tensor_operations(context, (weight, *args))):
         return None
     if weighted:
+        if requires_grad:
+            return None
         dtype = context.state['dtypes']['float32']
         # The matched forward uses FP32 for the variance. Other weight and
         # input dtypes use a different cast and multiplication contract.
         if torch_module.float32 is dtype and value.dtype is dtype and weight.dtype is dtype:
             return try_dispatch('nn.rms_norm.single_round.inference', value, weight,
                                 fields.get('variance_epsilon'))
+    elif gated_silu:
+        if (namespace.get('F') is torch_module.nn.functional
+                and torch_module.nn.functional.silu is silu
+                and torch_module.float32 is context.state['dtypes']['float32']):
+            eps = fields.get('variance_epsilon')
+            if not requires_grad:
+                res = try_dispatch('nn.rms_norm.gated.inference', value, weight, args[1], eps)
+                if res is not None:
+                    return res
+            else:
+                normed = try_dispatch('nn.rms_norm.training', value, weight, eps)
+                if normed is not None:
+                    gated_out = try_dispatch('nn.silu_and_mul.split', args[1], normed)
+                    if gated_out is not None:
+                        return gated_out
+                    return (normed * silu(args[1].float32())).cast(value.dtype)
     elif gated:
+        if requires_grad:
+            return None
         activation = fields.get('activation')
         if (type(activation) is str and activation == 'silu'
                 and torch_module.float32 is context.state['dtypes']['float32']
                 and _uses_silu(namespace, torch_module)):
             return try_dispatch('nn.rms_norm.gated.inference', value, weight, args[1], fields.get('variance_epsilon'))
     elif _matches_function(vars(cls).get('_norm'), _reference_norm, namespace):
-        return try_dispatch('nn.rms_norm.single_round.inference', value, weight, fields.get('eps'), 1.0)
+        eps = fields.get('eps')
+        if not requires_grad:
+            return try_dispatch('nn.rms_norm.single_round.inference', value, weight, eps, 1.0)
+        w = weight.float32() + 1.0
+        return try_dispatch('nn.rms_norm.single_round.training', value, w, eps)
     return None

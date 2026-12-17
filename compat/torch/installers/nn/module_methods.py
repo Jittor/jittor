@@ -180,7 +180,7 @@ def _standard_rms_norm(self, args, kwargs):
             and cls.__getattribute__ is object.__getattribute__):
         fields = object.__getattribute__(self, '__dict__')
         offset = len(args) == 1 and 'eps' in fields and '_norm' in vars(cls)
-        gated = len(args) == 2 and 'activation' in fields and 'variance_epsilon' in fields
+        gated = len(args) == 2 and 'variance_epsilon' in fields and ('activation' in fields or 'weight' in fields)
         if offset or gated:
             from .rms_contract import contract_rms_norm
             return contract_rms_norm(self, fields, args)
@@ -317,6 +317,54 @@ _leaves_published = weakref.WeakSet()
 _published_ids = set()
 
 
+_VERIFIED_CHUNK_GDN = {}
+_CHUNK_GDN_REQUIRED_NAMES = frozenset((
+    "l2norm", "pad", "triu", "cumsum", "tril", "masked_fill", "eye", "zeros_like", "zeros",
+))
+
+
+def _maybe_bind_chunk_gated_delta_rule(self):
+    fn = self.__dict__.get("chunk_gated_delta_rule")
+    if fn is None or getattr(fn, "_jittor_chunk_gdn_wrapped", False):
+        return
+    matched = _VERIFIED_CHUNK_GDN.get(fn)
+    if matched is None:
+        code = getattr(fn, "__code__", None)
+        matched = (
+            callable(fn)
+            and getattr(fn, "__name__", None) == "torch_chunk_gated_delta_rule"
+            and code is not None
+            and code.co_varnames[:9] == (
+                "query", "key", "value", "g", "beta", "chunk_size",
+                "initial_state", "output_final_state", "use_qk_l2norm_in_kernel",
+            )
+            and _CHUNK_GDN_REQUIRED_NAMES.issubset(code.co_names)
+        )
+        _VERIFIED_CHUNK_GDN[fn] = matched
+    if not matched:
+        return
+    from jittor._runtime.dispatch import try_dispatch as _try_dispatch
+
+    def _chunk_gdn_dispatch(query, key, value, g, beta, chunk_size=64,
+                            initial_state=None, output_final_state=False,
+                            use_qk_l2norm_in_kernel=False, **kwargs):
+        res = _try_dispatch(
+            "nn.gated_delta.chunk",
+            query, key, value, g, beta, chunk_size,
+            initial_state, output_final_state, use_qk_l2norm_in_kernel, **kwargs
+        )
+        if res is not None:
+            return res
+        return fn(
+            query, key, value, g, beta, chunk_size=chunk_size,
+            initial_state=initial_state, output_final_state=output_final_state,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel, **kwargs
+        )
+
+    _chunk_gdn_dispatch._jittor_chunk_gdn_wrapped = True
+    self.__dict__["chunk_gated_delta_rule"] = _chunk_gdn_dispatch
+
+
 def _dispatch_module_call(self, *args, **kwargs):
     """The call itself, once ``_call`` has done its bookkeeping.
 
@@ -330,6 +378,8 @@ def _dispatch_module_call(self, *args, **kwargs):
     inst_fwd = self.__dict__.get("forward", None)
     if inst_fwd is not None and callable(inst_fwd):
         return inst_fwd(*args, **kwargs)
+    if "chunk_gated_delta_rule" in self.__dict__:
+        _maybe_bind_chunk_gated_delta_rule(self)
     rms_norm = _standard_rms_norm(self, args, kwargs)
     if rms_norm is not None:
         return rms_norm

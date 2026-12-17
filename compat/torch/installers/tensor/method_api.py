@@ -221,7 +221,10 @@ def _set_data_owner(view, slices, value):
 
 
 def _try_captured_indexed_store(self, slices, value):
-    if not _owner.jt.core._state_capture_active() or not isinstance(value, _NativeVar):
+    if not isinstance(value, _NativeVar):
+        return False
+    if (not _owner.jt.core._state_capture_active()
+            and not (_owner.jt.flags.no_grad and getattr(_owner.jt.compiler, 'has_rocm', False))):
         return False
     if getattr(self, '_torch_data_owner', None) is not None:
         return False
@@ -381,6 +384,38 @@ def _torch_setitem(self, slices, value):
         rhs_shape = (1,) * len(slices.shape) + (int(self.shape[-1]),)
         expanded = value.reshape(rhs_shape).broadcast(self.shape)
         _ip(self, _owner.jt.ternary(mask, expanded, self), preserve_storage=True)
+        return self
+    # A prefix/full boolean mask assigned a scalar (for example vLLM GDN's
+    # ``initial_state[~prefill_has_initial_state, ...] = 0``) is a pure
+    # elementwise blend. Expressing it with ``jt.ternary`` avoids native
+    # setitem's synchronous ``jt.where(mask)`` GPU->CPU nonzero round-trip.
+    if (isinstance(slices, _NativeVar)
+            and getattr(self, "_torch_data_owner", None) is None
+            and _jittor_dtype_name(slices.dtype) in ("bool", "uint8")
+            and 1 <= slices.ndim <= self.ndim
+            and tuple(int(d) for d in slices.shape) == tuple(int(d) for d in self.shape[:slices.ndim])
+            and _var_is_cpu_resident(slices) == _var_is_cpu_resident(self)
+            and (isinstance(value, (int, float, bool))
+                 or (isinstance(value, _NativeVar) and value.ndim == 0))):
+        from jittor._core.var import device_scope_like
+        with device_scope_like(self, prefer_reference=True):
+            mask = slices != 0 if _jittor_dtype_name(slices.dtype) == "uint8" else slices
+            if mask.ndim < self.ndim:
+                mask = mask.reshape(tuple(mask.shape) + (1,) * (self.ndim - mask.ndim))
+            mask = mask.broadcast(self.shape)
+            if isinstance(value, _NativeVar):
+                rhs = value
+                if _var_is_cpu_resident(rhs) and not _var_is_cpu_resident(self):
+                    rhs = _make_cuda_resident(rhs, device=self.device)
+                elif not _var_is_cpu_resident(rhs) and _var_is_cpu_resident(self):
+                    rhs = _make_cpu_resident(rhs)
+                elif not _var_is_cpu_resident(rhs) and not _var_is_cpu_resident(self):
+                    if getattr(rhs, "device", None) != getattr(self, "device", None):
+                        rhs = _owner._move_to_cuda_index(rhs, self.device)
+                rhs = rhs.cast(self.dtype).broadcast(self.shape)
+            else:
+                rhs = _owner.jt.full(self.shape, value, dtype=self.dtype)
+            _ip(self, _owner.jt.ternary(mask, rhs, self), preserve_storage=True)
         return self
     # A lower-rank boolean mask with a per-selected-row source (for example
     # SmolVLM's ``image_embeds[image_mask] = image_hidden_states[...]``) must
@@ -1996,8 +2031,11 @@ def _narrow(self, dim, start, length):
 
 
 def _stride(self, dim=None):
-    layout = getattr(self, "_jittor_torch_meta_layout", None)
-    st = layout[0] if layout is not None else tuple(self._storage_strides())
+    d = getattr(self, "__dict__", None)
+    if d is not None and "_jittor_torch_meta_layout" in d:
+        st = d["_jittor_torch_meta_layout"][0]
+        return tuple(st) if dim is None else st[dim]
+    st = self._storage_strides()
     if dim is None:
         return tuple(st)
     return st[dim]
