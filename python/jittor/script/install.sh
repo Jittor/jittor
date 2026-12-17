@@ -1,6 +1,6 @@
 #!/bin/bash
 # Single line install script
-# wget -O - https://raw.githubusercontent.com/Jittor/jittor/master/script/install.sh | with_clang=1 with_cuda=1 bash
+# wget -O - https://raw.githubusercontent.com/Jittor/jittor/1.3.11/python/jittor/script/install.sh | with_clang=1 with_cuda=1 bash
 set -ex
 
 if [ "$is_docker" = "1" ]; then
@@ -19,7 +19,7 @@ fi
 
 if [ "$with_clang" = "1" ]; then
 sudo apt install wget lsb-release software-properties-common -y
-wget -O - https://raw.githubusercontent.com/Jittor/jittor/master/script/install_llvm.sh > /tmp/llvm.sh
+wget -O - https://raw.githubusercontent.com/Jittor/jittor/1.3.11/python/jittor/script/install_llvm.sh > /tmp/llvm.sh
 sudo bash /tmp/llvm.sh 8
 sudo apt-get install libc++-8-dev libc++abi-8-dev -y
 sudo apt-get install libomp-8-dev -y

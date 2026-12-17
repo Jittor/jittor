@@ -18,8 +18,8 @@ Related Links:
 *  [Jittor Documents](https://cg.cs.tsinghua.edu.cn/jittor/assets/docs/index.html)
 *  [Github](https://github.com/jittor/jittor), [GitLink](https://www.gitlink.org.cn/jittor/jittor), [Gitee](https://gitee.com/jittor/jittor)
 *  [Jittor Forum](https://discuss.jittor.org/)
-*  [Awesome Jittor List (EN)](https://github.com/Jittor/jittor/blob/master/AWESOME-JITTOR-LIST.md)
-*  [Awesome Jittor List (CN)](https://github.com/Jittor/jittor/blob/master/AWESOME-JITTOR-LIST.cn.md)
+*  [Awesome Jittor List (EN)](https://github.com/Jittor/jittor/blob/1.3.11/AWESOME-JITTOR-LIST.md)
+*  [Awesome Jittor List (CN)](https://github.com/Jittor/jittor/blob/1.3.11/AWESOME-JITTOR-LIST.cn.md)
 *  IM: QQ Group(761222083)
 
 
@@ -167,7 +167,7 @@ We will show how to install Jittor in Ubuntu 16.04 step by step, Other Linux dis
 sudo apt install g++ build-essential libomp-dev
 
 # OR clang++-8
-wget -O - https://raw.githubusercontent.com/Jittor/jittor/master/script/install_llvm.sh > /tmp/llvm.sh
+wget -O - https://raw.githubusercontent.com/Jittor/jittor/1.3.11/python/jittor/script/install_llvm.sh > /tmp/llvm.sh
 bash /tmp/llvm.sh 8
 ```
 ### Step 2: Install Python and python-dev
