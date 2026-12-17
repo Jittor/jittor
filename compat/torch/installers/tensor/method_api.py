@@ -727,20 +727,25 @@ _optimizer_update._batch_commit = _optimizer_write_batch
 
 
 def _copy_(self, other, non_blocking=False):
+    if type(non_blocking) is not bool:
+        raise TypeError(
+            "copy_(): argument 'non_blocking' must be bool, not %s"
+            % type(non_blocking).__name__
+        )
     if getattr(self, "_torch_wrapper_meta", None) is not None:
         from ...wrapper_subclass import _w_copy_
         return _w_copy_(self, other, non_blocking=non_blocking)
     if (_CUDA_FAST_COPY is not None and isinstance(other, _NativeVar)):
         in_replay = bool(getattr(_GRAPH_REPLAY_STATE, "stack", ()))
         if not in_replay:
-            if _CUDA_FAST_COPY(self, other, bool(non_blocking)):
+            if _CUDA_FAST_COPY(self, other, non_blocking):
                 return self
         elif (not _owner.jt.flags.keep_graph
                 and getattr(self, "placement_backend", None) != getattr(other, "placement_backend", None)):
             # Cross-device host<->device copy during GraphReplay eager warm-up:
             # record the barrier so replay declines capture, but still run the
             # direct pinned async DMA instead of falling back to blocking .to().
-            if _CUDA_FAST_COPY(self, other, bool(non_blocking)):
+            if _CUDA_FAST_COPY(self, other, non_blocking):
                 _owner.jt.graph_replay_barrier("an in-place storage update requires step capture")
                 return self
     # Preserve no-grad alias diagnostics before the generic leaf checks.
@@ -2043,12 +2048,34 @@ def _pin_memory(self, device=None):
             "the accelerator where torch places it on the host")
     if getattr(self, _PINNED_ATTRIBUTE, False):
         return self
+    if self.numel() > 0 and not self.is_contiguous():
+        shape = tuple(int(d) for d in self.shape)
+        strides = tuple(int(st) for st in self.stride())
+        dims = []
+        for di, si in zip(shape, strides):
+            if di > 1:
+                if si <= 0:
+                    raise RuntimeError(
+                        "unsupported operation: more than one element of the written-to "
+                        "tensor refers to a single memory location. Please clone() the "
+                        "tensor before performing the operation."
+                    )
+                dims.append((si, di))
+        dims.sort()
+        max_index = 0
+        for si, di in dims:
+            if si <= max_index:
+                raise RuntimeError(
+                    "unsupported operation: more than one element of the written-to "
+                    "tensor refers to a single memory location. Please clone() the "
+                    "tensor before performing the operation."
+                )
+            max_index += (di - 1) * si
     if (_PIN_HOST_TENSOR is not None and _owner.jt.flags.use_cuda
             and (_owner.jt.flags.no_grad or not self.requires_grad)
             and type(self) is get_install_context(_owner.jt).state["Var"]
             and getattr(self, "_torch_wrapper_meta", None) is None):
-        src = self if self.is_contiguous() else self.contiguous()
-        pinned = _PIN_HOST_TENSOR(src, type(self))
+        pinned = _PIN_HOST_TENSOR(self, type(self))
         if pinned is not None:
             pinned._jittor_torch_ext_mutable = True
             if getattr(self, "_torch_0d", False):
@@ -2062,9 +2089,21 @@ def _pin_memory(self, device=None):
                         "setattr(pinned, _PINNED_ATTRIBUTE, True)", exc,
                         "is_pinned() will report False for a tensor pin_memory() produced")
             return pinned
-    out = _var_cpu(self)
-    if out is self:
-        out = _var_cpu(self.clone())
+    if (self.numel() > 0 and not self.is_contiguous()
+            and (_owner.jt.flags.no_grad or not self.requires_grad)):
+        shape = tuple(int(d) for d in self.shape)
+        strides = tuple(int(st) for st in self.stride())
+        span = 1 + sum((di - 1) * si for di, si in zip(shape, strides) if di > 0)
+        cpu_src = _var_cpu(self)
+        g = get_install_context(_owner.jt).target_namespace
+        flat = g.empty((span,), dtype=self.dtype, device="cpu")
+        out = flat.as_strided(shape, strides, 0)
+        out.copy_(cpu_src)
+        out._jittor_torch_ext_mutable = True
+    else:
+        out = _var_cpu(self)
+        if out is self:
+            out = _var_cpu(self.clone())
     try:
         setattr(out, _PINNED_ATTRIBUTE, True)
     except (AttributeError, TypeError) as exc:

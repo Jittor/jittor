@@ -3,6 +3,7 @@
 #include "runtime/backend.h"
 #include "runtime/cuda_streams.h"
 #include "ops/composite/code_source.h"
+#include <algorithm>
 #include <deque>
 #include <limits>
 #include <map>
@@ -1661,10 +1662,17 @@ static bool try_cpu_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj) {
         if (!resolve_host_readable_src(src, md.var->shape, hsrc, nullptr)) return false;
     }
     if (hsrc.dtype != md.var->dtype()) return false;
-    if (md.ptr != hsrc.ptr) {
-        std::memmove(md.ptr, hsrc.ptr, static_cast<size_t>(md.var->size));
+    const size_t copy_bytes = static_cast<size_t>(md.var->size);
+    const uintptr_t dst_addr = reinterpret_cast<uintptr_t>(md.ptr);
+    const uintptr_t src_addr = reinterpret_cast<uintptr_t>(hsrc.ptr);
+    if (dst_addr != src_addr
+            && !(dst_addr + copy_bytes <= src_addr || src_addr + copy_bytes <= dst_addr)) {
+        return false;
     }
     note_cuda_mutable_dst_written(md);
+    if (dst_addr != src_addr) {
+        std::memcpy(md.ptr, hsrc.ptr, copy_bytes);
+    }
     return true;
 }
 #endif
@@ -1739,7 +1747,7 @@ bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj, bool non_blocking
     if (need_cast && (dst_dt_id < 0 || src_dt_id < 0)) return false;
 
     const size_t src_bytes = static_cast<size_t>(dst.var->num) * rsrc.dtype.dsize();
-    if (dst.ptr != rsrc.ptr && dst.alloc == rsrc.alloc && dst.allocation == rsrc.allocation) {
+    if (dst.ptr != rsrc.ptr) {
         auto dst_addr = reinterpret_cast<uintptr_t>(dst.ptr);
         auto src_addr = reinterpret_cast<uintptr_t>(rsrc.ptr);
         if (!(dst_addr + static_cast<size_t>(dst.var->size) <= src_addr
@@ -1910,14 +1918,44 @@ int64 total_node_id() {
     return total_node.load(std::memory_order_relaxed);
 }
 
-static VarPtr alloc_pinned_host_var_impl(const NanoVector& shape, NanoString dtype, Allocator* alloc) {
+static bool has_internal_overlap_strides(const NanoVector& shape, const NanoVector& strides) {
+    if (shape.size() != strides.size()) return true;
+    vector<std::pair<int64, int64>> dims;
+    dims.reserve(shape.size());
+    for (size_t i = 0; i < shape.size(); ++i) {
+        if (shape[i] == 0) return false;
+        if (shape[i] > 1) {
+            if (strides[i] <= 0) return true;
+            dims.emplace_back(strides[i], shape[i]);
+        }
+    }
+    std::sort(dims.begin(), dims.end());
+    int64 max_index = 0;
+    for (const auto& ds : dims) {
+        if (ds.first <= max_index) return true;
+        int64 delta = ds.second - 1;
+        if (delta > (std::numeric_limits<int64>::max() - max_index) / ds.first) return true;
+        max_index += delta * ds.first;
+    }
+    return false;
+}
+
+static VarPtr alloc_pinned_host_var_impl(
+    const NanoVector& shape, NanoString dtype, Allocator* alloc,
+    const NanoVector* storage_strides = nullptr
+) {
     VarPtr vp(shape, dtype);
     if (shape.size() == 0) vp->set_flag(VarFlags::_is_scalar, 1);
-    if (vp->size > 0) {
-        Allocation buf(alloc, vp->size);
+    if (storage_strides && storage_strides->size() == shape.size()) {
+        vp->set_storage_strides(*storage_strides);
+    }
+    const int64 span_bytes = vp->storage_span_bytes();
+    if (span_bytes > 0) {
+        Allocation buf(alloc, static_cast<size_t>(span_bytes));
         vp->mem_ptr = buf.ptr;
         vp->allocator = buf.allocator;
         vp->allocation = buf.allocation;
+        vp->storage_capacity_bytes = span_bytes;
         buf.ptr = nullptr;
         buf.allocator = nullptr;
         buf.allocation = 0;
@@ -1965,33 +2003,38 @@ PyObject* pin_host_tensor(PyObject* src_obj, PyObject* tensor_type) {
         async_exec_wait();
     }
     auto* sh = GET_RAW_PTR(VarHolder, src_obj);
-    if (!sh->var || sh->var->flag(VarFlags::_execution_failed) || !sh->var->is_contiguous())
+    if (!sh->var || sh->var->flag(VarFlags::_execution_failed))
         Py_RETURN_NONE;
     if (sh->var->num > 0 && (!sh->var->is_finished() || !sh->var->mem_ptr)) {
         sh->sync(false, false);
     }
     Var* sv = sh->var;
-    if (!sv || sv->flag(VarFlags::_execution_failed) || !sv->is_contiguous()) Py_RETURN_NONE;
+    if (!sv || sv->flag(VarFlags::_execution_failed)) Py_RETURN_NONE;
     if (sv->size <= 0 || !sv->mem_ptr || !sv->allocator) Py_RETURN_NONE;
-    if (sv->size > 0 && sv->allocator->is_cuda()) {
+    const bool is_contig = sv->is_contiguous();
+    if (!is_contig && has_internal_overlap_strides(sv->shape, sv->storage_strides)) {
+        Py_RETURN_NONE;
+    }
+    const int64 span_bytes = sv->storage_span_bytes();
+    if (span_bytes <= 0) Py_RETURN_NONE;
+    if (sv->allocator->is_cuda()) {
 #if !defined(HAS_ACCELERATOR)
         Py_RETURN_NONE;
 #endif
     }
-    VarPtr vp = alloc_pinned_host_var_impl(sv->shape, sv->dtype(), alloc);
-    if (sv->size > 0) {
-        if (sv->allocator->is_cuda()) {
+    VarPtr vp = alloc_pinned_host_var_impl(
+        sv->shape, sv->dtype(), alloc, is_contig ? nullptr : &sv->storage_strides);
+    if (sv->allocator->is_cuda()) {
 #ifdef HAS_ACCELERATOR
-            int dev_id = sv->device_id < 0 ? allocation_device(sv->allocator).index : sv->device_id;
-            Device dev{BackendId::Cuda, dev_id};
+        int dev_id = sv->device_id < 0 ? allocation_device(sv->allocator).index : sv->device_id;
+        Device dev{BackendId::Cuda, dev_id};
 #if defined(IS_CUDA) && !defined(IS_COREX)
-            compat_fast_detail::FastEagerCudaScope scope(dev_id, true);
+        compat_fast_detail::FastEagerCudaScope scope(dev_id, true);
 #endif
-            backend_copy(vp->mem_ptr, Device{}, sv->mem_ptr, dev, sv->size);
+        backend_copy(vp->mem_ptr, Device{}, sv->mem_ptr, dev, static_cast<size_t>(span_bytes));
 #endif
-        } else {
-            std::memcpy(vp->mem_ptr, sv->mem_ptr, static_cast<size_t>(sv->size));
-        }
+    } else {
+        std::memcpy(vp->mem_ptr, sv->mem_ptr, static_cast<size_t>(span_bytes));
     }
     PyTensorFrontendScope frontend(reinterpret_cast<PyTypeObject*>(tensor_type));
     TensorPlacementScope place(TensorPlacement(Device{BackendId::Cpu, 0}));

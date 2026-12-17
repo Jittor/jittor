@@ -75,12 +75,14 @@ def test_pin_memory_factories_and_edge_cases():
     assert pinned.pin_memory() is pinned
     assert torch.allclose(pinned.float(), ref.float())
 
-    # Non-contiguous tensor .pin_memory()
+    # Non-contiguous tensor .pin_memory() preserves exact strides
     nc = torch.arange(24, dtype=torch.float32, device="cpu").reshape(4, 6).t()
     assert not nc.is_contiguous()
     nc_pinned = nc.pin_memory()
     assert nc_pinned.is_pinned()
     assert nc_pinned is not nc
+    assert nc_pinned.stride() == nc.stride()
+    assert not nc_pinned.is_contiguous()
     np.testing.assert_array_equal(nc_pinned.numpy(), nc.contiguous().numpy())
 
     # 0-d scalar pinned tensor
@@ -116,6 +118,37 @@ def test_pin_memory_preserves_autograd_when_requires_grad():
     loss.backward()
     assert x.grad is not None
     np.testing.assert_allclose(x.grad.numpy(), np.full((4, 8), 3.0, dtype=np.float32))
+
+
+def test_pin_memory_preserves_noncontiguous_strides_and_rejects_overlap():
+    """pin_memory() preserves strides of transposed/stepped views and rejects internal overlap."""
+    base = torch.arange(24, dtype=torch.float32, device="cpu").reshape(4, 6)
+    cases = [
+        base.t(),
+        base.reshape(2, 3, 4).permute(0, 2, 1),
+        torch.arange(20, dtype=torch.float32, device="cpu")[::2],
+        base[:, ::2],
+        base[1:3, 1:5],
+    ]
+    for src in cases:
+        assert not src.is_contiguous()
+        pinned = src.pin_memory()
+        assert pinned.is_pinned()
+        assert pinned.device.type == "cpu"
+        assert tuple(pinned.shape) == tuple(src.shape)
+        assert pinned.stride() == src.stride()
+        assert not pinned.is_contiguous()
+        np.testing.assert_array_equal(pinned.numpy(), src.numpy())
+
+    # Internal overlap (expanded stride-0 or overlapping strides) raises RuntimeError like PyTorch 2.11.
+    expanded = torch.arange(4, dtype=torch.float32, device="cpu").unsqueeze(0).expand(3, 4)
+    with pytest.raises(RuntimeError):
+        expanded.pin_memory()
+
+    flat = torch.arange(9, dtype=torch.float32, device="cpu")
+    overlapping = flat.as_strided((3, 3), (1, 1), 0)
+    with pytest.raises(RuntimeError):
+        overlapping.pin_memory()
 
 
 @pytest.mark.skipif(not _HAS_CUDA, reason="requires CUDA")
@@ -176,7 +209,7 @@ def test_pin_memory_and_async_stream_h2d_copy():
 @pytest.mark.skipif(not _HAS_CUDA, reason="requires CUDA")
 def test_async_h2d_temporary_pinned_source_lifetime():
     """Dropping a temporary pinned source immediately after non_blocking=True copy_
-    and immediately allocating/poisoning another pinned buffer must not corrupt DMA."""
+    and immediately allocating and overwriting another pinned buffer keeps transferred values intact."""
     shape = (1024, 1024)  # 4 MB per transfer
     stream = torch.cuda.Stream()
     gpu_dst = torch.empty(shape, dtype=torch.float32, device="cuda")
@@ -188,21 +221,22 @@ def test_async_h2d_temporary_pinned_source_lifetime():
             tmp.fill_(val)
             with torch.cuda.stream(stream):
                 gpu_dst.copy_(tmp, non_blocking=True)
-            # Drop tmp immediately; SFRLAllocator would reuse its block LIFO unless held!
+            # Drop tmp immediately; pool reuse must wait until the stream finishes reading it.
             del tmp
-            poison = torch.empty(shape, dtype=torch.float32, pin_memory=True)
-            poison.fill_(-999.0)
+            scratch = torch.empty(shape, dtype=torch.float32, pin_memory=True)
+            scratch.fill_(-999.0)
             stream.synchronize()
             got_min = float(gpu_dst.min().item())
             got_max = float(gpu_dst.max().item())
             assert got_min == val and got_max == val, (
-                f"iter {i}: DMA corruption detected (min={got_min}, max={got_max}, expected={val})"
+                f"iter {i}: transferred value mismatch (min={got_min}, max={got_max}, expected={val})"
             )
-            del poison
+            del scratch
 
 
-def test_copy_custom_bool_autograd_broadcast_and_views():
-    """copy_ evaluates custom __bool__ at most once on fallback, enforces autograd, and handles views."""
+def test_copy_non_bool_rejected_overlap_autograd_broadcast_and_views():
+    """copy_ rejects non-bool non_blocking without calling __bool__, rejects partial overlap,
+    enforces autograd, and handles broadcasting and views."""
 
     class _CountingBool:
         def __init__(self, val):
@@ -213,13 +247,48 @@ def test_copy_custom_bool_autograd_broadcast_and_views():
             self.calls += 1
             return self.val
 
+    devices = ("cpu", "cuda") if _HAS_CUDA else ("cpu",)
+    for d in devices:
+        for bad in (1, 0, None, "true", _CountingBool(True)):
+            dst = torch.zeros((4,), dtype=torch.float32, device=d)
+            src = torch.ones((4,), dtype=torch.float32, device=d)
+            with pytest.raises(TypeError):
+                dst.copy_(src, bad)
+            np.testing.assert_array_equal(dst.cpu().numpy(), np.zeros((4,), dtype=np.float32))
+            if isinstance(bad, _CountingBool):
+                assert bad.calls == 0
+
+            bad_kw = _CountingBool(True) if isinstance(bad, _CountingBool) else bad
+            with pytest.raises(TypeError):
+                dst.copy_(src, non_blocking=bad_kw)
+            np.testing.assert_array_equal(dst.cpu().numpy(), np.zeros((4,), dtype=np.float32))
+            if isinstance(bad_kw, _CountingBool):
+                assert bad_kw.calls == 0
+
+        # Self-copy, exact same view, and disjoint slices succeed.
+        a = torch.arange(8, dtype=torch.float32, device=d)
+        a.copy_(a)
+        np.testing.assert_array_equal(a.cpu().numpy(), np.arange(8, dtype=np.float32))
+        a.view(8).copy_(a)
+        np.testing.assert_array_equal(a.cpu().numpy(), np.arange(8, dtype=np.float32))
+        a[:4].copy_(a[4:])
+        np.testing.assert_array_equal(a.cpu().numpy(), [4, 5, 6, 7, 4, 5, 6, 7])
+
+        # Partially overlapping slices raise RuntimeError (matching PyTorch 2.11).
+        for slice_fn in (
+            lambda t: t[1:].copy_(t[:-1]),
+            lambda t: t[:-1].copy_(t[1:]),
+            lambda t: t[2:6].copy_(t[1:5]),
+        ):
+            ov = torch.arange(8, dtype=torch.float32, device=d)
+            with pytest.raises(RuntimeError):
+                slice_fn(ov)
+
     dev = "cuda" if _HAS_CUDA else "cpu"
-    # Fallback via broadcast: custom __bool__ must NOT be evaluated twice!
+    # Broadcast copy_ with valid bool non_blocking
     dst = torch.zeros((4, 8), dtype=torch.float32, device=dev)
     src = torch.arange(8, dtype=torch.float32, device=dev).reshape(1, 8)
-    cb = _CountingBool(True)
-    dst.copy_(src, non_blocking=cb)
-    assert cb.calls <= 1, f"custom __bool__ evaluated {cb.calls} times"
+    dst.copy_(src, non_blocking=True)
     np.testing.assert_allclose(dst.cpu().numpy(), np.broadcast_to(src.cpu().numpy(), (4, 8)))
 
     # Leaf with requires_grad=True raises RuntimeError on in-place copy_
@@ -316,7 +385,7 @@ def test_to_memory_format_contiguous_and_numpy_zero_copy():
     expected = np.transpose(x.cpu().numpy(), (0, 3, 1, 2))
     np.testing.assert_allclose(arr, expected, rtol=1e-5, atol=1e-5)
 
-    # Mutating returned numpy array must NOT corrupt the live GPU tensor.
+    # Mutating returned numpy array must leave the live GPU tensor unchanged.
     snap = x.numpy().copy()
     arr_mut = x.numpy()
     arr_mut[...] = -12345.0
@@ -328,7 +397,7 @@ def test_to_memory_format_contiguous_and_numpy_zero_copy():
     c.add_(10.0)
     np.testing.assert_allclose(c.numpy(), [11.0, 12.0, 13.0, 14.0])
 
-    # Original GPU tensor mutated in-place after c = g.cpu() must NOT corrupt c.numpy()!
+    # Original GPU tensor mutated in-place after c = g.cpu() must leave c.numpy() unchanged.
     g2 = torch.tensor([1.0, 2.0, 3.0, 4.0], device="cuda", dtype=torch.float32)
     c2 = g2.cpu()
     g2.add_(100.0)
@@ -744,8 +813,8 @@ def test_safetensors_sequential_readinto_roundtrip_dtypes_empty_and_slice():
             np.testing.assert_allclose(loaded_gpu["z_bf16"].float().cpu().numpy(), expected_bf16)
 
 
-def test_safetensors_corrupt_truncated_and_oob_raise_cleanly():
-    """Truncated, corrupt, mismatched-length, and out-of-bounds safetensors raise cleanly."""
+def test_safetensors_invalid_header_and_range_raise():
+    """Truncated, malformed, mismatched-length, and out-of-range safetensors headers raise cleanly."""
     from safetensors import SafetensorError
     from safetensors.torch import load_file, safe_open
 
@@ -764,8 +833,8 @@ def test_safetensors_corrupt_truncated_and_oob_raise_cleanly():
         with pytest.raises((SafetensorError, ValueError)):
             load_file(p2)
 
-        # 3. Out-of-bounds data_offsets
-        p3 = os.path.join(td, "oob.safetensors")
+        # 3. Offset range exceeds file size
+        p3 = os.path.join(td, "range_exceeds.safetensors")
         hdr3 = json.dumps({"w": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]}}).encode()
         with open(p3, "wb") as fh:
             fh.write(struct.pack("<Q", len(hdr3)) + hdr3 + b"\x00" * 8)
