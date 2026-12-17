@@ -5,6 +5,12 @@
 
 [快速开始](#快速开始) | [安装](#安装) | [教程](#教程) | [English](./README.md)
 
+> [!NOTE]
+> **这是 Jittor 1.x 维护分支（`1.3.11`）。** 它就是原来的 `master`；`master` 现已指向
+> [Jittor 2.0](https://github.com/Jittor/jittor/tree/master)。
+> 两条线历史不同源，旧 `master` 的克隆无法快进——它已按新名字指向这里。
+> 本页的安装命令均已固定到 `1.3.11`；从 PyPI `pip install jittor` 装到的同样是这条线。
+
 
 Jittor 是一个基于即时编译和元算子的高性能深度学习框架，整个框架在即时编译的同时，还集成了强大的Op编译器和调优器，为您的模型生成定制化的高性能代码。Jittor还包含了丰富的高性能模型库，涵盖范围包括：图像识别，检测，分割，生成，可微渲染，几何学习，强化学习等等。
 
@@ -113,7 +119,7 @@ Jittor 提供了三种安装方法：pip、docker和手动安装：
 sudo apt install python3.7-dev libomp-dev
 python3.7 -m pip install jittor
 # or install from github(latest version)
-# python3.7 -m pip install git+https://github.com/Jittor/jittor.git
+# python3.7 -m pip install git+https://github.com/Jittor/jittor.git@1.3.11
 python3.7 -m jittor.test.test_example
 ```
 
@@ -214,7 +220,7 @@ sudo apt install python3.7 python3.7-dev
 整个框架是即时编译的。 让我们通过pip安装jittor
 
 ```bash
-git clone https://github.com/Jittor/jittor.git
+git clone -b 1.3.11 https://github.com/Jittor/jittor.git
 sudo pip3.7 install ./jittor
 export cc_path="clang++-8"
 # if other compiler is used, change cc_path

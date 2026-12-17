@@ -144,7 +144,7 @@ Jittor offers three ways to install: pip, docker, or manual.
 sudo apt install python3.7-dev libomp-dev
 python3.7 -m pip install jittor
 # or install from github(latest version)
-# python3.7 -m pip install git+https://github.com/Jittor/jittor.git
+# python3.7 -m pip install git+https://github.com/Jittor/jittor.git@1.3.11
 python3.7 -m jittor.test.test_example
 ```
 
@@ -260,7 +260,7 @@ The whole framework is compiled Just-in-time. Let's install jittor via pip
 整个框架是即时编译的。 让我们通过pip安装jittor
 
 ```bash
-git clone https://github.com/Jittor/jittor.git
+git clone -b 1.3.11 https://github.com/Jittor/jittor.git
 sudo pip3.7 install ./jittor
 export cc_path="clang++-8"
 # if other compiler is used, change cc_path

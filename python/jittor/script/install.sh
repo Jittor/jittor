@@ -49,7 +49,7 @@ wget -O - https://bootstrap.pypa.io/get-pip.py | sudo -H python$py_version
 
 # Step 3: Run jittor
 
-sudo python$py_version -m pip install git+https://github.com/Jittor/jittor.git
+sudo python$py_version -m pip install git+https://github.com/Jittor/jittor.git@1.3.11
 
 if [ "$with_cuda" = "1" ]; then
 export nvcc_path="/usr/local/cuda/bin/nvcc"
