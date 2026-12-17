@@ -20,7 +20,7 @@ constexpr size_t workspace_limit = 64 << 20;
 constexpr size_t candidate_limit = 12;
 constexpr size_t large_candidate_limit = 20;
 constexpr size_t plan_limit = 256;
-constexpr size_t bf16_plan_limit = 128;
+constexpr size_t bf16_plan_limit = 512;
 
 void check_hip(hipError_t status, const char* operation) {
     CHECK(status == hipSuccess) << operation << ": " << hipGetErrorString(status);
@@ -74,7 +74,7 @@ struct Plan {
     hipblasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr;
     std::array<hipblasLtMatmulHeuristicResult_t, large_candidate_limit> candidates;
     const void* bias = nullptr;
-    int count = 0, selected = -1;
+    int count = 0, selected = -1, hits = 0;
     uint64_t last_use = 0;
     bool observed = false, settled = false;
     bool unfused_ex = false;
@@ -408,9 +408,18 @@ bool try_gemm(int device, hipStream_t stream, const Gemm& g, bool mixed,
         if (tune_fp32_bias && (capturing() || plans.size() >= plan_limit)) return false;
         if (plain) {
             // No search on a one-off GEMM or a first encounter in capture.
-            // At capacity, keep GemmEx instead of repeatedly retuning evictions.
-            if (plans.size() < bf16_plan_limit && !capturing())
-                plans.emplace(key, std::make_unique<Plan>());
+            // Evict least-recently-used plans when capacity is reached.
+            if (!capturing()) {
+                if (plans.size() >= bf16_plan_limit) {
+                    const auto oldest = std::min_element(plans.begin(), plans.end(),
+                        [](const auto& a, const auto& b) { return a.second->last_use < b.second->last_use; });
+                    plans.erase(oldest);
+                }
+                auto p = std::make_unique<Plan>();
+                p->hits = 1;
+                p->last_use = ++state.calls;
+                plans.emplace(key, std::move(p));
+            }
             return false;
         }
         auto p = std::make_unique<Plan>();
@@ -426,6 +435,14 @@ bool try_gemm(int device, hipStream_t stream, const Gemm& g, bool mixed,
     found->second->last_use = ++state.calls;
     if (plain && !found->second->settled) {
         if (capturing()) return false;
+        // Require smaller shapes to repeat across multiple forward passes before
+        // paying for 20-candidate hipBLASLt autotuning, so variable-length
+        // microbatches (e.g. RL/NLP with small M) do not burn ~50ms tuning
+        // one-off geometries, while giant single-layer GEMMs (e.g. lm_head)
+        // tune immediately and large-batch transformer layers tune in warmup.
+        const bool all_large = g.m >= 512 && g.n >= 512 && g.k >= 512;
+        const int tune_after = (all_large && work >= (1LL << 35)) ? 2 : (all_large ? 40 : 120);
+        if (++found->second->hits < tune_after) return false;
         // Prefer only scratch-free plans for ordinary BF16. Build and tune into
         // a clean temporary Plan so an exception during tuning never leaves a
         // partially populated cached Plan to overflow candidates or leak handles.

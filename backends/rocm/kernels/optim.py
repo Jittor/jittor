@@ -114,7 +114,9 @@ def _storage_root(tensor):
 
 
 def _supports_bf16_adamw(entries):
-    if not entries or jt.flags.amp_reg:
+    from jittor._runtime.amp_context import torch_autocast_active
+    from jittor._runtime import step_capture
+    if not entries or (jt.flags.amp_reg and not torch_autocast_active()):
         return False
     from jittor._core.dtypes import dtype_name
     # A later entry must not read a parameter or optimizer state
@@ -123,6 +125,8 @@ def _supports_bf16_adamw(entries):
     # Validate stable dense storage relationships before batching; the key
     # check also covers distinct detached holders sharing live allocations.
     regions = []
+    has_bf16 = False
+    has_fp32 = False
     for p, m, v, grad, _ in entries:
         if (getattr(getattr(p, '_jittor_gradient_hooks', None), 'hooks', None)
                 or getattr(p, '_torch_post_accumulate_hooks', None)
@@ -130,9 +134,17 @@ def _supports_bf16_adamw(entries):
             return False
         if not isinstance(p, jt.Var):
             return False
+        p_dt = dtype_name(p.dtype)
+        if p_dt not in ('bfloat16', 'float32'):
+            return False
+        if p_dt == 'bfloat16':
+            has_bf16 = True
+        else:
+            has_fp32 = True
+        elem_bytes = 2 if p_dt == 'bfloat16' else 4
         shape = tuple(p.shape)
         for i, tensor in enumerate((p, m, v, grad)):
-            if (not isinstance(tensor, jt.Var) or dtype_name(tensor.dtype) != 'bfloat16'
+            if (not isinstance(tensor, jt.Var) or dtype_name(tensor.dtype) != p_dt
                     or tuple(tensor.shape) != shape or not 0 < tensor.numel() <= _MAX_NUM
                     or getattr(tensor, '_jittor_torch_force_cpu', False)
                     or tensor._has_view_provenance() or tensor._storage_offset()
@@ -148,7 +160,11 @@ def _supports_bf16_adamw(entries):
             (writers if write else readers).add(key)
             ptr = root._mem_ptr_now
             if ptr:
-                regions.append((ptr, ptr + 2 * tensor.numel(), write))
+                regions.append((ptr, ptr + elem_bytes * tensor.numel(), write))
+    if not has_bf16:
+        return False
+    if has_fp32 and (step_capture.active() or step_capture.tracing()):
+        return False
     read_end = write_end = 0
     for lo, hi, write in sorted(regions):
         if lo < write_end or (write and lo < read_end):
@@ -174,13 +190,18 @@ def _bf16_packed_header(step, lr, betas, decay, eps):
 
 
 def bf16_adamw_updates(entries, lr, beta1, beta2, weight_decay, eps):
-    """Batched BF16 Torch AdamW preserving unfused scalar and storage rounds."""
+    """Batched BF16 (and optional FP32) Torch AdamW preserving unfused rounds."""
+    from jittor._core.dtypes import dtype_name
     live = isinstance(lr, jt.Var)
-    groups = {}
+    bf16_groups = {}
+    fp32_indices = []
     for i, entry in enumerate(entries):
-        groups.setdefault(0 if live else int(entry[4]) + 1, []).append(i)
+        if dtype_name(entry[0].dtype) == 'bfloat16':
+            bf16_groups.setdefault(0 if live else int(entry[4]) + 1, []).append(i)
+        else:
+            fp32_indices.append(i)
     results = [None] * len(entries)
-    for step, indices in groups.items():
+    for step, indices in bf16_groups.items():
         header = lr if live else jt.array(
             _bf16_packed_header(step, lr, (beta1, beta2), weight_decay, eps),
             dtype='float32').stop_grad()
@@ -193,6 +214,11 @@ def bf16_adamw_updates(entries, lr, beta1, beta2, weight_decay, eps):
                                  0., beta1, beta2, weight_decay, eps, True)
             for j, i in enumerate(batch):
                 results[i] = (out[j], out[n + j], out[2 * n + j])
+    if fp32_indices:
+        fp32_out = fused_adamw_updates(
+            [entries[i] for i in fp32_indices], lr, beta1, beta2, weight_decay, eps)
+        for i, res in zip(fp32_indices, fp32_out):
+            results[i] = res
     return results
 
 

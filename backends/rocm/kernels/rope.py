@@ -359,7 +359,8 @@ def _neox_core_source(width, float32, seq_major, b, h, l):
 
 
 def neox(x, cos, sin):
-    if jt.flags.amp_reg:
+    from jittor._runtime.amp_context import torch_autocast_active
+    if jt.flags.amp_reg and not torch_autocast_active():
         return None
     out = jt.core._neox_rope(x, cos, sin, _neox_core_source)
     if out is not None and jt.flags.keep_graph == 2:
@@ -398,8 +399,9 @@ def bind_eager(tensor_type):
 
 
 def neox_concat(prefix, rotated):
+    from jittor._runtime.amp_context import torch_autocast_active
     tag = getattr(rotated, '_jt_pending_neox_rope', None)
-    if tag is None or rotated.is_finished or rotated.var_ptr != tag[0] or jt.flags.amp_reg:
+    if tag is None or rotated.is_finished or rotated.var_ptr != tag[0] or (jt.flags.amp_reg and not torch_autocast_active()):
         return None
     _, operands, versions = tag
     x, c, s = operands
@@ -564,10 +566,11 @@ if (count) {{
 
 
 def rotary(positions, q, k, cache, *, head_size, rotary_dim, is_neox_style):
+    from jittor._runtime.amp_context import torch_autocast_active
     info = _rotary_embedding_contract(positions, q, k, cache, head_size=head_size,
                                      rotary_dim=rotary_dim, is_neox_style=is_neox_style)
     inputs = [positions, q, k, cache]
-    if info is None or jt.flags.amp_reg or not all(t._storage_is_contiguous() for t in inputs):
+    if info is None or (jt.flags.amp_reg and not torch_autocast_active()) or not all(t._storage_is_contiguous() for t in inputs):
         return None
     q_shape, k_shape, cache_shape, width, span = info
     if not q_shape[1] or not k_shape[1]:
@@ -579,10 +582,11 @@ def rotary(positions, q, k, cache, *, head_size, rotary_dim, is_neox_style):
 
 
 def partial(q, k, cos, sin, *, prefix_tokens, rotary_dim=None):
+    from jittor._runtime.amp_context import torch_autocast_active
     info = _partial_rotary_embedding_contract(q, k, cos, sin, prefix_tokens=prefix_tokens,
                                               rotary_dim=rotary_dim)
     inputs = [q, k, cos, sin]
-    if (info is None or not q.numel() or jt.flags.amp_reg
+    if (info is None or not q.numel() or (jt.flags.amp_reg and not torch_autocast_active())
             or not all(t._storage_is_contiguous() for t in inputs)):
         return None
     width, length, prefix, span, table_width = info

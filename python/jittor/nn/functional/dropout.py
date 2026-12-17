@@ -47,7 +47,7 @@ def dropout(x, p=0.5, is_train=False, training=None):
             with device_scope_like(x, prefer_reference=True):
                 noise = jt.random(x.shape) > p
             output = output * noise / (1.0 - p)
-    return output.to(x.dtype)
+    return output if output.dtype == x.dtype else output.cast(x.dtype)
 
 
 def dropout2d(x, p=0.5, is_train=False):

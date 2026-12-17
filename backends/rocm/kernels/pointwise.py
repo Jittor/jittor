@@ -5,6 +5,7 @@ from struct import pack, unpack
 
 import jittor as jt
 from jittor._core.dtypes import dtype_name
+from jittor._runtime.amp_context import torch_autocast_active
 from jittor._runtime.core_api import _output_requires_grad, _stop_grad_outputs
 
 _DTYPES = ('float16', 'bfloat16', 'float32')
@@ -12,7 +13,7 @@ _HEADER = '#include <hip/hip_runtime.h>\n#include <algorithm>\n#include <cstdint
 
 
 def dense(x):
-    return (isinstance(x, jt.Var) and not jt.flags.amp_reg
+    return (isinstance(x, jt.Var) and (not jt.flags.amp_reg or torch_autocast_active())
             and dtype_name(x.dtype) in _DTYPES and x.numel() > 0
             and x._storage_is_contiguous())
 

@@ -1277,3 +1277,32 @@ def test_causal_conv1d_decode_declines_multi_token_and_autograd():
     assert try_causal_conv1d_decode(jt.ones((1, 32, 2)).stop_grad(), state, weight) is None
     x = jt.ones((1, 32, 1))
     assert try_causal_conv1d_decode(x, state, weight) is None
+
+
+def test_rocm_depthwise_conv2d_training_grad():
+    rng = np.random.default_rng(71)
+    x_np = rng.normal(size=(2, 8, 6, 1)).astype(np.float32)
+    w_np = rng.normal(size=(8, 1, 3, 1)).astype(np.float32)
+    b_np = rng.normal(size=(8,)).astype(np.float32)
+    dy_np = rng.normal(size=(2, 8, 6, 1)).astype(np.float32)
+
+    x = jt.array(x_np).start_grad()
+    w = jt.array(w_np).start_grad()
+    b = jt.array(b_np).start_grad()
+    y = jt.nn.conv2d(x, w, b, stride=1, padding=(1, 0), groups=8)
+    dx, dw, db = jt.grad((y * jt.array(dy_np)).sum(), [x, w, b])
+    jt.sync([y, dx, dw, db], True)
+    assert y.location() == dx.location() == dw.location() == db.location() == 'device'
+
+    with jt.flag_scope(use_cuda=0):
+        xc = jt.array(x_np).start_grad()
+        wc = jt.array(w_np).start_grad()
+        bc = jt.array(b_np).start_grad()
+        yc = jt.nn.conv2d(xc, wc, bc, stride=1, padding=(1, 0), groups=8)
+        dxc, dwc, dbc = jt.grad((yc * jt.array(dy_np)).sum(), [xc, wc, bc])
+        jt.sync([yc, dxc, dwc, dbc], True)
+
+    np.testing.assert_allclose(y.numpy(), yc.numpy(), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(dx.numpy(), dxc.numpy(), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(dw.numpy(), dwc.numpy(), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(db.numpy(), dbc.numpy(), rtol=1e-5, atol=1e-5)

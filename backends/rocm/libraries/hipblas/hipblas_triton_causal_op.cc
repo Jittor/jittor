@@ -175,7 +175,7 @@ int geometry(Var* q, Var* k, Var* v, int length, int heads, int group, int bm, i
     const bool valid_short = short_strided && !is_causal && group==1 && bm==32
         && length>=64 && length<=256 && dim>=16 && dim<=64 && (dim & (dim-1))==0;
     const bool wide = bm == 128 && warps == 8 && aligned_buffers && !is_causal;
-    USER_CHECK(q->shape[2] == length && (valid_short || (!short_strided && length >= 512 && length <= 4096 && (bm==64 || wide)))
+    USER_CHECK(q->shape[2] == length && (valid_short || (!short_strided && length >= 512 && length <= 32768 && (bm==64 || wide)))
         && dim > 0 && dim <= 128 && group > 0
         && heads == q->shape[1] && heads > 0 && heads % group == 0
         && k->shape[1] == heads/group && (wide || warps == 4) && shared >= 0 && shared <= 65536)
@@ -280,7 +280,7 @@ HipblasTritonCausalOp::HipblasTritonCausalOp(Var* q, Var* k, Var* v,
     USER_CHECK((q->dtype()==ns_float16 || q->dtype()==ns_bfloat16)
         && k->dtype()==q->dtype() && v->dtype()==q->dtype()
         && k->shape==v->shape && q->shape[0]==k->shape[0]
-        && q->shape[3]==k->shape[3] && (q->shape[3]==64 || q->shape[3]==128)
+        && q->shape[3]==k->shape[3] && (q->shape[3]==64 || q->shape[3]==128 || q->shape[3]==256)
         && k->shape[1]>0 && q->shape[1]>0 && q->shape[1]%k->shape[1]==0
         && q->shape[0]>0 && q->shape[2]>0 && k->shape[2]>0
         && q->shape[2]<=4096 && k->shape[2]<=4096

@@ -94,10 +94,11 @@ def _valid_epsilon(eps):
 
 
 def _row_contract(x, eps):
+    from jittor._runtime.amp_context import torch_autocast_active
     return (isinstance(x, jt.Var) and dtype_name(x.dtype) in _DTYPES
             and x.ndim > 0 and 0 < x.shape[-1] <= 8192
             and 0 < x.numel() // x.shape[-1] <= 2147483647
-            and not jt.flags.amp_reg and _valid_epsilon(eps))
+            and (not jt.flags.amp_reg or torch_autocast_active()) and _valid_epsilon(eps))
 
 
 def _affine_contract(x, value, dtypes):
@@ -263,7 +264,8 @@ def _forward_source(width, group, groups, pack, centered, residual, weight, bias
         if round_norm and weight:
             norm = f'float(in0_type({norm}))'
         if weight and not multihead:
-            norm = f'({norm}) * float(wv.value[k])'
+            scale_expr = '(1.0f + float(wv.value[k]))' if one_plus else 'float(wv.value[k])'
+            norm = f'({norm}) * {scale_expr}'
         if bias:
             norm = f'({norm}) + float(bv.value[k])'
         epilogue = f'result.value[k] = out0_type({norm});'
@@ -347,7 +349,8 @@ def _forward_source(width, group, groups, pack, centered, residual, weight, bias
 
 
 def _forward(x, weight, bias, residual, eps, *, centered=False, stats=False,
-             round_norm=False, output_dtype=None, modulation=None, multihead=None):
+             round_norm=False, output_dtype=None, modulation=None, multihead=None,
+             one_plus=False):
     width = int(x.shape[-1])
     rows = x.numel() // width
     pack = _pack_size(x, width)
@@ -356,7 +359,7 @@ def _forward(x, weight, bias, residual, eps, *, centered=False, stats=False,
             and _large_fp32_layer_rows(x, width, rows, pack)):
         group, groups = 256, 2
     data = dict(eps=float(eps), scale=0.0, heads=0, repeat=1, sw=width, sb=width)
-    one_plus = mixed = False
+    mixed = False
     if modulation is not None:
         data.update(modulation)
         one_plus, mixed = data.pop('one_plus'), data.pop('mixed')
@@ -379,15 +382,15 @@ def _forward(x, weight, bias, residual, eps, *, centered=False, stats=False,
 
 @lru_cache(maxsize=512)
 def _backward_source(width, group, groups, pack, centered, weight, round_norm,
-                     need_x, need_w, need_b, extra, parts):
+                     need_x, need_w, need_b, extra, has_parts):
     ins = ['x', 'dy', 'rstd'] + (['mean'] if centered else [])
     ins += (['weight'] if weight else []) + (['extra'] if extra else [])
     outs = (['dx'] if need_x else []) + (['dw'] if need_w else []) + (['db'] if need_b else [])
     dx_type = 'out0_type' if need_x else 'in0_type'
-    grid = '((rows + %s - 1) / %s)' % (groups, groups) if not parts else str(parts)
+    grid = 'parts' if has_parts else '((rows + %s - 1) / %s)' % (groups, groups)
     affine = [name for name, needed in [('w', need_w), ('b', need_b)] if needed]
-    partial_param = ', float* partial' if parts else ''
-    partial_arg = ', partial' if parts else ''
+    partial_param = ', float* partial' if has_parts else ''
+    partial_arg = ', partial' if has_parts else ''
     scaled = 'd * float(wv.value[k])' if weight else 'd'
     if round_norm and weight:
         scaled = f'float(in0_type({scaled}))'
@@ -472,10 +475,10 @@ def _backward_source(width, group, groups, pack, centered, weight, round_norm,
                 }}
             }}
             {dx_store}
-            {'break;' if not parts else ''}
+            {'break;' if not has_parts else ''}
         }}
     '''
-    if parts and groups > 1:
+    if has_parts and groups > 1:
         src += f'__shared__ float fold[{groups}][{width}];\n'
     for i, a in enumerate(affine):
         scratch_addr = f'partial[((long long){i} * gridDim.x + blockIdx.x) * width + col'
@@ -500,11 +503,11 @@ def _backward_source(width, group, groups, pack, centered, weight, round_norm,
         }}
         __syncthreads();'''
     src += '\nreturn;\n}\n'
-    if parts:
+    if has_parts:
         # Coalesced reads from the partials, then sum the eight row groups.
         finish_out = ', '.join(f'out{int(need_x) + i}_type* d{a}' for i, a in enumerate(affine))
         src += f'''
-    __global__ static void __launch_bounds__(256) hip_norm_affine_finish(const float* partial, {finish_out}) {{
+    __global__ static void __launch_bounds__(256) hip_norm_affine_finish(const float* partial, int parts, {finish_out}) {{
         constexpr int width = {width};
         const int col = blockIdx.x * 32 + threadIdx.x;
         const int t = threadIdx.y;
@@ -513,8 +516,8 @@ def _backward_source(width, group, groups, pack, centered, weight, round_norm,
         for (int a = 0; a < {len(affine)}; ++a) {{
             float sum = 0.0f;
             if (col < width)
-                for (int i = t; i < {parts}; i += 8)
-                    sum += partial[((long long)a * {parts} + i) * width + col];
+                for (int i = t; i < parts; i += 8)
+                    sum += partial[((long long)a * parts + i) * width + col];
             fold[a][t][threadIdx.x] = sum;
         }}
         __syncthreads();
@@ -528,8 +531,9 @@ def _backward_source(width, group, groups, pack, centered, weight, round_norm,
         d{a}[col] = out{int(need_x) + i}_type(sum_{a});'''
         src += '\nreturn;\n}\n'
     header, src = _HEADER + src + '\n}\n', f'long long rows = in0->num / {width};\n'
-    if parts:
-        src += f'''auto scratch = runtime_executor().alloc_temp(sizeof(float) * {parts * width * len(affine)});
+    if has_parts:
+        src += f'''const int parts = (int)data["parts"];
+        auto scratch = runtime_executor().alloc_temp(sizeof(float) * (size_t)parts * {width * len(affine)});
         float* partial = static_cast<float*>(scratch.ptr);
         '''
     name = 'hip_' + ('layer' if centered else 'rms') + '_norm_backward'
@@ -538,9 +542,9 @@ def _backward_source(width, group, groups, pack, centered, weight, round_norm,
     if extra:
         aligned.append(f'in{len(ins) - 1}_p')
     src += _launch(name, grid, group, groups, pack, args, aligned)
-    if parts:
+    if has_parts:
         args = ', '.join(f'out{int(need_x) + i}_p' for i in range(len(affine)))
-        src += f'\nhip_norm_affine_finish<<<{(width + 31) // 32}, dim3(32, 8)>>>(partial, {args});'
+        src += f'\nhip_norm_affine_finish<<<{(width + 31) // 32}, dim3(32, 8)>>>(partial, parts, {args});'
     return header, src + '\nCHECK(hipGetLastError() == hipSuccess);'
 
 
@@ -569,13 +573,14 @@ class _RowBackward(jt.Function):
             group, groups, part_limit = 128, 2, 240
         parts = min(part_limit, (rows + groups - 1) // groups) if need_w or need_b else 0
         header, source = _backward_source(width, group, groups, pack, self.centered, weight is not None,
-                                          self.round_norm, need_x, need_w, need_b, extra is not None, parts)
+                                          self.round_norm, need_x, need_w, need_b, extra is not None, bool(parts))
         inputs = [_dense(v) for v in (x, dy, rstd, mean, weight, extra) if v is not None]
         shapes = ([x.shape] if need_x else []) + [(width,)] * (need_w + need_b)
         dtypes = ([x.dtype] if need_x else []) + ([weight.dtype] if need_w else [])
         if need_b:
             dtypes.append(bias_dtype)
-        return jt.code(shapes, dtypes, inputs, cuda_header=header, cuda_src=source, backend='rocm')
+        data = {'parts': int(parts)} if parts else {}
+        return jt.code(shapes, dtypes, inputs, cuda_header=header, cuda_src=source, data=data, backend='rocm')
 
     def grad(self, *seeds):
         # Differentiate the closed-form row VJP only when a higher derivative

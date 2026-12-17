@@ -766,3 +766,81 @@ def test_hip_partial_rope_prefix_and_tail():
             expected[..., 2:, :16] = part * args[2].numpy() + np.concatenate(
                 (-part[..., 8:], part[..., :8]), axis=-1) * args[3].numpy()
             np.testing.assert_allclose(out.numpy(), expected, rtol=1e-6, atol=1e-6)
+
+
+def test_rocm_wide_softmax_log_softmax_logsumexp_grads():
+    from jittor.backends.rocm.kernels import loss_rows
+
+    rng = np.random.default_rng(73)
+    x_np = rng.normal(scale=0.5, size=(2, 3, 10240)).astype(np.float32)
+    dy_np = rng.normal(scale=0.5, size=(2, 3, 10240)).astype(np.float32)
+    v_np = rng.normal(scale=0.5, size=(2, 3, 10240)).astype(np.float32)
+    dlse_np = rng.normal(scale=0.5, size=(2, 3)).astype(np.float32)
+
+    # Wide softmax 1st + 2nd order grad
+    x = jt.array(x_np).start_grad()
+    y = loss_rows.wide_softmax(x)
+    dx = jt.grad((y * jt.array(dy_np)).sum(), x)
+    hvp = jt.grad((dx * jt.array(v_np)).sum(), x)
+    jt.sync([y, dx, hvp], True)
+    assert y.location() == dx.location() == hvp.location() == 'device'
+    with jt.flag_scope(use_cuda=0):
+        xc = jt.array(x_np).start_grad()
+        yc = jt.nn.softmax(xc, dim=-1)
+        dxc = jt.grad((yc * jt.array(dy_np)).sum(), xc)
+        hvpc = jt.grad((dxc * jt.array(v_np)).sum(), xc)
+        jt.sync([yc, dxc, hvpc], True)
+    np.testing.assert_allclose(y.numpy(), yc.numpy(), rtol=1e-4, atol=5e-5)
+    np.testing.assert_allclose(dx.numpy(), dxc.numpy(), rtol=1e-4, atol=5e-5)
+    np.testing.assert_allclose(hvp.numpy(), hvpc.numpy(), rtol=1e-4, atol=1e-4)
+
+    # Fused log_softmax 1st + 2nd order grad
+    x = jt.array(x_np).start_grad()
+    y = loss_rows.log_softmax(x, dim=-1, log=True)
+    dx = jt.grad((y * jt.array(dy_np)).sum(), x)
+    hvp = jt.grad((dx * jt.array(v_np)).sum(), x)
+    jt.sync([y, dx, hvp], True)
+    assert y.location() == dx.location() == hvp.location() == 'device'
+    with jt.flag_scope(use_cuda=0):
+        xc = jt.array(x_np).start_grad()
+        yc = jt.nn.log_softmax(xc, dim=-1)
+        dxc = jt.grad((yc * jt.array(dy_np)).sum(), xc)
+        hvpc = jt.grad((dxc * jt.array(v_np)).sum(), xc)
+        jt.sync([yc, dxc, hvpc], True)
+    np.testing.assert_allclose(y.numpy(), yc.numpy(), rtol=1e-4, atol=5e-5)
+    np.testing.assert_allclose(dx.numpy(), dxc.numpy(), rtol=1e-4, atol=5e-5)
+    np.testing.assert_allclose(hvp.numpy(), hvpc.numpy(), rtol=1e-4, atol=1e-4)
+
+    # Fused logsumexp 1st + 2nd order grad + inf/nan edge cases
+    x = jt.array(x_np).start_grad()
+    lse = loss_rows.logsumexp(x, dim=-1, keepdim=False)
+    dlse_t = jt.array(dlse_np).start_grad()
+    dx = jt.grad((lse * dlse_t).sum(), x)
+    hvp_x, hvp_dy = jt.grad((dx * jt.array(v_np)).sum(), [x, dlse_t])
+    jt.sync([lse, dx, hvp_x, hvp_dy], True)
+    assert lse.location() == dx.location() == hvp_x.location() == 'device'
+    assert tuple(hvp_dy.shape) == (2, 3)
+    with jt.flag_scope(use_cuda=0):
+        xc = jt.array(x_np).start_grad()
+        m = xc.max(dim=-1, keepdims=True)
+        lsec = (m + jt.log(jt.exp(xc - m).sum(dim=-1, keepdims=True))).squeeze(-1)
+        dlsec = jt.array(dlse_np).start_grad()
+        dxc = jt.grad((lsec * dlsec).sum(), xc)
+        hvpx_c, hvpdy_c = jt.grad((dxc * jt.array(v_np)).sum(), [xc, dlsec])
+        jt.sync([lsec, dxc, hvpx_c, hvpdy_c], True)
+    np.testing.assert_allclose(lse.numpy(), lsec.numpy(), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(dx.numpy(), dxc.numpy(), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(hvp_x.numpy(), hvpx_c.numpy(), rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(hvp_dy.numpy(), hvpdy_c.numpy(), rtol=1e-4, atol=1e-4)
+
+    # Edge cases: +inf row gives +inf; all-NaN row gives NaN forward and backward
+    edge = np.zeros((2, 10240), dtype=np.float32)
+    edge[0, 0] = np.inf
+    edge[1, :] = np.nan
+    xe = jt.array(edge).start_grad()
+    le = loss_rows.logsumexp(xe, dim=-1, keepdim=False)
+    dxe = jt.grad(le.sum(), xe)
+    jt.sync([le, dxe], True)
+    le_np = le.numpy()
+    assert np.isposinf(le_np[0]) and np.isnan(le_np[1])
+    assert np.all(np.isnan(dxe.numpy()[1]))

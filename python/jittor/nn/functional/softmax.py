@@ -83,6 +83,10 @@ def logsumexp(x, dim, keepdims=False, keepdim=False):
     if isinstance(dim, int) and isinstance(x, jt.Var) and x.ndim >= 1:
         norm_dim = dim + x.ndim if dim < 0 else dim
         if norm_dim == x.ndim - 1 and x.shape[norm_dim] > 0:
+            from jittor._runtime.dispatch import try_dispatch
+            fused = try_dispatch("nn.logsumexp", x, dim=norm_dim, keepdim=bool(keep))
+            if fused is not None:
+                return fused
             res = _BACKEND_REDUCE_EXT(x, 3, 0.0, bool(keep))
             if res is not None:
                 return res

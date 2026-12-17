@@ -9,6 +9,7 @@ from functools import lru_cache
 
 import jittor as jt
 from jittor._core.dtypes import dtype_name
+from jittor._runtime.amp_context import torch_autocast_active
 from jittor._runtime.backend_libraries import get_library_ops
 from jittor._runtime import step_capture
 from jittor.nn.functional.attention import (
@@ -61,7 +62,7 @@ def _query_tile_count(q, k, v, scale):
 
 
 def supported(q, k, v, *, attn_mask=None, is_causal=False, scale=None):
-    if (type(is_causal) is not bool or jt.flags.amp_reg
+    if (type(is_causal) is not bool or (jt.flags.amp_reg and not torch_autocast_active())
             or jt.core.graph_capture_active() or type(scale) not in (float,int)
             or not math.isfinite(scale) or abs(scale)>3.4028234663852886e38
             or not all(isinstance(x,jt.Var) and x.ndim==4 for x in (q,k,v))):
@@ -72,9 +73,9 @@ def supported(q, k, v, *, attn_mask=None, is_causal=False, scale=None):
     if dtype not in ('float32', 'float16', 'bfloat16') or any(
             dtype_name(x.dtype) not in (dtype, 'float32') for x in (k, v)):
         return False
-    # FP32 uses only the existing native score tile. The narrow path
-    # can need separate per-head operand and result staging.
-    max_elements = (1 << 26) if dtype == "float32" else (1 << 24)
+    # Native staging tiles per active head capacity (bounded by the 32 MiB
+    # score tile), so narrow and FP32 operands share the same element budget.
+    max_elements = 1 << 26
     b,h,lq,dim=q.shape
     if (q.shape[:2] != k.shape[:2] or k.shape[:3] != v.shape[:3] or dim != k.shape[3]
             or not all(n>0 for n in (b,h,lq)) or not 1<=k.shape[2]<=4096

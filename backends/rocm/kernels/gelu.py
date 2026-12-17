@@ -9,9 +9,10 @@ from .pointwise import activation, dense, _GELU_TANH_MATH
 
 
 def supported(x, approximate='none'):
+    from jittor._runtime.amp_context import torch_autocast_active
     return (isinstance(x,jt.Var) and approximate == 'tanh'
             and dtype_name(x.dtype) in ('float16','bfloat16')
-            and not jt.flags.amp_reg and not _output_requires_grad(x)
+            and (not jt.flags.amp_reg or torch_autocast_active()) and not _output_requires_grad(x)
             and x._storage_is_contiguous() and x.numel()>0)
 
 

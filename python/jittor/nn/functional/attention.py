@@ -31,7 +31,7 @@ def _attention_bias(scores, attn_mask, is_causal):
 
 
 #: The mask whose causal verdict `_exactly_causal` last computed: (key, verdict).
-_EXACT_CAUSAL = [None, False]
+_EXACT_CAUSAL = (None, False)
 
 
 def _make_on_device(ref, factory):
@@ -82,15 +82,22 @@ def _exactly_causal(mask, query_length, source_length, batch=1):
         return False
     if int(mask.shape[-2]) != query_length or int(mask.shape[-1]) != source_length:
         return False
-    try:
+    mask = _skip_clones(mask)
+
+    def _cache_key():
         base = mask._view_base_id() if mask._is_view() else -1
-        key = (base, mask.var_ptr if base < 0 else 0, tuple(mask.shape),
-               mask._storage_offset(), tuple(mask._storage_strides()),
-               mask._saved_storage_version())
-    except Exception:
+        return (base, mask.var_ptr if base < 0 else 0, tuple(mask.shape),
+                mask._storage_offset(), tuple(mask._storage_strides()),
+                mask._saved_storage_version())
+
+    global _EXACT_CAUSAL
+    try:
+        key = _cache_key()
+    except (AttributeError, RuntimeError, TypeError):
         key = None
-    if key is not None and _EXACT_CAUSAL[0] == key:
-        return _EXACT_CAUSAL[1]
+    cached_key, cached_verdict = _EXACT_CAUSAL
+    if key is not None and cached_key == key:
+        return cached_verdict
     with jt.no_grad():
         expected = _make_on_device(
             mask,
@@ -105,8 +112,12 @@ def _exactly_causal(mask, query_length, source_length, batch=1):
             verdict = bool(
                 (blocks_value == expected.broadcast(blocks_value.shape)).all().item()
             )
+    try:
+        key = _cache_key()
+    except (AttributeError, RuntimeError, TypeError):
+        key = None
     if key is not None:
-        _EXACT_CAUSAL[0], _EXACT_CAUSAL[1] = key, verdict
+        _EXACT_CAUSAL = (key, verdict)
     return verdict
 
 

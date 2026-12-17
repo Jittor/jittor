@@ -1240,7 +1240,7 @@ def _stacked_samples(value, shape):
     levels, points = stacked.shape[-2:]
     if not 2 <= levels <= 4 or not 1 <= points <= 8:
         return None
-    stack_src, _ = _stack_sources(levels, points, None)
+    stack_src, _ = _stack_sources(levels, None)
     same_code = jt.core._pending_cuda_code_is
     stack = _dense_input(stacked, lambda t: (
         same_code(t, stack_src, "")

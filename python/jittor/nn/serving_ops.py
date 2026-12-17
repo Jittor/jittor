@@ -161,18 +161,26 @@ def rms_norm(x, weight, eps=1e-6, *, round_before_weight=True, weight_offset=0.0
     return (normalized * scale_weight).cast(dtype)
 
 
-def rms_norm_gated(x, weight, gate, eps=1e-6):
+def rms_norm_gated(x, weight, gate, eps=1e-6, *, round_before_weight=True):
     """Apply RMSNorm and multiply by the FP32 SiLU of ``gate``.
 
-    Normalize in FP32, cast to the input dtype, and apply the affine weight
-    before multiplying by the gate. The gated result uses the input dtype.
+    Normalize in FP32, optionally cast to the input dtype before applying the
+    affine weight (when ``round_before_weight=True``), and multiply by the
+    gate. The gated result uses the input dtype.
     """
-    fused = try_dispatch("nn.rms_norm.gated.inference", x, weight, gate, eps)
+    fused = None
+    if round_before_weight:
+        fused = try_dispatch("nn.rms_norm.gated.inference", x, weight, gate, eps)
+    elif _query_backend(dispatch_context, x, weight, gate) == "rocm":
+        fused = try_dispatch("nn.rms_norm.gated.inference", x, weight, gate, eps, single_round=True)
     if fused is not None:
         return fused
     value = x.float32()
     inv = jt.rsqrt((value * value).mean(-1, keepdims=True) + eps)
-    scaled = weight * (value * inv).cast(x.dtype)
+    if round_before_weight:
+        scaled = weight * (value * inv).cast(x.dtype)
+    else:
+        scaled = (value * inv) * weight.float32()
     return (scaled * jt.nn.silu(gate.float32())).cast(x.dtype)
 
 
@@ -216,6 +224,12 @@ def fused_add_rms_norm(x, residual, weight, eps=1e-6, *, round_before_weight=Tru
         if offset:
             weight = weight + offset
         return (total * scale * weight).cast(dtype), total.cast(dtype)
+    if not _output_requires_grad(x, residual, weight) and _query_backend(dispatch_context, x, residual, weight) == "rocm":
+        operation = ("nn.add_rms_norm.inference" if round_before_weight
+                     else "nn.add_rms_norm.single_round.inference")
+        fused = try_dispatch(operation, x, residual, weight, eps, offset)
+        if fused is not None:
+            return fused
     if offset:
         weight = weight + offset
     if round_before_weight and _output_requires_grad(x, residual, weight):

@@ -21,15 +21,16 @@ import warnings
 
 import jittor as jt
 from jittor._core.dtypes import dtype_name
+from jittor._runtime.amp_context import torch_autocast_active
 from jittor._runtime.backend_libraries import get_library, get_library_ops
 from jittor._runtime import step_capture
-from jittor._runtime.core_api import _stop_grad_outputs
+from jittor._runtime.core_api import _output_requires_grad, _stop_grad_outputs
 
 
 # Below the crossover the composite/SDK route avoids Triton launch overhead.
 # L and D are runtime arguments. The compiled online tile pads D for tl.dot.
 _MIN_LENGTH = 512
-_MAX_LENGTH = 4096
+_MAX_LENGTH = 32768
 _MAX_DIM = 128
 _MAX_HSACO_BYTES = 32 << 20
 _ABI = 'hcu-triton-3.8-module-two-null-scratch-v9-token-output'
@@ -114,7 +115,8 @@ def _device_arch(device):
 
 def _geometry(query, key, value, attn_mask, dropout_p, is_causal, scale,
               allow_reduced_precision, enable_gqa):
-    if (not jt.flags.no_grad or not jt.flags.use_cuda or jt.flags.amp_reg
+    if ((not jt.flags.no_grad and _output_requires_grad(query, key, value))
+            or not jt.flags.use_cuda or (jt.flags.amp_reg and not torch_autocast_active())
             or attn_mask is not None or dropout_p != 0
             or allow_reduced_precision is not True
             or jt.core.graph_capture_active()
@@ -342,10 +344,11 @@ def _artifact(dim_tile, dtype, visit, causal, aligned_length, exact_dim, static_
             return None
         if aligned_buffers:
             # Only admit the new variants when compiler assembly metadata
-            # confirms the requested launch bounds and no register spills.
+            # confirms the requested launch bounds and zero VGPR/scratch spills
+            # (DTK 26.10 aillvm may spill SGPRs into VGPRs with zero scratch).
             assembly = kernel.asm.get('amdgcn', '')
             for field, expected in (('private_segment_fixed_size', 0),
-                                    ('vgpr_spill_count', 0), ('sgpr_spill_count', 0),
+                                    ('vgpr_spill_count', 0),
                                     ('max_flat_workgroup_size', warps * 64)):
                 if re.findall(r'^\s*\.' + field + r':\s*(\d+)\s*$', assembly, re.M) != [str(expected)]:
                     _warn_once('Optional HCU wide attention kernel declined: ' + field)
@@ -448,10 +451,11 @@ def inference(query, key, value, *, attn_mask=None, dropout_p=0.0,
     path,name,bm,warps,shared=artifact
     if not token_heads:
         inputs = tuple(t if t._storage_is_contiguous() else t.contiguous() for t in inputs)
-    result = get_library_ops('hipblas').hipblas_triton_causal(
-        *inputs,path,name,length,heads,group,bm,warps,shared,causal,False,
-        bool(token_heads),token_output,key_length if key_length != length else 0,
-        bool(aligned_buffers))
+    with jt.no_grad():
+        result = get_library_ops('hipblas').hipblas_triton_causal(
+            *inputs,path,name,length,heads,group,bm,warps,shared,causal,False,
+            bool(token_heads),token_output,key_length if key_length != length else 0,
+            bool(aligned_buffers))
     return _stop_grad_outputs(result.permute(0,2,1,3) if token_output else result)
 
 
@@ -466,28 +470,28 @@ def inference_gqa(query, key, value, enable_gqa=True, **kwargs):
 
 
 def fused_supported(q, k, v, **kwargs):
-    if jt.flags.no_grad:
+    if jt.flags.no_grad or not _output_requires_grad(q, k, v):
         return supported(q, k, v, **kwargs)
     from .triton_flash_training import supported as training_supported
     return training_supported(q, k, v, **kwargs)
 
 
 def fused(q, k, v, **kwargs):
-    if jt.flags.no_grad:
+    if jt.flags.no_grad or not _output_requires_grad(q, k, v):
         return inference(q, k, v, **kwargs)
     from .triton_flash_training import training
     return training(q, k, v, **kwargs)
 
 
 def fused_supported_gqa(q, k, v, enable_gqa=True, **kwargs):
-    if jt.flags.no_grad:
+    if jt.flags.no_grad or not _output_requires_grad(q, k, v):
         return supported_gqa(q, k, v, **kwargs)
     from .triton_flash_training import supported_gqa as training_supported
     return training_supported(q, k, v, **kwargs)
 
 
 def fused_gqa(q, k, v, enable_gqa=True, **kwargs):
-    if jt.flags.no_grad:
+    if jt.flags.no_grad or not _output_requires_grad(q, k, v):
         return inference_gqa(q, k, v, **kwargs)
     from .triton_flash_training import training_gqa
     return training_gqa(q, k, v, **kwargs)

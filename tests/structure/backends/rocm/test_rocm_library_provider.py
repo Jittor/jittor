@@ -266,7 +266,7 @@ def test_python_registration_is_narrow_and_uses_native_names(monkeypatch):
         ("rocm_batched_matmul", installer._supports_batched_matmul),
     ]
     assert calls[3][1]["dtypes"] == {"float32", "float16", "bfloat16"}
-    assert calls[4][1]["dtypes"] == {"float32", "float64", "int32", "int64"}
+    assert calls[4][1]["dtypes"] == {"float16", "bfloat16", "float32", "float64", "int32", "int64"}
     axis_dtypes = {'float16', 'bfloat16', 'float32', 'int8', 'uint8',
                    'int16', 'uint16', 'int32', 'uint32', 'int64', 'uint64'}
     assert all(entry[1]['dtypes'] == axis_dtypes for entry in calls[5:])
@@ -368,7 +368,7 @@ def test_inference_kernels_register_without_importing_tensor_implementations(mon
         'nn.adaptive_avg_pool2d', 'nn.avg_pool3d',
         'nn.resize', 'nn.interpolate.inference',
         'nn.full_reduce', 'nn.full_reduce', 'nn.axis_reduce', 'nn.spatial_mean',
-        'nn.fused_attention', 'nn.fused_attention_gqa',
+        'nn.fused_attention', 'nn.fused_attention_gqa', 'nn.memory_efficient_attention',
         'nn.fused_attention', 'nn.fused_attention_gqa',
         'tensor.concat', 'tensor.concat.strided_inference',
         'nn.hardswish', 'nn.hardsigmoid', 'nn.silu.inference',
@@ -378,13 +378,14 @@ def test_inference_kernels_register_without_importing_tensor_implementations(mon
         'nn.neox_rope_concat.inference',
         'nn.math_attention.training', 'nn.math_attention.inference',
         'rnn', 'linalg.svd_reduced', 'linalg_solve', 'linalg_inv', 'nn.gated_delta.decode.inference',
+        'nn.gated_delta.chunk',
         'linalg.solve_triangular', 'nn.rms_norm.inference',
         'nn.rms_norm.single_round.inference', 'nn.rms_norm.gated.inference',
         'nn.rms_norm.training', 'nn.rms_norm.single_round.training', 'nn.add_rms_norm.training',
         'nn.add_rms_norm.inference', 'nn.add_rms_norm.single_round.inference',
         'nn.rms_norm.weightless.inference', 'nn.multihead_rms_norm.inference',
         'tensor.gather', 'nn.softmax',
-        'nn.softmax', 'nn.cross_entropy.rows', 'conv2d',
+        'nn.softmax', 'nn.logsumexp', 'nn.cross_entropy.rows', 'conv2d',
         'conv2d', 'conv3d', 'conv_transpose2d', 'conv_transpose3d',
         'nn.group_norm.training', 'nn.group_norm', 'nn.group_norm', 'nn.group_norm', 'nn.layer_norm.inference',
         'nn.layer_norm.training', 'nn.add_layer_norm.amp_training',
@@ -396,14 +397,16 @@ def test_inference_kernels_register_without_importing_tensor_implementations(mon
                 'nn.gelu.inference': {'float16', 'bfloat16'},
                 'nn.gelu_and_mul.inference': {'float16', 'bfloat16'},
                 'nn.grad_norm.l2_squared': {'float32'},
-                'nn.full_reduce': {'float32'}, 'nn.axis_reduce': {'float32'},
+                'nn.full_reduce': {'float32'},
+                'nn.axis_reduce': {'float32', 'float16', 'bfloat16'},
                 'nn.spatial_mean': {'float16', 'bfloat16'}, 'nn.pool2d': {'float16', 'bfloat16'},
                 'nn.max_pool2d.torch_values': {'float16', 'bfloat16'},
                 'nn.rotary_embedding.inference': {'float32', 'float16', 'bfloat16', 'int32', 'int64'},
                 'nn.partial_rotary_embedding.inference': {'float32'},
                 'nn.cross_entropy.rows': {'float32', 'float16', 'bfloat16', 'int32', 'int64'},
                 'nn.fused_attention': {'float16', 'bfloat16'},
-                'nn.fused_attention_gqa': {'float16', 'bfloat16'}, 'rnn': {'float32'},
+                'nn.fused_attention_gqa': {'float16', 'bfloat16'},
+                'nn.memory_efficient_attention': {'float16', 'bfloat16'}, 'rnn': {'float32'},
                 'nn.math_attention.training': {'float32', 'float16', 'bfloat16', 'bool'},
                 'nn.math_attention.inference': {'float32', 'float16', 'bfloat16', 'bool'},
                 'linalg.solve_triangular': {'float32'}, 'linalg.cdist_l2.inference': {'float32', 'float64'},

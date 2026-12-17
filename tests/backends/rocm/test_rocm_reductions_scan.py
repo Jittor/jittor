@@ -1013,3 +1013,40 @@ def test_rocm_direct_heavy_grid_profile_loop_and_pool3d_check():
     jt.sync([y3, dx3], True)
     assert y3.location() == dx3.location() == 'device'
     np.testing.assert_allclose(dx3.numpy(), np.full(x3.shape, 0.125, dtype=np.float32))
+
+
+def test_rocm_bvm_and_wide_row_reduction_grads():
+    rng = np.random.default_rng(79)
+    # _WideSumRows + _WideMulSumRows (width > 8192)
+    a_np = rng.normal(scale=0.3, size=(4, 10240)).astype(np.float32)
+    b_np = rng.normal(scale=0.3, size=(4, 10240)).astype(np.float32)
+    dy_np = rng.normal(scale=0.5, size=(4,)).astype(np.float32)
+
+    a = jt.array(a_np).start_grad()
+    b = jt.array(b_np).start_grad()
+    ys = a.sum(dim=-1)
+    dxs = jt.grad((ys * jt.array(dy_np)).sum(), a)
+    ym = (a * b).sum(dim=-1)
+    da, db = jt.grad((ym * jt.array(dy_np)).sum(), [a, b])
+    jt.sync([ys, dxs, ym, da, db], True)
+    assert ys.location() == dxs.location() == ym.location() == da.location() == db.location() == 'device'
+    np.testing.assert_allclose(ys.numpy(), a_np.sum(axis=-1), rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(dxs.numpy(), np.broadcast_to(dy_np[:, None], a_np.shape), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(ym.numpy(), (a_np * b_np).sum(axis=-1), rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(da.numpy(), b_np * dy_np[:, None], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(db.numpy(), a_np * dy_np[:, None], rtol=1e-5, atol=1e-5)
+
+    # _BvmFp32: (vec.unsqueeze(-1) * mat).sum(dim=-2)
+    v_np = rng.normal(scale=0.5, size=(2, 4, 64)).astype(np.float32)
+    m_np = rng.normal(scale=0.5, size=(2, 4, 64, 64)).astype(np.float32)
+    dv_out = rng.normal(scale=0.5, size=(2, 4, 64)).astype(np.float32)
+    vec = jt.array(v_np).start_grad()
+    mat = jt.array(m_np).start_grad()
+    out = (vec.unsqueeze(-1) * mat).sum(dim=-2)
+    dvec, dmat = jt.grad((out * jt.array(dv_out)).sum(), [vec, mat])
+    jt.sync([out, dvec, dmat], True)
+    assert out.location() == dvec.location() == dmat.location() == 'device'
+    ref = (v_np[..., None] * m_np).sum(axis=-2)
+    np.testing.assert_allclose(out.numpy(), ref, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(dvec.numpy(), (m_np * dv_out[..., None, :]).sum(axis=-1), rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(dmat.numpy(), v_np[..., None] * dv_out[..., None, :], rtol=1e-4, atol=1e-4)

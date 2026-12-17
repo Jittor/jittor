@@ -5,6 +5,7 @@ import math
 
 import jittor as jt
 from jittor._core.dtypes import dtype_name
+from jittor._runtime.amp_context import torch_autocast_active
 from jittor._runtime.core_api import _output_requires_grad, _stop_grad_outputs
 
 from .rms_norm_training import _affine_contract, _forward, _residual_contract, _row_contract
@@ -18,7 +19,7 @@ def _supported(x, weight, epsilon, *, single_round):
     if dtype not in ('float32', 'float16', 'bfloat16') or (
             weight_dtype != dtype and not (single_round and weight_dtype == 'float32')):
         return False
-    if _output_requires_grad(x, weight) or jt.flags.amp_reg:
+    if _output_requires_grad(x, weight) or (jt.flags.amp_reg and not torch_autocast_active()):
         return False
     if not x.ndim or not 0 < x.shape[-1] <= 8192:
         return False
@@ -39,8 +40,9 @@ def supports_single_round(x, weight, epsilon=1e-6, weight_offset=0.0):
             and x._storage_is_contiguous() and weight._storage_is_contiguous())
 
 
-def supports_gated(x, weight, gate, epsilon=1e-6):
-    return (_supported(x, weight, epsilon, single_round=False)
+def supports_gated(x, weight, gate, epsilon=1e-6, single_round=False):
+    return (type(single_round) is bool
+            and _supported(x, weight, epsilon, single_round=single_round)
             and isinstance(gate, jt.Var) and gate.shape == x.shape
             and dtype_name(gate.dtype) in (dtype_name(x.dtype), 'float32')
             and not _output_requires_grad(gate)
@@ -55,8 +57,14 @@ def _source(width, threads, epsilon, single_round, weight_offset, gated=False):
     affine = 'float(weight[i])' if weight_offset == 0.0 else '(1.0f + float(weight[i]))'
     finish = 'y[index] = out0_type(normalized * ' + affine + ');'
     if gated:
-        # Round the affine product before applying the FP32 SiLU gate.
-        finish = """const float scaled = float(in0_type(float(weight[i]) * normalized));
+        if single_round:
+            finish = """const float scaled = float(weight[i]) * normalized;
+            const float g = float(gate[index]);
+            const float silu = g * (1.0f / (1.0f + expf(-g)));
+            y[index] = out0_type(scaled * silu);"""
+        else:
+            # Round the affine product before applying the FP32 SiLU gate.
+            finish = """const float scaled = float(in0_type(float(weight[i]) * normalized));
             const float g = float(gate[index]);
             const float silu = g * (1.0f / (1.0f + expf(-g)));
             y[index] = out0_type(scaled * silu);"""
@@ -412,10 +420,10 @@ def rms_norm_single_round(x, weight, epsilon=1e-6, weight_offset=0.0):
     return _rms_norm(x, weight, epsilon, single_round=True, weight_offset=weight_offset)
 
 
-def rms_norm_gated(x, weight, gate, epsilon=1e-6):
-    if not supports_gated(x, weight, gate, epsilon):
+def rms_norm_gated(x, weight, gate, epsilon=1e-6, single_round=False):
+    if not supports_gated(x, weight, gate, epsilon, single_round=single_round):
         return None
-    return _rms_norm(x, weight, epsilon, single_round=False, weight_offset=0.0, gate=gate)
+    return _rms_norm(x, weight, epsilon, single_round=single_round, weight_offset=0.0, gate=gate)
 
 
 def _rms_norm(x, weight, epsilon, *, single_round, weight_offset, gate=None):
@@ -437,18 +445,21 @@ def rms_norm_weightless(x, epsilon=1e-6):
     return _stop_grad_outputs(_forward(x, None, None, None, epsilon)[0])
 
 
-def supports_add(x, residual, weight, epsilon=1e-6):
-    return (_row_contract(x, epsilon) and _residual_contract(x, residual)
+def supports_add(x, residual, weight, epsilon=1e-6, weight_offset=0.0):
+    return (type(weight_offset) in (int, float) and weight_offset in (0.0, 1.0)
+            and _row_contract(x, epsilon) and _residual_contract(x, residual)
             and not _output_requires_grad(x, residual, weight)
             and (weight is None or _affine_contract(x, weight, (dtype_name(x.dtype),))))
 
 
-def add_rms_norm(x, residual, weight, epsilon=1e-6):
-    return _stop_grad_outputs(_forward(x, weight, None, residual, epsilon, round_norm=True))
+def add_rms_norm(x, residual, weight, epsilon=1e-6, weight_offset=0.0):
+    return _stop_grad_outputs(_forward(x, weight, None, residual, epsilon,
+                                       round_norm=True, one_plus=(weight_offset == 1.0)))
 
 
-def add_rms_norm_single_round(x, residual, weight, epsilon=1e-6):
-    return _stop_grad_outputs(_forward(x, weight, None, residual, epsilon))
+def add_rms_norm_single_round(x, residual, weight, epsilon=1e-6, weight_offset=0.0):
+    return _stop_grad_outputs(_forward(x, weight, None, residual, epsilon,
+                                       one_plus=(weight_offset == 1.0)))
 
 
 def supports_multihead(x, weight, scale=None, min_norm=1e-12):
