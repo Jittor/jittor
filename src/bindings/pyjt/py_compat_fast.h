@@ -225,6 +225,14 @@ PyObject* fast_silu(PyObject* x);
 // @pyjt(_pending_cuda_code_is)
 bool pending_cuda_code_is(VarHolder* value, const string& source, const string& header);
 
+// @pyjt(_pending_cuda_code_data_eq)
+bool pending_cuda_code_data_eq(VarHolder* value, const string& key, int64 expected);
+
+// Native HIP device properties query using named hipDeviceProp_t fields and
+// hipDeviceAttribute_t enums (returns None on non-ROCm builds).
+// @pyjt(_rocm_device_properties)
+PyObject* rocm_device_properties(int device);
+
 // Read the host-known numeric value of a pending 1-element ArrayOp (optionally
 // wrapped by clone/broadcast_to/cast) without syncing or recording a host read.
 // Returns None if the value is not a known host literal.

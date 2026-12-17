@@ -272,60 +272,6 @@ if (B > 0) {
 }
 '''
 
-_BVM_DA_SRC = r'''
-__global__ __launch_bounds__(64) static void hip_bvm_fp32_da(
-        const float* __restrict__ dy, const float* __restrict__ b, float* __restrict__ da,
-        int B, int R, int C) {
-    const int n = blockIdx.x;
-    const int r = threadIdx.x;
-    __shared__ float sdy[64];
-    if (r < C) sdy[r] = dy[(long long)n * C + r];
-    __syncthreads();
-    if (r < R) {
-        const float* br = b + ((long long)n * R + r) * C;
-        float acc = 0.0f;
-        for (int c = 0; c < C; ++c)
-            acc = fmaf(br[c], sdy[c], acc);
-        da[(long long)n * R + r] = acc;
-    }
-}
-const int R = in1->shape[in1->shape.size() - 2];
-const int C = in1->shape[in1->shape.size() - 1];
-const int B = (int)(in1->num / ((long long)R * C));
-if (B > 0) {
-    hip_bvm_fp32_da<<<B, 64>>>(in0_p, in1_p, out0_p, B, R, C);
-    CHECK(hipGetLastError() == hipSuccess);
-}
-'''
-
-_BVM_DB_SRC = r'''
-__global__ __launch_bounds__(256) static void hip_bvm_fp32_db(
-        const float* __restrict__ a, const float* __restrict__ dy, float* __restrict__ db,
-        int B, int R, int C) {
-    const int n = blockIdx.x;
-    const int tid = threadIdx.x;
-    __shared__ float sa[64];
-    __shared__ float sdy[64];
-    if (tid < R) sa[tid] = a[(long long)n * R + tid];
-    if (tid < C) sdy[tid] = dy[(long long)n * C + tid];
-    __syncthreads();
-    const int rc = R * C;
-    float* dst = db + (long long)n * rc;
-    for (int idx = tid; idx < rc; idx += 256) {
-        const int r = idx / C;
-        const int c = idx - r * C;
-        dst[idx] = sa[r] * sdy[c];
-    }
-}
-const int R = out0->shape[out0->shape.size() - 2];
-const int C = out0->shape[out0->shape.size() - 1];
-const int B = (int)(out0->num / ((long long)R * C));
-if (B > 0) {
-    hip_bvm_fp32_db<<<B, 256>>>(in0_p, in1_p, out0_p, B, R, C);
-    CHECK(hipGetLastError() == hipSuccess);
-}
-'''
-
 
 def _bvm_match(x, axes, mean, keepdim):
     if (not isinstance(x, jt.Var) or x.is_finished or x.ndim < 3
@@ -374,32 +320,26 @@ def _bvm_match(x, axes, mean, keepdim):
 
 
 class _BvmFp32(jt.Function):
-    def __init__(self, out_shape):
+    # Preserve the pending product x as the logical tape input so intermediate
+    # gradients (e.g. jt.grad(loss, a * b)) and hooks stay connected while the
+    # forward executes directly on (vec, mat) without materializing x.
+    def __init__(self, out_shape, vec, mat):
         self.out_shape = out_shape
+        self.operands = (vec, mat)
 
-    def execute(self, vec, mat):
-        self.saved = (vec, mat)
+    def execute(self, x):
+        vec, mat = self.operands
+        del self.operands
+        self.x_shape = tuple(int(d) for d in x.shape)
+        self.kept_shape = self.x_shape[:-2] + (1, self.x_shape[-1])
         return jt.code(self.out_shape, 'float32', [vec, mat],
                        cuda_header='#include <hip/hip_runtime.h>',
                        cuda_src=_BVM_FWD_SRC, backend='rocm')
 
     def grad(self, dy):
-        vec, mat = self.saved
         if dtype_name(dy.dtype) != 'float32':
             dy = dy.float32()
-        da = None
-        db = None
-        if not vec.is_stop_grad():
-            da = jt.code(vec.shape, 'float32', [dy, mat],
-                         cuda_header='#include <hip/hip_runtime.h>',
-                         cuda_src=_BVM_DA_SRC, backend='rocm')
-            da._set_first_order_only()
-        if not mat.is_stop_grad():
-            db = jt.code(mat.shape, 'float32', [vec, dy],
-                         cuda_header='#include <hip/hip_runtime.h>',
-                         cuda_src=_BVM_DB_SRC, backend='rocm')
-            db._set_first_order_only()
-        return da, db
+        return dy.reshape(self.kept_shape).broadcast(self.x_shape)
 
 
 _WIDE_ROW_HEADER = r'''
@@ -423,6 +363,7 @@ __device__ __forceinline__ static float wide_red_block_sum(float v) {
         for (int d = num_waves / 2; d; d >>= 1)
             v += __shfl_down(v, d);
     }
+    __syncthreads();
     return v;
 }
 
@@ -457,44 +398,10 @@ __global__ __launch_bounds__(256) static void hip_wide_mul_sum_rows_kernel(
             Pack va = *reinterpret_cast<const Pack*>(pa + col);
             Pack vb = *reinterpret_cast<const Pack*>(pb + col);
             #pragma unroll
-            for (int k = 0; k < N; ++k) acc = fmaf(float(va.value[k]), float(vb.value[k]), acc);
+            for (int k = 0; k < N; ++k) acc += float(T(float(va.value[k]) * float(vb.value[k])));
         }
         acc = wide_red_block_sum(acc);
         if (threadIdx.x == 0) y[row] = O(acc);
-    }
-}
-
-template<class T, class DY, int N, bool NeedA, bool NeedB>
-__global__ __launch_bounds__(256) static void hip_wide_mul_sum_bwd_kernel(
-        const T* __restrict__ a, const T* __restrict__ b, const DY* __restrict__ dy,
-        T* __restrict__ da, T* __restrict__ db,
-        uint32_t blocks, uint32_t width, uint32_t tiles) {
-    using Pack = WideRedPack<T, N>;
-    for (uint32_t block = blockIdx.x; block < blocks; block += gridDim.x) {
-        const uint32_t row = block / tiles;
-        const uint32_t start = (block - row * tiles) * 2048 + threadIdx.x * N;
-        const float g = float(dy[row]);
-        const int64_t base = int64_t(row) * width;
-        #pragma unroll
-        for (int i = 0; i < 8 / N; ++i) {
-            const uint32_t col = start + 256 * i * N;
-            if (col < width) {
-                if (NeedA) {
-                    Pack vb = *reinterpret_cast<const Pack*>(b + base + col);
-                    Pack out_a;
-                    #pragma unroll
-                    for (int k = 0; k < N; ++k) out_a.value[k] = T(g * float(vb.value[k]));
-                    *reinterpret_cast<Pack*>(da + base + col) = out_a;
-                }
-                if (NeedB) {
-                    Pack va = *reinterpret_cast<const Pack*>(a + base + col);
-                    Pack out_b;
-                    #pragma unroll
-                    for (int k = 0; k < N; ++k) out_b.value[k] = T(g * float(va.value[k]));
-                    *reinterpret_cast<Pack*>(db + base + col) = out_b;
-                }
-            }
-        }
     }
 }
 
@@ -569,30 +476,6 @@ if (rows > 0) {
 '''
 
 
-def _wide_mul_sum_bwd_src(need_a, need_b):
-    outs = 'out0_p, out1_p' if (need_a and need_b) else ('out0_p, (in0_type*)nullptr' if need_a else '(in0_type*)nullptr, out0_p')
-    align = 'reinterpret_cast<uintptr_t>(in0_p) | reinterpret_cast<uintptr_t>(in1_p) | reinterpret_cast<uintptr_t>(out0_p)'
-    if need_a and need_b:
-        align += ' | reinterpret_cast<uintptr_t>(out1_p)'
-    return r'''
-const uint32_t width = in0->shape[in0->shape.size() - 1];
-const uint32_t rows = uint32_t(in0->num / width);
-const uint32_t tiles = (width + 2047u) / 2048u;
-const uint32_t blocks = rows * tiles;
-const uint32_t grid = std::min<uint32_t>(blocks, 65535);
-constexpr int pack = sizeof(in0_type) == 2 ? 8 : 4;
-if (blocks > 0) {
-    if (width %% pack == 0 && ((%(align)s) & (pack * sizeof(in0_type) - 1)) == 0)
-        hip_wide_mul_sum_bwd_kernel<in0_type, in2_type, pack, %(na)s, %(nb)s><<<grid, 256>>>(
-            in0_p, in1_p, in2_p, %(outs)s, blocks, width, tiles);
-    else
-        hip_wide_mul_sum_bwd_kernel<in0_type, in2_type, 1, %(na)s, %(nb)s><<<grid, 256>>>(
-            in0_p, in1_p, in2_p, %(outs)s, blocks, width, tiles);
-    CHECK(hipGetLastError() == hipSuccess);
-}
-''' % dict(align=align, na='true' if need_a else 'false', nb='true' if need_b else 'false', outs=outs)
-
-
 _WIDE_DTYPES = ('float32', 'bfloat16', 'float16')
 
 
@@ -636,39 +519,29 @@ def _wide_last_axis_match(x, axes, mean, keepdim):
 
 
 class _WideMulSumRows(jt.Function):
-    def __init__(self, out_shape, dt):
+    # Preserve the pending product x as the logical tape input so intermediate
+    # gradients (jt.grad(loss, a * b)) and hooks stay connected while the
+    # forward reads (a, b) directly without materializing x.
+    def __init__(self, out_shape, dt, a, b):
         self.out_shape = out_shape
         self.dt = dt
+        self.operands = (a, b)
 
-    def execute(self, a, b):
+    def execute(self, x):
+        a, b = self.operands
+        del self.operands
+        self.x_shape = tuple(int(d) for d in x.shape)
         ac = a if a._storage_is_contiguous() else a.contiguous()
         bc = b if b._storage_is_contiguous() else b.contiguous()
-        self.saved = (ac, bc)
         return jt.code(self.out_shape, self.dt, [ac, bc], backend='rocm',
                        cuda_header=_WIDE_ROW_HEADER, cuda_src=_WIDE_MUL_SUM_SRC)
 
     def grad(self, dy):
-        a, b = self.saved
-        need_a = not a.is_stop_grad()
-        need_b = not b.is_stop_grad()
-        if not need_a and not need_b:
-            return None, None
         dy_c = dy if dy._storage_is_contiguous() else dy.contiguous()
-        if need_a and need_b:
-            da, db = jt.code([a.shape, b.shape], [self.dt, self.dt], [a, b, dy_c], backend='rocm',
-                             cuda_header=_WIDE_ROW_HEADER, cuda_src=_wide_mul_sum_bwd_src(True, True))
-            da._set_first_order_only()
-            db._set_first_order_only()
-            return da, db
-        if need_a:
-            da = jt.code(a.shape, self.dt, [a, b, dy_c], backend='rocm',
-                         cuda_header=_WIDE_ROW_HEADER, cuda_src=_wide_mul_sum_bwd_src(True, False))
-            da._set_first_order_only()
-            return da, None
-        db = jt.code(b.shape, self.dt, [a, b, dy_c], backend='rocm',
-                     cuda_header=_WIDE_ROW_HEADER, cuda_src=_wide_mul_sum_bwd_src(False, True))
-        db._set_first_order_only()
-        return None, db
+        dx = jt.code(self.x_shape, self.dt, [dy_c], backend='rocm',
+                     cuda_header=_WIDE_ROW_HEADER, cuda_src=_WIDE_SUM_BWD_SRC % dict(scale='1.0f'))
+        dx._set_first_order_only()
+        return dx
 
 
 class _WideSumRows(jt.Function):
@@ -775,7 +648,7 @@ def axis_reduce(x, axes, mean=False, keepdim=False):
                 return _stop_grad_outputs(
                     jt.code(out_shape, dt, [ac, bc], backend='rocm',
                             cuda_header=_WIDE_ROW_HEADER, cuda_src=_WIDE_MUL_SUM_SRC))
-            return _WideMulSumRows(out_shape, dt)(a, b)
+            return _WideMulSumRows(out_shape, dt, a, b)(x)
         if not _output_requires_grad(x):
             scale = 'float(1.0 / width)' if is_mean else '1.0f'
             return _stop_grad_outputs(
@@ -790,7 +663,7 @@ def axis_reduce(x, axes, mean=False, keepdim=False):
                 jt.code(out_shape, 'float32', [vec, mat],
                         cuda_header='#include <hip/hip_runtime.h>',
                         cuda_src=_BVM_FWD_SRC, backend='rocm'))
-        return _BvmFp32(out_shape)(vec, mat)
+        return _BvmFp32(out_shape, vec, mat)(x)
     geom=_geometry(x,axes,mean,keepdim)
     if geom is None:
         return None

@@ -229,6 +229,8 @@ def _try_captured_indexed_store(self, slices, value):
     if getattr(self, '_torch_data_owner', None) is not None:
         return False
     parts = slices if isinstance(slices, tuple) else (slices,)
+    if len(parts) > self.ndim:
+        return False
     indices, axes = [], []
     for axis, part in enumerate(parts):
         if isinstance(part, _NativeVar):

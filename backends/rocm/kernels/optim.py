@@ -60,6 +60,8 @@ def _adamw_live_header(step, lr, betas, decay, eps):
 
 def fused_adamw_updates(entries, lr, beta1, beta2, weight_decay, eps):
     """Return the three updated tensors for each entry in input order."""
+    from jittor._core.var import device_scope_like
+    from jittor.optim.base import _effective_device
     live = False
     if isinstance(lr, jt.Var):
         from jittor._core.dtypes import dtype_name
@@ -72,21 +74,29 @@ def fused_adamw_updates(entries, lr, beta1, beta2, weight_decay, eps):
     buckets = {}
     results = [None] * len(entries)
     for index, entry in enumerate(entries):
-        buckets.setdefault(0 if live else int(entry[4]) + 1, []).append(index)
-    for step, indices in buckets.items():
-        header = lr if live else jt.array(
-            _adamw_live_header(step, rate, (beta1, beta2), decay, eps), dtype="float32").stop_grad()
-        for start in range(0, len(indices), _MAX_ENTRIES):
-            batch = indices[start:start + _MAX_ENTRIES]
-            count = len(batch)
-            out = jt.fused_adamw(
-                [entries[i][0] for i in batch],
-                [_dense(entries[i][1]) for i in batch],
-                [_dense(entries[i][2]) for i in batch],
-                [_dense(entries[i][3]) for i in batch],
-                header, rate, beta1, beta2, decay, eps)
-            for pos, index in enumerate(batch):
-                results[index] = (out[pos], out[count + pos], out[2 * count + pos])
+        dev_key = _effective_device(entry[0])
+        buckets.setdefault((dev_key, 0 if live else int(entry[4]) + 1), []).append(index)
+    for (dev_key, step), indices in buckets.items():
+        with device_scope_like(entries[indices[0]][0]):
+            if live:
+                header = (lr.to_device(dev_key)
+                          if dev_key >= 0 and int(getattr(lr, "device_id", -1)) != dev_key
+                          else lr)
+            else:
+                header = jt.array(
+                    _adamw_live_header(step, rate, (beta1, beta2), decay, eps),
+                    dtype="float32").stop_grad()
+            for start in range(0, len(indices), _MAX_ENTRIES):
+                batch = indices[start:start + _MAX_ENTRIES]
+                count = len(batch)
+                out = jt.fused_adamw(
+                    [entries[i][0] for i in batch],
+                    [_dense(entries[i][1]) for i in batch],
+                    [_dense(entries[i][2]) for i in batch],
+                    [_dense(entries[i][3]) for i in batch],
+                    header, rate, beta1, beta2, decay, eps)
+                for pos, index in enumerate(batch):
+                    results[index] = (out[pos], out[count + pos], out[2 * count + pos])
     return results
 
 

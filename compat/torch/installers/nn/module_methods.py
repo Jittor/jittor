@@ -317,37 +317,30 @@ _leaves_published = weakref.WeakSet()
 _published_ids = set()
 
 
-_VERIFIED_CHUNK_GDN = {}
+_VERIFIED_CHUNK_GDN = weakref.WeakKeyDictionary()
 _CHUNK_GDN_REQUIRED_NAMES = frozenset((
     "l2norm", "pad", "triu", "cumsum", "tril", "masked_fill", "eye", "zeros_like", "zeros",
 ))
+_CHUNK_GDN_PARAM_NAMES = (
+    "query", "key", "value", "g", "beta", "chunk_size",
+    "initial_state", "output_final_state", "use_qk_l2norm_in_kernel",
+)
+_CHUNK_GDN_DEFAULTS = (64, None, False, False)
 
 
-def _maybe_bind_chunk_gated_delta_rule(self):
-    fn = self.__dict__.get("chunk_gated_delta_rule")
-    if fn is None or getattr(fn, "_jittor_chunk_gdn_wrapped", False):
-        return
-    matched = _VERIFIED_CHUNK_GDN.get(fn)
-    if matched is None:
-        code = getattr(fn, "__code__", None)
-        matched = (
-            callable(fn)
-            and getattr(fn, "__name__", None) == "torch_chunk_gated_delta_rule"
-            and code is not None
-            and code.co_varnames[:9] == (
-                "query", "key", "value", "g", "beta", "chunk_size",
-                "initial_state", "output_final_state", "use_qk_l2norm_in_kernel",
-            )
-            and _CHUNK_GDN_REQUIRED_NAMES.issubset(code.co_names)
-        )
-        _VERIFIED_CHUNK_GDN[fn] = matched
-    if not matched:
-        return
-    from jittor._runtime.dispatch import try_dispatch as _try_dispatch
+class _ChunkGdnDispatch:
+    """Top-level picklable transient dispatcher for verified chunk_gated_delta_rule."""
 
-    def _chunk_gdn_dispatch(query, key, value, g, beta, chunk_size=64,
-                            initial_state=None, output_final_state=False,
-                            use_qk_l2norm_in_kernel=False, **kwargs):
+    __slots__ = ("_fn", "__wrapped__")
+
+    def __init__(self, fn):
+        self._fn = fn
+        self.__wrapped__ = fn
+
+    def __call__(self, query, key, value, g, beta, chunk_size=64,
+                 initial_state=None, output_final_state=False,
+                 use_qk_l2norm_in_kernel=False, **kwargs):
+        from jittor._runtime.dispatch import try_dispatch as _try_dispatch
         res = _try_dispatch(
             "nn.gated_delta.chunk",
             query, key, value, g, beta, chunk_size,
@@ -355,14 +348,41 @@ def _maybe_bind_chunk_gated_delta_rule(self):
         )
         if res is not None:
             return res
-        return fn(
+        return self._fn(
             query, key, value, g, beta, chunk_size=chunk_size,
             initial_state=initial_state, output_final_state=output_final_state,
             use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel, **kwargs
         )
 
-    _chunk_gdn_dispatch._jittor_chunk_gdn_wrapped = True
-    self.__dict__["chunk_gated_delta_rule"] = _chunk_gdn_dispatch
+    def __reduce__(self):
+        return (_unwrap_chunk_gdn, (self._fn,))
+
+
+def _unwrap_chunk_gdn(fn):
+    return fn
+
+
+def _verified_chunk_gated_delta_rule(fn):
+    if type(fn) is not _types.FunctionType:
+        return False
+    matched = _VERIFIED_CHUNK_GDN.get(fn)
+    if matched is not None:
+        return matched
+    code = fn.__code__
+    from ...context import get_install_context
+    torch_ns = get_install_context(jt).target_namespace
+    matched = (
+        fn.__name__ == "torch_chunk_gated_delta_rule"
+        and code.co_argcount == 9
+        and code.co_kwonlyargcount == 0
+        and code.co_varnames[:9] == _CHUNK_GDN_PARAM_NAMES
+        and fn.__defaults__ == _CHUNK_GDN_DEFAULTS
+        and fn.__kwdefaults__ is None
+        and _CHUNK_GDN_REQUIRED_NAMES.issubset(code.co_names)
+        and (torch_ns is not None and fn.__globals__.get("torch") is torch_ns)
+    )
+    _VERIFIED_CHUNK_GDN[fn] = matched
+    return matched
 
 
 def _dispatch_module_call(self, *args, **kwargs):
@@ -378,11 +398,20 @@ def _dispatch_module_call(self, *args, **kwargs):
     inst_fwd = self.__dict__.get("forward", None)
     if inst_fwd is not None and callable(inst_fwd):
         return inst_fwd(*args, **kwargs)
-    if "chunk_gated_delta_rule" in self.__dict__:
-        _maybe_bind_chunk_gated_delta_rule(self)
     rms_norm = _standard_rms_norm(self, args, kwargs)
     if rms_norm is not None:
         return rms_norm
+    gdn_fn = self.__dict__.get("chunk_gated_delta_rule")
+    if gdn_fn is not None and _verified_chunk_gated_delta_rule(gdn_fn):
+        proxy = _ChunkGdnDispatch(gdn_fn)
+        self.__dict__["chunk_gated_delta_rule"] = proxy
+        try:
+            if _prefer_forward(type(self)):
+                return type(self).forward(self, *args, **kwargs)
+            return _ORIG_MODULE_DISPATCH_CALL(self, *args, **kwargs)
+        finally:
+            if self.__dict__.get("chunk_gated_delta_rule") is proxy:
+                self.__dict__["chunk_gated_delta_rule"] = gdn_fn
     if _prefer_forward(type(self)):
         return type(self).forward(self, *args, **kwargs)
     return _ORIG_MODULE_DISPATCH_CALL(self, *args, **kwargs)

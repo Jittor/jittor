@@ -448,29 +448,35 @@ class _Driver:
         self.warp_size = 64
         self.max_shared_memory = 65536
         self.l2_cache_bytes = 8 * 1024 * 1024
-        try:
-            self._sig(lib.hipDeviceGetAttribute, [ctypes.POINTER(c_i), c_i, c_i])
-            val = c_i(0)
-            # hipDeviceAttributeWarpSize = 87, hipDeviceAttributeMaxSharedMemoryPerBlock = 47,
-            # hipDeviceAttributeL2CacheSize = 26
-            if lib.hipDeviceGetAttribute(ctypes.byref(val), 87, self.ordinal) == 0 and val.value in (32, 64):
-                self.warp_size = int(val.value)
-            if lib.hipDeviceGetAttribute(ctypes.byref(val), 47, self.ordinal) == 0 and val.value > 0:
-                self.max_shared_memory = int(val.value)
-            if lib.hipDeviceGetAttribute(ctypes.byref(val), 26, self.ordinal) == 0 and val.value > 0:
-                self.l2_cache_bytes = int(val.value)
-        except (AttributeError, OSError) as exc:
-            swallowed("triton/backend.py _init_rocm hipDeviceGetAttribute", exc)
         queried_arch = ""
+        queried_name = ""
         try:
-            prop_buf = ctypes.create_string_buffer(4096)
-            if lib.hipGetDeviceProperties(prop_buf, self.ordinal) == 0:
-                import re as _re
-                m = _re.search(rb"gfx[0-9a-fA-F]{3,4}[a-zA-Z0-9:+-]*", prop_buf.raw)
-                if m is not None:
-                    queried_arch = m.group(0).decode("ascii", "ignore")
-        except (AttributeError, OSError) as exc:
-            swallowed("triton/backend.py _init_rocm hipGetDeviceProperties", exc)
+            native_props_fn = getattr(_get_jt().core, "_rocm_device_properties", None)
+            rprops = native_props_fn(self.ordinal) if native_props_fn is not None else None
+            if isinstance(rprops, dict):
+                ws = int(rprops.get("warp_size", 0))
+                if ws in (32, 64):
+                    self.warp_size = ws
+                smem = int(rprops.get("shared_memory_per_block", 0))
+                if smem > 0:
+                    self.max_shared_memory = smem
+                l2 = int(rprops.get("l2_cache_size", 0))
+                if l2 > 0:
+                    self.l2_cache_bytes = l2
+                queried_arch = str(rprops.get("gcn_arch_name") or "").strip()
+                queried_name = str(rprops.get("name") or "").strip()
+        except EXPECTED as exc:
+            swallowed("triton/backend.py _init_rocm _rocm_device_properties", exc)
+        if not queried_arch:
+            try:
+                prop_buf = ctypes.create_string_buffer(4096)
+                if lib.hipGetDeviceProperties(prop_buf, self.ordinal) == 0:
+                    import re as _re
+                    m = _re.search(rb"gfx[0-9a-fA-F]{3,4}[a-zA-Z0-9:+-]*", prop_buf.raw)
+                    if m is not None:
+                        queried_arch = m.group(0).decode("ascii", "ignore")
+            except (AttributeError, OSError) as exc:
+                swallowed("triton/backend.py _init_rocm hipGetDeviceProperties", exc)
         env_arch = (os.environ.get("AMDGPU_TARGETS")
                     or os.environ.get("PYTORCH_ROCM_ARCH")
                     or os.environ.get("JT_ROCM_ARCH")
@@ -479,15 +485,18 @@ class _Driver:
                      or env_arch.replace(";", ",").split(",")[0].strip()
                      or "gfx928")
         self.target_backend = "hcu" if _ilu.find_spec("triton.backends.hcu") is not None else "hip"
-        name_buf = ctypes.create_string_buffer(256)
-        try:
-            if lib.hipDeviceGetName(name_buf, 256, self.ordinal) == 0:
-                self.device_name = name_buf.value.decode("utf-8", "replace").strip() or self.arch
-            else:
+        if queried_name:
+            self.device_name = queried_name
+        else:
+            name_buf = ctypes.create_string_buffer(256)
+            try:
+                if lib.hipDeviceGetName(name_buf, 256, self.ordinal) == 0:
+                    self.device_name = name_buf.value.decode("utf-8", "replace").strip() or self.arch
+                else:
+                    self.device_name = self.arch
+            except EXPECTED as exc:
+                swallowed("triton/backend.py hipDeviceGetName", exc)
                 self.device_name = self.arch
-        except EXPECTED as exc:
-            swallowed("triton/backend.py hipDeviceGetName", exc)
-            self.device_name = self.arch
         self._l2_buf = 0
         self._l2_buf_bytes = 0
         self._modules = {}
@@ -2192,10 +2201,14 @@ def _try_graph_node_launch(jitfn, args, kwargs, grid, _resolved=None):
         if m not in python_signature.parameters:
             kw.pop(m, None)
 
-    try:
-        bound_arguments = bind_arguments(jitfn, python_signature, args, kw)
-    except TypeError:
-        return False
+    pre_bound = _resolved.get("bound_arguments") if _resolved is not None else None
+    if pre_bound is not None:
+        bound_arguments = dict(pre_bound)
+    else:
+        try:
+            bound_arguments = bind_arguments(jitfn, python_signature, args, kw)
+        except TypeError:
+            return False
 
     if callable(grid):
         meta = {"num_warps": options.get("num_warps", 4),
@@ -2288,7 +2301,7 @@ def _try_graph_node_launch(jitfn, args, kwargs, grid, _resolved=None):
     if not saw_var or launch_dev is None:
         return False
 
-    rt = None if _IS_ROCM_BACKEND else _ambient_runtime()
+    rt = _ambient_runtime()
     before = _current_device(rt)
     try:
         drv = _Driver.get(launch_dev)
@@ -2383,14 +2396,15 @@ def _try_graph_node_launch(jitfn, args, kwargs, grid, _resolved=None):
         drv.check_shared_memory(info["shared"])
         func = drv.get_function(info["cubin"], info["name"])
         drv.ensure_dynamic_shared(func, info["shared"])
-        if drv.is_rocm:
+        is_rocm_drv = bool(getattr(drv, "is_rocm", False))
+        if is_rocm_drv:
             launcher = int(ctypes.cast(drv.lib.hipModuleLaunchKernel, ctypes.c_void_p).value)
             ctx_val = 0
-            warp_size = 64
+            warp_size = int(getattr(drv, "warp_size", 64))
         else:
             launcher = int(ctypes.cast(drv.lib.cuLaunchKernel, ctypes.c_void_p).value)
             ctx_val = int(drv.ctx.value)
-            warp_size = 32
+            warp_size = int(getattr(drv, "warp_size", 32))
         launch_flags = 1 if info.get("launch_cooperative_grid") else 0
         launch_config = (
             int(func.value), launcher, ctx_val,
@@ -2492,17 +2506,38 @@ def _const_key_fast(v):
 
 
 def _get_kernel_meta(jitfn):
-    kid = id(jitfn)
-    cached = _KERNEL_META_CACHE.get(kid)
-    if cached is not None and cached[0] is jitfn:
-        return cached
     import inspect
-    fn = getattr(jitfn, "fn", jitfn)
-    py_sig = getattr(jitfn, "signature", None)
-    if not isinstance(py_sig, inspect.Signature):
-        py_sig = inspect.signature(fn)
+    raw_sig = getattr(jitfn, "signature", None)
+    has_canonical_sig = isinstance(raw_sig, inspect.Signature)
     params = getattr(jitfn, "params", None)
     has_pack_args = hasattr(jitfn, "_pack_args")
+    params_key = None
+    if params:
+        params_key = (
+            has_pack_args,
+            tuple(
+                (
+                    p.name,
+                    bool(getattr(p, "is_constexpr", False)),
+                    getattr(p, "annotation_type", None),
+                    bool(getattr(p, "do_not_specialize", False)),
+                    bool(getattr(p, "do_not_specialize_on_alignment", False)),
+                )
+                for p in params
+            ),
+        )
+    kid = id(jitfn)
+    if has_canonical_sig:
+        cached = _KERNEL_META_CACHE.get(kid)
+        if (cached is not None
+                and cached[0] is jitfn
+                and cached[1] is raw_sig
+                and cached[5] == params_key):
+            return cached
+        py_sig = raw_sig
+    else:
+        fn = getattr(jitfn, "fn", jitfn)
+        py_sig = inspect.signature(fn)
     param_specs = []
     if params:
         for idx, p in enumerate(params):
@@ -2543,11 +2578,12 @@ def _get_kernel_meta(jitfn):
         ns = {"_defaults": defaults}
         exec(compile(src, "<jittor-triton-tuple-binder>", "exec"), ns)
         tuple_binder = ns["_bind_t"]
-    meta = (jitfn, py_sig, tuple(param_specs), param_names_set, tuple_binder)
-    with _ROCM_FAST_CACHE_LOCK:
-        if len(_KERNEL_META_CACHE) >= 4096:
-            _KERNEL_META_CACHE.clear()
-        _KERNEL_META_CACHE[kid] = meta
+    meta = (jitfn, py_sig, tuple(param_specs), param_names_set, tuple_binder, params_key)
+    if has_canonical_sig:
+        with _ROCM_FAST_CACHE_LOCK:
+            if len(_KERNEL_META_CACHE) >= 4096:
+                _KERNEL_META_CACHE.clear()
+            _KERNEL_META_CACHE[kid] = meta
     return meta
 
 
@@ -2583,7 +2619,7 @@ def _try_rocm_fast_run(jitfn, args, kwargs, grid, *, _skip_cap_check=False, _res
         if getattr(cs, "stack", None) or gcap() or _JT_STATE_CAPTURE_ACTIVE():
             return False
 
-    _owner, py_sig, param_specs, param_names_set, tuple_binder = _get_kernel_meta(jitfn)
+    _owner, py_sig, param_specs, param_names_set, tuple_binder, _pk = _get_kernel_meta(jitfn)
     if tuple_binder is None:
         return False
 
@@ -2644,6 +2680,9 @@ def _try_rocm_fast_run(jitfn, args, kwargs, grid, *, _skip_cap_check=False, _res
         bound_vals = tuple(meta_d[spec[1]] for spec in param_specs)
         if _resolved is not None:
             _resolved["grid"] = grid
+            _resolved["bound_arguments"] = {
+                spec[1]: v for spec, v in zip(param_specs, bound_vals)
+            }
 
     tg = type(grid)
     if tg is tuple:
@@ -2815,53 +2854,53 @@ def _try_rocm_fast_run(jitfn, args, kwargs, grid, *, _skip_cap_check=False, _res
     drv = _Driver._insts.get(launch_dev)
     if drv is None:
         drv = _Driver.get(launch_dev)
-    if entry is not None and entry[0] is jitfn:
-        _own, func, bx, shared, n_null_scratch = entry
-    else:
-        signature = {}
-        constants = {}
-        aligned_list = []
-        for (idx, name, is_ce, _ann, _aa), val, kp in zip(param_specs, bound_vals, key_parts):
-            if is_ce or val is None:
-                signature[name] = "constexpr"
-                constants[name] = getattr(val, "value", val) if val is not None else None
-            else:
-                signature[name] = kp
-                if align_mask & (1 << idx):
-                    aligned_list.append(idx)
-        drv.ensure_ctx()
-        info = _compile(jitfn, signature, constants, options,
-                        device=launch_dev, aligned=tuple(aligned_list))
-        if (info.get("launch_pdl")
-                or info.get("has_tensordesc")
-                or info.get("launch_cooperative_grid")
-                or info["scratch"] > 0
-                or info["profile_scratch"] > 0):
-            return False
-        drv.check_shared_memory(info["shared"])
-        func = drv.get_function(info["cubin"], info["name"])
-        bx = info["num_warps"] * drv.warp_size
-        shared = info["shared"]
-        n_null_scratch = (1 if info["has_scratch"] else 0) + (1 if info["has_profile_scratch"] else 0)
-        entry = (jitfn, func, bx, shared, n_null_scratch)
-        with _ROCM_FAST_CACHE_LOCK:
-            if len(_FAST_COMPILE_CACHE) >= 8192:
-                _FAST_COMPILE_CACHE.clear()
-            _FAST_COMPILE_CACHE[fast_key] = entry
-
-    if n_null_scratch == 2:
-        vals.append(0)
-        vals.append(0)
-    elif n_null_scratch == 1:
-        vals.append(0)
-
     rt = _ambient_runtime()
     before = _current_device(rt)
     try:
+        if entry is not None and entry[0] is jitfn:
+            _own, func, bx, shared, n_null_scratch = entry
+        else:
+            signature = {}
+            constants = {}
+            aligned_list = []
+            for (idx, name, is_ce, _ann, _aa), val, kp in zip(param_specs, bound_vals, key_parts):
+                if is_ce or val is None:
+                    signature[name] = "constexpr"
+                    constants[name] = getattr(val, "value", val) if val is not None else None
+                else:
+                    signature[name] = kp
+                    if align_mask & (1 << idx):
+                        aligned_list.append(idx)
+            drv.ensure_ctx()
+            info = _compile(jitfn, signature, constants, options,
+                            device=launch_dev, aligned=tuple(aligned_list))
+            if (info.get("launch_pdl")
+                    or info.get("has_tensordesc")
+                    or info.get("launch_cooperative_grid")
+                    or info["scratch"] > 0
+                    or info["profile_scratch"] > 0):
+                return False
+            drv.check_shared_memory(info["shared"])
+            func = drv.get_function(info["cubin"], info["name"])
+            bx = info["num_warps"] * int(getattr(drv, "warp_size", 64))
+            shared = info["shared"]
+            n_null_scratch = (1 if info["has_scratch"] else 0) + (1 if info["has_profile_scratch"] else 0)
+            entry = (jitfn, func, bx, shared, n_null_scratch)
+            with _ROCM_FAST_CACHE_LOCK:
+                if len(_FAST_COMPILE_CACHE) >= 8192:
+                    _FAST_COMPILE_CACHE.clear()
+                _FAST_COMPILE_CACHE[fast_key] = entry
+
+        if n_null_scratch == 2:
+            vals.append(0)
+            vals.append(0)
+        elif n_null_scratch == 1:
+            vals.append(0)
+
         drv.ensure_ctx()
         drv.launch_rocm_fast(func, gx, gy, gz, bx, 1, 1, shared, _CUDA_STREAM_PER_THREAD, vals)
     finally:
-        if before is not None and before != launch_dev and rt is not None:
+        if before is not None and rt is not None and _current_device(rt) != before:
             try:
                 rt.cudaSetDevice(ctypes.c_int(before))
             except EXPECTED as exc:
@@ -3330,9 +3369,10 @@ def _run(jitfn, args, kwargs, grid, *, warmup=False, _bound_arguments=None):
 
     guard_enabled = _guard_enabled()
     launch_coop = bool(info.get("launch_cooperative_grid", False))
+    is_rocm_drv = bool(getattr(drv, "is_rocm", False))
     # The C path packs the same slots without a ctypes array per launch.  The
     # guard path rewrites pointers and cooperative launch uses a different API.
-    fast = None if (guard_enabled or launch_coop or drv.is_rocm) else _fast_launcher()
+    fast = None if (guard_enabled or launch_coop or is_rocm_drv) else _fast_launcher()
     fast_vals = [] if fast is not None else None
     overlapping = _overlapping_argument_names({
         name: _tensor_byte_range(value, pointers[name], signature)
@@ -3425,12 +3465,13 @@ def _run(jitfn, args, kwargs, grid, *, warmup=False, _bound_arguments=None):
         params = (ctypes.c_void_p * len(cvals))(
             *[ctypes.cast(ctypes.byref(cv), ctypes.c_void_p) for cv in cvals])
 
-    block = (info["num_warps"] * drv.warp_size, 1, 1)
+    warp_size = int(getattr(drv, "warp_size", 64 if is_rocm_drv else 32))
+    block = (info["num_warps"] * warp_size, 1, 1)
     drv.ensure_ctx()
     if requested_stream is not None:
         stream_ptr = int(getattr(requested_stream, "cuda_stream", requested_stream))
         if stream_ptr not in (0, _launch_stream()):
-            if drv.is_rocm:
+            if is_rocm_drv:
                 drv.check(
                     drv.lib.hipStreamSynchronize(ctypes.c_void_p(stream_ptr)),
                     "hipStreamSynchronize",

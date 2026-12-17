@@ -1635,21 +1635,15 @@ def _adaptive_max_pool2d(input, output_size, return_indices=False):
     return nn.AdaptiveMaxPool2d(output_size, return_indices=return_indices)(input)
 
 
-_PLAIN_LINEAR_TYPES = set()
-
-
 def _is_plain_linear_type(tp, base_types):
-    if tp in base_types or tp in _PLAIN_LINEAR_TYPES:
+    if tp in base_types:
         return True
     if not issubclass(tp, jt.Var):
         return False
     if getattr(tp, "__torch_dispatch__", None) is not None:
         return False
     from ..cuda.api import _torch_function_override
-    if _torch_function_override(tp) is not None:
-        return False
-    _PLAIN_LINEAR_TYPES.add(tp)
-    return True
+    return _torch_function_override(tp) is None
 
 
 @_fx_wrap

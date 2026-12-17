@@ -1016,37 +1016,79 @@ def test_rocm_direct_heavy_grid_profile_loop_and_pool3d_check():
 
 
 def test_rocm_bvm_and_wide_row_reduction_grads():
+    from jittor.backends.rocm.kernels import reduction as rocm_red
+
     rng = np.random.default_rng(79)
-    # _WideSumRows + _WideMulSumRows (width > 8192)
-    a_np = rng.normal(scale=0.3, size=(4, 10240)).astype(np.float32)
-    b_np = rng.normal(scale=0.3, size=(4, 10240)).astype(np.float32)
+    # Admitted _WideSumRows + _WideMulSumRows shape: [4, 16384] (width > 8192, numel >= 65536)
+    a_np = rng.normal(scale=0.3, size=(4, 16384)).astype(np.float32)
+    b_np = rng.normal(scale=0.3, size=(4, 16384)).astype(np.float32)
     dy_np = rng.normal(scale=0.5, size=(4,)).astype(np.float32)
 
     a = jt.array(a_np).start_grad()
     b = jt.array(b_np).start_grad()
+    jt.sync([a, b], True)
+    assert rocm_red._wide_last_axis_match(a, (-1,), False, False) is not None
     ys = a.sum(dim=-1)
     dxs = jt.grad((ys * jt.array(dy_np)).sum(), a)
-    ym = (a * b).sum(dim=-1)
-    da, db = jt.grad((ym * jt.array(dy_np)).sum(), [a, b])
-    jt.sync([ys, dxs, ym, da, db], True)
-    assert ys.location() == dxs.location() == ym.location() == da.location() == db.location() == 'device'
+    p = a * b
+    assert rocm_red._wide_last_axis_match(p, (-1,), False, False)[0] == 'mul_sum'
+    ym = p.sum(dim=-1)
+    loss_m = (ym * jt.array(dy_np)).sum()
+    dp, da, db = jt.grad(loss_m, [p, a, b])
+    jt.sync([ys, dxs, ym, dp, da, db], True)
+    assert ys.location() == dxs.location() == ym.location() == dp.location() == da.location() == db.location() == 'device'
     np.testing.assert_allclose(ys.numpy(), a_np.sum(axis=-1), rtol=1e-4, atol=1e-4)
     np.testing.assert_allclose(dxs.numpy(), np.broadcast_to(dy_np[:, None], a_np.shape), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(ym.numpy(), (a_np * b_np).sum(axis=-1), rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(dp.numpy(), np.broadcast_to(dy_np[:, None], a_np.shape), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(da.numpy(), b_np * dy_np[:, None], rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(db.numpy(), a_np * dy_np[:, None], rtol=1e-5, atol=1e-5)
 
-    # _BvmFp32: (vec.unsqueeze(-1) * mat).sum(dim=-2)
-    v_np = rng.normal(scale=0.5, size=(2, 4, 64)).astype(np.float32)
-    m_np = rng.normal(scale=0.5, size=(2, 4, 64, 64)).astype(np.float32)
-    dv_out = rng.normal(scale=0.5, size=(2, 4, 64)).astype(np.float32)
+    # P0-02 regression: FP16 wide mul-sum must preserve intermediate FP16 overflow (400*200 -> +inf, +inf + -inf -> NaN)
+    ah_np = np.zeros((2, 16384), dtype=np.float16)
+    bh_np = np.zeros((2, 16384), dtype=np.float16)
+    ah_np[0, 0] = np.float16(400.0)
+    bh_np[0, 0] = np.float16(200.0)
+    ah_np[0, 1] = np.float16(400.0)
+    bh_np[0, 1] = np.float16(-200.0)
+    ah_np[1, 0] = np.float16(2.0)
+    bh_np[1, 0] = np.float16(3.0)
+    ah = jt.array(ah_np)
+    bh = jt.array(bh_np)
+    jt.sync([ah, bh], True)
+    ph = ah * bh
+    assert rocm_red._wide_last_axis_match(ph, (-1,), False, False)[0] == 'mul_sum'
+    yh = ph.sum(dim=-1)
+    jt.sync([yh], True)
+    yh_np = yh.numpy()
+    assert np.isnan(yh_np[0]), f"expected NaN for FP16 overflow sum, got {yh_np[0]}"
+    np.testing.assert_allclose(float(yh_np[1]), 6.0, rtol=1e-3, atol=1e-3)
+
+    # P0-03 regression: grid-stride row loop reuse (rows=65536 > 65535 block cap) has no smem race
+    rows_big = 65536
+    x_big = jt.ones((rows_big, 8200), dtype='float16')
+    jt.sync([x_big], True)
+    assert rocm_red._wide_last_axis_match(x_big, (-1,), False, False) is not None
+    y_big = x_big.sum(dim=-1)
+    jt.sync([y_big], True)
+    np.testing.assert_allclose(y_big.numpy().astype(np.float32), np.full((rows_big,), 8200.0, dtype=np.float32), rtol=1e-2, atol=16.0)
+
+    # Admitted _BvmFp32 shape: B=1024 >= 16, (1024, 64, 64)
+    v_np = rng.normal(scale=0.5, size=(1024, 64)).astype(np.float32)
+    m_np = rng.normal(scale=0.5, size=(1024, 64, 64)).astype(np.float32)
+    dv_out = rng.normal(scale=0.5, size=(1024, 64)).astype(np.float32)
     vec = jt.array(v_np).start_grad()
     mat = jt.array(m_np).start_grad()
-    out = (vec.unsqueeze(-1) * mat).sum(dim=-2)
-    dvec, dmat = jt.grad((out * jt.array(dv_out)).sum(), [vec, mat])
-    jt.sync([out, dvec, dmat], True)
-    assert out.location() == dvec.location() == dmat.location() == 'device'
+    jt.sync([vec, mat], True)
+    prod_bvm = vec.unsqueeze(-1) * mat
+    assert rocm_red._bvm_match(prod_bvm, (-2,), False, False) is not None
+    out = prod_bvm.sum(dim=-2)
+    loss_bvm = (out * jt.array(dv_out)).sum()
+    dprod, dvec, dmat = jt.grad(loss_bvm, [prod_bvm, vec, mat])
+    jt.sync([out, dprod, dvec, dmat], True)
+    assert out.location() == dprod.location() == dvec.location() == dmat.location() == 'device'
     ref = (v_np[..., None] * m_np).sum(axis=-2)
     np.testing.assert_allclose(out.numpy(), ref, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(dprod.numpy(), np.broadcast_to(dv_out[:, None, :], m_np.shape), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(dvec.numpy(), (m_np * dv_out[..., None, :]).sum(axis=-1), rtol=1e-4, atol=1e-4)
     np.testing.assert_allclose(dmat.numpy(), v_np[..., None] * dv_out[..., None, :], rtol=1e-4, atol=1e-4)

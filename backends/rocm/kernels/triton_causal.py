@@ -391,8 +391,9 @@ def inference(query, key, value, *, attn_mask=None, dropout_p=0.0,
         # delays the next device work and loses CPU/device overlap.
         operands = (query,key,value) if (step_capture.tracing() or step_capture.active()) else tuple(
             t if t._storage_is_contiguous() else t.contiguous() for t in (query,key,value))
-        result = get_library_ops('hipblas').hipblas_triton_causal(
-            *operands,path,name,length,heads,group,bm,warps,shared,False,True)
+        with jt.no_grad():
+            result = get_library_ops('hipblas').hipblas_triton_causal(
+                *operands,path,name,length,heads,group,bm,warps,shared,False,True)
         return _stop_grad_outputs(result.permute(0,2,1,3))
     # gfx928 groups head widths into four 32-channel bands for its fused
     # causal traversal. A masked 0*Inf in a visited V tile is observable.

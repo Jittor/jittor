@@ -833,14 +833,29 @@ def test_rocm_wide_softmax_log_softmax_logsumexp_grads():
     np.testing.assert_allclose(hvp_x.numpy(), hvpx_c.numpy(), rtol=1e-4, atol=1e-4)
     np.testing.assert_allclose(hvp_dy.numpy(), hvpdy_c.numpy(), rtol=1e-4, atol=1e-4)
 
-    # Edge cases: +inf row gives +inf; all-NaN row gives NaN forward and backward
-    edge = np.zeros((2, 10240), dtype=np.float32)
+    # Edge cases: +inf row gives +inf; all-NaN and all--inf rows give NaN gradients
+    edge = np.zeros((3, 10240), dtype=np.float32)
     edge[0, 0] = np.inf
     edge[1, :] = np.nan
+    edge[2, :] = -np.inf
     xe = jt.array(edge).start_grad()
     le = loss_rows.logsumexp(xe, dim=-1, keepdim=False)
     dxe = jt.grad(le.sum(), xe)
     jt.sync([le, dxe], True)
     le_np = le.numpy()
-    assert np.isposinf(le_np[0]) and np.isnan(le_np[1])
-    assert np.all(np.isnan(dxe.numpy()[1]))
+    dxe_np = dxe.numpy()
+    assert np.isposinf(le_np[0]) and np.isnan(le_np[1]) and np.isneginf(le_np[2])
+    assert np.isnan(dxe_np[0, 0]) and np.all(dxe_np[0, 1:] == 0.0)
+    assert np.all(np.isnan(dxe_np[1]))
+    assert np.all(np.isnan(dxe_np[2]))
+
+    # Admitted [64, 1024] shape with all--inf row (P0-04 regression)
+    edge64 = np.zeros((64, 1024), dtype=np.float32)
+    edge64[0, :] = -np.inf
+    xe64 = jt.array(edge64).start_grad()
+    assert loss_rows.supports_logsumexp(xe64, dim=-1)
+    le64 = loss_rows.logsumexp(xe64, dim=-1, keepdim=False)
+    dxe64 = jt.grad(le64.sum(), xe64)
+    jt.sync([le64, dxe64], True)
+    assert np.isneginf(le64.numpy()[0])
+    assert np.all(np.isnan(dxe64.numpy()[0]))

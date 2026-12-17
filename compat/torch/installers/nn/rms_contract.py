@@ -253,9 +253,11 @@ def contract_rms_norm(module, fields, args, *, weighted=False):
             else:
                 normed = try_dispatch('nn.rms_norm.training', value, weight, eps)
                 if normed is not None:
-                    gated_out = try_dispatch('nn.silu_and_mul.split', args[1], normed)
-                    if gated_out is not None:
-                        return gated_out
+                    f32 = context.state['dtypes']['float32']
+                    if value.dtype is f32 and args[1].dtype is f32:
+                        gated_out = try_dispatch('nn.silu_and_mul.split', args[1], normed)
+                        if gated_out is not None:
+                            return gated_out
                     return (normed * silu(args[1].float32())).cast(value.dtype)
     elif gated:
         if requires_grad:

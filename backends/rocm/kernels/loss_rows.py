@@ -672,7 +672,7 @@ __global__ __launch_bounds__(256) static void loss_lse_bwd_tiled(
         const uint32_t start = (block - row * tiles) * 2048 + threadIdx.x * N;
         const float top = stats[2 * row], logsum = stats[2 * row + 1];
         const float g = float(dy[row]);
-        const bool is_nan_row = isnan(top);
+        const bool is_nan_row = isnan(top) || (isinf(top) && top < 0.f);
         const bool finite = isfinite(top);
         const int64_t base = int64_t(row) * width;
         #pragma unroll

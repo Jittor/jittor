@@ -177,6 +177,19 @@ def _cuda_capability(device=None):
     return cc
 
 
+def _rocm_native_props(index):
+    key = ("rocm_native_props", index)
+    cached = _cuda_props_cache.get(key)
+    if cached is not None:
+        return cached
+    fn = getattr(jt.core, "_rocm_device_properties", None)
+    props = fn(int(index)) if fn is not None else None
+    if isinstance(props, dict):
+        _cuda_props_cache[key] = props
+        return props
+    return None
+
+
 def _cuda_sm_count(device=None):
     """SM (multiprocessor) count of CUDA device 0, queried via the driver.
 
@@ -202,12 +215,9 @@ def _cuda_sm_count(device=None):
             if val.value > 0:
                 n = val.value
         else:
-            hlib, ctypes = _hip_driver()
-            if hlib is not None:
-                val = ctypes.c_int(0)
-                HIP_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT = 32
-                if hlib.hipDeviceGetAttribute(ctypes.byref(val), HIP_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, index) == 0 and val.value > 0:
-                    n = val.value
+            rprops = _rocm_native_props(index)
+            if rprops is not None and int(rprops.get("multi_processor_count", 0)) > 0:
+                n = int(rprops["multi_processor_count"])
     except EXPECTED as exc:
         swallowed("torch/installers/cuda/api.py _cuda_sm_count: lib, ctypes = _cuda_driver()", exc)
     _cuda_props_cache[key] = n
@@ -303,16 +313,39 @@ class _DeviceProps:
         self.multi_processor_count = _cuda_sm_count(index)
         self.multiprocessor_count = self.multi_processor_count
         is_rocm = bool(getattr(jt.compiler, "has_rocm", False))
-        self.warp_size = 64 if is_rocm else 32
-        if is_rocm:
-            self.gcnArchName = _hip_gcn_arch_name(index) or ""
-        self.max_threads_per_multi_processor = 2048
-        self.max_threads_per_block = 1024
-        self.is_integrated = 0
-        self.is_multi_gpu_board = 0
-        self.regs_per_multiprocessor = 65536
-        self.shared_memory_per_block = 49152
-        self.shared_memory_per_multiprocessor = 102400
+        rprops = _rocm_native_props(index) if is_rocm else None
+        if rprops is not None:
+            if rprops.get("name"):
+                self.name = str(rprops["name"])
+            if int(rprops.get("major", 0)) > 0:
+                self.major = int(rprops["major"])
+                self.minor = int(rprops.get("minor", 0))
+            if int(rprops.get("total_memory", 0)) > 0:
+                self.total_memory = int(rprops["total_memory"])
+            if int(rprops.get("multi_processor_count", 0)) > 0:
+                self.multi_processor_count = int(rprops["multi_processor_count"])
+                self.multiprocessor_count = self.multi_processor_count
+            ws = int(rprops.get("warp_size", 0))
+            self.warp_size = ws if ws in (32, 64) else 64
+            self.gcnArchName = str(rprops.get("gcn_arch_name") or _hip_gcn_arch_name(index) or "")
+            self.max_threads_per_multi_processor = int(rprops.get("max_threads_per_multi_processor") or 2048)
+            self.max_threads_per_block = int(rprops.get("max_threads_per_block") or 1024)
+            self.is_integrated = int(rprops.get("is_integrated", 0))
+            self.is_multi_gpu_board = int(rprops.get("is_multi_gpu_board", 0))
+            self.regs_per_multiprocessor = int(rprops.get("regs_per_multiprocessor") or 65536)
+            self.shared_memory_per_block = int(rprops.get("shared_memory_per_block") or 49152)
+            self.shared_memory_per_multiprocessor = int(rprops.get("shared_memory_per_multiprocessor") or 102400)
+        else:
+            self.warp_size = 64 if is_rocm else 32
+            if is_rocm:
+                self.gcnArchName = _hip_gcn_arch_name(index) or ""
+            self.max_threads_per_multi_processor = 2048
+            self.max_threads_per_block = 1024
+            self.is_integrated = 0
+            self.is_multi_gpu_board = 0
+            self.regs_per_multiprocessor = 65536
+            self.shared_memory_per_block = 49152
+            self.shared_memory_per_multiprocessor = 102400
 
     @property
     def uuid(self):
