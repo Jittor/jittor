@@ -46,12 +46,13 @@ def test_other_moment_layouts_keep_generic_path(shape, dtype):
 
 
 @jt.flag_scope(use_cuda=0)
-def test_fsdp_adamw_shard_matches_cpu_state(monkeypatch):
+@pytest.mark.parametrize("numel", [17, 262143, 262147])
+def test_fsdp_adamw_shard_matches_cpu_state(monkeypatch, numel):
     from jittor.compat.fsdp2 import optimizer
     from jittor.compat.torch.optimizer_adam import _AdamStep
 
     rng = np.random.default_rng(71)
-    inputs = [rng.standard_normal(262147).astype("float32") for _ in range(4)]
+    inputs = [rng.standard_normal(numel).astype("float32") for _ in range(4)]
     inputs[2] = np.abs(inputs[2])
     fused = optimizer._cpu_adamw_shard
     calls = []

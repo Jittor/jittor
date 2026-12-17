@@ -279,8 +279,13 @@ def _execute_with_true_fsdp(module, orig_execute, *args, api, **kwargs):
             if getattr(state, "reshard_after_forward", True):
                 api._reshard_module_params(module)
                 if detached_frozen:
-                    # Only this path severs a taped graph with a copied output.
-                    jt.gc()
+                    # Offloaded units reuse large host blocks for the next
+                    # gather and optimizer step. Release idle device blocks
+                    # without evicting those host buffers between units.
+                    if device is not None:
+                        jt.core._empty_device_cache()
+                    else:
+                        jt.gc()
     finally:
         setattr(state, "true_fsdp_execute_depth", depth)
 

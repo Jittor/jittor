@@ -146,3 +146,30 @@ def test_signed_bytes_use_object_broadcast():
         state, StateDictOptions(full_state_dict=True, broadcast_from_rank0=True))
     assert result["signed"].dtype == torch.int8
     np.testing.assert_array_equal(result["signed"].numpy(), [-128, 0, 127])
+
+
+@jt.flag_scope(use_cuda=0)
+@pytest.mark.parametrize("offload", [True, False])
+def test_frozen_reshard_preserves_host_cache_for_cuda_offload(monkeypatch, offload):
+    from types import SimpleNamespace
+    from jittor.compat.fsdp2 import shard
+
+    model = torch.nn.Linear(2, 1, bias=False)
+    model.weight.requires_grad_(False)
+    model.weight.data.fill_(2.)
+    model._fsdp_state = SimpleNamespace(
+        true_fsdp_initialized=True, reshard_after_forward=True,
+        mesh=SimpleNamespace(device_type="cuda"), offload_params=offload,
+        true_fsdp_params=(SimpleNamespace(requires_grad=False),))
+    events = []
+    monkeypatch.setattr(shard, "_unshard_module_params", lambda module: None)
+    monkeypatch.setattr(shard, "_reshard_module_params", lambda module: events.append("reshard"))
+    monkeypatch.setattr(jt, "current_device", lambda: 0)
+    monkeypatch.setattr(jt, "gc", lambda: events.append("global"))
+    monkeypatch.setattr(jt.core, "_empty_device_cache", lambda: events.append("device"))
+    # Exercise the cache policy independently of transport. No input tensor
+    # crosses the simulated device boundary.
+    result = shard._execute_with_true_fsdp(model, lambda: model.weight * 3.)
+    assert events == ["reshard", "device" if offload else "global"]
+    assert result.is_stop_grad()
+    np.testing.assert_array_equal(result.numpy(), [[6., 6.]])

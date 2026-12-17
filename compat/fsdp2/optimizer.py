@@ -140,7 +140,8 @@ def _cpu_adamw_shard(param, grad, value, momentum, lr, eps, weight_decay, betas,
             const float correction = data["correction"], eps = data["eps"];
             const float b0 = data["b0"], b1 = data["b1"];
             const float a0 = data["a0"], a1 = data["a1"];
-            #pragma omp parallel for schedule(static)
+            // Small shards still benefit from fusion, without waking a team.
+            #pragma omp parallel for schedule(static) if(in0_shape0 >= 262144)
             for (int64_t i = 0; i < in0_shape0; ++i) {
                 const float g = in1_p[i];
                 const volatile float m0 = b0 * in3_p[i], m1 = a0 * g;
@@ -165,7 +166,7 @@ def _adam_update_for_param(opt, pg, param, grad, value, momentum, *,
     if not isinstance(momentum, jt.Var) or list(momentum.shape) != list(param.shape):
         momentum = jt.zeros_like(param).stop_grad()
     if (decoupled_weight_decay and param.placement_backend == 0
-            and len(param.shape) == 1 and param.numel() >= 262144
+            and len(param.shape) == 1 and param.numel() > 0
             # The fused path publishes the two moments in reverse order.
             and value.id != momentum.id
             and all(isinstance(x, (int, float)) for x in (lr, eps, weight_decay, *betas))
