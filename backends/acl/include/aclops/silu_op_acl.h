@@ -54,4 +54,14 @@ namespace jittor
         SwiGluOpRunner();
     };
 
+    class SwiGluBackwardOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+
+    public:
+        int64_t dim = -1;
+        SwiGluBackwardOpRunner();
+    };
+
 }

@@ -71,11 +71,22 @@ def test_scalar_vector_and_composite_backward_owners_use_the_channel(pipeline):
     assert calls[-1]["data"] == data("Gather", {"dim": 0})
 
 
-def test_swiglu_dimension_uses_typed_data_channel(pipeline):
+def test_swiglu_dimension_uses_typed_data_channel(pipeline, monkeypatch):
     load, Tensor, calls = pipeline
-    data = load("_attributes").attribute_data
-    load("silu_op").SwiGluACL().execute(Tensor((2, 8), "float16"), -1)
+    attrs = load("_attributes")
+    data = attrs.attribute_data
+    mod = load("silu_op")
+    monkeypatch.setattr(mod.jt.flags, "no_grad", 1)
+    mod.SwiGluACL().execute(Tensor((2, 8), "float16"), -1)
     assert calls[-1]["data"] == data("SwiGlu", {"dim": 1})
+    assert "op.dim =" not in calls[-1].get("cuda_src", "")
+    monkeypatch.setattr(mod.jt.flags, "no_grad", 0)
+    mod.SwiGluACL().execute(Tensor((2, 8), "float16"), -1)
+    expected_train = dict(data("SwiGlu", {"dim": 1}))
+    expected_train.update(data("SwiGluBackward", {"dim": 1}, prefix="acl_grad_attr."))
+    expected_train.update({"multi_grad_read_inputs_mask": 1, "multi_grad_read_outputs_mask": 0, "multi_grad": 1})
+    for k, v in expected_train.items():
+        assert calls[-1]["data"][k] == v, (k, calls[-1]["data"].get(k), v)
     assert "op.dim =" not in calls[-1].get("cuda_src", "")
 
 

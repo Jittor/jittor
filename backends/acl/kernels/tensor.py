@@ -19,20 +19,25 @@ from .ops.index_op import IndexACL
 from .ops.arg_reduce_op import ArgReduceACL
 from .ops.where_op import WhereACL, NonzeroACL
 from .ops.floor_op import FloorIntACL
-from .ops.getitem_op import GetItemACL, basic_slice_acl, single_axis_gather_acl
+from .ops.getitem_op import ConstantPadNdACL, GetItemACL, basic_slice_acl, single_axis_gather_acl
 from .ops.setitem_op import SetItemACL
 from .ops.roll_op import RollACL
 from .ops.topk_op import TopkACL
-from ._soc import soc_name
+from ._soc import kernel_available, soc_name
 
 
 def topk_supported(input, k, dim=-1, largest=True, sorted=True):
-    return (bool(jt.flags.no_grad) and soc_name().startswith("Ascend310P")
-            and input.ndim == 2 and all(int(size) > 0 for size in input.shape)
+    soc = soc_name()
+    is_310p = soc.startswith("Ascend310P")
+    is_910b = soc.startswith("Ascend910B")
+    if not (bool(jt.flags.no_grad) and (is_310p or is_910b)):
+        return False
+    allowed_dts = ("float16", "bfloat16", "float32") if is_910b else ("float16", "float32")
+    return (input.ndim == 2 and all(int(size) > 0 for size in input.shape)
             and dim in (-1, 1) and largest is True and sorted is True
             and isinstance(k, Integral) and not isinstance(k, bool)
             and 0 < k <= input.shape[-1]
-            and _jittor_dtype_name(input.dtype) in ("float16", "float32")
+            and _jittor_dtype_name(input.dtype) in allowed_dts
             and input._storage_is_contiguous())
 
 
@@ -74,8 +79,22 @@ def constant_pad_acl(x, amounts, value):
         (int(width) < 0 for width in amounts)
     ):
         return None
-    result = x
     fill_value = float(value)
+    dtype_name = _jittor_dtype_name(x.dtype)
+    if (
+        len(amounts) > 0
+        and len(amounts) % 2 == 0
+        and len(amounts) <= 2 * x.ndim
+        and x.ndim <= 8
+        and int(x.numel()) > 0
+        and np.isfinite(fill_value)
+        and dtype_name in ("float16", "bfloat16", "float32", "int32", "int64", "uint8", "bool")
+        and kernel_available("ConstantPadNd")
+    ):
+        if not any(int(w) != 0 for w in amounts):
+            return x
+        return ConstantPadNdACL()(x, amounts, fill_value)
+    result = x
     for pair_index in range(len(amounts) // 2):
         before = int(amounts[2 * pair_index])
         after = int(amounts[2 * pair_index + 1])
@@ -176,9 +195,24 @@ def index_acl(inshape: Union[jt.Var, list], dim=None, dtype="int32"):
     return IndexACL()(inshape, dim, dtype)
 
 
+_ORIG_SCATTER_ACL = (
+    ScatterACL
+    if isinstance(ScatterACL, type)
+    and getattr(ScatterACL, "__module__", "").endswith(".gather_scatter_op")
+    else None
+)
+_SCATTER_FAST_INFER = getattr(_ORIG_SCATTER_ACL, "_fast_infer", None)
+
+
 def scatter_acl(input, dim, index, src, reduce="void"):
     if not isinstance(src, jt.Var):
         src = jt.full(index.shape, src, input.dtype)
+    if (
+        getattr(jt.flags, "no_grad", 0)
+        and ScatterACL is _ORIG_SCATTER_ACL
+        and _SCATTER_FAST_INFER is not None
+    ):
+        return _SCATTER_FAST_INFER(input, dim, index, src, reduce)
     return ScatterACL()(input, dim, index, src, reduce)
 
 
@@ -200,9 +234,15 @@ def arg_reduce_acl(input, op, dim, keepdims=False):
         # int64 preserves every int32 value exactly across the reduction.
         indices, values = ArgReduceACL(jt.ops.arg_reduce)(input.cast("int64"), op, dim, keepdims)
         return indices, values.cast("int32")
+    if dtype == "bfloat16":
+        if soc_name().startswith("Ascend310P"):
+            return None
+        res = ArgReduceACL(jt.ops.arg_reduce)(input, op, dim, keepdims)
+        return tuple(res) if isinstance(res, list) else res
     if dtype not in ("float16", "float32", "int64"):
         return None
-    return ArgReduceACL(jt.ops.arg_reduce)(input, op, dim, keepdims)
+    res = ArgReduceACL(jt.ops.arg_reduce)(input, op, dim, keepdims)
+    return tuple(res) if isinstance(res, list) else res
 
 
 def where_acl(condition, x=None, y=None):
@@ -402,3 +442,17 @@ def _split_acl(x, split_size, dim=0):
     if sum(split_sizes) != int(x.shape[axis]):
         return None
     return SplitWithSizeACL()(x, split_sizes, axis)
+
+
+def chunk_last_dim_acl(x, chunks, dim):
+    """Split contiguous last-dim inference tensors into >=3 equal chunks via aclnnSplitWithSize."""
+    if not getattr(jt.flags, "no_grad", 0):
+        return None
+    if not (chunks >= 3 and dim == x.ndim - 1 and x._storage_is_contiguous()):
+        return None
+    length = int(x.shape[dim])
+    if length <= 0 or (length % chunks) != 0:
+        return None
+    if str(x.dtype).replace("torch.", "") not in ("float16", "bfloat16", "float32"):
+        return None
+    return list(jt.split(x, length // chunks, dim=dim))

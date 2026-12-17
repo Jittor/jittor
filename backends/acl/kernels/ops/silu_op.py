@@ -1,3 +1,4 @@
+import jittor as jt
 from ._code import acl_emit, acl_program
 from ._code import check_acl_float_dtype
 
@@ -22,6 +23,15 @@ op.add(dout, true);
 op.add(in0, true);
 op.add(out0, false);
 op.jt_name = "swishbackward";
+op.run();
+'''
+
+_SWIGLU_GRAD_SRC = '''
+// aclop
+SwiGluBackwardOpRunner op;
+op.add(dout, true);
+op.add(in0, true);
+op.add(out0, false);
 op.run();
 '''
 
@@ -71,5 +81,18 @@ class SwiGluACL:
         axis = int(dim) % int(x.ndim)
         output_shape = list(x.shape)
         output_shape[axis] //= 2
-        program = _program("SwiGlu", ("swiglu", axis), attributes={"dim": axis})
+        if getattr(jt.flags, "no_grad", 0):
+            program = _program("SwiGlu", ("swiglu", axis), attributes={"dim": axis})
+        else:
+            program = _program(
+                "SwiGlu",
+                ("swiglu_train", axis),
+                attributes={"dim": axis},
+                extra_data={
+                    "multi_grad_read_inputs_mask": 1,
+                    "multi_grad_read_outputs_mask": 0,
+                },
+                multi_grad_src=_SWIGLU_GRAD_SRC,
+                multi_grad_attributes={"dim": axis},
+            )
         return acl_emit(program, [x], [x.dtype], [output_shape])[0]

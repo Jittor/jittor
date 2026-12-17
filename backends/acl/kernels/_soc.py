@@ -82,10 +82,16 @@ def ieee_comparisons():
     return not soc_name().startswith("Ascend310P")
 
 
+_JT_MOD = None
+
+
 def allow_reduced_precision():
     """The FP32 cube opt-in, readable as a flag or the legacy module attr."""
-    import jittor as jt
-
+    global _JT_MOD
+    jt = _JT_MOD
+    if jt is None:
+        import jittor as jt
+        _JT_MOD = jt
     return bool(
         getattr(jt, "acl_allow_hf32", False)
         or getattr(jt.flags, "acl_allow_hf32", 0)
