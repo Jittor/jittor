@@ -4,7 +4,7 @@
 #include "runtime/cuda_streams.h"
 #include "ops/composite/code_source.h"
 #include <algorithm>
-#include <deque>
+#include <list>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -1319,68 +1319,103 @@ struct InflightH2DEntry {
 };
 
 static std::mutex h2d_inflight_mutex;
-static std::deque<InflightH2DEntry> h2d_inflight;
+static std::list<InflightH2DEntry> h2d_inflight;
 static vector<vector<BackendEvent>> h2d_event_pool;
 static std::once_flag h2d_hooks_once;
 
-static void drain_h2d_inflight(bool wait_all) {
+static void drain_h2d_inflight(bool wait_all, bool ignore_errors = false) {
     const auto& ops = backend_ops(BackendId::Cuda);
-    vector<Allocation> to_free;
+    std::list<InflightH2DEntry> finished;
     vector<BackendEvent> to_destroy;
-    {
-        std::lock_guard<std::mutex> lock(h2d_inflight_mutex);
-        while (!h2d_inflight.empty()) {
-            auto& front = h2d_inflight.front();
-            if (!wait_all) {
-                if (!ops.event_query || !ops.event_query(front.done)) break;
-            } else if (ops.event_synchronize) {
-                try {
-                    ops.event_synchronize(front.done);
-                } catch (...) {}
-            }
-            if (wait_all) {
-                to_destroy.push_back(front.done);
-            } else {
-                if (front.dev_id >= 0) {
-                    if ((int)h2d_event_pool.size() <= front.dev_id)
-                        h2d_event_pool.resize(front.dev_id + 1);
-                    h2d_event_pool[front.dev_id].push_back(front.done);
-                } else {
-                    to_destroy.push_back(front.done);
-                }
-            }
-            to_free.push_back(std::move(front.host_src));
-            h2d_inflight.pop_front();
-        }
-        if (wait_all) {
+    if (wait_all) {
+        std::list<InflightH2DEntry> all_entries;
+        {
+            std::lock_guard<std::mutex> lock(h2d_inflight_mutex);
+            all_entries.splice(all_entries.end(), h2d_inflight);
             for (auto& pool : h2d_event_pool) {
                 for (auto& evt : pool) to_destroy.push_back(evt);
                 pool.clear();
             }
             h2d_event_pool.clear();
         }
+        for (auto& entry : all_entries) {
+            if (ops.event_synchronize) {
+                if (ignore_errors) {
+                    try {
+                        ops.event_synchronize(entry.done);
+                    } catch (const std::exception& error) {
+                        LOGe << "Async H2D shutdown synchronize failed:" << error.what();
+                    } catch (...) {}
+                } else {
+                    ops.event_synchronize(entry.done);
+                }
+            }
+            to_destroy.push_back(entry.done);
+        }
+        all_entries.clear();
+    } else {
+        std::lock_guard<std::mutex> lock(h2d_inflight_mutex);
+        while (!h2d_inflight.empty()) {
+            auto& front = h2d_inflight.front();
+            if (!ops.event_query || !ops.event_query(front.done)) break;
+            if (front.dev_id >= 0) {
+                if ((int)h2d_event_pool.size() <= front.dev_id)
+                    h2d_event_pool.resize(front.dev_id + 1);
+                h2d_event_pool[front.dev_id].push_back(front.done);
+            } else {
+                to_destroy.push_back(front.done);
+            }
+            finished.splice(finished.end(), h2d_inflight, h2d_inflight.begin());
+        }
     }
     // Release Allocations and destroy events OUTSIDE h2d_inflight_mutex to avoid
     // any lock-order inversion with SFRLAllocator::mutex -> gc_all().
-    to_free.clear();
+    finished.clear();
     if (ops.event_destroy) {
         for (auto& evt : to_destroy) {
-            try {
+            if (ignore_errors) {
+                try {
+                    ops.event_destroy(evt);
+                } catch (const std::exception& error) {
+                    LOGe << "Async H2D shutdown event destroy failed:" << error.what();
+                } catch (...) {}
+            } else {
                 ops.event_destroy(evt);
-            } catch (...) {}
+            }
         }
     }
 }
 
 static void gc_drain_h2d_inflight() {
-    drain_h2d_inflight(false);
+    drain_h2d_inflight(false, false);
 }
 
 static void cleanup_h2d_inflight() {
-    drain_h2d_inflight(true);
+    drain_h2d_inflight(true, true);
 }
 
-static bool hold_h2d_inflight(Device dev, BackendStream stream, const ReadyHostSrc& hsrc) {
+struct PreparedH2DHold {
+    std::list<InflightH2DEntry> node;
+    BackendEvent evt{};
+    int dev_id = -1;
+    bool ready = false;
+
+    ~PreparedH2DHold() {
+        if (ready && !node.empty()) {
+            const auto& ops = backend_ops(BackendId::Cuda);
+            if (ops.event_destroy) {
+                try {
+                    ops.event_destroy(evt);
+                } catch (const std::exception& error) {
+                    LOGe << "Async H2D rollback event destroy failed:" << error.what();
+                } catch (...) {}
+            }
+            node.clear();
+        }
+    }
+};
+
+static bool prepare_h2d_inflight(Device dev, const ReadyHostSrc& hsrc, PreparedH2DHold& out) {
     if (!hsrc.alloc || !hsrc.alloc->can_share() || !hsrc.base_ptr || hsrc.alloc_size == 0)
         return false;
     const auto& ops = backend_ops(BackendId::Cuda);
@@ -1393,30 +1428,38 @@ static bool hold_h2d_inflight(Device dev, BackendStream stream, const ReadyHostS
         register_cleanup_callback(&cleanup_h2d_inflight);
     });
 
-    drain_h2d_inflight(false);
+    drain_h2d_inflight(false, false);
 
     // Backpressure if a burst of non-blocking transfers outpaces GPU completion.
     {
-        vector<InflightH2DEntry> oldest;
+        std::list<InflightH2DEntry> oldest;
         {
             std::lock_guard<std::mutex> lock(h2d_inflight_mutex);
             if (h2d_inflight.size() >= 256) {
-                oldest.reserve(1);
-                oldest.push_back(std::move(h2d_inflight.front()));
-                h2d_inflight.pop_front();
+                oldest.splice(oldest.end(), h2d_inflight, h2d_inflight.begin());
             }
         }
         if (!oldest.empty()) {
-            ops.event_synchronize(oldest[0].done);
-            {
-                std::lock_guard<std::mutex> lock(h2d_inflight_mutex);
-                if (oldest[0].dev_id >= 0) {
-                    if ((int)h2d_event_pool.size() <= oldest[0].dev_id)
-                        h2d_event_pool.resize(oldest[0].dev_id + 1);
-                    h2d_event_pool[oldest[0].dev_id].push_back(oldest[0].done);
+            try {
+                ops.event_synchronize(oldest.front().done);
+            } catch (...) {
+                if (ops.event_destroy) {
+                    try {
+                        ops.event_destroy(oldest.front().done);
+                    } catch (...) {}
                 }
+                throw;
             }
-            // oldest[0].host_src frees here outside mutex.
+            int old_dev = oldest.front().dev_id;
+            if (old_dev >= 0) {
+                std::lock_guard<std::mutex> lock(h2d_inflight_mutex);
+                if ((int)h2d_event_pool.size() <= old_dev)
+                    h2d_event_pool.resize(old_dev + 1);
+                h2d_event_pool[old_dev].push_back(oldest.front().done);
+            } else if (ops.event_destroy) {
+                ops.event_destroy(oldest.front().done);
+            }
+            // oldest.front().host_src frees here outside mutex.
         }
     }
 
@@ -1439,16 +1482,23 @@ static bool hold_h2d_inflight(Device dev, BackendStream stream, const ReadyHostS
         evt = BackendEvent{dev, ops.event_create(dev.index, false)};
     }
     try {
-        ops.event_record(evt, stream);
+        // Pre-allocate the list node BEFORE backend_copy_async so post-copy commit
+        // is a noexcept splice with zero dynamic allocation.
+        out.node.emplace_back(InflightH2DEntry{std::move(held), evt, dev.index});
     } catch (...) {
         ops.event_destroy(evt);
         throw;
     }
-    {
-        std::lock_guard<std::mutex> lock(h2d_inflight_mutex);
-        h2d_inflight.push_back(InflightH2DEntry{std::move(held), evt, dev.index});
-    }
+    out.evt = evt;
+    out.dev_id = dev.index;
+    out.ready = true;
     return true;
+}
+
+static void commit_h2d_inflight(PreparedH2DHold& hold) noexcept {
+    std::lock_guard<std::mutex> lock(h2d_inflight_mutex);
+    h2d_inflight.splice(h2d_inflight.end(), hold.node);
+    hold.ready = false;
 }
 
 static bool resolve_host_readable_src(
@@ -1718,9 +1768,24 @@ bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj, bool non_blocking
             BackendStream target_stream = user_stream
                 ? BackendStream{dev, reinterpret_cast<void*>(user_stream)}
                 : backend_stream(dev, BackendStreamKind::Compute);
+            PreparedH2DHold hold;
+            if (non_blocking) {
+                prepare_h2d_inflight(dev, hsrc, hold);
+            }
             StepTraceDirectOpScope trace("cuda_fast_h2d_copy", dst.dev_id, dst.var->size);
             backend_copy_async(dst.ptr, dev, hsrc.ptr, Device{}, dst.var->size, target_stream);
-            if (!non_blocking || !hold_h2d_inflight(dev, target_stream, hsrc)) {
+            if (hold.ready) {
+                try {
+                    backend_ops(BackendId::Cuda).event_record(hold.evt, target_stream);
+                } catch (...) {
+                    // Wait for the submitted DMA before releasing the shared source buffer.
+                    try {
+                        backend_ops(BackendId::Cuda).stream_synchronize(target_stream);
+                    } catch (...) {}
+                    throw;
+                }
+                commit_h2d_inflight(hold);
+            } else {
                 backend_ops(BackendId::Cuda).stream_synchronize(target_stream);
             }
             note_cuda_mutable_dst_written(dst);
@@ -1918,24 +1983,12 @@ int64 total_node_id() {
     return total_node.load(std::memory_order_relaxed);
 }
 
-static bool has_internal_overlap_strides(const NanoVector& shape, const NanoVector& strides) {
+static bool has_unsupported_pin_strides(const NanoVector& shape, const NanoVector& strides) {
+    if (strides.size() == 0) return false;
     if (shape.size() != strides.size()) return true;
-    vector<std::pair<int64, int64>> dims;
-    dims.reserve(shape.size());
     for (size_t i = 0; i < shape.size(); ++i) {
-        if (shape[i] == 0) return false;
-        if (shape[i] > 1) {
-            if (strides[i] <= 0) return true;
-            dims.emplace_back(strides[i], shape[i]);
-        }
-    }
-    std::sort(dims.begin(), dims.end());
-    int64 max_index = 0;
-    for (const auto& ds : dims) {
-        if (ds.first <= max_index) return true;
-        int64 delta = ds.second - 1;
-        if (delta > (std::numeric_limits<int64>::max() - max_index) / ds.first) return true;
-        max_index += delta * ds.first;
+        if (strides[i] < 0) return true;
+        if (shape[i] > 1 && strides[i] == 0) return true;
     }
     return false;
 }
@@ -1946,8 +1999,10 @@ static VarPtr alloc_pinned_host_var_impl(
 ) {
     VarPtr vp(shape, dtype);
     if (shape.size() == 0) vp->set_flag(VarFlags::_is_scalar, 1);
-    if (storage_strides && storage_strides->size() == shape.size()) {
-        vp->set_storage_strides(*storage_strides);
+    if (storage_strides && storage_strides->size() > 0 && storage_strides->size() == shape.size()) {
+        // Assign directly so explicit singleton strides (e.g. shape (2, 1, 3),
+        // strides (3, 10, 1)) are preserved even when logically contiguous.
+        vp->storage_strides = *storage_strides;
     }
     const int64 span_bytes = vp->storage_span_bytes();
     if (span_bytes > 0) {
@@ -2011,8 +2066,7 @@ PyObject* pin_host_tensor(PyObject* src_obj, PyObject* tensor_type) {
     Var* sv = sh->var;
     if (!sv || sv->flag(VarFlags::_execution_failed)) Py_RETURN_NONE;
     if (sv->size <= 0 || !sv->mem_ptr || !sv->allocator) Py_RETURN_NONE;
-    const bool is_contig = sv->is_contiguous();
-    if (!is_contig && has_internal_overlap_strides(sv->shape, sv->storage_strides)) {
+    if (has_unsupported_pin_strides(sv->shape, sv->storage_strides)) {
         Py_RETURN_NONE;
     }
     const int64 span_bytes = sv->storage_span_bytes();
@@ -2023,7 +2077,8 @@ PyObject* pin_host_tensor(PyObject* src_obj, PyObject* tensor_type) {
 #endif
     }
     VarPtr vp = alloc_pinned_host_var_impl(
-        sv->shape, sv->dtype(), alloc, is_contig ? nullptr : &sv->storage_strides);
+        sv->shape, sv->dtype(), alloc,
+        sv->storage_strides.size() == 0 ? nullptr : &sv->storage_strides);
     if (sv->allocator->is_cuda()) {
 #ifdef HAS_ACCELERATOR
         int dev_id = sv->device_id < 0 ? allocation_device(sv->allocator).index : sv->device_id;

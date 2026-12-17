@@ -3,11 +3,13 @@ pinned host allocator, async H2D DMA, zero-copy .numpy(), GraphReplay unaliased
 in-place chains / index_add_ / frozen dataclasses, and sequential safetensors IO.
 """
 
-from dataclasses import dataclass, field
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import InitVar, dataclass, field
 import gc
 import json
 import os
 import struct
+from _helpers.child_process import run_python_child
 import sys
 import tempfile
 
@@ -120,35 +122,115 @@ def test_pin_memory_preserves_autograd_when_requires_grad():
     np.testing.assert_allclose(x.grad.numpy(), np.full((4, 8), 3.0, dtype=np.float32))
 
 
-def test_pin_memory_preserves_noncontiguous_strides_and_rejects_overlap():
-    """pin_memory() preserves strides of transposed/stepped views and rejects internal overlap."""
-    base = torch.arange(24, dtype=torch.float32, device="cpu").reshape(4, 6)
+def test_pin_memory_preserves_noncontiguous_strides_and_rejects_broadcast():
+    """pin_memory() preserves strides of transposed/stepped/interleaved/singleton views
+    and rejects zero-stride broadcast views, matching PyTorch 2.11."""
+    flat = torch.arange(24, dtype=torch.float32, device="cpu")
+    base = flat.reshape(4, 6)
     cases = [
         base.t(),
         base.reshape(2, 3, 4).permute(0, 2, 1),
         torch.arange(20, dtype=torch.float32, device="cpu")[::2],
         base[:, ::2],
         base[1:3, 1:5],
+        flat.as_strided((3, 2), (2, 3), 0),
+        flat.as_strided((3, 3), (1, 1), 0),
+        flat.as_strided((2, 1, 3), (3, 10, 1), 0),
+        flat.as_strided((1, 4), (0, 1), 0),
     ]
     for src in cases:
-        assert not src.is_contiguous()
         pinned = src.pin_memory()
         assert pinned.is_pinned()
         assert pinned.device.type == "cpu"
         assert tuple(pinned.shape) == tuple(src.shape)
         assert pinned.stride() == src.stride()
-        assert not pinned.is_contiguous()
         np.testing.assert_array_equal(pinned.numpy(), src.numpy())
 
-    # Internal overlap (expanded stride-0 or overlapping strides) raises RuntimeError like PyTorch 2.11.
+    # Zero-stride broadcast view (size > 1 with stride 0) raises RuntimeError like PyTorch 2.11.
     expanded = torch.arange(4, dtype=torch.float32, device="cpu").unsqueeze(0).expand(3, 4)
     with pytest.raises(RuntimeError):
         expanded.pin_memory()
 
-    flat = torch.arange(9, dtype=torch.float32, device="cpu")
-    overlapping = flat.as_strided((3, 3), (1, 1), 0)
-    with pytest.raises(RuntimeError):
-        overlapping.pin_memory()
+
+@pytest.mark.skipif(not _HAS_CUDA, reason="requires CUDA")
+def test_pin_memory_grad_tracked_physically_pinned_before_first_gpu_kernel():
+    """In a fresh process before any GPU kernel runs, gradient-tracked .pin_memory()
+    must allocate physical page-locked host memory (cudaMemoryTypeHost) and preserve grads."""
+    script = """
+import ctypes, glob, os, sys
+import numpy as np
+import torch
+
+cudart = None
+for cand in [None, "libcudart.so", "libcudart.so.13", "libcudart.so.12"] + glob.glob(
+    os.path.join(sys.prefix, "lib", "python*", "site-packages", "nvidia", "*", "lib", "libcudart.so*")
+):
+    try:
+        lib = ctypes.CDLL(cand)
+        if hasattr(lib, "cudaPointerGetAttributes"):
+            cudart = lib
+            break
+    except OSError:
+        continue
+assert cudart is not None, "libcudart not found"
+
+class CudaPointerAttributes(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("device", ctypes.c_int),
+        ("devicePointer", ctypes.c_void_p),
+        ("hostPointer", ctypes.c_void_p),
+        ("reserved", ctypes.c_long * 8),
+    ]
+
+def ptr_type(t):
+    attr = CudaPointerAttributes()
+    rc = cudart.cudaPointerGetAttributes(ctypes.byref(attr), ctypes.c_void_p(int(t._mem_ptr_now)))
+    return rc, attr.type
+
+# 1. Ordinary CPU tensor before GPU launch is pageable and is_pinned() == False.
+x = torch.randn((4, 6), dtype=torch.float32, device="cpu", requires_grad=True)
+x.sync(False, False)
+assert not x.is_pinned()
+rc_x, ty_x = ptr_type(x)
+assert ty_x == 0, f"expected pageable source before GPU launch, got rc={rc_x} type={ty_x}"
+
+# 2. Gradient-tracked contiguous .pin_memory() is physically pinned (type == 1) and differentiable.
+p = x.pin_memory()
+assert p.is_pinned()
+assert p.requires_grad
+assert p.stride() == x.stride()
+rc_p, ty_p = ptr_type(p)
+assert rc_p == 0 and ty_p == 1, f"expected cudaMemoryTypeHost (1), got rc={rc_p} type={ty_p}"
+(p * 3.0).sum().backward()
+np.testing.assert_allclose(x.grad.numpy(), np.full((4, 6), 3.0, dtype=np.float32))
+
+# 3. Gradient-tracked transposed .pin_memory() is physically pinned, keeps strides, and differentiates.
+x2 = torch.randn((4, 6), dtype=torch.float32, device="cpu", requires_grad=True)
+xt = x2.t()
+pt = xt.pin_memory()
+assert pt.is_pinned()
+assert pt.requires_grad
+assert pt.stride() == xt.stride()
+rc_pt, ty_pt = ptr_type(pt)
+assert rc_pt == 0 and ty_pt == 1, f"expected cudaMemoryTypeHost (1) for transposed grad tensor, got rc={rc_pt} type={ty_pt}"
+(pt * 2.0).sum().backward()
+np.testing.assert_allclose(x2.grad.numpy(), np.full((4, 6), 2.0, dtype=np.float32))
+
+# 4. Factory pin_memory=True allocations before GPU launch are also physically pinned.
+e = torch.empty((4, 6), dtype=torch.float32, device="cpu", pin_memory=True)
+assert e.is_pinned()
+rc_e, ty_e = ptr_type(e)
+assert rc_e == 0 and ty_e == 1, f"expected cudaMemoryTypeHost (1) for empty(pin_memory=True), got rc={rc_e} type={ty_e}"
+z = torch.zeros((4, 6), dtype=torch.float32, device="cpu", pin_memory=True, requires_grad=True)
+assert z.is_pinned() and z.requires_grad
+rc_z, ty_z = ptr_type(z)
+assert rc_z == 0 and ty_z == 1, f"expected cudaMemoryTypeHost (1) for zeros(pin_memory=True, requires_grad=True), got rc={rc_z} type={ty_z}"
+print("SUBPROCESS_PIN_OK")
+"""
+    proc = run_python_child(["-c", script], timeout=120)
+    assert proc.returncode == 0, f"subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "SUBPROCESS_PIN_OK" in proc.stdout
 
 
 @pytest.mark.skipif(not _HAS_CUDA, reason="requires CUDA")
@@ -614,6 +696,135 @@ def test_graph_replay_repeated_unaliased_inplace_add_and_frozen_dataclass():
 
 
 @pytest.mark.skipif(not _HAS_CUDA, reason="requires CUDA")
+def test_graph_replay_frozen_dataclass_initvar_and_extra_state_not_stale():
+    """Frozen dataclasses with InitVar / extra attributes or slots do not reuse stale captures."""
+    from jittor._runtime.graph_replay import _is_frozen_value_dataclass
+
+    @dataclass(frozen=True)
+    class _InitVarCfg:
+        bias: InitVar[float]
+
+        def __post_init__(self, bias):
+            object.__setattr__(self, "offset", bias)
+
+    @dataclass(frozen=True)
+    class _SlottedExtraCfg:
+        __slots__ = ("offset",)
+        bias: InitVar[float]
+
+        def __post_init__(self, bias):
+            object.__setattr__(self, "offset", bias)
+
+    @dataclass(frozen=True, slots=True)
+    class _SlottedPureCfg:
+        offset: float
+
+    @dataclass(frozen=True)
+    class _DeclaredInitVarCfg:
+        bias: InitVar[float]
+        offset: float = field(init=False)
+
+        def __post_init__(self, bias):
+            object.__setattr__(self, "offset", bias)
+
+    assert not _is_frozen_value_dataclass(_InitVarCfg(1.0))
+    assert not _is_frozen_value_dataclass(_SlottedExtraCfg(1.0))
+    assert _is_frozen_value_dataclass(_SlottedPureCfg(1.0))
+    assert _is_frozen_value_dataclass(_DeclaredInitVarCfg(1.0))
+
+    class _AddOffset(nn.Module):
+        def forward(self, x, cfg):
+            return x + cfg.offset
+
+    x = torch.ones((4,), device="cuda", dtype=torch.float32)
+
+    # 1. Temporary InitVar dataclass instances (may reuse same memory address)
+    rep1 = jt.graph_replay(_AddOffset().eval())
+    with torch.no_grad():
+        y1 = rep1(x, _InitVarCfg(1.0))
+        y2 = rep1(x, _InitVarCfg(5.0))
+        y3 = rep1(x, _InitVarCfg(10.0))
+    np.testing.assert_allclose(y1.cpu().numpy(), [2.0, 2.0, 2.0, 2.0])
+    np.testing.assert_allclose(y2.cpu().numpy(), [6.0, 6.0, 6.0, 6.0])
+    np.testing.assert_allclose(y3.cpu().numpy(), [11.0, 11.0, 11.0, 11.0])
+
+    # 2. Live distinct InitVar dataclass instances
+    c_a = _InitVarCfg(2.0)
+    c_b = _InitVarCfg(7.0)
+    with torch.no_grad():
+        ya1 = rep1(x, c_a)
+        ya2 = rep1(x, c_a)
+        yb = rep1(x, c_b)
+    np.testing.assert_allclose(ya1.cpu().numpy(), [3.0, 3.0, 3.0, 3.0])
+    np.testing.assert_allclose(ya2.cpu().numpy(), [3.0, 3.0, 3.0, 3.0])
+    np.testing.assert_allclose(yb.cpu().numpy(), [8.0, 8.0, 8.0, 8.0])
+
+    # 3. Non-weakrefable slotted dataclass with extra slot
+    rep2 = jt.graph_replay(_AddOffset().eval())
+    with torch.no_grad():
+        s1 = rep2(x, _SlottedExtraCfg(1.0))
+        s2 = rep2(x, _SlottedExtraCfg(5.0))
+    np.testing.assert_allclose(s1.cpu().numpy(), [2.0, 2.0, 2.0, 2.0])
+    np.testing.assert_allclose(s2.cpu().numpy(), [6.0, 6.0, 6.0, 6.0])
+
+    # 4. Pure slotted frozen value dataclass captures and replays by value
+    rep3 = jt.graph_replay(_AddOffset().eval())
+    with torch.no_grad():
+        for _ in range(3):
+            p1 = rep3(x, _SlottedPureCfg(3.0))
+        p2 = rep3(x, _SlottedPureCfg(9.0))
+    assert rep3.refused is None
+    assert rep3.stats["replayed"] >= 2
+    np.testing.assert_allclose(p1.cpu().numpy(), [4.0, 4.0, 4.0, 4.0])
+    np.testing.assert_allclose(p2.cpu().numpy(), [10.0, 10.0, 10.0, 10.0])
+
+    # 5. InitVar writing to declared field captures and distinguishes values
+    rep4 = jt.graph_replay(_AddOffset().eval())
+    with torch.no_grad():
+        for _ in range(3):
+            d1 = rep4(x, _DeclaredInitVarCfg(4.0))
+        d2 = rep4(x, _DeclaredInitVarCfg(8.0))
+    assert rep4.refused is None
+    assert rep4.stats["replayed"] >= 2
+    np.testing.assert_allclose(d1.cpu().numpy(), [5.0, 5.0, 5.0, 5.0])
+    np.testing.assert_allclose(d2.cpu().numpy(), [9.0, 9.0, 9.0, 9.0])
+
+
+@pytest.mark.skipif(not _HAS_CUDA, reason="requires CUDA")
+@pytest.mark.parametrize("mode", ["iadd", "add_", "copy_"])
+def test_graph_replay_pending_buffer_mutation_applied_once(mode):
+    """Pending (unmaterialized) registered buffer mutated via +=, add_, or copy_ is applied once per call."""
+
+    class _PendingBufMut(nn.Module):
+        def __init__(self):
+            super().__init__()
+            # Deliberately leave buf pending (unmaterialized before first forward).
+            self.register_buffer("buf", torch.ones((4,), device="cuda", dtype=torch.float32) * 2.0)
+
+        def forward(self, x):
+            if mode == "iadd":
+                self.buf += 1.0
+            elif mode == "add_":
+                self.buf.add_(1.0)
+            else:
+                self.buf.copy_(self.buf + 1.0)
+            return self.buf + x
+
+    mod = _PendingBufMut().eval()
+    rep = jt.graph_replay(mod)
+    x = torch.ones((4,), device="cuda", dtype=torch.float32)
+    outs = []
+    bufs = []
+    with torch.no_grad():
+        for _ in range(3):
+            outs.append(float(rep(x)[0].item()))
+            bufs.append(float(mod.buf[0].item()))
+    assert rep.refused is not None
+    assert bufs == [3.0, 4.0, 5.0], f"mode={mode}: buffer values {bufs} != [3.0, 4.0, 5.0]"
+    assert outs == [4.0, 5.0, 6.0], f"mode={mode}: outputs {outs} != [4.0, 5.0, 6.0]"
+
+
+@pytest.mark.skipif(not _HAS_CUDA, reason="requires CUDA")
 def test_graph_replay_frozen_dataclass_uninitialized_and_cyclic_safe():
     """Incomplete or cyclic frozen dataclasses do not crash _is_frozen_value_dataclass."""
     from jittor._runtime.graph_replay import _is_frozen_value_dataclass
@@ -890,3 +1101,139 @@ def test_safetensors_file_handle_closed_on_exit_and_exception():
                 raise RuntimeError("boom")
         assert fh2.closed
         assert f2._owned_fh is None
+
+
+def test_safetensors_concurrent_shared_handle_reads():
+    """Concurrent get_tensor() calls on one shared safe_open handle return exact payloads."""
+    from safetensors.torch import safe_open
+
+    expected = {}
+    parts = []
+    for idx in range(8):
+        name = f"tensor_{idx}"
+        n = 1024 * (idx + 1)
+        arr = np.full((n,), float(idx + 1) * 1.5, dtype=np.float32)
+        expected[name] = arr
+        parts.append((name, "F32", [n], arr.tobytes()))
+
+    with tempfile.TemporaryDirectory() as td:
+        path = os.path.join(td, "concurrent.safetensors")
+        _write_safetensors_file(path, parts)
+        with safe_open(path, framework="pt", device="cpu") as reader:
+            def _worker(tid):
+                keys = list(expected.keys())
+                for step in range(20):
+                    key = keys[(tid + step) % len(keys)]
+                    got = reader.get_tensor(key).numpy()
+                    np.testing.assert_array_equal(got, expected[key])
+                return True
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                results = list(pool.map(_worker, range(4)))
+            assert results == [True, True, True, True]
+
+
+def test_safetensors_header_range_coverage_validation():
+    """Header parser validates exact contiguous non-overlapping coverage from 0 to payload_size."""
+    from safetensors import SafetensorError
+    from safetensors.torch import load_file
+
+    def _write_raw(path, header_dict, payload):
+        hb = json.dumps(header_dict, separators=(",", ":")).encode("utf-8")
+        with open(path, "wb") as fh:
+            fh.write(struct.pack("<Q", len(hb)))
+            fh.write(hb)
+            fh.write(payload)
+
+    with tempfile.TemporaryDirectory() as td:
+        invalid_cases = [
+            (
+                "overlap.safetensors",
+                {
+                    "a": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]},
+                    "b": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]},
+                },
+                b"\x00" * 4,
+            ),
+            (
+                "leading_gap.safetensors",
+                {"a": {"dtype": "F32", "shape": [1], "data_offsets": [4, 8]}},
+                b"\x00" * 8,
+            ),
+            (
+                "trailing_gap.safetensors",
+                {"a": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}},
+                b"\x00" * 8,
+            ),
+            (
+                "middle_gap.safetensors",
+                {
+                    "a": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]},
+                    "b": {"dtype": "F32", "shape": [1], "data_offsets": [8, 12]},
+                },
+                b"\x00" * 12,
+            ),
+            (
+                "empty_with_trailing_bytes.safetensors",
+                {},
+                b"\x00" * 4,
+            ),
+            (
+                "zero_len_wrong_offset.safetensors",
+                {"z": {"dtype": "F32", "shape": [0], "data_offsets": [4, 4]}},
+                b"\x00" * 4,
+            ),
+        ]
+        for fname, hdr, payload in invalid_cases:
+            fpath = os.path.join(td, fname)
+            _write_raw(fpath, hdr, payload)
+            with pytest.raises((SafetensorError, ValueError)):
+                load_file(fpath)
+
+        # Valid out-of-order and zero-length boundary cases must succeed.
+        valid_cases = [
+            (
+                "out_of_order.safetensors",
+                {
+                    "b": {"dtype": "F32", "shape": [1], "data_offsets": [4, 8]},
+                    "a": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]},
+                },
+                np.array([1.0, 2.0], dtype=np.float32).tobytes(),
+                {"a", "b"},
+            ),
+            (
+                "zero_len_start.safetensors",
+                {
+                    "z": {"dtype": "F32", "shape": [0], "data_offsets": [0, 0]},
+                    "a": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]},
+                },
+                np.array([3.0], dtype=np.float32).tobytes(),
+                {"z", "a"},
+            ),
+            (
+                "zero_len_end.safetensors",
+                {
+                    "a": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]},
+                    "z": {"dtype": "F32", "shape": [0], "data_offsets": [4, 4]},
+                },
+                np.array([4.0], dtype=np.float32).tobytes(),
+                {"a", "z"},
+            ),
+            (
+                "only_zero_len.safetensors",
+                {"z": {"dtype": "F32", "shape": [0], "data_offsets": [0, 0]}},
+                b"",
+                {"z"},
+            ),
+            (
+                "empty_archive.safetensors",
+                {},
+                b"",
+                set(),
+            ),
+        ]
+        for fname, hdr, payload, expected_keys in valid_cases:
+            fpath = os.path.join(td, fname)
+            _write_raw(fpath, hdr, payload)
+            loaded = load_file(fpath)
+            assert set(loaded.keys()) == expected_keys

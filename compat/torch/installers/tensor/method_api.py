@@ -518,13 +518,14 @@ def _copy_detached_storage(self, value, *, fresh_result=False):
     # Fresh unaliased intermediates created inside the warm-up (e.g. `xs += block(x)`)
     # are not external state; when handled by `_try_ordered_unaliased_inplace` they
     # stay pure graph nodes and become functional ops during capture.
+    in_barrier = bool(getattr(_GRAPH_REPLAY_STATE, "stack", ()))
+    entry_id = _CAPTURE_BARRIER_ENTRY_ID() if in_barrier else None
+    capture_local = (not in_barrier) or (entry_id is not None and self.id > entry_id)
     if self._mem_ptr_now:
-        if (self.numel() and not _OPTIMIZER_WRITES[0] and not _step_capture.tracing()):
-            in_barrier = bool(getattr(_GRAPH_REPLAY_STATE, "stack", ()))
-            entry_id = _CAPTURE_BARRIER_ENTRY_ID() if in_barrier else None
-            if ((not in_barrier or (entry_id is not None and self.id > entry_id))
-                    and _owner.jt.core._try_ordered_unaliased_inplace(self, value)):
-                return True
+        if (self.numel() and not _OPTIMIZER_WRITES[0] and not _step_capture.tracing()
+                and capture_local
+                and _owner.jt.core._try_ordered_unaliased_inplace(self, value)):
+            return True
         _owner.jt.graph_replay_barrier("an in-place storage update requires step capture")
     if self.numel():
         # Establish the destination before a storage-preserving write. A
@@ -532,9 +533,12 @@ def _copy_detached_storage(self, value, *, fresh_result=False):
         # would lose that storage, its overlap guards and its gradient history.
         if not self._mem_ptr_now:
             if (not _OPTIMIZER_WRITES[0]
+                    and capture_local
                     and _owner.jt.core._try_defer_unaliased_inplace(self, value, fresh_result)):
                 return True
             self.sync(False, False)
+            if self._mem_ptr_now and not capture_local:
+                _owner.jt.graph_replay_barrier("an in-place storage update requires step capture")
         if not self._mem_ptr_now:
             # A deferred capture may still have no backing storage. Retain its
             # graph write instead of calling the imperative primitive on null.
@@ -2008,7 +2012,31 @@ def _is_pinned(self, device=None):
     no page-locked allocator), which is what the fidelity record says; the
     predicate now at least agrees with the method next to it.
     """
-    return bool(getattr(self, _PINNED_ATTRIBUTE, False))
+    if self.numel() == 0 or self.placement_backend != 0:
+        return False
+    mark = getattr(self, _PINNED_ATTRIBUTE, None)
+    if not mark:
+        return False
+    if _owner.jt.flags.use_cuda:
+        return (isinstance(mark, tuple)
+                and self._mem_ptr_now != 0
+                and mark == (int(self.var_ptr), int(self._mem_ptr_now)))
+    return True
+
+
+class _PinHostCopy(_owner.jt.Function):
+    """Differentiable copy into genuinely page-locked host storage."""
+
+    def execute(self, src):
+        tensor_type = get_install_context(_owner.jt).state["Var"]
+        out = _PIN_HOST_TENSOR(src, tensor_type)
+        if out is None:
+            return None
+        out.start_grad()
+        return out
+
+    def grad(self, grad_output):
+        return grad_output
 
 
 def _pin_memory(self, device=None):
@@ -2046,70 +2074,70 @@ def _pin_memory(self, device=None):
             "a tensor already on an accelerator is copied to the host rather "
             "than refused, because this facade places a device-less tensor on "
             "the accelerator where torch places it on the host")
-    if getattr(self, _PINNED_ATTRIBUTE, False):
+    if _is_pinned(self):
         return self
-    if self.numel() > 0 and not self.is_contiguous():
-        shape = tuple(int(d) for d in self.shape)
-        strides = tuple(int(st) for st in self.stride())
-        dims = []
+    shape = tuple(int(d) for d in self.shape)
+    strides = tuple(int(st) for st in self.stride())
+    if self.numel() > 0:
         for di, si in zip(shape, strides):
-            if di > 1:
-                if si <= 0:
-                    raise RuntimeError(
-                        "unsupported operation: more than one element of the written-to "
-                        "tensor refers to a single memory location. Please clone() the "
-                        "tensor before performing the operation."
-                    )
-                dims.append((si, di))
-        dims.sort()
-        max_index = 0
-        for si, di in dims:
-            if si <= max_index:
+            if di > 1 and si <= 0:
                 raise RuntimeError(
                     "unsupported operation: more than one element of the written-to "
                     "tensor refers to a single memory location. Please clone() the "
                     "tensor before performing the operation."
                 )
-            max_index += (di - 1) * si
     if (_PIN_HOST_TENSOR is not None and _owner.jt.flags.use_cuda
-            and (_owner.jt.flags.no_grad or not self.requires_grad)
-            and type(self) is get_install_context(_owner.jt).state["Var"]
+            and self.numel() > 0
             and getattr(self, "_torch_wrapper_meta", None) is None):
-        pinned = _PIN_HOST_TENSOR(self, type(self))
-        if pinned is not None:
+        tensor_type = get_install_context(_owner.jt).state["Var"]
+        if not _owner.jt.flags.no_grad and self.requires_grad:
+            pinned = _PinHostCopy.apply(self)
+            if pinned is not None:
+                pinned.sync(False, False)
+        else:
+            pinned = _PIN_HOST_TENSOR(self, tensor_type)
+        if pinned is not None and pinned._mem_ptr_now:
             pinned._jittor_torch_ext_mutable = True
             if getattr(self, "_torch_0d", False):
                 pinned._torch_0d = True
-            if pinned.numel() > 0:
-                try:
-                    setattr(pinned, _PINNED_ATTRIBUTE, True)
-                except (AttributeError, TypeError) as exc:
-                    _owner.swallowed(
-                        "torch/installers/tensor/method_api.py _pin_memory: "
-                        "setattr(pinned, _PINNED_ATTRIBUTE, True)", exc,
-                        "is_pinned() will report False for a tensor pin_memory() produced")
+            try:
+                setattr(pinned, _PINNED_ATTRIBUTE, (int(pinned.var_ptr), int(pinned._mem_ptr_now)))
+            except (AttributeError, TypeError) as exc:
+                _owner.swallowed(
+                    "torch/installers/tensor/method_api.py _pin_memory: "
+                    "setattr(pinned, _PINNED_ATTRIBUTE, handle)", exc,
+                    "is_pinned() will report False for a tensor pin_memory() produced")
             return pinned
-    if (self.numel() > 0 and not self.is_contiguous()
-            and (_owner.jt.flags.no_grad or not self.requires_grad)):
-        shape = tuple(int(d) for d in self.shape)
-        strides = tuple(int(st) for st in self.stride())
+    dense = tuple(_dense_strides(shape)) if shape else ()
+    has_non_dense_strides = bool(shape) and strides != dense
+    if self.numel() == 0:
+        out = _var_cpu(self)
+        if out is self:
+            out = _var_cpu(self.clone())
+        if has_non_dense_strides and out.stride() != strides:
+            out = out.as_strided(shape, strides, 0)
+        return out
+    if has_non_dense_strides and (_owner.jt.flags.no_grad or not self.requires_grad):
         span = 1 + sum((di - 1) * si for di, si in zip(shape, strides) if di > 0)
         cpu_src = _var_cpu(self)
         g = get_install_context(_owner.jt).target_namespace
         flat = g.empty((span,), dtype=self.dtype, device="cpu")
+        src_flat = cpu_src.as_strided((span,), (1,), int(cpu_src.storage_offset()))
+        flat.copy_(src_flat)
         out = flat.as_strided(shape, strides, 0)
-        out.copy_(cpu_src)
         out._jittor_torch_ext_mutable = True
     else:
         out = _var_cpu(self)
         if out is self:
             out = _var_cpu(self.clone())
-    try:
-        setattr(out, _PINNED_ATTRIBUTE, True)
-    except (AttributeError, TypeError) as exc:
-        _owner.swallowed("torch/installers/tensor/method_api.py _pin_memory: "
-                         "setattr(out, _PINNED_ATTRIBUTE, True)", exc,
-                         "is_pinned() will report False for a tensor pin_memory() produced")
+    # Never claim is_pinned() == True on pageable fallback storage when CUDA is active.
+    if not _owner.jt.flags.use_cuda:
+        try:
+            setattr(out, _PINNED_ATTRIBUTE, True)
+        except (AttributeError, TypeError) as exc:
+            _owner.swallowed("torch/installers/tensor/method_api.py _pin_memory: "
+                             "setattr(out, _PINNED_ATTRIBUTE, True)", exc,
+                             "is_pinned() will report False for a tensor pin_memory() produced")
     return out
 
 

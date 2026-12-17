@@ -202,7 +202,7 @@ class _no_auto:
 
 class _Capture:
     __slots__ = ("inputs", "host_inputs", "outputs", "template", "params", "bindings",
-                 "training", "amp_state", "signature", "graph_bytes", "output_bytes")
+                 "training", "amp_state", "signature", "other_refs", "graph_bytes", "output_bytes")
 
 
 class _Unreplayable(Exception):
@@ -232,7 +232,25 @@ def _is_frozen_value_dataclass(value, _depth=0):
     params = getattr(cls, "__dataclass_params__", None)
     if params is None or not getattr(params, "frozen", False):
         return False
-    for f in _dataclasses.fields(cls):
+    if cls.__getattribute__ is not object.__getattribute__ or getattr(cls, "__getattr__", None) is not None:
+        return False
+    if not all(base is object or _dataclasses.is_dataclass(base) for base in cls.__mro__):
+        return False
+    fields = _dataclasses.fields(cls)
+    field_names = {f.name for f in fields}
+    inst_dict = getattr(value, "__dict__", None)
+    if inst_dict is not None and not (set(inst_dict.keys()) <= field_names):
+        return False
+    for base in cls.__mro__:
+        if base is object:
+            continue
+        slots = base.__dict__.get("__slots__", ())
+        if isinstance(slots, str):
+            slots = (slots,)
+        for slot in slots:
+            if slot not in ("__dict__", "__weakref__") and slot not in field_names:
+                return False
+    for f in fields:
         fv = getattr(value, f.name, _MISSING_FIELD)
         if fv is _MISSING_FIELD:
             return False
@@ -240,7 +258,7 @@ def _is_frozen_value_dataclass(value, _depth=0):
             return False
     return True
 
-def _spec(value, seen_vars=None):
+def _spec(value, seen_vars=None, other_out=None):
     """What has to match for a captured graph to still answer for `value`."""
     if isinstance(value, jt.Var):
         if seen_vars is not None:
@@ -253,20 +271,22 @@ def _spec(value, seen_vars=None):
     if value is None or isinstance(value, (int, float, bool, str)):
         return ("scalar", type(value).__name__, value)
     if type(value) in (tuple, list):
-        return (type(value).__name__,) + tuple(_spec(v, seen_vars) for v in value)
+        return (type(value).__name__,) + tuple(_spec(v, seen_vars, other_out) for v in value)
     if type(value) is dict:
-        return ("dict",) + tuple((k, _spec(v, seen_vars)) for k, v in value.items())
+        return ("dict",) + tuple((k, _spec(v, seen_vars, other_out)) for k, v in value.items())
     if _is_frozen_value_dataclass(value):
-        return ("frozen_dc", type(value), tuple((f.name, _spec(getattr(value, f.name), seen_vars)) for f in _dataclasses.fields(type(value))))
+        return ("frozen_dc", type(value), tuple((f.name, _spec(getattr(value, f.name), seen_vars, other_out)) for f in _dataclasses.fields(type(value))))
+    if other_out is not None:
+        other_out.append(value)
     return ("other", type(value).__name__, id(value))
 
 
-def _signature(args, kwargs=None):
+def _signature(args, kwargs=None, other_out=None):
     seen_vars = {}
     if not kwargs:
-        return tuple(_spec(a, seen_vars) for a in args)
-    return (tuple(_spec(a, seen_vars) for a in args),
-            tuple((k, _spec(v, seen_vars)) for k, v in kwargs.items()))
+        return tuple(_spec(a, seen_vars, other_out) for a in args)
+    return (tuple(_spec(a, seen_vars, other_out) for a in args),
+            tuple((k, _spec(v, seen_vars, other_out)) for k, v in kwargs.items()))
 
 
 def _input_vars(value, out, _seen=None):
@@ -1050,7 +1070,15 @@ class GraphReplay:
         cap.bindings = _ModuleBindings(self._module)
         cap.training = _training(self._module)
         cap.amp_state = (int(jt.flags.amp_reg), _amp_context.torch_autocast_active())
-        cap.signature = _signature(args, kwargs)
+        other_objs = []
+        cap.signature = _signature(args, kwargs, other_objs)
+        other_refs = []
+        for obj in other_objs:
+            try:
+                other_refs.append((weakref.ref(obj), True))
+            except TypeError:
+                other_refs.append((obj, False))
+        cap.other_refs = tuple(other_refs)
         cap.graph_bytes = graph_bytes
         cap.output_bytes = sum(o.numel() * _element_size(o.dtype) for o in outputs)
         return cap
@@ -1066,8 +1094,15 @@ class GraphReplay:
         for output in cap.outputs:
             if output.is_finished:
                 return "the captured graph was finished, most likely by a read"
-        if _signature(args, kwargs) != cap.signature:
+        cur_others = []
+        if _signature(args, kwargs, cur_others) != cap.signature:
             return "the inputs changed shape or dtype"
+        if len(cur_others) != len(cap.other_refs):
+            return "an identity-keyed argument changed since the graph was captured"
+        for cur_obj, (ref, is_weak) in zip(cur_others, cap.other_refs):
+            saved = ref() if is_weak else ref
+            if saved is not cur_obj:
+                return "an identity-keyed argument changed since the graph was captured"
         if (int(jt.flags.amp_reg), _amp_context.torch_autocast_active()) != cap.amp_state:
             return "the AMP or autocast state changed since the graph was captured"
         if _training(self._module) != cap.training:
@@ -1488,7 +1523,7 @@ class GraphReplay:
             argument_state = (_signature(args, kwargs), _host_state((args, kwargs)))
             given_inputs = _input_vars((args, kwargs), [])
             input_versions = [(v.var_ptr, v._saved_storage_version()) for v in given_inputs]
-            mod_vars = [v for v in _module_vars(self._module) if v._mem_ptr_now]
+            mod_vars = _module_vars(self._module)
             mod_versions = [(v.var_ptr, v._saved_storage_version()) for v in mod_vars]
             with _capture_barriers() as barriers, _no_auto(), jt.no_grad():
                 result = self._module(*args, **kwargs)

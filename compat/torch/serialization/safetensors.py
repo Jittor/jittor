@@ -209,6 +209,7 @@ def _parse_header(prefix, read_header, total_size):
         raise _header_error("invalid JSON in header: expected an object, got %s"
                             % type(header).__name__)
     data_size = total_size - 8 - n
+    ranges = []
     for key, entry in header.items():
         if key == "__metadata__":
             continue
@@ -234,6 +235,15 @@ def _parse_header(prefix, read_header, total_size):
                 raise _header_error(
                     "invalid tensor size for %r: offsets span %d bytes, shape %r needs %d"
                     % (key, offsets[1] - offsets[0], shape, expected_bytes))
+        ranges.append((offsets[0], offsets[1], key))
+    ranges.sort(key=lambda item: (item[0], item[1]))
+    cursor = 0
+    for start, end, key in ranges:
+        if start != cursor:
+            raise _header_error("invalid offset for tensor %r" % (key,))
+        cursor = end
+    if cursor != data_size:
+        raise _header_error("incomplete metadata, file not fully covered")
     return header, n
 
 
@@ -244,6 +254,7 @@ class _PySafeOpen:
         self._mmap = mmap_handle
         self._backend = backend
         self._owned_fh = None
+        self._fh_lock = threading.Lock()
         with open(filename, "rb") as fh:
             size = os.fstat(fh.fileno()).st_size
             self._header, n = _parse_header(fh.read(8), fh.read, size)
@@ -264,14 +275,36 @@ class _PySafeOpen:
         if length == 0:
             return bytearray()
         buf = bytearray(length)
-        fh.seek(absolute)
-        with memoryview(buf) as view:
-            got = 0
-            while got < length:
-                n = fh.readinto(view[got:])
-                if not n:
-                    break
-                got += n
+        if hasattr(os, "preadv"):
+            fd = fh.fileno()
+            with memoryview(buf) as view:
+                got = 0
+                while got < length:
+                    n = os.preadv(fd, [view[got:]], absolute + got)
+                    if not n:
+                        break
+                    got += n
+            return buf if got == length else buf[:got]
+        if hasattr(os, "pread"):
+            fd = fh.fileno()
+            with memoryview(buf) as view:
+                got = 0
+                while got < length:
+                    chunk = os.pread(fd, length - got, absolute + got)
+                    if not chunk:
+                        break
+                    view[got:got + len(chunk)] = chunk
+                    got += len(chunk)
+            return buf if got == length else buf[:got]
+        with self._fh_lock:
+            fh.seek(absolute)
+            with memoryview(buf) as view:
+                got = 0
+                while got < length:
+                    n = fh.readinto(view[got:])
+                    if not n:
+                        break
+                    got += n
         return buf if got == length else buf[:got]
 
     def _entry(self, key):
@@ -307,7 +340,7 @@ class _PySafeOpen:
 
     def __enter__(self):
         if self._mmap is None and self._owned_fh is None:
-            self._owned_fh = open(self._filename, "rb")
+            self._owned_fh = open(self._filename, "rb", buffering=0)
         return self
 
     def __exit__(self, *args):
