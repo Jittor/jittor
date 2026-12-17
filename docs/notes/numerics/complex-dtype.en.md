@@ -25,6 +25,18 @@ Parts covered by maintained tests on CPU and CUDA (both `complex64` and
 - **Reductions and linear algebra**: `sum`, `mean`, `abs`, `conj`, 2-D and batched
   matrix multiplication, `inv`/`svd`/`svdvals`/`qr`/`eigh`/`pinv` (bridged through
   `nn.ComplexNumber`; both precisions verified);
+  Same-dtype 2-D and batched matmul (including `bmm` and `nn.tensordot`) goes through cuBLAS
+  complex GEMM on CUDA (`CUDA_C_32F`/`CUDA_C_64F`) and CBLAS `cgemm`/`zgemm` on CPU (linked by
+  default against the OpenBLAS bundled with the numpy wheel; `JT_BUILD_BLAS_LIB_PATH` selects
+  another library, and if none is found the build warns and falls back to the generic broadcast
+  multiply-add kernel). The backward is dA = G.op(B)^H, dB = op(A)^H.G
+  ([test](https://github.com/Jittor/jittor/blob/master/tests/ops/test_complex_matmul_relays.py)).
+  On CPU, BLAS runs on Jittor's own OpenMP threads, and OpenBLAS is held to one thread for the
+  duration of the call so the two thread pools do not busy-wait against each other for cores;
+  products with an inner dimension of 16 or less, and very small products, skip BLAS and are
+  computed on OpenMP directly. The first BLAS-backed product in a process makes OpenBLAS create
+  its thread pool lazily, and the new threads busy-wait for roughly 0.1-0.15 s, which slows CPU
+  kernels during that window and does not recur;
 - **Transcendental functions**: `exp`, `log`, `sin`, `cos`, `sqrt`;
 - **Real and imaginary views**: `.real`, `.imag`, `.angle()`, `view_as_real`,
   `view_as_complex`, `polar` (selects complex64/complex128 by input component

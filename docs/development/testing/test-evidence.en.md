@@ -46,8 +46,8 @@ places never asked about.
 
 Four proven shapes:
 
-**The operator surface is far larger than the database.** The public callable surface has 1294
-names, and OpInfo covers 179 operators. The difference is not "not done yet"; it is where the
+**The operator surface is far larger than the database.** The public callable surface has 1301
+names, and OpInfo covers 230 operators. The difference is not "not done yet"; it is where the
 defects live.
 
 **"Covered" is not binary.** `bitwise_not` returns `True` for bool regardless of the input, and it
@@ -57,13 +57,13 @@ to an integer type -- so no test **could** feed it bool. The operator reads as c
 that `OpInfo.dtypes` defaults to `floating_types()`: an entry that forgets to declare its dtypes
 silently tests floats only.
 
-**Counting coverage by text is self-deception.** Every one of the 1294 names appears somewhere
+**Counting coverage by text is self-deception.** Every one of the 1301 names appears somewhere
 under `tests/` (imports, comments, unrelated identifiers), and that measure gives about 96%.
 
-**The measurement covered only one of the two surfaces.** All 1294 names above are the native
+**The measurement covered only one of the two surfaces.** All 1301 names above are the native
 surface. The Torch compatibility surface is a different object graph -- `torch` is a namespace
 view of the compatibility owner, `torch.Tensor` is not `jt.Var`, `torch.nn` is composed -- and
-the native inventory covers not one name of it. It has 1295 public callable names of its own, as
+the native inventory covers not one name of it. It has 1310 public callable names of its own, as
 large as the native surface, and before this system was built it was entirely outside the
 measurement.
 
@@ -71,8 +71,8 @@ The corresponding four tools (one inventory and baseline per process mode):
 
 | Tool | Answers |
 | --- | --- |
-| [`tests/structure/public_api_manifest.json`](https://github.com/Jittor/jittor/blob/master/tests/structure/public_api_manifest.json) and its gate | whether the native 1294 names **still exist** |
-| [`tests/structure/torch_api_manifest.json`](https://github.com/Jittor/jittor/blob/master/tests/structure/torch_api_manifest.json) and its gate | whether the Torch surface's 1295 names **still exist** |
+| [`tests/structure/public_api_manifest.json`](https://github.com/Jittor/jittor/blob/master/tests/structure/public_api_manifest.json) and its gate | whether the native 1301 names **still exist** |
+| [`tests/structure/torch_api_manifest.json`](https://github.com/Jittor/jittor/blob/master/tests/structure/torch_api_manifest.json) and its gate | whether the Torch surface's 1310 names **still exist** |
 | [`tests/_helpers/api_coverage.py`](https://github.com/Jittor/jittor/blob/master/tests/_helpers/api_coverage.py) (`JITTOR_API_COVERAGE=1`) | which entry points a run **actually invoked** |
 | [`tools/api_coverage_ratchet.py`](https://github.com/Jittor/jittor/blob/master/tools/api_coverage_ratchet.py) and the two baselines | whether the set of uncalled entry points **has grown** |
 | [`tools/probes/opinfo_dtype_gaps.py`](https://github.com/Jittor/jittor/blob/master/tools/probes/opinfo_dtype_gaps.py) | which (operator, dtype) pairs **work but are not declared** |
@@ -161,9 +161,10 @@ asking**:
 
 **Exceptions are registered explicitly.** Tests that are themselves validating native setters,
 registration internals or binding generation keep direct access to the implementation they test;
-those files, with their reasons, are registered in `tests/_helpers/introspection_exceptions.json`.
-No gate currently reads that registry, so update it when adding an exception -- do not let it
-become another one-way list.
+those files keep their reasons next to each test. The central registry once planned at
+`tests/_helpers/introspection_exceptions.json` **does not exist**, and no gate reads it -- when
+adding an exception, state the reason in the test rather than relying on a list that was never
+created.
 
 ## Adding coverage
 

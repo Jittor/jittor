@@ -58,47 +58,47 @@ The `<...>` fields below are filled in by the actual run; do not reuse pass coun
 information from an older report.
 
 ```text
-标题：<BUG-ID> <触发操作及观察到的错误>
-状态：<已复现 / 修复待验证 / 已修复 / 环境阻塞>
-严重性 / owner：<...>
-记录时间（含时区）/ 复查触发条件：<...>
-关联：<问题总账条目、GitHub issue/PR、已有报告>
+Title: <BUG-ID> <triggering operation and the error observed>
+Status: <reproduced / fix pending verification / fixed / environment-blocked>
+Severity / owner: <...>
+Recorded at (with time zone) / what triggers a re-check: <...>
+Links: <issue-ledger entry, GitHub issue/PR, existing reports>
 
-基线与环境
-  核心分支 / 完整提交 SHA / dirty diff 或补丁 SHA256：<...>
-  独立 compat 包版本 / 提交 / 安装来源：<...>
-  修复提交或待提交补丁 SHA256：<...>
-  OS / 架构 / Python 可执行文件标识与版本 / NumPy / pytest：<...>
-  NPU 型号 / 驱动 / 固件 / CANN / ccec / 宿主编译器：<...>
-  可见设备映射与分配方法：<映射证据保存在外部快照，不硬编码设备编号>
-  设备占用 / 健康状态 / 并发负载：<...>
-  模式与包身份：<native / independent compat；实际 import 来源与身份断言>
-  状态目录 / JITTOR_HOME / cache_name / 模式与后端环境变量：<...>
+Baseline and environment
+  Core branch / full commit SHA / dirty diff or patch SHA256: <...>
+  Independent compat package version / commit / install source: <...>
+  Fix commit, or SHA256 of the patch not yet committed: <...>
+  OS / architecture / Python executable identity and version / NumPy / pytest: <...>
+  NPU model / driver / firmware / CANN / ccec / host compiler: <...>
+  Visible device mapping and how it was allocated: <keep the mapping evidence in an external snapshot; do not hard-code device numbers>
+  Device occupancy / health / concurrent load: <...>
+  Mode and package identity: <native / independent compat; the actual import source and the identity assertion>
+  State directory / JITTOR_HOME / cache_name / mode and backend environment variables: <...>
 
-最小复现
-  输入：<shape、dtype、stride、seed、具体边界值及必要权重校验和>
-  步骤：<完整启动命令、环境前置、版本化测试 node id 或最小代码>
-  预期：<独立 NumPy/数学/二进制 PyTorch 参考及容差依据>
-  实际：<错误值、最大绝对/相对误差、异常或退出码；不可只贴最后一行>
-  频率：<失败次数 / 重跑次数；冷/热缓存>
-  真实 NPU 证据：<has_acl/flags、驻留断言、同步位置、回退计数 before/after>
-  原始产物：<未版本化相对路径、日志/输入/设备快照 SHA256>
+Minimal reproduction
+  Input: <shape, dtype, stride, seed, the specific boundary values, and weight checksums where needed>
+  Steps: <the full launch command, environment prerequisites, a versioned test node id or minimal code>
+  Expected: <an independent NumPy/analytic/binary-PyTorch reference, and the basis for the tolerance>
+  Actual: <the wrong values, max absolute/relative error, exception or exit code; the last line alone is not enough>
+  Frequency: <failures / reruns; cold or warm cache>
+  Evidence of real NPU execution: <has_acl/flags, residency assertions, where the sync happens, fallback counters before/after>
+  Raw artifacts: <unversioned relative paths, SHA256 of logs/inputs/device snapshots>
 
-归因与修复
-  所属层：<原生算子 / ACL backend / compat 语义 / 测试或环境>
-  根因：<证据支持的因果关系；未确认处明确标出>
-  修改：<源码路径及行为变化；为何在此层修复>
-  workaround：<适用范围；不允许以静默 CPU fallback 作为通过>
-  未覆盖边界 / 风险：<...>
+Attribution and fix
+  Layer: <native operator / ACL backend / compat semantics / test or environment>
+  Root cause: <the causal chain the evidence supports; mark anything unconfirmed as such>
+  Change: <source paths and the behavioural change; why this is the right layer to fix it>
+  Workaround: <where it applies; a silent CPU fallback is never a pass>
+  Boundaries not covered / risks: <...>
 
-修前修后与回归（每种受影响模式单独填写）
-  native NPU：<修前失败证据 → 修后通过；命令与测试计数>
-  independent compat NPU：<修前失败证据 → 修后通过；命令与测试计数>
-  共享 CPU 语义 / 相关加速后端：<命令与结果，或明确未验证原因>
-  单测新增或修改：<node id；断言独立数值/梯度、设备执行与回退增量>
-  skip / xfail / 未执行节点：<数量、具体原因及已有问题关联>
-  验收条件：<修前复现、修后回归、零回退、退出码、必要性能检查>
-  结论：<只声明本记录实际验证的 dtype、shape、模式和后端>
+Before, after and regression (fill in separately for each affected mode)
+  native NPU: <failure evidence before -> passing after; commands and test counts>
+  independent compat NPU: <failure evidence before -> passing after; commands and test counts>
+  Shared CPU semantics / related accelerator backends: <commands and results, or an explicit reason they were not verified>
+  Tests added or changed: <node ids; they must assert independent values/gradients, device execution, and the fallback delta>
+  skip / xfail / nodes not run: <counts, the specific reason for each, and links to existing issues>
+  Acceptance criteria: <reproduced before, regression-tested after, zero fallbacks, exit code, and any required performance check>
+  Conclusion: <claim only the dtypes, shapes, modes and backends this record actually verified>
 ```
 
 Where differentiable computation is involved, check the forward pass, the input gradients and
@@ -110,35 +110,35 @@ loosening tolerances, widening skips or catching backend exceptions.
 ## Template two: NPU performance report
 
 ```text
-标题：<操作/模型> 原生 Jittor 与独立 Torch compat 的 NPU 性能
-状态 / owner / 日期（含时区）/ 复查条件：<...>
-目标：<延迟 / 吞吐 / 峰值内存；预先声明阈值和比较口径>
-环境与基线：<按缺陷模板记录；每个运行时分别填 SHA/dirty 补丁与包身份>
-比较组：<native Jittor / independent compat / 可选真实 PyTorch + torch_npu>
-正确性前置：<相同输入/权重的输出与梯度误差、容差、NPU 执行和零回退证据>
+Title: NPU performance of <operation/model> in native Jittor versus the independent Torch compat
+Status / owner / date (with time zone) / what triggers a re-check: <...>
+Goal: <latency / throughput / peak memory; declare the thresholds and the basis of comparison up front>
+Environment and baseline: <as in the defect template; record SHA/dirty patch and package identity separately for each runtime>
+Comparison groups: <native Jittor / independent compat / optionally genuine PyTorch + torch_npu>
+Correctness precondition: <output and gradient error on identical inputs/weights, the tolerance, and evidence of NPU execution with zero fallbacks>
 
-工作负载
-  算子或模型 / batch / shape / dtype / layout / seed：<...>
-  inference 或 training / grad / AMP / optimizer / 编译与融合选项：<...>
-  输入与权重来源 / 校验和 / 状态重置方法：<...>
-  输入常驻设备与输出保留方法：<...>
+Workload
+  Operator or model / batch / shape / dtype / layout / seed: <...>
+  inference or training / grad / AMP / optimizer / compilation and fusion options: <...>
+  Source of inputs and weights / checksums / how state is reset: <...>
+  How inputs are kept resident on the device and how outputs are retained: <...>
 
-计时协议
-  命令与脚本版本：<可执行命令、参数及版本化脚本路径>
-  每组独立状态目录与缓存：<测试、native、compat、oracle 分开>
-  冷启动定义：<新进程/空编译缓存/已有系统缓存，明确哪些成本计入>
-  热路径：<串行首次编译、预热次数、每轮次数、独立重复轮数>
-  同步：<计时前及计时后同步；包含全部输出与梯度的实体化>
-  计时窗口：<是否包含构图、前向、反向、更新、H2D/D2H、编译与数据读取>
-  时钟 / 单位：<例如 perf_counter、ms/step>
-  测量顺序：<同一设备顺序交错各运行时；设备负载、温度与主机线程配置>
-  内存口径：<allocated/reserved/设备总占用；峰值采样方法与范围>
-  无效样本判据：<预先约定；干扰或失败单独记录，不能只删慢样本>
-  逐算子诊断同步状态：<性能运行不启用 sync_run=1 或其它诊断开关>
+Timing protocol
+  Command and script version: <the runnable command, its arguments, and the versioned script path>
+  A separate state directory and cache per group: <test, native, compat and oracle kept apart>
+  Definition of a cold start: <new process / empty compilation cache / existing system cache -- state which costs are counted>
+  Hot path: <serialized first compilation, warmup count, iterations per round, and independent repeated rounds>
+  Synchronization: <sync before and after timing, including materializing every output and gradient>
+  Timing window: <whether it includes graph construction, forward, backward, update, H2D/D2H, compilation and data loading>
+  Clock / unit: <for example perf_counter, ms/step>
+  Measurement order: <interleave the runtimes in order on the same device; record device load, temperature and host thread configuration>
+  Memory basis: <allocated / reserved / total device occupancy; how the peak was sampled and over what window>
+  Criteria for discarding a sample: <agreed up front; record interference or failures separately -- do not simply drop the slow ones>
+  Per-operator diagnostic sync state: <a performance run must not enable sync_run=1 or any other diagnostic switch>
 
-原始产物（未版本化）
-  相对根目录：<...>
-  每轮原始时延 / 环境快照 / profile / correctness / stdout / stderr：<路径与 SHA256>
+Raw artifacts (unversioned)
+  Relative root directory: <...>
+  Per-round raw latencies / environment snapshot / profile / correctness / stdout / stderr: <paths and SHA256>
 ```
 
 Fill in the summary table from the actual repeated samples; leave untested cells as "not
@@ -149,7 +149,7 @@ range. Cold starts belong in their own row, not mixed into hot-path statistics.
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `<case> / native` | `<SHA>` | `<n>` | `<...>` | `<...>` | `<...>` | `<...>` | `<...>` | `<...>` |
 | `<case> / independent compat` | `<SHA>` | `<n>` | `<...>` | `<...>` | `<...>` | `<...>` | `<...>` | `<...>` |
-| `<case> / real torch_npu（可选）` | `<version>` | `<n>` | `<...>` | `<...>` | `<...>` | `<...>` | `不适用` | `<...>` |
+| `<case> / real torch_npu (optional)` | `<version>` | `<n>` | `<...>` | `<...>` | `<...>` | `<...>` | `n/a` | `<...>` |
 
 The conclusion states the comparison formula, for example `compat median / native median`
 (below 1 means compat is faster), together with run-to-run variation, the acceptance threshold,

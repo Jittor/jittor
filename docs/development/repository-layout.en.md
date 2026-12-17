@@ -145,20 +145,20 @@ preserved only in Git history; the layout itself is guarded by the structural ga
 ```text
 .
 ├── pyproject.toml  README.md  README.en.md  LICENSE.txt  AGENTS.md  CONTRIBUTING.md  noxfile.py
-├── src/                      # C++ 核心，与 Python 包并列，不是包数据
+├── src/                      # C++ core, a sibling of the Python package, not package data
 │   ├── core/                 # node var op graph grad executor fused_op
 │   ├── type/  mem/  codegen/  ops/  runtime/  bindings/  third_party/  tests/
-├── backends/                 # 每个后端一种形态：构建片段 + kernels/ + 注册项
+├── backends/                 # one shape per backend: build fragment + kernels/ + registrations
 │   ├── cpu/  cuda/  acl/  rocm/  corex/
 │   └── comm/                 # mpi nccl hccl
-├── python/jittor/            # 纯 Python
+├── python/jittor/            # pure Python
 │   ├── _core/                # var module function flags hooks
 │   ├── build/                # compiler compile_extern pyjt_compiler cuda_wheel install_cuda + jittor_utils
-│   ├── ops/                  # 原 misc/，tensor_ops 按领域拆分
+│   ├── ops/                  # formerly misc/; tensor_ops split by domain
 │   ├── nn/  optim/  autograd/  fft/  sparse/  dataset/  transform/  models/
 │   ├── linalg/  distributions/  init/
 │   ├── distributed/  contrib/  tools/
-├── compat/                   # 独立发行物（jittor-compat）：torch shim、fsdp2、triton；downstream integrations live in independent JittorEcosystem repositories
+├── compat/                   # independent distribution (jittor-compat): torch shim, fsdp2, triton; downstream integrations live in independent JittorEcosystem repositories
 ├── tools/  tests/  docs/  examples/
 └── AGENTS.md                 # Rules and external skill navigation
 ```

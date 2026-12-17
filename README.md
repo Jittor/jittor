@@ -117,7 +117,7 @@ JT_USE_CUDA=1 python -m jittor.selftest
 
 在联网的源码开发环境运行 `python -m nox -s prefetch`，
 将准备好的依赖目录复制到目标机器，并设置 `JITTOR_OFFLINE_PATH` 指向它。
-再运行 `preflight` 确认依赖齐全。
+再运行 `python -m jittor_utils.preflight` 确认依赖齐全。
 
 ### 2.6 首次运行与缓存
 
