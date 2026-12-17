@@ -1,9 +1,9 @@
-"""Read-only BF16 CUDA projections for one to eight input rows.
+"""Read-only BF16 CUDA projections for two to eight input rows.
 
 One warp owns eight output columns. It streams weights in tensor-core
 fragment order, restoring the original BF16 bits before each MMA. A group of
 eight rows with any unencodable value reads the original matrix instead.
-The original weight also handles larger batches through cuBLAS.
+The original weight handles GEMV and larger batches through cuBLAS.
 """
 import jittor as jt
 from jittor._core.dtypes import dtype_name
@@ -154,6 +154,13 @@ class PreparedBF16Linear:
             raise ValueError("Expected output columns divisible by 8 and inner dimension divisible by 128")
         self._weight = weight
         self._shape = (n, k)
+        # Keep cuBLAS for narrow outputs and large two-dimensional tiles,
+        # where it may select split reductions. Avoid allocating an unused
+        # layout. The prepared kernel uses a single ordered reduction.
+        if n < 2048 or (n > 4096 and k > 4096):
+            self._layout = None
+            self._stamp = self._version()
+            return
         self._layout = jt.code([n*k//32*13 + n//8], jt.int32, [weight], cuda_src=_PACK)
         self._layout.sync(True, False)
         self._stamp = self._version()
@@ -162,7 +169,7 @@ class PreparedBF16Linear:
 
     @property
     def extra_bytes(self):
-        return int(self._layout.numel()) * 4
+        return 0 if self._layout is None else int(self._layout.numel()) * 4
 
     def _version(self):
         return self._weight.var_ptr, self._weight._saved_storage_version()
@@ -175,6 +182,8 @@ class PreparedBF16Linear:
         if self._stamp != self._version():
             raise RuntimeError("Prepared BF16 weight changed, prepare it again")
         step_capture.guard(self._version)
-        if x.shape[0] > 8:
+        # Single-row cuBLAS GEMV has a different FP32 reduction order.
+        # Keep that path even when a captured batch shrinks to one row.
+        if self._layout is None or not 2 <= x.shape[0] <= 8:
             return project(x, self._weight)
         return jt.code([x.shape[0], n], x.dtype, [x, self._weight, self._layout], cuda_src=self._src)

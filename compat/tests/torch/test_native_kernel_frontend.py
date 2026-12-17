@@ -546,11 +546,12 @@ def test_prepared_bf16_projection_retains_all_weight_bits(width):
     bits[19, 1] = 82 << 7
     bits[21, 55] = 134 << 7
     bits |= rng.integers(0, 2, size=bits.shape, dtype=np.uint32) << 15
-    weights = (bits << 16).view(np.float32)
+    # Repeat the mixed groups to a width eligible for the packed kernel.
+    weights = np.resize((bits << 16).view(np.float32), (2048, width))
     with torch.inference_mode(), jt.flag_scope(use_cuda=1, auto_graph_replay=0, backend_fallback="error"):
         w = torch.tensor(weights, dtype=torch.bfloat16, device="cuda")
         prepared = prepare_bf16_linear(w)
-        assert prepared.extra_bytes == w.numel() * 13 // 8 + 12
+        assert prepared.extra_bytes == w.numel() * 13 // 8 + 4 * (w.shape[0] // 8)
         # Select individual columns, including both ends of tiles, signs,
         # the 128-element tail and every packing lane in the first tile.
         groups = [list(range(start, start + 8)) for start in range(0, 128, 8)]
@@ -588,14 +589,17 @@ def test_prepared_bf16_projection_small_exact_reduction():
 
 
 @pytest.mark.cuda
-def test_prepared_bf16_projection_input_contract_and_replay():
+@pytest.mark.parametrize("outputs", [256, 2560])
+def test_prepared_bf16_projection_input_contract_and_replay(outputs):
     require_cuda()
     from jittor.kernels import cublas_linear, prepare_bf16_linear
 
     if not jt.flags.cuda_archs or min(jt.flags.cuda_archs) < 80:
         pytest.skip("BF16 tensor cores require SM80 or newer")
     with torch.inference_mode(), jt.flag_scope(use_cuda=1, auto_graph_replay=0, backend_fallback="error"):
-        w = torch.randn((2560, 2560), device="cuda", dtype=torch.bfloat16) / 16
+        w = torch.randn((outputs, 2560), device="cuda", dtype=torch.bfloat16)
+        if outputs > 256:
+            w = w / 16
         x = torch.randn((4, 2560), device="cuda", dtype=torch.bfloat16)
         with pytest.raises(TypeError, match="BF16"):
             prepare_bf16_linear(w.float())
@@ -606,9 +610,11 @@ def test_prepared_bf16_projection_input_contract_and_replay():
         prepared = prepare_bf16_linear(w)
         with pytest.raises(ValueError, match="Incompatible"):
             prepared(torch.ones((4, 128), device="cuda", dtype=x.dtype))
-        big = torch.randn((17, 2560), device="cuda", dtype=x.dtype)
-        np.testing.assert_array_equal(prepared(big).float().cpu().numpy(),
-                                      cublas_linear(big, w).float().cpu().numpy())
+        assert (prepared.extra_bytes > 0) == (outputs == 2560)
+        for rows in (1, 2, 3, 4, 8, 9, 17):
+            data = torch.randn((rows, 2560), device="cuda", dtype=x.dtype)
+            np.testing.assert_array_equal(prepared(data).float().cpu().numpy(),
+                                          cublas_linear(data, w).float().cpu().numpy())
         replay = jt.capture_step(lambda inp: prepared(inp))
         for i in range(6):
             value = x + i

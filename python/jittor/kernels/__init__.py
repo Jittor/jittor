@@ -213,9 +213,12 @@ def prepare_bf16_linear(weight):
 
     Both dimensions must be positive, with out divisible by 8 and inner by
     128. Call under no_grad with contiguous, pair-aligned matrices on SM80+.
-    The returned callable computes x @ weight.T using tensor cores for 1..8
-    rows and cuBLAS for larger inputs. Its extra_bytes reports the additional
-    storage. The original weight is retained for exact outlier reads. Rebuild
+    The callable computes x @ weight.T. For 2..8 rows, at least 2048
+    outputs and min(out, inner) <= 4096, it uses a packed layout with a
+    single FP32 tensor-core reduction. Other shapes use cuBLAS. All weight
+    bits are preserved. Vendor kernels can use other reduction orders.
+    The extra_bytes property reports the additional storage, which is zero
+    for ineligible weights. The original matrix supplies outliers. Rebuild
     the callable after weight changes, including external storage writes.
     """
     from jittor.backends.cuda.kernels.cublas.prepared_linear import PreparedBF16Linear
