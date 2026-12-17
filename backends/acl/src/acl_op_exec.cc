@@ -425,6 +425,14 @@ namespace jittor
             if (op->ns == ns_bitwise_and) return "LogicalAnd";
             if (op->ns == ns_bitwise_xor) return "LogicalXor";
         }
+        if (op->ns == ns_mod)
+        {
+            auto ok_mod = [](NanoString dt) {
+                return dt == ns_int32 || dt == ns_int64 || dt == ns_float16 || dt == ns_float32;
+            };
+            if (!ok_mod(op->x->dtype()) || !ok_mod(op->y->dtype()) || !ok_mod(op->z->dtype()))
+                return nullptr;
+        }
         auto found = opname_map.find(op->ns);
         return found == opname_map.end() ? nullptr : found->second.c_str();
     }
@@ -660,7 +668,9 @@ namespace jittor
 
         auto scalar_binary_eff_ns = [](NanoString ns, int scalar_port, NanoString dtype,
                                        NanoString out_dtype, NanoString &eff) -> bool {
-            if (dtype != ns_float32 && dtype != ns_int32 && dtype != ns_int64)
+            const bool is_float_dt =
+                dtype == ns_float32 || dtype == ns_float16 || dtype == ns_bfloat16;
+            if (!is_float_dt && dtype != ns_int32 && dtype != ns_int64)
                 return false;
             if (ns == ns_add || ns == ns_multiply)
             {
@@ -676,7 +686,7 @@ namespace jittor
             }
             if (ns == ns_divide)
             {
-                if (scalar_port != 1 || dtype != ns_float32 || out_dtype != dtype) return false;
+                if (scalar_port != 1 || !is_float_dt || out_dtype != dtype) return false;
                 eff = ns_divide;
                 return true;
             }
@@ -1336,6 +1346,25 @@ namespace jittor
         {"fused_adamw", [](Op *op)
          {
              auto _op = (FusedAdamwOp *)op;
+             if (acl_try_fused_adamw_op(op))
+             {
+                 const int dev = acl_runtime_current_device();
+                 for (auto value : _op->new_parameters)
+                     if (value && value->mem_ptr) {
+                         const int64 span = value->storage_span_bytes();
+                         acl_weight_nz_cache_invalidate(
+                             dev, value->mem_ptr,
+                             span > 0 ? static_cast<size_t>(span) : static_cast<size_t>(value->size));
+                     }
+                 for (auto value : _op->parameters)
+                     if (value && value->mem_ptr) {
+                         const int64 span = value->storage_span_bytes();
+                         acl_weight_nz_cache_invalidate(
+                             dev, value->mem_ptr,
+                             span > 0 ? static_cast<size_t>(span) : static_cast<size_t>(value->size));
+                     }
+                 return;
+             }
              AclExecutionRunner<AdamWListOpRunner, false> runner;
              AdamWAttr *attr = new AdamWAttr();
              attr->tensorCount = _op->parameters.size();
