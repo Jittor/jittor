@@ -1258,15 +1258,29 @@ def _is_torch_dispatch_disabled():
     return getattr(_TORCH_DISPATCH_DISABLED_STATE, "depth", 0) > 0
 
 
+_SET_TF_DISABLED_DEPTH = getattr(
+    getattr(jt, "core", None), "_set_torch_function_disabled_depth", None
+)
+
+
+def _sync_tf_disabled_depth(depth):
+    if _SET_TF_DISABLED_DEPTH is not None:
+        _SET_TF_DISABLED_DEPTH(depth)
+
+
 class DisableTorchFunctionSubclass:
     """Temporarily suppress subclass __torch_function__ overrides."""
 
     def __enter__(self):
         state = _TORCH_FUNCTION_STATE
-        state.depth = getattr(state, "depth", 0) + 1
+        depth = getattr(state, "depth", 0) + 1
+        state.depth = depth
+        _sync_tf_disabled_depth(depth)
 
     def __exit__(self, exc_type, exc_value, traceback):
-        _TORCH_FUNCTION_STATE.depth -= 1
+        depth = max(0, getattr(_TORCH_FUNCTION_STATE, "depth", 0) - 1)
+        _TORCH_FUNCTION_STATE.depth = depth
+        _sync_tf_disabled_depth(depth)
 
 
 class _EnableTorchFunction:
@@ -1274,11 +1288,20 @@ class _EnableTorchFunction:
 
     def __enter__(self):
         state = _TORCH_FUNCTION_STATE
-        self._prev = getattr(state, "depth", 0)
+        prev = getattr(state, "depth", 0)
+        stack = getattr(self, "_prev_stack", None)
+        if stack is None:
+            self._prev_stack = [prev]
+        else:
+            stack.append(prev)
         state.depth = 0
+        _sync_tf_disabled_depth(0)
 
     def __exit__(self, exc_type, exc_value, traceback):
-        _TORCH_FUNCTION_STATE.depth = self._prev
+        stack = getattr(self, "_prev_stack", None)
+        prev = stack.pop() if stack else 0
+        _TORCH_FUNCTION_STATE.depth = prev
+        _sync_tf_disabled_depth(prev)
 
 
 class _DisableTorchDispatch:

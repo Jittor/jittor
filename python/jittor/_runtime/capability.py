@@ -227,6 +227,13 @@ def _device_nodes(pattern):
         return ()
 
 
+_DEFAULT_READ_FIRST_LINE = _read_first_line
+_DEFAULT_DEVICE_NODES = _device_nodes
+_DEFAULT_GLOB = glob.glob
+_DEFAULT_OPEN = open
+_ACCEL_CACHE_LIMIT = 64
+
+
 class _AcceleratorProbe:
     """How to ask about one accelerator family.
 
@@ -314,12 +321,13 @@ class Capabilities:
     ``FAILED`` above all -- are reachable in a test on one build.
     """
 
-    __slots__ = ("_build_config", "_compiler", "_core", "_extern", "_libraries")
+    __slots__ = ("_build_config", "_compiler", "_core", "_extern", "_libraries", "_accel_cache")
     _build_config: object
     _compiler: object
     _core: "_CapabilityCore"
     _extern: object
     _libraries: "_LibraryQueries"
+    _accel_cache: Dict[Tuple[object, ...], Capability]
 
     def __init__(self, build_config, compiler, core, extern, libraries):
         object.__setattr__(self, "_build_config", build_config)
@@ -327,6 +335,7 @@ class Capabilities:
         object.__setattr__(self, "_core", core)
         object.__setattr__(self, "_extern", extern)
         object.__setattr__(self, "_libraries", libraries)
+        object.__setattr__(self, "_accel_cache", {})
 
     def __setattr__(self, name, value):
         raise AttributeError("jt.capability is read-only")
@@ -346,8 +355,6 @@ class Capabilities:
                 "unknown accelerator %r; known: %s"
                 % (name, ", ".join(self.accelerators()))) from None
 
-        driver = _read_first_line(probe.driver_path) if probe.driver_path else ""
-        nodes = _device_nodes(probe.node_glob)
         # The *build* fact, taken from the frozen BuildConfig and not from
         # ``compiler.has_cuda``: jittor/__init__.py assigns
         # ``compiler.has_cuda = False`` when no device is visible, which
@@ -358,6 +365,36 @@ class Capabilities:
         visible = self._visible_device_count()
         requested_backend = str(getattr(self._build_config, "backend", "") or "")
 
+        cuda_vis = os.environ.get("CUDA_VISIBLE_DEVICES")
+        vis_env = (
+            cuda_vis,
+            os.environ.get("HIP_VISIBLE_DEVICES"),
+            os.environ.get("ROCR_VISIBLE_DEVICES"),
+            os.environ.get("ASCEND_RT_VISIBLE_DEVICES"),
+        )
+        cache_key = None
+        if (_read_first_line is _DEFAULT_READ_FIRST_LINE
+                and _device_nodes is _DEFAULT_DEVICE_NODES
+                and glob.glob is _DEFAULT_GLOB
+                and open is _DEFAULT_OPEN):
+            cache_key = (
+                name,
+                probe.driver_path,
+                probe.node_glob,
+                probe.exclusive_compiler_path,
+                built,
+                compiler_path,
+                requested_backend,
+                visible,
+                vis_env,
+            )
+            cached = self._accel_cache.get(cache_key)
+            if cached is not None:
+                return cached
+
+        driver = _read_first_line(probe.driver_path) if probe.driver_path else ""
+        nodes = _device_nodes(probe.node_glob)
+
         evidence = {
             "driver": driver,
             "device_nodes": len(nodes),
@@ -365,7 +402,7 @@ class Capabilities:
             probe.compiler_path_flag: compiler_path,
             "build_backend": requested_backend,
             "visible_devices": visible,
-            "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES"),
+            "CUDA_VISIBLE_DEVICES": cuda_vis,
         }
         on_machine = bool(driver) or bool(nodes)
         machine_says = self._describe_machine(probe, driver, nodes)
@@ -377,7 +414,7 @@ class Capabilities:
         if (requested_by_path or requested_backend == name) and not built:
             # It was asked for and the build still came out without it. That is
             # a broken build, and it used to be indistinguishable from "this
-            # machine has no accelerator".
+            # machine has no accelerator". Never cache FAILED states.
             asked = ("%s=%r" % (probe.compiler_path_flag, compiler_path)
                      if requested_by_path else "backend=%r" % requested_backend)
             return self._make(
@@ -389,39 +426,43 @@ class Capabilities:
 
         if not built:
             if not on_machine:
-                return self._make(
+                result = self._make(
                     name, "accelerator", CapabilityState.ABSENT,
                     "%s is not on this machine and this build has no %s: %s"
                     % (name, probe.compiler_path_flag, machine_says),
                     evidence)
-            return self._make(
-                name, "accelerator", CapabilityState.DISABLED,
-                "%s, but this build was configured without %s (it is empty), "
-                "so %s support was compiled out; %s"
-                % (machine_says, probe.compiler_path_flag, name,
-                   probe.rebuild_hint),
-                evidence)
-
-        if not on_machine:
-            return self._make(
+            else:
+                result = self._make(
+                    name, "accelerator", CapabilityState.DISABLED,
+                    "%s, but this build was configured without %s (it is empty), "
+                    "so %s support was compiled out; %s"
+                    % (machine_says, probe.compiler_path_flag, name,
+                       probe.rebuild_hint),
+                    evidence)
+        elif not on_machine:
+            result = self._make(
                 name, "accelerator", CapabilityState.ABSENT,
                 "this build has %s support compiled in, but %s"
                 % (name, machine_says), evidence)
-
-        if visible == 0:
-            return self._make(
+        elif visible == 0:
+            result = self._make(
                 name, "accelerator", CapabilityState.DISABLED,
                 "%s and this build has %s compiled in, but the runtime reports "
                 "0 visible devices (CUDA_VISIBLE_DEVICES=%r)"
-                % (machine_says, name,
-                   os.environ.get("CUDA_VISIBLE_DEVICES")),
+                % (machine_says, name, cuda_vis),
+                evidence)
+        else:
+            result = self._make(
+                name, "accelerator", CapabilityState.AVAILABLE,
+                "%s, this build has %s compiled in, and the runtime sees %d "
+                "visible device(s)" % (machine_says, name, visible),
                 evidence)
 
-        return self._make(
-            name, "accelerator", CapabilityState.AVAILABLE,
-            "%s, this build has %s compiled in, and the runtime sees %d "
-            "visible device(s)" % (machine_says, name, visible),
-            evidence)
+        if cache_key is not None:
+            if len(self._accel_cache) >= _ACCEL_CACHE_LIMIT:
+                self._accel_cache.clear()
+            self._accel_cache[cache_key] = result
+        return result
 
     def _visible_device_count(self):
         try:

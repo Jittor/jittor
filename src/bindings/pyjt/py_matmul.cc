@@ -140,10 +140,103 @@ static auto make_mm_binary =
 static auto make_mm_unary =
     op_constructor<VarPtr, Var*, NanoString>("unary");
 
-inline bool is_plain_mm_var(PyObject* obj, PyObject* tensor_type, PyObject* param_type) {
+thread_local int g_tf_disabled_depth = 0;
+
+struct ParamSubclassCacheEntry {
+    PyTypeObject* tp = nullptr;
+    PyTypeObject* param_type = nullptr;
+    unsigned int version_tag = 0;
+    unsigned int param_version_tag = 0;
+    bool has_torch_dispatch = false;
+    bool inherits_disabled_tf = false;
+};
+
+inline bool valid_type_version(PyTypeObject* tp, unsigned int& tag_out) {
+    if (!PyType_HasFeature(tp, Py_TPFLAGS_VALID_VERSION_TAG)) return false;
+    unsigned int ver = tp->tp_version_tag;
+    if (ver == 0) return false;
+    tag_out = ver;
+    return true;
+}
+
+static bool classify_param_subclass(PyTypeObject* tp, PyTypeObject* param_type,
+                                    bool& has_dispatch_out, bool& inherits_disabled_tf_out) {
+    if (!param_type || !PyType_IsSubtype(tp, param_type)) return false;
+    static constexpr size_t kCacheSize = 32;
+    thread_local ParamSubclassCacheEntry cache[kCacheSize];
+    unsigned int ver = 0;
+    unsigned int pver = 0;
+    size_t slot = ((reinterpret_cast<uintptr_t>(tp) >> 4)
+        ^ (reinterpret_cast<uintptr_t>(tp) >> 10)) & (kCacheSize - 1);
+    if (valid_type_version(tp, ver) && valid_type_version(param_type, pver)
+            && cache[slot].tp == tp && cache[slot].version_tag == ver
+            && cache[slot].param_type == param_type
+            && cache[slot].param_version_tag == pver) {
+        has_dispatch_out = cache[slot].has_torch_dispatch;
+        inherits_disabled_tf_out = cache[slot].inherits_disabled_tf;
+        return true;
+    }
+    static PyObject* k_td = PyUnicode_InternFromString("__torch_dispatch__");
+    static PyObject* k_tf = PyUnicode_InternFromString("__torch_function__");
+    PyObject* td_attr = PyObject_GetAttr(reinterpret_cast<PyObject*>(tp), k_td);
+    bool has_td = false;
+    if (td_attr) {
+        has_td = (td_attr != Py_None);
+        Py_DECREF(td_attr);
+    } else if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
+        PyErr_Clear();
+    } else {
+        // Defer non-AttributeError metaclass/descriptor errors to Python fallback.
+        PyErr_Clear();
+        return false;
+    }
+    PyObject* p_tf = PyObject_GetAttr(reinterpret_cast<PyObject*>(param_type), k_tf);
+    if (!p_tf) {
+        if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
+            PyErr_Clear();
+        } else {
+            PyErr_Clear();
+            return false;
+        }
+    }
+    PyObject* c_tf = PyObject_GetAttr(reinterpret_cast<PyObject*>(tp), k_tf);
+    if (!c_tf) {
+        if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
+            PyErr_Clear();
+        } else {
+            Py_XDECREF(p_tf);
+            PyErr_Clear();
+            return false;
+        }
+    }
+    bool inherits_disabled = (c_tf == nullptr || c_tf == Py_None || (p_tf != nullptr && c_tf == p_tf));
+    Py_XDECREF(p_tf);
+    Py_XDECREF(c_tf);
+    has_dispatch_out = has_td;
+    inherits_disabled_tf_out = inherits_disabled;
+    unsigned int ver_after = 0;
+    unsigned int pver_after = 0;
+    if (valid_type_version(tp, ver_after) && valid_type_version(param_type, pver_after)) {
+        cache[slot] = {tp, param_type, ver_after, pver_after, has_td, inherits_disabled};
+    }
+    return true;
+}
+
+inline bool is_plain_mm_var(PyObject* obj, PyObject* tensor_type, PyObject* param_type,
+                            bool allow_disabled_tf = false) {
     PyTypeObject* tp = Py_TYPE(obj);
-    return tp == reinterpret_cast<PyTypeObject*>(tensor_type)
-        || (param_type && param_type != Py_None && tp == reinterpret_cast<PyTypeObject*>(param_type));
+    if (tp == reinterpret_cast<PyTypeObject*>(tensor_type)) return true;
+    if (param_type && param_type != Py_None) {
+        auto* pt = reinterpret_cast<PyTypeObject*>(param_type);
+        if (tp == pt) return true;
+        bool has_td = false;
+        bool inherits_disabled = false;
+        if (classify_param_subclass(tp, pt, has_td, inherits_disabled)) {
+            if (has_td) return false;
+            return inherits_disabled || (allow_disabled_tf && g_tf_disabled_depth > 0);
+        }
+    }
+    return false;
 }
 
 inline bool is_gemm_dtype(NanoString dt) {
@@ -342,19 +435,102 @@ PyObject* fast_linear_call(PyObject* state, PyObject* const* args,
         }
     }
 
+    // Fast C++ __torch_function__ trampoline for Parameter subclasses (e.g.
+    // vLLM BasevLLMParameter) when x is a plain Tensor and dispatch is active:
+    // invokes the subclass's __torch_function__ directly so its super() call
+    // re-enters fast_linear_call with g_tf_disabled_depth > 0, skipping the
+    // Python FX proxy / wrapper_subclass / MRO sorting loop while preserving
+    // 100% of __torch_function__ semantics.
+    if (args_ok && !kwnames && compat_fast_detail::g_tf_disabled_depth == 0
+            && ptype && ptype != Py_None
+            && Py_TYPE(x_obj) == reinterpret_cast<PyTypeObject*>(ttype)
+            && Py_TYPE(w_obj) != reinterpret_cast<PyTypeObject*>(ttype)
+            && Py_TYPE(w_obj) != reinterpret_cast<PyTypeObject*>(ptype)
+            && !compat_fast_detail::has_blocking_torch_wrapper_state(x_obj)
+            && !compat_fast_detail::has_blocking_torch_wrapper_state(w_obj)
+            && !compat_fast_detail::has_custom_op_dispatch(x_obj)
+            && !compat_fast_detail::has_custom_op_dispatch(w_obj)
+            && (b_obj == Py_None
+                || Py_TYPE(b_obj) == reinterpret_cast<PyTypeObject*>(ttype)
+                || Py_TYPE(b_obj) == reinterpret_cast<PyTypeObject*>(ptype)
+                || Py_TYPE(b_obj) == Py_TYPE(w_obj))) {
+        bool w_has_td = false;
+        bool w_inherits_disabled = false;
+        auto* w_tp = Py_TYPE(w_obj);
+        auto* p_tp = reinterpret_cast<PyTypeObject*>(ptype);
+        if (compat_fast_detail::classify_param_subclass(w_tp, p_tp, w_has_td, w_inherits_disabled)
+                && !w_has_td && !w_inherits_disabled
+                && (b_obj == Py_None
+                    || (!compat_fast_detail::has_blocking_torch_wrapper_state(b_obj)
+                        && !compat_fast_detail::has_custom_op_dispatch(b_obj)))) {
+            PyObject* weak_slot = PyTuple_GET_SIZE(state) > 8 ? PyTuple_GET_ITEM(state, 8) : Py_None;
+            PyObject* weak_self = (PyList_CheckExact(weak_slot) && PyList_GET_SIZE(weak_slot) == 1)
+                ? PyList_GET_ITEM(weak_slot, 0) : Py_None;
+            PyObject* self_fn = (weak_self != Py_None && PyWeakref_CheckRef(weak_self))
+                ? PyWeakref_GetObject(weak_self) : Py_None;
+            if (self_fn != Py_None) {
+                Py_INCREF(self_fn);
+                PyObjHolder self_hold(self_fn);
+                static PyObject* k_tf = PyUnicode_InternFromString("__torch_function__");
+                PyObjHolder tf_fn(PyObject_GetAttr(reinterpret_cast<PyObject*>(w_tp), k_tf));
+                if (!tf_fn.obj) {
+                    if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
+                        PyErr_Clear();
+                    } else {
+                        return nullptr;
+                    }
+                } else if (tf_fn.obj != Py_None) {
+                    PyObjHolder types_tup(
+                        (b_obj != Py_None && Py_TYPE(b_obj) == p_tp)
+                            ? PyTuple_Pack(3, reinterpret_cast<PyObject*>(w_tp), ptype, ttype)
+                            : PyTuple_Pack(2, reinterpret_cast<PyObject*>(w_tp), ttype));
+                    PyObjHolder call_args(
+                        (n == 2)
+                            ? PyTuple_Pack(2, x_obj, w_obj)
+                            : PyTuple_Pack(3, x_obj, w_obj, b_obj));
+                    PyObjHolder empty_kw(PyDict_New());
+                    if (!types_tup.obj || !call_args.obj || !empty_kw.obj) {
+                        return nullptr;
+                    }
+                    PyObject* vargs[4] = {self_hold.obj, types_tup.obj, call_args.obj, empty_kw.obj};
+                    PyObject* res = PyObject_Vectorcall(tf_fn.obj, vargs, 4, nullptr);
+                    if (!res) return nullptr;
+                    if (res != Py_NotImplemented) return res;
+                    Py_DECREF(res);
+                    // No other type in types_tup implements __torch_function__
+                    // (ttype has none, ptype is disabled, and b_obj is one of
+                    // None/ttype/ptype/w_tp), so match dispatch_torch_function
+                    // by raising TypeError immediately without invoking w_tp a
+                    // second time in Python fallback.
+                    PyObjHolder types_list(PySequence_List(types_tup.obj));
+                    if (types_list.obj) {
+                        PyErr_Format(
+                            PyExc_TypeError,
+                            "no implementation found for '%S' on types that implement __torch_function__: %R",
+                            self_hold.obj,
+                            types_list.obj);
+                    }
+                    return nullptr;
+                }
+            }
+        }
+    }
+
     if (args_ok && !amp_reg && !graph_capture_active() && keep_graph == 0
             && !is_parallel_linear_scope_active()
             && runtime_use_cuda() && accelerator_backend_id() == BackendId::Cuda
             && PyThreadState_GetID(PyThreadState_Get()) == tid
             && PyList_GET_SIZE(ac) == 0
-            && compat_fast_detail::is_plain_mm_var(x_obj, ttype, ptype)
-            && compat_fast_detail::is_plain_mm_var(w_obj, ttype, ptype)
-            && (b_obj == Py_None || compat_fast_detail::is_plain_mm_var(b_obj, ttype, ptype))
+            && compat_fast_detail::is_plain_mm_var(x_obj, ttype, ptype, true)
+            && compat_fast_detail::is_plain_mm_var(w_obj, ttype, ptype, true)
+            && (b_obj == Py_None || compat_fast_detail::is_plain_mm_var(b_obj, ttype, ptype, true))
             && !compat_fast_detail::has_blocking_torch_wrapper_state(x_obj)
             && !compat_fast_detail::has_blocking_torch_wrapper_state(w_obj)
             && !compat_fast_detail::has_custom_op_dispatch(x_obj)
             && !compat_fast_detail::has_custom_op_dispatch(w_obj)
-            && (b_obj == Py_None || !compat_fast_detail::has_blocking_torch_wrapper_state(b_obj))) {
+            && (b_obj == Py_None
+                || (!compat_fast_detail::has_blocking_torch_wrapper_state(b_obj)
+                    && !compat_fast_detail::has_custom_op_dispatch(b_obj)))) {
         try {
             GraphEntryScope entry{true};
             auto* xh = GET_RAW_PTR(VarHolder, x_obj);
@@ -481,6 +657,10 @@ PyObject* make_fast_tensor_matmul(PyObject* fallback, PyObject* tensor_type,
     return PyDescr_NewMethod(reinterpret_cast<PyTypeObject*>(tensor_type), &def);
 }
 
+void set_torch_function_disabled_depth(int depth) {
+    compat_fast_detail::g_tf_disabled_depth = depth > 0 ? depth : 0;
+}
+
 PyObject* make_fast_linear(PyObject* fallback, PyObject* tensor_type,
                            PyObject* param_type, PyObject* autocast_order,
                            PyObject* cublas_matmul_provider,
@@ -491,16 +671,32 @@ PyObject* make_fast_linear(PyObject* fallback, PyObject* tensor_type,
         "linear($self, /, input, weight, bias=None)\n--\n\nApplies a linear transformation."};
     uint64 tid = PyThreadState_GetID(PyThreadState_Get());
     PyObjHolder tid_obj(PyLong_FromUnsignedLongLong(tid));
-    PyObjHolder state(PyTuple_Pack(8, fallback, tensor_type,
+    PyObjHolder weak_slot(PyList_New(1));
+    if (!tid_obj.obj || !weak_slot.obj) return nullptr;
+    Py_INCREF(Py_None);
+    PyList_SET_ITEM(weak_slot.obj, 0, Py_None);
+    PyObjHolder state(PyTuple_Pack(9, fallback, tensor_type,
         param_type ? param_type : Py_None, autocast_order, tid_obj.obj,
         cublas_matmul_provider ? cublas_matmul_provider : Py_None,
         lt_linear_header ? lt_linear_header : Py_None,
-        lt_linear_source ? lt_linear_source : Py_None));
+        lt_linear_source ? lt_linear_source : Py_None,
+        weak_slot.obj));
     if (!state.obj) return nullptr;
     PyObject* owner = PyObject_GetAttrString(fallback, "__module__");
     if (!owner) { PyErr_Clear(); owner = Py_None; Py_INCREF(owner); }
     PyObjHolder owner_hold(owner);
-    return PyCFunction_NewEx(&def, state.obj, owner_hold.obj);
+    PyObject* fn = PyCFunction_NewEx(&def, state.obj, owner_hold.obj);
+    if (!fn) return nullptr;
+    // Store a weak reference to the CFunction itself inside the 1-item list
+    // slot (zero ref-cycle and no post-publish PyTuple mutation) so the fast
+    // __torch_function__ trampoline passes the exact public F.linear.
+    PyObject* weak = PyWeakref_NewRef(fn, nullptr);
+    if (weak) {
+        PyList_SetItem(weak_slot.obj, 0, weak);
+    } else {
+        PyErr_Clear();
+    }
+    return fn;
 }
 
 } // namespace jittor
