@@ -1,10 +1,43 @@
-from ._code import code_with_attributes
-from ._attributes import attribute_program, code_program
+from ._code import acl_emit, acl_program, code_with_attributes
+from ._attributes import attribute_program, code_program, runner_for_alias
 import jittor as jt
 
 
 from ._code import acl_code as rope_cmd
-from .._soc import kernel_available
+from .._soc import kernel_available, soc_name
+
+_ROPE_GRAD_SRC = (
+    "\n            // aclop\n"
+    "            RotaryPositionEmbeddingGradOpRunner op;\n"
+    "            op.add(dout, true);\n"
+    "            op.add(in1, true);\n"
+    "            op.add(in2, true);\n"
+    "            op.add(in0, true);\n"
+    "            op.add(out0, false);\n"
+    "            op.add(out1, false);\n"
+    "            op.add(out2, false);\n"
+    "            op.jt_name = \"rotary_position_embedding_grad\";\n"
+    "            op.run();\n"
+    "            "
+)
+
+_ROPE_PROGRAMS = {}
+
+
+def _rope_program(with_grad):
+    key = bool(with_grad)
+    program = _ROPE_PROGRAMS.get(key)
+    if program is None:
+        kwargs = {"attr_code": 'op.jt_name = "rotary_position_embedding";'}
+        if with_grad:
+            kwargs["multi_grad_src"] = _ROPE_GRAD_SRC
+            kwargs["extra_data"] = {
+                "multi_grad_read_inputs_mask": 7,
+                "multi_grad_read_outputs_mask": 0,
+            }
+        program = acl_program("RotaryPositionEmbedding", 3, 1, **kwargs)
+        _ROPE_PROGRAMS[key] = program
+    return program
 
 
 class ExpandRotaryCacheACL:
@@ -51,6 +84,9 @@ namespace jittor {}
         return result[0], result[1]
 
 
+_GROUPED_QK_ROPE_PROGRAMS = {}
+
+
 class GroupedQKRmsNormRotaryACL:
     def __call__(self, query, key, query_unit, key_unit, query_weight, key_weight, cos, sin, eps):
         query_rstd_shape = list(query.shape[:-1]) + [1]
@@ -58,49 +94,49 @@ class GroupedQKRmsNormRotaryACL:
         outputs = [
             jt.empty(query.shape, query.dtype),
             jt.empty(key.shape, key.dtype),
-            jt.empty(query.shape, query.dtype),
-            jt.empty(key.shape, key.dtype),
-            jt.empty(query.shape, query.dtype),
-            jt.empty(key.shape, key.dtype),
             jt.empty(query_rstd_shape, "float32"),
             jt.empty(key_rstd_shape, "float32"),
         ]
-        result = code_with_attributes(
-            backend="acl",
-            outputs=outputs,
-            inputs=[
-                query,
-                key,
-                query_unit,
-                key_unit,
-                query_weight,
-                key_weight,
-                cos,
-                sin,
-            ],
-            cuda_header="""
+        key_eps = float(eps)
+        program = _GROUPED_QK_ROPE_PROGRAMS.get(key_eps)
+        if program is None:
+            from ._code import structured_program
+            header = """
 namespace jittor {}
 #include "aclops/aclops.h"
-""",
-            cuda_src=code_program(
-                [
-                    '\n// aclop\nRmsNormOpRunner query_norm;\nquery_norm.add(in0, true);\nquery_norm.add(in2, true);\nquery_norm.add(out2, false);\nquery_norm.add(out6, false);\nquery_norm.jt_name = "grouped_qk_rms_norm_rotary";\n',
-                    attribute_program("RmsNorm", {"eps": eps}, variable="query_norm"),
-                    '\nquery_norm.run();\n\nBinaryOpRunner query_multiply;\nquery_multiply.name = "Mul";\nquery_multiply.add(in4, true);\nquery_multiply.add(out2, true);\nquery_multiply.add(out4, false);\nquery_multiply.jt_name = "grouped_qk_rms_norm_rotary";\nquery_multiply.run();\n\nRmsNormOpRunner key_norm;\nkey_norm.add(in1, true);\nkey_norm.add(in3, true);\nkey_norm.add(out3, false);\nkey_norm.add(out7, false);\nkey_norm.jt_name = "grouped_qk_rms_norm_rotary";\n',
-                    attribute_program("RmsNorm", {"eps": eps}, variable="key_norm"),
-                    '\nkey_norm.run();\n\nBinaryOpRunner key_multiply;\nkey_multiply.name = "Mul";\nkey_multiply.add(in5, true);\nkey_multiply.add(out3, true);\nkey_multiply.add(out5, false);\nkey_multiply.jt_name = "grouped_qk_rms_norm_rotary";\nkey_multiply.run();\n\nRotaryPositionEmbeddingOpRunner query_rope;\nquery_rope.add(out4, true);\nquery_rope.add(in6, true);\nquery_rope.add(in7, true);\nquery_rope.add(out0, false);\nquery_rope.jt_name = "grouped_qk_rms_norm_rotary";\nquery_rope.run();\n\nRotaryPositionEmbeddingOpRunner key_rope;\nkey_rope.add(out5, true);\nkey_rope.add(in6, true);\nkey_rope.add(in7, true);\nkey_rope.add(out1, false);\nkey_rope.jt_name = "grouped_qk_rms_norm_rotary";\nkey_rope.run();\n',
-                ]
-            ),
+#include "aclops/acl_code_attributes.h"
+"""
+            program = structured_program(
+                header,
+                code_program([
+                    '\n// aclop\nRmsNormOpRunner query_norm;\nquery_norm.add(in0, true);\nquery_norm.add(in2, true);\nquery_norm.add(out0, false);\nquery_norm.add(out2, false);\nquery_norm.jt_name = "grouped_qk_rms_norm_rotary";\n',
+                    'apply_acl_code_attributes(query_norm, data, "acl_payload.query_norm.", "RmsNorm");\n',
+                    '\nquery_norm.run();\n\nRmsNormOpRunner key_norm;\nkey_norm.add(in1, true);\nkey_norm.add(in3, true);\nkey_norm.add(out1, false);\nkey_norm.add(out3, false);\nkey_norm.jt_name = "grouped_qk_rms_norm_rotary";\n',
+                    'apply_acl_code_attributes(key_norm, data, "acl_payload.key_norm.", "RmsNorm");\n',
+                    '\nkey_norm.run();\n\nRotaryPositionEmbeddingOpRunner qk_rope;\nqk_rope.add(out0, true);\nqk_rope.add(out1, true);\nqk_rope.add(in4, true);\nqk_rope.add(in5, true);\nqk_rope.add(out0, false);\nqk_rope.add(out1, false);\nqk_rope.jt_name = "grouped_qk_rms_norm_rotary";\nqk_rope.run();\n',
+                ]),
+                {"query_norm": ("RmsNorm", {"eps": key_eps}), "key_norm": ("RmsNorm", {"eps": key_eps})},
+            )
+            _GROUPED_QK_ROPE_PROGRAMS[key_eps] = program
+        result = acl_emit(
+            program,
+            [query, key, query_weight, key_weight, cos, sin],
+            outputs=outputs,
         )
         return result[0], result[1]
 
 
 class RotaryPositionEmbeddingACL(jt.Function):
+    @staticmethod
+    def _fast_call(x, cos, sin):
+        with_grad = not getattr(jt.flags, "no_grad", 0)
+        return acl_emit(_rope_program(with_grad), [x, cos, sin], [x.dtype], [x.shape])[0]
+
     def execute(self, x, cos, sin):
         self.input = x
         self.cos = cos
         self.sin = sin
-        self._composite = int(x.shape[-2]) == 1
+        self._composite = int(x.shape[-2]) == 1 and soc_name().startswith("Ascend310P")
         if self._composite:
             # The CANN rope kernel corrupts degenerate seq_len=1 tiles on
             # Ascend310P (NaN/garbage for wide head counts). The elementwise

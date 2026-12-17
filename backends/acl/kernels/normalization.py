@@ -49,6 +49,14 @@ _ORIG_LAYER_NORM_ACL = (
 )
 _LAYER_NORM_FAST = getattr(_ORIG_LAYER_NORM_ACL, "_fast_call", None)
 
+_ORIG_RMS_NORM_ACL = (
+    RmsNormACL
+    if isinstance(RmsNormACL, type)
+    and getattr(RmsNormACL, "__module__", "").endswith(".norms_op")
+    else None
+)
+_RMS_NORM_FAST = getattr(_ORIG_RMS_NORM_ACL, "_fast_call", None)
+
 
 def layer_norm_acl(x, normalized_shape, weight, bias, eps, *, allow_bfloat16=False):
     if not isinstance(weight, jt.Var) or not isinstance(bias, jt.Var):
@@ -167,35 +175,72 @@ def _rms_norm_acl_supported(x, gamma, epsilon, x_dtype):
         and all((size > 0 for size in x_shape))
         and (gamma_shape == (x_shape[-1],))
         and (gamma_dtype in supported_gamma_dtypes.get(x_dtype, ()))
-        and (getattr(jt.flags, "no_grad", 0) or x_dtype in ("float32", "bfloat16"))
+        and (
+            getattr(jt.flags, "no_grad", 0)
+            or x_dtype in ("float32", "bfloat16")
+            or (x_dtype == "float16" and gamma_dtype == "float16"
+                and not soc_name().startswith("Ascend310P"))
+        )
         and math.isfinite(epsilon)
         and (epsilon > 0)
     )
+
+
+_IS_310P = None
+
+
+def _is_310p():
+    global _IS_310P
+    if _IS_310P is None:
+        _IS_310P = soc_name().startswith("Ascend310P")
+    return _IS_310P
 
 
 def _rms_norm_cuda_acl(x, gamma, epsilon=1e-06):
     if isinstance(x, jt.Var) and isinstance(gamma, jt.Var) and isinstance(epsilon, Real):
         x_dtype = _jittor_dtype_name(x.dtype)
         epsilon_value = float(epsilon)
-        if (x_dtype == "float16" and x.ndim and x.shape[-1] < 16
-                and soc_name().startswith("Ascend310P")):
-            # The small-width FP16 kernel can return incorrect rows on 310P.
-            # Both mapped and fresh-descriptor CodeOp paths reproduce it;
-            # leave these shapes with device primitives.
+        is_310p = _is_310p()
+        if is_310p and x_dtype == "float16" and x.ndim and x.shape[-1] < 16:
             return None
-        if (jt.flags.no_grad and x_dtype == "float16"
-                and _jittor_dtype_name(gamma.dtype) == "float16"):
+        gamma_dtype = _jittor_dtype_name(gamma.dtype)
+        if (jt.flags.no_grad and x_dtype in ("float16", "bfloat16", "float32")
+                and gamma_dtype == x_dtype):
             try:
                 return jt.core.ops.mapped_rms_norm(x, gamma, epsilon_value)
             except RuntimeError:
-                # Inspect unsupported metadata only on failure. Valid inputs
-                # must expose native/backend failures rather than fall back.
                 if not _rms_norm_acl_supported(x, gamma, epsilon_value, x_dtype):
                     return None
                 raise
+        # Fast inline check for common 910B training case (1D gamma matching x.shape[-1], matching dtype)
+        if (
+            not is_310p
+            and RmsNormACL is _ORIG_RMS_NORM_ACL
+            and _RMS_NORM_FAST is not None
+            and gamma_dtype == x_dtype
+            and x_dtype in ("float32", "bfloat16", "float16")
+            and gamma.ndim == 1
+            and x.ndim > 0
+            and x.shape[-1] == gamma.shape[0]
+            and x.numel() > 0
+            and math.isfinite(epsilon_value)
+            and epsilon_value > 0
+        ):
+            return _RMS_NORM_FAST(x, gamma, epsilon_value)
         if _rms_norm_acl_supported(x, gamma, epsilon_value, x_dtype):
+            if (RmsNormACL is _ORIG_RMS_NORM_ACL
+                    and _RMS_NORM_FAST is not None
+                    and gamma_dtype == x_dtype
+                    and not is_310p):
+                return _RMS_NORM_FAST(x, gamma, epsilon_value)
             return RmsNormACL()(x, gamma, epsilon_value)
     return None
+
+
+def _rms_norm_training_cuda_acl(x, gamma, epsilon=1e-06):
+    if getattr(jt.flags, "no_grad", 0):
+        return None
+    return _rms_norm_cuda_acl(x, gamma, epsilon)
 
 
 def _grouped_add_rms_norm_acl(x, residual, weight, eps):
@@ -295,6 +340,9 @@ def _expand_rotary_cache_acl(cache, rotary_dim):
     return None
 
 
+_GROUPED_QK_CS_CACHE = [None]
+
+
 def _grouped_qk_rms_norm_rotary_acl(
     positions,
     query,
@@ -308,13 +356,15 @@ def _grouped_qk_rms_norm_rotary_acl(
     eps,
 ):
     values = (query, key, query_weight, key_weight, cos_sin_cache)
+    toks = int(positions.numel()) if isinstance(positions, jt.Var) else 0
     if not (
         getattr(jt.flags, "no_grad", 0)
         and all((isinstance(value, jt.Var) for value in values))
         and isinstance(positions, jt.Var)
         and all((_jittor_dtype_name(value.dtype) == "bfloat16" for value in values))
         and (_jittor_dtype_name(positions.dtype) in ("int32", "int64"))
-        and (int(positions.numel()) == 1)
+        and (toks >= 1)
+        and (toks == 1 or not soc_name().startswith("Ascend310P"))
         and is_neox
         and (int(head_size) == int(rotary_dim))
         and (int(head_size) > 0)
@@ -331,8 +381,8 @@ def _grouped_qk_rms_norm_rotary_acl(
     if (
         len(query_shape) != 2
         or len(key_shape) != 2
-        or query_shape[0] != 1
-        or (key_shape[0] != 1)
+        or query_shape[0] != toks
+        or (key_shape[0] != toks)
         or (query_shape[-1] % head_size != 0)
         or (key_shape[-1] % head_size != 0)
         or (tuple(query_weight.shape) != (head_size,))
@@ -342,17 +392,25 @@ def _grouped_qk_rms_norm_rotary_acl(
     ):
         return None
 
-    selected = embedding_acl(positions.reshape((1,)), cos_sin_cache)
-    cos, sin = ExpandRotaryCacheACL()(selected)
-    cos = cos.reshape((1, 1, 1, head_size))
-    sin = sin.reshape((1, 1, 1, head_size))
-    query_4d = query.reshape((1, query_shape[-1] // head_size, 1, head_size))
-    key_4d = key.reshape((1, key_shape[-1] // head_size, 1, head_size))
+    pos_ver = positions._autograd_version() if hasattr(positions, "_autograd_version") else -1
+    csc_ver = cos_sin_cache._autograd_version() if hasattr(cos_sin_cache, "_autograd_version") else -1
+    hit = _GROUPED_QK_CS_CACHE[0]
+    if (hit is not None and hit[0] is positions and hit[1] is cos_sin_cache
+            and hit[2] == pos_ver and hit[3] == csc_ver and hit[4] == (toks, head_size)):
+        cos, sin = hit[5], hit[6]
+    else:
+        selected = embedding_acl(positions.reshape((toks,)), cos_sin_cache)
+        cos, sin = ExpandRotaryCacheACL()(selected)
+        cos = cos.reshape((1, toks, 1, head_size))
+        sin = sin.reshape((1, toks, 1, head_size))
+        _GROUPED_QK_CS_CACHE[0] = (positions, cos_sin_cache, pos_ver, csc_ver, (toks, head_size), cos, sin)
+    query_4d = query.reshape((1, toks, query_shape[-1] // head_size, head_size))
+    key_4d = key.reshape((1, toks, key_shape[-1] // head_size, head_size))
     query_out, key_out = GroupedQKRmsNormRotaryACL()(
         query_4d,
         key_4d,
-        _unit_weight(query_weight),
-        _unit_weight(key_weight),
+        query_weight,
+        key_weight,
         query_weight,
         key_weight,
         cos,
