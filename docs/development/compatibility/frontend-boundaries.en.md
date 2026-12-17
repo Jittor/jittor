@@ -169,9 +169,9 @@ placeholder names resolve through the registered dtype objects. `ones`, `zeros` 
 recognize a registered dtype in the last positional argument -- otherwise treating it as a shape
 component would silently fall back to the default float32.
 
-The frontend defines 34 distinct dtype objects, 14 of which have a native allocation/compute
+The frontend defines 41 distinct dtype objects, 15 of which have a native allocation/compute
 representation: bool, four signed integers, four unsigned integers, float16, bfloat16, float32,
-float64 and complex64. The remaining 20 are used only by import-time dictionaries and metadata
+float64, complex64 and complex128. The remaining 26 are used only by import-time dictionaries and metadata
 and **cannot** be passed to factories, casts, random generation or the dtype argument of a native
 operator. The set each backend actually supports is narrower than this framework-level set.
 

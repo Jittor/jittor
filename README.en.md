@@ -119,7 +119,7 @@ For Ascend, see the [910B guide](docs/guides/hardware/ascend-910b.en.md) and
 
 Run `python -m nox -s prefetch` in an online source development environment,
 copy the prepared dependency directory to the target machine, and point `JITTOR_OFFLINE_PATH`
-at it. Run `preflight` again to check for missing dependencies.
+at it. Then run `python -m jittor_utils.preflight` to check for missing dependencies.
 
 ### 2.6 What the first run does
 

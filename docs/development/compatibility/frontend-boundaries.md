@@ -133,8 +133,8 @@ pickle 返回规范对象，并接受旧的字符串子类 pickle 状态。dtype
 注册过的占位符名字经由注册的 dtype 对象解析。`ones`、`zeros`、`empty` 也认得出最后一个
 位置参数里的注册 dtype——把它当成形状分量会静默退回默认的 float32。
 
-前端定义了 34 个不同的 dtype 对象，其中 14 个有原生分配/计算表示：bool、四种有符号整数、
-四种无符号整数、float16、bfloat16、float32、float64 与 complex64。其余 20 个只供导入期的
+前端定义了 41 个不同的 dtype 对象，其中 15 个有原生分配/计算表示：bool、四种有符号整数、
+四种无符号整数、float16、bfloat16、float32、float64、complex64 与 complex128。其余 26 个只供导入期的
 字典与元数据使用，**不能**传给工厂函数、cast、随机数生成或原生算子的 dtype 参数。各后端
 实际支持的集合比这个框架级集合更窄。
 
