@@ -89,6 +89,7 @@ KERNELS = (
     ("nn.layer_norm.training", normalization.layer_norm_acl),
     ("nn.layer_norm.inference", normalization.layer_norm_acl),
     ("nn.batch_norm.eval", normalization._batch_norm_eval_cuda_acl),
+    ("nn.batch_norm.training", normalization._batch_norm_training_acl),
     ("nn.group_norm", normalization._group_norm_cuda_acl),
     ("nn.rms_norm.inference", normalization._rms_norm_cuda_acl),
     ("nn.rms_norm.training", normalization._rms_norm_training_cuda_acl),

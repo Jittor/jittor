@@ -291,7 +291,7 @@ def concat(arr, dim=0):
         # like an explicitly CPU-placed input already does.
         conflicting = (placement >= 0 and ambient is not None and ambient[0] >= 0
                        and ambient != (placement, max(int(first.device_id), 0)))
-        native_placement = (placement < 0 or placement == 1) and not conflicting
+        native_placement = (placement < 0 or placement == 1 or placement == 2) and not conflicting
         if isinstance(first, jt.Var) and native_placement \
                 and not select_kernel._is_registered("tensor.setitem"):
             out = native(arr, dim)

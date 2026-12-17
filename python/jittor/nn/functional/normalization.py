@@ -190,7 +190,15 @@ def _batch_norm_train(x, dims, weight, bias, eps, sync=False, process_group=None
             if fast is not None:
                 return fast
         elif selected is not None:
-            return (selected(x, weight, bias, eps),) + _batch_statistics(x, dims, sync)
+            stats_fn = getattr(selected, "_statistics_kernel", None)
+            if stats_fn is not None:
+                fast = stats_fn(x, weight, bias, eps)
+                if fast is not None:
+                    return fast
+            else:
+                y = selected(x, weight, bias, eps)
+                if y is not None:
+                    return (y,) + _batch_statistics(x, dims, sync)
     x_stats = x.float32() if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16") else x
     xmean, xvar = _batch_statistics(x_stats, dims, sync, process_group=process_group)
     xhat = _bn_normalize(x_stats, xmean, xvar, dims, eps)

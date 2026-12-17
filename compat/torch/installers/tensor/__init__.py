@@ -1381,6 +1381,27 @@ def stack(tensors, dim=0, *, axis=None, out=None):
                         out.assign(res)
                         return out
                     return tag_stack(values, dim, res)
+    if 2 <= n <= 64 and type(dim) is int:
+        first = values[0]
+        if isinstance(first, jt.Var):
+            sh = tuple(first.shape)
+            dt = first.dtype
+            nd = len(sh)
+            d = dim + nd + 1 if dim < 0 else dim
+            pb = first.placement_backend
+            dev_id = first.device_id
+            if (0 <= d <= nd and first.numel() > 0
+                    and all(isinstance(t, jt.Var) and t.dtype == dt
+                            and tuple(t.shape) == sh
+                            and t.placement_backend == pb
+                            and t.device_id == dev_id
+                            for t in values)):
+                res = _jt_concat([t.unsqueeze(d) for t in values], d)
+                res = _cat_grad_result(res, values)
+                if out is not None:
+                    out.assign(res)
+                    return out
+                return tag_stack(values, dim, res)
     res = _jt_stack(values, dim)
     if out is not None:
         out.assign(res)

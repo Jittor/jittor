@@ -150,6 +150,7 @@ def _ddp_all_reduce_grads(leaves):
     seen_unused = set()
     pending = []
     cuda_parameters = True
+    acl_parameters = True
     has_custom_group = False
     for leaf in leaves:
         state = getattr(leaf, "_jittor_ddp_state", None)
@@ -174,6 +175,8 @@ def _ddp_all_reduce_grads(leaves):
         # The parameter's declared device is authoritative for DDP placement.
         cuda_parameters = cuda_parameters and (
             leaf.placement_backend == 1 or leaf.device.type == 'cuda')
+        acl_parameters = acl_parameters and (
+            leaf.placement_backend == 2 or leaf.device.type in ('npu', 'acl'))
     for state in unused_states:
         _ddp_all_reduce_unused_state(_owner, state)
     if not pending:
@@ -183,6 +186,13 @@ def _ddp_all_reduce_grads(leaves):
         ops = getattr(_owner.jt.compile_extern, 'nccl_ops', None)
         if ops is not None and callable(getattr(ops, 'nccl_all_reduce_many', None)):
             _ddp_all_reduce_grouped(pending)
+            return
+    if acl_parameters and not has_custom_group:
+        hccl_ops = getattr(_owner.jt.compile_extern, 'hccl_ops', None)
+        world_size = int(getattr(_owner.jt.compile_extern, 'world_size', 1) or 1)
+        if (hccl_ops is not None and world_size > 1
+                and callable(getattr(hccl_ops, 'hccl_all_reduce', None))):
+            _ddp_all_reduce_hccl_bucketed(_owner, pending, hccl_ops, world_size)
             return
     dep = []
     for _order, grad, state in pending:
@@ -197,6 +207,73 @@ def _ddp_all_reduce_grads(leaves):
         else:
             producer._add_dependency(dep)
             dep = [producer]
+
+
+def _ddp_all_reduce_hccl_bucketed(owner, pending, hccl_ops, world_size,
+                                  bucket_bytes=25 << 20, max_bucket_tensors=64):
+    """Pack same-dtype ACL gradients into contiguous HCCL buckets before all-reduce.
+
+    ``pending`` is already sorted by ``_jittor_ddp_order`` (identical on every
+    rank). Grouping by first-seen dtype with deterministic byte and tensor-count
+    caps guarantees rank-identical bucket schedules while turning hundreds of
+    serial ``hccl_all_reduce`` + ``cast/div`` ops into a handful of bulk
+    collectives and one scalar multiply per bucket.
+    """
+    jt = owner.jt
+    buckets, open_by_dtype = [], {}
+    for _order, grad, _state in pending:
+        if grad.numel() == 0:
+            continue
+        key = str(grad.dtype)
+        size = int(grad.nbytes)
+        bucket = open_by_dtype.get(key)
+        if (bucket is None
+                or (bucket[1] > 0 and bucket[1] + size > bucket_bytes)
+                or len(bucket[0]) >= max_bucket_tensors):
+            bucket = [[], 0]
+            open_by_dtype[key] = bucket
+            buckets.append(bucket[0])
+        bucket[0].append(grad)
+        bucket[1] += size
+    if not buckets:
+        return
+    inv_world = 1.0 / float(world_size)
+    scale_by_dtype = {}
+    dep = []
+    with jt.no_grad():
+        for bucket in buckets:
+            if len(bucket) == 1:
+                g0 = bucket[0]
+                flat = g0 if g0._storage_is_contiguous() else g0.contiguous()
+                if flat.ndim != 1:
+                    flat = flat.reshape((-1,))
+            else:
+                pieces = [
+                    (g if g._storage_is_contiguous() else g.contiguous()).reshape((-1,))
+                    for g in bucket
+                ]
+                flat = jt.concat(pieces, dim=0)
+            reduced = hccl_ops.hccl_all_reduce(flat, "sum")
+            if not reduced.is_finished:
+                reduced.stop_fuse()
+                if dep:
+                    reduced._add_dependency(dep)
+                dep = [reduced]
+            dt = str(reduced.dtype)
+            scale = scale_by_dtype.get(dt)
+            if scale is None:
+                scale = jt.array(inv_world, dtype=reduced.dtype).stop_grad()
+                scale_by_dtype[dt] = scale
+            averaged = reduced * scale
+            if len(bucket) == 1:
+                g0 = bucket[0]
+                g0.assign(averaged.reshape(g0.shape) if tuple(averaged.shape) != tuple(g0.shape) else averaged)
+            else:
+                offset = 0
+                for g in bucket:
+                    count = int(g.numel())
+                    g.assign(averaged[offset:offset + count].reshape(g.shape))
+                    offset += count
 
 
 def _sparse_gather_profitable(grad_var, n_max, world_size, idx_dsize=8):

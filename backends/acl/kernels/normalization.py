@@ -86,7 +86,7 @@ def _batch_norm_eval_cuda_acl(x, weight, bias, running_mean, running_var, eps):
     # float16 inference call through the generic decomposition instead of
     # this fused kernel.
     values = (x, weight, bias, running_mean, running_var)
-    norm_dtypes = ("float32", "float16")
+    norm_dtypes = ("float32", "float16", "bfloat16") if supports_bfloat16() else ("float32", "float16")
     if (
         all((isinstance(value, jt.Var) for value in values))
         and (_jittor_dtype_name(x.dtype) in norm_dtypes)
@@ -107,6 +107,77 @@ def _batch_norm_eval_cuda_acl(x, weight, bias, running_mean, running_var, eps):
         ):
             return BatchNormACL(epsilon)(x, weight, bias, running_mean, running_var)
     return None
+
+
+def _batch_norm_training_statistics_acl(x, weight, bias, eps):
+    """Native ``aclnnBatchNorm`` training path returning ``(y, mean, biased_var)``."""
+    if not (isinstance(x, jt.Var) and isinstance(eps, Real)):
+        return None
+    norm_dtypes = ("float32", "float16", "bfloat16") if supports_bfloat16() else ("float32", "float16")
+    x_dt = _jittor_dtype_name(x.dtype)
+    if x_dt not in norm_dtypes:
+        return None
+    epsilon = float(eps)
+    if not (math.isfinite(epsilon) and epsilon > 0.0):
+        return None
+    shape = tuple(int(size) for size in x.shape)
+    ndim = len(shape)
+    if ndim not in (2, 3, 4, 5) or any(size <= 0 for size in shape):
+        return None
+    channels = shape[1]
+    batch_spatial = shape[0]
+    for size in shape[2:]:
+        batch_spatial *= size
+    if batch_spatial <= 1:
+        return None
+    allowed_stat_dtypes = ("float32", x_dt)
+    if isinstance(weight, jt.Var):
+        if tuple(weight.shape) != (channels,):
+            return None
+        w_dt = _jittor_dtype_name(weight.dtype)
+        if w_dt not in allowed_stat_dtypes:
+            return None
+    elif isinstance(weight, Real):
+        w_dt = None
+    else:
+        return None
+    if isinstance(bias, jt.Var):
+        if tuple(bias.shape) != (channels,):
+            return None
+        b_dt = _jittor_dtype_name(bias.dtype)
+        if b_dt not in allowed_stat_dtypes:
+            return None
+    elif isinstance(bias, Real):
+        b_dt = None
+    else:
+        return None
+    if w_dt is not None and b_dt is not None and w_dt != b_dt:
+        return None
+    stat_dt = w_dt or b_dt or x_dt
+    w_var = weight if isinstance(weight, jt.Var) else jt.full((channels,), float(weight), dtype=stat_dt).stop_grad()
+    b_var = bias if isinstance(bias, jt.Var) else jt.full((channels,), float(bias), dtype=stat_dt).stop_grad()
+    running_mean = jt.zeros((channels,), dtype=stat_dt).stop_grad()
+    running_var = jt.ones((channels,), dtype=stat_dt).stop_grad()
+    if ndim == 2:
+        x_in = x.reshape((shape[0], channels, 1, 1))
+    elif ndim == 3:
+        x_in = x.reshape((shape[0], channels, shape[2], 1))
+    else:
+        x_in = x
+    y, save_mean, save_var = BatchNormACL(
+        epsilon, momentum=0.0, is_train=True, return_stats=True
+    )(x_in, w_var, b_var, running_mean, running_var)
+    if ndim in (2, 3):
+        y = y.reshape(shape)
+    return y, save_mean, save_var
+
+
+def _batch_norm_training_acl(x, weight, bias, eps):
+    out = _batch_norm_training_statistics_acl(x, weight, bias, eps)
+    return None if out is None else out[0]
+
+
+_batch_norm_training_acl._statistics_kernel = _batch_norm_training_statistics_acl
 
 
 def _group_norm_cuda_acl(x, num_groups, weight, bias, eps):

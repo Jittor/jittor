@@ -327,8 +327,9 @@ def _coalesced_broadcast(variables, grouped):
             size = value.numel()*value.element_size()
             bucket = tails.get(key)
             # Large parameters are sent directly, and packing small ones
-            # never needs an allocation as large as the entire model.
-            if bucket is None or bucket[1]+size > (64 << 20):
+            # never needs an allocation as large as the entire model. Keep
+            # each bucket within 64 inputs so concat stays single-level.
+            if bucket is None or bucket[1]+size > (64 << 20) or len(bucket[0]) >= 64:
                 bucket = [[], 0]
                 tails[key] = bucket
                 buckets.append(bucket[0])
@@ -350,17 +351,39 @@ def _coalesced_broadcast(variables, grouped):
     return result
 
 
+def _hccl_broadcast_many_fn(hccl_ops):
+    def _run(packed):
+        out = []
+        dep = []
+        for buf in packed:
+            b = hccl_ops.hccl_broadcast(buf, 0)
+            if dep and not b.is_finished:
+                b._add_dependency(dep)
+            if not b.is_finished:
+                dep = [b]
+            out.append(b)
+        return out
+    return _run
+
+
 def _broadcast_from_rank0_many(variables):
-    """Broadcast CUDA storages together, preserving holders and aliases."""
+    """Broadcast accelerator storages together, preserving holders and aliases."""
     variables = list(variables)
     if not variables or _world_size() <= 1:
         return variables
     from jittor._runtime import step_capture
     ops = _nccl_ops()
     grouped = getattr(ops, 'nccl_broadcast_many', None) if ops is not None else None
-    if (not callable(grouped)
-            or any(value.device.type != 'cuda' for value in variables)):
-        return [_broadcast_from_rank0(value) for value in variables]
+    if callable(grouped) and all(value.device.type == 'cuda' for value in variables):
+        pass
+    else:
+        hccl_ops = getattr(jt.compile_extern, 'hccl_ops', None)
+        if (hccl_ops is not None
+                and callable(getattr(hccl_ops, 'hccl_broadcast', None))
+                and all(value.device.type in ('npu', 'acl', 'cuda') for value in variables)):
+            grouped = _hccl_broadcast_many_fn(hccl_ops)
+        else:
+            return [_broadcast_from_rank0(value) for value in variables]
     with jt.no_grad():
         if step_capture.active():
             # A physical store is executed only while tracing and does not

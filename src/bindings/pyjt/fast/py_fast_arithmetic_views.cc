@@ -1495,8 +1495,9 @@ PyObject* fast_view(PyObject* self, PyObject* shape) {
 }
 
 bool try_ordered_unaliased_inplace(PyObject* self, PyObject* value) {
+    const BackendId accel = accelerator_backend_id();
     if (!runtime_flag_no_grad() || graph_capture_active() || !runtime_use_cuda()
-            || accelerator_backend_id() != BackendId::Cuda
+            || (accel != BackendId::Cuda && accel != BackendId::Acl)
             || !is_var(self) || !is_var(value)
             || has_blocking_torch_wrapper_state(self)
             || has_blocking_torch_wrapper_state(value)) return false;
@@ -1521,11 +1522,11 @@ bool try_ordered_unaliased_inplace(PyObject* self, PyObject* value) {
             || a->shape != b->shape || a->dtype() != b->dtype()
             || a->placement != b->placement || a->device_id != b->device_id)
         return false;
-    if (a->placement.explicit_backend && a->placement.device.backend != BackendId::Cuda)
+    if (a->placement.explicit_backend && a->placement.device.backend != accel)
         return false;
     // Foreign/DLPack allocations may still have consumers in another runtime.
     // Admit only storage from this device's current ordinary allocator stack.
-    if (a->allocator != get_allocator(Device{BackendId::Cuda, a->device_id}, false))
+    if (a->allocator != get_allocator(Device{accel, a->device_id}, false))
         return false;
     Op* update = b->input();
     if (!update || !update->saved_storage_versions.empty()) return false;
@@ -1567,8 +1568,9 @@ bool try_ordered_unaliased_inplace(PyObject* self, PyObject* value) {
 }
 
 bool try_defer_unaliased_inplace(PyObject* self, PyObject* value, bool fresh_result) {
+    const BackendId accel = accelerator_backend_id();
     if (!runtime_flag_no_grad() || graph_capture_active() || !runtime_use_cuda()
-            || accelerator_backend_id() != BackendId::Cuda
+            || (accel != BackendId::Cuda && accel != BackendId::Acl)
             || !is_var(self) || !is_var(value)) return false;
     PyTensorFrontendScope frontend(self, nullptr, 0, false);
     // The generated binding holds GraphEntryScope, as assign does. This
@@ -1582,16 +1584,43 @@ bool try_defer_unaliased_inplace(PyObject* self, PyObject* value, bool fresh_res
     if (dtype != ns_float32 && dtype != ns_float16 && dtype != ns_bfloat16) return false;
     if (a == b || a->mem_ptr || a->is_finished() || target->view || target->views
             || a->share_src || a->share_next
-            || !a->is_stop_grad() || !b->is_stop_grad() || !a->is_contiguous()
+            || !a->is_stop_grad() || !a->is_contiguous()
             || a->shape != b->shape || a->dtype() != b->dtype()
             || a->placement != b->placement || a->device_id != b->device_id)
         return false;
-    if (a->placement.explicit_backend && a->placement.device.backend != BackendId::Cuda)
+    if (a->placement.explicit_backend && a->placement.device.backend != accel)
         return false;
     // These providers allocate a fresh result, rather than a view or an
     // output aliased with an input. Broader producers retain the store path.
     Op* producer = a->input();
     if (!producer || !producer->saved_storage_versions.empty()) return false;
+    // Fresh unallocated `empty()` completely overwritten by `copy_(b)` with no
+    // aliases or consumers: substitute a lazy `copy(b)` instead of synchronously
+    // materializing both the dead `empty` buffer and `b`.
+    if (!fresh_result && producer->is_op(op_ids::empty())
+            && a->_outputs.empty()
+            && a->liveness.backward.count() == 1
+            && b->is_contiguous()
+            && !b->flag(VarFlags::_execution_failed)) {
+        auto version = a->peek_storage_version();
+        if (version && (version.use_count() != 2
+                || version->externally_visible.load(std::memory_order_relaxed)))
+            return false;
+        if (a->autograd_alias && (a->autograd_alias.use_count() != 1
+                || a->autograd_alias->version.use_count() != 1))
+            return false;
+        if (!version) version = a->storage_version_token();
+        {
+            static auto make_copy = op_constructor<VarPtr, Var*>("copy");
+            VarHolder copied(make_copy(b));
+            copied.var->set_stop_grad();
+            target->assign(&copied);
+        }
+        target->own_holder();
+        target->var->set_storage_version(move(version));
+        return true;
+    }
+    if (!b->is_stop_grad()) return false;
     bool fresh_non_alias = false;
     if (fresh_result) {
         static OpId copy_id = has_op("copy") ? get_op_id("copy") : OpId{};
@@ -1652,9 +1681,12 @@ bool try_defer_unaliased_inplace(PyObject* self, PyObject* value, bool fresh_res
         target->assign(replacement);
     } else {
         // copy_(rhs) must leave the destination independent of its live RHS.
-        static auto make_copy = op_constructor<VarPtr, Var*>("copy");
-        VarHolder copied(make_copy(b));
-        target->assign(&copied);
+        {
+            static auto make_copy = op_constructor<VarPtr, Var*>("copy");
+            VarHolder copied(make_copy(b));
+            target->assign(&copied);
+        }
+        target->own_holder();
     }
     a->set_storage_version({});
     a->autograd_alias.reset();
