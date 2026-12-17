@@ -20,6 +20,67 @@ from jittor._runtime.dispatch import dispatch_context
 _ComplexNumber = jt.nn.ComplexNumber
 _dft_mat_cache = OrderedDict()
 _dft_mat_cache_limit = 16
+_interleaved_dft_cache = OrderedDict()
+_interleaved_dft_cache_limit = 64
+
+
+def _cached_interleaved_dft(kind, length, scale, real_dtype, like):
+    """Build and cache a single interleaved real GEMM matrix for 1-D FFT/RFFT/IRFFT.
+
+    Using a single interleaved matrix lets rfft/irfft/fft/ifft execute in ONE
+    aclnnMatmul plus zero-copy view_as_real/view_as_complex (no separate cos/sin
+    matmuls, no .real/.imag extraction, no stack/_make_complex copy).
+    """
+    context = dispatch_context(like)
+    key = (kind, int(length), float(scale), real_dtype, context.backend, context.device_id)
+    cached = _interleaved_dft_cache.get(key)
+    if cached is not None:
+        _interleaved_dft_cache.move_to_end(key)
+        return cached
+    L = int(length)
+    keep = L // 2 + 1
+    if kind == "rfft":
+        # [L, 2 * keep] mapping real x[..., L] -> interleaved (re, im)[..., 2 * keep]
+        m = np.arange(L, dtype=np.float64)[:, None]
+        k = np.arange(keep, dtype=np.float64)[None, :]
+        angle = (-2.0 * np.pi / L) * (m * k)
+        mat = np.empty((L, 2 * keep), dtype=real_dtype)
+        mat[:, 0::2] = (np.cos(angle) * scale).astype(real_dtype)
+        mat[:, 1::2] = (np.sin(angle) * scale).astype(real_dtype)
+    elif kind == "irfft":
+        # [2 * keep, L] mapping interleaved half-spectrum -> real x[..., L]
+        k = np.arange(keep, dtype=np.float64)[:, None]
+        m = np.arange(L, dtype=np.float64)[None, :]
+        angle = (2.0 * np.pi / L) * (k * m)
+        w = np.full((keep, 1), 2.0, dtype=np.float64)
+        w[0, 0] = 1.0
+        if L % 2 == 0:
+            w[-1, 0] = 1.0
+        w *= float(scale)
+        mat = np.empty((2 * keep, L), dtype=real_dtype)
+        mat[0::2, :] = (w * np.cos(angle)).astype(real_dtype)
+        mat[1::2, :] = (-w * np.sin(angle)).astype(real_dtype)
+    else:
+        # c2c ("fft" or "ifft"): [2 * L, 2 * L]
+        inv = (kind == "ifft")
+        m = np.arange(L, dtype=np.float64)[:, None]
+        k = np.arange(L, dtype=np.float64)[None, :]
+        angle = ((2.0 if inv else -2.0) * np.pi / L) * (m * k)
+        c = (np.cos(angle) * scale).astype(real_dtype)
+        s = (np.sin(angle) * scale).astype(real_dtype)
+        mat = np.empty((2 * L, 2 * L), dtype=real_dtype)
+        mat[0::2, 0::2] = c
+        mat[0::2, 1::2] = s
+        mat[1::2, 0::2] = -s
+        mat[1::2, 1::2] = c
+    with device_scope_like(like):
+        var = jt.array(mat, dtype=real_dtype)
+        if context.device_id >= 0:
+            var = var.to_device(context.device_id)
+    _interleaved_dft_cache[key] = var
+    if len(_interleaved_dft_cache) > _interleaved_dft_cache_limit:
+        _interleaved_dft_cache.popitem(last=False)
+    return var
 _cufft_ops_cache = None
 _cufft_ops_checked = False
 _cufft_eager_rfft = None
@@ -420,6 +481,27 @@ def _fft_core(value, size, dim, inverse, norm=None):
         if fast is not None:
             return fast
     value, restore = _to_last(value, dim)
+    if (
+        isinstance(value, jt.Var)
+        and _jittor_dtype_name(value.dtype) == "complex64"
+        and dispatch_context(value).backend == "acl"
+    ):
+        in_len = int(value.shape[-1])
+        length = in_len if size is None else int(size)
+        if length > 0 and length <= 2048:
+            with device_scope_like(value):
+                pair = jt.nn.view_as_real(value if value._storage_is_contiguous() else value.contiguous())
+                if in_len != length:
+                    pair = _resize_at(pair, pair.ndim - 2, length)
+                pair_flat = pair.reshape(list(pair.shape[:-2]) + [2 * length])
+                scale = _fft_norm_scale(length, inverse, norm)
+                w_mat = _cached_interleaved_dft("ifft" if inverse else "fft", length, scale, "float32", pair_flat)
+                out_ri = jt.matmul(pair_flat, w_mat)
+                out_pair = out_ri.reshape(list(pair.shape[:-2]) + [length, 2])
+                output = jt.nn.view_as_complex(out_pair)
+                if restore is not None:
+                    output = output.permute(*restore)
+                return output
     real0, imag0 = _real_imag(value)
     real = _resize_last(real0, size)
     imag = _resize_last(imag0, size) if imag0 is not None else None
@@ -552,6 +634,25 @@ def rfft(input, n=None, dim=-1, norm=None):
         if fast is not None:
             return fast
     value, restore = _to_last(input, dim)
+    if (
+        isinstance(value, jt.Var)
+        and not value.dtype.is_complex()
+        and dispatch_context(value).backend == "acl"
+    ):
+        real = _resize_last(value, n)
+        length = int(real.shape[-1])
+        keep = length // 2 + 1
+        real_dtype = "float64" if _jittor_dtype_name(real.dtype) == "float64" else "float32"
+        if real_dtype == "float32" and length > 0 and length <= 4096:
+            scale = _fft_norm_scale(length, False, norm)
+            w_mat = _cached_interleaved_dft("rfft", length, scale, real_dtype, real)
+            x_in = real if _jittor_dtype_name(real.dtype) == real_dtype else real.cast(real_dtype)
+            out_ri = jt.matmul(x_in, w_mat)
+            out_pair = out_ri.reshape(list(x_in.shape[:-1]) + [keep, 2])
+            output = jt.nn.view_as_complex(out_pair)
+            if restore is not None:
+                output = output.permute(*restore)
+            return output
     real0, imag0 = _real_imag(value)
     real = _resize_last(real0, n)
     length = real.shape[-1]
@@ -676,6 +777,30 @@ def irfft(input, n=None, dim=-1, norm=None):
                 res = _cufft_eager_irfft(input, length, float(scale))
                 if res is not None:
                     return res
+    if (
+        isinstance(input, jt.Var)
+        and _jittor_dtype_name(input.dtype) == "complex64"
+        and dispatch_context(input).backend == "acl"
+    ):
+        moved, restore = _to_last(input, dim)
+        half = int(moved.shape[-1])
+        length = (2 * (half - 1)) if n is None else int(n)
+        if length < 1:
+            raise RuntimeError(
+                f"irfft: invalid number of data points ({length}) specified")
+        keep = length // 2 + 1
+        if length <= 4096:
+            with device_scope_like(moved):
+                pair = jt.nn.view_as_real(moved if moved._storage_is_contiguous() else moved.contiguous())
+                if half != keep:
+                    pair = _resize_at(pair, pair.ndim - 2, keep)
+                pair_flat = pair.reshape(list(pair.shape[:-2]) + [2 * keep])
+                scale = _fft_norm_scale(length, True, norm)
+                w_mat = _cached_interleaved_dft("irfft", length, scale, "float32", pair_flat)
+                out_real = jt.matmul(pair_flat, w_mat)
+                if restore is not None:
+                    out_real = out_real.permute(*restore)
+                return out_real
     # ``_real_imag`` is the accessor that tells a real input apart from a
     # complex one; ``input.real``/``input.imag`` cannot, because a real Var
     # answers both (returning itself and a zero Var).

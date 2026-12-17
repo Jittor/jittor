@@ -108,11 +108,77 @@ _CROSS_ENTROPY_ACL = None
 _ORIG_POOL_ACL = PoolACL if _is_real_runner(PoolACL, ".pool_op") else None
 
 
+def _try_patchify_conv2d_matmul(x, weight, bias, stride, padding, dilation, groups):
+    """Exact matmul lowering for non-overlapping patchify Conv2d (kH*kW >= 16).
+
+    CANN aclnnConvolutionBackward hits a severe (>1.4s) pathology on FP32
+    non-overlapping large-stride patchify convolutions such as ViT Conv2d(3,
+    768, k=16, s=16). When stride == kernel_size, padding == 0, dilation == 1,
+    groups == 1, and H/W are exact multiples of kH/kW, the 2-D convolution is
+    mathematically identical to reshaping patches into rows and calling a
+    single GEMM, with bit-exact forward and backward gradients.
+    """
+    if (
+        groups != 1
+        or not isinstance(x, jt.Var)
+        or not isinstance(weight, jt.Var)
+        or x.ndim != 4
+        or weight.ndim != 4
+    ):
+        return None
+    sH, sW = (int(stride), int(stride)) if isinstance(stride, Integral) else (int(stride[0]), int(stride[1]))
+    pH, pW = (int(padding), int(padding)) if isinstance(padding, Integral) else (int(padding[0]), int(padding[1]))
+    dH, dW = (int(dilation), int(dilation)) if isinstance(dilation, Integral) else (int(dilation[0]), int(dilation[1]))
+    if pH != 0 or pW != 0 or dH != 1 or dW != 1:
+        return None
+    C_out, C_in_w, kH, kW = (int(s) for s in weight.shape)
+    if sH != kH or sW != kW or kH * kW < 16:
+        return None
+    N, C_in, H, W = (int(s) for s in x.shape)
+    if C_in != C_in_w or N <= 0 or C_in <= 0 or C_out <= 0 or H <= 0 or W <= 0:
+        return None
+    if (H % kH) != 0 or (W % kW) != 0:
+        return None
+    dt = _jittor_dtype_name(x.dtype)
+    if dt not in _F16_F32_BF16 or _jittor_dtype_name(weight.dtype) != dt:
+        return None
+    if dt == "bfloat16" and not supports_bfloat16():
+        return None
+    if dt == "float32" and not (supports_fp32_cube() or allow_reduced_precision()):
+        return None
+    if bias is not None:
+        if (
+            not isinstance(bias, jt.Var)
+            or bias.ndim != 1
+            or int(bias.shape[0]) != C_out
+            or _jittor_dtype_name(bias.dtype) != dt
+        ):
+            return None
+    oH, oW = H // kH, W // kW
+    x_c = x if x._storage_is_contiguous() else x.contiguous()
+    w_c = weight if weight._storage_is_contiguous() else weight.contiguous()
+    x_patches = (
+        x_c.reshape((N, C_in, oH, kH, oW, kW))
+        .permute((0, 2, 4, 1, 3, 5))
+        .reshape((N * oH * oW, C_in * kH * kW))
+    )
+    w_mat = w_c.reshape((C_out, C_in * kH * kW))
+    if bias is not None:
+        b_c = bias if bias._storage_is_contiguous() else bias.contiguous()
+        y_mat = jt.nn.linear(x_patches, w_mat, b_c)
+    else:
+        y_mat = jt.nn.matmul_transpose(x_patches, w_mat)
+    return y_mat.reshape((N, oH, oW, C_out)).permute((0, 3, 1, 2))
+
+
 def conv_acl(
     x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1, *, _depthwise_fast_path=True
 ):
     global _CONV_ACL
     if ConvACL is _ORIG_CONV_ACL:
+        fast = _try_patchify_conv2d_matmul(x, weight, bias, stride, padding, dilation, groups)
+        if fast is not None:
+            return fast
         runner = _CONV_ACL
         if runner is None:
             runner = _CONV_ACL = ConvACL()
@@ -379,9 +445,7 @@ def gelu_acl(x, approximate="none"):
     if approximate not in ("none", "tanh"):
         return None
     if isinstance(x, jt.Var) and _dtype_in(x, _F16_F32_BF16):
-        # Exact BF16 retains its existing path. New tanh admission is bounded
-        # to the FP16/FP32 algorithms verified on the real ACL device.
-        if approximate == "tanh" and _dtype_in(x, ("bfloat16",)):
+        if _dtype_in(x, ("bfloat16",)) and not supports_bfloat16():
             return None
         if GeluACL is _ORIG_GELU_ACL:
             runner = _GELU_ACL

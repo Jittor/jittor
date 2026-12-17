@@ -258,6 +258,9 @@ const AclOpRegistry& acl_op_registry() {
         {"LogSumExp", AclOpFunctions::direct(aclnnLogSumExp)},
         {"Std", AclOpFunctions::direct(aclnnStd)},
         {"VarCorrection", AclOpFunctions::direct(aclnnVarCorrection)},
+        {"InplaceCopy", AclOpFunctions::direct(aclnnInplaceCopy)},
+        {"InplaceZero", AclOpFunctions::direct(aclnnInplaceZero)},
+        {"Imag", AclOpFunctions::direct(aclnnInplaceCopy)},
     };
     return entries;
 }

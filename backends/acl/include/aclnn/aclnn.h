@@ -227,6 +227,8 @@
 #include "aclnnop/aclnn_logsumexp.h"
 #include "aclnnop/aclnn_std.h"
 #include "aclnnop/aclnn_var.h"
+#include "aclnnop/aclnn_copy.h"
+#include "aclnnop/aclnn_zero.h"
 
 #define CHECK_RET(cond, return_expr) \
   do                                 \

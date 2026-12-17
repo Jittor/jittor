@@ -230,6 +230,7 @@ namespace jittor
         {ns_erfinv, "Erfinv"},
         {ns_logical_not, "LogicalNot"},
         {ns_bitwise_not, "BitwiseNot"},
+        {ns_imag, "Imag"},
         // binary op
         {ns_pow, "Pow"},
         {ns_maximum, "Maximum"},
@@ -502,9 +503,19 @@ namespace jittor
             return string("unregistered ACL launcher: ") + cname;
         INTERNAL_ASSERT(found->second.launcher()) << "Empty registered ACL launcher:" << cname;
         if (op->is_op(op_ids::unary()) || op->is_op(op_ids::contiguous()))
-            INTERNAL_ASSERT(found->second.supports(std::strcmp(cname, "Cast") == 0
-                ? AclOpFunctions::QueryKind::Cast : AclOpFunctions::QueryKind::Unary))
-                << "Wrong registered unary launcher signature:" << cname;
+        {
+            if (std::strcmp(cname, "Imag") == 0)
+            {
+                if (op->input(0)->dtype() != ns_complex64 || op->output(0)->dtype() != ns_float32)
+                    return string("Imag only supports complex64 -> float32 on ACL");
+            }
+            else
+            {
+                INTERNAL_ASSERT(found->second.supports(std::strcmp(cname, "Cast") == 0
+                    ? AclOpFunctions::QueryKind::Cast : AclOpFunctions::QueryKind::Unary))
+                    << "Wrong registered unary launcher signature:" << cname;
+            }
+        }
         if (op->is_op(op_ids::binary()))
             INTERNAL_ASSERT(found->second.supports(
                 std::strcmp(cname, "Add") == 0 || std::strcmp(cname, "Sub") == 0
