@@ -20,10 +20,10 @@ For the maintained downstream integration repositories, see [JittorEcosystem](ht
 
 | Project | Purpose |
 | --- | --- |
-| [实例分割](https://github.com/Jittor/InstanceSegmentation-jittor) | Instance segmentation |
-| [语义分割](https://github.com/Jittor/segmentation-jittor) | Semantic segmentation |
-| [遥感检测](https://github.com/Jittor/JDet) | Remote-sensing object detection |
-| [医学图像分割](https://github.com/THU-CVlab/JMedSeg) | Medical image segmentation |
+| [InstanceSegmentation-jittor](https://github.com/Jittor/InstanceSegmentation-jittor) | Instance segmentation |
+| [segmentation-jittor](https://github.com/Jittor/segmentation-jittor) | Semantic segmentation |
+| [JDet](https://github.com/Jittor/JDet) | Remote-sensing object detection |
+| [JMedSeg](https://github.com/THU-CVlab/JMedSeg) | Medical image segmentation |
 | [PraNet](https://github.com/DengPingFan/PraNet) | Polyp segmentation |
 | [SINet-V2](https://github.com/GewelsJI/SINet-V2) | Concealed-object detection |
 | [PFSegNets](https://github.com/Jittor/PFSegNets-Jittor) | Aerial image segmentation |
@@ -32,9 +32,9 @@ For the maintained downstream integration repositories, see [JittorEcosystem](ht
 
 | Project | Purpose |
 | --- | --- |
-| [点云](https://github.com/Jittor/PointCloudLib) | Point-cloud classification and segmentation |
+| [PointCloudLib](https://github.com/Jittor/PointCloudLib) | Point-cloud classification and segmentation |
 | [PCT](https://github.com/MenghaoGuo/PCT) | Point Cloud Transformer |
-| [可微渲染](https://github.com/Jittor/jrender) | Differentiable surface and volume rendering |
+| [jrender](https://github.com/Jittor/jrender) | Differentiable surface and volume rendering |
 | [di-fusion-network-jittor](https://github.com/heiwang1997/di-fusion-network-jittor) | Online implicit 3D reconstruction |
 | [PRS-Net](https://github.com/IGLICT/PRS-NET-Jittor) | Planar symmetry detection for 3D models |
 | [CMIC-Retrieval](https://github.com/IGLICT/IBSR_jittor) | Single-image 3D shape retrieval |

@@ -103,11 +103,11 @@ one `jtrun` with the same master address reachable from all nodes, a nonzero por
 id, and the local process count:
 
 ```bash
-# 节点 0；MASTER_ADDR 指向该节点可被其他节点访问的地址。
+# node 0; MASTER_ADDR is this node's address as the other nodes can reach it.
 jtrun --nnodes=2 --node-rank=0 --rdzv-id=training-job \
   --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
   --nproc-per-node=2 --device-ids="<local-device-list>" train.py
-# 节点 1，地址、端口、job id 和本地进程数保持一致。
+# node 1, with the same address, port, job id and local process count.
 jtrun --nnodes=2 --node-rank=1 --rdzv-id=training-job \
   --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
   --nproc-per-node=2 --device-ids="<local-device-list>" train.py

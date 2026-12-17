@@ -13,10 +13,10 @@ peak, who was alive at that moment, and who created them?
 ```python
 import jittor as jt
 
-with jt.profile() as prof:          # 默认：设备时间（有 CUPTI 时）+ 显存
+with jt.profile() as prof:          # default: device time (when CUPTI is present) + memory
     train_step()
-print(prof.summary())               # 主机拆分、设备拆分、瓶颈判断、算子/kernel/调用点表、显存
-prof.export_chrome_trace("step.json")   # chrome://tracing 或 Perfetto 打开
+print(prof.summary())               # host and device breakdowns, bottleneck verdict, operator/kernel/call-site tables, memory
+prof.export_chrome_trace("step.json")   # open in chrome://tracing or Perfetto
 ```
 
 In Torch compatibility mode, `torch.profiler.profile` and

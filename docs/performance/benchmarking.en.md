@@ -24,7 +24,7 @@ result = jt.benchmark(
     warmup=2,
     repeat=10,
 )
-print(result.median, result.samples)  # 单位：秒
+print(result.median, result.samples)  # in seconds
 ```
 
 The input pool is snapshotted and materialized before timing, then consumed in

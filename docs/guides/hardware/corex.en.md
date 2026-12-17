@@ -48,7 +48,7 @@ export JITTOR_LAB_ROOT="${JITTOR_LAB_ROOT:-$(cd .. && pwd)/jittor-lab}"
 export JITTOR_HOME="$JITTOR_LAB_ROOT/_state/corex/jittor-home"
 export TMPDIR="$JITTOR_LAB_ROOT/_state/corex/tmp"
 mkdir -p "$JITTOR_HOME" "$TMPDIR"
-export CUDA_VISIBLE_DEVICES=<分配到的设备>
+export CUDA_VISIBLE_DEVICES=<the devices you were allocated>
 PYTHONPATH="$PWD/python" python -m pytest -q \
   tests/backends/corex/test_corex_discovery.py
 ```

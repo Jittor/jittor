@@ -42,9 +42,9 @@ The Torch frontend likewise has two separate switches, consistent with torch
 semantics:
 
 ```python
-torch.set_float32_matmul_precision("high")   # 只影响 matmul
-torch.backends.cudnn.allow_tf32 = True       # 只影响 cuDNN（卷积与 RNN）
-torch.backends.cuda.matmul.allow_tf32 = True # matmul 的另一种拼写，同一个开关
+torch.set_float32_matmul_precision("high")   # affects matmul only
+torch.backends.cudnn.allow_tf32 = True       # affects cuDNN only (convolution and RNN)
+torch.backends.cuda.matmul.allow_tf32 = True # another spelling for matmul, the same switch
 ```
 
 Both frontends share torch's defaults: matmul is `highest` and cuDNN is `high`

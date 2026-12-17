@@ -166,7 +166,7 @@ empty extension to pass for the complete package.
 
 ### Source without a release version and SCM wheels
 
-If the regenerated inventory version is exactly `source@<上游完整 SHA>`, the actual
+If the regenerated inventory version is exactly `source@<full upstream SHA>`, the actual
 installed package may carry an SCM development version built from that commit. Both sides'
 `downstream_versions` must keep the same real installed version; do not modify the package's
 `__version__`, label a development commit as a formal release, or write `source@SHA` as the
@@ -187,11 +187,11 @@ installed contents:
 
 ```json
 "downstream_distribution": {
-  "repo": "<仓库名>",
-  "version": "<实际安装的 SCM 版本>",
-  "wheel_sha256": "<上面原始 wheel 的 SHA256>",
-  "source_sha256": {"<package_sources 源码路径>": "<实际安装文件的 SHA256，逐项完整记录>"},
-  "generated_source_sha256": {"<wheel 中额外生成的 Python 文件路径>": "<实际安装文件 SHA256>"}
+  "repo": "<repository name>",
+  "version": "<the SCM version actually installed>",
+  "wheel_sha256": "<SHA256 of the raw wheel above>",
+  "source_sha256": {"<source path under package_sources>": "<SHA256 of the installed file; record every entry in full>"},
+  "generated_source_sha256": {"<path of a Python file generated into the wheel>": "<SHA256 of the installed file>"}
 }
 ```
 
@@ -234,19 +234,19 @@ gradient must be checked.
 
 ```json
 {
-  "repo": "transformers", "case": "<真实case>", "status": "passed", "level": 2, "tier": "broad",
-  "jittor_commit": "<40位SHA>",
-  "upstream": {"commit": "<40位SHA>", "version": "<源码版本>", "remote": "<实际上游URL>"},
-  "downstream_versions": {"candidate": "<源码版本>", "oracle": "<源码版本>"},
-  "registry_refs": [{"repo": "transformers", "axis": "model_family", "member": "<自动registry中的键>"}],
+  "repo": "transformers", "case": "<the real case>", "status": "passed", "level": 2, "tier": "broad",
+  "jittor_commit": "<40-character SHA>",
+  "upstream": {"commit": "<40-character SHA>", "version": "<source version>", "remote": "<the real upstream URL>"},
+  "downstream_versions": {"candidate": "<source version>", "oracle": "<source version>"},
+  "registry_refs": [{"repo": "transformers", "axis": "model_family", "member": "<key in the generated registry>"}],
   "device": "cpu", "observed_device": "cpu",
   "platform": {
-    "os": "<OS>", "cpu": "<型号>", "accelerator_model": "not-applicable", "card_count": 0, "card_indices": [],
+    "os": "<OS>", "cpu": "<model>", "accelerator_model": "not-applicable", "card_count": 0, "card_indices": [],
     "driver": "not-applicable", "cuda": "not-applicable", "cann": "not-applicable", "nvcc": "not-applicable",
-    "gcc": "<版本>", "nvidia_wheels": {},
+    "gcc": "<version>", "nvidia_wheels": {},
     "precision": {"matmul": false, "cudnn": false, "cudnn_benchmark": false, "matmul_precision": "highest"},
     "jittor_flags": {"use_cuda": 0, "use_acl": 0, "graph_replay": "eager", "tf32": false, "hf32": false},
-    "oracle": {"is_shim": false, "torch_version": "<版本>", "torch_npu_version": "not-applicable", "binary_extension": "<真实_C.so>"}
+    "oracle": {"is_shim": false, "torch_version": "<version>", "torch_npu_version": "not-applicable", "binary_extension": "<the real _C.so>"}
   },
   "inputs": {"seed": 0, "hf_hub_offline": true, "shape_kind": "tiny"},
   "numerics": {
@@ -255,14 +255,14 @@ gradient must be checked.
     "parameter_gradients": {"requested": 1, "checked": 1}, "input_gradients": {"requested": 0, "checked": 0}
   },
   "evidence": {
-    "command": "<完整命令>", "report": "<commit-pinned-historical-report-URL>", "gate_nodeid": "<文件>::<真实测试节点>",
+    "command": "<the full command>", "report": "<commit-pinned-historical-report-URL>", "gate_nodeid": "<file>::<the real test node>",
     "artifacts": [
-      {"role": "reference", "path": "<checkout外原始输出>", "sha256": "<SHA256>"},
-      {"role": "candidate", "path": "<checkout外原始输出>", "sha256": "<SHA256>"},
-      {"role": "comparison", "path": "<checkout外数值比较>", "sha256": "<SHA256>"},
-      {"role": "platform", "path": "<checkout外平台快照>", "sha256": "<SHA256>"},
-      {"role": "base-comparison", "path": "<verify_repo的原始JSON报告>", "sha256": "<SHA256>"},
-      {"role": "perturb-comparison", "path": "<固定权重输入扰动比较JSON>", "sha256": "<SHA256>"}
+      {"role": "reference", "path": "<raw output, outside the checkout>", "sha256": "<SHA256>"},
+      {"role": "candidate", "path": "<raw output, outside the checkout>", "sha256": "<SHA256>"},
+      {"role": "comparison", "path": "<numerical comparison, outside the checkout>", "sha256": "<SHA256>"},
+      {"role": "platform", "path": "<platform snapshot, outside the checkout>", "sha256": "<SHA256>"},
+      {"role": "base-comparison", "path": "<raw JSON report from verify_repo>", "sha256": "<SHA256>"},
+      {"role": "perturb-comparison", "path": "<JSON comparing input perturbations at fixed weights>", "sha256": "<SHA256>"}
     ]
   }
 }
@@ -284,7 +284,7 @@ These hashes prove what was actually installed in this run; they must still be c
 
 `coverage[].verified_scenarios` keeps the case, its repo, the verified L level, the complete cross-library `registry_refs`, tiny/real, and the actual trainable/frozen parameter scope. A family numerator must be read together with its scenarios: Llama+LoRA at L3 must not be written as dense Llama full-parameter L3, and for an L2 scenario without training proof the parameter-update scope is explicitly null. Schema v1 is no longer used for new level grants; regenerate the v2 bindings from the raw measurements.
 
-By default evidence is still bound to the current HEAD. Auditing historical reports may pass `--baseline <完整40位Jittor SHA>` explicitly; that SHA must be a real commit in the local Git, and the output records `baseline_policy=explicit-historical`, the measured baseline and the current `auditor_commit`. This only re-audits evidence for an old commit; it cannot prove the current code also passes. Never change the SHA in an old measurement to the current HEAD; new acceptance for the current tree must re-run the computation.
+By default evidence is still bound to the current HEAD. Auditing historical reports may pass `--baseline <full 40-character Jittor SHA>` explicitly; that SHA must be a real commit in the local Git, and the output records `baseline_policy=explicit-historical`, the measured baseline and the current `auditor_commit`. This only re-audits evidence for an old commit; it cannot prove the current code also passes. Never change the SHA in an old measurement to the current HEAD; new acceptance for the current tree must re-run the computation.
 
 The existing [`verify_repo.py`](https://github.com/Jittor/jittor/blob/master/tools/ecosystem/verify_repo.py)
 reuses the ecosystem runners and can quickly produce both sides' raw metadata and numerical
@@ -315,16 +315,16 @@ Owner: <maintainer role>
 Review when: <upstream/compat/runtime/driver/measurement changes>
 
 Upstream: <remote, full SHA, source+installed version, source hashes>
-Platform: <固定平台块；仅引用外部文件还不够，关键值必须在报告可读>
+Platform: <the fixed platform block; citing an external file is not enough -- the key values must be readable in the report>
 Sampling: core <x> scenarios / broad <y> / tail <z>; selection rationale
 
 | Model family / method / exact spec | CPU① level | Device③ level | Speed ratio / agreement | Status / evidence |
 | ... | ... | ... | ... | ... |
 
-Breadth: <X / N @ upstream SHA, 分轴分设备；未验证/未抽查数量>
-Commands: <完整重现命令，包括明确CPU禁CUDA和独立缓存>
-Artifacts: <lab相对路径、SHA256、未版本化>
-Limits: <未覆盖的API/精度/设备/级别；缺硬件和环境错误分别写>
+Breadth: <X / N @ upstream SHA, per axis and per device; how many were unverified or not sampled>
+Commands: <the full reproduction command, including an explicit CPU-only/no-CUDA setting and a separate cache>
+Artifacts: <lab-relative paths, SHA256, unversioned>
+Limits: <APIs/precisions/devices/levels not covered; list missing hardware and environment errors separately>
 ```
 
 Keep unverified cells when there is no acceptable evidence. The negative test for this protocol
