@@ -278,6 +278,26 @@ def test_triton_callable_grid_constexpr_and_hot_cache(monkeypatch):
         assert int(y.cpu().item()) == 4
         assert bool(getattr(_probe, "_jt_hot_graph_cache", None))
 
+        # Implicit-None arguments are also specialized as compile-time constants in Triton
+        @triton.jit
+        def _optional_probe(dst_ptr, v):
+            tl.store(dst_ptr, 10 if v is None else 20 + v)
+
+        def _none_mutating_grid(meta):
+            meta["v"] = 7
+            return (1,)
+
+        _optional_probe[_none_mutating_grid](y, None)
+        assert int(y.cpu().item()) == 10
+        assert not getattr(_optional_probe, "_jt_hot_graph_cache", None)
+
+        # Verify the eager _run path preserves implicit-None and explicit constexpr identically
+        monkeypatch.setenv("JITTOR_TRITON_GRAPH_NODE", "0")
+        _optional_probe[_none_mutating_grid](y, None)
+        assert int(y.cpu().item()) == 10
+        _probe[_const_mutating_grid](y, 3, C=1)
+        assert int(y.cpu().item()) == 4
+
 
 # =============================================================================
 # 2. Hopper FA3 graceful fallback, view peeling, and short_attention SM90 guard
@@ -804,13 +824,15 @@ def test_depthwise_conv1d_and_transpose1d_autocast_parity(ac_dtype, rtol, atol):
 
 
 @pytest.mark.skipif(not _HAS_CUDA, reason="requires CUDA")
-@pytest.mark.parametrize("dt,xv,wv,bv,expected", [
-    (torch.float16, 128.125, 256.25, -32832.0, 0.0),
-    (torch.bfloat16, 129.0, 258.0, -33280.0, 0.0),
-    (torch.float16, 256.0, 256.0, -1024.0, float("inf")),
+@pytest.mark.parametrize("dt,xv,wv,bv,expected_c1,expected_ct", [
+    (torch.float16, 128.125, 256.25, -32832.0, 0.03125, 0.0),
+    (torch.bfloat16, 129.0, 258.0, -33280.0, 2.0, 0.0),
+    (torch.float16, 256.0, 256.0, -1024.0, 64512.0, float("inf")),
 ])
-def test_depthwise_conv1d_and_transpose1d_bias_rounding_and_overflow(dt, xv, wv, bv, expected):
-    """Convolution rounds to output dtype before adding bias, matching base & PyTorch semantics."""
+def test_depthwise_conv1d_and_transpose1d_bias_rounding_and_overflow(
+    dt, xv, wv, bv, expected_c1, expected_ct
+):
+    """Match PyTorch 2.11 bias rounding semantics: FP32-accumulated for conv1d, target-dtype for conv_transpose1d."""
     with torch.no_grad():
         x = torch.full((2, 5, 47), xv, device="cuda", dtype=dt)
         w = torch.full((5, 1, 5), wv, device="cuda", dtype=dt)
@@ -828,10 +850,10 @@ def test_depthwise_conv1d_and_transpose1d_bias_rounding_and_overflow(dt, xv, wv,
             assert select_kernel("nn.depthwise_conv_transpose1d", x_ct, w_ct, b, st, 0, 0, 5, dil) is not None
             y_ct = F.conv_transpose1d(x_ct, w_ct, b, stride=st, dilation=dil, groups=5)
             out_ct = float(y_ct.float().cpu().numpy()[0, 0, 0])
-            if math.isinf(expected):
+            if math.isinf(expected_ct):
                 assert math.isinf(out_ct) and out_ct > 0
             else:
-                assert out_ct == expected
+                assert out_ct == expected_ct
 
         # conv1d: smem tail (L_out<1024), smem 4-way unrolled (L_out>=1024), direct (large dilation)
         w1 = torch.zeros((5, 1, 5), device="cuda", dtype=dt)
@@ -844,10 +866,7 @@ def test_depthwise_conv1d_and_transpose1d_bias_rounding_and_overflow(dt, xv, wv,
             assert select_kernel("nn.depthwise_conv1d", x_c1, w1, b, st, 0, dil, 5) is not None
             y_c1 = F.conv1d(x_c1, w1, b, stride=st, dilation=dil, groups=5)
             out_c1 = float(y_c1.float().cpu().numpy()[0, 0, 0])
-            if math.isinf(expected):
-                assert math.isinf(out_c1) and out_c1 > 0
-            else:
-                assert out_c1 == expected
+            assert out_c1 == expected_c1
 
 
 # =============================================================================

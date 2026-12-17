@@ -18,12 +18,6 @@ _CONV1D_HEADER = r"""
 #include <stdint.h>
 
 template <typename T>
-__device__ __forceinline__ T jt_dw_finalize(float acc, float bval, int has_bias) {
-    T conv_val = static_cast<T>(acc);
-    return has_bias ? static_cast<T>(static_cast<float>(conv_val) + bval) : conv_val;
-}
-
-template <typename T>
 __global__ __launch_bounds__(256) static void jt_dw_conv1d_smem_kernel(
     const T* __restrict__ x,
     const T* __restrict__ w,
@@ -62,7 +56,7 @@ __global__ __launch_bounds__(256) static void jt_dw_conv1d_smem_kernel(
         T* y_row = y + (size_t)nc * (size_t)L_out;
         int64_t o0 = o_base + tid;
         if (o_base + 1024 <= L_out) {
-            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+            float acc0 = bval, acc1 = bval, acc2 = bval, acc3 = bval;
             int64_t b0 = (int64_t)tid * stride;
             int64_t b1 = (int64_t)(tid + 256) * stride;
             int64_t b2 = (int64_t)(tid + 512) * stride;
@@ -76,22 +70,22 @@ __global__ __launch_bounds__(256) static void jt_dw_conv1d_smem_kernel(
                 acc2 = fmaf(sx[b2 + kd], wk, acc2);
                 acc3 = fmaf(sx[b3 + kd], wk, acc3);
             }
-            y_row[o0]       = jt_dw_finalize<T>(acc0, bval, has_bias);
-            y_row[o0 + 256] = jt_dw_finalize<T>(acc1, bval, has_bias);
-            y_row[o0 + 512] = jt_dw_finalize<T>(acc2, bval, has_bias);
-            y_row[o0 + 768] = jt_dw_finalize<T>(acc3, bval, has_bias);
+            y_row[o0]       = static_cast<T>(acc0);
+            y_row[o0 + 256] = static_cast<T>(acc1);
+            y_row[o0 + 512] = static_cast<T>(acc2);
+            y_row[o0 + 768] = static_cast<T>(acc3);
         } else {
             #pragma unroll
             for (int u = 0; u < 4; ++u) {
                 int64_t o = o0 + (int64_t)u * 256;
                 if (o < L_out) {
-                    float acc = 0.0f;
+                    float acc = bval;
                     int64_t local_base = (int64_t)(tid + u * 256) * stride;
                     #pragma unroll 4
                     for (int64_t k = 0; k < K; ++k) {
                         acc = fmaf(sx[local_base + k * dilation], sw[k], acc);
                     }
-                    y_row[o] = jt_dw_finalize<T>(acc, bval, has_bias);
+                    y_row[o] = static_cast<T>(acc);
                 }
             }
         }
@@ -115,15 +109,14 @@ __global__ __launch_bounds__(256) static void jt_dw_conv1d_direct_kernel(
         int64_t c = nc % C;
         const T* x_row = x + (size_t)nc * (size_t)L_in;
         const T* w_ptr = shared_w ? w : (w + (size_t)c * (size_t)K);
-        float bval = has_bias ? static_cast<float>(bias[c]) : 0.0f;
-        float acc = 0.0f;
+        float acc = has_bias ? static_cast<float>(bias[c]) : 0.0f;
         for (int64_t k = 0; k < K; ++k) {
             int64_t pos = base + k * dilation;
             if (pos >= 0 && pos < L_in) {
                 acc = fmaf(static_cast<float>(x_row[pos]), static_cast<float>(w_ptr[k]), acc);
             }
         }
-        y[(size_t)nc * (size_t)L_out + (size_t)o] = jt_dw_finalize<T>(acc, bval, has_bias);
+        y[(size_t)nc * (size_t)L_out + (size_t)o] = static_cast<T>(acc);
     }
 }
 """

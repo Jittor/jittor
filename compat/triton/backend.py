@@ -2477,7 +2477,11 @@ def _try_graph_node_launch(jitfn, args, kwargs, grid, _resolved=None):
         # Upstream Triton specializes constexpr arguments before invoking grid(meta),
         # so keep original constexpr bindings while allowing runtime operand updates.
         bound_arguments = {
-            name: (orig_val if name in constexpr_names else meta.get(name, orig_val))
+            name: (
+                orig_val
+                if (name in constexpr_names or orig_val is None)
+                else meta.get(name, orig_val)
+            )
             for name, orig_val in bound_arguments.items()
         }
         if _resolved is not None:
@@ -2861,7 +2865,11 @@ def _run(jitfn, args, kwargs, grid, *, warmup=False, _bound_arguments=None):
         meta.update(bound_arguments)
         grid = grid(meta)
         bound_arguments = {
-            name: (orig_val if name in constexpr_names else meta.get(name, orig_val))
+            name: (
+                orig_val
+                if (name in constexpr_names or orig_val is None)
+                else meta.get(name, orig_val)
+            )
             for name, orig_val in bound_arguments.items()
         }
 
