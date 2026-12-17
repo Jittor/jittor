@@ -825,8 +825,18 @@ bool allocate_index_fault(IndexFault** host, IndexFault** device) {
 
 #if defined(IS_CUDA) && !defined(IS_COREX)
 void cuda_fill_bytes(void* dst, Device device, int value, size_t size) {
-    auto stream = reinterpret_cast<cudaStream_t>(backend_stream(device, BackendStreamKind::Compute).handle);
-    checkCudaErrors(cudaMemsetAsync(dst, value, size, stream));
+    if (!size) return;
+    // Callers like cuda_fast_zeros and VarHolder::try_fill_{zero,bool}_cuda
+    // run on the Python thread without a full executor batch, while async
+    // execution may have last used (or will next use) the worker thread's
+    // per-thread compute stream. Order the memset across the handoff relay.
+    const bool handoff = device.index >= 0 && device.index < 64;
+    if (handoff) backend_compute_stream_acquire();
+    on_device_void(device.index, [&] {
+        auto stream = reinterpret_cast<cudaStream_t>(backend_stream(device, BackendStreamKind::Compute).handle);
+        checkCudaErrors(cudaMemsetAsync(dst, value, size, stream));
+    });
+    if (handoff) backend_compute_stream_release(1ull << device.index);
 }
 #endif
 

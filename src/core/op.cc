@@ -822,7 +822,17 @@ void order_after_readers(Op* op, const vector<Var*>& written) {
                     // step, including its optimizer update, merely because both
                     // captures share parameters. Still follow storage aliases
                     // above: a new ordinary reader of an alias must be preserved.
-                    if (stands_for_reader || out->is_finished() || out->flag(VarFlags::_kept)) continue;
+                    //
+                    // An unfinished output whose pending liveness is already zero
+                    // was fused away into a finished consumer and is retained only
+                    // for backward graph topology (not value -- any value needed
+                    // by backward is preserved by `saved_storage_readers` below,
+                    // which also retains its inputs via `propagate_needed_flags`).
+                    // Ordering after it would resurrect the fused-away op after its
+                    // other inputs have already released their storage.
+                    if (stands_for_reader || out->is_finished()
+                            || !out->liveness.pending.active()
+                            || out->flag(VarFlags::_kept)) continue;
                     stands_for_reader = true;
                     push_after(out);
                 }
@@ -909,7 +919,18 @@ string Op::get_jit_key(JK& jk) {
     return jk.to_string();
 }
 
-vector<pair<string,string>> Op::get_jit_define() {
+vector<pair<string,string>> Op::get_jit_define(bool fused_member) {
+    if (fused_member) {
+        JK& jk = get_jk();
+        jk.clear();
+        prepare_codegen_key(jk, true);
+        const auto& identity = definition().compile_identity;
+        if (!jk.empty() && !identity.empty()) {
+            add_jit_define(jk, "op_definition", identity);
+            jk.finilize();
+        }
+        return parse_jit_keys(jk.to_string());
+    }
     return parse_jit_keys(get_jit_key(get_jk()));
 }
 
@@ -940,13 +961,13 @@ bool Op::uses_int64_index() {
     return false;
 }
 
-void Op::prepare_codegen_key(JK& jk) {
+void Op::prepare_codegen_key(JK& jk, bool fused_member) {
     JT_GBP_SCOPE(gbp_jit_key);
     memcheck_all_exist();
     jk << name();
     auto pre_size = jk.size;
     const auto backend = execution_backend();
-    if (!(backend == BackendId::Cpu && is_op(op_ids::contiguous())))
+    if (fused_member || !(backend == BackendId::Cpu && is_op(op_ids::contiguous())))
         prepare_fragment_on(jk, backend);
     if (jk.size == pre_size) {
         // not a jit op

@@ -25,7 +25,8 @@
 #include <vector>
 #include "cudnn_wrapper.h"
 #include "core/executor.h"
-#include "mem/mem_info.h"
+#include "cudnn_descriptor.h"
+#include <memory>
 #include "cache_device_scope.h"
 #include "stream_compat.h"
 #include "runtime/device.h"
@@ -262,9 +263,17 @@ inline void build(const ConvPlanRequest& r, ConvPlanEntry& e, void* x, void* w, 
     graph.finalize();
     if (!graph.ok) return;
 
-    int64 limit = (int64)(mem_info.total_cuda_ram * max_workspace_ratio);
+    const uint32_t bits = r.workspace_ratio_bits;
+    float ratio;
+    memcpy(&ratio, &bits, sizeof(ratio));
+    const int64 limit = cudnn_workspace_limit(ratio);
     cudnnBackendHeurMode_t modes[] = {CUDNN_HEUR_MODE_B, CUDNN_HEUR_MODE_A, CUDNN_HEUR_MODE_FALLBACK};
-    struct Candidate { cudnnBackendDescriptor_t plan; int64 ws; };
+    struct Candidate {
+        std::unique_ptr<void, decltype(&cudnnBackendDestroyDescriptor)> plan;
+        int64 ws;
+        Candidate(cudnnBackendDescriptor_t d, int64 bytes)
+            : plan(d, cudnnBackendDestroyDescriptor), ws(bytes) {}
+    };
     std::vector<Candidate> candidates;
     Candidate first_with_workspace{nullptr, 0};
     // A search allocation counts towards the peak even if its plan loses.
@@ -278,9 +287,7 @@ inline void build(const ConvPlanRequest& r, ConvPlanEntry& e, void* x, void* w, 
     };
     const int64 operand_bytes = (elements(r.xdim) + elements(r.wdim) + elements(r.ydim))
         * (fp32 ? 4 : 2);
-    const int64 search_budget = (nd == 3)
-        ? std::min<int64>(256 << 20, std::max<int64>(16 << 20, operand_bytes + (operand_bytes >> 2)))
-        : std::min<int64>(1024 << 20, std::max<int64>(16 << 20, 8 * operand_bytes));
+    const int64 search_budget = cudnn_search_budget(nd, operand_bytes);
     Candidate smallest_over_budget{nullptr, 0};
     const auto singleton_axis = [&](int axis) {
         return r.xdim[axis] == 1 && r.wdim[axis] == 1 && r.ydim[axis] == 1;
@@ -293,12 +300,7 @@ inline void build(const ConvPlanRequest& r, ConvPlanEntry& e, void* x, void* w, 
         && fp32 && !r.allow_tf32 && (singleton_axis(2) || singleton_axis(3))
         && r.wdim[2] * r.wdim[3] <= 32;
     cudaStream_t stream = cuda_compute_stream(current_device());
-    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess) {
-        cudaGetLastError();
-        capture = cudaStreamCaptureStatusNone;
-    }
-    const bool can_time = r.benchmark && capture == cudaStreamCaptureStatusNone;
+    const bool can_time = r.benchmark && cudnn_can_time(stream);
     int max_candidates = can_time ? 20 : 1;
     for (auto mode : modes) {
         if (mode == CUDNN_HEUR_MODE_FALLBACK && !candidates.empty()) break;
@@ -330,8 +332,6 @@ inline void build(const ConvPlanRequest& r, ConvPlanEntry& e, void* x, void* w, 
                     1, &n, &ws) != CUDNN_STATUS_SUCCESS || ws > limit) continue;
             if (can_time && ws > search_budget) {
                 if (!smallest_over_budget.plan || ws < smallest_over_budget.ws) {
-                    if (smallest_over_budget.plan)
-                        cudnnBackendDestroyDescriptor(smallest_over_budget.plan);
                     smallest_over_budget = {plan.release(), ws};
                 }
                 continue;
@@ -346,48 +346,45 @@ inline void build(const ConvPlanRequest& r, ConvPlanEntry& e, void* x, void* w, 
         for (auto c : cfgs) if (c) cudnnBackendDestroyDescriptor(c);
         if (!can_time && !candidates.empty()) break;
     }
-    if (smallest_over_budget.plan) {
-        if (candidates.empty()) candidates.push_back(smallest_over_budget);
-        else cudnnBackendDestroyDescriptor(smallest_over_budget.plan);
-    }
-    if (first_with_workspace.plan) {
-        if (candidates.empty()) candidates.push_back(first_with_workspace);
-        else cudnnBackendDestroyDescriptor(first_with_workspace.plan);
-    }
+    if (candidates.empty() && smallest_over_budget.plan)
+        candidates.push_back(std::move(smallest_over_budget));
+    if (candidates.empty() && first_with_workspace.plan)
+        candidates.push_back(std::move(first_with_workspace));
     if (candidates.empty()) return;
     int best = 0;
     float best_ms = 1e30f;
-    if (candidates.size() > 1 || (can_time && candidates.size() == 1)) {
-        // Measure on the active compute stream: warm once, time four runs, keep the fastest.
-        cudaEvent_t start, stop;
-        cudaEventCreate(&start); cudaEventCreate(&stop);
+    if (can_time) {
+        // Warm once and time four runs on the active compute stream.
+        struct Event {
+            cudaEvent_t event;
+            Event() { checkCudaErrors(cudaEventCreate(&event)); }
+            ~Event() { peekCudaErrorsAlways(cudaEventDestroy(event)); }
+        } start, stop;
         for (size_t i = 0; i < candidates.size(); i++) {
-            size_t allocation; void* ws = nullptr;
-            if (candidates[i].ws) ws = runtime_executor().temp_allocator->alloc(candidates[i].ws, allocation);
-            float ms = 1e30f;
-            if (execute(candidates[i].plan, x, w, y, ws)) {
-                cudaEventRecord(start, stream);
-                bool ok = execute(candidates[i].plan, x, w, y, ws)
-                    && execute(candidates[i].plan, x, w, y, ws)
-                    && execute(candidates[i].plan, x, w, y, ws)
-                    && execute(candidates[i].plan, x, w, y, ws);
-                cudaEventRecord(stop, stream); cudaEventSynchronize(stop);
-                if (ok) cudaEventElapsedTime(&ms, start, stop);
+            const auto& candidate = candidates[i];
+            try {
+                CudnnWorkspace ws(candidate.ws);
+                auto run = [&] { return execute(candidate.plan.get(), x, w, y, ws.ptr); };
+                if (!run()) continue;
+                checkCudaErrors(cudaEventRecord(start.event, stream));
+                bool ok = run() && run() && run() && run();
+                checkCudaErrors(cudaEventRecord(stop.event, stream));
+                checkCudaErrors(cudaEventSynchronize(stop.event));
+                if (!ok) continue;
+                float ms;
+                checkCudaErrors(cudaEventElapsedTime(&ms, start.event, stop.event));
+                if (ms < best_ms) { best_ms = ms; best = (int)i; }
+            } catch (const DeviceOutOfMemoryError&) {
+                // A smaller candidate can still fit after a speculative OOM.
+                continue;
             }
-            if (ws) runtime_executor().temp_allocator->free(ws, candidates[i].ws, allocation);
-            if (ms < best_ms) { best_ms = ms; best = (int)i; }
         }
-        cudaEventDestroy(start); cudaEventDestroy(stop);
-        if (best_ms >= 1e30f) {
-            for (auto& c : candidates) cudnnBackendDestroyDescriptor(c.plan);
-            return;
-        }
+        if (best_ms >= 1e30f) return;
     }
-    for (size_t i = 0; i < candidates.size(); i++)
-        if ((int)i != best) cudnnBackendDestroyDescriptor(candidates[i].plan);
-    e.plan = candidates[best].plan;
+    e.plan = candidates[best].plan.release();
     e.workspace = candidates[best].ws;
     e.best_ms = best_ms;
+    LOGvvv << "cuDNN plan workspace=" >> e.workspace << "limit=" >> limit;
     e.owned.reserve(6);
     e.owned.push_back(X.release()); e.owned.push_back(W.release()); e.owned.push_back(Y.release());
     e.owned.push_back(conv.release()); e.owned.push_back(op.release()); e.owned.push_back(graph.release());
@@ -410,7 +407,7 @@ inline void build(const ConvPlanRequest& r, ConvPlanEntry& e, void* x, void* w, 
     would make the same configuration miss its own cache entry.
  */
 inline void conv_plan_fill_policy(
-        ConvPlanRequest& r, int64 kind, cudnnDataType_t dtype_x, cudnnMathType_t math_type) {
+        ConvPlanRequest& r, int64 kind, cudnnDataType_t dtype_x, cudnnMathType_t math_type, float workspace_ratio) {
     // Tensor-op numerics for fp32 operands, and whether to time the
     // candidates: both belong in the key, because both change which plan the
     // build picks.
@@ -427,8 +424,7 @@ inline void conv_plan_fill_policy(
         && cudnn_capture_benchmark_enabled();
     r.benchmark = (!deterministic && (cudnn_benchmark != 0 || half_capture_fwd)) ? 1 : 0;
     uint32_t ws_bits = 0;
-    float ws_ratio = max_workspace_ratio;
-    memcpy(&ws_bits, &ws_ratio, sizeof(ws_bits));
+    memcpy(&ws_bits, &workspace_ratio, sizeof(ws_bits));
     r.workspace_ratio_bits = ws_bits;
 }
 
@@ -439,7 +435,7 @@ inline ConvPlanRequest conv_plan_request(
         const int dimW[4], bool filter_is_nhwc,
         const int dimY[4], const int strideY[4],
         const int pad[2], const int conv_stride[2], const int dilation[2],
-        cudnnMathType_t math_type) {
+        cudnnMathType_t math_type, float workspace_ratio) {
     ConvPlanRequest r;
     memset(&r, 0, sizeof(r));
     r.kind = kind;
@@ -454,7 +450,7 @@ inline ConvPlanRequest conv_plan_request(
     r.pad[0] = pad[0]; r.pad[1] = pad[1];
     r.stride[0] = conv_stride[0]; r.stride[1] = conv_stride[1];
     r.dilation[0] = dilation[0]; r.dilation[1] = dilation[1];
-    conv_plan_fill_policy(r, kind, dtype_x, math_type);
+    conv_plan_fill_policy(r, kind, dtype_x, math_type, workspace_ratio);
     return r;
 }
 
@@ -465,7 +461,7 @@ inline ConvPlanRequest conv_plan_request_3d(
         const int dimW[5], bool filter_is_ndhwc,
         const int dimY[5], const int strideY[5],
         const int pad[3], const int conv_stride[3], const int dilation[3],
-        cudnnMathType_t math_type) {
+        cudnnMathType_t math_type, float workspace_ratio) {
     ConvPlanRequest r;
     memset(&r, 0, sizeof(r));
     r.kind = kind;
@@ -482,7 +478,7 @@ inline ConvPlanRequest conv_plan_request_3d(
         r.stride[i] = conv_stride[i];
         r.dilation[i] = dilation[i];
     }
-    conv_plan_fill_policy(r, kind, dtype_x, math_type);
+    conv_plan_fill_policy(r, kind, dtype_x, math_type, workspace_ratio);
     return r;
 }
 

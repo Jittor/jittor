@@ -501,7 +501,12 @@ void VarHolder::write_inplace(ArrayArgs&& array) {
         packed = pack_contiguous_array_args(array, var->num);
         src_ptr = packed.get();
     }
+    // sync(false, false) waits for worker submission only. Order the H2D
+    // write between the previous and next users of this storage on their PTDS.
+    const bool handoff = dst.backend != BackendId::Cpu && dst.index >= 0 && dst.index < 64;
+    if (handoff) backend_compute_stream_acquire();
     backend_copy(var->mem_ptr, dst, src_ptr, {}, size, true);
+    if (handoff) backend_compute_stream_release(1ull << dst.index);
 }
 
 enum class StorageCopy { Direct, Snapshot, NoOp };

@@ -4,6 +4,7 @@
 // This file is subject to the terms and conditions defined in
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
+#include <cmath>
 #include <map>
 #include <memory>
 #include "stream_compat.h"
@@ -19,12 +20,13 @@ DECLARE_FLAG(int, keep_graph);
 
 cudnnHandle_t cudnn_handle = nullptr;
 int max_cache_size = 100;
-float max_workspace_ratio = 0.25;
+std::atomic<float> max_workspace_ratio{0.25f};
 int cudnn_benchmark = -1;
 
 struct CudnnDeviceState {
     int device;
     cudnnHandle_t handle = nullptr;
+    int64 total_ram = 0;
     uint64 binds = 0, plan_destroys = 0;
     ConvAlgoCache<cudnnConvolutionFwdAlgo_t> fwd;
     ConvAlgoCache<cudnnConvolutionBwdDataAlgo_t> bwdx;
@@ -60,6 +62,9 @@ static void cudnn_switch_device(int device) {
         // `cudaStreamPerThread` does not synchronise with the legacy stream,
         // so a handle left on the default would race with no error.
         checkCudaErrors(cudnnSetStream(state.handle, cudaStreamPerThread));
+        cudaDeviceProp prop{};
+        checkCudaErrors(cudaGetDeviceProperties(&prop, device));
+        state.total_ram = static_cast<int64>(prop.totalGlobalMem);
         LOGv << "cudnnCreate finished for device" << device;
     }
     cudnn_handle = state.handle;
@@ -151,10 +156,20 @@ void set_algorithm_cache_size(int size) {
     }
 }
 
-void set_max_workspace_ratio(float64 ratio) { max_workspace_ratio = ratio; }
+void set_max_workspace_ratio(float64 ratio) {
+    ExecutorEntryScope entry;
+    USER_CHECK(std::isfinite(ratio) && ratio >= 0 && ratio <= 1)
+        << "cuDNN workspace ratio must be finite and in [0, 1]";
+    max_workspace_ratio.store(static_cast<float>(ratio), std::memory_order_relaxed);
+}
 void set_benchmark(int enabled) { cudnn_benchmark = enabled < 0 ? -1 : (enabled ? 1 : 0); }
 int get_benchmark() { return cudnn_benchmark; }
 bool cudnn_capture_benchmark_enabled() { return keep_graph == 2 && runtime_flag_no_grad(); }
+
+int64 cudnn_workspace_limit(float ratio) {
+    // cudnn_bind_stream has initialized the current device before selection.
+    return static_cast<int64>(cudnn_state(current_device()).total_ram * static_cast<double>(ratio));
+}
 
 void cudnn_shutdown() {
     cudnn_devices.clear();
