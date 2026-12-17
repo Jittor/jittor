@@ -627,6 +627,42 @@ def _module_vars(module):
     return result
 
 
+def _iter_module_role_vars(module, role):
+    """Yield ``(qualified_name, var)`` for every registered parameter or buffer, preserving aliases."""
+    method_name = "named_parameters" if role == "param" else "named_buffers"
+    kind = "parameters" if role == "param" else "buffers"
+    fn = getattr(module, method_name, None)
+    if callable(fn):
+        try:
+            return fn(recurse=True, remove_duplicate=False)
+        except TypeError:
+            pass
+    iter_named = getattr(module, "_iter_named_vars", None)
+    if callable(iter_named):
+        return iter_named(kind, recurse=True, remove_duplicate=False)
+    if callable(fn):
+        return fn(recurse=True)
+    if role == "param":
+        params = getattr(module, "parameters", None)
+        if callable(params):
+            return ((str(i), v) for i, v in enumerate(params()))
+    return ()
+
+
+def _module_var_bindings(module):
+    """Named parameter and buffer binding snapshot, preserving shared aliases."""
+    bindings = []
+    holders = []
+    for role in ("param", "buffer"):
+        for name, v in _iter_module_role_vars(module, role):
+            if v is None:
+                bindings.append((role, name, None, None, None, None))
+            else:
+                holders.append(v)
+                bindings.append((role, name, id(v), v.id, v.var_ptr, v._saved_storage_version()))
+    return bindings, holders
+
+
 class _ModuleBindings:
     """Guard current module attribute/container bindings and training modes.
 
@@ -1526,8 +1562,7 @@ class GraphReplay:
             argument_state = (_signature(args, kwargs), _host_state((args, kwargs)))
             given_inputs = _input_vars((args, kwargs), [])
             input_versions = [(v.var_ptr, v._saved_storage_version()) for v in given_inputs]
-            mod_vars = _module_vars(self._module)
-            mod_versions = [(id(v), v.id, v.var_ptr, v._saved_storage_version()) for v in mod_vars]
+            mod_bindings, _mod_holders_before = _module_var_bindings(self._module)
             with _capture_barriers() as barriers, _no_auto(), jt.no_grad():
                 result = self._module(*args, **kwargs)
                 _sync_result(result)
@@ -1548,9 +1583,8 @@ class GraphReplay:
                     "argument, which graph replay cannot reproduce")
                 self.stats["rebuilt"] += 1
                 return result
-            after_mod_vars = _module_vars(self._module)
-            after_mod_versions = [(id(v), v.id, v.var_ptr, v._saved_storage_version()) for v in after_mod_vars]
-            if after_mod_versions != mod_versions:
+            after_mod_bindings, _mod_holders_after = _module_var_bindings(self._module)
+            if after_mod_bindings != mod_bindings:
                 self._refused = (
                     "the warm-up updated a module parameter or buffer, "
                     "which graph replay cannot reproduce")

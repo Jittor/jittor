@@ -267,9 +267,27 @@ def test_tensor_constructor_pin_memory_parity():
     t_empty = torch.tensor([], device="cpu", pin_memory=True)
     assert t_empty.numel() == 0 and not t_empty.is_pinned()
 
+    # PyTorch 2.11 rejects pin_memory=True when constructing from an existing Tensor/Var.
+    existing_cpu = torch.tensor([1.0, 2.0], device="cpu")
+    with pytest.raises(RuntimeError, match="Can't pin tensor constructed from a variable"):
+        torch.tensor(existing_cpu, pin_memory=True)
+    with pytest.raises(RuntimeError, match="Can't pin tensor constructed from a variable"):
+        torch.tensor(t_def, pin_memory=True)
+    with pytest.raises(RuntimeError, match="Can't pin tensor constructed from a variable"):
+        torch.tensor(t_empty, pin_memory=True)
+    # pin_memory=False and sequence of scalar tensors with pin_memory=True are allowed.
+    t_copy = torch.tensor(existing_cpu, pin_memory=False)
+    assert not t_copy.is_pinned()
+    t_seq = torch.tensor([torch.tensor(1.0), torch.tensor(2.0)], device="cpu", pin_memory=True)
+    assert t_seq.is_pinned()
+
     if _HAS_CUDA:
         t_cuda = torch.tensor([1.0, 2.0], device="cuda", pin_memory=True)
         assert t_cuda.device.type == "cuda" and not t_cuda.is_pinned()
+        with pytest.raises(RuntimeError, match="Can't pin tensor constructed from a variable"):
+            torch.tensor(t_cuda, pin_memory=True)
+        with pytest.raises(RuntimeError, match="Can't pin tensor constructed from a variable"):
+            torch.tensor(existing_cpu, device="cuda", pin_memory=True)
 
 
 @pytest.mark.skipif(not _HAS_CUDA, reason="requires CUDA")
@@ -329,6 +347,27 @@ def test_pin_memory_views_and_aliases_preserve_is_pinned_and_identity():
     ]
     for copy_t in non_pinned_copies:
         assert not copy_t.is_pinned(), f"expected is_pinned()==False for copy shape={copy_t.shape}"
+
+    # Pinned residency survives subsequent allocator flag scopes.
+    p_flag = torch.empty((2, 4), dtype=torch.float32, device="cpu", pin_memory=True)
+    exp_flag = p_flag[:1].expand(3, 4)
+    for flag_kw in (
+        {"use_stat_allocator": 1},
+        {"use_sfrl_allocator": 0},
+        {"use_cuda_host_allocator": 0},
+    ):
+        with jt.flag_scope(**flag_kw):
+            assert p_flag.is_pinned(), f"lost is_pinned under {flag_kw}"
+            assert exp_flag.is_pinned(), f"expanded view lost is_pinned under {flag_kw}"
+            assert exp_flag.pin_memory() is exp_flag, f"expanded view re-pinned under {flag_kw}"
+    with jt.flag_scope(use_stat_allocator=1):
+        p_stat = torch.empty((2, 4), dtype=torch.float32, device="cpu", pin_memory=True)
+        assert p_stat.is_pinned()
+    assert p_stat.is_pinned()
+    with jt.flag_scope(use_sfrl_allocator=0):
+        p_nosfrl = torch.empty((2, 4), dtype=torch.float32, device="cpu", pin_memory=True)
+        assert p_nosfrl.is_pinned()
+    assert p_nosfrl.is_pinned()
 
 
 @pytest.mark.skipif(not _HAS_CUDA, reason="requires CUDA")
@@ -1006,6 +1045,69 @@ def test_graph_replay_buffer_replacement_addition_and_removal_refused(dev):
     assert rep_ro.refused is None
     assert rep_ro.stats["replayed"] >= 2
     np.testing.assert_allclose(ro_out.cpu().numpy(), [3.0, 3.0, 3.0, 3.0])
+
+    # 5. Adding a shared buffer alias pointing to an existing buffer refuses capture
+    class _AddAliasBuf(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("b", torch.ones((4,), device=dev, dtype=torch.float32) * 2.0)
+
+        def forward(self, x):
+            if "alias" not in self._buffers:
+                self.register_buffer("alias", self.b)
+                return x + self.b
+            return x + self.alias * 3.0
+
+    mod_aa = _AddAliasBuf().eval()
+    rep_aa = jt.graph_replay(mod_aa)
+    with torch.no_grad():
+        aa1 = float(rep_aa(x)[0].item())
+        aa2 = float(rep_aa(x)[0].item())
+    assert rep_aa.refused is not None
+    assert [aa1, aa2] == [3.0, 7.0], f"dev={dev}: add alias got {[aa1, aa2]}"
+
+    # 6. Removing a shared buffer alias pointing to an existing buffer refuses capture
+    class _RemoveAliasBuf(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("b", torch.ones((4,), device=dev, dtype=torch.float32) * 2.0)
+            self.register_buffer("alias", self.b)
+
+        def forward(self, x):
+            if "alias" in self._buffers:
+                val = self._buffers.pop("alias")
+                return x + val
+            return x + self.b * 4.0
+
+    mod_ra = _RemoveAliasBuf().eval()
+    rep_ra = jt.graph_replay(mod_ra)
+    with torch.no_grad():
+        ra1 = float(rep_ra(x)[0].item())
+        ra2 = float(rep_ra(x)[0].item())
+    assert rep_ra.refused is not None
+    assert [ra1, ra2] == [3.0, 9.0], f"dev={dev}: remove alias got {[ra1, ra2]}"
+
+    # 7. Rebinding a shared buffer alias to another existing buffer refuses capture
+    class _RebindAliasBuf(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("b1", torch.ones((4,), device=dev, dtype=torch.float32) * 2.0)
+            self.register_buffer("b2", torch.ones((4,), device=dev, dtype=torch.float32) * 5.0)
+            self.register_buffer("alias", self.b1)
+
+        def forward(self, x):
+            out = x + self.alias
+            self.register_buffer("alias", self.b2 if self.alias is self.b1 else self.b1)
+            return out
+
+    mod_rb = _RebindAliasBuf().eval()
+    rep_rb = jt.graph_replay(mod_rb)
+    with torch.no_grad():
+        rb1 = float(rep_rb(x)[0].item())
+        rb2 = float(rep_rb(x)[0].item())
+        rb3 = float(rep_rb(x)[0].item())
+    assert rep_rb.refused is not None
+    assert [rb1, rb2, rb3] == [3.0, 6.0, 3.0], f"dev={dev}: rebind alias got {[rb1, rb2, rb3]}"
 
 
 @pytest.mark.parametrize("dev", ["cpu", "cuda"])

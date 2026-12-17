@@ -714,6 +714,8 @@ def tensor(data, dtype=None, device=None, requires_grad=False, pin_memory=False,
                         "complex64", "complex128"}
         storage_dtype = ds if ds in numpy_dtypes else "float32" if ds == "bfloat16" else None
         if isinstance(data, jt.Var):
+            if pin_memory:
+                raise RuntimeError("Can't pin tensor constructed from a variable")
             v = jt.Var.copy(data).detach()
         elif not kw and _cuda_scalar_sequence(data, Var, device):
             # Concatenate one-element tensors without observing their device

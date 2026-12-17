@@ -2011,8 +2011,10 @@ def _is_pinned(self, device=None):
         return _w_is_pinned(self, device=device)
     if self.numel() == 0:
         return False
-    if _owner.jt.flags.use_cuda and _IS_PINNED_HOST_VAR is not None:
-        return bool(_IS_PINNED_HOST_VAR(self))
+    if _IS_PINNED_HOST_VAR is not None and _IS_PINNED_HOST_VAR(self):
+        return True
+    if _owner.jt.flags.use_cuda:
+        return False
     if self.placement_backend != 0:
         return False
     return bool(getattr(self, _PINNED_ATTRIBUTE, False))
@@ -2040,7 +2042,9 @@ def _pin_memory(self, device=None):
     pinned host allocator (preserving non-broadcast strides and autograd when
     ``requires_grad`` is active) so ``non_blocking=True`` H2D transfers overlap
     asynchronously. Already-pinned tensors and their views are returned as-is.
-    When CUDA is disabled, returns an independent host-resident copy.
+    When CUDA is disabled, returns an independent host-resident copy (note:
+    in CPU-only mode without CUDA, gradient-tracked non-dense views clone to
+    contiguous storage).
     """
     if getattr(self, "_torch_wrapper_meta", None) is not None:
         from ...wrapper_subclass import _w_pin_memory

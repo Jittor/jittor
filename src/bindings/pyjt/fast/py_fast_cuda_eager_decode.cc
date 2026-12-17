@@ -2145,14 +2145,12 @@ PyObject* pin_host_tensor(PyObject* src_obj, PyObject* tensor_type) {
 
 bool is_pinned_host_var(PyObject* var_obj) {
     if (!is_var(var_obj)) return false;
-    Allocator* pinned_alloc = get_pinned_host_allocator();
-    if (!pinned_alloc) return false;
     auto* vh = GET_RAW_PTR(VarHolder, var_obj);
     Var* v = vh ? vh->var : nullptr;
     if (!v || v->num <= 0) return false;
     if (v->placement.explicit_backend && v->placement.device.backend != BackendId::Cpu)
         return false;
-    auto resolves_to_pinned = [pinned_alloc](Var* start) -> bool {
+    auto resolves_to_pinned = [](Var* start) -> bool {
         Var* cur = start;
         int hops = 0;
         while (cur && !cur->mem_ptr && ++hops <= 32) {
@@ -2160,10 +2158,10 @@ bool is_pinned_host_var(PyObject* var_obj) {
             if (!next) break;
             cur = next;
         }
-        return cur && cur->mem_ptr && cur->allocator == pinned_alloc;
+        return cur && cur->mem_ptr && is_explicit_pinned_host_allocator(cur->allocator);
     };
     if (v->mem_ptr) {
-        return v->allocator == pinned_alloc;
+        return is_explicit_pinned_host_allocator(v->allocator);
     }
     if (vh->is_view() && vh->view && vh->view->physical_storage
             && vh->view->base && vh->view->base->var

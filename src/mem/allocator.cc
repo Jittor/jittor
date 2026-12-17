@@ -195,6 +195,36 @@ static void run_pinned_gc_hooks() {
     for (auto cb : hooks) cb();
 }
 
+static std::mutex explicit_pinned_allocators_mutex;
+static vector<const Allocator*> explicit_pinned_allocators;
+static std::atomic<size_t> explicit_pinned_allocators_count{0};
+
+static void record_explicit_pinned_host_allocator(const Allocator* allocator) {
+    if (!allocator) return;
+    std::lock_guard<std::mutex> lock(explicit_pinned_allocators_mutex);
+    for (const Allocator* existing : explicit_pinned_allocators) {
+        if (existing == allocator) return;
+    }
+    explicit_pinned_allocators.push_back(allocator);
+    explicit_pinned_allocators_count.store(
+        explicit_pinned_allocators.size(), std::memory_order_release);
+}
+
+bool is_explicit_pinned_host_allocator(const Allocator* allocator) {
+#ifdef HAS_ACCELERATOR
+    if (!allocator || explicit_pinned_allocators_count.load(std::memory_order_acquire) == 0)
+        return false;
+    std::lock_guard<std::mutex> lock(explicit_pinned_allocators_mutex);
+    for (const Allocator* existing : explicit_pinned_allocators) {
+        if (existing == allocator) return true;
+    }
+    return false;
+#else
+    (void)allocator;
+    return false;
+#endif
+}
+
 Allocator* get_pinned_host_allocator() {
 #ifdef HAS_ACCELERATOR
     if (use_cuda_host_allocator && runtime_use_cuda()
@@ -205,7 +235,9 @@ Allocator* get_pinned_host_allocator() {
         Allocator* pageable = backend_raw_allocator(
             {BackendId::Cpu, 0}, BackendMemoryKind::Device);
         if (raw && raw != pageable) {
-            return layered_allocator(raw, false, "explicit_pinned_host:");
+            Allocator* alloc = layered_allocator(raw, false, "explicit_pinned_host:");
+            record_explicit_pinned_host_allocator(alloc);
+            return alloc;
         }
     }
 #endif

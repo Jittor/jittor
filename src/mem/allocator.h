@@ -123,6 +123,7 @@ vector<Allocation> end_capture_hold();
 EXTERN_LIB bool use_pinned_host_memory();
 EXTERN_LIB Allocator* get_array_host_allocator();
 EXTERN_LIB Allocator* get_pinned_host_allocator();
+EXTERN_LIB bool is_explicit_pinned_host_allocator(const Allocator* allocator);
 EXTERN_LIB void register_pinned_gc_hook(void (*cb)());
 Allocator* get_allocator(bool temp_allocator=false);
 // The allocator stack for one CUDA device. `device` < 0 selects the host
