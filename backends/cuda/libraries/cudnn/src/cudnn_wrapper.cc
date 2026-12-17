@@ -4,6 +4,7 @@
 // This file is subject to the terms and conditions defined in
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
+#include <cmath>
 #include <map>
 #include <memory>
 #include "stream_compat.h"
@@ -19,7 +20,7 @@ DECLARE_FLAG(int, keep_graph);
 
 cudnnHandle_t cudnn_handle = nullptr;
 int max_cache_size = 100;
-float max_workspace_ratio = 0.25;
+std::atomic<float> max_workspace_ratio{0.25f};
 int cudnn_benchmark = -1;
 
 struct CudnnDeviceState {
@@ -61,19 +62,9 @@ static void cudnn_switch_device(int device) {
         // `cudaStreamPerThread` does not synchronise with the legacy stream,
         // so a handle left on the default would race with no error.
         checkCudaErrors(cudnnSetStream(state.handle, cudaStreamPerThread));
-        if (state.total_ram <= 0) {
-            size_t free_bytes = 0, total_bytes = 0;
-            if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess && total_bytes > 0) {
-                state.total_ram = static_cast<int64>(total_bytes);
-            } else {
-                cudaGetLastError();
-                cudaDeviceProp prop{};
-                if (cudaGetDeviceProperties(&prop, device) == cudaSuccess && prop.totalGlobalMem > 0)
-                    state.total_ram = static_cast<int64>(prop.totalGlobalMem);
-                else
-                    cudaGetLastError();
-            }
-        }
+        cudaDeviceProp prop{};
+        checkCudaErrors(cudaGetDeviceProperties(&prop, device));
+        state.total_ram = static_cast<int64>(prop.totalGlobalMem);
         LOGv << "cudnnCreate finished for device" << device;
     }
     cudnn_handle = state.handle;
@@ -165,26 +156,19 @@ void set_algorithm_cache_size(int size) {
     }
 }
 
-void set_max_workspace_ratio(float64 ratio) { max_workspace_ratio = ratio; }
+void set_max_workspace_ratio(float64 ratio) {
+    ExecutorEntryScope entry;
+    USER_CHECK(std::isfinite(ratio) && ratio >= 0 && ratio <= 1)
+        << "cuDNN workspace ratio must be finite and in [0, 1]";
+    max_workspace_ratio.store(static_cast<float>(ratio), std::memory_order_relaxed);
+}
 void set_benchmark(int enabled) { cudnn_benchmark = enabled < 0 ? -1 : (enabled ? 1 : 0); }
 int get_benchmark() { return cudnn_benchmark; }
 bool cudnn_capture_benchmark_enabled() { return keep_graph == 2 && runtime_flag_no_grad(); }
 
-int64 cudnn_workspace_limit() {
-    if (max_workspace_ratio <= 0.0f) return 0;
-    int device = current_device();
-    auto& state = cudnn_state(device);
-    if (state.total_ram <= 0) {
-        cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, device) == cudaSuccess && prop.totalGlobalMem > 0) {
-            state.total_ram = static_cast<int64>(prop.totalGlobalMem);
-        } else {
-            cudaGetLastError();
-            if (mem_info.total_cuda_ram > 0) state.total_ram = mem_info.total_cuda_ram;
-        }
-    }
-    if (state.total_ram <= 0) return 0;
-    return static_cast<int64>(static_cast<double>(state.total_ram) * static_cast<double>(max_workspace_ratio));
+int64 cudnn_workspace_limit(float ratio) {
+    // cudnn_bind_stream has initialized the current device before selection.
+    return static_cast<int64>(cudnn_state(current_device()).total_ram * static_cast<double>(ratio));
 }
 
 void cudnn_shutdown() {
