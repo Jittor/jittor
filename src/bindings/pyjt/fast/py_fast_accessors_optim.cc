@@ -37,6 +37,7 @@ PyObject* rocm_device_properties(int device) {
     int shared_per_block = static_cast<int>(prop.sharedMemPerBlock);
     int l2_cache_size = prop.l2CacheSize;
     int sm_count = prop.multiProcessorCount;
+    int regs_per_mp = prop.regsPerBlock;
     int attr_val = 0;
     if (hipDeviceGetAttribute(&attr_val, hipDeviceAttributeWarpSize, device) == hipSuccess
             && (attr_val == 32 || attr_val == 64)) {
@@ -53,6 +54,10 @@ PyObject* rocm_device_properties(int device) {
     if (hipDeviceGetAttribute(&attr_val, hipDeviceAttributeMultiprocessorCount, device) == hipSuccess
             && attr_val > 0) {
         sm_count = attr_val;
+    }
+    if (hipDeviceGetAttribute(&attr_val, hipDeviceAttributeMaxRegistersPerMultiprocessor, device) == hipSuccess
+            && attr_val > 0) {
+        regs_per_mp = attr_val;
     }
     PyObjHolder out(PyDict_New());
     if (!out.obj) return nullptr;
@@ -81,7 +86,7 @@ PyObject* rocm_device_properties(int device) {
             || !set_i64("l2_cache_size", l2_cache_size)
             || !set_i64("max_threads_per_block", prop.maxThreadsPerBlock)
             || !set_i64("max_threads_per_multi_processor", prop.maxThreadsPerMultiProcessor)
-            || !set_i64("regs_per_multiprocessor", prop.regsPerBlock)
+            || !set_i64("regs_per_multiprocessor", regs_per_mp)
             || !set_i64("is_integrated", prop.integrated)
             || !set_i64("is_multi_gpu_board", prop.isMultiGpuBoard)) {
         return nullptr;

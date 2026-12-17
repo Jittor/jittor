@@ -317,7 +317,7 @@ _leaves_published = weakref.WeakSet()
 _published_ids = set()
 
 
-_VERIFIED_CHUNK_GDN = weakref.WeakKeyDictionary()
+_VERIFIED_CHUNK_GDN_CODE = weakref.WeakKeyDictionary()
 _CHUNK_GDN_REQUIRED_NAMES = frozenset((
     "l2norm", "pad", "triu", "cumsum", "tril", "masked_fill", "eye", "zeros_like", "zeros",
 ))
@@ -365,24 +365,30 @@ def _unwrap_chunk_gdn(fn):
 def _verified_chunk_gated_delta_rule(fn):
     if type(fn) is not _types.FunctionType:
         return False
-    matched = _VERIFIED_CHUNK_GDN.get(fn)
-    if matched is not None:
-        return matched
-    code = fn.__code__
+    # Revalidate mutable function attributes on every call so changes to
+    # __name__, __defaults__, __kwdefaults__, __code__, or global `torch`
+    # immediately bypass the proxy. Cache only the code-object structure check
+    # keyed weakly by `fn` (weakrefable on all Python versions) with code identity.
+    if (fn.__name__ != "torch_chunk_gated_delta_rule"
+            or fn.__defaults__ != _CHUNK_GDN_DEFAULTS
+            or fn.__kwdefaults__ is not None):
+        return False
     from ...context import get_install_context
     torch_ns = get_install_context(jt).target_namespace
-    matched = (
-        fn.__name__ == "torch_chunk_gated_delta_rule"
-        and code.co_argcount == 9
+    if torch_ns is None or fn.__globals__.get("torch") is not torch_ns:
+        return False
+    code = fn.__code__
+    cached = _VERIFIED_CHUNK_GDN_CODE.get(fn)
+    if cached is not None and cached[0] is code:
+        return cached[1]
+    code_ok = (
+        code.co_argcount == 9
         and code.co_kwonlyargcount == 0
         and code.co_varnames[:9] == _CHUNK_GDN_PARAM_NAMES
-        and fn.__defaults__ == _CHUNK_GDN_DEFAULTS
-        and fn.__kwdefaults__ is None
         and _CHUNK_GDN_REQUIRED_NAMES.issubset(code.co_names)
-        and (torch_ns is not None and fn.__globals__.get("torch") is torch_ns)
     )
-    _VERIFIED_CHUNK_GDN[fn] = matched
-    return matched
+    _VERIFIED_CHUNK_GDN_CODE[fn] = (code, code_ok)
+    return code_ok
 
 
 def _dispatch_module_call(self, *args, **kwargs):

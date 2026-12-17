@@ -1064,14 +1064,21 @@ def test_rocm_bvm_and_wide_row_reduction_grads():
     assert np.isnan(yh_np[0]), f"expected NaN for FP16 overflow sum, got {yh_np[0]}"
     np.testing.assert_allclose(float(yh_np[1]), 6.0, rtol=1e-3, atol=1e-3)
 
-    # P0-03 regression: grid-stride row loop reuse (rows=65536 > 65535 block cap) has no smem race
+    # P0-03 regression: grid-stride row loop reuse (rows=65536 > 65535 block cap)
+    # with distinct per-row values so any shared-memory overwrite is observable.
     rows_big = 65536
-    x_big = jt.ones((rows_big, 8200), dtype='float16')
+    row_scales = ((np.arange(rows_big, dtype=np.float32) % 17) + 1.0) * 0.25
+    x_big_np = np.broadcast_to(row_scales[:, None], (rows_big, 8200)).astype(np.float16).copy()
+    x_big = jt.array(x_big_np)
     jt.sync([x_big], True)
     assert rocm_red._wide_last_axis_match(x_big, (-1,), False, False) is not None
     y_big = x_big.sum(dim=-1)
     jt.sync([y_big], True)
-    np.testing.assert_allclose(y_big.numpy().astype(np.float32), np.full((rows_big,), 8200.0, dtype=np.float32), rtol=1e-2, atol=16.0)
+    np.testing.assert_allclose(
+        y_big.numpy().astype(np.float32),
+        row_scales * 8200.0,
+        rtol=1e-2, atol=32.0,
+    )
 
     # Admitted _BvmFp32 shape: B=1024 >= 16, (1024, 64, 64)
     v_np = rng.normal(scale=0.5, size=(1024, 64)).astype(np.float32)
