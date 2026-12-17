@@ -519,11 +519,16 @@ def _fresh_cuda_empty(namespace, name, implementation, args, kwargs, device, lik
         dtype = namespace.get_default_dtype() if like is None else like.dtype
     dtype = _dtype_to_str(dtype)
 
-    if like is None and _CUDA_FAST_EMPTY is not None:
-        shape_arg = args[0] if len(args) == 1 else args
-        fast = _CUDA_FAST_EMPTY(shape_arg, dtype, tensor_type, placement[1])
-        if fast is not None:
-            return fast
+    if _CUDA_FAST_EMPTY is not None:
+        if like is None:
+            shape_arg = args[0] if len(args) == 1 else args
+            fast = _CUDA_FAST_EMPTY(shape_arg, dtype, tensor_type, placement[1])
+            if fast is not None:
+                return fast
+        elif like._storage_is_contiguous():
+            fast = _CUDA_FAST_EMPTY(tuple(like.shape), dtype, tensor_type, placement[1])
+            if fast is not None:
+                return fast
 
     # These built-ins only allocate a fresh leaf. The native constructors
     # still read the frontend and placement, and the leaf is explicitly stopped.
@@ -597,6 +602,9 @@ def _install_empty_like(root):
 
 
 _DROP = ("device", "requires_grad", "layout", "pin_memory", "memory_format", "out", "non_blocking")
+_EMPTY_PINNED_HOST = getattr(jt.core, "_empty_pinned_host", None)
+_PIN_HOST_TENSOR = getattr(jt.core, "_pin_host_tensor", None)
+_IS_PINNED_HOST_VAR = getattr(jt.core, "_is_pinned_host_var", None)
 _DEFAULT_FLOAT_FACTORIES = {"zeros", "ones", "empty", "rand", "randn", "eye", "linspace"}
 _FRESH_LEAF_FACTORIES = frozenset({
     "empty", "zeros", "ones", "full", "arange", "linspace",
@@ -725,8 +733,38 @@ def _constructor_adapter(name, orig, _accepts_dtype, *args, **kwargs):
     g = get_install_context(jt).target_namespace
     if (name == "empty" and orig is _native_creation.empty and _accepts_dtype
             and args and (len(args) == 1 or all(type(dim) is int for dim in args))
-            and kwargs.keys() <= {"device", "dtype", "requires_grad"}
-            and kwargs.get("requires_grad", False) is False):
+            and kwargs.keys() <= {"device", "dtype", "requires_grad", "pin_memory"}
+            and kwargs.get("requires_grad", False) is False
+            and kwargs.get("pin_memory", False)
+            and _EMPTY_PINNED_HOST is not None and jt.flags.use_cuda):
+        dev_arg = kwargs.get("device")
+        if dev_arg is not None:
+            is_cpu_req = (str(dev_arg).split(":")[0] == "cpu")
+        else:
+            from ..frontend import _placement_request
+            is_cpu_req = (_placement_request(jt, None)[0] == 0)
+        if is_cpu_req:
+            shape = args[0] if len(args) == 1 else args
+            if type(shape) is int:
+                shape_nv = jt.NanoVector((shape,))
+            elif isinstance(shape, jt.NanoVector):
+                shape_nv = shape
+            elif type(shape) in (tuple, list) and all(type(dim) is int for dim in shape):
+                shape_nv = jt.NanoVector(tuple(shape))
+            else:
+                shape_nv = None
+            if shape_nv is not None:
+                dtype = kwargs.get("dtype")
+                dtype = _dtype_to_str(g.get_default_dtype() if dtype is None else dtype)
+                out = _EMPTY_PINNED_HOST(shape_nv, jt.NanoString(dtype), g.Tensor)
+                if out is not None:
+                    out._jittor_torch_ext_mutable = True
+                    return out
+    if (name == "empty" and orig is _native_creation.empty and _accepts_dtype
+            and args and (len(args) == 1 or all(type(dim) is int for dim in args))
+            and kwargs.keys() <= {"device", "dtype", "requires_grad", "pin_memory"}
+            and kwargs.get("requires_grad", False) is False
+            and not kwargs.get("pin_memory", False)):
         shape = args[0]
         native_shape = isinstance(shape, jt.NanoVector) or type(shape) is int
         if type(shape) in (tuple, list):
@@ -745,6 +783,7 @@ def _constructor_adapter(name, orig, _accepts_dtype, *args, **kwargs):
         orig = empty_channels_last_3d
         _accepts_dtype = True
     _requires_grad = bool(kwargs.get("requires_grad", False))
+    _pin_memory = bool(kwargs.get("pin_memory", False))
     fresh_like = name in ("empty_like", "zeros_like", "ones_like", "full_like")
     fresh_leaf = _creates_fresh_leaf(name, args, kwargs)
     input_requires_grad = not fresh_leaf and any(
@@ -894,6 +933,25 @@ def _constructor_adapter(name, orig, _accepts_dtype, *args, **kwargs):
         out.requires_grad_(_requires_grad)
         if _requires_grad:
             _torch_register_leaf(out)
+    if _pin_memory and (out.placement_backend == 0 or (out.placement_backend < 0 and not jt.flags.use_cuda)):
+        if (_PIN_HOST_TENSOR is not None and jt.flags.use_cuda and out.numel() > 0
+                and not (_IS_PINNED_HOST_VAR is not None and _IS_PINNED_HOST_VAR(out))):
+            pinned = _PIN_HOST_TENSOR(out, g.Tensor)
+            if pinned is not None and pinned._mem_ptr_now:
+                pinned._jittor_torch_ext_mutable = True
+                if _requires_grad:
+                    pinned.requires_grad_(True)
+                    pinned.sync(False, False)
+                    _torch_register_leaf(pinned)
+                out = pinned
+        elif not jt.flags.use_cuda and out.numel() > 0:
+            try:
+                setattr(out, "_jittor_torch_pinned", True)
+            except (AttributeError, TypeError) as exc:
+                swallowed(
+                    "torch/installers/factories.py _constructor_adapter: "
+                    "setattr(out, '_jittor_torch_pinned', True)", exc,
+                    "is_pinned() will report False for a tensor created with pin_memory=True")
     return out
 
 

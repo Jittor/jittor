@@ -540,7 +540,8 @@ def _index_add_cuda(x, dim, index, source, alpha=1):
 
 def try_index_add_inplace_cuda(x, dim, index, source, alpha=1):
     """Zero-copy in-place CUDA ``index_add_`` using direct C++ eager or bound output aliasing."""
-    if not jt.flags.no_grad or jt.flags.amp_reg or jt.flags.keep_graph == 2:
+    from jittor._runtime.graph_replay import _capture_state as _gr_state
+    if not jt.flags.no_grad or jt.flags.amp_reg or jt.flags.keep_graph or getattr(_gr_state, "stack", ()):
         return None
     if _CUDA_EAGER_INDEX_ADD_INPLACE is not None and dim == 0:
         eager = _CUDA_EAGER_INDEX_ADD_INPLACE(x, 0, index, source, float(alpha))
@@ -559,9 +560,9 @@ def try_index_add_inplace_cuda(x, dim, index, source, alpha=1):
     if getattr(source, "_base", None) is x or getattr(index, "_base", None) is x:
         return None
     if x.is_finished:
-        x_ptr = x.data_ptr()
-        if x_ptr and ((source.is_finished and source.data_ptr() == x_ptr)
-                      or (index.is_finished and index.data_ptr() == x_ptr)):
+        x_ptr = x._mem_ptr_now
+        if x_ptr and ((source.is_finished and source._mem_ptr_now == x_ptr)
+                      or (index.is_finished and index._mem_ptr_now == x_ptr)):
             return None
     if x.__dict__ and (len(x.__dict__) > 1 or "_jittor_torch_ext_mutable" not in x.__dict__):
         return None
