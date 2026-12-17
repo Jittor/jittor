@@ -7,6 +7,7 @@ import gc
 import glob
 import os
 import sys
+import tempfile
 import threading
 from unittest import mock
 
@@ -231,9 +232,11 @@ def test_param_subclass_linear_parity_and_calling_conventions(ndim):
             # Explicit positional None preserves 3-arg arity matching PyTorch 2.11
             assert calls[1][2] == 3
             assert calls[2][2] == 3
-            assert calls[3][1] == (_BasevLLMParam, nn.Parameter, torch.Tensor)
-            assert calls[4][1] == (_BasevLLMParam, torch.Tensor)
-            assert calls[6][2] == 3  # _linear normalizes bias kwarg
+            # PyTorch 2.11 passes only participating override types in `types`
+            for idx in (0, 1, 2, 3, 4):
+                assert calls[idx][1] == (_BasevLLMParam,), (
+                    f"call {idx} types mismatch: {calls[idx][1]!r}"
+                )
 
         # Autograd forward + backward parity (float32 on CPU & CUDA, plus bf16/fp16 on CUDA)
         for use_bias in (False, True):
@@ -254,6 +257,206 @@ def test_param_subclass_linear_parity_and_calling_conventions(ndim):
                 assert _max_diff(ws.grad, wr.grad) <= tol * 2
                 if use_bias:
                     assert _max_diff(bs.grad, br.grad) <= tol * 2
+        _sync_device(dev)
+
+
+def test_strict_param_subclass_receives_pytorch_exact_types_tuple():
+    """P1-1: Single-handler C++ trampoline passes exact `types == (cls,)` matching PyTorch 2.11."""
+    for dev in _devices():
+        x = torch.randn((4, 16), device=dev, dtype=torch.float32)
+        w_raw = torch.randn((8, 16), device=dev, dtype=torch.float32)
+        b_raw = torch.randn((8,), device=dev, dtype=torch.float32)
+
+        seen_types = []
+
+        class _StrictParam(nn.Parameter):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                seen_types.append(types)
+                if types == (cls,):
+                    return "strict-handled"
+                return NotImplemented
+
+        w_strict = _StrictParam(w_raw.clone(), requires_grad=False)
+        b_strict = _StrictParam(b_raw.clone(), requires_grad=False)
+        b_param = nn.Parameter(b_raw.clone(), requires_grad=False)
+
+        assert F.linear(x, w_strict) == "strict-handled"
+        assert F.linear(x, w_strict, None) == "strict-handled"
+        assert F.linear(x, w_strict, b_raw) == "strict-handled"
+        assert F.linear(x, w_strict, b_param) == "strict-handled"
+        assert F.linear(x, w_strict, b_strict) == "strict-handled"
+        assert seen_types == [(_StrictParam,)] * 5
+        _sync_device(dev)
+
+
+def test_mutating_base_parameter_torch_function_fires_on_cpu_and_cuda():
+    """P1-2: Mutating nn.Parameter.__torch_function__ invalidates cache and fires hook."""
+    for dev in _devices():
+        x = torch.randn((4, 16), device=dev, dtype=torch.float32)
+        w_raw = torch.randn((8, 16), device=dev, dtype=torch.float32)
+        b_raw = torch.randn((8,), device=dev, dtype=torch.float32)
+
+        class _PlainChildParam(nn.Parameter):
+            pass
+
+        w_base = nn.Parameter(w_raw.clone(), requires_grad=False)
+        w_sub = _PlainChildParam(w_raw.clone(), requires_grad=False)
+        b_base = nn.Parameter(b_raw.clone(), requires_grad=False)
+
+        with torch.no_grad():
+            ref_nb = F.linear(x, w_raw)
+            ref_b = F.linear(x, w_raw, b_raw)
+            # Warm cache for both exact nn.Parameter and plain subclass
+            for _ in range(10):
+                assert _max_diff(F.linear(x, w_base), ref_nb) <= 1e-4
+                assert _max_diff(F.linear(x, w_sub), ref_nb) <= 1e-4
+
+        orig_tf = nn.Parameter.__dict__["__torch_function__"]
+        hook_calls = []
+
+        def _custom_base_hook(func, types, args=(), kwargs=None):
+            hook_calls.append((func, types, len(args)))
+            return torch._C._disabled_torch_function_impl(func, types, args, kwargs)
+
+        try:
+            nn.Parameter.__torch_function__ = staticmethod(_custom_base_hook)
+            with torch.no_grad():
+                y_base = F.linear(x, w_base)
+                y_base_b = F.linear(x, w_base, b_base)
+                y_sub = F.linear(x, w_sub)
+                assert _max_diff(y_base, ref_nb) <= 1e-4
+                assert _max_diff(y_base_b, ref_b) <= 1e-4
+                assert _max_diff(y_sub, ref_nb) <= 1e-4
+            assert len(hook_calls) == 3, f"expected 3 hook calls, got {hook_calls}"
+            assert hook_calls[0] == (F.linear, (nn.Parameter,), 2)
+            assert hook_calls[1] == (F.linear, (nn.Parameter,), 3)
+            assert hook_calls[2] == (F.linear, (_PlainChildParam,), 2)
+        finally:
+            nn.Parameter.__torch_function__ = orig_tf
+
+        # After restoring canonical disabled impl, hook no longer fires
+        hook_calls.clear()
+        with torch.no_grad():
+            assert _max_diff(F.linear(x, w_base), ref_nb) <= 1e-4
+            assert _max_diff(F.linear(x, w_sub), ref_nb) <= 1e-4
+        assert hook_calls == []
+        _sync_device(dev)
+
+
+def test_dynamic_switch_descriptor_and_custom_metaclass_bypass_cache():
+    """P1-3: Dynamic __get__ descriptors and custom metaclasses are never stale-cached."""
+    for dev in _devices():
+        x = torch.randn((4, 16), device=dev, dtype=torch.float32)
+        w_raw = torch.randn((8, 16), device=dev, dtype=torch.float32)
+        ref = F.linear(x, w_raw)
+
+        # 1. Dynamic Switch descriptor on __torch_function__
+        tf_hits = []
+        get_count = [0]
+
+        class _TFSwitch:
+            def __init__(self):
+                self.enabled = False
+
+            def __get__(self, inst, owner=None):
+                get_count[0] += 1
+                if not self.enabled:
+                    return torch._C._disabled_torch_function_impl
+
+                def _hook(func, types, args=(), kwargs=None):
+                    tf_hits.append((func, types))
+                    return "switch-tf-active"
+
+                return _hook
+
+        tf_switch = _TFSwitch()
+
+        class _SwitchTFParam(nn.Parameter):
+            __torch_function__ = tf_switch
+
+        w_stf = _SwitchTFParam(w_raw.clone(), requires_grad=False)
+        with torch.no_grad():
+            for _ in range(10):
+                assert _max_diff(F.linear(x, w_stf), ref) <= 1e-4
+        assert tf_hits == []
+
+        # Flip descriptor state without modifying class / tp_version_tag
+        tf_switch.enabled = True
+        get_before = get_count[0]
+        assert F.linear(x, w_stf) == "switch-tf-active"
+        assert tf_hits == [(F.linear, (_SwitchTFParam,))]
+        assert get_count[0] - get_before == 1, "Switch.__get__ should be evaluated once per call"
+
+        tf_switch.enabled = False
+        with torch.no_grad():
+            assert _max_diff(F.linear(x, w_stf), ref) <= 1e-4
+        assert len(tf_hits) == 1
+
+        # 2. Dynamic Switch descriptor on __torch_dispatch__
+        td_hits = []
+
+        class _TDSwitch:
+            def __init__(self):
+                self.enabled = False
+
+            def __get__(self, inst, owner=None):
+                if not self.enabled:
+                    return None
+
+                def _dispatch(func, types, args=(), kwargs=None):
+                    td_hits.append(func)
+                    return "switch-td-active"
+
+                return _dispatch
+
+        td_switch = _TDSwitch()
+
+        class _SwitchTDParam(nn.Parameter):
+            __torch_dispatch__ = td_switch
+
+        w_std = _SwitchTDParam(w_raw.clone(), requires_grad=False)
+        with torch.no_grad():
+            for _ in range(10):
+                assert _max_diff(F.linear(x, w_std), ref) <= 1e-4
+        assert td_hits == []
+
+        td_switch.enabled = True
+        assert F.linear(x, w_std) == "switch-td-active"
+        assert len(td_hits) == 1
+
+        td_switch.enabled = False
+        with torch.no_grad():
+            assert _max_diff(F.linear(x, w_std), ref) <= 1e-4
+        assert len(td_hits) == 1
+
+        # 3. Custom metaclass overriding __getattribute__ must not be stale-cached
+        meta_enabled = [False]
+        meta_hits = []
+
+        def _meta_hook(func, types, args=(), kwargs=None):
+            meta_hits.append(func)
+            return "meta-hook-active"
+
+        class _DynamicMeta(type(nn.Parameter)):
+            def __getattribute__(cls, name):
+                if name == "__torch_function__" and meta_enabled[0]:
+                    return _meta_hook
+                return super().__getattribute__(name)
+
+        class _MetaParam(nn.Parameter, metaclass=_DynamicMeta):
+            pass
+
+        w_meta = _MetaParam(w_raw.clone(), requires_grad=False)
+        with torch.no_grad():
+            for _ in range(10):
+                assert _max_diff(F.linear(x, w_meta), ref) <= 1e-4
+        meta_enabled[0] = True
+        assert F.linear(x, w_meta) == "meta-hook-active"
+        assert meta_hits == [F.linear]
+        meta_enabled[0] = False
+        with torch.no_grad():
+            assert _max_diff(F.linear(x, w_meta), ref) <= 1e-4
         _sync_device(dev)
 
 
@@ -709,6 +912,88 @@ def test_disable_enable_nesting_exceptions_and_multithreaded_isolation():
     assert len([c for c in calls if c[0] != main_tid]) == 0
 
 
+def test_shared_enable_torch_function_instance_cross_thread_isolation():
+    """P1-4: Sharing one _EnableTorchFunction instance across threads preserves each thread's depth."""
+    for dev in _devices():
+        x = torch.randn((4, 16), device=dev, dtype=torch.float32)
+        w_raw = torch.randn((8, 16), device=dev, dtype=torch.float32)
+        calls_by_tid = {}
+        lock = threading.Lock()
+
+        class _PerThreadParam(nn.Parameter):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                tid = threading.get_ident()
+                with lock:
+                    calls_by_tid[tid] = calls_by_tid.get(tid, 0) + 1
+                return super().__torch_function__(func, types, args, kwargs or {})
+
+        w = _PerThreadParam(w_raw.clone(), requires_grad=False)
+        shared_enabler = torch._C._EnableTorchFunction()
+
+        a_entered = threading.Event()
+        b_entered = threading.Event()
+        a_exited = threading.Event()
+        b_exited = threading.Event()
+        results = {}
+        errors = []
+
+        def _thread_a():
+            tid = threading.get_ident()
+            try:
+                with torch._C.DisableTorchFunctionSubclass():
+                    with shared_enabler:
+                        with torch.no_grad():
+                            F.linear(x, w)
+                        a_entered.set()
+                        assert b_entered.wait(timeout=10)
+                    # A exited shared_enabler FIRST while B is still inside ->
+                    # A MUST restore depth=1 (suppressed)!
+                    count_before = calls_by_tid.get(tid, 0)
+                    with torch.no_grad():
+                        F.linear(x, w)
+                    results["a_inside_enabler"] = count_before
+                    results["a_after_exit"] = calls_by_tid.get(tid, 0)
+                    a_exited.set()
+                    assert b_exited.wait(timeout=10)
+            except Exception as exc:
+                a_entered.set()
+                a_exited.set()
+                errors.append(("A", exc))
+
+        def _thread_b():
+            tid = threading.get_ident()
+            try:
+                assert a_entered.wait(timeout=10)
+                with shared_enabler:
+                    b_entered.set()
+                    assert a_exited.wait(timeout=10)
+                # B exited shared_enabler SECOND -> B MUST restore depth=0 (active)!
+                count_before = calls_by_tid.get(tid, 0)
+                with torch.no_grad():
+                    F.linear(x, w)
+                results["b_before"] = count_before
+                results["b_after_exit"] = calls_by_tid.get(tid, 0)
+                b_exited.set()
+            except Exception as exc:
+                b_entered.set()
+                b_exited.set()
+                errors.append(("B", exc))
+
+        ta = threading.Thread(target=_thread_a)
+        tb = threading.Thread(target=_thread_b)
+        ta.start()
+        tb.start()
+        ta.join(timeout=15)
+        tb.join(timeout=15)
+        assert not errors, f"cross-thread errors on {dev}: {errors}"
+        assert results["a_inside_enabler"] == 1
+        assert results["a_after_exit"] == 1, "Thread A failed to restore depth=1 after shared exit"
+        assert results["b_before"] == 0
+        assert results["b_after_exit"] == 1, "Thread B failed to restore depth=0 after shared exit"
+        _sync_device(dev)
+
+
 # ---------------------------------------------------------------------------
 # 7. 10,000 normal + 2,000 error iteration refcount & VRAM leak stability
 # ---------------------------------------------------------------------------
@@ -844,138 +1129,185 @@ class _FakeLibraries:
 
 
 def test_capability_accelerator_cache_stable_and_env_aware():
-    """jt.capability.accelerator() caches repeat queries and invalidates on all visibility env vars."""
+    """Capabilities.accelerator() caches AVAILABLE queries and invalidates on all visibility env vars."""
+    # Live jt.capability check: AVAILABLE is cached, negative states are never cached
     c1 = jt.capability.accelerator("cuda")
     c2 = jt.capability.accelerator("cuda")
-    assert c1 is c2
+    if c1.state is CapabilityState.AVAILABLE:
+        assert c1 is c2
+    else:
+        assert c1 is not c2
 
-    # Invalidation on CUDA_VISIBLE_DEVICES
-    old_cuda = os.environ.get("CUDA_VISIBLE_DEVICES")
-    try:
-        os.environ["CUDA_VISIBLE_DEVICES"] = "999_sentinel"
-        c3 = jt.capability.accelerator("cuda")
-        assert c3 is not c1
-        assert c3.evidence["CUDA_VISIBLE_DEVICES"] == "999_sentinel"
-        c4 = jt.capability.accelerator("cuda")
-        assert c4 is c3
-    finally:
-        if old_cuda is None:
-            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
-        else:
-            os.environ["CUDA_VISIBLE_DEVICES"] = old_cuda
+    # Deterministic AVAILABLE caching across all visibility env vars on both CPU & CUDA runs
+    with tempfile.TemporaryDirectory() as td:
+        drv_file = os.path.join(td, "driver.version")
+        with open(drv_file, "w", encoding="utf-8") as fh:
+            fh.write("driver 1.0\n")
+        probe = cap_mod._AcceleratorProbe(
+            "cuda", drv_file, os.path.join(td, "dev*"),
+            "has_cuda", "nvcc_path", "rebuild cuda",
+        )
+        caps = Capabilities(
+            _FakeBuildConfig(backend="cuda", has_cuda=True, nvcc_path="/usr/bin/nvcc"),
+            None, _MutableFakeCore(count=1), _FakeExtern(), _FakeLibraries(),
+        )
+        with mock.patch.dict(cap_mod.ACCELERATOR_PROBES, {"cuda": probe}):
+            a1 = caps.accelerator("cuda")
+            a2 = caps.accelerator("cuda")
+            assert a1.state is CapabilityState.AVAILABLE
+            assert a1 is a2
 
-    # Invalidation on ROCm / Ascend visibility env vars as well
-    for env_key, accel in (
-        ("HIP_VISIBLE_DEVICES", "rocm"),
-        ("ROCR_VISIBLE_DEVICES", "rocm"),
-        ("ASCEND_RT_VISIBLE_DEVICES", "acl"),
-    ):
-        a1 = jt.capability.accelerator(accel)
-        a2 = jt.capability.accelerator(accel)
-        assert a1 is a2
-        old_val = os.environ.get(env_key)
-        try:
-            os.environ[env_key] = "777_sentinel"
-            a3 = jt.capability.accelerator(accel)
-            assert a3 is not a1
-        finally:
-            if old_val is None:
-                os.environ.pop(env_key, None)
-            else:
-                os.environ[env_key] = old_val
+            for env_key in (
+                "CUDA_VISIBLE_DEVICES",
+                "HIP_VISIBLE_DEVICES",
+                "ROCR_VISIBLE_DEVICES",
+                "ASCEND_RT_VISIBLE_DEVICES",
+            ):
+                old_val = os.environ.get(env_key)
+                try:
+                    os.environ[env_key] = f"999_sentinel_{env_key}"
+                    a3 = caps.accelerator("cuda")
+                    assert a3 is not a1
+                    assert a3.state is CapabilityState.AVAILABLE
+                    a4 = caps.accelerator("cuda")
+                    assert a4 is a3
+                    if env_key == "CUDA_VISIBLE_DEVICES":
+                        assert a3.evidence["CUDA_VISIBLE_DEVICES"] == f"999_sentinel_{env_key}"
+                finally:
+                    if old_val is None:
+                        os.environ.pop(env_key, None)
+                    else:
+                        os.environ[env_key] = old_val
 
 
-def test_capability_accelerator_cache_respects_monkeypatches_visible_count_and_failed():
-    """Monkeypatched helpers, visible device count changes, FAILED state, and cache bound."""
-    core = _MutableFakeCore(count=1)
-    caps = Capabilities(_FakeBuildConfig(), None, core, _FakeExtern(), _FakeLibraries())
+def test_capability_accelerator_cache_respects_monkeypatches_negative_states_and_probe_fields():
+    """P2-2: Only AVAILABLE is cached; negative states, dynamic nodes, probe fields, and mocks stay fresh."""
+    with tempfile.TemporaryDirectory() as td:
+        drv_file = os.path.join(td, "driver.version")
+        node_glob = os.path.join(td, "fake_dev[0-9]*")
+        node_file = os.path.join(td, "fake_dev0")
 
-    # Visible device count change invalidates immediately
-    first = caps.accelerator("cuda")
-    second = caps.accelerator("cuda")
-    assert first is second
+        probe = cap_mod._AcceleratorProbe(
+            "cuda", drv_file, node_glob,
+            "has_cuda", "nvcc_path", "rebuild cuda",
+        )
+        core = _MutableFakeCore(count=1)
+        caps = Capabilities(
+            _FakeBuildConfig(backend="cuda", has_cuda=True, nvcc_path="/usr/bin/nvcc"),
+            None, core, _FakeExtern(), _FakeLibraries(),
+        )
 
-    core.count = 0
-    zero_cap = caps.accelerator("cuda")
-    assert zero_cap is not first
-    if first.present:
-        assert zero_cap.state is CapabilityState.DISABLED
-    assert zero_cap.evidence["visible_devices"] == 0
+        with mock.patch.dict(cap_mod.ACCELERATOR_PROBES, {"cuda": probe}):
+            # 1. Negative state (ABSENT) is NOT cached: creating device node transitions immediately
+            abs1 = caps.accelerator("cuda")
+            abs2 = caps.accelerator("cuda")
+            assert abs1.state is CapabilityState.ABSENT
+            assert abs2.state is CapabilityState.ABSENT
+            assert abs1 is not abs2
 
-    core.count = 1
-    restored = caps.accelerator("cuda")
-    assert restored is first
+            # Dynamically create device node on disk without clearing cache or monkeypatching
+            with open(node_file, "w", encoding="utf-8") as fh:
+                fh.write("")
+            avail1 = caps.accelerator("cuda")
+            avail2 = caps.accelerator("cuda")
+            assert avail1.state is CapabilityState.AVAILABLE
+            assert avail1 is avail2
+            assert avail1.evidence["device_nodes"] == 1
 
-    # Monkeypatching _read_first_line bypasses cache even across consecutive calls
-    read_calls = [0]
+            # 2. Visible device count 0 -> DISABLED (also never cached)
+            core.count = 0
+            dis1 = caps.accelerator("cuda")
+            dis2 = caps.accelerator("cuda")
+            assert dis1.state is CapabilityState.DISABLED
+            assert dis2.state is CapabilityState.DISABLED
+            assert dis1 is not dis2
 
-    def fake_read(path):
-        read_calls[0] += 1
-        return f"driver-v{read_calls[0]}"
+            core.count = 1
+            assert caps.accelerator("cuda") is avail1
 
-    with mock.patch.object(cap_mod, "_read_first_line", side_effect=fake_read):
-        m1 = caps.accelerator("cuda")
-        m2 = caps.accelerator("cuda")
-        assert m1.evidence["driver"] == "driver-v1"
-        assert m2.evidence["driver"] == "driver-v2"
-        assert m1 is not m2
-        assert read_calls[0] == 2
+            # 3. Changing probe.compiler_path_flag / probe.rebuild_hint / probe.build_flag invalidates cache
+            probe_diff_compiler = cap_mod._AcceleratorProbe(
+                "cuda", drv_file, node_glob,
+                "has_cuda", "hipcc_path", "rebuild cuda",
+            )
+            with mock.patch.dict(cap_mod.ACCELERATOR_PROBES, {"cuda": probe_diff_compiler}):
+                c_comp = caps.accelerator("cuda")
+                assert c_comp is not avail1
+                assert "hipcc_path" in c_comp.evidence
 
-    # Monkeypatching _device_nodes bypasses cache
-    with mock.patch.object(cap_mod, "_device_nodes", return_value=()):
-        with mock.patch.object(cap_mod, "_read_first_line", return_value=""):
-            absent_cap = caps.accelerator("cuda")
-            assert absent_cap.state is CapabilityState.ABSENT
+            probe_diff_hint = cap_mod._AcceleratorProbe(
+                "cuda", drv_file, node_glob,
+                "has_cuda", "nvcc_path", "different rebuild hint",
+            )
+            with mock.patch.dict(cap_mod.ACCELERATOR_PROBES, {"cuda": probe_diff_hint}):
+                c_hint = caps.accelerator("cuda")
+                assert c_hint is not avail1
 
-    # Monkeypatching glob.glob bypasses cache
-    glob_calls = [0]
+            # 4. Monkeypatching _read_first_line / _device_nodes / glob.glob / builtins.open bypasses cache
+            read_calls = [0]
 
-    def fake_glob(pattern):
-        glob_calls[0] += 1
-        return ["/dev/nvidia0"] * glob_calls[0]
+            def fake_read(path):
+                read_calls[0] += 1
+                return f"driver-v{read_calls[0]}"
 
-    with mock.patch.object(glob, "glob", side_effect=fake_glob):
-        g1 = caps.accelerator("cuda")
-        g2 = caps.accelerator("cuda")
-        assert g1.evidence["device_nodes"] == 1
-        assert g2.evidence["device_nodes"] == 2
+            with mock.patch.object(cap_mod, "_read_first_line", side_effect=fake_read):
+                m1 = caps.accelerator("cuda")
+                m2 = caps.accelerator("cuda")
+                assert m1.evidence["driver"] == "driver-v1"
+                assert m2.evidence["driver"] == "driver-v2"
+                assert m1 is not m2
+                assert read_calls[0] == 2
 
-    # Monkeypatching builtins.open bypasses cache
-    open_calls = [0]
-    real_open = builtins.open
+            with mock.patch.object(cap_mod, "_device_nodes", return_value=()):
+                with mock.patch.object(cap_mod, "_read_first_line", return_value=""):
+                    assert caps.accelerator("cuda").state is CapabilityState.ABSENT
 
-    def counting_open(*args, **kwargs):
-        open_calls[0] += 1
-        return real_open(*args, **kwargs)
+            glob_calls = [0]
 
-    with mock.patch.object(builtins, "open", side_effect=counting_open):
-        _ = caps.accelerator("cuda")
-        _ = caps.accelerator("cuda")
-        assert open_calls[0] >= 2
+            def fake_glob(pattern):
+                glob_calls[0] += 1
+                return [node_file] * glob_calls[0]
 
-    # FAILED state is never cached
+            with mock.patch.object(glob, "glob", side_effect=fake_glob):
+                g1 = caps.accelerator("cuda")
+                g2 = caps.accelerator("cuda")
+                assert g1.evidence["device_nodes"] == 1
+                assert g2.evidence["device_nodes"] == 2
+
+            with open(drv_file, "w", encoding="utf-8") as fh:
+                fh.write("driver 2.0\n")
+            open_calls = [0]
+            real_open = builtins.open
+
+            def counting_open(*args, **kwargs):
+                open_calls[0] += 1
+                return real_open(*args, **kwargs)
+
+            with mock.patch.object(builtins, "open", side_effect=counting_open):
+                _ = caps.accelerator("cuda")
+                _ = caps.accelerator("cuda")
+                assert open_calls[0] >= 2
+
+            # 5. Cache stays bounded under many distinct env values
+            old_cuda = os.environ.get("CUDA_VISIBLE_DEVICES")
+            try:
+                for i in range(cap_mod._ACCEL_CACHE_LIMIT + 20):
+                    os.environ["CUDA_VISIBLE_DEVICES"] = f"bound_test_{i}"
+                    _ = caps.accelerator("cuda")
+                assert len(caps._accel_cache) <= cap_mod._ACCEL_CACHE_LIMIT
+            finally:
+                if old_cuda is None:
+                    os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+                else:
+                    os.environ["CUDA_VISIBLE_DEVICES"] = old_cuda
+
+    # 6. FAILED state is never cached
     failed_caps = Capabilities(
         _FakeBuildConfig(backend="cuda", has_cuda=False, nvcc_path="/usr/local/cuda/bin/nvcc"),
-        None,
-        _MutableFakeCore(count=0),
-        _FakeExtern(),
-        _FakeLibraries(),
+        None, _MutableFakeCore(count=0), _FakeExtern(), _FakeLibraries(),
     )
     f1 = failed_caps.accelerator("cuda")
     f2 = failed_caps.accelerator("cuda")
     assert f1.state is CapabilityState.FAILED
     assert f2.state is CapabilityState.FAILED
     assert f1 is not f2
-
-    # Cache stays bounded under many distinct env values
-    old_cuda = os.environ.get("CUDA_VISIBLE_DEVICES")
-    try:
-        for i in range(cap_mod._ACCEL_CACHE_LIMIT + 20):
-            os.environ["CUDA_VISIBLE_DEVICES"] = f"bound_test_{i}"
-            _ = caps.accelerator("cuda")
-        assert len(caps._accel_cache) <= cap_mod._ACCEL_CACHE_LIMIT
-    finally:
-        if old_cuda is None:
-            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
-        else:
-            os.environ["CUDA_VISIBLE_DEVICES"] = old_cuda

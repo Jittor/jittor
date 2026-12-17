@@ -381,7 +381,10 @@ class Capabilities:
                 name,
                 probe.driver_path,
                 probe.node_glob,
+                probe.build_flag,
+                probe.compiler_path_flag,
                 probe.exclusive_compiler_path,
+                probe.rebuild_hint,
                 built,
                 compiler_path,
                 requested_backend,
@@ -458,7 +461,7 @@ class Capabilities:
                 "visible device(s)" % (machine_says, name, visible),
                 evidence)
 
-        if cache_key is not None:
+        if cache_key is not None and result.state is CapabilityState.AVAILABLE:
             if len(self._accel_cache) >= _ACCEL_CACHE_LIMIT:
                 self._accel_cache.clear()
             self._accel_cache[cache_key] = result

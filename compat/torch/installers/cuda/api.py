@@ -1286,19 +1286,26 @@ class DisableTorchFunctionSubclass:
 class _EnableTorchFunction:
     """Temporarily re-enable __torch_function__ dispatch."""
 
+    def __init__(self):
+        self._local = threading.local()
+
     def __enter__(self):
+        local = getattr(self, "_local", None)
+        if local is None:
+            local = self.__dict__.setdefault("_local", threading.local())
         state = _TORCH_FUNCTION_STATE
         prev = getattr(state, "depth", 0)
-        stack = getattr(self, "_prev_stack", None)
+        stack = getattr(local, "prev_stack", None)
         if stack is None:
-            self._prev_stack = [prev]
+            local.prev_stack = [prev]
         else:
             stack.append(prev)
         state.depth = 0
         _sync_tf_disabled_depth(0)
 
     def __exit__(self, exc_type, exc_value, traceback):
-        stack = getattr(self, "_prev_stack", None)
+        local = getattr(self, "_local", None)
+        stack = getattr(local, "prev_stack", None) if local is not None else None
         prev = stack.pop() if stack else 0
         _TORCH_FUNCTION_STATE.depth = prev
         _sync_tf_disabled_depth(prev)
