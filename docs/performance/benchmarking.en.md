@@ -156,7 +156,7 @@ That README records three pitfalls measured on this machine: per-call `sync()` s
 submission and execution, recompiling between A/B runs systematically favors whichever
 ran first, and `jt.profiler`'s `TotalTime` is not additive for small operators. For
 numerical drift on long trajectories, first run the comparison in
-`benchmarks/acl/xval/control_th.py` before drawing conclusions.
+[`benchmarks/acl/xval/control_th.py`](https://github.com/JittorEcosystem/jittor-benchmark/blob/main/benchmarks/acl/xval/control_th.py) before drawing conclusions.
 
 ## CPU thread pinning
 

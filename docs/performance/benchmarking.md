@@ -129,7 +129,7 @@ ASV 套件不覆盖昇腾。ACL 后端与同机 `torch + torch_npu` 的速度和
 
 那份 README 记录了在这台机器上量出来的三条陷阱：逐次 `sync()` 会把发射和执行串起来、
 A/B 之间重新编译会让先跑的一方系统性占优、`jt.profiler` 的 `TotalTime` 对小算子不可
-相加。长轨迹的数值偏离要先跑 `benchmarks/acl/xval/control_th.py` 的对照再下结论。
+相加。长轨迹的数值偏离要先跑 [`benchmarks/acl/xval/control_th.py`](https://github.com/JittorEcosystem/jittor-benchmark/blob/main/benchmarks/acl/xval/control_th.py) 的对照再下结论。
 
 ## CPU 线程绑核
 
