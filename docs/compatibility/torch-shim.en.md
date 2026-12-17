@@ -11,7 +11,8 @@ Core `jittor` provides the native computation runtime. `jittor-compat` provides 
 For a source checkout, run from the repository root:
 
 ```bash
-python -m pip install -e . -e ./compat
+python -m pip install --config-settings editable_mode=compat -e .
+python -m pip install -e ./compat
 ```
 
 For wheels, install matching core and compatibility wheels with the same interpreter, respecting their metadata requirements. Genuine PyTorch and the compatibility package both provide `torch`; keep them in separate environments.
