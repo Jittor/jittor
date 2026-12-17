@@ -62,5 +62,4 @@ project/index.en
 -->
 
 [Source](https://github.com/Jittor/jittor/tree/master) ·
-[Report an issue](https://github.com/Jittor/jittor/issues) ·
-[Forum](https://discuss.jittor.org/)
+[Report an issue](https://github.com/Jittor/jittor/issues)
