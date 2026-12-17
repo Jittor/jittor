@@ -19,7 +19,7 @@
 | Linux x86_64 | 门禁。`.github/workflows/cpu.yml` 在 `ubuntu:24.04` 容器里跑 `nox -s smoke` 与 `nox -s full`；`structure.yml` 跑结构、lint、typing、打包与多版本 Python |
 | Linux aarch64 | 只随昇腾门禁验证（`.github/workflows/npu.yml` 的自托管 ARM64 机器）。**没有独立的 aarch64 CPU 作业** |
 | macOS（Intel） | 发布时验证。`release.yml` 的 `platform-validation` 在 `macos-15-intel` 上装规范 wheel 并跑 `python -m jittor.selftest`；**不跑测试树** |
-| Windows x86_64 | 发布时验证，同上，runner 为 `windows-2022` |
+| Windows x86_64 | **有独立门禁**。`windows.yml`（Windows MSVC）在 `python/**`、`src/**`、`backends/**`、打包元数据等路径变更时，于 master 推送与 PR 上触发，构建 wheel 并跑 `tools/release/check_windows_msvc.py`（含 `jittor.selftest`）；发布时另有 `release.yml` 的 `platform-validation`。**均不跑测试树** |
 | macOS（Apple Silicon） | 未验证。没有 runner，也没有报告 |
 
 平台矩阵的唯一定义在 `.github/ci-baseline.env`（`CI_RELEASE_PLATFORM_MATRIX`），

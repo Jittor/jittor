@@ -95,7 +95,7 @@ flatten/clamp/outer 现在在同一张表里注册可移植实现。
 
 ACL 的构建入口是 `jittor.backends.acl`。SDK 支持翻译单元在 `backends/acl/src`，面向 SDK 的
 头文件在 `include/{aclops,aclnn}`，原生算子翻译单元在 `kernels/native`。provider 使用一份
-显式的 45 文件构建清单（42 核心 + 3 注册），保持原有顺序，**不会误用通配把独立后端和
+显式的 59 文件构建清单（53 核心 + 3 注册 + 3 provider 运行时），保持原有顺序，**不会误用通配把独立后端和
 workspace 运行时源码卷进来**。源码构造器经由后端 include 根包含 `aclops/aclops.h`；真正的
 SDK `acl/acl.h` 引用保持不变。
 
@@ -134,7 +134,7 @@ MPI、NCCL、HCCL 资源在 `backends/comm/{mpi,nccl,hccl}` 下，各有对应�
 高级索引或跨后端视图变体都有硬件覆盖。**
 
 ACL 后处理只发布它的原生实现。它对锁页主机内存、编译器并发和归约的要求属于**后端描述符**，
-由分配器、编译器和归约的归属者消费；**公开 flag 不会被覆盖**。BackendOps ABI 3 拒绝更旧的
+由分配器、编译器和归约的归属者消费；**公开 flag 不会被覆盖**。BackendOps ABI 5 拒绝更旧的
 描述符，扩展必须重建。历史的整树 SDK 转换（`process_acl`、`process_jittor_source`）已经
 消失；**真实的 CANN/NPU 验证仍然是必需的**。
 

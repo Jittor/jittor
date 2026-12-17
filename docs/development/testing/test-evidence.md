@@ -39,7 +39,7 @@ NumPy 或数学参考比对。
 
 四个已经证实的形态：
 
-**算子面远大于数据库。** 公开可调用面有 1294 个名字，OpInfo 覆盖 179 个算子。
+**算子面远大于数据库。** 公开可调用面有 1301 个名字，OpInfo 覆盖 230 个算子。
 差集不是"还没来得及"，它是缺陷的住所。
 
 **"被覆盖"不是二值的。** `bitwise_not` 对 bool 恒返回 `True`（与输入无关），
@@ -48,20 +48,20 @@ NumPy 或数学参考比对。
 任何测试**能**喂给它 bool。算子读起来是被覆盖的。另注意 `OpInfo.dtypes` 缺省为
 `floating_types()`：忘记声明的条目静默只测浮点。
 
-**按文本统计覆盖率是自欺。** 1294 个名字每一个都在 `tests/` 下某处出现过
+**按文本统计覆盖率是自欺。** 1301 个名字每一个都在 `tests/` 下某处出现过
 （import、注释、无关标识符），那个口径给出约 96%。
 
-**测量只盖住了其中一个面。** 上面这 1294 个名字全是原生面。Torch 兼容面是另一张
+**测量只盖住了其中一个面。** 上面这 1301 个名字全是原生面。Torch 兼容面是另一张
 对象图——`torch` 是兼容 owner 的命名空间视图，`torch.Tensor` 不是 `jt.Var`，
-`torch.nn` 是组合出来的——原生清单一个名字都覆盖不到它。它自己有 1295 个公开
+`torch.nn` 是组合出来的——原生清单一个名字都覆盖不到它。它自己有 1310 个公开
 可调用名字，与原生面一样大，而在这套体系建成之前完全不在测量范围内。
 
 对应的四件工具（清单和基线按进程模式各一份）：
 
 | 工具 | 回答 |
 | --- | --- |
-| [`tests/structure/public_api_manifest.json`](https://github.com/Jittor/jittor/blob/master/tests/structure/public_api_manifest.json) 与其门禁 | 原生的 1294 个名字**还在不在** |
-| [`tests/structure/torch_api_manifest.json`](https://github.com/Jittor/jittor/blob/master/tests/structure/torch_api_manifest.json) 与其门禁 | Torch 面的 1295 个名字**还在不在** |
+| [`tests/structure/public_api_manifest.json`](https://github.com/Jittor/jittor/blob/master/tests/structure/public_api_manifest.json) 与其门禁 | 原生的 1301 个名字**还在不在** |
+| [`tests/structure/torch_api_manifest.json`](https://github.com/Jittor/jittor/blob/master/tests/structure/torch_api_manifest.json) 与其门禁 | Torch 面的 1310 个名字**还在不在** |
 | [`tests/_helpers/api_coverage.py`](https://github.com/Jittor/jittor/blob/master/tests/_helpers/api_coverage.py)（`JITTOR_API_COVERAGE=1`） | 一次运行**真的调用**了哪些入口 |
 | [`tools/api_coverage_ratchet.py`](https://github.com/Jittor/jittor/blob/master/tools/api_coverage_ratchet.py) 与两份基线 | 没被调用的那个集合**有没有变大** |
 | [`tools/probes/opinfo_dtype_gaps.py`](https://github.com/Jittor/jittor/blob/master/tools/probes/opinfo_dtype_gaps.py) | 哪些 (算子, dtype) **跑得通却没声明** |
@@ -132,9 +132,9 @@ CUDA 卡，于是在单卡与 CPU 机器上整体跳过，报告里和四条通�
 | 给 flag 赋值 | 可逆时用 `jt.runtime.scope(...)` | 写入不属于内省 |
 
 **例外是显式登记的。** 那些本身就在验证原生 setter、注册内部或绑定生成的测试，保留对
-它们所测实现的直接访问；这些文件连同理由登记在
-`tests/_helpers/introspection_exceptions.json`。这份登记表目前没有门禁读取，新增例外时
-同步更新它，别让它成为又一份单向的清单。
+它们所测实现的直接访问；这些文件各自在测试里就近写明理由。曾计划的集中登记表
+`tests/_helpers/introspection_exceptions.json` **并不存在**，也没有门禁读取它——新增例外时
+请在测试内写清理由，不要指望这份尚未建立的清单。
 
 ## 增加覆盖
 
