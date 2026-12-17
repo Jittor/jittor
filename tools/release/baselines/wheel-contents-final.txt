@@ -1,11 +1,12 @@
 # Jittor wheel contents baseline (SHA-256 and exact archive member paths)
 # source-wheel: jittor-2.0.0-py3-none-any.whl
-# source-wheel-sha256: b99ea61575c53aeda82f05bff634e9925c3cec2e5d14c408305fe6b5748af684
+# source-wheel-sha256: 6ad57cbf2f55945ed23eb526b9a646ee2f794105708fad3a6a576371216e12fc
 # entries: 1452
 # Regenerate only after reviewing every path and content change.
-710f48e19a8c25df4398a80d4760a2f75ef0ad1e677754d1d4f82302bed97d16  jittor-2.0.0.dist-info/METADATA
-639a4956302b333321a9f75a05a12307aefc407f88ea51b110879f344b63b102  jittor-2.0.0.dist-info/RECORD
-2b6eb4118ce7cd7b09601406aa623c553c4476265836f0d9c16f5c061f7efcc0  jittor-2.0.0.dist-info/WHEEL
+# dist-info METADATA/WHEEL/RECORD are hashed normalized; see _normalized_dist_info_bytes.
+e863c780d5c924dfabb288daaa184bbd8ee2b7290d9d7965e455093d1db53f9c  jittor-2.0.0.dist-info/METADATA
+45c5ec06dc25d39c190a6df921b3265c5fadcf8b985f69f7503f05803adb161c  jittor-2.0.0.dist-info/RECORD
+42f28c5aa20ad2aaec538f214f40b634bd5146a14094ec5526ce888eb15c763e  jittor-2.0.0.dist-info/WHEEL
 435a22ada7651633d681246096725d6b8a5d15b729df61706c5637cbc58c39c7  jittor-2.0.0.dist-info/entry_points.txt
 8b18f18c9c43b17e6e2bcdefc8df9d423c12e6769d5d13cf6a46fed31e7e1666  jittor-2.0.0.dist-info/licenses/LICENSE.txt
 7e8724346aff887e703653602699fce80650b3ffe54d00413cb099f582082901  jittor-2.0.0.dist-info/top_level.txt
