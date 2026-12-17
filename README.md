@@ -4,6 +4,14 @@
 
 [Quickstart](#quickstart) | [Install](#install) | [Tutorial](#tutorial) | [简体中文](./README.cn.md)
 
+> [!NOTE]
+> **This is the Jittor 1.x maintenance branch (`1.3.11`).** It is the branch that
+> used to be called `master`; `master` now tracks [Jittor 2.0](https://github.com/Jittor/jittor/tree/master).
+> The two lines have unrelated histories, so an existing clone of the old `master`
+> cannot fast-forward -- it already points here under the new name.
+> Install commands on this page are pinned to `1.3.11`; `pip install jittor` from
+> PyPI also still serves this line.
+
 
 Jittor is a high-performance deep learning framework based on JIT compiling and meta-operators. The whole framework and meta-operators are compiled just-in-time. A powerful op compiler and tuner are integrated into Jittor. It allowed us to generate high-performance code with specialized for your model. Jittor also contains a wealth of high-performance model libraries, including: image recognition, detection, segmentation, generation, differentiable rendering, geometric learning, reinforcement learning, etc. .
 
@@ -110,7 +118,7 @@ Jittor offers three ways to install: pip, docker, or manual.
 sudo apt install python3.7-dev libomp-dev
 python3.7 -m pip install jittor
 # or install from github(latest version)
-# python3.7 -m pip install git+https://github.com/Jittor/jittor.git
+# python3.7 -m pip install git+https://github.com/Jittor/jittor.git@1.3.11
 python3.7 -m jittor.test.test_example
 ```
 
@@ -187,7 +195,7 @@ The whole framework is compiled Just-in-time. Let's install jittor via pip
 
 
 ```bash
-git clone https://github.com/Jittor/jittor.git
+git clone -b 1.3.11 https://github.com/Jittor/jittor.git
 sudo pip3.7 install ./jittor
 export cc_path="clang++-8"
 # if other compiler is used, change cc_path
