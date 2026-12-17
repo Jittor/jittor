@@ -154,6 +154,35 @@ def _batch_norm_eval_cuda_acl(x, weight, bias, running_mean, running_var, eps):
     return None
 
 
+_BN_DUMMY_STATS_CACHE = {}
+_BN_DUMMY_STATS_CACHE_LIMIT = 256
+
+
+def _cached_bn_dummy_stats(x, channels, stat_dt):
+    dev_id = int(getattr(x, "device_id", -1))
+    if dev_id < 0:
+        return (
+            jt.zeros((channels,), dtype=stat_dt).stop_grad(),
+            jt.ones((channels,), dtype=stat_dt).stop_grad(),
+        )
+    key = (dev_id, int(channels), stat_dt)
+    cached = _BN_DUMMY_STATS_CACHE.get(key)
+    if cached is not None:
+        z, o = cached
+        if (z.location() == "device" and int(z.device_id) == dev_id
+                and o.location() == "device" and int(o.device_id) == dev_id):
+            return z, o
+    if len(_BN_DUMMY_STATS_CACHE) >= _BN_DUMMY_STATS_CACHE_LIMIT:
+        _BN_DUMMY_STATS_CACHE.clear()
+    with jt.runtime.scope(device_id=dev_id, keep_graph=0), jt.no_grad():
+        zeros = jt.zeros((channels,), dtype=stat_dt).stop_grad()
+        ones = jt.ones((channels,), dtype=stat_dt).stop_grad()
+        zeros.sync(False, False)
+        ones.sync(False, False)
+    _BN_DUMMY_STATS_CACHE[key] = (zeros, ones)
+    return zeros, ones
+
+
 def _batch_norm_training_statistics_acl(x, weight, bias, eps):
     """Native ``aclnnBatchNorm`` training path returning ``(y, mean, biased_var)``."""
     if not (isinstance(x, jt.Var) and isinstance(eps, Real)):
@@ -201,8 +230,7 @@ def _batch_norm_training_statistics_acl(x, weight, bias, eps):
     stat_dt = w_dt or b_dt or x_dt
     w_var = weight if isinstance(weight, jt.Var) else jt.full((channels,), float(weight), dtype=stat_dt).stop_grad()
     b_var = bias if isinstance(bias, jt.Var) else jt.full((channels,), float(bias), dtype=stat_dt).stop_grad()
-    running_mean = jt.zeros((channels,), dtype=stat_dt).stop_grad()
-    running_var = jt.ones((channels,), dtype=stat_dt).stop_grad()
+    running_mean, running_var = _cached_bn_dummy_stats(x, channels, stat_dt)
     if ndim == 2:
         x_in = x.reshape((shape[0], channels, 1, 1))
     elif ndim == 3:

@@ -9,6 +9,7 @@
 #include "core/common.h"
 #include "core/op.h"
 #include "acl_jittor.h"
+#include "runtime/rng_state.h"
 #include "ops/composite/random_op.h"
 #include "ops/reduce_op.h"
 #include "ops/binary_op.h"
@@ -51,7 +52,42 @@ namespace jittor
             attr->kvStartIdx.empty() ? nullptr : aclCreateIntArray(attr->kvStartIdx.data(), attr->kvStartIdx.size()),
             aclDestroyIntArray);
         char *layout = const_cast<char *>(attr->inputLayout.data());
-        ret = aclnnFlashAttentionScoreV2GetWorkspaceSize(inputTensors[0], inputTensors[1], inputTensors[2], attr->hasRealshift ? inputTensors[3] : nullptr, attr->hasDropmask ? inputTensors[4] : nullptr, nullptr, attr->hasAttentmask ? inputTensors[6] : nullptr, prefix.get(), qstart.get(), kvstart.get(), attr->scale, attr->keepProb, attr->preToken, attr->nextToken, attr->headNum, layout, attr->innerPrecise, attr->sparseMode, attr->psetype, outputTensors[0], outputTensors[1], nullptr, outputTensors[2], &workspaceSize, &executor);
+        aclTensor *drop_mask_tensor = attr->hasDropmask ? inputTensors[4] : nullptr;
+        if (!attr->hasDropmask && attr->keepProb < 1.0 && attr->keepProb > 0.0
+                && outputTensors.size() >= 4)
+        {
+            int64_t b = 0, n = attr->headNum, sq = 0, sk = 0;
+            if (attr->inputLayout == "BNSD")
+            {
+                b = inputShapes[0][0]; n = inputShapes[0][1]; sq = inputShapes[0][2]; sk = inputShapes[1][2];
+            }
+            else if (attr->inputLayout == "BSND")
+            {
+                b = inputShapes[0][0]; sq = inputShapes[0][1]; n = inputShapes[0][2]; sk = inputShapes[1][1];
+            }
+            else if (attr->inputLayout == "BSH")
+            {
+                b = inputShapes[0][0]; sq = inputShapes[0][1]; sk = inputShapes[1][1];
+            }
+            else if (attr->inputLayout == "SBH")
+            {
+                sq = inputShapes[0][0]; b = inputShapes[0][1]; sk = inputShapes[1][0];
+            }
+            int64_t mask_dims[4] = {b, n, sq, sk};
+            std::unique_ptr<aclIntArray, decltype(&aclDestroyIntArray)> mask_shape(
+                aclCreateIntArray(mask_dims, 4), aclDestroyIntArray);
+            const int64_t total_elems = b * n * sq * sk;
+            const auto rng = reserve_acl_random(in_[0]->device_id, total_elems);
+            ret = aclnnDropoutGenMaskV2GetWorkspaceSize(
+                mask_shape.get(), 1.0 - attr->keepProb, rng.seed, rng.offset,
+                get_dtype(in_[0]->dtype()), outputTensors[3],
+                &workspaceSize, &executor);
+            launch(ret, aclnnDropoutGenMaskV2, true);
+            workspaceSize = 0;
+            executor = nullptr;
+            drop_mask_tensor = outputTensors[3];
+        }
+        ret = aclnnFlashAttentionScoreV2GetWorkspaceSize(inputTensors[0], inputTensors[1], inputTensors[2], attr->hasRealshift ? inputTensors[3] : nullptr, drop_mask_tensor, nullptr, attr->hasAttentmask ? inputTensors[6] : nullptr, prefix.get(), qstart.get(), kvstart.get(), attr->scale, attr->keepProb, attr->preToken, attr->nextToken, attr->headNum, layout, attr->innerPrecise, attr->sparseMode, attr->psetype, outputTensors[0], outputTensors[1], nullptr, outputTensors[2], &workspaceSize, &executor);
 
         launch(ret, aclnnFlashAttentionScoreV2, true);
         return;
@@ -74,7 +110,8 @@ namespace jittor
             attr->kvStartIdx.empty() ? nullptr : aclCreateIntArray(attr->kvStartIdx.data(), attr->kvStartIdx.size()),
             aclDestroyIntArray);
         char *layout = const_cast<char *>(attr->inputLayout.data());
-        ret = aclnnFlashAttentionScoreGradV2GetWorkspaceSize(inputTensors[0], inputTensors[1], inputTensors[2], inputTensors[3], attr->hasRealshift ? inputTensors[4] : nullptr, attr->hasDropmask ? inputTensors[5] : nullptr, nullptr, attr->hasAttentmask ? inputTensors[7] : nullptr, inputTensors[8], inputTensors[9], nullptr, inputTensors[10], prefix.get(), qstart.get(), kvstart.get(), attr->scale, attr->keepProb, attr->preToken, attr->nextToken, attr->headNum, layout, attr->innerPrecise, attr->sparseMode, attr->psetype, outputTensors[0], outputTensors[1], outputTensors[2], nullptr, &workspaceSize, &executor);
+        const bool use_dropmask = attr->hasDropmask || (attr->keepProb < 1.0 && attr->keepProb > 0.0);
+        ret = aclnnFlashAttentionScoreGradV2GetWorkspaceSize(inputTensors[0], inputTensors[1], inputTensors[2], inputTensors[3], attr->hasRealshift ? inputTensors[4] : nullptr, use_dropmask ? inputTensors[5] : nullptr, nullptr, attr->hasAttentmask ? inputTensors[7] : nullptr, inputTensors[8], inputTensors[9], nullptr, inputTensors[10], prefix.get(), qstart.get(), kvstart.get(), attr->scale, attr->keepProb, attr->preToken, attr->nextToken, attr->headNum, layout, attr->innerPrecise, attr->sparseMode, attr->psetype, outputTensors[0], outputTensors[1], outputTensors[2], nullptr, &workspaceSize, &executor);
 
         launch(ret, aclnnFlashAttentionScoreGradV2, true);
         return;

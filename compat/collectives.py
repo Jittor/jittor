@@ -318,35 +318,64 @@ def _all_reduce_mean_bucketed(variables, bucket_bytes, *, grouped=False,
 
 
 def _coalesced_broadcast(variables, grouped):
-    """Pack small tensors by dtype before issuing NCCL broadcasts."""
+    """Pack small tensors by dtype before issuing collective broadcasts."""
+    var_cls = getattr(jt, "Var", None)
+    core_ops = getattr(getattr(jt, "core", None), "ops", None)
+    reshape_op = getattr(core_ops, "reshape", None)
+    contiguous_op = getattr(core_ops, "contiguous", None)
+    getitem_op = getattr(core_ops, "getitem", None)
+    mapped_concat = getattr(core_ops, "mapped_concat", None) if jt.flags.no_grad else None
+    use_raw = (
+        var_cls is not None
+        and reshape_op is not None
+        and contiguous_op is not None
+        and getitem_op is not None
+    )
+    max_bucket_bytes = 128 << 20 if mapped_concat is not None else 64 << 20
+    max_bucket_tensors = 256 if mapped_concat is not None else 64
     buckets, tails = [], {}
     result = list(variables)
     for index, value in enumerate(variables):
-        if value.numel():
+        count = int(value.numel())
+        if count:
             key = str(value.dtype)
-            size = value.numel()*value.element_size()
+            size = count * value.element_size()
             bucket = tails.get(key)
             # Large parameters are sent directly, and packing small ones
-            # never needs an allocation as large as the entire model. Keep
-            # each bucket within 64 inputs so concat stays single-level.
-            if bucket is None or bucket[1]+size > (64 << 20) or len(bucket[0]) >= 64:
+            # never needs an allocation as large as the entire model.
+            if bucket is None or (bucket[1] > 0 and bucket[1] + size > max_bucket_bytes) or len(bucket[0]) >= max_bucket_tensors:
                 bucket = [[], 0]
                 tails[key] = bucket
                 buckets.append(bucket[0])
-            bucket[0].append((index, value))
+            bucket[0].append((index, value, count))
             bucket[1] += size
     packed, layouts = [], []
     for bucket in buckets:
-        pieces = [value.contiguous().reshape((-1,)) for _, value in bucket]
-        packed.append(pieces[0] if len(pieces) == 1 else jt.concat(pieces, dim=0))
-        layouts.append(bucket)
+        raw_bucket = use_raw and all(isinstance(v, var_cls) for _, v, _ in bucket)
+        if raw_bucket:
+            pieces = []
+            for _, value, _ in bucket:
+                c = value if value._storage_is_contiguous() else contiguous_op(value)
+                pieces.append(c if len(c.shape) == 1 else reshape_op(c, (-1,)))
+            packed.append(
+                pieces[0] if len(pieces) == 1
+                else (mapped_concat(pieces, 0) if mapped_concat is not None else jt.concat(pieces, dim=0))
+            )
+        else:
+            pieces = [value.contiguous().reshape((-1,)) for _, value, _ in bucket]
+            packed.append(pieces[0] if len(pieces) == 1 else jt.concat(pieces, dim=0))
+        layouts.append((bucket, raw_bucket))
     if not packed:
         return result
-    for flat, bucket in zip(grouped(packed), layouts):
+    for flat, (bucket, raw_bucket) in zip(grouped(packed), layouts):
+        raw_flat = raw_bucket and isinstance(flat, var_cls)
         offset = 0
-        for index, value in bucket:
-            count = value.numel()
-            result[index] = flat[offset:offset+count].reshape(value.shape)
+        for index, value, count in bucket:
+            if raw_flat:
+                sl = getitem_op(flat, (slice(offset, offset + count),))
+                result[index] = sl if tuple(sl.shape) == tuple(value.shape) else reshape_op(sl, value.shape)
+            else:
+                result[index] = flat[offset:offset + count].reshape(value.shape)
             offset += count
     return result
 

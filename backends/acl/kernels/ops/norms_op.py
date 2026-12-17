@@ -372,6 +372,7 @@ def _batchnorm_program(is_train, momentum, eps):
             5,
             3,
             attributes=attributes,
+            extra_data={"multi_grad_read_outputs_mask": 6},
             multi_grad_input_count=3,
             multi_grad_src=_BATCHNORM_GRAD_SRC,
             multi_grad_attributes=attributes,

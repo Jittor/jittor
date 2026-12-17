@@ -155,6 +155,7 @@
 #include "aclnnop/aclnn_index_select.h"
 #include "aclnnop/aclnn_index_add.h"
 #include "aclnnop/aclnn_remainder.h"
+#include "aclnnop/aclnn_rsub.h"
 #include "aclnnop/aclnn_constant_pad_nd.h"
 #include "aclnnop/aclnn_batch_norm.h"
 #include "aclnnop/aclnn_batch_norm_backward.h"

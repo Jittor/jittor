@@ -54,13 +54,10 @@ def _grad_slot_protocol_intact(frontend, *, check_grad_setter=False):
 
 
 def _can_fast_clear_grads(opt, frontend):
-    for ref in get_tensor_state(jt).active_optimizers:
-        other = ref() if callable(ref) else ref
-        if other is not None and other is not opt:
-            return ()
     if _grad_slot_protocol_intact(frontend, check_grad_setter=True):
         return (frontend.Tensor, frontend.nn.Parameter)
     return ()
+
 
 
 def _clear_module_grad_slots(params):

@@ -31,6 +31,13 @@ _FLASH_BACKWARD_SRC = code_program(
     ]
 )
 
+_FLASH_BACKWARD_GEN_DROPOUT_SRC = code_program(
+    [
+        "\n            // aclop\n            FlashAttentionBackwardOpRunner op;\n            op.add(in0, true);\n            op.add(in1, true);\n            op.add(in2, true);\n            op.add(dout, true);\n            op.add(in3, true);\n            op.add(pout3, true);\n            op.add(in5, true);\n            op.add(in6, true);\n            op.add(pout0, true);\n            op.add(pout1, true);\n            op.add(pout2, true);\n            op.add(out0, false);\n            op.add(out1, false);\n            op.add(out2, false);\n            ",
+        "\n            op.run();\n",
+    ]
+)
+
 
 from ._code import acl_code as flashattention_cmd
 from .._soc import kernel_available, soc_name
@@ -102,16 +109,20 @@ class FlashAttentionACL:
     ):
         if self.layout == "BSH":
             B, SQ, H = q.shape
+            SK = k.shape[1]
             N = self.headnum
             D = H // N
         elif self.layout == "SBH":
             SQ, B, H = q.shape
+            SK = k.shape[0]
             N = self.headnum
             D = H // N
         elif self.layout == "BSND":
             B, SQ, N, D = q.shape
+            SK = k.shape[1]
         elif self.layout == "BNSD":
             B, N, SQ, D = q.shape
+            SK = k.shape[2]
         else:
             raise ValueError(f"got invalid input layout {self.layout}")
 
@@ -124,6 +135,7 @@ class FlashAttentionACL:
         has_dropmask = dropMask is not None
         has_paddingmask = paddingMask is not None
         has_attenmask = attenMask is not None
+        gen_dropmask = (not has_dropmask) and (0.0 < float(self.prob) < 1.0)
 
         if not (has_realshift and has_dropmask and has_paddingmask and has_attenmask):
             dummy = _dummy_var(q)
@@ -153,6 +165,7 @@ class FlashAttentionACL:
             has_dropmask,
             has_paddingmask,
             has_attenmask,
+            gen_dropmask,
         )
         program = _flash_attention_programs.get(cache_key)
         if program is None:
@@ -177,11 +190,12 @@ class FlashAttentionACL:
             program = acl_program(
                 "FlashAttention",
                 7,
-                3,
+                4 if gen_dropmask else 3,
                 attributes=attributes,
+                extra_data={"uses_rng": 1} if gen_dropmask else None,
                 multi_grad_output=2,
                 multi_grad_input_count=3,
-                multi_grad_src=_FLASH_BACKWARD_SRC,
+                multi_grad_src=_FLASH_BACKWARD_GEN_DROPOUT_SRC if gen_dropmask else _FLASH_BACKWARD_SRC,
                 multi_grad_attributes=attributes,
             )
             if len(_flash_attention_programs) >= 256:
@@ -189,6 +203,14 @@ class FlashAttentionACL:
             _flash_attention_programs[cache_key] = program
 
         inputs = [q, k, v, realshift, dropMask, paddingMask, attenMask]
+        if gen_dropmask:
+            drop_mask_bytes = ((int(B) * int(N) * int(SQ) * int(SK) + 127) // 128) * 16
+            return acl_emit(
+                program,
+                inputs,
+                ["float", "float", q.dtype, "uint8"],
+                [output_shape, output_shape, q.shape, (drop_mask_bytes,)],
+            )[2]
         return acl_emit(
             program,
             inputs,
@@ -773,7 +795,8 @@ def scaled_dot_product_attention_acl(
     if not (compiler.has_acl and jt.flags.use_cuda and jt.flags.use_acl):
         return None
     training = not getattr(jt.flags, "no_grad", 0)
-    if float(dropout_p or 0.0) != 0.0:
+    drop_p = float(dropout_p or 0.0)
+    if not (0.0 <= drop_p < 1.0):
         return None
     if not all(isinstance(tensor, jt.Var) for tensor in (query, key, value)):
         return None
@@ -826,7 +849,7 @@ def scaled_dot_product_attention_acl(
     if head_dim <= 0 or head_dim > 512 or head_dim % 8 != 0:
         return None
 
-    if _supports_prompt_prefill(q_shape, k_shape, dtype_name, training, is_causal, attn_mask):
+    if drop_p == 0.0 and _supports_prompt_prefill(q_shape, k_shape, dtype_name, training, is_causal, attn_mask):
         scale_factor = 1.0 / math.sqrt(head_dim) if scale is None else float(scale)
         scaled_dot_product_attention_acl.backend_name = "acl_prompt_flash_attention_v3"
         if not is_causal:
@@ -834,7 +857,7 @@ def scaled_dot_product_attention_acl(
             return PromptFlashAttentionACL(query_heads, scale_factor, is_causal=False)(query, key, value)
         return _prompt_prefill_padded(query, key, value, scale_factor, is_causal=is_causal)
 
-    if _supports_prompt_full_910b(q_shape, k_shape, dtype_name, training, is_causal, attn_mask):
+    if drop_p == 0.0 and _supports_prompt_full_910b(q_shape, k_shape, dtype_name, training, is_causal, attn_mask):
         scale_factor = 1.0 / math.sqrt(head_dim) if scale is None else float(scale)
         scaled_dot_product_attention_acl.backend_name = "acl_prompt_flash_attention_v3"
         return _prompt_prefill_padded(query, key, value, scale_factor, is_causal=False)
@@ -898,6 +921,8 @@ def scaled_dot_product_attention_acl(
     decode_single = query_length == 1 and attn_mask is None and not is_causal
 
     if not flash_available:
+        if drop_p != 0.0:
+            return None
         if head_dim > 256:
             return None
         if decode_single and dtype_name in ("bfloat16", "float16"):
@@ -908,7 +933,7 @@ def scaled_dot_product_attention_acl(
 
     # 910B inference routing: prefer IFA_V4 for single-token decode (unmasked or
     # head-shared bool mask) and FIA_V2 for prefill / non-causal / masked inference.
-    if not training and dtype_name in ("bfloat16", "float16") and 16 <= head_dim <= 512 and head_dim % 16 == 0:
+    if drop_p == 0.0 and not training and dtype_name in ("bfloat16", "float16") and 16 <= head_dim <= 512 and head_dim % 16 == 0:
         ifa_available = kernel_available("IncreFlashAttention")
         fia_available = kernel_available("FusedInferAttention")
         if query_length == 1 and not is_causal:
@@ -1002,7 +1027,7 @@ def scaled_dot_product_attention_acl(
         if query_length > 1:
             causal_mask = _compressed_causal_mask()
             sparse_mode = 2
-    if decode_single and dtype_name == "bfloat16" and not training and kernel_available("IncreFlashAttention"):
+    if drop_p == 0.0 and decode_single and dtype_name == "bfloat16" and not training and kernel_available("IncreFlashAttention"):
         scaled_dot_product_attention_acl.backend_name = "acl_incre_flash_attention_v4"
         return IncreFlashAttentionACL(query_heads, key_heads, scale_factor)(query, key, value)
 
@@ -1032,10 +1057,12 @@ def scaled_dot_product_attention_acl(
             if not v_ok:
                 v_bsnd = v_bsnd.contiguous()
             scaled_dot_product_attention_acl.backend_name = "acl_flash_attention_score_v2"
+            keep_prob = 1.0 - drop_p
             out_bsnd = FlashAttentionACL(
                 query_heads,
                 "BSND",
                 scale=scale_factor,
+                prob=keep_prob,
                 sparsemode=sparse_mode,
                 psetype=0 if real_shift is not None else 1,
             )(q_bsnd, k_bsnd, v_bsnd, real_shift, None, None, causal_mask)
@@ -1046,6 +1073,7 @@ def scaled_dot_product_attention_acl(
         query_heads,
         "BNSD",
         scale=scale_factor,
+        prob=1.0 - drop_p,
         sparsemode=sparse_mode,
         psetype=0 if real_shift is not None else 1,
     )(query, key, value, real_shift, None, None, causal_mask)

@@ -652,10 +652,14 @@ namespace jittor
         struct ScalarBinaryFold
         {
             bool active = false;
+            bool reverse_scalar = false;
             int tensor_port = 0;
+            int cast_op = -1;
             int bcast_op = -1;
             int array_op = -1;
             NanoString eff_ns = ns_add;
+            NanoString scalar_dtype = ns_float32;
+            alignas(8) char scalar_bytes[8] = {};
         };
         struct BcastBinaryFold
         {
@@ -681,7 +685,9 @@ namespace jittor
         }
 
         auto scalar_binary_eff_ns = [](NanoString ns, int scalar_port, NanoString dtype,
-                                       NanoString out_dtype, NanoString &eff) -> bool {
+                                       NanoString out_dtype, NanoString &eff,
+                                       bool &reverse_scalar) -> bool {
+            reverse_scalar = false;
             const bool is_float_dt =
                 dtype == ns_float32 || dtype == ns_float16 || dtype == ns_bfloat16;
             if (!is_float_dt && dtype != ns_int32 && dtype != ns_int64)
@@ -694,8 +700,9 @@ namespace jittor
             }
             if (ns == ns_subtract)
             {
-                if (scalar_port != 1 || out_dtype != dtype) return false;
+                if (out_dtype != dtype) return false;
                 eff = ns_subtract;
+                reverse_scalar = (scalar_port == 0);
                 return true;
             }
             if (ns == ns_divide)
@@ -704,12 +711,103 @@ namespace jittor
                 eff = ns_divide;
                 return true;
             }
+            if (ns == ns_mod)
+            {
+                if (scalar_port != 1 || out_dtype != dtype || dtype == ns_bfloat16) return false;
+                eff = ns_mod;
+                return true;
+            }
             if (out_dtype != ns_bool) return false;
             if (ns == ns_equal || ns == ns_not_equal) { eff = ns; return true; }
             if (ns == ns_less) { eff = scalar_port == 1 ? ns_less : ns_greater; return true; }
             if (ns == ns_less_equal) { eff = scalar_port == 1 ? ns_less_equal : ns_greater_equal; return true; }
             if (ns == ns_greater) { eff = scalar_port == 1 ? ns_greater : ns_less; return true; }
             if (ns == ns_greater_equal) { eff = scalar_port == 1 ? ns_greater_equal : ns_less_equal; return true; }
+            return false;
+        };
+
+        auto convert_host_scalar = [](ArrayOp *aop, NanoString dst_dt, char out_bytes[8]) -> bool {
+            if (!aop || aop->output->num != 1 || !aop->host_value_known())
+                return false;
+            const NanoString src_dt = aop->output->dtype();
+            if (src_dt == dst_dt)
+            {
+                std::memcpy(out_bytes, aop->ptr<void>(), aop->output->dsize());
+                return true;
+            }
+            // Convert integer/float host scalar to dst_dt cleanly on host.
+            double fval = 0.0;
+            int64_t ival = 0;
+            bool is_int_src = false;
+            if (src_dt == ns_int32)
+            {
+                int32_t v = 0;
+                std::memcpy(&v, aop->ptr<void>(), sizeof(v));
+                ival = v;
+                fval = static_cast<double>(v);
+                is_int_src = true;
+            }
+            else if (src_dt == ns_int64)
+            {
+                std::memcpy(&ival, aop->ptr<void>(), sizeof(ival));
+                fval = static_cast<double>(ival);
+                is_int_src = true;
+            }
+            else if (src_dt == ns_bool)
+            {
+                uint8_t v = 0;
+                std::memcpy(&v, aop->ptr<void>(), sizeof(v));
+                ival = v ? 1 : 0;
+                fval = v ? 1.0 : 0.0;
+                is_int_src = true;
+            }
+            else if (src_dt == ns_float32)
+            {
+                float v = 0.0f;
+                std::memcpy(&v, aop->ptr<void>(), sizeof(v));
+                fval = static_cast<double>(v);
+                ival = static_cast<int64_t>(v);
+            }
+            else if (src_dt == ns_float64)
+            {
+                std::memcpy(&fval, aop->ptr<void>(), sizeof(fval));
+                ival = static_cast<int64_t>(fval);
+            }
+            else
+            {
+                return false;
+            }
+            if (dst_dt == ns_int64)
+            {
+                int64_t dst = is_int_src ? ival : static_cast<int64_t>(fval);
+                std::memcpy(out_bytes, &dst, sizeof(dst));
+                return true;
+            }
+            if (dst_dt == ns_int32)
+            {
+                int32_t dst = is_int_src ? static_cast<int32_t>(ival) : static_cast<int32_t>(fval);
+                std::memcpy(out_bytes, &dst, sizeof(dst));
+                return true;
+            }
+            if (dst_dt == ns_float32)
+            {
+                float dst = static_cast<float>(fval);
+                std::memcpy(out_bytes, &dst, sizeof(dst));
+                return true;
+            }
+            if (dst_dt == ns_bfloat16)
+            {
+                float f = static_cast<float>(fval);
+                uint32_t u = 0;
+                std::memcpy(&u, &f, sizeof(u));
+                uint16_t bf = 0;
+                if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0)
+                    bf = static_cast<uint16_t>((u >> 16) | 0x0040u);
+                else
+                    bf = static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+                std::memcpy(out_bytes, &bf, sizeof(bf));
+                return true;
+            }
             return false;
         };
 
@@ -724,7 +822,7 @@ namespace jittor
             if (!ops[u]->is_op(op_ids::binary())) continue;
             auto *bop = static_cast<BinaryOp *>(ops[u]);
             if (bop->z->shape.size() == 0) continue;
-            // Fold 1: host-known scalar ArrayOp (-> optional BroadcastToOp) -> BinaryOp
+            // Fold 1: host-known scalar ArrayOp (-> optional Cast / BroadcastToOp) -> BinaryOp
             for (int sp = 1; sp >= 0; --sp)
             {
                 Var *sv = sp == 1 ? bop->y : bop->x;
@@ -732,36 +830,58 @@ namespace jittor
                 if (tv == sv || tv->shape != bop->z->shape || tv->dtype() != sv->dtype())
                     continue;
                 NanoString eff = ns_add;
-                if (!scalar_binary_eff_ns(bop->ns, sp, tv->dtype(), bop->z->dtype(), eff))
+                bool rev_scalar = false;
+                if (!scalar_binary_eff_ns(bop->ns, sp, tv->dtype(), bop->z->dtype(), eff, rev_scalar))
                     continue;
-                const int vid = find_internal_var(sv);
-                if (vid < 0) continue;
-                const int prod = var_producer[vid];
+                Var *cur = sv;
+                int cast_idx = -1;
                 int bc_idx = -1;
                 int arr_idx = -1;
-                if (ops[prod]->is_op(op_ids::broadcast_to()))
+                for (int depth = 0; depth < 3 && cur; ++depth)
                 {
-                    auto *bc = static_cast<BroadcastToOp *>(ops[prod]);
-                    if (bc->inputs().size() != 1 || bc->x->num != 1 || bc->x->dtype() != sv->dtype())
-                        continue;
-                    const int vid2 = find_internal_var(bc->x);
-                    if (vid2 >= 0 && ops[var_producer[vid2]]->is_op(op_ids::array()))
+                    const int vid = find_internal_var(cur);
+                    if (vid < 0) break;
+                    const int prod = var_producer[vid];
+                    if (ops[prod]->is_op(op_ids::array()))
                     {
-                        bc_idx = prod;
-                        arr_idx = var_producer[vid2];
+                        arr_idx = prod;
+                        break;
                     }
-                }
-                else if (ops[prod]->is_op(op_ids::array()))
-                {
-                    arr_idx = prod;
+                    if (bc_idx < 0 && ops[prod]->is_op(op_ids::broadcast_to()))
+                    {
+                        auto *bc = static_cast<BroadcastToOp *>(ops[prod]);
+                        if (bc->inputs().size() != 1 || bc->x->num != 1 || bc->x->dtype() != cur->dtype())
+                            break;
+                        bc_idx = prod;
+                        cur = bc->x;
+                        continue;
+                    }
+                    if (cast_idx < 0 && ops[prod]->is_op(op_ids::unary()))
+                    {
+                        auto *uop = static_cast<UnaryOp *>(ops[prod]);
+                        if (uop->ns != ns_cast)
+                            break;
+                        cast_idx = prod;
+                        cur = uop->x;
+                        continue;
+                    }
+                    break;
                 }
                 if (arr_idx >= 0)
                 {
                     auto *aop = static_cast<ArrayOp *>(ops[arr_idx]);
-                    if (aop->output->num == 1 && aop->host_value_known()
-                        && aop->output->dtype() == tv->dtype())
+                    ScalarBinaryFold fold;
+                    if (convert_host_scalar(aop, tv->dtype(), fold.scalar_bytes))
                     {
-                        scalar_folds[u] = ScalarBinaryFold{true, 1 - sp, bc_idx, arr_idx, eff};
+                        fold.active = true;
+                        fold.reverse_scalar = rev_scalar;
+                        fold.tensor_port = 1 - sp;
+                        fold.cast_op = cast_idx;
+                        fold.bcast_op = bc_idx;
+                        fold.array_op = arr_idx;
+                        fold.eff_ns = eff;
+                        fold.scalar_dtype = tv->dtype();
+                        scalar_folds[u] = fold;
                         break;
                     }
                 }
@@ -788,7 +908,26 @@ namespace jittor
             }
         }
 
-        // Elide internal BroadcastToOps when all consumers fold them uniformly.
+        // Pass 1: elide internal Cast ops directly consumed by scalar_folds (Array->Bcast->Cast->Binary).
+        for (int ci = 0; ci < len; ++ci)
+        {
+            if (!ops[ci]->is_op(op_ids::unary()) || out_edges[ci].empty()) continue;
+            auto *uop = static_cast<UnaryOp *>(ops[ci]);
+            if (uop->ns != ns_cast || uop->y->mem_ptr || is_fused_output(uop->y)) continue;
+            bool all_fold1 = true;
+            for (int c : out_edges[ci])
+            {
+                if (!(scalar_folds[c].active && scalar_folds[c].cast_op == ci))
+                {
+                    all_fold1 = false;
+                    break;
+                }
+            }
+            if (all_fold1)
+                skip_op[ci] = 1;
+        }
+
+        // Pass 2: elide internal BroadcastToOps when all consumers fold them uniformly.
         for (int bi = 0; bi < len; ++bi)
         {
             if (!ops[bi]->is_op(op_ids::broadcast_to()) || out_edges[bi].empty()) continue;
@@ -804,7 +943,8 @@ namespace jittor
             bool all_fold2 = true;
             for (int c : out_edges[bi])
             {
-                if (!(scalar_folds[c].active && scalar_folds[c].bcast_op == bi))
+                const bool via_cast = skip_op[c] && !bcast_used_by_fold2[c];
+                if (!via_cast && !(scalar_folds[c].active && scalar_folds[c].bcast_op == bi))
                     all_fold1 = false;
                 if (!(bcast_folds[c].active && bcast_folds[c].bcast_op == bi))
                     all_fold2 = false;
@@ -831,7 +971,28 @@ namespace jittor
             }
         }
 
-        // Elide internal ArrayOps when all consumers fold their host scalar.
+        // Pass 3: elide internal Cast ops feeding skipped BroadcastToOps (Array->Cast->Bcast->Binary).
+        for (int ci = 0; ci < len; ++ci)
+        {
+            if (skip_op[ci] || !ops[ci]->is_op(op_ids::unary()) || out_edges[ci].empty()) continue;
+            auto *uop = static_cast<UnaryOp *>(ops[ci]);
+            if (uop->ns != ns_cast || uop->y->mem_ptr || is_fused_output(uop->y)) continue;
+            bool all_skipped = true;
+            for (int c : out_edges[ci])
+            {
+                const bool via_bcast = skip_op[c] && !bcast_used_by_fold2[c];
+                const bool direct = scalar_folds[c].active && scalar_folds[c].cast_op == ci;
+                if (!via_bcast && !direct)
+                {
+                    all_skipped = false;
+                    break;
+                }
+            }
+            if (all_skipped)
+                skip_op[ci] = 1;
+        }
+
+        // Pass 4: elide internal ArrayOps when all consumers fold their host scalar.
         for (int ai = 0; ai < len; ++ai)
         {
             if (!ops[ai]->is_op(op_ids::array()) || out_edges[ai].empty()) continue;
@@ -840,11 +1001,12 @@ namespace jittor
             bool all_folded = true;
             for (int c : out_edges[ai])
             {
-                const bool via_bcast = skip_op[c] && !bcast_used_by_fold2[c];
+                const bool via_skipped = skip_op[c] && !bcast_used_by_fold2[c];
                 const bool direct = scalar_folds[c].active
                     && scalar_folds[c].array_op == ai
-                    && scalar_folds[c].bcast_op == -1;
-                if (!via_bcast && !direct)
+                    && scalar_folds[c].bcast_op == -1
+                    && scalar_folds[c].cast_op == -1;
+                if (!via_skipped && !direct)
                 {
                     all_folded = false;
                     break;
@@ -919,25 +1081,26 @@ namespace jittor
                     const auto &sf = scalar_folds[cur_idx];
                     auto *bop = static_cast<BinaryOp *>(current_op);
                     Var *tv = sf.tensor_port == 0 ? bop->x : bop->y;
-                    auto *aop = static_cast<ArrayOp *>(ops[sf.array_op]);
                     ASSERT(tv->mem_ptr)
                         << "current fused scalar-binary input is not allocated:"
                         << current_op->name() << tv;
                     alloc_outputs(current_op);
                     AclExecutionRunner<BinaryScalarOpRunner, false> runner;
                     runner.op_ns = sf.eff_ns;
+                    runner.reverse_scalar = sf.reverse_scalar;
                     if (sf.eff_ns == ns_add) runner.name = "Adds";
-                    else if (sf.eff_ns == ns_subtract) runner.name = "Subs";
+                    else if (sf.eff_ns == ns_subtract) runner.name = sf.reverse_scalar ? "Rsubs" : "Subs";
                     else if (sf.eff_ns == ns_multiply) runner.name = "Muls";
                     else if (sf.eff_ns == ns_divide) runner.name = "Divs";
+                    else if (sf.eff_ns == ns_mod) runner.name = "RemainderTensorScalar";
                     else if (sf.eff_ns == ns_less) runner.name = "LtScalar";
                     else if (sf.eff_ns == ns_less_equal) runner.name = "LeScalar";
                     else if (sf.eff_ns == ns_greater) runner.name = "GtScalar";
                     else if (sf.eff_ns == ns_greater_equal) runner.name = "GeScalar";
                     else if (sf.eff_ns == ns_equal) runner.name = "EqScalar";
                     else if (sf.eff_ns == ns_not_equal) runner.name = "NeScalar";
-                    runner.scalar_dtype = aop->output->dtype();
-                    std::memcpy(runner.scalar_bytes, aop->ptr<void>(), aop->output->dsize());
+                    runner.scalar_dtype = sf.scalar_dtype;
+                    std::memcpy(runner.scalar_bytes, sf.scalar_bytes, sizeof(runner.scalar_bytes));
                     runner.jt_name = bop->name();
                     runner.add(tv, true);
                     runner.add(bop->z, false);

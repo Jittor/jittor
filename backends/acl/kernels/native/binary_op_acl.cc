@@ -434,6 +434,11 @@ namespace jittor
                 ret = aclnnAddsGetWorkspaceSize(inputTensors[0], other, alpha, outputTensors[0], &workspaceSize, &executor);
                 launch(ret, aclnnAdds, true);
             }
+            else if (reverse_scalar)
+            {
+                ret = aclnnRsubsGetWorkspaceSize(inputTensors[0], other, alpha, outputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnRsubs, true);
+            }
             else
             {
                 ret = aclnnSubsGetWorkspaceSize(inputTensors[0], other, alpha, outputTensors[0], &workspaceSize, &executor);
@@ -449,6 +454,11 @@ namespace jittor
         {
             ret = aclnnDivsGetWorkspaceSize(inputTensors[0], other, outputTensors[0], &workspaceSize, &executor);
             launch(ret, aclnnDivs, true);
+        }
+        else if (op_ns == ns_mod && !reverse_scalar)
+        {
+            ret = aclnnRemainderTensorScalarGetWorkspaceSize(inputTensors[0], other, outputTensors[0], &workspaceSize, &executor);
+            launch(ret, aclnnRemainderTensorScalar, true);
         }
         else if (op_ns == ns_less)
         {

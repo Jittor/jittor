@@ -5,6 +5,8 @@ bindings stay in optimizer_api; this module owns their state-view helpers.
 """
 from collections.abc import Mapping
 import jittor as jt
+from .tensor_state import get_tensor_state
+from ..diagnostics import swallowed
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._core.var import placement_scope_like as _placement_scope_like
 from .context import get_install_context
@@ -352,3 +354,26 @@ def _state_setter(self, value):
     _optimizer_extra_state(self).clear()
     for param, entry in value.items():
         view[param] = entry
+
+
+def _clear_other_optimizers_grads(opt, param_ids):
+    if not param_ids:
+        return
+    for ref in get_tensor_state(jt).active_optimizers:
+        other = ref() if callable(ref) else ref
+        if other is None or other is opt:
+            continue
+        changed = False
+        for group in getattr(other, "param_groups", []):
+            grads = group.get("grads")
+            for i, p in enumerate(group.get("params", [])):
+                if id(p) in param_ids:
+                    if grads is not None and i < len(grads):
+                        grads[i] = None
+                    changed = True
+        if changed:
+            try:
+                object.__setattr__(other, "_grad_map", {})
+                object.__setattr__(other, "_torch_backward_advanced_n_step", False)
+            except (AttributeError, TypeError) as exc:
+                swallowed("torch/optimizers.py _clear_other_optimizers_grads", exc)

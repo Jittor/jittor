@@ -1679,6 +1679,8 @@ bool try_defer_unaliased_inplace(PyObject* self, PyObject* value, bool fresh_res
             || a->autograd_alias->version.use_count() != 1)) return false;
     if (fresh_result) {
         target->assign(replacement);
+        a->set_storage_version(nullptr);
+        a->autograd_alias.reset();
     } else {
         // copy_(rhs) must leave the destination independent of its live RHS.
         {

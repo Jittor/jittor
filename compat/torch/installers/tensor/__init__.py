@@ -691,6 +691,38 @@ def tensor(data, dtype=None, device=None, requires_grad=False, pin_memory=False,
     Var = g.Var
     meta = _is_meta_device_request(device) or (device is None and in_meta_device_context())
     with tensor_frontend(Var, device="cpu" if meta else device, like=data):
+        if (type(data) in (int, float, bool) and not kw
+                and not requires_grad and not meta):
+            ds = _dtype_to_str(dtype)
+            if ds is None:
+                if type(data) is bool:
+                    ds = "bool"
+                elif type(data) is int:
+                    ds = "int64"
+                else:
+                    getter = getattr(g, "get_default_dtype", None)
+                    ds = _dtype_to_str(getter()) if getter is not None else "float32"
+            if ((type(data) is bool and ds in ("bool", "int32", "int64", "float16", "bfloat16", "float32", "float64"))
+                    or (type(data) is int and -(1 << 62) <= data <= (1 << 62)
+                        and (ds in ("int64", "float16", "bfloat16", "float32", "float64")
+                             or (ds == "int32" and -(1 << 31) <= data < (1 << 31))))
+                    or (type(data) is float and ds in ("float16", "bfloat16", "float32", "float64"))):
+                if ds == "bfloat16":
+                    v = jt.array(float(data), dtype="float32").cast("bfloat16")
+                elif ds in ("float16", "float32", "float64"):
+                    v = jt.array(float(data), dtype=ds)
+                elif ds == "bool":
+                    v = jt.array(bool(data), dtype="bool")
+                else:
+                    v = jt.array(int(data), dtype=ds)
+                if _device_is_cpu(device):
+                    v = _make_cpu_resident(v)
+                elif _device_is_cuda(device):
+                    v = _make_cuda_resident(v, force=True, device=device)
+                    v = _move_to_cuda_index(v, g.device(device))
+                v = v.detach()
+                v.requires_grad_(False)
+                return v
         if type(data) in (list, tuple) and not data and not kw:
             # There are no host bytes to convert or migrate. Construct fresh
             # storage metadata directly in the requested frontend/device scope.

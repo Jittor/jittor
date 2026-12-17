@@ -117,9 +117,9 @@ def _acl_fused_adamw_updates(entries, lr, beta1, beta2, weight_decay, eps):
         # may also arrive as broadcast/strided views.
         updated = fused_adamw_acl(
             [item[1] for item in bucket],
-            [item[2].contiguous() for item in bucket],
-            [item[3].contiguous() for item in bucket],
-            [item[4].contiguous() for item in bucket],
+            [item[2] if item[2]._storage_is_contiguous() else item[2].contiguous() for item in bucket],
+            [item[3] if item[3]._storage_is_contiguous() else item[3].contiguous() for item in bucket],
+            [item[4] if item[4]._storage_is_contiguous() else item[4].contiguous() for item in bucket],
             step, lr, beta1, beta2, weight_decay, eps)
         for output_index, item in enumerate(bucket):
             results[item[0]] = tuple(

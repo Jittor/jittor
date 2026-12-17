@@ -210,30 +210,48 @@ def _ddp_all_reduce_grads(leaves):
 
 
 def _ddp_all_reduce_hccl_bucketed(owner, pending, hccl_ops, world_size,
-                                  bucket_bytes=25 << 20, max_bucket_tensors=64):
+                                  bucket_bytes=128 << 20, max_bucket_tensors=256):
     """Pack same-dtype ACL gradients into contiguous HCCL buckets before all-reduce.
 
     ``pending`` is already sorted by ``_jittor_ddp_order`` (identical on every
     rank). Grouping by first-seen dtype with deterministic byte and tensor-count
     caps guarantees rank-identical bucket schedules while turning hundreds of
     serial ``hccl_all_reduce`` + ``cast/div`` ops into a handful of bulk
-    collectives and one scalar multiply per bucket.
+    collectives and one scalar multiply per bucket. Uses raw ``jt.core.ops``
+    primitives inside ``no_grad`` so packing/unpacking never enters Torch
+    wrapper-subclass ``__torch_function__`` dispatch.
     """
     jt = owner.jt
+    var_cls = getattr(jt, "Var", None)
+    core_ops = getattr(getattr(jt, "core", None), "ops", None)
+    reshape_op = getattr(core_ops, "reshape", None)
+    contiguous_op = getattr(core_ops, "contiguous", None)
+    getitem_op = getattr(core_ops, "getitem", None)
+    mapped_concat = getattr(core_ops, "mapped_concat", None)
+    broadcast_op = getattr(core_ops, "broadcast_to", None)
+    binary_op = getattr(core_ops, "binary", None)
+    use_raw = (
+        var_cls is not None
+        and reshape_op is not None
+        and contiguous_op is not None
+        and getitem_op is not None
+    )
+    eff_max_tensors = max_bucket_tensors if mapped_concat is not None else min(max_bucket_tensors, 64)
     buckets, open_by_dtype = [], {}
     for _order, grad, _state in pending:
-        if grad.numel() == 0:
+        count = int(grad.numel())
+        if count == 0:
             continue
         key = str(grad.dtype)
         size = int(grad.nbytes)
         bucket = open_by_dtype.get(key)
         if (bucket is None
                 or (bucket[1] > 0 and bucket[1] + size > bucket_bytes)
-                or len(bucket[0]) >= max_bucket_tensors):
+                or len(bucket[0]) >= eff_max_tensors):
             bucket = [[], 0]
             open_by_dtype[key] = bucket
             buckets.append(bucket[0])
-        bucket[0].append(grad)
+        bucket[0].append((grad, count))
         bucket[1] += size
     if not buckets:
         return
@@ -242,17 +260,30 @@ def _ddp_all_reduce_hccl_bucketed(owner, pending, hccl_ops, world_size,
     dep = []
     with jt.no_grad():
         for bucket in buckets:
+            raw_bucket = use_raw and all(isinstance(g, var_cls) for g, _ in bucket)
             if len(bucket) == 1:
-                g0 = bucket[0]
-                flat = g0 if g0._storage_is_contiguous() else g0.contiguous()
-                if flat.ndim != 1:
-                    flat = flat.reshape((-1,))
+                g0, _c0 = bucket[0]
+                if raw_bucket:
+                    flat = g0 if g0._storage_is_contiguous() else contiguous_op(g0)
+                    if len(flat.shape) != 1:
+                        flat = reshape_op(flat, (-1,))
+                else:
+                    flat = g0 if g0._storage_is_contiguous() else g0.contiguous()
+                    if flat.ndim != 1:
+                        flat = flat.reshape((-1,))
             else:
-                pieces = [
-                    (g if g._storage_is_contiguous() else g.contiguous()).reshape((-1,))
-                    for g in bucket
-                ]
-                flat = jt.concat(pieces, dim=0)
+                if raw_bucket:
+                    pieces = []
+                    for g, _cnt in bucket:
+                        c = g if g._storage_is_contiguous() else contiguous_op(g)
+                        pieces.append(c if len(c.shape) == 1 else reshape_op(c, (-1,)))
+                    flat = mapped_concat(pieces, 0) if mapped_concat is not None else jt.concat(pieces, dim=0)
+                else:
+                    pieces = [
+                        (g if g._storage_is_contiguous() else g.contiguous()).reshape((-1,))
+                        for g, _cnt in bucket
+                    ]
+                    flat = jt.concat(pieces, dim=0)
             reduced = hccl_ops.hccl_all_reduce(flat, "sum")
             if not reduced.is_finished:
                 reduced.stop_fuse()
@@ -264,15 +295,27 @@ def _ddp_all_reduce_hccl_bucketed(owner, pending, hccl_ops, world_size,
             if scale is None:
                 scale = jt.array(inv_world, dtype=reduced.dtype).stop_grad()
                 scale_by_dtype[dt] = scale
-            averaged = reduced * scale
+            if (raw_bucket and isinstance(reduced, var_cls)
+                    and broadcast_op is not None and binary_op is not None):
+                averaged = binary_op(reduced, broadcast_op(scale, reduced.shape), "multiply")
+            else:
+                averaged = reduced * scale
             if len(bucket) == 1:
-                g0 = bucket[0]
-                g0.assign(averaged.reshape(g0.shape) if tuple(averaged.shape) != tuple(g0.shape) else averaged)
+                g0, _c0 = bucket[0]
+                if raw_bucket and isinstance(averaged, var_cls):
+                    out0 = averaged if tuple(averaged.shape) == tuple(g0.shape) else reshape_op(averaged, g0.shape)
+                    g0.assign(out0)
+                else:
+                    g0.assign(averaged.reshape(g0.shape) if tuple(averaged.shape) != tuple(g0.shape) else averaged)
             else:
                 offset = 0
-                for g in bucket:
-                    count = int(g.numel())
-                    g.assign(averaged[offset:offset + count].reshape(g.shape))
+                raw_avg = raw_bucket and isinstance(averaged, var_cls)
+                for g, count in bucket:
+                    if raw_avg:
+                        sl = getitem_op(averaged, (slice(offset, offset + count),))
+                        g.assign(sl if tuple(sl.shape) == tuple(g.shape) else reshape_op(sl, g.shape))
+                    else:
+                        g.assign(averaged[offset:offset + count].reshape(g.shape))
                     offset += count
 
 
