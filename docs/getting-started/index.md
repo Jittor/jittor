@@ -6,9 +6,9 @@
 
 | 你想做什么 | 接下来读 |
 | --- | --- |
-| 学习张量、求导与训练 | [完整入门教程](https://github.com/Jittor/jittor/blob/2.0-refactor/examples/notebooks/getting_started.md) |
+| 学习张量、求导与训练 | [完整入门教程](https://github.com/Jittor/jittor/blob/master/examples/notebooks/getting_started.md) |
 | 已有 PyTorch 脚本 | [Torch 兼容使用指南](../compatibility/torch.md) |
-| 按课程继续学习 | [教程目录](https://github.com/Jittor/jittor/blob/2.0-refactor/examples/notebooks/README.md) |
+| 按课程继续学习 | [教程目录](https://github.com/Jittor/jittor/blob/master/examples/notebooks/README.md) |
 | 查询函数参数 | [API 参考](../api/index.md) |
 
 ## 运行完整教程

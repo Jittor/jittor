@@ -83,7 +83,7 @@ CPU 检查、导入成功、默认 RNG 或同一随机算子的一次执行，�
 
 ## 手动最小复现
 
-[复现工具](https://github.com/Jittor/jittor/blob/2.0-refactor/tools/probes/acl/private_generator_repro.py)
+[复现工具](https://github.com/Jittor/jittor/blob/master/tools/probes/acl/private_generator_repro.py)
 只比较默认流与显式 Generator 的小规模调用，并记录 offset 接口是否存在。
 须先由操作者完成设备准入和独立缓存配置；工具不代替资源许可，不构建 Core。
 

@@ -2,7 +2,7 @@
 
 [Section contents](index.en.md) · [中文](installation.md)
 
-Run a CPU example before configuring an accelerator. Jittor compiles operators on your machine, so it needs a C++ compiler as well as Python. See [`pyproject.toml`](https://github.com/Jittor/jittor/blob/2.0-refactor/pyproject.toml) for this checkout's dependency declarations.
+Run a CPU example before configuring an accelerator. Jittor compiles operators on your machine, so it needs a C++ compiler as well as Python. See [`pyproject.toml`](https://github.com/Jittor/jittor/blob/master/pyproject.toml) for this checkout's dependency declarations.
 
 ## Prepare a Linux environment
 
@@ -99,7 +99,7 @@ python -m pip install jittor-flash-attn-cu12 jittor-tcnn-cu12 jittor-gsplat-cu12
 
 ### Build FlashAttention 2 from source
 
-To target a specific GPU architecture (for example single-GPU `sm_89` or `sm_100`), compile a smaller `head_dim` subset, or build on `aarch64`, use [`tools/release/build_flash_attn_wheel.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tools/release/build_flash_attn_wheel.py):
+To target a specific GPU architecture (for example single-GPU `sm_89` or `sm_100`), compile a smaller `head_dim` subset, or build on `aarch64`, use [`tools/release/build_flash_attn_wheel.py`](https://github.com/Jittor/jittor/blob/master/tools/release/build_flash_attn_wheel.py):
 
 1. Clone upstream FlashAttention with `--recursive` (required for the CUTLASS submodule):
 
@@ -197,4 +197,4 @@ The compatibility package provides the `torch` entry point. Keep genuine PyTorch
 
 ## Next
 
-Complete the [quickstart](quickstart.en.md), then use the [device placement tutorial](https://github.com/Jittor/jittor/blob/2.0-refactor/examples/notebooks/device_placement.md) to configure a device. CUDA needs a suitable toolkit and driver; NPU and other backends need their own environments. A successful CPU example does not establish support for another chip or a downstream library.
+Complete the [quickstart](quickstart.en.md), then use the [device placement tutorial](https://github.com/Jittor/jittor/blob/master/examples/notebooks/device_placement.md) to configure a device. CUDA needs a suitable toolkit and driver; NPU and other backends need their own environments. A successful CPU example does not establish support for another chip or a downstream library.

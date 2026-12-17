@@ -6,7 +6,7 @@ This is a reference for recording results: complete real-device validation, then
 
 - Status: reusable templates; placeholders are not validation results
 - Review date: 2026-09-10
-- Corresponding baseline: `2.0-refactor` / `1a1f175e`
+- Corresponding baseline: `master` / `1a1f175e`
 - Owner: NPU backend and Torch compatibility maintainers
 - Recheck when: the standalone compatibility package entry point, the NPU gates, the fallback
   policy or the performance protocol changes

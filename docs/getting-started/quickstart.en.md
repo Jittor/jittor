@@ -41,7 +41,7 @@ Native Jittor uses `optimizer.step(loss)` to compute gradients and update parame
 
 ## Continue learning
 
-- [Complete introductory tutorial](https://github.com/Jittor/jittor/blob/2.0-refactor/examples/notebooks/getting_started.md): tensors, model definitions and real data.
-- [Tutorial directory](https://github.com/Jittor/jittor/blob/2.0-refactor/examples/notebooks/README.md): devices, data, training and advanced topics.
+- [Complete introductory tutorial](https://github.com/Jittor/jittor/blob/master/examples/notebooks/getting_started.md): tensors, model definitions and real data.
+- [Tutorial directory](https://github.com/Jittor/jittor/blob/master/examples/notebooks/README.md): devices, data, training and advanced topics.
 - [API reference](../api/index.en.md): layers, optimizers and data processing.
 - [Torch compatibility guide](../compatibility/torch.en.md): existing scripts using `loss.backward()` and `optimizer.step()`.

@@ -6,7 +6,7 @@
 
 ## 测试分类与 marker
 
-Marker 在 [`pyproject.toml`](https://github.com/Jittor/jittor/blob/2.0-refactor/pyproject.toml)
+Marker 在 [`pyproject.toml`](https://github.com/Jittor/jittor/blob/master/pyproject.toml)
 中注册：
 
 | Marker | 契约 |
@@ -38,7 +38,7 @@ network 与 manual 测试要在模块 docstring 里说明其外部要求。
 
 ## 维护者探针
 
-[`tools/probes/`](https://github.com/Jittor/jittor/blob/2.0-refactor/tools/README.md) 下是**扫描**，
+[`tools/probes/`](https://github.com/Jittor/jittor/blob/master/tools/README.md) 下是**扫描**，
 不是测试：它们不断言一条性质然后变红，而是把两个本应相等的东西放在一起、把不一致全部
 打出来，供人判断。输出是问题总账条目引用的证据，因此**不进门禁**，由维护者按需运行。
 

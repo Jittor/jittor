@@ -190,7 +190,7 @@ compiled_step.invalidate()
 ```
 
 已收录进验证报告的生态与对拍结论见
-[用 PyTorch API 写 Jittor](https://github.com/Jittor/jittor/blob/2.0-refactor/docs/compatibility/torch.md)。
+[用 PyTorch API 写 Jittor](https://github.com/Jittor/jittor/blob/master/docs/compatibility/torch.md)。
 
 ## 5. 哪些写法必须改
 

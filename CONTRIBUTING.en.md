@@ -185,7 +185,7 @@ every page belongs to exactly one section:
   `README.en.md` for English; do not add a third, per-language or generated README.
 - Keep raw logs, caches and benchmark artifacts out of the documentation tree.
 - Use relative links between documentation pages, and a
-  `https://github.com/Jittor/jittor/blob/2.0-refactor/<path>` URL for a repository
+  `https://github.com/Jittor/jittor/blob/master/<path>` URL for a repository
   file outside `docs/`; both forms are checked.
 - Run `python -m nox -s docs` and `python -m nox -s docs_links` after any
   documentation change, and the structure gate after moves.

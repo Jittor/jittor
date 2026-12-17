@@ -21,7 +21,7 @@
 
 | 仓库层 | 归属内容 | 分支与合入规则 | 冲突裁决与同步 |
 | --- | --- | --- | --- |
-| 主仓 `Jittor/jittor` | 核心计算、延迟图、JIT、多后端及通用 `compat/` 语义；主仓不保留 `adapters/` | 在个人 fork 基于最新 `2.0-refactor` 建分支，向 `Jittor/jittor:2.0-refactor` 提 PR；**禁止直接 push 或自行合并上游 `2.0-refactor`** | 维护者合并后产生新的框架 SHA |
+| 主仓 `Jittor/jittor` | 核心计算、延迟图、JIT、多后端及通用 `compat/` 语义；主仓不保留 `adapters/` | 在个人 fork 基于最新 `master` 建分支，向 `Jittor/jittor:master` 提 PR；**禁止直接 push 或自行合并上游 `master`** | 维护者合并后产生新的框架 SHA |
 | 下游仓 `JittorEcosystem/jittor-*` | 库私有 adapter、`upstream/` 版本锁、官方测试/示例与双语支持/验证页 | 在目标下游仓建 `task/<slug>` 分支，向 `main` 提 PR；必需检查与证据齐全后合并 | 通过 `compatibility.json` 固定上游与框架 SHA；换 pin 必须重跑受影响证据并运行 `support_matrix.py --update` |
 | 技能仓 `JittorEcosystem/jittor-dev-skills` | 跨仓可复用的工程技能与检查工具；本地克隆至 `$JITTOR_LAB_ROOT/jittor-dev-skills` | 在技能仓建 `task/<slug>` 分支向 `main` 提 PR；修改后运行 `python3 tools/check_skills.py` | 目标项目 `AGENTS.md` 优先于共享技能；工具与参数以各自源码仓为准 |
 
@@ -118,7 +118,7 @@ JITTOR_TORCH_SHIM=1 PYTHONPATH=python python -m pytest -q tests/structure
 不带 `JITTOR_TORCH_SHIM=1` 会直接被 pytest 策略拒绝收集。
 
 顶层或文档结构有意调整时，同步更新结构门禁。只暂存当前任务涉及的文件，不使用
-`git add -A`；完成后提交（提交信息用简明英文），推送至个人 fork 并向 `Jittor/jittor` 的 `2.0-refactor` 创建 PR。
+`git add -A`；完成后提交（提交信息用简明英文），推送至个人 fork 并向 `Jittor/jittor` 的 `master` 创建 PR。
 
 ## Documentation Ownership
 

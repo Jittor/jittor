@@ -72,7 +72,7 @@ html_logo = "_static/logo.png"
 html_static_path = ["_static"]
 html_theme_options = {
     "source_repository": "https://github.com/Jittor/jittor/",
-    "source_branch": "2.0-refactor",
+    "source_branch": "master",
     "source_directory": "docs/",
 }
 

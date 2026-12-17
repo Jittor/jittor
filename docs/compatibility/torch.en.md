@@ -71,4 +71,4 @@ Each [JittorEcosystem](https://github.com/JittorEcosystem) repository maintains 
 
 For a problem report, keep a minimal script, package versions, device details and the complete error log. Import failures, compilation errors, numerical differences and performance problems need different evidence. See the [compatibility principles](../development/compatibility/principles.en.md) for acceptance criteria.
 
-Continue with the [Torch API tutorial](https://github.com/Jittor/jittor/blob/2.0-refactor/examples/notebooks/torch_compat.md) and [script migration tutorial](https://github.com/Jittor/jittor/blob/2.0-refactor/examples/notebooks/torch_compat_migration.md).
+Continue with the [Torch API tutorial](https://github.com/Jittor/jittor/blob/master/examples/notebooks/torch_compat.md) and [script migration tutorial](https://github.com/Jittor/jittor/blob/master/examples/notebooks/torch_compat_migration.md).

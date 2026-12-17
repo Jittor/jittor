@@ -13,8 +13,19 @@ or use Torch-style interfaces through `jittor-compat`, with computation executed
 [Quickstart](#quickstart) · [Install](#install) · [Torch compatibility and ecosystem](#ecosystem) ·
 [Documentation and tutorials](#tutorials) · [Contributing](#contributing)
 
-> This page describes the **`2.0-refactor` release branch** (see the [Jittor 2.0 release notes](docs/project/releases/2.0.en.md) for upgrades and breaking changes).
-> Until 2.0 is published to PyPI, PyPI still serves 1.3.x; install from source below to use the 2.0 implementation documented here, and pin `pip install "jittor<2"` if your project depends on 1.x native semantics.
+> This page describes the **`master` branch (Jittor 2.0)** (see the [Jittor 2.0 release notes](docs/project/releases/2.0.en.md) for upgrades and breaking changes).
+> Until 2.0 is published to PyPI, PyPI still serves 1.3.x; install from source below, and pin `pip install "jittor<2"` or use the `1.3.11` branch if your project depends on 1.x native semantics.
+
+> [!IMPORTANT]
+> **Branch change (2026-12):** `master` now tracks the Jittor 2.0 line; the 1.x line is preserved on [`1.3.11`](https://github.com/Jittor/jittor/tree/1.3.11).
+> The two lines have unrelated histories, so **an existing clone cannot simply `git pull`**. Re-clone, or — after confirming you have no uncommitted work — run:
+>
+> ```bash
+> git fetch origin
+> git checkout master && git reset --hard origin/master
+> ```
+>
+> Projects that need to stay on 1.x should `git checkout 1.3.11` or keep installing `jittor<2` from PyPI.
 
 ## Project components
 
@@ -43,10 +54,10 @@ uses Python 3.11. Use a dedicated virtual environment. See the
 > ```
 > Jittor automatically discovers `jittor-gcc` and its bundled OpenMP runtime in the active environment; set `JT_BUILD_CC_PATH` to override with a specific host compiler.
 
-### Install from source (current 2.0 branch)
+### Install from source
 
 ```bash
-git clone --branch 2.0-refactor https://github.com/Jittor/jittor.git
+git clone https://github.com/Jittor/jittor.git
 cd jittor
 python -m pip install --config-settings editable_mode=compat -e .
 python -m jittor.selftest

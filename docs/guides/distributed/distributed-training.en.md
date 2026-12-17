@@ -35,7 +35,7 @@ terminates the remaining ranks when any rank fails, and returns a nonzero status
 
 ## Training loop
 
-The [complete example](https://github.com/Jittor/jittor/blob/2.0-refactor/examples/distributed/native_ddp.py) below uses the native
+The [complete example](https://github.com/Jittor/jittor/blob/master/examples/distributed/native_ddp.py) below uses the native
 `Dataset` and a one-layer linear model. `Dataset.batch_size` denotes the global batch size
 summed across all ranks; each rank generates a common shuffle order from the same seed and
 epoch, then splits each complete global batch by rank. To keep the complete local batch the

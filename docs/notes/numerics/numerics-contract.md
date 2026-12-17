@@ -59,10 +59,10 @@
 有一个形状付了钱：float32 的 `max`/`min` 归约在 `-Ofast` 下被重结合并向量化，
 28–31 GB/s，在 `-O3` 下是 14 GB/s。这一项记在 `KI-OPS-006` 里，没有被抹平。
 
-**测试**：[`tests/ops/test_ieee_arithmetic.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/ops/test_ieee_arithmetic.py)——
+**测试**：[`tests/ops/test_ieee_arithmetic.py`](https://github.com/Jittor/jittor/blob/master/tests/ops/test_ieee_arithmetic.py)——
 十条 IEEE-754 有确切定义的表达式，两个设备，**长度取 8**（长度 1 时即使旗标是错的
 也全过），外加 `x != x` 这个判定本身。
-[`tests/structure/codegen/test_kernel_math_flags.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/structure/codegen/test_kernel_math_flags.py)
+[`tests/structure/codegen/test_kernel_math_flags.py`](https://github.com/Jittor/jittor/blob/master/tests/structure/codegen/test_kernel_math_flags.py)
 是它便宜的同伴：点名那个旗标，让重新引入时的失败说清改了什么，并且单独断言优化
 等级仍然存在——否则"删掉旗标什么也不放"会以把事情变得更糟的方式满足前一条。
 
@@ -119,12 +119,12 @@ JIT key，所以两档的核互不复用。也可以用环境变量 `JT_CUDA_KER
 又量测过误差可以接受的负载自己开。2026-09-10 的旧量测（`divide`/`sqrt`/`exp`/`log`
 各差 0.1–0.8%）与此一致。
 
-**测试**：[`tests/backends/parity/test_subnormal_contract.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/backends/parity/test_subnormal_contract.py)
+**测试**：[`tests/backends/parity/test_subnormal_contract.py`](https://github.com/Jittor/jittor/blob/master/tests/backends/parity/test_subnormal_contract.py)
 把上表断言下来：默认档保留次正规数、`fast` 刷成零、在 `fast` 区域里显式 `strict`
 仍保留、CPU 始终保留。两档**必须真的不同**——把 `fast` 用例指向默认档它就红。
-[`tests/codegen/test_jit_math_policy.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/codegen/test_jit_math_policy.py)
+[`tests/codegen/test_jit_math_policy.py`](https://github.com/Jittor/jittor/blob/master/tests/codegen/test_jit_math_policy.py)
 在新进程里断言默认值是 `strict`、旧名 `default` 等于 `fast`；
-[`tests/backends/cuda/test_cuda_kernel_math_policy.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/backends/cuda/test_cuda_kernel_math_policy.py)
+[`tests/backends/cuda/test_cuda_kernel_math_policy.py`](https://github.com/Jittor/jittor/blob/master/tests/backends/cuda/test_cuda_kernel_math_policy.py)
 断言两档编译出不同的核、舍入确实不同。
 
 (numerics-minmax)=
@@ -162,7 +162,7 @@ NumPy 给 `[nan, 0.0, 0.0, 0.0, inf]`。归约更糟且**两个设备靠一致�
 不是比较本身，是 reduce kernel 用运行期 stride 索引挡住了向量化——八路部分和在单位
 stride 下与 `std::max` 持平。这一条记在 `KI-OPS-006`，尚未关闭。
 
-**测试**：[`tests/ops/test_minmax_nan_propagation.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/ops/test_minmax_nan_propagation.py)，
+**测试**：[`tests/ops/test_minmax_nan_propagation.py`](https://github.com/Jittor/jittor/blob/master/tests/ops/test_minmax_nan_propagation.py)，
 22 个用例，含一个**设备一致性类**——同样的操作数在两个设备上跑，互相比较也与 NumPy
 比较，所以将来的分歧不会因为"每个设备各自看起来都合理"而溜过去。在未修的树上 22 条
 里有 16 条失败。
@@ -190,7 +190,7 @@ log(1 + 2**-51)   CPU 4.4408920985006252e-16   CUDA 0.0   NumPy 4.44089209850062
 NumPy 的差距不变（当时约 1e-7，那是当时默认的 `--use_fast_math` 造成的；现在默认 `strict`，见{ref}`CUDA 核的数学档位 <numerics-subnormal>`），每次调用
 23–25 µs 也不变。
 
-**测试**：[`tests/ops/test_float64_unary_math.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/ops/test_float64_unary_math.py)，
+**测试**：[`tests/ops/test_float64_unary_math.py`](https://github.com/Jittor/jittor/blob/master/tests/ops/test_float64_unary_math.py)，
 两个设备。输入是挑过的：float32 的答案要**定性地**错（等于零，或等于输入本身），
 而不只是精度低一点——容差型的测试在旧构建上有好几项是能过的。它同时钉住"这些输入
 在 float32 下真的会塌缩"和"float32 没有变"。
@@ -243,7 +243,7 @@ jt.cudnn.set_benchmark(0)                    # 强制走确定性的启发式
 会把自动调优的波动误判成被测改动的效果——`KI-EXEC-001` 的第一次修复就是这样被错误
 地否决的。
 
-**测试**：[`tests/backends/cuda/test_autotuning_isolation.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/backends/cuda/test_autotuning_isolation.py)
+**测试**：[`tests/backends/cuda/test_autotuning_isolation.py`](https://github.com/Jittor/jittor/blob/master/tests/backends/cuda/test_autotuning_isolation.py)
 钉住的是**边界**而不是行为：关掉自动调优后，梯度**不得**随调度 flag 变化（这一条
 有牙齿——如果将来是**别的**东西开始改变数值，它会红）；以及无论开关，loss 都必须
 逐位相同。它**不**断言"开着调优时梯度会不同"——那取决于机器、形状和 cuDNN 版本，在
@@ -290,7 +290,7 @@ jt.cudnn.set_benchmark(0)                    # 强制走确定性的启发式
 - 要**剖析**：把图建在 `profile_scope` 里面。那本来也是该测的窗口。
 - 要**对照两个 flag 的数值效果**：先关自动调优，见上一节。
 
-**测试**：[`tests/backends/cuda/test_auto_flush_graph_split.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/backends/cuda/test_auto_flush_graph_split.py)。
+**测试**：[`tests/backends/cuda/test_auto_flush_graph_split.py`](https://github.com/Jittor/jittor/blob/master/tests/backends/cuda/test_auto_flush_graph_split.py)。
 每个设置跑在**自己的进程**里，因为失败形态是段错误——在进程内它结束的是整个会话而
 不是一个用例，后面的测试会静默地不运行。它断言 loss 逐位相同**并且**比较梯度：一个
 "止住崩溃但反向读了错字节"的修法能过"跑起来没有"的检查，在这里过不去。它关掉 cuDNN
@@ -325,7 +325,7 @@ dim 0：改前改后同为 2.47e-3。这不是退化——**NumPy 在同一形�
 `max`/`min` 归约也不在范围内：它们的折叠严格可结合，重排没有精度收益。它们的问题
 是别的，见{ref}`上面那节 <numerics-minmax>`和下面的开放项。
 
-**测试**：[`tests/ops/test_reduce_accuracy.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/ops/test_reduce_accuracy.py)，
+**测试**：[`tests/ops/test_reduce_accuracy.py`](https://github.com/Jittor/jittor/blob/master/tests/ops/test_reduce_accuracy.py)，
 9 个用例，CPU 与 CUDA 两套。断言的是**增长的形状**而不是阈值：16M 上的相对误差要在
 64K 上的 10 倍以内（串行累加器在这个 256 倍区间上给出 248 倍，分块给出 1 倍），
 并且在同一输入上 NumPy 误差的 10 倍以内；还有一个三维嵌套形状，专门抓"只改了最内层

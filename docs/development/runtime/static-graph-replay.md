@@ -17,8 +17,8 @@
 
 | 入口 | 捕获什么 | 实现 |
 | --- | --- | --- |
-| `jt.graph_replay(module, *example_inputs)` | 一次**推理**调用：模块是输入与参数的函数，调用结束什么都不留下 | [`python/jittor/_runtime/graph_replay.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/python/jittor/_runtime/graph_replay.py) |
-| `jt.capture_step(fn)` | 一整步**训练**：前向、反向、优化器更新，连同它改写的参数、动量与归一化统计量 | [`python/jittor/_runtime/step_capture.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/python/jittor/_runtime/step_capture.py) |
+| `jt.graph_replay(module, *example_inputs)` | 一次**推理**调用：模块是输入与参数的函数，调用结束什么都不留下 | [`python/jittor/_runtime/graph_replay.py`](https://github.com/Jittor/jittor/blob/master/python/jittor/_runtime/graph_replay.py) |
+| `jt.capture_step(fn)` | 一整步**训练**：前向、反向、优化器更新，连同它改写的参数、动量与归一化统计量 | [`python/jittor/_runtime/step_capture.py`](https://github.com/Jittor/jittor/blob/master/python/jittor/_runtime/step_capture.py) |
 
 Torch 前端把 `torch.compile(..., mode="reduce-overhead")` 接到这两者上：包模块走推理
 重放，包函数走整步捕获。
