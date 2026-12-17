@@ -18,6 +18,9 @@ _autocast_probe = None
 def _autocast_enabled():
     # Resolved once: the attribute lookup showed up in a decode profile at
     # thousands of calls per step, in front of a one-microsecond kernel.
+    amp_reg = getattr(jt.flags, "amp_reg", 0)
+    if amp_reg and (amp_reg & (jt.amp_flags.prefer16 | jt.amp_flags.prefer_bfloat16)):
+        return True
     global _autocast_probe
     if _autocast_probe is None:
         _autocast_probe = getattr(jt, "is_autocast_enabled", None) or False
@@ -30,6 +33,20 @@ def _autocast_enabled():
         return True
 
 
+def _autocast_allows_fast_path(x, gamma=None, residual=None):
+    if not _autocast_enabled():
+        return True
+    if not isinstance(x, jt.Var) or _jittor_dtype_name(x.dtype) != "float32":
+        return False
+    if gamma is not None:
+        if not isinstance(gamma, jt.Var) or _jittor_dtype_name(gamma.dtype) != "float32":
+            return False
+    if residual is not None:
+        if not isinstance(residual, jt.Var) or _jittor_dtype_name(residual.dtype) != "float32":
+            return False
+    return True
+
+
 def _rms_norm_contract(x, gamma, epsilon, residual=None):
     if not isinstance(x, jt.Var) or not isinstance(gamma, jt.Var):
         return None
@@ -38,7 +55,7 @@ def _rms_norm_contract(x, gamma, epsilon, residual=None):
     if _output_requires_grad(x, gamma, residual):
         return None
     try:
-        if _autocast_enabled():
+        if not _autocast_allows_fast_path(x, gamma, residual):
             return None
         x_shape = tuple(int(size) for size in x.shape)
         gamma_shape = tuple(int(size) for size in gamma.shape)
@@ -759,7 +776,9 @@ def _rms_norm_supported(x, gamma, epsilon=1e-6):
                  supports=_rms_norm_supported)
 def _rms_norm_cuda(x, gamma, epsilon=1e-6):
     """Inference-only fused CUDA RMSNorm, or ``None`` when unsupported."""
-    if not _autocast_enabled():
+    if not isinstance(x, jt.Var) or not isinstance(gamma, jt.Var):
+        return None
+    if _autocast_allows_fast_path(x, gamma):
         hidden = int(x.shape[-1]) if x.ndim >= 1 else 0
         dtype = _jittor_dtype_name(x.dtype)
         if (0 < hidden <= 256 and hidden % 8 == 0
@@ -1431,6 +1450,8 @@ def _rms_norm_interleaved_rope_cuda(x, cos, sin):
 @optional_kernel("nn.rms_norm.view.inference", "cuda", supports=_rms_norm_supported)
 def _rms_norm_view_cuda(x, gamma, epsilon):
     """Single-round RMSNorm over short half-precision rows in a strided view."""
+    if not isinstance(x, jt.Var) or not isinstance(gamma, jt.Var):
+        return None
     hidden = int(x.shape[-1])
     dtype = _jittor_dtype_name(x.dtype)
     if (hidden > 256 or hidden % 8 or dtype not in ("bfloat16", "float16")
@@ -1452,6 +1473,8 @@ def _rms_norm_view_cuda(x, gamma, epsilon):
 
 @optional_kernel("nn.rms_norm.single_round.inference", "cuda", supports=_rms_norm_supported)
 def _rms_norm_single_round_cuda(x, gamma, epsilon=1e-6):
+    if not isinstance(x, jt.Var) or not isinstance(gamma, jt.Var):
+        return None
     if _is_wide_bfloat16_row(x) and _jittor_dtype_name(gamma.dtype) == "float32":
         source = _warp_rms_norm_source()
         return _stop_grad_outputs(
@@ -1514,7 +1537,7 @@ def _rms_norm_weightless_contract(x, epsilon):
     if _output_requires_grad(x):
         return None
     try:
-        if _autocast_enabled():
+        if not _autocast_allows_fast_path(x):
             return None
         x_shape = tuple(int(size) for size in x.shape)
         epsilon_value = float(epsilon)

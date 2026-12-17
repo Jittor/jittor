@@ -199,17 +199,13 @@ def _rms_norm(input, normalized_shape, weight=None, eps=None):
             and _dtype_to_str(weight.dtype) == "float32"
             and len(normalized) == 1
             and tuple(input.shape[-1:]) == normalized
-            and tuple(weight.shape) == normalized):
+            and tuple(weight.shape) == normalized
+            and not jt.flags.amp_reg):
         # The public native primitive owns backend selection and its gradient
         # fallback. Restrict this route to FP32: low-precision RMS contracts
         # differ in whether normalization is rounded before multiplying weight.
         return nn.rms_norm(input, weight, eps)
-    wide = "float32" if name in ("float16", "bfloat16") else name
-    x = input.cast(wide)
-    out = x * (1.0 / jt.sqrt((x * x).mean(dims, keepdims=True) + eps))
-    if weight is not None:
-        out = out * weight.cast(wide)
-    return out.cast(name)
+    return _rms_norm_portable_fp32(input, normalized, weight, eps)
 
 # Bit 2 of FastUnaryExtOp flags_arg (matches kFastUnaryUseOutputGrad in
 # backends/cuda/ops/elementwise/fast_unary_ext_op.cc). Passed ONLY for
@@ -688,7 +684,7 @@ def _poisson_nll(input, target, log_input=True, full=False, size_average=None,
 from ...context import get_install_context
 from types import MappingProxyType
 from .loss_modules import CrossEntropyLoss, LOSS_CLASSES, PixelShuffle, PixelUnshuffle
-from .extra_api import _adapt_extra, _try_single_round_rms_norm
+from .extra_api import _adapt_extra, _rms_norm_portable_fp32, _try_single_round_rms_norm
 
 _JT_SOFTMAX = None
 

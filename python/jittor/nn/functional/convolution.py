@@ -502,6 +502,28 @@ def conv1d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     if isinstance(padding, str):
         input, (padding,) = _resolve_string_padding(
             input, padding, weight.shape[-1:], (stride,), (dilation,))
+    if (int(groups) == int(input.shape[1]) and int(weight.shape[0]) == int(groups)
+            and int(weight.shape[1]) == 1):
+        _amp = getattr(jt.flags, "amp_reg", 0)
+        if (_amp and (_amp & (jt.amp_flags.prefer16 | jt.amp_flags.prefer_bfloat16))
+                and dispatch_context(input, weight).backend == "cuda"):
+            _ac_target = "float16" if (_amp & jt.amp_flags.prefer16) else "bfloat16"
+            _eligible = ("float32", "float16", "bfloat16")
+            if (dtype_name(input.dtype) in _eligible
+                    and dtype_name(weight.dtype) in _eligible
+                    and (bias is None or dtype_name(bias.dtype) in _eligible)):
+                if dtype_name(input.dtype) != _ac_target:
+                    input = input.cast(_ac_target)
+                if dtype_name(weight.dtype) != _ac_target:
+                    weight = weight.cast(_ac_target)
+                if bias is not None and dtype_name(bias.dtype) != _ac_target:
+                    bias = bias.cast(_ac_target)
+        dw_kernel = select_kernel(
+            "nn.depthwise_conv1d", input, weight, bias, stride, padding, dilation, groups)
+        if dw_kernel is not None:
+            dw_res = dw_kernel(input, weight, bias, stride, padding, dilation, groups)
+            if dw_res is not None:
+                return dw_res
     fast_grouped = _try_grouped_conv1d_im2col(input, weight, bias, stride, padding, dilation, groups)
     if fast_grouped is not None:
         return fast_grouped

@@ -39,6 +39,8 @@ def nan_to_num(input, nan=0.0, posinf=None, neginf=None):
         return jt.nn.view_as_complex(cleaned)
     if dname not in ("float16", "bfloat16", "float32", "float64"):
         return input.clone()
+    if nan is None:
+        nan = 0.0
     if posinf is None or neginf is None:
         if dname == "float64":
             fmax = 1.7976931348623157e+308
@@ -54,13 +56,100 @@ def nan_to_num(input, nan=0.0, posinf=None, neginf=None):
         upper = posinf
         lower = neginf
     from jittor._core.var import device_scope_like
+    from jittor._runtime.dispatch import dispatch_context
+    if (dname in ("float16", "bfloat16", "float32", "float64")
+            and (jt.flags.no_grad or not getattr(input, "requires_grad", False))
+            and dispatch_context(input).backend == "cuda"
+            and input.numel() > 0):
+        # Single-pass CUDA kernel avoids allocating 3 full_like buffers + 6 ops.
+        src = input if input._storage_is_contiguous() else input.contiguous()
+        if dname == "float64":
+            cuda_src = """
+__global__ static void jt_nan_to_num_f64(const double* __restrict__ inp, double* __restrict__ out,
+                                         int64_t n, double nan_v, double pos_v, double neg_v) {
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    double v = inp[i];
+    if (isnan(v)) v = nan_v;
+    else if (isinf(v)) v = (v > 0.0) ? pos_v : neg_v;
+    out[i] = v;
+}
+int64_t n = in0->num;
+if (n > 0) {
+    int threads = 256;
+    int blocks = (int)((n + threads - 1) / threads);
+    jt_nan_to_num_f64<<<blocks, threads>>>((const double*)in0_p, (double*)out0_p, n,
+                                           data["nan"], data["upper"], data["lower"]);
+}
+"""
+        elif dname == "float32":
+            cuda_src = """
+__global__ static void jt_nan_to_num_f32(const float* __restrict__ inp, float* __restrict__ out,
+                                         int64_t n, float nan_v, float pos_v, float neg_v) {
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float v = inp[i];
+    if (isnan(v)) v = nan_v;
+    else if (isinf(v)) v = (v > 0.0f) ? pos_v : neg_v;
+    out[i] = v;
+}
+int64_t n = in0->num;
+if (n > 0) {
+    int threads = 256;
+    int blocks = (int)((n + threads - 1) / threads);
+    jt_nan_to_num_f32<<<blocks, threads>>>((const float*)in0_p, (float*)out0_p, n,
+                                           (float)data["nan"], (float)data["upper"], (float)data["lower"]);
+}
+"""
+        else:
+            # float16 / bfloat16: vectorized 4 elements per thread via in0_type
+            cuda_src = """
+__global__ static void jt_nan_to_num_16(const in0_type* __restrict__ inp, out0_type* __restrict__ out,
+                                        int64_t n, float nan_v, float pos_v, float neg_v) {
+    int64_t idx = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (idx + 3 < n) {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float v = (float)inp[idx + k];
+            if (isnan(v)) v = nan_v;
+            else if (isinf(v)) v = (v > 0.0f) ? pos_v : neg_v;
+            out[idx + k] = (out0_type)v;
+        }
+    } else {
+        for (int64_t i = idx; i < n && i < idx + 4; ++i) {
+            float v = (float)inp[i];
+            if (isnan(v)) v = nan_v;
+            else if (isinf(v)) v = (v > 0.0f) ? pos_v : neg_v;
+            out[i] = (out0_type)v;
+        }
+    }
+}
+int64_t n = in0->num;
+if (n > 0) {
+    int threads = 256;
+    int blocks = (int)((n + threads * 4 - 1) / (threads * 4));
+    jt_nan_to_num_16<<<blocks, threads>>>(in0_p, out0_p, n,
+                                          (float)data["nan"], (float)data["upper"], (float)data["lower"]);
+}
+"""
+        nan_val = 0.0 if nan is None else float(nan)
+        return jt.code(
+            src.shape, dname, [src],
+            cuda_src=cuda_src,
+            data={"nan": nan_val, "upper": float(upper), "lower": float(lower)},
+        ).stop_grad()
     with device_scope_like(input, prefer_reference=True):
+        def _const_like(val):
+            if dname == "float64":
+                import numpy as _np
+                return jt.array(_np.array(val, dtype=_np.float64), dtype="float64").broadcast(input.shape).stop_grad()
+            return jt.full_like(input, val).stop_grad()
         is_nan = jt.isnan(input)
         is_posinf = input == float("inf")
         is_neginf = input == float("-inf")
-        out = jt.ternary(is_nan, jt.full_like(input, nan).stop_grad(), input)
-        out = jt.ternary(is_posinf, jt.full_like(input, upper).stop_grad(), out)
-        out = jt.ternary(is_neginf, jt.full_like(input, lower).stop_grad(), out)
+        out = jt.ternary(is_nan, _const_like(nan), input)
+        out = jt.ternary(is_posinf, _const_like(upper), out)
+        out = jt.ternary(is_neginf, _const_like(lower), out)
     return out
 
 
