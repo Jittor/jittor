@@ -33,7 +33,7 @@ status names, provided they link to the exact evidence and its limits.
 
 ## Upstream denominators
 
-The entry point is [`registry_inventory.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tools/ecosystem/registry_inventory.py),
+The entry point is [`registry_inventory.py`](https://github.com/Jittor/jittor/blob/master/tools/ecosystem/registry_inventory.py),
 which reads only Git-tracked sources and imports neither Torch nor the downstream library. It
 must run on a clean checkout; record the full SHA, remote, source version and the SHA256 of the
 registration source files; re-enumerate for every scorecard and never accept a hand-written
@@ -286,7 +286,7 @@ These hashes prove what was actually installed in this run; they must still be c
 
 By default evidence is still bound to the current HEAD. Auditing historical reports may pass `--baseline <完整40位Jittor SHA>` explicitly; that SHA must be a real commit in the local Git, and the output records `baseline_policy=explicit-historical`, the measured baseline and the current `auditor_commit`. This only re-audits evidence for an old commit; it cannot prove the current code also passes. Never change the SHA in an old measurement to the current HEAD; new acceptance for the current tree must re-run the computation.
 
-The existing [`verify_repo.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tools/ecosystem/verify_repo.py)
+The existing [`verify_repo.py`](https://github.com/Jittor/jittor/blob/master/tools/ecosystem/verify_repo.py)
 reuses the ecosystem runners and can quickly produce both sides' raw metadata and numerical
 diagnostics. It does not exercise input perturbation, multi-step optimizer trajectories or
 complete platform/process-peak collection, so its output is explicitly marked
@@ -294,7 +294,7 @@ complete platform/process-peak collection, so its output is explicitly marked
 complete scorecard row.
 
 Multi-step supplementary evidence can be produced with
-[`training_probe.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tools/ecosystem/training_probe.py):
+[`training_probe.py`](https://github.com/Jittor/jittor/blob/master/tools/ecosystem/training_probe.py):
 the same registered builder, with an independent oracle saving the complete initial weights,
 which the candidate loads before running the same SGD. The tool preserves the upstream tuner's
 trainable/frozen partition and outputs per-step losses, parameter/input gradients and the full
@@ -302,7 +302,7 @@ parameter trajectory; frozen parameters changing, missing requested gradients, n
 values or device mismatches fail outright. It takes host snapshots of the raw gradients and
 parameters to pin down the semantics of lazy updates; it makes no performance claim. For the
 concrete two-interpreter commands see the
-[tool guide](https://github.com/Jittor/jittor/blob/2.0-refactor/tools/ecosystem/README.md).
+[tool guide](https://github.com/Jittor/jittor/blob/master/tools/ecosystem/README.md).
 
 ## Issue/PR record template
 
@@ -328,4 +328,4 @@ Limits: <未覆盖的API/精度/设备/级别；缺硬件和环境错误分别�
 ```
 
 Keep unverified cells when there is no acceptable evidence. The negative test for this protocol
-is [`test_downstream_coverage.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/tools/test_downstream_coverage.py).
+is [`test_downstream_coverage.py`](https://github.com/Jittor/jittor/blob/master/tests/tools/test_downstream_coverage.py).

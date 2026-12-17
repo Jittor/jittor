@@ -25,7 +25,7 @@ NumPy 或数学参考比对。
 
 ## 3. 设备一致性
 
-[`tests/backends/parity/test_device_parity.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/backends/parity/test_device_parity.py)
+[`tests/backends/parity/test_device_parity.py`](https://github.com/Jittor/jittor/blob/master/tests/backends/parity/test_device_parity.py)
 在 CPU 和可用的加速器上跑相同的输入与余切，用全局与逐元素两种误差度量比较前向输出和
 梯度。这一层捕获设备特有的编译失败、丢失的梯度贡献，以及静默的 kernel 偏差。
 
@@ -60,11 +60,11 @@ NumPy 或数学参考比对。
 
 | 工具 | 回答 |
 | --- | --- |
-| [`tests/structure/public_api_manifest.json`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/structure/public_api_manifest.json) 与其门禁 | 原生的 1294 个名字**还在不在** |
-| [`tests/structure/torch_api_manifest.json`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/structure/torch_api_manifest.json) 与其门禁 | Torch 面的 1295 个名字**还在不在** |
-| [`tests/_helpers/api_coverage.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/_helpers/api_coverage.py)（`JITTOR_API_COVERAGE=1`） | 一次运行**真的调用**了哪些入口 |
-| [`tools/api_coverage_ratchet.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tools/api_coverage_ratchet.py) 与两份基线 | 没被调用的那个集合**有没有变大** |
-| [`tools/probes/opinfo_dtype_gaps.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tools/probes/opinfo_dtype_gaps.py) | 哪些 (算子, dtype) **跑得通却没声明** |
+| [`tests/structure/public_api_manifest.json`](https://github.com/Jittor/jittor/blob/master/tests/structure/public_api_manifest.json) 与其门禁 | 原生的 1294 个名字**还在不在** |
+| [`tests/structure/torch_api_manifest.json`](https://github.com/Jittor/jittor/blob/master/tests/structure/torch_api_manifest.json) 与其门禁 | Torch 面的 1295 个名字**还在不在** |
+| [`tests/_helpers/api_coverage.py`](https://github.com/Jittor/jittor/blob/master/tests/_helpers/api_coverage.py)（`JITTOR_API_COVERAGE=1`） | 一次运行**真的调用**了哪些入口 |
+| [`tools/api_coverage_ratchet.py`](https://github.com/Jittor/jittor/blob/master/tools/api_coverage_ratchet.py) 与两份基线 | 没被调用的那个集合**有没有变大** |
+| [`tools/probes/opinfo_dtype_gaps.py`](https://github.com/Jittor/jittor/blob/master/tools/probes/opinfo_dtype_gaps.py) | 哪些 (算子, dtype) **跑得通却没声明** |
 
 覆盖测量默认关闭：包装每个公开入口是诊断，不是常态。它用开/关对照验证不改变被测
 系统——原生 `tests/ops/test_where_op.py` 开关两侧同为 18 passed，Torch 会话在排除
@@ -103,7 +103,7 @@ module（`torch.random` 是带 `__call__` 的 module 子类），包装它会替
 有些语义不属于任何单个算子，因而不属于上面任何一层：驻留与迁移、别名与就地写、
 惰性与实体化时机。它们没有归属就没有测试。
 
-[`tests/core/test_var_residency_contract.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/core/test_var_residency_contract.py)
+[`tests/core/test_var_residency_contract.py`](https://github.com/Jittor/jittor/blob/master/tests/core/test_var_residency_contract.py)
 是这一类的第一个：未计算的 Var 没有驻留；读取 device Var 的数据会把存储真的迁回
 主机；`device_id` 跨 `cpu()` 保留源设备而 `device`/`location()` 跟随数据。它整体
 在 CPU 上运行，CUDA 用例逐条 skip——**去掉加速器只会收窄它而不是清空它**。

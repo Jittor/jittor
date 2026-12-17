@@ -30,7 +30,7 @@ MNIST，因此被标记为不参与仓库的离线冒烟测试。
 # 需要 Python >= 3.7，以及一个 C++ 编译器（g++ >= 5.4 或 clang >= 8）
 python -m pip install jittor
 
-# Linux CUDA 一键安装（2.0 发布到 PyPI 后可用，发布前请先按 README 从 2.0-refactor 源码安装；也支持 cuda12 / cu128 / cu13）
+# Linux CUDA 一键安装（2.0 发布到 PyPI 后可用，发布前请先按 README 从 master 源码安装；也支持 cuda12 / cu128 / cu13）
 # python -m pip install "jittor[cu128]"
 # 仍需停留在 1.x 旧语义的项目请在 2.0 发版前锁定版本：python -m pip install "jittor<2"
 

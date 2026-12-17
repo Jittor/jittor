@@ -28,17 +28,17 @@
   <!-- Repo 1: Main Repo -->
   <rect x="28" y="80" width="440" height="236" rx="10" fill="#EFF6FF" stroke="#60A5FA" stroke-width="1.5"/>
   <text x="46" y="106" class="card-t">1. 主仓：Jittor/jittor</text>
-  <text x="46" y="124" class="card-sub">基线分支：2.0-refactor · 规则：AGENTS.md</text>
+  <text x="46" y="124" class="card-sub">基线分支：master · 规则：AGENTS.md</text>
 
   <rect x="46" y="138" width="404" height="58" rx="6" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1.1"/>
   <text x="58" y="158" class="body">• 核心计算、延迟图、自动微分、JIT 与多后端（src/、python/、backends/）</text>
   <text x="58" y="177" class="body">• 通用 Torch 兼容发行物（compat/：torch、shim、fsdp2、triton）</text>
 
   <rect x="46" y="206" width="404" height="94" rx="6" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1.1"/>
-  <text x="58" y="226" class="body">• 开发方式：个人 fork 建分支 → 最小复现 + 回归 → PR 到 2.0-refactor</text>
+  <text x="58" y="226" class="body">• 开发方式：个人 fork 建分支 → 最小复现 + 回归 → PR 到 master</text>
   <text x="58" y="245" class="body">• 门禁分层：--tier core（44s）→ --tier smoke（约 390s）→ full</text>
   <text x="58" y="264" class="body">• 提交前：check_repo_layout.sh + generate_manifest --check + structure</text>
-  <text x="58" y="283" class="body">• 严禁直接 push/merge 上游 2.0-refactor；不保留下游 adapters/</text>
+  <text x="58" y="283" class="body">• 严禁直接 push/merge 上游 master；不保留下游 adapters/</text>
 
   <!-- Repo 2: Ecosystem Downstream Repos -->
   <rect x="652" y="80" width="440" height="236" rx="10" fill="#ECFDF5" stroke="#34D399" stroke-width="1.5"/>

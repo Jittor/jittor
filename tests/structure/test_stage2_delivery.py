@@ -113,7 +113,7 @@ class TestStage2Delivery(unittest.TestCase):
 
         cpu_workflow = (self.workflows / "cpu.yml").read_text(encoding="utf-8")
         self.assertIn("ci:full", cpu_workflow)
-        self.assertIn("2.0-refactor", containers)
+        self.assertIn("master", containers)
         self.assertIn('"src/**"', containers)
         self.assertIn('"backends/**"', containers)
 

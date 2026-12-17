@@ -70,6 +70,6 @@ index.en
 ```
 -->
 
-[源码](https://github.com/Jittor/jittor/tree/2.0-refactor) ·
+[源码](https://github.com/Jittor/jittor/tree/master) ·
 [问题反馈](https://github.com/Jittor/jittor/issues) ·
 [社区论坛](https://discuss.jittor.org/)

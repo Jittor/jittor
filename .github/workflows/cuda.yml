@@ -6,7 +6,6 @@ on:
   push:
     branches:
       - "2.0"
-      - "2.0-refactor"
       - main
       - master
   schedule:

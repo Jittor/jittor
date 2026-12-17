@@ -3,10 +3,10 @@
 [本栏目目录](index.md) · [English](contributing.en.md)
 
 **贡献流程的权威文档是仓库根目录的
-[`CONTRIBUTING.md`](https://github.com/Jittor/jittor/blob/2.0-refactor/CONTRIBUTING.md)**：
+[`CONTRIBUTING.md`](https://github.com/Jittor/jittor/blob/master/CONTRIBUTING.md)**：
 开发环境、仓库结构、代码风格、测试分层、nox 门禁和合并请求要求都写在那里，本页不复制
 一份。行为准则见
-[`CODE_OF_CONDUCT.md`](https://github.com/Jittor/jittor/blob/2.0-refactor/CODE_OF_CONDUCT.md)，
+[`CODE_OF_CONDUCT.md`](https://github.com/Jittor/jittor/blob/master/CODE_OF_CONDUCT.md)，
 角色与决策规则见
 [治理规则](../project/community/governance.md)。
 
@@ -33,7 +33,7 @@
 [NPU 缺陷与性能记录模板](testing/npu-validation-templates.md)。
 
 链接的两种写法：文档之间用相对路径，指向 `docs/` 之外的仓库文件用
-`https://github.com/Jittor/jittor/blob/2.0-refactor/<路径>`。两种都会被检查，**相对路径不能
+`https://github.com/Jittor/jittor/blob/master/<路径>`。两种都会被检查，**相对路径不能
 跨出 `docs/`**——Sphinx 构建不收录 `docs/` 之外的文件，那样的链接在站点上是坏的。
 
 ## 本地构建

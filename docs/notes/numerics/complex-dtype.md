@@ -23,7 +23,7 @@ CPU 与 CUDA 上有维护测试覆盖的部分（`complex64`、`complex128` 均�
   GEMM（`CUDA_C_32F`/`CUDA_C_64F`），在 CPU 上走 CBLAS `cgemm`/`zgemm`（默认链接
   numpy wheel 自带的 OpenBLAS，可用 `JT_BUILD_BLAS_LIB_PATH` 指定其他库；找不到时
   告警并退回通用广播乘加 kernel），反向按 dA = G·op(B)ᴴ、dB = op(A)ᴴ·G
-  （[测试](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/ops/test_complex_matmul_relays.py)）。CPU 上 BLAS 在 Jittor
+  （[测试](https://github.com/Jittor/jittor/blob/master/tests/ops/test_complex_matmul_relays.py)）。CPU 上 BLAS 在 Jittor
   自己的 OpenMP 线程上运行，调用期间把 OpenBLAS 限为单线程，避免两个线程池互相
   忙等抢核；内维 ≤ 16 或很小的乘积不调用 BLAS，直接在 OpenMP 上计算。进程内第一次
   走 BLAS 的乘积会让 OpenBLAS 惰性创建线程池，新线程忙等约 0.1–0.15 s，这段时间内的
@@ -44,8 +44,8 @@ CPU 与 CUDA 上有维护测试覆盖的部分（`complex64`、`complex128` 均�
   输出及 `create_graph=False/True`；
 - 既有原生 complex64 VJP 回归。
 
-证据为新增的 [标量与 JVP 合同测试](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/autograd/test_complex64_scalar_contract.py)
-及 [函数式 AD 测试](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/autograd/test_complex64_gradfunctional.py)。新增标量合同的
+证据为新增的 [标量与 JVP 合同测试](https://github.com/Jittor/jittor/blob/master/tests/autograd/test_complex64_scalar_contract.py)
+及 [函数式 AD 测试](https://github.com/Jittor/jittor/blob/master/tests/autograd/test_complex64_gradfunctional.py)。新增标量合同的
 6 项 CUDA 用例该记录基线也已通过，覆盖 0D 桥接/二阶梯度、`.item()` 和平方 JVP；上述既有
 函数式 AD 文件该记录基线仅执行 CPU，不能将其 exp/VJP 覆盖直接外推为该记录基线 CUDA 已测。
 
@@ -104,14 +104,14 @@ CPU 与 CUDA 上有维护测试覆盖的部分（`complex64`、`complex128` 均�
 7. 更新本文与问题总账，不要把实验过程复制进任何一份。
 
 主要回归文件（master 分支路径；refactor-2.0 上对应
-[`tests/linalg/test_complex64_linalg.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/linalg/test_complex64_linalg.py)、
-[`tests/core/test_complex128_native.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/core/test_complex128_native.py)、
-[`tests/linalg/test_complex_spectral_gradients.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/linalg/test_complex_spectral_gradients.py) 等）：
-[`test_complex64_native.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/type/test_complex64_native.py)、
-[`test_complex64_linalg.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/linalg/test_complex64_linalg.py)、
-[`test_complex64_gradfunctional.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/autograd/test_complex64_gradfunctional.py)、
+[`tests/linalg/test_complex64_linalg.py`](https://github.com/Jittor/jittor/blob/master/tests/linalg/test_complex64_linalg.py)、
+[`tests/core/test_complex128_native.py`](https://github.com/Jittor/jittor/blob/master/tests/core/test_complex128_native.py)、
+[`tests/linalg/test_complex_spectral_gradients.py`](https://github.com/Jittor/jittor/blob/master/tests/linalg/test_complex_spectral_gradients.py) 等）：
+[`test_complex64_native.py`](https://github.com/Jittor/jittor/blob/master/tests/type/test_complex64_native.py)、
+[`test_complex64_linalg.py`](https://github.com/Jittor/jittor/blob/master/tests/linalg/test_complex64_linalg.py)、
+[`test_complex64_gradfunctional.py`](https://github.com/Jittor/jittor/blob/master/tests/autograd/test_complex64_gradfunctional.py)、
 以及覆盖剩余内部桥接的
-[`test_complex.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/type/test_complex.py)。
+[`test_complex.py`](https://github.com/Jittor/jittor/blob/master/tests/type/test_complex.py)。
 
 ## 维护参考
 

@@ -49,8 +49,8 @@ verification on the above baseline has covered:
   `create_graph=False/True`;
 - existing native complex64 VJP regressions.
 
-The evidence is the added [scalar and JVP contract test](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/autograd/test_complex64_scalar_contract.py)
-and the [functional AD test](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/autograd/test_complex64_gradfunctional.py). The
+The evidence is the added [scalar and JVP contract test](https://github.com/Jittor/jittor/blob/master/tests/autograd/test_complex64_scalar_contract.py)
+and the [functional AD test](https://github.com/Jittor/jittor/blob/master/tests/autograd/test_complex64_gradfunctional.py). The
 6 CUDA cases added for the scalar contract also passed at the recorded baseline, covering 0-D
 bridging/second-order gradients, `.item()`, and square JVP; the existing
 functional AD file above ran on CPU only at the recorded baseline, so its exp/VJP coverage
@@ -133,15 +133,15 @@ tests.
    into either.
 
 Main regression files (master-branch paths; on refactor-2.0 the corresponding
-files are [`tests/linalg/test_complex64_linalg.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/linalg/test_complex64_linalg.py),
-[`tests/core/test_complex128_native.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/core/test_complex128_native.py),
-[`tests/linalg/test_complex_spectral_gradients.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/linalg/test_complex_spectral_gradients.py),
+files are [`tests/linalg/test_complex64_linalg.py`](https://github.com/Jittor/jittor/blob/master/tests/linalg/test_complex64_linalg.py),
+[`tests/core/test_complex128_native.py`](https://github.com/Jittor/jittor/blob/master/tests/core/test_complex128_native.py),
+[`tests/linalg/test_complex_spectral_gradients.py`](https://github.com/Jittor/jittor/blob/master/tests/linalg/test_complex_spectral_gradients.py),
 and so on):
-[`test_complex64_native.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/type/test_complex64_native.py),
-[`test_complex64_linalg.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/linalg/test_complex64_linalg.py),
-[`test_complex64_gradfunctional.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/autograd/test_complex64_gradfunctional.py),
+[`test_complex64_native.py`](https://github.com/Jittor/jittor/blob/master/tests/type/test_complex64_native.py),
+[`test_complex64_linalg.py`](https://github.com/Jittor/jittor/blob/master/tests/linalg/test_complex64_linalg.py),
+[`test_complex64_gradfunctional.py`](https://github.com/Jittor/jittor/blob/master/tests/autograd/test_complex64_gradfunctional.py),
 and
-[`test_complex.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/type/test_complex.py),
+[`test_complex.py`](https://github.com/Jittor/jittor/blob/master/tests/type/test_complex.py),
 which covers the remaining internal bridge.
 
 ## Maintenance reference

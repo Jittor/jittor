@@ -13,8 +13,19 @@ Jittor 提供 Python 动态图、自动微分和神经网络接口，按实际�
 [快速开始](#quickstart) · [安装](#install) · [Torch 兼容与生态](#ecosystem) ·
 [文档与教程](#tutorials) · [贡献](#contributing)
 
-> 本页对应 **`2.0-refactor` 发布分支**（升级变化与破坏性变更见 [Jittor 2.0 发布说明](docs/project/releases/2.0.md)）。
-> 2.0 正式发版到 PyPI 之前，PyPI 上仍为 1.3.x；请按下方源码步骤安装本分支，依赖 1.x 原生语义的项目请在 2.0 发版前锁定 `pip install "jittor<2"`。
+> 本页对应 **`master` 主分支（Jittor 2.0）**（升级变化与破坏性变更见 [Jittor 2.0 发布说明](docs/project/releases/2.0.md)）。
+> 2.0 正式发版到 PyPI 之前，PyPI 上仍为 1.3.x；请按下方源码步骤安装，依赖 1.x 原生语义的项目请锁定 `pip install "jittor<2"` 或改用 `1.3.11` 分支。
+
+> [!IMPORTANT]
+> **分支调整（2026-12）**：`master` 已指向 Jittor 2.0 代码线；原 1.x 代码线保留在 [`1.3.11`](https://github.com/Jittor/jittor/tree/1.3.11) 分支。
+> 两条线历史不同源，**已有克隆无法直接 `git pull`**。继续用 2.0 请重新克隆，或在确认本地无未提交改动后执行：
+>
+> ```bash
+> git fetch origin
+> git checkout master && git reset --hard origin/master
+> ```
+>
+> 需要停留在 1.x 的项目请改用 `git checkout 1.3.11`，或继续从 PyPI 安装 `jittor<2`。
 
 ## 项目组成
 
@@ -42,10 +53,10 @@ Jittor 在本机编译内核，需要 **Python、C++ 编译器与 OpenMP**。
 > ```
 > 安装后 Jittor 会自动发现环境内的 `jittor-gcc` 与 OpenMP 运行库；如需指定系统编译器，设置 `JT_BUILD_CC_PATH` 即可覆盖。
 
-### 从源码安装（当前 2.0 分支）
+### 从源码安装
 
 ```bash
-git clone --branch 2.0-refactor https://github.com/Jittor/jittor.git
+git clone https://github.com/Jittor/jittor.git
 cd jittor
 python -m pip install --config-settings editable_mode=compat -e .
 python -m jittor.selftest

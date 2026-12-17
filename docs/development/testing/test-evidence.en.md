@@ -28,7 +28,7 @@ correctly executed the same backward kernel.**
 
 ## 3. Device parity
 
-[`tests/backends/parity/test_device_parity.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/backends/parity/test_device_parity.py)
+[`tests/backends/parity/test_device_parity.py`](https://github.com/Jittor/jittor/blob/master/tests/backends/parity/test_device_parity.py)
 runs the same inputs and cotangents on CPU and on the available accelerator, comparing forward
 outputs and gradients with both global and elementwise error measures. This layer catches
 device-specific compilation failures, missing gradient contributions and silently biased
@@ -71,11 +71,11 @@ The corresponding four tools (one inventory and baseline per process mode):
 
 | Tool | Answers |
 | --- | --- |
-| [`tests/structure/public_api_manifest.json`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/structure/public_api_manifest.json) and its gate | whether the native 1294 names **still exist** |
-| [`tests/structure/torch_api_manifest.json`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/structure/torch_api_manifest.json) and its gate | whether the Torch surface's 1295 names **still exist** |
-| [`tests/_helpers/api_coverage.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/_helpers/api_coverage.py) (`JITTOR_API_COVERAGE=1`) | which entry points a run **actually invoked** |
-| [`tools/api_coverage_ratchet.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tools/api_coverage_ratchet.py) and the two baselines | whether the set of uncalled entry points **has grown** |
-| [`tools/probes/opinfo_dtype_gaps.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tools/probes/opinfo_dtype_gaps.py) | which (operator, dtype) pairs **work but are not declared** |
+| [`tests/structure/public_api_manifest.json`](https://github.com/Jittor/jittor/blob/master/tests/structure/public_api_manifest.json) and its gate | whether the native 1294 names **still exist** |
+| [`tests/structure/torch_api_manifest.json`](https://github.com/Jittor/jittor/blob/master/tests/structure/torch_api_manifest.json) and its gate | whether the Torch surface's 1295 names **still exist** |
+| [`tests/_helpers/api_coverage.py`](https://github.com/Jittor/jittor/blob/master/tests/_helpers/api_coverage.py) (`JITTOR_API_COVERAGE=1`) | which entry points a run **actually invoked** |
+| [`tools/api_coverage_ratchet.py`](https://github.com/Jittor/jittor/blob/master/tools/api_coverage_ratchet.py) and the two baselines | whether the set of uncalled entry points **has grown** |
+| [`tools/probes/opinfo_dtype_gaps.py`](https://github.com/Jittor/jittor/blob/master/tools/probes/opinfo_dtype_gaps.py) | which (operator, dtype) pairs **work but are not declared** |
 
 Coverage measurement is off by default: wrapping every public entry point is a diagnostic, not
 the normal state. It is validated with an on/off comparison showing it does not change the
@@ -128,7 +128,7 @@ Some semantics belong to no single operator, and therefore to none of the layers
 residency and migration, aliasing and in-place writes, and the timing of laziness versus
 materialization. Without an owner they have no tests.
 
-[`tests/core/test_var_residency_contract.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/core/test_var_residency_contract.py)
+[`tests/core/test_var_residency_contract.py`](https://github.com/Jittor/jittor/blob/master/tests/core/test_var_residency_contract.py)
 is the first of this kind: an uncomputed Var has no residency; reading the data of a device Var
 really migrates the storage back to the host; `device_id` keeps the source device across `cpu()`
 while `device`/`location()` follow the data. It runs entirely on CPU, with CUDA cases skipped

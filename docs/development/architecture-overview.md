@@ -7,7 +7,7 @@
 [源码架构与模块边界](source-architecture.md)，需要核对打包与路径约束时看[仓库布局](repository-layout.md)。
 
 - 状态：现行架构总览
-- 基线：`2d05459ad`（`2.0-refactor`）
+- 基线：`2d05459ad`（`master`）
 - 维护者：核心运行时与架构维护者
 - 复查触发：核心执行管线、JIT 编译路径、后端抽象或跨仓协作协议发生变化
 
@@ -76,7 +76,7 @@ Jittor 采用**主仓核心 + 独立下游生态仓 + 共享开发技能仓**的
 
 | 仓库层 | 职责边界 | 开发与合入规则 | 证据与同步机制 |
 | --- | --- | --- | --- |
-| 主仓 `Jittor/jittor` | 核心计算、延迟图、JIT、后端及通用 `compat/` 语义；**不保存**逐库 `adapters/` 或过程看板 | 从个人 fork 基于最新 `2.0-refactor` 建分支，向 `Jittor/jittor:2.0-refactor` 提 PR；维护者合并 | `core` / `smoke` / `full` 单测分层 + 布局/清单/结构门禁 |
+| 主仓 `Jittor/jittor` | 核心计算、延迟图、JIT、后端及通用 `compat/` 语义；**不保存**逐库 `adapters/` 或过程看板 | 从个人 fork 基于最新 `master` 建分支，向 `Jittor/jittor:master` 提 PR；维护者合并 | `core` / `smoke` / `full` 单测分层 + 布局/清单/结构门禁 |
 | 生态下游仓 `JittorEcosystem/jittor-*` | 仅拥有该库私有适配、`upstream/` 版本快照、官方用例与双语支持/验证页 | 本仓 `task/<slug>` 分支向 `main` 提 PR；必需检查与证据齐全后合并 | `compatibility.json` 固定上游与框架 SHA；`support_matrix.py --update` 生成支持/验证页 |
 | 技能仓 `JittorEcosystem/jittor-dev-skills` | 跨仓可复用的排查、验证、对拍与协作技能；本地克隆至 `$JITTOR_LAB_ROOT/jittor-dev-skills` | 本仓 `task/<slug>` 分支向 `main` 提 PR；`python3 tools/check_skills.py` 校验 | 目标仓 `AGENTS.md` 优先于共享技能；工具与命令随各自源码仓维护 |
 
