@@ -338,6 +338,140 @@ def test_strict_param_subclass_receives_pytorch_exact_types_tuple():
         _sync_device(dev)
 
 
+def test_linear_reversed_kwargs_formal_order_and_invalid_signature_rejection():
+    """Pass-3 P1-1 & P1-2: Formal-parameter type order, original kwargs order, and invalid call rejection."""
+    for dev in _devices():
+        x = torch.randn((4, 16), device=dev, dtype=torch.float32)
+        w_raw = torch.randn((8, 16), device=dev, dtype=torch.float32)
+        b_raw = torch.randn((8,), device=dev, dtype=torch.float32)
+
+        # P1-1: Reversed kwargs discover participants in formal (input, weight, bias) order
+        # while preserving caller kwargs insertion order verbatim.
+        seen = []
+
+        class _WSub(nn.Parameter):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                seen.append(("W", func, types, len(args), tuple((kwargs or {}).keys())))
+                return "W-won"
+
+        class _BSub(nn.Parameter):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                seen.append(("B", func, types, len(args), tuple((kwargs or {}).keys())))
+                return "B-won"
+
+        w_sub = _WSub(w_raw.clone(), requires_grad=False)
+        b_sub = _BSub(b_raw.clone(), requires_grad=False)
+
+        seen.clear()
+        assert F.linear(bias=b_sub, weight=w_sub, input=x) == "W-won"
+        assert seen == [("W", F.linear, (_WSub, _BSub), 0, ("bias", "weight", "input"))]
+
+        seen.clear()
+        assert F.linear(x, bias=b_sub, weight=w_sub) == "W-won"
+        assert seen == [("W", F.linear, (_WSub, _BSub), 1, ("bias", "weight"))]
+
+        # P1-2: Invalid signatures & invalid operand types raise TypeError with 0 hook calls
+        hook_calls = [0]
+
+        class _CountedW(nn.Parameter):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                hook_calls[0] += 1
+                return "should-not-run"
+
+        cw = _CountedW(w_raw.clone(), requires_grad=False)
+        invalid_calls = [
+            lambda: F.linear(cw),
+            lambda: F.linear(x, cw, weight=w_raw),
+            lambda: F.linear(x, cw, None, None),
+            lambda: F.linear(x, cw, unknown=True),
+            lambda: F.linear(x, cw, 42),
+            lambda: F.linear(x, cw, bias=42),
+            lambda: F.linear(None, cw),
+            lambda: F.linear(42, cw),
+            lambda: F.linear(cw, None),
+            lambda: F.linear(cw, 42),
+        ]
+        for idx, bad_call in enumerate(invalid_calls):
+            hook_calls[0] = 0
+            with pytest.raises(TypeError):
+                bad_call()
+            assert hook_calls[0] == 0, f"invalid call {idx} invoked hook {hook_calls[0]} times on {dev}"
+
+        # Non-Tensor CustomObj with __torch_function__ succeeds for valid operands and
+        # still rejects invalid sibling operands with 0 hook calls (matching PyTorch 2.11).
+        co_calls = [0]
+
+        class _CustomObj:
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                co_calls[0] += 1
+                return ("custom", types, len(args), tuple((kwargs or {}).keys()))
+
+        co = _CustomObj()
+        co_calls[0] = 0
+        assert F.linear(co, cw) == ("custom", (_CustomObj, _CountedW), 2, ())
+        assert co_calls[0] == 1
+
+        co_calls[0] = 0
+        assert F.linear(x, co) == ("custom", (_CustomObj,), 2, ())
+        assert co_calls[0] == 1
+
+        for bad_co in (
+            lambda: F.linear(co, 42),
+            lambda: F.linear(co, None),
+            lambda: F.linear(x, co, 42),
+            lambda: F.linear(co, cw, 42),
+        ):
+            co_calls[0] = 0
+            hook_calls[0] = 0
+            with pytest.raises(TypeError):
+                bad_co()
+            assert co_calls[0] == 0 and hook_calls[0] == 0
+        _sync_device(dev)
+
+
+def test_torch_dispatch_descriptor_evaluated_once_for_multiple_instances_of_same_type():
+    """Pass-3 P2-1: Multiple instances of one subclass evaluate __torch_dispatch__ once per call."""
+    for dev in _devices():
+        x = torch.randn((4, 16), device=dev, dtype=torch.float32)
+        w_raw = torch.randn((8, 16), device=dev, dtype=torch.float32)
+        b_raw = torch.randn((8,), device=dev, dtype=torch.float32)
+        ref = F.linear(x, w_raw, b_raw)
+
+        td_get_calls = [0]
+        td_enabled = [False]
+
+        class _CountingTDDesc:
+            def __get__(self, inst, owner=None):
+                td_get_calls[0] += 1
+                if not td_enabled[0]:
+                    return None
+                return lambda func, types, args=(), kwargs=None: "td-2inst-handled"
+
+        class _TwoInstTDParam(nn.Parameter):
+            __torch_dispatch__ = _CountingTDDesc()
+
+        w_td = _TwoInstTDParam(w_raw.clone(), requires_grad=False)
+        b_td = _TwoInstTDParam(b_raw.clone(), requires_grad=False)
+
+        # Returning None: must still be evaluated strictly once for (w_td, b_td)
+        td_get_calls[0] = 0
+        with torch.no_grad():
+            y = F.linear(x, w_td, b_td)
+        assert td_get_calls[0] == 1, f"expected 1 __torch_dispatch__ lookup on {dev}, got {td_get_calls[0]}"
+        assert _max_diff(y, ref) <= 1e-4
+
+        # Returning handler: also strictly once for (w_td, b_td)
+        td_enabled[0] = True
+        td_get_calls[0] = 0
+        assert F.linear(x, w_td, b_td) == "td-2inst-handled"
+        assert td_get_calls[0] == 1, f"expected 1 active __torch_dispatch__ lookup on {dev}, got {td_get_calls[0]}"
+        _sync_device(dev)
+
+
 def test_mutating_base_parameter_torch_function_fires_on_cpu_and_cuda():
     """P1-2: Exact nn.Parameter stays excluded while inheriting subclasses fire, matching PyTorch 2.11."""
     for dev in _devices():
