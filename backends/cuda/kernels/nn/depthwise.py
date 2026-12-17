@@ -2,7 +2,6 @@
 
 import jittor as jt
 from jittor._core.dtypes import dtype_name
-from jittor._runtime.backend_libraries import library_resource
 
 
 def depthwise_forward_nhwc(x_nhwc, weight, output_shape_nhwc, stride, padding, dilation,
@@ -182,23 +181,81 @@ def _supports_depthwise_rows(x, weight, output_shape, stride, dilation):
             and x.numel() >= 4096)
 
 
+_ACCUMULATE_HEADER = r"""
+template <typename T>
+__device__ __forceinline__ T jt_depthwise_accumulate(T weight, T input, T sum) {
+    return sum + weight * input;
+}
+__device__ __forceinline__ float jt_depthwise_accumulate(
+        float weight, float input, float sum) {
+    return fmaf(weight, input, sum);
+}
+"""
+
+
+# Conv1d can arrive as either NCL1 or NC1L. Both store one dense signal
+# per plane. Skip 2-D tile division and the shared filter barrier for short
+# filters. Keep forward accumulation in T and input gradients in FP32, just
+# as in the spatial kernels below.
+_SIGNAL_HEADER = _ACCUMULATE_HEADER + r"""
+template <typename T, int K, bool Backward>
+__global__ void depthwise_signal(const T* __restrict__ src,
+        const T* __restrict__ filter, T* __restrict__ dst,
+        int src_len, int dst_len, int pad) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= dst_len) return;
+    const size_t plane = (size_t)blockIdx.z * gridDim.y + blockIdx.y;
+    src += plane * src_len;
+    filter += blockIdx.y * K;
+    T sum = 0;
+    float dx = 0.f;
+    #pragma unroll
+    for (int j = 0; j < K; ++j) {
+        const int p = i - pad + j;
+        if ((unsigned)p < (unsigned)src_len) {
+            if (Backward)
+                dx = fmaf((float)src[p], (float)filter[K - 1 - j], dx);
+            else
+                sum = jt_depthwise_accumulate(filter[j], src[p], sum);
+        }
+    }
+    dst[plane * dst_len + i] = Backward ? (T)dx : sum;
+}
+"""
+
+
+def _signal_geometry(x, kernel, stride, padding, dilation):
+    if (stride != (1, 1) or dilation != (1, 1)
+            or dtype_name(x.dtype) not in ("float32", "float16", "bfloat16")):
+        return None
+    for axis in (0, 1):
+        other = 1 - axis
+        if (x.shape[2 + other] == kernel[other] == 1 and padding[other] == 0
+                and 2 <= kernel[axis] <= 8 and x.shape[2 + axis] >= 64):
+            return kernel[axis], padding[axis]
+    return None
+
+
 def depthwise_forward(x, weight, output_shape, stride, padding, dilation):
     if _supports_depthwise_rows(x, weight, output_shape, stride, dilation):
         return _depthwise_forward_rows(x, weight, output_shape, padding)
     Kh, Kw = weight.shape[-2:]
+    signal = _signal_geometry(x, (Kh, Kw), stride, padding, dilation)
+    if signal is not None:
+        k, pad = signal
+        return jt.code(output_shape, x.dtype, [x, weight], cuda_header=_SIGNAL_HEADER,
+                       cuda_src=f"""
+            const int length = out0_shape2 * out0_shape3;
+            if (out0->num > 0)
+                depthwise_signal<in0_type, {k}, false>
+                    <<<dim3((int64_t(length) + 127) / 128, in0_shape1, in0_shape0), 128>>>(
+                        in0_p, in1_p, out0_p, in0_shape2 * in0_shape3, length, {pad});
+        """)
     return jt.code(
             output_shape,
             x.dtype,
             [x, weight],
-            cuda_header = """
-        template <typename T>
-        __device__ __forceinline__ T jt_depthwise_accumulate(T weight, T input, T sum) {
-            return sum + weight * input;
-        }
-        __device__ __forceinline__ float jt_depthwise_accumulate(
-                float weight, float input, float sum) {
-            return fmaf(weight, input, sum);
-        }
+            cuda_header=_ACCUMULATE_HEADER + """
         template <typename T,
             int filter_height,
             int filter_width,
@@ -323,7 +380,18 @@ def depthwise_backward(x, weight, grad, kernel_size, stride, padding, dilation,
         and grad.shape[2] * grad.shape[3] < (1 << 30)
         and x.numel() >= 4096
     )
-    if use_dx_rows:
+    signal = _signal_geometry(x, kernel_size, stride, padding, dilation)
+    if need_dx and signal is not None:
+        k, pad = signal
+        dx_launch = f"""
+        const int length = input_height * input_width;
+        if (input_grad->num > 0)
+            depthwise_signal<input_type, {k}, true>
+                <<<dim3((int64_t(length) + 127) / 128, input_channels, batch_size), 128>>>(
+                    output_grad_p, filter_p, input_grad_p,
+                    output_height * output_width, length, {k - 1 - pad});
+        """
+    elif use_dx_rows:
         dx_rows = 4 if x.shape[2] >= 8 else 2
         dx_launch = f"""
         if (input_grad->num > 0) {{
@@ -373,7 +441,7 @@ def depthwise_backward(x, weight, grad, kernel_size, stride, padding, dilation,
         }
     """ if need_dw else ""
     res = jt.code(out_shapes, out_dtypes, [x, weight, grad],
-        cuda_header="""
+        cuda_header=(_SIGNAL_HEADER if signal is not None else "") + """
     #include <type_traits>
 
     template <typename T, int KH, int KW, int ROWS>
@@ -520,9 +588,10 @@ def depthwise_backward(x, weight, grad, kernel_size, stride, padding, dilation,
 
         AccT s = AccT(0);
         for (int64_t idx = threadIdx.x; idx < total_pixels; idx += blockDim.x) {
-            const int bid = (int)(idx / oHW);
+            // Avoid divmod for single signals without changing the reduction tree.
+            const int bid = num == 1 ? 0 : (int)(idx / oHW);
             const int rem = (int)(idx - (int64_t)bid * oHW);
-            const int image_h = rem / output_width;
+            const int image_h = output_width == 1 ? rem : (output_height == 1 ? 0 : rem / output_width);
             const int image_w = rem - image_h * output_width;
             const int image_hk = image_h * stride_height + kernel_h;
             const int image_wk = image_w * stride_width + kernel_w;

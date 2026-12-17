@@ -421,3 +421,22 @@ def test_rocm_conv_inference_grad_and_miopen_bn_guards():
             jt.sync(ops.miopen_bn_forward(tiny, affine, bias, 1e-5))
         with pytest.raises(RuntimeError):
             jt.sync(ops.miopen_bn_backward(tiny, affine, tiny, affine, affine, 1e-5))
+
+
+def test_rocm_unit_lower_triangular_inverse_grad():
+    from jittor.backends.rocm.kernels.triangular import unit_lower_triangular_inverse
+
+    rng = np.random.default_rng(83)
+    raw = np.tril(rng.normal(scale=0.15, size=(3, 16, 16)).astype(np.float32), -1)
+    dy_np = rng.normal(scale=0.5, size=(3, 16, 16)).astype(np.float32)
+    a = jt.array(raw).start_grad()
+    y = unit_lower_triangular_inverse(a)
+    da = jt.grad((y * jt.array(dy_np)).sum(), a)
+    jt.sync([y, da], True)
+    assert y.location() == da.location() == 'device'
+
+    eye = np.broadcast_to(np.eye(16, dtype=np.float32), raw.shape)
+    y_ref = np.linalg.inv(eye - raw)
+    da_ref = np.tril(np.matmul(np.matmul(np.swapaxes(y_ref, -1, -2), dy_np), np.swapaxes(y_ref, -1, -2)), -1)
+    np.testing.assert_allclose(y.numpy(), y_ref, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(da.numpy(), da_ref, rtol=1e-4, atol=1e-4)

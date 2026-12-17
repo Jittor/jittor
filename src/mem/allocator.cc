@@ -20,6 +20,7 @@
 #include "runtime/async_exec.h"
 #include "runtime/traversal_epoch.h"
 #include "runtime/graph_pool.h"
+#include "runtime/launch_diagnostics.h"
 #include <mutex>
 #include <algorithm>
 
@@ -141,10 +142,16 @@ void setter_use_cuda_host_allocator(const int& old_value, const int& value) {
     #endif
 }
 
-extern int64 sfrl_large_block_size_device;
-
 bool use_pinned_host_memory() {
-    if (use_cuda_host_allocator) return true;
+    // A pinned allocation activates the CUDA primary context. Keep ordinary
+    // CPU construction pageable until the process actually submits GPU work.
+    if (use_cuda_host_allocator) {
+#ifdef HAS_ACCELERATOR
+        if (accelerator_backend_id() == BackendId::Cuda)
+            return launched_device_mask(BackendId::Cuda) != 0;
+#endif
+        return true;
+    }
 #ifdef HAS_ACCELERATOR
     if (runtime_use_cuda())
         return backend_ops(accelerator_backend_id()).execution.requires_pinned_host_storage;
@@ -154,8 +161,7 @@ bool use_pinned_host_memory() {
 
 Allocator* get_array_host_allocator() {
 #ifdef HAS_ACCELERATOR
-    if (runtime_use_cuda()
-            && backend_ops(accelerator_backend_id()).execution.requires_pinned_host_storage)
+    if (use_pinned_host_memory())
         return get_allocator(-1, false);
 #endif
     return cpu_allocator;
@@ -334,7 +340,7 @@ Allocator* get_regular_allocator(Device device, bool temp_allocator) {
     return allocator;
 }
 
-void gc_all() {
+static void collect_allocators(bool device_only) {
     // After the batch on the worker thread, if any (runtime/async_exec.h): it
     // allocates and frees as it goes.
     async_exec_wait();
@@ -345,10 +351,19 @@ void gc_all() {
         std::lock_guard<std::mutex> guard(allocators_mutex);
         all.reserve(allocators.size());
         for (auto& kv : allocators)
-            if (kv.second) all.push_back(kv.second.get());
+            if (kv.second && (!device_only || kv.second->is_cuda()))
+                all.push_back(kv.second.get());
     }
     for (auto* allocator : all) allocator->gc();
-    notify_device_storage_gc();
+    if (!device_only) notify_device_storage_gc();
+}
+
+void gc_all() { collect_allocators(false); }
+
+void empty_device_cache() {
+    // Leave host caches and live graph storage alone. Only completely free
+    // blocks can be returned to the driver by the device pools.
+    collect_allocators(true);
 }
 
 static void migrate_empty_var(Var* var, Allocator* allocator) {

@@ -119,6 +119,8 @@ struct T0ShapeMeta {
     int32_t num = 0;
     int32_t shape[8] = {};
     int32_t above[8] = {};
+    uint32_t shape_recip[8] = {};
+    uint32_t above_recip[8] = {};
     int32_t xstride[8] = {};
     int32_t ystride[8] = {};
     int32_t cstride[8] = {};
@@ -134,9 +136,13 @@ struct T0ReduceMeta {
     int32_t red_num = 0;
     int32_t out_shape[8] = {};
     int32_t out_above[8] = {};
+    uint32_t out_shape_recip[8] = {};
+    uint32_t out_above_recip[8] = {};
     int32_t out_xstride[8] = {};
     int32_t red_shape[8] = {};
     int32_t red_above[8] = {};
+    uint32_t red_shape_recip[8] = {};
+    uint32_t red_above_recip[8] = {};
     int32_t red_xstride[8] = {};
 };
 

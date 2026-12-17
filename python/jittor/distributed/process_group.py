@@ -34,10 +34,6 @@ def _jittor_error():
     return getattr(jt, "JittorError", RuntimeError)
 
 
-def _jittor_type_error():
-    return getattr(jt, "JittorTypeError", TypeError)
-
-
 _STATE = {
     "initialized": False,
     "destroyed": False,
@@ -939,7 +935,20 @@ def _is_gloo_request(backend_name):
     if backend_name is None:
         return False
     tokens = [item.strip() for item in str(backend_name).lower().split(",")]
-    return "gloo" in tokens or "cpu:gloo" in tokens
+    # A CPU mapping alongside an accelerator must not preempt native bootstrap.
+    return all(token in ("gloo", "cpu:gloo") for token in tokens)
+
+
+def _local_world_size(local_rank, local_size, world_size):
+    # Ray may advertise the actor's single visible GPU as LOCAL_WORLD_SIZE
+    # even when LOCAL_RANK indexes workers on the host. Prefer its host size.
+    ray_size = os.environ.get("RAY_LOCAL_WORLD_SIZE")
+    if (local_size == 1 and world_size > 1
+            and (ray_size or os.environ.get("RAY_JOB_ID"))):
+        local_size = int(ray_size or world_size)
+    if local_size < 1 or not 0 <= local_rank < local_size:
+        raise ValueError("invalid local rank/world-size configuration")
+    return local_size
 
 
 def init_process_group(backend=None, init_method=None, timeout=None,
@@ -975,6 +984,9 @@ def init_process_group(backend=None, init_method=None, timeout=None,
 
     # Native MPI-free TCP CPU backend ("gloo"): works with zero MPI/NCCL/HCCL.
     if gloo_requested:
+        local_rank = int(os.environ.get("LOCAL_RANK", requested_rank))
+        local_world_size = _local_world_size(
+            local_rank, int(os.environ.get("LOCAL_WORLD_SIZE", requested_world)), requested_world)
         if requested_world > 1 and store is None:
             from .store import rendezvous
             store, requested_rank, requested_world = next(rendezvous(
@@ -998,10 +1010,6 @@ def init_process_group(backend=None, init_method=None, timeout=None,
         _WORLD._backend_kind = "gloo"
         _WORLD._backend_handle = 0
         _WORLD._gloo_comm = gloo_comm
-        local_rank = int(os.environ.get("LOCAL_RANK", requested_rank))
-        local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", requested_world))
-        if local_world_size < 1 or not 0 <= local_rank < local_world_size:
-            raise ValueError("invalid local rank/world-size configuration")
         _STATE.update({
             "initialized": True,
             "destroyed": False,
@@ -1060,8 +1068,7 @@ def init_process_group(backend=None, init_method=None, timeout=None,
             "RAY_LOCAL_WORLD_SIZE", os.environ.get(
                 "JT_NCCL_LOCAL_WORLD_SIZE", os.environ.get(
                     "JT_HCCL_LOCAL_WORLD_SIZE", requested_world)))))
-    if local_world_size < 1 or not 0 <= local_rank < local_world_size:
-        raise ValueError("invalid local rank/world-size configuration")
+    local_world_size = _local_world_size(local_rank, local_world_size, requested_world)
 
     _STATE.update({
         "initialized": True,

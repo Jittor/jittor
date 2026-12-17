@@ -14,6 +14,7 @@ from pathlib import Path
 import jittor as jt
 from jittor._core.flags import _output_requires_grad
 from jittor._core.dtypes import dtype_name
+from jittor._runtime.amp_context import torch_autocast_active
 from jittor._runtime.backend_libraries import get_library_ops
 from jittor.nn.functional.attention import (
     _attention_probabilities, _attention_gradients, _expand_heads, _opmath_scope,
@@ -22,7 +23,7 @@ from jittor.nn.functional.attention import (
 from . import triton_causal as compiler
 
 
-_ABI = 'hcu-flash-training-v2-split-buffer'
+_ABI = 'hcu-flash-training-v3-split-buffer'
 
 
 def _layout(t):
@@ -36,14 +37,14 @@ def _layout(t):
 
 def _geometry(q,k,v,attn_mask,dropout_p,is_causal,scale,allow_reduced_precision,enable_gqa):
     if (not allow_reduced_precision or attn_mask is not None or dropout_p != 0
-            or not jt.flags.use_cuda or jt.flags.amp_reg or jt.core.graph_capture_active()
+            or not jt.flags.use_cuda or (jt.flags.amp_reg and not torch_autocast_active()) or jt.core.graph_capture_active()
             or not _output_requires_grad(q,k,v)
             or not all(isinstance(t,jt.Var) and t.ndim == 4 and t.dtype == q.dtype for t in (q,k,v))
             or dtype_name(q.dtype) not in ('float16','bfloat16')):
         return None
     b,h,m,d = q.shape
     bk,hk,n,dk = k.shape
-    if (k.shape != v.shape or b != bk or d != dk or d not in (64,128)
+    if (k.shape != v.shape or b != bk or d != dk or d not in (64,128,256)
             or min(b,h,hk,m,n) <= 0 or max(m,n)>4096 or h%hk
             or (not enable_gqa and h != hk) or b*h>65535
             or max(b*h*(m+127)*d, b*hk*(n+127)*d)>2147483647//2
@@ -77,17 +78,29 @@ def _variant(dim,dtype,causal,root,aligned):
     # full 64-query tile with four waves. This retains the logical
     # causal traversal while improving query reuse and avoiding spills.
     if aligned:
-        fwd_bn = 64 if dim == 64 and not (causal and dtype == 'float16') else 32
-        kv_bm, kv_bn = (64,16) if causal and dim == 128 else (32 if causal else 64,32)
-        configs = ((kernels.flash_attn_fwd_train,64,fwd_bn,4),
-                   (kernels.flash_attn_bwd_preprocess,64,0,4),
-                   (kernels.flash_attn_bwd_dkdv,kv_bm,kv_bn,4),
-                   (kernels.flash_attn_bwd_dq,64,32,4))
+        if dim == 256:
+            configs = ((kernels.flash_attn_fwd_train,32,16,4),
+                       (kernels.flash_attn_bwd_preprocess,32,0,4),
+                       (kernels.flash_attn_bwd_dkdv,16,16,8),
+                       (kernels.flash_attn_bwd_dq,32,16,4))
+        else:
+            fwd_bn = 64 if dim == 64 and not (causal and dtype == 'float16') else 32
+            kv_bm, kv_bn = (64,16) if causal and dim == 128 else (32 if causal else 64,32)
+            configs = ((kernels.flash_attn_fwd_train,64,fwd_bn,4),
+                       (kernels.flash_attn_bwd_preprocess,64,0,4),
+                       (kernels.flash_attn_bwd_dkdv,kv_bm,kv_bn,4),
+                       (kernels.flash_attn_bwd_dq,64,32,4))
     else:
-        configs = ((kernels.flash_attn_fwd_train,16,16,4),
-                   (kernels.flash_attn_bwd_preprocess,64,0,4),
-                   (kernels.flash_attn_bwd_dkdv,16,16,4),
-                   (kernels.flash_attn_bwd_dq,16,16,4))
+        if dim == 256:
+            configs = ((kernels.flash_attn_fwd_train,16,16,4),
+                       (kernels.flash_attn_bwd_preprocess,32,0,4),
+                       (kernels.flash_attn_bwd_dkdv,16,16,8),
+                       (kernels.flash_attn_bwd_dq,16,16,4))
+        else:
+            configs = ((kernels.flash_attn_fwd_train,16,16,4),
+                       (kernels.flash_attn_bwd_preprocess,64,0,4),
+                       (kernels.flash_attn_bwd_dkdv,16,16,4),
+                       (kernels.flash_attn_bwd_dq,16,16,4))
     for fn,bm,bn,warps in configs:
         constants=dict(D=dim,BM=bm)
         if bn:
@@ -155,8 +168,11 @@ def _variant(dim,dtype,causal,root,aligned):
                     compiler._warn_once('Optional HCU training attention requires unsupported launch ABI')
                     return None
                 assembly = kernel.asm.get('amdgcn', '')
+                # Private segment and VGPR spills require scratch memory; SGPR
+                # spills with private_segment_fixed_size == 0 spill into VGPR
+                # lanes (v_writelane/v_readlane) with zero scratch traffic.
                 for field, expected in (('private_segment_fixed_size', 0),
-                                        ('vgpr_spill_count', 0), ('sgpr_spill_count', 0),
+                                        ('vgpr_spill_count', 0),
                                         ('max_flat_workgroup_size', warps * 64)):
                     if re.findall(r'^\s*\.' + field + r':\s*(\d+)\s*$', assembly, re.M) != [str(expected)]:
                         compiler._warn_once('Optional HCU training attention declined: ' + field)
@@ -232,9 +248,10 @@ class _Training(jt.Function):
     def execute(self,q,k,v):
         with _opmath_scope(q):
             o,lse=_call(*self.saved,[],self.artifacts[:1],self.scale)
-            self.o=o.permute(0,2,1,3).stop_grad()
-            self.lse=lse.stop_grad()
-            return self.o
+            out=o.permute(0,2,1,3)
+            self.o=out.detach()
+            self.lse=lse.detach()
+            return out
 
     def grad(self,dout):
         return _Backward(self.artifacts[1:],self.scale,self.causal,self.o,self.lse)(*self.saved,dout)

@@ -106,7 +106,7 @@ size_t cudnn_rnn_reserve_space_size(string mode, int input_size, int hidden_size
     vector<int> lengths(batch_size, seq_length);
     CudnnRnnDataDescriptor xDesc;
     xDesc.set(dtype, seq_length, batch_size, input_size, lengths.data());
-    RnnDescriptor rnn_desc(cudnn_handle, mode, input_size, hidden_size,
+    RnnDescriptor rnn_desc(cudnn_bind_stream(), mode, input_size, hidden_size,
         num_layers, dropout, bidirectional, dtype);
     size_t work_size = 0, size = 0;
     rnn_desc.temp_space_sizes(CUDNN_FWD_MODE_TRAINING, xDesc, &work_size, &size);

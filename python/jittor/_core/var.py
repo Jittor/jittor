@@ -1,5 +1,6 @@
 """Native tensor factories, operations and Var protocol bindings."""
 from contextlib import contextmanager
+from contextvars import ContextVar as _ContextVar
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._core.dtypes import dtype_for_compute as _dtype_for_compute
 from jittor._core.dtypes import is_dtype as _is_dtype
@@ -237,6 +238,9 @@ def random(shape, dtype="float32", type="uniform", generator=None, *, _torch_nor
     draw = "float32" if name in ("float16", "bfloat16") else name
     # A captured step replays its own Philox stream, which knows nothing of an
     # explicit generator's state: only the global stream is captured.
+    if _checkpoint_draw.get() is not None:
+        from jittor._runtime.graph_replay import graph_replay_barrier
+        graph_replay_barrier("checkpoint contains an unstaged random draw")
     ret = _captured_draw(shape, draw, type) if generator is None else None
     if ret is None:
         ret = (ops.random(shape, draw, type, generator, True) if _torch_normal
@@ -246,6 +250,9 @@ def random(shape, dtype="float32", type="uniform", generator=None, *, _torch_nor
         # types; low-precision outputs use their regular cast kernels.
         ret = ret.cast(dtype)
     return _amp_array_preference(ret)
+
+
+_checkpoint_draw = _ContextVar("checkpoint_draw", default=None)
 
 
 def _captured_draw(shape, dtype, type):
@@ -258,6 +265,9 @@ def _captured_draw(shape, dtype, type):
 
 def _captured_keep(shape, p):
     """``random(shape) > p`` a captured step can replay (see step_capture.random_keep), or None."""
+    draw = _checkpoint_draw.get()
+    if draw is not None and _draws_on_device():
+        return draw(shape, p)
     from jittor._runtime import step_capture
     if not step_capture.active() or not _draws_on_device():
         return None

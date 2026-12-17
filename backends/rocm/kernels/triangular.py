@@ -82,3 +82,65 @@ def solve_triangular(a, b, upper, unitriangular):
     return _stop_grad_outputs(jt.code(b.shape, b.dtype, [a, b],
         cuda_header='#include <hip/hip_runtime.h>',
         cuda_src=_source(upper, unitriangular)))
+
+
+_UNIT_TRIL_INV_SRC = r'''
+__global__ __launch_bounds__(64) static void hip_unit_tril_inv(
+        const float* __restrict__ a, float* __restrict__ y, int order) {
+    const int col = threadIdx.x;
+    if (col >= order) return;
+    const long long batch = blockIdx.x;
+    a += batch * order * order;
+    y += batch * order * order;
+    extern __shared__ float solved[];
+    for (int row = 0; row < order; ++row) {
+        float val = (row == col) ? 1.0f : 0.0f;
+        if (row > col) {
+            for (int j = col; j < row; ++j)
+                val = fmaf(a[row * order + j], solved[j * 64 + col], val);
+        }
+        solved[row * 64 + col] = val;
+        y[row * order + col] = val;
+    }
+}
+const int order = in0->shape[in0->shape.size() - 1];
+if (order > 0 && in0->num > 0) {
+    const long long batches = in0->num / ((long long)order * order);
+    CHECK(batches <= 2147483647LL);
+    hip_unit_tril_inv<<<(unsigned)batches, 64, (size_t)order * 64 * sizeof(float)>>>(in0_p, out0_p, order);
+    CHECK(hipGetLastError() == hipSuccess);
+}
+'''
+
+
+class _UnitLowerTriangularInverse(jt.Function):
+    """Differentiable Y = (I - A)^{-1} for strictly lower-triangular A (order <= 64)."""
+
+    def execute(self, a):
+        ac = a if a._storage_is_contiguous() else a.contiguous()
+        y = jt.code(ac.shape, 'float32', [ac],
+                    cuda_header='#include <hip/hip_runtime.h>',
+                    cuda_src=_UNIT_TRIL_INV_SRC, backend='rocm')
+        self.saved = y
+        return y
+
+    def grad(self, dy):
+        y = self.saved
+        dy_f = dy if dtype_name(dy.dtype) == 'float32' else dy.float32()
+        yt = y.transpose(-1, -2)
+        da = jt.tril(jt.matmul(jt.matmul(yt, dy_f), yt), -1)
+        da._set_first_order_only()
+        return da
+
+
+def unit_lower_triangular_inverse(a):
+    """Compute Y = (I - A)^{-1} for strictly lower-triangular FP32 A (order <= 64)."""
+    if (not isinstance(a, jt.Var) or dtype_name(a.dtype) != 'float32'
+            or a.ndim < 2 or a.shape[-2] != a.shape[-1] or not 1 <= a.shape[-1] <= 64):
+        return None
+    if not _output_requires_grad(a):
+        ac = a if a._storage_is_contiguous() else a.contiguous()
+        return _stop_grad_outputs(jt.code(ac.shape, 'float32', [ac],
+            cuda_header='#include <hip/hip_runtime.h>',
+            cuda_src=_UNIT_TRIL_INV_SRC, backend='rocm'))
+    return _UnitLowerTriangularInverse()(a)

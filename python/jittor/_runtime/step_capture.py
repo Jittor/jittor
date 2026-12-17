@@ -271,6 +271,60 @@ def on_replay(hook):
         _ACTIVE.prologue.append(hook)
 
 
+def validate_capture_leaves(key, hook, watched_vars=()):
+    """Validate finished leaves immediately during capture and on every replay.
+
+    Runs `hook()` right away (before any downstream custom op is constructed)
+    while discounting its internal host readback from the capture's data-dependent
+    readback counter, and registers `hook` to re-run after input staging on every
+    subsequent replay. Any mutation of `watched_vars` inside the captured step
+    refuses capture so stale pre-mutation bytes can never pass replay validation.
+    """
+    if _ACTIVE is None:
+        hook()
+        return
+    if key in _ACTIVE.post_stage_check_keys:
+        return
+    before_keep = jt.flags.keep_graph
+    before_rb = _core._host_readback_count()
+    jt.flags.keep_graph = 0
+    try:
+        hook()
+    finally:
+        jt.flags.keep_graph = before_keep
+        _ACTIVE.ignored_readbacks += _core._host_readback_count() - before_rb
+    _ACTIVE.post_stage_check_keys.add(key)
+    _ACTIVE.post_stage_checks.append(hook)
+    for v in watched_vars:
+        ver = (
+            tuple(v._step_guarded_storage_version())
+            if hasattr(v, "_step_guarded_storage_version") else ()
+        )
+        _ACTIVE.post_stage_watched_vars.append((v, v.var_ptr, ver))
+
+
+def validate_refused_now(reason, hook):
+    """Refuse capture and validate dynamic non-leaf inputs immediately."""
+    refuse(reason)
+    before_keep = jt.flags.keep_graph
+    jt.flags.keep_graph = 0
+    try:
+        hook()
+    finally:
+        jt.flags.keep_graph = before_keep
+
+
+def mark_replay_validated(key):
+    """Record a validated-metadata key scoped to the active capture."""
+    if _ACTIVE is not None:
+        _ACTIVE.post_stage_check_keys.add(key)
+
+
+def is_replay_validated(key):
+    """Return whether `key` was already validated in the active capture."""
+    return _ACTIVE is not None and key in _ACTIVE.post_stage_check_keys
+
+
 class _PrefixChanged(Exception):
     """Unwind references to a stale kept graph before rebuilding Python."""
 
@@ -640,7 +694,7 @@ def capture_already_refused():
     if cap.refused is not None:
         return True
     start_rb = cap.start_readbacks
-    if start_rb is not None and _core._host_readback_count() != start_rb:
+    if start_rb is not None and (_core._host_readback_count() - cap.ignored_readbacks) != start_rb:
         cap.refused = (
             "the step read a value back to the host, so its path depends on "
             "tensor values and cannot be replayed")
@@ -695,10 +749,16 @@ class _Capture:
                  "scalar_epoch", "scalar_guards",
                  "used_guarded_scalar", "short_attention", "mask_terms", "pure_unary",
                  "object_arguments", "pure_code", "constant_inputs", "start_readbacks",
-                 "mutated_inputs", "non_input_leaves")
+                 "mutated_inputs", "non_input_leaves",
+                 "post_stage_checks", "post_stage_check_keys",
+                 "post_stage_watched_vars", "ignored_readbacks")
 
     def __init__(self):
         self.prologue = []
+        self.post_stage_checks = []
+        self.post_stage_check_keys = set()
+        self.post_stage_watched_vars = []
+        self.ignored_readbacks = 0
         self.guards = []
         self.fast_module_modes = ()
         self.leaf_ptr_guards = None
@@ -987,6 +1047,7 @@ class StepCapture:
         self._linear_groups = ()
         self._fp32_nn_candidates = ()
         self._gated_mlp_pairs = ()
+        self._gated_fallback_scope = None
         self._recaptures = 0
         self._cap_replays = 0
         self._cuda_graph = 0
@@ -1106,7 +1167,6 @@ class StepCapture:
     # -- capture -------------------------------------------------------
     def _capture_now(self, args, kwargs):
         """Run the step once, capturing it. Returns (capture or None, result)."""
-        global _ACTIVE
         # Everything that exists now becomes a leaf of the graph: a replay
         # re-runs whatever is still pending, including a leaf's own producer.
         jt.sync_all()
@@ -1115,7 +1175,6 @@ class StepCapture:
         # do not pin fragmented warmup segments in the default device pool.
         if jt.flags.use_cuda:
             jt.gc()
-        from jittor.nn.functional._parallel_linear import parallel_linear_scope
 
         original_inputs = _input_vars((args, kwargs), [])
         private_input_bytes = sum(
@@ -1130,9 +1189,18 @@ class StepCapture:
         self._linear_groups = ()
         self._fp32_nn_candidates = ()
         if self._gated_mlp_pairs:
-            from jittor.backends.cuda.kernels.cublas.lt_linear_cuda import prepack_gated_mlp_weights
-            prepack_gated_mlp_weights(self._gated_mlp_pairs)
-            self._gated_mlp_pairs = ()
+            from jittor.backends.cuda.kernels.cublas.gated_pack import capture_with_gated_packs
+            return capture_with_gated_packs(self, grouping, args, kwargs)
+        return self._capture_prepared(grouping, args, kwargs)
+
+    def _capture_prepared(self, grouping, args, kwargs):
+        global _ACTIVE
+        from jittor.nn.functional._parallel_linear import parallel_linear_scope
+
+        original_inputs = _input_vars((args, kwargs), [])
+        private_input_bytes = sum(
+            int(v.numel()) * _element_size(v.dtype) for v in original_inputs
+        )
         effective_no_grad = bool(jt.flags.no_grad) or self._internal_no_grad
         scalar_epoch = _core._step_scalar_epoch() if effective_no_grad else None
         objects = []
@@ -1220,7 +1288,7 @@ class StepCapture:
                     cap.short_attention.clear()
                     cap.mask_terms.clear()
                     cap.pure_unary.clear()
-            if _core._host_readback_count() != readbacks:
+            if (_core._host_readback_count() - cap.ignored_readbacks) != readbacks:
                 if (self._module_regions and (jt.flags.no_grad or cap_internal_no_grad)
                         and jt.flags.use_cuda and _core.graph_capture_supported()):
                     from .module_replay import ModuleRegions
@@ -1312,6 +1380,27 @@ class StepCapture:
                 if any(ptr in written or tensor.var_ptr != ptr or tensor._saved_storage_version() != version
                        for tensor, ptr, version in packed_leaves):
                     cap.refused = cap.refused or "the step writes a packed projection parameter"
+            if cap.post_stage_watched_vars:
+                written_holders = {id(holder) for holder, _, _ in records}
+                written_ptrs = {old.var_ptr for _, old, _ in records}
+                for tensor, ptr, version in cap.post_stage_watched_vars:
+                    cur_ver = (
+                        tuple(tensor._step_guarded_storage_version())
+                        if hasattr(tensor, "_step_guarded_storage_version") else ()
+                    )
+                    if (id(tensor) in written_holders
+                            or tensor.var_ptr != ptr
+                            or tensor.var_ptr in written_ptrs
+                            or ptr in written_ptrs
+                            or cur_ver != version
+                            or any(_vars_alias_storage(tensor, holder)
+                                   or _vars_alias_storage(tensor, old)
+                                   or _vars_alias_storage(tensor, new)
+                                   for holder, old, new in records)):
+                        cap.refused = cap.refused or (
+                            "the step updates validated replay metadata in place"
+                        )
+                        break
             if cap.refused is None and not roots:
                 cap.refused = "the step computes nothing"
             # A host-generator draw left in the graph re-runs, and so draws again,
@@ -1340,7 +1429,7 @@ class StepCapture:
                 cap.pure_code.clear()
                 if ((mutated_arg_aliased
                      or (cap_grad_refused is not None and not cap_consumed and not records))
-                        and _core._host_readback_count() == readbacks
+                        and (_core._host_readback_count() - cap.ignored_readbacks) == readbacks
                         and not barriers):
                     # Private input copies separated an argument from another
                     # argument or captured leaf it aliases. Nothing ran yet:
@@ -1568,6 +1657,10 @@ class StepCapture:
             for holder, ptr, ver in cap.folded_leaves:
                 if holder.var_ptr != ptr or holder._step_guarded_storage_version() != ver:
                     return "a folded constant leaf was replaced or mutated"
+        if cap.post_stage_watched_vars:
+            for holder, ptr, _ in cap.post_stage_watched_vars:
+                if holder.var_ptr != ptr:
+                    return "validated replay metadata was rebound"
         if not _scalar_guards_unchanged(cap):
             return "a scalar dependency was replaced or mutated"
         # Adopt rebound state holders (e.g. a StaticCache reset/prefill between
@@ -1865,6 +1958,9 @@ class StepCapture:
                             target._copy_into(source)
                 finally:
                     jt.flags.no_grad = no_grad
+            if cap.post_stage_checks:
+                for check in cap.post_stage_checks:
+                    check()
             if self._cuda_graph and not _core.graph_leaves_moved(self._cuda_graph):
                 allow_direct = False
                 if self._direct_out_state is not None and self._graph_out:
@@ -1950,7 +2046,8 @@ class StepCapture:
         if (not self._cuda_graph or self._graph_out is None
                 or self._graph_has_host_prefix or cap.host_inputs
                 or cap.dynamic_prefix is not None
-                or cap.mutated_inputs):
+                or cap.mutated_inputs
+                or cap.post_stage_checks):
             return
         builder = getattr(_core, "_build_fast_cuda_step_replay", None)
         if builder is None:
@@ -2025,6 +2122,9 @@ class StepCapture:
             self.invalidate()
             self._grad_refused = "whole-step replay cannot preserve differentiable input gradients"
         if self._refused is not None:
+            if self._gated_fallback_scope is not None:
+                with self._gated_fallback_scope():
+                    return self._eager(args, kwargs)
             return self._eager(args, kwargs)
         if not jt.flags.no_grad and self._grad_refused is not None:
             return self._eager(args, kwargs)
@@ -2184,6 +2284,7 @@ class StepCapture:
         self._linear_groups = ()
         self._fp32_nn_candidates = ()
         self._gated_mlp_pairs = ()
+        self._gated_fallback_scope = None
         self._internal_no_grad = False
         if self._graph_refused_by_budget:
             self._graph_refused = None
@@ -2246,8 +2347,8 @@ def capture_step(fn, *, record=True):
     return StepCapture(fn, record=record)
 
 
-def _lt_fp32_nn_linear(value, w_t, bias, rows, cin, cout, orig_weight=None):
-    """Run pre-transposed FP32 NN cuBLASLt linear (zero runtime transpose)."""
+def _lt_fp32_nn_linear(value, w_t, bias, rows, cin, cout, orig_weight=None, packed_transpose=False):
+    """Run a guarded projection using its selected physical weight layout."""
     from jittor.backends.cuda.kernels.cublas.lt_linear_cuda import (
         _HEADER,
         _gemm_source,
@@ -2265,7 +2366,9 @@ def _lt_fp32_nn_linear(value, w_t, bias, rows, cin, cout, orig_weight=None):
     shape = [int(d) for d in value.shape]
     src = _gemm_source(
         "fwd", rows, cin, cout, "float32",
-        capture_tuning=True, transposed_weight=True, forward_bias=True,
+        capture_tuning=True,
+        transposed_weight=packed_transpose or (orig_weight is not None and w_t is not orig_weight),
+        forward_bias=True,
     )
     out = jt.code(shape[:-1] + [cout], "float32", [value, w_t, bias],
                   cuda_header=_HEADER, cuda_src=src).stop_grad()
@@ -2297,7 +2400,7 @@ def _make_capture_linear_discovery(inputs):
             self._small_half = {}
             self._wide_half = {}
             self._fp32_nn = {}
-            self._fp32_uses = {}
+            self._fp32_rows = {}
 
         def __call__(self, value, weight, bias, unpacked=None):
             out = super().__call__(value, weight, bias, unpacked)
@@ -2333,7 +2436,7 @@ def _make_capture_linear_discovery(inputs):
                     and min(cin, cout) >= 128
                     and rows * cin * cout >= (1 << 20)
                     and cin * cout * 4 <= (32 << 20)):
-                self._fp32_uses[key] = self._fp32_uses.get(key, 0) + 1
+                self._fp32_rows[key] = self._fp32_rows.get(key, 0) + rows
                 if key not in self._fp32_nn:
                     self._fp32_nn[key] = (
                         weight, bias, tuple(_version(t) for t in operands), context.device_id)
@@ -2362,8 +2465,8 @@ def _make_capture_linear_discovery(inputs):
 
         def fp32_nn_candidates(self):
             return tuple(
-                (key, entry) for key, entry in self._fp32_nn.items()
-                if self._fp32_uses.get(key, 0) >= 1
+                (key, (*entry, self._fp32_rows[key]))
+                for key, entry in self._fp32_nn.items()
             )
 
     return _CaptureLinearDiscovery(inputs)
@@ -2454,21 +2557,21 @@ def _make_capture_packed_linears(groups, fp32_nn_candidates, max_retained_bytes,
             self._fp32_nn_used = {}
             self._packed_fp32_wt = {}
 
-            # Deduce already-packed bytes from the unified cap so packed weights
-            # and FP32 pre-transposed weights together never exceed total_cap.
-            remaining_cap = max(0, total_cap - used_bytes)
-            budget = min(512 << 20, remaining_cap)
+            # Keep one layout per pack. Rewrite all entries together so
+            # the original concatenation dies before converting the next.
+            # Replacing weights in-place keeps net packed retention unchanged.
+            budget = min(512 << 20, total_cap)
             if max_bytes is not None and max_bytes > 0:
                 budget = min(budget, max(0, int(max_bytes) // 2))
-            seen_packs = set()
-            wt_bytes = 0
-            for _, (pack, _, _) in self.by_parameter.items():
+            keys_by_pack = {}
+            for key, (pack, _, _) in self.by_parameter.items():
+                keys_by_pack.setdefault(id(pack), []).append(key)
+            for keys in keys_by_pack.values():
+                pack = self.by_parameter[keys[0]][0]
                 weights, bias, shape, dtype, device, live, checks = pack
-                if id(pack) in seen_packs or dtype != "float32" or bias is None:
+                if dtype != "float32" or bias is None:
                     continue
-                seen_packs.add(id(pack))
-                cin = int(weights.shape[1])
-                cout = int(weights.shape[0])
+                cin, cout = int(weights.shape[1]), int(weights.shape[0])
                 rows = 1
                 for d in shape[:-1]:
                     rows *= int(d)
@@ -2476,23 +2579,45 @@ def _make_capture_packed_linears(groups, fp32_nn_candidates, max_retained_bytes,
                 if rows >= 48 and min(cin, cout) >= 128 and nbytes <= budget:
                     wt = weights.transpose((1, 0)).contiguous().stop_grad()
                     jt.sync([wt])
-                    self._packed_fp32_wt[weights.var_ptr] = (wt, rows, cin, cout)
+                    converted = (wt, *pack[1:])
+                    for key in keys:
+                        self.by_parameter[key] = (converted, *self.by_parameter[key][1:])
+                    self._packed_fp32_wt[wt.var_ptr] = (wt, rows, cin, cout)
                     budget -= nbytes
-                    wt_bytes += nbytes
 
-            for key, (weight, bias, checks, device) in nn_cands:
+            # Native TN avoids a second model-sized set of parameters. Only
+            # consider NN when input + output traffic can amortize the extra
+            # layout. Prioritize the most rows per weight element stored.
+            copies = []
+            standalone_bytes = 0
+            for key, (weight, bias, checks, device, *usage) in nn_cands:
                 if key in self.by_parameter:
                     continue
                 live = (weight, bias)
-                nbytes = int(weight.numel()) * 4
-                if (nbytes > budget or tuple(_version(t) for t in live) != checks
+                if (tuple(_version(t) for t in live) != checks
                         or any(not t._step_guarded_storage_version() for t in live)):
                     continue
-                wt = weight.transpose((1, 0)).contiguous().stop_grad()
+                cin, cout = int(weight.shape[1]), int(weight.shape[0])
+                self._fp32_nn_map[key] = (weight, bias, cin, cout, device, live, checks)
+                nbytes = cin * cout * 4
+                standalone_bytes += nbytes
+                rows = usage[0] if usage else 0
+                if rows * (cin + cout) >= cin * cout:
+                    copies.append((rows, nbytes, key))
+
+            # Bound the fraction duplicated on small graphs as well as the
+            # absolute cost on deep ones. Packs consume the unified cap first.
+            remaining_cap = max(0, total_cap - used_bytes)
+            copy_budget = min(40 << 20, standalone_bytes // 6, remaining_cap)
+            wt_bytes = 0
+            for _, nbytes, key in sorted(copies, key=lambda item: (-item[0], item[1])):
+                if nbytes > copy_budget:
+                    continue
+                entry = self._fp32_nn_map[key]
+                wt = entry[0].transpose((1, 0)).contiguous().stop_grad()
                 jt.sync([wt])
-                self._fp32_nn_map[key] = (
-                    wt, bias, int(weight.shape[1]), int(weight.shape[0]), device, live, checks)
-                budget -= nbytes
+                self._fp32_nn_map[key] = (wt, *entry[1:])
+                copy_budget -= nbytes
                 wt_bytes += nbytes
             self.retained_bytes = used_bytes + wt_bytes
 
@@ -2515,11 +2640,13 @@ def _make_capture_packed_linears(groups, fp32_nn_candidates, max_retained_bytes,
                         if result is None:
                             wt, rows, cin, cout = wt_info
                             result = self.memo[mkey] = _lt_fp32_nn_linear(
-                                value, wt, pbias, rows, cin, cout)
+                                value, wt, pbias, rows, cin, cout, packed_transpose=True)
                             self.used[weights.var_ptr] = (live, checks)
                         out = result[..., start:stop].contiguous()
                         self.slices[out.id] = (result, start, stop)
                         return out
+                if wt_info is not None:
+                    return None
                 return super().__call__(value, weight, bias, unpacked)
 
             nn_entry = self._fp32_nn_map.get(key)
@@ -2538,7 +2665,7 @@ def _make_capture_packed_linears(groups, fp32_nn_candidates, max_retained_bytes,
             if tuple(_version(t) for t in live) != checks:
                 return None
             self._fp32_nn_used[wt.var_ptr] = (live, checks)
-            return _lt_fp32_nn_linear(value, wt, bias, rows, cin, cout, orig_weight=weight)
+            return _lt_fp32_nn_linear(value, wt, bias, rows, cin, cout, orig_weight=live[0])
 
         def guarded_leaves(self):
             leaves = list(super().guarded_leaves())
@@ -2564,8 +2691,8 @@ def _make_capture_packed_linears(groups, fp32_nn_candidates, max_retained_bytes,
                     total += int(weights.numel()) * elem
                 if bias is not None:
                     total += int(bias.numel()) * elem
-            for wt, _, cin, cout, _, _, _ in self._fp32_nn_map.values():
-                if wt.var_ptr in self._fp32_nn_used:
+            for wt, _, cin, cout, _, live, _ in self._fp32_nn_map.values():
+                if wt is not live[0] and wt.var_ptr in self._fp32_nn_used:
                     total += cin * cout * 4
             return total
 

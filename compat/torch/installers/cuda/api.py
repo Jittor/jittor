@@ -57,6 +57,54 @@ def _cuda_device_index(device=None):
     return current_device()
 
 
+def _hip_driver():
+    if not getattr(jt.compiler, "has_rocm", False):
+        return None, None
+    try:
+        import ctypes
+        for n in ("libamdhip64.so", "libamdhip64.so.6", "/opt/dtk/lib/libamdhip64.so"):
+            try:
+                lib = ctypes.CDLL(n)
+                return lib, ctypes
+            except OSError as exc:
+                swallowed("torch/installers/cuda/api.py _hip_driver: lib = ctypes.CDLL(n)", exc)
+    except EXPECTED as exc:
+        swallowed("torch/installers/cuda/api.py _hip_driver: import ctypes", exc)
+    return None, None
+
+
+def _hip_gcn_arch_name(device=None):
+    if not getattr(jt.compiler, "has_rocm", False):
+        return None
+    index = _cuda_device_index(device)
+    key = ("gcn_arch", index)
+    cached = _cuda_props_cache.get(key)
+    if cached is not None:
+        return cached
+    import os
+    arch = ""
+    try:
+        hlib, ctypes = _hip_driver()
+        if hlib is not None:
+            buf = ctypes.create_string_buffer(4096)
+            if hlib.hipGetDeviceProperties(buf, index) == 0:
+                import re
+                m = re.search(rb"gfx[0-9a-fA-F]{3,4}[a-zA-Z0-9:+-]*", buf.raw)
+                if m is not None:
+                    arch = m.group(0).decode("ascii", "ignore")
+    except EXPECTED as exc:
+        swallowed("torch/installers/cuda/api.py _hip_gcn_arch_name: hipGetDeviceProperties", exc)
+    if not arch:
+        env_arch = (os.environ.get("AMDGPU_TARGETS")
+                    or os.environ.get("PYTORCH_ROCM_ARCH")
+                    or os.environ.get("JT_ROCM_ARCH")
+                    or "")
+        if env_arch:
+            arch = env_arch.replace(";", ",").split(",")[0].strip()
+    _cuda_props_cache[key] = arch
+    return arch
+
+
 def _cuda_device_name(device=None):
     """The marketing name of one device, queried per ordinal.
 
@@ -81,6 +129,14 @@ def _cuda_device_name(device=None):
             got = buf.value.decode("utf-8", "ignore")
             if got:
                 name = got
+        else:
+            hlib, ctypes = _hip_driver()
+            if hlib is not None:
+                buf = ctypes.create_string_buffer(256)
+                if hlib.hipDeviceGetName(buf, len(buf), index) == 0:
+                    got = buf.value.decode("utf-8", "ignore")
+                    if got:
+                        name = got
     except EXPECTED as exc:
         swallowed("torch/installers/cuda/api.py _cuda_device_name: lib, ctypes = _cuda_driver()", exc)
     _cuda_props_cache[key] = name
@@ -109,10 +165,29 @@ def _cuda_capability(device=None):
             lib.cuDeviceComputeCapability(ctypes.byref(maj), ctypes.byref(mino), dev)
             if maj.value > 0:
                 cc = (maj.value, mino.value)
+        else:
+            hlib, ctypes = _hip_driver()
+            if hlib is not None:
+                maj = ctypes.c_int(0); mino = ctypes.c_int(0)
+                if hlib.hipDeviceComputeCapability(ctypes.byref(maj), ctypes.byref(mino), index) == 0 and maj.value > 0:
+                    cc = (maj.value, mino.value)
     except EXPECTED as exc:
         swallowed("torch/installers/cuda/api.py _cuda_capability: lib, ctypes = _cuda_driver()", exc)
     _cuda_props_cache[key] = cc
     return cc
+
+
+def _rocm_native_props(index):
+    key = ("rocm_native_props", index)
+    cached = _cuda_props_cache.get(key)
+    if cached is not None:
+        return cached
+    fn = getattr(jt.core, "_rocm_device_properties", None)
+    props = fn(int(index)) if fn is not None else None
+    if isinstance(props, dict):
+        _cuda_props_cache[key] = props
+        return props
+    return None
 
 
 def _cuda_sm_count(device=None):
@@ -139,6 +214,10 @@ def _cuda_sm_count(device=None):
             lib.cuDeviceGetAttribute(ctypes.byref(val), CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev)
             if val.value > 0:
                 n = val.value
+        else:
+            rprops = _rocm_native_props(index)
+            if rprops is not None and int(rprops.get("multi_processor_count", 0)) > 0:
+                n = int(rprops["multi_processor_count"])
     except EXPECTED as exc:
         swallowed("torch/installers/cuda/api.py _cuda_sm_count: lib, ctypes = _cuda_driver()", exc)
     _cuda_props_cache[key] = n
@@ -163,6 +242,12 @@ def _cuda_total_memory(device=None):
                 fn(ctypes.byref(val), dev)
             if val.value > 0:
                 total = int(val.value)
+        else:
+            hlib, ctypes = _hip_driver()
+            if hlib is not None:
+                val = ctypes.c_size_t(0)
+                if hlib.hipDeviceTotalMem(ctypes.byref(val), index) == 0 and val.value > 0:
+                    total = int(val.value)
     except EXPECTED as exc:
         swallowed("torch/installers/cuda/api.py _cuda_total_memory: lib, ctypes = _cuda_driver()", exc)
     _cuda_props_cache[key] = total
@@ -227,14 +312,40 @@ class _DeviceProps:
         self.total_memory = _cuda_total_memory(index)
         self.multi_processor_count = _cuda_sm_count(index)
         self.multiprocessor_count = self.multi_processor_count
-        self.warp_size = 32
-        self.max_threads_per_multi_processor = 2048
-        self.max_threads_per_block = 1024
-        self.is_integrated = 0
-        self.is_multi_gpu_board = 0
-        self.regs_per_multiprocessor = 65536
-        self.shared_memory_per_block = 49152
-        self.shared_memory_per_multiprocessor = 102400
+        is_rocm = bool(getattr(jt.compiler, "has_rocm", False))
+        rprops = _rocm_native_props(index) if is_rocm else None
+        if rprops is not None:
+            if rprops.get("name"):
+                self.name = str(rprops["name"])
+            if int(rprops.get("major", 0)) > 0:
+                self.major = int(rprops["major"])
+                self.minor = int(rprops.get("minor", 0))
+            if int(rprops.get("total_memory", 0)) > 0:
+                self.total_memory = int(rprops["total_memory"])
+            if int(rprops.get("multi_processor_count", 0)) > 0:
+                self.multi_processor_count = int(rprops["multi_processor_count"])
+                self.multiprocessor_count = self.multi_processor_count
+            ws = int(rprops.get("warp_size", 0))
+            self.warp_size = ws if ws in (32, 64) else 64
+            self.gcnArchName = str(rprops.get("gcn_arch_name") or _hip_gcn_arch_name(index) or "")
+            self.max_threads_per_multi_processor = int(rprops.get("max_threads_per_multi_processor") or 2048)
+            self.max_threads_per_block = int(rprops.get("max_threads_per_block") or 1024)
+            self.is_integrated = int(rprops.get("is_integrated", 0))
+            self.is_multi_gpu_board = int(rprops.get("is_multi_gpu_board", 0))
+            self.regs_per_multiprocessor = int(rprops.get("regs_per_multiprocessor") or 65536)
+            self.shared_memory_per_block = int(rprops.get("shared_memory_per_block") or 49152)
+            self.shared_memory_per_multiprocessor = int(rprops.get("shared_memory_per_multiprocessor") or 102400)
+        else:
+            self.warp_size = 64 if is_rocm else 32
+            if is_rocm:
+                self.gcnArchName = _hip_gcn_arch_name(index) or ""
+            self.max_threads_per_multi_processor = 2048
+            self.max_threads_per_block = 1024
+            self.is_integrated = 0
+            self.is_multi_gpu_board = 0
+            self.regs_per_multiprocessor = 65536
+            self.shared_memory_per_block = 49152
+            self.shared_memory_per_multiprocessor = 102400
 
     @property
     def uuid(self):
@@ -411,7 +522,7 @@ class CudaRuntimeState:
         self.cudnn_precision = "high"
         self.matmul_refinement = "high"
         self.empty_cache_mode = str(os.environ.get(
-            "JITTOR_TORCH_CUDA_EMPTY_CACHE", "0")).strip().lower()
+            "JITTOR_TORCH_CUDA_EMPTY_CACHE", "device")).strip().lower()
 
 
 def _identity(value):
@@ -560,22 +671,24 @@ class _CudaDeviceOf(_CudaDeviceContext):
 
 
 def _empty_cache():
-    if _cuda_runtime().empty_cache_mode in ("0", "false", "no", "off", "none", "noop"):
-        return
-    if _cuda_runtime().empty_cache_mode in ("", "1", "true", "yes", "on", "gc"):
-        try:
+    mode = _cuda_runtime().empty_cache_mode
+    if mode in ("device", "", "1", "true", "yes", "on", "gc", "sync", "full"):
+        if jt.has_cuda and not jt.compiler.has_acl:
+            from jittor.backends.cuda.kernels.cublas.lt_linear_cuda import clear_gated_weight_cache
+            clear_gated_weight_cache()
+    if mode == "device":
+        # Large CPU staging pools can retain an entire checkpoint in pinned
+        # memory. Reclaim those too at explicit release boundaries, without
+        # destroying small reusable host caches in the inference hot path.
+        if jt.core.device_memory_reserved(-1) - jt.core.device_memory_used(-1) >= 1 << 30:
             jt.gc()
-        except EXPECTED as exc:
-            swallowed("torch/installers/cuda/api.py _empty_cache: jt.gc()", exc)
-    elif _cuda_runtime().empty_cache_mode in ("sync", "full"):
-        try:
-            jt.sync_all(True)
-        except EXPECTED as exc:
-            swallowed("torch/installers/cuda/api.py _empty_cache: jt.sync_all(True)", exc)
-        try:
-            jt.gc()
-        except EXPECTED as exc:
-            swallowed("torch/installers/cuda/api.py _empty_cache: jt.gc()", exc)
+        else:
+            jt.core._empty_device_cache()
+    elif mode in ("", "1", "true", "yes", "on", "gc"):
+        jt.gc()
+    elif mode in ("sync", "full"):
+        jt.sync_all(True)
+        jt.gc()
 
 
 def _device_name(device=None, *a, **k):
@@ -2454,7 +2567,7 @@ _CUDA_FIDELITY_DETAILS = {
     _api_cudnn_is_available: "Reports whether the native Jittor cuDNN library is usable.",
     _api_cuda_get_device_capability: "Queried per device ordinal from the CUDA driver; falls back to (8, 0) where the driver query is unavailable.",
     _api_cuda_get_device_properties: "Name, compute capability, total memory, SM count and UUID are real and per ordinal; the remaining fields are class defaults.",
-    _empty_cache: "Environment-selected no-op, GC or synchronized GC; default is a memory hint.",
+    _empty_cache: "Releases idle device blocks and cached projections by default. Large host staging pools are also trimmed.",
     _get_float32_matmul_precision: "Frontend-owned CUDA matmul policy; native Jittor and cuDNN policies are independent.",
     _set_float32_matmul_precision: "Frontend-owned highest/high/medium CUDA matmul accumulation; does not change cuDNN or native Jittor.",
 }

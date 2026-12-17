@@ -206,6 +206,63 @@ def _torch_view(self, *shape, **_kw):
     return _reshape_or_view(self, shape, _kw, allow_copy=False)
 
 
+def _can_view_strides(old_shape, old_strides, new_shape):
+    """Match src/ops/composite/reshape_op.cc stride-view check without throwing."""
+    nd = len(old_shape)
+    if nd == 0:
+        return True
+    vd = len(new_shape) - 1
+    chunk_stride = old_strides[nd - 1]
+    old_count = 1
+    new_count = 1
+    for d in range(nd - 1, -1, -1):
+        old_count *= old_shape[d]
+        if d and (old_shape[d - 1] == 1 or old_strides[d - 1] == old_count * chunk_stride):
+            continue
+        while vd >= 0 and (new_count < old_count or new_shape[vd] == 1):
+            new_count *= new_shape[vd]
+            vd -= 1
+        if new_count != old_count:
+            return False
+        if d:
+            chunk_stride = old_strides[d - 1]
+        old_count = 1
+        new_count = 1
+    return vd == -1
+
+
+def _resolve_reshape_target(self, shape):
+    target = shape[0] if len(shape) == 1 and isinstance(shape[0], (tuple, list, jt.NanoVector)) else shape
+    out = []
+    infer = -1
+    known = 1
+    for i, s in enumerate(target):
+        if isinstance(s, int):
+            v = s
+        elif isinstance(s, jt.Var):
+            v = int(s.item())
+        else:
+            return None
+        if v == -1:
+            if infer >= 0:
+                return None
+            infer = i
+            out.append(-1)
+        elif v < 0:
+            return None
+        else:
+            known *= v
+            out.append(v)
+    total = int(self.numel())
+    if infer >= 0:
+        if known == 0 or total % known != 0:
+            return None
+        out[infer] = total // known
+    elif known != total:
+        return None
+    return tuple(out)
+
+
 def _reshape_or_view(self, shape, _kw, *, allow_copy):
     if not _kw and _FAST_VIEW is not None:
         out = _FAST_VIEW(self, shape)
@@ -235,6 +292,11 @@ def _reshape_or_view(self, shape, _kw, *, allow_copy):
         return _bitcast(self, shape[0])
     if len(shape) == 1 and isinstance(shape[0], tuple) and type(shape[0]) is not tuple:
         shape = (tuple(int(s) for s in shape[0]),)
+    if shape and allow_copy and not self._storage_is_contiguous():
+        resolved = _resolve_reshape_target(self, shape)
+        if resolved is not None and int(self.numel()) > 0:
+            if not _can_view_strides(tuple(self.shape), tuple(self._storage_strides()), resolved):
+                return jt.ops.reshape(self.contiguous(), resolved)
     try:
         return _orig_reshape(self, *shape)
     except RuntimeError as error:
@@ -871,7 +933,10 @@ def _shape_square(self):
 
 
 def _shape_square_(self):
-    return self.assign(self * self)
+    from .method_api import _inplace_saved_input, _ip
+    self._check_inplace_autograd()
+    src = _inplace_saved_input(self, self)
+    return _ip(self, src * src, preserve_storage=True)
 
 
 def _shape_clamp_min(self, v):

@@ -5,6 +5,7 @@ from math import prod
 
 import jittor as jt
 from jittor._core.dtypes import dtype_name
+from jittor._runtime.amp_context import torch_autocast_active
 from jittor._runtime.core_api import _output_requires_grad, _stop_grad_outputs
 
 
@@ -14,7 +15,7 @@ def supported(x, log=False, zero_all_neg_inf=False, dim=-1):
     if log:
         return False
     dtype = dtype_name(x.dtype)
-    if dtype not in ('float32', 'float16', 'bfloat16') or jt.flags.amp_reg:
+    if dtype not in ('float32', 'float16', 'bfloat16') or (jt.flags.amp_reg and not torch_autocast_active()):
         return False
     if dim < 0:
         dim += x.ndim
@@ -323,10 +324,12 @@ if(rows) {hip_softmax_stream<<<rows,256>>>(in0_p,out0_p,width);CHECK(hipGetLastE
 '''.replace('@ZERO@', str(int(zero_all_neg_inf)))
 
 
-@lru_cache(maxsize=128)
-def _backward_source(width):
-    small = width <= 256
-    group = (32 if width <= 96 else 'warpSize') if small else 256
+@lru_cache(maxsize=8)
+def _backward_source_bucket(bucket):
+    # Bucket by wave/block geometry only and read `width` at runtime so
+    # variable-length batches do not recompile a kernel per exact width.
+    small = bucket < 2
+    group = (32 if bucket == 0 else 'warpSize') if small else 256
     return r'''
 __global__ __launch_bounds__(256) static void hip_softmax_grad(const in0_type* y, const in1_type* dy,
                                                              out0_type* dx,int width,long long rows) {
@@ -335,11 +338,9 @@ __global__ __launch_bounds__(256) static void hip_softmax_grad(const in0_type* y
     if(row>=rows)return;
     const long long base=row*width;
     float sum=0.f;
-    @UNROLL@
     for(long long col=lane;col<width;col+=group)
         sum+=float(y[base+col])*float(dy[base+col]);
     @REDUCE@
-    @UNROLL@
     for(long long col=lane;col<width;col+=group)
         dx[base+col]=out0_type(float(y[base+col])*(float(dy[base+col])-sum));
     return;
@@ -347,8 +348,7 @@ __global__ __launch_bounds__(256) static void hip_softmax_grad(const in0_type* y
 const int width=in0->shape[in0->shape.size()-1];
 const long long rows=in0->num/width;
 if(rows) {hip_softmax_grad<<<(rows+@ROWS@-1)/@ROWS@,256>>>(in0_p,in1_p,out0_p,width,rows);CHECK(hipGetLastError()==hipSuccess);}
-'''.replace('@GROUP@', str(group)).replace('@ROWS@', str(8 if group == 32 else 4 if small else 1)).replace(
-        '@UNROLL@', '#pragma unroll' if width <= 8192 else '').replace('@REDUCE@',
+'''.replace('@GROUP@', str(group)).replace('@ROWS@', str(8 if group == 32 else 4 if small else 1)).replace('@REDUCE@',
         'sum=__shfl(hip_softmax_group_sum(sum,group),0,group);' if small else r'''
     __shared__ float partial[8];
     int wave=warpSize, sublane=lane%wave;
@@ -358,7 +358,12 @@ if(rows) {hip_softmax_grad<<<(rows+@ROWS@-1)/@ROWS@,256>>>(in0_p,in1_p,out0_p,wi
     sum=partial[0];
     #pragma unroll
     for(int i=1;i<256/wave;++i) sum+=partial[i];
-''').replace('int width,long long rows) {', f'int runtime_width,long long rows) {{\n    const int width={width};' if width <= 8192 else 'int width,long long rows) {')
+''')
+
+
+def _backward_source(width):
+    bucket = 0 if width <= 96 else (1 if width <= 256 else 2)
+    return _backward_source_bucket(bucket)
 
 
 class _SoftmaxGradient(jt.Function):
@@ -401,6 +406,10 @@ def softmax(x, log=False, zero_all_neg_inf=False, dim=-1):
         fused = try_softmax_bias(x, zero_all_neg_inf)
         if fused is not None:
             return _stop_grad_outputs(fused)
+    if x.shape[-1] > 8192 and not zero_all_neg_inf:
+        from . import loss_rows
+        if loss_rows.supports_wide_softmax(x, zero_all_neg_inf=zero_all_neg_inf):
+            return loss_rows.wide_softmax(x)
     if _output_requires_grad(x):
         return _Softmax.apply(x, zero_all_neg_inf)
     if jt.code is jt._native_code:

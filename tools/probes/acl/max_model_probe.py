@@ -2,7 +2,7 @@
 measure a single-process full-parameter Adam step. This is a capacity probe,
 not a LoRA or multi-card throughput benchmark.
 """
-import sys, time, numpy as np, jittor as jt
+import sys, numpy as np, jittor as jt
 # NB: use_acl alone routes to native ACL ops but leaves use_cuda=0, which keeps
 # *execution on CPU* (measuring host RAM, not the 64GB HBM). Must set use_cuda=1
 # so allocations actually land on the NPU.

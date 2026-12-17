@@ -765,13 +765,6 @@ def _validate_cuda12_stack(stack):
                 "lib" + name for name in NVTX_LIBRARIES))
 
 
-def _validate_stack(stack):
-    if isinstance(stack, Cuda13WheelStack):
-        _validate_cuda13_stack(stack)
-    else:
-        _validate_cuda12_stack(stack)
-
-
 def _cuda12_optional_components():
     if os.name == "nt":
         return CUDA12_OPTIONAL_COMPONENTS | frozenset(("nccl",))

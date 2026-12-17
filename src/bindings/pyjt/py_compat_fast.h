@@ -202,6 +202,12 @@ PyObject* compat_eager_arithmetic(PyObject* tensor_type, PyObject* operators,
 // @pyjt(_fast_binary)
 PyObject* fast_binary(PyObject* self, PyObject* other, int code);
 
+// @pyjt(_cuda_half_scalar_product)
+PyObject* cuda_half_scalar_product(PyObject* self, PyObject* scalar);
+
+// @pyjt(_autocast_tensor_binary)
+PyObject* autocast_tensor_binary(PyObject* self, PyObject* other, int code);
+
 // `nn.gelu(x)` (exact) as its Python body builds it, operator for operator:
 // `0.5 * x * (1.0 + erf(x * 0.7071067811865476))`, x widened to float32 for a
 // half type and the result cast back, each product and sum taken as
@@ -218,6 +224,14 @@ PyObject* fast_silu(PyObject* x);
 // Match a specified pending CodeOp before forwarding its inputs to a fusion.
 // @pyjt(_pending_cuda_code_is)
 bool pending_cuda_code_is(VarHolder* value, const string& source, const string& header);
+
+// @pyjt(_pending_cuda_code_data_eq)
+bool pending_cuda_code_data_eq(VarHolder* value, const string& key, int64 expected);
+
+// Native HIP device properties query using named hipDeviceProp_t fields and
+// hipDeviceAttribute_t enums (returns None on non-ROCm builds).
+// @pyjt(_rocm_device_properties)
+PyObject* rocm_device_properties(int device);
 
 // Read the host-known numeric value of a pending 1-element ArrayOp (optionally
 // wrapped by clone/broadcast_to/cast) without syncing or recording a host read.
@@ -446,6 +460,13 @@ PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
 // Direct eager CUDA contiguous tensor clone via stream-ordered D2D memcpy.
 // @pyjt(_cuda_eager_clone)
 PyObject* cuda_eager_clone(PyObject* x_obj, PyObject* result_type);
+// @pyjt(_module_attr_pairs)
+PyObject* module_attr_pairs(PyObject* attrs, PyObject* cls);
+
+// @pyjt(_module_training_matches)
+bool module_training_matches(PyObject* root, PyObject* mode, PyObject* module_cls,
+    PyObject* methods, PyObject* setters, PyObject* seq_dfs);
+
 // Fast C++ DFS collection of deduplicated Module parameter Vars matching
 // Module._iter_param_vars() semantics. Returns a list of parameter Vars (or
 // (params, unregistered) when leaf_reg is provided and has missing entries),
@@ -453,7 +474,7 @@ PyObject* cuda_eager_clone(PyObject* x_obj, PyObject* result_type);
 // @pyjt(_try_collect_module_params)
 PyObject* try_collect_module_params(PyObject* root, bool recurse,
     PyObject* module_cls, PyObject* module_dfs, PyObject* seq_dfs,
-    PyObject* default_roles, PyObject* default_attrs, PyObject* leaf_reg);
+    PyObject* default_roles, PyObject* default_attrs, PyObject* leaf_reg, PyObject* dict_attrs);
 // @pyjt(_cuda_upload_packed_slices_i64)
 PyObject* cuda_upload_packed_slices_i64(PyObject* arr_obj, PyObject* bounds_obj,
     PyObject* tensor_type, int dev_id);
@@ -470,5 +491,63 @@ bool module_state_valid(PyObject* members, PyObject* list_containers,
 // in one C++ pass; returns None if any tensor is non-contiguous.
 // @pyjt(_region_tensor_specs)
 PyObject* region_tensor_specs(PyObject* tensors);
+
+// Install METH_FASTCALL C++ descriptors directly on `tensor_type` for hot
+// shape/view methods (view, reshape, transpose, permute, unsqueeze, squeeze,
+// contiguous), keeping original Python methods as fallbacks for subclasses,
+// wrapper metadata, kwargs, or exotic inputs.
+// @pyjt(_install_fast_tensor_views)
+void install_fast_tensor_views(PyObject* tensor_type, PyObject* param_type);
+
+// C++ METH_FASTCALL dispatchers for hot top-level Torch compat operations.
+// Each validates exact frontend types, thread-local autocast, and AMP state,
+// delegating any non-standard call to `fallback`.
+// @pyjt(_make_fast_add)
+PyObject* make_fast_add(PyObject* fallback, PyObject* tensor_type,
+                        PyObject* param_type, PyObject* autocast_order);
+// @pyjt(_make_fast_clamp)
+PyObject* make_fast_clamp(PyObject* fallback, PyObject* tensor_type,
+                          PyObject* param_type, PyObject* autocast_order);
+// @pyjt(_make_fast_where)
+PyObject* make_fast_where(PyObject* fallback, PyObject* tensor_type,
+                          PyObject* param_type, PyObject* autocast_order);
+// @pyjt(_make_fast_stack)
+PyObject* make_fast_stack(PyObject* fallback, PyObject* tensor_type,
+                          PyObject* param_type, PyObject* autocast_order);
+// @pyjt(_make_fast_chunk)
+PyObject* make_fast_chunk(PyObject* fallback, PyObject* tensor_type,
+                          PyObject* param_type);
+// @pyjt(_make_fast_split)
+PyObject* make_fast_split(PyObject* fallback, PyObject* tensor_type,
+                          PyObject* param_type);
+// @pyjt(_make_fast_grad_mode)
+PyObject* make_fast_grad_mode(PyObject* fallback, int mode);
+
+// Install METH_FASTCALL `__call__` on `NativeOperation` for hot native-backed
+// torch.* ops (matmul, bmm, mul, sub, chunk, split, shape views, unary/binary).
+// @pyjt(_install_fast_native_ops)
+void install_fast_native_ops(PyObject* native_op_cls, PyObject* tensor_type,
+                             PyObject* param_type, PyObject* autocast_order,
+                             PyObject* cublas_matmul_provider,
+                             PyObject* cublas_bmm_provider);
+
+// Direct METH_FASTCALL wrappers for Tensor.__matmul__, F.linear, and hot
+// torch.nn.functional operators.
+// @pyjt(_make_fast_tensor_matmul)
+PyObject* make_fast_tensor_matmul(PyObject* fallback, PyObject* tensor_type,
+                                  PyObject* param_type, PyObject* autocast_order,
+                                  PyObject* cublas_matmul_provider,
+                                  PyObject* cublas_bmm_provider);
+// @pyjt(_make_fast_linear)
+PyObject* make_fast_linear(PyObject* fallback, PyObject* tensor_type,
+                           PyObject* param_type, PyObject* autocast_order,
+                           PyObject* cublas_matmul_provider,
+                           PyObject* lt_linear_header,
+                           PyObject* lt_linear_source);
+// @pyjt(_make_fast_functional_dispatch)
+PyObject* make_fast_functional_dispatch(PyObject* name, PyObject* fallback,
+                                        PyObject* tensor_type, PyObject* param_type,
+                                        PyObject* autocast_order,
+                                        PyObject* extra=nullptr);
 
 } // namespace jittor

@@ -221,11 +221,16 @@ def _set_data_owner(view, slices, value):
 
 
 def _try_captured_indexed_store(self, slices, value):
-    if not _owner.jt.core._state_capture_active() or not isinstance(value, _NativeVar):
+    if not isinstance(value, _NativeVar):
+        return False
+    if (not _owner.jt.core._state_capture_active()
+            and not (_owner.jt.flags.no_grad and getattr(_owner.jt.compiler, 'has_rocm', False))):
         return False
     if getattr(self, '_torch_data_owner', None) is not None:
         return False
     parts = slices if isinstance(slices, tuple) else (slices,)
+    if len(parts) > self.ndim:
+        return False
     indices, axes = [], []
     for axis, part in enumerate(parts):
         if isinstance(part, _NativeVar):
@@ -296,11 +301,37 @@ def _try_scalar_slice_fill(self, slices, value):
     return self._try_slice_fill_write(starts, lens, steps, float(value))
 
 
+def _basic_assignment_rank(index, ndim):
+    """Region rank for an already normalized tuple, or -1 for the general path."""
+    rank = ndim
+    ellipsis = False
+    for part in index:
+        if type(part) is int:
+            rank -= 1
+        elif part is Ellipsis and not ellipsis:
+            ellipsis = True
+        elif type(part) is not slice:
+            return -1
+    if len(index) - ellipsis > ndim:
+        return -1
+    return rank
+
+
 def _torch_setitem(self, slices, value):
     if _try_captured_indexed_store(self, slices, value):
         return self
     if _try_scalar_slice_fill(self, slices, value):
         return self
+    # Same-device, rank-matched basic slices need no mask conversion,
+    # leading singleton removal or advanced index migration. Leave detached
+    # storage writes and first-time gradient acquisition to the paths below.
+    if (type(slices) is tuple and isinstance(value, _NativeVar)
+            and not _owner.jt.flags.no_grad and self.requires_grad
+            and self.placement_backend >= 0
+            and self.placement_backend == value.placement_backend
+            and _basic_assignment_rank(slices, self.ndim) == value.ndim):
+        self._check_inplace_autograd()
+        return self.assign(self.setitem(slices, value))
     slices = _normalize_index_sequence(slices)
     slices = _normalize_getitem_index(self, slices)
     _context = get_install_context(_owner.jt)
@@ -355,6 +386,38 @@ def _torch_setitem(self, slices, value):
         rhs_shape = (1,) * len(slices.shape) + (int(self.shape[-1]),)
         expanded = value.reshape(rhs_shape).broadcast(self.shape)
         _ip(self, _owner.jt.ternary(mask, expanded, self), preserve_storage=True)
+        return self
+    # A prefix/full boolean mask assigned a scalar (for example vLLM GDN's
+    # ``initial_state[~prefill_has_initial_state, ...] = 0``) is a pure
+    # elementwise blend. Expressing it with ``jt.ternary`` avoids native
+    # setitem's synchronous ``jt.where(mask)`` GPU->CPU nonzero round-trip.
+    if (isinstance(slices, _NativeVar)
+            and getattr(self, "_torch_data_owner", None) is None
+            and _jittor_dtype_name(slices.dtype) in ("bool", "uint8")
+            and 1 <= slices.ndim <= self.ndim
+            and tuple(int(d) for d in slices.shape) == tuple(int(d) for d in self.shape[:slices.ndim])
+            and _var_is_cpu_resident(slices) == _var_is_cpu_resident(self)
+            and (isinstance(value, (int, float, bool))
+                 or (isinstance(value, _NativeVar) and value.ndim == 0))):
+        from jittor._core.var import device_scope_like
+        with device_scope_like(self, prefer_reference=True):
+            mask = slices != 0 if _jittor_dtype_name(slices.dtype) == "uint8" else slices
+            if mask.ndim < self.ndim:
+                mask = mask.reshape(tuple(mask.shape) + (1,) * (self.ndim - mask.ndim))
+            mask = mask.broadcast(self.shape)
+            if isinstance(value, _NativeVar):
+                rhs = value
+                if _var_is_cpu_resident(rhs) and not _var_is_cpu_resident(self):
+                    rhs = _make_cuda_resident(rhs, device=self.device)
+                elif not _var_is_cpu_resident(rhs) and _var_is_cpu_resident(self):
+                    rhs = _make_cpu_resident(rhs)
+                elif not _var_is_cpu_resident(rhs) and not _var_is_cpu_resident(self):
+                    if getattr(rhs, "device", None) != getattr(self, "device", None):
+                        rhs = _owner._move_to_cuda_index(rhs, self.device)
+                rhs = rhs.cast(self.dtype).broadcast(self.shape)
+            else:
+                rhs = _owner.jt.full(self.shape, value, dtype=self.dtype)
+            _ip(self, _owner.jt.ternary(mask, rhs, self), preserve_storage=True)
         return self
     # A lower-rank boolean mask with a per-selected-row source (for example
     # SmolVLM's ``image_embeds[image_mask] = image_hidden_states[...]``) must
@@ -1970,8 +2033,11 @@ def _narrow(self, dim, start, length):
 
 
 def _stride(self, dim=None):
-    layout = getattr(self, "_jittor_torch_meta_layout", None)
-    st = layout[0] if layout is not None else tuple(self._storage_strides())
+    d = getattr(self, "__dict__", None)
+    if d is not None and "_jittor_torch_meta_layout" in d:
+        st = d["_jittor_torch_meta_layout"][0]
+        return tuple(st) if dim is None else st[dim]
+    st = self._storage_strides()
     if dim is None:
         return tuple(st)
     return st[dim]
@@ -2620,7 +2686,9 @@ def _api_true_divide_(self, other):
 
 
 def _api_log1p_(self):
-    return _ip(self, _owner.jt.log1p(self).cast(self.dtype))
+    self._check_inplace_autograd()
+    return _ip(self, _owner.jt.log1p(_inplace_saved_input(self, self)).cast(self.dtype),
+               preserve_storage=True)
 
 
 def _var_norm(self, p="fro", dim=None, keepdims=None, *rest,
@@ -3033,7 +3101,9 @@ def _tensor_add(self, other):
         if fused is not None:
             return fused
     fast = _FAST_BINARY
-    if fast is not None and not _autocast_state.order:
+    if fast is not None:
+        if _autocast_state.order:
+            fast = _owner.jt.core._autocast_tensor_binary
         out = fast(self, other, 0)
         if out is not None:
             if host_tag_pair:
@@ -3086,7 +3156,9 @@ def _tensor_radd(self, other):
         if fused is not None:
             return fused
     fast = _FAST_BINARY
-    if fast is not None and not _autocast_state.order:
+    if fast is not None:
+        if _autocast_state.order:
+            fast = _owner.jt.core._autocast_tensor_binary
         out = fast(self, other, 1)
         if out is not None:
             if host_tag_pair:
@@ -3100,7 +3172,9 @@ def _tensor_radd(self, other):
 
 def _tensor_sub(self, other):
     fast = _FAST_BINARY
-    if fast is not None and not _autocast_state.order:
+    if fast is not None:
+        if _autocast_state.order:
+            fast = _owner.jt.core._autocast_tensor_binary
         out = fast(self, other, 2)
         if out is not None:
             return out
@@ -3109,7 +3183,9 @@ def _tensor_sub(self, other):
 
 def _tensor_rsub(self, other):
     fast = _FAST_BINARY
-    if fast is not None and not _autocast_state.order:
+    if fast is not None:
+        if _autocast_state.order:
+            fast = _owner.jt.core._autocast_tensor_binary
         out = fast(self, other, 3)
         if out is not None:
             return out
@@ -3125,6 +3201,10 @@ def _cuda_scalar_multiply(self, other):
     """
     if type(other) is not float:
         return None
+    if not self.__dict__:
+        product = _owner.jt.core._cuda_half_scalar_product(self, other)
+        if product is not None:
+            return product
     context = get_install_context(_owner.jt)
     native_api = context.state["tensor_native_api"]
     own = _own_dtype_name(self, native_api)
@@ -3297,7 +3377,9 @@ def _tensor_mul(self, other):
         if other.placement_backend == 1:
             other = _read_broadcast_add_slice(other, self)
     fast = _FAST_BINARY
-    if fast is not None and not _autocast_state.order:
+    if fast is not None:
+        if _autocast_state.order:
+            fast = _owner.jt.core._autocast_tensor_binary
         out = fast(self, other, 4)
         if out is not None:
             return _tag_rope_sin_mul(self, other, out) if has_tags else out
@@ -3334,7 +3416,9 @@ def _tensor_rmul(self, other):
         if other.placement_backend == 1:
             other = _read_broadcast_add_slice(other, self)
     fast = _FAST_BINARY
-    if fast is not None and not _autocast_state.order:
+    if fast is not None:
+        if _autocast_state.order:
+            fast = _owner.jt.core._autocast_tensor_binary
         out = fast(self, other, 5)
         if out is not None:
             return _tag_rope_sin_mul(other, self, out) if has_tags else out
@@ -3776,12 +3860,24 @@ def _api_clamp_max(input, v):
     return _clamp(input, max=v)
 
 
+def _inplace_saved_cuda_self(self):
+    if (not _owner.jt.flags.no_grad and isinstance(self, _NativeVar)
+            and self.requires_grad and self.device.type == "cuda"):
+        self._check_inplace_autograd()
+        if self._view_base_is_trainable_leaf():
+            raise RuntimeError(
+                "a view of a leaf Variable that requires grad is being used in an in-place operation."
+            )
+        return self.clone()
+    return self
+
+
 def _api_clamp_min_(self, min):
-    return _ip(self, _clamp(self, min=min), preserve_storage=True)
+    return _ip(self, _clamp(_inplace_saved_cuda_self(self), min=min), preserve_storage=True)
 
 
 def _api_clamp_max_(self, max):
-    return _ip(self, _clamp(self, max=max), preserve_storage=True)
+    return _ip(self, _clamp(_inplace_saved_cuda_self(self), max=max), preserve_storage=True)
 
 
 def _api_clamp(self, min=None, max=None, min_v=None, max_v=None):
@@ -3789,7 +3885,8 @@ def _api_clamp(self, min=None, max=None, min_v=None, max_v=None):
 
 
 def _api_clamp_alias(self, min=None, max=None, min_v=None, max_v=None):
-    return _ip(self, _clamp(self, min, max, min_v, max_v))
+    return _ip(self, _clamp(_inplace_saved_cuda_self(self), min, max, min_v, max_v),
+               preserve_storage=True)
 
 
 def _api_ne(self, other):
@@ -4281,18 +4378,74 @@ def _api_neg_(self):
     return _ip(self, -self)
 
 
+class _InplaceHardsigmoidMask(_owner.jt.Function):
+    """In-place Hardsigmoid saving only a pre-mutation 1-byte bool mask.
+
+    Matches PyTorch FP32 opmath bounds (-3 < x < 3, so nextafter(3.0, -inf)
+    keeps grad 1/6) and leaves `y` unpinned so `y.add_(1)` succeeds.
+    """
+
+    def execute(self, x):
+        from jittor._runtime.dispatch import backend_op
+        dtype = _jittor_dtype_name(x.dtype)
+        compare = x.float32() if dtype in ("float16", "bfloat16") else x
+        self._in_range = ((compare > -3.0) & (compare < 3.0)).detach()
+        xd = x.detach()
+        res = backend_op("unary_ext")(xd, 29, 0.0, 0.0, 0)
+        if res is None:
+            res = _owner.jt.nn.hardsigmoid(xd)
+        res.start_grad()
+        return res
+
+    def grad(self, grad_out):
+        scaled = grad_out * (1.0 / 6.0)
+        return _owner.jt.ternary(self._in_range, scaled, _owner.jt.zeros_like(grad_out))
+
+
 def _api_reciprocal_(self):
-    return _ip(self, 1.0 / _inplace_saved_input(self, self))
+    from jittor._runtime.dispatch import backend_op
+    self._check_inplace_autograd()
+    res = backend_op("unary_ext")(self, 8, 0.0, 0.0, 0)
+    if res is not None:
+        return _ip(self, res, preserve_storage=True)
+    return _ip(self, 1.0 / _inplace_saved_input(self, self), preserve_storage=True)
 
 
 def _api_rsqrt_(self):
-    return _ip(self, 1.0 / _owner.jt.sqrt(self))
+    self._check_inplace_autograd()
+    return _ip(self, _owner.jt.rsqrt(self), preserve_storage=True)
+
+
+def _api_hardsigmoid_(self):
+    if not _owner.jt.flags.no_grad and self.requires_grad:
+        self._check_inplace_autograd()
+        if self._view_base_is_trainable_leaf():
+            raise RuntimeError(
+                "a view of a leaf Variable that requires grad is being used in an in-place operation."
+            )
+        return _ip(self, _InplaceHardsigmoidMask.apply(self), preserve_storage=True)
+    return _ip(self, _owner.jt.nn.hardsigmoid(self), preserve_storage=True)
+
+
+def _api_hardswish_(self):
+    self._check_inplace_autograd()
+    return _ip(self, _owner.jt.nn.hardswish(_inplace_saved_input(self, self)),
+               preserve_storage=True)
+
+
+def _api_log2_(self):
+    self._check_inplace_autograd()
+    return _ip(self, _owner.jt.log2(_inplace_saved_input(self, self)),
+               preserve_storage=True)
 
 
 _UNARY_INPLACE_APIS = {
     'neg_': _api_neg_,
     'reciprocal_': _api_reciprocal_,
     'rsqrt_': _api_rsqrt_,
+    'hardsigmoid_': _api_hardsigmoid_,
+    'hardswish_': _api_hardswish_,
+    'log2_': _api_log2_,
 }
 
 from .autograd_api import (

@@ -17,6 +17,7 @@
 // Kernels share the implementation here. Persistent cache storage is owned by
 // cudnn_wrapper.cc, so separately loaded JIT translation units share one bank
 // per device and teardown has one explicit owner.
+#include <algorithm>
 #include <cudnn.h>
 #include <cstring>
 #include <cstdint>
@@ -34,15 +35,22 @@ namespace jittor {
 enum ConvPlanKind { CONV_PLAN_FWD = 0, CONV_PLAN_BWD_DATA = 1, CONV_PLAN_BWD_FILTER = 2 };
 
 // All int64 so the struct has no padding: its bytes are the cache key.
+// Extents are 5 wide and spatial parameters 3 wide so one struct covers both
+// 2-D (rank 4) and 3-D (rank 5) convolutions; unused tail entries stay zero.
 struct ConvPlanRequest {
     int64 kind;
+    int64 spatial_dims;         // 2 or 3; tensor rank = spatial_dims + 2
     int64 dtype_x, dtype_w, dtype_y;
-    int64 xdim[4], xstride[4], wdim[4], wstride[4], ydim[4], ystride[4];
-    int64 pad[2], stride[2], dilation[2];
-    int64 allow_tf32;     // tensor-op numerics for fp32 operands
-    int64 benchmark;      // time the candidate plans instead of trusting heuristic order
-    int64 deterministic;  // require deterministic engines only
+    int64 xdim[5], xstride[5], wdim[5], wstride[5], ydim[5], ystride[5];
+    int64 pad[3], stride[3], dilation[3];
+    int64 allow_tf32;           // tensor-op numerics for fp32 operands
+    int64 benchmark;            // time the candidate plans instead of trusting heuristic order
+    int64 deterministic;        // require deterministic engines only
+    int64 workspace_ratio_bits; // float bit pattern of max_workspace_ratio
 };
+
+static_assert(sizeof(ConvPlanRequest) == sizeof(int64) * (9 + 6 * 5 + 3 * 3),
+              "ConvPlanRequest has padding; its bytes are the cache key");
 
 struct ConvPlanRequestHash {
     size_t operator()(const ConvPlanRequest& r) const {
@@ -106,6 +114,23 @@ inline void conv_plan_filter_strides(int64* s, const int* d, bool nhwc) {
     else      { s[0] = (int64)d[1]*d[2]*d[3]; s[1] = (int64)d[2]*d[3]; s[2] = d[3]; s[3] = 1; }
 }
 
+// Strides of a KCDHW filter stored as ocdhw (NCDHW) or odhwc (NDHWC).
+inline void conv_plan_filter_strides_3d(int64* s, const int* d, bool ndhwc) {
+    if (ndhwc) {
+        s[0] = (int64)d[1]*d[2]*d[3]*d[4];
+        s[1] = 1;
+        s[2] = (int64)d[3]*d[4]*d[1];
+        s[3] = (int64)d[4]*d[1];
+        s[4] = d[1];
+    } else {
+        s[0] = (int64)d[1]*d[2]*d[3]*d[4];
+        s[1] = (int64)d[2]*d[3]*d[4];
+        s[2] = (int64)d[3]*d[4];
+        s[3] = d[4];
+        s[4] = 1;
+    }
+}
+
 namespace conv_plan_detail {
 
 struct Desc {
@@ -122,11 +147,11 @@ struct Desc {
     void finalize() { if (ok) ok = cudnnBackendFinalize(d) == CUDNN_STATUS_SUCCESS; }
 };
 
-inline bool tensor(Desc& t, int64 uid, int64 dtype, const int64* dims, const int64* strides) {
+inline bool tensor(Desc& t, int64 uid, int64 dtype, int64 rank, const int64* dims, const int64* strides) {
     cudnnDataType_t dt = (cudnnDataType_t)dtype; int64 align = 16;
     t.set(CUDNN_ATTR_TENSOR_DATA_TYPE, CUDNN_TYPE_DATA_TYPE, 1, &dt);
-    t.set(CUDNN_ATTR_TENSOR_DIMENSIONS, CUDNN_TYPE_INT64, 4, dims);
-    t.set(CUDNN_ATTR_TENSOR_STRIDES, CUDNN_TYPE_INT64, 4, strides);
+    t.set(CUDNN_ATTR_TENSOR_DIMENSIONS, CUDNN_TYPE_INT64, rank, dims);
+    t.set(CUDNN_ATTR_TENSOR_STRIDES, CUDNN_TYPE_INT64, rank, strides);
     t.set(CUDNN_ATTR_TENSOR_UNIQUE_ID, CUDNN_TYPE_INT64, 1, &uid);
     t.set(CUDNN_ATTR_TENSOR_BYTE_ALIGNMENT, CUDNN_TYPE_INT64, 1, &align);
     t.finalize();
@@ -185,20 +210,23 @@ inline bool execute(cudnnBackendDescriptor_t plan, void* x, void* w, void* y, vo
 // cudnnFind path does.
 inline void build(const ConvPlanRequest& r, ConvPlanEntry& e, void* x, void* w, void* y) {
     e.valid = false;
+    const int64 nd = r.spatial_dims;
+    if (nd != 2 && nd != 3) return;
+    const int64 rank = nd + 2;
     bool fp32 = r.dtype_x == CUDNN_DATA_FLOAT;
     Desc X(CUDNN_BACKEND_TENSOR_DESCRIPTOR), W(CUDNN_BACKEND_TENSOR_DESCRIPTOR), Y(CUDNN_BACKEND_TENSOR_DESCRIPTOR);
-    if (!tensor(X, 1, r.dtype_x, r.xdim, r.xstride)) return;
-    if (!tensor(W, 2, r.dtype_w, r.wdim, r.wstride)) return;
-    if (!tensor(Y, 3, r.dtype_y, r.ydim, r.ystride)) return;
+    if (!tensor(X, 1, r.dtype_x, rank, r.xdim, r.xstride)) return;
+    if (!tensor(W, 2, r.dtype_w, rank, r.wdim, r.wstride)) return;
+    if (!tensor(Y, 3, r.dtype_y, rank, r.ydim, r.ystride)) return;
     Desc conv(CUDNN_BACKEND_CONVOLUTION_DESCRIPTOR);
-    cudnnDataType_t comp = CUDNN_DATA_FLOAT; cudnnConvolutionMode_t mode = CUDNN_CROSS_CORRELATION; int64 nd = 2;
+    cudnnDataType_t comp = CUDNN_DATA_FLOAT; cudnnConvolutionMode_t mode = CUDNN_CROSS_CORRELATION;
     conv.set(CUDNN_ATTR_CONVOLUTION_COMP_TYPE, CUDNN_TYPE_DATA_TYPE, 1, &comp);
     conv.set(CUDNN_ATTR_CONVOLUTION_CONV_MODE, CUDNN_TYPE_CONVOLUTION_MODE, 1, &mode);
     conv.set(CUDNN_ATTR_CONVOLUTION_SPATIAL_DIMS, CUDNN_TYPE_INT64, 1, &nd);
-    conv.set(CUDNN_ATTR_CONVOLUTION_PRE_PADDINGS, CUDNN_TYPE_INT64, 2, r.pad);
-    conv.set(CUDNN_ATTR_CONVOLUTION_POST_PADDINGS, CUDNN_TYPE_INT64, 2, r.pad);
-    conv.set(CUDNN_ATTR_CONVOLUTION_DILATIONS, CUDNN_TYPE_INT64, 2, r.dilation);
-    conv.set(CUDNN_ATTR_CONVOLUTION_FILTER_STRIDES, CUDNN_TYPE_INT64, 2, r.stride);
+    conv.set(CUDNN_ATTR_CONVOLUTION_PRE_PADDINGS, CUDNN_TYPE_INT64, nd, r.pad);
+    conv.set(CUDNN_ATTR_CONVOLUTION_POST_PADDINGS, CUDNN_TYPE_INT64, nd, r.pad);
+    conv.set(CUDNN_ATTR_CONVOLUTION_DILATIONS, CUDNN_TYPE_INT64, nd, r.dilation);
+    conv.set(CUDNN_ATTR_CONVOLUTION_FILTER_STRIDES, CUDNN_TYPE_INT64, nd, r.stride);
     conv.finalize();
     if (!conv.ok) return;
     cudnnBackendDescriptorType_t optype; cudnnBackendAttributeName_t ax, aw, ay, aconv, aalpha, abeta;
@@ -239,6 +267,21 @@ inline void build(const ConvPlanRequest& r, ConvPlanEntry& e, void* x, void* w, 
     struct Candidate { cudnnBackendDescriptor_t plan; int64 ws; };
     std::vector<Candidate> candidates;
     Candidate first_with_workspace{nullptr, 0};
+    // A search allocation counts towards the peak even if its plan loses.
+    // Scale scratch with the working set, leaving room for small GEMM plans
+    // and bounding speculative allocations on large devices. Keep the least
+    // expensive alternative if no engine fits this soft budget.
+    const auto elements = [rank](const int64* dim) {
+        int64 total = 1;
+        for (int64 i = 0; i < rank; i++) total *= dim[i];
+        return total;
+    };
+    const int64 operand_bytes = (elements(r.xdim) + elements(r.wdim) + elements(r.ydim))
+        * (fp32 ? 4 : 2);
+    const int64 search_budget = (nd == 3)
+        ? std::min<int64>(256 << 20, std::max<int64>(16 << 20, operand_bytes + (operand_bytes >> 2)))
+        : std::min<int64>(1024 << 20, std::max<int64>(16 << 20, 8 * operand_bytes));
+    Candidate smallest_over_budget{nullptr, 0};
     const auto singleton_axis = [&](int axis) {
         return r.xdim[axis] == 1 && r.wdim[axis] == 1 && r.ydim[axis] == 1;
     };
@@ -246,7 +289,7 @@ inline void build(const ConvPlanRequest& r, ConvPlanEntry& e, void* x, void* w, 
     // direct engine. The workspace and many transform launches dominate for
     // these small stencils. Prefer a workspace-free plan during heuristic
     // selection, keeping cuDNN's first usable plan if it needs scratch.
-    const bool prefer_no_workspace = !r.benchmark && r.kind == CONV_PLAN_FWD
+    const bool prefer_no_workspace = nd == 2 && !r.benchmark && r.kind == CONV_PLAN_FWD
         && fp32 && !r.allow_tf32 && (singleton_axis(2) || singleton_axis(3))
         && r.wdim[2] * r.wdim[3] <= 32;
     cudaStream_t stream = cuda_compute_stream(current_device());
@@ -285,6 +328,14 @@ inline void build(const ConvPlanRequest& r, ConvPlanEntry& e, void* x, void* w, 
             int64_t n = 0, ws = 0;
             if (cudnnBackendGetAttribute(plan.d, CUDNN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE, CUDNN_TYPE_INT64,
                     1, &n, &ws) != CUDNN_STATUS_SUCCESS || ws > limit) continue;
+            if (can_time && ws > search_budget) {
+                if (!smallest_over_budget.plan || ws < smallest_over_budget.ws) {
+                    if (smallest_over_budget.plan)
+                        cudnnBackendDestroyDescriptor(smallest_over_budget.plan);
+                    smallest_over_budget = {plan.release(), ws};
+                }
+                continue;
+            }
             if (prefer_no_workspace && ws > 0) {
                 if (!first_with_workspace.plan)
                     first_with_workspace = {plan.release(), ws};
@@ -294,6 +345,10 @@ inline void build(const ConvPlanRequest& r, ConvPlanEntry& e, void* x, void* w, 
         }
         for (auto c : cfgs) if (c) cudnnBackendDestroyDescriptor(c);
         if (!can_time && !candidates.empty()) break;
+    }
+    if (smallest_over_budget.plan) {
+        if (candidates.empty()) candidates.push_back(smallest_over_budget);
+        else cudnnBackendDestroyDescriptor(smallest_over_budget.plan);
     }
     if (first_with_workspace.plan) {
         if (candidates.empty()) candidates.push_back(first_with_workspace);
@@ -354,27 +409,8 @@ inline void build(const ConvPlanRequest& r, ConvPlanEntry& e, void* x, void* w, 
     between members is hashed with everything else, so an uninitialised gap
     would make the same configuration miss its own cache entry.
  */
-inline ConvPlanRequest conv_plan_request(
-        int64 kind,
-        cudnnDataType_t dtype_x, cudnnDataType_t dtype_w, cudnnDataType_t dtype_y,
-        const int dimX[4], const int strideX[4],
-        const int dimW[4], bool filter_is_nhwc,
-        const int dimY[4], const int strideY[4],
-        const int pad[2], const int conv_stride[2], const int dilation[2],
-        cudnnMathType_t math_type) {
-    ConvPlanRequest r;
-    memset(&r, 0, sizeof(r));
-    r.kind = kind;
-    r.dtype_x = dtype_x; r.dtype_w = dtype_w; r.dtype_y = dtype_y;
-    for (int i = 0; i < 4; i++) {
-        r.xdim[i] = dimX[i]; r.xstride[i] = strideX[i];
-        r.ydim[i] = dimY[i]; r.ystride[i] = strideY[i];
-        r.wdim[i] = dimW[i];
-    }
-    conv_plan_filter_strides(r.wstride, dimW, filter_is_nhwc);
-    r.pad[0] = pad[0]; r.pad[1] = pad[1];
-    r.stride[0] = conv_stride[0]; r.stride[1] = conv_stride[1];
-    r.dilation[0] = dilation[0]; r.dilation[1] = dilation[1];
+inline void conv_plan_fill_policy(
+        ConvPlanRequest& r, int64 kind, cudnnDataType_t dtype_x, cudnnMathType_t math_type) {
     // Tensor-op numerics for fp32 operands, and whether to time the
     // candidates: both belong in the key, because both change which plan the
     // build picks.
@@ -390,6 +426,63 @@ inline ConvPlanRequest conv_plan_request(
         && (dtype_x == CUDNN_DATA_HALF || dtype_x == CUDNN_DATA_BFLOAT16)
         && cudnn_capture_benchmark_enabled();
     r.benchmark = (!deterministic && (cudnn_benchmark != 0 || half_capture_fwd)) ? 1 : 0;
+    uint32_t ws_bits = 0;
+    float ws_ratio = max_workspace_ratio;
+    memcpy(&ws_bits, &ws_ratio, sizeof(ws_bits));
+    r.workspace_ratio_bits = ws_bits;
+}
+
+inline ConvPlanRequest conv_plan_request(
+        int64 kind,
+        cudnnDataType_t dtype_x, cudnnDataType_t dtype_w, cudnnDataType_t dtype_y,
+        const int dimX[4], const int strideX[4],
+        const int dimW[4], bool filter_is_nhwc,
+        const int dimY[4], const int strideY[4],
+        const int pad[2], const int conv_stride[2], const int dilation[2],
+        cudnnMathType_t math_type) {
+    ConvPlanRequest r;
+    memset(&r, 0, sizeof(r));
+    r.kind = kind;
+    r.spatial_dims = 2;
+    r.dtype_x = dtype_x; r.dtype_w = dtype_w; r.dtype_y = dtype_y;
+    for (int i = 0; i < 4; i++) {
+        r.xdim[i] = dimX[i]; r.xstride[i] = strideX[i];
+        r.ydim[i] = dimY[i]; r.ystride[i] = strideY[i];
+        r.wdim[i] = dimW[i];
+    }
+    conv_plan_filter_strides(r.wstride, dimW, filter_is_nhwc);
+    r.pad[0] = pad[0]; r.pad[1] = pad[1];
+    r.stride[0] = conv_stride[0]; r.stride[1] = conv_stride[1];
+    r.dilation[0] = dilation[0]; r.dilation[1] = dilation[1];
+    conv_plan_fill_policy(r, kind, dtype_x, math_type);
+    return r;
+}
+
+inline ConvPlanRequest conv_plan_request_3d(
+        int64 kind,
+        cudnnDataType_t dtype_x, cudnnDataType_t dtype_w, cudnnDataType_t dtype_y,
+        const int dimX[5], const int strideX[5],
+        const int dimW[5], bool filter_is_ndhwc,
+        const int dimY[5], const int strideY[5],
+        const int pad[3], const int conv_stride[3], const int dilation[3],
+        cudnnMathType_t math_type) {
+    ConvPlanRequest r;
+    memset(&r, 0, sizeof(r));
+    r.kind = kind;
+    r.spatial_dims = 3;
+    r.dtype_x = dtype_x; r.dtype_w = dtype_w; r.dtype_y = dtype_y;
+    for (int i = 0; i < 5; i++) {
+        r.xdim[i] = dimX[i]; r.xstride[i] = strideX[i];
+        r.ydim[i] = dimY[i]; r.ystride[i] = strideY[i];
+        r.wdim[i] = dimW[i];
+    }
+    conv_plan_filter_strides_3d(r.wstride, dimW, filter_is_ndhwc);
+    for (int i = 0; i < 3; i++) {
+        r.pad[i] = pad[i];
+        r.stride[i] = conv_stride[i];
+        r.dilation[i] = dilation[i];
+    }
+    conv_plan_fill_policy(r, kind, dtype_x, math_type);
     return r;
 }
 

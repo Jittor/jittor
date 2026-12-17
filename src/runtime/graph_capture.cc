@@ -449,7 +449,10 @@ void graph_bind_leaves(int64 graph, const vector<VarHolder*>& roots) {
         auto prefix = host_prefix_by_graph.find(graph);
         const bool boundary = prefix != host_prefix_by_graph.end()
             && prefix->second->boundaries.count(v);
-        if (v->is_finished() || !op || boundary) {
+        // A kept ArrayOp may already have placed its constant during warmup.
+        // Recording skips that producer. Pin its bytes even when the caller
+        // drops the kept graph immediately after binding (e.g. VJP seeds).
+        if (v->is_finished() || !op || boundary || (v->mem_ptr && op->is_op(op_ids::array()))) {
             leaves.vars.emplace_back(v);
             leaves.addresses.push_back(v->mem_ptr);
             continue;

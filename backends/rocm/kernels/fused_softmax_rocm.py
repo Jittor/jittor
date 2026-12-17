@@ -14,7 +14,16 @@ from jittor._runtime.step_capture import _remember_pure_code
 from .core.axis_gather import pending_axis
 from .softmax import _Softmax, _HEADER, softmax as _ordinary_softmax
 
+_DYNAMIC_HEADER = _HEADER + r'''
+template<int NRows, int NIn, int MaxRank>
+struct HipFusedSoftmaxMeta {
+    unsigned odim[NRows];
+    unsigned odiv[NRows];
+    long long st[NIn][MaxRank];
+};
+'''
 _FLOATS = ('float32', 'float16', 'bfloat16')
+
 _FLOAT_OPERANDS = _FLOATS + ('int32', 'int64')
 _ARITHMETIC = {'binary.add': '+', 'binary.subtract': '-',
                'binary.multiply': '*', 'binary.divide': '/'}
@@ -59,10 +68,12 @@ def _literal(value):
 
 
 class _Scores:
-    def __init__(self, shape):
+    def __init__(self, shape, dynamic=False):
         self.shape = shape
+        self.dynamic = dynamic
         self.inputs = []
         self.input_ids = {}
+        self.leaf_ranks = []
         self.lines = []
         self.work = 0
         self.indexed = False
@@ -74,6 +85,11 @@ class _Scores:
         if index is None:
             index = self.input_ids[value.id] = len(self.inputs)
             self.inputs.append(value)
+            self.leaf_ranks.append(len(value.shape))
+        if self.dynamic:
+            parts = [f'({c})*meta.st[{index}][{d}]' for d, c in enumerate(coords) if c != '0']
+            offset = '(' + ' + '.join(parts) + ')' if parts else '0'
+            return f'p{index}[{offset}]'
         # CodeOp packs arbitrary strided operands. Pending views recognized
         # below route directly to their base and avoid that extra copy.
         return f'p{index}[{_offset(coords, _strides(tuple(value.shape)))}]'
@@ -106,6 +122,9 @@ class _Scores:
         if op in ('clone', 'contiguous') and len(args) == 1 and shape == tuple(args[0].shape):
             return emit(args[0])
         if op == 'reshape' and len(args) == 1:
+            if self.dynamic:
+                self.valid = False
+                return '0'
             return emit(args[0], _reshape_coords(coords, shape, tuple(args[0].shape)))
         if op == 'transpose' and len(args) == 1:
             axes = tuple(value._producer_transpose_axes())
@@ -123,9 +142,14 @@ class _Scores:
                 strides = (0,) * pad + tuple(s if n != 1 else 0 for n, s in
                                              zip(src, source._storage_strides()))
                 if all(n == 1 or a == b for n, a, b in zip(shape, strides, value._storage_strides())):
+                    if self.dynamic:
+                        return emit(source, coords[pad:])
                     return emit(source, tuple(c if n != 1 else '0' for c, n in zip(coords[pad:], src)))
         if (op in ('strided_view', 'getitem') and len(args) == 1
                 and value._producer_is_view() and args[0]._storage_is_contiguous()):
+            if self.dynamic:
+                self.valid = False
+                return '0'
             source = args[0]
             # A pending view into a dense logical input can be addressed by
             # its physical index in that input (including transposes/slices).
@@ -159,6 +183,9 @@ class _Scores:
             self.work += int(value.numel() > 1)
             expr = f'{_TYPES[dt]}({emit(args[0])})'
         elif op == 'getitem':
+            if self.dynamic:
+                self.valid = False
+                return '0'
             axis = pending_axis(value, args)
             if axis is not None:
                 self.work += 1
@@ -301,8 +328,111 @@ CHECK(hipGetLastError() == hipSuccess);
 '''
 
 
+@lru_cache(maxsize=128)
+def _dynamic_source(ndim, max_items, leaf_ranks, lines, expression, zero):
+    ninputs = len(leaf_ranks)
+    max_rank = max(1, max(leaf_ranks))
+    meta_t = f'HipFusedSoftmaxMeta<{ndim - 1}, {ninputs}, {max_rank}>'
+    args = ', '.join(f'in{i}_type const* p{i}' for i in range(ninputs))
+    pointers = ', '.join(f'in{i}_p' for i in range(ninputs))
+    meta_init = [f'''{{
+    unsigned div = 1u;
+    for (int d = {ndim - 2}; d >= 0; --d) {{
+        unsigned dim = (unsigned)out0->shape[d];
+        meta.odim[d] = dim;
+        meta.odiv[d] = div;
+        div *= dim;
+    }}
+}}''']
+    for i, rank in enumerate(leaf_ranks):
+        if rank > 0:
+            meta_init.append(f'''{{
+    long long acc = 1LL;
+    for (int d = {rank - 1}; d >= 0; --d) {{
+        long long dim = in{i}->shape[d];
+        meta.st[{i}][d] = (dim == 1LL) ? 0LL : acc;
+        acc *= dim;
+    }}
+}}''')
+    prefix = '\n    '.join(
+        f'const unsigned r{d} = (row / meta.odiv[{d}]) % meta.odim[{d}];'
+        for d in range(ndim - 1))
+    body = '\n            '.join(lines)
+    meta_setup = '\n'.join(meta_init)
+    return f'''
+__global__ __launch_bounds__(256) static void hip_fused_row_softmax(
+        {args}, out0_type* output, unsigned width, unsigned rows, {meta_t} meta) {{
+    #pragma clang fp contract(off)
+    constexpr unsigned max_items = {max_items};
+    const unsigned group = warpSize;
+    const unsigned lane = threadIdx.x % group;
+    const unsigned items = (width + group - 1) / group;
+    const unsigned rows_per_block = 256 / group;
+    for (unsigned row = blockIdx.x * rows_per_block + threadIdx.x / group;
+         row < rows; row += gridDim.x * rows_per_block) {{
+    {prefix}
+    float values[max_items], maximum = -INFINITY;
+    #pragma unroll
+    for (unsigned i = 0; i < max_items; ++i) {{
+        if (i < items) {{
+            const unsigned col = lane + i * group;
+            float v = -INFINITY;
+            if (col < width) {{
+                {body}
+                v = float({expression});
+            }}
+            values[i] = v;
+            maximum = fmaxf(maximum, v);
+        }}
+    }}
+    maximum = hip_softmax_shift(__shfl(hip_softmax_group_max(maximum, group), 0, group), {int(zero)});
+    float sum = 0.f;
+    #pragma unroll
+    for (unsigned i = 0; i < max_items; ++i) {{
+        if (i < items) {{
+            values[i] = expf(values[i] - maximum);
+            sum += values[i];
+        }}
+    }}
+    const float inverse = hip_softmax_inverse(__shfl(hip_softmax_group_sum(sum, group), 0, group), {int(zero)});
+    #pragma unroll
+    for (unsigned i = 0; i < max_items; ++i) {{
+        if (i < items) {{
+            const unsigned col = lane + i * group;
+            if (col < width) output[uint64_t(row) * width + col] = out0_type(values[i] * inverse);
+        }}
+    }}
+    }}
+    return;
+}}
+const unsigned width = (unsigned)out0->shape[{ndim - 1}];
+const unsigned rows = (unsigned)(out0->num / width);
+{meta_t} meta{{}};
+{meta_setup}
+unsigned launch_blocks = (rows + 3u) / 4u;
+if (launch_blocks < 1u) launch_blocks = 1u;
+if (launch_blocks > 65535u) launch_blocks = 65535u;
+hip_fused_row_softmax<<<launch_blocks, 256>>>({pointers}, out0_p, width, rows, meta);
+CHECK(hipGetLastError() == hipSuccess);
+'''
+
+
 def _plan(x, zero):
     shape = tuple(x.shape)
+    dyn = _Scores(shape, dynamic=True)
+    dyn_coords = tuple(f'r{i}' for i in range(len(shape) - 1)) + ('col',)
+    dyn_expr = dyn.emit(x, dyn_coords)
+    if (dyn.valid and dyn.work and dyn.inputs and len(dyn.inputs) <= 12
+            and not any(t.placement_backend not in (-1, 3) or t.device_id not in (-1, x.device_id)
+                        for t in dyn.inputs)):
+        width = shape[-1]
+        bucket = 64
+        while bucket < width:
+            bucket <<= 1
+        max_items = (bucket + 31) // 32
+        return (dyn.inputs, False,
+                _dynamic_source(len(shape), max_items, tuple(dyn.leaf_ranks),
+                                tuple(dyn.lines), dyn_expr, bool(zero)))
     score = _Scores(shape)
     coords = tuple('0' if n == 1 else f'r{i}' for i, n in enumerate(shape[:-1])) + ('col',)
     expr = score.emit(x, coords)
@@ -319,7 +449,8 @@ def _plan(x, zero):
 
 def _launch(x, plan):
     inputs, indexed, source = plan
-    header = _HEADER + ('\n#include "ops/composite/index_bounds.h"\n' if indexed else '')
+    base = _DYNAMIC_HEADER if 'HipFusedSoftmaxMeta' in source else _HEADER
+    header = base + ('\n#include "ops/composite/index_bounds.h"\n' if indexed else '')
     return jt.code(x.shape, x.dtype, inputs, cuda_header=header, cuda_src=source, backend='rocm')
 
 

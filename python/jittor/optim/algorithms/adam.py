@@ -5,9 +5,31 @@ from ..._core.dtypes import dtype_name
 from ..._runtime.dispatch import dispatch_context, register_kernel, select_kernel
 
 from ..base import (
-    Optimizer, _effective_device, _grad_matches_param, _normalize_param_group,
-    _param_requires_grad, _state_buffer, _update_preserve_dtype,
+    Optimizer, _OPTIM_BATCH_UPDATE_VARS, _effective_device, _get_step_capture,
+    _grad_matches_param, _normalize_param_group, _param_requires_grad,
+    _state_buffer, _update_preserve_dtype,
 )
+
+_ORIG_UPDATE_PRESERVE_DTYPE = _update_preserve_dtype
+_ORIG_VAR_UPDATE = jt.core.Var.update
+_ORIG_VAR_OPTIMIZER_UPDATE = getattr(jt.core.Var, "_optimizer_update", None)
+
+
+def _native_adamw_writers_intact(active):
+    """True when canonical Var writers have not been patched, overridden, or subclassed."""
+    if (_update_preserve_dtype is not _ORIG_UPDATE_PRESERVE_DTYPE
+            or jt.core.Var.update is not _ORIG_VAR_UPDATE
+            or getattr(jt.core.Var, "_optimizer_update", None) is not _ORIG_VAR_OPTIMIZER_UPDATE):
+        return False
+    var_cls = jt.core.Var
+    for p, m, v, _, _ in active:
+        for t in (p, m, v):
+            if type(t) is not var_cls:
+                return False
+            d = getattr(t, "__dict__", None)
+            if d and ("update" in d or "_optimizer_update" in d):
+                return False
+    return True
 
 
 def _all_same_gpu_device(active):
@@ -95,6 +117,35 @@ register_kernel(
 from jittor.backends.cuda.kernels.optim import fused_adamw_cuda as _fused_adamw_cuda  # noqa: E402,F401
 
 
+def _dense_cpu_moments(grad, value, momentum, b0, b1):
+    """Fuse the FP32 moment passes for large contiguous CPU vectors."""
+    if (len(grad.shape) != 1 or grad.numel() < 262144
+            or not isinstance(b0, (int, float)) or not isinstance(b1, (int, float))
+            or not all(x.placement_backend == 0 and dtype_name(x.dtype) == "float32"
+                       and tuple(x.shape) == tuple(grad.shape) and x._storage_is_contiguous()
+                       for x in (grad, value, momentum))):
+        return False
+    mean, variance = jt.code(
+        [grad.shape] * 2, ["float32"] * 2, [grad, momentum, value],
+        data={"b0": b0, "b1": b1, "a0": 1 - b0, "a1": 1 - b1},
+        cpu_src="""
+            const float b0 = data["b0"], b1 = data["b1"];
+            const float a0 = data["a0"], a1 = data["a1"];
+            #pragma omp parallel for schedule(static)
+            for (int64_t i = 0; i < in0_shape0; ++i) {
+                const float g = in0_p[i];
+                // Round both summands separately, as in the unfused CPU path.
+                const volatile float m0 = b0 * in1_p[i], m1 = a0 * g;
+                const volatile float v0 = b1 * in2_p[i], v1 = a1 * (g * g);
+                out0_p[i] = m0 + m1;
+                out1_p[i] = v0 + v1;
+            }
+        """)
+    _update_preserve_dtype(momentum, mean)
+    _update_preserve_dtype(value, variance)
+    return True
+
+
 def adam_update(param, grad, value, momentum, *, lr, eps, weight_decay,
                 betas, step, decoupled_weight_decay=False, torch_math=False):
     """Shared Adam arithmetic; callers own gradient sourcing and step counters.
@@ -122,12 +173,13 @@ def adam_update(param, grad, value, momentum, *, lr, eps, weight_decay,
         # summands, so identical gradients/state round alike in both graphs.
         # These are lazy materialization boundaries, not a graph-wide sync.
         grad.stop_fuse()
-        old_m = (b0 * momentum).stop_fuse()
-        new_m = ((1 - b0) * grad).stop_fuse()
-        old_v = (b1 * value).stop_fuse()
-        new_v = ((1 - b1) * grad_sq).stop_fuse()
-        _update_preserve_dtype(momentum, old_m + new_m)
-        _update_preserve_dtype(value, old_v + new_v)
+        if not _dense_cpu_moments(grad, value, momentum, b0, b1):
+            old_m = (b0 * momentum).stop_fuse()
+            new_m = ((1 - b0) * grad).stop_fuse()
+            old_v = (b1 * value).stop_fuse()
+            new_v = ((1 - b1) * grad_sq).stop_fuse()
+            _update_preserve_dtype(momentum, old_m + new_m)
+            _update_preserve_dtype(value, old_v + new_v)
         momentum.stop_fuse()
         value.stop_fuse()
     else:
@@ -323,16 +375,56 @@ class AdamW(Optimizer):
                     ):
                         fused = candidate
             if fused is not None:
+                step_capture = _get_step_capture()
+                if (not step_capture.active() and not step_capture.tracing()
+                        and not isinstance(lr, jt.Var)
+                        and getattr(fused, "_builtin_cuda_fused_adamw_identity", None) is fused
+                        and _native_adamw_writers_intact(active)):
+                    eager_adamw = getattr(jt.core, "_try_cuda_eager_fused_adamw", None)
+                    if eager_adamw is not None:
+                        with jt.no_grad():
+                            if eager_adamw(active, float(lr), float(b0), float(b1),
+                                           float(weight_decay), float(eps)):
+                                for i in active_indices:
+                                    param_steps[i] += 1
+                                continue
                 updates = fused(
                     active, lr, b0, b1, weight_decay, eps)
-                for i, ((p, m, v, _, _), (new_p, new_m, new_v)) in zip(
-                        active_indices, zip(active, updates)):
-                    _update_preserve_dtype(p, new_p)
-                    _update_preserve_dtype(m, new_m)
-                    _update_preserve_dtype(v, new_v)
-                    param_steps[i] += 1
-                    if p.is_stop_grad():
-                        p.start_grad()
+                copied = False
+                # Providers may return single-pass iterators/generators; only
+                # attempt speculative batch writeback on concrete sequences
+                # when canonical Var writers are intact.
+                if (_native_adamw_writers_intact(active)
+                        and _OPTIM_BATCH_UPDATE_VARS is not None
+                        and type(updates) in (list, tuple)
+                        and len(updates) == len(active)):
+                    targets = []
+                    values = []
+                    valid = True
+                    for (p, m, v, _, _), triple in zip(active, updates):
+                        if type(triple) not in (list, tuple) or len(triple) != 3:
+                            valid = False
+                            break
+                        new_p, new_m, new_v = triple
+                        targets.append(p); values.append(new_p)
+                        targets.append(m); values.append(new_m)
+                        targets.append(v); values.append(new_v)
+                    if valid:
+                        copied = _OPTIM_BATCH_UPDATE_VARS(targets, values, jt.core.Var)
+                if copied:
+                    for i, (p, _, _, _, _) in zip(active_indices, active):
+                        param_steps[i] += 1
+                        if p.is_stop_grad():
+                            p.start_grad()
+                else:
+                    for i, ((p, m, v, _, _), (new_p, new_m, new_v)) in zip(
+                            active_indices, zip(active, updates)):
+                        _update_preserve_dtype(p, new_p)
+                        _update_preserve_dtype(m, new_m)
+                        _update_preserve_dtype(v, new_v)
+                        param_steps[i] += 1
+                        if p.is_stop_grad():
+                            p.start_grad()
                 continue
             for i in active_indices:
                 p = pg["params"][i]

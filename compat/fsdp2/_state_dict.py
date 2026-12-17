@@ -41,7 +41,12 @@ def _checkpoint_tensor(value, reference, *, preserve_dtype=False):
 
     g = get_install_context(jt).target_namespace
     backend, device = jt.core.dispatch_context([reference])
-    target = "{}:{}".format(backend, device) if backend == "cuda" else backend
+    if backend in ("cuda", "rocm"):
+        target = "cuda:{}".format(device)
+    elif backend == "acl":
+        target = "npu:{}".format(device)
+    else:
+        target = backend
     return g.tensor(value, dtype=value.dtype if preserve_dtype else reference.dtype, device=target).detach()
 
 
@@ -149,6 +154,46 @@ def _shard_optimizer_state_dict(module, state_dict):
     return {"state": result, "param_groups": state_dict["param_groups"]}
 
 
+def _checkpoint_value(value, reference):
+    shape = getattr(value, "_dtensor_global_shape", None)
+    if shape is None:
+        return _checkpoint_tensor(value, reference)
+    local = value.to_local()
+    mesh = value._dtensor_device_mesh
+    if mesh.size() > 1 and tuple(local.shape) != tuple(shape):
+        from jittor.distributed import all_gather
+        local = all_gather(local, group=mesh.get_group())
+        # Every rank must finish the gather, including ranks with no local
+        # overlap in a flat group. Otherwise lazy execution reorders NCCL.
+        local.sync()
+        # The caller may retain its source mapping through initialization.
+        # Evict the consumed input while preserving its logical device.
+        if value.placement_backend > 0:
+            value.migrate_to_cpu()
+    return _checkpoint_tensor(local.reshape(shape), reference)
+
+
+def _write_local_parameter(state, entry, full, *, from_host=False):
+    flat = common._flatten_var(full)
+    if state.true_fsdp_flat:
+        start, length = shard._flat_local_overlap(state, entry)
+        if not length:
+            return
+        offset = state.true_fsdp_rank * state.true_fsdp_flat_shard_numel + start - entry.flat_offset
+        target = common._slice_flat(state.true_fsdp_flat_shard, start, length)
+        source = common._slice_flat(flat, offset, length)
+    else:
+        target = entry.shard
+        padded = common._pad_flat(flat, entry.padded_numel)
+        source = common._slice_flat(padded, state.true_fsdp_rank * entry.shard_numel,
+                                    entry.shard_numel)
+    if from_host:
+        source = _checkpoint_tensor(source, target)
+    target.sync()
+    source.sync()
+    target._copy_into(source)
+
+
 def _load_full_state_dict(module, state_dict, strict=True, *, already_replicated=False):
     """Write a caller-broadcast FULL state dict to the existing local shards."""
     current = module.state_dict()
@@ -161,14 +206,11 @@ def _load_full_state_dict(module, state_dict, strict=True, *, already_replicated
     unexpected = set(state_dict) - set(current)
     if strict and (missing or unexpected):
         raise RuntimeError("FSDP state dict keys mismatch: missing={} unexpected={}".format(sorted(missing), sorted(unexpected)))
-    if missing and not strict:
-        state_dict = dict(_get_full_state_dict(module), **state_dict)
     consumed = set()
     for fsdp_module in shard._iter_fsdp_modules(module, recurse=True):
         state = getattr(fsdp_module, "_fsdp_state", None)
         if state is None or not getattr(state, "true_fsdp_initialized", False):
             continue
-        full_values = []
         for entry in state.true_fsdp_params:
             # State-dict hooks define the portable namespace. Resolve the key
             # through the exported mapping and the managed parameter identity;
@@ -180,9 +222,15 @@ def _load_full_state_dict(module, state_dict, strict=True, *, already_replicated
                 raise KeyError(
                     "missing exported FSDP parameter for state-dict entry: {}".format(entry.name))
             if key not in state_dict:
-                raise KeyError(
-                    "missing FSDP parameter in full state dict: {}".format(key))
-            full = _checkpoint_tensor(state_dict[key], entry.shard)
+                continue
+            value = state_dict[key]
+            # A replicated host tensor can be partitioned before transfer.
+            # DTensor inputs and rank-zero-only loads still need collective
+            # reconstruction in the original order on every rank.
+            from_host = (already_replicated and isinstance(value, jt.Var)
+                         and value.placement_backend == 0 and entry.shard.placement_backend > 0
+                         and getattr(value, "_dtensor_global_shape", None) is None)
+            full = value.detach() if from_host else _checkpoint_value(value, entry.shard)
             if tuple(full.shape) != tuple(entry.shape):
                 raise RuntimeError("FSDP checkpoint parameter shape mismatch: {}".format(key))
             # set_model_state_dict is authoritative on rank 0: torch's own
@@ -191,47 +239,22 @@ def _load_full_state_dict(module, state_dict, strict=True, *, already_replicated
             # non-zero ranks writing their stale local values into their shard.
             if common._world_size() > 1 and not already_replicated:
                 full = full.mpi_broadcast(0)
-            full_values.append(full)
+                full.sync()
+            with common._frontend_scope(state), jt.no_grad():
+                _write_local_parameter(state, entry, full, from_host=from_host)
+            del full
             consumed.add(key)
-
-        if getattr(state, "true_fsdp_flat", False):
-            if not full_values:
-                continue
-            flat = common._pad_flat(
-                jt.concat(
-                    [common._flatten_var(value) for value in full_values], dim=0),
-                state.true_fsdp_flat_padded_numel,
-            )
-            local = jt.Var.copy(common._slice_flat(
-                flat,
-                int(state.true_fsdp_rank) * int(state.true_fsdp_flat_shard_numel),
-                int(state.true_fsdp_flat_shard_numel),
-            )).stop_grad()
-            state.true_fsdp_flat_shard.update(local)
-            shard._refresh_flat_entry_shards(state)
-        else:
-            for entry, full in zip(state.true_fsdp_params, full_values):
-                padded = common._pad_flat(
-                    common._flatten_var(full), entry.padded_numel)
-                local = jt.Var.copy(common._slice_flat(
-                    padded,
-                    int(state.true_fsdp_rank) * int(entry.shard_numel),
-                    int(entry.shard_numel),
-                )).stop_grad()
-                entry.shard.update(local)
-
-        for entry in state.true_fsdp_params:
-            if getattr(entry, "requires_grad", True) and entry.shard.is_stop_grad():
-                entry.shard.start_grad()
-            object.__setattr__(entry.owner, entry.attr, entry.shard)
-            entry.full_param = None
         state.true_fsdp_unsharded = False
-    for key in set(current) & set(state_dict) - consumed:
+        shard._bind_parameter_aliases(state, "shard")
+        shard._release_full_params(state)
+    for key in current:
+        if key in consumed or key not in state_dict:
+            continue
         state, entry = shard._fsdp_param_entry(current[key])
         if state is not None and entry is not None:
             # Aliases of an owned parameter have already been loaded above.
             continue
-        value = _checkpoint_tensor(state_dict[key], current[key])
+        value = _checkpoint_value(state_dict[key], current[key])
         if tuple(value.shape) != tuple(current[key].shape):
             raise RuntimeError("FSDP checkpoint buffer shape mismatch: {}".format(key))
         current[key].assign(value)

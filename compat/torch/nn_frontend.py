@@ -57,10 +57,23 @@ def module_setattr(module, name, value):
 #: The native module call (`src/bindings/pyjt/py_module_call.h`), once the
 #: nn installer has bound it: the same scope and dispatch, without the frames.
 _NATIVE_CALL = None
+_SET_MODULE_CALL_BYPASS = None
 _GLOBAL_HOOKS_ACTIVE = False
 _region_scope_lock = Lock()
 _region_scope_count = 0
 _region_dispatch = None
+
+
+def _sync_module_call_bypass():
+    setter = _SET_MODULE_CALL_BYPASS
+    if setter is not None:
+        setter(bool(_GLOBAL_HOOKS_ACTIVE or _region_scope_count > 0))
+
+
+def set_global_hooks_active(active):
+    global _GLOBAL_HOOKS_ACTIVE
+    _GLOBAL_HOOKS_ACTIVE = bool(active)
+    _sync_module_call_bypass()
 
 
 def module_call(module, *args, **kwargs):
@@ -93,6 +106,7 @@ def module_replay_scope(replay):
             _region_dispatch = original, dispatch
             _NATIVE_CALL = dispatch
         _region_scope_count += 1
+        _sync_module_call_bypass()
     token = _module_regions.set(replay)
     try:
         yield
@@ -105,6 +119,7 @@ def module_replay_scope(replay):
                 if _NATIVE_CALL is dispatch:
                     _NATIVE_CALL = original
                 _region_dispatch = None
+            _sync_module_call_bypass()
 
 
 def module_init(module, *args, **kwargs):

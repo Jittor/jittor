@@ -1,5 +1,4 @@
-from ._code import code_with_attributes
-from ._attributes import attribute_program, code_program, runner_for_alias
+from ._attributes import attribute_program, code_program
 import jittor as jt
 
 

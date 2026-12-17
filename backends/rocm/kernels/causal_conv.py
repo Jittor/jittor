@@ -3,6 +3,7 @@ from functools import lru_cache
 
 import jittor as jt
 from jittor._core.dtypes import dtype_name
+from jittor._runtime.amp_context import torch_autocast_active
 from jittor._runtime.core_api import _output_requires_grad, _stop_grad_outputs
 
 
@@ -13,7 +14,7 @@ def supported(x, state, weight, bias, activation):
     if dtype not in ('bfloat16', 'float16', 'float32'):
         return False
     if (state.dtype != x.dtype or weight.dtype != x.dtype or activation not in (None, 'silu')
-            or jt.flags.amp_reg or _output_requires_grad(x, state, weight, bias)):
+            or (jt.flags.amp_reg and not torch_autocast_active()) or _output_requires_grad(x, state, weight, bias)):
         return False
     if x.ndim != 3 or x.shape[-1] != 1 or state.ndim != 3 or weight.ndim != 2:
         return False

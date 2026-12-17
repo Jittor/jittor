@@ -2,8 +2,6 @@
 
 import collections as _collections
 from jittor_core import Var
-from jittor._core.dtypes import dtype_name as _jittor_dtype_name
-from .. import _arg_policy
 from .._runtime.dispatch import backend_op, select_kernel
 
 _BACKEND_ORDER = backend_op("order")

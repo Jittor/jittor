@@ -46,6 +46,54 @@ struct FusedOpContext {
 // nothing ever freed.
 EXTERN_LIB jit_cache_map<shared_ptr<FusedOpContext>> jit_fused_ops;
 
+struct FusedKernelHeader {
+    uint8_t on_accelerator = 0;
+    uint8_t cuda_math_tag = 0;
+    uint8_t use_int64_t = 0;
+    uint8_t use_nvrtc_flag = 0;
+    uint8_t loop_opt_tag = 0;
+    uint8_t pad0 = 0;
+    uint16_t n_ops = 0;
+    uint16_t n_vars = 0;
+    uint16_t pad1 = 0;
+    uint32_t n_edges = 0;
+    bool operator==(const FusedKernelHeader& o) const noexcept {
+        return std::memcmp(this, &o, sizeof(FusedKernelHeader)) == 0;
+    }
+};
+
+struct PackedOpKey {
+    uint8_t kind = 0;   // 1=unary, 2=binary, 3=ternary, 4=broadcast_to, 5=reduce, 6=array_scalar, 7=contiguous, 8=fuse_transpose, 9=index, 10=safe_clip
+    uint8_t dim = 0;
+    uint8_t flags = 0;
+    uint8_t pad = 0;
+    uint16_t op_ns = 0;
+    uint16_t dt0 = 0;
+    uint16_t dt1 = 0;
+    uint16_t dt2 = 0;
+    uint16_t dt3 = 0;
+    uint16_t pad2 = 0;
+    uint32_t mask0 = 0;
+    uint32_t mask1 = 0;
+    uint32_t mask2 = 0;
+};
+
+struct CachedSegmentKernel {
+    FusedKernelHeader hdr;
+    vector<PackedOpKey> ops;
+    vector<uint8_t> var_ranks;
+    // Non-owning weak reference to the FusedOpContext managed by `jit_fused_ops`:
+    // zero extra lifetime extension, zero GPU VRAM retention, auto-invalidates on eviction.
+    std::weak_ptr<FusedOpContext> ctx_weak;
+    size_t approx_bytes = 0;
+
+    size_t compute_approx_bytes() const noexcept {
+        return sizeof(CachedSegmentKernel) + 64u
+            + (ops.capacity() ? ops.capacity() * sizeof(PackedOpKey) + 32u : 0u)
+            + (var_ranks.capacity() ? var_ranks.capacity() * sizeof(uint8_t) + 32u : 0u);
+    }
+};
+
 struct FusedOp final : Op {
     vector<Op*> ops;
     // Stable numbering owned by this fusion across load/update, relay and
@@ -66,7 +114,7 @@ struct FusedOp final : Op {
     // as this op exists, so an eviction cannot free the context underneath a
     // running kernel; it is null when the context is not the cache's --
     // src/tests/test_op_relay.cc puts one on the stack.
-    FusedOpContext* context;
+    FusedOpContext* context = nullptr;
     shared_ptr<FusedOpContext> context_owner;
     // Bit k: this run reads `vars[k]` for the last time, so its CUDA kernel
     // loads it evict-first (StreamLoadPass) and it does not push out of the
@@ -169,8 +217,18 @@ struct FusedOp final : Op {
 
     int get_node_id(Node* node);
     int has(Node* node);
+    bool indices_valid = false;
+    bool edges_valid = false;
     void update_ops();
     void update_ops_and_edges();
+    void ensure_indices();
+    bool load_from_wire(const ExecPlan& plan, const CachedSegmentWire& wire);
+    bool try_resolve_cached_kernel(
+        BackendId seg_backend, bool uniform_backend, BackendId requested_backend,
+        CachedExecPlan* cached_plan, size_t rid, const CachedSegmentWire* wire);
+    void store_resolved_kernel(
+        BackendId seg_backend, bool uniform_backend, BackendId requested_backend,
+        CachedExecPlan* cached_plan, size_t rid, const CachedSegmentWire* wire);
     TensorPlacement graph_placement() const override {
         // Compiler copies borrow the constituent graph but intentionally do
         // not copy Node edges. Their placement must still match the segment.

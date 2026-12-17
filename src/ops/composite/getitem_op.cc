@@ -328,6 +328,37 @@ void GetitemOp::infer_shape() {
         }
     }
     
+    if (storage_view) {
+        // Assign PyTorch-compatible unsqueeze strides to inserted None axes:
+        // stride = in->storage_stride(cur_dim) * in_shape[cur_dim] if cur_dim < nin else 1.
+        int cur_dim = 0, out_idx = 0;
+        for (int vid = 0; vid < vs.n; ++vid) {
+            const auto& s = vs.slices[vid];
+            if (s.is_none()) {
+                if (out_idx < (int)storage_steps.size()) {
+                    storage_steps[out_idx] = (cur_dim < nin)
+                        ? (in->storage_stride(cur_dim) * in_shape[cur_dim])
+                        : 1;
+                }
+                out_idx++;
+            } else if (s.is_ellipsis()) {
+                int remain_slice = vs.n - vid - 1;
+                for (int k = vid + 1; k < vs.n; ++k)
+                    if (vs.slices[k].is_none()) remain_slice--;
+                int ell_sz = (nin - cur_dim) - remain_slice;
+                if (ell_sz > 0) {
+                    cur_dim += ell_sz;
+                    out_idx += ell_sz;
+                }
+            } else if (s.is_int()) {
+                cur_dim++;
+            } else if (s.is_slice()) {
+                cur_dim++;
+                out_idx++;
+            }
+        }
+    }
+
     // A strided view has to carry its strides, and the packed NanoVector holds
     // 64 bits: slicing dim 2 of a `[1, 3, 28, 288, 1024]` video tensor (what the
     // H3 VAE decodes into) needs 80, and the overflow check rejects that rather

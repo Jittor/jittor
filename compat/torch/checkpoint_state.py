@@ -8,6 +8,7 @@ from collections.abc import Mapping
 import warnings
 
 import jittor as jt
+from jittor._core.dtypes import dtype_name
 
 from .context import get_install_context
 from .. import fsdp_hooks
@@ -236,12 +237,78 @@ def get_model_state_dict(model, *, submodules=None, options=None):
     return result
 
 
+_STATE_BATCH_BYTES = 64 * 1024 * 1024
+
+
+def _state_batches(state):
+    # Keep the pickle, receive buffers and deserialized copy bounded by one
+    # batch (or a single large tensor), even for multi-gigabyte checkpoints.
+    batch = {}
+    size = 0
+    for key, value in state.items():
+        batch[key] = _map_tree(value, _offload_to_cpu)
+        if isinstance(value, jt.Var):
+            size += value.numel() * value.element_size()
+        if size >= _STATE_BATCH_BYTES:
+            yield batch
+            batch, size = {}, 0
+    if batch:
+        yield batch
+
+
+def _tensor_manifest(state):
+    """Describe dense model weights without serializing tensor payloads."""
+    manifest = []
+    for key, value in state.items():
+        if (not isinstance(key, str) or not isinstance(value, jt.Var)
+                or getattr(value, "_dtensor_global_shape", None) is not None):
+            return None
+        dtype = dtype_name(value.dtype)
+        if dtype not in ("float16", "bfloat16", "float32", "float64",
+                         "uint8", "int32", "int64", "bool"):
+            return None
+        manifest.append((key, tuple(value.shape), dtype))
+    return manifest
+
+
+def _broadcast_tensor_state(state, manifest, source):
+    """Stream one tensor at a time through the rank-local NCCL device."""
+    from jittor.distributed import broadcast
+    from jittor.distributed.process_group import _nccl_comm_device_scope
+
+    result = {}
+    with jt.no_grad(), _nccl_comm_device_scope():
+        device = jt.current_device()
+        for key, shape, dtype in manifest:
+            if source:
+                tensor = state[key].detach().cuda(device).contiguous()
+            else:
+                tensor = _torch().empty(shape, dtype=getattr(_torch(), dtype), device=f"cuda:{device}")
+            # Materialize on every rank before issuing the next collective.
+            # The result owns host storage even when the input was on CPU.
+            result[key] = _offload_to_cpu(broadcast(tensor, src=0))
+    return result
+
+
 def _broadcast_state(state, options):
     dist = _torch().distributed
     if options.broadcast_from_rank0 and dist.is_initialized():
-        payload = [state]
-        dist.broadcast_object_list(payload, src=0)
-        return payload[0]
+        if dist.get_world_size() > 1 and dist.get_backend() == "nccl":
+            source = dist.get_rank() == 0
+            description = [_tensor_manifest(state) if source else None]
+            dist.broadcast_object_list(description, src=0)
+            if description[0] is not None:
+                return _broadcast_tensor_state(state, description[0], source)
+        # CUDA device ordinals are rank local. Never unpickle the source
+        # rank's CUDA storage on the receiving process.
+        batches = _state_batches(state) if dist.get_rank() == 0 else iter(())
+        result = {}
+        while True:
+            payload = [next(batches, None)]
+            dist.broadcast_object_list(payload, src=0)
+            if payload[0] is None:
+                return result
+            result.update(payload[0])
     return state
 
 
@@ -260,7 +327,9 @@ def set_model_state_dict(model, state_dict, *, options=None):
         state = expanded
     provider = _fsdp(model)
     if provider is not None and options.full_state_dict:
-        provider._load_full_state_dict(model, state, strict=options.strict)
+        provider._load_full_state_dict(
+            model, state, strict=options.strict,
+            already_replicated=options.broadcast_from_rank0)
         return None
     loader = model.load_state_dict
     if getattr(loader, "__func__", None) is jt.Module.load_state_dict:

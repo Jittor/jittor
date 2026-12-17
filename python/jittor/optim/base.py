@@ -16,7 +16,6 @@ from jittor._runtime.dispatch import dispatch_context
 import jittor as jt
 import numpy as np
 import warnings
-from copy import deepcopy
 
 
 _NATIVE_DISPATCH_CONTEXT = dispatch_context
@@ -42,7 +41,7 @@ def _param_requires_grad(p):
     return bool(p.requires_grad)
 
 #: Group-dict keys that are not per-parameter state buffers.
-_NON_STATE_KEYS = frozenset(("params", "_adagrad_steps"))
+_NON_STATE_KEYS = frozenset(("params", "param_steps", "_adagrad_steps"))
 _EMPTY_FROZENSET = frozenset()
 
 # Lazily cached submodules to avoid per-step import overhead while preserving
@@ -118,6 +117,8 @@ def _realign_state_buffers(param_groups):
         for key, buffers in group.items():
             if key in _NON_STATE_KEYS or type(buffers) is not list or len(buffers) != n_params:
                 continue
+            if key == "grads" and all(g is None for g in buffers):
+                continue
             if state_lists is None:
                 state_lists = [buffers]
             else:
@@ -132,6 +133,12 @@ def _realign_state_buffers(param_groups):
         for i, param in enumerate(params):
             if not isinstance(param, var_type):
                 continue
+            # Frozen leaves have no update to run. Leave dormant state where
+            # it was until the leaf is unfrozen or receives an explicit grad.
+            if not _param_requires_grad(param) and getattr(param, "_torch_grad", None) is None:
+                grads = group.get("grads")
+                if not grads or i >= len(grads) or grads[i] is None:
+                    continue
             p_backend = param.placement_backend
             p_device = param.device_id
             target = None

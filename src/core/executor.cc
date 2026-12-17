@@ -665,6 +665,30 @@ static void resolve_dynamic_inputs(Executor& executor, const vector<Var*>& roots
 // to the end, as does anything no segment names.
 static void schedule_hold_release(ExecPlan& plan) {
     const int n = plan.queue.size();
+    if (plan.cached_plan && (int)plan.cached_plan->release_after_begin.size() == n + 1) {
+        const auto& beg = plan.cached_plan->release_after_begin;
+        const auto& flat = plan.cached_plan->release_after_flat;
+        plan.release_after.resize(n);
+        plan.release_bytes.assign(n, 0);
+        for (int rid = 0; rid < n; ++rid) {
+            const int b = beg[rid];
+            const int e = beg[rid + 1];
+            auto& dst = plan.release_after[rid];
+            if (b < e) {
+                dst.assign(flat.begin() + b, flat.begin() + e);
+                int64 rbytes = 0;
+                for (int k = b; k < e; ++k) {
+                    Var* v = plan.all_vars[flat[k]];
+                    if (!v->holder && (v->is_stop_grad()
+                            || !v->flag(VarFlags::_needed_by_backward)
+                            || v->liveness.backward.count() <= plan.batch_hold_per_var))
+                        rbytes += v->size;
+                }
+                plan.release_bytes[rid] = rbytes;
+            }
+        }
+        return;
+    }
     vector<int>& last_use = plan.scratch.last_use;
     last_use.assign(plan.all_vars.size(), -1);
     // A var's batch index is its position in `all_vars`; one that is not of

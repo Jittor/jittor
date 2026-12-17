@@ -33,7 +33,6 @@ from ..gradient_task import (
 from ...diagnostics import EXPECTED, swallowed
 from ...transaction import set_env, set_flag
 from ... import collectives as _collectives
-from ... import fsdp_hooks as _fsdp_hooks
 from jittor.distributed.store import (
     FileStore,
     PrefixStore,
@@ -161,6 +160,8 @@ def _bootstrap_native_distributed(rank, world_size, backend=None, store=None, *,
     world_size = int(world_size)
     local_world_size = int(os.environ.get(
         "LOCAL_WORLD_SIZE", os.environ.get("RAY_LOCAL_WORLD_SIZE", world_size)))
+    local_world_size = _process_group._local_world_size(
+        int(os.environ.get("LOCAL_RANK", 0)), local_world_size, world_size)
     rootinfo = os.environ.get("JT_NCCL_ROOTINFO_FILE", "").strip()
     # Derived even when a store is in hand. The store carries the *world*
     # communicator's unique id, but `nccl_create_process_group` exchanges every
@@ -458,19 +459,21 @@ def _native_all_gather_object(object_list, obj, group=None):
         received = [bytearray(int(length)) for length in lengths]
         for offset in range(0, max_length, chunk_bytes):
             width = min(chunk_bytes, max_length - offset)
-            encoded = np.zeros((width,), dtype=np.int32)
-            chunk = payload[offset:offset + width]
-            if chunk:
-                encoded[:len(chunk)] = np.frombuffer(chunk, dtype=np.uint8).astype(np.int32)
+            # Pack four bytes per word. Only the final word needs padding,
+            # even for an odd chunk size or unequal payload lengths.
+            words = (width + 3) // 4
+            encoded = np.zeros(words, dtype=np.int32)
+            chunk = memoryview(payload)[offset:offset + width]
+            encoded.view(np.uint8)[:len(chunk)] = np.frombuffer(chunk, dtype=np.uint8)
             gathered = np.asarray(
                 _native_all_gather_flat(jt.array(encoded), group=group).numpy(),
                 dtype=np.int32,
-            ).reshape(size, width)
+            ).reshape(size, words).view(np.uint8)
             for rank, length in enumerate(lengths):
                 count = min(width, max(0, int(length) - offset))
                 if count:
                     received[rank][offset:offset + count] = gathered[
-                        rank, :count].astype(np.uint8).tobytes()
+                        rank, :count].tobytes()
     for rank, length in enumerate(lengths):
         object_list[rank] = pickle.loads(received[rank])
     return None
@@ -531,10 +534,7 @@ def _init_process_group(*args, **kwargs):
         )
     backend = kwargs.get("backend", args[0] if args else None)
     backend_name = str(backend).lower() if backend is not None else None
-    gloo_requested = (
-        backend_name is not None
-        and any(tok.strip() in ("gloo", "cpu:gloo") for tok in backend_name.split(","))
-    )
+    gloo_requested = _process_group._is_gloo_request(backend_name)
     if gloo_requested and not _native_distributed_active():
         _process_group.init_process_group(
             backend="gloo",

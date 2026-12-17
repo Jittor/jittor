@@ -2357,171 +2357,6 @@ def lt_linear_cuda(x, weight, bias):
     return result
 
 
-_GEMV_M1_HEADER = r"""
-#include <cuda_fp16.h>
-#include <cuda_bf16.h>
-#include <stdint.h>
-
-template <bool IS_BF16>
-__device__ __forceinline__ void jt_gemv_unpack2(uint32_t pair, float& a, float& b) {
-    if constexpr (IS_BF16) {
-        __nv_bfloat162 v = *reinterpret_cast<const __nv_bfloat162*>(&pair);
-        float2 f = __bfloat1622float2(v);
-        a = f.x;
-        b = f.y;
-    } else {
-        __half2 v = *reinterpret_cast<const __half2*>(&pair);
-        float2 f = __half22float2(v);
-        a = f.x;
-        b = f.y;
-    }
-}
-
-template <bool IS_BF16>
-__device__ __forceinline__ uint16_t jt_gemv_pack1(float v) {
-    if constexpr (IS_BF16) {
-        __nv_bfloat16 b = __float2bfloat16_rn(v);
-        return *reinterpret_cast<const uint16_t*>(&b);
-    } else {
-        __half h = __float2half_rn(v);
-        return *reinterpret_cast<const uint16_t*>(&h);
-    }
-}
-
-template <bool IS_BF16, int K8>
-__global__ __launch_bounds__(128) static void jt_lt_gemv_m1_16f(
-        const uint4* __restrict__ x,
-        const uint4* __restrict__ w,
-        uint16_t* __restrict__ out,
-        int64_t cout) {
-    constexpr int kIters = (K8 + 31) / 32;
-    const int warp_id = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    // Cache this lane's slice of the input vector once in registers (or L1 for very wide K).
-    constexpr bool kRegX = (kIters <= 8);
-    uint4 x_reg[kRegX ? kIters : 1];
-    if constexpr (kRegX) {
-        #pragma unroll
-        for (int it = 0; it < kIters; ++it) {
-            const int idx = lane + it * 32;
-            if (idx < K8) x_reg[it] = __ldg(x + idx);
-        }
-    }
-    const int64_t total_groups = (int64_t)gridDim.x * 4;
-    for (int64_t g = (int64_t)blockIdx.x * 4 + warp_id; ; g += total_groups) {
-        const int64_t row0 = g * 4;
-        if (row0 >= cout) break;
-        if (row0 + 3 < cout) {
-            const uint4* __restrict__ w0 = w + (row0 + 0) * (int64_t)K8;
-            const uint4* __restrict__ w1 = w + (row0 + 1) * (int64_t)K8;
-            const uint4* __restrict__ w2 = w + (row0 + 2) * (int64_t)K8;
-            const uint4* __restrict__ w3 = w + (row0 + 3) * (int64_t)K8;
-            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-            #pragma unroll 4
-            for (int it = 0; it < kIters; ++it) {
-                const int idx = lane + it * 32;
-                if (idx >= K8) break;
-                uint4 av = kRegX ? x_reg[it] : __ldg(x + idx);
-                // Streaming loads bypass L1 / evict-first in L2 so large LM-head weights
-                // never evict hot activations or the input vector.
-                uint4 b0 = __ldcs(w0 + idx);
-                uint4 b1 = __ldcs(w1 + idx);
-                uint4 b2 = __ldcs(w2 + idx);
-                uint4 b3 = __ldcs(w3 + idx);
-                float a0, a1, a2, a3, a4, a5, a6, a7;
-                jt_gemv_unpack2<IS_BF16>(av.x, a0, a1);
-                jt_gemv_unpack2<IS_BF16>(av.y, a2, a3);
-                jt_gemv_unpack2<IS_BF16>(av.z, a4, a5);
-                jt_gemv_unpack2<IS_BF16>(av.w, a6, a7);
-                auto mac4 = [&](const uint4& bv, float& acc) {
-                    float t0, t1, t2, t3, t4, t5, t6, t7;
-                    jt_gemv_unpack2<IS_BF16>(bv.x, t0, t1);
-                    jt_gemv_unpack2<IS_BF16>(bv.y, t2, t3);
-                    jt_gemv_unpack2<IS_BF16>(bv.z, t4, t5);
-                    jt_gemv_unpack2<IS_BF16>(bv.w, t6, t7);
-                    acc = fmaf(a0, t0, acc); acc = fmaf(a1, t1, acc);
-                    acc = fmaf(a2, t2, acc); acc = fmaf(a3, t3, acc);
-                    acc = fmaf(a4, t4, acc); acc = fmaf(a5, t5, acc);
-                    acc = fmaf(a6, t6, acc); acc = fmaf(a7, t7, acc);
-                };
-                mac4(b0, acc0);
-                mac4(b1, acc1);
-                mac4(b2, acc2);
-                mac4(b3, acc3);
-            }
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                acc0 += __shfl_down_sync(0xffffffffu, acc0, off);
-                acc1 += __shfl_down_sync(0xffffffffu, acc1, off);
-                acc2 += __shfl_down_sync(0xffffffffu, acc2, off);
-                acc3 += __shfl_down_sync(0xffffffffu, acc3, off);
-            }
-            if (lane == 0) {
-                uint16_t p0 = jt_gemv_pack1<IS_BF16>(acc0);
-                uint16_t p1 = jt_gemv_pack1<IS_BF16>(acc1);
-                uint16_t p2 = jt_gemv_pack1<IS_BF16>(acc2);
-                uint16_t p3 = jt_gemv_pack1<IS_BF16>(acc3);
-                uint2 packed = make_uint2(
-                    (uint32_t)p0 | ((uint32_t)p1 << 16),
-                    (uint32_t)p2 | ((uint32_t)p3 << 16));
-                reinterpret_cast<uint2*>(out)[g] = packed;
-            }
-        } else {
-            for (int64_t r = row0; r < cout; ++r) {
-                const uint4* __restrict__ wr = w + r * (int64_t)K8;
-                float acc = 0.0f;
-                for (int it = 0; it < kIters; ++it) {
-                    const int idx = lane + it * 32;
-                    if (idx >= K8) break;
-                    uint4 av = kRegX ? x_reg[it] : __ldg(x + idx);
-                    uint4 bv = __ldcs(wr + idx);
-                    float a0, a1, a2, a3, a4, a5, a6, a7;
-                    float t0, t1, t2, t3, t4, t5, t6, t7;
-                    jt_gemv_unpack2<IS_BF16>(av.x, a0, a1);
-                    jt_gemv_unpack2<IS_BF16>(av.y, a2, a3);
-                    jt_gemv_unpack2<IS_BF16>(av.z, a4, a5);
-                    jt_gemv_unpack2<IS_BF16>(av.w, a6, a7);
-                    jt_gemv_unpack2<IS_BF16>(bv.x, t0, t1);
-                    jt_gemv_unpack2<IS_BF16>(bv.y, t2, t3);
-                    jt_gemv_unpack2<IS_BF16>(bv.z, t4, t5);
-                    jt_gemv_unpack2<IS_BF16>(bv.w, t6, t7);
-                    acc = fmaf(a0, t0, acc); acc = fmaf(a1, t1, acc);
-                    acc = fmaf(a2, t2, acc); acc = fmaf(a3, t3, acc);
-                    acc = fmaf(a4, t4, acc); acc = fmaf(a5, t5, acc);
-                    acc = fmaf(a6, t6, acc); acc = fmaf(a7, t7, acc);
-                }
-                #pragma unroll
-                for (int off = 16; off > 0; off >>= 1)
-                    acc += __shfl_down_sync(0xffffffffu, acc, off);
-                if (lane == 0) out[r] = jt_gemv_pack1<IS_BF16>(acc);
-            }
-        }
-    }
-}
-"""
-
-
-@functools.lru_cache(maxsize=64)
-def _gemv_m1_source(cin, cout, dtype):
-    is_bf16 = "true" if dtype == "bfloat16" else "false"
-    k8 = cin // 8
-    blocks = min((cout + 15) // 16, 2048)
-    return f"""
-    if ((((reinterpret_cast<uintptr_t>(in0_p) | reinterpret_cast<uintptr_t>(in1_p)) & 15u) == 0)
-            && ((reinterpret_cast<uintptr_t>(out0_p) & 7u) == 0)) {{
-        jt_lt_gemv_m1_16f<{is_bf16}, {k8}><<<{blocks}, 128, 0, cudaStreamPerThread>>>(
-            reinterpret_cast<const uint4*>(in0_p),
-            reinterpret_cast<const uint4*>(in1_p),
-            reinterpret_cast<uint16_t*>(out0_p),
-            (int64_t){cout});
-        return;
-    }}
-    jittor::cuda_fast_gemv_16f(
-        in0_p, in1_p, out0_p, 1, {cout}, {cin}, {1 if dtype == "bfloat16" else 0},
-        0, (void*)cudaStreamPerThread);
-"""
-
-
 @functools.lru_cache(maxsize=64)
 def _strided_row_mul_source(shape, strides):
     cols = int(shape[-1])
@@ -2625,19 +2460,17 @@ def lt_linear_capture_cuda(x, weight):
         return None
     rows = _rows_of(x)
     cout, cin = map(int, weight.shape)
-    if rows == 1 and cout >= 16384 and 512 <= cin <= 4096 and (cin % 8) == 0:
-        if not _on_the_device(x, weight) or any(
-                not value._storage_is_contiguous() or value._storage_offset() % 8
-                for value in (x, weight)):
-            return None
-        from jittor._runtime.step_capture import _remember_pure_code
-        shape = list(x.shape[:-1]) + [cout]
-        source = _gemv_m1_source(cin, cout, dtype)
-        return _remember_pure_code(
-            jt.code(shape, x.dtype, [x, weight],
-                    cuda_header=_HEADER + _GEMV_M1_HEADER, cuda_src=source))
+    # Small-batch M=1..4 BF16/FP16 GEMVs are handled identically in eager and
+    # capture by precompiled k_gemv_16f_mw in cublas_matmul_op.cc -> gemm_sdpa.cu.
+    # Bias-free BF16 projections with 8 <= rows <= 16384 and cout >= 1024 share
+    # cublas_matmul_op.cc's short_gemm tuning so eager and capture select the
+    # exact same cuBLASLt plan while still offering fused activation epilogues.
     product = rows * cin * cout
-    if rows < 16 or min(cin, cout) < 128 or product < (1 << 25):
+    use_shared_bf16_short_gemm = (
+        dtype == "bfloat16" and 8 <= rows <= 16384 and cout >= 1024
+    )
+    min_rows = 8 if use_shared_bf16_short_gemm else 16
+    if rows < min_rows or min(cin, cout) < 128 or product < (1 << 25):
         return None
     if not _on_the_device(x, weight) or any(
             not value._storage_is_contiguous() or value._storage_offset() % 8
@@ -2650,10 +2483,14 @@ def lt_linear_capture_cuda(x, weight):
     from jittor.nn.functional.activation import offer_activation
 
     shape = list(x.shape[:-1]) + [cout]
-    source = _gemm_source("fwd", rows, cin, cout, dtype, capture_tuning=True,
-                          bf16_inference=True)
-    result = _remember_pure_code(
-        jt.code(shape, x.dtype, [x, weight], cuda_header=_BIASLESS_HEADER, cuda_src=source))
+    mm = _get_cublas_matmul()
+    if use_shared_bf16_short_gemm and mm is not None:
+        result = mm(x, weight, False, True, False)
+    else:
+        source = _gemm_source("fwd", rows, cin, cout, dtype, capture_tuning=True,
+                              bf16_inference=True)
+        result = _remember_pure_code(
+            jt.code(shape, x.dtype, [x, weight], cuda_header=_BIASLESS_HEADER, cuda_src=source))
 
     def _build_act(act, _x=x, _w=weight, _shape=shape, _rows=rows,
                    _cin=cin, _cout=cout, _dtype=dtype):
@@ -2864,6 +2701,15 @@ def _get_cublas_matmul():
     return fn
 
 
+def clear_gated_weight_cache():
+    """Release redundant projections at explicit allocator trim boundaries."""
+    global _GATED_PACKED_BYTES, _EAGER_PACK_CHECK_COUNT, _EAGER_CACHED_FREE_BYTES
+    _GATED_WEIGHT_CACHE.clear()
+    _GATED_PACKED_BYTES = 0
+    _EAGER_PACK_CHECK_COUNT = 0
+    _EAGER_CACHED_FREE_BYTES = 0
+
+
 def _lookup_or_pack_gate_up_eager(w_gate, w_up):
     """Lookup packed ``[w_gate; w_up]`` or pack lazily once in eager inference."""
     global _GATED_PACKED_BYTES, _EAGER_PACK_CHECK_COUNT, _EAGER_CACHED_FREE_BYTES
@@ -2885,7 +2731,11 @@ def _lookup_or_pack_gate_up_eager(w_gate, w_up):
     if _EAGER_PACK_CHECK_COUNT == 0 or _EAGER_CACHED_FREE_BYTES < need_bytes * 2 + _GATED_MIN_FREE_BYTES:
         _EAGER_CACHED_FREE_BYTES = _cuda_free_bytes()
     _EAGER_PACK_CHECK_COUNT = (_EAGER_PACK_CHECK_COUNT + 1) & 31
+    # A speculative pack duplicates two live matrices. Leave most of the
+    # available headroom for activations and other processes on this device.
     if _EAGER_CACHED_FREE_BYTES < need_bytes * 2 + _GATED_MIN_FREE_BYTES:
+        return None
+    if (_GATED_PACKED_BYTES + need_bytes) * 8 > _EAGER_CACHED_FREE_BYTES + _GATED_PACKED_BYTES:
         return None
     with jt.no_grad():
         packed = jt.concat([w_gate, w_up], dim=0).stop_grad()

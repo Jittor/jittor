@@ -3,6 +3,7 @@ from functools import lru_cache
 
 import jittor as jt
 from jittor._core.dtypes import dtype_name
+from jittor._runtime.amp_context import torch_autocast_active
 from jittor._runtime.core_api import _output_requires_grad, _stop_grad_outputs
 
 
@@ -15,7 +16,7 @@ _DTYPES = frozenset(('float16', 'bfloat16', 'float32',
 
 def _supported(x, dim):
     return (isinstance(x, jt.Var) and dtype_name(x.dtype) in _DTYPES
-            and not jt.flags.amp_reg and 0 <= dim < max(1, x.ndim)
+            and (not jt.flags.amp_reg or torch_autocast_active()) and 0 <= dim < max(1, x.ndim)
             and x.numel() <= 2147483647
             and all(n >= 0 for n in x.shape))
 

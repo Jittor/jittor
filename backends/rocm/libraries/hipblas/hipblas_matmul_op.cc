@@ -317,7 +317,8 @@ void HipblasMatmulOp::run() {
 #ifdef HAS_ROCM_HIPBLASLT
         // Training already has a separate row-batch policy and different
         // producer/consumer locality from the isolated BF16 timing trials.
-        if (a->dtype() == ns_bfloat16 && c->is_stop_grad() && !c->flag(VarFlags::_graph_freed)
+        if (a->dtype() == ns_bfloat16 && c->dtype() == ns_bfloat16
+                && c->is_stop_grad() && !c->flag(VarFlags::_graph_freed)
                 && a->is_contiguous() && b->is_contiguous()) {
             auto stream = static_cast<hipStream_t>(backend_ops(BackendId::Rocm).compute_stream(device));
             if (try_hipblaslt_bf16_gemm(device, stream, left, right, layout.columns, layout.rows,

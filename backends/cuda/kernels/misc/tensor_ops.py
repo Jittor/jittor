@@ -398,35 +398,35 @@ def _stack_no_grad_cuda_fast(xs, dim, cpu_source=None):
             return _stop_grad_outputs(jt.ternary(jt.index(out_shape, dim) == 0, first, second))
     dense = [x if x._storage_is_contiguous() else x.contiguous() for x in xs]
     flat_inputs = dense if len(base_shape) == 1 else [x.reshape([-1]) for x in dense]
-    key = (n, suffix, cpu_source)
+    key = (n, cpu_source)
     sources = _STACK_SOURCES.get(key)
     if sources is None:
         if len(_STACK_SOURCES) >= 256:
             _STACK_SOURCES.clear()
-        sources = _STACK_SOURCES[key] = _stack_sources(n, suffix, cpu_source)
+        sources = _STACK_SOURCES[key] = _stack_sources(n, cpu_source)
     cuda_src, cpu_src = sources
     return _stop_grad_outputs(jt.code(
         [input_total * n], base_dtype, flat_inputs,
-        cuda_src=cuda_src, cpu_src=cpu_src).reshape(out_shape))
+        cuda_src=cuda_src, cpu_src=cpu_src,
+        data={"suffix": int(suffix)}).reshape(out_shape))
 
 
-# (n, suffix, cpu_source) -> (cuda_src, cpu_src) of the stack kernel. Both are
-# fixed by the key, and building them was string work on every stack. `suffix`
-# follows the input shape, so the table is emptied when it grows large.
+# (n, cpu_source) -> (cuda_src, cpu_src) of the stack kernel. `suffix` is
+# passed at runtime via CodeOp `data["suffix"]` so varying sequence lengths do
+# not recompile a new kernel per shape.
 _STACK_SOURCES = {}
 
 
-def _stack_sources(n, suffix, cpu_source):
+def _stack_sources(n, cpu_source):
     write_lines = "\n".join(
         f"            @out(base_out + {i} * suffix + rem) = @in{i}(iid);"
         for i in range(n)
     )
     cuda_src = f"""
-    __global__ void stack_kernel(@ARGS_DEF) {{
+    __global__ void stack_kernel(@ARGS_DEF, index_t suffix) {{
         @PRECALC
         index_t tid = blockIdx.x * blockDim.x + threadIdx.x;
         index_t step = blockDim.x * gridDim.x;
-        const index_t suffix = {suffix};
         for (index_t iid = tid; iid < in0_shape0; iid += step) {{
             index_t prefix = iid / suffix;
             index_t rem = iid - prefix * suffix;
@@ -434,12 +434,13 @@ def _stack_sources(n, suffix, cpu_source):
 {write_lines}
         }}
     }}
+    const index_t suffix = (index_t)data["suffix"];
     int block = 256;
     int grid = (in0_shape0 + block - 1) / block;
     if (grid > 65535) grid = 65535;
-    stack_kernel<<<grid, block>>>(@ARGS);
+    stack_kernel<<<grid, block>>>(@ARGS, suffix);
     """
-    cpu_src = cpu_source(suffix, n, write_lines) if cpu_source is not None else ""
+    cpu_src = cpu_source(n, write_lines) if cpu_source is not None else ""
     return cuda_src, cpu_src
 
 

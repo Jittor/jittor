@@ -4,6 +4,7 @@ from functools import lru_cache
 
 import jittor as jt
 from jittor._core.dtypes import dtype_name
+from jittor._runtime.amp_context import torch_autocast_active
 from jittor._runtime.core_api import _output_requires_grad, _stop_grad_outputs
 
 
@@ -17,7 +18,7 @@ def supported(query, key, value, g, beta, initial_state, *,
         args += (initial_state,)
     if (not all(isinstance(arg, jt.Var) for arg in args)
             or not all(dtype_name(arg.dtype) in _FLOAT_DTYPES for arg in args)
-            or jt.flags.amp_reg or _output_requires_grad(*args)
+            or (jt.flags.amp_reg and not torch_autocast_active()) or _output_requires_grad(*args)
             or type(output_final_state) is not bool
             or type(use_qk_l2norm_in_kernel) is not bool):
         return False
@@ -266,3 +267,124 @@ def gated_delta_decode(query, key, value, g, beta, initial_state, *,
                      cuda_header=_HEADER, cuda_src=source,
                      backend="rocm")
     return _stop_grad_outputs(output), None
+
+
+def supports_chunk(query, key, value, g, beta, chunk_size=64, initial_state=None,
+                   output_final_state=False, use_qk_l2norm_in_kernel=False, **kwargs):
+    if any(k != "cu_seqlens" or v is not None for k, v in kwargs.items()):
+        return False
+    args = (query, key, value, g, beta)
+    if initial_state is not None:
+        args += (initial_state,)
+    if (not all(isinstance(arg, jt.Var) for arg in args)
+            or not all(dtype_name(arg.dtype) in _FLOAT_DTYPES for arg in args)
+            or (jt.flags.amp_reg and not torch_autocast_active())
+            or type(chunk_size) is not int or not (1 <= chunk_size <= 64)
+            or type(output_final_state) is not bool
+            or type(use_qk_l2norm_in_kernel) is not bool):
+        return False
+    if query.ndim != 4 or tuple(key.shape) != tuple(query.shape) or value.ndim != 4:
+        return False
+    batch, seq_len, heads, k_dim = query.shape
+    v_dim = value.shape[-1]
+    if (batch <= 0 or seq_len <= 0 or heads <= 0 or k_dim <= 0 or v_dim <= 0
+            or tuple(value.shape) != (batch, seq_len, heads, v_dim)
+            or tuple(g.shape) != (batch, seq_len, heads)
+            or tuple(beta.shape) != (batch, seq_len, heads)):
+        return False
+    return (initial_state is None
+            or tuple(initial_state.shape) == (batch, heads, k_dim, v_dim))
+
+
+def _l2norm_fp32(x, eps=1e-6):
+    x = x.float32()
+    inv = jt.rsqrt((x * x).sum(dim=-1, keepdims=True) + eps)
+    return x * inv
+
+
+def chunk_gated_delta_rule(query, key, value, g, beta, chunk_size=64,
+                           initial_state=None, output_final_state=False,
+                           use_qk_l2norm_in_kernel=False, **kwargs):
+    from .triangular import unit_lower_triangular_inverse
+
+    initial_dtype = query.dtype
+    if use_qk_l2norm_in_kernel:
+        query = _l2norm_fp32(query, eps=1e-6)
+        key = _l2norm_fp32(key, eps=1e-6)
+    query = query.transpose(1, 2).contiguous().float32()
+    key = key.transpose(1, 2).contiguous().float32()
+    value = value.transpose(1, 2).contiguous().float32()
+    beta = beta.transpose(1, 2).contiguous().float32()
+    g = g.transpose(1, 2).contiguous().float32()
+
+    batch_size, num_heads, sequence_length, k_head_dim = key.shape
+    v_head_dim = value.shape[-1]
+    pad_size = (chunk_size - sequence_length % chunk_size) % chunk_size
+    if pad_size:
+        z_k = jt.zeros((batch_size, num_heads, pad_size, k_head_dim), dtype="float32")
+        z_v = jt.zeros((batch_size, num_heads, pad_size, v_head_dim), dtype="float32")
+        z_s = jt.zeros((batch_size, num_heads, pad_size), dtype="float32")
+        query = jt.concat([query, z_k], dim=2)
+        key = jt.concat([key, z_k], dim=2)
+        value = jt.concat([value, z_v], dim=2)
+        beta = jt.concat([beta, z_s], dim=2)
+        g = jt.concat([g, z_s], dim=2)
+    total_sequence_length = sequence_length + pad_size
+    n_chunks = total_sequence_length // chunk_size
+
+    scale = k_head_dim ** -0.5
+    query = query * scale
+    v_beta = value * beta.unsqueeze(-1)
+    k_beta = key * beta.unsqueeze(-1)
+
+    query = query.reshape(batch_size, num_heads, n_chunks, chunk_size, k_head_dim)
+    key = key.reshape(batch_size, num_heads, n_chunks, chunk_size, k_head_dim)
+    value = value.reshape(batch_size, num_heads, n_chunks, chunk_size, v_head_dim)
+    k_beta = k_beta.reshape(batch_size, num_heads, n_chunks, chunk_size, k_head_dim)
+    v_beta = v_beta.reshape(batch_size, num_heads, n_chunks, chunk_size, v_head_dim)
+    g = g.reshape(batch_size, num_heads, n_chunks, chunk_size)
+
+    g = jt.cumsum(g, dim=-1)
+    decay_mask = jt.tril(jt.exp(jt.tril(g.unsqueeze(-1) - g.unsqueeze(-2))))
+    attn = -jt.tril(jt.matmul(k_beta, key.transpose(-1, -2)) * decay_mask, -1)
+    attn = unit_lower_triangular_inverse(attn)
+    value = jt.matmul(attn, v_beta)
+    k_cumdecay = jt.matmul(attn, k_beta * jt.exp(g).unsqueeze(-1))
+
+    if initial_state is None:
+        last_recurrent_state = jt.zeros(
+            (batch_size, num_heads, k_head_dim, v_head_dim), dtype="float32"
+        )
+    else:
+        last_recurrent_state = initial_state.float32()
+
+    outs = []
+    for i in range(n_chunks):
+        q_i = query[:, :, i]
+        k_i = key[:, :, i]
+        v_i = value[:, :, i]
+        g_i = g[:, :, i]
+        dm_i = decay_mask[:, :, i]
+        kc_i = k_cumdecay[:, :, i]
+        attn_i = jt.matmul(q_i, k_i.transpose(-1, -2)) * dm_i
+        v_prime = jt.matmul(kc_i, last_recurrent_state)
+        v_new = v_i - v_prime
+        attn_inter = jt.matmul(q_i * jt.exp(g_i).unsqueeze(-1), last_recurrent_state)
+        outs.append(attn_inter + jt.matmul(attn_i, v_new))
+        g_last = g_i[:, :, -1]
+        last_recurrent_state = (
+            last_recurrent_state * jt.exp(g_last).unsqueeze(-1).unsqueeze(-1)
+            + jt.matmul(
+                (k_i * jt.exp(g_last.unsqueeze(-1) - g_i).unsqueeze(-1)).transpose(-1, -2),
+                v_new,
+            )
+        )
+
+    core_attn_out = jt.stack(outs, dim=2)
+    core_attn_out = core_attn_out.reshape(batch_size, num_heads, total_sequence_length, v_head_dim)
+    if pad_size:
+        core_attn_out = core_attn_out[:, :, :sequence_length]
+    core_attn_out = core_attn_out.transpose(1, 2).contiguous().cast(initial_dtype)
+    if not output_final_state:
+        last_recurrent_state = None
+    return core_attn_out, last_recurrent_state

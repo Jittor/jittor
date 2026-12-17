@@ -1,4 +1,7 @@
 #include "bindings/pyjt/fast/py_fast_internal.h"
+#ifdef IS_ROCM
+#include <hip/hip_runtime.h>
+#endif
 
 namespace jittor {
 using namespace compat_fast_detail;
@@ -9,6 +12,90 @@ bool pending_cuda_code_is(VarHolder* value, const string& source, const string& 
     if (var->is_finished() || !op || !op->is_op(get_op_id("code"))) return false;
     const auto* code = static_cast<const CodeOp*>(op);
     return code->cuda_src == source && code->cuda_header == header;
+}
+
+bool pending_cuda_code_data_eq(VarHolder* value, const string& key, int64 expected) {
+    auto* var = value->var;
+    auto* op = var->input();
+    if (var->is_finished() || !op || !op->is_op(get_op_id("code"))) return false;
+    const auto* code = static_cast<const CodeOp*>(op);
+    auto it = code->data.find(key);
+    return it != code->data.end() && it->second == expected;
+}
+
+PyObject* rocm_device_properties(int device) {
+#ifdef IS_ROCM
+    int count = 0;
+    if (hipGetDeviceCount(&count) != hipSuccess || device < 0 || device >= count) {
+        Py_RETURN_NONE;
+    }
+    hipDeviceProp_t prop{};
+    if (hipGetDeviceProperties(&prop, device) != hipSuccess) {
+        Py_RETURN_NONE;
+    }
+    int warp_size = prop.warpSize;
+    int shared_per_block = static_cast<int>(prop.sharedMemPerBlock);
+    int l2_cache_size = prop.l2CacheSize;
+    int sm_count = prop.multiProcessorCount;
+    int regs_per_mp = 0;
+    int attr_val = 0;
+    if (hipDeviceGetAttribute(&attr_val, hipDeviceAttributeWarpSize, device) == hipSuccess
+            && (attr_val == 32 || attr_val == 64)) {
+        warp_size = attr_val;
+    }
+    if (hipDeviceGetAttribute(&attr_val, hipDeviceAttributeMaxSharedMemoryPerBlock, device) == hipSuccess
+            && attr_val > 0) {
+        shared_per_block = attr_val;
+    }
+    if (hipDeviceGetAttribute(&attr_val, hipDeviceAttributeL2CacheSize, device) == hipSuccess
+            && attr_val > 0) {
+        l2_cache_size = attr_val;
+    }
+    if (hipDeviceGetAttribute(&attr_val, hipDeviceAttributeMultiprocessorCount, device) == hipSuccess
+            && attr_val > 0) {
+        sm_count = attr_val;
+    }
+    if (hipDeviceGetAttribute(&attr_val, hipDeviceAttributeMaxRegistersPerMultiprocessor, device) == hipSuccess
+            && attr_val > 0) {
+        regs_per_mp = attr_val;
+    }
+    PyObjHolder out(PyDict_New());
+    if (!out.obj) return nullptr;
+    auto set_str = [&](const char* k, const char* v) -> bool {
+        PyObjHolder val(PyUnicode_FromString(v ? v : ""));
+        return val.obj && PyDict_SetItemString(out.obj, k, val.obj) == 0;
+    };
+    auto set_i64 = [&](const char* k, long long v) -> bool {
+        PyObjHolder val(PyLong_FromLongLong(v));
+        return val.obj && PyDict_SetItemString(out.obj, k, val.obj) == 0;
+    };
+    auto set_u64 = [&](const char* k, unsigned long long v) -> bool {
+        PyObjHolder val(PyLong_FromUnsignedLongLong(v));
+        return val.obj && PyDict_SetItemString(out.obj, k, val.obj) == 0;
+    };
+    if (!set_str("name", prop.name)
+            || !set_str("gcn_arch_name", prop.gcnArchName)
+            || !set_i64("major", prop.major)
+            || !set_i64("minor", prop.minor)
+            || !set_u64("total_memory", static_cast<unsigned long long>(prop.totalGlobalMem))
+            || !set_i64("multi_processor_count", sm_count)
+            || !set_i64("warp_size", warp_size)
+            || !set_i64("shared_memory_per_block", shared_per_block)
+            || !set_u64("shared_memory_per_multiprocessor",
+                        static_cast<unsigned long long>(prop.maxSharedMemoryPerMultiProcessor))
+            || !set_i64("l2_cache_size", l2_cache_size)
+            || !set_i64("max_threads_per_block", prop.maxThreadsPerBlock)
+            || !set_i64("max_threads_per_multi_processor", prop.maxThreadsPerMultiProcessor)
+            || !set_i64("regs_per_multiprocessor", regs_per_mp)
+            || !set_i64("is_integrated", prop.integrated)
+            || !set_i64("is_multi_gpu_board", prop.isMultiGpuBoard)) {
+        return nullptr;
+    }
+    return out.release();
+#else
+    (void)device;
+    Py_RETURN_NONE;
+#endif
 }
 
 static double decode_ieee_fp16(uint16_t h) {
@@ -1414,9 +1501,147 @@ PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
 #endif
 }
 
+// Avoid executing user code while deciding whether a subtype check suffices.
+static bool may_proxy_class(PyTypeObject* type) {
+    static PyObject* key = PyUnicode_InternFromString("__class__");
+    static auto* builtin = _PyType_Lookup(&PyBaseObject_Type, key);
+    if (_PyType_Lookup(type, key) != builtin) return true;
+    auto* getattro = type->tp_getattro;
+    if (getattro == PyObject_GenericGetAttr
+            || getattro == PyjtVarHolder.ht_type.tp_getattro
+            || getattro == PyType_Type.tp_getattro
+            || getattro == PyModule_Type.tp_getattro
+            || getattro == PyMethod_Type.tp_getattro)
+        return false;
+    return true;
+}
+
+// Filter a single live attribute dictionary. Keep the outer traversal lazy:
+// a caller may replace children and parameters between generator yields.
+PyObject* module_attr_pairs(PyObject* attrs, PyObject* cls) {
+    if (!PyDict_CheckExact(attrs)) Py_RETURN_NONE;
+    PyObjHolder pairs(PyList_New(0));
+    Py_ssize_t pos = 0;
+    PyObject *key, *value;
+    const auto size = PyDict_GET_SIZE(attrs);
+    // For a plain class, isinstance only needs a subtype check unless
+    // __class__ can differ from the actual type. Keep the full protocol
+    // for proxies, user descriptors and custom metaclasses.
+    auto* plain = Py_TYPE(cls) == &PyType_Type ? reinterpret_cast<PyTypeObject*>(cls) : nullptr;
+    while (PyDict_Next(attrs, &pos, &key, &value)) {
+        if (plain) {
+            if (PyObject_TypeCheck(value, plain)) {
+                PyObjHolder pair(PyTuple_Pack(2, key, value));
+                if (!pair.obj || PyList_Append(pairs.obj, pair.obj) < 0) return nullptr;
+                continue;
+            }
+            if (!may_proxy_class(Py_TYPE(value))) continue;
+        }
+        // __class__ proxies may execute Python during isinstance.
+        Py_INCREF(key);
+        Py_INCREF(value);
+        PyObjHolder name(key), item(value);
+        int matches = PyObject_IsInstance(value, cls);
+        if (matches < 0) return nullptr;
+        if (PyDict_GET_SIZE(attrs) != size) {
+            PyErr_SetString(PyExc_RuntimeError, "dictionary changed size during iteration");
+            return nullptr;
+        }
+        if (matches) {
+            PyObjHolder pair(PyTuple_Pack(2, key, value));
+            if (PyList_Append(pairs.obj, pair.obj) < 0) return nullptr;
+        }
+    }
+    return pairs.release();
+}
+
+// Check the live tree without invoking user code. Only skip repeated mode
+// assignments when every visited module uses the stock training protocol.
+bool module_training_matches(PyObject* root, PyObject* mode, PyObject* module_cls,
+                             PyObject* methods, PyObject* setters, PyObject* seq_dfs) {
+    if (!PyType_Check(module_cls) || !PyDict_CheckExact(methods)
+            || !PyTuple_CheckExact(setters) || !PyBool_Check(mode)) return false;
+    auto* base = reinterpret_cast<PyTypeObject*>(module_cls);
+    static PyObject* flag = PyUnicode_InternFromString("is_train");
+    static PyObject* dfs = PyUnicode_InternFromString("dfs");
+    static PyObject* layers = PyUnicode_InternFromString("layers");
+    static PyObject* setter = PyUnicode_InternFromString("__setattr__");
+    static PyObject* values = PyUnicode_InternFromString("_values");
+    std::unordered_map<PyTypeObject*, bool> types;
+    std::unordered_set<PyObject*> seen;
+    std::unordered_set<PyObject*> non_module;
+    PyObjHolder non_module_refs(PyList_New(0));
+    if (!non_module_refs.obj) {
+        PyErr_Clear();
+        return false;
+    }
+    vector<PyObject*> todo{root};
+    while (!todo.empty()) {
+        auto* mod = todo.back();
+        todo.pop_back();
+        auto* type = Py_TYPE(mod);
+        auto** ptr = _PyObject_GetDictPtr(mod);
+        if (!ptr || !*ptr || !PyDict_CheckExact(*ptr)) return false;
+        auto* attrs = *ptr;
+        if (PyDict_GetItem(attrs, flag) != mode) return false;
+        if (!seen.insert(mod).second) continue;
+        auto known = types.find(type);
+        if (known == types.end()) {
+            if (_PyType_Lookup(type, flag) || _PyType_Lookup(type, layers)) return false;
+            auto* set = _PyType_Lookup(type, setter);
+            bool allowed = false;
+            for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(setters); ++i)
+                allowed |= set == PyTuple_GET_ITEM(setters, i);
+            if (!allowed) return false;
+            Py_ssize_t pos = 0;
+            PyObject *key, *value;
+            while (PyDict_Next(methods, &pos, &key, &value)) {
+                auto* impl = _PyType_Lookup(type, key);
+                if (impl != value && !(key == dfs && impl == seq_dfs)) return false;
+            }
+            known = types.emplace(type, _PyType_Lookup(type, dfs) == seq_dfs).first;
+        }
+        auto* items = attrs;
+        if (known->second) {
+            items = PyDict_GetItem(attrs, layers);
+            if (!items || (!PyDict_CheckExact(items) && Py_TYPE(items) != &PyODict_Type)
+                    || PyDict_GetItem(items, flag)) return false;
+        }
+        auto* mapping = PyDict_GetItem(attrs, values);
+        if (mapping && (!PyDict_Check(mapping) || PyDict_GetItem(mapping, flag))) return false;
+        Py_ssize_t pos = 0;
+        PyObject *key, *value;
+        while (PyDict_Next(methods, &pos, &key, &value))
+            if (PyDict_GetItem(attrs, key)) return false;
+        pos = 0;
+        const auto items_size = PyDict_GET_SIZE(items);
+        while (PyDict_Next(items, &pos, &key, &value)) {
+            if (PyObject_TypeCheck(value, base)) todo.push_back(value);
+            else if (may_proxy_class(Py_TYPE(value))) {
+                if (PyWeakref_CheckProxy(value)) return false;
+                if (non_module.find(value) != non_module.end()) continue;
+                Py_INCREF(value);
+                PyObjHolder hold(value);
+                int matches = PyObject_IsInstance(value, module_cls);
+                if (matches < 0) {
+                    PyErr_Clear();
+                    return false;
+                }
+                if (matches != 0 || PyDict_GET_SIZE(items) != items_size) return false;
+                if (PyList_Append(non_module_refs.obj, value) < 0) {
+                    PyErr_Clear();
+                    return false;
+                }
+                non_module.insert(value);
+            }
+        }
+    }
+    return true;
+}
+
 PyObject* try_collect_module_params(PyObject* root, bool recurse,
     PyObject* module_cls, PyObject* module_dfs, PyObject* seq_dfs,
-    PyObject* default_roles, PyObject* default_attrs, PyObject* leaf_reg) {
+    PyObject* default_roles, PyObject* default_attrs, PyObject* leaf_reg, PyObject* dict_attrs) {
     if (!PyType_Check(module_cls) || !module_dfs || !default_roles || !default_attrs)
         Py_RETURN_NONE;
     auto* module_type = reinterpret_cast<PyTypeObject*>(module_cls);
@@ -1461,9 +1686,9 @@ PyObject* try_collect_module_params(PyObject* root, bool recurse,
 
         PyTypeObject* mtype = Py_TYPE(mod);
         if (Py_TYPE(mtype)->tp_getattro != PyType_Type.tp_getattro) Py_RETURN_NONE;
-        if (_PyType_Lookup(mtype, k_var_roles) != default_roles
-                || _PyType_Lookup(mtype, k_var_attrs) != default_attrs)
-            Py_RETURN_NONE;
+        if (_PyType_Lookup(mtype, k_var_roles) != default_roles) Py_RETURN_NONE;
+        auto* attrs_fn = _PyType_Lookup(mtype, k_var_attrs);
+        if (attrs_fn != default_attrs && attrs_fn != dict_attrs) Py_RETURN_NONE;
         PyObject* dfs_fn = _PyType_Lookup(mtype, k_dfs);
         const bool is_mod_dfs = (dfs_fn == module_dfs);
         const bool is_seq_dfs = (!is_mod_dfs && seq_dfs && seq_dfs != Py_None && dfs_fn == seq_dfs);
@@ -1473,6 +1698,15 @@ PyObject* try_collect_module_params(PyObject* root, bool recurse,
         if (!dptr || !*dptr || !PyDict_CheckExact(*dptr)) Py_RETURN_NONE;
         PyObject* d = *dptr;
 
+        // An empty parameter dictionary has no direct Vars. Check its live
+        // storage every time and delegate populated mappings to their owner.
+        if (attrs_fn != default_attrs) {
+            static PyObject* values = PyUnicode_InternFromString("_values");
+            auto* mapping = PyDict_GetItem(d, values);
+            if (PyDict_GetItem(d, k_var_attrs) || PyDict_GetItem(d, k_var_roles)
+                    || !mapping || Py_TYPE(mapping) != &PyODict_Type || PyDict_GET_SIZE(mapping))
+                Py_RETURN_NONE;
+        }
         PyObject* param_override = PyDict_GetItem(d, k_param_override);
         if (param_override && param_override != Py_None) Py_RETURN_NONE;
 
@@ -1499,6 +1733,7 @@ PyObject* try_collect_module_params(PyObject* root, bool recurse,
         PyObject *k = nullptr, *v = nullptr;
         while (PyDict_Next(d, &pos, &k, &v)) {
             if (PyObject_TypeCheck(v, &PyjtVarHolder.ht_type)) {
+                if (attrs_fn != default_attrs) continue;
                 if (PyUnicode_CheckExact(k) && PyUnicode_GET_LENGTH(k) > 0
                         && PyUnicode_READ_CHAR(k, 0) == '_') {
                     if (!param_names) continue;
@@ -1584,6 +1819,271 @@ PyObject* try_collect_module_params(PyObject* root, bool recurse,
         return PyTuple_Pack(2, out.obj, missing.obj);
     }
     return out.release();
+}
+
+namespace {
+
+// C++ context manager for torch.no_grad() / torch.enable_grad() /
+// torch.inference_mode(). Uses an inline 64-entry bitstack on the owning
+// thread (zero heap allocation on the common single-thread path) plus a
+// thread_local side map keyed by (ctx, generation) whenever another thread
+// enters the same shared ctx instance concurrently, keeping thread-local
+// gradient state 100% isolated across threads.
+// Note: mode == 2 (inference_mode) matches compat/torch/installers/core.py
+// where is_inference_mode_enabled() is backed by runtime_flag_no_grad().
+struct FastGradModeCtx {
+    PyObject_HEAD
+    PyObject* fallback;
+    uint64_t owner_tid;
+    uint64_t generation;
+    uint64_t saved_bits;
+    int depth;
+    bool target_no_grad;
+    int mode;  // 0=no_grad, 1=enable_grad, 2=inference_mode
+};
+
+struct GradModeThreadStack {
+    uint64_t generation = 0;
+    uint64_t saved_bits = 0;
+    int depth = 0;
+};
+
+static thread_local std::unordered_map<const FastGradModeCtx*, GradModeThreadStack> tls_shared_grad_stacks;
+static uint64_t grad_ctx_next_generation = 1;
+
+constexpr int kGradCtxFreelistCap = 32;
+static FastGradModeCtx* grad_ctx_freelist[kGradCtxFreelistCap];
+static int grad_ctx_freelist_len = 0;
+
+static void fast_grad_ctx_dealloc(PyObject* self_obj) {
+    auto* self = reinterpret_cast<FastGradModeCtx*>(self_obj);
+    tls_shared_grad_stacks.erase(self);
+    Py_CLEAR(self->fallback);
+    if (grad_ctx_freelist_len < kGradCtxFreelistCap) {
+        grad_ctx_freelist[grad_ctx_freelist_len++] = self;
+        return;
+    }
+    PyObject_Del(self_obj);
+}
+
+static PyObject* fast_grad_ctx_enter(PyObject* self_obj, PyObject* Py_UNUSED(ignored)) {
+    try {
+        auto* self = reinterpret_cast<FastGradModeCtx*>(self_obj);
+        const uint64_t tid = static_cast<uint64_t>(PyThreadState_GetID(PyThreadState_Get()));
+        bool prev = runtime_flag_no_grad();
+        if (!PREDICT_BRANCH_NOT_TAKEN(tid != self->owner_tid)) {
+            if (PREDICT_BRANCH_NOT_TAKEN(self->depth >= 64)) {
+                PyErr_SetString(PyExc_RuntimeError, "grad mode context nesting depth exceeded 64");
+                return nullptr;
+            }
+            if (prev) self->saved_bits |= (uint64_t(1) << self->depth);
+            else self->saved_bits &= ~(uint64_t(1) << self->depth);
+            self->depth += 1;
+        } else {
+            auto& slot = tls_shared_grad_stacks[self];
+            if (slot.generation != self->generation) {
+                slot.generation = self->generation;
+                slot.saved_bits = 0;
+                slot.depth = 0;
+            }
+            if (PREDICT_BRANCH_NOT_TAKEN(slot.depth >= 64)) {
+                PyErr_SetString(PyExc_RuntimeError, "grad mode context nesting depth exceeded 64");
+                return nullptr;
+            }
+            if (prev) slot.saved_bits |= (uint64_t(1) << slot.depth);
+            else slot.saved_bits &= ~(uint64_t(1) << slot.depth);
+            slot.depth += 1;
+        }
+        runtime_flag_no_grad() = self->target_no_grad;
+        Py_RETURN_NONE;
+    } catch (const std::exception& error) {
+        if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+        return nullptr;
+    } catch (...) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, "unknown C++ exception in grad mode enter");
+        return nullptr;
+    }
+}
+
+static PyObject* fast_grad_ctx_exit(PyObject* self_obj, PyObject* const* args, Py_ssize_t nargs) {
+    (void)args; (void)nargs;
+    try {
+        auto* self = reinterpret_cast<FastGradModeCtx*>(self_obj);
+        const uint64_t tid = static_cast<uint64_t>(PyThreadState_GetID(PyThreadState_Get()));
+        if (!PREDICT_BRANCH_NOT_TAKEN(tid != self->owner_tid)) {
+            if (self->depth > 0) {
+                self->depth -= 1;
+                bool prev = ((self->saved_bits >> self->depth) & 1u) != 0;
+                runtime_flag_no_grad() = prev;
+            }
+        } else {
+            auto it = tls_shared_grad_stacks.find(self);
+            if (it != tls_shared_grad_stacks.end()
+                    && it->second.generation == self->generation
+                    && it->second.depth > 0) {
+                it->second.depth -= 1;
+                bool prev = ((it->second.saved_bits >> it->second.depth) & 1u) != 0;
+                runtime_flag_no_grad() = prev;
+                if (it->second.depth == 0) {
+                    tls_shared_grad_stacks.erase(it);
+                }
+            }
+        }
+        Py_RETURN_FALSE;
+    } catch (const std::exception& error) {
+        if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+        return nullptr;
+    } catch (...) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, "unknown C++ exception in grad mode exit");
+        return nullptr;
+    }
+}
+
+static PyObject* fast_grad_ctx_call(PyObject* self_obj, PyObject* args, PyObject* kwargs) {
+    try {
+        auto* self = reinterpret_cast<FastGradModeCtx*>(self_obj);
+        if (kwargs && PyDict_GET_SIZE(kwargs) > 0) {
+            PyErr_SetString(PyExc_TypeError, "grad mode decorator takes no keyword arguments");
+            return nullptr;
+        }
+        if (PyTuple_GET_SIZE(args) != 1 || !self->fallback) {
+            PyErr_SetString(PyExc_TypeError, "grad mode decorator expects a single callable");
+            return nullptr;
+        }
+        PyObject* func = PyTuple_GET_ITEM(args, 0);
+        if (self->mode == 2) {
+            // inference_mode(bool)(func)
+            PyObject* raw_mode = PyBool_FromLong(self->target_no_grad ? 1 : 0);
+            if (!raw_mode) return nullptr;
+            PyObjHolder mode_obj(raw_mode);
+            PyObject* raw_ctx = PyObject_CallOneArg(self->fallback, mode_obj.obj);
+            if (!raw_ctx) return nullptr;
+            PyObjHolder ctx(raw_ctx);
+            return PyObject_CallOneArg(ctx.obj, func);
+        }
+        PyObject* raw_ctx = PyObject_CallNoArgs(self->fallback);
+        if (!raw_ctx) return nullptr;
+        PyObjHolder ctx(raw_ctx);
+        return PyObject_CallOneArg(ctx.obj, func);
+    } catch (const std::exception& error) {
+        if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+        return nullptr;
+    } catch (...) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, "unknown C++ exception in grad mode decorator");
+        return nullptr;
+    }
+}
+
+static PyMethodDef fast_grad_ctx_methods[] = {
+    {"__enter__", fast_grad_ctx_enter, METH_NOARGS, nullptr},
+    {"__exit__", reinterpret_cast<PyCFunction>(fast_grad_ctx_exit), METH_FASTCALL, nullptr},
+    {nullptr, nullptr, 0, nullptr},
+};
+
+static PyTypeObject FastGradModeCtxType = {
+    PyVarObject_HEAD_INIT(nullptr, 0)
+    "_FastGradModeCtx",
+    sizeof(FastGradModeCtx),
+    0,
+    fast_grad_ctx_dealloc,
+    0, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr,
+    nullptr,
+    fast_grad_ctx_call,
+    nullptr, nullptr, nullptr, nullptr,
+    Py_TPFLAGS_DEFAULT,
+    nullptr,
+    nullptr, nullptr, nullptr, 0, nullptr, nullptr,
+    fast_grad_ctx_methods,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0,
+    nullptr, nullptr, nullptr,
+};
+
+static bool fast_grad_ctx_ready = false;
+
+static PyObject* alloc_grad_ctx(PyObject* fallback, bool target_no_grad, int mode) {
+    if (PREDICT_BRANCH_NOT_TAKEN(!fast_grad_ctx_ready)) {
+        if (PyType_Ready(&FastGradModeCtxType) < 0) return nullptr;
+        fast_grad_ctx_ready = true;
+    }
+    FastGradModeCtx* obj = nullptr;
+    if (grad_ctx_freelist_len > 0) {
+        obj = grad_ctx_freelist[--grad_ctx_freelist_len];
+        Py_SET_REFCNT(obj, 1);
+    } else {
+        obj = PyObject_New(FastGradModeCtx, &FastGradModeCtxType);
+        if (!obj) return nullptr;
+    }
+    Py_XINCREF(fallback);
+    obj->fallback = fallback;
+    obj->owner_tid = static_cast<uint64_t>(PyThreadState_GetID(PyThreadState_Get()));
+    obj->generation = grad_ctx_next_generation++;
+    obj->saved_bits = 0;
+    obj->depth = 0;
+    obj->target_no_grad = target_no_grad;
+    obj->mode = mode;
+    return reinterpret_cast<PyObject*>(obj);
+}
+
+static PyObject* fast_grad_mode_call(PyObject* state, PyObject* const* args,
+                                     Py_ssize_t nargs, PyObject* kwnames) {
+    try {
+        PyObject* fallback = PyTuple_GET_ITEM(state, 0);
+        int mode = static_cast<int>(PyLong_AS_LONG(PyTuple_GET_ITEM(state, 1)));
+        if ((!kwnames || PyTuple_GET_SIZE(kwnames) == 0)) {
+            if (nargs == 0) {
+                return alloc_grad_ctx(fallback, mode != 1, mode);
+            }
+            if (nargs == 1) {
+                PyObject* a0 = args[0];
+                if (a0 == Py_None && mode != 2) {
+                    return alloc_grad_ctx(fallback, mode != 1, mode);
+                }
+                if (mode == 2 && PyBool_Check(a0)) {
+                    return alloc_grad_ctx(fallback, a0 == Py_True, mode);
+                }
+            }
+        }
+        return PyObject_Vectorcall(fallback, args, static_cast<size_t>(nargs), kwnames);
+    } catch (const std::exception& error) {
+        if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+        return nullptr;
+    } catch (...) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, "unknown C++ exception in grad mode call");
+        return nullptr;
+    }
+}
+
+} // namespace
+
+PyObject* make_fast_grad_mode(PyObject* fallback, int mode) {
+    if (!PyCallable_Check(fallback)) {
+        PyErr_SetString(PyExc_TypeError, "fallback must be callable");
+        return nullptr;
+    }
+    static PyMethodDef defs[3] = {
+        {"no_grad", reinterpret_cast<PyCFunction>(fast_grad_mode_call),
+         METH_FASTCALL | METH_KEYWORDS,
+         "no_grad($self, /, func=None)\n--\n\nContext-manager that disables gradient calculation."},
+        {"enable_grad", reinterpret_cast<PyCFunction>(fast_grad_mode_call),
+         METH_FASTCALL | METH_KEYWORDS,
+         "enable_grad($self, /, func=None)\n--\n\nContext-manager that enables gradient calculation."},
+        {"inference_mode", reinterpret_cast<PyCFunction>(fast_grad_mode_call),
+         METH_FASTCALL | METH_KEYWORDS,
+         "inference_mode($self, /, mode=True)\n--\n\nContext-manager that enables or disables inference mode."},
+    };
+    int idx = (mode >= 0 && mode <= 2) ? mode : 0;
+    PyObjHolder mode_obj(PyLong_FromLong(idx));
+    PyObjHolder state(PyTuple_Pack(2, fallback, mode_obj.obj));
+    if (!state.obj) return nullptr;
+    PyObject* owner = PyObject_GetAttrString(fallback, "__module__");
+    if (!owner) {
+        PyErr_Clear();
+        owner = Py_None;
+        Py_INCREF(owner);
+    }
+    PyObjHolder owner_hold(owner);
+    return PyCFunction_NewEx(&defs[idx], state.obj, owner_hold.obj);
 }
 
 } // namespace jittor

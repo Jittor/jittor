@@ -308,7 +308,7 @@ void meminfo_callback() {
     display_memory_info();
 }
 
-MemInfo::MemInfo() {
+MemInfo::MemInfo(bool query_device) {
 
 #if defined(__linux__)
     struct sysinfo info = {0};
@@ -327,7 +327,7 @@ MemInfo::MemInfo() {
     total_cuda_ram = 0;
 #ifdef HAS_ACCELERATOR
     size_t gpu_free = 0, _gpu_total = 0;
-    if (get_device_count() > 0)
+    if (query_device && get_device_count() > 0)
         backend_ops(accelerator_backend_id()).memory_info(
             current_device(), gpu_free, _gpu_total);
     total_cuda_ram = _gpu_total;
@@ -347,7 +347,9 @@ MemInfo::MemInfo() {
     total_cuda_used = gpu_total;
 }
 
-MemInfo mem_info;
+// The static snapshot only supplies host capacity. cudaMemGetInfo would
+// create a context on device zero before the caller can select a GPU.
+MemInfo mem_info(false);
 
 static void device_pool_bytes(int device, int64& used, int64& reserved) {
     used = reserved = 0;

@@ -206,9 +206,10 @@ __global__ static void __launch_bounds__(256) scale_clip_gradients(
 
 
 def _eligible(grads, dtypes):
+    from jittor._runtime.amp_context import torch_autocast_active
     # Exclude differentiable, distributed/mixed-device and unusual storage
     # contracts. Repeated operands are intentionally counted once per input.
-    if not isinstance(grads, (tuple, list)) or len(grads) < 2 or jt.flags.amp_reg:
+    if not isinstance(grads, (tuple, list)) or len(grads) < 2 or (jt.flags.amp_reg and not torch_autocast_active()):
         return False
     device = jt.current_device()
     no_grad = jt.flags.no_grad
@@ -407,8 +408,9 @@ def _scale_kernel(count):
 
 
 def supports_scale(grads, coefficient):
+    from jittor._runtime.amp_context import torch_autocast_active
     if (len(grads) < 2 or coefficient.numel() != 1 or var_dtype_name(coefficient) not in _DTYPES
-            or jt.flags.amp_reg
+            or (jt.flags.amp_reg and not torch_autocast_active())
             or step_capture.active() or step_capture.tracing() or jt.core.graph_capture_active()):
         return False
     no_grad = jt.flags.no_grad

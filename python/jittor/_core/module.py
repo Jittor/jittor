@@ -51,36 +51,6 @@ def _uniq(x):
     return b
 
 
-class _WriteThroughDict(dict):
-    ''' A dict view of a Module's Var attributes whose item-assignment writes back
-    to the owning module. jittor's ``_parameters``/``_buffers`` are properties that
-    build a fresh dict each access, so torch/accelerate's idiom
-    ``module._parameters[name] = value`` (used by accelerate's
-    set_module_tensor_to_device on the from_pretrained meta/low_cpu_mem_usage fast
-    path) would write into a throwaway dict and be LOST -> the model keeps its
-    construction-time weights instead of the checkpoint's. Writing through to
-    ``setattr(owner, name, value)`` makes the assignment actually take effect. '''
-    def __init__(self, owner, items):
-        super().__init__(items)
-        object.__setattr__(self, "_owner", owner)
-    def __setitem__(self, k, v):
-        super().__setitem__(k, v)
-        # Preserve the buffer/persistent classification of the attribute being
-        # replaced, so a registered buffer stays a buffer (not reclassified as a
-        # trainable parameter) when accelerate reassigns it from the checkpoint.
-        old = getattr(self._owner, k, None)
-        if old is not None and isinstance(v, Var):
-            for _flag in ("is_buffer", "persistent"):
-                if hasattr(old, _flag):
-                    try: setattr(v, _flag, getattr(old, _flag))
-                    except Exception: pass
-        object.__setattr__(self._owner, k, v)
-    def __delitem__(self, k):
-        super().__delitem__(k)
-        if hasattr(self._owner, k):
-            object.__delattr__(self._owner, k)
-
-
 _ROLE_PARAMETER = "parameter"
 
 
@@ -111,6 +81,7 @@ _VIEW_ROLES = {
 #: override it; only the implementations listed here are followed lazily, and
 #: any other override is left to walk its own subtree (see `_walk`).
 _WALK_CHILDREN = {}
+_attr_pairs = _jittor_core._module_attr_pairs
 _SEQ_DFS = None
 
 
@@ -130,7 +101,8 @@ def _walk(module, recurse=True, memo=None):
         if descend is None:
             ancestors.remove(id(current))
             continue
-        if id(current) in ancestors:
+        cid = id(current)
+        if cid in ancestors:
             continue
         if memo is not None:
             if current in memo:
@@ -147,7 +119,7 @@ def _walk(module, recurse=True, memo=None):
                 del child_pairs
                 continue
             dot = prefix + "." if prefix else ""
-            ancestors.add(id(current))
+            ancestors.add(cid)
             todo.append(("", current, None))
             for key, child in reversed(child_pairs):
                 todo.append((dot + str(key), child, True))
@@ -291,7 +263,7 @@ def register_module_forward_pre_hook(hook, *, prepend=False, with_kwargs=False):
         _GLOBAL_HOOK_META.pop(key, None)
         _notify_global_hook_listeners()
 
-    return _RemovableHandle(_remove)
+    return _RemovableHandle(_remove, key)
 
 
 def register_module_forward_hook(hook, *, prepend=False, with_kwargs=False, always_call=False):
@@ -313,7 +285,7 @@ def register_module_forward_hook(hook, *, prepend=False, with_kwargs=False, alwa
         _GLOBAL_HOOK_META.pop(key, None)
         _notify_global_hook_listeners()
 
-    return _RemovableHandle(_remove)
+    return _RemovableHandle(_remove, key)
 
 
 class _ModuleVars(MutableMapping):
@@ -554,11 +526,15 @@ class Module:
         carry its own ``if isinstance(v, ParameterList): dc = v.params``.
         '''
         d = self.__dict__
+        pairs = _attr_pairs(d, Var)
+        if pairs is None:
+            pairs = [(k, v) for k, v in d.items() if isinstance(v, Var)]
+        if not pairs:
+            return pairs
         buffer_names = d.get("_buffer_names", ())
         parameter_names = d.get("_parameter_names", ())
-        return [(k, v) for k, v in d.items()
-                if isinstance(v, Var)
-                and (not (type(k) is str and k[:1] == "_")
+        return [(k, v) for k, v in pairs
+                if (not (type(k) is str and k[:1] == "_")
                      or k in buffer_names
                      or k in parameter_names)]
 
@@ -587,10 +563,15 @@ class Module:
         modules that set them directly.
         '''
         d = self.__dict__
+        param_override = d.get("_torch_parameter_mapping_override")
+        # Most nodes in large trees own no direct Vars. In the default
+        # mapping, avoid preparing buffer aliases and role sets for them.
+        pairs = self._var_attrs() if param_override is None else None
+        if type(pairs) is list and not pairs:
+            return pairs
         buffer_names = d.get("_buffer_names", ())
         non_persistent = d.get("_non_persistent_buffer_names", ())
         non_parameters = d.get("_non_parameter_names", ())
-        param_override = d.get("_torch_parameter_mapping_override")
         # A second attribute pointing at a Var that register_buffer() already named
         # is an ALIAS of that buffer -- not a second buffer, and not a parameter.
         # torch has no such case at all: only the _buffers entry counts there.
@@ -601,7 +582,7 @@ class Module:
             for key, var in param_override.items():
                 if isinstance(var, Var):
                     out.append((key, var, _ROLE_PARAMETER))
-        for key, var in self._var_attrs():
+        for key, var in (self._var_attrs() if pairs is None else pairs):
             attrs = var.__dict__
             if key in buffer_names:
                 role = (_ROLE_NON_PERSISTENT_BUFFER if key in non_persistent
@@ -691,13 +672,13 @@ class Module:
                     seen.add(vid)
                     yield var
 
-    def _collect_param_vars_fast(self, recurse=True, leaf_reg=None):
+    def _collect_param_vars_fast(self, recurse=True, leaf_reg=None, dict_attrs=None):
         """Fast C++ parameter collection; returns list, (list, unregistered), or None."""
         fn = _TRY_COLLECT_MODULE_PARAMS
         if fn is None:
             return None
         return fn(self, True if recurse else False, Module, Module.dfs, _SEQ_DFS,
-                  Module._var_roles, Module._var_attrs, leaf_reg)
+                  Module._var_roles, Module._var_attrs, leaf_reg, dict_attrs)
 
     def parameters(self, recurse=True) -> List:
         ''' Returns a list of module parameters.
@@ -1185,22 +1166,12 @@ class Module:
             hooks.pop(key, None)
             meta.pop(key, None)
 
-        return _RemovableHandle(_remove)
+        return _RemovableHandle(_remove, key)
 
     def _unpack_hook(self, key, entry, meta):
         if isinstance(entry, tuple) and len(entry) == 2 and isinstance(entry[1], dict):
             return entry[0], entry[1]
         return entry, meta.get(key, _EMPTY_HOOK_INFO)
-
-    def _run_forward_hooks(self, hooks, args, kw, ret):
-        for func, info in hooks:
-            if info.get("with_kwargs"):
-                res = func(self, args, kw, ret)
-            else:
-                res = func(self, args, ret)
-            if res is not None:
-                ret = res
-        return ret
 
     def _run_always_call_forward_hooks(self, hooks, args, kw, exc, ret=None):
         for func, info in hooks:
@@ -1460,7 +1431,7 @@ Returns a handle that removes both halves.
         def _remove_both():
             bi.remove()
             bo.remove()
-        return _RemovableHandle(_remove_both)
+        return _RemovableHandle(_remove_both, bi.id)
 
     def remove_backward_hook(self):
         ''' Removes the backward input and output hooks.
@@ -1479,6 +1450,16 @@ Returns a handle that removes both halves.
 
     def children(self) -> List:
         ''' Returns an List of the children modules. '''
+        # Standard dfs computes each child's own children before invoking
+        # the callback, even though it immediately prunes that subtree.
+        children = _WALK_CHILDREN.get(type(self).dfs)
+        if children is not None and "dfs" not in self.__dict__:
+            pairs = children(self)
+            if not pairs:
+                return []
+            if all(type(child).dfs in _WALK_CHILDREN and "dfs" not in child.__dict__
+                   for _, child in pairs):
+                return _uniq(child for _, child in pairs)
         cd = []
         seen = set()
         def callback(parents, k, v, n):
@@ -1881,8 +1862,11 @@ Returns a handle that removes both halves.
 
 def _module_children(module):
     """The ``(key, submodule)`` pairs `Module.dfs` descends into."""
-    return [(key, value) for key, value in module.__dict__.items()
-            if isinstance(value, Module)]
+    attrs = module.__dict__
+    pairs = _attr_pairs(attrs, Module)
+    if pairs is not None:
+        return pairs
+    return [(key, value) for key, value in attrs.items() if isinstance(value, Module)]
 
 
 _WALK_CHILDREN[Module.dfs] = _module_children

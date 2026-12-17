@@ -153,6 +153,60 @@ def _launch_stream():
     return _CUDA_STREAM_PER_THREAD
 
 
+class _HipRuntimeProxy:
+    """Expose libamdhip64.so runtime functions under the CUDA runtime names used by _Driver."""
+
+    def __init__(self, lib):
+        c_vp, c_vpp = ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+        c_i = ctypes.c_int
+        lib.hipMalloc.argtypes = [c_vpp, ctypes.c_size_t]
+        lib.hipMalloc.restype = c_i
+        lib.hipFree.argtypes = [c_vp]
+        lib.hipFree.restype = c_i
+        lib.hipMemset.argtypes = [c_vp, c_i, ctypes.c_size_t]
+        lib.hipMemset.restype = c_i
+        lib.hipMemcpyAsync.argtypes = [c_vp, c_vp, ctypes.c_size_t, c_i, c_vp]
+        lib.hipMemcpyAsync.restype = c_i
+        lib.hipSetDevice.argtypes = [c_i]
+        lib.hipSetDevice.restype = c_i
+        lib.hipGetDevice.argtypes = [ctypes.POINTER(c_i)]
+        lib.hipGetDevice.restype = c_i
+        lib.hipDeviceSynchronize.argtypes = []
+        lib.hipDeviceSynchronize.restype = c_i
+        self.cudaMalloc = lib.hipMalloc
+        self.cudaFree = lib.hipFree
+        self.cudaMemset = lib.hipMemset
+        self.cudaMemcpyAsync = lib.hipMemcpyAsync
+        self.cudaSetDevice = lib.hipSetDevice
+        self.cudaGetDevice = lib.hipGetDevice
+        self.cudaDeviceSynchronize = lib.hipDeviceSynchronize
+        try:
+            lib.hipMemsetAsync.argtypes = [c_vp, c_i, ctypes.c_size_t, c_vp]
+            lib.hipMemsetAsync.restype = c_i
+            self.cudaMemsetAsync = lib.hipMemsetAsync
+        except AttributeError as exc:
+            swallowed("triton/backend.py hipMemsetAsync lookup", exc)
+        try:
+            lib.hipEventCreate.argtypes = [c_vpp]
+            lib.hipEventCreate.restype = c_i
+            lib.hipEventDestroy.argtypes = [c_vp]
+            lib.hipEventDestroy.restype = c_i
+            lib.hipEventRecord.argtypes = [c_vp, c_vp]
+            lib.hipEventRecord.restype = c_i
+            lib.hipEventSynchronize.argtypes = [c_vp]
+            lib.hipEventSynchronize.restype = c_i
+            lib.hipEventElapsedTime.argtypes = [ctypes.POINTER(ctypes.c_float), c_vp, c_vp]
+            lib.hipEventElapsedTime.restype = c_i
+            self.cudaEventCreate = lib.hipEventCreate
+            self.cudaEventDestroy = lib.hipEventDestroy
+            self.cudaEventRecord = lib.hipEventRecord
+            self.cudaEventSynchronize = lib.hipEventSynchronize
+            self.cudaEventElapsedTime = lib.hipEventElapsedTime
+            self._has_cuda_events = True
+        except AttributeError:
+            self._has_cuda_events = False
+
+
 class _Driver:
     """Minimal, error-checked CUDA *driver* API surface over ``libcuda.so.1``.
 
@@ -253,17 +307,34 @@ class _Driver:
 
     def __init__(self, ordinal=0):
         self.ordinal = int(ordinal)
+        self.is_rocm = False
+        self.warp_size = 32
+        self.target_backend = "cuda"
         lib = None
         last = None
-        for name in ("libcuda.so.1", "libcuda.so"):
-            try:
-                lib = ctypes.CDLL(name)
-                break
-            except OSError as e:
-                last = e
+        import jittor as _jt
+        prefer_rocm = bool(getattr(_jt.compiler, "has_rocm", False))
+        if not prefer_rocm:
+            for name in ("libcuda.so.1", "libcuda.so"):
+                try:
+                    lib = ctypes.CDLL(name)
+                    break
+                except OSError as e:
+                    last = e
         if lib is None:
-            raise JittorTritonError("could not load libcuda.so.1 (%s)" % last)
+            for name in ("libamdhip64.so", "libamdhip64.so.6", "/opt/dtk/lib/libamdhip64.so"):
+                try:
+                    lib = ctypes.CDLL(name)
+                    self.is_rocm = True
+                    break
+                except OSError as e:
+                    last = e
+        if lib is None:
+            raise JittorTritonError("could not load libcuda.so.1 or libamdhip64.so (%s)" % last)
         self.lib = lib
+        if self.is_rocm:
+            self._init_rocm(lib)
+            return
         self.rt = self._load_cudart()      # runtime API for memory ops (see below)
         c_vp, c_vpp = ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
         c_i, c_u = ctypes.c_int, ctypes.c_uint
@@ -352,6 +423,111 @@ class _Driver:
         self._modules = {}
         self._funcs = {}     # (id(cubin_bytes), name) -> CUfunction handle
 
+    def _init_rocm(self, lib):
+        import importlib.util as _ilu
+        c_vp, c_vpp = ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+        c_i, c_u = ctypes.c_int, ctypes.c_uint
+        self._sig(lib.hipSetDevice, [c_i])
+        self._sig(lib.hipDeviceSynchronize, [])
+        self._sig(lib.hipStreamSynchronize, [c_vp])
+        self._sig(lib.hipModuleLoadData, [c_vpp, c_vp])
+        self._sig(lib.hipModuleGetFunction, [c_vpp, c_vp, ctypes.c_char_p])
+        self._sig(lib.hipModuleLaunchKernel,
+                  [c_vp, c_u, c_u, c_u, c_u, c_u, c_u, c_u, c_vp, c_vpp, c_vpp])
+        try:
+            self._sig(lib.hipModuleLaunchCooperativeKernel,
+                      [c_vp, c_u, c_u, c_u, c_u, c_u, c_u, c_u, c_vp, c_vpp])
+            self._has_cooperative_launch = True
+        except AttributeError:
+            self._has_cooperative_launch = False
+        lib.hipGetErrorString.argtypes = [c_i]
+        lib.hipGetErrorString.restype = ctypes.c_char_p
+        self.rt = _HipRuntimeProxy(lib)
+        self.device = c_i(self.ordinal)
+        self.ctx = ctypes.c_void_p(0)
+        self.warp_size = 64
+        self.max_shared_memory = 65536
+        self.l2_cache_bytes = 8 * 1024 * 1024
+        queried_arch = ""
+        queried_name = ""
+        try:
+            native_props_fn = getattr(_get_jt().core, "_rocm_device_properties", None)
+            rprops = native_props_fn(self.ordinal) if native_props_fn is not None else None
+            if isinstance(rprops, dict):
+                ws = int(rprops.get("warp_size", 0))
+                if ws in (32, 64):
+                    self.warp_size = ws
+                smem = int(rprops.get("shared_memory_per_block", 0))
+                if smem > 0:
+                    self.max_shared_memory = smem
+                l2 = int(rprops.get("l2_cache_size", 0))
+                if l2 > 0:
+                    self.l2_cache_bytes = l2
+                queried_arch = str(rprops.get("gcn_arch_name") or "").strip()
+                queried_name = str(rprops.get("name") or "").strip()
+        except EXPECTED as exc:
+            swallowed("triton/backend.py _init_rocm _rocm_device_properties", exc)
+        if not queried_arch:
+            try:
+                prop_buf = ctypes.create_string_buffer(4096)
+                if lib.hipGetDeviceProperties(prop_buf, self.ordinal) == 0:
+                    import re as _re
+                    m = _re.search(rb"gfx[0-9a-fA-F]{3,4}[a-zA-Z0-9:+-]*", prop_buf.raw)
+                    if m is not None:
+                        queried_arch = m.group(0).decode("ascii", "ignore")
+            except (AttributeError, OSError) as exc:
+                swallowed("triton/backend.py _init_rocm hipGetDeviceProperties", exc)
+        env_arch = (os.environ.get("AMDGPU_TARGETS")
+                    or os.environ.get("PYTORCH_ROCM_ARCH")
+                    or os.environ.get("JT_ROCM_ARCH")
+                    or "")
+        self.arch = (queried_arch
+                     or env_arch.replace(";", ",").split(",")[0].strip()
+                     or "gfx928")
+        self.target_backend = "hcu" if _ilu.find_spec("triton.backends.hcu") is not None else "hip"
+        if queried_name:
+            self.device_name = queried_name
+        else:
+            name_buf = ctypes.create_string_buffer(256)
+            try:
+                if lib.hipDeviceGetName(name_buf, 256, self.ordinal) == 0:
+                    self.device_name = name_buf.value.decode("utf-8", "replace").strip() or self.arch
+                else:
+                    self.device_name = self.arch
+            except EXPECTED as exc:
+                swallowed("triton/backend.py hipDeviceGetName", exc)
+                self.device_name = self.arch
+        self._l2_buf = 0
+        self._l2_buf_bytes = 0
+        self._modules = {}
+        self._funcs = {}
+        self._tls = threading.local()
+        self._null_vpp = ctypes.POINTER(ctypes.c_void_p)()
+        self._hip_launch_fn = lib.hipModuleLaunchKernel
+
+    def launch_rocm_fast(self, func, gx, gy, gz, bx, by, bz, shared, raw_stream, vals):
+        tls = self._tls
+        buf = getattr(tls, "buf", None)
+        n = len(vals)
+        if buf is None or len(buf[0]) < n:
+            cap = max(256, n)
+            slots = (ctypes.c_uint64 * cap)()
+            base = ctypes.addressof(slots)
+            ptrs = (ctypes.c_void_p * cap)(*[base + i * 8 for i in range(cap)])
+            ptrs_p = ctypes.cast(ptrs, ctypes.POINTER(ctypes.c_void_p))
+            buf = (slots, ptrs, ptrs_p)
+            tls.buf = buf
+        slots, _ptrs, ptrs_p = buf
+        for i, v in enumerate(vals):
+            slots[i] = v
+        rc = self._hip_launch_fn(
+            func, gx, gy, gz, bx, by, bz, shared,
+            0 if raw_stream is None else raw_stream,
+            ptrs_p, self._null_vpp,
+        )
+        if rc != 0:
+            self.check(rc, "hipModuleLaunchKernel")
+
     @staticmethod
     def _sig(fn, argtypes):
         fn.argtypes = argtypes
@@ -359,6 +535,14 @@ class _Driver:
 
     def check(self, res, what):
         if res != 0:
+            if self.is_rocm:
+                try:
+                    msg = self.lib.hipGetErrorString(res)
+                except EXPECTED as exc:
+                    swallowed("triton/backend.py check: hipGetErrorString", exc)
+                    msg = None
+                raise JittorTritonError("%s -> hipError %d (%s)" % (
+                    what, res, msg.decode() if msg else "?"))
             s = ctypes.c_char_p()
             try:
                 self.lib.cuGetErrorString(res, ctypes.byref(s))
@@ -402,31 +586,34 @@ class _Driver:
         if mod is None:
             image = ctypes.create_string_buffer(cubin, len(cubin))
             mod = ctypes.c_void_p()
-            self.check(self.lib.cuModuleLoadData(
-                ctypes.byref(mod), ctypes.cast(image, ctypes.c_void_p)),
-                "cuModuleLoadData")
+            if self.is_rocm:
+                self.check(self.lib.hipModuleLoadData(
+                    ctypes.byref(mod), ctypes.cast(image, ctypes.c_void_p)),
+                    "hipModuleLoadData")
+            else:
+                self.check(self.lib.cuModuleLoadData(
+                    ctypes.byref(mod), ctypes.cast(image, ctypes.c_void_p)),
+                    "cuModuleLoadData")
             self._modules[mkey] = (mod, cubin)
         fkey = (mkey, name)
         fn = self._funcs.get(fkey)
         if fn is None:
             fn = ctypes.c_void_p()
-            self.check(self.lib.cuModuleGetFunction(
-                ctypes.byref(fn), mod, name.encode()), "cuModuleGetFunction")
+            if self.is_rocm:
+                self.check(self.lib.hipModuleGetFunction(
+                    ctypes.byref(fn), mod, name.encode()), "hipModuleGetFunction")
+            else:
+                self.check(self.lib.cuModuleGetFunction(
+                    ctypes.byref(fn), mod, name.encode()), "cuModuleGetFunction")
             self._funcs[fkey] = fn
         return fn
 
     def ensure_ctx(self):
-        """Make this driver's primary context current on the calling thread.
-
-        Jittor drives the device through the CUDA *runtime* API, which keeps the
-        device's primary context current — the very context we
-        ``cuDevicePrimaryCtxRetain``ed. But the *current* context is thread-local
-        and jittor (or a C++ extension) can leave a different one current, after
-        which raw driver calls like ``cuMemAlloc`` fail with
-        ``CUDA_ERROR_INVALID_CONTEXT`` (201). Re-asserting our context right before
-        a driver op is cheap and idempotent, and keeps us on the same primary
-        context jittor allocates from (so pointers stay mutually valid).
-        """
+        if self.is_rocm:
+            cur = ctypes.c_int(-1)
+            if self.lib.hipGetDevice(ctypes.byref(cur)) != 0 or cur.value != self.ordinal:
+                self.check(self.lib.hipSetDevice(ctypes.c_int(self.ordinal)), "hipSetDevice")
+            return
         try:
             self.lib.cuCtxSetCurrent(self.ctx)
         except EXPECTED as exc:
@@ -680,7 +867,7 @@ class _Driver:
         48 KB static cap; without this opt-in ``cuLaunchKernel`` returns
         ``CUDA_ERROR_INVALID_VALUE``. Idempotent per function handle.
         """
-        if nbytes <= 49152:
+        if self.is_rocm or nbytes <= 49152:
             return
         key = (func.value, nbytes)
         if key in self._optedin:
@@ -695,6 +882,16 @@ class _Driver:
         bx, by, bz = block
         raw_stream = _launch_stream()
         stream_handle = ctypes.c_void_p(0 if raw_stream is None else int(raw_stream))
+        if self.is_rocm:
+            self.check(self.lib.hipModuleLaunchKernel(
+                func,
+                ctypes.c_uint(gx), ctypes.c_uint(gy), ctypes.c_uint(gz),
+                ctypes.c_uint(bx), ctypes.c_uint(by), ctypes.c_uint(bz),
+                ctypes.c_uint(shared), stream_handle,
+                ctypes.cast(params, ctypes.POINTER(ctypes.c_void_p)),
+                ctypes.cast(None, ctypes.POINTER(ctypes.c_void_p))),
+                "hipModuleLaunchKernel")
+            return
         self.check(self.lib.cuLaunchKernel(
             func,
             ctypes.c_uint(gx), ctypes.c_uint(gy), ctypes.c_uint(gz),
@@ -706,11 +903,20 @@ class _Driver:
 
     def launch_cooperative(self, func, grid, block, shared, params):
         if not self._has_cooperative_launch:
-            raise JittorTritonError("cuLaunchCooperativeKernel is unavailable in libcuda")
+            raise JittorTritonError("cooperative kernel launch is unavailable")
         gx, gy, gz = grid
         bx, by, bz = block
         raw_stream = _launch_stream()
         stream_handle = ctypes.c_void_p(0 if raw_stream is None else int(raw_stream))
+        if self.is_rocm:
+            self.check(self.lib.hipModuleLaunchCooperativeKernel(
+                func,
+                ctypes.c_uint(gx), ctypes.c_uint(gy), ctypes.c_uint(gz),
+                ctypes.c_uint(bx), ctypes.c_uint(by), ctypes.c_uint(bz),
+                ctypes.c_uint(shared), stream_handle,
+                ctypes.cast(params, ctypes.POINTER(ctypes.c_void_p))),
+                "hipModuleLaunchCooperativeKernel")
+            return
         self.check(self.lib.cuLaunchCooperativeKernel(
             func,
             ctypes.c_uint(gx), ctypes.c_uint(gy), ctypes.c_uint(gz),
@@ -748,9 +954,27 @@ def _dtype_name(x):
     return str(x).split(".")[-1].strip()
 
 
+_JT_MOD = None
+_JT_VAR_TYPE = None
+_IS_ROCM_BACKEND = None
+
+
+def _get_jt():
+    global _JT_MOD, _JT_VAR_TYPE, _IS_ROCM_BACKEND
+    if _JT_MOD is None:
+        import jittor as jt
+        _JT_MOD = jt
+        _JT_VAR_TYPE = jt.Var
+        _IS_ROCM_BACKEND = bool(getattr(jt.compiler, "has_rocm", False))
+    return _JT_MOD
+
+
 def _is_var(v):
-    import jittor as jt
-    return isinstance(v, jt.Var)
+    vt = _JT_VAR_TYPE
+    if vt is None:
+        _get_jt()
+        vt = _JT_VAR_TYPE
+    return type(v) is vt or isinstance(v, vt)
 
 
 def _is_tensor(v):
@@ -946,17 +1170,26 @@ _POINTER_SIGNATURES = {
     for name, code in _DT.items()
     for prefix in ("", "torch.")
 }
+_DTYPE_OBJ_PTR_SIG = {}
 
 
 def _ptr_sig(var):
-    spelling = str(var.dtype)
+    dt = var.dtype
+    sig = _DTYPE_OBJ_PTR_SIG.get(dt)
+    if sig is not None:
+        return sig
+    spelling = str(dt)
     signature = _POINTER_SIGNATURES.get(spelling)
-    if signature is not None:
-        return signature
-    name = _dtype_name(spelling)
-    signature = _POINTER_SIGNATURES.get(name)
     if signature is None:
-        raise JittorTritonError("unsupported jittor Var dtype for triton: %r" % name)
+        name = _dtype_name(spelling)
+        signature = _POINTER_SIGNATURES.get(name)
+        if signature is None:
+            raise JittorTritonError("unsupported jittor Var dtype for triton: %r" % name)
+    if len(_DTYPE_OBJ_PTR_SIG) < 128:
+        try:
+            _DTYPE_OBJ_PTR_SIG[dt] = signature
+        except TypeError as exc:
+            swallowed("triton/backend.py _DTYPE_OBJ_PTR_SIG cache insert", exc)
     return signature
 
 
@@ -1328,7 +1561,11 @@ def _compile(jitfn, signature, constants, options=None, device=0, aligned=()):
         triton = real_triton()
         from triton.compiler import ASTSource
         from triton.backends.compiler import GPUTarget
-        target = GPUTarget("cuda", drv.arch, 32)
+        target = GPUTarget(
+            getattr(drv, "target_backend", "cuda"),
+            drv.arch,
+            getattr(drv, "warp_size", 32),
+        )
         try:
             src = _make_ast_source(ASTSource, jitfn, signature, constants, aligned)
             compiled = triton.compile(src, target=target,
@@ -1340,6 +1577,7 @@ def _compile(jitfn, signature, constants, options=None, device=0, aligned=()):
         md = compiled.metadata
         name = md.name
         ptx = compiled.asm.get("ptx", "")
+        binary = compiled.asm["hsaco"] if getattr(drv, "is_rocm", False) else compiled.asm["cubin"]
         info = {
             # The key uses id(jitfn). Keep that identity alive while this entry
             # is reusable: otherwise a collected JITFunction's address can be
@@ -1347,7 +1585,7 @@ def _compile(jitfn, signature, constants, options=None, device=0, aligned=()):
             # silently launching the first kernel's cubin for the second one.
             "_kernel_owner": jitfn,
             "compiled": compiled,
-            "cubin": compiled.asm["cubin"],
+            "cubin": binary,
             "name": name,
             "num_warps": int(md.num_warps),
             "shared": int(getattr(md, "shared", 0) or 0),
@@ -1356,8 +1594,10 @@ def _compile(jitfn, signature, constants, options=None, device=0, aligned=()):
             # Which scratch pointers this triton version appends to the kernel's
             # parameter list -- presence of the metadata field is the signal, not
             # the size: a zero-size scratch is still a declared (null) parameter.
-            # 3.2 has neither field, 3.7 has both.
-            "has_scratch": hasattr(md, "global_scratch_size"),
+            # 3.2 has neither field, 3.7 has both. On ROCm/HCU (triton 3.8+),
+            # the backend always emits a global_scratch arg even when metadata
+            # omits global_scratch_size.
+            "has_scratch": hasattr(md, "global_scratch_size") or getattr(drv, "is_rocm", False),
             "profile_scratch": int(getattr(md, "profile_scratch_size", 0) or 0),
             "profile_scratch_align": int(
                 getattr(md, "profile_scratch_align", 1) or 1),
@@ -1410,12 +1650,23 @@ _ambient_lock = threading.Lock()
 
 
 def _ambient_runtime():
-    """The cudart handle for reading/restoring the thread's device, or None."""
+    """The cudart/hip handle for reading/restoring the thread's device, or None."""
     global _AMBIENT_RT
     if _AMBIENT_RT is None:
         with _ambient_lock:
             if _AMBIENT_RT is None:
-                _AMBIENT_RT = _Driver._load_cudart() or False
+                import jittor as _jt
+                if getattr(_jt.compiler, "has_rocm", False):
+                    hlib = None
+                    for name in ("libamdhip64.so", "libamdhip64.so.6", "/opt/dtk/lib/libamdhip64.so"):
+                        try:
+                            hlib = ctypes.CDLL(name)
+                            break
+                        except OSError:
+                            continue
+                    _AMBIENT_RT = _HipRuntimeProxy(hlib) if hlib is not None else False
+                else:
+                    _AMBIENT_RT = _Driver._load_cudart() or False
     return _AMBIENT_RT or None
 
 
@@ -1884,6 +2135,8 @@ def _try_graph_node_launch(jitfn, args, kwargs, grid, _resolved=None):
     CUDA Graph capture/replay and async_execution without an eager barrier),
     or False to fall back to the legacy eager bridge path.
     """
+    if _IS_ROCM_BACKEND is None:
+        _get_jt()
     if _falsey_env("JITTOR_TRITON_GRAPH_NODE"):
         return False
     if current_batch() is not None:
@@ -1948,10 +2201,14 @@ def _try_graph_node_launch(jitfn, args, kwargs, grid, _resolved=None):
         if m not in python_signature.parameters:
             kw.pop(m, None)
 
-    try:
-        bound_arguments = bind_arguments(jitfn, python_signature, args, kw)
-    except TypeError:
-        return False
+    pre_bound = _resolved.get("bound_arguments") if _resolved is not None else None
+    if pre_bound is not None:
+        bound_arguments = dict(pre_bound)
+    else:
+        try:
+            bound_arguments = bind_arguments(jitfn, python_signature, args, kw)
+        except TypeError:
+            return False
 
     if callable(grid):
         meta = {"num_warps": options.get("num_warps", 4),
@@ -2009,7 +2266,7 @@ def _try_graph_node_launch(jitfn, args, kwargs, grid, _resolved=None):
             continue
         if _is_var(val):
             pb = val.placement_backend
-            if pb == 0 or pb > 1 or (pb == -1 and not jt.flags.use_cuda):
+            if pb == 0 or pb not in (-1, 1, 3) or (pb == -1 and not jt.flags.use_cuda):
                 return False
             if val.numel() <= 0:
                 return False
@@ -2139,12 +2396,20 @@ def _try_graph_node_launch(jitfn, args, kwargs, grid, _resolved=None):
         drv.check_shared_memory(info["shared"])
         func = drv.get_function(info["cubin"], info["name"])
         drv.ensure_dynamic_shared(func, info["shared"])
-        launcher = int(ctypes.cast(drv.lib.cuLaunchKernel, ctypes.c_void_p).value)
+        is_rocm_drv = bool(getattr(drv, "is_rocm", False))
+        if is_rocm_drv:
+            launcher = int(ctypes.cast(drv.lib.hipModuleLaunchKernel, ctypes.c_void_p).value)
+            ctx_val = 0
+            warp_size = int(getattr(drv, "warp_size", 64))
+        else:
+            launcher = int(ctypes.cast(drv.lib.cuLaunchKernel, ctypes.c_void_p).value)
+            ctx_val = int(drv.ctx.value)
+            warp_size = int(getattr(drv, "warp_size", 32))
         launch_flags = 1 if info.get("launch_cooperative_grid") else 0
         launch_config = (
-            int(func.value), launcher, int(drv.ctx.value),
+            int(func.value), launcher, ctx_val,
             g[0], g[1], g[2],
-            int(info["num_warps"]) * 32, 1, 1,
+            int(info["num_warps"]) * warp_size, 1, 1,
             int(info["shared"]),
             scratch_bytes, int(info["scratch_align"]),
             prof_bytes, int(info["profile_scratch_align"]),
@@ -2162,6 +2427,485 @@ def _try_graph_node_launch(jitfn, args, kwargs, grid, _resolved=None):
                 rt.cudaSetDevice(ctypes.c_int(before))
             except EXPECTED as exc:
                 swallowed("triton/backend.py _try_graph_node_launch: rt.cudaSetDevice(before)", exc)
+
+
+_KERNEL_META_CACHE = {}
+_FAST_COMPILE_CACHE = {}
+_GRAPH_REPLAY_BARRIER = None
+_CAPTURE_STATE = None
+_LAUNCH_META_DROP = frozenset((
+    "grid", "extern_libs",
+    "num_buffers_warp_spec", "num_consumer_groups",
+    "reg_dec_producer", "reg_inc_consumer",
+    "launch_pdl", "profile_scratch",
+))
+_FLOAT_STRUCT_PACK = None
+_DOUBLE_STRUCT_PACK = None
+_ENV_DATA = getattr(os.environ, "_data", None)
+_TRUTHY_BYTES = frozenset((b"1", b"true", b"yes", b"on", b"TRUE", b"True", b"YES", b"ON"))
+_FALSEY_BYTES = frozenset((b"0", b"false", b"no", b"off", b"FALSE", b"False", b"NO", b"OFF"))
+_I32_SIGS = frozenset(("i32", "u32", "i16", "u16", "i8", "u8", "i1", "u1"))
+_I64_SIGS = frozenset(("i64", "u64"))
+
+
+def _rocm_fast_env_allowed():
+    d = _ENV_DATA
+    if d is not None:
+        if (d.get(b"JT_TRITON_DEBUG")
+                or d.get(b"JT_TRITON_PTRTRACE")
+                or d.get(b"JITTOR_TRITON_STATS") in _TRUTHY_BYTES
+                or d.get(b"JITTOR_TRITON_LEGACY_STREAM") in _TRUTHY_BYTES
+                or d.get(b"JITTOR_TRITON_SYNC_BEFORE_LAUNCH") in _TRUTHY_BYTES
+                or d.get(b"JITTOR_TRITON_SYNC_AFTER_LAUNCH") in _TRUTHY_BYTES):
+            return False
+        g = d.get(b"JITTOR_TRITON_GUARD_ENABLE")
+        if g not in _FALSEY_BYTES:
+            if g in _TRUTHY_BYTES or GUARD_ENABLE:
+                return False
+        fs = d.get(b"JITTOR_TRITON_FAST_SYNC")
+        if fs in _FALSEY_BYTES:
+            return False
+        if fs not in _TRUTHY_BYTES and d.get(b"JITTOR_TORCH_SHIM") not in _TRUTHY_BYTES:
+            return False
+        return True
+    env = os.environ
+    return not (
+        env.get("JT_TRITON_DEBUG")
+        or env.get("JT_TRITON_PTRTRACE")
+        or _stats_on()
+        or _guard_enabled()
+        or not _fast_sync_enabled()
+        or _sync_before_launch_enabled(True)
+        or _sync_after_launch_enabled(True)
+        or _truthy_env("JITTOR_TRITON_LEGACY_STREAM")
+    )
+
+
+def _const_key_fast(v):
+    tv = type(v)
+    if v is None:
+        return None
+    if tv is int:
+        return (int, v)
+    if tv is bool:
+        return (bool, v)
+    if tv is str:
+        return (str, v)
+    if tv is float:
+        import struct as _struct
+        return (float, _struct.pack("!d", v))
+    if tv is tuple:
+        return (tuple, tuple(_const_key_fast(x) for x in v))
+    if hasattr(v, "tobytes") and hasattr(v, "dtype"):
+        return (tv, str(v.dtype), v.tobytes())
+    try:
+        hash(v)
+        return (tv, v)
+    except TypeError:
+        return (tv, repr(v))
+
+
+def _get_kernel_meta(jitfn):
+    import inspect
+    raw_sig = getattr(jitfn, "signature", None)
+    has_canonical_sig = isinstance(raw_sig, inspect.Signature)
+    params = getattr(jitfn, "params", None)
+    has_pack_args = hasattr(jitfn, "_pack_args")
+    params_key = None
+    if params:
+        params_key = (
+            has_pack_args,
+            tuple(
+                (
+                    p.name,
+                    bool(getattr(p, "is_constexpr", False)),
+                    getattr(p, "annotation_type", None),
+                    bool(getattr(p, "do_not_specialize", False)),
+                    bool(getattr(p, "do_not_specialize_on_alignment", False)),
+                )
+                for p in params
+            ),
+        )
+    kid = id(jitfn)
+    if has_canonical_sig:
+        cached = _KERNEL_META_CACHE.get(kid)
+        if (cached is not None
+                and cached[0] is jitfn
+                and cached[1] is raw_sig
+                and cached[5] == params_key):
+            return cached
+        py_sig = raw_sig
+    else:
+        fn = getattr(jitfn, "fn", jitfn)
+        py_sig = inspect.signature(fn)
+    param_specs = []
+    if params:
+        for idx, p in enumerate(params):
+            is_ce = bool(getattr(p, "is_constexpr", False))
+            ann = getattr(p, "annotation_type", None)
+            ann = ann if (isinstance(ann, str) and ann) else None
+            allow_align = (
+                has_pack_args
+                and not getattr(p, "do_not_specialize", False)
+                and not getattr(p, "do_not_specialize_on_alignment", False)
+            )
+            param_specs.append((idx, p.name, is_ce, ann, allow_align))
+    else:
+        for idx, (n, p) in enumerate(py_sig.parameters.items()):
+            is_ce = "constexpr" in str(p.annotation)
+            param_specs.append((idx, n, is_ce, None, False))
+    param_names_set = frozenset(py_sig.parameters)
+    # Build a fast tuple-returning binder when possible.
+    tuple_binder = None
+    if all(p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                      inspect.Parameter.KEYWORD_ONLY)
+           for p in py_sig.parameters.values()):
+        decls = []
+        defaults = []
+        kw_only = False
+        for p in py_sig.parameters.values():
+            if p.kind == inspect.Parameter.KEYWORD_ONLY and not kw_only:
+                decls.append("*")
+                kw_only = True
+            d = p.name
+            if p.default is not inspect.Parameter.empty:
+                d += "=_defaults[%d]" % len(defaults)
+                defaults.append(p.default)
+            decls.append(d)
+        names_order = [spec[1] for spec in param_specs]
+        ret_expr = "(" + ", ".join(names_order) + ("," if len(names_order) == 1 else "") + ")"
+        src = "def _bind_t(%s):\n    return %s\n" % (", ".join(decls), ret_expr)
+        ns = {"_defaults": defaults}
+        exec(compile(src, "<jittor-triton-tuple-binder>", "exec"), ns)
+        tuple_binder = ns["_bind_t"]
+    meta = (jitfn, py_sig, tuple(param_specs), param_names_set, tuple_binder, params_key)
+    if has_canonical_sig:
+        with _ROCM_FAST_CACHE_LOCK:
+            if len(_KERNEL_META_CACHE) >= 4096:
+                _KERNEL_META_CACHE.clear()
+            _KERNEL_META_CACHE[kid] = meta
+    return meta
+
+
+_FAST_OPT_PAIR_KEYS = ("num_warps", "num_stages")
+_ROCM_FAST_CACHE_LOCK = threading.Lock()
+_JT_GRAPH_CAPTURE_ACTIVE = None
+_JT_STATE_CAPTURE_ACTIVE = None
+
+
+def _try_rocm_fast_run(jitfn, args, kwargs, grid, *, _skip_cap_check=False, _resolved=None):
+    """Low-overhead eager launch path for ROCm when guards/debug/syncs are off."""
+    global _GRAPH_REPLAY_BARRIER, _CAPTURE_STATE, _FLOAT_STRUCT_PACK, _DOUBLE_STRUCT_PACK
+    global _JT_GRAPH_CAPTURE_ACTIVE, _JT_STATE_CAPTURE_ACTIVE
+    if not _rocm_fast_env_allowed():
+        return False
+
+    jt = _get_jt()
+    var_type = _JT_VAR_TYPE
+    if not _skip_cap_check:
+        cs = _CAPTURE_STATE
+        if cs is None:
+            from jittor._runtime.graph_replay import (
+                _capture_state as _cs,
+                graph_replay_barrier as _grb,
+            )
+            _CAPTURE_STATE = cs = _cs
+            _GRAPH_REPLAY_BARRIER = _grb
+        gcap = _JT_GRAPH_CAPTURE_ACTIVE
+        if gcap is None:
+            _core = jt.core
+            _JT_GRAPH_CAPTURE_ACTIVE = gcap = _core.graph_capture_active
+            _JT_STATE_CAPTURE_ACTIVE = _core._state_capture_active
+        if getattr(cs, "stack", None) or gcap() or _JT_STATE_CAPTURE_ACTIVE():
+            return False
+
+    _owner, py_sig, param_specs, param_names_set, tuple_binder, _pk = _get_kernel_meta(jitfn)
+    if tuple_binder is None:
+        return False
+
+    options = None
+    if kwargs:
+        kw = None
+        for m in kwargs:
+            if m not in param_names_set:
+                if kw is None:
+                    kw = dict(kwargs)
+                if m == "launch_pdl" and kw[m]:
+                    return False
+                if m == "num_ctas":
+                    nctas = kw.pop(m)
+                    if nctas is not None and int(nctas) != 1:
+                        return False
+                elif m in ("num_warps", "num_stages"):
+                    if options is None:
+                        options = {}
+                    options[m] = kw.pop(m)
+                elif m == "maxnreg":
+                    v = kw.pop(m)
+                    if v is not None:
+                        if options is None:
+                            options = {}
+                        options[m] = v
+                elif m == "launch_cooperative_grid":
+                    if kw.pop(m):
+                        return False
+                elif m == "warmup":
+                    if kw.pop(m):
+                        return False
+                elif m == "stream":
+                    if kw.pop(m) is not None:
+                        return False
+                elif m in _LAUNCH_META_DROP:
+                    kw.pop(m, None)
+        call_kw = kwargs if kw is None else kw
+    else:
+        call_kw = None
+
+    try:
+        if call_kw:
+            bound_vals = tuple_binder(*args, **call_kw)
+        else:
+            bound_vals = tuple_binder(*args)
+    except TypeError:
+        return False
+
+    if callable(grid):
+        meta_d = {
+            "num_warps": options.get("num_warps", 4) if options else 4,
+            "num_stages": options.get("num_stages", 3) if options else 3,
+        }
+        for spec, v in zip(param_specs, bound_vals):
+            meta_d[spec[1]] = v
+        grid = grid(meta_d)
+        bound_vals = tuple(meta_d[spec[1]] for spec in param_specs)
+        if _resolved is not None:
+            _resolved["grid"] = grid
+            _resolved["bound_arguments"] = {
+                spec[1]: v for spec, v in zip(param_specs, bound_vals)
+            }
+
+    tg = type(grid)
+    if tg is tuple:
+        lg = len(grid)
+        if not (1 <= lg <= 3):
+            return False
+        if any(isinstance(g, bool) or not isinstance(g, int) for g in grid):
+            return False
+        gx = int(grid[0])
+        gy = int(grid[1]) if lg >= 2 else 1
+        gz = int(grid[2]) if lg == 3 else 1
+    elif tg is int:
+        gx, gy, gz = grid, 1, 1
+    else:
+        return False
+    if gx < 0 or gy < 0 or gz < 0:
+        return False
+
+    if _FLOAT_STRUCT_PACK is None:
+        import struct as _struct
+        _FLOAT_STRUCT_PACK = _struct.Struct("<f")
+        _DOUBLE_STRUCT_PACK = _struct.Struct("<d")
+    f_pack = _FLOAT_STRUCT_PACK
+    d_pack = _DOUBLE_STRUCT_PACK
+
+    key_parts = []
+    operand_vars = []
+    tensor_fixups = []
+    vals = []
+    align_mask = 0
+    launch_dev = -1
+    dtype_cache = _DTYPE_OBJ_PTR_SIG
+    i32_sigs = _I32_SIGS
+    i64_sigs = _I64_SIGS
+
+    for (idx, _name, is_ce, ann, allow_align), val in zip(param_specs, bound_vals):
+        if val is None:
+            key_parts.append(None)
+            continue
+        if is_ce:
+            tv = type(val)
+            if tv is int:
+                key_parts.append((int, val))
+            elif tv is bool:
+                key_parts.append((bool, val))
+            elif tv is str:
+                key_parts.append((str, val))
+            else:
+                if tv is not float:
+                    val = getattr(val, "value", val)
+                key_parts.append(_const_key_fast(val))
+            continue
+        tv = type(val)
+        if tv is var_type or isinstance(val, var_type):
+            if not val.is_cuda or val.numel() <= 0:
+                return False
+            d = val.device_id
+            if d < 0:
+                d = int(jt.current_device())
+            if launch_dev < 0:
+                launch_dev = d
+            elif d != launch_dev:
+                return False
+            dt = val.dtype
+            sig = dtype_cache.get(dt)
+            if sig is None:
+                sig = _ptr_sig(val)
+            key_parts.append(sig)
+            operand_vars.append(val)
+            tensor_fixups.append((len(vals), val, idx, allow_align))
+            vals.append(0)
+        elif tv is int:
+            if ann is not None:
+                sig = ann
+            elif -2147483648 <= val < 2147483648:
+                sig = "i32"
+            elif -9223372036854775808 <= val < 9223372036854775808:
+                sig = "i64"
+            elif 0 <= val < 18446744073709551616:
+                sig = "u64"
+            else:
+                return False
+            key_parts.append(sig)
+            if sig in i32_sigs:
+                vals.append(val & 0xFFFFFFFF)
+            elif sig in i64_sigs:
+                vals.append(val & 0xFFFFFFFFFFFFFFFF)
+            elif sig == "fp32":
+                vals.append(int.from_bytes(f_pack.pack(float(val)), "little"))
+            elif sig == "fp64":
+                vals.append(int.from_bytes(d_pack.pack(float(val)), "little"))
+            else:
+                return False
+            if allow_align and (val & 15) == 0:
+                align_mask |= (1 << idx)
+        elif tv is float:
+            sig = ann if ann is not None else "fp32"
+            key_parts.append(sig)
+            if sig == "fp32":
+                vals.append(int.from_bytes(f_pack.pack(val), "little"))
+            elif sig == "fp64":
+                vals.append(int.from_bytes(d_pack.pack(val), "little"))
+            else:
+                return False
+        elif tv is bool:
+            sig = ann if ann is not None else "i1"
+            key_parts.append(sig)
+            if sig == "fp32":
+                vals.append(int.from_bytes(f_pack.pack(1.0 if val else 0.0), "little"))
+            elif sig == "fp64":
+                vals.append(int.from_bytes(d_pack.pack(1.0 if val else 0.0), "little"))
+            elif sig in i32_sigs or sig in i64_sigs:
+                vals.append(1 if val else 0)
+            else:
+                return False
+        elif hasattr(val, "data_ptr") and hasattr(val, "dtype") and hasattr(val, "shape"):
+            return False
+        else:
+            val = getattr(val, "value", val)
+            tv = type(val)
+            sig = ann if ann is not None else _scalar_sig(val)
+            key_parts.append(sig)
+            if sig in i32_sigs:
+                vals.append(int(val) & 0xFFFFFFFF)
+                if allow_align and tv is int and (val & 15) == 0:
+                    align_mask |= (1 << idx)
+            elif sig in i64_sigs:
+                vals.append(int(val) & 0xFFFFFFFFFFFFFFFF)
+                if allow_align and tv is int and (val & 15) == 0:
+                    align_mask |= (1 << idx)
+            elif sig == "fp32":
+                vals.append(int.from_bytes(f_pack.pack(float(val)), "little"))
+            elif sig == "fp64":
+                vals.append(int.from_bytes(d_pack.pack(float(val)), "little"))
+            else:
+                return False
+
+    if not operand_vars:
+        return False
+    if gx == 0 or gy == 0 or gz == 0:
+        return True
+
+    pending_vars = [v for v in operand_vars if not v.is_finished]
+    if pending_vars:
+        jt.sync(pending_vars, False, False)
+    jt.core._preserve_step_readers(operand_vars)
+
+    for slot_pos, val, idx, allow_align in tensor_fixups:
+        ptr = val.device_ptr_ready
+        vals[slot_pos] = ptr
+        if allow_align and ptr and (ptr & 15) == 0:
+            align_mask |= (1 << idx)
+
+    if not options:
+        opt_key = None
+    elif len(options) == 1:
+        k, v = next(iter(options.items()))
+        opt_key = ((k, (int, v) if type(v) is int else _const_key_fast(v)),)
+    elif len(options) == 2 and "num_warps" in options and "num_stages" in options:
+        ns, nw = options["num_stages"], options["num_warps"]
+        opt_key = (
+            ("num_stages", (int, ns) if type(ns) is int else _const_key_fast(ns)),
+            ("num_warps", (int, nw) if type(nw) is int else _const_key_fast(nw)),
+        )
+    else:
+        opt_key = tuple(sorted((k, _const_key_fast(v)) for k, v in options.items()))
+    fast_key = (id(jitfn), launch_dev, opt_key, align_mask, tuple(key_parts))
+    entry = _FAST_COMPILE_CACHE.get(fast_key)
+    drv = _Driver._insts.get(launch_dev)
+    if drv is None:
+        drv = _Driver.get(launch_dev)
+    rt = _ambient_runtime()
+    before = _current_device(rt)
+    try:
+        if entry is not None and entry[0] is jitfn:
+            _own, func, bx, shared, n_null_scratch = entry
+        else:
+            signature = {}
+            constants = {}
+            aligned_list = []
+            for (idx, name, is_ce, _ann, _aa), val, kp in zip(param_specs, bound_vals, key_parts):
+                if is_ce or val is None:
+                    signature[name] = "constexpr"
+                    constants[name] = getattr(val, "value", val) if val is not None else None
+                else:
+                    signature[name] = kp
+                    if align_mask & (1 << idx):
+                        aligned_list.append(idx)
+            drv.ensure_ctx()
+            info = _compile(jitfn, signature, constants, options,
+                            device=launch_dev, aligned=tuple(aligned_list))
+            if (info.get("launch_pdl")
+                    or info.get("has_tensordesc")
+                    or info.get("launch_cooperative_grid")
+                    or info["scratch"] > 0
+                    or info["profile_scratch"] > 0):
+                return False
+            drv.check_shared_memory(info["shared"])
+            func = drv.get_function(info["cubin"], info["name"])
+            bx = info["num_warps"] * int(getattr(drv, "warp_size", 64))
+            shared = info["shared"]
+            n_null_scratch = (1 if info["has_scratch"] else 0) + (1 if info["has_profile_scratch"] else 0)
+            entry = (jitfn, func, bx, shared, n_null_scratch)
+            with _ROCM_FAST_CACHE_LOCK:
+                if len(_FAST_COMPILE_CACHE) >= 8192:
+                    _FAST_COMPILE_CACHE.clear()
+                _FAST_COMPILE_CACHE[fast_key] = entry
+
+        if n_null_scratch == 2:
+            vals.append(0)
+            vals.append(0)
+        elif n_null_scratch == 1:
+            vals.append(0)
+
+        drv.ensure_ctx()
+        drv.launch_rocm_fast(func, gx, gy, gz, bx, 1, 1, shared, _CUDA_STREAM_PER_THREAD, vals)
+    finally:
+        if before is not None and rt is not None and _current_device(rt) != before:
+            try:
+                rt.cudaSetDevice(ctypes.c_int(before))
+            except EXPECTED as exc:
+                swallowed("triton/backend.py _try_rocm_fast_run: rt.cudaSetDevice(before)", exc)
+    return True
 
 
 def run(jitfn, args, kwargs, grid, warmup=False):
@@ -2201,10 +2945,42 @@ def run(jitfn, args, kwargs, grid, warmup=False):
                     rt.cudaSetDevice(ctypes.c_int(before))
                 except EXPECTED as exc:
                     swallowed("triton/backend.py run: rt.cudaSetDevice(before)", exc)
+    if _IS_ROCM_BACKEND is None:
+        _get_jt()
     resolved = {}
-    if _try_graph_node_launch(jitfn, args, kwargs, grid, _resolved=resolved):
-        return None
+    if _IS_ROCM_BACKEND and current_batch() is None:
+        global _CAPTURE_STATE, _GRAPH_REPLAY_BARRIER, _JT_GRAPH_CAPTURE_ACTIVE, _JT_STATE_CAPTURE_ACTIVE
+        cs = _CAPTURE_STATE
+        if cs is None:
+            from jittor._runtime.graph_replay import (
+                _capture_state as _cs,
+                graph_replay_barrier as _grb,
+            )
+            _CAPTURE_STATE = cs = _cs
+            _GRAPH_REPLAY_BARRIER = _grb
+        gcap = _JT_GRAPH_CAPTURE_ACTIVE
+        if gcap is None:
+            _core = _get_jt().core
+            _JT_GRAPH_CAPTURE_ACTIVE = gcap = _core.graph_capture_active
+            _JT_STATE_CAPTURE_ACTIVE = _core._state_capture_active
+        _env_d = _ENV_DATA
+        _graph_node_env = (
+            (_env_d.get(b"JITTOR_TRITON_GRAPH_NODE") in _TRUTHY_BYTES)
+            if _env_d is not None else _truthy_env("JITTOR_TRITON_GRAPH_NODE")
+        )
+        _in_cap = (
+            bool(getattr(cs, "stack", ()))
+            or bool(gcap())
+            or bool(_JT_STATE_CAPTURE_ACTIVE())
+            or _graph_node_env
+        )
+        if not _in_cap and _try_rocm_fast_run(
+                jitfn, args, kwargs, grid, _skip_cap_check=True, _resolved=resolved):
+            return None
     resolved_grid = resolved.get("grid", grid)
+    if _try_graph_node_launch(jitfn, args, kwargs, resolved_grid, _resolved=resolved):
+        return None
+    resolved_grid = resolved.get("grid", resolved_grid)
     resolved_bound = resolved.get("bound_arguments")
     from jittor._runtime.graph_replay import graph_replay_barrier
     graph_replay_barrier("Triton launch is not recorded in the native graph")
@@ -2593,9 +3369,10 @@ def _run(jitfn, args, kwargs, grid, *, warmup=False, _bound_arguments=None):
 
     guard_enabled = _guard_enabled()
     launch_coop = bool(info.get("launch_cooperative_grid", False))
+    is_rocm_drv = bool(getattr(drv, "is_rocm", False))
     # The C path packs the same slots without a ctypes array per launch.  The
     # guard path rewrites pointers and cooperative launch uses a different API.
-    fast = None if (guard_enabled or launch_coop) else _fast_launcher()
+    fast = None if (guard_enabled or launch_coop or is_rocm_drv) else _fast_launcher()
     fast_vals = [] if fast is not None else None
     overlapping = _overlapping_argument_names({
         name: _tensor_byte_range(value, pointers[name], signature)
@@ -2688,15 +3465,22 @@ def _run(jitfn, args, kwargs, grid, *, warmup=False, _bound_arguments=None):
         params = (ctypes.c_void_p * len(cvals))(
             *[ctypes.cast(ctypes.byref(cv), ctypes.c_void_p) for cv in cvals])
 
-    block = (info["num_warps"] * 32, 1, 1)
+    warp_size = int(getattr(drv, "warp_size", 64 if is_rocm_drv else 32))
+    block = (info["num_warps"] * warp_size, 1, 1)
     drv.ensure_ctx()
     if requested_stream is not None:
         stream_ptr = int(getattr(requested_stream, "cuda_stream", requested_stream))
         if stream_ptr not in (0, _launch_stream()):
-            drv.check(
-                drv.lib.cuStreamSynchronize(ctypes.c_void_p(stream_ptr)),
-                "cuStreamSynchronize",
-            )
+            if is_rocm_drv:
+                drv.check(
+                    drv.lib.hipStreamSynchronize(ctypes.c_void_p(stream_ptr)),
+                    "hipStreamSynchronize",
+                )
+            else:
+                drv.check(
+                    drv.lib.cuStreamSynchronize(ctypes.c_void_p(stream_ptr)),
+                    "cuStreamSynchronize",
+                )
     func = drv.get_function(info["cubin"], info["name"])
     drv.ensure_dynamic_shared(func, info["shared"])  # flash-attn etc. need >48KB
     if os.environ.get("JT_TRITON_DEBUG"):

@@ -182,7 +182,10 @@ def _supports_linear_bias(x, weight, bias):
 
 
 def _rocprim_scan(x, reverse=False):
+    from jittor._core.dtypes import dtype_name
     from jittor._runtime.backend_libraries import get_library_ops
+    if dtype_name(x.dtype) in ("float16", "bfloat16"):
+        return get_library_ops("rocprim").rocprim_cumsum(x.cast("float32"), reverse).cast(x.dtype)
     return get_library_ops("rocprim").rocprim_cumsum(x, reverse)
 
 
@@ -268,7 +271,7 @@ def install_kernels():
         register_kernel("nn.relu", "rocm", _relu_linear_epilogue,
                         dtypes=dtypes, supports=_supports_relu_linear_epilogue, priority=100)
     register_kernel("misc.scan_2d", "rocm", _rocprim_scan,
-                    dtypes={"float32", "float64", "int32", "int64"}, priority=100)
+                    dtypes={"float16", "bfloat16", "float32", "float64", "int32", "int64"}, priority=100)
     scan_dtypes = {'float16', 'bfloat16', 'float32', 'int8', 'uint8',
                    'int16', 'uint16', 'int32', 'uint32', 'int64', 'uint64'}
     register_kernel('misc.scan_2d', 'rocm', _batched_scan, dtypes=scan_dtypes,

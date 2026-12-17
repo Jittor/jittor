@@ -913,7 +913,6 @@ include src/codegen/opt/tuner_manager.cc
 include src/codegen/opt/tuner_manager.h
 include src/codegen/opt/var_relay.cc
 include src/codegen/opt/var_relay.h
-include src/core/async_queue.h
 include src/core/common.h
 include src/core/core.h
 include src/core/event_queue.cc

@@ -74,7 +74,6 @@ void FusedAdamwOp::infer_shape() {
 }
 
 void FusedAdamwOp::jit_prepare(JK& jk) {
-    jk << "«N=" << parameters.size();
     add_jit_define(jk, "T", parameters[0]->dtype());
     add_jit_define(jk, "StepT", step->dtype());
     if (torch_bf16_rounds) jk << "«BF16_STAGED=1";
@@ -97,7 +96,11 @@ void FusedAdamwOp::jit_prepare(JK& jk) {
 // computed in float and stored in the parameter's type. The outputs share the
 // inputs' storage (see infer_shape), so the update is in place.
 namespace {
+#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 1))
+constexpr int kTensors = 256;
+#else
 constexpr int kTensors = 64;
+#endif
 #if defined(IS_ROCM) && defined(BF16_STAGED)
 // Staged narrow updates have many live intermediates from the mandatory
 // per-expression rounding. Use four wave64s per workgroup.

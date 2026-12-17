@@ -123,8 +123,17 @@ void IndexedStorageWriteOp::jit_run() {
     if (!graph_capture_active()) {
         x->note_storage_mutation();
         if (x->autograd_alias) ++*x->autograd_alias->version;
+        if (storage_root && storage_root != x) {
+            storage_root->note_storage_mutation();
+            if (storage_root->autograd_alias
+                    && (!x->autograd_alias
+                        || storage_root->autograd_alias->version != x->autograd_alias->version))
+                ++*storage_root->autograd_alias->version;
+        }
     } else {
         graph_record_mutated_storage(mutation_id, x);
+        if (storage_root && storage_root != x)
+            graph_record_mutated_storage(mutation_id, storage_root);
     }
     if (launch_work) ::jittor::indexed_storage_write_cuda<T><<<std::min<int64>((launch_work+255)/256,4096),256>>>(
         x->ptr<T>(),values->ptr<T>(),layout,device_index_fault());

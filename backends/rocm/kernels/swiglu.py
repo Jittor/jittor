@@ -190,7 +190,8 @@ def _adjacent(gate, value):
 
 
 def split(gate, value, *, kind='silu', allow_dense=True):
-    if (jt.flags.amp_reg or gate.dtype != value.dtype or gate.shape != value.shape
+    from jittor._runtime.amp_context import torch_autocast_active
+    if ((jt.flags.amp_reg and not torch_autocast_active()) or gate.dtype != value.dtype or gate.shape != value.shape
             or not gate.numel()):
         return None
     training = _output_requires_grad(gate, value)
@@ -208,7 +209,8 @@ def split(gate, value, *, kind='silu', allow_dense=True):
 
 
 def gelu_and_mul(gate, value, *, dense_gate):
-    if _output_requires_grad(gate, value) or jt.flags.amp_reg:
+    from jittor._runtime.amp_context import torch_autocast_active
+    if _output_requires_grad(gate, value) or (jt.flags.amp_reg and not torch_autocast_active()):
         return None
     gate = gate._input(0) if gate._is_pending_contiguous() else gate
     value = value._input(0) if value._is_pending_contiguous() else value

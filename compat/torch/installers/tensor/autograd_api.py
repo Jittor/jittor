@@ -31,6 +31,11 @@ def _initial_leaf_gradient(parameter, gradient):
                     or resolved.device != gradient.device):
                 raise RuntimeError("leaf gradient layout resolver changed gradient shape, dtype or device")
             return resolved
+        if (sizes == (0,) and parameter.__dict__.get("_torch_post_accumulate_hooks")
+                and parameter.is_backward_leaf and gradient.numel()):
+            # A hook may consume the full gradient after the module has
+            # released its storage. The empty placeholder has no layout.
+            return gradient.contiguous()
     extent = 1
     dense = True
     for axis in sorted(range(len(sizes)), key=lambda i: strides[i]):
@@ -125,7 +130,7 @@ def _register_post_accumulate_grad_hook(self, hook):
     self.__dict__["_torch_post_accumulate_next_id"] = key + 1
     hooks[key] = hook
     _register_leaf(self)
-    return _RemovableHandle(lambda: hooks.pop(key, None))
+    return _RemovableHandle(lambda: hooks.pop(key, None), key)
 
 
 def _run_post_accumulate_hooks(leaves, grad_by_id, create_graph=False):
@@ -250,9 +255,40 @@ def _optimizer_maybe_has_fsdp_params(opt):
     return False
 
 
+def _accumulate_replayed_leaves(values, leaves, gradients):
+    """Finish a reentrant backward phase before replaying the next block."""
+    parameters = []
+    published = {}
+    with _owner.jt.no_grad():
+        for i, (parameter, leaf, grad) in enumerate(zip(values, leaves, gradients)):
+            # Only original hook-managed leaves can be accumulated here.
+            # Detached inputs and functional parameters use the outer tape.
+            if (grad is None or leaf is not parameter
+                    or not parameter.__dict__.get("_torch_post_accumulate_hooks")):
+                continue
+            if grad.dtype != parameter.dtype:
+                grad = grad.cast(parameter.dtype)
+            previous = parameter.grad
+            if previous is None:
+                parameter.grad = _initial_leaf_gradient(parameter, grad)
+            else:
+                previous.add_(grad)
+            gradients[i] = None
+            parameters.append(parameter)
+            published[id(parameter)] = grad
+    if parameters:
+        _run_post_accumulate_hooks(parameters, published)
+
+
 def _backward(self, gradient=None, retain_graph=None, create_graph=False, inputs=None):
-    with _get_autograd_mod()._backward_callbacks():
-        return _backward_impl(self, gradient, retain_graph, create_graph, inputs=inputs)
+    from jittor.autograd.checkpoint import _replay_accumulator
+    accumulator = _accumulate_replayed_leaves if inputs is None and not create_graph else None
+    token = _replay_accumulator.set(accumulator)
+    try:
+        with _get_autograd_mod()._backward_callbacks():
+            return _backward_impl(self, gradient, retain_graph, create_graph, inputs=inputs)
+    finally:
+        _replay_accumulator.reset(token)
 
 
 def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, inputs=None):

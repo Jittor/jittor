@@ -15,6 +15,43 @@ from jittor._runtime.dispatch import backend_op
 _CUDA_EAGER_UNARY = getattr(jt.core, "_cuda_eager_unary", None)
 _CUDA_EAGER_RMS_NORM = getattr(jt.core, "_cuda_eager_rms_norm", None)
 _BACKEND_UNARY_EXT = backend_op("unary_ext")
+_CANONICAL_RMS_NORM_IMPLS = None
+
+
+def _get_canonical_rms_norm_impls():
+    global _CANONICAL_RMS_NORM_IMPLS
+    if _CANONICAL_RMS_NORM_IMPLS is None:
+        try:
+            from jittor.backends.cuda.kernels.nn import rms_norm_cuda as _rc
+            def _raw(attr):
+                fn = getattr(_rc, attr, None)
+                return getattr(fn, "__wrapped__", fn)
+            _CANONICAL_RMS_NORM_IMPLS = (
+                _raw("_rms_norm_single_round_cuda"),
+                _raw("_rms_norm_cuda"),
+                _raw("_rms_norm_weightless_cuda"),
+            )
+        except ImportError as exc:
+            from ....diagnostics import swallowed
+            swallowed("torch/installers/nn/functional.py _get_canonical_rms_norm_impls", exc)
+            _CANONICAL_RMS_NORM_IMPLS = (None, None, None)
+    return _CANONICAL_RMS_NORM_IMPLS
+
+
+def _rms_norm_inference_overridden(has_weight):
+    from jittor._runtime import dispatch as _jt_dispatch
+    canonical = _get_canonical_rms_norm_impls()
+    ops = (("nn.rms_norm.single_round.inference", 0), ("nn.rms_norm.inference", 1))
+    if not has_weight:
+        ops = ops + (("nn.rms_norm.weightless.inference", 2),)
+    for op_name, idx in ops:
+        entries = _jt_dispatch._kernels.get((op_name, "cuda"))
+        if not entries:
+            continue
+        expected = canonical[idx]
+        if len(entries) != 1 or getattr(entries[0], "implementation", None) is not expected:
+            return True
+    return False
 
 def _embedding_compat(input, weight, padding_idx=None, max_norm=None,
                       norm_type=2.0, scale_grad_by_freq=False, sparse=False):
@@ -150,7 +187,8 @@ def _rms_norm(input, normalized_shape, weight=None, eps=None):
             and tuple(input.shape[-1:]) == normalized
             and (weight is None or (
                 _dtype_to_str(weight.dtype) == name
-                and tuple(weight.shape) == normalized))):
+                and tuple(weight.shape) == normalized))
+            and not _rms_norm_inference_overridden(weight is not None)):
         eager = _CUDA_EAGER_RMS_NORM(input, weight, float(eps), False)
         if eager is not None:
             return eager
@@ -173,16 +211,133 @@ def _rms_norm(input, normalized_shape, weight=None, eps=None):
         out = out * weight.cast(wide)
     return out.cast(name)
 
+# Bit 2 of FastUnaryExtOp flags_arg (matches kFastUnaryUseOutputGrad in
+# backends/cuda/ops/elementwise/fast_unary_ext_op.cc). Passed ONLY for
+# trainable in-place LeakyRelu / Elu / Celu / Selu so out-of-place calls stay
+# input-based with full FP32-opmath precision and output-mutation safety.
+_FAST_UNARY_USE_OUTPUT_GRAD = 1 << 2
+
+
+def _check_inplace_trainable(input):
+    if not jt.flags.no_grad and input.requires_grad:
+        input._check_inplace_autograd()
+        if input._view_base_is_trainable_leaf():
+            raise RuntimeError(
+                "a view of a leaf Variable that requires grad is being used in an in-place operation."
+            )
+
+
+class _ZeroGradTap(jt.Function):
+    """Carry a differentiable zero-gradient edge from `x` without reading `x` in backward."""
+
+    def execute(self, x):
+        self._shape = tuple(int(d) for d in x.shape)
+        self._dtype = x.dtype
+        self._device = x.device
+        from ...tensor_state import compatibility_owner
+        with tensor_frontend(compatibility_owner(jt).Var, device=self._device):
+            out = jt.zeros((), dtype=self._dtype)
+        out.start_grad()
+        return out
+
+    def grad(self, grad_out):
+        from ...tensor_state import compatibility_owner
+        with tensor_frontend(compatibility_owner(jt).Var, device=self._device):
+            return jt.zeros(self._shape, dtype=self._dtype)
+
+
+class _RejectInplaceBackward(jt.Function):
+    """Allow forward to succeed (matching PyTorch) and raise RuntimeError if backward runs."""
+
+    def __init__(self, message, value):
+        super().__init__()
+        self._message = message
+        self._value = value
+
+    def execute(self, x):
+        out = self._value.detach()
+        out.start_grad()
+        return out
+
+    def grad(self, grad_out):
+        raise RuntimeError(self._message)
+
+
+class _MaskedHardtanh(jt.Function):
+    """Hardtanh saving only a pre-mutation 1-byte boolean mask.
+
+    Avoids saving either `x` (so in-place mutation of `x` succeeds) or `y` (so
+    subsequent `y.add_(1)` succeeds matching PyTorch), handles exact and
+    non-exact FP16/BF16 bounds and NaN bounds in FP32 opmath, and preserves
+    default `create_graph=True` double backward via `_ZeroGradTap`.
+    """
+
+    def __init__(self, tap, min_val, max_val):
+        super().__init__()
+        self._tap = tap
+        self._min_val = float(min_val)
+        self._max_val = float(max_val)
+
+    def execute(self, x):
+        dtype = _dtype_to_str(x.dtype)
+        compare = x.float32() if dtype in ("float16", "bfloat16") else x
+        self._saturated = ((compare <= self._min_val) | (compare >= self._max_val)).detach()
+        if math.isnan(self._min_val) or math.isnan(self._max_val):
+            res = jt.full_like(x, float("nan")).detach()
+        else:
+            xd = x.detach()
+            res = _BACKEND_UNARY_EXT(xd, 30, self._min_val, self._max_val, 0)
+            if res is None:
+                res = jt.nn.hardtanh(xd, self._min_val, self._max_val)
+        res.start_grad()
+        return res
+
+    def grad(self, grad_out):
+        from ...autograd import _backward_create_graph
+        dx = jt.ternary(self._saturated, jt.zeros_like(grad_out), grad_out)
+        if _backward_create_graph.get():
+            dx = dx + self._tap
+        return dx
+
+
+class _InplaceLeakyReluCPU(jt.Function):
+    """CPU trainable in-place LeakyReLU with zero-slope double-backward edge."""
+
+    def __init__(self, tap, slope):
+        super().__init__()
+        self._tap = tap
+        self._slope = float(slope)
+
+    def execute(self, x):
+        self._pos = (x > 0).detach()
+        xd = x.detach()
+        res = jt.ternary(self._pos, xd, xd * self._slope)
+        res.start_grad()
+        return res
+
+    def grad(self, grad_out):
+        from ...autograd import _backward_create_graph
+        dx = jt.ternary(self._pos, grad_out, grad_out * self._slope)
+        if _backward_create_graph.get():
+            dx = dx + self._tap
+        return dx
+
+
 def _selu(input, inplace=False):
     _check_activation_input(input, "selu")
-    res = _BACKEND_UNARY_EXT(input, 33, 0.0, 0.0, 0)
+    trainable_ip = inplace and not jt.flags.no_grad and input.requires_grad
+    if trainable_ip:
+        _check_inplace_trainable(input)
+    flags = _FAST_UNARY_USE_OUTPUT_GRAD if trainable_ip else 0
+    res = _BACKEND_UNARY_EXT(input, 33, 0.0, 0.0, flags)
     if res is not None:
         return _activation_result(input, res, inplace)
     a = 1.6732632423543772848170429916717
     s = 1.0507009873554804934193349852946
-    negative_input = jt.ternary(input > 0, 0.0, input)
+    le_zero = input <= 0
+    negative_input = jt.ternary(le_zero, input, 0.0)
     negative = a * jt.expm1(negative_input)
-    output = jt.ternary(input > 0, s * input, s * negative)
+    output = jt.ternary(le_zero, s * negative, s * input)
     return _activation_result(input, output, inplace)
 
 
@@ -190,10 +345,12 @@ def _hardtanh(input, min_val=-1.0, max_val=1.0, inplace=False):
     _check_activation_input(input, "hardtanh")
     if min_val > max_val:
         raise ValueError("min_val cannot be greater than max_val")
-    res = _BACKEND_UNARY_EXT(input, 30, float(min_val), float(max_val), 0)
-    if res is not None:
-        return _activation_result(input, res, inplace)
     dtype = _dtype_to_str(input.dtype)
+    grad_off = jt.flags.no_grad or input.is_stop_grad() or not input.requires_grad
+    if not inplace or grad_off:
+        res = _BACKEND_UNARY_EXT(input, 30, float(min_val), float(max_val), 0)
+        if res is not None:
+            return _activation_result(input, res, inplace)
     if dtype == "bool" or dtype.startswith("complex"):
         raise NotImplementedError(f"hardtanh does not support {dtype} inputs")
     if "int" in dtype:
@@ -202,15 +359,16 @@ def _hardtanh(input, min_val=-1.0, max_val=1.0, inplace=False):
         if min_val > info.max or max_val < info.min:
             raise RuntimeError(f"hardtanh bounds are outside the representable range of {dtype}")
         output = jt.nn.hardtanh(input, max(min_val, info.min), min(max_val, info.max))
-    elif jt.flags.no_grad or input.is_stop_grad():
-        output = jt.nn.hardtanh(input, min_val, max_val)
+    elif grad_off:
+        if math.isnan(float(min_val)) or math.isnan(float(max_val)):
+            output = jt.full_like(input, float("nan"))
+        else:
+            output = jt.nn.hardtanh(input, min_val, max_val)
     else:
-        # Hardtanh has zero gradient at either bound. Compare in opmath
-        # precision for half and bfloat16, whose clipping rounds the bounds.
-        compare = input.float32() if dtype in ("float16", "bfloat16") else input
-        saturated = (compare <= min_val) | (compare >= max_val)
-        clipped = jt.nn.hardtanh(input, min_val, max_val)
-        output = jt.ternary(saturated, clipped.detach(), input)
+        if inplace:
+            _check_inplace_trainable(input)
+        tap = _ZeroGradTap.apply(input)
+        output = _MaskedHardtanh(tap, min_val, max_val)(input)
     return _activation_result(input, output, inplace)
 
 
@@ -455,12 +613,43 @@ def _celu_(input, alpha=1.0):
 
 def _leaky_relu_(input, negative_slope=0.01):
     _check_activation_input(input, "leaky_relu_")
+    trainable_ip = not jt.flags.no_grad and input.requires_grad
+    if trainable_ip:
+        _check_inplace_trainable(input)
+        res = _BACKEND_UNARY_EXT(input, 39, float(negative_slope), 0.0, _FAST_UNARY_USE_OUTPUT_GRAD)
+        if res is not None:
+            return _activation_result(input, res, True)
+        if math.isnan(float(negative_slope)) or negative_slope < 0:
+            out = jt.nn.leaky_relu(input, scale=negative_slope)
+            out = _RejectInplaceBackward(
+                "In-place leakyReLu backward calculation is triggered with a negative slope which is not supported.",
+                out,
+            )(input)
+        else:
+            tap = _ZeroGradTap.apply(input)
+            out = _InplaceLeakyReluCPU(tap, negative_slope)(input)
+        return _activation_result(input, out, True)
     out = jt.nn.leaky_relu(input, scale=negative_slope)
     return _activation_result(input, out, True)
 
 
 def _elu_(input, alpha=1.0):
     _check_activation_input(input, "elu_")
+    trainable_ip = not jt.flags.no_grad and input.requires_grad
+    if trainable_ip:
+        _check_inplace_trainable(input)
+        res = _BACKEND_UNARY_EXT(input, 31, float(alpha), 0.0, _FAST_UNARY_USE_OUTPUT_GRAD)
+        if res is not None:
+            return _activation_result(input, res, True)
+        le_zero = input <= 0
+        negative_x = jt.ternary(le_zero, input, 0.0)
+        out = jt.ternary(le_zero, alpha * jt.expm1(negative_x), input)
+        if math.isnan(float(alpha)) or alpha < 0:
+            out = _RejectInplaceBackward(
+                "In-place elu backward calculation is triggered with a negative slope which is not supported.",
+                out,
+            )(input)
+        return _activation_result(input, out, True)
     out = jt.nn.elu(input, alpha=alpha)
     return _activation_result(input, out, True)
 
@@ -1101,17 +1290,28 @@ def _api_F_celu(input, alpha=1.0, inplace=False):
     _check_activation_input(input, "celu")
     if alpha == 0:
         raise RuntimeError("ZeroDivisionError: alpha cannot be 0 for CELU")
-    res = _BACKEND_UNARY_EXT(input, 32, float(alpha), 0.0, 0)
+    trainable_ip = inplace and not jt.flags.no_grad and input.requires_grad
+    if trainable_ip:
+        _check_inplace_trainable(input)
+    flags = _FAST_UNARY_USE_OUTPUT_GRAD if trainable_ip else 0
+    res = _BACKEND_UNARY_EXT(input, 32, float(alpha), 0.0, flags)
     if res is not None:
         return _activation_result(input, res, inplace)
     from jittor._runtime.dispatch import try_dispatch
     from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
     fast = try_dispatch("nn.celu", input, alpha=alpha)
     if fast is not None:
-        return _activation_result(input, fast, inplace)
-    negative_input = jt.ternary(input > 0, 0.0, input)
-    negative = alpha * jt.expm1(negative_input / alpha)
-    output = jt.ternary(input > 0, input, negative)
+        output = fast
+    else:
+        le_zero = input <= 0
+        negative_input = jt.ternary(le_zero, input, 0.0)
+        negative = alpha * jt.expm1(negative_input / alpha)
+        output = jt.ternary(le_zero, negative, input)
+    if trainable_ip and (math.isnan(float(alpha)) or alpha < 0):
+        output = _RejectInplaceBackward(
+            "In-place elu backward calculation is triggered with a negative slope which is not supported.",
+            output,
+        )(input)
     return _activation_result(input, output, inplace)
 
 
@@ -1138,6 +1338,48 @@ def _install_functional(ctx):
     if hasattr(F, "batch_norm"):
         from ...fx.proxy import wrap
         F.batch_norm = wrap(F.batch_norm)
+    if hasattr(nn, "dropout"):
+        def _dropout(input, p=0.5, training=True, inplace=False):
+            if p < 0.0 or p > 1.0:
+                raise ValueError(
+                    "dropout probability has to be between 0 and 1, but got %s" % (p,)
+                )
+            inplace = bool(inplace)
+            if not isinstance(training, bool):
+                raise TypeError(
+                    "dropout(): argument 'train' (position 3) must be bool, not %s"
+                    % (type(training).__name__,)
+                )
+            p_val = float(p)
+            if math.isnan(p_val):
+                raise RuntimeError(
+                    "dropout probability has to be between 0 and 1, but got %s" % (p,)
+                )
+            if not training or p_val == 0.0 or input.numel() == 0:
+                return input
+            dtype_name = _dtype_to_str(input.dtype)
+            is_float = dtype_name in ("float16", "bfloat16", "float32", "float64")
+            if p_val < 1.0 and not is_float:
+                if getattr(getattr(input, "device", None), "type", None) == "cuda" and not inplace:
+                    raise NotImplementedError(
+                        '"dropout" not implemented for \'%s\'' % (dtype_name,)
+                    )
+                raise RuntimeError(
+                    "result type Float can't be cast to the desired output type %s"
+                    % (dtype_name,)
+                )
+            if inplace:
+                _check_inplace_trainable(input)
+            if not input.requires_grad and not jt.flags.no_grad:
+                with jt.no_grad():
+                    out = nn.dropout(input, p=p_val, is_train=True)
+            else:
+                out = nn.dropout(input, p=p_val, is_train=True)
+            if inplace:
+                input.copy_(out)
+                return input
+            return out
+        F.dropout = _dropout
     if hasattr(nn, "relu"): F.relu = nn.relu
     if hasattr(nn, "gelu"): F.gelu = nn.gelu
     if hasattr(nn, "softmax"):

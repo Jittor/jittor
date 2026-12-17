@@ -7,7 +7,7 @@ import jittor as jt
 
 from .graph_replay import (
     _TRACING, _Unreplayable, _capture_barriers, _element_size, _module_vars,
-    _no_auto, _output_template, _plain_output_state, _rebuild,
+    _no_auto, _output_template, _rebuild,
 )
 from .step_capture import StepCapture, _GraphPool
 

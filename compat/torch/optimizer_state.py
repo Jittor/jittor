@@ -41,11 +41,6 @@ _NATIVE_TO_TORCH_STATE = {
 }
 
 
-def _torch_state_key(kind, native):
-    """The Torch spelling of a native buffer key, or None."""
-    return _NATIVE_TO_TORCH_STATE.get(kind, {}).get(native)
-
-
 def _native_state_key(kind, torch):
     """The native buffer key for a Torch state key, or None."""
     return _TORCH_TO_NATIVE_STATE.get(kind, {}).get(torch)
@@ -357,3 +352,45 @@ def _state_setter(self, value):
     _optimizer_extra_state(self).clear()
     for param, entry in value.items():
         view[param] = entry
+
+
+def _bf16_replay_signature(opt, group, decoupled_weight_decay=True):
+    # Replacing a list slot is different from changing its existing tensor:
+    # the retained step graph owns the old Python holder, not the mapping.
+    params = group['params']
+    return (tuple(map(id, opt.param_groups)), id(group.get('_torch_steps')),
+            tuple((id(p), p.requires_grad,
+                   bool(getattr(getattr(p, '_jittor_gradient_hooks', None), 'hooks', None)),
+                   bool(getattr(p, '_torch_post_accumulate_hooks', None)),
+                   hasattr(p, '_jittor_ddp_state'), hasattr(p, '_jittor_fsdp2_entry')) for p in params),
+            tuple(map(id, group['m'])), tuple(map(id, group['values'])), int(jt.flags.amp_reg),
+            bool(group.get('decoupled_weight_decay', decoupled_weight_decay)),
+            tuple(group.get(k) for k in ('fused', 'foreach', 'amsgrad', 'maximize',
+                                         'differentiable', 'capturable')),
+            opt.__dict__.get('_amp_found_inf') is None)
+
+
+def _select_rocm_bf16_adamw(opt, pg, active, decoupled_weight_decay, lr, b0, b1,
+                            weight_decay, eps, step_capture, optimizer_update_fn):
+    from jittor._runtime import dispatch as _dispatch
+    from .context import get_install_context
+    if (opt.__dict__.get('_amp_found_inf') is not None
+            or not all(type(x) in (float, int) for x in (lr, b0, b1, weight_decay, eps))
+            or _dispatch.dispatch_context(active[0][0]).backend != 'rocm'):
+        return None
+    frontend = get_install_context(jt).target_namespace
+    types = (jt.core.Var, frontend.Tensor, frontend.nn.Parameter)
+    if not (all(type(t) in types for row in active for t in row[:4])
+            and all(type(t) is jt.Var or getattr(type(t), '_optimizer_update', None)
+                    is optimizer_update_fn for row in active for t in row[:3])):
+        return None
+    fused_impl = _dispatch.select_kernel('optim.torch_adamw_bf16', active)
+    if fused_impl is not None and step_capture.active():
+        # An optimizer-only closure could be reading stale external
+        # .grad objects on every replay. Do not extend admission to it.
+        if not step_capture.captures_gradients_of([row[0] for row in active]):
+            step_capture.refuse('BF16 AdamW needs gradients from the captured backward')
+        step_capture.guard(
+            lambda g=pg, d=decoupled_weight_decay: _bf16_replay_signature(opt, g, d)
+        )
+    return fused_impl

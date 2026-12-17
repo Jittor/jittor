@@ -21,7 +21,6 @@
 
 namespace jittor {
 
-extern PyHeapTypeObject PyjtVarHolder;
 DECLARE_RUNTIME_FLAG(bool, no_grad);
 DECLARE_FLAG(int, amp_reg);
 DECLARE_FLAG(int, keep_graph);

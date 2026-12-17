@@ -6,7 +6,7 @@ import types
 from contextlib import contextmanager
 
 from jittor_core import Var
-from jittor._core.module import Module, _walk
+from jittor._core.module import Module, _walk_modules
 
 
 def flatten(value, tensors, memo):
@@ -147,7 +147,8 @@ def _write_slot(owner, name, value):
 
 
 class Capture:
-    def __init__(self, function, args, kwargs):
+    def __init__(self, function, args, kwargs, *, track_modules=False):
+        self.modules = [] if track_modules else None
         self.function = function
         self.values = []
         self.memo = {}
@@ -171,7 +172,9 @@ class Capture:
         if isinstance(value, Var):
             self._add(value)
         elif isinstance(value, Module):
-            for _, owner in _walk(value):
+            for owner in _walk_modules(value):
+                if self.modules is not None:
+                    self.modules.append(owner)
                 for name, tensor, role in owner._var_roles():
                     key = (id(owner), name)
                     if key in self._slot_seen:
@@ -189,6 +192,11 @@ class Capture:
             self._visit(value.func)
             self._visit(value.args)
             self._visit(value.keywords)
+        elif isinstance(value, types.BuiltinMethodType) and isinstance(value.__self__, Module):
+            # PyJT exposes Module.__call__ as a bound C function, including
+            # super().__call__ wrapped by functools.partial. Its receiver still
+            # owns the parameter and buffer slots needed by rematerialization.
+            self._visit(value.__self__)
         elif isinstance(value, types.MethodType):
             self._visit(value.__self__)
             self._visit(value.__func__)

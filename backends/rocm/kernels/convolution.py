@@ -6,18 +6,19 @@ from numbers import Integral
 
 import jittor as jt
 from jittor._core.dtypes import dtype_name
+from jittor._runtime.amp_context import torch_autocast_active
 from jittor._runtime.core_api import _output_requires_grad, _stop_grad_outputs
 from jittor.nn.functional._amp import bias_for_compute_dtype, prefers_half
 
 
 def _depthwise_shape(x, weight, bias, stride, padding, dilation, groups, enabled):
-    # The grouped fallback also handles channel multipliers, AMP, and autograd.
+    # The grouped fallback also handles channel multipliers and non-torch AMP.
     dtype = dtype_name(x.dtype)
-    if (not enabled or jt.flags.amp_reg or dtype not in ('float16', 'bfloat16', 'float32')
+    if (not enabled or (jt.flags.amp_reg and not torch_autocast_active())
+            or dtype not in ('float16', 'bfloat16', 'float32')
             or x.ndim != 4 or weight.ndim != 4 or dtype_name(weight.dtype) != dtype
             or groups <= 1 or groups != x.shape[1] or tuple(weight.shape[:2]) != (groups, 1)
-            or (bias is not None and (tuple(bias.shape) != (groups,) or dtype_name(bias.dtype) != dtype))
-            or _output_requires_grad(x, weight, bias)):
+            or (bias is not None and (tuple(bias.shape) != (groups,) or dtype_name(bias.dtype) != dtype))):
         return None
     kh, kw = weight.shape[-2:]
     # Conv1d lowers to 2-D with a singleton spatial axis. Keep FP32 2-D
@@ -75,7 +76,7 @@ def _depthwise_source(kh, kw, stride, padding, dilation, with_bias):
     }
     constexpr int threads = 128;
     const int count = out0->num;
-    auto stream = static_cast<hipStream_t>(backend_ops(BackendId::Rocm).compute_stream(current_device()));
+    auto stream = static_cast<hipStream_t>(backend_ops(BackendId::Rocm).compute_stream(out0->device_id >= 0 ? out0->device_id : current_device()));
     hip_depthwise_conv2d<<<(count + (long long)threads - 1) / threads, threads, 0, stream>>>(
         in0_p, in1_p, out0_p%(bias_input)s, count,
         in0->shape[1], in0->shape[2], in0->shape[3], out0->shape[2], out0->shape[3]);
@@ -88,7 +89,184 @@ def _depthwise_source(kh, kw, stride, padding, dilation, with_bias):
 _STREAM_HEADER = '#include "runtime/backend.h"\n#include "runtime/device.h"\n#include <hip/hip_runtime.h>'
 
 
+@lru_cache(maxsize=128)
+def _depthwise_dx_source(kh, kw, stride, padding, dilation):
+    return r'''
+    __global__ static void hip_depthwise_conv2d_dx(
+            const in0_type* dy, const in1_type* weight, out0_type* dx,
+            int count, int channels, int height, int width, int oh, int ow) {
+        const int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= count) return;
+        const int col = i %% width;
+        const int row = i / width %% height;
+        const int plane = i / width / height;
+        const int channel = plane %% channels;
+        const auto* grad_plane = dy + (long long)plane * oh * ow;
+        const auto* filter = weight + (long long)channel * %(kh)d * %(kw)d;
+        float sum = 0.f;
+        #pragma unroll
+        for (int r = 0; r < %(kh)d; ++r) {
+            const long long hy = (long long)row + %(ph)d - (long long)r * %(dh)d;
+            if (hy >= 0 && hy %% %(sh)d == 0) {
+                const long long oy = hy / %(sh)d;
+                if (oy < oh) {
+                    #pragma unroll
+                    for (int c = 0; c < %(kw)d; ++c) {
+                        const long long hx = (long long)col + %(pw)d - (long long)c * %(dw)d;
+                        if (hx >= 0 && hx %% %(sw)d == 0) {
+                            const long long ox = hx / %(sw)d;
+                            if (ox < ow)
+                                sum = fmaf(float(grad_plane[oy * ow + ox]), float(filter[r * %(kw)d + c]), sum);
+                        }
+                    }
+                }
+            }
+        }
+        dx[i] = out0_type(sum);
+    }
+    constexpr int threads = 128;
+    const int count = out0->num;
+    auto stream = static_cast<hipStream_t>(backend_ops(BackendId::Rocm).compute_stream(out0->device_id >= 0 ? out0->device_id : current_device()));
+    hip_depthwise_conv2d_dx<<<(count + (long long)threads - 1) / threads, threads, 0, stream>>>(
+        in0_p, in1_p, out0_p, count,
+        out0->shape[1], out0->shape[2], out0->shape[3], in0->shape[2], in0->shape[3]);
+    CHECK(hipGetLastError() == hipSuccess);
+    ''' % dict(kh=kh, kw=kw, sh=stride[0], sw=stride[1], ph=padding[0], pw=padding[1],
+               dh=dilation[0], dw=dilation[1])
+
+
+@lru_cache(maxsize=128)
+def _depthwise_dw_source(kh, kw, stride, padding, dilation):
+    return r'''
+    __global__ __launch_bounds__(256) static void hip_depthwise_conv2d_dw(
+            const in0_type* input, const in1_type* dy, out0_type* dw,
+            int n, int channels, int height, int width, int oh, int ow) {
+        const int blk = blockIdx.x;
+        const int tap = blk %% (%(kh)d * %(kw)d);
+        const int channel = blk / (%(kh)d * %(kw)d);
+        const int r = tap / %(kw)d;
+        const int c = tap %% %(kw)d;
+        const long long total = (long long)n * oh * ow;
+        const long long o_plane = (long long)oh * ow;
+        const long long i_plane = (long long)height * width;
+        float sum = 0.f;
+        for (long long idx = threadIdx.x; idx < total; idx += 256) {
+            const int ni = int(idx / o_plane);
+            const int rem = int(idx - (long long)ni * o_plane);
+            const int oy = rem / ow;
+            const int ox = rem - oy * ow;
+            const long long y = (long long)oy * %(sh)d - %(ph)d + (long long)r * %(dh)d;
+            const long long x = (long long)ox * %(sw)d - %(pw)d + (long long)c * %(dw)d;
+            if (y >= 0 && y < height && x >= 0 && x < width) {
+                const long long plane = (long long)ni * channels + channel;
+                sum = fmaf(float(dy[plane * o_plane + rem]),
+                           float(input[plane * i_plane + y * width + x]), sum);
+            }
+        }
+        const int lane = threadIdx.x %% warpSize, group = threadIdx.x / warpSize;
+        for (int delta = warpSize / 2; delta; delta >>= 1)
+            sum += __shfl_down(sum, delta);
+        __shared__ float shared[8];
+        if (!lane) shared[group] = sum;
+        __syncthreads();
+        if (!threadIdx.x) {
+            float total_sum = shared[0];
+            #pragma unroll
+            for (int g = 1; g < 256 / warpSize; ++g) total_sum += shared[g];
+            dw[blk] = out0_type(total_sum);
+        }
+    }
+    const int blocks = out0->num;
+    auto stream = static_cast<hipStream_t>(backend_ops(BackendId::Rocm).compute_stream(out0->device_id >= 0 ? out0->device_id : current_device()));
+    if (blocks) {
+        hip_depthwise_conv2d_dw<<<blocks, 256, 0, stream>>>(
+            in0_p, in1_p, out0_p,
+            in0->shape[0], in0->shape[1], in0->shape[2], in0->shape[3], in1->shape[2], in1->shape[3]);
+        CHECK(hipGetLastError() == hipSuccess);
+    }
+    ''' % dict(kh=kh, kw=kw, sh=stride[0], sw=stride[1], ph=padding[0], pw=padding[1],
+               dh=dilation[0], dw=dilation[1])
+
+
+_DEPTHWISE_DB_SOURCE = r'''
+__global__ __launch_bounds__(256) static void hip_depthwise_conv2d_db(
+        const in0_type* dy, out0_type* db, int n, int channels, int oh, int ow) {
+    const int channel = blockIdx.x;
+    const long long o_plane = (long long)oh * ow;
+    const long long total = (long long)n * o_plane;
+    float sum = 0.f;
+    for (long long idx = threadIdx.x; idx < total; idx += 256) {
+        const int ni = int(idx / o_plane);
+        const int rem = int(idx - (long long)ni * o_plane);
+        sum += float(dy[((long long)ni * channels + channel) * o_plane + rem]);
+    }
+    const int lane = threadIdx.x % warpSize, group = threadIdx.x / warpSize;
+    for (int delta = warpSize / 2; delta; delta >>= 1)
+        sum += __shfl_down(sum, delta);
+    __shared__ float shared[8];
+    if (!lane) shared[group] = sum;
+    __syncthreads();
+    if (!threadIdx.x) {
+        float total_sum = shared[0];
+        #pragma unroll
+        for (int g = 1; g < 256 / warpSize; ++g) total_sum += shared[g];
+        db[channel] = out0_type(total_sum);
+    }
+}
+const int channels = out0->num;
+auto stream = static_cast<hipStream_t>(backend_ops(BackendId::Rocm).compute_stream(out0->device_id >= 0 ? out0->device_id : current_device()));
+if (channels) {
+    hip_depthwise_conv2d_db<<<channels, 256, 0, stream>>>(
+        in0_p, out0_p, in0->shape[0], channels, in0->shape[2], in0->shape[3]);
+    CHECK(hipGetLastError() == hipSuccess);
+}
+'''
+
+
+class _DepthwiseConv2dTraining(jt.Function):
+    def execute(self, x, weight, bias, stride, padding, dilation, shape):
+        x_c = x if x._storage_is_contiguous() else x.contiguous()
+        w_c = weight if weight._storage_is_contiguous() else weight.contiguous()
+        b_c = None if bias is None else (bias if bias._storage_is_contiguous() else bias.contiguous())
+        inputs = [x_c, w_c] + ([b_c] if b_c is not None else [])
+        kh, kw = map(int, w_c.shape[-2:])
+        src = _depthwise_source(kh, kw, stride, padding, dilation, b_c is not None)
+        out = jt.code(shape, x_c.dtype, inputs,
+                      cuda_header=_STREAM_HEADER, cuda_src=src, backend='rocm')
+        self.saved = (x_c, w_c, b_c is not None, stride, padding, dilation, kh, kw,
+                      not x.is_stop_grad(), not weight.is_stop_grad(),
+                      bias is not None and not bias.is_stop_grad())
+        return out
+
+    def grad(self, dy):
+        x_c, w_c, has_bias, stride, padding, dilation, kh, kw, need_dx, need_dw, need_db = self.saved
+        dy_c = dy if dy._storage_is_contiguous() and dy.dtype == x_c.dtype else dy.cast(x_c.dtype).contiguous()
+        dx = None
+        if need_dx:
+            dx = jt.code(x_c.shape, x_c.dtype, [dy_c, w_c],
+                         cuda_header=_STREAM_HEADER,
+                         cuda_src=_depthwise_dx_source(kh, kw, stride, padding, dilation),
+                         backend='rocm')
+            dx._set_first_order_only()
+        dw = None
+        if need_dw:
+            dw = jt.code(w_c.shape, w_c.dtype, [x_c, dy_c],
+                         cuda_header=_STREAM_HEADER,
+                         cuda_src=_depthwise_dw_source(kh, kw, stride, padding, dilation),
+                         backend='rocm')
+            dw._set_first_order_only()
+        db = None
+        if need_db:
+            db = jt.code((w_c.shape[0],), x_c.dtype, [dy_c],
+                         cuda_header=_STREAM_HEADER, cuda_src=_DEPTHWISE_DB_SOURCE,
+                         backend='rocm')
+            db._set_first_order_only()
+        return dx, dw, db, None, None, None, None
+
+
 def _depthwise_conv2d(x, weight, bias, stride, padding, dilation, shape):
+    if _output_requires_grad(x, weight, bias):
+        return _DepthwiseConv2dTraining.apply(x, weight, bias, stride, padding, dilation, shape)
     inputs = [x, weight] + ([bias] if bias is not None else [])
     # Conv1d reaches here with a singleton width and may come from a transpose.
     inputs = [v if v._storage_is_contiguous() else v.contiguous() for v in inputs]
@@ -137,7 +315,7 @@ __global__ static void pointwise_vector(const in0_type* x,const in1_type* w,
 const int batch=in0->shape[0],channels=in0->shape[1],oc=in1->shape[0];
 // More independent blocks for the small output vectors, without changing
 // the per-row arithmetic or the logical 32-lane reduction.
-auto stream = static_cast<hipStream_t>(backend_ops(BackendId::Rocm).compute_stream(current_device()));
+auto stream = static_cast<hipStream_t>(backend_ops(BackendId::Rocm).compute_stream(out0->device_id >= 0 ? out0->device_id : current_device()));
 pointwise_vector<<<(batch*oc+3)/4,128,0,stream>>>(in0_p,in1_p,in2_p,out0_p,batch,channels,oc);
 CHECK(hipGetLastError()==hipSuccess);
 '''
@@ -377,9 +555,6 @@ def conv2d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1,
     shape = _geometry(x, weight, bias, stride, padding, dilation, groups)
     if shape is None:
         return None
-    if groups != 1 and _depthwise_shape(x, weight, bias, stride, padding, dilation,
-                                        groups, _depthwise_fast_path) is not None:
-        return _depthwise_conv2d(x, weight, bias, stride, padding, dilation, shape)
     # Promote the two convolution operands under the caller's AMP policy.
     # Casts stay on the tape, so their VJPs land in the original dtypes.
     if jt.flags.amp_reg or x.dtype != weight.dtype:
@@ -387,6 +562,9 @@ def conv2d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1,
         x, weight = x.cast(compute_dtype), weight.cast(compute_dtype)
     if bias is not None:
         bias = bias_for_compute_dtype(x, bias)
+    if groups != 1 and _depthwise_shape(x, weight, bias, stride, padding, dilation,
+                                        groups, _depthwise_fast_path) is not None:
+        return _depthwise_conv2d(x, weight, bias, stride, padding, dilation, shape)
     # A wider native bias is promoted by the elementwise add after the
     # convolution. Under AMP the bias above instead follows the product.
     split_bias = bias is not None and bias.dtype != x.dtype

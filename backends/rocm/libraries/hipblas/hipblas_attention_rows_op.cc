@@ -80,10 +80,9 @@ bool valid(Var* a, Var* b, Var* v, Var* dy, Var* mask) {
         || s[3]<1 || b->shape[2]<1 || b->shape[2]>4096
         || int64(s[2])*b->shape[2]>workspace_elements/2
         || v->shape[3]<1) return false;
-    // The score workspace stays at 32 MiB independent of the batch.
-    // Keep a separate total operand budget and retain the tighter
-    // admission for the narrow path, which needs FP32 staging.
-    const int64 max_elements = narrow(a) ? (1LL << 24) : (1LL << 26);
+    // The score workspace stays at 32 MiB independent of the batch and narrow
+    // FP32 staging is bounded by active head capacity, not whole operands.
+    const int64 max_elements = 1LL << 26;
     if (a->num < 1 || b->num < 1 || v->num < 1 || a->num > max_elements
             || b->num > max_elements || v->num > max_elements) return false;
     const int64 output_size = a->num / s[3] * v->shape[3];

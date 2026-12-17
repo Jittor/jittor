@@ -1864,19 +1864,6 @@ def install_parity(ctx):
         functional_mod.F = g.nn.functional
     g.functional = functional_mod
 
-def _special_logit(input, eps=None, *, out=None):
-    """torch.logit / torch.special.logit: log(x / (1 - x)), optional clamp [eps, 1-eps]."""
-    import jittor as jt
-    x = input
-    if eps is not None:
-        eps_f = float(eps)
-        x = jt.clamp(x, min_v=eps_f, max_v=1.0 - eps_f)
-    res = jt.log(x / (1.0 - x))
-    if out is not None:
-        out.copy_(res)
-        return out
-    return res
-
 def _special_entr(input):
     """torch.special.entr: -x*log(x) for x > 0, 0 at 0, -inf for x < 0 (NaN stays NaN)."""
     import jittor as jt
