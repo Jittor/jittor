@@ -766,12 +766,10 @@ namespace jittor
                 float v = 0.0f;
                 std::memcpy(&v, aop->ptr<void>(), sizeof(v));
                 fval = static_cast<double>(v);
-                ival = static_cast<int64_t>(v);
             }
             else if (src_dt == ns_float64)
             {
                 std::memcpy(&fval, aop->ptr<void>(), sizeof(fval));
-                ival = static_cast<int64_t>(fval);
             }
             else
             {
@@ -779,13 +777,40 @@ namespace jittor
             }
             if (dst_dt == ns_int64)
             {
-                int64_t dst = is_int_src ? ival : static_cast<int64_t>(fval);
+                int64_t dst = 0;
+                if (is_int_src)
+                {
+                    dst = ival;
+                }
+                else
+                {
+                    if (!std::isfinite(fval)
+                        || fval < -9223372036854775808.0
+                        || fval >= 9223372036854775808.0)
+                        return false;
+                    dst = static_cast<int64_t>(fval);
+                }
                 std::memcpy(out_bytes, &dst, sizeof(dst));
                 return true;
             }
             if (dst_dt == ns_int32)
             {
-                int32_t dst = is_int_src ? static_cast<int32_t>(ival) : static_cast<int32_t>(fval);
+                int32_t dst = 0;
+                if (is_int_src)
+                {
+                    if (ival < std::numeric_limits<int32_t>::min()
+                        || ival > std::numeric_limits<int32_t>::max())
+                        return false;
+                    dst = static_cast<int32_t>(ival);
+                }
+                else
+                {
+                    if (!std::isfinite(fval)
+                        || fval < -2147483648.0
+                        || fval > 2147483647.0)
+                        return false;
+                    dst = static_cast<int32_t>(fval);
+                }
                 std::memcpy(out_bytes, &dst, sizeof(dst));
                 return true;
             }
@@ -908,6 +933,23 @@ namespace jittor
             }
         }
 
+        auto reads_as_tensor_operand = [&](int c, Var *prod_out) -> bool {
+            if (!ops[c]->is_op(op_ids::binary()))
+                return false;
+            auto *cbop = static_cast<BinaryOp *>(ops[c]);
+            if (scalar_folds[c].active)
+            {
+                Var *tv = scalar_folds[c].tensor_port == 0 ? cbop->x : cbop->y;
+                return tv == prod_out;
+            }
+            if (bcast_folds[c].active)
+            {
+                Var *tv = bcast_folds[c].folded_port == 0 ? cbop->y : cbop->x;
+                return tv == prod_out;
+            }
+            return false;
+        };
+
         // Pass 1: elide internal Cast ops directly consumed by scalar_folds (Array->Bcast->Cast->Binary).
         for (int ci = 0; ci < len; ++ci)
         {
@@ -917,7 +959,8 @@ namespace jittor
             bool all_fold1 = true;
             for (int c : out_edges[ci])
             {
-                if (!(scalar_folds[c].active && scalar_folds[c].cast_op == ci))
+                if (reads_as_tensor_operand(c, uop->y)
+                    || !(scalar_folds[c].active && scalar_folds[c].cast_op == ci))
                 {
                     all_fold1 = false;
                     break;
@@ -943,6 +986,12 @@ namespace jittor
             bool all_fold2 = true;
             for (int c : out_edges[bi])
             {
+                if (reads_as_tensor_operand(c, bc->z))
+                {
+                    all_fold1 = false;
+                    all_fold2 = false;
+                    continue;
+                }
                 const bool via_cast = skip_op[c] && !bcast_used_by_fold2[c];
                 if (!via_cast && !(scalar_folds[c].active && scalar_folds[c].bcast_op == bi))
                     all_fold1 = false;
@@ -980,6 +1029,11 @@ namespace jittor
             bool all_skipped = true;
             for (int c : out_edges[ci])
             {
+                if (reads_as_tensor_operand(c, uop->y))
+                {
+                    all_skipped = false;
+                    break;
+                }
                 const bool via_bcast = skip_op[c] && !bcast_used_by_fold2[c];
                 const bool direct = scalar_folds[c].active && scalar_folds[c].cast_op == ci;
                 if (!via_bcast && !direct)
@@ -1001,6 +1055,11 @@ namespace jittor
             bool all_folded = true;
             for (int c : out_edges[ai])
             {
+                if (reads_as_tensor_operand(c, aop->output))
+                {
+                    all_folded = false;
+                    break;
+                }
                 const bool via_skipped = skip_op[c] && !bcast_used_by_fold2[c];
                 const bool direct = scalar_folds[c].active
                     && scalar_folds[c].array_op == ai
@@ -2160,9 +2219,9 @@ namespace jittor
                  << "ACL indexed_storage_write supports single-axis writes only";
              AclExecutionRunner<IndexCopyOpRunner, false> runner;
              auto *attr = new GatherAttr();
+             runner.op_attr.reset(attr);
              attr->dim = _op->axes[0];
              runner.jt_name = "indexed_storage_write";
-             runner.op_attr.reset(attr);
              runner.add(_op->x, true);
              runner.add(_op->indices[0], true);
              runner.add(_op->values, true);

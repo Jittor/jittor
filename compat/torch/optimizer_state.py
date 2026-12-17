@@ -363,17 +363,27 @@ def _clear_other_optimizers_grads(opt, param_ids):
         other = ref() if callable(ref) else ref
         if other is None or other is opt:
             continue
-        changed = False
+        cleared_here = set()
+        has_remaining_grad = False
         for group in getattr(other, "param_groups", []):
             grads = group.get("grads")
             for i, p in enumerate(group.get("params", [])):
-                if id(p) in param_ids:
+                pid = id(p)
+                if pid in param_ids:
                     if grads is not None and i < len(grads):
                         grads[i] = None
-                    changed = True
-        if changed:
+                    cleared_here.add(pid)
+                else:
+                    g_i = grads[i] if (grads is not None and i < len(grads)) else None
+                    if g_i is not None or (isinstance(p, jt.Var) and getattr(p, "_torch_grad", None) is not None):
+                        has_remaining_grad = True
+        if cleared_here:
             try:
-                object.__setattr__(other, "_grad_map", {})
-                object.__setattr__(other, "_torch_backward_advanced_n_step", False)
+                grad_map = getattr(other, "_grad_map", None)
+                if isinstance(grad_map, dict):
+                    for pid in cleared_here:
+                        grad_map.pop(pid, None)
+                if not has_remaining_grad:
+                    object.__setattr__(other, "_torch_backward_advanced_n_step", False)
             except (AttributeError, TypeError) as exc:
-                swallowed("torch/optimizers.py _clear_other_optimizers_grads", exc)
+                swallowed("torch/optimizer_state.py _clear_other_optimizers_grads", exc)

@@ -280,7 +280,7 @@ def _api_iter(self):
         raise TypeError("iteration over a 0-d tensor")
     elems = self.unbind(0)
     if self.placement_backend in (1, 2):
-        from jittor.backends.cuda.kernels.indexing.host_cache import tag_iter_elements
+        from jittor._runtime.host_cache import tag_iter_elements
         elems = tag_iter_elements(self, elems)
     return iter(elems)
 

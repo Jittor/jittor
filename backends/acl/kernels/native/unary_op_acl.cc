@@ -72,9 +72,10 @@ namespace jittor
             const int64_t storage_len = std::max<int64_t>(
                 input->storage_span_bytes() / static_cast<int64_t>(sizeof(float)),
                 offset_f32 + 1);
+            const bool flatten_1d = input->is_contiguous() && output->is_contiguous();
             vector<int64_t> src_shape;
             vector<int64_t> src_strides;
-            if (input->is_contiguous())
+            if (flatten_1d)
             {
                 src_shape = {input->num};
                 src_strides = {2};
@@ -86,43 +87,44 @@ namespace jittor
             }
             else
             {
+                USER_CHECK(input->shape.size() <= 8)
+                    << "ACL complex64 view requires rank <= 8 for non-contiguous tensors, got "
+                    << input->shape.size();
                 src_shape.resize(input->shape.size());
                 src_strides.resize(input->shape.size());
                 for (size_t i = 0; i < input->shape.size(); ++i)
                 {
+                    const int64_t st = input->storage_stride(i);
+                    USER_CHECK(st >= 0)
+                        << "ACL complex64 view requires non-negative strides, got " << st;
                     src_shape[i] = input->shape[i];
-                    src_strides[i] = input->storage_stride(i) * 2;
+                    src_strides[i] = st * 2;
                 }
             }
-            aclTensor *src_view = aclCreateTensor(
-                src_shape.data(), src_shape.size(), aclDataType::ACL_FLOAT,
-                src_strides.data(), offset_f32, aclFormat::ACL_FORMAT_ND,
-                &storage_len, 1, input->mem_ptr);
+            using ScopedAclTensor = std::unique_ptr<aclTensor, decltype(&aclDestroyTensor)>;
+            ScopedAclTensor src_view(
+                aclCreateTensor(
+                    src_shape.data(), src_shape.size(), aclDataType::ACL_FLOAT,
+                    src_strides.data(), offset_f32, aclFormat::ACL_FORMAT_ND,
+                    &storage_len, 1, input->mem_ptr),
+                aclDestroyTensor);
             USER_CHECK(src_view != nullptr) << "ACL complex64 view creation failed";
+            ScopedAclTensor owned_dst(nullptr, aclDestroyTensor);
             aclTensor *dst_view = outputTensors[0];
-            bool own_dst = false;
-            if (input->is_contiguous() && output->is_contiguous())
+            if (flatten_1d)
             {
                 int64_t out_shape_1d = output->num;
                 int64_t out_stride_1d = 1;
                 int64_t out_storage = output->num;
-                dst_view = aclCreateTensor(
+                owned_dst.reset(aclCreateTensor(
                     &out_shape_1d, 1, aclDataType::ACL_FLOAT,
                     &out_stride_1d, 0, aclFormat::ACL_FORMAT_ND,
-                    &out_storage, 1, output->mem_ptr);
-                USER_CHECK(dst_view != nullptr) << "ACL complex64 dst view creation failed";
-                own_dst = true;
+                    &out_storage, 1, output->mem_ptr));
+                USER_CHECK(owned_dst != nullptr) << "ACL complex64 dst view creation failed";
+                dst_view = owned_dst.get();
             }
-            ret = aclnnInplaceCopyGetWorkspaceSize(dst_view, src_view, &workspaceSize, &executor);
-            try {
-                launch(ret, aclnnInplaceCopy, true);
-            } catch (...) {
-                aclDestroyTensor(src_view);
-                if (own_dst) aclDestroyTensor(dst_view);
-                throw;
-            }
-            aclDestroyTensor(src_view);
-            if (own_dst) aclDestroyTensor(dst_view);
+            ret = aclnnInplaceCopyGetWorkspaceSize(dst_view, src_view.get(), &workspaceSize, &executor);
+            launch(ret, aclnnInplaceCopy, true);
             return;
         }
         auto execute = [&] {

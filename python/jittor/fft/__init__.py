@@ -21,7 +21,9 @@ _ComplexNumber = jt.nn.ComplexNumber
 _dft_mat_cache = OrderedDict()
 _dft_mat_cache_limit = 16
 _interleaved_dft_cache = OrderedDict()
-_interleaved_dft_cache_limit = 64
+_interleaved_dft_cache_limit = 16
+_interleaved_dft_cache_max_bytes = 256 << 20
+_interleaved_dft_cache_bytes = 0
 
 
 def _cached_interleaved_dft(kind, length, scale, real_dtype, like):
@@ -31,12 +33,13 @@ def _cached_interleaved_dft(kind, length, scale, real_dtype, like):
     aclnnMatmul plus zero-copy view_as_real/view_as_complex (no separate cos/sin
     matmuls, no .real/.imag extraction, no stack/_make_complex copy).
     """
+    global _interleaved_dft_cache_bytes
     context = dispatch_context(like)
     key = (kind, int(length), float(scale), real_dtype, context.backend, context.device_id)
     cached = _interleaved_dft_cache.get(key)
     if cached is not None:
         _interleaved_dft_cache.move_to_end(key)
-        return cached
+        return cached[0]
     L = int(length)
     keep = L // 2 + 1
     if kind == "rfft":
@@ -60,6 +63,9 @@ def _cached_interleaved_dft(kind, length, scale, real_dtype, like):
         mat = np.empty((2 * keep, L), dtype=real_dtype)
         mat[0::2, :] = (w * np.cos(angle)).astype(real_dtype)
         mat[1::2, :] = (-w * np.sin(angle)).astype(real_dtype)
+        if L % 2 == 0:
+            # Exact Nyquist sine row (sin(pi * m) == 0); zero out fp64 rounding dust.
+            mat[-1, :] = 0.0
     else:
         # c2c ("fft" or "ifft"): [2 * L, 2 * L]
         inv = (kind == "ifft")
@@ -73,13 +79,20 @@ def _cached_interleaved_dft(kind, length, scale, real_dtype, like):
         mat[0::2, 1::2] = s
         mat[1::2, 0::2] = -s
         mat[1::2, 1::2] = c
-    with device_scope_like(like):
-        var = jt.array(mat, dtype=real_dtype)
+    nbytes = int(mat.nbytes)
+    with device_scope_like(like), jt.no_grad():
+        var = jt.array(mat, dtype=real_dtype).stop_grad()
         if context.device_id >= 0:
-            var = var.to_device(context.device_id)
-    _interleaved_dft_cache[key] = var
-    if len(_interleaved_dft_cache) > _interleaved_dft_cache_limit:
-        _interleaved_dft_cache.popitem(last=False)
+            var = var.to_device(context.device_id).stop_grad()
+    if nbytes <= _interleaved_dft_cache_max_bytes:
+        while _interleaved_dft_cache and (
+            len(_interleaved_dft_cache) >= _interleaved_dft_cache_limit
+            or _interleaved_dft_cache_bytes + nbytes > _interleaved_dft_cache_max_bytes
+        ):
+            _, (_evicted, ev_bytes) = _interleaved_dft_cache.popitem(last=False)
+            _interleaved_dft_cache_bytes = max(0, _interleaved_dft_cache_bytes - ev_bytes)
+        _interleaved_dft_cache[key] = (var, nbytes)
+        _interleaved_dft_cache_bytes += nbytes
     return var
 _cufft_ops_cache = None
 _cufft_ops_checked = False

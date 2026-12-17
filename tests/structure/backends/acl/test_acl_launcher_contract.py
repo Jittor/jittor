@@ -644,8 +644,13 @@ def test_slice_v2_uses_launcher_and_keeps_four_descriptors():
 def test_strided_slice_assign_uses_launcher_and_keeps_gradient_memset():
     source = (ROOT / "backends/acl/kernels/native/getitem_op_acl.cc").read_text()
     owner = source[source.index("void StridedSliceAssignV2OpRunner::executeOp"):]
+    base_source = (ROOT / "backends/acl/kernels/native/base_op_acl.cc").read_text()
+    zero_helper = base_source[base_source.index("void BaseOpRunner::zeroOutput"):]
     assert "jt_name == \"stridedsliceassignv2_grad\"" in owner
-    assert "aclrtMemsetAsync" in owner
+    assert "zeroOutput(0);" in owner
+    assert "aclnnInplaceZero" in zero_helper
+    assert "aclrtMemsetAsync" in zero_helper
+    assert "if (mret != ACL_SUCCESS)" in zero_helper
     assert "launch(ret, aclnnStridedSliceAssignV2, true);" in owner
     assert "mallocWorkSpace(workspaceSize)" not in owner
     assert "syncRun();" not in owner

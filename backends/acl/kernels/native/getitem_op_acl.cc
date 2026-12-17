@@ -304,15 +304,7 @@ namespace jittor
         // dependency, so it could be ordered after this accumulate or reuse a
         // stale buffer -> wrong, run-order-dependent gradients.
         auto input_num = in_.size();
-        if (out_[0]->size >= 4096 && out_[0]->dtype() != ns_complex64)
-        {
-            ret = aclnnInplaceZeroGetWorkspaceSize(outputTensors[0], &workspaceSize, &executor);
-            launch(ret, aclnnInplaceZero, false);
-        }
-        else
-        {
-            aclrtMemsetAsync(out_[0]->mem_ptr, out_[0]->size, 0, out_[0]->size, aclstream);
-        }
+        zeroOutput(0);
         std::vector<aclTensor *> indexTensorList = {};
         for (int i = 1; i < input_num; i++)
         {
@@ -474,16 +466,7 @@ namespace jittor
         auto attr = dynamic_cast<StrideAttr *>(op_attr.get());
         if (jt_name == "stridedsliceassignv2_grad")
         {
-            if (out_[0]->size >= 4096 && out_[0]->dtype() != ns_complex64)
-            {
-                ret = aclnnInplaceZeroGetWorkspaceSize(outputTensors[0], &workspaceSize, &executor);
-                launch(ret, aclnnInplaceZero, false);
-            }
-            else
-            {
-                ret = aclrtMemsetAsync(out_[0]->mem_ptr, out_[0]->size, 0, out_[0]->size, aclstream);
-                if (ret != ACL_SUCCESS) LOGf << name << ": aclrtMemsetAsync failed. ERROR:" << ret;
-            }
+            zeroOutput(0);
         }
         else
         {
@@ -510,7 +493,7 @@ namespace jittor
         bool can_strided_copy =
             out_[0]->is_contiguous()
             && in_[0]->dtype() == out_[0]->dtype()
-            && out_[0]->dtype() != ns_complex64
+            && !out_[0]->dtype().is_complex()
             && rank >= 1 && rank <= 8
             && inputShapes[0].size() == rank;
         vector<int64_t> view_shape;
@@ -544,7 +527,7 @@ namespace jittor
                 if (e < 0) e += dim_sz;
                 if (e < 0) e = 0;
                 if (e > dim_sz) e = dim_sz;
-                int64_t len = (e > b) ? ((e - b + step - 1) / step) : 0;
+                int64_t len = (e > b) ? (1 + (e - b - 1) / step) : 0;
                 view_offset += b * out_strides[ax];
                 view_shape[ax] = len;
                 view_strides[ax] = out_strides[ax] * step;

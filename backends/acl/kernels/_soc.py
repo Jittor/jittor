@@ -100,7 +100,7 @@ def allow_reduced_precision():
     d = jt.__dict__
     if "acl_allow_hf32" in d and d["acl_allow_hf32"]:
         return True
-    return bool(jt.flags.acl_allow_hf32)
+    return bool(getattr(jt.flags, "acl_allow_hf32", 0))
 
 
 __all__ = [

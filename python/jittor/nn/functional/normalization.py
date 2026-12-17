@@ -574,33 +574,6 @@ def _restore_half_dtype(result, x):
     return result
 
 
-_ACL_LN_UNIT_CACHE = {}
-
-
-def _acl_ln_unit_pair(x, normalized_shape):
-    norm_shape = (normalized_shape,) if type(normalized_shape) is int else tuple(int(d) for d in normalized_shape)
-    if len(norm_shape) != 1:
-        return None
-    dt = _jittor_dtype_name(x.dtype)
-    if dt not in ("float32", "float16", "bfloat16"):
-        return None
-    pb = int(x.placement_backend)
-    if pb == 0:
-        return None
-    key = (norm_shape, dt, pb, int(x.device_id))
-    pair = _ACL_LN_UNIT_CACHE.get(key)
-    if pair is not None:
-        return pair
-    from jittor._core.var import device_scope_like
-    with device_scope_like(x):
-        ones = jt.ones(norm_shape, dtype=dt).stop_grad()
-        zeros = jt.zeros(norm_shape, dtype=dt).stop_grad()
-    if len(_ACL_LN_UNIT_CACHE) >= 32:
-        _ACL_LN_UNIT_CACHE.clear()
-    _ACL_LN_UNIT_CACHE[key] = (ones, zeros)
-    return ones, zeros
-
-
 def layer_norm(
     x,
     normalized_shape,
@@ -614,22 +587,12 @@ def layer_norm(
             _ACL_FAST_LAYER_NORM is not None
             and _layer_norm_cuda is _ORIG_LN_CUDA
             and _layer_norm_no_grad_cuda is _ORIG_LN_NO_GRAD_CUDA
+            and elementwise_affine
             and type(eps) in (float, int)
         ):
-            if elementwise_affine:
-                fast = _ACL_FAST_LAYER_NORM(x, normalized_shape, weight, bias, float(eps))
-                if fast is not None:
-                    return fast
-            elif (
-                isinstance(x, jt.Var)
-                and type(weight) in (type(None), int, float) and (weight is None or weight == 1)
-                and type(bias) in (type(None), int, float) and (bias is None or bias == 0)
-            ):
-                pair = _acl_ln_unit_pair(x, normalized_shape)
-                if pair is not None:
-                    fast = _ACL_FAST_LAYER_NORM(x, normalized_shape, pair[0], pair[1], float(eps))
-                    if fast is not None:
-                        return fast
+            fast = _ACL_FAST_LAYER_NORM(x, normalized_shape, weight, bias, float(eps))
+            if fast is not None:
+                return fast
     except NameError:
         pass
     normalized_shape = tuple(normalized_shape)

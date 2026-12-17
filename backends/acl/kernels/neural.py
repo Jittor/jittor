@@ -108,6 +108,19 @@ _CROSS_ENTROPY_ACL = None
 _ORIG_POOL_ACL = PoolACL if _is_real_runner(PoolACL, ".pool_op") else None
 
 
+def _parse_int_pair(v):
+    if isinstance(v, Integral) and not isinstance(v, bool):
+        iv = int(v)
+        return iv, iv
+    if (
+        isinstance(v, (tuple, list))
+        and len(v) == 2
+        and all(isinstance(elem, Integral) and not isinstance(elem, bool) for elem in v)
+    ):
+        return int(v[0]), int(v[1])
+    return None
+
+
 def _try_patchify_conv2d_matmul(x, weight, bias, stride, padding, dilation, groups):
     """Exact matmul lowering for non-overlapping patchify Conv2d (kH*kW >= 16).
 
@@ -126,9 +139,14 @@ def _try_patchify_conv2d_matmul(x, weight, bias, stride, padding, dilation, grou
         or weight.ndim != 4
     ):
         return None
-    sH, sW = (int(stride), int(stride)) if isinstance(stride, Integral) else (int(stride[0]), int(stride[1]))
-    pH, pW = (int(padding), int(padding)) if isinstance(padding, Integral) else (int(padding[0]), int(padding[1]))
-    dH, dW = (int(dilation), int(dilation)) if isinstance(dilation, Integral) else (int(dilation[0]), int(dilation[1]))
+    s_pair = _parse_int_pair(stride)
+    p_pair = _parse_int_pair(padding)
+    d_pair = _parse_int_pair(dilation)
+    if s_pair is None or p_pair is None or d_pair is None:
+        return None
+    sH, sW = s_pair
+    pH, pW = p_pair
+    dH, dW = d_pair
     if pH != 0 or pW != 0 or dH != 1 or dW != 1:
         return None
     C_out, C_in_w, kH, kW = (int(s) for s in weight.shape)

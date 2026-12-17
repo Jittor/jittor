@@ -20,7 +20,7 @@ from jittor._runtime.graph_replay import (
     _capture_state as _GRAPH_REPLAY_STATE,
     capture_barrier_entry_id as _CAPTURE_BARRIER_ENTRY_ID,
 )
-from jittor.backends.cuda.kernels.indexing.host_cache import (
+from jittor._runtime.host_cache import (
     _HOST_TAGS as _JT_HOST_TAGS,
     _capture_allows_host_eval as _capture_allows_host_eval,
     read_host_scalar as _read_host_scalar,
@@ -225,20 +225,7 @@ def _set_data_owner(view, slices, value):
     return _write_data_owner_numpy(view, value, slices)
 
 
-_SINGLE_AXIS_NORM_IDX_CACHE = {}
-
-
-def _normalize_acl_single_axis_index(index, dim_size):
-    """Normalize negative indices once per (var_ptr, storage_version, dim_size)."""
-    key = (index.var_ptr, tuple(index._saved_storage_version()), dim_size)
-    cached = _SINGLE_AXIS_NORM_IDX_CACHE.get(key)
-    if cached is not None:
-        return cached
-    norm = (index + (index < 0).cast(index.dtype) * dim_size).stop_grad()
-    if len(_SINGLE_AXIS_NORM_IDX_CACHE) >= 32:
-        _SINGLE_AXIS_NORM_IDX_CACHE.clear()
-    _SINGLE_AXIS_NORM_IDX_CACHE[key] = norm
-    return norm
+_ACL_NORM_IDX_FN = None
 
 
 def _try_captured_indexed_store(self, slices, value):
@@ -246,8 +233,13 @@ def _try_captured_indexed_store(self, slices, value):
         return False
     capturing = _owner.jt.core._state_capture_active()
     if not capturing:
-        if not ((_owner.jt.flags.no_grad or self.is_stop_grad())
-                and self.placement_backend == 2):
+        if not (
+            self.placement_backend == 2
+            and (
+                _owner.jt.flags.no_grad
+                or (self.is_stop_grad() and value.is_stop_grad())
+            )
+        ):
             return False
     if getattr(self, '_torch_data_owner', None) is not None:
         return False
@@ -266,6 +258,8 @@ def _try_captured_indexed_store(self, slices, value):
     if self.placement_backend == 2:
         if len(indices) != 1:
             return False
+        if not self._storage_is_contiguous() or int(self._storage_offset()) != 0:
+            return False
         idx0 = indices[0]
         if (idx0.ndim != 1 or int(idx0.shape[0]) == 0
                 or _jittor_dtype_name(idx0.dtype) not in ("int32", "int64")):
@@ -274,14 +268,23 @@ def _try_captured_indexed_store(self, slices, value):
         dim_size = int(self.shape[axis0])
         if dim_size <= 0 or value.dtype != self.dtype:
             return False
+        expected_shape = list(self.shape)
+        expected_shape[axis0] = int(idx0.shape[0])
+        if list(value.shape) != expected_shape:
+            return False
         if not capturing and self._mem_ptr_now:
             _owner.jt.graph_replay_barrier("an in-place storage update requires step capture")
+        global _ACL_NORM_IDX_FN
+        if _ACL_NORM_IDX_FN is None:
+            from jittor.backends.acl.kernels.ops.setitem_op import (
+                normalize_acl_single_axis_index as _ACL_NORM_IDX_FN,
+            )
         with _owner.jt.no_grad():
             if not value._storage_is_contiguous():
                 value = value.contiguous()
             if not idx0._storage_is_contiguous():
                 idx0 = idx0.contiguous()
-            norm_idx = _normalize_acl_single_axis_index(idx0, dim_size)
+            norm_idx = _ACL_NORM_IDX_FN(idx0, dim_size)
             return self._try_indexed_storage_write(value, [norm_idx], axes)
     return self._try_indexed_storage_write(value, indices, axes)
 

@@ -1678,6 +1678,10 @@ bool try_defer_unaliased_inplace(PyObject* self, PyObject* value, bool fresh_res
     if (a->autograd_alias && (a->autograd_alias.use_count() != 1
             || a->autograd_alias->version.use_count() != 1)) return false;
     if (fresh_result) {
+        // Hold a liveness reference on `a` across `assign()` so releasing
+        // `target`'s holder cannot destroy `a` before we detach its
+        // storage_version / autograd_alias tokens.
+        VarPtr keep_a(a);
         target->assign(replacement);
         a->set_storage_version(nullptr);
         a->autograd_alias.reset();

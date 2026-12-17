@@ -351,18 +351,7 @@ extern "C" void jt_kv_cache_scatter_16b_launch(
             return;
         }
         // IndexSelect backward: inputs: dout(0), index(1); output: dx(0)
-        if (out_[0]->size >= 4096 && out_[0]->dtype() != ns_complex64)
-        {
-            ret = aclnnInplaceZeroGetWorkspaceSize(outputTensors[0], &workspaceSize, &executor);
-            launch(ret, aclnnInplaceZero, false);
-        }
-        else
-        {
-            auto mret = aclrtMemsetAsync(
-                out_[0]->mem_ptr, out_[0]->size, 0, out_[0]->size, aclstream);
-            if (mret != ACL_SUCCESS)
-                LOGf << name << ": aclrtMemsetAsync failed. ERROR:" << mret;
-        }
+        zeroOutput(0);
         ret = aclnnIndexAddGetWorkspaceSize(
             outputTensors[0], attr->dim, inputTensors[1], inputTensors[0],
             alpha, outputTensors[0], &workspaceSize, &executor);

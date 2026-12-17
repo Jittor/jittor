@@ -173,10 +173,14 @@ def _ddp_all_reduce_grads(leaves):
         pending.append((order, grad, state))
         # A lazy native gradient may not yet have resident device storage.
         # The parameter's declared device is authoritative for DDP placement.
+        use_acl = bool(getattr(getattr(_owner.jt, 'compiler', None), 'has_acl', False))
         cuda_parameters = cuda_parameters and (
-            leaf.placement_backend == 1 or leaf.device.type == 'cuda')
+            leaf.placement_backend == 1
+            or (leaf.device.type == 'cuda' and not use_acl))
         acl_parameters = acl_parameters and (
-            leaf.placement_backend == 2 or leaf.device.type in ('npu', 'acl'))
+            leaf.placement_backend == 2
+            or leaf.device.type in ('npu', 'acl')
+            or (leaf.device.type == 'cuda' and use_acl))
     for state in unused_states:
         _ddp_all_reduce_unused_state(_owner, state)
     if not pending:
@@ -221,102 +225,67 @@ def _ddp_all_reduce_hccl_bucketed(owner, pending, hccl_ops, world_size,
     primitives inside ``no_grad`` so packing/unpacking never enters Torch
     wrapper-subclass ``__torch_function__`` dispatch.
     """
+    from jittor._core.dtypes import dtype_name as _dtype_name
+    from jittor._core.var import device_scope_like
     jt = owner.jt
-    var_cls = getattr(jt, "Var", None)
-    core_ops = getattr(getattr(jt, "core", None), "ops", None)
-    reshape_op = getattr(core_ops, "reshape", None)
-    contiguous_op = getattr(core_ops, "contiguous", None)
-    getitem_op = getattr(core_ops, "getitem", None)
-    mapped_concat = getattr(core_ops, "mapped_concat", None)
-    broadcast_op = getattr(core_ops, "broadcast_to", None)
-    binary_op = getattr(core_ops, "binary", None)
-    use_raw = (
-        var_cls is not None
-        and reshape_op is not None
-        and contiguous_op is not None
-        and getitem_op is not None
-    )
-    eff_max_tensors = max_bucket_tensors if mapped_concat is not None else min(max_bucket_tensors, 64)
-    buckets, open_by_dtype = [], {}
-    for _order, grad, _state in pending:
-        count = int(grad.numel())
-        if count == 0:
-            continue
-        key = str(grad.dtype)
-        size = int(grad.nbytes)
-        bucket = open_by_dtype.get(key)
-        if (bucket is None
-                or (bucket[1] > 0 and bucket[1] + size > bucket_bytes)
-                or len(bucket[0]) >= eff_max_tensors):
-            bucket = [[], 0]
-            open_by_dtype[key] = bucket
-            buckets.append(bucket[0])
-        bucket[0].append((grad, count))
-        bucket[1] += size
-    if not buckets:
-        return
-    inv_world = 1.0 / float(world_size)
-    scale_by_dtype = {}
-    dep = []
+    collectives = owner._collectives
     with jt.no_grad():
+        raw_ops = collectives._raw_collective_ops(jt)
+        var_cls = raw_ops[1]
+        mapped_concat = raw_ops[6]
+        broadcast_op = raw_ops[7]
+        binary_op = raw_ops[8]
+        eff_max_tensors = max_bucket_tensors if mapped_concat is not None else min(max_bucket_tensors, 64)
+        buckets, open_by_dtype = [], {}
+        for _order, grad, _state in pending:
+            count = int(grad.numel())
+            if count == 0:
+                continue
+            key = str(grad.dtype)
+            size = int(grad.nbytes)
+            bucket = open_by_dtype.get(key)
+            if (bucket is None
+                    or (bucket[1] > 0 and bucket[1] + size > bucket_bytes)
+                    or len(bucket[0]) >= eff_max_tensors):
+                bucket = [[], 0]
+                open_by_dtype[key] = bucket
+                buckets.append(bucket[0])
+            bucket[0].append((grad, count))
+            bucket[1] += size
+        if not buckets:
+            return
+        inv_world = 1.0 / float(world_size)
+        scale_by_key = {}
+        dep = []
         for bucket in buckets:
-            raw_bucket = use_raw and all(isinstance(g, var_cls) for g, _ in bucket)
-            if len(bucket) == 1:
-                g0, _c0 = bucket[0]
-                if raw_bucket:
-                    flat = g0 if g0._storage_is_contiguous() else contiguous_op(g0)
-                    if len(flat.shape) != 1:
-                        flat = reshape_op(flat, (-1,))
-                else:
-                    flat = g0 if g0._storage_is_contiguous() else g0.contiguous()
-                    if flat.ndim != 1:
-                        flat = flat.reshape((-1,))
-            else:
-                if raw_bucket:
-                    pieces = []
-                    for g, _cnt in bucket:
-                        c = g if g._storage_is_contiguous() else contiguous_op(g)
-                        pieces.append(c if len(c.shape) == 1 else reshape_op(c, (-1,)))
-                    flat = mapped_concat(pieces, 0) if mapped_concat is not None else jt.concat(pieces, dim=0)
-                else:
-                    pieces = [
-                        (g if g._storage_is_contiguous() else g.contiguous()).reshape((-1,))
-                        for g, _cnt in bucket
-                    ]
-                    flat = jt.concat(pieces, dim=0)
+            flat, raw_bucket = collectives._pack_flat_bucket([g for g, _ in bucket], raw_ops)
             reduced = hccl_ops.hccl_all_reduce(flat, "sum")
             if not reduced.is_finished:
                 reduced.stop_fuse()
                 if dep:
                     reduced._add_dependency(dep)
                 dep = [reduced]
-            dt = str(reduced.dtype)
-            scale = scale_by_dtype.get(dt)
+            dt = _dtype_name(reduced.dtype)
+            dev_id = int(getattr(reduced, "device_id", -1))
+            skey = (dt, dev_id)
+            scale = scale_by_key.get(skey)
             if scale is None:
-                scale = jt.array(inv_world, dtype=reduced.dtype).stop_grad()
-                scale_by_dtype[dt] = scale
+                with device_scope_like(reduced):
+                    if dt == "bfloat16":
+                        scale = jt.array(inv_world, dtype="float32").cast("bfloat16").stop_grad()
+                    else:
+                        scale = jt.array(inv_world, dtype=dt).stop_grad()
+                scale_by_key[skey] = scale
             if (raw_bucket and isinstance(reduced, var_cls)
                     and broadcast_op is not None and binary_op is not None):
                 averaged = binary_op(reduced, broadcast_op(scale, reduced.shape), "multiply")
             else:
                 averaged = reduced * scale
-            if len(bucket) == 1:
-                g0, _c0 = bucket[0]
-                if raw_bucket and isinstance(averaged, var_cls):
-                    out0 = averaged if tuple(averaged.shape) == tuple(g0.shape) else reshape_op(averaged, g0.shape)
-                    g0.assign(out0)
-                else:
-                    g0.assign(averaged.reshape(g0.shape) if tuple(averaged.shape) != tuple(g0.shape) else averaged)
-            else:
-                offset = 0
-                raw_avg = raw_bucket and isinstance(averaged, var_cls)
-                for g, count in bucket:
-                    if raw_avg:
-                        sl = getitem_op(averaged, (slice(offset, offset + count),))
-                        g.assign(sl if tuple(sl.shape) == tuple(g.shape) else reshape_op(sl, g.shape))
-                    else:
-                        g.assign(averaged[offset:offset + count].reshape(g.shape))
-                    offset += count
+            unpacked = collectives._unpack_flat_bucket(
+                averaged, [(g.shape, cnt) for g, cnt in bucket], raw_ops, raw_bucket
+            )
+            for (g, _cnt), piece in zip(bucket, unpacked):
+                g.assign(piece)
 
 
 def _sparse_gather_profitable(grad_var, n_max, world_size, idx_dsize=8):

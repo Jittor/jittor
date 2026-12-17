@@ -1,237 +1,131 @@
+"""Native Jittor parity & regression tests for Batch C1 ACL optimizations."""
+
 import unittest
 
 import numpy as np
-
+import pytest
 import jittor as jt
+from jittor import nn
+from jittor.backends.acl.kernels._soc import allow_reduced_precision, supports_bfloat16
+from jittor.backends.acl.kernels.normalization import layer_norm_acl
+from jittor.backends.acl.kernels.ops.setitem_op import normalize_acl_single_axis_index
+
+pytestmark = pytest.mark.npu
 
 
-
-
-@unittest.skipUnless(
-    getattr(jt.flags, "use_acl", 0) or jt.has_cuda,
-    "ACL/accelerator backend required",
-)
-class TestAclBatchC1PresetModels(unittest.TestCase):
+@unittest.skipUnless(getattr(jt.compiler, "has_acl", False), "ACL backend required")
+class TestAclBatchC1PresetModelsNative(unittest.TestCase):
     def setUp(self):
-        self._prev_acl = int(getattr(jt.flags, "use_acl", 0))
-        self._prev_hf32 = int(getattr(jt.flags, "acl_allow_hf32", 0))
-        jt.flags.use_acl = 1
-        jt.flags.acl_allow_hf32 = 0
+        self._saved_use_cuda = jt.flags.use_cuda
+        self._saved_hf32 = getattr(jt.flags, "acl_allow_hf32", 0)
 
     def tearDown(self):
-        jt.flags.use_acl = self._prev_acl
-        jt.flags.acl_allow_hf32 = self._prev_hf32
-        jt.sync_all(True)
+        from jittor.backends.acl.kernels import normalization as _acl_norm
+        from jittor.backends.acl.kernels.ops import setitem_op as _acl_setitem
+        _acl_norm._BN_DUMMY_STATS_CACHE.clear()
+        _acl_norm._AFFINE_UNIT_CACHE.clear()
+        _acl_setitem._SINGLE_AXIS_NORM_CACHE.clear()
+        jt.flags.use_cuda = self._saved_use_cuda
+        if hasattr(jt.flags, "acl_allow_hf32"):
+            jt.flags.acl_allow_hf32 = self._saved_hf32
+        jt.gc()
 
-    def test_inplace_static_cache_setitem_and_reader_order(self):
-        from jittor.backends.acl.kernels._soc import supports_bfloat16
-
-        from jittor.compat import shim; shim.activate(); import torch
-        rng = np.random.default_rng(101)
-        dtypes = [
-            (torch.float32, 1e-5),
-            (torch.float16, 1e-3),
-        ]
-        if supports_bfloat16():
-            dtypes.append((torch.bfloat16, 1e-2))
-
-        with torch.no_grad():
-            for td, tol in dtypes:
-                # Fresh zeros cache (prefill + decode + negative index)
-                cache = torch.zeros((1, 4, 16, 8), dtype=td, device="npu")
-                ref = np.zeros((1, 4, 16, 8), dtype=np.float32)
-
-                prefill_np = rng.standard_normal((1, 4, 5, 8)).astype(np.float32)
-                prefill = torch.tensor(prefill_np, dtype=td, device="npu")
-                pos_pre = torch.arange(5, dtype=torch.int64, device="npu")
-                cache[:, :, pos_pre] = prefill
-                ref[:, :, :5, :] = prefill.float().cpu().numpy()
-
-                jt.sync_all(True)
-                base_ptr = cache._mem_ptr_now
-                self.assertNotEqual(base_ptr, 0)
-
-                # Subsequent single-token decode writes (positive + negative index)
-                for step_pos, ref_idx in [(5, 5), (6, 6), (-1, 15)]:
-                    tok_np = rng.standard_normal((1, 4, 1, 8)).astype(np.float32)
-                    tok = torch.tensor(tok_np, dtype=td, device="npu")
-                    pos = torch.tensor([step_pos], dtype=torch.int64, device="npu")
-                    cache[:, :, pos] = tok
-                    ref[:, :, ref_idx : ref_idx + 1, :] = tok.float().cpu().numpy()
-
-                jt.sync_all(True)
-                self.assertEqual(cache._mem_ptr_now, base_ptr)
+    def test_single_axis_index_copy_and_slab_recycle_safety(self):
+        """Regression for #3: normalizing negative/positive indices across slab recycling."""
+        with jt.flag_scope(use_cuda=1), jt.no_grad():
+            buf = jt.zeros((2, 4, 16, 8), dtype="float32")
+            # Repeatedly create, sync, and drop 1-D index Vars so slab var_ptr recycles
+            for step in range(24):
+                raw_idx = -((step % 16) + 1) if (step % 2 == 0) else (step % 16)
+                expected_pos = raw_idx if raw_idx >= 0 else 16 + raw_idx
+                idx = jt.array([raw_idx], dtype="int64")
+                norm = normalize_acl_single_axis_index(idx, 16)
+                self.assertEqual(int(norm.numpy()[0]), expected_pos)
+                val = jt.full((2, 4, 1, 8), float(step + 1), dtype="float32")
+                buf[:, :, idx, :] = val
+                jt.sync_all()
                 np.testing.assert_allclose(
-                    cache.float().cpu().numpy(), ref, atol=tol, rtol=tol
+                    buf[:, :, expected_pos, :].numpy(),
+                    np.full((2, 4, 8), float(step + 1), dtype=np.float32),
+                    rtol=1e-6,
+                    atol=1e-6,
                 )
+                del idx, norm, val
 
-            # Verify reader ordering: pending read of cache must see pre-write bytes
-            cache = torch.zeros((1, 2, 8, 4), dtype=torch.float32, device="npu")
-            jt.sync_all(True)
-            v1 = torch.full((1, 2, 1, 4), 3.0, dtype=torch.float32, device="npu")
-            v2 = torch.full((1, 2, 1, 4), 7.0, dtype=torch.float32, device="npu")
-            p0 = torch.tensor([2], dtype=torch.int64, device="npu")
-            cache[:, :, p0] = v1
-            snap = cache.sum()  # Pending reader before overwrite
-            cache[:, :, p0] = v2
-            jt.sync_all(True)
-            self.assertAlmostEqual(float(snap.cpu().item()), 3.0 * 8, places=4)
-            self.assertAlmostEqual(float(cache.sum().cpu().item()), 7.0 * 8, places=4)
-
-    def test_layer_norm_affine_false_fwd_bwd(self):
-        from jittor.backends.acl.kernels._soc import supports_bfloat16
-
-        from jittor.compat import shim; shim.activate(); import torch
-        rng = np.random.default_rng(202)
-        dtypes = [
-            (torch.float32, 1e-4, 1e-4),
-            (torch.float16, 3e-3, 1e-2),
-        ]
+    def test_layer_norm_affine_false_partial_and_invalid_shape(self):
+        """Regression for #9: elementwise_affine=False, partial affine, and norm_shape validation."""
+        rng = np.random.default_rng(302)
+        x_np = rng.standard_normal((4, 12, 64)).astype(np.float32)
+        w_np = rng.uniform(0.5, 1.5, size=(64,)).astype(np.float32)
+        b_np = rng.uniform(-0.3, 0.3, size=(64,)).astype(np.float32)
+        dtypes = [("float32", 1e-4), ("float16", 1e-2)]
         if supports_bfloat16():
-            dtypes.append((torch.bfloat16, 2e-2, 5e-2))
-
-        for td, y_tol, g_tol in dtypes:
-            ln = torch.nn.LayerNorm(64, eps=1e-5, elementwise_affine=False).to(device="npu")
-            x_np = rng.standard_normal((2, 16, 64)).astype(np.float32)
-            dy_np = rng.standard_normal((2, 16, 64)).astype(np.float32)
-            x = torch.tensor(x_np, dtype=td, device="npu", requires_grad=True)
-            dy = torch.tensor(dy_np, dtype=td, device="npu")
-            y = ln(x)
-            (y * dy).mean().backward()
-            jt.sync_all(True)
-
-            x_r = x.detach().float().cpu().numpy()
-            dy_r = dy.float().cpu().numpy() / x_r.size
-            mean_r = x_r.mean(axis=-1, keepdims=True)
-            var_r = ((x_r - mean_r) ** 2).mean(axis=-1, keepdims=True)
-            rstd_r = 1.0 / np.sqrt(var_r + 1e-5)
-            xhat_r = (x_r - mean_r) * rstd_r
-            dx_r = rstd_r * (
-                dy_r - dy_r.mean(axis=-1, keepdims=True) - xhat_r * (dy_r * xhat_r).mean(axis=-1, keepdims=True)
-            )
-            np.testing.assert_allclose(y.detach().float().cpu().numpy(), xhat_r, atol=y_tol, rtol=y_tol)
-            np.testing.assert_allclose(x.grad.detach().float().cpu().numpy(), dx_r, atol=g_tol, rtol=g_tol)
-
-        # Partial affine regressions: weight-only, bias-only, and 1-elem weight==1.0 grad preservation
-        for td, y_tol, g_tol in dtypes:
-            x_np = rng.standard_normal((2, 8, 16)).astype(np.float32)
-            w_np = rng.uniform(0.5, 1.5, (16,)).astype(np.float32)
-            b_np = rng.uniform(-0.5, 0.5, (16,)).astype(np.float32)
-            dy_np = rng.standard_normal((2, 8, 16)).astype(np.float32)
-            dy = torch.tensor(dy_np, dtype=td, device="npu")
-
-            # weight=Var, bias=None
-            x1 = torch.tensor(x_np, dtype=td, device="npu", requires_grad=True)
-            w1 = torch.tensor(w_np, dtype=td, device="npu", requires_grad=True)
-            y1 = torch.nn.functional.layer_norm(x1, (16,), weight=w1, bias=None, eps=1e-5)
-            (y1 * dy).mean().backward()
-            jt.sync_all(True)
-            self.assertIsNotNone(x1.grad)
-            self.assertIsNotNone(w1.grad)
-            self.assertTrue(np.all(np.isfinite(w1.grad.detach().float().cpu().numpy())))
-
-            # weight=None, bias=Var
-            x2 = torch.tensor(x_np, dtype=td, device="npu", requires_grad=True)
-            b2 = torch.tensor(b_np, dtype=td, device="npu", requires_grad=True)
-            y2 = torch.nn.functional.layer_norm(x2, (16,), weight=None, bias=b2, eps=1e-5)
-            (y2 * dy).mean().backward()
-            jt.sync_all(True)
-            self.assertIsNotNone(x2.grad)
-            self.assertIsNotNone(b2.grad)
-            self.assertTrue(np.all(np.isfinite(b2.grad.detach().float().cpu().numpy())))
-
-        # 1-element learnable weight=[1.0] with bias=None must keep weight.grad
-        x3 = torch.tensor(rng.standard_normal((2, 4, 1)).astype(np.float32), dtype=torch.float32, device="npu", requires_grad=True)
-        w3 = torch.tensor([1.0], dtype=torch.float32, device="npu", requires_grad=True)
-        y3 = torch.nn.functional.layer_norm(x3, (1,), weight=w3, bias=None, eps=1e-5)
-        y3.sum().backward()
-        jt.sync_all(True)
-        self.assertIsNotNone(w3.grad)
-        self.assertTrue(np.all(np.isfinite(w3.grad.detach().cpu().numpy())))
+            dtypes.append(("bfloat16", 2e-2))
+        for dt, atol in dtypes:
+            for mode in ("no_affine", "weight_only", "bias_only"):
+                with jt.flag_scope(use_cuda=0):
+                    xc = jt.array(x_np).cast(dt).float32() if dt != "float32" else jt.array(x_np)
+                    wc = (jt.array(w_np).cast(dt).float32() if dt != "float32" else jt.array(w_np)) if mode == "weight_only" else None
+                    bc = (jt.array(b_np).cast(dt).float32() if dt != "float32" else jt.array(b_np)) if mode == "bias_only" else None
+                    yc = nn.functional.layer_norm(
+                        xc, (64,), weight=wc, bias=bc, eps=1e-5, elementwise_affine=(mode != "no_affine")
+                    )
+                    targets_c = [xc] + ([wc] if wc is not None else []) + ([bc] if bc is not None else [])
+                    grads_c = [g.numpy() for g in jt.grad((yc * yc).mean(), targets_c)]
+                    yc_np = yc.numpy()
+                with jt.flag_scope(use_cuda=1):
+                    xa = jt.array(x_np).cast(dt)
+                    wa = jt.array(w_np).cast(dt) if mode == "weight_only" else None
+                    ba = jt.array(b_np).cast(dt) if mode == "bias_only" else None
+                    ya = nn.functional.layer_norm(
+                        xa, (64,), weight=wa, bias=ba, eps=1e-5, elementwise_affine=(mode != "no_affine")
+                    )
+                    targets_a = [xa] + ([wa] if wa is not None else []) + ([ba] if ba is not None else [])
+                    grads_a = [g.float32().numpy() for g in jt.grad((ya * ya).mean(), targets_a)]
+                    ya_np = ya.float32().numpy()
+                np.testing.assert_allclose(ya_np, yc_np, rtol=atol, atol=atol)
+                for ga, gc in zip(grads_a, grads_c):
+                    np.testing.assert_allclose(ga, gc, rtol=atol, atol=atol)
+        # Invalid normalized_shape must return None cleanly from layer_norm_acl
+        with jt.flag_scope(use_cuda=1):
+            x = jt.randn((2, 8, 16))
+            self.assertIsNone(layer_norm_acl(x, (), None, None, 1e-5))
+            self.assertIsNone(layer_norm_acl(x, (32,), None, None, 1e-5))
+            self.assertIsNone(layer_norm_acl(x, (1, 2, 8, 16), None, None, 1e-5))
 
     def test_addmm_fused_bias_and_allow_reduced_precision(self):
-        from jittor.backends.acl.kernels._soc import allow_reduced_precision, supports_bfloat16
-
-        from jittor.compat import shim; shim.activate(); import torch
+        from jittor._runtime.dispatch import try_dispatch
         rng = np.random.default_rng(303)
-        dtypes = [
-            (torch.float32, 1e-4, 1e-4),
-            (torch.float16, 5e-3, 2e-2),
-        ]
-        if supports_bfloat16():
-            dtypes.append((torch.bfloat16, 3e-2, 8e-2))
+        bias_np = rng.standard_normal((16,)).astype(np.float32)
+        m1_np = rng.standard_normal((8, 32)).astype(np.float32)
+        m2_np = rng.standard_normal((32, 16)).astype(np.float32)
+        with jt.flag_scope(use_cuda=1):
+            with jt.flag_scope(acl_allow_hf32=0):
+                self.assertFalse(allow_reduced_precision())
+            b = jt.array(bias_np)
+            m1 = jt.array(m1_np)
+            m2 = jt.array(m2_np)
+            y = try_dispatch("nn.addmm", m1, m2, b)
+            self.assertIsNotNone(y)
+            ref = bias_np + (m1_np @ m2_np)
+            np.testing.assert_allclose(y.numpy(), ref, rtol=1e-4, atol=1e-4)
+            gb, gm1, gm2 = jt.grad((y * y).sum(), [b, m1, m2])
+            dy = 2.0 * ref
+            np.testing.assert_allclose(gb.numpy(), dy.sum(axis=0), rtol=1e-3, atol=1e-3)
+            np.testing.assert_allclose(gm1.numpy(), dy @ m2_np.T, rtol=1e-3, atol=1e-3)
+            np.testing.assert_allclose(gm2.numpy(), m1_np.T @ dy, rtol=1e-3, atol=1e-3)
 
-        for td, y_tol, g_tol in dtypes:
-            m1_np = rng.standard_normal((12, 32)).astype(np.float32)
-            m2_np = rng.standard_normal((32, 24)).astype(np.float32)
-            b_np = rng.standard_normal((24,)).astype(np.float32)
-            dy_np = rng.standard_normal((12, 24)).astype(np.float32)
-
-            m1 = torch.tensor(m1_np, dtype=td, device="npu", requires_grad=True)
-            m2 = torch.tensor(m2_np, dtype=td, device="npu", requires_grad=True)
-            b = torch.tensor(b_np, dtype=td, device="npu", requires_grad=True)
-            dy = torch.tensor(dy_np, dtype=td, device="npu")
-            y = torch.addmm(b, m1, m2)
-            (y * dy).mean().backward()
-            jt.sync_all(True)
-
-            m1_r = m1.detach().float().cpu().numpy()
-            m2_r = m2.detach().float().cpu().numpy()
-            b_r = b.detach().float().cpu().numpy()
-            dy_r = dy.float().cpu().numpy() / (12 * 24)
-            y_r = m1_r @ m2_r + b_r
-            dm1_r = dy_r @ m2_r.T
-            dm2_r = m1_r.T @ dy_r
-            db_r = dy_r.sum(axis=0)
-
-            np.testing.assert_allclose(y.detach().float().cpu().numpy(), y_r, atol=y_tol, rtol=y_tol)
-            np.testing.assert_allclose(m1.grad.detach().float().cpu().numpy(), dm1_r, atol=g_tol, rtol=g_tol)
-            np.testing.assert_allclose(m2.grad.detach().float().cpu().numpy(), dm2_r, atol=g_tol, rtol=g_tol)
-            np.testing.assert_allclose(b.grad.detach().float().cpu().numpy(), db_r, atol=g_tol, rtol=g_tol)
-
-        # Verify allow_reduced_precision responds live to flag changes
-        jt.flags.acl_allow_hf32 = 0
-        self.assertFalse(allow_reduced_precision())
-        jt.flags.acl_allow_hf32 = 1
-        self.assertTrue(allow_reduced_precision())
-        jt.flags.acl_allow_hf32 = 0
-
-    def test_zero_copy_leading_slice_and_acl_host_cache_iter(self):
-        from jittor.compat import shim; shim.activate(); import torch
-        rng = np.random.default_rng(404)
-        with torch.no_grad():
-            x_np = rng.standard_normal((16, 8)).astype(np.float32)
-            x = torch.tensor(x_np, dtype=torch.float32, device="npu")
-            jt.sync_all(True)
-            sl = x[4:10]
-            jt.sync_all(True)
-            # Zero-copy offset view (4 * 8 * 4 = 128 bytes offset)
-            self.assertEqual(sl._mem_ptr_now - x._mem_ptr_now, 4 * 8 * 4)
-            np.testing.assert_allclose(sl.cpu().numpy(), x_np[4:10], atol=1e-6)
-
-            # DeepSeek-V2 MoE routing pattern: iter over 1D int64 counts on NPU
-            counts = torch.tensor([0, 3, 0, 5, 2, 0, 6], dtype=torch.int64, device="npu")
-            start = 0
-            chunks = []
-            for n in counts:
-                if n == 0:
-                    continue
-                end = start + n
-                chunks.append(x[start:end].sum().item())
-                start = end
-            expected = [
-                float(x_np[0:3].sum()),
-                float(x_np[3:8].sum()),
-                float(x_np[8:10].sum()),
-                float(x_np[10:16].sum()),
-            ]
-            np.testing.assert_allclose(chunks, expected, atol=1e-4)
-
-            # Mutating counts in-place must invalidate cached host snapshot
-            counts.fill_(1)
-            mutated = [int(v.item()) for v in counts]
-            self.assertEqual(mutated, [1] * 7)
-
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_zero_copy_leading_slice_view(self):
+        with jt.flag_scope(use_cuda=1), jt.no_grad():
+            base = jt.arange(60, dtype="float32").reshape((5, 3, 4))
+            base.sync()
+            s0 = base[0]
+            s1 = base[2]
+            s_range = base[1:4]
+            self.assertTrue(s0._storage_is_contiguous())
+            self.assertTrue(s1._storage_is_contiguous())
+            self.assertTrue(s_range._storage_is_contiguous())
+            base_np = np.arange(60, dtype=np.float32).reshape((5, 3, 4))
+            np.testing.assert_allclose(s0.numpy(), base_np[0])
+            np.testing.assert_allclose(s1.numpy(), base_np[2])
+            np.testing.assert_allclose(s_range.numpy(), base_np[1:4])

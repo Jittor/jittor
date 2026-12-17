@@ -317,22 +317,90 @@ def _all_reduce_mean_bucketed(variables, bucket_bytes, *, grouped=False,
     return results
 
 
-def _coalesced_broadcast(variables, grouped):
-    """Pack small tensors by dtype before issuing collective broadcasts."""
-    var_cls = getattr(jt, "Var", None)
-    core_ops = getattr(getattr(jt, "core", None), "ops", None)
+def _raw_collective_ops(jt_mod=None):
+    """Return raw ``jt.core.ops`` primitives for wrapper-free bucket pack/unpack."""
+    mod = jt if jt_mod is None else jt_mod
+    var_cls = getattr(mod, "Var", None)
+    core_ops = getattr(getattr(mod, "core", None), "ops", None)
     reshape_op = getattr(core_ops, "reshape", None)
     contiguous_op = getattr(core_ops, "contiguous", None)
     getitem_op = getattr(core_ops, "getitem", None)
-    mapped_concat = getattr(core_ops, "mapped_concat", None) if jt.flags.no_grad else None
+    mapped_concat = getattr(core_ops, "mapped_concat", None) if getattr(mod.flags, "no_grad", 0) else None
+    broadcast_op = getattr(core_ops, "broadcast_to", None)
+    binary_op = getattr(core_ops, "binary", None)
     use_raw = (
         var_cls is not None
         and reshape_op is not None
         and contiguous_op is not None
         and getitem_op is not None
     )
-    max_bucket_bytes = 128 << 20 if mapped_concat is not None else 64 << 20
-    max_bucket_tensors = 256 if mapped_concat is not None else 64
+    return (
+        mod, var_cls, use_raw, reshape_op, contiguous_op,
+        getitem_op, mapped_concat, broadcast_op, binary_op,
+    )
+
+
+def _pack_flat_bucket(tensors, raw_ops):
+    """Pack a non-empty list of same-dtype tensors into a 1-D contiguous buffer."""
+    mod, var_cls, use_raw, reshape_op, contiguous_op, _gi, mapped_concat, _bc, _bin = raw_ops
+    raw_bucket = use_raw and all(isinstance(v, var_cls) for v in tensors)
+    if len(tensors) == 1:
+        t0 = tensors[0]
+        if raw_bucket:
+            flat = t0 if t0._storage_is_contiguous() else contiguous_op(t0)
+            if len(flat.shape) != 1:
+                flat = reshape_op(flat, (-1,))
+        else:
+            flat = t0 if t0._storage_is_contiguous() else t0.contiguous()
+            if flat.ndim != 1:
+                flat = flat.reshape((-1,))
+        return flat, raw_bucket
+    if raw_bucket:
+        pieces = []
+        for value in tensors:
+            c = value if value._storage_is_contiguous() else contiguous_op(value)
+            pieces.append(c if len(c.shape) == 1 else reshape_op(c, (-1,)))
+        flat = mapped_concat(pieces, 0) if mapped_concat is not None else mod.concat(pieces, dim=0)
+    else:
+        pieces = [
+            (value if value._storage_is_contiguous() else value.contiguous()).reshape((-1,))
+            for value in tensors
+        ]
+        flat = mod.concat(pieces, dim=0)
+    return flat, raw_bucket
+
+
+def _unpack_flat_bucket(flat, shapes_and_counts, raw_ops, raw_bucket):
+    """Slice and reshape a 1-D collective buffer back to each member's shape."""
+    _mod, var_cls, _use_raw, reshape_op, _cont, getitem_op, _mc, _bc, _bin = raw_ops
+    raw_flat = raw_bucket and isinstance(flat, var_cls)
+    if len(shapes_and_counts) == 1:
+        shape0, _c0 = shapes_and_counts[0]
+        if raw_flat:
+            return [flat if tuple(flat.shape) == tuple(shape0) else reshape_op(flat, shape0)]
+        return [flat if tuple(flat.shape) == tuple(shape0) else flat.reshape(shape0)]
+    out = []
+    offset = 0
+    for shape, count in shapes_and_counts:
+        if raw_flat:
+            sl = getitem_op(flat, (slice(offset, offset + count),))
+            out.append(sl if tuple(sl.shape) == tuple(shape) else reshape_op(sl, shape))
+        else:
+            out.append(flat[offset:offset + count].reshape(shape))
+        offset += count
+    return out
+
+
+def _coalesced_broadcast(variables, grouped, *, is_hccl=False):
+    """Pack small tensors by dtype before issuing collective broadcasts."""
+    raw_ops = _raw_collective_ops(jt)
+    mapped_concat = raw_ops[6]
+    if is_hccl and mapped_concat is not None:
+        max_bucket_bytes = 128 << 20
+        max_bucket_tensors = 256
+    else:
+        max_bucket_bytes = 64 << 20
+        max_bucket_tensors = 64
     buckets, tails = [], {}
     result = list(variables)
     for index, value in enumerate(variables):
@@ -351,32 +419,17 @@ def _coalesced_broadcast(variables, grouped):
             bucket[1] += size
     packed, layouts = [], []
     for bucket in buckets:
-        raw_bucket = use_raw and all(isinstance(v, var_cls) for _, v, _ in bucket)
-        if raw_bucket:
-            pieces = []
-            for _, value, _ in bucket:
-                c = value if value._storage_is_contiguous() else contiguous_op(value)
-                pieces.append(c if len(c.shape) == 1 else reshape_op(c, (-1,)))
-            packed.append(
-                pieces[0] if len(pieces) == 1
-                else (mapped_concat(pieces, 0) if mapped_concat is not None else jt.concat(pieces, dim=0))
-            )
-        else:
-            pieces = [value.contiguous().reshape((-1,)) for _, value, _ in bucket]
-            packed.append(pieces[0] if len(pieces) == 1 else jt.concat(pieces, dim=0))
+        flat, raw_bucket = _pack_flat_bucket([v for _, v, _ in bucket], raw_ops)
+        packed.append(flat)
         layouts.append((bucket, raw_bucket))
     if not packed:
         return result
     for flat, (bucket, raw_bucket) in zip(grouped(packed), layouts):
-        raw_flat = raw_bucket and isinstance(flat, var_cls)
-        offset = 0
-        for index, value, count in bucket:
-            if raw_flat:
-                sl = getitem_op(flat, (slice(offset, offset + count),))
-                result[index] = sl if tuple(sl.shape) == tuple(value.shape) else reshape_op(sl, value.shape)
-            else:
-                result[index] = flat[offset:offset + count].reshape(value.shape)
-            offset += count
+        unpacked = _unpack_flat_bucket(
+            flat, [(v.shape, count) for _, v, count in bucket], raw_ops, raw_bucket
+        )
+        for (index, _value, _count), piece in zip(bucket, unpacked):
+            result[index] = piece
     return result
 
 
@@ -386,9 +439,10 @@ def _hccl_broadcast_many_fn(hccl_ops):
         dep = []
         for buf in packed:
             b = hccl_ops.hccl_broadcast(buf, 0)
-            if dep and not b.is_finished:
-                b._add_dependency(dep)
             if not b.is_finished:
+                b.stop_fuse()
+                if dep:
+                    b._add_dependency(dep)
                 dep = [b]
             out.append(b)
         return out
@@ -401,16 +455,28 @@ def _broadcast_from_rank0_many(variables):
     if not variables or _world_size() <= 1:
         return variables
     from jittor._runtime import step_capture
+    use_acl = bool(getattr(getattr(jt, "compiler", None), "has_acl", False))
     ops = _nccl_ops()
     grouped = getattr(ops, 'nccl_broadcast_many', None) if ops is not None else None
-    if callable(grouped) and all(value.device.type == 'cuda' for value in variables):
+    is_hccl = False
+    if callable(grouped) and all(
+        getattr(v, "placement_backend", 0) == 1
+        or (v.device.type == 'cuda' and not use_acl)
+        for v in variables
+    ):
         pass
     else:
         hccl_ops = getattr(jt.compile_extern, 'hccl_ops', None)
         if (hccl_ops is not None
                 and callable(getattr(hccl_ops, 'hccl_broadcast', None))
-                and all(value.device.type in ('npu', 'acl', 'cuda') for value in variables)):
+                and all(
+                    getattr(v, "placement_backend", 0) == 2
+                    or v.device.type in ('npu', 'acl')
+                    or (v.device.type == 'cuda' and use_acl)
+                    for v in variables
+                )):
             grouped = _hccl_broadcast_many_fn(hccl_ops)
+            is_hccl = True
         else:
             return [_broadcast_from_rank0(value) for value in variables]
     with jt.no_grad():
@@ -419,12 +485,12 @@ def _broadcast_from_rank0_many(variables):
             # connect the collective to the retained training graph. Record
             # each write instead: the capture commits to the original storage
             # and preserves aliases after accepting the complete step.
-            reduced = _coalesced_broadcast(variables, grouped)
+            reduced = _coalesced_broadcast(variables, grouped, is_hccl=is_hccl)
             for target, source in zip(variables, reduced):
                 target.assign(source)
             return variables
         jt.core._preserve_step_readers(variables)
-        reduced = _coalesced_broadcast(variables, grouped)
+        reduced = _coalesced_broadcast(variables, grouped, is_hccl=is_hccl)
         jt.sync(reduced, False, False)
         for target, source in zip(variables, reduced):
             target._copy_into(source, False)

@@ -63,12 +63,19 @@ _AFFINE_UNIT_CACHE = {}
 
 def _cached_affine_unit(x, norm_shape):
     dt = _jittor_dtype_name(x.dtype)
-    key = (norm_shape, dt, int(x.placement_backend), int(x.device_id))
+    pb = int(getattr(x, "placement_backend", 0))
+    dev_id = int(getattr(x, "device_id", -1))
+    from jittor._core.var import device_scope_like
+    if dev_id < 0 or getattr(jt.flags, "keep_graph", 0) == 2:
+        with device_scope_like(x), jt.no_grad():
+            ones = jt.ones(norm_shape, dtype=dt).stop_grad()
+            zeros = jt.zeros(norm_shape, dtype=dt).stop_grad()
+        return ones, zeros
+    key = (norm_shape, dt, pb, dev_id)
     pair = _AFFINE_UNIT_CACHE.get(key)
     if pair is not None:
         return pair
-    from jittor._core.var import device_scope_like
-    with device_scope_like(x):
+    with jt.runtime.scope(device_id=dev_id, keep_graph=0), jt.no_grad():
         ones = jt.ones(norm_shape, dtype=dt).stop_grad()
         zeros = jt.zeros(norm_shape, dtype=dt).stop_grad()
     if len(_AFFINE_UNIT_CACHE) >= 32:
@@ -95,6 +102,13 @@ def layer_norm_acl(x, normalized_shape, weight, bias, eps, *, allow_bfloat16=Fal
             if dt not in ok_dts:
                 return None
             norm_shape = (normalized_shape,) if type(normalized_shape) is int else tuple(int(d) for d in normalized_shape)
+            if (
+                not norm_shape
+                or any(d <= 0 for d in norm_shape)
+                or len(norm_shape) > x.ndim
+                or tuple(int(s) for s in x.shape[-len(norm_shape):]) != norm_shape
+            ):
+                return None
             if w_is_var and (_jittor_dtype_name(weight.dtype) != dt or tuple(weight.shape) != norm_shape):
                 return None
             if b_is_var and (_jittor_dtype_name(bias.dtype) != dt or tuple(bias.shape) != norm_shape):
@@ -159,12 +173,15 @@ _BN_DUMMY_STATS_CACHE_LIMIT = 256
 
 
 def _cached_bn_dummy_stats(x, channels, stat_dt):
+    from jittor._core.var import device_scope_like
+    from jittor._runtime import step_capture
     dev_id = int(getattr(x, "device_id", -1))
-    if dev_id < 0:
-        return (
-            jt.zeros((channels,), dtype=stat_dt).stop_grad(),
-            jt.ones((channels,), dtype=stat_dt).stop_grad(),
-        )
+    if dev_id < 0 or getattr(jt.flags, "keep_graph", 0) == 2 or step_capture.active():
+        with device_scope_like(x), jt.no_grad():
+            return (
+                jt.zeros((channels,), dtype=stat_dt).stop_grad(),
+                jt.ones((channels,), dtype=stat_dt).stop_grad(),
+            )
     key = (dev_id, int(channels), stat_dt)
     cached = _BN_DUMMY_STATS_CACHE.get(key)
     if cached is not None:
@@ -228,8 +245,13 @@ def _batch_norm_training_statistics_acl(x, weight, bias, eps):
     if w_dt is not None and b_dt is not None and w_dt != b_dt:
         return None
     stat_dt = w_dt or b_dt or x_dt
-    w_var = weight if isinstance(weight, jt.Var) else jt.full((channels,), float(weight), dtype=stat_dt).stop_grad()
-    b_var = bias if isinstance(bias, jt.Var) else jt.full((channels,), float(bias), dtype=stat_dt).stop_grad()
+    if not isinstance(weight, jt.Var) or not isinstance(bias, jt.Var):
+        from jittor._core.var import device_scope_like
+        with device_scope_like(x), jt.no_grad():
+            w_var = weight if isinstance(weight, jt.Var) else jt.full((channels,), float(weight), dtype=stat_dt).stop_grad()
+            b_var = bias if isinstance(bias, jt.Var) else jt.full((channels,), float(bias), dtype=stat_dt).stop_grad()
+    else:
+        w_var, b_var = weight, bias
     running_mean, running_var = _cached_bn_dummy_stats(x, channels, stat_dt)
     if ndim == 2:
         x_in = x.reshape((shape[0], channels, 1, 1))

@@ -693,8 +693,7 @@ def tensor(data, dtype=None, device=None, requires_grad=False, pin_memory=False,
     with tensor_frontend(Var, device="cpu" if meta else device, like=data):
         if (type(data) in (int, float, bool) and not kw
                 and not requires_grad and not meta):
-            ds = _dtype_to_str(dtype)
-            if ds is None:
+            if dtype is None:
                 if type(data) is bool:
                     ds = "bool"
                 elif type(data) is int:
@@ -702,11 +701,15 @@ def tensor(data, dtype=None, device=None, requires_grad=False, pin_memory=False,
                 else:
                     getter = getattr(g, "get_default_dtype", None)
                     ds = _dtype_to_str(getter()) if getter is not None else "float32"
-            if ((type(data) is bool and ds in ("bool", "int32", "int64", "float16", "bfloat16", "float32", "float64"))
-                    or (type(data) is int and -(1 << 62) <= data <= (1 << 62)
-                        and (ds in ("int64", "float16", "bfloat16", "float32", "float64")
-                             or (ds == "int32" and -(1 << 31) <= data < (1 << 31))))
-                    or (type(data) is float and ds in ("float16", "bfloat16", "float32", "float64"))):
+            else:
+                ds = _dtype_to_str(dtype)
+            if (ds is not None
+                    and not (ds in ("int64", "float64") and getattr(jt.flags, "auto_convert_64_to_32", 0))
+                    and ((type(data) is bool and ds in ("bool", "int32", "int64", "float16", "bfloat16", "float32", "float64"))
+                         or (type(data) is int and -(1 << 62) <= data <= (1 << 62)
+                             and (ds in ("int64", "float16", "bfloat16", "float32", "float64")
+                                  or (ds == "int32" and -(1 << 31) <= data < (1 << 31))))
+                         or (type(data) is float and ds in ("float16", "bfloat16", "float32", "float64")))):
                 if ds == "bfloat16":
                     v = jt.array(float(data), dtype="float32").cast("bfloat16")
                 elif ds in ("float16", "float32", "float64"):

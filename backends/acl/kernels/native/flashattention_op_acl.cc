@@ -73,16 +73,20 @@ namespace jittor
             {
                 sq = inputShapes[0][0]; b = inputShapes[0][1]; sk = inputShapes[1][0];
             }
+            else
+            {
+                USER_CHECK(false) << "FlashAttention: unsupported inputLayout " << attr->inputLayout;
+            }
             int64_t mask_dims[4] = {b, n, sq, sk};
             std::unique_ptr<aclIntArray, decltype(&aclDestroyIntArray)> mask_shape(
                 aclCreateIntArray(mask_dims, 4), aclDestroyIntArray);
             const int64_t total_elems = b * n * sq * sk;
-            const auto rng = reserve_acl_random(in_[0]->device_id, total_elems);
+            const auto rng = reserve_acl_random(acl_runtime_current_device(), total_elems);
             ret = aclnnDropoutGenMaskV2GetWorkspaceSize(
                 mask_shape.get(), 1.0 - attr->keepProb, rng.seed, rng.offset,
                 get_dtype(in_[0]->dtype()), outputTensors[3],
                 &workspaceSize, &executor);
-            launch(ret, aclnnDropoutGenMaskV2, true);
+            launch(ret, aclnnDropoutGenMaskV2, false);
             workspaceSize = 0;
             executor = nullptr;
             drop_mask_tensor = outputTensors[3];
