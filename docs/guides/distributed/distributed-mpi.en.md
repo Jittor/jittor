@@ -23,13 +23,13 @@ export mpicc_path=/opt/openmpi/bin/mpicc
 Launch the same training program with `mpirun`:
 
 ```bash
-# 单进程
+# a single process
 python train.py
 
-# 四进程
+# four processes
 mpirun -np 4 python train.py
 
-# 指定两张 NVIDIA 卡
+# two specific NVIDIA cards
 CUDA_VISIBLE_DEVICES=2,3 mpirun -np 2 python train.py
 ```
 

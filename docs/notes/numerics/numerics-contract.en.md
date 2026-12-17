@@ -274,8 +274,8 @@ wins depends on two things unrelated to mathematics:
 
 ```python
 import jittor as jt
-jt.cudnn.set_benchmark(0)                    # 强制走确定性的启发式
-# Torch 前端等价写法：
+jt.cudnn.set_benchmark(0)                    # force the deterministic heuristic
+# the Torch frontend equivalent:
 # torch.backends.cudnn.benchmark = False
 ```
 

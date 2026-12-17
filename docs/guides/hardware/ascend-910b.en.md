@@ -43,7 +43,7 @@ configurable**; do not hard-code host-specific install paths:
 export ASCEND_HOME=/path/to/Ascend/cann-9.0.0
 export CANN_SET_ENV="$ASCEND_HOME/set_env.sh"
 
-# 某些 CANN 的 set_env.sh 在 `set -u` 下要求这两个变量已存在。
+# Some CANN set_env.sh scripts require these two variables to exist under `set -u`.
 : "${LD_LIBRARY_PATH:=}"
 : "${CMAKE_PREFIX_PATH:=}"
 source "$CANN_SET_ENV"
@@ -102,7 +102,7 @@ to a new cache name -- **do not diagnose a new stack with stale binaries.**
 Before importing Jittor, restrict the process to the device allocated to you:
 
 ```bash
-export ASCEND_RT_VISIBLE_DEVICES=<分配到的设备>
+export ASCEND_RT_VISIBLE_DEVICES=<the devices you were allocated>
 ```
 
 Visible devices are renumbered inside the process. **Do not pick a device already occupied
@@ -194,7 +194,7 @@ and then executes the maintained backend and OpInfo tests. nox itself uses Pytho
 python -m pip install -r requirements/dev-tools.txt
 export CANN_SET_ENV=/path/to/Ascend/cann-9.0.0/set_env.sh
 export JITTOR_CI_PYTHON=/path/to/ascend-python/bin/python
-export ASCEND_RT_VISIBLE_DEVICES=<分配到的设备>
+export ASCEND_RT_VISIBLE_DEVICES=<the devices you were allocated>
 backend_fallback=error python -m nox -s npu
 ```
 
@@ -316,7 +316,7 @@ allocated device, then run:
 ```bash
 source "$CANN_SET_ENV"
 npu-smi info
-export ASCEND_RT_VISIBLE_DEVICES=<分配到的设备>
+export ASCEND_RT_VISIBLE_DEVICES=<the devices you were allocated>
 
 set -o pipefail
 backend_fallback=error sync_run=1 python -m pytest -q -s \
@@ -362,7 +362,7 @@ then run a process that grows the workspace through several normal matrix multip
 
 ```bash
 source "$CANN_SET_ENV"
-export ASCEND_RT_VISIBLE_DEVICES=<分配到的设备>
+export ASCEND_RT_VISIBLE_DEVICES=<the devices you were allocated>
 npu-smi info | tee "$TMPDIR/before-workspace.txt"
 
 set -o pipefail
@@ -474,7 +474,7 @@ CANN's `set_env.sh` on both sides first):
 ```bash
 source "$CANN_SET_ENV"
 export JITTOR_ROOT=/path/to/jittor
-python benchmarks/torch_compat/run.py --device npu --gpu <分配到的设备> \
+python benchmarks/torch_compat/run.py --device npu --gpu <the devices you were allocated> \
   --torch-python /path/to/torch-npu-env/bin/python
 ```
 
