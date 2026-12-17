@@ -13,7 +13,7 @@ import jittor as jt
 from jittor.compat.triton import backend as _triton_backend
 from jittor.compat.triton.argument_binding import bind_arguments as _bind_arguments
 
-from . import BoundOutput as _BoundOutput, TensorSpec as _TensorSpec
+from . import BoundOutput as _BoundOutput, InitializedOutput as _InitializedOutput, TensorSpec as _TensorSpec
 
 # Parameter kind tags matching CudaLaunchOp::ParamKind in cuda_launch_op.h
 _PARAM_INPUT_PTR = 0
@@ -168,12 +168,6 @@ def launch(kernel, args, grid, options, context):
             compiled[(gx, gy, gz)](*bound.arguments.values(), stream=context.stream)
     finally:
         active.set_current_device(previous)
-
-
-@dataclass(frozen=True)
-class _InitializedOutput:
-    """An executor-owned output initialized from a read-only input."""
-    initial: object
 
 
 def _kernel_meta(kernel):
@@ -920,7 +914,7 @@ class _PreparedTritonLaunch:
                     or (pb != 1 and not (pb == -1 and jt.flags.use_cuda))
                     or value.device_id not in (-1, self._device)
                     or not value._storage_is_contiguous()
-                    or tuple(value.shape) != shape or str(value.dtype) != dtype):
+                    or tuple(value.shape) != shape or str(value.dtype).removeprefix("torch.") != dtype):
                 raise ValueError("Prepared Triton inputs must keep their CUDA device, shape and dtype "
                                  "and use contiguous storage")
         if self._bound_inputs:
@@ -1147,7 +1141,9 @@ def _prepare_and_submit(kernel, args, grid, options, *, reusable, align_16=False
     bound_pairs = tuple(bound_outputs.items())
 
     if reusable:
-        specs = tuple((tuple(value.shape), str(value.dtype)) for value in inputs)
+        # Native Vars and frontend tensors can share the same CUDA storage.
+        # Match the scalar ABI, independent of the frontend display prefix.
+        specs = tuple((tuple(value.shape), str(value.dtype).removeprefix("torch.")) for value in inputs)
         return _PreparedTritonLaunch(
             tuple(input_names), specs, tuple(shapes), tuple(dtypes),
             bound_pairs, device, launch_config,

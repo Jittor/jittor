@@ -8,7 +8,11 @@ from numbers import Integral
 
 import jittor as jt
 
-__all__ = ["TensorSpec", "BoundOutput", "call", "triton_call", "tilelang_call", "batch_triton_launches"]
+__all__ = [
+    "TensorSpec", "BoundOutput", "call", "triton_call", "prepare_triton_call",
+    "storage_window", "InitializedOutput", "cublas_linear", "prepare_bf16_linear",
+    "tilelang_call", "batch_triton_launches",
+]
 
 
 @dataclass(frozen=True)
@@ -30,6 +34,13 @@ class BoundOutput:
     """Existing contiguous CUDA storage written by an inference kernel."""
 
     buffer: jt.Var
+
+
+@dataclass(frozen=True)
+class InitializedOutput:
+    """A writable Triton output initialized from a read-only input tensor."""
+
+    initial: object
 
 
 class _Buffer:
@@ -153,6 +164,63 @@ def triton_call(kernel, *args, grid, **kwargs):
         from .triton import _native_triton_call as fn
         _triton_dispatcher = fn
     return fn(kernel, args, grid, kwargs)
+
+
+def prepare_triton_call(kernel, *args, grid, align_16=False, **options):
+    """Prepare one fixed-shape CUDA inference launch before graph recording.
+
+    Supply the same positional operands as for ``triton_call``. The returned
+    callable accepts tensors only, in the order listed by its ``input_names``.
+    It retains the grid, scalar arguments, output contracts and device, while
+    each call binds the current input and BoundOutput buffers. Use a separate
+    plan when shapes or scalar values change. Opt in to ``align_16`` only when
+    the pointers always satisfy 16-byte alignment. The executor checks them.
+    """
+    from .triton import _prepare_triton_launch
+
+    return _prepare_triton_launch(kernel, *args, grid=grid, align_16=align_16, **options)
+
+
+def storage_window(tensor):
+    """Alias the physical span of a materialized, positive-stride CUDA view.
+
+    Intended for inference kernels that explicitly apply the original element
+    strides. The flat span includes gaps. Read and write only the elements
+    owned by the original tensor. Bind writable spans using ``BoundOutput``
+    and keep their owners alive through replay. Requires no_grad.
+    """
+    if not isinstance(tensor, jt.Var):
+        raise TypeError("storage_window requires a Jittor Var")
+    return tensor._physical_storage_window()
+
+
+def cublas_linear(x, weight):
+    """Run a dense BF16 inference projection with cuBLAS and FP32 accumulation.
+
+    This explicit CUDA route uses GemmEx at every batch size, including small
+    batches where linear normally selects a specialized matrix-vector kernel.
+    Keeping the projection algorithm fixed avoids switching reduction order
+    between inference runtimes. Inputs are contiguous matrices of shape
+    (rows, inner) and (columns, inner), with no bias or gradient tracking.
+    """
+    from jittor.backends.cuda.kernels.cublas.direct_linear import project
+
+    return project(x, weight)
+
+
+def prepare_bf16_linear(weight):
+    """Prepare a read-only (out, inner) BF16 CUDA weight for repeated inference.
+
+    Both dimensions must be positive, with out divisible by 8 and inner by
+    128. Call under no_grad with contiguous, pair-aligned matrices on SM80+.
+    The returned callable computes x @ weight.T using tensor cores for 1..8
+    rows and cuBLAS for larger inputs. Its extra_bytes reports the additional
+    storage. The original weight is retained for exact outlier reads. Rebuild
+    the callable after weight changes, including external storage writes.
+    """
+    from jittor.backends.cuda.kernels.cublas.prepared_linear import PreparedBF16Linear
+
+    return PreparedBF16Linear(weight)
 
 
 def tilelang_call(kernel, *args):
