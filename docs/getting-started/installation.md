@@ -178,7 +178,7 @@ python tools/release/build_gsplat_wheel.py \
 
 ## 需要 Torch 兼容接口时
 
-`jittor-compat` 是独立发行物。在新建的专用环境中安装配套核心与兼容包：
+`jittor-compat` 是独立发行模块。在新建的专用环境中安装配套核心与兼容包：
 
 ```bash
 # 从 PyPI 安装（正式发布后）

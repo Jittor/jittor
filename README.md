@@ -10,7 +10,7 @@ Jittor 提供 Python 动态图、自动微分和神经网络接口，按实际�
 你可以用原生 Jittor API 编写模型，也可以通过 `jittor-compat` 使用 Torch 风格的接口，
 计算由 Jittor 运行时执行。
 
-[快速开始](#quickstart) · [安装](#install) · [Torch 兼容与生态](#ecosystem) ·
+[安装](#install) · [快速开始](#quickstart) · [Torch 兼容与生态](#ecosystem) ·
 [文档与教程](#tutorials) · [贡献](#contributing)
 
 > 本页对应 **`master` 主分支（Jittor 2.0）**（升级变化与破坏性变更见 [Jittor 2.0 发布说明](docs/project/releases/2.0.md)）。

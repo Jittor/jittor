@@ -10,7 +10,7 @@ Jittor provides Python dynamic graphs, automatic differentiation, and neural net
 compiling operators for the computation at hand. Use the native Jittor API to build models,
 or use Torch-style interfaces through `jittor-compat`, with computation executed by Jittor.
 
-[Quickstart](#quickstart) · [Install](#install) · [Torch compatibility and ecosystem](#ecosystem) ·
+[Install](#install) · [Quickstart](#quickstart) · [Torch compatibility and ecosystem](#ecosystem) ·
 [Documentation and tutorials](#tutorials) · [Contributing](#contributing)
 
 > This page describes the **`master` branch (Jittor 2.0)** (see the [Jittor 2.0 release notes](docs/project/releases/2.0.en.md) for upgrades and breaking changes).

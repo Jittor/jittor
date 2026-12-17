@@ -178,7 +178,7 @@ python tools/release/build_gsplat_wheel.py \
 
 ## Add Torch compatibility when needed
 
-`jittor-compat` is a separate distribution. Install matching core and compatibility packages in a new dedicated environment:
+`jittor-compat` is a separately distributed module. Install matching core and compatibility packages in a new dedicated environment:
 
 ```bash
 # From PyPI (once published)
