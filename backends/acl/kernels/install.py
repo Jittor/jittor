@@ -2,7 +2,7 @@
 
 from jittor._runtime.dispatch import register_kernel
 from . import neural, normalization, tensor
-from .ops.flashattention_op import scaled_dot_product_attention_acl
+from .ops.flashattention_op import fused_attention_gqa_acl, scaled_dot_product_attention_acl
 
 
 KERNELS = (
@@ -26,6 +26,7 @@ KERNELS = (
     ("tensor.setitem", tensor.setitem_acl),
     ("tensor.roll", tensor._roll_acl),
     ("tensor.split", tensor._split_acl),
+    ("tensor.chunk_last_dim", tensor.chunk_last_dim_acl),
     ("conv2d", neural.conv_acl),
     ("conv3d", neural.conv3d_acl),
     ("conv_transpose2d", neural.conv_transpose2d_acl),
@@ -42,12 +43,15 @@ KERNELS = (
     ("nn.gelu", neural.gelu_acl),
     ("nn.cross_entropy_loss", neural.cross_entropy_loss_acl),
     ("nn.softmax", neural.softmax_acl),
+    ("nn.dropout", neural.dropout_acl),
     ("nn.rotary_emb", neural.rope_acl),
+    ("nn.neox_rope.inference", neural.neox_rope_acl),
     ("nn.layer_norm.training", normalization.layer_norm_acl),
     ("nn.layer_norm.inference", normalization.layer_norm_acl),
     ("nn.batch_norm.eval", normalization._batch_norm_eval_cuda_acl),
     ("nn.group_norm", normalization._group_norm_cuda_acl),
     ("nn.rms_norm.inference", normalization._rms_norm_cuda_acl),
+    ("nn.rms_norm.training", normalization._rms_norm_training_cuda_acl),
     ("nn.grouped_add_rms_norm", normalization._grouped_add_rms_norm_acl),
     ("nn.grouped_bfloat16_rms_norm", normalization._grouped_bfloat16_rms_norm_acl),
     ("nn.grouped_dual_bfloat16_rms_norm", normalization._grouped_dual_bfloat16_rms_norm_acl),
@@ -56,7 +60,10 @@ KERNELS = (
     ("nn.constant_pad", tensor.constant_pad_acl),
     ("nn.embedding", tensor.embedding_acl),
     ("nn.silu_and_mul", neural._silu_and_mul_acl),
+    ("nn.silu_and_mul.split", neural._silu_and_mul_split_acl),
     ("nn.scaled_dot_product_attention", scaled_dot_product_attention_acl),
+    ("nn.sdpa_decode", scaled_dot_product_attention_acl),
+    ("nn.fused_attention_gqa", fused_attention_gqa_acl),
     ("random.multinomial", tensor.multinomial_single_draw_acl),
 )
 

@@ -144,15 +144,15 @@ def test_acl_install_publishes_real_owners_idempotently_without_facade_writes(pr
     # A literal count is the canary that a new registration was deliberate.
     # The duplicate check above catches a name registered twice, but not a
     # kernel that appears because an import side effect grew the table.
-    # 52: Adds fused Linear + 1-D bias (aclnnAddmm) via linear_bias_accumulator.
-    assert len(operations) == 52, "ACL kernel count changed; update deliberately"
+    # 59: +nn.sdpa_decode, +nn.fused_attention_gqa, +nn.dropout, +nn.neox_rope.inference, +nn.rms_norm.training, +nn.silu_and_mul.split, +tensor.chunk_last_dim.
+    assert len(operations) == 59, "ACL kernel count changed; update deliberately"
     assert len(first) == len(operations)
     assert providers.dispatch.registered_kernel("conv3d", "acl") is providers.neural.conv3d_acl
     assert providers.dispatch.registered_kernel("conv_transpose2d", "acl") is providers.neural.conv_transpose2d_acl
     for operation, implementation in providers.install.KERNELS:
         assert providers.dispatch.registered_kernel(operation, "acl") is implementation
         assert implementation.__module__.startswith("jittor.backends.acl.kernels.") or (
-            operation == "nn.scaled_dot_product_attention"
+            operation in ("nn.scaled_dot_product_attention", "nn.sdpa_decode", "nn.fused_attention_gqa")
         )
 
 
