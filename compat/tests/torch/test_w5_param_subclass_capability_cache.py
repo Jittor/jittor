@@ -228,15 +228,16 @@ def test_param_subclass_linear_parity_and_calling_conventions(ndim):
 
             assert len(calls) == 9
             assert all(c[0] is F.linear for c in calls)
-            assert calls[0][2] == 2
-            # Explicit positional None preserves 3-arg arity matching PyTorch 2.11
-            assert calls[1][2] == 3
-            assert calls[2][2] == 3
-            # PyTorch 2.11 passes only participating override types in `types`
-            for idx in (0, 1, 2, 3, 4):
-                assert calls[idx][1] == (_BasevLLMParam,), (
-                    f"call {idx} types mismatch: {calls[idx][1]!r}"
-                )
+            assert all(c[1] == (_BasevLLMParam,) for c in calls), (
+                f"types mismatch across calling conventions: {[c[1] for c in calls]!r}"
+            )
+            # Exact PyTorch 2.11 positional arity & kwargs preservation
+            assert calls[0][2] == 2 and calls[0][3] == {}
+            assert calls[1][2] == 3 and calls[1][3] == {}
+            assert calls[2][2] == 3 and calls[2][3] == {}
+            assert calls[6][2] == 2 and list(calls[6][3].keys()) == ["bias"]
+            assert calls[7][2] == 2 and calls[7][3] == {"bias": None}
+            assert calls[8][2] == 0 and set(calls[8][3].keys()) == {"input", "weight", "bias"}
 
         # Autograd forward + backward parity (float32 on CPU & CUDA, plus bf16/fp16 on CUDA)
         for use_bias in (False, True):
@@ -261,37 +262,84 @@ def test_param_subclass_linear_parity_and_calling_conventions(ndim):
 
 
 def test_strict_param_subclass_receives_pytorch_exact_types_tuple():
-    """P1-1: Single-handler C++ trampoline passes exact `types == (cls,)` matching PyTorch 2.11."""
+    """P1-1: All F.linear calling conventions pass exact PyTorch 2.11 (types, args, kwargs)."""
     for dev in _devices():
         x = torch.randn((4, 16), device=dev, dtype=torch.float32)
         w_raw = torch.randn((8, 16), device=dev, dtype=torch.float32)
         b_raw = torch.randn((8,), device=dev, dtype=torch.float32)
 
-        seen_types = []
+        class _PlainSub(nn.Parameter):
+            pass
+
+        seen = []
 
         class _StrictParam(nn.Parameter):
             @classmethod
             def __torch_function__(cls, func, types, args=(), kwargs=None):
-                seen_types.append(types)
+                seen.append((func, types, args, dict(kwargs or {})))
                 if types == (cls,):
                     return "strict-handled"
                 return NotImplemented
 
         w_strict = _StrictParam(w_raw.clone(), requires_grad=False)
         b_strict = _StrictParam(b_raw.clone(), requires_grad=False)
+        x_strict = _StrictParam(x.clone(), requires_grad=False)
         b_param = nn.Parameter(b_raw.clone(), requires_grad=False)
+        b_plainsub = _PlainSub(b_raw.clone(), requires_grad=False)
 
-        assert F.linear(x, w_strict) == "strict-handled"
-        assert F.linear(x, w_strict, None) == "strict-handled"
-        assert F.linear(x, w_strict, b_raw) == "strict-handled"
-        assert F.linear(x, w_strict, b_param) == "strict-handled"
-        assert F.linear(x, w_strict, b_strict) == "strict-handled"
-        assert seen_types == [(_StrictParam,)] * 5
+        cases = [
+            (lambda: F.linear(x, w_strict), (x, w_strict), {}),
+            (lambda: F.linear(x, w_strict, None), (x, w_strict, None), {}),
+            (lambda: F.linear(x, w_strict, b_strict), (x, w_strict, b_strict), {}),
+            (lambda: F.linear(x, w_strict, b_param), (x, w_strict, b_param), {}),
+            (lambda: F.linear(x, w_strict, b_raw), (x, w_strict, b_raw), {}),
+            (lambda: F.linear(x, w_strict, b_plainsub), (x, w_strict, b_plainsub), {}),
+            (lambda: F.linear(x, w_strict, bias=b_strict), (x, w_strict), {"bias": b_strict}),
+            (lambda: F.linear(x, w_strict, bias=None), (x, w_strict), {"bias": None}),
+            (
+                lambda: F.linear(input=x, weight=w_strict, bias=b_strict),
+                (),
+                {"input": x, "weight": w_strict, "bias": b_strict},
+            ),
+            (lambda: F.linear(x, w_raw, b_strict), (x, w_raw, b_strict), {}),
+            (lambda: F.linear(x_strict, w_raw, None), (x_strict, w_raw, None), {}),
+        ]
+        for idx, (call_fn, exp_args, exp_kwargs) in enumerate(cases):
+            seen.clear()
+            assert call_fn() == "strict-handled", f"case {idx} failed on {dev}"
+            assert len(seen) == 1
+            got_fn, got_types, got_args, got_kwargs = seen[0]
+            assert got_fn is F.linear
+            assert got_types == (_StrictParam,), f"case {idx} types={got_types!r}"
+            assert len(got_args) == len(exp_args)
+            assert all(a is b for a, b in zip(got_args, exp_args)), f"case {idx} args mismatch"
+            assert set(got_kwargs.keys()) == set(exp_kwargs.keys()), f"case {idx} kwargs keys mismatch"
+            assert all(got_kwargs[k] is exp_kwargs[k] for k in exp_kwargs), f"case {idx} kwargs mismatch"
+
+        # Distinct participating subclasses receive only (SubA, SubB) -- never Tensor or disabled Parameter
+        seen_pair = []
+
+        class _SubA(nn.Parameter):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                seen_pair.append(("A", types))
+                return "pair-A"
+
+        class _SubB(nn.Parameter):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                seen_pair.append(("B", types))
+                return "pair-B"
+
+        w_a = _SubA(w_raw.clone(), requires_grad=False)
+        b_b = _SubB(b_raw.clone(), requires_grad=False)
+        assert F.linear(x, w_a, b_b) == "pair-A"
+        assert seen_pair == [("A", (_SubA, _SubB))]
         _sync_device(dev)
 
 
 def test_mutating_base_parameter_torch_function_fires_on_cpu_and_cuda():
-    """P1-2: Mutating nn.Parameter.__torch_function__ invalidates cache and fires hook."""
+    """P1-2: Exact nn.Parameter stays excluded while inheriting subclasses fire, matching PyTorch 2.11."""
     for dev in _devices():
         x = torch.randn((4, 16), device=dev, dtype=torch.float32)
         w_raw = torch.randn((8, 16), device=dev, dtype=torch.float32)
@@ -316,26 +364,38 @@ def test_mutating_base_parameter_torch_function_fires_on_cpu_and_cuda():
         hook_calls = []
 
         def _custom_base_hook(func, types, args=(), kwargs=None):
-            hook_calls.append((func, types, len(args)))
-            return torch._C._disabled_torch_function_impl(func, types, args, kwargs)
+            hook_calls.append((func, types, len(args), dict(kwargs or {})))
+            return "base"
 
         try:
             nn.Parameter.__torch_function__ = staticmethod(_custom_base_hook)
+            # Match PyTorch 2.11: has_torch_function is False for exact nn.Parameter, True for Child
+            assert torch.overrides.has_torch_function((w_base,)) is False
+            assert torch.overrides.has_torch_function((w_sub,)) is True
+
             with torch.no_grad():
+                # Exact nn.Parameter does NOT fire mutated base hook (positional & keyword)
                 y_base = F.linear(x, w_base)
+                y_base_kw = F.linear(x, w_base, bias=None)
                 y_base_b = F.linear(x, w_base, b_base)
-                y_sub = F.linear(x, w_sub)
-                assert _max_diff(y_base, ref_nb) <= 1e-4
-                assert _max_diff(y_base_b, ref_b) <= 1e-4
-                assert _max_diff(y_sub, ref_nb) <= 1e-4
-            assert len(hook_calls) == 3, f"expected 3 hook calls, got {hook_calls}"
-            assert hook_calls[0] == (F.linear, (nn.Parameter,), 2)
-            assert hook_calls[1] == (F.linear, (nn.Parameter,), 3)
-            assert hook_calls[2] == (F.linear, (_PlainChildParam,), 2)
+                assert isinstance(y_base, torch.Tensor) and _max_diff(y_base, ref_nb) <= 1e-4
+                assert isinstance(y_base_kw, torch.Tensor) and _max_diff(y_base_kw, ref_nb) <= 1e-4
+                assert isinstance(y_base_b, torch.Tensor) and _max_diff(y_base_b, ref_b) <= 1e-4
+                assert hook_calls == []
+
+                # Inheriting subclass DOES fire mutated base hook (positional & keyword)
+                assert F.linear(x, w_sub) == "base"
+                assert F.linear(x, w_sub, bias=None) == "base"
+                assert F.linear(input=x, weight=w_sub) == "base"
+            assert len(hook_calls) == 3
+            assert hook_calls[0] == (F.linear, (_PlainChildParam,), 2, {})
+            assert hook_calls[1] == (F.linear, (_PlainChildParam,), 2, {"bias": None})
+            assert hook_calls[2][0] is F.linear and hook_calls[2][1] == (_PlainChildParam,)
+            assert hook_calls[2][2] == 0 and set(hook_calls[2][3].keys()) == {"input", "weight"}
         finally:
             nn.Parameter.__torch_function__ = orig_tf
 
-        # After restoring canonical disabled impl, hook no longer fires
+        # After restoring canonical disabled impl, subclass resumes normal fast linear
         hook_calls.clear()
         with torch.no_grad():
             assert _max_diff(F.linear(x, w_base), ref_nb) <= 1e-4
@@ -344,14 +404,51 @@ def test_mutating_base_parameter_torch_function_fires_on_cpu_and_cuda():
         _sync_device(dev)
 
 
-def test_dynamic_switch_descriptor_and_custom_metaclass_bypass_cache():
-    """P1-3: Dynamic __get__ descriptors and custom metaclasses are never stale-cached."""
+def test_dynamic_switch_descriptor_slot_init_and_custom_metaclass():
+    """P1-3 & P2-1: Dynamic descriptors, staticmethod.__init__ mutation, and custom metaclasses."""
     for dev in _devices():
         x = torch.randn((4, 16), device=dev, dtype=torch.float32)
         w_raw = torch.randn((8, 16), device=dev, dtype=torch.float32)
         ref = F.linear(x, w_raw)
 
-        # 1. Dynamic Switch descriptor on __torch_function__
+        # 1. P1-3: Mutable staticmethod wrapper mutated in-place via slot.__init__(...)
+        tf_slot = staticmethod(torch._C._disabled_torch_function_impl)
+
+        class _SMParam(nn.Parameter):
+            __torch_function__ = tf_slot
+
+        w_sm = _SMParam(w_raw.clone(), requires_grad=False)
+        with torch.no_grad():
+            for _ in range(10):
+                assert _max_diff(F.linear(x, w_sm), ref) <= 1e-4
+
+        tf_slot.__init__(lambda *a, **kw: "sm-mutated")
+        assert F.linear(x, w_sm) == "sm-mutated"
+        assert F.linear(x, w_sm, bias=None) == "sm-mutated"
+
+        tf_slot.__init__(torch._C._disabled_torch_function_impl)
+        with torch.no_grad():
+            assert _max_diff(F.linear(x, w_sm), ref) <= 1e-4
+
+        # Mutable staticmethod wrapper on __torch_dispatch__ mutated via slot.__init__(...)
+        td_slot = staticmethod(None)
+
+        class _SMTDParam(nn.Parameter):
+            __torch_dispatch__ = td_slot
+
+        w_smtd = _SMTDParam(w_raw.clone(), requires_grad=False)
+        with torch.no_grad():
+            for _ in range(10):
+                assert _max_diff(F.linear(x, w_smtd), ref) <= 1e-4
+
+        td_slot.__init__(lambda *a, **kw: "td-slot-mutated")
+        assert F.linear(x, w_smtd) == "td-slot-mutated"
+
+        td_slot.__init__(None)
+        with torch.no_grad():
+            assert _max_diff(F.linear(x, w_smtd), ref) <= 1e-4
+
+        # 2. Dynamic Switch descriptor on __torch_function__ (single evaluation per call)
         tf_hits = []
         get_count = [0]
 
@@ -381,7 +478,6 @@ def test_dynamic_switch_descriptor_and_custom_metaclass_bypass_cache():
                 assert _max_diff(F.linear(x, w_stf), ref) <= 1e-4
         assert tf_hits == []
 
-        # Flip descriptor state without modifying class / tp_version_tag
         tf_switch.enabled = True
         get_before = get_count[0]
         assert F.linear(x, w_stf) == "switch-tf-active"
@@ -389,11 +485,13 @@ def test_dynamic_switch_descriptor_and_custom_metaclass_bypass_cache():
         assert get_count[0] - get_before == 1, "Switch.__get__ should be evaluated once per call"
 
         tf_switch.enabled = False
+        get_before = get_count[0]
         with torch.no_grad():
             assert _max_diff(F.linear(x, w_stf), ref) <= 1e-4
+        assert get_count[0] - get_before == 1, "Disabled Switch.__get__ should be evaluated once per call"
         assert len(tf_hits) == 1
 
-        # 2. Dynamic Switch descriptor on __torch_dispatch__
+        # 3. Dynamic Switch descriptor on __torch_dispatch__
         td_hits = []
 
         class _TDSwitch:
@@ -430,7 +528,7 @@ def test_dynamic_switch_descriptor_and_custom_metaclass_bypass_cache():
             assert _max_diff(F.linear(x, w_std), ref) <= 1e-4
         assert len(td_hits) == 1
 
-        # 3. Custom metaclass overriding __getattribute__ must not be stale-cached
+        # 4. Custom metaclass overriding __getattribute__ must not be stale-cached
         meta_enabled = [False]
         meta_hits = []
 
@@ -457,6 +555,73 @@ def test_dynamic_switch_descriptor_and_custom_metaclass_bypass_cache():
         meta_enabled[0] = False
         with torch.no_grad():
             assert _max_diff(F.linear(x, w_meta), ref) <= 1e-4
+        _sync_device(dev)
+
+
+def test_dynamic_descriptor_single_evaluation_and_exception_propagation():
+    """P2-1: Dynamic descriptors evaluate strictly once and propagate ValueError once."""
+    for dev in _devices():
+        x = torch.randn((4, 16), device=dev, dtype=torch.float32)
+        w_raw = torch.randn((8, 16), device=dev, dtype=torch.float32)
+        ref = F.linear(x, w_raw)
+
+        # Case A: 1st lookup returns disabled, 2nd lookup returns hook -> 1st call returns Tensor with calls == 1
+        oneshot_calls = [0]
+
+        class _OneShotSwitch:
+            def __get__(self, inst, owner=None):
+                oneshot_calls[0] += 1
+                if oneshot_calls[0] == 1:
+                    return torch._C._disabled_torch_function_impl
+                return lambda *a, **kw: "second-hook"
+
+        class _OneShotParam(nn.Parameter):
+            __torch_function__ = _OneShotSwitch()
+
+        w_one = _OneShotParam(w_raw.clone(), requires_grad=False)
+        with torch.no_grad():
+            y1 = F.linear(x, w_one)
+        assert oneshot_calls[0] == 1, f"expected 1 descriptor eval on {dev}, got {oneshot_calls[0]}"
+        assert isinstance(y1, torch.Tensor) and _max_diff(y1, ref) <= 1e-4
+
+        y2 = F.linear(x, w_one)
+        assert y2 == "second-hook"
+        assert oneshot_calls[0] == 2
+
+        # Case B: Descriptor raising ValueError on __torch_function__ evaluates strictly once
+        err_calls = [0]
+
+        class _RaisingTFDesc:
+            def __get__(self, inst, owner=None):
+                err_calls[0] += 1
+                raise ValueError("tf-desc-boom")
+
+        class _RaisingTFParam(nn.Parameter):
+            __torch_function__ = _RaisingTFDesc()
+
+        w_err = _RaisingTFParam(w_raw.clone(), requires_grad=False)
+        for call in (lambda: F.linear(x, w_err), lambda: F.linear(x, w_err, bias=None)):
+            err_calls[0] = 0
+            with pytest.raises(ValueError, match="tf-desc-boom"):
+                call()
+            assert err_calls[0] == 1, f"expected 1 raising eval on {dev}, got {err_calls[0]}"
+
+        # Case C: Descriptor raising ValueError on __torch_dispatch__ evaluates strictly once
+        td_err_calls = [0]
+
+        class _RaisingTDDesc:
+            def __get__(self, inst, owner=None):
+                td_err_calls[0] += 1
+                raise ValueError("td-desc-boom")
+
+        class _RaisingTDParam(nn.Parameter):
+            __torch_dispatch__ = _RaisingTDDesc()
+
+        w_td_err = _RaisingTDParam(w_raw.clone(), requires_grad=False)
+        td_err_calls[0] = 0
+        with pytest.raises(ValueError, match="td-desc-boom"):
+            F.linear(x, w_td_err)
+        assert td_err_calls[0] == 1, f"expected 1 raising __torch_dispatch__ eval on {dev}, got {td_err_calls[0]}"
         _sync_device(dev)
 
 

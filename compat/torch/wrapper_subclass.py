@@ -6,6 +6,7 @@ and ``nn.Parameter`` fast paths untouched.
 """
 from copy import deepcopy as _deepcopy
 import operator as _operator
+import threading
 
 import jittor as jt
 
@@ -125,33 +126,30 @@ def _order_types_by_mro(types_list):
     return tuple(ordered)
 
 
+_TF_CHECKED_FN = threading.local()
+
+
 def dispatch_torch_function(torch_fn, args, kwargs=None):
     """Run Layer-1 ``__torch_function__`` dispatch if any arg overrides it."""
     from .installers.cuda.api import _torch_function_override
 
     kwargs = {} if kwargs is None else kwargs
     handlers = {}
-    all_types = []
+    checked = set()
     for obj in _iter_relevant_objects(args, kwargs):
         tp = type(obj)
-        is_var = isinstance(obj, jt.Var)
-        if is_var:
-            all_types.append(tp)
-        if tp is jt.Var:
+        if tp is jt.Var or tp in checked:
             continue
+        checked.add(tp)
         override = _torch_function_override(tp)
         if override is not None:
-            if not is_var:
-                all_types.append(tp)
-            if tp not in handlers:
-                handlers[tp] = override
+            handlers[tp] = override
     if not handlers:
         return False, _NOT_DISPATCHED
-    ordered_types = _order_types_by_mro(all_types)
+    # Match PyTorch 2.11: `types` contains only participating override types.
+    ordered_types = _order_types_by_mro(handlers.keys())
     for tp in ordered_types:
-        override = handlers.get(tp)
-        if override is None:
-            continue
+        override = handlers[tp]
         res = override(torch_fn, ordered_types, args, kwargs)
         if res is not NotImplemented:
             return True, res
@@ -160,6 +158,23 @@ def dispatch_torch_function(torch_fn, args, kwargs=None):
             torch_fn, list(ordered_types)
         )
     )
+
+
+def dispatch_linear_fallback(public_fn, fallback, args, kwargs):
+    """Run Layer-1 ``__torch_function__`` once with raw (args, kwargs), then fallback."""
+    from .fx.proxy import _find_proxy
+
+    if _find_proxy((args, kwargs)) is not None:
+        return fallback(*args, **kwargs)
+    handled, res = dispatch_torch_function(public_fn, args, kwargs)
+    if handled:
+        return res
+    prev = getattr(_TF_CHECKED_FN, "fn", None)
+    _TF_CHECKED_FN.fn = public_fn
+    try:
+        return fallback(*args, **kwargs)
+    finally:
+        _TF_CHECKED_FN.fn = prev
 
 
 def dispatch_torch_dispatch(aten_op, args, kwargs=None):
@@ -197,9 +212,12 @@ def dispatch_subclass_op(torch_fn, aten_op, args, kwargs=None):
     """Run PyTorch's two-layer dispatch: ``__torch_function__`` then ``__torch_dispatch__``."""
     kwargs = {} if kwargs is None else kwargs
     if torch_fn is not None:
-        handled, result = dispatch_torch_function(torch_fn, args, kwargs)
-        if handled:
-            return True, result
+        if getattr(_TF_CHECKED_FN, "fn", None) is torch_fn:
+            _TF_CHECKED_FN.fn = None
+        else:
+            handled, result = dispatch_torch_function(torch_fn, args, kwargs)
+            if handled:
+                return True, result
     if aten_op is not None:
         handled, result = dispatch_torch_dispatch(aten_op, args, kwargs)
         if handled:

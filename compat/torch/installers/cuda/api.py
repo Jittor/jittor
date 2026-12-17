@@ -1350,11 +1350,15 @@ class _DisableAutocast:
 def _torch_function_override(tp):
     """The `__torch_function__` that dispatch should call for `tp`, or None.
 
-    None for plain Vars, while dispatch is disabled on this thread, and for
-    a type whose hook is `torch._C._disabled_torch_function_impl`: torch
-    treats such a type (`nn.Parameter` is one) as having no override.
+    None for plain Vars, exact base ``nn.Parameter`` (matching PyTorch 2.11,
+    which excludes exact ``Parameter`` from ``__torch_function__`` even if
+    ``nn.Parameter.__torch_function__`` is mutated while letting subclasses
+    inherit it), while dispatch is disabled on this thread, and for a type
+    whose hook is ``torch._C._disabled_torch_function_impl``.
     """
-    if tp is jt.Var or getattr(_TORCH_FUNCTION_STATE, "depth", 0):
+    if (tp is jt.Var
+            or tp.__dict__.get("_torch_is_base_parameter", False)
+            or getattr(_TORCH_FUNCTION_STATE, "depth", 0)):
         return None
     override = getattr(tp, "__torch_function__", None)
     if override is None or override is _api_c_mod__disabled_torch_function_impl:
