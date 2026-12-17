@@ -14,7 +14,9 @@ or use Torch-style interfaces through `jittor-compat`, with computation executed
 [Documentation and tutorials](#tutorials) · [Contributing](#contributing)
 
 > This page describes the **`master` branch (Jittor 2.0)** (see the [Jittor 2.0 release notes](docs/project/releases/2.0.en.md) for upgrades and breaking changes).
-> Until 2.0 is published to PyPI, PyPI still serves 1.3.x; install from source below, and pin `pip install "jittor<2"` or use the `1.3.11` branch if your project depends on 1.x native semantics.
+> This tree is at `2.0.0rc0`, a pre-release that `pip` will not select by default. Until 2.0 is published to PyPI,
+> PyPI still serves 1.3.x; install from source below, and pin `pip install "jittor<2"` or use the `1.3.11` branch
+> if your project depends on 1.x native semantics.
 
 > [!IMPORTANT]
 > **Branch change (2026-12):** `master` now tracks the Jittor 2.0 line; the 1.x line is preserved on [`1.3.11`](https://github.com/Jittor/jittor/tree/1.3.11).
