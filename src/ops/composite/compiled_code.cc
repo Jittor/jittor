@@ -929,6 +929,8 @@ PyObject* make_compiled_code(
             mg->erase("multi_grad");
             mg->erase("multi_grad_output");
             mg->erase("multi_grad_input_count");
+            mg->erase("multi_grad_read_inputs_mask");
+            mg->erase("multi_grad_read_outputs_mask");
             (*mg)["code_backward"] = 1;
             gcache->multi_grad_data = move(mg);
         } else {
