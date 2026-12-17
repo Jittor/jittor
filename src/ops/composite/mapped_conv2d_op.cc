@@ -42,8 +42,10 @@ MappedConv2dOp::MappedConv2dOp(
     set_flag(OpFlags::_manual_set_vnbb);
     set_flag(OpFlags::_grads);
     if (!runtime_flag_no_grad()) {
-        x->set_flag(VarFlags::_needed_by_backward);
-        weight->set_flag(VarFlags::_needed_by_backward);
+        if (!weight->is_stop_grad())
+            x->set_flag(VarFlags::_needed_by_backward);
+        if (!x->is_stop_grad())
+            weight->set_flag(VarFlags::_needed_by_backward);
     }
     y = create_output(nullptr, x->dtype());
 }

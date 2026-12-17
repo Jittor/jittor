@@ -20,6 +20,7 @@ namespace jittor {
 #ifndef JIT
 RandomOp::RandomOp(NanoVector shape, NanoString dtype, NanoString type,
                    RandomGenerator* generator, bool torch_normal) : torch_normal(torch_normal) {
+    note_rng_op_enqueued();
     const auto backend = construction_target_backend();
     if (torch_normal)
         USER_CHECK(backend == BackendId::Cpu && type == ns_normal

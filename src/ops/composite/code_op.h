@@ -75,6 +75,8 @@ struct CodeGradCache {
         int n_in = 0;
         int n_out = 0;
         int out_index = 0;
+        uint64 in_mask = ~uint64(0);
+        uint64 out_mask = ~uint64(0);
         const string* cpu_tok = nullptr;
         const string* cuda_tok = nullptr;
     };

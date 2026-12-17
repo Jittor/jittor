@@ -30,6 +30,9 @@ struct RuntimeRngState {
 };
 
 EXTERN_LIB RuntimeRngState& runtime_rng_state();
+EXTERN_LIB void note_rng_op_enqueued();
+EXTERN_LIB uint64 rng_op_enqueued_gen();
+EXTERN_LIB void note_rng_ops_flushed(uint64 up_to_gen);
 // Shared CPU state wire format for the global and explicitly owned engines.
 // Parsing is pure and commits neither engine until every field is validated.
 EXTERN_LIB string encode_cpu_rng_state(uint64 seed, const std::default_random_engine& engine,

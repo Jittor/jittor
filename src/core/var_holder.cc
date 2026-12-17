@@ -2756,6 +2756,7 @@ bool VarHolder::is_pending_contiguous() {
 
 void mark_python_number(VarHolder* holder) {
     holder->var->set_flag(VarFlags::_python_number);
+    holder->var->set_stop_grad();
 }
 
 VarHolder* VarHolder::start_grad() {
@@ -3021,6 +3022,79 @@ void copy_into_async(VarHolder* dst, VarHolder* src) {
     // transfer must be drained by copy_wait/cleanup before either block frees.
     dst->record_inplace_write();
     backend_copy_async(d->mem_ptr, target, s->mem_ptr, source, d->size, stream);
+    ops.event_record(pending->done, stream);
+    pending->recorded = true;
+}
+
+void copy_prefix_async(VarHolder* dst, VarHolder* src) {
+    async_exec_wait();
+    ExecutorEntryScope entry;
+    CHECK(dst && src && dst->var && src->var);
+    USER_CHECK(!graph_capture_active() && !state_capture)
+        << "copy_prefix_async cannot be recorded in a graph or state capture";
+    auto* d = dst->var;
+    auto* s = src->var;
+    if (!d->is_finished() || !s->is_finished()) {
+        vector<VarHolder*> vs;
+        if (!d->is_finished()) vs.push_back(dst);
+        if (!s->is_finished()) vs.push_back(src);
+        sync(vs, false, false);
+        d = dst->var;
+        s = src->var;
+    }
+    USER_CHECK(d->is_finished() && s->is_finished() &&
+        !d->flag(VarFlags::_execution_failed) && !s->flag(VarFlags::_execution_failed))
+        << "copy_prefix_async needs two materialized storages";
+    USER_CHECK(d->dtype() == s->dtype())
+        << "copy_prefix_async dtype mismatch: " << s->dtype() << " into " << d->dtype();
+    USER_CHECK(d->is_contiguous() && s->is_contiguous())
+        << "copy_prefix_async requires contiguous storage";
+    USER_CHECK(s->size <= d->size)
+        << "copy_prefix_async requires source bytes <= destination bytes, got "
+        << s->size << " > " << d->size;
+    if (!s->size) return;
+    USER_CHECK(d->mem_ptr && s->mem_ptr && d->allocator && s->allocator)
+        << "copy_prefix_async needs two allocated storages";
+    auto target = allocation_device(d->allocator);
+    auto source = allocation_device(s->allocator);
+    USER_CHECK(target.backend == BackendId::Cpu || source.backend == BackendId::Cpu ||
+        (target.backend == source.backend && target.index == source.index))
+        << "copy_prefix_async between different accelerator devices is unsupported";
+    if (target.backend == source.backend && target.index == source.index) {
+        auto dp = reinterpret_cast<uintptr_t>(d->mem_ptr);
+        auto sp = reinterpret_cast<uintptr_t>(s->mem_ptr);
+        if (dp == sp) return;
+        USER_CHECK(dp < sp ? sp - dp >= s->size : dp - sp >= s->size)
+            << "copy_prefix_async requires non-overlapping storage";
+    }
+    dst->check_inplace_autograd();
+    if (target.backend == BackendId::Cpu && source.backend == BackendId::Cpu) {
+        dst->record_inplace_write();
+        std::memcpy(d->mem_ptr, s->mem_ptr, s->size);
+        return;
+    }
+    // Bound retained async host/device staging entries without stalling active transfers.
+    while (pending_storage_copies.size() >= 32) {
+        wait_storage_copy(*pending_storage_copies.front());
+        pending_storage_copies.erase(pending_storage_copies.begin());
+    }
+    Device device = target.backend == BackendId::Cpu ? source : target;
+    auto stream = backend_stream(device, BackendStreamKind::Compute);
+    const auto& ops = backend_ops(device.backend);
+    auto copy = std::make_unique<PendingStorageCopy>();
+    copy->stream = stream;
+    copy->done = backend_event(device);
+    retain_copy_storage(copy->destination, d);
+    retain_copy_storage(copy->source, s);
+    static const bool registered = [] {
+        register_cleanup_callback(cleanup_storage_copies);
+        return true;
+    }();
+    (void)registered;
+    auto* pending = copy.get();
+    pending_storage_copies.push_back(move(copy));
+    dst->record_inplace_write();
+    backend_copy_async(d->mem_ptr, target, s->mem_ptr, source, s->size, stream);
     ops.event_record(pending->done, stream);
     pending->recorded = true;
 }
@@ -4003,6 +4077,34 @@ void sync(const vector<VarHolder*>& vh, bool device_sync, bool weak_sync) {
     for (auto v : vh) vars.push_back(v->var);
     graph_check();
     runtime_executor().run_sync(vars, device_sync, weak_sync); //need sync at last
+    graph_check();
+}
+
+void sync_async(const vector<VarHolder*>& vh) {
+    if (vh.empty()) return;
+    if (!check_graph && !keep_graph && !graph_capture_active()
+            && fetcher.empty() && fetcher_to_free.empty()) {
+        bool all_fin = true;
+        for (auto* h : vh) {
+            if (!h || !h->var || !h->var->is_finished()
+                    || h->var->flag(VarFlags::_kept)
+                    || h->var->flag(VarFlags::_execution_failed)
+                    || h->var->num < 0
+                    || (!h->var->mem_ptr && h->var->size)) {
+                all_fin = false;
+                break;
+            }
+        }
+        if (all_fin) return;
+    }
+    vector<Var*> vars;
+    vars.reserve(vh.size());
+    for (auto* v : vh)
+        if (v && v->var) vars.push_back(v->var);
+    if (vars.empty()) return;
+    graph_check();
+    runtime_executor().run_sync(vars, /*device_sync=*/false, /*weak_sync=*/false,
+                                /*may_defer=*/true, /*defer_only=*/false);
     graph_check();
 }
 
