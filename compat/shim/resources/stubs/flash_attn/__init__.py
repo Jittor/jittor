@@ -226,6 +226,9 @@ def is_flashattn_jittor_available():
     return _flashattn_jittor is not None and _flashattn_jittor.is_available()
 
 
+_CU_SEQLENS_CACHE = {}
+
+
 def _to_int_list(cu_seqlens):
     """cu_seqlens [B+1] (prefix-sums) -> python int segment-length list [B].
 
@@ -238,6 +241,14 @@ def _to_int_list(cu_seqlens):
     whose device is not the process default. The copy is what gets parked.
     """
     if isinstance(cu_seqlens, torch.Tensor):
+        ver_fn = getattr(cu_seqlens, "_autograd_version", None)
+        ver = ver_fn() if callable(ver_fn) else -1
+        if ver >= 0:
+            cid = id(cu_seqlens)
+            shape = tuple(int(d) for d in cu_seqlens.shape)
+            entry = _CU_SEQLENS_CACHE.get(cid)
+            if entry is not None and entry[0] is cu_seqlens and entry[1] == ver and entry[2] == shape:
+                return entry[3]
         source = cu_seqlens
         try:
             if not bool(source.is_cpu):
@@ -245,8 +256,13 @@ def _to_int_list(cu_seqlens):
         except BaseException:  # noqa: BLE001
             pass
         vals = [int(x) for x in source.reshape(-1).tolist()]
-    else:
-        vals = [int(x) for x in cu_seqlens]
+        res = [vals[i + 1] - vals[i] for i in range(len(vals) - 1)]
+        if ver >= 0:
+            if len(_CU_SEQLENS_CACHE) >= 32:
+                _CU_SEQLENS_CACHE.clear()
+            _CU_SEQLENS_CACHE[id(cu_seqlens)] = (cu_seqlens, ver, tuple(int(d) for d in cu_seqlens.shape), res)
+        return res
+    vals = [int(x) for x in cu_seqlens]
     return [vals[i + 1] - vals[i] for i in range(len(vals) - 1)]
 
 
@@ -258,18 +274,41 @@ def _sdpa_segment(q, k, v, causal, softmax_scale, dropout_p):
         return torch.zeros((0, q.shape[1], v.shape[2]), dtype=q.dtype, device=q.device)
     # flash-attn accepts grouped-query attention: q may have more heads than
     # k/v, with each KV head shared by an integral group of query heads.
+    import jittor as jt
+    is_acl = bool(getattr(getattr(jt, "compiler", None), "has_acl", False))
+    if (is_acl and not causal and (dropout_p is None or float(dropout_p) == 0.0)
+            and str(q.dtype) in ("bfloat16", "float16", "torch.bfloat16", "torch.float16")
+            and k.dtype == q.dtype and v.dtype == q.dtype
+            and int(q.shape[2]) == int(k.shape[2]) == int(v.shape[2])
+            and int(q.shape[2]) <= 512):
+        h_q = int(q.shape[1])
+        h_kv = int(k.shape[1])
+        if h_kv == 0 or h_q % h_kv:
+            raise ValueError("query heads must be an integer multiple of key/value heads")
+        scale = float(softmax_scale) if softmax_scale is not None else (int(q.shape[2]) ** -0.5)
+        from jittor.backends.acl.kernels.ops.flashattention_op import FusedInferAttentionACL
+        q4 = q.unsqueeze(0).contiguous()
+        k4 = k.unsqueeze(0).contiguous()
+        v4 = v.unsqueeze(0).contiguous()
+        return FusedInferAttentionACL(
+            h_q, h_kv, scale, layout="BSND", sparse_mode=0,
+        )(q4, k4, v4).squeeze(0)
+    use_gqa = False
     if q.shape[1] != k.shape[1]:
         if k.shape[1] == 0 or q.shape[1] % k.shape[1]:
             raise ValueError("query heads must be an integer multiple of key/value heads")
-        repeats = q.shape[1] // k.shape[1]
-        k = k.repeat_interleave(repeats, dim=1)
-        v = v.repeat_interleave(repeats, dim=1)
+        if is_acl:
+            use_gqa = True
+        else:
+            repeats = q.shape[1] // k.shape[1]
+            k = k.repeat_interleave(repeats, dim=1)
+            v = v.repeat_interleave(repeats, dim=1)
     qh = q.permute(1, 0, 2).unsqueeze(0)   # [1,H,Lq,Cq]
     kh = k.permute(1, 0, 2).unsqueeze(0)   # [1,H,Lk,C]
     vh = v.permute(1, 0, 2).unsqueeze(0)   # [1,H,Lk,Cv]
     oh = F.scaled_dot_product_attention(
         qh, kh, vh, dropout_p=dropout_p,
-        is_causal=bool(causal), scale=softmax_scale)
+        is_causal=bool(causal), scale=softmax_scale, enable_gqa=use_gqa)
     return oh.squeeze(0).permute(1, 0, 2)  # [Lq,H,Cv]
 
 
@@ -277,9 +316,15 @@ def _varlen_core(q, k, v, cu_seqlens_q, cu_seqlens_k, causal, softmax_scale,
                  dropout_p):
     """Per-segment SDPA over packed [total,H,C] var-len tensors -> [total,H,Cv]."""
     q_seqlen = _to_int_list(cu_seqlens_q)
-    kv_seqlen = _to_int_list(cu_seqlens_k)
+    kv_seqlen = q_seqlen if cu_seqlens_k is cu_seqlens_q else _to_int_list(cu_seqlens_k)
     assert len(q_seqlen) == len(kv_seqlen), \
         f"cu_seqlens batch mismatch: {len(q_seqlen)} vs {len(kv_seqlen)}"
+    if len(q_seqlen) == 1:
+        ql, kl = q_seqlen[0], kv_seqlen[0]
+        q0 = q if ql == int(q.shape[0]) else q[:ql]
+        k0 = k if kl == int(k.shape[0]) else k[:kl]
+        v0 = v if kl == int(v.shape[0]) else v[:kl]
+        return _sdpa_segment(q0, k0, v0, causal, softmax_scale, dropout_p)
     outs = []
     qs = ks = 0
     for ql, kl in zip(q_seqlen, kv_seqlen):
@@ -290,6 +335,8 @@ def _varlen_core(q, k, v, cu_seqlens_q, cu_seqlens_k, causal, softmax_scale,
         ks += kl
     if not outs:
         return torch.zeros((0, q.shape[1], v.shape[2]), dtype=q.dtype, device=q.device)
+    if len(outs) == 1:
+        return outs[0]
     return torch.cat(outs, dim=0)
 
 
