@@ -49,6 +49,7 @@
 #include "ops/composite/mapped_max_pool2d_op.h"
 #include "ops/composite/mapped_max_pool2d_bwd_op.h"
 #include "ops/composite/write_back_op.h"
+#include "ops/composite/indexed_storage_write_op.h"
 #include "core/fused_op.h"
 #include "ops/unary_op.h"
 #include "ops/ternary_op.h"
@@ -1986,6 +1987,27 @@ namespace jittor
                      acl_runtime_current_device(), _op->written[i]->mem_ptr,
                      static_cast<size_t>(bytes));
              }
+         }},
+        {"indexed_storage_write", [](Op *op)
+         {
+             auto *_op = static_cast<IndexedStorageWriteOp *>(op);
+             if (!_op->values->num || _op->indices.empty() || !_op->indices[0]->num)
+                 return;
+             CHECK(_op->indices.size() == 1 && _op->axes.size() == 1)
+                 << "ACL indexed_storage_write supports single-axis writes only";
+             AclExecutionRunner<IndexCopyOpRunner, false> runner;
+             auto *attr = new GatherAttr();
+             attr->dim = _op->axes[0];
+             runner.jt_name = "indexed_storage_write";
+             runner.op_attr.reset(attr);
+             runner.add(_op->x, true);
+             runner.add(_op->indices[0], true);
+             runner.add(_op->values, true);
+             runner.add(_op->out, false);
+             runner.run();
+             acl_weight_nz_cache_invalidate(
+                 acl_runtime_current_device(), _op->out->mem_ptr,
+                 static_cast<size_t>(_op->out->size));
          }},
     };
 

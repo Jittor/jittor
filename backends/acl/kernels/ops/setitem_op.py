@@ -68,6 +68,9 @@ def can_broadcast_and_shape(shape1, shape2):
     return True, tuple(broadcast_shape)
 
 
+_SINGLE_AXIS_NORM_CACHE = {}
+
+
 def _single_axis_index_copy(x, slices, value):
     """Select the exact-shape inference assignment, otherwise keep setitem.
 
@@ -106,9 +109,17 @@ def _single_axis_index_copy(x, slices, value):
     if list(value.shape) != shape:
         return None
     # setitem accepts negative indices; IndexCopy requires their nonnegative
-    # counterparts. Keep normalization on the device and preserve int64.
-    index = index + (index < 0).cast(index.dtype) * int(x.shape[indexed_axis])
-    return IndexCopyACL()(x, indexed_axis, index, value)
+    # counterparts. Cache per (var_ptr, version, dim_size) so repeated KV layer
+    # writes on the same position tensor normalize once per token, not per layer.
+    dim_size = int(x.shape[indexed_axis])
+    norm_key = (index.var_ptr, tuple(index._saved_storage_version()), dim_size)
+    norm_idx = _SINGLE_AXIS_NORM_CACHE.get(norm_key)
+    if norm_idx is None:
+        norm_idx = (index + (index < 0).cast(index.dtype) * dim_size).stop_grad()
+        if len(_SINGLE_AXIS_NORM_CACHE) >= 32:
+            _SINGLE_AXIS_NORM_CACHE.clear()
+        _SINGLE_AXIS_NORM_CACHE[norm_key] = norm_idx
+    return IndexCopyACL()(x, indexed_axis, norm_idx, value)
 
 
 def _positive_slice_index_copy(x, slices, value):

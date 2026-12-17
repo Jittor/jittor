@@ -711,9 +711,11 @@ def _invert_bool_mask_cached(attn_mask, reshaped, mask_shape, target_shape):
     if can_cache:
         # _autograd_version() is an O(1) C++ storage-backed version counter
         # shared across storage aliases (no graph scan, no sync).
-        av_fn = getattr(attn_mask, "_autograd_version", None)
+        av_fn = getattr(attn_mask, "_autograd_version", None) or getattr(attn_mask, "_saved_storage_version", None)
         if callable(av_fn):
             av = av_fn()
+            if isinstance(av, list):
+                av = tuple(av)
         else:
             can_cache = False
             av = None

@@ -12,7 +12,7 @@ from .ops.conv_op import ConvACL, ConvTranspose2dACL
 from .ops.bmm_op import BmmACL
 from .ops.cross_entropy_loss_op import CrossEntropyLossACL
 from .ops.gelu_op import GeluACL
-from .ops.matmul_op import LinearBiasACL, MatmulACL
+from .ops.matmul_op import LinearBiasACL, MatmulACL, mapped_matmul
 from .ops.upsample_op import UpsampleNearest2dACL, UpsampleBicubic2dACL, UpsampleBilinear2dACL
 from .ops.relu_op import ReLUACL, LeakyReLUACL
 from .ops.silu_op import SiLUACL, SwishACL, SwiGluACL
@@ -306,6 +306,52 @@ def linear_bias_acl(x, weight, bias):
     else:
         runner = LinearBiasACL()
     return runner(x, weight, bias)
+
+
+def addmm_supported(mat1, mat2, bias):
+    if (
+        not isinstance(mat1, jt.Var)
+        or not isinstance(mat2, jt.Var)
+        or not isinstance(bias, jt.Var)
+        or getattr(jt.flags, "amp_reg", 0)
+    ):
+        return False
+    m1_shape = mat1.shape
+    m2_shape = mat2.shape
+    b_shape = bias.shape
+    if (
+        len(m1_shape) != 2
+        or len(m2_shape) != 2
+        or len(b_shape) != 1
+        or m1_shape[1] != m2_shape[0]
+        or b_shape[0] != m2_shape[1]
+        or m1_shape[0] <= 0
+        or m1_shape[1] <= 0
+        or m2_shape[1] <= 0
+    ):
+        return False
+    dt = str(mat1.dtype)
+    if dt not in _F16_F32_BF16:
+        dt = _jittor_dtype_name(mat1.dtype)
+        if dt not in _F16_F32_BF16:
+            return False
+    if str(mat2.dtype) != dt and _jittor_dtype_name(mat2.dtype) != dt:
+        return False
+    if str(bias.dtype) != dt and _jittor_dtype_name(bias.dtype) != dt:
+        return False
+    if dt == "bfloat16" and not supports_bfloat16():
+        return False
+    if dt == "float32" and not (supports_fp32_cube() or allow_reduced_precision()):
+        return False
+    return (
+        mat1._storage_is_contiguous()
+        and mat2._storage_is_contiguous()
+        and bias._storage_is_contiguous()
+    )
+
+
+def addmm_acl(mat1, mat2, bias):
+    return mapped_matmul(mat1, mat2, False, False, bias=bias)
 
 
 def grid_sample_supported(input, grid, mode="bilinear", padding_mode="zeros", align_corners=False):

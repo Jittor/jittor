@@ -3178,13 +3178,18 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
     const int count = indices.size();
     const auto dtype = target->dtype();
     const bool single_axis = (count == 1 && axes.size() == 1 && axes[0] > 0);
+    const BackendId target_be = construction_target_backend(target);
     if (rank <= 0 || rank > 16 || count <= 0 || count > rank || count != axes.size()
             || (!single_axis && axes[0] != 0)
             || (dtype != ns_float32 && dtype != ns_bfloat16 && dtype != ns_float16)
             || source->dtype() != dtype
             || !source->is_contiguous() || source->shape.size() != rank - count + 1
-            || construction_target_backend(target) != BackendId::Cuda
-            || construction_target_backend(source) != BackendId::Cuda) return false;
+            || (target_be != BackendId::Cuda && target_be != BackendId::Acl)
+            || construction_target_backend(source) != target_be) return false;
+    if (target_be == BackendId::Acl
+            && (count != 1 || root != this || !target->is_contiguous()
+                || target->storage_offset_bytes != 0))
+        return false;
 
     auto canonical_locked = [](Var* value) {
         while (value->share_src) value = value->share_src;
@@ -3264,7 +3269,7 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
         if (axis < 0 || axis >= rank || (i && axes[i-1] >= axis)
                 || index->shape.size() != 1 || index->num != rows || !index->is_contiguous()
                 || (index->dtype() != ns_int32 && index->dtype() != ns_int64)
-                || construction_target_backend(index) != BackendId::Cuda || may_alias(index)) return false;
+                || construction_target_backend(index) != target_be || may_alias(index)) return false;
         indexed[axis] = true;
         native_indices.push_back(index);
     }

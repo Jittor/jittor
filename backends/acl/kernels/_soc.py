@@ -97,10 +97,10 @@ def allow_reduced_precision():
     if jt is None:
         import jittor as jt
         _JT_MOD = jt
-    return bool(
-        getattr(jt, "acl_allow_hf32", False)
-        or getattr(jt.flags, "acl_allow_hf32", 0)
-    )
+    d = jt.__dict__
+    if "acl_allow_hf32" in d and d["acl_allow_hf32"]:
+        return True
+    return bool(jt.flags.acl_allow_hf32)
 
 
 __all__ = [

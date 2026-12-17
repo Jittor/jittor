@@ -58,9 +58,54 @@ _ORIG_RMS_NORM_ACL = (
 _RMS_NORM_FAST = getattr(_ORIG_RMS_NORM_ACL, "_fast_call", None)
 
 
+_AFFINE_UNIT_CACHE = {}
+
+
+def _cached_affine_unit(x, norm_shape):
+    dt = _jittor_dtype_name(x.dtype)
+    key = (norm_shape, dt, int(x.placement_backend), int(x.device_id))
+    pair = _AFFINE_UNIT_CACHE.get(key)
+    if pair is not None:
+        return pair
+    from jittor._core.var import device_scope_like
+    with device_scope_like(x):
+        ones = jt.ones(norm_shape, dtype=dt).stop_grad()
+        zeros = jt.zeros(norm_shape, dtype=dt).stop_grad()
+    if len(_AFFINE_UNIT_CACHE) >= 32:
+        _AFFINE_UNIT_CACHE.clear()
+    _AFFINE_UNIT_CACHE[key] = (ones, zeros)
+    return ones, zeros
+
+
 def layer_norm_acl(x, normalized_shape, weight, bias, eps, *, allow_bfloat16=False):
-    if not isinstance(weight, jt.Var) or not isinstance(bias, jt.Var):
-        return None
+    w_is_var = isinstance(weight, jt.Var)
+    b_is_var = isinstance(bias, jt.Var)
+    if not w_is_var or not b_is_var:
+        w_default = (not w_is_var) and type(weight) in (type(None), int, float) and (weight is None or weight == 1)
+        b_default = (not b_is_var) and type(bias) in (type(None), int, float) and (bias is None or bias == 0)
+        if (
+            isinstance(x, jt.Var)
+            and isinstance(getattr(x, "placement_backend", None), int)
+            and (w_is_var or w_default)
+            and (b_is_var or b_default)
+            and x.numel() > 0
+        ):
+            dt = _jittor_dtype_name(x.dtype)
+            ok_dts = ("float32", "float16", "bfloat16") if supports_bfloat16() else ("float32", "float16")
+            if dt not in ok_dts:
+                return None
+            norm_shape = (normalized_shape,) if type(normalized_shape) is int else tuple(int(d) for d in normalized_shape)
+            if w_is_var and (_jittor_dtype_name(weight.dtype) != dt or tuple(weight.shape) != norm_shape):
+                return None
+            if b_is_var and (_jittor_dtype_name(bias.dtype) != dt or tuple(bias.shape) != norm_shape):
+                return None
+            ones, zeros = _cached_affine_unit(x, norm_shape)
+            if not w_is_var:
+                weight = ones
+            if not b_is_var:
+                bias = zeros
+        else:
+            return None
     if LayerNormACL is _ORIG_LAYER_NORM_ACL and _LAYER_NORM_FAST is not None:
         return _LAYER_NORM_FAST(x, normalized_shape, weight, bias, eps)
     return LayerNormACL(normalized_shape, eps, True)(x, weight, bias)

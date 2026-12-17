@@ -71,6 +71,7 @@ KERNELS = (
     ("matmul", neural.matmul_acl),
     ("batched_matmul", neural.bmm_acl),
     ("linear_bias_accumulator", neural.linear_bias_acl),
+    ("nn.addmm", neural.addmm_acl),
     ("nn.resize", neural.resize_acl),
     ("nn.grid_sample", neural.grid_sample_acl),
     ("nn.pool2d", neural.pool_acl),
@@ -123,6 +124,8 @@ def install():
                       if implementation is normalization.vector_norm_acl else
                       neural.linear_bias_supported
                       if implementation is neural.linear_bias_acl else
+                      neural.addmm_supported
+                      if implementation is neural.addmm_acl else
                       tensor.topk_supported
                       if implementation is tensor.topk_acl else None),
         )

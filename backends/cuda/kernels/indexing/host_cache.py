@@ -24,7 +24,7 @@ _NP_DTYPES = {
     "int32": np.int32,
     "bool": np.bool_,
 }
-_MAX_ITER_ELEMS = 512
+_MAX_ITER_ELEMS = 1024
 _MAX_WHERE_BASE_ELEMS = 8192
 
 # Plain dict keyed by id(var) avoids Var.__setattr__ -> get_tensor_object_state overhead.
@@ -104,7 +104,7 @@ def tag_iter_elements(parent, elems):
     """Lazily bind elements yielded by ``iter(parent)`` to their small CUDA parent."""
     if not jt.flags.no_grad:
         return elems
-    if parent.placement_backend != 1:
+    if parent.placement_backend not in (1, 2):
         return elems
     ndim = parent.ndim
     if ndim not in (1, 2):
@@ -224,8 +224,9 @@ def _make_host_scalar_var(val, dtype_str, ref_var):
     if dev < 0:
         dev = 0
     flags = jt.flags
-    tok = _SET_TENSOR_PLACEMENT(1, dev)
-    prev_place = _SET_CONSTR_PLACEMENT(1, dev)
+    pb = int(ref_var.placement_backend)
+    tok = _SET_TENSOR_PLACEMENT(pb, dev)
+    prev_place = _SET_CONSTR_PLACEMENT(pb, dev)
     if need_i64:
         prev64 = flags.auto_convert_64_to_32
         flags.auto_convert_64_to_32 = 0
@@ -267,7 +268,7 @@ def try_host_scalar_binary(op, left, right, fallback_builder=None):
     if not right_is_var and not isinstance(right, (int, bool)):
         return None
     ref_var = left if left_is_var else right
-    if ref_var.placement_backend != 1:
+    if ref_var.placement_backend not in (1, 2):
         return None
     dl = None
     if left_is_var:
@@ -324,7 +325,7 @@ def try_host_scalar_binary(op, left, right, fallback_builder=None):
 def tag_lazy_host_expr(out, op, left, right):
     """Attach a lazy host-evaluable ``expr`` tag to a 0-d CUDA int/bool fallback output."""
     if (isinstance(out, jt.Var) and out.ndim == 0 and jt.flags.no_grad
-            and out.placement_backend == 1
+            and out.placement_backend in (1, 2)
             and _fast_dtype_name(out.dtype) in _INT_BOOL_DTYPES):
         _set_host_tag(out, ("expr", op, left, right, out.var_ptr, out._saved_storage_version()))
     return out
@@ -334,7 +335,7 @@ def try_host_where(condition):
     """Serve 1-arg ``torch.where(cond)`` on views of small CUDA int/bool tensors via 1-time host snapshot."""
     if not jt.flags.no_grad:
         return None
-    if not isinstance(condition, jt.Var) or condition.placement_backend != 1:
+    if not isinstance(condition, jt.Var) or condition.placement_backend not in (1, 2):
         return None
     if not condition._is_view():
         return None
@@ -356,7 +357,7 @@ def try_host_where(condition):
     dt = _fast_dtype_name(condition.dtype)
     if dt not in _INT_BOOL_DTYPES:
         return None
-    if base.placement_backend != 1 or not base._storage_is_contiguous():
+    if base.placement_backend not in (1, 2) or not base._storage_is_contiguous():
         return None
     if _fast_dtype_name(base.dtype) != dt:
         return None
@@ -435,14 +436,15 @@ def try_host_where(condition):
                 if dev < 0:
                     dev = 0
                 fast_res = None
-                if _CUDA_UPLOAD_PACKED_SLICES_I64 is not None:
+                pb = int(condition.placement_backend)
+                if pb == 1 and _CUDA_UPLOAD_PACKED_SLICES_I64 is not None:
                     fast_res = _CUDA_UPLOAD_PACKED_SLICES_I64(packed, bounds_list, type(condition), dev)
                 if fast_res is not None:
                     packed_cuda, pairs = fast_res
                 else:
                     flags = jt.flags
-                    tok = _SET_TENSOR_PLACEMENT(1, dev)
-                    prev_place = _SET_CONSTR_PLACEMENT(1, dev)
+                    tok = _SET_TENSOR_PLACEMENT(pb, dev)
+                    prev_place = _SET_CONSTR_PLACEMENT(pb, dev)
                     prev64 = flags.auto_convert_64_to_32
                     flags.auto_convert_64_to_32 = 0
                     try:
@@ -492,9 +494,10 @@ def try_host_where(condition):
     dev = condition.device_id
     if dev < 0:
         dev = 0
+    pb = int(condition.placement_backend)
     flags = jt.flags
-    tok = _SET_TENSOR_PLACEMENT(1, dev)
-    prev_place = _SET_CONSTR_PLACEMENT(1, dev)
+    tok = _SET_TENSOR_PLACEMENT(pb, dev)
+    prev_place = _SET_CONSTR_PLACEMENT(pb, dev)
     prev64 = flags.auto_convert_64_to_32
     flags.auto_convert_64_to_32 = 0
     try:
@@ -549,7 +552,7 @@ def _try_eval_greater_sum_3d_on_host(t):
         if len(sins) == 1:
             base = sins[0]
     if (base is None or not isinstance(base, jt.Var)
-            or base.ndim != 3 or base.placement_backend != 1
+            or base.ndim != 3 or base.placement_backend not in (1, 2)
             or not base._storage_is_contiguous()):
         return None
     bdt = _fast_dtype_name(base.dtype)
@@ -575,7 +578,7 @@ def try_host_nonzero_1d_bool(t):
     """Serve ``nonzero(as_tuple=False)`` on tiny 1D CUDA bool tensors via host readback + pre-cached snapshot."""
     if not jt.flags.no_grad or jt.flags.amp_reg:
         return None
-    if not isinstance(t, jt.Var) or t.placement_backend != 1 or t.ndim != 1:
+    if not isinstance(t, jt.Var) or t.placement_backend not in (1, 2) or t.ndim != 1:
         return None
     n = int(t.shape[0])
     if n < 1 or n > 256:
@@ -592,9 +595,10 @@ def try_host_nonzero_1d_bool(t):
     dev = t.device_id
     if dev < 0:
         dev = 0
+    pb = int(t.placement_backend)
     flags = jt.flags
-    tok = _SET_TENSOR_PLACEMENT(1, dev)
-    prev_place = _SET_CONSTR_PLACEMENT(1, dev)
+    tok = _SET_TENSOR_PLACEMENT(pb, dev)
+    prev_place = _SET_CONSTR_PLACEMENT(pb, dev)
     prev64 = flags.auto_convert_64_to_32
     flags.auto_convert_64_to_32 = 0
     try:

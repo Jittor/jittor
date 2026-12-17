@@ -201,6 +201,20 @@ def basic_slice_acl(x, slices):
         # A full slice needs the native identity view and its identity gradient.
         return jt.core.ops.clone(x)
 
+    if (
+        (getattr(jt.flags, "no_grad", 0) or x.is_stop_grad())
+        and x._storage_is_contiguous()
+        and x.ndim >= 1
+        and 0 <= begins[0] < ends[0] <= shape[0]
+        and all(
+            start == 0 and stop == size
+            for start, stop, size in zip(begins[1:], ends[1:], shape[1:])
+        )
+    ):
+        # Contiguous leading-axis slice in inference/no-grad: return a zero-copy
+        # storage-offset view instead of launching an aclnnSlice copy kernel.
+        return jt.core.ops.getitem(x, (slice(begins[0], ends[0]),))
+
     dtype = canonical_dtype_name(x.dtype)
     key = (dtype, shape, tuple(begins), tuple(ends))
     entry = _SLICE_PROGRAMS.get(key)
