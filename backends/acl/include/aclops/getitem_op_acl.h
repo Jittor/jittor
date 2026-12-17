@@ -33,6 +33,18 @@ namespace jittor
         GatherV2OpRunner();
     };
 
+    class ConstantPadNdOpRunner : public BaseOpRunner
+    {
+
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+
+    public:
+        std::vector<int64_t> pads;
+        double value = 0.0;
+        ConstantPadNdOpRunner();
+    };
+
     class SliceV2OpRunner : public BaseOpRunner
     {
 
@@ -50,6 +62,7 @@ namespace jittor
         void executeOp(AclOpRegistry::const_iterator &it) override;
 
     public:
+        bool accumulate = true;
         IndexPutImplAccumulateOpRunner();
     };
 

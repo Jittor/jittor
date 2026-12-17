@@ -59,4 +59,34 @@ namespace jittor
         return;
     }
 
+    LogSoftmaxOpRunner::LogSoftmaxOpRunner() : BaseOpRunner("LogSoftmax")
+    {
+    }
+
+    void LogSoftmaxOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        auto attr = dynamic_cast<SoftmaxAttr *>(op_attr.get());
+        ret = aclnnLogSoftmaxGetWorkspaceSize(
+            inputTensors[0], attr->dim, outputTensors[0], &workspaceSize, &executor);
+
+        launch(ret, aclnnLogSoftmax, true);
+        return;
+    }
+
+    LogSoftmaxBackwardOpRunner::LogSoftmaxBackwardOpRunner()
+        : BaseOpRunner("LogSoftmaxBackward")
+    {
+    }
+
+    void LogSoftmaxBackwardOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        auto attr = dynamic_cast<SoftmaxAttr *>(op_attr.get());
+        ret = aclnnLogSoftmaxBackwardGetWorkspaceSize(
+            inputTensors[0], inputTensors[1], attr->dim, outputTensors[0],
+            &workspaceSize, &executor);
+
+        launch(ret, aclnnLogSoftmaxBackward, true);
+        return;
+    }
+
 }

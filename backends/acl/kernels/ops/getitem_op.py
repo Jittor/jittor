@@ -78,11 +78,68 @@ class GatherV2ACL:
         return acl_emit(program, [x, index], [x.dtype], [tuple(shape)])[0]
 
 
-def single_axis_gather_acl(x, slices):
-    selected = _single_axis_gather_spec(x, slices)
+def _single_axis_index_select_spec(x, slices):
+    """Match x[..., index_1d, ...] (int32/int64/bool) for native IndexSelectACL."""
+    if not kernel_available("IndexSelect") or x.ndim <= 1 or x.ndim > 8:
+        return None
+    if any(int(size) <= 0 for size in x.shape):
+        return None
+    x_dtype = canonical_dtype_name(x.dtype)
+    if not jt.flags.no_grad:
+        if x_dtype not in ("float16", "bfloat16", "float32"):
+            return None
+    elif x_dtype not in ("float16", "bfloat16", "float32", "int32", "int64", "uint8", "bool"):
+        return None
+    items = list(slices) if isinstance(slices, tuple) else [slices]
+    ellipses = [i for i, item in enumerate(items) if item is Ellipsis]
+    if len(ellipses) > 1:
+        return None
+    if ellipses:
+        position = ellipses[0]
+        fill = x.ndim - len(items) + 1
+        if fill < 0:
+            return None
+        items[position:position + 1] = [slice(None)] * fill
+    items.extend([slice(None)] * (x.ndim - len(items)))
+    if len(items) != x.ndim:
+        return None
+    selected = None
+    for axis, item in enumerate(items):
+        if isinstance(item, jt.Var):
+            idtype = canonical_dtype_name(item.dtype)
+            if selected is not None or item.ndim != 1 or idtype not in ("int32", "int64", "bool"):
+                return None
+            selected = (axis, item, idtype)
+        elif not (isinstance(item, slice) and item.start is None
+                  and item.stop is None and item.step is None):
+            return None
     if selected is None:
         return None
-    return GatherV2ACL()(x, selected[0], selected[1])
+    axis, index, idtype = selected
+    from jittor._runtime.dispatch import dispatch_context
+    if dispatch_context(x).backend != "acl" or dispatch_context(index).backend != "acl":
+        return None
+    return axis, index, idtype
+
+
+def single_axis_gather_acl(x, slices):
+    selected = _single_axis_gather_spec(x, slices)
+    if selected is not None:
+        return GatherV2ACL()(x, selected[0], selected[1])
+    spec = _single_axis_index_select_spec(x, slices)
+    if spec is None:
+        return None
+    axis, index, idtype = spec
+    if idtype == "bool":
+        if int(index.shape[0]) != int(x.shape[axis]):
+            raise IndexError("boolean index length does not match indexed dimension")
+        index = index.nonzero().reshape((-1,))
+    else:
+        index = jt.where(index < 0, index + int(x.shape[axis]), index)
+    if int(index.shape[0]) == 0:
+        return None
+    from .gather_scatter_op import IndexSelectACL
+    return IndexSelectACL()(x, axis, index.int64())
 
 
 def _cached_slice_zero(shape, dtype):
@@ -152,15 +209,77 @@ def basic_slice_acl(x, slices):
         if len(_SLICE_PROGRAMS) >= _SLICE_PROGRAM_LIMIT:
             _SLICE_PROGRAMS.clear()
         _SLICE_PROGRAMS[key] = entry
-    program, output_shape, fill_shapes, requires_slice_assign = entry
+    program, output_shape, fill_shapes, required_kernel = entry
     # Capability belongs to this invocation's SoC, not the shape-only program
     # cache. A program cached on another device cannot grant kernel support.
-    if requires_slice_assign and not kernel_available("StridedSliceAssignV2"):
+    if required_kernel and not kernel_available(required_kernel):
         return None
     inputs = [x]
     for fill_shape in fill_shapes:
         inputs.append(_cached_slice_zero(fill_shape, x.dtype))
     return acl_emit(program, inputs, [x.dtype], [output_shape])[0]
+
+
+_CONSTANT_PAD_PROGRAMS = {}
+
+
+class ConstantPadNdACL:
+    """Single-kernel aclnnConstantPadNd with SliceV2 backward."""
+
+    def __call__(self, x, amounts, value):
+        pads = [int(v) for v in amounts]
+        out_shape = list(int(s) for s in x.shape)
+        num_pairs = len(pads) // 2
+        for i in range(num_pairs):
+            axis = len(out_shape) - 1 - i
+            out_shape[axis] += pads[2 * i] + pads[2 * i + 1]
+        no_grad = bool(getattr(jt.flags, "no_grad", 0))
+        val_f = float(value)
+        key = (tuple(int(s) for s in x.shape), tuple(pads), val_f, no_grad)
+        program = _CONSTANT_PAD_PROGRAMS.get(key)
+        if program is None:
+            if no_grad:
+                program = acl_program(
+                    "ConstantPadNd",
+                    1,
+                    1,
+                    attributes={"pads": pads, "value": val_f},
+                )
+            else:
+                begins = [0] * len(out_shape)
+                ends = list(out_shape)
+                for i in range(num_pairs):
+                    axis = len(out_shape) - 1 - i
+                    begins[axis] = pads[2 * i]
+                    ends[axis] = pads[2 * i] + int(x.shape[axis])
+                steps = [1] * len(out_shape)
+                axes = list(range(len(out_shape)))
+                grad_src = code_program(
+                    [
+                        '\n// aclop\nSliceV2OpRunner op;\nop.add(dout, true);\nop.add(out0, false);\nop.jt_name = "constant_pad_nd_grad";\n',
+                        attribute_program(
+                            "SliceV2",
+                            {"begins": begins, "ends": ends, "steps": steps, "axes": axes},
+                            variable="op",
+                        ),
+                        "\nop.run();\n",
+                    ]
+                )
+                program = acl_program(
+                    "ConstantPadNd",
+                    1,
+                    1,
+                    attributes={"pads": pads, "value": val_f},
+                    extra_data={
+                        "multi_grad_read_inputs_mask": 0,
+                        "multi_grad_read_outputs_mask": 0,
+                    },
+                    multi_grad_src=grad_src,
+                )
+            if len(_CONSTANT_PAD_PROGRAMS) >= 256:
+                _CONSTANT_PAD_PROGRAMS.clear()
+            _CONSTANT_PAD_PROGRAMS[key] = program
+        return acl_emit(program, [x], [x.dtype], [out_shape])[0]
 
 
 def _build_slice_program(shape, begins, ends, dtype):
@@ -186,6 +305,42 @@ def _build_slice_program(shape, begins, ends, dtype):
         ]
     )
 
+    use_constant_pad = (
+        dtype in ("float16", "bfloat16", "float32")
+        and len(shape) <= 8
+        and all(sz > 0 for sz in output_shape)
+        and kernel_available("ConstantPadNd")
+    )
+    fill_shapes = []
+    if use_constant_pad:
+        pads = []
+        for b, e, sz in zip(reversed(begins), reversed(ends), reversed(shape)):
+            pads.append(int(b))
+            pads.append(int(sz - e))
+        grad_src = code_program(
+            [
+                '\n// aclop\nConstantPadNdOpRunner op;\nop.add(dout, true);\nop.add(out0, false);\nop.jt_name = "constant_pad_slice_grad";\n',
+                attribute_program(
+                    "ConstantPadNd",
+                    {"pads": pads, "value": 0.0},
+                    variable="op",
+                ),
+                "\nop.run();\n",
+            ]
+        )
+        program = acl_program(
+            "SliceV2",
+            1,
+            1,
+            attr_code=forward_attr,
+            extra_data={
+                "multi_grad_read_inputs_mask": 0,
+                "multi_grad_read_outputs_mask": 0,
+            },
+            multi_grad_src=grad_src,
+        )
+        return program, output_shape, fill_shapes, "ConstantPadNd"
+
     contiguous_last_axis = (
         dtype in ("float16", "bfloat16", "float32")
         and all(
@@ -194,7 +349,6 @@ def _build_slice_program(shape, begins, ends, dtype):
         )
         and output_shape[-1] > 0
     )
-    fill_shapes = []
     if contiguous_last_axis:
         before = begins[-1]
         after = shape[-1] - ends[-1]
@@ -247,7 +401,7 @@ def _build_slice_program(shape, begins, ends, dtype):
         attr_code=forward_attr,
         cuda_grad_src=[grad_src],
     )
-    return program, output_shape, fill_shapes, not contiguous_last_axis
+    return program, output_shape, fill_shapes, (None if contiguous_last_axis else "StridedSliceAssignV2")
 
 
 def caculate_shape(tensors):
@@ -357,11 +511,13 @@ class GetItemACL(jt.Function):
             ):
                 return None
 
+        self._unique_indices = False
         if _jittor_dtype_name(tensor_index.dtype) == "bool":
             if tensor_index.shape[0] != x.shape[tensor_dim]:
                 raise IndexError("boolean index length does not match indexed dimension")
-            # Nonzero produces the coordinates on the device; only their count
-            # comes back to the host, to size the output.
+            # Nonzero produces strictly unique coordinates on the device, so
+            # backward does not need atomic scatter-accumulate.
+            self._unique_indices = True
             tensor_index = tensor_index.nonzero().reshape((-1,))
 
         output_shape = list(x.shape)
@@ -566,7 +722,9 @@ class GetItemACL(jt.Function):
             # the accumulate or reuse a stale buffer -> wrong, run-order-dependent
             # gradients (a trailing .sync() did not fix it).
             inputs = [grad_output] + indices
+            accum_flag = "false" if getattr(self, "_unique_indices", False) else "true"
             attr_code = f"""
+            op.accumulate = {accum_flag};
             op.jt_name = "indexputimplaccumulate";
             """
             outputs = [jt.empty(self.x_shape, dtype=grad_output.dtype)]

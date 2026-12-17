@@ -9,7 +9,7 @@ inline string acl_code_text(const acl_data::AclDataValue& value, bool layout) {
         if (byte < 0 || byte > 255) acl_data::user_error("ACL text attribute byte out of range");
         text.push_back(static_cast<char>(byte));
     }
-    if (layout ? (text != "BSH" && text != "SBH" && text != "BSND" && text != "BNSD") : text != "ReLU")
+    if (layout ? (text != "BSH" && text != "SBH" && text != "BSND" && text != "BNSD" && text != "TND") : text != "ReLU")
         acl_data::user_error("unsupported ACL text attribute: " + text);
     return text;
 }
@@ -31,6 +31,11 @@ template<class Runner> auto acl_set_roll(Runner& op, const vector<int64_t>& shif
 template<class Runner> void acl_set_roll(Runner&, const vector<int64_t>&, const vector<int64_t>&, long) {
     acl_data::internal_error("runner has no roll fields");
 }
+template<class Runner> auto acl_set_pad_nd(Runner& op, const vector<int64_t>& pads, double value, int)
+    -> decltype(op.pads = pads, op.value = value, void()) { op.pads = pads; op.value = value; }
+template<class Runner> void acl_set_pad_nd(Runner&, const vector<int64_t>&, double, long) {
+    acl_data::internal_error("runner has no ConstantPadNd fields");
+}
 inline acl_data::AclAttrSchema acl_code_attribute_schema(const string& name) {
     using Type = acl_data::AclDataType;
     auto required = [](Type type) { acl_data::AclAttrField field; field.type=type; return field; };
@@ -38,8 +43,10 @@ inline acl_data::AclAttrSchema acl_code_attribute_schema(const string& name) {
         field.required=false; field.has_default=true; field.default_value=std::move(value); return field; };
 
     if (name == "Gelu" || name == "GeluBackward") return {{"approximate", required(Type::int64)}};
-    if (name == "Softmax") return {{"dim", required(Type::int64)}};
-    if (name == "SwiGlu") return {{"dim", required(Type::int64)}};
+    if (name == "Softmax" || name == "LogSoftmax" || name == "LogSoftmaxBackward") return {{"dim", required(Type::int64)}};
+    if (name == "IndexSelect" || name == "IndexSelectBackward") return {{"dim", required(Type::int64)}};
+    if (name == "ConstantPadNd") return {{"pads", required(Type::int64_vector)}, {"value", required(Type::float64)}};
+    if (name == "SwiGlu" || name == "SwiGluBackward") return {{"dim", required(Type::int64)}};
     if (name == "SoftmaxBackward") return {{"dim", required(Type::int64)}};
     if (name == "Triu") return {{"diagonal", required(Type::int64)}};
     if (name == "Flip") return {{"axes", required(Type::int64_vector)}};
@@ -83,7 +90,8 @@ inline acl_data::AclAttrSchema acl_code_attribute_schema(const string& name) {
     if (name == "NanToNum") return {{"nan", required(Type::float64)}, {"posinf", required(Type::float64)}, {"neginf", required(Type::float64)}};
     if (name == "FlashAttention") return {{"scale", required(Type::float64)}, {"keepProb", required(Type::float64)}, {"preToken", required(Type::int64)}, {"nextToken", required(Type::int64)}, {"headNum", required(Type::int64)}, {"inputLayout", required(Type::int64_vector)}, {"innerPrecise", required(Type::int64)}, {"sparseMode", required(Type::int64)}, {"psetype", required(Type::int64)}, {"prefix", required(Type::int64_vector)}, {"qStartIdx", required(Type::int64_vector)}, {"kvStartIdx", required(Type::int64_vector)}, {"hasRealshift", required(Type::boolean)}, {"hasDropmask", required(Type::boolean)}, {"hasPaddingmask", required(Type::boolean)}, {"hasAttentmask", required(Type::boolean)}};
     if (name == "FlashAttentionBackward") return {{"scale", required(Type::float64)}, {"keepProb", required(Type::float64)}, {"preToken", required(Type::int64)}, {"nextToken", required(Type::int64)}, {"headNum", required(Type::int64)}, {"inputLayout", required(Type::int64_vector)}, {"innerPrecise", required(Type::int64)}, {"sparseMode", required(Type::int64)}, {"psetype", required(Type::int64)}, {"prefix", required(Type::int64_vector)}, {"qStartIdx", required(Type::int64_vector)}, {"kvStartIdx", required(Type::int64_vector)}, {"hasRealshift", required(Type::boolean)}, {"hasDropmask", required(Type::boolean)}, {"hasPaddingmask", required(Type::boolean)}, {"hasAttentmask", required(Type::boolean)}};
-    if (name == "PromptFlashAttention") return {{"scale", required(Type::float64)}, {"headNum", required(Type::int64)}, {"causal", defaulted(acl_data::AclDataValue::bool_value_of(true))}};
+    if (name == "PromptFlashAttention") return {{"scale", required(Type::float64)}, {"headNum", required(Type::int64)}, {"causal", defaulted(acl_data::AclDataValue::bool_value_of(true))}, {"keyValueHeadNum", defaulted(acl_data::AclDataValue::int64_value(0))}, {"sparseMode", defaulted(acl_data::AclDataValue::int64_value(0))}, {"innerPrecise", defaulted(acl_data::AclDataValue::int64_value(0))}};
+    if (name == "FusedInferAttention") return {{"scale", required(Type::float64)}, {"headNum", required(Type::int64)}, {"keyValueHeadNum", required(Type::int64)}, {"sparseMode", defaulted(acl_data::AclDataValue::int64_value(0))}, {"innerPrecise", defaulted(acl_data::AclDataValue::int64_value(1))}, {"preToken", defaulted(acl_data::AclDataValue::int64_value(2147483647))}, {"nextToken", defaulted(acl_data::AclDataValue::int64_value(2147483647))}, {"inputLayout", defaulted(acl_data::AclDataValue::int64_vector({66, 78, 83, 68}))}, {"hasPse", defaulted(acl_data::AclDataValue::bool_value_of(false))}, {"hasAttenMask", defaulted(acl_data::AclDataValue::bool_value_of(false))}, {"actualSeqLengths", defaulted(acl_data::AclDataValue::int64_vector({}))}, {"actualSeqLengthsKv", defaulted(acl_data::AclDataValue::int64_vector({}))}};
     if (name == "IncreFlashAttention") return {{"scale", required(Type::float64)}, {"headNum", required(Type::int64)}, {"keyValueHeadNum", required(Type::int64)}, {"inputLayout", required(Type::int64_vector)}, {"innerPrecise", required(Type::int64)}, {"blockSize", defaulted(acl_data::AclDataValue::int64_value(0))}, {"hasBlockTable", defaulted(acl_data::AclDataValue::bool_value_of(false))}, {"actualSeqLengths", defaulted(acl_data::AclDataValue::int64_vector({}))}};
     if (name == "KVCacheMemcpy") return {{"blockSize", required(Type::int64)}, {"slots", required(Type::int64_vector)}};
     if (name == "Roll") return {{"shifts", required(Type::int64_vector)}, {"dims", required(Type::int64_vector)}};
@@ -113,9 +121,9 @@ void assign_acl_code_attributes(Runner& op, const acl_data::AclDecodedData& deco
         op.jt_name=name == "Gelu" ? "gelu" : "gelubackward";
         return;
     }
-    if (name == "SwiGlu") {
+    if (name == "SwiGlu" || name == "SwiGluBackward") {
         acl_set_swiglu_dim(op, fields.at("dim").int_value, 0);
-        op.jt_name="swiglu";
+        op.jt_name = name == "SwiGlu" ? "swiglu" : "swiglubackward";
         return;
     }
     if (name == "Softmax") {
@@ -130,6 +138,25 @@ void assign_acl_code_attributes(Runner& op, const acl_data::AclDecodedData& deco
         attr->dim = fields.at("dim").int_value;
         op.op_attr=std::move(attr);
         op.jt_name="softmax";
+        return;
+    }
+    if (name == "LogSoftmax" || name == "LogSoftmaxBackward") {
+        auto attr=std::unique_ptr<SoftmaxAttr>(new SoftmaxAttr());
+        attr->dim = fields.at("dim").int_value;
+        op.op_attr=std::move(attr);
+        op.jt_name = name == "LogSoftmax" ? "logsoftmax" : "logsoftmaxbackward";
+        return;
+    }
+    if (name == "IndexSelect" || name == "IndexSelectBackward") {
+        auto attr=std::unique_ptr<GatherAttr>(new GatherAttr());
+        attr->dim = fields.at("dim").int_value;
+        op.op_attr=std::move(attr);
+        op.jt_name = name == "IndexSelect" ? "index_select" : "index_select_backward";
+        return;
+    }
+    if (name == "ConstantPadNd") {
+        acl_set_pad_nd(op, fields.at("pads").int_values, fields.at("value").float_value, 0);
+        op.jt_name="constant_pad_nd";
         return;
     }
     if (name == "Triu") {
@@ -543,8 +570,31 @@ void assign_acl_code_attributes(Runner& op, const acl_data::AclDecodedData& deco
         attr->scale = fields.at("scale").float_value;
         attr->headNum = fields.at("headNum").int_value;
         attr->causal = fields.at("causal").bool_value;
+        attr->keyValueHeadNum = fields.at("keyValueHeadNum").int_value;
+        attr->sparseMode = fields.at("sparseMode").int_value;
+        attr->innerPrecise = fields.at("innerPrecise").int_value;
         op.op_attr=std::move(attr);
         op.jt_name="promptflashattention";
+        return;
+    }
+    if (name == "FusedInferAttention") {
+        auto attr=std::unique_ptr<FusedInferAttentionAttr>(new FusedInferAttentionAttr());
+        attr->scale = fields.at("scale").float_value;
+        attr->headNum = fields.at("headNum").int_value;
+        attr->keyValueHeadNum = fields.at("keyValueHeadNum").int_value;
+        attr->sparseMode = fields.at("sparseMode").int_value;
+        attr->innerPrecise = fields.at("innerPrecise").int_value;
+        attr->preToken = fields.at("preToken").int_value;
+        attr->nextToken = fields.at("nextToken").int_value;
+        attr->inputLayout = acl_code_text(fields.at("inputLayout"), true);
+        attr->hasPse = fields.at("hasPse").bool_value;
+        attr->hasAttenMask = fields.at("hasAttenMask").bool_value;
+        auto seq_q_it = fields.find("actualSeqLengths");
+        if (seq_q_it != fields.end()) attr->actualSeqLengths = seq_q_it->second.int_values;
+        auto seq_kv_it = fields.find("actualSeqLengthsKv");
+        if (seq_kv_it != fields.end()) attr->actualSeqLengthsKv = seq_kv_it->second.int_values;
+        op.op_attr=std::move(attr);
+        op.jt_name="fusedinferattention";
         return;
     }
     if (name == "IncreFlashAttention") {
