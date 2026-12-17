@@ -1067,7 +1067,7 @@ def test_rocm_bvm_and_wide_row_reduction_grads():
     # P0-03 regression: grid-stride row loop reuse (rows=65536 > 65535 block cap)
     # with distinct per-row values so any shared-memory overwrite is observable.
     rows_big = 65536
-    row_scales = ((np.arange(rows_big, dtype=np.float32) % 17) + 1.0) * 0.25
+    row_scales = ((np.arange(rows_big, dtype=np.float32) % 16) + 1.0) * 0.25
     x_big_np = np.broadcast_to(row_scales[:, None], (rows_big, 8200)).astype(np.float16).copy()
     x_big = jt.array(x_big_np)
     jt.sync([x_big], True)

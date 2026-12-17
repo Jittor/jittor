@@ -37,7 +37,7 @@ PyObject* rocm_device_properties(int device) {
     int shared_per_block = static_cast<int>(prop.sharedMemPerBlock);
     int l2_cache_size = prop.l2CacheSize;
     int sm_count = prop.multiProcessorCount;
-    int regs_per_mp = prop.regsPerBlock;
+    int regs_per_mp = 0;
     int attr_val = 0;
     if (hipDeviceGetAttribute(&attr_val, hipDeviceAttributeWarpSize, device) == hipSuccess
             && (attr_val == 32 || attr_val == 64)) {
