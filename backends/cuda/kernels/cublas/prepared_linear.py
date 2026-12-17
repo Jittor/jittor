@@ -1,65 +1,102 @@
 """Read-only BF16 CUDA projections for one to eight input rows.
 
 One warp owns eight output columns. It streams weights in tensor-core
-fragment order, restoring the original BF16 bits before each MMA. A group of
-eight rows with any unencodable value reads the original matrix instead.
+fragment order, restoring the original BF16 bits before each MMA. An 8 x 128
+tile with any unencodable value reads the original matrix instead.
 GEMV may select an explicit reduction order. Other shapes use cuBLAS.
 """
 import jittor as jt
 from jittor._core.dtypes import dtype_name
 from jittor._runtime import step_capture
+from jittor.kernels import prepared_bf16_linear_bytes
 
 from .direct_linear import project
 
 
-# A tile is 8 x 128 BF16 values. Each lane owns 32 values. In the wide
-# representation, the magnitude has constant bits 14:12 == 011 (exponents
-# 96..127). Store the other 12 bits in three uint4 loads per lane and keep
-# all signs in a fourth, single-word plane. Narrow tiles with exponents
-# 108..123 fit both the biased magnitude and sign in 12 bits. Skip reading
-# the sign plane for these. Bit 31 of each group header selects raw weights.
-# The other 31 bits select wide tiles. Longer reductions always use wide.
+# An 8 x 128 tile holds 1024 BF16 values. With exponents 96..127, bits
+# 14:12 of each magnitude equal 011. A 12-bit field retains the sign
+# and the low 11 magnitude bits biased to reconstruct exponents 108..123.
+# For all other values in the wider range only bit 11 needs correction.
+# One header holds a two-bit count and up to three ten-bit positions.
+# More corrections or values outside the wide range cause a dense tile
+# read. 0xffffffff cannot encode three distinct positions, so it is a
+# safe sentinel. Payloads and headers occupy separate contiguous arrays.
 _PACK = r"""
 __global__ static void pack_projection(const unsigned* w, unsigned* p, int n, int k) {
-    const int g = blockIdx.x, lane = threadIdx.x;
-    unsigned flags = 0;
-    for (int z = 0; z < k/128; ++z) {
-        unsigned a[16], signs = 0;
-        bool wide = false, raw = false;
+    const int g = blockIdx.x, lane = threadIdx.x, tiles = k/128;
+    for (int z = 0; z < tiles; ++z) {
+        const int tile = g*tiles + z;
+        unsigned a[16], corrections = 0;
+        bool raw = false;
         #pragma unroll
         for (int i = 0; i < 16; ++i) {
             unsigned v = w[(g*8 + lane/4)*(k/2) + z*64 + i*4 + (lane&3)];
             raw |= (v & 0x70007000u) != 0x30003000u;
-            // If the low half underflows, its high bit alone forces 'wide'.
-            wide |= (((v & 0x7fff7fffu) - 0x36003600u) & 0xf800f800u) != 0;
-            signs |= (v & 0x80008000u) >> i;
-            a[i] = v;
+            // This modular bias cannot carry into the other BF16 half.
+            unsigned low = ((v & 0x07ff07ffu) + 0x02000200u) & 0x07ff07ffu;
+            unsigned diff = (low + 0x36003600u) ^ v;
+            corrections |= ((diff & 0x08000800u) >> 11) << i;
+            a[i] = low | ((v & 0x80008000u) >> 4);
         }
-        wide = __any_sync(0xffffffffu, wide) || k > 31*128;
-        if (__any_sync(0xffffffffu, raw)) flags |= 0x80000000u;
-        if (wide && k <= 31*128) flags |= 1u << z;
-        unsigned* tile = p + (g*(k/128) + z)*416;
-        tile[384 + lane] = signs;
+        unsigned header = 0, count = 0;
         #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            unsigned v = a[i];
-            a[i] = wide ? (v & 0x0fff0fffu)
-                        : ((v & 0x7fff7fffu) - 0x36003600u) | ((v & 0x80008000u) >> 4);
+        for (int i = 0; i < 3; ++i) {
+            unsigned lanes = __ballot_sync(0xffffffffu, corrections != 0);
+            if (!lanes) break;
+            int first = __ffs(lanes) - 1;
+            unsigned bits = __shfl_sync(0xffffffffu, corrections, first);
+            unsigned index = first*32 + __ffs(bits) - 1;
+            header |= index << (10*i);
+            ++count;
+            if (lane == first) corrections &= corrections - 1;
         }
+        bool miss = __any_sync(0xffffffffu, raw || corrections);
+        if (!lane) p[(n/8)*tiles*384 + tile] = miss ? 0xffffffffu : header | (count << 30);
         // Distribute the last four pairs among the unused high nibbles.
         #pragma unroll
         for (int i = 0; i < 12; ++i)
             a[i] |= (a[12+i%4] << (12-(i/4)*4)) & 0xf000f000u;
         #pragma unroll
         for (int i = 0; i < 3; ++i)
-            reinterpret_cast<uint4*>(tile)[32*i + lane] =
+            reinterpret_cast<uint4*>(p + tile*384)[32*i + lane] =
                 make_uint4(a[4*i], a[4*i+1], a[4*i+2], a[4*i+3]);
     }
-    if (!lane) p[(n/8)*(k/128)*416 + g] = flags;
 }
 pack_projection<<<in0_shape0/8, 32>>>((const unsigned*)in0_p, (unsigned*)out0_p,
                                       in0_shape0, in0_shape1);
 CHECK(cudaGetLastError() == cudaSuccess);
+"""
+
+_UNPACK = r"""
+template <bool Correct>
+__device__ __forceinline__ void unpack_projection(const unsigned* tile, unsigned header,
+                                                   unsigned* a, int lane) {
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        uint4 b = __ldcs(reinterpret_cast<const uint4*>(tile) + 32*i + lane);
+        a[4*i] = b.x; a[4*i+1] = b.y; a[4*i+2] = b.z; a[4*i+3] = b.w;
+    }
+    unsigned mask = 0;
+    if (Correct) {
+        #pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            unsigned entry = header >> (10*i);
+            if (i < (header >> 30) && ((entry >> 5) & 31) == lane)
+                mask |= 1u << (entry & 31);
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        a[12+i] = ((a[i]&0xf000f000u) >> 12) | ((a[i+4]&0xf000f000u) >> 8)
+                | ((a[i+8]&0xf000f000u) >> 4);
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        unsigned v = a[i];
+        v = ((v & 0x07ff07ffu) + 0x36003600u) | ((v << 4) & 0x80008000u);
+        if (Correct) v ^= ((mask >> i) & 0x00010001u) << 11;
+        a[i] = v;
+    }
+}
 """
 
 _PROJECT = r"""
@@ -70,7 +107,16 @@ __global__ static void project_bf16(const unsigned* __restrict__ x,
                                     int n, int k, int batch) {
     const int lane = threadIdx.x, g = blockIdx.x, row = lane/4;
     const unsigned* in = x + (row < batch ? row : 0)*(k/2) + (lane&3);
-    const unsigned flags = p[(n/8)*(k/128)*416 + g];
+    const int tiles = k / 128;
+    const unsigned* metadata = p + (n/8)*tiles*384 + g*tiles;
+    #if HEADER_WORDS
+    // Distribute short header arrays over the warp. Bound register
+    // use for very long reductions by reading those headers on demand.
+    unsigned local[HEADER_WORDS];
+    #pragma unroll
+    for (int i = 0; i < HEADER_WORDS; ++i)
+        local[i] = i*32 + lane < tiles ? __ldg(metadata + i*32 + lane) : 0;
+    #endif
     #if VECTOR_LANES
     // Four physical lanes share an output. Each owns two adjacent
     // products out of every eight, with one FP32 sum per logical lane.
@@ -81,30 +127,25 @@ __global__ static void project_bf16(const unsigned* __restrict__ x,
     #endif
     #pragma unroll UNROLL_FACTOR
     for (int z = 0; z < k/128; ++z) {
+        #if HEADER_WORDS
+        unsigned part = local[0];
+        #pragma unroll
+        for (int i = 1; i < HEADER_WORDS; ++i)
+            if (z >= i*32) part = local[i];
+        unsigned header = __shfl_sync(0xffffffffu, part, z&31);
+        #else
+        unsigned header = __ldg(metadata+z);
+        #endif
         unsigned a[16];
-        if (flags & 0x80000000u) {
+        const unsigned* payload = p + (g*tiles+z)*384;
+        if (header == 0xffffffffu) {
             #pragma unroll
             for (int i = 0; i < 16; ++i)
-                a[i] = __ldg(w + (g*8 + lane/4)*(k/2) + z*64 + i*4 + (lane&3));
+                a[i] = __ldg(w + (g*8 + row)*(k/2) + z*64 + i*4 + (lane&3));
+        } else if (header) {
+            unpack_projection<true>(payload, header, a, lane);
         } else {
-            const unsigned* tile = p + (g*(k/128) + z)*416;
-            #pragma unroll
-            for (int i = 0; i < 3; ++i) {
-                uint4 b = __ldcs(reinterpret_cast<const uint4*>(tile) + 32*i + lane);
-                a[4*i] = b.x; a[4*i+1] = b.y; a[4*i+2] = b.z; a[4*i+3] = b.w;
-            }
-            const bool wide = LONG_REDUCTION || ((flags >> (z&31)) & 1u);
-            unsigned signs = wide ? __ldcs(tile+384+lane) : 0;
-            #pragma unroll
-            for (int i = 0; i < 4; ++i)
-                a[12+i] = ((a[i]&0xf000f000u) >> 12) | ((a[i+4]&0xf000f000u) >> 8)
-                        | ((a[i+8]&0xf000f000u) >> 4);
-            #pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                unsigned v = a[i];
-                a[i] = wide ? ((v & 0x0fff0fffu) | 0x30003000u | ((signs << i) & 0x80008000u))
-                            : (((v & 0x07ff07ffu) + 0x36003600u) | ((v << 4) & 0x80008000u));
-            }
+            unpack_projection<false>(payload, header, a, lane);
         }
         #if VECTOR_LANES
         #pragma unroll
@@ -193,25 +234,22 @@ class PreparedBF16Linear:
         if not jt.flags.cuda_archs or min(jt.flags.cuda_archs) < 80:
             raise ValueError("Prepared BF16 projection requires SM80 or newer")
         n, k = map(int, weight.shape)
-        if n % 8 or k % 128:
-            raise ValueError("Expected output columns divisible by 8 and inner dimension divisible by 128")
+        storage = prepared_bf16_linear_bytes(n, k)
         self._weight = weight
         self._shape = (n, k)
-        # Keep cuBLAS for narrow outputs and large two-dimensional tiles,
-        # where it may select split reductions. Avoid allocating an unused
-        # layout. The prepared kernel uses a single ordered reduction.
-        if n < 2048 or (n > 4096 and k > 4096):
+        if not storage:
             self._layout = None
             self._stamp = self._version()
             return
-        self._layout = jt.code([n*k//32*13 + n//8], jt.int32, [weight], cuda_src=_PACK)
+        self._layout = jt.code([storage // 4], jt.int32, [weight], cuda_src=_PACK)
         self._layout.sync(True, False)
         self._stamp = self._version()
-        source = _PROJECT.replace("LONG_REDUCTION", "true" if k > 31*128 else "false")
-        self._src = source.replace("VECTOR_LANES", "0").replace("UNROLL_FACTOR", "1" if k > 31*128 else "4")
+        depth = (k + 4095) // 4096
+        source = _PROJECT.replace("HEADER_WORDS", str(depth if depth <= 3 else 0))
+        self._src = source.replace("VECTOR_LANES", "0").replace("UNROLL_FACTOR", "2" if depth == 1 else "1")
         if vector_lanes is not None:
             vector = source.replace("VECTOR_LANES", str(vector_lanes))
-            self._vector = vector.replace("UNROLL_FACTOR", "1")
+            self._vector = vector.replace("UNROLL_FACTOR", "2" if depth > 1 else "1")
 
     @property
     def extra_bytes(self):
@@ -232,4 +270,4 @@ class PreparedBF16Linear:
         if self._layout is None or rows > 8 or (rows == 1 and self._vector is None):
             return project(x, self._weight)
         return jt.code([rows, n], x.dtype, [x, self._weight, self._layout],
-                       cuda_src=self._vector if rows == 1 else self._src)
+                       cuda_header=_UNPACK, cuda_src=self._vector if rows == 1 else self._src)

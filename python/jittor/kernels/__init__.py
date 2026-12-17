@@ -11,7 +11,7 @@ import jittor as jt
 __all__ = [
     "TensorSpec", "BoundOutput", "call", "triton_call", "prepare_triton_call",
     "storage_window", "InitializedOutput", "cublas_linear", "prepare_bf16_linear",
-    "tilelang_call", "batch_triton_launches",
+    "prepared_bf16_linear_bytes", "tilelang_call", "batch_triton_launches",
 ]
 
 
@@ -206,6 +206,21 @@ def cublas_linear(x, weight):
     from jittor.backends.cuda.kernels.cublas.direct_linear import project
 
     return project(x, weight)
+
+
+def prepared_bf16_linear_bytes(out_features, in_features):
+    """Additional CUDA layout bytes for a weight, without allocating storage."""
+    if any(not isinstance(x, Integral) or isinstance(x, bool) or x <= 0
+           for x in (out_features, in_features)):
+        raise ValueError("Expected positive integer dimensions")
+    n, k = int(out_features), int(in_features)
+    if n % 8 or k % 128 or n*k > 2**31 - 1:
+        raise ValueError("Expected out divisible by 8, inner divisible by 128 and int32 addressing")
+    # Use the original matrix on shapes prone to split reductions.
+    if n < 2048 or min(n, k) > 4096:
+        return 0
+    # 384 payload words and one correction header per 8 x 128 tile.
+    return (n*k//1024) * 385 * 4
 
 
 def prepare_bf16_linear(weight, *, vector_lanes=None):

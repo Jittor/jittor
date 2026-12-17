@@ -528,30 +528,34 @@ def test_cublas_linear_explicit_projection():
 
 
 @pytest.mark.cuda
-@pytest.mark.parametrize("width", [128, 2560, 3968, 4096, 9216])
+@pytest.mark.parametrize("width", [128, 2560, 3968, 4096, 9216, 12416])
 def test_prepared_bf16_projection_retains_all_weight_bits(width):
     require_cuda()
     from jittor.kernels import prepare_bf16_linear
 
     if not jt.flags.cuda_archs or min(jt.flags.cuda_archs) < 80:
         pytest.skip("BF16 tensor cores require SM80 or newer")
-    # Group zero exercises narrow exponent packets. Group one contains
-    # values that need a wider exponent. A single out-of-range value in
-    # group two must route that group through the original dense matrix.
+    # Exercise ordinary tiles, one to three exceptional positions and
+    # two independent dense cases (a fourth exception or an outlier).
     rng = np.random.default_rng(188)
-    bits = rng.integers(0, 2048, size=(24, width), dtype=np.uint32) + (108 << 7)
-    bits[8:16, 0::128] = 96 << 7
-    bits[8:16, 127::128] = (127 << 7) | 127
-    bits[16, -1] = 0
-    bits[19, 1] = 82 << 7
-    bits[21, 55] = 134 << 7
+    bits = rng.integers(0, 2048, size=(48, width), dtype=np.uint32) + (108 << 7)
+    bits[8, 0::128] = 96 << 7
+    bits[16, 1::128] = 107 << 7
+    bits[23, 127::128] = (127 << 7) | 127
+    bits[24, 0::128] = 124 << 7
+    bits[24, 1::128] = 104 << 7
+    bits[31, 127::128] = (127 << 7) | 127
+    bits[32:36, 55::128] = 100 << 7
+    bits[40, -1] = 0
+    bits[43, 1] = 82 << 7
+    bits[45, 55] = 134 << 7
     bits |= rng.integers(0, 2, size=bits.shape, dtype=np.uint32) << 15
     # Repeat the mixed groups to a width eligible for the packed kernel.
     weights = np.resize((bits << 16).view(np.float32), (2048, width))
     with torch.inference_mode(), jt.flag_scope(use_cuda=1, auto_graph_replay=0, backend_fallback="error"):
         w = torch.tensor(weights, dtype=torch.bfloat16, device="cuda")
         prepared = prepare_bf16_linear(w)
-        assert prepared.extra_bytes == w.numel() * 13 // 8 + 4 * (w.shape[0] // 8)
+        assert prepared.extra_bytes == w.numel() // 1024 * 385 * 4
         # Select individual columns, including both ends of tiles, signs,
         # the 128-element tail and every packing lane in the first tile.
         groups = [list(range(start, start + 8)) for start in range(0, 128, 8)]
@@ -563,6 +567,15 @@ def test_prepared_bf16_projection_retains_all_weight_bits(width):
             assert y.is_cuda and y.dtype == torch.bfloat16
             np.testing.assert_array_equal(y.float().cpu().numpy(), weights[:, columns].T)
         np.testing.assert_array_equal(w.float().cpu().numpy(), weights)
+
+
+def test_prepared_projection_storage_size_without_device():
+    from jittor.kernels import prepared_bf16_linear_bytes as size
+    assert size(2048, 128) == 256 * 385 * 4
+    assert size(256, 2560) == size(8192, 8192) == 0
+    for args in [(8, 0), (2048, True), (2048, 128.), (7, 256), (2048, 129), (2**24, 128)]:
+        with pytest.raises(ValueError):
+            size(*args)
 
 
 @pytest.mark.cuda
