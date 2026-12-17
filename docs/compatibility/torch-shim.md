@@ -11,7 +11,8 @@
 从本仓源码安装时，在仓库根目录运行：
 
 ```bash
-python -m pip install -e . -e ./compat
+python -m pip install --config-settings editable_mode=compat -e .
+python -m pip install -e ./compat
 ```
 
 安装配套 wheel 时，使用同一解释器安装核心与兼容 wheel，遵守包元数据中的版本约束。真实 PyTorch 与兼容包都提供 `torch`，请分别放在独立环境中。
