@@ -174,13 +174,13 @@ def constant_(tensor, val=0.0, *, value=None):
     return _assign(tensor, _jt2.ones(tensor.shape, tensor.dtype) * val)
 
 
-def _erf_np(x):
+def _cody_erf_or_erfc(x, complementary=False):
     import numpy as _np
     # Vectorized Cody (1969) rational Chebyshev approximation in float64
     # (max abs error <= 5e-16 across R), used when scipy is unavailable.
     x = _np.asarray(x, dtype=_np.float64)
     ax = _np.abs(x)
-    out = _np.ones_like(ax)
+    out = _np.zeros_like(ax) if complementary else _np.ones_like(ax)
 
     m1 = ax <= 0.46875
     if _np.any(m1):
@@ -196,7 +196,8 @@ def _erf_np(x):
         for i in range(3):
             xnum = (xnum + a[i]) * y
             xden = (xden + b[i]) * y
-        out[m1] = z * (xnum + a[3]) / (xden + b[3])
+        val = z * (xnum + a[3]) / (xden + b[3])
+        out[m1] = (1.0 - val) if complementary else val
 
     m2 = (~m1) & (ax <= 4.0)
     if _np.any(m2):
@@ -218,7 +219,8 @@ def _erf_np(x):
         res = (xnum + c[7]) / (xden + d[7])
         zsq = _np.trunc(z * 16.0) / 16.0
         delta = (z - zsq) * (z + zsq)
-        out[m2] = 1.0 - _np.exp(-zsq * zsq) * _np.exp(-delta) * res
+        erfc_val = _np.exp(-zsq * zsq) * _np.exp(-delta) * res
+        out[m2] = erfc_val if complementary else (1.0 - erfc_val)
 
     m3 = (ax > 4.0) & (ax < 26.5)
     if _np.any(m3):
@@ -239,9 +241,20 @@ def _erf_np(x):
         res = (0.56418958354775628695 - res) / z
         zsq = _np.trunc(z * 16.0) / 16.0
         delta = (z - zsq) * (z + zsq)
-        out[m3] = 1.0 - _np.exp(-zsq * zsq) * _np.exp(-delta) * res
+        erfc_val = _np.exp(-zsq * zsq) * _np.exp(-delta) * res
+        out[m3] = erfc_val if complementary else (1.0 - erfc_val)
 
+    if complementary:
+        return _np.where(x < 0.0, 2.0 - out, out)
     return _np.copysign(out, x)
+
+
+def _erf_np(x):
+    return _cody_erf_or_erfc(x, complementary=False)
+
+
+def _erfc_np(x):
+    return _cody_erf_or_erfc(x, complementary=True)
 
 
 def _erfinv_np(x):
@@ -255,20 +268,24 @@ def _erfinv_np(x):
         _scipy_erfinv = None
     if _scipy_erfinv is not None:
         return _scipy_erfinv(x_clamped)
-    # Pure-NumPy vectorized Winitzki initial approximation + 3 Newton refinements
-    # using full float64 precision Cody _erf_np (accurate to ~1e-15 across (-1, 1)).
-    sign = _np.sign(x_clamped)
+    # Pure-NumPy vectorized Winitzki initial approximation + 3 guarded Halley
+    # refinements using cancellation-free erfc residuals for |x| > 0.5.
     ax = _np.abs(x_clamped)
     a = 0.147
-    ln = _np.log(1.0 - ax * ax)
+    one_minus_ax = 1.0 - ax
+    ln = _np.log(one_minus_ax * (1.0 + ax))
     t = 2.0 / (_np.pi * a) + ln * 0.5
-    y = sign * _np.sqrt(_np.maximum(_np.sqrt(t * t - ln / a) - t, 0.0))
+    ay = _np.sqrt(_np.maximum(_np.sqrt(t * t - ln / a) - t, 0.0))
     inv_sqrt_pi = 2.0 / _math.sqrt(_math.pi)
+    tail = ax > 0.5
     for _ in range(3):
-        err = _erf_np(y) - x_clamped
-        dy = inv_sqrt_pi * _np.exp(-y * y)
-        y = y - err / _np.maximum(dy, 1e-300)
-    return y
+        err = _np.where(tail, one_minus_ax - _erfc_np(ay), _erf_np(ay) - ax)
+        dy = inv_sqrt_pi * _np.exp(-ay * ay)
+        delta = err / _np.maximum(dy, 1e-300)
+        denom = 1.0 + ay * delta
+        step = _np.where(denom > 0.5, delta / _np.where(denom > 0.5, denom, 1.0), delta)
+        ay = _np.maximum(ay - step, 0.0)
+    return _np.copysign(ay, x_clamped)
 
 
 def trunc_normal_(tensor, mean=0.0, std=1.0, a=-2.0, b=2.0, generator=None):

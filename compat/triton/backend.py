@@ -2469,11 +2469,17 @@ def _try_graph_node_launch(jitfn, args, kwargs, grid, _resolved=None):
 
     was_callable_grid = callable(grid)
     if was_callable_grid:
+        constexpr_names = {p.name for p in params if getattr(p, "is_constexpr", False)}
         meta = {"num_warps": options.get("num_warps", 4),
                 "num_stages": options.get("num_stages", 3)}
         meta.update(bound_arguments)
         grid = grid(meta)
-        bound_arguments = {name: meta[name] for name in bound_arguments}
+        # Upstream Triton specializes constexpr arguments before invoking grid(meta),
+        # so keep original constexpr bindings while allowing runtime operand updates.
+        bound_arguments = {
+            name: (orig_val if name in constexpr_names else meta.get(name, orig_val))
+            for name, orig_val in bound_arguments.items()
+        }
         if _resolved is not None:
             _resolved["grid"] = grid
             _resolved["bound_arguments"] = dict(bound_arguments)
@@ -2848,11 +2854,16 @@ def _run(jitfn, args, kwargs, grid, *, warmup=False, _bound_arguments=None):
     if not warmup and callable(grid):
         # Match Triton's callable-grid contract. Buffer setup in the callback
         # must also precede device submission and argument pointer collection.
+        # Upstream specializes constexpr arguments before calling grid(meta), so
+        # keep original constexpr bindings while allowing runtime operand updates.
         meta = {"num_warps": options.get("num_warps", 4),
                 "num_stages": options.get("num_stages", 3)}
         meta.update(bound_arguments)
         grid = grid(meta)
-        bound_arguments = {name: meta[name] for name in bound_arguments}
+        bound_arguments = {
+            name: (orig_val if name in constexpr_names else meta.get(name, orig_val))
+            for name, orig_val in bound_arguments.items()
+        }
 
     signature = {}        # every param name -> runtime type or "constexpr"
     constants = {}        # explicit constexpr or implicit None -> python value

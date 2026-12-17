@@ -239,8 +239,8 @@ def test_triton_hot_cache_scalar_width_and_constexpr_type_safety(monkeypatch):
 
 
 @pytest.mark.skipif(not (_HAS_CUDA and _HAS_TRITON), reason="requires CUDA and Triton")
-def test_triton_callable_grid_mutating_meta_does_not_pollute_hot_cache(monkeypatch):
-    """Callable grid mutating meta must never record a stale plan under static-grid args."""
+def test_triton_callable_grid_constexpr_and_hot_cache(monkeypatch):
+    """Callable grid matches upstream Triton constexpr specialization and skips hot-cache recording."""
     import triton
     import triton.language as tl
     from jittor.compat.triton import backend as tb
@@ -253,17 +253,30 @@ def test_triton_callable_grid_mutating_meta_does_not_pollute_hot_cache(monkeypat
     def _probe(y_ptr, x_val, C: tl.constexpr):
         tl.store(y_ptr, x_val + C)
 
-    def _mutating_grid(meta):
+    def _const_mutating_grid(meta):
         meta["C"] = 9
+        return (1,)
+
+    def _runtime_mutating_grid(meta):
+        meta["x_val"] = 100
         return (1,)
 
     with torch.no_grad():
         y = torch.empty((1,), device="cuda", dtype=torch.int32)
-        _probe[_mutating_grid](y, 3, C=1)
-        assert int(y.cpu().item()) == 12
-        # Subsequent static-grid launch with C=1 must NOT reuse the C=9 launch plan
+        # Upstream Triton specializes constexpr C=1 before calling grid(meta)
+        _probe[_const_mutating_grid](y, 3, C=1)
+        assert int(y.cpu().item()) == 4
+        assert not getattr(_probe, "_jt_hot_graph_cache", None)
+
+        # Runtime operand update in grid(meta) takes effect and still skips hot-cache recording
+        _probe[_runtime_mutating_grid](y, 3, C=1)
+        assert int(y.cpu().item()) == 101
+        assert not getattr(_probe, "_jt_hot_graph_cache", None)
+
+        # Static-grid launch uses original runtime arg and records a hot-cache plan
         _probe[(1,)](y, 3, C=1)
         assert int(y.cpu().item()) == 4
+        assert bool(getattr(_probe, "_jt_hot_graph_cache", None))
 
 
 # =============================================================================
@@ -790,6 +803,53 @@ def test_depthwise_conv1d_and_transpose1d_autocast_parity(ac_dtype, rtol, atol):
             np.testing.assert_allclose(y_ct1_ac.float().cpu().numpy(), ref_ct1.float().cpu().numpy(), rtol=rtol, atol=atol)
 
 
+@pytest.mark.skipif(not _HAS_CUDA, reason="requires CUDA")
+@pytest.mark.parametrize("dt,xv,wv,bv,expected", [
+    (torch.float16, 128.125, 256.25, -32832.0, 0.0),
+    (torch.bfloat16, 129.0, 258.0, -33280.0, 0.0),
+    (torch.float16, 256.0, 256.0, -1024.0, float("inf")),
+])
+def test_depthwise_conv1d_and_transpose1d_bias_rounding_and_overflow(dt, xv, wv, bv, expected):
+    """Convolution rounds to output dtype before adding bias, matching base & PyTorch semantics."""
+    with torch.no_grad():
+        x = torch.full((2, 5, 47), xv, device="cuda", dtype=dt)
+        w = torch.full((5, 1, 5), wv, device="cuda", dtype=dt)
+        b = torch.full((5,), bv, device="cuda", dtype=dt)
+
+        # conv_transpose1d: smem tail (stride=5, dilation=1), smem 4-way unrolled (stride=4, L_out>=1024), direct (dilation=2)
+        for x_ct, st, dil in (
+            (x, 5, 1),
+            (torch.full((1, 5, 260), xv, device="cuda", dtype=dt), 4, 1),
+            (x, 5, 2),
+        ):
+            w_ct = w if st == 5 else torch.zeros((5, 1, 4), device="cuda", dtype=dt)
+            if st == 4:
+                w_ct[:, :, 0] = wv
+            assert select_kernel("nn.depthwise_conv_transpose1d", x_ct, w_ct, b, st, 0, 0, 5, dil) is not None
+            y_ct = F.conv_transpose1d(x_ct, w_ct, b, stride=st, dilation=dil, groups=5)
+            out_ct = float(y_ct.float().cpu().numpy()[0, 0, 0])
+            if math.isinf(expected):
+                assert math.isinf(out_ct) and out_ct > 0
+            else:
+                assert out_ct == expected
+
+        # conv1d: smem tail (L_out<1024), smem 4-way unrolled (L_out>=1024), direct (large dilation)
+        w1 = torch.zeros((5, 1, 5), device="cuda", dtype=dt)
+        w1[:, :, 0] = wv
+        for x_c1, st, dil in (
+            (x, 5, 1),
+            (torch.full((1, 5, 1030), xv, device="cuda", dtype=dt), 1, 1),
+            (torch.full((2, 5, 11000), xv, device="cuda", dtype=dt), 5, 2600),
+        ):
+            assert select_kernel("nn.depthwise_conv1d", x_c1, w1, b, st, 0, dil, 5) is not None
+            y_c1 = F.conv1d(x_c1, w1, b, stride=st, dilation=dil, groups=5)
+            out_c1 = float(y_c1.float().cpu().numpy()[0, 0, 0])
+            if math.isinf(expected):
+                assert math.isinf(out_c1) and out_c1 > 0
+            else:
+                assert out_c1 == expected
+
+
 # =============================================================================
 # 4. RMSNorm FP32 under autocast + gamma=None + mixed dtype guards
 # =============================================================================
@@ -950,6 +1010,19 @@ def test_nn_init_erfinv_fallback_and_trunc_normal(monkeypatch):
 
     roundtrip = np.fromiter(map(math.erf, ys), dtype=np.float64, count=ys.size)
     assert float(np.max(np.abs(roundtrip - xs))) < 1e-14
+
+    # Direct float64 accuracy of _erfc_np and extreme-tail _erfinv_np
+    erfc_pts = np.linspace(-6.0, 10.0, 2001)
+    erfc_ref = np.fromiter(map(math.erfc, erfc_pts), dtype=np.float64, count=erfc_pts.size)
+    assert float(np.max(np.abs(nn_init._erfc_np(erfc_pts) - erfc_ref))) < 1e-15
+    for eps, expected_y in (
+        (1e-10, 4.572824958544925),
+        (1e-12, 5.042031898572696),
+        (1e-15, 5.675915739744713),
+    ):
+        for sgn in (1.0, -1.0):
+            got_y = float(nn_init._erfinv_np(sgn * (1.0 - eps)))
+            assert abs(got_y - sgn * expected_y) < 1e-12
 
     # Narrow-interval FP64 sampling (50,000 samples) must have zero boundary pile-up
     for a_lo, b_hi in ((1.0, 1.0000001), (5.0, 5.001)):
