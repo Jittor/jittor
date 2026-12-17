@@ -31,7 +31,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-triton = ["triton==3.9.0; sys_platform == 'linux' and python_version >= '3.10'"]
+# `triton` 3.9.0 declares requires-python >=3.11,<3.16 on PyPI. The marker has to
+# mirror that: admitting 3.10 made `jittor[triton]` unsatisfiable on that version,
+# which broke `uv lock` for the whole project (universal resolution solves every
+# extra over the full requires-python range), not just for the extra's users.
+triton = ["triton==3.9.0; sys_platform == 'linux' and python_version >= '3.11' and python_version < '3.16'"]
 tilelang = ["tilelang==0.1.15; sys_platform == 'linux' and python_version >= '3.10'"]
 # Full CUDA 13.0 wheel stack (compiler, runtime, CCCL, math libraries, cuDNN,
 # cuDNN frontend, NVTX, and NCCL) so `pip install "jittor[cu13]"` or
