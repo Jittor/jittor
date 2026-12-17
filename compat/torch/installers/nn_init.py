@@ -174,23 +174,38 @@ def constant_(tensor, val=0.0, *, value=None):
     return _assign(tensor, _jt2.ones(tensor.shape, tensor.dtype) * val)
 
 
+def _erf_np(x):
+    import numpy as _np
+    # Vectorized Abramowitz & Stegun 7.1.26 rational approximation (max err 1.5e-7),
+    # used only as a fallback when scipy.special.erfinv is unavailable.
+    ax = _np.abs(x)
+    t = 1.0 / (1.0 + 0.3275911 * ax)
+    poly = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t
+    return _np.sign(x) * (1.0 - poly * _np.exp(-ax * ax))
+
+
 def _erfinv_np(x):
     import math as _math
     import numpy as _np
-    # Winitzki initial approximation + 3 Newton refinements on math.erf,
-    # accurate to ~1e-14 across (-1, 1) without requiring scipy.
     x = _np.asarray(x, dtype=_np.float64)
-    sign = _np.sign(x)
-    ax = _np.abs(x)
-    ax = _np.minimum(ax, 1.0 - 1e-15)
+    x_clamped = _np.clip(x, -1.0 + 1e-15, 1.0 - 1e-15)
+    try:
+        from scipy.special import erfinv as _scipy_erfinv
+    except ImportError:
+        _scipy_erfinv = None
+    if _scipy_erfinv is not None:
+        return _scipy_erfinv(x_clamped)
+    # Pure-NumPy vectorized Winitzki initial approximation + 2 Newton refinements
+    # using vectorized _erf_np (no Python element loop).
+    sign = _np.sign(x_clamped)
+    ax = _np.abs(x_clamped)
     a = 0.147
     ln = _np.log(1.0 - ax * ax)
     t = 2.0 / (_np.pi * a) + ln * 0.5
     y = sign * _np.sqrt(_np.maximum(_np.sqrt(t * t - ln / a) - t, 0.0))
-    vec_erf = _np.vectorize(_math.erf, otypes=[_np.float64])
     inv_sqrt_pi = 2.0 / _math.sqrt(_math.pi)
-    for _ in range(3):
-        err = vec_erf(y) - x
+    for _ in range(2):
+        err = _erf_np(y) - x_clamped
         dy = inv_sqrt_pi * _np.exp(-y * y)
         y = y - err / _np.maximum(dy, 1e-300)
     return y

@@ -502,6 +502,14 @@ def conv1d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     if isinstance(padding, str):
         input, (padding,) = _resolve_string_padding(
             input, padding, weight.shape[-1:], (stride,), (dilation,))
+    if (int(groups) == int(input.shape[1]) and int(weight.shape[0]) == int(groups)
+            and int(weight.shape[1]) == 1):
+        dw_kernel = select_kernel(
+            "nn.depthwise_conv1d", input, weight, bias, stride, padding, dilation, groups)
+        if dw_kernel is not None:
+            dw_res = dw_kernel(input, weight, bias, stride, padding, dilation, groups)
+            if dw_res is not None:
+                return dw_res
     fast_grouped = _try_grouped_conv1d_im2col(input, weight, bias, stride, padding, dilation, groups)
     if fast_grouped is not None:
         return fast_grouped

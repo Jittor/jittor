@@ -310,10 +310,17 @@ using FlashDenseLaunch = void (*)(void*, void*, void*, void*, float*,
         # A Function rebinds saved tapes to its original inputs after forward.
         # Normalize before taping: the extension bridge exposes dense strides,
         # while clone() may preserve a Torch input's noncontiguous layout.
-        q, k, v = (_ensure_contiguous(x) for x in (q, k, v))
         needs_grad = _grad_enabled(q, k, v)
         dropout = float(dropout_p or 0.0)
         _check_dropout_backward(q, dropout, needs_grad)
+        if (not needs_grad and dropout == 0.0 and not return_attn_probs
+                and alibi_slopes is None and float(softcap or 0.0) == 0.0):
+            from . import hopper_fa3 as _hopper_fa3
+            fa3_out = _hopper_fa3.dense_fwd_graph(
+                q, k, v, float(softmax_scale), bool(causal), wl, wr, root=root)
+            if fa3_out is not None:
+                return fa3_out
+        q, k, v = (_ensure_contiguous(x) for x in (q, k, v))
         from jittor._runtime import step_capture
         if step_capture.active():
             if (not needs_grad and dropout == 0.0 and not return_attn_probs
@@ -398,7 +405,6 @@ using FlashDenseLaunch = void (*)(void*, void*, void*, void*, float*,
                                alibi_slopes=None, deterministic=False,
                                return_attn_probs=False, block_table=None,
                                *args, **kwargs):
-        _opaque_capture_boundary()
         _check_args(dropout_p, softcap, alibi_slopes, return_attn_probs)
         if not (_facade._native_supported_dtype(q) and _facade._native_supported_dtype(k) and _facade._native_supported_dtype(v)):
             target = _facade._float32_cast_target()
@@ -419,14 +425,25 @@ using FlashDenseLaunch = void (*)(void*, void*, void*, void*, float*,
             softmax_scale = q.shape[-1] ** -0.5
         seqused_k = kwargs.get("seqused_k", None)
         leftpad_k = kwargs.get("leftpad_k", None)
-        q, k, v = (_ensure_contiguous(x) for x in (q, k, v))
-        cu_seqlens_q = _ensure_contiguous(cu_seqlens_q)
-        cu_seqlens_k = _ensure_contiguous(cu_seqlens_k)
         needs_grad = _grad_enabled(q, k, v)
         dropout = float(dropout_p or 0.0)
         _check_dropout_backward(q, dropout, needs_grad)
         simple_varlen = (seqused_k is None and leftpad_k is None
                          and block_table is None and alibi_slopes is None)
+        if (simple_varlen and not needs_grad
+                and dropout == 0.0 and not return_attn_probs
+                and float(softcap or 0.0) == 0.0):
+            from . import hopper_fa3 as _hopper_fa3
+            fa3_out = _hopper_fa3.varlen_fwd_graph(
+                q, k, v, cu_seqlens_q, cu_seqlens_k,
+                int(max_seqlen_q), int(max_seqlen_k),
+                float(softmax_scale), bool(causal), wl, wr, root=root)
+            if fa3_out is not None:
+                return fa3_out
+        q, k, v = (_ensure_contiguous(x) for x in (q, k, v))
+        cu_seqlens_q = _ensure_contiguous(cu_seqlens_q)
+        cu_seqlens_k = _ensure_contiguous(cu_seqlens_k)
+        _opaque_capture_boundary()
         if (packed_low_level is not None and simple_varlen and not needs_grad
                 and dropout == 0.0 and not return_attn_probs):
             return packed_low_level.varlen_fwd(

@@ -2500,6 +2500,9 @@ def _fast_encoder_attention_supports(
                 return True
         if lq < 256 or lk < 256:
             return False
+        if _cuda_min_arch() >= 90:
+            # On Hopper (SM90+), cuDNN 9.20 WGMMA+TMA SDPA outperforms Ampere MMA.
+            return False
         if b * h * ((lq + 63) // 64) < 32:
             return False
         return True

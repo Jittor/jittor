@@ -1293,17 +1293,22 @@ def _call_for_per_sample_grads(module, batch_size=None, loss_reduction="sum", ba
 def _try_single_round_rms_norm(x, normalized_shape, weight, eps):
     """Fuse CUDA normalization over a trailing row (inference and training)."""
     name = _dtype_to_str(x.dtype)
+    if len(normalized_shape) != 1 or tuple(x.shape[-1:]) != normalized_shape:
+        return None
+    if weight is None:
+        if (not _output_requires_grad_fn(x)
+                and name in ("float16", "bfloat16", "float32")
+                and (x._storage_is_contiguous() or name in ("float16", "bfloat16"))):
+            return _try_dispatch("nn.rms_norm.weightless.inference", x, eps)
+        return None
     if (
-        weight is None
-        or _dtype_to_str(weight.dtype) != name
-        or len(normalized_shape) != 1
-        or tuple(x.shape[-1:]) != normalized_shape
+        _dtype_to_str(weight.dtype) != name
         or tuple(weight.shape) != normalized_shape
         or not weight._storage_is_contiguous()
     ):
         return None
     if not _output_requires_grad_fn(x, weight):
-        if name not in ("float16", "bfloat16"):
+        if name not in ("float16", "bfloat16", "float32"):
             return None
         if not x._storage_is_contiguous():
             return _try_dispatch("nn.rms_norm.view.inference", x, weight, eps)
@@ -1379,19 +1384,20 @@ class RMSNorm(nn.Module):
                 return fast
         ndn = len(self.normalized_shape)
         dims = tuple(range(x.ndim - ndn, x.ndim))
-        y = x.cast(wide)
-        v = (y ** 2).mean(dims, keepdims=True)
-        y = y * _jt2.rsqrt(v + eps)
-        if self.weight is not None:
-            # Cast only when the parameter's dtype actually differs: `cast` is
-            # dispatched with an explicit backend, and calling it on a parameter
-            # that lives on another device than the activation (which the plain
-            # binary op tolerates) turns a promotion into a hard failure.
-            weight = self.weight
-            if _dtype_to_str(weight.dtype) != wide:
-                weight = weight.cast(wide)
-            y = y * weight
-        return y.cast(name)
+        with _jt2.flag_scope(amp_reg=_jt2.amp_flags.disabled):
+            y = x.cast(wide)
+            v = (y ** 2).mean(dims, keepdims=True)
+            y = y * _jt2.rsqrt(v + eps)
+            if self.weight is not None:
+                # Cast only when the parameter's dtype actually differs: `cast` is
+                # dispatched with an explicit backend, and calling it on a parameter
+                # that lives on another device than the activation (which the plain
+                # binary op tolerates) turns a promotion into a hard failure.
+                weight = self.weight
+                if _dtype_to_str(weight.dtype) != wide:
+                    weight = weight.cast(wide)
+                y = y * weight
+            return y.cast(name)
 
 
 def _act_fn(activation):

@@ -294,6 +294,7 @@ def scatter_(x, dim, index, src=None, reduce='void', *, value=None):
         _indexing_index("scatter", x, d, index, bounded=True)
         if (x.dtype == src.dtype and tuple(index.shape) == tuple(src.shape)
                 and all(index.shape[a] == x.shape[a] for a in range(x.ndim) if a != d)):
+            import jittor as jt
             if ((jt.flags.no_grad or (not x.requires_grad and not src.requires_grad))
                     and not x.__dict__):
                 eager = getattr(_core, "_cuda_eager_scatter_inplace", None)
