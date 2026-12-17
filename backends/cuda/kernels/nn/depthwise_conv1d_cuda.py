@@ -325,6 +325,17 @@ def _dummy_bias(jt, dtype):
     return jt.empty((1,), dtype=dtype)
 
 
+def _autocast_allows_dtype(jt, dtype: str) -> bool:
+    amp_reg = getattr(jt.flags, "amp_reg", 0)
+    if not amp_reg:
+        return True
+    if amp_reg & jt.amp_flags.prefer16:
+        return dtype == "float16"
+    if amp_reg & jt.amp_flags.prefer_bfloat16:
+        return dtype == "bfloat16"
+    return True
+
+
 def _validate_depthwise_conv1d(jt, input, weight, bias, stride, padding, dilation, groups):
     if not isinstance(input, jt.Var) or not isinstance(weight, jt.Var):
         return None
@@ -339,7 +350,9 @@ def _validate_depthwise_conv1d(jt, input, weight, bias, stride, padding, dilatio
     if _output_requires_grad(input, weight, bias):
         return None
     dtype = _jittor_dtype_name(input.dtype)
-    if dtype not in _SUPPORTED_DTYPES or _jittor_dtype_name(weight.dtype) != dtype:
+    if (dtype not in _SUPPORTED_DTYPES
+            or _jittor_dtype_name(weight.dtype) != dtype
+            or not _autocast_allows_dtype(jt, dtype)):
         return None
     if bias is not None:
         if (not isinstance(bias, jt.Var) or bias.dim() != 1
@@ -401,7 +414,9 @@ def _validate_depthwise_conv_transpose1d(jt, input, weight, bias, stride, paddin
     if _output_requires_grad(input, weight, bias):
         return None
     dtype = _jittor_dtype_name(input.dtype)
-    if dtype not in _SUPPORTED_DTYPES or _jittor_dtype_name(weight.dtype) != dtype:
+    if (dtype not in _SUPPORTED_DTYPES
+            or _jittor_dtype_name(weight.dtype) != dtype
+            or not _autocast_allows_dtype(jt, dtype)):
         return None
     if bias is not None:
         if (not isinstance(bias, jt.Var) or bias.dim() != 1

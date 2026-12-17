@@ -40,7 +40,7 @@ module {
     assert tb._analyze_ttir_written_params(ttir_pure_asm, 3) == frozenset({1})
 
     # Impure inline asm must be rejected (even if string contains "pure = true")
-    ttir_spoofed_asm = r'''
+    ttir_impure_asm = r'''
 module {
   tt.func public @k(%x: !tt.ptr<f32>, %y: !tt.ptr<f32>) {
     %v = tt.load %x : !tt.ptr<f32>
@@ -50,7 +50,7 @@ module {
   }
 }
 '''
-    assert tb._analyze_ttir_written_params(ttir_spoofed_asm, 2) is None
+    assert tb._analyze_ttir_written_params(ttir_impure_asm, 2) is None
 
     # Pure inline asm given a pointer operand must be rejected
     ttir_ptr_asm = r'''
@@ -238,6 +238,34 @@ def test_triton_hot_cache_scalar_width_and_constexpr_type_safety(monkeypatch):
         ) is False
 
 
+@pytest.mark.skipif(not (_HAS_CUDA and _HAS_TRITON), reason="requires CUDA and Triton")
+def test_triton_callable_grid_mutating_meta_does_not_pollute_hot_cache(monkeypatch):
+    """Callable grid mutating meta must never record a stale plan under static-grid args."""
+    import triton
+    import triton.language as tl
+    from jittor.compat.triton import backend as tb
+
+    monkeypatch.setenv("JITTOR_TRITON_GRAPH_NODE", "1")
+    monkeypatch.setenv("JITTOR_TRITON_GUARD_ENABLE", "0")
+    monkeypatch.setattr(tb, "GUARD_ENABLE", False)
+
+    @triton.jit
+    def _probe(y_ptr, x_val, C: tl.constexpr):
+        tl.store(y_ptr, x_val + C)
+
+    def _mutating_grid(meta):
+        meta["C"] = 9
+        return (1,)
+
+    with torch.no_grad():
+        y = torch.empty((1,), device="cuda", dtype=torch.int32)
+        _probe[_mutating_grid](y, 3, C=1)
+        assert int(y.cpu().item()) == 12
+        # Subsequent static-grid launch with C=1 must NOT reuse the C=9 launch plan
+        _probe[(1,)](y, 3, C=1)
+        assert int(y.cpu().item()) == 4
+
+
 # =============================================================================
 # 2. Hopper FA3 graceful fallback, view peeling, and short_attention SM90 guard
 # =============================================================================
@@ -288,6 +316,70 @@ def test_hopper_fa3_non_sm90_and_cpu_graceful_fallback(monkeypatch):
     assert fa3.can_run_inference("float16", 64, 8, 8, return_attn_probs=True) is False
 
 
+def test_hopper_fa3_ensure_loaded_does_not_cache_missing_root(monkeypatch, tmp_path):
+    """A rootless source-lookup miss must not permanently block a later explicit valid root."""
+    from types import SimpleNamespace
+    from jittor.compat.shim.backends.flash_attention import hopper_fa3 as fa3
+
+    monkeypatch.setattr(fa3, "_STATE", {})
+    monkeypatch.setattr(fa3, "jt", SimpleNamespace(flags=SimpleNamespace(use_cuda=1, cuda_archs=[90])))
+    monkeypatch.delenv("JITTOR_FLASH_ATTN_JITTOR_SRC", raising=False)
+    monkeypatch.delenv("JITTOR_FLASH_ATTN_FA3", raising=False)
+
+    # First rootless lookup with no env var returns False without caching a permanent miss
+    assert fa3.ensure_loaded() is False
+
+    # Create a minimal valid source-root directory structure
+    hopper_inst = tmp_path / "hopper" / "instantiations"
+    hopper_inst.mkdir(parents=True)
+    (tmp_path / "hopper" / "flash.h").write_text("// stub\n", encoding="utf-8")
+    for name in fa3._INSTANTIATIONS:
+        (hopper_inst / name).write_text("// stub\n", encoding="utf-8")
+    cutlass_inc = tmp_path / "csrc" / "cutlass" / "include" / "cutlass"
+    cutlass_inc.mkdir(parents=True)
+    (cutlass_inc / "cutlass.h").write_text("// stub\n", encoding="utf-8")
+
+    build_calls = []
+    sentinel = object()
+    monkeypatch.setattr(fa3, "_build_or_load", lambda root: (build_calls.append(root), sentinel)[1])
+
+    assert fa3.ensure_loaded(root=tmp_path) is True
+    assert build_calls == [tmp_path.resolve()]
+    # Repeat calls (with explicit root or root=None from SDPA) hit cache without rebuilding
+    assert fa3.ensure_loaded(root=tmp_path) is True
+    assert fa3.ensure_loaded() is True
+    assert len(build_calls) == 1
+
+
+def test_hopper_fa3_declines_cpu_operands_even_when_loaded(monkeypatch):
+    """FA3 graph entrypoints must verify CUDA placement and decline CPU operands without calling jt.code."""
+    from jittor.compat.shim.backends.flash_attention import hopper_fa3 as fa3
+
+    monkeypatch.setattr(fa3, "ensure_loaded", lambda root=None: True)
+
+    def _forbid_code(*args, **kwargs):
+        raise AssertionError("jt.code must not be called for CPU operands")
+
+    monkeypatch.setattr(fa3.jt, "code", _forbid_code)
+
+    q_cpu = torch.randn((2, 8, 4, 64), device="cpu", dtype=torch.float16)
+    k_cpu = torch.randn((2, 8, 4, 64), device="cpu", dtype=torch.float16)
+    v_cpu = torch.randn((2, 8, 4, 64), device="cpu", dtype=torch.float16)
+    assert fa3.dense_fwd_graph(q_cpu, k_cpu, v_cpu, 0.125) is None
+
+    q_sdpa_cpu = torch.randn((2, 4, 8, 64), device="cpu", dtype=torch.float16)
+    assert fa3.sdpa_fwd_graph(q_sdpa_cpu, q_sdpa_cpu, q_sdpa_cpu, 0.125) is None
+
+    qv_cpu = torch.randn((8, 4, 64), device="cpu", dtype=torch.float16)
+    cu_cpu = torch.tensor([0, 4, 8], device="cpu", dtype=torch.int32)
+    assert fa3.varlen_fwd_graph(qv_cpu, qv_cpu, qv_cpu, cu_cpu, cu_cpu, 4, 4, 0.125) is None
+
+    if _HAS_CUDA:
+        # Mixed device (CUDA Q/K/V with CPU cu_seqlens) must also decline cleanly
+        qv_cu = qv_cpu.cuda()
+        assert fa3.varlen_fwd_graph(qv_cu, qv_cu, qv_cu, cu_cpu, cu_cpu, 4, 4, 0.125) is None
+
+
 def test_hopper_fa3_view_peeling_and_shape_guards(monkeypatch):
     """Audit _peel_4d_qkv_view, _peel_varlen_view, and shape/dtype guards across tricky layouts."""
     from jittor.compat.shim.backends.flash_attention import hopper_fa3 as fa3
@@ -309,27 +401,31 @@ def test_hopper_fa3_view_peeling_and_shape_guards(monkeypatch):
     assert m == 1
     np.testing.assert_array_equal(p.cpu().numpy(), q_bshd.cpu().numpy())
 
-    # 3. Fused QKV slices (MHA and GQA) via strided split/narrow views
+    # 3. Genuine storage-backed fused QKV views (GQA) exercise exact optimized modes 2/3/4
     b, s, h, hk, d = 2, 6, 4, 2, 16
     c_tot = (h + 2 * hk) * d
     qkv = torch.randn((b, s, c_tot), device=dev, dtype=torch.float16)
     qkv.sync()
-    q_sl, k_sl, v_sl = qkv.split([h * d, hk * d, hk * d], dim=-1)
-    q4 = q_sl.view(b, s, h, d)
-    k4 = k_sl.view(b, s, hk, d)
-    v4 = v_sl.view(b, s, hk, d)
+    q4 = torch.as_strided(qkv, (b, s, h, d), (s * c_tot, c_tot, d, 1), 0)
+    k4 = torch.as_strided(qkv, (b, s, hk, d), (s * c_tot, c_tot, d, 1), h * d)
+    v4 = torch.as_strided(qkv, (b, s, hk, d), (s * c_tot, c_tot, d, 1), (h + hk) * d)
     for t_view, exp_mode, offset_col, nh in (
         (q4, 2, 0, h),
         (k4, 3, h * d, hk),
         (v4, 4, (h + hk) * d, hk),
     ):
+        # BSHD fused QKV peeling
         phys, mode = fa3._peel_4d_qkv_view(t_view, is_bshd=True)
-        assert mode in (1, exp_mode)
-        if mode == exp_mode:
-            arr = phys.cpu().numpy()[:, :, offset_col : offset_col + nh * d].reshape(b, s, nh, d)
-            np.testing.assert_array_equal(arr, t_view.contiguous().cpu().numpy())
-        else:
-            np.testing.assert_array_equal(phys.cpu().numpy(), t_view.contiguous().cpu().numpy())
+        assert mode == exp_mode
+        assert phys._saved_storage_version()[1] == qkv._saved_storage_version()[1]
+        arr = phys.cpu().numpy()[:, :, offset_col : offset_col + nh * d].reshape(b, s, nh, d)
+        np.testing.assert_array_equal(arr, t_view.contiguous().cpu().numpy())
+
+        # BHSD transposed fused QKV peeling
+        t_bhsd = t_view.transpose(1, 2)
+        phys_t, mode_t = fa3._peel_4d_qkv_view(t_bhsd, is_bshd=False)
+        assert mode_t == exp_mode
+        assert phys_t._saved_storage_version()[1] == qkv._saved_storage_version()[1]
 
     # 4. Non-zero offset base must NOT peel with stale offset
     big = torch.randn((4, s, c_tot), device=dev, dtype=torch.float16)
@@ -362,23 +458,23 @@ def test_hopper_fa3_view_peeling_and_shape_guards(monkeypatch):
     assert mode_b == 1
     np.testing.assert_array_equal(phys_b.cpu().numpy(), q_bcast.contiguous().cpu().numpy())
 
-    # 7. Varlen view peeling (contiguous + fused QKV + broadcast fallback)
+    # 7. Varlen storage-backed fused QKV view peeling exercises exact modes 1/2/3
     total = 10
     qkv_v = torch.randn((total, c_tot), device=dev, dtype=torch.float16)
     qkv_v.sync()
-    qv, kv, vv = qkv_v.split([h * d, hk * d, hk * d], dim=-1)
+    qv = torch.as_strided(qkv_v, (total, h, d), (c_tot, d, 1), 0)
+    kv = torch.as_strided(qkv_v, (total, hk, d), (c_tot, d, 1), h * d)
+    vv = torch.as_strided(qkv_v, (total, hk, d), (c_tot, d, 1), (h + hk) * d)
     for tv, exp_m, off_c, nh in (
-        (qv.view(total, h, d), 1, 0, h),
-        (kv.view(total, hk, d), 2, h * d, hk),
-        (vv.view(total, hk, d), 3, (h + hk) * d, hk),
+        (qv, 1, 0, h),
+        (kv, 2, h * d, hk),
+        (vv, 3, (h + hk) * d, hk),
     ):
         phys_v, mode_v = fa3._peel_varlen_view(tv)
-        assert mode_v in (0, exp_m)
-        if mode_v == exp_m:
-            arr = phys_v.cpu().numpy()[:, off_c : off_c + nh * d].reshape(total, nh, d)
-            np.testing.assert_array_equal(arr, tv.contiguous().cpu().numpy())
-        else:
-            np.testing.assert_array_equal(phys_v.cpu().numpy(), tv.contiguous().cpu().numpy())
+        assert mode_v == exp_m
+        assert phys_v._saved_storage_version()[1] == qkv_v._saved_storage_version()[1]
+        arr = phys_v.cpu().numpy()[:, off_c : off_c + nh * d].reshape(total, nh, d)
+        np.testing.assert_array_equal(arr, tv.contiguous().cpu().numpy())
 
     # 8. Shape/dtype/empty guards in dense_fwd_graph / sdpa_fwd_graph / varlen_fwd_graph
     monkeypatch.setattr(fa3, "ensure_loaded", lambda root=None: True)
@@ -568,7 +664,7 @@ def test_depthwise_conv1d_edge_cases_broadcast_noncontig_large_nc_and_grad():
             rtol=1e-4, atol=1e-4,
         )
 
-        # 2. Adversarial (1, 1, 1) -> (C, 1, K) broadcast MUST NOT misread K as 1!
+        # 2. Spatial-broadcast (1, 1, 1) -> (C, 1, K) must keep kernel width K intact
         w_scalar = torch.tensor([[[0.75]]], device="cuda", dtype=torch.float32)
         w_bcast_k = jt.broadcast(w_scalar, (8, 1, 5))
         w_dense_k = torch.full((8, 1, 5), 0.75, device="cuda", dtype=torch.float32)
@@ -642,6 +738,56 @@ def test_depthwise_conv1d_edge_cases_broadcast_noncontig_large_nc_and_grad():
     yt_g.sum().backward()
     assert xt_g.grad is not None and wt_g.grad is not None and bt_g.grad is not None
     np.testing.assert_allclose(bt_g.grad.cpu().numpy(), np.full((4,), 2 * yt_g.shape[2], dtype=np.float32), atol=1e-5)
+
+
+@pytest.mark.skipif(not _HAS_CUDA, reason="requires CUDA")
+@pytest.mark.parametrize("ac_dtype,rtol,atol", [
+    (torch.float16, 2e-2, 2e-2),
+    (torch.bfloat16, 4e-2, 4e-2),
+])
+def test_depthwise_conv1d_and_transpose1d_autocast_parity(ac_dtype, rtol, atol):
+    """Depthwise conv1d and conv_transpose1d honor active FP16/BF16 autocast on FP32 and cast inputs."""
+    rng = np.random.default_rng(314)
+    x_np = rng.standard_normal((2, 6, 32)).astype(np.float32) * 0.5 + 1.0
+    w_np = rng.standard_normal((6, 1, 5)).astype(np.float32) * 0.5 + 0.5
+    b_np = rng.standard_normal((6,)).astype(np.float32) * 0.25
+
+    with torch.no_grad():
+        x_f32 = torch.tensor(x_np, device="cuda", dtype=torch.float32)
+        w_f32 = torch.tensor(w_np, device="cuda", dtype=torch.float32)
+        b_f32 = torch.tensor(b_np, device="cuda", dtype=torch.float32)
+
+        x_ac = x_f32.to(ac_dtype)
+        w_ac = w_f32.to(ac_dtype)
+        b_ac = b_f32.to(ac_dtype)
+
+        # Reference computed directly in target autocast dtype outside autocast
+        ref_c1 = F.conv1d(x_ac, w_ac, b_ac, stride=2, padding=2, groups=6)
+        ref_ct1 = F.conv_transpose1d(x_ac, w_ac, b_ac, stride=2, padding=1, output_padding=1, groups=6)
+
+        with torch.amp.autocast("cuda", dtype=ac_dtype):
+            # FP32 operands must NOT select FP32 depthwise kernel under half autocast
+            assert select_kernel("nn.depthwise_conv1d", x_f32, w_f32, b_f32, 2, 2, 1, 6) is None
+            assert select_kernel("nn.depthwise_conv_transpose1d", x_f32, w_f32, b_f32, 2, 1, 1, 6, 1) is None
+
+            # Already-cast operands in the active autocast dtype DO use the fast CUDA kernel
+            assert select_kernel("nn.depthwise_conv1d", x_ac, w_ac, b_ac, 2, 2, 1, 6) is not None
+            assert select_kernel("nn.depthwise_conv_transpose1d", x_ac, w_ac, b_ac, 2, 1, 1, 6, 1) is not None
+
+            # FP32 inputs under autocast must emit target autocast dtype matching cast reference
+            y_c1 = F.conv1d(x_f32, w_f32, b_f32, stride=2, padding=2, groups=6)
+            y_ct1 = F.conv_transpose1d(x_f32, w_f32, b_f32, stride=2, padding=1, output_padding=1, groups=6)
+            assert y_c1.dtype == ac_dtype
+            assert y_ct1.dtype == ac_dtype
+            np.testing.assert_allclose(y_c1.float().cpu().numpy(), ref_c1.float().cpu().numpy(), rtol=rtol, atol=atol)
+            np.testing.assert_allclose(y_ct1.float().cpu().numpy(), ref_ct1.float().cpu().numpy(), rtol=rtol, atol=atol)
+
+            # Already-cast operands under autocast match too
+            y_c1_ac = F.conv1d(x_ac, w_ac, b_ac, stride=2, padding=2, groups=6)
+            y_ct1_ac = F.conv_transpose1d(x_ac, w_ac, b_ac, stride=2, padding=1, output_padding=1, groups=6)
+            assert y_c1_ac.dtype == ac_dtype and y_ct1_ac.dtype == ac_dtype
+            np.testing.assert_allclose(y_c1_ac.float().cpu().numpy(), ref_c1.float().cpu().numpy(), rtol=rtol, atol=atol)
+            np.testing.assert_allclose(y_ct1_ac.float().cpu().numpy(), ref_ct1.float().cpu().numpy(), rtol=rtol, atol=atol)
 
 
 # =============================================================================
@@ -725,6 +871,55 @@ def test_rmsnorm_autocast_fp32_weightless_and_mixed_dtypes(ac_dtype):
                 y_mix2.float().cpu().numpy(), _ref_rms(x_f16.float().cpu().numpy(), w_np), rtol=2e-2, atol=2e-2
             )
 
+            # 5. Functional F.rms_norm mixed-dtype parity under autocast (including large constant 300.0)
+            w_bf16 = w_f32.to(torch.bfloat16)
+            y_fn_mix_f16 = F.rms_norm(x_f32, (128,), w_f16, eps)
+            assert y_fn_mix_f16.dtype == torch.float32
+            np.testing.assert_allclose(
+                y_fn_mix_f16.cpu().numpy(), _ref_rms(x_np, w_f16.float().cpu().numpy()), rtol=1e-5, atol=1e-5
+            )
+            y_fn_mix_bf16 = F.rms_norm(x_f32, (128,), w_bf16, eps)
+            assert y_fn_mix_bf16.dtype == torch.float32
+            np.testing.assert_allclose(
+                y_fn_mix_bf16.cpu().numpy(), _ref_rms(x_np, w_bf16.float().cpu().numpy()), rtol=1e-5, atol=1e-5
+            )
+            x300 = torch.full((2, 64), 300.0, device="cuda", dtype=torch.float32)
+            w1_bf16 = torch.ones((64,), device="cuda", dtype=torch.bfloat16)
+            y300_fn = F.rms_norm(x300, (64,), w1_bf16, eps)
+            assert y300_fn.dtype == torch.float32
+            np.testing.assert_allclose(y300_fn.cpu().numpy(), np.ones((2, 64), dtype=np.float32), rtol=1e-5, atol=1e-5)
+
+
+def test_functional_rmsnorm_cpu_autocast_mixed_weighted_and_weightless():
+    """Functional F.rms_norm preserves FP32 statistics under CPU BF16 autocast across all weight modes."""
+    rng = np.random.default_rng(790)
+    x_np = rng.standard_normal((4, 64)).astype(np.float32)
+    w_np = rng.standard_normal((64,)).astype(np.float32) + 1.0
+    eps = 1e-6
+
+    def _ref_rms(x_a, w_a):
+        rms = np.sqrt(np.mean(x_a * x_a, axis=-1, keepdims=True) + eps)
+        y = x_a / rms
+        return y if w_a is None else y * w_a
+
+    with torch.no_grad():
+        x_f32 = torch.tensor(x_np, device="cpu", dtype=torch.float32)
+        w_f32 = torch.tensor(w_np, device="cpu", dtype=torch.float32)
+        w_bf16 = w_f32.to(torch.bfloat16)
+        x300 = torch.full((2, 64), 300.0, device="cpu", dtype=torch.float32)
+        w1_bf16 = torch.ones((64,), device="cpu", dtype=torch.bfloat16)
+        with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+            yw = F.rms_norm(x_f32, (64,), w_f32, eps)
+            ynw = F.rms_norm(x_f32, (64,), None, eps)
+            ymix = F.rms_norm(x_f32, (64,), w_bf16, eps)
+            y300 = F.rms_norm(x300, (64,), w1_bf16, eps)
+        assert yw.dtype == torch.float32 and ynw.dtype == torch.float32
+        assert ymix.dtype == torch.float32 and y300.dtype == torch.float32
+        np.testing.assert_allclose(yw.numpy(), _ref_rms(x_np, w_np), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(ynw.numpy(), _ref_rms(x_np, None), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(ymix.numpy(), _ref_rms(x_np, w_bf16.float().numpy()), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(y300.numpy(), np.ones((2, 64), dtype=np.float32), rtol=1e-5, atol=1e-5)
+
 
 # =============================================================================
 # 5. nn_init (_erf_np / _erfinv_np / trunc_normal_), nan_to_num, scatter_
@@ -747,8 +942,32 @@ def test_nn_init_erfinv_fallback_and_trunc_normal(monkeypatch):
     assert ys.shape == xs.shape
     assert np.all(np.isfinite(ys))
     assert float(nn_init._erfinv_np(0.0)) == 0.0
-    roundtrip = np.array([math.erf(float(v)) for v in ys])
-    assert float(np.max(np.abs(roundtrip - xs))) < 2e-7
+    # Direct float64 accuracy of _erf_np against math.erf across [-6, 6]
+    erf_pts = np.linspace(-6.0, 6.0, 2001)
+    erf_ref = np.fromiter(map(math.erf, erf_pts), dtype=np.float64, count=erf_pts.size)
+    assert float(np.max(np.abs(nn_init._erf_np(erf_pts) - erf_ref))) < 1e-15
+    assert nn_init._erfinv_np(np.array([], dtype=np.float64)).shape == (0,)
+
+    roundtrip = np.fromiter(map(math.erf, ys), dtype=np.float64, count=ys.size)
+    assert float(np.max(np.abs(roundtrip - xs))) < 1e-14
+
+    # Narrow-interval FP64 sampling (50,000 samples) must have zero boundary pile-up
+    for a_lo, b_hi in ((1.0, 1.0000001), (5.0, 5.001)):
+        t_narrow = torch.empty((50000,), device="cpu", dtype=torch.float64)
+        gen = torch.Generator()
+        gen.manual_seed(42)
+        nn.init.trunc_normal_(t_narrow, mean=0.0, std=1.0, a=a_lo, b=b_hi, generator=gen)
+        arr_n = t_narrow.numpy()
+        assert np.all(np.isfinite(arr_n))
+        assert float(arr_n.min()) >= a_lo and float(arr_n.max()) <= b_hi
+        # Exact float64 inverse-CDF must not pile up samples at either bound
+        assert float(np.mean(arr_n == a_lo)) < 1e-3
+        assert float(np.mean(arr_n == b_hi)) < 1e-3
+        width = b_hi - a_lo
+        q25, q50, q75 = np.quantile(arr_n, [0.25, 0.5, 0.75])
+        assert a_lo + 0.15 * width < q25 < a_lo + 0.35 * width
+        assert a_lo + 0.40 * width < q50 < a_lo + 0.60 * width
+        assert a_lo + 0.65 * width < q75 < a_lo + 0.85 * width
 
     # trunc_normal_ respects [a, b] bounds and statistics on CPU and CUDA
     for dev in (["cpu", "cuda"] if _HAS_CUDA else ["cpu"]):

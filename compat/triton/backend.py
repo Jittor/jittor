@@ -2467,7 +2467,8 @@ def _try_graph_node_launch(jitfn, args, kwargs, grid, _resolved=None):
     except TypeError:
         return False
 
-    if callable(grid):
+    was_callable_grid = callable(grid)
+    if was_callable_grid:
         meta = {"num_warps": options.get("num_warps", 4),
                 "num_stages": options.get("num_stages", 3)}
         meta.update(bound_arguments)
@@ -2669,8 +2670,10 @@ def _try_graph_node_launch(jitfn, args, kwargs, grid, _resolved=None):
             read_buffers, write_buffers, launch_config,
             param_kinds, param_values, extra_meta,
         )
-        # Cache this validated launch plan for future calls with identical layout
-        if not callable(grid) and not isinstance(grid, bool):
+        # Cache this validated launch plan for future calls with identical layout.
+        # Callable grids may mutate `meta` (e.g. overriding constexprs), so never
+        # record plans produced from a callable grid under the original call args.
+        if not was_callable_grid and not isinstance(grid, bool):
             try:
                 _record_hot_graph_plan(
                     jitfn, params, python_signature, args, kwargs, options,

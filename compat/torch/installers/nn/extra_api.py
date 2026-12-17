@@ -1290,6 +1290,28 @@ def _call_for_per_sample_grads(module, batch_size=None, loss_reduction="sum", ba
     return _wrapper
 
 
+def _rms_norm_portable_fp32(x, normalized_shape, weight, eps):
+    """Shared ATen-parity RMSNorm fallback keeping statistics in FP32 under autocast."""
+    import jittor as _jt2
+    name = _dtype_to_str(x.dtype)
+    wide = "float32" if name in ("float16", "bfloat16") else name
+    ndn = len(normalized_shape)
+    dims = tuple(range(x.ndim - ndn, x.ndim))
+    with _jt2.flag_scope(amp_reg=_jt2.amp_flags.disabled):
+        y = x if name == wide else x.cast(wide)
+        v = (y ** 2).mean(dims, keepdims=True)
+        y = y * _jt2.rsqrt(v + eps)
+        if weight is not None:
+            # Cast only when the parameter's dtype actually differs: `cast` is
+            # dispatched with an explicit backend, and calling it on a parameter
+            # that lives on another device than the activation (which the plain
+            # binary op tolerates) turns a promotion into a hard failure.
+            if _dtype_to_str(weight.dtype) != wide:
+                weight = weight.cast(wide)
+            y = y * weight
+        return y if name == wide else y.cast(name)
+
+
 def _try_single_round_rms_norm(x, normalized_shape, weight, eps):
     """Fuse CUDA normalization over a trailing row (inference and training)."""
     name = _dtype_to_str(x.dtype)
@@ -1382,22 +1404,7 @@ class RMSNorm(nn.Module):
             fast = _try_dispatch("nn.rms_norm.inference", x, self.weight, float(eps))
             if fast is not None:
                 return fast
-        ndn = len(self.normalized_shape)
-        dims = tuple(range(x.ndim - ndn, x.ndim))
-        with _jt2.flag_scope(amp_reg=_jt2.amp_flags.disabled):
-            y = x.cast(wide)
-            v = (y ** 2).mean(dims, keepdims=True)
-            y = y * _jt2.rsqrt(v + eps)
-            if self.weight is not None:
-                # Cast only when the parameter's dtype actually differs: `cast` is
-                # dispatched with an explicit backend, and calling it on a parameter
-                # that lives on another device than the activation (which the plain
-                # binary op tolerates) turns a promotion into a hard failure.
-                weight = self.weight
-                if _dtype_to_str(weight.dtype) != wide:
-                    weight = weight.cast(wide)
-                y = y * weight
-            return y.cast(name)
+        return _rms_norm_portable_fp32(x, self.normalized_shape, self.weight, eps)
 
 
 def _act_fn(activation):

@@ -21,6 +21,7 @@ from typing import Optional
 
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._runtime.dispatch import dispatch_context
 from jittor.compat.diagnostics import EXPECTED, swallowed
 
 _LOCK = threading.Lock()
@@ -394,22 +395,42 @@ def _build_or_load(root: pathlib.Path) -> Optional[ctypes.CDLL]:
 def ensure_loaded(root: Optional[pathlib.Path] = None) -> bool:
     if _disabled_by_env() or not _is_sm90_only():
         return False
-    if "lib" in _STATE:
-        return _STATE["lib"] is not None
+    if _STATE.get("lib") is not None:
+        return True
+    src_root = _find_source_root(root)
+    if src_root is None:
+        return False
+    root_key = ("root_build", str(src_root))
+    if root_key in _STATE:
+        return _STATE[root_key] is not None
     with _LOCK:
-        if "lib" in _STATE:
-            return _STATE["lib"] is not None
-        src_root = _find_source_root(root)
-        if src_root is None:
-            _STATE["lib"] = None
-            return False
+        if _STATE.get("lib") is not None:
+            return True
+        if root_key in _STATE:
+            return _STATE[root_key] is not None
         try:
-            _STATE["lib"] = _build_or_load(src_root)
+            lib = _build_or_load(src_root)
         except EXPECTED as exc:
             swallowed("hopper_fa3.ensure_loaded: _build_or_load", exc)
             jt.LOG.w(f"Hopper FA3 sm_90a build/load failed, falling back to FA2: {exc}")
-            _STATE["lib"] = None
-        return _STATE["lib"] is not None
+            lib = None
+        _STATE[root_key] = lib
+        if lib is not None:
+            _STATE["lib"] = lib
+        return lib is not None
+
+
+def _all_cuda_operands(*tensors) -> bool:
+    dev_id = None
+    for t in tensors:
+        ctx = dispatch_context(t)
+        if ctx.backend != "cuda":
+            return False
+        if dev_id is None:
+            dev_id = ctx.device_id
+        elif ctx.device_id != dev_id:
+            return False
+    return True
 
 
 def can_run_inference(dtype_name: str, head_dim: int, h: int, hk: int,
@@ -429,20 +450,27 @@ def can_run_inference(dtype_name: str, head_dim: int, h: int, hk: int,
     return True
 
 
-_PURE_VIEW_PRODUCERS = frozenset(("", "getitem", "reshape", "transpose", "permute"))
+# In Jittor, zero-copy storage views (as_strided / split / slice / view) carry
+# producer "clone" with _storage_view_is_physical() == True, whereas materializing
+# .clone() copies carry producer "copy" / "" with no view base.
+_PURE_VIEW_PRODUCERS = frozenset(("", "getitem", "reshape", "transpose", "permute", "clone"))
 
 
 def _walk_contiguous_base(t: jt.Var):
-    """Follow pure view links up to a zero-offset contiguous storage base of matching dtype."""
+    """Follow physical view links up to a zero-offset contiguous storage base of matching dtype."""
     dt = _jittor_dtype_name(t.dtype)
     cur = t
     for _ in range(6):
         if cur._producer_name() not in _PURE_VIEW_PRODUCERS:
             return None
+        if not cur._storage_view_is_physical():
+            return None
         base = cur._view_base_object()
         if not isinstance(base, jt.Var):
             return None
         if _jittor_dtype_name(base.dtype) != dt:
+            return None
+        if cur._saved_storage_version()[1] != base._saved_storage_version()[1]:
             return None
         if base._storage_is_contiguous() and int(base._storage_offset()) == 0:
             return base
@@ -615,6 +643,8 @@ def dense_fwd_graph(q: jt.Var, k: jt.Var, v: jt.Var, scale: float,
     """Dense BSHD [B, S, H, D] Hopper FA3 forward as a lazy jt.code graph node."""
     if not ensure_loaded(root):
         return None
+    if not _all_cuda_operands(q, k, v):
+        return None
     if len(q.shape) != 4 or len(k.shape) != 4 or len(v.shape) != 4:
         return None
     dtype = _jittor_dtype_name(q.dtype)
@@ -652,6 +682,8 @@ def sdpa_fwd_graph(query: jt.Var, key: jt.Var, value: jt.Var, scale: float,
                    root: Optional[pathlib.Path] = None) -> Optional[jt.Var]:
     """SDPA BHSD [..., H, S, D] Hopper FA3 forward with zero-copy BSHD/BHSD/QKV support."""
     if not ensure_loaded(root):
+        return None
+    if not _all_cuda_operands(query, key, value):
         return None
     if len(query.shape) < 4 or len(key.shape) != len(query.shape) or len(value.shape) != len(query.shape):
         return None
@@ -766,6 +798,8 @@ def varlen_fwd_graph(q: jt.Var, k: jt.Var, v: jt.Var,
                      root: Optional[pathlib.Path] = None) -> Optional[jt.Var]:
     """Varlen [total_q, H, D] Hopper FA3 forward as a lazy jt.code graph node."""
     if not ensure_loaded(root):
+        return None
+    if not _all_cuda_operands(q, k, v, cu_seqlens_q, cu_seqlens_k):
         return None
     if len(q.shape) != 3 or len(k.shape) != 3 or len(v.shape) != 3:
         return None
