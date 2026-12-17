@@ -2067,10 +2067,10 @@ void ParallelPass::run() {
                     p1->attrs[kir::rvalue] = "(int)std::max(std::min((" + range + "+" + block + "-1)/" + block
                         + ", (int64)std::max(thread_num/" + block + ", 1)), (int64)1)";
                     if (vectorize_flat_loops)
-                        vectorize_flat_loop(ir, func.get(), call.get(), total_range, op, pm);
+                        vectorize_flat_loop(ir, func, call.get(), total_range, op, pm);
                 } else if (is_cuda && new_loops.size() >= 2 && unit_step) {
                     if (vectorize_flat_loops)
-                        vectorize_inner_loop(func.get(), call.get(), new_loops, ranges, pm);
+                        vectorize_inner_loop(func, call.get(), new_loops, ranges, pm);
                 }
                 if (!is_cuda) {
                     // The atomic heuristic's minimum must not exceed the CPU

@@ -3148,9 +3148,9 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
             || (target_backend != BackendId::Cuda && target_backend != BackendId::Rocm)
             || construction_target_backend(source) != target_backend
             || (hip_slice && source->device_id != target->device_id)) return false;
-    if (hip_slice && (root != this || !target->is_contiguous() || target->num <= 0
+    if (hip_slice && (target->num <= 0
             || axes[0] < 0 || axes[0] >= rank
-            || (!capturing_step && (!target->is_finished() || target->flag(VarFlags::_kept))))) return false;
+            || (!capturing_step && (!target->is_finished() || !target->mem_ptr || target->flag(VarFlags::_kept))))) return false;
 
     auto canonical_locked = [](Var* value) {
         while (value->share_src) value = value->share_src;
@@ -3259,7 +3259,7 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
     if (may_alias(source)) return false;
     const int64 rows = indices[0]->var->num;
     const int64 src_rows = (hip_slice || single_axis) ? source->shape[axes[0]] : source->shape[0];
-    if (!rows || src_rows != rows || !source->num || (hip_slice && rows != 1)) return false;
+    if (!rows || src_rows != rows || !source->num) return false;
     vector<bool> indexed(rank, false);
     vector<Var*> native_indices;
     for (int i = 0; i < count; ++i) {
@@ -3301,7 +3301,10 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
         allocation->set_flag(VarFlags::_stop_fuse, 1);
     static auto make_store = op_constructor<VarPtr, Var*, Var*, Var*, vector<Var*>&&, NanoVector>(
         "indexed_storage_write");
-    if (hip_slice) root->ensure_autograd_alias();
+    if (hip_slice) {
+        root->ensure_autograd_alias();
+        if (root != this) ensure_autograd_alias();
+    }
     auto updated = make_store(root->var, target, source, move(native_indices), axes);
     if (hip_slice && !capturing_step) {
         // Submit the store while the caller still owns the result. In eager

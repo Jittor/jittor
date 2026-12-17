@@ -2223,6 +2223,15 @@ void nvrtc_fused_entry(Op* op) {
 
     auto check_vec_align = [&](int w) -> bool {
         if (w <= 1 || num < w) return false;
+        if (plan.coordinate_mask) {
+            if (plan.rank <= 0) return false;
+            int64_t pack_row = (int64_t)ref_out->shape[inner_dim];
+            if (!(plan.coordinate_mask & (1u << inner_dim))) {
+                for (int d = inner_dim - 1; d >= 0 && !(plan.coordinate_mask & (1u << d)); --d)
+                    pack_row *= (int64_t)ref_out->shape[d];
+            }
+            if (pack_row % w != 0) return false;
+        }
         if (plan.any_strided && plan.rank <= 0) return false;
         for (size_t k = 0; k < plan.inputs.size(); ++k) {
             const auto& input = plan.inputs[k];

@@ -26,6 +26,9 @@ using CuLaunchCooperativeKernelFn = int (*)(
 using CuCtxGetCurrentFn = int (*)(void**);
 using CuCtxSetCurrentFn = int (*)(void*);
 using CuGetErrorStringFn = int (*)(int, const char**);
+using HipGetDeviceFn = int (*)(int*);
+using HipSetDeviceFn = int (*)(int);
+using HipGetErrorStringFn = const char* (*)(int);
 
 struct CudaDriverSymbols {
     CuLaunchKernelFn launch_kernel = nullptr;
@@ -33,6 +36,11 @@ struct CudaDriverSymbols {
     CuCtxGetCurrentFn ctx_get_current = nullptr;
     CuCtxSetCurrentFn ctx_set_current = nullptr;
     CuGetErrorStringFn get_error_string = nullptr;
+    CuLaunchKernelFn hip_launch_kernel = nullptr;
+    CuLaunchCooperativeKernelFn hip_launch_cooperative_kernel = nullptr;
+    HipGetDeviceFn hip_get_device = nullptr;
+    HipSetDeviceFn hip_set_device = nullptr;
+    HipGetErrorStringFn hip_get_error_string = nullptr;
 };
 
 static const CudaDriverSymbols& cuda_driver_symbols() {
@@ -50,6 +58,16 @@ static const CudaDriverSymbols& cuda_driver_symbols() {
         syms.ctx_get_current = reinterpret_cast<CuCtxGetCurrentFn>(dlsym(lib, "cuCtxGetCurrent"));
         syms.ctx_set_current = reinterpret_cast<CuCtxSetCurrentFn>(dlsym(lib, "cuCtxSetCurrent"));
         syms.get_error_string = reinterpret_cast<CuGetErrorStringFn>(dlsym(lib, "cuGetErrorString"));
+
+        void* hip_lib = dlopen("libamdhip64.so", RTLD_LAZY | RTLD_NOLOAD);
+        if (!hip_lib) hip_lib = dlopen("libamdhip64.so", RTLD_LAZY | RTLD_LOCAL);
+        if (!hip_lib) hip_lib = RTLD_DEFAULT;
+        syms.hip_launch_kernel = reinterpret_cast<CuLaunchKernelFn>(dlsym(hip_lib, "hipModuleLaunchKernel"));
+        syms.hip_launch_cooperative_kernel = reinterpret_cast<CuLaunchCooperativeKernelFn>(
+            dlsym(hip_lib, "hipModuleLaunchCooperativeKernel"));
+        syms.hip_get_device = reinterpret_cast<HipGetDeviceFn>(dlsym(hip_lib, "hipGetDevice"));
+        syms.hip_set_device = reinterpret_cast<HipSetDeviceFn>(dlsym(hip_lib, "hipSetDevice"));
+        syms.hip_get_error_string = reinterpret_cast<HipGetErrorStringFn>(dlsym(hip_lib, "hipGetErrorString"));
 #endif
     });
     return syms;
@@ -172,8 +190,9 @@ CudaLaunchOp::CudaLaunchOp(
       param_values(move(param_values)) {
     USER_CHECK(!shapes.empty() && shapes.size() == dtypes.size())
         << "cuda_launch needs matching nonempty output shapes and dtypes";
-    USER_CHECK(accelerator_backend_id() == BackendId::Cuda)
-        << "cuda_launch requires CUDA backend support";
+    const BackendId accel_backend = accelerator_backend_id();
+    USER_CHECK(accel_backend == BackendId::Cuda || accel_backend == BackendId::Rocm)
+        << "cuda_launch requires CUDA or ROCm backend support";
     set_flag(OpFlags::_cpu);
     set_flag(OpFlags::_cuda);
     set_flag(OpFlags::_manual_set_vnbb);
@@ -181,8 +200,8 @@ CudaLaunchOp::CudaLaunchOp(
     const int target_dev = launch_config.size() >= 15 ? static_cast<int>(launch_config[14]) : 0;
     TensorPlacement zero_input_placement;
     if (read_buffers.empty()) {
-        USER_CHECK(target_dev >= 0) << "cuda_launch: invalid CUDA device " << target_dev;
-        zero_input_placement = TensorPlacement({BackendId::Cuda, target_dev});
+        USER_CHECK(target_dev >= 0) << "cuda_launch: invalid device " << target_dev;
+        zero_input_placement = TensorPlacement({accel_backend, target_dev});
     }
     write_buffers.reserve(shapes.size());
     for (size_t i = 0; i < shapes.size(); ++i) {
@@ -209,8 +228,9 @@ CudaLaunchOp::CudaLaunchOp(
       param_kinds(move(param_kinds)),
       param_values(move(param_values)) {
     USER_CHECK(!outputs.empty()) << "cuda_launch requires at least one output";
-    USER_CHECK(accelerator_backend_id() == BackendId::Cuda)
-        << "cuda_launch requires CUDA backend support";
+    const BackendId accel_backend = accelerator_backend_id();
+    USER_CHECK(accel_backend == BackendId::Cuda || accel_backend == BackendId::Rocm)
+        << "cuda_launch requires CUDA or ROCm backend support";
     set_flag(OpFlags::_cpu);
     set_flag(OpFlags::_cuda);
     set_flag(OpFlags::_manual_set_vnbb);
@@ -241,19 +261,21 @@ void CudaLaunchOp::run() {
     USER_ERROR << "cuda_launch requires CUDA backend support";
 #else
     USER_CHECK(!write_buffers.empty()) << "cuda_launch requires at least one output";
+    const BackendId expected_backend = accelerator_backend_id();
     Device device = allocation_device(write_buffers[0]->allocator);
-    USER_CHECK(device.backend == BackendId::Cuda && device.index == expected_device)
-        << "cuda_launch: expected CUDA device " << expected_device
+    USER_CHECK((device.backend == BackendId::Cuda || device.backend == BackendId::Rocm)
+            && device.backend == expected_backend && device.index == expected_device)
+        << "cuda_launch: expected accelerator device " << expected_device
         << ", got backend " << int(device.backend) << " device " << device.index;
     for (Var* v : read_buffers) {
         Device d = allocation_device(v->allocator);
-        USER_CHECK(d.backend == BackendId::Cuda && d.index == expected_device)
-            << "cuda_launch: all input buffers must be on CUDA device " << expected_device;
+        USER_CHECK(d.backend == expected_backend && d.index == expected_device)
+            << "cuda_launch: all input buffers must be on device " << expected_device;
     }
     for (Var* v : write_buffers) {
         Device d = allocation_device(v->allocator);
-        USER_CHECK(d.backend == BackendId::Cuda && d.index == expected_device)
-            << "cuda_launch: all output buffers must be on CUDA device " << expected_device;
+        USER_CHECK(d.backend == expected_backend && d.index == expected_device)
+            << "cuda_launch: all output buffers must be on device " << expected_device;
     }
 
     if (!bound_out_indices.empty()) {
@@ -290,7 +312,16 @@ void CudaLaunchOp::run() {
     if (gx == 0 || gy == 0 || gz == 0) return;
 
     const auto& syms = cuda_driver_symbols();
-    if (ctx_handle && syms.ctx_get_current && syms.ctx_set_current) {
+    const bool is_rocm = (device.backend == BackendId::Rocm);
+    if (is_rocm) {
+        if (syms.hip_get_device && syms.hip_set_device) {
+            int cur_dev = -1;
+            if (syms.hip_get_device(&cur_dev) != 0 || cur_dev != expected_device) {
+                int rc = syms.hip_set_device(expected_device);
+                USER_CHECK(rc == 0) << "cuda_launch: hipSetDevice failed with hipError_t " << rc;
+            }
+        }
+    } else if (ctx_handle && syms.ctx_get_current && syms.ctx_set_current) {
         void* current_ctx = nullptr;
         if (syms.ctx_get_current(&current_ctx) != 0
                 || current_ctx != reinterpret_cast<void*>(ctx_handle)) {
@@ -362,20 +393,23 @@ void CudaLaunchOp::run() {
     }
 
     int status = 0;
-    const char* launch_api = "cuLaunchKernel";
+    const char* launch_api = is_rocm ? "hipModuleLaunchKernel" : "cuLaunchKernel";
     if (PREDICT_BRANCH_NOT_TAKEN((launch_flags & kLaunchFlagCooperative) != 0)) {
-        launch_api = "cuLaunchCooperativeKernel";
-        USER_CHECK(syms.launch_cooperative_kernel != nullptr)
-            << "cuda_launch: cuLaunchCooperativeKernel symbol is unavailable";
-        status = syms.launch_cooperative_kernel(
+        launch_api = is_rocm ? "hipModuleLaunchCooperativeKernel" : "cuLaunchCooperativeKernel";
+        CuLaunchCooperativeKernelFn coop = is_rocm
+            ? syms.hip_launch_cooperative_kernel
+            : syms.launch_cooperative_kernel;
+        USER_CHECK(coop != nullptr)
+            << "cuda_launch: " << launch_api << " symbol is unavailable";
+        status = coop(
             reinterpret_cast<void*>(function_handle),
             gx, gy, gz, bx, by, bz, shared_mem,
             stream.handle, ptrs);
     } else {
         CuLaunchKernelFn launcher = launcher_handle
             ? reinterpret_cast<CuLaunchKernelFn>(launcher_handle)
-            : syms.launch_kernel;
-        USER_CHECK(launcher != nullptr) << "cuda_launch: cuLaunchKernel symbol is unavailable";
+            : (is_rocm ? syms.hip_launch_kernel : syms.launch_kernel);
+        USER_CHECK(launcher != nullptr) << "cuda_launch: " << launch_api << " symbol is unavailable";
         status = launcher(
             reinterpret_cast<void*>(function_handle),
             gx, gy, gz, bx, by, bz, shared_mem,
@@ -383,8 +417,12 @@ void CudaLaunchOp::run() {
     }
     if (PREDICT_BRANCH_NOT_TAKEN(status != 0)) {
         const char* err_str = nullptr;
-        if (syms.get_error_string) syms.get_error_string(status, &err_str);
-        USER_ERROR << "cuda_launch: " << launch_api << " failed with CUresult " << status
+        if (is_rocm) {
+            if (syms.hip_get_error_string) err_str = syms.hip_get_error_string(status);
+        } else if (syms.get_error_string) {
+            syms.get_error_string(status, &err_str);
+        }
+        USER_ERROR << "cuda_launch: " << launch_api << " failed with status " << status
                    << " (" << (err_str ? err_str : "unknown error") << ")";
     }
 #endif
