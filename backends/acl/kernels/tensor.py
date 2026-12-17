@@ -23,7 +23,7 @@ from .ops.getitem_op import ConstantPadNdACL, GetItemACL, basic_slice_acl, singl
 from .ops.setitem_op import SetItemACL
 from .ops.roll_op import RollACL
 from .ops.topk_op import TopkACL
-from ._soc import kernel_available, soc_name
+from ._soc import acl_float_ok, kernel_available, soc_name, supports_bfloat16
 
 
 def topk_supported(input, k, dim=-1, largest=True, sorted=True):
@@ -50,9 +50,9 @@ def _clamp_acl(input, min_value, max_value):
         isinstance(input, jt.Var)
         and isinstance(min_value, jt.Var)
         and isinstance(max_value, jt.Var)
-        and (_jittor_dtype_name(input.dtype) == "float32")
-        and (_jittor_dtype_name(min_value.dtype) == "float32")
-        and (_jittor_dtype_name(max_value.dtype) == "float32")
+        and (_jittor_dtype_name(input.dtype) in ("float32", "float16", "bfloat16"))
+        and (_jittor_dtype_name(min_value.dtype) == _jittor_dtype_name(input.dtype))
+        and (_jittor_dtype_name(max_value.dtype) == _jittor_dtype_name(input.dtype))
         and (min_value.numel() == 1)
         and (max_value.numel() == 1)
         and min_value.is_stop_grad()
@@ -584,3 +584,143 @@ def chunk_last_dim_acl(x, chunks, dim):
     if str(x.dtype).replace("torch.", "") not in ("float16", "bfloat16", "float32"):
         return None
     return list(jt.split(x, length // chunks, dim=dim))
+
+
+_ACL_MATH_FLOATS = ("float32", "float16", "bfloat16")
+
+
+def _is_scalar_bound(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def clamp_acl(x, min_v=None, max_v=None):
+    if not isinstance(x, jt.Var) or x.numel() == 0:
+        return None
+    if min_v is None and max_v is None:
+        return x
+    if (min_v is not None and not _is_scalar_bound(min_v)) or (
+        max_v is not None and not _is_scalar_bound(max_v)
+    ):
+        return None
+    dt = _jittor_dtype_name(x.dtype)
+    if dt not in _ACL_FLOAT_AND_INT_DTYPES:
+        return None
+    if dt == "bfloat16" and not supports_bfloat16():
+        return None
+    # Match Jittor promotion when int tensor receives float bound.
+    if dt not in _ACL_MATH_FLOATS and (
+        isinstance(min_v, float) or isinstance(max_v, float)
+    ):
+        x = x.cast("float32")
+    has_min = min_v is not None
+    has_max = max_v is not None
+    lo = float(min_v) if has_min else 0.0
+    hi = float(max_v) if has_max else 0.0
+    if (has_min and lo != lo) or (has_max and hi != hi):
+        return None
+    if has_min and has_max and lo > hi:
+        return None
+    from .ops.pointwise_op import clamp_scalar_fast
+    return clamp_scalar_fast(x, lo, hi, has_min, has_max)
+
+
+def _math_float_ok(x):
+    return acl_float_ok(x, jt.Var, _jittor_dtype_name)
+
+
+def rsqrt_acl(x):
+    if _math_float_ok(x):
+        from .ops.pointwise_op import RsqrtACL
+        return RsqrtACL.apply(x)
+    return None
+
+
+def log2_acl(x):
+    if _math_float_ok(x):
+        from .ops.pointwise_op import Log2ACL
+        return Log2ACL.apply(x)
+    return None
+
+
+def expm1_acl(x):
+    if _math_float_ok(x):
+        from .ops.pointwise_op import Expm1ACL
+        return Expm1ACL.apply(x)
+    return None
+
+
+def reciprocal_acl(x):
+    if _math_float_ok(x):
+        from .ops.pointwise_op import ReciprocalACL
+        return ReciprocalACL.apply(x)
+    return None
+
+
+def sign_acl(x):
+    if isinstance(x, jt.Var) and x.numel() > 0 and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES):
+        dt = _jittor_dtype_name(x.dtype)
+        if dt == "bfloat16" and not supports_bfloat16():
+            return None
+        from .ops.pointwise_op import SignACL
+        return SignACL.apply(x)
+    return None
+
+
+def trunc_acl(x):
+    if _math_float_ok(x):
+        from .ops.pointwise_op import TruncACL
+        return TruncACL.apply(x)
+    return None
+
+
+def isfinite_acl(x):
+    if _math_float_ok(x):
+        from .ops.pointwise_op import isfinite_emit
+        return isfinite_emit(x)
+    return None
+
+
+def isinf_acl(x):
+    if _math_float_ok(x):
+        from .ops.pointwise_op import isinf_emit
+        return isinf_emit(x)
+    return None
+
+
+def logaddexp_acl(a, b):
+    if (
+        _math_float_ok(a)
+        and isinstance(b, jt.Var)
+        and b.numel() > 0
+        and _jittor_dtype_name(a.dtype) == _jittor_dtype_name(b.dtype)
+    ):
+        from .ops.pointwise_op import LogAddExpACL
+        return LogAddExpACL.apply(a, b)
+    return None
+
+
+def var_std_acl(x, dim, correction, keepdim, is_std):
+    if not _math_float_ok(x) or x.ndim < 1:
+        return None
+    if int(correction) != correction:
+        return None
+    nd = int(x.ndim)
+    if dim is None:
+        norm_dims = list(range(nd))
+    else:
+        dims_raw = [dim] if isinstance(dim, int) else list(dim)
+        if not dims_raw:
+            norm_dims = list(range(nd))
+        else:
+            norm_dims = []
+            seen = set()
+            for d in dims_raw:
+                di = int(d)
+                if di < 0:
+                    di += nd
+                if di < 0 or di >= nd or di in seen:
+                    return None
+                seen.add(di)
+                norm_dims.append(di)
+    from .ops.pointwise_op import VarStdACL
+    return VarStdACL.apply(x, norm_dims, int(correction), bool(keepdim), bool(is_std))

@@ -102,4 +102,14 @@ namespace jittor
         launch(ret, aclnnAtan2, true);
     }
 
+    LogAddExpOpRunner::LogAddExpOpRunner() : BaseOpRunner("LogAddExp") {}
+
+    void LogAddExpOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        (void)it;
+        ret = aclnnLogAddExpGetWorkspaceSize(
+            inputTensors[0], inputTensors[1], outputTensors[0], &workspaceSize, &executor);
+        launch(ret, aclnnLogAddExp, true);
+    }
+
 }

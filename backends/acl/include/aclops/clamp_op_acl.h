@@ -12,4 +12,31 @@ namespace jittor
     public:
         ClampTensorOpRunner();
     };
+
+    class ClampScalarOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+
+    public:
+        ClampScalarOpRunner();
+    };
+
+    class HardtanhOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+
+    public:
+        HardtanhOpRunner();
+    };
+
+    class HardtanhBackwardOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+
+    public:
+        HardtanhBackwardOpRunner();
+    };
 }

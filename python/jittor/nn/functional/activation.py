@@ -278,6 +278,9 @@ def sign(x: jt.Var) -> jt.Var:
     res = _BACKEND_UNARY_EXT(x, 22, 0.0, 0.0, 0)
     if res is not None:
         return res
+    fast = try_dispatch("math.sign", x)
+    if fast is not None:
+        return fast
     one = jt.ones(x.shape)
     x = jt.ternary(x>0, one, x)
     return jt.ternary(x<0, -one, x)
@@ -656,6 +659,9 @@ def prelu(x, weight):
         res = _BACKEND_PRELU(x, weight)
         if res is not None:
             return res
+        fast = try_dispatch("nn.prelu", x, weight)
+        if fast is not None:
+            return fast
     if isinstance(weight, jt.Var) and weight.numel() != 1:
         if x.ndim == 0:
             raise ValueError(
@@ -697,6 +703,9 @@ def hardswish(x):
     res = _BACKEND_UNARY_EXT(x, 28, 0.0, 0.0, 0)
     if res is not None:
         return res
+    fast = try_dispatch("nn.hardswish", x)
+    if fast is not None:
+        return fast
     if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16"):
         return _hard_activation_low_precision(x, swish=True)
     if _CUDA_EAGER_UNARY is not None:
@@ -719,6 +728,9 @@ def hardsigmoid(x):
     res = _BACKEND_UNARY_EXT(x, 29, 0.0, 0.0, 0)
     if res is not None:
         return res
+    fast = try_dispatch("nn.hardsigmoid", x)
+    if fast is not None:
+        return fast
     if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16"):
         return _hard_activation_low_precision(x, swish=False)
     if _CUDA_EAGER_UNARY is not None:

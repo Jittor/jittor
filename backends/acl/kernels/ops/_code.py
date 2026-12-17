@@ -495,3 +495,13 @@ def acl_code(
         attribute_sets=attribute_sets,
     )
     return acl_emit(program, inputs, output_dtypes, output_shapes, outputs)
+
+
+def cached_program(cache, key, builder, limit=256):
+    prog = cache.get(key)
+    if prog is None:
+        if len(cache) >= limit:
+            cache.clear()
+        prog = builder()
+        cache[key] = prog
+    return prog

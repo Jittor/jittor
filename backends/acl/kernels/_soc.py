@@ -111,3 +111,12 @@ __all__ = [
     "ieee_comparisons",
     "allow_reduced_precision",
 ]
+
+
+def acl_float_ok(x, var_type, dtype_name_fn):
+    if not isinstance(x, var_type) or x.numel() == 0:
+        return False
+    dt = dtype_name_fn(x.dtype)
+    if dt == "bfloat16":
+        return supports_bfloat16()
+    return dt in ("float32", "float16")

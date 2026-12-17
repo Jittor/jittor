@@ -186,6 +186,10 @@ def logaddexp(input, other):
     res = backend_op("binary_ext")(input, other, 9)
     if res is not None:
         return res
+    from jittor._runtime.dispatch import try_dispatch
+    fast = try_dispatch("math.logaddexp", input, other)
+    if fast is not None:
+        return fast
 
     compute_name = "float32" if common_name in ("float16", "bfloat16") else common_name
 

@@ -322,7 +322,7 @@ namespace jittor
     {
     }
 
-    SpatialPadOpRunner::SpatialPadOpRunner() : BaseOpRunner("SpatialPad")
+    SpatialPadOpRunner::SpatialPadOpRunner() : BaseOpRunner("ReflectionPad2d")
     {
         use_nchw = false;
     }
@@ -395,7 +395,7 @@ namespace jittor
     }
 
     SpatialPadBackwardOpRunner::SpatialPadBackwardOpRunner()
-        : BaseOpRunner("SpatialPadBackward")
+        : BaseOpRunner("ReflectionPad3dBackward")
     {
         use_nchw = false;
     }

@@ -298,13 +298,18 @@ def var(input, dim=None, unbiased=None, keepdim=False, keepdims=None,
     biased = corr_val != 0.0
     kept = bool(keepdim) or bool(keepdims)
     is_complex = isinstance(input, _owner.jt.Var) and input.dtype.is_complex()
-    if isinstance(dim, int) and not is_complex:
-        fast_v = _try_fast_var_std(_owner.jt, input, dim, corr_val, kept, False)
-        if fast_v is not None:
-            return fast_v
+    if not is_complex:
+        if isinstance(dim, int):
+            fast_v = _try_fast_var_std(_owner.jt, input, dim, corr_val, kept, False)
+            if fast_v is not None:
+                return fast_v
+            from jittor._runtime.dispatch import try_dispatch
+            from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
+            fast = try_dispatch("math.var_std_lastdim", input, dim, corr_val, kept, False)
+            if fast is not None:
+                return fast
         from jittor._runtime.dispatch import try_dispatch
-        from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
-        fast = try_dispatch("math.var_std_lastdim", input, dim, corr_val, kept, False)
+        fast = try_dispatch("math.var_std", input, dim, corr_val, kept, False)
         if fast is not None:
             return fast
     if isinstance(dim, (list, tuple)):
@@ -327,14 +332,19 @@ def std(input, dim=None, unbiased=None, keepdim=False, keepdims=None,
     eff_dim = axis if axis is not None else dim
     corr_val = _resolve_correction(unbiased, correction, "std")
     is_complex = isinstance(input, _owner.jt.Var) and input.dtype.is_complex()
-    if isinstance(eff_dim, int) and not is_complex:
+    if not is_complex:
         kept = bool(keepdim) or bool(keepdims)
-        fast_s = _try_fast_var_std(_owner.jt, input, eff_dim, corr_val, kept, True)
-        if fast_s is not None:
-            return fast_s
+        if isinstance(eff_dim, int):
+            fast_s = _try_fast_var_std(_owner.jt, input, eff_dim, corr_val, kept, True)
+            if fast_s is not None:
+                return fast_s
+            from jittor._runtime.dispatch import try_dispatch
+            from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
+            fast = try_dispatch("math.var_std_lastdim", input, eff_dim, corr_val, kept, True)
+            if fast is not None:
+                return fast
         from jittor._runtime.dispatch import try_dispatch
-        from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
-        fast = try_dispatch("math.var_std_lastdim", input, eff_dim, corr_val, kept, True)
+        fast = try_dispatch("math.var_std", input, eff_dim, corr_val, kept, True)
         if fast is not None:
             return fast
     variance = _owner.var(

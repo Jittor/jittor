@@ -69,6 +69,10 @@ def sign(input):
     res = _BACKEND_UNARY_EXT(input, 22, 0.0, 0.0, 0)
     if res is not None:
         return res
+    from jittor._runtime.dispatch import try_dispatch
+    fast = try_dispatch("math.sign", input)
+    if fast is not None:
+        return fast
     return (input > 0).cast(input.dtype) - (input < 0).cast(input.dtype)
 
 
@@ -77,6 +81,10 @@ def trunc(input):
     res = _BACKEND_UNARY_EXT(input, 21, 0.0, 0.0, 0)
     if res is not None:
         return res
+    from jittor._runtime.dispatch import try_dispatch
+    fast = try_dispatch("math.trunc", input)
+    if fast is not None:
+        return fast
     return jt.ternary(input >= 0, jt.floor(input), jt.ceil(input))
 
 

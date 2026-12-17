@@ -53,4 +53,13 @@ namespace jittor
         Atan2OpRunner();
     };
 
+    class LogAddExpOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+
+    public:
+        LogAddExpOpRunner();
+    };
+
 }

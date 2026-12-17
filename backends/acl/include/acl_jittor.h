@@ -449,4 +449,58 @@ namespace jittor
         {
         }
     };
+
+    struct ClampScalarAttr : AclOpAttr
+    {
+        double minVal = 0.0;
+        double maxVal = 0.0;
+        bool hasMin = false;
+        bool hasMax = false;
+    };
+
+    struct HardtanhAttr : AclOpAttr
+    {
+        double minVal = -1.0;
+        double maxVal = 1.0;
+    };
+
+    struct SoftplusAttr : AclOpAttr
+    {
+        double beta = 1.0;
+        double threshold = 20.0;
+    };
+
+    struct EluAttr : AclOpAttr
+    {
+        double alpha = 1.0;
+        double scale = 1.0;
+        double inputScale = 1.0;
+        bool isResult = false;
+    };
+
+    struct CeluAttr : AclOpAttr
+    {
+        double alpha = 1.0;
+    };
+
+    struct GluAttr : AclOpAttr
+    {
+        int64_t dim = -1;
+    };
+
+    struct LossReductionAttr : AclOpAttr
+    {
+        int64_t reduction = 1;
+        double beta = 1.0;
+        int64_t ignoreIndex = -100;
+        bool hasWeight = false;
+        bool hasPosWeight = false;
+    };
+
+    struct StatReduceAttr : AclOpAttr
+    {
+        vector<int64_t> dims;
+        int64_t correction = 1;
+        bool keepdim = false;
+    };
 }
