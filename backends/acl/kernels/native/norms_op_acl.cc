@@ -1,6 +1,8 @@
 #pragma once
 #include <acl/acl.h>
 #include <acl/acl_op_compiler.h>
+#include <aclnnop/aclnn_add_rms_norm.h>
+#include <aclnnop/aclnn_add.h>
 #include <Python.h>
 #include <pystate.h>
 #include <algorithm>
@@ -278,6 +280,37 @@ namespace jittor
                  << "with multiple rows: the vendor kernel can return incorrect rows;"
                  << "use the portable RMSNorm path";
         auto attr = dynamic_cast<RmsNormAttr *>(op_attr.get());
+        if (inputTensors.size() == 3 && outputTensors.size() == 3)
+        {
+            // Fused AddRmsNorm: in0=x, in1=residual, in2=gamma; out0=yOut, out1=xOut(x+res), out2=rstdOut.
+            bool try_fused = (std::strncmp(acl_soc_name(), "Ascend310", 9) != 0);
+            if (try_fused)
+            {
+                ret = aclnnAddRmsNormGetWorkspaceSize(
+                    inputTensors[0], inputTensors[1], inputTensors[2], attr->eps,
+                    outputTensors[0], outputTensors[2], outputTensors[1],
+                    &workspaceSize, &executor);
+                if (ret == ACL_SUCCESS)
+                {
+                    launch(ret, aclnnAddRmsNorm, true);
+                    return;
+                }
+            }
+            // Portable fallback: out1 = in0 + in1, then RmsNorm(out1, in2) -> (out0, out2)
+            float one = 1.0f;
+            std::unique_ptr<aclScalar, decltype(&aclDestroyScalar)> alpha(
+                aclCreateScalar(&one, ACL_FLOAT), aclDestroyScalar);
+            CHECK(alpha != nullptr);
+            ret = aclnnAddGetWorkspaceSize(
+                inputTensors[0], inputTensors[1], alpha.get(), outputTensors[1],
+                &workspaceSize, &executor);
+            launch(ret, aclnnAdd, false);
+            ret = aclnnRmsNormGetWorkspaceSize(
+                outputTensors[1], inputTensors[2], attr->eps,
+                outputTensors[0], outputTensors[2], &workspaceSize, &executor);
+            launch(ret, aclnnRmsNorm, true);
+            return;
+        }
         ret = aclnnRmsNormGetWorkspaceSize(
             inputTensors[0], inputTensors[1], attr->eps,
             outputTensors[0], outputTensors[1], &workspaceSize, &executor);
@@ -293,11 +326,49 @@ namespace jittor
 
     void RmsNormGradOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
+        if (out_[1]->dtype() == ns_float32)
+        {
+            ret = aclnnRmsNormGradGetWorkspaceSize(
+                inputTensors[0], inputTensors[1], inputTensors[2], inputTensors[3],
+                outputTensors[0], outputTensors[1], &workspaceSize, &executor);
+
+            launch(ret, aclnnRmsNormGrad, true);
+            return;
+        }
+
+        // aclnnRmsNormGrad accumulates dgamma in float32; when out_[1] matches a
+        // reduced-precision weight (bf16/fp16), write into tiny 1D FP32 scratch
+        // and cast into out_[1] in the same runner (avoiding jt.Function + Cast op).
+        Var *dg_var = out_[1];
+        const size_t raw_bytes = std::max<size_t>(1, static_cast<size_t>(dg_var->num) * sizeof(float));
+        const size_t aligned_bytes = (raw_bytes + 31u) & ~size_t(31u);
+        const int dev = acl_runtime_current_device();
+        Allocator *alloc = runtime_executor().allocator;
+        if (!alloc || alloc->device() != dev)
+            alloc = get_allocator(dev, false);
+        INTERNAL_ASSERT(alloc && alloc->device() == dev)
+            << "RmsNormGrad: device scratch allocator unavailable for device " << dev;
+        ScopedDeviceScratch scratch_buf;
+        scratch_buf.init(alloc, aligned_bytes, "RmsNormGrad");
+        ScopedRecycledTensor dgamma_fp32{&scratch->descriptors, nullptr};
+        auto r = AcquireAclTensor(
+            scratch->descriptors, outputShapes[1], scratch_buf.ptr,
+            static_cast<int64_t>(raw_bytes), ACL_FLOAT, &dgamma_fp32.tensor,
+            /*use_nchw=*/false, /*storage=*/nullptr);
+        if (r != ACL_SUCCESS)
+            LOGf << name << ": RmsNormGrad dgamma scratch tensor creation failed. ERROR:" << r;
+
         ret = aclnnRmsNormGradGetWorkspaceSize(
             inputTensors[0], inputTensors[1], inputTensors[2], inputTensors[3],
-            outputTensors[0], outputTensors[1], &workspaceSize, &executor);
-
+            outputTensors[0], dgamma_fp32.tensor, &workspaceSize, &executor);
         launch(ret, aclnnRmsNormGrad, true);
+
+        workspaceSize = 0;
+        executor = nullptr;
+        ret = aclnnCastGetWorkspaceSize(
+            dgamma_fp32.tensor, get_dtype(dg_var->dtype()), outputTensors[1],
+            &workspaceSize, &executor);
+        launch(ret, aclnnCast, true);
 
         return;
     }
