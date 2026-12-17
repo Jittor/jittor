@@ -1321,12 +1321,28 @@ struct InflightH2DEntry {
 static std::mutex h2d_inflight_mutex;
 static std::list<InflightH2DEntry> h2d_inflight;
 static vector<vector<BackendEvent>> h2d_event_pool;
+static vector<Allocation> h2d_retained_uncertain_allocs;
 static std::once_flag h2d_hooks_once;
+
+static void retain_uncertain_h2d_alloc(Allocation&& alloc) noexcept {
+    if (!alloc.ptr) return;
+    try {
+        std::lock_guard<std::mutex> lock(h2d_inflight_mutex);
+        h2d_retained_uncertain_allocs.push_back(std::move(alloc));
+    } catch (...) {
+        // Keep the host allocation unrecycled if retention storage cannot grow
+        // while an asynchronous transfer's completion state is uncertain.
+        alloc.ptr = nullptr;
+        alloc.allocator = nullptr;
+        alloc.allocation = 0;
+    }
+}
 
 static void drain_h2d_inflight(bool wait_all, bool ignore_errors = false) {
     const auto& ops = backend_ops(BackendId::Cuda);
     std::list<InflightH2DEntry> finished;
     vector<BackendEvent> to_destroy;
+    vector<Allocation> shutdown_retained;
     if (wait_all) {
         std::list<InflightH2DEntry> all_entries;
         {
@@ -1337,20 +1353,44 @@ static void drain_h2d_inflight(bool wait_all, bool ignore_errors = false) {
                 pool.clear();
             }
             h2d_event_pool.clear();
+            if (ignore_errors) {
+                shutdown_retained.swap(h2d_retained_uncertain_allocs);
+            }
         }
-        for (auto& entry : all_entries) {
+        for (auto it = all_entries.begin(); it != all_entries.end(); ++it) {
             if (ops.event_synchronize) {
                 if (ignore_errors) {
                     try {
-                        ops.event_synchronize(entry.done);
+                        ops.event_synchronize(it->done);
                     } catch (const std::exception& error) {
                         LOGe << "Async H2D shutdown synchronize failed:" << error.what();
                     } catch (...) {}
                 } else {
-                    ops.event_synchronize(entry.done);
+                    try {
+                        ops.event_synchronize(it->done);
+                    } catch (...) {
+                        // Retain all remaining unsynchronized buffers so host memory
+                        // is not recycled while DMA completion is uncertain.
+                        for (auto rem = it; rem != all_entries.end(); ++rem) {
+                            retain_uncertain_h2d_alloc(std::move(rem->host_src));
+                            if (ops.event_destroy) {
+                                try {
+                                    ops.event_destroy(rem->done);
+                                } catch (...) {}
+                            }
+                        }
+                        if (ops.event_destroy) {
+                            for (auto& evt : to_destroy) {
+                                try {
+                                    ops.event_destroy(evt);
+                                } catch (...) {}
+                            }
+                        }
+                        throw;
+                    }
                 }
             }
-            to_destroy.push_back(entry.done);
+            to_destroy.push_back(it->done);
         }
         all_entries.clear();
     } else {
@@ -1443,6 +1483,8 @@ static bool prepare_h2d_inflight(Device dev, const ReadyHostSrc& hsrc, PreparedH
             try {
                 ops.event_synchronize(oldest.front().done);
             } catch (...) {
+                // Retain the host allocation when wait status is uncertain.
+                retain_uncertain_h2d_alloc(std::move(oldest.front().host_src));
                 if (ops.event_destroy) {
                     try {
                         ops.event_destroy(oldest.front().done);
@@ -1778,10 +1820,15 @@ bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj, bool non_blocking
                 try {
                     backend_ops(BackendId::Cuda).event_record(hold.evt, target_stream);
                 } catch (...) {
-                    // Wait for the submitted DMA before releasing the shared source buffer.
+                    // Wait for the submitted DMA before releasing the shared source buffer;
+                    // if stream synchronization also fails, retain the buffer until teardown.
                     try {
                         backend_ops(BackendId::Cuda).stream_synchronize(target_stream);
-                    } catch (...) {}
+                    } catch (...) {
+                        if (!hold.node.empty()) {
+                            retain_uncertain_h2d_alloc(std::move(hold.node.front().host_src));
+                        }
+                    }
                     throw;
                 }
                 commit_h2d_inflight(hold);
@@ -2094,6 +2141,36 @@ PyObject* pin_host_tensor(PyObject* src_obj, PyObject* tensor_type) {
     PyTensorFrontendScope frontend(reinterpret_cast<PyTypeObject*>(tensor_type));
     TensorPlacementScope place(TensorPlacement(Device{BackendId::Cpu, 0}));
     return to_py_object<VarHolder*>(new VarHolder(std::move(vp)));
+}
+
+bool is_pinned_host_var(PyObject* var_obj) {
+    if (!is_var(var_obj)) return false;
+    Allocator* pinned_alloc = get_pinned_host_allocator();
+    if (!pinned_alloc) return false;
+    auto* vh = GET_RAW_PTR(VarHolder, var_obj);
+    Var* v = vh ? vh->var : nullptr;
+    if (!v || v->num <= 0) return false;
+    if (v->placement.explicit_backend && v->placement.device.backend != BackendId::Cpu)
+        return false;
+    auto resolves_to_pinned = [pinned_alloc](Var* start) -> bool {
+        Var* cur = start;
+        int hops = 0;
+        while (cur && !cur->mem_ptr && ++hops <= 32) {
+            Var* next = atomic_load_acquire_ptr(&cur->share_src);
+            if (!next) break;
+            cur = next;
+        }
+        return cur && cur->mem_ptr && cur->allocator == pinned_alloc;
+    };
+    if (v->mem_ptr) {
+        return v->allocator == pinned_alloc;
+    }
+    if (vh->is_view() && vh->view && vh->view->physical_storage
+            && vh->view->base && vh->view->base->var
+            && resolves_to_pinned(vh->view->base->var)) {
+        return true;
+    }
+    return resolves_to_pinned(v);
 }
 
 bool cuda_fast_inplace_add(PyObject* dst_obj, PyObject* src_obj, double alpha) {

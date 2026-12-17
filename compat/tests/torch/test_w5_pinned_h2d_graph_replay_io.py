@@ -226,11 +226,109 @@ z = torch.zeros((4, 6), dtype=torch.float32, device="cpu", pin_memory=True, requ
 assert z.is_pinned() and z.requires_grad
 rc_z, ty_z = ptr_type(z)
 assert rc_z == 0 and ty_z == 1, f"expected cudaMemoryTypeHost (1) for zeros(pin_memory=True, requires_grad=True), got rc={rc_z} type={ty_z}"
+
+# 5. torch.tensor(..., pin_memory=True) before GPU launch is also physically pinned.
+t1 = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32, device="cpu", pin_memory=True)
+assert t1.is_pinned() and t1.is_leaf
+rc_t1, ty_t1 = ptr_type(t1)
+assert rc_t1 == 0 and ty_t1 == 1, f"expected cudaMemoryTypeHost (1) for tensor(pin_memory=True), got rc={rc_t1} type={ty_t1}"
+t2 = torch.tensor([1.0, 2.0], dtype=torch.float32, device="cpu", pin_memory=True, requires_grad=True)
+assert t2.is_pinned() and t2.requires_grad and t2.is_leaf
+rc_t2, ty_t2 = ptr_type(t2)
+assert rc_t2 == 0 and ty_t2 == 1, f"expected cudaMemoryTypeHost (1) for tensor(pin_memory=True, requires_grad=True), got rc={rc_t2} type={ty_t2}"
+(t2 * 4.0).sum().backward()
+np.testing.assert_allclose(t2.grad.numpy(), [4.0, 4.0])
+t0 = torch.tensor(3.5, dtype=torch.float32, device="cpu", pin_memory=True)
+assert t0.ndim == 0 and t0.is_pinned()
+rc_t0, ty_t0 = ptr_type(t0)
+assert rc_t0 == 0 and ty_t0 == 1
 print("SUBPROCESS_PIN_OK")
 """
     proc = run_python_child(["-c", script], timeout=120)
     assert proc.returncode == 0, f"subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "SUBPROCESS_PIN_OK" in proc.stdout
+
+
+def test_tensor_constructor_pin_memory_parity():
+    """torch.tensor(..., pin_memory=True) pins CPU tensors (including 0-d and requires_grad) and ignores CUDA."""
+    t_def = torch.tensor([1.0, 2.0], pin_memory=True)
+    assert t_def.device.type == "cpu"
+    assert t_def.is_pinned()
+    assert t_def.is_leaf
+
+    t_grad = torch.tensor([1.0, 2.0], device="cpu", pin_memory=True, requires_grad=True)
+    assert t_grad.is_pinned() and t_grad.requires_grad and t_grad.is_leaf
+    (t_grad * 5.0).sum().backward()
+    np.testing.assert_allclose(t_grad.grad.numpy(), [5.0, 5.0])
+
+    t_0d = torch.tensor(3.0, device="cpu", pin_memory=True)
+    assert t_0d.ndim == 0 and t_0d.is_pinned() and float(t_0d.item()) == pytest.approx(3.0)
+
+    t_empty = torch.tensor([], device="cpu", pin_memory=True)
+    assert t_empty.numel() == 0 and not t_empty.is_pinned()
+
+    if _HAS_CUDA:
+        t_cuda = torch.tensor([1.0, 2.0], device="cuda", pin_memory=True)
+        assert t_cuda.device.type == "cuda" and not t_cuda.is_pinned()
+
+
+@pytest.mark.skipif(not _HAS_CUDA, reason="requires CUDA")
+def test_pin_memory_views_and_aliases_preserve_is_pinned_and_identity():
+    """Zero-copy views/aliases of a pinned tensor stay is_pinned()==True and return self on pin_memory()."""
+    # Ensure a GPU op has run so ambient CPU allocator state is exercised too.
+    g = torch.ones((4,), device="cuda", dtype=torch.float32) + 1.0
+    g.sync(False, False)
+    ordinary_ones = torch.ones((4,), device="cpu", dtype=torch.float32)
+    ordinary_ones.sync(False, False)
+    ordinary_empty = torch.empty((4,), device="cpu", dtype=torch.float32)
+    ordinary_empty.sync(False, False)
+    assert not ordinary_ones.is_pinned()
+    assert not ordinary_empty.is_pinned()
+
+    p = torch.empty((2, 4), dtype=torch.float32, device="cpu", pin_memory=True)
+    p.copy_(torch.arange(8, dtype=torch.float32).reshape(2, 4))
+    x = torch.randn((2, 4), dtype=torch.float32, device="cpu", requires_grad=True)
+    pg = x.pin_memory()
+    idx = torch.tensor([0, 1], dtype=torch.long, device="cpu")
+
+    pinned_views = [
+        p.detach(),
+        p[:, 1:3],
+        p[1:],
+        p.view(-1),
+        p.t(),
+        p[:1].expand(3, 4),
+        p.as_strided((2, 2), (2, 1), 1),
+        p.contiguous(),
+        pg.detach(),
+        pg[:, 1:3],
+        pg.view(-1),
+        pg.t(),
+        pg[:1].expand(3, 4),
+    ]
+    for view in pinned_views:
+        assert view.is_pinned(), f"expected is_pinned()==True for view shape={view.shape} stride={view.stride()}"
+        assert view.pin_memory() is view
+
+    # Dropping the original wrapper must keep live views pinned.
+    v_live = p.t()
+    del p
+    gc.collect()
+    assert v_live.is_pinned()
+    assert v_live.pin_memory() is v_live
+
+    non_pinned_copies = [
+        v_live.clone(),
+        v_live.reshape(-1),
+        v_live.contiguous(),
+        v_live + 1.0,
+        v_live.to("cuda"),
+        pg.clone(),
+        pg.t().reshape(-1),
+        pg[idx],
+    ]
+    for copy_t in non_pinned_copies:
+        assert not copy_t.is_pinned(), f"expected is_pinned()==False for copy shape={copy_t.shape}"
 
 
 @pytest.mark.skipif(not _HAS_CUDA, reason="requires CUDA")
@@ -822,6 +920,127 @@ def test_graph_replay_pending_buffer_mutation_applied_once(mode):
     assert rep.refused is not None
     assert bufs == [3.0, 4.0, 5.0], f"mode={mode}: buffer values {bufs} != [3.0, 4.0, 5.0]"
     assert outs == [4.0, 5.0, 6.0], f"mode={mode}: outputs {outs} != [4.0, 5.0, 6.0]"
+
+
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+def test_graph_replay_buffer_replacement_addition_and_removal_refused(dev):
+    """Rebinding, adding, or removing registered buffers in forward refuses capture without double execution."""
+    if dev == "cuda" and not _HAS_CUDA:
+        pytest.skip("requires CUDA")
+
+    # 1. Rebinding self.buf = self.buf + x
+    class _RebindBuf(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("buf", torch.ones((4,), device=dev, dtype=torch.float32) * 2.0)
+
+        def forward(self, x):
+            self.buf = self.buf + x
+            return self.buf * 2.0
+
+    mod = _RebindBuf().eval()
+    rep = jt.graph_replay(mod)
+    x = torch.ones((4,), device=dev, dtype=torch.float32)
+    outs, bufs = [], []
+    with torch.no_grad():
+        for _ in range(3):
+            outs.append(float(rep(x)[0].item()))
+            bufs.append(float(mod.buf[0].item()))
+    assert rep.refused is not None
+    assert bufs == [3.0, 4.0, 5.0], f"dev={dev}: bufs={bufs}"
+    assert outs == [6.0, 8.0, 10.0], f"dev={dev}: outs={outs}"
+
+    # 2. Adding a registered buffer during forward
+    class _AddBuf(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def forward(self, x):
+            self.calls += 1
+            self.register_buffer(f"b{self.calls}", x + float(self.calls))
+            return x + float(self.calls)
+
+    mod_add = _AddBuf().eval()
+    rep_add = jt.graph_replay(mod_add)
+    with torch.no_grad():
+        a1 = float(rep_add(x)[0].item())
+        a2 = float(rep_add(x)[0].item())
+    assert rep_add.refused is not None
+    assert [a1, a2] == [2.0, 3.0]
+
+    # 3. Removing a registered buffer during forward
+    class _DelBuf(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("temp", torch.ones((4,), device=dev, dtype=torch.float32))
+
+        def forward(self, x):
+            if "temp" in self._buffers:
+                val = self._buffers.pop("temp")
+                return x + val
+            return x * 2.0
+
+    mod_del = _DelBuf().eval()
+    rep_del = jt.graph_replay(mod_del)
+    with torch.no_grad():
+        d1 = float(rep_del(x)[0].item())
+        d2 = float(rep_del(x)[0].item())
+    assert rep_del.refused is not None
+    assert [d1, d2] == [2.0, 2.0]
+
+    # 4. Read-only pending registered buffer still captures and replays cleanly
+    class _ReadOnlyPendingBuf(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("buf", torch.ones((4,), device=dev, dtype=torch.float32) * 2.0)
+
+        def forward(self, x):
+            return self.buf + x
+
+    mod_ro = _ReadOnlyPendingBuf().eval()
+    rep_ro = jt.graph_replay(mod_ro)
+    with torch.no_grad():
+        for _ in range(3):
+            ro_out = rep_ro(x)
+    assert rep_ro.refused is None
+    assert rep_ro.stats["replayed"] >= 2
+    np.testing.assert_allclose(ro_out.cpu().numpy(), [3.0, 3.0, 3.0, 3.0])
+
+
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+def test_graph_replay_signed_zero_in_frozen_dataclass_and_scalars(dev):
+    """+0.0 and -0.0 produce distinct signatures for both top-level floats and nested frozen dataclasses."""
+    if dev == "cuda" and not _HAS_CUDA:
+        pytest.skip("requires CUDA")
+    import math
+
+    @dataclass(frozen=True)
+    class _InnerZero:
+        bias: float
+
+    @dataclass(frozen=True)
+    class _OuterZero:
+        inner: _InnerZero
+
+    class _SignZeroMod(nn.Module):
+        def forward(self, x, cfg: _OuterZero, direct: float):
+            s1 = math.copysign(1.0, cfg.inner.bias)
+            s2 = math.copysign(10.0, direct)
+            return x + (s1 + s2)
+
+    mod = _SignZeroMod().eval()
+    rep = jt.graph_replay(mod)
+    x = torch.zeros((4,), device=dev, dtype=torch.float32)
+    with torch.no_grad():
+        y_pp = rep(x, _OuterZero(_InnerZero(0.0)), 0.0)
+        y_mp = rep(x, _OuterZero(_InnerZero(-0.0)), 0.0)
+        y_pm = rep(x, _OuterZero(_InnerZero(0.0)), -0.0)
+        y_mm = rep(x, _OuterZero(_InnerZero(-0.0)), -0.0)
+    np.testing.assert_allclose(y_pp.cpu().numpy(), [11.0, 11.0, 11.0, 11.0])
+    np.testing.assert_allclose(y_mp.cpu().numpy(), [9.0, 9.0, 9.0, 9.0])
+    np.testing.assert_allclose(y_pm.cpu().numpy(), [-9.0, -9.0, -9.0, -9.0])
+    np.testing.assert_allclose(y_mm.cpu().numpy(), [-11.0, -11.0, -11.0, -11.0])
 
 
 @pytest.mark.skipif(not _HAS_CUDA, reason="requires CUDA")

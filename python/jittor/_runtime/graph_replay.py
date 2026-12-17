@@ -105,6 +105,7 @@ from contextlib import contextmanager, nullcontext as _nullcontext
 from contextvars import ContextVar
 import copy as _copy
 import dataclasses as _dataclasses
+import struct as _struct
 import sys
 import threading
 import time
@@ -269,6 +270,8 @@ def _spec(value, seen_vars=None, other_out=None):
             seen_vars[key] = len(seen_vars)
         return ("var", type(value), tuple(value.shape), str(value.dtype))
     if value is None or isinstance(value, (int, float, bool, str)):
+        if isinstance(value, float):
+            return ("scalar", type(value).__name__, _struct.pack(">d", float(value)))
         return ("scalar", type(value).__name__, value)
     if type(value) in (tuple, list):
         return (type(value).__name__,) + tuple(_spec(v, seen_vars, other_out) for v in value)
@@ -1524,7 +1527,7 @@ class GraphReplay:
             given_inputs = _input_vars((args, kwargs), [])
             input_versions = [(v.var_ptr, v._saved_storage_version()) for v in given_inputs]
             mod_vars = _module_vars(self._module)
-            mod_versions = [(v.var_ptr, v._saved_storage_version()) for v in mod_vars]
+            mod_versions = [(id(v), v.id, v.var_ptr, v._saved_storage_version()) for v in mod_vars]
             with _capture_barriers() as barriers, _no_auto(), jt.no_grad():
                 result = self._module(*args, **kwargs)
                 _sync_result(result)
@@ -1545,10 +1548,12 @@ class GraphReplay:
                     "argument, which graph replay cannot reproduce")
                 self.stats["rebuilt"] += 1
                 return result
-            if [(v.var_ptr, v._saved_storage_version()) for v in mod_vars] != mod_versions:
+            after_mod_vars = _module_vars(self._module)
+            after_mod_versions = [(id(v), v.id, v.var_ptr, v._saved_storage_version()) for v in after_mod_vars]
+            if after_mod_versions != mod_versions:
                 self._refused = (
-                    "the warm-up performed an in-place storage update on a module "
-                    "parameter or buffer, which graph replay cannot reproduce")
+                    "the warm-up updated a module parameter or buffer, "
+                    "which graph replay cannot reproduce")
                 self.stats["rebuilt"] += 1
                 return result
             cap = self._capture = self._capture_now(args, kwargs)

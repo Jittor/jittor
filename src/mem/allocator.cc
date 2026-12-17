@@ -95,8 +95,8 @@ static inline void setup_allocator_commit(
 }
 
 template <class T>
-Allocator* setup_allocator(Allocator* underlying) {
-    pair<string, Allocator*> key{typeid(T).name(), underlying};
+Allocator* setup_allocator_keyed(const string& key_name, Allocator* underlying) {
+    pair<string, Allocator*> key{key_name, underlying};
     {
         std::lock_guard<std::mutex> guard(allocators_mutex);
         auto iter = allocators.find(key);
@@ -121,6 +121,11 @@ Allocator* setup_allocator(Allocator* underlying) {
     }
     setup_allocator_commit(p, owned, slot_ptr, pending_node);
     return p;
+}
+
+template <class T>
+Allocator* setup_allocator(Allocator* underlying) {
+    return setup_allocator_keyed<T>(typeid(T).name(), underlying);
 }
 
 Allocator* cpu_allocator = setup_allocator<SFRLAllocator>(
@@ -167,7 +172,7 @@ Allocator* get_array_host_allocator() {
     return cpu_allocator;
 }
 
-static Allocator* layered_allocator(Allocator* allocator, bool temp_allocator);
+static Allocator* layered_allocator(Allocator* allocator, bool temp_allocator, const char* key_prefix = "");
 
 static std::mutex pinned_gc_hooks_mutex;
 static vector<void (*)()> pinned_gc_hooks;
@@ -200,7 +205,7 @@ Allocator* get_pinned_host_allocator() {
         Allocator* pageable = backend_raw_allocator(
             {BackendId::Cpu, 0}, BackendMemoryKind::Device);
         if (raw && raw != pageable) {
-            return layered_allocator(raw, false);
+            return layered_allocator(raw, false, "explicit_pinned_host:");
         }
     }
 #endif
@@ -315,31 +320,34 @@ static Allocator* raw_allocator(Device device, bool& temp_allocator) {
 }
 
 // The policy layers the flags ask for, on top of `allocator`.
-static Allocator* layered_allocator(Allocator* allocator, bool temp_allocator) {
+static Allocator* layered_allocator(Allocator* allocator, bool temp_allocator, const char* key_prefix) {
+    auto key_for = [&](const char* type_name) -> string {
+        return (key_prefix && key_prefix[0]) ? (string(key_prefix) + type_name) : string(type_name);
+    };
     if (use_stat_allocator==1) {
         LOGvv << "Using stat_allocator";
-        allocator = setup_allocator<StatAllocator>(allocator);
+        allocator = setup_allocator_keyed<StatAllocator>(key_for(typeid(StatAllocator).name()), allocator);
     }
     if (use_nfef_allocator) {
         LOGvv << "Using use_nfef_allocator";
-        allocator = setup_allocator<NFEFAllocator>(allocator);
-        return setup_allocator<SharedAllocator>(allocator);
+        allocator = setup_allocator_keyed<NFEFAllocator>(key_for(typeid(NFEFAllocator).name()), allocator);
+        return setup_allocator_keyed<SharedAllocator>(key_for(typeid(SharedAllocator).name()), allocator);
     }
     if (temp_allocator && use_temp_allocator) {
         LOGvv << "Using temp_allocator";
-        allocator = setup_allocator<TempAllocator>(allocator);
+        allocator = setup_allocator_keyed<TempAllocator>(key_for(typeid(TempAllocator).name()), allocator);
     } else if (use_sfrl_allocator) {
         LOGvv << "Using sfrl_allocator";
-        allocator = setup_allocator<SFRLAllocator>(allocator);
+        allocator = setup_allocator_keyed<SFRLAllocator>(key_for(typeid(SFRLAllocator).name()), allocator);
     }
     if (use_stat_allocator==2) {
         LOGvv << "Using stat_allocator at last";
-        allocator = setup_allocator<StatAllocator>(allocator);
+        allocator = setup_allocator_keyed<StatAllocator>(key_for(typeid(StatAllocator).name()), allocator);
     }
     // Storage views require shared ownership even when caching is disabled.
     // Keep the selected allocation policy and add only ownership bookkeeping.
     if (!allocator->can_share())
-        allocator = setup_allocator<SharedAllocator>(allocator);
+        allocator = setup_allocator_keyed<SharedAllocator>(key_for(typeid(SharedAllocator).name()), allocator);
     return allocator;
 }
 

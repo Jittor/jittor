@@ -604,6 +604,7 @@ def _install_empty_like(root):
 _DROP = ("device", "requires_grad", "layout", "pin_memory", "memory_format", "out", "non_blocking")
 _EMPTY_PINNED_HOST = getattr(jt.core, "_empty_pinned_host", None)
 _PIN_HOST_TENSOR = getattr(jt.core, "_pin_host_tensor", None)
+_IS_PINNED_HOST_VAR = getattr(jt.core, "_is_pinned_host_var", None)
 _DEFAULT_FLOAT_FACTORIES = {"zeros", "ones", "empty", "rand", "randn", "eye", "linspace"}
 _FRESH_LEAF_FACTORIES = frozenset({
     "empty", "zeros", "ones", "full", "arange", "linspace",
@@ -758,14 +759,6 @@ def _constructor_adapter(name, orig, _accepts_dtype, *args, **kwargs):
                 out = _EMPTY_PINNED_HOST(shape_nv, jt.NanoString(dtype), g.Tensor)
                 if out is not None:
                     out._jittor_torch_ext_mutable = True
-                    if out.numel() > 0 and out._mem_ptr_now:
-                        try:
-                            setattr(out, "_jittor_torch_pinned", (int(out.var_ptr), int(out._mem_ptr_now)))
-                        except (AttributeError, TypeError) as exc:
-                            swallowed(
-                                "torch/installers/factories.py _constructor_adapter: "
-                                "setattr(out, '_jittor_torch_pinned', True)", exc,
-                                "is_pinned() will report False for a pinned empty tensor")
                     return out
     if (name == "empty" and orig is _native_creation.empty and _accepts_dtype
             and args and (len(args) == 1 or all(type(dim) is int for dim in args))
@@ -941,9 +934,8 @@ def _constructor_adapter(name, orig, _accepts_dtype, *args, **kwargs):
         if _requires_grad:
             _torch_register_leaf(out)
     if _pin_memory and (out.placement_backend == 0 or (out.placement_backend < 0 and not jt.flags.use_cuda)):
-        pinned_mark = None
-        if (_PIN_HOST_TENSOR is not None and jt.flags.use_cuda
-                and out.numel() > 0 and not getattr(out, "_jittor_torch_pinned", False)):
+        if (_PIN_HOST_TENSOR is not None and jt.flags.use_cuda and out.numel() > 0
+                and not (_IS_PINNED_HOST_VAR is not None and _IS_PINNED_HOST_VAR(out))):
             pinned = _PIN_HOST_TENSOR(out, g.Tensor)
             if pinned is not None and pinned._mem_ptr_now:
                 pinned._jittor_torch_ext_mutable = True
@@ -952,17 +944,13 @@ def _constructor_adapter(name, orig, _accepts_dtype, *args, **kwargs):
                     pinned.sync(False, False)
                     _torch_register_leaf(pinned)
                 out = pinned
-                if out._mem_ptr_now:
-                    pinned_mark = (int(out.var_ptr), int(out._mem_ptr_now))
         elif not jt.flags.use_cuda and out.numel() > 0:
-            pinned_mark = True
-        if pinned_mark is not None:
             try:
-                setattr(out, "_jittor_torch_pinned", pinned_mark)
+                setattr(out, "_jittor_torch_pinned", True)
             except (AttributeError, TypeError) as exc:
                 swallowed(
                     "torch/installers/factories.py _constructor_adapter: "
-                    "setattr(out, '_jittor_torch_pinned', pinned_mark)", exc,
+                    "setattr(out, '_jittor_torch_pinned', True)", exc,
                     "is_pinned() will report False for a tensor created with pin_memory=True")
     return out
 

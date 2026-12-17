@@ -686,7 +686,7 @@ def _cuda_scalar_sequence(data, Var, device):
                and item.device == source_device and item.dtype == source_dtype for item in data)
 
 
-def tensor(data, dtype=None, device=None, requires_grad=False, **kw):
+def tensor(data, dtype=None, device=None, requires_grad=False, pin_memory=False, **kw):
     g = compatibility_owner(jt)
     Var = g.Var
     meta = _is_meta_device_request(device) or (device is None and in_meta_device_context())
@@ -768,9 +768,30 @@ def tensor(data, dtype=None, device=None, requires_grad=False, **kw):
         # torch.tensor always creates a leaf, including dtype conversion from
         # the float32 host representation needed for bfloat16 construction.
         v = v.detach()
+        if (pin_memory and not meta and v.numel() > 0
+                and (v.placement_backend == 0 or (v.placement_backend < 0 and not jt.flags.use_cuda))):
+            if jt.flags.use_cuda:
+                _pin_fn = getattr(jt.core, "_pin_host_tensor", None)
+                if _pin_fn is not None:
+                    pinned = _pin_fn(v, Var)
+                    if pinned is not None and pinned._mem_ptr_now:
+                        pinned._jittor_torch_ext_mutable = True
+                        if getattr(v, "_torch_0d", False):
+                            pinned._torch_0d = True
+                        v = pinned
+            else:
+                try:
+                    setattr(v, "_jittor_torch_pinned", True)
+                except (AttributeError, TypeError) as exc:
+                    swallowed(
+                        "torch/installers/tensor/__init__.py tensor: "
+                        "setattr(v, '_jittor_torch_pinned', True)", exc,
+                        "is_pinned() will report False for a tensor created with pin_memory=True")
         v.requires_grad_(bool(requires_grad))
         if requires_grad:
             v.requires_grad_(True)
+            if pin_memory and not meta and jt.flags.use_cuda and v.numel() > 0:
+                v.sync(False, False)
             _torch_register_leaf(v)
         if meta:
             v._jittor_torch_meta = True

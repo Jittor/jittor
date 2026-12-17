@@ -362,6 +362,8 @@ int64 total_node_id();
 PyObject* empty_pinned_host(NanoVector shape, NanoString dtype, PyObject* tensor_type);
 // @pyjt(_pin_host_tensor)
 PyObject* pin_host_tensor(PyObject* src_obj, PyObject* tensor_type);
+// @pyjt(_is_pinned_host_var)
+bool is_pinned_host_var(PyObject* var_obj);
 // @pyjt(_cuda_fast_inplace_add)
 bool cuda_fast_inplace_add(PyObject* dst_obj, PyObject* src_obj, double alpha = 1.0);
 // @pyjt(_cuda_fast_inplace_mul_scalar)

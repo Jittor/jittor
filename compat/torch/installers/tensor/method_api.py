@@ -34,6 +34,7 @@ from jittor.backends.cuda.kernels.indexing.index_add_cuda import (
 from jittor._runtime import step_capture as _step_capture
 _CUDA_FAST_COPY = getattr(_owner.jt.core, "_cuda_fast_copy", None)
 _PIN_HOST_TENSOR = getattr(_owner.jt.core, "_pin_host_tensor", None)
+_IS_PINNED_HOST_VAR = getattr(_owner.jt.core, "_is_pinned_host_var", None)
 _CUDA_FAST_INPLACE_ADD = getattr(_owner.jt.core, "_cuda_fast_inplace_add", None)
 _CUDA_FAST_INPLACE_MUL_SCALAR = getattr(_owner.jt.core, "_cuda_fast_inplace_mul_scalar", None)
 _CUDA_FAST_INPLACE_DIV_SCALAR = getattr(_owner.jt.core, "_cuda_fast_inplace_div_scalar", None)
@@ -1992,36 +1993,29 @@ def _stride(self, dim=None):
     return st[dim]
 
 
-#: Set on the host tensor ``pin_memory()`` hands back, and read by
-#: ``is_pinned()``. A plain attribute, so a clone or a slice of a pinned
-#: tensor is not itself pinned -- which is also torch's answer.
+#: CPU-only fallback marker set when CUDA is unavailable; under CUDA,
+#: ``is_pinned()`` queries the physical pinned host allocator directly.
 _PINNED_ATTRIBUTE = "_jittor_torch_pinned"
 
 
 def _is_pinned(self, device=None):
+    """torch.Tensor.is_pinned -- is this tensor backed by pinned host memory?
+
+    When CUDA is enabled, inspects the underlying storage allocator directly
+    (including zero-copy views/slices/detaches sharing that storage) so physical
+    page-locked residency and ``is_pinned()`` always agree. On CPU-only builds
+    without CUDA, falls back to ``_PINNED_ATTRIBUTE``.
+    """
     if getattr(self, "_torch_wrapper_meta", None) is not None:
         from ...wrapper_subclass import _w_is_pinned
         return _w_is_pinned(self, device=device)
-    """torch.Tensor.is_pinned -- did ``pin_memory()`` produce this tensor?
-
-    It used to be ``return False`` unconditionally, next to a ``pin_memory()``
-    that returned ``self``. So the pair contradicted each other on the one
-    invariant every caller checks: ``x.pin_memory().is_pinned()`` was False,
-    and a staging loop that pins once and asserts it reported that pinning had
-    silently failed. The buffer is host memory but not page-locked (jittor has
-    no page-locked allocator), which is what the fidelity record says; the
-    predicate now at least agrees with the method next to it.
-    """
-    if self.numel() == 0 or self.placement_backend != 0:
+    if self.numel() == 0:
         return False
-    mark = getattr(self, _PINNED_ATTRIBUTE, None)
-    if not mark:
+    if _owner.jt.flags.use_cuda and _IS_PINNED_HOST_VAR is not None:
+        return bool(_IS_PINNED_HOST_VAR(self))
+    if self.placement_backend != 0:
         return False
-    if _owner.jt.flags.use_cuda:
-        return (isinstance(mark, tuple)
-                and self._mem_ptr_now != 0
-                and mark == (int(self.var_ptr), int(self._mem_ptr_now)))
-    return True
+    return bool(getattr(self, _PINNED_ATTRIBUTE, False))
 
 
 class _PinHostCopy(_owner.jt.Function):
@@ -2040,26 +2034,17 @@ class _PinHostCopy(_owner.jt.Function):
 
 
 def _pin_memory(self, device=None):
+    """torch.Tensor.pin_memory -- copy to page-locked host storage on CUDA.
+
+    When CUDA is enabled, allocates page-locked host storage via the dedicated
+    pinned host allocator (preserving non-broadcast strides and autograd when
+    ``requires_grad`` is active) so ``non_blocking=True`` H2D transfers overlap
+    asynchronously. Already-pinned tensors and their views are returned as-is.
+    When CUDA is disabled, returns an independent host-resident copy.
+    """
     if getattr(self, "_torch_wrapper_meta", None) is not None:
         from ...wrapper_subclass import _w_pin_memory
         return _w_pin_memory(self, device=device)
-    """torch.Tensor.pin_memory -- a host copy, not a page-locked one.
-
-    Two things used to be wrong rather than merely approximate:
-
-    * it returned ``self``, so ``x.pin_memory()`` on a **CUDA** tensor handed
-      back the CUDA tensor and called it host memory. torch raises there
-      ("only dense CPU tensors can be pinned"), and code that pins a staging
-      buffer and then DMAs into it was quietly given device memory;
-    * the result was the same object as the source, so writing into the
-      "pinned" copy wrote into the tensor it was copied from.
-
-    Now it always returns an independent **host-resident** copy, and
-    ``is_pinned()`` agrees with it. That copy is not page-locked, so a
-    ``non_blocking`` host-to-device transfer out of it is still synchronous --
-    the semantics callers read (host residency, ``is_pinned()``, independence)
-    hold; the overlap does not. Registered APPROXIMATE with that wording.
-    """
     if _is_cuda(self):
         # torch refuses here ("only dense CPU tensors can be pinned"), but it
         # can afford to: in torch the tensor a caller pins is already on the
@@ -2100,13 +2085,6 @@ def _pin_memory(self, device=None):
             pinned._jittor_torch_ext_mutable = True
             if getattr(self, "_torch_0d", False):
                 pinned._torch_0d = True
-            try:
-                setattr(pinned, _PINNED_ATTRIBUTE, (int(pinned.var_ptr), int(pinned._mem_ptr_now)))
-            except (AttributeError, TypeError) as exc:
-                _owner.swallowed(
-                    "torch/installers/tensor/method_api.py _pin_memory: "
-                    "setattr(pinned, _PINNED_ATTRIBUTE, handle)", exc,
-                    "is_pinned() will report False for a tensor pin_memory() produced")
             return pinned
     dense = tuple(_dense_strides(shape)) if shape else ()
     has_non_dense_strides = bool(shape) and strides != dense
