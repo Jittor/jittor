@@ -627,3 +627,49 @@ def test_prepared_bf16_projection_input_contract_and_replay(outputs):
         with pytest.raises(RuntimeError, match="weight changed"):
             replay(x)
         replay.invalidate()
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("lanes,width", [(16, 2560), (32, 9216)])
+def test_prepared_bf16_single_row_fp32_tree(lanes, width):
+    require_cuda()
+    from jittor.kernels import prepare_bf16_linear
+
+    if not jt.flags.cuda_archs or min(jt.flags.cuda_archs) < 80:
+        pytest.skip("BF16 tensor cores require SM80 or newer")
+    rng = np.random.default_rng(1417)
+    # A BF16 product is exact in FP32 over these exponent ranges. Add
+    # sequentially within each lane, then reduce by descending stride.
+    def bf16_values(size):
+        bits = rng.integers(108 << 7, 124 << 7, size=size, dtype=np.uint16)
+        bits |= rng.integers(0, 2, size=size, dtype=np.uint16) << 15
+        return (bits.astype(np.uint32) << 16).view(np.float32)
+
+    matrix = bf16_values((2048, width))
+    matrix[8::24, 90] = 1.0
+    matrix[16::24, 34] = 0.0
+    with torch.inference_mode(), jt.flag_scope(use_cuda=1, auto_graph_replay=0, backend_fallback="error"):
+        weight = torch.tensor(matrix, dtype=torch.bfloat16, device="cuda")
+        for bad in (True, 8, 32.0, 64):
+            with pytest.raises(ValueError, match="vector_lanes"):
+                prepare_bf16_linear(weight, vector_lanes=bad)
+        op = prepare_bf16_linear(weight, vector_lanes=lanes)
+        assert op.extra_bytes > 0
+        replay = jt.capture_step(lambda inp: op(inp))
+        for _ in range(6):
+            row = bf16_values((1, width))
+            sums = np.zeros((matrix.shape[0], lanes), dtype=np.float32)
+            for i in range(0, width, lanes):
+                sums += matrix[:, i:i+lanes] * row[:, i:i+lanes]
+            while sums.shape[1] > 1:
+                left, right = np.split(sums, 2, axis=1)
+                sums = left + right
+            # Round FP32 to nearest BF16, ties to even, independently.
+            bits = sums.T.copy().view(np.uint32)
+            expected = ((bits + 0x7fff + ((bits >> 16) & 1)) & 0xffff0000).view(np.float32)
+            values = torch.tensor(row, dtype=weight.dtype, device="cuda")
+            output = replay(values)
+            assert output.is_cuda and output.dtype == weight.dtype
+            np.testing.assert_array_equal(output.float().cpu().numpy(), expected)
+        assert replay.stats["graph"] > 0
+        replay.invalidate()

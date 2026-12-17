@@ -208,22 +208,25 @@ def cublas_linear(x, weight):
     return project(x, weight)
 
 
-def prepare_bf16_linear(weight):
+def prepare_bf16_linear(weight, *, vector_lanes=None):
     """Prepare a read-only (out, inner) BF16 CUDA weight for repeated inference.
 
     Both dimensions must be positive, with out divisible by 8 and inner by
     128. Call under no_grad with contiguous, pair-aligned matrices on SM80+.
     The callable computes x @ weight.T. For 2..8 rows, at least 2048
     outputs and min(out, inner) <= 4096, it uses a packed layout with a
-    single FP32 tensor-core reduction. Other shapes use cuBLAS. All weight
-    bits are preserved. Vendor kernels can use other reduction orders.
+    single FP32 tensor-core reduction. For one row, setting vector_lanes
+    to 16 or 32 selects that many interleaved FP32 sums followed by a
+    halving tree. The default (None) and other shapes use cuBLAS. All
+    weight bits are preserved. Vendor kernels may use other reduction
+    orders. Select a lane count only after verifying the target workload.
     The extra_bytes property reports the additional storage, which is zero
     for ineligible weights. The original matrix supplies outliers. Rebuild
     the callable after weight changes, including external storage writes.
     """
     from jittor.backends.cuda.kernels.cublas.prepared_linear import PreparedBF16Linear
 
-    return PreparedBF16Linear(weight)
+    return PreparedBF16Linear(weight, vector_lanes=vector_lanes)
 
 
 def tilelang_call(kernel, *args):

@@ -1,9 +1,9 @@
-"""Read-only BF16 CUDA projections for two to eight input rows.
+"""Read-only BF16 CUDA projections for one to eight input rows.
 
 One warp owns eight output columns. It streams weights in tensor-core
 fragment order, restoring the original BF16 bits before each MMA. A group of
 eight rows with any unencodable value reads the original matrix instead.
-The original weight handles GEMV and larger batches through cuBLAS.
+GEMV may select an explicit reduction order. Other shapes use cuBLAS.
 """
 import jittor as jt
 from jittor._core.dtypes import dtype_name
@@ -71,7 +71,14 @@ __global__ static void project_bf16(const unsigned* __restrict__ x,
     const int lane = threadIdx.x, g = blockIdx.x, row = lane/4;
     const unsigned* in = x + (row < batch ? row : 0)*(k/2) + (lane&3);
     const unsigned flags = p[(n/8)*(k/128)*416 + g];
+    #if VECTOR_LANES
+    // Four physical lanes share an output. Each owns two adjacent
+    // products out of every eight, with one FP32 sum per logical lane.
+    constexpr int C = VECTOR_LANES / 4;
+    float sums[C] = {};
+    #else
     float lo = 0.f, hi = 0.f;
+    #endif
     #pragma unroll UNROLL_FACTOR
     for (int z = 0; z < k/128; ++z) {
         unsigned a[16];
@@ -99,6 +106,16 @@ __global__ static void project_bf16(const unsigned* __restrict__ x,
                             : (((v & 0x07ff07ffu) + 0x36003600u) | ((v << 4) & 0x80008000u));
             }
         }
+        #if VECTOR_LANES
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            unsigned xv = __ldg(in + z*64 + 4*i);
+            float x0 = __uint_as_float(xv << 16), x1 = __uint_as_float(xv & 0xffff0000u);
+            float w0 = __uint_as_float(a[i] << 16), w1 = __uint_as_float(a[i] & 0xffff0000u);
+            sums[(2*i)%C] = __fmaf_rn(x0, w0, sums[(2*i)%C]);
+            sums[(2*i+1)%C] = __fmaf_rn(x1, w1, sums[(2*i+1)%C]);
+        }
+        #else
         // Accumulate in increasing K order. The bottom eight rows of A
         // are zero. Do not split the reduction across independent warps.
         #pragma unroll
@@ -111,12 +128,35 @@ __global__ static void project_bf16(const unsigned* __restrict__ x,
                          : "+f"(lo), "+f"(hi), "+f"(pad0), "+f"(pad1)
                          : "r"(x0), "r"(x1), "r"(0u), "r"(a[2*i]), "r"(a[2*i+1]));
         }
+        #endif
     }
+    #if VECTOR_LANES
+    // Halve the logical stride at every level. Strides >= 8 are local.
+    // Strides 4 and 2 exchange pairs within each group of four lanes.
+    #pragma unroll
+    for (int dist = C/2; dist > 1; dist >>= 1) {
+        #pragma unroll
+        for (int i = 0; i < dist; ++i)
+            sums[i] = __fadd_rn(sums[i], sums[i+dist]);
+    }
+    #pragma unroll
+    for (int dist = 2; dist > 0; dist >>= 1) {
+        sums[0] = __fadd_rn(sums[0], __shfl_down_sync(0xffffffffu, sums[0], dist, 4));
+        sums[1] = __fadd_rn(sums[1], __shfl_down_sync(0xffffffffu, sums[1], dist, 4));
+    }
+    if ((lane & 3) == 0) {
+        unsigned short word;
+        float value = __fadd_rn(sums[0], sums[1]);
+        asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(word) : "f"(value));
+        reinterpret_cast<unsigned short*>(y)[g*8 + row] = word;
+    }
+    #else
     if (row < batch) {
         unsigned result;
         asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(result) : "f"(hi), "f"(lo));
         y[row*(n/2) + g*4 + (lane&3)] = result;
     }
+    #endif
 }
 project_bf16<<<in1_shape0/8, 32>>>((const unsigned*)in0_p, (const unsigned*)in1_p,
                                    (const unsigned*)in2_p, (unsigned*)out0_p,
@@ -142,7 +182,10 @@ def _check_matrix(value, device):
 class PreparedBF16Linear:
     """A version-guarded inference projection with an extra read-only layout."""
 
-    def __init__(self, weight):
+    def __init__(self, weight, *, vector_lanes=None):
+        if vector_lanes is not None and (type(vector_lanes) is not int or vector_lanes not in (16, 32)):
+            raise ValueError("vector_lanes must be None, 16 or 32")
+        self._vector = None
         if not jt.flags.use_cuda or not jt.has_cuda:
             raise ValueError("Prepared BF16 projection requires CUDA")
         self.device = jt.current_device()
@@ -164,8 +207,11 @@ class PreparedBF16Linear:
         self._layout = jt.code([n*k//32*13 + n//8], jt.int32, [weight], cuda_src=_PACK)
         self._layout.sync(True, False)
         self._stamp = self._version()
-        self._src = _PROJECT.replace("LONG_REDUCTION", "true" if k > 31*128 else "false")
-        self._src = self._src.replace("UNROLL_FACTOR", "1" if k > 31*128 else "4")
+        source = _PROJECT.replace("LONG_REDUCTION", "true" if k > 31*128 else "false")
+        self._src = source.replace("VECTOR_LANES", "0").replace("UNROLL_FACTOR", "1" if k > 31*128 else "4")
+        if vector_lanes is not None:
+            vector = source.replace("VECTOR_LANES", str(vector_lanes))
+            self._vector = vector.replace("UNROLL_FACTOR", "1")
 
     @property
     def extra_bytes(self):
@@ -182,8 +228,8 @@ class PreparedBF16Linear:
         if self._stamp != self._version():
             raise RuntimeError("Prepared BF16 weight changed, prepare it again")
         step_capture.guard(self._version)
-        # Single-row cuBLAS GEMV has a different FP32 reduction order.
-        # Keep that path even when a captured batch shrinks to one row.
-        if self._layout is None or not 2 <= x.shape[0] <= 8:
+        rows = x.shape[0]
+        if self._layout is None or rows > 8 or (rows == 1 and self._vector is None):
             return project(x, self._weight)
-        return jt.code([x.shape[0], n], x.dtype, [x, self._weight, self._layout], cuda_src=self._src)
+        return jt.code([rows, n], x.dtype, [x, self._weight, self._layout],
+                       cuda_src=self._vector if rows == 1 else self._src)
