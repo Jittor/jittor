@@ -230,14 +230,17 @@ ArrayOp::ArrayOp(PyObject* obj) {
     #ifdef HAS_ACCELERATOR
     // Fused scalar values are emitted inside generated kernels on both backends.
     const bool device_array = construction_target_backend() != BackendId::Cpu;
+    const int target_dev = output->placement.explicit_backend
+        ? output->placement.device.index : output->device_id;
     if (device_array && output->flag(VarFlags::_force_fuse))
         set_flag(OpFlags::_cuda, 1);
     // The output's graph edges are not installed during construction. Use
     // the construction placement, not the ambient flag or graph placement.
-    if (device_array && !save_mem && !use_pinned_host_memory()) {
+    if (device_array && !save_mem && !use_pinned_host_memory()
+            && !output->flag(VarFlags::_force_fuse)) {
         set_flag(OpFlags::_cpu, 0);
         set_flag(OpFlags::_cuda, 1);
-        if (!output->flag(VarFlags::_force_fuse)) {
+        if (target_dev == cuda_dual_device_allocator.device()) {
             // free prev allocation first
             event_queue.flush();
             // alloc new allocation

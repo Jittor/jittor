@@ -111,7 +111,7 @@ struct Op : Node {
     void prepare_fragment_on(JK& key, BackendId backend);
     void optimize_generated_source(string& source);
     bool uses_int64_index();
-    void prepare_codegen_key(JK& key);
+    void prepare_codegen_key(JK& key, bool fused_member=false);
     void prepare_execution(JK& key);
     void execute_prepared(JK& key);
     // The two above for a caller that has `execution_backend()` in hand: the
@@ -155,7 +155,7 @@ struct Op : Node {
 
     string name_ex() const;
     string get_jit_key(JK& jk);
-    vector<pair<string,string>> get_jit_define();
+    vector<pair<string,string>> get_jit_define(bool fused_member=false);
     string get_hash_name();
 };
 
