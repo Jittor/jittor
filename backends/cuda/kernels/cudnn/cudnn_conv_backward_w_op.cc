@@ -281,7 +281,7 @@ void CudnnConvBackwardWOp::jit_run() {
         auto status = cudnnGetConvolutionBackwardFilterWorkspaceSize(
             handle_, cudnnIdesc, cudnnOdesc, cudnnConvDesc, cudnnFdesc, winograd, &bytes);
         const bool wino_fits = (status == CUDNN_STATUS_SUCCESS
-            && bytes <= mem_info.total_cuda_ram * max_workspace_ratio);
+            && bytes <= (size_t)cudnn_workspace_limit());
         if (prefer_winograd || (bench_entry && bench_entry->prefer_legacy_winograd == 1)) {
             if (wino_fits) {
                 status = run(winograd, bytes);
@@ -384,7 +384,7 @@ void CudnnConvBackwardWOp::jit_run() {
                 size_t sz;
                 cudnnStatus_t ret = cudnnGetConvolutionBackwardFilterWorkspaceSize(handle_, cudnnIdesc, cudnnOdesc, cudnnConvDesc, cudnnFdesc, algos[i], &sz);
                 // continue if use too much workspace
-                if (sz > mem_info.total_cuda_ram * max_workspace_ratio) continue;
+                if (sz > (size_t)cudnn_workspace_limit()) continue;
                 if (CUDNN_STATUS_SUCCESS == ret && sz > max_ws_size) max_ws_size = sz;
             } 
             CudnnWorkspace search_ws(max_ws_size);

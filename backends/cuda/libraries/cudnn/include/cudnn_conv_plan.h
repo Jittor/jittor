@@ -262,7 +262,7 @@ inline void build(const ConvPlanRequest& r, ConvPlanEntry& e, void* x, void* w, 
     graph.finalize();
     if (!graph.ok) return;
 
-    int64 limit = (int64)(mem_info.total_cuda_ram * max_workspace_ratio);
+    int64 limit = cudnn_workspace_limit();
     cudnnBackendHeurMode_t modes[] = {CUDNN_HEUR_MODE_B, CUDNN_HEUR_MODE_A, CUDNN_HEUR_MODE_FALLBACK};
     struct Candidate { cudnnBackendDescriptor_t plan; int64 ws; };
     std::vector<Candidate> candidates;

@@ -310,7 +310,7 @@ void CudnnConvOp::jit_run() {
                     cudnnOdesc, algos[i], &sz);
                 if (ret != CUDNN_STATUS_SUCCESS) continue;
                 // continue if use too much workspace
-                if (sz > mem_info.total_cuda_ram * max_workspace_ratio) continue;
+                if (sz > (size_t)cudnn_workspace_limit()) continue;
                 if (sz > max_ws_size) max_ws_size = sz;
             } 
             CudnnWorkspace search_ws(max_ws_size);

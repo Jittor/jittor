@@ -25,6 +25,7 @@ int cudnn_benchmark = -1;
 struct CudnnDeviceState {
     int device;
     cudnnHandle_t handle = nullptr;
+    int64 total_ram = 0;
     uint64 binds = 0, plan_destroys = 0;
     ConvAlgoCache<cudnnConvolutionFwdAlgo_t> fwd;
     ConvAlgoCache<cudnnConvolutionBwdDataAlgo_t> bwdx;
@@ -60,6 +61,19 @@ static void cudnn_switch_device(int device) {
         // `cudaStreamPerThread` does not synchronise with the legacy stream,
         // so a handle left on the default would race with no error.
         checkCudaErrors(cudnnSetStream(state.handle, cudaStreamPerThread));
+        if (state.total_ram <= 0) {
+            size_t free_bytes = 0, total_bytes = 0;
+            if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess && total_bytes > 0) {
+                state.total_ram = static_cast<int64>(total_bytes);
+            } else {
+                cudaGetLastError();
+                cudaDeviceProp prop{};
+                if (cudaGetDeviceProperties(&prop, device) == cudaSuccess && prop.totalGlobalMem > 0)
+                    state.total_ram = static_cast<int64>(prop.totalGlobalMem);
+                else
+                    cudaGetLastError();
+            }
+        }
         LOGv << "cudnnCreate finished for device" << device;
     }
     cudnn_handle = state.handle;
@@ -155,6 +169,23 @@ void set_max_workspace_ratio(float64 ratio) { max_workspace_ratio = ratio; }
 void set_benchmark(int enabled) { cudnn_benchmark = enabled < 0 ? -1 : (enabled ? 1 : 0); }
 int get_benchmark() { return cudnn_benchmark; }
 bool cudnn_capture_benchmark_enabled() { return keep_graph == 2 && runtime_flag_no_grad(); }
+
+int64 cudnn_workspace_limit() {
+    if (max_workspace_ratio <= 0.0f) return 0;
+    int device = current_device();
+    auto& state = cudnn_state(device);
+    if (state.total_ram <= 0) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, device) == cudaSuccess && prop.totalGlobalMem > 0) {
+            state.total_ram = static_cast<int64>(prop.totalGlobalMem);
+        } else {
+            cudaGetLastError();
+            if (mem_info.total_cuda_ram > 0) state.total_ram = mem_info.total_cuda_ram;
+        }
+    }
+    if (state.total_ram <= 0) return 0;
+    return static_cast<int64>(static_cast<double>(state.total_ram) * static_cast<double>(max_workspace_ratio));
+}
 
 void cudnn_shutdown() {
     cudnn_devices.clear();

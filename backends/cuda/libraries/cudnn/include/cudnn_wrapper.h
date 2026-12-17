@@ -48,6 +48,9 @@ int get_benchmark();
 // Whether inference CUDA-graph capture allows deterministic plan benchmarking.
 bool cudnn_capture_benchmark_enabled();
 
+// Maximum workspace in bytes allowed for the current device given max_workspace_ratio.
+int64 cudnn_workspace_limit();
+
 // Shared by 2-D/3-D kernels, but owned separately for each device.
 ConvAlgoCache<cudnnConvolutionFwdAlgo_t>& cudnn_fwd_algo_cache();
 ConvAlgoCache<cudnnConvolutionBwdDataAlgo_t>& cudnn_bwdx_algo_cache();
