@@ -774,12 +774,20 @@ PyObject* eager_copy_call(PyObject* self, PyObject* const* args, Py_ssize_t n, P
         if (PyUnicode_CheckExact(kw) && PyUnicode_CompareWithASCIIString(kw, "non_blocking") == 0)
             copy_args_ok = true;
     }
+    bool non_blocking = false;
+    if (copy_args_ok && (n == 2 || (n == 1 && keywords))) {
+        if (!PyBool_Check(args[1])) {
+            copy_args_ok = false;
+        } else {
+            non_blocking = (args[1] == Py_True);
+        }
+    }
     if (copy_args_ok
             && Py_TYPE(self) == reinterpret_cast<PyTypeObject*>(eager_tensor_type)
             && !graph_replay_stack_active()) {
         try {
             GraphEntryScope entry{true};
-            if (cuda_fast_copy_impl(self, args[0])) {
+            if (cuda_fast_copy_impl(self, args[0], non_blocking)) {
                 Py_INCREF(self);
                 return self;
             }
@@ -1520,7 +1528,7 @@ bool try_ordered_unaliased_inplace(PyObject* self, PyObject* value) {
     if (a->allocator != get_allocator(Device{BackendId::Cuda, a->device_id}, false))
         return false;
     Op* update = b->input();
-    if (!update) return false;
+    if (!update || !update->saved_storage_versions.empty()) return false;
     bool ok_update = update->is_op(op_ids::binary())
         || (update->is_op(op_ids::setitem())
             && !update->_inputs.empty() && update->inputs().front() == a);
@@ -1640,7 +1648,6 @@ bool try_defer_unaliased_inplace(PyObject* self, PyObject* value, bool fresh_res
             || version->externally_visible.load(std::memory_order_relaxed))) return false;
     if (a->autograd_alias && (a->autograd_alias.use_count() != 1
             || a->autograd_alias->version.use_count() != 1)) return false;
-    if (!version) version = a->storage_version_token();
     if (fresh_result) {
         target->assign(replacement);
     } else {
@@ -1649,7 +1656,11 @@ bool try_defer_unaliased_inplace(PyObject* self, PyObject* value, bool fresh_res
         VarHolder copied(make_copy(b));
         target->assign(&copied);
     }
-    target->var->set_storage_version(move(version));
+    a->set_storage_version({});
+    a->autograd_alias.reset();
+    if (version) {
+        target->var->set_storage_version(move(version));
+    }
     return true;
 }
 

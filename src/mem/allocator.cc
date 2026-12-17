@@ -167,6 +167,46 @@ Allocator* get_array_host_allocator() {
     return cpu_allocator;
 }
 
+static Allocator* layered_allocator(Allocator* allocator, bool temp_allocator);
+
+static std::mutex pinned_gc_hooks_mutex;
+static vector<void (*)()> pinned_gc_hooks;
+
+void register_pinned_gc_hook(void (*cb)()) {
+    if (!cb) return;
+    std::lock_guard<std::mutex> lock(pinned_gc_hooks_mutex);
+    for (auto existing : pinned_gc_hooks) {
+        if (existing == cb) return;
+    }
+    pinned_gc_hooks.push_back(cb);
+}
+
+static void run_pinned_gc_hooks() {
+    vector<void (*)()> hooks;
+    {
+        std::lock_guard<std::mutex> lock(pinned_gc_hooks_mutex);
+        hooks = pinned_gc_hooks;
+    }
+    for (auto cb : hooks) cb();
+}
+
+Allocator* get_pinned_host_allocator() {
+#ifdef HAS_ACCELERATOR
+    if (use_cuda_host_allocator && runtime_use_cuda()
+            && accelerator_backend_id() == BackendId::Cuda
+            && backend_ops(BackendId::Cuda).device_count() > 0) {
+        Allocator* raw = backend_raw_allocator(
+            {BackendId::Cpu, 0}, BackendMemoryKind::Pinned);
+        Allocator* pageable = backend_raw_allocator(
+            {BackendId::Cpu, 0}, BackendMemoryKind::Device);
+        if (raw && raw != pageable) {
+            return layered_allocator(raw, false);
+        }
+    }
+#endif
+    return nullptr;
+}
+
 vector<Allocation>* capture_held_frees = nullptr;
 std::atomic<bool> capture_hold_active{false};
 static std::mutex capture_held_mutex;
@@ -341,6 +381,7 @@ Allocator* get_regular_allocator(Device device, bool temp_allocator) {
 }
 
 static void collect_allocators(bool device_only) {
+    run_pinned_gc_hooks();
     // After the batch on the worker thread, if any (runtime/async_exec.h): it
     // allocates and frees as it goes.
     async_exec_wait();

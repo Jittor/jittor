@@ -131,6 +131,8 @@ _CHECK_FAST_GRAPH_REPLAY_AUTO = getattr(_core, "_check_fast_graph_replay_auto", 
 _TRY_FAST_GRAPH_REPLAY = getattr(_core, "_try_fast_graph_replay", None)
 #: Cached non-blocking flush for pending post-replay ops.
 _FLUSH_PENDING_NON_KEPT = getattr(_core, "_flush_pending_non_kept", None)
+#: Monotonic node-id counter for identifying capture-local intermediates.
+_TOTAL_NODE_ID = getattr(_core, "_total_node_id", None)
 
 
 #: Ops whose output depends on more than their inputs. A captured graph
@@ -150,15 +152,25 @@ def graph_replay_barrier(reason):
             reasons.append(str(reason))
 
 
+def capture_barrier_entry_id():
+    """Return the node-id floor for the active barrier scope, or None."""
+    ids = getattr(_capture_state, "entry_ids", ())
+    return ids[-1] if ids else None
+
+
 @contextmanager
 def _capture_barriers():
     previous = getattr(_capture_state, "stack", ())
+    prev_ids = getattr(_capture_state, "entry_ids", ())
     reasons = []
+    entry_id = _TOTAL_NODE_ID() if _TOTAL_NODE_ID is not None else None
     _capture_state.stack = previous + (reasons,)
+    _capture_state.entry_ids = prev_ids + (entry_id,)
     try:
         yield reasons
     finally:
         _capture_state.stack = previous
+        _capture_state.entry_ids = prev_ids
 
 
 class _no_auto:
@@ -197,6 +209,37 @@ class _Unreplayable(Exception):
     """A module result the capture cannot hand back; the message says why."""
 
 
+import dataclasses as _dataclasses
+
+_MISSING_FIELD = object()
+_FROZEN_DC_MAX_DEPTH = 16
+
+
+def _is_frozen_scalar_or_value(value, depth):
+    if value is None or type(value) in (int, float, bool, str):
+        return True
+    if depth >= _FROZEN_DC_MAX_DEPTH:
+        return False
+    if type(value) is tuple:
+        return all(_is_frozen_scalar_or_value(x, depth + 1) for x in value)
+    return _is_frozen_value_dataclass(value, depth + 1)
+
+
+def _is_frozen_value_dataclass(value, _depth=0):
+    if _depth >= _FROZEN_DC_MAX_DEPTH or isinstance(value, jt.Var):
+        return False
+    cls = type(value)
+    params = getattr(cls, "__dataclass_params__", None)
+    if params is None or not getattr(params, "frozen", False):
+        return False
+    for f in _dataclasses.fields(cls):
+        fv = getattr(value, f.name, _MISSING_FIELD)
+        if fv is _MISSING_FIELD:
+            return False
+        if not _is_frozen_scalar_or_value(fv, _depth + 1):
+            return False
+    return True
+
 def _spec(value, seen_vars=None):
     """What has to match for a captured graph to still answer for `value`."""
     if isinstance(value, jt.Var):
@@ -213,6 +256,8 @@ def _spec(value, seen_vars=None):
         return (type(value).__name__,) + tuple(_spec(v, seen_vars) for v in value)
     if type(value) is dict:
         return ("dict",) + tuple((k, _spec(v, seen_vars)) for k, v in value.items())
+    if _is_frozen_value_dataclass(value):
+        return ("frozen_dc", type(value), tuple((f.name, _spec(getattr(value, f.name), seen_vars)) for f in _dataclasses.fields(type(value))))
     return ("other", type(value).__name__, id(value))
 
 
@@ -1443,6 +1488,8 @@ class GraphReplay:
             argument_state = (_signature(args, kwargs), _host_state((args, kwargs)))
             given_inputs = _input_vars((args, kwargs), [])
             input_versions = [(v.var_ptr, v._saved_storage_version()) for v in given_inputs]
+            mod_vars = [v for v in _module_vars(self._module) if v._mem_ptr_now]
+            mod_versions = [(v.var_ptr, v._saved_storage_version()) for v in mod_vars]
             with _capture_barriers() as barriers, _no_auto(), jt.no_grad():
                 result = self._module(*args, **kwargs)
                 _sync_result(result)
@@ -1461,6 +1508,12 @@ class GraphReplay:
                 self._refused = (
                     "the warm-up performed an in-place storage update on a tensor "
                     "argument, which graph replay cannot reproduce")
+                self.stats["rebuilt"] += 1
+                return result
+            if [(v.var_ptr, v._saved_storage_version()) for v in mod_vars] != mod_versions:
+                self._refused = (
+                    "the warm-up performed an in-place storage update on a module "
+                    "parameter or buffer, which graph replay cannot reproduce")
                 self.stats["rebuilt"] += 1
                 return result
             cap = self._capture = self._capture_now(args, kwargs)
@@ -1827,6 +1880,8 @@ def _auto_inputs(value, found, objects):
         return sum(_auto_inputs(v, found, objects) for v in value)
     if kind is dict:
         return sum(_auto_inputs(v, found, objects) for v in value.values())
+    if _is_frozen_value_dataclass(value):
+        return 0
     objects.append(value)
     return 0
 

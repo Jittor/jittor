@@ -1,10 +1,15 @@
 #include "bindings/pyjt/fast/py_fast_internal.h"
 #include "ops/binary_op.h"
 #include "runtime/backend.h"
+#include "runtime/cuda_streams.h"
 #include "ops/composite/code_source.h"
+#include <deque>
+#include <limits>
 #include <map>
+#include <mutex>
 
 namespace jittor {
+EXTERN_LIB void register_cleanup_callback(void (*cb)());
 using namespace compat_fast_detail;
 
 PyObject* cuda_eager_unary(PyObject* x, int op_id, double p0, double p1, int flags) {
@@ -1057,6 +1062,16 @@ static bool resolve_cuda_mutable_dst(PyObject* dst_obj, MutableCudaDst& out) {
     size_t dst_allocation = 0;
     Op* allowed_base_out_op = nullptr;
 
+    if (!dst->is_finished() && !dst->mem_ptr && dst->input()
+            && dst->input()->is_op(op_ids::empty())
+            && dst->_outputs.empty() && !dst->share_src && !dst->share_next
+            && !dst->capture_owners && !dst_holder->view && !dst_holder->views) {
+        dst_holder->sync(false, false);
+        dst = dst_holder->var;
+        if (!dst || dst->num <= 0 || !dst->is_contiguous()
+                || dst->flag(VarFlags::_kept) || dst->flag(VarFlags::_execution_failed))
+            return false;
+    }
     if (dst->mem_ptr && dst->is_finished()) {
         if (!dst->allocator || !dst->allocator->is_cuda()) return false;
         dst_root = dst;
@@ -1285,19 +1300,425 @@ static bool resolve_cuda_readable_src(
 }
 #endif
 
-bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+struct ReadyHostSrc {
+    const void* ptr = nullptr;
+    void* base_ptr = nullptr;
+    Allocator* alloc = nullptr;
+    size_t allocation = 0;
+    size_t alloc_size = 0;
+    size_t alloc_offset = 0;
+    NanoString dtype;
+};
+
+struct InflightH2DEntry {
+    Allocation host_src;
+    BackendEvent done{};
+    int dev_id = 0;
+};
+
+static std::mutex h2d_inflight_mutex;
+static std::deque<InflightH2DEntry> h2d_inflight;
+static vector<vector<BackendEvent>> h2d_event_pool;
+static std::once_flag h2d_hooks_once;
+
+static void drain_h2d_inflight(bool wait_all) {
+    const auto& ops = backend_ops(BackendId::Cuda);
+    vector<Allocation> to_free;
+    vector<BackendEvent> to_destroy;
+    {
+        std::lock_guard<std::mutex> lock(h2d_inflight_mutex);
+        while (!h2d_inflight.empty()) {
+            auto& front = h2d_inflight.front();
+            if (!wait_all) {
+                if (!ops.event_query || !ops.event_query(front.done)) break;
+            } else if (ops.event_synchronize) {
+                try {
+                    ops.event_synchronize(front.done);
+                } catch (...) {}
+            }
+            if (wait_all) {
+                to_destroy.push_back(front.done);
+            } else {
+                if (front.dev_id >= 0) {
+                    if ((int)h2d_event_pool.size() <= front.dev_id)
+                        h2d_event_pool.resize(front.dev_id + 1);
+                    h2d_event_pool[front.dev_id].push_back(front.done);
+                } else {
+                    to_destroy.push_back(front.done);
+                }
+            }
+            to_free.push_back(std::move(front.host_src));
+            h2d_inflight.pop_front();
+        }
+        if (wait_all) {
+            for (auto& pool : h2d_event_pool) {
+                for (auto& evt : pool) to_destroy.push_back(evt);
+                pool.clear();
+            }
+            h2d_event_pool.clear();
+        }
+    }
+    // Release Allocations and destroy events OUTSIDE h2d_inflight_mutex to avoid
+    // any lock-order inversion with SFRLAllocator::mutex -> gc_all().
+    to_free.clear();
+    if (ops.event_destroy) {
+        for (auto& evt : to_destroy) {
+            try {
+                ops.event_destroy(evt);
+            } catch (...) {}
+        }
+    }
+}
+
+static void gc_drain_h2d_inflight() {
+    drain_h2d_inflight(false);
+}
+
+static void cleanup_h2d_inflight() {
+    drain_h2d_inflight(true);
+}
+
+static bool hold_h2d_inflight(Device dev, BackendStream stream, const ReadyHostSrc& hsrc) {
+    if (!hsrc.alloc || !hsrc.alloc->can_share() || !hsrc.base_ptr || hsrc.alloc_size == 0)
+        return false;
+    const auto& ops = backend_ops(BackendId::Cuda);
+    if (!ops.event_create || !ops.event_record || !ops.event_query
+            || !ops.event_synchronize || !ops.event_destroy)
+        return false;
+
+    std::call_once(h2d_hooks_once, []() {
+        register_pinned_gc_hook(&gc_drain_h2d_inflight);
+        register_cleanup_callback(&cleanup_h2d_inflight);
+    });
+
+    drain_h2d_inflight(false);
+
+    // Backpressure if a burst of non-blocking transfers outpaces GPU completion.
+    {
+        vector<InflightH2DEntry> oldest;
+        {
+            std::lock_guard<std::mutex> lock(h2d_inflight_mutex);
+            if (h2d_inflight.size() >= 256) {
+                oldest.reserve(1);
+                oldest.push_back(std::move(h2d_inflight.front()));
+                h2d_inflight.pop_front();
+            }
+        }
+        if (!oldest.empty()) {
+            ops.event_synchronize(oldest[0].done);
+            {
+                std::lock_guard<std::mutex> lock(h2d_inflight_mutex);
+                if (oldest[0].dev_id >= 0) {
+                    if ((int)h2d_event_pool.size() <= oldest[0].dev_id)
+                        h2d_event_pool.resize(oldest[0].dev_id + 1);
+                    h2d_event_pool[oldest[0].dev_id].push_back(oldest[0].done);
+                }
+            }
+            // oldest[0].host_src frees here outside mutex.
+        }
+    }
+
+    if (!hsrc.alloc->share_with(hsrc.alloc_size, hsrc.allocation, hsrc.alloc_offset))
+        return false;
+    Allocation held(hsrc.base_ptr, hsrc.allocation, hsrc.alloc_size, hsrc.alloc);
+
+    BackendEvent evt{};
+    bool got_pooled = false;
+    {
+        std::lock_guard<std::mutex> lock(h2d_inflight_mutex);
+        if (dev.index >= 0 && dev.index < (int)h2d_event_pool.size()
+                && !h2d_event_pool[dev.index].empty()) {
+            evt = h2d_event_pool[dev.index].back();
+            h2d_event_pool[dev.index].pop_back();
+            got_pooled = true;
+        }
+    }
+    if (!got_pooled) {
+        evt = BackendEvent{dev, ops.event_create(dev.index, false)};
+    }
+    try {
+        ops.event_record(evt, stream);
+    } catch (...) {
+        ops.event_destroy(evt);
+        throw;
+    }
+    {
+        std::lock_guard<std::mutex> lock(h2d_inflight_mutex);
+        h2d_inflight.push_back(InflightH2DEntry{std::move(held), evt, dev.index});
+    }
+    return true;
+}
+
+static bool resolve_host_readable_src(
+    Var* src, const NanoVector& expected_shape, ReadyHostSrc& out, Var** pending_root_out = nullptr
+) {
+    if (!src || src->shape != expected_shape || src->flag(VarFlags::_execution_failed)) return false;
+    if (src->placement.explicit_backend && src->placement.device.backend != BackendId::Cpu)
+        return false;
+    static OpId clone_id = has_op("clone") ? get_op_id("clone") : OpId{};
+    static OpId reshape_id = has_op("reshape") ? get_op_id("reshape") : OpId{};
+    Var* sv = src;
+    int hops = 0;
+    while (sv && !sv->is_finished()) {
+        if (++hops > 16) return false;
+        Op* op = sv->input();
+        if (!op || op_has_control_deps(op) || op->_inputs.empty()) break;
+        if ((has_op("clone") && op->is_op(clone_id))
+                || (has_op("reshape") && op->is_op(reshape_id))) {
+            Var* prev = op->inputs().front();
+            if (!prev || prev->num != sv->num || prev->dtype() != sv->dtype()
+                    || !prev->is_contiguous())
+                return false;
+            sv = prev;
+            continue;
+        }
+        break;
+    }
+    if (!sv || sv->flag(VarFlags::_execution_failed)) return false;
+    if (sv->mem_ptr && sv->is_finished()) {
+        if (!sv->allocator || sv->allocator->is_cuda() || !sv->is_contiguous())
+            return false;
+        size_t span = static_cast<size_t>(sv->storage_span_bytes());
+        out.ptr = sv->mem_ptr;
+        out.base_ptr = sv->mem_ptr;
+        out.alloc = sv->allocator;
+        out.allocation = sv->allocation;
+        out.alloc_size = span;
+        out.alloc_offset = span == 0 ? 0 : sv->storage_offset_bytes;
+        out.dtype = sv->dtype();
+        return true;
+    }
+    if (!sv->is_finished() && sv->is_contiguous() && sv->share_src) {
+        Op* sop = sv->input();
+        if (!sop || op_has_control_deps(sop)
+                || (!sop->is_op(op_ids::getitem())
+                    && !(has_op("reshape") && sop->is_op(reshape_id))
+                    && !(has_op("clone") && sop->is_op(clone_id))))
+            return false;
+        Var* base = sv->share_src;
+        if (base->mem_ptr && base->is_finished() && base->allocator
+                && !base->allocator->is_cuda() && base->is_contiguous()
+                && !base->flag(VarFlags::_execution_failed)) {
+            Var* cur = sv;
+            int vhops = 0;
+            while (cur && cur != base && !cur->is_finished()) {
+                if (++vhops > 16) return false;
+                Op* cur_op = cur->input();
+                if (!cur_op || op_has_control_deps(cur_op) || cur_op->_inputs.empty())
+                    return false;
+                cur = cur_op->inputs().front();
+            }
+            if (cur == base
+                    && sv->share_offset >= 0
+                    && static_cast<size_t>(sv->share_offset) + static_cast<size_t>(sv->size)
+                        <= static_cast<size_t>(base->size)) {
+                size_t span = static_cast<size_t>(base->storage_span_bytes());
+                out.ptr = static_cast<const char*>(base->mem_ptr) + sv->share_offset;
+                out.base_ptr = base->mem_ptr;
+                out.alloc = base->allocator;
+                out.allocation = base->allocation;
+                out.alloc_size = span;
+                out.alloc_offset = span == 0 ? 0 : base->storage_offset_bytes;
+                out.dtype = sv->dtype();
+                return true;
+            }
+        }
+    }
+    if (pending_root_out && !sv->is_finished() && sv->is_contiguous()
+            && sv->placement.explicit_backend && sv->placement.device.backend == BackendId::Cpu) {
+        *pending_root_out = sv;
+    }
+    return false;
+}
+
+static bool resolve_cpu_mutable_dst(PyObject* dst_obj, MutableCudaDst& out) {
+    if (keep_graph || graph_capture_active() || state_capture_active()
+            || !is_plain_frontend_var(dst_obj) || has_blocking_torch_wrapper_state(dst_obj))
+        return false;
+    auto* dst_holder = GET_RAW_PTR(VarHolder, dst_obj);
+    if (!var_holder_is_detached_or_no_grad(dst_holder)) return false;
+    Var* dst = dst_holder->var;
+    if (!dst || dst->num <= 0 || !dst->is_contiguous()
+            || dst->flag(VarFlags::_kept) || dst->flag(VarFlags::_execution_failed))
+        return false;
+    if (dst->placement.explicit_backend && dst->placement.device.backend != BackendId::Cpu)
+        return false;
+    if (dst_holder->view && !dst_holder->storage_view_is_physical()) return false;
+    VarHolder* view_base = (dst_holder->view && dst_holder->view->base) ? dst_holder->view->base : dst_holder;
+    for (auto* record = view_base->views; record; record = record->next) {
+        if (!record->owner->storage_view_is_physical()) return false;
+    }
+    Var* dst_root = nullptr;
+    void* dst_ptr = nullptr;
+    Allocator* dst_alloc = nullptr;
+    size_t dst_allocation = 0;
+    Op* allowed_base_out_op = nullptr;
+    if (dst->mem_ptr && dst->is_finished()) {
+        if (!dst->allocator || dst->allocator->is_cuda()) return false;
+        dst_root = dst;
+        dst_ptr = dst->mem_ptr;
+        dst_alloc = dst->allocator;
+        dst_allocation = dst->allocation;
+    } else if (!dst->is_finished() && dst->share_src) {
+        if (!dst->_outputs.empty() || dst->capture_owners) return false;
+        static OpId reshape_id = has_op("reshape") ? get_op_id("reshape") : OpId{};
+        static OpId clone_id = has_op("clone") ? get_op_id("clone") : OpId{};
+        Var* base = dst->share_src;
+        if (!base->mem_ptr || !base->is_finished() || !base->allocator
+                || base->allocator->is_cuda() || !base->is_contiguous()
+                || base->flag(VarFlags::_kept) || base->flag(VarFlags::_execution_failed))
+            return false;
+        Var* cur = dst;
+        Op* last_op = nullptr;
+        int hops = 0;
+        while (cur && cur != base && !cur->is_finished()) {
+            if (++hops > 16) return false;
+            Op* op = cur->input();
+            if (!op || op_has_control_deps(op) || op->_inputs.empty()
+                    || !op->saved_storage_versions.empty())
+                return false;
+            if (!op->is_op(op_ids::getitem())
+                    && !(has_op("reshape") && op->is_op(reshape_id))
+                    && !(has_op("clone") && op->is_op(clone_id)))
+                return false;
+            if (cur != dst && !cur->_outputs.empty()) {
+                for (Op* o : cur->_outputs)
+                    if (o != last_op) return false;
+            }
+            last_op = op;
+            cur = op->inputs().front();
+        }
+        if (cur != base || dst->share_offset < 0
+                || static_cast<size_t>(dst->share_offset) + static_cast<size_t>(dst->size)
+                    > static_cast<size_t>(base->size))
+            return false;
+        dst_root = base;
+        dst_ptr = static_cast<char*>(base->mem_ptr) + dst->share_offset;
+        dst_alloc = base->allocator;
+        dst_allocation = base->allocation;
+        allowed_base_out_op = last_op;
+    } else {
+        return false;
+    }
+    const uintptr_t dst_lo = reinterpret_cast<uintptr_t>(dst_ptr);
+    const uintptr_t dst_hi = dst_lo + static_cast<size_t>(dst->size);
+    {
+        std::lock_guard<std::mutex> guard(share_ring_mutex());
+        auto check_member = [&](Var* m) -> bool {
+            if (!m) return true;
+            bool overlaps = (m == dst || m == dst_root);
+            if (!overlaps && m->mem_ptr && m->allocator == dst_alloc && m->allocation == dst_allocation) {
+                uintptr_t m_lo = reinterpret_cast<uintptr_t>(m->mem_ptr);
+                size_t m_span = static_cast<size_t>(m->storage_span_bytes());
+                uintptr_t m_hi = m_lo + m_span;
+                overlaps = (m_span == 0) || !(m_hi <= dst_lo || dst_hi <= m_lo);
+            }
+            if (!overlaps) return true;
+            if (m->capture_owners) return false;
+            if (m->input() && !m->input()->saved_storage_versions.empty()) return false;
+            for (Op* out_op : m->_outputs) {
+                if (m == dst_root && allowed_base_out_op && out_op == allowed_base_out_op)
+                    continue;
+                return false;
+            }
+            return true;
+        };
+        if (!check_member(dst_root)) return false;
+        if (dst_root->share_next) {
+            for (Var* m = dst_root->share_next; m != dst_root; m = m->share_next) {
+                if (!check_member(m)) return false;
+            }
+        }
+    }
+    out.holder = dst_holder;
+    out.var = dst;
+    out.root = dst_root;
+    out.ptr = dst_ptr;
+    out.alloc = dst_alloc;
+    out.allocation = dst_allocation;
+    out.dev_id = -1;
+    return true;
+}
+
+static bool try_cpu_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj) {
+    MutableCudaDst md;
+    if (!resolve_cpu_mutable_dst(dst_obj, md)) return false;
+    auto* src_holder = GET_RAW_PTR(VarHolder, src_obj);
+    Var* src = src_holder->var;
+    if (!src || md.var->shape != src->shape || md.var->dtype() != src->dtype())
+        return false;
+    ReadyHostSrc hsrc;
+    Var* pending_host = nullptr;
+    if (!resolve_host_readable_src(src, md.var->shape, hsrc, &pending_host)) {
+        if (!pending_host) return false;
+        VarHolder root_holder(pending_host);
+        root_holder.sync(false, false);
+        if (!resolve_cpu_mutable_dst(dst_obj, md)) return false;
+        src = src_holder->var;
+        if (!src || md.var->shape != src->shape || md.var->dtype() != src->dtype())
+            return false;
+        if (!resolve_host_readable_src(src, md.var->shape, hsrc, nullptr)) return false;
+    }
+    if (hsrc.dtype != md.var->dtype()) return false;
+    if (md.ptr != hsrc.ptr) {
+        std::memmove(md.ptr, hsrc.ptr, static_cast<size_t>(md.var->size));
+    }
+    note_cuda_mutable_dst_written(md);
+    return true;
+}
+#endif
+
+bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj, bool non_blocking) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
     if (!is_plain_frontend_var(src_obj) || has_blocking_torch_wrapper_state(src_obj)) return false;
     auto* src_holder = GET_RAW_PTR(VarHolder, src_obj);
     if (!var_holder_is_detached_or_no_grad(src_holder)) return false;
+    if (!keep_graph && !graph_capture_active() && !state_capture_active()
+            && async_exec_inflight.load(std::memory_order_acquire) != 0) {
+        async_exec_wait();
+    }
     MutableCudaDst dst;
-    if (!resolve_cuda_mutable_dst(dst_obj, dst)) return false;
+    if (!resolve_cuda_mutable_dst(dst_obj, dst)) {
+        return try_cpu_fast_copy_impl(dst_obj, src_obj);
+    }
     Var* src = src_holder->var;
-    if (src->shape != dst.var->shape) return false;
+    if (!src || src->shape != dst.var->shape) return false;
     const bool same_dtype = (dst.var->dtype() == src->dtype());
     const int dst_dt_id = float_dtype_id(dst.var->dtype());
     if (!same_dtype && (dst_dt_id < 0 || float_dtype_id(src->dtype()) < 0))
         return false;
+
+    // Fast direct CPU->GPU H2D copy honoring the thread-local user CUDA stream
+    // and non_blocking=True (critical for layerwise offload prefetch overlap).
+    if (same_dtype) {
+        ReadyHostSrc hsrc;
+        Var* pending_host = nullptr;
+        bool host_ok = resolve_host_readable_src(src, dst.var->shape, hsrc, &pending_host);
+        if (!host_ok && pending_host) {
+            VarHolder root_holder(pending_host);
+            root_holder.sync(false, false);
+            if (!resolve_cuda_mutable_dst(dst_obj, dst)) return false;
+            src = src_holder->var;
+            if (!src || src->shape != dst.var->shape) return false;
+            host_ok = resolve_host_readable_src(src, dst.var->shape, hsrc, nullptr);
+        }
+        if (host_ok && hsrc.dtype == dst.var->dtype()) {
+            Device dev{BackendId::Cuda, dst.dev_id};
+            uint64 user_stream = cuda_user_stream_get_current(dst.dev_id);
+            FastEagerCudaScope scope(dst.dev_id, user_stream == 0);
+            BackendStream target_stream = user_stream
+                ? BackendStream{dev, reinterpret_cast<void*>(user_stream)}
+                : backend_stream(dev, BackendStreamKind::Compute);
+            StepTraceDirectOpScope trace("cuda_fast_h2d_copy", dst.dev_id, dst.var->size);
+            backend_copy_async(dst.ptr, dev, hsrc.ptr, Device{}, dst.var->size, target_stream);
+            if (!non_blocking || !hold_h2d_inflight(dev, target_stream, hsrc)) {
+                backend_ops(BackendId::Cuda).stream_synchronize(target_stream);
+            }
+            note_cuda_mutable_dst_written(dst);
+            return true;
+        }
+    }
 
     ReadyCudaSrc rsrc;
     Var* pending_root = nullptr;
@@ -1307,6 +1728,8 @@ bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj) {
         VarHolder root_holder(pending_root);
         root_holder.sync(false, false);
         if (!resolve_cuda_mutable_dst(dst_obj, dst)) return false;
+        src = src_holder->var;
+        if (!src || src->shape != dst.var->shape) return false;
         if (!resolve_cuda_readable_src(
                 src, dst.var->shape, dst.dev_id, dst_dt_id >= 0, rsrc, nullptr))
             return false;
@@ -1341,7 +1764,7 @@ bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj) {
     }
     return true;
 #else
-    (void)dst_obj; (void)src_obj;
+    (void)dst_obj; (void)src_obj; (void)non_blocking;
     return false;
 #endif
 }
@@ -1479,8 +1902,100 @@ bool cuda_fast_inplace_arith_impl(
 }
 } // namespace compat_fast_detail
 
-bool cuda_fast_copy(PyObject* dst_obj, PyObject* src_obj) {
-    return cuda_fast_copy_impl(dst_obj, src_obj);
+bool cuda_fast_copy(PyObject* dst_obj, PyObject* src_obj, bool non_blocking) {
+    return cuda_fast_copy_impl(dst_obj, src_obj, non_blocking);
+}
+
+int64 total_node_id() {
+    return total_node.load(std::memory_order_relaxed);
+}
+
+static VarPtr alloc_pinned_host_var_impl(const NanoVector& shape, NanoString dtype, Allocator* alloc) {
+    VarPtr vp(shape, dtype);
+    if (shape.size() == 0) vp->set_flag(VarFlags::_is_scalar, 1);
+    if (vp->size > 0) {
+        Allocation buf(alloc, vp->size);
+        vp->mem_ptr = buf.ptr;
+        vp->allocator = buf.allocator;
+        vp->allocation = buf.allocation;
+        buf.ptr = nullptr;
+        buf.allocator = nullptr;
+        buf.allocation = 0;
+    }
+    vp->placement = TensorPlacement(Device{BackendId::Cpu, 0});
+    vp->device_id = 0;
+    vp->set_flag(VarFlags::_stop_fuse, 1);
+    vp->set_stop_grad();
+    vp->finish_pending_liveness();
+    return vp;
+}
+
+PyObject* empty_pinned_host(NanoVector shape, NanoString dtype, PyObject* tensor_type) {
+    if (!PyType_Check(tensor_type) || dtype.dsize() == 0) Py_RETURN_NONE;
+    int64 total = 1;
+    for (size_t i = 0; i < shape.size(); ++i) {
+        if (shape[i] < 0) Py_RETURN_NONE;
+        if (shape[i] > 0 && total > std::numeric_limits<int64>::max() / shape[i])
+            Py_RETURN_NONE;
+        total *= shape[i];
+    }
+    if (total <= 0 || total > std::numeric_limits<int64>::max() / static_cast<int64>(dtype.dsize()))
+        Py_RETURN_NONE;
+    Allocator* alloc = get_pinned_host_allocator();
+    if (!alloc) Py_RETURN_NONE;
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    compat_fast_detail::drain_h2d_inflight(false);
+#endif
+    VarPtr vp = alloc_pinned_host_var_impl(shape, dtype, alloc);
+    PyTensorFrontendScope frontend(reinterpret_cast<PyTypeObject*>(tensor_type));
+    TensorPlacementScope place(TensorPlacement(Device{BackendId::Cpu, 0}));
+    return to_py_object<VarHolder*>(new VarHolder(std::move(vp)));
+}
+
+PyObject* pin_host_tensor(PyObject* src_obj, PyObject* tensor_type) {
+    if (!is_var(src_obj) || !PyType_Check(tensor_type)
+            || has_blocking_torch_wrapper_state(src_obj))
+        Py_RETURN_NONE;
+    Allocator* alloc = get_pinned_host_allocator();
+    if (!alloc) Py_RETURN_NONE;
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    compat_fast_detail::drain_h2d_inflight(false);
+#endif
+    if (async_exec_inflight.load(std::memory_order_acquire) != 0) {
+        async_exec_wait();
+    }
+    auto* sh = GET_RAW_PTR(VarHolder, src_obj);
+    if (!sh->var || sh->var->flag(VarFlags::_execution_failed) || !sh->var->is_contiguous())
+        Py_RETURN_NONE;
+    if (sh->var->num > 0 && (!sh->var->is_finished() || !sh->var->mem_ptr)) {
+        sh->sync(false, false);
+    }
+    Var* sv = sh->var;
+    if (!sv || sv->flag(VarFlags::_execution_failed) || !sv->is_contiguous()) Py_RETURN_NONE;
+    if (sv->size <= 0 || !sv->mem_ptr || !sv->allocator) Py_RETURN_NONE;
+    if (sv->size > 0 && sv->allocator->is_cuda()) {
+#if !defined(HAS_ACCELERATOR)
+        Py_RETURN_NONE;
+#endif
+    }
+    VarPtr vp = alloc_pinned_host_var_impl(sv->shape, sv->dtype(), alloc);
+    if (sv->size > 0) {
+        if (sv->allocator->is_cuda()) {
+#ifdef HAS_ACCELERATOR
+            int dev_id = sv->device_id < 0 ? allocation_device(sv->allocator).index : sv->device_id;
+            Device dev{BackendId::Cuda, dev_id};
+#if defined(IS_CUDA) && !defined(IS_COREX)
+            compat_fast_detail::FastEagerCudaScope scope(dev_id, true);
+#endif
+            backend_copy(vp->mem_ptr, Device{}, sv->mem_ptr, dev, sv->size);
+#endif
+        } else {
+            std::memcpy(vp->mem_ptr, sv->mem_ptr, static_cast<size_t>(sv->size));
+        }
+    }
+    PyTensorFrontendScope frontend(reinterpret_cast<PyTypeObject*>(tensor_type));
+    TensorPlacementScope place(TensorPlacement(Device{BackendId::Cpu, 0}));
+    return to_py_object<VarHolder*>(new VarHolder(std::move(vp)));
 }
 
 bool cuda_fast_inplace_add(PyObject* dst_obj, PyObject* src_obj, double alpha) {

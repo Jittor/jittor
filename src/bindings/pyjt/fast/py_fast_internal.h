@@ -88,7 +88,7 @@ PyObject* fast_matmul_dispatch(PyObject* a, PyObject* b, bool is_bmm,
                                PyObject* cublas_bmm_provider);
 PyObject* build_lt_linear_inference_shared(PyObject* x, PyObject* weight, PyObject* bias,
                                            PyObject* header, PyObject* source_fn);
-bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj);
+bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj, bool non_blocking = false);
 bool cuda_fast_inplace_arith_impl(
     PyObject* dst_obj, PyObject* other_obj,
     double alpha, bool alpha_is_int, int64_t alpha_i64, int op_code);

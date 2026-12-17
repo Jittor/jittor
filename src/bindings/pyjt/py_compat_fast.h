@@ -355,7 +355,13 @@ PyObject* make_fast_zeros(PyObject* fallback, PyObject* tensor_type,
     PyObject* dtype_cache, PyObject* default_impl, PyObject* ctx_state,
     PyObject* get_default_dtype = nullptr);
 // @pyjt(_cuda_fast_copy)
-bool cuda_fast_copy(PyObject* dst_obj, PyObject* src_obj);
+bool cuda_fast_copy(PyObject* dst_obj, PyObject* src_obj, bool non_blocking = false);
+// @pyjt(_total_node_id)
+int64 total_node_id();
+// @pyjt(_empty_pinned_host)
+PyObject* empty_pinned_host(NanoVector shape, NanoString dtype, PyObject* tensor_type);
+// @pyjt(_pin_host_tensor)
+PyObject* pin_host_tensor(PyObject* src_obj, PyObject* tensor_type);
 // @pyjt(_cuda_fast_inplace_add)
 bool cuda_fast_inplace_add(PyObject* dst_obj, PyObject* src_obj, double alpha = 1.0);
 // @pyjt(_cuda_fast_inplace_mul_scalar)

@@ -2,6 +2,7 @@
 import json
 import os
 import struct
+import threading
 from types import MappingProxyType
 import mmap as _mmap
 
@@ -9,10 +10,11 @@ import numpy as np
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from ..context import get_install_context, registry_for
-from .portable import _snapshot_tensors
 from ..fidelity import Fidelity, register_api_bindings
 from ...diagnostics import EXPECTED, swallowed
 from ...transaction import runtime_hook, set_attr, _MISSING
+
+_TENSOR_CREATE_LOCK = threading.Lock()
 
 _ST = {
     "F64": (np.float64, 8), "F32": (np.float32, 4), "F16": (np.float16, 2),
@@ -43,16 +45,26 @@ def _bytes_to_np(raw, st_dtype, shape):
     return np.frombuffer(raw, dtype=npd).reshape(shape)
 
 
+def _is_cpu_target(target_device):
+    if target_device is None:
+        return True
+    label = target_device if isinstance(target_device, str) else str(target_device)
+    return label == "cpu" or label.startswith("cpu:")
+
+
 def _to_tensor(array, st_dtype, device):
     g = get_install_context(jt).target_namespace
     array = np.asarray(array)
-    if not array.flags.c_contiguous:
-        array = np.ascontiguousarray(array)
+    if not array.flags.c_contiguous or not array.flags.writeable:
+        array = np.array(array, copy=True, order="C")
     dtype = "bfloat16" if _jittor_dtype_name(st_dtype) == "BF16" else array.dtype.name
-    tensor = g.tensor(array, dtype=dtype, device="cpu", requires_grad=False)
+    with _TENSOR_CREATE_LOCK:
+        tensor = g.tensor(array, dtype=dtype, device="cpu", requires_grad=False)
     target_device = "cpu" if device is None else device
     if isinstance(target_device, (int, np.integer)) and not isinstance(target_device, bool):
         target_device = "cuda:%d" % int(target_device)
+    if _is_cpu_target(target_device):
+        return tensor
     return tensor.to(device=target_device)
 
 
@@ -111,12 +123,19 @@ def _raw_to_tensor(raw, st_dtype, shape, device):
     if _jittor_dtype_name(st_dtype) != "BF16":
         return _to_tensor(_bytes_to_np(raw, st_dtype, shape), st_dtype, device)
     g = get_install_context(jt).target_namespace
+    # Materialize/copy non-writeable mmap slices outside the Jittor lock so
+    # multi-threaded shard loaders never contend on Jittor runtime locks.
     array = np.frombuffer(raw, dtype=np.uint16).reshape(tuple(shape))
-    tensor = g.tensor(array, dtype="uint16", device="cpu", requires_grad=False)
-    tensor = tensor.reinterpret_view(tuple(shape), "bfloat16")
+    if not array.flags.writeable:
+        array = array.copy()
+    with _TENSOR_CREATE_LOCK:
+        tensor = g.tensor(array, dtype="uint16", device="cpu", requires_grad=False)
+        tensor = tensor.reinterpret_view(tuple(shape), "bfloat16")
     target_device = "cpu" if device is None else device
     if isinstance(target_device, (int, np.integer)) and not isinstance(target_device, bool):
         target_device = "cuda:%d" % int(target_device)
+    if _is_cpu_target(target_device):
+        return tensor
     return tensor.to(device=target_device)
 
 
@@ -200,6 +219,21 @@ def _parse_header(prefix, read_header, total_size):
             raise _header_error("invalid tensor info for %r" % (key,))
         if offsets[1] > data_size:
             raise _header_error("incomplete metadata, file not fully covered")
+        st_dtype = entry.get("dtype")
+        shape = entry.get("shape")
+        if (not isinstance(st_dtype, str)
+                or not isinstance(shape, list)
+                or not all(type(dim) is int and dim >= 0 for dim in shape)):
+            raise _header_error("invalid tensor info for %r" % (key,))
+        if st_dtype in _ST:
+            expected_elems = 1
+            for dim in shape:
+                expected_elems *= dim
+            expected_bytes = expected_elems * _ST[st_dtype][1]
+            if offsets[1] - offsets[0] != expected_bytes:
+                raise _header_error(
+                    "invalid tensor size for %r: offsets span %d bytes, shape %r needs %d"
+                    % (key, offsets[1] - offsets[0], shape, expected_bytes))
     return header, n
 
 
@@ -208,6 +242,8 @@ class _PySafeOpen:
         self._filename = filename
         self._device = device
         self._mmap = mmap_handle
+        self._backend = backend
+        self._owned_fh = None
         with open(filename, "rb") as fh:
             size = os.fstat(fh.fileno()).st_size
             self._header, n = _parse_header(fh.read(8), fh.read, size)
@@ -224,20 +260,36 @@ class _PySafeOpen:
     def metadata(self):
         return self._meta
 
+    def _read_range(self, fh, absolute, length):
+        if length == 0:
+            return bytearray()
+        buf = bytearray(length)
+        fh.seek(absolute)
+        with memoryview(buf) as view:
+            got = 0
+            while got < length:
+                n = fh.readinto(view[got:])
+                if not n:
+                    break
+                got += n
+        return buf if got == length else buf[:got]
+
     def _entry(self, key):
         entry = self._header[key]
         start, end = entry["data_offsets"]
         absolute = self._data_offset + start
+        length = end - start
         if self._mmap is not None:
-            raw = memoryview(self._mmap)[absolute:absolute + end - start]
+            raw = memoryview(self._mmap)[absolute:absolute + length]
+        elif self._owned_fh is not None:
+            raw = self._read_range(self._owned_fh, absolute, length)
         else:
             with open(self._filename, "rb") as fh:
-                fh.seek(absolute)
-                raw = fh.read(end - start)
-        if len(raw) != end - start:
+                raw = self._read_range(fh, absolute, length)
+        if len(raw) != length:
             # The header was checked against the file at open; it shrank since.
             raise EOFError("short safetensors payload for %r: expected %d bytes, got %d"
-                           % (key, end - start, len(raw)))
+                           % (key, length, len(raw)))
         return entry["dtype"], entry["shape"], raw
 
     def get_slice(self, key):
@@ -254,9 +306,14 @@ class _PySafeOpen:
         return self._header[key]["dtype"]
 
     def __enter__(self):
+        if self._mmap is None and self._owned_fh is None:
+            self._owned_fh = open(self._filename, "rb")
         return self
 
     def __exit__(self, *args):
+        if self._owned_fh is not None:
+            self._owned_fh.close()
+            self._owned_fh = None
         return False
 
 
@@ -274,20 +331,13 @@ def _load_bytes(data):
 def _load_file(filename, device="cpu", *, backend="mmap"):
     # ``safetensors.torch.load_model`` calls ``load_file`` with ``backend=``;
     # accepting only ``device`` raised TypeError before any weight loaded.
-    # The whole checkpoint is being read, so one read-only mapping avoids a
-    # separate host copy per tensor while keeping peak RSS at the tensors.
-    with open(filename, "rb") as fh:
-        try:
-            handle = _mmap.mmap(fh.fileno(), 0, access=_mmap.ACCESS_READ)
-        except (OSError, ValueError):
-            handle = None
-        try:
-            with _PySafeOpen(filename, device=device, backend=backend,
-                             mmap_handle=handle) as safe:
-                return {key: safe.get_tensor(key) for key in safe.keys()}
-        finally:
-            if handle is not None:
-                handle.close()
+    # Read sequentially via a single kept-open file handle into writeable
+    # bytearrays rather than mmap: on network filesystems (NFSv4/FUSE),
+    # multi-threaded mmap page-faults stall at ~40 MB/s whereas sequential
+    # readinto() sustains full link bandwidth (>1.5 GB/s) without extra copies.
+    with _PySafeOpen(filename, device=device, backend=backend) as safe:
+        ordered = sorted(safe._header.keys(), key=lambda k: safe._header[k]["data_offsets"][0])
+        return {key: safe.get_tensor(key) for key in ordered}
 
 
 def _reject_shared_storage(tensors):
@@ -329,20 +379,52 @@ def _reject_shared_storage(tensors):
             % [set(group) for group in shared])
 
 
+def _fetch_var_arrays(snapshot_input):
+    """Fetch Var values to host NumPy arrays without changing source residency."""
+    vars_list = []
+    var_ids = []
+    seen = set()
+    for value in snapshot_input.values():
+        if isinstance(value, jt.Var) and id(value) not in seen:
+            seen.add(id(value))
+            vars_list.append(value)
+            var_ids.append(id(value))
+    if not vars_list:
+        return {}
+    operands = [v if v.is_contiguous() else v.contiguous() for v in vars_list]
+    jt.sync(operands, device_sync=False, weak_sync=False)
+    done = threading.Event()
+    captured = None
+
+    def _capture(*arrays):
+        nonlocal captured
+        captured = arrays
+        done.set()
+
+    from jittor._core.var import core as _core
+    fetch_op = _core.ops.fetch(operands, _capture)
+    _core.submit_pending_fetches()
+    jt.sync([fetch_op], device_sync=True, weak_sync=False)
+    done.wait()
+    if captured is None or len(captured) != len(var_ids):
+        raise RuntimeError("safetensors tensor fetch did not complete")
+    return {vid: np.array(arr, copy=True) for vid, arr in zip(var_ids, captured)}
+
+
 def _serialize_parts(tensors, metadata=None):
     _reject_shared_storage(tensors)
     # A state_dict's entries alias live parameters, and `numpy()` would move
-    # their sharing group to the host: fetch them as `torch.save` does.
+    # their sharing group to the host: fetch them directly without migration.
     bf16_views = {}
     snapshot_input = {}
     for key, value in tensors.items():
         if isinstance(value, jt.Var) and _jittor_dtype_name(value.dtype) == "bfloat16":
-            if value.is_contiguous():
-                bf16_views[key] = value.reinterpret_view(value.shape, "uint16")
-                snapshot_input[key] = bf16_views[key]
-                continue
+            contig = value if value.is_contiguous() else value.contiguous()
+            bf16_views[key] = contig.reinterpret_view(contig.shape, "uint16")
+            snapshot_input[key] = bf16_views[key]
+            continue
         snapshot_input[key] = value
-    snapshots = _snapshot_tensors(snapshot_input)
+    snapshots = _fetch_var_arrays(snapshot_input)
     header = {}
     parts = []
     offset = 0
