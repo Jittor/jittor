@@ -322,6 +322,145 @@ namespace jittor
     {
     }
 
+    SpatialPadOpRunner::SpatialPadOpRunner() : BaseOpRunner("SpatialPad")
+    {
+        use_nchw = false;
+    }
+
+    void SpatialPadOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        auto attr = dynamic_cast<SpatialPadAttr *>(op_attr.get());
+        USER_CHECK(attr != nullptr) << "SpatialPad requires SpatialPadAttr";
+        std::unique_ptr<aclIntArray, decltype(&aclDestroyIntArray)> pad_arr(
+            aclCreateIntArray(attr->padding.data(), attr->padding.size()),
+            aclDestroyIntArray);
+        if (!pad_arr) LOGf << name << ": aclCreateIntArray failed";
+        if (attr->mode == 0)
+        {
+            if (attr->dims == 1)
+            {
+                ret = aclnnReflectionPad1dGetWorkspaceSize(
+                    inputTensors[0], pad_arr.get(), outputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnReflectionPad1d, true);
+            }
+            else if (attr->dims == 2)
+            {
+                ret = aclnnReflectionPad2dGetWorkspaceSize(
+                    inputTensors[0], pad_arr.get(), outputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnReflectionPad2d, true);
+            }
+            else
+            {
+                ret = aclnnReflectionPad3dGetWorkspaceSize(
+                    inputTensors[0], pad_arr.get(), outputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnReflectionPad3d, true);
+            }
+        }
+        else if (attr->mode == 1)
+        {
+            if (attr->dims == 1)
+            {
+                ret = aclnnReplicationPad1dGetWorkspaceSize(
+                    inputTensors[0], pad_arr.get(), outputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnReplicationPad1d, true);
+            }
+            else if (attr->dims == 2)
+            {
+                ret = aclnnReplicationPad2dGetWorkspaceSize(
+                    inputTensors[0], pad_arr.get(), outputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnReplicationPad2d, true);
+            }
+            else
+            {
+                ret = aclnnReplicationPad3dGetWorkspaceSize(
+                    inputTensors[0], pad_arr.get(), outputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnReplicationPad3d, true);
+            }
+        }
+        else
+        {
+            if (attr->dims == 2)
+            {
+                ret = aclnnCircularPad2dGetWorkspaceSize(
+                    inputTensors[0], pad_arr.get(), outputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnCircularPad2d, true);
+            }
+            else
+            {
+                ret = aclnnCircularPad3dGetWorkspaceSize(
+                    inputTensors[0], pad_arr.get(), outputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnCircularPad3d, true);
+            }
+        }
+    }
+
+    SpatialPadBackwardOpRunner::SpatialPadBackwardOpRunner()
+        : BaseOpRunner("SpatialPadBackward")
+    {
+        use_nchw = false;
+    }
+
+    void SpatialPadBackwardOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        auto attr = dynamic_cast<SpatialPadAttr *>(op_attr.get());
+        USER_CHECK(attr != nullptr) << "SpatialPadBackward requires SpatialPadAttr";
+        std::unique_ptr<aclIntArray, decltype(&aclDestroyIntArray)> pad_arr(
+            aclCreateIntArray(attr->padding.data(), attr->padding.size()),
+            aclDestroyIntArray);
+        if (!pad_arr) LOGf << name << ": aclCreateIntArray failed";
+        if (attr->mode == 0)
+        {
+            if (attr->dims == 1)
+            {
+                ret = aclnnReflectionPad1dBackwardGetWorkspaceSize(
+                    inputTensors[0], inputTensors[1], pad_arr.get(),
+                    outputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnReflectionPad1dBackward, true);
+            }
+            else
+            {
+                ret = aclnnReflectionPad3dBackwardGetWorkspaceSize(
+                    inputTensors[0], inputTensors[1], pad_arr.get(),
+                    outputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnReflectionPad3dBackward, true);
+            }
+        }
+        else if (attr->mode == 1)
+        {
+            if (attr->dims == 1)
+            {
+                ret = aclnnReplicationPad1dBackwardGetWorkspaceSize(
+                    inputTensors[0], inputTensors[1], pad_arr.get(),
+                    outputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnReplicationPad1dBackward, true);
+            }
+            else
+            {
+                ret = aclnnReplicationPad3dBackwardGetWorkspaceSize(
+                    inputTensors[0], inputTensors[1], pad_arr.get(),
+                    outputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnReplicationPad3dBackward, true);
+            }
+        }
+        else
+        {
+            if (attr->dims == 2)
+            {
+                ret = aclnnCircularPad2dBackwardGetWorkspaceSize(
+                    inputTensors[0], inputTensors[1], pad_arr.get(),
+                    outputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnCircularPad2dBackward, true);
+            }
+            else
+            {
+                ret = aclnnCircularPad3dBackwardGetWorkspaceSize(
+                    inputTensors[0], inputTensors[1], pad_arr.get(),
+                    outputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnCircularPad3dBackward, true);
+            }
+        }
+    }
+
     void StridedSliceAssignV2OpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
         auto attr = dynamic_cast<StrideAttr *>(op_attr.get());

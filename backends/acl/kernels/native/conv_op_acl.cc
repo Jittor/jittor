@@ -137,19 +137,14 @@ namespace jittor
         // still ran this merged op in full; is_result_needed() lets it skip
         // the grad_input branch instead of computing and discarding it.
         // grad_weight (out_[1]) is why the op runs at all, so it stays true.
-        bool outputMask[3] = {out_[0]->is_result_needed(), true, true};
-        auto input_num = in_.size();
-        if (input_num == 3)
-        {
-            outputMask[2] = false;
-        }
+        bool outputMask[3] = {out_[0]->is_result_needed(), true, outputShapes.size() == 3};
         aclBoolArray *outMask = aclCreateBoolArray(outputMask, 3);
         auto &biasShape = outputShapes.size() == 3
             ? outputShapes[2] : inputShapes[2];
         auto biasSizes = aclCreateIntArray(&biasShape[0], 1);
         acl_check_fp32_cube(cube_math_type, in_[0]->dtype(),
                             in_[1]->shape.size() == 5 ? "Conv3dBackward" : "Conv2dBackward");
-        ret = aclnnConvolutionBackwardGetWorkspaceSize(inputTensors[0], inputTensors[1], inputTensors[2], biasSizes, strides, pads, dilations, false, outPads, attr->group, outMask, cube_math_type, outputTensors[0], outputTensors[1], outputTensors[2], &workspaceSize, &executor);
+        ret = aclnnConvolutionBackwardGetWorkspaceSize(inputTensors[0], inputTensors[1], inputTensors[2], biasSizes, strides, pads, dilations, attr->is_transposed, outPads, attr->group, outMask, cube_math_type, outputTensors[0], outputTensors[1], outputTensors[2], &workspaceSize, &executor);
 
         launch(ret, aclnnConvolutionBackward, true);
 
@@ -160,5 +155,11 @@ namespace jittor
         aclDestroyIntArray(biasSizes);
         aclDestroyBoolArray(outMask);
         return;
+    }
+
+    ConvTranspose2dBackwardOpRunner::ConvTranspose2dBackwardOpRunner()
+        : Conv2dBackwardOpRunner()
+    {
+        name = "ConvTranspose2dBackward";
     }
 }

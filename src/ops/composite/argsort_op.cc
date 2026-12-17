@@ -100,7 +100,7 @@ ArgsortOp::ArgsortOp(Var* x, int dim, bool descending, NanoString dtype, bool st
 #ifdef IS_ACL
     const auto input_dtype = x->dtype();
     if (dtype == ns_int64 &&
-        (input_dtype == ns_float16 || input_dtype == ns_float32 ||
+        (input_dtype == ns_float16 || input_dtype == ns_bfloat16 || input_dtype == ns_float32 ||
          input_dtype == ns_int8 || input_dtype == ns_int16 ||
          input_dtype == ns_int32 || input_dtype == ns_int64 ||
          input_dtype == ns_uint8))

@@ -12,7 +12,6 @@ from .ops.conv_op import ConvACL, ConvTranspose2dACL
 from .ops.bmm_op import BmmACL
 from .ops.cross_entropy_loss_op import CrossEntropyLossACL
 from .ops.gelu_op import GeluACL
-from .ops.grid_sample_op import GridSampler2DACL
 from .ops.matmul_op import LinearBiasACL, MatmulACL
 from .ops.upsample_op import UpsampleNearest2dACL, UpsampleBicubic2dACL, UpsampleBilinear2dACL
 from .ops.relu_op import ReLUACL, LeakyReLUACL
@@ -140,18 +139,22 @@ def conv3d_acl(x, weight, stride=1, padding=0, dilation=1, groups=1):
 
 def conv_transpose2d_supported(x, weight, bias, stride, padding, output_padding,
                                dilation, groups):
-    # Validated on 310P only. A 910B keeps its existing path until its SDK
-    # transpose forward/precision contract has independent device evidence.
-    if (not soc_name().startswith("Ascend310P") or not jt.flags.no_grad
+    soc = soc_name()
+    is_310p = soc.startswith("Ascend310P")
+    is_910b = soc.startswith("Ascend910B")
+    if (not (is_310p or is_910b)
+            or (is_310p and not jt.flags.no_grad)
+            or (not jt.flags.no_grad and not kernel_available("ConvTranspose2dBackward"))
             or x.ndim != 4 or weight.ndim != 4
-            or not _dtype_in(x, ("float16", "float32"))
+            or not _dtype_in(x, _F16_F32_BF16)
+            or (_dtype_in(x, ("bfloat16",)) and not supports_bfloat16())
             or str(weight.dtype) != str(x.dtype)
             or not x._storage_is_contiguous() or not weight._storage_is_contiguous()
             or any(int(size) <= 0 for size in tuple(x.shape) + tuple(weight.shape))
             or not isinstance(groups, Integral) or isinstance(groups, bool)
             or groups <= 0 or x.shape[1] != weight.shape[0] or x.shape[1] % groups):
         return False
-    if _dtype_in(x, ("float32",)) and not allow_reduced_precision():
+    if _dtype_in(x, ("float32",)) and not (supports_fp32_cube() or allow_reduced_precision()):
         return False
     for values in (stride, padding, output_padding, dilation):
         if (not isinstance(values, (tuple, list)) or len(values) != 2
@@ -239,17 +242,28 @@ def linear_bias_acl(x, weight, bias):
 
 
 def grid_sample_supported(input, grid, mode="bilinear", padding_mode="zeros", align_corners=False):
-    return (soc_name().startswith("Ascend310P") and bool(jt.flags.no_grad)
-            and mode == "bilinear" and padding_mode == "zeros" and align_corners is False
+    soc = soc_name()
+    is_310p = soc.startswith("Ascend310P")
+    is_910b = soc.startswith("Ascend910B")
+    if not (is_310p or is_910b):
+        return False
+    if is_310p and (not bool(jt.flags.no_grad) or mode != "bilinear"
+                    or padding_mode != "zeros" or align_corners is not False
+                    or _dtype_in(input, ("bfloat16",))):
+        return False
+    return (mode in ("bilinear", "nearest")
+            and padding_mode in ("zeros", "border", "reflection")
+            and isinstance(align_corners, bool)
             and input.ndim == 4 and grid.ndim == 4
             and input.shape[0] == grid.shape[0] and grid.shape[-1] == 2
-            and _dtype_in(input, ("float16", "float32"))
+            and _dtype_in(input, _F16_F32_BF16)
             and str(input.dtype) == str(grid.dtype)
             and all(int(size) > 0 for size in tuple(input.shape) + tuple(grid.shape)))
 
 
 def grid_sample_acl(input, grid, mode="bilinear", padding_mode="zeros", align_corners=False):
-    return GridSampler2DACL()(input, grid)
+    from .ops.grid_sample_op import GridSampler2DACL
+    return GridSampler2DACL()(input, grid, mode=mode, padding_mode=padding_mode, align_corners=align_corners)
 
 
 def matmul_acl(x1, x2, trans_a=False, trans_b=False):
@@ -299,9 +313,12 @@ def _transpose_last_two(x):
 
 
 def resize_acl(input, size, mode="nearest", align_corners=False, tf_mode=False):
-    if (mode == "bilinear" and soc_name().startswith("Ascend310P")
-            and input.ndim == 4 and _dtype_in(input, ("float16", "float32"))
-            and getattr(jt.flags, "no_grad", 0) and not tf_mode
+    soc = soc_name()
+    if (mode == "bilinear" and (soc.startswith("Ascend310P") or soc.startswith("Ascend910B"))
+            and input.ndim == 4 and _dtype_in(input, _F16_F32_BF16)
+            and (not _dtype_in(input, ("bfloat16",)) or supports_bfloat16())
+            and (soc.startswith("Ascend910B") or getattr(jt.flags, "no_grad", 0))
+            and not tf_mode
             and all(int(value) > 0 for value in input.shape)):
         if isinstance(size, int):
             size = (size, size)
@@ -837,6 +854,26 @@ def neox_rope_acl(x, cos, sin):
                 out._saved_storage_version(),
             )
     return out
+
+
+def avg_pool3d_acl(x, kernel_size, stride, padding, ceil_mode, count_include_pad):
+    if (x.ndim != 5 or not kernel_available("Avgpool3d")
+            or (not getattr(jt.flags, "no_grad", 0) and not kernel_available("Avgpool3dBackward"))
+            or not _dtype_in(x, _F16_F32_BF16)
+            or (_dtype_in(x, ("bfloat16",)) and not supports_bfloat16())):
+        return None
+    from .ops.pool_op import Avgpool3dACL
+    return Avgpool3dACL.apply(x, kernel_size, stride, padding, ceil_mode, count_include_pad)
+
+
+def max_pool3d_acl(x, kernel_size, stride, padding, dilation, return_indices, ceil_mode):
+    if (x.ndim != 5 or not kernel_available("Maxpool3d")
+            or (not getattr(jt.flags, "no_grad", 0) and not kernel_available("Maxpool3dBackward"))
+            or not _dtype_in(x, _F16_F32_BF16)
+            or (_dtype_in(x, ("bfloat16",)) and not supports_bfloat16())):
+        return None
+    from .ops.pool_op import Maxpool3dACL
+    return Maxpool3dACL.apply(x, kernel_size, stride, padding, dilation, ceil_mode, return_indices)
 
 
 def adaptive_avg_pool2d_acl(x, output_size):

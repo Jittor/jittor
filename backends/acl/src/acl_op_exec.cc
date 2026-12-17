@@ -240,6 +240,7 @@ namespace jittor
         {ns_divide, "RealDiv"},
         {ns_floor_divide, "FloorDiv"},
         {ns_mod, "Mod"},
+        {ns_fmod, "Fmod"},
         {ns_less, "Less"},
         {ns_less_equal, "LessEqual"},
         {ns_greater, "Greater"},
@@ -425,10 +426,11 @@ namespace jittor
             if (op->ns == ns_bitwise_and) return "LogicalAnd";
             if (op->ns == ns_bitwise_xor) return "LogicalXor";
         }
-        if (op->ns == ns_mod)
+        if (op->ns == ns_mod || op->ns == ns_fmod)
         {
             auto ok_mod = [](NanoString dt) {
-                return dt == ns_int32 || dt == ns_int64 || dt == ns_float16 || dt == ns_float32;
+                return dt == ns_int32 || dt == ns_int64 || dt == ns_float16
+                    || dt == ns_bfloat16 || dt == ns_float32;
             };
             if (!ok_mod(op->x->dtype()) || !ok_mod(op->y->dtype()) || !ok_mod(op->z->dtype()))
                 return nullptr;
@@ -2021,7 +2023,7 @@ namespace jittor
         {
             auto *sort = static_cast<ArgsortOp *>(op);
             const auto dtype = sort->x->dtype();
-            if (dtype != ns_float16 && dtype != ns_float32 &&
+            if (dtype != ns_float16 && dtype != ns_bfloat16 && dtype != ns_float32 &&
                 dtype != ns_int8 && dtype != ns_int16 &&
                 dtype != ns_int32 && dtype != ns_int64 && dtype != ns_uint8)
                 unsupported = "argsort requires a CANN Sort input dtype";

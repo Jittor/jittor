@@ -159,6 +159,59 @@ namespace jittor
         bool alignCorners = false;
     };
 
+    struct GridSampler2DAttr : AclOpAttr
+    {
+        int64_t interpolationMode = 0;
+        int64_t paddingMode = 0;
+        bool alignCorners = false;
+    };
+
+    struct SpatialPadAttr : AclOpAttr
+    {
+        vector<int64_t> padding;
+        int64_t mode = 0;  // 0=reflect, 1=replicate, 2=circular
+        int64_t dims = 2;  // 1, 2, or 3
+    };
+
+    struct ArgsortAttr : AclOpAttr
+    {
+        int64_t dim = -1;
+        bool descending = false;
+    };
+
+    struct KthvalueAttr : AclOpAttr
+    {
+        int64_t k = 1;
+        int64_t dim = -1;
+        bool keepdim = false;
+    };
+
+    struct MedianAttr : AclOpAttr
+    {
+        int64_t dim = -1;
+        bool keepdim = false;
+    };
+
+    struct SearchSortedAttr : AclOpAttr
+    {
+        bool outInt32 = false;
+        bool right = false;
+    };
+
+    struct Unique2Attr : AclOpAttr
+    {
+        bool sorted = true;
+        bool returnInverse = false;
+        bool returnCounts = false;
+    };
+
+    struct HistcAttr : AclOpAttr
+    {
+        int64_t bins = 100;
+        double minVal = 0.0;
+        double maxVal = 0.0;
+    };
+
     struct ConcatAttr : AclOpAttr
     {
         int64_t tensorNum;

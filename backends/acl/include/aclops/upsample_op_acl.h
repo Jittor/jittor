@@ -39,4 +39,13 @@ namespace jittor
     public:
         UpsampleNearest2dBackwardOpRunner();
     };
+
+    class UpsampleBilinear2dBackwardOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+
+    public:
+        UpsampleBilinear2dBackwardOpRunner();
+    };
 }

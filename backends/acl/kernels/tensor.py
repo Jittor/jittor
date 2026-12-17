@@ -62,8 +62,136 @@ def _clamp_acl(input, min_value, max_value):
     return None
 
 
+_ACL_FLOAT_AND_INT_DTYPES = (
+    "float16", "bfloat16", "float32", "int8", "int16", "int32", "int64", "uint8",
+)
+
+
+def _dt_in(var, allowed):
+    return _jittor_dtype_name(var.dtype) in allowed
+
+
 def triu_acl(x, diagonal=0):
     return TriuACL()(x, diagonal)
+
+
+def tril_acl(input, diagonal=0):
+    if input.ndim >= 2 and _dt_in(input, _ACL_FLOAT_AND_INT_DTYPES):
+        from .ops.triu_op import TrilACL
+        return TrilACL.apply(input, diagonal)
+    return None
+
+
+def diag_acl(x, diagonal=0):
+    if x.ndim in (1, 2) and x.numel() > 0 and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES):
+        from .ops.triu_op import DiagACL
+        return DiagACL.apply(x, diagonal)
+    return None
+
+
+def cummin_acl(x, dim):
+    if x.ndim >= 1 and x.numel() > 0 and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES):
+        from .ops.triu_op import CumminACL
+        return CumminACL.apply(x, dim)
+    return None
+
+
+def histc_acl(x, bins, min_val, max_val):
+    if x.numel() > 0 and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES):
+        from .ops.triu_op import histc_acl_call
+        return histc_acl_call(x, bins, min_val, max_val)
+    return None
+
+
+def atan2_acl(y, x):
+    if (isinstance(y, jt.Var) and isinstance(x, jt.Var)
+            and y.numel() > 0 and x.numel() > 0
+            and _dt_in(y, ("float16", "bfloat16", "float32"))
+            and _jittor_dtype_name(y.dtype) == _jittor_dtype_name(x.dtype)):
+        from .ops.triu_op import Atan2ACL
+        return Atan2ACL.apply(y, x)
+    return None
+
+
+def spatial_pad_acl(x, padding, mode):
+    if any(w < 0 for w in padding):
+        return None
+    if mode not in ("reflect", "replicate", "circular"):
+        return None
+    dims = len(padding) // 2
+    if mode in ("reflect", "replicate"):
+        if dims not in (1, 2, 3):
+            return None
+        if dims == 1 and x.ndim not in (2, 3):
+            return None
+        if dims == 2 and x.ndim not in (3, 4):
+            return None
+        if dims == 3 and x.ndim not in (4, 5):
+            return None
+    else:
+        if dims not in (2, 3):
+            return None
+        if dims == 2 and x.ndim not in (3, 4):
+            return None
+        if dims == 3 and x.ndim not in (4, 5):
+            return None
+    for i in range(dims):
+        sz = int(x.shape[x.ndim - 1 - i])
+        pl, pr = int(padding[2 * i]), int(padding[2 * i + 1])
+        if sz <= 0:
+            return None
+        if mode in ("reflect", "circular") and (pl >= sz or pr >= sz):
+            return None
+    dt = _jittor_dtype_name(x.dtype)
+    if dt not in _ACL_FLOAT_AND_INT_DTYPES:
+        return None
+    from .ops.pad_op import SpatialPadACL
+    if dt == "bfloat16" and mode in ("replicate", "circular"):
+        return SpatialPadACL.apply(x.cast("float32"), padding, mode).cast("bfloat16")
+    return SpatialPadACL.apply(x, padding, mode)
+
+
+def argsort_indices_acl(x, dim, descending):
+    if x.ndim >= 1 and x.numel() > 0 and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES):
+        if _dt_in(x, ("bfloat16",)) and soc_name().startswith("Ascend310P"):
+            return None
+        from .ops.sort_op import argsort_acl_call
+        return argsort_acl_call(x, dim, descending)
+    return None
+
+
+def kthvalue_acl(x, k, dim, keepdim):
+    if x.ndim >= 1 and x.numel() > 0 and _dt_in(x, ("float16", "bfloat16", "float32", "int32")):
+        from .ops.sort_op import KthvalueACL
+        return KthvalueACL.apply(x, k, dim, keepdim)
+    return None
+
+
+def median_acl(x, dim=None, keepdim=False):
+    if x.ndim >= 1 and x.numel() > 0 and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES):
+        from .ops.sort_op import MedianDimACL, median_full_acl_call
+        if dim is None:
+            return median_full_acl_call(x)
+        return MedianDimACL.apply(x, dim, keepdim)
+    return None
+
+
+def searchsorted_acl(sorted_seq, values, right, out_int32):
+    if (sorted_seq.ndim >= 1 and values.ndim >= 1
+            and sorted_seq.numel() > 0 and values.numel() > 0
+            and _dt_in(sorted_seq, _ACL_FLOAT_AND_INT_DTYPES)
+            and _jittor_dtype_name(sorted_seq.dtype) == _jittor_dtype_name(values.dtype)):
+        from .ops.sort_op import searchsorted_acl_call
+        return searchsorted_acl_call(sorted_seq, values, right, out_int32)
+    return None
+
+
+def unique_acl(x, sorted=True, return_inverse=False, return_counts=False, dim=None):
+    if (dim is None and x.numel() > 0
+            and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES + ("bool",))):
+        from .ops.sort_op import unique2_acl_call
+        return unique2_acl_call(x, sorted=sorted, return_inverse=return_inverse, return_counts=return_counts)
+    return None
 
 
 def flip_acl(x, dim):

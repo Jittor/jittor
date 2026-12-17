@@ -13,4 +13,44 @@ namespace jittor
         TriuOpRunner();
     };
 
+    class TrilOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+    public:
+        TrilOpRunner();
+    };
+
+    class DiagOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+    public:
+        DiagOpRunner();
+    };
+
+    class CumminOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+    public:
+        CumminOpRunner();
+    };
+
+    class HistcOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+    public:
+        HistcOpRunner();
+    };
+
+    class Atan2OpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+    public:
+        Atan2OpRunner();
+    };
+
 }

@@ -31,6 +31,11 @@ _KERNEL_GAPS = {
             "MaxpoolBackward",  # aclnnMaxPool2dWithIndicesBackward
             "Avgpool",  # aclnnAvgPool2d
             "AvgpoolBackward",  # aclnnAvgPool2dBackward
+            "Maxpool3d",
+            "Maxpool3dBackward",
+            "Avgpool3d",
+            "Avgpool3dBackward",
+            "ConvTranspose2dBackward",
         )
     ),
 }
