@@ -210,3 +210,162 @@ class TestLegacySchedulerSingleLRStore(unittest.TestCase):
                     sched.last_epoch = getattr(sched, "last_epoch", 0) + 1
                     if hasattr(sched, "cur_epoch"):
                         sched.cur_epoch += 1
+
+    def test_cosine_and_multistep_last_epoch_resume_matches_uninterrupted(self):
+        # CosineAnnealingLR resume (including at T_max boundary where old recurrence divided by 0).
+        opt_full = self._opt(2, lr=1.0)
+        sched_full = jt.lr_scheduler.CosineAnnealingLR(opt_full, T_max=10, eta_min=0.1)
+        full_trace = []
+        for _ in range(15):
+            sched_full.step()
+            full_trace.append(self._effective(opt_full))
+
+        for resume_at in (4, 10):
+            with self.subTest(scheduler="CosineAnnealingLR", resume_at=resume_at):
+                opt_res = self._opt(2, lr=1.0)
+                sched_res = jt.lr_scheduler.CosineAnnealingLR(
+                    opt_res, T_max=10, eta_min=0.1, last_epoch=resume_at
+                )
+                for step_idx in range(resume_at + 1, 15):
+                    sched_res.step()
+                    np.testing.assert_allclose(
+                        self._effective(opt_res), full_trace[step_idx], rtol=1e-9, atol=1e-12
+                    )
+
+        # MultiStepLR resume + non-shared default milestones list.
+        opt_ms_full = self._opt(2, lr=1.0)
+        sched_ms_full = jt.lr_scheduler.MultiStepLR(opt_ms_full, milestones=[2, 5], gamma=0.5)
+        ms_trace = []
+        for _ in range(8):
+            sched_ms_full.step()
+            ms_trace.append(self._effective(opt_ms_full))
+
+        opt_ms_res = self._opt(2, lr=1.0)
+        sched_ms_res = jt.lr_scheduler.MultiStepLR(
+            opt_ms_res, milestones=[2, 5], gamma=0.5, last_epoch=3
+        )
+        for step_idx in range(4, 8):
+            sched_ms_res.step()
+            np.testing.assert_allclose(
+                self._effective(opt_ms_res), ms_trace[step_idx], rtol=1e-9
+            )
+
+        s_a = jt.lr_scheduler.MultiStepLR(self._opt(1, lr=1.0))
+        s_b = jt.lr_scheduler.MultiStepLR(self._opt(1, lr=1.0))
+        s_a.milestones.append(7)
+        self.assertEqual(s_b.milestones, [])
+
+        # MultiStepLR preserves manual LR edits and groups added via add_param_group().
+        opt_dyn = jt.optim.SGD([{"params": [jt.array([1.0])], "lr": 1.0}], lr=1.0)
+        sched_dyn = jt.lr_scheduler.MultiStepLR(opt_dyn, milestones=[2], gamma=0.5)
+        opt_dyn.param_groups[0]["lr"] = 0.8
+        opt_dyn.add_param_group({"params": [jt.array([2.0])], "lr": 2.0})
+        sched_dyn.step()  # last_epoch=0
+        sched_dyn.step()  # last_epoch=1
+        np.testing.assert_allclose(self._effective(opt_dyn), [0.8, 2.0], rtol=1e-9)
+        sched_dyn.step()  # last_epoch=2 (milestone)
+        np.testing.assert_allclose(self._effective(opt_dyn), [0.4, 1.0], rtol=1e-9)
+
+        # LambdaLR handles C builtins without __dict__ (e.g. math.exp) and callable
+        # types with read-only mappingproxy __dict__ (e.g. float), rejecting non-callables.
+        import math as _math
+        for fn in (_math.exp, float):
+            with self.subTest(builtin_lambda=fn):
+                opt_bi = self._opt(1, lr=1.0)
+                sched_bi = jt.optim.LambdaLR(opt_bi, fn)
+                sd_bi = sched_bi.state_dict()
+                self.assertEqual(sd_bi["lr_lambdas"], [None])
+                sched_bi.load_state_dict(sd_bi)
+        with self.assertRaises(TypeError):
+            jt.optim.LambdaLR(self._opt(1, lr=1.0), 0.5)
+
+        # Fresh CosineAnnealingLR after LambdaLR warmup starts from the warmed LR, not old initial_lr.
+        opt_wu = self._opt(2, lr=1.0)
+        jt.optim.LambdaLR(opt_wu, lambda epoch: 0.5)
+        cos_after = jt.lr_scheduler.CosineAnnealingLR(opt_wu, T_max=4)
+        cos_after.step()
+        np.testing.assert_allclose(self._effective(opt_wu), [0.5, 0.5], rtol=1e-9)
+
+        # Direct get_lr() on MultiStepLR constructed with last_epoch on a milestone must not double-decay.
+        opt_ms_hit = self._opt(1, lr=1.0)
+        ms_hit = jt.lr_scheduler.MultiStepLR(opt_ms_hit, milestones=[2, 5], gamma=0.5, last_epoch=2)
+        np.testing.assert_allclose(ms_hit.get_lr(), [0.5], rtol=1e-9)
+        ms_hit.update_lr()
+        np.testing.assert_allclose(self._effective(opt_ms_hit), [0.5], rtol=1e-9)
+
+    def test_native_and_legacy_scheduler_state_dict_roundtrip(self):
+        import tempfile
+        from pathlib import Path
+
+        class _StatefulScale:
+            def __init__(self, rate):
+                self.rate = rate
+            def __call__(self, epoch):
+                return self.rate ** epoch
+
+        # 1. Native jt.optim.LambdaLR checkpoint (including pickle/jt.save with lambda + stateful callable).
+        opt1 = self._opt(2, lr=1.0)
+        s1 = jt.optim.LambdaLR(opt1, [lambda e: 0.9 ** e, _StatefulScale(0.5)])
+        for _ in range(4):
+            s1.step()
+        saved = s1.state_dict()
+        self.assertNotIn("optimizer", saved)
+        self.assertEqual(saved["lr_lambdas"], [None, {"rate": 0.5}])
+
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = Path(td) / "sched.pkl"
+            jt.save(saved, ckpt)
+            reloaded = jt.load(ckpt)
+
+        opt2 = self._opt(2, lr=1.0)
+        target_callable = _StatefulScale(0.99)
+        s2 = jt.optim.LambdaLR(opt2, [lambda e: 0.9 ** e, target_callable])
+        s2.load_state_dict(reloaded)
+        self.assertIs(s2.optimizer, opt2)
+        self.assertEqual(target_callable.rate, 0.5)
+        self.assertEqual(s2.get_last_lr(), s1.get_last_lr())
+        for _ in range(3):
+            s1.step()
+            s2.step()
+            np.testing.assert_allclose(self._effective(opt2), self._effective(opt1), rtol=1e-9)
+
+        # Missing _last_lr in loaded state dict falls back cleanly without crashing.
+        reloaded_no_last = dict(reloaded)
+        reloaded_no_last.pop("_last_lr", None)
+        s2.load_state_dict(reloaded_no_last)
+        self.assertEqual(len(s2.get_last_lr()), 2)
+
+        # 2. All legacy schedulers round-trip state_dict cleanly.
+        for name, make in (
+            ("CosineAnnealingLR", lambda o: jt.lr_scheduler.CosineAnnealingLR(o, T_max=8, eta_min=0.05)),
+            ("ExponentialLR", lambda o: jt.lr_scheduler.ExponentialLR(o, gamma=0.8)),
+            ("StepLR", lambda o: jt.lr_scheduler.StepLR(o, step_size=2, gamma=0.5)),
+            ("MultiStepLR", lambda o: jt.lr_scheduler.MultiStepLR(o, milestones=[2, 5], gamma=0.5)),
+        ):
+            with self.subTest(legacy_roundtrip=name):
+                o_a = self._opt(2, lr=1.0)
+                o_b = self._opt(2, lr=1.0)
+                sc_a = make(o_a)
+                sc_b = make(o_b)
+                for _ in range(3):
+                    sc_a.step()
+                o_b.load_state_dict(o_a.state_dict())
+                sc_b.load_state_dict(sc_a.state_dict())
+                self.assertIs(sc_b.optimizer, o_b)
+                for _ in range(4):
+                    sc_a.step()
+                    sc_b.step()
+                    np.testing.assert_allclose(self._effective(o_b), self._effective(o_a), rtol=1e-9)
+
+        # ReduceLROnPlateau state_dict round-trip.
+        o_p1 = self._opt(1, lr=1.0)
+        o_p2 = self._opt(1, lr=1.0)
+        p1 = jt.lr_scheduler.ReduceLROnPlateau(o_p1, factor=0.5, patience=2, threshold=0.0)
+        p2 = jt.lr_scheduler.ReduceLROnPlateau(o_p2, factor=0.5, patience=2, threshold=0.0)
+        for v in (1.0, 1.0, 1.0):
+            p1.step(v)
+        o_p2.load_state_dict(o_p1.state_dict())
+        p2.load_state_dict(p1.state_dict())
+        p1.step(1.0)
+        p2.step(1.0)
+        np.testing.assert_allclose(self._effective(o_p2), self._effective(o_p1), rtol=1e-9)

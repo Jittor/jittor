@@ -75,12 +75,15 @@ class LRScheduler:
     def get_lr(self):
         return list(self.base_lrs)
     def get_last_lr(self):
-        return list(self._last_lr)
+        last = getattr(self, "_last_lr", None)
+        return list(_base_lrs(self.optimizer) if last is None else last)
     def state_dict(self):
         return {k: v for k, v in self.__dict__.items()
                 if k not in ("optimizer", "_is_initial")}
     def load_state_dict(self, sd):
-        self.__dict__.update(sd)
+        self.__dict__.update({k: v for k, v in sd.items() if k != "optimizer"})
+        if "_last_lr" not in sd or getattr(self, "_last_lr", None) is None:
+            self._last_lr = _base_lrs(self.optimizer)
     def step(self, epoch=None):
         self._step_count += 1
         with _enable_get_lr_call(self):
@@ -109,10 +112,14 @@ def _lambda_state_dict(scheduler):
 def _load_lambda_state_dict(scheduler, state):
     # Keep the receiving callables and the caller's checkpoint dictionary intact.
     lambda_states = state["lr_lambdas"]
-    scheduler.__dict__.update({k: v for k, v in state.items() if k != "lr_lambdas"})
+    scheduler.__dict__.update(
+        {k: v for k, v in state.items() if k not in ("optimizer", "lr_lambdas")}
+    )
     for index, attrs in enumerate(lambda_states):
         if attrs is not None:
             scheduler.lr_lambdas[index].__dict__.update(attrs)
+    if "_last_lr" not in state or getattr(scheduler, "_last_lr", None) is None:
+        scheduler._last_lr = _base_lrs(scheduler.optimizer)
 
 
 def _lr_lambdas(optimizer, lr_lambda):

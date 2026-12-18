@@ -67,6 +67,38 @@ def test_partial_and_group_validation(name):
         cls(MetadataOptimizer(), fn, last_epoch=2)
 
 
+def test_load_state_dict_recovers_missing_last_lr_and_preserves_optimizer():
+    opt = MetadataOptimizer([{"lr": 0.1}, {"lr": 0.2}])
+    sched = torch.optim.lr_scheduler.StepLR(opt, step_size=1, gamma=0.5)
+    opt.step()
+    sched.step()
+    sd = sched.state_dict()
+    sd.pop("_last_lr", None)
+    sd["optimizer"] = "should-be-ignored"
+
+    opt2 = MetadataOptimizer([{"lr": 0.05}, {"lr": 0.1}])
+    sched2 = torch.optim.lr_scheduler.StepLR(opt2, step_size=1, gamma=0.5)
+    # Restore optimizer LRs first, then load legacy scheduler checkpoint without _last_lr.
+    opt2.param_groups[0]["lr"] = 0.025
+    opt2.param_groups[1]["lr"] = 0.05
+    del sched2._last_lr
+    sched2.load_state_dict(sd)
+    assert sched2.optimizer is opt2
+    assert sched2.get_last_lr() == [0.025, 0.05]
+
+    # LambdaLR path with missing _last_lr as well.
+    lopt = MetadataOptimizer([{"lr": 0.04}])
+    lsched = torch.optim.lr_scheduler.LambdaLR(lopt, lambda e: 0.5 ** e)
+    lsd = lsched.state_dict()
+    lsd.pop("_last_lr", None)
+    lsd["optimizer"] = "should-be-ignored"
+    lopt.param_groups[0]["lr"] = 0.01
+    del lsched._last_lr
+    lsched.load_state_dict(lsd)
+    assert lsched.optimizer is lopt
+    assert lsched.get_last_lr() == [0.01]
+
+
 def test_initial_lr_resume_and_live_context_flags():
     events = []
     class Observed(torch.optim.lr_scheduler.LambdaLR):
