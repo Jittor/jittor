@@ -113,8 +113,12 @@ class LinearBiasACL:
     def __call__(self, x, weight, bias):
         ndim = x.ndim
         if ndim == 2:
+            if not x._storage_is_contiguous():
+                x = x.contiguous()
             return mapped_matmul(x, weight, False, True, bias)
         if ndim == 1:
+            if not x._storage_is_contiguous():
+                x = x.contiguous()
             return mapped_matmul(x.reshape((1, x.shape[0])), weight, False, True, bias).reshape((weight.shape[0],))
         flat = x.reshape((-1, x.shape[-1]))
         out = mapped_matmul(flat, weight, False, True, bias)

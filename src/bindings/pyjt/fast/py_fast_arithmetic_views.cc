@@ -1,4 +1,10 @@
 #include "bindings/pyjt/fast/py_fast_internal.h"
+#include "ops/binary_op.h"
+#include "ops/broadcast_to_op.h"
+#include "ops/unary_op.h"
+#include "ops/composite/array_op.h"
+#include <cmath>
+#include <cstring>
 
 namespace jittor {
 using namespace compat_fast_detail;
@@ -12,7 +18,7 @@ auto make_fast_cat2 = op_constructor<VarPtr, Var*, Var*, int, bool>("fast_cat2")
 } // namespace
 
 namespace {
-enum BinaryCode { B_ADD, B_RADD, B_SUB, B_RSUB, B_MUL, B_RMUL, B_TRUEDIV, B_RTRUEDIV, B_COUNT };
+enum BinaryCode { B_ADD, B_RADD, B_SUB, B_RSUB, B_MUL, B_RMUL, B_TRUEDIV, B_RTRUEDIV, B_MOD, B_COUNT };
 binaryfunc binary_slots[B_COUNT] = {};
 bool binary_reflected[B_COUNT] = {};
 PyObject* mark_cpu_like_fn = nullptr;
@@ -175,18 +181,164 @@ PyObject* autocast_tensor_binary(PyObject* self, PyObject* other, int code) {
     return fast_binary(self, other, code);
 }
 
+bool try_eval_host_const_scalar(Var* v, double& out, int depth = 0) {
+    if (!v || depth > 6 || v->num != 1)
+        return false;
+    if (v->is_finished()) {
+        if (!v->mem_ptr || !v->allocator || v->allocator->is_cuda())
+            return false;
+        const NanoString dt = v->dtype();
+        if (dt == ns_float32) {
+            float fv = 0.0f;
+            std::memcpy(&fv, v->mem_ptr, sizeof(fv));
+            out = static_cast<double>(fv);
+            return true;
+        }
+        if (dt == ns_float64) {
+            std::memcpy(&out, v->mem_ptr, sizeof(out));
+            return true;
+        }
+        if (dt == ns_int32) {
+            int32_t iv = 0;
+            std::memcpy(&iv, v->mem_ptr, sizeof(iv));
+            out = static_cast<double>(iv);
+            return true;
+        }
+        if (dt == ns_int64) {
+            int64_t iv = 0;
+            std::memcpy(&iv, v->mem_ptr, sizeof(iv));
+            out = static_cast<double>(iv);
+            return true;
+        }
+        return false;
+    }
+    Op* op = v->input();
+    if (!op)
+        return false;
+    if (op->is_op(op_ids::array())) {
+        auto* aop = static_cast<ArrayOp*>(op);
+        if (!aop->host_value_known() || !aop->ptr<void>())
+            return false;
+        const NanoString dt = aop->output->dtype();
+        if (dt == ns_float32) {
+            float fv = 0.0f;
+            std::memcpy(&fv, aop->ptr<void>(), sizeof(fv));
+            out = static_cast<double>(fv);
+            return true;
+        }
+        if (dt == ns_float64) {
+            std::memcpy(&out, aop->ptr<void>(), sizeof(out));
+            return true;
+        }
+        if (dt == ns_int32) {
+            int32_t iv = 0;
+            std::memcpy(&iv, aop->ptr<void>(), sizeof(iv));
+            out = static_cast<double>(iv);
+            return true;
+        }
+        if (dt == ns_int64) {
+            int64_t iv = 0;
+            std::memcpy(&iv, aop->ptr<void>(), sizeof(iv));
+            out = static_cast<double>(iv);
+            return true;
+        }
+        return false;
+    }
+    static OpId clone_id = has_op("clone") ? get_op_id("clone") : OpId{};
+    static OpId reshape_id = has_op("reshape") ? get_op_id("reshape") : OpId{};
+    if (((has_op("clone") && op->is_op(clone_id))
+            || (has_op("reshape") && op->is_op(reshape_id)))
+            && op->_inputs.size() == 1)
+        return try_eval_host_const_scalar(op->inputs().front(), out, depth + 1);
+    if (op->is_op(op_ids::broadcast_to())) {
+        auto* bc = static_cast<BroadcastToOp*>(op);
+        if (bc->inputs().size() == 1 && bc->x && bc->x->num == 1)
+            return try_eval_host_const_scalar(bc->x, out, depth + 1);
+        return false;
+    }
+    if (op->is_op(op_ids::unary())) {
+        auto* uop = static_cast<UnaryOp*>(op);
+        double x = 0.0;
+        if (!try_eval_host_const_scalar(uop->x, x, depth + 1))
+            return false;
+        if (uop->ns == ns_cast) {
+            if (uop->y->dtype() == ns_float32) out = static_cast<double>(static_cast<float>(x));
+            else if (uop->y->dtype() == ns_float64) out = x;
+            else return false;
+            return true;
+        }
+        if (uop->ns == ns_sqrt) {
+            if (x < 0.0) return false;
+            out = std::sqrt(x);
+            return true;
+        }
+        if (uop->ns == ns_negative) { out = -x; return true; }
+        if (uop->ns == ns_abs) { out = std::fabs(x); return true; }
+        if (uop->ns == ns_exp) { out = std::exp(x); return true; }
+        if (uop->ns == ns_log) {
+            if (x <= 0.0) return false;
+            out = std::log(x);
+            return true;
+        }
+        return false;
+    }
+    if (op->is_op(op_ids::binary())) {
+        auto* bop = static_cast<BinaryOp*>(op);
+        double a = 0.0, b = 0.0;
+        if (!try_eval_host_const_scalar(bop->x, a, depth + 1)
+                || !try_eval_host_const_scalar(bop->y, b, depth + 1))
+            return false;
+        if (bop->ns == ns_add) { out = a + b; return true; }
+        if (bop->ns == ns_subtract) { out = a - b; return true; }
+        if (bop->ns == ns_multiply) { out = a * b; return true; }
+        if (bop->ns == ns_divide) {
+            if (b == 0.0) return false;
+            out = a / b;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
 PyObject* fast_binary(PyObject* self, PyObject* other, int code) {
     if (code < 0 || code >= B_COUNT || !binary_slots[code] || !mark_cpu_like_fn
             || !is_var(self))
         return none();
     NanoString own = GET_RAW_PTR(VarHolder, self)->var->dtype();
-    bool division = code >= B_TRUEDIV;
+    bool division = (code == B_TRUEDIV || code == B_RTRUEDIV);
+    bool is_mod = (code == B_MOD);
     bool scalar = false;
     if (is_var(other)) {
         Var* sv = GET_RAW_PTR(VarHolder, self)->var;
         Var* ov = GET_RAW_PTR(VarHolder, other)->var;
         if (ov->dtype() != own) return none();
-        if (division ? !(is_floating(own) || own.is_complex()) : is_uint(own)) return none();
+        if (is_mod) {
+            if (is_uint(own) || own == ns_bool) return none();
+        } else if (division ? !(is_floating(own) || own.is_complex()) : is_uint(own)) {
+            return none();
+        }
+        // Fold a pending/finished 0-D stop-grad CPU constant scalar expression
+        // (e.g. `torch.sqrt(torch.tensor(64.0) * 3)` in DeBERTa) directly into a
+        // device-placed 0-D ArrayOp, avoiding JIT_cpu:1 execution, H2D DeviceCopyOp,
+        // and enabling ACL ScalarBinaryFold.
+        if (!is_mod && is_floating(own) && own == ns_float32
+                && sv->shape.size() > 0 && ov->shape.size() == 0 && ov->is_stop_grad()
+                && sv->placement.explicit_backend && sv->placement.device.backend != BackendId::Cpu
+                && construction_target_backend(ov) == BackendId::Cpu) {
+            double sval = 0.0;
+            if (try_eval_host_const_scalar(ov, sval) && std::isfinite(sval)) {
+                float f32 = static_cast<float>(sval);
+                PyTensorFrontendScope scope(self, nullptr, 0, false);
+                TensorPlacementScope placement_scope(sv->placement);
+                PyObjHolder b(wrap_like(self, new VarHolder(make_array((const void*)&f32, {}, ns_float32))));
+                GET_RAW_PTR(VarHolder, b.obj)->stop_grad();
+                PyObject* out = binary_reflected[code]
+                    ? binary_slots[code](b.obj, self) : binary_slots[code](self, b.obj);
+                if (!out || out == Py_NotImplemented || !is_var(out)) return out;
+                return mark_like(out, self, other);
+            }
+        }
         // Algebraic identity: adding a length-1 IndexOp (always [0], e.g.
         // `torch.arange(1, device=dev) + cumulative_length` in StaticCache)
         // to an integer tensor of identical shape (1,) and backend is a no-op
@@ -215,18 +367,54 @@ PyObject* fast_binary(PyObject* self, PyObject* other, int code) {
     } else if (division) {
         // A float divisor of a floating tensor, built as `_true_division`
         // builds it; anything else -- an int, a reflected division -- stays
-        // there.
-        if (code != B_TRUEDIV || !widen_division || !PyFloat_CheckExact(other)
-                || !is_floating(own))
+        // there. Non-float64 uses float32 opmath and is safe on ACL as well.
+        if (code != B_TRUEDIV || (!widen_division && own == ns_float64)
+                || !PyFloat_CheckExact(other) || !is_floating(own))
             return none();
         return scalar_division(self, other, own);
     } else if (PyFloat_CheckExact(other)) {
-        if (!is_floating(own)) return none();
+        if (is_mod || !is_floating(own)) return none();
         scalar = true;
     } else if (PyLong_CheckExact(other)) {
-        if (!is_floating(own) && !(own.is_int() && !is_uint(own) && own != ns_bool)
-                && own != ns_uint8)
+        if (is_mod) {
+            if (own != ns_int64 && own != ns_int32) return none();
+        } else if (!is_floating(own) && !(own.is_int() && !is_uint(own) && own != ns_bool)
+                && own != ns_uint8) {
             return none();
+        }
+        // Build int64 Python scalar directly as a 0-D int64 ArrayOp so Jittor
+        // never truncates >2^31 literals to int32 or emits int32->bcast->cast(int64).
+        if (own == ns_int64) {
+            int overflow = 0;
+            long long val = PyLong_AsLongLongAndOverflow(other, &overflow);
+            if (PyErr_Occurred()) {
+                PyErr_Clear();
+                return none();
+            }
+            if (overflow || (is_mod && val == 0))
+                return none();
+            int64_t v64 = static_cast<int64_t>(val);
+            Var* sv = GET_RAW_PTR(VarHolder, self)->var;
+            PyTensorFrontendScope scope(self, nullptr, 0, false);
+            TensorPlacementScope placement_scope(
+                sv->placement.explicit_backend ? sv->placement : current_tensor_placement());
+            PyObjHolder b(wrap_like(self, new VarHolder(make_array((const void*)&v64, {}, ns_int64))));
+            GET_RAW_PTR(VarHolder, b.obj)->stop_grad();
+            PyObject* out = binary_reflected[code]
+                ? binary_slots[code](b.obj, self) : binary_slots[code](self, b.obj);
+            if (!out || out == Py_NotImplemented || !is_var(out)) return out;
+            return mark_like(out, self, other);
+        }
+        if (is_mod) {
+            int overflow = 0;
+            long long val = PyLong_AsLongLongAndOverflow(other, &overflow);
+            if (PyErr_Occurred()) {
+                PyErr_Clear();
+                return none();
+            }
+            if (overflow || val == 0)
+                return none();
+        }
         scalar = true;
     } else {
         return none();

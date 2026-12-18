@@ -653,6 +653,7 @@ namespace jittor
         {
             bool active = false;
             bool reverse_scalar = false;
+            bool is_identity = false;
             int tensor_port = 0;
             int cast_op = -1;
             int bcast_op = -1;
@@ -672,16 +673,19 @@ namespace jittor
         SmallVector<BcastBinaryFold, 32> bcast_folds;
         SmallVector<uint8_t, 32> skip_op;
         SmallVector<uint8_t, 32> bcast_used_by_fold2;
+        SmallVector<Var *, 32> silu_folds;
         scalar_folds.reserve(len);
         bcast_folds.reserve(len);
         skip_op.reserve(len);
         bcast_used_by_fold2.reserve(len);
+        silu_folds.reserve(len);
         for (int i = 0; i < len; ++i)
         {
             scalar_folds.push_back(ScalarBinaryFold{});
             bcast_folds.push_back(BcastBinaryFold{});
             skip_op.push_back(0);
             bcast_used_by_fold2.push_back(0);
+            silu_folds.push_back(nullptr);
         }
 
         auto scalar_binary_eff_ns = [](NanoString ns, int scalar_port, NanoString dtype,
@@ -726,37 +730,68 @@ namespace jittor
             return false;
         };
 
-        auto convert_host_scalar = [](ArrayOp *aop, NanoString dst_dt, char out_bytes[8]) -> bool {
-            if (!aop || aop->output->num != 1 || !aop->host_value_known())
-                return false;
-            const NanoString src_dt = aop->output->dtype();
+        auto float32_to_fp16_bits = [](float f) -> uint16_t {
+            uint32_t u = 0;
+            std::memcpy(&u, &f, sizeof(u));
+            uint16_t sign = static_cast<uint16_t>((u >> 16) & 0x8000u);
+            int32_t exp = static_cast<int32_t>((u >> 23) & 0xFFu) - 127 + 15;
+            uint32_t mant = u & 0x007FFFFFu;
+            if ((u & 0x7F800000u) == 0x7F800000u)
+                return static_cast<uint16_t>(sign | 0x7C00u | (mant ? ((mant >> 13) | 1u) : 0u));
+            if (exp <= 0) {
+                if (exp < -10) return sign;
+                mant |= 0x00800000u;
+                int shift = 14 - exp;
+                uint32_t half_m = mant >> shift;
+                uint32_t rem = mant & ((1u << shift) - 1u);
+                uint32_t halfway = 1u << (shift - 1);
+                if (rem > halfway || (rem == halfway && (half_m & 1u))) half_m++;
+                return static_cast<uint16_t>(sign | half_m);
+            }
+            if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+            uint32_t round_bit = (mant >> 12) & 1u;
+            uint32_t sticky = mant & 0x0FFFu;
+            uint32_t half_m = mant >> 13;
+            if (round_bit && (sticky || (half_m & 1u))) {
+                half_m++;
+                if (half_m == 0x0400u) {
+                    half_m = 0;
+                    exp++;
+                    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+                }
+            }
+            return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | half_m);
+        };
+
+        auto convert_host_scalar_ptr = [&](const void *ptr, NanoString src_dt, int src_dsize,
+                                           NanoString dst_dt, char out_bytes[8]) -> bool {
+            if (!ptr) return false;
             if (src_dt == dst_dt)
             {
-                std::memcpy(out_bytes, aop->ptr<void>(), aop->output->dsize());
+                std::memcpy(out_bytes, ptr, src_dsize);
                 return true;
             }
-            // Convert integer/float host scalar to dst_dt cleanly on host.
             double fval = 0.0;
             int64_t ival = 0;
             bool is_int_src = false;
             if (src_dt == ns_int32)
             {
                 int32_t v = 0;
-                std::memcpy(&v, aop->ptr<void>(), sizeof(v));
+                std::memcpy(&v, ptr, sizeof(v));
                 ival = v;
                 fval = static_cast<double>(v);
                 is_int_src = true;
             }
             else if (src_dt == ns_int64)
             {
-                std::memcpy(&ival, aop->ptr<void>(), sizeof(ival));
+                std::memcpy(&ival, ptr, sizeof(ival));
                 fval = static_cast<double>(ival);
                 is_int_src = true;
             }
             else if (src_dt == ns_bool)
             {
                 uint8_t v = 0;
-                std::memcpy(&v, aop->ptr<void>(), sizeof(v));
+                std::memcpy(&v, ptr, sizeof(v));
                 ival = v ? 1 : 0;
                 fval = v ? 1.0 : 0.0;
                 is_int_src = true;
@@ -764,12 +799,12 @@ namespace jittor
             else if (src_dt == ns_float32)
             {
                 float v = 0.0f;
-                std::memcpy(&v, aop->ptr<void>(), sizeof(v));
+                std::memcpy(&v, ptr, sizeof(v));
                 fval = static_cast<double>(v);
             }
             else if (src_dt == ns_float64)
             {
-                std::memcpy(&fval, aop->ptr<void>(), sizeof(fval));
+                std::memcpy(&fval, ptr, sizeof(fval));
             }
             else
             {
@@ -820,6 +855,12 @@ namespace jittor
                 std::memcpy(out_bytes, &dst, sizeof(dst));
                 return true;
             }
+            if (dst_dt == ns_float16)
+            {
+                uint16_t h = float32_to_fp16_bits(static_cast<float>(fval));
+                std::memcpy(out_bytes, &h, sizeof(h));
+                return true;
+            }
             if (dst_dt == ns_bfloat16)
             {
                 float f = static_cast<float>(fval);
@@ -835,6 +876,350 @@ namespace jittor
             }
             return false;
         };
+
+        auto convert_host_scalar = [&](ArrayOp *aop, NanoString dst_dt, char out_bytes[8]) -> bool {
+            if (!aop || aop->output->num != 1 || !aop->host_value_known())
+                return false;
+            return convert_host_scalar_ptr(
+                aop->ptr<void>(), aop->output->dtype(), aop->output->dsize(), dst_dt, out_bytes);
+        };
+
+        auto is_identity_scalar = [&](NanoString eff_ns, bool rev_scalar, NanoString dt,
+                                      const char bytes[8]) -> bool {
+            if (eff_ns == ns_multiply || (eff_ns == ns_divide && !rev_scalar))
+            {
+                if (dt == ns_float32) {
+                    uint32_t u = 0; std::memcpy(&u, bytes, 4);
+                    return u == 0x3F800000u;
+                }
+                if (dt == ns_float16) {
+                    uint16_t h = 0; std::memcpy(&h, bytes, 2);
+                    return h == 0x3C00u;
+                }
+                if (dt == ns_bfloat16) {
+                    uint16_t bf = 0; std::memcpy(&bf, bytes, 2);
+                    return bf == 0x3F80u;
+                }
+                if (dt == ns_int32) {
+                    int32_t v = 0; std::memcpy(&v, bytes, 4);
+                    return v == 1;
+                }
+                if (dt == ns_int64) {
+                    int64_t v = 0; std::memcpy(&v, bytes, 8);
+                    return v == 1;
+                }
+                return false;
+            }
+            // Integer +/- 0 is exact; do NOT elide floating +/- 0.0 (-0.0 + 0.0 == +0.0).
+            if (eff_ns == ns_add || (eff_ns == ns_subtract && !rev_scalar))
+            {
+                if (dt == ns_int32) {
+                    int32_t v = 0; std::memcpy(&v, bytes, 4);
+                    return v == 0;
+                }
+                if (dt == ns_int64) {
+                    int64_t v = 0; std::memcpy(&v, bytes, 8);
+                    return v == 0;
+                }
+            }
+            return false;
+        };
+
+        // Fast general algebraic FusedOp dispatch (single output, standard float dtypes):
+        //   1) SiLU: x * sigmoid(x) -> aclnnSilu
+        //   2) Tanh-approx GELU: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3))) -> aclnnGeluV2(1)
+        if (op->outputs().size() == 1 && len >= 2 && len <= 24)
+        {
+            Var *out_v = op->outputs().front();
+            const NanoString out_dt = out_v->dtype();
+            const bool valid_act_dt = (out_dt == ns_float16 || out_dt == ns_bfloat16 || out_dt == ns_float32);
+            if (valid_act_dt && out_v->num > 0 && out_v->shape.size() <= 8)
+            {
+                auto producer_op_of = [&](Var *v) -> Op * {
+                    const int vid = find_internal_var(v);
+                    if (vid >= 0) return ops[var_producer[vid]];
+                    for (int u = len - 1; u >= 0; --u)
+                        for (auto *o : ops[u]->outputs())
+                            if (o == v) return ops[u];
+                    return nullptr;
+                };
+                auto extract_const_f64 = [&](Var *v, double &val_out) -> bool {
+                    Var *c = v;
+                    for (int hop = 0; hop < 4 && c; ++hop)
+                    {
+                        Op *p = producer_op_of(c);
+                        if (!p && !c->is_finished()) p = c->input();
+                        if (!p)
+                        {
+                            if (c->is_finished() && c->num == 1 && c->mem_ptr
+                                && c->allocator && !c->allocator->is_cuda())
+                            {
+                                const NanoString dt = c->dtype();
+                                if (dt == ns_float32) { float f = 0; std::memcpy(&f, c->mem_ptr, 4); val_out = f; return true; }
+                                if (dt == ns_float64) { std::memcpy(&val_out, c->mem_ptr, 8); return true; }
+                                if (dt == ns_int32) { int32_t i = 0; std::memcpy(&i, c->mem_ptr, 4); val_out = i; return true; }
+                                if (dt == ns_int64) { int64_t i = 0; std::memcpy(&i, c->mem_ptr, 8); val_out = static_cast<double>(i); return true; }
+                            }
+                            return false;
+                        }
+                        if (p->is_op(op_ids::array()))
+                        {
+                            auto *aop = static_cast<ArrayOp *>(p);
+                            if (aop->output->num != 1 || !aop->host_value_known()) return false;
+                            const NanoString dt = aop->output->dtype();
+                            if (dt == ns_float32) { float f = 0; std::memcpy(&f, aop->ptr<void>(), 4); val_out = f; return true; }
+                            if (dt == ns_float64) { std::memcpy(&val_out, aop->ptr<void>(), 8); return true; }
+                            if (dt == ns_int32) { int32_t i = 0; std::memcpy(&i, aop->ptr<void>(), 4); val_out = i; return true; }
+                            if (dt == ns_int64) { int64_t i = 0; std::memcpy(&i, aop->ptr<void>(), 8); val_out = static_cast<double>(i); return true; }
+                            return false;
+                        }
+                        if (p->is_op(op_ids::broadcast_to()))
+                        {
+                            auto *bc = static_cast<BroadcastToOp *>(p);
+                            if (bc->inputs().size() != 1 || bc->x->num != 1) return false;
+                            c = bc->x;
+                            continue;
+                        }
+                        if (p->is_op(op_ids::unary()) && static_cast<UnaryOp *>(p)->ns == ns_cast)
+                        {
+                            c = static_cast<UnaryOp *>(p)->x;
+                            continue;
+                        }
+                        return false;
+                    }
+                    return false;
+                };
+                auto is_ext_matching_x = [&](Var *cand) -> bool {
+                    return cand && find_internal_var(cand) < 0 && cand->mem_ptr
+                           && cand->dtype() == out_dt && cand->shape == out_v->shape;
+                };
+
+                // Pattern 1: SiLU = x * sigmoid(x) (exact 2-op FusedOp)
+                if (len == 2)
+                {
+                    Op *out_op = producer_op_of(out_v);
+                    if (out_op && out_op->is_op(op_ids::binary()))
+                    {
+                        auto *mul_op = static_cast<BinaryOp *>(out_op);
+                        if (mul_op->ns == ns_multiply)
+                        {
+                            Var *x_cand = nullptr;
+                            for (int side = 0; side < 2; ++side)
+                            {
+                                Var *a = side == 0 ? mul_op->x : mul_op->y;
+                                Var *b = side == 0 ? mul_op->y : mul_op->x;
+                                Op *bp = producer_op_of(b);
+                                if (bp && bp->is_op(op_ids::unary()))
+                                {
+                                    auto *uop = static_cast<UnaryOp *>(bp);
+                                    if (uop->ns == ns_sigmoid && uop->x == a && is_ext_matching_x(a))
+                                    {
+                                        x_cand = a;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (x_cand)
+                            {
+                                dispatch_acl_checked(fused_acl_unsupported(ops), [&]
+                                {
+                                    if (!out_v->mem_ptr)
+                                        INTERNAL_ASSERT(out_v->alloc(runtime_executor().allocator))
+                                            << "ACL fused SiLU output allocation returned no storage";
+                                    AclExecutionRunner<UnaryOpRunner> runner;
+                                    runner.name = "SiLU";
+                                    runner.jt_name = "silu";
+                                    runner.add(x_cand, true);
+                                    runner.add(out_v, false);
+                                    runner.run();
+                                }, [&](const string &reason)
+                                {
+                                    fallback_cpu(op, reason);
+                                }, [&]
+                                {
+                                    aclrtSynchronizeStream(aclstream);
+                                });
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                // Pattern 2: Tanh-approx GELU = 0.5 * x * (1.0 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
+                if (len >= 9)
+                {
+                    auto match_mul_const = [&](Var *v, double target, double tol, Var *&other_out) -> bool {
+                        Op *p = producer_op_of(v);
+                        if (!p || !p->is_op(op_ids::binary())) return false;
+                        auto *b = static_cast<BinaryOp *>(p);
+                        if (b->ns != ns_multiply) return false;
+                        double cv = 0.0;
+                        if (extract_const_f64(b->x, cv) && std::fabs(cv - target) <= tol)
+                        {
+                            other_out = b->y;
+                            return true;
+                        }
+                        if (extract_const_f64(b->y, cv) && std::fabs(cv - target) <= tol)
+                        {
+                            other_out = b->x;
+                            return true;
+                        }
+                        return false;
+                    };
+                    auto match_add_const = [&](Var *v, double target, double tol, Var *&other_out) -> bool {
+                        Op *p = producer_op_of(v);
+                        if (!p || !p->is_op(op_ids::binary())) return false;
+                        auto *b = static_cast<BinaryOp *>(p);
+                        if (b->ns != ns_add) return false;
+                        double cv = 0.0;
+                        if (extract_const_f64(b->x, cv) && std::fabs(cv - target) <= tol)
+                        {
+                            other_out = b->y;
+                            return true;
+                        }
+                        if (extract_const_f64(b->y, cv) && std::fabs(cv - target) <= tol)
+                        {
+                            other_out = b->x;
+                            return true;
+                        }
+                        return false;
+                    };
+                    auto match_x_cubed = [&](Var *v, Var *x) -> bool {
+                        Op *p = producer_op_of(v);
+                        if (!p || !p->is_op(op_ids::binary())) return false;
+                        auto *b = static_cast<BinaryOp *>(p);
+                        if (b->ns == ns_pow)
+                        {
+                            double exp_v = 0.0;
+                            return b->x == x && extract_const_f64(b->y, exp_v)
+                                   && std::fabs(exp_v - 3.0) <= 1e-6;
+                        }
+                        if (b->ns == ns_multiply)
+                        {
+                            for (int side = 0; side < 2; ++side)
+                            {
+                                Var *a = side == 0 ? b->x : b->y;
+                                Var *sq = side == 0 ? b->y : b->x;
+                                if (a != x) continue;
+                                Op *sqp = producer_op_of(sq);
+                                if (sqp && sqp->is_op(op_ids::binary()))
+                                {
+                                    auto *sqb = static_cast<BinaryOp *>(sqp);
+                                    if (sqb->ns == ns_multiply && sqb->x == x && sqb->y == x)
+                                        return true;
+                                }
+                            }
+                        }
+                        return false;
+                    };
+                    auto match_one_plus_tanh_branch = [&](Var *v, Var *x) -> bool {
+                        Var *tanh_v = nullptr;
+                        if (!match_add_const(v, 1.0, 1e-6, tanh_v)) return false;
+                        Op *tp = producer_op_of(tanh_v);
+                        if (!tp || !tp->is_op(op_ids::unary())) return false;
+                        auto *tu = static_cast<UnaryOp *>(tp);
+                        if (tu->ns != ns_tanh) return false;
+                        Var *poly_v = nullptr;
+                        if (!match_mul_const(tu->x, 0.7978845608028654, 1e-5, poly_v))
+                            return false;
+                        Op *pp = producer_op_of(poly_v);
+                        if (!pp || !pp->is_op(op_ids::binary())) return false;
+                        auto *pb = static_cast<BinaryOp *>(pp);
+                        if (pb->ns != ns_add) return false;
+                        Var *cubic_term = nullptr;
+                        if (pb->x == x) cubic_term = pb->y;
+                        else if (pb->y == x) cubic_term = pb->x;
+                        else return false;
+                        Var *x3_v = nullptr;
+                        if (!match_mul_const(cubic_term, 0.044715, 1e-6, x3_v))
+                            return false;
+                        return match_x_cubed(x3_v, x);
+                    };
+
+                    Var *gelu_x = nullptr;
+                    Op *root = producer_op_of(out_v);
+                    if (root && root->is_op(op_ids::binary())
+                        && static_cast<BinaryOp *>(root)->ns == ns_multiply)
+                    {
+                        auto *rb = static_cast<BinaryOp *>(root);
+                        // Form A: (0.5 * x) * (1 + tanh(...))
+                        for (int s = 0; s < 2 && !gelu_x; ++s)
+                        {
+                            Var *lhs = s == 0 ? rb->x : rb->y;
+                            Var *rhs = s == 0 ? rb->y : rb->x;
+                            Var *xc = nullptr;
+                            if (match_mul_const(lhs, 0.5, 1e-6, xc)
+                                && is_ext_matching_x(xc)
+                                && match_one_plus_tanh_branch(rhs, xc))
+                            {
+                                gelu_x = xc;
+                            }
+                        }
+                        // Form B: 0.5 * (x * (1 + tanh(...)))
+                        if (!gelu_x)
+                        {
+                            Var *prod = nullptr;
+                            if (match_mul_const(out_v, 0.5, 1e-6, prod))
+                            {
+                                Op *pp = producer_op_of(prod);
+                                if (pp && pp->is_op(op_ids::binary())
+                                    && static_cast<BinaryOp *>(pp)->ns == ns_multiply)
+                                {
+                                    auto *pb = static_cast<BinaryOp *>(pp);
+                                    for (int s = 0; s < 2 && !gelu_x; ++s)
+                                    {
+                                        Var *xc = s == 0 ? pb->x : pb->y;
+                                        Var *rhs = s == 0 ? pb->y : pb->x;
+                                        if (is_ext_matching_x(xc) && match_one_plus_tanh_branch(rhs, xc))
+                                            gelu_x = xc;
+                                    }
+                                }
+                            }
+                        }
+                        // Form C: x * (0.5 * (1 + tanh(...)))
+                        if (!gelu_x)
+                        {
+                            for (int s = 0; s < 2 && !gelu_x; ++s)
+                            {
+                                Var *xc = s == 0 ? rb->x : rb->y;
+                                Var *rhs = s == 0 ? rb->y : rb->x;
+                                Var *inner = nullptr;
+                                if (is_ext_matching_x(xc)
+                                    && match_mul_const(rhs, 0.5, 1e-6, inner)
+                                    && match_one_plus_tanh_branch(inner, xc))
+                                {
+                                    gelu_x = xc;
+                                }
+                            }
+                        }
+                    }
+                    if (gelu_x)
+                    {
+                        dispatch_acl_checked(fused_acl_unsupported(ops), [&]
+                        {
+                            if (!out_v->mem_ptr)
+                                INTERNAL_ASSERT(out_v->alloc(runtime_executor().allocator))
+                                    << "ACL fused Tanh-GELU output allocation returned no storage";
+                            AclExecutionRunner<GeluOpRunner, false> runner;
+                            auto *attr = new GeluAttr();
+                            attr->approximate = 1;
+                            runner.op_attr.reset(attr);
+                            runner.jt_name = "gelu";
+                            runner.add(gelu_x, true);
+                            runner.add(out_v, false);
+                            runner.run();
+                        }, [&](const string &reason)
+                        {
+                            fallback_cpu(op, reason);
+                        }, [&]
+                        {
+                            aclrtSynchronizeStream(aclstream);
+                        });
+                        return;
+                    }
+                }
+            }
+        }
 
         auto is_fused_output = [&](Var *v) -> bool {
             for (auto *o : op->outputs())
@@ -862,53 +1247,98 @@ namespace jittor
                 int cast_idx = -1;
                 int bc_idx = -1;
                 int arr_idx = -1;
-                for (int depth = 0; depth < 3 && cur; ++depth)
+                ArrayOp *ext_aop = nullptr;
+                Var *ext_host_var = nullptr;
+                bool crossed_boundary = false;
+                for (int depth = 0; depth < 4 && cur; ++depth)
                 {
                     const int vid = find_internal_var(cur);
-                    if (vid < 0) break;
-                    const int prod = var_producer[vid];
-                    if (ops[prod]->is_op(op_ids::array()))
+                    if (vid >= 0 && !crossed_boundary)
                     {
-                        arr_idx = prod;
+                        const int prod = var_producer[vid];
+                        if (ops[prod]->is_op(op_ids::array()))
+                        {
+                            arr_idx = prod;
+                            break;
+                        }
+                        if (bc_idx < 0 && ops[prod]->is_op(op_ids::broadcast_to()))
+                        {
+                            auto *bc = static_cast<BroadcastToOp *>(ops[prod]);
+                            if (bc->inputs().size() != 1 || bc->x->num != 1 || bc->x->dtype() != cur->dtype())
+                                break;
+                            bc_idx = prod;
+                            cur = bc->x;
+                            continue;
+                        }
+                        if (cast_idx < 0 && ops[prod]->is_op(op_ids::unary()))
+                        {
+                            auto *uop = static_cast<UnaryOp *>(ops[prod]);
+                            if (uop->ns != ns_cast)
+                                break;
+                            cast_idx = prod;
+                            cur = uop->x;
+                            continue;
+                        }
                         break;
                     }
-                    if (bc_idx < 0 && ops[prod]->is_op(op_ids::broadcast_to()))
+                    // Cross-boundary peek: read host-known scalar from external pending
+                    // ArrayOp/BroadcastTo/Cast or finished 1-element host Var without
+                    // ever marking external ops in skip_op.
+                    crossed_boundary = true;
+                    if (cur->is_finished())
                     {
-                        auto *bc = static_cast<BroadcastToOp *>(ops[prod]);
+                        if (cur->num == 1 && cur->mem_ptr && cur->allocator && !cur->allocator->is_cuda())
+                            ext_host_var = cur;
+                        break;
+                    }
+                    Op *ext_op = cur->input();
+                    if (!ext_op) break;
+                    if (ext_op->is_op(op_ids::array()))
+                    {
+                        ext_aop = static_cast<ArrayOp *>(ext_op);
+                        break;
+                    }
+                    if (ext_op->is_op(op_ids::broadcast_to()))
+                    {
+                        auto *bc = static_cast<BroadcastToOp *>(ext_op);
                         if (bc->inputs().size() != 1 || bc->x->num != 1 || bc->x->dtype() != cur->dtype())
                             break;
-                        bc_idx = prod;
                         cur = bc->x;
                         continue;
                     }
-                    if (cast_idx < 0 && ops[prod]->is_op(op_ids::unary()))
+                    if (ext_op->is_op(op_ids::unary()))
                     {
-                        auto *uop = static_cast<UnaryOp *>(ops[prod]);
+                        auto *uop = static_cast<UnaryOp *>(ext_op);
                         if (uop->ns != ns_cast)
                             break;
-                        cast_idx = prod;
                         cur = uop->x;
                         continue;
                     }
                     break;
                 }
+                ScalarBinaryFold fold;
+                bool converted = false;
                 if (arr_idx >= 0)
+                    converted = convert_host_scalar(static_cast<ArrayOp *>(ops[arr_idx]), tv->dtype(), fold.scalar_bytes);
+                else if (ext_aop)
+                    converted = convert_host_scalar(ext_aop, tv->dtype(), fold.scalar_bytes);
+                else if (ext_host_var)
+                    converted = convert_host_scalar_ptr(
+                        ext_host_var->mem_ptr, ext_host_var->dtype(), ext_host_var->dsize(),
+                        tv->dtype(), fold.scalar_bytes);
+                if (converted)
                 {
-                    auto *aop = static_cast<ArrayOp *>(ops[arr_idx]);
-                    ScalarBinaryFold fold;
-                    if (convert_host_scalar(aop, tv->dtype(), fold.scalar_bytes))
-                    {
-                        fold.active = true;
-                        fold.reverse_scalar = rev_scalar;
-                        fold.tensor_port = 1 - sp;
-                        fold.cast_op = cast_idx;
-                        fold.bcast_op = bc_idx;
-                        fold.array_op = arr_idx;
-                        fold.eff_ns = eff;
-                        fold.scalar_dtype = tv->dtype();
-                        scalar_folds[u] = fold;
-                        break;
-                    }
+                    fold.active = true;
+                    fold.reverse_scalar = rev_scalar;
+                    fold.is_identity = is_identity_scalar(eff, rev_scalar, tv->dtype(), fold.scalar_bytes);
+                    fold.tensor_port = 1 - sp;
+                    fold.cast_op = cast_idx;
+                    fold.bcast_op = bc_idx;
+                    fold.array_op = arr_idx;
+                    fold.eff_ns = eff;
+                    fold.scalar_dtype = tv->dtype();
+                    scalar_folds[u] = fold;
+                    break;
                 }
             }
             if (scalar_folds[u].active) continue;
@@ -1075,6 +1505,46 @@ namespace jittor
                 skip_op[ai] = 1;
         }
 
+        // Pass 5: fold intra-FusedOp SiLU (x * sigmoid(x)) when sigmoid output is
+        // solely consumed by that multiply and not a fused output.
+        for (int u = 0; u < len; ++u)
+        {
+            if (skip_op[u] || scalar_folds[u].active || bcast_folds[u].active
+                || !ops[u]->is_op(op_ids::binary()))
+                continue;
+            auto *bop = static_cast<BinaryOp *>(ops[u]);
+            if (bop->ns != ns_multiply || bop->z->num == 0 || bop->z->shape.size() > 8)
+                continue;
+            const NanoString dt = bop->z->dtype();
+            if (dt != ns_float16 && dt != ns_bfloat16 && dt != ns_float32)
+                continue;
+            for (int side = 0; side < 2; ++side)
+            {
+                Var *x_cand = side == 0 ? bop->x : bop->y;
+                Var *sig_v = side == 0 ? bop->y : bop->x;
+                if (!x_cand || !sig_v || x_cand == sig_v
+                    || x_cand->dtype() != dt || x_cand->shape != bop->z->shape)
+                    continue;
+                const int svid = find_internal_var(sig_v);
+                if (svid < 0 || sig_v->mem_ptr || is_fused_output(sig_v))
+                    continue;
+                const int sprod = var_producer[svid];
+                if (skip_op[sprod] || !ops[sprod]->is_op(op_ids::unary())
+                    || out_edges[sprod].size() != 1 || out_edges[sprod][0] != u)
+                    continue;
+                auto *uop = static_cast<UnaryOp *>(ops[sprod]);
+                if (uop->ns == ns_sigmoid && uop->x == x_cand)
+                {
+                    skip_op[sprod] = 1;
+                    silu_folds[u] = x_cand;
+                    // sprod is skipped (and will call release_consumed_var(x_cand)
+                    // once), while u also calls release_consumed_var for its inputs
+                    // (x_cand and sig_v), matching var_outdeg[x_cand] == 2 exactly.
+                    break;
+                }
+            }
+        }
+
         for (int i = 0; i < len; ++i)
         {
             if (op_indeg[i] == 0)
@@ -1135,6 +1605,24 @@ namespace jittor
                     }
                     continue;
                 }
+                if (silu_folds[cur_idx] != nullptr)
+                {
+                    Var *sx = silu_folds[cur_idx];
+                    auto *bop = static_cast<BinaryOp *>(current_op);
+                    ASSERT(sx->mem_ptr)
+                        << "current fused SiLU input is not allocated:"
+                        << current_op->name() << sx;
+                    alloc_outputs(current_op);
+                    AclExecutionRunner<UnaryOpRunner> runner;
+                    runner.name = "SiLU";
+                    runner.jt_name = "silu";
+                    runner.add(sx, true);
+                    runner.add(bop->z, false);
+                    runner.run();
+                    for (auto *in : current_op->inputs())
+                        release_consumed_var(in);
+                    continue;
+                }
                 if (scalar_folds[cur_idx].active)
                 {
                     const auto &sf = scalar_folds[cur_idx];
@@ -1144,6 +1632,32 @@ namespace jittor
                         << "current fused scalar-binary input is not allocated:"
                         << current_op->name() << tv;
                     alloc_outputs(current_op);
+                    if (sf.is_identity && tv->dtype() == bop->z->dtype()
+                        && tv->shape == bop->z->shape
+                        && tv->is_contiguous() && bop->z->is_contiguous()
+                        && tv->size == bop->z->size)
+                    {
+                        if (tv->size > 0)
+                        {
+                            auto cpy_ret = aclrtMemcpyAsync(
+                                bop->z->mem_ptr, bop->z->size,
+                                tv->mem_ptr, tv->size,
+                                ACL_MEMCPY_DEVICE_TO_DEVICE, aclstream);
+                            if (cpy_ret != ACL_SUCCESS)
+                                LOGf << "ACL identity scalar D2D copy failed, return code " << cpy_ret
+                                     << " " << acl_error_to_string(cpy_ret);
+                            if (runtime_device_state().sync_run)
+                            {
+                                auto sret = aclrtSynchronizeStream(aclstream);
+                                if (sret != ACL_SUCCESS)
+                                    LOGf << "ACL identity scalar D2D sync failed, return code " << sret
+                                         << " " << acl_error_to_string(sret);
+                            }
+                        }
+                        for (auto *in : current_op->inputs())
+                            release_consumed_var(in);
+                        continue;
+                    }
                     AclExecutionRunner<BinaryScalarOpRunner, false> runner;
                     runner.op_ns = sf.eff_ns;
                     runner.reverse_scalar = sf.reverse_scalar;

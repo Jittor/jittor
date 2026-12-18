@@ -1350,6 +1350,9 @@ def _cat_result(value, out):
 _CUDA_EAGER_STACK = getattr(jt.core, "_cuda_eager_stack", None)
 
 
+_ACL_STACK_FAST = None
+
+
 def stack(tensors, dim=0, *, axis=None, out=None):
     if axis is not None: dim = axis
     from .interleaved_rope import tag_stack
@@ -1431,7 +1434,15 @@ def stack(tensors, dim=0, *, axis=None, out=None):
                             and t.placement_backend == pb
                             and t.device_id == dev_id
                             for t in values)):
-                res = _jt_concat([t.unsqueeze(d) for t in values], d)
+                if (pb == 2 and nd + 1 <= 8
+                        and (jt.flags.no_grad or all(t.is_stop_grad() for t in values))
+                        and all(t._storage_is_contiguous() for t in values)):
+                    global _ACL_STACK_FAST
+                    if _ACL_STACK_FAST is None:
+                        from jittor.backends.acl.kernels.ops.stack_op import stack_acl_fast as _ACL_STACK_FAST
+                    res = _ACL_STACK_FAST(list(values), d)
+                else:
+                    res = _jt_concat([t.unsqueeze(d) for t in values], d)
                 res = _cat_grad_result(res, values)
                 if out is not None:
                     out.assign(res)

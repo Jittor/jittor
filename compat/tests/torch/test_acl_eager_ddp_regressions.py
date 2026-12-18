@@ -242,3 +242,70 @@ class TestAclEagerDdpTorchRegressions(unittest.TestCase):
         for g in (q.grad, k.grad, v.grad):
             self.assertIsNotNone(g)
             self.assertTrue(np.all(np.isfinite(g.detach().float().cpu().numpy())))
+
+    def test_d1_eager_fast_paths_stack_int64_and_cpu_scalar_fold(self):
+        import math
+
+        rng = np.random.default_rng(601)
+        with torch.no_grad():
+            # Eager empty / zeros / copy_ / clone / _to no-op / D2H + cpu[i].item()
+            z = torch.zeros((4, 8), device="cuda")
+            self.assertEqual(float(z.abs().max().item()), 0.0)
+            src_np = rng.standard_normal((4, 8)).astype(np.float32)
+            src = torch.tensor(src_np, device="cuda")
+            dst = torch.empty((4, 8), device="cuda")
+            dst.copy_(src)
+            np.testing.assert_allclose(dst.cpu().numpy(), src_np, atol=0)
+            cl = src.clone()
+            np.testing.assert_allclose(cl.cpu().numpy(), src_np, atol=0)
+            self.assertIs(src.to(device=src.device), src)
+            self.assertIs(src.to(device=src.device, dtype=src.dtype), src)
+            cpu_t = src.cpu()
+            self.assertAlmostEqual(float(cpu_t[2, 5].item()), float(src_np[2, 5]), places=6)
+
+            # Eager gather + scatter_add_ + torch.stack
+            idx_np = rng.integers(0, 8, size=(4, 8), dtype=np.int64)
+            idx = torch.tensor(idx_np, device="cuda")
+            g = torch.gather(src, 1, idx)
+            np.testing.assert_allclose(g.cpu().numpy(), np.take_along_axis(src_np, idx_np, axis=1), atol=1e-6)
+            sc = torch.zeros((4, 8), device="cuda")
+            sc.scatter_add_(1, idx, src)
+            ref_sc = np.zeros((4, 8), dtype=np.float32)
+            np.add.at(ref_sc, (np.arange(4)[:, None], idx_np), src_np)
+            np.testing.assert_allclose(sc.cpu().numpy(), ref_sc, rtol=1e-5, atol=1e-5)
+
+            parts = [torch.tensor(rng.standard_normal((4, 8)).astype(np.float32), device="cuda") for _ in range(4)]
+            stacked = torch.stack(parts, dim=1)
+            self.assertEqual(tuple(stacked.shape), (4, 4, 8))
+            np.testing.assert_allclose(
+                stacked.cpu().numpy(),
+                np.stack([p.cpu().numpy() for p in parts], axis=1),
+                atol=0,
+            )
+
+            # int64 > 2^31 scalar multiply & mod (no int32 truncation)
+            iv_np = np.array([1, 2, 7, 10000000000], dtype=np.int64)
+            iv = torch.tensor(iv_np, dtype=torch.int64, device="cuda")
+            r_mul = iv * 2654435761
+            r_mod = r_mul % 524288
+            ref_mul = iv_np * np.int64(2654435761)
+            np.testing.assert_array_equal(r_mul.cpu().numpy(), ref_mul)
+            np.testing.assert_array_equal(r_mod.cpu().numpy(), np.mod(ref_mul, np.int64(524288)))
+
+            # CPU 0-D constant scalar fold (DeBERTa scaled_size_sqrt pattern)
+            scale = torch.sqrt(torch.tensor(64, dtype=torch.float) * 3)
+            div_y = src / scale.to(dtype=src.dtype)
+            np.testing.assert_allclose(div_y.cpu().numpy(), src_np / math.sqrt(192.0), rtol=1e-5, atol=1e-5)
+
+            # NewGELU + transposed 3-D nn.Linear fused bias parity
+            k = math.sqrt(2.0 / math.pi)
+            gelu = 0.5 * src * (1.0 + torch.tanh(k * (src + 0.044715 * torch.pow(src, 3.0))))
+            ref_gelu = 0.5 * src_np * (1.0 + np.tanh(k * (src_np + 0.044715 * (src_np ** 3))))
+            np.testing.assert_allclose(gelu.cpu().numpy(), ref_gelu, rtol=2e-5, atol=2e-5)
+
+            lin = torch.nn.Linear(4, 12).cuda().eval()
+            x3_np = rng.standard_normal((2, 4, 6)).astype(np.float32)
+            x3_t = torch.tensor(x3_np, device="cuda").transpose(1, 2)
+            y3 = lin(x3_t)
+            ref_y3 = x3_np.transpose(0, 2, 1) @ lin.weight.detach().cpu().numpy().T + lin.bias.detach().cpu().numpy()
+            np.testing.assert_allclose(y3.cpu().numpy(), ref_y3, rtol=1e-4, atol=1e-4)

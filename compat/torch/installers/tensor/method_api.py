@@ -1666,36 +1666,44 @@ def _to(self, *args, **kwargs):
             placement = self.placement_backend
             if placement == 0 or (placement > 0 and self.location() != "cpu"):
                 return self
-    # Same-device no-op (e.g. ``mask.to(device)`` or ``x.to(device=device)``).
+    # Same-device no-op (e.g. ``mask.to(device)``, ``x.to(device=device)``,
+    # or ``x.to(device=device, dtype=dtype)``).
     if not getattr(self, "_jittor_torch_meta", False):
         if len(args) == 1 and not kwargs and isinstance(args[0], _owner.device):
             tgt = args[0]
             placement = self.placement_backend
             if tgt.type == "cpu" and placement == 0:
                 return self
-            if tgt.type == "cuda" and placement == 1 and self.location() != "cpu":
+            if tgt.type in ("cuda", "npu", "acl") and placement in (1, 2) and self.location() != "cpu":
                 tgt_idx = tgt.index
                 if tgt_idx is None:
                     tgt_idx = max(int(_owner.jt.core.current_device()), 0)
                 if int(tgt_idx) == int(self.device_id):
                     return self
-        elif not args and len(kwargs) == 1 and "device" in kwargs:
+        elif not args and (
+                (len(kwargs) == 1 and "device" in kwargs)
+                or (len(kwargs) == 2 and "device" in kwargs and "dtype" in kwargs)):
             tgt = kwargs["device"]
-            placement = self.placement_backend
-            if isinstance(tgt, _owner.device):
-                if tgt.type == "cpu" and placement == 0:
-                    return self
-                if tgt.type == "cuda" and placement == 1 and self.location() != "cpu":
-                    tgt_idx = tgt.index
-                    if tgt_idx is None:
-                        tgt_idx = max(int(_owner.jt.core.current_device()), 0)
-                    if int(tgt_idx) == int(self.device_id):
+            tgt_dt = kwargs.get("dtype")
+            dt_ok = (tgt_dt is None or (
+                isinstance(tgt_dt, _owner.dtype)
+                and _jittor_dtype_name(self.dtype) == tgt_dt.name))
+            if dt_ok:
+                placement = self.placement_backend
+                if isinstance(tgt, _owner.device):
+                    if tgt.type == "cpu" and placement == 0:
                         return self
-            elif tgt == "cpu" and placement == 0:
-                return self
-            elif tgt == "cuda" and placement == 1 and self.location() != "cpu":
-                if int(self.device_id) == max(int(_owner.jt.core.current_device()), 0):
+                    if tgt.type in ("cuda", "npu", "acl") and placement in (1, 2) and self.location() != "cpu":
+                        tgt_idx = tgt.index
+                        if tgt_idx is None:
+                            tgt_idx = max(int(_owner.jt.core.current_device()), 0)
+                        if int(tgt_idx) == int(self.device_id):
+                            return self
+                elif tgt == "cpu" and placement == 0:
                     return self
+                elif tgt in ("cuda", "npu", "acl") and placement in (1, 2) and self.location() != "cpu":
+                    if int(self.device_id) == max(int(_owner.jt.core.current_device()), 0):
+                        return self
     # Matching another tensor need not turn its explicit placement into a
     # Python device and resolve it again. Keep copies, casts, meta tensors and
     # accelerator storage parked on the host on the ordinary conversion path.
@@ -3112,7 +3120,7 @@ def _true_division(self, other, opname):
 #: The order of `_FAST_BINARY_OPERATORS` is the code each operator passes.
 _FAST_BINARY = None
 _FAST_BINARY_OPERATORS = ('__add__', '__radd__', '__sub__', '__rsub__',
-                          '__mul__', '__rmul__', '__truediv__', '__rtruediv__')
+                          '__mul__', '__rmul__', '__truediv__', '__rtruediv__', '__mod__')
 
 
 def _try_fused_neox_rope_add(cos_term, src, sin_tensor, sin_term=None):
@@ -3605,6 +3613,11 @@ def _tensor_rfloordiv(self, other):
 
 
 def _tensor_mod(self, other):
+    fast = _FAST_BINARY
+    if fast is not None and not _autocast_state.order:
+        out = fast(self, other, 8)
+        if out is not None:
+            return out
     return _promoting_binary(self, other, '__mod__', False)
 
 

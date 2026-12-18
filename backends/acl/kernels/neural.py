@@ -309,8 +309,7 @@ def linear_bias_supported(x, weight, bias):
     if dt == "float32" and not (supports_fp32_cube() or allow_reduced_precision()):
         return False
     return (
-        x._storage_is_contiguous()
-        and weight._storage_is_contiguous()
+        weight._storage_is_contiguous()
         and bias._storage_is_contiguous()
     )
 
@@ -835,55 +834,75 @@ def _rotary_supported(x, freq_cos, freq_sin):
     return True
 
 
+from collections import OrderedDict as _OrderedDict
+
+_ROPE_TABLE_CACHE = _OrderedDict()
+_ROPE_TABLE_CACHE_LIMIT = 64
+
+
+def _rope_table_cache_key(t, kind, target):
+    if not (isinstance(t, jt.Var) and t.is_stop_grad()):
+        return None, None
+    # Walk simple contiguous reshape views back to the owning base table so
+    # callers doing `cos.reshape(1, 1, S, D)` each step still hit the cache.
+    anchor = t
+    if hasattr(t, "_view_base_object"):
+        base = t._view_base_object()
+        if (isinstance(base, jt.Var) and base.is_stop_grad()
+                and base._storage_is_contiguous()
+                and t._storage_is_contiguous()
+                and t._storage_offset() == 0
+                and int(base.numel()) == int(t.numel())):
+            anchor = base
+    ver = anchor._saved_storage_version() if hasattr(anchor, "_saved_storage_version") else None
+    if ver is None:
+        return None, None
+    return anchor, (kind, anchor.var_ptr, ver, tuple(t.shape), target)
+
+
 def _prepare_rope_table_bsnd(t, batch_size):
     """Convert BNSD (1/B, 1, S, D) rotary table to contiguous BSND (B, S, 1, D), cached when stop_grad."""
     shape = tuple(t.shape)
-    target = (batch_size, shape[2], 1, shape[3])
-    can_cache = (
-        isinstance(t, jt.Var)
-        and hasattr(t, "__dict__")
-        and t.is_stop_grad()
-        and callable(getattr(t, "_autograd_version", None))
-    )
-    if can_cache:
-        key = (t.id, t._autograd_version(), target)
-        cached = t.__dict__.get("_acl_rope_bsnd_cache")
-        if cached is not None and cached[0] == key:
+    eff_batch = 1 if (shape[0] == 1 and getattr(jt.flags, "no_grad", 0) and not soc_name().startswith("Ascend310P")) else batch_size
+    target = (eff_batch, shape[2], 1, shape[3])
+    anchor, key = _rope_table_cache_key(t, "bsnd", target)
+    if key is not None:
+        cached = _ROPE_TABLE_CACHE.get(key)
+        if cached is not None and cached[0] is anchor:
+            _ROPE_TABLE_CACHE.move_to_end(key)
             return cached[1]
-        bsnd = t.transpose(1, 2)
-        if int(bsnd.shape[0]) != batch_size:
-            bsnd = bsnd.broadcast(target)
-        bsnd = bsnd.contiguous()
-        t.__dict__["_acl_rope_bsnd_cache"] = (key, bsnd)
-        return bsnd
     bsnd = t.transpose(1, 2)
-    if int(bsnd.shape[0]) != batch_size:
+    if int(bsnd.shape[0]) != eff_batch:
         bsnd = bsnd.broadcast(target)
-    return bsnd.contiguous()
+    bsnd = bsnd.contiguous()
+    if key is not None:
+        _ROPE_TABLE_CACHE[key] = (anchor, bsnd)
+        if len(_ROPE_TABLE_CACHE) > _ROPE_TABLE_CACHE_LIMIT:
+            _ROPE_TABLE_CACHE.popitem(last=False)
+    return bsnd
 
 
 def _expand_rope_batch(t, batch_size):
     shape = tuple(t.shape)
     if shape[0] == batch_size:
         return t
+    # Ascend 910B aclnnRotaryPositionEmbedding broadcasts batch=1 cos/sin natively
+    # in inference with exact 0.0 diff, avoiding any contiguous copy.
+    if shape[0] == 1 and getattr(jt.flags, "no_grad", 0) and not soc_name().startswith("Ascend310P"):
+        return t
     target = (batch_size, shape[1], shape[2], shape[3])
-    # Only cache non-differentiable rotary tables; differentiable cos/sin keep
-    # a live broadcast node so autograd reduces gradients over batch_size.
-    can_cache = (
-        isinstance(t, jt.Var)
-        and hasattr(t, "__dict__")
-        and t.is_stop_grad()
-        and callable(getattr(t, "_autograd_version", None))
-    )
-    if can_cache:
-        key = (t.id, t._autograd_version(), target)
-        cached = t.__dict__.get("_acl_rope_bcast_cache")
-        if cached is not None and cached[0] == key:
+    anchor, key = _rope_table_cache_key(t, "bnsd", target)
+    if key is not None:
+        cached = _ROPE_TABLE_CACHE.get(key)
+        if cached is not None and cached[0] is anchor:
+            _ROPE_TABLE_CACHE.move_to_end(key)
             return cached[1]
-        expanded = t.broadcast(target).contiguous()
-        t.__dict__["_acl_rope_bcast_cache"] = (key, expanded)
-        return expanded
-    return t.broadcast(target).contiguous()
+    expanded = t.broadcast(target).contiguous()
+    if key is not None:
+        _ROPE_TABLE_CACHE[key] = (anchor, expanded)
+        if len(_ROPE_TABLE_CACHE) > _ROPE_TABLE_CACHE_LIMIT:
+            _ROPE_TABLE_CACHE.popitem(last=False)
+    return expanded
 
 
 def _run_rope_acl(x, cos, sin):

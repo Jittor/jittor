@@ -259,7 +259,22 @@ static bool can_use_cuda_fast_mean(
     uint reduce_mask,
     NanoString y_dtype
 ) {
-    if (construction_target_backend(x) != BackendId::Cuda) return false;
+    const BackendId target_backend = construction_target_backend(x);
+    if (target_backend == BackendId::Acl) {
+        // ACL ReduceOpRunner executes ns_mean natively via aclnnMean in a
+        // single kernel instead of lowering to sum + array(N) + broadcast + div.
+        if (x->num <= 0 || reduce_mask == 0) return false;
+        const NanoString x_dt = x->dtype();
+        if (y_dtype != x_dt) return false;
+        if (x_dt != ns_float32 && x_dt != ns_float16 && x_dt != ns_bfloat16) return false;
+        const int rank = (int)x->shape.size();
+        if (rank <= 0 || rank > 8) return false;
+        for (int i = 0; i < rank; ++i) {
+            if (x->shape[i] <= 0) return false;
+        }
+        return true;
+    }
+    if (target_backend != BackendId::Cuda) return false;
     if (!x->is_contiguous() || x->num <= 0 || reduce_mask == 0) return false;
     const NanoString x_dt = x->dtype();
     if (y_dtype != x_dt) return false;

@@ -165,15 +165,16 @@ _EMPTY_DTYPE_CACHE = {}
 
 def _parse_cuda_device_id(dev):
     if type(dev) is str:
-        if dev == "cuda":
+        if dev in ("cuda", "npu", "acl"):
             return -1
-        if dev.startswith("cuda:"):
-            try:
-                return int(dev[5:])
-            except ValueError:
-                return -2
+        for prefix in ("cuda:", "npu:", "acl:"):
+            if dev.startswith(prefix):
+                try:
+                    return int(dev[len(prefix):])
+                except ValueError:
+                    return -2
         return -2
-    if getattr(dev, "type", None) == "cuda":
+    if getattr(dev, "type", None) in ("cuda", "npu", "acl"):
         idx = getattr(dev, "index", None)
         return idx if type(idx) is int else (-1 if idx is None else -2)
     return -2

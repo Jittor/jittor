@@ -9,6 +9,8 @@
 #include "core/common.h"
 #include "core/op.h"
 #include "acl_jittor.h"
+#include "acl_runtime.h"
+#include "aclops/matmul_op_acl.h"
 #include "acl_fused_ascendc.h"
 #include "ops/composite/random_op.h"
 #include "ops/reduce_op.h"
@@ -31,7 +33,7 @@
 #include <aclnnop/aclnn_index_copy.h>
 #include <aclnnop/aclnn_index_select.h>
 #include <aclnnop/aclnn_index_add.h>
-#include "acl_runtime.h"
+#include <aclnnop/aclnn_scatter.h>
 #include "gather_scatter_op_acl.h"
 
 namespace jittor
@@ -357,6 +359,125 @@ extern "C" void jt_kv_cache_scatter_16b_launch(
             alpha, outputTensors[0], &workspaceSize, &executor);
         launch(ret, aclnnIndexAdd, true);
         return;
+    }
+
+    bool acl_eager_gather(Var* x, int dim, Var* idx, Var* out)
+    {
+        if (!x || !idx || !out || x->shape.size() > 8 || idx->shape.size() > 8)
+            return false;
+        struct ScratchGuard {
+            AclRunnerScratch* s;
+            ~ScratchGuard() { acl_scratch_release(s); }
+        } guard{acl_scratch_acquire()};
+        auto& pool = guard.s->descriptors;
+
+        auto make_shape = [](const Var* v) {
+            std::vector<int64_t> sh(v->shape.size());
+            for (size_t i = 0; i < v->shape.size(); ++i) sh[i] = v->shape[i];
+            return sh;
+        };
+        const auto x_sh = make_shape(x);
+        const auto idx_sh = make_shape(idx);
+        const auto out_sh = make_shape(out);
+        const aclDataType x_acl_dt = get_dtype(x->dtype());
+        const aclDataType idx_acl_dt = get_dtype(idx->dtype());
+        const aclDataType out_acl_dt = get_dtype(out->dtype());
+
+        ScopedRecycledTensor x_t{&pool, nullptr};
+        ScopedRecycledTensor idx_t{&pool, nullptr};
+        ScopedRecycledTensor out_t{&pool, nullptr};
+        if (AcquireAclTensor(pool, x_sh, x->mem_ptr, x->size, x_acl_dt, &x_t.tensor, false, x) != ACL_SUCCESS)
+            return false;
+        if (AcquireAclTensor(pool, idx_sh, idx->mem_ptr, idx->size, idx_acl_dt, &idx_t.tensor, false, idx) != ACL_SUCCESS)
+            return false;
+        if (AcquireAclTensor(pool, out_sh, out->mem_ptr, out->size, out_acl_dt, &out_t.tensor, false, out) != ACL_SUCCESS)
+            return false;
+
+        uint64_t ws_size = 0;
+        aclOpExecutor* executor = nullptr;
+        auto ws_ret = aclnnGatherGetWorkspaceSize(
+            x_t.tensor, static_cast<int64_t>(dim), idx_t.tensor, out_t.tensor,
+            &ws_size, &executor);
+        if (ws_ret != ACL_SUCCESS)
+            LOGf << "ACL Gather workspace query failed, return code " << ws_ret
+                 << " " << acl_error_to_string(ws_ret);
+        if (ws_size > 0)
+            mallocWorkSpace(ws_size);
+        auto launch_ret = aclnnGather(workspaceAddr, ws_size, executor, aclstream);
+        if (launch_ret != ACL_SUCCESS)
+            LOGf << "ACL Gather launch failed, return code " << launch_ret
+                 << " " << acl_error_to_string(launch_ret);
+        if (runtime_device_state().sync_run) {
+            auto sret = aclrtSynchronizeStream(aclstream);
+            if (sret != ACL_SUCCESS)
+                LOGf << "ACL Gather sync failed, return code " << sret
+                     << " " << acl_error_to_string(sret);
+        }
+        return true;
+    }
+
+    bool acl_eager_scatter_inplace(Var* x, int dim, Var* idx, Var* src, bool is_add)
+    {
+        if (!x || !idx || !src || x->shape.size() > 8 || idx->shape.size() > 8)
+            return false;
+        const NanoString dt = x->dtype();
+        if (dt != src->dtype())
+            return false;
+        // aclnnInplaceScatter supports float32/float16/int32/int64 (and bool for assign).
+        if (dt != ns_float32 && dt != ns_float16 && dt != ns_int32 && dt != ns_int64
+            && !(dt == ns_bool && !is_add))
+            return false;
+
+        struct ScratchGuard {
+            AclRunnerScratch* s;
+            ~ScratchGuard() { acl_scratch_release(s); }
+        } guard{acl_scratch_acquire()};
+        auto& pool = guard.s->descriptors;
+
+        auto make_shape = [](const Var* v) {
+            std::vector<int64_t> sh(v->shape.size());
+            for (size_t i = 0; i < v->shape.size(); ++i) sh[i] = v->shape[i];
+            return sh;
+        };
+        const auto x_sh = make_shape(x);
+        const auto idx_sh = make_shape(idx);
+        const auto src_sh = make_shape(src);
+        const aclDataType x_acl_dt = (dt == ns_bool && !is_add) ? ACL_UINT8 : get_dtype(dt);
+        const aclDataType idx_acl_dt = get_dtype(idx->dtype());
+
+        ScopedRecycledTensor x_t{&pool, nullptr};
+        ScopedRecycledTensor idx_t{&pool, nullptr};
+        ScopedRecycledTensor src_t{&pool, nullptr};
+        if (AcquireAclTensor(pool, x_sh, x->mem_ptr, x->size, x_acl_dt, &x_t.tensor, false, x) != ACL_SUCCESS)
+            return false;
+        if (AcquireAclTensor(pool, idx_sh, idx->mem_ptr, idx->size, idx_acl_dt, &idx_t.tensor, false, idx) != ACL_SUCCESS)
+            return false;
+        if (AcquireAclTensor(pool, src_sh, src->mem_ptr, src->size, x_acl_dt, &src_t.tensor, false, src) != ACL_SUCCESS)
+            return false;
+
+        uint64_t ws_size = 0;
+        aclOpExecutor* executor = nullptr;
+        auto ws_ret = aclnnInplaceScatterGetWorkspaceSize(
+            x_t.tensor, static_cast<int64_t>(dim), idx_t.tensor, src_t.tensor,
+            is_add ? 1 : 0, &ws_size, &executor);
+        if (ws_ret != ACL_SUCCESS)
+            LOGf << "ACL InplaceScatter workspace query failed, return code " << ws_ret
+                 << " " << acl_error_to_string(ws_ret);
+        if (ws_size > 0)
+            mallocWorkSpace(ws_size);
+        auto launch_ret = aclnnInplaceScatter(workspaceAddr, ws_size, executor, aclstream);
+        if (launch_ret != ACL_SUCCESS)
+            LOGf << "ACL InplaceScatter launch failed, return code " << launch_ret
+                 << " " << acl_error_to_string(launch_ret);
+        if (runtime_device_state().sync_run) {
+            auto sret = aclrtSynchronizeStream(aclstream);
+            if (sret != ACL_SUCCESS)
+                LOGf << "ACL InplaceScatter sync failed, return code " << sret
+                     << " " << acl_error_to_string(sret);
+        }
+        acl_weight_nz_cache_invalidate(
+            acl_runtime_current_device(), x->mem_ptr, static_cast<size_t>(x->size));
+        return true;
     }
 
 }
