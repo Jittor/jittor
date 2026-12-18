@@ -25,6 +25,30 @@ def test_native_save_load_roundtrip(tmp_path):
     np.testing.assert_array_equal(restored["weight"].numpy(), source["weight"].numpy())
 
 
+def test_native_save_load_accepts_pathlib_and_formats_checksum_error(tmp_path):
+    pkl_path = tmp_path / "pathlib_ckpt.pkl"
+    source = {"weight": jt.array([1.5, -2.5]), "step": 7}
+    jt.save(source, pkl_path)
+    restored = jt.load(pkl_path)
+    assert restored["step"] == 7
+    np.testing.assert_array_equal(restored["weight"].numpy(), source["weight"].numpy())
+
+    pth_path = tmp_path / "pathlib_ckpt.pth"
+    jt.save({"weight": source["weight"]}, pth_path)
+    restored_pth = jt.load(pth_path)
+    np.testing.assert_array_equal(restored_pth["weight"].numpy(), source["weight"].numpy())
+
+    # Corrupted checksum raises a single-string ValueError message (not a 2-tuple).
+    data = bytearray(pkl_path.read_bytes())
+    data[0] ^= 0xFF
+    pkl_path.write_bytes(bytes(data))
+    with pytest.raises(ValueError) as exc_info:
+        jt.load(pkl_path)
+    assert len(exc_info.value.args) == 1
+    assert "Pickle checksum does not match!" in exc_info.value.args[0]
+    assert "corrupted" in exc_info.value.args[0]
+
+
 def test_torch_archive_save_load_roundtrip(tmp_path):
     pytest.importorskip("torch")
     path = str(tmp_path / "weights.pth")

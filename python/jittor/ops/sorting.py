@@ -378,6 +378,13 @@ def _select_topk_kernel(input, k, dim, largest, sorted):
     return select_kernel("tensor.topk", input, k, dim, largest, sorted)
 
 
+def _validate_int_arg(value, name):
+    import operator
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be an integer, not bool")
+    return operator.index(value)
+
+
 def topk(input, k, dim=None, largest=True, sorted=True):
     ''' Top-``k`` values and indices along ``dim``, like ``torch.topk``.
 
@@ -388,14 +395,45 @@ def topk(input, k, dim=None, largest=True, sorted=True):
     ``_arg_policy`` -- see ``tests/ops/test_ignored_arguments.py``.
     '''
     import jittor as jt
-    if input.numel()==0:
-        return jt.array([],dtype=input.dtype),jt.array([],dtype='int64')
-    if dim is None:
-        dim = -1
-    if dim<0:
-        dim+=input.ndim
+    from jittor._core.var import device_scope_like
+    k = _validate_int_arg(k, "k")
+    if k < 0:
+        raise RuntimeError(f"selected index k out of range (k={k})")
+    if input.ndim == 0:
+        if dim is not None:
+            dim = _validate_int_arg(dim, "dim")
+            if dim not in (0, -1):
+                raise IndexError(
+                    f"Dimension out of range (expected to be in range of [-1, 0], but got {dim})"
+                )
+        if k > 1:
+            raise RuntimeError(f"selected index k out of range (k={k} for scalar input)")
+        with device_scope_like(input, prefer_reference=True):
+            return input.clone(), jt.zeros((), dtype="int64")
+    orig_dim = -1 if dim is None else _validate_int_arg(dim, "dim")
+    dim = orig_dim + input.ndim if orig_dim < 0 else orig_dim
+    if dim < 0 or dim >= input.ndim:
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of [{-input.ndim}, {input.ndim - 1}], but got {orig_dim})"
+        )
+    dim_size = int(input.shape[dim])
+    # Preserve the historical native 1-D empty `jt.topk(jt.float32([]), 1)`
+    # contract (tests/ops/test_index_dtype.py), while rejecting out-of-range k
+    # on every other shape (including multi-dim zero-length axes).
+    legacy_empty_1d = (input.ndim == 1 and dim_size == 0 and k == 1)
+    if k > dim_size and not legacy_empty_1d:
+        raise RuntimeError(f"selected index k out of range (k={k}, dim size={dim_size})")
+    if input.numel() == 0 or k == 0:
+        out_k = 0 if legacy_empty_1d else k
+        out_shape = list(input.shape)
+        out_shape[dim] = out_k
+        window = (slice(None),) * dim + (slice(0, out_k),)
+        values = input[window]
+        with device_scope_like(input, prefer_reference=True):
+            indices = jt.empty(tuple(out_shape), dtype="int64")
+        return values, indices
 
-    if 0 < k <= int(input.shape[dim]):
+    if 0 < k <= dim_size:
         res = _try_backend_order(input, dim, k, largest, 0, False)
         if res is not None:
             return res

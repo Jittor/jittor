@@ -18,6 +18,7 @@ def dfs_to_numpy(x):
     return x
 
 def safepickle(obj, path):
+    path = os.fsdecode(os.fspath(path))
     if path.endswith(".pth") or path.endswith(".pt") or path.endswith(".bin"):
         from jittor.serialization.save_pytorch import save_pytorch
         save_pytorch(path, obj)
@@ -66,6 +67,7 @@ def _upload(path, url, jk, tdir=""):
 
 def safeunpickle(path):
     from jittor import compiler
+    path = os.fsdecode(os.fspath(path))
     if path.startswith("jittorhub://"):
         path = path.replace("jittorhub://", f"https://cg.cs.tsinghua.edu.cn/jittor/assets/build/checkpoints/")
     if path.startswith("https:") or path.startswith("http:"):
@@ -87,9 +89,11 @@ def safeunpickle(path):
     checksum = s[-28:-8]
     s = s[:-28]
     if hashlib.sha1(s).digest() != checksum:
-        raise ValueError("Pickle checksum does not match! path: "+path,
-        " This file maybe corrupted, please consider remove it"
-        " and re-download.")
+        raise ValueError(
+            "Pickle checksum does not match! path: " + path
+            + " This file maybe corrupted, please consider remove it"
+            " and re-download."
+        )
     return _load_pkl(s, path)
 
 def load(path: str):

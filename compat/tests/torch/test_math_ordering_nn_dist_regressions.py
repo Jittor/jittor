@@ -695,6 +695,66 @@ def test_searchsorted_bucketize_unique_and_scalar_ordering(device):
     with pytest.raises(RuntimeError):
         torch.topk(s, 2)
 
+    # Empty & non-empty topk out-of-range k, type validation, and autograd chain
+    empty_2d = torch.zeros((0, 4), device=device, requires_grad=True)
+    tk_e = torch.topk(empty_2d, 2, dim=-1)
+    assert tuple(tk_e.values.shape) == (0, 2) and tuple(tk_e.indices.shape) == (0, 2)
+    assert tk_e.values.requires_grad
+    g_empty, = torch.autograd.grad(tk_e.values.sum(), empty_2d)
+    assert tuple(g_empty.shape) == (0, 4)
+
+    x_zero_k = torch.ones((3, 4), device=device, requires_grad=True)
+    tk_zero_k = torch.topk(x_zero_k, 0, dim=-1)
+    assert tuple(tk_zero_k.values.shape) == (3, 0) and tk_zero_k.values.requires_grad
+    g_zero_k, = torch.autograd.grad(tk_zero_k.values.sum(), x_zero_k)
+    assert tuple(g_zero_k.shape) == (3, 4)
+    assert g_zero_k.detach().cpu().tolist() == [[0.0] * 4] * 3
+
+    with pytest.raises(RuntimeError, match="selected index k out of range"):
+        torch.topk(empty_2d, 5, dim=-1)
+    with pytest.raises(RuntimeError, match="selected index k out of range"):
+        torch.topk(empty_2d, -1, dim=-1)
+    with pytest.raises(RuntimeError, match="selected index k out of range"):
+        torch.topk(torch.ones((3, 4), device=device), 5, dim=-1)
+    for bad_k in (True, 1.9, "1"):
+        with pytest.raises(TypeError):
+            torch.topk(torch.ones((3, 4), device=device), bad_k)
+
+    # 0-D softmax & log_softmax forward and backward parity with PyTorch
+    s_grad = torch.tensor(2.0, device=device, requires_grad=True)
+    sm = F.softmax(s_grad, dim=0)
+    lsm = F.log_softmax(s_grad, dim=0)
+    assert tuple(sm.shape) == () and math.isclose(float(sm.item()), 1.0, abs_tol=1e-6)
+    assert tuple(lsm.shape) == () and math.isclose(float(lsm.item()), 0.0, abs_tol=1e-6)
+    gs, = torch.autograd.grad(sm, s_grad, retain_graph=True)
+    gls, = torch.autograd.grad(lsm, s_grad)
+    assert math.isclose(float(gs.item()), 0.0, abs_tol=1e-6)
+    assert math.isclose(float(gls.item()), 0.0, abs_tol=1e-6)
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        sb = torch.tensor(bad_val, device=device, requires_grad=True)
+        sm_b = F.softmax(sb, dim=0)
+        lsm_b = F.log_softmax(sb, dim=0)
+        assert math.isnan(float(sm_b.item()))
+        assert math.isnan(float(lsm_b.item()))
+        gs_b, = torch.autograd.grad(sm_b, sb, retain_graph=True)
+        gls_b, = torch.autograd.grad(lsm_b, sb)
+        assert math.isnan(float(gs_b.item()))
+        assert math.isnan(float(gls_b.item()))
+
+    # Sequential slicing returns a callable Sequential and missing string keys raise KeyError
+    from collections import OrderedDict
+    seq = nn.Sequential(OrderedDict([
+        ("a", nn.Linear(4, 4).to(device)),
+        ("b", nn.ReLU()),
+        ("c", nn.Linear(4, 2).to(device)),
+    ]))
+    sub = seq[:2]
+    assert isinstance(sub, nn.Sequential)
+    x_seq = torch.randn((3, 4), device=device)
+    assert tuple(sub(x_seq).shape) == (3, 4)
+    with pytest.raises(KeyError):
+        _ = seq["missing"]
+
     # Ordering out validation rejects wrong index dtype without mutating values buffer
     bad_v = torch.full((2,), -9.0, dtype=torch.float32, device=device)
     bad_i = torch.empty((2,), dtype=torch.int32, device=device)

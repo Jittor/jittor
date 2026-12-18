@@ -326,6 +326,7 @@ def materialize_wrappers(result):
 
 def load_pytorch(fn_name):
     import jittor as jt
+    fn_name = os.fsdecode(os.fspath(fn_name))
     global contents, deserialized_objects, loaded_storages, prefix
     loaded_storages = {}
     deserialized_objects = {}
