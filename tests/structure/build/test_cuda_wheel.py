@@ -776,6 +776,20 @@ class TestMultiVersionCudaWheelStacks(unittest.TestCase):
             str(cached_nvcc),
         )
 
+        # Persistent config.json JITTOR_HOME is honoured when JITTOR_HOME env is unset.
+        import json
+
+        fake_user_home = Path(self.directory.name) / "user-home"
+        cfg_file = fake_user_home / ".cache/jittor/config.json"
+        cfg_file.parent.mkdir(parents=True, exist_ok=True)
+        cfg_file.write_text(json.dumps({"JITTOR_HOME": str(cache_home)}), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"HOME": str(fake_user_home)}, clear=False):
+            os.environ.pop("JITTOR_HOME", None)
+            self.assertEqual(
+                cuda_wheel.discover_jittor_nvcc("12.8", _DistributionRegistry({})),
+                str(cached_nvcc),
+            )
+
     def test_build_nvcc_wheel_creates_valid_relocatable_wheel_and_tarball(self):
         import zipfile
         import tarfile

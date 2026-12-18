@@ -122,7 +122,8 @@ class TestTorchShimDeploy(unittest.TestCase):
                 self.assertEqual(deployed.read_bytes(), (stub_root / relative).read_bytes())
 
         checked_target, problems = deploy_module.check(target)
-        self.assertEqual(Path(checked_target), target.resolve())
+        self.assertEqual(Path(checked_target), target)
+        self.assertEqual(Path(checked_target).resolve(), target.resolve())
         self.assertEqual(problems, [])
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
@@ -230,10 +231,10 @@ class TestTorchShimDeploy(unittest.TestCase):
         checked_target, problems = deploy_module.check_details(target)
         problem_map = {Path(path): kind for kind, path in problems}
         self.assertEqual(Path(checked_target), target.resolve())
-        self.assertEqual(problem_map[modified], "modified")
-        self.assertEqual(problem_map[missing], "missing")
-        self.assertNotIn(extra, problem_map)
-        self.assertNotIn(unrelated, problem_map)
+        self.assertEqual(problem_map[modified.resolve()], "modified")
+        self.assertEqual(problem_map[missing.resolve()], "missing")
+        self.assertNotIn(extra.resolve(), problem_map)
+        self.assertNotIn(unrelated.resolve(), problem_map)
 
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
@@ -389,7 +390,7 @@ class TestTorchShimDeploy(unittest.TestCase):
             source / "stubs", resource_root=source
         )
         problem_map = {Path(path): kind for kind, path in problems}
-        self.assertEqual(problem_map[package_init], "unsafe")
+        self.assertEqual(problem_map[package_init.resolve()], "unsafe")
         with self.assertRaisesRegex(RuntimeError, r"unsafe.*\(same-file\)"):
             deploy_module.deploy(source / "stubs", resource_root=source)
         self.assertEqual(package_init.read_text(encoding="utf-8"), "stub = True\n")
@@ -443,6 +444,26 @@ class TestTorchShimDeploy(unittest.TestCase):
         with tempfile.TemporaryDirectory() as target:
             with self.assertRaisesRegex(RuntimeError, "unsafe"):
                 deploy_module._destination(target, "..", "escape.py")
+
+    @unittest.skipUnless(os.name == "posix" and hasattr(os, "symlink"), "POSIX symlinks are unavailable")
+    def test_normalise_target_resolves_symlink_before_parent_dotdot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            real_parent = base / "real_parent"
+            real_child = real_parent / "child"
+            real_child.mkdir(parents=True)
+            link_holder = base / "other" / "nested"
+            link_holder.mkdir(parents=True)
+            link_path = link_holder / "child_link"
+            try:
+                os.symlink(str(real_child), str(link_path))
+            except OSError as error:
+                self.skipTest("cannot create symlink: %s" % error)
+
+            self.assertEqual(
+                Path(deploy_module._normalise_target(link_path / "..")),
+                real_parent,
+            )
 
 
 if __name__ == "__main__":
