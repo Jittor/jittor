@@ -1232,12 +1232,164 @@ static bool match_precompiled_single_cuda_op(Op* op, PrecompiledDesc& d);
 static bool match_precompiled_cast_reduce_cuda_op(FusedOp& fused_op, PrecompiledDesc& d);
 static void launch_precompiled_single_cuda_op(const PrecompiledDesc& d);
 #endif
+
+struct BatchCastCseEntry {
+    Var* src = nullptr;
+    void* src_ptr = nullptr;
+    size_t src_alloc = 0;
+    NanoString dst_dtype;
+    Var* out = nullptr;
+    void* out_ptr = nullptr;
+    size_t out_alloc = 0;
+    Allocator* out_allocator = nullptr;
+};
+
+static bool is_cast_cse_readonly_op(const Op* c) {
+    if (!c) return false;
+    static const OpId kMappedMatmul = get_op_id("mapped_matmul");
+    static const OpId kMappedPackedMatmul = get_op_id("mapped_packed_matmul");
+    static const OpId kMappedConv2d = get_op_id("mapped_conv2d");
+    static const OpId kMappedRmsNorm = get_op_id("mapped_rms_norm");
+    static const OpId kMappedLayerNorm = get_op_id("mapped_layer_norm");
+    static const OpId kMappedConcat = get_op_id("mapped_concat");
+    static const OpId kTernary = get_op_id("ternary");
+    const OpId tid = c->type_id();
+    return tid == kMappedMatmul || tid == kMappedPackedMatmul || tid == kMappedConv2d
+        || tid == kMappedRmsNorm || tid == kMappedLayerNorm || tid == kMappedConcat
+        || tid == op_ids::unary() || tid == op_ids::binary() || tid == kTernary
+        || tid == op_ids::reduce() || tid == op_ids::contiguous()
+        || tid == op_ids::reindex() || tid == op_ids::reindex_reduce();
+}
+
+static bool is_cast_cse_safe_var(const Var* v, int depth = 0) {
+    if (!v || depth > 2 || v->holder != nullptr || v->capture_owners != 0
+            || v->flag(VarFlags::_host_resident) || v->flag(VarFlags::_capture_dynamic_input))
+        return false;
+    if (depth == 0) {
+        if (!v->is_contiguous() || v->storage_offset_bytes != 0 || v->num < 4096)
+            return false;
+    }
+    if (v->_outputs.empty()) return false;
+    static const OpId kReshape = get_op_id("reshape");
+    for (const auto& e : v->_outputs) {
+        if (e.index < 0) continue;
+        Op* c = static_cast<Op*>(e.node);
+        if (is_cast_cse_readonly_op(c)) continue;
+        const OpId tid = c->type_id();
+        if (tid == kReshape || tid == op_ids::transpose() || tid == op_ids::broadcast_to()) {
+            if (c->_outputs.size() != 1) return false;
+            if (!is_cast_cse_safe_var(c->_outputs[0].node->var(), depth + 1)) return false;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+static void rebase_cast_cse_saved_versions(
+        Var* v, const StorageVersionPtr& old_tok, int depth = 0) {
+    if (!v || depth > 2) return;
+    auto new_tok = v->storage_version_token();
+    uint64 new_ver = new_tok->value.load(std::memory_order_relaxed);
+    auto rebase_op = [&](Op* consumer) {
+        if (!consumer) return;
+        for (auto& saved : consumer->saved_storage_versions) {
+            if (saved.original_id == v->id || (old_tok && saved.token == old_tok)) {
+                saved.token = new_tok;
+                saved.version = new_ver;
+            }
+        }
+    };
+    rebase_op(v->input());
+    for (Op* consumer : v->outputs()) rebase_op(consumer);
+    static const OpId kReshape = get_op_id("reshape");
+    for (const auto& e : v->_outputs) {
+        if (e.index < 0) continue;
+        Op* c = static_cast<Op*>(e.node);
+        const OpId tid = c->type_id();
+        if ((tid == kReshape || tid == op_ids::transpose() || tid == op_ids::broadcast_to())
+                && c->_outputs.size() == 1) {
+            Var* out = c->_outputs[0].node->var();
+            if (out && out->share_src == v) {
+                auto child_old = out->peek_storage_version();
+                out->set_storage_version(new_tok);
+                rebase_cast_cse_saved_versions(out, child_old ? child_old : old_tok, depth + 1);
+            }
+        }
+    }
+}
+
+static void cast_cse_invalidate_for_op(BatchCastCseEntry* table, int& n, Op* op, bool is_fused_op, FusedOp& fused_op) {
+    if (n == 0) return;
+    // Any non-pure op (e.g., CodeOp, SetitemOp, CopyOp, WriteBackOp) may mutate inputs in place.
+    bool pure = true;
+    if (is_fused_op) {
+        for (Op* sub : fused_op.ops) {
+            if (!is_cast_cse_readonly_op(sub)) {
+                static const OpId kReshape = get_op_id("reshape");
+                const OpId tid = sub->type_id();
+                if (tid != kReshape && tid != op_ids::transpose() && tid != op_ids::broadcast_to() && tid != op_ids::array()) {
+                    pure = false;
+                    break;
+                }
+            }
+        }
+    } else if (!is_cast_cse_readonly_op(op)) {
+        static const OpId kReshape = get_op_id("reshape");
+        const OpId tid = op->type_id();
+        if (tid != kReshape && tid != op_ids::transpose() && tid != op_ids::broadcast_to() && tid != op_ids::array())
+            pure = false;
+    }
+    if (!pure) {
+        n = 0;
+        return;
+    }
+    int write_idx = 0;
+    for (int i = 0; i < n; ++i) {
+        auto& e = table[i];
+        bool ok = e.src && e.src->mem_ptr == e.src_ptr && e.src->allocation == e.src_alloc
+            && e.out && e.out->mem_ptr == e.out_ptr && e.out->allocation == e.out_alloc
+            && e.out->holder == nullptr;
+        if (ok) {
+            for (Var* o : op->outputs()) {
+                if (!o || !o->mem_ptr) continue;
+                if (o->mem_ptr == e.src_ptr || (o->allocation && o->allocation == e.src_alloc)
+                        || o->mem_ptr == e.out_ptr || (o->allocation && o->allocation == e.out_alloc)) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (ok) table[write_idx++] = e;
+    }
+    n = write_idx;
+}
+
+static void cast_cse_record(BatchCastCseEntry* table, int& n, Var* src, Var* out) {
+    if (!src || !out || !src->mem_ptr || !out->mem_ptr || !out->allocator || out->holder != nullptr)
+        return;
+    static constexpr int kCastCseCap = 16;
+    for (int i = 0; i < n; ++i) {
+        if (table[i].src == src && table[i].dst_dtype == out->dtype()) {
+            table[i] = {src, src->mem_ptr, src->allocation, out->dtype(), out, out->mem_ptr, out->allocation, out->allocator};
+            return;
+        }
+    }
+    if (n == kCastCseCap) {
+        for (int i = 1; i < kCastCseCap; ++i) table[i - 1] = table[i];
+        n = kCastCseCap - 1;
+    }
+    table[n++] = {src, src->mem_ptr, src->allocation, out->dtype(), out, out->mem_ptr, out->allocation, out->allocator};
+}
+
 } // namespace
 
 void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
                    vector<Var*>& vars, bool device_sync, int entry_device) {
     ExecutionBackendScope backend_scope(plan.backend);
     BatchReleaseRecord released_here;
+    BatchCastCseEntry cast_cse_table[16];
+    int cast_cse_n = 0;
     // == phase 6: execute the plan ==
     auto& ops = plan.ops;
     auto& queue = plan.queue;
@@ -1439,6 +1591,9 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
             }
         }
         #endif
+        bool cast_cse_skip_launch = false;
+        Op* cast_cse_single_op = nullptr;
+        UnaryOp* cast_cse_record_uop = nullptr;
         const bool need_launch_record = execution_backend != BackendId::Cpu
             || requested_backend != BackendId::Cpu
             || op->flag(OpFlags::_manual_device);
@@ -1535,16 +1690,111 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
                     if (reuse) reuse_dying_inputs_of(fused_op, pinned_ptr, allocator, reused_inputs, reuse_scratch);
                 }
             }
-            for (auto* var : op->outputs()) {
-                // the return value used to be discarded: a CPU OOM reached the
-                // generated kernel as a null pointer and crashed there
-                // Kept constants are initialized during warmup and skipped by
-                // recording. Earlier graphs may overwrite any shared scratch
-                // address, including a fused scalar gradient seed.
-                auto* output_alloc = keep_graph && var->input() && var->input()->is_op(op_ids::array())
-                    ? get_regular_allocator(allocation_target, false) : allocator;
-                CHECK(var->alloc(output_allocator(var, output_alloc)))
-                    << "Unable to allocate memory for" << var;
+            // Safe batch-local CSE for duplicate read-only UnaryOp(cast) intermediates:
+            // eliminates redundant full-tensor casts (e.g. LoRA Q/K/V/gate/up bf16->fp32)
+            // only when outputs have no Python holder and exclusively read-only consumers.
+            bool cast_cse_handled_alloc = false;
+            if (!on_worker && !storage_view && !graph_capture_recording
+                    && !profile_memory_enable && !trace_py_var && !V_ON(1)
+                    && execution_backend != BackendId::Cpu
+                    && requested_backend == execution_backend) {
+                UnaryOp* first_cast = nullptr;
+                bool all_same_cast = true;
+                size_t cast_cnt = 0;
+                if (is_fused_op && !fused_op.ops.empty()) {
+                    cast_cnt = fused_op.ops.size();
+                    for (Op* sub : fused_op.ops) {
+                        if (sub->type_id() != op_ids::unary()) { all_same_cast = false; break; }
+                        auto* u = static_cast<UnaryOp*>(sub);
+                        if (u->ns != ns_cast || u->layout_value || !u->x || !u->y
+                                || !u->x->mem_ptr || !u->x->is_contiguous()
+                                || u->y->mem_ptr || u->y->share_src
+                                || !is_cast_cse_safe_var(u->y)) {
+                            all_same_cast = false; break;
+                        }
+                        if (!first_cast) first_cast = u;
+                        else if (u->x != first_cast->x || u->y->dtype() != first_cast->y->dtype()
+                                || u->y->shape != first_cast->y->shape) {
+                            all_same_cast = false; break;
+                        }
+                    }
+                    if (all_same_cast && first_cast && op->outputs().size() != cast_cnt)
+                        all_same_cast = false;
+                } else if (!is_fused_op && op->type_id() == op_ids::unary()) {
+                    auto* u = static_cast<UnaryOp*>(op);
+                    if (u->ns == ns_cast && !u->layout_value && u->x && u->y
+                            && u->x->mem_ptr && u->x->is_contiguous()
+                            && !u->y->mem_ptr && !u->y->share_src
+                            && is_cast_cse_safe_var(u->y)) {
+                        first_cast = u;
+                        cast_cnt = 1;
+                    } else {
+                        all_same_cast = false;
+                    }
+                } else {
+                    all_same_cast = false;
+                }
+                if (all_same_cast && first_cast) {
+                    Allocator* dst_alloc = output_allocator(first_cast->y, allocator);
+                    Var* hit_out = nullptr;
+                    for (int ci = 0; ci < cast_cse_n; ++ci) {
+                        auto& e = cast_cse_table[ci];
+                        if (e.src == first_cast->x
+                                && e.src_ptr == first_cast->x->mem_ptr
+                                && e.src_alloc == first_cast->x->allocation
+                                && e.dst_dtype == first_cast->y->dtype()
+                                && e.out && e.out->mem_ptr == e.out_ptr
+                                && e.out->allocation == e.out_alloc
+                                && e.out_allocator == dst_alloc
+                                && e.out->holder == nullptr
+                                && e.out->shape == first_cast->y->shape
+                                && e.out->dtype() == first_cast->y->dtype()) {
+                            hit_out = e.out;
+                            break;
+                        }
+                    }
+                    if (hit_out) {
+                        for (auto* var : op->outputs()) {
+                            auto old_tok = var->peek_storage_version();
+                            var->share_with(hit_out);
+                            rebase_cast_cse_saved_versions(var, old_tok);
+                            CHECK(var->alloc(dst_alloc))
+                                << "Unable to allocate shared cast CSE memory for" << var;
+                        }
+                        cast_cse_handled_alloc = true;
+                        cast_cse_skip_launch = true;
+                    } else if (cast_cnt >= 2) {
+                        Var* y0 = first_cast->y;
+                        CHECK(y0->alloc(dst_alloc))
+                            << "Unable to allocate memory for" << y0;
+                        for (auto* var : op->outputs()) {
+                            if (var == y0) continue;
+                            auto old_tok = var->peek_storage_version();
+                            var->share_with(y0);
+                            rebase_cast_cse_saved_versions(var, old_tok);
+                            CHECK(var->alloc(dst_alloc))
+                                << "Unable to allocate shared cast CSE memory for" << var;
+                        }
+                        cast_cse_handled_alloc = true;
+                        cast_cse_single_op = first_cast;
+                        cast_cse_record_uop = first_cast;
+                    } else {
+                        cast_cse_record_uop = first_cast;
+                    }
+                }
+            }
+            if (!cast_cse_handled_alloc) {
+                for (auto* var : op->outputs()) {
+                    // the return value used to be discarded: a CPU OOM reached the
+                    // generated kernel as a null pointer and crashed there
+                    // Kept constants are initialized during warmup and skipped by
+                    // recording. Earlier graphs may overwrite any shared scratch
+                    // address, including a fused scalar gradient seed.
+                    auto* output_alloc = keep_graph && var->input() && var->input()->is_op(op_ids::array())
+                        ? get_regular_allocator(allocation_target, false) : allocator;
+                    CHECK(var->alloc(output_allocator(var, output_alloc)))
+                        << "Unable to allocate memory for" << var;
+                }
             }
         }
         if (PREDICT_BRANCH_NOT_TAKEN(profile_memory_enable))
@@ -1589,7 +1839,7 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
         bool use_cached_code_op = false;
         CodeOp* fast_code_op = nullptr;
         const bool uniform_placement = !explicit_tensor_placement_made.load(std::memory_order_relaxed);
-        const bool fast_key_allowed = !storage_view
+        const bool fast_key_allowed = !storage_view && !cast_cse_skip_launch && !cast_cse_single_op
         #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
             && !use_precompiled_in_plan
         #endif
@@ -1623,13 +1873,15 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
                 exec_plan_cache_note_code_fast_skip();
             }
         }
-        if (storage_view
+        if (storage_view || cast_cse_skip_launch
         #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
                 || use_precompiled_in_plan
         #endif
                 || use_cached_fused_kernel || use_cached_code_op
            )
             jkl.clear();
+        else if (cast_cse_single_op)
+            cast_cse_single_op->prepare_execution_on(jkl, execution_backend);
         else
             op->prepare_execution_on(jkl, execution_backend);
         if (PREDICT_BRANCH_NOT_TAKEN(V_ON(1)))
@@ -1726,7 +1978,7 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
         // _JT_SEH_START2;
         // A storage view shares its allocation above. Transfers, if needed,
         // keep the operation's attribution, but the view itself has no kernel.
-        if (!storage_view) {
+        if (!storage_view && !cast_cse_skip_launch) {
             if (is_cuda)
                 record_active_launch(backend_stream({execution_backend, execution_device}, BackendStreamKind::Compute));
             else
@@ -1751,6 +2003,8 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
                             span > 0 ? static_cast<size_t>(span) : 0u);
                     }
                 }
+            } else if (cast_cse_single_op) {
+                cast_cse_single_op->execute_prepared_on(jkl, execution_backend);
             } else {
                 op->execute_prepared_on(jkl, execution_backend);
                 if (should_store_fused_kernel) {
@@ -1792,7 +2046,13 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
         backend_synchronize({accelerator_backend_id(), current_device()});
         #endif
         #endif
-        LOGvvv << "Finished Op(" >> op->name() << rid >> 
+        if (!on_worker && !cast_cse_skip_launch) {
+            cast_cse_invalidate_for_op(cast_cse_table, cast_cse_n, op, is_fused_op, fused_op);
+            if (cast_cse_record_uop && cast_cse_record_uop->x && cast_cse_record_uop->y) {
+                cast_cse_record(cast_cse_table, cast_cse_n, cast_cse_record_uop->x, cast_cse_record_uop->y);
+            }
+        }
+                LOGvvv << "Finished Op(" >> op->name() << rid >> 
             "/" >> queue.size() >> ") output:" << op->outputs();
         // A batch is never kept on the worker (`may_run_async`).
         if (on_worker) {

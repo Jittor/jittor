@@ -40,15 +40,22 @@ def _checkpoint_forward_scope():
 def _active_accelerator_devices(values=()):
     import jittor as jt
 
-    devices = set()
-    if jt.flags.use_cuda:
-        devices.add(int(jt.current_device()))
+    cur = int(jt.current_device()) if jt.flags.use_cuda else -1
+    devices = None
     for value in values or ():
         backend = int(getattr(value, "placement_backend", -1))
         if backend > 0:
             dev_id = int(getattr(value, "device_id", -1))
-            devices.add(dev_id if dev_id >= 0 else int(jt.current_device()))
-    return tuple(sorted(devices))
+            if dev_id < 0:
+                dev_id = cur if cur >= 0 else int(jt.current_device())
+            if cur >= 0 and dev_id == cur and devices is None:
+                continue
+            if devices is None:
+                devices = {cur} if cur >= 0 else set()
+            devices.add(dev_id)
+    if devices is not None:
+        return tuple(sorted(devices))
+    return (cur,) if cur >= 0 else ()
 
 
 def _ordered_cuda_rng(devices):
@@ -103,6 +110,26 @@ def _is_differentiable_dtype(dtype):
     return bool(dtype.is_float() or _jittor_dtype_name(dtype).startswith("complex"))
 
 
+_NATIVE_DETACH_FN = None
+
+
+def _get_native_detach(jt):
+    global _NATIVE_DETACH_FN
+    if _NATIVE_DETACH_FN is not None:
+        return _NATIVE_DETACH_FN
+    try:
+        from jittor.compat.torch.context import get_install_context
+        ctx = get_install_context(jt)
+        if ctx is not None:
+            fn = ctx.state.get("tensor_native_api", {}).get("_native_detach")
+            if fn is not None:
+                _NATIVE_DETACH_FN = fn
+                return fn
+    except Exception:
+        pass
+    return None
+
+
 def _make_detached_leaves(capture, needs_grad):
     import jittor as jt
 
@@ -110,30 +137,43 @@ def _make_detached_leaves(capture, needs_grad):
     managed_ids = {key for owner, _, key in capture.slots
                    if vars(owner).get("_forward_pre_hooks") and vars(owner).get("_forward_hooks")}
     leaves = []
-    for value, enabled in zip(capture.values, needs_grad):
-        if (value.id in parameter_ids and value.is_backward_leaf
-                and (value.numel() == 0 or (value.id in managed_ids
-                     and value.__dict__.get("_torch_post_accumulate_hooks")))):
-            # A pre-forward hook may materialize storage on the original
-            # holder. This includes prefetched storage which is full at
-            # capture time but may be released before replay.
-            leaves.append(value)
-            continue
-        if not enabled and value.id in parameter_ids and not value.requires_grad:
-            # Frozen parameters do not need new autograd leaves. Reuse
-            # their holders so replay can read subtype metadata.
-            leaves.append(value)
-            continue
-        # Parameter operations normally return plain frontend Tensors.
-        # A functional parameter binding must retain its actual subtype,
-        # without invoking a constructor or copying hooks/runtime caches.
-        token = jt.core._set_tensor_frontend_type(type(value))
-        try:
-            leaf = value.detach()
-        finally:
-            jt.core._reset_tensor_frontend_type(token)
-        leaf.start_grad() if enabled else leaf.stop_grad()
-        leaves.append(leaf)
+    set_ft = jt.core._set_tensor_frontend_type
+    reset_ft = jt.core._reset_tensor_frontend_type
+    native_detach = _get_native_detach(jt)
+    cur_type = None
+    first_token = None
+    try:
+        for value, enabled in zip(capture.values, needs_grad):
+            if (value.id in parameter_ids and value.is_backward_leaf
+                    and (value.numel() == 0 or (value.id in managed_ids
+                         and value.__dict__.get("_torch_post_accumulate_hooks")))):
+                leaves.append(value)
+                continue
+            if not enabled and value.id in parameter_ids and not value.requires_grad:
+                leaves.append(value)
+                continue
+            vt = type(value)
+            if vt is not cur_type:
+                tok = set_ft(vt)
+                if first_token is None:
+                    first_token = tok
+                cur_type = vt
+            sd = value.__dict__
+            if (native_detach is not None
+                    and "_torch_wrapper_meta" not in sd
+                    and "_torch_shared_memory_handle" not in sd
+                    and "_torch_shared_memory_view_owner" not in sd):
+                try:
+                    leaf = native_detach(value)
+                except Exception:
+                    leaf = value.detach()
+            else:
+                leaf = value.detach()
+            leaf.start_grad() if enabled else leaf.stop_grad()
+            leaves.append(leaf)
+    finally:
+        if first_token is not None:
+            reset_ft(first_token)
     return leaves
 
 
@@ -153,15 +193,19 @@ class _Rematerialize(Function):
         if self.site:
             from jittor._runtime.checkpoint_replay import run
             boundary = run(self)
-        if boundary is None:
+        need_sync = boundary is None
+        if need_sync:
             boundary = self._forward(_make_detached_leaves(self.capture, self.needs_grad))
-            for output in boundary:
-                output.sync()
         for output, diff in zip(boundary, self.output_diff):
             if diff:
                 output.start_grad()
             else:
                 output.stop_grad()
+        if need_sync and boundary:
+            # Submit the unrecorded forward in one batch (async worker when
+            # eligible) after flag_scope/bind_parameters exit so nothing stalls
+            # the worker right after handoff.
+            jt.core._sync_async(boundary)
         return tuple(boundary)
 
     def _forward(self, leaves):
@@ -185,6 +229,7 @@ class _Rematerialize(Function):
             # Function.tape_together stops execute's outputs. Never lend it an
             # original input/parameter returned by an identity function.
             boundary = [output.detach() for output in flat]
+            del outputs, flat, leaves, args, kwargs
             return boundary
 
     def grad(self, *grad_outputs):
@@ -195,7 +240,7 @@ class _Rematerialize(Function):
             raise RuntimeError("checkpoint input or captured parameter was modified before backward")
         current_rng = _rng_snapshot(self.rng_devices) if self.preserve_rng_state else None
         try:
-            if self.preserve_rng_state:
+            if self.preserve_rng_state and current_rng != self.rng_before:
                 _rng_restore(self.rng_before)
             if self.site:
                 from jittor._runtime.checkpoint_replay import run
@@ -207,15 +252,26 @@ class _Rematerialize(Function):
                     return tuple(result)
             leaves = _make_detached_leaves(self.capture, self.needs_grad)
             result = self._vjp(leaves, grad_outputs)
-            jt.sync([g for g in result if g is not None], False, False)
+            sync_grads = [g for g in result if g is not None]
             # Reentrant backward can publish hook-managed leaves now.
             # Do not also return those gradients to the outer engine.
             accumulate = _replay_accumulator.get()
-            if accumulate is not None:
+            need_accumulate = accumulate is not None and (
+                not getattr(accumulate, "_jittor_hook_only", False)
+                or any(
+                    leaf is param and param.__dict__.get("_torch_post_accumulate_hooks")
+                    for param, leaf in zip(self.capture.values, leaves)
+                )
+            )
+            if need_accumulate:
+                if sync_grads:
+                    jt.sync(sync_grads, False, False)
                 accumulate(self.capture.values, leaves, result)
+            elif sync_grads:
+                jt.core._sync_async(sync_grads)
             return tuple(result)
         finally:
-            if self.preserve_rng_state:
+            if self.preserve_rng_state and _rng_snapshot(self.rng_devices) != current_rng:
                 _rng_restore(current_rng)
 
     def _vjp(self, leaves, grad_outputs):

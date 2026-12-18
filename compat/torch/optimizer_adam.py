@@ -667,9 +667,12 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
             lr_arg = lr
             if (not step_capture.active() and not step_capture.tracing()
                     and not isinstance(lr_arg, jt.Var)
-                    and getattr(fused_impl, "_is_builtin_cuda_fused_adamw", False)
                     and _eager_cuda_adamw_writers_intact(active)):
-                eager_adamw = getattr(jt.core, "_try_cuda_eager_fused_adamw", None)
+                eager_adamw = None
+                if getattr(fused_impl, "_is_builtin_cuda_fused_adamw", False):
+                    eager_adamw = getattr(jt.core, "_try_cuda_eager_fused_adamw", None)
+                elif getattr(fused_impl, "_is_builtin_acl_fused_adamw", False):
+                    eager_adamw = getattr(jt.core, "_try_acl_eager_fused_adamw", None)
                 if eager_adamw is not None:
                     with jt.no_grad():
                         if eager_adamw(active, float(lr_arg), float(b0), float(b1),

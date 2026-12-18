@@ -8,11 +8,25 @@ _BACKEND_GATHER = backend_op("gather")
 @optional_kernel("misc.index_select", "acl")
 def _index_select_acl(input, dim, indices):
     import jittor as jt
+    from jittor._core.dtypes import dtype_name as _dtype_name
     ndim = input.ndim
     output_shape = list(input.shape)
-    output_shape[dim] = indices.shape[0]
+    idx_len = int(indices.shape[0])
+    output_shape[dim] = idx_len
+    if idx_len == 0 or int(input.numel()) == 0:
+        return jt.empty(output_shape, dtype=input.dtype)
+    in_dt = _dtype_name(input.dtype)
+    no_grad = bool(getattr(jt.flags, "no_grad", 0))
+    if in_dt in ("float16", "bfloat16", "float32", "int32", "int64", "int16", "int8", "uint8", "bool"):
+        idx = indices
+        idx_dt = _dtype_name(idx.dtype)
+        if idx_dt not in ("int32", "int64"):
+            idx = idx.cast("int64")
+        need_grad = (not no_grad) and (in_dt in ("float16", "bfloat16", "float32"))
+        from jittor.backends.acl.kernels.ops.gather_scatter_op import IndexSelectACL
+        return IndexSelectACL()(input, dim, idx, need_grad=need_grad)
     index_shape = [1] * ndim
-    index_shape[dim] = indices.shape[0]
+    index_shape[dim] = idx_len
     index = indices.reshape(index_shape).broadcast(output_shape)
     return jt.gather(input, dim, index)
 

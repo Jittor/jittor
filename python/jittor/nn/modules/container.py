@@ -72,6 +72,7 @@ class Sequential(jt.Module):
                 (str(i), v) for i, v in enumerate(self.layers.values())
             )
             self.__dict__["_modules"] = self.layers
+        _core_module._bump_train_epoch()
 
     def __iter__(self):
         return self.layers.values().__iter__()
@@ -113,10 +114,12 @@ class Sequential(jt.Module):
         key = str(idx)
         if mod is None:
             self.layers[key] = None
+            _core_module._bump_train_epoch()
             return self
         assert callable(mod), f"Module <{type(mod)}> is not callable"
         assert not isinstance(mod, type), "Module is not a type"
         self.layers[key] = mod
+        _core_module._bump_train_epoch()
         return self
 
     def extend(self, mods):
@@ -138,12 +141,14 @@ class Sequential(jt.Module):
         values.insert(index, mod)
         self.layers = collections.OrderedDict((str(i), value) for i, value in enumerate(values))
         self.__dict__["_modules"] = self.layers
+        _core_module._bump_train_epoch()
         return self
 
     def add_module(self, name, mod):
         assert callable(mod), f"Module <{type(mod)}> is not callable"
         assert not isinstance(mod, type), "Module is not a type"
         self.layers[str(name)] = mod
+        _core_module._bump_train_epoch()
 
     def __len__(self):
         return len(self.layers)
@@ -160,6 +165,7 @@ class Sequential(jt.Module):
     def _modules(self, value):
         self.layers = value
         self.__dict__["_modules"] = value
+        _core_module._bump_train_epoch()
 
     def __setattr__(self, key, value) -> None:
         if isinstance(key, str) and key.isdigit():

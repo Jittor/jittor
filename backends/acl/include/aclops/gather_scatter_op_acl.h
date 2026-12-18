@@ -33,4 +33,24 @@ namespace jittor
     public:
         ScatterOpRunner();
     };
+
+    class IndexSelectOpRunner : public BaseOpRunner
+    {
+
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+
+    public:
+        IndexSelectOpRunner();
+    };
+
+    class IndexSelectBackwardOpRunner : public BaseOpRunner
+    {
+
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+
+    public:
+        IndexSelectBackwardOpRunner();
+    };
 }

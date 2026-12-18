@@ -30,6 +30,7 @@
 #include <aclnnop/aclnn_swish.h>
 #include <aclnnop/aclnn_swish_backward.h>
 #include <aclnnop/aclnn_swi_glu.h>
+#include <aclnnop/aclnn_swi_glu_grad.h>
 #include "silu_op_acl.h"
 
 namespace jittor
@@ -100,6 +101,22 @@ namespace jittor
             inputTensors[0], dim, outputTensors[0], &workspaceSize, &executor);
 
         launch(ret, aclnnSwiGlu, true);
+
+        return;
+    }
+
+    SwiGluBackwardOpRunner::SwiGluBackwardOpRunner() : BaseOpRunner("SwiGluBackward")
+    {
+    }
+
+    void SwiGluBackwardOpRunner::executeOp(
+        AclOpRegistry::const_iterator &it)
+    {
+        ret = aclnnSwiGluGradGetWorkspaceSize(
+            inputTensors[0], inputTensors[1], dim, outputTensors[0],
+            &workspaceSize, &executor);
+
+        launch(ret, aclnnSwiGluGrad, true);
 
         return;
     }

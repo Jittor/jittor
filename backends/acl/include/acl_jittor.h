@@ -348,6 +348,25 @@ namespace jittor
         double scale;
         int64_t headNum;
         bool causal = true;
+        int64_t keyValueHeadNum = 0;
+        int64_t sparseMode = 0;
+        int64_t innerPrecise = 0;
+    };
+
+    struct FusedInferAttentionAttr : AclOpAttr
+    {
+        double scale;
+        int64_t headNum;
+        int64_t keyValueHeadNum;
+        int64_t sparseMode = 0;
+        int64_t innerPrecise = 1;
+        int64_t preToken = 2147483647;
+        int64_t nextToken = 2147483647;
+        string inputLayout = "BNSD";
+        bool hasPse = false;
+        bool hasAttenMask = false;
+        vector<int64_t> actualSeqLengths;
+        vector<int64_t> actualSeqLengthsKv;
     };
 
     struct IncreFlashAttentionAttr : AclOpAttr

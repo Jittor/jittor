@@ -43,17 +43,26 @@ def _validate_concat_inputs(input_tensors, dim):
     """Retain the provider's public errors outside the native success path."""
     if not input_tensors:
         raise ValueError("Concat expects at least one input tensor")
-    for tensor in input_tensors:
-        if not (-tensor.ndim <= dim < tensor.ndim):
-            raise ValueError("dim out of range")
+    first = input_tensors[0]
+    ndim = first.ndim
+    if not (-ndim <= dim < ndim):
+        raise ValueError("dim out of range")
     if dim < 0:
-        dim += input_tensors[0].ndim
-    for tensor in input_tensors:
-        if tensor.dtype != input_tensors[0].dtype:
-            raise ValueError("All input tensors must have the same dtype")
-        if (tensor.shape[:dim] != input_tensors[0].shape[:dim]
-                or tensor.shape[dim + 1:] != input_tensors[0].shape[dim + 1:]):
+        dim += ndim
+    dt0 = first.dtype
+    s0 = first.shape
+    for i in range(1, len(input_tensors)):
+        t = input_tensors[i]
+        if t.ndim != ndim:
+            if not (-t.ndim <= dim < t.ndim):
+                raise ValueError("dim out of range")
             raise ValueError("All input tensors must have the same shape")
+        if t.dtype != dt0:
+            raise ValueError("All input tensors must have the same dtype")
+        st = t.shape
+        for ax in range(ndim):
+            if ax != dim and st[ax] != s0[ax]:
+                raise ValueError("All input tensors must have the same shape")
     return dim
 
 

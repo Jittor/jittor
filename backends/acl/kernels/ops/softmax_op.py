@@ -69,3 +69,53 @@ class SoftmaxACL(jt.Function):
             outputs=[jt.empty(grad_output.shape)],
             attributes={"dim": self.dim},
         )[0]
+
+
+_LOG_SOFTMAX_GRAD_SRC = (
+    "\n// aclop\n"
+    "LogSoftmaxBackwardOpRunner op;\n"
+    "op.add(dout, true);\n"
+    "op.add(pout0, true);\n"
+    "op.add(out0, false);\n"
+    "op.run();\n"
+)
+
+_LOG_SOFTMAX_PROGRAMS = {}
+
+
+def _log_softmax_program(dim, with_grad):
+    key = (int(dim), bool(with_grad))
+    program = _LOG_SOFTMAX_PROGRAMS.get(key)
+    if program is None:
+        attrs = {"dim": int(dim)}
+        if with_grad:
+            program = acl_program(
+                "LogSoftmax",
+                1,
+                1,
+                attributes=attrs,
+                extra_data={
+                    "multi_grad_read_inputs_mask": 0,
+                    "multi_grad_read_outputs_mask": 1,
+                },
+                multi_grad_src=_LOG_SOFTMAX_GRAD_SRC,
+                multi_grad_attributes=attrs,
+            )
+        else:
+            program = acl_program("LogSoftmax", 1, 1, attributes=attrs)
+        _LOG_SOFTMAX_PROGRAMS[key] = program
+    return program
+
+
+class LogSoftmaxACL:
+    """Native aclnnLogSoftmax / aclnnLogSoftmaxBackward (no forward input retention)."""
+
+    def __call__(self, x, dim):
+        check_acl_float_dtype(x, "log_softmax")
+        dim = int(dim)
+        if dim < 0:
+            dim += x.ndim
+        with_grad = not bool(getattr(jt.flags, "no_grad", 0))
+        return acl_emit(
+            _log_softmax_program(dim, with_grad), [x], [x.dtype], [x.shape]
+        )[0]

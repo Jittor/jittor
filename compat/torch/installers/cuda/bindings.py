@@ -411,6 +411,12 @@ def _install_cuda(g, registry=None):
         c_mod._DisableAutocast = _DisableAutocast
         c_mod._DisableTorchDispatch = _DisableTorchDispatch
         c_mod._disabled_torch_function_impl = _api_c_mod__disabled_torch_function_impl
+        for _cls in (getattr(g, "Tensor", None), getattr(getattr(g, "nn", None), "Parameter", None)):
+            if _cls is not None and not hasattr(_cls, "__torch_function__"):
+                try:
+                    _cls.__torch_function__ = staticmethod(_api_c_mod__disabled_torch_function_impl)
+                except TypeError as exc:
+                    swallowed("torch/installers/cuda/bindings.py _install_cuda: _cls.__torch_function__", exc)
         if hasattr(g, "Size"):
             c_mod.Size = g.Size
         functorch_c = _types.ModuleType("torch._C._functorch")

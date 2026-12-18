@@ -2,8 +2,59 @@ from ._attributes import attribute_program, code_program
 import jittor as jt
 
 
-from ._code import acl_code as nantonum_cmd
+from ._code import acl_code as nantonum_cmd, acl_emit, acl_program, scalar_key
 from .._soc import kernel_available
+
+
+_NANTONUM_PROGRAMS = {}
+
+
+def _nantonum_program(nan_val, posinf_val, neginf_val):
+    key = (scalar_key(nan_val), scalar_key(posinf_val), scalar_key(neginf_val))
+    prog = _NANTONUM_PROGRAMS.get(key)
+    if prog is None:
+        prog = acl_program(
+            "NanToNum",
+            1,
+            1,
+            attributes={
+                "nan": float(nan_val),
+                "posinf": float(posinf_val),
+                "neginf": float(neginf_val),
+            },
+        )
+        _NANTONUM_PROGRAMS[key] = prog
+    return prog
+
+
+class _NanToNumGradFn(jt.Function):
+    def execute(self, x, nan_val, posinf_val, neginf_val):
+        self._x = x
+        return acl_emit(
+            _nantonum_program(nan_val, posinf_val, neginf_val),
+            [x],
+            output_dtypes=[x.dtype],
+            output_shapes=[x.shape],
+        )[0]
+
+    def grad(self, grad_out):
+        x = self._x
+        finite = jt.isfinite(x)
+        return jt.ternary(finite, grad_out, jt.zeros_like(grad_out))
+
+
+def nan_to_num_acl(x, nan_val, posinf_val, neginf_val):
+    """Single-kernel ACL ``aclnnNanToNum`` with exact autograd when grad is enabled."""
+    if not kernel_available("NanToNum"):
+        return None
+    if getattr(jt.flags, "no_grad", 0) or x.is_stop_grad():
+        return acl_emit(
+            _nantonum_program(nan_val, posinf_val, neginf_val),
+            [x],
+            output_dtypes=[x.dtype],
+            output_shapes=[x.shape],
+        )[0]
+    return _NanToNumGradFn.apply(x, nan_val, posinf_val, neginf_val)
 
 
 class NanToNumACL(jt.Function):
@@ -12,13 +63,6 @@ class NanToNumACL(jt.Function):
 
     def execute(self, input, nan_or_inf):
         if not kernel_available("NanToNum"):
-            # Same attribute mapping as the aclnn path: nan->nan_or_inf,
-            # +-inf -> -nan_or_inf. Ascend310P comparison kernels are not IEEE
-            # for non-finite operands (isnan is always False, isinf counts
-            # nan, masked where/fill silently no-ops), but `x == +inf` matches
-            # {+inf, nan} and `x == -inf` matches {-inf, nan} -- nan is
-            # exactly the intersection. Writes go through nonzero + index
-            # assignment (IndexPutImpl), which is verified on this SoC.
             eq_pos = (input == float("inf")).reshape(-1)
             eq_neg = (input == float("-inf")).reshape(-1)
             not_pos = eq_pos.logical_not()

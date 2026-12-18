@@ -3,6 +3,7 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
 import ctypes
 import os
+import sys
 from numbers import Integral
 
 import jittor as jt
@@ -16,10 +17,24 @@ from .ops.matmul_op import LinearBiasACL, MatmulACL
 from .ops.upsample_op import UpsampleNearest2dACL, UpsampleBicubic2dACL, UpsampleBilinear2dACL
 from .ops.relu_op import ReLUACL, LeakyReLUACL
 from .ops.silu_op import SiLUACL, SwishACL, SwiGluACL
-from .ops.softmax_op import SoftmaxACL
+from .ops.softmax_op import LogSoftmaxACL, SoftmaxACL
 from .ops.pool_op import PoolACL, AdaptiveAvgPool2dACL
 from .ops.rope_op import RotaryPositionEmbeddingACL
-from ._soc import soc_name, allow_reduced_precision, supports_bfloat16, supports_fp32_cube
+from ._soc import (
+    soc_name,
+    allow_reduced_precision,
+    kernel_available,
+    supports_bfloat16,
+    supports_fp32_cube,
+)
+
+_ORIG_ROPE_ACL = (
+    RotaryPositionEmbeddingACL
+    if isinstance(RotaryPositionEmbeddingACL, type)
+    and getattr(RotaryPositionEmbeddingACL, "__module__", "").endswith(".rope_op")
+    else None
+)
+_ROPE_FAST = getattr(_ORIG_ROPE_ACL, "_fast_call", None)
 
 
 #: Dtype sets the decline guards below test membership in. A Var's dtype is a
@@ -448,7 +463,7 @@ def _silu_acl(x, inplace=False):
 
 def _silu_and_mul_acl(x):
     if (
-        getattr(jt.flags, "no_grad", 0)
+        (getattr(jt.flags, "no_grad", 0) or kernel_available("SwiGluBackward"))
         and isinstance(x, jt.Var)
         and _dtype_in(x, _F16_F32_BF16)
         and (x.ndim > 0)
@@ -457,6 +472,86 @@ def _silu_and_mul_acl(x):
     ):
         return SwiGluACL()(x, -1)
     return None
+
+
+def _silu_and_mul_split_acl(gate, value):
+    """Fuse ``silu(gate) * value`` into ``aclnnSwiGlu`` when they are the two halves of a last-dim split."""
+    no_grad = bool(getattr(jt.flags, "no_grad", 0))
+    if not (no_grad or kernel_available("SwiGluBackward")):
+        return None
+    if getattr(jt.flags, "amp_reg", 0):
+        return None
+    if not (isinstance(gate, jt.Var) and isinstance(value, jt.Var)):
+        return None
+    if gate.placement_backend != 2 or value.placement_backend != 2:
+        return None
+    if gate.dtype != value.dtype or not _dtype_in(gate, _F16_F32_BF16):
+        return None
+    shape = tuple(int(s) for s in gate.shape)
+    if len(shape) < 2 or shape != tuple(int(s) for s in value.shape) or any(s <= 0 for s in shape):
+        return None
+    if not no_grad:
+        if getattr(gate, "retains_grad", False) or getattr(value, "retains_grad", False):
+            return None
+        if gate.is_stop_grad() != value.is_stop_grad():
+            return None
+    width = shape[-1]
+    expected_base_shape = shape[:-1] + (2 * width,)
+
+    pair = getattr(gate, "_jt_chunk2_pair", None)
+    if pair is not None:
+        base, base_ptr, base_ver, gate_ptr, val_ptr, val_ver, axis = pair
+        if (axis == len(shape) - 1
+                and gate.var_ptr == gate_ptr
+                and base.var_ptr == base_ptr
+                and base._saved_storage_version() == base_ver
+                and value.var_ptr == val_ptr
+                and value._saved_storage_version() == val_ver
+                and base.dtype == gate.dtype
+                and tuple(int(s) for s in base.shape) == expected_base_shape):
+            if not no_grad and base.is_stop_grad() != gate.is_stop_grad():
+                return None
+            return SwiGluACL()(base, -1)
+
+    if not gate._storage_is_contiguous() and not value._storage_is_contiguous():
+        owner = gate._view_base_object()
+        other = value._view_base_object()
+        if (owner is not None and other is not None
+                and owner.var_ptr == other.var_ptr
+                and owner.dtype == gate.dtype
+                and owner._storage_is_contiguous()
+                and tuple(int(s) for s in owner.shape) == expected_base_shape
+                and gate._storage_offset() == 0
+                and value._storage_offset() == width):
+            strides = tuple(gate._storage_strides())
+            if strides == tuple(value._storage_strides()) and strides[-1] == 1:
+                expected = 2 * width
+                ok = True
+                for dim_sz, st in reversed(tuple(zip(shape[:-1], strides[:-1]))):
+                    if dim_sz > 1 and st != expected:
+                        ok = False
+                        break
+                    expected *= dim_sz
+                if ok:
+                    if not no_grad and owner.is_stop_grad() != gate.is_stop_grad():
+                        return None
+                    return SwiGluACL()(owner, -1)
+    return None
+
+
+def dropout_acl(x, p=0.5, is_train=False):
+    if not is_train or not isinstance(x, jt.Var):
+        return None
+    prob = float(p)
+    if not (0.0 < prob < 1.0):
+        return None
+    if x.ndim <= 0 or int(x.numel()) <= 0 or not _dtype_in(x, _F16_F32_BF16):
+        return None
+    step_capture = sys.modules.get("jittor._runtime.step_capture")
+    if step_capture is not None and step_capture.active():
+        return None
+    from .ops.dropout_op import DropoutACL
+    return DropoutACL()(x, prob, True)
 
 
 def softmax_supported(x, log=False, zero_all_neg_inf=False, dim=None):
@@ -469,6 +564,17 @@ def softmax_acl(x, log=False, zero_all_neg_inf=False, dim=None):
     if dim is None:
         dim = 0 if x.ndim in (0, 1, 3) else 1
     if log:
+        dt = _jittor_dtype_name(x.dtype)
+        if (
+            dt in ("float32", "float16", "bfloat16")
+            and x.ndim > 0
+            and int(x.numel()) > 0
+            and kernel_available("LogSoftmax")
+            and (getattr(jt.flags, "no_grad", 0) or kernel_available("LogSoftmaxBackward"))
+        ):
+            if dt == "bfloat16" and soc_name().startswith("Ascend310P"):
+                return LogSoftmaxACL()(x.float32(), int(dim)).cast(dt)
+            return LogSoftmaxACL()(x, int(dim))
         x = x.float32()
         m = jt.max(x, dim, keepdims=True)
         shifted = x - m
@@ -541,15 +647,98 @@ def _rotary_supported(x, freq_cos, freq_sin):
         return False
     if any(size <= 0 for size in x_shape + cos_shape):
         return False
-    if x_shape[-1] % 64 or x_shape[-1] > 1024:
+    dtype_name = _jittor_dtype_name(x.dtype)
+    if dtype_name not in ("float16", "float32", "bfloat16"):
         return False
-    if any(scale not in (1, size) for scale, size in zip(cos_shape, x_shape)):
+    if _jittor_dtype_name(freq_cos.dtype) != dtype_name or _jittor_dtype_name(freq_sin.dtype) != dtype_name:
         return False
-    return _jittor_dtype_name(x.dtype) == _jittor_dtype_name(freq_cos.dtype) == _jittor_dtype_name(freq_sin.dtype) and _jittor_dtype_name(x.dtype) in (
-        "float16",
-        "float32",
-        "bfloat16",
+    width = x_shape[-1]
+    align = 64 if soc_name().startswith("Ascend310P") else (16 if dtype_name == "float32" else 32)
+    if width > 1024 or (width % align) != 0:
+        return False
+    if cos_shape[3] != width:
+        return False
+    # CANN RotaryPositionEmbedding requires BNSD (B,1,S,D), BSND/SBND (B,S,1,D),
+    # or exact full-shape (B,N,S,D) cos/sin; broadcasting S crashes CANN.
+    # When cos/sin has batch==1 while x has batch==B > 1 (shared broadcast
+    # rotary tables), expand the tiny (1,1,S,D)/(1,S,1,D) table to B once
+    # (cached across layers) so all Q/K heads hit the fused CANN RoPE kernel.
+    batch_ok = cos_shape[0] == x_shape[0] or cos_shape[0] == 1
+    is_bnsd = batch_ok and cos_shape[1] == 1 and cos_shape[2] == x_shape[2]
+    is_bsnd = batch_ok and cos_shape[1] == x_shape[1] and cos_shape[2] == 1
+    is_full = cos_shape == x_shape
+    if not (is_bnsd or is_bsnd or is_full):
+        return False
+    if not getattr(jt.flags, "no_grad", 0):
+        # CANN 8.5 RotaryPositionEmbeddingGrad (RopeHalfGradSelectLayout) rejects
+        # BNSD when 1 < S <= B (and full-shape with 1 < S <= B if N == 1).
+        if is_bnsd and x_shape[2] > 1 and x_shape[2] <= x_shape[0]:
+            return False
+        if is_full and not is_bsnd and x_shape[2] > 1 and x_shape[2] <= x_shape[0]:
+            return False
+    return True
+
+
+def _prepare_rope_table_bsnd(t, batch_size):
+    """Convert BNSD (1/B, 1, S, D) rotary table to contiguous BSND (B, S, 1, D), cached when stop_grad."""
+    shape = tuple(t.shape)
+    target = (batch_size, shape[2], 1, shape[3])
+    can_cache = (
+        isinstance(t, jt.Var)
+        and hasattr(t, "__dict__")
+        and t.is_stop_grad()
+        and callable(getattr(t, "_autograd_version", None))
     )
+    if can_cache:
+        key = (t.id, t._autograd_version(), target)
+        cached = t.__dict__.get("_acl_rope_bsnd_cache")
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        bsnd = t.transpose(1, 2)
+        if int(bsnd.shape[0]) != batch_size:
+            bsnd = bsnd.broadcast(target)
+        bsnd = bsnd.contiguous()
+        t.__dict__["_acl_rope_bsnd_cache"] = (key, bsnd)
+        return bsnd
+    bsnd = t.transpose(1, 2)
+    if int(bsnd.shape[0]) != batch_size:
+        bsnd = bsnd.broadcast(target)
+    return bsnd.contiguous()
+
+
+def _expand_rope_batch(t, batch_size):
+    shape = tuple(t.shape)
+    if shape[0] == batch_size:
+        return t
+    target = (batch_size, shape[1], shape[2], shape[3])
+    # Only cache non-differentiable rotary tables; differentiable cos/sin keep
+    # a live broadcast node so autograd reduces gradients over batch_size.
+    can_cache = (
+        isinstance(t, jt.Var)
+        and hasattr(t, "__dict__")
+        and t.is_stop_grad()
+        and callable(getattr(t, "_autograd_version", None))
+    )
+    if can_cache:
+        key = (t.id, t._autograd_version(), target)
+        cached = t.__dict__.get("_acl_rope_bcast_cache")
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        expanded = t.broadcast(target).contiguous()
+        t.__dict__["_acl_rope_bcast_cache"] = (key, expanded)
+        return expanded
+    return t.broadcast(target).contiguous()
+
+
+def _run_rope_acl(x, cos, sin):
+    if (
+        RotaryPositionEmbeddingACL is _ORIG_ROPE_ACL
+        and _ROPE_FAST is not None
+        and not soc_name().startswith("Ascend310P")
+        and (getattr(jt.flags, "no_grad", 0) or kernel_available("RotaryPositionEmbeddingGrad"))
+    ):
+        return _ROPE_FAST(x, cos, sin)
+    return RotaryPositionEmbeddingACL()(x, cos, sin)
 
 
 def rope_acl(xq, xk, freqs_cis=None, freq_sin=None, freq_cos=None):
@@ -557,18 +746,97 @@ def rope_acl(xq, xk, freqs_cis=None, freq_sin=None, freq_cos=None):
         freq_cos, freq_sin = freqs_cis[..., 0], freqs_cis[..., 1]
     if freq_cos is None or freq_sin is None:
         return None
-    if not getattr(jt.flags, "no_grad", 0) and (
-        _jittor_dtype_name(xq.dtype) not in ("float32", "bfloat16") or _jittor_dtype_name(xk.dtype) not in ("float32", "bfloat16")
+    if (
+        not getattr(jt.flags, "no_grad", 0)
+        and soc_name().startswith("Ascend310P")
+        and (
+            _jittor_dtype_name(xq.dtype) not in ("float32", "bfloat16")
+            or _jittor_dtype_name(xk.dtype) not in ("float32", "bfloat16")
+        )
     ):
         return None
     if not (
         _rotary_supported(xq, freq_cos, freq_sin) and _rotary_supported(xk, freq_cos, freq_sin)
     ):
         return None
+    batch_size = int(xq.shape[0])
+    cos_q = _expand_rope_batch(freq_cos, batch_size)
+    sin_q = _expand_rope_batch(freq_sin, batch_size)
+    if int(xk.shape[0]) == batch_size:
+        cos_k, sin_k = cos_q, sin_q
+    else:
+        cos_k = _expand_rope_batch(freq_cos, int(xk.shape[0]))
+        sin_k = _expand_rope_batch(freq_sin, int(xk.shape[0]))
     return (
-        RotaryPositionEmbeddingACL()(xq, freq_cos, freq_sin),
-        RotaryPositionEmbeddingACL()(xk, freq_cos, freq_sin),
+        _run_rope_acl(xq, cos_q, sin_q),
+        _run_rope_acl(xk, cos_k, sin_k),
     )
+
+
+def neox_rope_acl(x, cos, sin):
+    if not (isinstance(x, jt.Var) and isinstance(cos, jt.Var) and isinstance(sin, jt.Var)):
+        return None
+    if x.ndim != 4 or cos.ndim > 4 or sin.ndim > 4:
+        return None
+    if cos.ndim < 4:
+        cos = cos.reshape((1,) * (4 - cos.ndim) + tuple(cos.shape))
+    if sin.ndim < 4:
+        sin = sin.reshape((1,) * (4 - sin.ndim) + tuple(sin.shape))
+    if (
+        not getattr(jt.flags, "no_grad", 0)
+        and soc_name().startswith("Ascend310P")
+        and _jittor_dtype_name(x.dtype) not in ("float32", "bfloat16")
+    ):
+        return None
+    # Zero-copy BSND fast path: transformer layers pass x = q_bsnd.transpose(1, 2)
+    # (non-contiguous BNSD view of contiguous BSND) with cos/sin (1/B, 1, S, D).
+    # Running RotaryPositionEmbedding natively in BSND eliminates 2x contiguous
+    # copies per layer in forward and backward and chains directly into BSND FA.
+    if (
+        tuple(cos.shape)[1] == 1
+        and tuple(cos.shape)[2] == int(x.shape[2])
+        and tuple(sin.shape) == tuple(cos.shape)
+        and not soc_name().startswith("Ascend310P")
+    ):
+        axes = x._transpose_view_axes()
+        if len(axes) == 4 and axes[0] == 0 and axes[1] == 2 and axes[2] == 1 and axes[3] == 3:
+            cand = x.transpose(1, 2)
+            x_bsnd = cand if cand._storage_is_contiguous() else None
+            if x_bsnd is not None:
+                batch_size = int(x_bsnd.shape[0])
+                cos_bsnd = _prepare_rope_table_bsnd(cos, batch_size)
+                sin_bsnd = _prepare_rope_table_bsnd(sin, batch_size)
+                if _rotary_supported(x_bsnd, cos_bsnd, sin_bsnd):
+                    return _run_rope_acl(x_bsnd, cos_bsnd, sin_bsnd).transpose(1, 2)
+    if not _rotary_supported(x, cos, sin):
+        return None
+    batch_size = int(x.shape[0])
+    cos = _expand_rope_batch(cos, batch_size)
+    sin = _expand_rope_batch(sin, batch_size)
+    out = _run_rope_acl(x, cos, sin)
+    if getattr(jt.flags, "no_grad", 0) and isinstance(out, jt.Var) and x.ndim == 4:
+        base = x._view_base_object() if hasattr(x, "_view_base_object") else None
+        if (isinstance(base, jt.Var) and base.ndim == 4
+                and tuple(int(d) for d in base.shape[:3]) == tuple(int(d) for d in x.shape[:3])
+                and int(base.shape[3]) > int(x.shape[3])
+                and base._storage_is_contiguous()
+                and x._storage_offset() == 0
+                and tuple(int(s) for s in x._storage_strides()) == tuple(int(s) for s in base._storage_strides())):
+            out._jt_partial_neox_rope = (
+                base,
+                base.var_ptr,
+                base._saved_storage_version(),
+                cos,
+                cos.var_ptr,
+                cos._saved_storage_version(),
+                sin,
+                sin.var_ptr,
+                sin._saved_storage_version(),
+                int(x.shape[3]),
+                out.var_ptr,
+                out._saved_storage_version(),
+            )
+    return out
 
 
 def adaptive_avg_pool2d_acl(x, output_size):
