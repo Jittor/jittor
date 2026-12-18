@@ -14,4 +14,4 @@ PyYAML==6.0.2
 ruff==0.15.22
 scipy==1.13.1
 setuptools==84.1.0
-wheel==0.45.1
+wheel==0.46.2
