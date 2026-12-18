@@ -710,6 +710,30 @@ class TestCoreHeadersAreOnTheIncludePath(unittest.TestCase):
 
 
 class TestParallelAndSharedObjectBuild(unittest.TestCase):
+    def test_build_extension_inherits_host_assertion_mode_and_allows_overrides(self):
+        from setuptools import Distribution
+        from jittor.compat.shim import cpp_extension
+        from jittor.compat.shim.cpp_extension import torch_utils
+
+        flags = {"cxx": ["-UNDEBUG"], "nvcc": ["-lineinfo"]}
+        ext = torch_utils.CUDAExtension("probe", ["unit.cpp", "kernel.cu"],
+                                        extra_compile_args=flags)
+        command = torch_utils.BuildExtension(Distribution())
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(command, "get_ext_fullpath", return_value=os.path.join(tmp, "probe.so")), \
+                mock.patch.object(torch_utils, "_external_build_dir", return_value=tmp), \
+                mock.patch.object(cpp_extension, "build") as build:
+            for debug, cflags, expected in (
+                    (False, "-DNDEBUG -O2", ["-DNDEBUG", "-UNDEBUG"]),
+                    (True, "-DNDEBUG -O2", ["-UNDEBUG"]),
+                    (False, "-O2", ["-UNDEBUG"])):
+                command.debug = debug
+                with mock.patch("sysconfig.get_config_var", return_value=cflags):
+                    command.build_extension(ext)
+                self.assertEqual(build.call_args.kwargs["extra_cflags"], expected)
+                self.assertEqual(build.call_args.kwargs["extra_cuda_cflags"], ["-lineinfo"])
+                self.assertEqual(flags["cxx"], ["-UNDEBUG"])
+
     def test_cancelled_unit_does_not_mask_compile_error(self):
         from concurrent.futures import Future
         from jittor.compat.shim import cpp_extension as builder

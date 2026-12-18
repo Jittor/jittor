@@ -12,6 +12,7 @@ import importlib.util
 import os
 import subprocess
 import sys
+import sysconfig
 import types
 import hashlib
 from ...diagnostics import EXPECTED, swallowed
@@ -111,6 +112,12 @@ def _make_build_extension():
             else:
                 extra_cflags = list(eca)
                 extra_cuda_cflags = list(eca)
+
+            # We invoke the host compiler directly, bypassing setuptools'
+            # Python build flags. Preserve its release assertion mode before
+            # extension flags so that an explicit -UNDEBUG still wins.
+            if not self.debug and "-DNDEBUG" in (sysconfig.get_config_var("CFLAGS") or "").split():
+                extra_cflags = ["-DNDEBUG", *(extra_cflags or [])]
 
             define_macros = []
             for m in (ext.define_macros or []):
