@@ -4,6 +4,10 @@ import operator as _operator
 import weakref as _weakref
 from collections import OrderedDict, defaultdict
 import json
+import tempfile
+import threading
+from contextlib import contextmanager
+from pathlib import Path
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
 import jittor as jt
@@ -421,32 +425,250 @@ def _get_device_module(device_type):
     return getattr(_utilities_context().target_namespace, str(device_type), None)
 
 
+_HUB_DIR_OVERRIDE = None
+
+
 def _hub_dir():
     return _os_hub.path.expanduser(_os_hub.environ.get("TORCH_HOME", "~/.cache/torch"))
 
 
 def _hub_checkpoints_dir():
-    path = _os_hub.path.join(_hub_dir(), "hub", "checkpoints")
+    path = _os_hub.path.join(_api_hub_get_dir(), "checkpoints")
     _os_hub.makedirs(path, exist_ok=True)
     return path
 
 
+def _api_hub_set_dir(d):
+    global _HUB_DIR_OVERRIDE
+    _HUB_DIR_OVERRIDE = _os_hub.path.expanduser(str(d))
+
+
+def _hub_parse_repo_info(github):
+    if ":" in github:
+        repo_info, ref = github.split(":", 1)
+    else:
+        repo_info, ref = github, None
+    parts = [p for p in repo_info.strip("/").split("/") if p]
+    if len(parts) != 2:
+        raise ValueError(f"Invalid GitHub repo specification {github!r}; expected 'owner/repo[:ref]'")
+    return parts[0], parts[1], ref
+
+
+_HUB_IMPORT_LOCK = threading.RLock()
+_HUB_OWNERS = {"facebookresearch", "facebookincubator", "pytorch", "fairinternal"}
+
+
+@contextmanager
+def _hub_lock(path):
+    import fcntl
+
+    with open(path, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _hub_check_trust(root, owner, repo, trust_repo):
+    import sys
+
+    if trust_repo is False:
+        raise RuntimeError("GitHub loading disabled by trust_repo=False")
+    if trust_repo is not True and trust_repo is not None and trust_repo != "check":
+        raise ValueError('trust_repo must be True, False, "check" or None')
+    name = f"{owner}_{repo}"
+    path = root / "trusted_list"
+    with _hub_lock(root / ".trusted_list.lock"):
+        if owner.lower() in _HUB_OWNERS or (path.exists() and name in path.read_text().splitlines()):
+            return
+        # Treat legacy None as check. Cached code alone is not a trust decision.
+        if trust_repo is not True:
+            if not (sys.stdin and sys.stdin.isatty() and
+                    input(f"Trust code from {owner}/{repo}? [y/N] ").lower() in ("y", "yes")):
+                raise RuntimeError(f"Untrusted repository {owner}/{repo}. Review it before using trust_repo=True")
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(name + "\n")
+
+
+def _hub_github_api(owner, repo, suffix=""):
+    req = _urlreq_hub.Request(
+        f"https://api.github.com/repos/{owner}/{repo}{suffix}",
+        headers={"User-Agent": "jittor-torch-hub"},
+    )
+    with _urlreq_hub.urlopen(req, timeout=10) as resp:
+        return json.load(resp)
+
+
+def _hub_validate_ref(owner, repo, ref):
+    # A commit lookup alone also finds commits from forks. Only accept refs
+    # published by the owner, and download the resolved SHA to avoid ref races.
+    for kind in ("branches", "tags"):
+        page = 1
+        while True:
+            entries = _hub_github_api(owner, repo, f"/{kind}?per_page=100&page={page}")
+            for entry in entries:
+                sha = entry["commit"]["sha"]
+                if entry["name"] == ref or (len(ref) >= 7 and sha.startswith(ref)):
+                    return sha
+            if len(entries) < 100:
+                break
+            page += 1
+    raise ValueError(f"Ref {ref!r} is not a branch or tag of {owner}/{repo}")
+
+
+def _hub_publish(root, cached, url, verbose, verified_sha):
+    import zipfile
+
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        archive = Path(tmp) / "repo.zip"
+        _download_url_to_file(url, str(archive), progress=verbose)
+        unpacked = Path(tmp) / "unpacked"
+        with zipfile.ZipFile(archive) as zf:
+            zf.extractall(unpacked)
+        entries = list(unpacked.iterdir()) if unpacked.exists() else []
+        if len(entries) != 1 or not (entries[0] / "hubconf.py").is_file():
+            raise RuntimeError("Invalid GitHub archive, expected a single root with hubconf.py")
+        # An unchecked archive must never masquerade as a verified cache hit.
+        (entries[0] / ".hub-verified-sha").write_text(verified_sha or "", encoding="ascii")
+        previous = Path(tmp) / "previous"
+        if cached.exists():
+            cached.replace(previous)
+        try:
+            entries[0].replace(cached)
+        finally:
+            if not cached.exists() and previous.exists():
+                previous.replace(cached)
+
+
+@contextmanager
+def _hub_repo(repo_or_dir, source, force_reload, verbose, trust_repo, skip_validation):
+    import re
+    from urllib.parse import quote
+
+    source = str(source).lower()
+    if source == "local":
+        repo_dir = Path(repo_or_dir).expanduser().resolve()
+        if not repo_dir.is_dir():
+            raise FileNotFoundError(f"Local torch.hub repo directory does not exist: {repo_dir}")
+        with _hub_import_scope(repo_dir) as module:
+            yield module
+        return
+    if source != "github":
+        raise ValueError(f"Unknown torch.hub source {source!r}")
+    owner, repo, ref = _hub_parse_repo_info(str(repo_or_dir))
+    if (not re.fullmatch(r"[a-zA-Z0-9-]+", owner) or not re.fullmatch(r"[\w.-]+", repo)
+            or repo in (".", "..")):
+        raise ValueError("Invalid GitHub owner or repository")
+    root = Path(_api_hub_get_dir()).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    _hub_check_trust(root, owner, repo, trust_repo)
+    if ref is None:
+        ref = next((b for b in ("main", "master")
+                    if not force_reload and (root / f"{owner}_{repo}_{b}" / "hubconf.py").is_file()), None)
+        if ref is None:
+            ref = _hub_github_api(owner, repo)["default_branch"]
+    if not ref or any(part in ("", ".", "..") for part in ref.split("/")):
+        raise ValueError("Invalid GitHub ref")
+    # Escape separators so a repo/ref pair cannot alias a different cache key.
+    cache_ref = quote(ref, safe="").replace("_", "%5F")
+    cached = root / f"{owner}_{repo}_{cache_ref}"
+    with _hub_lock(root / f".{cached.name}.lock"):
+        verified = None if skip_validation else _hub_validate_ref(owner, repo, ref)
+        marker = cached / ".hub-verified-sha"
+        stale = verified is not None and (not marker.is_file() or marker.read_text() != verified)
+        if force_reload or stale or not (cached / "hubconf.py").is_file():
+            revision = verified or quote(ref, safe="/")
+            url = f"https://github.com/{owner}/{repo}/zipball/{revision}"
+            _hub_publish(root, cached, url, verbose, verified)
+        with _hub_import_scope(cached) as module:
+            yield module
+
+
+@contextmanager
+def _hub_import_scope(repo_dir):
+    import sys as _sys_hub
+
+    # Imports inside entrypoints need the same scope as hubconf itself.
+    with _HUB_IMPORT_LOCK:
+        original_path = _sys_hub.path
+        path = original_path[:]
+        names = {p.stem if p.is_file() else p.name for p in repo_dir.iterdir()
+                 if p.suffix == ".py" or (p.is_dir() and p.name.isidentifier())}
+        saved = {k: v for k, v in _sys_hub.modules.copy().items() if k.partition(".")[0] in names}
+        cleanup = names
+        try:
+            for name in saved:
+                _sys_hub.modules.pop(name, None)
+            _sys_hub.path.insert(0, str(repo_dir))
+            yield _hub_load_hubconf(repo_dir)
+            # A returned model may import submodules lazily via its package's
+            # __path__. Keep successful imports unless they displaced a package.
+            cleanup = {key.partition(".")[0] for key in saved}
+        finally:
+            _sys_hub.path = original_path
+            _sys_hub.path[:] = path
+            for name in tuple(_sys_hub.modules):
+                if name.partition(".")[0] in cleanup:
+                    _sys_hub.modules.pop(name, None)
+            _sys_hub.modules.update(saved)
+
+
+def _hub_load_hubconf(repo_dir):
+    import importlib as _importlib_hub
+    import importlib.util as _importlib_util_hub
+    hubconf_path = _os_hub.path.join(repo_dir, "hubconf.py")
+    if not _os_hub.path.isfile(hubconf_path):
+        raise FileNotFoundError(f"hubconf.py not found in {repo_dir}")
+
+    spec = _importlib_util_hub.spec_from_file_location("hubconf", hubconf_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not create module spec for {hubconf_path}")
+    hub_module = _importlib_util_hub.module_from_spec(spec)
+    spec.loader.exec_module(hub_module)
+
+    deps = getattr(hub_module, "dependencies", None)
+    if deps:
+        missing = []
+        for dep in deps:
+            try:
+                _importlib_hub.import_module(dep)
+            except ImportError:
+                missing.append(dep)
+        if missing:
+            raise RuntimeError(f"Missing dependencies for torch.hub repo {repo_dir}: {', '.join(missing)}")
+    return hub_module
+
+
+def _api_hub_list(github, force_reload=False, skip_validation=False, trust_repo="check", verbose=True):
+    with _hub_repo(github, "github", force_reload, verbose, trust_repo, skip_validation) as module:
+        return sorted(name for name, obj in vars(module).items() if not name.startswith("_") and callable(obj))
+
+
+def _hub_entry(module, model, source):
+    entry = getattr(module, model, None)
+    if not callable(entry):
+        raise RuntimeError(f"Cannot find callable {model!r} in hubconf.py of {source!r}")
+    return entry
+
+
+def _api_hub_help(github, model, force_reload=False, skip_validation=False, trust_repo="check"):
+    with _hub_repo(github, "github", force_reload, False, trust_repo, skip_validation) as module:
+        return _hub_entry(module, model, github).__doc__ or ""
+
+
+def _api_hub_load(repo_or_dir, model, *args, source="github", trust_repo="check",
+                  force_reload=False, verbose=True, skip_validation=False, **kwargs):
+    with _hub_repo(repo_or_dir, source, force_reload, verbose, trust_repo, skip_validation) as module:
+        return _hub_entry(module, model, repo_or_dir)(*args, **kwargs)
+
+
 def _download_url_to_file(url, dst, hash_prefix=None, progress=True):
-    _os_hub.makedirs(_os_hub.path.dirname(_os_hub.path.abspath(dst)), exist_ok=True)
-    tmp = dst + ".partial"
-    if _os_hub.path.exists(tmp):
-        try:
-            _os_hub.remove(tmp)
-        except OSError as exc:
-            swallowed("torch/installers/utilities.py _download_url_to_file: _os_hub.remove(tmp)", exc)
-    _urlreq_hub.urlretrieve(url, tmp)
-    if (not _os_hub.path.isfile(tmp)) or _os_hub.path.getsize(tmp) == 0:
-        try:
-            _os_hub.remove(tmp)
-        except OSError as exc:
-            swallowed("torch/installers/utilities.py _download_url_to_file: _os_hub.remove(tmp)", exc)
-        raise RuntimeError(f"downloaded empty checkpoint from {url}")
-    _os_hub.replace(tmp, dst)
+    dst = Path(dst).absolute()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dst.parent) as tmp:
+        partial = Path(tmp) / "download.partial"
+        _urlreq_hub.urlretrieve(url, str(partial))
+        if not partial.is_file() or not partial.stat().st_size:
+            raise RuntimeError(f"downloaded empty checkpoint from {url}")
+        partial.replace(dst)
 
 
 def _load_state_dict_from_url(url, model_dir=None, map_location=None, progress=True,
@@ -1319,6 +1541,8 @@ def _api_python_dispatch__disable_current_modes():
 
 
 def _api_hub_get_dir():
+    if _HUB_DIR_OVERRIDE is not None:
+        return _HUB_DIR_OVERRIDE
     return _os_hub.path.join(_hub_dir(), 'hub')
 
 
@@ -1573,6 +1797,10 @@ def install(ctx):
     hub.download_url_to_file = _download_url_to_file
     hub.load_state_dict_from_url = _load_state_dict_from_url
     hub.get_dir = _api_hub_get_dir
+    hub.set_dir = _api_hub_set_dir
+    hub.list = _api_hub_list
+    hub.help = _api_hub_help
+    hub.load = _api_hub_load
     import re as _re_hub
     hub.HASH_REGEX = _re_hub.compile(r"-([a-f0-9]*)\\.")
     hub.tqdm = _tqdm_hub
