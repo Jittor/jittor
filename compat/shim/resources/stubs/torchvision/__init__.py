@@ -884,6 +884,12 @@ sys.meta_path.insert(0, _Finder())
 _models = _ModelsModule("torchvision.models")
 _utils = _UtilsModule("torchvision.utils")
 _ops = _OpsModule("torchvision.ops")
+# Pre-register the child so importlib cannot replace the callable on its parent.
+from jittor.compat.torch.vision import deform_conv2d, DeformConv2d
+_deform = types.ModuleType("torchvision.ops.deform_conv2d")
+_ops.deform_conv2d = _deform.deform_conv2d = deform_conv2d
+_ops.DeformConv2d = _deform.DeformConv2d = DeformConv2d
+sys.modules.setdefault("torchvision.ops.deform_conv2d", _deform)
 models = _models
 utils = _utils
 transforms = _module_for_name("torchvision.transforms")
