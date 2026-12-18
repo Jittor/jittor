@@ -1674,7 +1674,8 @@ def _to(self, *args, **kwargs):
             placement = self.placement_backend
             if tgt.type == "cpu" and placement == 0:
                 return self
-            if tgt.type in ("cuda", "npu", "acl") and placement in (1, 2) and self.location() != "cpu":
+            if ((tgt.type == "cuda" and placement in (1, 2))
+                    or (tgt.type in ("npu", "acl") and placement == 2)) and self.location() != "cpu":
                 tgt_idx = tgt.index
                 if tgt_idx is None:
                     tgt_idx = max(int(_owner.jt.core.current_device()), 0)
@@ -1693,7 +1694,8 @@ def _to(self, *args, **kwargs):
                 if isinstance(tgt, _owner.device):
                     if tgt.type == "cpu" and placement == 0:
                         return self
-                    if tgt.type in ("cuda", "npu", "acl") and placement in (1, 2) and self.location() != "cpu":
+                    if ((tgt.type == "cuda" and placement in (1, 2))
+                            or (tgt.type in ("npu", "acl") and placement == 2)) and self.location() != "cpu":
                         tgt_idx = tgt.index
                         if tgt_idx is None:
                             tgt_idx = max(int(_owner.jt.core.current_device()), 0)
@@ -1701,7 +1703,8 @@ def _to(self, *args, **kwargs):
                             return self
                 elif tgt == "cpu" and placement == 0:
                     return self
-                elif tgt in ("cuda", "npu", "acl") and placement in (1, 2) and self.location() != "cpu":
+                elif ((tgt == "cuda" and placement in (1, 2))
+                        or (tgt in ("npu", "acl") and placement == 2)) and self.location() != "cpu":
                     if int(self.device_id) == max(int(_owner.jt.core.current_device()), 0):
                         return self
     # Matching another tensor need not turn its explicit placement into a

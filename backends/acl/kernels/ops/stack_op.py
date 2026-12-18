@@ -11,7 +11,13 @@ _STACK_PROGRAM_LIMIT = 256
 def stack_acl_fast(input_tensors, dim):
     """Cached single-kernel aclnnStack for non-differentiable ACL tensors."""
     n = len(input_tensors)
+    in_shape = list(input_tensors[0].shape)
+    nd = len(in_shape)
     dim = int(dim)
+    if dim < 0:
+        dim += nd + 1
+    if dim < 0 or dim > nd:
+        raise IndexError(f"Dimension out of range (got {dim} for rank {nd})")
     key = (n, dim)
     program = _STACK_PROGRAMS.get(key)
     if program is None:
@@ -19,7 +25,6 @@ def stack_acl_fast(input_tensors, dim):
             _STACK_PROGRAMS.clear()
         program = acl_program("Stack", n, 1, attributes={"tensorNum": n, "dim": dim})
         _STACK_PROGRAMS[key] = program
-    in_shape = list(input_tensors[0].shape)
     out_shape = in_shape[:dim] + [n] + in_shape[dim:]
     return acl_emit(program, input_tensors, [input_tensors[0].dtype], [out_shape])[0]
 

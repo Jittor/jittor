@@ -25,7 +25,6 @@ def _get_split_with_size_program(split_sizes_tuple, dim: int):
     if len(_SPLIT_WITH_SIZE_PROGRAMS) > _SPLIT_WITH_SIZE_CACHE_LIMIT:
         _SPLIT_WITH_SIZE_PROGRAMS.popitem(last=False)
     return prog
-from ._code import acl_emit, acl_program
 
 #: Training programs by their split sizes and axis. Inference uses the mapped
 #: native op above this cache lookup and never builds a SplitWithSize gradient.

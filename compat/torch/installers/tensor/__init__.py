@@ -1434,9 +1434,17 @@ def stack(tensors, dim=0, *, axis=None, out=None):
                             and t.placement_backend == pb
                             and t.device_id == dev_id
                             for t in values)):
-                if (pb == 2 and nd + 1 <= 8
+                _acl_stack_ok = False
+                if (pb == 2 and nd + 1 <= 8 and first.numel() > 0
                         and (jt.flags.no_grad or all(t.is_stop_grad() for t in values))
                         and all(t._storage_is_contiguous() for t in values)):
+                    _dt_name = str(dt)
+                    if _dt_name in ("float16", "float32", "int32", "int64", "int16", "int8", "uint8", "bool"):
+                        _acl_stack_ok = True
+                    elif _dt_name == "bfloat16":
+                        from jittor.backends.acl.kernels._soc import supports_bfloat16 as _acl_bf16_ok
+                        _acl_stack_ok = bool(_acl_bf16_ok())
+                if _acl_stack_ok:
                     global _ACL_STACK_FAST
                     if _ACL_STACK_FAST is None:
                         from jittor.backends.acl.kernels.ops.stack_op import stack_acl_fast as _ACL_STACK_FAST

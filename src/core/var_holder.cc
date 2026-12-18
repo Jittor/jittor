@@ -3860,6 +3860,7 @@ ItemData VarHolder::read_item(bool migrate) {
                         && cur->share_src->is_contiguous()
                         && cur->share_src->dtype() == dt
                         && cur->share_offset >= 0
+                        && cur->share_src->size >= 0
                         && !has_getitem_off
                         && static_cast<size_t>(cur->share_offset) + static_cast<size_t>(dsize)
                             <= static_cast<size_t>(cur->share_src->size)) {
@@ -3902,7 +3903,8 @@ ItemData VarHolder::read_item(bool migrate) {
                 }
                 return false;
             }
-            if (cur && host_value_ready(cur) && cur->is_contiguous() && cur->dtype() == dt) {
+            if (cur && host_value_ready(cur) && cur->is_contiguous() && cur->dtype() == dt
+                    && elem_off >= 0 && cur->size >= 0) {
                 const size_t byte_off = static_cast<size_t>(elem_off) * static_cast<size_t>(dsize);
                 if (byte_off + static_cast<size_t>(dsize) <= static_cast<size_t>(cur->size)) {
                     std::memcpy(&data.data, static_cast<const char*>(cur->mem_ptr) + byte_off, dsize);

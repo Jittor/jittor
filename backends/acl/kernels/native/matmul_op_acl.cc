@@ -1043,6 +1043,8 @@ extern "C" void jt_nd_to_nz_fp32_16x8_launch(
             return false;
         if (a->num <= 0 || b->num <= 0 || out->num <= 0)
             return false;
+        if (!a->is_contiguous() || !b->is_contiguous() || !out->is_contiguous())
+            return false;
         const int8_t cube_math_type = (dt == ns_float32 && allow_hf32) ? 1 : 0;
         if (dt == ns_float32 && cube_math_type == 0 && !acl_soc_supports_fp32_cube())
             return false;
@@ -1124,7 +1126,7 @@ extern "C" void jt_nd_to_nz_fp32_16x8_launch(
                      << " " << acl_error_to_string(ws_ret);
             if (ws_size > 0)
                 mallocWorkSpace(ws_size);
-            auto launch_ret = aclnnMatmul(workspaceAddr, ws_size, executor, aclstream);
+            auto launch_ret = aclnnMatmul(ws_size > 0 ? workspaceAddr : nullptr, ws_size, executor, aclstream);
             if (launch_ret != ACL_SUCCESS)
                 LOGf << "ACL MatMul launch failed, return code " << launch_ret
                      << " " << acl_error_to_string(launch_ret);
@@ -1138,7 +1140,7 @@ extern "C" void jt_nd_to_nz_fp32_16x8_launch(
                      << " " << acl_error_to_string(ws_ret);
             if (ws_size > 0)
                 mallocWorkSpace(ws_size);
-            auto launch_ret = aclnnBatchMatMul(workspaceAddr, ws_size, executor, aclstream);
+            auto launch_ret = aclnnBatchMatMul(ws_size > 0 ? workspaceAddr : nullptr, ws_size, executor, aclstream);
             if (launch_ret != ACL_SUCCESS)
                 LOGf << "ACL BatchMatMul launch failed, return code " << launch_ret
                      << " " << acl_error_to_string(launch_ret);

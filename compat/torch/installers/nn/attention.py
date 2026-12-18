@@ -517,13 +517,16 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
         if ac_dtype("cuda") is None:
             q_sh = query.shape
             k_sh = key.shape
-            if (len(q_sh) == 4 and len(k_sh) == 4
+            if (len(q_sh) == 4 and len(k_sh) == 4 and int(q_sh[3]) > 0
                     and (q_sh[1] == k_sh[1] or enable_gqa)
                     and (causal_alignment == "top_left" or not is_causal or q_sh[2] == k_sh[2])):
                 sf = (1.0 / _math.sqrt(int(q_sh[3]))) if scale is None else float(scale)
                 out = eager_sdpa(query, key, value, sf, bool(is_causal), False)
                 if out is not None:
-                    use_v1 = (1 < int(q_sh[2]) == int(k_sh[2]) <= 2048 and int(q_sh[3]) <= 256)
+                    use_v1 = (
+                        1 < int(q_sh[2]) == int(k_sh[2]) <= 2048
+                        and int(q_sh[3]) <= 256 and int(q_sh[3]) % 16 == 0
+                    )
                     _sdpa_flash_hit("acl_flash_attention_score_v1" if use_v1 else "acl_fused_infer_attention_v2")
                     return out
     ac_dtype = _autocast_dtype_fn
@@ -612,7 +615,8 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
             del _ROUTES[route_key]
     dimension = int(query.shape[-1])
     scale_factor = (
-        1.0 / _math.sqrt(dimension) if scale is None else scale
+        (1.0 / _math.sqrt(dimension) if dimension > 0 else 1.0)
+        if scale is None else scale
     )
     # On Hopper (SM90+) during inference with default auto-backend selection,
     # cuDNN 9.20 SDPA runs native WGMMA+TMA FlashAttention-3 directly on strided

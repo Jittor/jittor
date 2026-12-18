@@ -126,7 +126,11 @@ class LinearBiasACL:
             if not x._storage_is_contiguous():
                 x = x.contiguous()
             return mapped_matmul(x.reshape((1, x.shape[0])), weight, False, True, bias).reshape((weight.shape[0],))
+        if not x._storage_is_contiguous():
+            x = x.contiguous()
         flat = x.reshape((-1, x.shape[-1]))
+        if not flat._storage_is_contiguous():
+            flat = flat.contiguous()
         out = mapped_matmul(flat, weight, False, True, bias)
         return out.reshape(list(x.shape[:-1]) + [weight.shape[0]])
 

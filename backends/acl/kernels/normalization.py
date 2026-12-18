@@ -287,47 +287,56 @@ def _group_norm_cuda_acl(x, num_groups, weight, bias, eps):
     norm_dtypes = ("float32", "float16", "bfloat16") if supports_bfloat16() else ("float32", "float16")
     if (
         isinstance(x, jt.Var)
-        and isinstance(weight, jt.Var)
-        and isinstance(bias, jt.Var)
         and isinstance(eps, Real)
         and (_jittor_dtype_name(x.dtype) in norm_dtypes)
-        and (_jittor_dtype_name(weight.dtype) == _jittor_dtype_name(x.dtype))
-        and (_jittor_dtype_name(bias.dtype) == _jittor_dtype_name(x.dtype))
     ):
-        shape = tuple((int(size) for size in x.shape))
-        groups = int(num_groups)
-        epsilon = float(eps)
-        spatial = 1
-        for size in shape[2:]:
-            spatial *= size
-        # aclnnGroupNorm has a severe (~45x, measured 9ms vs 0.2ms on a
-        # 910B3) performance cliff for a per-sample spatial extent (product
-        # of every dim past the channel axis) from 2 to 7 elements inclusive
-        # -- bisected directly against this exact kernel at fixed channel
-        # and group counts: 1x1 and 3x3 are fast, 1x2/1x4/1x5/1x7/2x2/2x3 are
-        # all ~45x slower, 2x4 and everything larger is fast again. Looks
-        # like a hardcoded tile size of 8 with a catastrophic remainder
-        # path, not anything this wrapper controls -- ddpm_unet_train hits
-        # exactly this (its bottleneck block is 2x2), so route that narrow
-        # band to the decomposed fallback instead of eating the cliff.
-        pathological_spatial = 2 <= spatial <= 7
-        if (
-            len(shape) >= 2
-            and all((size > 0 for size in shape))
-            and (groups > 0)
-            and (shape[1] % groups == 0)
-            and (tuple(weight.shape) == (shape[1],))
-            and (tuple(bias.shape) == (shape[1],))
-            and math.isfinite(epsilon)
-            and (epsilon > 0.0)
-            and (not pathological_spatial)
-        ):
-            eager_fn = getattr(jt.core, "_acl_eager_group_norm", None)
-            if eager_fn is not None:
-                eager_out = eager_fn(x, weight, bias, groups, epsilon)
-                if eager_out is not None:
-                    return eager_out
-            return GroupNormACL(groups, epsilon)(x, weight, bias)
+        x_dt = _jittor_dtype_name(x.dtype)
+        w_is_var = isinstance(weight, jt.Var) and _jittor_dtype_name(weight.dtype) == x_dt
+        b_is_var = isinstance(bias, jt.Var) and _jittor_dtype_name(bias.dtype) == x_dt
+        w_is_none = (weight is None) or (isinstance(weight, Real) and not isinstance(weight, bool) and float(weight) == 1.0)
+        b_is_none = (bias is None) or (isinstance(bias, Real) and not isinstance(bias, bool) and float(bias) == 0.0)
+        if (w_is_var or w_is_none) and (b_is_var or b_is_none):
+            shape = tuple((int(size) for size in x.shape))
+            groups = int(num_groups)
+            epsilon = float(eps)
+            spatial = 1
+            for size in shape[2:]:
+                spatial *= size
+            # aclnnGroupNorm has a severe (~45x, measured 9ms vs 0.2ms on a
+            # 910B3) performance cliff for a per-sample spatial extent (product
+            # of every dim past the channel axis) from 2 to 7 elements inclusive
+            # -- bisected directly against this exact kernel at fixed channel
+            # and group counts: 1x1 and 3x3 are fast, 1x2/1x4/1x5/1x7/2x2/2x3 are
+            # all ~45x slower, 2x4 and everything larger is fast again. Looks
+            # like a hardcoded tile size of 8 with a catastrophic remainder
+            # path, not anything this wrapper controls -- ddpm_unet_train hits
+            # exactly this (its bottleneck block is 2x2), so route that narrow
+            # band to the decomposed fallback instead of eating the cliff.
+            pathological_spatial = 2 <= spatial <= 7
+            if (
+                len(shape) >= 2
+                and all((size > 0 for size in shape))
+                and (groups > 0)
+                and (shape[1] % groups == 0)
+                and ((not w_is_var) or tuple(weight.shape) == (shape[1],))
+                and ((not b_is_var) or tuple(bias.shape) == (shape[1],))
+                and math.isfinite(epsilon)
+                and (epsilon > 0.0)
+                and (not pathological_spatial)
+            ):
+                eager_fn = getattr(jt.core, "_acl_eager_group_norm", None)
+                if eager_fn is not None:
+                    eager_out = eager_fn(
+                        x,
+                        weight if w_is_var else None,
+                        bias if b_is_var else None,
+                        groups,
+                        epsilon,
+                    )
+                    if eager_out is not None:
+                        return eager_out
+                if w_is_var and b_is_var:
+                    return GroupNormACL(groups, epsilon)(x, weight, bias)
     return None
 
 

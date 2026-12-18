@@ -48,7 +48,7 @@ namespace jittor
 
     // Invalidate any cached NZ weight entry overlapping [ptr, ptr + bytes) on
     // device_id when an in-place op overwrites or frees device storage.
-    void acl_weight_nz_cache_invalidate(int device_id, const void *ptr, size_t bytes = 0);
+    EXTERN_LIB void acl_weight_nz_cache_invalidate(int device_id, const void *ptr, size_t bytes = 0);
 
     // Reclaim cached & retired NZ weight buffers on GC or OOM when no graphs are live.
     bool acl_weight_nz_cache_gc();

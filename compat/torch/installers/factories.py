@@ -164,17 +164,20 @@ _EMPTY_DTYPE_CACHE = {}
 
 
 def _parse_cuda_device_id(dev):
+    is_acl = bool(getattr(jt.compiler, "has_acl", False))
     if type(dev) is str:
-        if dev in ("cuda", "npu", "acl"):
+        if dev == "cuda" or (is_acl and dev in ("npu", "acl")):
             return -1
-        for prefix in ("cuda:", "npu:", "acl:"):
+        prefixes = ("cuda:", "npu:", "acl:") if is_acl else ("cuda:",)
+        for prefix in prefixes:
             if dev.startswith(prefix):
                 try:
                     return int(dev[len(prefix):])
                 except ValueError:
                     return -2
         return -2
-    if getattr(dev, "type", None) in ("cuda", "npu", "acl"):
+    dev_type = getattr(dev, "type", None)
+    if dev_type == "cuda" or (is_acl and dev_type in ("npu", "acl")):
         idx = getattr(dev, "index", None)
         return idx if type(idx) is int else (-1 if idx is None else -2)
     return -2

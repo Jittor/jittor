@@ -28,6 +28,7 @@
 #include "codegen/opt/tuner_manager.h"
 #include "utils/str_utils.h"
 #include "aclnn/aclnn.h"
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
@@ -100,12 +101,39 @@ namespace jittor
             return true;
         };
         const NanoString q_dt = in_.empty() ? ns_float32 : in_[0]->dtype();
+        const bool is_310p = (std::strncmp(acl_soc_name(), "Ascend310", 9) == 0);
+        int64_t fa_sq = 0, fa_sk = 0, fa_d = 0;
+        if (inputShapes.size() >= 2)
+        {
+            if (attr->inputLayout == "BNSD" && inputShapes[0].size() == 4 && inputShapes[1].size() == 4)
+            {
+                fa_sq = inputShapes[0][2]; fa_sk = inputShapes[1][2]; fa_d = inputShapes[0][3];
+            }
+            else if (attr->inputLayout == "BSND" && inputShapes[0].size() == 4 && inputShapes[1].size() == 4)
+            {
+                fa_sq = inputShapes[0][1]; fa_sk = inputShapes[1][1]; fa_d = inputShapes[0][3];
+            }
+            else if (attr->inputLayout == "BSH" && inputShapes[0].size() == 3 && inputShapes[1].size() == 3
+                     && attr->headNum > 0 && (inputShapes[0][2] % attr->headNum) == 0)
+            {
+                fa_sq = inputShapes[0][1]; fa_sk = inputShapes[1][1]; fa_d = inputShapes[0][2] / attr->headNum;
+            }
+            else if (attr->inputLayout == "SBH" && inputShapes[0].size() == 3 && inputShapes[1].size() == 3
+                     && attr->headNum > 0 && (inputShapes[0][2] % attr->headNum) == 0)
+            {
+                fa_sq = inputShapes[0][0]; fa_sk = inputShapes[1][0]; fa_d = inputShapes[0][2] / attr->headNum;
+            }
+        }
         const bool can_use_fa_v1 = (
-            attr->psetype == 0
+            !is_310p
+            && attr->psetype == 0
             && !attr->hasRealshift
             && !drop_mask_tensor
             && attr->keepProb == 1.0
             && (attr->sparseMode == 0 || attr->sparseMode == 2)
+            && (!attr->hasAttentmask || attr->sparseMode == 2)
+            && fa_sq > 1 && fa_sq == fa_sk && fa_sq <= 2048
+            && fa_d > 0 && fa_d <= 256 && (fa_d % 16) == 0
             && all_zero_vec(attr->prefix)
             && all_zero_vec(attr->qStartIdx)
             && all_zero_vec(attr->kvStartIdx)
@@ -463,11 +491,8 @@ namespace jittor
             return *state;
         }
 
-        void *ensure_eager_sdpa_causal_mask(int dev)
+        void *ensure_eager_sdpa_causal_mask_locked(EagerSdpaDeviceScratch &slot)
         {
-            auto &st = eager_sdpa_scratch_state();
-            std::lock_guard<std::mutex> lk(st.mu);
-            auto &slot = st.by_device[dev];
             if (slot.causal_mask_ptr)
                 return slot.causal_mask_ptr;
             if (acl_live_graphs() > 0 || graph_capture_active())
@@ -493,12 +518,10 @@ namespace jittor
             return slot.causal_mask_ptr;
         }
 
-        bool ensure_eager_sdpa_stat_buffers(int dev, size_t needed_bytes, void *&smax_out, void *&ssum_out)
+        bool ensure_eager_sdpa_stat_buffers_locked(
+            EagerSdpaDeviceScratch &slot, size_t needed_bytes, void *&smax_out, void *&ssum_out)
         {
             const size_t alloc_bytes = std::max<size_t>((needed_bytes + 255u) & ~size_t(255u), 256u);
-            auto &st = eager_sdpa_scratch_state();
-            std::lock_guard<std::mutex> lk(st.mu);
-            auto &slot = st.by_device[dev];
             if (alloc_bytes > slot.stat_cap_bytes)
             {
                 if (acl_live_graphs() > 0 || graph_capture_active())
@@ -514,7 +537,12 @@ namespace jittor
                 }
                 if (slot.smax_ptr || slot.ssum_ptr)
                 {
-                    aclrtSynchronizeStream(aclstream);
+                    if (aclrtSynchronizeStream(aclstream) != ACL_SUCCESS)
+                    {
+                        aclrtFree(new_smax);
+                        aclrtFree(new_ssum);
+                        return false;
+                    }
                     if (slot.smax_ptr) aclrtFree(slot.smax_ptr);
                     if (slot.ssum_ptr) aclrtFree(slot.ssum_ptr);
                 }
@@ -533,15 +561,29 @@ namespace jittor
         acl_eager_group_norm_scratch_clear();
         auto &st = eager_sdpa_scratch_state();
         std::lock_guard<std::mutex> lk(st.mu);
+        if (st.by_device.empty()) return;
         const bool alive = acl_backend_is_alive();
+        int32_t prev_dev = -1;
+        const bool have_prev = (aclrtGetDevice(&prev_dev) == ACL_SUCCESS);
+        int32_t cur_dev = prev_dev;
         for (auto &kv : st.by_device)
         {
-            if (alive)
+            bool dev_ok = (cur_dev == kv.first) || (aclrtSetDevice(kv.first) == ACL_SUCCESS);
+            if (dev_ok)
             {
-                aclrtSetDevice(kv.first);
-                if (kv.second.causal_mask_ptr) aclrtFree(kv.second.causal_mask_ptr);
-                if (kv.second.smax_ptr) aclrtFree(kv.second.smax_ptr);
-                if (kv.second.ssum_ptr) aclrtFree(kv.second.ssum_ptr);
+                cur_dev = kv.first;
+                bool sync_ok = true;
+                if (alive)
+                {
+                    aclrtStream cs = acl_current_stream();
+                    if (cs) sync_ok = (aclrtSynchronizeStream(cs) == ACL_SUCCESS);
+                }
+                if (sync_ok)
+                {
+                    if (kv.second.causal_mask_ptr) aclrtFree(kv.second.causal_mask_ptr);
+                    if (kv.second.smax_ptr) aclrtFree(kv.second.smax_ptr);
+                    if (kv.second.ssum_ptr) aclrtFree(kv.second.ssum_ptr);
+                }
             }
             kv.second.causal_mask_ptr = nullptr;
             kv.second.smax_ptr = nullptr;
@@ -549,12 +591,18 @@ namespace jittor
             kv.second.stat_cap_bytes = 0;
         }
         st.by_device.clear();
+        if (have_prev && cur_dev != prev_dev && prev_dev >= 0)
+            aclrtSetDevice(prev_dev);
     }
 
     bool acl_eager_sdpa(
         Var *q, Var *k, Var *v, double scale, bool is_causal, bool is_bsnd, Var *out)
     {
         if (!q || !k || !v || !out || !q->mem_ptr || !k->mem_ptr || !v->mem_ptr || !out->mem_ptr)
+            return false;
+        if (!std::isfinite(scale))
+            return false;
+        if (!q->is_contiguous() || !k->is_contiguous() || !v->is_contiguous() || !out->is_contiguous())
             return false;
         if (std::strncmp(acl_soc_name(), "Ascend310", 9) == 0)
             return false;
@@ -602,11 +650,19 @@ namespace jittor
         }
 
         const int dev = acl_runtime_current_device();
-        void *mask_ptr = nullptr;
         const bool need_causal_mask = is_causal && Sq > 1;
+        auto &sdpa_st = eager_sdpa_scratch_state();
+        std::unique_lock<std::mutex> scratch_lk(sdpa_st.mu, std::defer_lock);
+        EagerSdpaDeviceScratch *slot_ptr = nullptr;
+        if (need_causal_mask || use_fa_v1)
+        {
+            scratch_lk.lock();
+            slot_ptr = &sdpa_st.by_device[dev];
+        }
+        void *mask_ptr = nullptr;
         if (need_causal_mask)
         {
-            mask_ptr = ensure_eager_sdpa_causal_mask(dev);
+            mask_ptr = ensure_eager_sdpa_causal_mask_locked(*slot_ptr);
             if (!mask_ptr) return false;
         }
 
@@ -651,7 +707,7 @@ namespace jittor
             const size_t stat_bytes = stat_elems * sizeof(float);
             void *smax_ptr = nullptr;
             void *ssum_ptr = nullptr;
-            if (!ensure_eager_sdpa_stat_buffers(dev, stat_bytes, smax_ptr, ssum_ptr))
+            if (!ensure_eager_sdpa_stat_buffers_locked(*slot_ptr, stat_bytes, smax_ptr, ssum_ptr))
                 return false;
             const std::vector<int64_t> stat_sh{B, Hq, Sq, 8};
 
@@ -683,7 +739,7 @@ namespace jittor
                      << " " << acl_error_to_string(ws_ret);
             if (ws_size > 0)
                 mallocWorkSpace(ws_size);
-            auto launch_ret = aclnnFlashAttentionScore(workspaceAddr, ws_size, executor, aclstream);
+            auto launch_ret = aclnnFlashAttentionScore(ws_size > 0 ? workspaceAddr : nullptr, ws_size, executor, aclstream);
             if (launch_ret != ACL_SUCCESS)
                 LOGf << "ACL FlashAttentionScore(V1) launch failed, return code " << launch_ret
                      << " " << acl_error_to_string(launch_ret);
@@ -743,7 +799,7 @@ namespace jittor
                  << " " << acl_error_to_string(ws_ret);
         if (ws_size > 0)
             mallocWorkSpace(ws_size);
-        auto launch_ret = aclnnFusedInferAttentionScoreV2(workspaceAddr, ws_size, executor, aclstream);
+        auto launch_ret = aclnnFusedInferAttentionScoreV2(ws_size > 0 ? workspaceAddr : nullptr, ws_size, executor, aclstream);
         if (launch_ret != ACL_SUCCESS)
             LOGf << "ACL FusedInferAttentionScoreV2 launch failed, return code " << launch_ret
                  << " " << acl_error_to_string(launch_ret);

@@ -359,13 +359,15 @@ class TestAclEagerDdpTorchRegressions(unittest.TestCase):
             ref_gn = ref_gn * gn_w_np.astype(np.float32)[None, :, None, None] + gn_b_np.astype(np.float32)[None, :, None, None]
             np.testing.assert_allclose(gn_y.float().cpu().numpy(), ref_gn, atol=2e-2, rtol=2e-2)
 
-            # 3. F.scaled_dot_product_attention eager FA_V1 bf16 causal
+            # 3. F.scaled_dot_product_attention eager FA_V1 causal
+            sdpa_dt = torch.bfloat16 if supports_bfloat16() else torch.float16
+            sdpa_tol = 3e-2 if supports_bfloat16() else 1e-2
             q_np = (rng.standard_normal((2, 8, 128, 64)) * 0.4).astype(np.float32)
             k_np = (rng.standard_normal((2, 8, 128, 64)) * 0.4).astype(np.float32)
             v_np = (rng.standard_normal((2, 8, 128, 64)) * 0.4).astype(np.float32)
-            q = torch.tensor(q_np, device="cuda", dtype=torch.bfloat16)
-            k = torch.tensor(k_np, device="cuda", dtype=torch.bfloat16)
-            v = torch.tensor(v_np, device="cuda", dtype=torch.bfloat16)
+            q = torch.tensor(q_np, device="cuda", dtype=sdpa_dt)
+            k = torch.tensor(k_np, device="cuda", dtype=sdpa_dt)
+            v = torch.tensor(v_np, device="cuda", dtype=sdpa_dt)
             torch.cuda.synchronize()
             sdpa_y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
             self.assertTrue(sdpa_y.is_finished)
@@ -374,7 +376,7 @@ class TestAclEagerDdpTorchRegressions(unittest.TestCase):
             sc = np.where(np.triu(np.ones((128, 128), dtype=bool), k=1), -1e9, sc)
             sc = sc - sc.max(axis=-1, keepdims=True)
             ref_sdpa = np.matmul(np.exp(sc) / np.exp(sc).sum(axis=-1, keepdims=True), vf)
-            np.testing.assert_allclose(sdpa_y.float().cpu().numpy(), ref_sdpa, atol=3e-2, rtol=3e-2)
+            np.testing.assert_allclose(sdpa_y.float().cpu().numpy(), ref_sdpa, atol=sdpa_tol, rtol=sdpa_tol)
 
             # 4. torch.matmul / a @ b / a @ b.T / torch.bmm eager
             a2_np = (rng.standard_normal((32, 64)) * 0.3).astype(np.float32)
@@ -392,3 +394,132 @@ class TestAclEagerDdpTorchRegressions(unittest.TestCase):
             self.assertTrue(c_bmm.is_finished)
             np.testing.assert_allclose(c_mm.cpu().numpy(), a2_np @ b2_np.T, rtol=1e-4, atol=1e-4)
             np.testing.assert_allclose(c_bmm.cpu().numpy(), np.matmul(a3_np, b3_np), rtol=1e-4, atol=1e-4)
+
+    def test_reg_d2_bmod_negatives_and_int32_overflow(self):
+        """B_MOD must match PyTorch floored remainder on negatives and reject int32 overflow."""
+        with torch.no_grad():
+            for dev in ("cuda", "cpu"):
+                a = torch.tensor([-7, 7, -7, 7], dtype=torch.int32, device=dev)
+                b = torch.tensor([3, -3, -3, 3], dtype=torch.int32, device=dev)
+                np.testing.assert_array_equal((a % b).cpu().numpy(), np.array([2, -2, -1, 1], dtype=np.int32))
+                np.testing.assert_array_equal((a % 3).cpu().numpy(), np.array([2, 1, 2, 1], dtype=np.int32))
+                np.testing.assert_array_equal((a % -3).cpu().numpy(), np.array([-1, -2, -1, -2], dtype=np.int32))
+
+                af = torch.tensor([-1.5, 1.5, -1.5, 1.5], dtype=torch.float32, device=dev)
+                bf = torch.tensor([1.0, -1.0, -1.0, 1.0], dtype=torch.float32, device=dev)
+                np.testing.assert_allclose(
+                    (af % bf).cpu().numpy(), np.array([0.5, -0.5, -0.5, 0.5], dtype=np.float32), atol=1e-6
+                )
+                np.testing.assert_allclose(
+                    (af % 1.0).cpu().numpy(), np.array([0.5, 0.5, 0.5, 0.5], dtype=np.float32), atol=1e-6
+                )
+                np.testing.assert_allclose(
+                    (af % -1.0).cpu().numpy(), np.array([-0.5, -0.5, -0.5, -0.5], dtype=np.float32), atol=1e-6
+                )
+
+                # int32 % (1 << 32) must NOT hit fast_binary (never truncate 1 << 32 to int32(0))
+                big = 1 << 32
+                x32 = torch.tensor([5, -5, 0], dtype=torch.int32, device=dev)
+                if hasattr(jt.core, "_fast_binary"):
+                    self.assertIsNone(jt.core._fast_binary(x32, big, 8))
+                rem_big32 = (x32 % big).cpu().numpy()
+                np.testing.assert_array_equal(rem_big32, np.array([5, -5, 0], dtype=np.int32))
+                # int64 % (1 << 32) must be exact 64-bit floored remainder
+                x64 = torch.tensor([5, -5, 0], dtype=torch.int64, device=dev)
+                rem_big64 = (x64 % big).cpu().numpy()
+                expected_big64 = np.remainder(np.array([5, -5, 0], dtype=np.int64), big)
+                np.testing.assert_array_equal(rem_big64, expected_big64)
+
+    def test_reg_d2_noncontig_linear_bias_backward(self):
+        """3D non-contiguous input to Linear+Bias must produce exact forward and backward grads."""
+        rng = np.random.default_rng(702)
+        base_np = rng.standard_normal((2, 16, 8)).astype(np.float32)
+        base = torch.tensor(base_np, device="cuda", requires_grad=True)
+        x = base.transpose(1, 2)  # (2, 8, 16), non-contiguous
+        self.assertFalse(x.is_contiguous())
+        lin = nn.Linear(16, 12, bias=True).to("cuda")
+        w_np = lin.weight.detach().cpu().numpy()
+        b_np = lin.bias.detach().cpu().numpy()
+        y = lin(x)
+        ref_x = base_np.transpose(0, 2, 1)
+        ref_y = ref_x @ w_np.T + b_np
+        np.testing.assert_allclose(y.detach().cpu().numpy(), ref_y, rtol=1e-4, atol=1e-4)
+
+        dout_np = rng.standard_normal((2, 8, 12)).astype(np.float32)
+        dout = torch.tensor(dout_np, device="cuda")
+        (y * dout).sum().backward()
+        ref_db = dout_np.sum(axis=(0, 1))
+        ref_dw = dout_np.reshape(-1, 12).T @ ref_x.reshape(-1, 16)
+        ref_dx = (dout_np @ w_np).transpose(0, 2, 1)
+        np.testing.assert_allclose(lin.bias.grad.cpu().numpy(), ref_db, rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(lin.weight.grad.cpu().numpy(), ref_dw, rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(base.grad.cpu().numpy(), ref_dx, rtol=1e-4, atol=1e-4)
+
+    def test_reg_d2_acl_allow_hf32_zero_enforced_on_eager_matmul(self):
+        """jt.flags.acl_allow_hf32 == 0 must NOT be overridden by a stray jt.acl_allow_hf32 attr."""
+        prev_attr = getattr(jt, "acl_allow_hf32", False)
+        prev_flag = getattr(jt.flags, "acl_allow_hf32", 0)
+        try:
+            jt.acl_allow_hf32 = True
+            jt.flags.acl_allow_hf32 = 0
+            # Values with precision beyond HF32's 10-bit mantissa (~1e-3 ULP)
+            a_np = np.full((16, 64), 1.0 + 3e-4, dtype=np.float32)
+            b_np = np.full((64, 16), 1.0 + 7e-4, dtype=np.float32)
+            with torch.no_grad():
+                a = torch.tensor(a_np, device="cuda") + 0.0
+                b = torch.tensor(b_np, device="cuda") + 0.0
+                torch.cuda.synchronize()
+                out = a @ b
+                self.assertTrue(out.is_finished)
+                ref = a_np @ b_np
+                # Under HF32, relative error on (1+3e-4)*(1+7e-4)*64 is ~5e-4; exact FP32 is < 1e-5
+                np.testing.assert_allclose(out.cpu().numpy(), ref, rtol=1e-5, atol=1e-4)
+        finally:
+            jt.acl_allow_hf32 = prev_attr
+            jt.flags.acl_allow_hf32 = prev_flag
+
+    def test_reg_d2_sdpa_head_dim_zero_no_zerodiv(self):
+        """head_dim == 0 empty SDPA must not raise ZeroDivisionError."""
+        with torch.no_grad():
+            q = torch.empty((1, 2, 4, 0), dtype=torch.float16, device="cuda")
+            k = torch.empty((1, 2, 4, 0), dtype=torch.float16, device="cuda")
+            v = torch.empty((1, 2, 4, 0), dtype=torch.float16, device="cuda")
+            out = F.scaled_dot_product_attention(q, k, v, is_causal=False)
+            self.assertEqual(tuple(out.shape), (1, 2, 4, 0))
+
+    def test_reg_d2_copy_invalidates_nz_weight_cache(self):
+        """In-place copy_ (D2D and H2D) onto a cached matmul weight must invalidate ACL NZ cache."""
+        rng = np.random.default_rng(705)
+        x_np = (rng.standard_normal((8, 64)) * 0.25).astype(np.float16)
+        w1_np = (rng.standard_normal((64, 64)) * 0.25).astype(np.float16)
+        w2_np = (rng.standard_normal((64, 64)) * 0.25).astype(np.float16)
+        w3_np = (rng.standard_normal((64, 64)) * 0.25).astype(np.float16)
+        with torch.no_grad():
+            x = torch.tensor(x_np, device="cuda")
+            w = torch.tensor(w1_np, device="cuda")
+            w2_dev = torch.tensor(w2_np, device="cuda")
+            w3_cpu = torch.tensor(w3_np, device="cpu")
+            # Warm NZ cache on w (repeated mapped matmul uses NZ cache after hit threshold)
+            for _ in range(4):
+                y1 = F.linear(x, w)
+            np.testing.assert_allclose(
+                y1.float().cpu().numpy(),
+                x_np.astype(np.float32) @ w1_np.astype(np.float32).T,
+                rtol=2e-2, atol=2e-2,
+            )
+            # D2D copy_ must invalidate NZ cache
+            w.copy_(w2_dev)
+            y2 = F.linear(x, w)
+            np.testing.assert_allclose(
+                y2.float().cpu().numpy(),
+                x_np.astype(np.float32) @ w2_np.astype(np.float32).T,
+                rtol=2e-2, atol=2e-2,
+            )
+            # H2D copy_ must also invalidate NZ cache
+            w.copy_(w3_cpu)
+            y3 = F.linear(x, w)
+            np.testing.assert_allclose(
+                y3.float().cpu().numpy(),
+                x_np.astype(np.float32) @ w3_np.astype(np.float32).T,
+                rtol=2e-2, atol=2e-2,
+            )

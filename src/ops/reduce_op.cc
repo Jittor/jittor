@@ -13,6 +13,9 @@
 #include "core/executor.h"
 #include "runtime/backend.h"
 #include "runtime/device.h"
+#ifdef IS_ACL
+#include "acl_runtime.h"
+#endif
 
 namespace jittor {
 
@@ -267,6 +270,9 @@ static bool can_use_cuda_fast_mean(
         const NanoString x_dt = x->dtype();
         if (y_dtype != x_dt) return false;
         if (x_dt != ns_float32 && x_dt != ns_float16 && x_dt != ns_bfloat16) return false;
+#ifdef IS_ACL
+        if (x_dt == ns_bfloat16 && !acl_soc_supports_bfloat16()) return false;
+#endif
         const int rank = (int)x->shape.size();
         if (rank <= 0 || rank > 8) return false;
         for (int i = 0; i < rank; ++i) {

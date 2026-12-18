@@ -402,26 +402,44 @@ namespace jittor
     {
         auto &st = eager_group_norm_scratch_state();
         std::lock_guard<std::mutex> lk(st.mu);
+        if (st.by_device.empty()) return;
         const bool alive = acl_backend_is_alive();
+        int32_t prev_dev = -1;
+        const bool have_prev = (aclrtGetDevice(&prev_dev) == ACL_SUCCESS);
+        int32_t cur_dev = prev_dev;
         for (auto &kv : st.by_device)
         {
-            if (alive)
+            bool dev_ok = (cur_dev == kv.first) || (aclrtSetDevice(kv.first) == ACL_SUCCESS);
+            if (dev_ok)
             {
-                aclrtSetDevice(kv.first);
-                if (kv.second.mean_ptr) aclrtFree(kv.second.mean_ptr);
-                if (kv.second.rstd_ptr) aclrtFree(kv.second.rstd_ptr);
+                cur_dev = kv.first;
+                bool sync_ok = true;
+                if (alive)
+                {
+                    aclrtStream cs = acl_current_stream();
+                    if (cs) sync_ok = (aclrtSynchronizeStream(cs) == ACL_SUCCESS);
+                }
+                if (sync_ok)
+                {
+                    if (kv.second.mean_ptr) aclrtFree(kv.second.mean_ptr);
+                    if (kv.second.rstd_ptr) aclrtFree(kv.second.rstd_ptr);
+                }
             }
             kv.second.mean_ptr = nullptr;
             kv.second.rstd_ptr = nullptr;
             kv.second.cap_bytes = 0;
         }
         st.by_device.clear();
+        if (have_prev && cur_dev != prev_dev && prev_dev >= 0)
+            aclrtSetDevice(prev_dev);
     }
 
     bool acl_eager_group_norm(
         Var *x, Var *weight, Var *bias, int64_t num_groups, double eps, Var *out)
     {
         if (!x || !out || !x->mem_ptr || !out->mem_ptr)
+            return false;
+        if (!x->is_contiguous() || !out->is_contiguous())
             return false;
         const size_t rank = x->shape.size();
         if (rank < 2 || rank > 8 || out->shape != x->shape)
@@ -450,13 +468,13 @@ namespace jittor
             return false;
         if (weight)
         {
-            if (!weight->mem_ptr || weight->shape.size() != 1
+            if (!weight->mem_ptr || !weight->is_contiguous() || weight->shape.size() != 1
                 || weight->shape[0] != C || weight->dtype() != dt)
                 return false;
         }
         if (bias)
         {
-            if (!bias->mem_ptr || bias->shape.size() != 1
+            if (!bias->mem_ptr || !bias->is_contiguous() || bias->shape.size() != 1
                 || bias->shape[0] != C || bias->dtype() != dt)
                 return false;
         }
@@ -464,39 +482,40 @@ namespace jittor
         const int dev = acl_runtime_current_device();
         const size_t stat_bytes = static_cast<size_t>(N * num_groups) * x->dsize();
         const size_t alloc_bytes = std::max<size_t>((stat_bytes + 255u) & ~size_t(255u), 256u);
-        void *mean_ptr = nullptr;
-        void *rstd_ptr = nullptr;
+        auto &st = eager_group_norm_scratch_state();
+        std::lock_guard<std::mutex> scratch_lk(st.mu);
+        auto &slot = st.by_device[dev];
+        if (alloc_bytes > slot.cap_bytes)
         {
-            auto &st = eager_group_norm_scratch_state();
-            std::lock_guard<std::mutex> lk(st.mu);
-            auto &slot = st.by_device[dev];
-            if (alloc_bytes > slot.cap_bytes)
+            if (acl_live_graphs() > 0 || graph_capture_active())
+                return false;
+            void *new_mean = nullptr;
+            void *new_rstd = nullptr;
+            if (aclrtMalloc(&new_mean, alloc_bytes, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS)
+                return false;
+            if (aclrtMalloc(&new_rstd, alloc_bytes, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS)
             {
-                if (acl_live_graphs() > 0 || graph_capture_active())
-                    return false;
-                void *new_mean = nullptr;
-                void *new_rstd = nullptr;
-                if (aclrtMalloc(&new_mean, alloc_bytes, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS)
-                    return false;
-                if (aclrtMalloc(&new_rstd, alloc_bytes, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS)
+                aclrtFree(new_mean);
+                return false;
+            }
+            if (slot.mean_ptr || slot.rstd_ptr)
+            {
+                // Drain stream before releasing smaller persistent scratch.
+                if (aclrtSynchronizeStream(aclstream) != ACL_SUCCESS)
                 {
                     aclrtFree(new_mean);
+                    aclrtFree(new_rstd);
                     return false;
                 }
-                if (slot.mean_ptr || slot.rstd_ptr)
-                {
-                    // Drain stream before releasing smaller persistent scratch.
-                    aclrtSynchronizeStream(aclstream);
-                    if (slot.mean_ptr) aclrtFree(slot.mean_ptr);
-                    if (slot.rstd_ptr) aclrtFree(slot.rstd_ptr);
-                }
-                slot.mean_ptr = new_mean;
-                slot.rstd_ptr = new_rstd;
-                slot.cap_bytes = alloc_bytes;
+                if (slot.mean_ptr) aclrtFree(slot.mean_ptr);
+                if (slot.rstd_ptr) aclrtFree(slot.rstd_ptr);
             }
-            mean_ptr = slot.mean_ptr;
-            rstd_ptr = slot.rstd_ptr;
+            slot.mean_ptr = new_mean;
+            slot.rstd_ptr = new_rstd;
+            slot.cap_bytes = alloc_bytes;
         }
+        void *mean_ptr = slot.mean_ptr;
+        void *rstd_ptr = slot.rstd_ptr;
 
         struct ScratchGuard {
             AclRunnerScratch *s;
@@ -542,7 +561,7 @@ namespace jittor
                  << " " << acl_error_to_string(ws_ret);
         if (ws_size > 0)
             mallocWorkSpace(ws_size);
-        auto launch_ret = aclnnGroupNorm(workspaceAddr, ws_size, executor, aclstream);
+        auto launch_ret = aclnnGroupNorm(ws_size > 0 ? workspaceAddr : nullptr, ws_size, executor, aclstream);
         if (launch_ret != ACL_SUCCESS)
             LOGf << "ACL GroupNorm launch failed, return code " << launch_ret
                  << " " << acl_error_to_string(launch_ret);

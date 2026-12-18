@@ -31,5 +31,7 @@ EXTERN_LIB bool acl_eager_sdpa(
 EXTERN_LIB bool acl_eager_matmul(
     Var* a, Var* b, Var* out, bool trans_a, bool trans_b, bool allow_hf32);
 EXTERN_LIB void acl_eager_ops_scratch_clear() noexcept;
+EXTERN_LIB bool acl_soc_supports_bfloat16();
+EXTERN_LIB void acl_weight_nz_cache_invalidate(int device_id, const void* ptr, size_t bytes);
 
 } // namespace jittor

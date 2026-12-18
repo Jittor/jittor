@@ -5,6 +5,7 @@
 #include "ops/composite/array_op.h"
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 namespace jittor {
 using namespace compat_fast_detail;
@@ -258,6 +259,8 @@ bool try_eval_host_const_scalar(Var* v, double& out, int depth = 0) {
     }
     if (op->is_op(op_ids::unary())) {
         auto* uop = static_cast<UnaryOp*>(op);
+        if (!uop->y || !is_floating(uop->y->dtype()))
+            return false;
         double x = 0.0;
         if (!try_eval_host_const_scalar(uop->x, x, depth + 1))
             return false;
@@ -284,6 +287,8 @@ bool try_eval_host_const_scalar(Var* v, double& out, int depth = 0) {
     }
     if (op->is_op(op_ids::binary())) {
         auto* bop = static_cast<BinaryOp*>(op);
+        if (!bop->z || !is_floating(bop->z->dtype()))
+            return false;
         double a = 0.0, b = 0.0;
         if (!try_eval_host_const_scalar(bop->x, a, depth + 1)
                 || !try_eval_host_const_scalar(bop->y, b, depth + 1))
@@ -305,16 +310,19 @@ PyObject* fast_binary(PyObject* self, PyObject* other, int code) {
     if (code < 0 || code >= B_COUNT || !binary_slots[code] || !mark_cpu_like_fn
             || !is_var(self))
         return none();
-    NanoString own = GET_RAW_PTR(VarHolder, self)->var->dtype();
+    Var* self_var = GET_RAW_PTR(VarHolder, self)->var;
+    NanoString own = self_var->dtype();
     bool division = (code == B_TRUEDIV || code == B_RTRUEDIV);
     bool is_mod = (code == B_MOD);
+    if (is_mod && construction_target_backend(self_var) != BackendId::Acl)
+        return none();
     bool scalar = false;
     if (is_var(other)) {
-        Var* sv = GET_RAW_PTR(VarHolder, self)->var;
+        Var* sv = self_var;
         Var* ov = GET_RAW_PTR(VarHolder, other)->var;
         if (ov->dtype() != own) return none();
         if (is_mod) {
-            if (is_uint(own) || own == ns_bool) return none();
+            if (is_uint(own) || own == ns_bool || own.is_complex()) return none();
         } else if (division ? !(is_floating(own) || own.is_complex()) : is_uint(own)) {
             return none();
         }
@@ -332,6 +340,7 @@ PyObject* fast_binary(PyObject* self, PyObject* other, int code) {
                 PyTensorFrontendScope scope(self, nullptr, 0, false);
                 TensorPlacementScope placement_scope(sv->placement);
                 PyObjHolder b(wrap_like(self, new VarHolder(make_array((const void*)&f32, {}, ns_float32))));
+                if (!b.obj) return nullptr;
                 GET_RAW_PTR(VarHolder, b.obj)->stop_grad();
                 PyObject* out = binary_reflected[code]
                     ? binary_slots[code](b.obj, self) : binary_slots[code](self, b.obj);
@@ -399,6 +408,7 @@ PyObject* fast_binary(PyObject* self, PyObject* other, int code) {
             TensorPlacementScope placement_scope(
                 sv->placement.explicit_backend ? sv->placement : current_tensor_placement());
             PyObjHolder b(wrap_like(self, new VarHolder(make_array((const void*)&v64, {}, ns_int64))));
+            if (!b.obj) return nullptr;
             GET_RAW_PTR(VarHolder, b.obj)->stop_grad();
             PyObject* out = binary_reflected[code]
                 ? binary_slots[code](b.obj, self) : binary_slots[code](self, b.obj);
@@ -412,7 +422,9 @@ PyObject* fast_binary(PyObject* self, PyObject* other, int code) {
                 PyErr_Clear();
                 return none();
             }
-            if (overflow || val == 0)
+            if (overflow || val == 0
+                    || val < static_cast<long long>(std::numeric_limits<int32_t>::min())
+                    || val > static_cast<long long>(std::numeric_limits<int32_t>::max()))
                 return none();
         }
         scalar = true;

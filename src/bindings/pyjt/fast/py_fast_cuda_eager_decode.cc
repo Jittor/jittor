@@ -4,8 +4,8 @@
 #include "runtime/cuda_streams.h"
 #ifdef IS_ACL
 #include "acl_runtime.h"
-#endif
 namespace jittor { DECLARE_FLAG(int, acl_allow_hf32); }
+#endif
 #include "ops/composite/code_source.h"
 #include <algorithm>
 #include <list>
@@ -751,7 +751,7 @@ static PyObject* cuda_fast_empty_args(PyObject* const* args, Py_ssize_t n,
     if (dev_id < 0) dev_id = cur_dev;
     if (dev_id != cur_dev) return none();
 
-    FastEagerCudaScope entry(dev_id, false);
+    FastEagerCudaScope entry(dev_id, zero_fill);
     VarPtr out = alloc_cuda_var(shape, dtype, dev_id);
     if (zero_fill && out->mem_ptr && out->size > 0) {
         StepTraceDirectOpScope trace("cuda_fast_zeros", dev_id, out->size);
@@ -811,18 +811,20 @@ PyObject* empty_index_attr = nullptr;
 
 #if (defined(IS_CUDA) && !defined(IS_COREX)) || defined(IS_ACL)
 int parse_cuda_dev_c(PyObject* dev) {
+    const bool is_acl = (accelerator_backend_id() == BackendId::Acl);
     static PyObject* k_cuda = PyUnicode_InternFromString("cuda");
     static PyObject* k_npu = PyUnicode_InternFromString("npu");
     static PyObject* k_acl = PyUnicode_InternFromString("acl");
-    if (dev == k_cuda || dev == k_npu || dev == k_acl) return -1;
+    if (dev == k_cuda || (is_acl && (dev == k_npu || dev == k_acl))) return -1;
     if (PyUnicode_CheckExact(dev)) {
         const char* s = PyUnicode_AsUTF8(dev);
         if (!s) { PyErr_Clear(); return -2; }
-        if (strcmp(s, "cuda") == 0 || strcmp(s, "npu") == 0 || strcmp(s, "acl") == 0) return -1;
+        if (strcmp(s, "cuda") == 0 || (is_acl && (strcmp(s, "npu") == 0 || strcmp(s, "acl") == 0)))
+            return -1;
         const char* p = nullptr;
         if (strncmp(s, "cuda:", 5) == 0) p = s + 5;
-        else if (strncmp(s, "npu:", 4) == 0) p = s + 4;
-        else if (strncmp(s, "acl:", 4) == 0) p = s + 4;
+        else if (is_acl && strncmp(s, "npu:", 4) == 0) p = s + 4;
+        else if (is_acl && strncmp(s, "acl:", 4) == 0) p = s + 4;
         if (p && *p != '\0') {
             char* end = nullptr;
             long v = strtol(p, &end, 10);
@@ -832,10 +834,11 @@ int parse_cuda_dev_c(PyObject* dev) {
     }
     PyObject* dev_type = PyObject_GetAttr(dev, empty_type_attr);
     if (!dev_type) { PyErr_Clear(); return -2; }
-    bool is_cuda = dev_type == k_cuda || dev_type == k_npu || dev_type == k_acl;
+    bool is_cuda = (dev_type == k_cuda) || (is_acl && (dev_type == k_npu || dev_type == k_acl));
     if (!is_cuda && PyUnicode_CheckExact(dev_type)) {
         const char* ts = PyUnicode_AsUTF8(dev_type);
-        is_cuda = ts && (strcmp(ts, "cuda") == 0 || strcmp(ts, "npu") == 0 || strcmp(ts, "acl") == 0);
+        is_cuda = ts && (strcmp(ts, "cuda") == 0
+            || (is_acl && (strcmp(ts, "npu") == 0 || strcmp(ts, "acl") == 0)));
     }
     Py_DECREF(dev_type);
     if (!is_cuda) return -2;
@@ -1223,6 +1226,12 @@ static void note_cuda_mutable_dst_written(const MutableCudaDst& d) {
         auto bver = d.holder->view->base->ensure_autograd_alias()->version;
         if (bver != ver) ++*bver;
     }
+#ifdef IS_ACL
+    if (d.alloc && d.alloc->is_cuda() && accelerator_backend_id() == BackendId::Acl
+            && d.ptr && d.var && d.var->size > 0) {
+        acl_weight_nz_cache_invalidate(d.dev_id, d.ptr, static_cast<size_t>(d.var->size));
+    }
+#endif
 }
 
 struct ReadyCudaSrc {
@@ -3106,7 +3115,18 @@ PyObject* cuda_eager_gather(PyObject* x_obj, int dim, PyObject* idx_obj) {
     if (eb != 1 && eb != 2 && eb != 4 && eb != 8) Py_RETURN_NONE;
     const int ndim = static_cast<int>(x->shape.size());
     if (ndim < 1 || static_cast<int>(idx->shape.size()) != ndim) Py_RETURN_NONE;
-    if (accel_backend == BackendId::Acl && ndim > 8) Py_RETURN_NONE;
+#ifdef IS_ACL
+    if (accel_backend == BackendId::Acl) {
+        if (ndim > 8) Py_RETURN_NONE;
+        const NanoString xdt = x->dtype();
+        if (xdt != ns_float32 && xdt != ns_float16 && xdt != ns_bfloat16
+                && xdt != ns_int32 && xdt != ns_int64 && xdt != ns_int16
+                && xdt != ns_int8 && xdt != ns_uint8 && xdt != ns_bool)
+            Py_RETURN_NONE;
+        if (xdt == ns_bfloat16 && !acl_soc_supports_bfloat16())
+            Py_RETURN_NONE;
+    }
+#endif
     if (dim < 0) dim += ndim;
     if (dim < 0 || dim >= ndim || x->shape[dim] <= 0) Py_RETURN_NONE;
     int64_t outer = 1, inner = 1;
@@ -3259,6 +3279,12 @@ PyObject* cuda_eager_scatter_inplace(PyObject* x_obj, int dim, PyObject* idx_obj
             Var* target_var = fresh_x ? fresh_x.ptr : x;
             if (x_pending_zero && target_var->mem_ptr && target_var->size > 0) {
                 acl_eager_memset_zero(target_var->mem_ptr, static_cast<size_t>(target_var->size), src_dev);
+            } else if (fresh_x && !x_pending_zero && base_ptr && base_ptr != target_var->mem_ptr
+                       && target_var->mem_ptr && target_var->size > 0) {
+                Device dev{BackendId::Acl, src_dev};
+                backend_copy_async(target_var->mem_ptr, dev, base_ptr, dev,
+                                   static_cast<size_t>(target_var->size),
+                                   backend_stream(dev, BackendStreamKind::Compute));
             }
             if (!acl_eager_scatter_inplace(target_var, dim, idx, src, is_add))
                 Py_RETURN_NONE;
@@ -3284,22 +3310,7 @@ namespace {
 
 #ifdef IS_ACL
 static bool effective_acl_allow_hf32() {
-    if (acl_allow_hf32 != 0) return true;
-    static PyObject* k_jt = PyUnicode_InternFromString("jittor");
-    static PyObject* k_hf32 = PyUnicode_InternFromString("acl_allow_hf32");
-    PyObject* mods = PyImport_GetModuleDict();
-    if (mods && k_jt && k_hf32) {
-        PyObject* jt_mod = PyDict_GetItem(mods, k_jt);
-        if (jt_mod && PyModule_Check(jt_mod)) {
-            PyObject* d = PyModule_GetDict(jt_mod);
-            if (d) {
-                PyObject* val = PyDict_GetItem(d, k_hf32);
-                if (val && PyObject_IsTrue(val) == 1) return true;
-                if (PyErr_Occurred()) PyErr_Clear();
-            }
-        }
-    }
-    return false;
+    return acl_allow_hf32 != 0;
 }
 
 static bool can_eager_acl_var_holder(VarHolder* vh, Var*& out_var, int& dev_id, bool check_grad) {
@@ -3514,7 +3525,9 @@ PyObject* acl_eager_matmul_fast(PyObject* a_obj, PyObject* b_obj,
         return nullptr;
     auto* left = GET_RAW_PTR(VarHolder, a_obj);
     auto* right = GET_RAW_PTR(VarHolder, b_obj);
-    if (!left || !right) return nullptr;
+    if (!left || !right || !left->var || !right->var) return nullptr;
+    if (left->view) left->var->refresh_alias_requires_grad();
+    if (right->view) right->var->refresh_alias_requires_grad();
     const bool ng = runtime_flag_no_grad();
     if (!ng && (left->get_requires_grad() || right->get_requires_grad()))
         return nullptr;
@@ -3523,13 +3536,15 @@ PyObject* acl_eager_matmul_fast(PyObject* a_obj, PyObject* b_obj,
     VarHolder* lhs_h = left;
     VarHolder* rhs_h = right;
     if (left->is_last2_transpose_view()) {
-        if (!left->view || left->view->steps.size() != 1 || !left->view->base)
+        if (!left->view || left->view->steps.size() != 1 || !left->view->base
+                || !left->storage_view_is_physical() || left->var->storage_offset_bytes != 0)
             return nullptr;
         lhs_h = left->view->base;
         ta = true;
     }
     if (right->is_last2_transpose_view()) {
-        if (!right->view || right->view->steps.size() != 1 || !right->view->base)
+        if (!right->view || right->view->steps.size() != 1 || !right->view->base
+                || !right->storage_view_is_physical() || right->var->storage_offset_bytes != 0)
             return nullptr;
         rhs_h = right->view->base;
         tb = true;
@@ -3537,10 +3552,32 @@ PyObject* acl_eager_matmul_fast(PyObject* a_obj, PyObject* b_obj,
     Var* a = nullptr;
     Var* b = nullptr;
     int a_dev = -1, b_dev = -1;
-    if (!can_eager_acl_var_holder(lhs_h, a, a_dev, false)
-            || !can_eager_acl_var_holder(rhs_h, b, b_dev, false)
+    if (!can_eager_acl_var_holder(lhs_h, a, a_dev, true)
+            || !can_eager_acl_var_holder(rhs_h, b, b_dev, true)
             || a_dev != b_dev)
         return nullptr;
+    if (ta) {
+        const size_t r = a->shape.size();
+        if (left->var->mem_ptr != a->mem_ptr || left->var->dtype() != a->dtype()
+                || left->var->shape.size() != r || r < 2)
+            return nullptr;
+        for (size_t i = 0; i + 2 < r; ++i)
+            if (left->var->shape[i] != a->shape[i]) return nullptr;
+        if (left->var->shape[r - 2] != a->shape[r - 1]
+                || left->var->shape[r - 1] != a->shape[r - 2])
+            return nullptr;
+    }
+    if (tb) {
+        const size_t r = b->shape.size();
+        if (right->var->mem_ptr != b->mem_ptr || right->var->dtype() != b->dtype()
+                || right->var->shape.size() != r || r < 2)
+            return nullptr;
+        for (size_t i = 0; i + 2 < r; ++i)
+            if (right->var->shape[i] != b->shape[i]) return nullptr;
+        if (right->var->shape[r - 2] != b->shape[r - 1]
+                || right->var->shape[r - 1] != b->shape[r - 2])
+            return nullptr;
+    }
 
     const NanoString dt = a->dtype();
     if ((dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16) || b->dtype() != dt)

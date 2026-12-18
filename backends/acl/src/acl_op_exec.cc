@@ -20,6 +20,7 @@
 #include "core/op.h"
 #include "acl_jittor.h"
 #include "acl_runtime.h"
+#include "runtime/graph_capture.h"
 #include "ops/composite/random_op.h"
 #include "ops/reduce_op.h"
 #include "ops/composite/arg_reduce_op.h"
@@ -943,36 +944,96 @@ namespace jittor
                             if (o == v) return ops[u];
                     return nullptr;
                 };
+                auto apply_const_cast_f64 = [&](double in_val, NanoString dst_dt, double &out_val) -> bool {
+                    if (!std::isfinite(in_val)) return false;
+                    if (dst_dt == ns_float64) { out_val = in_val; return true; }
+                    if (dst_dt == ns_float32) { out_val = static_cast<double>(static_cast<float>(in_val)); return true; }
+                    if (dst_dt == ns_float16) {
+                        uint16_t h = float32_to_fp16_bits(static_cast<float>(in_val));
+                        uint32_t sign = uint32_t(h & 0x8000u) << 16;
+                        uint32_t exp = (h >> 10) & 0x1fu;
+                        uint32_t mant = h & 0x3ffu;
+                        uint32_t fbits = 0;
+                        if (exp == 0) {
+                            if (mant != 0) {
+                                exp = 127 - 14;
+                                while ((mant & 0x400u) == 0) { mant <<= 1; --exp; }
+                                mant &= 0x3ffu;
+                                fbits = sign | (exp << 23) | (mant << 13);
+                            } else {
+                                fbits = sign;
+                            }
+                        } else if (exp == 31) {
+                            fbits = sign | 0x7f800000u | (mant << 13);
+                        } else {
+                            fbits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+                        }
+                        float f = 0.0f;
+                        std::memcpy(&f, &fbits, sizeof(f));
+                        out_val = static_cast<double>(f);
+                        return true;
+                    }
+                    if (dst_dt == ns_bfloat16) {
+                        float f = static_cast<float>(in_val);
+                        uint32_t bits = 0;
+                        std::memcpy(&bits, &f, sizeof(bits));
+                        if ((bits & 0x7F800000u) != 0x7F800000u) {
+                            uint32_t lsb = (bits >> 16) & 1u;
+                            bits += 0x7FFFu + lsb;
+                        }
+                        bits &= 0xFFFF0000u;
+                        std::memcpy(&f, &bits, sizeof(f));
+                        out_val = static_cast<double>(f);
+                        return true;
+                    }
+                    if (dst_dt == ns_int32) {
+                        if (!std::isfinite(in_val) || in_val < -2147483648.0 || in_val > 2147483647.0)
+                            return false;
+                        out_val = static_cast<double>(static_cast<int32_t>(in_val));
+                        return true;
+                    }
+                    if (dst_dt == ns_int64) {
+                        if (!std::isfinite(in_val) || in_val < -9223372036854775808.0 || in_val >= 9223372036854775808.0)
+                            return false;
+                        out_val = static_cast<double>(static_cast<int64_t>(in_val));
+                        return true;
+                    }
+                    return false;
+                };
                 auto extract_const_f64 = [&](Var *v, double &val_out) -> bool {
                     Var *c = v;
-                    int cast_hops = 0;
+                    NanoString pending_casts[4];
+                    int n_casts = 0;
+                    bool got = false;
+                    double raw_val = 0.0;
                     for (int hop = 0; hop < 4 && c; ++hop)
                     {
                         Op *p = producer_op_of(c);
                         if (!p && !c->is_finished()) p = c->input();
                         if (!p)
                         {
-                            if (c->is_finished() && c->num == 1 && c->mem_ptr
+                            if (!(acl_live_graphs() > 0 || graph_capture_active())
+                                && c->is_finished() && c->num == 1 && c->mem_ptr
                                 && c->allocator && !c->allocator->is_cuda())
                             {
                                 const NanoString dt = c->dtype();
-                                if (dt == ns_float32) { float f = 0; std::memcpy(&f, c->mem_ptr, 4); val_out = f; return true; }
-                                if (dt == ns_float64) { std::memcpy(&val_out, c->mem_ptr, 8); return true; }
-                                if (dt == ns_int32) { int32_t i = 0; std::memcpy(&i, c->mem_ptr, 4); val_out = i; return true; }
-                                if (dt == ns_int64) { int64_t i = 0; std::memcpy(&i, c->mem_ptr, 8); val_out = static_cast<double>(i); return true; }
+                                if (dt == ns_float32) { float f = 0; std::memcpy(&f, c->mem_ptr, 4); raw_val = f; got = true; }
+                                else if (dt == ns_float64) { std::memcpy(&raw_val, c->mem_ptr, 8); got = true; }
+                                else if (dt == ns_int32) { int32_t i = 0; std::memcpy(&i, c->mem_ptr, 4); raw_val = i; got = true; }
+                                else if (dt == ns_int64) { int64_t i = 0; std::memcpy(&i, c->mem_ptr, 8); raw_val = static_cast<double>(i); got = true; }
                             }
-                            return false;
+                            break;
                         }
                         if (p->is_op(op_ids::array()))
                         {
                             auto *aop = static_cast<ArrayOp *>(p);
                             if (aop->output->num != 1 || !aop->host_value_known()) return false;
                             const NanoString dt = aop->output->dtype();
-                            if (dt == ns_float32) { float f = 0; std::memcpy(&f, aop->ptr<void>(), 4); val_out = f; return true; }
-                            if (dt == ns_float64) { std::memcpy(&val_out, aop->ptr<void>(), 8); return true; }
-                            if (dt == ns_int32) { int32_t i = 0; std::memcpy(&i, aop->ptr<void>(), 4); val_out = i; return true; }
-                            if (dt == ns_int64) { int64_t i = 0; std::memcpy(&i, aop->ptr<void>(), 8); val_out = static_cast<double>(i); return true; }
-                            return false;
+                            if (dt == ns_float32) { float f = 0; std::memcpy(&f, aop->ptr<void>(), 4); raw_val = f; got = true; }
+                            else if (dt == ns_float64) { std::memcpy(&raw_val, aop->ptr<void>(), 8); got = true; }
+                            else if (dt == ns_int32) { int32_t i = 0; std::memcpy(&i, aop->ptr<void>(), 4); raw_val = i; got = true; }
+                            else if (dt == ns_int64) { int64_t i = 0; std::memcpy(&i, aop->ptr<void>(), 8); raw_val = static_cast<double>(i); got = true; }
+                            break;
                         }
                         if (p->is_op(op_ids::broadcast_to()))
                         {
@@ -983,17 +1044,27 @@ namespace jittor
                         }
                         if (p->is_op(op_ids::unary()) && static_cast<UnaryOp *>(p)->ns == ns_cast)
                         {
-                            if (cast_hops >= 1) return false;
-                            ++cast_hops;
-                            c = static_cast<UnaryOp *>(p)->x;
+                            auto *uop = static_cast<UnaryOp *>(p);
+                            if (n_casts >= 1 || !uop->y) return false;
+                            pending_casts[n_casts++] = uop->y->dtype();
+                            c = uop->x;
                             continue;
                         }
                         return false;
                     }
-                    return false;
+                    if (!got) return false;
+                    double cur_val = raw_val;
+                    for (int ci = n_casts - 1; ci >= 0; --ci)
+                    {
+                        if (!apply_const_cast_f64(cur_val, pending_casts[ci], cur_val))
+                            return false;
+                    }
+                    val_out = cur_val;
+                    return true;
                 };
                 auto is_ext_matching_x = [&](Var *cand) -> bool {
                     return cand && find_internal_var(cand) < 0 && cand->mem_ptr
+                           && cand->allocator && cand->allocator->is_cuda()
                            && cand->dtype() == out_dt && cand->shape == out_v->shape;
                 };
 
@@ -1292,7 +1363,8 @@ namespace jittor
                     crossed_boundary = true;
                     if (cur->is_finished())
                     {
-                        if (cur->num == 1 && cur->mem_ptr && cur->allocator && !cur->allocator->is_cuda())
+                        if (!(acl_live_graphs() > 0 || graph_capture_active())
+                            && cur->num == 1 && cur->mem_ptr && cur->allocator && !cur->allocator->is_cuda())
                             ext_host_var = cur;
                         break;
                     }
@@ -1560,7 +1632,7 @@ namespace jittor
             if (skip_op[u] || !ops[u]->is_op(op_ids::unary()))
                 continue;
             auto *uop = static_cast<UnaryOp *>(ops[u]);
-            if (uop->ns != ns_cast)
+            if (uop->ns != ns_cast || !uop->y || uop->y->num == 0)
                 continue;
             Var *mid = uop->x;
             const NanoString out_dt = uop->y->dtype();
@@ -1690,9 +1762,10 @@ namespace jittor
                     if (sf.is_identity && tv->dtype() == bop->z->dtype()
                         && tv->shape == bop->z->shape
                         && tv->is_contiguous() && bop->z->is_contiguous()
-                        && tv->size == bop->z->size)
+                        && tv->size == bop->z->size
+                        && tv->allocator && tv->allocator->is_cuda())
                     {
-                        if (tv->size > 0)
+                        if (tv->size > 0 && bop->z->mem_ptr != tv->mem_ptr)
                         {
                             auto cpy_ret = aclrtMemcpyAsync(
                                 bop->z->mem_ptr, bop->z->size,

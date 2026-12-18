@@ -47,11 +47,14 @@ def _index_select_acl(input, dim, indices):
                 eager_out = eager_isel(input, int(dim), idx)
                 if eager_out is not None:
                     return eager_out
+        if need_grad:
+            from jittor.backends.acl.kernels.ops.gather_scatter_op import IndexSelectACL
+            return IndexSelectACL()(input, dim, idx, need_grad=True)
         runner = _ACL_INDEX_SELECT_RUNNER
         if runner is None:
             from jittor.backends.acl.kernels.ops.gather_scatter_op import IndexSelectACL
             runner = _ACL_INDEX_SELECT_RUNNER = IndexSelectACL()
-        return runner(input, dim, idx, need_grad=need_grad)
+        return runner(input, dim, idx, need_grad=False)
     ndim = input.ndim
     output_shape = list(input.shape)
     output_shape[dim] = idx_len
