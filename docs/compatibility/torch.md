@@ -71,4 +71,4 @@ autocast 基于 Jittor 的精度控制，不是 PyTorch 的逐算子白名单；
 
 发现问题时保留最小脚本、包版本、芯片与完整错误日志。导入、编译、数值不一致和性能问题需要不同的复现材料；验收标准见[兼容原则](../development/compatibility/principles.md)。
 
-继续学习：[Torch API 教程](https://github.com/Jittor/jittor/blob/2.0-refactor/examples/notebooks/torch_compat.md)、[脚本迁移教程](https://github.com/Jittor/jittor/blob/2.0-refactor/examples/notebooks/torch_compat_migration.md)。
+继续学习：[Torch API 教程](https://github.com/Jittor/jittor/blob/master/examples/notebooks/torch_compat.md)、[脚本迁移教程](https://github.com/Jittor/jittor/blob/master/examples/notebooks/torch_compat_migration.md)。

@@ -28,14 +28,14 @@
   <!-- Repo 1 -->
   <rect x="28" y="80" width="440" height="236" rx="10" fill="#EFF6FF" stroke="#60A5FA" stroke-width="1.5"/>
   <text x="46" y="106" class="card-t">1. Core Repo: Jittor/jittor</text>
-  <text x="46" y="124" class="card-sub">Base branch: 2.0-refactor · Rules: AGENTS.md</text>
+  <text x="46" y="124" class="card-sub">Base branch: master · Rules: AGENTS.md</text>
 
   <rect x="46" y="138" width="404" height="58" rx="6" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1.1"/>
   <text x="58" y="158" class="body">• Core compute, lazy graph, autograd, JIT &amp; backends (src/, python/, backends/)</text>
   <text x="58" y="177" class="body">• Shared Torch compatibility package (compat/: torch, shim, fsdp2, triton)</text>
 
   <rect x="46" y="206" width="404" height="94" rx="6" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1.1"/>
-  <text x="58" y="226" class="body">• Workflow: task branch on fork → minimal repro + tests → PR to 2.0-refactor</text>
+  <text x="58" y="226" class="body">• Workflow: task branch on fork → minimal repro + tests → PR to master</text>
   <text x="58" y="245" class="body">• Test tiers: --tier core (~44s) → --tier smoke (~390s) → full</text>
   <text x="58" y="264" class="body">• Pre-commit: check_repo_layout.sh + generate_manifest --check + structure</text>
   <text x="58" y="283" class="body">• Never push/merge upstream directly; no per-library adapters/ in main repo</text>

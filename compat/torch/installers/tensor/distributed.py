@@ -150,6 +150,7 @@ def _ddp_all_reduce_grads(leaves):
     seen_unused = set()
     pending = []
     cuda_parameters = True
+    acl_parameters = True
     has_custom_group = False
     for leaf in leaves:
         state = getattr(leaf, "_jittor_ddp_state", None)
@@ -172,8 +173,14 @@ def _ddp_all_reduce_grads(leaves):
         pending.append((order, grad, state))
         # A lazy native gradient may not yet have resident device storage.
         # The parameter's declared device is authoritative for DDP placement.
+        use_acl = bool(getattr(getattr(_owner.jt, 'compiler', None), 'has_acl', False))
         cuda_parameters = cuda_parameters and (
-            leaf.placement_backend == 1 or leaf.device.type == 'cuda')
+            leaf.placement_backend == 1
+            or (leaf.device.type == 'cuda' and not use_acl))
+        acl_parameters = acl_parameters and (
+            leaf.placement_backend == 2
+            or leaf.device.type in ('npu', 'acl')
+            or (leaf.device.type == 'cuda' and use_acl))
     for state in unused_states:
         _ddp_all_reduce_unused_state(_owner, state)
     if not pending:
@@ -183,6 +190,13 @@ def _ddp_all_reduce_grads(leaves):
         ops = getattr(_owner.jt.compile_extern, 'nccl_ops', None)
         if ops is not None and callable(getattr(ops, 'nccl_all_reduce_many', None)):
             _ddp_all_reduce_grouped(pending)
+            return
+    if acl_parameters and not has_custom_group:
+        hccl_ops = getattr(_owner.jt.compile_extern, 'hccl_ops', None)
+        world_size = int(getattr(_owner.jt.compile_extern, 'world_size', 1) or 1)
+        if (hccl_ops is not None and world_size > 1
+                and callable(getattr(hccl_ops, 'hccl_all_reduce', None))):
+            _ddp_all_reduce_hccl_bucketed(_owner, pending, hccl_ops, world_size)
             return
     dep = []
     for _order, grad, state in pending:
@@ -197,6 +211,99 @@ def _ddp_all_reduce_grads(leaves):
         else:
             producer._add_dependency(dep)
             dep = [producer]
+
+
+def _ddp_all_reduce_hccl_bucketed(owner, pending, hccl_ops, world_size,
+                                  bucket_bytes=128 << 20, max_bucket_tensors=256):
+    """Pack same-dtype ACL gradients into contiguous HCCL buckets before all-reduce.
+
+    ``pending`` is already sorted by ``_jittor_ddp_order`` (identical on every
+    rank). Grouping by first-seen dtype with deterministic byte and tensor-count
+    caps guarantees rank-identical bucket schedules while turning hundreds of
+    serial ``hccl_all_reduce`` + ``cast/div`` ops into a handful of bulk
+    collectives and one scalar multiply per bucket. Uses raw ``jt.core.ops``
+    primitives inside ``no_grad`` so packing/unpacking never enters Torch
+    wrapper-subclass ``__torch_function__`` dispatch.
+    """
+    from jittor._core.dtypes import dtype_name as _dtype_name
+    from jittor._core.var import device_scope_like
+    jt = owner.jt
+    collectives = owner._collectives
+    with jt.no_grad():
+        raw_ops = collectives._raw_collective_ops(jt)
+        var_cls = raw_ops[1]
+        mapped_concat = raw_ops[6]
+        broadcast_op = raw_ops[7]
+        binary_op = raw_ops[8]
+        eff_max_tensors = max_bucket_tensors if mapped_concat is not None else min(max_bucket_tensors, 64)
+        buckets, open_by_dtype = [], {}
+        for _order, grad, _state in pending:
+            count = int(grad.numel())
+            if count == 0:
+                continue
+            key = str(grad.dtype)
+            size = int(grad.nbytes)
+            bucket = open_by_dtype.get(key)
+            if (bucket is None
+                    or (bucket[1] > 0 and bucket[1] + size > bucket_bytes)
+                    or len(bucket[0]) >= eff_max_tensors):
+                bucket = [[], 0]
+                open_by_dtype[key] = bucket
+                buckets.append(bucket[0])
+            bucket[0].append((grad, count))
+            bucket[1] += size
+        if not buckets:
+            return
+        inv_world = 1.0 / float(world_size)
+        groups = {getattr(s, "process_group", None) for _, _, s in pending}
+        resolved_group_id = None
+        if groups == {None}:
+            resolved_group_id = 0
+        elif len(groups) == 1:
+            pg = next(iter(groups))
+            if (getattr(pg, "_backend_kind", None) == "hccl"
+                    and isinstance(getattr(pg, "_backend_handle", None), int)
+                    and pg._backend_handle >= 0):
+                resolved_group_id = int(pg._backend_handle)
+        if resolved_group_id is not None and not getattr(jt.flags, "keep_graph", 0):
+            hccl_lib = jt.compile_extern.get_library("hccl")
+            fast_ddp = getattr(hccl_lib, "hccl_ddp_all_reduce_buckets", None) if hccl_lib is not None else None
+            if callable(fast_ddp):
+                flat_grads = [g for b in buckets for g, _ in b]
+                bucket_sizes = [len(b) for b in buckets]
+                if fast_ddp(flat_grads, bucket_sizes, inv_world, resolved_group_id):
+                    return
+        scale_by_key = {}
+        dep = []
+        for bucket in buckets:
+            flat, raw_bucket = collectives._pack_flat_bucket([g for g, _ in bucket], raw_ops)
+            reduced = hccl_ops.hccl_all_reduce(flat, "sum")
+            if not reduced.is_finished:
+                reduced.stop_fuse()
+                if dep:
+                    reduced._add_dependency(dep)
+                dep = [reduced]
+            dt = _dtype_name(reduced.dtype)
+            dev_id = int(getattr(reduced, "device_id", -1))
+            skey = (dt, dev_id)
+            scale = scale_by_key.get(skey)
+            if scale is None:
+                with device_scope_like(reduced):
+                    if dt == "bfloat16":
+                        scale = jt.array(inv_world, dtype="float32").cast("bfloat16").stop_grad()
+                    else:
+                        scale = jt.array(inv_world, dtype=dt).stop_grad()
+                scale_by_key[skey] = scale
+            if (raw_bucket and isinstance(reduced, var_cls)
+                    and broadcast_op is not None and binary_op is not None):
+                averaged = binary_op(reduced, broadcast_op(scale, reduced.shape), "multiply")
+            else:
+                averaged = reduced * scale
+            unpacked = collectives._unpack_flat_bucket(
+                averaged, [(g.shape, cnt) for g, cnt in bucket], raw_ops, raw_bucket
+            )
+            for (g, _cnt), piece in zip(bucket, unpacked):
+                g.assign(piece)
 
 
 def _sparse_gather_profitable(grad_var, n_max, world_size, idx_dsize=8):

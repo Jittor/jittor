@@ -532,6 +532,44 @@ DEF_IS(ArrayArgs, PyObject*) to_py_object(const T& a) {
     return obj.release();
 }
 
+DEF_IS(ArrayArgs, PyObject*) to_py_object(T&& a) {
+    if (a.buffer && a.ptr == a.buffer.get()
+            && !a.storage_strides.size() && a.dtype != ns_bfloat16) {
+        int nd = a.shape.size();
+#if defined(__linux__) || defined(_WIN32)
+        STACK_ALLOC(int64_t, dims, nd ? nd : 1);
+#elif defined(__APPLE__)
+        long dims[nd ? nd : 1];
+#endif
+        int64 num = 1;
+        for (int i = 0; i < nd; i++) {
+            dims[i] = a.shape[i];
+            num *= a.shape[i];
+        }
+        if (num > 0) {
+            char* owned = a.buffer.release();
+            a.ptr = nullptr;
+            PyObjHolder cap(PyCapsule_New(owned, nullptr, [](PyObject* c) {
+                delete[] static_cast<char*>(PyCapsule_GetPointer(c, nullptr));
+            }));
+            if (!cap.obj) {
+                delete[] owned;
+                return nullptr;
+            }
+            PyObjHolder obj(PyArray_New(
+                PyArray_Type, nd, dims, get_typenum(a.dtype),
+                NULL, owned, 0, NPY_ARRAY_C_CONTIGUOUS | NPY_ARRAY_WRITEABLE, NULL));
+            if (!obj.obj) return nullptr;
+            // PyArray_SetBaseObject steals a reference to its second argument
+            // unconditionally, including when returning -1 on error.
+            PyObject* cap_raw = cap.release();
+            if (PyArray_SetBaseObject(obj.obj, cap_raw) != 0) return nullptr;
+            return obj.release();
+        }
+    }
+    return to_py_object(static_cast<const ArrayArgs&>(a));
+}
+
 // A scalar converted here may be held by the caller across arbitrary work --
 // `Var.data = 2.0` syncs the graph before it copies, and a numpy_code/fetch
 // callback running in that sync can convert scalars of its own.  So the

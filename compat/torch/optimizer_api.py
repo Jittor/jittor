@@ -16,7 +16,7 @@ from .optimizer_state import (
     _OptState, _ParamState, _TORCH_TO_NATIVE_STATE, _NATIVE_TO_TORCH_STATE,
     _adagrad_step_tensor, _torch_optimizer_kind, _load_custom_parameter_state,
     _optimizer_extra_state, _uses_native_state, _restore_state_buffer,
-    _rmsprop_state_enabled,
+    _rmsprop_state_enabled, _clear_other_optimizers_grads,
 )
 from jittor.optim.algorithms.sgd import (
     MOMENTUM_INITIALIZED as _MOMENTUM_INITIALIZED,
@@ -453,6 +453,14 @@ def _zero_grad_compat(self, set_to_none=True):
     _context = get_install_context(jt)
     _orig_zero = _context.state["optimizer_native_api"]['_orig_zero']
     _canonical_types = _can_fast_clear_grads(self, _context.target_namespace) if set_to_none else ()
+    _has_other_opts = False
+    if _canonical_types:
+        for _ref in get_tensor_state(jt).active_optimizers:
+            _other = _ref() if callable(_ref) else _ref
+            if _other is not None and _other is not self:
+                _has_other_opts = True
+                break
+    _cleared_ids = set() if _has_other_opts else None
     for _pg in getattr(self, "param_groups", []):
         _params = list(_pg.get("params", []))
         _new_grads: List[Any] = []
@@ -476,6 +484,10 @@ def _zero_grad_compat(self, set_to_none=True):
             else:
                 _pg.pop("grads", None)
         if _canonical_types:
+            if _cleared_ids is not None:
+                for _p in _params:
+                    if isinstance(_p, jt.Var):
+                        _cleared_ids.add(id(_p))
             _fast_clear_param_grads(_params, _canonical_types)
             continue
         for _i, _p in enumerate(_params):
@@ -489,6 +501,8 @@ def _zero_grad_compat(self, set_to_none=True):
             except (AttributeError, TypeError) as exc:
                 swallowed("torch/optimizers.py _zero_grad_compat: _p.grad = _value", exc)
                 object.__setattr__(_p, "_torch_grad", _value)
+    if _cleared_ids:
+        _clear_other_optimizers_grads(self, _cleared_ids)
     try:
         object.__setattr__(self, "_grad_map", {})
     except (AttributeError, TypeError) as exc:

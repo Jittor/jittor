@@ -294,8 +294,10 @@ def scatter_(x, dim, index, src=None, reduce='void', *, value=None):
         _indexing_index("scatter", x, d, index, bounded=True)
         if (x.dtype == src.dtype and tuple(index.shape) == tuple(src.shape)
                 and all(index.shape[a] == x.shape[a] for a in range(x.ndim) if a != d)):
+            import jittor as jt
+            _xd = x.__dict__
             if ((jt.flags.no_grad or (not x.requires_grad and not src.requires_grad))
-                    and not x.__dict__):
+                    and (not _xd or (len(_xd) == 1 and "_jittor_torch_ext_mutable" in _xd))):
                 eager = getattr(_core, "_cuda_eager_scatter_inplace", None)
                 if eager is not None:
                     res = eager(x, d, index, src, reduce == "add")
@@ -474,16 +476,20 @@ Example::
         return x.reshape((-1,))[:0].reshape(index.shape)
     _indexing_index("gather", x, dim, index, bounded=True)
     _ensure_cuda_indexing()
-    result = try_dispatch("tensor.gather", x, dim, index)
-    if result is not None:
-        return result
-    if (isinstance(x, Var) and isinstance(index, Var)
-            and all(index.shape[a] == x.shape[a] for a in range(x.ndim) if a != dim)):
+    same_non_dim = (
+        isinstance(x, Var) and isinstance(index, Var)
+        and all(index.shape[a] == x.shape[a] for a in range(x.ndim) if a != dim)
+    )
+    if same_non_dim:
         eager = getattr(_core, "_cuda_eager_gather", None)
         if eager is not None:
             res = eager(x, dim, index)
             if res is not None:
                 return res
+    result = try_dispatch("tensor.gather", x, dim, index)
+    if result is not None:
+        return result
+    if same_non_dim:
         res = _BACKEND_GATHER(x, index, dim, 0)
         if res is not None:
             return res

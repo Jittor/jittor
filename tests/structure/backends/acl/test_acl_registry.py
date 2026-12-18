@@ -60,11 +60,13 @@ aclnnStatus execute(void* workspace, uint64_t size, aclOpExecutor* exec, aclrtSt
 int main() {
     static_assert(sizeof(AclOpFunctions) <= 64, "registry entries must not regain per-op callable slots");
     assert(from_a() == from_b() && from_a() == &acl_op_registry());
-    assert(acl_op_registry().size() == 148); // 150 rows, two identical duplicate keys (Floor, Sigmoid).
+    assert(acl_op_registry().size() == 237); // +33 Batch 1 native aclnn ops.
     assert(acl_op_registry().at("Addmm").launcher() == &aclnnAddmm);
     assert(acl_op_registry().at("Adds").launcher() == &aclnnAdds);
     assert(acl_op_registry().at("Divs").launcher() == &aclnnDivs);
     assert(acl_op_registry().at("LtScalar").launcher() == &aclnnLtScalar);
+    assert(acl_op_registry().at("Rsubs").launcher() == &aclnnRsubs);
+    assert(acl_op_registry().at("RemainderTensorScalar").launcher() == &aclnnRemainderTensorScalar);
     assert(acl_op_registry().at("AdaptiveAvgPool2d").launcher() == &aclnnAdaptiveAvgPool2d);
     assert(acl_op_registry().at("AdaptiveAvgPool2dBackward").launcher() == &aclnnAdaptiveAvgPool2dBackward);
     assert(acl_op_registry().at("Abs").launcher() == &aclnnAbs);

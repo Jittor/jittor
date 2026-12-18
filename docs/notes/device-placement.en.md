@@ -84,16 +84,16 @@ Native `jt.Module` likewise exposes in-place `m.cpu()`, `m.cuda(device=None)`, `
 Rejected spellings, each of which **raises** instead of quietly doing nothing:
 
 ```python
-a.to(1)            # TypeError：裸整数不是设备，torch 在这里同样报错
-a.to("cuda1")      # TypeError：拼错的设备名不会被当成 dtype
-a.cuda(-1)         # RuntimeError：设备编号不能为负
-a.cuda(99)         # RuntimeError：超出可见设备数
+a.to(1)            # TypeError: a bare integer is not a device; torch raises here too
+a.to("cuda1")      # TypeError: a misspelled device name is not taken for a dtype
+a.cuda(-1)         # RuntimeError: a device index cannot be negative
+a.cuda(99)         # RuntimeError: beyond the number of visible devices
 ```
 
 (The Torch compatibility layer is slightly more permissive: `Tensor.to(1)` /
 `Module.to(1)` read as `cuda:1` there, because bare indices are common in
 multi-GPU inference stacks, see section 31 of
-[历史记录](https://github.com/Jittor/jittor/blob/866d5d3e721e9f1d101742b8fe4f97106651491e/docs/results/2026-09-14-vllm-omni-h3-enablement.md). Permissiveness is fine;
+[historical record](https://github.com/Jittor/jittor/blob/866d5d3e721e9f1d101742b8fe4f97106651491e/docs/results/2026-09-14-vllm-omni-h3-enablement.md). Permissiveness is fine;
 silent loss is not.)
 
 **An unnumbered `cuda` means different things in the two layers**, deliberately:
@@ -148,8 +148,8 @@ it is no longer a pending scalar that may tag along. Before this,
 `jt.ones(3).cuda(2)`'s output inherited `_is_scalar`, so
 
 ```python
-a = jt.ones(3).cuda(1); b = jt.ones(3).cuda(2)   # 两个都没同步
-(a + b).sync()      # 整段跑在 cuda:1 上，而且 b.device 读作 "cuda:1"
+a = jt.ones(3).cuda(1); b = jt.ones(3).cuda(2)   # neither has synced
+(a + b).sync()      # the whole thing runs on cuda:1, and b.device reads as "cuda:1"
 ```
 
 — an explicit `.cuda(2)` was silently rewritten, while the same expression raises

@@ -21,7 +21,7 @@ Installation steps are not here; see the
 | Linux x86_64 | Gate. `.github/workflows/cpu.yml` runs `nox -s smoke` and `nox -s full` in an `ubuntu:24.04` container; `structure.yml` runs structure, lint, typing, packaging, and multiple Python versions |
 | Linux aarch64 | Verified only as part of the Ascend gate (self-hosted ARM64 machines in `.github/workflows/npu.yml`). **There is no independent aarch64 CPU job** |
 | macOS (Intel) | Verified at release time. `release.yml`'s `platform-validation` installs the canonical wheel on `macos-15-intel` and runs `python -m jittor.selftest`; **it does not run the test tree** |
-| Windows x86_64 | Verified at release time, as above, with the `windows-2022` runner |
+| Windows x86_64 | **Has its own gate.** `windows.yml` (Windows MSVC) triggers on master pushes and pull requests that touch `python/**`, `src/**`, `backends/**` or the packaging metadata; it builds a wheel and runs `tools/release/check_windows_msvc.py` (which includes `jittor.selftest`). `release.yml`'s `platform-validation` covers it again at release time. **Neither runs the test tree** |
 | macOS (Apple Silicon) | Unverified. No runner and no report |
 
 The platform matrix is defined in exactly one place, `.github/ci-baseline.env`

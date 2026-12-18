@@ -69,6 +69,10 @@ def sign(input):
     res = _BACKEND_UNARY_EXT(input, 22, 0.0, 0.0, 0)
     if res is not None:
         return res
+    from jittor._runtime.dispatch import try_dispatch
+    fast = try_dispatch("math.sign", input)
+    if fast is not None:
+        return fast
     return (input > 0).cast(input.dtype) - (input < 0).cast(input.dtype)
 
 
@@ -77,6 +81,10 @@ def trunc(input):
     res = _BACKEND_UNARY_EXT(input, 21, 0.0, 0.0, 0)
     if res is not None:
         return res
+    from jittor._runtime.dispatch import try_dispatch
+    fast = try_dispatch("math.trunc", input)
+    if fast is not None:
+        return fast
     return jt.ternary(input >= 0, jt.floor(input), jt.ceil(input))
 
 
@@ -633,8 +641,8 @@ def set_autocast_cache_enabled(enabled, *a, **k):
 
 def where(condition, input=None, other=None, *, out=None):
     if input is None and other is None:
-        if isinstance(condition, jt.Var) and condition.placement_backend == 1 and condition._is_view():
-            from jittor.backends.cuda.kernels.indexing.host_cache import try_host_where
+        if isinstance(condition, jt.Var) and condition.placement_backend in (1, 2) and condition._is_view():
+            from jittor._runtime.host_cache import try_host_where
             cached = try_host_where(condition)
             if cached is not None:
                 return cached

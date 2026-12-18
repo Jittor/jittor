@@ -5,6 +5,8 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #pragma once
+#include <algorithm>
+#include <atomic>
 #include <cuda_runtime.h>
 #include <cudnn.h>
 #include <cuda_fp16.h>
@@ -30,7 +32,7 @@ uint64 cudnn_stream_bind_count(int device);
 // Destroys cudnn_handle, reporting a failure instead of raising. Idempotent.
 void cudnn_shutdown();
 EXTERN_LIB int max_cache_size;
-EXTERN_LIB float max_workspace_ratio;
+EXTERN_LIB std::atomic<float> max_workspace_ratio;
 EXTERN_LIB int cudnn_benchmark;
 
 // @pyjt(set_algorithm_cache_size)
@@ -47,6 +49,38 @@ int get_benchmark();
 
 // Whether inference CUDA-graph capture allows deterministic plan benchmarking.
 bool cudnn_capture_benchmark_enabled();
+
+// Maximum workspace in bytes allowed for the current device given max_workspace_ratio.
+int64 cudnn_workspace_limit(float ratio);
+
+// Speculative scratch counts towards peak memory even when the plan loses.
+inline int64 cudnn_search_budget(int nd, int64 operand_bytes) {
+    return nd == 3
+        ? std::min<int64>(256 << 20, std::max<int64>(16 << 20, operand_bytes + (operand_bytes >> 2)))
+        : std::min<int64>(1024 << 20, std::max<int64>(16 << 20, 8 * operand_bytes));
+}
+
+inline bool cudnn_can_time(cudaStream_t stream) {
+    cudaStreamCaptureStatus capture;
+    return cudaStreamIsCapturing(stream, &capture) == cudaSuccess
+        && capture == cudaStreamCaptureStatusNone;
+}
+
+// Preserve cuDNN's preference order within the limit. Some configurations
+// have no workspace-free algorithm, so keep the smallest legal fallback.
+template<class Perf>
+inline int cudnn_select_algo(const Perf* results, int count, bool deterministic, size_t limit) {
+    int smallest = -1;
+    for (int i = 0; i < count; ++i) {
+        if (results[i].status != CUDNN_STATUS_SUCCESS) continue;
+#ifndef IS_ROCM
+        if (deterministic && results[i].determinism != CUDNN_DETERMINISTIC) continue;
+#endif
+        if (results[i].memory <= limit) return i;
+        if (smallest < 0 || results[i].memory < results[smallest].memory) smallest = i;
+    }
+    return smallest;
+}
 
 // Shared by 2-D/3-D kernels, but owned separately for each device.
 ConvAlgoCache<cudnnConvolutionFwdAlgo_t>& cudnn_fwd_algo_cache();

@@ -123,8 +123,8 @@ public API.
 
 The ACL build entry point is `jittor.backends.acl`. The SDK support translation units are in
 `backends/acl/src`, the SDK-facing headers in `include/{aclops,aclnn}`, and the native operator
-translation units in `kernels/native`. The provider uses an explicit 45-file build list (42 core
-+ 3 registration), preserving the original order, **so a wildcard cannot accidentally pull the
+translation units in `kernels/native`. The provider uses an explicit 59-file build list (53 core,
+3 registration and 3 provider runtime), preserving the original order, **so a wildcard cannot accidentally pull the
 standalone backend and workspace runtime sources in**. Source constructors include
 `aclops/aclops.h` through the backend include root; references to the real SDK `acl/acl.h` stay
 unchanged.
@@ -177,7 +177,7 @@ indexing or cross-backend view variant has hardware coverage.**
 ACL post-processing publishes only its native implementations. Its requirements for pinned host
 memory, compiler concurrency and reduction are **backend descriptor** properties, consumed by
 the allocator, compiler and reduction owners; **public flags are not overridden**. BackendOps ABI
-3 rejects older descriptors, and extensions must rebuild. The historical whole-tree SDK
+5 rejects older descriptors, and extensions must rebuild. The historical whole-tree SDK
 transformation (`process_acl`, `process_jittor_source`) is gone; **real CANN/NPU validation is
 still required**.
 

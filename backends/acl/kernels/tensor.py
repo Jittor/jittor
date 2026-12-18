@@ -19,20 +19,25 @@ from .ops.index_op import IndexACL
 from .ops.arg_reduce_op import ArgReduceACL
 from .ops.where_op import WhereACL, NonzeroACL
 from .ops.floor_op import FloorIntACL
-from .ops.getitem_op import GetItemACL, basic_slice_acl, single_axis_gather_acl
+from .ops.getitem_op import ConstantPadNdACL, GetItemACL, basic_slice_acl, single_axis_gather_acl
 from .ops.setitem_op import SetItemACL
 from .ops.roll_op import RollACL
 from .ops.topk_op import TopkACL
-from ._soc import soc_name
+from ._soc import acl_float_ok, kernel_available, soc_name, supports_bfloat16
 
 
 def topk_supported(input, k, dim=-1, largest=True, sorted=True):
-    return (bool(jt.flags.no_grad) and soc_name().startswith("Ascend310P")
-            and input.ndim == 2 and all(int(size) > 0 for size in input.shape)
+    soc = soc_name()
+    is_310p = soc.startswith("Ascend310P")
+    is_910b = soc.startswith("Ascend910B")
+    if not (bool(jt.flags.no_grad) and (is_310p or is_910b)):
+        return False
+    allowed_dts = ("float16", "bfloat16", "float32") if is_910b else ("float16", "float32")
+    return (input.ndim == 2 and all(int(size) > 0 for size in input.shape)
             and dim in (-1, 1) and largest is True and sorted is True
             and isinstance(k, Integral) and not isinstance(k, bool)
             and 0 < k <= input.shape[-1]
-            and _jittor_dtype_name(input.dtype) in ("float16", "float32")
+            and _jittor_dtype_name(input.dtype) in allowed_dts
             and input._storage_is_contiguous())
 
 
@@ -45,9 +50,9 @@ def _clamp_acl(input, min_value, max_value):
         isinstance(input, jt.Var)
         and isinstance(min_value, jt.Var)
         and isinstance(max_value, jt.Var)
-        and (_jittor_dtype_name(input.dtype) == "float32")
-        and (_jittor_dtype_name(min_value.dtype) == "float32")
-        and (_jittor_dtype_name(max_value.dtype) == "float32")
+        and (_jittor_dtype_name(input.dtype) in ("float32", "float16", "bfloat16"))
+        and (_jittor_dtype_name(min_value.dtype) == _jittor_dtype_name(input.dtype))
+        and (_jittor_dtype_name(max_value.dtype) == _jittor_dtype_name(input.dtype))
         and (min_value.numel() == 1)
         and (max_value.numel() == 1)
         and min_value.is_stop_grad()
@@ -57,8 +62,136 @@ def _clamp_acl(input, min_value, max_value):
     return None
 
 
+_ACL_FLOAT_AND_INT_DTYPES = (
+    "float16", "bfloat16", "float32", "int8", "int16", "int32", "int64", "uint8",
+)
+
+
+def _dt_in(var, allowed):
+    return _jittor_dtype_name(var.dtype) in allowed
+
+
 def triu_acl(x, diagonal=0):
     return TriuACL()(x, diagonal)
+
+
+def tril_acl(input, diagonal=0):
+    if input.ndim >= 2 and _dt_in(input, _ACL_FLOAT_AND_INT_DTYPES):
+        from .ops.triu_op import TrilACL
+        return TrilACL.apply(input, diagonal)
+    return None
+
+
+def diag_acl(x, diagonal=0):
+    if x.ndim in (1, 2) and x.numel() > 0 and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES):
+        from .ops.triu_op import DiagACL
+        return DiagACL.apply(x, diagonal)
+    return None
+
+
+def cummin_acl(x, dim):
+    if x.ndim >= 1 and x.numel() > 0 and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES):
+        from .ops.triu_op import CumminACL
+        return CumminACL.apply(x, dim)
+    return None
+
+
+def histc_acl(x, bins, min_val, max_val):
+    if x.numel() > 0 and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES):
+        from .ops.triu_op import histc_acl_call
+        return histc_acl_call(x, bins, min_val, max_val)
+    return None
+
+
+def atan2_acl(y, x):
+    if (isinstance(y, jt.Var) and isinstance(x, jt.Var)
+            and y.numel() > 0 and x.numel() > 0
+            and _dt_in(y, ("float16", "bfloat16", "float32"))
+            and _jittor_dtype_name(y.dtype) == _jittor_dtype_name(x.dtype)):
+        from .ops.triu_op import Atan2ACL
+        return Atan2ACL.apply(y, x)
+    return None
+
+
+def spatial_pad_acl(x, padding, mode):
+    if any(w < 0 for w in padding):
+        return None
+    if mode not in ("reflect", "replicate", "circular"):
+        return None
+    dims = len(padding) // 2
+    if mode in ("reflect", "replicate"):
+        if dims not in (1, 2, 3):
+            return None
+        if dims == 1 and x.ndim not in (2, 3):
+            return None
+        if dims == 2 and x.ndim not in (3, 4):
+            return None
+        if dims == 3 and x.ndim not in (4, 5):
+            return None
+    else:
+        if dims not in (2, 3):
+            return None
+        if dims == 2 and x.ndim not in (3, 4):
+            return None
+        if dims == 3 and x.ndim not in (4, 5):
+            return None
+    for i in range(dims):
+        sz = int(x.shape[x.ndim - 1 - i])
+        pl, pr = int(padding[2 * i]), int(padding[2 * i + 1])
+        if sz <= 0:
+            return None
+        if mode in ("reflect", "circular") and (pl >= sz or pr >= sz):
+            return None
+    dt = _jittor_dtype_name(x.dtype)
+    if dt not in _ACL_FLOAT_AND_INT_DTYPES:
+        return None
+    from .ops.pad_op import SpatialPadACL
+    if dt == "bfloat16" and mode in ("replicate", "circular"):
+        return SpatialPadACL.apply(x.cast("float32"), padding, mode).cast("bfloat16")
+    return SpatialPadACL.apply(x, padding, mode)
+
+
+def argsort_indices_acl(x, dim, descending):
+    if x.ndim >= 1 and x.numel() > 0 and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES):
+        if _dt_in(x, ("bfloat16",)) and soc_name().startswith("Ascend310P"):
+            return None
+        from .ops.sort_op import argsort_acl_call
+        return argsort_acl_call(x, dim, descending)
+    return None
+
+
+def kthvalue_acl(x, k, dim, keepdim):
+    if x.ndim >= 1 and x.numel() > 0 and _dt_in(x, ("float16", "bfloat16", "float32", "int32")):
+        from .ops.sort_op import KthvalueACL
+        return KthvalueACL.apply(x, k, dim, keepdim)
+    return None
+
+
+def median_acl(x, dim=None, keepdim=False):
+    if x.ndim >= 1 and x.numel() > 0 and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES):
+        from .ops.sort_op import MedianDimACL, median_full_acl_call
+        if dim is None:
+            return median_full_acl_call(x)
+        return MedianDimACL.apply(x, dim, keepdim)
+    return None
+
+
+def searchsorted_acl(sorted_seq, values, right, out_int32):
+    if (sorted_seq.ndim >= 1 and values.ndim >= 1
+            and sorted_seq.numel() > 0 and values.numel() > 0
+            and _dt_in(sorted_seq, _ACL_FLOAT_AND_INT_DTYPES)
+            and _jittor_dtype_name(sorted_seq.dtype) == _jittor_dtype_name(values.dtype)):
+        from .ops.sort_op import searchsorted_acl_call
+        return searchsorted_acl_call(sorted_seq, values, right, out_int32)
+    return None
+
+
+def unique_acl(x, sorted=True, return_inverse=False, return_counts=False, dim=None):
+    if (dim is None and x.numel() > 0
+            and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES + ("bool",))):
+        from .ops.sort_op import unique2_acl_call
+        return unique2_acl_call(x, sorted=sorted, return_inverse=return_inverse, return_counts=return_counts)
+    return None
 
 
 def flip_acl(x, dim):
@@ -74,8 +207,22 @@ def constant_pad_acl(x, amounts, value):
         (int(width) < 0 for width in amounts)
     ):
         return None
-    result = x
     fill_value = float(value)
+    dtype_name = _jittor_dtype_name(x.dtype)
+    if (
+        len(amounts) > 0
+        and len(amounts) % 2 == 0
+        and len(amounts) <= 2 * x.ndim
+        and x.ndim <= 8
+        and int(x.numel()) > 0
+        and np.isfinite(fill_value)
+        and dtype_name in ("float16", "bfloat16", "float32", "int32", "int64", "uint8", "bool")
+        and kernel_available("ConstantPadNd")
+    ):
+        if not any(int(w) != 0 for w in amounts):
+            return x
+        return ConstantPadNdACL()(x, amounts, fill_value)
+    result = x
     for pair_index in range(len(amounts) // 2):
         before = int(amounts[2 * pair_index])
         after = int(amounts[2 * pair_index + 1])
@@ -96,6 +243,8 @@ def constant_pad_acl(x, amounts, value):
 
 
 def gather_acl(input, dim, index):
+    if getattr(jt.flags, "no_grad", 0) or input.is_stop_grad():
+        return GatherACL._fast_infer(input, dim, index)
     return GatherACL()(input, dim, index)
 
 
@@ -176,9 +325,24 @@ def index_acl(inshape: Union[jt.Var, list], dim=None, dtype="int32"):
     return IndexACL()(inshape, dim, dtype)
 
 
+_ORIG_SCATTER_ACL = (
+    ScatterACL
+    if isinstance(ScatterACL, type)
+    and getattr(ScatterACL, "__module__", "").endswith(".gather_scatter_op")
+    else None
+)
+_SCATTER_FAST_INFER = getattr(_ORIG_SCATTER_ACL, "_fast_infer", None)
+
+
 def scatter_acl(input, dim, index, src, reduce="void"):
     if not isinstance(src, jt.Var):
         src = jt.full(index.shape, src, input.dtype)
+    if (
+        getattr(jt.flags, "no_grad", 0)
+        and ScatterACL is _ORIG_SCATTER_ACL
+        and _SCATTER_FAST_INFER is not None
+    ):
+        return _SCATTER_FAST_INFER(input, dim, index, src, reduce)
     return ScatterACL()(input, dim, index, src, reduce)
 
 
@@ -200,9 +364,15 @@ def arg_reduce_acl(input, op, dim, keepdims=False):
         # int64 preserves every int32 value exactly across the reduction.
         indices, values = ArgReduceACL(jt.ops.arg_reduce)(input.cast("int64"), op, dim, keepdims)
         return indices, values.cast("int32")
+    if dtype == "bfloat16":
+        if soc_name().startswith("Ascend310P"):
+            return None
+        res = ArgReduceACL(jt.ops.arg_reduce)(input, op, dim, keepdims)
+        return tuple(res) if isinstance(res, list) else res
     if dtype not in ("float16", "float32", "int64"):
         return None
-    return ArgReduceACL(jt.ops.arg_reduce)(input, op, dim, keepdims)
+    res = ArgReduceACL(jt.ops.arg_reduce)(input, op, dim, keepdims)
+    return tuple(res) if isinstance(res, list) else res
 
 
 def where_acl(condition, x=None, y=None):
@@ -246,7 +416,7 @@ def _static_basic_view_index(index):
 def getitem_acl(x, slices, return_x=None):
     if return_x is not None:
         return None
-    if jt.flags.no_grad and _static_basic_view_index(slices):
+    if (jt.flags.no_grad or x.is_stop_grad()) and _static_basic_view_index(slices):
         # GetitemOp already carries positive strides and the storage offset.
         # The public indexing owner records writeback to the base afterwards.
         # Inference needs neither a SliceV2 copy nor a generated gradient;
@@ -402,3 +572,157 @@ def _split_acl(x, split_size, dim=0):
     if sum(split_sizes) != int(x.shape[axis]):
         return None
     return SplitWithSizeACL()(x, split_sizes, axis)
+
+
+def chunk_last_dim_acl(x, chunks, dim):
+    """Split contiguous last-dim inference tensors into >=3 equal chunks via aclnnSplitWithSize."""
+    if not getattr(jt.flags, "no_grad", 0):
+        return None
+    if not (chunks >= 3 and dim == x.ndim - 1 and x._storage_is_contiguous()):
+        return None
+    length = int(x.shape[dim])
+    if length <= 0 or (length % chunks) != 0:
+        return None
+    if str(x.dtype).replace("torch.", "") not in ("float16", "bfloat16", "float32"):
+        return None
+    return list(jt.split(x, length // chunks, dim=dim))
+
+
+_ACL_MATH_FLOATS = ("float32", "float16", "bfloat16")
+
+
+def _is_scalar_bound(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def clamp_acl(x, min_v=None, max_v=None):
+    if not isinstance(x, jt.Var) or x.numel() == 0:
+        return None
+    if min_v is None and max_v is None:
+        return x
+    if (min_v is not None and not _is_scalar_bound(min_v)) or (
+        max_v is not None and not _is_scalar_bound(max_v)
+    ):
+        return None
+    dt = _jittor_dtype_name(x.dtype)
+    if dt not in _ACL_FLOAT_AND_INT_DTYPES:
+        return None
+    if dt == "bfloat16" and not supports_bfloat16():
+        return None
+    # Match Jittor promotion when int tensor receives float bound.
+    if dt not in _ACL_MATH_FLOATS and (
+        isinstance(min_v, float) or isinstance(max_v, float)
+    ):
+        x = x.cast("float32")
+    has_min = min_v is not None
+    has_max = max_v is not None
+    lo = float(min_v) if has_min else 0.0
+    hi = float(max_v) if has_max else 0.0
+    if (has_min and lo != lo) or (has_max and hi != hi):
+        return None
+    if has_min and has_max and lo > hi:
+        return None
+    from .ops.pointwise_op import clamp_scalar_fast
+    return clamp_scalar_fast(x, lo, hi, has_min, has_max)
+
+
+def _math_float_ok(x):
+    return acl_float_ok(x, jt.Var, _jittor_dtype_name)
+
+
+def rsqrt_acl(x):
+    if _math_float_ok(x):
+        from .ops.pointwise_op import RsqrtACL
+        return RsqrtACL.apply(x)
+    return None
+
+
+def log2_acl(x):
+    if _math_float_ok(x):
+        from .ops.pointwise_op import Log2ACL
+        return Log2ACL.apply(x)
+    return None
+
+
+def expm1_acl(x):
+    if _math_float_ok(x):
+        from .ops.pointwise_op import Expm1ACL
+        return Expm1ACL.apply(x)
+    return None
+
+
+def reciprocal_acl(x):
+    if _math_float_ok(x):
+        from .ops.pointwise_op import ReciprocalACL
+        return ReciprocalACL.apply(x)
+    return None
+
+
+def sign_acl(x):
+    if isinstance(x, jt.Var) and x.numel() > 0 and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES):
+        dt = _jittor_dtype_name(x.dtype)
+        if dt == "bfloat16" and not supports_bfloat16():
+            return None
+        from .ops.pointwise_op import SignACL
+        return SignACL.apply(x)
+    return None
+
+
+def trunc_acl(x):
+    if _math_float_ok(x):
+        from .ops.pointwise_op import TruncACL
+        return TruncACL.apply(x)
+    return None
+
+
+def isfinite_acl(x):
+    if _math_float_ok(x):
+        from .ops.pointwise_op import isfinite_emit
+        return isfinite_emit(x)
+    return None
+
+
+def isinf_acl(x):
+    if _math_float_ok(x):
+        from .ops.pointwise_op import isinf_emit
+        return isinf_emit(x)
+    return None
+
+
+def logaddexp_acl(a, b):
+    if (
+        _math_float_ok(a)
+        and isinstance(b, jt.Var)
+        and b.numel() > 0
+        and _jittor_dtype_name(a.dtype) == _jittor_dtype_name(b.dtype)
+    ):
+        from .ops.pointwise_op import LogAddExpACL
+        return LogAddExpACL.apply(a, b)
+    return None
+
+
+def var_std_acl(x, dim, correction, keepdim, is_std):
+    if not _math_float_ok(x) or x.ndim < 1:
+        return None
+    if int(correction) != correction:
+        return None
+    nd = int(x.ndim)
+    if dim is None:
+        norm_dims = list(range(nd))
+    else:
+        dims_raw = [dim] if isinstance(dim, int) else list(dim)
+        if not dims_raw:
+            norm_dims = list(range(nd))
+        else:
+            norm_dims = []
+            seen = set()
+            for d in dims_raw:
+                di = int(d)
+                if di < 0:
+                    di += nd
+                if di < 0 or di >= nd or di in seen:
+                    return None
+                seen.add(di)
+                norm_dims.append(di)
+    from .ops.pointwise_op import VarStdACL
+    return VarStdACL.apply(x, norm_dims, int(correction), bool(keepdim), bool(is_std))

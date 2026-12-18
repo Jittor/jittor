@@ -37,6 +37,7 @@ BroadcastToOp::BroadcastToOp(Var* x, Var* y, NanoVector dims) : x(x), y(y) {
     set_flag(OpFlags::_manual_set_vnbb);
     set_type(OpType::broadcast);
     z = create_output(NanoVector(), x->dtype());
+    if (x->is_stop_grad()) z->set_stop_grad();
     bcast_mask = 0;
     keepdims_mask = 0;
     auto ydim = std::max(x->shape.size(), y->shape.size()-count)+count;
@@ -61,8 +62,10 @@ BroadcastToOp::BroadcastToOp(Var* x, Var* y, uint dims_mask, uint keepdims_mask)
     }
     set_flag(OpFlags::_cpu);
     set_flag(OpFlags::_cuda);
+    set_flag(OpFlags::_manual_set_vnbb);
     set_type(OpType::broadcast);
     z = create_output(NanoVector(), x->dtype());
+    if (x->is_stop_grad()) z->set_stop_grad();
     bcast_mask = dims_mask;
     this->keepdims_mask = keepdims_mask;
     explicit_bcast_mask = bcast_mask;
@@ -77,8 +80,10 @@ BroadcastToOp::BroadcastToOp(Var* x, NanoVector shape, uint dims_mask, uint keep
     }
     set_flag(OpFlags::_cpu);
     set_flag(OpFlags::_cuda);
+    set_flag(OpFlags::_manual_set_vnbb);
     set_type(OpType::broadcast);
     z = create_output(NanoVector(), x->dtype());
+    if (x->is_stop_grad()) z->set_stop_grad();
     bcast_mask = dims_mask;
     this->keepdims_mask = keepdims_mask;
     explicit_bcast_mask = bcast_mask;
@@ -94,6 +99,7 @@ BroadcastToOp::BroadcastToOp(Var* x, NanoVector shape, NanoVector dims) : x(x), 
     }
     set_flag(OpFlags::_cpu);
     set_flag(OpFlags::_cuda);
+    set_flag(OpFlags::_manual_set_vnbb);
     set_type(OpType::broadcast);
     USER_VALUE_CHECKop(shape.size(),>,0u) << "Number of shape should greater than 0 for broadcast_to (got empty shape).";
     for (size_t i = 0; i < shape.size(); ++i) {
@@ -102,6 +108,7 @@ BroadcastToOp::BroadcastToOp(Var* x, NanoVector shape, NanoVector dims) : x(x), 
             >> v << "at dim " >> i << "in shape" << shape >> ".";
     }
     z = create_output(nullptr, x->dtype());
+    if (x->is_stop_grad()) z->set_stop_grad();
     bcast_mask = 0;
     keepdims_mask = 0;
     auto ydim = std::max(x->shape.size(), shape.size()-count)+count;

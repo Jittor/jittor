@@ -41,7 +41,7 @@ for step in range(100):
 
 ## 继续学习
 
-- [完整入门教程](https://github.com/Jittor/jittor/blob/2.0-refactor/examples/notebooks/getting_started.md)：从张量到模型定义，再到真实数据。
-- [教程目录](https://github.com/Jittor/jittor/blob/2.0-refactor/examples/notebooks/README.md)：设备、数据、训练与进阶主题。
+- [完整入门教程](https://github.com/Jittor/jittor/blob/master/examples/notebooks/getting_started.md)：从张量到模型定义，再到真实数据。
+- [教程目录](https://github.com/Jittor/jittor/blob/master/examples/notebooks/README.md)：设备、数据、训练与进阶主题。
 - [API 参考](../api/index.md)：查找层、优化器和数据处理接口。
 - [Torch 兼容使用指南](../compatibility/torch.md)：使用 `loss.backward()` 和 `optimizer.step()` 风格的已有脚本。

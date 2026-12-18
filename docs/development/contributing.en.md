@@ -3,10 +3,10 @@
 [Section contents](index.en.md) · [中文](contributing.md)
 
 **The authoritative document for the contribution process is
-[`CONTRIBUTING.en.md`](https://github.com/Jittor/jittor/blob/2.0-refactor/CONTRIBUTING.en.md) at the repository root**:
+[`CONTRIBUTING.en.md`](https://github.com/Jittor/jittor/blob/master/CONTRIBUTING.en.md) at the repository root**:
 the development environment, repository structure, code style, test tiers, nox gates, and pull request
 requirements are all written there, and this page does not duplicate them. For the code of conduct see
-[`CODE_OF_CONDUCT.en.md`](https://github.com/Jittor/jittor/blob/2.0-refactor/CODE_OF_CONDUCT.en.md), and for roles and
+[`CODE_OF_CONDUCT.en.md`](https://github.com/Jittor/jittor/blob/master/CODE_OF_CONDUCT.en.md), and for roles and
 decision rules see
 [Governance rules](../project/community/governance.en.md).
 
@@ -37,7 +37,7 @@ maintainer, and review conditions; the format and required metadata are in
 [NPU defect and performance record templates](testing/npu-validation-templates.en.md).
 
 Two ways to write links: use relative paths between documents, and
-`https://github.com/Jittor/jittor/blob/2.0-refactor/<path>` for repository files outside `docs/`. Both are checked,
+`https://github.com/Jittor/jittor/blob/master/<path>` for repository files outside `docs/`. Both are checked,
 and **a relative path must not escape `docs/`** -- the Sphinx build does not include files outside `docs/`,
 so such a link is broken on the site.
 

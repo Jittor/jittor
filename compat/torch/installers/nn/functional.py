@@ -195,21 +195,20 @@ def _rms_norm(input, normalized_shape, weight=None, eps=None):
     fast = _try_single_round_rms_norm(input, normalized, weight, eps)
     if fast is not None:
         return fast
+    fast = _try_acl_rms_norm(input, normalized, weight, eps)
+    if fast is not None:
+        return fast
     if (name == "float32" and weight is not None
             and _dtype_to_str(weight.dtype) == "float32"
             and len(normalized) == 1
             and tuple(input.shape[-1:]) == normalized
-            and tuple(weight.shape) == normalized):
+            and tuple(weight.shape) == normalized
+            and not jt.flags.amp_reg):
         # The public native primitive owns backend selection and its gradient
         # fallback. Restrict this route to FP32: low-precision RMS contracts
         # differ in whether normalization is rounded before multiplying weight.
         return nn.rms_norm(input, weight, eps)
-    wide = "float32" if name in ("float16", "bfloat16") else name
-    x = input.cast(wide)
-    out = x * (1.0 / jt.sqrt((x * x).mean(dims, keepdims=True) + eps))
-    if weight is not None:
-        out = out * weight.cast(wide)
-    return out.cast(name)
+    return _rms_norm_portable_fp32(input, normalized, weight, eps)
 
 # Bit 2 of FastUnaryExtOp flags_arg (matches kFastUnaryUseOutputGrad in
 # backends/cuda/ops/elementwise/fast_unary_ext_op.cc). Passed ONLY for
@@ -332,6 +331,10 @@ def _selu(input, inplace=False):
     res = _BACKEND_UNARY_EXT(input, 33, 0.0, 0.0, flags)
     if res is not None:
         return _activation_result(input, res, inplace)
+    from jittor._runtime.dispatch import try_dispatch
+    fast = try_dispatch("nn.selu", input)
+    if fast is not None:
+        return _activation_result(input, fast, inplace)
     a = 1.6732632423543772848170429916717
     s = 1.0507009873554804934193349852946
     le_zero = input <= 0
@@ -351,6 +354,10 @@ def _hardtanh(input, min_val=-1.0, max_val=1.0, inplace=False):
         res = _BACKEND_UNARY_EXT(input, 30, float(min_val), float(max_val), 0)
         if res is not None:
             return _activation_result(input, res, inplace)
+        from jittor._runtime.dispatch import try_dispatch
+        fast = try_dispatch("nn.hardtanh", input, min_val=min_val, max_val=max_val)
+        if fast is not None:
+            return _activation_result(input, fast, inplace)
     if dtype == "bool" or dtype.startswith("complex"):
         raise NotImplementedError(f"hardtanh does not support {dtype} inputs")
     if "int" in dtype:
@@ -688,7 +695,7 @@ def _poisson_nll(input, target, log_input=True, full=False, size_average=None,
 from ...context import get_install_context
 from types import MappingProxyType
 from .loss_modules import CrossEntropyLoss, LOSS_CLASSES, PixelShuffle, PixelUnshuffle
-from .extra_api import _adapt_extra, _try_single_round_rms_norm
+from .extra_api import _adapt_extra, _rms_norm_portable_fp32, _try_acl_rms_norm, _try_single_round_rms_norm
 
 _JT_SOFTMAX = None
 

@@ -92,6 +92,8 @@ class flag_scope(_call_no_record_scope):
                     # snapshot to take before the write.
                     for k, v in jt_flags.items():
                         origin = getattr(flags, k)
+                        if not isinstance(origin, dict) and origin == v:
+                            return
                         flags_bk[k] = origin
                         if isinstance(origin, dict):
                             for ok, ov in origin.items():
@@ -102,6 +104,8 @@ class flag_scope(_call_no_record_scope):
                 originals = {key: getattr(flags, key) for key in jt_flags}
                 for k, v in jt_flags.items():
                     origin = originals[k]
+                    if not isinstance(origin, dict) and origin == v:
+                        continue
                     flags_bk[k] = origin
                     if isinstance(origin, dict):
                         for ok, ov in origin.items():

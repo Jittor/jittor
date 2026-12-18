@@ -750,4 +750,92 @@ extern "C" void jt_maxpool2x2_bwd_launch(
         return;
     }
 
+    Avgpool3dOpRunner::Avgpool3dOpRunner() : BaseOpRunner("Avgpool3d")
+    {
+        use_nchw = false;
+    }
+
+    void Avgpool3dOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        auto attr = dynamic_cast<PoolAttr *>(op_attr.get());
+        aclIntArray *kernel_size = aclCreateIntArray(attr->kernel_size.data(), 3);
+        aclIntArray *strides = aclCreateIntArray(attr->poolStrides.data(), 3);
+        aclIntArray *pads = aclCreateIntArray(attr->poolPads.data(), 3);
+        ScopedIntArrayGuard g_k{kernel_size};
+        ScopedIntArrayGuard g_s{strides};
+        ScopedIntArrayGuard g_p{pads};
+        ret = aclnnAvgPool3dGetWorkspaceSize(
+            inputTensors[0], kernel_size, strides, pads,
+            attr->poolCeil, attr->countIncludePad, attr->divisorOverride,
+            outputTensors[0], &workspaceSize, &executor);
+        launch(ret, aclnnAvgPool3d, true);
+    }
+
+    Avgpool3dBackwardOpRunner::Avgpool3dBackwardOpRunner() : BaseOpRunner("Avgpool3dBackward")
+    {
+        use_nchw = false;
+    }
+
+    void Avgpool3dBackwardOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        auto attr = dynamic_cast<PoolAttr *>(op_attr.get());
+        aclIntArray *kernel_size = aclCreateIntArray(attr->kernel_size.data(), 3);
+        aclIntArray *strides = aclCreateIntArray(attr->poolStrides.data(), 3);
+        aclIntArray *pads = aclCreateIntArray(attr->poolPads.data(), 3);
+        ScopedIntArrayGuard g_k{kernel_size};
+        ScopedIntArrayGuard g_s{strides};
+        ScopedIntArrayGuard g_p{pads};
+        ret = aclnnAvgPool3dBackwardGetWorkspaceSize(
+            inputTensors[0], inputTensors[1], kernel_size, strides, pads,
+            attr->poolCeil, attr->countIncludePad, attr->divisorOverride,
+            outputTensors[0], &workspaceSize, &executor);
+        launch(ret, aclnnAvgPool3dBackward, true);
+    }
+
+    Maxpool3dOpRunner::Maxpool3dOpRunner() : BaseOpRunner("Maxpool3d")
+    {
+        use_nchw = false;
+    }
+
+    void Maxpool3dOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        auto attr = dynamic_cast<PoolAttr *>(op_attr.get());
+        aclIntArray *kernel_size = aclCreateIntArray(attr->kernel_size.data(), 3);
+        aclIntArray *strides = aclCreateIntArray(attr->poolStrides.data(), 3);
+        aclIntArray *pads = aclCreateIntArray(attr->poolPads.data(), 3);
+        aclIntArray *dilations = aclCreateIntArray(attr->poolDilations.data(), 3);
+        ScopedIntArrayGuard g_k{kernel_size};
+        ScopedIntArrayGuard g_s{strides};
+        ScopedIntArrayGuard g_p{pads};
+        ScopedIntArrayGuard g_d{dilations};
+        ret = aclnnMaxPool3dWithArgmaxGetWorkspaceSize(
+            inputTensors[0], kernel_size, strides, pads, dilations,
+            attr->poolCeil, outputTensors[0], outputTensors[1],
+            &workspaceSize, &executor);
+        launch(ret, aclnnMaxPool3dWithArgmax, true);
+    }
+
+    Maxpool3dBackwardOpRunner::Maxpool3dBackwardOpRunner() : BaseOpRunner("Maxpool3dBackward")
+    {
+        use_nchw = false;
+    }
+
+    void Maxpool3dBackwardOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        auto attr = dynamic_cast<PoolAttr *>(op_attr.get());
+        aclIntArray *kernel_size = aclCreateIntArray(attr->kernel_size.data(), 3);
+        aclIntArray *strides = aclCreateIntArray(attr->poolStrides.data(), 3);
+        aclIntArray *pads = aclCreateIntArray(attr->poolPads.data(), 3);
+        aclIntArray *dilations = aclCreateIntArray(attr->poolDilations.data(), 3);
+        ScopedIntArrayGuard g_k{kernel_size};
+        ScopedIntArrayGuard g_s{strides};
+        ScopedIntArrayGuard g_p{pads};
+        ScopedIntArrayGuard g_d{dilations};
+        ret = aclnnMaxPool3dWithArgmaxBackwardGetWorkspaceSize(
+            inputTensors[0], inputTensors[1], inputTensors[2],
+            kernel_size, strides, pads, dilations,
+            attr->poolCeil, outputTensors[0], &workspaceSize, &executor);
+        launch(ret, aclnnMaxPool3dWithArgmaxBackward, true);
+    }
+
 }

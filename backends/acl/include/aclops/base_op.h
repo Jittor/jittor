@@ -93,6 +93,11 @@ namespace jittor
                     AclExecuteLauncher launcher,
                     bool synchronize = true);
 
+        // Zero output tensor `out_idx` asynchronously on `aclstream`. Uses
+        // aclnnInplaceZero for large non-complex buffers (>= 4096 B) and
+        // aclrtMemsetAsync with strict error checking otherwise.
+        void zeroOutput(size_t out_idx = 0);
+
         // Base run method with common operator lookup logic
         void run();
 

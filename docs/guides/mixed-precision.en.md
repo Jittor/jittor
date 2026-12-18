@@ -43,13 +43,13 @@ for p in model.parameters():
     p.assign(p.float16())
 
 opt = jt.optim.SGD(model.parameters(), lr=1e-3, momentum=0.9)
-scaler = jt.amp.GradScaler()          # bfloat16 训练时传 enabled=False
+scaler = jt.amp.GradScaler()          # pass enabled=False when training in bfloat16
 
 for x, y in data:
     loss = loss_fn(model(x), y)
-    opt.backward(scaler.scale(loss.float32()))   # 注意 .float32()，见下
-    scaler.step(opt)                  # 先 unscale，梯度非有限就跳过这一步
-    scaler.update()                   # 增长或回退 scale
+    opt.backward(scaler.scale(loss.float32()))   # note the .float32(), explained below
+    scaler.step(opt)                  # unscales first, and skips the step if a gradient is not finite
+    scaler.update()                   # grows or backs off the scale
 ```
 
 **`scale()` must be applied to a float32 loss.** Multiplication keeps the input's

@@ -278,6 +278,9 @@ def sign(x: jt.Var) -> jt.Var:
     res = _BACKEND_UNARY_EXT(x, 22, 0.0, 0.0, 0)
     if res is not None:
         return res
+    fast = try_dispatch("math.sign", x)
+    if fast is not None:
+        return fast
     one = jt.ones(x.shape)
     x = jt.ternary(x>0, one, x)
     return jt.ternary(x<0, -one, x)
@@ -507,7 +510,8 @@ def lt_swiglu_gate_up_train_cuda(x, w_gate, w_up):
 
 
 def _remember_silu_operand(x, output):
-    if int(x.placement_backend) == 1:
+    pb = int(x.placement_backend)
+    if pb == 1:
         if jt.flags.no_grad:
             if not x._storage_is_contiguous():
                 from jittor._runtime.step_capture import tracing
@@ -519,6 +523,15 @@ def _remember_silu_operand(x, output):
         elif (not jt.flags.amp_reg
               and _jittor_dtype_name(x.dtype) in ("float16", "bfloat16", "float32")
               and int(x.numel()) >= 65536):
+            output._jt_silu_operand = (
+                x, x.var_ptr, x._saved_storage_version(),
+                output.var_ptr, output._saved_storage_version(),
+            )
+    elif pb == 2:
+        if (not jt.flags.amp_reg
+                and _jittor_dtype_name(x.dtype) in ("float16", "bfloat16", "float32")
+                and (getattr(x, "_jt_chunk2_pair", None) is not None
+                     or not x._storage_is_contiguous())):
             output._jt_silu_operand = (
                 x, x.var_ptr, x._saved_storage_version(),
                 output.var_ptr, output._saved_storage_version(),
@@ -646,6 +659,9 @@ def prelu(x, weight):
         res = _BACKEND_PRELU(x, weight)
         if res is not None:
             return res
+        fast = try_dispatch("nn.prelu", x, weight)
+        if fast is not None:
+            return fast
     if isinstance(weight, jt.Var) and weight.numel() != 1:
         if x.ndim == 0:
             raise ValueError(
@@ -687,6 +703,9 @@ def hardswish(x):
     res = _BACKEND_UNARY_EXT(x, 28, 0.0, 0.0, 0)
     if res is not None:
         return res
+    fast = try_dispatch("nn.hardswish", x)
+    if fast is not None:
+        return fast
     if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16"):
         return _hard_activation_low_precision(x, swish=True)
     if _CUDA_EAGER_UNARY is not None:
@@ -709,6 +728,9 @@ def hardsigmoid(x):
     res = _BACKEND_UNARY_EXT(x, 29, 0.0, 0.0, 0)
     if res is not None:
         return res
+    fast = try_dispatch("nn.hardsigmoid", x)
+    if fast is not None:
+        return fast
     if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16"):
         return _hard_activation_low_precision(x, swish=False)
     if _CUDA_EAGER_UNARY is not None:

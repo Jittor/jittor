@@ -297,6 +297,9 @@ def _supports_rotary_embedding_acl(
     return True
 
 
+_ACL_ROPE_CS_CACHE = [None]
+
+
 @optional_kernel("nn.rotary_embedding.packed_acl", "acl",
                  supports=_supports_rotary_embedding_acl)
 def _rotary_embedding_acl(
@@ -304,53 +307,56 @@ def _rotary_embedding_acl(
         head_size, is_neox, rotary_dim):
 
     token_count = int(positions.numel())
-    flat_positions = positions.reshape((token_count,))
-    cache_width = int(cos_sin_cache.shape[-1])
-    cache = None
-    acl_embedding = _backend_hooks.acl_embedding
-    if acl_embedding is not None:
-        cache = acl_embedding(flat_positions, cos_sin_cache)
-    if cache is None:
-        cache_index = flat_positions.reshape((token_count, 1)).broadcast(
-            (token_count, cache_width))
-        cache = jt.gather(cos_sin_cache, 0, cache_index)
-    half = rotary_dim // 2
-    expanded = None
-    expand_backend = _backend_hooks.acl_expand_rotary_cache
-    if expand_backend is not None:
-        expanded = expand_backend(cache, rotary_dim)
-    if expanded is None:
-        split_sizes = [half, rotary_dim - half]
-        if cache_width > rotary_dim:
-            split_sizes.append(cache_width - rotary_dim)
-        cos_half, sin_half = cache.split(split_sizes, dim=-1)[:2]
-        cos = jt.concat((cos_half, cos_half), dim=-1)
-        sin = jt.concat((sin_half, sin_half), dim=-1)
+    pos_ver = positions._autograd_version() if hasattr(positions, "_autograd_version") else -1
+    csc_ver = cos_sin_cache._autograd_version() if hasattr(cos_sin_cache, "_autograd_version") else -1
+    hit = _ACL_ROPE_CS_CACHE[0]
+    if (hit is not None and hit[0] is positions and hit[1] is cos_sin_cache
+            and hit[2] == pos_ver and hit[3] == csc_ver
+            and hit[4] == (token_count, rotary_dim)):
+        cos_bsnd, sin_bsnd = hit[5], hit[6]
     else:
-        cos, sin = expanded
-    cos = cos.reshape((1, 1, token_count, rotary_dim))
-    sin = sin.reshape((1, 1, token_count, rotary_dim))
+        flat_positions = positions.reshape((token_count,))
+        cache_width = int(cos_sin_cache.shape[-1])
+        cache = None
+        acl_embedding = _backend_hooks.acl_embedding
+        if acl_embedding is not None:
+            cache = acl_embedding(flat_positions, cos_sin_cache)
+        if cache is None:
+            cache_index = flat_positions.reshape((token_count, 1)).broadcast(
+                (token_count, cache_width))
+            cache = jt.gather(cos_sin_cache, 0, cache_index)
+        half = rotary_dim // 2
+        expanded = None
+        expand_backend = _backend_hooks.acl_expand_rotary_cache
+        if expand_backend is not None:
+            expanded = expand_backend(cache, rotary_dim)
+        if expanded is None:
+            split_sizes = [half, rotary_dim - half]
+            if cache_width > rotary_dim:
+                split_sizes.append(cache_width - rotary_dim)
+            cos_half, sin_half = cache.split(split_sizes, dim=-1)[:2]
+            cos = jt.concat((cos_half, cos_half), dim=-1)
+            sin = jt.concat((sin_half, sin_half), dim=-1)
+        else:
+            cos, sin = expanded
+        cos_bsnd = cos.reshape((1, token_count, 1, rotary_dim))
+        sin_bsnd = sin.reshape((1, token_count, 1, rotary_dim))
+        _ACL_ROPE_CS_CACHE[0] = (positions, cos_sin_cache, pos_ver, csc_ver,
+                                 (token_count, rotary_dim), cos_bsnd, sin_bsnd)
 
-    def to_bnsd(packed):
-        heads = int(packed.shape[-1]) // head_size
-        if token_count == 1:
-            return packed.reshape((1, heads, 1, head_size))
-        value = packed.reshape((token_count, heads, head_size))
-        return value.transpose(0, 1).reshape((1, heads, token_count, head_size))
+    from jittor.backends.acl.kernels.ops.rope_op import RotaryPositionEmbeddingACL
+    q_heads = int(query.shape[-1]) // head_size
+    k_heads = int(key.shape[-1]) // head_size
+    q_bsnd = query.reshape((1, token_count, q_heads, head_size))
+    k_bsnd = key.reshape((1, token_count, k_heads, head_size))
+    rope = RotaryPositionEmbeddingACL(mode=0)
+    if rotary_dim == head_size:
+        q_out = rope(q_bsnd, cos_bsnd, sin_bsnd).reshape(query.shape)
+        k_out = rope(k_bsnd, cos_bsnd, sin_bsnd).reshape(key.shape)
+    else:
+        q_rot = rope(q_bsnd[..., :rotary_dim].contiguous(), cos_bsnd, sin_bsnd)
+        k_rot = rope(k_bsnd[..., :rotary_dim].contiguous(), cos_bsnd, sin_bsnd)
+        q_out = jt.concat((q_rot, q_bsnd[..., rotary_dim:]), dim=-1).reshape(query.shape)
+        k_out = jt.concat((k_rot, k_bsnd[..., rotary_dim:]), dim=-1).reshape(key.shape)
 
-    query_bnsd = to_bnsd(query)
-    key_bnsd = to_bnsd(key)
-    query_bnsd, key_bnsd = jt.nn.rotary_emb(
-        query_bnsd, key_bnsd, freq_cos=cos, freq_sin=sin)
-
-    def from_bnsd(value, shape):
-        heads = int(value.shape[1])
-        if token_count == 1:
-            return value.reshape(shape)
-        return value.reshape((heads, token_count, head_size)).transpose(
-            0, 1).reshape(shape)
-
-    return _stop_grad_outputs((
-        from_bnsd(query_bnsd, query.shape),
-        from_bnsd(key_bnsd, key.shape),
-    ))
+    return _stop_grad_outputs((q_out, k_out))

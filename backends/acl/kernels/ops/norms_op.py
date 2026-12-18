@@ -13,20 +13,25 @@ from .._soc import soc_name
 
 
 class BatchNormACL:
-    def __init__(self, eps=1e-5, momentum=0.1, is_train=False):
+    def __init__(self, eps=1e-5, momentum=0.1, is_train=False, return_stats=False):
         self.eps = float(eps)
         self.momentum = float(momentum)
         self.is_train = bool(is_train)
+        self.return_stats = bool(return_stats)
 
     def __call__(self, x, weight, bias, running_mean, running_var):
         channels = int(x.shape[1])
+        stat_dtype = weight.dtype
         program = _batchnorm_program(self.is_train, self.momentum, self.eps)
-        return acl_emit(
+        outputs = acl_emit(
             program,
             [x, weight, bias, running_mean, running_var],
-            [x.dtype] * 3,
+            [x.dtype, stat_dtype, stat_dtype],
             [x.shape, (channels,), (channels,)],
-        )[0]
+        )
+        if self.return_stats:
+            return outputs[0], outputs[1], outputs[2]
+        return outputs[0]
 
 
 _ORIG_ACL_EMIT = acl_emit
@@ -190,6 +195,17 @@ class GroupNormACL:
 
 
 class RmsNormACL(jt.Function):
+    @staticmethod
+    def _fast_call(x, weight, eps):
+        reduced_shape = list(x.shape[:-1]) + [1]
+        program = _rmsnorm_program(eps)
+        return acl_emit(
+            program,
+            [x, weight],
+            [x.dtype, "float32"],
+            [x.shape, reduced_shape],
+        )[0]
+
     def execute(self, x, weight, eps):
         self.input = x
         self.weight = weight
@@ -261,9 +277,9 @@ class GroupedAddRmsNormACL:
             jt.empty(reduced_shape, "float32"),
         ]
         program = _grouped_norm_program(
-            "GroupedAddRmsNorm", eps,
+            "GroupedAddRmsNormFused", eps,
             lambda: [
-                '\n// aclop\nBinaryOpRunner add_op;\nadd_op.name = "Add";\nadd_op.add(in0, true);\nadd_op.add(in1, true);\nadd_op.add(out1, false);\nadd_op.jt_name = "grouped_add_rms_norm";\nadd_op.run();\n\nRmsNormOpRunner norm_op;\nnorm_op.add(out1, true);\nnorm_op.add(in2, true);\nnorm_op.add(out0, false);\nnorm_op.add(out2, false);\nnorm_op.jt_name = "grouped_add_rms_norm";\n',
+                '\n// aclop\nRmsNormOpRunner norm_op;\nnorm_op.add(in0, true);\nnorm_op.add(in1, true);\nnorm_op.add(in2, true);\nnorm_op.add(out0, false);\nnorm_op.add(out1, false);\nnorm_op.add(out2, false);\nnorm_op.jt_name = "grouped_add_rms_norm";\n',
                 'apply_acl_code_attributes(norm_op, data, "acl_payload.norm.", "RmsNorm");\n',
                 "\nnorm_op.run();\n",
             ],
@@ -278,19 +294,18 @@ class GroupedBFloat16RmsNormACL:
         reduced_shape = list(x.shape[:-1]) + [1]
         outputs = [
             jt.empty(x.shape, x.dtype),
-            jt.empty(x.shape, x.dtype),
             jt.empty(reduced_shape, "float32"),
         ]
         program = _grouped_norm_program(
-            "GroupedBFloat16RmsNorm", eps,
+            "GroupedBFloat16RmsNormDirect", eps,
             lambda: [
-                '\n// aclop\nRmsNormOpRunner norm_op;\nnorm_op.add(in0, true);\nnorm_op.add(in1, true);\nnorm_op.add(out1, false);\nnorm_op.add(out2, false);\nnorm_op.jt_name = "grouped_bfloat16_rms_norm";\n',
+                '\n// aclop\nRmsNormOpRunner norm_op;\nnorm_op.add(in0, true);\nnorm_op.add(in1, true);\nnorm_op.add(out0, false);\nnorm_op.add(out1, false);\nnorm_op.jt_name = "grouped_bfloat16_rms_norm";\n',
                 'apply_acl_code_attributes(norm_op, data, "acl_payload.norm.", "RmsNorm");\n',
-                '\nnorm_op.run();\n\nBinaryOpRunner multiply_op;\nmultiply_op.name = "Mul";\nmultiply_op.add(in2, true);\nmultiply_op.add(out1, true);\nmultiply_op.add(out0, false);\nmultiply_op.jt_name = "grouped_bfloat16_rms_norm";\nmultiply_op.run();\n',
+                "\nnorm_op.run();\n",
             ],
             {"norm": ("RmsNorm", {"eps": eps})},
         )
-        return acl_emit(program, [x, unit_weight, weight], outputs=outputs)[0]
+        return acl_emit(program, [x, weight], outputs=outputs)[0]
 
 
 class GroupedDualBFloat16RmsNormACL:
@@ -300,25 +315,23 @@ class GroupedDualBFloat16RmsNormACL:
         outputs = [
             jt.empty(first.shape, first.dtype),
             jt.empty(second.shape, second.dtype),
-            jt.empty(first.shape, first.dtype),
-            jt.empty(second.shape, second.dtype),
             jt.empty(first_rstd_shape, "float32"),
             jt.empty(second_rstd_shape, "float32"),
         ]
         program = _grouped_norm_program(
-            "GroupedDualBFloat16RmsNorm", eps,
+            "GroupedDualBFloat16RmsNormDirect", eps,
             lambda: [
-                '\n// aclop\nRmsNormOpRunner first_norm;\nfirst_norm.add(in0, true);\nfirst_norm.add(in2, true);\nfirst_norm.add(out2, false);\nfirst_norm.add(out4, false);\nfirst_norm.jt_name = "grouped_dual_bfloat16_rms_norm";\n',
+                '\n// aclop\nRmsNormOpRunner first_norm;\nfirst_norm.add(in0, true);\nfirst_norm.add(in2, true);\nfirst_norm.add(out0, false);\nfirst_norm.add(out2, false);\nfirst_norm.jt_name = "grouped_dual_bfloat16_rms_norm";\n',
                 'apply_acl_code_attributes(first_norm, data, "acl_payload.first_norm.", "RmsNorm");\n',
-                '\nfirst_norm.run();\n\nBinaryOpRunner first_multiply;\nfirst_multiply.name = "Mul";\nfirst_multiply.add(in4, true);\nfirst_multiply.add(out2, true);\nfirst_multiply.add(out0, false);\nfirst_multiply.jt_name = "grouped_dual_bfloat16_rms_norm";\nfirst_multiply.run();\n\nRmsNormOpRunner second_norm;\nsecond_norm.add(in1, true);\nsecond_norm.add(in3, true);\nsecond_norm.add(out3, false);\nsecond_norm.add(out5, false);\nsecond_norm.jt_name = "grouped_dual_bfloat16_rms_norm";\n',
+                '\nfirst_norm.run();\n\nRmsNormOpRunner second_norm;\nsecond_norm.add(in1, true);\nsecond_norm.add(in3, true);\nsecond_norm.add(out1, false);\nsecond_norm.add(out3, false);\nsecond_norm.jt_name = "grouped_dual_bfloat16_rms_norm";\n',
                 'apply_acl_code_attributes(second_norm, data, "acl_payload.second_norm.", "RmsNorm");\n',
-                '\nsecond_norm.run();\n\nBinaryOpRunner second_multiply;\nsecond_multiply.name = "Mul";\nsecond_multiply.add(in5, true);\nsecond_multiply.add(out3, true);\nsecond_multiply.add(out1, false);\nsecond_multiply.jt_name = "grouped_dual_bfloat16_rms_norm";\nsecond_multiply.run();\n',
+                "\nsecond_norm.run();\n",
             ],
             {"first_norm": ("RmsNorm", {"eps": eps}), "second_norm": ("RmsNorm", {"eps": eps})},
         )
         result = acl_emit(
             program,
-            [first, second, first_unit, second_unit, first_weight, second_weight],
+            [first, second, first_weight, second_weight],
             outputs=outputs,
         )
         return result[0], result[1]
@@ -329,6 +342,20 @@ _BATCHNORM_GRAD_SRC = "\n            // aclop\n            BatchNormBackwardOpRu
 _LAYERNORM_GRAD_SRC = "\n            // aclop\n            LayerNormBackwardOpRunner op;\n            op.add(dout, true);\n            op.add(in0, true);\n            op.add(pout1, true);\n            op.add(pout2, true);\n            op.add(in1, true);\n            op.add(in2, true);\n            op.add(out0, false);\n            op.add(out1, false);\n            op.add(out2, false);\n            \n            op.run();\n            "
 
 _GROUPNORM_GRAD_SRC = "\n            // aclop\n            GroupNormBackwardOpRunner op;\n            op.add(dout, true);\n            op.add(in0, true);\n            op.add(pout1, true);\n            op.add(pout2, true);\n            op.add(in1, true);\n            op.add(out0, false);\n            op.add(out1, false);\n            op.add(out2, false);\n            \n            op.run();\n            "
+
+_RMSNORM_GRAD_SRC = (
+    "\n            // aclop\n"
+    "            RmsNormGradOpRunner op;\n"
+    "            op.add(dout, true);\n"
+    "            op.add(in0, true);\n"
+    "            op.add(pout1, true);\n"
+    "            op.add(in1, true);\n"
+    "            op.add(out0, false);\n"
+    "            op.add(out1, false);\n"
+    "            op.jt_name = \"rmsnormgrad\";\n"
+    "            op.run();\n"
+    "            "
+)
 
 #: A normalisation's whole program follows from its hyper-parameters, and a
 #: layer keeps those for its lifetime: one entry serves every step.
@@ -345,6 +372,7 @@ def _batchnorm_program(is_train, momentum, eps):
             5,
             3,
             attributes=attributes,
+            extra_data={"multi_grad_read_outputs_mask": 6},
             multi_grad_input_count=3,
             multi_grad_src=_BATCHNORM_GRAD_SRC,
             multi_grad_attributes=attributes,
@@ -388,6 +416,26 @@ def _groupnorm_program(batch, channels, spatial_size, groups, eps):
             attributes=attributes,
             multi_grad_src=_GROUPNORM_GRAD_SRC,
             multi_grad_attributes=attributes,
+        )
+        _NORM_PROGRAMS[key] = program
+    return program
+
+
+def _rmsnorm_program(eps):
+    eps_f = float(eps)
+    key = ("RmsNorm", scalar_key(eps_f))
+    program = _NORM_PROGRAMS.get(key)
+    if program is None:
+        program = acl_program(
+            "RmsNorm",
+            2,
+            2,
+            attributes={"eps": eps_f},
+            extra_data={
+                "multi_grad_read_inputs_mask": 3,
+                "multi_grad_read_outputs_mask": 2,
+            },
+            multi_grad_src=_RMSNORM_GRAD_SRC,
         )
         _NORM_PROGRAMS[key] = program
     return program

@@ -91,6 +91,14 @@ def _pool3d(x, *, ceil_mode, count_include_pad, kernel_size, op, padding, return
         )
     use_code_op = op in ['maximum', 'minimum']
 
+    if op == "maximum" and d > 0 and h > 0 and w > 0:
+        from ...._runtime.dispatch import try_dispatch
+        fast = try_dispatch(
+            "nn.max_pool3d", x, tuple(kernel_size), tuple(stride),
+            tuple(padding), (1, 1, 1), bool(return_indices), bool(ceil_mode),
+        )
+        if fast is not None:
+            return fast
     if use_code_op and _state.pool_use_code_op:
         if op == "maximum" and d > 0 and h > 0 and w > 0:
             res = _BACKEND_MAX_POOL(

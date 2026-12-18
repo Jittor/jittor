@@ -7,7 +7,7 @@ Prerequisite: a source checkout and the [test system](test-system.en.md) process
 ## Test categories and markers
 
 Markers are registered in
-[`pyproject.toml`](https://github.com/Jittor/jittor/blob/2.0-refactor/pyproject.toml):
+[`pyproject.toml`](https://github.com/Jittor/jittor/blob/master/pyproject.toml):
 
 | Marker | Contract |
 | --- | --- |
@@ -40,7 +40,7 @@ Native GPT forward/gradient probes live in `tools/probes/acl/` and require expli
 
 ## Maintainer probes
 
-[`tools/probes/`](https://github.com/Jittor/jittor/blob/2.0-refactor/tools/README.md) contains **scans**,
+[`tools/probes/`](https://github.com/Jittor/jittor/blob/master/tools/README.md) contains **scans**,
 not tests: they do not assert a property and turn red, but put two things that should be equal
 side by side and print every discrepancy for a human to judge. Their output is the evidence cited
 by issue-ledger entries, so they **do not enter the gates** and are run by maintainers on demand.

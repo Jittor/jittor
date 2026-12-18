@@ -343,14 +343,58 @@ namespace jittor
     {
         aclScalar *other = nullptr;
         bool use_mul_recip = false;
-        if (scalar_dtype == ns_float32)
+        if (scalar_dtype == ns_float32 || scalar_dtype == ns_float16 || scalar_dtype == ns_bfloat16)
         {
             float val = 0.0f;
-            std::memcpy(&val, scalar_bytes, sizeof(val));
+            if (scalar_dtype == ns_float32)
+            {
+                std::memcpy(&val, scalar_bytes, sizeof(val));
+            }
+            else if (scalar_dtype == ns_float16)
+            {
+                uint16_t h = 0;
+                std::memcpy(&h, scalar_bytes, sizeof(h));
+                uint32_t sign = uint32_t(h & 0x8000u) << 16;
+                uint32_t exp = (h >> 10) & 0x1fu;
+                uint32_t mant = h & 0x3ffu;
+                uint32_t fbits = 0;
+                if (exp == 0)
+                {
+                    if (mant != 0)
+                    {
+                        exp = 127 - 14;
+                        while ((mant & 0x400u) == 0) { mant <<= 1; --exp; }
+                        mant &= 0x3ffu;
+                        fbits = sign | (exp << 23) | (mant << 13);
+                    }
+                    else
+                    {
+                        fbits = sign;
+                    }
+                }
+                else if (exp == 31)
+                {
+                    fbits = sign | 0x7f800000u | (mant << 13);
+                }
+                else
+                {
+                    fbits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+                }
+                std::memcpy(&val, &fbits, sizeof(val));
+            }
+            else
+            {
+                uint16_t bf = 0;
+                std::memcpy(&bf, scalar_bytes, sizeof(bf));
+                uint32_t fbits = uint32_t(bf) << 16;
+                std::memcpy(&val, &fbits, sizeof(val));
+            }
             if (op_ns == ns_divide)
             {
                 float inv = 0.0f;
-                if (exact_pow2_recip_f32(val, inv))
+                if (exact_pow2_recip_f32(val, inv)
+                    && (scalar_dtype != ns_float16
+                        || (std::fabs(inv) >= 1e-4f && std::fabs(inv) <= 32768.0f)))
                 {
                     val = inv;
                     use_mul_recip = true;
@@ -380,7 +424,8 @@ namespace jittor
         {
             aclScalar *alpha = nullptr;
             const aclDataType dt = get_dtype(in_[0]->dtype());
-            if (dt == ACL_FLOAT) alpha = getUnitScalar<float, ACL_FLOAT>();
+            if (dt == ACL_FLOAT || dt == ACL_BF16) alpha = getUnitScalar<float, ACL_FLOAT>();
+            else if (dt == ACL_FLOAT16) alpha = getUnitScalar<Float16Unit, ACL_FLOAT16>();
             else if (dt == ACL_INT32) alpha = getUnitScalar<int, ACL_INT32>();
             else if (dt == ACL_INT64) alpha = getUnitScalar<int64_t, ACL_INT64>();
             else LOGf << "BinaryScalarOpRunner: unsupported add/sub dtype " << in_[0]->dtype();
@@ -388,6 +433,11 @@ namespace jittor
             {
                 ret = aclnnAddsGetWorkspaceSize(inputTensors[0], other, alpha, outputTensors[0], &workspaceSize, &executor);
                 launch(ret, aclnnAdds, true);
+            }
+            else if (reverse_scalar)
+            {
+                ret = aclnnRsubsGetWorkspaceSize(inputTensors[0], other, alpha, outputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnRsubs, true);
             }
             else
             {
@@ -404,6 +454,11 @@ namespace jittor
         {
             ret = aclnnDivsGetWorkspaceSize(inputTensors[0], other, outputTensors[0], &workspaceSize, &executor);
             launch(ret, aclnnDivs, true);
+        }
+        else if (op_ns == ns_mod && !reverse_scalar)
+        {
+            ret = aclnnRemainderTensorScalarGetWorkspaceSize(inputTensors[0], other, outputTensors[0], &workspaceSize, &executor);
+            launch(ret, aclnnRemainderTensorScalar, true);
         }
         else if (op_ns == ns_less)
         {

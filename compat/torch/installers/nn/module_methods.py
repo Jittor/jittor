@@ -146,31 +146,64 @@ def _prefer_forward(cls):
     return result
 
 
-def _acl_bfloat16_rms_norm(value, weight, epsilon):
-    """ACL's bfloat16 RMS norm, in PyTorch's operand order, or None."""
+_ACL_WEIGHTLESS_RMS_UNITS = {}
+
+
+def _acl_weightless_rms_norm(value, epsilon):
+    import math as _math
+    from numbers import Real as _Real
     if not (
         getattr(jt.compiler, "has_acl", 0)
         and getattr(jt.flags, "use_acl", 0)
         and jt.flags.use_cuda
+        and isinstance(value, jt.Var)
+        and value.ndim >= 1
+        and isinstance(epsilon, _Real)
+        and not isinstance(epsilon, bool)
+        and _math.isfinite(float(epsilon))
+        and float(epsilon) > 0.0
+    ):
+        return None
+    dtype_name = _jittor_dtype_name(value.dtype)
+    if dtype_name not in ("float16", "bfloat16", "float32"):
+        return None
+    width = int(value.shape[-1])
+    if width <= 0:
+        return None
+    from jittor._core.var import device_scope_like
+    from jittor._runtime.dispatch import dispatch_context, try_dispatch
+    if dispatch_context((value,)).backend != "acl":
+        return None
+    dev_id = getattr(value, "device_id", -1)
+    if dev_id < 0:
+        dev_id = int(jt.core.current_device())
+    key = (dev_id, width, dtype_name)
+    unit = _ACL_WEIGHTLESS_RMS_UNITS.get(key)
+    if unit is None:
+        with device_scope_like(value, prefer_reference=True):
+            unit = jt.ones((width,), dtype=dtype_name)
+            unit.stop_grad()
+        _ACL_WEIGHTLESS_RMS_UNITS[key] = unit
+    op_name = "nn.rms_norm.inference" if jt.flags.no_grad else "nn.rms_norm.training"
+    return try_dispatch(op_name, value, unit, float(epsilon))
+
+
+def _acl_bfloat16_rms_norm(value, weight, epsilon):
+    """ACL's bfloat16 RMS norm (direct fused kernel on 910B, split fallback if needed)."""
+    if not (
+        jt.compiler.has_acl
+        and jt.flags.use_cuda
+        and jt.flags.use_acl
         and _jittor_dtype_name(value.dtype) == "bfloat16"
         and _jittor_dtype_name(weight.dtype) == "bfloat16"
     ):
         return None
-    unit_weight = getattr(weight, "_torch_acl_rms_norm_unit_weight", None)
-    if unit_weight is None or tuple(unit_weight.shape) != tuple(weight.shape):
-        unit_weight = jt.ones(weight.shape, dtype="bfloat16")
-        unit_weight.stop_grad()
-        weight._torch_acl_rms_norm_unit_weight = unit_weight
-    grouped = _backend_hooks.acl_grouped_bfloat16_rms_norm
-    if grouped is not None:
-        result = grouped(value, unit_weight, weight, epsilon)
-        if result is not None:
-            return result
-    backend = _backend_hooks.rms_norm_cuda or _rms_norm_cuda
-    normalized = backend(value, unit_weight, epsilon)
-    if normalized is None:
-        return None
-    return weight * normalized
+    backend = (
+        (_backend_hooks.rms_norm_cuda or _rms_norm_cuda)
+        if jt.flags.no_grad
+        else (_backend_hooks.rms_norm_training_cuda or _backend_hooks.rms_norm_cuda or _rms_norm_cuda)
+    )
+    return backend(value, weight, epsilon)
 
 
 def _standard_rms_norm(self, args, kwargs):
@@ -215,13 +248,15 @@ def _standard_rms_norm(self, args, kwargs):
     epsilon = self.__dict__["eps"] if (is_diffusers_rms or is_gemma4_rms) else self.__dict__["variance_epsilon"]
     if is_gemma4_rms:
         if getattr(self, "with_scale", False) is False:
-            return _rms_norm_weightless_cuda(value, epsilon)
+            fast = _rms_norm_weightless_cuda(value, epsilon)
+            return fast if fast is not None else _acl_weightless_rms_norm(value, epsilon)
         weight = getattr(self, "weight", None)
         if not isinstance(weight, jt.Var):
             return None
         return _rms_norm_single_round_cuda(value, weight, epsilon)
     if is_diffusers_rms and getattr(self, "elementwise_affine", False) is False:
-        return _rms_norm_weightless_cuda(value, epsilon)
+        fast = _rms_norm_weightless_cuda(value, epsilon)
+        return fast if fast is not None else _acl_weightless_rms_norm(value, epsilon)
     weight = getattr(self, "weight", None)
     if not isinstance(weight, jt.Var):
         return None
@@ -1041,6 +1076,9 @@ def _set_is_train(self, mode):
             swallowed("torch/installers/nn.py _set_is_train: m.is_train = mode", exc)
 
 
+from jittor._core import module as _core_module
+
+
 def _train(self, mode=True):
     """Torch's ``train(mode)``, recursing through each child's own ``train``."""
     # torch semantics: set this module's flag, then recurse into DIRECT
@@ -1498,6 +1536,38 @@ def _module_half(self):
 # torch), so a real reset is required. The prior no-op left grads silently
 # accumulating across steps. Clear only this module's parameters; an
 # optimizer can also own parameters belonging to other modules.
+import weakref as _weakref
+_ZERO_GRAD_PARAM_CACHE = _weakref.WeakKeyDictionary()
+if hasattr(_core_module, "_EPOCH_CLEAR_CALLBACKS"):
+    _core_module._EPOCH_CLEAR_CALLBACKS.append(_ZERO_GRAD_PARAM_CACHE.clear)
+
+
+def _zero_grad_fast_params(self):
+    """Return cached deduplicated parameter tuple for default ``parameters()`` when tree is static."""
+    epoch_key = (_core_module._TRAIN_TREE_EPOCH, _core_module._VAR_TREE_EPOCH)
+    cached = _ZERO_GRAD_PARAM_CACHE.get(self)
+    if cached is not None and cached[0] == epoch_key:
+        return cached[1], epoch_key
+    # Check if every module in the cached walk uses default _var_attrs / _var_roles
+    # (otherwise dynamic custom parameter mappings must be re-walked every call).
+    walk_all = _core_module._walk_cached_tuple(self)
+    if walk_all is None:
+        return None, epoch_key
+    default_va = _core_module.Module._var_attrs
+    default_vr = _core_module.Module._var_roles
+    for _, mod in walk_all:
+        if (type(mod)._var_attrs is not default_va
+                or type(mod)._var_roles is not default_vr
+                or mod.__dict__.get("_torch_parameter_mapping_override") is not None):
+            return None, epoch_key
+    params = tuple(p for _, p in self._iter_named_vars("parameters", True))
+    if params:
+        _register_leaf_params(params)
+    if (_core_module._TRAIN_TREE_EPOCH, _core_module._VAR_TREE_EPOCH) == epoch_key:
+        _ZERO_GRAD_PARAM_CACHE[self] = (epoch_key, params)
+    return params, epoch_key
+
+
 def _zero_grad(self, set_to_none=True):
     """Torch's ``zero_grad``: a real reset, honoring ``set_to_none``.
 
@@ -1510,33 +1580,74 @@ def _zero_grad(self, set_to_none=True):
     try:
         parameters = self.parameters
         original, code, defaults = _ZERO_GRAD_PARAMETERS
-        if (set_to_none is True and type(parameters) is _types.MethodType
+        if (type(parameters) is _types.MethodType
                 and parameters.__self__ is self and parameters.__func__ is original
                 and original.__code__ is code and original.__defaults__ is defaults):
-            # Use the same native walk as list(parameters()) only for stock
-            # gradient slots. A user setter can change the remaining tree.
-            from ...optimizer_adam import _clear_module_grad_slots, _grad_slot_protocol_intact
-            from ...context import get_install_context
-            frontend = get_install_context(jt).target_namespace
-            if _grad_slot_protocol_intact(frontend, check_grad_setter=True):
-                view = parameters()
-                canonical = (frontend.Tensor, frontend.nn.Parameter)
-                if (view._try_fast_materialize()
-                        and all(type(p) in canonical for p in view._items)
-                        and _clear_module_grad_slots(view._items)):
+            fast_params, epoch_key = _zero_grad_fast_params(self)
+            if set_to_none is True:
+                # Use the native C++ slot clearer for stock gradient slots;
+                # prefer the epoch-cached parameter list when valid, else fall
+                # back to parameters()._try_fast_materialize().
+                from ...optimizer_adam import _clear_module_grad_slots, _grad_slot_protocol_intact
+                from ...context import get_install_context
+                frontend = get_install_context(jt).target_namespace
+                if _grad_slot_protocol_intact(frontend, check_grad_setter=True):
+                    canonical = (frontend.Tensor, frontend.nn.Parameter)
+                    if fast_params is not None:
+                        if (all(type(p) in canonical for p in fast_params)
+                                and _clear_module_grad_slots(fast_params)):
+                            return None
+                    else:
+                        view = parameters()
+                        if (view._try_fast_materialize()
+                                and all(type(p) in canonical for p in view._items)
+                                and _clear_module_grad_slots(view._items)):
+                            return None
+                if fast_params is not None:
+                    ep_t, ep_v = epoch_key
+                    for p in fast_params:
+                        grad = getattr(p, "_torch_grad", None)
+                        if grad is not None:
+                            p.grad = None
+                        if _core_module._TRAIN_TREE_EPOCH != ep_t or _core_module._VAR_TREE_EPOCH != ep_v:
+                            # Tree mutated during grad clearing: finish via live walk.
+                            for _, lp in self._iter_named_vars("parameters", True):
+                                _register_leaf_params((lp,))
+                                if getattr(lp, "_torch_grad", None) is not None:
+                                    lp.grad = None
+                            break
                     return None
-            # This internal one-shot consumer needs neither indexing nor a
-            # second parameter generator. Keep the same current walk, leaf
-            # publication, per-parameter setter and temporary holder lifetime
-            # as the public parameter view, including changes during clearing.
-            holders = []
-            for _, p in self._iter_named_vars("parameters", True):
-                _register_leaf_params((p,))
-                holders.append(p)
-                grad = getattr(p, "_torch_grad", None)
-                if grad is not None:
-                    p.grad = None
-            return None
+                holders = []
+                for _, p in self._iter_named_vars("parameters", True):
+                    _register_leaf_params((p,))
+                    holders.append(p)
+                    grad = getattr(p, "_torch_grad", None)
+                    if grad is not None:
+                        p.grad = None
+                return None
+            if fast_params is not None:
+                if set_to_none:
+                    ep_t, ep_v = epoch_key
+                    for p in fast_params:
+                        grad = getattr(p, "_torch_grad", None)
+                        if grad is not None:
+                            p.grad = None
+                        if _core_module._TRAIN_TREE_EPOCH != ep_t or _core_module._VAR_TREE_EPOCH != ep_v:
+                            for _, lp in self._iter_named_vars("parameters", True):
+                                _register_leaf_params((lp,))
+                                if getattr(lp, "_torch_grad", None) is not None:
+                                    lp.grad = None
+                            break
+                    return None
+                pending = []
+                for p in fast_params:
+                    grad = getattr(p, "_torch_grad", None)
+                    if grad is not None:
+                        pending.append(grad)
+                if pending:
+                    from ..tensor.method_api import _api_zero_batch
+                    _api_zero_batch(pending)
+                return None
         pending = []
         for p in parameters():
             grad = getattr(p, "_torch_grad", None)
@@ -1689,6 +1800,8 @@ def _register_parameter(self, name, param):
     self.__dict__.setdefault("_non_parameter_names", set()).discard(name)
     self.__dict__.setdefault("_buffer_names", set()).discard(name)
     self.__dict__.setdefault("_non_persistent_buffer_names", set()).discard(name)
+    self.__dict__.pop("_jt_var_names", None)
+    _core_module._bump_var_epoch()
     object.__setattr__(self, name, param)
 
 

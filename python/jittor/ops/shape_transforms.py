@@ -139,6 +139,12 @@ def chunk(x, chunks, dim=0):
         # ceil(l/chunks) per chunk, last may be shorter -- matches torch.chunk.
         # NB: iterate by start offset, not `range(chunks-1)`; the latter left `i`
         # unbound (UnboundLocalError) for chunks==1 (e.g. single-GPU dispatch).
+        if (chunks >= 3 and dim == ndim - 1 and l > 0 and (l % chunks) == 0
+                and getattr(x, "placement_backend", 0) in (2, -1)):
+            from jittor._runtime.dispatch import try_dispatch
+            dispatched = try_dispatch("tensor.chunk_last_dim", x, chunks, dim)
+            if dispatched is not None:
+                return dispatched
         nums = (l-1) // chunks + 1
         fast_narrow = getattr(getattr(__import__("jittor"), "core", None), "_cuda_fast_narrow", None) if dim == 0 else None
         for start in range(0, l, nums):
@@ -149,6 +155,18 @@ def chunk(x, chunks, dim=0):
                     res.append(part)
                     continue
             res.append(x[(slice(None,),)*dim+(slice(start, end),)])
+    if (chunks == 2 and len(res) == 2 and dim == ndim - 1
+            and l > 0 and (l & 1) == 0
+            and getattr(x, "placement_backend", 0) == 2):
+        res[0]._jt_chunk2_pair = (
+            x,
+            x.var_ptr,
+            x._saved_storage_version(),
+            res[0].var_ptr,
+            res[1].var_ptr,
+            res[1]._saved_storage_version(),
+            dim,
+        )
     return res
 
 

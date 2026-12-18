@@ -63,6 +63,7 @@ EXTERN_LIB std::atomic<int> async_exec_inflight;
 struct GraphEntryScope {
     GraphEntryScope* outer;
     bool locked;
+    bool counted_thread;
     // The enclosing entry's launch origin, restored on the way out; see
     // enter_launch_origin_entry (runtime/launch_diagnostics.h).
     bool outer_origin_active;
@@ -93,6 +94,7 @@ bool async_exec_placed();
 // Run `job` on the worker. The caller has waited for the previous one and
 // holds the graph lock for every binding it is inside of.
 void async_exec_submit(std::function<void()>&& job);
+bool async_exec_try_submit(std::function<void()>&& job);
 // Wait for the batch in flight, if any, letting go of the graph lock
 // meanwhile; rethrows what the batch threw. A no-op on the worker itself.
 void async_exec_wait();

@@ -2,7 +2,7 @@
 
 [本栏目目录](index.md) · [English](installation.en.md)
 
-先用 CPU 跑通一个例子，再配置加速设备。Jittor 会在本机即时编译算子，因此除了 Python，还需要 C++ 编译器。当前源码的依赖声明见 [`pyproject.toml`](https://github.com/Jittor/jittor/blob/2.0-refactor/pyproject.toml)。
+先用 CPU 跑通一个例子，再配置加速设备。Jittor 会在本机即时编译算子，因此除了 Python，还需要 C++ 编译器。当前源码的依赖声明见 [`pyproject.toml`](https://github.com/Jittor/jittor/blob/master/pyproject.toml)。
 
 ## Linux：准备环境
 
@@ -99,7 +99,7 @@ python -m pip install jittor-flash-attn-cu12 jittor-tcnn-cu12 jittor-gsplat-cu12
 
 ### 从源码编译 FlashAttention 2 Wheel
 
-如需面向特定 GPU 架构（例如仅编单卡 `sm_89` / `sm_100`）、裁剪 `head_dim` 子集，或在 `aarch64` 平台上自行打包，可使用仓库提供的 [`tools/release/build_flash_attn_wheel.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tools/release/build_flash_attn_wheel.py)：
+如需面向特定 GPU 架构（例如仅编单卡 `sm_89` / `sm_100`）、裁剪 `head_dim` 子集，或在 `aarch64` 平台上自行打包，可使用仓库提供的 [`tools/release/build_flash_attn_wheel.py`](https://github.com/Jittor/jittor/blob/master/tools/release/build_flash_attn_wheel.py)：
 
 1. 克隆上游 FlashAttention 源码（必须带 `--recursive` 拉取 CUTLASS 子模块）：
 
@@ -178,7 +178,7 @@ python tools/release/build_gsplat_wheel.py \
 
 ## 需要 Torch 兼容接口时
 
-`jittor-compat` 是独立发行物。在新建的专用环境中安装配套核心与兼容包：
+`jittor-compat` 是独立发行模块。在新建的专用环境中安装配套核心与兼容包：
 
 ```bash
 # 从 PyPI 安装（正式发布后）
@@ -197,4 +197,4 @@ jittor-torch-shim --check
 
 ## 下一步
 
-完成[快速开始](quickstart.md)后，再按[设备与驻留教程](https://github.com/Jittor/jittor/blob/2.0-refactor/examples/notebooks/device_placement.md)配置设备。CUDA 需要对应工具链及驱动，NPU 等后端需要各自的运行环境；CPU 示例成功不代表其它芯片或某个下游库已经通过验收。
+完成[快速开始](quickstart.md)后，再按[设备与驻留教程](https://github.com/Jittor/jittor/blob/master/examples/notebooks/device_placement.md)配置设备。CUDA 需要对应工具链及驱动，NPU 等后端需要各自的运行环境；CPU 示例成功不代表其它芯片或某个下游库已经通过验收。

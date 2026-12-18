@@ -35,7 +35,7 @@ Jittor 采用分层治理结构，包含以下角色：
 - 提交 Pull Request（代码、文档、测试）
 - 提交 Bug 报告或功能建议
 - 审查 Pull Request
-- 参与 Issue 或论坛讨论
+- 参与 Issue 讨论
 - 在社区中帮助其他用户
 
 **如何成为贡献者**：提交你的第一个 Pull Request 或有意义的 Issue 报告。
@@ -165,7 +165,6 @@ Jittor 采用分层治理结构，包含以下角色：
 
 - **GitHub Issues**：技术讨论和提案
 - **GitHub Pull Requests**：代码变更和审查
-- **Jittor 论坛**：https://discuss.jittor.org/ - 一般性讨论
 - **邮箱**：jittor@qq.com - 私密事务（如行为准则举报）
 - **QQ 群**：761222083 - 实时沟通
 

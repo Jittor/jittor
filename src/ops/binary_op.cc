@@ -26,9 +26,12 @@
 
 namespace jittor {
 
+DECLARE_RUNTIME_FLAG(bool, no_grad);
+
 // Kernel template: binary_op.jit.cc
 static auto make_array = op_constructor<VarPtr, const void*, NanoVector, NanoString>("array");
 static auto make_broadcast_to = op_constructor<VarPtr, Var*, Var*, NanoVector>("broadcast_to");
+static auto make_broadcast_to_shape = op_constructor<VarPtr, Var*, NanoVector, NanoVector>("broadcast_to");
 static auto make_binary = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
 static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
 static auto make_ternary = op_constructor<VarPtr, Var*, Var*, Var*>("ternary");
@@ -524,18 +527,41 @@ static VarPtr push_small_broadcast(Var* v, Var* target) {
     return VarPtr();
 }
 
+static bool static_broadcast_shape(const Var* x, const Var* y, NanoVector& out_shape) {
+    if (x->num < 0 || y->num < 0) return false;
+    size_t rx = x->shape.size(), ry = y->shape.size();
+    size_t r = std::max(rx, ry);
+    if (r == 0) return false;
+    out_shape.clear();
+    for (size_t i = 0; i < r; ++i) {
+        int64 dx = (i + rx >= r) ? x->shape[i + rx - r] : 1;
+        int64 dy = (i + ry >= r) ? y->shape[i + ry - r] : 1;
+        if (dx <= 0 || dy <= 0 || (dx != dy && dx != 1 && dy != 1)) return false;
+        out_shape.push_back(std::max(dx, dy));
+    }
+    return true;
+}
+
 static VarPtr broadcast_binary(Var* x, Var* y, NanoString op) {
     VarPtr xh, yh;
     Var* xp = x;
     Var* yp = y;
+    NanoVector bshape;
+    bool have_bshape = false;
     if (y->num < 0 || BroadcastToOp::need_broadcast(x, y->shape)) {
         xh = push_small_broadcast(x, y);
-        if (!xh) xh = make_broadcast_to(x, y, {});
+        if (!xh) {
+            have_bshape = static_broadcast_shape(x, y, bshape);
+            xh = have_bshape ? make_broadcast_to_shape(x, bshape, {}) : make_broadcast_to(x, y, {});
+        }
         xp = xh;
     }
     if (x->num < 0 || BroadcastToOp::need_broadcast(y, x->shape)) {
         yh = push_small_broadcast(y, x);
-        if (!yh) yh = make_broadcast_to(y, x, {});
+        if (!yh) {
+            if (!have_bshape) have_bshape = static_broadcast_shape(x, y, bshape);
+            yh = have_bshape ? make_broadcast_to_shape(y, bshape, {}) : make_broadcast_to(y, x, {});
+        }
         yp = yh;
     }
     return make_binary(xp, yp, op);
@@ -577,6 +603,7 @@ static VarPtr widen_python_float_operand(Var* value, Var* other, NanoString op) 
         rebuilt = make_array(&exact, {}, ns_float64);
     }
     rebuilt->set_flag(VarFlags::_python_number);
+    rebuilt->set_stop_grad();
     return rebuilt;
 }
 
@@ -909,27 +936,30 @@ BinaryOp::BinaryOp(Var* x, Var* y, NanoString op) : x(x), y(y) {
     }
     bool bin = ns.get(NanoString::_no_need_back_in);
     bool bout = ns.get(NanoString::_no_need_back_out);
+    const bool need_bwd = !runtime_flag_no_grad() && !z->is_stop_grad()
+        && (!x->is_stop_grad() || !y->is_stop_grad());
     if (op == ns_divide) {
         set_flag(OpFlags::_manual_set_vnbb);
-        if (!z->is_stop_grad()) {
+        if (need_bwd) {
             // dx = dout / y (or dout / conj(y));
             // dy = -dout * z / y (or -dout * conj(z) / conj(y)).
             // Neither branch reads x; dy reads both z and y.
-            if (!x->is_stop_grad() || !y->is_stop_grad())
-                y->set_flag(VarFlags::_needed_by_backward);
+            y->set_flag(VarFlags::_needed_by_backward);
             if (!y->is_stop_grad())
                 z->set_flag(VarFlags::_needed_by_backward);
         }
     } else if (bin || bout) {
         set_flag(OpFlags::_manual_set_vnbb);
-        if (!bin) {
-            if (!(y->is_stop_grad() && op==ns_multiply))
-                x->set_flag(VarFlags::_needed_by_backward);
-            if (!(x->is_stop_grad() && op==ns_multiply))
-                y->set_flag(VarFlags::_needed_by_backward);
-        }
-        if (!bout) {
-            z->set_flag(VarFlags::_needed_by_backward);
+        if (need_bwd) {
+            if (!bin) {
+                if (!(y->is_stop_grad() && op==ns_multiply))
+                    x->set_flag(VarFlags::_needed_by_backward);
+                if (!(x->is_stop_grad() && op==ns_multiply))
+                    y->set_flag(VarFlags::_needed_by_backward);
+            }
+            if (!bout) {
+                z->set_flag(VarFlags::_needed_by_backward);
+            }
         }
     }
 }

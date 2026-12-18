@@ -296,6 +296,25 @@ namespace jittor
             syncRun();
     }
 
+    void BaseOpRunner::zeroOutput(size_t out_idx)
+    {
+        CHECK(out_idx < out_.size() && out_idx < outputTensors.size());
+        auto *out = out_[out_idx];
+        if (out->size == 0)
+            return;
+        if (out->size >= 4096 && !out->dtype().is_complex())
+        {
+            ret = aclnnInplaceZeroGetWorkspaceSize(outputTensors[out_idx], &workspaceSize, &executor);
+            launch(ret, aclnnInplaceZero, false);
+        }
+        else
+        {
+            auto mret = aclrtMemsetAsync(out->mem_ptr, out->size, 0, out->size, aclstream);
+            if (mret != ACL_SUCCESS)
+                LOGf << name << ": aclrtMemsetAsync failed. ERROR:" << mret;
+        }
+    }
+
     // Base run method with common operator lookup logic
     void BaseOpRunner::run()
     {

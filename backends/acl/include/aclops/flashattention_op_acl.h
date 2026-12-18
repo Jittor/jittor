@@ -33,6 +33,15 @@ namespace jittor
         PromptFlashAttentionOpRunner();
     };
 
+    class FusedInferAttentionOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+
+    public:
+        FusedInferAttentionOpRunner();
+    };
+
     class IncreFlashAttentionOpRunner : public BaseOpRunner
     {
     protected:

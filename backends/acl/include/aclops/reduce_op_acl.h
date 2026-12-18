@@ -31,4 +31,28 @@ namespace jittor
         void setupOutputDesc() override;
         void executeOp(AclOpRegistry::const_iterator &it) override;
     };
+
+    class LogSumExpOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+    public:
+        LogSumExpOpRunner();
+    };
+
+    class StdOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+    public:
+        StdOpRunner();
+    };
+
+    class VarCorrectionOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+    public:
+        VarCorrectionOpRunner();
+    };
 }

@@ -299,7 +299,7 @@ struct SFRLAllocator : Allocator {
     // global heap alloc/free on the hot path.
     std::vector<CachingBlock*> block_freelist;
     static constexpr size_t BLOCK_FREELIST_CAP = 4096;
-    static constexpr int FAST_BIN_CAP = 4;
+    static constexpr int FAST_BIN_CAP = 16;
     CachingBlock* fast_bin[FAST_BIN_CAP]{};
     int fast_bin_n = 0;
     void remove_from_fast_bin(CachingBlock* block);

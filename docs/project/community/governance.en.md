@@ -35,7 +35,7 @@ Anyone who contributes to the Jittor project in any form is a Contributor. Contr
 - Submitting pull requests (code, documentation, tests)
 - Filing bug reports or feature requests
 - Reviewing pull requests
-- Participating in discussions on issues or forums
+- Participating in issue discussions
 - Helping other users in the community
 
 **How to become a Contributor**: Submit your first pull request or meaningful issue report.
@@ -165,7 +165,6 @@ All governance-related discussions and decisions are conducted through public ch
 
 - **GitHub Issues**: For technical discussions and proposals
 - **GitHub Pull Requests**: For code changes and reviews
-- **Jittor Forum**: https://discuss.jittor.org/ - For general discussions
 - **Email**: jittor@qq.com - For private matters (e.g., Code of Conduct reports)
 - **QQ Group**: 761222083 - For real-time communication
 

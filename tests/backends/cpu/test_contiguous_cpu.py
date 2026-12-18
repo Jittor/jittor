@@ -159,6 +159,43 @@ class TestContiguousCpuFastPath(unittest.TestCase):
         self.assertIn("contiguous", names)
         self.assertNotIn("fused(contiguous)", names)
 
+    def test_fused_cpu_contiguous_with_elementwise_consumers(self):
+        # Fusing a strided CPU view's ContiguousOp with a downstream elementwise
+        # op (such as expanded.contiguous().log()) must generate ContiguousOp's
+        # JIT body rather than falling back to the #ifndef JIT host section.
+        with jt.flag_scope(transpose_storage_view=1):
+            base = jt.array(np.arange(1, 17, dtype=np.float32))
+            base.sync()
+            with jt.profile(device=False, memory=False, python=False, shapes=False, sync=True, nvml=False) as prof:
+                expanded = base.reshape((1, 16)).expand(1536, 16)
+                self.assertFalse(expanded._storage_is_contiguous())
+                out_log = jt.log(expanded.contiguous())
+                out_log.sync()
+        names = [r.name for r in prof.op_stats()]
+        self.assertTrue(
+            any("fused" in name and "contiguous" in name for name in names),
+            f"expected fused contiguous op in profile, got {names}",
+        )
+        expected_log = np.broadcast_to(np.log(np.arange(1, 17, dtype=np.float32)), (1536, 16))
+        np.testing.assert_allclose(out_log.numpy(), expected_log, rtol=1e-6, atol=1e-6)
+
+        rng = np.random.default_rng(105)
+        arr3 = rng.uniform(0.5, 2.5, size=(4, 7, 9)).astype(np.float32)
+        with jt.flag_scope(transpose_storage_view=1):
+            x3 = jt.array(arr3)
+            x3.sync()
+            y3 = jt.exp(x3.transpose(2, 0, 1).contiguous()) + 1.0
+            jt.sync_all()
+        np.testing.assert_allclose(y3.numpy(), np.exp(arr3.transpose(2, 0, 1)) + 1.0, rtol=1e-6, atol=1e-6)
+
+        # Scalar broadcast (all-zero stride mask) fused with elementwise op
+        with jt.flag_scope(transpose_storage_view=1):
+            s = jt.array(np.array([2.0], dtype=np.float32))
+            s.sync()
+            ys = jt.log(s.reshape((1, 1)).expand(5, 6).contiguous())
+            jt.sync_all()
+        np.testing.assert_allclose(ys.numpy(), np.full((5, 6), np.log(2.0), dtype=np.float32), rtol=1e-6, atol=1e-6)
+
     @unittest.skipIf(
         not _test_capability.check_accelerator("cuda", backend=jt).enabled,
         "no usable CUDA in this build",

@@ -292,6 +292,10 @@ def histc(input, bins, min=0., max=0.):
         eager = _CUDA_EAGER_HISTC(input, int(bins), min_f, max_f)
         if eager is not None:
             return eager
+    from .._runtime.dispatch import try_dispatch
+    fast_histc = try_dispatch("tensor.histc", input, int(bins), min_f, max_f)
+    if fast_histc is not None:
+        return fast_histc
     from .._core.var import device_scope_like
     with device_scope_like(input):
         bin_length = (max_f - min_f) / bins

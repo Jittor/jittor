@@ -19,6 +19,26 @@ EXTERN_LIB void sync_all(bool device_sync);
 RuntimeRngState& runtime_rng_state() { return native_runtime().rng(); }
 
 namespace {
+std::atomic<uint64> g_rng_enqueued_gen{0};
+std::atomic<uint64> g_rng_flushed_gen{0};
+} // namespace
+
+void note_rng_op_enqueued() {
+    g_rng_enqueued_gen.fetch_add(1, std::memory_order_release);
+}
+
+uint64 rng_op_enqueued_gen() {
+    return g_rng_enqueued_gen.load(std::memory_order_acquire);
+}
+
+void note_rng_ops_flushed(uint64 up_to_gen) {
+    uint64 cur = g_rng_flushed_gen.load(std::memory_order_acquire);
+    while (cur < up_to_gen
+           && !g_rng_flushed_gen.compare_exchange_weak(
+               cur, up_to_gen, std::memory_order_release, std::memory_order_acquire)) {}
+}
+
+namespace {
 
 int stream_count(const string& backend) {
     if (backend == "cpu") return 1;
@@ -176,6 +196,24 @@ void seed_stream(const string& backend, int device, uint64 seed) {
 
 string encode_cpu_rng_state(uint64 seed, const std::default_random_engine& engine,
                             const shared_ptr<TorchCpuNormal>& normal) {
+    struct CachedCpuEncode {
+        bool valid = false;
+        uint64 seed = 0;
+        std::default_random_engine engine;
+        bool has_normal = false;
+        bool normal_has_spare = false;
+        double normal_spare = 0.0;
+        std::mt19937 normal_engine;
+        string encoded;
+    };
+    static thread_local CachedCpuEncode cache;
+    if (cache.valid && cache.seed == seed && cache.engine == engine
+            && cache.has_normal == bool(normal)
+            && (!normal || (cache.normal_has_spare == normal->has_spare
+                            && cache.normal_spare == normal->spare
+                            && cache.normal_engine == normal->engine))) {
+        return cache.encoded;
+    }
     std::ostringstream output;
     output.imbue(std::locale::classic());
     output << (normal ? "JITTOR_RNG_2 cpu 0 " : "JITTOR_RNG_1 cpu 0 ") << seed << " 0 "
@@ -185,7 +223,17 @@ string encode_cpu_rng_state(uint64 seed, const std::default_random_engine& engin
         output << ' ' << int(normal->has_spare) << ' '
                << std::setprecision(std::numeric_limits<double>::max_digits10)
                << normal->spare << ' ' << normal->engine;
-    return output.str();
+    cache.seed = seed;
+    cache.engine = engine;
+    cache.has_normal = bool(normal);
+    if (normal) {
+        cache.normal_has_spare = normal->has_spare;
+        cache.normal_spare = normal->spare;
+        cache.normal_engine = normal->engine;
+    }
+    cache.encoded = output.str();
+    cache.valid = true;
+    return cache.encoded;
 }
 
 void decode_cpu_rng_state(const string& payload, uint64& seed,
@@ -308,30 +356,63 @@ void set_checkpoint_cpu_rng_state(const string& state) {
 }
 
 string rng_state(const string& backend, int device) {
+    // Fast path: if no RNG-consuming op has been constructed since the last
+    // completed RNG flush, neither the pending graph nor any in-flight async
+    // worker batch can mutate host or ACL RNG counters.
+    const uint64 enq = g_rng_enqueued_gen.load(std::memory_order_acquire);
+    if (enq == g_rng_flushed_gen.load(std::memory_order_acquire)) {
+        device = stream_device(backend, device);
+        return encode_state(backend, device);
+    }
     // The worker reserves counters as it runs, and takes no entry scope.
     async_exec_wait();
     ExecutorEntryScope lock;
     device = stream_device(backend, device);
-    sync_all(true);
+    const uint64 gen = g_rng_enqueued_gen.load(std::memory_order_acquire);
+    sync_all(false);
+    note_rng_ops_flushed(gen);
     return encode_state(backend, device);
 }
 
 void set_rng_state(const string& backend, const string& state, int device) {
+    const uint64 enq = g_rng_enqueued_gen.load(std::memory_order_acquire);
+    if (enq == g_rng_flushed_gen.load(std::memory_order_acquire)) {
+        device = stream_device(backend, device);
+        auto parsed = parse_state(state, backend, device);
+        if (encode_state(backend, device) == state)
+            return;
+        async_exec_wait();
+        ExecutorEntryScope lock;
+        apply_state(backend, device, parsed);
+        return;
+    }
     // The worker reserves counters as it runs, and takes no entry scope.
     async_exec_wait();
     ExecutorEntryScope lock;
     device = stream_device(backend, device);
     auto parsed = parse_state(state, backend, device);
-    sync_all(true);
+    const uint64 gen = g_rng_enqueued_gen.load(std::memory_order_acquire);
+    sync_all(false);
+    note_rng_ops_flushed(gen);
     apply_state(backend, device, parsed);
 }
 
 vector<string> rng_states(const string& backend) {
+    const uint64 enq = g_rng_enqueued_gen.load(std::memory_order_acquire);
+    if (enq == g_rng_flushed_gen.load(std::memory_order_acquire)) {
+        const int count = stream_count(backend);
+        vector<string> result;
+        result.reserve(count);
+        for (int device = 0; device < count; ++device) result.push_back(encode_state(backend, device));
+        return result;
+    }
     // The worker reserves counters as it runs, and takes no entry scope.
     async_exec_wait();
     ExecutorEntryScope lock;
     const int count = stream_count(backend);
-    sync_all(true);
+    const uint64 gen = g_rng_enqueued_gen.load(std::memory_order_acquire);
+    sync_all(false);
+    note_rng_ops_flushed(gen);
     vector<string> result;
     result.reserve(count);
     for (int device = 0; device < count; ++device) result.push_back(encode_state(backend, device));
@@ -339,6 +420,25 @@ vector<string> rng_states(const string& backend) {
 }
 
 void set_rng_states(const string& backend, const vector<string>& states) {
+    const uint64 enq = g_rng_enqueued_gen.load(std::memory_order_acquire);
+    if (enq == g_rng_flushed_gen.load(std::memory_order_acquire)) {
+        const int count = stream_count(backend);
+        if (states.size() != static_cast<size_t>(count))
+            throw std::invalid_argument("RNG state count must match every visible device");
+        vector<ParsedState> parsed;
+        parsed.reserve(count);
+        bool all_same = true;
+        for (int device = 0; device < count; ++device) {
+            parsed.push_back(parse_state(states[device], backend, device));
+            if (encode_state(backend, device) != states[device])
+                all_same = false;
+        }
+        if (all_same) return;
+        async_exec_wait();
+        ExecutorEntryScope lock;
+        for (int device = 0; device < count; ++device) apply_state(backend, device, parsed[device]);
+        return;
+    }
     // The worker reserves counters as it runs, and takes no entry scope.
     async_exec_wait();
     ExecutorEntryScope lock;
@@ -349,7 +449,9 @@ void set_rng_states(const string& backend, const vector<string>& states) {
     parsed.reserve(count);
     for (int device = 0; device < count; ++device)
         parsed.push_back(parse_state(states[device], backend, device));
-    sync_all(true);
+    const uint64 gen = g_rng_enqueued_gen.load(std::memory_order_acquire);
+    sync_all(false);
+    note_rng_ops_flushed(gen);
     for (int device = 0; device < count; ++device) apply_state(backend, device, parsed[device]);
 }
 
@@ -366,7 +468,7 @@ void rng_manual_seed(const string& backend, uint64 seed, int device) {
     async_exec_wait();
     ExecutorEntryScope lock;
     device = stream_device(backend, device);
-    sync_all(true);
+    sync_all(false);
     seed_stream(backend, device, seed);
 }
 
@@ -375,7 +477,7 @@ void rng_manual_seed_all(const string& backend, uint64 seed) {
     async_exec_wait();
     ExecutorEntryScope lock;
     const int count = stream_count(backend);
-    sync_all(true);
+    sync_all(false);
     for (int device = 0; device < count; ++device) seed_stream(backend, device, seed);
 }
 

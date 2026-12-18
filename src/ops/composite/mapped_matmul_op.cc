@@ -22,8 +22,12 @@ MappedMatmulOp::MappedMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b, bool 
     set_flag(OpFlags::_cuda, 1);
     set_flag(OpFlags::_cpu, 0);
     set_flag(OpFlags::_manual_set_vnbb);
-    a->set_flag(VarFlags::_needed_by_backward);
-    b->set_flag(VarFlags::_needed_by_backward);
+    if (!constructed_no_grad) {
+        if (!b->is_stop_grad())
+            a->set_flag(VarFlags::_needed_by_backward);
+        if (!a->is_stop_grad())
+            b->set_flag(VarFlags::_needed_by_backward);
+    }
     USER_CHECK(a->dtype().is_float() && b->dtype().is_float())
         << "mapped_matmul requires floating-point operands, but got a:"
         << a->dtype() << "b:" << b->dtype();

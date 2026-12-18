@@ -280,6 +280,9 @@ def _accumulate_replayed_leaves(values, leaves, gradients):
         _run_post_accumulate_hooks(parameters, published)
 
 
+_accumulate_replayed_leaves._jittor_hook_only = True
+
+
 def _backward(self, gradient=None, retain_graph=None, create_graph=False, inputs=None):
     from jittor.autograd.checkpoint import _replay_accumulator
     accumulator = _accumulate_replayed_leaves if inputs is None and not create_graph else None

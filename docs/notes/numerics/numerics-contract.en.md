@@ -68,11 +68,11 @@ float32 `max`/`min` reductions were reassociated and vectorized under `-Ofast` a
 28–31 GB/s, versus 14 GB/s under `-O3`. That item is recorded as `KI-OPS-006` and
 has not been papered over.
 
-**Tests**: [`tests/ops/test_ieee_arithmetic.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/ops/test_ieee_arithmetic.py) —
+**Tests**: [`tests/ops/test_ieee_arithmetic.py`](https://github.com/Jittor/jittor/blob/master/tests/ops/test_ieee_arithmetic.py) —
 ten expressions with exact IEEE-754 definitions, two devices, **length 8** (at
 length 1 everything passes even when the flags are wrong), plus the `x != x` test
 itself.
-[`tests/structure/codegen/test_kernel_math_flags.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/structure/codegen/test_kernel_math_flags.py)
+[`tests/structure/codegen/test_kernel_math_flags.py`](https://github.com/Jittor/jittor/blob/master/tests/structure/codegen/test_kernel_math_flags.py)
 is its cheap companion: it names the flag so a reintroduction fails with a clear
 message about what changed, and separately asserts the optimization level is still
 present — otherwise "delete the flag and put nothing in its place" would satisfy
@@ -140,14 +140,14 @@ and multiply-add contraction). That is why `fast` remains an explicit choice: a
 compute-dense workload that has measured its error turns it on. The earlier
 measurement of 2026-09-10 (`divide`/`sqrt`/`exp`/`log` within 0.1–0.8 %) agrees.
 
-**Tests**: [`tests/backends/parity/test_subnormal_contract.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/backends/parity/test_subnormal_contract.py)
+**Tests**: [`tests/backends/parity/test_subnormal_contract.py`](https://github.com/Jittor/jittor/blob/master/tests/backends/parity/test_subnormal_contract.py)
 asserts the table: preserved under the default, flushed under `fast`, preserved by
 an explicit `strict` inside a `fast` region, always preserved on CPU. The two
 tiers **must actually differ** — pointing the `fast` case at the default makes it
-red. [`tests/codegen/test_jit_math_policy.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/codegen/test_jit_math_policy.py)
+red. [`tests/codegen/test_jit_math_policy.py`](https://github.com/Jittor/jittor/blob/master/tests/codegen/test_jit_math_policy.py)
 asserts in a fresh process that the default is `strict` and that the old name
 `default` means `fast`;
-[`tests/backends/cuda/test_cuda_kernel_math_policy.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/backends/cuda/test_cuda_kernel_math_policy.py)
+[`tests/backends/cuda/test_cuda_kernel_math_policy.py`](https://github.com/Jittor/jittor/blob/master/tests/backends/cuda/test_cuda_kernel_math_policy.py)
 asserts that the tiers compile distinct kernels and really round differently.
 
 (numerics-minmax-en)=
@@ -194,7 +194,7 @@ reduce kernel indexing with a runtime stride, which blocks vectorization — an
 eight-way partial sum matches `std::max` at unit stride. This is recorded as
 `KI-OPS-006` and not yet closed.
 
-**Tests**: [`tests/ops/test_minmax_nan_propagation.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/ops/test_minmax_nan_propagation.py),
+**Tests**: [`tests/ops/test_minmax_nan_propagation.py`](https://github.com/Jittor/jittor/blob/master/tests/ops/test_minmax_nan_propagation.py),
 22 cases, including a **device-consistency class** — the same operands run on both
 devices, compared with each other and with NumPy, so a future divergence cannot
 slip through because "each device looks reasonable on its own". On the unfixed
@@ -230,7 +230,7 @@ on 1,000,000 elements show the same gap to NumPy (then about 1e-7, caused by the
 see {ref}`CUDA kernel math tiers <numerics-subnormal-en>`), and 23–25 µs per call,
 also unchanged.
 
-**Tests**: [`tests/ops/test_float64_unary_math.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/ops/test_float64_unary_math.py),
+**Tests**: [`tests/ops/test_float64_unary_math.py`](https://github.com/Jittor/jittor/blob/master/tests/ops/test_float64_unary_math.py),
 two devices. The inputs are chosen so the float32 answer is **qualitatively** wrong
 (equal to zero, or equal to the input itself), not merely slightly less precise —
 several tolerance-style tests passed on the old build. It also pins both "these
@@ -274,8 +274,8 @@ wins depends on two things unrelated to mathematics:
 
 ```python
 import jittor as jt
-jt.cudnn.set_benchmark(0)                    # 强制走确定性的启发式
-# Torch 前端等价写法：
+jt.cudnn.set_benchmark(0)                    # force the deterministic heuristic
+# the Torch frontend equivalent:
 # torch.backends.cudnn.benchmark = False
 ```
 
@@ -294,7 +294,7 @@ write ours down too.
 and auto-tuning jitter gets misread as the effect of the change under test — that
 is exactly how the first fix for `KI-EXEC-001` was wrongly rejected.
 
-**Tests**: [`tests/backends/cuda/test_autotuning_isolation.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/backends/cuda/test_autotuning_isolation.py)
+**Tests**: [`tests/backends/cuda/test_autotuning_isolation.py`](https://github.com/Jittor/jittor/blob/master/tests/backends/cuda/test_autotuning_isolation.py)
 pins the **boundary**, not the behavior: with auto-tuning off, gradients **must
 not** vary with scheduling flags (this one has teeth — if something **else** starts
 changing numerics in future, it goes red); and regardless of the switch, the loss
@@ -359,7 +359,7 @@ Three things that have already happened:
 - For **comparing the numeric effect of two flags**: turn auto-tuning off first,
   see the previous section.
 
-**Tests**: [`tests/backends/cuda/test_auto_flush_graph_split.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/backends/cuda/test_auto_flush_graph_split.py).
+**Tests**: [`tests/backends/cuda/test_auto_flush_graph_split.py`](https://github.com/Jittor/jittor/blob/master/tests/backends/cuda/test_auto_flush_graph_split.py).
 Each setting runs in **its own process**, because the failure mode is a segfault —
 in-process it ends the whole session rather than one test case, and later tests
 silently do not run. It asserts the loss is bit-identical **and** compares
@@ -403,7 +403,7 @@ falls outside the premise that "the reduced dimension is the innermost one".
 so reordering brings no accuracy gain. Their problems are different; see the
 {ref}`section above <numerics-minmax-en>` and the open items below.
 
-**Tests**: [`tests/ops/test_reduce_accuracy.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/ops/test_reduce_accuracy.py),
+**Tests**: [`tests/ops/test_reduce_accuracy.py`](https://github.com/Jittor/jittor/blob/master/tests/ops/test_reduce_accuracy.py),
 9 cases, both CPU and CUDA sets. It asserts the **growth shape**, not a threshold:
 the relative error at 16M must be within 10× that at 64K (a serial accumulator
 gives 248× over this 256× range, blocking gives 1×), and within 10× NumPy's error
