@@ -46,8 +46,14 @@ def mapped_matmul(x1, x2, trans_a=False, trans_b=False, bias=None):
     if x2.ndim > 3 and not x2._storage_is_contiguous():
         x2 = x2.contiguous()
     if bias is None:
+        allow_hf32 = _allow_reduced_precision()
+        eager_mm = getattr(jt.core, "_acl_eager_matmul", None)
+        if eager_mm is not None:
+            eager_out = eager_mm(x1, x2, bool(trans_a), bool(trans_b), bool(allow_hf32))
+            if eager_out is not None:
+                return eager_out
         return jt.core.ops.mapped_matmul(x1, x2, trans_a, trans_b,
-                                         _allow_reduced_precision())
+                                         allow_hf32)
     return jt.core.ops.mapped_matmul(x1, x2, trans_a, trans_b,
                                      _allow_reduced_precision(), [bias])
 

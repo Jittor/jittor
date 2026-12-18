@@ -409,8 +409,10 @@ def _scatter_inplace(self, dim, index, src=None, reduce=None, *, value=None):
         src = value
     elif value is not None:
         raise TypeError("scatter_() received both 'src' and 'value'")
-    if (jt.flags.no_grad and not jt.flags.amp_reg and self.placement_backend == 1
-            and not self.__dict__ and not self._is_view()
+    _sd = self.__dict__
+    if (jt.flags.no_grad and not jt.flags.amp_reg and self.placement_backend in (1, 2)
+            and (not _sd or (len(_sd) == 1 and "_jittor_torch_ext_mutable" in _sd))
+            and not self._is_view()
             and (reduce is None or reduce in ("void", "add"))
             and isinstance(index, jt.Var) and isinstance(src, jt.Var)):
         eager = getattr(jt.core, "_cuda_eager_scatter_inplace", None)

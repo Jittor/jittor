@@ -322,6 +322,11 @@ def _group_norm_cuda_acl(x, num_groups, weight, bias, eps):
             and (epsilon > 0.0)
             and (not pathological_spatial)
         ):
+            eager_fn = getattr(jt.core, "_acl_eager_group_norm", None)
+            if eager_fn is not None:
+                eager_out = eager_fn(x, weight, bias, groups, epsilon)
+                if eager_out is not None:
+                    return eager_out
             return GroupNormACL(groups, epsilon)(x, weight, bias)
     return None
 

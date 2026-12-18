@@ -945,6 +945,7 @@ namespace jittor
                 };
                 auto extract_const_f64 = [&](Var *v, double &val_out) -> bool {
                     Var *c = v;
+                    int cast_hops = 0;
                     for (int hop = 0; hop < 4 && c; ++hop)
                     {
                         Op *p = producer_op_of(c);
@@ -982,6 +983,8 @@ namespace jittor
                         }
                         if (p->is_op(op_ids::unary()) && static_cast<UnaryOp *>(p)->ns == ns_cast)
                         {
+                            if (cast_hops >= 1) return false;
+                            ++cast_hops;
                             c = static_cast<UnaryOp *>(p)->x;
                             continue;
                         }
@@ -1250,6 +1253,7 @@ namespace jittor
                 ArrayOp *ext_aop = nullptr;
                 Var *ext_host_var = nullptr;
                 bool crossed_boundary = false;
+                int cast_hops = 0;
                 for (int depth = 0; depth < 4 && cur; ++depth)
                 {
                     const int vid = find_internal_var(cur);
@@ -1270,12 +1274,13 @@ namespace jittor
                             cur = bc->x;
                             continue;
                         }
-                        if (cast_idx < 0 && ops[prod]->is_op(op_ids::unary()))
+                        if (cast_idx < 0 && cast_hops < 1 && ops[prod]->is_op(op_ids::unary()))
                         {
                             auto *uop = static_cast<UnaryOp *>(ops[prod]);
                             if (uop->ns != ns_cast)
                                 break;
                             cast_idx = prod;
+                            ++cast_hops;
                             cur = uop->x;
                             continue;
                         }
@@ -1306,11 +1311,12 @@ namespace jittor
                         cur = bc->x;
                         continue;
                     }
-                    if (ext_op->is_op(op_ids::unary()))
+                    if (cast_hops < 1 && ext_op->is_op(op_ids::unary()))
                     {
                         auto *uop = static_cast<UnaryOp *>(ext_op);
                         if (uop->ns != ns_cast)
                             break;
+                        ++cast_hops;
                         cur = uop->x;
                         continue;
                     }
@@ -1505,6 +1511,7 @@ namespace jittor
                 skip_op[ai] = 1;
         }
 
+        std::vector<Var *> cast_override_in(len, nullptr);
         // Pass 5: fold intra-FusedOp SiLU (x * sigmoid(x)) when sigmoid output is
         // solely consumed by that multiply and not a fused output.
         for (int u = 0; u < len; ++u)
@@ -1543,6 +1550,37 @@ namespace jittor
                     break;
                 }
             }
+        }
+
+        // Pass 6: collapse lossless int32 -> int64 -> float* cast chains
+        // (e.g. argmax -> int64 -> float32) inside a FusedOp when the intermediate
+        // int64 tensor is single-consumer and not a fused output.
+        for (int u = 0; u < len; ++u)
+        {
+            if (skip_op[u] || !ops[u]->is_op(op_ids::unary()))
+                continue;
+            auto *uop = static_cast<UnaryOp *>(ops[u]);
+            if (uop->ns != ns_cast)
+                continue;
+            Var *mid = uop->x;
+            const NanoString out_dt = uop->y->dtype();
+            if (!mid || mid->dtype() != ns_int64)
+                continue;
+            if (out_dt != ns_float32 && out_dt != ns_float16 && out_dt != ns_bfloat16)
+                continue;
+            const int mvid = find_internal_var(mid);
+            if (mvid < 0 || mid->mem_ptr || is_fused_output(mid))
+                continue;
+            const int mprod = var_producer[mvid];
+            if (mprod < 0 || skip_op[mprod] || !ops[mprod]->is_op(op_ids::unary())
+                || out_edges[mprod].size() != 1 || out_edges[mprod][0] != u)
+                continue;
+            auto *puop = static_cast<UnaryOp *>(ops[mprod]);
+            if (puop->ns != ns_cast || !puop->x || puop->x->dtype() != ns_int32)
+                continue;
+            skip_op[mprod] = 1;
+            bcast_used_by_fold2[mprod] = 1;
+            cast_override_in[u] = puop->x;
         }
 
         for (int i = 0; i < len; ++i)
@@ -1603,6 +1641,23 @@ namespace jittor
                         for (auto *in : current_op->inputs())
                             release_consumed_var(in);
                     }
+                    continue;
+                }
+                if (cast_override_in[cur_idx] != nullptr)
+                {
+                    Var *cx = cast_override_in[cur_idx];
+                    auto *uop = static_cast<UnaryOp *>(current_op);
+                    ASSERT(cx->mem_ptr)
+                        << "current collapsed cast input is not allocated:"
+                        << current_op->name() << cx;
+                    alloc_outputs(current_op);
+                    AclExecutionRunner<UnaryOpRunner> runner;
+                    runner.name = "Cast";
+                    runner.jt_name = uop->name();
+                    runner.add(cx, true);
+                    runner.add(uop->y, false);
+                    runner.run();
+                    release_consumed_var(cx);
                     continue;
                 }
                 if (silu_folds[cur_idx] != nullptr)

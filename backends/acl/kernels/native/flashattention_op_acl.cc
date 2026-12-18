@@ -29,6 +29,10 @@
 #include "utils/str_utils.h"
 #include "aclnn/aclnn.h"
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
+#include "acl_runtime.h"
+#include "runtime/graph_capture.h"
 #include <aclnnop/aclnn_prompt_flash_attention_v3.h>
 #include <aclnnop/aclnn_fused_infer_attention_score_v2.h>
 #include "flashattention_op_acl.h"
@@ -90,6 +94,36 @@ namespace jittor
             workspaceSize = 0;
             executor = nullptr;
             drop_mask_tensor = outputTensors[3];
+        }
+        auto all_zero_vec = [](const std::vector<int64_t> &v) {
+            for (int64_t x : v) if (x != 0) return false;
+            return true;
+        };
+        const NanoString q_dt = in_.empty() ? ns_float32 : in_[0]->dtype();
+        const bool can_use_fa_v1 = (
+            attr->psetype == 0
+            && !attr->hasRealshift
+            && !drop_mask_tensor
+            && attr->keepProb == 1.0
+            && (attr->sparseMode == 0 || attr->sparseMode == 2)
+            && all_zero_vec(attr->prefix)
+            && all_zero_vec(attr->qStartIdx)
+            && all_zero_vec(attr->kvStartIdx)
+            && (q_dt == ns_float16 || q_dt == ns_bfloat16)
+            && outputTensors.size() >= 3
+        );
+        if (can_use_fa_v1)
+        {
+            ret = aclnnFlashAttentionScoreGetWorkspaceSize(
+                inputTensors[0], inputTensors[1], inputTensors[2],
+                nullptr, nullptr, nullptr,
+                attr->hasAttentmask ? inputTensors[6] : nullptr, nullptr,
+                attr->scale, attr->keepProb, attr->preToken, attr->nextToken,
+                attr->headNum, layout, attr->innerPrecise, attr->sparseMode,
+                outputTensors[0], outputTensors[1], nullptr, outputTensors[2],
+                &workspaceSize, &executor);
+            launch(ret, aclnnFlashAttentionScore, true);
+            return;
         }
         ret = aclnnFlashAttentionScoreV2GetWorkspaceSize(inputTensors[0], inputTensors[1], inputTensors[2], attr->hasRealshift ? inputTensors[3] : nullptr, drop_mask_tensor, nullptr, attr->hasAttentmask ? inputTensors[6] : nullptr, prefix.get(), qstart.get(), kvstart.get(), attr->scale, attr->keepProb, attr->preToken, attr->nextToken, attr->headNum, layout, attr->innerPrecise, attr->sparseMode, attr->psetype, outputTensors[0], outputTensors[1], nullptr, outputTensors[2], &workspaceSize, &executor);
 
@@ -401,6 +435,326 @@ namespace jittor
                 ACL_MEMCPY_DEVICE_TO_DEVICE, aclstream);
             if (ret != ACL_SUCCESS) LOGf << name << ": value cache memcpy failed. ERROR:" << ret;
         }
+    }
+
+    void acl_eager_group_norm_scratch_clear() noexcept;
+
+    namespace
+    {
+        constexpr int64_t kEagerSdpaCausalMaskDim = 2048;
+
+        struct EagerSdpaDeviceScratch
+        {
+            void *causal_mask_ptr = nullptr;
+            void *smax_ptr = nullptr;
+            void *ssum_ptr = nullptr;
+            size_t stat_cap_bytes = 0;
+        };
+
+        struct EagerSdpaScratchState
+        {
+            std::mutex mu;
+            std::unordered_map<int, EagerSdpaDeviceScratch> by_device;
+        };
+
+        EagerSdpaScratchState &eager_sdpa_scratch_state()
+        {
+            static auto *state = new EagerSdpaScratchState();
+            return *state;
+        }
+
+        void *ensure_eager_sdpa_causal_mask(int dev)
+        {
+            auto &st = eager_sdpa_scratch_state();
+            std::lock_guard<std::mutex> lk(st.mu);
+            auto &slot = st.by_device[dev];
+            if (slot.causal_mask_ptr)
+                return slot.causal_mask_ptr;
+            if (acl_live_graphs() > 0 || graph_capture_active())
+                return nullptr;
+            const size_t bytes = static_cast<size_t>(
+                kEagerSdpaCausalMaskDim * kEagerSdpaCausalMaskDim);
+            void *d_mask = nullptr;
+            if (aclrtMalloc(&d_mask, bytes, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS || !d_mask)
+                return nullptr;
+            std::vector<uint8_t> h_mask(bytes, 0);
+            for (int64_t r = 0; r < kEagerSdpaCausalMaskDim; ++r)
+            {
+                uint8_t *row = h_mask.data() + static_cast<size_t>(r * kEagerSdpaCausalMaskDim);
+                if (r + 1 < kEagerSdpaCausalMaskDim)
+                    std::memset(row + r + 1, 1, static_cast<size_t>(kEagerSdpaCausalMaskDim - r - 1));
+            }
+            if (aclrtMemcpy(d_mask, bytes, h_mask.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE) != ACL_SUCCESS)
+            {
+                aclrtFree(d_mask);
+                return nullptr;
+            }
+            slot.causal_mask_ptr = d_mask;
+            return slot.causal_mask_ptr;
+        }
+
+        bool ensure_eager_sdpa_stat_buffers(int dev, size_t needed_bytes, void *&smax_out, void *&ssum_out)
+        {
+            const size_t alloc_bytes = std::max<size_t>((needed_bytes + 255u) & ~size_t(255u), 256u);
+            auto &st = eager_sdpa_scratch_state();
+            std::lock_guard<std::mutex> lk(st.mu);
+            auto &slot = st.by_device[dev];
+            if (alloc_bytes > slot.stat_cap_bytes)
+            {
+                if (acl_live_graphs() > 0 || graph_capture_active())
+                    return false;
+                void *new_smax = nullptr;
+                void *new_ssum = nullptr;
+                if (aclrtMalloc(&new_smax, alloc_bytes, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS)
+                    return false;
+                if (aclrtMalloc(&new_ssum, alloc_bytes, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS)
+                {
+                    aclrtFree(new_smax);
+                    return false;
+                }
+                if (slot.smax_ptr || slot.ssum_ptr)
+                {
+                    aclrtSynchronizeStream(aclstream);
+                    if (slot.smax_ptr) aclrtFree(slot.smax_ptr);
+                    if (slot.ssum_ptr) aclrtFree(slot.ssum_ptr);
+                }
+                slot.smax_ptr = new_smax;
+                slot.ssum_ptr = new_ssum;
+                slot.stat_cap_bytes = alloc_bytes;
+            }
+            smax_out = slot.smax_ptr;
+            ssum_out = slot.ssum_ptr;
+            return true;
+        }
+    } // namespace
+
+    void acl_eager_ops_scratch_clear() noexcept
+    {
+        acl_eager_group_norm_scratch_clear();
+        auto &st = eager_sdpa_scratch_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        const bool alive = acl_backend_is_alive();
+        for (auto &kv : st.by_device)
+        {
+            if (alive)
+            {
+                aclrtSetDevice(kv.first);
+                if (kv.second.causal_mask_ptr) aclrtFree(kv.second.causal_mask_ptr);
+                if (kv.second.smax_ptr) aclrtFree(kv.second.smax_ptr);
+                if (kv.second.ssum_ptr) aclrtFree(kv.second.ssum_ptr);
+            }
+            kv.second.causal_mask_ptr = nullptr;
+            kv.second.smax_ptr = nullptr;
+            kv.second.ssum_ptr = nullptr;
+            kv.second.stat_cap_bytes = 0;
+        }
+        st.by_device.clear();
+    }
+
+    bool acl_eager_sdpa(
+        Var *q, Var *k, Var *v, double scale, bool is_causal, bool is_bsnd, Var *out)
+    {
+        if (!q || !k || !v || !out || !q->mem_ptr || !k->mem_ptr || !v->mem_ptr || !out->mem_ptr)
+            return false;
+        if (std::strncmp(acl_soc_name(), "Ascend310", 9) == 0)
+            return false;
+        if (q->shape.size() != 4 || k->shape.size() != 4 || v->shape.size() != 4 || out->shape != q->shape)
+            return false;
+        const NanoString dt = q->dtype();
+        if (dt != ns_float16 && dt != ns_bfloat16)
+            return false;
+        if (k->dtype() != dt || v->dtype() != dt || out->dtype() != dt)
+            return false;
+        if (dt == ns_bfloat16 && !acl_soc_supports_bfloat16())
+            return false;
+
+        int64_t B = 0, Hq = 0, Hkv = 0, Sq = 0, Sk = 0, D = 0;
+        if (is_bsnd)
+        {
+            B = q->shape[0]; Sq = q->shape[1]; Hq = q->shape[2]; D = q->shape[3];
+            if (k->shape[0] != B || v->shape[0] != B || k->shape[1] != v->shape[1]
+                || k->shape[2] != v->shape[2] || k->shape[3] != D || v->shape[3] != D)
+                return false;
+            Sk = k->shape[1]; Hkv = k->shape[2];
+        }
+        else
+        {
+            B = q->shape[0]; Hq = q->shape[1]; Sq = q->shape[2]; D = q->shape[3];
+            if (k->shape[0] != B || v->shape[0] != B || k->shape[1] != v->shape[1]
+                || k->shape[2] != v->shape[2] || k->shape[3] != D || v->shape[3] != D)
+                return false;
+            Hkv = k->shape[1]; Sk = k->shape[2];
+        }
+        if (B <= 0 || Hq <= 0 || Hkv <= 0 || Sq <= 0 || Sk <= 0 || D <= 0)
+            return false;
+        if ((Hq % Hkv) != 0 || D < 16 || D > 512 || (D % 16) != 0)
+            return false;
+        if (is_causal && Sq != Sk)
+            return false;
+
+        const bool use_fa_v1 = (Sq > 1 && Sq == Sk && Sq <= kEagerSdpaCausalMaskDim && D <= 256);
+        if (!use_fa_v1)
+        {
+            if (is_bsnd && D != 64 && D != 128 && D != 192)
+                return false;
+            if (Sq == 1 && !is_causal)
+                return false; // Let IFA_V4 handle single-token decode cleanly.
+        }
+
+        const int dev = acl_runtime_current_device();
+        void *mask_ptr = nullptr;
+        const bool need_causal_mask = is_causal && Sq > 1;
+        if (need_causal_mask)
+        {
+            mask_ptr = ensure_eager_sdpa_causal_mask(dev);
+            if (!mask_ptr) return false;
+        }
+
+        struct ScratchGuard {
+            AclRunnerScratch *s;
+            ~ScratchGuard() { acl_scratch_release(s); }
+        } guard{acl_scratch_acquire()};
+        auto &pool = guard.s->descriptors;
+
+        auto make_shape = [](const Var *var) {
+            return std::vector<int64_t>{var->shape[0], var->shape[1], var->shape[2], var->shape[3]};
+        };
+        const auto q_sh = make_shape(q);
+        const auto k_sh = make_shape(k);
+        const auto v_sh = make_shape(v);
+        const auto out_sh = make_shape(out);
+        const std::vector<int64_t> mask_sh{kEagerSdpaCausalMaskDim, kEagerSdpaCausalMaskDim};
+        const aclDataType acl_dt = get_dtype(dt);
+        char layout_str[5];
+        std::memcpy(layout_str, is_bsnd ? "BSND" : "BNSD", 5);
+        const int64_t sparse_mode = need_causal_mask ? 2 : 0;
+        const int64_t next_tokens = need_causal_mask ? 0LL : 2147483647LL;
+
+        ScopedRecycledTensor q_t{&pool, nullptr};
+        ScopedRecycledTensor out_t{&pool, nullptr};
+        ScopedRecycledTensor mask_t{&pool, nullptr};
+        if (AcquireAclTensor(pool, q_sh, q->mem_ptr, q->size, acl_dt, &q_t.tensor, false, q) != ACL_SUCCESS)
+            return false;
+        if (AcquireAclTensor(pool, out_sh, out->mem_ptr, out->size, acl_dt, &out_t.tensor, false, out) != ACL_SUCCESS)
+            return false;
+        if (need_causal_mask)
+        {
+            const int64_t mask_bytes = kEagerSdpaCausalMaskDim * kEagerSdpaCausalMaskDim;
+            if (AcquireAclTensor(pool, mask_sh, mask_ptr, mask_bytes, ACL_BOOL, &mask_t.tensor, false, nullptr) != ACL_SUCCESS)
+                return false;
+        }
+
+        if (use_fa_v1)
+        {
+            const size_t stat_elems = static_cast<size_t>(B) * static_cast<size_t>(Hq)
+                * static_cast<size_t>(Sq) * 8u;
+            const size_t stat_bytes = stat_elems * sizeof(float);
+            void *smax_ptr = nullptr;
+            void *ssum_ptr = nullptr;
+            if (!ensure_eager_sdpa_stat_buffers(dev, stat_bytes, smax_ptr, ssum_ptr))
+                return false;
+            const std::vector<int64_t> stat_sh{B, Hq, Sq, 8};
+
+            ScopedRecycledTensor k_t{&pool, nullptr};
+            ScopedRecycledTensor v_t{&pool, nullptr};
+            ScopedRecycledTensor smax_t{&pool, nullptr};
+            ScopedRecycledTensor ssum_t{&pool, nullptr};
+            if (AcquireAclTensor(pool, k_sh, k->mem_ptr, k->size, acl_dt, &k_t.tensor, false, k) != ACL_SUCCESS)
+                return false;
+            if (AcquireAclTensor(pool, v_sh, v->mem_ptr, v->size, acl_dt, &v_t.tensor, false, v) != ACL_SUCCESS)
+                return false;
+            if (AcquireAclTensor(pool, stat_sh, smax_ptr, static_cast<int64_t>(stat_bytes), ACL_FLOAT, &smax_t.tensor, false, nullptr) != ACL_SUCCESS)
+                return false;
+            if (AcquireAclTensor(pool, stat_sh, ssum_ptr, static_cast<int64_t>(stat_bytes), ACL_FLOAT, &ssum_t.tensor, false, nullptr) != ACL_SUCCESS)
+                return false;
+
+            uint64_t ws_size = 0;
+            aclOpExecutor *executor = nullptr;
+            auto ws_ret = aclnnFlashAttentionScoreGetWorkspaceSize(
+                q_t.tensor, k_t.tensor, v_t.tensor,
+                nullptr, nullptr, nullptr,
+                need_causal_mask ? mask_t.tensor : nullptr, nullptr,
+                scale, 1.0, 2147483647LL, next_tokens,
+                Hq, layout_str, /*innerPrecise=*/0, sparse_mode,
+                smax_t.tensor, ssum_t.tensor, nullptr, out_t.tensor,
+                &ws_size, &executor);
+            if (ws_ret != ACL_SUCCESS)
+                LOGf << "ACL FlashAttentionScore(V1) workspace query failed, return code " << ws_ret
+                     << " " << acl_error_to_string(ws_ret);
+            if (ws_size > 0)
+                mallocWorkSpace(ws_size);
+            auto launch_ret = aclnnFlashAttentionScore(workspaceAddr, ws_size, executor, aclstream);
+            if (launch_ret != ACL_SUCCESS)
+                LOGf << "ACL FlashAttentionScore(V1) launch failed, return code " << launch_ret
+                     << " " << acl_error_to_string(launch_ret);
+            if (runtime_device_state().sync_run)
+            {
+                auto sret = aclrtSynchronizeStream(aclstream);
+                if (sret != ACL_SUCCESS)
+                    LOGf << "ACL FlashAttentionScore(V1) sync failed, return code " << sret
+                         << " " << acl_error_to_string(sret);
+            }
+            return true;
+        }
+
+        // FIA_V2 path (Sq > 2048 or Sq != Sk): allocate fresh non-pooled aclTensors
+        // for k/v because aclDestroyTensorList destroys the aclTensor* elements it owns.
+        aclTensor *k_raw = nullptr;
+        aclTensor *v_raw = nullptr;
+        if (CreateAclTensor(k_sh, k->mem_ptr, k->size, acl_dt, &k_raw, false, k) != ACL_SUCCESS)
+            return false;
+        if (CreateAclTensor(v_sh, v->mem_ptr, v->size, acl_dt, &v_raw, false, v) != ACL_SUCCESS)
+        {
+            aclDestroyTensor(k_raw);
+            return false;
+        }
+        aclTensorList *k_list_raw = aclCreateTensorList(&k_raw, 1);
+        if (!k_list_raw)
+        {
+            aclDestroyTensor(k_raw);
+            aclDestroyTensor(v_raw);
+            return false;
+        }
+        std::unique_ptr<aclTensorList, decltype(&aclDestroyTensorList)> k_list(
+            k_list_raw, aclDestroyTensorList);
+        aclTensorList *v_list_raw = aclCreateTensorList(&v_raw, 1);
+        if (!v_list_raw)
+        {
+            aclDestroyTensor(v_raw);
+            return false;
+        }
+        std::unique_ptr<aclTensorList, decltype(&aclDestroyTensorList)> v_list(
+            v_list_raw, aclDestroyTensorList);
+
+        uint64_t ws_size = 0;
+        aclOpExecutor *executor = nullptr;
+        auto ws_ret = aclnnFusedInferAttentionScoreV2GetWorkspaceSize(
+            q_t.tensor, k_list.get(), v_list.get(),
+            nullptr, need_causal_mask ? mask_t.tensor : nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            Hq, scale, 2147483647LL, next_tokens, layout_str, Hkv,
+            sparse_mode, /*innerPrecise=*/0, /*blockSize=*/0, /*antiquantMode=*/0,
+            /*softmaxLseFlag=*/false, /*keyAntiquantMode=*/0, /*valueAntiquantMode=*/0,
+            out_t.tensor, nullptr, &ws_size, &executor);
+        if (ws_ret != ACL_SUCCESS)
+            LOGf << "ACL FusedInferAttentionScoreV2 workspace query failed, return code " << ws_ret
+                 << " " << acl_error_to_string(ws_ret);
+        if (ws_size > 0)
+            mallocWorkSpace(ws_size);
+        auto launch_ret = aclnnFusedInferAttentionScoreV2(workspaceAddr, ws_size, executor, aclstream);
+        if (launch_ret != ACL_SUCCESS)
+            LOGf << "ACL FusedInferAttentionScoreV2 launch failed, return code " << launch_ret
+                 << " " << acl_error_to_string(launch_ret);
+        if (runtime_device_state().sync_run)
+        {
+            auto sret = aclrtSynchronizeStream(aclstream);
+            if (sret != ACL_SUCCESS)
+                LOGf << "ACL FusedInferAttentionScoreV2 sync failed, return code " << sret
+                     << " " << acl_error_to_string(sret);
+        }
+        return true;
     }
 
 }

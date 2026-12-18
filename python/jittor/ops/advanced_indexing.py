@@ -295,8 +295,9 @@ def scatter_(x, dim, index, src=None, reduce='void', *, value=None):
         if (x.dtype == src.dtype and tuple(index.shape) == tuple(src.shape)
                 and all(index.shape[a] == x.shape[a] for a in range(x.ndim) if a != d)):
             import jittor as jt
+            _xd = x.__dict__
             if ((jt.flags.no_grad or (not x.requires_grad and not src.requires_grad))
-                    and not x.__dict__):
+                    and (not _xd or (len(_xd) == 1 and "_jittor_torch_ext_mutable" in _xd))):
                 eager = getattr(_core, "_cuda_eager_scatter_inplace", None)
                 if eager is not None:
                     res = eager(x, d, index, src, reduce == "add")

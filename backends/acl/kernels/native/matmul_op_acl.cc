@@ -1025,4 +1025,131 @@ extern "C" void jt_nd_to_nz_fp32_16x8_launch(
         }
         destroy_nz();
     }
+
+    bool acl_eager_matmul(
+        Var *a, Var *b, Var *out, bool trans_a, bool trans_b, bool allow_hf32)
+    {
+        if (!a || !b || !out || !a->mem_ptr || !b->mem_ptr || !out->mem_ptr)
+            return false;
+        const NanoString dt = a->dtype();
+        if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16)
+            return false;
+        if (b->dtype() != dt || out->dtype() != dt)
+            return false;
+        if (dt == ns_bfloat16 && !acl_soc_supports_bfloat16())
+            return false;
+        const size_t rank = a->shape.size();
+        if (rank < 2 || b->shape.size() != rank || out->shape.size() != rank)
+            return false;
+        if (a->num <= 0 || b->num <= 0 || out->num <= 0)
+            return false;
+        const int8_t cube_math_type = (dt == ns_float32 && allow_hf32) ? 1 : 0;
+        if (dt == ns_float32 && cube_math_type == 0 && !acl_soc_supports_fp32_cube())
+            return false;
+
+        int64_t batch_total = 1;
+        for (size_t i = 0; i + 2 < rank; ++i)
+        {
+            if (a->shape[i] != b->shape[i] || a->shape[i] != out->shape[i] || a->shape[i] <= 0)
+                return false;
+            batch_total *= a->shape[i];
+        }
+        const int64_t a0 = a->shape[rank - 2];
+        const int64_t a1 = a->shape[rank - 1];
+        const int64_t b0 = b->shape[rank - 2];
+        const int64_t b1 = b->shape[rank - 1];
+        const int64_t M = trans_a ? a1 : a0;
+        const int64_t Ka = trans_a ? a0 : a1;
+        const int64_t Kb = trans_b ? b1 : b0;
+        const int64_t N = trans_b ? b0 : b1;
+        if (M <= 0 || N <= 0 || Ka <= 0 || Ka != Kb)
+            return false;
+        if (out->shape[rank - 2] != M || out->shape[rank - 1] != N)
+            return false;
+
+        struct ScratchGuard {
+            AclRunnerScratch *s;
+            ~ScratchGuard() { acl_scratch_release(s); }
+        } guard{acl_scratch_acquire()};
+        auto &pool = guard.s->descriptors;
+
+        std::vector<int64_t> a_sh = (rank == 2)
+            ? std::vector<int64_t>{a0, a1}
+            : std::vector<int64_t>{batch_total, a0, a1};
+        std::vector<int64_t> b_sh = (rank == 2)
+            ? std::vector<int64_t>{b0, b1}
+            : std::vector<int64_t>{batch_total, b0, b1};
+        const std::vector<int64_t> out_sh = (rank == 2)
+            ? std::vector<int64_t>{M, N}
+            : std::vector<int64_t>{batch_total, M, N};
+        const aclDataType acl_dt = get_dtype(dt);
+
+        ScopedRecycledTensor a_t{&pool, nullptr};
+        ScopedRecycledTensor b_t{&pool, nullptr};
+        ScopedRecycledTensor out_t{&pool, nullptr};
+        // Passing storage=nullptr is safe because callers strictly require contiguous vars.
+        if (trans_a)
+        {
+            if (AcquireFakeTransAclTensor(pool, a_sh, a->mem_ptr, a->size, acl_dt, &a_t.tensor, false, nullptr) != ACL_SUCCESS)
+                return false;
+        }
+        else
+        {
+            if (AcquireAclTensor(pool, a_sh, a->mem_ptr, a->size, acl_dt, &a_t.tensor, false, nullptr) != ACL_SUCCESS)
+                return false;
+        }
+        if (trans_b)
+        {
+            if (AcquireFakeTransAclTensor(pool, b_sh, b->mem_ptr, b->size, acl_dt, &b_t.tensor, false, nullptr) != ACL_SUCCESS)
+                return false;
+        }
+        else
+        {
+            if (AcquireAclTensor(pool, b_sh, b->mem_ptr, b->size, acl_dt, &b_t.tensor, false, nullptr) != ACL_SUCCESS)
+                return false;
+        }
+        if (AcquireAclTensor(pool, out_sh, out->mem_ptr, out->size, acl_dt, &out_t.tensor, false, nullptr) != ACL_SUCCESS)
+            return false;
+
+        acl_check_fp32_cube(cube_math_type, dt, rank == 2 ? "MatMul" : "BatchMatMul");
+
+        uint64_t ws_size = 0;
+        aclOpExecutor *executor = nullptr;
+        if (rank == 2)
+        {
+            auto ws_ret = aclnnMatmulGetWorkspaceSize(
+                a_t.tensor, b_t.tensor, out_t.tensor, cube_math_type, &ws_size, &executor);
+            if (ws_ret != ACL_SUCCESS)
+                LOGf << "ACL MatMul workspace query failed, return code " << ws_ret
+                     << " " << acl_error_to_string(ws_ret);
+            if (ws_size > 0)
+                mallocWorkSpace(ws_size);
+            auto launch_ret = aclnnMatmul(workspaceAddr, ws_size, executor, aclstream);
+            if (launch_ret != ACL_SUCCESS)
+                LOGf << "ACL MatMul launch failed, return code " << launch_ret
+                     << " " << acl_error_to_string(launch_ret);
+        }
+        else
+        {
+            auto ws_ret = aclnnBatchMatMulGetWorkspaceSize(
+                a_t.tensor, b_t.tensor, out_t.tensor, cube_math_type, &ws_size, &executor);
+            if (ws_ret != ACL_SUCCESS)
+                LOGf << "ACL BatchMatMul workspace query failed, return code " << ws_ret
+                     << " " << acl_error_to_string(ws_ret);
+            if (ws_size > 0)
+                mallocWorkSpace(ws_size);
+            auto launch_ret = aclnnBatchMatMul(workspaceAddr, ws_size, executor, aclstream);
+            if (launch_ret != ACL_SUCCESS)
+                LOGf << "ACL BatchMatMul launch failed, return code " << launch_ret
+                     << " " << acl_error_to_string(launch_ret);
+        }
+        if (runtime_device_state().sync_run)
+        {
+            auto sret = aclrtSynchronizeStream(aclstream);
+            if (sret != ACL_SUCCESS)
+                LOGf << "ACL MatMul sync failed, return code " << sret
+                     << " " << acl_error_to_string(sret);
+        }
+        return true;
+    }
 }

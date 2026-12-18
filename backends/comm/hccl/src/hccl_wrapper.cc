@@ -10,18 +10,31 @@
 
 #include "hccl_wrapper.h"
 #include "core/event_queue.h"
+#include "core/executor.h"
+#include "core/op.h"
+#include "core/var.h"
+#include "core/var_holder.h"
 #include "acl_jittor.h"
+#include "acl_runtime.h"
+#include "aclops/matmul_op_acl.h"
 #include "runtime/collective_dtype.h"
 #include "runtime/file_rendezvous.h"
+#include "runtime/graph_capture.h"
 #include <acl/acl.h>
+#include <aclnnop/aclnn_mul.h>
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
 #include <unordered_set>
 #include <unistd.h>
 #include <ctime>
 
 namespace jittor {
+DECLARE_FLAG(int, keep_graph);
 
 // The one HCCL dtype table, expanded from the canonical list in
 // runtime/collective_dtype.h. bfloat16 maps to CANN's BFP16 enum; int16
@@ -55,12 +68,12 @@ bool hccl_collective_full_sync() {
     // cannot change mid-run without making the ordering incoherent.
     static const bool full = []() {
         const char* mode = getenv("JT_HCCL_COLLECTIVE_SYNC");
-        if (!mode || !*mode) return true;
+        if (!mode || !*mode) return false;
         if (!strcmp(mode, "stream-order")) return false;
         if (!strcmp(mode, "full")) return true;
         LOGf << "JT_HCCL_COLLECTIVE_SYNC must be 'full' or 'stream-order',"
              << "got" << mode;
-        return true;
+        return false;
     }();
     return full;
 }
@@ -292,8 +305,336 @@ int hccl_create_process_group(vector<int> ranks) {
     return group_id;
 }
 
+namespace {
+
+struct HcclDdpSlot {
+    void* flat_buf = nullptr;
+    size_t flat_cap = 0;
+    void* ws_buf = nullptr;
+    size_t ws_cap = 0;
+    aclrtEvent pack_done = nullptr;
+    aclrtEvent comm_done = nullptr;
+};
+
+struct HcclDdpDeviceState {
+    static constexpr int kNumSlots = 2;
+    aclrtStream comm_stream = nullptr;
+    HcclDdpSlot slots[kNumSlots];
+};
+
+struct HcclDdpManager {
+    std::mutex mu;
+    std::unordered_map<int, HcclDdpDeviceState> by_device;
+};
+
+HcclDdpManager& hccl_ddp_manager() {
+    static auto* mgr = new HcclDdpManager();
+    return *mgr;
+}
+
+void hccl_ddp_cleanup_all() noexcept {
+    auto& mgr = hccl_ddp_manager();
+    std::lock_guard<std::mutex> lk(mgr.mu);
+    const bool alive = acl_backend_is_alive();
+    for (auto& kv : mgr.by_device) {
+        auto& st = kv.second;
+        if (alive) {
+            aclrtSetDevice(kv.first);
+            if (st.comm_stream) aclrtSynchronizeStream(st.comm_stream);
+            for (int i = 0; i < HcclDdpDeviceState::kNumSlots; ++i) {
+                if (st.slots[i].pack_done) aclrtDestroyEvent(st.slots[i].pack_done);
+                if (st.slots[i].comm_done) aclrtDestroyEvent(st.slots[i].comm_done);
+                if (st.slots[i].flat_buf) aclrtFree(st.slots[i].flat_buf);
+                if (st.slots[i].ws_buf) aclrtFree(st.slots[i].ws_buf);
+            }
+            if (st.comm_stream) aclrtDestroyStream(st.comm_stream);
+        }
+        st.comm_stream = nullptr;
+        for (int i = 0; i < HcclDdpDeviceState::kNumSlots; ++i) {
+            st.slots[i] = HcclDdpSlot{};
+        }
+    }
+    mgr.by_device.clear();
+}
+
+bool ensure_ddp_device_state(HcclDdpDeviceState& st) {
+    if (!st.comm_stream) {
+        if (aclrtCreateStream(&st.comm_stream) != ACL_SUCCESS || !st.comm_stream)
+            return false;
+    }
+    for (int i = 0; i < HcclDdpDeviceState::kNumSlots; ++i) {
+        if (!st.slots[i].pack_done) {
+            if (aclrtCreateEvent(&st.slots[i].pack_done) != ACL_SUCCESS)
+                return false;
+        }
+        if (!st.slots[i].comm_done) {
+            if (aclrtCreateEvent(&st.slots[i].comm_done) != ACL_SUCCESS)
+                return false;
+        }
+    }
+    return true;
+}
+
+bool ensure_slot_flat_buf(HcclDdpDeviceState& st, HcclDdpSlot& slot, size_t needed) {
+    const size_t alloc_bytes = std::max<size_t>((needed + 511u) & ~size_t(511u), 512u);
+    if (alloc_bytes <= slot.flat_cap && slot.flat_buf)
+        return true;
+    void* new_buf = nullptr;
+    if (aclrtMalloc(&new_buf, alloc_bytes, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS || !new_buf)
+        return false;
+    if (slot.flat_buf) {
+        ACLCHECK(aclrtSynchronizeStream(aclstream));
+        if (st.comm_stream) ACLCHECK(aclrtSynchronizeStream(st.comm_stream));
+        aclrtFree(slot.flat_buf);
+    }
+    slot.flat_buf = new_buf;
+    slot.flat_cap = alloc_bytes;
+    return true;
+}
+
+bool ensure_slot_ws_buf(HcclDdpDeviceState& st, HcclDdpSlot& slot, size_t needed) {
+    if (needed == 0) return true;
+    const size_t alloc_bytes = std::max<size_t>((needed + 511u) & ~size_t(511u), 512u);
+    if (alloc_bytes <= slot.ws_cap && slot.ws_buf)
+        return true;
+    void* new_buf = nullptr;
+    if (aclrtMalloc(&new_buf, alloc_bytes, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS || !new_buf)
+        return false;
+    if (slot.ws_buf) {
+        ACLCHECK(aclrtSynchronizeStream(aclstream));
+        if (st.comm_stream) ACLCHECK(aclrtSynchronizeStream(st.comm_stream));
+        aclrtFree(slot.ws_buf);
+    }
+    slot.ws_buf = new_buf;
+    slot.ws_cap = alloc_bytes;
+    return true;
+}
+
+aclDataType ddp_acl_dtype(NanoString dt) {
+    if (dt == ns_float32) return ACL_FLOAT;
+    if (dt == ns_float16) return ACL_FLOAT16;
+    if (dt == ns_bfloat16) return ACL_BF16;
+    return ACL_DT_UNDEFINED;
+}
+
+void scale_flat_inplace(HcclDdpDeviceState& st, HcclDdpSlot& slot,
+                        int64_t total_elems, NanoString dt,
+                        double inv_world, aclrtStream stream) {
+    if (std::fabs(inv_world - 1.0) < 1e-12) return;
+    const aclDataType acl_dt = ddp_acl_dtype(dt);
+    int64_t dims[1] = { total_elems };
+    int64_t strides[1] = { 1 };
+    aclTensor* t = aclCreateTensor(
+        dims, 1, acl_dt, strides, 0, ACL_FORMAT_ND, dims, 1, slot.flat_buf);
+    if (!t) LOGf << "HCCL DDP scale: aclCreateTensor failed";
+    float scale_f = static_cast<float>(inv_world);
+    aclScalar* s = aclCreateScalar(&scale_f, ACL_FLOAT);
+    if (!s) {
+        aclDestroyTensor(t);
+        LOGf << "HCCL DDP scale: aclCreateScalar failed";
+    }
+    uint64_t ws_size = 0;
+    aclOpExecutor* executor = nullptr;
+    auto ws_ret = aclnnInplaceMulsGetWorkspaceSize(t, s, &ws_size, &executor);
+    if (ws_ret != ACL_SUCCESS) {
+        aclDestroyScalar(s);
+        aclDestroyTensor(t);
+        LOGf << "HCCL DDP aclnnInplaceMulsGetWorkspaceSize failed, retcode:" << ws_ret;
+    }
+    if (ws_size > 0 && !ensure_slot_ws_buf(st, slot, static_cast<size_t>(ws_size))) {
+        aclDestroyScalar(s);
+        aclDestroyTensor(t);
+        LOGf << "HCCL DDP scale: workspace allocation failed";
+    }
+    auto launch_ret = aclnnInplaceMuls(
+        ws_size > 0 ? slot.ws_buf : nullptr, ws_size, executor, stream);
+    aclDestroyScalar(s);
+    aclDestroyTensor(t);
+    if (launch_ret != ACL_SUCCESS)
+        LOGf << "HCCL DDP aclnnInplaceMuls launch failed, retcode:" << launch_ret;
+}
+
+} // namespace
+
+bool hccl_ddp_all_reduce_buckets(vector<VarHolder*> flat_grads, vector<int> bucket_sizes, double inv_world, int group_id) {
+    if (!hccl_inited)
+        return false;
+    if (keep_graph || graph_capture_active() || state_capture_active())
+        return false;
+    if (group_id < 0 || group_id >= static_cast<int>(hccl_process_groups.size()))
+        return false;
+    if (bucket_sizes.empty()) return flat_grads.empty();
+
+    struct ParsedBucket {
+        vector<Var*> vars;
+        NanoString dt = ns_float32;
+        int64_t total_elems = 0;
+        size_t total_bytes = 0;
+    };
+    vector<ParsedBucket> parsed;
+    parsed.reserve(bucket_sizes.size());
+    vector<Var*> all_vars;
+    all_vars.reserve(flat_grads.size());
+    vector<VarHolder*> unfinished_holders;
+
+    size_t cursor = 0;
+    for (int bsz : bucket_sizes) {
+        if (bsz < 0 || cursor + static_cast<size_t>(bsz) > flat_grads.size())
+            return false;
+        if (bsz == 0) continue;
+        ParsedBucket pb;
+        pb.vars.reserve(static_cast<size_t>(bsz));
+        for (int i = 0; i < bsz; ++i) {
+            VarHolder* vh = flat_grads[cursor++];
+            if (!vh || !vh->var || vh->view) return false;
+            Var* v = vh->var;
+            if (v->flag(VarFlags::_execution_failed)) return false;
+            const NanoString dt = v->dtype();
+            if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16)
+                return false;
+            if (pb.vars.empty()) pb.dt = dt;
+            else if (dt != pb.dt) return false;
+            if (v->num <= 0) return false;
+            pb.vars.push_back(v);
+            all_vars.push_back(v);
+            if (!v->is_finished()) unfinished_holders.push_back(vh);
+        }
+        if (!pb.vars.empty())
+            parsed.push_back(std::move(pb));
+    }
+    if (cursor != flat_grads.size()) return false;
+    if (parsed.empty()) return true;
+
+    // Materialize any pending backward grads asynchronously onto aclstream (no host sync).
+    if (!unfinished_holders.empty()) {
+        sync(unfinished_holders, /*device_sync=*/false);
+    }
+
+    // Validate EVERY bucket up front before issuing ANY collective so all ranks
+    // take the exact same fast-or-fallback decision.
+    const int dev_id = acl_runtime_current_device();
+    if (dev_id < 0) return false;
+    std::unordered_set<void*> seen_ptrs;
+    seen_ptrs.reserve(all_vars.size() * 2u);
+    for (auto& pb : parsed) {
+        pb.total_elems = 0;
+        pb.total_bytes = 0;
+        for (Var* v : pb.vars) {
+            if (!v->is_finished() || !v->mem_ptr || !v->allocator || !v->allocator->is_cuda())
+                return false;
+            if (!v->is_contiguous() || v->size <= 0 || v->num <= 0)
+                return false;
+            if (v->device_id >= 0 && v->device_id != dev_id)
+                return false;
+            if (v->dtype() != pb.dt)
+                return false;
+            if (!seen_ptrs.insert(v->mem_ptr).second)
+                return false;
+            pb.total_elems += v->num;
+            pb.total_bytes += static_cast<size_t>(v->size);
+        }
+        if (pb.total_elems <= 0 || pb.total_bytes == 0)
+            return false;
+    }
+    if (!saved_storage_readers(all_vars).empty())
+        return false;
+
+    HcclComm comm = hccl_process_group_comm(group_id);
+    const bool full_sync = hccl_collective_full_sync();
+
+    auto& mgr = hccl_ddp_manager();
+    std::lock_guard<std::mutex> lk(mgr.mu);
+    auto& st = mgr.by_device[dev_id];
+    if (!full_sync && !ensure_ddp_device_state(st))
+        return false;
+
+    auto pack_bucket = [](const ParsedBucket& pb, void* flat_buf, aclrtStream stream) {
+        char* dst = static_cast<char*>(flat_buf);
+        size_t off = 0;
+        for (Var* v : pb.vars) {
+            const size_t nbytes = static_cast<size_t>(v->size);
+            ACLCHECK(aclrtMemcpyAsync(
+                dst + off, pb.total_bytes - off,
+                v->mem_ptr, nbytes,
+                ACL_MEMCPY_DEVICE_TO_DEVICE, stream));
+            off += nbytes;
+        }
+    };
+    auto unpack_bucket = [](const ParsedBucket& pb, void* flat_buf, aclrtStream stream) {
+        const char* src = static_cast<const char*>(flat_buf);
+        size_t off = 0;
+        for (Var* v : pb.vars) {
+            const size_t nbytes = static_cast<size_t>(v->size);
+            ACLCHECK(aclrtMemcpyAsync(
+                v->mem_ptr, nbytes,
+                src + off, nbytes,
+                ACL_MEMCPY_DEVICE_TO_DEVICE, stream));
+            off += nbytes;
+        }
+    };
+
+    if (full_sync) {
+        auto& slot = st.slots[0];
+        for (const auto& pb : parsed) {
+            if (!ensure_slot_flat_buf(st, slot, pb.total_bytes))
+                LOGf << "HCCL DDP flat buffer allocation failed (" << pb.total_bytes << " bytes)";
+            pack_bucket(pb, slot.flat_buf, aclstream);
+            hccl_collective_begin();
+            HCCLCHECK(HcclAllReduce(
+                slot.flat_buf, slot.flat_buf,
+                static_cast<uint64_t>(pb.total_elems),
+                hccl_dtype(pb.dt), HcclReduceOp::HCCL_REDUCE_SUM,
+                comm, aclstream));
+            hccl_collective_end();
+            scale_flat_inplace(st, slot, pb.total_elems, pb.dt, inv_world, aclstream);
+            unpack_bucket(pb, slot.flat_buf, aclstream);
+        }
+    } else {
+        const size_t nb = parsed.size();
+        for (size_t i = 0; i < nb; ++i) {
+            const int s = static_cast<int>(i % HcclDdpDeviceState::kNumSlots);
+            auto& slot = st.slots[s];
+            if (i >= static_cast<size_t>(HcclDdpDeviceState::kNumSlots)) {
+                const size_t prev = i - static_cast<size_t>(HcclDdpDeviceState::kNumSlots);
+                ACLCHECK(aclrtStreamWaitEvent(aclstream, slot.comm_done));
+                unpack_bucket(parsed[prev], slot.flat_buf, aclstream);
+            }
+            if (!ensure_slot_flat_buf(st, slot, parsed[i].total_bytes))
+                LOGf << "HCCL DDP flat buffer allocation failed (" << parsed[i].total_bytes << " bytes)";
+            pack_bucket(parsed[i], slot.flat_buf, aclstream);
+            ACLCHECK(aclrtRecordEvent(slot.pack_done, aclstream));
+            ACLCHECK(aclrtStreamWaitEvent(st.comm_stream, slot.pack_done));
+            HCCLCHECK(HcclAllReduce(
+                slot.flat_buf, slot.flat_buf,
+                static_cast<uint64_t>(parsed[i].total_elems),
+                hccl_dtype(parsed[i].dt), HcclReduceOp::HCCL_REDUCE_SUM,
+                comm, st.comm_stream));
+            scale_flat_inplace(st, slot, parsed[i].total_elems, parsed[i].dt, inv_world, st.comm_stream);
+            ACLCHECK(aclrtRecordEvent(slot.comm_done, st.comm_stream));
+        }
+        const size_t drain_start = (nb > static_cast<size_t>(HcclDdpDeviceState::kNumSlots))
+            ? (nb - static_cast<size_t>(HcclDdpDeviceState::kNumSlots)) : 0u;
+        for (size_t j = drain_start; j < nb; ++j) {
+            const int s = static_cast<int>(j % HcclDdpDeviceState::kNumSlots);
+            auto& slot = st.slots[s];
+            ACLCHECK(aclrtStreamWaitEvent(aclstream, slot.comm_done));
+            unpack_bucket(parsed[j], slot.flat_buf, aclstream);
+        }
+    }
+
+    for (Var* v : all_vars) {
+        v->note_storage_mutation();
+        acl_weight_nz_cache_invalidate(dev_id, v->mem_ptr, static_cast<size_t>(v->size));
+    }
+    if (runtime_device_state().sync_run) {
+        ACLCHECK(aclrtSynchronizeStream(aclstream));
+    }
+    return true;
+}
+
 struct hccl_finalizer {
     ~hccl_finalizer() {
+        hccl_ddp_cleanup_all();
         if (!hccl_inited) return;
         for (int i=(int)hccl_process_groups.size()-1; i>=1; --i) {
             auto& group = hccl_process_groups[i];

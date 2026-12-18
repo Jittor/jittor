@@ -255,6 +255,14 @@ def _ddp_all_reduce_hccl_bucketed(owner, pending, hccl_ops, world_size,
         if not buckets:
             return
         inv_world = 1.0 / float(world_size)
+        if not getattr(jt.flags, "keep_graph", 0):
+            hccl_lib = jt.compile_extern.get_library("hccl")
+            fast_ddp = getattr(hccl_lib, "hccl_ddp_all_reduce_buckets", None) if hccl_lib is not None else None
+            if callable(fast_ddp):
+                flat_grads = [g for b in buckets for g, _ in b]
+                bucket_sizes = [len(b) for b in buckets]
+                if fast_ddp(flat_grads, bucket_sizes, inv_world, 0):
+                    return
         scale_by_key = {}
         dep = []
         for bucket in buckets:

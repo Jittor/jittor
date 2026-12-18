@@ -985,6 +985,34 @@ def scaled_dot_product_attention_acl(
             def _fia_finish(res):
                 return res.transpose(1, 2) if fia_layout == "BSND" else res
 
+            if attn_mask is None:
+                if is_causal and query_length != source_length:
+                    return None
+                eager_sdpa = getattr(jt.core, "_acl_eager_sdpa", None)
+                if eager_sdpa is not None:
+                    eager_out = eager_sdpa(
+                        fia_q, fia_k, fia_v, scale_factor, bool(is_causal), fia_layout == "BSND"
+                    )
+                    if eager_out is not None:
+                        use_v1 = (1 < query_length == source_length <= 2048 and head_dim <= 256)
+                        scaled_dot_product_attention_acl.backend_name = (
+                            "acl_flash_attention_score_v1" if use_v1 else "acl_fused_infer_attention_v2"
+                        )
+                        return _fia_finish(eager_out)
+                # Lazy / graph-capture equal-length prefill (1 < S <= 2048, D <= 256):
+                # prefer FA_V1 (aclnnFlashAttentionScore via psetype=0) over FIA_V2.
+                if 1 < query_length == source_length <= 2048 and head_dim <= 256:
+                    scaled_dot_product_attention_acl.backend_name = "acl_flash_attention_score_v1"
+                    return _fia_finish(FlashAttentionACL(
+                        query_heads,
+                        fia_layout,
+                        scale=scale_factor,
+                        prob=1.0,
+                        nexttokens=0 if is_causal else 2147483647,
+                        sparsemode=2 if is_causal else 0,
+                        psetype=0,
+                    )(fia_q, fia_k, fia_v, None, None, None, _compressed_causal_mask() if is_causal else None))
+
             if is_causal:
                 if query_length != source_length:
                     return None

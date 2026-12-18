@@ -1044,6 +1044,7 @@ void shutdown_acl_backend() noexcept {
     acl_weight_nz_cache_clear();
     acl_eager_adamw_clear();
     acl_binary_scalar_pool_clear();
+    acl_eager_ops_scratch_clear();
     for (const auto& stream : owner->streams) {
         report_acl(aclrtSetDevice(stream.second.device), "select ACL unsubscribe device");
         if (stream.second.subscribed)
@@ -1144,13 +1145,6 @@ BackendOps make_acl_backend() {
 }
 
 
-bool acl_eager_memset_zero(void* ptr, size_t size, int dev_id) {
-    if (!ptr || size == 0) return true;
-    auto stream = backend_stream({BackendId::Acl, dev_id}, BackendStreamKind::Compute);
-    check_acl(
-        aclrtMemsetAsync(ptr, size, 0, size, static_cast<aclrtStream>(stream.handle)),
-        "aclrtMemsetAsync");
-    return true;
-}
+
 
 } // namespace jittor

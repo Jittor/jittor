@@ -413,8 +413,10 @@ PyObject* fast_matmul_dispatch(PyObject* a, PyObject* b, bool is_bmm,
                                PyObject* autocast_order, uint64 thread_id,
                                PyObject* cublas_matmul_provider,
                                PyObject* cublas_bmm_provider) {
+    const BackendId accel_backend = accelerator_backend_id();
     if (amp_reg || graph_capture_active() || keep_graph == 2
-            || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
+            || !runtime_use_cuda()
+            || (accel_backend != BackendId::Cuda && accel_backend != BackendId::Acl)
             || !autocast_order
             || PyThreadState_GetID(PyThreadState_Get()) != thread_id
             || PyList_GET_SIZE(autocast_order) != 0
@@ -429,6 +431,10 @@ PyObject* fast_matmul_dispatch(PyObject* a, PyObject* b, bool is_bmm,
             || has_blocking_torch_wrapper_state(a)
             || has_blocking_torch_wrapper_state(b))
         return nullptr;
+
+    if (accel_backend == BackendId::Acl) {
+        return acl_eager_matmul_fast(a, b, is_bmm, tensor_type);
+    }
 
     auto* left = GET_RAW_PTR(VarHolder, a);
     auto* right = GET_RAW_PTR(VarHolder, b);

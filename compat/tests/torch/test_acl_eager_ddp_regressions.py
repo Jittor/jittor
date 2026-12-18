@@ -309,3 +309,86 @@ class TestAclEagerDdpTorchRegressions(unittest.TestCase):
             y3 = lin(x3_t)
             ref_y3 = x3_np.transpose(0, 2, 1) @ lin.weight.detach().cpu().numpy().T + lin.bias.detach().cpu().numpy()
             np.testing.assert_allclose(y3.cpu().numpy(), ref_y3, rtol=1e-4, atol=1e-4)
+
+
+    def test_batch_d2_eager_groupnorm_sdpa_matmul_zeros_scatter_parity(self):
+        """Verify Batch D2 eager ops and factory/scatter fast paths match references."""
+        import jittor as jt
+        if not getattr(jt.compiler, "has_acl", False):
+            self.skipTest("requires ACL device")
+        import math
+        import numpy as np
+        import torch
+        import torch.nn.functional as F
+
+        rng = np.random.default_rng(2026)
+        with torch.no_grad():
+            # 1. zeros_like / empty_like / scatter_add_ all eager on ACL
+            x_np = rng.standard_normal((32, 128)).astype(np.float32)
+            idx_np = rng.integers(0, 128, size=(32, 128), dtype=np.int64)
+            x = torch.tensor(x_np, device="cuda")
+            idx = torch.tensor(idx_np, dtype=torch.int64, device="cuda")
+            torch.cuda.synchronize()
+            g = torch.gather(x, 1, idx)
+            z = torch.zeros_like(x)
+            e = torch.empty_like(x)
+            self.assertTrue(g.is_finished)
+            self.assertTrue(z.is_finished)
+            self.assertTrue(e.is_finished)
+            z.scatter_add_(1, idx, g)
+            self.assertTrue(z.is_finished)
+            ref_g = np.take_along_axis(x_np, idx_np, axis=1)
+            ref_z = np.zeros_like(x_np)
+            for r in range(x_np.shape[0]):
+                np.add.at(ref_z[r], idx_np[r], ref_g[r])
+            np.testing.assert_allclose(z.cpu().numpy(), ref_z, rtol=1e-4, atol=1e-4)
+
+            # 2. F.group_norm eager fp16
+            gn_x_np = rng.standard_normal((4, 32, 8, 8)).astype(np.float16)
+            gn_w_np = rng.standard_normal((32,)).astype(np.float16)
+            gn_b_np = rng.standard_normal((32,)).astype(np.float16)
+            gn_x = torch.tensor(gn_x_np, device="cuda")
+            gn_w = torch.tensor(gn_w_np, device="cuda")
+            gn_b = torch.tensor(gn_b_np, device="cuda")
+            torch.cuda.synchronize()
+            gn_y = F.group_norm(gn_x, 8, gn_w, gn_b, eps=1e-5)
+            self.assertTrue(gn_y.is_finished)
+            xg = gn_x_np.astype(np.float32).reshape(4, 8, 4, 64)
+            ref_gn = ((xg - xg.mean(axis=(2, 3), keepdims=True))
+                      / np.sqrt(xg.var(axis=(2, 3), keepdims=True) + 1e-5)).reshape(4, 32, 8, 8)
+            ref_gn = ref_gn * gn_w_np.astype(np.float32)[None, :, None, None] + gn_b_np.astype(np.float32)[None, :, None, None]
+            np.testing.assert_allclose(gn_y.float().cpu().numpy(), ref_gn, atol=2e-2, rtol=2e-2)
+
+            # 3. F.scaled_dot_product_attention eager FA_V1 bf16 causal
+            q_np = (rng.standard_normal((2, 8, 128, 64)) * 0.4).astype(np.float32)
+            k_np = (rng.standard_normal((2, 8, 128, 64)) * 0.4).astype(np.float32)
+            v_np = (rng.standard_normal((2, 8, 128, 64)) * 0.4).astype(np.float32)
+            q = torch.tensor(q_np, device="cuda", dtype=torch.bfloat16)
+            k = torch.tensor(k_np, device="cuda", dtype=torch.bfloat16)
+            v = torch.tensor(v_np, device="cuda", dtype=torch.bfloat16)
+            torch.cuda.synchronize()
+            sdpa_y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            self.assertTrue(sdpa_y.is_finished)
+            qf, kf, vf = q.float().cpu().numpy(), k.float().cpu().numpy(), v.float().cpu().numpy()
+            sc = np.matmul(qf, kf.transpose(0, 1, 3, 2)) / math.sqrt(64)
+            sc = np.where(np.triu(np.ones((128, 128), dtype=bool), k=1), -1e9, sc)
+            sc = sc - sc.max(axis=-1, keepdims=True)
+            ref_sdpa = np.matmul(np.exp(sc) / np.exp(sc).sum(axis=-1, keepdims=True), vf)
+            np.testing.assert_allclose(sdpa_y.float().cpu().numpy(), ref_sdpa, atol=3e-2, rtol=3e-2)
+
+            # 4. torch.matmul / a @ b / a @ b.T / torch.bmm eager
+            a2_np = (rng.standard_normal((32, 64)) * 0.3).astype(np.float32)
+            b2_np = (rng.standard_normal((48, 64)) * 0.3).astype(np.float32)
+            a2 = torch.tensor(a2_np, device="cuda") + 0.0
+            b2 = torch.tensor(b2_np, device="cuda") + 0.0
+            a3_np = (rng.standard_normal((4, 16, 32)) * 0.3).astype(np.float32)
+            b3_np = (rng.standard_normal((4, 32, 24)) * 0.3).astype(np.float32)
+            a3 = torch.tensor(a3_np, device="cuda") + 0.0
+            b3 = torch.tensor(b3_np, device="cuda") + 0.0
+            jt.sync_all(True)
+            c_mm = a2 @ b2.T
+            c_bmm = torch.bmm(a3, b3)
+            self.assertTrue(c_mm.is_finished)
+            self.assertTrue(c_bmm.is_finished)
+            np.testing.assert_allclose(c_mm.cpu().numpy(), a2_np @ b2_np.T, rtol=1e-4, atol=1e-4)
+            np.testing.assert_allclose(c_bmm.cpu().numpy(), np.matmul(a3_np, b3_np), rtol=1e-4, atol=1e-4)
