@@ -76,4 +76,20 @@ namespace jittor
         StridedSliceAssignV2OpRunner();
     };
 
+    class SpatialPadOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+    public:
+        SpatialPadOpRunner();
+    };
+
+    class SpatialPadBackwardOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+    public:
+        SpatialPadBackwardOpRunner();
+    };
+
 }

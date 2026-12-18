@@ -331,6 +331,10 @@ def _selu(input, inplace=False):
     res = _BACKEND_UNARY_EXT(input, 33, 0.0, 0.0, flags)
     if res is not None:
         return _activation_result(input, res, inplace)
+    from jittor._runtime.dispatch import try_dispatch
+    fast = try_dispatch("nn.selu", input)
+    if fast is not None:
+        return _activation_result(input, fast, inplace)
     a = 1.6732632423543772848170429916717
     s = 1.0507009873554804934193349852946
     le_zero = input <= 0
@@ -350,6 +354,10 @@ def _hardtanh(input, min_val=-1.0, max_val=1.0, inplace=False):
         res = _BACKEND_UNARY_EXT(input, 30, float(min_val), float(max_val), 0)
         if res is not None:
             return _activation_result(input, res, inplace)
+        from jittor._runtime.dispatch import try_dispatch
+        fast = try_dispatch("nn.hardtanh", input, min_val=min_val, max_val=max_val)
+        if fast is not None:
+            return _activation_result(input, fast, inplace)
     if dtype == "bool" or dtype.startswith("complex"):
         raise NotImplementedError(f"hardtanh does not support {dtype} inputs")
     if "int" in dtype:

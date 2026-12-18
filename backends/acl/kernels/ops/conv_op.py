@@ -172,21 +172,89 @@ def _conv_transpose_program(biased, stride, padding, output_padding, dilation,
     return program
 
 
-class ConvTranspose2dACL:
-    """Inference-only transpose convolution; admission is owned by neural.py."""
+_CONV_TRANSPOSE_BWD_PROGRAMS = {}
 
-    def __call__(self, x, weight, bias, stride, padding, output_padding,
-                 dilation, groups):
-        if not jt.flags.no_grad:
-            raise RuntimeError("ACL ConvTranspose2d requires no_grad; gradients are not implemented")
+
+def _conv_transpose_bwd_program(biased, stride, padding, output_padding, dilation,
+                                groups, cube_math_type):
+    key = (biased, stride, padding, output_padding, dilation, groups, cube_math_type)
+    program = _CONV_TRANSPOSE_BWD_PROGRAMS.get(key)
+    if program is None:
+        program = acl_program(
+            "ConvTranspose2dBackward", 3, 3 if biased else 2,
+            attributes={
+                "convStrides": list(stride),
+                "convPads": list(padding),
+                "convDilations": list(dilation),
+                "group": groups,
+                "convOutPads": list(output_padding),
+                "cube_math_type": cube_math_type,
+            },
+        )
+        _CONV_TRANSPOSE_BWD_PROGRAMS[key] = program
+    return program
+
+
+class _ConvTranspose2dGradFn(jt.Function):
+    def execute(self, x, weight, bias, stride, padding, output_padding,
+                dilation, groups):
+        self._x = x
+        self._w = weight
+        self._bias = bias
+        self._params = (tuple(stride), tuple(padding), tuple(output_padding),
+                        tuple(dilation), int(groups))
+        self._cube = 1 if allow_reduced_precision() else 0
         output_shape = (x.shape[0], weight.shape[1] * groups) + tuple(
             (size - 1) * step - 2 * pad + dil * (kernel - 1) + out_pad + 1
             for size, kernel, step, pad, out_pad, dil in zip(
                 x.shape[2:], weight.shape[2:], stride, padding, output_padding, dilation)
         )
         program = _conv_transpose_program(
-            bias is not None, tuple(stride), tuple(padding), tuple(output_padding),
-            tuple(dilation), groups, 1 if allow_reduced_precision() else 0,
+            bias is not None, *self._params, self._cube,
         )
         inputs = [x, weight] if bias is None else [x, weight, bias]
         return acl_emit(program, inputs, [x.dtype], [output_shape])[0]
+
+    def grad(self, grad_out):
+        x, w, bias = self._x, self._w, self._bias
+        biased = bias is not None
+        program = _conv_transpose_bwd_program(biased, *self._params, self._cube)
+        if biased:
+            dx, dw, db = acl_emit(
+                program, [grad_out.contiguous(), x, w],
+                [x.dtype, w.dtype, bias.dtype],
+                [x.shape, w.shape, bias.shape],
+            )
+            return dx, dw, db
+        dx, dw = acl_emit(
+            program, [grad_out.contiguous(), x, w],
+            [x.dtype, w.dtype],
+            [x.shape, w.shape],
+        )
+        return dx, dw
+
+
+class ConvTranspose2dACL:
+    """ACL 2D transpose convolution with native forward and backward."""
+
+    def __call__(self, x, weight, bias, stride, padding, output_padding,
+                 dilation, groups):
+        if getattr(jt.flags, "no_grad", 0):
+            output_shape = (x.shape[0], weight.shape[1] * groups) + tuple(
+                (size - 1) * step - 2 * pad + dil * (kernel - 1) + out_pad + 1
+                for size, kernel, step, pad, out_pad, dil in zip(
+                    x.shape[2:], weight.shape[2:], stride, padding, output_padding, dilation)
+            )
+            program = _conv_transpose_program(
+                bias is not None, tuple(stride), tuple(padding), tuple(output_padding),
+                tuple(dilation), groups, 1 if allow_reduced_precision() else 0,
+            )
+            inputs = [x, weight] if bias is None else [x, weight, bias]
+            return acl_emit(program, inputs, [x.dtype], [output_shape])[0]
+        if bias is None:
+            return _ConvTranspose2dGradFn.apply(
+                x, weight, None, stride, padding, output_padding, dilation, groups
+            )
+        return _ConvTranspose2dGradFn.apply(
+            x, weight, bias, stride, padding, output_padding, dilation, groups
+        )

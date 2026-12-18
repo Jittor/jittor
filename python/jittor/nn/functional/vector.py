@@ -40,6 +40,10 @@ def glu(input, dim=-1):
     res = _BACKEND_GLU(input, int(dim))
     if res is not None:
         return res
+    from jittor._runtime.dispatch import try_dispatch
+    fast = try_dispatch("nn.glu", input, dim=int(dim))
+    if fast is not None:
+        return fast
     half = size // 2
     a, b = input.split([half, half], dim=dim)
     return a * b.sigmoid()

@@ -1002,4 +1002,58 @@ extern "C" void jt_reduce_sum_dispatch(
         }
         return;
     }
+
+    namespace
+    {
+        struct ScopedIntArray
+        {
+            aclIntArray *ptr = nullptr;
+            explicit ScopedIntArray(const vector<int64_t> &v)
+            {
+                ptr = aclCreateIntArray(v.empty() ? nullptr : v.data(), v.size());
+            }
+            ~ScopedIntArray() { if (ptr) aclDestroyIntArray(ptr); }
+            ScopedIntArray(const ScopedIntArray &) = delete;
+            ScopedIntArray &operator=(const ScopedIntArray &) = delete;
+        };
+    }
+
+    LogSumExpOpRunner::LogSumExpOpRunner() : BaseOpRunner("LogSumExp") {}
+    void LogSumExpOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        (void)it;
+        auto attr = dynamic_cast<StatReduceAttr *>(op_attr.get());
+        CHECK(attr != nullptr) << "LogSumExpOpRunner missing StatReduceAttr";
+        ScopedIntArray dims_arr(attr->dims);
+        ret = aclnnLogSumExpGetWorkspaceSize(
+            inputTensors[0], dims_arr.ptr, attr->keepdim,
+            outputTensors[0], &workspaceSize, &executor);
+        launch(ret, aclnnLogSumExp, true);
+    }
+
+    StdOpRunner::StdOpRunner() : BaseOpRunner("Std") {}
+    void StdOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        (void)it;
+        auto attr = dynamic_cast<StatReduceAttr *>(op_attr.get());
+        CHECK(attr != nullptr) << "StdOpRunner missing StatReduceAttr";
+        ScopedIntArray dims_arr(attr->dims);
+        ret = aclnnStdGetWorkspaceSize(
+            inputTensors[0], dims_arr.ptr, attr->correction, attr->keepdim,
+            outputTensors[0], &workspaceSize, &executor);
+        launch(ret, aclnnStd, true);
+    }
+
+    VarCorrectionOpRunner::VarCorrectionOpRunner() : BaseOpRunner("VarCorrection") {}
+    void VarCorrectionOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        (void)it;
+        auto attr = dynamic_cast<StatReduceAttr *>(op_attr.get());
+        CHECK(attr != nullptr) << "VarCorrectionOpRunner missing StatReduceAttr";
+        ScopedIntArray dims_arr(attr->dims);
+        ret = aclnnVarCorrectionGetWorkspaceSize(
+            inputTensors[0], dims_arr.ptr, attr->correction, attr->keepdim,
+            outputTensors[0], &workspaceSize, &executor);
+        launch(ret, aclnnVarCorrection, true);
+    }
 }

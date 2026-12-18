@@ -121,11 +121,42 @@ def pad(x, padding=None, mode="constant", value=0, pad=None):
             if result is not None:
                 return result
 
-    backend = dispatch_context(x).backend if mode in ("constant", "replicate") else None
-    if backend == "acl":
-        result = _concat_pad(x, left, right, mode, value)
+    if mode in ("reflect", "replicate", "circular"):
+        from ..._runtime.dispatch import try_dispatch
+        result = try_dispatch("nn.spatial_pad", x, padding, mode)
         if result is not None:
             return result
+
+    backend = dispatch_context(x).backend if mode in ("constant", "replicate", "circular") else None
+    if backend == "acl":
+        if mode == "circular" and all(w >= 0 for w in padding):
+            cur = x
+            ok = True
+            for axis in range(cur.ndim - 1, -1, -1):
+                pl, pr = left[axis], right[axis]
+                if pl == 0 and pr == 0:
+                    continue
+                sz = int(cur.shape[axis])
+                if sz <= 0 or pl > sz or pr > sz:
+                    ok = False
+                    break
+                parts = []
+                if pl > 0:
+                    sl = [slice(None)] * cur.ndim
+                    sl[axis] = slice(sz - pl, sz)
+                    parts.append(cur[tuple(sl)])
+                parts.append(cur)
+                if pr > 0:
+                    sr = [slice(None)] * cur.ndim
+                    sr[axis] = slice(0, pr)
+                    parts.append(cur[tuple(sr)])
+                cur = jt.concat(parts, dim=axis)
+            if ok:
+                return cur
+        else:
+            result = _concat_pad(x, left, right, mode, value)
+            if result is not None:
+                return result
 
     # Spatial padding can run in storage order, keeping the channel axis
     # contiguous for the next convolution.

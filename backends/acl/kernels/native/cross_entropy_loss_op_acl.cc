@@ -354,6 +354,113 @@ extern "C" void jt_asc_ce_sanitize_launch(
         launch(ret, aclnnCrossEntropyLossGrad, true);
         return;
     }
+
+    BinaryCrossEntropyOpRunner::BinaryCrossEntropyOpRunner() : BaseOpRunner("BinaryCrossEntropy") {}
+    void BinaryCrossEntropyOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        (void)it;
+        auto attr = dynamic_cast<LossReductionAttr *>(op_attr.get());
+        CHECK(attr != nullptr) << "BinaryCrossEntropyOpRunner missing LossReductionAttr";
+        aclTensor *weight = attr->hasWeight ? inputTensors[2] : nullptr;
+        ret = aclnnBinaryCrossEntropyGetWorkspaceSize(
+            inputTensors[0], inputTensors[1], weight, attr->reduction,
+            outputTensors[0], &workspaceSize, &executor);
+        launch(ret, aclnnBinaryCrossEntropy, true);
+    }
+
+    BinaryCrossEntropyBackwardOpRunner::BinaryCrossEntropyBackwardOpRunner() : BaseOpRunner("BinaryCrossEntropyBackward") {}
+    void BinaryCrossEntropyBackwardOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        (void)it;
+        auto attr = dynamic_cast<LossReductionAttr *>(op_attr.get());
+        CHECK(attr != nullptr) << "BinaryCrossEntropyBackwardOpRunner missing LossReductionAttr";
+        aclTensor *weight = attr->hasWeight ? inputTensors[3] : nullptr;
+        ret = aclnnBinaryCrossEntropyBackwardGetWorkspaceSize(
+            inputTensors[0], inputTensors[1], inputTensors[2], weight, attr->reduction,
+            outputTensors[0], &workspaceSize, &executor);
+        launch(ret, aclnnBinaryCrossEntropyBackward, true);
+    }
+
+    BinaryCrossEntropyWithLogitsOpRunner::BinaryCrossEntropyWithLogitsOpRunner() : BaseOpRunner("BinaryCrossEntropyWithLogits") {}
+    void BinaryCrossEntropyWithLogitsOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        (void)it;
+        auto attr = dynamic_cast<LossReductionAttr *>(op_attr.get());
+        CHECK(attr != nullptr) << "BinaryCrossEntropyWithLogitsOpRunner missing LossReductionAttr";
+        size_t idx = 2;
+        aclTensor *weight = attr->hasWeight ? inputTensors[idx++] : nullptr;
+        aclTensor *pos_weight = attr->hasPosWeight ? inputTensors[idx++] : nullptr;
+        ret = aclnnBinaryCrossEntropyWithLogitsGetWorkspaceSize(
+            inputTensors[0], inputTensors[1], weight, pos_weight, attr->reduction,
+            outputTensors[0], &workspaceSize, &executor);
+        launch(ret, aclnnBinaryCrossEntropyWithLogits, true);
+    }
+
+    BinaryCrossEntropyWithLogitsBackwardOpRunner::BinaryCrossEntropyWithLogitsBackwardOpRunner() : BaseOpRunner("BinaryCrossEntropyWithLogitsBackward") {}
+    void BinaryCrossEntropyWithLogitsBackwardOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        (void)it;
+        auto attr = dynamic_cast<LossReductionAttr *>(op_attr.get());
+        CHECK(attr != nullptr) << "BinaryCrossEntropyWithLogitsBackwardOpRunner missing LossReductionAttr";
+        size_t idx = 3;
+        aclTensor *weight = attr->hasWeight ? inputTensors[idx++] : nullptr;
+        aclTensor *pos_weight = attr->hasPosWeight ? inputTensors[idx++] : nullptr;
+        ret = aclnnBinaryCrossEntropyWithLogitsBackwardGetWorkspaceSize(
+            inputTensors[0], inputTensors[1], inputTensors[2], weight, pos_weight, attr->reduction,
+            outputTensors[0], &workspaceSize, &executor);
+        launch(ret, aclnnBinaryCrossEntropyWithLogitsBackward, true);
+    }
+
+    SmoothL1LossOpRunner::SmoothL1LossOpRunner() : BaseOpRunner("SmoothL1Loss") {}
+    void SmoothL1LossOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        (void)it;
+        auto attr = dynamic_cast<LossReductionAttr *>(op_attr.get());
+        CHECK(attr != nullptr) << "SmoothL1LossOpRunner missing LossReductionAttr";
+        ret = aclnnSmoothL1LossGetWorkspaceSize(
+            inputTensors[0], inputTensors[1], attr->reduction, static_cast<float>(attr->beta),
+            outputTensors[0], &workspaceSize, &executor);
+        launch(ret, aclnnSmoothL1Loss, true);
+    }
+
+    SmoothL1LossBackwardOpRunner::SmoothL1LossBackwardOpRunner() : BaseOpRunner("SmoothL1LossBackward") {}
+    void SmoothL1LossBackwardOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        (void)it;
+        auto attr = dynamic_cast<LossReductionAttr *>(op_attr.get());
+        CHECK(attr != nullptr) << "SmoothL1LossBackwardOpRunner missing LossReductionAttr";
+        ret = aclnnSmoothL1LossBackwardGetWorkspaceSize(
+            inputTensors[0], inputTensors[1], inputTensors[2], attr->reduction, static_cast<float>(attr->beta),
+            outputTensors[0], &workspaceSize, &executor);
+        launch(ret, aclnnSmoothL1LossBackward, true);
+    }
+
+    NLLLossOpRunner::NLLLossOpRunner() : BaseOpRunner("NLLLoss") {}
+    void NLLLossOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        (void)it;
+        auto attr = dynamic_cast<LossReductionAttr *>(op_attr.get());
+        CHECK(attr != nullptr) << "NLLLossOpRunner missing LossReductionAttr";
+        aclTensor *weight = attr->hasWeight ? inputTensors[2] : nullptr;
+        ret = aclnnNLLLossGetWorkspaceSize(
+            inputTensors[0], inputTensors[1], weight, attr->reduction, attr->ignoreIndex,
+            outputTensors[0], outputTensors[1], &workspaceSize, &executor);
+        launch(ret, aclnnNLLLoss, true);
+    }
+
+    NLLLossBackwardOpRunner::NLLLossBackwardOpRunner() : BaseOpRunner("NLLLossBackward") {}
+    void NLLLossBackwardOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        (void)it;
+        auto attr = dynamic_cast<LossReductionAttr *>(op_attr.get());
+        CHECK(attr != nullptr) << "NLLLossBackwardOpRunner missing LossReductionAttr";
+        aclTensor *weight = attr->hasWeight ? inputTensors[4] : nullptr;
+        ret = aclnnNLLLossBackwardGetWorkspaceSize(
+            inputTensors[0], inputTensors[1], inputTensors[2], weight,
+            attr->reduction, attr->ignoreIndex, inputTensors[3],
+            outputTensors[0], &workspaceSize, &executor);
+        launch(ret, aclnnNLLLossBackward, true);
+    }
 }
 
 extern "C" int jt_acl_ce_sanitize_available()

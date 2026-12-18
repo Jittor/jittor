@@ -551,12 +551,32 @@ def rfft(input, n=None, dim=-1, norm=None):
         fast = _cufft_1d(input, n, dim, False, norm=norm, keep=keep)
         if fast is not None:
             return fast
-    full = _fft_core(input, n, dim, False, norm)
-    real, imag = full.real, full.imag
-    slices = [slice(None)] * real.ndim
-    slices[dim if dim >= 0 else dim + real.ndim] = slice(0, keep)
-    selection = tuple(slices)
-    return _make_complex(real[selection], imag[selection])
+    value, restore = _to_last(input, dim)
+    real0, imag0 = _real_imag(value)
+    real = _resize_last(real0, n)
+    length = real.shape[-1]
+    keep = length // 2 + 1
+    cosine, sine = _dft_mats(length, False, real)
+    if real.dtype != cosine.dtype:
+        real = real.cast(cosine.dtype)
+    cos_t = cosine[:keep].transpose(1, 0)
+    sin_t = sine[:keep].transpose(1, 0)
+    out_real = jt.matmul(real, cos_t)
+    out_imag = jt.matmul(real, sin_t)
+    if imag0 is not None:
+        imag = _resize_last(imag0, n)
+        if imag.dtype != cosine.dtype:
+            imag = imag.cast(cosine.dtype)
+        out_real = out_real - jt.matmul(imag, sin_t)
+        out_imag = out_imag + jt.matmul(imag, cos_t)
+    scale = _fft_norm_scale(length, False, norm)
+    if scale != 1.0:
+        out_real = out_real * scale
+        out_imag = out_imag * scale
+    output = _make_complex(out_real, out_imag)
+    if restore is not None:
+        output = output.permute(*restore)
+    return output
 
 
 def _resize_at(value, dim, size):
@@ -688,7 +708,20 @@ def irfft(input, n=None, dim=-1, norm=None):
             mirrored = tuple(slices)
             real = jt.concat([real, jt.flip(real[mirrored], dim=dimension)], dim=dimension)
             imag = jt.concat([imag, -jt.flip(imag[mirrored], dim=dimension)], dim=dimension)
-        return _fft_core(_make_complex(real, imag), None, dim, True, norm).real
+        real_l, restore = _to_last(real, dimension)
+        imag_l, _ = _to_last(imag, dimension)
+        cosine, sine = _dft_mats(length, True, real_l)
+        if real_l.dtype != cosine.dtype:
+            real_l = real_l.cast(cosine.dtype)
+        if imag_l.dtype != cosine.dtype:
+            imag_l = imag_l.cast(cosine.dtype)
+        out_real = jt.matmul(real_l, cosine.transpose(1, 0)) - jt.matmul(imag_l, sine.transpose(1, 0))
+        scale = _fft_norm_scale(length, True, norm)
+        if scale != 1.0:
+            out_real = out_real * scale
+        if restore is not None:
+            out_real = out_real.permute(*restore)
+        return out_real
 
 
 def _resolve_nd_dims(ndim, s, dim):

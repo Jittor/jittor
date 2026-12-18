@@ -338,6 +338,10 @@ def log2(x):
     res = _BACKEND_UNARY_EXT(x, 3, 0.0, 0.0, 0)
     if res is not None:
         return res
+    from jittor._runtime.dispatch import try_dispatch
+    fast = try_dispatch("math.log2", x)
+    if fast is not None:
+        return fast
     return jt.log(x)/math.log(2.0)
 
 
@@ -422,7 +426,7 @@ def _isnan_acl(x):
     if not _ieee_acl():
         pos, neg = _inf_masks_acl(x)
         return jt.logical_and(pos, neg)
-    return jt.logical_not((x >= 0) | (x <= 0))
+    return jt.ops.binary(x, x, "not_equal")
 
 
 def _isinf_acl(x):
@@ -432,6 +436,10 @@ def _isinf_acl(x):
     if not _ieee_acl():
         pos, neg = _inf_masks_acl(x)
         return jt.logical_xor(pos, neg)
+    from jittor._runtime.dispatch import try_dispatch
+    fast = try_dispatch("math.isinf", x)
+    if fast is not None:
+        return fast
     return x.abs() == float("inf")
 
 
@@ -442,6 +450,10 @@ def _isfinite_acl(x):
     if not _ieee_acl():
         pos, neg = _inf_masks_acl(x)
         return jt.logical_not(jt.logical_or(pos, neg))
+    from jittor._runtime.dispatch import try_dispatch
+    fast = try_dispatch("math.isfinite", x)
+    if fast is not None:
+        return fast
     return x.abs() < float("inf")
 
 

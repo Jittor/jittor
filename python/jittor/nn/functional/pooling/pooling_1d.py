@@ -2,7 +2,7 @@
 
 import jittor as jt
 from jittor._core.var import device_scope_like
-from jittor._runtime.dispatch import backend_op
+from jittor._runtime.dispatch import backend_op, try_dispatch
 from .average import _window_counts
 
 _BACKEND_AVG_POOL = backend_op("avg_pool")
@@ -86,6 +86,22 @@ def _max_pool1d_batched(x, *, ceil_mode, kernel_size, padding, return_indices, s
         lo = (L + 2 * p - k + s - 1) // s + 1
     else:
         lo = (L + 2 * p - k) // s + 1
+    if lo > 0 and (lo - 1) * s < L + p:
+        cast_bf16 = (
+            not getattr(jt.flags, "no_grad", 0)
+            and str(x.dtype).replace("torch.", "") == "bfloat16"
+        )
+        x_in = x.cast("float32") if cast_bf16 else x
+        fast = try_dispatch(
+            "nn.pool2d", x_in.reshape((N, C, 1, L)), (1, int(k)), (1, int(s)),
+            (0, int(p)), None, bool(return_indices), bool(ceil_mode), False, "maximum",
+        )
+        if fast is not None:
+            if return_indices and isinstance(fast, tuple):
+                v = fast[0].reshape((N, C, int(lo)))
+                return (v.cast("bfloat16") if cast_bf16 else v), fast[1].reshape((N, C, int(lo)))
+            v = fast.reshape((N, C, int(lo)))
+            return v.cast("bfloat16") if cast_bf16 else v
     if not return_indices and lo > 0 and (lo - 1) * s < L + p:
         res = _BACKEND_MAX_POOL(
             x.reshape((N, C, 1, L)), [1, int(k)], [1, int(s)], [0, int(p)],
@@ -131,6 +147,12 @@ def _avg_pool1d_batched(x, *, ceil_mode, count_include_pad, kernel_size, padding
     else:
         lo = (L + 2 * p - k) // s + 1
     if lo > 0:
+        fast = try_dispatch(
+            "nn.pool2d", x.reshape((N, C, 1, L)), (1, int(k)), (1, int(s)),
+            (0, int(p)), None, False, bool(ceil_mode), bool(count_include_pad), "mean",
+        )
+        if fast is not None:
+            return fast.reshape((N, C, int(lo)))
         res = _BACKEND_AVG_POOL(
             x.reshape((N, C, 1, L)), [1, int(k)], [1, int(s)], [0, int(p)],
             [1, int(lo)], bool(count_include_pad), 0,

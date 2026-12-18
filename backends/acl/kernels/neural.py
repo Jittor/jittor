@@ -12,7 +12,6 @@ from .ops.conv_op import ConvACL, ConvTranspose2dACL
 from .ops.bmm_op import BmmACL
 from .ops.cross_entropy_loss_op import CrossEntropyLossACL
 from .ops.gelu_op import GeluACL
-from .ops.grid_sample_op import GridSampler2DACL
 from .ops.matmul_op import LinearBiasACL, MatmulACL
 from .ops.upsample_op import UpsampleNearest2dACL, UpsampleBicubic2dACL, UpsampleBilinear2dACL
 from .ops.relu_op import ReLUACL, LeakyReLUACL
@@ -22,6 +21,7 @@ from .ops.pool_op import PoolACL, AdaptiveAvgPool2dACL
 from .ops.rope_op import RotaryPositionEmbeddingACL
 from ._soc import (
     soc_name,
+    acl_float_ok,
     allow_reduced_precision,
     kernel_available,
     supports_bfloat16,
@@ -140,18 +140,22 @@ def conv3d_acl(x, weight, stride=1, padding=0, dilation=1, groups=1):
 
 def conv_transpose2d_supported(x, weight, bias, stride, padding, output_padding,
                                dilation, groups):
-    # Validated on 310P only. A 910B keeps its existing path until its SDK
-    # transpose forward/precision contract has independent device evidence.
-    if (not soc_name().startswith("Ascend310P") or not jt.flags.no_grad
+    soc = soc_name()
+    is_310p = soc.startswith("Ascend310P")
+    is_910b = soc.startswith("Ascend910B")
+    if (not (is_310p or is_910b)
+            or (is_310p and not jt.flags.no_grad)
+            or (not jt.flags.no_grad and not kernel_available("ConvTranspose2dBackward"))
             or x.ndim != 4 or weight.ndim != 4
-            or not _dtype_in(x, ("float16", "float32"))
+            or not _dtype_in(x, _F16_F32_BF16)
+            or (_dtype_in(x, ("bfloat16",)) and not supports_bfloat16())
             or str(weight.dtype) != str(x.dtype)
             or not x._storage_is_contiguous() or not weight._storage_is_contiguous()
             or any(int(size) <= 0 for size in tuple(x.shape) + tuple(weight.shape))
             or not isinstance(groups, Integral) or isinstance(groups, bool)
             or groups <= 0 or x.shape[1] != weight.shape[0] or x.shape[1] % groups):
         return False
-    if _dtype_in(x, ("float32",)) and not allow_reduced_precision():
+    if _dtype_in(x, ("float32",)) and not (supports_fp32_cube() or allow_reduced_precision()):
         return False
     for values in (stride, padding, output_padding, dilation):
         if (not isinstance(values, (tuple, list)) or len(values) != 2
@@ -239,17 +243,28 @@ def linear_bias_acl(x, weight, bias):
 
 
 def grid_sample_supported(input, grid, mode="bilinear", padding_mode="zeros", align_corners=False):
-    return (soc_name().startswith("Ascend310P") and bool(jt.flags.no_grad)
-            and mode == "bilinear" and padding_mode == "zeros" and align_corners is False
+    soc = soc_name()
+    is_310p = soc.startswith("Ascend310P")
+    is_910b = soc.startswith("Ascend910B")
+    if not (is_310p or is_910b):
+        return False
+    if is_310p and (not bool(jt.flags.no_grad) or mode != "bilinear"
+                    or padding_mode != "zeros" or align_corners is not False
+                    or _dtype_in(input, ("bfloat16",))):
+        return False
+    return (mode in ("bilinear", "nearest")
+            and padding_mode in ("zeros", "border", "reflection")
+            and isinstance(align_corners, bool)
             and input.ndim == 4 and grid.ndim == 4
             and input.shape[0] == grid.shape[0] and grid.shape[-1] == 2
-            and _dtype_in(input, ("float16", "float32"))
+            and _dtype_in(input, _F16_F32_BF16)
             and str(input.dtype) == str(grid.dtype)
             and all(int(size) > 0 for size in tuple(input.shape) + tuple(grid.shape)))
 
 
 def grid_sample_acl(input, grid, mode="bilinear", padding_mode="zeros", align_corners=False):
-    return GridSampler2DACL()(input, grid)
+    from .ops.grid_sample_op import GridSampler2DACL
+    return GridSampler2DACL()(input, grid, mode=mode, padding_mode=padding_mode, align_corners=align_corners)
 
 
 def matmul_acl(x1, x2, trans_a=False, trans_b=False):
@@ -299,9 +314,12 @@ def _transpose_last_two(x):
 
 
 def resize_acl(input, size, mode="nearest", align_corners=False, tf_mode=False):
-    if (mode == "bilinear" and soc_name().startswith("Ascend310P")
-            and input.ndim == 4 and _dtype_in(input, ("float16", "float32"))
-            and getattr(jt.flags, "no_grad", 0) and not tf_mode
+    soc = soc_name()
+    if (mode == "bilinear" and (soc.startswith("Ascend310P") or soc.startswith("Ascend910B"))
+            and input.ndim == 4 and _dtype_in(input, _F16_F32_BF16)
+            and (not _dtype_in(input, ("bfloat16",)) or supports_bfloat16())
+            and (soc.startswith("Ascend910B") or getattr(jt.flags, "no_grad", 0))
+            and not tf_mode
             and all(int(value) > 0 for value in input.shape)):
         if isinstance(size, int):
             size = (size, size)
@@ -388,7 +406,8 @@ def cross_entropy_loss_acl(output, target, weight=None, ignore_index=None,
         return None
     if not isinstance(output, jt.Var) or not isinstance(target, jt.Var):
         return None
-    if str(output.dtype) != "float32" and _jittor_dtype_name(output.dtype) != "float32":
+    out_dt = _jittor_dtype_name(output.dtype)
+    if out_dt not in _F16_F32_BF16 or (out_dt == "bfloat16" and not supports_bfloat16()):
         return None
     if not _dtype_in(target, _INT32_INT64):
         return None
@@ -421,15 +440,19 @@ def cross_entropy_loss_acl(output, target, weight=None, ignore_index=None,
         if runner is None:
             runner = _CROSS_ENTROPY_ACL = CrossEntropyLossACL()
         raw_loss, target_weight, denom = runner.sanitized(output, target, ignore_val)
+        if out_dt != "float32":
+            raw_loss = raw_loss.float32()
         loss = raw_loss * target_weight
         if reduction == "sum":
-            return loss.sum()
-        if reduction == "mean":
+            res = loss.sum()
+        elif reduction == "mean":
             loss_sum = loss.sum()
             if denom.shape != loss_sum.shape:
                 denom = denom.reshape(loss_sum.shape)
-            return loss_sum / denom
-        return loss.reshape(target_shape)
+            res = loss_sum / denom
+        else:
+            res = loss.reshape(target_shape)
+        return res.cast(out_dt) if out_dt != "float32" else res
 
     # jittor gives an out-of-range label -- and one equal to ignore_index --
     # weight zero and keeps it out of the mean's denominator. aclnnCrossEntropy
@@ -445,12 +468,17 @@ def cross_entropy_loss_acl(output, target, weight=None, ignore_index=None,
     # own width and the result is widened before it reaches the aclnn op.
     in_range = (target * valid.cast(target.dtype)).cast("int64")
     target_weight = valid.float32()
-    loss = CrossEntropyLossACL()(output, in_range) * target_weight
+    raw_loss = CrossEntropyLossACL()(output, in_range)
+    if out_dt != "float32":
+        raw_loss = raw_loss.float32()
+    loss = raw_loss * target_weight
     if reduction == "sum":
-        return loss.sum()
-    if reduction == "mean":
-        return loss.sum() / target_weight.sum()
-    return loss.reshape(target_shape)
+        res = loss.sum()
+    elif reduction == "mean":
+        res = loss.sum() / target_weight.sum()
+    else:
+        res = loss.reshape(target_shape)
+    return res.cast(out_dt) if out_dt != "float32" else res
 
 
 def _silu_acl(x, inplace=False):
@@ -839,5 +867,229 @@ def neox_rope_acl(x, cos, sin):
     return out
 
 
+def avg_pool3d_acl(x, kernel_size, stride, padding, ceil_mode, count_include_pad):
+    if (x.ndim != 5 or not kernel_available("Avgpool3d")
+            or (not getattr(jt.flags, "no_grad", 0) and not kernel_available("Avgpool3dBackward"))
+            or not _dtype_in(x, _F16_F32_BF16)
+            or (_dtype_in(x, ("bfloat16",)) and not supports_bfloat16())):
+        return None
+    from .ops.pool_op import Avgpool3dACL
+    return Avgpool3dACL.apply(x, kernel_size, stride, padding, ceil_mode, count_include_pad)
+
+
+def max_pool3d_acl(x, kernel_size, stride, padding, dilation, return_indices, ceil_mode):
+    if (x.ndim != 5 or not kernel_available("Maxpool3d")
+            or (not getattr(jt.flags, "no_grad", 0) and not kernel_available("Maxpool3dBackward"))
+            or not _dtype_in(x, _F16_F32_BF16)
+            or (_dtype_in(x, ("bfloat16",)) and not supports_bfloat16())):
+        return None
+    from .ops.pool_op import Maxpool3dACL
+    return Maxpool3dACL.apply(x, kernel_size, stride, padding, dilation, ceil_mode, return_indices)
+
+
 def adaptive_avg_pool2d_acl(x, output_size):
     return AdaptiveAvgPool2dACL()(x, output_size)
+
+
+def _acl_act_ok(x):
+    return acl_float_ok(x, jt.Var, _jittor_dtype_name)
+
+
+def mish_acl(x):
+    if _acl_act_ok(x):
+        from .ops.activation_op import MishACL
+        return MishACL()(x)
+    return None
+
+
+def logsigmoid_acl(x):
+    if _acl_act_ok(x):
+        from .ops.activation_op import LogSigmoidACL
+        return LogSigmoidACL()(x)
+    return None
+
+
+def softplus_acl(x, beta=1.0, threshold=20.0):
+    if _acl_act_ok(x):
+        from .ops.activation_op import SoftplusACL
+        return SoftplusACL()(x, beta=beta, threshold=threshold)
+    return None
+
+
+def selu_acl(x):
+    if _acl_act_ok(x):
+        from .ops.activation_op import SeluACL
+        return SeluACL()(x)
+    return None
+
+
+def elu_acl(x, alpha=1.0):
+    if _acl_act_ok(x):
+        from .ops.activation_op import EluACL
+        return EluACL()(x, alpha=alpha)
+    return None
+
+
+def celu_acl(x, alpha=1.0):
+    if _acl_act_ok(x) and float(alpha) != 0.0:
+        from .ops.activation_op import CeluACL
+        return CeluACL()(x, alpha=alpha)
+    return None
+
+
+def hardswish_acl(x):
+    if _acl_act_ok(x):
+        from .ops.activation_op import HardswishACL
+        return HardswishACL()(x)
+    return None
+
+
+def hardsigmoid_acl(x):
+    if _acl_act_ok(x):
+        from .ops.activation_op import HardsigmoidACL
+        return HardsigmoidACL()(x)
+    return None
+
+
+def hardtanh_acl(x, min_val=-1.0, max_val=1.0):
+    if _acl_act_ok(x):
+        lo = float(min_val)
+        hi = float(max_val)
+        if lo == lo and hi == hi and lo <= hi:
+            from .ops.activation_op import HardtanhACL
+            return HardtanhACL()(x, min_val=lo, max_val=hi)
+    return None
+
+
+def prelu_acl(x, weight):
+    if (
+        _acl_act_ok(x)
+        and isinstance(weight, jt.Var)
+        and weight.ndim <= 1
+        and _jittor_dtype_name(weight.dtype) == _jittor_dtype_name(x.dtype)
+        and (weight.numel() == 1 or (x.ndim >= 2 and weight.numel() == int(x.shape[1])))
+    ):
+        from .ops.activation_op import PreluACL
+        return PreluACL.apply(x, weight)
+    return None
+
+
+def glu_acl(x, dim=-1):
+    if _acl_act_ok(x) and x.ndim >= 1:
+        axis = int(dim)
+        if axis < 0:
+            axis += int(x.ndim)
+        if 0 <= axis < int(x.ndim) and int(x.shape[axis]) % 2 == 0:
+            from .ops.activation_op import GluACL
+            return GluACL()(x, dim=axis)
+    return None
+
+
+def binary_cross_entropy_acl(input, target, weight=None, reduction="mean"):
+    if (
+        _acl_act_ok(input)
+        and isinstance(target, jt.Var)
+        and tuple(int(s) for s in input.shape) == tuple(int(s) for s in target.shape)
+        and _jittor_dtype_name(input.dtype) == _jittor_dtype_name(target.dtype)
+        and reduction in ("none", "mean", "sum")
+        and target.is_stop_grad()
+    ):
+        if weight is not None:
+            if (
+                not isinstance(weight, jt.Var)
+                or not weight.is_stop_grad()
+                or _jittor_dtype_name(weight.dtype) != _jittor_dtype_name(input.dtype)
+                or tuple(int(s) for s in weight.shape) != tuple(int(s) for s in input.shape)
+            ):
+                return None
+        from .ops.loss_op import BinaryCrossEntropyACL
+        return BinaryCrossEntropyACL.apply(input, target, weight, reduction)
+    return None
+
+
+def bce_with_logits_acl(output, target, weight=None, pos_weight=None, reduction="mean"):
+    if (
+        _acl_act_ok(output)
+        and isinstance(target, jt.Var)
+        and tuple(int(s) for s in output.shape) == tuple(int(s) for s in target.shape)
+        and _jittor_dtype_name(output.dtype) == _jittor_dtype_name(target.dtype)
+        and reduction in ("none", "mean", "sum")
+        and target.is_stop_grad()
+    ):
+        if weight is not None:
+            if (
+                not isinstance(weight, jt.Var)
+                or not weight.is_stop_grad()
+                or _jittor_dtype_name(weight.dtype) != _jittor_dtype_name(output.dtype)
+            ):
+                return None
+        if pos_weight is not None:
+            if (
+                not isinstance(pos_weight, jt.Var)
+                or not pos_weight.is_stop_grad()
+                or _jittor_dtype_name(pos_weight.dtype) != _jittor_dtype_name(output.dtype)
+            ):
+                return None
+        from .ops.loss_op import BCEWithLogitsACL
+        return BCEWithLogitsACL.apply(output, target, weight, pos_weight, reduction)
+    return None
+
+
+def smooth_l1_loss_acl(y_true, y_pred, reduction="mean", beta=1.0):
+    if (
+        _acl_act_ok(y_true)
+        and isinstance(y_pred, jt.Var)
+        and tuple(int(s) for s in y_true.shape) == tuple(int(s) for s in y_pred.shape)
+        and _jittor_dtype_name(y_true.dtype) == _jittor_dtype_name(y_pred.dtype)
+        and reduction in ("none", "mean", "sum")
+        and float(beta) > 0.0
+    ):
+        from .ops.loss_op import SmoothL1LossACL
+        return SmoothL1LossACL.apply(y_true, y_pred, reduction, float(beta))
+    return None
+
+
+def nll_loss_acl(output, target, weight=None, ignore_index=-100, reduction="mean"):
+    if (
+        _acl_act_ok(output)
+        and isinstance(target, jt.Var)
+        and output.ndim == 2
+        and target.ndim == 1
+        and int(output.shape[0]) == int(target.shape[0])
+        and int(output.shape[1]) > 0
+        and _dtype_in(target, _INT32_INT64)
+        and reduction in ("none", "mean", "sum")
+    ):
+        if weight is not None:
+            if (
+                not isinstance(weight, jt.Var)
+                or not weight.is_stop_grad()
+                or weight.ndim != 1
+                or int(weight.shape[0]) != int(output.shape[1])
+                or _jittor_dtype_name(weight.dtype) != _jittor_dtype_name(output.dtype)
+            ):
+                return None
+        from .ops.loss_op import NLLLossACL
+        return NLLLossACL.apply(output, target, weight, int(ignore_index), reduction)
+    return None
+
+
+def logsumexp_acl(x, dim, keepdim=False):
+    if not _acl_act_ok(x) or x.ndim < 1:
+        return None
+    dims_raw = [dim] if isinstance(dim, int) else list(dim)
+    if not dims_raw:
+        return None
+    nd = int(x.ndim)
+    norm_dims = []
+    seen = set()
+    for d in dims_raw:
+        di = int(d)
+        if di < 0:
+            di += nd
+        if di < 0 or di >= nd or di in seen:
+            return None
+        seen.add(di)
+        norm_dims.append(di)
+    from .ops.pointwise_op import LogSumExpACL
+    return LogSumExpACL.apply(x, norm_dims, bool(keepdim))

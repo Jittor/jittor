@@ -77,8 +77,10 @@ def sort(input, dim=-1, descending=False, **kwargs):
             if fast is not None:
                 res = _owner._Sort(fast[0], fast[1])
             else:
-                indices, values = _owner._NATIVE_ARGSORT(input, dim=axis, descending=descending)
-                res = _owner._Sort(values, indices.int64())
+                indices, values = _owner._NATIVE_ARGSORT(
+                    input, dim=axis, descending=descending, dtype="int64"
+                )
+                res = _owner._Sort(values, indices)
         else:
             indices, values = _owner._NATIVE_ARGSORT(
                 input, dim=axis, descending=descending, stable=True
@@ -113,6 +115,10 @@ def argsort(input, dim=-1, descending=False, **kwargs):
         with tensor_frontend(target.Var, like=input):
             return _owner.jt.empty(tuple(input.shape), dtype="int64")
     if not kwargs.get("stable", False):
+        from jittor._runtime.dispatch import try_dispatch
+        fast_idx = try_dispatch("tensor.argsort_indices", input, axis, bool(descending))
+        if fast_idx is not None:
+            return fast_idx
         fast = _try_backend_order(_owner.jt, input, axis, 0, descending, 4, False)
         if fast is not None:
             return fast[1]
@@ -218,7 +224,10 @@ def median(input, dim=None, keepdim=False, *, keepdims=None, out=None):
             raise IndexError(
                 f"Dimension out of range (expected to be in range of "
                 f"[-{input.ndim}, {input.ndim - 1}], but got {dim})")
-        fast = _try_backend_order(_owner.jt, input, axis, 0, False, 2, keepdim)
+        from jittor._runtime.dispatch import try_dispatch
+        fast = try_dispatch("tensor.median", input, axis, bool(keepdim))
+        if fast is None:
+            fast = _try_backend_order(_owner.jt, input, axis, 0, False, 2, keepdim)
         if fast is not None:
             v, idx = fast
             if input.ndim == 1 and not keepdim:

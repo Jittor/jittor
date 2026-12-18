@@ -34,4 +34,10 @@ namespace jittor
         int cube_math_type = 0;
         Conv2dBackwardOpRunner();
     };
+
+    class ConvTranspose2dBackwardOpRunner : public Conv2dBackwardOpRunner
+    {
+    public:
+        ConvTranspose2dBackwardOpRunner();
+    };
 }

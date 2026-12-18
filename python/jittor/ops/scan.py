@@ -309,6 +309,11 @@ def _cummax_min(x, dim, is_max):
         dim = x.ndim - 1
     d = dim if dim >= 0 else dim + x.ndim
     if isinstance(x, jt.Var) and x.ndim > 0 and x.numel() > 0:
+        if not is_max:
+            from .._runtime.dispatch import try_dispatch
+            fast = try_dispatch("tensor.cummin", x, int(d))
+            if fast is not None:
+                return fast[0], fast[1]
         res = _BACKEND_CUMMINMAX(x, int(d), not is_max)
         if res is not None:
             return res[0], res[1]

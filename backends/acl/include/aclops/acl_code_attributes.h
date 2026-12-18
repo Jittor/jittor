@@ -9,7 +9,10 @@ inline string acl_code_text(const acl_data::AclDataValue& value, bool layout) {
         if (byte < 0 || byte > 255) acl_data::user_error("ACL text attribute byte out of range");
         text.push_back(static_cast<char>(byte));
     }
-    if (layout ? (text != "BSH" && text != "SBH" && text != "BSND" && text != "BNSD" && text != "TND") : text != "ReLU")
+    if (layout ? (text != "BSH" && text != "SBH" && text != "BSND" && text != "BNSD" && text != "TND")
+        : (text != "ReLU" && text != "Rsqrt" && text != "Log2" && text != "Expm1"
+           && text != "Reciprocal" && text != "Sign" && text != "Trunc"
+           && text != "IsFinite" && text != "IsInf"))
         acl_data::user_error("unsupported ACL text attribute: " + text);
     return text;
 }
@@ -48,7 +51,33 @@ inline acl_data::AclAttrSchema acl_code_attribute_schema(const string& name) {
     if (name == "ConstantPadNd") return {{"pads", required(Type::int64_vector)}, {"value", required(Type::float64)}};
     if (name == "SwiGlu" || name == "SwiGluBackward") return {{"dim", required(Type::int64)}};
     if (name == "SoftmaxBackward") return {{"dim", required(Type::int64)}};
-    if (name == "Triu") return {{"diagonal", required(Type::int64)}};
+    if (name == "Triu" || name == "Tril" || name == "Diag") return {{"diagonal", required(Type::int64)}};
+    if (name == "Cummin") return {{"dim", required(Type::int64)}};
+    if (name == "Histc") return {{"bins", required(Type::int64)}, {"minVal", required(Type::float64)}, {"maxVal", required(Type::float64)}};
+    if (name == "Atan2" || name == "Median" || name == "LogAddExp") return {};
+    if (name == "ClampScalar") return {{"minVal", required(Type::float64)}, {"maxVal", required(Type::float64)}, {"hasMin", required(Type::boolean)}, {"hasMax", required(Type::boolean)}};
+    if (name == "Hardtanh" || name == "HardtanhBackward") return {{"minVal", required(Type::float64)}, {"maxVal", required(Type::float64)}};
+    if (name == "Softplus" || name == "SoftplusBackward") return {{"beta", required(Type::float64)}, {"threshold", required(Type::float64)}};
+    if (name == "Elu" || name == "EluBackward") return {{"alpha", required(Type::float64)}, {"scale", required(Type::float64)}, {"inputScale", required(Type::float64)}, {"isResult", required(Type::boolean)}};
+    if (name == "Celu") return {{"alpha", required(Type::float64)}};
+    if (name == "Glu" || name == "GluBackward") return {{"dim", required(Type::int64)}};
+    if (name == "BinaryCrossEntropy" || name == "BinaryCrossEntropyBackward"
+        || name == "BinaryCrossEntropyWithLogits" || name == "BinaryCrossEntropyWithLogitsBackward"
+        || name == "SmoothL1Loss" || name == "SmoothL1LossBackward"
+        || name == "NLLLoss" || name == "NLLLossBackward")
+        return {{"reduction", required(Type::int64)}, {"beta", required(Type::float64)}, {"ignoreIndex", required(Type::int64)}, {"hasWeight", required(Type::boolean)}, {"hasPosWeight", required(Type::boolean)}};
+    if (name == "LogSumExp" || name == "Std" || name == "VarCorrection")
+        return {{"dims", required(Type::int64_vector)}, {"correction", required(Type::int64)}, {"keepdim", required(Type::boolean)}};
+    if (name == "Argsort") return {{"dim", required(Type::int64)}, {"descending", required(Type::boolean)}};
+    if (name == "Kthvalue") return {{"k", required(Type::int64)}, {"dim", required(Type::int64)}, {"keepdim", required(Type::boolean)}};
+    if (name == "MedianDim") return {{"dim", required(Type::int64)}, {"keepdim", required(Type::boolean)}};
+    if (name == "SearchSorted") return {{"outInt32", required(Type::boolean)}, {"right", required(Type::boolean)}};
+    if (name == "Unique2") return {{"sorted", required(Type::boolean)}, {"returnInverse", required(Type::boolean)}, {"returnCounts", required(Type::boolean)}};
+    if (name == "GridSampler2D" || name == "GridSampler2DBackward") return {{"interpolationMode", required(Type::int64)}, {"paddingMode", required(Type::int64)}, {"alignCorners", required(Type::boolean)}};
+    if (name == "SpatialPad" || name == "SpatialPadBackward") return {{"padding", required(Type::int64_vector)}, {"mode", required(Type::int64)}, {"dims", required(Type::int64)}};
+    if (name == "ConvTranspose2dBackward") return {{"convStrides", required(Type::int64_vector)}, {"convPads", required(Type::int64_vector)}, {"convDilations", required(Type::int64_vector)}, {"group", required(Type::int64)}, {"convOutPads", required(Type::int64_vector)}, {"cube_math_type", required(Type::int64)}};
+    if (name == "Avgpool3d" || name == "Avgpool3dBackward" || name == "Maxpool3d" || name == "Maxpool3dBackward") return {{"kernel_size", required(Type::int64_vector)}, {"poolStrides", required(Type::int64_vector)}, {"poolPads", required(Type::int64_vector)}, {"poolDilations", required(Type::int64_vector)}, {"poolCeil", required(Type::boolean)}, {"countIncludePad", required(Type::boolean)}};
+    if (name == "UpsampleBilinear2dBackward") return {{"outputSize", required(Type::int64_vector)}, {"inputSize", required(Type::int64_vector)}, {"alignCorners", required(Type::boolean)}};
     if (name == "Flip") return {{"axes", required(Type::int64_vector)}};
     if (name == "Transpose") return {{"axes", required(Type::int64_vector)}};
     if (name == "Cumsum") return {{"dim", required(Type::int64)}};
@@ -108,7 +137,9 @@ void assign_acl_code_attributes(Runner& op, const acl_data::AclDecodedData& deco
     const auto& name=decoded.op;
     const auto& fields=decoded.fields;
     if (op.name != name && !(name == "Unary" && op.name == "unary") &&
-        !(name == "TruthReduce" && (op.name == "All" || op.name == "Any")))
+        !(name == "TruthReduce" && (op.name == "All" || op.name == "Any")) &&
+        !(name == "SpatialPad" && op.name == "ReflectionPad2d") &&
+        !(name == "SpatialPadBackward" && op.name == "ReflectionPad3dBackward"))
         acl_data::internal_error("attribute schema does not belong to actual runner: " + op.name + " / " + name);
 
     if (name == "Gelu" || name == "GeluBackward") {
@@ -159,11 +190,221 @@ void assign_acl_code_attributes(Runner& op, const acl_data::AclDecodedData& deco
         op.jt_name="constant_pad_nd";
         return;
     }
-    if (name == "Triu") {
+    if (name == "Triu" || name == "Tril" || name == "Diag") {
         auto attr=std::unique_ptr<TriuAttr>(new TriuAttr());
         attr->diagonal = fields.at("diagonal").int_value;
         op.op_attr=std::move(attr);
-        op.jt_name="triu";
+        op.jt_name = name == "Triu" ? "triu" : (name == "Tril" ? "tril" : "diag");
+        return;
+    }
+    if (name == "Cummin") {
+        auto attr=std::unique_ptr<GatherAttr>(new GatherAttr());
+        attr->dim = fields.at("dim").int_value;
+        op.op_attr=std::move(attr);
+        op.jt_name="cummin";
+        return;
+    }
+    if (name == "Histc") {
+        auto attr=std::unique_ptr<HistcAttr>(new HistcAttr());
+        attr->bins = fields.at("bins").int_value;
+        attr->minVal = fields.at("minVal").float_value;
+        attr->maxVal = fields.at("maxVal").float_value;
+        op.op_attr=std::move(attr);
+        op.jt_name="histc";
+        return;
+    }
+    if (name == "Atan2") {
+        op.jt_name="atan2";
+        return;
+    }
+    if (name == "LogAddExp") {
+        op.jt_name="logaddexp";
+        return;
+    }
+    if (name == "ClampScalar") {
+        auto attr = std::unique_ptr<ClampScalarAttr>(new ClampScalarAttr());
+        attr->minVal = fields.at("minVal").float_value;
+        attr->maxVal = fields.at("maxVal").float_value;
+        attr->hasMin = fields.at("hasMin").bool_value;
+        attr->hasMax = fields.at("hasMax").bool_value;
+        op.op_attr = std::move(attr);
+        op.jt_name = "clamp_scalar";
+        return;
+    }
+    if (name == "Hardtanh" || name == "HardtanhBackward") {
+        auto attr = std::unique_ptr<HardtanhAttr>(new HardtanhAttr());
+        attr->minVal = fields.at("minVal").float_value;
+        attr->maxVal = fields.at("maxVal").float_value;
+        op.op_attr = std::move(attr);
+        op.jt_name = (name == "Hardtanh") ? "hardtanh" : "hardtanh_backward";
+        return;
+    }
+    if (name == "Softplus" || name == "SoftplusBackward") {
+        auto attr = std::unique_ptr<SoftplusAttr>(new SoftplusAttr());
+        attr->beta = fields.at("beta").float_value;
+        attr->threshold = fields.at("threshold").float_value;
+        op.op_attr = std::move(attr);
+        op.jt_name = (name == "Softplus") ? "softplus" : "softplus_backward";
+        return;
+    }
+    if (name == "Elu" || name == "EluBackward") {
+        auto attr = std::unique_ptr<EluAttr>(new EluAttr());
+        attr->alpha = fields.at("alpha").float_value;
+        attr->scale = fields.at("scale").float_value;
+        attr->inputScale = fields.at("inputScale").float_value;
+        attr->isResult = fields.at("isResult").bool_value;
+        op.op_attr = std::move(attr);
+        op.jt_name = (name == "Elu") ? "elu" : "elu_backward";
+        return;
+    }
+    if (name == "Celu") {
+        auto attr = std::unique_ptr<CeluAttr>(new CeluAttr());
+        attr->alpha = fields.at("alpha").float_value;
+        op.op_attr = std::move(attr);
+        op.jt_name = "celu";
+        return;
+    }
+    if (name == "Glu" || name == "GluBackward") {
+        auto attr = std::unique_ptr<GluAttr>(new GluAttr());
+        attr->dim = fields.at("dim").int_value;
+        op.op_attr = std::move(attr);
+        op.jt_name = (name == "Glu") ? "glu" : "glu_backward";
+        return;
+    }
+    if (name == "BinaryCrossEntropy" || name == "BinaryCrossEntropyBackward"
+        || name == "BinaryCrossEntropyWithLogits" || name == "BinaryCrossEntropyWithLogitsBackward"
+        || name == "SmoothL1Loss" || name == "SmoothL1LossBackward"
+        || name == "NLLLoss" || name == "NLLLossBackward") {
+        auto attr = std::unique_ptr<LossReductionAttr>(new LossReductionAttr());
+        attr->reduction = fields.at("reduction").int_value;
+        attr->beta = fields.at("beta").float_value;
+        attr->ignoreIndex = fields.at("ignoreIndex").int_value;
+        attr->hasWeight = fields.at("hasWeight").bool_value;
+        attr->hasPosWeight = fields.at("hasPosWeight").bool_value;
+        op.op_attr = std::move(attr);
+        op.jt_name = name;
+        return;
+    }
+    if (name == "LogSumExp" || name == "Std" || name == "VarCorrection") {
+        auto attr = std::unique_ptr<StatReduceAttr>(new StatReduceAttr());
+        attr->dims = fields.at("dims").int_values;
+        attr->correction = fields.at("correction").int_value;
+        attr->keepdim = fields.at("keepdim").bool_value;
+        op.op_attr = std::move(attr);
+        op.jt_name = name;
+        return;
+    }
+    if (name == "Median") {
+        op.jt_name="median";
+        return;
+    }
+    if (name == "Argsort") {
+        auto attr=std::unique_ptr<ArgsortAttr>(new ArgsortAttr());
+        attr->dim = fields.at("dim").int_value;
+        attr->descending = fields.at("descending").bool_value;
+        op.op_attr=std::move(attr);
+        op.jt_name="argsort";
+        return;
+    }
+    if (name == "Kthvalue") {
+        auto attr=std::unique_ptr<KthvalueAttr>(new KthvalueAttr());
+        attr->k = fields.at("k").int_value;
+        attr->dim = fields.at("dim").int_value;
+        attr->keepdim = fields.at("keepdim").bool_value;
+        op.op_attr=std::move(attr);
+        op.jt_name="kthvalue";
+        return;
+    }
+    if (name == "MedianDim") {
+        auto attr=std::unique_ptr<MedianAttr>(new MedianAttr());
+        attr->dim = fields.at("dim").int_value;
+        attr->keepdim = fields.at("keepdim").bool_value;
+        op.op_attr=std::move(attr);
+        op.jt_name="median_dim";
+        return;
+    }
+    if (name == "SearchSorted") {
+        auto attr=std::unique_ptr<SearchSortedAttr>(new SearchSortedAttr());
+        attr->outInt32 = fields.at("outInt32").bool_value;
+        attr->right = fields.at("right").bool_value;
+        op.op_attr=std::move(attr);
+        op.jt_name="searchsorted";
+        return;
+    }
+    if (name == "Unique2") {
+        auto attr=std::unique_ptr<Unique2Attr>(new Unique2Attr());
+        attr->sorted = fields.at("sorted").bool_value;
+        attr->returnInverse = fields.at("returnInverse").bool_value;
+        attr->returnCounts = fields.at("returnCounts").bool_value;
+        op.op_attr=std::move(attr);
+        op.jt_name="unique2";
+        return;
+    }
+    if (name == "GridSampler2D" || name == "GridSampler2DBackward") {
+        auto attr=std::unique_ptr<GridSampler2DAttr>(new GridSampler2DAttr());
+        attr->interpolationMode = fields.at("interpolationMode").int_value;
+        attr->paddingMode = fields.at("paddingMode").int_value;
+        attr->alignCorners = fields.at("alignCorners").bool_value;
+        op.op_attr=std::move(attr);
+        op.jt_name = name == "GridSampler2D" ? "grid_sampler2d" : "grid_sampler2d_backward";
+        return;
+    }
+    if (name == "SpatialPad" || name == "SpatialPadBackward") {
+        auto attr=std::unique_ptr<SpatialPadAttr>(new SpatialPadAttr());
+        attr->padding = fields.at("padding").int_values;
+        attr->mode = fields.at("mode").int_value;
+        attr->dims = fields.at("dims").int_value;
+        const bool bwd = (name == "SpatialPadBackward");
+        if (attr->mode == 0) {
+            op.name = attr->dims == 1 ? (bwd ? "ReflectionPad1dBackward" : "ReflectionPad1d")
+                    : (attr->dims == 2 ? "ReflectionPad2d"
+                    : (bwd ? "ReflectionPad3dBackward" : "ReflectionPad3d"));
+        } else if (attr->mode == 1) {
+            op.name = attr->dims == 1 ? (bwd ? "ReplicationPad1dBackward" : "ReplicationPad1d")
+                    : (attr->dims == 2 ? "ReplicationPad2d"
+                    : (bwd ? "ReplicationPad3dBackward" : "ReplicationPad3d"));
+        } else {
+            op.name = attr->dims == 2 ? (bwd ? "CircularPad2dBackward" : "CircularPad2d")
+                    : (bwd ? "CircularPad3dBackward" : "CircularPad3d");
+        }
+        op.op_attr=std::move(attr);
+        op.jt_name = bwd ? "spatial_pad_backward" : "spatial_pad";
+        return;
+    }
+    if (name == "ConvTranspose2dBackward") {
+        auto attr=std::unique_ptr<ConvAttr>(new ConvAttr());
+        attr->convStrides = fields.at("convStrides").int_values;
+        attr->convPads = fields.at("convPads").int_values;
+        attr->convDilations = fields.at("convDilations").int_values;
+        attr->group = fields.at("group").int_value;
+        attr->convOutPads = fields.at("convOutPads").int_values;
+        attr->is_transposed = true;
+        acl_set_cube(op, fields.at("cube_math_type").int_value, 0);
+        op.op_attr=std::move(attr);
+        op.jt_name="conv_transpose2d_backward";
+        return;
+    }
+    if (name == "Avgpool3d" || name == "Avgpool3dBackward" || name == "Maxpool3d" || name == "Maxpool3dBackward") {
+        auto attr=std::unique_ptr<PoolAttr>(new PoolAttr());
+        attr->kernel_size = fields.at("kernel_size").int_values;
+        attr->poolStrides = fields.at("poolStrides").int_values;
+        attr->poolPads = fields.at("poolPads").int_values;
+        attr->poolDilations = fields.at("poolDilations").int_values;
+        attr->poolCeil = fields.at("poolCeil").bool_value;
+        attr->countIncludePad = fields.at("countIncludePad").bool_value;
+        op.op_attr=std::move(attr);
+        op.jt_name = name == "Avgpool3d" ? "avgpool3d"
+                   : name == "Avgpool3dBackward" ? "avgpool3dbackward"
+                   : name == "Maxpool3d" ? "maxpool3d" : "maxpool3dbackward";
+        return;
+    }
+    if (name == "UpsampleBilinear2dBackward") {
+        auto attr=std::unique_ptr<UpsampleBilinear2dAttr>(new UpsampleBilinear2dAttr());
+        attr->outputSize = fields.at("outputSize").int_values;
+        attr->inputSize = fields.at("inputSize").int_values;
+        attr->alignCorners = fields.at("alignCorners").bool_value;
+        op.op_attr=std::move(attr);
+        op.jt_name="upsample_bilinear2d_backward";
         return;
     }
     if (name == "Flip") {

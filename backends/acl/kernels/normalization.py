@@ -15,7 +15,7 @@ from .ops.norms_op import (
 )
 from .ops.rope_op import ExpandRotaryCacheACL, GroupedQKRmsNormRotaryACL
 from .tensor import embedding_acl
-from ._soc import soc_name
+from ._soc import soc_name, supports_bfloat16
 from .ops.vector_norm_op import VectorNormACL
 
 
@@ -118,7 +118,7 @@ def _group_norm_cuda_acl(x, num_groups, weight, bias, eps):
     # Sub/ReduceMean/Sqrt/RealDiv/Mul/Add decomposition instead of this one
     # fused kernel (>45% of that workload's device time in an aclprof
     # capture).
-    norm_dtypes = ("float32", "float16")
+    norm_dtypes = ("float32", "float16", "bfloat16") if supports_bfloat16() else ("float32", "float16")
     if (
         isinstance(x, jt.Var)
         and isinstance(weight, jt.Var)
