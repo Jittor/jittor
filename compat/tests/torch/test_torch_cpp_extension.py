@@ -229,6 +229,22 @@ torch::Tensor identity(torch::Tensor x) {
     return x;
 }
 
+torch::Tensor row_at(torch::Tensor x, int64_t i) { return x[i]; }
+
+std::vector<torch::Tensor> row_sorts(torch::Tensor x) {
+    int64_t dim = -1;
+    return {std::get<0>(torch::sort(x, true, -1)), std::get<1>(x.sort(true, dim)),
+            x.argsort(true), torch::argsort(x, true, -1), at::argsort(x, true, dim, false),
+            std::get<1>(torch::sort(x, -1)), std::get<1>(x.sort(dim, false)),
+            x.argsort(-1), torch::argsort(x, dim, false), x.argsort(true, -1, false),
+            std::get<1>(at::sort(x, true, dim, true)), x.argsort(-1, true)};
+}
+
+std::vector<torch::Tensor> ranges() {
+    return {torch::arange(2.5), at::arange(0., 1., .25), torch::arange(1, 2.5),
+            at::arange(1., 0, -.25, torch::kDouble), torch::arange(3)};
+}
+
 int64_t first_dim(torch::Tensor x) {
     return x.size(0);
 }
@@ -306,7 +322,7 @@ torch::Tensor zero_inplace(torch::Tensor x) {
             name="jt_cpp_extension_test",
             cpp_sources=src,
             functions=[
-                "identity", "first_dim", "is_cpu_tensor",
+                "identity", "first_dim", "is_cpu_tensor", "row_at", "row_sorts", "ranges",
                 "empty_byte_data_ptr_is_null", "resize_byte_buffer",
                 "sort_values", "select_dim0", "mask_ne", "view_as_bytes",
                 "zeros_like_with_options",
@@ -404,6 +420,41 @@ std::vector<torch::Tensor> device_results(int index) {
         self.assertAlmostEqual(float(y.sum().item()), 10.0)
         self.assertEqual(mod.first_dim(x), 2)
         self.assertTrue(mod.is_cpu_tensor(x))
+
+    def test_cpu_strided_inputs_and_row_bounds(self):
+        import torch
+
+        mod = self._build_probe_extension()
+        with jt.flag_scope(use_cuda=1):
+            x = torch.tensor([[1., 2.], [3., 4.], [5., 6.]], device="cpu")
+            for view, expected in ((x[:1].expand(4096, 2), [[1., 2.]] * 4096),
+                                   (x.transpose(0, 1), [[1., 3., 5.], [2., 4., 6.]]),
+                                   (x[1:, 1:], [[4.], [6.]])):
+                result = mod.identity(view)
+                self.assertEqual(result.sync().location(), "cpu")
+                self.assertEqual(result.tolist(), expected)
+            self.assertEqual(mod.row_at(x, -1).tolist(), [5., 6.])
+            for value, index in ((x, -4), (x, 3), (x[:0], 0), (x.cuda(), 3)):
+                with self.assertRaises(IndexError):
+                    mod.row_at(value, index)
+
+    def test_cpu_sort_overloads_and_ranges(self):
+        import torch
+
+        mod = self._build_probe_extension()
+        for shape in ((2, 3), (1, 2, 3)):
+            x = torch.tensor([[3, 1, 1], [4, 2, 5]], dtype=torch.int32, device="cpu").reshape(shape)
+            results = mod.row_sorts(x)
+            self.assertEqual(results[0].flatten().tolist(), [1, 1, 3, 2, 4, 5])
+            for i, result in enumerate(results[1:], 1):
+                self.assertEqual(tuple(result.shape), shape)
+                self.assertEqual(result.flatten().tolist(),
+                                 [0, 1, 2, 2, 0, 1] if i >= 10 else [1, 2, 0, 1, 0, 2])
+        for value, dtype, expected in zip(mod.ranges(), [torch.float32] * 3 + [torch.float64, torch.int64],
+                                          [[0., 1., 2.], [0., .25, .5, .75], [1., 2.],
+                                           [1., .75, .5, .25], [0, 1, 2]]):
+            self.assertEqual(value.dtype, dtype)
+            self.assertEqual(value.tolist(), expected)
 
     def test_cuda_extension_preserves_setup_metadata(self):
         from torch.utils.cpp_extension import CUDAExtension

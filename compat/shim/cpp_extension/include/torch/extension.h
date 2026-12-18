@@ -305,9 +305,18 @@ public:
     // method-form ATen ops (defined in jtorch_aten.cu; wired on first real use)
     Tensor cumsum(int64_t dim) const;
     std::tuple<Tensor, Tensor> sort(int64_t dim = -1, bool descending = false) const;
-    std::tuple<Tensor, Tensor> sort(optional<bool> stable, int64_t dim, bool descending = false) const;
+    std::tuple<Tensor, Tensor> sort(optional<bool> stable, int64_t dim = -1, bool descending = false) const;
     Tensor argsort(int64_t dim = -1, bool descending = false) const;
     Tensor argsort(bool stable, int64_t dim, bool descending) const;
+    // A plain bool overload would compete with int64_t for integer dimensions.
+    template <typename B, std::enable_if_t<std::is_same_v<B, bool>, int> = 0>
+    Tensor argsort(B stable, int64_t dim = -1) const {
+        return argsort(stable, dim, false);
+    }
+    template <typename B, std::enable_if_t<std::is_same_v<B, bool>, int> = 0>
+    std::tuple<Tensor, Tensor> sort(B stable, int64_t dim = -1, bool descending = false) const {
+        return sort(optional<bool>(stable), dim, descending);
+    }
     Tensor masked_select(const Tensor& mask) const;
     Tensor ne(const Tensor& other) const;
     Tensor ne_scalar(double other) const;      // elementwise self != scalar -> bool mask
@@ -347,8 +356,16 @@ Tensor cumsum(const Tensor& self, int64_t dim);
 Tensor cumsum(const Tensor& self, int64_t dim, ScalarType out_dtype);
 Tensor argsort(const Tensor& self, int64_t dim = -1, bool descending = false);
 Tensor argsort(const Tensor& self, bool stable, int64_t dim, bool descending);
-std::tuple<Tensor, Tensor> sort(const Tensor& self, optional<bool> stable, int64_t dim, bool descending = false);
+std::tuple<Tensor, Tensor> sort(const Tensor& self, optional<bool> stable, int64_t dim = -1, bool descending = false);
 std::tuple<Tensor, Tensor> sort(const Tensor& self, int64_t dim = -1, bool descending = false);
+template <typename B, std::enable_if_t<std::is_same_v<B, bool>, int> = 0>
+Tensor argsort(const Tensor& self, B stable, int64_t dim = -1) {
+    return self.argsort(stable, dim);
+}
+template <typename B, std::enable_if_t<std::is_same_v<B, bool>, int> = 0>
+std::tuple<Tensor, Tensor> sort(const Tensor& self, B stable, int64_t dim = -1, bool descending = false) {
+    return self.sort(stable, dim, descending);
+}
 Tensor index_select(const Tensor& self, int64_t dim, const Tensor& index);
 inline Tensor reshape(const Tensor& self, IntArrayRef shape) { return self.reshape(shape); }
 void sum_out(Tensor& out, const Tensor& self, IntArrayRef dim);
@@ -506,6 +523,24 @@ template <typename T>
 Tensor tensor(std::initializer_list<T> values, TensorOptions opt = {}) {
     return detail::tensor_from_values(values.begin(), static_cast<int64_t>(values.size()),
                                       c10::CppTypeToScalarType<T>(), opt);
+}
+namespace detail {
+Tensor arange_floating(double start, double end, double step, TensorOptions opt);
+template <typename... T>
+using FloatingRange = std::enable_if_t<(std::is_arithmetic_v<T> && ...) &&
+                                       (std::is_floating_point_v<T> || ...), int>;
+}
+template <typename A, typename B, typename C, detail::FloatingRange<A, B, C> = 0>
+Tensor arange(A start, B end, C step, TensorOptions opt = {}) {
+    return detail::arange_floating(start, end, step, opt);
+}
+template <typename A, typename B, detail::FloatingRange<A, B> = 0>
+Tensor arange(A start, B end, TensorOptions opt = {}) {
+    return detail::arange_floating(start, end, 1., opt);
+}
+template <typename A, detail::FloatingRange<A> = 0>
+Tensor arange(A end, TensorOptions opt = {}) {
+    return detail::arange_floating(0., end, 1., opt);
 }
 Tensor arange(int64_t start, int64_t end, int64_t step, TensorOptions opt = {});
 inline Tensor arange(int64_t start, int64_t end, TensorOptions opt = {}) {

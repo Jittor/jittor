@@ -41,6 +41,14 @@ class _Paths:
         scope.__enter__()
         self.addCleanup(scope.__exit__, None, None, None)
 
+    def test_legacy_complex_inv_ex(self):
+        x = jt.nn.ComplexNumber(jt.init.eye(2) * 2)
+        inverse, info = jt.linalg.inv_ex(x, check_errors=True)
+        self.assertEqual(info.sync().location(), "device" if self.use_cuda else "cpu")
+        self.assertEqual(info.item(), 0)
+        np.testing.assert_allclose(inverse.real.numpy(), np.eye(2) / 2)
+        np.testing.assert_array_equal(inverse.imag.numpy(), np.zeros((2, 2)))
+
     def test_solve_and_inv_match_numpy(self):
         for dtype, tol in _TOL.items():
             a = _sample(self.rng, (7, 7), dtype) + 7 * np.eye(7, dtype=dtype)
@@ -111,8 +119,15 @@ class _Paths:
     def test_solve_with_mixed_operand_dtypes(self):
         a = self.rng.standard_normal((6, 6)) + 6 * np.eye(6)
         b = self.rng.standard_normal(6)
-        got = jt.linalg.solve(jt.array(a, dtype="float32"), jt.array(b, dtype="float64"))
-        np.testing.assert_allclose(got.numpy(), np.linalg.solve(a, b), rtol=1e-4, atol=1e-5)
+        from contextlib import nullcontext
+        from unittest.mock import patch
+
+        guard = (patch.object(jt, "numpy_code", side_effect=AssertionError("CUDA callback"))
+                 if self.use_cuda and _helpers._cusolver_ops() is not None else nullcontext())
+        with guard:
+            got = jt.linalg.solve(jt.array(a, dtype="float32"), jt.array(b, dtype="float64"))
+            self.assertEqual(got.numpy().dtype, np.float64)
+            np.testing.assert_allclose(got.numpy(), np.linalg.solve(a, b), rtol=1e-4, atol=1e-5)
 
     def test_reduced_svd_matches_numpy_and_differentiates(self):
         for dtype, tol in _TOL.items():
@@ -258,6 +273,36 @@ class TestLapackPathsCPU(_Paths, unittest.TestCase):
 @unittest.skipUnless(_HAS_CUDA, "needs CUDA")
 class TestLapackPathsCUDA(_Paths, unittest.TestCase):
     use_cuda = 1
+
+    def test_inverse_without_native_libraries(self):
+        from unittest.mock import patch
+        from jittor._runtime.dispatch import select_kernel, _invalidate
+
+        self.addCleanup(_invalidate)
+        with patch.object(_helpers, "_cusolver_ops", return_value=None), \
+                patch.object(_helpers, "_cublas_ops", return_value=None):
+            _invalidate()
+            for shape in ((2, 2), (3, 2, 2), (2, 257, 257)):
+                self.assertIsNone(select_kernel("linalg_inv", jt.ones(shape)))
+
+    def test_inverse_with_partial_cuda_libraries(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        single, small, large = jt.ones((2, 2)), jt.ones((2, 2, 2)), jt.ones((2, 257, 257))
+        solver, blas = SimpleNamespace(), SimpleNamespace()
+        with patch.object(_helpers, "_cusolver_ops", return_value=solver), \
+                patch.object(_helpers, "_cublas_ops", return_value=blas):
+            solver.cusolver_inv = object()
+            self.assertIs(_helpers._cuda_inverse_op(single), solver.cusolver_inv)
+            self.assertFalse(_helpers._supports_cuda_inv(small))
+            blas.cublas_solve_batched = object()
+            self.assertIs(_helpers._cuda_inverse_op(large), _helpers._cuda_solve_batched)
+            solver.cusolver_solve = object()
+            self.assertIs(_helpers._cuda_inverse_op(small), _helpers._cuda_solve_batched)
+            self.assertIs(_helpers._cuda_inverse_op(large), _helpers._cuda_solve)
+            del blas.cublas_solve_batched
+            self.assertIs(_helpers._cuda_inverse_op(small), _helpers._cuda_solve)
 
     def test_two_dimensional_operands_take_the_native_ops(self):
         """solve/inv/qr run as cuSOLVER ops and QR's triangular solve as cuBLAS

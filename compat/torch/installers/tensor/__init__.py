@@ -432,7 +432,7 @@ def _install_reductions(g):
 from .methods import _install_tensor_methods
 
 from ...tensor_state import compatibility_owner
-from ...frontend import tensor_frontend
+from ...frontend import _placement_request, tensor_frontend
 
 _native_grad = jt.grad
 _native_index_select = jt.index_select
@@ -871,9 +871,10 @@ def asarray(obj, *, dtype=None, device=None, copy=None, requires_grad=False):
                     r = r.cast(target_dtype)
                 if device is not None:
                     r = r.to(device=device)
-                r = r.detach()
-                if requires_grad:
-                    r.requires_grad_(True)
+                if not requires_grad:
+                    return r.detach()
+                if not r.requires_grad:
+                    r = r.detach().requires_grad_(True)
                     _torch_register_leaf(r)
                 return r
         return tensor(obj, dtype=dtype, device=device, requires_grad=requires_grad)
@@ -882,7 +883,8 @@ def asarray(obj, *, dtype=None, device=None, copy=None, requires_grad=False):
             if target_dtype is not None and _jittor_dtype_name(obj.dtype) != target_dtype:
                 raise ValueError("Unable to avoid copy while creating an array as requested")
             r = obj if isinstance(obj, Var) else g.Tensor(obj)
-            if device is not None and g.device(device) != r.device:
+            if device is not None and (_placement_request(jt, device) != _placement_request(jt, r.device)
+                                       or _is_meta_device_request(device) != _is_meta_device_request(r.device)):
                 raise ValueError("Unable to avoid copy while creating an array as requested")
             if requires_grad:
                 r.requires_grad_(True)

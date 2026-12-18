@@ -57,7 +57,7 @@ def deform_conv2d(input, offset, weight, bias=None, stride=(1, 1), padding=(0, 0
         tap = jt.index(grid, 2)
         y = coords[:, :, :, 0] + (jt.index(grid, 3) * sh - ph + (tap // kw) * dh).cast(acc)
         x = coords[:, :, :, 1] + (jt.index(grid, 4) * sw - pw + (tap % kw) * dw).cast(acc)
-        iy, ix = y.floor_int(), x.floor_int()
+        iy, ix = y.floor().int32(), x.floor().int32()
         shared = (n, og, 1, k, oh, ow)
         dy = (y - iy.cast(acc)).reshape(shared)
         dx = (x - ix.cast(acc)).reshape(shared)
@@ -74,7 +74,10 @@ def deform_conv2d(input, offset, weight, bias=None, stride=(1, 1), padding=(0, 0
             columns = columns * mask.cast(acc).reshape(shared)
         # Convolution groups partition channels independently of offset groups.
         columns = columns.reshape((n, groups, per_group * k, oh * ow))
-        kernels = weight.cast(acc).reshape((groups, out_channels // groups, per_group * k))
+        # Equal ranks let matmul dispatch to batched GEMM. Only the kernels
+        # broadcast across images, never the product over the reduction axis.
+        kernels = weight.cast(acc).reshape((1, groups, out_channels // groups, per_group * k))
+        kernels = kernels.expand((n, groups, out_channels // groups, per_group * k))
         result = jt.matmul(kernels, columns).reshape((n, out_channels, oh, ow))
         if bias is not None:
             result = result + bias.cast(acc).reshape((1, out_channels, 1, 1))

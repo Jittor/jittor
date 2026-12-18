@@ -161,3 +161,39 @@ def test_batched_inverse_follows_explicit_tensor_device(device):
             result = inverse(x)
             assert result.device == x.device and result.dtype == x.dtype
             np.testing.assert_allclose(result.detach().cpu().numpy(), np.linalg.inv(data), atol=1e-6)
+
+
+def test_asarray_current_cuda_no_copy(monkeypatch):
+    from jittor.compat.torch import frontend
+
+    require_rng_device("cuda")
+    with jt.flag_scope(use_cuda=1):
+        x = jt.array([1., 2.])
+        x.sync()
+        for target in (None, "cuda", f"cuda:{jt.current_device()}"):
+            assert torch.asarray(x, device=target, copy=False).data_ptr() == x._mem_ptr_now
+        with pytest.raises(ValueError, match="avoid copy"):
+            torch.asarray(x, device="cpu", copy=False)
+
+        # Exercise both cross-index comparisons on single-GPU builders.
+        alias = torch.as_tensor(x)
+        other = jt.current_device() + 1
+        monkeypatch.setattr(frontend, "_backend_accel_info",
+                            lambda core: ({"cuda"}, "cuda", {"cuda": other + 1}))
+        with pytest.raises(ValueError, match="avoid copy"):
+            torch.asarray(alias, device=f"cuda:{other}", copy=False)
+        monkeypatch.setattr(jt.core, "current_device", lambda: other)
+        with pytest.raises(ValueError, match="avoid copy"):
+            torch.asarray(alias, device="cuda", copy=False)
+        assert torch.asarray(alias, device=alias.device, copy=False).data_ptr() == alias.data_ptr()
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_asarray_copy_preserves_history(device):
+    require_rng_device(device)
+    x = torch.tensor([1.], device=device, requires_grad=True)
+    for target, dtype in [(device, x.dtype), ("cpu", torch.float64)]:
+        y = torch.asarray(x * 2, dtype=dtype, device=target, copy=True, requires_grad=True)
+        assert y.device.type == target and y.dtype == dtype
+        assert torch.autograd.grad(y.sum(), x)[0].item() == 2
+    assert not torch.asarray(x * 2, copy=True).requires_grad

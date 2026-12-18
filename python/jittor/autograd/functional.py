@@ -52,7 +52,8 @@ def _zeros_seed_like(out):
     # particular a constant broadcast (e.g. float64 zeros) may be stopped.
     if isinstance(out, jt.nn.ComplexNumber):
         return jt.nn.ComplexNumber(jt.zeros_like(out.value).start_grad(), is_concat_value=True)
-    return jt.zeros_like(out).start_grad()
+    seed = jt.zeros_like(out)
+    return seed.start_grad() if out.dtype.is_float() or _is_native_complex(out) else seed
 
 
 def _as_tuple_nocheck(x):
@@ -486,16 +487,13 @@ def jvp(func, inputs, v=None, create_graph=False, strict=False):
         grad_inputs = _autograd_grad(outputs, inputs, grad_outputs=grad_outputs, create_graph=True)
         _check_requires_grad(grad_inputs, "grad_inputs", strict=strict)
 
-    if create_graph:
-        with jt.enable_grad():
-            grad_res = _autograd_grad(
-                grad_inputs, grad_outputs, v, create_graph=create_graph
-            )
-            jvp = _fill_in_zeros(grad_res, outputs, strict, create_graph, "back_trick")
-    else:
-        grad_res = _autograd_grad(
-            grad_inputs, grad_outputs, v, create_graph=create_graph
-        )
+    # Integer outputs have zero tangent. Their seeds cannot be targets of
+    # jt.grad, so restore their slots after differentiating the other seeds.
+    from contextlib import nullcontext
+    with jt.enable_grad() if create_graph else nullcontext():
+        seeds = tuple(seed for seed in grad_outputs if seed.requires_grad)
+        grads = iter(_autograd_grad(grad_inputs, seeds, v, create_graph=create_graph))
+        grad_res = tuple(next(grads) if seed.requires_grad else None for seed in grad_outputs)
         jvp = _fill_in_zeros(grad_res, outputs, strict, create_graph, "back_trick")
 
     # Cleanup objects and return them to the user

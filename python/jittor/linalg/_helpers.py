@@ -471,22 +471,39 @@ def _cuda_solve_batched(a, b):
     return _cublas_ops().cublas_solve_batched(_dense(a), _dense(b))
 
 
+def _cuda_inverse_op(a):
+    # Check the individual entry points, including partially built libraries.
+    if a.ndim < 2:
+        return None
+    if a.ndim == 2:
+        inverse = getattr(_cusolver_ops(), "cusolver_inv", None)
+        if inverse is not None:
+            return inverse
+    if a.ndim > 2 and a.shape[-1] <= _CUBLAS_BATCHED_SOLVE_MAX_N and _has_cublas_solve_batched():
+        return _cuda_solve_batched
+    if getattr(_cusolver_ops(), "cusolver_solve", None) is not None:
+        return _cuda_solve
+    if _has_cublas_solve_batched():
+        return _cuda_solve_batched
+    return None
+
+
+def _supports_cuda_inv(a):
+    return _cuda_inverse_op(a) is not None
+
+
 def _cuda_inv(a):
-    if a.ndim == 2 and _cusolver_ops() is not None:
-        return _cusolver_ops().cusolver_inv(_dense(a))
-    # Reuse solve's LU selection and singular-pivot checks. Build the RHS on
-    # the input device even when the ambient factory device is different.
+    op = _cuda_inverse_op(a)
+    if op is None:
+        raise RuntimeError("CUDA inverse requires cuSOLVER or cuBLAS batched solve")
+    if op is not _cuda_solve and op is not _cuda_solve_batched:
+        return op(_dense(a))
+    # Reuse solve's LU and singular-pivot checks on the input device.
     import jittor as jt
     from jittor._core.var import device_scope_like
     with device_scope_like(a, prefer_reference=True):
         identity = jt.init.eye(a.shape[-1], dtype=a.dtype).broadcast(a.shape)
-        if _supports_cuda_solve_batched(a, identity):
-            return _cuda_solve_batched(a, identity)
-        if _cusolver_ops() is not None:
-            return _cuda_solve(a, identity)
-        if _has_cublas_solve_batched():
-            return _cuda_solve_batched(a, identity)
-        raise RuntimeError("CUDA inverse requires cuSOLVER or cuBLAS batched solve")
+        return op(a, identity)
 
 
 def _cuda_qr(a):
@@ -502,7 +519,8 @@ register_kernel("linalg_solve", "cuda", _cuda_solve, dtypes=_LAPACK_DTYPES,
                 supports=_supports_cuda_solve)
 register_kernel("linalg_solve", "cuda", _cuda_solve_batched, dtypes=_LAPACK_DTYPES,
                 supports=_supports_cuda_solve_batched)
-register_kernel("linalg_inv", "cuda", _cuda_inv, dtypes=_LAPACK_DTYPES)
+register_kernel("linalg_inv", "cuda", _cuda_inv, dtypes=_LAPACK_DTYPES,
+                supports=_supports_cuda_inv)
 register_kernel("linalg_qr", "cuda", _cuda_qr, dtypes=_LAPACK_DTYPES,
                 supports=_supports_cuda_square)
 register_kernel("linalg_solve_triangular", "cuda", _cuda_solve_triangular,

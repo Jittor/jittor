@@ -75,3 +75,48 @@ def test_fractional_sampling_gradients(device):
                 [[[[2, 0], [0, 0]], [[1, 0], [0, 0]]]], [[[[.75]]]], [1], [[[[6, 0], [0, 0]]]])
     for grad, ref in zip(grads, expected):
         np.testing.assert_allclose(grad.detach().cpu().numpy(), ref, atol=1e-10)
+
+
+def test_fp64_integer_boundary_gradients(device):
+    from torchvision.ops import deform_conv2d
+
+    x = torch.tensor([[[[0., 1., 0.]]]] * 2, dtype=torch.float64, device=device)
+    offsets = np.zeros((2, 2, 1, 3), dtype=np.float64)
+    offsets[:, 1, 0, 0] = [1 - 1e-8, 1 + 1e-8]
+    offset = torch.tensor(offsets, dtype=x.dtype, device=device, requires_grad=True)
+    weight = torch.ones((1, 1, 1, 1), dtype=x.dtype, device=device)
+    y = deform_conv2d(x, offset, weight)
+    grad = jt.grad(y[:, 0, 0, 0].sum(), offset)
+    np.testing.assert_array_equal(grad.detach().cpu().numpy()[:, 1, 0, 0], [1., -1.])
+
+
+def test_empty_batch_gradients(device):
+    from torchvision.ops import deform_conv2d
+
+    inputs = [torch.ones(shape, device=device, requires_grad=True) for shape in
+              ((0, 4, 3, 3), (0, 8, 2, 2), (6, 2, 2, 2), (6,), (0, 4, 2, 2))]
+    y = deform_conv2d(*inputs[:4], mask=inputs[4])
+    assert tuple(y.shape) == (0, 6, 2, 2)
+    assert y.device == inputs[0].device
+    for grad, src in zip(jt.grad(y.sum(), inputs), inputs):
+        assert grad.shape == src.shape and grad.device == src.device
+        np.testing.assert_array_equal(grad.detach().cpu().numpy(), np.zeros(src.shape))
+
+
+def test_cuda_grouped_batch_uses_gemm():
+    from torchvision.ops import deform_conv2d
+
+    require_accelerator("cuda")
+    with jt.flag_scope(use_cuda=1, backend_fallback="error", profiler_hide_relay=0):
+        opts = dict(dtype=torch.float64, device="cuda")
+        data = np.arange(24).reshape(2, 2, 2, 3)
+        x = torch.tensor(data, **opts)
+        weight = torch.tensor([[[[2.]]], [[[3.]]]], requires_grad=True, **opts)
+        offset = torch.zeros((2, 2, 2, 3), **opts)
+        with jt.profile_scope() as report:
+            y = deform_conv2d(x, offset, weight)
+            y.sync()
+        assert any("cublas_batched_matmul" in row[0] for row in report[1:])
+        np.testing.assert_array_equal(y.detach().cpu().numpy(), data * np.array([2, 3])[None, :, None, None])
+        dw = jt.grad(y.sum(), weight)
+        np.testing.assert_array_equal(dw.detach().cpu().numpy().reshape(-1), data.sum(axis=(0, 2, 3)))

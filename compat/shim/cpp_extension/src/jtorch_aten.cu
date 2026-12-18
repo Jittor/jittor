@@ -13,6 +13,7 @@
 #include <vector>
 #include <memory>
 #include <map>
+#include <numeric>
 
 // Core headers are spelled with the directory they live in: the extension
 // build puts `<jittor>/src` on the include path, not each of its children, and
@@ -33,6 +34,10 @@
 #include <c10/cuda/CUDAGuard.h>
 
 namespace jtorch {
+
+static void check_cuda(cudaError_t status) {
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+}
 
 static bool env_truthy(const char* name) {
     const char* v = std::getenv(name);
@@ -576,7 +581,7 @@ void commit_tensor_to_pyvar(void* obj, const Tensor& t) {
         return;
 #ifdef HAS_CUDA
     if (torch_ext_sync_return_enabled())
-        cudaDeviceSynchronize();
+        check_cuda(cudaDeviceSynchronize());
 #endif
     PyObject* pyobj = (PyObject*)obj;
     if (!is_var_object(pyobj))
@@ -636,17 +641,7 @@ Tensor tensor_from_pyvar(void* obj) {
             stat_add_if(collect_stats, torch_ext_stats().input_mutable_borrow_bytes, nbytes);
             return borrowed;
         }
-        jittor::NanoVector nv = to_nv(borrowed.sizes());
-        if (borrowed.numel() == 0)
-            return adopt(make_var(nv, borrowed.scalar_type(), DeviceType::CPU), true);
-        int64_t nbytes = borrowed.numel() * detail::vh_dsize(borrowed._vh());
-        if (!detail::vh_is_cuda(borrowed._vh()))
-            return var_from_host_dev(detail::vh_device_ptr(borrowed._vh()), nv,
-                                     borrowed.scalar_type(), DeviceType::CPU);
-        std::unique_ptr<char[]> host(new char[nbytes]);
-        cudaMemcpy(host.get(), detail::vh_device_ptr(borrowed._vh()), nbytes,
-                   cudaMemcpyDeviceToHost);
-        return var_from_host_dev(host.get(), nv, borrowed.scalar_type(), DeviceType::CPU);
+        return borrowed.clone().cpu();
     }
     if (pyvar_is_ext_readonly_borrow(obj)) {
         stat_add_if(collect_stats, torch_ext_stats().input_readonly_borrow_count);
@@ -721,7 +716,7 @@ void* tensor_to_pyvar(const Tensor& t) {
     // conservative debugging.
 #ifdef HAS_CUDA
     if (torch_ext_sync_return_enabled())
-        cudaDeviceSynchronize();
+        check_cuda(cudaDeviceSynchronize());
 #endif
     bool collect_stats = torch_ext_stats_enabled();
     if (collect_stats && t.defined()) {
@@ -792,6 +787,7 @@ Tensor Tensor::operator[](int64_t i) const {
     std::vector<int64_t> sh; detail::vh_shape(_vh(), sh);
     int64_t n0 = sh.empty() ? 1 : sh[0];
     if (i < 0) i += n0;
+    if (i < 0 || i >= n0) throw std::out_of_range("tensor index out of bounds");
     std::vector<int64_t> sub(sh.begin() + (sh.empty() ? 0 : 1), sh.end());
     int64_t rest = 1; for (auto d : sub) rest *= d;
     int64_t esz = detail::vh_dsize(_vh());
@@ -818,7 +814,7 @@ Tensor Tensor::operator[](int64_t i) const {
     stat_add(torch_ext_stats().host_scalar_index_count);
     stat_add(torch_ext_stats().host_scalar_index_bytes, nbytes);
     std::unique_ptr<char[]> host(new char[nbytes]);
-    cudaMemcpy(host.get(), src, nbytes, cudaMemcpyDeviceToHost);
+    check_cuda(cudaMemcpy(host.get(), src, nbytes, cudaMemcpyDeviceToHost));
     return var_from_host_dev(host.get(), nv, scalar_type(), device());
 }
 Tensor Tensor::to(Device target) const {
@@ -830,12 +826,9 @@ Tensor Tensor::to(Device target) const {
     return detail::adopt(_vh()->to_device(target.is_cpu() ? -1 : placement.device.index), true);
 }
 Tensor Tensor::clone() const {
-    bool cuda = detail::vh_is_cuda(_vh());
-    jittor::NanoVector nv = to_nv(sizes());
-    // Settled, graph-tracked clone (survives a later .item()/sync), residency
-    // preserved — see operator[] for why a raw empty()+cudaMemcpy(D2D) is unsafe.
-    if (cuda) return detail::adopt(make_copy_vh(_vh()->var), true);
-    return var_from_host_dev(detail::vh_device_ptr(_vh()), nv, scalar_type(), DeviceType::CPU);
+    // CopyOp materializes the logical order of strided and expanded views.
+    jittor::TensorPlacementScope scope(placement_for(device()));
+    return detail::adopt(make_copy_vh(_vh()->var), true);
 }
 Tensor Tensor::view(ScalarType st) const {
     int64_t old_sz = detail::vh_dsize(_vh());
@@ -868,7 +861,7 @@ Tensor Tensor::view(ScalarType st) const {
     stat_add(torch_ext_stats().dtype_view_host_count);
     stat_add(torch_ext_stats().dtype_view_host_bytes, bytes);
     std::unique_ptr<char[]> host(new char[bytes]);
-    cudaMemcpy(host.get(), detail::vh_device_ptr(_vh()), bytes, cudaMemcpyDeviceToHost);
+    check_cuda(cudaMemcpy(host.get(), detail::vh_device_ptr(_vh()), bytes, cudaMemcpyDeviceToHost));
     return var_from_host_dev(host.get(), nv, st, device());
 }
 Tensor& Tensor::resize_(IntArrayRef shape) {
@@ -930,7 +923,7 @@ static Tensor _full_typed(IntArrayRef size, T value, TensorOptions opt, ScalarTy
     if (detail::vh_allocator_is_cuda(t._vh())) {
         std::unique_ptr<T[]> host(new T[n]);
         for (int64_t i = 0; i < n; ++i) host[i] = value;
-        cudaMemcpy(p, host.get(), n * sizeof(T), cudaMemcpyHostToDevice);
+        check_cuda(cudaMemcpy(p, host.get(), n * sizeof(T), cudaMemcpyHostToDevice));
     } else {
         T* hp = (T*)p; for (int64_t i = 0; i < n; ++i) hp[i] = value;
     }
@@ -957,7 +950,7 @@ static Tensor _full_bfloat16(IntArrayRef size, double value, TensorOptions opt) 
     std::unique_ptr<__nv_bfloat16[]> host(new __nv_bfloat16[n]);
     __nv_bfloat16 v = __float2bfloat16((float)value);
     for (int64_t i = 0; i < n; ++i) host[i] = v;
-    if (detail::vh_allocator_is_cuda(t._vh())) cudaMemcpy(p, host.get(), n * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+    if (detail::vh_allocator_is_cuda(t._vh())) check_cuda(cudaMemcpy(p, host.get(), n * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
     else std::memcpy(p, host.get(), n * sizeof(__nv_bfloat16));
     return t;
 }
@@ -1026,7 +1019,9 @@ Tensor from_blob(const void* data, IntArrayRef size, TensorOptions opt) {
     cudaPointerAttributes attr{};
     cudaError_t e = cudaPointerGetAttributes(&attr, data);
     bool src_dev = (e == cudaSuccess && attr.type == cudaMemoryTypeDevice);
-    if (e != cudaSuccess) cudaGetLastError();
+    // Older runtimes report unregistered host pointers as InvalidValue.
+    if (e == cudaErrorInvalidValue) cudaGetLastError();
+    else check_cuda(e);
     // target follows the source location unless an explicit device is requested
     if (!opt.has_device_)
         opt = opt.device(src_dev ? Device(DeviceType::CUDA, attr.device) : Device(DeviceType::CPU));
@@ -1038,10 +1033,7 @@ Tensor from_blob(const void* data, IntArrayRef size, TensorOptions opt) {
     cudaMemcpyKind kind = src_dev ? (tgt_cpu ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice)
                                   : (tgt_cpu ? cudaMemcpyHostToHost   : cudaMemcpyHostToDevice);
     if (kind == cudaMemcpyHostToHost) std::memcpy(dst, data, nbytes);
-    else {
-        cudaError_t status = cudaMemcpy(dst, data, nbytes, kind);
-        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
-    }
+    else check_cuda(cudaMemcpy(dst, data, nbytes, kind));
     return t;
 }
 
@@ -1108,6 +1100,19 @@ Tensor detail::tensor_from_values(const void* values, int64_t n, ScalarType sour
     return result;
 }
 
+Tensor detail::arange_floating(double start, double end, double step, TensorOptions opt) {
+    if (!std::isfinite(start) || !std::isfinite(end) || !std::isfinite(step) ||
+        !step || (step > 0 ? start > end : start < end))
+        throw std::runtime_error("jtorch::arange invalid step or bounds");
+    const double count = std::ceil((end - start) / step);
+    if (count >= static_cast<double>(std::vector<double>().max_size()))
+        throw std::overflow_error("jtorch::arange size overflow");
+    std::vector<double> values(static_cast<size_t>(count));
+    for (size_t i = 0; i < values.size(); ++i) values[i] = start + i * step;
+    if (!opt.has_dtype_) opt = opt.dtype(ScalarType::Float);
+    return tensor_from_values(values.data(), values.size(), ScalarType::Double, opt);
+}
+
 Tensor arange(int64_t start, int64_t end, int64_t step, TensorOptions opt) {
     if (!step || (step > 0 ? start > end : start < end))
         throw std::runtime_error("jtorch::arange invalid step or bounds");
@@ -1136,51 +1141,17 @@ static Tensor _cumsum_jittor_op(const Tensor& self, ScalarType out_st) {
     return _tensor_from_varptr(std::move(out));
 }
 
-template <typename K>
-static Tensor _argsort_1d_typed(const Tensor& self, bool descending) {
-    int64_t n = self.numel();
-    const K* kp = self.data_ptr<K>();
-    bool cuda = detail::vh_is_cuda(self._vh());
-    // do the argsort on the HOST (operands are small index vectors). Synchronise
-    // first so any prior write (jittor stream OR a raw <<<>>> kernel) is visible.
-    if (cuda) cudaDeviceSynchronize();
-    std::unique_ptr<K[]> hk(new K[n]);
-    if (cuda) {
-        stat_add(torch_ext_stats().host_fallback_copy_count);
-        stat_add(torch_ext_stats().host_fallback_copy_bytes, n * (long long)sizeof(K));
-        cudaMemcpy(hk.get(), kp, n * sizeof(K), cudaMemcpyDeviceToHost);
-    } else {
-        std::memcpy(hk.get(), kp, n * sizeof(K));
-    }
-    std::vector<int64_t> v(n); for (int64_t i = 0; i < n; ++i) v[i] = i;
-    std::stable_sort(v.begin(), v.end(), [&](int64_t a, int64_t b) {
-        return descending ? (hk[a] > hk[b]) : (hk[a] < hk[b]); });
-    // build the result as a graph-tracked Var from the host indices, resident on
-    // the same device as the input (a CUDA consumer — e.g. flex_gemm's triton
-    // kernel reading `sorted_idx` — needs a device pointer, not host memory).
-    return var_from_host_dev(v.data(), self._vh()->var->shape, ScalarType::Long, self.device());
-}
-
 Tensor argsort(const Tensor& self, int64_t dim, bool descending) {
     return argsort(self, false, dim, descending);
 }
 Tensor argsort(const Tensor& self, bool stable, int64_t dim, bool descending) {
-    int64_t nd = self.dim();
-    if (dim < 0) dim += nd;
-    if (nd > 1 && dim != nd - 1)
-        throw std::runtime_error("jtorch::argsort only supports last-dim 1-D sort");
+    if (dim != -1 && dim != std::max<int64_t>(0, self.dim() - 1))
+        throw std::runtime_error("jtorch::argsort only supports the last dimension");
     if (use_native_sort(self)) {
         auto outs = _argsort_jittor_op(self, dim, descending, stable);
         return _tensor_from_varptr(std::move(outs.at(0)));
     }
-    switch (self.scalar_type()) {
-        case ScalarType::Int:    return _argsort_1d_typed<int32_t>(self, descending);
-        case ScalarType::Long:   return _argsort_1d_typed<int64_t>(self, descending);
-        case ScalarType::Float:  return _argsort_1d_typed<float>(self, descending);
-        case ScalarType::UInt32: return _argsort_1d_typed<uint32_t>(self, descending);
-        case ScalarType::UInt64: return _argsort_1d_typed<uint64_t>(self, descending);
-        default: throw std::runtime_error("jtorch::argsort unsupported dtype");
-    }
+    return std::get<1>(sort(self, stable, dim, descending));
 }
 
 // inclusive prefix-sum, done on the HOST (the operands here are tiny segment
@@ -1189,12 +1160,12 @@ Tensor argsort(const Tensor& self, bool stable, int64_t dim, bool descending) {
 // prior write (jittor-tracked or not) is visible before we read.
 template <typename SRC, typename DST>
 static std::unique_ptr<DST[]> _cumsum_host(const SRC* sp, int64_t n, bool cuda) {
-    if (cuda) cudaDeviceSynchronize();
+    if (cuda) check_cuda(cudaDeviceSynchronize());
     std::unique_ptr<SRC[]> hi(new SRC[n]);
     if (cuda) {
         stat_add(torch_ext_stats().host_fallback_copy_count);
         stat_add(torch_ext_stats().host_fallback_copy_bytes, n * (long long)sizeof(SRC));
-        cudaMemcpy(hi.get(), sp, n * sizeof(SRC), cudaMemcpyDeviceToHost);
+        check_cuda(cudaMemcpy(hi.get(), sp, n * sizeof(SRC), cudaMemcpyDeviceToHost));
     } else {
         std::memcpy(hi.get(), sp, n * sizeof(SRC));
     }
@@ -1257,8 +1228,8 @@ static std::unique_ptr<T[]> _copy_to_host_typed(const Tensor& self) {
     if (cuda) {
         stat_add(torch_ext_stats().host_fallback_copy_count);
         stat_add(torch_ext_stats().host_fallback_copy_bytes, n * (long long)sizeof(T));
-        cudaDeviceSynchronize();
-        cudaMemcpy(h.get(), self.data_ptr<T>(), n * sizeof(T), cudaMemcpyDeviceToHost);
+        check_cuda(cudaDeviceSynchronize());
+        check_cuda(cudaMemcpy(h.get(), self.data_ptr<T>(), n * sizeof(T), cudaMemcpyDeviceToHost));
     } else {
         std::memcpy(h.get(), self.data_ptr<T>(), n * sizeof(T));
     }
@@ -1273,16 +1244,20 @@ static Tensor _tensor_from_host_same_device(const T* data, const Tensor& like,
 }
 
 template <typename T>
-static std::tuple<Tensor, Tensor> _sort_1d_typed(const Tensor& self, bool descending) {
+static std::tuple<Tensor, Tensor> _sort_rows_typed(const Tensor& self, bool descending) {
     int64_t n = self.numel();
     auto h = _copy_to_host_typed<T>(self);
     std::vector<int64_t> idx(n);
-    for (int64_t i = 0; i < n; ++i) idx[i] = i;
-    std::stable_sort(idx.begin(), idx.end(), [&](int64_t a, int64_t b) {
-        return descending ? (h[a] > h[b]) : (h[a] < h[b]);
-    });
     std::unique_ptr<T[]> vals(new T[n]);
-    for (int64_t i = 0; i < n; ++i) vals[i] = h[idx[i]];
+    const int64_t width = self.dim() ? self.size(-1) : 1;
+    for (int64_t base = 0; base < n; base += width) {
+        auto row = idx.begin() + base;
+        std::iota(row, row + width, int64_t{0});
+        std::stable_sort(row, row + width, [&](int64_t a, int64_t b) {
+            return descending ? h[base + a] > h[base + b] : h[base + a] < h[base + b];
+        });
+        for (int64_t i = 0; i < width; ++i) vals[base + i] = h[base + row[i]];
+    }
     jittor::NanoVector sh = self._vh()->var->shape;
     Tensor out_vals = _tensor_from_host_same_device(vals.get(), self, sh, self.scalar_type());
     Tensor out_idx = _tensor_from_host_same_device(idx.data(), self, sh, ScalarType::Long);
@@ -1293,24 +1268,24 @@ std::tuple<Tensor, Tensor> sort(const Tensor& self, int64_t dim, bool descending
     return sort(self, nullopt, dim, descending);
 }
 std::tuple<Tensor, Tensor> sort(const Tensor& self, optional<bool> stable, int64_t dim, bool descending) {
-    if (self.dim() > 1 && !(dim == -1 || dim == self.dim() - 1))
-        throw std::runtime_error("jtorch::sort only supports last-dim 1-D sort");
+    if (dim != -1 && dim != std::max<int64_t>(0, self.dim() - 1))
+        throw std::runtime_error("jtorch::sort only supports the last dimension");
     if (use_native_sort(self)) {
         auto outs = _argsort_jittor_op(self, dim, descending, stable.value_or(false));
         // Jittor returns indices first, ATen returns values first.
         return {_tensor_from_varptr(std::move(outs.at(1))), _tensor_from_varptr(std::move(outs.at(0)))};
     }
     switch (self.scalar_type()) {
-        case ScalarType::Byte:   return _sort_1d_typed<uint8_t>(self, descending);
-        case ScalarType::Char:   return _sort_1d_typed<int8_t>(self, descending);
-        case ScalarType::Short:  return _sort_1d_typed<int16_t>(self, descending);
-        case ScalarType::Int:    return _sort_1d_typed<int32_t>(self, descending);
-        case ScalarType::Long:   return _sort_1d_typed<int64_t>(self, descending);
-        case ScalarType::Float:  return _sort_1d_typed<float>(self, descending);
-        case ScalarType::Double: return _sort_1d_typed<double>(self, descending);
-        case ScalarType::UInt16: return _sort_1d_typed<uint16_t>(self, descending);
-        case ScalarType::UInt32: return _sort_1d_typed<uint32_t>(self, descending);
-        case ScalarType::UInt64: return _sort_1d_typed<uint64_t>(self, descending);
+        case ScalarType::Byte:   return _sort_rows_typed<uint8_t>(self, descending);
+        case ScalarType::Char:   return _sort_rows_typed<int8_t>(self, descending);
+        case ScalarType::Short:  return _sort_rows_typed<int16_t>(self, descending);
+        case ScalarType::Int:    return _sort_rows_typed<int32_t>(self, descending);
+        case ScalarType::Long:   return _sort_rows_typed<int64_t>(self, descending);
+        case ScalarType::Float:  return _sort_rows_typed<float>(self, descending);
+        case ScalarType::Double: return _sort_rows_typed<double>(self, descending);
+        case ScalarType::UInt16: return _sort_rows_typed<uint16_t>(self, descending);
+        case ScalarType::UInt32: return _sort_rows_typed<uint32_t>(self, descending);
+        case ScalarType::UInt64: return _sort_rows_typed<uint64_t>(self, descending);
         default: throw std::runtime_error("jtorch::sort unsupported dtype");
     }
 }
@@ -1660,7 +1635,7 @@ void sum_out(Tensor& out, const Tensor& self, IntArrayRef dim) {
         int64_t nbytes = out.numel() * detail::vh_dsize(out._vh());
         if (nbytes > 0) {
             if (detail::vh_is_cuda(out._vh()))
-                cudaMemcpy(out.data_ptr_void(), self.data_ptr_void(), nbytes, cudaMemcpyDeviceToDevice);
+                check_cuda(cudaMemcpy(out.data_ptr_void(), self.data_ptr_void(), nbytes, cudaMemcpyDeviceToDevice));
             else
                 std::memcpy(out.data_ptr_void(), self.data_ptr_void(), nbytes);
         }
