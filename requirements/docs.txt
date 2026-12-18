@@ -60,7 +60,7 @@ roman-numerals==4.1.0
 rpds-py==2026.6.3
 six==1.17.0
 snowballstemmer==3.1.1
-soupsieve==2.9.2
+soupsieve==4.0
 sphinx==9.0.4
 sphinx-basic-ng==1.0.0b2
 sphinx-intl==2.3.2
