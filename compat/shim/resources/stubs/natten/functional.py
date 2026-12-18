@@ -272,12 +272,27 @@ __global__ static void _natten_na3d_fused_kernel(
     const int lane = threadIdx.x & 31;
     const long long total = (long long)B * D * H * W * NH;
     const long long step = (long long)gridDim.x * blockDim.x / 32;
-    for (long long row = warp_id; row < total; row += step) {
-
-        long long tmp = row;
-        const long long head = tmp % NH; tmp /= NH;
-        const long long ow = tmp % W; tmp /= W;
-        const long long oh = tmp % H; tmp /= H;
+    // Neighboring queries on one dilation lattice reuse almost the entire
+    // K/V window. Group their warps by head and residue for wide values.
+    // Unequal lattice sizes keep the ordinary flattened traversal.
+    const bool grouped = Dv >= 64 && dh > 1 && dw > 1 && kh > 1 && kw > 1
+        && H % dh == 0 && W % dw == 0;
+    for (long long work = warp_id; work < total; work += step) {
+        long long tmp = work;
+        long long head, ow, oh, row;
+        if (grouped) {
+            const long long w = tmp % (W / dw); tmp /= W / dw;
+            const long long h = tmp % (H / dh); tmp /= H / dh;
+            ow = w * dw + tmp % dw; tmp /= dw;
+            oh = h * dh + tmp % dh; tmp /= dh;
+            head = tmp % NH; tmp /= NH;
+            row = ((tmp * H + oh) * W + ow) * NH + head;
+        } else {
+            row = work;
+            head = tmp % NH; tmp /= NH;
+            ow = tmp % W; tmp /= W;
+            oh = tmp % H; tmp /= H;
+        }
         const long long od = tmp % D; tmp /= D;
         const long long b = tmp;
 
