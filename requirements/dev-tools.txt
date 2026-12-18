@@ -13,5 +13,5 @@ pytest-xdist==3.6.1
 PyYAML==6.0.2
 ruff==0.15.22
 scipy==1.13.1
-setuptools==83.0.0
+setuptools==84.1.0
 wheel==0.45.1
