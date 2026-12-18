@@ -205,6 +205,22 @@ def test_attention_positions_and_rectangular_mask(device):
     assert out.shape == empty.shape and lse.shape == empty.shape[:-1]
 
 
+def test_naf_dispatch_and_unit_windows(device):
+    import natten
+
+    with torch.no_grad():
+        q = torch.randn(1, 18, 18, 4, 8, device=device)
+        v = torch.randn(1, 18, 18, 4, 16, device=device)
+        out = natten.na2d(q, q, v, kernel_size=(9, 9), dilation=(2, 2),
+                          stride=1, backend="cutlass-fna")
+        expected = natten.na2d(q, q, v, kernel_size=9, dilation=2, stride=None)
+        np.testing.assert_array_equal(_numpy(out), _numpy(expected))
+        unit = natten.na2d(q, q, v, kernel_size=1, stride=None, is_causal=True)
+        np.testing.assert_array_equal(_numpy(unit), _numpy(v))
+        mod = natten.NeighborhoodAttention2D(8, 2, (1, 3), stride=None).to(device)
+        assert mod(q[..., 0, :]).shape == q.shape[:3] + (8,)
+
+
 def test_invalid_arguments(device):
     import natten
 
@@ -221,10 +237,10 @@ def test_invalid_arguments(device):
             natten.na1d(q, q.cpu(), q, 2)
         with pytest.raises(ValueError, match="device"):
             natten.na1d(q, q, q, 2, additional_keys=q.cpu(), additional_values=q)
-    for args in [(1,), (2.5,), (2, 1.5), (2, None, 1.5)]:
+    for args in [(0,), (2.5,), (2, 1.5), (2, None, 1.5)]:
         with pytest.raises(ValueError):
             natten.na1d(q, q, q, *args)
-    for opts in ({"backend": "cutlass-fna"}, {"q_tile_shape": 3}, {"attention_kwargs": {"foo": 1}}):
+    for opts in ({"backend": "unknown"}, {"q_tile_shape": 3}, {"attention_kwargs": {"foo": 1}}):
         with pytest.raises(NotImplementedError):
             natten.na1d(q, q, q, 2, **opts)
     mod = natten.NeighborhoodAttention1D(6, 2, 2, stride=None, dilation=None)

@@ -44,8 +44,8 @@ def _check_na_args(
     for dim, (length, k, s, d, _c) in enumerate(
         zip(spatial_shape, kernel_size, stride, dilation, is_causal)
     ):
-        if k < 2:
-            raise ValueError(f"kernel_size[{dim}] must be >= 2, got {k}")
+        if k < 1:
+            raise ValueError(f"kernel_size[{dim}] must be >= 1, got {k}")
         if s < 1 or s > k:
             raise ValueError(f"stride[{dim}] must satisfy 1 <= stride <= kernel_size, got s={s}, k={k}")
         if d < 1:
@@ -255,19 +255,21 @@ __device__ __forceinline__ void _na_win_1d(
     }
 }
 
-template <typename T, typename AccT>
+template <typename T, typename AccT, int QDim, int VDim>
 __global__ static void _natten_na3d_fused_kernel(
     const T* __restrict__ Q,
     const T* __restrict__ K,
     const T* __restrict__ V,
     T* __restrict__ OUT,
     AccT* __restrict__ LSE,
-    long long B, long long D, long long H, long long W, long long NH, long long Dq, long long Dv,
+    long long B, long long D, long long H, long long W, long long NH, long long q_width, long long v_width,
     long long kd, long long kh, long long kw, long long sd, long long sh, long long sw,
     long long dd, long long dh, long long dw, long long cd, long long ch, long long cw, AccT scale
 ) {
+    const long long Dq = QDim ? QDim : q_width;
+    const long long Dv = VDim ? VDim : v_width;
     const long long warp_id = ((long long)blockIdx.x * (long long)blockDim.x + (long long)threadIdx.x) >> 5;
-    const long long lane = threadIdx.x & 31;
+    const int lane = threadIdx.x & 31;
     const long long total = (long long)B * D * H * W * NH;
     const long long step = (long long)gridDim.x * blockDim.x / 32;
     for (long long row = warp_id; row < total; row += step) {
@@ -286,14 +288,14 @@ __global__ static void _natten_na3d_fused_kernel(
         _na_win_1d(oh, H, kh, sh, dh, ch, rh, h_start, h_end);
         _na_win_1d(ow, W, kw, sw, dw, cw, rw, w_start, w_end);
 
-        const long long q_base = (((((long long)b * D + od) * H + oh) * W + ow) * NH + head) * Dq;
-        const long long out_base = (((((long long)b * D + od) * H + oh) * W + ow) * NH + head) * Dv;
+        const long long q_base = row * Dq;
+        const long long out_base = row * Dv;
 
         AccT q_reg[8];
         const bool cache_q = (Dq <= 256);
         if (cache_q) {
-            for (long long t = 0; t < 8; ++t) {
-                long long d = lane + (t << 5);
+            for (int t = 0; t < 8; ++t) {
+                int d = lane + (t << 5);
                 q_reg[t] = (d < Dq) ? AccT(Q[q_base + d]) : 0.0f;
             }
         }
@@ -302,7 +304,7 @@ __global__ static void _natten_na3d_fused_kernel(
         for (long long dv_tile = 0; dv_tile < Dv; dv_tile += 256) {
             AccT acc[8];
             #pragma unroll
-            for (long long t = 0; t < 8; ++t) acc[t] = 0.0f;
+            for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
             AccT m_val = -INFINITY;
             AccT l_val = 0.0f;
 
@@ -318,8 +320,8 @@ __global__ static void _natten_na3d_fused_kernel(
 
                         AccT dot = 0.0f;
                         if (cache_q) {
-                            for (long long t = 0; t < 8; ++t) {
-                                long long d = lane + (t << 5);
+                            for (int t = 0; t < 8; ++t) {
+                                int d = lane + (t << 5);
                                 if (d < Dq) dot += q_reg[t] * AccT(K[k_base + d]);
                             }
                         } else {
@@ -335,15 +337,15 @@ __global__ static void _natten_na3d_fused_kernel(
 
                         if (score == -INFINITY) continue;
                         AccT m_new = score > m_val ? score : m_val;
-                        AccT alpha = l_val == 0 ? 0 : exp(m_val - m_new);
+                        AccT alpha = exp(m_val - m_new);
                         AccT w = exp(score - m_new);
                         l_val = l_val * alpha + w;
                         m_val = m_new;
 
                         const long long v_base = kv_idx * Dv + dv_tile;
                         #pragma unroll
-                        for (long long t = 0; t < 8; ++t) {
-                            long long d = lane + (t << 5);
+                        for (int t = 0; t < 8; ++t) {
+                            int d = lane + (t << 5);
                             if (dv_tile + d < Dv) {
                                 acc[t] = acc[t] * alpha + w * AccT(V[v_base + d]);
                             }
@@ -354,8 +356,8 @@ __global__ static void _natten_na3d_fused_kernel(
 
             AccT inv_l = l_val == 0 ? 0 : AccT(1) / l_val;
             #pragma unroll
-            for (long long t = 0; t < 8; ++t) {
-                long long d = lane + (t << 5);
+            for (int t = 0; t < 8; ++t) {
+                int d = lane + (t << 5);
                 if (dv_tile + d < Dv) {
                     OUT[out_base + dv_tile + d] = T(acc[t] * inv_l);
                 }
@@ -381,7 +383,16 @@ const long long warps_per_block = threads >> 5;
 const long long needed = total_warps / warps_per_block + (total_warps % warps_per_block != 0);
 const long long blocks = needed < 65535 ? needed : 65535;
 if (blocks > 0) {
-    _natten_na3d_fused_kernel<in0_type, out1_type><<<blocks, threads>>>(
+    // Compile the common warp-aligned heads together so changing widths
+    // doesn't trigger another JIT. Other widths use the dynamic kernel.
+    auto kernel = _natten_na3d_fused_kernel<in0_type, out1_type, 0, 0>;
+    if (Dq == 64 && Dv == 64)
+        kernel = _natten_na3d_fused_kernel<in0_type, out1_type, 64, 64>;
+    else if (Dq == 64 && Dv == 256)
+        kernel = _natten_na3d_fused_kernel<in0_type, out1_type, 64, 256>;
+    else if (Dq == 256 && Dv == 256)
+        kernel = _natten_na3d_fused_kernel<in0_type, out1_type, 256, 256>;
+    kernel<<<blocks, threads>>>(
         in0_p, in1_p, in2_p, out0_p, out1_p,
         B, D, H, W, NH, Dq, Dv,
         (long long)data["kd"], (long long)data["kh"], (long long)data["kw"],
@@ -463,8 +474,10 @@ def _validate_tensors(q, k, v, ak=None, av=None):
             raise ValueError("Expected paired additional KV of shape [batch, length, heads, head_dim]")
 
 
-def _check_config(backend, attention_kwargs, *options):
-    if backend is not None:
+def _check_config(backend, attention_kwargs, *options, neighborhood=True):
+    # NAF explicitly requests CUTLASS FNA. Map this dispatch hint to the
+    # equivalent Jittor neighborhood kernel without requiring libnatten.
+    if backend is not None and not (neighborhood and backend == "cutlass-fna"):
         raise NotImplementedError(f"Unsupported NATTEN backend {backend!r}")
     if attention_kwargs is not None and attention_kwargs != {}:
         raise NotImplementedError("Unsupported NATTEN attention_kwargs")
@@ -600,7 +613,8 @@ def attention(
     """Standard attention in heads-last [B, L, H, D] layout."""
     _check_config(backend, None, q_tile_size, kv_tile_size, backward_q_tile_size,
                   backward_kv_tile_size, backward_kv_splits, kernel_schedule,
-                  True if backward_use_pt_reduction or not run_persistent_kernel or torch_compile else None)
+                  True if backward_use_pt_reduction or not run_persistent_kernel or torch_compile else None,
+                  neighborhood=False)
     if (query.ndim != 4 or key.ndim != 4 or value.ndim != 4 or key.shape[:3] != value.shape[:3]
             or query.shape[0] != key.shape[0] or query.shape[2:] != key.shape[2:]):
         raise ValueError("Expected compatible attention tensors [batch, length, heads, head_dim]")

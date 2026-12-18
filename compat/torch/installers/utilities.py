@@ -593,16 +593,20 @@ def _hub_import_scope(repo_dir):
         names = {p.stem if p.is_file() else p.name for p in repo_dir.iterdir()
                  if p.suffix == ".py" or (p.is_dir() and p.name.isidentifier())}
         saved = {k: v for k, v in _sys_hub.modules.copy().items() if k.partition(".")[0] in names}
+        cleanup = names
         try:
             for name in saved:
                 _sys_hub.modules.pop(name, None)
             _sys_hub.path.insert(0, str(repo_dir))
             yield _hub_load_hubconf(repo_dir)
+            # A returned model may import submodules lazily via its package's
+            # __path__. Keep successful imports unless they displaced a package.
+            cleanup = {key.partition(".")[0] for key in saved}
         finally:
             _sys_hub.path = original_path
             _sys_hub.path[:] = path
             for name in tuple(_sys_hub.modules):
-                if name.partition(".")[0] in names:
+                if name.partition(".")[0] in cleanup:
                     _sys_hub.modules.pop(name, None)
             _sys_hub.modules.update(saved)
 

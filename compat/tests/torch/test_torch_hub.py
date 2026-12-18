@@ -152,3 +152,27 @@ def test_hub_concurrent_refresh(tmp_path, monkeypatch):
     monkeypatch.setattr(hub, "_hub_github_api", lambda *args: [
         {"name": "main", "commit": {"sha": "b" * 40}}])
     assert torch.hub.load("pytorch/demo:main", "run") == 3
+
+
+def test_local_model_lazy_import_after_load(tmp_path):
+    import sys
+
+    package = tmp_path / "hub_test_dino"
+    package.mkdir()
+    (package / "__init__.py").write_text(
+        "class Model:\n"
+        "    def __init__(self, weights): self.weights = weights\n"
+        "    def __call__(self, x):\n"
+        "        from .layers import project\n"
+        "        return project(x, self.weights)\n")
+    (package / "layers.py").write_text("def project(x, weights): return x * weights\n")
+    (tmp_path / "hubconf.py").write_text("from hub_test_dino import Model as dinov3_demo\n")
+    before = sys.path[:]
+    try:
+        model = torch.hub.load(tmp_path, "dinov3_demo", source="local", weights=7)
+        assert sys.path == before
+        assert "hub_test_dino.layers" not in sys.modules
+        assert model(3) == 21
+    finally:
+        sys.modules.pop("hub_test_dino.layers", None)
+        sys.modules.pop("hub_test_dino", None)

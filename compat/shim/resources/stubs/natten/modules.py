@@ -44,7 +44,7 @@ class _NeighborhoodAttentionND(nn.Module):
         self.stride = _normalize_tuple(stride, self.na_dim, "stride", int)
         self.dilation = _normalize_tuple(dilation, self.na_dim, "dilation", int)
         self.is_causal = _normalize_tuple(is_causal, self.na_dim, "is_causal", bool)
-        if min(self.kernel_size) < 2 or min(self.dilation) < 1 or any(
+        if min(self.kernel_size) < 1 or min(self.dilation) < 1 or any(
                 not 1 <= s <= k for s, k in zip(self.stride, self.kernel_size)):
             raise ValueError("Invalid kernel_size, stride or dilation")
         self.scale = self.head_dim ** -0.5 if qk_scale is None else qk_scale
