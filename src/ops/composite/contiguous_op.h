@@ -2,6 +2,10 @@
 #include "core/op.h"
 
 namespace jittor {
+// Pack a host span with the given tensor layout into disjoint dense storage.
+// Both pointers start at the view's first element.
+void pack_strided_cpu(const Var* x, const void* src, void* dst);
+
 struct ContiguousOp : Op {
     static constexpr bool accepts_storage_strides = true;
     Var* x;
