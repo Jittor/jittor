@@ -72,7 +72,7 @@ sphinxcontrib-qthelp==2.0.0
 sphinxcontrib-serializinghtml==2.0.0
 stack-data==0.6.3
 tinycss2==1.5.1
-tornado==6.5.8
+tornado==6.6.1
 traitlets==5.16.1
 typing-extensions==4.16.0
 urllib3==2.8.0
