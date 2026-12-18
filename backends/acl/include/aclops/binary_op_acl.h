@@ -24,6 +24,7 @@ namespace jittor
     {
         NanoString op_ns = ns_add;
         NanoString scalar_dtype = ns_float32;
+        bool reverse_scalar = false;
         alignas(8) char scalar_bytes[8] = {};
 
         BinaryScalarOpRunner();

@@ -164,16 +164,20 @@ _EMPTY_DTYPE_CACHE = {}
 
 
 def _parse_cuda_device_id(dev):
+    is_acl = bool(getattr(jt.compiler, "has_acl", False))
     if type(dev) is str:
-        if dev == "cuda":
+        if dev == "cuda" or (is_acl and dev in ("npu", "acl")):
             return -1
-        if dev.startswith("cuda:"):
-            try:
-                return int(dev[5:])
-            except ValueError:
-                return -2
+        prefixes = ("cuda:", "npu:", "acl:") if is_acl else ("cuda:",)
+        for prefix in prefixes:
+            if dev.startswith(prefix):
+                try:
+                    return int(dev[len(prefix):])
+                except ValueError:
+                    return -2
         return -2
-    if getattr(dev, "type", None) == "cuda":
+    dev_type = getattr(dev, "type", None)
+    if dev_type == "cuda" or (is_acl and dev_type in ("npu", "acl")):
         idx = getattr(dev, "index", None)
         return idx if type(idx) is int else (-1 if idx is None else -2)
     return -2
@@ -272,6 +276,19 @@ _PY_EMPTY = empty
 
 
 def empty_like(*args, **kwargs):
+    if (not kwargs and len(args) == 1 and _CUDA_FAST_EMPTY is not None
+            and _EMPTY_FAST_TARGET is not None):
+        x = args[0]
+        if (isinstance(x, jt.Var) and not getattr(x, "_jittor_torch_meta_data", False)
+                and int(x.placement_backend) in (1, 2) and x._storage_is_contiguous()):
+            dt_name = _EMPTY_DTYPE_CACHE.get(x.dtype)
+            if dt_name is None:
+                dt_name = _dtype_to_str(x.dtype)
+                _EMPTY_DTYPE_CACHE[x.dtype] = dt_name
+            if dt_name is not None:
+                res = _CUDA_FAST_EMPTY(tuple(x.shape), dt_name, _EMPTY_FAST_TARGET[1], int(x.device_id))
+                if res is not None:
+                    return res
     return _invoke_factory("empty_like", args, kwargs)
 
 
@@ -366,8 +383,11 @@ def zeros_like(*args, **kwargs):
             and _EMPTY_FAST_TARGET is not None):
         x = args[0]
         if (isinstance(x, jt.Var) and not getattr(x, "_jittor_torch_meta_data", False)
-                and int(x.placement_backend) == 1 and x._storage_is_contiguous()):
+                and int(x.placement_backend) in (1, 2) and x._storage_is_contiguous()):
             dt_name = _EMPTY_DTYPE_CACHE.get(x.dtype)
+            if dt_name is None:
+                dt_name = _dtype_to_str(x.dtype)
+                _EMPTY_DTYPE_CACHE[x.dtype] = dt_name
             if dt_name is not None:
                 res = _CUDA_FAST_ZEROS(tuple(x.shape), dt_name, _EMPTY_FAST_TARGET[1], int(x.device_id))
                 if res is not None:

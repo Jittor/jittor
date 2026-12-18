@@ -664,7 +664,10 @@ def _scaled_dot_product_attention(
         key = _expand_heads(query, _softmax_precision(grouped_inputs[0]), "key")
         value = _expand_heads(query, _softmax_precision(grouped_inputs[1]), "value")
     query_length = int(query.shape[-2])
-    scale_factor = 1.0 / math.sqrt(int(query.shape[-1])) if scale is None else scale
+    head_dim = int(query.shape[-1])
+    if int(value.shape[-1]) == 0 or query_length == 0:
+        return jt.empty(tuple(query.shape[:-1]) + (int(value.shape[-1]),), dtype=query.dtype)
+    scale_factor = (1.0 / math.sqrt(head_dim) if head_dim > 0 else 1.0) if scale is None else scale
     if probability == 0.0 and _output_requires_grad(query, key, value):
         if (use_fused and query_dtype in ("float16", "bfloat16")
                 and dispatch_context(query, key, value).backend == "cuda"):

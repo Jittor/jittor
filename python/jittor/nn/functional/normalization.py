@@ -190,7 +190,15 @@ def _batch_norm_train(x, dims, weight, bias, eps, sync=False, process_group=None
             if fast is not None:
                 return fast
         elif selected is not None:
-            return (selected(x, weight, bias, eps),) + _batch_statistics(x, dims, sync)
+            stats_fn = getattr(selected, "_statistics_kernel", None)
+            if stats_fn is not None:
+                fast = stats_fn(x, weight, bias, eps)
+                if fast is not None:
+                    return fast
+            else:
+                y = selected(x, weight, bias, eps)
+                if y is not None:
+                    return (y,) + _batch_statistics(x, dims, sync)
     x_stats = x.float32() if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16") else x
     xmean, xvar = _batch_statistics(x_stats, dims, sync, process_group=process_group)
     xhat = _bn_normalize(x_stats, xmean, xvar, dims, eps)
@@ -495,11 +503,22 @@ def _ln_normalize(x, dims, eps):
     return cls.apply(x)
 
 
+_ACL_EAGER_GROUP_NORM = getattr(jt.core, "_acl_eager_group_norm", None)
+
+
 def group_norm(x,
     num_groups,
     weight = 1,
     bias = 0,
     eps=1e-05):
+    eager_gn = _ACL_EAGER_GROUP_NORM
+    if (eager_gn is not None and isinstance(x, jt.Var) and x.placement_backend == 2
+            and (weight is None or isinstance(weight, jt.Var))
+            and (bias is None or isinstance(bias, jt.Var))
+            and not getattr(jt.flags, "keep_graph", 0)):
+        fast = eager_gn(x, weight, bias, int(num_groups), float(eps))
+        if fast is not None:
+            return fast
     N = x.shape[0]
     C = x.shape[1]
     # Restore the full input shape for any spatial rank (1d/2d/3d data, i.e.
@@ -577,9 +596,9 @@ def layer_norm(
     try:
         if (
             _ACL_FAST_LAYER_NORM is not None
-            and elementwise_affine
             and _layer_norm_cuda is _ORIG_LN_CUDA
             and _layer_norm_no_grad_cuda is _ORIG_LN_NO_GRAD_CUDA
+            and elementwise_affine
             and type(eps) in (float, int)
         ):
             fast = _ACL_FAST_LAYER_NORM(x, normalized_shape, weight, bias, float(eps))

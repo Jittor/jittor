@@ -304,7 +304,7 @@ namespace jittor
         // dependency, so it could be ordered after this accumulate or reuse a
         // stale buffer -> wrong, run-order-dependent gradients.
         auto input_num = in_.size();
-        aclrtMemsetAsync(out_[0]->mem_ptr, out_[0]->size, 0, out_[0]->size, aclstream);
+        zeroOutput(0);
         std::vector<aclTensor *> indexTensorList = {};
         for (int i = 1; i < input_num; i++)
         {
@@ -466,8 +466,7 @@ namespace jittor
         auto attr = dynamic_cast<StrideAttr *>(op_attr.get());
         if (jt_name == "stridedsliceassignv2_grad")
         {
-            ret = aclrtMemsetAsync(out_[0]->mem_ptr, out_[0]->size, 0, out_[0]->size, aclstream);
-            if (ret != ACL_SUCCESS) LOGf << name << ": aclrtMemsetAsync failed. ERROR:" << ret;
+            zeroOutput(0);
         }
         else
         {
@@ -485,13 +484,98 @@ namespace jittor
                 if (ret != ACL_SUCCESS) LOGf << name << ": base copy failed. ERROR:" << ret;
             }
         }
+        // Fast path: aclnnStridedSliceAssignV2 runs at ~2.6 GB/s on 910B3 for
+        // common slice backwards (e.g. qkv[:, :, 0]). For positive-step slices
+        // whose target shape matches inputShapes[0], describe the destination
+        // slice as a strided aclTensor view over out_[0] and use aclnnInplaceCopy
+        // (>500 GB/s). Negative steps / broadcast writes fall back below.
+        const size_t rank = outputShapes[0].size();
+        bool can_strided_copy =
+            out_[0]->is_contiguous()
+            && in_[0]->dtype() == out_[0]->dtype()
+            && !out_[0]->dtype().is_complex()
+            && rank >= 1 && rank <= 8
+            && inputShapes[0].size() == rank;
+        vector<int64_t> view_shape;
+        vector<int64_t> view_strides;
+        int64_t view_offset = 0;
+        if (can_strided_copy)
+        {
+            view_shape = outputShapes[0];
+            vector<int64_t> out_strides(rank, 1);
+            for (int i = static_cast<int>(rank) - 2; i >= 0; --i)
+                out_strides[i] = out_strides[i + 1] * outputShapes[0][i + 1];
+            view_strides = out_strides;
+            vector<bool> seen_axis(rank, false);
+            for (size_t k = 0; k < attr->axes.size(); ++k)
+            {
+                int64_t ax = attr->axes[k];
+                if (ax < 0) ax += static_cast<int64_t>(rank);
+                int64_t step = attr->steps[k];
+                if (ax < 0 || ax >= static_cast<int64_t>(rank) || seen_axis[ax] || step <= 0)
+                {
+                    can_strided_copy = false;
+                    break;
+                }
+                seen_axis[ax] = true;
+                int64_t dim_sz = outputShapes[0][ax];
+                int64_t b = attr->begins[k];
+                if (b < 0) b += dim_sz;
+                if (b < 0) b = 0;
+                if (b > dim_sz) b = dim_sz;
+                int64_t e = attr->ends[k];
+                if (e < 0) e += dim_sz;
+                if (e < 0) e = 0;
+                if (e > dim_sz) e = dim_sz;
+                int64_t len = (e > b) ? (1 + (e - b - 1) / step) : 0;
+                view_offset += b * out_strides[ax];
+                view_shape[ax] = len;
+                view_strides[ax] = out_strides[ax] * step;
+            }
+            if (can_strided_copy && view_shape != inputShapes[0])
+                can_strided_copy = false;
+        }
+        if (can_strided_copy)
+        {
+            if (in_[0]->num == 0)
+                return;
+            int64_t storage_len = out_[0]->num;
+            aclTensor *dst_view = aclCreateTensor(
+                view_shape.data(), rank, get_dtype(out_[0]->dtype()),
+                view_strides.data(), view_offset, aclFormat::ACL_FORMAT_ND,
+                &storage_len, 1, out_[0]->mem_ptr);
+            if (dst_view)
+            {
+                ret = aclnnInplaceCopyGetWorkspaceSize(
+                    dst_view, inputTensors[0], &workspaceSize, &executor);
+                try {
+                    launch(ret, aclnnInplaceCopy, true);
+                } catch (...) {
+                    aclDestroyTensor(dst_view);
+                    throw;
+                }
+                aclDestroyTensor(dst_view);
+                return;
+            }
+        }
         auto begins = aclCreateIntArray(attr->begins.data(), attr->begins.size());
         auto ends = aclCreateIntArray(attr->ends.data(), attr->ends.size());
         auto steps = aclCreateIntArray(attr->steps.data(), attr->steps.size());
         auto axes = aclCreateIntArray(attr->axes.data(), attr->axes.size());
         ret = aclnnStridedSliceAssignV2GetWorkspaceSize(outputTensors[0], inputTensors[0], begins, ends, steps, axes, &workspaceSize, &executor);
-
-        launch(ret, aclnnStridedSliceAssignV2, true);
+        try {
+            launch(ret, aclnnStridedSliceAssignV2, true);
+        } catch (...) {
+            if (begins) aclDestroyIntArray(begins);
+            if (ends) aclDestroyIntArray(ends);
+            if (steps) aclDestroyIntArray(steps);
+            if (axes) aclDestroyIntArray(axes);
+            throw;
+        }
+        if (begins) aclDestroyIntArray(begins);
+        if (ends) aclDestroyIntArray(ends);
+        if (steps) aclDestroyIntArray(steps);
+        if (axes) aclDestroyIntArray(axes);
 
         return;
     }

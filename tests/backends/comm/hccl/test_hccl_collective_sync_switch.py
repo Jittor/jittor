@@ -15,8 +15,8 @@ exchange.
 NOTE ON VERIFICATION: there is no Ascend hardware here, so none of the HCCL
 code can be compiled against real CANN headers, let alone run, and the syncs
 were therefore *not* deleted. They moved behind
-``JT_HCCL_COLLECTIVE_SYNC``, default ``full`` (bit-for-bit the old behaviour),
-with ``stream-order`` dropping them. The on-device checklist that has to pass
+``JT_HCCL_COLLECTIVE_SYNC``, default ``stream-order`` (relying on ACL stream
+ordering), with ``full`` restoring the historical four-sync behaviour. The on-device checklist that has to pass
 before the default flips is ``https://github.com/JittorEcosystem/jittor-dev-skills/blob/main/skills/jittor-ascend-acl/references/hccl-on-device.md``.
 
 What is checkable anywhere is what this test does, following
@@ -164,6 +164,8 @@ class TestHcclCollectiveSyncSwitch(unittest.TestCase):
         # "full" again and the two look identical.
         self.assertIn("LOGf", body)
         self.assertIn("stream-order", body)
+        self.assertIn('if (!mode || !*mode) return false;', body)
+        self.assertIn('if (!strcmp(mode, "full")) return true;', body)
 
 
 if __name__ == "__main__":

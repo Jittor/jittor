@@ -2,8 +2,29 @@ from ._attributes import attribute_program, code_program
 import jittor as jt
 
 
-from ._code import acl_code as concat_cmd
-from ._code import acl_emit, acl_program
+from collections import OrderedDict
+from ._code import acl_code as concat_cmd, acl_emit, acl_program
+
+_SPLIT_WITH_SIZE_PROGRAMS = OrderedDict()
+_SPLIT_WITH_SIZE_CACHE_LIMIT = 256
+
+
+def _get_split_with_size_program(split_sizes_tuple, dim: int):
+    key = (split_sizes_tuple, dim)
+    prog = _SPLIT_WITH_SIZE_PROGRAMS.get(key)
+    if prog is not None:
+        _SPLIT_WITH_SIZE_PROGRAMS.move_to_end(key)
+        return prog
+    prog = acl_program(
+        "SplitWithSize",
+        1,
+        len(split_sizes_tuple),
+        attributes={"splitSize": list(split_sizes_tuple), "dim": dim},
+    )
+    _SPLIT_WITH_SIZE_PROGRAMS[key] = prog
+    if len(_SPLIT_WITH_SIZE_PROGRAMS) > _SPLIT_WITH_SIZE_CACHE_LIMIT:
+        _SPLIT_WITH_SIZE_PROGRAMS.popitem(last=False)
+    return prog
 
 #: Training programs by their split sizes and axis. Inference uses the mapped
 #: native op above this cache lookup and never builds a SplitWithSize gradient.
@@ -119,12 +140,14 @@ class SplitWithSizeACL:
             shape = list(x.shape)
             shape[dim] = size
             output_shapes.append(shape)
+        split_tuple = tuple(int(s) for s in split_sizes)
+        dim_i = int(dim)
+        prog = _get_split_with_size_program(split_tuple, dim_i)
         return tuple(
-            concat_cmd(
-                "SplitWithSize",
+            acl_emit(
+                prog,
                 [x],
-                output_dtypes=[x.dtype] * len(split_sizes),
-                output_shapes=output_shapes,
-                attributes={"splitSize": list(split_sizes), "dim": dim},
+                [x.dtype] * len(split_tuple),
+                output_shapes,
             )
         )

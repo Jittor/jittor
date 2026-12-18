@@ -1044,6 +1044,7 @@ void shutdown_acl_backend() noexcept {
     acl_weight_nz_cache_clear();
     acl_eager_adamw_clear();
     acl_binary_scalar_pool_clear();
+    acl_eager_ops_scratch_clear();
     for (const auto& stream : owner->streams) {
         report_acl(aclrtSetDevice(stream.second.device), "select ACL unsubscribe device");
         if (stream.second.subscribed)

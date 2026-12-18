@@ -487,6 +487,9 @@ def _hopper_fa3_available():
     return _hopper_fa3.ensure_loaded()
 
 
+_ACL_EAGER_SDPA = getattr(jt.core, "_acl_eager_sdpa", None)
+
+
 def scaled_dot_product_attention(query, key, value, attn_mask=None,
                                  dropout_p=0.0, is_causal=False,
                                  scale=None, enable_gqa=False, **kw):
@@ -500,6 +503,32 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
     if is_causal and attn_mask is not None:
         raise RuntimeError(
             "Explicit attn_mask should not be set when is_causal=True")
+    eager_sdpa = _ACL_EAGER_SDPA
+    if (eager_sdpa is not None and attn_mask is None and not dropout_p
+            and isinstance(query, jt.Var) and query.placement_backend == 2
+            and isinstance(key, jt.Var) and isinstance(value, jt.Var)
+            and getattr(jt.flags, "no_grad", 0)
+            and not getattr(jt.flags, "amp_reg", 0)
+            and not getattr(jt.flags, "keep_graph", 0)):
+        ac_dtype = _autocast_dtype_fn
+        if ac_dtype is None:
+            from ...amp import autocast_dtype as ac_dtype
+            _autocast_dtype_fn = ac_dtype
+        if ac_dtype("cuda") is None:
+            q_sh = query.shape
+            k_sh = key.shape
+            if (len(q_sh) == 4 and len(k_sh) == 4 and int(q_sh[3]) > 0
+                    and (q_sh[1] == k_sh[1] or enable_gqa)
+                    and (causal_alignment == "top_left" or not is_causal or q_sh[2] == k_sh[2])):
+                sf = (1.0 / _math.sqrt(int(q_sh[3]))) if scale is None else float(scale)
+                out = eager_sdpa(query, key, value, sf, bool(is_causal), False)
+                if out is not None:
+                    use_v1 = (
+                        1 < int(q_sh[2]) == int(k_sh[2]) <= 2048
+                        and int(q_sh[3]) <= 256 and int(q_sh[3]) % 16 == 0
+                    )
+                    _sdpa_flash_hit("acl_flash_attention_score_v1" if use_v1 else "acl_fused_infer_attention_v2")
+                    return out
     ac_dtype = _autocast_dtype_fn
     if ac_dtype is None:
         from ...amp import autocast_dtype as ac_dtype
@@ -586,7 +615,8 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
             del _ROUTES[route_key]
     dimension = int(query.shape[-1])
     scale_factor = (
-        1.0 / _math.sqrt(dimension) if scale is None else scale
+        (1.0 / _math.sqrt(dimension) if dimension > 0 else 1.0)
+        if scale is None else scale
     )
     # On Hopper (SM90+) during inference with default auto-backend selection,
     # cuDNN 9.20 SDPA runs native WGMMA+TMA FlashAttention-3 directly on strided

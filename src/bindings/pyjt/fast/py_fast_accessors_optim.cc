@@ -130,7 +130,7 @@ PyObject* pending_host_scalar(VarHolder* value) {
     return PyFloat_FromDouble(out);
 }
 
-#if defined(IS_CUDA) && !defined(IS_COREX)
+#if (defined(IS_CUDA) && !defined(IS_COREX)) || defined(IS_ACL)
 namespace compat_fast_detail {
 bool extract_pending_host_f32(Var* v, float& out_f32) {
     if (!v) return false;

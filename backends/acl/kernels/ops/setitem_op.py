@@ -1,5 +1,8 @@
+from collections import OrderedDict
+
 from ._attributes import attribute_program
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._core.var import device_scope_like
 import jittor as jt
 import numpy as np
 
@@ -68,6 +71,35 @@ def can_broadcast_and_shape(shape1, shape2):
     return True, tuple(broadcast_shape)
 
 
+_SINGLE_AXIS_NORM_CACHE = OrderedDict()
+_SINGLE_AXIS_NORM_CACHE_MAX = 16
+
+
+def normalize_acl_single_axis_index(index, dim_size):
+    """Normalize negative 1-D indices for ACL single-axis index_copy/storage writes.
+
+    Uses a bounded LRU cache keyed by object identity, storage version, dtype,
+    device, and axis length. Storing a strong reference to ``index`` in the
+    cache entry prevents both Python ``id()`` and C++ slab ``var_ptr`` reuse
+    from aliasing a live cache entry.
+    """
+    dim_size = int(dim_size)
+    ver = tuple(index._saved_storage_version())
+    dt = _jittor_dtype_name(index.dtype)
+    dev_id = int(getattr(index, "device_id", -1))
+    key = (id(index), ver, dt, dev_id, dim_size)
+    cached = _SINGLE_AXIS_NORM_CACHE.get(key)
+    if cached is not None and cached[0] is index:
+        _SINGLE_AXIS_NORM_CACHE.move_to_end(key)
+        return cached[1]
+    with device_scope_like(index), jt.no_grad():
+        norm = (index + (index < 0).cast(index.dtype) * dim_size).stop_grad()
+    if len(_SINGLE_AXIS_NORM_CACHE) >= _SINGLE_AXIS_NORM_CACHE_MAX:
+        _SINGLE_AXIS_NORM_CACHE.popitem(last=False)
+    _SINGLE_AXIS_NORM_CACHE[key] = (index, norm)
+    return norm
+
+
 def _single_axis_index_copy(x, slices, value):
     """Select the exact-shape inference assignment, otherwise keep setitem.
 
@@ -106,9 +138,11 @@ def _single_axis_index_copy(x, slices, value):
     if list(value.shape) != shape:
         return None
     # setitem accepts negative indices; IndexCopy requires their nonnegative
-    # counterparts. Keep normalization on the device and preserve int64.
-    index = index + (index < 0).cast(index.dtype) * int(x.shape[indexed_axis])
-    return IndexCopyACL()(x, indexed_axis, index, value)
+    # counterparts. Share the bounded LRU helper so repeated KV layer writes on
+    # the same position tensor normalize once per token, not per layer.
+    dim_size = int(x.shape[indexed_axis])
+    norm_idx = normalize_acl_single_axis_index(index, dim_size)
+    return IndexCopyACL()(x, indexed_axis, norm_idx, value)
 
 
 def _positive_slice_index_copy(x, slices, value):

@@ -31,6 +31,7 @@
 #include "ops/composite/reshape_op.h"
 #include "ops/composite/clone_op.h"
 #include "ops/composite/strided_view_op.h"
+#include "ops/composite/getitem_op.h"
 #include "type/fp16_compute.h"
 #include "mem/swap.h"
 #include "runtime/executor_entry.h"
@@ -3183,13 +3184,18 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
     const int count = indices.size();
     const auto dtype = target->dtype();
     const bool single_axis = (count == 1 && axes.size() == 1 && axes[0] > 0);
+    const BackendId target_be = construction_target_backend(target);
     if (rank <= 0 || rank > 16 || count <= 0 || count > rank || count != axes.size()
             || (!single_axis && axes[0] != 0)
             || (dtype != ns_float32 && dtype != ns_bfloat16 && dtype != ns_float16)
             || source->dtype() != dtype
             || !source->is_contiguous() || source->shape.size() != rank - count + 1
-            || construction_target_backend(target) != BackendId::Cuda
-            || construction_target_backend(source) != BackendId::Cuda) return false;
+            || (target_be != BackendId::Cuda && target_be != BackendId::Acl)
+            || construction_target_backend(source) != target_be) return false;
+    if (target_be == BackendId::Acl
+            && (count != 1 || root != this || !target->is_contiguous()
+                || target->storage_offset_bytes != 0))
+        return false;
 
     auto canonical_locked = [](Var* value) {
         while (value->share_src) value = value->share_src;
@@ -3269,7 +3275,7 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
         if (axis < 0 || axis >= rank || (i && axes[i-1] >= axis)
                 || index->shape.size() != 1 || index->num != rows || !index->is_contiguous()
                 || (index->dtype() != ns_int32 && index->dtype() != ns_int64)
-                || construction_target_backend(index) != BackendId::Cuda || may_alias(index)) return false;
+                || construction_target_backend(index) != target_be || may_alias(index)) return false;
         indexed[axis] = true;
         native_indices.push_back(index);
     }
@@ -3845,29 +3851,98 @@ ItemData VarHolder::read_item(bool migrate) {
             prior = prepare_scalar_read_key(var, key);
             if (prior && scalar_read_key_matches(key, *prior)) return prior->item;
         }
-        if (!host_value_ready(var)) {
-            // A blocking backend host copy waits for its producer stream.
-            sync_owned_vars({var}, false, false);
-            var->set_flag(VarFlags::_execution_failed, 0);
-            // An element that shares its storage is read where it lies, below.
-            // Moving it to the host moves its whole storage group -- for a view
-            // `x[0:1]`, all of `x` -- and the next kernel to read `x` moved it
-            // back, with a blocking copy either way: 18.9 us an `x[0:1].item()`
-            // against 7.7 on 1.3, whose managed memory made the move a no-op.
-            // A var of its own still moves: that is the element alone, and every
-            // later read of it is then a host copy rather than a readback.
-            bool in_place = var->share_next && var->mem_ptr && var->allocator->is_cuda();
-            if (migrate && (save_mem || (_HAS_ACCELERATOR && !in_place)))
-                migrate_to_cpu(var, runtime_executor().allocator);
-        }
-        #ifdef HAS_ACCELERATOR
-        if (var->allocator->is_cuda()) {
-            backend_copy(&data.data, {BackendId::Cpu, 0}, var->mem_ptr,
-                         allocation_device(var->allocator), dsize);
-        } else
-        #endif
-        {
-            std::memcpy(&data.data, var->mem_ptr, dsize);
+        auto try_read_pending_host_scalar = [&](Var* v) -> bool {
+            if (!v || v->is_finished() || v->num != 1 || v->flag(VarFlags::_execution_failed))
+                return false;
+            static OpId clone_id = has_op("clone") ? get_op_id("clone") : OpId{};
+            static OpId reshape_id = has_op("reshape") ? get_op_id("reshape") : OpId{};
+            const NanoString dt = v->dtype();
+            Var* cur = v;
+            int64 elem_off = 0;
+            bool has_getitem_off = false;
+            for (int hops = 0; hops < 4 && cur && !cur->is_finished(); ++hops) {
+                if (cur->share_src && host_value_ready(cur->share_src)
+                        && cur->share_src->is_contiguous()
+                        && cur->share_src->dtype() == dt
+                        && cur->share_offset >= 0
+                        && cur->share_src->size >= 0
+                        && !has_getitem_off
+                        && static_cast<size_t>(cur->share_offset) + static_cast<size_t>(dsize)
+                            <= static_cast<size_t>(cur->share_src->size)) {
+                    std::memcpy(
+                        &data.data,
+                        static_cast<const char*>(cur->share_src->mem_ptr) + cur->share_offset,
+                        dsize);
+                    return true;
+                }
+                Op* op = cur->input();
+                if (!op || op->_inputs.size() != 1)
+                    return false;
+                if ((has_op("clone") && op->is_op(clone_id))
+                        || (has_op("reshape") && op->is_op(reshape_id))) {
+                    Var* prev = op->inputs().front();
+                    if (!prev || prev->dtype() != dt || prev->num != cur->num)
+                        return false;
+                    cur = prev;
+                    continue;
+                }
+                if (!has_getitem_off && op->is_op(op_ids::getitem())) {
+                    auto* gop = static_cast<GetitemOp*>(op);
+                    Var* prev = op->inputs().front();
+                    if (!prev || prev->dtype() != dt || !prev->is_contiguous()
+                            || gop->vs.n != static_cast<int>(prev->shape.size()))
+                        return false;
+                    int64 flat = 0;
+                    for (int a = 0; a < gop->vs.n; ++a) {
+                        const auto& s = gop->vs.slices[a];
+                        if (!s.is_int()) return false;
+                        int64 dim_sz = prev->shape[a];
+                        int64 idx_v = s.i < 0 ? (s.i + dim_sz) : s.i;
+                        if (idx_v < 0 || idx_v >= dim_sz) return false;
+                        flat = flat * dim_sz + idx_v;
+                    }
+                    elem_off = flat;
+                    has_getitem_off = true;
+                    cur = prev;
+                    continue;
+                }
+                return false;
+            }
+            if (cur && host_value_ready(cur) && cur->is_contiguous() && cur->dtype() == dt
+                    && elem_off >= 0 && cur->size >= 0) {
+                const size_t byte_off = static_cast<size_t>(elem_off) * static_cast<size_t>(dsize);
+                if (byte_off + static_cast<size_t>(dsize) <= static_cast<size_t>(cur->size)) {
+                    std::memcpy(&data.data, static_cast<const char*>(cur->mem_ptr) + byte_off, dsize);
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (!try_read_pending_host_scalar(var)) {
+            if (!host_value_ready(var)) {
+                // A blocking backend host copy waits for its producer stream.
+                sync_owned_vars({var}, false, false);
+                var->set_flag(VarFlags::_execution_failed, 0);
+                // An element that shares its storage is read where it lies, below.
+                // Moving it to the host moves its whole storage group -- for a view
+                // `x[0:1]`, all of `x` -- and the next kernel to read `x` moved it
+                // back, with a blocking copy either way: 18.9 us an `x[0:1].item()`
+                // against 7.7 on 1.3, whose managed memory made the move a no-op.
+                // A var of its own still moves: that is the element alone, and every
+                // later read of it is then a host copy rather than a readback.
+                bool in_place = var->share_next && var->mem_ptr && var->allocator->is_cuda();
+                if (migrate && (save_mem || (_HAS_ACCELERATOR && !in_place)))
+                    migrate_to_cpu(var, runtime_executor().allocator);
+            }
+            #ifdef HAS_ACCELERATOR
+            if (var->allocator->is_cuda()) {
+                backend_copy(&data.data, {BackendId::Cpu, 0}, var->mem_ptr,
+                             allocation_device(var->allocator), dsize);
+            } else
+            #endif
+            {
+                std::memcpy(&data.data, var->mem_ptr, dsize);
+            }
         }
         if (data.dtype == ns_float16 || data.dtype == ns_bfloat16)
             cast_item_data(data);

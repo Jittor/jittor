@@ -243,6 +243,8 @@ def constant_pad_acl(x, amounts, value):
 
 
 def gather_acl(input, dim, index):
+    if getattr(jt.flags, "no_grad", 0) or input.is_stop_grad():
+        return GatherACL._fast_infer(input, dim, index)
     return GatherACL()(input, dim, index)
 
 
@@ -414,7 +416,7 @@ def _static_basic_view_index(index):
 def getitem_acl(x, slices, return_x=None):
     if return_x is not None:
         return None
-    if jt.flags.no_grad and _static_basic_view_index(slices):
+    if (jt.flags.no_grad or x.is_stop_grad()) and _static_basic_view_index(slices):
         # GetitemOp already carries positive strides and the storage offset.
         # The public indexing owner records writeback to the base afterwards.
         # Inference needs neither a SliceV2 copy nor a generated gradient;

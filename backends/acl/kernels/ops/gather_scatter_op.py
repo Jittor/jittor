@@ -4,6 +4,7 @@ from ._code import acl_code, acl_emit, acl_program
 
 _INDEX_COPY_PROGRAMS = {}
 _INDEX_SELECT_PROGRAMS = {}
+_GATHER_INFER_PROGRAMS = {}
 _SCATTER_INFER_PROGRAMS = {}
 
 _INDEX_SELECT_GRAD_SRC = (
@@ -64,6 +65,15 @@ class IndexCopyACL:
 
 
 class GatherACL(jt.Function):
+    @staticmethod
+    def _fast_infer(input, dim, index):
+        dim = int(dim)
+        program = _GATHER_INFER_PROGRAMS.get(dim)
+        if program is None:
+            program = acl_program("Gather", 2, 1, attributes={"dim": dim})
+            _GATHER_INFER_PROGRAMS[dim] = program
+        return acl_emit(program, [input, index], [input.dtype], [index.shape])[0]
+
     def execute(self, input, dim, index):
         self.dim = dim
         self.index = index

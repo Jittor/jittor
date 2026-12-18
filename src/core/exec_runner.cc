@@ -3027,7 +3027,7 @@ bool try_run_single_cuda_op_fast(
         LaunchOperationScope launch_scope(&launch);
         try {
             for (Var* out : op->outputs()) {
-                CHECK(out->alloc(allocator))
+                CHECK(out->alloc(output_allocator(out, allocator)))
                     << "Unable to allocate memory for" << out;
             }
             touched_devices |= 1ull << execution_device;

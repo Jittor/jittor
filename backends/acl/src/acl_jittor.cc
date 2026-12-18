@@ -72,8 +72,10 @@ const AclOpRegistry& acl_op_registry() {
         {"Addmm", AclOpFunctions::direct(aclnnAddmm)},
         {"Adds", AclOpFunctions::direct(aclnnAdds)},
         {"Subs", AclOpFunctions::direct(aclnnSubs)},
+        {"Rsubs", AclOpFunctions::direct(aclnnRsubs)},
         {"Muls", AclOpFunctions::direct(aclnnMuls)},
         {"Divs", AclOpFunctions::direct(aclnnDivs)},
+        {"RemainderTensorScalar", AclOpFunctions::direct(aclnnRemainderTensorScalar)},
         {"LtScalar", AclOpFunctions::direct(aclnnLtScalar)},
         {"LeScalar", AclOpFunctions::direct(aclnnLeScalar)},
         {"GtScalar", AclOpFunctions::direct(aclnnGtScalar)},
@@ -258,6 +260,9 @@ const AclOpRegistry& acl_op_registry() {
         {"LogSumExp", AclOpFunctions::direct(aclnnLogSumExp)},
         {"Std", AclOpFunctions::direct(aclnnStd)},
         {"VarCorrection", AclOpFunctions::direct(aclnnVarCorrection)},
+        {"InplaceCopy", AclOpFunctions::direct(aclnnInplaceCopy)},
+        {"InplaceZero", AclOpFunctions::direct(aclnnInplaceZero)},
+        {"Imag", AclOpFunctions::direct(aclnnInplaceCopy)},
     };
     return entries;
 }

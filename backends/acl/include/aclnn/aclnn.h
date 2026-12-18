@@ -155,6 +155,7 @@
 #include "aclnnop/aclnn_index_select.h"
 #include "aclnnop/aclnn_index_add.h"
 #include "aclnnop/aclnn_remainder.h"
+#include "aclnnop/aclnn_rsub.h"
 #include "aclnnop/aclnn_constant_pad_nd.h"
 #include "aclnnop/aclnn_batch_norm.h"
 #include "aclnnop/aclnn_batch_norm_backward.h"
@@ -227,6 +228,8 @@
 #include "aclnnop/aclnn_logsumexp.h"
 #include "aclnnop/aclnn_std.h"
 #include "aclnnop/aclnn_var.h"
+#include "aclnnop/aclnn_copy.h"
+#include "aclnnop/aclnn_zero.h"
 
 #define CHECK_RET(cond, return_expr) \
   do                                 \

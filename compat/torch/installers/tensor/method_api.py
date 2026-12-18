@@ -20,7 +20,7 @@ from jittor._runtime.graph_replay import (
     _capture_state as _GRAPH_REPLAY_STATE,
     capture_barrier_entry_id as _CAPTURE_BARRIER_ENTRY_ID,
 )
-from jittor.backends.cuda.kernels.indexing.host_cache import (
+from jittor._runtime.host_cache import (
     _HOST_TAGS as _JT_HOST_TAGS,
     _capture_allows_host_eval as _capture_allows_host_eval,
     read_host_scalar as _read_host_scalar,
@@ -225,12 +225,27 @@ def _set_data_owner(view, slices, value):
     return _write_data_owner_numpy(view, value, slices)
 
 
+_ACL_NORM_IDX_FN = None
+
+
 def _try_captured_indexed_store(self, slices, value):
-    if not _owner.jt.core._state_capture_active() or not isinstance(value, _NativeVar):
+    if not isinstance(value, _NativeVar):
         return False
+    capturing = _owner.jt.core._state_capture_active()
+    if not capturing:
+        if not (
+            self.placement_backend == 2
+            and (
+                _owner.jt.flags.no_grad
+                or (self.is_stop_grad() and value.is_stop_grad())
+            )
+        ):
+            return False
     if getattr(self, '_torch_data_owner', None) is not None:
         return False
     parts = slices if isinstance(slices, tuple) else (slices,)
+    if len(parts) > self.ndim:
+        return False
     indices, axes = [], []
     for axis, part in enumerate(parts):
         if isinstance(part, _NativeVar):
@@ -238,6 +253,39 @@ def _try_captured_indexed_store(self, slices, value):
             axes.append(axis)
         elif not (isinstance(part, slice) and part == slice(None)):
             return False
+    if not indices:
+        return False
+    if self.placement_backend == 2:
+        if len(indices) != 1:
+            return False
+        if not self._storage_is_contiguous() or int(self._storage_offset()) != 0:
+            return False
+        idx0 = indices[0]
+        if (idx0.ndim != 1 or int(idx0.shape[0]) == 0
+                or _jittor_dtype_name(idx0.dtype) not in ("int32", "int64")):
+            return False
+        axis0 = axes[0]
+        dim_size = int(self.shape[axis0])
+        if dim_size <= 0 or value.dtype != self.dtype:
+            return False
+        expected_shape = list(self.shape)
+        expected_shape[axis0] = int(idx0.shape[0])
+        if list(value.shape) != expected_shape:
+            return False
+        if not capturing and self._mem_ptr_now:
+            _owner.jt.graph_replay_barrier("an in-place storage update requires step capture")
+        global _ACL_NORM_IDX_FN
+        if _ACL_NORM_IDX_FN is None:
+            from jittor.backends.acl.kernels.ops.setitem_op import (
+                normalize_acl_single_axis_index as _ACL_NORM_IDX_FN,
+            )
+        with _owner.jt.no_grad():
+            if not value._storage_is_contiguous():
+                value = value.contiguous()
+            if not idx0._storage_is_contiguous():
+                idx0 = idx0.contiguous()
+            norm_idx = _ACL_NORM_IDX_FN(idx0, dim_size)
+            return self._try_indexed_storage_write(value, [norm_idx], axes)
     return self._try_indexed_storage_write(value, indices, axes)
 
 
@@ -1618,36 +1666,47 @@ def _to(self, *args, **kwargs):
             placement = self.placement_backend
             if placement == 0 or (placement > 0 and self.location() != "cpu"):
                 return self
-    # Same-device no-op (e.g. ``mask.to(device)`` or ``x.to(device=device)``).
+    # Same-device no-op (e.g. ``mask.to(device)``, ``x.to(device=device)``,
+    # or ``x.to(device=device, dtype=dtype)``).
     if not getattr(self, "_jittor_torch_meta", False):
         if len(args) == 1 and not kwargs and isinstance(args[0], _owner.device):
             tgt = args[0]
             placement = self.placement_backend
             if tgt.type == "cpu" and placement == 0:
                 return self
-            if tgt.type == "cuda" and placement == 1 and self.location() != "cpu":
+            if ((tgt.type == "cuda" and placement in (1, 2))
+                    or (tgt.type in ("npu", "acl") and placement == 2)) and self.location() != "cpu":
                 tgt_idx = tgt.index
                 if tgt_idx is None:
                     tgt_idx = max(int(_owner.jt.core.current_device()), 0)
                 if int(tgt_idx) == int(self.device_id):
                     return self
-        elif not args and len(kwargs) == 1 and "device" in kwargs:
+        elif not args and (
+                (len(kwargs) == 1 and "device" in kwargs)
+                or (len(kwargs) == 2 and "device" in kwargs and "dtype" in kwargs)):
             tgt = kwargs["device"]
-            placement = self.placement_backend
-            if isinstance(tgt, _owner.device):
-                if tgt.type == "cpu" and placement == 0:
-                    return self
-                if tgt.type == "cuda" and placement == 1 and self.location() != "cpu":
-                    tgt_idx = tgt.index
-                    if tgt_idx is None:
-                        tgt_idx = max(int(_owner.jt.core.current_device()), 0)
-                    if int(tgt_idx) == int(self.device_id):
+            tgt_dt = kwargs.get("dtype")
+            dt_ok = (tgt_dt is None or (
+                isinstance(tgt_dt, _owner.dtype)
+                and _jittor_dtype_name(self.dtype) == tgt_dt.name))
+            if dt_ok:
+                placement = self.placement_backend
+                if isinstance(tgt, _owner.device):
+                    if tgt.type == "cpu" and placement == 0:
                         return self
-            elif tgt == "cpu" and placement == 0:
-                return self
-            elif tgt == "cuda" and placement == 1 and self.location() != "cpu":
-                if int(self.device_id) == max(int(_owner.jt.core.current_device()), 0):
+                    if ((tgt.type == "cuda" and placement in (1, 2))
+                            or (tgt.type in ("npu", "acl") and placement == 2)) and self.location() != "cpu":
+                        tgt_idx = tgt.index
+                        if tgt_idx is None:
+                            tgt_idx = max(int(_owner.jt.core.current_device()), 0)
+                        if int(tgt_idx) == int(self.device_id):
+                            return self
+                elif tgt == "cpu" and placement == 0:
                     return self
+                elif ((tgt == "cuda" and placement in (1, 2))
+                        or (tgt in ("npu", "acl") and placement == 2)) and self.location() != "cpu":
+                    if int(self.device_id) == max(int(_owner.jt.core.current_device()), 0):
+                        return self
     # Matching another tensor need not turn its explicit placement into a
     # Python device and resolve it again. Keep copies, casts, meta tensors and
     # accelerator storage parked on the host on the ordinary conversion path.
@@ -3064,7 +3123,7 @@ def _true_division(self, other, opname):
 #: The order of `_FAST_BINARY_OPERATORS` is the code each operator passes.
 _FAST_BINARY = None
 _FAST_BINARY_OPERATORS = ('__add__', '__radd__', '__sub__', '__rsub__',
-                          '__mul__', '__rmul__', '__truediv__', '__rtruediv__')
+                          '__mul__', '__rmul__', '__truediv__', '__rtruediv__', '__mod__')
 
 
 def _try_fused_neox_rope_add(cos_term, src, sin_tensor, sin_term=None):
@@ -3557,6 +3616,11 @@ def _tensor_rfloordiv(self, other):
 
 
 def _tensor_mod(self, other):
+    fast = _FAST_BINARY
+    if fast is not None and not _autocast_state.order:
+        out = fast(self, other, 8)
+        if out is not None:
+            return out
     return _promoting_binary(self, other, '__mod__', False)
 
 

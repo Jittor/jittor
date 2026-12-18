@@ -13,20 +13,25 @@ from .._soc import soc_name
 
 
 class BatchNormACL:
-    def __init__(self, eps=1e-5, momentum=0.1, is_train=False):
+    def __init__(self, eps=1e-5, momentum=0.1, is_train=False, return_stats=False):
         self.eps = float(eps)
         self.momentum = float(momentum)
         self.is_train = bool(is_train)
+        self.return_stats = bool(return_stats)
 
     def __call__(self, x, weight, bias, running_mean, running_var):
         channels = int(x.shape[1])
+        stat_dtype = weight.dtype
         program = _batchnorm_program(self.is_train, self.momentum, self.eps)
-        return acl_emit(
+        outputs = acl_emit(
             program,
             [x, weight, bias, running_mean, running_var],
-            [x.dtype] * 3,
+            [x.dtype, stat_dtype, stat_dtype],
             [x.shape, (channels,), (channels,)],
-        )[0]
+        )
+        if self.return_stats:
+            return outputs[0], outputs[1], outputs[2]
+        return outputs[0]
 
 
 _ORIG_ACL_EMIT = acl_emit
@@ -367,6 +372,7 @@ def _batchnorm_program(is_train, momentum, eps):
             5,
             3,
             attributes=attributes,
+            extra_data={"multi_grad_read_outputs_mask": 6},
             multi_grad_input_count=3,
             multi_grad_src=_BATCHNORM_GRAD_SRC,
             multi_grad_attributes=attributes,

@@ -1,9 +1,11 @@
 """ACL neural-network kernels without Module or facade replacement."""
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
+from collections import OrderedDict as _OrderedDict
 import ctypes
 import os
 import sys
+import weakref
 from numbers import Integral
 
 import jittor as jt
@@ -12,7 +14,7 @@ from .ops.conv_op import ConvACL, ConvTranspose2dACL
 from .ops.bmm_op import BmmACL
 from .ops.cross_entropy_loss_op import CrossEntropyLossACL
 from .ops.gelu_op import GeluACL
-from .ops.matmul_op import LinearBiasACL, MatmulACL
+from .ops.matmul_op import LinearBiasACL, MatmulACL, mapped_matmul
 from .ops.upsample_op import UpsampleNearest2dACL, UpsampleBicubic2dACL, UpsampleBilinear2dACL
 from .ops.relu_op import ReLUACL, LeakyReLUACL
 from .ops.silu_op import SiLUACL, SwishACL, SwiGluACL
@@ -108,11 +110,95 @@ _CROSS_ENTROPY_ACL = None
 _ORIG_POOL_ACL = PoolACL if _is_real_runner(PoolACL, ".pool_op") else None
 
 
+def _parse_int_pair(v):
+    if isinstance(v, Integral) and not isinstance(v, bool):
+        iv = int(v)
+        return iv, iv
+    if (
+        isinstance(v, (tuple, list))
+        and len(v) == 2
+        and all(isinstance(elem, Integral) and not isinstance(elem, bool) for elem in v)
+    ):
+        return int(v[0]), int(v[1])
+    return None
+
+
+def _try_patchify_conv2d_matmul(x, weight, bias, stride, padding, dilation, groups):
+    """Exact matmul lowering for non-overlapping patchify Conv2d (kH*kW >= 16).
+
+    CANN aclnnConvolutionBackward hits a severe (>1.4s) pathology on FP32
+    non-overlapping large-stride patchify convolutions such as ViT Conv2d(3,
+    768, k=16, s=16). When stride == kernel_size, padding == 0, dilation == 1,
+    groups == 1, and H/W are exact multiples of kH/kW, the 2-D convolution is
+    mathematically identical to reshaping patches into rows and calling a
+    single GEMM, with bit-exact forward and backward gradients.
+    """
+    if (
+        groups != 1
+        or not isinstance(x, jt.Var)
+        or not isinstance(weight, jt.Var)
+        or x.ndim != 4
+        or weight.ndim != 4
+    ):
+        return None
+    s_pair = _parse_int_pair(stride)
+    p_pair = _parse_int_pair(padding)
+    d_pair = _parse_int_pair(dilation)
+    if s_pair is None or p_pair is None or d_pair is None:
+        return None
+    sH, sW = s_pair
+    pH, pW = p_pair
+    dH, dW = d_pair
+    if pH != 0 or pW != 0 or dH != 1 or dW != 1:
+        return None
+    C_out, C_in_w, kH, kW = (int(s) for s in weight.shape)
+    if sH != kH or sW != kW or kH * kW < 16:
+        return None
+    N, C_in, H, W = (int(s) for s in x.shape)
+    if C_in != C_in_w or N <= 0 or C_in <= 0 or C_out <= 0 or H <= 0 or W <= 0:
+        return None
+    if (H % kH) != 0 or (W % kW) != 0:
+        return None
+    dt = _jittor_dtype_name(x.dtype)
+    if dt not in _F16_F32_BF16 or _jittor_dtype_name(weight.dtype) != dt:
+        return None
+    if dt == "bfloat16" and not supports_bfloat16():
+        return None
+    if dt == "float32" and not (supports_fp32_cube() or allow_reduced_precision()):
+        return None
+    if bias is not None:
+        if (
+            not isinstance(bias, jt.Var)
+            or bias.ndim != 1
+            or int(bias.shape[0]) != C_out
+            or _jittor_dtype_name(bias.dtype) != dt
+        ):
+            return None
+    oH, oW = H // kH, W // kW
+    x_c = x if x._storage_is_contiguous() else x.contiguous()
+    w_c = weight if weight._storage_is_contiguous() else weight.contiguous()
+    x_patches = (
+        x_c.reshape((N, C_in, oH, kH, oW, kW))
+        .permute((0, 2, 4, 1, 3, 5))
+        .reshape((N * oH * oW, C_in * kH * kW))
+    )
+    w_mat = w_c.reshape((C_out, C_in * kH * kW))
+    if bias is not None:
+        b_c = bias if bias._storage_is_contiguous() else bias.contiguous()
+        y_mat = jt.nn.linear(x_patches, w_mat, b_c)
+    else:
+        y_mat = jt.nn.matmul_transpose(x_patches, w_mat)
+    return y_mat.reshape((N, oH, oW, C_out)).permute((0, 3, 1, 2))
+
+
 def conv_acl(
     x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1, *, _depthwise_fast_path=True
 ):
     global _CONV_ACL
     if ConvACL is _ORIG_CONV_ACL:
+        fast = _try_patchify_conv2d_matmul(x, weight, bias, stride, padding, dilation, groups)
+        if fast is not None:
+            return fast
         runner = _CONV_ACL
         if runner is None:
             runner = _CONV_ACL = ConvACL()
@@ -225,8 +311,7 @@ def linear_bias_supported(x, weight, bias):
     if dt == "float32" and not (supports_fp32_cube() or allow_reduced_precision()):
         return False
     return (
-        x._storage_is_contiguous()
-        and weight._storage_is_contiguous()
+        weight._storage_is_contiguous()
         and bias._storage_is_contiguous()
     )
 
@@ -240,6 +325,52 @@ def linear_bias_acl(x, weight, bias):
     else:
         runner = LinearBiasACL()
     return runner(x, weight, bias)
+
+
+def addmm_supported(mat1, mat2, bias):
+    if (
+        not isinstance(mat1, jt.Var)
+        or not isinstance(mat2, jt.Var)
+        or not isinstance(bias, jt.Var)
+        or getattr(jt.flags, "amp_reg", 0)
+    ):
+        return False
+    m1_shape = mat1.shape
+    m2_shape = mat2.shape
+    b_shape = bias.shape
+    if (
+        len(m1_shape) != 2
+        or len(m2_shape) != 2
+        or len(b_shape) != 1
+        or m1_shape[1] != m2_shape[0]
+        or b_shape[0] != m2_shape[1]
+        or m1_shape[0] <= 0
+        or m1_shape[1] <= 0
+        or m2_shape[1] <= 0
+    ):
+        return False
+    dt = str(mat1.dtype)
+    if dt not in _F16_F32_BF16:
+        dt = _jittor_dtype_name(mat1.dtype)
+        if dt not in _F16_F32_BF16:
+            return False
+    if str(mat2.dtype) != dt and _jittor_dtype_name(mat2.dtype) != dt:
+        return False
+    if str(bias.dtype) != dt and _jittor_dtype_name(bias.dtype) != dt:
+        return False
+    if dt == "bfloat16" and not supports_bfloat16():
+        return False
+    if dt == "float32" and not (supports_fp32_cube() or allow_reduced_precision()):
+        return False
+    return (
+        mat1._storage_is_contiguous()
+        and mat2._storage_is_contiguous()
+        and bias._storage_is_contiguous()
+    )
+
+
+def addmm_acl(mat1, mat2, bias):
+    return mapped_matmul(mat1, mat2, False, False, bias=bias)
 
 
 def grid_sample_supported(input, grid, mode="bilinear", padding_mode="zeros", align_corners=False):
@@ -379,9 +510,7 @@ def gelu_acl(x, approximate="none"):
     if approximate not in ("none", "tanh"):
         return None
     if isinstance(x, jt.Var) and _dtype_in(x, _F16_F32_BF16):
-        # Exact BF16 retains its existing path. New tanh admission is bounded
-        # to the FP16/FP32 algorithms verified on the real ACL device.
-        if approximate == "tanh" and _dtype_in(x, ("bfloat16",)):
+        if _dtype_in(x, ("bfloat16",)) and not supports_bfloat16():
             return None
         if GeluACL is _ORIG_GELU_ACL:
             runner = _GELU_ACL
@@ -707,55 +836,99 @@ def _rotary_supported(x, freq_cos, freq_sin):
     return True
 
 
+_ROPE_TABLE_CACHE = _OrderedDict()
+_ROPE_TABLE_CACHE_LIMIT = 64
+
+
+class _RopeAnchorToken:
+    """Weakrefable lifetime token stored on anchor.__dict__ to evict cache entries on GC."""
+    __slots__ = ("__weakref__", "keys")
+
+    def __init__(self):
+        self.keys = set()
+
+
+def _evict_rope_keys(keys):
+    for k in keys:
+        _ROPE_TABLE_CACHE.pop(k, None)
+
+
+def _rope_table_cache_put(anchor, key, val):
+    _ROPE_TABLE_CACHE[key] = val
+    _ROPE_TABLE_CACHE.move_to_end(key)
+    if len(_ROPE_TABLE_CACHE) > _ROPE_TABLE_CACHE_LIMIT:
+        _ROPE_TABLE_CACHE.popitem(last=False)
+    adict = getattr(anchor, "__dict__", None)
+    if adict is not None:
+        tok = adict.get("_acl_rope_cache_token")
+        if tok is None:
+            tok = _RopeAnchorToken()
+            adict["_acl_rope_cache_token"] = tok
+            weakref.finalize(tok, _evict_rope_keys, tok.keys)
+        tok.keys.add(key)
+
+
+def _rope_table_cache_key(t, kind, target):
+    if not (isinstance(t, jt.Var) and t.is_stop_grad()):
+        return None, None
+    # Walk simple contiguous reshape views back to the owning base table so
+    # callers doing `cos.reshape(1, 1, S, D)` each step still hit the cache.
+    anchor = t
+    if hasattr(t, "_view_base_object"):
+        base = t._view_base_object()
+        if (isinstance(base, jt.Var) and base.is_stop_grad()
+                and base._storage_is_contiguous()
+                and t._storage_is_contiguous()
+                and t._storage_offset() == 0
+                and int(base.numel()) == int(t.numel())):
+            anchor = base
+    ver = anchor._saved_storage_version() if hasattr(anchor, "_saved_storage_version") else None
+    if ver is None:
+        return None, None
+    if isinstance(ver, list):
+        ver = tuple(ver)
+    return anchor, (kind, anchor.id, ver, _jittor_dtype_name(t.dtype), tuple(t.shape), tuple(target))
+
+
 def _prepare_rope_table_bsnd(t, batch_size):
     """Convert BNSD (1/B, 1, S, D) rotary table to contiguous BSND (B, S, 1, D), cached when stop_grad."""
     shape = tuple(t.shape)
-    target = (batch_size, shape[2], 1, shape[3])
-    can_cache = (
-        isinstance(t, jt.Var)
-        and hasattr(t, "__dict__")
-        and t.is_stop_grad()
-        and callable(getattr(t, "_autograd_version", None))
-    )
-    if can_cache:
-        key = (t.id, t._autograd_version(), target)
-        cached = t.__dict__.get("_acl_rope_bsnd_cache")
-        if cached is not None and cached[0] == key:
-            return cached[1]
-        bsnd = t.transpose(1, 2)
-        if int(bsnd.shape[0]) != batch_size:
-            bsnd = bsnd.broadcast(target)
-        bsnd = bsnd.contiguous()
-        t.__dict__["_acl_rope_bsnd_cache"] = (key, bsnd)
-        return bsnd
+    eff_batch = 1 if (shape[0] == 1 and getattr(jt.flags, "no_grad", 0) and not soc_name().startswith("Ascend310P")) else batch_size
+    target = (eff_batch, shape[2], 1, shape[3])
+    anchor, key = _rope_table_cache_key(t, "bsnd", target)
+    if key is not None:
+        cached = _ROPE_TABLE_CACHE.get(key)
+        if cached is not None:
+            _ROPE_TABLE_CACHE.move_to_end(key)
+            return cached
     bsnd = t.transpose(1, 2)
-    if int(bsnd.shape[0]) != batch_size:
+    if int(bsnd.shape[0]) != eff_batch:
         bsnd = bsnd.broadcast(target)
-    return bsnd.contiguous()
+    bsnd = bsnd.contiguous()
+    if key is not None:
+        _rope_table_cache_put(anchor, key, bsnd)
+    return bsnd
 
 
 def _expand_rope_batch(t, batch_size):
     shape = tuple(t.shape)
     if shape[0] == batch_size:
         return t
+    # Ascend 910B aclnnRotaryPositionEmbedding broadcasts batch=1 cos/sin natively
+    # in inference with exact 0.0 diff, avoiding any contiguous copy.
+    if shape[0] == 1 and getattr(jt.flags, "no_grad", 0) and not soc_name().startswith("Ascend310P"):
+        return t
     target = (batch_size, shape[1], shape[2], shape[3])
-    # Only cache non-differentiable rotary tables; differentiable cos/sin keep
-    # a live broadcast node so autograd reduces gradients over batch_size.
-    can_cache = (
-        isinstance(t, jt.Var)
-        and hasattr(t, "__dict__")
-        and t.is_stop_grad()
-        and callable(getattr(t, "_autograd_version", None))
-    )
-    if can_cache:
-        key = (t.id, t._autograd_version(), target)
-        cached = t.__dict__.get("_acl_rope_bcast_cache")
-        if cached is not None and cached[0] == key:
-            return cached[1]
-        expanded = t.broadcast(target).contiguous()
-        t.__dict__["_acl_rope_bcast_cache"] = (key, expanded)
-        return expanded
-    return t.broadcast(target).contiguous()
+    anchor, key = _rope_table_cache_key(t, "bnsd", target)
+    if key is not None:
+        cached = _ROPE_TABLE_CACHE.get(key)
+        if cached is not None:
+            _ROPE_TABLE_CACHE.move_to_end(key)
+            return cached
+    expanded = t.broadcast(target).contiguous()
+    if key is not None:
+        _rope_table_cache_put(anchor, key, expanded)
+    return expanded
 
 
 def _run_rope_acl(x, cos, sin):
