@@ -1751,7 +1751,7 @@ def _stateful_call(module, state, args, kw, objects, nbytes=0):
         entry.last = None
     entries[signature] = entry
     state.previous = signature
-    if entry.step is not None and entry.step.refused is not None:
+    if entry.refused or (entry.step is not None and entry.step.refused is not None):
         # Refused for good; running it as written needs no wrapper.
         return None
     entry.nbytes = nbytes
@@ -1769,7 +1769,7 @@ class _StatefulCall:
     that is never captured must not outlive its `generate`.
     """
 
-    __slots__ = ("module_ref", "auto", "signature", "refs", "objects", "last", "step", "nbytes")
+    __slots__ = ("module_ref", "auto", "signature", "refs", "objects", "last", "step", "nbytes", "refused")
 
     def __init__(self, module, auto, signature, objects, nbytes=0):
         self.module_ref = weakref.ref(module)
@@ -1780,6 +1780,7 @@ class _StatefulCall:
         self.objects = None
         self.last = None
         self.step = None
+        self.refused = None
         self.nbytes = nbytes
 
     def holds(self, objects):
@@ -1801,6 +1802,14 @@ class _StatefulCall:
             return result
         self.auto.unstable = 0
         if before == self.last:
+            # We already have an eager result for this stable signature.
+            # Check it before recording a whole step (and compiling capture
+            # kernels) only to discover that replay cannot rebuild the result.
+            try:
+                _output_template(result, [], {}, _object_ids((args, kw)))
+            except _Unreplayable as exc:
+                self.refused = str(exc)
+                return result
             from .step_capture import _PolicyStep
             self.step = _PolicyStep(module, self.signature,
                                     jt.flags.auto_graph_replay_retain_bytes)
