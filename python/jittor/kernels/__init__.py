@@ -43,9 +43,21 @@ class BoundOutput:
 
 @dataclass(frozen=True)
 class InitializedOutput:
-    """A writable Triton output initialized from a read-only input tensor."""
+    """A fresh Triton output copied from a contiguous, read-only CUDA tensor."""
 
-    initial: object
+    initial: jt.Var
+
+    def _source(self):
+        if not isinstance(self.initial, jt.Var):
+            raise TypeError("InitializedOutput requires a Jittor Var")
+        if not self.initial._storage_is_contiguous():
+            raise ValueError("InitializedOutput requires contiguous storage")
+        return self.initial
+
+
+def _has_nvidia_cuda():
+    # Other accelerator providers also set has_cuda for compatibility.
+    return jt.has_cuda and jt.compiler.is_cuda
 
 
 class _Buffer:
@@ -162,6 +174,8 @@ def triton_call(kernel, *args, grid, **kwargs):
     ``TensorSpec`` allocates a fresh output (works for both training inside
     ``jt.Function`` and inference). ``BoundOutput`` updates existing contiguous
     CUDA storage in inference mode with reader-ordered writes.
+    ``InitializedOutput`` copies a contiguous CUDA input into a fresh output
+    before launch. Make strided inputs contiguous explicitly.
     """
     global _triton_dispatcher
     fn = _triton_dispatcher
@@ -174,7 +188,9 @@ def triton_call(kernel, *args, grid, **kwargs):
 def prepare_triton_call(kernel, *args, grid, align_16=False, **options):
     """Prepare one fixed-shape CUDA inference launch before graph recording.
 
-    Supply the same positional operands as for ``triton_call``. The returned
+    Supply contiguous CUDA tensors, scalars and outputs declared with
+    ``TensorSpec`` or ``BoundOutput``. Reusable launches do not support
+    ``InitializedOutput``. Use ``triton_call`` for that case. The returned
     callable accepts tensors only, in the order listed by its ``input_names``.
     It retains the grid, scalar arguments, output contracts and device, while
     each call binds the current input and BoundOutput buffers. Use a separate
@@ -232,7 +248,10 @@ def prepare_bf16_linear(weight, *, vector_lanes=None):
     """Prepare a read-only (out, inner) BF16 CUDA weight for repeated inference.
 
     Both dimensions must be positive, with out divisible by 8 and inner by
-    128. Call under no_grad with contiguous, pair-aligned matrices on SM80+.
+    128. Prepare outside CUDA Graph and step capture under no_grad. Packing
+    synchronizes the device once. Both matrices must be contiguous with
+    4-byte aligned addresses. All CUDA compilation targets in cuda_archs
+    must be SM80 or newer because the JIT emits BF16 MMA for each target.
     The callable computes x @ weight.T. For 2..8 rows, at least 2048
     outputs and min(out, inner) <= 4096, it uses a packed layout with a
     single FP32 tensor-core reduction. For one row, setting vector_lanes
@@ -242,7 +261,8 @@ def prepare_bf16_linear(weight, *, vector_lanes=None):
     orders. Select a lane count only after verifying the target workload.
     The extra_bytes property reports the additional storage, which is zero
     for ineligible weights. The original matrix supplies outliers. Rebuild
-    the callable after weight changes, including external storage writes.
+    the callable after weight changes, including external storage writes
+    that bypass Jittor's version counter.
     """
     from jittor.backends.cuda.kernels.cublas.prepared_linear import PreparedBF16Linear
 

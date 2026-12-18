@@ -2,6 +2,7 @@
 import jittor as jt
 from jittor._core.dtypes import dtype_name
 from jittor._runtime.backend_libraries import get_library_ops
+from jittor.kernels import _has_nvidia_cuda
 
 
 _HEADER = r"""
@@ -23,7 +24,13 @@ _SOURCE = r"""
 """
 
 
-def project(x, weight):
+_PAIR_CHECKS = r"""
+    CHECK(reinterpret_cast<uintptr_t>(in0_p) % 4 == 0);
+    CHECK(reinterpret_cast<uintptr_t>(in1_p) % 4 == 0);
+"""
+
+
+def project(x, weight, *, require_pair_alignment=False):
     if not jt.flags.no_grad:
         raise RuntimeError("cublas_linear requires no_grad")
     if not isinstance(x, jt.Var) or not isinstance(weight, jt.Var):
@@ -36,10 +43,10 @@ def project(x, weight):
         raise TypeError("cublas_linear requires bfloat16 operands")
     if not x._storage_is_contiguous() or not weight._storage_is_contiguous():
         raise ValueError("cublas_linear requires contiguous operands")
-    if (not jt.flags.use_cuda or not jt.has_cuda
+    if (not jt.flags.use_cuda or not _has_nvidia_cuda()
             or any(v.placement_backend not in (-1, 1)
                    or v.device_id not in (-1, jt.current_device()) for v in (x, weight))
             or get_library_ops("cublas") is None):
-        raise ValueError("cublas_linear requires operands on the current CUDA device with cuBLAS")
+        raise ValueError("cublas_linear requires operands on the current NVIDIA CUDA device with cuBLAS")
     return jt.code([x.shape[0], weight.shape[0]], x.dtype, [x, weight],
-                   cuda_header=_HEADER, cuda_src=_SOURCE)
+                   cuda_header=_HEADER, cuda_src=(_PAIR_CHECKS + _SOURCE if require_pair_alignment else _SOURCE))

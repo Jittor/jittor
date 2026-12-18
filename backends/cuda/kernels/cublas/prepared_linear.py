@@ -8,9 +8,9 @@ GEMV may select an explicit reduction order. Other shapes use cuBLAS.
 import jittor as jt
 from jittor._core.dtypes import dtype_name
 from jittor._runtime import step_capture
-from jittor.kernels import prepared_bf16_linear_bytes
+from jittor.kernels import _has_nvidia_cuda, prepared_bf16_linear_bytes
 
-from .direct_linear import project
+from .direct_linear import _PAIR_CHECKS, project
 
 
 # An 8 x 128 tile holds 1024 BF16 values. With exponents 96..127, bits
@@ -62,6 +62,8 @@ __global__ static void pack_projection(const unsigned* w, unsigned* p, int n, in
                 make_uint4(a[4*i], a[4*i+1], a[4*i+2], a[4*i+3]);
     }
 }
+CHECK(reinterpret_cast<uintptr_t>(in0_p) % 4 == 0);
+CHECK(reinterpret_cast<uintptr_t>(out0_p) % 16 == 0);
 pack_projection<<<in0_shape0/8, 32>>>((const unsigned*)in0_p, (unsigned*)out0_p,
                                       in0_shape0, in0_shape1);
 CHECK(cudaGetLastError() == cudaSuccess);
@@ -199,6 +201,9 @@ __global__ static void project_bf16(const unsigned* __restrict__ x,
     }
     #endif
 }
+""" + _PAIR_CHECKS + r"""
+CHECK(reinterpret_cast<uintptr_t>(in2_p) % 16 == 0);
+CHECK(reinterpret_cast<uintptr_t>(out0_p) % 4 == 0);
 project_bf16<<<in1_shape0/8, 32>>>((const unsigned*)in0_p, (const unsigned*)in1_p,
                                    (const unsigned*)in2_p, (unsigned*)out0_p,
                                    in1_shape0, in0_shape1, in0_shape0);
@@ -213,9 +218,12 @@ def _check_matrix(value, device):
         raise TypeError("Expected a BF16 Jittor tensor")
     if value.ndim != 2 or not value.numel() or value.numel() > 2**31 - 1:
         raise ValueError("Expected a nonempty 2D matrix with int32 addressing")
-    if not value._storage_is_contiguous() or value._storage_offset() % 2:
+    # DLPack can expose an offset address as a new storage base. Lazy
+    # operands are checked again by the host wrapper after allocation.
+    if (not value._storage_is_contiguous() or value._storage_offset() % 2
+            or value._mem_ptr_now % 4):
         raise ValueError("Expected contiguous, pair-aligned BF16 storage")
-    if (not jt.flags.use_cuda or not jt.has_cuda or jt.current_device() != device
+    if (not jt.flags.use_cuda or not _has_nvidia_cuda() or jt.current_device() != device
             or value.placement_backend not in (-1, 1) or value.device_id not in (-1, device)):
         raise ValueError("Expected a matrix on the current CUDA device")
 
@@ -224,15 +232,17 @@ class PreparedBF16Linear:
     """A version-guarded inference projection with an extra read-only layout."""
 
     def __init__(self, weight, *, vector_lanes=None):
+        if jt.core.graph_capture_active() or step_capture.active():
+            raise RuntimeError("Prepare BF16 weights outside CUDA Graph and step capture")
         if vector_lanes is not None and (type(vector_lanes) is not int or vector_lanes not in (16, 32)):
             raise ValueError("vector_lanes must be None, 16 or 32")
         self._vector = None
-        if not jt.flags.use_cuda or not jt.has_cuda:
-            raise ValueError("Prepared BF16 projection requires CUDA")
+        if not jt.flags.use_cuda or not _has_nvidia_cuda():
+            raise ValueError("Prepared BF16 projection requires NVIDIA CUDA")
         self.device = jt.current_device()
         _check_matrix(weight, self.device)
         if not jt.flags.cuda_archs or min(jt.flags.cuda_archs) < 80:
-            raise ValueError("Prepared BF16 projection requires SM80 or newer")
+            raise ValueError("Prepared BF16 projection requires SM80 or newer for every cuda_archs target")
         n, k = map(int, weight.shape)
         storage = prepared_bf16_linear_bytes(n, k)
         self._weight = weight
@@ -268,6 +278,6 @@ class PreparedBF16Linear:
         step_capture.guard(self._version)
         rows = x.shape[0]
         if self._layout is None or rows > 8 or (rows == 1 and self._vector is None):
-            return project(x, self._weight)
+            return project(x, self._weight, require_pair_alignment=True)
         return jt.code([rows, n], x.dtype, [x, self._weight, self._layout],
                        cuda_header=_UNPACK, cuda_src=self._vector if rows == 1 else self._src)

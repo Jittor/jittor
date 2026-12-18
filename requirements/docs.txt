@@ -19,6 +19,7 @@ fastjsonschema==2.22.1
 furo==2025.12.19
 idna==3.18
 imagesize==2.0.1
+importlib-metadata==6.7.0; python_version < "3.8"
 ipykernel==7.3.0
 ipython==9.16.1
 ipython-pygments-lexers==1.1.1
