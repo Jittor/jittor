@@ -781,6 +781,8 @@ def build(name, sources, build_dir, output_path=None,
             futures = [pool.submit(_compile_one, item) for item in pending]
             first_error = None
             for future in as_completed(futures):
+                if future.cancelled():
+                    continue
                 exc = future.exception()
                 if exc is not None and first_error is None:
                     first_error = exc

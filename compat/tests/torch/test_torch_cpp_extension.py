@@ -95,6 +95,11 @@ class TestTorchCppExtensionArchFlags(unittest.TestCase):
 
 
 class TestTorchCppExtensionImportIdentity(unittest.TestCase):
+    def test_library_suffix_is_published(self):
+        from torch.utils.cpp_extension import LIB_EXT
+
+        self.assertEqual(LIB_EXT, ".pyd" if sys.platform == "win32" else ".so")
+
     def test_ninja_availability_probe_is_published(self):
         # DeepSpeed's op builders import this pair before their JIT load; the
         # missing names made even the optional CPU shm op fail at import.
@@ -311,6 +316,81 @@ torch::Tensor zero_inplace(torch::Tensor x) {
             verbose=False,
         )
         return mod
+
+    def test_sort_and_explicit_factories_under_cuda(self):
+        import torch
+        from torch.utils.cpp_extension import load_inline
+        from jittor.compat.shim.cpp_extension import _find_pybind_include
+
+        if _find_pybind_include() is None:
+            self.skipTest("requires pybind11 headers")
+        cpp = r"""
+#include <torch/extension.h>
+static_assert(FLT_MAX > 1 && INT_MAX > 1);
+std::vector<torch::Tensor> device_results(int index);
+std::vector<torch::Tensor> host_maps() {
+    auto opt = torch::TensorOptions(torch::kInt32).device(torch::kCPU);
+    auto vmap = torch::empty({3}, opt);
+    TORCH_CHECK(vmap.is_cpu(), "expected host storage");
+    int data[] = {2, 0, 1};
+    std::copy(data, data + 3, vmap.data_ptr<int>());
+    return {vmap, torch::tensor({2, 0, 1}, opt), torch::from_blob(data, {3}, opt),
+            vmap.clone(), vmap.cuda().cpu(), vmap.cuda().to(torch::kCPU)};
+}
+"""
+        cu = r"""
+#include <torch/extension.h>
+static_assert(FLT_MAX > 1 && INT_MAX > 1);
+std::vector<torch::Tensor> device_results(int index) {
+    auto opt = torch::TensorOptions(torch::kInt32).device(torch::kCUDA, index);
+    auto x = torch::tensor({3, 1, 3, 1}, opt);
+    auto sorted = torch::sort(x, true, 0, false);
+    auto desc = at::sort(x, true, 0, true);
+    auto scratch = torch::empty_like(x);
+    scratch.resize_({2}).zero_();
+    std::vector<torch::Tensor> results = {
+        std::get<0>(sorted), std::get<1>(sorted), std::get<1>(desc),
+        torch::argsort(x, true, 0, false), at::argsort(std::get<1>(sorted)),
+        torch::zeros_like(x, x.options()), torch::ones({2}, opt),
+        torch::full({2}, 7, opt), torch::arange(3, opt), scratch,
+        x.cpu().to(torch::Device(torch::kCUDA, index)), x.clone(),
+        torch::from_blob(x.data_ptr<int>(), {4}, torch::kInt32)
+    };
+    for (auto& t : results) {
+        cudaPointerAttributes attr{};
+        TORCH_CHECK(t.get_device() == index &&
+                    cudaPointerGetAttributes(&attr, t.data_ptr()) == cudaSuccess &&
+                    attr.type == cudaMemoryTypeDevice && attr.device == index,
+                    "wrong CUDA allocation");
+    }
+    return results;
+}
+"""
+        with jt.flag_scope(use_cuda=1), mock.patch.dict(os.environ, {
+                "JITTOR_TORCH_EXT_HOST_ATEN": "0", "JITTOR_TORCH_EXT_NATIVE_ATEN": "1"}):
+            mod = load_inline(
+                name="jt_explicit_factory_probe", cpp_sources=cpp, cuda_sources=cu,
+                functions=["host_maps", "device_results"],
+                build_directory=os.path.join(tempfile.gettempdir(), "jt_explicit_factory_probe"))
+            chart = torch.tensor([10, 20, 30], dtype=torch.int32, device="cpu")
+            for vmap in mod.host_maps():
+                vmap.sync()
+                self.assertEqual((vmap.placement_backend, vmap.device_id), (0, -1))
+                self.assertEqual(vmap.location(), "cpu")
+                self.assertEqual(chart[vmap].tolist(), [30, 10, 20])
+                self.assertEqual((chart + vmap).tolist(), [12, 20, 31])
+            expected = [[1, 1, 3, 3], [1, 3, 0, 2], [0, 2, 1, 3],
+                        [1, 3, 0, 2], [2, 0, 3, 1], [0] * 4, [1, 1], [7, 7],
+                        [0, 1, 2], [0, 0]] + [[3, 1, 3, 1]] * 3
+            original = jt.current_device()
+            for index in range(jt.get_device_count()):
+                results = mod.device_results(index)
+                self.assertEqual(jt.current_device(), original)
+                self.assertEqual(len(results), len(expected))
+                for value, reference in zip(results, expected):
+                    self.assertEqual((value.placement_backend, value.device_id), (1, index))
+                    self.assertEqual(value.location(), "device")
+                    self.assertEqual(value.tolist(), reference)
 
     def test_load_inline_tensor_roundtrip_and_cpu_residency(self):
         import torch
@@ -579,6 +659,26 @@ class TestCoreHeadersAreOnTheIncludePath(unittest.TestCase):
 
 
 class TestParallelAndSharedObjectBuild(unittest.TestCase):
+    def test_cancelled_unit_does_not_mask_compile_error(self):
+        from concurrent.futures import Future
+        from jittor.compat.shim import cpp_extension as builder
+
+        failed, queued = Future(), Future()
+        error = RuntimeError("compile failed: atlas.cpp")
+        failed.set_exception(error)
+        # Deliver the failure first, while the other unit is still cancellable.
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(builder, "SHIM_SOURCES", []), \
+                mock.patch.object(builder, "_compile_jobs", return_value=2), \
+                mock.patch.object(builder, "_common_includes", return_value=[]), \
+                mock.patch.object(builder, "ThreadPoolExecutor") as pool, \
+                mock.patch.object(builder, "as_completed", side_effect=iter):
+            pool.return_value.__enter__.return_value.submit.side_effect = [failed, queued]
+            with self.assertRaises(RuntimeError) as caught:
+                builder.build("failure_probe", ["atlas.cpp", "other.cpp"], tmp, force=True)
+        self.assertTrue(queued.cancelled())
+        self.assertIs(caught.exception, error)
+
     def test_compile_jobs_honors_env_overrides(self):
         from jittor.compat.shim import cpp_extension
 

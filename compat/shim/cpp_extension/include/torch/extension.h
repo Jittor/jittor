@@ -16,6 +16,8 @@
 #pragma once
 
 #include <cstdint>
+#include <cfloat>
+#include <climits>
 #include <cstring>
 #include <cstdio>
 #include <cmath>
@@ -71,34 +73,34 @@ enum class DeviceType : int8_t { CPU = 0, CUDA = 1 };
 
 struct Device {
     DeviceType type_; int index_;
-    Device(DeviceType t = DeviceType::CUDA, int idx = 0) : type_(t), index_(idx) {}
+    Device(DeviceType t = DeviceType::CUDA, int idx = -1) : type_(t), index_(idx) {}
     DeviceType type() const { return type_; }
     int index() const { return index_; }
     bool is_cuda() const { return type_ == DeviceType::CUDA; }
     bool is_cpu()  const { return type_ == DeviceType::CPU; }
-    bool operator==(const Device& o) const { return type_ == o.type_; }
+    bool operator==(const Device& o) const { return type_ == o.type_ && index_ == o.index_; }
 };
 
 struct TensorOptions {
     ScalarType dtype_ = ScalarType::Float;
-    DeviceType device_ = DeviceType::CUDA;
+    Device device_;
     bool has_dtype_ = false, has_device_ = false;
     bool requires_grad_ = false, has_requires_grad_ = false;
     TensorOptions() {}
     TensorOptions(ScalarType s) : dtype_(s), has_dtype_(true) {}
     TensorOptions(Dtype d) : dtype_(d.st), has_dtype_(true) {}
     TensorOptions(DeviceType d) : device_(d), has_device_(true) {}
-    TensorOptions(Device d) : device_(d.type_), has_device_(true) {}
+    TensorOptions(Device d) : device_(d), has_device_(true) {}
     TensorOptions dtype(ScalarType s) const { TensorOptions o=*this; o.dtype_=s; o.has_dtype_=true; return o; }
     TensorOptions dtype(Dtype d) const { return dtype(d.st); }
-    TensorOptions device(DeviceType d, int=0) const { TensorOptions o=*this; o.device_=d; o.has_device_=true; return o; }
-    TensorOptions device(Device d) const { return device(d.type_); }
+    TensorOptions device(DeviceType d, int index=-1) const { return device(Device(d, index)); }
+    TensorOptions device(Device d) const { TensorOptions o=*this; o.device_=d; o.has_device_=true; return o; }
     TensorOptions requires_grad(bool value) const {
         TensorOptions o=*this; o.requires_grad_=value; o.has_requires_grad_=true; return o;
     }
     TensorOptions pinned_memory(bool) const { return *this; }
     ScalarType dtype() const { return dtype_; }
-    DeviceType device() const { return device_; }
+    Device device() const { return device_; }
     bool requires_grad() const { return has_requires_grad_ && requires_grad_; }
 };
 inline TensorOptions dtype(ScalarType s) { return TensorOptions(s); }
@@ -246,15 +248,15 @@ public:
     }
     bool is_cuda() const { return detail::vh_device_type(vh_.get()) != 0; }
     // torch's Tensor::is_cpu() — native exts (nvdiffrast NVDR_CHECK_CPU, cumesh
-    // xatlas) check host-residency this way. Mirrors device().is_cpu(): reads the
-    // Var's actual allocator residency (0=CPU) without force-migrating.
+    // xatlas) check host-residency this way. Mirrors device().is_cpu(): uses explicit
+    // placement when available, otherwise the native allocator residency.
     bool is_cpu() const { return detail::vh_device_type(vh_.get()) == 0; }
     bool is_pinned() const;
     bool is_contiguous() const { return true; }
     Tensor contiguous() const { return *this; }
     Tensor detach() const { return *this; }   // no autograd graph in this shim
     TensorOptions options() const {
-        return TensorOptions(scalar_type()).device(is_cuda() ? DeviceType::CUDA : DeviceType::CPU);
+        return TensorOptions(scalar_type()).device(device());
     }
 
     template <typename T = void>
@@ -276,6 +278,9 @@ public:
     Tensor transpose(int64_t, int64_t) const {
         throw std::runtime_error("Tensor::transpose is not implemented in the Jittor torch shim");
     }
+    Tensor to(Device target) const;
+    Tensor cpu() const { return to(DeviceType::CPU); }
+    Tensor cuda(int index = -1) const { return to(Device(DeviceType::CUDA, index)); }
     Tensor clone() const;
     // in-place reallocation (diff-gaussian-rasterization's resizeFunctional grows
     // empty byte buffers to the size the rasterizer computes): swaps the underlying
@@ -300,6 +305,9 @@ public:
     // method-form ATen ops (defined in jtorch_aten.cu; wired on first real use)
     Tensor cumsum(int64_t dim) const;
     std::tuple<Tensor, Tensor> sort(int64_t dim = -1, bool descending = false) const;
+    std::tuple<Tensor, Tensor> sort(optional<bool> stable, int64_t dim, bool descending = false) const;
+    Tensor argsort(int64_t dim = -1, bool descending = false) const;
+    Tensor argsort(bool stable, int64_t dim, bool descending) const;
     Tensor masked_select(const Tensor& mask) const;
     Tensor ne(const Tensor& other) const;
     Tensor ne_scalar(double other) const;      // elementwise self != scalar -> bool mask
@@ -338,6 +346,8 @@ inline Tensor from_blob(const void* data, IntArrayRef size, ScalarType st) { ret
 Tensor cumsum(const Tensor& self, int64_t dim);
 Tensor cumsum(const Tensor& self, int64_t dim, ScalarType out_dtype);
 Tensor argsort(const Tensor& self, int64_t dim = -1, bool descending = false);
+Tensor argsort(const Tensor& self, bool stable, int64_t dim, bool descending);
+std::tuple<Tensor, Tensor> sort(const Tensor& self, optional<bool> stable, int64_t dim, bool descending = false);
 std::tuple<Tensor, Tensor> sort(const Tensor& self, int64_t dim = -1, bool descending = false);
 Tensor index_select(const Tensor& self, int64_t dim, const Tensor& index);
 inline Tensor reshape(const Tensor& self, IntArrayRef shape) { return self.reshape(shape); }
@@ -486,6 +496,23 @@ namespace c10 {
         TensorOptions(const jtorch::TensorOptions& o) : jtorch::TensorOptions(o) {}
     };
 }
+namespace jtorch {
+// The shim owns a copy of the host values. Convert through the native cast op
+// when the requested dtype differs from the initializer's storage type.
+namespace detail {
+Tensor tensor_from_values(const void* values, int64_t n, ScalarType source, TensorOptions opt);
+}
+template <typename T>
+Tensor tensor(std::initializer_list<T> values, TensorOptions opt = {}) {
+    return detail::tensor_from_values(values.begin(), static_cast<int64_t>(values.size()),
+                                      c10::CppTypeToScalarType<T>(), opt);
+}
+Tensor arange(int64_t start, int64_t end, int64_t step, TensorOptions opt = {});
+inline Tensor arange(int64_t start, int64_t end, TensorOptions opt = {}) {
+    return arange(start, end, 1, opt);
+}
+inline Tensor arange(int64_t end, TensorOptions opt = {}) { return arange(0, end, 1, opt); }
+}
 namespace at {
     inline jtorch::ScalarType typeMetaToScalarType(jtorch::ScalarType type) { return type; }
     using Half = c10::Half; using BFloat16 = c10::BFloat16;
@@ -496,6 +523,7 @@ namespace at {
     using jtorch::nullopt;
     using jtorch::empty; using jtorch::zeros; using jtorch::ones; using jtorch::full;
     using jtorch::empty_like; using jtorch::zeros_like; using jtorch::from_blob;
+    using jtorch::tensor; using jtorch::arange;
     using jtorch::dtype; using jtorch::device; using jtorch::device_of;
     using jtorch::cumsum; using jtorch::argsort; using jtorch::sort; using jtorch::index_select;
     using jtorch::reshape; using jtorch::sum_out; using jtorch::_unique;
@@ -534,6 +562,7 @@ namespace torch {
 
     using jtorch::empty; using jtorch::empty_like; using jtorch::zeros; using jtorch::zeros_like;
     using jtorch::ones; using jtorch::full; using jtorch::from_blob;
+    using jtorch::tensor; using jtorch::arange;
     using jtorch::dtype; using jtorch::device;
     using jtorch::cumsum; using jtorch::argsort; using jtorch::sort; using jtorch::index_select;
     using jtorch::reshape; using jtorch::sum_out; using jtorch::_unique;
