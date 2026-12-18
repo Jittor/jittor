@@ -69,3 +69,24 @@ def test_native_compat_normal_refuses_an_unsupported_output_dtype():
     with jt.runtime.scope(use_cuda=0):
         with pytest.raises(RuntimeError, match="requires a CPU float32 or float64 output"):
             native_ops.random((3,), "float16", "normal", None, True)
+
+
+@pytest.mark.parametrize("draw,dtype", [
+    (torch.rand, torch.float32),
+    (torch.randn, torch.float32),
+    (torch.randn, torch.float64),
+])
+def test_large_cpu_draw_matches_serial_blocks_and_continuation(draw, dtype):
+    # Splitting on a complete normal block leaves the same overlapping tail.
+    def sample(parts):
+        generator = torch.Generator().manual_seed(713)
+        def take(count):
+            return draw(count, device="cpu", dtype=dtype, generator=generator).numpy().copy()
+        take(13)
+        values = np.concatenate([take(n) for n in parts])
+        return values, take(31), generator.get_state().numpy().copy()
+
+    serial = sample([65536] * 4 + [39])
+    bulk = sample([4 * 65536 + 39])
+    for actual, expected in zip(bulk, serial):
+        np.testing.assert_array_equal(actual, expected)
