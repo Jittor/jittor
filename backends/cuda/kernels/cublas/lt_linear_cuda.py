@@ -138,9 +138,6 @@ struct JtLtWorkspace {
     JtLtWorkspace& operator=(const JtLtWorkspace&) = delete;
 };
 
-// Chosen once per problem shape. Each shape compiles its own kernel, so a
-// function-local static here IS per shape.
-//
 // Templated on the element type: the epilogue bias must be the same type as
 // the output matrix, so the float16 route has a half version of this.
 template <typename T>
@@ -1001,12 +998,13 @@ def _source(rows, cin, cout, dtype, capture=False, act=""):
             return f"""
     if (((reinterpret_cast<uintptr_t>(in0_p) & 15u) == 0)
         && ((reinterpret_cast<uintptr_t>(in1_p) & 15u) == 0)) {{
+        const int nrows = in0->num / {cin};
         jittor::cuda_fast_gemv_f32(
             reinterpret_cast<const float*>(in0_p),
             reinterpret_cast<const float*>(in1_p),
             reinterpret_cast<const float*>(in2_p),
             reinterpret_cast<float*>(out0_p),
-            {rows}, {cout}, {cin}, (void*)cudaStreamPerThread);
+            nrows, {cout}, {cin}, (void*)cudaStreamPerThread);
         return;
     }}
     """ + _source_cublaslt(rows, cin, cout, dtype, capture=capture, act="")
@@ -1015,9 +1013,10 @@ def _source(rows, cin, cout, dtype, capture=False, act=""):
             return f"""
     if (((reinterpret_cast<uintptr_t>(in0_p) & 15u) == 0)
         && ((reinterpret_cast<uintptr_t>(in1_p) & 15u) == 0)) {{
+        const int nrows = in0->num / {cin};
         jittor::cuda_fast_gemv_16f_bias(
             in0_p, in1_p, in2_p, out0_p,
-            {rows}, {cout}, {cin}, {is_bf16}, 0, (void*)cudaStreamPerThread);
+            nrows, {cout}, {cin}, {is_bf16}, 0, (void*)cudaStreamPerThread);
         return;
     }}
     """ + _source_cublaslt(rows, cin, cout, dtype, capture=capture, act="")
@@ -1029,27 +1028,29 @@ def _source(rows, cin, cout, dtype, capture=False, act=""):
             return f"""
     if (jittor::float32_matmul_tier() == jittor::F32_HIGHEST
         && ((reinterpret_cast<uintptr_t>(out0_p) & 15u) == 0)) {{
-        int64_t total4 = (int64_t){rows} * {cout4};
+        const int nrows = in0->num / {cin};
+        int64_t total4 = (int64_t)nrows * {cout4};
         int blocks = (int)std::min<int64_t>((total4 + 255) / 256, 65535);
         jt_lt_tiny_k_vec4_f32<{cin}, {cout4}, {relu_flag}><<<blocks, 256, 0, cudaStreamPerThread>>>(
             reinterpret_cast<const float*>(in0_p),
             reinterpret_cast<const float*>(in1_p),
             reinterpret_cast<const float*>(in2_p),
             reinterpret_cast<float*>(out0_p),
-            {rows});
+            nrows);
         return;
     }}
     """ + _source_cublaslt(rows, cin, cout, dtype, capture=capture, act=act)
         return f"""
     if (jittor::float32_matmul_tier() == jittor::F32_HIGHEST) {{
-        int64_t total = (int64_t){rows} * {cout};
+        const int nrows = in0->num / {cin};
+        int64_t total = (int64_t)nrows * {cout};
         int blocks = (int)std::min<int64_t>((total + 255) / 256, 65535);
         jt_lt_tiny_k_f32<{cin}, {relu_flag}><<<blocks, 256, 0, cudaStreamPerThread>>>(
             reinterpret_cast<const float*>(in0_p),
             reinterpret_cast<const float*>(in1_p),
             reinterpret_cast<const float*>(in2_p),
             reinterpret_cast<float*>(out0_p),
-            {rows}, {cout});
+            nrows, {cout});
         return;
     }}
     """ + _source_cublaslt(rows, cin, cout, dtype, capture=capture, act=act)
@@ -1061,13 +1062,14 @@ def _source(rows, cin, cout, dtype, capture=False, act=""):
         return f"""
     if (((reinterpret_cast<uintptr_t>(in0_p) & 15u) == 0)
         && ((reinterpret_cast<uintptr_t>(in1_p) & 15u) == 0)) {{
-        int blocks = (int)std::min<int64_t>(((int64_t){rows} + 15) / 16, 65535);
+        const int nrows = in0->num / {cin};
+        int blocks = (int)std::min<int64_t>(((int64_t)nrows + 15) / 16, 65535);
         jt_lt_thin_cout_f32<{cout}, {relu_flag}><<<blocks, 256, 0, cudaStreamPerThread>>>(
             reinterpret_cast<const float*>(in0_p),
             reinterpret_cast<const float*>(in1_p),
             reinterpret_cast<const float*>(in2_p),
             reinterpret_cast<float*>(out0_p),
-            {rows}, {cin4});
+            nrows, {cin4});
         return;
     }}
     """ + _source_cublaslt(rows, cin, cout, dtype, capture=capture, act=act)
@@ -1081,13 +1083,14 @@ def _source(rows, cin, cout, dtype, capture=False, act=""):
     if (jittor::float32_matmul_tier() == jittor::F32_HIGHEST
         && ((reinterpret_cast<uintptr_t>(in0_p) & 15u) == 0)
         && ((reinterpret_cast<uintptr_t>(out0_p) & 15u) == 0)) {{
-        int blocks = (int)std::min<int64_t>(((int64_t){rows} + 31) / 32, 65535);
+        const int nrows = in0->num / {cin};
+        int blocks = (int)std::min<int64_t>(((int64_t)nrows + 31) / 32, 65535);
         jt_lt_small_f32<{cin}, {cout}, {relu_flag}><<<blocks, {threads}, 0, cudaStreamPerThread>>>(
             reinterpret_cast<const float*>(in0_p),
             reinterpret_cast<const float*>(in1_p),
             reinterpret_cast<const float*>(in2_p),
             reinterpret_cast<float*>(out0_p),
-            {rows});
+            nrows);
         return;
     }}
     """ + _source_cublaslt(rows, cin, cout, dtype, capture=capture, act=act)
@@ -1360,7 +1363,8 @@ def _source_cublaslt(rows, cin, cout, dtype, capture=False, act=""):
         return;
         """
     return f"""
-    const int rows = {rows}, cin = {cin}, cout = {cout};
+    const int cin = {cin}, cout = {cout};
+    const int rows = in0->num / cin;
     const float alpha = 1.0f, beta = 0.0f;
 
     // float32 follows the float32 matmul policy (`allow_tf32`,
@@ -1376,9 +1380,9 @@ def _source_cublaslt(rows, cin, cout, dtype, capture=False, act=""):
     cublasComputeType_t compute = tier == jittor::F32_HIGH ? CUBLAS_COMPUTE_32F_FAST_TF32
         : tier == jittor::F32_MEDIUM ? CUBLAS_COMPUTE_32F_FAST_16BF : CUBLAS_COMPUTE_32F;
     int slot = tier < 0 || tier > 2 ? 0 : tier;
-    // The descriptors depend only on the shape -- this kernel's -- and the
-    // tier, so they are made once; the bias pointer is the one attribute that
-    // changes from call to call. Creating, filling and destroying them on every
+    // The operation descriptors depend on the tier and epilogue. The bias
+    // pointer changes between calls and the layouts below track runtime rows.
+    // Creating, filling and destroying the descriptors on every
     // launch was about 1 us of host time per linear layer.
     //
     // The scale type follows the *compute* type and the float alpha/beta, not
@@ -1410,6 +1414,7 @@ def _source_cublaslt(rows, cin, cout, dtype, capture=False, act=""):
     static cublasLtMatmulDesc_t broadcast_ops[3] = {{}};
     static cublasLtMatmulDesc_t ops_nn[3] = {{}};
     static cublasLtMatmulDesc_t broadcast_ops_nn[3] = {{}};
+    static int layout_rows = 0;
     if (!la) {{
         cublasLtMatrixLayoutCreate(&la, {ct}, cin, cout, cin);
         cublasLtMatrixLayoutCreate(&lb, {ct}, cin, rows, cin);
@@ -1418,6 +1423,15 @@ def _source_cublaslt(rows, cin, cout, dtype, capture=False, act=""):
             cublasLtMatrixLayoutCreate(&bias_layout, {ct}, cout, rows, 0);
         if ({int(fp32_nn)})
             cublasLtMatrixLayoutCreate(&la_nn, {ct}, cout, cin, cout);
+        layout_rows = rows;
+    }} else if (layout_rows != rows) {{
+        const uint64_t cols = rows;
+        for (auto layout : {{lb, lc, bias_layout}}) {{
+            if (layout)
+                CHECK(cublasLtMatrixLayoutSetAttribute(layout, CUBLASLT_MATRIX_LAYOUT_COLS,
+                      &cols, sizeof(cols)) == CUBLAS_STATUS_SUCCESS);
+        }}
+        layout_rows = rows;
     }}
     if ({int(use_broadcast)} && bias_layout && !broadcast_ops[slot]) {{
         CHECK(cublasLtMatmulDescCreate(&broadcast_ops[slot], compute, CUDA_R_32F)
@@ -1459,8 +1473,26 @@ def _source_cublaslt(rows, cin, cout, dtype, capture=False, act=""):
     }};
     {wide_product}
 
-    static JtLtChoice choices[3];
-    JtLtChoice& choice = choices[slot];
+    // A source can now serve different sequence lengths. Retain a bounded
+    // set of exact problem sizes so algorithms never cross shapes or devices.
+    struct Plan {{
+        int rows = 0, device = -1, tier = -1;
+        JtLtChoice choice{{}};
+    }};
+    static Plan plans[32];
+    static unsigned next = 0;
+    Plan* plan = nullptr;
+    for (auto& entry : plans) {{
+        if (entry.rows == rows && entry.device == in0->device_id && entry.tier == slot) {{
+            plan = &entry;
+            break;
+        }}
+    }}
+    if (!plan) {{
+        plan = &plans[next++ % 32];
+        *plan = Plan{{rows, in0->device_id, slot, {{}}}};
+    }}
+    JtLtChoice& choice = plan->choice;
     if (!choice.ready && jt_lt_can_tune()) {{
         JtLtWorkspace probe({workspace});
         void* ws = probe.ptr;

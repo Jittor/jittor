@@ -80,6 +80,36 @@ class TestLtLinearCuda(unittest.TestCase):
                 self.assertEqual(tuple(got.shape), want.shape)
                 np.testing.assert_allclose(got.numpy(), want, rtol=2e-5, atol=2e-5)
 
+    def test_dynamic_rows_share_source_with_independent_matmul_plans(self):
+        cin, cout = 128, 192
+        for dtype in ("float32", "bfloat16"):
+            rows = (1024, 1171, 1024)
+            sources = [_lt._source(n, cin, cout, dtype) for n in rows]
+            self.assertEqual(sources[0], sources[1])
+            with jt.no_grad(), jt.runtime.scope(float32_matmul_precision="highest"):
+                for n in rows:
+                    arrays = self._arrays((n, cin), cin, cout)
+                    args = [jt.array(a).cast(dtype) for a in arrays]
+                    result = lt_linear_cuda(*args)
+                    self.assertIsNotNone(result)
+                    expected = _reference(*(a.float32().numpy() for a in args))
+                    tol = 1e-2 if dtype == "bfloat16" else 1e-5
+                    np.testing.assert_allclose(result.float32().numpy(), expected,
+                                               rtol=tol, atol=tol)
+
+    def test_specialized_linear_launches_keep_rows_dynamic(self):
+        # Tiny K, narrow outputs and small dense products use distinct launches.
+        for cin, cout in ((4, 64), (3, 33), (64, 7), (64, 64)):
+            with self.subTest(cin=cin, cout=cout), jt.no_grad():
+                rows = (4096, 4167)
+                self.assertEqual(*(_lt._source(n, cin, cout, "float32") for n in rows))
+                for n in rows:
+                    arrays = self._arrays((n, cin), cin, cout)
+                    result = lt_linear_cuda(*(jt.array(a) for a in arrays))
+                    self.assertIsNotNone(result)
+                    np.testing.assert_allclose(result.numpy(), _reference(*arrays),
+                                               rtol=1e-5, atol=1e-5)
+
     def test_float32_follows_the_tf32_policy(self):
         # The float32 route used to compute in full float32 whatever the
         # float32 matmul policy said, so `allow_tf32` left every linear layer
