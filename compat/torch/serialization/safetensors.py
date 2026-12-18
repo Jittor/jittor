@@ -21,7 +21,8 @@ _ST = {
     "BF16": (None, 2), "I64": (np.int64, 8), "I32": (np.int32, 4),
     "I16": (np.int16, 2), "I8": (np.int8, 1), "U8": (np.uint8, 1),
     "U16": (np.uint16, 2), "U32": (np.uint32, 4), "U64": (np.uint64, 8),
-    "BOOL": (np.bool_, 1), "F8_E4M3": (None, 1), "F8_E5M2": (None, 1),
+    "BOOL": (np.bool_, 1), "C64": (np.complex64, 8), "C128": (np.complex128, 16),
+    "F8_E4M3": (None, 1), "F8_E5M2": (None, 1),
 }
 
 
@@ -30,6 +31,7 @@ _NP_TO_ST = {
     "int64": "I64", "int32": "I32", "int16": "I16", "int8": "I8",
     "uint8": "U8", "uint16": "U16", "uint32": "U32", "uint64": "U64",
     "bool": "BOOL", "bfloat16": "BF16",
+    "complex64": "C64", "complex128": "C128",
 }
 
 

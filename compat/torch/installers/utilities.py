@@ -421,14 +421,173 @@ def _get_device_module(device_type):
     return getattr(_utilities_context().target_namespace, str(device_type), None)
 
 
+_HUB_DIR_OVERRIDE = None
+
+
 def _hub_dir():
     return _os_hub.path.expanduser(_os_hub.environ.get("TORCH_HOME", "~/.cache/torch"))
 
 
 def _hub_checkpoints_dir():
-    path = _os_hub.path.join(_hub_dir(), "hub", "checkpoints")
+    path = _os_hub.path.join(_api_hub_get_dir(), "checkpoints")
     _os_hub.makedirs(path, exist_ok=True)
     return path
+
+
+def _api_hub_set_dir(d):
+    global _HUB_DIR_OVERRIDE
+    _HUB_DIR_OVERRIDE = _os_hub.path.expanduser(str(d))
+
+
+def _hub_parse_repo_info(github):
+    if ":" in github:
+        repo_info, ref = github.split(":", 1)
+    else:
+        repo_info, ref = github, None
+    parts = [p for p in repo_info.strip("/").split("/") if p]
+    if len(parts) != 2:
+        raise ValueError(f"Invalid GitHub repo specification {github!r}; expected 'owner/repo[:ref]'")
+    return parts[0], parts[1], ref
+
+
+def _hub_resolve_repo_dir(repo_or_dir, source="github", force_reload=False, verbose=True):
+    source = str(source).lower()
+    if source == "local":
+        repo_dir = _os_hub.path.abspath(_os_hub.path.expanduser(str(repo_or_dir)))
+        if not _os_hub.path.isdir(repo_dir):
+            raise FileNotFoundError(f"Local torch.hub repo directory does not exist: {repo_dir}")
+        return repo_dir
+    if source != "github":
+        raise ValueError(f"Unknown torch.hub source {source!r}; expected 'github' or 'local'")
+
+    import json as _json_hub
+    import shutil as _shutil_hub
+    import tempfile as _tempfile_hub
+    import zipfile as _zipfile_hub
+
+    owner, repo, ref = _hub_parse_repo_info(str(repo_or_dir))
+    hub_root = _api_hub_get_dir()
+    _os_hub.makedirs(hub_root, exist_ok=True)
+
+    if ref is None and not force_reload:
+        for candidate_branch in ("main", "master"):
+            cached = _os_hub.path.join(hub_root, f"{owner}_{repo}_{candidate_branch}")
+            if _os_hub.path.isdir(cached) and _os_hub.path.isfile(_os_hub.path.join(cached, "hubconf.py")):
+                return cached
+
+    branches_to_try = [ref] if ref is not None else []
+    if ref is None:
+        try:
+            req = _urlreq_hub.Request(
+                f"https://api.github.com/repos/{owner}/{repo}",
+                headers={"User-Agent": "jittor-torch-hub"},
+            )
+            with _urlreq_hub.urlopen(req, timeout=10) as resp:
+                info = _json_hub.loads(resp.read().decode("utf-8"))
+                default_branch = info.get("default_branch")
+                if default_branch:
+                    branches_to_try.append(default_branch)
+        except (OSError, ValueError, _json_hub.JSONDecodeError) as exc:
+            swallowed("torch/installers/utilities.py _hub_resolve_repo_dir: github api default_branch", exc)
+        for fallback_branch in ("main", "master"):
+            if fallback_branch not in branches_to_try:
+                branches_to_try.append(fallback_branch)
+
+    last_err = None
+    for branch in branches_to_try:
+        safe_branch = branch.replace("/", "_")
+        cached = _os_hub.path.join(hub_root, f"{owner}_{repo}_{safe_branch}")
+        if not force_reload and _os_hub.path.isdir(cached) and _os_hub.path.isfile(_os_hub.path.join(cached, "hubconf.py")):
+            return cached
+        url = f"https://github.com/{owner}/{repo}/zipball/{branch}"
+        tmp_zip = _os_hub.path.join(hub_root, f".{owner}_{repo}_{safe_branch}_{_os_hub.getpid()}.zip")
+        tmp_extract = None
+        try:
+            _download_url_to_file(url, tmp_zip, progress=verbose)
+            tmp_extract = _tempfile_hub.mkdtemp(dir=hub_root, prefix=f".{owner}_{repo}_")
+            with _zipfile_hub.ZipFile(tmp_zip, "r") as zf:
+                zf.extractall(tmp_extract)
+            entries = [
+                _os_hub.path.join(tmp_extract, name)
+                for name in _os_hub.listdir(tmp_extract)
+                if _os_hub.path.isdir(_os_hub.path.join(tmp_extract, name))
+            ]
+            extracted_root = entries[0] if len(entries) == 1 else tmp_extract
+            if _os_hub.path.exists(cached):
+                _shutil_hub.rmtree(cached)
+            _shutil_hub.move(extracted_root, cached)
+            return cached
+        except (OSError, RuntimeError, _zipfile_hub.BadZipFile) as exc:
+            last_err = exc
+        finally:
+            if _os_hub.path.exists(tmp_zip):
+                try:
+                    _os_hub.remove(tmp_zip)
+                except OSError as exc:
+                    swallowed("torch/installers/utilities.py _hub_resolve_repo_dir: _os_hub.remove(tmp_zip)", exc)
+            if tmp_extract and _os_hub.path.exists(tmp_extract):
+                _shutil_hub.rmtree(tmp_extract, ignore_errors=True)
+
+    raise RuntimeError(f"Failed to download torch.hub repo {repo_or_dir!r}: {last_err}") from last_err
+
+
+def _hub_load_hubconf(repo_dir):
+    import importlib as _importlib_hub
+    import importlib.util as _importlib_util_hub
+    import sys as _sys_hub
+
+    hubconf_path = _os_hub.path.join(repo_dir, "hubconf.py")
+    if not _os_hub.path.isfile(hubconf_path):
+        raise FileNotFoundError(f"hubconf.py not found in {repo_dir}")
+
+    added_path = repo_dir not in _sys_hub.path
+    if added_path:
+        _sys_hub.path.insert(0, repo_dir)
+    spec = _importlib_util_hub.spec_from_file_location("hubconf", hubconf_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not create module spec for {hubconf_path}")
+    hub_module = _importlib_util_hub.module_from_spec(spec)
+    spec.loader.exec_module(hub_module)
+
+    deps = getattr(hub_module, "dependencies", None)
+    if deps:
+        missing = []
+        for dep in deps:
+            try:
+                _importlib_hub.import_module(dep)
+            except ImportError:
+                missing.append(dep)
+        if missing:
+            raise RuntimeError(f"Missing dependencies for torch.hub repo {repo_dir}: {', '.join(missing)}")
+    return hub_module
+
+
+def _api_hub_list(github, force_reload=False, skip_validation=False, trust_repo=None, verbose=True):
+    repo_dir = _hub_resolve_repo_dir(github, source="github", force_reload=force_reload, verbose=verbose)
+    hub_module = _hub_load_hubconf(repo_dir)
+    return sorted(
+        name for name, obj in vars(hub_module).items()
+        if not name.startswith("_") and callable(obj)
+    )
+
+
+def _api_hub_help(github, model, force_reload=False, skip_validation=False, trust_repo=None):
+    repo_dir = _hub_resolve_repo_dir(github, source="github", force_reload=force_reload, verbose=False)
+    hub_module = _hub_load_hubconf(repo_dir)
+    entry = getattr(hub_module, model, None)
+    if not callable(entry):
+        raise RuntimeError(f"Cannot find callable {model!r} in hubconf.py of {github!r}")
+    return getattr(entry, "__doc__", "") or ""
+
+
+def _api_hub_load(repo_or_dir, model, *args, source="github", trust_repo=None,
+                  force_reload=False, verbose=True, skip_validation=False, **kwargs):
+    repo_dir = _hub_resolve_repo_dir(repo_or_dir, source=source, force_reload=force_reload, verbose=verbose)
+    hub_module = _hub_load_hubconf(repo_dir)
+    entry = getattr(hub_module, model, None)
+    if not callable(entry):
+        raise RuntimeError(f"Cannot find callable {model!r} in hubconf.py of {repo_or_dir!r}")
+    return entry(*args, **kwargs)
 
 
 def _download_url_to_file(url, dst, hash_prefix=None, progress=True):
@@ -1319,6 +1478,8 @@ def _api_python_dispatch__disable_current_modes():
 
 
 def _api_hub_get_dir():
+    if _HUB_DIR_OVERRIDE is not None:
+        return _HUB_DIR_OVERRIDE
     return _os_hub.path.join(_hub_dir(), 'hub')
 
 
@@ -1573,6 +1734,10 @@ def install(ctx):
     hub.download_url_to_file = _download_url_to_file
     hub.load_state_dict_from_url = _load_state_dict_from_url
     hub.get_dir = _api_hub_get_dir
+    hub.set_dir = _api_hub_set_dir
+    hub.list = _api_hub_list
+    hub.help = _api_hub_help
+    hub.load = _api_hub_load
     import re as _re_hub
     hub.HASH_REGEX = _re_hub.compile(r"-([a-f0-9]*)\\.")
     hub.tqdm = _tqdm_hub
