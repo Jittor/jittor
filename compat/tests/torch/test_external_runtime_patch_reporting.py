@@ -7,6 +7,21 @@ from jittor.compat import external_backend, integrations, module_patcher
 
 
 class TestPatchReporting(unittest.TestCase):
+    def test_optional_shims_warn_only_for_broken_installations(self):
+        logger = mock.Mock()
+        with mock.patch.object(integrations, "find_spec", return_value=None):
+            for name in ("triton", "vllm"):
+                report = integrations._optional_shim(name, logger)
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["status"], "unavailable")
+        logger.w.assert_not_called()
+        with mock.patch.object(integrations, "find_spec"), mock.patch.object(
+            integrations, "import_module", side_effect=ModuleNotFoundError("missing dependency")
+        ):
+            report = integrations._optional_shim("triton", logger)
+        self.assertIn("missing dependency", report["error"])
+        logger.w.assert_called_once()
+
     def test_root_runtime_report_is_readable_and_repeatable(self):
         patch_report = module_patcher.PatchReport(
             (

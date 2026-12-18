@@ -48,9 +48,11 @@ def _zeros_seed_like(out):
     # A grad-output seed full of zeros matching `out`. Used by jvp where the value of
     # the seed is irrelevant (the backward is linear in it) but it must be finite and
     # the right kind/shape. Polymorphic over native complex64, ComplexNumber and Vars.
+    # The second backward differentiates with respect to this seed. In
+    # particular a constant broadcast (e.g. float64 zeros) may be stopped.
     if isinstance(out, jt.nn.ComplexNumber):
-        return jt.nn.ComplexNumber(jt.zeros_like(out.value), is_concat_value=True)
-    return jt.zeros_like(out)
+        return jt.nn.ComplexNumber(jt.zeros_like(out.value).start_grad(), is_concat_value=True)
+    return jt.zeros_like(out).start_grad()
 
 
 def _as_tuple_nocheck(x):

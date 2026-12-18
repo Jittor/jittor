@@ -690,7 +690,8 @@ def tensor(data, dtype=None, device=None, requires_grad=False, pin_memory=False,
     g = compatibility_owner(jt)
     Var = g.Var
     meta = _is_meta_device_request(device) or (device is None and in_meta_device_context())
-    with tensor_frontend(Var, device="cpu" if meta else device, like=data):
+    source_device = data.device if isinstance(data, jt.Var) else ("cpu" if meta else device)
+    with tensor_frontend(Var, device=source_device, like=data):
         if (type(data) in (int, float, bool) and not kw
                 and not requires_grad and not meta):
             if dtype is None:
@@ -839,7 +840,8 @@ def as_tensor(data, dtype=None, device=None):
     g = compatibility_owner(jt)
     Var = g.Var
     meta = _is_meta_device_request(device)
-    with tensor_frontend(Var, device="cpu" if meta else device, like=data):
+    source_device = data.device if isinstance(data, jt.Var) else ("cpu" if meta else device)
+    with tensor_frontend(Var, device=source_device, like=data):
         if isinstance(data, jt.Var):
             r = data if isinstance(data, Var) else g.Tensor(data)
             if dtype is not None and _jittor_dtype_name(r.dtype) != _dtype_to_str(dtype):
@@ -863,7 +865,7 @@ def asarray(obj, *, dtype=None, device=None, copy=None, requires_grad=False):
     target_dtype = _dtype_to_str(dtype) if dtype is not None else None
     if copy is True:
         if isinstance(obj, jt.Var):
-            with tensor_frontend(Var, device=device, like=obj):
+            with tensor_frontend(Var, device=obj.device, like=obj):
                 r = obj.clone()
                 if target_dtype is not None and _jittor_dtype_name(r.dtype) != target_dtype:
                     r = r.cast(target_dtype)
@@ -879,9 +881,9 @@ def asarray(obj, *, dtype=None, device=None, copy=None, requires_grad=False):
         if isinstance(obj, jt.Var):
             if target_dtype is not None and _jittor_dtype_name(obj.dtype) != target_dtype:
                 raise ValueError("Unable to avoid copy while creating an array as requested")
-            if device is not None and g.device(device) != obj.device:
-                raise ValueError("Unable to avoid copy while creating an array as requested")
             r = obj if isinstance(obj, Var) else g.Tensor(obj)
+            if device is not None and g.device(device) != r.device:
+                raise ValueError("Unable to avoid copy while creating an array as requested")
             if requires_grad:
                 r.requires_grad_(True)
                 _torch_register_leaf(r)

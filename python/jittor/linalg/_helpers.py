@@ -472,7 +472,21 @@ def _cuda_solve_batched(a, b):
 
 
 def _cuda_inv(a):
-    return _cusolver_ops().cusolver_inv(a)
+    if a.ndim == 2 and _cusolver_ops() is not None:
+        return _cusolver_ops().cusolver_inv(_dense(a))
+    # Reuse solve's LU selection and singular-pivot checks. Build the RHS on
+    # the input device even when the ambient factory device is different.
+    import jittor as jt
+    from jittor._core.var import device_scope_like
+    with device_scope_like(a, prefer_reference=True):
+        identity = jt.init.eye(a.shape[-1], dtype=a.dtype).broadcast(a.shape)
+        if _supports_cuda_solve_batched(a, identity):
+            return _cuda_solve_batched(a, identity)
+        if _cusolver_ops() is not None:
+            return _cuda_solve(a, identity)
+        if _has_cublas_solve_batched():
+            return _cuda_solve_batched(a, identity)
+        raise RuntimeError("CUDA inverse requires cuSOLVER or cuBLAS batched solve")
 
 
 def _cuda_qr(a):
@@ -488,8 +502,7 @@ register_kernel("linalg_solve", "cuda", _cuda_solve, dtypes=_LAPACK_DTYPES,
                 supports=_supports_cuda_solve)
 register_kernel("linalg_solve", "cuda", _cuda_solve_batched, dtypes=_LAPACK_DTYPES,
                 supports=_supports_cuda_solve_batched)
-register_kernel("linalg_inv", "cuda", _cuda_inv, dtypes=_LAPACK_DTYPES,
-                supports=_supports_cuda_square)
+register_kernel("linalg_inv", "cuda", _cuda_inv, dtypes=_LAPACK_DTYPES)
 register_kernel("linalg_qr", "cuda", _cuda_qr, dtypes=_LAPACK_DTYPES,
                 supports=_supports_cuda_square)
 register_kernel("linalg_solve_triangular", "cuda", _cuda_solve_triangular,

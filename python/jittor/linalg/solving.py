@@ -125,6 +125,8 @@ def inv(x):
     if isinstance(x, ComplexNumber):
         return complex_inv(x)
     import jittor as jt
+    if x.ndim < 2 or x.shape[-1] != x.shape[-2]:
+        raise np.linalg.LinAlgError("inv expects square matrices")
     eager = _try_cuda_eager_f32(jt, "_cuda_eager_inv_f32", x)
     if eager is not None:
         return eager
@@ -219,7 +221,9 @@ def inv_ex(x, *, check_errors=False, out=None):
             "mask is unconditionally all-true (check_errors=True *is* honoured)")
     inverse = inv(x)
     info_shape = tuple(int(s) for s in x.shape[:-2])
-    info = jt.zeros(info_shape, dtype="int32")
+    from jittor._core.var import device_scope_like
+    with device_scope_like(x, prefer_reference=True):
+        info = jt.zeros(info_shape, dtype="int32")
     if out is not None:
         out_inverse, out_info = out
         out_inverse.assign(inverse)
