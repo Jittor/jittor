@@ -203,6 +203,11 @@ def discover_write_entry_points():
     found = {}
     for path in _sources():
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        aliases = {item.asname for node in ast.walk(tree) if isinstance(node, ast.Import)
+                   for item in node.names if item.name == "sys" and item.asname}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and node.id in aliases:
+                node.id = "sys"
         owner_of = _enclosing_function_names(tree)
         relative = path.relative_to(ROOT).as_posix()
         for node in ast.walk(tree):
@@ -249,6 +254,8 @@ def test_local_memo_detection_does_not_exempt_module_table_aliases():
 C = "compat/"
 
 CLASSIFIED = {
+    (C + "torch/installers/utilities.py", "_hub_import_scope", "sys.path"): "runtime",
+    (C + "torch/installers/utilities.py", "_hub_import_scope", "sys.modules"): "runtime",
     # ---- the ledger itself -------------------------------------------------
     (C + "transaction.py", "mutate_flag", "flags"): "ledger",
     (C + "transaction.py", "set_flag", "flags"): "ledger",

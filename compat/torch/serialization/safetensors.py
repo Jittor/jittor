@@ -21,7 +21,7 @@ _ST = {
     "BF16": (None, 2), "I64": (np.int64, 8), "I32": (np.int32, 4),
     "I16": (np.int16, 2), "I8": (np.int8, 1), "U8": (np.uint8, 1),
     "U16": (np.uint16, 2), "U32": (np.uint32, 4), "U64": (np.uint64, 8),
-    "BOOL": (np.bool_, 1), "C64": (np.complex64, 8), "C128": (np.complex128, 16),
+    "BOOL": (np.bool_, 1), "C64": (np.dtype("<c8"), 8), "C128": (np.dtype("<c16"), 16),
     "F8_E4M3": (None, 1), "F8_E5M2": (None, 1),
 }
 
@@ -31,7 +31,7 @@ _NP_TO_ST = {
     "int64": "I64", "int32": "I32", "int16": "I16", "int8": "I8",
     "uint8": "U8", "uint16": "U16", "uint32": "U32", "uint64": "U64",
     "bool": "BOOL", "bfloat16": "BF16",
-    "complex64": "C64", "complex128": "C128",
+    "complex64": "C64",  # C128 is read-only for legacy checkpoints.
 }
 
 
@@ -44,7 +44,8 @@ def _bytes_to_np(raw, st_dtype, shape):
     if _jittor_dtype_name(st_dtype) == "BF16":
         u16 = np.frombuffer(raw, dtype=np.uint16).astype(np.uint32)
         return (u16 << 16).view(np.float32).reshape(shape)
-    return np.frombuffer(raw, dtype=npd).reshape(shape)
+    arr = np.frombuffer(raw, dtype=npd).reshape(shape)
+    return arr.astype(arr.dtype.newbyteorder("="), copy=False)
 
 
 def _is_cpu_target(target_device):
@@ -471,6 +472,8 @@ def _serialize_parts(tensors, metadata=None):
         arr = np.asarray(arr)
         shape = list(arr.shape)
         dtype = tensor_dtype or arr.dtype.name
+        if dtype == "complex128":
+            raise ValueError("SafeTensors has no standard C128 dtype. Convert to complex64 before saving.")
         if dtype not in _NP_TO_ST:
             raise NotImplementedError("safetensors cannot save dtype %s" % _jittor_dtype_name(dtype))
         st_dtype = _NP_TO_ST[dtype]

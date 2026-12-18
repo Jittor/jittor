@@ -37,9 +37,9 @@ def test_torch_hub_local_load_and_dir_override():
 
             cached_github = os.path.join(custom_hub, "acme_demo_main")
             _write_sample_repo(cached_github)
-            assert torch.hub.list("acme/demo", verbose=False) == ["demo_model"]
-            assert "Demo hub entrypoint docstring." in torch.hub.help("acme/demo", "demo_model")
-            assert torch.hub.load("acme/demo", "demo_model", 5, trust_repo=True) == 16
+            assert torch.hub.list("acme/demo", verbose=False, trust_repo=True, skip_validation=True) == ["demo_model"]
+            assert "Demo hub entrypoint docstring." in torch.hub.help("acme/demo", "demo_model", skip_validation=True)
+            assert torch.hub.load("acme/demo", "demo_model", 5, skip_validation=True) == 16
 
             with pytest.raises(RuntimeError, match="Cannot find callable"):
                 torch.hub.load(local_repo, "missing_entry", source="local")
@@ -57,3 +57,98 @@ def test_torch_hub_reports_missing_dependencies():
             )
         with pytest.raises(RuntimeError, match="Missing dependencies"):
             torch.hub.load(tmpdir, "entry", source="local")
+
+
+def test_hub_scoped_imports(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    saved = types.ModuleType("helper_mod")
+    monkeypatch.setitem(sys.modules, "helper_mod", saved)
+    before = sys.path[:]
+    for i in (3, 7):
+        root = tmp_path / str(i)
+        root.mkdir()
+        (root / "helper_mod.py").write_text(f"SCALE = {i}")
+        (root / "hubconf.py").write_text(
+            "def demo():\n import helper_mod\n return helper_mod.SCALE\n"
+            "def fail():\n import helper_mod\n raise RuntimeError('entry failed')\n")
+        assert torch.hub.load(root, "demo", source="local", trust_repo=False) == i
+        assert sys.modules["helper_mod"] is saved and sys.path == before
+        with pytest.raises(RuntimeError, match="entry failed"):
+            torch.hub.load(root, "fail", source="local")
+        assert sys.modules["helper_mod"] is saved and sys.path == before
+        (root / "hubconf.py").write_text("import helper_mod\nraise ValueError('bad import')")
+        with pytest.raises(ValueError, match="bad import"):
+            torch.hub.load(root, "demo", source="local")
+        assert sys.modules["helper_mod"] is saved and sys.path == before
+
+
+def test_hub_trust_validation_and_publication(tmp_path, monkeypatch):
+    import sys
+    import zipfile
+    from jittor.compat.torch.installers import utilities as hub
+
+    monkeypatch.setattr(hub, "_HUB_DIR_OVERRIDE", str(tmp_path))
+    monkeypatch.setattr(sys, "stdin", None)
+    name = "acme/demo:main"
+    sha = "a" * 40
+    downloads = []
+
+    def download(url, dst, **kwargs):
+        downloads.append((url, dst))
+        with zipfile.ZipFile(dst, "w") as archive:
+            archive.writestr("root/hubconf.py" if len(downloads) == 1 else "root/bad", "def run(): return 4")
+
+    monkeypatch.setattr(hub, "_download_url_to_file", download)
+    monkeypatch.setattr(hub, "_hub_github_api", lambda owner, repo, suffix: [
+        {"name": "main", "commit": {"sha": sha}}])
+    for trust in (False, "check", None):
+        with pytest.raises(RuntimeError, match="trust_repo"):
+            torch.hub.load(name, "run", trust_repo=trust)
+    with pytest.raises(RuntimeError, match="Untrusted"):
+        torch.hub.list(name)
+    with pytest.raises(RuntimeError, match="Untrusted"):
+        torch.hub.help(name, "run")
+    assert not downloads
+    assert torch.hub.load(name, "run", trust_repo=True) == 4
+    assert downloads[0][0].endswith(sha)
+    assert (tmp_path / "trusted_list").read_text().splitlines() == ["acme_demo"]
+    with pytest.raises(RuntimeError, match="trust_repo"):
+        torch.hub.list(name, trust_repo=False)
+    with pytest.raises(ValueError, match="branch or tag"):
+        torch.hub.list("acme/demo:fork")
+    with pytest.raises(RuntimeError, match="hubconf.py"):
+        torch.hub.list(name, force_reload=True)
+    assert downloads[0][1] != downloads[1][1]
+    assert torch.hub.list(name) == ["run"]
+
+
+def test_hub_concurrent_refresh(tmp_path, monkeypatch):
+    import zipfile
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from jittor.compat.torch.installers import utilities as hub
+
+    monkeypatch.setattr(hub, "_HUB_DIR_OVERRIDE", str(tmp_path))
+    start = Barrier(2)
+    archives = []
+
+    def download(url, dst, **kwargs):
+        archives.append(dst)
+        with zipfile.ZipFile(dst, "w") as archive:
+            archive.writestr("root/hubconf.py", f"def run(): return {len(archives)}")
+
+    def load():
+        start.wait(timeout=10)
+        return torch.hub.load("pytorch/demo:main", "run", force_reload=True, skip_validation=True)
+
+    monkeypatch.setattr(hub, "_download_url_to_file", download)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = [pool.submit(load) for _ in range(2)]
+        assert sorted(job.result() for job in jobs) == [1, 2]
+    assert len(set(archives)) == 2
+    assert torch.hub.load("pytorch/demo:main", "run", skip_validation=True) == 2
+    monkeypatch.setattr(hub, "_hub_github_api", lambda *args: [
+        {"name": "main", "commit": {"sha": "b" * 40}}])
+    assert torch.hub.load("pytorch/demo:main", "run") == 3
