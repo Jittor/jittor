@@ -21,6 +21,7 @@ from .. import collectives as _collectives
 import collections.abc as _collections_abc
 import functools as _functools
 import inspect as _inspect
+import threading as _threading
 
 
 class _ScopedGenerator(_collections_abc.Generator):
@@ -58,6 +59,7 @@ class _GradDecoratorCtx:
     def __init__(self, scope_factory, func=None):
         self._scope_factory = scope_factory
         self._func = func if callable(func) else None
+        self._scope_stacks = _threading.local()
 
     def _wrap_func(self, func):
         if _inspect.isgeneratorfunction(func):
@@ -98,11 +100,23 @@ class _GradDecoratorCtx:
         return _types.MethodType(self, obj)
 
     def __enter__(self):
-        self._scope = self._scope_factory()
-        return self._scope.__enter__()
+        scopes = getattr(self._scope_stacks, "items", None)
+        if scopes is None:
+            scopes = []
+            self._scope_stacks.items = scopes
+        scope = self._scope_factory()
+        scopes.append(scope)
+        try:
+            return scope.__enter__()
+        except BaseException:
+            scopes.pop()
+            raise
 
     def __exit__(self, *exc):
-        return self._scope.__exit__(*exc)
+        scopes = getattr(self._scope_stacks, "items", None)
+        if not scopes:
+            return False
+        return scopes.pop().__exit__(*exc)
 
 
 

@@ -450,12 +450,39 @@ def enable_grad(func=None):
     return _GradDecoratorCtx(_orig_enable_grad, func)
 
 
+class _InferenceModeScope:
+    """Context manager updating both thread-local no_grad and inference_mode."""
+
+    def __init__(self, enabled):
+        self._enabled = bool(enabled)
+        self._prev_no_grad = False
+        self._prev_inference = False
+
+    def __enter__(self):
+        self._prev_no_grad = bool(getattr(jt.flags, "no_grad", 0))
+        setter = getattr(jt.core, "_set_inference_mode_enabled", None)
+        self._prev_inference = bool(setter(self._enabled)) if setter is not None else False
+        try:
+            jt.flags.no_grad = 1 if self._enabled else 0
+        except BaseException:
+            if setter is not None:
+                setter(self._prev_inference)
+            raise
+        return None
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        jt.flags.no_grad = 1 if self._prev_no_grad else 0
+        setter = getattr(jt.core, "_set_inference_mode_enabled", None)
+        if setter is not None:
+            setter(self._prev_inference)
+        return False
+
+
 def inference_mode(mode=True):
     if callable(mode):
-        return _GradDecoratorCtx(_orig_no_grad, mode)
-    if bool(mode):
-        return _GradDecoratorCtx(_orig_no_grad, None)
-    return _GradDecoratorCtx(_orig_enable_grad, None)
+        return _GradDecoratorCtx(lambda: _InferenceModeScope(True), mode)
+    enabled = bool(mode)
+    return _GradDecoratorCtx(lambda: _InferenceModeScope(enabled), None)
 
 def _grad_compat(loss, targets, *a, **k):
     # A lone Var target must return a lone grad (native jt.grad unwraps it via
