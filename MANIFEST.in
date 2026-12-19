@@ -15,7 +15,6 @@ include backends/acl/include/aclops/acl_code_data.h
 include backends/acl/include/aclops/acl_data_channel.h
 include backends/acl/include/aclops/aclops.h
 include backends/acl/include/aclops/adamw_op_acl.h
-include backends/acl/include/aclops/add_layer_norm_op_acl.h
 include backends/acl/include/aclops/arg_reduce_op_acl.h
 include backends/acl/include/aclops/base_op.h
 include backends/acl/include/aclops/binary_op_acl.h
@@ -66,7 +65,6 @@ include backends/acl/include/aclops/utils.h
 include backends/acl/include/aclops/vector_norm_op_acl.h
 include backends/acl/include/aclops/where_op_acl.h
 include backends/acl/kernels/native/adamw_op_acl.cc
-include backends/acl/kernels/native/add_layer_norm_op_acl.cc
 include backends/acl/kernels/native/arg_reduce_op_acl.cc
 include backends/acl/kernels/native/base_op_acl.cc
 include backends/acl/kernels/native/binary_op_acl.cc
@@ -691,6 +689,7 @@ include src/bindings/pyjt/dlpack.cc
 include src/bindings/pyjt/dlpack.h
 include src/bindings/pyjt/dlpack_api.h
 include src/bindings/pyjt/fast/py_fast_accessors_optim.cc
+include src/bindings/pyjt/fast/py_fast_acl_eager.cc
 include src/bindings/pyjt/fast/py_fast_arithmetic_views.cc
 include src/bindings/pyjt/fast/py_fast_cuda_eager_decode.cc
 include src/bindings/pyjt/fast/py_fast_data_alias.cc
@@ -702,6 +701,7 @@ include src/bindings/pyjt/kernel_func.cc
 include src/bindings/pyjt/kernel_func.h
 include src/bindings/pyjt/numpy.cc
 include src/bindings/pyjt/numpy.h
+include src/bindings/pyjt/py_acl_module_fast.cc
 include src/bindings/pyjt/py_arg_printer.cc
 include src/bindings/pyjt/py_arg_printer.h
 include src/bindings/pyjt/py_array_op.cc
@@ -948,8 +948,6 @@ include src/ops/composite/index_op.h
 include src/ops/composite/indexed_storage_write_cuda.h
 include src/ops/composite/indexed_storage_write_op.cc
 include src/ops/composite/indexed_storage_write_op.h
-include src/ops/composite/mapped_add_layer_norm_op.cc
-include src/ops/composite/mapped_add_layer_norm_op.h
 include src/ops/composite/mapped_concat_op.cc
 include src/ops/composite/mapped_concat_op.h
 include src/ops/composite/mapped_conv2d_bwd_op.cc

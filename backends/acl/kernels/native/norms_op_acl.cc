@@ -36,7 +36,6 @@
 #include "aclnn/aclnn.h"
 #include "aclnnop/aclnn_rms_norm_grad.h"
 #include "norms_op_acl.h"
-#include "add_layer_norm_op_acl.h"
 
 namespace jittor
 {
@@ -127,14 +126,6 @@ namespace jittor
     void LayerNormOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
         auto attr = dynamic_cast<LayerNormAttr *>(op_attr.get());
-        if (attr && attr->size == 1 && in_.size() == 3 && (out_.size() == 1 || out_.size() == 3)
-            && try_run_ascendc_layer_norm_fwd(
-                in_[0], nullptr, in_[1], in_[2],
-                out_[0],
-                out_.size() == 3 ? out_[1] : nullptr,
-                out_.size() == 3 ? out_[2] : nullptr,
-                nullptr, attr->eps))
-            return;
 
         ASSERT(out_.size() == 1 || out_.size() == 3)
             << "LayerNormOpRunner expects 1 or 3 outputs, got " << out_.size();
@@ -210,11 +201,6 @@ namespace jittor
         // inputs : gradOut(0), input(1), mean(2), rstd(3), weight(4), bias(5)
         // outputs: gradInput(0), gradWeight(1), gradBias(2)
         auto attr = dynamic_cast<LayerNormAttr *>(op_attr.get());
-        if (attr && attr->size == 1 && in_.size() == 6 && out_.size() == 3
-            && try_run_ascendc_layer_norm_bwd(
-                in_[0], in_[1], in_[2], in_[3], in_[4], nullptr,
-                out_[0], out_[1], out_[2]))
-            return;
         aclIntArray *normalizedShape = aclCreateIntArray(attr->normalizedShape.data(), attr->size);
         bool outputMask[3] = {true, true, true};
         aclBoolArray *outMask = aclCreateBoolArray(outputMask, 3);
@@ -376,203 +362,4 @@ namespace jittor
         return;
     }
 
-    namespace
-    {
-        struct EagerGroupNormDeviceScratch
-        {
-            void *mean_ptr = nullptr;
-            void *rstd_ptr = nullptr;
-            size_t cap_bytes = 0;
-        };
-
-        struct EagerGroupNormScratchState
-        {
-            std::mutex mu;
-            std::unordered_map<int, EagerGroupNormDeviceScratch> by_device;
-        };
-
-        EagerGroupNormScratchState &eager_group_norm_scratch_state()
-        {
-            static auto *state = new EagerGroupNormScratchState();
-            return *state;
-        }
-    } // namespace
-
-    void acl_eager_group_norm_scratch_clear() noexcept
-    {
-        auto &st = eager_group_norm_scratch_state();
-        std::lock_guard<std::mutex> lk(st.mu);
-        if (st.by_device.empty()) return;
-        const bool alive = acl_backend_is_alive();
-        int32_t prev_dev = -1;
-        const bool have_prev = (aclrtGetDevice(&prev_dev) == ACL_SUCCESS);
-        int32_t cur_dev = prev_dev;
-        for (auto &kv : st.by_device)
-        {
-            bool dev_ok = (cur_dev == kv.first) || (aclrtSetDevice(kv.first) == ACL_SUCCESS);
-            if (dev_ok)
-            {
-                cur_dev = kv.first;
-                bool sync_ok = true;
-                if (alive)
-                {
-                    aclrtStream cs = acl_current_stream();
-                    if (cs) sync_ok = (aclrtSynchronizeStream(cs) == ACL_SUCCESS);
-                }
-                if (sync_ok)
-                {
-                    if (kv.second.mean_ptr) aclrtFree(kv.second.mean_ptr);
-                    if (kv.second.rstd_ptr) aclrtFree(kv.second.rstd_ptr);
-                }
-            }
-            kv.second.mean_ptr = nullptr;
-            kv.second.rstd_ptr = nullptr;
-            kv.second.cap_bytes = 0;
-        }
-        st.by_device.clear();
-        if (have_prev && cur_dev != prev_dev && prev_dev >= 0)
-            aclrtSetDevice(prev_dev);
-    }
-
-    bool acl_eager_group_norm(
-        Var *x, Var *weight, Var *bias, int64_t num_groups, double eps, Var *out)
-    {
-        if (!x || !out || !x->mem_ptr || !out->mem_ptr)
-            return false;
-        if (!x->is_contiguous() || !out->is_contiguous())
-            return false;
-        const size_t rank = x->shape.size();
-        if (rank < 2 || rank > 8 || out->shape != x->shape)
-            return false;
-        if (x->num <= 0 || out->num != x->num || x->dtype() != out->dtype())
-            return false;
-        const NanoString dt = x->dtype();
-        if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16)
-            return false;
-        if (dt == ns_bfloat16 && !acl_soc_supports_bfloat16())
-            return false;
-        if (!std::isfinite(eps) || eps <= 0.0 || num_groups <= 0)
-            return false;
-        const int64_t N = x->shape[0];
-        const int64_t C = x->shape[1];
-        if (N <= 0 || C <= 0 || (C % num_groups) != 0)
-            return false;
-        int64_t HxW = 1;
-        for (size_t i = 2; i < rank; ++i)
-        {
-            if (x->shape[i] <= 0) return false;
-            HxW *= x->shape[i];
-        }
-        // Preserve the 910B3 aclnnGroupNorm 2 <= HxW <= 7 performance-cliff guard.
-        if (HxW >= 2 && HxW <= 7)
-            return false;
-        if (weight)
-        {
-            if (!weight->mem_ptr || !weight->is_contiguous() || weight->shape.size() != 1
-                || weight->shape[0] != C || weight->dtype() != dt)
-                return false;
-        }
-        if (bias)
-        {
-            if (!bias->mem_ptr || !bias->is_contiguous() || bias->shape.size() != 1
-                || bias->shape[0] != C || bias->dtype() != dt)
-                return false;
-        }
-
-        const int dev = acl_runtime_current_device();
-        const size_t stat_bytes = static_cast<size_t>(N * num_groups) * x->dsize();
-        const size_t alloc_bytes = std::max<size_t>((stat_bytes + 255u) & ~size_t(255u), 256u);
-        auto &st = eager_group_norm_scratch_state();
-        std::lock_guard<std::mutex> scratch_lk(st.mu);
-        auto &slot = st.by_device[dev];
-        if (alloc_bytes > slot.cap_bytes)
-        {
-            if (acl_live_graphs() > 0 || graph_capture_active())
-                return false;
-            void *new_mean = nullptr;
-            void *new_rstd = nullptr;
-            if (aclrtMalloc(&new_mean, alloc_bytes, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS)
-                return false;
-            if (aclrtMalloc(&new_rstd, alloc_bytes, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS)
-            {
-                aclrtFree(new_mean);
-                return false;
-            }
-            if (slot.mean_ptr || slot.rstd_ptr)
-            {
-                // Drain stream before releasing smaller persistent scratch.
-                if (aclrtSynchronizeStream(aclstream) != ACL_SUCCESS)
-                {
-                    aclrtFree(new_mean);
-                    aclrtFree(new_rstd);
-                    return false;
-                }
-                if (slot.mean_ptr) aclrtFree(slot.mean_ptr);
-                if (slot.rstd_ptr) aclrtFree(slot.rstd_ptr);
-            }
-            slot.mean_ptr = new_mean;
-            slot.rstd_ptr = new_rstd;
-            slot.cap_bytes = alloc_bytes;
-        }
-        void *mean_ptr = slot.mean_ptr;
-        void *rstd_ptr = slot.rstd_ptr;
-
-        struct ScratchGuard {
-            AclRunnerScratch *s;
-            ~ScratchGuard() { acl_scratch_release(s); }
-        } guard{acl_scratch_acquire()};
-        auto &pool = guard.s->descriptors;
-
-        std::vector<int64_t> x_sh(rank);
-        for (size_t i = 0; i < rank; ++i) x_sh[i] = x->shape[i];
-        const std::vector<int64_t> c_sh{C};
-        const std::vector<int64_t> stat_sh{N, num_groups};
-        const aclDataType acl_dt = get_dtype(dt);
-
-        ScopedRecycledTensor x_t{&pool, nullptr};
-        ScopedRecycledTensor w_t{&pool, nullptr};
-        ScopedRecycledTensor b_t{&pool, nullptr};
-        ScopedRecycledTensor out_t{&pool, nullptr};
-        ScopedRecycledTensor mean_t{&pool, nullptr};
-        ScopedRecycledTensor rstd_t{&pool, nullptr};
-
-        if (AcquireAclTensor(pool, x_sh, x->mem_ptr, x->size, acl_dt, &x_t.tensor, false, x) != ACL_SUCCESS)
-            return false;
-        if (weight && AcquireAclTensor(pool, c_sh, weight->mem_ptr, weight->size, acl_dt, &w_t.tensor, false, weight) != ACL_SUCCESS)
-            return false;
-        if (bias && AcquireAclTensor(pool, c_sh, bias->mem_ptr, bias->size, acl_dt, &b_t.tensor, false, bias) != ACL_SUCCESS)
-            return false;
-        if (AcquireAclTensor(pool, x_sh, out->mem_ptr, out->size, acl_dt, &out_t.tensor, false, out) != ACL_SUCCESS)
-            return false;
-        if (AcquireAclTensor(pool, stat_sh, mean_ptr, static_cast<int64_t>(stat_bytes), acl_dt, &mean_t.tensor, false, nullptr) != ACL_SUCCESS)
-            return false;
-        if (AcquireAclTensor(pool, stat_sh, rstd_ptr, static_cast<int64_t>(stat_bytes), acl_dt, &rstd_t.tensor, false, nullptr) != ACL_SUCCESS)
-            return false;
-
-        uint64_t ws_size = 0;
-        aclOpExecutor *executor = nullptr;
-        auto ws_ret = aclnnGroupNormGetWorkspaceSize(
-            x_t.tensor, w_t.tensor, b_t.tensor,
-            N, C, HxW, num_groups, eps,
-            out_t.tensor, mean_t.tensor, rstd_t.tensor,
-            &ws_size, &executor);
-        if (ws_ret != ACL_SUCCESS)
-            LOGf << "ACL GroupNorm workspace query failed, return code " << ws_ret
-                 << " " << acl_error_to_string(ws_ret);
-        if (ws_size > 0)
-            mallocWorkSpace(ws_size);
-        auto launch_ret = aclnnGroupNorm(ws_size > 0 ? workspaceAddr : nullptr, ws_size, executor, aclstream);
-        if (launch_ret != ACL_SUCCESS)
-            LOGf << "ACL GroupNorm launch failed, return code " << launch_ret
-                 << " " << acl_error_to_string(launch_ret);
-        if (runtime_device_state().sync_run)
-        {
-            auto sret = aclrtSynchronizeStream(aclstream);
-            if (sret != ACL_SUCCESS)
-                LOGf << "ACL GroupNorm sync failed, return code " << sret
-                     << " " << acl_error_to_string(sret);
-        }
-        return true;
-    }
-
-}
+} // namespace jittor

@@ -45,7 +45,6 @@
 #include "ops/composite/mapped_conv2d_op.h"
 #include "ops/composite/mapped_conv2d_bwd_op.h"
 #include "ops/composite/mapped_layer_norm_op.h"
-#include "ops/composite/mapped_add_layer_norm_op.h"
 #include "ops/composite/mapped_layer_norm_bwd_op.h"
 #include "ops/composite/mapped_max_pool2d_op.h"
 #include "ops/composite/mapped_max_pool2d_bwd_op.h"
@@ -198,7 +197,6 @@ namespace jittor
     {
         scalar_host_cache().release_retired();
         acl_binary_scalar_pool_release_retired();
-        acl_weight_nz_cache_release_retired();
     }
 
     unordered_map<uint32, string> opname_map = {
@@ -2192,13 +2190,6 @@ namespace jittor
         {"setitem", [](Op *op)
          {
              exec_native_acl_setitem(op);
-             const int dev = acl_runtime_current_device();
-             for (auto *o : op->outputs())
-                 if (o && o->mem_ptr) {
-                     const int64 span = o->storage_span_bytes();
-                     acl_weight_nz_cache_invalidate(
-                         dev, o->mem_ptr, span > 0 ? static_cast<size_t>(span) : static_cast<size_t>(o->size));
-                 }
          }},
         // jittor's own transpose op is one aclnnPermute -- exactly what the ACL
         // CodeOp override used to build, but through jt.code: several us of
@@ -2225,24 +2216,7 @@ namespace jittor
          {
              auto _op = (FusedAdamwOp *)op;
              if (acl_try_fused_adamw_op(op))
-             {
-                 const int dev = acl_runtime_current_device();
-                 for (auto value : _op->new_parameters)
-                     if (value && value->mem_ptr) {
-                         const int64 span = value->storage_span_bytes();
-                         acl_weight_nz_cache_invalidate(
-                             dev, value->mem_ptr,
-                             span > 0 ? static_cast<size_t>(span) : static_cast<size_t>(value->size));
-                     }
-                 for (auto value : _op->parameters)
-                     if (value && value->mem_ptr) {
-                         const int64 span = value->storage_span_bytes();
-                         acl_weight_nz_cache_invalidate(
-                             dev, value->mem_ptr,
-                             span > 0 ? static_cast<size_t>(span) : static_cast<size_t>(value->size));
-                     }
                  return;
-             }
              AclExecutionRunner<AdamWListOpRunner, false> runner;
              AdamWAttr *attr = new AdamWAttr();
              attr->tensorCount = _op->parameters.size();
@@ -2262,21 +2236,6 @@ namespace jittor
              for (auto value : _op->new_moments) runner.add(value, false);
              for (auto value : _op->new_variances) runner.add(value, false);
              runner.run();
-             const int dev = acl_runtime_current_device();
-             for (auto value : _op->new_parameters)
-                 if (value && value->mem_ptr) {
-                     const int64 span = value->storage_span_bytes();
-                     acl_weight_nz_cache_invalidate(
-                         dev, value->mem_ptr,
-                         span > 0 ? static_cast<size_t>(span) : static_cast<size_t>(value->size));
-                 }
-             for (auto value : _op->parameters)
-                 if (value && value->mem_ptr) {
-                     const int64 span = value->storage_span_bytes();
-                     acl_weight_nz_cache_invalidate(
-                         dev, value->mem_ptr,
-                         span > 0 ? static_cast<size_t>(span) : static_cast<size_t>(value->size));
-                 }
          }},
         {"fused_sgd", [](Op *op)
          {
@@ -2306,21 +2265,6 @@ namespace jittor
              for (auto value : _op->new_parameters) runner.add(value, false);
              for (auto value : _op->new_velocities) runner.add(value, false);
              runner.run();
-             const int dev = acl_runtime_current_device();
-             for (auto value : _op->new_parameters)
-                 if (value && value->mem_ptr) {
-                     const int64 span = value->storage_span_bytes();
-                     acl_weight_nz_cache_invalidate(
-                         dev, value->mem_ptr,
-                         span > 0 ? static_cast<size_t>(span) : static_cast<size_t>(value->size));
-                 }
-             for (auto value : _op->parameters)
-                 if (value && value->mem_ptr) {
-                     const int64 span = value->storage_span_bytes();
-                     acl_weight_nz_cache_invalidate(
-                         dev, value->mem_ptr,
-                         span > 0 ? static_cast<size_t>(span) : static_cast<size_t>(value->size));
-                 }
          }},
         {"mapped_matmul", [](Op *op)
          {
@@ -2359,7 +2303,6 @@ namespace jittor
                  runner.cube_math_type = cube_math_type;
                  runner.trans_a = _op->trans_a;
                  runner.trans_b = _op->trans_b;
-                 runner.inference_mode = _op->constructed_no_grad;
                  runner.add(_op->a, true);
                  runner.add(_op->b, true);
                  runner.add(_op->bias[0], true);
@@ -2372,7 +2315,6 @@ namespace jittor
                  runner.jt_name = _op->trans_b ? "matmul_trans_1"
                      : _op->trans_a ? "matmul_trans_0" : "matmul";
                  runner.cube_math_type = cube_math_type;
-                 runner.inference_mode = _op->constructed_no_grad;
                  runner.add(_op->a, true);
                  runner.add(_op->b, true);
                  runner.add(_op->c, false);
@@ -2573,11 +2515,6 @@ namespace jittor
          {
              auto *_op = static_cast<MappedLayerNormOp *>(op);
              if (!_op->y->num) return;
-             if (_op->normalized_shape.size() == 1
-                 && try_run_ascendc_layer_norm_fwd(
-                     _op->x, nullptr, _op->weight, _op->bias,
-                     _op->y, _op->mean, _op->rstd, nullptr, _op->eps))
-                 return;
              AclExecutionRunner<LayerNormOpRunner, false> runner;
              auto *attr = new LayerNormAttr();
              attr->eps = _op->eps;
@@ -2588,46 +2525,6 @@ namespace jittor
              runner.jt_name = "layernorm";
              runner.op_attr.reset(attr);
              runner.add(_op->x, true);
-             runner.add(_op->weight, true);
-             runner.add(_op->bias, true);
-             runner.add(_op->y, false);
-             if (_op->mean && _op->rstd)
-             {
-                 runner.add(_op->mean, false);
-                 runner.add(_op->rstd, false);
-             }
-             runner.run();
-         }},
-        {"mapped_add_layer_norm", [](Op *op)
-         {
-             auto *_op = static_cast<MappedAddLayerNormOp *>(op);
-             if (!_op->y->num) return;
-             const bool need_xout = (_op->mean != nullptr) || _op->x_out->is_result_needed();
-             if (_op->normalized_shape.size() == 1
-                 && try_run_ascendc_layer_norm_fwd(
-                     _op->a, _op->b, _op->weight, _op->bias,
-                     _op->y, _op->mean, _op->rstd,
-                     need_xout ? _op->x_out : nullptr, _op->eps))
-                 return;
-             {
-                 AclExecutionRunner<BinaryOpRunner> add_runner;
-                 add_runner.name = "Add";
-                 add_runner.jt_name = "binary";
-                 add_runner.add(_op->a, true);
-                 add_runner.add(_op->b, true);
-                 add_runner.add(_op->x_out, false);
-                 add_runner.run();
-             }
-             AclExecutionRunner<LayerNormOpRunner, false> runner;
-             auto *attr = new LayerNormAttr();
-             attr->eps = _op->eps;
-             attr->size = static_cast<int>(_op->normalized_shape.size());
-             attr->normalizedShape.resize(attr->size);
-             for (int i = 0; i < attr->size; ++i)
-                 attr->normalizedShape[i] = _op->normalized_shape[i];
-             runner.jt_name = "layernorm";
-             runner.op_attr.reset(attr);
-             runner.add(_op->x_out, true);
              runner.add(_op->weight, true);
              runner.add(_op->bias, true);
              runner.add(_op->y, false);
@@ -2660,11 +2557,6 @@ namespace jittor
                  return;
              }
              Var *dsum_v = _op->dsum.empty() ? nullptr : _op->dsum[0];
-             if (_op->normalized_shape.size() == 1
-                 && try_run_ascendc_layer_norm_bwd(
-                     _op->dout, _op->x, _op->mean, _op->rstd, _op->weight, dsum_v,
-                     _op->dx, _op->dweight, _op->dbias))
-                 return;
              {
                  AclExecutionRunner<LayerNormBackwardOpRunner, false> runner;
                  auto *attr = new LayerNormAttr();
@@ -2705,9 +2597,6 @@ namespace jittor
              const int64_t st[2] = {_op->stride[0], _op->stride[1]};
              const int64_t pd[2] = {_op->padding[0], _op->padding[1]};
              const int64_t dl[2] = {_op->dilation[0], _op->dilation[1]};
-             if (try_run_ascendc_max_pool2d_fwd(
-                     _op->x, _op->y, _op->indices, ks, st, pd, dl, _op->ceil_mode))
-                 return;
              AclExecutionRunner<MaxpoolOpRunner, false> runner;
              auto *attr = new PoolAttr();
              attr->kernel_size = {ks[0], ks[1]};
@@ -2744,9 +2633,6 @@ namespace jittor
              const int64_t st[2] = {_op->stride[0], _op->stride[1]};
              const int64_t pd[2] = {_op->padding[0], _op->padding[1]};
              const int64_t dl[2] = {_op->dilation[0], _op->dilation[1]};
-             if (try_run_ascendc_max_pool2d_bwd(
-                     _op->dout, _op->x, _op->indices, _op->dx, ks, st, pd, dl, _op->ceil_mode))
-                 return;
              AclExecutionRunner<MaxpoolBackwardOpRunner, false> runner;
              auto *attr = new PoolAttr();
              attr->kernel_size = {ks[0], ks[1]};
@@ -2847,9 +2733,6 @@ namespace jittor
                      throw std::runtime_error(
                          "aclrtMemcpyAsync failed: " +
                          acl_error_to_string(ret));
-                 acl_weight_nz_cache_invalidate(
-                     acl_runtime_current_device(), _op->written[i]->mem_ptr,
-                     static_cast<size_t>(bytes));
              }
          }},
         {"indexed_storage_write", [](Op *op)
@@ -2869,9 +2752,6 @@ namespace jittor
              runner.add(_op->values, true);
              runner.add(_op->out, false);
              runner.run();
-             acl_weight_nz_cache_invalidate(
-                 acl_runtime_current_device(), _op->out->mem_ptr,
-                 static_cast<size_t>(_op->out->size));
          }},
     };
 
