@@ -128,7 +128,9 @@ def _invoke_factory(name, args, kwargs):
                 and not getattr(reference, "_jittor_torch_meta", False)
                 and type(implementation) is functools.partial
                 and implementation.func is _constructor_adapter
+                and len(implementation.args) == 3
                 and implementation.args[:2] == (name, _FRESH_CONSTANT_LIKE[name])
+                and type(implementation.args[2]) is bool
                 and not implementation.keywords):
             # The frontend scope already resolves placement, so the native
             # like factory's inner device lookup would repeat that work. A
@@ -459,14 +461,15 @@ _PY_EMPTY = empty
 def _cuda_like_delegate_matches(name, state):
     impl = state.get("factory_implementations", {}).get(name)
     if name == "empty_like":
-        if _fresh_cuda_empty is not _ORIG_FRESH_CUDA_EMPTY:
-            return False
-        if impl is _empty_like_implementation:
-            return True
-    native = _native_creation.empty_like if name == "empty_like" else _native_creation.zeros_like
+        return (
+            _fresh_cuda_empty is _ORIG_FRESH_CUDA_EMPTY
+            and impl is _empty_like_implementation
+        )
     return (type(impl) is functools.partial
             and impl.func is _constructor_adapter
-            and impl.args[:2] == (name, native)
+            and len(impl.args) == 3
+            and impl.args[:2] == (name, _native_creation.zeros_like)
+            and type(impl.args[2]) is bool
             and not impl.keywords)
 
 

@@ -96,10 +96,6 @@ PyObject* k_rms_eps = nullptr;
 PyObject* k_rms_norm = nullptr;
 PyObject* k_rms_activation = nullptr;
 PyObject* k_rms_variance = nullptr;
-PyObject* k_frontend_backend = nullptr;
-PyObject* k_frontend_result_type = nullptr;
-PyObject* k_torch_base_param = nullptr;
-PyObject* k_torch_is_buffer = nullptr;
 PyObject* k_torch_function = nullptr;
 PyObject* k_torch_dispatch = nullptr;
 PyObject* k_wrapper_meta = nullptr;
@@ -139,10 +135,6 @@ bool is_ordinary_rocm_var(PyObject* value) {
             || type->tp_setattro != PyObject_GenericSetAttr
             || !default_attribute_lookup(value))
         return false;
-    auto* fb_key = interned(k_frontend_backend, "_frontend_backend");
-    auto* fr_key = interned(k_frontend_result_type, "_frontend_result_type");
-    auto* bp_key = interned(k_torch_base_param, "_torch_is_base_parameter");
-    auto* buf_key = interned(k_torch_is_buffer, "_torch_is_buffer");
     auto* tf_key = interned(k_torch_function, "__torch_function__");
     auto* td_key = interned(k_torch_dispatch, "__torch_dispatch__");
     auto* wm_key = interned(k_wrapper_meta, "_torch_wrapper_meta");
@@ -151,29 +143,10 @@ bool is_ordinary_rocm_var(PyObject* value) {
     auto* own_key = interned(k_data_owner, "_torch_data_owner");
     auto* cpu_key = interned(k_force_cpu, "_jittor_torch_force_cpu");
     auto* st_key = interned(k_object_state, "_torch_object_state");
-    if (!fb_key || !fr_key || !bp_key || !buf_key || !tf_key || !td_key
-            || !wm_key || !jtd_key || !s0d_key || !own_key || !cpu_key || !st_key)
+    if (!tf_key || !td_key || !wm_key || !jtd_key || !s0d_key || !own_key || !cpu_key || !st_key)
         return false;
-    int standard_kind = -1;
-    if (type == &PyjtVarHolder.ht_type) {
-        standard_kind = 0;
-    } else if (type->tp_base == &PyjtVarHolder.ht_type && type->tp_dict) {
-        if (PyDict_GetItem(type->tp_dict, fb_key)) {
-            standard_kind = 1;
-        } else if (PyDict_GetItem(type->tp_dict, fr_key)
-                == reinterpret_cast<PyObject*>(&PyjtVarHolder.ht_type)) {
-            standard_kind = 0;
-        }
-    } else if (type->tp_base && type->tp_base->tp_base == &PyjtVarHolder.ht_type
-            && type->tp_base->tp_dict && PyDict_GetItem(type->tp_base->tp_dict, fb_key)
-            && type->tp_dict
-            && (PyDict_GetItem(type->tp_dict, bp_key) == Py_True
-                || PyDict_GetItem(type->tp_dict, buf_key) == Py_True)) {
-        standard_kind = 2;
-    }
-    if (standard_kind < 0) return false;
-    auto* tf = _PyType_Lookup(type, tf_key);
-    if (!is_disabled_torch_function_descriptor(tf)) return false;
+    if (!is_canonical_plain_torch_type(type, /*allow_param_and_buffer=*/true)) return false;
+    if (!is_canonical_disabled_torch_function(type)) return false;
     for (PyObject* hook_key : {td_key, wm_key, jtd_key}) {
         auto* hook = _PyType_Lookup(type, hook_key);
         if (hook && hook != Py_None) return false;
@@ -185,6 +158,7 @@ bool is_ordinary_rocm_var(PyObject* value) {
             if (attr && attr != Py_None && attr != Py_False) return false;
         }
         if (auto* raw_state = PyDict_GetItem(*dict, st_key); raw_state && raw_state != Py_None) {
+            if (!is_canonical_object_state_type(raw_state)) return false;
             Py_INCREF(value);
             PyObjHolder value_ref;
             value_ref.obj = value;
@@ -731,6 +705,34 @@ void bind_rocm_decode_rms(PyObject* launcher) {
 #endif
 }
 
+void validate_dispatch_bindings_tuple(PyObject* bindings, const char* msg) {
+    if (!PyTuple_CheckExact(bindings))
+        throw std::invalid_argument(msg);
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(bindings); ++i) {
+        PyObject* entry = PyTuple_GET_ITEM(bindings, i);
+        if (!PyTuple_CheckExact(entry) || PyTuple_GET_SIZE(entry) != 3
+                || !PyDict_CheckExact(PyTuple_GET_ITEM(entry, 0)))
+            throw std::invalid_argument(msg);
+    }
+}
+
+void validate_torch_conv2d_state_tuple(PyObject* state) {
+    bool valid = PyTuple_CheckExact(state)
+        && PyTuple_GET_SIZE(state) == 8
+        && PyType_Check(PyTuple_GET_ITEM(state, 0))
+        && PyModule_Check(PyTuple_GET_ITEM(state, 1))
+        && PyModule_GetDict(PyTuple_GET_ITEM(state, 1)) != nullptr
+        && PyTuple_CheckExact(PyTuple_GET_ITEM(state, 2))
+        && PyTuple_GET_SIZE(PyTuple_GET_ITEM(state, 2)) == 2
+        && PyType_Check(PyTuple_GET_ITEM(PyTuple_GET_ITEM(state, 2), 0))
+        && PyType_Check(PyTuple_GET_ITEM(PyTuple_GET_ITEM(state, 2), 1))
+        && PyTuple_CheckExact(PyTuple_GET_ITEM(state, 3))
+        && PyTuple_GET_SIZE(PyTuple_GET_ITEM(state, 3)) == 2;
+    if (!valid)
+        throw std::invalid_argument("invalid ROCm Conv2d state");
+    validate_dispatch_bindings_tuple(PyTuple_GET_ITEM(state, 7), "invalid ROCm Conv2d state");
+}
+
 void bind_rocm_decode_linear(PyObject* functional, PyObject* linear, PyObject* wrapped, PyObject* module_type) {
 #ifdef IS_ROCM
     assign_ref(torch_functional, functional);
@@ -739,6 +741,19 @@ void bind_rocm_decode_linear(PyObject* functional, PyObject* linear, PyObject* w
     assign_ref(torch_linear_type, module_type);
 #else
     (void)functional; (void)linear; (void)wrapped; (void)module_type;
+#endif
+}
+
+void bind_rocm_torch_conv2d_state(PyObject* state) {
+#ifdef IS_ROCM
+    if (!state || state == Py_None) {
+        assign_ref(torch_conv2d_state, nullptr);
+        return;
+    }
+    validate_torch_conv2d_state_tuple(state);
+    assign_ref(torch_conv2d_state, state);
+#else
+    (void)state;
 #endif
 }
 
@@ -829,24 +844,8 @@ void rocm_module_call_bind(PyObject* dispatch_parts) {
     part(rocm_conv_kernel, "rocm_conv_kernel");
     part(torch_conv2d_state, "torch_conv2d_state");
     if (torch_conv2d_state) {
-        bool valid = PyTuple_CheckExact(torch_conv2d_state)
-            && PyTuple_GET_SIZE(torch_conv2d_state) == 8
-            && PyType_Check(PyTuple_GET_ITEM(torch_conv2d_state, 0))
-            && PyModule_Check(PyTuple_GET_ITEM(torch_conv2d_state, 1))
-            && PyModule_GetDict(PyTuple_GET_ITEM(torch_conv2d_state, 1)) != nullptr
-            && PyTuple_CheckExact(PyTuple_GET_ITEM(torch_conv2d_state, 2))
-            && PyTuple_GET_SIZE(PyTuple_GET_ITEM(torch_conv2d_state, 2)) == 2
-            && PyType_Check(PyTuple_GET_ITEM(PyTuple_GET_ITEM(torch_conv2d_state, 2), 0))
-            && PyType_Check(PyTuple_GET_ITEM(PyTuple_GET_ITEM(torch_conv2d_state, 2), 1))
-            && PyTuple_CheckExact(PyTuple_GET_ITEM(torch_conv2d_state, 3))
-            && PyTuple_GET_SIZE(PyTuple_GET_ITEM(torch_conv2d_state, 3)) == 2;
-        if (!valid) {
-            assign_ref(torch_conv2d_state, nullptr);
-            throw std::invalid_argument("invalid ROCm Conv2d state");
-        }
         try {
-            validate_dispatch_bindings(PyTuple_GET_ITEM(torch_conv2d_state, 7),
-                                       "invalid ROCm Conv2d state");
+            validate_torch_conv2d_state_tuple(torch_conv2d_state);
         } catch (...) {
             assign_ref(torch_conv2d_state, nullptr);
             throw;

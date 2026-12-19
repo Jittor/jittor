@@ -782,7 +782,10 @@ def test_set_contiguous_empty_and_0d_storage():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(not _HAS_NVIDIA_CUDA, reason="requires NVIDIA CUDA unaliased in-place GraphReplay deferral")
+@pytest.mark.skipif(
+    not (_HAS_CUDA and not getattr(jt.compiler, "has_rocm", False)),
+    reason="requires CUDA or ACL unaliased in-place GraphReplay deferral",
+)
 def test_graph_replay_repeated_unaliased_inplace_add_and_frozen_dataclass():
     """Repeated `xs += block(x)` and nested frozen dataclass inputs capture and replay cleanly."""
 
@@ -965,6 +968,62 @@ def test_graph_replay_pending_buffer_mutation_applied_once(mode):
     assert rep.refused is not None
     assert bufs == [3.0, 4.0, 5.0], f"mode={mode}: buffer values {bufs} != [3.0, 4.0, 5.0]"
     assert outs == [4.0, 5.0, 6.0], f"mode={mode}: outputs {outs} != [4.0, 5.0, 6.0]"
+
+
+@pytest.mark.skipif(not _HAS_CUDA, reason="requires CUDA")
+def test_graph_replay_external_pending_empty_slice_write_hits_barrier():
+    """Closure-held pending external torch.empty mutated by basic slice assignment hits GraphReplay barrier."""
+    ext = torch.empty((4, 8), device="cuda", dtype=torch.float32)
+
+    def fn(v):
+        ext[:2] = v
+        return ext[:2].sum()
+
+    rep = jt.graph_replay(fn)
+    with torch.no_grad():
+        out = rep(torch.ones((2, 8), device="cuda", dtype=torch.float32))
+    assert rep.refused is not None, "expected GraphReplay barrier refusal for external pending slice write"
+    assert float(out.cpu().item()) == pytest.approx(16.0)
+
+
+def test_empty_like_and_zeros_like_honor_delegate_replacement_and_subclasses(monkeypatch):
+    """empty_like/zeros_like shortcuts respect Tensor subclasses and replaced factory delegates."""
+    from jittor.compat.torch.context import get_install_context
+
+    dev = "cuda" if _HAS_CUDA else "cpu"
+    x = torch.randn((4, 8), device=dev, dtype=torch.float32)
+
+    class _TrackedSub(torch.Tensor):
+        @classmethod
+        def __torch_function__(cls, func, types, args=(), kwargs=None):
+            return ("sub", func.__name__)
+
+    sub = x.as_subclass(_TrackedSub)
+    assert torch.empty_like(sub) == ("sub", "empty_like")
+    assert torch.zeros_like(sub) == ("sub", "zeros_like")
+
+    ctx = get_install_context(jt)
+    impls = dict(ctx.state["factory_implementations"])
+    calls = []
+    orig_empty_like = impls["empty_like"]
+    orig_zeros_like = impls["zeros_like"]
+
+    def custom_empty_like(*a, **kw):
+        calls.append("empty_like")
+        return orig_empty_like(*a, **kw)
+
+    def custom_zeros_like(*a, **kw):
+        calls.append("zeros_like")
+        return orig_zeros_like(*a, **kw)
+
+    monkeypatch.setitem(ctx.state, "factory_implementations", {
+        **impls, "empty_like": custom_empty_like, "zeros_like": custom_zeros_like,
+    })
+    out_e = torch.empty_like(x)
+    out_z = torch.zeros_like(x)
+    assert calls == ["empty_like", "zeros_like"]
+    assert tuple(out_e.shape) == (4, 8)
+    assert tuple(out_z.shape) == (4, 8)
 
 
 @pytest.mark.parametrize("dev", ["cpu", "cuda"])

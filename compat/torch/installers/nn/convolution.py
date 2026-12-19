@@ -142,7 +142,7 @@ def _native_conv2d_state(nn):
     )
     tensor_hooks = tuple(inspect.getattr_static(t, '__torch_function__', None) for t in types)
     return (nn.Conv2d, nn.functional, types, tensor_hooks, _forward, _conv_forward,
-            conv2d, namespace_checks)
+            getattr(nn.functional, 'conv2d', conv2d), namespace_checks)
 
 
 def install(ctx):

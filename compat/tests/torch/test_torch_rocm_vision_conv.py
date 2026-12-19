@@ -542,11 +542,12 @@ def test_bias_free_narrow_conv_native_module_and_override(dtype,kernel,strided):
                 verify(outer(x),wanted)
             with mock.patch.object(convolution,'conv2d',side_effect=AssertionError('Python provider reached')):
                 verify(outer(x),wanted)
-            # The root module call deliberately retains Python's hook/
-            # bookkeeping boundary. Its public Conv2d still selects the
-            # same native inference operator via the backend provider.
-            with mock.patch.object(convolution,'conv2d',wraps=convolution.conv2d) as public_provider:
+            # With C++ fast module call, a published root Conv2d call also
+            # takes the native shortcut while F.conv2d reaches the provider.
+            with mock.patch.object(convolution,'conv2d',side_effect=AssertionError('Python provider reached')):
                 verify(layer(x),wanted)
+            with mock.patch.object(convolution,'conv2d',wraps=convolution.conv2d) as public_provider:
+                verify(functional('conv',layer,x),wanted)
             assert public_provider.call_count == 1
         original=registered_kernel('conv2d','rocm')
         calls=[]

@@ -2220,6 +2220,18 @@ def _install_module_methods(nn, registry=None):
     """
     registry = registry_for(jt, registry)
     M = nn.Module
+    _bind_canonical = getattr(jt.core, "_bind_canonical_torch_frontend", None)
+    if _bind_canonical is not None:
+        from ..cuda import api as _cuda_api
+        from ...tensor_object_state import TensorObjectState
+        _bind_canonical(
+            getattr(M, "_frontend_tensor_type", None),
+            getattr(nn, "Parameter", None),
+            getattr(nn, "Buffer", None),
+            _cuda_api._api_c_mod__disabled_torch_function_impl,
+            vars(_cuda_api),
+            TensorObjectState,
+        )
     if getattr(jt.compiler, 'has_rocm', False):
         from ...context import get_install_context
         from ...grad import _bind_rocm_clip_l2

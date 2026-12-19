@@ -758,6 +758,11 @@ def _install_cpp_fast_dispatch(context, target):
                                         autocast_order, extra)
                     f_ref[0] = wrapped_f
                     setattr(F, fname, wrapped_f)
+                    if (fname == "conv2d"
+                            and getattr(jt.compiler, "has_rocm", False)
+                            and hasattr(core, "_bind_rocm_torch_conv2d_state")):
+                        from .installers.nn import convolution as _torch_conv
+                        core._bind_rocm_torch_conv2d_state(_torch_conv._native_conv2d_state(nn_mod))
 
 
 __all__ = [*_NATIVE_NAMES, "NativeOperation", "operation", "install"]

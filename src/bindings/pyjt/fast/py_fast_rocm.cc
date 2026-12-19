@@ -245,6 +245,7 @@ static int check_inactive_object_state(PyObject* owner, PyObject* raw_state,
                                        std::initializer_list<PyObject*> dict_flags) {
     // Returns 1 if inactive (admissible), 0 if active/custom (decline), -1 if Python error set.
     if (!raw_state || raw_state == Py_None) return 1;
+    if (!is_canonical_object_state_type(raw_state)) return 0;
     Py_INCREF(owner);
     PyObjHolder owner_ref(owner);
     Py_INCREF(raw_state);
@@ -531,33 +532,37 @@ PyObject* try_rocm_fast_gelu(PyObject* x, Var* var, NanoString own, bool low) {
             && var->is_contiguous() && !var->storage_offset_bytes
             && var->placement.explicit_backend && var->placement.device.backend == BackendId::Rocm
             && GET_INITED_FLAG(VarHolder, 1, x)
+            && is_canonical_plain_torch_type(Py_TYPE(x), /*allow_param_and_buffer=*/false)
             && Py_TYPE(x)->tp_getattro == PyObject_GenericGetAttr))
         return nullptr;
     static auto* wrapper_key = PyUnicode_InternFromString("_torch_wrapper_meta");
+    static auto* jtd_key = PyUnicode_InternFromString("_jt_op_dispatch");
     static auto* tf_key = PyUnicode_InternFromString("__torch_function__");
     static auto* td_key = PyUnicode_InternFromString("__torch_dispatch__");
     static auto* scalar_0d_key = PyUnicode_InternFromString("_torch_0d");
     static auto* data_owner_key = PyUnicode_InternFromString("_torch_data_owner");
     static auto* force_cpu_key = PyUnicode_InternFromString("_jittor_torch_force_cpu");
     static auto* state_key = PyUnicode_InternFromString("_torch_object_state");
-    if (!wrapper_key || !tf_key || !td_key || !scalar_0d_key
+    if (!wrapper_key || !jtd_key || !tf_key || !td_key || !scalar_0d_key
             || !data_owner_key || !force_cpu_key || !state_key)
         return nullptr;
-    for (PyObject* hook_key : {wrapper_key, td_key}) {
+    for (PyObject* hook_key : {wrapper_key, jtd_key, td_key}) {
         auto* hook = _PyType_Lookup(Py_TYPE(x), hook_key);
         if (hook && hook != Py_None) return nullptr;
     }
-    if (!is_disabled_torch_function_descriptor(_PyType_Lookup(Py_TYPE(x), tf_key)))
+    if (!is_canonical_disabled_torch_function(Py_TYPE(x)))
         return nullptr;
     auto** attrs = _PyObject_GetDictPtr(x);
     if (attrs && *attrs) {
-        for (PyObject* flag_key : {wrapper_key, scalar_0d_key, data_owner_key, force_cpu_key}) {
+        for (PyObject* flag_key : {wrapper_key, jtd_key, tf_key, td_key,
+                                   scalar_0d_key, data_owner_key, force_cpu_key}) {
             auto* flag = PyDict_GetItem(*attrs, flag_key);
             if (flag && flag != Py_None && flag != Py_False) return nullptr;
         }
 #ifdef IS_ROCM
         int st = check_inactive_object_state(x, PyDict_GetItem(*attrs, state_key),
-                                             {wrapper_key, scalar_0d_key, data_owner_key, force_cpu_key});
+                                             {wrapper_key, jtd_key, tf_key, td_key,
+                                              scalar_0d_key, data_owner_key, force_cpu_key});
         if (st <= 0) return nullptr;
 #endif
     }

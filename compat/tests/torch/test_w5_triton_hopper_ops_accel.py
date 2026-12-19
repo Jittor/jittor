@@ -1,5 +1,6 @@
 """Regression and edge-case tests for Wave 5 PR-1: Triton, Hopper FA3, and CUDA op acceleration."""
 
+import importlib.machinery
 import importlib.util
 import math
 import os
@@ -15,9 +16,20 @@ import torch.nn.functional as F
 
 _HAS_CUDA = torch.cuda.is_available()
 _HAS_NVIDIA_CUDA = _HAS_CUDA and bool(getattr(jt.compiler, "is_cuda", False))
+_HAS_CUDA_OR_ROCM = _HAS_CUDA and (
+    _HAS_NVIDIA_CUDA or bool(getattr(jt.compiler, "has_rocm", False))
+)
 try:
-    _HAS_TRITON = importlib.util.find_spec("triton.language") is not None
-except ModuleNotFoundError:
+    _triton_spec = importlib.util.find_spec("triton")
+    _triton_paths = getattr(_triton_spec, "submodule_search_locations", None)
+    _HAS_TRITON = bool(
+        _triton_paths
+        and getattr(_triton_spec, "loader", None) is not None
+        and not getattr(sys.modules.get("triton"), "__triton_shim__", False)
+        and not getattr(sys.modules.get("triton"), "__jittor_triton_shim__", False)
+        and importlib.machinery.PathFinder.find_spec("triton.compiler", _triton_paths) is not None
+    )
+except (ImportError, ValueError):
     _HAS_TRITON = False
 
 
@@ -191,7 +203,7 @@ def test_triton_reduce_scan_pure_asm_and_hot_graph_cache(monkeypatch):
             ) is False
 
 
-@pytest.mark.skipif(not (_HAS_CUDA and _HAS_TRITON), reason="requires CUDA and Triton")
+@pytest.mark.skipif(not (_HAS_CUDA_OR_ROCM and _HAS_TRITON), reason="requires CUDA or ROCm and real Triton")
 def test_triton_hot_cache_scalar_width_and_constexpr_type_safety(monkeypatch):
     """Hot cache never truncates i64->i32, confuses bool/int constexpr, or crashes on None->Var."""
     import triton
@@ -242,7 +254,7 @@ def test_triton_hot_cache_scalar_width_and_constexpr_type_safety(monkeypatch):
         ) is False
 
 
-@pytest.mark.skipif(not (_HAS_CUDA and _HAS_TRITON), reason="requires CUDA and Triton")
+@pytest.mark.skipif(not (_HAS_CUDA_OR_ROCM and _HAS_TRITON), reason="requires CUDA or ROCm and real Triton")
 def test_triton_callable_grid_constexpr_and_hot_cache(monkeypatch):
     """Callable grid matches upstream Triton constexpr specialization and skips hot-cache recording."""
     import triton

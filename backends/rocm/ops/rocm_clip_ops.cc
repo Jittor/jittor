@@ -38,7 +38,6 @@ void configure_clip_op(Op* op) {
 bool can_read_plain(PyObject* obj) {
     // Admit only exact native jt.Var or stock Torch compat Tensor, never
     // user Tensor subclasses, wrapper payloads, or custom op dispatchers.
-    static auto* marker = PyUnicode_InternFromString("_frontend_autograd_policy");
     static auto* data_owner = PyUnicode_InternFromString("_torch_data_owner");
     static auto* jt_dispatch = PyUnicode_InternFromString("_jt_op_dispatch");
     static auto* wrapper_meta = PyUnicode_InternFromString("_torch_wrapper_meta");
@@ -46,19 +45,18 @@ bool can_read_plain(PyObject* obj) {
     static auto* td_key = PyUnicode_InternFromString("__torch_dispatch__");
     static auto* force_cpu = PyUnicode_InternFromString("_jittor_torch_force_cpu");
     static auto* obj_state = PyUnicode_InternFromString("_torch_object_state");
-    if (!marker || !data_owner || !jt_dispatch || !wrapper_meta
+    if (!data_owner || !jt_dispatch || !wrapper_meta
             || !tf_key || !td_key || !force_cpu || !obj_state)
         return false;
     auto* type = Py_TYPE(obj);
-    if (type != &PyjtVarHolder.ht_type
-            && (!type->tp_dict || !PyDict_GetItem(type->tp_dict, marker)
-                || type->tp_getattro != PyObject_GenericGetAttr))
+    if (!is_canonical_plain_torch_type(type, /*allow_param_and_buffer=*/false)
+            || type->tp_getattro != PyObject_GenericGetAttr)
         return false;
     for (PyObject* hook_key : {jt_dispatch, wrapper_meta, td_key}) {
         auto* hook = _PyType_Lookup(type, hook_key);
         if (hook && hook != Py_None) return false;
     }
-    if (!is_disabled_torch_function_descriptor(_PyType_Lookup(type, tf_key)))
+    if (!is_canonical_disabled_torch_function(type))
         return false;
     auto** attrs = _PyObject_GetDictPtr(obj);
     if (!attrs || !*attrs) return true;
@@ -67,6 +65,7 @@ bool can_read_plain(PyObject* obj) {
         if (flag && flag != Py_None && flag != Py_False) return false;
     }
     if (auto* raw_state = PyDict_GetItem(*attrs, obj_state); raw_state && raw_state != Py_None) {
+        if (!is_canonical_object_state_type(raw_state)) return false;
         Py_INCREF(obj);
         PyObjHolder obj_ref(obj);
         Py_INCREF(raw_state);
