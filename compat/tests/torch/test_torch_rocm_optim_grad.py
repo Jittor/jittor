@@ -1172,15 +1172,18 @@ def test_rocm_fused_clip_grad_l2_rejects_dispatch_overrides_and_subclasses():
     assert ok_norm is not None
     assert float(ok_norm.cpu().item()) == pytest.approx(5.0)
 
-    # Non-aliased substituted Tensor subclass (even copying _frontend_backend) must be declined.
+    # Non-aliased, stop-grad, explicitly ROCm-placed substituted Tensor subclass must be declined.
     class _FakeTensor(torch.Tensor):
         _frontend_backend = jt
 
+    from jittor._core.var import placement_scope_like
     from jittor.compat.torch.frontend import tensor_frontend
     with tensor_frontend(_FakeTensor, device='cuda'):
-        s1 = jt.array([3.0, 0.0], dtype='float32').sync()
-        s2 = jt.array([0.0, 4.0], dtype='float32').sync()
+        s1 = jt.array([3.0, 0.0], dtype='float32').stop_grad().sync()
+        s2 = jt.array([0.0, 4.0], dtype='float32').stop_grad().sync()
     assert type(s1) is _FakeTensor and type(s2) is _FakeTensor
+    assert not s1.requires_grad and not s2.requires_grad
+    assert s1.placement_backend == g1.placement_backend and s2.placement_backend == g2.placement_backend
     assert jt.core._try_rocm_clip_grad_l2([s1, s2], _FakeTensor, 10.0, src) is None
 
     # Native jt.Var class overrides (update / __torch_function__ / dispatch hooks) must be declined.
@@ -1191,8 +1194,15 @@ def test_rocm_fused_clip_grad_l2_rejects_dispatch_overrides_and_subclasses():
     finally:
         jt.Var.update = orig_var_update
 
-    v1 = jt.array([3.0, 0.0], dtype='float32').sync()
-    v2 = jt.array([0.0, 4.0], dtype='float32').sync()
+    with placement_scope_like(g1):
+        v1 = jt.array([3.0, 0.0], dtype='float32').stop_grad().sync()
+        v2 = jt.array([0.0, 4.0], dtype='float32').stop_grad().sync()
+    assert type(v1) is jt.Var and type(v2) is jt.Var
+    assert v1.is_stop_grad() and v2.is_stop_grad()
+    assert v1.placement_backend == g1.placement_backend and v2.placement_backend == g2.placement_backend
+    # Positive control: unadulterated native jt.Var grads are admitted.
+    ok_native = jt.core._try_rocm_clip_grad_l2([v1, v2], jt.Var, 10.0, src)
+    assert ok_native is not None and float(ok_native.numpy().item()) == pytest.approx(5.0)
     jt.Var.__torch_function__ = classmethod(lambda cls, func, types, args=(), kwargs=None: NotImplemented)
     try:
         assert jt.core._try_rocm_clip_grad_l2([v1, v2], jt.Var, 10.0, src) is None
