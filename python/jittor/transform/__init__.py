@@ -362,31 +362,28 @@ def image_normalize(img, mean, std):
     """
     if not isinstance(img, (Image.Image, jt.Var, np.ndarray)):
         raise TypeError(f'Input type should be in (PIL Image, jt.Var, np.ndarray). Got {type(img)}.')
-    elif isinstance(img, Image.Image):
+    if isinstance(img, Image.Image):
         if img.mode != "RGB":
             raise ValueError("input image mode should be 'RGB'. Got {}".format(img.mode))
-        img = (np.array(img).transpose((2, 0, 1)) \
-               - mean * np.float32(255.)) \
-               / (std * np.float32(255.))
+        img = to_tensor(img)
+
+    if img.ndim < 3:
+        raise ValueError(f'Expected input to be a array image of size (..., C, H, W). Got {img.shape}.')
+    if isinstance(img, jt.Var):
+        mean = jt.array(mean)
+        std = jt.array(std)
+        if (std.numpy() == 0).any():
+            raise ValueError('std cannot be zero.')
     else:
-        if img.ndim < 3:
-            raise ValueError(f'Expected input to be a array image of size (..., C, H, W). Got {img.shape}.')
-        if isinstance(img, jt.Var):
-            mean = jt.array(mean)
-            std = jt.array(std)
-            if (std.numpy() == 0).any():
-                raise ValueError('std cannot be zero.')
-        else:
-            mean = np.asarray(mean)
-            std = np.asarray(std)
-            if (std == 0).any():
-                raise ValueError('std cannot be zero.')
-        if mean.ndim == 1:
-            mean = mean.reshape(-1, 1, 1)
-        if std.ndim == 1:
-            std = std.reshape(-1, 1, 1)
-        img = (img - mean) / std
-    return img
+        mean = np.asarray(mean)
+        std = np.asarray(std)
+        if (std == 0).any():
+            raise ValueError('std cannot be zero.')
+    if mean.ndim == 1:
+        mean = mean.reshape(-1, 1, 1)
+    if std.ndim == 1:
+        std = std.reshape(-1, 1, 1)
+    return (img - mean) / std
 
 
 
