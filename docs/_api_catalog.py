@@ -1,5 +1,6 @@
 """Inspect the installed wheel in one frontend per process, never in the builder."""
 
+import functools
 import importlib
 import inspect
 import json
@@ -46,6 +47,8 @@ def _source(value, package):
         # Torch creates facade classes whose module is virtual. Find the first
         # owner of the actual initializer, including inherited native layers.
         target = inspect.unwrap(target.__init__)
+        if isinstance(target, functools.partial):
+            target = target.func
         if target is object.__init__ and type(value).__module__.startswith("jittor."):
             target = type(value).__call__
     elif (type(target).__module__, type(target).__name__) == (
@@ -61,6 +64,14 @@ def _source(value, package):
         except ValueError:
             return None
         return 'python/jittor/' + relative.as_posix(), code.co_firstlineno
+    if inspect.isclass(value):
+        # Dynamically published distributions inherit their same-named implementation.
+        # Only fall back to the base if the frontend has no initializer of its own.
+        for base in value.__mro__[1:]:
+            if base.__name__ == value.__name__ and base.__module__.startswith("jittor."):
+                location = _source(base, package)
+                if location:
+                    return location
     return None
 
 

@@ -13,7 +13,7 @@
 
 [快速开始](../getting-started/quickstart.md)把四个单特征样本送入 `nn.Linear(1, 1)`，输入与输出形状都是 `(4, 1)`。
 
-详细说明：[jittor.nn.Linear](reference/linear.md)
+详细说明：[jittor.nn.Linear](reference/linear.md) · [jittor.nn.Conv](reference/conv.md) · [jittor.nn.Embedding](reference/embedding.md) · [jittor.nn.Sequential](reference/sequential.md) · [jittor.nn.ReLU](reference/relu.md) · [jittor.nn.Dropout](reference/dropout.md) · [jittor.nn.BatchNorm](reference/batch-norm.md) · [jittor.nn.LayerNorm](reference/layer-norm.md) · [jittor.nn.CrossEntropyLoss](reference/cross-entropy-loss.md) · [jittor.nn.MSELoss](reference/mse-loss.md)
 
 <!-- sphinx-only
 ```{toctree}
@@ -21,6 +21,15 @@
 :maxdepth: 1
 
 reference/linear
+reference/conv
+reference/embedding
+reference/sequential
+reference/relu
+reference/dropout
+reference/batch-norm
+reference/layer-norm
+reference/cross-entropy-loss
+reference/mse-loss
 ```
 -->
 

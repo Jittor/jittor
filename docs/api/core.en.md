@@ -14,7 +14,7 @@ These names are available on `jittor`. See also [tensor methods](var.en.md) and 
 
 The [autodiff example](../notes/index.en.md) computes a loss and gradients from three input values. To update parameters, see [optimizers](optim.en.md).
 
-Detailed reference: [jittor.array](reference/array.en.md) · [jittor.grad](reference/grad.en.md) · [jittor.Module](reference/module.en.md)
+Detailed reference: [jittor.array](reference/array.en.md) · [jittor.grad](reference/grad.en.md) · [jittor.Module](reference/module.en.md) · [jittor.argmax](reference/argmax.en.md) · [jittor.reshape](reference/reshape.en.md) · [jittor.transpose](reference/transpose.en.md) · [jittor.stack](reference/stack.en.md) · [jittor.concat](reference/concat.en.md)
 
 <!-- sphinx-only
 ```{toctree}
@@ -24,6 +24,11 @@ Detailed reference: [jittor.array](reference/array.en.md) · [jittor.grad](refer
 reference/array.en
 reference/grad.en
 reference/module.en
+reference/argmax.en
+reference/reshape.en
+reference/transpose.en
+reference/stack.en
+reference/concat.en
 ```
 -->
 

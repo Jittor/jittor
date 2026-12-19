@@ -13,7 +13,7 @@ Create layers and manage model state.
 
 The [quickstart](../getting-started/quickstart.en.md) passes four single-feature samples through `nn.Linear(1, 1)`. Both input and output have shape `(4, 1)`.
 
-Detailed reference: [jittor.nn.Linear](reference/linear.en.md)
+Detailed reference: [jittor.nn.Linear](reference/linear.en.md) · [jittor.nn.Conv](reference/conv.en.md) · [jittor.nn.Embedding](reference/embedding.en.md) · [jittor.nn.Sequential](reference/sequential.en.md) · [jittor.nn.ReLU](reference/relu.en.md) · [jittor.nn.Dropout](reference/dropout.en.md) · [jittor.nn.BatchNorm](reference/batch-norm.en.md) · [jittor.nn.LayerNorm](reference/layer-norm.en.md) · [jittor.nn.CrossEntropyLoss](reference/cross-entropy-loss.en.md) · [jittor.nn.MSELoss](reference/mse-loss.en.md)
 
 <!-- sphinx-only
 ```{toctree}
@@ -21,6 +21,15 @@ Detailed reference: [jittor.nn.Linear](reference/linear.en.md)
 :maxdepth: 1
 
 reference/linear.en
+reference/conv.en
+reference/embedding.en
+reference/sequential.en
+reference/relu.en
+reference/dropout.en
+reference/batch-norm.en
+reference/layer-norm.en
+reference/cross-entropy-loss.en
+reference/mse-loss.en
 ```
 -->
 

@@ -1382,7 +1382,10 @@ def tutorials(session):
         SETUPTOOLS,
         "tqdm==4.67.1",
     )
-    _run_pytest(session, ("tests/integration/test_notebooks.py",), env)
+    _run_pytest(session, (
+        "tests/integration/test_notebooks.py",
+        "tests/integration/test_reference_examples.py",
+    ), env)
 
 
 @nox.session(python="3.7", venv_backend="venv")

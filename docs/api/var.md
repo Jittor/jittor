@@ -12,5 +12,21 @@
 
 读取数值可能需要等待设备。训练时只在记录指标时读取损失。[调试示例](../guides/debugging.md)用 `numpy()` 检查所有元素，再用 `item()` 读取求和结果。
 
+详细说明：[jittor.Var.sync](reference/var-sync.md) · [jittor.Var.item](reference/var-item.md) · [jittor.Var.numpy](reference/var-numpy.md) · [jittor.Var.detach](reference/var-detach.md) · [jittor.Var.stop_grad](reference/var-stop-grad.md) · [jittor.Var.start_grad](reference/var-start-grad.md)
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+reference/var-sync
+reference/var-item
+reference/var-numpy
+reference/var-detach
+reference/var-stop-grad
+reference/var-start-grad
+```
+-->
+
 :::{apilist} jittor.Var
 :::

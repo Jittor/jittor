@@ -1,0 +1,38 @@
+names	inputs	output	zh	en
+abs	[[-2,0,3]]	[2,0,3]	实数的符号被去掉。输入零点处的绝对值函数不可微。	For real inputs this removes the sign. Absolute value is not differentiable at zero.
+negative	[[-2,0,3]]	[2,0,-3]	改变符号，等价于一元负号。不要与按位取反混淆。	Negates each value, like unary minus. This is distinct from bitwise inversion.
+sqrt	[[0,4,9]]	[0,2,3]	实数输入应非负。零点的导数没有有限值；训练中要留意分母是否可能为零。	Use nonnegative real inputs. The derivative is not finite at zero; watch for zero denominators when training.
+exp	[[-1,0,1]]	[0.367879,1,2.718282]	以 e 为底。大正数可能溢出；对一组分数做归一化时优先使用 softmax。	Raises e to each input. Large positive values can overflow. Prefer softmax for normalizing a group of scores.
+log	[[1,2,4]]	[0,0.693147,1.386294]	有限实数输出要求 x 大于 0。遇到非有限值先检查输入的最小值。	A finite real result requires x greater than zero. Inspect the minimum input when diagnosing nonfinite values.
+log1p	[[-0.5,0,1]]	[-0.693147,0,0.693147]	计算 ln(1+x)，有限实数输出要求 x 大于 −1。适合 x 很小时保留微小增量。	Computes ln(1+x) for x greater than −1. Use it to preserve small increments near zero.
+sigmoid	[[-2,0,2]]	[0.119203,0.5,0.880797]	将实数分数分别映射到 0 和 1 之间。不同位置的输出不要求总和为 1。	Maps each score independently to the unit interval. Outputs at different positions need not sum to one.
+tanh	[[-1,0,1]]	[-0.761594,0,0.761594]	实数结果在 −1 到 1 之间。输入绝对值很大时梯度趋近于零。	Real results lie between −1 and 1. The gradient approaches zero for large absolute inputs.
+sin	[[0,1]]	[0,0.841471]	角度以弧度为单位。若原始数据是度数，先乘 π/180。	Angles are in radians. Multiply degree values by π/180 first.
+cos	[[0,1]]	[1,0.540302]	角度以弧度为单位。零弧度处余弦为 1。	Angles are in radians. The cosine at zero radians is one.
+tan	[[0,1]]	[0,1.557408]	以弧度为单位。接近 π/2 的奇数倍时，微小的输入误差会显著放大。	Angles are in radians. Near odd multiples of π/2 small input errors can grow sharply.
+asin arcsin	[[-1,0,1]]	[-1.570796,0,1.570796]	实数输入范围是 [−1, 1]，返回弧度，范围为 [−π/2, π/2]。	Real inputs must lie in [−1, 1]. Returns angles in radians in [−π/2, π/2].
+acos arccos	[[-1,0,1]]	[3.141593,1.570796,0]	实数输入范围是 [−1, 1]。返回 [0, π] 内的弧度值，常用于从余弦值求夹角。	Real inputs must lie in [−1, 1]. Returns angles in [0, π] radians, useful for recovering angles from cosines.
+atan arctan	[[-1,0,1]]	[-0.785398,0,0.785398]	输入是正切值，输出是弧度。只有比值时无法恢复分子、分母各自的符号。	Accepts tangent values and returns angles in radians. A ratio alone cannot recover the individual signs of its numerator and denominator.
+sinh	[[-1,0,1]]	[-1.175201,0,1.175201]	双曲正弦保留输入符号；绝对值随输入的绝对值快速增大。	Hyperbolic sine preserves the input sign and grows rapidly in magnitude.
+cosh	[[-1,0,1]]	[1.543081,1,1.543081]	实数双曲余弦是偶函数，最小值为 1。	Hyperbolic cosine is even and has a minimum of one for real inputs.
+asinh arcsinh	[[-1,0,1]]	[-0.881374,0,0.881374]	对任意实数有定义，保留符号，适合压缩动态范围。	Defined on all real numbers. Compresses the dynamic range while preserving the sign.
+acosh arccosh	[[1,2]]	[0,1.316958]	实数输入须大于或等于 1，结果非负。	Real inputs must be at least one. The resulting values are nonnegative.
+atanh arctanh	[[-0.5,0,0.5]]	[-0.549306,0,0.549306]	有限实数输出要求 x 严格处于 −1 和 1 之间。靠近端点时斜率很大。	For finite real outputs x must be strictly between −1 and 1. The slope grows near the endpoints.
+erf	[[-1,0,1]]	[-0.842701,0,0.842701]	误差函数是奇函数，可用于计算高斯分布的累积概率。	The error function is odd and can be used to compute cumulative Gaussian probabilities.
+erfinv	[[-0.5,0,0.5]]	[-0.476936,0,0.476936]	误差函数的反函数，有限结果要求输入在开区间 (−1, 1) 内。	Inverse of the error function. Finite results require inputs in the open interval (−1, 1).
+ceil	[[-1.2,0,1.2]]	[-1,0,2]	向正无穷方向取整，负数会向零靠近。	Rounds towards positive infinity, so negative fractions move towards zero.
+floor	[[-1.2,0,1.2]]	[-2,0,1]	向负无穷方向取整，负数可能与截断小数部分得到的值不同。	Rounds towards negative infinity, which can differ from truncation for negative inputs.
+round	[[-1.2,0,1.7]]	[-1,0,2]	舍入到邻近整数值。若有方向要求，用 floor 或 ceil。	Rounds to a nearby integer. Use floor or ceil when the direction matters.
+add	[[1,2,3],[2]]	[3,4,5]	把第二个输入加到第一个输入上。长度为 1 的轴可以扩展到对应长度。	Add the second input to the first. A size-one axis can expand to the corresponding length.
+subtract sub	[[1,2,3],[2]]	[-1,0,1]	计算 x − y，适合求预测与目标之差。调换输入会改变差的符号。	Compute x − y, for example a prediction residual. Reversing the inputs changes the sign.
+multiply mul	[[1,2,3],[2]]	[2,4,6]	计算对应位置的乘积，不对任何轴求和。矩阵乘法请使用 matmul。	Multiply corresponding elements without summing over any axis. Use matmul for a matrix product.
+divide div	[[1,2,3],[2]]	[0.5,1,1.5]	计算 x / y，保留商的小数部分。注意第二个输入是否包含零。	Compute x / y without rounding the quotient. Check the second operand for zeros.
+maximum	[[-1,2,4],[2]]	[2,2,4]	对每对值选择较大者。不会像 max 那样将一组元素归约为一个值。	Choose the larger value from each pair, without reducing an entire axis as max does.
+minimum	[[-1,2,4],[2]]	[-1,2,2]	对每对值选择较小者。对数组设置逐位置上界时可用。	Choose the smaller value from each pair. Useful for imposing an elementwise upper bound.
+pow	[[1,2,3],[2]]	[1,4,9]	x 是底数，y 是指数。负实数底数搭配非整数指数时可能没有实数结果。	x is the base and y the exponent. A negative real base with a fractional exponent may have no real result.
+equal	[[-1,2,4],[2]]	[false,true,false]	逐元素判断是否完全相等。比较浮点计算结果时通常应使用容差。	Test exact equality at each position. For computed floating-point values, a tolerance is often preferable.
+not_equal	[[-1,2,4],[2]]	[true,false,true]	元素不等时为真。判断整个张量是否匹配还需要归约结果。	True where elements differ. Reduce the result to decide whether two tensors match as a whole.
+less	[[-1,2,4],[2]]	[true,false,false]	判断 x 是否严格小于 y，相等时为假。	Test x < y, excluding equal values.
+less_equal	[[-1,2,4],[2]]	[true,true,false]	判断 x 是否不大于 y，相等时为真。	Test x ≤ y, including equal values.
+greater	[[-1,2,4],[2]]	[false,false,true]	判断 x 是否严格大于 y，相等时为假。	Test x > y, excluding equal values.
+greater_equal	[[-1,2,4],[2]]	[false,true,true]	判断 x 是否不小于 y，相等时为真。	Test x ≥ y, including equal values.

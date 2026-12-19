@@ -58,7 +58,7 @@ jobs:
                 ;;
             esac
             case "${path}" in
-              examples/*|tests/integration/test_notebooks.py|python/*|src/*|backends/*|compat/*|requirements/docs.*|noxfile.py|.github/workflows/docs.yml)
+              examples/*|docs/api/*|tests/integration/test_notebooks.py|tests/integration/test_reference_examples.py|python/*|src/*|backends/*|compat/*|requirements/docs.*|noxfile.py|.github/workflows/docs.yml)
                 run_tutorials=true
                 ;;
             esac

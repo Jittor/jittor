@@ -569,7 +569,8 @@ densenet201	构建 densenet201 图像分类模型，连接前序层以复用特�
 destroy_process_group	训练结束后释放进程组及通信资源。	Release the process group and communication resources after training.
 det	计算方阵的行列式。	Compute the determinant of a square matrix.
 detach	返回与原计算图断开梯度联系的张量。	Return a tensor detached from the gradient history.
-detach_inplace detach_	将当前张量从反向传播路径中断开。	Detach the current tensor from its gradient history in place.
+detach_inplace	当前为 start_grad 的别名，会开启浮点张量的梯度跟踪。切断梯度路径请用 detach() 并接收返回值。	Currently an alias for start_grad, enabling gradient tracking on floating tensors. To break the gradient path, use the result of detach() instead.
+detach_	将当前张量从反向传播路径中断开。	Detach the current tensor from its gradient history in place.
 detach_variable	断开重算输入与原计算图的联系。	Detach inputs from the original graph for recomputation.
 detect_anomaly set_detect_anomaly	请求在反向传播时检查异常，诊断范围依后端而定。	Request backward anomaly checks subject to backend diagnostic support.
 device DeviceObjType	按设备类型和可选编号描述执行位置。	Describe a device using a type and optional ordinal.

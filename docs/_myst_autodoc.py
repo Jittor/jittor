@@ -176,8 +176,9 @@ class PublicAutomoduleBridge(RstDirectiveBridge):
 def _references(env, name):
     english = env.docname.endswith('.en')
     links = []
-    if name in env.app.api_pages:
-        page = env.app.api_pages[name] + ('.en' if english else '')
+    page_name = env.app.api_aliases.get(name, name)
+    if page_name in env.app.api_pages:
+        page = env.app.api_pages[page_name] + ('.en' if english else '')
         links.append(('Parameters and examples' if english else '参数和示例',
                       env.app.builder.get_relative_uri(env.docname, page)))
     links.extend(_source_links(env.app, name, english))
@@ -194,11 +195,13 @@ def _references(env, name):
 def _source_links(app, name, english):
     source = app.api_locations.get(name)
     if not source:
-        return []
+        raise ValueError("No implementation, binding or declaration for " + name)
     path, lineno = source
     label = ('Type declaration' if english else '类型声明') if path.endswith('.pyi') else (
         ('Binding' if english else '绑定入口') if path.endswith(('.h', '.cc')) else
         ('Source' if english else '实现源码'))
+    if path.startswith('src/ops/') and path.endswith('_op.cc'):
+        label = 'Operator' if english else '算子实现'
     if path.endswith('compat/torch/native_api.py') and name.startswith('torch.'):
         label = 'Dispatcher' if english else '分派入口'
     url = 'https://github.com/Jittor/jittor/blob/'
@@ -208,9 +211,36 @@ def _source_links(app, name, english):
             ('Latest' if english else '最新版本', url + 'master/' + path)]
 
 
+def _elementwise(app, module, name, english):
+    """Share numerical examples only between verified native call surfaces."""
+    if module not in ('jittor', 'jittor.ops', 'jittor.Var') or name not in app.math_examples:
+        return []
+    inputs, output, zh, en = app.math_examples[name]
+    binary = len(inputs) == 2
+    method = module == 'jittor.Var'
+    first = ('Input tensor' if english else '输入张量') if method else 'x (Var)'
+    shape = ('The shape of the result matches the input.' if english else '返回张量的形状与输入相同。')
+    if binary:
+        argument = ('Left operand. y (Var): right operand; shapes must broadcast.' if english
+                    else '左操作数。y (Var)：右操作数；两者形状必须能够广播。')
+        shape = ('Result shape follows broadcasting.' if english else '输出形状由广播规则决定。')
+    else:
+        argument = ('Values to transform, one element at a time.' if english else '要逐元素处理的值。')
+    dtype = 'bool' if isinstance(output[0], bool) else 'float32'
+    params = nodes.paragraph(text=first + ': ' + argument + ' ' + (en if english else zh))
+    result = nodes.paragraph(text=('Returns: Var. ' if english else '返回：Var。') + shape)
+    sample = nodes.paragraph(classes=['api-example'])
+    sample += nodes.Text('FP32 example: ' if english else 'FP32 示例：')
+    values = ['x = ' + str(inputs[0])]
+    if binary:
+        values.append('y = ' + str(inputs[1]))
+    sample += nodes.literal(text=', '.join(values) + ' → ' + str(output) + ' (' + dtype + ')')
+    return [params, result, sample]
+
+
 def _entries(directive, module, skip=()):
     env = directive.env
-    for filename in ('api/descriptions.tsv', '_api_catalog.py'):
+    for filename in ('api/descriptions.tsv', 'api/elementwise.tsv', '_api_catalog.py'):
         env.note_dependency(str(Path(env.srcdir) / filename))
     result = []
     english = env.docname.endswith('.en')
@@ -229,6 +259,7 @@ def _entries(directive, module, skip=()):
         heading += nodes.reference('', ' ¶', refuri='#' + qualified, classes=['api-permalink'])
         container += heading
         container += nodes.paragraph(text=_description(env.app, qualified, english))
+        container.extend(_elementwise(env.app, module, name, english))
         container.extend(_references(env, qualified))
         result.append(container)
     if len(result) >= 40:
@@ -273,7 +304,69 @@ def _load_catalog(app):
                 app.api_descriptions[name] = (row['zh'], row['en'])
 
 
+    app.math_examples = {}
+    with (root / 'api' / 'elementwise.tsv').open(encoding='utf-8') as stream:
+        for row in csv.DictReader(stream, delimiter='\t'):
+            for name in row['names'].split():
+                if name in app.math_examples or not row['en'] or not row['zh']:
+                    raise ValueError('Invalid operator example: ' + name)
+                app.math_examples[name] = (json.loads(row['inputs']), json.loads(row['output']),
+                                           row['zh'], row['en'])
     _index_sources(app, root)
+
+
+def _generated_sources(repo):
+    """Resolve generated types and renamed callables by declaration, never line constants."""
+    entries = {}
+
+    def declarations(filename, pattern, modules):
+        for number, line in enumerate((repo / filename).read_text(encoding='utf-8').splitlines(), 1):
+            match = re.search(pattern, line)
+            if match:
+                for module in modules:
+                    entries[module + '.' + match[1]] = filename, number
+
+    declarations('src/utils/jit_utils.cc', r'add_error_class\(m, "(Jittor\w*Error)"', ['jittor'])
+    declarations('python/jittor/linalg/results.py', r'^(SVD|INVEX) = ', ['jittor.linalg', 'torch.linalg'])
+    declarations('compat/torch/types.py', r'^(SymInt|SymBool|SymFloat) = ', ['torch'])
+    declarations('compat/torch/frontend.py', r'return _TensorMeta\("(Tensor)"', ['torch'])
+    declarations('compat/torch/installers/distributed.py',
+                 r'dist\.(GroupMember|group) = type\(', ['torch.distributed'])
+    declarations('src/runtime/init.h', r'@pyjt\(set_seed, (seed)\)', ['jittor'])
+    declarations('python/jittor/build/codegen.py', r'@pyjt\((Flags)\)', ['jittor'])
+    declarations('src/third_party/miniz.h', r'@pyjt\((ZipFile)\)', ['jittor'])
+    declarations('src/core/var_holder.h', r'^// @pyjt\((sync|fetch_sync)\)', ['jittor'])
+    declarations('src/core/var_holder.h', r'@pyjt\((dlpack|dlpack_device|release_from_holders)\)',
+                 ['torch.Tensor'])
+    declarations('src/core/var_holder.h', r'@pyjt\((Var)\)', ['torch.nn.init'])
+    declarations('src/ops/unary_op.cc', r'^    "(bool|float16|float32|float64|int32)",',
+                 ['jittor', 'jittor.ops', 'jittor.Var'])
+    declarations('src/ops/unary_op.cc', r'^    "(erf|erfinv)",', ['torch.special'])
+    declarations('python/jittor/_core/var.py', r'^Var\.(long|int|float|double|half) = ', ['jittor.Var'])
+    declarations('python/jittor/_core/var.py', r'^(int|float|double|half|origin_reshape|origin_transpose) = ',
+                 ['jittor'])
+
+    declarations('python/jittor/_core/var.py', r'^Var\.(astype|ne|detach_inplace) = ', ['jittor.Var'])
+    declarations('python/jittor/ops/tensor_ops.py', r'^Var\.(expand_as) = ', ['jittor.Var'])
+
+    # Var methods may have a same-named global function. Limit inherited
+    # bindings to member declarations on the holder itself.
+    for number, text in enumerate((repo / 'src/core/var_holder.h').read_text().splitlines(), 1):
+        match = re.match(r'^\s+// @pyjt\(([\w, ]+)\)', text)
+        if match:
+            for key in match[1].split(','):
+                for owner in ('jittor.Var', 'torch.Tensor'):
+                    entries.setdefault(owner + '.' + key.strip(), ('src/core/var_holder.h', number))
+
+    # A composite operator may be exported as a function, a method, or both.
+    for path in sorted((repo / 'src/ops').rglob('*_op.cc')):
+        name = path.stem[:-3]
+        for number, text in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
+            if re.match(r'^(\w+Op)::\1\(', text):
+                for namespace in ('jittor', 'jittor.ops', 'jittor.Var', 'torch.Tensor'):
+                    entries[namespace + '.' + name] = path.relative_to(repo).as_posix(), number
+                break
+    return entries
 
 
 def _index_sources(app, root):
@@ -283,6 +376,7 @@ def _index_sources(app, root):
         app.api_revision = subprocess.check_output(
             ['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
     app.api_pages = {}
+    app.api_aliases = {'jittor.nn.Conv2d': 'jittor.nn.Conv'}
     for page in sorted((root / 'api/reference').glob('*.md')):
         if not page.name.endswith('.en.md'):
             title = page.read_text(encoding='utf-8').splitlines()[0]
@@ -291,14 +385,20 @@ def _index_sources(app, root):
     # Registration declarations are useful source targets for C++ callables.
     # Only link a name when its registration in the corresponding frontend is unique.
     registrations = {}
+    operators = {}
     headers = sorted((repo / 'src').rglob('*.h'))
-    fast_bindings = sorted((repo / 'src/bindings/pyjt/fast').glob('*.cc'))
+    fast_bindings = sorted((repo / 'src/bindings/pyjt').rglob('*.cc'))
     for path in headers + fast_bindings:
         if 'third_party' in path.parts or 'tests' in path.parts:
             continue
         for line, text in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
+            if path.name.endswith('_op.h'):
+                constructor = re.match(r'\s*// @pybind\(([\w, ]+)\)', text)
+                if constructor:
+                    for key in constructor[1].split(','):
+                        operators.setdefault(key.strip(), (path.relative_to(repo).as_posix(), line))
             native = re.search(r'//\s*@pyjt\(([\w, ]+)\)', text)
-            torch = re.search(r'\{\s*"(\w+)",\s*reinterpret_cast<PyCFunction>', text)
+            torch = re.search(r'(?:\{|^)\s*"(\w+)",\s*reinterpret_cast<PyCFunction>', text)
             if not native and not torch:
                 continue
             for key in (native or torch)[1].split(','):
@@ -307,21 +407,35 @@ def _index_sources(app, root):
                     (path.relative_to(repo).as_posix(), line))
 
     # Unary/binary/reduction aliases are registered by the operator generator.
-    operators = {}
     for stem in ('unary', 'binary', 'reduce'):
         path = repo / 'src/ops' / (stem + '_op.cc')
         for line, text in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
             names = re.match(r'\s*// @pybind\(([\w, ]+)\)', text)
+            entry = re.match(r'^\s*"(\w+)",\s*$', text)
+            if entry:
+                key = ('reduce_' if stem == 'reduce' else '') + entry[1]
+                operators.setdefault(key, (path.relative_to(repo).as_posix(), line))
             if names:
                 for key in names[1].split(','):
                     operators[key.strip()] = path.relative_to(repo).as_posix(), line
+    generated = _generated_sources(repo)
+    aliases = {
+        'torch.clip': 'clamp', 'torch.concat': 'cat', 'torch.concatenate': 'cat',
+        'jittor.dtype': 'NanoString',
+    }
     app.api_locations = {}
     for module, entries in app.api_signatures.items():
         for key, (_, _, source) in entries.items():
+            qualified = module + '.' + key
             if not source or source[0].endswith('.pyi'):
-                candidates = registrations.get((module.split('.')[0], key), ())
+                bound_name = aliases.get(qualified, key)
+                candidates = registrations.get((module.split('.')[0], bound_name), ())
                 if len(candidates) == 1:
                     source = candidates[0]
+                elif qualified in generated:
+                    source = generated[qualified]
+                elif qualified in ('jittor.ne', 'jittor.misc.ne'):
+                    source = operators.get('not_equal')
                 elif source and key in operators:
                     source = operators[key]
             if source:
@@ -330,6 +444,18 @@ def _index_sources(app, root):
                     path = path[len('python/jittor/'):]
                 if (repo / path).is_file():
                     app.api_locations[module + '.' + key] = path, line
+
+
+    for alias, original in (
+        ('torch.OutOfMemoryError', 'jittor.JittorOutOfMemoryError'),
+        ('torch.cuda.OutOfMemoryError', 'jittor.JittorOutOfMemoryError'),
+        ('torch.Var', 'torch.Tensor'),
+        ('torch.autograd.Variable', 'torch.Tensor'),
+        ('torch.Tensor.astype', 'jittor.Var.astype'),
+        ('torch.Tensor.detach_inplace', 'jittor.Var.detach_inplace'),
+    ):
+        if original in app.api_locations:
+            app.api_locations[alias] = app.api_locations[original]
 
 
 def _render_reference(app, docname, source):
@@ -381,6 +507,7 @@ def _localized_docstring(app, what, name, obj, options, lines):
 def _clean_signature(signature):
     if not signature:
         return signature
+    signature = re.sub(r'<built-in function (\w+)>', r'\1', signature)
     signature = re.sub(r"['\"][^'\"]*/\.cache/jittor/[^'\"]*['\"]", '...', signature)
     return re.sub(r'<[^>]* at 0x[\da-fA-F]+>', '...', signature)
 

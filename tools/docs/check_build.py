@@ -91,6 +91,12 @@ def _check_navigation(html_root, docs_root):
         pattern = r'\bid="((?:torch|jittor)\.[^"]+)"'
         original = Counter(re.findall(pattern, source))
         localized = Counter(re.findall(pattern, translated.read_text(encoding='utf-8')))
+        for rendered in (source, translated.read_text(encoding='utf-8')):
+            sources = re.findall(r'<p class="api-sources">(.*?)</p>', rendered, re.S)
+            if len(sources) != len(original) or any(
+                'github.com/Jittor/jittor/blob/' not in row for row in sources
+            ):
+                issues.append('missing API source links in {}'.format(relative))
         if original != localized or any(n != 1 for n in original.values()):
             issues.append('mismatched or duplicate API anchors in {}'.format(relative))
         for name in original:
