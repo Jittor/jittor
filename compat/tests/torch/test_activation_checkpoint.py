@@ -111,6 +111,30 @@ def test_closure_tensor_captures_and_nested_keyword_inputs(native_device):
     np.testing.assert_allclose(snapshot(weight.grad), [8., 10.], rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("alias_input", [True, False])
+def test_object_container_aliases_accumulate_gradients(native_device, alias_input):
+    class Block:
+        def __init__(self, weight):
+            self.params = {"weight": weight}
+            self.alias = self.params
+
+        def __call__(self, value):
+            return value * self.params["weight"] + self.alias["weight"]
+
+    x = torch.tensor([3.], device=native_device, requires_grad=True)
+    weight = x if alias_input else torch.tensor([2.], device=native_device, requires_grad=True)
+    block = Block(weight)
+    original = block.params
+    output = checkpoint(block, x)
+    output.sum().backward()
+
+    assert block.params is block.alias is original
+    assert original["weight"] is weight
+    np.testing.assert_array_equal(snapshot(x.grad), [7.] if alias_input else [2.])
+    if not alias_input:
+        np.testing.assert_array_equal(snapshot(weight.grad), [4.])
+
+
 def test_replay_preserves_frozen_parameter_subtype_metadata(native_device):
     class ScaledParameter(torch.nn.Parameter):
         def __new__(cls, storage, scale):
