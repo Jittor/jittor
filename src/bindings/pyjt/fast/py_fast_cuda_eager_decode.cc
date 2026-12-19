@@ -1196,13 +1196,17 @@ static bool resolve_cuda_mutable_dst(PyObject* dst_obj, MutableCudaDst& out) {
 }
 
 static void note_cuda_mutable_dst_written(const MutableCudaDst& d) {
+    // As in _copy_into, one write advances the destination token once.
+    // Ordinary views already share it, while .data only shares the bytes.
+    d.var->note_storage_mutation();
     const uintptr_t dst_lo = reinterpret_cast<uintptr_t>(d.ptr);
     const uintptr_t dst_hi = dst_lo + static_cast<size_t>(d.var->size);
     {
         std::lock_guard<std::mutex> guard(share_ring_mutex());
-        auto bump_member = [&](Var* m) {
-            if (!m) return;
-            bool overlaps = (m == d.var || m == d.root);
+        auto version = d.var->peek_storage_version();
+        auto invalidate_peer = [&](Var* m) {
+            if (m == d.var) return;
+            bool overlaps = (m == d.root);
             if (!overlaps && m->mem_ptr && m->allocator == d.alloc
                     && m->allocation == d.allocation) {
                 uintptr_t m_lo = reinterpret_cast<uintptr_t>(m->mem_ptr);
@@ -1210,16 +1214,22 @@ static void note_cuda_mutable_dst_written(const MutableCudaDst& d) {
                 uintptr_t m_hi = m_lo + m_span;
                 overlaps = (m_span == 0) || !(m_hi <= dst_lo || dst_hi <= m_lo);
             }
-            if (overlaps && m->peek_storage_version()) m->note_storage_mutation();
+            if (!overlaps) return;
+            // A write through an independent counter invalidates cached
+            // scalar reads without changing the peer's saved tensor version.
+            auto peer = m->peek_storage_version();
+            if (peer && peer != version)
+                peer->externally_visible.store(true, std::memory_order_relaxed);
+            if (PREDICT_BRANCH_NOT_TAKEN(
+                    device_storage_invalidate_hook.load(std::memory_order_relaxed) != nullptr))
+                notify_var_storage_mutated_slow(m);
         };
-        bump_member(d.root);
+        invalidate_peer(d.root);
         if (d.root->share_next) {
             for (Var* m = d.root->share_next; m != d.root; m = m->share_next)
-                bump_member(m);
+                invalidate_peer(m);
         }
     }
-    if (d.var != d.root && d.var->peek_storage_version())
-        d.var->note_storage_mutation();
     auto ver = d.holder->ensure_autograd_alias()->version;
     ++*ver;
     if (d.holder->view && d.holder->view->base) {

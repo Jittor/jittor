@@ -6,7 +6,74 @@ import torch
 from _helpers.device_types import instantiate_device_type_tests
 
 
+class _Scale(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, w):
+        ctx.save_for_backward(w)
+        return x * w
+
+    @staticmethod
+    def backward(ctx, dy):
+        w, = ctx.saved_tensors
+        return dy * w, None
+
+
+def _saved_weight(device):
+    import jittor as jt
+
+    x = torch.tensor([1., 2.], device=device, requires_grad=True)
+    w = torch.tensor([3., 4.], device=device)
+    loss = _Scale.apply(x, w).sum()
+    assert loss.item() == 11.
+    jt.sync_all(True)  # A pending forward reader would block the CUDA fast path.
+    return loss, x, w
+
+
 class TestFastInplaceViewsAndStreams:
+    def test_data_write_preserves_saved_weight(self, device):
+        for op, expected in (
+            ("mul_", [6., 8.]), ("copy_", [7., 9.]), ("add_", [5., 6.]),
+            ("div_", [1.5, 2.]), ("sub_", [1., 2.]), ("view", [6., 8.]),
+        ):
+            with self.subTest(op=op):
+                loss, x, w = _saved_weight(device)
+                before = w._saved_storage_version()
+                alias = w.data
+                if op == "view":
+                    alias.view(1, 2).mul_(2.)
+                elif op == "copy_":
+                    alias.copy_(torch.tensor(expected, device=device))
+                else:
+                    getattr(alias, op)(2.)
+                assert w._version == 0 and alias._version == 1
+                assert w._saved_storage_version() == before
+                assert alias._saved_storage_version()[-1] == 1
+                grad, = torch.autograd.grad(loss, x)
+                np.testing.assert_array_equal(grad.cpu().numpy(), expected)
+
+    def test_direct_write_invalidates_saved_weight(self, device):
+        loss, x, w = _saved_weight(device)
+        alias = w.data
+        before = alias._saved_storage_version()
+        version = w._saved_storage_version()[-1]
+        w.mul_(2.)
+        assert w._version == 1 and alias._version == 0
+        assert w._saved_storage_version()[-1] == version + 1
+        assert alias._saved_storage_version() == before
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            torch.autograd.grad(loss, x)
+
+    def test_data_write_invalidates_sibling_scalar_cache(self, device):
+        with torch.no_grad():
+            w = torch.tensor([3.], device=device)
+            w.sync()
+            reader = w.data
+            before = reader._saved_storage_version()
+            assert reader.item() == 3.
+            w.data.mul_(2.)
+            assert reader._saved_storage_version() == before
+            assert reader.item() == 6.
+
     def test_materialized_data_alias_shares_storage_without_pending_ops(self, device):
         x = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32, device=device, requires_grad=True)
         if hasattr(torch, "_torch_compat_install_context"):
