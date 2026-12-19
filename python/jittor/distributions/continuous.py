@@ -170,19 +170,16 @@ class Uniform(Distribution):
         return type(self)(lo_e, hi_e)
 
 class GammaDistribution(Distribution):
-    '''
-    For now only support gamma distribution.
-    '''
+    """Legacy shape/rate Gamma with callable statistics."""
     def __init__(self, concentration, rate):
-        import jittor as jt
-        from jittor import lgamma, igamma
+        self.batch_shape = _bshape(concentration, rate)
         self.concentration = concentration
         self.rate = rate
-        self.lgamma_alpha = lgamma.apply(jt.array([concentration,]))
+        self.lgamma_alpha = _lgamma(concentration)
 
-    def _sample_impl(self, shape):
+    def _sample_impl(self, sample_shape=None):
         from jittor.math_util.gamma import sample_gamma
-        return sample_gamma(self.concentration, shape) / self.rate
+        return sample_gamma(self.concentration, self._extended_shape(sample_shape)) / self.rate
 
     def cdf(self, value):
         import jittor as jt
@@ -194,8 +191,9 @@ class GammaDistribution(Distribution):
 
     def log_prob(self, value):
         import jittor as jt
+        from jittor.ops.numerical import _xlogy_safe
         return (self.concentration * jt.log(self.rate) +
-                (self.concentration - 1) * jt.log(value) -
+                _xlogy_safe(self.concentration - 1, value) -
                 self.rate * value - self.lgamma_alpha)
 
     def mean(self):
@@ -320,8 +318,10 @@ class Beta(Distribution):
         safe_denom = jt.ternary(denom > 0, denom, jt.ones_like(denom))
         interior = (a - 1.0) / safe_denom
         res = jt.full_like(interior, float("nan"))
-        res = jt.ternary((a > 1.0) & (b <= 1.0), jt.ones_like(interior), res)
-        res = jt.ternary((a <= 1.0) & (b > 1.0), jt.zeros_like(interior), res)
+        # A single singular endpoint is also a unique mode when the
+        # opposite concentration is exactly one.
+        res = jt.ternary((a > b) & (a >= 1.0), jt.ones_like(interior), res)
+        res = jt.ternary((b > a) & (b >= 1.0), jt.zeros_like(interior), res)
         return jt.ternary((a > 1.0) & (b > 1.0), interior, res)
 
     @property

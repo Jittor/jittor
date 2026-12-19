@@ -1,4 +1,4 @@
-"""Regression tests for native jittor.distributions correctness (#18522)."""
+"""Regression tests for native jittor.distributions correctness."""
 
 from contextlib import nullcontext
 import math
@@ -12,9 +12,12 @@ from jittor.distributions import (
     Bernoulli,
     Beta,
     Categorical,
+    Gamma,
     GammaDistribution,
     Geometric,
+    LogitRelaxedBernoulli,
     Normal,
+    OneHotCategorical,
 )
 
 
@@ -37,7 +40,7 @@ def _expect_location(var, device):
 
 
 @pytest.mark.parametrize("device", _devices())
-def test_18522_bernoulli_and_geometric_logits_zero_grad(device):
+def test_bernoulli_and_geometric_logits_zero_grad(device):
     with jt.flag_scope(use_cuda=1 if device == "cuda" else 0), _guard(device):
         xb = _to_device(jt.array([0.0, 0.0], dtype="float32"), device).start_grad()
         yb = _to_device(jt.array([0.0, 1.0], dtype="float32"), device)
@@ -53,14 +56,15 @@ def test_18522_bernoulli_and_geometric_logits_zero_grad(device):
 
 
 @pytest.mark.parametrize("device", _devices())
-def test_18522_gamma_distribution_sample_cdf_mode(device):
+def test_gamma_distribution_sample_cdf_mode(device):
     with jt.flag_scope(use_cuda=1 if device == "cuda" else 0), _guard(device):
-        jt.set_global_seed(123)
         for rate, expected_mean in ((2.0, 2.0), (4.0, 1.0), (1.0, 4.0)):
+            jt.set_global_seed(123)
             dist = GammaDistribution(4.0, rate)
-            samples = dist.sample((16000,))
+            samples = dist.sample((16384,))
             _expect_location(samples, device)
-            mean = float(samples.mean().numpy())
+            mean = samples.numpy().mean(dtype=np.float64)
+            assert dist.mean() == expected_mean
             assert abs(mean - expected_mean) < 0.1, (rate, mean, expected_mean)
 
         x = _to_device(jt.array([1.0], dtype="float32"), device)
@@ -84,21 +88,21 @@ def test_18522_gamma_distribution_sample_cdf_mode(device):
 
 
 @pytest.mark.parametrize("device", _devices())
-def test_18522_beta_mode_boundary_and_interior(device):
+def test_beta_mode_boundary_and_interior(device):
     with jt.flag_scope(use_cuda=1 if device == "cuda" else 0), _guard(device):
-        a = _to_device(jt.array([2.0, 1.0, 2.0, 0.5, 1.0, 2.0, 0.5], dtype="float32"), device)
-        b = _to_device(jt.array([1.0, 3.0, 2.0, 0.5, 1.0, 0.5, 2.0], dtype="float32"), device)
+        a = _to_device(jt.array([2.0, 1.0, 2.0, 0.5, 1.0, 2.0, 0.5, 1.0, 0.5], dtype="float32"), device)
+        b = _to_device(jt.array([1.0, 3.0, 2.0, 0.5, 1.0, 0.5, 2.0, 0.5, 1.0], dtype="float32"), device)
         mode = Beta(a, b).mode
         _expect_location(mode, device)
         vals = mode.numpy()
         np.testing.assert_allclose(vals[:3], [1.0, 0.0, 0.5], rtol=1e-6, atol=1e-6)
         assert np.isnan(vals[3])
         assert np.isnan(vals[4])
-        np.testing.assert_allclose(vals[5:], [1.0, 0.0], rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(vals[5:], [1.0, 0.0, 1.0, 0.0], rtol=1e-6, atol=1e-6)
 
 
 @pytest.mark.parametrize("device", _devices())
-def test_18522_categorical_mode_returns_index_var(device):
+def test_categorical_mode_returns_index_var(device):
     with jt.flag_scope(use_cuda=1 if device == "cuda" else 0), _guard(device):
         d1 = Categorical(probs=_to_device(jt.array([0.2, 0.7, 0.1], dtype="float32"), device))
         m1 = d1.mode
@@ -109,6 +113,14 @@ def test_18522_categorical_mode_returns_index_var(device):
         lp1 = d1.log_prob(m1)
         assert tuple(lp1.shape) == ()
         np.testing.assert_allclose(lp1.numpy(), math.log(0.7), rtol=1e-5, atol=1e-5)
+
+        single = Categorical(probs=_to_device(jt.array([[0.2, 0.8]]), device))
+        assert tuple(single.mode.shape) == (1,)
+        np.testing.assert_array_equal(single.mode.numpy(), [1])
+        lp = single.log_prob(single.mode)
+        _expect_location(lp, device)
+        assert tuple(lp.shape) == (1,)
+        np.testing.assert_allclose(lp.numpy(), [math.log(0.8)], atol=1e-6)
 
         d2 = Categorical(
             probs=_to_device(jt.array([[0.8, 0.2], [0.1, 0.9]], dtype="float32"), device)
@@ -126,7 +138,7 @@ def test_18522_categorical_mode_returns_index_var(device):
 
 
 @pytest.mark.parametrize("device", _devices())
-def test_18522_normal_broadcast_mean_variance_and_grad(device):
+def test_normal_broadcast_mean_variance_and_grad(device):
     with jt.flag_scope(use_cuda=1 if device == "cuda" else 0), _guard(device):
         mu1 = _to_device(jt.array([5.0], dtype="float32"), device).start_grad()
         sig1 = _to_device(jt.array([1.0, 2.0], dtype="float32"), device)
@@ -150,3 +162,114 @@ def test_18522_normal_broadcast_mean_variance_and_grad(device):
         d_scalar = Normal(2.0, 3.0)
         restored = pickle.loads(pickle.dumps(d_scalar))
         assert (restored.mu, restored.sigma, restored.batch_shape) == (2.0, 3.0, ())
+
+
+@pytest.mark.parametrize("device", _devices())
+def test_gamma_distribution_broadcast_parameters_and_gradients(device):
+    with jt.flag_scope(use_cuda=int(device == "cuda")), _guard(device):
+        jt.set_global_seed(123)
+        a = _to_device(jt.array([[1.0], [2.0]]), device).start_grad()
+        r = _to_device(jt.array([1.0, 2.0, 3.0]), device).start_grad()
+        dist = GammaDistribution(a, r)
+        assert dist.batch_shape == (2, 3)
+        for shape in ((), (4,), (2, 1)):
+            draw = dist.sample(shape)
+            _expect_location(draw, device)
+            assert tuple(draw.shape) == shape + dist.batch_shape
+            assert draw.is_stop_grad()
+        rates = np.arange(1., 4.)
+        np.testing.assert_allclose(dist.mode().numpy(), [[0., 0., 0.], 1 / rates])
+        np.testing.assert_allclose(dist.mean().numpy(), np.array([[1.], [2.]]) / rates)
+        np.testing.assert_allclose(dist.variance().numpy(), np.array([[1.], [2.]]) / rates**2)
+
+        lp = dist.log_prob(1.0)
+        _expect_location(lp, device)
+        np.testing.assert_allclose(lp.numpy(), np.array([[1.], [2.]]) * np.log(rates) - rates,
+                                   atol=1e-6)
+        da, dr = jt.grad(lp.sum(), [a, r])
+        _expect_location(da, device)
+        _expect_location(dr, device)
+        # digamma(1) = -Euler's constant, digamma(2) = 1 - Euler's constant.
+        expected = math.log(6.) + 3 * np.euler_gamma
+        np.testing.assert_allclose(da.numpy(), [[expected], [expected - 3]], atol=2e-6)
+        np.testing.assert_allclose(dr.numpy(), 3 / rates - 2, atol=1e-6)
+
+        cdf = dist.cdf(_to_device(jt.array([[[0.]], [[1.]]]), device))
+        _expect_location(cdf, device)
+        x = np.array([0., 1.])[:, None] * rates
+        ref = np.stack([1 - np.exp(-x), 1 - (1 + x) * np.exp(-x)], axis=1)
+        np.testing.assert_allclose(cdf.numpy(), ref, atol=1e-6)
+
+
+@pytest.mark.parametrize("device", _devices())
+def test_gamma_scalar_draw_and_density_at_zero(device):
+    with jt.flag_scope(use_cuda=int(device == "cuda")), _guard(device):
+        jt.set_global_seed(123)
+        for dist in (GammaDistribution(1., 2.), Gamma(1., 2.)):
+            draw = dist.sample()
+            _expect_location(draw, device)
+            assert tuple(draw.shape) == ()
+            assert draw.item() > 0
+            lp = dist.log_prob(0.)
+            _expect_location(lp, device)
+            assert tuple(lp.shape) == ()
+            np.testing.assert_allclose(lp.item(), math.log(2.), atol=1e-6)
+        cdf = GammaDistribution(_to_device(jt.array(1.), device), 2.).cdf(1.)
+        _expect_location(cdf, device)
+        assert tuple(cdf.shape) == ()
+        np.testing.assert_allclose(cdf.item(), 1 - math.exp(-2.), atol=1e-6)
+
+
+@pytest.mark.parametrize("device", _devices())
+def test_expanded_discrete_log_prob_preserves_extreme_logits(device):
+    with jt.flag_scope(use_cuda=int(device == "cuda")), _guard(device):
+        for cls, logits, value, expected, gradient in (
+            (Bernoulli, [100.], [0., 0.], -100., [-2.]),
+            (Categorical, [[100., -100.]], [1, 1], -200., [[-2., 2.]]),
+            (OneHotCategorical, [[100., -100.]], [[0., 1.], [0., 1.]], -200., [[-2., 2.]]),
+        ):
+            z = _to_device(jt.array(logits), device).start_grad()
+            dist = cls(logits=z).expand((2,))
+            lp = dist.log_prob(_to_device(jt.array(value), device))
+            _expect_location(lp, device)
+            assert tuple(lp.shape) == (2,)
+            np.testing.assert_allclose(lp.numpy(), [expected, expected], atol=1e-6)
+            grad = jt.grad(lp.sum(), z)
+            _expect_location(grad, device)
+            np.testing.assert_allclose(grad.numpy(), gradient, atol=1e-6)
+
+
+@pytest.mark.parametrize("device", _devices())
+def test_binary_probability_gradients_and_endpoints(device):
+    with jt.flag_scope(use_cuda=int(device == "cuda")), _guard(device):
+        for cls, values, expected in (
+            (Bernoulli, [0., 1.], [-2., 2.]),
+            (Geometric, [0., 2.], [2., -2.]),
+        ):
+            p = _to_device(jt.array([0.5, 0.5]), device).start_grad()
+            lp = cls(probs=p).log_prob(_to_device(jt.array(values), device))
+            grad = jt.grad(lp.sum(), p)
+            _expect_location(grad, device)
+            np.testing.assert_allclose(grad.numpy(), expected, atol=1e-6)
+
+        p = _to_device(jt.array([0., 1.]), device).start_grad()
+        lp = Bernoulli(probs=p).log_prob(1 - p.detach())
+        np.testing.assert_allclose(lp.numpy(), math.log(np.finfo(np.float32).eps), atol=2e-6)
+        np.testing.assert_array_equal(jt.grad(lp.sum(), p).numpy(), [0., 0.])
+        p = _to_device(jt.array([1., 1.]), device).start_grad()
+        lp = Geometric(probs=p).log_prob(_to_device(jt.array([0., 2.]), device))
+        np.testing.assert_array_equal(lp.numpy(), [0., -np.inf])
+        np.testing.assert_array_equal(jt.grad(lp.sum(), p).numpy(), [1., -np.inf])
+
+
+@pytest.mark.parametrize("device", _devices())
+def test_scalar_bernoulli_mode_and_relaxed_sampling(device):
+    with jt.flag_scope(use_cuda=int(device == "cuda")), _guard(device):
+        jt.set_global_seed(123)
+        for params in (dict(probs=0.5), dict(logits=0.)):
+            mode = Bernoulli(**params).mode
+            _expect_location(mode, device)
+            assert tuple(mode.shape) == () and math.isnan(mode.item())
+            sample = LogitRelaxedBernoulli(1., **params).rsample()
+            _expect_location(sample, device)
+            assert tuple(sample.shape) == () and math.isfinite(sample.item())

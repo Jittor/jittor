@@ -15,6 +15,13 @@ from ._utils import (_norm_sample_shape, simple_presum, _bshape, _full_shape,
                      _logsigmoid, _as_var, _lgamma)
 
 
+def _binary_logits(probs):
+    import jittor as jt
+    eps = float(jt.finfo(probs.dtype).eps)
+    p = jt.clamp(probs, min_v=eps, max_v=1.0 - eps)
+    return jt.log(p) - jt.log1p(-p)
+
+
 class OneHotCategorical(Distribution):
     has_enumerate_support = True
 
@@ -67,10 +74,7 @@ class OneHotCategorical(Distribution):
         return jt.nn.one_hot(idx.int64(), int(self.probs.shape[-1])).cast(self.probs.dtype)
 
     def expand(self, batch_shape, _instance=None):
-        batch_shape = tuple(batch_shape)
-        param_shape = batch_shape + (int(self._probs.shape[-1]),)
-        expanded_probs = self._probs.expand(param_shape) if hasattr(self._probs, "expand") else self._probs.broadcast(param_shape)
-        return type(self)(probs=expanded_probs)
+        return Categorical.expand(self, batch_shape, _instance)
 
 class Categorical(Distribution):
     has_enumerate_support = True
@@ -85,7 +89,8 @@ class Categorical(Distribution):
         # (log_softmax) so log_prob/entropy are correct. probs/logits are kept
         # differentiable (only the sampling helpers are detached) so policy-gradient
         # methods (PPO/RLHF) can backprop through log_prob/entropy.
-        if logits is not None:
+        self._from_logits = logits is not None
+        if self._from_logits:
             logits = nn.log_softmax(logits, dim=-1)
             probs = jt.exp(logits)
         else:
@@ -144,10 +149,10 @@ class Categorical(Distribution):
         return res[0] if isinstance(res, tuple) else res
 
     def expand(self, batch_shape, _instance=None):
-        batch_shape = tuple(batch_shape)
-        param_shape = batch_shape + (int(self._probs.shape[-1]),)
-        expanded_probs = self._probs.expand(param_shape) if hasattr(self._probs, "expand") else self._probs.broadcast(param_shape)
-        return type(self)(probs=expanded_probs)
+        shape = tuple(batch_shape) + (int(self._probs.shape[-1]),)
+        if self._from_logits:
+            return type(self)(logits=self._logits.expand(shape))
+        return type(self)(probs=self._probs.expand(shape))
 
 class Geometric(Distribution):
     def __init__(self, probs=None, logits=None, p=None):
@@ -164,10 +169,10 @@ class Geometric(Distribution):
             self._from_logits = False
             # assert range on python scalars only (batched Var probs allowed)
             if not isinstance(probs, jt.Var):
-                if not (0 < probs < 1):
-                    raise ValueError("Geometric probability probs must be between 0 and 1")
+                if not (0 < probs <= 1):
+                    raise ValueError("Geometric probability probs must be in (0, 1]")
             self.prob = probs
-            self.logits = -jt.safe_log(1. / probs - 1)
+            self.logits = _binary_logits(_as_var(probs))
         self.probs = self.prob
         # torch parity: batch_shape = broadcast(prob), event_shape = ()
         self.batch_shape = _bshape(self.prob)
@@ -190,7 +195,11 @@ class Geometric(Distribution):
         import jittor as jt
         if self._from_logits:
             return x * _logsigmoid(-self.logits) + _logsigmoid(self.logits)
-        return x*jt.safe_log(-self.prob+1)+jt.safe_log(self.prob)
+        # At p=1 the only possible outcome is zero. Mask before log1p
+        # so that neither the value nor its gradient evaluates 0 * inf.
+        p = _as_var(self.prob)
+        failures = jt.ternary((p == 1) & (x == 0), jt.zeros_like(p), p)
+        return x * jt.log1p(-failures) + jt.log(p)
 
     def entropy(self):
         import jittor as jt
@@ -208,15 +217,13 @@ class Bernoulli(Distribution):
         import jittor as jt
         if probs is None and logits is None:
             raise ValueError("Bernoulli requires probs or logits")
-        if logits is not None:
-            self._logits = logits
-            self._probs = jt.sigmoid(logits)
+        self._from_logits = logits is not None
+        if self._from_logits:
+            self._logits = _as_var(logits)
+            self._probs = jt.sigmoid(self._logits)
         else:
-            self._probs = probs
-            self._logits = jt.safe_log(probs) - jt.safe_log(1 - probs)
-        # torch parity: batch_shape = broadcast(params), event_shape = ().
-        # Compute from the RAW arg so a python scalar -> () (torch 0-d), not the
-        # (1,) that _as_var/jt.array forces (jittor has no 0-d Var).
+            self._probs = _as_var(probs)
+            self._logits = _binary_logits(self._probs)
         self.batch_shape = _bshape(logits if logits is not None else probs)
 
     @property
@@ -228,11 +235,9 @@ class Bernoulli(Distribution):
         return self._logits
 
     def expand(self, batch_shape, _instance=None):
-        import jittor as jt
-        batch_shape = tuple(batch_shape)
-        p = self._probs if isinstance(self._probs, jt.Var) else jt.array(self._probs)
-        expanded = p.expand(batch_shape) if hasattr(p, "expand") else p.broadcast(batch_shape)
-        return type(self)(probs=expanded)
+        if self._from_logits:
+            return type(self)(logits=self._logits.expand(tuple(batch_shape)))
+        return type(self)(probs=self._probs.expand(tuple(batch_shape)))
 
     def _sample_impl(self, sample_shape=None):
         # torch parity: sample_shape + batch_shape. Draw U of the FULL shape so
@@ -252,7 +257,9 @@ class Bernoulli(Distribution):
 
     @property
     def mode(self):
-        return (self.probs >= 0.5).float32()
+        import jittor as jt
+        p = self.probs
+        return jt.ternary(p == 0.5, jt.full_like(p, float("nan")), (p > 0.5).cast(p.dtype))
 
     @property
     def mean(self):
