@@ -18,6 +18,7 @@ from jittor.distributions import (
     LogitRelaxedBernoulli,
     Normal,
     OneHotCategorical,
+    kl_divergence,
 )
 
 
@@ -202,6 +203,31 @@ def test_gamma_distribution_broadcast_parameters_and_gradients(device):
 
 
 @pytest.mark.parametrize("device", _devices())
+def test_igamma_mixed_dtypes(device):
+    with jt.flag_scope(use_cuda=int(device == "cuda")), _guard(device):
+        for alpha_dtype, value_dtype, expected_dtype in (
+            ("float32", "int32", "float32"),
+            ("float64", "float32", "float64"),
+            ("float32", "float64", "float64"),
+        ):
+            alpha = _to_device(jt.array([1., 2.], dtype=alpha_dtype), device)
+            value = _to_device(jt.array([1, 1], dtype=value_dtype), device)
+            for result in (jt.igamma(alpha, value), GammaDistribution(alpha, 1).cdf(value)):
+                _expect_location(result, device)
+                assert str(result.dtype) == expected_dtype
+                expected = [1 - math.exp(-1), 1 - 2 * math.exp(-1)]
+                tolerance = 1e-12 if expected_dtype == "float64" else 1e-6
+                np.testing.assert_allclose(result.numpy(), expected, rtol=tolerance)
+
+        tiny = _to_device(jt.array(1e-50, dtype="float64"), device)
+        zero = _to_device(jt.array(0., dtype="float32"), device)
+        result = jt.igamma(tiny, zero)
+        _expect_location(result, device)
+        assert str(result.dtype) == "float64"
+        np.testing.assert_array_equal(result.numpy(), 0.)
+
+
+@pytest.mark.parametrize("device", _devices())
 def test_gamma_scalar_draw_and_density_at_zero(device):
     with jt.flag_scope(use_cuda=int(device == "cuda")), _guard(device):
         jt.set_global_seed(123)
@@ -260,6 +286,22 @@ def test_binary_probability_gradients_and_endpoints(device):
         lp = Geometric(probs=p).log_prob(_to_device(jt.array([0., 2.]), device))
         np.testing.assert_array_equal(lp.numpy(), [0., -np.inf])
         np.testing.assert_array_equal(jt.grad(lp.sum(), p).numpy(), [1., -np.inf])
+
+
+@pytest.mark.parametrize("device", _devices())
+def test_geometric_kl_endpoints(device):
+    with jt.flag_scope(use_cuda=int(device == "cuda")), _guard(device):
+        point = Geometric(probs=1.)
+        identity = kl_divergence(point, point)
+        _expect_location(identity, device)
+        np.testing.assert_array_equal(identity.numpy(), 0.)
+
+        source = Geometric(probs=_to_device(jt.array([1., 0.5, 1., 0.5]), device))
+        target = Geometric(probs=_to_device(jt.array([1., 1., 0.5, 0.25]), device))
+        result = kl_divergence(source, target)
+        _expect_location(result, device)
+        np.testing.assert_allclose(result.numpy(), [0., np.inf, math.log(2), math.log(4 / 3)],
+                                   rtol=1e-6)
 
 
 @pytest.mark.parametrize("device", _devices())

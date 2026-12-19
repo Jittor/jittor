@@ -182,12 +182,8 @@ class GammaDistribution(Distribution):
         return sample_gamma(self.concentration, self._extended_shape(sample_shape)) / self.rate
 
     def cdf(self, value):
-        import jittor as jt
         from jittor import igamma
-        scaled = self.rate * value
-        if not isinstance(scaled, jt.Var):
-            scaled = jt.array(scaled, dtype="float32")
-        return igamma(self.concentration, scaled)
+        return igamma(self.concentration, self.rate * value)
 
     def log_prob(self, value):
         import jittor as jt

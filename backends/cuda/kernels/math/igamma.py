@@ -3,7 +3,7 @@
 
 _IGAMMA_KERNEL = '''
 template <typename T, typename A>
-__global__ void igamma_kernel(const T* x, T* out, A alpha, int64_t count) {
+__global__ void igamma_kernel(const T* x, work_t* out, A alpha, int64_t count) {
     for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
          i < count; i += (int64_t)gridDim.x * blockDim.x) {
         out[i] = calc_igamma<work_t>(ALPHA_VALUE, x[i]);
@@ -14,6 +14,11 @@ __global__ void igamma_kernel(const T* x, T* out, A alpha, int64_t count) {
 
 def igamma(alpha, x, shared_header):
     import jittor as jt
+    use_double = any(str(getattr(arg, "dtype", None)) in ("float64", "torch.float64")
+                     for arg in (alpha, x))
+    dtype = "float64" if use_double else "float32"
+    if not isinstance(x, jt.Var):
+        x = jt.array(x, dtype=dtype)
     # Keep Python concentrations as launch parameters. Tensor concentrations
     # must stay on device, including a scalar shared by a whole sample batch.
     if isinstance(alpha, jt.Var):
@@ -36,7 +41,7 @@ def igamma(alpha, x, shared_header):
         alpha_arg = 'data["alpha"]'
         data = {"alpha": alpha}
 
-    work_type = "double" if str(x.dtype) == "float64" else "float"
+    work_type = "double" if use_double else "float"
     header = shared_header + f"\nusing work_t = {work_type};\n"
     cpu_header = "#include <cmath>\n#include <limits>\n#include <type_traits>\n" + header
     cpu_src = f'''
@@ -53,7 +58,7 @@ def igamma(alpha, x, shared_header):
         igamma_kernel<<<batch_size, 16>>>(in0_p, out0_p, {alpha_arg}, count);
     '''
     return jt.code(
-        x.shape, x.dtype, inputs,
+        x.shape, dtype, inputs,
         cpu_header=cpu_header, cpu_src=cpu_src,
         cuda_header=cuda_header, cuda_src=cuda_src,
         data=data,

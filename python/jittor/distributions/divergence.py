@@ -11,7 +11,8 @@
 
 import math
 from .continuous import Normal, Uniform
-from .discrete import Categorical, OneHotCategorical, Geometric, Bernoulli
+from .discrete import Categorical, OneHotCategorical, Geometric, Bernoulli, _masked_log_failure
+from ._utils import _as_var
 
 
 def kl_divergence(cur_dist, old_dist):
@@ -45,7 +46,13 @@ def kl_divergence(cur_dist, old_dist):
             return math.inf
         return res
     if isinstance(cur_dist, Geometric):
-        return -cur_dist.entropy() - jt.safe_log(-old_dist.prob+1) / cur_dist.prob - old_dist.logits
+        source, target = _as_var(cur_dist.probs), _as_var(old_dist.probs)
+        source_one, target_one = source == 1, target == 1
+        log_target = jt.log(target)
+        log_ratio = (_masked_log_failure(source, source_one) -
+                     _masked_log_failure(target, target_one))
+        divergence = jt.log(source) - log_target + (1 - source) / source * log_ratio
+        return jt.ternary(source_one, -log_target, jt.ternary(target_one, math.inf, divergence))
     if isinstance(cur_dist, Bernoulli):
         # KL(p||q) = p*log(p/q) + (1-p)*log((1-p)/(1-q))
         p, q = cur_dist.probs, old_dist.probs

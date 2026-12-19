@@ -22,6 +22,11 @@ def _binary_logits(probs):
     return jt.log(p) - jt.log1p(-p)
 
 
+def _masked_log_failure(probs, mask):
+    import jittor as jt
+    return jt.log1p(-jt.ternary(mask, jt.zeros_like(probs), probs))
+
+
 class OneHotCategorical(Distribution):
     has_enumerate_support = True
 
@@ -198,8 +203,7 @@ class Geometric(Distribution):
         # At p=1 the only possible outcome is zero. Mask before log1p
         # so that neither the value nor its gradient evaluates 0 * inf.
         p = _as_var(self.prob)
-        failures = jt.ternary((p == 1) & (x == 0), jt.zeros_like(p), p)
-        return x * jt.log1p(-failures) + jt.log(p)
+        return x * _masked_log_failure(p, (p == 1) & (x == 0)) + jt.log(p)
 
     def entropy(self):
         import jittor as jt
