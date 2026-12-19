@@ -6,8 +6,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        提问前请先查阅 [Jittor 文档](https://cg.cs.tsinghua.edu.cn/jittor/assets/docs/index.html) 和 [Jittor 论坛](https://discuss.jittor.cn/)。
-        Please check the docs and forum before asking.
+        提问前请先查阅 [Jittor 文档](https://cg.cs.tsinghua.edu.cn/jittor/assets/docs/index.html)。
+        Please check the documentation before asking.
 
   - type: textarea
     id: question
@@ -31,5 +31,5 @@ body:
     attributes:
       label: 确认 / Confirmation
       options:
-        - label: 我已经查阅过文档和论坛 / I have checked the docs and forum
+        - label: 我已经查阅过文档 / I have checked the documentation
           required: true

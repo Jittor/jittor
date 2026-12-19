@@ -51,11 +51,11 @@ ArrayOp::ArrayOp(ArrayArgs&& args) {
         ? output->placement.device.index : output->device_id;
     if (device_array && output->flag(VarFlags::_force_fuse))
         set_flag(OpFlags::_cuda, 1);
-    if (device_array && !save_mem && !use_pinned_host_memory()) {
+    if (device_array && !save_mem && !use_pinned_host_memory()
+            && !output->flag(VarFlags::_force_fuse)) {
         set_flag(OpFlags::_cpu, 0);
         set_flag(OpFlags::_cuda, 1);
-        if (!output->flag(VarFlags::_force_fuse)
-                && target_dev == cuda_dual_device_allocator.device()) {
+        if (target_dev == cuda_dual_device_allocator.device()) {
             // free prev allocation first
             event_queue.flush();
             // alloc new allocation
@@ -134,7 +134,7 @@ void ArrayOp::run() {
             allocation.~Allocation();
             new (&allocation) Allocation(move(dev_buf));
         }
-    } else if (flag(OpFlags::_cuda) && !flag(OpFlags::_cpu)
+    } else if (execution_backend() != BackendId::Cpu && !save_mem
             && allocation.allocator && !allocation.allocator->is_cuda()) {
         int device = output->placement.explicit_backend
             ? output->placement.device.index : output->device_id;

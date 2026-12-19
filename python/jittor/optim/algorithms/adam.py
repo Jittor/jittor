@@ -53,24 +53,46 @@ def _all_same_gpu_device(active):
 
 
 _all_same_cuda_device = _all_same_gpu_device
+_ACL_ADAMW_DT_F32 = jt.core.NanoString("float32")
+_ACL_ADAMW_DT_BF16 = jt.core.NanoString("bfloat16")
+_ACL_ADAMW_DT_F16 = jt.core.NanoString("float16")
 
 
 def _supports_acl_fused_adamw(active):
-    if not active or not _all_same_cuda_device(active):
+    if not active:
         return False
+    first = active[0][0]
+    var_cls = jt.Var
+    if not isinstance(first, var_cls):
+        return False
+    backend0 = dispatch_context(first).backend
+    if backend0 not in ("cuda", "acl"):
+        return False
+    pb0 = first.placement_backend
+    dev0 = first.device_id
+    eff0 = None
+    dt_f32 = _ACL_ADAMW_DT_F32
+    dt_bf16 = _ACL_ADAMW_DT_BF16
+    dt_f16 = _ACL_ADAMW_DT_F16
     for p, m, v, g, step_val in active:
-        if not (isinstance(p, jt.Var) and isinstance(m, jt.Var)
-                and isinstance(v, jt.Var) and isinstance(g, jt.Var)):
+        if (not isinstance(p, var_cls) or not isinstance(m, var_cls)
+                or not isinstance(v, var_cls) or not isinstance(g, var_cls)
+                or isinstance(step_val, var_cls)):
             return False
-        if isinstance(step_val, jt.Var):
-            return False
+        if (p.placement_backend != pb0 or p.device_id != dev0
+                or m.placement_backend != pb0 or m.device_id != dev0
+                or v.placement_backend != pb0 or v.device_id != dev0
+                or g.placement_backend != pb0 or g.device_id != dev0):
+            if eff0 is None:
+                eff0 = _effective_device(first)
+            for tensor in (p, m, v, g):
+                if (_effective_device(tensor) != eff0
+                        or dispatch_context(tensor).backend != backend0):
+                    return False
         if p.numel() <= 0:
             return False
-        dt = dtype_name(p.dtype)
-        if dt not in ("float16", "bfloat16", "float32"):
-            return False
-        if (dtype_name(m.dtype) != dt or dtype_name(v.dtype) != dt
-                or dtype_name(g.dtype) != dt):
+        dt = p.dtype
+        if (dt != dt_f32 and dt != dt_bf16 and dt != dt_f16) or m.dtype != dt or v.dtype != dt or g.dtype != dt:
             return False
         if not p._storage_is_contiguous():
             return False
@@ -96,9 +118,9 @@ def _acl_fused_adamw_updates(entries, lr, beta1, beta2, weight_decay, eps):
         # may also arrive as broadcast/strided views.
         updated = fused_adamw_acl(
             [item[1] for item in bucket],
-            [item[2].contiguous() for item in bucket],
-            [item[3].contiguous() for item in bucket],
-            [item[4].contiguous() for item in bucket],
+            [item[2] if item[2]._storage_is_contiguous() else item[2].contiguous() for item in bucket],
+            [item[3] if item[3]._storage_is_contiguous() else item[3].contiguous() for item in bucket],
+            [item[4] if item[4]._storage_is_contiguous() else item[4].contiguous() for item in bucket],
             step, lr, beta1, beta2, weight_decay, eps)
         for output_index, item in enumerate(bucket):
             results[item[0]] = tuple(
@@ -106,6 +128,7 @@ def _acl_fused_adamw_updates(entries, lr, beta1, beta2, weight_decay, eps):
     return results
 
 
+_acl_fused_adamw_updates._is_builtin_acl_fused_adamw = True
 register_kernel(
     "optim.adamw_fused",
     "acl",

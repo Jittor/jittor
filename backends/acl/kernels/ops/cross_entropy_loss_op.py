@@ -114,7 +114,7 @@ class CrossEntropyLossACL:
         outs = acl_emit(
             _sanitized_cross_entropy_program(ignore_val),
             [x, target],
-            [x.dtype, x.dtype, x.dtype, x.dtype, "int64", x.dtype, x.dtype],
+            [x.dtype, x.dtype, x.dtype, x.dtype, "int64", "float32", "float32"],
             [[rows], [rows, classes], [rows], [rows], [rows], [rows], [1]],
         )
         return outs[0], outs[5].stop_grad(), outs[6].stop_grad()

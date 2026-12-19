@@ -126,7 +126,7 @@ inline const void* binding_thread_token() {
 #endif
 }
 std::atomic<const void*> binding_thread{nullptr};
-std::atomic<bool> second_binding_thread{false};
+std::atomic<int> active_binding_threads{0};
 
 // Take the graph lock without holding the GIL while waiting for it: whoever
 // holds it may be another Python thread that needs the GIL to finish.
@@ -159,7 +159,8 @@ void wait_before_flag_set(const char* name) {
             || !strcmp(name, "auto_mixed_precision_level")
             || !strcmp(name, "node_order")
             || !strcmp(name, "auto_convert_64_to_32")
-            || !strcmp(name, "transpose_storage_view"))
+            || !strcmp(name, "transpose_storage_view")
+            || !strcmp(name, "auto_graph_replay"))
         return;
     async_exec_wait();
 }
@@ -199,7 +200,19 @@ PythonReleases& python_releases_state() {
 void note_caller_work() {
     auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now() - submitted_at).count();
-    caller_work_ns = caller_work_ns < 0 ? ns : (caller_work_ns * 3 + ns) / 4;
+    const int64 threshold = static_cast<int64>(async_min_caller_us) * 1000;
+    if (caller_work_ns < 0) {
+        caller_work_ns = ns;
+    } else if (threshold > 0 && ns >= threshold) {
+        // Fast-attack: one genuinely heavy batch immediately recovers from
+        // short tail/sampling syncs without waiting for 64 declined batches.
+        caller_work_ns = std::max((caller_work_ns + ns) / 2, threshold);
+    } else {
+        // Slow-decay: require several consecutive short batches before
+        // declining handover so an end-of-forward sync never starves the next
+        // multi-layer forward pass.
+        caller_work_ns = (caller_work_ns * 7 + ns) / 8;
+    }
 }
 
 // Adaptive spin-wait: check immediately without reading the clock, do a short
@@ -413,21 +426,24 @@ bool async_exec_placed() {
 #endif
 }
 
-GraphEntryScope::GraphEntryScope(bool may_release_gil) : outer(nullptr), locked(false) {
+GraphEntryScope::GraphEntryScope(bool may_release_gil)
+    : outer(nullptr), locked(false), counted_thread(false) {
     auto& tls = async_tls;
     outer = tls.top_scope;
     tls.top_scope = this;
     enter_launch_origin_entry(outer_origin_active, outer_origin);
-    // The worker reaches a binding only from the compiler's Python callbacks,
-    // in the middle of its own batch: not a second user.
-    const void* me = binding_thread_token();
-    const void* user = binding_thread.load(std::memory_order_relaxed);
-    if (PREDICT_BRANCH_NOT_TAKEN(user != me) && !tls.is_worker) {
-        if (!user && binding_thread.compare_exchange_strong(user, me)) {}
-        else if (binding_thread.load(std::memory_order_relaxed) != me)
-            second_binding_thread.store(true, std::memory_order_relaxed);
-    }
-    if ((!outer || outer == tls.suspended_at || !outer->locked)
+    // Track currently-active binding threads via Dekker seq_cst fence against
+    // async_exec_try_submit instead of a permanent one-way latch, so transient
+    // weight-loader threads (e.g. transformers from_pretrained ThreadPoolExecutor)
+    // do not permanently disable async execution once they finish.
+    if (!outer && !tls.is_worker) {
+        active_binding_threads.fetch_add(1, std::memory_order_seq_cst);
+        counted_thread = true;
+        if (async_exec_inflight.load(std::memory_order_seq_cst)) {
+            lock_graph(1, may_release_gil);
+            locked = true;
+        }
+    } else if ((outer == tls.suspended_at || !outer->locked)
             && async_exec_inflight.load(std::memory_order_acquire)) {
         // Taken -- by the worker, or by another Python thread that may need
         // the GIL to let go of it.
@@ -440,6 +456,8 @@ GraphEntryScope::~GraphEntryScope() {
     leave_launch_origin_entry(outer_origin_active, outer_origin);
     if (locked) graph_mutation_mutex().unlock();
     async_tls.top_scope = outer;
+    if (counted_thread)
+        active_binding_threads.fetch_sub(1, std::memory_order_release);
 }
 
 GraphLockSuspend::GraphLockSuspend()
@@ -460,7 +478,7 @@ GraphLockSuspend::~GraphLockSuspend() {
 bool on_async_worker() { return async_tls.is_worker; }
 
 bool async_exec_single_thread() {
-    return !second_binding_thread.load(std::memory_order_relaxed);
+    return active_binding_threads.load(std::memory_order_acquire) <= 1;
 }
 
 int64 async_exec_batches() { return batches_run.load(std::memory_order_relaxed); }
@@ -473,7 +491,7 @@ bool async_exec_handover_pays() {
         declines_since_probe = 0;
         return true;
     }
-    if (++declines_since_probe >= 64) {
+    if (++declines_since_probe >= 8) {
         declines_since_probe = 0;
         return true;
     }
@@ -504,20 +522,34 @@ void async_exec_run_python_releases() {
     for (auto& release : taken) release();
 }
 
-void async_exec_submit(std::function<void()>&& job) {
-    submitted_at = std::chrono::steady_clock::now();
-    unmeasured_submission.store(true, std::memory_order_release);
-    bool need_wake;
+bool async_exec_try_submit(std::function<void()>&& job) {
+    bool need_wake = false;
     {
         std::lock_guard<std::mutex> lock(worker->mutex);
+        // Dekker seq_cst publish of inflight before checking active binding
+        // threads guarantees no second thread can enter a binding unlocked
+        // concurrently with this handover.
+        async_exec_inflight.store(1, std::memory_order_seq_cst);
+        if (active_binding_threads.load(std::memory_order_seq_cst) > 1) {
+            async_exec_inflight.store(0, std::memory_order_release);
+            return false;
+        }
+        submitted_at = std::chrono::steady_clock::now();
+        unmeasured_submission.store(true, std::memory_order_release);
         worker->pending = std::move(job);
         worker->pending_node_order = construction_node_order();
         worker->ready = true;
         job_posted.store(true, std::memory_order_release);
-        async_exec_inflight.store(1, std::memory_order_release);
         need_wake = worker->worker_sleeping;
     }
     if (need_wake) worker->wake.notify_one();
+    return true;
+}
+
+void async_exec_submit(std::function<void()>&& job) {
+    if (!async_exec_try_submit(std::move(job))) {
+        job();
+    }
 }
 
 void async_exec_wait() {

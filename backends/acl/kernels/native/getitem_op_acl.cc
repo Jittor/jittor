@@ -28,6 +28,13 @@
 #include "utils/str_utils.h"
 #include "aclnn/aclnn.h"
 #include "getitem_op_acl.h"
+#include "acl_runtime.h"
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
 
 namespace jittor
 {
@@ -72,6 +79,199 @@ namespace jittor
         launch(ret, aclnnGatherV2, true);
     }
 
+    namespace
+    {
+        static uint16_t f32_to_bf16_bits(float v)
+        {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &v, sizeof(bits));
+            if ((bits & 0x7fffffffu) > 0x7f800000u)
+                return static_cast<uint16_t>((bits >> 16) | 0x0040u);
+            uint32_t lsb = (bits >> 16) & 1u;
+            bits += 0x7fffu + lsb;
+            return static_cast<uint16_t>(bits >> 16);
+        }
+
+        static uint16_t f32_to_f16_bits(float v)
+        {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &v, sizeof(bits));
+            uint32_t sign = (bits >> 16) & 0x8000u;
+            int32_t exp = static_cast<int32_t>((bits >> 23) & 0xffu) - 127 + 15;
+            uint32_t mant = bits & 0x7fffffu;
+            if (((bits >> 23) & 0xffu) == 0xffu)
+                return static_cast<uint16_t>(sign | 0x7c00u | (mant ? 0x0200u : 0u));
+            if (exp <= 0)
+            {
+                if (exp < -10) return static_cast<uint16_t>(sign);
+                mant = (mant | 0x800000u) >> (1 - exp);
+                return static_cast<uint16_t>(sign | ((mant + 0x1000u) >> 13));
+            }
+            if (exp >= 31) return static_cast<uint16_t>(sign | 0x7c00u);
+            uint32_t round_bit = (mant >> 12) & 1u;
+            uint32_t sticky = (mant & 0xfffu) != 0 ? 1u : 0u;
+            uint32_t m10 = (mant >> 13);
+            if (round_bit && (sticky || (m10 & 1u)))
+            {
+                ++m10;
+                if (m10 == 0x400u) { m10 = 0; ++exp; }
+                if (exp >= 31) return static_cast<uint16_t>(sign | 0x7c00u);
+            }
+            return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | m10);
+        }
+
+        template <typename T, aclDataType DType>
+        struct ZeroPadScalarHolder
+        {
+            T v = T{};
+            aclScalar *s = aclCreateScalar(&v, DType);
+            ~ZeroPadScalarHolder()
+            {
+                if (s && acl_backend_is_alive()) aclDestroyScalar(s);
+            }
+        };
+
+        struct PadScalarCache
+        {
+            std::mutex mu;
+            std::unordered_map<uint64_t, aclScalar *> cache;
+            std::vector<aclScalar *> overflow;
+            ~PadScalarCache()
+            {
+                if (!acl_backend_is_alive()) return;
+                for (auto &kv : cache)
+                    if (kv.second) aclDestroyScalar(kv.second);
+                for (aclScalar *s : overflow)
+                    if (s) aclDestroyScalar(s);
+            }
+            aclScalar *get(aclDataType dt, const void *bytes, size_t nbytes)
+            {
+                uint64_t key = static_cast<uint64_t>(dt) * 1099511628211ull;
+                uint64_t raw = 0;
+                std::memcpy(&raw, bytes, nbytes);
+                key ^= raw + 0x9e3779b97f4a7c15ull;
+                std::lock_guard<std::mutex> lock(mu);
+                auto it = cache.find(key);
+                if (it != cache.end()) return it->second;
+                aclScalar *s = aclCreateScalar(const_cast<void *>(bytes), dt);
+                if (cache.size() < 256) cache.emplace(key, s);
+                else if (s) overflow.push_back(s);
+                return s;
+            }
+        };
+
+        static PadScalarCache &pad_scalar_cache()
+        {
+            static PadScalarCache inst;
+            return inst;
+        }
+    }
+
+    ConstantPadNdOpRunner::ConstantPadNdOpRunner() : BaseOpRunner("ConstantPadNd")
+    {
+    }
+
+    void ConstantPadNdOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        std::unique_ptr<aclIntArray, decltype(&aclDestroyIntArray)> pad_arr(
+            aclCreateIntArray(pads.data(), pads.size()), aclDestroyIntArray);
+        if (!pad_arr) LOGf << name << ": aclCreateIntArray failed";
+
+        const NanoString dt = in_[0]->dtype();
+        if (dt == ns_bfloat16)
+        {
+            uint16_t bf_bits = (value == 0.0) ? 0u : f32_to_bf16_bits(static_cast<float>(value));
+            aclScalar *scalar = nullptr;
+            if (bf_bits == 0u)
+            {
+                static ZeroPadScalarHolder<uint16_t, ACL_BF16> zero_bf16;
+                scalar = zero_bf16.s;
+            }
+            else
+            {
+                scalar = pad_scalar_cache().get(ACL_BF16, &bf_bits, sizeof(bf_bits));
+            }
+            ret = aclnnConstantPadNdGetWorkspaceSize(
+                inputTensors[0], pad_arr.get(), scalar, outputTensors[0],
+                &workspaceSize, &executor);
+            launch(ret, aclnnConstantPadNd, true);
+            return;
+        }
+        if (dt == ns_bool)
+        {
+            uint8_t v8 = (value != 0.0) ? 1u : 0u;
+            aclScalar *scalar = pad_scalar_cache().get(ACL_UINT8, &v8, sizeof(v8));
+            ScopedRecycledTensor src_u8{&scratch->descriptors, nullptr};
+            ScopedRecycledTensor dst_u8{&scratch->descriptors, nullptr};
+            auto r0 = AcquireAclTensor(
+                scratch->descriptors, inputShapes[0], in_[0]->mem_ptr, in_[0]->size,
+                ACL_UINT8, &src_u8.tensor, false, in_[0]);
+            auto r1 = AcquireAclTensor(
+                scratch->descriptors, outputShapes[0], out_[0]->mem_ptr, out_[0]->size,
+                ACL_UINT8, &dst_u8.tensor, false, out_[0]);
+            if (r0 != ACL_SUCCESS || r1 != ACL_SUCCESS)
+                LOGf << name << ": ConstantPadNd bool/uint8 tensor creation failed";
+            ret = aclnnConstantPadNdGetWorkspaceSize(
+                src_u8.tensor, pad_arr.get(), scalar, dst_u8.tensor,
+                &workspaceSize, &executor);
+            launch(ret, aclnnConstantPadNd, true);
+            return;
+        }
+
+        aclScalar *scalar = nullptr;
+        if (dt == ns_float32)
+        {
+            float vf = static_cast<float>(value);
+            if (vf == 0.0f)
+            {
+                static ZeroPadScalarHolder<float, ACL_FLOAT> zero_f32;
+                scalar = zero_f32.s;
+            }
+            else
+            {
+                scalar = pad_scalar_cache().get(ACL_FLOAT, &vf, sizeof(vf));
+            }
+        }
+        else if (dt == ns_float16)
+        {
+            uint16_t f16 = (value == 0.0) ? 0u : f32_to_f16_bits(static_cast<float>(value));
+            if (f16 == 0u)
+            {
+                static ZeroPadScalarHolder<uint16_t, ACL_FLOAT16> zero_f16;
+                scalar = zero_f16.s;
+            }
+            else
+            {
+                scalar = pad_scalar_cache().get(ACL_FLOAT16, &f16, sizeof(f16));
+            }
+        }
+        else if (dt == ns_int32)
+        {
+            int32_t vi = static_cast<int32_t>(value);
+            scalar = pad_scalar_cache().get(ACL_INT32, &vi, sizeof(vi));
+        }
+        else if (dt == ns_int64)
+        {
+            int64_t vl = static_cast<int64_t>(value);
+            scalar = pad_scalar_cache().get(ACL_INT64, &vl, sizeof(vl));
+        }
+        else if (dt == ns_uint8)
+        {
+            uint8_t vu = static_cast<uint8_t>(value);
+            scalar = pad_scalar_cache().get(ACL_UINT8, &vu, sizeof(vu));
+        }
+        else
+        {
+            LOGf << name << ": unsupported ConstantPadNd dtype " << dt;
+        }
+
+        ret = aclnnConstantPadNdGetWorkspaceSize(
+            inputTensors[0], pad_arr.get(), scalar, outputTensors[0],
+            &workspaceSize, &executor);
+        launch(ret, aclnnConstantPadNd, true);
+        return;
+    }
+
     SliceV2OpRunner::SliceV2OpRunner() : BaseOpRunner("SliceV2")
     {
     }
@@ -104,14 +304,14 @@ namespace jittor
         // dependency, so it could be ordered after this accumulate or reuse a
         // stale buffer -> wrong, run-order-dependent gradients.
         auto input_num = in_.size();
-        aclrtMemsetAsync(out_[0]->mem_ptr, out_[0]->size, 0, out_[0]->size, aclstream);
+        zeroOutput(0);
         std::vector<aclTensor *> indexTensorList = {};
         for (int i = 1; i < input_num; i++)
         {
             indexTensorList.push_back(inputTensors[i]);
         }
         auto indexTensorListInput = aclCreateTensorList(&indexTensorList[0], input_num - 1);
-        ret = aclnnIndexPutImplGetWorkspaceSize(outputTensors[0], indexTensorListInput, inputTensors[0], true, true, &workspaceSize, &executor);
+        ret = aclnnIndexPutImplGetWorkspaceSize(outputTensors[0], indexTensorListInput, inputTensors[0], accumulate, true, &workspaceSize, &executor);
 
         launch(ret, aclnnIndexPutImpl, true);
 
@@ -122,13 +322,151 @@ namespace jittor
     {
     }
 
+    SpatialPadOpRunner::SpatialPadOpRunner() : BaseOpRunner("ReflectionPad2d")
+    {
+        use_nchw = false;
+    }
+
+    void SpatialPadOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        auto attr = dynamic_cast<SpatialPadAttr *>(op_attr.get());
+        USER_CHECK(attr != nullptr) << "SpatialPad requires SpatialPadAttr";
+        std::unique_ptr<aclIntArray, decltype(&aclDestroyIntArray)> pad_arr(
+            aclCreateIntArray(attr->padding.data(), attr->padding.size()),
+            aclDestroyIntArray);
+        if (!pad_arr) LOGf << name << ": aclCreateIntArray failed";
+        if (attr->mode == 0)
+        {
+            if (attr->dims == 1)
+            {
+                ret = aclnnReflectionPad1dGetWorkspaceSize(
+                    inputTensors[0], pad_arr.get(), outputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnReflectionPad1d, true);
+            }
+            else if (attr->dims == 2)
+            {
+                ret = aclnnReflectionPad2dGetWorkspaceSize(
+                    inputTensors[0], pad_arr.get(), outputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnReflectionPad2d, true);
+            }
+            else
+            {
+                ret = aclnnReflectionPad3dGetWorkspaceSize(
+                    inputTensors[0], pad_arr.get(), outputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnReflectionPad3d, true);
+            }
+        }
+        else if (attr->mode == 1)
+        {
+            if (attr->dims == 1)
+            {
+                ret = aclnnReplicationPad1dGetWorkspaceSize(
+                    inputTensors[0], pad_arr.get(), outputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnReplicationPad1d, true);
+            }
+            else if (attr->dims == 2)
+            {
+                ret = aclnnReplicationPad2dGetWorkspaceSize(
+                    inputTensors[0], pad_arr.get(), outputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnReplicationPad2d, true);
+            }
+            else
+            {
+                ret = aclnnReplicationPad3dGetWorkspaceSize(
+                    inputTensors[0], pad_arr.get(), outputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnReplicationPad3d, true);
+            }
+        }
+        else
+        {
+            if (attr->dims == 2)
+            {
+                ret = aclnnCircularPad2dGetWorkspaceSize(
+                    inputTensors[0], pad_arr.get(), outputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnCircularPad2d, true);
+            }
+            else
+            {
+                ret = aclnnCircularPad3dGetWorkspaceSize(
+                    inputTensors[0], pad_arr.get(), outputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnCircularPad3d, true);
+            }
+        }
+    }
+
+    SpatialPadBackwardOpRunner::SpatialPadBackwardOpRunner()
+        : BaseOpRunner("ReflectionPad3dBackward")
+    {
+        use_nchw = false;
+    }
+
+    void SpatialPadBackwardOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        auto attr = dynamic_cast<SpatialPadAttr *>(op_attr.get());
+        USER_CHECK(attr != nullptr) << "SpatialPadBackward requires SpatialPadAttr";
+        std::unique_ptr<aclIntArray, decltype(&aclDestroyIntArray)> pad_arr(
+            aclCreateIntArray(attr->padding.data(), attr->padding.size()),
+            aclDestroyIntArray);
+        if (!pad_arr) LOGf << name << ": aclCreateIntArray failed";
+        if (attr->mode == 0)
+        {
+            if (attr->dims == 1)
+            {
+                ret = aclnnReflectionPad1dBackwardGetWorkspaceSize(
+                    inputTensors[0], inputTensors[1], pad_arr.get(),
+                    outputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnReflectionPad1dBackward, true);
+            }
+            else
+            {
+                ret = aclnnReflectionPad3dBackwardGetWorkspaceSize(
+                    inputTensors[0], inputTensors[1], pad_arr.get(),
+                    outputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnReflectionPad3dBackward, true);
+            }
+        }
+        else if (attr->mode == 1)
+        {
+            if (attr->dims == 1)
+            {
+                ret = aclnnReplicationPad1dBackwardGetWorkspaceSize(
+                    inputTensors[0], inputTensors[1], pad_arr.get(),
+                    outputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnReplicationPad1dBackward, true);
+            }
+            else
+            {
+                ret = aclnnReplicationPad3dBackwardGetWorkspaceSize(
+                    inputTensors[0], inputTensors[1], pad_arr.get(),
+                    outputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnReplicationPad3dBackward, true);
+            }
+        }
+        else
+        {
+            if (attr->dims == 2)
+            {
+                ret = aclnnCircularPad2dBackwardGetWorkspaceSize(
+                    inputTensors[0], inputTensors[1], pad_arr.get(),
+                    outputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnCircularPad2dBackward, true);
+            }
+            else
+            {
+                ret = aclnnCircularPad3dBackwardGetWorkspaceSize(
+                    inputTensors[0], inputTensors[1], pad_arr.get(),
+                    outputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnCircularPad3dBackward, true);
+            }
+        }
+    }
+
     void StridedSliceAssignV2OpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
         auto attr = dynamic_cast<StrideAttr *>(op_attr.get());
         if (jt_name == "stridedsliceassignv2_grad")
         {
-            ret = aclrtMemsetAsync(out_[0]->mem_ptr, out_[0]->size, 0, out_[0]->size, aclstream);
-            if (ret != ACL_SUCCESS) LOGf << name << ": aclrtMemsetAsync failed. ERROR:" << ret;
+            zeroOutput(0);
         }
         else
         {
@@ -146,13 +484,98 @@ namespace jittor
                 if (ret != ACL_SUCCESS) LOGf << name << ": base copy failed. ERROR:" << ret;
             }
         }
+        // Fast path: aclnnStridedSliceAssignV2 runs at ~2.6 GB/s on 910B3 for
+        // common slice backwards (e.g. qkv[:, :, 0]). For positive-step slices
+        // whose target shape matches inputShapes[0], describe the destination
+        // slice as a strided aclTensor view over out_[0] and use aclnnInplaceCopy
+        // (>500 GB/s). Negative steps / broadcast writes fall back below.
+        const size_t rank = outputShapes[0].size();
+        bool can_strided_copy =
+            out_[0]->is_contiguous()
+            && in_[0]->dtype() == out_[0]->dtype()
+            && !out_[0]->dtype().is_complex()
+            && rank >= 1 && rank <= 8
+            && inputShapes[0].size() == rank;
+        vector<int64_t> view_shape;
+        vector<int64_t> view_strides;
+        int64_t view_offset = 0;
+        if (can_strided_copy)
+        {
+            view_shape = outputShapes[0];
+            vector<int64_t> out_strides(rank, 1);
+            for (int i = static_cast<int>(rank) - 2; i >= 0; --i)
+                out_strides[i] = out_strides[i + 1] * outputShapes[0][i + 1];
+            view_strides = out_strides;
+            vector<bool> seen_axis(rank, false);
+            for (size_t k = 0; k < attr->axes.size(); ++k)
+            {
+                int64_t ax = attr->axes[k];
+                if (ax < 0) ax += static_cast<int64_t>(rank);
+                int64_t step = attr->steps[k];
+                if (ax < 0 || ax >= static_cast<int64_t>(rank) || seen_axis[ax] || step <= 0)
+                {
+                    can_strided_copy = false;
+                    break;
+                }
+                seen_axis[ax] = true;
+                int64_t dim_sz = outputShapes[0][ax];
+                int64_t b = attr->begins[k];
+                if (b < 0) b += dim_sz;
+                if (b < 0) b = 0;
+                if (b > dim_sz) b = dim_sz;
+                int64_t e = attr->ends[k];
+                if (e < 0) e += dim_sz;
+                if (e < 0) e = 0;
+                if (e > dim_sz) e = dim_sz;
+                int64_t len = (e > b) ? (1 + (e - b - 1) / step) : 0;
+                view_offset += b * out_strides[ax];
+                view_shape[ax] = len;
+                view_strides[ax] = out_strides[ax] * step;
+            }
+            if (can_strided_copy && view_shape != inputShapes[0])
+                can_strided_copy = false;
+        }
+        if (can_strided_copy)
+        {
+            if (in_[0]->num == 0)
+                return;
+            int64_t storage_len = out_[0]->num;
+            aclTensor *dst_view = aclCreateTensor(
+                view_shape.data(), rank, get_dtype(out_[0]->dtype()),
+                view_strides.data(), view_offset, aclFormat::ACL_FORMAT_ND,
+                &storage_len, 1, out_[0]->mem_ptr);
+            if (dst_view)
+            {
+                ret = aclnnInplaceCopyGetWorkspaceSize(
+                    dst_view, inputTensors[0], &workspaceSize, &executor);
+                try {
+                    launch(ret, aclnnInplaceCopy, true);
+                } catch (...) {
+                    aclDestroyTensor(dst_view);
+                    throw;
+                }
+                aclDestroyTensor(dst_view);
+                return;
+            }
+        }
         auto begins = aclCreateIntArray(attr->begins.data(), attr->begins.size());
         auto ends = aclCreateIntArray(attr->ends.data(), attr->ends.size());
         auto steps = aclCreateIntArray(attr->steps.data(), attr->steps.size());
         auto axes = aclCreateIntArray(attr->axes.data(), attr->axes.size());
         ret = aclnnStridedSliceAssignV2GetWorkspaceSize(outputTensors[0], inputTensors[0], begins, ends, steps, axes, &workspaceSize, &executor);
-
-        launch(ret, aclnnStridedSliceAssignV2, true);
+        try {
+            launch(ret, aclnnStridedSliceAssignV2, true);
+        } catch (...) {
+            if (begins) aclDestroyIntArray(begins);
+            if (ends) aclDestroyIntArray(ends);
+            if (steps) aclDestroyIntArray(steps);
+            if (axes) aclDestroyIntArray(axes);
+            throw;
+        }
+        if (begins) aclDestroyIntArray(begins);
+        if (ends) aclDestroyIntArray(ends);
+        if (steps) aclDestroyIntArray(steps);
+        if (axes) aclDestroyIntArray(axes);
 
         return;
     }

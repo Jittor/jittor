@@ -78,6 +78,14 @@ static inline bool is_power_of_two_or_zero(uint64 x) {
     return (x & (x - 1)) == 0;
 }
 
+static void check_copy_layout(const Var* dst, const Var* src) {
+    USER_CHECK(src->is_contiguous() && dst->is_contiguous())
+        << "cuda_launch: initialization requires contiguous storage";
+    USER_CHECK(src->shape == dst->shape && src->dtype() == dst->dtype()
+            && src->size == dst->size && dst->size >= 0)
+        << "cuda_launch: initialization requires matching shape and dtype";
+}
+
 } // namespace
 
 void CudaLaunchOp::parse_and_validate(const vector<uint64>& launch_config,
@@ -152,6 +160,8 @@ void CudaLaunchOp::parse_and_validate(const vector<uint64>& launch_config,
                 USER_CHECK(dst >= 0 && (size_t)dst < write_buffers.size()
                         && src >= 0 && (size_t)src < read_buffers.size())
                     << "cuda_launch: copy pair index out of range";
+                Var* out = write_buffers[dst];
+                check_copy_layout(out->share_src ? out->share_src : out, read_buffers[src]);
                 copy_dst_outs.push_back(dst);
                 copy_src_ins.push_back(src);
             }
@@ -305,8 +315,18 @@ void CudaLaunchOp::run() {
     for (size_t i = 0; i < copy_dst_outs.size(); ++i) {
         Var* dst = write_buffers[copy_dst_outs[i]];
         Var* src = read_buffers[copy_src_ins[i]];
-        if (dst->size)
-            backend_copy_async(dst->mem_ptr, device, src->mem_ptr, device, dst->size, stream);
+        check_copy_layout(dst, src);
+        if (!dst->size) continue;
+        for (const Var* v : {src, dst}) {
+            // Imported storage may only describe the span from mem_ptr.
+            // For shared allocations, capacity includes the view offset.
+            const int64 capacity = v->storage_capacity_bytes;
+            USER_CHECK(v->mem_ptr && v->storage_span_bytes() >= dst->size
+                    && (capacity < 0 || (capacity >= dst->size
+                        && v->storage_offset_bytes <= static_cast<size_t>(capacity - dst->size))))
+                << "cuda_launch: initialization exceeds available storage";
+        }
+        backend_copy_async(dst->mem_ptr, device, src->mem_ptr, device, dst->size, stream);
     }
 
     if (gx == 0 || gy == 0 || gz == 0) return;

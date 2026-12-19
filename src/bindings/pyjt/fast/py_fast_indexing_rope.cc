@@ -698,6 +698,7 @@ Var* without_clones(Var* var) {
     static const OpId clone = get_op_id("clone");
     while (auto* op = pending_producer(var)) {
         if (!op->is_op(clone) || op->_inputs.empty()) break;
+        if (!runtime_flag_no_grad() && op->is_stop_grad()) break;
         var = op->input(0);
     }
     return var;
@@ -710,6 +711,7 @@ Var* rope_factor_source(Var* factor, Var* source) {
         if (!op || op->_inputs.empty())
             break;
         if (op->is_op(clone)) {
+            if (!runtime_flag_no_grad() && op->is_stop_grad()) break;
             factor = op->input(0);
             continue;
         }
@@ -760,24 +762,121 @@ Var* matching_rotate_half_source(Var* negative, Var* positive, int64 dim) {
     Var* lower = without_clones(positive);
     Op* upper_slice = pending_producer(upper);
     Op* lower_slice = pending_producer(lower);
-    if (!upper_slice || !lower_slice || !upper_slice->is_op(op_ids::getitem())
-            || !lower_slice->is_op(op_ids::getitem()) || upper_slice->_inputs.empty()
-            || lower_slice->_inputs.empty())
+    if (!upper_slice || !lower_slice || upper_slice->_inputs.empty() || lower_slice->_inputs.empty())
         return nullptr;
-    Var* source = lower_slice->input(0);
-    if (source != upper_slice->input(0) || source->shape.size() != rank
-            || source->shape[dim] != 2 * half || source->storage_stride(dim) != 1)
-        return nullptr;
-    for (int axis = 0; axis < rank; ++axis) {
-        if (axis != dim && source->shape[axis] != negative->shape[axis]) return nullptr;
-        const auto stride = source->storage_stride(axis);
-        if (lower->storage_stride(axis) != stride || upper->storage_stride(axis) != stride)
+    auto grad_chain_broken = [&](Var* src) -> bool {
+        if (runtime_flag_no_grad() || src->is_stop_grad())
+            return false;
+        return negative->is_stop_grad() || positive->is_stop_grad()
+            || negation->is_stop_grad() || upper->is_stop_grad() || lower->is_stop_grad()
+            || upper_slice->is_stop_grad() || lower_slice->is_stop_grad();
+    };
+    if (upper_slice->is_op(op_ids::getitem()) && lower_slice->is_op(op_ids::getitem())) {
+        Var* source = lower_slice->input(0);
+        if (source != upper_slice->input(0) || source->shape.size() != rank
+                || source->shape[dim] != 2 * half || source->storage_stride(dim) != 1)
             return nullptr;
+        if (grad_chain_broken(source))
+            return nullptr;
+        for (int axis = 0; axis < rank; ++axis) {
+            if (axis != dim && source->shape[axis] != negative->shape[axis]) return nullptr;
+            const auto stride = source->storage_stride(axis);
+            if (lower->storage_stride(axis) != stride || upper->storage_stride(axis) != stride)
+                return nullptr;
+        }
+        const auto offset = source->storage_offset_bytes;
+        if (lower->storage_offset_bytes != offset || upper->storage_offset_bytes != offset + half * source->dsize())
+            return nullptr;
+        return source;
     }
-    const auto offset = source->storage_offset_bytes;
-    if (lower->storage_offset_bytes != offset || upper->storage_offset_bytes != offset + half * source->dsize())
-        return nullptr;
-    return source;
+    if (upper_slice->is_op(op_ids::code()) && lower_slice->is_op(op_ids::code())) {
+        auto* upper_code = static_cast<CodeOp*>(upper_slice);
+        auto* lower_code = static_cast<CodeOp*>(lower_slice);
+        if (upper_code->backend != "acl" || lower_code->backend != "acl")
+            return nullptr;
+        static const OpId clone_id = get_op_id("clone");
+        static const OpId contiguous_id = get_op_id("contiguous");
+        auto unwrap_copy = [&](Var* v) -> Var* {
+            while (auto* op = pending_producer(v)) {
+                if ((!op->is_op(clone_id) && !op->is_op(contiguous_id)) || op->_inputs.empty())
+                    break;
+                if (!runtime_flag_no_grad() && op->is_stop_grad())
+                    break;
+                v = op->input(0);
+            }
+            return v;
+        };
+        Var* source = unwrap_copy(lower_code->input(0));
+        if (source != unwrap_copy(upper_code->input(0)) || source->shape.size() != rank
+                || source->shape[dim] != 2 * half)
+            return nullptr;
+        if (grad_chain_broken(source))
+            return nullptr;
+        if (!runtime_flag_no_grad() && !source->is_stop_grad()
+                && (lower_code->input(0)->is_stop_grad() || upper_code->input(0)->is_stop_grad()))
+            return nullptr;
+        for (int axis = 0; axis < rank - 1; ++axis) {
+            if (source->shape[axis] != negative->shape[axis]) return nullptr;
+        }
+        auto check_acl_slice = [&](const DataMap& d, int64 last_begin, int64 last_end) -> bool {
+            auto eq = [&](const char* k, double expected) -> bool {
+                auto it = d.find(k);
+                return it != d.end() && it->second == expected;
+            };
+            if (!eq("acl_payload.SliceV2_op.op.536c6963655632", 1.0)
+                    || !eq("acl_payload.SliceV2_op.fields", 4.0)
+                    || !eq("acl_payload.SliceV2_op.field.0.name.61786573", 3.0)
+                    || !eq("acl_payload.SliceV2_op.field.0.length", 4.0)
+                    || !eq("acl_payload.SliceV2_op.field.1.name.626567696e73", 3.0)
+                    || !eq("acl_payload.SliceV2_op.field.1.length", 4.0)
+                    || !eq("acl_payload.SliceV2_op.field.2.name.656e6473", 3.0)
+                    || !eq("acl_payload.SliceV2_op.field.2.length", 4.0)
+                    || !eq("acl_payload.SliceV2_op.field.3.name.7374657073", 3.0)
+                    || !eq("acl_payload.SliceV2_op.field.3.length", 4.0))
+                return false;
+            if (!eq("acl_payload.SliceV2_op.field.0.item.0.hi", 0.0)
+                    || !eq("acl_payload.SliceV2_op.field.0.item.0.lo", 0.0)
+                    || !eq("acl_payload.SliceV2_op.field.0.item.1.hi", 0.0)
+                    || !eq("acl_payload.SliceV2_op.field.0.item.1.lo", 1.0)
+                    || !eq("acl_payload.SliceV2_op.field.0.item.2.hi", 0.0)
+                    || !eq("acl_payload.SliceV2_op.field.0.item.2.lo", 2.0)
+                    || !eq("acl_payload.SliceV2_op.field.0.item.3.hi", 0.0)
+                    || !eq("acl_payload.SliceV2_op.field.0.item.3.lo", 3.0))
+                return false;
+            if (!eq("acl_payload.SliceV2_op.field.1.item.0.hi", 0.0)
+                    || !eq("acl_payload.SliceV2_op.field.1.item.0.lo", 0.0)
+                    || !eq("acl_payload.SliceV2_op.field.1.item.1.hi", 0.0)
+                    || !eq("acl_payload.SliceV2_op.field.1.item.1.lo", 0.0)
+                    || !eq("acl_payload.SliceV2_op.field.1.item.2.hi", 0.0)
+                    || !eq("acl_payload.SliceV2_op.field.1.item.2.lo", 0.0)
+                    || !eq("acl_payload.SliceV2_op.field.1.item.3.hi", 0.0)
+                    || !eq("acl_payload.SliceV2_op.field.1.item.3.lo", double(last_begin)))
+                return false;
+            if (!eq("acl_payload.SliceV2_op.field.2.item.0.hi", 0.0)
+                    || !eq("acl_payload.SliceV2_op.field.2.item.0.lo", double(source->shape[0]))
+                    || !eq("acl_payload.SliceV2_op.field.2.item.1.hi", 0.0)
+                    || !eq("acl_payload.SliceV2_op.field.2.item.1.lo", double(source->shape[1]))
+                    || !eq("acl_payload.SliceV2_op.field.2.item.2.hi", 0.0)
+                    || !eq("acl_payload.SliceV2_op.field.2.item.2.lo", double(source->shape[2]))
+                    || !eq("acl_payload.SliceV2_op.field.2.item.3.hi", 0.0)
+                    || !eq("acl_payload.SliceV2_op.field.2.item.3.lo", double(last_end)))
+                return false;
+            if (!eq("acl_payload.SliceV2_op.field.3.item.0.hi", 0.0)
+                    || !eq("acl_payload.SliceV2_op.field.3.item.0.lo", 1.0)
+                    || !eq("acl_payload.SliceV2_op.field.3.item.1.hi", 0.0)
+                    || !eq("acl_payload.SliceV2_op.field.3.item.1.lo", 1.0)
+                    || !eq("acl_payload.SliceV2_op.field.3.item.2.hi", 0.0)
+                    || !eq("acl_payload.SliceV2_op.field.3.item.2.lo", 1.0)
+                    || !eq("acl_payload.SliceV2_op.field.3.item.3.hi", 0.0)
+                    || !eq("acl_payload.SliceV2_op.field.3.item.3.lo", 1.0))
+                return false;
+            return true;
+        };
+        if (check_acl_slice(lower_code->effective_data(), 0, half)
+                && check_acl_slice(upper_code->effective_data(), half, 2 * half))
+            return source;
+    }
+    return nullptr;
 }
 } // namespace compat_fast_detail
 
@@ -799,7 +898,10 @@ PyObject* neox_rope_cosine(PyObject* product, PyObject* source) {
             || !PyObject_TypeCheck(source, &PyjtVarHolder.ht_type))
         Py_RETURN_NONE;
     auto* original = GET_RAW_PTR(VarHolder, source)->var;
-    auto* multiply = pending_producer(GET_RAW_PTR(VarHolder, product)->var);
+    auto* prod_var = GET_RAW_PTR(VarHolder, product)->var;
+    if (!runtime_flag_no_grad() && !original->is_stop_grad() && prod_var->is_stop_grad())
+        Py_RETURN_NONE;
+    auto* multiply = pending_producer(prod_var);
     const auto* outer_axes = transpose_axes(multiply);
     if (outer_axes) {
         const auto& axes = *outer_axes;
@@ -823,8 +925,13 @@ PyObject* neox_rope_cosine(PyObject* product, PyObject* source) {
     }
     left = rope_factor_source(left, original);
     right = rope_factor_source(right, original);
+    if (!runtime_flag_no_grad() && !original->is_stop_grad() && multiply->is_stop_grad())
+        Py_RETURN_NONE;
     Var* other = left == original ? right : right == original ? left : nullptr;
     if (other) {
+        if (!runtime_flag_no_grad() && !other->is_stop_grad()
+                && (prod_var->is_stop_grad() || multiply->is_stop_grad()))
+            Py_RETURN_NONE;
         PyTensorFrontendScope scope(product);
         return to_py_object<VarHolder*>(new VarHolder(other));
     }

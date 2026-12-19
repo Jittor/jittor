@@ -325,6 +325,7 @@ def verify_ninja_availability():
 
 def make_cpp_extension_module():
     mod = types.ModuleType("torch.utils.cpp_extension")
+    mod.LIB_EXT = ".pyd" if sys.platform == "win32" else ".so"
     mod.BuildExtension = BuildExtension
     mod.CUDAExtension = CUDAExtension
     mod.CppExtension = CppExtension

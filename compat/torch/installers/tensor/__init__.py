@@ -432,7 +432,7 @@ def _install_reductions(g):
 from .methods import _install_tensor_methods
 
 from ...tensor_state import compatibility_owner
-from ...frontend import tensor_frontend
+from ...frontend import _placement_request, tensor_frontend
 
 _native_grad = jt.grad
 _native_index_select = jt.index_select
@@ -450,12 +450,43 @@ def enable_grad(func=None):
     return _GradDecoratorCtx(_orig_enable_grad, func)
 
 
+class _InferenceModeScope:
+    """Context manager updating both thread-local no_grad and inference_mode."""
+
+    def __init__(self, enabled):
+        self._enabled = bool(enabled)
+        self._prev_no_grad = False
+        self._prev_inference = False
+
+    def __enter__(self):
+        from ..core import _set_no_grad_flag
+        self._prev_no_grad = bool(getattr(jt.flags, "no_grad", 0))
+        setter = getattr(jt.core, "_set_inference_mode_enabled", None)
+        self._prev_inference = bool(setter(self._enabled)) if setter is not None else False
+        try:
+            _set_no_grad_flag(self._enabled)
+        except BaseException:
+            if setter is not None:
+                setter(self._prev_inference)
+            raise
+        return None
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        from ..core import _set_no_grad_flag
+        try:
+            _set_no_grad_flag(self._prev_no_grad)
+        finally:
+            setter = getattr(jt.core, "_set_inference_mode_enabled", None)
+            if setter is not None:
+                setter(self._prev_inference)
+        return False
+
+
 def inference_mode(mode=True):
     if callable(mode):
-        return _GradDecoratorCtx(_orig_no_grad, mode)
-    if bool(mode):
-        return _GradDecoratorCtx(_orig_no_grad, None)
-    return _GradDecoratorCtx(_orig_enable_grad, None)
+        return _GradDecoratorCtx(lambda: _InferenceModeScope(True), mode)
+    enabled = bool(mode)
+    return _GradDecoratorCtx(lambda: _InferenceModeScope(enabled), None)
 
 def _grad_compat(loss, targets, *a, **k):
     # A lone Var target must return a lone grad (native jt.grad unwraps it via
@@ -686,11 +717,47 @@ def _cuda_scalar_sequence(data, Var, device):
                and item.device == source_device and item.dtype == source_dtype for item in data)
 
 
-def tensor(data, dtype=None, device=None, requires_grad=False, **kw):
+def tensor(data, dtype=None, device=None, requires_grad=False, pin_memory=False, **kw):
     g = compatibility_owner(jt)
     Var = g.Var
     meta = _is_meta_device_request(device) or (device is None and in_meta_device_context())
-    with tensor_frontend(Var, device="cpu" if meta else device, like=data):
+    source_device = data.device if isinstance(data, jt.Var) else ("cpu" if meta else device)
+    with tensor_frontend(Var, device=source_device, like=data):
+        if (type(data) in (int, float, bool) and not kw
+                and not requires_grad and not meta):
+            if dtype is None:
+                if type(data) is bool:
+                    ds = "bool"
+                elif type(data) is int:
+                    ds = "int64"
+                else:
+                    getter = getattr(g, "get_default_dtype", None)
+                    ds = _dtype_to_str(getter()) if getter is not None else "float32"
+            else:
+                ds = _dtype_to_str(dtype)
+            if (ds is not None
+                    and not (ds in ("int64", "float64") and getattr(jt.flags, "auto_convert_64_to_32", 0))
+                    and ((type(data) is bool and ds in ("bool", "int32", "int64", "float16", "bfloat16", "float32", "float64"))
+                         or (type(data) is int and -(1 << 62) <= data <= (1 << 62)
+                             and (ds in ("int64", "float16", "bfloat16", "float32", "float64")
+                                  or (ds == "int32" and -(1 << 31) <= data < (1 << 31))))
+                         or (type(data) is float and ds in ("float16", "bfloat16", "float32", "float64")))):
+                if ds == "bfloat16":
+                    v = jt.array(float(data), dtype="float32").cast("bfloat16")
+                elif ds in ("float16", "float32", "float64"):
+                    v = jt.array(float(data), dtype=ds)
+                elif ds == "bool":
+                    v = jt.array(bool(data), dtype="bool")
+                else:
+                    v = jt.array(int(data), dtype=ds)
+                if _device_is_cpu(device):
+                    v = _make_cpu_resident(v)
+                elif _device_is_cuda(device):
+                    v = _make_cuda_resident(v, force=True, device=device)
+                    v = _move_to_cuda_index(v, g.device(device))
+                v = v.detach()
+                v.requires_grad_(False)
+                return v
         if type(data) in (list, tuple) and not data and not kw:
             # There are no host bytes to convert or migrate. Construct fresh
             # storage metadata directly in the requested frontend/device scope.
@@ -714,6 +781,8 @@ def tensor(data, dtype=None, device=None, requires_grad=False, **kw):
                         "complex64", "complex128"}
         storage_dtype = ds if ds in numpy_dtypes else "float32" if ds == "bfloat16" else None
         if isinstance(data, jt.Var):
+            if pin_memory:
+                raise RuntimeError("Can't pin tensor constructed from a variable")
             v = jt.Var.copy(data).detach()
         elif not kw and _cuda_scalar_sequence(data, Var, device):
             # Concatenate one-element tensors without observing their device
@@ -768,9 +837,30 @@ def tensor(data, dtype=None, device=None, requires_grad=False, **kw):
         # torch.tensor always creates a leaf, including dtype conversion from
         # the float32 host representation needed for bfloat16 construction.
         v = v.detach()
+        if (pin_memory and not meta and v.numel() > 0
+                and (v.placement_backend == 0 or (v.placement_backend < 0 and not jt.flags.use_cuda))):
+            if jt.flags.use_cuda:
+                _pin_fn = getattr(jt.core, "_pin_host_tensor", None)
+                if _pin_fn is not None:
+                    pinned = _pin_fn(v, Var)
+                    if pinned is not None and pinned._mem_ptr_now:
+                        pinned._jittor_torch_ext_mutable = True
+                        if getattr(v, "_torch_0d", False):
+                            pinned._torch_0d = True
+                        v = pinned
+            else:
+                try:
+                    setattr(v, "_jittor_torch_pinned", True)
+                except (AttributeError, TypeError) as exc:
+                    swallowed(
+                        "torch/installers/tensor/__init__.py tensor: "
+                        "setattr(v, '_jittor_torch_pinned', True)", exc,
+                        "is_pinned() will report False for a tensor created with pin_memory=True")
         v.requires_grad_(bool(requires_grad))
         if requires_grad:
             v.requires_grad_(True)
+            if pin_memory and not meta and jt.flags.use_cuda and v.numel() > 0:
+                v.sync(False, False)
             _torch_register_leaf(v)
         if meta:
             v._jittor_torch_meta = True
@@ -781,7 +871,8 @@ def as_tensor(data, dtype=None, device=None):
     g = compatibility_owner(jt)
     Var = g.Var
     meta = _is_meta_device_request(device)
-    with tensor_frontend(Var, device="cpu" if meta else device, like=data):
+    source_device = data.device if isinstance(data, jt.Var) else ("cpu" if meta else device)
+    with tensor_frontend(Var, device=source_device, like=data):
         if isinstance(data, jt.Var):
             r = data if isinstance(data, Var) else g.Tensor(data)
             if dtype is not None and _jittor_dtype_name(r.dtype) != _dtype_to_str(dtype):
@@ -805,15 +896,16 @@ def asarray(obj, *, dtype=None, device=None, copy=None, requires_grad=False):
     target_dtype = _dtype_to_str(dtype) if dtype is not None else None
     if copy is True:
         if isinstance(obj, jt.Var):
-            with tensor_frontend(Var, device=device, like=obj):
+            with tensor_frontend(Var, device=obj.device, like=obj):
                 r = obj.clone()
                 if target_dtype is not None and _jittor_dtype_name(r.dtype) != target_dtype:
                     r = r.cast(target_dtype)
                 if device is not None:
                     r = r.to(device=device)
-                r = r.detach()
-                if requires_grad:
-                    r.requires_grad_(True)
+                if not requires_grad:
+                    return r.detach()
+                if not r.requires_grad:
+                    r = r.detach().requires_grad_(True)
                     _torch_register_leaf(r)
                 return r
         return tensor(obj, dtype=dtype, device=device, requires_grad=requires_grad)
@@ -821,9 +913,10 @@ def asarray(obj, *, dtype=None, device=None, copy=None, requires_grad=False):
         if isinstance(obj, jt.Var):
             if target_dtype is not None and _jittor_dtype_name(obj.dtype) != target_dtype:
                 raise ValueError("Unable to avoid copy while creating an array as requested")
-            if device is not None and g.device(device) != obj.device:
-                raise ValueError("Unable to avoid copy while creating an array as requested")
             r = obj if isinstance(obj, Var) else g.Tensor(obj)
+            if device is not None and (_placement_request(jt, device) != _placement_request(jt, r.device)
+                                       or _is_meta_device_request(device) != _is_meta_device_request(r.device)):
+                raise ValueError("Unable to avoid copy while creating an array as requested")
             if requires_grad:
                 r.requires_grad_(True)
                 _torch_register_leaf(r)
@@ -1079,6 +1172,57 @@ def _cat_impl(tensors, dim=0, out=None, axis=None):
             fused = try_dispatch("nn.neox_rope_concat.inference", *tensors)
             if fused is not None:
                 return fused
+        if (dim in (-1, 3) and jt.flags.use_cuda and jt.flags.no_grad
+                and not jt.flags.amp_reg and type(tensors) in (list, tuple) and len(tensors) == 2
+                and isinstance(tensors[0], jt.Var) and isinstance(tensors[1], jt.Var)
+                and tensors[0].ndim == 4 and tensors[1].ndim == 4
+                and hasattr(tensors[0], "_jt_partial_neox_rope")):
+            meta = getattr(tensors[0], "_jt_partial_neox_rope", None)
+            if isinstance(meta, tuple) and len(meta) == 12:
+                (base, base_ptr, base_ver, cos_t, cos_ptr, cos_ver,
+                 sin_t, sin_ptr, sin_ver, rdim, out_ptr, out_ver) = meta
+                tail = tensors[1]
+                tail_base = tail._view_base_object() if hasattr(tail, "_view_base_object") else None
+                if (tensors[0].var_ptr == out_ptr
+                        and tensors[0]._saved_storage_version() == out_ver
+                        and tail_base is base
+                        and base.var_ptr == base_ptr
+                        and base._saved_storage_version() == base_ver
+                        and cos_t.var_ptr == cos_ptr
+                        and cos_t._saved_storage_version() == cos_ver
+                        and sin_t.var_ptr == sin_ptr
+                        and sin_t._saved_storage_version() == sin_ver
+                        and tuple(int(d) for d in tail.shape[:3]) == tuple(int(d) for d in base.shape[:3])
+                        and int(tail.shape[3]) == int(base.shape[3]) - rdim
+                        and tail._storage_offset() == rdim
+                        and tuple(int(s) for s in tail._storage_strides()) == tuple(int(s) for s in base._storage_strides())):
+                    from jittor.backends.acl.kernels.ops.qk_norm_rope_op import rms_norm_partial_neox_rope_acl
+                    rms_meta = getattr(base, "_jt_rms_norm_src", None)
+                    fused_pr = None
+                    if isinstance(rms_meta, tuple) and len(rms_meta) == 9:
+                        (rms_x, rms_x_ptr, rms_x_ver, rms_w, rms_w_ptr, rms_w_ver,
+                         rms_eps, rms_out_ptr, rms_out_ver) = rms_meta
+                        w_ok = (rms_w is None) or (
+                            isinstance(rms_w, jt.Var)
+                            and rms_w.var_ptr == rms_w_ptr
+                            and rms_w._saved_storage_version() == rms_w_ver
+                        )
+                        if (base.var_ptr == rms_out_ptr
+                                and base._saved_storage_version() == rms_out_ver
+                                and isinstance(rms_x, jt.Var)
+                                and rms_x.var_ptr == rms_x_ptr
+                                and rms_x._saved_storage_version() == rms_x_ver
+                                and w_ok
+                                and tuple(int(d) for d in rms_x.shape) == tuple(int(d) for d in base.shape)):
+                            fused_pr = rms_norm_partial_neox_rope_acl(
+                                rms_x, rms_w, cos_t, sin_t, rms_eps, rotary_dim=rdim, do_norm=True
+                            )
+                    if fused_pr is None:
+                        fused_pr = rms_norm_partial_neox_rope_acl(
+                            base, None, cos_t, sin_t, 0.0, rotary_dim=rdim, do_norm=False
+                        )
+                    if fused_pr is not None:
+                        return fused_pr
         if ((_cat_dispatch.try_dispatch is not _CAT_TRY_DISPATCH
                 or _cat_dispatch._is_registered("tensor.cat_exclusive_cumprod"))
                 and jt.flags.use_cuda and type(tensors) in (list, tuple) and len(tensors) == 2
@@ -1243,6 +1387,11 @@ def _maybe_tag_rotate_half(result, tensors, dim):
         src = _detect_rotate_half_source(tensors, 3)
         if src is not None:
             result._jt_rotate_half_src = src
+            if (not src.is_stop_grad()
+                    and (result.is_stop_grad()
+                         or tensors[0].is_stop_grad()
+                         or tensors[1].is_stop_grad())):
+                result._jt_rotate_half_no_grad = True
     return result
 
 
@@ -1255,6 +1404,9 @@ def _cat_result(value, out):
 
 
 _CUDA_EAGER_STACK = getattr(jt.core, "_cuda_eager_stack", None)
+
+
+_ACL_STACK_FAST = None
 
 
 def stack(tensors, dim=0, *, axis=None, out=None):
@@ -1323,6 +1475,43 @@ def stack(tensors, dim=0, *, axis=None, out=None):
                         out.assign(res)
                         return out
                     return tag_stack(values, dim, res)
+    if 2 <= n <= 64 and type(dim) is int:
+        first = values[0]
+        if isinstance(first, jt.Var):
+            sh = tuple(first.shape)
+            dt = first.dtype
+            nd = len(sh)
+            d = dim + nd + 1 if dim < 0 else dim
+            pb = first.placement_backend
+            dev_id = first.device_id
+            if (0 <= d <= nd and first.numel() > 0
+                    and all(isinstance(t, jt.Var) and t.dtype == dt
+                            and tuple(t.shape) == sh
+                            and t.placement_backend == pb
+                            and t.device_id == dev_id
+                            for t in values)):
+                _acl_stack_ok = False
+                if (pb == 2 and nd + 1 <= 8 and first.numel() > 0
+                        and (jt.flags.no_grad or all(t.is_stop_grad() for t in values))
+                        and all(t._storage_is_contiguous() for t in values)):
+                    _dt_name = str(dt)
+                    if _dt_name in ("float16", "float32", "int32", "int64", "int16", "int8", "uint8", "bool"):
+                        _acl_stack_ok = True
+                    elif _dt_name == "bfloat16":
+                        from jittor.backends.acl.kernels._soc import supports_bfloat16 as _acl_bf16_ok
+                        _acl_stack_ok = bool(_acl_bf16_ok())
+                if _acl_stack_ok:
+                    global _ACL_STACK_FAST
+                    if _ACL_STACK_FAST is None:
+                        from jittor.backends.acl.kernels.ops.stack_op import stack_acl_fast as _ACL_STACK_FAST
+                    res = _ACL_STACK_FAST(list(values), d)
+                else:
+                    res = _jt_concat([t.unsqueeze(d) for t in values], d)
+                res = _cat_grad_result(res, values)
+                if out is not None:
+                    out.assign(res)
+                    return out
+                return tag_stack(values, dim, res)
     res = _jt_stack(values, dim)
     if out is not None:
         out.assign(res)

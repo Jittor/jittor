@@ -13,7 +13,8 @@ import jittor as jt
 from jittor.compat.triton import backend as _triton_backend
 from jittor.compat.triton.argument_binding import bind_arguments as _bind_arguments
 
-from . import BoundOutput as _BoundOutput, TensorSpec as _TensorSpec
+from . import _has_nvidia_cuda
+from . import BoundOutput as _BoundOutput, InitializedOutput as _InitializedOutput, TensorSpec as _TensorSpec
 
 # Parameter kind tags matching CudaLaunchOp::ParamKind in cuda_launch_op.h
 _PARAM_INPUT_PTR = 0
@@ -170,12 +171,6 @@ def launch(kernel, args, grid, options, context):
         active.set_current_device(previous)
 
 
-@dataclass(frozen=True)
-class _InitializedOutput:
-    """An executor-owned output initialized from a read-only input."""
-    initial: object
-
-
 def _kernel_meta(kernel):
     state = kernel.__dict__
     cached = state.get("_jt_native_kernel_meta")
@@ -315,6 +310,8 @@ def _scalar_kind_and_bits(value, annotation_type):
 
 
 def _native_triton_call(kernel, args, grid, kwargs):
+    if not _has_nvidia_cuda():
+        raise RuntimeError("triton_call requires NVIDIA CUDA")
     jit_cls, autotuner_cls = _triton_classes()
     ktype = type(kernel)
     if ktype is jit_cls or isinstance(kernel, jit_cls):
@@ -398,7 +395,7 @@ def _submit_native_tensor_spec(kernel, args, grid, options):
                 aligned.append(index)
                 aligned_slots.append(slot_pos)
         elif vtype is _InitializedOutput:
-            src_var = value.initial
+            src_var = value._source()
             pb = src_var.placement_backend
             if pb == 0:
                 raise RuntimeError("triton_call requires CUDA tensors, got explicit CPU tensor")
@@ -672,7 +669,7 @@ def _autotuned_triton_call(autotuner, args, grid, kwargs):
         elif isinstance(arg, _BoundOutput):
             var_inputs.append(arg.buffer)
         elif isinstance(arg, _InitializedOutput):
-            var_inputs.append(arg.initial)
+            var_inputs.append(arg._source())
     device = _resolve_cuda_device(var_inputs)
 
     named_args = dict(zip(autotuner.arg_names, args))
@@ -920,7 +917,7 @@ class _PreparedTritonLaunch:
                     or (pb != 1 and not (pb == -1 and jt.flags.use_cuda))
                     or value.device_id not in (-1, self._device)
                     or not value._storage_is_contiguous()
-                    or tuple(value.shape) != shape or str(value.dtype) != dtype):
+                    or tuple(value.shape) != shape or str(value.dtype).removeprefix("torch.") != dtype):
                 raise ValueError("Prepared Triton inputs must keep their CUDA device, shape and dtype "
                                  "and use contiguous storage")
         if self._bound_inputs:
@@ -1006,6 +1003,8 @@ def _prepare_and_submit(kernel, args, grid, options, *, reusable, align_16=False
     from jittor.compat.triton import backend
     from jittor.compat.triton.argument_binding import bind_arguments
 
+    if not _has_nvidia_cuda():
+        raise RuntimeError("prepared Triton requires NVIDIA CUDA")
     if not isinstance(kernel, JITFunction):
         raise TypeError("prepared Triton requires a JITFunction")
     if not jt.flags.no_grad or not jt.flags.use_cuda or jt.core.graph_capture_active():
@@ -1053,7 +1052,7 @@ def _prepare_and_submit(kernel, args, grid, options, *, reusable, align_16=False
             if input_names is not None:
                 input_names.append(name)
         elif isinstance(value, _InitializedOutput):
-            source = add_input(value.initial)
+            source = add_input(value._source())
             out_idx = len(outputs)
             copies.append((out_idx, source))
             outputs.append(_TensorSpec(tuple(value.initial.shape), value.initial.dtype))
@@ -1147,7 +1146,9 @@ def _prepare_and_submit(kernel, args, grid, options, *, reusable, align_16=False
     bound_pairs = tuple(bound_outputs.items())
 
     if reusable:
-        specs = tuple((tuple(value.shape), str(value.dtype)) for value in inputs)
+        # Native Vars and frontend tensors can share the same CUDA storage.
+        # Match the scalar ABI, independent of the frontend display prefix.
+        specs = tuple((tuple(value.shape), str(value.dtype).removeprefix("torch.")) for value in inputs)
         return _PreparedTritonLaunch(
             tuple(input_names), specs, tuple(shapes), tuple(dtypes),
             bound_pairs, device, launch_config,

@@ -41,6 +41,7 @@ importing :mod:`jittor.compat.triton` never imports jittor or triton eagerly.
 """
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 import ctypes
+import math
 import os
 import threading
 import time
@@ -1607,6 +1608,7 @@ def _compile(jitfn, signature, constants, options=None, device=0, aligned=()):
             "has_tensordesc": bool(getattr(md, "tensordesc_meta", None)),
             "n_ptx_params": _ptx_param_count(ptx, name),
             "ttir": compiled.asm.get("ttir", ""),
+            "_cache_key": key,
         }
         _COMPILE_CACHE[key] = info
         return info
@@ -1736,6 +1738,8 @@ _TTIR_CF_TERMINATORS = frozenset((
     "cf.br",
     "cf.cond_br",
     "tt.return",
+    "tt.reduce.return",
+    "tt.scan.return",
 ))
 
 
@@ -1784,7 +1788,7 @@ def _analyze_ttir_written_params(ttir, expected_runtime_count=None):
 
     if not ttir or not isinstance(ttir, str):
         return None
-    if "tt.int_to_ptr" in ttir or "tt.call " in ttir or "llvm.inline_asm" in ttir or "tt.elementwise_inline_asm" in ttir:
+    if "tt.int_to_ptr" in ttir or "tt.call " in ttir or "llvm.inline_asm" in ttir:
         return None
 
     m_hdr = re.search(r"tt\.func\s+public\s+@[^\s(]+\s*\(", ttir)
@@ -1831,12 +1835,22 @@ def _analyze_ttir_written_params(ttir, expected_runtime_count=None):
         return None
     bdepth = 1
     body_end = brace_start + 1
+    in_str = False
     while body_end < n and bdepth > 0:
         ch = ttir[body_end]
-        if ch == "{":
-            bdepth += 1
-        elif ch == "}":
-            bdepth -= 1
+        if in_str:
+            if ch == "\\":
+                body_end += 2
+                continue
+            if ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                bdepth += 1
+            elif ch == "}":
+                bdepth -= 1
         body_end += 1
     if bdepth != 0:
         return None
@@ -1845,11 +1859,38 @@ def _analyze_ttir_written_params(ttir, expected_runtime_count=None):
     ssa_re = re.compile(r"%[A-Za-z0-9_$.#-]+")
     lhs_item_re = re.compile(r"(%[A-Za-z0-9_$.-]+)(?::(\d+))?")
     iter_arg_re = re.compile(r"(%[A-Za-z0-9_$.#-]+)\s*=\s*(%[A-Za-z0-9_$.#-]+)")
-    assign_re = re.compile(r"^((?:%[A-Za-z0-9_$.-]+(?::\d+)?(?:\s*,\s*)?)+)\s*=\s*([A-Za-z0-9_$.-]+)\b(.*)$")
-    op_re = re.compile(r"^([A-Za-z0-9_$.-]+)\b(.*)$")
+    assign_re = re.compile(r"^((?:%[A-Za-z0-9_$.-]+(?::\d+)?(?:\s*,\s*)?)+)\s*=\s*(?:\"([A-Za-z0-9_$.-]+)\"|([A-Za-z0-9_$.-]+)\b)(.*)$")
+    op_re = re.compile(r'^(?:"([A-Za-z0-9_$.-]+)"|([A-Za-z0-9_$.-]+)\b)(.*)$')
     else_re = re.compile(r"^\}\s*else\s*\{$")
     do_re = re.compile(r"^\}\s*do\s*\{$")
     bb_args_re = re.compile(r"^\^[A-Za-z0-9_$.-]+\s*(?:\(([^)]*)\))?\s*:")
+
+    def _strip_mlir_strings(text):
+        out = []
+        i = 0
+        ln = len(text)
+        while i < ln:
+            ch = text[i]
+            if ch == '"':
+                i += 1
+                while i < ln:
+                    c2 = text[i]
+                    if c2 == "\\":
+                        i += 2
+                        continue
+                    if c2 == '"':
+                        i += 1
+                        break
+                    i += 1
+                else:
+                    return None
+                out.append('""')
+            else:
+                out.append(ch)
+                i += 1
+        return "".join(out)
+
+    inline_asm_pure_re = re.compile(r"\{[^{}]*\bpure\s*=\s*true\b[^{}]*\}")
 
     def _expand_lhs(lhs_raw):
         tokens = []
@@ -1892,14 +1933,30 @@ def _analyze_ttir_written_params(ttir, expected_runtime_count=None):
                         return None
                     scf_stack[-1]["phase"] = "do"
                     continue
-                if "{" in line:
-                    return None
                 if not scf_stack:
                     return None
+                if "{" in line:
+                    frame = scf_stack[-1]
+                    if not (frame["kind"] in ("tt.reduce", "tt.scan")
+                            and line.startswith("})") and not line.endswith("{")):
+                        return None
                 scf_stack.pop()
                 continue
             if line.startswith("^"):
-                if not scf_stack or scf_stack[-1]["kind"] != "scf.while" or scf_stack[-1]["phase"] != "do":
+                if not scf_stack:
+                    return None
+                frame = scf_stack[-1]
+                if frame["kind"] in ("tt.reduce", "tt.scan"):
+                    if frame["phase"] != "body":
+                        return None
+                    if not re.match(r"^\^[A-Za-z0-9_$.-]+\s*(?:\(.*\))?\s*:$", line):
+                        return None
+                    if "!tt.ptr<" in line or "!tt.tensordesc<" in line:
+                        return None
+                    # Combiner block args receive non-pointer element scalars
+                    # (input taint was already verified empty when opening the region).
+                    continue
+                if frame["kind"] != "scf.while" or frame["phase"] != "do":
                     return None
                 m_bb = bb_args_re.match(line)
                 if not m_bb:
@@ -1920,7 +1977,9 @@ def _analyze_ttir_written_params(ttir, expected_runtime_count=None):
 
             m_as = assign_re.match(line)
             if m_as:
-                lhs_raw, op_name, rest = m_as.group(1), m_as.group(2), m_as.group(3)
+                lhs_raw = m_as.group(1)
+                op_name = m_as.group(2) or m_as.group(3)
+                rest = m_as.group(4)
                 lhs_tokens = _expand_lhs(lhs_raw)
                 if lhs_tokens is None:
                     return None
@@ -1961,7 +2020,30 @@ def _analyze_ttir_written_params(ttir, expected_runtime_count=None):
                             "res": lhs_tokens, "iter": [p[0] for p in iter_pairs],
                             "do_args": [], "cond_taints": [],
                         })
+                    elif op_name in ("tt.reduce", "tt.scan"):
+                        if "!tt.ptr<" in rest or "!tt.tensordesc<" in rest:
+                            return None
+                        if any(taint.get(tok) for tok in ssa_re.findall(rest)):
+                            return None
+                        scf_stack.append({
+                            "kind": op_name, "phase": "body",
+                            "res": lhs_tokens, "iter": [], "do_args": [], "cond_taints": [],
+                        })
                     else:
+                        return None
+                    continue
+
+                if op_name == "tt.elementwise_inline_asm":
+                    rest_no_str = _strip_mlir_strings(rest)
+                    if (rest_no_str is None
+                            or not inline_asm_pure_re.search(rest_no_str)
+                            or re.search(r"\bpure\s*=\s*false\b", rest_no_str)
+                            or "!tt.ptr<" in rest_no_str
+                            or "!tt.tensordesc<" in rest_no_str
+                            or "!llvm.ptr" in rest_no_str
+                            or "memref<" in rest_no_str):
+                        return None
+                    if any(taint.get(tok) for tok in ssa_re.findall(rest_no_str)):
                         return None
                     continue
 
@@ -1999,8 +2081,10 @@ def _analyze_ttir_written_params(ttir, expected_runtime_count=None):
                     written.update(in_taint)
             else:
                 m_op = op_re.match(line)
-                op_name = m_op.group(1) if m_op else ""
-                rest = m_op.group(2) if m_op else line
+                if not m_op:
+                    return None
+                op_name = m_op.group(1) or m_op.group(2)
+                rest = m_op.group(3)
                 if line.endswith("{"):
                     if op_name == "scf.if":
                         scf_stack.append({
@@ -2081,8 +2165,17 @@ def _analyze_ttir_written_params(ttir, expected_runtime_count=None):
                     else:
                         return None
                     continue
+                if op_name == "tt.elementwise_inline_asm":
+                    return None
                 if op_name in ("cf.br", "cf.cond_br"):
                     return None
+                if op_name in ("tt.reduce.return", "tt.scan.return"):
+                    expected_kind = "tt.reduce" if op_name == "tt.reduce.return" else "tt.scan"
+                    if not scf_stack or scf_stack[-1]["kind"] != expected_kind:
+                        return None
+                    if any(taint.get(tok) for tok in ssa_re.findall(rest)):
+                        return None
+                    continue
                 if op_name in _TTIR_CF_TERMINATORS:
                     continue
                 rhs_tokens = ssa_re.findall(rest)
@@ -2128,6 +2221,425 @@ def _pack_extra_meta_graph(aligned_slots, bound_pairs):
     return meta
 
 
+
+_DEFAULT_COMPILE = _compile
+_DEFAULT_DRIVER = _Driver
+_DEFAULT_GUARD_ENABLED = _guard_enabled
+_DEFAULT_STATS_ON = _stats_on
+
+_HOT_FALSE_BYTES = frozenset((b"0", b"false", b"no", b"off"))
+_HOT_TRUE_BYTES = frozenset((b"1", b"true", b"yes", b"on"))
+_HOT_NONTRUTHY_BYTES = frozenset((b"", b"0", b"false", b"no", b"off"))
+_HOT_TRUTHY_BLOCK_KEYS = (
+    b"JITTOR_TRITON_LEGACY_STREAM",
+    b"JITTOR_TRITON_SYNC_BEFORE_LAUNCH",
+    b"JITTOR_TRITON_SYNC_AFTER_LAUNCH",
+    b"JITTOR_TRITON_STATS",
+)
+_HOT_NONEMPTY_BLOCK_KEYS = (
+    b"JT_TRITON_DEBUG",
+    b"JT_TRITON_PTRTRACE",
+)
+_HOT_PRIMITIVE_CONST_TYPES = (type(None), bool, int, float, str)
+_HOT_INT_BOUNDS = {
+    "i8": (-(1 << 7), 1 << 7),
+    "u8": (0, 1 << 8),
+    "i16": (-(1 << 15), 1 << 15),
+    "u16": (0, 1 << 16),
+    "i32": (-(1 << 31), 1 << 31),
+    "u32": (0, 1 << 32),
+    "i64": (-(1 << 63), 1 << 63),
+    "u64": (0, 1 << 64),
+}
+
+
+def _hot_graph_env_ok(in_capture):
+    if _STATS_ON:
+        return False
+    d = getattr(os.environ, "_data", None)
+    if d is None:
+        return False
+    g = d.get(b"JITTOR_TRITON_GRAPH_NODE")
+    if g and g.strip().lower() in _HOT_FALSE_BYTES:
+        return False
+    for k in _HOT_TRUTHY_BLOCK_KEYS:
+        v = d.get(k)
+        if v and v.strip().lower() not in _HOT_NONTRUTHY_BYTES:
+            return False
+    for k in _HOT_NONEMPTY_BLOCK_KEYS:
+        if d.get(k):
+            return False
+    if in_capture or (g and g.strip().lower() in _HOT_TRUE_BYTES):
+        return True
+    ge = d.get(b"JITTOR_TRITON_GUARD_ENABLE")
+    if ge:
+        ge_norm = ge.strip().lower()
+        if ge_norm in _HOT_TRUE_BYTES:
+            return False
+        if ge_norm in _HOT_FALSE_BYTES:
+            return True
+    return not GUARD_ENABLE
+
+
+def _try_hot_graph_node_launch(jitfn, args, kwargs, grid):
+    if (_compile is not _DEFAULT_COMPILE
+            or _Driver is not _DEFAULT_DRIVER
+            or _guard_enabled is not _DEFAULT_GUARD_ENABLED
+            or _stats_on is not _DEFAULT_STATS_ON):
+        return False
+    cache = getattr(jitfn, "_jt_hot_graph_cache", None)
+    if not cache or callable(grid) or isinstance(grid, bool):
+        return False
+    import jittor as jt
+    if not jt.flags.no_grad:
+        return False
+    if current_batch() is not None:
+        return False
+    from jittor._runtime.graph_replay import _capture_state
+    in_capture = (
+        bool(getattr(_capture_state, "stack", ()))
+        or bool(jt.core.graph_capture_active())
+        or bool(jt.core._state_capture_active())
+    )
+    if not _hot_graph_env_ok(in_capture):
+        return False
+
+    kw_keys = tuple(kwargs.keys()) if kwargs else ()
+    plans = cache.get((len(args), kw_keys))
+    if not plans:
+        return False
+
+    if type(grid) is int:
+        gx, gy, gz = grid, 1, 1
+    elif type(grid) is tuple:
+        ng = len(grid)
+        if ng == 1:
+            gx, gy, gz = grid[0], 1, 1
+        elif ng == 2:
+            gx, gy, gz = grid[0], grid[1], 1
+        elif ng == 3:
+            gx, gy, gz = grid[0], grid[1], grid[2]
+        else:
+            return False
+        if type(gx) is not int or type(gy) is not int or type(gz) is not int:
+            return False
+    else:
+        return False
+    if gx <= 0 or gy <= 0 or gz <= 0:
+        return False
+
+    cur_params = getattr(jitfn, "params", None)
+    cur_sig = getattr(jitfn, "signature", None)
+    Var = jt.Var
+    for plan in plans:
+        # 0. Verify kernel metadata, compile cache entry, and CUDA driver context are still live
+        launch_dev = plan["launch_dev"]
+        if (plan["params_ref"] is not cur_params
+                or plan["sig_ref"] is not cur_sig
+                or _COMPILE_CACHE.get(plan["compile_key"]) is not plan["info"]
+                or _Driver._insts.get(launch_dev) is not plan["drv"]):
+            continue
+
+        # 1. Verify constexprs and launch options match strictly (type + value)
+        ok = True
+        for is_kw, key, expected in plan["const_checks"]:
+            val = kwargs[key] if is_kw else args[key]
+            if val is not expected:
+                if type(val) is not type(expected) or val != expected:
+                    ok = False
+                    break
+                if type(val) is float and val == 0.0 and math.copysign(1.0, val) != math.copysign(1.0, expected):
+                    ok = False
+                    break
+        if not ok:
+            continue
+
+        # 2. Verify pointer Var operands, dtypes, devices, alignment, view provenance, aliasing
+        var_vals = []
+        id_map = {}
+        alias_sig = []
+        for is_kw, key, exp_dtype, is_written, exp_align in plan["var_specs"]:
+            val = kwargs[key] if is_kw else args[key]
+            if type(val) is not Var and not isinstance(val, Var):
+                ok = False
+                break
+            pb = val.placement_backend
+            if pb != 1 and not (pb == -1 and jt.flags.use_cuda):
+                ok = False
+                break
+            dev = val.device_id
+            if dev != launch_dev and not (dev < 0 and jt.current_device() == launch_dev):
+                ok = False
+                break
+            if (val.dtype is not exp_dtype and val.dtype != exp_dtype) or val.numel() <= 0:
+                ok = False
+                break
+            if is_written and val._has_view_provenance():
+                ok = False
+                break
+            if exp_align is not None and (_var_is_aligned_16(val) != exp_align):
+                ok = False
+                break
+            vid = id(val)
+            slot = id_map.get(vid)
+            if slot is None:
+                slot = len(id_map)
+                id_map[vid] = slot
+            alias_sig.append(slot)
+            var_vals.append(val)
+        if not ok or tuple(alias_sig) != plan["alias_sig"]:
+            continue
+
+        # 3. Verify scalar arguments (type, width bounds, divisibility) & pack scalar bits
+        param_values = list(plan["param_values_template"])
+        for is_kw, key, slot_pos, sig, exp_type, exp_div16, int_lo, int_hi, excl_lo, excl_hi in plan["scalar_specs"]:
+            val = kwargs[key] if is_kw else args[key]
+            if type(val) is not exp_type:
+                ok = False
+                break
+            if int_lo is not None:
+                if val < int_lo or val >= int_hi:
+                    ok = False
+                    break
+                if excl_lo is not None and excl_lo <= val < excl_hi:
+                    ok = False
+                    break
+            if exp_div16 is not None and ((val % 16 == 0) != exp_div16):
+                ok = False
+                break
+            if sig == "i32" or sig == "u32":
+                param_values[slot_pos] = val & 0xFFFFFFFF
+            elif sig == "i64" or sig == "u64":
+                param_values[slot_pos] = val & 0xFFFFFFFFFFFFFFFF
+            else:
+                param_values[slot_pos] = _scalar_bits(sig, val)
+        if not ok:
+            continue
+
+        # 4. Build read_buffers and write_buffers according to cached slot indices
+        read_buffers = [var_vals[i] for i in plan["read_var_indices"]]
+        write_buffers = [var_vals[i] for i in plan["write_var_indices"]]
+        if len(write_buffers) > 1:
+            identities = [v._saved_storage_version()[1] for v in write_buffers]
+            if len(set(identities)) != len(identities):
+                continue
+            spans = []
+            overlap = False
+            for v in write_buffers:
+                b = int(v._mem_ptr_now)
+                if b:
+                    e = b + int(v.nbytes)
+                    for lo, hi in spans:
+                        if b < hi and lo < e:
+                            overlap = True
+                            break
+                    if overlap:
+                        break
+                    spans.append((b, e))
+            if overlap:
+                continue
+
+        # 5. Launch native CudaLaunchOp graph node directly!
+        launch_config = (
+            plan["func_val"], plan["launcher_val"], plan["ctx_val"],
+            gx, gy, gz,
+            plan["bx"], 1, 1,
+            plan["shared"],
+            0, plan["scratch_align"],
+            0, plan["prof_align"],
+            launch_dev, plan["launch_flags"],
+        )
+        jt.ops.cuda_launch(
+            read_buffers, write_buffers, launch_config,
+            plan["param_kinds"], param_values, plan["extra_meta"],
+        )
+        return True
+    return False
+
+
+def _record_hot_graph_plan(
+    jitfn, params, python_signature, args, kwargs, options,
+    runtime_vals, aligned_rt_indices, written_indices,
+    read_slot_by_id, write_slot_by_id,
+    launch_config, param_kinds, param_values, extra_meta,
+    info, drv, launch_dev,
+):
+    import inspect
+    if (_compile is not _DEFAULT_COMPILE
+            or _Driver is not _DEFAULT_DRIVER
+            or _guard_enabled is not _DEFAULT_GUARD_ENABLED
+            or _stats_on is not _DEFAULT_STATS_ON):
+        return
+    compile_key = info.get("_cache_key")
+    if compile_key is None or _COMPILE_CACHE.get(compile_key) is not info:
+        return
+    if _Driver._insts.get(launch_dev) is not drv:
+        return
+    # Only cache straightforward positional/keyword bindings without dynamic scratch presence flips
+    if info.get("has_scratch") and int(info.get("scratch") or 0) > 0:
+        return
+    if info.get("has_profile_scratch") and int(info.get("profile_scratch") or 0) > 0:
+        return
+    if len(args) > len(params):
+        return
+    sig_params = python_signature.parameters
+    sig_param_list = list(sig_params.values())
+    if any(sp.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+           for sp in sig_param_list):
+        return
+    # Map each param name to where it came from in (args, kwargs), skipping default-only params safely
+    name_to_source = {}
+    for pos, p in enumerate(params):
+        if pos < len(args):
+            sp = sig_params.get(p.name)
+            if sp is None or sp.kind not in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            ):
+                return
+            if pos >= len(sig_param_list) or sig_param_list[pos].name != p.name:
+                return
+            name_to_source[p.name] = (False, pos)
+        elif p.name in kwargs:
+            name_to_source[p.name] = (True, p.name)
+    # Any runtime arg not supplied directly in args/kwargs (came from default) -> skip caching
+    supports_align = hasattr(jitfn, "_pack_args")
+    param_by_name = {p.name: p for p in params}
+    const_checks = []
+    # Also lock option kwargs in kwargs (only primitive immutable values to avoid retaining refs)
+    for k in kwargs:
+        if k not in param_by_name:
+            v = kwargs[k]
+            if type(v) not in _HOT_PRIMITIVE_CONST_TYPES or (type(v) is float and math.isnan(v)):
+                return
+            const_checks.append((True, k, v))
+    for p in params:
+        is_ce = bool(getattr(p, "is_constexpr", False))
+        src = name_to_source.get(p.name)
+        if src is None:
+            continue
+        is_kw, key = src
+        val = kwargs[key] if is_kw else args[key]
+        if val is None or is_ce:
+            if type(val) not in _HOT_PRIMITIVE_CONST_TYPES or (type(val) is float and math.isnan(val)):
+                return
+            const_checks.append((is_kw, key, val))
+
+    var_specs = []
+    var_id_map = {}
+    alias_sig = []
+    read_var_indices = [None] * len(read_slot_by_id)
+    write_var_indices = [None] * len(write_slot_by_id)
+    scalar_specs = []
+    for rt_idx, (name, sig, val) in enumerate(runtime_vals):
+        src = name_to_source.get(name)
+        if src is None:
+            return
+        is_kw, key = src
+        p = param_by_name[name]
+        allow_align = (
+            supports_align
+            and not getattr(p, "do_not_specialize", False)
+            and not getattr(p, "do_not_specialize_on_alignment", False)
+        )
+        if sig.startswith("*"):
+            is_written = rt_idx in written_indices
+            exp_align = (rt_idx in aligned_rt_indices) if allow_align else None
+            v_pos = len(var_specs)
+            var_specs.append((is_kw, key, val.dtype, is_written, exp_align))
+            vid = id(val)
+            slot = var_id_map.get(vid)
+            if slot is None:
+                slot = len(var_id_map)
+                var_id_map[vid] = slot
+            alias_sig.append(slot)
+            r_slot = read_slot_by_id[vid]
+            if read_var_indices[r_slot] is None:
+                read_var_indices[r_slot] = v_pos
+            if vid in write_slot_by_id:
+                w_slot = write_slot_by_id[vid]
+                if write_var_indices[w_slot] is None:
+                    write_var_indices[w_slot] = v_pos
+        else:
+            raw_val = kwargs[key] if is_kw else args[key]
+            exp_type = type(raw_val)
+            if exp_type not in (int, float, bool):
+                return
+            exp_div16 = (raw_val % 16 == 0) if (allow_align and exp_type is int) else None
+            int_lo = int_hi = excl_lo = excl_hi = None
+            if exp_type is int:
+                bounds = _HOT_INT_BOUNDS.get(sig)
+                if bounds is None:
+                    return
+                int_lo, int_hi = bounds
+                ann = getattr(p, "annotation_type", None)
+                has_ann = isinstance(ann, str) and bool(ann)
+                if not has_ann:
+                    if sig == "i64":
+                        excl_lo, excl_hi = -(1 << 31), (1 << 31)
+                    elif sig == "u64":
+                        int_lo = 1 << 63
+            scalar_specs.append((
+                is_kw, key, rt_idx, sig, exp_type, exp_div16,
+                int_lo, int_hi, excl_lo, excl_hi,
+            ))
+
+    if any(i is None for i in read_var_indices) or any(i is None for i in write_var_indices):
+        return
+
+    plan_sig = (
+        compile_key,
+        tuple((is_kw, key, type(v), math.copysign(1.0, v) if (type(v) is float and v == 0.0) else v) for is_kw, key, v in const_checks),
+        tuple((is_kw, key, str(dt), is_w, align) for is_kw, key, dt, is_w, align in var_specs),
+        tuple(alias_sig),
+        tuple(scalar_specs),
+        launch_dev,
+    )
+    plan = {
+        "plan_sig": plan_sig,
+        "compile_key": compile_key,
+        "info": info,
+        "drv": drv,
+        "params_ref": params,
+        "sig_ref": python_signature,
+        "const_checks": tuple(const_checks),
+        "var_specs": tuple(var_specs),
+        "alias_sig": tuple(alias_sig),
+        "scalar_specs": tuple(scalar_specs),
+        "read_var_indices": tuple(read_var_indices),
+        "write_var_indices": tuple(write_var_indices),
+        "param_kinds": tuple(param_kinds),
+        "param_values_template": tuple(param_values),
+        "extra_meta": extra_meta,
+        "func_val": launch_config[0],
+        "launcher_val": launch_config[1],
+        "ctx_val": launch_config[2],
+        "bx": launch_config[6],
+        "shared": launch_config[9],
+        "scratch_align": launch_config[11],
+        "prof_align": launch_config[13],
+        "launch_dev": launch_dev,
+        "launch_flags": launch_config[15],
+    }
+    cache = getattr(jitfn, "_jt_hot_graph_cache", None)
+    if cache is None:
+        cache = {}
+        try:
+            setattr(jitfn, "_jt_hot_graph_cache", cache)
+        except (AttributeError, TypeError):
+            return
+    kw_keys = tuple(kwargs.keys()) if kwargs else ()
+    bucket = cache.setdefault((len(args), kw_keys), [])
+    # Evict stale entries and deduplicate in place
+    bucket[:] = [
+        p for p in bucket
+        if _COMPILE_CACHE.get(p["compile_key"]) is p["info"]
+        and _Driver._insts.get(p["launch_dev"]) is p["drv"]
+        and p["plan_sig"] != plan_sig
+    ]
+    if len(bucket) < 16:
+        bucket.append(plan)
+
 def _try_graph_node_launch(jitfn, args, kwargs, grid, _resolved=None):
     """Attempt to schedule a bridge launch as a native CudaLaunchOp graph node.
 
@@ -2137,6 +2649,8 @@ def _try_graph_node_launch(jitfn, args, kwargs, grid, _resolved=None):
     """
     if _IS_ROCM_BACKEND is None:
         _get_jt()
+    if not _IS_ROCM_BACKEND and _try_hot_graph_node_launch(jitfn, args, kwargs, grid):
+        return True
     if _falsey_env("JITTOR_TRITON_GRAPH_NODE"):
         return False
     if current_batch() is not None:
@@ -2210,12 +2724,23 @@ def _try_graph_node_launch(jitfn, args, kwargs, grid, _resolved=None):
         except TypeError:
             return False
 
-    if callable(grid):
+    was_callable_grid = callable(grid)
+    if was_callable_grid:
+        constexpr_names = {p.name for p in params if getattr(p, "is_constexpr", False)}
         meta = {"num_warps": options.get("num_warps", 4),
                 "num_stages": options.get("num_stages", 3)}
         meta.update(bound_arguments)
         grid = grid(meta)
-        bound_arguments = {name: meta[name] for name in bound_arguments}
+        # Upstream Triton specializes constexpr arguments before invoking grid(meta),
+        # so keep original constexpr bindings while allowing runtime operand updates.
+        bound_arguments = {
+            name: (
+                orig_val
+                if (name in constexpr_names or orig_val is None)
+                else meta.get(name, orig_val)
+            )
+            for name, orig_val in bound_arguments.items()
+        }
         if _resolved is not None:
             _resolved["grid"] = grid
             _resolved["bound_arguments"] = dict(bound_arguments)
@@ -2420,6 +2945,20 @@ def _try_graph_node_launch(jitfn, args, kwargs, grid, _resolved=None):
             read_buffers, write_buffers, launch_config,
             param_kinds, param_values, extra_meta,
         )
+        # Cache this validated launch plan for future calls with identical layout.
+        # Callable grids may mutate `meta` (e.g. overriding constexprs), so never
+        # record plans produced from a callable grid under the original call args.
+        if not was_callable_grid and not isinstance(grid, bool):
+            try:
+                _record_hot_graph_plan(
+                    jitfn, params, python_signature, args, kwargs, options,
+                    runtime_vals, aligned_rt_indices, written_indices,
+                    read_slot_by_id, write_slot_by_id,
+                    launch_config, param_kinds, param_values, extra_meta,
+                    info, drv, launch_dev,
+                )
+            except EXPECTED as exc:
+                swallowed("triton/backend.py _try_graph_node_launch: _record_hot_graph_plan", exc)
         return True
     finally:
         if before is not None and _current_device(rt) != before:
@@ -3095,11 +3634,20 @@ def _run(jitfn, args, kwargs, grid, *, warmup=False, _bound_arguments=None):
     if not warmup and callable(grid):
         # Match Triton's callable-grid contract. Buffer setup in the callback
         # must also precede device submission and argument pointer collection.
+        # Upstream specializes constexpr arguments before calling grid(meta), so
+        # keep original constexpr bindings while allowing runtime operand updates.
         meta = {"num_warps": options.get("num_warps", 4),
                 "num_stages": options.get("num_stages", 3)}
         meta.update(bound_arguments)
         grid = grid(meta)
-        bound_arguments = {name: meta[name] for name in bound_arguments}
+        bound_arguments = {
+            name: (
+                orig_val
+                if (name in constexpr_names or orig_val is None)
+                else meta.get(name, orig_val)
+            )
+            for name, orig_val in bound_arguments.items()
+        }
 
     signature = {}        # every param name -> runtime type or "constexpr"
     constants = {}        # explicit constexpr or implicit None -> python value

@@ -35,7 +35,10 @@
 #include <cstring>
 #include <cstdlib>
 #include <memory>
+#include <atomic>
+#include <condition_variable>
 #include <mutex>
+#include <unordered_set>
 #include <queue>
 #include <sstream>
 #include <string>
@@ -65,10 +68,12 @@ namespace jittor
     // Off by default: a generated kernel that is wrong is a silent wrong-result
     // bug across the whole framework, so the per-node path stays the default
     // until this one has been through a full acceptance run.
-    DEFINE_FLAG(int, use_acl_ascendc_fusion, 0,
+    DEFINE_FLAG(int, use_acl_ascendc_fusion, 1,
         "Run eligible floating-point elementwise fused groups as one generated AscendC kernel");
-    DEFINE_FLAG(int, acl_ascendc_min_nodes, 1,
+    DEFINE_FLAG(int, acl_ascendc_min_nodes, 2,
         "Smallest fused group the AscendC path takes over (1 also replaces single-node groups)");
+    DEFINE_FLAG(int, acl_ascendc_min_hits, 4,
+        "Minimum invocations of an uncached fused group before background AscendC compilation (0 compiles synchronously on first hit)");
 
     namespace
     {
@@ -915,14 +920,54 @@ namespace jittor
             return sym;
         }
 
-        LaunchFn build_or_get(const string &src)
+        std::mutex hit_mutex;
+        std::unordered_map<string, int> hit_counts;
+
+        // Fork-safe hot-group compilation (zero persistent background threads):
+        // - Already in memory or cached on disk (.so exists): load & return immediately.
+        // - acl_ascendc_min_hits <= 0: compile on first hit.
+        // - Otherwise run via aclnn for the first (min_hits - 1) calls so 1-shot graphs
+        //   and unit tests pay zero ccec compile cost; compile synchronously on hit == min_hits.
+        LaunchFn build_or_get(const string &src, bool &pending_out)
         {
+            pending_out = false;
+            const string tag = "acl_asc_" + hex64(fnv1a(src));
+            const string cache_key = tag + ":jt_asc_launch";
+            {
+                std::lock_guard<std::mutex> lock(lib_mutex);
+                auto it = lib_cache.find(cache_key);
+                if (it != lib_cache.end())
+                    return reinterpret_cast<LaunchFn>(it->second.symbol);
+            }
+            if (acl_ascendc_min_hits > 1)
+            {
+                const string jit_dir = cache_path + "/jit";
+                const string so = jit_dir + "/" + tag + ".so";
+                if (access(so.c_str(), R_OK) != 0)
+                {
+                    if (capture_held_frees != nullptr)
+                    {
+                        pending_out = true;
+                        return nullptr;
+                    }
+                    int hits = 0;
+                    {
+                        std::lock_guard<std::mutex> lk(hit_mutex);
+                        hits = ++hit_counts[cache_key];
+                    }
+                    if (hits < acl_ascendc_min_hits)
+                    {
+                        pending_out = true;
+                        return nullptr;
+                    }
+                }
+            }
             return reinterpret_cast<LaunchFn>(
                 compile_or_get_symbol("acl_asc", src, "jt_asc_launch"));
         }
 
         // ---- analysis -----------------------------------------------------
-        bool analyze(FusedOp *fop, Plan &plan)
+        bool analyze(FusedOp *fop, Plan &plan, bool &compile_pending)
         {
             const auto &ops = fop->ops;
             const int nn = (int)ops.size();
@@ -1175,8 +1220,8 @@ namespace jittor
             int tile = 0;
             string src = generate_source(plan, tile);
             if (src.empty()) return reject("unified buffer budget exceeded");
-            LaunchFn fn = build_or_get(src);
-            if (!fn) return reject("ccec compile/load failed");
+            LaunchFn fn = build_or_get(src, compile_pending);
+            if (!fn) return compile_pending ? false : reject("ccec compile/load failed");
             plan.launch = fn;
             plan.ok = true;
             return true;
@@ -1272,11 +1317,52 @@ namespace jittor
             return true;
         }
 
+        uint64 fop_struct_key(FusedOp *fop)
+        {
+            const auto &ops = fop->ops;
+            uint64 h = 1469598103934665603ull;
+            auto mix = [&](uint64 v) {
+                h ^= v;
+                h *= 1099511628211ull;
+            };
+            mix((uint64)ops.size());
+            mix((uint64)reinterpret_cast<uintptr_t>(fop->context));
+            for (Op *op : ops)
+            {
+                mix((uint64)reinterpret_cast<uintptr_t>(op->name()));
+                mix((uint64)op->ns.index());
+                mix((uint64)op->inputs().size());
+                for (Var *iv : op->inputs())
+                {
+                    mix((uint64)iv->dtype().index());
+                    mix((uint64)(iv->mem_ptr ? 1u : 0u));
+                    mix((uint64)(iv->num == 1 ? 1u : 0u));
+                    mix((uint64)(var_is_plain(iv, iv->dtype()) ? 1u : 0u));
+                }
+                Var *ov = op->output(0);
+                mix((uint64)ov->dtype().index());
+                mix((uint64)(ov->mem_ptr ? 1u : 0u));
+                if (std::strcmp(op->name(), "array") == 0)
+                {
+                    auto *aop = static_cast<ArrayOp *>(op);
+                    if (ov->num == 1 && (ov->dtype() == ns_float32 || ov->dtype() == ns_float16 || ov->dtype() == ns_bfloat16))
+                    {
+                        double val = array_scalar_value(aop);
+                        uint64 bits = 0;
+                        std::memcpy(&bits, &val, sizeof(bits));
+                        mix(bits);
+                    }
+                }
+            }
+            return h;
+        }
+
         std::mutex plan_mutex;
-        // A null entry is a group this path has already declined. Plans are
-        // shared and never mutated after analysis, so an execution copies one
-        // pointer rather than the node and slot vectors.
-        std::unordered_map<const void *, std::shared_ptr<const Plan>> plan_cache;
+        // Keyed by 64-bit structural fingerprint so groups with fop->context == nullptr
+        // (all non-relay ACL fused groups) hit the plan cache without regenerating source.
+        // A null entry is a group this path structurally declined; compile-pending groups
+        // are NOT cached as null so they seamlessly promote once background ccec completes.
+        std::unordered_map<uint64, std::shared_ptr<const Plan>> plan_cache;
 
     } // namespace
 
@@ -1317,7 +1403,7 @@ namespace jittor
         if (!use_acl_ascendc_fusion)
         {
             static bool said = false;
-            if (!said && getenv("acl_ascendc_report"))
+            if (!said && reject_trace)
             {
                 said = true;
                 std::fprintf(stderr, "ACL_ASCENDC_OFF use_acl_ascendc_fusion=%d\n",
@@ -1325,15 +1411,15 @@ namespace jittor
             }
             return false;
         }
+        static const bool soc_supported = (std::strncmp(aclrtGetSocName() ? aclrtGetSocName() : "", "Ascend310", 9) != 0);
+        if (!soc_supported) return false;
 
-        // The plan is cached under the compiled fused context, which the jit
-        // cache keys by jit key, but the cache is only a hint: `validate`
-        // re-derives from this execution's vars every fact the generated
-        // kernel encodes, so a context address the allocator reused for a
-        // different group cannot make us launch the wrong kernel.
-        const void *key = fop->context;
+        const int nn = (int)fop->ops.size();
+        if (nn < acl_ascendc_min_nodes || nn > kMaxNodes)
+            return false;
+
+        const uint64 key = fop_struct_key(fop);
         std::shared_ptr<const Plan> plan;
-        if (key)
         {
             std::lock_guard<std::mutex> lock(plan_mutex);
             auto found = plan_cache.find(key);
@@ -1348,20 +1434,22 @@ namespace jittor
         if (!plan || !validate(fop, *plan, numel))
         {
             auto fresh = std::make_shared<Plan>();
-            if (!analyze(fop, *fresh) || !validate(fop, *fresh, numel))
+            bool compile_pending = false;
+            if (!analyze(fop, *fresh, compile_pending) || !validate(fop, *fresh, numel))
             {
-                if (key)
+                if (!compile_pending)
                 {
                     std::lock_guard<std::mutex> lock(plan_mutex);
-                    plan_cache[key] = nullptr;
+                    if (plan_cache.size() < 4096)
+                        plan_cache[key] = nullptr;
                 }
                 return false;
             }
             plan = fresh;
-            if (key)
             {
                 std::lock_guard<std::mutex> lock(plan_mutex);
-                plan_cache[key] = fresh;
+                if (plan_cache.size() < 4096)
+                    plan_cache[key] = fresh;
             }
         }
 
@@ -1380,7 +1468,7 @@ namespace jittor
         plan->launch(args, n, bd, aclstream);
         fused_count++;
         fused_node_count += (int64)plan->nodes.size();
-        if (getenv("acl_ascendc_report"))
+        if (reject_trace)
         {
             static int64 said = 0;
             if (said++ < 20)

@@ -514,6 +514,11 @@ def logsumexp(input, dim, keepdim=False):
         res = backend_op("reduce_ext")(input, 3, 0.0, bool(keepdim))
         if res is not None:
             return res
+    if isinstance(input, jt.Var) and nd >= 1 and norm_dims and input.numel() > 0:
+        from jittor._runtime.dispatch import try_dispatch
+        fast = try_dispatch("nn.logsumexp", input, norm_dims, bool(keepdim))
+        if fast is not None:
+            return fast
 
     if input.numel() == 0:
         with jt.flag_scope(amp_reg=jt.amp_flags.disabled):

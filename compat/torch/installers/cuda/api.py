@@ -892,7 +892,7 @@ class _Event:
         elif not isinstance(stream, _Stream):
             raise TypeError("record expects a torch.cuda.Stream or None")
         dev_idx = stream._device_index()
-        if _has_native_cuda_device(dev_idx):
+        if _has_native_cuda_device(dev_idx) and not (jt.compiler.has_acl and int(stream.cuda_stream) == 0):
             create_fn = getattr(jt.core, "_cuda_user_event_create", None)
             record_fn = getattr(jt.core, "_cuda_user_event_record", None)
             if callable(create_fn) and callable(record_fn):
@@ -1296,6 +1296,31 @@ def _cuda_mem_get_info_fn():
     return fn
 
 
+_ACL_MEM_GET_INFO_CACHE = [False, None]
+
+
+def _acl_mem_get_info_fn():
+    if _ACL_MEM_GET_INFO_CACHE[0]:
+        return _ACL_MEM_GET_INFO_CACHE[1]
+    _ACL_MEM_GET_INFO_CACHE[0] = True
+    try:
+        import ctypes as _ct
+        _lib = _ct.CDLL("libascendcl.so")
+        _fn = _lib.aclrtGetMemInfo
+        _fn.argtypes = [_ct.c_int, _ct.POINTER(_ct.c_size_t), _ct.POINTER(_ct.c_size_t)]
+        _fn.restype = _ct.c_int
+        def _query():
+            free_b, total_b = _ct.c_size_t(), _ct.c_size_t()
+            if _fn(1, _ct.byref(free_b), _ct.byref(total_b)) == 0 and total_b.value > 0:
+                return (int(free_b.value), int(total_b.value))
+            return None
+        _ACL_MEM_GET_INFO_CACHE[1] = _query
+        return _query
+    except (OSError, AttributeError, TypeError, ValueError) as exc:
+        swallowed("torch/installers/cuda/api.py _acl_mem_get_info_fn: aclrtGetMemInfo", exc)
+        return None
+
+
 def _mem_get_info(device=None, *a, **k):
     """torch.cuda.mem_get_info(device): the driver's free/total for *that* card.
 
@@ -1306,6 +1331,8 @@ def _mem_get_info(device=None, *a, **k):
     """
     fn = _cuda_mem_get_info_fn()
     index = _cuda_device_index(device)
+    if not fn and jt.compiler.has_acl:
+        fn = _acl_mem_get_info_fn()
     if fn:
         previous = current_device()
         try:
@@ -1369,27 +1396,57 @@ def _is_torch_dispatch_disabled():
     return getattr(_TORCH_DISPATCH_DISABLED_STATE, "depth", 0) > 0
 
 
+_SET_TF_DISABLED_DEPTH = getattr(
+    getattr(jt, "core", None), "_set_torch_function_disabled_depth", None
+)
+
+
+def _sync_tf_disabled_depth(depth):
+    if _SET_TF_DISABLED_DEPTH is not None:
+        _SET_TF_DISABLED_DEPTH(depth)
+
+
 class DisableTorchFunctionSubclass:
     """Temporarily suppress subclass __torch_function__ overrides."""
 
     def __enter__(self):
         state = _TORCH_FUNCTION_STATE
-        state.depth = getattr(state, "depth", 0) + 1
+        depth = getattr(state, "depth", 0) + 1
+        state.depth = depth
+        _sync_tf_disabled_depth(depth)
 
     def __exit__(self, exc_type, exc_value, traceback):
-        _TORCH_FUNCTION_STATE.depth -= 1
+        depth = max(0, getattr(_TORCH_FUNCTION_STATE, "depth", 0) - 1)
+        _TORCH_FUNCTION_STATE.depth = depth
+        _sync_tf_disabled_depth(depth)
 
 
 class _EnableTorchFunction:
     """Temporarily re-enable __torch_function__ dispatch."""
 
+    def __init__(self):
+        self._local = threading.local()
+
     def __enter__(self):
+        local = getattr(self, "_local", None)
+        if local is None:
+            local = self.__dict__.setdefault("_local", threading.local())
         state = _TORCH_FUNCTION_STATE
-        self._prev = getattr(state, "depth", 0)
+        prev = getattr(state, "depth", 0)
+        stack = getattr(local, "prev_stack", None)
+        if stack is None:
+            local.prev_stack = [prev]
+        else:
+            stack.append(prev)
         state.depth = 0
+        _sync_tf_disabled_depth(0)
 
     def __exit__(self, exc_type, exc_value, traceback):
-        _TORCH_FUNCTION_STATE.depth = self._prev
+        local = getattr(self, "_local", None)
+        stack = getattr(local, "prev_stack", None) if local is not None else None
+        prev = stack.pop() if stack else 0
+        _TORCH_FUNCTION_STATE.depth = prev
+        _sync_tf_disabled_depth(prev)
 
 
 class _DisableTorchDispatch:
@@ -1431,11 +1488,15 @@ class _DisableAutocast:
 def _torch_function_override(tp):
     """The `__torch_function__` that dispatch should call for `tp`, or None.
 
-    None for plain Vars, while dispatch is disabled on this thread, and for
-    a type whose hook is `torch._C._disabled_torch_function_impl`: torch
-    treats such a type (`nn.Parameter` is one) as having no override.
+    None for plain Vars, exact base ``nn.Parameter`` (matching PyTorch 2.11,
+    which excludes exact ``Parameter`` from ``__torch_function__`` even if
+    ``nn.Parameter.__torch_function__`` is mutated while letting subclasses
+    inherit it), while dispatch is disabled on this thread, and for a type
+    whose hook is ``torch._C._disabled_torch_function_impl``.
     """
-    if tp is jt.Var or getattr(_TORCH_FUNCTION_STATE, "depth", 0):
+    if (tp is jt.Var
+            or tp.__dict__.get("_torch_is_base_parameter", False)
+            or getattr(_TORCH_FUNCTION_STATE, "depth", 0)):
         return None
     override = getattr(tp, "__torch_function__", None)
     if override is None or override is _api_c_mod__disabled_torch_function_impl:

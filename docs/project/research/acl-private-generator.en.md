@@ -105,7 +105,7 @@ replace these cases. Cross-backend floating-point bitwise identity is not requir
 
 ## Manual minimal reproducer
 
-The [reproducer](https://github.com/Jittor/jittor/blob/2.0-refactor/tools/probes/acl/private_generator_repro.py)
+The [reproducer](https://github.com/Jittor/jittor/blob/master/tools/probes/acl/private_generator_repro.py)
 compares small default/explicit draws and records whether offset methods exist.
 The operator must arrange device admission and isolated caches first. This tool
 does not authorize resource use or build a Core.

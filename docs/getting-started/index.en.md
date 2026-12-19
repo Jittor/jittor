@@ -6,9 +6,9 @@ Start with [installation](installation.en.md), then [quickstart](quickstart.en.m
 
 | Your task | Read next |
 | --- | --- |
-| Learn tensors, gradients and training | [Complete introductory tutorial](https://github.com/Jittor/jittor/blob/2.0-refactor/examples/notebooks/getting_started.md) |
+| Learn tensors, gradients and training | [Complete introductory tutorial](https://github.com/Jittor/jittor/blob/master/examples/notebooks/getting_started.md) |
 | Run an existing PyTorch script | [Torch compatibility guide](../compatibility/torch.en.md) |
-| Continue with a course | [Tutorial directory](https://github.com/Jittor/jittor/blob/2.0-refactor/examples/notebooks/README.md) |
+| Continue with a course | [Tutorial directory](https://github.com/Jittor/jittor/blob/master/examples/notebooks/README.md) |
 | Look up function arguments | [API reference](../api/index.en.md) |
 
 ## Run the full tutorials

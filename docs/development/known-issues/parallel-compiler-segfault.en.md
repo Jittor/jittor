@@ -41,7 +41,7 @@ differ in mechanism, trigger conditions and fix:
 
 ### Symptoms
 
-A bare `python3 某个脚本.py` **hangs deterministically** when it genuinely needs to compile
+A bare `python3 some_script.py` **hangs deterministically** when it genuinely needs to compile
 (cold cache, changed `src/`, a new custom operator), not intermittently:
 
 - the parent process is `S (sleeping)` and `/proc/<pid>/wchan` is `unix_stream_read_generic`;
@@ -62,7 +62,7 @@ cat > /tmp/bare.py <<'PY'
 import jittor as jt
 print((jt.ones((3, 3)) * 2).sum().item())
 PY
-python3 /tmp/bare.py          # 修复前：永远不返回
+python3 /tmp/bare.py          # before the fix: never returns
 ```
 
 Before the fix this script **never made progress in any of seven** runs limited to 1800s, 900s,
@@ -83,10 +83,10 @@ Three things combine, and all three are required:
    `forkserver`.** On this machine `multiprocessing.get_start_method()` returns `forkserver`.
 
 3. **`forkserver` re-executes `__main__`.** `ForkServer._preload_modules` is always
-   `['__main__']`; when `__main__.__spec__` is `None` (that is, the `python3 脚本.py` style
+   `['__main__']`; when `__main__.__spec__` is `None` (that is, the `python3 script.py` style
    of invocation), `spawn.get_preparation_data()` takes the `init_main_from_path` branch, so the
    first thing the fork server does after starting is
-   `spawn.import_main_path()` -> `runpy.run_path(脚本, run_name='__mp_main__')` -- **running
+   `spawn.import_main_path()` -> `runpy.run_path(script, run_name='__mp_main__')` -- **running
    the user's script again, verbatim**.
 
 That closes the loop: the re-run script reaches its own `import jittor` and polls in
@@ -95,9 +95,9 @@ That closes the loop: the re-run script reaches its own `import jittor` and poll
 while the fork server never reaches its `accept()`.
 
 ```
-父进程   持有 jittor.lock ──等待──> fork server 交回 worker pid
-                                        │
-fork server  重跑脚本 → import jittor ──等待──> jittor.lock
+parent       holds jittor.lock ──waits for──> a worker pid from the fork server
+                                                        │
+fork server  re-runs the script → import jittor ──waits for──> jittor.lock
 ```
 
 Neither side moves, and the compiler is never started even once.
@@ -143,7 +143,7 @@ same file:
 
 `hrtimer_nanosleep` corresponds to the `time.sleep(0.05 / 0.5)` polling in `_acquire()`.
 
-**One red herring**: a third process is present at the scene, `python3 <脚本>`, `pipe_wait`,
+**One red herring**: a third process is present at the scene, `python3 <script>`, `pipe_wait`,
 whose parent is the main process. It is not part of the deadlock; it is the **pre-forked
 symbolization helper** in `src/utils/tracer.cc`, which by design blocks forever in
 `read(request_fd, ...)`. Do not count it when attributing the failure.
@@ -244,9 +244,9 @@ Same machine, same script, each run starting from a cold cache after
 `rm -rf $JITTOR_HOME/.cache`:
 
 ```
-                     修复前                      修复后
-trial 1     240s 到期，DONE=0，cc1plus=0      61s，跑完
-trial 2     240s 到期，DONE=0，cc1plus=0      61s，跑完
+                     before fix                after fix
+trial 1    240s timeout, DONE=0, cc1plus=0    61s, completed
+trial 2    240s timeout, DONE=0, cc1plus=0    61s, completed
 ```
 
 240s was this round's limit; the same reproduction had previously also hung once each under
@@ -257,8 +257,8 @@ files.
 Control runs (after the fix, same code):
 
 ```
-python3 guarded.py            5.7s   （脚本带 if __name__ == "__main__" 保护）
-python3 bare.py（热缓存）      1.7s
+python3 guarded.py            5.7s   (script has an if __name__ == "__main__" guard)
+python3 bare.py (warm cache)  1.7s
 python3 -m pytest tests/core  37.3s
 ```
 
@@ -266,8 +266,8 @@ python3 -m pytest tests/core  37.3s
 Which switch actually works (same cold cache, pre-fix code):
 
 ```
-W1  use_parallel_op_compiler=0    rc=124（600s 到期），DONE=0   —— 无效
-W2  DISABLE_MULTIPROCESSING=1     rc=0，336s，DONE=1           —— 有效
+W1  use_parallel_op_compiler=0    rc=124 (600s timeout), DONE=0   -- no effect
+W2  DISABLE_MULTIPROCESSING=1     rc=0, 336s, DONE=1              -- works
 ```
 
 W1 hangs in exactly the same place as the default setting (both logs end with
@@ -325,7 +325,7 @@ A dedicated probe (`use_cuda=0`, 50 distinct CPU fused kernels, an isolated `JIT
 the `jit/` directory cleared before each measurement, two rounds):
 
 ```
-          单进程编译 50 个核     两个进程各编译 50 个互不相同的核（同一缓存）
+          1 process, 50 kernels    2 processes, 50 distinct kernels each (same cache)
 par=16          7s / 7s                       14s / 13s
 par=0          43s / 42s                       88s / 86s
 ```
@@ -353,12 +353,12 @@ The whole `tests/ops` suite, **restored from the same hot-cache snapshot with `r
 every run**:
 
 ```
-                          耗时    通过/失败/跳过        并发编译器数(峰值/均值)
-修复后 par=16 (1)         183s    740 / 4 / 91                18 / 2.9
-修复后 par=0  (1)         219s    740 / 4 / 91                19 / 3.6
-修复后 par=16 (2)         216s    740 / 4 / 91                17 / 3.4
-修复后 par=0  (2)         204s    740 / 4 / 91                 4 / 2.1
-修复前 par=16             201s    740 / 4 / 91                 3 / 1.3
+                             time    passed/failed/skipped    concurrent compilers (peak/mean)
+after fix  par=16 (1)        183s    740 / 4 / 91                          18 / 2.9
+after fix  par=0  (1)        219s    740 / 4 / 91                          19 / 3.6
+after fix  par=16 (2)        216s    740 / 4 / 91                          17 / 3.4
+after fix  par=0  (2)        204s    740 / 4 / 91                           4 / 2.1
+before fix par=16            201s    740 / 4 / 91                           3 / 1.3
 ```
 
 The `FAILED` sets of the five runs are **identical entry by entry** (the same 4 pre-existing

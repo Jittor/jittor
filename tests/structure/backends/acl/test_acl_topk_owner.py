@@ -47,7 +47,7 @@ aclnnStatus aclnnTopk(void*, uint64_t, aclOpExecutor*, aclrtStream);
 #include <vector>
 namespace jittor {
 using std::string; using std::vector;
-enum Dtype { ns_float16, ns_float32, ns_int64, ns_int32 };
+enum Dtype { ns_float16, ns_bfloat16, ns_float32, ns_int64, ns_int32 };
 struct Var { Dtype type; Dtype dtype() const { return type; } };
 struct Check { bool ok; template<class T> Check& operator<<(const T&) { return *this; }
     ~Check() noexcept(false) { if (!ok) throw std::runtime_error("guard"); } };
@@ -109,7 +109,7 @@ int main() {
     assert(queries == 3 && launches == 3);
     for (int failure = 0; failure < 5; failure++) {
         runner.outputShapes = {{2,17}, {2,17}}; ids.type = ns_int64;
-        if (failure == 0) soc = "Ascend910B3"; else soc = "Ascend310P3";
+        if (failure == 0) soc = "AscendUnknown"; else soc = "Ascend310P3";
         if (failure == 1) ids.type = ns_int32;
         if (failure == 2) runner.outputShapes[1][1] = 16;
         if (failure == 3) runner.outputShapes = {{2,0}, {2,0}};

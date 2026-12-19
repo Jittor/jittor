@@ -1,6 +1,9 @@
 """Independent optional runtime integrations and their structured report."""
 
 from __future__ import absolute_import
+from importlib import import_module
+from importlib.util import find_spec
+
 from .diagnostics import EXPECTED, swallowed
 from .transaction import active_transaction
 
@@ -10,32 +13,25 @@ def _warning(logger, message):
         logger.w(message)
 
 
+def _optional_shim(name, logger):
+    path = "jittor.compat." + name
+    try:
+        if find_spec(path) is None:
+            return {"ok": False, "status": "unavailable", "error": path + " is not installed"}
+        shim = import_module(path)
+        result = {"ok": True}
+        if name == "vllm":
+            result["armed"] = bool(shim.register())
+        return result
+    except EXPECTED as error:
+        # A missing dependency inside an installed shim is a real failure.
+        swallowed("integrations.py optional shim " + name, error)
+        _warning(logger, "external runtime patch %s skipped: %s" % (name, error))
+        return {"ok": False, "error": "%s: %s" % (type(error).__name__, error)}
+
+
 def apply_external_runtime_patches(logger=None, transaction=None):
-    report = {}
-
-    try:
-        from jittor.compat import triton as _triton_compat  # noqa: F401
-
-        report["triton_shim"] = {"ok": True}
-    except EXPECTED as error:
-        swallowed("integrations.py apply_external_runtime_patches: from jittor.compat import triton as _triton_compat # no...", error)
-        report["triton_shim"] = {
-            "ok": False,
-            "error": "%s: %s" % (type(error).__name__, error),
-        }
-        _warning(logger, "external runtime patch triton skipped: %s" % error)
-
-    try:
-        from jittor.compat import vllm as _vllm_compat
-
-        report["vllm_shim"] = {"ok": True, "armed": bool(_vllm_compat.register())}
-    except EXPECTED as error:
-        swallowed("integrations.py apply_external_runtime_patches: from jittor.compat import vllm as _vllm_compat", error)
-        report["vllm_shim"] = {
-            "ok": False,
-            "error": "%s: %s" % (type(error).__name__, error),
-        }
-        _warning(logger, "external runtime patch vllm skipped: %s" % error)
+    report = {name + "_shim": _optional_shim(name, logger) for name in ("triton", "vllm")}
 
     try:
         from jittor.compat.module_patcher import install_module_patches

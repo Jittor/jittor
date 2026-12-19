@@ -1044,17 +1044,19 @@ void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync,
         // so they take the graph lock first.
         state->vars = move(vars);
         async_exec_hold_active_bindings();
-        async_exec_submit([state, entry_device]() mutable {
-            #ifdef HAS_ACCELERATOR
-            if (entry_device >= 0 && entry_device != current_device())
-                set_current_device(entry_device);
-            #endif
-            run_exec_plan(runtime_executor(), state->plan, *state->fused_op, state->vars,
-                          false, entry_device);
-            state.reset();
-        });
-        pipeline.last_run_ops = Op::number_of_created_ops;
-        return;
+        if (async_exec_try_submit([state, entry_device]() mutable {
+                #ifdef HAS_ACCELERATOR
+                if (entry_device >= 0 && entry_device != current_device())
+                    set_current_device(entry_device);
+                #endif
+                run_exec_plan(runtime_executor(), state->plan, *state->fused_op, state->vars,
+                              false, entry_device);
+                state.reset();
+            })) {
+            pipeline.last_run_ops = Op::number_of_created_ops;
+            return;
+        }
+        vars = move(state->vars);
     }
     if (defer_only) {
         pipeline.last_run_ops = prev_last_run_ops;

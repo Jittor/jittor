@@ -1295,21 +1295,120 @@ def _call_for_per_sample_grads(module, batch_size=None, loss_reduction="sum", ba
     return _wrapper
 
 
+def _rms_norm_portable_fp32(x, normalized_shape, weight, eps):
+    """Shared ATen-parity RMSNorm fallback keeping statistics in FP32 under autocast."""
+    import jittor as _jt2
+    name = _dtype_to_str(x.dtype)
+    wide = "float32" if name in ("float16", "bfloat16") else name
+    ndn = len(normalized_shape)
+    dims = tuple(range(x.ndim - ndn, x.ndim))
+    with _jt2.flag_scope(amp_reg=_jt2.amp_flags.disabled):
+        y = x if name == wide else x.cast(wide)
+        v = (y ** 2).mean(dims, keepdims=True)
+        y = y * _jt2.rsqrt(v + eps)
+        if weight is not None:
+            # Cast only when the parameter's dtype actually differs: `cast` is
+            # dispatched with an explicit backend, and calling it on a parameter
+            # that lives on another device than the activation (which the plain
+            # binary op tolerates) turns a promotion into a hard failure.
+            if _dtype_to_str(weight.dtype) != wide:
+                weight = weight.cast(wide)
+            y = y * weight
+        return y if name == wide else y.cast(name)
+
+
+_ACL_RMS_UNIT_CACHE = {}
+
+
+def _try_acl_rms_norm(x, normalized_shape, weight, eps):
+    """Dispatch stock ``nn.RMSNorm`` / ``F.rms_norm`` to fused ACL RMSNorm."""
+    if not (
+        getattr(jt.flags, "use_acl", 0)
+        and jt.flags.use_cuda
+        and len(normalized_shape) == 1
+        and isinstance(eps, _Real)
+        and _math.isfinite(float(eps))
+        and eps > 0
+    ):
+        return None
+    name = _dtype_to_str(x.dtype)
+    if name not in ("float16", "bfloat16", "float32"):
+        return None
+    width = int(normalized_shape[0])
+    if width <= 0 or tuple(int(s) for s in x.shape[-1:]) != (width,):
+        return None
+    if name == "float16" and width < 16:
+        return None
+    from jittor._core.var import device_scope_like
+    from jittor._runtime.dispatch import dispatch_context
+    tensors = (x,) if weight is None else (x, weight)
+    if dispatch_context(tensors).backend != "acl":
+        return None
+    if weight is None:
+        dev_id = getattr(x, "device_id", -1)
+        if dev_id < 0:
+            dev_id = int(jt.core.current_device())
+        key = (dev_id, width, name)
+        w = _ACL_RMS_UNIT_CACHE.get(key)
+        if w is None:
+            with device_scope_like(x, prefer_reference=True):
+                w = jt.ones((width,), dtype=name)
+                w.stop_grad()
+            _ACL_RMS_UNIT_CACHE[key] = w
+    else:
+        if tuple(int(s) for s in weight.shape) != (width,):
+            return None
+        w = weight
+        w_name = _dtype_to_str(w.dtype)
+        if not w._storage_is_contiguous():
+            w = w.contiguous()
+        if w_name != name:
+            if name == "float32" and w_name in ("float16", "bfloat16"):
+                # Tiny 1D weight cast preserves exact FP32 compute semantics.
+                w = w.cast("float32")
+            elif name in ("float16", "bfloat16") and w_name == "float32" and jt.flags.no_grad:
+                # aclnnRmsNorm accepts (fp16/bf16 x, fp32 gamma) directly in inference.
+                pass
+            else:
+                return None
+    op_name = "nn.rms_norm.inference" if jt.flags.no_grad else "nn.rms_norm.training"
+    out = _try_dispatch(op_name, x, w, float(eps))
+    if out is not None and jt.flags.no_grad and isinstance(out, jt.Var) and x._storage_is_contiguous():
+        w_tag = None if weight is None else w
+        out._jt_rms_norm_src = (
+            x,
+            x.var_ptr,
+            x._saved_storage_version(),
+            w_tag,
+            None if w_tag is None else w_tag.var_ptr,
+            None if w_tag is None else w_tag._saved_storage_version(),
+            float(eps),
+            out.var_ptr,
+            out._saved_storage_version(),
+        )
+    return out
+
+
 def _try_single_round_rms_norm(x, normalized_shape, weight, eps):
     """Fuse CUDA normalization over a trailing row (inference and training)."""
     name = _dtype_to_str(x.dtype)
-    wname = None if weight is None else _dtype_to_str(weight.dtype)
+    if len(normalized_shape) != 1 or tuple(x.shape[-1:]) != normalized_shape:
+        return None
+    if weight is None:
+        if (not _output_requires_grad_fn(x)
+                and name in ("float16", "bfloat16", "float32")
+                and (x._storage_is_contiguous() or name in ("float16", "bfloat16"))):
+            return _try_dispatch("nn.rms_norm.weightless.inference", x, eps)
+        return None
+    wname = _dtype_to_str(weight.dtype)
     if (
-        weight is None
-        or (wname != name and not (wname == "float32" and name in ("float16", "bfloat16")))
-        or len(normalized_shape) != 1
-        or tuple(x.shape[-1:]) != normalized_shape
+        (wname != name and not (wname == "float32" and name in ("float16", "bfloat16")))
         or tuple(weight.shape) != normalized_shape
         or not weight._storage_is_contiguous()
     ):
         return None
     if not _output_requires_grad_fn(x, weight):
-        if name not in ("float16", "bfloat16"):
+        if name not in ("float16", "bfloat16", "float32"):
             return None
         if not x._storage_is_contiguous():
             return _try_dispatch("nn.rms_norm.view.inference", x, weight, eps)
@@ -1361,43 +1460,10 @@ class RMSNorm(nn.Module):
         fast = _try_single_round_rms_norm(x, self.normalized_shape, self.weight, eps)
         if fast is not None:
             return fast
-        if (
-            _jt2.flags.no_grad
-            and getattr(_jt2.flags, "use_acl", 0)
-            and name == "float16"
-            and self.weight is not None
-            and _dtype_to_str(self.weight.dtype) == "float16"
-            and len(self.normalized_shape) == 1
-            and self.normalized_shape[0] >= 16
-            and tuple(x.shape[-1:]) == self.normalized_shape
-            and tuple(self.weight.shape) == self.normalized_shape
-            and x._storage_is_contiguous()
-            and self.weight._storage_is_contiguous()
-            and isinstance(eps, _Real)
-            and _math.isfinite(float(eps))
-            and eps > 0
-        ):
-            # Stock RMSNorm multiplies its weight before the final half cast.
-            # The ACL kernel preserves that contract with FP32 statistics.
-            # The portable computation handles the remaining layouts.
-            fast = _try_dispatch("nn.rms_norm.inference", x, self.weight, float(eps))
-            if fast is not None:
-                return fast
-        ndn = len(self.normalized_shape)
-        dims = tuple(range(x.ndim - ndn, x.ndim))
-        y = x.cast(wide)
-        v = (y ** 2).mean(dims, keepdims=True)
-        y = y * _jt2.rsqrt(v + eps)
-        if self.weight is not None:
-            # Cast only when the parameter's dtype actually differs: `cast` is
-            # dispatched with an explicit backend, and calling it on a parameter
-            # that lives on another device than the activation (which the plain
-            # binary op tolerates) turns a promotion into a hard failure.
-            weight = self.weight
-            if _dtype_to_str(weight.dtype) != wide:
-                weight = weight.cast(wide)
-            y = y * weight
-        return y.cast(name)
+        fast = _try_acl_rms_norm(x, self.normalized_shape, self.weight, eps)
+        if fast is not None:
+            return fast
+        return _rms_norm_portable_fp32(x, self.normalized_shape, self.weight, eps)
 
 
 def _act_fn(activation):
@@ -1635,26 +1701,15 @@ def _adaptive_max_pool2d(input, output_size, return_indices=False):
     return nn.AdaptiveMaxPool2d(output_size, return_indices=return_indices)(input)
 
 
-def _is_plain_linear_type(tp, base_types):
-    if tp in base_types:
-        return True
-    if not issubclass(tp, jt.Var):
-        return False
-    if getattr(tp, "__torch_dispatch__", None) is not None:
-        return False
-    from ..cuda.api import _torch_function_override
-    return _torch_function_override(tp) is None
-
-
 @_fx_wrap
 def _linear(input, weight, bias=None):
     _context = get_install_context(jt)
-    state = _context.state
-    base_types = (jt.Var, state["Var"], state.get("Parameter"))
-    if (not _is_plain_linear_type(type(weight), base_types)
-            or not _is_plain_linear_type(type(input), base_types)
-            or (bias is not None and not _is_plain_linear_type(type(bias), base_types))):
-        target = _context.target_namespace
+    target = _context.target_namespace
+    tensor_type = _context.state["Var"]
+    param_type = _context.state.get("Parameter")
+    if (type(weight) not in (jt.Var, tensor_type, param_type)
+            or type(input) not in (jt.Var, tensor_type, param_type)
+            or (bias is not None and type(bias) not in (jt.Var, tensor_type, param_type))):
         from ...wrapper_subclass import dispatch_subclass_op
         lin_args = (input, weight) if bias is None else (input, weight, bias)
         handled, res = dispatch_subclass_op(
@@ -1665,7 +1720,7 @@ def _linear(input, weight, bias=None):
         )
         if handled:
             return res
-    _jt_linear = state["nn_extra_native"]['_jt_linear']
+    _jt_linear = _context.state["nn_extra_native"]['_jt_linear']
     if hasattr(weight, "ndim") and weight.ndim == 1:
         out = (input * weight).sum(-1)
         return out if bias is None else out + bias

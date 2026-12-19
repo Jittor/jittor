@@ -19,6 +19,8 @@
 
 namespace jittor {
 
+DECLARE_RUNTIME_FLAG(bool, no_grad);
+
 // Kernel template: unary_op.jit.cc
 static auto make_binary = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
 static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
@@ -969,13 +971,17 @@ VarPtr fold_number_cast(Var* x, NanoString dtype) {
         }
         VarPtr out = make_array(converted, x->shape, dtype);
         out->set_flag(VarFlags::_python_number);
+        out->set_stop_grad();
         return out;
     }
     long double value;
     if (!read_integral(x->dtype(), array->ptr<char>(), value)) return VarPtr();
     alignas(8) char converted[8];
     if (!write_exact(dtype, value, converted)) return VarPtr();
-    return make_array(converted, x->shape, dtype);
+    VarPtr out = make_array(converted, x->shape, dtype);
+    out->set_flag(VarFlags::_python_number);
+    out->set_stop_grad();
+    return out;
 }
 } // namespace
 
@@ -1067,11 +1073,13 @@ UnaryOp::UnaryOp(Var* x, NanoString op) : x(x) {
     bool bout = ns.get(NanoString::_no_need_back_out);
     if (bin || bout) {
         set_flag(OpFlags::_manual_set_vnbb);
-        if (!bin) {
-            x->set_flag(VarFlags::_needed_by_backward);
-        }
-        if (!bout) {
-            y->set_flag(VarFlags::_needed_by_backward);
+        if (!runtime_flag_no_grad() && !y->is_stop_grad() && !x->is_stop_grad()) {
+            if (!bin) {
+                x->set_flag(VarFlags::_needed_by_backward);
+            }
+            if (!bout) {
+                y->set_flag(VarFlags::_needed_by_backward);
+            }
         }
     }
 }

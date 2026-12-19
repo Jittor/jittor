@@ -333,8 +333,8 @@ def _api_iter(self):
     if not self.ndim:
         raise TypeError("iteration over a 0-d tensor")
     elems = self.unbind(0)
-    if self.placement_backend == 1:
-        from jittor.backends.cuda.kernels.indexing.host_cache import tag_iter_elements
+    if self.placement_backend in (1, 2):
+        from jittor._runtime.host_cache import tag_iter_elements
         elems = tag_iter_elements(self, elems)
     return iter(elems)
 
@@ -824,14 +824,15 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     # bare `return False` -- so state the one restriction that is left.
     register_fidelity(
         "torch.Tensor.pin_memory", _pin_memory, Fidelity.APPROXIMATE,
-        "Returns an independent host-resident copy that is_pinned() reports as "
-        "pinned; jittor has no page-locked allocator, so a non_blocking "
-        "host-to-device transfer out of it is still synchronous, and a tensor "
-        "already on an accelerator is copied rather than refused.")
+        "Allocates page-locked host storage on CUDA for asynchronous "
+        "non_blocking H2D transfers (with host-resident copy fallback on "
+        "CPU-only builds); a tensor already on an accelerator is copied to "
+        "pinned host storage rather than refused.")
     register_fidelity(
         "torch.Tensor.is_pinned", _is_pinned, Fidelity.APPROXIMATE,
-        "True exactly for a tensor pin_memory() produced; the buffer is host "
-        "memory but not page-locked.")
+        "On CUDA builds, checks physical page-locked host storage residency "
+        "(preserved across zero-copy views); on CPU-only builds, tracks "
+        "tensors produced by pin_memory().")
 
     # torch's Tensor.where(condition, other): elements of *self* where condition is
     # True, else from `other`. jittor's native Var.where treats *self* as the condition

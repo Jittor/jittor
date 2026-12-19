@@ -125,6 +125,8 @@ def inv(x):
     if isinstance(x, ComplexNumber):
         return complex_inv(x)
     import jittor as jt
+    if x.ndim < 2 or x.shape[-1] != x.shape[-2]:
+        raise np.linalg.LinAlgError("inv expects square matrices")
     eager = _try_cuda_eager_f32(jt, "_cuda_eager_inv_f32", x)
     if eager is not None:
         return eager
@@ -218,7 +220,11 @@ def inv_ex(x, *, check_errors=False, out=None):
             "mask is unconditionally all-true (check_errors=True *is* honoured)")
     inverse = inv(x)
     info_shape = tuple(int(s) for s in x.shape[:-2])
-    info = jt.zeros(info_shape, dtype="int32")
+    from jittor._core.var import device_scope_like
+    from ..nn import ComplexNumber
+    reference = x.value if isinstance(x, ComplexNumber) else x
+    with device_scope_like(reference, prefer_reference=True):
+        info = jt.zeros(info_shape, dtype="int32")
     if out is not None:
         out_inverse, out_info = out
         out_inverse.assign(inverse)
@@ -555,6 +561,11 @@ def _solve_matrix(a, b, known=None):
     ``known`` is the solution when it has been computed already: the result
     then has that value without solving again, and the gradients of a solve.
     """
+    # The result follows the RHS dtype. Promote a narrower coefficient
+    # matrix before taping so native CUDA LU and its adjoint share a dtype.
+    if (a.dtype != b.dtype and _jittor_dtype_name(a.dtype) == "float32"
+            and _jittor_dtype_name(b.dtype) == "float64"):
+        a = a.cast(b.dtype)
     return _Solve(a, b, known)(a, b)
 
 

@@ -25,7 +25,7 @@ def _populate(root):
                         "cfg0123abcd")
     os.makedirs(os.path.join(tree, "jit"))
     os.makedirs(os.path.join(tree, "tmp"))
-    for name in ("jtcuda", "cutt", "cub", "nccl", "cutlass", "mkl", "msvc",
+    for name in ("jtcuda", "jtnvcc", "cutt", "cub", "nccl", "cutlass", "mkl", "msvc",
                  "dataset", "auto_diff", "torch-shim"):
         os.makedirs(os.path.join(root, name))
     open(os.path.join(root, "probe.json"), "w").close()
@@ -44,9 +44,10 @@ class TestCleanCacheLayout(unittest.TestCase):
                       for path in jit_utils.cache_group_paths(group, self.root))
 
     def test_cleaning_the_build_trees_does_not_delete_the_cuda_toolkit(self):
-        """`glob("jt*")` matched `jtcuda` too."""
+        """`glob("jt*")` matched `jtcuda` and `jtnvcc` too."""
         self.assertEqual(self.names("core"), ["jt1.3.11"])
         self.assertIn("jtcuda", self.names("cuda"))
+        self.assertIn("jtnvcc", self.names("cuda"))
 
     def test_swap_files_are_found_inside_the_build_tree(self):
         """It used to remove `<root>/tmp`, which has never existed."""

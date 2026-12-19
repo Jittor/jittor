@@ -303,7 +303,8 @@ class Optimizer(object):
         defaults = getattr(self, "defaults", None)
         if isinstance(defaults, dict):
             for key, value in defaults.items():
-                group.setdefault(key, value)
+                if key not in ("param_groups", "params"):
+                    group.setdefault(key, value)
 
     def add_param_group(self, group):
         _normalize_param_group(group)
@@ -344,6 +345,35 @@ class Optimizer(object):
         else:
             raise NotImplementedError
 
+    def _grads_are_untouched_zeros(self):
+        if not self.__zero_grad:
+            return False
+        cache = self.__dict__.get("_zero_grad_cache")
+        zero_lists = self.__dict__.get("_zero_grad_lists")
+        for pg in self.param_groups:
+            pg_grads = pg.get("grads")
+            if not pg_grads:
+                continue
+            zlist = zero_lists.get(id(pg)) if zero_lists is not None else None
+            if (
+                zlist is not None
+                and len(zlist) == len(pg_grads)
+                and all(
+                    g is not None
+                    and getattr(g, "id", None) == getattr(z, "id", -1)
+                    for g, z in zip(pg_grads, zlist)
+                )
+            ):
+                continue
+            if cache is None:
+                return False
+            for g in pg_grads:
+                if g is None:
+                    continue
+                if id(g) not in cache or getattr(g, "id", None) != getattr(cache[id(g)], "id", -1):
+                    return False
+        return True
+
     def clip_grad_norm(self, max_norm:float, norm_type:int=2):
         r"""Clips gradient norm of this optimizer.
         The norm is computed over all gradients together.
@@ -368,7 +398,6 @@ class Optimizer(object):
             opt.step()
 
         """
-        if self.__zero_grad: return
         _realign_state_buffers(self.param_groups)
         grads = []
         for pg in self.param_groups:
@@ -376,6 +405,9 @@ class Optimizer(object):
                 if not _param_requires_grad(p) or not _grad_matches_param(p, g): continue
                 grads.append(g)
         if len(grads) == 0: return
+        if self._grads_are_untouched_zeros():
+            return
+        self.__zero_grad = False
         any_f64 = any(str(g.dtype) == "float64" for g in grads)
         if float(norm_type) == 2.0:
             from jittor._runtime.dispatch import backend_op as _backend_op
@@ -408,10 +440,163 @@ class Optimizer(object):
             if k[0] != '_' and k not in exclude and not callable(v) }
 
     def state_dict(self):
-        state = {"defaults": self.defaults}
-        return state
+        from jittor._core.var import device_scope_like
+
+        memo = {}
+
+        def _snapshot(x):
+            obj_id = id(x)
+            if obj_id in memo:
+                return memo[obj_id]
+            if isinstance(x, list):
+                res = []
+                memo[obj_id] = res
+                res.extend(_snapshot(value) for value in x)
+                return res
+            if isinstance(x, tuple):
+                res = tuple(_snapshot(value) for value in x)
+                memo[obj_id] = res
+                return res
+            if isinstance(x, dict):
+                res = {}
+                memo[obj_id] = res
+                for key, value in x.items():
+                    res[key] = _snapshot(value)
+                return res
+            if isinstance(x, np.ndarray):
+                return x.copy()
+            if isinstance(x, jt.Var):
+                with device_scope_like(x, prefer_reference=True):
+                    return jt.copy(x.contiguous()).stop_grad()
+            return x
+
+        defaults = {}
+        for k, v in self.defaults.items():
+            if k == "param_groups" and isinstance(v, (list, tuple)):
+                groups = []
+                for pg in v:
+                    if isinstance(pg, dict):
+                        groups.append({
+                            gk: (
+                                list(gv)
+                                if gk == "params" and isinstance(gv, (list, tuple))
+                                else _snapshot(gv)
+                            )
+                            for gk, gv in pg.items()
+                            if gk != "param_groups"
+                        })
+                    else:
+                        groups.append(_snapshot(pg))
+                defaults[k] = groups
+            else:
+                defaults[k] = _snapshot(v)
+        absent = getattr(self, "_absent_grads", None)
+        absent_coords = []
+        if absent:
+            for gi, pg in enumerate(self.param_groups):
+                for pi, p in enumerate(pg["params"]):
+                    if id(p) in absent:
+                        absent_coords.append((gi, pi))
+        return {
+            "defaults": defaults,
+            "_zero_grad": self._grads_are_untouched_zeros(),
+            "_absent_grads": absent_coords,
+        }
 
     def load_state_dict(self, state):
+        if not isinstance(state, dict) or not isinstance(state.get("defaults"), dict):
+            raise ValueError(
+                "optimizer state_dict must be a dictionary containing a 'defaults' mapping"
+            )
+
+        defaults = state["defaults"]
+        param_groups = defaults.get("param_groups", None)
+        _PER_PARAM_BUFFER_KEYS = (
+            "values",
+            "m",
+            "v",
+            "d",
+            "pre_grad",
+            "grad_avgs",
+            "momentum_buffers",
+            "_adagrad_steps",
+            "param_steps",
+            "momentum_initialized",
+        )
+        if param_groups is not None:
+            if not isinstance(param_groups, (list, tuple)):
+                raise ValueError("loaded state dict 'param_groups' must be a list or tuple")
+            if len(param_groups) != len(self.param_groups):
+                raise ValueError(
+                    "loaded state dict has a different number of parameter groups "
+                    "(%d vs %d)" % (len(param_groups), len(self.param_groups))
+                )
+            for i, (target_pg, saved_pg) in enumerate(zip(self.param_groups, param_groups)):
+                if not isinstance(saved_pg, dict):
+                    raise ValueError(
+                        "loaded state dict param_groups[%d] must be a dictionary" % i
+                    )
+                expected_n = len(target_pg["params"])
+                if "params" in saved_pg:
+                    saved_params = saved_pg["params"]
+                    if not isinstance(saved_params, (list, tuple)):
+                        raise ValueError(
+                            "loaded state dict parameter group %d 'params' must be a list or tuple" % i
+                        )
+                    if len(saved_params) != expected_n:
+                        raise ValueError(
+                            "loaded state dict parameter group %d has %d parameters, expected %d"
+                            % (i, len(saved_params), expected_n)
+                        )
+                for key in _PER_PARAM_BUFFER_KEYS:
+                    if key in saved_pg:
+                        buf = saved_pg[key]
+                        if not isinstance(buf, (list, tuple)) or len(buf) != expected_n:
+                            actual = (
+                                "%d entries" % len(buf)
+                                if isinstance(buf, (list, tuple))
+                                else type(buf).__name__
+                            )
+                            raise ValueError(
+                                "loaded state dict parameter group %d '%s' has %s, expected %d"
+                                % (i, key, actual, expected_n)
+                            )
+                if "grads" in saved_pg:
+                    saved_grads = saved_pg["grads"]
+                    if saved_grads is not None:
+                        if (
+                            not isinstance(saved_grads, (list, tuple))
+                            or len(saved_grads) not in (0, expected_n)
+                        ):
+                            actual = (
+                                "%d entries" % len(saved_grads)
+                                if isinstance(saved_grads, (list, tuple))
+                                else type(saved_grads).__name__
+                            )
+                            raise ValueError(
+                                "loaded state dict parameter group %d 'grads' has %s, expected %d"
+                                % (i, actual, expected_n)
+                            )
+
+        saved_absent = state.get("_absent_grads", None)
+        if saved_absent is not None:
+            if not isinstance(saved_absent, (list, tuple)):
+                raise ValueError("loaded state dict '_absent_grads' must be a list or tuple")
+            for coord in saved_absent:
+                if (
+                    not isinstance(coord, (list, tuple))
+                    or len(coord) != 2
+                    or isinstance(coord[0], bool)
+                    or isinstance(coord[1], bool)
+                    or not isinstance(coord[0], int)
+                    or not isinstance(coord[1], int)
+                    or not (0 <= coord[0] < len(self.param_groups))
+                    or not (0 <= coord[1] < len(self.param_groups[coord[0]]["params"]))
+                ):
+                    raise ValueError(
+                        "loaded state dict '_absent_grads' contains invalid coordinate %r"
+                        % (coord,)
+                    )
 
         def dfs(x):
             if isinstance(x, list):
@@ -429,19 +614,67 @@ class Optimizer(object):
                 # restored from A's state_dict then wrote A's momentum buffer
                 # on every step, and A wrote B's. torch deep-copies here too.
                 # (`Var.clone()` itself copies since then; see tensor_protocol.)
-                return jt.copy(x.contiguous()).stop_grad()
+                from jittor._core.var import device_scope_like
+                with device_scope_like(x, prefer_reference=True):
+                    return jt.copy(x.contiguous()).stop_grad()
             return x
 
         exclude = set(("param_groups", "params"))
-        for k, v in state["defaults"].items():
+        for k, v in defaults.items():
             if k not in exclude:
                 setattr(self, k, dfs(v))
-        param_groups = state["defaults"].get('param_groups', None)
         if param_groups is not None:
             for i in range(len(param_groups)):
+                expected_n = len(self.param_groups[i]["params"])
                 for k, v in param_groups[i].items():
-                    if k != "params":
+                    if k in ("params", "param_groups"):
+                        continue
+                    if k == "grads" and isinstance(v, (list, tuple)) and len(v) == 0 and expected_n > 0:
+                        # Normalize legacy empty grads list to None so the next
+                        # backward() lazily initializes buffers instead of indexing [].
+                        self.param_groups[i]["grads"] = None
+                    elif (k in _PER_PARAM_BUFFER_KEYS or k == "grads") and isinstance(v, tuple):
+                        self.param_groups[i][k] = list(dfs(v))
+                    else:
                         self.param_groups[i][k] = dfs(v)
+            self.__dict__.pop("_zero_grad_cache", None)
+            self.__dict__.pop("_zero_grad_lists", None)
+            self._grad_map = {}
+            if "_zero_grad" in state:
+                restored_is_zero = bool(state["_zero_grad"])
+            else:
+                # Legacy checkpoint without explicit '_zero_grad': inspect
+                # restored grad buffers without migrating them off-device to
+                # distinguish post-step all-zero buffers from pending grads.
+                from jittor._core.var import device_scope_like
+                has_nonzero = False
+                with jt.no_grad():
+                    for pg in self.param_groups:
+                        for g in (pg.get("grads") or ()):
+                            if g is None or g.numel() == 0:
+                                continue
+                            with device_scope_like(g, prefer_reference=True):
+                                if bool((g != 0).any().item()):
+                                    has_nonzero = True
+                                    break
+                        if has_nonzero:
+                            break
+                restored_is_zero = not has_nonzero
+            if restored_is_zero:
+                # Re-bind restored zero buffers through zero_grad() so
+                # _zero_grad_cache holds independent zero VarHolders (never
+                # aliased to the live grad slots in pg["grads"]).
+                self.__zero_grad = False
+                self.zero_grad()
+            else:
+                self.__zero_grad = False
+                if saved_absent is not None:
+                    self._absent_grads = {
+                        id(self.param_groups[gi]["params"][pi])
+                        for gi, pi in saved_absent
+                    }
+                else:
+                    self._absent_grads = set()
 
 
 
@@ -467,7 +700,7 @@ class Optimizer(object):
         gradient (`update`, `assign`, `+=`) rebinds the holder to a new Var and
         leaves the one cached here alone.
         '''
-        if not self.__zero_grad:
+        if not self._grads_are_untouched_zeros():
             # id(grad holder) -> a zeros Var of its shape. Per instance, not
             # per class: a class attribute would be shared by every optimizer
             # in the process and would never be released.

@@ -21,6 +21,7 @@ from .. import collectives as _collectives
 import collections.abc as _collections_abc
 import functools as _functools
 import inspect as _inspect
+import threading as _threading
 
 
 class _ScopedGenerator(_collections_abc.Generator):
@@ -58,6 +59,7 @@ class _GradDecoratorCtx:
     def __init__(self, scope_factory, func=None):
         self._scope_factory = scope_factory
         self._func = func if callable(func) else None
+        self._scope_stacks = _threading.local()
 
     def _wrap_func(self, func):
         if _inspect.isgeneratorfunction(func):
@@ -98,11 +100,23 @@ class _GradDecoratorCtx:
         return _types.MethodType(self, obj)
 
     def __enter__(self):
-        self._scope = self._scope_factory()
-        return self._scope.__enter__()
+        scopes = getattr(self._scope_stacks, "items", None)
+        if scopes is None:
+            scopes = []
+            self._scope_stacks.items = scopes
+        scope = self._scope_factory()
+        scopes.append(scope)
+        try:
+            return scope.__enter__()
+        except BaseException:
+            scopes.pop()
+            raise
 
     def __exit__(self, *exc):
-        return self._scope.__exit__(*exc)
+        scopes = getattr(self._scope_stacks, "items", None)
+        if not scopes:
+            return False
+        return scopes.pop().__exit__(*exc)
 
 
 
@@ -452,8 +466,9 @@ def _clip_grad_norm_device(grads, max_norm, norm_type=2.0,
     grads = [g for g in grads if isinstance(g, jt.Var)]
     if (grads and not shard_reduce and not error_if_nonfinite
             and float(norm_type) == 2.0):
-        eager_clip = getattr(jt.core, "_try_cuda_eager_clip_grad_norm", None)
-        if eager_clip is not None:
+        acl_clip = getattr(jt.core, "_try_acl_eager_clip_grad_norm", None)
+        cuda_clip = getattr(jt.core, "_try_cuda_eager_clip_grad_norm", None)
+        if acl_clip is not None or cuda_clip is not None:
             sc = _CLIP_STEP_CAPTURE
             if sc is None:
                 from jittor._runtime import step_capture as sc
@@ -464,7 +479,9 @@ def _clip_grad_norm_device(grads, max_norm, norm_type=2.0,
                     from .context import get_install_context as get_ctx
                     _CLIP_CTX_FN = get_ctx
                 target_var = get_ctx(jt).target_namespace.Var
-                res = eager_clip(grads, float(max_norm), 1e-6, target_var)
+                res = acl_clip(grads, float(max_norm), 1e-6, target_var) if acl_clip is not None else None
+                if res is None and cuda_clip is not None:
+                    res = cuda_clip(grads, float(max_norm), 1e-6, target_var)
                 if res is not None:
                     total, out_kind = res
                     if out_kind == 1:

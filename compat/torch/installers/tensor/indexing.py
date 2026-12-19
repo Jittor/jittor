@@ -119,6 +119,29 @@ def unfold(input, dimension, size, step):
     out_shape = list(input.shape)
     out_shape[axis] = count
     out_shape.append(size)
+    # On ACL, arbitrary strided reindex ("i{axis}*step+i{rank}") has no native
+    # kernel and triggers a CPU fallback (e.g. PatchTST). Gather sliding windows
+    # on-device via index_select + reshape/permute with exact autograd instead.
+    use_acl = bool(getattr(getattr(_owner.jt, "compiler", None), "has_acl", False))
+    if (isinstance(input, _owner.jt.Var)
+            and (input.placement_backend == 2
+                 or input.device.type in ("npu", "acl")
+                 or (input.device.type == "cuda" and use_acl))):
+        if count <= 0 or size <= 0:
+            return input.reshape((-1,))[:0].reshape(out_shape)
+        from jittor._core.var import device_scope_like
+        jt = _owner.jt
+        with device_scope_like(input), jt.no_grad():
+            starts = jt.arange(count, dtype="int64").reshape((count, 1)) * int(step)
+            offsets = jt.arange(size, dtype="int64").reshape((1, size))
+            flat_idx = (starts + offsets).reshape((-1,)).stop_grad()
+        gathered = input.index_select(axis, flat_idx)
+        mid_shape = list(input.shape[:axis]) + [count, size] + list(input.shape[axis + 1:])
+        out = gathered.reshape(mid_shape)
+        if axis + 1 < rank:
+            perm = list(range(axis + 1)) + list(range(axis + 2, rank + 1)) + [axis + 1]
+            out = out.permute(*perm)
+        return out
     source = [f"i{k}" for k in range(rank)]
     source[axis] = f"i{axis}*{step}+i{rank}"   # window pos + within-window
     return input.reindex(out_shape, source)

@@ -1586,8 +1586,25 @@ def install(ctx):
     _dynamo_utils.call_size = _dynamo_call_size
     _dynamo_utils.object_setattr_ignore_descriptor = _dynamo_object_setattr_ignore_descriptor
     _dynamo_utils.dict_keys_getitem = _dynamo_dict_keys_getitem
+    class _DynamoTimed(_contextlib.ContextDecorator):
+        def __init__(self, *args, **kwargs):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *exc):
+            return False
+    _dynamo_utils.dynamo_timed = _DynamoTimed
     _dynamo.utils = _dynamo_utils
     _modules["torch._dynamo.utils"] = _dynamo_utils
+    _ind_rt = _types2.ModuleType("torch._inductor.runtime")
+    _ind_th = _types2.ModuleType("torch._inductor.runtime.triton_helpers")
+    _ind_lib = _types2.ModuleType("torch._inductor.runtime.triton_helpers.libdevice")
+    _ind_th.libdevice = _ind_lib
+    _ind_rt.triton_helpers = _ind_th
+    _modules.setdefault("torch._inductor", _types2.ModuleType("torch._inductor"))
+    _modules["torch._inductor"].runtime = _ind_rt
+    _modules["torch._inductor.runtime"] = _ind_rt
+    _modules["torch._inductor.runtime.triton_helpers"] = _ind_th
     _dynamo_exc = _types2.ModuleType("torch._dynamo.exc")
     _dynamo_exc.TorchDynamoException = TorchDynamoException
     _dynamo_exc.Unsupported = Unsupported

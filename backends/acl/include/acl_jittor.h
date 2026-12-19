@@ -159,6 +159,59 @@ namespace jittor
         bool alignCorners = false;
     };
 
+    struct GridSampler2DAttr : AclOpAttr
+    {
+        int64_t interpolationMode = 0;
+        int64_t paddingMode = 0;
+        bool alignCorners = false;
+    };
+
+    struct SpatialPadAttr : AclOpAttr
+    {
+        vector<int64_t> padding;
+        int64_t mode = 0;  // 0=reflect, 1=replicate, 2=circular
+        int64_t dims = 2;  // 1, 2, or 3
+    };
+
+    struct ArgsortAttr : AclOpAttr
+    {
+        int64_t dim = -1;
+        bool descending = false;
+    };
+
+    struct KthvalueAttr : AclOpAttr
+    {
+        int64_t k = 1;
+        int64_t dim = -1;
+        bool keepdim = false;
+    };
+
+    struct MedianAttr : AclOpAttr
+    {
+        int64_t dim = -1;
+        bool keepdim = false;
+    };
+
+    struct SearchSortedAttr : AclOpAttr
+    {
+        bool outInt32 = false;
+        bool right = false;
+    };
+
+    struct Unique2Attr : AclOpAttr
+    {
+        bool sorted = true;
+        bool returnInverse = false;
+        bool returnCounts = false;
+    };
+
+    struct HistcAttr : AclOpAttr
+    {
+        int64_t bins = 100;
+        double minVal = 0.0;
+        double maxVal = 0.0;
+    };
+
     struct ConcatAttr : AclOpAttr
     {
         int64_t tensorNum;
@@ -348,6 +401,25 @@ namespace jittor
         double scale;
         int64_t headNum;
         bool causal = true;
+        int64_t keyValueHeadNum = 0;
+        int64_t sparseMode = 0;
+        int64_t innerPrecise = 0;
+    };
+
+    struct FusedInferAttentionAttr : AclOpAttr
+    {
+        double scale;
+        int64_t headNum;
+        int64_t keyValueHeadNum;
+        int64_t sparseMode = 0;
+        int64_t innerPrecise = 1;
+        int64_t preToken = 2147483647;
+        int64_t nextToken = 2147483647;
+        string inputLayout = "BNSD";
+        bool hasPse = false;
+        bool hasAttenMask = false;
+        vector<int64_t> actualSeqLengths;
+        vector<int64_t> actualSeqLengthsKv;
     };
 
     struct IncreFlashAttentionAttr : AclOpAttr
@@ -376,5 +448,59 @@ namespace jittor
         ~NanToNumAttr()
         {
         }
+    };
+
+    struct ClampScalarAttr : AclOpAttr
+    {
+        double minVal = 0.0;
+        double maxVal = 0.0;
+        bool hasMin = false;
+        bool hasMax = false;
+    };
+
+    struct HardtanhAttr : AclOpAttr
+    {
+        double minVal = -1.0;
+        double maxVal = 1.0;
+    };
+
+    struct SoftplusAttr : AclOpAttr
+    {
+        double beta = 1.0;
+        double threshold = 20.0;
+    };
+
+    struct EluAttr : AclOpAttr
+    {
+        double alpha = 1.0;
+        double scale = 1.0;
+        double inputScale = 1.0;
+        bool isResult = false;
+    };
+
+    struct CeluAttr : AclOpAttr
+    {
+        double alpha = 1.0;
+    };
+
+    struct GluAttr : AclOpAttr
+    {
+        int64_t dim = -1;
+    };
+
+    struct LossReductionAttr : AclOpAttr
+    {
+        int64_t reduction = 1;
+        double beta = 1.0;
+        int64_t ignoreIndex = -100;
+        bool hasWeight = false;
+        bool hasPosWeight = false;
+    };
+
+    struct StatReduceAttr : AclOpAttr
+    {
+        vector<int64_t> dims;
+        int64_t correction = 1;
+        bool keepdim = false;
     };
 }

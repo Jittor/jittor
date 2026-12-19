@@ -1259,6 +1259,8 @@ PyObject* state_capture_end();
 
 // @pyjt(sync)
 void sync(const vector<VarHolder*>& vh=vector<VarHolder*>(), bool device_sync=false, bool weak_sync=true);
+// @pyjt(_sync_async)
+void sync_async(const vector<VarHolder*>& vh);
 // @pyjt(_sync_before_backward)
 void sync_before_backward(const vector<VarHolder*>& vh, VarHolder* loss);
 // @pyjt(_flush_after_step)
@@ -1302,6 +1304,9 @@ int first_finished(const vector<VarHolder*>& vars);
  */
 // @pyjt(_copy_into_async)
 void copy_into_async(VarHolder* dst, VarHolder* src);
+
+// @pyjt(_copy_prefix_async)
+void copy_prefix_async(VarHolder* dst, VarHolder* src);
 
 /** Host-wait for copies into dst's allocation, including aliases, then release
  * retained storage. Does not synchronize unrelated compute or a whole device.

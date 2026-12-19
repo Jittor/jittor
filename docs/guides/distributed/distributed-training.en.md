@@ -35,7 +35,7 @@ terminates the remaining ranks when any rank fails, and returns a nonzero status
 
 ## Training loop
 
-The [complete example](https://github.com/Jittor/jittor/blob/2.0-refactor/examples/distributed/native_ddp.py) below uses the native
+The [complete example](https://github.com/Jittor/jittor/blob/master/examples/distributed/native_ddp.py) below uses the native
 `Dataset` and a one-layer linear model. `Dataset.batch_size` denotes the global batch size
 summed across all ranks; each rank generates a common shuffle order from the same seed and
 epoch, then splits each complete global batch by rank. To keep the complete local batch the
@@ -103,11 +103,11 @@ one `jtrun` with the same master address reachable from all nodes, a nonzero por
 id, and the local process count:
 
 ```bash
-# 节点 0；MASTER_ADDR 指向该节点可被其他节点访问的地址。
+# node 0; MASTER_ADDR is this node's address as the other nodes can reach it.
 jtrun --nnodes=2 --node-rank=0 --rdzv-id=training-job \
   --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
   --nproc-per-node=2 --device-ids="<local-device-list>" train.py
-# 节点 1，地址、端口、job id 和本地进程数保持一致。
+# node 1, with the same address, port, job id and local process count.
 jtrun --nnodes=2 --node-rank=1 --rdzv-id=training-job \
   --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
   --nproc-per-node=2 --device-ids="<local-device-list>" train.py

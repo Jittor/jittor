@@ -123,6 +123,7 @@ class NativeOperation:
             elif self._eager_binary_id >= 0:
                 kind = 200 + self._eager_binary_id
         self._fast_op_kind = kind
+        self._is_atan2_hypot = name in ("atan2", "arctan2", "hypot")
         self.__name__ = self.__qualname__ = name.replace(".", "_")
         self.__module__ = __name__
         self.__doc__ = "Native %s under the active Torch frontend policy." % name
@@ -137,7 +138,7 @@ class NativeOperation:
     def __call__(self, *args, **kwargs):
         global _JITTOR_MOD, _CUDA_EAGER_UNARY, _CUDA_EAGER_BINARY, _BACKEND_UNARY_EXT_OP, _BACKEND_BINARY_EXT_OP, _CUDA_EAGER_PROBED
         out_target = None
-        if self._operation_key in ("atan2", "arctan2", "hypot") and kwargs:
+        if self._is_atan2_hypot and kwargs:
             kwargs = dict(kwargs)
             out_target = kwargs.pop("out", None)
             native_names = ("y", "x") if self._operation_key != "hypot" else ("a", "b")
@@ -160,7 +161,7 @@ class NativeOperation:
                 _BACKEND_UNARY_EXT_OP = backend_op("unary_ext")
                 _BACKEND_BINARY_EXT_OP = backend_op("binary_ext")
                 _CUDA_EAGER_PROBED = True
-            if self._operation_key in ("atan2", "arctan2", "hypot") and len(args) == 2:
+            if self._is_atan2_hypot and len(args) == 2:
                 a0, a1 = args
                 if (not getattr(a0, "_torch_wrapper_meta", None)
                         and not getattr(a1, "_torch_wrapper_meta", None)

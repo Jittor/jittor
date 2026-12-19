@@ -31,6 +31,11 @@ _KERNEL_GAPS = {
             "MaxpoolBackward",  # aclnnMaxPool2dWithIndicesBackward
             "Avgpool",  # aclnnAvgPool2d
             "AvgpoolBackward",  # aclnnAvgPool2dBackward
+            "Maxpool3d",
+            "Maxpool3dBackward",
+            "Avgpool3d",
+            "Avgpool3dBackward",
+            "ConvTranspose2dBackward",
         )
     ),
 }
@@ -82,14 +87,20 @@ def ieee_comparisons():
     return not soc_name().startswith("Ascend310P")
 
 
+_JT_MOD = None
+
+
 def allow_reduced_precision():
     """The FP32 cube opt-in, readable as a flag or the legacy module attr."""
-    import jittor as jt
-
-    return bool(
-        getattr(jt, "acl_allow_hf32", False)
-        or getattr(jt.flags, "acl_allow_hf32", 0)
-    )
+    global _JT_MOD
+    jt = _JT_MOD
+    if jt is None:
+        import jittor as jt
+        _JT_MOD = jt
+    d = jt.__dict__
+    if "acl_allow_hf32" in d and d["acl_allow_hf32"]:
+        return True
+    return bool(getattr(jt.flags, "acl_allow_hf32", 0))
 
 
 __all__ = [
@@ -100,3 +111,12 @@ __all__ = [
     "ieee_comparisons",
     "allow_reduced_precision",
 ]
+
+
+def acl_float_ok(x, var_type, dtype_name_fn):
+    if not isinstance(x, var_type) or x.numel() == 0:
+        return False
+    dt = dtype_name_fn(x.dtype)
+    if dt == "bfloat16":
+        return supports_bfloat16()
+    return dt in ("float32", "float16")

@@ -11,9 +11,31 @@
 # file 'LICENSE.txt', which is part of this source code package.
 # ***************************************************************
 
+import bisect
+import copy
 import jittor as jt
 from jittor.optim import Optimizer
 import math
+
+
+def _legacy_state_dict(scheduler):
+    return {
+        key: copy.deepcopy(value)
+        for key, value in scheduler.__dict__.items()
+        if key != "optimizer"
+    }
+
+
+def _legacy_load_state_dict(scheduler, state_dict):
+    if not isinstance(state_dict, dict):
+        raise TypeError("scheduler state_dict must be a dictionary")
+    scheduler.__dict__.update(
+        {
+            key: copy.deepcopy(value)
+            for key, value in state_dict.items()
+            if key != "optimizer"
+        }
+    )
 
 
 def _effective_lr(optimizer, param_group):
@@ -140,8 +162,25 @@ class ReduceLROnPlateau(object):
         else:
             return a > b + self.threshold
 
+    def state_dict(self):
+        return _legacy_state_dict(self)
+
+    def load_state_dict(self, state_dict):
+        _legacy_load_state_dict(self, state_dict)
+
+
 class CosineAnnealingLR(object):
+    """Cosine annealing learning-rate scheduler.
+
+    When resuming via ``last_epoch >= 0``, each param group's ``"initial_lr"``
+    is used as its base LR when present (otherwise the group's current effective
+    LR). When resuming from a saved optimizer whose LR is already decayed, use
+    ``state_dict()`` / ``load_state_dict()`` (or supply ``"initial_lr"``).
+    """
+
     def __init__(self, optimizer, T_max, eta_min=0, last_epoch=-1):
+        if T_max <= 0:
+            raise ValueError("T_max must be positive, got {}".format(T_max))
         self.T_max = T_max
         self.eta_min = eta_min
         self.optimizer = optimizer
@@ -149,19 +188,21 @@ class CosineAnnealingLR(object):
         # One base lr per group, read through the single _effective_lr rule.
         # (Was: a separate self.base_lr for optimizer.lr plus a self.base_lr_pg
         # list, which is what let the two stores decay independently.)
-        self.base_lrs = [_effective_lr(optimizer, pg)
-                         for pg in optimizer.param_groups]
-        #TODO set last_epoch is not ready
+        self.base_lrs = [
+            float(pg["initial_lr"])
+            if (last_epoch >= 0 and "initial_lr" in pg)
+            else _effective_lr(optimizer, pg)
+            for pg in optimizer.param_groups
+        ]
 
-    def _next_lr(self, base_lr, now_lr):
-        if self.last_epoch == 0:
-            return base_lr
-        if (self.last_epoch - 1 - self.T_max) % (2 * self.T_max) == 0:
-            return (now_lr + (base_lr - self.eta_min) *
-                    (1 - math.cos(math.pi / self.T_max)) / 2)
-        return  ((1 + math.cos(math.pi * self.last_epoch / self.T_max)) /
-                (1 + math.cos(math.pi * (self.last_epoch - 1) / self.T_max)) *
-                (now_lr - self.eta_min) + self.eta_min)
+    def _next_lr(self, base_lr, now_lr=None):
+        del now_lr
+        return (
+            self.eta_min
+            + (base_lr - self.eta_min)
+            * (1.0 + math.cos(math.pi * self.last_epoch / self.T_max))
+            / 2.0
+        )
 
     def get_lr(self):
         """The lr each param group will train with after the next update.
@@ -170,15 +211,38 @@ class CosineAnnealingLR(object):
         one value per param group, and exactly what ``step()`` goes on to set.
         """
         opt = self.optimizer
-        return [self._next_lr(base, _effective_lr(opt, pg))
-                for base, pg in zip(self.base_lrs, opt.param_groups)]
+        base_lrs = list(self.base_lrs)
+        if len(base_lrs) < len(opt.param_groups):
+            for pg in opt.param_groups[len(base_lrs):]:
+                base_lrs.append(
+                    float(pg["initial_lr"]) if "initial_lr" in pg else _effective_lr(opt, pg)
+                )
+        return [
+            self.eta_min
+            + (base - self.eta_min)
+            * (1.0 + math.cos(math.pi * self.last_epoch / self.T_max))
+            / 2.0
+            for base in base_lrs[: len(opt.param_groups)]
+        ]
 
     def step(self):
         self.last_epoch += 1
         self.update_lr()
 
     def update_lr(self):
-        _apply_lrs(self.optimizer, self.get_lr())
+        opt = self.optimizer
+        if len(self.base_lrs) < len(opt.param_groups):
+            for pg in opt.param_groups[len(self.base_lrs):]:
+                self.base_lrs.append(
+                    float(pg["initial_lr"]) if "initial_lr" in pg else _effective_lr(opt, pg)
+                )
+        _apply_lrs(opt, self.get_lr())
+
+    def state_dict(self):
+        return _legacy_state_dict(self)
+
+    def load_state_dict(self, state_dict):
+        _legacy_load_state_dict(self, state_dict)
 
 
 class ExponentialLR(object):
@@ -203,6 +267,12 @@ class ExponentialLR(object):
 
     def update_lr(self):
         _apply_lrs(self.optimizer, self.get_lr())
+
+    def state_dict(self):
+        return _legacy_state_dict(self)
+
+    def load_state_dict(self, state_dict):
+        _legacy_load_state_dict(self, state_dict)
 
 
 class StepLR(object):
@@ -241,14 +311,30 @@ class StepLR(object):
     def update_lr(self):
         _apply_lrs(self.optimizer, self.get_lr())
 
+    def state_dict(self):
+        return _legacy_state_dict(self)
+
+    def load_state_dict(self, state_dict):
+        _legacy_load_state_dict(self, state_dict)
+
 
 class MultiStepLR(object):
-    def __init__(self, optimizer, milestones=[], gamma=0.1, last_epoch=-1):
+    """Decays each param group's LR by ``gamma`` whenever ``last_epoch`` hits a milestone.
+
+    Normal stepping is purely incremental over each group's current effective LR,
+    preserving manual LR edits and groups added later via ``add_param_group``.
+    When constructed with ``last_epoch >= 0`` on a fresh optimizer holding base
+    LRs, the first update applies any milestones already passed (``<= last_epoch``).
+    When resuming an optimizer whose LR is already decayed, restore via
+    ``state_dict()`` / ``load_state_dict()``.
+    """
+
+    def __init__(self, optimizer, milestones=(), gamma=0.1, last_epoch=-1):
         self.optimizer = optimizer
-        self.milestones = milestones
+        self.milestones = list(milestones)
         self.gamma = gamma
         self.last_epoch = last_epoch
-        #TODO set last_epoch is not ready
+        self._resume_from_epoch = last_epoch if last_epoch >= 0 else None
 
     def get_gamma(self):
         if (self.last_epoch in self.milestones):
@@ -262,13 +348,27 @@ class MultiStepLR(object):
         separate read of ``optimizer.lr``; ``update_lr`` now goes through this
         method, so gamma is applied exactly once per step.
         """
-        gamma = self.get_gamma()
+        resume_epoch = getattr(self, "_resume_from_epoch", None)
+        if resume_epoch is not None:
+            passed = sorted(set(m for m in self.milestones if m >= 0))
+            decays = bisect.bisect_right(passed, self.last_epoch)
+            scale = self.gamma ** decays
+        else:
+            scale = self.get_gamma()
         opt = self.optimizer
-        return [_effective_lr(opt, pg) * gamma for pg in opt.param_groups]
+        return [_effective_lr(opt, pg) * scale for pg in opt.param_groups]
 
     def step(self):
         self.last_epoch += 1
         self.update_lr()
 
     def update_lr(self):
-        _apply_lrs(self.optimizer, self.get_lr())
+        new_lrs = self.get_lr()
+        self._resume_from_epoch = None
+        _apply_lrs(self.optimizer, new_lrs)
+
+    def state_dict(self):
+        return _legacy_state_dict(self)
+
+    def load_state_dict(self, state_dict):
+        _legacy_load_state_dict(self, state_dict)

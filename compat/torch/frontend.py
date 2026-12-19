@@ -284,7 +284,11 @@ class _TensorMeta(type):
             )
         from .nested import _TorchSize
         dtype = requested_dtype if requested_dtype is not None else _default_tensor_dtype(backend)
-        with tensor_frontend(cls, like=args[0] if len(args) == 1 else None, device=device):
+        source = args[0] if len(args) == 1 else None
+        # A native Var with no explicit backend follows the runtime, even
+        # while staged on the host. Create the alias there before any move.
+        alias_device = source.device if isinstance(source, backend.Var) else device
+        with tensor_frontend(cls, like=source, device=alias_device):
             if not args:
                 result = backend.empty((0,), dtype=dtype)
             elif all(_is_size_argument(arg) for arg in args):
@@ -302,6 +306,10 @@ class _TensorMeta(type):
                 # creation-mode-dependent gradient edge. An inherited flag
                 # under no_grad does not explicitly activate an accumulator.
                 result._set_view_of(args[0], Ellipsis, requested_requires_grad is None)
+                if device is not None:
+                    result = result.to(device=device)
+                if requested_dtype is not None:
+                    result = result.to(dtype=requested_dtype)
                 if requested_requires_grad is not None:
                     result.requires_grad = requires_grad
                 return result
@@ -313,11 +321,13 @@ class _TensorMeta(type):
 
 def make_tensor_type(backend):
     """Create the installation's real type without writing to native Var."""
+    from .installers.cuda.api import _api_c_mod__disabled_torch_function_impl
     from .tensor_object_state import tensor_object_properties
     from .wrapper_subclass import tensor_make_wrapper_subclass
     tensor_type = _TensorMeta("Tensor", (backend.Var,), {
         "__module__": "torch",
         "__slots__": ("__weakref__",),
+        "__torch_function__": staticmethod(_api_c_mod__disabled_torch_function_impl),
         "_frontend_backend": backend,
         "_frontend_autograd_policy": 3,
         "_frontend_view_base_ownership": True,

@@ -818,6 +818,9 @@ def _addmm_impl(input, mat1, mat2, *, beta=1, alpha=1):
         kernel = select_kernel("addmm_training", mat1, mat2, input)
         if kernel is not None:
             return kernel(mat1, mat2, input)
+        kernel = select_kernel("nn.addmm", mat1, mat2, input)
+        if kernel is not None:
+            return kernel(mat1, mat2, input)
     result = jt.matmul(mat1, mat2)
     if alpha != 1:
         result = result * alpha
@@ -854,6 +857,8 @@ def _addmm_impl(input, mat1, mat2, *, beta=1, alpha=1):
                         return dout, jt.zeros(self.dep_shape, dtype=self.dep_dtype)
             return _ZeroGradEdge.apply(result, input)
         return result
+    if beta == 1:
+        return input + result
     return beta * input + result
 
 

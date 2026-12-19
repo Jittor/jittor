@@ -38,16 +38,19 @@ def dropout(x, p=0.5, is_train=False, training=None):
     if p > 0 and is_train:
         if p == 1:
             output = (x * 0).cast(x.dtype)
-        elif not x.is_stop_grad() and not jt.flags.no_grad:
-            from jittor._core.var import device_scope_like
-            with device_scope_like(x, prefer_reference=True):
-                output = x * _keep_scale(x.shape, p, x.dtype)
         else:
             from jittor._core.var import device_scope_like
+            from jittor._runtime.dispatch import try_dispatch
             with device_scope_like(x, prefer_reference=True):
-                noise = jt.random(x.shape) > p
-            output = output * noise / (1.0 - p)
-    return output if output.dtype == x.dtype else output.cast(x.dtype)
+                fused = try_dispatch("nn.dropout", x, float(p), True)
+                if fused is not None:
+                    return fused
+                if not x.is_stop_grad() and not jt.flags.no_grad:
+                    output = x * _keep_scale(x.shape, p, x.dtype)
+                else:
+                    noise = jt.random(x.shape) > p
+                    output = output * noise / (1.0 - p)
+    return output.to(x.dtype)
 
 
 def dropout2d(x, p=0.5, is_train=False):

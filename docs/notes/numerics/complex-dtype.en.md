@@ -25,6 +25,18 @@ Parts covered by maintained tests on CPU and CUDA (both `complex64` and
 - **Reductions and linear algebra**: `sum`, `mean`, `abs`, `conj`, 2-D and batched
   matrix multiplication, `inv`/`svd`/`svdvals`/`qr`/`eigh`/`pinv` (bridged through
   `nn.ComplexNumber`; both precisions verified);
+  Same-dtype 2-D and batched matmul (including `bmm` and `nn.tensordot`) goes through cuBLAS
+  complex GEMM on CUDA (`CUDA_C_32F`/`CUDA_C_64F`) and CBLAS `cgemm`/`zgemm` on CPU (linked by
+  default against the OpenBLAS bundled with the numpy wheel; `JT_BUILD_BLAS_LIB_PATH` selects
+  another library, and if none is found the build warns and falls back to the generic broadcast
+  multiply-add kernel). The backward is dA = G.op(B)^H, dB = op(A)^H.G
+  ([test](https://github.com/Jittor/jittor/blob/master/tests/ops/test_complex_matmul_relays.py)).
+  On CPU, BLAS runs on Jittor's own OpenMP threads, and OpenBLAS is held to one thread for the
+  duration of the call so the two thread pools do not busy-wait against each other for cores;
+  products with an inner dimension of 16 or less, and very small products, skip BLAS and are
+  computed on OpenMP directly. The first BLAS-backed product in a process makes OpenBLAS create
+  its thread pool lazily, and the new threads busy-wait for roughly 0.1-0.15 s, which slows CPU
+  kernels during that window and does not recur;
 - **Transcendental functions**: `exp`, `log`, `sin`, `cos`, `sqrt`;
 - **Real and imaginary views**: `.real`, `.imag`, `.angle()`, `view_as_real`,
   `view_as_complex`, `polar` (selects complex64/complex128 by input component
@@ -49,8 +61,8 @@ verification on the above baseline has covered:
   `create_graph=False/True`;
 - existing native complex64 VJP regressions.
 
-The evidence is the added [scalar and JVP contract test](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/autograd/test_complex64_scalar_contract.py)
-and the [functional AD test](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/autograd/test_complex64_gradfunctional.py). The
+The evidence is the added [scalar and JVP contract test](https://github.com/Jittor/jittor/blob/master/tests/autograd/test_complex64_scalar_contract.py)
+and the [functional AD test](https://github.com/Jittor/jittor/blob/master/tests/autograd/test_complex64_gradfunctional.py). The
 6 CUDA cases added for the scalar contract also passed at the recorded baseline, covering 0-D
 bridging/second-order gradients, `.item()`, and square JVP; the existing
 functional AD file above ran on CPU only at the recorded baseline, so its exp/VJP coverage
@@ -133,15 +145,15 @@ tests.
    into either.
 
 Main regression files (master-branch paths; on refactor-2.0 the corresponding
-files are [`tests/linalg/test_complex64_linalg.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/linalg/test_complex64_linalg.py),
-[`tests/core/test_complex128_native.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/core/test_complex128_native.py),
-[`tests/linalg/test_complex_spectral_gradients.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/linalg/test_complex_spectral_gradients.py),
+files are [`tests/linalg/test_complex64_linalg.py`](https://github.com/Jittor/jittor/blob/master/tests/linalg/test_complex64_linalg.py),
+[`tests/core/test_complex128_native.py`](https://github.com/Jittor/jittor/blob/master/tests/core/test_complex128_native.py),
+[`tests/linalg/test_complex_spectral_gradients.py`](https://github.com/Jittor/jittor/blob/master/tests/linalg/test_complex_spectral_gradients.py),
 and so on):
-[`test_complex64_native.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/type/test_complex64_native.py),
-[`test_complex64_linalg.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/linalg/test_complex64_linalg.py),
-[`test_complex64_gradfunctional.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/autograd/test_complex64_gradfunctional.py),
+[`test_complex64_native.py`](https://github.com/Jittor/jittor/blob/master/tests/type/test_complex64_native.py),
+[`test_complex64_linalg.py`](https://github.com/Jittor/jittor/blob/master/tests/linalg/test_complex64_linalg.py),
+[`test_complex64_gradfunctional.py`](https://github.com/Jittor/jittor/blob/master/tests/autograd/test_complex64_gradfunctional.py),
 and
-[`test_complex.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tests/type/test_complex.py),
+[`test_complex.py`](https://github.com/Jittor/jittor/blob/master/tests/type/test_complex.py),
 which covers the remaining internal bridge.
 
 ## Maintenance reference

@@ -92,7 +92,7 @@ PyObject* fast_matmul_dispatch(PyObject* a, PyObject* b, bool is_bmm,
                                PyObject* cublas_bmm_provider);
 PyObject* build_lt_linear_inference_shared(PyObject* x, PyObject* weight, PyObject* bias,
                                            PyObject* header, PyObject* source_fn);
-bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj);
+bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj, bool non_blocking = false);
 #if defined(IS_ROCM) && !defined(IS_COREX) && PY_VERSION_HEX >= 0x03090000
 bool try_rocm_fresh_copy(PyObject* dst_obj, PyObject* src_obj);
 #endif
@@ -236,12 +236,22 @@ inline bool has_blocking_torch_wrapper_state(PyObject* obj) {
     return false;
 }
 
+inline bool is_fast_eager_accel_backend(BackendId b) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
+    if (b == BackendId::Cuda) return true;
+#endif
+#ifdef IS_ACL
+    if (b == BackendId::Acl) return true;
+#endif
+    return false;
+}
+
+#if (defined(IS_CUDA) && !defined(IS_COREX)) || defined(IS_ACL)
 
 inline VarPtr alloc_cuda_var(const NanoVector& shape, NanoString dtype, int dev_id, bool is_scalar = false) {
     VarPtr vp(shape, dtype);
     if (is_scalar) vp->set_flag(VarFlags::_is_scalar, 1);
-    Device dev{BackendId::Cuda, dev_id};
+    Device dev{accelerator_backend_id(), dev_id};
     Allocator* alloc = get_allocator(dev, false);
     Allocation buf(alloc, vp->size);
     vp->mem_ptr = buf.ptr;
@@ -261,7 +271,7 @@ inline VarPtr alloc_cuda_var(const NanoVector& shape, NanoString dtype, int dev_
 inline bool can_eager_cuda_var(PyObject* obj, Var*& out_var, int& dev_id, bool check_grad = true) {
     if (keep_graph || graph_capture_active() || state_capture_active()
             || async_exec_inflight.load(std::memory_order_acquire) != 0
-            || accelerator_backend_id() != BackendId::Cuda) return false;
+            || !is_fast_eager_accel_backend(accelerator_backend_id())) return false;
     if (!is_plain_frontend_var(obj) || has_blocking_torch_wrapper_state(obj)) return false;
     auto* vh = GET_RAW_PTR(VarHolder, obj);
     Var* v = vh->var;
@@ -339,6 +349,9 @@ struct EagerCudaStreamScope {
     FastEagerCudaScope scope;
     explicit EagerCudaStreamScope(int d) : scope(d, true) {}
 };
+#endif
+
+#if defined(IS_CUDA) && !defined(IS_COREX)
 
 VarPtr try_eager_cuda_code(const NanoVector& shape, NanoString dtype, Var* const* inputs,
                            size_t count, NativeCudaCode kernel, const char* name);

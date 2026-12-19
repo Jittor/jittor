@@ -90,6 +90,8 @@ def linspace_from_neg_one(grid, num_steps, align_corners):
     ra = idx * step - 1.0
     if not align_corners:
         ra = ra * ((num_steps - 1) / num_steps)
+    if ra.dtype != grid.dtype:
+        ra = ra.cast(grid.dtype)
     return ra
 
 

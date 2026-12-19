@@ -10,6 +10,13 @@ _BACKEND_SEARCHSORTED = backend_op("searchsorted")
 @optional_kernel("misc.searchsorted", "acl")
 def _searchsorted_acl(sorted, values, right, out_dtype, out):
     import jittor as jt
+    from .._runtime.dispatch import try_dispatch
+    fast = try_dispatch("tensor.searchsorted", sorted, values, bool(right), out_dtype == "int32")
+    if fast is not None:
+        if out is not None:
+            out.assign(fast)
+            return out
+        return fast
     from jittor._core.var import _zeros_with_frontend
     if sorted.ndim == 1:
         s_len = int(sorted.shape[0])

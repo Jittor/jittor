@@ -95,6 +95,11 @@ class TestTorchCppExtensionArchFlags(unittest.TestCase):
 
 
 class TestTorchCppExtensionImportIdentity(unittest.TestCase):
+    def test_library_suffix_is_published(self):
+        from torch.utils.cpp_extension import LIB_EXT
+
+        self.assertEqual(LIB_EXT, ".pyd" if sys.platform == "win32" else ".so")
+
     def test_ninja_availability_probe_is_published(self):
         # DeepSpeed's op builders import this pair before their JIT load; the
         # missing names made even the optional CPU shm op fail at import.
@@ -224,6 +229,22 @@ torch::Tensor identity(torch::Tensor x) {
     return x;
 }
 
+torch::Tensor row_at(torch::Tensor x, int64_t i) { return x[i]; }
+
+std::vector<torch::Tensor> row_sorts(torch::Tensor x) {
+    int64_t dim = -1;
+    return {std::get<0>(torch::sort(x, true, -1)), std::get<1>(x.sort(true, dim)),
+            x.argsort(true), torch::argsort(x, true, -1), at::argsort(x, true, dim, false),
+            std::get<1>(torch::sort(x, -1)), std::get<1>(x.sort(dim, false)),
+            x.argsort(-1), torch::argsort(x, dim, false), x.argsort(true, -1, false),
+            std::get<1>(at::sort(x, true, dim, true)), x.argsort(-1, true)};
+}
+
+std::vector<torch::Tensor> ranges() {
+    return {torch::arange(2.5), at::arange(0., 1., .25), torch::arange(1, 2.5),
+            at::arange(1., 0, -.25, torch::kDouble), torch::arange(3)};
+}
+
 int64_t first_dim(torch::Tensor x) {
     return x.size(0);
 }
@@ -301,7 +322,7 @@ torch::Tensor zero_inplace(torch::Tensor x) {
             name="jt_cpp_extension_test",
             cpp_sources=src,
             functions=[
-                "identity", "first_dim", "is_cpu_tensor",
+                "identity", "first_dim", "is_cpu_tensor", "row_at", "row_sorts", "ranges",
                 "empty_byte_data_ptr_is_null", "resize_byte_buffer",
                 "sort_values", "select_dim0", "mask_ne", "view_as_bytes",
                 "zeros_like_with_options",
@@ -311,6 +332,81 @@ torch::Tensor zero_inplace(torch::Tensor x) {
             verbose=False,
         )
         return mod
+
+    def test_sort_and_explicit_factories_under_cuda(self):
+        import torch
+        from torch.utils.cpp_extension import load_inline
+        from jittor.compat.shim.cpp_extension import _find_pybind_include
+
+        if _find_pybind_include() is None:
+            self.skipTest("requires pybind11 headers")
+        cpp = r"""
+#include <torch/extension.h>
+static_assert(FLT_MAX > 1 && INT_MAX > 1);
+std::vector<torch::Tensor> device_results(int index);
+std::vector<torch::Tensor> host_maps() {
+    auto opt = torch::TensorOptions(torch::kInt32).device(torch::kCPU);
+    auto vmap = torch::empty({3}, opt);
+    TORCH_CHECK(vmap.is_cpu(), "expected host storage");
+    int data[] = {2, 0, 1};
+    std::copy(data, data + 3, vmap.data_ptr<int>());
+    return {vmap, torch::tensor({2, 0, 1}, opt), torch::from_blob(data, {3}, opt),
+            vmap.clone(), vmap.cuda().cpu(), vmap.cuda().to(torch::kCPU)};
+}
+"""
+        cu = r"""
+#include <torch/extension.h>
+static_assert(FLT_MAX > 1 && INT_MAX > 1);
+std::vector<torch::Tensor> device_results(int index) {
+    auto opt = torch::TensorOptions(torch::kInt32).device(torch::kCUDA, index);
+    auto x = torch::tensor({3, 1, 3, 1}, opt);
+    auto sorted = torch::sort(x, true, 0, false);
+    auto desc = at::sort(x, true, 0, true);
+    auto scratch = torch::empty_like(x);
+    scratch.resize_({2}).zero_();
+    std::vector<torch::Tensor> results = {
+        std::get<0>(sorted), std::get<1>(sorted), std::get<1>(desc),
+        torch::argsort(x, true, 0, false), at::argsort(std::get<1>(sorted)),
+        torch::zeros_like(x, x.options()), torch::ones({2}, opt),
+        torch::full({2}, 7, opt), torch::arange(3, opt), scratch,
+        x.cpu().to(torch::Device(torch::kCUDA, index)), x.clone(),
+        torch::from_blob(x.data_ptr<int>(), {4}, torch::kInt32)
+    };
+    for (auto& t : results) {
+        cudaPointerAttributes attr{};
+        TORCH_CHECK(t.get_device() == index &&
+                    cudaPointerGetAttributes(&attr, t.data_ptr()) == cudaSuccess &&
+                    attr.type == cudaMemoryTypeDevice && attr.device == index,
+                    "wrong CUDA allocation");
+    }
+    return results;
+}
+"""
+        with jt.flag_scope(use_cuda=1), mock.patch.dict(os.environ, {
+                "JITTOR_TORCH_EXT_HOST_ATEN": "0", "JITTOR_TORCH_EXT_NATIVE_ATEN": "1"}):
+            mod = load_inline(
+                name="jt_explicit_factory_probe", cpp_sources=cpp, cuda_sources=cu,
+                functions=["host_maps", "device_results"],
+                build_directory=os.path.join(tempfile.gettempdir(), "jt_explicit_factory_probe"))
+            chart = torch.tensor([10, 20, 30], dtype=torch.int32, device="cpu")
+            for vmap in mod.host_maps():
+                vmap.sync()
+                self.assertEqual((vmap.placement_backend, vmap.device_id), (0, -1))
+                self.assertEqual(vmap.location(), "cpu")
+                self.assertEqual(chart[vmap].tolist(), [30, 10, 20])
+                self.assertEqual((chart + vmap).tolist(), [12, 20, 31])
+            expected = [[1, 1, 3, 3], [1, 3, 0, 2], [0, 2, 1, 3],
+                        [1, 3, 0, 2], [2, 0, 3, 1], [0] * 4, [1, 1], [7, 7],
+                        [0, 1, 2], [0, 0]] + [[3, 1, 3, 1]] * 3
+            original = jt.current_device()
+            for index in range(jt.get_device_count()):
+                results = mod.device_results(index)
+                self.assertEqual(jt.current_device(), original)
+                self.assertEqual(len(results), len(expected))
+                for value, reference in zip(results, expected):
+                    self.assertEqual((value.placement_backend, value.device_id), (1, index))
+                    self.assertEqual(value.location(), "device")
+                    self.assertEqual(value.tolist(), reference)
 
     def test_load_inline_tensor_roundtrip_and_cpu_residency(self):
         import torch
@@ -324,6 +420,41 @@ torch::Tensor zero_inplace(torch::Tensor x) {
         self.assertAlmostEqual(float(y.sum().item()), 10.0)
         self.assertEqual(mod.first_dim(x), 2)
         self.assertTrue(mod.is_cpu_tensor(x))
+
+    def test_cpu_strided_inputs_and_row_bounds(self):
+        import torch
+
+        mod = self._build_probe_extension()
+        with jt.flag_scope(use_cuda=1):
+            x = torch.tensor([[1., 2.], [3., 4.], [5., 6.]], device="cpu")
+            for view, expected in ((x[:1].expand(4096, 2), [[1., 2.]] * 4096),
+                                   (x.transpose(0, 1), [[1., 3., 5.], [2., 4., 6.]]),
+                                   (x[1:, 1:], [[4.], [6.]])):
+                result = mod.identity(view)
+                self.assertEqual(result.sync().location(), "cpu")
+                self.assertEqual(result.tolist(), expected)
+            self.assertEqual(mod.row_at(x, -1).tolist(), [5., 6.])
+            for value, index in ((x, -4), (x, 3), (x[:0], 0), (x.cuda(), 3)):
+                with self.assertRaises(IndexError):
+                    mod.row_at(value, index)
+
+    def test_cpu_sort_overloads_and_ranges(self):
+        import torch
+
+        mod = self._build_probe_extension()
+        for shape in ((2, 3), (1, 2, 3)):
+            x = torch.tensor([[3, 1, 1], [4, 2, 5]], dtype=torch.int32, device="cpu").reshape(shape)
+            results = mod.row_sorts(x)
+            self.assertEqual(results[0].flatten().tolist(), [1, 1, 3, 2, 4, 5])
+            for i, result in enumerate(results[1:], 1):
+                self.assertEqual(tuple(result.shape), shape)
+                self.assertEqual(result.flatten().tolist(),
+                                 [0, 1, 2, 2, 0, 1] if i >= 10 else [1, 2, 0, 1, 0, 2])
+        for value, dtype, expected in zip(mod.ranges(), [torch.float32] * 3 + [torch.float64, torch.int64],
+                                          [[0., 1., 2.], [0., .25, .5, .75], [1., 2.],
+                                           [1., .75, .5, .25], [0, 1, 2]]):
+            self.assertEqual(value.dtype, dtype)
+            self.assertEqual(value.tolist(), expected)
 
     def test_cuda_extension_preserves_setup_metadata(self):
         from torch.utils.cpp_extension import CUDAExtension
@@ -579,6 +710,26 @@ class TestCoreHeadersAreOnTheIncludePath(unittest.TestCase):
 
 
 class TestParallelAndSharedObjectBuild(unittest.TestCase):
+    def test_cancelled_unit_does_not_mask_compile_error(self):
+        from concurrent.futures import Future
+        from jittor.compat.shim import cpp_extension as builder
+
+        failed, queued = Future(), Future()
+        error = RuntimeError("compile failed: atlas.cpp")
+        failed.set_exception(error)
+        # Deliver the failure first, while the other unit is still cancellable.
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(builder, "SHIM_SOURCES", []), \
+                mock.patch.object(builder, "_compile_jobs", return_value=2), \
+                mock.patch.object(builder, "_common_includes", return_value=[]), \
+                mock.patch.object(builder, "ThreadPoolExecutor") as pool, \
+                mock.patch.object(builder, "as_completed", side_effect=iter):
+            pool.return_value.__enter__.return_value.submit.side_effect = [failed, queued]
+            with self.assertRaises(RuntimeError) as caught:
+                builder.build("failure_probe", ["atlas.cpp", "other.cpp"], tmp, force=True)
+        self.assertTrue(queued.cancelled())
+        self.assertIs(caught.exception, error)
+
     def test_compile_jobs_honors_env_overrides(self):
         from jittor.compat.shim import cpp_extension
 

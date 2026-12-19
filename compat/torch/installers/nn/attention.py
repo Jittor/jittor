@@ -227,6 +227,15 @@ def _try_flash_scaled_dot_product_attention(query, key, value, attn_mask,
         q_dtype = k_dtype = v_dtype = cast_target
         cast_back = True
         _sdpa_flash_cast("float32_to_%s" % cast_target)
+    if not training_requested and dropout == 0.0:
+        from jittor.compat.shim.backends.flash_attention import hopper_fa3 as _hopper_fa3
+        fa3_out = _hopper_fa3.sdpa_fwd_graph(
+            query, key, value, float(sf), bool(is_causal))
+        if fa3_out is not None:
+            _sdpa_flash_hit("hopper_fa3")
+            if cast_back and _jittor_dtype_name(fa3_out.dtype) != original_dtype:
+                fa3_out = fa3_out.to(original_dtype)
+            return fa3_out
     try:
         from jittor.compat.shim.backends import flash_attention as _fa_jittor
     except EXPECTED as exc:
@@ -477,6 +486,14 @@ def _requested_attention(query, key, value, mask, dropout, causal, scale, gqa, p
     raise RuntimeError('No available kernel for the requested SDPA backends')
 
 
+def _hopper_fa3_available():
+    from jittor.compat.shim.backends.flash_attention import hopper_fa3 as _hopper_fa3
+    return _hopper_fa3.ensure_loaded()
+
+
+_ACL_EAGER_SDPA = getattr(jt.core, "_acl_eager_sdpa", None)
+
+
 def _scaled_dot_product_attention_body(query, key, value, attn_mask,
                                        dropout_p, is_causal, scale,
                                        enable_gqa, causal_alignment, backend):
@@ -559,8 +576,37 @@ def _scaled_dot_product_attention_body(query, key, value, attn_mask,
             del _ROUTES[route_key]
     dimension = int(query.shape[-1])
     scale_factor = (
-        1.0 / _math.sqrt(dimension) if scale is None else scale
+        (1.0 / _math.sqrt(dimension) if dimension > 0 else 1.0)
+        if scale is None else scale
     )
+    # On Hopper (SM90+) during inference with default auto-backend selection,
+    # cuDNN 9.20 SDPA runs native WGMMA+TMA FlashAttention-3 directly on strided
+    # BSHD/BHSD views inside Jittor's lazy graph (no 3x .clone(), no out.sync(),
+    # CUDA-Graph capturable), beating the external Ampere FA2 extension.
+    _archs = getattr(jt.flags, "cuda_archs", None)
+    _q_dt = _jittor_dtype_name(query.dtype)
+    if (backend == "cuda" and causal_alignment == "top_left"
+            and float(dropout_p or 0.0) == 0.0
+            and _archs and min(int(a) for a in _archs) >= 90
+            and not _output_requires_grad(query, key, value)
+            and _q_dt in ("float16", "bfloat16")
+            and _jittor_dtype_name(key.dtype) == _q_dt
+            and _jittor_dtype_name(value.dtype) == _q_dt
+            and _get_cuda_backends().cudnn_sdp_enabled()
+            and not _hopper_fa3_available()):
+        cudnn_kernel = _dispatch_module.select_kernel(
+            "nn.cudnn_attention", query, key, value,
+            attn_mask=attn_mask, dropout_p=0.0, is_causal=is_causal,
+            scale=scale, enable_gqa=enable_gqa, **precision_options)
+        if cudnn_kernel is not None:
+            cudnn_out = cudnn_kernel(
+                query, key, value,
+                attn_mask=attn_mask, dropout_p=0.0, is_causal=is_causal,
+                scale=scale, enable_gqa=enable_gqa, **precision_options)
+            if cudnn_out is not None:
+                if route_key is not None and len(_ROUTES) < 256:
+                    _ROUTES[route_key] = ("hopper_cudnn", cudnn_kernel)
+                return cudnn_out
     _LAST_MISS[0] = None
     flash = _try_flash_scaled_dot_product_attention(
         query, key, value, attn_mask, dropout_p, is_causal,
@@ -611,6 +657,32 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
     if is_causal and attn_mask is not None:
         raise RuntimeError(
             "Explicit attn_mask should not be set when is_causal=True")
+    eager_sdpa = _ACL_EAGER_SDPA
+    if (eager_sdpa is not None and attn_mask is None and not dropout_p
+            and isinstance(query, jt.Var) and query.placement_backend == 2
+            and isinstance(key, jt.Var) and isinstance(value, jt.Var)
+            and getattr(jt.flags, "no_grad", 0)
+            and not getattr(jt.flags, "amp_reg", 0)
+            and not getattr(jt.flags, "keep_graph", 0)):
+        ac_dtype = _autocast_dtype_fn
+        if ac_dtype is None:
+            from ...amp import autocast_dtype as ac_dtype
+            _autocast_dtype_fn = ac_dtype
+        if ac_dtype("cuda") is None:
+            q_sh = query.shape
+            k_sh = key.shape
+            if (len(q_sh) == 4 and len(k_sh) == 4 and int(q_sh[3]) > 0
+                    and (q_sh[1] == k_sh[1] or enable_gqa)
+                    and (causal_alignment == "top_left" or not is_causal or q_sh[2] == k_sh[2])):
+                sf = (1.0 / _math.sqrt(int(q_sh[3]))) if scale is None else float(scale)
+                out = eager_sdpa(query, key, value, sf, bool(is_causal), False)
+                if out is not None:
+                    use_v1 = (
+                        1 < int(q_sh[2]) == int(k_sh[2]) <= 2048
+                        and int(q_sh[3]) <= 256 and int(q_sh[3]) % 16 == 0
+                    )
+                    _sdpa_flash_hit("acl_flash_attention_score_v1" if use_v1 else "acl_fused_infer_attention_v2")
+                    return out
     ac_dtype = _autocast_dtype_fn
     if ac_dtype is None:
         from ...amp import autocast_dtype as ac_dtype
@@ -621,8 +693,17 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
     target = ac_dtype(ac_backend) if ac_backend is not None else None
     if target is not None:
         eligible = ('float32', 'float16', 'bfloat16')
-        query, key, value = [tensor.to(target) if _jittor_dtype_name(tensor.dtype) in eligible
-                             else tensor for tensor in (query, key, value)]
+        def _cast_sdpa_input(tensor):
+            dt = _jittor_dtype_name(tensor.dtype)
+            if dt == target or dt not in eligible:
+                return tensor
+            if (not _output_requires_grad(tensor) and len(tensor.shape) == 4
+                    and tuple(tensor._transpose_view_axes()) == (0, 2, 1, 3)):
+                src_v = tensor._transpose_view_source()
+                if src_v is not None and len(src_v.shape) == 4 and src_v._storage_is_contiguous():
+                    return src_v.to(target).permute(0, 2, 1, 3)
+            return tensor.to(target)
+        query, key, value = [_cast_sdpa_input(tensor) for tensor in (query, key, value)]
         if attn_mask is not None and _jittor_dtype_name(attn_mask.dtype) in eligible:
             attn_mask = attn_mask.to(target)
         with jt.flag_scope(amp_reg=jt.amp_flags.disabled):

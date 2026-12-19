@@ -30,7 +30,7 @@ NCCL 子进程只看见分配给自己的 GPU。launcher 在任一 rank 失败�
 
 ## 训练循环
 
-下面的[完整示例](https://github.com/Jittor/jittor/blob/2.0-refactor/examples/distributed/native_ddp.py)使用原生 `Dataset` 和一层线性模型。
+下面的[完整示例](https://github.com/Jittor/jittor/blob/master/examples/distributed/native_ddp.py)使用原生 `Dataset` 和一层线性模型。
 `Dataset.batch_size` 表示所有 rank 合计的全局 batch size；各 rank 按相同的 seed 与 epoch
 生成共同 shuffle 顺序，再把每个完整 global batch 按 rank 切开。为保证每个 rank 的完整
 local batch 一样大，global batch size 应能被 world size 整除；尾部样本在 `drop_last=False`

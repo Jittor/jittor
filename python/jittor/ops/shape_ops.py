@@ -512,6 +512,9 @@ def diag(x,diagonal=0):
     if not (x.ndim == 1 or x.ndim == 2):
         raise ValueError("diag: input must be a 1-D vector or 2-D matrix")
     diagonal = int(diagonal)
+    result = try_dispatch("tensor.diag", x, diagonal)
+    if result is not None:
+        return result
     if isinstance(x, Var):
         if x.ndim == 1:
             res = _BACKEND_SHAPE(x, 0, diagonal, 5)
@@ -724,6 +727,9 @@ def tril(input: Var, diagonal:int=0) -> Var:
 
     '''
     import jittor as jt
+    result = try_dispatch("tensor.tril", input, diagonal)
+    if result is not None:
+        return result
     if isinstance(input, Var) and input.ndim >= 2:
         res = _BACKEND_SHAPE(input, 0, int(diagonal), 3)
         if res is not None:

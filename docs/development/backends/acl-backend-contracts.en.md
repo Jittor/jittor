@@ -38,7 +38,7 @@ line and leaving the output undefined while the graph continues.
 The closing census was "all 71 `executeOp` owners are tail-free"; owners added
 since then are written against `launch` directly, and the survey in
 `tests/_helpers/acl_launch_tails.py` still finds no hand-rolled tail (it now
-counts 80 owners). Reduce prod's three paths -- whole tensor, one axis, and a
+counts 91 owners). Reduce prod's three paths -- whole tensor, one axis, and a
 staged multi-axis reduction over intermediate tensors -- each call `launch`, the
 staged one asynchronously so its unconditional barrier still lands before the
 intermediates are freed. Two owners keep a `syncRun()` of their own for a reason

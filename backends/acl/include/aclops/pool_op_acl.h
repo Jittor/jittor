@@ -60,6 +60,38 @@ namespace jittor
         AvgpoolBackwardOpRunner();
     };
 
+    class Avgpool3dOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+    public:
+        Avgpool3dOpRunner();
+    };
+
+    class Avgpool3dBackwardOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+    public:
+        Avgpool3dBackwardOpRunner();
+    };
+
+    class Maxpool3dOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+    public:
+        Maxpool3dOpRunner();
+    };
+
+    class Maxpool3dBackwardOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+    public:
+        Maxpool3dBackwardOpRunner();
+    };
+
     // Pure-vector AscendC fast paths for float32 2x2 stride-2 pad-0 dilation-1
     // max pooling forward and backward. Return true when executed on device,
     // false to fall back to the generic CANN aclnnMaxPool2dWithIndices runners.

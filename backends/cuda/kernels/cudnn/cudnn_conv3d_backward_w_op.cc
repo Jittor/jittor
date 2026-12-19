@@ -17,7 +17,6 @@
 #include "cudnn_conv_plan.h"
 #include "core/executor.h"
 #include "ops/op_register.h"
-#include "mem/mem_info.h"
 
 using namespace std;
 
@@ -125,6 +124,7 @@ void CudnnConv3dBackwardWOp::jit_run() {
     auto w = dw;
     auto y = dy;        
     cudnnHandle_t handle_ = cudnn_bind_stream();
+    const float workspace_ratio = max_workspace_ratio.load(std::memory_order_relaxed);
     auto& bwdw_algo_cache = cudnn_bwdw_algo_cache();
 
     int xn, xc, xd, xh, xw, wd, wh, ww, wci, wco, yn, yc, yd, yh, yw;
@@ -196,7 +196,7 @@ void CudnnConv3dBackwardWOp::jit_run() {
                 CONV_PLAN_BWD_FILTER,
                 getDataType<Tx>(), getDataType<Tw>(), getDataType<Ty>(),
                 dimX, strideX, dimW, false,
-                dimY, strideY, padA, convstrideA, dilationA, conv_math_type);
+                dimY, strideY, padA, convstrideA, dilationA, conv_math_type, workspace_ratio);
             cudnn_benchmark = saved_benchmark;
             return built;
         }();
@@ -204,7 +204,7 @@ void CudnnConv3dBackwardWOp::jit_run() {
             << "conv3d.bwdw;x=" >> x->dtype().to_cstring()
             >> ";w=" >> w->dtype().to_cstring()
             >> ";y=" >> y->dtype().to_cstring()
-            >> ";workspace_ratio=" >> max_workspace_ratio
+            >> ";workspace_ratio=" >> workspace_ratio
             >> ";hash=" >> ConvPlanRequestHash()(req);
         if (cudnn_conv_backend_run(req, x->ptr<Tx>(), w->ptr<Tw>(), y->ptr<Ty>())) {
             return;
@@ -270,7 +270,7 @@ void CudnnConv3dBackwardWOp::jit_run() {
         CONV_ALGO_BWD_FILTER, 3,
         getDataType<Tx>(), getDataType<Tw>(), getDataType<Ty>(),
         conv_compute_type, conv_math_key,
-        filterFormat_oihw, groups, max_workspace_ratio,
+        filterFormat_oihw, groups, workspace_ratio,
         dimX, strideX, dimW, dimY, strideY,
         padA, convstrideA, dilationA, deterministic ? 1 : 0);
     // A description of that key, for debugging. LOGvvv does not evaluate its
@@ -284,7 +284,7 @@ void CudnnConv3dBackwardWOp::jit_run() {
         << "conv3d.bwdw;x=" >> x->dtype().to_cstring()
         >> ";w=" >> w->dtype().to_cstring()
         >> ";y=" >> y->dtype().to_cstring()
-        >> ";workspace_ratio=" >> max_workspace_ratio
+        >> ";workspace_ratio=" >> workspace_ratio
         >> ";hash=" >> ConvAlgoKeyHash()(algo_key);
     auto iter = bwdw_algo_cache.find(algo_key);
     
@@ -292,15 +292,16 @@ void CudnnConv3dBackwardWOp::jit_run() {
     else {
         bool cache_algo = bwdw_algo_cache.size() < max_cache_size;
         if (!cache_algo) benchmark = false;
-        if (benchmark) {
+        const size_t limit = cudnn_workspace_limit(workspace_ratio);
+        if (benchmark && cudnn_can_time(cuda_compute_stream(current_device()))) {
+            const size_t budget = cudnn_search_budget(3, x->size + w->size + y->size);
             size_t max_ws_size = 0;
-            for (int i = 0; i < num_algos; i++) {
-                size_t sz;
+            for (size_t i = 0; i < sizeof(algos) / sizeof(algos[0]); ++i) {
+                size_t sz = 0;
                 cudnnStatus_t ret = cudnnGetConvolutionBackwardFilterWorkspaceSize(handle_, cudnnIdesc, cudnnOdesc, cudnnConvDesc, cudnnFdesc, algos[i], &sz);
-                // continue if use too much workspace
-                if (sz > mem_info.total_cuda_ram * max_workspace_ratio) continue;
-                if (CUDNN_STATUS_SUCCESS == ret && sz > max_ws_size) max_ws_size = sz;
-            } 
+                if (ret == CUDNN_STATUS_SUCCESS && sz <= limit && sz <= budget)
+                    max_ws_size = std::max(max_ws_size, sz);
+            }
             CudnnWorkspace search_ws(max_ws_size);
             checkCudaErrors(cudnnFindConvolutionBackwardFilterAlgorithmEx(
                 handle_,
@@ -324,16 +325,7 @@ void CudnnConv3dBackwardWOp::jit_run() {
                 &perf_count,
                 perf_results));
         }
-        int best_algo_idx=-1;
-        for (int i = 0; i < perf_count; i++) 
-            if (perf_results[i].status == CUDNN_STATUS_SUCCESS
-#ifndef IS_ROCM
-                && (!deterministic || perf_results[i].determinism == CUDNN_DETERMINISTIC)
-#endif
-            ){
-                best_algo_idx=i;
-                break;
-        }
+        int best_algo_idx = cudnn_select_algo(perf_results, perf_count, deterministic, limit);
 #ifndef IS_ROCM
         if (best_algo_idx == -1 && xformat != "ncdhw") {
             int ncdhwStrideX[5] = {xc*xd*xh*xw, xd*xh*xw, xh*xw, xw, 1};
@@ -346,13 +338,7 @@ void CudnnConv3dBackwardWOp::jit_run() {
             checkCudaErrors(cudnnGetConvolutionBackwardFilterAlgorithm_v7(
                 handle_, cudnnIdescNc, cudnnOdescNc, cudnnConvDesc, cudnnFdesc,
                 num_algos, &perf_count, perf_results));
-            for (int i = 0; i < perf_count; i++) {
-                if (perf_results[i].status == CUDNN_STATUS_SUCCESS
-                    && (!deterministic || perf_results[i].determinism == CUDNN_DETERMINISTIC)) {
-                    best_algo_idx = i;
-                    break;
-                }
-            }
+            best_algo_idx = cudnn_select_algo(perf_results, perf_count, deterministic, limit);
             if (best_algo_idx != -1) {
                 cudnnConvolutionBwdFilterAlgo_t nc_algo = perf_results[best_algo_idx].algo;
                 size_t nc_ws_size = 0;
@@ -361,6 +347,7 @@ void CudnnConv3dBackwardWOp::jit_run() {
                     nc_algo, &nc_ws_size));
                 CudnnWorkspace x_nc((size_t)x->num * sizeof(Tx));
                 CudnnWorkspace y_nc((size_t)y->num * sizeof(Ty));
+                LOGvvv << "cuDNN legacy workspace=" >> nc_ws_size << "limit=" >> limit;
                 CudnnWorkspace workSpaceNc(nc_ws_size);
                 CudnnScalingType<Tx> alpha_x = 1, beta_x = 0;
                 CudnnScalingType<Ty> alpha_y = 1, beta_y = 0;
@@ -396,6 +383,7 @@ void CudnnConv3dBackwardWOp::jit_run() {
     checkCudaErrors (cudnnGetConvolutionBackwardFilterWorkspaceSize(
         handle_, cudnnIdesc, cudnnOdesc, cudnnConvDesc, 
         cudnnFdesc, algo, &workSpaceSize));
+    LOGvvv << "cuDNN legacy workspace=" >> workSpaceSize << "limit=" >> cudnn_workspace_limit(workspace_ratio);
     CudnnWorkspace workSpace(workSpaceSize);
     CudnnScalingType<Ty> alpha=1, beta=0;
     checkCudaErrors(cudnnConvolutionBackwardFilter(

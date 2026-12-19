@@ -17,7 +17,6 @@
 #include "cudnn_conv_algo_key.h"
 #include "core/executor.h"
 #include "ops/op_register.h"
-#include "mem/mem_info.h"
 
 using namespace std;
 
@@ -133,6 +132,7 @@ void CudnnConvBackwardWOp::jit_run() {
     auto w = dw;
     auto y = dy;        
     cudnnHandle_t handle_ = cudnn_bind_stream();
+    const float workspace_ratio = max_workspace_ratio.load(std::memory_order_relaxed);
     auto& bwdw_algo_cache = cudnn_bwdw_algo_cache();
 
     // Integer arithmetic on Var shapes down to the backend fast path; the
@@ -214,7 +214,7 @@ void CudnnConvBackwardWOp::jit_run() {
             getDataType<Tx>(), getDataType<Tw>(), getDataType<Ty>(),
             dimX, strideX, dimW,
             filterFormat_@WFORMAT == CUDNN_TENSOR_NHWC,
-            dimY, strideY, padA, convstrideA, dilationA, conv_math_type);
+            dimY, strideY, padA, convstrideA, dilationA, conv_math_type, workspace_ratio);
         cudnn_benchmark = saved_benchmark;
         return built;
     }();
@@ -281,7 +281,8 @@ void CudnnConvBackwardWOp::jit_run() {
         auto status = cudnnGetConvolutionBackwardFilterWorkspaceSize(
             handle_, cudnnIdesc, cudnnOdesc, cudnnConvDesc, cudnnFdesc, winograd, &bytes);
         const bool wino_fits = (status == CUDNN_STATUS_SUCCESS
-            && bytes <= mem_info.total_cuda_ram * max_workspace_ratio);
+            && bytes <= (size_t)cudnn_workspace_limit(workspace_ratio)
+            && bytes <= (size_t)cudnn_search_budget(2, x->size + w->size + y->size));
         if (prefer_winograd || (bench_entry && bench_entry->prefer_legacy_winograd == 1)) {
             if (wino_fits) {
                 status = run(winograd, bytes);
@@ -298,12 +299,7 @@ void CudnnConvBackwardWOp::jit_run() {
             if (cudnn_conv_backend_run(req, x->ptr<Tx>(), w->ptr<Tw>(), y->ptr<Ty>())) return;
         } else if (bench_entry && bench_entry->prefer_legacy_winograd == -1) {
             cudaStream_t stream = cuda_compute_stream(current_device());
-            cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-            if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess) {
-                cudaGetLastError();
-                capture = cudaStreamCaptureStatusNone;
-            }
-            if (wino_fits && capture == cudaStreamCaptureStatusNone && bench_entry->best_ms < 1e30f) {
+            if (wino_fits && cudnn_can_time(stream) && bench_entry->best_ms < 1e30f) {
                 float wino_ms = 1e30f;
                 CudnnWorkspace ws(bytes);
                 CudnnScalingType<Ty> alpha = 1, beta = 0;
@@ -350,7 +346,7 @@ void CudnnConvBackwardWOp::jit_run() {
 #else
     const bool deterministic = false;
 #endif
-    bool benchmark = !deterministic;
+    bool benchmark = !deterministic && cudnn_benchmark != 0;
 
     // The key is a POD struct hashed as its bytes; see cudnn_conv_algo_key.h,
     // and tests/backends/cuda/test_cudnn_conv_algo_key.py for what keeps two
@@ -370,7 +366,7 @@ void CudnnConvBackwardWOp::jit_run() {
         CONV_ALGO_BWD_FILTER, 2,
         getDataType<Tx>(), getDataType<Tw>(), getDataType<Ty>(),
         conv_compute_type, conv_math_key,
-        filterFormat_@WFORMAT, groups, max_workspace_ratio,
+        filterFormat_@WFORMAT, groups, workspace_ratio,
         dimX, strideX, dimW, dimY, strideY,
         padA, convstrideA, dilationA, deterministic ? 1 : 0);
     auto iter = bwdw_algo_cache.find(algo_key);
@@ -378,15 +374,16 @@ void CudnnConvBackwardWOp::jit_run() {
     if (iter!=bwdw_algo_cache.end()) algo = iter->second;
     else {
         if (bwdw_algo_cache.size()>=max_cache_size) benchmark = false;
-        if (benchmark) {
+        const size_t limit = cudnn_workspace_limit(workspace_ratio);
+        if (benchmark && cudnn_can_time(cuda_compute_stream(current_device()))) {
+            const size_t budget = cudnn_search_budget(2, x->size + w->size + y->size);
             size_t max_ws_size = 0;
-            for (int i = 0; i < num_algos; i++) {
-                size_t sz;
+            for (size_t i = 0; i < sizeof(algos) / sizeof(algos[0]); ++i) {
+                size_t sz = 0;
                 cudnnStatus_t ret = cudnnGetConvolutionBackwardFilterWorkspaceSize(handle_, cudnnIdesc, cudnnOdesc, cudnnConvDesc, cudnnFdesc, algos[i], &sz);
-                // continue if use too much workspace
-                if (sz > mem_info.total_cuda_ram * max_workspace_ratio) continue;
-                if (CUDNN_STATUS_SUCCESS == ret && sz > max_ws_size) max_ws_size = sz;
-            } 
+                if (ret == CUDNN_STATUS_SUCCESS && sz <= limit && sz <= budget)
+                    max_ws_size = std::max(max_ws_size, sz);
+            }
             CudnnWorkspace search_ws(max_ws_size);
             checkCudaErrors(cudnnFindConvolutionBackwardFilterAlgorithmEx(
                 handle_,
@@ -410,16 +407,7 @@ void CudnnConvBackwardWOp::jit_run() {
                 &perf_count,
                 perf_results));
         }
-        int best_algo_idx=-1;
-        for (int i = 0; i < perf_count; i++) 
-            if (perf_results[i].status == CUDNN_STATUS_SUCCESS
-#ifndef IS_ROCM
-                && (!deterministic || perf_results[i].determinism == CUDNN_DETERMINISTIC)
-#endif
-            ){
-                best_algo_idx=i;
-                break;
-            }
+        int best_algo_idx = cudnn_select_algo(perf_results, perf_count, deterministic, limit);
         ASSERT(best_algo_idx!=-1);
         algo=perf_results[best_algo_idx].algo;
         // Cache the choice whether it was measured or merely predicted.
@@ -441,6 +429,7 @@ void CudnnConvBackwardWOp::jit_run() {
     checkCudaErrors (cudnnGetConvolutionBackwardFilterWorkspaceSize(
         handle_, cudnnIdesc, cudnnOdesc, cudnnConvDesc, 
         cudnnFdesc, algo, &workSpaceSize));
+    LOGvvv << "cuDNN legacy workspace=" >> workSpaceSize << "limit=" >> cudnn_workspace_limit(workspace_ratio);
     checkCudaErrors(run(algo, workSpaceSize));
 }
 #endif

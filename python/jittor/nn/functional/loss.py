@@ -319,6 +319,9 @@ def smooth_l1_loss(y_true, y_pred, reduction="mean", beta=1.0):
     res = _try_backend_loss(y_true, y_pred, 0, float(beta), _RED_MODE[reduction])
     if res is not None:
         return res
+    fast = try_dispatch("nn.smooth_l1_loss", y_true, y_pred, reduction=reduction, beta=beta)
+    if fast is not None:
+        return fast
     diff = jt.abs(y_true - y_pred)
     bounded = jt.minimum(diff, beta)
     loss = jt.ternary(diff < beta, 0.5 * bounded * (bounded / beta), diff - 0.5 * beta)
@@ -426,6 +429,9 @@ def binary_cross_entropy(input, target, weight=None, size_average=None, reduce=N
         res = _try_backend_loss(input, target, 2, 1.0, _RED_MODE[reduction])
         if res is not None:
             return res
+    fast = try_dispatch("nn.binary_cross_entropy", input, target, weight=weight, reduction=reduction)
+    if fast is not None:
+        return fast
     if not isinstance(target, jt.Var):
         target = jt.array(target, dtype=input.dtype)
     loss = _BinaryCrossEntropy.apply(input, target)
@@ -586,13 +592,14 @@ def binary_cross_entropy_with_logits(output, target, weight=None, pos_weight=Non
                 size_average=size_average, reduction=reduction)
 
     eff_reduction = reduction if reduction is not None else ("mean" if size_average else "sum")
-    if weight is None and pos_weight is None and eff_reduction in _REDUCTIONS:
-        res = _try_backend_loss(output, target, 7, 1.0, _RED_MODE[eff_reduction])
-        if res is not None:
-            return res
-        _ensure_cuda_loss_kernels()
+    if eff_reduction in _REDUCTIONS:
+        if weight is None and pos_weight is None:
+            res = _try_backend_loss(output, target, 7, 1.0, _RED_MODE[eff_reduction])
+            if res is not None:
+                return res
+            _ensure_cuda_loss_kernels()
         fast = try_dispatch("nn.bce_with_logits", output, target,
-                            weight=None, pos_weight=None, reduction=eff_reduction)
+                            weight=weight, pos_weight=pos_weight, reduction=eff_reduction)
         if fast is not None:
             return fast
 

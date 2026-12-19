@@ -16,7 +16,7 @@ _DROPOUT_PROGRAMS = {}
 
 _GRAD_SRC = code_program(
     [
-        "\n            // aclop\n"
+        "\n            // aclop dsa_v2\n"
         "            DropoutBackwardOpRunner op;\n"
         "            op.add(dout, true);\n"
         "            op.add(pout1, true);\n"
@@ -45,6 +45,12 @@ def _dropout_program(p, is_train):
                 "train": bool(is_train),
                 "seed": 0,
                 "offset": 0,
+            },
+            attr_header="// dsa_v2\n",
+            extra_data={
+                "multi_grad_read_inputs_mask": 0,
+                "multi_grad_read_outputs_mask": 2,
+                "uses_rng": 1,
             },
             multi_grad_src=_GRAD_SRC,
             multi_grad_attributes={"scale": float(scale)},

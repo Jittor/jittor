@@ -19,8 +19,10 @@ MappedRmsNormOp::MappedRmsNormOp(Var* x, Var* weight, double eps)
     : x(x), weight(weight), eps(eps) {
     USER_CHECK(runtime_flag_no_grad())
         << "mapped_rms_norm requires no_grad; use the differentiable RMSNorm path for training";
-    USER_CHECK(x->dtype() == ns_float16 && weight->dtype() == ns_float16)
-        << "mapped_rms_norm requires float16 input and weight; use the original RMSNorm path for other dtypes, but got"
+    const bool supported_dtype =
+        x->dtype() == ns_float16 || x->dtype() == ns_bfloat16 || x->dtype() == ns_float32;
+    USER_CHECK(supported_dtype && weight->dtype() == x->dtype())
+        << "mapped_rms_norm requires matching float16/bfloat16/float32 input and weight; use the original RMSNorm path for other dtypes, but got"
         << x->dtype() << "and" << weight->dtype();
     USER_CHECK(std::isfinite(eps) && eps > 0)
         << "mapped_rms_norm epsilon must be finite and positive, but got" << eps;

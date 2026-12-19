@@ -379,7 +379,15 @@ PyObject* make_fast_zeros(PyObject* fallback, PyObject* tensor_type,
     PyObject* dtype_cache, PyObject* default_impl, PyObject* ctx_state,
     PyObject* get_default_dtype = nullptr);
 // @pyjt(_cuda_fast_copy)
-bool cuda_fast_copy(PyObject* dst_obj, PyObject* src_obj);
+bool cuda_fast_copy(PyObject* dst_obj, PyObject* src_obj, bool non_blocking = false);
+// @pyjt(_total_node_id)
+int64 total_node_id();
+// @pyjt(_empty_pinned_host)
+PyObject* empty_pinned_host(NanoVector shape, NanoString dtype, PyObject* tensor_type);
+// @pyjt(_pin_host_tensor)
+PyObject* pin_host_tensor(PyObject* src_obj, PyObject* tensor_type);
+// @pyjt(_is_pinned_host_var)
+bool is_pinned_host_var(PyObject* var_obj);
 // @pyjt(_cuda_fast_inplace_add)
 bool cuda_fast_inplace_add(PyObject* dst_obj, PyObject* src_obj, double alpha = 1.0);
 // @pyjt(_cuda_fast_inplace_mul_scalar)
@@ -447,15 +455,39 @@ PyObject* rocm_eager_gather(PyObject* x, int64 dim, PyObject* index);
 // @pyjt(_rocm_eager_scatter_inplace)
 PyObject* rocm_eager_scatter_inplace(PyObject* x, int64 dim, PyObject* index, PyObject* src, bool add);
 
+// Direct eager ACL operator fast paths (no_grad / stop-grad contiguous vars).
+// @pyjt(_acl_eager_index_select)
+PyObject* acl_eager_index_select_py(PyObject* x_obj, int dim, PyObject* idx_obj);
+// @pyjt(_acl_eager_group_norm)
+PyObject* acl_eager_group_norm_py(PyObject* x_obj, PyObject* weight_obj, PyObject* bias_obj,
+    int64_t num_groups, double eps);
+// @pyjt(_acl_eager_sdpa)
+PyObject* acl_eager_sdpa_py(PyObject* q_obj, PyObject* k_obj, PyObject* v_obj,
+    double scale, bool is_causal, bool is_bsnd);
+// @pyjt(_acl_eager_matmul)
+PyObject* acl_eager_matmul_py(PyObject* a_obj, PyObject* b_obj,
+    bool trans_a, bool trans_b, bool allow_hf32);
+// Internal C++ entry point called from py_matmul.cc fast_matmul_dispatch on ACL.
+PyObject* acl_eager_matmul_fast(PyObject* a_obj, PyObject* b_obj,
+    bool is_bmm, PyObject* tensor_type);
 // Direct eager precompiled CUDA multi-tensor in-place AdamW step.
 // Returns true if the entire active batch was executed in-place on CUDA.
 // @pyjt(_try_cuda_eager_fused_adamw)
 bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta1,
     double beta2, double weight_decay, double eps);
+// Direct eager in-place ACL multi-tensor AdamW step via aclnnApplyAdamWV2.
+// @pyjt(_try_acl_eager_fused_adamw)
+bool try_acl_eager_fused_adamw(PyObject* active_entries, double lr, double beta1,
+    double beta2, double weight_decay, double eps);
 // Direct eager precompiled CUDA multi-tensor L2 clip_grad_norm_.
 // Returns (total_norm_scalar, out_dtype_kind) on success, or None to fall back.
 // @pyjt(_try_cuda_eager_clip_grad_norm)
 PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
+    double eps, PyObject* result_type);
+// Direct eager ACL multi-tensor L2 clip_grad_norm_ via aclnnForeachNorm + aclnnForeachMulScalar.
+// Returns (total_norm_scalar, out_dtype_kind) on success, or None to fall back.
+// @pyjt(_try_acl_eager_clip_grad_norm)
+PyObject* try_acl_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
     double eps, PyObject* result_type);
 // Direct eager CUDA contiguous tensor clone via stream-ordered D2D memcpy.
 // @pyjt(_cuda_eager_clone)
@@ -522,6 +554,10 @@ PyObject* make_fast_split(PyObject* fallback, PyObject* tensor_type,
                           PyObject* param_type);
 // @pyjt(_make_fast_grad_mode)
 PyObject* make_fast_grad_mode(PyObject* fallback, int mode);
+// @pyjt(_is_inference_mode_enabled)
+bool is_inference_mode_enabled();
+// @pyjt(_set_inference_mode_enabled)
+bool set_inference_mode_enabled(bool enabled);
 
 // Install METH_FASTCALL `__call__` on `NativeOperation` for hot native-backed
 // torch.* ops (matmul, bmm, mul, sub, chunk, split, shape views, unary/binary).

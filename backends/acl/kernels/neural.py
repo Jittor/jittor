@@ -1,8 +1,11 @@
 """ACL neural-network kernels without Module or facade replacement."""
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
+from collections import OrderedDict as _OrderedDict
 import ctypes
 import os
+import sys
+import weakref
 from numbers import Integral
 
 import jittor as jt
@@ -11,15 +14,29 @@ from .ops.conv_op import ConvACL, ConvTranspose2dACL
 from .ops.bmm_op import BmmACL
 from .ops.cross_entropy_loss_op import CrossEntropyLossACL
 from .ops.gelu_op import GeluACL
-from .ops.grid_sample_op import GridSampler2DACL
-from .ops.matmul_op import LinearBiasACL, MatmulACL
+from .ops.matmul_op import LinearBiasACL, MatmulACL, mapped_matmul
 from .ops.upsample_op import UpsampleNearest2dACL, UpsampleBicubic2dACL, UpsampleBilinear2dACL
 from .ops.relu_op import ReLUACL, LeakyReLUACL
 from .ops.silu_op import SiLUACL, SwishACL, SwiGluACL
-from .ops.softmax_op import SoftmaxACL
+from .ops.softmax_op import LogSoftmaxACL, SoftmaxACL
 from .ops.pool_op import PoolACL, AdaptiveAvgPool2dACL
 from .ops.rope_op import RotaryPositionEmbeddingACL
-from ._soc import soc_name, allow_reduced_precision, supports_bfloat16, supports_fp32_cube
+from ._soc import (
+    soc_name,
+    acl_float_ok,
+    allow_reduced_precision,
+    kernel_available,
+    supports_bfloat16,
+    supports_fp32_cube,
+)
+
+_ORIG_ROPE_ACL = (
+    RotaryPositionEmbeddingACL
+    if isinstance(RotaryPositionEmbeddingACL, type)
+    and getattr(RotaryPositionEmbeddingACL, "__module__", "").endswith(".rope_op")
+    else None
+)
+_ROPE_FAST = getattr(_ORIG_ROPE_ACL, "_fast_call", None)
 
 
 #: Dtype sets the decline guards below test membership in. A Var's dtype is a
@@ -93,11 +110,95 @@ _CROSS_ENTROPY_ACL = None
 _ORIG_POOL_ACL = PoolACL if _is_real_runner(PoolACL, ".pool_op") else None
 
 
+def _parse_int_pair(v):
+    if isinstance(v, Integral) and not isinstance(v, bool):
+        iv = int(v)
+        return iv, iv
+    if (
+        isinstance(v, (tuple, list))
+        and len(v) == 2
+        and all(isinstance(elem, Integral) and not isinstance(elem, bool) for elem in v)
+    ):
+        return int(v[0]), int(v[1])
+    return None
+
+
+def _try_patchify_conv2d_matmul(x, weight, bias, stride, padding, dilation, groups):
+    """Exact matmul lowering for non-overlapping patchify Conv2d (kH*kW >= 16).
+
+    CANN aclnnConvolutionBackward hits a severe (>1.4s) pathology on FP32
+    non-overlapping large-stride patchify convolutions such as ViT Conv2d(3,
+    768, k=16, s=16). When stride == kernel_size, padding == 0, dilation == 1,
+    groups == 1, and H/W are exact multiples of kH/kW, the 2-D convolution is
+    mathematically identical to reshaping patches into rows and calling a
+    single GEMM, with bit-exact forward and backward gradients.
+    """
+    if (
+        groups != 1
+        or not isinstance(x, jt.Var)
+        or not isinstance(weight, jt.Var)
+        or x.ndim != 4
+        or weight.ndim != 4
+    ):
+        return None
+    s_pair = _parse_int_pair(stride)
+    p_pair = _parse_int_pair(padding)
+    d_pair = _parse_int_pair(dilation)
+    if s_pair is None or p_pair is None or d_pair is None:
+        return None
+    sH, sW = s_pair
+    pH, pW = p_pair
+    dH, dW = d_pair
+    if pH != 0 or pW != 0 or dH != 1 or dW != 1:
+        return None
+    C_out, C_in_w, kH, kW = (int(s) for s in weight.shape)
+    if sH != kH or sW != kW or kH * kW < 16:
+        return None
+    N, C_in, H, W = (int(s) for s in x.shape)
+    if C_in != C_in_w or N <= 0 or C_in <= 0 or C_out <= 0 or H <= 0 or W <= 0:
+        return None
+    if (H % kH) != 0 or (W % kW) != 0:
+        return None
+    dt = _jittor_dtype_name(x.dtype)
+    if dt not in _F16_F32_BF16 or _jittor_dtype_name(weight.dtype) != dt:
+        return None
+    if dt == "bfloat16" and not supports_bfloat16():
+        return None
+    if dt == "float32" and not (supports_fp32_cube() or allow_reduced_precision()):
+        return None
+    if bias is not None:
+        if (
+            not isinstance(bias, jt.Var)
+            or bias.ndim != 1
+            or int(bias.shape[0]) != C_out
+            or _jittor_dtype_name(bias.dtype) != dt
+        ):
+            return None
+    oH, oW = H // kH, W // kW
+    x_c = x if x._storage_is_contiguous() else x.contiguous()
+    w_c = weight if weight._storage_is_contiguous() else weight.contiguous()
+    x_patches = (
+        x_c.reshape((N, C_in, oH, kH, oW, kW))
+        .permute((0, 2, 4, 1, 3, 5))
+        .reshape((N * oH * oW, C_in * kH * kW))
+    )
+    w_mat = w_c.reshape((C_out, C_in * kH * kW))
+    if bias is not None:
+        b_c = bias if bias._storage_is_contiguous() else bias.contiguous()
+        y_mat = jt.nn.linear(x_patches, w_mat, b_c)
+    else:
+        y_mat = jt.nn.matmul_transpose(x_patches, w_mat)
+    return y_mat.reshape((N, oH, oW, C_out)).permute((0, 3, 1, 2))
+
+
 def conv_acl(
     x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1, *, _depthwise_fast_path=True
 ):
     global _CONV_ACL
     if ConvACL is _ORIG_CONV_ACL:
+        fast = _try_patchify_conv2d_matmul(x, weight, bias, stride, padding, dilation, groups)
+        if fast is not None:
+            return fast
         runner = _CONV_ACL
         if runner is None:
             runner = _CONV_ACL = ConvACL()
@@ -125,18 +226,22 @@ def conv3d_acl(x, weight, stride=1, padding=0, dilation=1, groups=1):
 
 def conv_transpose2d_supported(x, weight, bias, stride, padding, output_padding,
                                dilation, groups):
-    # Validated on 310P only. A 910B keeps its existing path until its SDK
-    # transpose forward/precision contract has independent device evidence.
-    if (not soc_name().startswith("Ascend310P") or not jt.flags.no_grad
+    soc = soc_name()
+    is_310p = soc.startswith("Ascend310P")
+    is_910b = soc.startswith("Ascend910B")
+    if (not (is_310p or is_910b)
+            or (is_310p and not jt.flags.no_grad)
+            or (not jt.flags.no_grad and not kernel_available("ConvTranspose2dBackward"))
             or x.ndim != 4 or weight.ndim != 4
-            or not _dtype_in(x, ("float16", "float32"))
+            or not _dtype_in(x, _F16_F32_BF16)
+            or (_dtype_in(x, ("bfloat16",)) and not supports_bfloat16())
             or str(weight.dtype) != str(x.dtype)
             or not x._storage_is_contiguous() or not weight._storage_is_contiguous()
             or any(int(size) <= 0 for size in tuple(x.shape) + tuple(weight.shape))
             or not isinstance(groups, Integral) or isinstance(groups, bool)
             or groups <= 0 or x.shape[1] != weight.shape[0] or x.shape[1] % groups):
         return False
-    if _dtype_in(x, ("float32",)) and not allow_reduced_precision():
+    if _dtype_in(x, ("float32",)) and not (supports_fp32_cube() or allow_reduced_precision()):
         return False
     for values in (stride, padding, output_padding, dilation):
         if (not isinstance(values, (tuple, list)) or len(values) != 2
@@ -206,8 +311,7 @@ def linear_bias_supported(x, weight, bias):
     if dt == "float32" and not (supports_fp32_cube() or allow_reduced_precision()):
         return False
     return (
-        x._storage_is_contiguous()
-        and weight._storage_is_contiguous()
+        weight._storage_is_contiguous()
         and bias._storage_is_contiguous()
     )
 
@@ -223,18 +327,75 @@ def linear_bias_acl(x, weight, bias):
     return runner(x, weight, bias)
 
 
+def addmm_supported(mat1, mat2, bias):
+    if (
+        not isinstance(mat1, jt.Var)
+        or not isinstance(mat2, jt.Var)
+        or not isinstance(bias, jt.Var)
+        or getattr(jt.flags, "amp_reg", 0)
+    ):
+        return False
+    m1_shape = mat1.shape
+    m2_shape = mat2.shape
+    b_shape = bias.shape
+    if (
+        len(m1_shape) != 2
+        or len(m2_shape) != 2
+        or len(b_shape) != 1
+        or m1_shape[1] != m2_shape[0]
+        or b_shape[0] != m2_shape[1]
+        or m1_shape[0] <= 0
+        or m1_shape[1] <= 0
+        or m2_shape[1] <= 0
+    ):
+        return False
+    dt = str(mat1.dtype)
+    if dt not in _F16_F32_BF16:
+        dt = _jittor_dtype_name(mat1.dtype)
+        if dt not in _F16_F32_BF16:
+            return False
+    if str(mat2.dtype) != dt and _jittor_dtype_name(mat2.dtype) != dt:
+        return False
+    if str(bias.dtype) != dt and _jittor_dtype_name(bias.dtype) != dt:
+        return False
+    if dt == "bfloat16" and not supports_bfloat16():
+        return False
+    if dt == "float32" and not (supports_fp32_cube() or allow_reduced_precision()):
+        return False
+    return (
+        mat1._storage_is_contiguous()
+        and mat2._storage_is_contiguous()
+        and bias._storage_is_contiguous()
+    )
+
+
+def addmm_acl(mat1, mat2, bias):
+    return mapped_matmul(mat1, mat2, False, False, bias=bias)
+
+
 def grid_sample_supported(input, grid, mode="bilinear", padding_mode="zeros", align_corners=False):
-    return (soc_name().startswith("Ascend310P") and bool(jt.flags.no_grad)
-            and mode == "bilinear" and padding_mode == "zeros" and align_corners is False
+    soc = soc_name()
+    is_310p = soc.startswith("Ascend310P")
+    is_910b = soc.startswith("Ascend910B")
+    if not (is_310p or is_910b):
+        return False
+    if is_310p and (not bool(jt.flags.no_grad) or mode != "bilinear"
+                    or padding_mode != "zeros" or align_corners is not False
+                    or _dtype_in(input, ("bfloat16",))):
+        return False
+    return (mode in ("bilinear", "nearest")
+            and padding_mode in ("zeros", "border", "reflection")
+            and isinstance(align_corners, bool)
             and input.ndim == 4 and grid.ndim == 4
             and input.shape[0] == grid.shape[0] and grid.shape[-1] == 2
-            and _dtype_in(input, ("float16", "float32"))
+            and _dtype_in(input, _F16_F32_BF16)
             and str(input.dtype) == str(grid.dtype)
             and all(int(size) > 0 for size in tuple(input.shape) + tuple(grid.shape)))
 
 
 def grid_sample_acl(input, grid, mode="bilinear", padding_mode="zeros", align_corners=False):
-    return GridSampler2DACL()(input, grid)
+    from .ops.grid_sample_op import GridSampler2DACL
+    return GridSampler2DACL()(input, grid, mode=mode, padding_mode=padding_mode, align_corners=align_corners)
 
 
 def matmul_acl(x1, x2, trans_a=False, trans_b=False):
@@ -284,9 +445,12 @@ def _transpose_last_two(x):
 
 
 def resize_acl(input, size, mode="nearest", align_corners=False, tf_mode=False):
-    if (mode == "bilinear" and soc_name().startswith("Ascend310P")
-            and input.ndim == 4 and _dtype_in(input, ("float16", "float32"))
-            and getattr(jt.flags, "no_grad", 0) and not tf_mode
+    soc = soc_name()
+    if (mode == "bilinear" and (soc.startswith("Ascend310P") or soc.startswith("Ascend910B"))
+            and input.ndim == 4 and _dtype_in(input, _F16_F32_BF16)
+            and (not _dtype_in(input, ("bfloat16",)) or supports_bfloat16())
+            and (soc.startswith("Ascend910B") or getattr(jt.flags, "no_grad", 0))
+            and not tf_mode
             and all(int(value) > 0 for value in input.shape)):
         if isinstance(size, int):
             size = (size, size)
@@ -346,9 +510,7 @@ def gelu_acl(x, approximate="none"):
     if approximate not in ("none", "tanh"):
         return None
     if isinstance(x, jt.Var) and _dtype_in(x, _F16_F32_BF16):
-        # Exact BF16 retains its existing path. New tanh admission is bounded
-        # to the FP16/FP32 algorithms verified on the real ACL device.
-        if approximate == "tanh" and _dtype_in(x, ("bfloat16",)):
+        if _dtype_in(x, ("bfloat16",)) and not supports_bfloat16():
             return None
         if GeluACL is _ORIG_GELU_ACL:
             runner = _GELU_ACL
@@ -373,7 +535,8 @@ def cross_entropy_loss_acl(output, target, weight=None, ignore_index=None,
         return None
     if not isinstance(output, jt.Var) or not isinstance(target, jt.Var):
         return None
-    if str(output.dtype) != "float32" and _jittor_dtype_name(output.dtype) != "float32":
+    out_dt = _jittor_dtype_name(output.dtype)
+    if out_dt not in _F16_F32_BF16 or (out_dt == "bfloat16" and not supports_bfloat16()):
         return None
     if not _dtype_in(target, _INT32_INT64):
         return None
@@ -406,15 +569,19 @@ def cross_entropy_loss_acl(output, target, weight=None, ignore_index=None,
         if runner is None:
             runner = _CROSS_ENTROPY_ACL = CrossEntropyLossACL()
         raw_loss, target_weight, denom = runner.sanitized(output, target, ignore_val)
+        if out_dt != "float32":
+            raw_loss = raw_loss.float32()
         loss = raw_loss * target_weight
         if reduction == "sum":
-            return loss.sum()
-        if reduction == "mean":
+            res = loss.sum()
+        elif reduction == "mean":
             loss_sum = loss.sum()
             if denom.shape != loss_sum.shape:
                 denom = denom.reshape(loss_sum.shape)
-            return loss_sum / denom
-        return loss.reshape(target_shape)
+            res = loss_sum / denom
+        else:
+            res = loss.reshape(target_shape)
+        return res.cast(out_dt) if out_dt != "float32" else res
 
     # jittor gives an out-of-range label -- and one equal to ignore_index --
     # weight zero and keeps it out of the mean's denominator. aclnnCrossEntropy
@@ -430,12 +597,17 @@ def cross_entropy_loss_acl(output, target, weight=None, ignore_index=None,
     # own width and the result is widened before it reaches the aclnn op.
     in_range = (target * valid.cast(target.dtype)).cast("int64")
     target_weight = valid.float32()
-    loss = CrossEntropyLossACL()(output, in_range) * target_weight
+    raw_loss = CrossEntropyLossACL()(output, in_range)
+    if out_dt != "float32":
+        raw_loss = raw_loss.float32()
+    loss = raw_loss * target_weight
     if reduction == "sum":
-        return loss.sum()
-    if reduction == "mean":
-        return loss.sum() / target_weight.sum()
-    return loss.reshape(target_shape)
+        res = loss.sum()
+    elif reduction == "mean":
+        res = loss.sum() / target_weight.sum()
+    else:
+        res = loss.reshape(target_shape)
+    return res.cast(out_dt) if out_dt != "float32" else res
 
 
 def _silu_acl(x, inplace=False):
@@ -448,7 +620,7 @@ def _silu_acl(x, inplace=False):
 
 def _silu_and_mul_acl(x):
     if (
-        getattr(jt.flags, "no_grad", 0)
+        (getattr(jt.flags, "no_grad", 0) or kernel_available("SwiGluBackward"))
         and isinstance(x, jt.Var)
         and _dtype_in(x, _F16_F32_BF16)
         and (x.ndim > 0)
@@ -457,6 +629,86 @@ def _silu_and_mul_acl(x):
     ):
         return SwiGluACL()(x, -1)
     return None
+
+
+def _silu_and_mul_split_acl(gate, value):
+    """Fuse ``silu(gate) * value`` into ``aclnnSwiGlu`` when they are the two halves of a last-dim split."""
+    no_grad = bool(getattr(jt.flags, "no_grad", 0))
+    if not (no_grad or kernel_available("SwiGluBackward")):
+        return None
+    if getattr(jt.flags, "amp_reg", 0):
+        return None
+    if not (isinstance(gate, jt.Var) and isinstance(value, jt.Var)):
+        return None
+    if gate.placement_backend != 2 or value.placement_backend != 2:
+        return None
+    if gate.dtype != value.dtype or not _dtype_in(gate, _F16_F32_BF16):
+        return None
+    shape = tuple(int(s) for s in gate.shape)
+    if len(shape) < 2 or shape != tuple(int(s) for s in value.shape) or any(s <= 0 for s in shape):
+        return None
+    if not no_grad:
+        if getattr(gate, "retains_grad", False) or getattr(value, "retains_grad", False):
+            return None
+        if gate.is_stop_grad() != value.is_stop_grad():
+            return None
+    width = shape[-1]
+    expected_base_shape = shape[:-1] + (2 * width,)
+
+    pair = getattr(gate, "_jt_chunk2_pair", None)
+    if pair is not None:
+        base, base_ptr, base_ver, gate_ptr, val_ptr, val_ver, axis = pair
+        if (axis == len(shape) - 1
+                and gate.var_ptr == gate_ptr
+                and base.var_ptr == base_ptr
+                and base._saved_storage_version() == base_ver
+                and value.var_ptr == val_ptr
+                and value._saved_storage_version() == val_ver
+                and base.dtype == gate.dtype
+                and tuple(int(s) for s in base.shape) == expected_base_shape):
+            if not no_grad and base.is_stop_grad() != gate.is_stop_grad():
+                return None
+            return SwiGluACL()(base, -1)
+
+    if not gate._storage_is_contiguous() and not value._storage_is_contiguous():
+        owner = gate._view_base_object()
+        other = value._view_base_object()
+        if (owner is not None and other is not None
+                and owner.var_ptr == other.var_ptr
+                and owner.dtype == gate.dtype
+                and owner._storage_is_contiguous()
+                and tuple(int(s) for s in owner.shape) == expected_base_shape
+                and gate._storage_offset() == 0
+                and value._storage_offset() == width):
+            strides = tuple(gate._storage_strides())
+            if strides == tuple(value._storage_strides()) and strides[-1] == 1:
+                expected = 2 * width
+                ok = True
+                for dim_sz, st in reversed(tuple(zip(shape[:-1], strides[:-1]))):
+                    if dim_sz > 1 and st != expected:
+                        ok = False
+                        break
+                    expected *= dim_sz
+                if ok:
+                    if not no_grad and owner.is_stop_grad() != gate.is_stop_grad():
+                        return None
+                    return SwiGluACL()(owner, -1)
+    return None
+
+
+def dropout_acl(x, p=0.5, is_train=False):
+    if not is_train or not isinstance(x, jt.Var):
+        return None
+    prob = float(p)
+    if not (0.0 < prob < 1.0):
+        return None
+    if x.ndim <= 0 or int(x.numel()) <= 0 or not _dtype_in(x, _F16_F32_BF16):
+        return None
+    step_capture = sys.modules.get("jittor._runtime.step_capture")
+    if step_capture is not None and step_capture.active():
+        return None
+    from .ops.dropout_op import DropoutACL
+    return DropoutACL()(x, prob, True)
 
 
 def softmax_supported(x, log=False, zero_all_neg_inf=False, dim=None):
@@ -469,6 +721,17 @@ def softmax_acl(x, log=False, zero_all_neg_inf=False, dim=None):
     if dim is None:
         dim = 0 if x.ndim in (0, 1, 3) else 1
     if log:
+        dt = _jittor_dtype_name(x.dtype)
+        if (
+            dt in ("float32", "float16", "bfloat16")
+            and x.ndim > 0
+            and int(x.numel()) > 0
+            and kernel_available("LogSoftmax")
+            and (getattr(jt.flags, "no_grad", 0) or kernel_available("LogSoftmaxBackward"))
+        ):
+            if dt == "bfloat16" and soc_name().startswith("Ascend310P"):
+                return LogSoftmaxACL()(x.float32(), int(dim)).cast(dt)
+            return LogSoftmaxACL()(x, int(dim))
         x = x.float32()
         m = jt.max(x, dim, keepdims=True)
         shifted = x - m
@@ -541,15 +804,142 @@ def _rotary_supported(x, freq_cos, freq_sin):
         return False
     if any(size <= 0 for size in x_shape + cos_shape):
         return False
-    if x_shape[-1] % 64 or x_shape[-1] > 1024:
+    dtype_name = _jittor_dtype_name(x.dtype)
+    if dtype_name not in ("float16", "float32", "bfloat16"):
         return False
-    if any(scale not in (1, size) for scale, size in zip(cos_shape, x_shape)):
+    if _jittor_dtype_name(freq_cos.dtype) != dtype_name or _jittor_dtype_name(freq_sin.dtype) != dtype_name:
         return False
-    return _jittor_dtype_name(x.dtype) == _jittor_dtype_name(freq_cos.dtype) == _jittor_dtype_name(freq_sin.dtype) and _jittor_dtype_name(x.dtype) in (
-        "float16",
-        "float32",
-        "bfloat16",
-    )
+    width = x_shape[-1]
+    align = 64 if soc_name().startswith("Ascend310P") else (16 if dtype_name == "float32" else 32)
+    if width > 1024 or (width % align) != 0:
+        return False
+    if cos_shape[3] != width:
+        return False
+    # CANN RotaryPositionEmbedding requires BNSD (B,1,S,D), BSND/SBND (B,S,1,D),
+    # or exact full-shape (B,N,S,D) cos/sin; broadcasting S crashes CANN.
+    # When cos/sin has batch==1 while x has batch==B > 1 (shared broadcast
+    # rotary tables), expand the tiny (1,1,S,D)/(1,S,1,D) table to B once
+    # (cached across layers) so all Q/K heads hit the fused CANN RoPE kernel.
+    batch_ok = cos_shape[0] == x_shape[0] or cos_shape[0] == 1
+    is_bnsd = batch_ok and cos_shape[1] == 1 and cos_shape[2] == x_shape[2]
+    is_bsnd = batch_ok and cos_shape[1] == x_shape[1] and cos_shape[2] == 1
+    is_full = cos_shape == x_shape
+    if not (is_bnsd or is_bsnd or is_full):
+        return False
+    if not getattr(jt.flags, "no_grad", 0):
+        # CANN 8.5 RotaryPositionEmbeddingGrad (RopeHalfGradSelectLayout) rejects
+        # BNSD when 1 < S <= B (and full-shape with 1 < S <= B if N == 1).
+        if is_bnsd and x_shape[2] > 1 and x_shape[2] <= x_shape[0]:
+            return False
+        if is_full and not is_bsnd and x_shape[2] > 1 and x_shape[2] <= x_shape[0]:
+            return False
+    return True
+
+
+_ROPE_TABLE_CACHE = _OrderedDict()
+_ROPE_TABLE_CACHE_LIMIT = 64
+
+
+class _RopeAnchorToken:
+    """Weakrefable lifetime token stored on anchor.__dict__ to evict cache entries on GC."""
+    __slots__ = ("__weakref__", "keys")
+
+    def __init__(self):
+        self.keys = set()
+
+
+def _evict_rope_keys(keys):
+    for k in keys:
+        _ROPE_TABLE_CACHE.pop(k, None)
+
+
+def _rope_table_cache_put(anchor, key, val):
+    _ROPE_TABLE_CACHE[key] = val
+    _ROPE_TABLE_CACHE.move_to_end(key)
+    if len(_ROPE_TABLE_CACHE) > _ROPE_TABLE_CACHE_LIMIT:
+        _ROPE_TABLE_CACHE.popitem(last=False)
+    adict = getattr(anchor, "__dict__", None)
+    if adict is not None:
+        tok = adict.get("_acl_rope_cache_token")
+        if tok is None:
+            tok = _RopeAnchorToken()
+            adict["_acl_rope_cache_token"] = tok
+            weakref.finalize(tok, _evict_rope_keys, tok.keys)
+        tok.keys.add(key)
+
+
+def _rope_table_cache_key(t, kind, target):
+    if not (isinstance(t, jt.Var) and t.is_stop_grad()):
+        return None, None
+    # Walk simple contiguous reshape views back to the owning base table so
+    # callers doing `cos.reshape(1, 1, S, D)` each step still hit the cache.
+    anchor = t
+    if hasattr(t, "_view_base_object"):
+        base = t._view_base_object()
+        if (isinstance(base, jt.Var) and base.is_stop_grad()
+                and base._storage_is_contiguous()
+                and t._storage_is_contiguous()
+                and t._storage_offset() == 0
+                and int(base.numel()) == int(t.numel())):
+            anchor = base
+    ver = anchor._saved_storage_version() if hasattr(anchor, "_saved_storage_version") else None
+    if ver is None:
+        return None, None
+    if isinstance(ver, list):
+        ver = tuple(ver)
+    return anchor, (kind, anchor.id, ver, _jittor_dtype_name(t.dtype), tuple(t.shape), tuple(target))
+
+
+def _prepare_rope_table_bsnd(t, batch_size):
+    """Convert BNSD (1/B, 1, S, D) rotary table to contiguous BSND (B, S, 1, D), cached when stop_grad."""
+    shape = tuple(t.shape)
+    eff_batch = 1 if (shape[0] == 1 and getattr(jt.flags, "no_grad", 0) and not soc_name().startswith("Ascend310P")) else batch_size
+    target = (eff_batch, shape[2], 1, shape[3])
+    anchor, key = _rope_table_cache_key(t, "bsnd", target)
+    if key is not None:
+        cached = _ROPE_TABLE_CACHE.get(key)
+        if cached is not None:
+            _ROPE_TABLE_CACHE.move_to_end(key)
+            return cached
+    bsnd = t.transpose(1, 2)
+    if int(bsnd.shape[0]) != eff_batch:
+        bsnd = bsnd.broadcast(target)
+    bsnd = bsnd.contiguous()
+    if key is not None:
+        _rope_table_cache_put(anchor, key, bsnd)
+    return bsnd
+
+
+def _expand_rope_batch(t, batch_size):
+    shape = tuple(t.shape)
+    if shape[0] == batch_size:
+        return t
+    # Ascend 910B aclnnRotaryPositionEmbedding broadcasts batch=1 cos/sin natively
+    # in inference with exact 0.0 diff, avoiding any contiguous copy.
+    if shape[0] == 1 and getattr(jt.flags, "no_grad", 0) and not soc_name().startswith("Ascend310P"):
+        return t
+    target = (batch_size, shape[1], shape[2], shape[3])
+    anchor, key = _rope_table_cache_key(t, "bnsd", target)
+    if key is not None:
+        cached = _ROPE_TABLE_CACHE.get(key)
+        if cached is not None:
+            _ROPE_TABLE_CACHE.move_to_end(key)
+            return cached
+    expanded = t.broadcast(target).contiguous()
+    if key is not None:
+        _rope_table_cache_put(anchor, key, expanded)
+    return expanded
+
+
+def _run_rope_acl(x, cos, sin):
+    if (
+        RotaryPositionEmbeddingACL is _ORIG_ROPE_ACL
+        and _ROPE_FAST is not None
+        and not soc_name().startswith("Ascend310P")
+        and (getattr(jt.flags, "no_grad", 0) or kernel_available("RotaryPositionEmbeddingGrad"))
+    ):
+        return _ROPE_FAST(x, cos, sin)
+    return RotaryPositionEmbeddingACL()(x, cos, sin)
 
 
 def rope_acl(xq, xk, freqs_cis=None, freq_sin=None, freq_cos=None):
@@ -557,19 +947,322 @@ def rope_acl(xq, xk, freqs_cis=None, freq_sin=None, freq_cos=None):
         freq_cos, freq_sin = freqs_cis[..., 0], freqs_cis[..., 1]
     if freq_cos is None or freq_sin is None:
         return None
-    if not getattr(jt.flags, "no_grad", 0) and (
-        _jittor_dtype_name(xq.dtype) not in ("float32", "bfloat16") or _jittor_dtype_name(xk.dtype) not in ("float32", "bfloat16")
+    if (
+        not getattr(jt.flags, "no_grad", 0)
+        and soc_name().startswith("Ascend310P")
+        and (
+            _jittor_dtype_name(xq.dtype) not in ("float32", "bfloat16")
+            or _jittor_dtype_name(xk.dtype) not in ("float32", "bfloat16")
+        )
     ):
         return None
     if not (
         _rotary_supported(xq, freq_cos, freq_sin) and _rotary_supported(xk, freq_cos, freq_sin)
     ):
         return None
+    batch_size = int(xq.shape[0])
+    cos_q = _expand_rope_batch(freq_cos, batch_size)
+    sin_q = _expand_rope_batch(freq_sin, batch_size)
+    if int(xk.shape[0]) == batch_size:
+        cos_k, sin_k = cos_q, sin_q
+    else:
+        cos_k = _expand_rope_batch(freq_cos, int(xk.shape[0]))
+        sin_k = _expand_rope_batch(freq_sin, int(xk.shape[0]))
     return (
-        RotaryPositionEmbeddingACL()(xq, freq_cos, freq_sin),
-        RotaryPositionEmbeddingACL()(xk, freq_cos, freq_sin),
+        _run_rope_acl(xq, cos_q, sin_q),
+        _run_rope_acl(xk, cos_k, sin_k),
     )
+
+
+def neox_rope_acl(x, cos, sin):
+    if not (isinstance(x, jt.Var) and isinstance(cos, jt.Var) and isinstance(sin, jt.Var)):
+        return None
+    if x.ndim != 4 or cos.ndim > 4 or sin.ndim > 4:
+        return None
+    if cos.ndim < 4:
+        cos = cos.reshape((1,) * (4 - cos.ndim) + tuple(cos.shape))
+    if sin.ndim < 4:
+        sin = sin.reshape((1,) * (4 - sin.ndim) + tuple(sin.shape))
+    if (
+        not getattr(jt.flags, "no_grad", 0)
+        and soc_name().startswith("Ascend310P")
+        and _jittor_dtype_name(x.dtype) not in ("float32", "bfloat16")
+    ):
+        return None
+    # Zero-copy BSND fast path: transformer layers pass x = q_bsnd.transpose(1, 2)
+    # (non-contiguous BNSD view of contiguous BSND) with cos/sin (1/B, 1, S, D).
+    # Running RotaryPositionEmbedding natively in BSND eliminates 2x contiguous
+    # copies per layer in forward and backward and chains directly into BSND FA.
+    if (
+        tuple(cos.shape)[1] == 1
+        and tuple(cos.shape)[2] == int(x.shape[2])
+        and tuple(sin.shape) == tuple(cos.shape)
+        and not soc_name().startswith("Ascend310P")
+    ):
+        axes = x._transpose_view_axes()
+        if len(axes) == 4 and axes[0] == 0 and axes[1] == 2 and axes[2] == 1 and axes[3] == 3:
+            cand = x.transpose(1, 2)
+            x_bsnd = cand if cand._storage_is_contiguous() else None
+            if x_bsnd is not None:
+                batch_size = int(x_bsnd.shape[0])
+                cos_bsnd = _prepare_rope_table_bsnd(cos, batch_size)
+                sin_bsnd = _prepare_rope_table_bsnd(sin, batch_size)
+                if _rotary_supported(x_bsnd, cos_bsnd, sin_bsnd):
+                    return _run_rope_acl(x_bsnd, cos_bsnd, sin_bsnd).transpose(1, 2)
+    if not _rotary_supported(x, cos, sin):
+        return None
+    batch_size = int(x.shape[0])
+    cos = _expand_rope_batch(cos, batch_size)
+    sin = _expand_rope_batch(sin, batch_size)
+    out = _run_rope_acl(x, cos, sin)
+    if getattr(jt.flags, "no_grad", 0) and isinstance(out, jt.Var) and x.ndim == 4:
+        base = x._view_base_object() if hasattr(x, "_view_base_object") else None
+        if (isinstance(base, jt.Var) and base.ndim == 4
+                and tuple(int(d) for d in base.shape[:3]) == tuple(int(d) for d in x.shape[:3])
+                and int(base.shape[3]) > int(x.shape[3])
+                and base._storage_is_contiguous()
+                and x._storage_offset() == 0
+                and tuple(int(s) for s in x._storage_strides()) == tuple(int(s) for s in base._storage_strides())):
+            out._jt_partial_neox_rope = (
+                base,
+                base.var_ptr,
+                base._saved_storage_version(),
+                cos,
+                cos.var_ptr,
+                cos._saved_storage_version(),
+                sin,
+                sin.var_ptr,
+                sin._saved_storage_version(),
+                int(x.shape[3]),
+                out.var_ptr,
+                out._saved_storage_version(),
+            )
+    return out
+
+
+def avg_pool3d_acl(x, kernel_size, stride, padding, ceil_mode, count_include_pad):
+    if (x.ndim != 5 or not kernel_available("Avgpool3d")
+            or (not getattr(jt.flags, "no_grad", 0) and not kernel_available("Avgpool3dBackward"))
+            or not _dtype_in(x, _F16_F32_BF16)
+            or (_dtype_in(x, ("bfloat16",)) and not supports_bfloat16())):
+        return None
+    from .ops.pool_op import Avgpool3dACL
+    return Avgpool3dACL.apply(x, kernel_size, stride, padding, ceil_mode, count_include_pad)
+
+
+def max_pool3d_acl(x, kernel_size, stride, padding, dilation, return_indices, ceil_mode):
+    if (x.ndim != 5 or not kernel_available("Maxpool3d")
+            or (not getattr(jt.flags, "no_grad", 0) and not kernel_available("Maxpool3dBackward"))
+            or not _dtype_in(x, _F16_F32_BF16)
+            or (_dtype_in(x, ("bfloat16",)) and not supports_bfloat16())):
+        return None
+    from .ops.pool_op import Maxpool3dACL
+    return Maxpool3dACL.apply(x, kernel_size, stride, padding, dilation, ceil_mode, return_indices)
 
 
 def adaptive_avg_pool2d_acl(x, output_size):
     return AdaptiveAvgPool2dACL()(x, output_size)
+
+
+def _acl_act_ok(x):
+    return acl_float_ok(x, jt.Var, _jittor_dtype_name)
+
+
+def mish_acl(x):
+    if _acl_act_ok(x):
+        from .ops.activation_op import MishACL
+        return MishACL()(x)
+    return None
+
+
+def logsigmoid_acl(x):
+    if _acl_act_ok(x):
+        from .ops.activation_op import LogSigmoidACL
+        return LogSigmoidACL()(x)
+    return None
+
+
+def softplus_acl(x, beta=1.0, threshold=20.0):
+    if _acl_act_ok(x):
+        from .ops.activation_op import SoftplusACL
+        return SoftplusACL()(x, beta=beta, threshold=threshold)
+    return None
+
+
+def selu_acl(x):
+    if _acl_act_ok(x):
+        from .ops.activation_op import SeluACL
+        return SeluACL()(x)
+    return None
+
+
+def elu_acl(x, alpha=1.0):
+    if _acl_act_ok(x):
+        from .ops.activation_op import EluACL
+        return EluACL()(x, alpha=alpha)
+    return None
+
+
+def celu_acl(x, alpha=1.0):
+    if _acl_act_ok(x) and float(alpha) != 0.0:
+        from .ops.activation_op import CeluACL
+        return CeluACL()(x, alpha=alpha)
+    return None
+
+
+def hardswish_acl(x):
+    if _acl_act_ok(x):
+        from .ops.activation_op import HardswishACL
+        return HardswishACL()(x)
+    return None
+
+
+def hardsigmoid_acl(x):
+    if _acl_act_ok(x):
+        from .ops.activation_op import HardsigmoidACL
+        return HardsigmoidACL()(x)
+    return None
+
+
+def hardtanh_acl(x, min_val=-1.0, max_val=1.0):
+    if _acl_act_ok(x):
+        lo = float(min_val)
+        hi = float(max_val)
+        if lo == lo and hi == hi and lo <= hi:
+            from .ops.activation_op import HardtanhACL
+            return HardtanhACL()(x, min_val=lo, max_val=hi)
+    return None
+
+
+def prelu_acl(x, weight):
+    if (
+        _acl_act_ok(x)
+        and isinstance(weight, jt.Var)
+        and weight.ndim <= 1
+        and _jittor_dtype_name(weight.dtype) == _jittor_dtype_name(x.dtype)
+        and (weight.numel() == 1 or (x.ndim >= 2 and weight.numel() == int(x.shape[1])))
+    ):
+        from .ops.activation_op import PreluACL
+        return PreluACL.apply(x, weight)
+    return None
+
+
+def glu_acl(x, dim=-1):
+    if _acl_act_ok(x) and x.ndim >= 1:
+        axis = int(dim)
+        if axis < 0:
+            axis += int(x.ndim)
+        if 0 <= axis < int(x.ndim) and int(x.shape[axis]) % 2 == 0:
+            from .ops.activation_op import GluACL
+            return GluACL()(x, dim=axis)
+    return None
+
+
+def binary_cross_entropy_acl(input, target, weight=None, reduction="mean"):
+    if (
+        _acl_act_ok(input)
+        and isinstance(target, jt.Var)
+        and tuple(int(s) for s in input.shape) == tuple(int(s) for s in target.shape)
+        and _jittor_dtype_name(input.dtype) == _jittor_dtype_name(target.dtype)
+        and reduction in ("none", "mean", "sum")
+        and target.is_stop_grad()
+    ):
+        if weight is not None:
+            if (
+                not isinstance(weight, jt.Var)
+                or not weight.is_stop_grad()
+                or _jittor_dtype_name(weight.dtype) != _jittor_dtype_name(input.dtype)
+                or tuple(int(s) for s in weight.shape) != tuple(int(s) for s in input.shape)
+            ):
+                return None
+        from .ops.loss_op import BinaryCrossEntropyACL
+        return BinaryCrossEntropyACL.apply(input, target, weight, reduction)
+    return None
+
+
+def bce_with_logits_acl(output, target, weight=None, pos_weight=None, reduction="mean"):
+    if (
+        _acl_act_ok(output)
+        and isinstance(target, jt.Var)
+        and tuple(int(s) for s in output.shape) == tuple(int(s) for s in target.shape)
+        and _jittor_dtype_name(output.dtype) == _jittor_dtype_name(target.dtype)
+        and reduction in ("none", "mean", "sum")
+        and target.is_stop_grad()
+    ):
+        if weight is not None:
+            if (
+                not isinstance(weight, jt.Var)
+                or not weight.is_stop_grad()
+                or _jittor_dtype_name(weight.dtype) != _jittor_dtype_name(output.dtype)
+            ):
+                return None
+        if pos_weight is not None:
+            if (
+                not isinstance(pos_weight, jt.Var)
+                or not pos_weight.is_stop_grad()
+                or _jittor_dtype_name(pos_weight.dtype) != _jittor_dtype_name(output.dtype)
+            ):
+                return None
+        from .ops.loss_op import BCEWithLogitsACL
+        return BCEWithLogitsACL.apply(output, target, weight, pos_weight, reduction)
+    return None
+
+
+def smooth_l1_loss_acl(y_true, y_pred, reduction="mean", beta=1.0):
+    if (
+        _acl_act_ok(y_true)
+        and isinstance(y_pred, jt.Var)
+        and tuple(int(s) for s in y_true.shape) == tuple(int(s) for s in y_pred.shape)
+        and _jittor_dtype_name(y_true.dtype) == _jittor_dtype_name(y_pred.dtype)
+        and reduction in ("none", "mean", "sum")
+        and float(beta) > 0.0
+    ):
+        from .ops.loss_op import SmoothL1LossACL
+        return SmoothL1LossACL.apply(y_true, y_pred, reduction, float(beta))
+    return None
+
+
+def nll_loss_acl(output, target, weight=None, ignore_index=-100, reduction="mean"):
+    if (
+        _acl_act_ok(output)
+        and isinstance(target, jt.Var)
+        and output.ndim == 2
+        and target.ndim == 1
+        and int(output.shape[0]) == int(target.shape[0])
+        and int(output.shape[1]) > 0
+        and _dtype_in(target, _INT32_INT64)
+        and reduction in ("none", "mean", "sum")
+    ):
+        if weight is not None:
+            if (
+                not isinstance(weight, jt.Var)
+                or not weight.is_stop_grad()
+                or weight.ndim != 1
+                or int(weight.shape[0]) != int(output.shape[1])
+                or _jittor_dtype_name(weight.dtype) != _jittor_dtype_name(output.dtype)
+            ):
+                return None
+        from .ops.loss_op import NLLLossACL
+        return NLLLossACL.apply(output, target, weight, int(ignore_index), reduction)
+    return None
+
+
+def logsumexp_acl(x, dim, keepdim=False):
+    if not _acl_act_ok(x) or x.ndim < 1:
+        return None
+    dims_raw = [dim] if isinstance(dim, int) else list(dim)
+    if not dims_raw:
+        return None
+    nd = int(x.ndim)
+    norm_dims = []
+    seen = set()
+    for d in dims_raw:
+        di = int(d)
+        if di < 0:
+            di += nd
+        if di < 0 or di >= nd or di in seen:
+            return None
+        seen.add(di)
+        norm_dims.append(di)
+    from .ops.pointwise_op import LogSumExpACL
+    return LogSumExpACL.apply(x, norm_dims, bool(keepdim))

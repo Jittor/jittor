@@ -314,6 +314,16 @@ def conv_transpose1d(input, weight, bias=None, stride=1, padding=0, output_paddi
     padding = padding[0] if isinstance(padding, (tuple, list)) else padding
     output_padding = output_padding[0] if isinstance(output_padding, (tuple, list)) else output_padding
     dilation = dilation[0] if isinstance(dilation, (tuple, list)) else dilation
+    if (int(groups) == int(input.shape[1]) and int(weight.shape[0]) == int(groups)
+            and int(weight.shape[1]) == 1):
+        dw_kernel = select_kernel(
+            "nn.depthwise_conv_transpose1d", input, weight, bias, stride, padding,
+            output_padding, groups, dilation)
+        if dw_kernel is not None:
+            dw_res = dw_kernel(
+                input, weight, bias, stride, padding, output_padding, groups, dilation)
+            if dw_res is not None:
+                return dw_res
     x = input.unsqueeze(-1)
     w = weight.unsqueeze(-1)
     y = jt.nn.conv_transpose(x, w, bias, (stride, 1), (padding, 0), (output_padding, 0), groups, (dilation, 1))

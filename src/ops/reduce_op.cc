@@ -13,6 +13,9 @@
 #include "core/executor.h"
 #include "runtime/backend.h"
 #include "runtime/device.h"
+#ifdef IS_ACL
+#include "acl_runtime.h"
+#endif
 
 namespace jittor {
 
@@ -259,7 +262,25 @@ static bool can_use_cuda_fast_mean(
     uint reduce_mask,
     NanoString y_dtype
 ) {
-    if (construction_target_backend(x) != BackendId::Cuda) return false;
+    const BackendId target_backend = construction_target_backend(x);
+    if (target_backend == BackendId::Acl) {
+        // ACL ReduceOpRunner executes ns_mean natively via aclnnMean in a
+        // single kernel instead of lowering to sum + array(N) + broadcast + div.
+        if (x->num <= 0 || reduce_mask == 0) return false;
+        const NanoString x_dt = x->dtype();
+        if (y_dtype != x_dt) return false;
+        if (x_dt != ns_float32 && x_dt != ns_float16 && x_dt != ns_bfloat16) return false;
+#ifdef IS_ACL
+        if (x_dt == ns_bfloat16 && !acl_soc_supports_bfloat16()) return false;
+#endif
+        const int rank = (int)x->shape.size();
+        if (rank <= 0 || rank > 8) return false;
+        for (int i = 0; i < rank; ++i) {
+            if (x->shape[i] <= 0) return false;
+        }
+        return true;
+    }
+    if (target_backend != BackendId::Cuda) return false;
     if (!x->is_contiguous() || x->num <= 0 || reduce_mask == 0) return false;
     const NanoString x_dt = x->dtype();
     if (y_dtype != x_dt) return false;
@@ -403,8 +424,10 @@ ReduceOp::ReduceOp(Var* x, NanoString op, NanoVector dims, bool keepdims)
         for (auto dim : dims) {
             if (dim<0) dim += xdim;
             USER_INDEX_CHECK(dim>=0 && dim<xdim) << "Reduce dim out of range: requested dims" << dims
-                << "for a" << (int)xdim >> "-D var; valid dims are" << -(int)xdim
-                << "to" << ((int)xdim-1) >> ".";
+                << (xdim == 0
+                    ? string("for a 0-D var (no dimensions to reduce).")
+                    : ("for a " + std::to_string((int)xdim) + "-D var; valid dims are "
+                       + std::to_string(-(int)xdim) + " to " + std::to_string((int)xdim - 1) + "."));
             reduce_mask |= 1u<<dim;
         }
     }

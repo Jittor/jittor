@@ -2,7 +2,7 @@ name: Windows MSVC
 
 on:
   push:
-    branches: [master, 2.0-refactor]
+    branches: [master]
     paths:
       - '.github/workflows/windows.yml'
       - '.github/workflows/_ci-baseline.yml'

@@ -17,9 +17,9 @@ IndexedStorageWriteOp::IndexedStorageWriteOp(Var* storage_root, Var* x, Var* val
         vector<Var*>&& indices, NanoVector axes)
     : x(x), values(values), storage_root(storage_root), indices(indices), axes(axes),
       mutation_id(next_indexed_storage_mutation_id.fetch_add(1, std::memory_order_relaxed)) {
-    const auto backend = construction_target_backend(x);
-    USER_CHECK(backend == BackendId::Cuda || backend == BackendId::Rocm)
-        << "CUDA or HIP storage write required";
+    const BackendId x_be = construction_target_backend(x);
+    USER_CHECK(x_be == BackendId::Cuda || x_be == BackendId::Rocm || x_be == BackendId::Acl)
+        << "Accelerator storage write required";
     USER_CHECK(runtime_flag_no_grad()) << "indexed storage writes require no_grad";
     USER_CHECK((x->dtype() == ns_float32 || x->dtype() == ns_bfloat16 || x->dtype() == ns_float16)
         && values->dtype() == x->dtype());

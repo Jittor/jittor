@@ -26,6 +26,14 @@ def softmax(x, dim=None, log=False):
         raise IndexError("softmax dimension out of range for input rank {}".format(x.ndim))
     if 0 in x.shape:
         return x.clone()
+    if x.ndim == 0:
+        import operator
+        if isinstance(dim, bool):
+            raise TypeError("softmax dim must be an integer, not bool")
+        dim_idx = operator.index(dim)
+        if dim_idx not in (-1, 0):
+            raise IndexError("softmax dimension out of range for input rank 0")
+        return softmax(x.reshape((1,)), dim=0, log=log).reshape(())
     # ``jittor.backends.cuda.kernels.nn.softmax_cuda`` owns the dispatch entry
     # for every backend's fused softmax, ACL's included, so it cannot be
     # imported at module scope -- the backend packages import ``jittor.nn``.
@@ -64,6 +72,10 @@ def log_sigmoid(x):
     res = _BACKEND_UNARY_EXT(x, 36, 0.0, 0.0, 0)
     if res is not None:
         return res
+    from jittor._runtime.dispatch import try_dispatch
+    fast = try_dispatch("nn.logsigmoid", x)
+    if fast is not None:
+        return fast
     # Split at 0 with masked operands so neither branch overflows exp() (avoiding
     # -inf/NaN for large negative x and 0 * inf = NaN in ternary backward) and
     # the derivative at x == 0 stays exact (0.5, not 0 from min/abs subgradients).
@@ -90,6 +102,10 @@ def logsumexp(x, dim, keepdims=False, keepdim=False):
             res = _BACKEND_REDUCE_EXT(x, 3, 0.0, bool(keep))
             if res is not None:
                 return res
+    from jittor._runtime.dispatch import try_dispatch
+    fast = try_dispatch("nn.logsumexp", x, dim, keep)
+    if fast is not None:
+        return fast
     maximum = jt.max(x, dim, keepdims=True)
     finite_max = jt.isfinite(maximum)
     safe_max = jt.ternary(finite_max, maximum, jt.zeros_like(maximum))

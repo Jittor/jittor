@@ -5,6 +5,7 @@ from __future__ import print_function
 import ast
 from importlib.util import module_from_spec, spec_from_file_location
 import json
+import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -88,7 +89,9 @@ class TestDocsStructure(unittest.TestCase):
         tree = ast.parse(source, filename=str(path), feature_version=(3, 7))
         self.assertEqual(ast.literal_eval(_assignment(tree, "extensions")), EXPECTED_EXTENSIONS)
         self.assertEqual(ast.literal_eval(_assignment(tree, "source_suffix")), {".md": "markdown"})
-        self.assertEqual(ast.literal_eval(_assignment(tree, "html_theme")), "furo")
+        self.assertEqual(ast.literal_eval(_assignment(tree, "html_theme")), "sphinx_book_theme")
+        sidebars = ast.literal_eval(_assignment(tree, "html_sidebars"))
+        self.assertIn("version-switcher.html", sidebars["**"])
         self.assertIs(ast.literal_eval(_assignment(tree, "autosummary_generate")), False)
         self.assertIs(ast.literal_eval(_assignment(tree, "nitpicky")), True)
         intersphinx = ast.literal_eval(_assignment(tree, "intersphinx_mapping"))
@@ -368,7 +371,7 @@ class TestDocsStructure(unittest.TestCase):
             {
                 "sphinx",
                 "myst-parser",
-                "furo",
+                "sphinx-book-theme",
                 "sphinx-intl",
                 "jupytext==1.17.3",
                 "nbconvert",
@@ -647,6 +650,41 @@ class TestDocsStructure(unittest.TestCase):
             self.assertIn("blob URL names a Git tree", resolve("blob", revision, "docs"))
             self.assertIn("fetch-depth: 0", resolve("blob", "0" * 40, "docs/old%20report.md"))
             self.assertIn("escapes repository", resolve("blob", revision, "../outside.md"))
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "symlinks are unavailable")
+    def test_check_links_handles_symlinked_repo_root(self):
+        checker_path = self.repo_root / "tools" / "docs" / "check_links.py"
+        spec = spec_from_file_location("_jittor_docs_links_symlink", str(checker_path))
+        checker = module_from_spec(spec)
+        spec.loader.exec_module(checker)
+        with TemporaryDirectory() as directory:
+            real_root = Path(directory) / "real-repo"
+            (real_root / "docs").mkdir(parents=True)
+            (real_root / "docs" / "guide.md").write_text("# Guide\n", encoding="utf-8")
+            readme = real_root / "README.md"
+            readme.write_text(
+                "[Guide](docs/guide.md)\n"
+                "[Repo](https://github.com/Jittor/jittor/blob/master/docs/guide.md)\n",
+                encoding="utf-8",
+            )
+            link_root = Path(directory) / "linked-repo"
+            try:
+                os.symlink(str(real_root), str(link_root))
+            except OSError as error:
+                self.skipTest("cannot create symlink: %s" % error)
+
+            self.assertEqual(checker.check(link_root, [link_root / "README.md"]), [])
+            self.assertIn(
+                "missing repository URL target",
+                checker._resolve(
+                    link_root, link_root / "README.md",
+                    "https://github.com/Jittor/jittor/blob/master/docs/absent.md", "markdown",
+                ),
+            )
+            self.assertIn(
+                "escapes repository",
+                checker._resolve(link_root, link_root / "README.md", "../outside.md", "markdown"),
+            )
 
 
 if __name__ == "__main__":

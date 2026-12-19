@@ -43,9 +43,25 @@ namespace jittor
         {
             stackTensorList.push_back(inputTensors[i]);
         }
-        auto stackTensorListInput = aclCreateTensorList(&stackTensorList[0], input_num);
+        // aclDestroyTensorList also destroys every aclTensor* inside the list;
+        // detach inputTensors before destruction so BaseOpRunner::cleanupDesc
+        // never recycles or double-destroys already-freed descriptors.
+        struct TensorListGuard {
+            aclTensorList *list = nullptr;
+            std::vector<aclTensor *> *owned = nullptr;
+            ~TensorListGuard() {
+                if (list) {
+                    if (owned) std::fill(owned->begin(), owned->end(), nullptr);
+                    aclDestroyTensorList(list);
+                }
+            }
+        } stackTensorListGuard{
+            aclCreateTensorList(stackTensorList.data(), input_num),
+            &inputTensors,
+        };
+        USER_CHECK(stackTensorListGuard.list != nullptr) << "ACL Stack tensor list creation failed";
         auto attr = dynamic_cast<ConcatAttr *>(op_attr.get());
-        ret = aclnnStackGetWorkspaceSize(stackTensorListInput, attr->dim, outputTensors[0], &workspaceSize, &executor);
+        ret = aclnnStackGetWorkspaceSize(stackTensorListGuard.list, attr->dim, outputTensors[0], &workspaceSize, &executor);
 
         launch(ret, aclnnStack, true);
 

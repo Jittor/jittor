@@ -61,6 +61,5 @@ project/index.en
 ```
 -->
 
-[Source](https://github.com/Jittor/jittor/tree/2.0-refactor) ·
-[Report an issue](https://github.com/Jittor/jittor/issues) ·
-[Forum](https://discuss.jittor.org/)
+[Source](https://github.com/Jittor/jittor/tree/master) ·
+[Report an issue](https://github.com/Jittor/jittor/issues)

@@ -888,7 +888,7 @@ string OpCompiler::get_jit_src(Op* op, bool fused_member) {
     string begin_src = "", end_src = "";
     // source that need to be added after the last #include statement
     string after_include_src = "";
-    auto jit_define = op->get_jit_define();
+    auto jit_define = op->get_jit_define(fused_member);
     if (fused_member) {
         jit_define.emplace_back("JIT_fuser", "1");
 #ifdef IS_ROCM

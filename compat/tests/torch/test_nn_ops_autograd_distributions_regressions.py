@@ -550,10 +550,164 @@ class TestAutogradAndLinalgRegressions(unittest.TestCase):
                 self.assertTrue(y_in.requires_grad)
         with torch.no_grad():
             self.assertFalse(torch.is_grad_enabled())
+            self.assertFalse(torch.is_inference_mode_enabled())
             with torch.inference_mode(False):
                 self.assertTrue(torch.is_grad_enabled())
+                self.assertFalse(torch.is_inference_mode_enabled())
                 y_ng = x * x
                 self.assertTrue(y_ng.requires_grad)
+
+    def test_inference_mode_state_is_distinct_from_no_grad_and_thread_isolated(self):
+        import threading
+
+        def state():
+            return (torch.is_grad_enabled(), torch.is_inference_mode_enabled())
+
+        self.assertEqual(state(), (True, False))
+        with torch.no_grad():
+            self.assertEqual(state(), (False, False))
+            with torch.inference_mode(True):
+                self.assertEqual(state(), (False, True))
+            self.assertEqual(state(), (False, False))
+
+        with torch.inference_mode(True):
+            self.assertEqual(state(), (False, True))
+            with torch.enable_grad():
+                self.assertEqual(state(), (True, True))
+            self.assertEqual(state(), (False, True))
+            with torch.set_grad_enabled(True):
+                self.assertEqual(state(), (True, True))
+            self.assertEqual(state(), (False, True))
+            with torch.inference_mode(False):
+                self.assertEqual(state(), (True, False))
+                with torch.no_grad():
+                    self.assertEqual(state(), (False, False))
+                self.assertEqual(state(), (True, False))
+            self.assertEqual(state(), (False, True))
+        self.assertEqual(state(), (True, False))
+
+        # Exception unwinding restores both flags.
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            with torch.no_grad():
+                with torch.inference_mode():
+                    self.assertEqual(state(), (False, True))
+                    raise RuntimeError("boom")
+        self.assertEqual(state(), (True, False))
+
+        # Decorator, generator, method, and kwarg fallback reentrancy all update inference_mode.
+        @torch.inference_mode
+        def bare_fn():
+            return state()
+
+        @torch.inference_mode()
+        def called_fn():
+            return state()
+
+        @torch.inference_mode(False)
+        def disabled_fn():
+            return state()
+
+        @torch.inference_mode()
+        def gen_fn():
+            yield state()
+            yield state()
+
+        class _Holder:
+            @torch.inference_mode
+            def check(self):
+                return state()
+
+        self.assertEqual(bare_fn(), (False, True))
+        self.assertEqual(called_fn(), (False, True))
+        with torch.inference_mode():
+            self.assertEqual(disabled_fn(), (True, False))
+            self.assertEqual(state(), (False, True))
+        self.assertEqual(list(gen_fn()), [(False, True), (False, True)])
+        self.assertEqual(_Holder().check(), (False, True))
+
+        reentrant_ctx = torch.inference_mode(mode=True)
+        with reentrant_ctx:
+            self.assertEqual(state(), (False, True))
+            with reentrant_ctx:
+                self.assertEqual(state(), (False, True))
+            self.assertEqual(state(), (False, True))
+        self.assertEqual(state(), (True, False))
+
+        # Bare set_grad_enabled() inside fallback inference_mode must still restore
+        # entry grad state on both normal and exceptional exit, even when entry
+        # already matched the target mode.
+        with torch.inference_mode(mode=False):
+            torch.set_grad_enabled(False)
+            self.assertEqual(state(), (False, False))
+        self.assertEqual(state(), (True, False))
+
+        with self.assertRaisesRegex(RuntimeError, "restore-check"):
+            with torch.inference_mode(mode=False):
+                torch.set_grad_enabled(False)
+                raise RuntimeError("restore-check")
+        self.assertEqual(state(), (True, False))
+
+        with torch.no_grad():
+            with torch.inference_mode(mode=True):
+                torch.set_grad_enabled(True)
+                self.assertEqual(state(), (True, True))
+            self.assertEqual(state(), (False, False))
+        self.assertEqual(state(), (True, False))
+
+        # Thread isolation for both fast C++ ctx and a single SHARED fallback ctx
+        # entered concurrently on first use (verifies no lazy-init race).
+        barrier = threading.Barrier(2, timeout=5.0)
+        other_states = []
+        worker_errors = []
+
+        def worker():
+            try:
+                barrier.wait()
+                other_states.append(state())
+                with torch.inference_mode(mode=True):
+                    other_states.append(state())
+                other_states.append(state())
+                barrier.wait()
+            except BaseException as exc:
+                worker_errors.append(exc)
+
+        t = threading.Thread(target=worker)
+        t.start()
+        with torch.inference_mode():
+            barrier.wait()
+            self.assertEqual(state(), (False, True))
+            barrier.wait()
+        t.join(timeout=5.0)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(worker_errors, [])
+        self.assertEqual(other_states, [(True, False), (False, True), (True, False)])
+        self.assertEqual(state(), (True, False))
+
+        shared_fallback = torch.inference_mode(mode=True)
+        shared_barrier = threading.Barrier(2, timeout=5.0)
+        shared_results = [None, None]
+        shared_errors = []
+
+        def shared_worker(slot):
+            try:
+                shared_barrier.wait()
+                with shared_fallback:
+                    inside = state()
+                    shared_barrier.wait()
+                shared_results[slot] = (inside, state())
+            except BaseException as exc:
+                shared_errors.append(exc)
+
+        t0 = threading.Thread(target=shared_worker, args=(0,))
+        t1 = threading.Thread(target=shared_worker, args=(1,))
+        t0.start()
+        t1.start()
+        t0.join(timeout=5.0)
+        t1.join(timeout=5.0)
+        self.assertFalse(t0.is_alive() or t1.is_alive())
+        self.assertEqual(shared_errors, [])
+        self.assertEqual(shared_results, [((False, True), (True, False))] * 2)
+        self.assertEqual(state(), (True, False))
 
     def test_function_mark_non_differentiable_materialization_and_alias(self):
         for dev in _DEVICES:

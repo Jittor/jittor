@@ -95,6 +95,15 @@ class TestAutogradGradSeedAlignment(unittest.TestCase):
         np.testing.assert_allclose(
             results[1], results[0] * 5.0, rtol=1e-5, atol=1e-5)
 
+    def test_jvp_mixed_integer_output(self):
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", message="requires_grad has no effect.*")
+            _, (dy, di) = jvp(lambda x: (x * x, x.int32()), jt.array(X), jt.ones(X.shape))
+        np.testing.assert_array_equal(dy.numpy(), 2 * X)
+        np.testing.assert_array_equal(di.numpy(), np.zeros_like(X, dtype=np.int32))
+
     def test_jvp_multi_input_is_unchanged(self):
         def func(a, b):
             return (a * a).sum() + (b * b * b).sum()

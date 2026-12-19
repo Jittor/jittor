@@ -5,6 +5,7 @@ try:
 except ImportError:  # pragma: no cover - documentation tooling uses Python 3.11
     from importlib_metadata import version
 from importlib.util import module_from_spec, spec_from_file_location
+import os
 from pathlib import Path
 import re
 
@@ -66,14 +67,34 @@ nitpick_ignore = [
     ("py:func", "vector_norm"),
 ]
 
-html_theme = "furo"
+html_theme = "sphinx_book_theme"
 html_title = "Jittor documentation"
 html_logo = "_static/logo.png"
 html_static_path = ["_static"]
+html_sidebars = {
+    "**": [
+        "navbar-logo.html",
+        "version-switcher.html",
+        "icon-links.html",
+        "search-button-field.html",
+        "sbt-sidebar-nav.html",
+    ]
+}
 html_theme_options = {
-    "source_repository": "https://github.com/Jittor/jittor/",
-    "source_branch": "2.0-refactor",
-    "source_directory": "docs/",
+    "repository_url": "https://github.com/Jittor/jittor",
+    "repository_branch": "master",
+    "path_to_docs": "docs",
+    "use_repository_button": True,
+    "use_issues_button": True,
+    "use_edit_page_button": True,
+    "show_toc_level": 2,
+    "navigation_with_keys": False,
+    "switcher": {
+        "json_url": os.environ.get("JITTOR_DOCS_SWITCHER_URL", "../versions.json"),
+        "version_match": os.environ.get("JITTOR_DOCS_VERSION_MATCH", version),
+    },
+    "check_switcher": False,
+    "show_version_warning_banner": True,
 }
 
 
