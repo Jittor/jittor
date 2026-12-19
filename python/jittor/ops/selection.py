@@ -41,12 +41,6 @@ def _index_select_acl(input, dim, indices):
             and not input.is_stop_grad()
             and in_dt in _ACL_INDEX_SELECT_FLOAT_DTYPES
         )
-        if not need_grad:
-            eager_isel = getattr(jt.core, "_acl_eager_index_select", None)
-            if eager_isel is not None:
-                eager_out = eager_isel(input, int(dim), idx)
-                if eager_out is not None:
-                    return eager_out
         if need_grad:
             from jittor.backends.acl.kernels.ops.gather_scatter_op import IndexSelectACL
             return IndexSelectACL()(input, dim, idx, need_grad=True)

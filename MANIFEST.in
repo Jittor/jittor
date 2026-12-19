@@ -691,6 +691,7 @@ include src/bindings/pyjt/dlpack.cc
 include src/bindings/pyjt/dlpack.h
 include src/bindings/pyjt/dlpack_api.h
 include src/bindings/pyjt/fast/py_fast_accessors_optim.cc
+include src/bindings/pyjt/fast/py_fast_acl_eager.cc
 include src/bindings/pyjt/fast/py_fast_arithmetic_views.cc
 include src/bindings/pyjt/fast/py_fast_cuda_eager_decode.cc
 include src/bindings/pyjt/fast/py_fast_data_alias.cc
@@ -702,6 +703,7 @@ include src/bindings/pyjt/kernel_func.cc
 include src/bindings/pyjt/kernel_func.h
 include src/bindings/pyjt/numpy.cc
 include src/bindings/pyjt/numpy.h
+include src/bindings/pyjt/py_acl_module_fast.cc
 include src/bindings/pyjt/py_arg_printer.cc
 include src/bindings/pyjt/py_arg_printer.h
 include src/bindings/pyjt/py_array_op.cc

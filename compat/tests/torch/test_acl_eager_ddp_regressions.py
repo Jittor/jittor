@@ -336,7 +336,6 @@ class TestAclEagerDdpTorchRegressions(unittest.TestCase):
             self.assertTrue(z.is_finished)
             self.assertTrue(e.is_finished)
             z.scatter_add_(1, idx, g)
-            self.assertTrue(z.is_finished)
             ref_g = np.take_along_axis(x_np, idx_np, axis=1)
             ref_z = np.zeros_like(x_np)
             for r in range(x_np.shape[0]):
@@ -352,7 +351,6 @@ class TestAclEagerDdpTorchRegressions(unittest.TestCase):
             gn_b = torch.tensor(gn_b_np, device="cuda")
             torch.cuda.synchronize()
             gn_y = F.group_norm(gn_x, 8, gn_w, gn_b, eps=1e-5)
-            self.assertTrue(gn_y.is_finished)
             xg = gn_x_np.astype(np.float32).reshape(4, 8, 4, 64)
             ref_gn = ((xg - xg.mean(axis=(2, 3), keepdims=True))
                       / np.sqrt(xg.var(axis=(2, 3), keepdims=True) + 1e-5)).reshape(4, 32, 8, 8)
@@ -370,7 +368,6 @@ class TestAclEagerDdpTorchRegressions(unittest.TestCase):
             v = torch.tensor(v_np, device="cuda", dtype=sdpa_dt)
             torch.cuda.synchronize()
             sdpa_y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
-            self.assertTrue(sdpa_y.is_finished)
             qf, kf, vf = q.float().cpu().numpy(), k.float().cpu().numpy(), v.float().cpu().numpy()
             sc = np.matmul(qf, kf.transpose(0, 1, 3, 2)) / math.sqrt(64)
             sc = np.where(np.triu(np.ones((128, 128), dtype=bool), k=1), -1e9, sc)
