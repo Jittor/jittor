@@ -348,6 +348,7 @@ def test_contiguous_restores_context_and_respects_native_override(device, monkey
         np.testing.assert_array_equal(source.numpy(), [[1., 2.], [3., 4.]])
         sentinel = object()
         monkeypatch.setattr(jt, "contiguous", lambda tensor: sentinel)
+        assert source.contiguous() is source
         assert view.contiguous() is sentinel
         with pytest.raises(NotImplementedError, match="contiguous_format"):
             view.contiguous(memory_format="channels_last")
