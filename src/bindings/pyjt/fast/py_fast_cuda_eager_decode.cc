@@ -1066,7 +1066,7 @@ static bool resolve_cuda_mutable_dst(PyObject* dst_obj, MutableCudaDst& out) {
             || async_exec_inflight.load(std::memory_order_acquire) != 0
             || !runtime_use_cuda() || !is_fast_eager_accel_backend(accel_backend)
             || !is_plain_frontend_var(dst_obj)
-            || has_blocking_torch_wrapper_state(dst_obj))
+            || has_blocking_torch_wrapper_state(dst_obj, accel_backend == BackendId::Cuda))
         return false;
     auto* dst_holder = GET_RAW_PTR(VarHolder, dst_obj);
     if (!var_holder_is_detached_or_no_grad(dst_holder)) return false;

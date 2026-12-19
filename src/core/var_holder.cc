@@ -2494,8 +2494,9 @@ Var* VarHolder::grad_input() {
     return var;
 }
 
-VarHolder* VarHolder::storage_data_alias() {
-    VarHolder* alias = nullptr;
+// Pin ready storage independently of the holder, including for self-assignment.
+// A pending source still needs its ordinary detached producer.
+static VarPtr materialized_storage_alias(Var* var) {
     const size_t span = static_cast<size_t>(var->storage_span_bytes());
     if (var->mem_ptr && var->is_finished() && var->allocator
             && var->num > 0 && span > 0
@@ -2526,9 +2527,17 @@ VarHolder* VarHolder::storage_data_alias() {
         vp->set_flag(VarFlags::_stop_fuse, 1);
         vp->set_stop_grad();
         vp->finish_pending_liveness();
-        alias = new VarHolder(std::move(vp));
+        return vp;
     }
-    if (!alias) {
+    return {};
+}
+
+VarHolder* VarHolder::storage_data_alias() {
+    auto storage = materialized_storage_alias(var);
+    VarHolder* alias;
+    if (storage) {
+        alias = new VarHolder(std::move(storage));
+    } else {
         alias = new VarHolder(jittor::detach(var));
         alias->stop_grad();
     }
@@ -3392,7 +3401,8 @@ VarHolder* VarHolder::_update(VarHolder* v, bool logical_write) {
         // its producer remain the same: recorded consumers and saved backward
         // inputs still refer to this tensor, including on a nonleaf tensor.
         // A detached storage owner also pins the RHS for self/overlap cases.
-        auto replacement = jittor::detach(v->var);
+        auto replacement = materialized_storage_alias(v->var);
+        if (!replacement) replacement = jittor::detach(v->var);
         sync_all(false);
         runtime_executor().run_sync({var, replacement.ptr}, false, false);
         // Existing views retain their old allocation. Retain this tensor's

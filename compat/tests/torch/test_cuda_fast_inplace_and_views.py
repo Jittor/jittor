@@ -19,6 +19,55 @@ class TestFastInplaceViewsAndStreams:
         alias.mul_(3.0)
         np.testing.assert_allclose(x.detach().cpu().numpy(), [3.0, 6.0, 9.0, 12.0])
 
+    def test_materialized_data_replacement_preserves_readers_and_versions(self, device):
+        import jittor as jt
+
+        x = torch.tensor([1., 2.], device=device, requires_grad=True)
+        backing = torch.tensor([9., 4., 5., 8.], device=device)
+        rhs = backing.narrow(0, 1, 2)
+        old = x.data
+        jt.sync_all(True)
+        before = x._version
+        reader = x + 3.
+        x.data = rhs
+        assert x.data_ptr() == rhs.data_ptr()
+        assert x.requires_grad and x.is_leaf and x._version == before
+        np.testing.assert_array_equal(reader.detach().cpu().numpy(), [4., 5.])
+        np.testing.assert_array_equal(old.cpu().numpy(), [1., 2.])
+        jt.sync_all(True)
+        with jt.profile(device=False, memory=False) as prof:
+            x.data = rhs
+            x.data = x
+        assert not prof.batches
+        assert x.data_ptr() == rhs.data_ptr()
+        rhs.mul_(2.)
+        np.testing.assert_array_equal(x.detach().cpu().numpy(), [8., 10.])
+
+    def test_data_alias_add_checks_storage_and_pending_readers(self, device):
+        import jittor as jt
+
+        owner = torch.tensor([1., 2., 3., 4.], device=device, requires_grad=True)
+        grad = torch.tensor([.5, 1., 1.5, 2.], dtype=torch.bfloat16, device=device)
+        jt.sync_all(True)
+        alias = owner.data
+        before = owner._version
+        with torch.no_grad():
+            update = grad.data.to(torch.float32).view(4)
+            if device == "cuda":
+                assert jt.core._cuda_fast_inplace_add(alias, update, 1.)
+            else:
+                alias.add_(update)
+            assert owner._version == before and alias._version == 1
+            snapshot = owner * 2.
+            if device == "cuda":
+                assert not jt.core._cuda_fast_inplace_add(alias, update, 1.)
+            alias.add_(update)
+        np.testing.assert_array_equal(snapshot.cpu().numpy(), [3., 6., 9., 12.])
+        np.testing.assert_array_equal(owner.detach().cpu().numpy(), [2., 4., 6., 8.])
+        if device == "cuda":
+            owner.data = torch.zeros_like(owner)
+            assert not jt.core._cuda_fast_inplace_add(alias, update, 1.)
+
     def test_narrow_materialized_slice_and_detached_inplace_writes(self, device):
         buf = torch.arange(16, dtype=torch.float32, device=device)
         if hasattr(torch, "_torch_compat_install_context"):
