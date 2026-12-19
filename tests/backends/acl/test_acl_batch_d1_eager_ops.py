@@ -22,13 +22,11 @@ class TestAclBatchD1EagerOpsNative(unittest.TestCase):
             jt.flags.acl_allow_hf32 = 0
 
     def tearDown(self):
-        from jittor.backends.acl.kernels import neural as _acl_neural
         from jittor.backends.acl.kernels.ops import (
             concat_op as _acl_concat,
             index_op as _acl_index,
             stack_op as _acl_stack,
         )
-        _acl_neural._ROPE_TABLE_CACHE.clear()
         _acl_index._RANGE_PROGRAMS.clear()
         _acl_concat._SPLIT_WITH_SIZE_PROGRAMS.clear()
         _acl_stack._STACK_PROGRAMS.clear()

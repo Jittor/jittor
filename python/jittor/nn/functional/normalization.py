@@ -503,22 +503,11 @@ def _ln_normalize(x, dims, eps):
     return cls.apply(x)
 
 
-_ACL_EAGER_GROUP_NORM = getattr(jt.core, "_acl_eager_group_norm", None)
-
-
 def group_norm(x,
     num_groups,
     weight = 1,
     bias = 0,
     eps=1e-05):
-    eager_gn = _ACL_EAGER_GROUP_NORM
-    if (eager_gn is not None and isinstance(x, jt.Var) and x.placement_backend == 2
-            and (weight is None or isinstance(weight, jt.Var))
-            and (bias is None or isinstance(bias, jt.Var))
-            and not getattr(jt.flags, "keep_graph", 0)):
-        fast = eager_gn(x, weight, bias, int(num_groups), float(eps))
-        if fast is not None:
-            return fast
     N = x.shape[0]
     C = x.shape[1]
     # Restore the full input shape for any spatial rank (1d/2d/3d data, i.e.
