@@ -90,6 +90,8 @@ class TestDocsStructure(unittest.TestCase):
         self.assertEqual(ast.literal_eval(_assignment(tree, "extensions")), EXPECTED_EXTENSIONS)
         self.assertEqual(ast.literal_eval(_assignment(tree, "source_suffix")), {".md": "markdown"})
         self.assertEqual(ast.literal_eval(_assignment(tree, "html_theme")), "sphinx_book_theme")
+        sidebars = ast.literal_eval(_assignment(tree, "html_sidebars"))
+        self.assertIn("version-switcher.html", sidebars["**"])
         self.assertIs(ast.literal_eval(_assignment(tree, "autosummary_generate")), False)
         self.assertIs(ast.literal_eval(_assignment(tree, "nitpicky")), True)
         intersphinx = ast.literal_eval(_assignment(tree, "intersphinx_mapping"))
