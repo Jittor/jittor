@@ -1,43 +1,41 @@
-name: Feature Request / 功能建议
-description: Suggest an idea for Jittor / 提交功能建议
+name: 功能建议 / Feature Request
+description: 提议新功能或改进现有行为 / Suggest a feature or an improvement to existing behavior
 title: "[Feature] "
 labels: ["enhancement"]
 body:
-  - type: markdown
+  - type: dropdown
+    id: scope
     attributes:
-      value: |
-        感谢你的建议！请描述你希望添加的功能。
-        Thanks for your feature request!
-
-  - type: textarea
-    id: description
-    attributes:
-      label: 功能描述 / Description
-      description: 清晰描述你希望添加的功能 / A clear description of the feature
-      placeholder: 希望 Jittor 能支持...
+      label: 涉及范围 / Affected areas
+      multiple: true
+      options:
+        - 核心引擎 / Core engine
+        - 多后端 / Hardware backends
+        - PyTorch 兼容层 / jittor-compat
+        - 文档与工具链 / Documentation and tooling
     validations:
       required: true
 
   - type: textarea
     id: motivation
     attributes:
-      label: 使用场景 / Motivation
-      description: 为什么需要这个功能？解决什么问题？ / Why is this feature needed?
+      label: 使用场景 / Use case
+      description: 你想完成什么？现有方法有什么限制？ / What are you trying to do, and where does the current approach fall short?
     validations:
       required: true
 
   - type: textarea
-    id: alternatives
+    id: description
     attributes:
-      label: 替代方案 / Alternatives
-      description: 是否有替代方案？ / Have you considered any alternatives?
+      label: 建议的行为 / Proposed behavior
+      description: 请举例说明期望的用法与结果，注明相关前端或设备。 / Give an example of the desired usage and result. Mention relevant frontends or devices.
     validations:
-      required: false
+      required: true
 
   - type: checkboxes
     id: terms
     attributes:
-      label: 确认 / Confirmation
+      label: 提交前确认 / Before submitting
       options:
-        - label: 我已经搜索过现有 issue，没有找到相同的建议 / I have searched existing issues
+        - label: 我已搜索现有问题，未发现相同建议 / I searched existing issues and found no duplicate request.
           required: true

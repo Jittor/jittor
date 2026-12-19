@@ -1,74 +1,50 @@
-name: Bug Report / 缺陷报告
-description: Report a bug to help us improve Jittor / 报告一个 Bug
+name: 缺陷报告 / Bug Report
+description: 报告错误、异常结果或性能回退 / Report an error, incorrect result, or performance regression
 title: "[Bug] "
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        感谢你提交 Bug 报告！请尽量填写以下信息，帮助我们快速定位问题。
-        Thanks for taking the time to fill out this bug report!
+        请先查阅[已知限制](https://github.com/Jittor/jittor/blob/master/docs/guides/known-limitations.md)。提交前请移除代码和日志中的所有令牌、密钥和其他凭据。
+        Check the [known limitations](https://github.com/Jittor/jittor/blob/master/docs/guides/known-limitations.en.md). Remove all tokens, keys, and other credentials from code and logs before posting.
 
   - type: textarea
     id: description
     attributes:
-      label: 问题描述 / Describe the bug
-      description: 请清晰描述你遇到的问题 / A clear description of what the bug is
-      placeholder: 运行某某代码时出现了某某错误...
+      label: 预期与实际结果 / Expected and actual results
+      description: |
+        性能回退请给出同一设备、相同输入下的基线和当前数据，区分冷编译与稳态。
+        For performance regressions, compare baseline and current timings on the same device and inputs. Separate cold compilation from steady-state runs.
     validations:
       required: true
 
   - type: textarea
     id: reproduce
     attributes:
-      label: 复现步骤 / Steps to reproduce
-      description: 提供最小可复现代码或步骤 / Minimal code or steps to reproduce
+      label: 最小复现 / Minimal reproduction
+      description: |
+        请附安装命令、运行步骤和最小脚本，注明输入形状、数据类型和设备。
+        Include the install command, steps, and a minimal script with input shapes, dtypes, and device.
       placeholder: |
+        # 原生 / Native
         import jittor as jt
-        # your code here
-      render: python
-    validations:
-      required: true
+        print(jt.array([1.0, 2.0]).sum().item())
 
-  - type: textarea
-    id: log
-    attributes:
-      label: 完整日志 / Full log
-      description: 粘贴 Jittor 的完整运行日志 / Paste the full execution log
-      render: shell
-    validations:
-      required: true
-
-  - type: textarea
-    id: expected
-    attributes:
-      label: 期望行为 / Expected behavior
-      description: 描述你期望的正确行为 / What you expected to happen
-    validations:
-      required: false
-
-  - type: dropdown
-    id: os
-    attributes:
-      label: 操作系统 / Operating System
-      options:
-        - Ubuntu 20.04
-        - Ubuntu 22.04
-        - Ubuntu 24.04
-        - CentOS 7/8
-        - Windows 10/11
-        - macOS
-        - Docker
-        - 其他 / Other
+        # 或在已部署兼容层的独立进程中 / Or in a separate process with the Torch shim deployed
+        import torch
+        print(torch.tensor([1.0, 2.0]).sum().item())
     validations:
       required: true
 
   - type: input
     id: jittor-version
     attributes:
-      label: Jittor 版本 / Jittor version
-      description: "运行 python -c 'import jittor; print(jittor.__version__)' 获取"
-      placeholder: "1.3.x.x"
+      label: Jittor 版本与提交 / Jittor version and commit SHA
+      description: |
+        用 `python -m pip show jittor` 查看版本。源码安装请在 Jittor 仓库中运行 `git rev-parse --short HEAD` 并附上结果。
+        Check the version with `python -m pip show jittor`. For source installs, include the output of `git rev-parse --short HEAD` from the Jittor checkout.
+      placeholder: "2.0.x + Git SHA"
     validations:
       required: true
 
@@ -76,28 +52,70 @@ body:
     id: python-version
     attributes:
       label: Python 版本 / Python version
-      placeholder: "3.8 / 3.9 / 3.10 / 3.11"
+      placeholder: "3.10 / 3.11 / 3.12 / 3.13"
     validations:
       required: true
 
   - type: dropdown
-    id: gpu
+    id: os
     attributes:
-      label: GPU 环境 / GPU
+      label: 操作系统与运行环境 / Operating system and environment
+      multiple: true
       options:
-        - NVIDIA GPU (CUDA)
-        - AMD GPU (ROCm)
-        - CPU only
+        - Ubuntu 22.04
+        - Ubuntu 24.04
+        - Debian
+        - CentOS / RHEL / Rocky Linux / AlmaLinux
+        - 国产 Linux（统信 / 麒麟 / 普华） / UOS / Kylin / iSoft
+        - Docker / 容器 / Container
+        - Windows x86_64
+        - macOS
         - 其他 / Other
     validations:
       required: true
 
+  - type: dropdown
+    id: backend
+    attributes:
+      label: 硬件后端 / Hardware backend
+      description: |
+        请选择复现问题的设备。验证范围见[平台支持](https://github.com/Jittor/jittor/blob/master/docs/guides/hardware/platform-support.md)。
+        Select affected devices. See [platform support](https://github.com/Jittor/jittor/blob/master/docs/guides/hardware/platform-support.en.md) for tested configurations.
+      multiple: true
+      options:
+        - NVIDIA GPU (CUDA 12.x / 13.x)
+        - 华为昇腾 NPU / Huawei NPU (Ascend 910B / 310P / CANN)
+        - 海光 DCU / Hygon DCU / AMD GPU (ROCm / DTK)
+        - 天数智芯 / Iluvatar Corex
+        - 仅 CPU / CPU only
+        - 其他 / Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: frontend
+    attributes:
+      label: 前端模式 / Frontend Mode
+      options:
+        - 原生 Jittor / Native Jittor (import jittor)
+        - PyTorch 兼容层 / PyTorch compatibility (jittor-compat / JITTOR_TORCH_SHIM=1)
+        - 两者皆有 / Both
+    validations:
+      required: true
+
+  - type: textarea
+    id: log
+    attributes:
+      label: 环境诊断与错误日志 / Diagnostics and error logs
+      description: |
+        请附 `python -m jittor_utils.preflight` 输出、设备型号、驱动和工具链版本，以及完整报错（如有）。请先脱敏。
+        Include `python -m jittor_utils.preflight` output, device model, driver and toolkit versions, and any full traceback. Redact secrets first.
+      render: text
+
   - type: checkboxes
     id: terms
     attributes:
-      label: 确认 / Confirmation
+      label: 提交前确认 / Before submitting
       options:
-        - label: 我已经搜索过现有 issue，没有找到相同的问题 / I have searched existing issues
-          required: true
-        - label: 我已经阅读过 [Jittor 文档](https://cg.cs.tsinghua.edu.cn/jittor/assets/docs/index.html) / I have read the docs
+        - label: 我已搜索现有问题并查阅 [Jittor 2.0 文档](https://github.com/Jittor/jittor/blob/master/docs/index.md) / I searched existing issues and checked the [Jittor 2.0 docs](https://github.com/Jittor/jittor/blob/master/docs/index.en.md).
           required: true
