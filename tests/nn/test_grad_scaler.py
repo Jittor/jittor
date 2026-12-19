@@ -154,6 +154,31 @@ class TestGradScalerBoundaryArithmetic(unittest.TestCase):
 class TestGradScalerStep(unittest.TestCase):
     """What ``step`` does to the optimizer, on whichever device is selected."""
 
+    def test_captured_scale_tracks_external_state_changes(self):
+        from jittor._runtime import forbid_backend_fallbacks
+
+        for name, use_cuda in _DEVICES:
+            for restore in (False, True):
+                with self.subTest(device=name, restore=restore), \
+                        jt.flag_scope(use_cuda=use_cuda), forbid_backend_fallbacks():
+                    scaler = jt.amp.GradScaler(init_scale=8.)
+                    run = jt.capture_step(lambda x: scaler.scale(x))
+                    x = jt.ones(1)
+                    for _ in range(4):
+                        self.assertEqual(run(x).item(), 8.)
+                    replays = run.stats["replayed"]
+                    self.assertGreater(replays, 0)
+
+                    if restore:
+                        scaler.load_state_dict({**scaler.state_dict(), "scale": 32.})
+                    else:
+                        scaler.update(32.)
+                    for _ in range(4):
+                        result = run(x).sync()
+                        self.assertEqual(result.location(), "device" if use_cuda else "cpu")
+                        self.assertEqual(result.item(), 32.)
+                    self.assertGreater(run.stats["replayed"], replays)
+
     def test_step_unscales_the_gradients_it_hands_the_optimizer(self):
         for name, use_cuda in _DEVICES:
             with self.subTest(device=name), jt.flag_scope(use_cuda=use_cuda):
