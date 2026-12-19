@@ -27,6 +27,7 @@ testing/test-system
 
 ## 实现算子和设备后端
 
+- [构建和运行时变量参考](runtime/environment-reference.md)
 - [原生运行时、状态与提交](runtime/native-runtime.md)
 - [原生存储布局契约](runtime/storage-layout.md)
 - [算子注册、分派与后端回退](runtime/operator-dispatch.md)
@@ -40,6 +41,7 @@ testing/test-system
 :hidden:
 :maxdepth: 1
 
+runtime/environment-reference
 runtime/native-runtime
 runtime/storage-layout
 runtime/operator-dispatch

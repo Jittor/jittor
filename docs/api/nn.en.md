@@ -13,6 +13,17 @@ Create layers and manage model state.
 
 The [quickstart](../getting-started/quickstart.en.md) passes four single-feature samples through `nn.Linear(1, 1)`. Both input and output have shape `(4, 1)`.
 
+Detailed reference: [jittor.nn.Linear](reference/linear.en.md)
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+reference/linear.en
+```
+-->
+
 :::{autopublicmodule} jittor.nn
 :::
 

@@ -1,0 +1,114 @@
+# Tutorials
+
+[Home](../index.en.md) · [中文](index.md)
+
+Start with a classifier that you can train on a CPU. Each lesson includes a Notebook and a Python script sharing the same code. Complete the [installation](../getting-started/installation.en.md) first. Use a fresh kernel for each lesson. For plots install Matplotlib; for Torch examples install the [compatibility package](../compatibility/torch-shim.en.md).
+
+Run the CPU version first. Optional GPU, interactive and network exercises appear alongside the runnable steps. The Notebook presents them as reading cells so you can run the rest in one pass.
+
+## From data to predictions
+
+- [Train your first classifier on two clusters of points](getting_started.en.md)
+- [Working with Vars and operators](basics.en.md)
+- [Finding out where a tensor lives](device_placement.en.md)
+- [Building a data pipeline](data_pipeline.en.md)
+- [Defining and training a model](example.en.md)
+- [Automatic differentiation in a training loop](autograd_details.en.md)
+- [Saving a checkpoint and resuming training](checkpointing.en.md)
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+getting_started.en
+basics.en
+device_placement.en
+data_pipeline.en
+example.en
+autograd_details.en
+checkpointing.en
+```
+-->
+
+## Precision, performance and extensions
+
+- [Choose a mixed-precision level by measuring its effects](mixed_precision.en.md)
+- [Measure a training step on CPU or GPU](profiler.en.md)
+- [When does Jittor execute an expression?](jit_and_async.en.md)
+- [Build a convolution from meta-operators](meta_op.en.md)
+- [Write a custom operator and its backward pass](custom_op.en.md)
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+mixed_precision.en
+profiler.en
+jit_and_async.en
+meta_op.en
+custom_op.en
+```
+-->
+
+## Vision and sequences
+
+- [Train a residual network and measure what the shortcut changes](resnet_training.en.md)
+- [How far can a recurrent network remember?](rnn.en.md)
+- [Build a Transformer encoder from tensor operations](transformer.en.md)
+- [Classify an image with a Vision Transformer](vit_training.en.md)
+- [Train a tiny GPT and check its key/value cache](gpt2_training.en.md)
+- [Fine-tune a network with low-rank adapters](lora.en.md)
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+resnet_training.en
+rnn.en
+transformer.en
+vit_training.en
+gpt2_training.en
+lora.en
+```
+-->
+
+## Generative models
+
+- [Train a conditional GAN to draw a requested column](conditional_gan.en.md)
+- [Generate four shapes with a deep convolutional GAN](dcgan.en.md)
+- [Train a Wasserstein GAN with a gradient penalty](wgan_gp.en.md)
+- [Reconstruct and sample images with a variational autoencoder](vae.en.md)
+- [Learn a diffusion sampler on two Gaussian clusters](diffusion.en.md)
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+conditional_gan.en
+dcgan.en
+wgan_gp.en
+vae.en
+diffusion.en
+```
+-->
+
+## Migrate a Torch project
+
+- [Train a model with the PyTorch API on Jittor](torch_compat.en.md)
+- [Migrate a PyTorch training script to Jittor](torch_compat_migration.en.md)
+- [Run a Torch-based library on Jittor](torch_ecosystem.en.md)
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+torch_compat.en
+torch_compat_migration.en
+torch_ecosystem.en
+```
+-->

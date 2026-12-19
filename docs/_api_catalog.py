@@ -12,13 +12,14 @@ def _bindings(package):
     """C++ operators lack inspect.signature. Use the wheel's typed overloads."""
     stubs = Path(package.__file__).with_name('__init__.pyi')
     result = {}
-    for line in stubs.read_text(encoding='utf-8').splitlines():
+    for number, line in enumerate(stubs.read_text(encoding='utf-8').splitlines(), 1):
         match = re.match(r'^(\s*)def (\w+)(\(.*\))\s*->', line)
         if match:
             indent, name, signature = match.groups()
             if indent and not signature.startswith('(self'):
                 continue
-            result.setdefault((bool(indent), name), signature.replace('_builtins.', '').replace('_numpy.', 'numpy.'))
+            signature = signature.replace('_builtins.', '').replace('_numpy.', 'numpy.')
+            result.setdefault((bool(indent), name), (signature, number))
     return result
 
 
@@ -30,6 +31,39 @@ def _signature(value, fallback):
     return re.sub(r'<(?:function |class )?([^<> ]+)(?: at 0x[\da-f]+)?>', r'\1', signature)
 
 
+def _source(value, package):
+    """Map wheel filenames to the package tree, never to local filesystem URLs."""
+    target = inspect.unwrap(value)
+    if inspect.isclass(target):
+        try:
+            path = inspect.getsourcefile(target)
+            if path and Path(path).name.endswith('.py'):
+                relative = Path(path).resolve().relative_to(package)
+                return 'python/jittor/' + relative.as_posix(), inspect.getsourcelines(target)[1]
+        except (TypeError, OSError, ValueError):
+            # A shim class can have a virtual module but a concrete initializer.
+            pass
+        # Torch creates facade classes whose module is virtual. Find the first
+        # owner of the actual initializer, including inherited native layers.
+        target = inspect.unwrap(target.__init__)
+        if target is object.__init__ and type(value).__module__.startswith("jittor."):
+            target = type(value).__call__
+    elif (type(target).__module__, type(target).__name__) == (
+            'jittor.compat.torch.native_api', 'NativeOperation'):
+        # The fast dispatcher replaces __call__ at install time.
+        return _source(type(target), package)
+    elif type(target).__module__.startswith('jittor.') and not inspect.isroutine(target):
+        target = type(target).__call__
+    code = getattr(target, '__code__', None)
+    if code is not None and code.co_filename.endswith('.py'):
+        try:
+            relative = Path(code.co_filename).resolve().relative_to(package)
+        except ValueError:
+            return None
+        return 'python/jittor/' + relative.as_posix(), code.co_firstlineno
+    return None
+
+
 def catalog(modules):
     if modules[0].startswith('torch'):
         from jittor.compat.shim import activate
@@ -37,6 +71,7 @@ def catalog(modules):
     import jittor
 
     bindings = _bindings(jittor)
+    package = Path(jittor.__file__).resolve().parent
     pages = {}
     for module in modules:
         parent, _, name = module.rpartition('.')
@@ -64,11 +99,17 @@ def catalog(modules):
                 'functools', 'inspect', 'logging', 'numpy', 'os', 'pathlib', 'typing',
             ) and key not in ('SymInt', 'SymFloat', 'SymBool')):
                 continue
-            fallback = ''
+            fallback, line = '', None
             if module in ('jittor', 'jittor.ops', 'jittor.Var'):
-                fallback = bindings.get((is_type, key), '(...)')
+                fallback, line = bindings.get((is_type, key), ('(...)', None))
             kind = 'class' if inspect.isclass(value) else 'method' if is_type else 'function'
-            items[key] = (_signature(value, fallback), kind)
+            source = _source(value, package)
+            if source is None and module == 'torch.Tensor' and inspect.ismethoddescriptor(value):
+                if getattr(value, '__objclass__', None) is jittor.jittor_core.Var:
+                    line = bindings.get((True, key), (None, None))[1]
+            if source is None and line:
+                source = ('python/jittor/__init__.pyi', line)
+            items[key] = (_signature(value, fallback), kind, source)
         pages[module] = items
     return pages
 

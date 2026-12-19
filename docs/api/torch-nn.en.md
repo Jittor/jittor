@@ -14,6 +14,17 @@ These entries are provided by [Jittor’s Torch compatibility layer](../compatib
 
 Native Jittor modules typically implement `execute`. When subclassing `torch.nn.Module`, implement `forward`. Call either kind of module as `model(x)` so that registered hooks run.
 
+Detailed reference: [torch.nn.Linear](reference/torch-linear.en.md)
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+reference/torch-linear.en
+```
+-->
+
 :::{apilist} torch.nn
 :::
 

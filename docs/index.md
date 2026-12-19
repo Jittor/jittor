@@ -8,7 +8,7 @@
 
 1. [安装 Jittor](getting-started/installation.md)，选择 CPU 或 NVIDIA GPU，检查第一笔计算的位置和结果。
 2. [训练一个线性模型](getting-started/quickstart.md)，用四个样本学会预测，再用新输入检查模型。
-3. [选择下一步](getting-started/index.md)，学习加载数据、保存模型或使用已有的 PyTorch 代码。
+3. [动手做教程](tutorials/index.md)，学习加载数据、保存模型或使用已有的 PyTorch 代码。
 
 ## 按任务查找
 
@@ -27,6 +27,7 @@
 :maxdepth: 2
 
 getting-started/index
+tutorials/index
 guides/index
 compatibility/index
 performance/index

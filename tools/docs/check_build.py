@@ -102,6 +102,39 @@ def _check_navigation(html_root, docs_root):
     return issues, count
 
 
+def _check_tutorials(html_root, repo):
+    """Drive the check from examples so a forgotten course is a build failure."""
+    import jupytext
+    import nbformat
+
+    issues = []
+    downloads = html_root / "_downloads" / "tutorials"
+    sources = sorted((repo / "examples/notebooks").glob("*.md"))
+    topics = [p for p in sources if p.name != "README.md" and not p.name.endswith(".en.md")]
+    if not topics:
+        issues.append("No tutorial sources found")
+    for source in topics:
+        original = jupytext.read(source, fmt="md:myst")
+        cells = [c.source for c in original.cells if c.cell_type == "code"
+                 and "skip-execution" not in c.metadata.get("tags", ())]
+        for stem in (source.stem, source.stem + ".en"):
+            html = html_root / "tutorials" / (stem + ".html")
+            notebook = downloads / (stem + ".ipynb")
+            script = downloads / (stem + ".py")
+            if not all(p.is_file() for p in (html, notebook, script)):
+                issues.append("Missing tutorial or download: " + stem)
+                continue
+            page = html.read_text(encoding="utf-8")
+            for asset in (notebook, script):
+                if 'href="../_downloads/tutorials/{}"'.format(asset.name) not in page:
+                    issues.append("Missing download link: " + asset.name)
+            nb = nbformat.read(notebook, as_version=4)
+            published = [c.source for c in nb.cells if c.cell_type == "code"]
+            if not cells or cells != published or "\n\n".join(cells) + "\n" != script.read_text(encoding="utf-8"):
+                issues.append("Tutorial code differs from the runnable source: " + stem)
+    return issues, len(topics)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--html", type=Path, required=True)
@@ -125,11 +158,14 @@ def main(argv=None):
     issues.extend(api_issues)
     navigation, entries = _check_navigation(html_root, args.inventory.resolve().parents[1])
     issues.extend(navigation)
+    tutorials, courses = _check_tutorials(html_root, args.inventory.resolve().parents[2])
+    issues.extend(tutorials)
 
     if issues:
         print("\n".join("ERROR: " + issue for issue in issues), file=sys.stderr)
         return 1
-    print("documentation build OK: {} API objects, {} paired entries".format(checked, entries))
+    print("documentation build OK: {} API objects, {} paired entries, {} bilingual tutorials".format(
+        checked, entries, courses))
     return 0
 
 

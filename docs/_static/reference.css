@@ -10,3 +10,7 @@
 .api-permalink { text-decoration: none; }
 
 .api-letters a { display: inline-block; padding: .25rem .4rem; }
+
+.api-sources { font-size: .86rem; margin-block: .35rem 1rem; }
+.api-sources a { text-decoration: none; }
+.api-sources a:hover { text-decoration: underline; }

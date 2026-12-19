@@ -10,6 +10,8 @@
 - 已有 PyTorch 训练脚本，先看 [Torch 兼容接口](../compatibility/index.md)。
 - 运行完整项目，浏览[示例与教程](https://github.com/Jittor/jittor/tree/master/examples)。
 
+[全部可运行教程](../tutorials/index.md)
+
 <!-- sphinx-only
 ```{toctree}
 :hidden:

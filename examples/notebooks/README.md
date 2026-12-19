@@ -1,6 +1,8 @@
 # Jittor 教程
 
-这里是可执行教程的唯一权威来源。每篇都是 **MyST Markdown**，由 Jupytext 生成
+[在线阅读与下载](https://cg.cs.tsinghua.edu.cn/jittor/assets/docs/latest/tutorials/index.html) · [English](https://cg.cs.tsinghua.edu.cn/jittor/assets/docs/latest/tutorials/index.en.html)
+
+这里维护教程正文和示例代码。每篇都是 **MyST Markdown**，由 Jupytext 生成
 notebook；**生成物（`.ipynb`）不进仓库**，一律写到仓库之外。
 
 下面是一条有顺序的学习路径。每篇都注明它教什么、需要什么前置、是否需要显卡。
@@ -9,7 +11,7 @@ notebook；**生成物（`.ipynb`）不进仓库**，一律写到仓库之外。
 
 ## 从哪开始
 
-**只有一个入口**：[从零开始：装好、跑通、训练第一个模型](getting_started.md)。
+**只有一个入口**：[第一次训练：从坐标预测类别](getting_started.md)。
 它从安装讲到训练，全程 CPU 可跑完，不需要任何深度学习背景。
 
 跑完这一篇之后，按你的背景选一条主线：
@@ -159,7 +161,7 @@ python -m jupytext --to ipynb \
 
 # 或者一次生成全部（保留目录结构）
 cp -R examples/notebooks/. "$STATE/"
-find "$STATE" -type f -name '*.md' ! -name README.md -print0 \
+find "$STATE" -type f -name '*.md' ! -name README.md ! -name '*.en.md' -print0 \
   | xargs -0 -n1 python -m jupytext --to ipynb
 ```
 
@@ -183,6 +185,9 @@ python -m nox -s tutorials
 ---
 
 ## 写教程的约定
+
+每课的中文 MyST 文件包含所有可执行代码。对应的 `.en.md` 文件维护英文讲解，使用独立一行的 `<!-- cell:1 -->` 等标记按顺序引用同一批单元。在 `docs/tutorials/` 配对登记课程入口，并加入两种语言的课程目录。网站构建会校验引用，生成中英文网页、Notebook 和 Python 脚本。用 Jupytext 直接导出时只选中文 MyST 源文件，英文版从网站下载。
+
 
 notebook 单元格用这些执行标签：
 

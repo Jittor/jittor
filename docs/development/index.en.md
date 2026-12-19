@@ -27,6 +27,7 @@ testing/test-system.en
 
 ## Operators and device backends
 
+- [Build and runtime variables](runtime/environment-reference.en.md)
 - [Native runtime, state and submission](runtime/native-runtime.en.md)
 - [Native storage layout contract](runtime/storage-layout.en.md)
 - [Operator registration, dispatch and fallback](runtime/operator-dispatch.en.md)
@@ -40,6 +41,7 @@ testing/test-system.en
 :hidden:
 :maxdepth: 1
 
+runtime/environment-reference.en
 runtime/native-runtime.en
 runtime/storage-layout.en
 runtime/operator-dispatch.en

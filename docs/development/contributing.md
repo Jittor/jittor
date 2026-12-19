@@ -22,3 +22,9 @@ API 说明维护在 `docs/api/descriptions.tsv`。同义名称可以共用一行
 python tools/docs/check_links.py
 python tools/docs/check_governance.py
 ```
+
+## 增加教程或 API 详情页
+
+把可执行单元放在 `examples/notebooks/<主题>.md`。在对应的 `.en.md` 里单独用一行 `<!-- cell:1 -->` 引用第一个代码单元，依次引用全部单元，包括选做部分。课程之间使用同语言的相对链接。在 `docs/tutorials` 添加两种语言的入口页、在目录里登记，并更新示例目录。Sphinx 构建网页和下载文件。每课在空白内核中从头运行，设备和联网步骤分别验证。
+
+详细参考页放在 `docs/api/reference` 下。一级标题写完整限定名，依次给出签名、单独一行 `<!-- implementation -->` 标记和按签名排列的参数表。模块页正文和目录都要能找到它。构建会核对参数表并链接到已安装版本对应的实现、绑定或类型声明。类型声明只能帮助理解调用方式，不代表算子实现。

@@ -4,6 +4,7 @@ from __future__ import print_function
 
 from docutils import nodes
 from docutils.parsers.rst import directives
+import ast
 import csv
 import re
 import subprocess
@@ -163,7 +164,48 @@ class PublicAutomoduleBridge(RstDirectiveBridge):
         result = super(PublicAutomoduleBridge, self).run()
         if self.env.docname.endswith(".en"):
             _local_api_targets(result, self.state.document)
+        for root in result:
+            for content in root.findall(addnodes.desc_content):
+                signature = content.parent.next_node(addnodes.desc_signature)
+                if signature is not None and signature.get("fullname"):
+                    name = module_name + "." + signature["fullname"]
+                    content.extend(_references(self.env, name))
         return result + _entries(self, module_name, rich_objects)
+
+
+def _references(env, name):
+    english = env.docname.endswith('.en')
+    links = []
+    if name in env.app.api_pages:
+        page = env.app.api_pages[name] + ('.en' if english else '')
+        links.append(('Parameters and examples' if english else '参数和示例',
+                      env.app.builder.get_relative_uri(env.docname, page)))
+    links.extend(_source_links(env.app, name, english))
+    if not links:
+        return []
+    row = nodes.paragraph(classes=['api-sources'])
+    for label, url in links:
+        if row.children:
+            row += nodes.Text(' · ')
+        row += nodes.reference('', label, refuri=url)
+    return [row]
+
+
+def _source_links(app, name, english):
+    source = app.api_locations.get(name)
+    if not source:
+        return []
+    path, lineno = source
+    label = ('Type declaration' if english else '类型声明') if path.endswith('.pyi') else (
+        ('Binding' if english else '绑定入口') if path.endswith(('.h', '.cc')) else
+        ('Source' if english else '实现源码'))
+    if path.endswith('compat/torch/native_api.py') and name.startswith('torch.'):
+        label = 'Dispatcher' if english else '分派入口'
+    url = 'https://github.com/Jittor/jittor/blob/'
+    if not app.api_revision:
+        return [(label, url + 'master/' + path)]
+    return [(label, '{}{}/{}#L{}'.format(url, app.api_revision, path, lineno)),
+            ('Latest' if english else '最新版本', url + 'master/' + path)]
 
 
 def _entries(directive, module, skip=()):
@@ -173,7 +215,7 @@ def _entries(directive, module, skip=()):
     result = []
     english = env.docname.endswith('.en')
     letters = {}
-    for name, (signature, kind) in env.app.api_signatures[module].items():
+    for name, (signature, kind, _) in env.app.api_signatures[module].items():
         qualified = module + '.' + name
         if qualified in skip:
             continue
@@ -187,6 +229,7 @@ def _entries(directive, module, skip=()):
         heading += nodes.reference('', ' ¶', refuri='#' + qualified, classes=['api-permalink'])
         container += heading
         container += nodes.paragraph(text=_description(env.app, qualified, english))
+        container.extend(_references(env, qualified))
         result.append(container)
     if len(result) >= 40:
         jumps = nodes.paragraph(classes=['api-letters'])
@@ -228,6 +271,95 @@ def _load_catalog(app):
                 if name in app.api_descriptions or not row['zh'] or not row['en']:
                     raise ValueError('Duplicate or incomplete API description: ' + name)
                 app.api_descriptions[name] = (row['zh'], row['en'])
+
+
+    _index_sources(app, root)
+
+
+def _index_sources(app, root):
+    repo = root.parent
+    app.api_revision = None
+    if (repo / '.git').exists():
+        app.api_revision = subprocess.check_output(
+            ['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
+    app.api_pages = {}
+    for page in sorted((root / 'api/reference').glob('*.md')):
+        if not page.name.endswith('.en.md'):
+            title = page.read_text(encoding='utf-8').splitlines()[0]
+            app.api_pages[title[2:]] = page.relative_to(root).with_suffix('').as_posix()
+
+    # Registration declarations are useful source targets for C++ callables.
+    # Only link a name when its registration in the corresponding frontend is unique.
+    registrations = {}
+    headers = sorted((repo / 'src').rglob('*.h'))
+    fast_bindings = sorted((repo / 'src/bindings/pyjt/fast').glob('*.cc'))
+    for path in headers + fast_bindings:
+        if 'third_party' in path.parts or 'tests' in path.parts:
+            continue
+        for line, text in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
+            native = re.search(r'//\s*@pyjt\(([\w, ]+)\)', text)
+            torch = re.search(r'\{\s*"(\w+)",\s*reinterpret_cast<PyCFunction>', text)
+            if not native and not torch:
+                continue
+            for key in (native or torch)[1].split(','):
+                frontend = 'jittor' if native else 'torch'
+                registrations.setdefault((frontend, key.strip()), []).append(
+                    (path.relative_to(repo).as_posix(), line))
+
+    # Unary/binary/reduction aliases are registered by the operator generator.
+    operators = {}
+    for stem in ('unary', 'binary', 'reduce'):
+        path = repo / 'src/ops' / (stem + '_op.cc')
+        for line, text in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
+            names = re.match(r'\s*// @pybind\(([\w, ]+)\)', text)
+            if names:
+                for key in names[1].split(','):
+                    operators[key.strip()] = path.relative_to(repo).as_posix(), line
+    app.api_locations = {}
+    for module, entries in app.api_signatures.items():
+        for key, (_, _, source) in entries.items():
+            if not source or source[0].endswith('.pyi'):
+                candidates = registrations.get((module.split('.')[0], key), ())
+                if len(candidates) == 1:
+                    source = candidates[0]
+                elif source and key in operators:
+                    source = operators[key]
+            if source:
+                path, line = source
+                if path.startswith(('python/jittor/backends/', 'python/jittor/compat/')):
+                    path = path[len('python/jittor/'):]
+                if (repo / path).is_file():
+                    app.api_locations[module + '.' + key] = path, line
+
+
+def _render_reference(app, docname, source):
+    if not docname.startswith('api/reference/'):
+        return
+    name = source[0].splitlines()[0][2:]
+    module, key = name.rsplit('.', 1)
+    signature = app.api_signatures[module][key][0]
+    # Compare the rendered parameter table with the actual installed frontend.
+    clean = _clean_signature(signature)
+    parsed = ast.parse('def f' + clean + ': pass').body[0].args
+    parameters = list(getattr(parsed, 'posonlyargs', [])) + parsed.args
+    if parsed.vararg:
+        parameters.append(parsed.vararg)
+    parameters.extend(parsed.kwonlyargs)
+    if parsed.kwarg:
+        parameters.append(parsed.kwarg)
+    expected = [arg.arg for arg in parameters if arg.arg not in ('self', 'cls')]
+    section = re.split(r'^## (?:Parameters|参数)\s*$', source[0], maxsplit=1, flags=re.M)
+    if len(section) != 2:
+        raise ValueError('Missing parameter section for ' + name)
+    table = section[1].split('\n## ', 1)[0]
+    documented = re.findall(r'^\|\s*`\*{0,2}(\w+)`\s*\|', table, re.M)
+    if expected != documented:
+        raise ValueError('{} parameters: expected {}, documented {}'.format(name, expected, documented))
+    links = _source_links(app, name, docname.endswith('.en'))
+    if not links or '<!-- implementation -->' not in source[0]:
+        raise ValueError('Missing implementation for ' + name)
+    source[0] = source[0].replace('<!-- implementation -->', ' · '.join(
+        '[{}]({})'.format(label, url) for label, url in links))
 
 
 def _description(app, qualified, english):
@@ -272,6 +404,7 @@ def _register_bridges(app, config):
 
 def setup(app):
     app.connect("builder-inited", _load_catalog)
+    app.connect("source-read", _render_reference)
     app.connect("autodoc-process-docstring", _localized_docstring, priority=100)
     app.connect("autodoc-process-signature", _public_signature)
     app.connect("config-inited", _register_bridges, priority=900)

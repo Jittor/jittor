@@ -14,5 +14,16 @@ These entries are provided by [Jittor’s Torch compatibility layer](../compatib
 
 Native `jt.grad(loss, x)` returns the gradient directly. In the compatibility layer, `loss.backward()` returns `None` and accumulates gradients in `.grad` on participating leaf tensors that require gradients. For a multi-element output, pass an upstream gradient of the same shape as the output via the `gradient` argument to `backward`.
 
+Detailed reference: [torch.Tensor.backward](reference/torch-backward.en.md)
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+reference/torch-backward.en
+```
+-->
+
 :::{apilist} torch.Tensor
 :::

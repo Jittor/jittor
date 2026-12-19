@@ -1,0 +1,114 @@
+# 动手教程
+
+[返回首页](../index.md) · [English](index.en.md)
+
+先训练一个分类器，再选择感兴趣的方向。每一课都有 Notebook 和 Python 脚本，两者使用同一份代码。开始前请[安装框架](../getting-started/installation.md)。每篇单独启动一个 Python 进程或新的 Notebook 内核。画图需要 Matplotlib，包含 Torch 示例的课程还需要[兼容包](../compatibility/torch-shim.md)。
+
+建议先运行 CPU 版。需要显卡、交互或联网的选做步骤会在正文中单独标出，Notebook 将它们保留为阅读单元，方便从头一次运行到底。
+
+## 从数据到预测
+
+- [第一次训练：从坐标预测类别](getting_started.md)
+- [算子与 Var](basics.md)
+- [设备与驻留：数据到底在哪](device_placement.md)
+- [数据加载与预处理：把数据喂进模型](data_pipeline.md)
+- [模型定义与训练](example.md)
+- [自动求导：梯度是怎么来的](autograd_details.md)
+- [检查点与断点续训](checkpointing.md)
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+getting_started
+basics
+device_placement
+data_pipeline
+example
+autograd_details
+checkpointing
+```
+-->
+
+## 精度、性能与扩展
+
+- [混合精度：一个整数控制整张图](mixed_precision.md)
+- [性能与显存：先测量，再优化](profiler.md)
+- [JIT、算子融合与异步执行](jit_and_async.md)
+- [元算子：用三个算子拼出卷积](meta_op.md)
+- [自定义算子：从几行源码到完整的 Op](custom_op.md)
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+mixed_precision
+profiler
+jit_and_async
+meta_op
+custom_op
+```
+-->
+
+## 视觉和序列建模
+
+- [训练一个残差网络：一个能读的对照实验](resnet_training.md)
+- [循环网络：为什么普通 RNN 记不住，LSTM 能记住](rnn.md)
+- [从零实现 Transformer](transformer.md)
+- [训练一个视觉 Transformer](vit_training.md)
+- [训练一个 GPT 风格语言模型](gpt2_training.md)
+- [LoRA：只训练一个低秩增量](lora.md)
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+resnet_training
+rnn
+transformer
+vit_training
+gpt2_training
+lora
+```
+-->
+
+## 生成模型
+
+- [条件生成对抗网络（Conditional GAN）](conditional_gan.md)
+- [深度卷积生成对抗网络（DCGAN）](dcgan.md)
+- [WGAN-GP：把「判别器有多强」换成一个能读的数字](wgan_gp.md)
+- [变分自编码器（VAE）：重建得好，不等于能生成](vae.md)
+- [从零实现扩散模型](diffusion.md)
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+conditional_gan
+dcgan
+wgan_gp
+vae
+diffusion
+```
+-->
+
+## 用 Torch 接口迁移模型
+
+- [用 PyTorch API 写 Jittor](torch_compat.md)
+- [把已有 PyTorch 脚本迁到 Jittor](torch_compat_migration.md)
+- [把真实的生态库跑在 Jittor 上](torch_ecosystem.md)
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+torch_compat
+torch_compat_migration
+torch_ecosystem
+```
+-->

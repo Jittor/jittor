@@ -14,5 +14,18 @@
 
 [自动微分示例](../notes/index.md)展示了如何从三个输入值算出损失和梯度。需要更新参数时，参见[优化器](optim.md)。
 
+详细说明：[jittor.array](reference/array.md) · [jittor.grad](reference/grad.md) · [jittor.Module](reference/module.md)
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+reference/array
+reference/grad
+reference/module
+```
+-->
+
 :::{autopublicmodule} jittor
 :::

@@ -13,5 +13,16 @@
 
 原生代码常用 `jt.array` 创建 `jt.Var`。兼容接口中，`torch.tensor` 默认不跟踪梯度。要对浮点输入本身求导，创建时指定 `requires_grad=True`。仅训练模型参数时，输入无需开启求导。
 
+详细说明：[torch.tensor](reference/torch-tensor.md)
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+reference/torch-tensor
+```
+-->
+
 :::{apilist} torch
 :::

@@ -8,7 +8,7 @@ Build a model in Python, compute gradients and train on CPUs or accelerators. Ji
 
 1. [Install Jittor](getting-started/installation.en.md) for CPU or NVIDIA GPU and check the device and result of your first computation.
 2. [Train a linear model](getting-started/quickstart.en.md) on four samples and test its prediction on a new input.
-3. [Choose a tutorial](getting-started/index.en.md) to load data, save a model or reuse PyTorch code.
+3. [Choose a tutorial](tutorials/index.en.md) to load data, save a model or reuse PyTorch code.
 
 ## Find a task
 
@@ -27,6 +27,7 @@ Build a model in Python, compute gradients and train on CPUs or accelerators. Ji
 :maxdepth: 2
 
 getting-started/index.en
+tutorials/index.en
 guides/index.en
 compatibility/index.en
 performance/index.en

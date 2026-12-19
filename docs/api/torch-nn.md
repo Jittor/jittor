@@ -14,6 +14,17 @@
 
 自定义原生 Jittor 模块通常实现 `execute`，继承 `torch.nn.Module` 时实现 `forward`。两者都通过 `model(x)` 调用，让已注册的钩子生效。
 
+详细说明：[torch.nn.Linear](reference/torch-linear.md)
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+reference/torch-linear
+```
+-->
+
 :::{apilist} torch.nn
 :::
 

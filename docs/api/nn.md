@@ -13,6 +13,17 @@
 
 [快速开始](../getting-started/quickstart.md)把四个单特征样本送入 `nn.Linear(1, 1)`，输入与输出形状都是 `(4, 1)`。
 
+详细说明：[jittor.nn.Linear](reference/linear.md)
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+reference/linear
+```
+-->
+
 :::{autopublicmodule} jittor.nn
 :::
 

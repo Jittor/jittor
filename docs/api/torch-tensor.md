@@ -14,5 +14,16 @@
 
 原生 `jt.grad(loss, x)` 直接返回梯度。兼容接口的 `loss.backward()` 返回 `None`，梯度累加到参与计算且需要求导的叶张量的 `.grad` 中。对多元素输出调用 `backward` 时，用 `gradient` 传入与输出同形状的上游梯度。
 
+详细说明：[torch.Tensor.backward](reference/torch-backward.md)
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+reference/torch-backward
+```
+-->
+
 :::{apilist} torch.Tensor
 :::

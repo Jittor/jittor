@@ -13,5 +13,16 @@ These entries are provided by [Jittor’s Torch compatibility layer](../compatib
 
 Native code typically creates a `jt.Var` with `jt.array`. In the compatibility layer, `torch.tensor` does not track gradients by default. Set `requires_grad=True` when you need derivatives with respect to a floating-point input itself. Leave it off when training only the model parameters.
 
+Detailed reference: [torch.tensor](reference/torch-tensor.en.md)
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+reference/torch-tensor.en
+```
+-->
+
 :::{apilist} torch
 :::

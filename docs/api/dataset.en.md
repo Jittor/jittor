@@ -36,6 +36,17 @@ print(sizes)
 
 ## Datasets and loading utilities
 
+Detailed reference: [jittor.dataset.Dataset](reference/dataset.en.md)
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+reference/dataset.en
+```
+-->
+
 :::{autopublicmodule} jittor.dataset
 :::
 

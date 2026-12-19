@@ -61,8 +61,7 @@ class Blobs(jt.dataset.Dataset):
 * `set_attrs(total_len=N)` 是"一共有多少条样本"。迭代和 `len()` 都依赖它。
 
 `__getitem__` 返回什么，批里就是什么。返回 **numpy 数组**最省事：Jittor 会把一批样本按字段
-堆叠起来（`np.stack`），再转成 `jt.Var`。返回 `jt.Var` 也可以；但**不要返回 Python 的
-`int`/`float` 标量**，堆叠那一步只接受数组。
+堆叠起来（`np.stack`），再转成 `jt.Var`。返回 `jt.Var` 或 Python 的 `int`、`float` 标量也可以。需要精确控制标签类型时，显式指定 NumPy 数组的 dtype。
 
 ## 2. 取批：`DataLoader`
 

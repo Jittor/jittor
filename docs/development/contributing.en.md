@@ -22,3 +22,9 @@ Run the following checks at the repository root. For full builds use the docs en
 python tools/docs/check_links.py
 python tools/docs/check_governance.py
 ```
+
+## Publishing a tutorial or an API reference
+
+Keep executable cells in `examples/notebooks/<topic>.md`. Refer to them in `<topic>.en.md` with a separate `<!-- cell:1 -->` line for each cell in order, including optional ones. Use a relative Markdown link to another lesson in the same language. Register both page entries in `docs/tutorials` and their index, plus the course in the examples README. Sphinx generates both language pages and downloads. Run each lesson from a clean kernel. Check optional device and network steps separately.
+
+For a detailed reference add both languages under `docs/api/reference`. Start with the fully qualified name as the H1, include a signature and a standalone `<!-- implementation -->` marker, then a Parameters table in signature order. Link it from the owning module and its toctree. Builds compare the table with the installed package and locate the implementation, binding or type declaration. A reference to a declaration alone does not identify a kernel.

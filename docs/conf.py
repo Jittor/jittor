@@ -249,6 +249,11 @@ def setup(app):
     app.connect("html-collect-pages", _english_search_page)
     app.connect("build-finished", _english_search_index)
     app.connect("build-finished", _redirect_mpi)
+    tutorial_path = Path(__file__).with_name("_tutorials.py")
+    tutorial_spec = spec_from_file_location("_jittor_tutorials", str(tutorial_path))
+    tutorials = module_from_spec(tutorial_spec)
+    tutorial_spec.loader.exec_module(tutorials)
+    tutorials.setup(app)
     metadata = module.setup(app)
     return metadata
 

@@ -15,6 +15,19 @@ The [quickstart](../getting-started/quickstart.en.md) trains a linear model with
 
 In native training the optimizer runs backpropagation. Call `loss.backward()` on the loss tensor when [training with the Torch compatibility API](../compatibility/torch.en.md).
 
+Detailed reference: [jittor.optim.SGD](reference/sgd.en.md) · [jittor.optim.Adam](reference/adam.en.md) · [jittor.optim.Optimizer.step](reference/optimizer-step.en.md)
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+reference/sgd.en
+reference/adam.en
+reference/optimizer-step.en
+```
+-->
+
 :::{autopublicmodule} jittor.optim
 :::
 

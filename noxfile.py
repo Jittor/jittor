@@ -1378,6 +1378,7 @@ def tutorials(session):
         "pillow==11.0.0",
         PYTEST,
         PYTEST_TIMEOUT,
+        MATPLOTLIB,
         SETUPTOOLS,
         "tqdm==4.67.1",
     )

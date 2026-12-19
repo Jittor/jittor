@@ -15,6 +15,19 @@
 
 原生训练由优化器执行反向传播。只有[使用 Torch 兼容接口训练](../compatibility/torch.md)时才在损失张量上调用 `loss.backward()`。
 
+详细说明：[jittor.optim.SGD](reference/sgd.md) · [jittor.optim.Adam](reference/adam.md) · [jittor.optim.Optimizer.step](reference/optimizer-step.md)
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+reference/sgd
+reference/adam
+reference/optimizer-step
+```
+-->
+
 :::{autopublicmodule} jittor.optim
 :::
 
