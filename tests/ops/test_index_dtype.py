@@ -19,7 +19,7 @@ an oracle -- see the ``jittor-op-parity-oracle`` skill). They are frozen here as
 constants so the suite does not need torch installed:
 
     nonzero int64, where(cond) int64, randperm int64, topk indices int64
-    (empty and non-empty), max_pool{2,3}d indices int64,
+    (empty and non-empty), max_pool{1,2,3}d indices int64,
     adaptive_max_pool{2,3}d indices int64, searchsorted int64 (already was)
 
 ``jt.argsort``, ``jt.argmax``/``jt.argmin`` and ``jt.arange`` still return
@@ -111,18 +111,18 @@ class _IndexDtype:
         self.assertEqual(empty, ("int64", "float32"))
 
     def test_max_pool_indices_are_int64(self):
-        # 2D and 3D only: jt.nn.MaxPool1d accepts return_indices and returns a
-        # bare Var anyway (a silently-ignored argument, task 5.19's class, not
-        # this one), so there is no 1D index to type.
+        x1 = jt.float32(np.arange(4).reshape(1, 1, 4))
         x2 = jt.float32(np.arange(16).reshape(1, 1, 4, 4))
         x3 = jt.float32(np.arange(64).reshape(1, 1, 4, 4, 4))
         with self._flag():
+            _, i1 = jt.nn.MaxPool1d(2, stride=2, return_indices=True)(x1)
             _, i2 = jt.nn.MaxPool2d(2, stride=2, return_indices=True)(x2)
             _, i3 = jt.nn.MaxPool3d(2, stride=2, return_indices=True)(x3)
-            got = [(str(v.dtype), v.numpy()) for v in (i2, i3)]
-        self.assertEqual([g[0] for g in got], ["int64"] * 2)
+            got = [(str(v.dtype), v.numpy()) for v in (i1, i2, i3)]
+        self.assertEqual([g[0] for g in got], ["int64"] * 3)
+        np.testing.assert_array_equal(got[0][1].reshape(-1), [1, 3])
         # torch 2.12.1 gives the same encoding for the 2D case
-        np.testing.assert_array_equal(got[0][1].reshape(-1), [5, 7, 13, 15])
+        np.testing.assert_array_equal(got[1][1].reshape(-1), [5, 7, 13, 15])
 
     def test_adaptive_max_pool_indices_are_int64(self):
         x2 = jt.float32(np.arange(16).reshape(1, 1, 4, 4))

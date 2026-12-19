@@ -3,7 +3,7 @@
 import jittor as jt
 from jittor._core.var import device_scope_like
 from jittor._runtime.dispatch import backend_op, try_dispatch
-from .average import _window_counts
+from .average import _pool_output_size, _window_counts
 
 _BACKEND_AVG_POOL = backend_op("avg_pool")
 _BACKEND_MAX_POOL = backend_op("max_pool")
@@ -14,7 +14,10 @@ def _with_batch_dim(x, operation):
     if x.ndim == 3:
         return operation(x)
     if x.ndim == 2:
-        return operation(x.unsqueeze(0)).squeeze(0)
+        result = operation(x.unsqueeze(0))
+        if isinstance(result, tuple):
+            return tuple(t.squeeze(0) for t in result)
+        return result.squeeze(0)
     raise jt.JittorShapeError(
         "pool1d expected a 2-D (C, L) or 3-D (N, C, L) input, but got a %d-D "
         "input of shape %s." % (x.ndim, list(x.shape)))
@@ -82,10 +85,7 @@ def _max_pool1d(x, *, ceil_mode, kernel_size, padding, return_indices, stride):
 def _max_pool1d_batched(x, *, ceil_mode, kernel_size, padding, return_indices, stride):
     N, C, L = x.shape
     k, s, p = kernel_size, stride, padding
-    if ceil_mode:
-        lo = (L + 2 * p - k + s - 1) // s + 1
-    else:
-        lo = (L + 2 * p - k) // s + 1
+    lo = _pool_output_size(L, k, s, p, ceil_mode)
     if lo > 0 and (lo - 1) * s < L + p:
         cast_bf16 = (
             not getattr(jt.flags, "no_grad", 0)
@@ -99,19 +99,32 @@ def _max_pool1d_batched(x, *, ceil_mode, kernel_size, padding, return_indices, s
         if fast is not None:
             if return_indices and isinstance(fast, tuple):
                 v = fast[0].reshape((N, C, int(lo)))
-                return (v.cast("bfloat16") if cast_bf16 else v), fast[1].reshape((N, C, int(lo)))
-            v = fast.reshape((N, C, int(lo)))
-            return v.cast("bfloat16") if cast_bf16 else v
-    if not return_indices and lo > 0 and (lo - 1) * s < L + p:
+                return (v.cast("bfloat16") if cast_bf16 else v), fast[1].reshape((N, C, int(lo))).int64()
+            if not return_indices:
+                v = fast.reshape((N, C, int(lo)))
+                return v.cast("bfloat16") if cast_bf16 else v
         res = _BACKEND_MAX_POOL(
             x.reshape((N, C, 1, L)), [1, int(k)], [1, int(s)], [0, int(p)],
-            [1, int(lo)], False, False,
+            [1, int(lo)], bool(return_indices), False,
         )
         if res is not None:
-            return res[0].reshape((N, C, int(lo)))
-    xx = x.reindex([N, C, lo, k], ["i0", "i1", f"i2*{s}+i3-{p}"],
+            values = res[0].reshape((N, C, int(lo)))
+            if return_indices:
+                return values, res[1].reshape((N, C, int(lo)))
+            return values
+    # Start padded windows at the first real element so even an all -inf
+    # window selects a valid input. Arg-reduction routes ties to one winner.
+    pos = f"i2*{s}+i3-{p}"
+    xx = x.reindex([N, C, lo, k], ["i0", "i1", f"{pos}<0 ? 0 : {pos}"],
                    overflow_value=float("-inf"))
-    return xx.reduce("maximum", [3])
+    if not return_indices and (jt.flags.no_grad or x.is_stop_grad()):
+        return xx.reduce("maximum", [3])
+    offsets, values = jt.arg_reduce(xx, "max", 3)
+    if not return_indices:
+        return values
+    with device_scope_like(x, prefer_reference=True):
+        starts = jt.index((lo,), 0, dtype="int64") * s - p
+    return values, (starts + offsets).maximum(0)
 
 
 def _avg_pool1d_parameters(kernel_size, stride=None, padding=0, ceil_mode=False, count_include_pad=True):
