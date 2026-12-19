@@ -633,6 +633,27 @@ class TestAutogradAndLinalgRegressions(unittest.TestCase):
             self.assertEqual(state(), (False, True))
         self.assertEqual(state(), (True, False))
 
+        # Bare set_grad_enabled() inside fallback inference_mode must still restore
+        # entry grad state on both normal and exceptional exit, even when entry
+        # already matched the target mode.
+        with torch.inference_mode(mode=False):
+            torch.set_grad_enabled(False)
+            self.assertEqual(state(), (False, False))
+        self.assertEqual(state(), (True, False))
+
+        with self.assertRaisesRegex(RuntimeError, "restore-check"):
+            with torch.inference_mode(mode=False):
+                torch.set_grad_enabled(False)
+                raise RuntimeError("restore-check")
+        self.assertEqual(state(), (True, False))
+
+        with torch.no_grad():
+            with torch.inference_mode(mode=True):
+                torch.set_grad_enabled(True)
+                self.assertEqual(state(), (True, True))
+            self.assertEqual(state(), (False, False))
+        self.assertEqual(state(), (True, False))
+
         # Thread isolation for both fast C++ ctx and a single SHARED fallback ctx
         # entered concurrently on first use (verifies no lazy-init race).
         barrier = threading.Barrier(2, timeout=5.0)

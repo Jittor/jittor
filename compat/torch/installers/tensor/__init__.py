@@ -459,11 +459,12 @@ class _InferenceModeScope:
         self._prev_inference = False
 
     def __enter__(self):
+        from ..core import _set_no_grad_flag
         self._prev_no_grad = bool(getattr(jt.flags, "no_grad", 0))
         setter = getattr(jt.core, "_set_inference_mode_enabled", None)
         self._prev_inference = bool(setter(self._enabled)) if setter is not None else False
         try:
-            jt.flags.no_grad = 1 if self._enabled else 0
+            _set_no_grad_flag(self._enabled)
         except BaseException:
             if setter is not None:
                 setter(self._prev_inference)
@@ -471,10 +472,13 @@ class _InferenceModeScope:
         return None
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        jt.flags.no_grad = 1 if self._prev_no_grad else 0
-        setter = getattr(jt.core, "_set_inference_mode_enabled", None)
-        if setter is not None:
-            setter(self._prev_inference)
+        from ..core import _set_no_grad_flag
+        try:
+            _set_no_grad_flag(self._prev_no_grad)
+        finally:
+            setter = getattr(jt.core, "_set_inference_mode_enabled", None)
+            if setter is not None:
+                setter(self._prev_inference)
         return False
 
 

@@ -422,12 +422,12 @@ ReduceOp::ReduceOp(Var* x, NanoString op, NanoVector dims, bool keepdims)
     } else {
         reduce_mask = 0;
         for (auto dim : dims) {
-            USER_INDEX_CHECK(xdim > 0) << "Reduce dim out of range: requested dims" << dims
-                << "for a 0-D var (no dimensions to reduce).";
             if (dim<0) dim += xdim;
             USER_INDEX_CHECK(dim>=0 && dim<xdim) << "Reduce dim out of range: requested dims" << dims
-                << "for a" << (int)xdim >> "-D var; valid dims are" << -(int)xdim
-                << "to" << ((int)xdim-1) >> ".";
+                << (xdim == 0
+                    ? string("for a 0-D var (no dimensions to reduce).")
+                    : ("for a " + std::to_string((int)xdim) + "-D var; valid dims are "
+                       + std::to_string(-(int)xdim) + " to " + std::to_string((int)xdim - 1) + "."));
             reduce_mask |= 1u<<dim;
         }
     }
