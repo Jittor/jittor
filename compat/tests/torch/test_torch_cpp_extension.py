@@ -734,6 +734,90 @@ class TestParallelAndSharedObjectBuild(unittest.TestCase):
                 self.assertEqual(build.call_args.kwargs["extra_cuda_cflags"], ["-lineinfo"])
                 self.assertEqual(flags["cxx"], ["-UNDEBUG"])
 
+    def test_load_and_load_inline_inherit_host_assertion_mode_and_allow_overrides(self):
+        from jittor.compat.shim import cpp_extension
+        from jittor.compat.shim.cpp_extension import torch_utils
+
+        caller_flags = ["-UNDEBUG"]
+        fake_mod = ModuleType("probe_load")
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(cpp_extension, "build") as build, \
+                mock.patch("importlib.util.spec_from_file_location") as spec_fn, \
+                mock.patch("importlib.util.module_from_spec", return_value=fake_mod):
+            spec_fn.return_value.loader.exec_module = lambda mod: None
+            for idx, (cflags, expected) in enumerate((
+                    ("-DNDEBUG -O2", ["-DNDEBUG", "-UNDEBUG"]),
+                    ("-O2", ["-UNDEBUG"]))):
+                with mock.patch("sysconfig.get_config_var", return_value=cflags):
+                    torch_utils.load(
+                        "probe_load",
+                        ["unit.cpp"],
+                        extra_cflags=caller_flags,
+                        build_directory=tmp,
+                        force=True,
+                        import_identity=f"_jt_ndebug_probe_{idx}.probe_load",
+                    )
+                    torch_utils.load_inline(
+                        "probe_inline",
+                        cpp_sources="int probe() { return 0; }",
+                        extra_cflags=caller_flags,
+                        build_directory=os.path.join(tmp, f"inline_{idx}"),
+                        force=True,
+                        import_identity=f"_jt_ndebug_inline_mock_{idx}.probe_inline",
+                    )
+                self.assertEqual(build.call_args_list[-2].kwargs["extra_cflags"], expected)
+                self.assertEqual(build.call_args_list[-1].kwargs["extra_cflags"], expected)
+                self.assertEqual(caller_flags, ["-UNDEBUG"])
+
+        if not jt.introspection.policy.startup.nvcc_path:
+            return
+
+        def _probe_src(mod_name):
+            return f"""
+#include <Python.h>
+static struct PyModuleDef kMod = {{PyModuleDef_HEAD_INIT, "{mod_name}", nullptr, -1, nullptr}};
+PyMODINIT_FUNC PyInit_{mod_name}(void) {{
+    PyObject* m = PyModule_Create(&kMod);
+#ifdef NDEBUG
+    PyModule_AddIntConstant(m, "NDEBUG_ACTIVE", 1);
+#else
+    PyModule_AddIntConstant(m, "NDEBUG_ACTIVE", 0);
+#endif
+    return m;
+}}
+"""
+
+        import shutil
+        import sysconfig
+        py_inc = cpp_extension._find_pybind_include() or sysconfig.get_path("include")
+        tmp = tempfile.mkdtemp()
+        try:
+            with mock.patch.dict(os.environ, {"TORCH_CUDA_ARCH_LIST": "8.9"}, clear=False), \
+                    mock.patch.object(cpp_extension, "SHIM_SOURCES", []), \
+                    mock.patch.object(cpp_extension, "_find_pybind_include", return_value=py_inc), \
+                    mock.patch("sysconfig.get_config_var", return_value="-DNDEBUG -O2"):
+                cpp_extension._CFG = None
+                try:
+                    rel_mod = torch_utils.load_inline(
+                        "ndebug_rel_probe",
+                        cpp_sources=_probe_src("ndebug_rel_probe"),
+                        build_directory=os.path.join(tmp, "rel"),
+                        import_identity="_jt_ndebug_inline_rel.ndebug_rel_probe",
+                    )
+                    dbg_mod = torch_utils.load_inline(
+                        "ndebug_dbg_probe",
+                        cpp_sources=_probe_src("ndebug_dbg_probe"),
+                        extra_cflags=["-UNDEBUG"],
+                        build_directory=os.path.join(tmp, "dbg"),
+                        import_identity="_jt_ndebug_inline_dbg.ndebug_dbg_probe",
+                    )
+                finally:
+                    cpp_extension._CFG = None
+                self.assertEqual(rel_mod.NDEBUG_ACTIVE, 1)
+                self.assertEqual(dbg_mod.NDEBUG_ACTIVE, 0)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_cancelled_unit_does_not_mask_compile_error(self):
         from concurrent.futures import Future
         from jittor.compat.shim import cpp_extension as builder

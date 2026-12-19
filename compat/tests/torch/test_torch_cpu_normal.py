@@ -90,3 +90,52 @@ def test_large_cpu_draw_matches_serial_blocks_and_continuation(draw, dtype):
     bulk = sample([4 * 65536 + 39])
     for actual, expected in zip(bulk, serial):
         np.testing.assert_array_equal(actual, expected)
+
+
+def test_minstd_single_step_guard_detects_rejection_sampling_and_max_draw():
+    with jt.runtime.scope(use_cuda=0):
+        probe = jt.code(
+            (2,),
+            "int32",
+            [],
+            cpu_header="""
+#include "ops/composite/random_op.h"
+namespace {
+struct P0952RejectionUniform {
+    explicit P0952RejectionUniform(float, float) {}
+    template <class Engine>
+    float operator()(Engine& g) {
+        constexpr uint64_t range = uint64_t(Engine::max() - Engine::min()) + 1u;
+        constexpr uint64_t bucket = range >> 24;
+        constexpr uint64_t limit = bucket << 24;
+        uint64_t sample = 0;
+        do {
+            sample = uint64_t(g() - Engine::min());
+        } while (sample >= limit);
+        return float(sample / bucket) * (1.0f / 16777216.0f);
+    }
+};
+}
+""",
+            cpu_src="""
+out0_p[0] = jittor::minstd_float_draw_is_single_step<std::uniform_real_distribution<float>>() ? 1 : 0;
+out0_p[1] = jittor::minstd_float_draw_is_single_step<P0952RejectionUniform>() ? 1 : 0;
+""",
+        ).numpy()
+    assert int(probe[1]) == 0
+
+    # Seed right at the preimage of minstd_rand0::max() (2147483646) so draw 0
+    # hits the 1.0f rounding boundary while subsequent chunks exercise jump-ahead.
+    def sample_from_max_preimage(parts):
+        generator = torch.Generator().manual_seed(739806647)
+        def take(count):
+            return torch.rand(count, device="cpu", dtype=torch.float32, generator=generator).numpy().copy()
+        values = np.concatenate([take(n) for n in parts])
+        return values, take(29), generator.get_state().numpy().copy()
+
+    serial = sample_from_max_preimage([65536] * 4 + [39])
+    bulk = sample_from_max_preimage([4 * 65536 + 39])
+    assert bulk[0][0] < 1.0 and bulk[0][0] == np.nextafter(np.float32(1.0), np.float32(0.0))
+    for actual, expected in zip(bulk, serial):
+        np.testing.assert_array_equal(actual, expected)
+

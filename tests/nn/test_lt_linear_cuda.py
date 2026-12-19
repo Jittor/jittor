@@ -110,6 +110,43 @@ class TestLtLinearCuda(unittest.TestCase):
                     np.testing.assert_allclose(result.numpy(), _reference(*arrays),
                                                rtol=1e-5, atol=1e-5)
 
+    def test_decode_and_many_dynamic_rows_share_cached_source_and_guard_single_row(self):
+        for dtype in ("float32", "float16", "bfloat16"):
+            self.assertEqual(_lt._source(1, 128, 1024, dtype),
+                             _lt._source(4, 128, 1024, dtype))
+        _lt._compiled_source.cache_clear()
+        for n in range(1024, 1024 + 300):
+            _lt._source(n, 128, 192, "bfloat16")
+        info = _lt._compiled_source.cache_info()
+        self.assertEqual(info.misses, 1)
+        self.assertEqual(info.hits, 299)
+
+        # Exercise the runtime `rows == 1` guard on row_product when a kernel
+        # compiled at rows=1 runs on a multi-row input, then sweep >32 distinct
+        # row counts across both tuned plans and the bounded heuristic fallback.
+        with jt.no_grad(), jt.runtime.scope(float32_matmul_precision="highest"):
+            src_1 = _lt._source_cublaslt(1, 128, 512, "float32")
+            for n in (1, 3):
+                xn, wn, bn = self._arrays((n, 128), 128, 512)
+                got = jt.code((n, 512), "float32",
+                              [jt.array(xn), jt.array(wn), jt.array(bn)],
+                              cuda_header=_lt._HEADER, cuda_src=src_1)
+                np.testing.assert_allclose(got.numpy(), _reference(xn, wn, bn),
+                                           rtol=1e-5, atol=1e-5)
+
+            cin, cout = 128, 256
+            _, wn, bn = self._arrays((1, cin), cin, cout)
+            w = jt.array(wn).cast("bfloat16")
+            b = jt.array(bn).cast("bfloat16")
+            row_counts = list(range(64, 64 + 40)) + [64, 71, 99]
+            for n in row_counts:
+                xn = (self.rs.randn(n, cin) * 0.1).astype("float32")
+                x = jt.array(xn).cast("bfloat16")
+                got = lt_linear_cuda(x, w, b)
+                self.assertIsNotNone(got)
+                want = _reference(x.float32().numpy(), w.float32().numpy(), b.float32().numpy())
+                np.testing.assert_allclose(got.float32().numpy(), want, rtol=1e-2, atol=1e-2)
+
     def test_float32_follows_the_tf32_policy(self):
         # The float32 route used to compute in full float32 whatever the
         # float32 matmul policy said, so `allow_tf32` left every linear layer
