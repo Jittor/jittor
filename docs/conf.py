@@ -89,6 +89,9 @@ html_theme_options = {
     "use_edit_page_button": True,
     "show_toc_level": 2,
     "navigation_with_keys": False,
+    # PyData Sphinx Theme 0.20 injects search-button-field into the top navbar
+    # when navbar_persistent is omitted, duplicating sphinx_book_theme's sidebar search.
+    "navbar_persistent": [],
     "switcher": {
         "json_url": os.environ.get("JITTOR_DOCS_SWITCHER_URL", "../versions.json"),
         "version_match": os.environ.get("JITTOR_DOCS_VERSION_MATCH", version),
