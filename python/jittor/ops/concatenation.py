@@ -134,7 +134,8 @@ def _concat_direct(arr, dim, dtype):
     slices = [slice(None)] * len(output_shape)
     offset = 0
     for value in arr:
-        if value.shape[dim] == 0:
+        # An empty slice still carries a gradient edge to its source.
+        if value.shape[dim] == 0 and (_jt().flags.no_grad or value.is_stop_grad()):
             continue
         slices[dim] = slice(offset, offset + value.shape[dim])
         output = output.setitem(tuple(slices), value)
