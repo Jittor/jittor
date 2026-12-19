@@ -3861,7 +3861,11 @@ ItemData VarHolder::read_item(bool migrate) {
             int64 elem_off = 0;
             bool has_getitem_off = false;
             for (int hops = 0; hops < 4 && cur && !cur->is_finished(); ++hops) {
-                if (cur->share_src && host_value_ready(cur->share_src)
+                Op* op = cur->input();
+                // Sharing an allocation does not imply sharing its current value.
+                // A pending writer (e.g. fused SGD) must run before we read it.
+                if (cur->share_src && op && op->is_storage_view()
+                        && host_value_ready(cur->share_src)
                         && cur->share_src->is_contiguous()
                         && cur->share_src->dtype() == dt
                         && cur->share_offset >= 0
@@ -3875,7 +3879,6 @@ ItemData VarHolder::read_item(bool migrate) {
                         dsize);
                     return true;
                 }
-                Op* op = cur->input();
                 if (!op || op->_inputs.size() != 1)
                     return false;
                 if ((has_op("clone") && op->is_op(clone_id))
