@@ -392,41 +392,47 @@ def _torch_setitem(self, slices, value):
     if (isinstance(slices, _NativeVar)
             and slices.ndim == 0
             and _jittor_dtype_name(slices.dtype) in ("bool", "uint8")):
-        selected = bool(slices.item())
         tensor_value = isinstance(value, _NativeVar)
-        if tensor_value:
-            # Check one-way broadcasting before writing. A symmetric broadcast
-            # could enlarge the destination, and an empty selection still has
-            # to accept the RHS shape after removing leading singleton axes.
-            expected = (int(selected), *self.shape)
-            shape = tuple(value.shape)
-            value = _strip_assignment_leading_axes(value, len(expected))
-            if value.ndim > len(expected) or any(
-                    size != 1 and size != dim
-                    for size, dim in zip(reversed(value.shape), reversed(expected))):
-                raise RuntimeError(
-                    f"shape mismatch: value tensor of shape {shape} cannot be broadcast "
-                    f"to indexing result of shape {expected}"
-                )
         track_grad = not _owner.jt.flags.no_grad and (
             self.requires_grad or (tensor_value and value.requires_grad))
-        if not selected and not track_grad:
+        if tensor_value:
+            # Leading ones broadcast to either selection length. Only an
+            # explicit zero-length selection axis depends on the mask value.
+            shape = tuple(value.shape)
+            value = _strip_assignment_leading_axes(value, self.ndim)
+            fits = all(size == 1 or size == dim
+                       for size, dim in zip(reversed(value.shape), reversed(self.shape)))
+            if not fits or value.ndim > self.ndim:
+                selected = bool(slices.item())
+                if not fits or selected or value.ndim != self.ndim + 1 or value.shape[0] != 0:
+                    expected = (int(selected), *self.shape)
+                    raise RuntimeError(
+                        f"shape mismatch: value tensor of shape {shape} cannot be broadcast "
+                        f"to indexing result of shape {expected}"
+                    )
+                if not track_grad:
+                    return self
+                # An empty RHS cannot broadcast to self. Its empty sum keeps
+                # the source edge for backward without reading any elements.
+                value = value.sum()
+        if not track_grad and not bool(slices.item()):
             return self
         if tensor_value:
             if _var_is_cpu_resident(value) and not _var_is_cpu_resident(self):
                 value = _make_cuda_resident(value)
             elif not _var_is_cpu_resident(value) and _var_is_cpu_resident(self):
                 value = _make_cpu_resident(value)
-        if track_grad:
-            # Native scalar-mask indexing keeps both gradient edges, including
-            # zero gradients for an empty source or an overwritten destination.
-            return _ip(self, self.setitem(slices, value), preserve_storage=True)
-        if tensor_value:
-            updated = _strip_assignment_leading_axes(value, self.ndim).cast(self.dtype)
+            updated = value.cast(self.dtype)
             if tuple(updated.shape) != tuple(self.shape):
                 updated = updated.broadcast(self.shape)
         else:
             updated = _owner.jt.full_like(self, value).stop_grad()
+        if track_grad:
+            # A scalar mask selects the whole destination or none of it.
+            # Keep both gradient edges on device without dispatching a
+            # zero-dimensional mask to backend setitem kernels.
+            mask = slices != 0 if _jittor_dtype_name(slices.dtype) == "uint8" else slices
+            updated = _owner.jt.ternary(mask, updated, self)
         return _ip(self, updated, preserve_storage=True)
     # Jittor's indexed-assignment backward exposes one gradient row per
     # selected position when a rank-1 parameter is assigned through a lower
@@ -4000,7 +4006,8 @@ def _api_div(self, o):
             and not getattr(_GRAPH_REPLAY_STATE, "stack", ())
             and _CUDA_FAST_INPLACE_DIV_SCALAR(self, o)):
         return self
-    return _ip(self, _inplace_saved_input(self, o) / o, preserve_storage=True, fresh_result=True)
+    value = _inplace_saved_input(self, o) / o
+    return _write_inplace_arithmetic_result(self, value, fresh_result=True)
 
 
 def _api_lerp(self, end, weight):

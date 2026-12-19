@@ -65,11 +65,76 @@ def test_scalar_boolean_assignment_rejects_incompatible_shape(device, selected, 
 
 
 @pytest.mark.parametrize("selected", [False, True])
-def test_scalar_boolean_assignment_gradients(device, selected):
+@pytest.mark.parametrize("dtype", [torch.bool, torch.uint8])
+def test_scalar_boolean_assignment_gradients(device, selected, dtype):
     base = torch.tensor(3., device=device, requires_grad=True)
     source = torch.tensor([4.], device=device, requires_grad=True)
     x = base * 2
-    x[torch.tensor(selected, device=device)] = source
+    x[torch.tensor(selected, dtype=dtype, device=device)] = source
+    assert x.item() == (4. if selected else 6.)
     x.backward()
     assert base.grad.item() == (0. if selected else 2.)
     assert source.grad.item() == (1. if selected else 0.)
+
+
+@pytest.mark.parametrize("mask", [False, True, 0, 1, 2])
+def test_scalar_mask_assignment_broadcast_gradients(device, mask):
+    base = torch.tensor([[1., 2.], [3., 4.]], device=device, requires_grad=True)
+    source = torch.tensor([5., 6.], device=device, requires_grad=True)
+    x = base * 2
+    dtype = torch.bool if isinstance(mask, bool) else torch.uint8
+    x[torch.tensor(mask, dtype=dtype, device=device)] = source
+    assert x.device.type == device
+    expected = [[5., 6.], [5., 6.]] if mask else [[2., 4.], [6., 8.]]
+    np.testing.assert_array_equal(x.detach().cpu().numpy(), expected)
+    x.sum().backward()
+    np.testing.assert_array_equal(base.grad.cpu().numpy(), np.full((2, 2), 0. if mask else 2.))
+    np.testing.assert_array_equal(source.grad.cpu().numpy(), [2., 2.] if mask else [0., 0.])
+
+
+def test_scalar_boolean_empty_source_gradient(device):
+    base = torch.tensor([1., 2.], device=device, requires_grad=True)
+    source = torch.empty((0, 2), device=device, requires_grad=True)
+    x = base * 2
+    x[torch.tensor(False, device=device)] = source
+    np.testing.assert_array_equal(x.detach().cpu().numpy(), [2., 4.])
+    x.sum().backward()
+    np.testing.assert_array_equal(base.grad.cpu().numpy(), [2., 2.])
+    assert tuple(source.grad.shape) == (0, 2)
+
+
+def test_scalar_boolean_empty_inplace_div_rejects_rank_expansion(device):
+    x = torch.tensor(2., device=device)
+    with pytest.raises(RuntimeError):
+        x[torch.tensor(False, device=device)] /= torch.ones((1, 1), device=device)
+    assert x.item() == 2.
+
+
+@pytest.mark.parametrize("selected", [False, True])
+def test_scalar_boolean_assignment_one_sided_gradients(device, selected):
+    mask = torch.tensor(selected, device=device)
+    source = torch.tensor(3., device=device, requires_grad=True)
+    x = torch.zeros(2, device=device)
+    x[mask] = source
+    assert x.requires_grad and not x.is_leaf
+    x.sum().backward()
+    assert source.grad.item() == (2. if selected else 0.)
+
+    base = torch.ones(2, device=device, requires_grad=True)
+    y = base * 2
+    y[mask] = 4.
+    y.sum().backward()
+    np.testing.assert_array_equal(base.grad.cpu().numpy(), np.full(2, 0. if selected else 2.))
+
+
+def test_scalar_boolean_assignment_no_grad_keeps_flags(device):
+    source = torch.tensor(3., device=device, requires_grad=True)
+    frozen = torch.zeros(2, device=device)
+    with torch.no_grad():
+        mask = torch.tensor(True, device=device)
+        frozen[mask] = source
+        source[mask] = 4.
+    assert not frozen.requires_grad
+    assert source.requires_grad and source.is_leaf
+    np.testing.assert_array_equal(frozen.cpu().numpy(), [3., 3.])
+    assert source.item() == 4.
