@@ -420,7 +420,7 @@ Allocator* get_regular_allocator(Device device, bool temp_allocator) {
     return allocator;
 }
 
-static void collect_allocators(bool device_only) {
+static void collect_allocators(bool device_only, int device = -1) {
     run_pinned_gc_hooks();
     // After the batch on the worker thread, if any (runtime/async_exec.h): it
     // allocates and frees as it goes.
@@ -431,11 +431,22 @@ static void collect_allocators(bool device_only) {
     {
         std::lock_guard<std::mutex> guard(allocators_mutex);
         all.reserve(allocators.size());
-        for (auto& kv : allocators)
-            if (kv.second && (!device_only || kv.second->is_cuda()))
-                all.push_back(kv.second.get());
+        for (auto& kv : allocators) {
+            // Setup can reserve a slot before publishing its allocator.
+            if (!kv.second) continue;
+            if (device_only && !kv.second->is_cuda()) continue;
+            if (device >= 0 && kv.second->device() != device) continue;
+            all.push_back(kv.second.get());
+        }
     }
     for (auto* allocator : all) allocator->gc();
+    #ifdef HAS_ACCELERATOR
+    // Fetch staging lives outside the registry. SFRL caches the physical
+    // device of its underlying allocator, even for a cross-device fetch.
+    if (device < 0 || cuda_dual_device_allocator.device() == device)
+        cuda_dual_device_allocator.gc();
+    if (!device_only) cuda_dual_host_allocator.gc();
+    #endif
     if (!device_only) notify_device_storage_gc();
 }
 
@@ -445,6 +456,15 @@ void empty_device_cache() {
     // Leave host caches and live graph storage alone. Only completely free
     // blocks can be returned to the driver by the device pools.
     collect_allocators(true);
+}
+
+void gc_device_cache(int device) {
+    const int count = get_device_count();
+    USER_CHECK(count > 0) << "No accelerator device available for cache collection";
+    USER_CHECK(device >= 0 && device < count)
+        << "Invalid accelerator device for cache collection:" << device
+        << "visible device count:" << count;
+    collect_allocators(true, device);
 }
 
 static void migrate_empty_var(Var* var, Allocator* allocator) {
