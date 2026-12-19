@@ -65,13 +65,24 @@ def collate_batch(batch):
     elif isinstance(elem, str):
         return batch
     elif isinstance(elem, Mapping):
+        keys = elem.keys()
+        for i, sample in enumerate(batch):
+            if not isinstance(sample, Mapping):
+                raise TypeError(f"collate_batch expected a mapping at sample {i}")
+            if sample.keys() != keys:
+                raise ValueError(f"collate_batch requires matching mapping keys at sample {i}")
         return {key: collate_batch([d[key] for d in batch]) for key in elem}
-    elif isinstance(elem, tuple):
-        transposed = zip(*batch)
-        return tuple(collate_batch(samples) for samples in transposed)
     elif isinstance(elem, Sequence):
-        transposed = zip(*batch)
-        return [collate_batch(samples) for samples in transposed]
+        # zip would discard every field beyond the shortest sample.
+        length = len(elem)
+        for i, sample in enumerate(batch):
+            if not isinstance(sample, Sequence) or isinstance(sample, str):
+                raise TypeError(f"collate_batch expected a sequence at sample {i}")
+            if len(sample) != length:
+                raise ValueError(f"collate_batch expected length {length} at sample {i}, "
+                                 f"got {len(sample)}")
+        container = tuple if isinstance(elem, tuple) else list
+        return container(collate_batch(samples) for samples in zip(*batch))
     elif isinstance(elem, Image.Image):
         temp_data = np.stack([np.array(data) for data in batch], 0)
         return temp_data
