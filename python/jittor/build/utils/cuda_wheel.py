@@ -593,7 +593,21 @@ def discover_jittor_nvcc(cuda_version=None, distribution=None, cache_home=None):
     # Fallback: slim jtnvcc cache (~/.cache/jittor/jtnvcc/cu12.8/bin/nvcc)
     base_home = cache_home
     if base_home is None:
-        base_home = os.environ.get("JITTOR_HOME") or os.path.expanduser("~")
+        base_home = os.environ.get("JITTOR_HOME")
+    if not base_home:
+        user_home = os.path.expanduser("~")
+        cfg_path = os.path.join(user_home, ".cache", "jittor", "config.json")
+        configured_home = None
+        if os.path.isfile(cfg_path):
+            try:
+                import json as _json
+                with open(cfg_path, "r") as _cfg_file:
+                    _cfg = _json.load(_cfg_file)
+                if isinstance(_cfg, dict) and isinstance(_cfg.get("JITTOR_HOME"), str) and _cfg["JITTOR_HOME"]:
+                    configured_home = _cfg["JITTOR_HOME"]
+            except (ValueError, OSError):
+                configured_home = None
+        base_home = configured_home or user_home
     jtnvcc_root = os.path.join(base_home, ".cache", "jittor", "jtnvcc")
     if os.path.isdir(jtnvcc_root):
         for major, minor in candidate_minors:

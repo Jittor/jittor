@@ -26,6 +26,14 @@ def softmax(x, dim=None, log=False):
         raise IndexError("softmax dimension out of range for input rank {}".format(x.ndim))
     if 0 in x.shape:
         return x.clone()
+    if x.ndim == 0:
+        import operator
+        if isinstance(dim, bool):
+            raise TypeError("softmax dim must be an integer, not bool")
+        dim_idx = operator.index(dim)
+        if dim_idx not in (-1, 0):
+            raise IndexError("softmax dimension out of range for input rank 0")
+        return softmax(x.reshape((1,)), dim=0, log=log).reshape(())
     # ``jittor.backends.cuda.kernels.nn.softmax_cuda`` owns the dispatch entry
     # for every backend's fused softmax, ACL's included, so it cannot be
     # imported at module scope -- the backend packages import ``jittor.nn``.

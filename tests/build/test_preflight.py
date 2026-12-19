@@ -97,6 +97,185 @@ class TestPreflightChecks(unittest.TestCase):
         result = preflight.check_cuda("")
         self.assertEqual(result.status, "ok")
 
+    def test_a_nonexistent_explicit_nvcc_path_fails_preflight(self):
+        missing = os.path.join(tempfile.gettempdir(), "jittor-missing-nvcc-bin")
+        result = preflight.check_cuda(missing)
+        self.assertEqual(result.status, "fail")
+        self.assertIn("does not exist", result.detail)
+
+    def test_a_non_executable_explicit_nvcc_path_fails_preflight(self):
+        with tempfile.TemporaryDirectory() as directory:
+            plain = os.path.join(directory, "not_executable")
+            with open(plain, "w") as handle:
+                handle.write("not a binary\n")
+            os.chmod(plain, 0o644)
+            result = preflight.check_cuda(plain)
+        self.assertEqual(result.status, "fail")
+        self.assertIn("not an executable", result.detail)
+
+    def test_a_failing_explicit_nvcc_version_probe_fails_cuda_not_wheels(self):
+        with tempfile.TemporaryDirectory() as directory:
+            nvcc_exe = "nvcc.exe" if os.name == "nt" else "nvcc"
+            fake_nvcc = os.path.join(directory, nvcc_exe)
+            with open(fake_nvcc, "w") as handle:
+                handle.write("#!/bin/sh\nexit 1\n")
+            os.chmod(fake_nvcc, 0o755)
+            with mock.patch("jittor_utils.get_version", side_effect=RuntimeError("boom")):
+                result = preflight.check_cuda(fake_nvcc)
+        self.assertEqual(result.name, "cuda")
+        self.assertEqual(result.status, "fail")
+        self.assertIn("cannot run nvcc", result.detail)
+
+    def test_check_cuda_discovers_nvcc_from_cuda_home_and_cuda_path(self):
+        nvcc_exe = "nvcc.exe" if os.name == "nt" else "nvcc"
+        for env_name in ("CUDA_HOME", "CUDA_PATH"):
+            with tempfile.TemporaryDirectory() as directory:
+                nvcc = os.path.join(directory, "bin", nvcc_exe)
+                os.makedirs(os.path.dirname(nvcc), exist_ok=True)
+                with open(nvcc, "w") as handle:
+                    handle.write("#!/bin/sh\n")
+                os.chmod(nvcc, 0o755)
+                env = {"CUDA_HOME": "", "CUDA_PATH": "", env_name: directory}
+                with mock.patch.dict(os.environ, env, clear=False):
+                    os.environ.pop("JT_BUILD_NVCC_PATH", None)
+                    os.environ.pop("nvcc_path", None)
+                    with mock.patch("jittor_utils.get_version", return_value="(12.2.140)"):
+                        results = preflight.check_cuda()
+                self.assertIsInstance(results, list)
+                self.assertEqual(results[0].status, "ok")
+                self.assertEqual(results[0].detail, nvcc)
+
+    def test_check_cuda_matches_cuda12_stack_minor_jtnvcc_and_surfaces_wheel_errors(self):
+        from jittor_utils import cuda_wheel
+
+        nvcc_exe = "nvcc.exe" if os.name == "nt" else "nvcc"
+        with tempfile.TemporaryDirectory() as directory:
+            nvcc124 = os.path.join(directory, "jtnvcc", "cu12.4", "bin", nvcc_exe)
+            nvcc129 = os.path.join(directory, "jtnvcc", "cu12.9", "bin", nvcc_exe)
+            for path in (nvcc124, nvcc129):
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w") as handle:
+                    handle.write("#!/bin/sh\n")
+                os.chmod(path, 0o755)
+            fake_stack = mock.Mock(cuda_major=12, cuda_version="12.4", nvcc_max_major=13, components={})
+            fake_report = mock.Mock(stack=fake_stack, present=True, broken=False, reason="")
+            with mock.patch.dict(os.environ, {"CUDA_HOME": "", "CUDA_PATH": "", "JITTOR_CUDA_WHEEL_DISABLE": ""}, clear=False):
+                os.environ.pop("JT_BUILD_NVCC_PATH", None)
+                os.environ.pop("nvcc_path", None)
+                with mock.patch.object(cuda_wheel, "has_full_cuda13_stack", return_value=False), \
+                     mock.patch.object(cuda_wheel, "inspect_cuda_wheel_stack", return_value=fake_report), \
+                     mock.patch.object(
+                         cuda_wheel, "discover_jittor_nvcc",
+                         side_effect=lambda ver=None: nvcc124 if ver == "12.4" else nvcc129,
+                     ) as discover_mock, \
+                     mock.patch("jittor_utils.get_version", return_value="(12.4.131)"):
+                    results = preflight.check_cuda()
+                discover_mock.assert_called_with("12.4")
+                self.assertEqual(results[0].status, "ok")
+                self.assertEqual(results[0].detail, nvcc124)
+
+                # Broken CudaWheelError must surface as FAIL, never silently fall back to PATH.
+                with mock.patch.object(cuda_wheel, "has_full_cuda13_stack", return_value=False), \
+                     mock.patch.object(cuda_wheel, "inspect_cuda_wheel_stack", return_value=mock.Mock(stack=None, present=True, broken=True, reason="broken")), \
+                     mock.patch.object(cuda_wheel, "discover_jittor_nvcc", side_effect=cuda_wheel.CudaWheelError("corrupt wheel")), \
+                     mock.patch.object(preflight, "_local_nvcc_candidates", return_value=[nvcc129]):
+                    result = preflight.check_cuda()
+                self.assertEqual(result.status, "fail")
+                self.assertIn("corrupt wheel", result.detail)
+
+                # Incomplete pip CUDA stack + pip nvcc selects pip nvcc and fails cuda pip wheels
+                # instead of silently falling back to PATH.
+                incomplete = mock.Mock(stack=None, present=True, broken=False, reason="missing cublas")
+                with mock.patch.object(cuda_wheel, "has_full_cuda13_stack", return_value=False), \
+                     mock.patch.object(cuda_wheel, "inspect_cuda_wheel_stack", return_value=incomplete), \
+                     mock.patch.object(cuda_wheel, "discover_jittor_nvcc", return_value=None), \
+                     mock.patch.object(cuda_wheel, "discover_wheel_nvcc", return_value=nvcc129), \
+                     mock.patch.object(cuda_wheel, "is_wheel_nvcc_path", return_value=True), \
+                     mock.patch.object(preflight, "_local_nvcc_candidates", return_value=[nvcc124]), \
+                     mock.patch("jittor_utils.get_version", return_value="(13.0.88)"):
+                    results = preflight.check_cuda()
+                self.assertEqual(results[0].detail, nvcc129)
+                self.assertEqual(results[1].name, "cuda pip wheels")
+                self.assertEqual(results[1].status, "fail")
+                self.assertIn("missing cublas", results[1].detail)
+
+    def test_cpu_backend_ignores_invalid_nvcc_and_empty_nvcc_skips_cub_lookup(self):
+        with mock.patch.dict(
+            os.environ,
+            {"JT_BACKEND": "cpu", "JT_BUILD_NVCC_PATH": "/no/such/nvcc"},
+            clear=False,
+        ):
+            results = preflight.run_all()
+        cuda_result = next(r for r in results if r.name == "cuda")
+        self.assertEqual(cuda_result.status, "ok")
+        self.assertIn("not required", cuda_result.detail)
+
+        with mock.patch.dict(
+            os.environ,
+            {"JT_BACKEND": "cuda", "JT_BUILD_NVCC_PATH": ""},
+            clear=False,
+        ), mock.patch.object(preflight, "_discover_nvcc_state", side_effect=AssertionError("should not probe nvcc")):
+            self.assertEqual(preflight.required_build_assets(), ())
+
+    def test_auto_discovery_skips_unusable_cuda_home_nvcc_and_falls_back_to_cuda_path(self):
+        nvcc_exe = "nvcc.exe" if os.name == "nt" else "nvcc"
+        with tempfile.TemporaryDirectory() as directory:
+            bad_home = os.path.join(directory, "bad")
+            good_home = os.path.join(directory, "good")
+            bad_nvcc = os.path.join(bad_home, "bin", nvcc_exe)
+            good_nvcc = os.path.join(good_home, "bin", nvcc_exe)
+            for path in (bad_nvcc, good_nvcc):
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w") as handle:
+                    handle.write("#!/bin/sh\n")
+                os.chmod(path, 0o755)
+
+            def _fake_version(path):
+                if path == bad_nvcc:
+                    raise RuntimeError("corrupted nvcc")
+                return "(12.2.140)"
+
+            with mock.patch.dict(
+                os.environ,
+                {"CUDA_HOME": bad_home, "CUDA_PATH": good_home},
+                clear=False,
+            ):
+                os.environ.pop("JT_BUILD_NVCC_PATH", None)
+                os.environ.pop("nvcc_path", None)
+                with mock.patch("jittor_utils.get_version", side_effect=_fake_version):
+                    results = preflight.check_cuda()
+        self.assertIsInstance(results, list)
+        self.assertEqual(results[0].status, "ok")
+        self.assertEqual(results[0].detail, good_nvcc)
+
+    def test_strict_cuda_wheel_mode_and_broken_config_nvcc_report_structured_failures(self):
+        from jittor_utils import cuda_wheel
+
+        nvcc_exe = "nvcc.exe" if os.name == "nt" else "nvcc"
+        with tempfile.TemporaryDirectory() as directory:
+            fake_nvcc = os.path.join(directory, nvcc_exe)
+            with open(fake_nvcc, "w") as handle:
+                handle.write("#!/bin/sh\n")
+            os.chmod(fake_nvcc, 0o755)
+
+            # JITTOR_CUDA_WHEEL_STRICT=1 promotes an incomplete/absent wheel stack to FAIL.
+            incomplete = mock.Mock(stack=None, present=True, broken=False, reason="missing cublas")
+            with mock.patch.dict(os.environ, {"JITTOR_CUDA_WHEEL_STRICT": "1"}, clear=False), \
+                 mock.patch("jittor_utils.get_version", return_value="(12.2.140)"), \
+                 mock.patch.object(cuda_wheel, "is_wheel_nvcc_path", return_value=False), \
+                 mock.patch.object(cuda_wheel, "inspect_cuda_wheel_stack", return_value=incomplete):
+                results = preflight.check_cuda(fake_nvcc)
+            self.assertEqual(results[1].name, "cuda pip wheels")
+            self.assertEqual(results[1].status, "fail")
+
+            # run_all(config=...) with a broken nvcc reports a structured FAIL instead of raising.
+            config = BuildConfig(backend="cuda", cc_path="/usr/bin/g++", cc_type="g++", nvcc_path=fake_nvcc)
+            with mock.patch("jittor_utils.get_version", side_effect=RuntimeError("nvcc broken")):
+                all_results = preflight.run_all(config=config)
+            cuda_result = next(r for r in all_results if r.name == "cuda")
+            self.assertEqual(cuda_result.status, "fail")
+            self.assertIn("nvcc broken", cuda_result.detail)
+
     def test_every_problem_appears_in_one_report(self):
         results = [
             preflight._fail("a", "a is missing", "install a"),

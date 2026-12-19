@@ -61,7 +61,7 @@ def _metadata_version(meta, label):
 
 
 def _normalise_target(target):
-    return os.path.realpath(os.path.abspath(os.path.expanduser(os.fspath(target))))
+    return os.path.realpath(os.path.expanduser(os.fspath(target)))
 
 
 def _safe_component(component, label):

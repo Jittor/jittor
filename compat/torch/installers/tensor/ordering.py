@@ -134,16 +134,18 @@ def topk(input, k, dim=-1, largest=True, sorted=True, *, out=None):
     the existing argsort/gather path because native ACL slicing is restricted.
     """
     from importlib import import_module as _import_module
-    from jittor.ops.sorting import _select_topk_kernel
+    from jittor.ops.sorting import _select_topk_kernel, _validate_int_arg
     _owner = _import_module(__package__)
+    k = _validate_int_arg(k, "k")
+    dim = _validate_int_arg(dim, "dim")
     rank = input.ndim
     if rank == 0:
-        if int(dim) not in (0, -1):
+        if dim not in (0, -1):
             raise IndexError(
                 f"Dimension out of range (expected to be in range of "
                 f"[-1, 0], but got {dim})"
             )
-        if int(k) < 0 or int(k) > 1:
+        if k < 0 or k > 1:
             raise RuntimeError(f"selected index k out of range (k={k} for scalar input)")
         res = _owner._TopK(input.clone(), _scalar_zero_index(_owner.jt, input))
     else:
@@ -153,12 +155,18 @@ def topk(input, k, dim=-1, largest=True, sorted=True, *, out=None):
                 f"Dimension out of range (expected to be in range of "
                 f"[{-rank}, {rank - 1}], but got {dim})"
             )
+        dim_size = int(input.shape[axis])
+        if k < 0 or k > dim_size:
+            raise RuntimeError(
+                f"selected index k out of range (k={k}, dim size={dim_size})"
+            )
         if k == 0 or input.numel() == 0:
             out_shape = list(input.shape)
-            out_shape[axis] = int(k)
+            out_shape[axis] = k
+            window = (slice(None),) * axis + (slice(0, k),)
+            vals = input[window]
             from jittor._core.var import device_scope_like
-            with device_scope_like(input):
-                vals = _owner.jt.empty(tuple(out_shape), dtype=input.dtype)
+            with device_scope_like(input, prefer_reference=True):
                 idxs = _owner.jt.empty(tuple(out_shape), dtype="int64")
             res = _owner._TopK(vals, idxs)
         elif k > 0 and isinstance(input, _owner.jt.Var) and k <= int(input.shape[axis]):

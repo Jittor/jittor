@@ -218,6 +218,82 @@ class _Subset(_TorchDataset):
         return [self.dataset[self.indices[idx]] for idx in indices]
 
 
+def _random_split(dataset, lengths, generator=None):
+    """Randomly split a dataset into non-overlapping new datasets of given lengths.
+
+    Follows ``torch.utils.data.random_split`` for integer lengths, fractional
+    lengths summing to 1 (floor + round-robin remainder with zero-split
+    warnings), and generator reproducibility, with an explicit safety guard
+    rejecting negative integer lengths instead of slicing from the end.
+    """
+    import itertools as _itertools
+    import math as _math
+    import operator as _operator
+    import warnings as _warnings
+    import numpy as _np
+
+    lengths = list(lengths)
+    for idx, val in enumerate(lengths):
+        if not isinstance(val, (_numbers_data.Real, _np.number)):
+            raise TypeError(
+                f"length at index {idx} must be an int or float, got {type(val).__name__}"
+            )
+
+    total_dataset = len(dataset)
+    total_raw = sum(lengths)
+    if lengths and _math.isclose(total_raw, 1) and total_raw <= 1:
+        subset_lengths = []
+        for i, frac in enumerate(lengths):
+            if frac < 0 or frac > 1:
+                raise ValueError(f"Fraction at index {i} is not between 0 and 1")
+            n_items_in_split = _math.floor(total_dataset * frac)
+            subset_lengths.append(n_items_in_split)
+        remainder = total_dataset - sum(subset_lengths)
+        for i in range(remainder):
+            idx_to_add_at = i % len(subset_lengths)
+            subset_lengths[idx_to_add_at] += 1
+        lengths = subset_lengths
+        for i, length in enumerate(lengths):
+            if length == 0:
+                _warnings.warn(
+                    f"Length of split at index {i} is 0. "
+                    f"This might result in an empty dataset.",
+                    stacklevel=2,
+                )
+    else:
+        if total_raw != total_dataset:
+            raise ValueError(
+                "Sum of input lengths does not equal the length of the input dataset!"
+            )
+        int_lengths = []
+        for i, length in enumerate(lengths):
+            if not isinstance(length, (_numbers_data.Integral, _np.integer)):
+                raise TypeError(
+                    f"slice indices must be integers, got {type(length).__name__} at index {i}"
+                )
+            ival = _operator.index(length)
+            if ival < 0:
+                raise ValueError(f"Length at index {i} must be non-negative, got {ival}")
+            int_lengths.append(ival)
+        lengths = int_lengths
+
+    total = sum(lengths)
+    if total != total_dataset:
+        raise ValueError(
+            "Sum of input lengths does not equal the length of the input dataset!"
+        )
+
+    ns = _torch_ns()
+    if generator is not None:
+        indices = [int(i) for i in ns.randperm(total, generator=generator).tolist()]
+    else:
+        indices = [int(i) for i in ns.randperm(total).tolist()]
+    return [
+        _Subset(dataset, indices[offset - length : offset])
+        for offset, length in zip(_itertools.accumulate(lengths), lengths)
+    ]
+
+
 class _StackDataset(_TorchDataset):
     """Stack multiple datasets of equal length into tuple or dict samples."""
 
@@ -652,7 +728,8 @@ def _fetch_batch(loader, batch_indices):
     """Fetch one batch, using a formatted dataset's column batch when present."""
     worker_info = _get_worker_info()
     dataset = worker_info.dataset if worker_info is not None else loader.dataset
-    if not loader._iterable_dataset and loader.batch_size is not None:
+    auto_collation = getattr(loader, "_auto_collation", loader.batch_size is not None)
+    if not loader._iterable_dataset and auto_collation:
         fetch = getattr(dataset, "__getitems__", None)
         if fetch:
             # Map-style datasets may fetch a list of samples in one call.
@@ -664,7 +741,7 @@ def _fetch_batch(loader, batch_indices):
         if batch is not None:
             return batch
     if (not loader._iterable_dataset
-            and loader.batch_size is not None
+            and auto_collation
             and loader.collate_fn is _default_collate
             and getattr(dataset, "_format_type", None) == "torch"
             and isinstance(batch_indices, (list, tuple)) and batch_indices):
@@ -682,7 +759,7 @@ def _fetch_batch(loader, batch_indices):
                 return batch
     values = (batch_indices if loader._iterable_dataset else
               [dataset[i] for i in batch_indices])
-    return loader.collate_fn(values[0] if loader.batch_size is None else values)
+    return loader.collate_fn(values if auto_collation else values[0])
 
 
 def _column_batch(value, size):
@@ -1131,8 +1208,44 @@ class _DataLoader:
                  worker_init_fn=None, generator=None, prefetch_factor=None,
                  persistent_workers=False, **kwargs):
         self.dataset = dataset
-        self._iterable_dataset = (isinstance(dataset, _IterableDataset)
-                                  or not hasattr(dataset, "__len__"))
+        self._iterable_dataset = (
+            isinstance(dataset, _IterableDataset)
+            or (not hasattr(dataset, "__len__") and not hasattr(dataset, "__getitem__"))
+        )
+        if self._iterable_dataset:
+            if shuffle and not isinstance(dataset, IterDataPipe):
+                raise ValueError(
+                    "DataLoader with IterableDataset: expected unspecified "
+                    f"shuffle option, but got shuffle={shuffle}"
+                )
+            if sampler is not None:
+                raise ValueError(
+                    "DataLoader with IterableDataset: expected unspecified "
+                    f"sampler option, but got sampler={sampler}"
+                )
+            if batch_sampler is not None:
+                raise ValueError(
+                    "DataLoader with IterableDataset: expected unspecified "
+                    f"batch_sampler option, but got batch_sampler={batch_sampler}"
+                )
+        if batch_sampler is not None:
+            if batch_size != 1 or shuffle or sampler is not None or drop_last:
+                raise ValueError(
+                    "batch_sampler option is mutually exclusive with "
+                    "batch_size, shuffle, sampler, and drop_last"
+                )
+            batch_size = None
+            drop_last = False
+        elif batch_size is None:
+            if drop_last:
+                raise ValueError(
+                    "batch_size=None option disables auto-batching and is "
+                    "mutually exclusive with drop_last"
+                )
+        if sampler is not None and shuffle:
+            raise ValueError("sampler option is mutually exclusive with shuffle")
+
+        self._auto_collation = (batch_sampler is not None) or (batch_size is not None)
         self.batch_size = batch_size
         self.drop_last = drop_last
         self.num_workers = num_workers
@@ -1144,7 +1257,7 @@ class _DataLoader:
         self.multiprocessing_context = kwargs.get("multiprocessing_context", None)
         self.shuffle = shuffle
         self.collate_fn = (collate_fn if collate_fn is not None else
-                           (_default_convert if batch_size is None else _default_collate))
+                           (_default_collate if self._auto_collation else _default_convert))
         self.worker_init_fn = worker_init_fn
         self.generator = generator
         if batch_sampler is not None:
@@ -1753,7 +1866,8 @@ def _stateful_loader_type(base_loader, context):
 _DATA_APIS = {
     "Dataset": _TorchDataset, "IterableDataset": _IterableDataset,
     "TensorDataset": _TensorDataset, "ConcatDataset": _ConcatDataset,
-    "Subset": _Subset, "StackDataset": _StackDataset, "Sampler": _Sampler,
+    "Subset": _Subset, "StackDataset": _StackDataset, "random_split": _random_split,
+    "Sampler": _Sampler,
     "SequentialSampler": _SequentialSampler, "RandomSampler": _RandomSampler,
     "SubsetRandomSampler": _SubsetRandomSampler, "WeightedRandomSampler": _WeightedRandomSampler,
     "BatchSampler": _BatchSampler,
@@ -1845,7 +1959,7 @@ def install(ctx):
         _modules["torch.utils.data.distributed"] = _dist_data
         _data.distributed = _dist_data
         _dataset_mod = _types2.ModuleType("torch.utils.data.dataset")
-        for _name in ("Dataset", "IterableDataset", "TensorDataset", "ConcatDataset", "Subset", "StackDataset"):
+        for _name in ("Dataset", "IterableDataset", "TensorDataset", "ConcatDataset", "Subset", "StackDataset", "random_split"):
             setattr(_dataset_mod, _name, getattr(_data, _name))
         _modules["torch.utils.data.dataset"] = _dataset_mod
         _data.dataset = _dataset_mod

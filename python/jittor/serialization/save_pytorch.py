@@ -4,6 +4,7 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 import jittor as jt
 from jittor import nn
 import io
+import os
 import pickle
 import sys
 from contextlib import contextmanager
@@ -110,6 +111,7 @@ dtype_map = {
 }
 
 def save_pytorch(path, obj):
+    path = os.fsdecode(os.fspath(path))
 
     serialized_storages = []
     # dfs and wrap jt.Var into TensorWrapper
@@ -158,7 +160,6 @@ def save_pytorch(path, obj):
     #         b = v.numpy().tobytes()
     #         zip_file.write_record(f'data/{i}', b, len(b))
 
-    import os
     path_base_name = os.path.basename(path).split(".")[0]
     contents = jt.ZipFile(path, "w")
     def write(name, data, archive):

@@ -1199,7 +1199,10 @@ def is_grad_enabled():
 
 
 def is_inference_mode_enabled():
-    return not is_grad_enabled()
+    fn = getattr(jt.core, "_is_inference_mode_enabled", None)
+    if fn is not None:
+        return bool(fn())
+    return False
 
 
 def _set_no_grad_flag(disabled):

@@ -515,6 +515,10 @@ PyObject* make_fast_split(PyObject* fallback, PyObject* tensor_type,
                           PyObject* param_type);
 // @pyjt(_make_fast_grad_mode)
 PyObject* make_fast_grad_mode(PyObject* fallback, int mode);
+// @pyjt(_is_inference_mode_enabled)
+bool is_inference_mode_enabled();
+// @pyjt(_set_inference_mode_enabled)
+bool set_inference_mode_enabled(bool enabled);
 
 // Install METH_FASTCALL `__call__` on `NativeOperation` for hot native-backed
 // torch.* ops (matmul, bmm, mul, sub, chunk, split, shape views, unary/binary).

@@ -897,9 +897,9 @@ CACHE_GROUPS = (
 
 #: Names owned by a group other than ``core``. ``core`` is "every build tree",
 #: which is ``jt*`` minus these -- spelling that out is what keeps ``jtcuda``
-#: from being deleted as though it were a build tree.
+#: and ``jtnvcc`` from being deleted as though they were build trees.
 _CACHE_GROUP_NAMES = {
-    "cuda": ("jtcuda", "cutt", "cub", "nccl", "cutlass"),
+    "cuda": ("jtcuda", "jtnvcc", "cutt", "cub", "nccl", "cutlass"),
     "deps": ("mkl", "msvc", "torch-shim", "auto_diff"),
     "dataset": ("dataset",),
     "probe": ("probe.json",),

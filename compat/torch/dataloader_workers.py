@@ -95,6 +95,9 @@ class ProcessPrefetch:
                     dataset=loader.dataset,
                     collate_fn=loader.collate_fn,
                     batch_size=loader.batch_size,
+                    _auto_collation=bool(
+                        getattr(loader, '_auto_collation', loader.batch_size is not None)
+                    ),
                     drop_last=bool(getattr(loader, 'drop_last', False)),
                     _iterable_dataset=self._iterable_dataset,
                     num_workers=self._num_workers,
