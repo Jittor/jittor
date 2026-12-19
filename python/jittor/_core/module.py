@@ -1717,7 +1717,16 @@ Returns a handle that removes both halves.
             v = self
             key_ = key.split('.')
             end = 0
-            for k in key_:
+            for index, k in enumerate(key_):
+                if isinstance(v, jt.nn.ParameterList):
+                    # ParameterList and its ParameterDict alias store Vars in
+                    # slots. A dictionary key can contain dots or shadow a method.
+                    try:
+                        v = v._get_var_slot(".".join(key_[index:]))
+                    except KeyError:
+                        pass  # The path may instead descend into a child module.
+                    else:
+                        break
                 if isinstance(v, jt.nn.Sequential):
                     if (k in v.layers):
                         v = v[k]
