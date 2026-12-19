@@ -1989,6 +1989,9 @@ Returns a handle that removes both halves.
             attributes.pop("_jt_var_names", None)
             _bump_var_epoch()
         object.__delattr__(self, key)
+        # Deletion ends the buffer registration, even for a None placeholder.
+        attributes.get("_buffer_names", set()).discard(key)
+        attributes.get("_non_persistent_buffer_names", set()).discard(key)
 
     def __getattr__(self, key):
         return object.__getattribute__(self, key)
