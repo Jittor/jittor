@@ -7,18 +7,51 @@ from .context import get_install_context
 import jittor as jt
 
 
+def _group_parameters(params):
+    # A Tensor is iterable along its first dimension, but as a group's
+    # "params" value it represents one parameter, including for scalars.
+    return [params] if isinstance(params, jt.Var) else list(params)
+
+
+def _adopt_published_gradients(self, groups):
+    # A gradient belongs to its Tensor, including when it was produced before
+    # this optimizer owned it. Keep the published objects themselves: clipping,
+    # clearing and another optimizer must observe the same gradient storage.
+    published = [(pg, [getattr(parameter, "_torch_grad", None)
+                       for parameter in pg["params"]])
+                 for pg in groups]
+    if any(isinstance(gradient, jt.Var)
+           for _, gradients in published for gradient in gradients):
+        for pg, gradients in published:
+            pg["grads"] = gradients
+        object.__setattr__(self, "_Optimizer__zero_grad", False)
+
+
+def add_param_group(self, param_group):
+    if not isinstance(param_group, dict):
+        raise TypeError("param_group must be a dict")
+    param_group["params"] = _group_parameters(param_group["params"])
+    state = get_install_context(jt).state["optimizer_frontend_native"]
+    with tensor_frontend(state["tensor_type"]):
+        self._native_add_param_group(param_group)
+    # Native Adagrad appends a copy. Torch keeps the caller's mapping live.
+    if self.param_groups[-1] is not param_group:
+        param_group.update(self.param_groups[-1])
+        self.param_groups[-1] = param_group
+    _adopt_published_gradients(self, (param_group,))
+
+
 def initialize_base(self, params, lr, *args, **kwargs):
     state = get_install_context(jt).state["optimizer_frontend_native"]
     tensor_type = state["tensor_type"]
     if isinstance(params, tensor_type._frontend_backend.Var):
         raise TypeError("optimizer params must be an iterable of tensors or parameter groups")
     params = list(params)
-    params = [dict(group, params=([group["params"]]
-                                 if isinstance(group["params"], tensor_type._frontend_backend.Var)
-                                 else list(group["params"])))
+    params = [dict(group, params=_group_parameters(group["params"]))
               if isinstance(group, Mapping) else group for group in params]
     with tensor_frontend(tensor_type):
         state["base_init"](self, params, lr, *args, **kwargs)
+    _adopt_published_gradients(self, self.param_groups)
 
 
 def _initialize_algorithm(name, instance, args, kwargs):
@@ -94,6 +127,8 @@ def make_optimizer_frontend(native, tensor_type):
     base = type("Optimizer", (native.Optimizer,), {
         "__module__": "torch.optim",
         "__init__": initialize_base,
+        "add_param_group": add_param_group,
+        "_native_add_param_group": native.Optimizer.add_param_group,
     })
     setattr(module, "Optimizer", base)
     for name in ("SGD", "Adam", "AdamW", "RMSprop", "Adan", "Adagrad"):
@@ -106,6 +141,8 @@ def make_optimizer_frontend(native, tensor_type):
         attributes = {
             "__module__": "torch.optim",
             "__init__": _ALGORITHM_INITIALIZERS[name],
+            "add_param_group": add_param_group,
+            "_native_add_param_group": algorithm.add_param_group,
         }
         if name == "Adagrad":
             attributes["defaults"] = property(adagrad_defaults)
