@@ -17,6 +17,8 @@ Native code typically creates a `jt.Var` with `jt.array`. In the compatibility l
 
 Use `arange` to specify the step and exclude the stop value. Use `linspace` for an exact number of points spanning both ends of an interval.
 
+Build a [confusion matrix and F1 score](../tutorials/classification_metrics.en.md) and check why averaging batch accuracies can give a biased result.
+
 | Task | API |
 |---|---|
 | Create a tensor from data | [`tensor`](reference/torch-tensor.en.md) |
@@ -24,6 +26,10 @@ Use `arange` to specify the step and exclude the stop value. Use `linspace` for 
 | Use an existing shape | [`zeros_like`](reference/torch-zeros-like.en.md) · [`ones_like`](reference/torch-ones-like.en.md) · [`full_like`](reference/torch-full-like.en.md) · [`empty_like`](reference/torch-empty-like.en.md) |
 | Choose a step or a sample count | [`arange`](reference/torch-arange.en.md) · [`linspace`](reference/torch-linspace.en.md) |
 | Control gradient tracking | [`no_grad`](reference/torch-no-grad.en.md) · [`enable_grad`](reference/torch-enable-grad.en.md) · [`inference_mode`](reference/torch-inference-mode.en.md) |
+| Add or average values | [`sum`](reference/torch-sum.en.md) · [`mean`](reference/torch-mean.en.md) |
+| Find extreme values | [`min`](reference/torch-min.en.md) · [`max`](reference/torch-max.en.md) |
+| Find the indices of extreme values | [`argmin`](reference/torch-argmin.en.md) · [`argmax`](reference/torch-argmax.en.md) |
+| Check Boolean conditions | [`all`](reference/torch-all.en.md) · [`any`](reference/torch-any.en.md) |
 
 <!-- sphinx-only
 ```{toctree}
@@ -42,6 +48,14 @@ reference/torch-linspace.en
 reference/torch-no-grad.en
 reference/torch-enable-grad.en
 reference/torch-inference-mode.en
+reference/torch-sum.en
+reference/torch-mean.en
+reference/torch-min.en
+reference/torch-max.en
+reference/torch-argmin.en
+reference/torch-argmax.en
+reference/torch-all.en
+reference/torch-any.en
 ```
 -->
 

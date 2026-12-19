@@ -12,7 +12,16 @@
 
 读取数值可能需要等待设备。训练时只在记录指标时读取损失。[调试示例](../guides/debugging.md)用 `numpy()` 检查所有元素，再用 `item()` 读取求和结果。
 
-详细说明：[jittor.Var.sync](reference/var-sync.md) · [jittor.Var.item](reference/var-item.md) · [jittor.Var.numpy](reference/var-numpy.md) · [jittor.Var.detach](reference/var-detach.md) · [jittor.Var.stop_grad](reference/var-stop-grad.md) · [jittor.Var.start_grad](reference/var-start-grad.md)
+## 参数与示例
+
+| 用途 | 接口 |
+|---|---|
+| 执行并读取结果 | [`sync`](reference/var-sync.md) · [`item`](reference/var-item.md) · [`numpy`](reference/var-numpy.md) |
+| 改变形状 | [`reshape`](reference/var-reshape.md) · [`view`](reference/var-view.md) · [`flatten`](reference/var-flatten.md) |
+| 调整轴的顺序 | [`transpose`](reference/var-transpose.md) · [`permute`](reference/var-permute.md) |
+| 增删长度为 1 的轴 | [`unsqueeze`](reference/var-unsqueeze.md) · [`squeeze`](reference/var-squeeze.md) |
+| 整理存储布局 | [`contiguous`](reference/var-contiguous.md) |
+| 管理梯度 | [`detach`](reference/var-detach.md) · [`stop_grad`](reference/var-stop-grad.md) · [`start_grad`](reference/var-start-grad.md) |
 
 <!-- sphinx-only
 ```{toctree}
@@ -22,6 +31,14 @@
 reference/var-sync
 reference/var-item
 reference/var-numpy
+reference/var-reshape
+reference/var-view
+reference/var-flatten
+reference/var-transpose
+reference/var-permute
+reference/var-unsqueeze
+reference/var-squeeze
+reference/var-contiguous
 reference/var-detach
 reference/var-stop-grad
 reference/var-start-grad

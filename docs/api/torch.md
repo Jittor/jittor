@@ -17,6 +17,8 @@
 
 给定步长时用 `arange`，序列不包含终点。需要按指定点数从起点排到终点时用 `linspace`。
 
+用[混淆矩阵和 F1](../tutorials/classification_metrics.md)检查分类预测，了解为什么直接平均每批的准确率会产生偏差。
+
 | 用途 | 接口 |
 |---|---|
 | 从数据创建张量 | [`tensor`](reference/torch-tensor.md) |
@@ -24,6 +26,10 @@
 | 沿用已有张量形状 | [`zeros_like`](reference/torch-zeros-like.md) · [`ones_like`](reference/torch-ones-like.md) · [`full_like`](reference/torch-full-like.md) · [`empty_like`](reference/torch-empty-like.md) |
 | 指定步长或点数 | [`arange`](reference/torch-arange.md) · [`linspace`](reference/torch-linspace.md) |
 | 控制梯度记录 | [`no_grad`](reference/torch-no-grad.md) · [`enable_grad`](reference/torch-enable-grad.md) · [`inference_mode`](reference/torch-inference-mode.md) |
+| 求和与平均 | [`sum`](reference/torch-sum.md) · [`mean`](reference/torch-mean.md) |
+| 查找极值 | [`min`](reference/torch-min.md) · [`max`](reference/torch-max.md) |
+| 查找极值所在位置 | [`argmin`](reference/torch-argmin.md) · [`argmax`](reference/torch-argmax.md) |
+| 检查布尔条件 | [`all`](reference/torch-all.md) · [`any`](reference/torch-any.md) |
 
 <!-- sphinx-only
 ```{toctree}
@@ -42,6 +48,14 @@ reference/torch-linspace
 reference/torch-no-grad
 reference/torch-enable-grad
 reference/torch-inference-mode
+reference/torch-sum
+reference/torch-mean
+reference/torch-min
+reference/torch-max
+reference/torch-argmin
+reference/torch-argmax
+reference/torch-all
+reference/torch-any
 ```
 -->
 

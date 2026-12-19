@@ -157,6 +157,8 @@ diffusion
 
 - [用 PyTorch API 写 Jittor](torch_compat.md)
 - [用 Torch 接口拆分和合并注意力头](torch_tensor_layout.md)
+- [从分类分数算到混淆矩阵和 F1](classification_metrics.md)
+- [检查多分支模型的梯度和参数快照](gradient_branches.md)
 - [把已有 PyTorch 脚本迁到 Jittor](torch_compat_migration.md)
 - [把真实的生态库跑在 Jittor 上](torch_ecosystem.md)
 
@@ -167,6 +169,8 @@ diffusion
 
 torch_compat
 torch_tensor_layout
+classification_metrics
+gradient_branches
 torch_compat_migration
 torch_ecosystem
 ```

@@ -125,6 +125,8 @@ PyTorch 不同，不先弄清楚，后面的性能问题会归因到错误的地
 | [用 PyTorch API 写 Jittor](torch_compat.md) | 怎么激活；激活后张量/模型/自动求导怎么用；设备与混合精度 | 部分小节需要 |
 | [拆分和合并注意力头](torch_tensor_layout.md) | 检查元素顺序、步长、视图与副本 | 否 |
 | [划分与复用数据集](torch_data_split.md) | 保存划分、检查样本对应关系、复用训练集统计量 | 否 |
+| [混淆矩阵和 F1](classification_metrics.md) | 从分类分数计算逐类指标，避免尾批引入偏差 | 否 |
+| [多分支模型的梯度和快照](gradient_branches.md) | 观察中间梯度，控制反向传播并保存独立副本 | 否 |
 | [把已有 PyTorch 脚本迁到 Jittor](torch_compat_migration.md) | 同一计算两种写法的数值对照；哪些**不用改**；跨前端存档的静默陷阱；兼容层的实测开销 | 否 |
 | [把真实的生态库跑在 Jittor 上](torch_ecosystem.md) | 以第三方库为例，核对依赖版本和运行结果 | 否 |
 

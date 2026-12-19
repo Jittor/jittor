@@ -157,6 +157,8 @@ diffusion.en
 
 - [Train a model with the PyTorch API on Jittor](torch_compat.en.md)
 - [Split and merge attention heads with the Torch API](torch_tensor_layout.en.md)
+- [From classification scores to a confusion matrix and F1](classification_metrics.en.md)
+- [Inspect gradients and snapshots in a branched model](gradient_branches.en.md)
 - [Migrate a PyTorch training script to Jittor](torch_compat_migration.en.md)
 - [Run a Torch-based library on Jittor](torch_ecosystem.en.md)
 
@@ -167,6 +169,8 @@ diffusion.en
 
 torch_compat.en
 torch_tensor_layout.en
+classification_metrics.en
+gradient_branches.en
 torch_compat_migration.en
 torch_ecosystem.en
 ```

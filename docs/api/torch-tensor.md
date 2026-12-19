@@ -20,6 +20,8 @@
 
 通过[拆分和合并注意力头](../tutorials/torch_tensor_layout.md)，逐项检查为什么形状相同的张量可能在同一位置有不同的值。
 
+通过[多分支模型的梯度和快照](../tutorials/gradient_branches.md)检查梯度是否传回共享特征。
+
 | 用途 | 接口 |
 |---|---|
 | 改变形状 | [`reshape`](reference/torch-tensor-reshape.md) · [`view`](reference/torch-tensor-view.md) · [`flatten`](reference/torch-tensor-flatten.md) |
@@ -27,6 +29,9 @@
 | 增删长度为 1 的轴 | [`unsqueeze`](reference/torch-tensor-unsqueeze.md) · [`squeeze`](reference/torch-tensor-squeeze.md) |
 | 整理连续存储 | [`contiguous`](reference/torch-tensor-contiguous.md) |
 | 启动反向传播 | [`backward`](reference/torch-backward.md) |
+| 读取到 Python 或 NumPy | [`item`](reference/torch-tensor-item.md) · [`numpy`](reference/torch-tensor-numpy.md) |
+| 复制或切换设备与类型 | [`to`](reference/torch-tensor-to.md) · [`cpu`](reference/torch-tensor-cpu.md) · [`clone`](reference/torch-tensor-clone.md) |
+| 控制梯度 | [`detach`](reference/torch-tensor-detach.md) · [`requires_grad_`](reference/torch-tensor-requires-grad.md) · [`retain_grad`](reference/torch-tensor-retain-grad.md) |
 
 <!-- sphinx-only
 ```{toctree}
@@ -42,6 +47,14 @@ reference/torch-tensor-unsqueeze
 reference/torch-tensor-squeeze
 reference/torch-tensor-contiguous
 reference/torch-backward
+reference/torch-tensor-item
+reference/torch-tensor-numpy
+reference/torch-tensor-to
+reference/torch-tensor-cpu
+reference/torch-tensor-clone
+reference/torch-tensor-detach
+reference/torch-tensor-requires-grad
+reference/torch-tensor-retain-grad
 ```
 -->
 

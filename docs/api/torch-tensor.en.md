@@ -20,6 +20,8 @@ To swap axes, use `transpose` or `permute`. To split or combine dimensions while
 
 Try [splitting and merging attention heads](../tutorials/torch_tensor_layout.en.md) to see how two tensors of the same shape can have different values at the same position.
 
+Follow [gradients and snapshots in a branched model](../tutorials/gradient_branches.en.md) to check how the branches update shared features.
+
 | Task | API |
 |---|---|
 | Change shape | [`reshape`](reference/torch-tensor-reshape.en.md) · [`view`](reference/torch-tensor-view.en.md) · [`flatten`](reference/torch-tensor-flatten.en.md) |
@@ -27,6 +29,9 @@ Try [splitting and merging attention heads](../tutorials/torch_tensor_layout.en.
 | Add or remove singleton axes | [`unsqueeze`](reference/torch-tensor-unsqueeze.en.md) · [`squeeze`](reference/torch-tensor-squeeze.en.md) |
 | Get contiguous storage | [`contiguous`](reference/torch-tensor-contiguous.en.md) |
 | Run a backward pass | [`backward`](reference/torch-backward.en.md) |
+| Read values into Python or NumPy | [`item`](reference/torch-tensor-item.en.md) · [`numpy`](reference/torch-tensor-numpy.en.md) |
+| Copy or change device and dtype | [`to`](reference/torch-tensor-to.en.md) · [`cpu`](reference/torch-tensor-cpu.en.md) · [`clone`](reference/torch-tensor-clone.en.md) |
+| Control gradient recording | [`detach`](reference/torch-tensor-detach.en.md) · [`requires_grad_`](reference/torch-tensor-requires-grad.en.md) · [`retain_grad`](reference/torch-tensor-retain-grad.en.md) |
 
 <!-- sphinx-only
 ```{toctree}
@@ -42,6 +47,14 @@ reference/torch-tensor-unsqueeze.en
 reference/torch-tensor-squeeze.en
 reference/torch-tensor-contiguous.en
 reference/torch-backward.en
+reference/torch-tensor-item.en
+reference/torch-tensor-numpy.en
+reference/torch-tensor-to.en
+reference/torch-tensor-cpu.en
+reference/torch-tensor-clone.en
+reference/torch-tensor-detach.en
+reference/torch-tensor-requires-grad.en
+reference/torch-tensor-retain-grad.en
 ```
 -->
 
