@@ -2219,7 +2219,8 @@ def _install_module_methods(nn, registry=None):
     recurse.
     """
     registry = registry_for(jt, registry)
-    M = nn.Module
+    _nn_dict = vars(nn)
+    M = _nn_dict.get("Module")
     _bind_canonical = getattr(jt.core, "_bind_canonical_torch_frontend", None)
     if _bind_canonical is not None:
         import inspect
@@ -2227,9 +2228,12 @@ def _install_module_methods(nn, registry=None):
         from ...tensor_object_state import TensorObjectState
         from ....transaction import active_transaction
         _cuda_api_dict = vars(_cuda_api)
-        _nn_dict = vars(nn)
+        _frontend_tensor_type = (
+            inspect.getattr_static(M, "_frontend_tensor_type", None)
+            if isinstance(M, type) else None
+        )
         _prev_canonical = _bind_canonical(
-            inspect.getattr_static(M, "_frontend_tensor_type", None),
+            _frontend_tensor_type,
             _nn_dict.get("Parameter"),
             _nn_dict.get("Buffer"),
             _cuda_api_dict.get("_api_c_mod__disabled_torch_function_impl"),
@@ -2247,6 +2251,8 @@ def _install_module_methods(nn, registry=None):
                 _tx.record_undo(
                     lambda prev=_prev_canonical[:6], bind=_bind_canonical: bind(*prev)
                 )
+    if M is None:
+        M = nn.Module
     if getattr(jt.compiler, 'has_rocm', False):
         from ...context import get_install_context
         from ...grad import _bind_rocm_clip_l2

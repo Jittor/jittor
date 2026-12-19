@@ -1154,3 +1154,64 @@ def test_torch_rocm_cuda_rng_state_fork_rng_and_checkpoint():
     np.testing.assert_allclose(x.grad.cpu().numpy(), forward_outputs[0] * 3.0, rtol=0, atol=0)
     actual_post_bwd = torch.rand(17, device='cuda').cpu().numpy().copy()
     np.testing.assert_array_equal(actual_post_bwd, expected_post_bwd)
+
+
+def test_rocm_fused_clip_grad_l2_rejects_dispatch_overrides_and_subclasses():
+    """Fused ROCm clip_grad_l2 enforces canonical type, dispatch-hook, and state guards."""
+    if not jt.compiler.has_rocm or not torch.cuda.is_available():
+        pytest.skip('requires a real ROCm device')
+    from jittor.backends.rocm.kernels.grad_ops import _clip_l2_source
+    from jittor.compat.torch.tensor_object_state import TensorObjectState
+
+    g1 = torch.tensor([3.0, 0.0], device='cuda', dtype=torch.float32).sync()
+    g2 = torch.tensor([0.0, 4.0], device='cuda', dtype=torch.float32).sync()
+    src = _clip_l2_source(2)
+
+    # Positive check: canonical plain tensors are admitted.
+    ok_norm = jt.core._try_rocm_clip_grad_l2([g1, g2], torch.Tensor, 10.0, src)
+    assert ok_norm is not None
+    assert float(ok_norm.cpu().item()) == pytest.approx(5.0)
+
+    # Substituted Tensor subclass (even copying _frontend_backend) must be declined.
+    class _FakeTensor(torch.Tensor):
+        _frontend_backend = jt
+
+    s1 = g1.as_subclass(_FakeTensor)
+    s2 = g2.as_subclass(_FakeTensor)
+    assert jt.core._try_rocm_clip_grad_l2([s1, s2], _FakeTensor, 10.0, src) is None
+
+    # Class-level dispatch hooks (including __torch_function__) must be declined.
+    orig_tf = torch.Tensor.__dict__.get('__torch_function__')
+    torch.Tensor.__torch_function__ = classmethod(lambda cls, func, types, args=(), kwargs=None: NotImplemented)
+    try:
+        assert jt.core._try_rocm_clip_grad_l2([g1, g2], torch.Tensor, 10.0, src) is None
+    finally:
+        if orig_tf is not None:
+            torch.Tensor.__torch_function__ = orig_tf
+        else:
+            delattr(torch.Tensor, '__torch_function__')
+
+    for attr in ('__torch_dispatch__', '_jt_op_dispatch', '_torch_wrapper_meta'):
+        setattr(torch.Tensor, attr, staticmethod(lambda *a, **k: None))
+        try:
+            assert jt.core._try_rocm_clip_grad_l2([g1, g2], torch.Tensor, 10.0, src) is None
+        finally:
+            delattr(torch.Tensor, attr)
+
+    # Instance-level dispatch markers must be declined.
+    for attr in ('__torch_function__', '__torch_dispatch__', '_jt_op_dispatch', '_torch_wrapper_meta'):
+        g1.__dict__[attr] = True
+        try:
+            assert jt.core._try_rocm_clip_grad_l2([g1, g2], torch.Tensor, 10.0, src) is None
+        finally:
+            g1.__dict__.pop(attr, None)
+
+    # Swapped TensorObjectState C slot descriptor must be declined.
+    g1._jittor_torch_force_cpu = True
+    orig_fc = TensorObjectState.force_cpu
+    try:
+        TensorObjectState.force_cpu = TensorObjectState.force_cuda
+        assert jt.core._try_rocm_clip_grad_l2([g1, g2], torch.Tensor, 10.0, src) is None
+    finally:
+        TensorObjectState.force_cpu = orig_fc
+        g1._jittor_torch_force_cpu = False

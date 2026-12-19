@@ -1100,6 +1100,26 @@ def test_empty_like_and_zeros_like_honor_delegate_replacement_and_subclasses(mon
     assert not _factories._is_stock_constructor_partial("zeros_like", extra_arg_partial)
     assert not _factories._is_stock_constructor_partial("zeros_like", wrong_flag_partial)
 
+    # arange / tril / triu shortcuts must also respect replaced delegates.
+    extra_calls = []
+
+    def _wrap_delegate(tag, orig):
+        def _fn(*a, **kw):
+            extra_calls.append(tag)
+            return orig(*a, **kw)
+        return _fn
+
+    monkeypatch.setitem(ctx.state, "factory_implementations", {
+        **impls,
+        "arange": _wrap_delegate("arange", impls["arange"]),
+        "tril": _wrap_delegate("tril", impls["tril"]),
+        "triu": _wrap_delegate("triu", impls["triu"]),
+    })
+    torch.arange(4, device=dev)
+    torch.tril(x)
+    torch.triu(x)
+    assert extra_calls == ["arange", "tril", "triu"]
+
 
 @pytest.mark.parametrize("dev", ["cpu", "cuda"])
 def test_graph_replay_buffer_replacement_addition_and_removal_refused(dev):

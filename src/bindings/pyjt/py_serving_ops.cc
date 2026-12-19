@@ -223,16 +223,44 @@ PyObject* try_rocm_clip_grad_l2(PyObject* grads, PyObject* tensor_type,
     seen.reserve(count);
     int64 longest = 0;
     static auto* update_key = PyUnicode_InternFromString("update");
+    static auto* wrapper_key = PyUnicode_InternFromString("_torch_wrapper_meta");
+    static auto* jtd_key = PyUnicode_InternFromString("_jt_op_dispatch");
+    static auto* tf_key = PyUnicode_InternFromString("__torch_function__");
+    static auto* td_key = PyUnicode_InternFromString("__torch_dispatch__");
+    static auto* scalar_0d_key = PyUnicode_InternFromString("_torch_0d");
     static auto* data_owner_key = PyUnicode_InternFromString("_torch_data_owner");
     static auto* force_cpu_key = PyUnicode_InternFromString("_jittor_torch_force_cpu");
     static auto* object_state_key = PyUnicode_InternFromString("_torch_object_state");
-    if (!update_key || !data_owner_key || !force_cpu_key || !object_state_key) return nullptr;
+    if (!update_key || !wrapper_key || !jtd_key || !tf_key || !td_key
+            || !scalar_0d_key || !data_owner_key || !force_cpu_key || !object_state_key)
+        return nullptr;
     const auto* update = _PyType_Lookup(&PyjtVarHolder.ht_type, update_key);
+    auto is_canonical_clip_type = [&](PyTypeObject* tp) -> bool {
+        if (!tp || !is_canonical_plain_torch_type(tp, /*allow_param_and_buffer=*/false))
+            return false;
+        if (tp == &PyjtVarHolder.ht_type) return true;
+        if (tp->tp_getattro != PyObject_GenericGetAttr
+                || _PyType_Lookup(tp, update_key) != update
+                || !is_canonical_disabled_torch_function(tp))
+            return false;
+        for (PyObject* hook_key : {wrapper_key, jtd_key, td_key}) {
+            auto* hook = _PyType_Lookup(tp, hook_key);
+            if (hook && hook != Py_None) return false;
+        }
+        return true;
+    };
+    auto has_blocking_instance_marker = [&](PyObject* dict) -> bool {
+        if (PyDict_GetItem(dict, update_key)) return true;
+        for (PyObject* marker_key : {wrapper_key, jtd_key, tf_key, td_key,
+                                     scalar_0d_key, data_owner_key, force_cpu_key}) {
+            auto* attr = PyDict_GetItem(dict, marker_key);
+            if (attr && attr != Py_None && attr != Py_False) return true;
+        }
+        return false;
+    };
+    if (!PyType_Check(tensor_type)) Py_RETURN_NONE;
     auto* type = reinterpret_cast<PyTypeObject*>(tensor_type);
-    if ((PyObject*)type != (PyObject*)&PyjtVarHolder.ht_type
-            && (!PyType_Check(tensor_type) || !PyType_IsSubtype(type, &PyjtVarHolder.ht_type)
-                || type->tp_getattro != PyObject_GenericGetAttr
-                || _PyType_Lookup(type, update_key) != update)) Py_RETURN_NONE;
+    if (!is_canonical_clip_type(type)) Py_RETURN_NONE;
     vector<PyObjHolder> snapshot(count);
     vector<VarPtr> pinned_vars;
     pinned_vars.reserve(count);
@@ -245,9 +273,7 @@ PyObject* try_rocm_clip_grad_l2(PyObject* grads, PyObject* tensor_type,
         snapshot[i].obj = obj;
         auto** attrs = _PyObject_GetDictPtr(obj);
         if (attrs && *attrs) {
-            if (PyDict_GetItem(*attrs, update_key)
-                    || PyDict_GetItem(*attrs, data_owner_key)
-                    || PyDict_GetItem(*attrs, force_cpu_key))
+            if (has_blocking_instance_marker(*attrs))
                 Py_RETURN_NONE;
             if (auto* raw_state = PyDict_GetItem(*attrs, object_state_key);
                     raw_state && raw_state != Py_None)
@@ -268,7 +294,7 @@ PyObject* try_rocm_clip_grad_l2(PyObject* grads, PyObject* tensor_type,
             Py_INCREF(raw_state);
             PyObjHolder state_ref;
             state_ref.obj = raw_state;
-            for (const char* field : {"data_owner", "force_cpu"}) {
+            for (const char* field : {"scalar_marker", "data_owner", "force_cpu"}) {
                 PyObject* attr = PyObject_GetAttrString(state_ref.obj, field);
                 if (!attr) {
                     if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
@@ -291,9 +317,7 @@ PyObject* try_rocm_clip_grad_l2(PyObject* grads, PyObject* tensor_type,
         if (cur_requested.explicit_backend && (cur_requested.device.backend != device.backend
                 || cur_requested.device.index != device.index))
             Py_RETURN_NONE;
-        if ((PyObject*)type != (PyObject*)&PyjtVarHolder.ht_type
-                && (type->tp_getattro != PyObject_GenericGetAttr
-                    || _PyType_Lookup(type, update_key) != update))
+        if (!is_canonical_clip_type(type))
             Py_RETURN_NONE;
     }
     for (Py_ssize_t i = 0; i < count; ++i) {
@@ -303,9 +327,7 @@ PyObject* try_rocm_clip_grad_l2(PyObject* grads, PyObject* tensor_type,
                 || !GET_INITED_FLAG(VarHolder, 1, obj))
             Py_RETURN_NONE;
         auto** attrs = _PyObject_GetDictPtr(obj);
-        if (attrs && *attrs && (PyDict_GetItem(*attrs, update_key)
-                || PyDict_GetItem(*attrs, data_owner_key)
-                || PyDict_GetItem(*attrs, force_cpu_key)))
+        if (attrs && *attrs && has_blocking_instance_marker(*attrs))
             Py_RETURN_NONE;
         auto* holder = GET_RAW_PTR(VarHolder, obj);
         Var* value = holder->var;

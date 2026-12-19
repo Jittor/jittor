@@ -9,6 +9,7 @@ Split out of the tensor installer, which it runs as part of.
 """
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._core import var as _native_creation
+from jittor.ops import random as _native_random, shape_ops as _native_shape_ops
 from jittor._runtime.dispatch import backend_op
 
 _BACKEND_SHAPE = backend_op("shape")
@@ -95,11 +96,14 @@ def _native_accepts_dtype(original):
 
 
 _STOCK_FACTORY_SPECS = {
+    "arange": (_native_random.arange, _native_accepts_dtype(_native_random.arange)),
     "empty": (_native_creation.empty, _native_accepts_dtype(_native_creation.empty)),
     "zeros": (_native_creation.zeros, _native_accepts_dtype(_native_creation.zeros)),
     "zeros_like": (_native_creation.zeros_like, _native_accepts_dtype(_native_creation.zeros_like)),
     "ones_like": (_native_creation.ones_like, _native_accepts_dtype(_native_creation.ones_like)),
     "full_like": (_native_creation.full_like, _native_accepts_dtype(_native_creation.full_like)),
+    "tril": (_native_shape_ops.tril, _native_accepts_dtype(_native_shape_ops.tril)),
+    "triu": (_native_shape_ops.triu, _native_accepts_dtype(_native_shape_ops.triu)),
 }
 
 
@@ -411,13 +415,16 @@ def arange(*args, **kwargs):
                     else:
                         idx = getattr(dev, "index", None)
                         dev_id = int(idx) if isinstance(idx, int) else -1
-                    res = _CUDA_EAGER_ARANGE_I64(
-                        start, length, step,
-                        get_install_context(jt).target_namespace.Var,
-                        dev_id,
-                    )
-                    if res is not None:
-                        return res
+                    ctx = get_install_context(jt)
+                    if _is_stock_constructor_partial(
+                            "arange", ctx.state.get("factory_implementations", {}).get("arange")):
+                        res = _CUDA_EAGER_ARANGE_I64(
+                            start, length, step,
+                            ctx.target_namespace.Var,
+                            dev_id,
+                        )
+                        if res is not None:
+                            return res
     # Torch infers int64 for all-integer bounds and the current default
     # floating dtype for any floating bound. Explicit dtype=None has the same
     # inference semantics as omitting dtype, unlike the size factories.
@@ -575,7 +582,11 @@ def tril(*args, **kwargs):
     if args and isinstance(args[0], jt.Var) and not getattr(args[0], "_jittor_torch_meta", False):
         if len(args) <= 2 and (not kwargs or (len(kwargs) == 1 and "diagonal" in kwargs)):
             x = args[0]
-            if x.ndim >= 2:
+            ctx = get_install_context(jt)
+            if (type(x) in (ctx.target_namespace.Var, jt.Var)
+                    and x.ndim >= 2
+                    and _is_stock_constructor_partial(
+                        "tril", ctx.state.get("factory_implementations", {}).get("tril"))):
                 diag = args[1] if len(args) == 2 else kwargs.get("diagonal", 0)
                 res = _BACKEND_SHAPE(x, 0, int(diag), 3)
                 if res is not None:
@@ -587,7 +598,11 @@ def triu(*args, **kwargs):
     if args and isinstance(args[0], jt.Var) and not getattr(args[0], "_jittor_torch_meta", False):
         if len(args) <= 2 and (not kwargs or (len(kwargs) == 1 and "diagonal" in kwargs)):
             x = args[0]
-            if x.ndim >= 2:
+            ctx = get_install_context(jt)
+            if (type(x) in (ctx.target_namespace.Var, jt.Var)
+                    and x.ndim >= 2
+                    and _is_stock_constructor_partial(
+                        "triu", ctx.state.get("factory_implementations", {}).get("triu"))):
                 diag = args[1] if len(args) == 2 else kwargs.get("diagonal", 0)
                 res = _BACKEND_SHAPE(x, 0, int(diag), 2)
                 if res is not None:
