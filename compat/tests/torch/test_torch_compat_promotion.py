@@ -82,8 +82,9 @@ _NPDT = {
 
 
 def mk(name, val=(1, 2, 3)):
-    """A 1-D jittor tensor of the given bare dtype (built so the dtype survives)."""
-    return torch.tensor(np.array(list(val), dtype=_NPDT[name]))
+    """A 1-D jittor tensor of the given bare dtype on the active sweep device."""
+    device = "cuda" if jt.flags.use_cuda else "cpu"
+    return torch.tensor(np.array(list(val), dtype=_NPDT[name]), device=device)
 
 
 class Base(unittest.TestCase):
@@ -195,10 +196,10 @@ class TestResultTypeAPI(Base):
         # scheduler's `alphas_cumprod[t] * latents` turned float16 latents
         # float32 at every sampling step.
         def body(dev):
-            half = torch.tensor([1.0, 2.0], dtype=torch.float16)
-            zero_f32 = torch.tensor(2.0)
-            zero_f64 = torch.tensor(2.0, dtype=torch.float64)
-            zero_i64 = torch.tensor(5)
+            half = torch.tensor([1.0, 2.0], dtype=torch.float16, device=dev)
+            zero_f32 = torch.tensor(2.0, device=dev)
+            zero_f64 = torch.tensor(2.0, dtype=torch.float64, device=dev)
+            zero_i64 = torch.tensor(5, device=dev)
             def rt(a, b):
                 return dtn(torch.result_type(a, b))
 
@@ -206,10 +207,10 @@ class TestResultTypeAPI(Base):
             self.assertEqual(rt(zero_f32, half), "float16", dev)
             self.assertEqual(rt(mk("int32"), zero_i64), "int32", dev)
             self.assertEqual(rt(mk("int32"), zero_f64), "float64", dev)  # higher category joins
-            self.assertEqual(rt(torch.tensor(1, dtype=torch.int32), zero_f64),
+            self.assertEqual(rt(torch.tensor(1, dtype=torch.int32, device=dev), zero_f64),
                              "float64", dev)                             # two 0-dim: plain promotion
-            self.assertEqual(rt(torch.tensor(1, dtype=torch.int32), 7), "int32", dev)
-            self.assertEqual(rt(torch.tensor(1, dtype=torch.int32), 2.5), "float32", dev)
+            self.assertEqual(rt(torch.tensor(1, dtype=torch.int32, device=dev), 7), "int32", dev)
+            self.assertEqual(rt(torch.tensor(1, dtype=torch.int32, device=dev), 2.5), "float32", dev)
             for op in ("__add__", "__sub__", "__mul__", "__truediv__",
                        "__radd__", "__rsub__", "__rmul__", "__rtruediv__"):
                 self.assertEqual(dts(getattr(half, op)(zero_f32)), "float16",
@@ -282,12 +283,12 @@ class TestBinaryOpPromotion(Base):
                 values = np.array([-7, -5, -1, 0, 1, 5, 7],
                                   dtype=_NPDT[dtype])
                 for divisor in (3, -3):
-                    result = torch.tensor(values) % divisor
+                    result = torch.tensor(values, device=dev) % divisor
                     self.ae(result.numpy(), np.mod(values, divisor),
                             f"{dtype} % {divisor} {dev}")
                     self.assertEqual(dts(result), dtype)
             large = np.array([2**40 + 7, -(2**40 + 7)], dtype="int64")
-            self.ae((torch.tensor(large) % 151936).numpy(),
+            self.ae((torch.tensor(large, device=dev) % 151936).numpy(),
                     np.mod(large, 151936), f"large int64 modulo {dev}")
         both_devices(body)
 
@@ -327,7 +328,7 @@ class TestBinaryOpPromotion(Base):
         def body(dev):
             for name in ("float16", "bfloat16"):
                 # numpy has no bfloat16, so not `mk`.
-                t = torch.tensor([1.0, 2.0, 4.0], dtype=getattr(torch, name))
+                t = torch.tensor([1.0, 2.0, 4.0], dtype=getattr(torch, name), device=dev)
                 self.assertEqual(dts(t / 1.0), name, f"{name}/1.0 {dev}")
                 self.assertEqual(dts(t / 2), name, f"{name}/2 {dev}")
                 self.assertEqual(dts(2.0 / t), name, f"2.0/{name} {dev}")
@@ -352,7 +353,7 @@ class TestBinaryOpPromotion(Base):
 
         def body(dev):
             for name in ("float16", "bfloat16", "float32", "float64"):
-                t = torch.tensor(values, dtype=getattr(torch, name))
+                t = torch.tensor(values, dtype=getattr(torch, name), device=dev)
                 for scale in (1.0, 0.28209479177387814, 3.0, -7.5e-3):
                     fast = jt.core._fast_binary(t, scale, 6)
                     self.assertIsNotNone(fast, f"{name} / {scale} {dev}")
@@ -369,9 +370,9 @@ class TestBinaryOpPromotion(Base):
         # in both directions because this side computed float32 / Python-float
         # in float64 "for 1-ulp parity": torch divides in the tensor's dtype
         # (0 of 20000 values follow the float64 route, 12615 differ from it).
-        source = mk("float32", (0.12345679, 1.2345679, 3.25))
         scale = 0.28209479177387814
         with jt.flag_scope(use_cuda=0):
+            source = mk("float32", (0.12345679, 1.2345679, 3.25))
             quotient = (source / scale).numpy()
             reflected = (scale / source).numpy()
 
@@ -394,11 +395,12 @@ class TestBinaryOpPromotion(Base):
             self.ae((a + b).numpy(),
                     np.array([10, 20, 30], "int32").astype("int64")
                     + np.array([1, 2, 3], "int64"), dev)
-            # float promotion keeps the float arithmetic
-            f = mk("float32", (1, 2, 3)); d = mk("float64", (1, 1, 1))
-            r = f + d
-            self.assertEqual(dts(r), "float64", dev)
-            self.ae(r.numpy(), np.array([2.0, 3.0, 4.0], "float64"), dev)
+            # float promotion keeps the float arithmetic (ACL does not execute float64 on NPU)
+            if not (dev == "cuda" and getattr(jt.compiler, "has_acl", 0)):
+                f = mk("float32", (1, 2, 3)); d = mk("float64", (1, 1, 1))
+                r = f + d
+                self.assertEqual(dts(r), "float64", dev)
+                self.ae(r.numpy(), np.array([2.0, 3.0, 4.0], "float64"), dev)
             # int64 * int32 needs int64 range (old jittor overflowed to int32)
             big = (jt.arange(3, dtype="int64") + 1000000)        # [1e6, 1e6+1, 1e6+2]
             m = mk("int32", (1000000, 1000000, 1000000))
@@ -523,11 +525,12 @@ class TestToAndType(Base):
     def test_type_no_arg_returns_name(self):
         # torch.Tensor.type() with no argument returns the torch type-name string.
         def body(dev):
-            self.assertEqual(mk("float32").type(), "torch.FloatTensor", dev)
-            self.assertEqual(mk("int64").type(), "torch.LongTensor", dev)
-            self.assertEqual(mk("int32").type(), "torch.IntTensor", dev)
-            self.assertEqual(mk("uint8").type(), "torch.ByteTensor", dev)
-            self.assertEqual(mk("bool").type(), "torch.BoolTensor", dev)
+            prefix = "torch.cuda." if dev == "cuda" else "torch."
+            self.assertEqual(mk("float32").type(), prefix + "FloatTensor", dev)
+            self.assertEqual(mk("int64").type(), prefix + "LongTensor", dev)
+            self.assertEqual(mk("int32").type(), prefix + "IntTensor", dev)
+            self.assertEqual(mk("uint8").type(), prefix + "ByteTensor", dev)
+            self.assertEqual(mk("bool").type(), prefix + "BoolTensor", dev)
         both_devices(body)
 
 
