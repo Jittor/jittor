@@ -305,15 +305,79 @@ def test_geometric_kl_endpoints(device):
 
 
 @pytest.mark.parametrize("device", _devices())
+def test_geometric_kl_shared_source_endpoint_grad(device):
+    with jt.flag_scope(use_cuda=int(device == "cuda")), _guard(device):
+        p = _to_device(jt.array(0.5), device).start_grad()
+        q = _to_device(jt.array([1., 0.25]), device).start_grad()
+        result = kl_divergence(Geometric(probs=p), Geometric(probs=q))
+        dp, dq = jt.grad(result[1], [p, q])
+        for var in (result, dp, dq):
+            _expect_location(var, device)
+        np.testing.assert_allclose(result.numpy(), [np.inf, math.log(4 / 3)], rtol=1e-6)
+        np.testing.assert_allclose(dp.numpy(), 4 * math.log(1.5), rtol=1e-6)
+        np.testing.assert_allclose(dq.numpy(), [0., -8 / 3], rtol=1e-6)
+
+
+@pytest.mark.parametrize("device", _devices())
+def test_geometric_kl_extreme_source_logits(device):
+    with jt.flag_scope(use_cuda=int(device == "cuda")), _guard(device):
+        p = _to_device(jt.array([-120., -120., -90.], dtype="float32"), device).start_grad()
+        q = _to_device(jt.array([-120., -119., -15.], dtype="float32"), device).start_grad()
+        result = kl_divergence(Geometric(logits=p), Geometric(logits=q))
+        dp, dq = jt.grad(result.sum(), [p, q], retain_graph=True)
+        d2q = jt.grad(dq.sum(), q)
+        for var in (result, dp, dq, d2q):
+            _expect_location(var, device)
+        # For the last pair the KL and both derivatives fit in float32,
+        # but dividing the upstream gradient by softplus(-15) would overflow.
+        cost = math.exp(90) * math.log1p(math.exp(-15))
+        slope = math.exp(75) / (1 + math.exp(-15))
+        np.testing.assert_allclose(result.numpy(), [0., math.e - 2, cost], rtol=1e-6)
+        np.testing.assert_allclose(dp.numpy(), [0., 1 - math.e, -cost], rtol=1e-6)
+        np.testing.assert_allclose(dq.numpy(), [0., math.e - 1, slope], rtol=1e-6)
+        np.testing.assert_allclose(d2q.numpy(), [1., math.e, slope / (1 + math.exp(-15))],
+                                   rtol=1e-6)
+
+        # The first KL exceeds float32 range. Only the second contributes.
+        shared = _to_device(jt.array(-120.), device).start_grad()
+        q = _to_device(jt.array([0., -119.]), device).start_grad()
+        result = kl_divergence(Geometric(logits=shared), Geometric(logits=q))
+        dp, dq = jt.grad(result[1], [shared, q])
+        for var in (result, dp, dq):
+            _expect_location(var, device)
+        np.testing.assert_allclose(result.numpy(), [np.inf, math.e - 2], rtol=1e-6)
+        np.testing.assert_allclose(dp.numpy(), 1 - math.e, rtol=1e-6)
+        np.testing.assert_allclose(dq.numpy(), [0., math.e - 1], rtol=1e-6)
+
+        # Even a large finite positive logit still has nonzero failure probability.
+        z = _to_device(jt.array([-120., 20.]), device).start_grad()
+        point = _to_device(jt.array(1.), device).start_grad()
+        result = kl_divergence(Geometric(logits=z), Geometric(probs=point))
+        dz, dpoint = jt.grad(result.sum(), [z, point])
+        for var in (result, dz, dpoint):
+            _expect_location(var, device)
+        np.testing.assert_array_equal(result.numpy(), [np.inf, np.inf])
+        np.testing.assert_array_equal(dz.numpy(), [0., 0.])
+        np.testing.assert_array_equal(dpoint.numpy(), 0.)
+
+
+@pytest.mark.parametrize("device", _devices())
 def test_geometric_kl_extreme_logits(device):
     with jt.flag_scope(use_cuda=int(device == "cuda")), _guard(device):
-        logits = _to_device(jt.array([-120., 20.], dtype="float32"), device)
-        result = kl_divergence(Geometric(probs=0.5), Geometric(logits=logits))
+        p = _to_device(jt.array([0.5, 0.5]), device).start_grad()
+        logits = _to_device(jt.array([-120., 20.], dtype="float32"), device).start_grad()
+        result = kl_divergence(Geometric(probs=p), Geometric(logits=logits))
+        dp, dz = jt.grad(result.sum(), [p, logits])
         _expect_location(result, device)
+        _expect_location(dp, device)
+        _expect_location(dz, device)
         # At p=0.5 the expected failure count is one.
         expected = [math.log1p(math.exp(z)) + math.log1p(math.exp(-z)) - math.log(4)
                     for z in (-120., 20.)]
         np.testing.assert_allclose(result.numpy(), expected, rtol=1e-6)
+        np.testing.assert_allclose(dp.numpy(), [4 * math.log(2), 4 * (math.log(2) - 20)],
+                                   rtol=1e-6)
+        np.testing.assert_allclose(dz.numpy(), [-1., 1.], atol=1e-6)
 
 
 @pytest.mark.parametrize("device", _devices())
