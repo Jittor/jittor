@@ -92,6 +92,14 @@ class TestDocsStructure(unittest.TestCase):
         self.assertEqual(ast.literal_eval(_assignment(tree, "html_theme")), "sphinx_book_theme")
         sidebars = ast.literal_eval(_assignment(tree, "html_sidebars"))
         self.assertIn("version-switcher.html", sidebars["**"])
+        theme_options = _assignment(tree, "html_theme_options")
+        self.assertIsInstance(theme_options, ast.Dict)
+        option_keys = {
+            ast.literal_eval(key): value
+            for key, value in zip(theme_options.keys, theme_options.values)
+            if isinstance(key, ast.Constant)
+        }
+        self.assertEqual(ast.literal_eval(option_keys["navbar_persistent"]), [])
         self.assertIs(ast.literal_eval(_assignment(tree, "autosummary_generate")), False)
         self.assertIs(ast.literal_eval(_assignment(tree, "nitpicky")), True)
         intersphinx = ast.literal_eval(_assignment(tree, "intersphinx_mapping"))
