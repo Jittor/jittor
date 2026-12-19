@@ -4,6 +4,8 @@
 
 On Linux with CUDA, connect an external kernel to the Jittor graph using `jittor.kernels`. Jittor allocates results from `TensorSpec` and schedules input dependencies and streams. Run each example as a Python file so the compiler can inspect its source.
 
+Start with the [Triton exercise](../../tutorials/triton_bias_relu.en.md) to compare a masked launch with a NumPy reference and check a broadcast bias gradient. You can download the CPU reference separately.
+
 ## Triton addition and backward
 
 When installing from source, replace the final `.` with `".[triton]"` (Triton 3.9.0, Python 3.11–3.15). For 257 elements we launch three programs processing 128 elements each. Only one element in the last program is valid, so mask both loads and stores. `jt.Function.grad` returns a gradient for each input.

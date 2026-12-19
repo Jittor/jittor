@@ -37,19 +37,34 @@ def test_elementwise_reference(name, inputs, expected):
 _REFERENCE = Path(__file__).resolve().parents[2] / "docs/api/reference"
 
 
-@pytest.mark.cpu
+_CUDA_TRITON = "<!-- example-device: cuda-triton -->"
+
+
+def _reference_pages():
+    for path in sorted(_REFERENCE.glob("*.md")):
+        if path.name.endswith(".en.md"):
+            continue
+        cuda = _CUDA_TRITON in path.read_text(encoding="utf-8")
+        marker = pytest.mark.cuda if cuda else pytest.mark.cpu
+        yield pytest.param(path.stem, cuda, marks=marker, id=path.stem)
+
+
 @pytest.mark.manual
-@pytest.mark.parametrize("page", sorted(
-    p.stem for p in _REFERENCE.glob("*.md") if not p.name.endswith(".en.md")
-))
-def test_standalone_api_example(page, tmp_path):
+@pytest.mark.parametrize("page,cuda", _reference_pages())
+def test_standalone_api_example(page, cuda, tmp_path):
     """Use fresh processes: Torch activation changes the current interpreter."""
     def blocks(suffix):
         text = (_REFERENCE / (page + suffix)).read_text(encoding="utf-8")
+        assert (_CUDA_TRITON in text) == cuda
         return re.findall(r"^```python\n(.*?)^```", text, re.MULTILINE | re.DOTALL)
 
     examples = blocks(".md")
     assert examples and examples == blocks(".en.md")
+    if cuda:
+        from _helpers.capability import require_accelerator
+
+        require_accelerator("cuda")
+        pytest.importorskip("triton")
     for index, source in enumerate(examples):
         path = tmp_path / ("example_%d.py" % index)
         path.write_text(source, encoding="utf-8")

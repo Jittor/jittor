@@ -79,6 +79,7 @@ schedule_resume.en
 - [When does Jittor execute an expression?](jit_and_async.en.md)
 - [Build a convolution from meta-operators](meta_op.en.md)
 - [Write a custom operator and its backward pass](custom_op.en.md)
+- [Write a biased ReLU in Triton and check its gradients](triton_bias_relu.en.md) (the CUDA edition also needs Triton)
 
 <!-- sphinx-only
 ```{toctree}
@@ -91,6 +92,7 @@ profiler.en
 jit_and_async.en
 meta_op.en
 custom_op.en
+triton_bias_relu.en
 ```
 -->
 

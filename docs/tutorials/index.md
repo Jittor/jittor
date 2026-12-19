@@ -79,6 +79,7 @@ schedule_resume
 - [JIT、算子融合与异步执行](jit_and_async.md)
 - [元算子：用三个算子拼出卷积](meta_op.md)
 - [自定义算子：从几行源码到完整的 Op](custom_op.md)
+- [用 Triton 写一个带偏置的 ReLU，并验证反向传播](triton_bias_relu.md)（CUDA 版另需 Triton）
 
 <!-- sphinx-only
 ```{toctree}
@@ -91,6 +92,7 @@ profiler
 jit_and_async
 meta_op
 custom_op
+triton_bias_relu
 ```
 -->
 

@@ -4,6 +4,8 @@
 
 在 Linux CUDA 环境中使用 `jittor.kernels`，把外部内核接入 Jittor 计算图。Jittor 根据 `TensorSpec` 创建结果张量，安排输入依赖和执行流。以下两个示例分别保存为 Python 文件运行，编译器需要读取函数源码。
 
+可以先做 [Triton 练习](../../tutorials/triton_bias_relu.md)，用 NumPy 核对尾块掩码和广播偏置的梯度。没有显卡也可以单独下载 CPU 对照版本。
+
 ## Triton：逐元素加法与反向传播
 
 从源码安装时将安装命令末尾的 `.` 换成 `".[triton]"`（Triton 3.9.0，Python 3.11–3.15）。257 个元素需要三个程序实例，每个实例最多处理 128 个元素。最后一块只有一个有效元素，加载和写回都要检查下标。`jt.Function.grad` 返回两个输入各自的梯度。

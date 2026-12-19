@@ -688,6 +688,8 @@ include docs/api/reference/step-lr.en.md
 include docs/api/reference/step-lr.md
 include docs/api/reference/tensor-dataset.en.md
 include docs/api/reference/tensor-dataset.md
+include docs/api/reference/tensor-spec.en.md
+include docs/api/reference/tensor-spec.md
 include docs/api/reference/torch-adam.en.md
 include docs/api/reference/torch-adam.md
 include docs/api/reference/torch-adamw.en.md
@@ -876,6 +878,8 @@ include docs/api/reference/transform-to-tensor.en.md
 include docs/api/reference/transform-to-tensor.md
 include docs/api/reference/transpose.en.md
 include docs/api/reference/transpose.md
+include docs/api/reference/triton-call.en.md
+include docs/api/reference/triton-call.md
 include docs/api/reference/var-contiguous.en.md
 include docs/api/reference/var-contiguous.md
 include docs/api/reference/var-detach.en.md
@@ -1170,6 +1174,8 @@ include docs/tutorials/torch_tensor_layout.en.md
 include docs/tutorials/torch_tensor_layout.md
 include docs/tutorials/transformer.en.md
 include docs/tutorials/transformer.md
+include docs/tutorials/triton_bias_relu.en.md
+include docs/tutorials/triton_bias_relu.md
 include docs/tutorials/vae.en.md
 include docs/tutorials/vae.md
 include docs/tutorials/variable_length_batches.en.md
@@ -1261,6 +1267,8 @@ include examples/notebooks/torch_tensor_layout.en.md
 include examples/notebooks/torch_tensor_layout.md
 include examples/notebooks/transformer.en.md
 include examples/notebooks/transformer.md
+include examples/notebooks/triton_bias_relu.en.md
+include examples/notebooks/triton_bias_relu.md
 include examples/notebooks/vae.en.md
 include examples/notebooks/vae.md
 include examples/notebooks/variable_length_batches.en.md

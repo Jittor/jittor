@@ -66,6 +66,7 @@ PyTorch 不同，不先弄清楚，后面的性能问题会归因到错误的地
 | --- | --- | --- |
 | [元算子](meta_op.md) | 用三个元算子拼出卷积——Jittor 的算子表达方式；**与 `nn.Conv2d` 对拍并看融合后的内核** | 否 |
 | [自定义 C++ 与 CUDA 算子](custom_op.md) | 三条路怎么选；`jt.code` 的内核源码；**为什么反向必须自己写**；双后端写法 | 部分小节需要 |
+| [用 Triton 实现带偏置的 ReLU](triton_bias_relu.md) | 检查分块和掩码，用 NumPy 对照输入与偏置的梯度 | CPU 可做对照，完整内核需要 NVIDIA CUDA 和 Triton 3.9.0 |
 
 ### 四、训练实战
 
