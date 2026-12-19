@@ -65,34 +65,33 @@ VarPtr ReindexReduceOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     if (ns == ns_add)
         return mk_reindex(dout);
     if (ns == ns_multiply) {
-        // Handle zero-valued contributors without 0/0 = NaN: count zeros per
-        // output bin and multiply only nonzero contributors, routing the
-        // single-zero derivative to that zero and zeroing excluded inputs.
         VarPtr zeros = make_number(0, v);
         VarPtr ones = make_number(1, v);
         VarPtr is_zero = make_binary(v, zeros, ns_equal);
-        VarPtr zcount = mk_rr(make_unary(is_zero, ns_int32), ns_add);
-        VarPtr nz_vals = make_ternary(is_zero, ones, v);
-        VarPtr nz_prod = mk_rr(nz_vals, ns_multiply);
-        VarPtr zc_b = mk_reindex(zcount);
-        VarPtr dout_b = mk_reindex(dout);
-        VarPtr nz_prod_b = mk_reindex(nz_prod);
         VarPtr safe_v = make_ternary(is_zero, ones, v);
-        VarPtr other = make_binary(nz_prod_b, safe_v, ns_divide);
-        VarPtr other_at_zero = nz_prod_b;
-        if (v->dtype().is_complex()) {
+        VarPtr nz_prod = mk_reindex(mk_rr(safe_v, ns_multiply));
+        VarPtr other_product = make_binary(nz_prod, safe_v, ns_divide);
+
+        // Count zeros among the *other* factors in each bin. A zero contributes
+        // 1 + v so the same sum also carries its derivative, without another
+        // reduction. Subtracting the local contribution excludes self-terms.
+        VarPtr hit = make_ternary(is_zero, make_binary(ones, v, ns_add), zeros);
+        VarPtr count = mk_reindex(mk_rr(hit, ns_add));
+        VarPtr other_zeros = make_binary(count, hit, ns_subtract);
+
+        // With one other zero, subtracting 1 recovers that factor (value
+        // zero, slope one). Two or more leave no first or second derivative.
+        VarPtr no_zero = make_binary(other_zeros, zeros, ns_equal);
+        VarPtr single = make_binary(other_zeros, ones, ns_equal);
+        VarPtr factor = make_binary(other_zeros, ones, ns_subtract);
+        VarPtr one_zero = make_binary(other_product, factor, ns_multiply);
+        // An overflowing nonzero product can make 0 * inf NaN. Only keep
+        // the differentiable zero when it actually evaluates to zero.
+        VarPtr valid = make_binary(single, make_binary(one_zero, zeros, ns_equal), ns_logical_and);
+        VarPtr other = make_ternary(no_zero, other_product, make_ternary(valid, one_zero, zeros));
+        if (v->dtype().is_complex())
             other = make_unary(other, ns_conj);
-            other_at_zero = make_unary(other_at_zero, ns_conj);
-        }
-        VarPtr no_zero_grad = make_binary(dout_b, other, ns_multiply);
-        VarPtr at_zero_grad = make_binary(dout_b, other_at_zero, ns_multiply);
-        VarPtr zero_i32 = make_number(0, zc_b);
-        VarPtr one_i32 = make_number(1, zc_b);
-        VarPtr zc_is_zero = make_binary(zc_b, zero_i32, ns_equal);
-        VarPtr zc_is_one = make_binary(zc_b, one_i32, ns_equal);
-        VarPtr single_zero_grad = make_ternary(
-            make_binary(zc_is_one, is_zero, ns_logical_and), at_zero_grad, zeros);
-        return make_ternary(zc_is_zero, no_zero_grad, single_zero_grad);
+        return make_binary(mk_reindex(dout), other, ns_multiply);
     }
     if (ns == ns_maximum || ns == ns_minimum) {
         VarPtr zeros = make_number(0, v);

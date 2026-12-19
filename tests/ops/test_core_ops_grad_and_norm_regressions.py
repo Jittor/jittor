@@ -27,11 +27,13 @@ def _assert_resident(device, tensor):
 
 
 @pytest.mark.parametrize("device", _devices())
-def test_18520_log_sigmoid_stable_forward_and_grad(device):
+def test_log_sigmoid_stable_forward_and_grad(device):
     with jt.flag_scope(use_cuda=1 if device == "cuda" else 0), _guard(device):
         x = _to_device(jt.array([-120.0, -100.0, -2.0, 0.0, 100.0], dtype="float32"), device).start_grad()
         y = jt.nn.log_sigmoid(x)
         g = jt.grad(y.sum(), x)
+        gg = jt.grad(g.sum(), x)
+        _assert_resident(device, gg)
         _assert_resident(device, y)
         _assert_resident(device, g)
 
@@ -45,10 +47,11 @@ def test_18520_log_sigmoid_stable_forward_and_grad(device):
         )
         np.testing.assert_allclose(y.numpy(), expected_y, rtol=1e-5, atol=1e-5)
         np.testing.assert_allclose(g.numpy(), expected_g, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(gg.numpy(), -expected_g * (1 - expected_g), atol=1e-6)
 
 
 @pytest.mark.parametrize("device", _devices())
-def test_18520_prelu_zero_point_grad_no_double_count(device):
+def test_prelu_zero_point_grad_no_double_count(device):
     with jt.flag_scope(use_cuda=1 if device == "cuda" else 0), _guard(device):
         for w_val in (1.0, 0.25):
             x = _to_device(jt.array([0.0, 1.0, -1.0], dtype="float32"), device).start_grad()
@@ -62,21 +65,35 @@ def test_18520_prelu_zero_point_grad_no_double_count(device):
 
 
 @pytest.mark.parametrize("device", _devices())
-def test_18520_glu_and_split_dim0_grad_no_uninitialized_memory(device):
+def test_prelu_channel_slopes_at_zero(device):
     with jt.flag_scope(use_cuda=1 if device == "cuda" else 0), _guard(device):
-        x = _to_device(jt.array([[2.0, 4.0], [1.0, 0.0]], dtype="float32"), device).start_grad()
+        x = _to_device(jt.array([[[0., -2.], [0., 3.]]]), device).start_grad()
+        w = _to_device(jt.array([0.25, 0.5]), device).start_grad()
+        gx, gw = jt.grad(jt.nn.prelu(x, w).sum(), [x, w])
+        _assert_resident(device, gx)
+        _assert_resident(device, gw)
+        np.testing.assert_array_equal(gx.numpy(), [[[0.25, 0.25], [0.5, 1.]]])
+        np.testing.assert_array_equal(gw.numpy(), [-2., 0.])
+
+
+@pytest.mark.parametrize("device", _devices())
+@pytest.mark.parametrize("values", [[[2., 4.], [1., 0.]], [[1., -3.], [2., 1.]]])
+def test_glu_dim_zero_gradients(device, values):
+    with jt.flag_scope(use_cuda=1 if device == "cuda" else 0), _guard(device):
+        x = _to_device(jt.array(values, dtype="float32"), device).start_grad()
         y = jt.nn.glu(x, dim=0)
         g = jt.grad(y.sum(), x)
         _assert_resident(device, y)
         _assert_resident(device, g)
-        s1 = 1.0 / (1.0 + math.exp(-1.0))
-        s0 = 0.5
-        expected = np.array(
-            [[s1, s0], [2.0 * s1 * (1.0 - s1), 4.0 * s0 * (1.0 - s0)]],
-            dtype=np.float32,
-        )
-        np.testing.assert_allclose(g.numpy(), expected, rtol=1e-5, atol=1e-5)
+        a, b = np.asarray(values)
+        gate = 1 / (1 + np.exp(-b))
+        np.testing.assert_allclose(y.numpy(), [a * gate], rtol=1e-5)
+        np.testing.assert_allclose(g.numpy(), [gate, a * gate * (1 - gate)], rtol=1e-5)
 
+
+@pytest.mark.parametrize("device", _devices())
+def test_split_unused_chunks_have_zero_gradient(device):
+    with jt.flag_scope(use_cuda=1 if device == "cuda" else 0), _guard(device):
         # Split where only the trailing chunk contributes to loss must zero-fill earlier chunks.
         xs = _to_device(jt.array([[2.0, 4.0], [1.0, 0.0], [3.0, 5.0]], dtype="float32"), device).start_grad()
         _, _, last = jt.split(xs, [1, 1, 1], dim=0)
@@ -86,7 +103,7 @@ def test_18520_glu_and_split_dim0_grad_no_uninitialized_memory(device):
 
 
 @pytest.mark.parametrize("device", _devices())
-def test_18520_hypot_equal_magnitude_tie_grad(device):
+def test_hypot_equal_magnitude_tie_grad(device):
     with jt.flag_scope(use_cuda=1 if device == "cuda" else 0), _guard(device):
         x = _to_device(jt.array([1.0, 2.0, -3.0, 0.0], dtype="float32"), device).start_grad()
         y = _to_device(jt.array([1.0, 1.0, 3.0, 0.0], dtype="float32"), device).start_grad()
@@ -107,7 +124,21 @@ def test_18520_hypot_equal_magnitude_tie_grad(device):
 
 
 @pytest.mark.parametrize("device", _devices())
-def test_18520_var_prod_second_derivative_zero_counts(device):
+def test_hypot_broadcast_ties_accumulate_signed_gradients(device):
+    with jt.flag_scope(use_cuda=1 if device == "cuda" else 0), _guard(device):
+        x = _to_device(jt.array([[3.], [-3.]]), device).start_grad()
+        y = _to_device(jt.array([3., -3.]), device).start_grad()
+        gx, gy = jt.grad(jt.hypot(x, y).sum(), [x, y])
+        _assert_resident(device, gx)
+        _assert_resident(device, gy)
+        expected = np.array([math.sqrt(2.), -math.sqrt(2.)])
+        np.testing.assert_allclose(gx.numpy(), expected[:, None], rtol=1e-6)
+        np.testing.assert_allclose(gy.numpy(), expected, rtol=1e-6)
+
+
+@pytest.mark.parametrize("device", _devices())
+@pytest.mark.parametrize("reduction", ["prod", "reindex_reduce"])
+def test_product_second_derivative_zero_counts(device, reduction):
     with jt.flag_scope(use_cuda=1 if device == "cuda" else 0), _guard(device):
         v = _to_device(
             jt.array(
@@ -129,7 +160,11 @@ def test_18520_var_prod_second_derivative_zero_counts(device):
             ),
             device,
         ).start_grad()
-        g = jt.grad(x.prod(-1).sum(), x)
+        if reduction == "prod":
+            product = x.prod(-1)
+        else:
+            product = x.reindex_reduce("multiply", [5], ["i0"])
+        g = jt.grad(product.sum(), x)
         hv = jt.grad((g * v).sum(), x)
         _assert_resident(device, g)
         _assert_resident(device, hv)
@@ -156,6 +191,32 @@ def test_18520_var_prod_second_derivative_zero_counts(device):
         )
         np.testing.assert_allclose(g.numpy(), expected_g, rtol=1e-5, atol=1e-5)
         np.testing.assert_allclose(hv.numpy(), expected_hv, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("device", _devices())
+def test_reindexed_product_mixed_partials_exclude_masked_inputs(device):
+    with jt.flag_scope(use_cuda=1 if device == "cuda" else 0), _guard(device):
+        x = _to_device(jt.array([[0., 2.], [-4., 0.], [3., 0.], [0., 7.]]), device).start_grad()
+        v = _to_device(jt.array([[1., 4.], [2., 5.], [3., 6.], [7., 8.]]), device)
+        weights = _to_device(jt.array([2., -1.]), device)
+        product = x.reindex_reduce("multiply", [2], ["i1"], ["i0 == 3"])
+        g = jt.grad((product * weights).sum(), x)
+        hv = jt.grad((g * v).sum(), x)
+        _assert_resident(device, g)
+        _assert_resident(device, hv)
+        np.testing.assert_array_equal(g.numpy(), [[-24., 0.], [0., 0.], [0., 0.], [0., 0.]])
+        np.testing.assert_array_equal(hv.numpy(), [[-12., 0.], [6., -12.], [-8., -10.], [0., 0.]])
+
+
+@pytest.mark.parametrize("device", _devices())
+def test_reindexed_product_zero_gradients_survive_nonzero_product_overflow(device):
+    with jt.flag_scope(use_cuda=1 if device == "cuda" else 0), _guard(device):
+        values = [[0., 0., 1e30, 1e30], [0., 1., 1e30, 1e30]]
+        x = _to_device(jt.array(values, dtype="float32"), device).start_grad()
+        product = x.reindex_reduce("multiply", [2], ["i0"])
+        g = jt.grad(product.sum(), x)
+        _assert_resident(device, g)
+        np.testing.assert_array_equal(g.numpy(), [[0., 0., 0., 0.], [np.inf, 0., 0., 0.]])
 
 
 @pytest.mark.parametrize("device", _devices())
