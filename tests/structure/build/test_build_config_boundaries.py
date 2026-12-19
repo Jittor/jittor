@@ -261,8 +261,10 @@ def test_nccl_loader_does_not_probe_nvidia_for_non_nvidia_build():
     path = ROOT / "python/jittor/build/compile_extern.py"
     function = next(node for node in ast.parse(path.read_text()).body
                     if isinstance(node, ast.FunctionDef) and node.name == "setup_nccl")
+    # Native ROCm has its own RCCL admission; this fixture exercises the
+    # other non-NVIDIA/non-ROCm configurations which must not load NCCL.
     namespace = {"os": SimpleNamespace(environ={"JT_NCCL_WORLD_SIZE": "2"}),
-                 "has_cuda": True, "is_cuda": False, "has_mpi": True,
+                 "has_cuda": True, "is_cuda": False, "has_rocm": False, "has_mpi": True,
                  "build_env": build_env, "build_flag": build_flag}
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)
     assert namespace["setup_nccl"]() is None

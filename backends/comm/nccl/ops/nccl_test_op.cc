@@ -3,6 +3,7 @@
 // This file is subject to the terms and conditions defined in
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
+#include <vector>
 #include "core/var.h"
 #include "nccl_test_op.h"
 #include "utils/str_utils.h"
@@ -33,22 +34,22 @@ static void test_with_mpi() {
     int localRank = mpi_local_rank;
 
     float *sendbuff, *recvbuff;
-    cudaStream_t s;
-    checkCudaErrors(cudaMalloc(&sendbuff, size * sizeof(float)));
-    checkCudaErrors(cudaMalloc(&recvbuff, size * sizeof(float)));
-    checkCudaErrors(cudaStreamCreate(&s));
+    NcclStream s;
+    checkNcclErrors(JT_NCCL_RUNTIME(Malloc)(&sendbuff, size * sizeof(float)));
+    checkNcclErrors(JT_NCCL_RUNTIME(Malloc)(&recvbuff, size * sizeof(float)));
+    checkNcclErrors(JT_NCCL_RUNTIME(StreamCreate)(&s));
 
     //communicating using NCCL
-    checkCudaErrors(ncclAllReduce((const void*)sendbuff, (void*)recvbuff, size, ncclFloat, ncclSum,
+    checkNcclErrors(ncclAllReduce((const void*)sendbuff, (void*)recvbuff, size, ncclFloat, ncclSum,
         nccl_process_group_comm(), s));
 
     //completing NCCL operation by synchronizing on the CUDA stream
-    checkCudaErrors(cudaStreamSynchronize(s));
+    checkNcclErrors(JT_NCCL_RUNTIME(StreamSynchronize)(s));
 
     //free device buffers
-    checkCudaErrors(cudaFree(sendbuff));
-    checkCudaErrors(cudaFree(recvbuff));
-    checkCudaErrors(cudaStreamDestroy(s));
+    checkNcclErrors(JT_NCCL_RUNTIME(Free)(sendbuff));
+    checkNcclErrors(JT_NCCL_RUNTIME(Free)(recvbuff));
+    checkNcclErrors(JT_NCCL_RUNTIME(StreamDestroy)(s));
 
     LOGi << "MPI rank" << myRank << "Success";
 }
@@ -58,8 +59,8 @@ void NcclTestOp::jit_run() {
     // the host faults ("invalid permissions") rather than writing the value. Copy
     // it across instead -- the test reads this back to confirm the op ran.
     T sentinel = 123;
-    checkCudaErrors(cudaMemcpy(output->ptr<T>(), &sentinel, sizeof(T),
-                               cudaMemcpyHostToDevice));
+    checkNcclErrors(JT_NCCL_RUNTIME(Memcpy)(output->ptr<T>(), &sentinel, sizeof(T),
+                               JT_NCCL_RUNTIME(MemcpyHostToDevice)));
     if (cmd == "test_with_mpi") {
         test_with_mpi();
         return;
@@ -67,63 +68,66 @@ void NcclTestOp::jit_run() {
 
     
     //managing 4 devices
+    int previous_device = 0;
+    checkNcclErrors(JT_NCCL_RUNTIME(GetDevice)(&previous_device));
     int nDev;
-    checkCudaErrors(cudaGetDeviceCount(&nDev));
+    checkNcclErrors(JT_NCCL_RUNTIME(GetDeviceCount)(&nDev));
     nDev = std::min(nDev, 2);
 
-    ncclComm_t comms[nDev];
+    std::vector<ncclComm_t> comms(nDev);
     int size = 32*1024*1024;
     int devs[4] = { 0, 1, 2, 3 };
 
 
     //allocating and initializing device buffers
-    float** sendbuff = (float**)malloc(nDev * sizeof(float*));
-    float** recvbuff = (float**)malloc(nDev * sizeof(float*));
-    cudaStream_t* s = (cudaStream_t*)malloc(sizeof(cudaStream_t)*nDev);
+    std::vector<float*> sendbuff(nDev, nullptr);
+    std::vector<float*> recvbuff(nDev, nullptr);
+    std::vector<NcclStream> s(nDev);
 
 
     for (int i = 0; i < nDev; ++i) {
-        checkCudaErrors(cudaSetDevice(i));
-        checkCudaErrors(cudaMalloc(sendbuff + i, size * sizeof(float)));
-        checkCudaErrors(cudaMalloc(recvbuff + i, size * sizeof(float)));
-        checkCudaErrors(cudaMemset(sendbuff[i], 1, size * sizeof(float)));
-        checkCudaErrors(cudaMemset(recvbuff[i], 0, size * sizeof(float)));
-        checkCudaErrors(cudaStreamCreate(s+i));
+        checkNcclErrors(JT_NCCL_RUNTIME(SetDevice)(i));
+        checkNcclErrors(JT_NCCL_RUNTIME(Malloc)(&sendbuff[i], size * sizeof(float)));
+        checkNcclErrors(JT_NCCL_RUNTIME(Malloc)(&recvbuff[i], size * sizeof(float)));
+        checkNcclErrors(JT_NCCL_RUNTIME(Memset)(sendbuff[i], 1, size * sizeof(float)));
+        checkNcclErrors(JT_NCCL_RUNTIME(Memset)(recvbuff[i], 0, size * sizeof(float)));
+        checkNcclErrors(JT_NCCL_RUNTIME(StreamCreate)(&s[i]));
     }
 
 
     //initializing NCCL
-    checkCudaErrors(ncclCommInitAll(comms, nDev, devs));
+    checkNcclErrors(ncclCommInitAll(comms.data(), nDev, devs));
 
 
     //calling NCCL communication API. Group API is required when using
     //multiple devices per thread
-    checkCudaErrors(ncclGroupStart());
+    checkNcclErrors(ncclGroupStart());
     for (int i = 0; i < nDev; ++i)
-        checkCudaErrors(ncclAllReduce((const void*)sendbuff[i], (void*)recvbuff[i], size, ncclFloat, ncclSum,
+        checkNcclErrors(ncclAllReduce((const void*)sendbuff[i], (void*)recvbuff[i], size, ncclFloat, ncclSum,
     comms[i], s[i]));
-    checkCudaErrors(ncclGroupEnd());
+    checkNcclErrors(ncclGroupEnd());
 
 
     //synchronizing on CUDA streams to wait for completion of NCCL operation
     for (int i = 0; i < nDev; ++i) {
-        checkCudaErrors(cudaSetDevice(i));
-        checkCudaErrors(cudaStreamSynchronize(s[i]));
+        checkNcclErrors(JT_NCCL_RUNTIME(SetDevice)(i));
+        checkNcclErrors(JT_NCCL_RUNTIME(StreamSynchronize)(s[i]));
     }
 
 
-    //free device buffers
+    //free device buffers and streams
     for (int i = 0; i < nDev; ++i) {
-        checkCudaErrors(cudaSetDevice(i));
-        checkCudaErrors(cudaFree(sendbuff[i]));
-        checkCudaErrors(cudaFree(recvbuff[i]));
+        checkNcclErrors(JT_NCCL_RUNTIME(SetDevice)(i));
+        checkNcclErrors(JT_NCCL_RUNTIME(Free)(sendbuff[i]));
+        checkNcclErrors(JT_NCCL_RUNTIME(Free)(recvbuff[i]));
+        checkNcclErrors(JT_NCCL_RUNTIME(StreamDestroy)(s[i]));
     }
 
 
     //finalizing NCCL
-    for(int i = 0; i < nDev; ++i)
-    ncclCommDestroy(comms[i]);
-    checkCudaErrors(cudaSetDevice(0));
+    for (int i = 0; i < nDev; ++i)
+        ncclCommDestroy(comms[i]);
+    checkNcclErrors(JT_NCCL_RUNTIME(SetDevice)(previous_device));
 }
 
 #endif

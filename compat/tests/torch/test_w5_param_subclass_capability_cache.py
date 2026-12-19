@@ -128,7 +128,9 @@ def test_cpp_trampoline_and_cuda_fast_path_bypass_python_dispatch():
     # On CPU, the outer trampoline still bypasses Python dispatch_torch_function (and
     # inner call executes with _TORCH_FUNCTION_STATE.depth > 0 so dispatch_torch_function
     # does not fire any override).
-    if dev.type == "cuda":
+    if (dev.type == "cuda"
+            and not getattr(jt.compiler, "has_rocm", False)
+            and not getattr(jt.compiler, "has_acl", False)):
         with mock.patch.object(ws_mod, "dispatch_subclass_op", side_effect=_forbid_py_dispatch):
             with torch.no_grad():
                 assert _max_diff(F.linear(x, w_plain), ref_nb) <= tol

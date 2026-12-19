@@ -43,6 +43,7 @@ struct GetitemOp : Op {
     void infer_shape() override;
     void run() override;
     bool can_fast_cuda_gather();
+    static bool can_read_broadcast_indices(const Var* x, const VarSlices& slices);
 #ifdef HAS_ACCELERATOR
     static void configure_accelerator_codegen(Codegen& codegen);
 #endif

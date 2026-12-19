@@ -39,9 +39,9 @@ def _repeat_interleave_cpu_source():
     )
 
 
-def _stack_cpu_source(suffix, n, write_lines):
+def _stack_cpu_source(n, write_lines):
     return (f"""
-    const index_t suffix = {suffix};
+    const index_t suffix = (index_t)data["suffix"];
     for (index_t iid=0; iid<in0_shape0; ++iid) {{
         index_t prefix = iid / suffix;
         index_t rem = iid - prefix * suffix;
@@ -653,7 +653,16 @@ Examples::
         shift = shift % size
         if shift < 0:
             shift += size
-        ids[d] = f'(i{d}<{shift}?i{d}+{size-shift}:(i{d}-{shift}))'
+        if shift == 0:
+            continue
+        # Express the index map via runtime xshape{d} so rolling by a fixed
+        # offset (e.g. shifts=-1 in causal LM label alignment) reuses one
+        # compiled kernel across all sequence lengths.
+        if size - shift < shift:
+            k = size - shift
+            ids[d] = f'(i{d}<xshape{d}-{k}?i{d}+{k}:(i{d}-(xshape{d}-{k})))'
+        else:
+            ids[d] = f'(i{d}<{shift}?i{d}+(xshape{d}-{shift}):(i{d}-{shift}))'
     return x.reindex(x.shape, ids)
 
 

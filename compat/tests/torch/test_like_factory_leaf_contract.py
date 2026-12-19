@@ -104,6 +104,30 @@ class TestLikeFactoryLeaves(unittest.TestCase):
                             result.sync()
                             self.assertEqual(result.location(), 'device' if device == 'cuda' else 'cpu')
 
+    def test_dense_default_fills_reuse_frontend_placement(self, device=None):
+        if not hasattr(torch, '_torch_compat_install_context'):
+            self.skipTest('Jittor native-factory placement contract')
+        from unittest.mock import patch
+        from jittor._core import var as native_creation
+
+        device = device or os.environ.get('JITTOR_TEST_DEVICE', 'cpu')
+        with _device_scope(device):
+            reference = torch.ones((2, 3), dtype=torch.float32, device=device,
+                                   requires_grad=True)
+            original = native_creation.device_scope_like
+            for name, value in (('zeros_like', 0.), ('ones_like', 1.)):
+                factory = getattr(torch, name)
+                with patch.object(native_creation, 'device_scope_like', wraps=original) as scoped:
+                    actual = factory(reference)
+                    assert scoped.call_count == 0
+                    override = factory(reference, dtype=torch.float64, device='cpu')
+                    assert scoped.call_count == 1
+                assert type(actual) is type(override) is torch.Tensor
+                assert actual.device == reference.device and actual.dtype == reference.dtype
+                assert override.device.type == 'cpu' and override.dtype == torch.float64
+                assert actual.is_leaf and not actual.requires_grad and reference.requires_grad
+                np.testing.assert_array_equal(actual.cpu().numpy(), np.full((2, 3), value))
+
     def test_replaced_native_like_factory_does_not_freeze_its_returned_input(self, device=None):
         if not hasattr(torch, '_torch_compat_install_context'):
             self.skipTest('Jittor native-factory delegate contract')

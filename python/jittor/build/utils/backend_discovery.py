@@ -29,6 +29,12 @@ class Backend(Protocol):
     def install_extern(self, context: "BuildContext") -> bool: ...
 
 
+class BackendPreLoadCore(Protocol):
+    """Optional runtime setup immediately before the native core is loaded."""
+
+    def pre_load_core(self, context: "BuildContext") -> object: ...
+
+
 class BackendPostProcess(Protocol):
     """Optional hook binding runtime operators after core construction."""
 
@@ -38,8 +44,8 @@ class BackendPostProcess(Protocol):
 def validate_backend_provider(provider: Backend, name: str) -> None:
     """Check all bootstrap entry points before any provider compilation."""
     methods: Tuple[str, ...] = ("configure", "install_extern")
-    if hasattr(provider, "post_process"):
-        methods += ("post_process",)
+    methods += tuple(method for method in ("pre_load_core", "post_process")
+                     if hasattr(provider, method))
     for method in methods:
         callback = getattr(provider, method, None)
         if not callable(callback):

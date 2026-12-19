@@ -871,12 +871,40 @@ def addmm(input, mat1, mat2, *, beta=1, alpha=1):
 
 
 def _mm_impl(input, mat2, out=None):
-    # Keep the existing compatibility boundary: ``out`` is accepted for API
-    # shape compatibility but is not populated by this approximate fallback.
-    from . import (
-        jt,
-    )
-    return jt.matmul(input, mat2)
+    from . import jt
+    if out is None:
+        return jt.matmul(input, mat2)
+    from ...types import _dtype_to_str
+    if not isinstance(out, jt.Var):
+        raise TypeError("mm: out must be a tensor")
+    if input.ndim != 2 or mat2.ndim != 2 or input.shape[1] != mat2.shape[0]:
+        raise RuntimeError("mm: inputs must be compatible matrices")
+    if input.device != mat2.device or out.device != input.device:
+        raise RuntimeError("mm: all tensors must be on the same device")
+    if _dtype_to_str(input.dtype) != _dtype_to_str(mat2.dtype):
+        raise RuntimeError("mm: input dtypes must be the same")
+    if _dtype_to_str(out.dtype) != _dtype_to_str(input.dtype):
+        raise RuntimeError("mm: out dtype must match the inputs")
+    if not jt.flags.no_grad and any(v.requires_grad for v in (input, mat2, out)):
+        raise RuntimeError("mm(): functions with out=... arguments don't support automatic differentiation")
+    target_shape = (int(input.shape[0]), int(mat2.shape[1]))
+    if tuple(int(s) for s in out.shape) != target_shape:
+        base_fn = getattr(out, "_storage_view_base_object", None)
+        root = base_fn() if callable(base_fn) else None
+        is_view = (root is not None and root is not out) or bool(
+            getattr(out, "_has_view_provenance", lambda: False)()
+        )
+        if int(out.numel()) == 0 and not is_view:
+            out.resize_(target_shape)
+        else:
+            # Resizing the storage of arbitrary Tensor aliases is not implemented.
+            # Never silently replace/resize a destination view or broadcast a result.
+            raise RuntimeError("mm: out must have the shape of the result (resizing is not supported)")
+    # copy_ updates the destination's shared storage and returns the identical
+    # holder, including views such as a row slice of a larger output tensor.
+    with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+        result = jt.matmul(input, mat2)
+    return out.copy_(result)
 
 
 def _mm_with_out_dtype(input, mat2, out_dtype, out):

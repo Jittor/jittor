@@ -1,8 +1,10 @@
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include "ops/composite/indexed_storage_write_op.h"
 #include "core/var.h"
 #include "runtime/device.h"
+#include "runtime/graph_capture.h"
 #include "ops/op_register.h"
 #ifdef JIT_cuda
 #include "ops/composite/indexed_storage_write_cuda.h"
@@ -10,11 +12,14 @@
 namespace jittor {
 #ifndef JIT
 DECLARE_RUNTIME_FLAG(bool, no_grad);
+static std::atomic<uint64> next_indexed_storage_mutation_id{1};
 IndexedStorageWriteOp::IndexedStorageWriteOp(Var* storage_root, Var* x, Var* values,
         vector<Var*>&& indices, NanoVector axes)
-    : x(x), values(values), storage_root(storage_root), indices(indices), axes(axes) {
+    : x(x), values(values), storage_root(storage_root), indices(indices), axes(axes),
+      mutation_id(next_indexed_storage_mutation_id.fetch_add(1, std::memory_order_relaxed)) {
     const BackendId x_be = construction_target_backend(x);
-    USER_CHECK(x_be == BackendId::Cuda || x_be == BackendId::Acl) << "Accelerator storage write required";
+    USER_CHECK(x_be == BackendId::Cuda || x_be == BackendId::Rocm || x_be == BackendId::Acl)
+        << "Accelerator storage write required";
     USER_CHECK(runtime_flag_no_grad()) << "indexed storage writes require no_grad";
     USER_CHECK((x->dtype() == ns_float32 || x->dtype() == ns_bfloat16 || x->dtype() == ns_float16)
         && values->dtype() == x->dtype());
@@ -115,13 +120,26 @@ void IndexedStorageWriteOp::jit_run() {
             launch_work = outer * layout.index_rows * (inner / VEC);
         }
     }
-    x->note_storage_mutation();
-    if (x->autograd_alias) ++*x->autograd_alias->version;
+    if (!graph_capture_active()) {
+        x->note_storage_mutation();
+        if (x->autograd_alias) ++*x->autograd_alias->version;
+        if (storage_root && storage_root != x) {
+            storage_root->note_storage_mutation();
+            if (storage_root->autograd_alias
+                    && (!x->autograd_alias
+                        || storage_root->autograd_alias->version != x->autograd_alias->version))
+                ++*storage_root->autograd_alias->version;
+        }
+    } else {
+        graph_record_mutated_storage(mutation_id, x);
+        if (storage_root && storage_root != x)
+            graph_record_mutated_storage(mutation_id, storage_root);
+    }
     if (launch_work) ::jittor::indexed_storage_write_cuda<T><<<std::min<int64>((launch_work+255)/256,4096),256>>>(
         x->ptr<T>(),values->ptr<T>(),layout,device_index_fault());
 }
 #else
-void IndexedStorageWriteOp::jit_run() {USER_ERROR << "CUDA storage write required";}
+void IndexedStorageWriteOp::jit_run() {USER_ERROR << "CUDA or HIP storage write required";}
 #endif
 #endif
 }

@@ -4,7 +4,7 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 import numpy as np
 
 import jittor as jt
-from jittor._runtime.dispatch import backend_op, dispatch_context, try_dispatch
+from jittor._runtime.dispatch import _is_registered, backend_op, dispatch_context, try_dispatch
 from jittor.nn.functional._layout import channels_last_source
 
 from ... import _arg_policy
@@ -68,12 +68,20 @@ def offer_activation(y, build, residual=None, storage=None):
         y.__dict__["_residual_offer"] = _OfferLease(keys)
 
 
-def _fused_activation(x, act):
+def _fused_activation(x, act, *, inplace=False):
     """``act(x)`` from the pass that makes ``x``, if that pass offered it."""
     entry = getattr(x, "__dict__", {}).get("_fuse_activation")
     if entry is not None and entry[0] == x.id and not x.is_finished:
         _RESIDUAL_OFFERS.pop(entry[0], None)
         return entry[1](act)
+    # ROCm's native Linear shortcut returns an ordinary lazy tensor without
+    # Python attributes. Its provider defers the single-consumer check until
+    # execution planning, when subsequent residual uses are visible.
+    if (not inplace and _is_registered("linear_activation")
+            and jt.flags.no_grad and not jt.flags.amp_reg and isinstance(x, jt.Var) and not x.is_finished):
+        fused = try_dispatch("linear_activation", x, act)
+        if fused is not None:
+            return fused
     if not _RESIDUAL_OFFERS or x.is_finished:
         return None
     add, storage = x, False
@@ -146,7 +154,7 @@ def relu(x, inplace=False):
             pass
     # A producer (linear, batch norm, etc.) that can fuse ReLU into its own pass
     # advertises an activation offer on its unexecuted output.
-    fused = _fused_activation(x, "relu")
+    fused = _fused_activation(x, "relu", inplace=inplace)
     if fused is not None:
         return fused
     if _CUDA_EAGER_UNARY is not None:
@@ -565,7 +573,7 @@ def silu(x, inplace=False):     # inplace: accepted for torch/mmcv compat, ignor
     inplace = is_inplace
     # A normalization that can apply the activation in its own last pass
     # (group norm, see `group_norm_cuda.py`) says so on its unexecuted output.
-    fused = _fused_activation(x, "silu")
+    fused = _fused_activation(x, "silu", inplace=inplace)
     if fused is not None:
         return fused
     dtype_name = _jittor_dtype_name(x.dtype)
@@ -602,6 +610,10 @@ def silu(x, inplace=False):     # inplace: accepted for torch/mmcv compat, ignor
                 cse_cap.pure_unary[cse_key] = (x, eager, tuple(eager._saved_storage_version()))
             return eager
     fast = try_dispatch("nn.silu", x, inplace=inplace)
+    if fast is None:
+        # The inference-opmath provider is the default after any user-supplied
+        # SiLU implementation and the normalization-fusion contract above.
+        fast = try_dispatch("nn.silu.inference", x)
     if fast is not None:
         result = fast if inplace else _remember_silu_operand(x, fast)
         if cse_key is not None:

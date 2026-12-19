@@ -64,7 +64,12 @@ def masked_scatter(input, mask, source):
     src_numel = int(source.numel())
     flat_mask = broadcast_mask.reshape(-1)
     if src_numel < mask_numel:
-        selected = int(flat_mask.int32().sum().item())
+        # Broadcasting repeats every source mask element equally. Count on
+        # the original mask, not the expanded tensor: apart from avoiding a
+        # large reduction, this keeps small metadata masks eligible for the
+        # existing storage-version guarded scalar read during capture.
+        repeats = mask_numel // int(mask.numel())
+        selected = int(mask.bool().int32().sum().item()) * repeats
         if selected > src_numel:
             raise RuntimeError(
                 "number of elements of source (%d) < number of ones in mask (%d)"

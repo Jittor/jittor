@@ -58,13 +58,14 @@ DEFINE_FLAG(int, gopt_disable, 0, "Disable graph optimizer.");
 DEFINE_FLAG(int, use_threading, 0, "Allow to use python threading with jittor.");
 
 DEFINE_FLAG(int, exec_called, 0, "exec sync called");
-DEFINE_FLAG(int, async_execution, 1, "Run an auto-flushed inference or training-forward batch on a worker thread while Python keeps building the graph, where admitted by the CUDA or ACL backend policy. ACL requires `backend_fallback=error`. Every executor entry, and so every read of a Var's data, waits for it first. See runtime/async_exec.h. Backward graph construction stays on the calling thread. 0 executes every batch on the calling thread. Without the worker such a flush also has to carry `auto_flush_bytes` of output to be taken; with it, any auto-flush is. On ACL nothing is auto-flushed at all unless the worker takes it (`async_auto_flush_only`): an inline flush there was measured slower at every batch size.");
+DEFINE_FLAG(int, async_execution, 1, "Run an auto-flushed inference or training-forward batch on a worker thread while Python keeps building the graph, where admitted by the CUDA, ROCm, or ACL backend policy. ACL requires `backend_fallback=error`. Every executor entry, and so every read of a Var's data, waits for it first. See runtime/async_exec.h. Backward graph construction stays on the calling thread. 0 executes every batch on the calling thread. Without the worker such a flush also has to carry `auto_flush_bytes` of output to be taken; with it, any auto-flush is. On ACL nothing is auto-flushed at all unless the worker takes it (`async_auto_flush_only`): an inline flush there was measured slower at every batch size.");
 DEFINE_FLAG(int, async_flush_ops, 64, "With `async_execution`, such a graph is also flushed to the worker when a module call returns and this many operators have been created since the last flush (`auto_flush_ops` still applies between). 0 flushes at `auto_flush_ops` only.");
 DECLARE_FLAG(int, async_min_caller_us);
 DECLARE_RUNTIME_FLAG(bool, no_grad);
 DECLARE_FLAG(int, keep_graph);
 DECLARE_FLAG(int, profiler_enable);
 DECLARE_FLAG(int, trace_py_var);
+EXTERN_LIB list<VarPtr> fetcher_to_free;
 
 struct PendingSubmissionScope {
     SubmissionPipeline& pipeline;
@@ -83,11 +84,12 @@ struct PendingSubmissionScope {
 // good (async_exec.cc), and so do the extra flushes it was taken for -- every
 // flush releases the GIL inside the executor, and two threads building one
 // graph is not something the executor serializes. Nor where the worker does
-// not run at all (anywhere but CUDA and ACL, see `may_run_async`): there the
+// not run at all (anywhere but CUDA, ROCm and ACL, see `may_run_async`): there the
 // extra flushes would only cut fusion.
 static bool worker_admits_accelerator() {
     const BackendId accelerator = accelerator_backend_id();
-    if (accelerator != BackendId::Cuda && accelerator != BackendId::Acl) return false;
+    if (accelerator != BackendId::Cuda && accelerator != BackendId::Rocm
+            && accelerator != BackendId::Acl) return false;
     const auto& policy = backend_ops(accelerator).execution;
     if (policy.async_requires_strict_fallback
             && runtime_backend_fallback().policy != "error")
@@ -159,7 +161,7 @@ void Executor::auto_flush() {
         ? 4LL * std::max(auto_flush_ops, async_flush_ops)
         : 2LL * std::max(auto_flush_ops, async_flush_ops);
     if (deferrable && worker_admits_grad() && !keep_graph && lazy_execution
-            && (accel == BackendId::Cuda || accel == BackendId::Acl)
+            && (accel == BackendId::Cuda || accel == BackendId::Acl || accel == BackendId::Rocm)
             && async_exec_inflight.load(std::memory_order_acquire)
             && Op::number_of_created_ops - pipeline.last_run_ops < inflight_limit)
         return;
@@ -239,7 +241,7 @@ void Executor::flush_at_module_boundary() {
         // matmul or conv can hand it off. Per-op auto_flush still re-arms
         // empty scans; module boundaries must not pretend such a scan ran.
         const BackendId accel = accelerator_backend_id();
-        if (exec_called == calls && (accel == BackendId::Cuda || accel == BackendId::Acl))
+        if (exec_called == calls && (accel == BackendId::Cuda || accel == BackendId::Acl || accel == BackendId::Rocm))
             pipeline.last_run_ops = previous;
     }
 }
@@ -809,8 +811,8 @@ shared_ptr<BatchState> acquire_batch_state() {
 // allocator, whose delayed frees go back in the order their stream callbacks
 // fire -- an order that only holds while every free is on one stream.
 static bool may_run_async(const ExecPlan& plan) {
-    // Admit batches on CUDA and ACL once every op executes natively on the
-    // accelerator (`op_may_fallback` rejects any plan with a host fallback).
+    // Admit batches on CUDA, ROCm, and ACL once every op executes natively on
+    // the accelerator (`op_may_fallback` rejects any plan with a host fallback).
     // Backends that still require strict fallback policy opt in via
     // `async_requires_strict_fallback`. The worker needs no device binding of
     // its own; `BackendOps::set_device` says why. `use_cuda` alone is set on
@@ -870,9 +872,11 @@ void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync,
     // submit (even with `weak_sync=true`, `top_weak_sync` computes max_id=0
     // when every requested root is already finished and adds nothing).
     // Keep the worker wait and entry lock above, but do not plan an empty
-    // batch or reset the pending-operator budget. Device syncs, kept graphs
-    // and failures must still take their ordinary execution path.
-    if (!device_sync && !may_defer && !keep_graph
+    // batch or reset the pending-operator budget. A keep_graph=2 replay also
+    // synchronizes its already-materialized copy buffers while staging inputs
+    // and results; those roots have no kept work to re-execute.
+    if (!device_sync && !may_defer
+            && (!keep_graph || (keep_graph == 2 && !weak_sync && fetcher_to_free.empty()))
             && !graph_capture_active() && !vars.empty()
             && std::all_of(vars.begin(), vars.end(), [](Var* v) {
                 return v->is_finished() && !v->flag(VarFlags::_kept)

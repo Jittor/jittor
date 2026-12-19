@@ -6,9 +6,6 @@
 #include "nccl_send_op.h"
 #include "utils/str_utils.h"
 
-#include <nccl.h>
-#include <cuda_runtime.h>
-#include "helper_cuda.h"
 #include "nccl_wrapper.h"
 #include "ops/op_register.h"
 namespace jittor {
@@ -49,7 +46,7 @@ void NcclSendOp::jit_run() {
     // nccl_wrapper.cc (see runtime/collective_dtype.h).
     auto* __restrict__ xp = x->ptr<Tx>();
     auto stream = nccl_stream_begin();
-    checkCudaErrors(ncclSend(
+    checkNcclErrors(ncclSend(
         xp, (size_t)x->num, nccl_dtype(x->dtype()), peer,
         nccl_process_group_comm(group_id), stream));
     nccl_stream_end(x);

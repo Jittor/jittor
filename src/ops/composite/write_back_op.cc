@@ -77,8 +77,13 @@ void WriteBackOp::jit_run() {
     launch.count = 0;
     int blocks = 0;
     int device = 0, sms = 0;
-    cudaGetDevice(&device);
-    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
+#ifdef IS_ROCM
+    CHECK(hipGetDevice(&device) == hipSuccess);
+    CHECK(hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, device) == hipSuccess);
+#else
+    CHECK(cudaGetDevice(&device) == cudaSuccess);
+    CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) == cudaSuccess);
+#endif
     const int grid = std::max(sms, 1) * 8;
     auto flush = [&]() {
         if (!launch.count) return;
@@ -112,8 +117,13 @@ void WriteBackOp::jit_run() {
                 auto* alloc = written[i]->allocator;
                 size_t aid = 0;
                 void* tmp = alloc->alloc(bytes, aid);
+#ifdef IS_ROCM
+                CHECK(hipMemcpyAsync(tmp, src_ptr, bytes, hipMemcpyDeviceToDevice, hipStreamPerThread) == hipSuccess);
+                CHECK(hipMemcpyAsync(dst_ptr, tmp, bytes, hipMemcpyDeviceToDevice, hipStreamPerThread) == hipSuccess);
+#else
                 CHECK(cudaMemcpyAsync(tmp, src_ptr, bytes, cudaMemcpyDeviceToDevice, 0) == cudaSuccess);
                 CHECK(cudaMemcpyAsync(dst_ptr, tmp, bytes, cudaMemcpyDeviceToDevice, 0) == cudaSuccess);
+#endif
                 alloc->free(tmp, bytes, aid);
                 continue;
             }

@@ -40,8 +40,8 @@ ArgsortOp::ArgsortOp(Var* x, int dim, bool descending, NanoString dtype, bool st
     dim = this->dim;
     #ifdef HAS_ACCELERATOR
     const auto backend = construction_target_backend(x);
-    USER_CHECK(!stable || backend == BackendId::Cpu || backend == BackendId::Cuda)
-        << "stable argsort is only supported on CPU and CUDA";
+    USER_CHECK(!stable || backend == BackendId::Cpu || backend == BackendId::Cuda || backend == BackendId::Rocm)
+        << "stable argsort is only supported on CPU, CUDA and ROCm";
     if (backend != BackendId::Cpu) {
 #ifdef IS_ACL
         // CANN Sort returns int64 indices. Preserve the requested Jittor

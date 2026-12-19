@@ -12,6 +12,7 @@ struct IndexedStorageWriteOp : Op {
     Var *x, *values, *out, *storage_root;
     vector<Var*> indices;
     NanoVector axes;
+    uint64 mutation_id = 0;
     bool ordered = false;
 
     // @pybind(None)

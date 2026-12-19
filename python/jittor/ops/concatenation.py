@@ -145,9 +145,10 @@ def _concat_direct(arr, dim, dtype):
 #: Inputs `_concat_fused` takes on: one nested select per input boundary.
 _MAX_FUSED_INPUTS = 4
 _MAX_HOST_FUSED_ELEMENTS = 4096
+_MAX_METADATA_FUSED_ELEMENTS = 8192
 
 
-def _concat_fused(arr, dim, dtype):
+def _concat_fused(arr, dim, dtype, *, allow_pending=False):
     """The concatenation as an elementwise select, or None.
 
     Used while a graph is captured for replay (see `concat`).
@@ -186,7 +187,7 @@ def _concat_fused(arr, dim, dtype):
             # Host-prefix replay accepts value-producing operations and views.
             # The direct concat instead starts with scratch storage and writes
             # each slice. Bound extra work when the inputs themselves compute.
-            if not small_host_prefix and not base._producer_is_view():
+            if not (small_host_prefix or allow_pending) and not base._producer_is_view():
                 return None
             sources.append((base, ops[::-1], int(value.shape[dim])))
         out_shape = list(arr[0].shape)
@@ -356,6 +357,16 @@ def _concat(jt, arr, dim):
         dtypes.append(_jittor_dtype_name(value.dtype))
 
     dtype = _merge_dtypes(dtypes)
+    # Keep small integral metadata joins transparent to guarded scalar and
+    # predicate evaluation during step tracing. An opaque CodeOp prevents
+    # proving that a generated attention mask is input-independent.
+    if (jt.flags.keep_graph == 2 and jt.flags.no_grad
+            and _jittor_dtype_name(dtype).startswith(('int', 'uint', 'bool'))
+            and sum(value.numel() for value in arr) <= _MAX_METADATA_FUSED_ELEMENTS
+            and jt.core.dispatch_context(arr)[0] == 'rocm'):
+        fused = _concat_fused(arr, dim, dtype, allow_pending=True)
+        if fused is not None:
+            return fused
     kernel = select_kernel("tensor.concat", arr, dim)
     if kernel is not None:
         inputs = tuple(value if _jittor_dtype_name(value.dtype) == _jittor_dtype_name(dtype) else value.cast(dtype)

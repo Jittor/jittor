@@ -10,6 +10,13 @@ def _cdist_impl(x1, x2, p=2.0, compute_mode=None, **kwargs):
         fused = try_dispatch("tensor.cdist", x1, x2, p=p)
         if fused is not None:
             return fused
+        # The direct inference provider contracts the feature axis inside the
+        # device kernel. Explicit GEMM and differentiable calls retain their owner.
+        if compute_mode in (None, 'donot_use_mm_for_euclid_dist',
+                            'use_mm_for_euclid_dist_if_necessary') and not kwargs:
+            out = try_dispatch('linalg.cdist_l2.inference', x1, x2)
+            if out is not None:
+                return out
     diff = x1.unsqueeze(-2) - x2.unsqueeze(-3)
     if p == 0 or p == float("inf"):
         class BoundaryDistance(jt.Function):

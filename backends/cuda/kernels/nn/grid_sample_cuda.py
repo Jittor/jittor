@@ -1240,10 +1240,11 @@ def _stacked_samples(value, shape):
     levels, points = stacked.shape[-2:]
     if not 2 <= levels <= 4 or not 1 <= points <= 8:
         return None
-    stack_src, _ = _stack_sources(levels, points, None)
+    stack_src, _ = _stack_sources(levels, None)
     same_code = jt.core._pending_cuda_code_is
+    same_data = jt.core._pending_cuda_code_data_eq
     stack = _dense_input(stacked, lambda t: (
-        same_code(t, stack_src, "")
+        (same_code(t, stack_src, "") and same_data(t, "suffix", int(points)))
         or (t._producer_name() == "fast_cat_n"
             and tuple(t.shape) == (batches, channels, queries, levels, points)
             and len(t._inputs()) == levels)

@@ -54,6 +54,10 @@ DECLARE_FLAG(int, keep_graph);
 DECLARE_FLAG(string, nvcc_path);
 #endif
 
+// @pyjt(_bind_rocm_silu_provider)
+PyObject* bind_rocm_silu_provider(PyObject* fallback, PyObject* checks, PyObject* types,
+                                  PyObject* tracing, PyObject* header, PyObject* source);
+
 namespace compat_fast_detail {
 
 // Shared state bound by compat_fast_bind / compat_eager_arithmetic
@@ -89,6 +93,9 @@ PyObject* fast_matmul_dispatch(PyObject* a, PyObject* b, bool is_bmm,
 PyObject* build_lt_linear_inference_shared(PyObject* x, PyObject* weight, PyObject* bias,
                                            PyObject* header, PyObject* source_fn);
 bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj, bool non_blocking = false);
+#if defined(IS_ROCM) && !defined(IS_COREX) && PY_VERSION_HEX >= 0x03090000
+bool try_rocm_fresh_copy(PyObject* dst_obj, PyObject* src_obj);
+#endif
 bool cuda_fast_inplace_arith_impl(
     PyObject* dst_obj, PyObject* other_obj,
     double alpha, bool alpha_is_int, int64_t alpha_i64, int op_code);
@@ -96,6 +103,11 @@ bool concat_selector_unchanged();
 bool getitem_selector_unchanged();
 bool cached_retain_owner(PyTypeObject* type);
 PyObject* make_py_var_typed(PyTypeObject* vh_type, VarPtr&& vp, bool schedule_pending);
+PyObject* try_rocm_join(PyObject** items, Py_ssize_t count, vector<Var*>& vars,
+                        int64 dim, NanoString dtype, bool& direct);
+int rocm_clamp_tensor_admitted(PyObject* self, Var* x);
+PyObject* try_rocm_fast_gelu(PyObject* x, Var* var, NanoString own, bool low);
+bool try_defer_rocm_basic_setitem(PyObject* self, PyObject* value);
 
 inline bool is_var(PyObject* value) {
     return PyObject_TypeCheck(value, &PyjtVarHolder.ht_type);
@@ -224,8 +236,6 @@ inline bool has_blocking_torch_wrapper_state(PyObject* obj) {
     return false;
 }
 
-#if (defined(IS_CUDA) && !defined(IS_COREX)) || defined(IS_ACL)
-
 inline bool is_fast_eager_accel_backend(BackendId b) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
     if (b == BackendId::Cuda) return true;
@@ -235,6 +245,8 @@ inline bool is_fast_eager_accel_backend(BackendId b) {
 #endif
     return false;
 }
+
+#if (defined(IS_CUDA) && !defined(IS_COREX)) || defined(IS_ACL)
 
 inline VarPtr alloc_cuda_var(const NanoVector& shape, NanoString dtype, int dev_id, bool is_scalar = false) {
     VarPtr vp(shape, dtype);

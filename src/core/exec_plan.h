@@ -244,6 +244,9 @@ struct PlanScratch {
     vector<int> gm_head, gm_tail, gm_next;
     vector<int> fuser_seen, fuser_stack, fuser_component, fuser_topo;
     vector<int> fuser_fwd_groups, fuser_bwd_groups, fuser_merged_vals;
+    vector<char> fuser_tree;
+    vector<int> fuser_tree_sinks;
+    vector<pair<int, Var*>> fuser_children;
     // schedule_hold_release
     vector<int> last_use;
     // ExecPlanCache scratch (reused across batches, never retains Node* past planning)

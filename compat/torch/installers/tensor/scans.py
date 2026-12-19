@@ -58,26 +58,42 @@ def cumprod(input, dim=-1, dtype=None, out=None, axis=None, **kwargs):
     target = dtype if dtype is not None else (out.dtype if out is not None else None)
     if dtype is not None and out is not None and dtype != out.dtype:
         raise RuntimeError("cumprod: dtype must match the out tensor dtype")
-    name = _jittor_dtype_name(input.dtype)
-    if target is None and (name == "bool" or name.startswith(("int", "uint"))):
+    input_name = _jittor_dtype_name(input.dtype)
+    if target is None and (input_name == "bool" or input_name.startswith(("int", "uint"))):
         target = "int64"
-    result = input if target is None else input.cast(owner._dtype_to_str(target))
+    target_name = owner._dtype_to_str(target) if target is not None else None
+    result = input if target is None else input.cast(target_name)
     name = _jittor_dtype_name(result.dtype)
     with device_scope_like(input):
         if result.ndim == 0 or result.numel() == 0:
             result = result.clone()
-        elif name == "float64" or name.startswith(("int", "uint")):
-            # Inclusive doubling scan keeps integer products exact, including
-            # wraparound, and keeps double products in the autograd graph.
-            dim %= result.ndim
-            width = int(result.shape[dim])
-            stride = 1
-            while stride < width:
-                prefix = result.narrow(dim, 0, stride)
-                tail = result.narrow(dim, stride, width - stride)
-                earlier = result.narrow(dim, 0, width - stride)
-                result = owner.jt.concat((prefix, earlier * tail), dim=dim)
-                stride *= 2
         else:
-            result = owner._NATIVE_CUMPROD(result, dim)
+            from jittor._runtime.dispatch import select_kernel
+            actual_dim = dim % result.ndim
+            kernel = select_kernel("tensor.cumprod", result, actual_dim)
+            if kernel is not None:
+                # An out-of-range float-to-narrow-integer C++ cast has undefined
+                # behavior. Round toward zero in a wide integer before narrowing;
+                # this also preserves the modular values of explicit uint8/int8
+                # products on GPUs whose fused conversion mishandles overflow.
+                candidate = result
+                if (target_name in ("int8", "uint8", "int16", "uint16", "int32", "uint32")
+                        and input_name in ("float16", "bfloat16", "float32", "float64")):
+                    candidate = input.cast("int64").cast(target_name)
+                dispatched = kernel(candidate, actual_dim)
+                if dispatched is not None:
+                    return owner._assign_out(out, dispatched) if out is not None else dispatched
+            if name == "float64" or name.startswith(("int", "uint")):
+                # Inclusive doubling scan keeps integer products exact, including
+                # wraparound, and keeps double products in the autograd graph.
+                width = int(result.shape[actual_dim])
+                stride = 1
+                while stride < width:
+                    prefix = result.narrow(actual_dim, 0, stride)
+                    tail = result.narrow(actual_dim, stride, width - stride)
+                    earlier = result.narrow(actual_dim, 0, width - stride)
+                    result = owner.jt.concat((prefix, earlier * tail), dim=actual_dim)
+                    stride *= 2
+            else:
+                result = owner._NATIVE_CUMPROD(result, dim)
     return owner._assign_out(out, result) if out is not None else result

@@ -113,6 +113,7 @@ with _lock.lock_scope():
     _publish(globals(), jittor_core.ops, _NATIVE_OP_EXPORTS)
     if hasattr(core, "_wrap_fast_code"):
         code = core._wrap_fast_code(code)
+    _native_code = code  # provider shortcuts must honor replacements of public jt.code
     _core_profiler = core.profiler
     from .build import compile_extern
     # in_mpi / rank / world_size are deliberately NOT imported here. Importing

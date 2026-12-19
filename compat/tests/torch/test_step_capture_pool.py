@@ -213,6 +213,7 @@ def test_graph_pool_pre_capture_trim_and_post_capture_retention():
         # Advance alloc_count past kTrimIdle (16) and flush fast_bin.
         for _ in range(20):
             tmp = torch.empty(1024, dtype=torch.float32, device="cuda")
+            tmp.sync()
             del tmp
         large_seg = torch.empty((36 * 1024 * 1024) // 4, dtype=torch.float32, device="cuda")
         torch.cuda.synchronize()

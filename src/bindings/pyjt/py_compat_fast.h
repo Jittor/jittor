@@ -71,7 +71,8 @@ bool try_publish_fresh_gradients(PyObject* groups, PyObject* gradients,
 // may opt in for a cast when the update is its own temporary, which can be
 // assigned without copying an externally owned RHS. False keeps the store.
 // @pyjt(_try_defer_unaliased_inplace)
-bool try_defer_unaliased_inplace(PyObject* self, PyObject* value, bool fresh_result = false);
+bool try_defer_unaliased_inplace(PyObject* self, PyObject* value, bool fresh_result = false,
+                                 bool fresh_basic_result = false);
 
 // An already allocated, unaliased CUDA destination can be updated by a fresh
 // write_back op. Its reader dependencies preserve snapshots without draining
@@ -86,6 +87,21 @@ bool try_ordered_unaliased_inplace(PyObject* self, PyObject* value);
 // @pyjt(_compat_fast_bind)
 void compat_fast_bind(PyObject* tracing, PyObject* concat_fallback=nullptr,
                       PyObject* selector_state=nullptr, PyObject* getitem_selector_state=nullptr);
+
+// @pyjt(_rocm_join_bind)
+void rocm_join_bind(PyObject* state);
+// @pyjt(_scatter_add_bind)
+void scatter_add_bind(PyObject* bindings, PyObject* types, PyObject* setitem_owner);
+// @pyjt(_jt_scatter_add_update)
+PyObject* jt_scatter_add_update(PyObject* self, PyObject* dim, PyObject* index, PyObject* src);
+void gather_fast_bind(PyObject* bindings, PyObject* getitem_owner);
+PyObject* jt_gather(PyObject* self, PyObject* dim, PyObject* index, PyObject* frontend);
+// @pyjt(_gather_fast_bind)
+void gather_dispatch_bind(PyObject* bindings, PyObject* getitem_owner);
+// @pyjt(_jt_gather)
+PyObject* gather_dispatch(PyObject* self, PyObject* dim, PyObject* index, PyObject* frontend);
+// @pyjt(_clamp_tensor_bind)
+void clamp_tensor_bind(PyObject* bindings, PyObject* types);
 
 // `torch.cat(tensors, dim)` for the common case -- two to 64 non-empty Vars
 // of one dtype, same rank, on the current device -- calls the selected backend
@@ -208,6 +224,14 @@ PyObject* fast_silu(PyObject* x);
 // Match a specified pending CodeOp before forwarding its inputs to a fusion.
 // @pyjt(_pending_cuda_code_is)
 bool pending_cuda_code_is(VarHolder* value, const string& source, const string& header);
+
+// @pyjt(_pending_cuda_code_data_eq)
+bool pending_cuda_code_data_eq(VarHolder* value, const string& key, int64 expected);
+
+// Native HIP device properties query using named hipDeviceProp_t fields and
+// hipDeviceAttribute_t enums (returns None on non-ROCm builds).
+// @pyjt(_rocm_device_properties)
+PyObject* rocm_device_properties(int device);
 
 // Read the host-known numeric value of a pending 1-element ArrayOp (optionally
 // wrapped by clone/broadcast_to/cast) without syncing or recording a host read.
@@ -416,6 +440,21 @@ PyObject* cuda_eager_gather(PyObject* x_obj, int dim, PyObject* idx_obj);
 // @pyjt(_cuda_eager_scatter_inplace)
 PyObject* cuda_eager_scatter_inplace(PyObject* x_obj, int dim, PyObject* idx_obj,
     PyObject* src_obj, bool is_add);
+// Backend-owned HIP launch table; the core never links HIP device code.
+// @pyjt(_bind_rocm_eager_launchers)
+void bind_rocm_eager_launchers(PyObject* capsule);
+// @pyjt(_rocm_eager_gelu)
+PyObject* rocm_eager_gelu(PyObject* input, bool tanh);
+// @pyjt(_rocm_eager_softmax)
+PyObject* rocm_eager_softmax(PyObject* input, int64 dim, bool zero_neg_inf);
+// @pyjt(_rocm_eager_layer_norm)
+PyObject* rocm_eager_layer_norm(PyObject* input, NanoVector normalized, PyObject* weight,
+                                PyObject* bias, double eps);
+// @pyjt(_rocm_eager_gather)
+PyObject* rocm_eager_gather(PyObject* x, int64 dim, PyObject* index);
+// @pyjt(_rocm_eager_scatter_inplace)
+PyObject* rocm_eager_scatter_inplace(PyObject* x, int64 dim, PyObject* index, PyObject* src, bool add);
+
 // Direct eager ACL operator fast paths (no_grad / stop-grad contiguous vars).
 // @pyjt(_acl_eager_index_select)
 PyObject* acl_eager_index_select_py(PyObject* x_obj, int dim, PyObject* idx_obj);

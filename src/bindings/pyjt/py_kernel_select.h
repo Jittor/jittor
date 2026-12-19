@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Python.h>
+#include <initializer_list>
 #include "core/common.h"
 #include "type/nano_string.h"
 
@@ -37,6 +38,10 @@ bool kernel_selects_cublas(const char* op, PyObject* provider, NanoString dtype)
 // take it directly while the live registration still agrees.
 bool kernel_is_sole_cuda_provider(const char* op, PyObject* provider, PyObject* supports);
 
+// As above, but for an explicit backend and operand dtype.
+bool kernel_is_sole_provider(const char* op, const char* backend,
+                             PyObject* provider, PyObject* supports, NanoString dtype);
+
 // Monotonically incremented whenever kernel registrations or native rules
 // change, allowing C++ hot paths to cache dispatch queries without allocations.
 uint64_t kernel_registry_epoch();
@@ -58,6 +63,18 @@ bool kernel_cuda_candidates_subset(const char* op, PyObject* required_impl, PyOb
 
 // Same contract for the ACL candidate list for `op`.
 bool kernel_acl_has_no_candidates(const char* op);
+
+// True iff the candidate list for `op` on `backend` is empty (or `op` is unregistered).
+bool kernel_backend_has_no_candidates(const char* op, const char* backend);
+
+// True iff the candidate list for `op` on `backend` has exactly one unrestricted,
+// unwrapped function registration matching `(module_name, func_name)` (and, when
+// supplied, `supports_func_name` and `expected_dtypes`).
+bool kernel_backend_sole_named_candidate(
+    const char* op, const char* backend,
+    const char* module_name, const char* func_name,
+    const char* supports_func_name = nullptr,
+    std::initializer_list<NanoString> expected_dtypes = {});
 
 // True iff every CUDA candidate for `op` declines under `no_grad` via the
 // native `rms_training` rule (or `op` has no CUDA candidates).

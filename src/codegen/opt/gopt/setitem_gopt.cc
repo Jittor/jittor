@@ -15,6 +15,8 @@
 
 namespace jittor {
 
+DECLARE_FLAG(int, keep_graph);
+
 static auto make_reindex = op_constructor<VarPtr, Var*, NanoVector, vector<string>&&, float64, vector<string>&&, vector<Var*>&&>("reindex");
 
 // add dependency b -> a
@@ -51,6 +53,13 @@ static void share_root_and_offset(Var* v, Var*& root, size_t& offset) {
 static void setitem_inplace(SetitemOp* op) {
     // LOGir << "in setitem_inplace";
     auto input = op->inputs().front();
+    // In a kept graph a finished base (including one produced by constant
+    // folding) is not initialized again. Aliasing a reducing update to that
+    // base would feed each replay the previous result instead of the original
+    // values. ArrayOp staging is also single-use, even when its node is kept.
+    if (keep_graph && op->op != ns_void && (input->is_finished()
+            || (input->input() && input->input()->is_op(op_ids::array()))))
+        return;
     // Reverse-BFS planning visits the tail of a chained slice-write sequence
     // (e.g. per-expert gradients writing slices 0..E-1 into one tensor) before
     // earlier links. Optimize earlier pending SetitemOps in the chain first so

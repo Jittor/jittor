@@ -179,12 +179,17 @@ def _optimizer_state(model, optimizer):
             "param_names": _parameter_names(model, optimizer), "state": {"defaults": defaults}}
 
 
+def _rng_library():
+    return (jt.compile_extern.get_library("curand", load=True)
+            or jt.compile_extern.get_library("hiprand", load=True))
+
+
 def _rng_snapshot():
     jt.sync_all(True)
     result = {"python": random.getstate(), "numpy": np.random.get_state(),
               "cpu": jt.core.rng_state("cpu"), "cuda": []}
     if jt.flags.use_cuda:
-        backend = jt.compile_extern.get_library("curand", load=True)
+        backend = _rng_library()
         result["cuda"] = [(int(backend.curand_generator_seed(device)),
                            int(backend.curand_generator_offset(device)))
                           for device in range(int(jt.get_device_count()))]
@@ -201,7 +206,7 @@ def _restore_rng(state):
     if state["cuda"]:
         if not jt.flags.use_cuda or len(state["cuda"]) != int(jt.get_device_count()):
             raise ValueError("checkpoint CUDA RNG device count/backend mismatch")
-        backend = jt.compile_extern.get_library("curand")
+        backend = _rng_library()
         for device, (seed, offset) in enumerate(state["cuda"]):
             # Earlier checkpoints used the signed seed returned by the legacy
             # int binding. Preserve those bits without accepting overflow.

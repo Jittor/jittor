@@ -6,8 +6,13 @@ import torch
 from _helpers.device_types import instantiate_device_type_tests
 
 
+def _torch_dev(device):
+    return "cuda" if device == "rocm" else device
+
+
 class TestFastInplaceViewsAndStreams:
     def test_materialized_data_alias_shares_storage_without_pending_ops(self, device):
+        device = _torch_dev(device)
         x = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32, device=device, requires_grad=True)
         if hasattr(torch, "_torch_compat_install_context"):
             x.sync()
@@ -20,6 +25,7 @@ class TestFastInplaceViewsAndStreams:
         np.testing.assert_allclose(x.detach().cpu().numpy(), [3.0, 6.0, 9.0, 12.0])
 
     def test_narrow_materialized_slice_and_detached_inplace_writes(self, device):
+        device = _torch_dev(device)
         buf = torch.arange(16, dtype=torch.float32, device=device)
         if hasattr(torch, "_torch_compat_install_context"):
             buf.sync()
@@ -35,6 +41,7 @@ class TestFastInplaceViewsAndStreams:
         np.testing.assert_allclose(buf.cpu().numpy()[8:], np.arange(8, 16, dtype=np.float32) / 2.0)
 
     def test_inplace_add_cross_dtype_and_same16_preserves_pending_readers(self, device):
+        device = _torch_dev(device)
         for dst_dtype, src_dtype in (
             (torch.float32, torch.float32),
             (torch.float32, torch.bfloat16),
@@ -54,6 +61,7 @@ class TestFastInplaceViewsAndStreams:
             np.testing.assert_allclose(base.float().cpu().numpy()[6:], [7.0, 8.0], rtol=1e-2, atol=1e-2)
 
     def test_inplace_mul_python_and_scalar_tensor_and_div(self, device):
+        device = _torch_dev(device)
         for dtype in (torch.float32, torch.bfloat16, torch.float16):
             t = torch.tensor([2.0, 4.0, 6.0, 8.0], dtype=dtype, device=device)
             ptr = t.data_ptr()
@@ -73,6 +81,7 @@ class TestFastInplaceViewsAndStreams:
             np.testing.assert_allclose(t.float().cpu().numpy(), [2.0, 4.0, 6.0, 8.0], rtol=1e-2, atol=1e-2)
 
     def test_empty_zero_chunk_and_materialized_view(self, device):
+        device = _torch_dev(device)
         e = torch.empty(0, dtype=torch.bfloat16, device=device)
         assert tuple(e.shape) == (0,) and e.numel() == 0
         x = torch.arange(8, dtype=torch.float32, device=device)
@@ -89,6 +98,7 @@ class TestFastInplaceViewsAndStreams:
         np.testing.assert_allclose(x.cpu().numpy(), [0, 1, 2, 3, 40, 50, 60, 70])
 
     def test_overlapping_copy_and_cast_copy_safety(self, device):
+        device = _torch_dev(device)
         buf = torch.arange(8, dtype=torch.float32, device=device)
         # Disjoint same-storage slice copy updates in place.
         buf[4:8].copy_(buf[0:4])
@@ -108,6 +118,7 @@ class TestFastInplaceViewsAndStreams:
         )
 
     def test_vector_norm_grad_and_no_grad_zero_handling(self, device):
+        device = _torch_dev(device)
         z = torch.zeros(4, dtype=torch.float32, device=device, requires_grad=True)
         out = torch.linalg.vector_norm(z, ord=2)
         assert float(out.item()) == 0.0
@@ -121,8 +132,8 @@ class TestFastInplaceViewsAndStreams:
             assert float(torch.linalg.vector_norm(v, ord=2).item()) == pytest.approx(5.0, rel=1e-6)
 
     def test_cuda_stream_record_stream_and_nvtx_depth(self, device):
-        if device != "cuda":
-            pytest.skip("CUDA-only stream and NVTX check")
+        if device not in ("cuda", "rocm"):
+            pytest.skip("CUDA/ROCm stream and NVTX check")
         s_def = torch.cuda.default_stream()
         s_user = torch.cuda.Stream()
         t = torch.ones(16, dtype=torch.float32, device="cuda")
@@ -139,6 +150,7 @@ class TestFastInplaceViewsAndStreams:
         assert torch.cuda.nvtx.range_pop() == d0
 
     def test_narrowing_cast_rounding_preserved_on_copy_and_add(self, device):
+        device = _torch_dev(device)
         vals = np.array([1.0003, 1.0007, 1.0012, 1.0021], dtype=np.float32)
         expected_f16 = vals.astype(np.float16).astype(np.float32)
         x = torch.tensor(vals, dtype=torch.float32, device=device)
@@ -152,14 +164,21 @@ class TestFastInplaceViewsAndStreams:
         np.testing.assert_allclose(dst_add.cpu().numpy(), expected_f16, rtol=0, atol=0)
 
     def test_inplace_mul_broadcast_rank_large_f64_scale_and_self_add(self, device):
+        device = _torch_dev(device)
         t = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32, device=device)
         with pytest.raises(RuntimeError):
             t.mul_(torch.ones((1, 1), dtype=torch.float32, device=device))
 
-        # 1-D float64 promotes float32 * float64 -> float64 before narrowing back to float32.
-        small = torch.tensor([1e-20, 2e-20, 3e-20, 4e-20], dtype=torch.float32, device=device)
-        small.mul_(torch.tensor([1e40], dtype=torch.float64, device=device))
-        np.testing.assert_allclose(small.cpu().numpy(), [1e20, 2e20, 3e20, 4e20], rtol=1e-5)
+        # 1-D float64 promotes float32 * float64 -> float64 before narrowing back to float32
+        # on devices with native IEEE-754 FP64 exponent range.
+        has_native_f64 = bool(
+            (torch.tensor([1e-20], dtype=torch.float64, device=device)
+             * torch.tensor([1e40], dtype=torch.float64, device=device)).isfinite().all().item()
+        )
+        if has_native_f64:
+            small = torch.tensor([1e-20, 2e-20, 3e-20, 4e-20], dtype=torch.float32, device=device)
+            small.mul_(torch.tensor([1e40], dtype=torch.float64, device=device))
+            np.testing.assert_allclose(small.cpu().numpy(), [1e20, 2e20, 3e20, 4e20], rtol=1e-5)
 
         # 0-D float64 scalar tensor narrows to float32 first (PyTorch 0-D scalar promotion rule).
         small_0d = torch.tensor([1e-20, 2e-20, 3e-20, 4e-20], dtype=torch.float32, device=device)
@@ -171,6 +190,7 @@ class TestFastInplaceViewsAndStreams:
         np.testing.assert_allclose(self_add.cpu().numpy(), [3.0, 6.0, 9.0, 12.0])
 
     def test_narrow_high_rank_tensor_falls_back_cleanly(self, device):
+        device = _torch_dev(device)
         t11 = torch.arange(4, dtype=torch.float32, device=device).reshape((4,) + (1,) * 10)
         if hasattr(torch, "_torch_compat_install_context"):
             t11.sync()
@@ -187,6 +207,7 @@ class TestFastInplaceViewsAndStreams:
         assert torch.cuda.current_stream() is default
 
     def test_unmaterialized_multi_consumer_data_alias_propagates_inplace_writes(self, device):
+        device = _torch_dev(device)
         # When `x` is pending and has another consumer `y`, `x.data` cannot share
         # storage and falls back to `TensorObjectState.data_owner`. Fast inplace
         # ops must propagate writes back to `x` without disturbing `y`.
@@ -214,6 +235,7 @@ class TestFastInplaceViewsAndStreams:
             np.testing.assert_allclose(y.detach().cpu().numpy(), [20.0, 20.0, 20.0, 20.0])
 
     def test_sliced_data_alias_propagates_inplace_writes(self, device):
+        device = _torch_dev(device)
         for op_name in ("mul_", "div_", "add_", "copy_"):
             a = torch.tensor([1.0, 3.0, 5.0, 7.0], dtype=torch.float32, device=device)
             x = a + 1.0

@@ -4,8 +4,10 @@
 // This file is subject to the terms and conditions defined in
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
+#include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <thread>
 #include "type/cpu_math.h"
 #include "type/fp16_compute.h"
 #include "core/var.h"
@@ -1056,6 +1058,13 @@ UnaryOp::UnaryOp(Var* x, NanoString op) : x(x) {
         }
     }
     y = create_output(nullptr, dtype);
+    if (!layout_value && ns == ns_cast && x->dtype() == ns_bfloat16 && dtype == ns_float32
+            && x->shape.size() > 0 && x->num >= 262144 && x->is_contiguous()
+            && query_dispatch_context({x}).backend == "cpu") {
+        fast_cpu_bf16_to_fp32 = true;
+        set_type(OpType::other);
+        set_flag(OpFlags::_cuda, 0);
+    }
     y->set_flag(VarFlags::_is_scalar, x->flag(VarFlags::_is_scalar));
     y->set_flag(VarFlags::_is_constant, x->flag(VarFlags::_is_constant));
     if (x->flag(VarFlags::_placement_published))
@@ -1313,11 +1322,46 @@ void UnaryOp::infer_shape() {
 }
 
 void UnaryOp::run() {
+    if (fast_cpu_bf16_to_fp32) {
+        ASSERT(x->is_contiguous() && y->is_contiguous());
+        const int64 n = x->num;
+        if (n <= 0) return;
+        const uint16_t* src = reinterpret_cast<const uint16_t*>(x->mem_ptr);
+        uint32_t* dst = reinterpret_cast<uint32_t*>(y->mem_ptr);
+        const int nthreads = n >= 262144 ? std::min<int>(16, std::max<int>(1, int(n / 131072))) : 1;
+        if (nthreads <= 1) {
+            for (int64 i = 0; i < n; ++i) dst[i] = uint32_t(src[i]) << 16;
+        } else {
+            struct ThreadJoinGuard {
+                vector<std::thread>& threads;
+                ~ThreadJoinGuard() {
+                    for (auto& w : threads)
+                        if (w.joinable()) w.join();
+                }
+            };
+            vector<std::thread> workers;
+            workers.reserve(nthreads - 1);
+            ThreadJoinGuard guard{workers};
+            const int64 chunk = (n + nthreads - 1) / nthreads;
+            for (int t = 1; t < nthreads; ++t) {
+                const int64 start = t * chunk;
+                const int64 end = std::min(n, start + chunk);
+                if (start < end) {
+                    workers.emplace_back([src, dst, start, end]() {
+                        for (int64 i = start; i < end; ++i) dst[i] = uint32_t(src[i]) << 16;
+                    });
+                }
+            }
+            const int64 end0 = std::min(n, chunk);
+            for (int64 i = 0; i < end0; ++i) dst[i] = uint32_t(src[i]) << 16;
+        }
+        return;
+    }
     ASSERT(layout_value && y->mem_ptr == layout_value->mem_ptr);
 }
 
 void UnaryOp::jit_prepare(JK& jk) {
-    if (layout_value) return;
+    if (layout_value || fast_cpu_bf16_to_fp32) return;
     bool strided = !x->is_contiguous();
     jk << "«Tx:" << x->dtype()
         << "«Ty:" << y->dtype()

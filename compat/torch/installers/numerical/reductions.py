@@ -507,7 +507,10 @@ def logsumexp(input, dim, keepdim=False):
             return result.reshape(shape + ((1,) if keepdim else ()))
     if (isinstance(input, jt.Var) and nd >= 1 and len(norm_dims) == 1
             and norm_dims[0] == nd - 1 and input.numel() > 0):
-        from jittor._runtime.dispatch import backend_op
+        from jittor._runtime.dispatch import backend_op, try_dispatch
+        fused = try_dispatch("nn.logsumexp", input, dim=norm_dims[0], keepdim=bool(keepdim))
+        if fused is not None:
+            return fused
         res = backend_op("reduce_ext")(input, 3, 0.0, bool(keepdim))
         if res is not None:
             return res

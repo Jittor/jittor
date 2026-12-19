@@ -41,6 +41,34 @@ class TestArgumentCollection(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cyclic"):
             _query_backend(dispatch_context, cycle)
 
+    def test_flat_backend_query_matches_context_without_dtype_walk(self):
+        from jittor._runtime import dispatch
+        a = jt.zeros((2,), "float32")
+        b = jt.zeros((3,), "int32")
+        expected = dispatch_context(a, b).backend
+        with mock.patch.object(dispatch, "_dispatch_placement", side_effect=AssertionError):
+            self.assertEqual(_query_backend(dispatch_context, a, b), expected)
+
+    def test_optional_kernel_keeps_live_selection_owners(self):
+        from jittor._runtime import dispatch
+        op = "test.optional_live_selection"
+        def default(value):
+            return value + 1
+        wrapped = dispatch.optional_kernel(op, "*")(default)
+        try:
+            self.assertEqual(wrapped(2), 3)
+            with dispatch.override_kernel(op, "*", lambda value: value + 2):
+                self.assertEqual(wrapped(2), 4)
+            with mock.patch.object(dispatch, "select_kernel", return_value=lambda value: 5) as select:
+                self.assertEqual(wrapped(2), 5)
+                select.assert_called_once_with(op, 2)
+            with mock.patch.object(dispatch, "dispatch_context", return_value=dispatch.DispatchContext("cpu", -1, ())) as context:
+                self.assertEqual(wrapped(2), 3)
+                context.assert_called_once_with(2)
+            self.assertEqual(wrapped(2), 3)
+        finally:
+            dispatch.unregister_kernel(op, "*", default)
+
     def test_backend_query_calls_replaced_and_wrapped_dispatchers(self):
         replacement = mock.Mock(return_value=SimpleNamespace(backend="test"))
 

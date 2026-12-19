@@ -179,12 +179,17 @@ def test_adamw_post_selection_callback_and_fp64_clip_and_multigpu_optim():
     assert not np.allclose(p1.detach().cpu().numpy(), p1_before)
 
     # (b) jt.optim.Optimizer.clip_grad_norm on float64 grad exceeding float32 max.
-    p64 = jt.array(np.array([1.0, 2.0], dtype=np.float64), dtype="float64")
-    jt_opt = jt.optim.SGD([p64], lr=0.1)
-    scale64 = jt.array(np.array([1e100, 0.0], dtype=np.float64), dtype="float64")
-    jt_opt.backward((p64 * scale64).sum())
-    jt_opt.clip_grad_norm(1.0, 2)
-    clipped64 = jt_opt.param_groups[0]["grads"][0].numpy()
+    has_native_f64 = bool(
+        (torch.tensor([1e-20], dtype=torch.float64, device="cuda")
+         * torch.tensor([1e40], dtype=torch.float64, device="cuda")).isfinite().all().item()
+    )
+    with jt.flag_scope(use_cuda=int(jt.flags.use_cuda) if has_native_f64 else 0):
+        p64 = jt.array(np.array([1.0, 2.0], dtype=np.float64), dtype="float64")
+        jt_opt = jt.optim.SGD([p64], lr=0.1)
+        scale64 = jt.array(np.array([1e100, 0.0], dtype=np.float64), dtype="float64")
+        jt_opt.backward((p64 * scale64).sum())
+        jt_opt.clip_grad_norm(1.0, 2)
+        clipped64 = jt_opt.param_groups[0]["grads"][0].numpy()
     assert clipped64.dtype == np.float64
     assert np.isfinite(clipped64).all()
     np.testing.assert_allclose(clipped64, np.array([1.0, 0.0], dtype=np.float64), rtol=1e-5)

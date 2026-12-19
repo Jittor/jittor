@@ -36,6 +36,7 @@
 #include "ops/ternary_op.h"
 #include "ops/reduce_op.h"
 #include "runtime/cuda_fast_ops.h"
+#include "runtime/rocm_precompiled_ops.h"
 #include "runtime/submission_pipeline.h"
 #include "runtime/tier0_ops.h"
 #include "mem/allocator.h"
@@ -100,7 +101,7 @@ DECLARE_FLAG(int, trace_py_var);
 DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 DEFINE_FLAG(int, eager_other_op_dispatch, 0,
-    "Directly dispatch ready native CUDA OpType::other ops at Op::init() tail "
+    "Directly dispatch ready native CUDA or ROCm OpType::other ops at Op::init() tail "
     "without building a full BFS/ExecPlan. 0=off (default, preserves full batch "
     "coalescing for micro-op fwbw), 1=opt-in training-safe eager overlap "
     "(keeps Op attached to out->input() so autograd and saved_storage_versions "
@@ -1199,20 +1200,8 @@ struct DeferredGraphWork {
         }
     }
 };
-#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
-enum class PrecompiledKind : uint8_t {
-    None = 0,
-    UnaryFp,
-    Predicate,
-    BitwiseUnary,
-    BinaryFp,
-    Compare,
-    BitwiseBinary,
-    Where,
-    ReduceLastdim,
-    ReduceProd,
-    ReduceStrided,
-};
+#if (defined(IS_CUDA) || defined(IS_ROCM)) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+using PrecompiledKind = RocmPrecompiledKind;
 
 struct PrecompiledDesc {
     PrecompiledKind kind = PrecompiledKind::None;
@@ -1228,9 +1217,16 @@ struct PrecompiledDesc {
     Var* out = nullptr;
 };
 
-static bool match_precompiled_single_cuda_op(Op* op, PrecompiledDesc& d);
+static bool match_precompiled_single_op(Op* op, PrecompiledDesc& d, bool rocm = false);
+#ifdef IS_CUDA
 static bool match_precompiled_cast_reduce_cuda_op(FusedOp& fused_op, PrecompiledDesc& d);
 static void launch_precompiled_single_cuda_op(const PrecompiledDesc& d);
+#endif
+#ifdef IS_ROCM
+static bool match_precompiled_single_rocm_op(Op* op, PrecompiledDesc& d);
+static bool rocm_precompiled_loop_options(const loop_options_t* options);
+static void launch_precompiled_single_rocm_op(const PrecompiledDesc& d, BackendStream stream);
+#endif
 #endif
 
 struct BatchCastCseEntry {
@@ -1381,7 +1377,6 @@ static void cast_cse_record(BatchCastCseEntry* table, int& n, Var* src, Var* out
     }
     table[n++] = {src, src->mem_ptr, src->allocation, out->dtype(), out, out->mem_ptr, out->allocation, out->allocator};
 }
-
 } // namespace
 
 void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
@@ -1801,18 +1796,19 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
             memory_profiler.check();
         trace_op.allocated();
         LOGvvv << "Run" << op << "inputs:" << op->inputs() << "outputs:" << op->outputs();
-        #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+        #if (defined(IS_CUDA) || defined(IS_ROCM)) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
         PrecompiledDesc precompiled_in_plan;
         bool use_precompiled_in_plan = false;
+        #ifdef IS_CUDA
         if (!storage_view && execution_backend == BackendId::Cuda
                 && !V_ON(1) && !trace_py_var && !profiler_enable) {
-            if (!is_fused_op || fused_op.ops.size() == 1) {
+            if (!is_fused_op || (fused_op.ops.size() == 1 && fused_op.streamed_inputs == 0)) {
                 Op* single_cand = is_fused_op ? fused_op.ops[0] : op;
                 if (single_cand && single_cand->type_id() == op_ids::reduce()
                         && !single_cand->flag(OpFlags::_has_gopt)
                         && !single_cand->flag(OpFlags::_no_input_storage)
                         && !single_cand->flag(OpFlags::_manual_device)
-                        && match_precompiled_single_cuda_op(single_cand, precompiled_in_plan)
+                        && match_precompiled_single_op(single_cand, precompiled_in_plan)
                         && precompiled_in_plan.a && precompiled_in_plan.out
                         && precompiled_in_plan.a->mem_ptr && precompiled_in_plan.out->mem_ptr
                         && !precompiled_in_plan.out->flag(VarFlags::_host_resident)
@@ -1834,13 +1830,35 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
             }
         }
         #endif
+        #ifdef IS_ROCM
+        if (!storage_view && execution_backend == BackendId::Rocm
+                && !V_ON(1) && !trace_py_var && !profiler_enable && !profile_memory_enable
+                && !step_trace_active() && !check_graph && !save_mem
+                && (!is_fused_op || (fused_op.ops.size() == 1 && fused_op.streamed_inputs == 0
+                    && rocm_precompiled_loop_options(fused_op.loop_options)))) {
+            Op* single = is_fused_op ? fused_op.ops[0] : op;
+            if (match_precompiled_single_rocm_op(single, precompiled_in_plan)) {
+                auto& d = precompiled_in_plan;
+                use_precompiled_in_plan = d.out->mem_ptr && d.out->allocator
+                    && d.out->allocator->is_cuda() && d.out->allocator->device() == execution_device;
+                for (Var* v : {d.a, d.b, d.c}) {
+                    if (!v) continue;
+                    if (!v->mem_ptr || !v->allocator || !v->allocator->is_cuda()
+                            || v->allocator->device() != execution_device
+                            || v->shares_allocation_with(d.out) || v->mem_ptr == d.out->mem_ptr)
+                        use_precompiled_in_plan = false;
+                }
+            }
+        }
+        #endif
+        #endif
         bool use_cached_fused_kernel = false;
         bool should_store_fused_kernel = false;
         bool use_cached_code_op = false;
         CodeOp* fast_code_op = nullptr;
         const bool uniform_placement = !explicit_tensor_placement_made.load(std::memory_order_relaxed);
         const bool fast_key_allowed = !storage_view && !cast_cse_skip_launch && !cast_cse_single_op
-        #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+        #if (defined(IS_CUDA) || defined(IS_ROCM)) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
             && !use_precompiled_in_plan
         #endif
             && !V_ON(1) && !profiler_enable && trace_py_var < 2;
@@ -1874,7 +1892,7 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
             }
         }
         if (storage_view || cast_cse_skip_launch
-        #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+        #if (defined(IS_CUDA) || defined(IS_ROCM)) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
                 || use_precompiled_in_plan
         #endif
                 || use_cached_fused_kernel || use_cached_code_op
@@ -1979,14 +1997,23 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
         // A storage view shares its allocation above. Transfers, if needed,
         // keep the operation's attribution, but the view itself has no kernel.
         if (!storage_view && !cast_cse_skip_launch) {
-            if (is_cuda)
-                record_active_launch(backend_stream({execution_backend, execution_device}, BackendStreamKind::Compute));
-            else
+            BackendStream compute_stream{};
+            if (is_cuda) {
+                compute_stream = backend_stream({execution_backend, execution_device}, BackendStreamKind::Compute);
+                record_active_launch(compute_stream);
+            } else
                 int_division_by_zero.store(0, std::memory_order_relaxed);
-            #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
-            if (use_precompiled_in_plan)
-                launch_precompiled_single_cuda_op(precompiled_in_plan);
-            else
+            #if (defined(IS_CUDA) || defined(IS_ROCM)) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+            if (use_precompiled_in_plan) {
+                #ifdef IS_ROCM
+                if (execution_backend == BackendId::Rocm)
+                    launch_precompiled_single_rocm_op(precompiled_in_plan, compute_stream);
+                #endif
+                #ifdef IS_CUDA
+                if (execution_backend == BackendId::Cuda)
+                    launch_precompiled_single_cuda_op(precompiled_in_plan);
+                #endif
+            } else
             #endif
             if (use_cached_fused_kernel) {
                 fused_op.context->entry(&fused_op);
@@ -2238,14 +2265,15 @@ void sync_outstanding_accelerator_devices() {
 
 namespace {
 
-#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
-static inline int fast_dtype_id(NanoString dt) {
+#if (defined(IS_CUDA) || defined(IS_ROCM)) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+static inline int fast_dtype_id(NanoString dt, bool rocm) {
     if (dt == ns_float32) return 0;
     if (dt == ns_float16) return 1;
     if (dt == ns_bfloat16) return 2;
     if (dt == ns_int32) return 3;
     if (dt == ns_int64) return 4;
     if (dt == ns_bool) return 5;
+    if (rocm && dt == ns_uint8) return 6;
     return -1;
 }
 
@@ -2318,7 +2346,17 @@ static inline int fast_logical_binary_op_id(NanoString ns) {
     return -1;
 }
 
-static bool match_precompiled_single_cuda_op(Op* op, PrecompiledDesc& d) {
+// Only ROCm's launch ABI carries a scalar-broadcast mask.
+static bool precompiled_input_layout(Var* v, bool rocm, int& mask, int bit) {
+    if (v->is_contiguous()) return true;
+    if (!rocm || v->num <= 0) return false;
+    for (uint i = 0; i < v->shape.size(); ++i)
+        if (v->shape[i] > 1 && v->storage_stride(i) != 0) return false;
+    mask |= bit;
+    return true;
+}
+
+static bool match_precompiled_single_op(Op* op, PrecompiledDesc& d, bool rocm) {
     static const OpId ternary_id = get_op_id("ternary");
     const OpId tid = op->type_id();
     if (tid == op_ids::unary()) {
@@ -2326,8 +2364,8 @@ static bool match_precompiled_single_cuda_op(Op* op, PrecompiledDesc& d) {
         if (uop->layout_value) return false;
         Var* x = uop->x;
         Var* y = uop->y;
-        if (!x->is_contiguous() || y->num != x->num) return false;
-        int dt = fast_dtype_id(x->dtype());
+        if (!precompiled_input_layout(x, rocm, d.extra, 1) || y->num != x->num) return false;
+        int dt = fast_dtype_id(x->dtype(), rocm);
         if (dt < 0) return false;
         if (x->dtype() == y->dtype() && dt <= 2) {
             int fid = fast_unary_op_id(uop->ns);
@@ -2381,11 +2419,12 @@ static bool match_precompiled_single_cuda_op(Op* op, PrecompiledDesc& d) {
         Var* x = bop->x;
         Var* y = bop->y;
         Var* z = bop->z;
-        if (!x->is_contiguous() || !y->is_contiguous()
+        if (!precompiled_input_layout(x, rocm, d.extra, 1)
+                || !precompiled_input_layout(y, rocm, d.extra, 2)
                 || x->num != z->num || y->num != z->num
                 || x->dtype() != y->dtype())
             return false;
-        int dt = fast_dtype_id(x->dtype());
+        int dt = fast_dtype_id(x->dtype(), rocm);
         if (dt < 0) return false;
         if (z->dtype() == x->dtype() && dt <= 2) {
             int fid = fast_binary_fp_op_id(bop->ns);
@@ -2447,8 +2486,12 @@ static bool match_precompiled_single_cuda_op(Op* op, PrecompiledDesc& d) {
         Var* z = top->z;
         if (cond->dtype() != ns_bool || x->dtype() != y->dtype() || y->dtype() != z->dtype())
             return false;
-        if (!cond->is_contiguous() || !x->is_contiguous() || !y->is_contiguous())
+        int mask = 0;
+        if (!precompiled_input_layout(cond, rocm, mask, 1)
+                || !precompiled_input_layout(x, rocm, mask, 2)
+                || !precompiled_input_layout(y, rocm, mask, 4))
             return false;
+        d.inner = mask;
         if (cond->num != z->num || x->num != z->num || y->num != z->num)
             return false;
         int elem_bytes = z->dsize();
@@ -2495,7 +2538,7 @@ static bool match_precompiled_single_cuda_op(Op* op, PrecompiledDesc& d) {
             for (int i = first_red; i <= last_red; ++i) dim_size *= x->shape[i];
             for (int i = last_red + 1; i < rank; ++i) inner *= x->shape[i];
             if (inner > 1) {
-                const int dt = fast_dtype_id(x->dtype());
+                const int dt = fast_dtype_id(x->dtype(), rocm);
                 if (dt >= 0 && dt <= 2 && y->dtype() == x->dtype()
                         && outer * inner == y->num && outer * dim_size * inner == x->num) {
                     int op_code = -1;
@@ -2535,7 +2578,7 @@ static bool match_precompiled_single_cuda_op(Op* op, PrecompiledDesc& d) {
         }
         const int64_t rows = x->num / width;
         if (rows != y->num || rows * width != x->num) return false;
-        const int dt = fast_dtype_id(x->dtype());
+        const int dt = fast_dtype_id(x->dtype(), rocm);
         if (dt < 0) return false;
         if (rop->ns == ns_add) {
             if (dt <= 2 && y->dtype() == x->dtype() && (rows >= 16 || width <= 65536)) {
@@ -2629,6 +2672,44 @@ static bool match_precompiled_single_cuda_op(Op* op, PrecompiledDesc& d) {
     return false;
 }
 
+#ifdef IS_ROCM
+static bool rocm_precompiled_loop_options(const loop_options_t* options) {
+    if (!options || options->empty()) return true;
+    // BinaryOp injects this flag for IEEE comparisons and scalar arithmetic.
+    // The extension already uses strict FP math. Other loop overrides must
+    // still go through the ordinary compiler.
+    return options->size() == 1 && options->count("FLAGS: -O3 ")
+        && options->at("FLAGS: -O3 ") == 1;
+}
+static bool match_precompiled_single_rocm_op(Op* op, PrecompiledDesc& d) {
+    if (!rocm_precompiled_launcher() || !op || op->flag(OpFlags::_has_gopt)
+            || op->flag(OpFlags::_manual_device) || op->flag(OpFlags::_no_input_storage)
+            || op->flag(OpFlags::_must_stay_pending)
+            || !match_precompiled_single_op(op, d, true)) return false;
+    if (d.n <= 0 || !d.out->is_contiguous()
+            || (d.out->loop_options && !rocm_precompiled_loop_options(&d.out->loop_options.data()))
+            || d.out->flag(VarFlags::_host_resident) || d.out->share_src
+            || d.out->storage_offset_bytes) return false;
+    for (Var* v : {d.a, d.b, d.c}) {
+        if (!v) continue;
+        if (v->num <= 0 || v->flag(VarFlags::_host_resident)
+                || v->flag(VarFlags::_execution_failed) || v->flag(VarFlags::_is_swapped)) return false;
+    }
+    // Leave shifts on the existing path (out-of-width counts are backend specific).
+    if (d.kind == PrecompiledKind::BitwiseBinary && d.op_code >= 3 && d.op_code <= 4)
+        return false;
+    return true;
+}
+static void launch_precompiled_single_rocm_op(const PrecompiledDesc& d, BackendStream stream) {
+    for (Var* v : {d.a, d.b, d.c}) if (v) check_backward_storage_read(v);
+    RocmPrecompiledCall call{d.kind, d.op_code, d.dtype_id, d.extra,
+        d.n, d.width, d.inner, d.a->mem_ptr, d.b ? d.b->mem_ptr : nullptr,
+        d.c ? d.c->mem_ptr : nullptr, d.out->mem_ptr};
+    launch_rocm_precompiled(call, stream.handle);
+}
+#endif
+
+#ifdef IS_CUDA
 // Matches the default `amp_reg=0` fp16/bf16 reduction segment
 // `[UnaryOp(cast fp16/bf16 -> fp32), ReduceOp(add|mean, fp32 -> fp32)]`
 // so it executes directly on the vectorized FP32-accumulating (with cold FP64
@@ -2736,7 +2817,6 @@ static bool match_precompiled_cast_reduce_cuda_op(FusedOp& fused_op, Precompiled
     d.out = out_y;
     return true;
 }
-
 static void launch_precompiled_single_cuda_op(const PrecompiledDesc& d) {
     if (d.n <= 0) return;
     switch (d.kind) {
@@ -2800,6 +2880,7 @@ static void launch_precompiled_single_cuda_op(const PrecompiledDesc& d) {
             return;
     }
 }
+#endif // IS_CUDA
 #endif
 
 } // namespace
@@ -2817,10 +2898,14 @@ bool try_run_single_cuda_op_fast(
             || graph_capture_active() || profiler_enable || profile_memory_enable
             || trace_py_var || step_trace_active() || reuse_dying_inputs == 2
             || V_ON(1) || !runtime_use_cuda()
-            || (accel != BackendId::Cuda && accel != BackendId::Acl))
+            || (accel != BackendId::Cuda && accel != BackendId::Acl && accel != BackendId::Rocm))
         return false;
 #if !defined(IS_CUDA)
     if (accel == BackendId::Cuda)
+        return false;
+#endif
+#if !defined(IS_ROCM)
+    if (accel == BackendId::Rocm)
         return false;
 #endif
     if (op->is_finished()
@@ -2887,6 +2972,7 @@ bool try_run_single_cuda_op_fast(
         if (in->size > 0) {
             if (!in->mem_ptr || !in->allocator || !in->allocator->is_cuda())
                 return false;
+            // Accelerator allocators belong to the process's selected backend.
             if (in->allocator->device() != execution_device)
                 return false;
             if (in->device_id >= 0 && in->device_id != execution_device)
@@ -2898,7 +2984,7 @@ bool try_run_single_cuda_op_fast(
 
     enum class FastMode : uint8_t { StorageView, Empty, Precompiled, NativeOther, CachedJitOther };
     FastMode mode = FastMode::StorageView;
-#if defined(IS_CUDA) && !defined(IS_COREX)
+#if (defined(IS_CUDA) || defined(IS_ROCM)) && !defined(IS_COREX)
     PrecompiledDesc precompiled;
 #endif
     using native_fn_t = decltype(op->implementation_on(accel).kernel.native);
@@ -2917,7 +3003,12 @@ bool try_run_single_cuda_op_fast(
     } else if (op->is_op(op_ids::empty()) && op->_outputs.size() == 1) {
         mode = FastMode::Empty;
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    } else if (accel == BackendId::Cuda && match_precompiled_single_cuda_op(op, precompiled)) {
+    } else if (accel == BackendId::Cuda && match_precompiled_single_op(op, precompiled)) {
+        mode = FastMode::Precompiled;
+#endif
+#if defined(IS_ROCM) && !defined(IS_COREX)
+    } else if (accel == BackendId::Rocm && match_precompiled_single_rocm_op(op, precompiled)
+            && !precompiled.out->mem_ptr) {
         mode = FastMode::Precompiled;
 #endif
     } else if (accel == BackendId::Acl && !op->is_op(op_ids::code())
@@ -3032,11 +3123,16 @@ bool try_run_single_cuda_op_fast(
             }
             touched_devices |= 1ull << execution_device;
             exe.last_is_cuda = true;
-            record_active_launch(
-                backend_stream({accel, execution_device}, BackendStreamKind::Compute));
+            const auto compute_stream = backend_stream({accel, execution_device}, BackendStreamKind::Compute);
+            record_active_launch(compute_stream);
             if (mode == FastMode::Precompiled) {
+#if defined(IS_ROCM) && !defined(IS_COREX)
+                if (accel == BackendId::Rocm)
+                    launch_precompiled_single_rocm_op(precompiled, compute_stream);
+#endif
 #if defined(IS_CUDA) && !defined(IS_COREX)
-                launch_precompiled_single_cuda_op(precompiled);
+                if (accel == BackendId::Cuda)
+                    launch_precompiled_single_cuda_op(precompiled);
 #endif
             } else if (mode == FastMode::NativeOther) {
                 native_fn(op);
@@ -3120,18 +3216,67 @@ namespace {
 std::atomic<int64> g_eager_other_dispatch_count{0};
 } // namespace
 
+// A plain, already materialized ROCm tensor with no gradient edge needs
+// only new storage and a same-stream copy. Do not drain pending graphs to
+// make a tensor eligible. In particular, capture must see the normal CopyOp.
+VarPtr try_eager_rocm_clone(Var* value) {
+#if defined(IS_ROCM) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+    if (!runtime_use_cuda() || check_graph || keep_graph || save_mem || use_threading
+            || profiler_enable || profile_memory_enable || trace_py_var || V_ON(1)
+            || graph_capture_active() || state_capture_active() || step_trace_active()
+            || rematerialization_has_recording_owner() || !value->is_finished()
+            || !value->size || !value->mem_ptr || !value->allocator
+            || value->flag(VarFlags::_kept) || value->flag(VarFlags::_execution_failed)
+            || value->flag(VarFlags::_first_order_only) || value->capture_owners
+            || !value->placement.explicit_backend || !value->is_contiguous()
+            || value->storage_offset_bytes
+            || (value->autograd_alias && (value->autograd_alias->inherit_requires_grad
+                                          || value->autograd_alias->custom_backward_view))
+            || (!runtime_flag_no_grad() && !value->is_stop_grad())) return {};
+    const Device device = value->placement.device;
+    if (device.backend != BackendId::Rocm || device.index < 0 || device.index >= 64
+            || device.index != value->device_id || device.index != current_device()) return {};
+    if (async_exec_inflight.load(std::memory_order_acquire) != 0) return {};
+    TryExecutorEntryScope entry;
+    if (!entry.owns || async_exec_inflight.load(std::memory_order_acquire) != 0) return {};
+    auto* allocator = get_regular_allocator(device, false);
+    if (value->allocator != allocator) return {}; // excludes external and graph-pool storage
+    check_backward_storage_read(value);
+    VarPtr out(value->shape, value->dtype());
+    out->storage_strides = value->storage_strides;
+    out->name = value->name;
+    out->placement = value->placement;
+    out->device_id = value->device_id;
+    out->set_stop_grad();
+    CHECK(out->alloc(allocator));
+    uint64 touched = 0;
+    OutstandingDevicesPublishGuard publish{touched};
+    backend_compute_stream_acquire();
+    ComputeHandoffScope compute_handoff{touched};
+    touched = 1ull << device.index;
+    backend_copy_async(out->mem_ptr, device, value->mem_ptr, device, value->size,
+                       backend_stream(device, BackendStreamKind::Compute));
+    out->finish_pending_liveness();
+    return out;
+#else
+    (void)value;
+    return {};
+#endif
+}
+
 int64 eager_other_dispatch_count() {
     return g_eager_other_dispatch_count.load(std::memory_order_relaxed);
 }
 
 bool try_eager_dispatch_cuda_other_op(Op* op) {
-#if !defined(IS_CUDA) || defined(IS_COREX) || defined(JT_CHECK_NAN) || defined(JT_SYNC)
+#if (!defined(IS_CUDA) && !defined(IS_ROCM)) || defined(IS_COREX) || defined(JT_CHECK_NAN) || defined(JT_SYNC)
     (void)op;
     return false;
 #else
     const int mode = eager_other_op_dispatch;
     if (mode <= 0 || !op)
         return false;
+    const auto accelerator = accelerator_backend_id();
     if (op->type() != OpType::other || op->is_storage_view()
             || op->_inputs.empty() || op->_outputs.empty())
         return false;
@@ -3139,7 +3284,7 @@ bool try_eager_dispatch_cuda_other_op(Op* op) {
             || profiler_enable || profile_memory_enable
             || trace_py_var || reuse_dying_inputs == 2 || V_ON(1)
             || !runtime_use_cuda()
-            || accelerator_backend_id() != BackendId::Cuda
+            || (accelerator != BackendId::Cuda && accelerator != BackendId::Rocm)
             || graph_capture_active() || state_capture_active()
             || step_trace_active()
             || rematerialization_has_recording_owner()
@@ -3194,17 +3339,17 @@ bool try_eager_dispatch_cuda_other_op(Op* op) {
     const auto placement = op->graph_placement();
     const auto requested_backend = placement.explicit_backend
         ? placement.device.backend : execution_target_backend();
-    if (requested_backend != BackendId::Cuda)
+    if (requested_backend != accelerator)
         return false;
     const auto execution_backend = op->execution_backend_for(requested_backend);
-    if (execution_backend != BackendId::Cuda)
+    if (execution_backend != requested_backend)
         return false;
     const int execution_device = op_target_device(op);
     if (execution_device < 0 || execution_device >= 64
             || execution_device != current_device())
         return false;
 
-    const auto& kernel = op->implementation_on(BackendId::Cuda).kernel;
+    const auto& kernel = op->implementation_on(execution_backend).kernel;
     if (kernel.jit || !kernel.native)
         return false;
 
@@ -3242,7 +3387,7 @@ bool try_eager_dispatch_cuda_other_op(Op* op) {
         ~ReentryGuard() { flag = false; }
     } reentry(in_eager_other_dispatch);
 
-    Allocator* allocator = get_allocator({BackendId::Cuda, execution_device}, false);
+    Allocator* allocator = get_allocator({execution_backend, execution_device}, false);
     Executor& exe = runtime_executor();
     exe.allocator = allocator;
     exe.temp_allocator = allocator;
@@ -3258,7 +3403,7 @@ bool try_eager_dispatch_cuda_other_op(Op* op) {
     thread_local vector<Var*> eager_outputs_bk;
     backend_compute_stream_acquire();
     ComputeHandoffScope compute_handoff{touched_devices};
-    ExecutionBackendScope op_backend_scope(BackendId::Cuda);
+    ExecutionBackendScope op_backend_scope(execution_backend);
     TensorPlacementScope placement_scope(placement);
     Float32PrecisionScope precision_scope(op->float32_precision);
     LaunchOriginScope origin_scope(op->launch_origin);
@@ -3280,7 +3425,7 @@ bool try_eager_dispatch_cuda_other_op(Op* op) {
         touched_devices |= 1ull << execution_device;
         exe.last_is_cuda = true;
         record_active_launch(
-            backend_stream({BackendId::Cuda, execution_device}, BackendStreamKind::Compute));
+            backend_stream({execution_backend, execution_device}, BackendStreamKind::Compute));
         kernel.native(op);
         finish_unfused(op, eager_outputs_bk);
     } catch (const std::exception& e) {

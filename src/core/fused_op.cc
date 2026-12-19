@@ -322,11 +322,10 @@ void FusedOp::prepare_fused_key(JK& jk) {
         jk << "«opkey" << i << JK::val;
         jk << op->name();
         const auto backend = uniform ? op->execution_backend_for(requested) : op->execution_backend();
-        if ((backend == BackendId::Cpu || backend == BackendId::Cuda)
+        if ((backend == BackendId::Cpu || backend == BackendId::Cuda || backend == BackendId::Rocm)
                 && ops.size() == 1 && op->is_op(op_ids::array())
                 && op->output(0)->num == 1) {
-            // Avoid resolving a codegen callback for a standalone CPU or
-            // CUDA scalar array. Its fragment is just the output dtype.
+            // ArrayOp's scalar fragment on these backends is just its output dtype.
             jk << "«T:" << op->output(0)->dtype();
         } else {
             op->prepare_fragment_on(jk, backend);
@@ -355,7 +354,25 @@ void FusedOp::prepare_fused_key(JK& jk) {
         // Pure elementwise/broadcast CUDA graphs eligible for NVRTC already
         // handle dynamic strided/broadcast shapes with __umulhi fast-divmod
         // and vec4/vec8 vectorization without per-shape nvcc recompilation.
-        if (high_rank_strided && !nvrtc_can_compile(this)) {
+        // Standalone ROCm ContiguousOp on 2/4-byte rank 2..6 tensors dispatches
+        // at runtime through try_rocm_contiguous_copy without reading compiled
+        // shapes, so specializing shapes only triggers per-seqlen hipcc storms.
+        bool rocm_runtime_contiguous = false;
+#ifdef IS_ROCM
+        if (high_rank_strided && ops.size() == 1
+                && ops[0]->is_op(op_ids::contiguous())
+                && (uniform ? execution_backend_for(requested) : execution_backend()) == BackendId::Rocm) {
+            for (auto& vi : vars) {
+                if (vi.type == 0) {
+                    int rank = (int)vi.var->shape.size();
+                    if (rank > 1 && rank <= 6 && (vi.var->dsize() == 2 || vi.var->dsize() == 4))
+                        rocm_runtime_contiguous = true;
+                    break;
+                }
+            }
+        }
+#endif
+        if (high_rank_strided && !rocm_runtime_contiguous && !nvrtc_can_compile(this)) {
             if (loop_options_origin != &loop_options_merged) {
                 for (auto& kv : *loop_options_origin) loop_options_merged.emplace(kv);
                 loop_options_origin = &loop_options_merged;
@@ -449,7 +466,8 @@ void FusedOp::execute_fused_prepared(JK& jk) {
     context = nullptr;
     if (PREDICT_BRANCH_NOT_TAKEN(jit_tier_mode() == 0) && tier0_try_execute_fused(this, jk))
         return;
-    if (jit_fused_ops.find_copy(jk.to_cstring(), (size_t)jk.size, context_owner)) {
+    if (jit_fused_ops.find_copy(jk.to_cstring(), (size_t)jk.size, context_owner)
+            && (use_nvrtc || !context_owner->nvrtc_kernel)) {
         // Take a reference under the cache lock, not a bare pointer: the cache
         // is bounded, and concurrent inserts or relay compiles may rehash or
         // evict entries.

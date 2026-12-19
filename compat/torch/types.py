@@ -484,10 +484,10 @@ def _normalize_device_arg(raw_dev, api_name):
     elif isinstance(raw_dev, str):
         bare = raw_dev.replace("torch.", "")
         head, sep, tail = bare.partition(":")
-        if head in ("cpu", "cuda", "npu"):
-            if sep and head == "cpu" and tail not in ("", "0"):
-                raise RuntimeError("CPU device does not accept index " + tail)
-            if sep and head != "cpu":
+        if head in ("cpu", "cuda", "npu", "meta"):
+            if sep and head in ("cpu", "meta") and tail not in ("", "0"):
+                raise RuntimeError("%s device does not accept index %s" % (head.upper(), tail))
+            if sep and head not in ("cpu", "meta"):
                 try:
                     idx = int(tail)
                 except ValueError:
