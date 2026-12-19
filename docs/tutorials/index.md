@@ -31,6 +31,23 @@ checkpointing
 ```
 -->
 
+## 控制训练过程
+
+- [小批量训练：累积梯度再裁剪](gradient_accumulation.md)
+- [冻结特征层，再分组微调](fine_tuning.md)
+- [学习率调度与恢复训练：为什么要多检查一轮](schedule_resume.md)
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+gradient_accumulation
+fine_tuning
+schedule_resume
+```
+-->
+
 ## 精度、性能与扩展
 
 - [混合精度：一个整数控制整张图](mixed_precision.md)

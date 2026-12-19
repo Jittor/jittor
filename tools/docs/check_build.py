@@ -135,6 +135,11 @@ def _check_tutorials(html_root, repo):
                 if 'href="../_downloads/tutorials/{}"'.format(asset.name) not in page:
                     issues.append("Missing download link: " + asset.name)
             nb = nbformat.read(notebook, as_version=4)
+            for cell in nb.cells:
+                if cell.cell_type == "markdown":
+                    for name in re.findall(r"\]\(attachment:([^)]+)\)", cell.source):
+                        if not cell.get("attachments", {}).get(name):
+                            issues.append("Missing notebook attachment: {}:{}".format(stem, name))
             published = [c.source for c in nb.cells if c.cell_type == "code"]
             if not cells or cells != published or "\n\n".join(cells) + "\n" != script.read_text(encoding="utf-8"):
                 issues.append("Tutorial code differs from the runnable source: " + stem)

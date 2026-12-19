@@ -15,7 +15,12 @@
 
 原生训练由优化器执行反向传播。只有[使用 Torch 兼容接口训练](../compatibility/torch.md)时才在损失张量上调用 `loss.backward()`。
 
-详细说明：[jittor.optim.SGD](reference/sgd.md) · [jittor.optim.Adam](reference/adam.md) · [jittor.optim.Optimizer.step](reference/optimizer-step.md)
+- 优化器：[SGD](reference/sgd.md) · [Adam](reference/adam.md) · [AdamW](reference/adamw.md)
+- 计算与更新：[backward](reference/optimizer-backward.md) · [clip_grad_norm](reference/optimizer-clip-grad-norm.md) · [step](reference/optimizer-step.md) · [zero_grad](reference/optimizer-zero-grad.md)
+- 训练状态：[state_dict](reference/optimizer-state-dict.md) · [load_state_dict](reference/optimizer-load-state-dict.md)
+- 学习率：[StepLR](reference/step-lr.md) · [MultiStepLR](reference/multi-step-lr.md) · [ExponentialLR](reference/exponential-lr.md) · [CosineAnnealingLR](reference/cosine-annealing-lr.md) · [LambdaLR](reference/lambda-lr.md)
+
+[累积与裁剪梯度](../tutorials/gradient_accumulation.md) · [恢复学习率调度](../tutorials/schedule_resume.md)
 
 <!-- sphinx-only
 ```{toctree}
@@ -24,7 +29,18 @@
 
 reference/sgd
 reference/adam
+reference/adamw
+reference/optimizer-backward
+reference/optimizer-clip-grad-norm
 reference/optimizer-step
+reference/optimizer-zero-grad
+reference/optimizer-state-dict
+reference/optimizer-load-state-dict
+reference/step-lr
+reference/multi-step-lr
+reference/exponential-lr
+reference/cosine-annealing-lr
+reference/lambda-lr
 ```
 -->
 

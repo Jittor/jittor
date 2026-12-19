@@ -1,6 +1,6 @@
 # jittor.dataset.Dataset
 
-`class jittor.dataset.Dataset(batch_size=16, shuffle=False, drop_last=False, num_workers=0, buffer_size=512*1024*1024, stop_grad=True, keep_numpy_array=False, endless=False, collate_fn=None, worker_init_fn=None, pin_memory=False, persistent_workers=_PERSISTENT_WORKERS_UNSET, seed=1)`
+`class jittor.dataset.Dataset(batch_size=16, shuffle=False, drop_last=False, num_workers=0, buffer_size=536870912, stop_grad=True, keep_numpy_array=False, endless=False, collate_fn=None, worker_init_fn=None, pin_memory=False, persistent_workers=..., seed=1)`
 
 <!-- implementation -->
 
@@ -14,14 +14,14 @@
 | `shuffle` | bool | `False` | 默认按索引顺序取样。设为 `True` 时用数据集自己的随机数生成器打乱索引。配置 `sampler` 后以采样器为准。 |
 | `drop_last` | bool | `False` | 默认保留不足一批的尾部样本。设为 `True` 时丢弃这一批，样本总数小于批量时会得到零批。 |
 | `num_workers` | int | `0` | `0` 表示在当前进程加载。正整数指定加载数据的子进程数，每个进程负责整批样本。 |
-| `buffer_size` | int | `512*1024*1024` | 每个工作进程的传输缓冲区字节数，默认 512 MiB。需容纳序列化后的批次，多个进程分别占用缓冲空间。 |
+| `buffer_size` | int | `536870912` | 每个工作进程的传输缓冲区字节数，默认 512 MiB。需容纳序列化后的批次，多个进程分别占用缓冲空间。 |
 | `stop_grad` | bool | `True` | 将 NumPy 数组转成张量时默认调用 `stop_grad()`。若要对浮点输入求导，可设为 `False`。已是 `jt.Var` 的数据通过 `to_jittor` 时保持原有状态。 |
 | `keep_numpy_array` | bool | `False` | 设为 `True` 时跳过最后的张量转换，保留合批函数的结果。仍然会执行合批。 |
 | `endless` | bool | `False` | 默认每次遍历一轮。设为 `True` 后会连续迭代，请在训练循环中设置停止条件，确保每轮至少有一批。 |
 | `collate_fn` | callable 或 None | `None` | 用 `collate_fn(samples)` 代替默认合批逻辑。输入是一批原始样本组成的列表，返回值随后交给 `to_jittor`。可在这里补齐变长序列。 |
 | `worker_init_fn` | callable 或 None | `None` | 工作进程设置好随机种子后调用 `worker_init_fn(worker_id)`。每个新进程执行一次，单进程加载时不调用。 |
 | `pin_memory` | bool | `False` | 兼容参数。当前加载器使用普通主机内存，传 `True` 会报告该选项被忽略。 |
-| `persistent_workers` | bool 或省略 | `_PERSISTENT_WORKERS_UNSET` | 签名中的内部标记表示省略。默认复用工作进程，实际属性为 `True`。显式传 `False` 会报告选项被忽略，仍然复用进程。 |
+| `persistent_workers` | bool 或省略 | `...` | 省略号表示不传这个参数。默认复用工作进程，实际属性为 `True`。显式传 `False` 会报告选项被忽略，仍然复用进程。 |
 | `seed` | int | `1` | 用于初始化打乱索引的生成器，也用于派生工作进程的种子。为复现顺序，请使用相同的非负种子和轮次编号。 |
 
 ## 返回值与批次形状

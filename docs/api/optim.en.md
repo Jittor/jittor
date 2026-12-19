@@ -15,7 +15,12 @@ The [quickstart](../getting-started/quickstart.en.md) trains a linear model with
 
 In native training the optimizer runs backpropagation. Call `loss.backward()` on the loss tensor when [training with the Torch compatibility API](../compatibility/torch.en.md).
 
-Detailed reference: [jittor.optim.SGD](reference/sgd.en.md) · [jittor.optim.Adam](reference/adam.en.md) · [jittor.optim.Optimizer.step](reference/optimizer-step.en.md)
+- Optimizers: [SGD](reference/sgd.en.md) · [Adam](reference/adam.en.md) · [AdamW](reference/adamw.en.md)
+- Gradients and updates: [backward](reference/optimizer-backward.en.md) · [clip_grad_norm](reference/optimizer-clip-grad-norm.en.md) · [step](reference/optimizer-step.en.md) · [zero_grad](reference/optimizer-zero-grad.en.md)
+- Training state: [state_dict](reference/optimizer-state-dict.en.md) · [load_state_dict](reference/optimizer-load-state-dict.en.md)
+- Learning rate: [StepLR](reference/step-lr.en.md) · [MultiStepLR](reference/multi-step-lr.en.md) · [ExponentialLR](reference/exponential-lr.en.md) · [CosineAnnealingLR](reference/cosine-annealing-lr.en.md) · [LambdaLR](reference/lambda-lr.en.md)
+
+[Uneven batches and gradient clipping](../tutorials/gradient_accumulation.en.md) · [Resume a schedule](../tutorials/schedule_resume.en.md)
 
 <!-- sphinx-only
 ```{toctree}
@@ -24,7 +29,18 @@ Detailed reference: [jittor.optim.SGD](reference/sgd.en.md) · [jittor.optim.Ada
 
 reference/sgd.en
 reference/adam.en
+reference/adamw.en
+reference/optimizer-backward.en
+reference/optimizer-clip-grad-norm.en
 reference/optimizer-step.en
+reference/optimizer-zero-grad.en
+reference/optimizer-state-dict.en
+reference/optimizer-load-state-dict.en
+reference/step-lr.en
+reference/multi-step-lr.en
+reference/exponential-lr.en
+reference/cosine-annealing-lr.en
+reference/lambda-lr.en
 ```
 -->
 

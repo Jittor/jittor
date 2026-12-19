@@ -1,6 +1,8 @@
 """Render the runnable courses directly from examples, without writing to the checkout."""
 
+import base64
 import re
+from urllib.parse import urljoin
 from pathlib import Path
 
 import jupytext
@@ -42,15 +44,23 @@ def _code_block(match, english):
     return label + "```python\n" + code.strip("\n") + "\n```"
 
 
-def _links(text, base, online):
+def _links(text, base, online, attachments=None):
     def convert(match):
         label, target = match.groups()
         if ":" in target or target.startswith("#"):
             return match[0]
         if target.startswith("figs/"):
-            path = ("../../examples/notebooks/" if online else base) + target
+            if online:
+                path = "../../examples/notebooks/" + target
+            else:
+                figure = Path(__file__).resolve().parents[1] / "examples/notebooks" / target
+                kind = {".svg": "image/svg+xml", ".png": "image/png"}[figure.suffix]
+                data = figure.read_bytes()
+                payload = data.decode("utf-8") if figure.suffix == ".svg" else base64.b64encode(data).decode("ascii")
+                attachments[figure.name] = {kind: payload}
+                path = "attachment:" + figure.name
         elif target.startswith("../../docs/"):
-            path = ("../" if online else base + "../../docs/") + target[len("../../docs/"):]
+            path = "../" + target[len("../../docs/"):] if online else urljoin(base, target)
         elif target == "README.md":
             path = "index.md" if online else base + target
         elif target.endswith(".md"):
@@ -63,10 +73,16 @@ def _links(text, base, online):
 
 def _downloads(app, slug, header, text, base, english):
     """A fresh Run All must work on CPU; retain optional extensions as reading cells."""
-    nb = jupytext.reads(header + _links(text, base, False), fmt="md:myst")
+    nb = jupytext.reads(header + text, fmt="md:myst")
     parts = []
     for index, cell in enumerate(nb.cells):
         cell.id = "cell-{}".format(index)
+        if cell.cell_type == "markdown":
+            attachments = {}
+            cell.source = _links(cell.source, base, False, attachments)
+            if attachments:
+                cell.attachments = attachments
+            continue
         if cell.cell_type != "code":
             continue
         if "skip-execution" in cell.metadata.get("tags", ()):
@@ -96,7 +112,10 @@ def render_lesson(app, docname, source):
     for path in (root / (topic + ".md"), root / (slug + ".md"), Path(__file__)):
         app.env.note_dependency(str(path))
     header, body = lesson(root, topic, english)
-    base = "https://github.com/Jittor/jittor/blob/master/examples/notebooks/"
+    revision = app.api_revision or "master"
+    base = "https://github.com/Jittor/jittor/blob/{}/examples/notebooks/".format(revision)
+    for figure in re.findall(r"!\[[^\]]*\]\((figs/[^)]+)\)", body):
+        app.env.note_dependency(str(root / figure))
     if app.builder.name == "html":
         _downloads(app, slug, header, body, base, english)
     title, content = body.split("\n", 1)

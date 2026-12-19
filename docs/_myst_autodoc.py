@@ -458,6 +458,26 @@ def _index_sources(app, root):
             app.api_locations[alias] = app.api_locations[original]
 
 
+def _call_contract(signature):
+    """Compare parameter order, calling convention and defaults without evaluating code."""
+    args = ast.parse('def f' + signature + ': pass').body[0].args
+    # Ignore annotations, which may include wheel-specific names, and the bound
+    # receiver of a method. Preserve /, *, the parameter names and all defaults.
+    positional = list(getattr(args, 'posonlyargs', [])) + args.args
+    if positional and positional[0].arg in ('self', 'cls'):
+        if getattr(args, 'posonlyargs', []):
+            args.posonlyargs.pop(0)
+        else:
+            args.args.pop(0)
+        positional = positional[1:]
+    parameters = positional + ([args.vararg] if args.vararg else []) + args.kwonlyargs
+    if args.kwarg:
+        parameters.append(args.kwarg)
+    for arg in parameters:
+        arg.annotation = None
+    return [arg.arg for arg in parameters], ast.dump(args)
+
+
 def _render_reference(app, docname, source):
     if not docname.startswith('api/reference/'):
         return
@@ -466,14 +486,10 @@ def _render_reference(app, docname, source):
     signature = app.api_signatures[module][key][0]
     # Compare the rendered parameter table with the actual installed frontend.
     clean = _clean_signature(signature)
-    parsed = ast.parse('def f' + clean + ': pass').body[0].args
-    parameters = list(getattr(parsed, 'posonlyargs', [])) + parsed.args
-    if parsed.vararg:
-        parameters.append(parsed.vararg)
-    parameters.extend(parsed.kwonlyargs)
-    if parsed.kwarg:
-        parameters.append(parsed.kwarg)
-    expected = [arg.arg for arg in parameters if arg.arg not in ('self', 'cls')]
+    expected, contract = _call_contract(clean)
+    declaration = re.search(r'^`(?:class )?' + re.escape(name) + r'(\(.*\)(?: -> [^`]+)?)`$', source[0], re.M)
+    if not declaration or _call_contract(declaration[1])[1] != contract:
+        raise ValueError('{}: update the signature of {} to match {}'.format(docname, name, clean))
     section = re.split(r'^## (?:Parameters|参数)\s*$', source[0], maxsplit=1, flags=re.M)
     if len(section) != 2:
         raise ValueError('Missing parameter section for ' + name)

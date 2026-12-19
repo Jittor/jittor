@@ -1,6 +1,6 @@
 # jittor.amp.GradScaler
 
-`class jittor.amp.GradScaler(init_scale=2.0 ** 16, growth_factor=2.0, backoff_factor=0.5, growth_interval=2000, enabled=True)`
+`class jittor.amp.GradScaler(init_scale=65536.0, growth_factor=2.0, backoff_factor=0.5, growth_interval=2000, enabled=True)`
 
 <!-- implementation -->
 
@@ -12,7 +12,7 @@ The scaler handles loss and gradient scaling. [Mixed precision settings](../amp.
 
 | Name | Type | Default | Description |
 |---|---|---|---|
-| `init_scale` | float | `2.0 ** 16` | Initial scale, 65536 by default. Choose a finite positive value. If many early steps are skipped, check the loss dtype and consider a smaller scale. |
+| `init_scale` | float | `65536.0` | Initial scale, 65536 by default. Choose a finite positive value. If many early steps are skipped, check the loss dtype and consider a smaller scale. |
 | `growth_factor` | float | `2.0` | Multiply the scale by this value after enough consecutive iterations with finite gradients. Typically greater than 1. |
 | `backoff_factor` | float | `0.5` | Multiply the scale by this value after detecting nonfinite gradients and reset the success count. Typically between 0 and 1. The scale can fall below 1. |
 | `growth_interval` | int | `2000` | Number of consecutive successful iterations before increasing the scale. Use a positive integer. Each automatic `update()` counts as one iteration. |

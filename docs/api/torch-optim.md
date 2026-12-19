@@ -14,6 +14,22 @@
 
 原生 `optimizer.step(loss)` 可以同时求导和更新。兼容接口的常规顺序为清除旧梯度、调用 `loss.backward()`、调用 `optimizer.step()`。最后一步使用已累积的梯度更新参数，无需再传损失。
 
+- 优化器：[SGD](reference/torch-sgd.md) · [Adam](reference/torch-adam.md) · [AdamW](reference/torch-adamw.md)
+- 训练循环：[zero_grad](reference/torch-zero-grad.md) · [StepLR](reference/torch-step-lr.md)
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+reference/torch-sgd
+reference/torch-adam
+reference/torch-adamw
+reference/torch-zero-grad
+reference/torch-step-lr
+```
+-->
+
 :::{apilist} torch.optim
 :::
 

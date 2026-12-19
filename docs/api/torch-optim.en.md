@@ -14,6 +14,22 @@ These entries are provided by [Jittor’s Torch compatibility layer](../compatib
 
 Native `optimizer.step(loss)` can compute gradients and update parameters together. In a typical compatibility loop, clear the old gradients, call `loss.backward()`, then call `optimizer.step()`. The final call updates parameters from the accumulated gradients without taking the loss again.
 
+- Optimizers: [SGD](reference/torch-sgd.en.md) · [Adam](reference/torch-adam.en.md) · [AdamW](reference/torch-adamw.en.md)
+- Training loop: [zero_grad](reference/torch-zero-grad.en.md) · [StepLR](reference/torch-step-lr.en.md)
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+reference/torch-sgd.en
+reference/torch-adam.en
+reference/torch-adamw.en
+reference/torch-zero-grad.en
+reference/torch-step-lr.en
+```
+-->
+
 :::{apilist} torch.optim
 :::
 

@@ -360,6 +360,27 @@ class TestDocsStructure(unittest.TestCase):
                 checker.REPO_ROOT / relative for relative in retained
             ]), [])
 
+    def test_api_contract_catches_default_and_keyword_only_changes(self):
+        path = self.docs_root / "_myst_autodoc.py"
+        definition = next(node for node in ast.parse(path.read_text(encoding="utf-8")).body
+                          if isinstance(node, ast.FunctionDef) and node.name == "_call_contract")
+        namespace = {"ast": ast}
+        exec(compile(ast.Module(body=[definition], type_ignores=[]), str(path), "exec"), namespace)
+        contract = namespace["_call_contract"]
+        expected = contract("(self, x, *, eps: float = 1e-05) -> None")
+        self.assertEqual(expected, contract("(x, *, eps=0.00001)"))
+        self.assertNotEqual(expected, contract("(x, *, eps=1e-6)"))
+        self.assertNotEqual(expected, contract("(x, eps=1e-5)"))
+        self.assertNotEqual(expected, contract("(x, *, eps)"))
+
+    def test_governance_ignores_indexed_calls_but_checks_adjacent_links(self):
+        path = self.repo_root / "tools" / "docs" / "check_governance.py"
+        spec = spec_from_file_location("_jittor_docs_governance", str(path))
+        checker = module_from_spec(spec)
+        spec.loader.exec_module(checker)
+        line = "`schedules[i](epoch)` and ``calls[`name`](x)``; [`StepLR`](step-lr.md)"
+        self.assertEqual(list(checker.link_targets(line)), ["step-lr.md"])
+
     def test_documentation_tree_has_no_dated_report_names(self):
         checker_path = self.repo_root / "tools" / "docs" / "check_governance.py"
         spec = spec_from_file_location("_jittor_docs_governance", str(checker_path))

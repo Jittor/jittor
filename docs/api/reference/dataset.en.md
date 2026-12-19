@@ -1,6 +1,6 @@
 # jittor.dataset.Dataset
 
-`class jittor.dataset.Dataset(batch_size=16, shuffle=False, drop_last=False, num_workers=0, buffer_size=512*1024*1024, stop_grad=True, keep_numpy_array=False, endless=False, collate_fn=None, worker_init_fn=None, pin_memory=False, persistent_workers=_PERSISTENT_WORKERS_UNSET, seed=1)`
+`class jittor.dataset.Dataset(batch_size=16, shuffle=False, drop_last=False, num_workers=0, buffer_size=536870912, stop_grad=True, keep_numpy_array=False, endless=False, collate_fn=None, worker_init_fn=None, pin_memory=False, persistent_workers=..., seed=1)`
 
 <!-- implementation -->
 
@@ -14,14 +14,14 @@ Define how to read one sample and iterate directly over batches. In the subclass
 | `shuffle` | bool | `False` | Read indices in order by default. Set to `True` to permute them with the dataset's random generator. A configured `sampler` takes precedence. |
 | `drop_last` | bool | `False` | Keep a short final batch by default. Setting this to `True` drops that batch and yields zero batches if there are fewer samples than the batch size. |
 | `num_workers` | int | `0` | Load in the current process with `0`. A positive value starts that many loader processes, each handling whole batches. |
-| `buffer_size` | int | `512*1024*1024` | Transfer buffer size in bytes per worker, 512 MiB by default. Allow space for a serialized batch. Each worker has its own buffer. |
+| `buffer_size` | int | `536870912` | Transfer buffer size in bytes per worker, 512 MiB by default. Allow space for a serialized batch. Each worker has its own buffer. |
 | `stop_grad` | bool | `True` | Call `stop_grad()` on tensors converted from NumPy arrays. Set to `False` to differentiate floating-point inputs. Existing `jt.Var` values pass through `to_jittor` with their gradient settings intact. |
 | `keep_numpy_array` | bool | `False` | Set to `True` to skip the final tensor conversion and retain the result of collation. Batching still takes place. |
 | `endless` | bool | `False` | Iterate for one epoch by default. For continuous iteration, set to `True`, set a stopping condition in the loop and ensure each epoch has at least one batch. |
 | `collate_fn` | callable or None | `None` | Override default collation with `collate_fn(samples)`. Receives a list of raw samples and returns a batch for `to_jittor`. Use it to pad variable-length sequences. |
 | `worker_init_fn` | callable or None | `None` | Calls `worker_init_fn(worker_id)` once for each new worker after seeding. Skipped for single-process loading. |
 | `pin_memory` | bool | `False` | Compatibility option. The loader uses ordinary pageable memory and reports `True` as ignored. |
-| `persistent_workers` | bool or omitted | `_PERSISTENT_WORKERS_UNSET` | The internal sentinel in the signature means omitted. Workers persist by default and the attribute is `True`. Passing `False` explicitly reports an ignored option and leaves workers persistent. |
+| `persistent_workers` | bool or omitted | `...` | The ellipsis means the argument is omitted. Workers persist by default and the attribute is `True`. Passing `False` explicitly reports an ignored option and leaves workers persistent. |
 | `seed` | int | `1` | Initializes the shuffle generator and helps derive worker seeds. Use the same nonnegative seed and epoch number to reproduce the index order. |
 
 ## Return value and batch shapes

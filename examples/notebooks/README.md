@@ -35,6 +35,7 @@ notebook；**生成物（`.ipynb`）不进仓库**，一律写到仓库之外。
 | [模型定义与训练](example.md) | `Module`、参数、优化器、完整训练循环 | 否 |
 | [数据加载与预处理](data_pipeline.md) | 自定义 `Dataset`；`len(loader)`/`shuffle`/`num_workers` 的真实语义；`jt.transform` 与 torchvision 的差别 | 否 |
 | [检查点与断点续训](checkpointing.md) | 训练状态包含哪些部分；为什么只存权重会静默毁掉续训；`load_state_dict` 为什么不报错 | 否 |
+| [学习率调度与恢复](schedule_resume.md) | 两组参数的实际学习率、调度时机和恢复后的第二轮 | 否 |
 
 **建议按上面的顺序读。**「设备与驻留」放在训练之前是有意的：Jittor 的设备模型与
 PyTorch 不同，不先弄清楚，后面的性能问题会归因到错误的地方。
@@ -49,6 +50,8 @@ PyTorch 不同，不先弄清楚，后面的性能问题会归因到错误的地
 | --- | --- | --- |
 | [JIT、算子融合与异步执行](jit_and_async.md) | 惰性图是怎么执行的；一串小算子如何被融合成一个核；打断融合的代价；编译缓存命中什么 | 否 |
 | [自动求导](autograd_details.md) | `jt.grad` 把梯度当返回值；什么时候会静默拿到全 0；梯度存在优化器里；累加与 `zero_grad` | 否 |
+| [累积梯度与裁剪](gradient_accumulation.md) | 不等长小批次的权重、裁剪时机与最后一个窗口 | 否 |
+| [冻结特征层，再分组微调](fine_tuning.md) | 区分 eval、no_grad 与冻结，并核对两组参数的更新量 | 否 |
 
 ### 三、扩展 Jittor
 

@@ -46,6 +46,7 @@ REQUIRED_DOCUMENTS = (
     "docs/project/releases/2.0.md",
 )
 
+INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)")
 INLINE_LINK = re.compile(r"!?\[[^\]]*\]\(\s*(?:<([^>]+)>|([^\s)]+))(?:\s+[^)]*)?\)")
 REFERENCE_LINK = re.compile(r"^\s*\[[^\]]+\]:\s*(?:<([^>]+)>|(\S+))")
 HTML_LINK = re.compile(r"\b(?:href|src)\s*=\s*[\"']([^\"']+)[\"']", re.IGNORECASE)
@@ -89,6 +90,8 @@ def prose_lines(path):
 
 
 def link_targets(line):
+    # In expressions like `schedules[i](epoch)` the brackets do not form a link.
+    line = INLINE_CODE.sub(" ", line)
     for match in INLINE_LINK.finditer(line):
         yield match.group(1) or match.group(2)
     match = REFERENCE_LINK.match(line)

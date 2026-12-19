@@ -1,6 +1,6 @@
 # jittor.amp.GradScaler
 
-`class jittor.amp.GradScaler(init_scale=2.0 ** 16, growth_factor=2.0, backoff_factor=0.5, growth_interval=2000, enabled=True)`
+`class jittor.amp.GradScaler(init_scale=65536.0, growth_factor=2.0, backoff_factor=0.5, growth_interval=2000, enabled=True)`
 
 <!-- implementation -->
 
@@ -12,7 +12,7 @@ FP16 反向传播时，很小的梯度可能下溢为零。`GradScaler` 在求�
 
 | 名称 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `init_scale` | float | `2.0 ** 16` | 初始倍率，默认为 65536。选用有限正数。训练初期连续跳步时，可先检查损失精度，再尝试较小的倍率。 |
+| `init_scale` | float | `65536.0` | 初始倍率，默认为 65536。选用有限正数。训练初期连续跳步时，可先检查损失精度，再尝试较小的倍率。 |
 | `growth_factor` | float | `2.0` | 连续足够多轮梯度都有限时，倍率乘以此值。通常大于 1。 |
 | `backoff_factor` | float | `0.5` | 遇到非有限梯度时，倍率乘以此值并重置连续成功次数。通常介于 0 和 1 之间。倍率可以降到 1 以下。 |
 | `growth_interval` | int | `2000` | 增大倍率前需要连续通过检查的轮数，建议取正整数。每次自动 `update()` 计一轮。 |

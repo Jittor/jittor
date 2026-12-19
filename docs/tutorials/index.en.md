@@ -31,6 +31,23 @@ checkpointing.en
 ```
 -->
 
+## Control the training loop
+
+- [Accumulate gradients across uneven batches before clipping](gradient_accumulation.en.md)
+- [Freeze a feature extractor, then fine-tune with parameter groups](fine_tuning.en.md)
+- [Resume a learning-rate schedule and check the next decay](schedule_resume.en.md)
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+gradient_accumulation.en
+fine_tuning.en
+schedule_resume.en
+```
+-->
+
 ## Precision, performance and extensions
 
 - [Choose a mixed-precision level by measuring its effects](mixed_precision.en.md)
