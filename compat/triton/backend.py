@@ -2724,8 +2724,8 @@ def _try_graph_node_launch(jitfn, args, kwargs, grid, _resolved=None):
         except TypeError:
             return False
 
-    was_callable_grid = callable(grid)
-    if was_callable_grid:
+    was_callable_grid = callable(grid) or bool(_resolved and _resolved.get("was_callable_grid"))
+    if callable(grid):
         constexpr_names = {p.name for p in params if getattr(p, "is_constexpr", False)}
         meta = {"num_warps": options.get("num_warps", 4),
                 "num_stages": options.get("num_stages", 3)}
@@ -3216,9 +3216,15 @@ def _try_rocm_fast_run(jitfn, args, kwargs, grid, *, _skip_cap_check=False, _res
         for spec, v in zip(param_specs, bound_vals):
             meta_d[spec[1]] = v
         grid = grid(meta_d)
-        bound_vals = tuple(meta_d[spec[1]] for spec in param_specs)
+        # Preserve explicit constexpr and implicit None specializations across
+        # callable grid(meta), matching upstream Triton and _try_graph_node_launch.
+        bound_vals = tuple(
+            original if (spec[2] or original is None) else meta_d.get(spec[1], original)
+            for spec, original in zip(param_specs, bound_vals)
+        )
         if _resolved is not None:
             _resolved["grid"] = grid
+            _resolved["was_callable_grid"] = True
             _resolved["bound_arguments"] = {
                 spec[1]: v for spec, v in zip(param_specs, bound_vals)
             }

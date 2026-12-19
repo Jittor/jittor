@@ -83,6 +83,44 @@ PyObject* enter_tensor_frontend_scope(PyObject* type, PyObject* resolve_placemen
 // @pyjt(_leave_tensor_frontend_scope)
 void leave_tensor_frontend_scope(PyObject* token);
 
+// Returns true when `tf` (from `_PyType_Lookup(type, "__torch_function__")`)
+// is absent, None, or the canonical disabled Torch hook (wrapped in an exact
+// built-in `staticmethod` or bound directly). Rejects any user override,
+// subclass hook, custom descriptor, or mutated sentinel.
+inline bool is_disabled_torch_function_descriptor(PyObject* tf) {
+    if (!tf || tf == Py_None) return true;
+    static PyObject* cached_disabled_fn = nullptr;
+    if (!cached_disabled_fn) {
+        static PyObject* k_mod = PyUnicode_InternFromString("jittor.compat.torch.installers.cuda.api");
+        static PyObject* k_attr = PyUnicode_InternFromString("_api_c_mod__disabled_torch_function_impl");
+        PyObject* mods = PyImport_GetModuleDict();
+        if (mods && k_mod && k_attr) {
+            if (PyObject* mod = PyDict_GetItem(mods, k_mod)) {
+                if (PyObject* fn = PyObject_GetAttr(mod, k_attr)) {
+                    cached_disabled_fn = fn; // process-lifetime sentinel reference
+                } else {
+                    PyErr_Clear();
+                }
+            }
+        }
+    }
+    if (!cached_disabled_fn) return false;
+    if (tf == cached_disabled_fn) return true;
+    if (Py_TYPE(tf) == &PyStaticMethod_Type) {
+        static PyObject* k_func = PyUnicode_InternFromString("__func__");
+        if (!k_func) return false;
+        PyObject* fn = PyObject_GetAttr(tf, k_func);
+        if (!fn) {
+            PyErr_Clear();
+            return false;
+        }
+        const bool match = (fn == cached_disabled_fn);
+        Py_DECREF(fn);
+        return match;
+    }
+    return false;
+}
+
 // Generated binding scopes infer a frontend only when none is already active.
 // A plain native Var never overrides its caller's explicit frontend choice.
 class PyTensorFrontendScope {

@@ -173,13 +173,7 @@ bool is_ordinary_rocm_var(PyObject* value) {
     }
     if (standard_kind < 0) return false;
     auto* tf = _PyType_Lookup(type, tf_key);
-    if (tf && tf != Py_None) {
-        bool bound_param_hook = standard_kind == 2 && torch_conv2d_state
-            && reinterpret_cast<PyObject*>(type)
-                == PyTuple_GET_ITEM(PyTuple_GET_ITEM(torch_conv2d_state, 2), 1)
-            && tf == PyTuple_GET_ITEM(PyTuple_GET_ITEM(torch_conv2d_state, 3), 1);
-        if (!bound_param_hook) return false;
-    }
+    if (!is_disabled_torch_function_descriptor(tf)) return false;
     for (PyObject* hook_key : {td_key, wm_key, jtd_key}) {
         auto* hook = _PyType_Lookup(type, hook_key);
         if (hook && hook != Py_None) return false;
@@ -884,11 +878,9 @@ void rocm_module_call_bind(PyObject* dispatch_parts) {
     }
 }
 
-bool rocm_rms_contract_match(PyObject* module, PyObject* dict, PyObject* args,
-                             PyObject* kwargs, bool rms_named) {
-    if (accelerator_backend_id() != BackendId::Rocm
-            || !dict || (kwargs && PyDict_Size(kwargs))) return false;
-    Py_ssize_t nargs = PyTuple_GET_SIZE(args);
+bool rocm_rms_contract_match_vec(PyObject* module, PyObject* dict, Py_ssize_t nargs,
+                                 bool rms_named) {
+    if (accelerator_backend_id() != BackendId::Rocm || !dict) return false;
     bool rms_contract =
         (nargs == 1 && PyDict_GetItem(dict, interned(k_rms_eps, "eps"))
          && PyDict_GetItem(Py_TYPE(module)->tp_dict, interned(k_rms_norm, "_norm")))
@@ -898,6 +890,12 @@ bool rocm_rms_contract_match(PyObject* module, PyObject* dict, PyObject* args,
     return !rms_named && nargs == 1 && runtime_flag_no_grad() && !amp_reg
         && PyDict_GetItem(dict, interned(k_rms_variance, "variance_epsilon"))
         && PyDict_GetItem(dict, interned(k_weight, "weight"));
+}
+
+bool rocm_rms_contract_match(PyObject* module, PyObject* dict, PyObject* args,
+                             PyObject* kwargs, bool rms_named) {
+    if (kwargs && PyDict_Size(kwargs)) return false;
+    return rocm_rms_contract_match_vec(module, dict, PyTuple_GET_SIZE(args), rms_named);
 }
 
 PyObject* rocm_bfloat16_rms_inference(PyObject* module, PyObject* dict, PyObject* x,

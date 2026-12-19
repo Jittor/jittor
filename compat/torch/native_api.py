@@ -642,6 +642,10 @@ def _install_cpp_fast_dispatch(context, target):
                 swallowed("torch/native_api.py _install_cpp_fast_dispatch", exc)
             F.linear = make_lin(orig_lin, tensor_type, param_type, autocast_order,
                                 cublas_mm, lt_header, lt_source)
+            if (getattr(jt.compiler, "has_rocm", False)
+                    and hasattr(core, "_bind_rocm_decode_linear")
+                    and getattr(nn_mod, "Linear", None) is not None):
+                core._bind_rocm_decode_linear(F, F.linear, orig_lin, nn_mod.Linear)
 
         make_fn = getattr(core, "_make_fast_functional_dispatch", None)
         if make_fn is not None:

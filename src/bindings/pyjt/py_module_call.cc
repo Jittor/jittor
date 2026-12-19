@@ -4346,9 +4346,10 @@ PyObject* dispatch_native_vec(PyObject* module, TypeInfo& info,
             return PyObject_Vectorcall(own, args, static_cast<size_t>(n), nullptr);
         }
     }
-    if (info.rms_named) {
+    const bool rocm_rms_contract = rocm_rms_contract_match_vec(module, dict, n, info.rms_named);
+    if (info.rms_named || rocm_rms_contract) {
         bool providers_declined = false;
-        if (n == 1) {
+        if (info.rms_named && !rocm_rms_contract && n == 1) {
             PyObject* fast = rms_norm_inference(module, info, dict, args[0]);
             if (fast == Py_None) {
                 Py_DECREF(fast);
@@ -4373,6 +4374,10 @@ PyObject* dispatch_native_vec(PyObject* module, TypeInfo& info,
             if (!fused || fused != Py_None) return fused;
             Py_DECREF(fused);
         }
+    }
+    if (n == 1) {
+        PyObject* fast = rocm_torch_conv2d_inference(module, dict, args[0]);
+        if (fast || PyErr_Occurred()) return fast;
     }
     if (info.prefer_forward) {
         if (n == 1) {
@@ -4404,6 +4409,8 @@ PyObject* dispatch_native_vec(PyObject* module, TypeInfo& info,
                 if (!parallel_linear_scope) {
                     fast = acl_linear_module_fast(dict, x);
                     if (fast || PyErr_Occurred()) return fast;
+                    fast = rocm_linear_module_inference(module, dict, x);
+                    if (fast || PyErr_Occurred()) return fast;
                     fast = linear_without_bias(module, dict, x);
                     if (fast || PyErr_Occurred()) return fast;
                     fast = linear_with_bias_inference(dict, x);
@@ -4413,6 +4420,8 @@ PyObject* dispatch_native_vec(PyObject* module, TypeInfo& info,
                 break;
             case FastExecuteKind::Conv:
                 fast = acl_conv2d_module_fast(dict, x);
+                if (!fast && !PyErr_Occurred())
+                    fast = rocm_conv_module_inference(module, dict, x);
                 if (!fast && !PyErr_Occurred())
                     fast = conv2d_inference(module, dict, x);
                 if (!fast && !PyErr_Occurred())
@@ -4426,8 +4435,10 @@ PyObject* dispatch_native_vec(PyObject* module, TypeInfo& info,
                 break;
             case FastExecuteKind::LayerNorm:
                 fast = acl_layer_norm_module_fast(dict, x);
-                if (!fast && !PyErr_Occurred())
-                    fast = layer_norm_inference(dict, x);
+                if (fast || PyErr_Occurred()) return fast;
+                fast = rocm_norm_module_inference(module, dict, x, false);
+                if (fast || PyErr_Occurred()) return fast;
+                fast = layer_norm_inference(dict, x);
                 break;
             case FastExecuteKind::Dropout:
                 fast = dropout_passthrough(dict, x);
@@ -4438,6 +4449,8 @@ PyObject* dispatch_native_vec(PyObject* module, TypeInfo& info,
                     fast = activation_module(info, dict, x);
                 break;
             case FastExecuteKind::GroupNorm:
+                fast = rocm_norm_module_inference(module, dict, x, true);
+                if (fast || PyErr_Occurred()) return fast;
                 fast = group_norm_inference(dict, x);
                 break;
             case FastExecuteKind::None:

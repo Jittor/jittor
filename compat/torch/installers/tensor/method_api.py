@@ -628,9 +628,7 @@ def _copy_detached_storage(self, value, *, fresh_result=False, fresh_basic_resul
         # would lose that storage, its overlap guards and its gradient history.
         if not self._mem_ptr_now:
             if (not _OPTIMIZER_WRITES[0]
-                    and (capture_local
-                         or (getattr(_owner.jt.compiler, 'has_rocm', False)
-                             and (not _step_capture.tracing() or fresh_basic_result)))
+                    and capture_local
                     and _owner.jt.core._try_defer_unaliased_inplace(
                         self, value, fresh_result, fresh_basic_result)):
                 return True
@@ -3191,7 +3189,6 @@ def _true_division(self, other, opname):
         # UNet2D step on a part whose double rate is 1/64.
         calc_dt = "float32" if src_dt in ("float16", "bfloat16") else tgt
         a = self if src_dt == calc_dt else self.cast(calc_dt)
-        from jittor._core.var import device_scope_like
         if sd.startswith("float") or isinstance(other, _owner.np.generic):
             with _owner.jt.no_grad(), _new_scope(a, a.device):
                 b = _owner.jt.array(other, dtype=calc_dt).stop_grad()

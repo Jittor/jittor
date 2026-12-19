@@ -3377,20 +3377,18 @@ PyObject* cuda_eager_scatter_inplace(PyObject* x_obj, int dim, PyObject* idx_obj
             vector<Var*> targets{x};
             if (!saved_storage_readers(targets).empty()) Py_RETURN_NONE;
         }
-        void* out_ptr = nullptr;
         const void* base_ptr = nullptr;
         if (x_pending_zero) {
             fresh_x = alloc_cuda_var(x->shape, dt, src_dev, false);
-            out_ptr = fresh_x->mem_ptr;
             base_ptr = nullptr; // cudaMemsetAsync(0) + scatter
         } else {
-            out_ptr = x->mem_ptr;
             base_ptr = x->mem_ptr; // in-place (x == out skips D2D memcpy)
         }
         StepTraceDirectOpScope trace(
             is_add ? "cuda_fast_scatter_add" : "cuda_fast_scatter", src_dev, x->size);
 #if defined(IS_CUDA) && !defined(IS_COREX)
         if (accel_backend == BackendId::Cuda) {
+            void* out_ptr = x_pending_zero ? fresh_x->mem_ptr : x->mem_ptr;
             cuda_fast_scatter(
                 base_ptr, idx->mem_ptr, src->mem_ptr, out_ptr,
                 x->size, outer, x->shape[dim], idx->shape[dim], inner,

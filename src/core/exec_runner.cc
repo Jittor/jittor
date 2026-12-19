@@ -2731,7 +2731,7 @@ static bool match_precompiled_cast_reduce_cuda_op(FusedOp& fused_op, Precompiled
     Var* mid = uop->y;
     Var* out_y = rop->y;
     if (!in_x || !mid || !out_y || rop->x != mid) return false;
-    const int in_dt = fast_dtype_id(in_x->dtype());
+    const int in_dt = fast_dtype_id(in_x->dtype(), false);
     if ((in_dt != 1 && in_dt != 2) || mid->dtype() != ns_float32 || out_y->dtype() != ns_float32)
         return false;
     if (!in_x->is_contiguous() || !out_y->is_contiguous() || in_x->num <= 0 || out_y->num <= 0)

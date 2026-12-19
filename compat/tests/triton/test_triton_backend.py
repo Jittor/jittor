@@ -1505,6 +1505,7 @@ class TestRocmTritonBridgeContracts(unittest.TestCase):
 
         class FakeVar:
             is_cuda = True
+            is_finished = True
             placement_backend = 3
             device_id = 0
             dtype = "float32"
@@ -1567,6 +1568,107 @@ class TestRocmTritonBridgeContracts(unittest.TestCase):
             self.assertTrue(ok)
             self.assertEqual(len(captured_cfg), 1)
             self.assertEqual(captured_cfg[0][6], 4 * expected_ws)
+
+    def test_rocm_fast_run_preserves_constexpr_and_none_across_callable_grid(self):
+        import inspect, types
+        from contextlib import ExitStack
+        from unittest import mock
+        from jittor.compat.triton import backend as bridge
+
+        class FakeVar:
+            is_cuda = True
+            is_finished = True
+            placement_backend = 3
+            device_id = 0
+            dtype = "float32"
+            _mem_ptr_now = 0x1000
+            device_ptr_ready = 0x1000
+            _storage_offset = staticmethod(lambda: 0)
+
+            def numel(self):
+                return 4
+
+            def _has_view_provenance(self):
+                return False
+
+            def _is_view(self):
+                return False
+
+        def fn(dst, opt, x_val, C):
+            pass
+
+        params = [
+            types.SimpleNamespace(name="dst", is_constexpr=False, annotation_type=None,
+                                  do_not_specialize=False, do_not_specialize_on_alignment=False),
+            types.SimpleNamespace(name="opt", is_constexpr=False, annotation_type=None,
+                                  do_not_specialize=False, do_not_specialize_on_alignment=False),
+            types.SimpleNamespace(name="x_val", is_constexpr=False, annotation_type=None,
+                                  do_not_specialize=False, do_not_specialize_on_alignment=False),
+            types.SimpleNamespace(name="C", is_constexpr=True, annotation_type=None,
+                                  do_not_specialize=False, do_not_specialize_on_alignment=False),
+        ]
+        kernel = types.SimpleNamespace(fn=fn, signature=inspect.signature(fn), params=params)
+
+        def mutating_grid(meta):
+            meta["C"] = 9
+            meta["opt"] = 7
+            meta["x_val"] = 100
+            return (1,)
+
+        compiled_calls = []
+
+        class FakeHipDriver:
+            is_rocm = True
+            warp_size = 64
+
+            def ensure_ctx(self):
+                pass
+
+            def check_shared_memory(self, shared):
+                pass
+
+            def get_function(self, cubin, name):
+                return 0x5678
+
+            def launch_rocm_fast(self, *args):
+                pass
+
+        def fake_compile(jitfn, signature, constants, options, **kw):
+            compiled_calls.append((dict(signature), dict(constants)))
+            return {
+                "cubin": b"x", "name": "k", "num_warps": 4, "shared": 0,
+                "scratch": 0, "profile_scratch": 0,
+                "has_scratch": False, "has_profile_scratch": False,
+            }
+
+        resolved = {}
+        fake_jt = types.SimpleNamespace(
+            Var=FakeVar,
+            core=types.SimpleNamespace(_preserve_step_readers=lambda xs: None),
+        )
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(bridge, "_rocm_fast_env_allowed", return_value=True))
+            stack.enter_context(mock.patch.object(bridge, "_get_jt", return_value=fake_jt))
+            stack.enter_context(mock.patch.object(bridge, "_JT_VAR_TYPE", FakeVar))
+            stack.enter_context(mock.patch.object(bridge, "_ambient_runtime", return_value=None))
+            stack.enter_context(mock.patch.object(bridge._Driver, "_insts", {0: FakeHipDriver()}))
+            stack.enter_context(mock.patch.object(bridge, "_compile", side_effect=fake_compile))
+            stack.enter_context(mock.patch.object(bridge, "_FAST_COMPILE_CACHE", {}))
+            ok = bridge._try_rocm_fast_run(
+                kernel, (FakeVar(), None, 3, 1), {}, mutating_grid,
+                _skip_cap_check=True, _resolved=resolved,
+            )
+        self.assertTrue(ok)
+        self.assertEqual(len(compiled_calls), 1)
+        sig, consts = compiled_calls[0]
+        self.assertEqual(sig["C"], "constexpr")
+        self.assertEqual(consts["C"], 1)
+        self.assertEqual(sig["opt"], "constexpr")
+        self.assertIsNone(consts["opt"])
+        self.assertEqual(resolved["bound_arguments"]["C"], 1)
+        self.assertIsNone(resolved["bound_arguments"]["opt"])
+        self.assertEqual(resolved["bound_arguments"]["x_val"], 100)
+        self.assertTrue(resolved["was_callable_grid"])
 
 
 if __name__ == "__main__":

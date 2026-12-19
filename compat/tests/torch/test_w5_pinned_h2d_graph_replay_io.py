@@ -22,6 +22,8 @@ import torch.nn.functional as F
 
 
 _HAS_CUDA = torch.cuda.is_available()
+_HAS_NVIDIA_CUDA = _HAS_CUDA and bool(getattr(jt.compiler, "is_cuda", False))
+_HAS_PINNED_MEMORY = (not _HAS_CUDA) or _HAS_NVIDIA_CUDA
 
 
 def _write_safetensors_file(path, parts, metadata=None):
@@ -51,6 +53,7 @@ def _write_safetensors_file(path, parts, metadata=None):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(not _HAS_PINNED_MEMORY, reason="pinned host allocator requires CPU-only or NVIDIA CUDA")
 def test_pin_memory_factories_and_edge_cases():
     """empty(..., pin_memory=True), zeros(..., pin_memory=True), and .pin_memory() edge cases."""
     p_default = torch.empty((32, 64), dtype=torch.bfloat16, pin_memory=True)
@@ -110,6 +113,7 @@ def test_pin_memory_factories_and_edge_cases():
         np.testing.assert_allclose(g_pin.numpy(), g.cpu().numpy(), rtol=1e-5, atol=1e-5)
 
 
+@pytest.mark.skipif(not _HAS_PINNED_MEMORY, reason="pinned host allocator requires CPU-only or NVIDIA CUDA")
 def test_pin_memory_preserves_autograd_when_requires_grad():
     """pin_memory() must preserve requires_grad and backward gradients when grad is enabled."""
     x = torch.randn((4, 8), dtype=torch.float32, device="cpu", requires_grad=True)
@@ -122,6 +126,7 @@ def test_pin_memory_preserves_autograd_when_requires_grad():
     np.testing.assert_allclose(x.grad.numpy(), np.full((4, 8), 3.0, dtype=np.float32))
 
 
+@pytest.mark.skipif(not _HAS_PINNED_MEMORY, reason="pinned host allocator requires CPU-only or NVIDIA CUDA")
 def test_pin_memory_preserves_noncontiguous_strides_and_rejects_broadcast():
     """pin_memory() preserves strides of transposed/stepped/interleaved/singleton views
     and rejects zero-stride broadcast views, matching PyTorch 2.11."""
@@ -152,7 +157,7 @@ def test_pin_memory_preserves_noncontiguous_strides_and_rejects_broadcast():
         expanded.pin_memory()
 
 
-@pytest.mark.skipif(not _HAS_CUDA, reason="requires CUDA")
+@pytest.mark.skipif(not _HAS_NVIDIA_CUDA, reason="requires NVIDIA CUDA (libcudart)")
 def test_pin_memory_grad_tracked_physically_pinned_before_first_gpu_kernel():
     """In a fresh process before any GPU kernel runs, gradient-tracked .pin_memory()
     must allocate physical page-locked host memory (cudaMemoryTypeHost) and preserve grads."""
@@ -249,6 +254,7 @@ print("SUBPROCESS_PIN_OK")
     assert "SUBPROCESS_PIN_OK" in proc.stdout
 
 
+@pytest.mark.skipif(not _HAS_PINNED_MEMORY, reason="pinned host allocator requires CPU-only or NVIDIA CUDA")
 def test_tensor_constructor_pin_memory_parity():
     """torch.tensor(..., pin_memory=True) pins CPU tensors (including 0-d and requires_grad) and ignores CUDA."""
     t_def = torch.tensor([1.0, 2.0], pin_memory=True)
@@ -290,7 +296,7 @@ def test_tensor_constructor_pin_memory_parity():
             torch.tensor(existing_cpu, device="cuda", pin_memory=True)
 
 
-@pytest.mark.skipif(not _HAS_CUDA, reason="requires CUDA")
+@pytest.mark.skipif(not _HAS_NVIDIA_CUDA, reason="requires NVIDIA CUDA pinned host allocator")
 def test_pin_memory_views_and_aliases_preserve_is_pinned_and_identity():
     """Zero-copy views/aliases of a pinned tensor stay is_pinned()==True and return self on pin_memory()."""
     # Ensure a GPU op has run so ambient CPU allocator state is exercised too.
@@ -395,7 +401,7 @@ def test_pin_memory_10k_iterations_no_leak():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(not _HAS_CUDA, reason="requires CUDA")
+@pytest.mark.skipif(not _HAS_NVIDIA_CUDA, reason="requires NVIDIA CUDA pinned host allocator")
 def test_pin_memory_and_async_stream_h2d_copy():
     """Async H2D copy_ into fresh empty CUDA dst on user stream and default stream."""
     cpu_src = torch.empty((256, 256), dtype=torch.bfloat16, pin_memory=True)
@@ -776,7 +782,7 @@ def test_set_contiguous_empty_and_0d_storage():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(not _HAS_CUDA, reason="requires CUDA")
+@pytest.mark.skipif(not _HAS_NVIDIA_CUDA, reason="requires NVIDIA CUDA unaliased in-place GraphReplay deferral")
 def test_graph_replay_repeated_unaliased_inplace_add_and_frozen_dataclass():
     """Repeated `xs += block(x)` and nested frozen dataclass inputs capture and replay cleanly."""
 

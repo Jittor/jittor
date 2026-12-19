@@ -1143,13 +1143,18 @@ PyObject* eager_copy_call(PyObject* self, PyObject* const* args, Py_ssize_t n, P
                 && PyBool_Check(args[1]))
             copy_args_ok = true;
     }
+#if !(defined(IS_ROCM) && !defined(IS_COREX))
     bool non_blocking = false;
+#endif
     if (copy_args_ok && (n == 2 || (n == 1 && keywords))) {
         if (!PyBool_Check(args[1])) {
             copy_args_ok = false;
-        } else {
+        }
+#if !(defined(IS_ROCM) && !defined(IS_COREX))
+        else {
             non_blocking = (args[1] == Py_True);
         }
+#endif
     }
     if (copy_args_ok
             && Py_TYPE(self) == reinterpret_cast<PyTypeObject*>(eager_tensor_type)

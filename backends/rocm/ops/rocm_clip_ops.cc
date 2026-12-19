@@ -3,6 +3,7 @@
 #include "rocm_multi_tensor_clip_scale_op.h"
 #include "multi_tensor_clip.h"
 #include "bindings/pyjt/py_converter.h"
+#include "bindings/pyjt/py_tensor_frontend.h"
 #include "core/executor.h"
 #include "core/var_holder.h"
 #include "ops/backend_dispatch.h"
@@ -53,10 +54,12 @@ bool can_read_plain(PyObject* obj) {
             && (!type->tp_dict || !PyDict_GetItem(type->tp_dict, marker)
                 || type->tp_getattro != PyObject_GenericGetAttr))
         return false;
-    for (PyObject* hook_key : {jt_dispatch, wrapper_meta, tf_key, td_key}) {
+    for (PyObject* hook_key : {jt_dispatch, wrapper_meta, td_key}) {
         auto* hook = _PyType_Lookup(type, hook_key);
         if (hook && hook != Py_None) return false;
     }
+    if (!is_disabled_torch_function_descriptor(_PyType_Lookup(type, tf_key)))
+        return false;
     auto** attrs = _PyObject_GetDictPtr(obj);
     if (!attrs || !*attrs) return true;
     for (PyObject* flag_key : {data_owner, jt_dispatch, wrapper_meta, tf_key, td_key, force_cpu}) {

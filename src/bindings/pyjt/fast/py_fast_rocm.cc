@@ -543,10 +543,12 @@ PyObject* try_rocm_fast_gelu(PyObject* x, Var* var, NanoString own, bool low) {
     if (!wrapper_key || !tf_key || !td_key || !scalar_0d_key
             || !data_owner_key || !force_cpu_key || !state_key)
         return nullptr;
-    for (PyObject* hook_key : {wrapper_key, tf_key, td_key}) {
+    for (PyObject* hook_key : {wrapper_key, td_key}) {
         auto* hook = _PyType_Lookup(Py_TYPE(x), hook_key);
         if (hook && hook != Py_None) return nullptr;
     }
+    if (!is_disabled_torch_function_descriptor(_PyType_Lookup(Py_TYPE(x), tf_key)))
+        return nullptr;
     auto** attrs = _PyObject_GetDictPtr(x);
     if (attrs && *attrs) {
         for (PyObject* flag_key : {wrapper_key, scalar_0d_key, data_owner_key, force_cpu_key}) {

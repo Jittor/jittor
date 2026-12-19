@@ -724,7 +724,7 @@ def tensor(data, dtype=None, device=None, requires_grad=False, pin_memory=False,
     source_device = data.device if isinstance(data, jt.Var) else ("cpu" if meta else device)
     with tensor_frontend(Var, device=source_device, like=data):
         if (type(data) in (int, float, bool) and not kw
-                and not requires_grad and not meta):
+                and not requires_grad and not meta and not pin_memory):
             if dtype is None:
                 if type(data) is bool:
                     ds = "bool"
