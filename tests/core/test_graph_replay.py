@@ -630,6 +630,27 @@ class TestGraphReplay(unittest.TestCase):
         self.assertGreaterEqual(steps[0].stats["replayed"], 8)
         steps[0].invalidate()
 
+    def test_stateful_warmup_rejects_unsupported_results_before_capture(self):
+        from fractions import Fraction
+
+        class MixedOutput(nn.Module):
+            def execute(self, x, cache):
+                return x + cache.keys, {"scale": Fraction(1, 3)}
+
+        class Cache:
+            pass
+
+        model, cache = MixedOutput(), Cache()
+        cache.keys = jt.ones((2, 8)).sync()
+        with jt.flag_scope(auto_graph_replay=1), jt.no_grad():
+            for x in self.feed:
+                value, metadata = model(x, cache)
+                np.testing.assert_allclose(value.numpy(), x.numpy() + 1)
+                self.assertEqual(metadata["scale"], Fraction(1, 3))
+        self.assertEqual(self._stateful_steps(model), [])
+        entry, = model.__dict__["_auto_graph_replay"].entries.values()
+        self.assertIn("Fraction", entry.refused)
+
     def test_the_automatic_policy_replays_a_call_that_updates_its_cache_in_place(self):
         # Transformers' static-cache decode: the same cache object every step,
         # whose tensors the step writes in place. Captured as a step, the

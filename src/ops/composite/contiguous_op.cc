@@ -180,14 +180,12 @@ static void copy_strided_elements_cpu(
     }
     const int outer_ndims = ndims - 1;
     int64 outer_count = total_num / last_dim;
-    int64 coords_stack[32];
+    int64 coords_stack[32] = {};
     std::vector<int64> coords_heap;
     int64* coords = coords_stack;
     if (outer_ndims > 32) {
         coords_heap.assign(outer_ndims, 0);
         coords = coords_heap.data();
-    } else {
-        std::memset(coords, 0, sizeof(int64) * outer_ndims);
     }
     const char* row_src = src_base;
     ElemT* out = dst;
@@ -264,14 +262,12 @@ static void copy_strided_bytes_cpu(
     const int outer_ndims = ndims - 1;
     int64 outer_count = 1;
     for (int k = 0; k < outer_ndims; ++k) outer_count *= dims[k];
-    int64 coords_stack[32];
+    int64 coords_stack[32] = {};
     std::vector<int64> coords_heap;
     int64* coords = coords_stack;
     if (outer_ndims > 32) {
         coords_heap.assign(outer_ndims, 0);
         coords = coords_heap.data();
-    } else {
-        std::memset(coords, 0, sizeof(int64) * outer_ndims);
     }
     const char* row_src = src_base;
     char* out = dst_base;
@@ -296,10 +292,15 @@ static void copy_strided_bytes_cpu(
 } // namespace
 
 void ContiguousOp::run() {
-    if (y->num <= 0) return;
-    const size_t elem_bytes = (size_t)y->dsize();
-    const char* __restrict__ src_base = static_cast<const char*>(x->ptr<void>());
-    char* __restrict__ dst_base = static_cast<char*>(y->ptr<void>());
+    if (x->num <= 0) return;
+    pack_strided_cpu(x, x->ptr<void>(), y->ptr<void>());
+}
+
+void pack_strided_cpu(const Var* x, const void* src, void* dst) {
+    if (x->num <= 0) return;
+    const size_t elem_bytes = (size_t)x->dsize();
+    const char* __restrict__ src_base = static_cast<const char*>(src);
+    char* __restrict__ dst_base = static_cast<char*>(dst);
     const int rank = (int)x->shape.size();
     if (rank == 0) {
         std::memcpy(dst_base, src_base, elem_bytes);
@@ -316,8 +317,8 @@ void ContiguousOp::run() {
             break;
         }
     }
-    if (inner_elems == y->num) {
-        std::memcpy(dst_base, src_base, (size_t)y->num * elem_bytes);
+    if (inner_elems == x->num) {
+        std::memcpy(dst_base, src_base, (size_t)x->num * elem_bytes);
         return;
     }
     int64 dims_stack[32];
@@ -348,24 +349,24 @@ void ContiguousOp::run() {
     if (inner_elems > 1) {
         copy_strided_bytes_cpu(
             src_base, dst_base, dims, byte_strides, ndims,
-            (size_t)inner_elems * elem_bytes, y->num);
+            (size_t)inner_elems * elem_bytes, x->num);
         return;
     }
     switch (elem_bytes) {
         case 1:
-            copy_strided_elements_cpu<uint8_t>(src_base, dst_base, dims, byte_strides, ndims, y->num);
+            copy_strided_elements_cpu<uint8_t>(src_base, dst_base, dims, byte_strides, ndims, x->num);
             return;
         case 2:
-            copy_strided_elements_cpu<uint16_t>(src_base, dst_base, dims, byte_strides, ndims, y->num);
+            copy_strided_elements_cpu<uint16_t>(src_base, dst_base, dims, byte_strides, ndims, x->num);
             return;
         case 4:
-            copy_strided_elements_cpu<uint32_t>(src_base, dst_base, dims, byte_strides, ndims, y->num);
+            copy_strided_elements_cpu<uint32_t>(src_base, dst_base, dims, byte_strides, ndims, x->num);
             return;
         case 8:
-            copy_strided_elements_cpu<uint64_t>(src_base, dst_base, dims, byte_strides, ndims, y->num);
+            copy_strided_elements_cpu<uint64_t>(src_base, dst_base, dims, byte_strides, ndims, x->num);
             return;
         default:
-            copy_strided_bytes_cpu(src_base, dst_base, dims, byte_strides, ndims, elem_bytes, y->num);
+            copy_strided_bytes_cpu(src_base, dst_base, dims, byte_strides, ndims, elem_bytes, x->num);
             return;
     }
 }

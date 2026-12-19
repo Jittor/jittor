@@ -735,3 +735,27 @@ def test_grad_lazy_consumed_grouped_ops_nongrouped_and_grouped(device):
             y2 = y2 + x2 * 0.5
         (gx2,) = jt.grad(y2.sum(), [x2])
         np.testing.assert_allclose(gx2.numpy(), np.full((3,), 1.0 + 50 * 0.5, dtype="float32"), rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.cuda
+def test_nvrtc_fuses_strided_contiguous_read_with_activation():
+    require_accelerator("cuda")
+    with jt.flag_scope(use_cuda=1, use_nvrtc=1, auto_compile_shapes_rank=4,
+                       auto_flush_ops=0):
+        if not jt.core._nvrtc_stats()[0]:
+            pytest.skip("NVRTC unavailable on this host")
+        rng = np.random.default_rng(28)
+        for depth in (7, 11, 7):
+            data = rng.standard_normal((2, depth, 6, 5, 32)).astype("float32")
+            x = jt.array(data).sync()
+            view = x[:, :, :, :, ::2].sync()
+            assert not view._storage_is_contiguous()
+            before = jt.core._nvrtc_stats()[3]
+            dense = view.contiguous()
+            y = dense * jt.sigmoid(dense)
+            del dense
+            result = y.numpy()
+            assert jt.core._nvrtc_stats()[3] > before
+            expected = data[:, :, :, :, ::2]
+            np.testing.assert_allclose(result, expected / (1 + np.exp(-expected)),
+                                       rtol=2e-6, atol=1e-7)
