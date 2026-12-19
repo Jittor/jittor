@@ -1172,13 +1172,33 @@ def test_rocm_fused_clip_grad_l2_rejects_dispatch_overrides_and_subclasses():
     assert ok_norm is not None
     assert float(ok_norm.cpu().item()) == pytest.approx(5.0)
 
-    # Substituted Tensor subclass (even copying _frontend_backend) must be declined.
+    # Non-aliased substituted Tensor subclass (even copying _frontend_backend) must be declined.
     class _FakeTensor(torch.Tensor):
         _frontend_backend = jt
 
-    s1 = g1.as_subclass(_FakeTensor)
-    s2 = g2.as_subclass(_FakeTensor)
+    from jittor.compat.torch.frontend import tensor_frontend
+    with tensor_frontend(_FakeTensor, device='cuda'):
+        s1 = jt.array([3.0, 0.0], dtype='float32').sync()
+        s2 = jt.array([0.0, 4.0], dtype='float32').sync()
+    assert type(s1) is _FakeTensor and type(s2) is _FakeTensor
     assert jt.core._try_rocm_clip_grad_l2([s1, s2], _FakeTensor, 10.0, src) is None
+
+    # Native jt.Var class overrides (update / __torch_function__ / dispatch hooks) must be declined.
+    orig_var_update = jt.Var.__dict__['update']
+    jt.Var.update = lambda self, other: orig_var_update(self, other)
+    try:
+        assert jt.core._try_rocm_clip_grad_l2([g1, g2], torch.Tensor, 10.0, src) is None
+    finally:
+        jt.Var.update = orig_var_update
+
+    v1 = jt.array([3.0, 0.0], dtype='float32').sync()
+    v2 = jt.array([0.0, 4.0], dtype='float32').sync()
+    jt.Var.__torch_function__ = classmethod(lambda cls, func, types, args=(), kwargs=None: NotImplemented)
+    try:
+        assert jt.core._try_rocm_clip_grad_l2([v1, v2], jt.Var, 10.0, src) is None
+        assert jt.core._try_rocm_clip_grad_l2([v1, v2], torch.Tensor, 10.0, src) is None
+    finally:
+        delattr(jt.Var, '__torch_function__')
 
     # Class-level dispatch hooks (including __torch_function__) must be declined.
     orig_tf = torch.Tensor.__dict__.get('__torch_function__')

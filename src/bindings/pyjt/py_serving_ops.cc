@@ -234,13 +234,18 @@ PyObject* try_rocm_clip_grad_l2(PyObject* grads, PyObject* tensor_type,
     if (!update_key || !wrapper_key || !jtd_key || !tf_key || !td_key
             || !scalar_0d_key || !data_owner_key || !force_cpu_key || !object_state_key)
         return nullptr;
-    const auto* update = _PyType_Lookup(&PyjtVarHolder.ht_type, update_key);
+    auto is_canonical_var_update = [](PyObject* descr) -> bool {
+        if (!descr || Py_TYPE(descr) != &PyMethodDescr_Type) return false;
+        auto* md = reinterpret_cast<PyMethodDescrObject*>(descr);
+        return md->d_common.d_type == &PyjtVarHolder.ht_type
+            && md->d_method && md->d_method->ml_name
+            && strcmp(md->d_method->ml_name, "update") == 0;
+    };
     auto is_canonical_clip_type = [&](PyTypeObject* tp) -> bool {
         if (!tp || !is_canonical_plain_torch_type(tp, /*allow_param_and_buffer=*/false))
             return false;
-        if (tp == &PyjtVarHolder.ht_type) return true;
         if (tp->tp_getattro != PyObject_GenericGetAttr
-                || _PyType_Lookup(tp, update_key) != update
+                || !is_canonical_var_update(_PyType_Lookup(tp, update_key))
                 || !is_canonical_disabled_torch_function(tp))
             return false;
         for (PyObject* hook_key : {wrapper_key, jtd_key, td_key}) {
@@ -267,7 +272,9 @@ PyObject* try_rocm_clip_grad_l2(PyObject* grads, PyObject* tensor_type,
     bool has_object_state = false;
     for (Py_ssize_t i = 0; i < count; ++i) {
         auto* obj = PyList_GET_ITEM(grads, i);
-        if ((Py_TYPE(obj) != type && Py_TYPE(obj) != &PyjtVarHolder.ht_type)
+        PyTypeObject* obj_tp = Py_TYPE(obj);
+        if ((obj_tp != type && obj_tp != &PyjtVarHolder.ht_type)
+                || !is_canonical_clip_type(obj_tp)
                 || !GET_INITED_FLAG(VarHolder, 1, obj)) Py_RETURN_NONE;
         Py_INCREF(obj);
         snapshot[i].obj = obj;
@@ -322,8 +329,10 @@ PyObject* try_rocm_clip_grad_l2(PyObject* grads, PyObject* tensor_type,
     }
     for (Py_ssize_t i = 0; i < count; ++i) {
         auto* obj = snapshot[i].obj;
+        PyTypeObject* obj_tp = Py_TYPE(obj);
         if (PyList_GET_ITEM(grads, i) != obj
-                || (Py_TYPE(obj) != type && Py_TYPE(obj) != &PyjtVarHolder.ht_type)
+                || (obj_tp != type && obj_tp != &PyjtVarHolder.ht_type)
+                || !is_canonical_clip_type(obj_tp)
                 || !GET_INITED_FLAG(VarHolder, 1, obj))
             Py_RETURN_NONE;
         auto** attrs = _PyObject_GetDictPtr(obj);

@@ -583,7 +583,7 @@ def tril(*args, **kwargs):
         if len(args) <= 2 and (not kwargs or (len(kwargs) == 1 and "diagonal" in kwargs)):
             x = args[0]
             ctx = get_install_context(jt)
-            if (type(x) in (ctx.target_namespace.Var, jt.Var)
+            if ((type(x) is ctx.target_namespace.Var or type(x) is jt.Var)
                     and x.ndim >= 2
                     and _is_stock_constructor_partial(
                         "tril", ctx.state.get("factory_implementations", {}).get("tril"))):
@@ -599,7 +599,7 @@ def triu(*args, **kwargs):
         if len(args) <= 2 and (not kwargs or (len(kwargs) == 1 and "diagonal" in kwargs)):
             x = args[0]
             ctx = get_install_context(jt)
-            if (type(x) in (ctx.target_namespace.Var, jt.Var)
+            if ((type(x) is ctx.target_namespace.Var or type(x) is jt.Var)
                     and x.ndim >= 2
                     and _is_stock_constructor_partial(
                         "triu", ctx.state.get("factory_implementations", {}).get("triu"))):

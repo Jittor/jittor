@@ -1011,6 +1011,42 @@ def test_empty_like_and_zeros_like_honor_delegate_replacement_and_subclasses(mon
     sub = x.as_subclass(_TrackedSub)
     assert torch.empty_like(sub) == ("sub", "empty_like")
     assert torch.zeros_like(sub) == ("sub", "zeros_like")
+    assert torch.tril(sub) == ("sub", "tril")
+    assert torch.triu(sub) == ("sub", "triu")
+
+    # Metaclass __eq__ (raising or permissive) must never be invoked or bypass tril/triu dispatch.
+    _tensor_meta = type(torch.Tensor)
+
+    class _RaisingEqMeta(_tensor_meta):
+        __hash__ = _tensor_meta.__hash__
+
+        def __eq__(cls, other):
+            if cls is other:
+                return True
+            raise RuntimeError("metaclass __eq__ must not be called")
+
+    class _PermissiveEqMeta(_tensor_meta):
+        __hash__ = _tensor_meta.__hash__
+
+        def __eq__(cls, other):
+            return True
+
+    class _RaisingMetaSub(torch.Tensor, metaclass=_RaisingEqMeta):
+        @classmethod
+        def __torch_function__(cls, func, types, args=(), kwargs=None):
+            return ("raising_meta", func.__name__)
+
+    class _PermissiveMetaSub(torch.Tensor, metaclass=_PermissiveEqMeta):
+        @classmethod
+        def __torch_function__(cls, func, types, args=(), kwargs=None):
+            return ("permissive_meta", func.__name__)
+
+    sub_r = x.as_subclass(_RaisingMetaSub)
+    sub_p = x.as_subclass(_PermissiveMetaSub)
+    assert torch.tril(sub_r) == ("raising_meta", "tril")
+    assert torch.triu(sub_r) == ("raising_meta", "triu")
+    assert torch.tril(sub_p) == ("permissive_meta", "tril")
+    assert torch.triu(sub_p) == ("permissive_meta", "triu")
 
     ctx = get_install_context(jt)
     impls = dict(ctx.state["factory_implementations"])
