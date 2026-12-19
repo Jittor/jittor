@@ -200,6 +200,28 @@ class TestDocsStructure(unittest.TestCase):
         index = (self.docs_root / "api" / "index.md").read_text(encoding="utf-8")
         self.assertIn(":::{autosummary}", index)
 
+    def test_native_method_aliases_use_the_bound_descriptor_signature(self):
+        path = self.docs_root / "_api_catalog.py"
+        spec = spec_from_file_location("_jittor_docs_catalog", path)
+        catalog = module_from_spec(spec)
+        spec.loader.exec_module(catalog)
+        # Built-in method descriptors exercise the same identity checks as
+        # extension types, without installing the Torch compatibility layer.
+        bindings = {
+            (True, "append"): ("(self, value: Var)", 11),
+            (True, "alias"): ("(self, x: Var, value: Var)", 22),
+        }
+        lookup = catalog._binding_for
+        self.assertEqual(lookup("jittor.Var", "alias", list.append, list, bindings),
+                         ("(self, value: Var)", 11))
+        self.assertEqual(lookup("torch.Tensor", "alias", list.append, list, bindings),
+                         ("(self, value: Tensor)", 11))
+        for replacement in (dict.get, lambda self, value: value):
+            self.assertEqual(lookup("torch.Tensor", "append", replacement, list, bindings),
+                             ("", None))
+        self.assertEqual(lookup("torch.Tensor", "append", list.append, list, {}), ("", None))
+        self.assertEqual(lookup("torch.nn", "append", list.append, list, bindings), ("", None))
+
     def test_api_build_checker_rejects_duplicate_html_ids(self):
         checker_path = self.repo_root / "tools" / "docs" / "check_build.py"
         spec = spec_from_file_location("_jittor_docs_check_build", str(checker_path))

@@ -24,6 +24,23 @@ def _bindings(package):
     return result
 
 
+def _binding_for(module, key, value, var_type, bindings):
+    """Only borrow a native signature when the callable really is that binding."""
+    if module in ('jittor.Var', 'torch.Tensor') and inspect.ismethoddescriptor(value):
+        if getattr(value, '__objclass__', None) is var_type:
+            # An alias such as Var.astype can have a stale generated stub.
+            # Use the descriptor's own name after checking object identity.
+            original = value.__name__
+            if getattr(var_type, original, None) is value:
+                signature, line = bindings.get((True, original), ('', None))
+                if module == 'torch.Tensor':
+                    signature = re.sub(r'\bVar\b', 'Tensor', signature)
+                return signature, line
+    if module in ('jittor', 'jittor.ops', 'jittor.Var'):
+        return bindings.get((module == 'jittor.Var', key), ('', None))
+    return '', None
+
+
 def _signature(value, fallback):
     try:
         signature = str(inspect.signature(value))
@@ -110,14 +127,9 @@ def catalog(modules):
                 'functools', 'inspect', 'logging', 'numpy', 'os', 'pathlib', 'typing',
             ) and key not in ('SymInt', 'SymFloat', 'SymBool')):
                 continue
-            fallback, line = '', None
-            if module in ('jittor', 'jittor.ops', 'jittor.Var'):
-                fallback, line = bindings.get((is_type, key), ('(...)', None))
+            fallback, line = _binding_for(module, key, value, jittor.jittor_core.Var, bindings)
             kind = 'class' if inspect.isclass(value) else 'method' if is_type else 'function'
             source = _source(value, package)
-            if source is None and module == 'torch.Tensor' and inspect.ismethoddescriptor(value):
-                if getattr(value, '__objclass__', None) is jittor.jittor_core.Var:
-                    line = bindings.get((True, key), (None, None))[1]
             if source is None and line:
                 source = ('python/jittor/__init__.pyi', line)
             items[key] = (_signature(value, fallback), kind, source)
