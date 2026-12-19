@@ -36,7 +36,17 @@ print(sizes)
 
 ## Datasets and loading utilities
 
-Detailed reference: [jittor.dataset.Dataset](reference/dataset.en.md)
+Practice [batching variable-length sequences](../tutorials/variable_length_batches.en.md) or [train an image classifier](../tutorials/image_classification.en.md).
+
+| API | Task |
+|---|---|
+| [`Dataset`](reference/dataset.en.md) | Define a sample and iterate over batches |
+| [`Dataset.set_attrs`](reference/dataset-set-attrs.en.md) | Configure sample count, batch size and loading |
+| [`Dataset.set_epoch`](reference/dataset-set-epoch.en.md) | Recreate the shuffle order for an epoch |
+| [`Dataset.collate_batch`](reference/dataset-collate-batch.en.md) | Combine fields or customize padding |
+| [`DataLoader`](reference/data-loader.en.md) | Configure an existing dataset in place |
+| [`TensorDataset`](reference/tensor-dataset.en.md) | Pair existing tensors by their leading dimension |
+| [`ImageFolder`](reference/image-folder.en.md) | Read labeled images from class directories |
 
 <!-- sphinx-only
 ```{toctree}
@@ -44,6 +54,12 @@ Detailed reference: [jittor.dataset.Dataset](reference/dataset.en.md)
 :maxdepth: 1
 
 reference/dataset.en
+reference/dataset-set-attrs.en
+reference/dataset-set-epoch.en
+reference/dataset-collate-batch.en
+reference/data-loader.en
+reference/tensor-dataset.en
+reference/image-folder.en
 ```
 -->
 

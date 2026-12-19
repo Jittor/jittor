@@ -13,7 +13,6 @@ For lessons with a CUDA download, choose that edition to run the GPU exercises a
 - [Train your first classifier on two clusters of points](getting_started.en.md)
 - [Working with Vars and operators](basics.en.md)
 - [Finding out where a tensor lives](device_placement.en.md)
-- [Building a data pipeline](data_pipeline.en.md)
 - [Defining and training a model](example.en.md)
 - [Automatic differentiation in a training loop](autograd_details.en.md)
 - [Saving a checkpoint and resuming training](checkpointing.en.md)
@@ -26,10 +25,28 @@ For lessons with a CUDA download, choose that edition to run the GPU exercises a
 getting_started.en
 basics.en
 device_placement.en
-data_pipeline.en
 example.en
 autograd_details.en
 checkpointing.en
+```
+-->
+
+## Prepare and batch your data
+
+- [Building a data pipeline](data_pipeline.en.md)
+- [Train a classifier on your own images](image_classification.en.md)
+- [Batch variable-length sequences and ignore padding during training](variable_length_batches.en.md)
+- [Split and reuse training and validation data with the Torch API](torch_data_split.en.md)
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+data_pipeline.en
+image_classification.en
+variable_length_batches.en
+torch_data_split.en
 ```
 -->
 

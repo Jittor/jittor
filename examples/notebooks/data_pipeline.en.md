@@ -1,6 +1,6 @@
 # Building a data pipeline
 
-A model consumes batches. Your files, labels, and image transforms usually describe one example at a time. Start with 64 two-dimensional points and follow one example through indexing, collation, and batching. Then use the same design for RGB images. This tutorial runs on CPU with NumPy, Pillow, and [Jittor](https://cg.cs.tsinghua.edu.cn/jittor/assets/docs/latest/getting-started/installation.en.html). All the data is generated in memory.
+A model consumes batches. Your files, labels, and image transforms usually describe one example at a time. Start with 64 two-dimensional points and follow one example through indexing, collation, and batching. Then use the same design for RGB images. This tutorial runs on CPU with NumPy, Pillow, and [Jittor](https://cg.cs.tsinghua.edu.cn/jittor/assets/docs/latest/getting-started/installation.en.html). All the data is generated in memory. The multiprocessing section requires an environment where worker processes can start.
 
 ## Define one example
 
@@ -34,13 +34,13 @@ Starting a fresh iteration with `shuffle=True` draws a new order. This example d
 
 <!-- cell:6 -->
 
-The worker comparison turns shuffling off. One loader fetches samples in the parent process and another uses two workers. Both should produce the same list of label sums for these deterministic samples. If a worker fails, retry the same sample with `num_workers=0` to inspect its index, input, and transform in one process. Worker startup and communication have a cost, especially when each sample is already resident in memory. Native workers can persist across epochs. The `pin_memory` option does not supply pinned transfers in this pipeline.
+The worker comparison turns shuffling off. One loader fetches samples in the parent process and another uses two workers. The assertions check features and labels against the original arrays before comparing label sums. With random augmentation, individual images can vary across workers. If a worker fails, retry the same sample with `num_workers=0` to inspect its index, input, and transform in one process. Worker startup and communication have a cost, especially when each sample is already resident in memory. Native workers can persist across epochs. The `pin_memory` option does not supply pinned transfers in this pipeline.
 
 ## Transform an image before collation
 
 <!-- cell:7 -->
 
-Resize the generated PIL image while it is still an image. For this byte-valued RGB input, `ToTensor()` produces a float32 NumPy array in channel-first order with values scaled to the interval from 0 to 1. Applying `ImageNormalize` with mean and standard deviation 0.5 per channel then maps that interval to −1 through 1. The actual extrema depend on the pixels that survive resizing. Check the three axes of the result in order: channels, height, width.
+Resize the generated PIL image while it is still an image. For this byte-valued RGB input, `ToTensor()` produces a float32 NumPy array in channel-first order with values scaled to the interval from 0 to 1. Applying `ImageNormalize` with mean and standard deviation 0.5 per channel then maps that interval to −1 through 1. The actual extrema depend on the pixels that survive resizing. Check the three axes in order, starting with channels, then height and width. For a three-dimensional NumPy input, `ToTensor()` preserves the axis order. Move the channel axis to the front explicitly or start from a PIL image.
 
 <!-- cell:8 -->
 
@@ -52,4 +52,4 @@ Putting this composition inside `__getitem__` gives the worker a whole sample to
 
 Here each sample waits briefly to simulate reading or decoding. Compare the batch results before timing anything. For a throughput measurement, count completed samples across several whole epochs and divide by elapsed time. Record worker startup separately. Prefetch can prepare a batch before your timer starts, so the fastest single batch measures little about the sustained rate. Repeat the experiment with the delay removed to estimate how much work workers could overlap in this example.
 
-**Try it.** Change the image batch size to three and predict every batch shape. Then return the sample index and verify that a shuffled epoch visits all eight images once when the final batch is kept. For a model to consume a batch, continue with [Defining and training a model](example.en.md).
+**Try it.** Change the image batch size to three and predict every batch shape. Then return the sample index and verify that a shuffled epoch visits all eight images once when the final batch is kept. Continue with [image classification from folders](image_classification.en.md) or [padding variable-length sequences](variable_length_batches.en.md).

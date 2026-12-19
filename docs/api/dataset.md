@@ -36,7 +36,17 @@ print(sizes)
 
 ## 数据集与加载工具
 
-详细说明：[jittor.dataset.Dataset](reference/dataset.md)
+结合[变长序列](../tutorials/variable_length_batches.md)练习自定义合批，或[用图片训练分类器](../tutorials/image_classification.md)。
+
+| 接口 | 用途 |
+|---|---|
+| [`Dataset`](reference/dataset.md) | 定义单个样本，遍历批次 |
+| [`Dataset.set_attrs`](reference/dataset-set-attrs.md) | 设置样本数、批量大小和加载选项 |
+| [`Dataset.set_epoch`](reference/dataset-set-epoch.md) | 按轮次重建打乱顺序 |
+| [`Dataset.collate_batch`](reference/dataset-collate-batch.md) | 合并字段或自定义补齐规则 |
+| [`DataLoader`](reference/data-loader.md) | 在已有数据集上配置批次 |
+| [`TensorDataset`](reference/tensor-dataset.md) | 沿首维配对已有张量 |
+| [`ImageFolder`](reference/image-folder.md) | 从分类目录读取图片和标签 |
 
 <!-- sphinx-only
 ```{toctree}
@@ -44,6 +54,12 @@ print(sizes)
 :maxdepth: 1
 
 reference/dataset
+reference/dataset-set-attrs
+reference/dataset-set-epoch
+reference/dataset-collate-batch
+reference/data-loader
+reference/tensor-dataset
+reference/image-folder
 ```
 -->
 

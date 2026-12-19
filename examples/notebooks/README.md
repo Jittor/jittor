@@ -17,8 +17,7 @@ notebook；**生成物（`.ipynb`）不进仓库**，一律写到仓库之外。
 跑完这一篇之后，按你的背景选一条主线：
 
 * **继续用原生 Jittor**（默认）→ 走下面的「第一线：原生 Jittor」。
-* **手上已有 PyTorch 代码** → 走「第二线：PyTorch 兼容」，让你的 `torch` 代码不改一行
-  跑在 Jittor 上。
+* **手上已有 PyTorch 代码** → 从「第二线：PyTorch 兼容」开始，先核对数据、模型输出和梯度，再迁移完整训练脚本。
 
 两条线可以都走，但**先走完一条**再换，混着读容易把两套设备模型和优化器语义记串。
 
@@ -33,7 +32,9 @@ notebook；**生成物（`.ipynb`）不进仓库**，一律写到仓库之外。
 | [算子与 Var](basics.md) | 两个核心概念；异步计算与 `sync` | 否 |
 | [设备与驻留](device_placement.md) | 数据到底在哪；全局 `use_cuda` 与 per-tensor 的差异；**读一个设备张量会把它搬走** | 部分小节需要 |
 | [模型定义与训练](example.md) | `Module`、参数、优化器、完整训练循环 | 否 |
-| [数据加载与预处理](data_pipeline.md) | 自定义 `Dataset`；`len(loader)`/`shuffle`/`num_workers` 的真实语义；`jt.transform` 与 torchvision 的差别 | 否 |
+| [数据加载与预处理](data_pipeline.md) | 定义样本，检查批次数、读取顺序和预处理结果 | 否 |
+| [用自己的图片训练分类器](image_classification.md) | 读取分类目录，检查像素值、训练并预测单张图片 | 否 |
+| [变长序列合批](variable_length_batches.md) | 自定义补齐和掩码，核对梯度和整轮误差 | 否 |
 | [检查点与断点续训](checkpointing.md) | 训练状态包含哪些部分；为什么只存权重会静默毁掉续训；`load_state_dict` 为什么不报错 | 否 |
 | [学习率调度与恢复](schedule_resume.md) | 两组参数的实际学习率、调度时机和恢复后的第二轮 | 否 |
 
@@ -118,13 +119,11 @@ PyTorch 不同，不先弄清楚，后面的性能问题会归因到错误的地
 | 教程 | 教什么 | 需要显卡 |
 | --- | --- | --- |
 | [用 PyTorch API 写 Jittor](torch_compat.md) | 怎么激活；激活后张量/模型/自动求导怎么用；设备与混合精度 | 部分小节需要 |
+| [划分与复用数据集](torch_data_split.md) | 保存划分、检查样本对应关系、复用训练集统计量 | 否 |
 | [把已有 PyTorch 脚本迁到 Jittor](torch_compat_migration.md) | 同一计算两种写法的数值对照；哪些**不用改**；跨前端存档的静默陷阱；兼容层的实测开销 | 否 |
-| [把真实的生态库跑在 Jittor 上](torch_ecosystem.md) | 别人写的库（transformers/diffusers/PEFT/MMCV）怎么带起来；**哪些库根本带不动**；怎么验证算得对；**15 个生态库各自的仓库与版本 pin** | 否 |
+| [把真实的生态库跑在 Jittor 上](torch_ecosystem.md) | 以第三方库为例，核对依赖版本和运行结果 | 否 |
 
-三篇的顺序是「从自己的代码，到别人的代码」：`torch_compat.md` 教你把自己的代码
-改成 `import torch`；`torch_compat_migration.md` 讲迁移时真正要动的那几处（以及哪些
-**不用**动）；`torch_ecosystem.md` 处理最省事也最容易踩空的一类——从 pip 装进来的
-第三方库，它的源码你改不了，也不该改。
+建议先激活兼容层，用同一组样本编号检查数据加载，再对照迁移前后的预测和训练过程。依赖第三方库时，先检查对应库的版本与支持范围。
 
 原生写法与兼容写法的对照速记：
 
@@ -135,11 +134,7 @@ PyTorch 不同，不先弄清楚，后面的性能问题会归因到错误的地
 | 设备 | 全局 `jt.flags.use_cuda` | 全局，或按 PyTorch 语义 `.cuda()` |
 | 入口 | `import jittor as jt` | 先 `activate()` 再 `import torch` |
 
-生态库（transformers / diffusers / PEFT 等）的接入方式与「哪些库根本带不动」见
-[把真实的生态库跑在 Jittor 上](torch_ecosystem.md)；那一篇的第 6 节列出
-[15 个生态库各自的仓库与钉住的版本](torch_ecosystem.md#6-生态库是并列的一个库一个仓库)——
-flash-attention、MiniMax-H3 与 transformers、vllm 是并列关系，布局、pin 规则与验证边界都相同。
-完整的已验证模型清单与门禁状态见维护者文档 `docs/compatibility/torch.md`。
+支持范围和已知限制见 [Torch 兼容指南](../../docs/compatibility/torch.md)。
 
 ---
 

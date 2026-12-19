@@ -14,14 +14,7 @@ kernelspec:
 
 # 数据加载与预处理：把数据喂进模型
 
-模型跑通之后，真实项目里最先出问题的地方往往不是算子，而是数据：形状对不上、类型对不上、
-GPU 在等 CPU 读文件。这一篇把 Jittor 的数据管道讲清楚：
-
-1. 怎么定义数据集、按批取数；
-2. `len(loader)`、`shuffle`、`drop_last`、`num_workers` 的**真实**语义；
-3. 预处理用 `jt.transform`，以及它和 `torchvision.transforms` 的差别。
-
-全篇用内存里现造的假数据，不下载任何东西，CPU 上几十秒跑完。
+从 64 个二维点开始，检查一条样本如何变成模型接收的一批张量。接着改变读取顺序和工作进程数，最后对 RGB 图片做预处理。可以在 CPU 上完成全部步骤，无需下载数据。多进程部分需要支持启动工作进程的环境。
 
 ## 1. 最小可跑的数据管道
 
@@ -54,39 +47,30 @@ class Blobs(jt.dataset.Dataset):
         return self.features[index], self.labels[index]
 ```
 
-两个要点：
+每行有两个坐标。坐标和为正时标签是 1，否则是 0。取一个样本会得到形状为 `(2,)` 的特征和形状为 `(1,)` 的标签。调用 `super().__init__()` 初始化分批选项，再用 `set_attrs(total_len=N)` 声明样本数。
 
-* `super().__init__()` 必须调用。`batch_size`、`shuffle`、`num_workers` 这些属性都是它装的，
-  不调用后面 `set_attrs` 会直接报 `AssertionError`。
-* `set_attrs(total_len=N)` 是"一共有多少条样本"。迭代和 `len()` 都依赖它。
-
-`__getitem__` 返回什么，批里就是什么。返回 **numpy 数组**最省事：Jittor 会把一批样本按字段
-堆叠起来（`np.stack`），再转成 `jt.Var`。返回 `jt.Var` 或 Python 的 `int`、`float` 标量也可以。需要精确控制标签类型时，显式指定 NumPy 数组的 dtype。
+标签保留长度为 1 的轴，合批后得到一列，适合与模型输出的单列数值逐项比较。原生合批也能处理 `jt.Var` 和 Python 整数、浮点数。若返回标量标签，合批后标签形状会变成 `(N,)`。此时和 `(N, 1)` 的预测直接相减，会广播出 `(N, N)` 个差值。先确认损失函数需要哪种形状。
 
 ## 2. 取批：`DataLoader`
 
 ```{code-cell} ipython3
-loader = jt.dataset.DataLoader(Blobs(), batch_size=16)
+dataset = Blobs()
+loader = jt.dataset.DataLoader(dataset, batch_size=16)
+assert loader is dataset and loader.total_len == 64 and len(loader) == 4
 
 print("样本总数:", loader.total_len)
 print("批次数  :", len(loader))
 
 for step, (x, y) in enumerate(loader):
+    assert tuple(x.shape) == (16, 2) and tuple(y.shape) == (16, 1)
     print("第 %d 批: x%s y%s" % (step, tuple(x.shape), tuple(y.shape)))
 ```
 
-`jt.dataset.DataLoader(...)` 不是一个新的加载器对象，它是个**函数**：对你的数据集调用
-`set_attrs`，然后**把同一个对象返回**。所以下面两行完全等价：
+输出应包含四批，每批特征为 `(16, 2)`，标签为 `(16, 1)`。默认合批先按字段堆叠 NumPy 数组，再转成 `jt.Var`。
 
-```{code-block} python
-loader = jt.dataset.DataLoader(Blobs(), batch_size=16, shuffle=True)
-loader = Blobs().set_attrs(batch_size=16, shuffle=True)
-```
+`jt.dataset.DataLoader` 调用当前数据集的 `set_attrs`，返回同一个对象。再次对原数据集设置验证批量也会改变训练批量。要保留两份配置，应创建两个实例。
 
-由此带来一个容易踩的点：**对同一个数据集调用两次 `DataLoader` 不会得到两个加载器**，
-第二次改的还是那个对象。要两份配置，就建两个数据集实例。
-
-`set_attrs` 能设的键（名字写错会立刻 `AssertionError`，不会静默忽略）：
+以下是原生 `Dataset` 的常用属性。
 
 | 键 | 含义 | 默认 |
 | --- | --- | --- |
@@ -114,13 +98,11 @@ for batch_size, drop_last in [(16, False), (16, True), (10, False), (10, True)]:
 64 条样本、每批 16 条，`len` 是 **4**——这是**批次数**，不是样本数。`drop_last=True` 会丢掉
 装不满的那一批：每批 10 条时 64 条装成 6 整批 + 剩 4 条，所以 `len` 从 7 变成 6。
 
-> `drop_last` 的默认值是 `False`：默认**会**留下最后一个小批。这和 PyTorch 一致，
-> 但和这个类的文档字符串里写的不一致，以代码为准。
+如果模型要求固定批量，可以丢弃尾批。统计验证指标时通常保留所有样本。
 
-### 一个陷阱：自己定义了 `__len__`
+### 重写 `__len__` 会改变什么
 
-PyTorch 的写法要求你实现 `__len__` 返回**样本数**。Jittor 里也允许，但它会**覆盖**基类的
-`__len__`，于是 `len(loader)` 的含义就跟着变了：
+有些从 PyTorch 迁来的数据集实现了返回样本数的 `__len__`。原生加载器就是数据集本身，所以 Python 会优先调用子类的方法。
 
 ```{code-cell} ipython3
 class TorchStyleBlobs(jt.dataset.Dataset):
@@ -146,19 +128,11 @@ print("迭代后 total_len:", torch_style.total_len)
 print("真正的批次数    :", torch_style.__batch_len__())
 ```
 
-两种写法都能正常迭代——Jittor 在第一次迭代时会把 `total_len` 从 `len(self)` 推出来。
-区别只在 `len()` 的含义：
-
-* **不定义 `__len__`**，用 `set_attrs(total_len=N)`：`len(loader)` = **批次数**。
-* **定义 `__len__` 返回样本数**（PyTorch 习惯）：`len(loader)` = **样本数**，
-  批次数要用 `loader.__batch_len__()`。
-
-写进度条、算 epoch 数的时候，先确认自己在哪一种里。要批次数又不想记，就用 `__batch_len__()`，
-它在两种写法下都对。
+第一次迭代时，Jittor 会从这里的 `__len__` 推断出 `total_len=64`。进度条如果预期 64 步、实际只跑了 4 步，检查它用的是样本数还是批次数。这个例子里，在样本总数确定后，`__batch_len__()` 返回 4。
 
 ## 4. 打乱与并行取数
 
-`shuffle=True` 时，**每次开始一个新的 `for ... in loader` 都会重新打乱**：
+设置 `shuffle=True` 后，每次开始迭代都会重新生成取样顺序。下面先打印两个批次中的标签。不同样本可能有相同的标签，想精确核对顺序时，需要同时返回样本编号。
 
 ```{code-cell} ipython3
 shuffled = jt.dataset.DataLoader(Blobs(), batch_size=16, shuffle=True)
@@ -175,36 +149,32 @@ print("第二轮第一批标签:", epoch2)
 print("两轮顺序相同?", epoch1 == epoch2)
 ```
 
-`num_workers` 决定用几个**后台进程**去跑 `__getitem__`。它不改变数据内容和顺序，
-只改变谁在干活：
+关掉打乱后，用固定数据比较单进程和两个工作进程。逐批核对特征和标签，避免仅比较总数时遗漏位置错配。
 
 ```{code-cell} ipython3
 serial = jt.dataset.DataLoader(Blobs(), batch_size=16, shuffle=False, num_workers=0)
 parallel = jt.dataset.DataLoader(Blobs(), batch_size=16, shuffle=False, num_workers=2)
 
-def batch_label_sums(loader):
-    return [int(y.reshape(-1).sum()) for _, y in loader]
+def check_batches(loader):
+    sums = []
+    for i, (x, y) in enumerate(loader):
+        section = slice(i * 16, (i + 1) * 16)
+        np.testing.assert_array_equal(x.numpy(), features[section])
+        np.testing.assert_array_equal(y.numpy(), labels[section])
+        sums.append(int(y.numpy().sum()))
+    assert len(sums) == 4
+    return sums
 
-print("串行   :", batch_label_sums(serial))
-print("两进程 :", batch_label_sums(parallel))
-print("内容一致:", batch_label_sums(serial) == batch_label_sums(parallel))
+serial_sums = check_batches(serial)
+assert check_batches(parallel) == serial_sums
+print(serial_sums)
 ```
 
-几个实际约束：
+这两种配置读取的是确定性样本。若 `__getitem__` 包含随机裁剪等操作，不同进程下同一张图的内容可能有差异。遇到加载错误时，先设 `num_workers=0`，在当前进程单独检查出错的索引、输入和变换。多进程需要启动和通信时间，适合在确认数据正确后再尝试。原生工作进程可以跨轮次复用，`pin_memory` 选项在这条加载路径上不会启用锁页传输。
 
-* worker 进程是 **fork** 出来的（Jittor 显式指定了 `fork`，因为在 Python 3.14 上默认的
-  `forkserver` 会试图 pickle 内部结构而直接失败）。fork 意味着**子进程里不能有未刷新的
-  文件句柄状态**，也不要指望 `__init__` 里临时开的东西能带过去。
-* 加了 worker 反而更慢是常事：进程启动有成本，而 `__getitem__` 太轻的时候，通信比计算贵。
-  只有当单条样本足够重（读盘、解码图片、增广）时才划算。
-* `pin_memory` 和 `persistent_workers` 这两个 PyTorch 参数**被接受但不起作用**。Jittor 的
-  worker 本来就长期存活（相当于 `persistent_workers=True`），而批次走的是普通可分页内存，
-  没有锁页带来的拷贝加速。传了不会报错，但别指望它有效果。
+## 5. 预处理图片
 
-## 5. 预处理：`jt.transform`
-
-`jt.transform` 提供的是一套**图像**变换。它和 `torchvision.transforms` 有三处必须知道的差别。
-图像相关的类依赖 Pillow（`pip install pillow`，教程工具链里已经带上了）。
+使用 Pillow 生成一张 RGB 图片。先缩放，再转换数值范围，最后逐通道标准化。
 
 ```{code-cell} ipython3
 from PIL import Image
@@ -220,32 +190,20 @@ preprocess = transform.Compose([
 ])
 
 sample = preprocess(picture)
+assert sample.shape == (3, 16, 16) and sample.dtype == np.float32
+assert -1 <= sample.min() <= sample.max() <= 1
 print("类型:", type(sample).__name__)     # 注意：numpy，不是 jt.Var
 print("形状:", sample.shape)              # CHW，不是 HWC
 print("范围: %.3f .. %.3f" % (sample.min(), sample.max()))
 ```
 
-**差别一：`ToTensor()` 返回的是 numpy，不是 `jt.Var`。** 它做的是"PIL/numpy → CHW float32、
-值域 [0, 1]"，仅此而已。真正的 `jt.Var` 是在 `DataLoader` 堆叠成批的那一步才产生的。
-所以别在 `__getitem__` 里手动 `jt.array(...)`——交给加载器做。
+对于这里的 8 位 PIL RGB 图片，`ToTensor()` 生成形状为 `(3, 16, 16)` 的 FP32 NumPy 数组，像素范围为 `[0, 1]`。每个通道减 0.5 再除以 0.5，就得到 `[-1, 1]` 范围内的数值。具体极值取决于缩放后的像素。
 
-**差别二：几个类改了名字。** 从 PyTorch 迁过来最容易在这里卡住：
+如果直接传入三维 NumPy 数组，`ToTensor()` 保留原来的轴顺序。对通道在最后的数组，应先把通道轴移到第一维，或先构造 PIL 图片。
 
-| torchvision | jt.transform | 说明 |
-| --- | --- | --- |
-| `Normalize(mean, std)` | `ImageNormalize(mean, std)` | 名字不同 |
-| `Grayscale(n)` | `Gray(num_output_channels)` | 名字不同 |
-| `ToTensor()` | `ToTensor()` | 同名，但返回 numpy |
-| `Resize` / `RandomCrop` / `CenterCrop` / `RandomHorizontalFlip` | 同名 | 几何类变换吃 PIL 图 |
-| `RandomResizedCrop` / `ColorJitter` / `RandomRotation` | 同名 | 同上 |
+### 在读取样本时预处理
 
-**差别三：几何变换只认 PIL 图。** 传 numpy 进去它内部会先转成 PIL 再改回来。所以
-`Compose` 里的顺序必须是：**先几何变换（PIL），再 `ToTensor`（变 numpy CHW），
-最后 `ImageNormalize`**。把 `ToTensor` 放前面会让后面的 `Resize` 走一趟多余的转换。
-
-### 变换放在哪里
-
-放在 `__getitem__` 里。这样每个样本的预处理会落在取数的那一步——也就能被 `num_workers` 并行掉：
+把变换放进 `__getitem__`。加载器合批时会增加批次轴，这里四张图得到 `(4, 3, 16, 16)` 的特征张量和 `(4, 1)` 的标签张量。
 
 ```{code-cell} ipython3
 N_IMG = 8
@@ -271,15 +229,13 @@ class ImageBlobs(jt.dataset.Dataset):
 
 image_loader = jt.dataset.DataLoader(ImageBlobs(), batch_size=4)
 for x, y in image_loader:
+    assert tuple(x.shape) == (4, 3, 16, 16) and tuple(y.shape) == (4, 1)
     print("一批图像:", tuple(x.shape), x.dtype, " 标签:", tuple(y.shape))
 ```
 
 ## 6. 取数也会是瓶颈
 
-`__getitem__` 里做的每一件事（读文件、解码、增广）都是**在 GPU 排队之前**发生的。它一慢，
-GPU 就空转——而这段时间在算子画像里看不到，因为根本没有算子。
-
-用一个刻意变慢的 `__getitem__` 来看多进程取数。先确认它**不改变数据**：
+每条样本增加短暂等待，模拟文件读取延迟。先检查两种配置得到的结果，再考虑实际训练中是否值得增加工作进程。
 
 ```{code-cell} ipython3
 class SlowBlobs(jt.dataset.Dataset):
@@ -300,44 +256,15 @@ def one_epoch(loader):
 serial = jt.dataset.DataLoader(SlowBlobs(0.02), batch_size=8, num_workers=0)
 parallel = jt.dataset.DataLoader(SlowBlobs(0.02), batch_size=8, num_workers=2)
 
-print("串行  :", one_epoch(serial))
-print("两进程:", one_epoch(parallel))
-print("内容一致:", one_epoch(serial) == one_epoch(parallel))
+expected = one_epoch(serial)
+assert len(expected) == 8 and one_epoch(parallel) == expected
+print(expected)
 ```
 
-### 为什么这里**故意不给**加速比
+### 如何测量加载速度
 
-多进程取数到底快多少，必须自己量；而**天真地量一定会得到错的结果**。两个坑：
+记录第一次迭代的启动时间，再跨多个完整轮次统计处理的样本数，用总样本数除以总耗时。预取可以在计时开始前准备好一批数据，最快的一批不能代表持续吞吐量。保持样本、批量和变换相同，把模拟延迟改为零再测一遍，可以估计有多少等待能与其他操作重叠。最终仍要观察实际训练每秒处理的样本数。
 
-* **进程启动的成本是固定的。** worker 要 fork、要建通信通道。把第一轮算进去，
-  `num_workers=2` 在小数据集上甚至会**更慢**——"多进程没用"这个常见结论多半就是这么来的。
-* **worker 会提前把后面的批装进缓冲区。** 所以紧接着的那一轮可能几乎瞬间返回：
-  它不是变快了，而是上一轮已经替它干完了。这台机器上实测过一组数字——
-  串行两轮 2.57 s，两进程两轮 0.64 s，算出来 **4.00x**。
+**练习**　把图片批量改为 3，预测每批的形状。再让数据集额外返回样本编号，打开打乱并保留最后一批，检查一轮是否恰好覆盖 8 张图片。
 
-最后一个数字就是最好的警示：**两个 worker 不可能有 4 倍**。越过理论上限的加速比不是好消息，
-是测量错了的信号。预取把上一个测量窗口的时间挪到了下一个窗口里，而启动成本又被热身吃掉了。
-
-正确的做法：**先热身一轮，然后按整段长时间求和**（不要取单轮最小值），并且拿这个
-上限去校验结果——2 个 worker 最多 2 倍，超过了就说明哪里有预取的残留。
-真实训练里数据集大、epoch 多，这两个坑都会被摊薄，但在小规模上量出来的数字**不能直接用**。
-
-所以：
-
-* worker 数不是越多越好，**先量一下再定**；
-* 单条样本很轻时（比如就是在内存里切一刀），加 worker 只会更慢；
-* worker 的存活期是整个数据集的生命周期，第一轮贵、之后便宜；
-* 判断"是不是卡在取数上"的方法很直接：把 `__getitem__` 里的活儿临时去掉再测一遍。
-  如果训练快了一大截，瓶颈就在取数，不在模型。
-
-## 7. 检查清单
-
-- `super().__init__()` 调了吗？没调的话 `set_attrs` 会报 `AssertionError`。
-- `total_len` 设了吗，还是靠自定义 `__len__`？两种写法下 `len(loader)` 含义不同。
-- `__getitem__` 返回的是数组吗？返回 Python 标量会在堆叠那一步失败。
-- 需要打乱吗？`shuffle` 默认是 `False`，每个 epoch 重新开始迭代才会重新打乱。
-- 最后一个小批要丢吗？`drop_last` 默认 `False`。
-- 预处理放在 `__getitem__` 里了吗？放在外面就吃不到 `num_workers`。
-- 取数够快吗？用"临时去掉 `__getitem__` 里的活儿再测一次"来判断。
-
-下一篇看训练的中断与恢复：[检查点与断点续训](checkpointing.md)。
+接下来可以[从分类目录加载图片](image_classification.md)，或学习[给变长序列补位并检查梯度](variable_length_batches.md)。

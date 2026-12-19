@@ -13,7 +13,6 @@
 - [第一次训练：从坐标预测类别](getting_started.md)
 - [算子与 Var](basics.md)
 - [设备与驻留：数据到底在哪](device_placement.md)
-- [数据加载与预处理：把数据喂进模型](data_pipeline.md)
 - [模型定义与训练](example.md)
 - [自动求导：梯度是怎么来的](autograd_details.md)
 - [检查点与断点续训](checkpointing.md)
@@ -26,10 +25,28 @@
 getting_started
 basics
 device_placement
-data_pipeline
 example
 autograd_details
 checkpointing
+```
+-->
+
+## 数据准备与批量加载
+
+- [数据加载与预处理：把数据喂进模型](data_pipeline.md)
+- [用自己的图片训练分类器](image_classification.md)
+- [把变长序列放进同一批，训练时忽略补位](variable_length_batches.md)
+- [用 Torch 接口划分并复用训练集和验证集](torch_data_split.md)
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+data_pipeline
+image_classification
+variable_length_batches
+torch_data_split
 ```
 -->
 
