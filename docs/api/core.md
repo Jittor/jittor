@@ -14,7 +14,23 @@
 
 [自动微分示例](../notes/index.md)展示了如何从三个输入值算出损失和梯度。需要更新参数时，参见[优化器](optim.md)。
 
-详细说明：[jittor.array](reference/array.md) · [jittor.grad](reference/grad.md) · [jittor.no_grad](reference/no-grad.md) · [jittor.enable_grad](reference/enable-grad.md) · [jittor.Module](reference/module.md) · [jittor.argmax](reference/argmax.md) · [jittor.reshape](reference/reshape.md) · [jittor.transpose](reference/transpose.md) · [jittor.stack](reference/stack.md) · [jittor.concat](reference/concat.md)
+## 参数与示例
+
+给定步长时用 `arange`，序列不包含终点。需要按指定点数从起点排到终点时用 `linspace`。
+
+矩阵运算可以从[拟合直线](../tutorials/least_squares.md)入手。想了解信号处理，可以试试[频谱分析与滤波](../tutorials/spectral_filtering.md)。
+
+| 用途 | 接口 |
+|---|---|
+| 从数据创建张量 | [`array`](reference/array.md) |
+| 按形状填充值 | [`zeros`](reference/zeros.md) · [`ones`](reference/ones.md) · [`full`](reference/full.md) |
+| 沿用已有张量形状 | [`zeros_like`](reference/zeros-like.md) · [`ones_like`](reference/ones-like.md) · [`full_like`](reference/full-like.md) |
+| 指定步长或点数 | [`arange`](reference/arange.md) · [`linspace`](reference/linspace.md) |
+| 调整形状和轴顺序 | [`reshape`](reference/reshape.md) · [`transpose`](reference/transpose.md) |
+| 合并多个张量 | [`stack`](reference/stack.md) · [`concat`](reference/concat.md) |
+| 查找最大值的位置 | [`argmax`](reference/argmax.md) |
+| 计算和控制梯度 | [`grad`](reference/grad.md) · [`no_grad`](reference/no-grad.md) · [`enable_grad`](reference/enable-grad.md) |
+| 定义模型 | [`Module`](reference/module.md) |
 
 <!-- sphinx-only
 ```{toctree}
@@ -22,15 +38,23 @@
 :maxdepth: 1
 
 reference/array
-reference/grad
-reference/no-grad
-reference/enable-grad
-reference/module
-reference/argmax
+reference/zeros
+reference/ones
+reference/full
+reference/zeros-like
+reference/ones-like
+reference/full-like
+reference/arange
+reference/linspace
 reference/reshape
 reference/transpose
 reference/stack
 reference/concat
+reference/argmax
+reference/grad
+reference/no-grad
+reference/enable-grad
+reference/module
 ```
 -->
 

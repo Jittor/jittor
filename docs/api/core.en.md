@@ -14,7 +14,23 @@ These names are available on `jittor`. See also [tensor methods](var.en.md) and 
 
 The [autodiff example](../notes/index.en.md) computes a loss and gradients from three input values. To update parameters, see [optimizers](optim.en.md).
 
-Detailed reference: [jittor.array](reference/array.en.md) · [jittor.grad](reference/grad.en.md) · [jittor.no_grad](reference/no-grad.en.md) · [jittor.enable_grad](reference/enable-grad.en.md) · [jittor.Module](reference/module.en.md) · [jittor.argmax](reference/argmax.en.md) · [jittor.reshape](reference/reshape.en.md) · [jittor.transpose](reference/transpose.en.md) · [jittor.stack](reference/stack.en.md) · [jittor.concat](reference/concat.en.md)
+## Parameters and examples
+
+Use `arange` to specify the step and exclude the stop value. Use `linspace` for an exact number of points spanning both ends of an interval.
+
+Try [fitting a line](../tutorials/least_squares.en.md) with a matrix and [filtering a signal](../tutorials/spectral_filtering.en.md) with the frequency axis.
+
+| Task | API |
+|---|---|
+| Create a tensor from data | [`array`](reference/array.en.md) |
+| Fill a given shape | [`zeros`](reference/zeros.en.md) · [`ones`](reference/ones.en.md) · [`full`](reference/full.en.md) |
+| Use an existing shape | [`zeros_like`](reference/zeros-like.en.md) · [`ones_like`](reference/ones-like.en.md) · [`full_like`](reference/full-like.en.md) |
+| Choose a step or a sample count | [`arange`](reference/arange.en.md) · [`linspace`](reference/linspace.en.md) |
+| Change the shape or axis order | [`reshape`](reference/reshape.en.md) · [`transpose`](reference/transpose.en.md) |
+| Combine tensors | [`stack`](reference/stack.en.md) · [`concat`](reference/concat.en.md) |
+| Locate a maximum | [`argmax`](reference/argmax.en.md) |
+| Compute or control gradients | [`grad`](reference/grad.en.md) · [`no_grad`](reference/no-grad.en.md) · [`enable_grad`](reference/enable-grad.en.md) |
+| Define a model | [`Module`](reference/module.en.md) |
 
 <!-- sphinx-only
 ```{toctree}
@@ -22,15 +38,23 @@ Detailed reference: [jittor.array](reference/array.en.md) · [jittor.grad](refer
 :maxdepth: 1
 
 reference/array.en
-reference/grad.en
-reference/no-grad.en
-reference/enable-grad.en
-reference/module.en
-reference/argmax.en
+reference/zeros.en
+reference/ones.en
+reference/full.en
+reference/zeros-like.en
+reference/ones-like.en
+reference/full-like.en
+reference/arange.en
+reference/linspace.en
 reference/reshape.en
 reference/transpose.en
 reference/stack.en
 reference/concat.en
+reference/argmax.en
+reference/grad.en
+reference/no-grad.en
+reference/enable-grad.en
+reference/module.en
 ```
 -->
 

@@ -92,6 +92,21 @@ custom_op.en
 ```
 -->
 
+## Numerical computing and signal processing
+
+- [Fit a line with QR decomposition](least_squares.en.md)
+- [Find and remove interference with a real Fourier transform](spectral_filtering.en.md)
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+least_squares.en
+spectral_filtering.en
+```
+-->
+
 ## Vision and sequences
 
 - [Train a residual network and measure what the shortcut changes](resnet_training.en.md)
@@ -141,6 +156,7 @@ diffusion.en
 ## Migrate a Torch project
 
 - [Train a model with the PyTorch API on Jittor](torch_compat.en.md)
+- [Split and merge attention heads with the Torch API](torch_tensor_layout.en.md)
 - [Migrate a PyTorch training script to Jittor](torch_compat_migration.en.md)
 - [Run a Torch-based library on Jittor](torch_ecosystem.en.md)
 
@@ -150,6 +166,7 @@ diffusion.en
 :maxdepth: 1
 
 torch_compat.en
+torch_tensor_layout.en
 torch_compat_migration.en
 torch_ecosystem.en
 ```

@@ -92,6 +92,21 @@ custom_op
 ```
 -->
 
+## 数值计算与信号处理
+
+- [用 QR 分解拟合一条直线](least_squares.md)
+- [用实数傅里叶变换定位和滤除干扰](spectral_filtering.md)
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+least_squares
+spectral_filtering
+```
+-->
+
 ## 视觉和序列建模
 
 - [训练一个残差网络：一个能读的对照实验](resnet_training.md)
@@ -141,6 +156,7 @@ diffusion
 ## 用 Torch 接口迁移模型
 
 - [用 PyTorch API 写 Jittor](torch_compat.md)
+- [用 Torch 接口拆分和合并注意力头](torch_tensor_layout.md)
 - [把已有 PyTorch 脚本迁到 Jittor](torch_compat_migration.md)
 - [把真实的生态库跑在 Jittor 上](torch_ecosystem.md)
 
@@ -150,6 +166,7 @@ diffusion
 :maxdepth: 1
 
 torch_compat
+torch_tensor_layout
 torch_compat_migration
 torch_ecosystem
 ```

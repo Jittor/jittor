@@ -14,13 +14,33 @@
 
 原生 `jt.grad(loss, x)` 直接返回梯度。兼容接口的 `loss.backward()` 返回 `None`，梯度累加到参与计算且需要求导的叶张量的 `.grad` 中。对多元素输出调用 `backward` 时，用 `gradient` 传入与输出同形状的上游梯度。
 
-详细说明：[torch.Tensor.backward](reference/torch-backward.md)
+## 参数与示例
+
+交换轴时用 `transpose` 或 `permute`。想在保留元素逻辑顺序的同时拆分或合并维度，可以用 `reshape`。必须与原张量共享存储时，用 `view` 检查能否直接按目标形状查看。
+
+通过[拆分和合并注意力头](../tutorials/torch_tensor_layout.md)，逐项检查为什么形状相同的张量可能在同一位置有不同的值。
+
+| 用途 | 接口 |
+|---|---|
+| 改变形状 | [`reshape`](reference/torch-tensor-reshape.md) · [`view`](reference/torch-tensor-view.md) · [`flatten`](reference/torch-tensor-flatten.md) |
+| 改变轴顺序 | [`transpose`](reference/torch-tensor-transpose.md) · [`permute`](reference/torch-tensor-permute.md) |
+| 增删长度为 1 的轴 | [`unsqueeze`](reference/torch-tensor-unsqueeze.md) · [`squeeze`](reference/torch-tensor-squeeze.md) |
+| 整理连续存储 | [`contiguous`](reference/torch-tensor-contiguous.md) |
+| 启动反向传播 | [`backward`](reference/torch-backward.md) |
 
 <!-- sphinx-only
 ```{toctree}
 :hidden:
 :maxdepth: 1
 
+reference/torch-tensor-reshape
+reference/torch-tensor-view
+reference/torch-tensor-flatten
+reference/torch-tensor-transpose
+reference/torch-tensor-permute
+reference/torch-tensor-unsqueeze
+reference/torch-tensor-squeeze
+reference/torch-tensor-contiguous
 reference/torch-backward
 ```
 -->

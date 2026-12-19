@@ -13,9 +13,17 @@
 
 原生代码常用 `jt.array` 创建 `jt.Var`。兼容接口中，`torch.tensor` 默认不跟踪梯度。要对浮点输入本身求导，创建时指定 `requires_grad=True`。仅训练模型参数时，输入无需开启求导。
 
-详细说明：[torch.tensor](reference/torch-tensor.md)
+## 参数与示例
 
-[no_grad](reference/torch-no-grad.md) · [enable_grad](reference/torch-enable-grad.md) · [inference_mode](reference/torch-inference-mode.md)
+给定步长时用 `arange`，序列不包含终点。需要按指定点数从起点排到终点时用 `linspace`。
+
+| 用途 | 接口 |
+|---|---|
+| 从数据创建张量 | [`tensor`](reference/torch-tensor.md) |
+| 按形状填充值 | [`ones`](reference/torch-ones.md) · [`full`](reference/torch-full.md) |
+| 沿用已有张量形状 | [`zeros_like`](reference/torch-zeros-like.md) · [`ones_like`](reference/torch-ones-like.md) · [`full_like`](reference/torch-full-like.md) · [`empty_like`](reference/torch-empty-like.md) |
+| 指定步长或点数 | [`arange`](reference/torch-arange.md) · [`linspace`](reference/torch-linspace.md) |
+| 控制梯度记录 | [`no_grad`](reference/torch-no-grad.md) · [`enable_grad`](reference/torch-enable-grad.md) · [`inference_mode`](reference/torch-inference-mode.md) |
 
 <!-- sphinx-only
 ```{toctree}
@@ -23,6 +31,14 @@
 :maxdepth: 1
 
 reference/torch-tensor
+reference/torch-ones
+reference/torch-full
+reference/torch-zeros-like
+reference/torch-ones-like
+reference/torch-full-like
+reference/torch-empty-like
+reference/torch-arange
+reference/torch-linspace
 reference/torch-no-grad
 reference/torch-enable-grad
 reference/torch-inference-mode

@@ -30,6 +30,8 @@ notebook；**生成物（`.ipynb`）不进仓库**，一律写到仓库之外。
 | 教程 | 教什么 | 需要显卡 |
 | --- | --- | --- |
 | [算子与 Var](basics.md) | 两个核心概念；异步计算与 `sync` | 否 |
+| [用 QR 分解拟合直线](least_squares.md) | 验证最小二乘解，检查残差和数值秩 | 否 |
+| [频谱分析与滤波](spectral_filtering.md) | 找出干扰频率，用原始长度还原信号 | 否 |
 | [设备与驻留](device_placement.md) | 数据到底在哪；全局 `use_cuda` 与 per-tensor 的差异；**读一个设备张量会把它搬走** | 部分小节需要 |
 | [模型定义与训练](example.md) | `Module`、参数、优化器、完整训练循环 | 否 |
 | [分类、标签与回归任务怎么选损失函数](choosing_a_loss.md) | 检查标签形状、权重和损失梯度 | 否 |
@@ -121,6 +123,7 @@ PyTorch 不同，不先弄清楚，后面的性能问题会归因到错误的地
 | 教程 | 教什么 | 需要显卡 |
 | --- | --- | --- |
 | [用 PyTorch API 写 Jittor](torch_compat.md) | 怎么激活；激活后张量/模型/自动求导怎么用；设备与混合精度 | 部分小节需要 |
+| [拆分和合并注意力头](torch_tensor_layout.md) | 检查元素顺序、步长、视图与副本 | 否 |
 | [划分与复用数据集](torch_data_split.md) | 保存划分、检查样本对应关系、复用训练集统计量 | 否 |
 | [把已有 PyTorch 脚本迁到 Jittor](torch_compat_migration.md) | 同一计算两种写法的数值对照；哪些**不用改**；跨前端存档的静默陷阱；兼容层的实测开销 | 否 |
 | [把真实的生态库跑在 Jittor 上](torch_ecosystem.md) | 以第三方库为例，核对依赖版本和运行结果 | 否 |
