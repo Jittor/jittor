@@ -212,6 +212,11 @@ def find_cuda_library(name, component=None):
         path = cuda_wheel_stack.find_library(name, component)
         if path:
             return path
+    matches = _cuda_library_candidates(name)
+    return matches[0] if matches else None
+
+
+def _cuda_library_candidates(name):
     dirs = cuda_lib_dirs or [globals().get("cuda_lib", ""), globals().get("cuda_bin", "")]
     if os.name == "nt":
         patterns = (name + "64*.dll", name + "*.dll")
@@ -226,10 +231,22 @@ def find_cuda_library(name, component=None):
         for pattern in patterns:
             matches.extend(glob.glob(os.path.join(directory, pattern)))
     matches = [os.path.abspath(path) for path in matches if os.path.isfile(path)]
-    if not matches:
+    return sorted(matches, key=_cuda_library_sort_key)
+
+
+def _find_external_nvrtc(cuda_major):
+    """Only NVRTC has a Toolkit fallback with a known Linux ABI mapping."""
+    if platform.system() != "Linux" or install_cuda.cuda_wheel._truthy(
+            os.environ.get("JITTOR_CUDA_WHEEL_STRICT")):
         return None
-    matches.sort(key=_cuda_library_sort_key)
-    return matches[0]
+    # Match the runtime wheel, even when a different nvcc compiled the code.
+    # Load the checked target so an unversioned alias cannot bypass the check.
+    pattern = re.compile(r"libnvrtc\.so\.%d(?:\.[0-9]+)*" % cuda_major)
+    for path in _cuda_library_candidates("nvrtc"):
+        target = os.path.realpath(path)
+        if pattern.fullmatch(os.path.basename(target)):
+            return target
+    return None
 
 
 def cuda_library_link_flags(name, path=None):
@@ -247,6 +264,9 @@ def preload_cuda_library(name, required=False):
 
     if cuda_wheel_stack:
         paths = cuda_wheel_stack.preload_paths(name)
+        if not paths and name == "nvrtc":
+            path = _find_external_nvrtc(cuda_wheel_stack.cuda_major)
+            paths = [path] if path else []
     else:
         path = find_cuda_library(name)
         paths = [path] if path else []
