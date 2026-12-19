@@ -71,6 +71,43 @@ class TestTorchCumulativeFidelityMetadata(unittest.TestCase):
 
 
 class TestTorchCumulative(cu.JittorTestCase):
+    def test_cumprod_schedule_preserves_stopped_inputs(self, device):
+        beta = torch.linspace(.001, .02, 1000, dtype=torch.float32, device=device) ** 2
+        alpha = 1 - beta
+        running = torch.cumprod(alpha, dim=0)
+        sigma = ((1 - running) / running) ** .5
+        for value in (beta, alpha, running, sigma):
+            self.assertFalse(value.requires_grad)
+        sigma.sync()
+        self.assertEqual(sigma.location(), "cpu" if device == "cpu" else "device")
+        np.testing.assert_allclose(sigma.cpu().numpy()[-1], .38826, atol=1e-5)
+
+    def test_cumulative_grad_follows_input(self, device):
+        for dtype in (torch.float32, torch.float64):
+            for name in ("cumprod", "cumsum", "cummax", "cummin", "logcumsumexp"):
+                with self.subTest(dtype=dtype, scan=name):
+                    x = torch.tensor([2., 3., 1.], dtype=dtype, device=device)
+                    for requires_grad in (False, True):
+                        x.requires_grad_(requires_grad)
+                        result = getattr(torch, name)(x, dim=0)
+                        if isinstance(result, tuple):
+                            result, indices = result
+                            self.assertFalse(indices.requires_grad)
+                        self.assertEqual(result.requires_grad, requires_grad)
+                        result.sync()
+                        self.assertEqual(result.location(), "cpu" if device == "cpu" else "device")
+                    if name == "cumprod":
+                        result.sum().backward()
+                        np.testing.assert_array_equal(x.grad.cpu().numpy(), [7., 4., 6.])
+
+    def test_singleton_cumprod_respects_no_grad(self, device):
+        x = torch.ones((2, 1), dtype=torch.float64, device=device, requires_grad=True)
+        with torch.no_grad():
+            result = x.cumprod(-1)
+        self.assertFalse(result.requires_grad)
+        self.assertTrue(x.requires_grad)
+        np.testing.assert_array_equal(result.cpu().numpy(), [[1.], [1.]])
+
     def test_cumsum_matches_a_float64_reference(self, device):
         actual = torch.cumsum(torch.tensor(SMALL), 1).numpy()
         expected = np.cumsum(SMALL.astype("float64"), axis=1)
