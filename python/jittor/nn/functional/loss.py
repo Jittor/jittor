@@ -187,6 +187,11 @@ def _checked_class_target(target, classes, ignore_index):
 
 
 def cross_entropy_loss(output, target, weight=None, ignore_index=None,reduction='mean'):
+    if output.ndim == 1 and target.ndim == 0:
+        # Treat a single class vector as one row for every backend.
+        loss = cross_entropy_loss(output.unsqueeze(0), target.unsqueeze(0),
+                                  weight=weight, ignore_index=ignore_index, reduction=reduction)
+        return loss.reshape(()) if reduction == "none" else loss
     if _CUDA_EAGER_CE is not None and reduction in _RED_MODE:
         eager = _CUDA_EAGER_CE(
             output, target, weight,
