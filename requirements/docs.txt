@@ -16,7 +16,6 @@ defusedxml==0.7.1
 docutils==0.22.4
 executing==2.2.1
 fastjsonschema==2.22.1
-furo==2025.12.19
 idna==3.18
 imagesize==2.0.1
 importlib-metadata==6.7.0; python_version < "3.8"
@@ -51,6 +50,7 @@ prompt-toolkit==3.0.53
 psutil==7.2.2
 ptyprocess==0.7.0
 pure-eval==0.2.3
+pydata-sphinx-theme==0.20.0
 pygments==2.20.0
 python-dateutil==2.9.0.post0
 pyyaml==6.0.3
@@ -63,7 +63,7 @@ six==1.17.0
 snowballstemmer==3.1.1
 soupsieve==4.0
 sphinx==9.0.4
-sphinx-basic-ng==1.0.0b2
+sphinx-book-theme==1.4.0
 sphinx-intl==2.3.2
 sphinxcontrib-applehelp==2.0.0
 sphinxcontrib-devhelp==2.0.0

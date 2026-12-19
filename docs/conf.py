@@ -66,14 +66,19 @@ nitpick_ignore = [
     ("py:func", "vector_norm"),
 ]
 
-html_theme = "furo"
+html_theme = "sphinx_book_theme"
 html_title = "Jittor documentation"
 html_logo = "_static/logo.png"
 html_static_path = ["_static"]
 html_theme_options = {
-    "source_repository": "https://github.com/Jittor/jittor/",
-    "source_branch": "master",
-    "source_directory": "docs/",
+    "repository_url": "https://github.com/Jittor/jittor",
+    "repository_branch": "master",
+    "path_to_docs": "docs",
+    "use_repository_button": True,
+    "use_issues_button": True,
+    "use_edit_page_button": True,
+    "show_toc_level": 2,
+    "navigation_with_keys": False,
 }
 
 

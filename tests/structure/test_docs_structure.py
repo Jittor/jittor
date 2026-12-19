@@ -89,7 +89,7 @@ class TestDocsStructure(unittest.TestCase):
         tree = ast.parse(source, filename=str(path), feature_version=(3, 7))
         self.assertEqual(ast.literal_eval(_assignment(tree, "extensions")), EXPECTED_EXTENSIONS)
         self.assertEqual(ast.literal_eval(_assignment(tree, "source_suffix")), {".md": "markdown"})
-        self.assertEqual(ast.literal_eval(_assignment(tree, "html_theme")), "furo")
+        self.assertEqual(ast.literal_eval(_assignment(tree, "html_theme")), "sphinx_book_theme")
         self.assertIs(ast.literal_eval(_assignment(tree, "autosummary_generate")), False)
         self.assertIs(ast.literal_eval(_assignment(tree, "nitpicky")), True)
         intersphinx = ast.literal_eval(_assignment(tree, "intersphinx_mapping"))
@@ -369,7 +369,7 @@ class TestDocsStructure(unittest.TestCase):
             {
                 "sphinx",
                 "myst-parser",
-                "furo",
+                "sphinx-book-theme",
                 "sphinx-intl",
                 "jupytext==1.17.3",
                 "nbconvert",
