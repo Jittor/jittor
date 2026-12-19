@@ -305,6 +305,18 @@ def test_geometric_kl_endpoints(device):
 
 
 @pytest.mark.parametrize("device", _devices())
+def test_geometric_kl_extreme_logits(device):
+    with jt.flag_scope(use_cuda=int(device == "cuda")), _guard(device):
+        logits = _to_device(jt.array([-120., 20.], dtype="float32"), device)
+        result = kl_divergence(Geometric(probs=0.5), Geometric(logits=logits))
+        _expect_location(result, device)
+        # At p=0.5 the expected failure count is one.
+        expected = [math.log1p(math.exp(z)) + math.log1p(math.exp(-z)) - math.log(4)
+                    for z in (-120., 20.)]
+        np.testing.assert_allclose(result.numpy(), expected, rtol=1e-6)
+
+
+@pytest.mark.parametrize("device", _devices())
 def test_scalar_bernoulli_mode_and_relaxed_sampling(device):
     with jt.flag_scope(use_cuda=int(device == "cuda")), _guard(device):
         jt.set_global_seed(123)

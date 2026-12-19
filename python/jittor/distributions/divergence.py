@@ -11,7 +11,7 @@
 
 import math
 from .continuous import Normal, Uniform
-from .discrete import Categorical, OneHotCategorical, Geometric, Bernoulli, _masked_log_failure
+from .discrete import Categorical, OneHotCategorical, Geometric, Bernoulli
 from ._utils import _as_var
 
 
@@ -46,13 +46,14 @@ def kl_divergence(cur_dist, old_dist):
             return math.inf
         return res
     if isinstance(cur_dist, Geometric):
-        source, target = _as_var(cur_dist.probs), _as_var(old_dist.probs)
-        source_one, target_one = source == 1, target == 1
-        log_target = jt.log(target)
-        log_ratio = (_masked_log_failure(source, source_one) -
-                     _masked_log_failure(target, target_one))
-        divergence = jt.log(source) - log_target + (1 - source) / source * log_ratio
-        return jt.ternary(source_one, -log_target, jt.ternary(target_one, math.inf, divergence))
+        # Both log probabilities are affine in the failure count, so their
+        # expectation uses only its mean. Keep finite logits off the sigmoid path.
+        if cur_dist._from_logits:
+            mean = jt.exp(-_as_var(cur_dist.logits))
+        else:
+            source = _as_var(cur_dist.probs)
+            mean = (1 - source) / source
+        return cur_dist.log_prob(mean) - old_dist.log_prob(mean)
     if isinstance(cur_dist, Bernoulli):
         # KL(p||q) = p*log(p/q) + (1-p)*log((1-p)/(1-q))
         p, q = cur_dist.probs, old_dist.probs
