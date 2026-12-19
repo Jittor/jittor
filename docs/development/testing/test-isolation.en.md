@@ -118,9 +118,12 @@ For an installation-resolution test that deliberately excludes repository paths,
 requested device inside the child. Do not infer residency from a flag or available GPU:
 
 ```python
-where = x.location()
-expected = "device" if device == "cuda" else "cpu"
-assert where == expected, "child asked for %s, tensor is on %s" % (device, where)
+import jittor as jt
+
+with jt.flag_scope(use_cuda=1):
+    x = (jt.ones((2,)) + 1).sync()
+    assert str(x.device).startswith("cuda"), x.device
+    assert x.tolist() == [2.0, 2.0]
 ```
 
 This example checks CPU/CUDA placement; other backends need their corresponding actual-device

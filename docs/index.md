@@ -2,73 +2,37 @@
 
 [English](index.en.md)
 
-Jittor 是一个基于即时编译的深度学习框架。你可以使用原生 Jittor API，
-或通过 `jittor-compat` 运行符合其支持范围的 PyTorch 代码。
+在 Python 中搭建模型，计算梯度，在 CPU 或加速器上训练。Jittor 把张量运算组成计算图，合并可以一起执行的操作，按需编译并缓存计算内核。
 
-## 开始使用
+## 第一次使用
 
-第一次使用请按顺序阅读：
-
-1. [安装与环境](getting-started/installation.md)：选择安装方式，确认解释器与编译器。
-2. [第一个训练示例](getting-started/quickstart.md)：在 CPU 上完成前向、反向和参数更新。
-3. [继续学习](getting-started/index.md)：选择原生 Jittor 或 Torch 兼容教程。
-
-已有 PyTorch 项目，请从 [Torch 兼容](compatibility/index.md) 开始；
-接入 vLLM、Transformers 等库时，还需核对 [JittorEcosystem](https://github.com/JittorEcosystem)
-中对应项目的版本和设备支持。
+1. [安装 Jittor](getting-started/installation.md)，选择 CPU 或 NVIDIA GPU，检查第一笔计算的位置和结果。
+2. [训练一个线性模型](getting-started/quickstart.md)，用四个样本学会预测，再用新输入检查模型。
+3. [选择下一步](getting-started/index.md)，学习加载数据、保存模型或使用已有的 PyTorch 代码。
 
 ## 按任务查找
 
-| 你要做什么 | 阅读入口 |
+| 目标 | 入口 |
 | --- | --- |
-| 配置硬件、分布式训练或排查运行问题 | [使用指南](guides/index.md) |
-| 查看函数、类和参数 | [API 参考](api/index.md) |
-| 理解设备、精度和惰性执行 | [核心概念](notes/index.md) |
-| 分析耗时、显存或对比性能 | [性能优化](performance/index.md) |
-| 修改框架、添加功能或运行测试 | [开发指南](development/index.md) |
-| 了解升级变化、社区项目和研究方向 | [项目资料](project/index.md) |
-
-## 使用前确认
-
-[平台支持](guides/hardware/platform-support.md) 区分持续测试与历史验证；
-[已知限制](guides/known-limitations.md) 列出使用时需要注意的边界。
-历史测量只适用于原记录的提交与环境，不代表当前版本已经重新验收。
+| 配置设备、选择精度、扩展到多卡 | [使用指南](guides/index.md) · [平台支持](guides/hardware/platform-support.md) |
+| 迁移已有模型或 C++ 扩展 | [Torch](compatibility/index.md) |
+| 定位报错、运行慢或显存不足 | [调试](guides/debugging.md) · [性能分析](performance/index.md) |
+| 查函数、参数和环境变量 | [API](api/index.md) · [环境变量](guides/environment.md) |
+| 理解计算图、自动微分和 JIT | [核心概念](notes/index.md) |
+| 参与开发或查阅版本变化 | [开发与维护](development/index.md) · [项目资料](project/index.md) |
 
 <!-- sphinx-only
 ```{toctree}
 :hidden:
 :maxdepth: 2
-:caption: 使用 Jittor
 
 getting-started/index
 guides/index
 compatibility/index
 performance/index
-```
--->
-
-<!-- sphinx-only
-```{toctree}
-:hidden:
-:maxdepth: 2
-:caption: 参考与开发
-
 api/index
 notes/index
 development/index
 project/index
 ```
 -->
-
-<!-- sphinx-only
-```{toctree}
-:hidden:
-:maxdepth: 1
-:caption: Language
-
-index.en
-```
--->
-
-[源码](https://github.com/Jittor/jittor/tree/master) ·
-[问题反馈](https://github.com/Jittor/jittor/issues)

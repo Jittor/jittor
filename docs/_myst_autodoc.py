@@ -4,6 +4,10 @@ from __future__ import print_function
 
 from docutils import nodes
 from docutils.parsers.rst import directives
+import csv
+import re
+import subprocess
+import sys
 import importlib
 import inspect
 import json
@@ -110,7 +114,7 @@ def _public_members(module_name):
 
 
 class PublicAutomoduleBridge(RstDirectiveBridge):
-    """Render stable API objects richly and every other public export literally."""
+    """Render stable API objects richly with a localized reference for other callables."""
 
     required_arguments = 1
 
@@ -159,32 +163,98 @@ class PublicAutomoduleBridge(RstDirectiveBridge):
         result = super(PublicAutomoduleBridge, self).run()
         if self.env.docname.endswith(".en"):
             _local_api_targets(result, self.state.document)
-        for member, value, _directive in _public_members(module_name):
-            qualified = module_name + "." + member
-            if qualified in rich_objects:
-                continue
-            signature = ""
-            if callable(value):
-                try:
-                    signature = str(inspect.signature(value))
-                except (TypeError, ValueError):
-                    signature = "(...)"
-            container = nodes.container(classes=["api-public-export"])
-            container["ids"].append("public-api-" + qualified)
-            heading = nodes.paragraph()
-            heading += nodes.literal(text=qualified + signature)
-            heading["translatable"] = False
-            container += heading
-            docstring = inspect.getdoc(value)
-            if docstring:
-                literal = nodes.literal_block(text=docstring)
-                literal["language"] = "text"
-                # Legacy raw docs stay in their canonical language until promoted
-                # into the machine-readable stable API inventory.
-                literal["translatable"] = False
-                container += literal
-            result.append(container)
-        return result
+        return result + _entries(self, module_name, rich_objects)
+
+
+def _entries(directive, module, skip=()):
+    env = directive.env
+    for filename in ('api/descriptions.tsv', '_api_catalog.py'):
+        env.note_dependency(str(Path(env.srcdir) / filename))
+    result = []
+    english = env.docname.endswith('.en')
+    letters = {}
+    for name, (signature, kind) in env.app.api_signatures[module].items():
+        qualified = module + '.' + name
+        if qualified in skip:
+            continue
+        # Sphinx search and intersphinx need one canonical target per object.
+        if not english:
+            env.get_domain('py').note_object(qualified, kind, qualified, location=directive.get_location())
+        letters.setdefault(name[0].upper(), qualified)
+        container = nodes.container(classes=['api-public-export'], ids=[qualified])
+        heading = nodes.paragraph()
+        heading += nodes.literal(text=qualified + _clean_signature(signature))
+        heading += nodes.reference('', ' ¶', refuri='#' + qualified, classes=['api-permalink'])
+        container += heading
+        container += nodes.paragraph(text=_description(env.app, qualified, english))
+        result.append(container)
+    if len(result) >= 40:
+        jumps = nodes.paragraph(classes=['api-letters'])
+        jumps += nodes.Text('Jump to: ' if english else '按首字母跳转：')
+        for letter, target in letters.items():
+            jumps += nodes.reference('', letter, refuri='#' + target)
+            jumps += nodes.Text(' ')
+        result.insert(0, jumps)
+    return result
+
+
+class ApiList(SphinxDirective):
+    """Document methods and modules which cannot be imported in the builder."""
+
+    required_arguments = 1
+
+    def run(self):
+        return _entries(self, self.arguments[0])
+
+
+def _load_catalog(app):
+    """Read declared modules from the pages. Torch activation must stay isolated."""
+    root = Path(app.srcdir)
+    sources = [path for path in (root / 'api').glob('*.md') if not path.name.endswith('.en.md')]
+    names = {name for path in sources for name in re.findall(
+        r'^:::{(?:autopublicmodule|apilist)} (\S+)', path.read_text(encoding='utf-8'), re.M
+    )}
+    app.api_signatures = {}
+    for package in ('jittor', 'torch'):
+        modules = sorted(n for n in names if n.split('.')[0] == package)
+        if modules:
+            command = [sys.executable, str(root / '_api_catalog.py'), *modules]
+            result = subprocess.check_output(command, text=True)
+            app.api_signatures.update(json.loads(result.splitlines()[-1]))
+    app.api_descriptions = {}
+    with (root / 'api' / 'descriptions.tsv').open(encoding='utf-8') as stream:
+        for row in csv.DictReader(stream, delimiter='\t'):
+            for name in row['names'].split():
+                if name in app.api_descriptions or not row['zh'] or not row['en']:
+                    raise ValueError('Duplicate or incomplete API description: ' + name)
+                app.api_descriptions[name] = (row['zh'], row['en'])
+
+
+def _description(app, qualified, english):
+    name = qualified.rsplit('.', 1)[-1]
+    for key in (qualified, name):
+        if key in app.api_descriptions:
+            return app.api_descriptions[key][english]
+    if name.endswith('_') and name[:-1] in app.api_descriptions:
+        text = app.api_descriptions[name[:-1]][english]
+        return text + (' Updates the input in place.' if english else '直接写回原张量。')
+    raise ValueError('Add a bilingual entry to api/descriptions.tsv for ' + qualified)
+
+
+def _localized_docstring(app, what, name, obj, options, lines):
+    if what in ('function', 'class') and app.env.docname.startswith('api/'):
+        lines[:] = [_description(app, name, app.env.docname.endswith('.en'))]
+
+
+def _clean_signature(signature):
+    if not signature:
+        return signature
+    signature = re.sub(r"['\"][^'\"]*/\.cache/jittor/[^'\"]*['\"]", '...', signature)
+    return re.sub(r'<[^>]* at 0x[\da-fA-F]+>', '...', signature)
+
+
+def _public_signature(app, what, name, obj, options, signature, annotation):
+    return _clean_signature(signature), annotation
 
 
 def _register_bridges(app, config):
@@ -196,9 +266,13 @@ def _register_bridges(app, config):
         alias = _directive_alias(name, directive_class)
         directives.register_directive(_ALIAS_PREFIX + name, alias)
         directives.register_directive(name, RstDirectiveBridge)
+    directives.register_directive("apilist", ApiList)
     directives.register_directive("autopublicmodule", PublicAutomoduleBridge)
 
 
 def setup(app):
+    app.connect("builder-inited", _load_catalog)
+    app.connect("autodoc-process-docstring", _localized_docstring, priority=100)
+    app.connect("autodoc-process-signature", _public_signature)
     app.connect("config-inited", _register_bridges, priority=900)
     return {"parallel_read_safe": True, "parallel_write_safe": True}

@@ -1,17 +1,22 @@
-# 神经网络 API
+# jittor.nn
 
-[本栏目目录](index.md) · [English](nn.en.md)
+[返回目录](index.md) · [English](nn.en.md)
 
-用 `from jittor import nn` 导入网络层与函数式算子。有状态的层在 `nn.modules`，
-无状态的函数在 `nn.functional`。
+构造网络层与管理模型状态。
 
-定义模型时查找层、激活函数与损失的参数和输入形状。优化器与训练循环分别见下方链接。
+| 接口 | 参数和返回值 | 常见区别 |
+| --- | --- | --- |
+| `nn.Module` | 子类在 `execute` 中接收输入、返回计算结果。调用实例 `model(x)` 得到这个结果。 | 调用实例会运行已注册的前向钩子。Torch 兼容模式的子类使用 `forward`。 |
+| `nn.Linear(in_features, out_features, bias=True)` | 返回一个线性层。输入最后一维须为 `in_features`，输出将该维变为 `out_features`。 | 权重形状为 `(out_features, in_features)`。设 `bias=False` 可省去偏置。 |
+| `model.parameters()` | 默认递归返回模型及子模块的参数列表，可交给优化器。 | 需要同时查看参数名时用 `named_parameters()`。 |
+| `model.eval()` 和 `model.train()` | 切换模型和子模块的推理或训练行为，返回模型本身。 | `eval()` 影响 Dropout 和批归一化。推理时若要关闭求导，另用 `jt.no_grad()`。 |
+
+[快速开始](../getting-started/quickstart.md)把四个单特征样本送入 `nn.Linear(1, 1)`，输入与输出形状都是 `(4, 1)`。
 
 :::{autopublicmodule} jittor.nn
 :::
 
-## 相关页面
+## jittor.Module
 
-- [优化器 API](optim.md)
-- [初始化 API](init.md)
-- [快速开始](../getting-started/quickstart.md)
+:::{apilist} jittor.Module
+:::

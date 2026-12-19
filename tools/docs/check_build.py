@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import re
 import sys
+import zlib
 
 
 def _check_api(html_root, inventory_path):
@@ -38,6 +39,53 @@ def _check_api(html_root, inventory_path):
     return issues, checked
 
 
+def _check_navigation(html_root, docs_root):
+    """Every source has a same-language sidebar and a link to its translation."""
+    issues = []
+    count = 0
+    # The Sphinx v2 inventory has four header lines and a zlib-compressed body.
+    inventory = (html_root / 'objects.inv').read_bytes().split(b'\n', 4)[-1]
+    indexed = {}
+    for line in zlib.decompress(inventory).decode('utf-8').splitlines():
+        if line.startswith(('jittor.', 'torch.')):
+            name, _, _, location, _ = line.split(maxsplit=4)
+            indexed[name] = location.replace('$', name)
+    for page in docs_root.rglob('*.md'):
+        relative = page.relative_to(docs_root)
+        if any(part.startswith(('_', '.')) for part in relative.parts):
+            continue
+        destination = html_root / relative.with_suffix('.html')
+        if not destination.is_file():
+            issues.append('missing rendered page: {}'.format(relative))
+            continue
+        source = destination.read_text(encoding='utf-8')
+        english = page.name.endswith('.en.md')
+        other = page.name[:-6] + '.html' if english else page.stem + '.en.html'
+        if 'href="{}" rel="alternate"'.format(other) not in source:
+            issues.append('missing translation link in {}'.format(relative))
+        if source.count('search-button-field') != 1:
+            issues.append('expected one search button in {}'.format(relative))
+        sidebar = re.search(r'<nav class="bd-links\b.*?</nav>', source, re.S)
+        links = re.findall(r'href="([^"#]+\.html)"', sidebar.group() if sidebar else '')
+        if not links or any(link.endswith('.en.html') != english for link in links):
+            issues.append('missing or mixed-language navigation in {}'.format(relative))
+        if relative.parts[0] != 'api' or english:
+            continue
+        translated = destination.with_name(other)
+        if not translated.exists():
+            continue
+        pattern = r'\bid="((?:torch|jittor)\.[^"]+)"'
+        original = Counter(re.findall(pattern, source))
+        localized = Counter(re.findall(pattern, translated.read_text(encoding='utf-8')))
+        if original != localized or any(n != 1 for n in original.values()):
+            issues.append('mismatched or duplicate API anchors in {}'.format(relative))
+        for name in original:
+            if indexed.get(name) != relative.with_suffix('.html').as_posix() + '#' + name:
+                issues.append('missing or incorrect search target for {}'.format(name))
+        count += len(original)
+    return issues, count
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--html", type=Path, required=True)
@@ -59,11 +107,13 @@ def main(argv=None):
         issues.append("rendered logo is missing or empty")
     api_issues, checked = _check_api(html_root, args.inventory.resolve())
     issues.extend(api_issues)
+    navigation, entries = _check_navigation(html_root, args.inventory.resolve().parents[1])
+    issues.extend(navigation)
 
     if issues:
         print("\n".join("ERROR: " + issue for issue in issues), file=sys.stderr)
         return 1
-    print("documentation build OK: {} API objects".format(checked))
+    print("documentation build OK: {} API objects, {} paired entries".format(checked, entries))
     return 0
 
 

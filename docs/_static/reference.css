@@ -1,0 +1,12 @@
+.api-public-export {
+    padding: .8rem 0;
+    border-top: 1px solid var(--pst-color-border);
+    scroll-margin-top: 5rem;
+    overflow-wrap: anywhere;
+}
+.api-public-export p { margin-bottom: .4rem; }
+.api-public-export code { white-space: normal; }
+.api-public-export:target { background: var(--pst-color-target); }
+.api-permalink { text-decoration: none; }
+
+.api-letters a { display: inline-block; padding: .25rem .4rem; }

@@ -1,22 +1,29 @@
-# Optimizer API
+# jittor.optim
 
-[Section contents](index.en.md) · [中文](optim.md)
+[Contents](index.en.md) · [中文](optim.md)
 
-Optimizers live in `jittor.optim`, and learning-rate schedules live in
-`jittor.lr_scheduler`.
+Update parameters, clear gradients and schedule learning rates.
 
-Native training commonly passes the loss to `step(loss)`. Torch-compatible training has a different calling convention; see the [Torch guide](../compatibility/torch.en.md).
+The [quickstart](../getting-started/quickstart.en.md) trains a linear model with `SGD`. Pass the model parameters as `params` and the learning rate as `lr`. The native calls below modify parameters or gradients and return `None`.
+
+| Goal | Call | Effect on gradients and parameters |
+| --- | --- | --- |
+| Update after each batch | `optimizer.step(loss)` | Differentiate the batch loss, update parameters and clear gradients. |
+| Accumulate across batches | `optimizer.backward(loss)` | Call once per batch to add gradients to the current total without updating parameters. |
+| Apply accumulated gradients | `optimizer.step()` | Update parameters and clear gradients. Omit the loss to avoid differentiating it again. |
+| Discard pending gradients | `optimizer.zero_grad()` | Clear gradients without changing parameters. |
+
+In native training the optimizer runs backpropagation. Call `loss.backward()` on the loss tensor when [training with the Torch compatibility API](../compatibility/torch.en.md).
 
 :::{autopublicmodule} jittor.optim
 :::
 
-## Learning-rate schedules
+## jittor.optim.Optimizer
+
+:::{apilist} jittor.optim.Optimizer
+:::
+
+## jittor.lr_scheduler
 
 :::{autopublicmodule} jittor.lr_scheduler
 :::
-
-## Related pages
-
-- [Neural Network API](nn.en.md)
-- [Core API](core.en.md)
-- [Quickstart](../getting-started/quickstart.en.md)

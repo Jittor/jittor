@@ -1,22 +1,23 @@
 # 开发与维护
 
-[文档首页](../index.md) · [English](index.en.md)
+[返回目录](../index.md) · [English](index.en.md)
 
-按你要做的改动阅读。先按[贡献指南](contributing.md)准备环境，再用下面前三篇
-确定代码放哪里、该跑什么测试。专题页是按需查阅的实现契约，不要求从头读完。
+本节面向修改框架、扩展设备支持或编写文档的贡献者。如果你在训练模型，请先查[使用指南](../guides/index.md)。遇到程序报错请从[调试](../guides/debugging.md)开始。
 
-## 开始一次改动
+## 第一次贡献
 
+- [怎样贡献代码和文档](contributing.md)
 - [整体架构与运行原理](architecture-overview.md)
-- [仓库、打包与资源边界](repository-layout.md)
-- [查找源码归属](source-architecture.md)
-- [选择并运行测试](testing/test-system.md)
+- [仓库布局](repository-layout.md)
+- [源码架构与模块边界](source-architecture.md)
+- [测试体系](testing/test-system.md)
 
 <!-- sphinx-only
 ```{toctree}
 :hidden:
 :maxdepth: 1
 
+contributing
 architecture-overview
 repository-layout
 source-architecture
@@ -24,15 +25,15 @@ testing/test-system
 ```
 -->
 
-## 修改核心或算子
+## 实现算子和设备后端
 
-- [运行时状态与图提交](runtime/native-runtime.md)
-- [存储、stride 与别名](runtime/storage-layout.md)
-- [算子注册、分派与回退](runtime/operator-dispatch.md)
-- [编写 JIT 算子源码](runtime/jit-operator-source.md)
-- [后端构建与资源打包](backends/backend-build.md)
-- [ACL 发射器、属性与描述符](backends/acl-backend-contracts.md)
-- [图回放与训练步捕获](runtime/static-graph-replay.md)
+- [原生运行时、状态与提交](runtime/native-runtime.md)
+- [原生存储布局契约](runtime/storage-layout.md)
+- [算子注册、分派与后端回退](runtime/operator-dispatch.md)
+- [JIT 算子源码契约](runtime/jit-operator-source.md)
+- [后端构建与运行时资源](backends/backend-build.md)
+- [ACL 后端契约](backends/acl-backend-contracts.md)
+- [静态图回放与训练步捕获](runtime/static-graph-replay.md)
 
 <!-- sphinx-only
 ```{toctree}
@@ -49,32 +50,38 @@ runtime/static-graph-replay
 ```
 -->
 
-## 修改 Torch 兼容或下游集成
+## 维护 Torch 兼容层
 
-- [前端对象归属与 dtype](compatibility/frontend-boundaries.md)
-- [安装事务与回滚](compatibility/install-transactions.md)
-- [下游支持范围与验收证据](testing/downstream-scorecards.md)
+- [Torch 兼容的分层架构：一套计算图，多个前端](compatibility/torch-architecture.md)
+- [Torch 前端的归属与 dtype 边界](compatibility/frontend-boundaries.md)
+- [PyTorch 调用如何快速下沉为 IR：关键技术点](compatibility/torch-lowering.md)
+- [Torch 安装事务](compatibility/install-transactions.md)
+- [Torch 兼容原则](compatibility/principles.md)
+- [怎样说明第三方库的支持范围](testing/downstream-scorecards.md)
 
 <!-- sphinx-only
 ```{toctree}
 :hidden:
 :maxdepth: 1
 
+compatibility/torch-architecture
 compatibility/frontend-boundaries
+compatibility/torch-lowering
 compatibility/install-transactions
+compatibility/principles
 testing/downstream-scorecards
 ```
 -->
 
-## 验证并排查问题
+## 设计测试和定位错误
 
-- [数值、梯度与覆盖](testing/test-evidence.md)
-- [进程隔离、skip 与完成判据](testing/test-isolation.md)
-- [JIT 缓存与耗时](testing/jit-cache.md)
-- [用户错误与内部错误](runtime/error-categories.md)
-- [异步错误定位](runtime/async-error-diagnostics.md)
-- [记录 NPU 复现和性能证据](testing/npu-validation-templates.md)
-- [并行编译故障调查](known-issues/parallel-compiler-segfault.md)
+- [数值、梯度与覆盖证据](testing/test-evidence.md)
+- [测试隔离、跳过与完成判据](testing/test-isolation.md)
+- [JIT 缓存与测试耗时诊断](testing/jit-cache.md)
+- [错误分级](runtime/error-categories.md)
+- [异步错误诊断契约](runtime/async-error-diagnostics.md)
+- [NPU 缺陷与性能记录模板](testing/npu-validation-templates.md)
+- [排查编译卡住或异常退出](known-issues/parallel-compiler-segfault.md)
 
 <!-- sphinx-only
 ```{toctree}
@@ -90,30 +97,3 @@ testing/npu-validation-templates
 known-issues/parallel-compiler-segfault
 ```
 -->
-
-## 记录结果与缺陷
-
-任务、缺陷、待硬件验收与实际执行结果在 GitHub issue/PR 维护。
-协作规则见 [AGENTS.md](https://github.com/Jittor/jittor/blob/master/AGENTS.md)，
-按任务使用[技能目录](https://github.com/JittorEcosystem/jittor-dev-skills/blob/main/README.md)。
-旧问题和硬件验收记录通过该规则页的固定提交链接查阅，未复验不等于已解决。
-
-## 兼容架构与贡献流程
-
-修改兼容前端或文档时阅读这些专题；运行模型请先看用户兼容指南。
-
-<!-- sphinx-only
-```{toctree}
-:hidden:
-:maxdepth: 1
-
-contributing
-compatibility/torch-architecture
-compatibility/torch-lowering
-compatibility/principles
-```
--->
-- [贡献流程](contributing.md)
-- [共享计算图与前端分层](compatibility/torch-architecture.md)
-- [调用下沉到核心](compatibility/torch-lowering.md)
-- [兼容验收原则](compatibility/principles.md)

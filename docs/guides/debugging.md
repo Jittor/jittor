@@ -1,103 +1,30 @@
 # 调试 Jittor 程序
 
-[本栏目目录](index.md) · [English](debugging.en.md)
+[返回目录](index.md) · [English](debugging.en.md)
 
-Jittor 惰性执行、运行时编译算子。下面这些诊断手段都是**用性能换更准确的失败信息**，
-只在复现问题时打开。
+先把问题缩小到一个输入和一步计算。记录 Jittor 版本、输入的形状、数据类型和设备。CPU 上数值正确但 CUDA 上失败时，在原设备上保留相同的形状与精度。
 
-## 定位 NaN 和 inf
+## 定位报错的算子
 
-在启动进程前打开输出检查与 Python 源码追踪：
-
-```bash
-export JT_CHECK_NAN=1
-export JT_TRACE_PY_VAR=3
-python reproduce.py
-```
-
-`JT_CHECK_NAN=1` 会在算子产生非法浮点值时停下；`JT_TRACE_PY_VAR=3` 记录生成算子对应的
-Python 调用位置。**两者都会触发重新编译并显著拖慢速度。**
-
-## 让异步失败变成本地失败
-
-惰性执行会在创建出错算子的那行 Python 之后才报错——这就是为什么堆栈常常指向
-`print` 或 `.numpy()`。做最小复现时临时切成即时执行：
-
-```bash
-export lazy_execution=0
-```
-
-进程内的等价写法：
+Jittor 可以先构建计算图，稍后在读取结果时执行。报错指向 `item()` 时，错误也可能来自之前的运算。在可疑步骤后加 `sync()`，用局部作用域开启同步执行。
 
 ```python
 import jittor as jt
-jt.flags.lazy_execution = 0
+import numpy as np
+
+x = jt.array([[1.0, 2.0]])
+with jt.flag_scope(sync_run=1):
+    y = (x * x).sync()
+    print(jt.__version__, y.shape, y.dtype, y.device)
+    assert np.isfinite(y.numpy()).all()
+    assert y.sum().item() == 5
 ```
 
-## 诊断显存耗尽
+把 `x * x` 换成可疑的计算。若中间值已出现 NaN 或无穷值，逐步向前移动检查点。找到第一处异常后检查除数、对数输入、索引范围和精度转换。诊断结束后移除额外的同步和主机读取。
 
-单次迭代就超出显存时，先用 `jt.profile()` 看峰值那一刻谁活着（见
-[性能与显存画像](../performance/profiling.md)），再减小模型或批次。显式同步加回收有助于判断是不是临时图被
-留住了：
-
-```python
-for batch in dataset:
-    train_step(batch)
-    jt.sync_all()
-    jt.gc()
-```
-
-CUDA 卷积可以限制 cuDNN 的 workspace 来降低峰值分配，代价是速度：
-
-```python
-jt.cudnn.set_max_workspace_ratio(0.0)
-```
-
-如果显存**逐迭代增长**，检查图与持有变量的计数：
-
-```python
-for batch in dataset:
-    train_step(batch)
-    jt.sync_all()
-    jt.display_memory_info()
-```
-
-`lived_var` 或 `lived_op` 持续上升，通常意味着某张图被留住了，或者某个全局变量还
-参与在求导里。
-
-> `nvidia-smi` 显示的显存在释放后不下降是**正常的**——那是缓存分配器没把块还给驱动。
-> 用 `jt.clean()` 才会真正交还。
-
-## 调试段错误
-
-带调试信息构建并自动挂 GDB：
-
-```bash
-export JT_BUILD_DEBUG=1
-export JT_GDB_ATTACH=1
-python reproduce.py
-```
-
-Jittor 从环境读取的设置只有两个命名空间：**`JT_BUILD_*` 决定编译出什么，`JT_*`
-决定编译好的核心怎么行为**。`python -m jittor_utils.env_manifest` 会列出全部。
-
-多数设置也接受历史上的无前缀小写名（`gdb_attach=1` 仍然有效，并会在启动时提示一次）。
-`debug` 是例外：一个普通英文单词更可能是别的工具的变量，所以它只以 `JT_BUILD_DEBUG`
-的形式被读取。
-
-报告原生崩溃时，请附最小复现、完整日志、编译器版本和设备信息。
-
-## 管理编译缓存
-
-Jittor 把编译好的 kernel、下载的工具链、数据集和权重都放在缓存目录里。升级编译器、
-驱动或系统之后，清空全部缓存：
-
-```bash
-python -m jittor_utils.clean_cache all
-```
-
-查看更细的清理目标：
-
-```bash
-python -m jittor_utils.clean_cache help
-```
+| 现象 | 下一步 |
+| --- | --- |
+| 导入或首次编译失败 | 从第一条编译器错误开始，核对[工具链](../getting-started/installation.md)和缓存目录的写权限。 |
+| 梯度不更新 | 检查参数是否参与损失计算、是否关闭求导、是否调用了优化器。使用 FP16 时检查[梯度缩放](mixed-precision.md)。 |
+| 程序运行慢或卡住 | 先区分编译、计算和等待。用 [jt.profile](../performance/profiling.md) 捕获一步。分布式程序另查各进程的第一条异常。 |
+| 显存不足 | 从[显存诊断](../performance/memory-optimization.md)区分单步峰值和逐步增长。 |

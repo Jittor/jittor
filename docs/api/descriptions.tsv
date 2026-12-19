@@ -1,0 +1,1391 @@
+names	zh	en
+ASGD	对随机梯度下降产生的参数取平均。	Average parameters across stochastic gradient updates.
+AbsTransform	将样本映射为绝对值。	Map samples to absolute values.
+Adadelta	利用梯度和更新量的平方移动平均调整步幅。	Adapt steps with running averages of squared gradients and updates.
+Adafactor	用分解的二阶矩估计节省优化器内存。	Factor second-moment estimates to reduce optimizer storage.
+Adagrad	用历史梯度平方和调节各参数的学习率。	Adapt rates using accumulated squared gradients.
+Adam	用梯度一阶和二阶矩的移动平均调节每个参数的步幅。	Adapt updates using moving averages of gradients and their squares.
+AdamW	在 Adam 更新之外单独应用权重衰减。	Decouple weight decay from the Adam gradient update.
+Adamax	用无穷范数估计缩放 Adam 更新。	Scale Adam steps by an infinity norm estimate.
+Adan	结合梯度差分和动量估计更新方向。	Estimate steps using gradient differences and momentum.
+AdaptiveAvgPool1d adaptive_avg_pool1d	对 1 维输入特征执行按目标尺寸平均池化。	Apply average pooling to a target size to 1D features.
+AdaptiveAvgPool2d adaptive_avg_pool2d	对 2 维输入特征执行按目标尺寸平均池化。	Apply average pooling to a target size to 2D features.
+AdaptiveAvgPool3d adaptive_avg_pool3d	对 3 维输入特征执行按目标尺寸平均池化。	Apply average pooling to a target size to 3D features.
+AdaptiveMaxPool1d adaptive_max_pool1d	对 1 维输入特征执行按目标尺寸最大池化。	Apply max pooling to a target size to 1D features.
+AdaptiveMaxPool2d adaptive_max_pool2d	对 2 维输入特征执行按目标尺寸最大池化。	Apply max pooling to a target size to 2D features.
+AdaptiveMaxPool3d adaptive_max_pool3d	对 3 维输入特征执行按目标尺寸最大池化。	Apply max pooling to a target size to 3D features.
+AffineTransform	按比例缩放样本并平移。	Scale and shift samples.
+AlexNet	构建 AlexNet 图像分类模型，用多层卷积和全连接层分类。	Build the AlexNet image classifier to classify with stacked convolutions and dense layers.
+AlphaDropout alpha_dropout	随机替换激活并调整输出以保持自归一化统计量。	Randomly replace activations while preserving self-normalizing statistics.
+AutogradPolicy	配置自动微分的执行策略。	Configure automatic differentiation behavior.
+AvgPool1d avg_pool1d	对 1 维输入特征执行平均池化。	Apply average pooling to 1D features.
+AvgPool2d avg_pool2d	对 2 维输入特征执行平均池化。	Apply average pooling to 2D features.
+AvgPool3d avg_pool3d	对 3 维输入特征执行平均池化。	Apply average pooling to 3D features.
+BCEWithLogitsLoss binary_cross_entropy_with_logits	直接用未归一化的分数计算二元交叉熵。	Compute binary cross entropy directly from logits.
+BFloat16Storage	表示 bfloat16 类型的底层存储。	Represent underlying bfloat16 storage.
+BFloat16Tensor	以 bfloat16 元素构造张量。	Construct a tensor of bfloat16 elements.
+Backend	表示通信后端的名称。	Represent the communication backend identifier.
+BatchNorm batch_norm	按通道归一化。训练时统计批次均值和方差，推理时可使用累计统计量。	Normalize per channel using batch statistics during training and tracked statistics for evaluation.
+BatchNorm1d batch_norm1d	对 1 维输入特征执行按批次统计归一化。	Apply batch normalization to 1D features.
+BatchNorm2d batch_norm2d	对 2 维输入特征执行按批次统计归一化。	Apply batch normalization to 2D features.
+BatchNorm3d batch_norm3d	对 3 维输入特征执行按批次统计归一化。	Apply batch normalization to 3D features.
+BatchSampler	把采样器的下标组合成批次。	Group sampled indices into batches.
+BenchmarkResult	读取基准测量的计时数据。	Access timings collected by a benchmark.
+Bernoulli	由成功概率指定二元分布，样本为 0 或 1。	Model binary outcomes with a success probability.
+Beta	在单位区间上用两个形状参数描述概率值。	Model values on the unit interval with two shape parameters.
+Bilinear bilinear	对两个输入做双线性变换并加偏置。	Combine two inputs with a bilinear form and optional bias.
+Binomial	描述固定次数独立试验中的成功次数。	Model successes in a fixed number of independent trials.
+BoolStorage	表示 bool 类型的底层存储。	Represent underlying bool storage.
+BoolTensor	以 bool 元素构造张量。	Construct a tensor of bool elements.
+BoundOutput	将输出绑定到已有缓冲区，复用前确认读写依赖。	Bind an output to an existing buffer after checking dependencies.
+Buffer	表示模型中不由优化器更新的状态。	Represent module state outside optimizer updates.
+BuildExtension	在 Python 包构建中编译扩展模块。	Compile extension modules during Python packaging.
+ByteStorage	表示 uint8 类型的底层存储。	Represent underlying uint8 storage.
+ByteTensor	以 uint8 元素构造张量。	Construct a tensor of uint8 elements.
+CELU celu	用连续可微的指数线性激活处理负值。	Apply a continuously differentiable exponential linear activation.
+CIFAR10	读取十类小尺寸彩色图片及标签。	Load small color images with ten class labels.
+CIFAR100	读取一百类小尺寸彩色图片及标签。	Load small color images with one hundred class labels.
+CTCLoss ctc_loss	对可能的时间对齐求和，训练输入和标签长度不同的序列。	Sum over possible alignments between input frames and shorter label sequences.
+CUDAExtension	配置需要 CUDA 工具链的扩展构建。	Configure an extension requiring the CUDA toolchain.
+CUDAGraph	表示可捕获和重复发射的 CUDA 工作图，受后端限制。	Represent captured CUDA work for repeated launches subject to backend limitations.
+CUDAPluggableAllocator	描述外部 CUDA 分配器接口，实际替换能力取决于后端。	Describe an external CUDA allocator interface, subject to backend support.
+Categorical	按各类别概率或分数建模，样本是类别下标。	Model class indices with probabilities or logits.
+Cauchy	按位置和尺度定义厚尾柯西分布。	Define a heavy-tailed Cauchy law by location and scale.
+CenterCrop center_crop	以图像中心为中心裁剪。	Crop around the image center.
+ChainedScheduler	每步依次调用多个调度器。	Advance multiple schedulers at each step.
+ChannelShuffle channel_shuffle	把通道分组后交错重排。	Interleave channels across groups.
+CharStorage	表示 int8 类型的底层存储。	Represent underlying int8 storage.
+CharTensor	以 int8 元素构造张量。	Construct a tensor of int8 elements.
+CheckpointError	表示分片检查点读写或一致性检查失败。	Signal a checkpoint I/O or consistency error.
+CheckpointFunction	包装前向计算以便在反向时重算。	Wrap forward work for recomputation during backward.
+Chi2	按自由度定义卡方分布。	Define a chi-square law by degrees of freedom.
+ColorJitter	在给定范围内随机改变亮度、对比度、饱和度和色调。	Randomly vary brightness, contrast, saturation and hue within chosen ranges.
+ColumnParallelLinear	沿输出特征切分线性层，各进程计算不同输出通道。	Partition linear output features so ranks compute different channels.
+CompiledCudaKernel	保存已编译 CUDA 内核，供重复调用。	Hold a compiled CUDA kernel for repeated launches.
+ComplexDoubleTensor	以 complex128 元素构造张量。	Construct a tensor of complex128 elements.
+ComplexFloatTensor	以 complex64 元素构造张量。	Construct a tensor of complex64 elements.
+Compose	按给定顺序执行多步数据变换。	Run data transforms in the listed order.
+ComposeTransform	按次序组合多个分布变换。	Compose distribution transforms in order.
+ConcatDataset	依次连接多个数据集，共用连续下标。	Concatenate datasets into a single index space.
+ConstantLR	在指定步数内使用固定倍率。	Apply a fixed rate multiplier for a set number of steps.
+ConstantPad1d constant_pad1d	对 1 维输入特征执行常数填充。	Apply constant padding to 1D features.
+ConstantPad2d constant_pad2d	对 2 维输入特征执行常数填充。	Apply constant padding to 2D features.
+ConstantPad3d constant_pad3d	对 3 维输入特征执行常数填充。	Apply constant padding to 3D features.
+ContinuousBernoulli	在单位区间上定义连续伯努利分布。	Model continuous values on the unit interval with a Bernoulli density.
+Conv conv	在二维特征图上滑动卷积核。步幅决定采样间距，填充影响输出大小。	Convolve 2D feature maps. Stride controls spacing and padding affects output size.
+Conv1d conv1d	对 1 维输入特征执行卷积。	Apply convolution to 1D features.
+Conv1d_sp	执行一维卷积的专用实现。	Apply a specialized one-dimensional convolution.
+Conv2d conv2d	对 2 维输入特征执行卷积。	Apply convolution to 2D features.
+Conv3d conv3d	对 3 维输入特征执行卷积。	Apply convolution to 3D features.
+ConvNeXt	构建 ConvNeXt 图像分类模型，使用大核深度卷积构建分层特征。	Build the ConvNeXt image classifier to build hierarchical features with large depthwise kernels.
+ConvTranspose conv_transpose	用转置卷积将输入映射到新的空间分辨率。	Use transposed convolution to map to a new spatial resolution.
+ConvTranspose1d conv_transpose1d	对 1 维输入特征执行转置卷积。	Apply transposed convolution to 1D features.
+ConvTranspose2d conv_transpose2d	对 2 维输入特征执行转置卷积。	Apply transposed convolution to 2D features.
+ConvTranspose3d conv_transpose3d	对 3 维输入特征执行转置卷积。	Apply transposed convolution to 3D features.
+CorrCholeskyTransform	将向量映射为相关矩阵的 Cholesky 因子。	Map vectors to Cholesky factors of correlation matrices.
+CosineAnnealingLR	在指定周期内沿余弦曲线降低学习率。	Anneal the learning rate along a cosine over a specified duration.
+CosineAnnealingWarmRestarts	周期性重启余弦退火。	Restart cosine annealing periodically.
+CosineEmbeddingLoss cosine_embedding_loss	根据标签奖励向量方向接近或分离。	Use labels to reward similar or separated vector directions.
+CosineSimilarity cosine_similarity	用点积除以范数乘积衡量方向相似度。	Measure directional similarity by a normalized dot product.
+CppExtension	描述 C++ 扩展的源码和编译选项。	Describe sources and build options for a C++ extension.
+Crop crop	从指定位置裁剪矩形区域。	Crop a rectangle at a given offset.
+CrossEntropyLoss cross_entropy cross_entropy_loss	用未归一化的类别分数和目标类别计算交叉熵。输入无需先做 softmax。	Compute classification cross entropy from logits and targets. Do not apply softmax first.
+DataLoader	按批迭代样本，可指定批量大小、打乱顺序和加载进程数。	Iterate over batches with configurable batch size, shuffling and loading workers.
+DataParallel	提供单进程数据并行包装接口。多卡训练优先用每卡一个进程。	Single-process data parallel wrapper. Prefer one process per GPU for multi-device training.
+Dataset	定义数据集。按下标实现样本读取，原生批量大小由 batch_size 控制。	Define indexed sample access. Native batch_size controls how many samples are yielded together.
+DefaultDeviceType	管理重算时默认采用的设备类型。	Manage the default device type for recomputation.
+DenseNet	构建 DenseNet 图像分类模型，连接前序层以复用特征。	Build the DenseNet image classifier to reuse earlier features through dense connections.
+DepthwiseConv	对各输入通道分别卷积。	Convolve input channels independently.
+DeviceMesh init_device_mesh	按多维网格描述设备与进程分组。	Arrange devices and ranks in a multidimensional mesh.
+Dirichlet	在各项非负且和为 1 的向量上定义分布。	Model probability vectors whose components sum to one.
+DistributedSampler	在多个进程之间划分样本下标。	Partition sample indices across ranks.
+Distribution	概率分布基类，定义采样和计算对数概率等操作。	Base interface for sampling and evaluating log probabilities.
+DoubleStorage	表示 float64 类型的底层存储。	Represent underlying float64 storage.
+DoubleTensor	以 float64 元素构造张量。	Construct a tensor of float64 elements.
+DropPath droppath	训练时按样本随机丢弃整条残差路径。	Randomly drop residual paths per sample during training.
+Dropout dropout	训练时按概率将元素置零并缩放保留项，推理时直通。	Randomly zero elements and rescale survivors during training. Pass through in evaluation.
+Dropout1d dropout1d	对 1 维输入特征执行随机丢弃整通道。	Apply channel dropout during training to 1D features.
+Dropout2d dropout2d	对 2 维输入特征执行随机丢弃整通道。	Apply channel dropout during training to 2D features.
+Dropout3d dropout3d	对 3 维输入特征执行随机丢弃整通道。	Apply channel dropout during training to 3D features.
+DumpGraphs dump_all_graphs	导出当前计算图的节点和连接信息。	Inspect nodes and edges of current computation graphs.
+ELU elu	负半轴使用指数曲线，正半轴保持线性。	Use an exponential negative branch and linear positive branch.
+EfficientNet	构建 EfficientNet 图像分类模型，协调网络深度、宽度和输入分辨率。	Build the EfficientNet image classifier to balance depth, width and input resolution.
+Embedding embedding	用整数下标查表，输出末维为嵌入宽度。	Look up integer IDs in a table, adding an embedding dimension.
+EmbeddingBag embedding_bag	对分组下标查表后直接汇总组内向量。	Look up groups of indices and pool their vectors.
+Event	表示用于流间同步或计时的设备事件。	Represent a device event for synchronization or timing.
+ExpRelaxedCategorical	用对数空间中的连续样本近似类别选择。	Relax categorical choices to continuous samples in log space.
+ExpTransform	对样本取指数得到正值。	Exponentiate samples into positive values.
+Exponential	按发生率建模非负等待时间。	Model waiting times with a rate parameter.
+ExponentialLR	每次调度按固定比例衰减学习率。	Multiply rates by a fixed decay factor at each step.
+FileStore	通过共享文件协调进程。	Coordinate processes through a shared file.
+FisherSnedecor	由两组自由度定义 F 分布。	Define an F distribution by two degrees of freedom.
+FiveCrop	取四角和中心五个裁剪区域。	Extract the four corners and center.
+Flags	访问运行时设置，例如设备和日志级别。	Access runtime settings such as device selection and logging.
+Flatten	将指定范围的输入维度合并。	Merge a range of input dimensions.
+FloatStorage	表示 float32 类型的底层存储。	Represent underlying float32 storage.
+FloatTensor	以 float32 元素构造张量。	Construct a tensor of float32 elements.
+Fold fold	将滑动窗口块还原到空间网格，重叠位置相加。	Reassemble sliding patches, summing overlaps.
+FractionalMaxPool2d FractionalMaxPool3d	按目标比例选取池化窗口并保留最大值。	Choose pooling windows at a fractional ratio and keep maxima.
+Function	定义自定义求导规则，原生实现 execute 和 grad，Torch 模式实现 forward 和 backward。	Define custom derivatives using execute and grad natively or forward and backward in Torch mode.
+Future	表示稍后才能取得的异步结果。	Represent a pending result that can be retrieved later.
+GELU gelu	将输入乘以标准正态累积分布值，可选近似形式。	Weight each input by the standard normal CDF, optionally approximated.
+GLU glu	将输入平分，用后一半的 sigmoid 门控前一半。	Split an axis in two and gate the first half with the sigmoid of the second.
+GRU GRUCell	通过重置门和更新门控制隐状态，Cell 只计算一步。	Use reset and update gates to evolve hidden states. The cell computes one step.
+Gamma GammaDistribution	用形状和速率参数描述正数分布。	Model positive values with concentration and rate parameters.
+GaussianNLLLoss gaussian_nll_loss	用预测均值和方差计算目标的高斯负对数似然。	Evaluate Gaussian negative log likelihood given predicted means and variances.
+Generator	管理随机采样的种子和状态。	Manage a seed and state for random sampling.
+Geometric	对首次成功前的失败次数建模。	Model the number of failures before the first success.
+GoogLeNet	构建 GoogLeNet 图像分类模型，并行提取不同尺度的视觉特征。	Build the GoogLeNet image classifier to extract visual features at multiple scales in parallel.
+GradBucket	仅保留兼容名称，未实现梯度分桶存储与归约。	Compatibility name only. Gradient bucket storage and reduction are not implemented.
+GradScaler	放大损失以减少 FP16 梯度下溢，并在更新时处理非有限梯度。	Scale the loss to reduce FP16 gradient underflow and handle nonfinite gradients at update time.
+Gray gray	转为灰度图。	Convert to grayscale.
+GroupNorm group_norm	将通道分组，对每组单独归一化。	Split channels into independently normalized groups.
+Gumbel	用位置和尺度建模极值。	Model extreme values with location and scale.
+HalfCauchy	对零中心柯西样本取绝对值。	Model absolute values of centered Cauchy samples.
+HalfNormal	对零中心正态样本取绝对值。	Model absolute values of centered Gaussian samples.
+HalfStorage	表示 float16 类型的底层存储。	Represent underlying float16 storage.
+HalfTensor	以 float16 元素构造张量。	Construct a tensor of float16 elements.
+Hardshrink	将阈值区间内的值置零。	Zero values inside the threshold interval.
+Hardsigmoid hardsigmoid	用分段线性函数近似 sigmoid。	Approximate sigmoid with a piecewise linear function.
+Hardswish hardswish	将输入乘以硬 sigmoid 近似门。	Multiply input by its hard sigmoid gate.
+Hardtanh hardtanh	将数值截断到给定区间。	Clamp values to the selected interval.
+HashStore	在进程内保存用于协调的键值对。	Store coordination keys in process memory.
+Identity identity	原样返回输入，常用于替换某一层。	Pass the input through unchanged, often to replace a layer.
+ImageFolder	从分类子目录读取图片，以目录区分类别。	Read images using subdirectories as class labels.
+ImageNormalize image_normalize	逐通道减均值再除以标准差，数组应采用 CHW 布局。	Subtract the channel means and divide by the standard deviations. Use CHW arrays.
+Inception3	构建 Inception3 图像分类模型，并行提取不同尺度的视觉特征。	Build the Inception3 image classifier to extract visual features at multiple scales in parallel.
+Independent	把指定数量的批次维度解释为同一次事件的维度。	Reinterpret batch dimensions as event dimensions.
+InitializedOutput	为需要初始值的输出指定初始内容。	Supply initial contents for an output buffer.
+InstanceNorm instance_norm	对每个样本的各通道独立归一化。	Normalize each channel of each example independently.
+InstanceNorm1d instance_norm1d	对 1 维输入特征执行逐样本逐通道归一化。	Apply instance normalization to 1D features.
+InstanceNorm2d instance_norm2d	对 2 维输入特征执行逐样本逐通道归一化。	Apply instance normalization to 2D features.
+InstanceNorm3d instance_norm3d	对 3 维输入特征执行逐样本逐通道归一化。	Apply instance normalization to 3D features.
+IntStorage	表示 int32 类型的底层存储。	Represent underlying int32 storage.
+IntTensor	以 int32 元素构造张量。	Construct a tensor of int32 elements.
+InverseGamma	对伽马样本取倒数得到正值分布。	Model reciprocals of gamma samples.
+IterableDataset IterDataPipe	为数据流定义顺序迭代接口。	Define sequential access to a stream of examples.
+JittorError	C++ 核心抛出的运行时错误基类。	Base runtime error from the C++ core.
+JittorIndexError	下标越界或索引维数不正确。	An index is out of range or uses too many dimensions.
+JittorInternalError	运行时内部状态不一致，报告时附最小复现。	The runtime encountered an inconsistent state. Include a minimal reproducer when reporting.
+JittorOutOfMemoryError OutOfMemoryError	内存或显存分配失败，先减小批量并检查存活张量。	Memory allocation failed. Try a smaller batch and check live tensors.
+JittorShapeError	操作数形状不兼容，例如矩阵乘法内维不相等。	Incompatible shapes, such as unequal contracted matrix dimensions.
+JittorTypeError	参数类型不匹配任何可用重载。	Argument types do not match an available overload.
+JittorValueError	参数值超出允许范围。	An argument value is outside its allowed range.
+Kumaraswamy	用两个形状参数对单位区间内的值建模。	Model values on the unit interval with two shape parameters.
+L1Loss l1_loss	计算逐元素绝对误差并按指定方式汇总。	Reduce absolute elementwise prediction errors.
+LBFGS	用有限步历史近似逆 Hessian，需要可重复求值的闭包。	Approximate inverse curvature from recent steps using a reevaluable closure.
+LKJCholesky	对相关矩阵的 Cholesky 因子建模。	Model Cholesky factors of correlation matrices.
+LRScheduler	管理学习率变化和调度进度的基类。	Base class for learning rates and scheduling progress.
+LSTM LSTMCell	通过门控同时更新记忆和隐状态，Cell 只计算一步。	Update cell and hidden states through gates. The cell computes one step.
+Lambda	将用户函数作为数据变换。	Wrap a callable as a data transform.
+LambdaLR	用自定义函数计算学习率相对初值的倍数。	Scale initial learning rates with a user function.
+Laplace	用位置和尺度描述双指数分布。	Model double-exponential deviations around a location.
+LayerNorm layer_norm	对每个样本的指定末尾维度计算均值和方差并归一化。	Normalize each sample over the specified trailing dimensions using their mean and variance.
+LayerNorm1d layer_norm1d	对 1 维输入特征执行按指定尾部维度归一化。	Apply layer normalization to 1D features.
+LayerNorm2d layer_norm2d	对 2 维输入特征执行按指定尾部维度归一化。	Apply layer normalization to 2D features.
+LayerNorm3d layer_norm3d	对 3 维输入特征执行按指定尾部维度归一化。	Apply layer normalization to 3D features.
+LazyBatchNorm1d LazyBatchNorm2d LazyBatchNorm3d	首次前向时从输入推断批归一化的通道数。	Infer batch normalization channels on the first forward pass.
+LazyLinear	首次前向时根据输入末维确定权重宽度。	Infer the linear input width at first use.
+Leaky_relu leaky_relu LeakyReLU	在负半轴保留指定斜率。	Use a specified slope for negative inputs.
+Library	按命名空间管理自定义算子的声明和实现。	Manage custom operator definitions and implementations in a namespace.
+Linear linear	对最后一维做仿射变换 y=xWᵀ+b，权重形状为输出宽度乘输入宽度。	Apply y=xWᵀ+b to the last axis with weights shaped (out_features, in_features).
+LinearLR	在两个倍率间线性过渡学习率。	Interpolate a learning rate factor linearly.
+LocalResponseNorm local_response_norm CrossMapLRN2d	用邻近通道的响应幅度归一化。	Normalize using response magnitudes in adjacent channels.
+LogNormal	对正态随机变量取指数以建模正数。	Model positive values by exponentiating normal samples.
+LogSigmoid log_sigmoid logsigmoid	计算 sigmoid 值的自然对数。	Compute the natural logarithm of sigmoid.
+LogSoftmax log_softmax	返回沿指定维度归一化后的对数概率。	Return normalized log probabilities along one axis.
+LogisticNormal	把正态随机量映射为和为 1 的概率向量。	Transform normal samples to probability vectors.
+LogitRelaxedBernoulli	在对数几率空间连续近似二元采样。	Relax binary sampling in logit space.
+LongStorage	表示 int64 类型的底层存储。	Represent underlying int64 storage.
+LongTensor	以 int64 元素构造张量。	Construct a tensor of int64 elements.
+LowRankMultivariateNormal	以低秩矩阵和对角项表示多元正态协方差。	Represent multivariate Gaussian covariance with low rank and diagonal terms.
+LowerCholeskyTransform	构造对角元为正的下三角矩阵。	Map values to lower triangular matrices with positive diagonal.
+MNASNet	构建 MNASNet 图像分类模型，按移动端时延设计卷积网络。	Build the MNASNet image classifier to use a convolutional design optimized for mobile latency.
+MNIST	读取手写数字灰度图及标签，选择训练集或测试集。	Load handwritten digit images and labels for training or testing.
+MapDataPipe	定义可按键获取样本的数据流。	Define a data pipeline accessible by key.
+MarginRankingLoss margin_ranking_loss	惩罚未达到目标排序间隔的分数对。	Penalize pairs that violate a desired ranking margin.
+MaxPool1d max_pool1d	对 1 维输入特征执行最大池化。	Apply max pooling to 1D features.
+MaxPool2d max_pool2d	对 2 维输入特征执行最大池化。	Apply max pooling to 2D features.
+MaxPool3d max_pool3d	对 3 维输入特征执行最大池化。	Apply max pooling to 3D features.
+MaxUnpool1d max_unpool1d	对 1 维输入特征执行按最大值索引还原空间位置。	Apply max unpooling using saved indices to 1D features.
+MaxUnpool2d max_unpool2d	对 2 维输入特征执行按最大值索引还原空间位置。	Apply max unpooling using saved indices to 2D features.
+MaxUnpool3d max_unpool3d	对 3 维输入特征执行按最大值索引还原空间位置。	Apply max unpooling using saved indices to 3D features.
+MaxVit	构建 MaxVit 图像分类模型，组合局部与网格注意力。	Build the MaxVit image classifier to combine block and grid attention.
+MemoryReport	查看内存使用及分配记录。	Inspect memory usage and allocation records.
+Mish mish	将 x 乘以 tanh(softplus(x))。	Multiply x by tanh(softplus(x)).
+MixedPrecisionPolicy	选择分片训练中参数计算和梯度归约所用的类型。	Choose computation and gradient reduction dtypes for sharded training.
+MixtureSameFamily	用类别权重混合同一分布族的多个成分。	Mix components from one distribution family using categorical weights.
+MobileNetV2	构建 MobileNetV2 图像分类模型，用倒残差块减少移动端计算量。	Build the MobileNetV2 image classifier to use inverted residual blocks for mobile inference.
+MobileNetV3	构建 MobileNetV3 图像分类模型，用倒残差块减少移动端计算量。	Build the MobileNetV3 image classifier to use inverted residual blocks for mobile inference.
+Module	网络层的基类，管理参数和子模块。原生子类定义 execute，调用实例运行前向。	Base class for layers, parameters and child modules. Define execute on native subclasses and call the instance to run it.
+ModuleDict	用字符串键注册和查找子模块。	Register and retrieve child modules by string key.
+ModuleList	注册一组可按下标访问的子模块，前向顺序由调用者决定。	Register indexable submodules without fixing execution order.
+MultiStepLR	在指定轮次降低学习率。	Decay rates at specified milestones.
+MultiheadAttention multi_head_attention_forward	把查询、键和值分成多个头，分别计算注意力后合并输出。	Split queries, keys and values into heads, attend separately and combine outputs.
+Multinomial	统计多次类别采样中各类别出现的次数。	Model counts of categories across repeated trials.
+MultiplicativeLR	每步用函数返回的倍数调整当前学习率。	Multiply current rates by a function of the step.
+MultivariateNormal	用均值向量和协方差结构描述相关的连续变量。	Model correlated values with a mean vector and covariance structure.
+NAdam	将 Nesterov 动量引入 Adam。	Combine Nesterov momentum with Adam.
+NLLLoss nll_loss	按目标类别选取负对数概率。	Select negative log probabilities for target classes.
+NanoString	核心用于表示类型和操作名的紧凑字符串。	Compact internal string for types and operations.
+NanoVector	核心存储形状和维度的小型向量。	Compact internal vector of dimensions or shapes.
+NegativeBinomial	用负二项分布描述离散计数。	Model discrete counts with a negative binomial law.
+Normal	由均值和标准差指定正态分布，标准差必须为正。	Define a Gaussian by its mean and positive standard deviation.
+NvmlSampler	使用 NVML 采样 GPU 指标。	Sample GPU metrics through NVML.
+OneCycleLR	在一次训练中先提高再降低学习率。	Increase then decrease the rate in one cycle.
+OneHotCategorical	用独热向量表示采样的类别。	Represent sampled categories as one-hot vectors.
+OneHotCategoricalStraightThrough	前向取独热样本，反向使用直通梯度。	Sample one-hot values with straight-through gradients.
+Optimizer	管理参数组、梯度和更新状态。原生 step(loss) 可同时求导与更新。	Manage parameter groups, gradients and update state. Native step(loss) can differentiate and update together.
+P2POp	描述一次点对点发送或接收。	Describe a point-to-point send or receive.
+PReLU prelu	学习负半轴的斜率。	Learn the slope for negative inputs.
+PairwiseDistance pairwise_distance	对两组对应向量逐对计算距离。	Measure distances between corresponding vectors.
+Parameter	创建由模块管理的参数张量。	Create a parameter tensor managed by a module.
+ParameterDict	按名称管理一组参数。	Register a keyed collection of parameters.
+ParameterList	以列表形式注册参数。	Register an indexed collection of parameters.
+Pareto	建模超过给定下界的幂律尾部。	Model power-law tails above a lower bound.
+PixelShuffle pixel_shuffle	把通道重排到空间维以提高分辨率。	Rearrange channels into spatial positions for upsampling.
+PixelUnshuffle pixel_unshuffle	把空间位置重排到通道维以降低分辨率。	Fold spatial positions into channels for downsampling.
+Poisson	用非负发生率对事件计数建模。	Model event counts with a nonnegative rate.
+PoissonNLLLoss poisson_nll_loss	按泊松分布计算计数目标的负对数似然。	Compute Poisson negative log likelihood for counts.
+PolynomialLR	在指定步数内按多项式衰减。	Decay rates polynomially over a fixed step count.
+Pool pool pool2d Pool3d pool3d	对滑动窗口执行指定的汇总操作，步幅控制输出间距。	Reduce sliding windows with the given operation and stride.
+PowerTransform	把输入提升到指定幂次。	Raise inputs to a specified power.
+PrefixStore	给共享存储的键增加统一前缀，隔离不同组。	Namespace keys in a shared store with a prefix.
+ProcessGroup group GroupMember	表示参加集体通信的进程集合或成员身份。	Represent a collective communication group or membership.
+ProfileResult	保存采集到的性能事件与统计结果。	Access collected events and timing statistics.
+ProfilerAction	表示当前分析步骤应等待、预热或记录。	Represent whether to wait, warm up or record at this step.
+ProfilerActivity	选择要记录的活动类型。	Select activity types to trace.
+PyTorchFileReader	读取 Torch 格式归档中的记录。	Read records from a Torch archive.
+PythonSampler	采样 Python 执行状态。	Sample Python execution state.
+RAdam	校正训练初期自适应步长的方差。	Rectify adaptive step variance early in training.
+RMSNorm rms_norm	按均方根归一化，不减均值。	Normalize by root mean square without centering.
+RMSprop	按梯度平方的移动平均调整步幅。	Scale steps by a moving average of squared gradients.
+RNN RNNBase	按时间步更新隐状态并返回序列表示。	Update hidden states over time to produce sequence representations.
+RNNCell	根据输入和上一隐状态计算下一隐状态。	Compute one recurrent step from input and previous hidden state.
+RReLU rrelu	训练时随机选择负半轴斜率。	Randomize the negative slope during training.
+RandomAffine	随机组合旋转、平移、缩放或剪切。	Apply random rotation, translation, scaling or shear.
+RandomApply	按给定概率应用一组变换。	Apply a list of transforms with a given probability.
+RandomChoice	从多种变换中随机选一种。	Choose one transform randomly.
+RandomCrop	随机选择位置裁剪固定大小的区域。	Crop a fixed size at a random position.
+RandomCropAndResize RandomResizedCrop RandomSizedCrop	随机选取裁剪区域并缩放到目标大小。	Sample a random crop and resize it to the target dimensions.
+RandomGray	按给定概率转为灰度图。	Convert to grayscale with a specified probability.
+RandomHorizontalFlip	按指定概率左右翻转图片。	Randomly flip left to right.
+RandomOrder	打乱变换的执行顺序。	Shuffle the order of transforms.
+RandomPerspective	随机改变透视投影。	Apply a random perspective warp.
+RandomRotation	按给定角度范围随机旋转。	Rotate by a random angle in a specified range.
+RandomSampler	随机产生样本下标。	Yield sample indices in random order.
+RandomVerticalFlip	按指定概率上下翻转图片。	Randomly flip top to bottom.
+RankLocal	标记由各进程分别保存和恢复的状态。	Mark state to save and restore independently per rank.
+ReLU Relu relu	负值置零，其余保持不变。	Replace negative values with zero and keep other values.
+ReLU6 relu6	将激活值限制在 0 到 6。	Clamp activation values to [0,6].
+ReduceLROnPlateau	监控传入的指标，连续多轮无改善时降低学习率。	Reduce rates when a monitored metric stops improving.
+ReduceOp	选择集体归约方式，例如求和或最大值。	Choose a collective reduction such as sum or maximum.
+ReflectionPad1d reflection_pad1d	对 1 维输入特征执行镜像填充。	Apply reflection padding to 1D features.
+ReflectionPad2d reflection_pad2d	对 2 维输入特征执行镜像填充。	Apply reflection padding to 2D features.
+ReflectionPad3d reflection_pad3d	对 3 维输入特征执行镜像填充。	Apply reflection padding to 3D features.
+RegNet	构建 RegNet 图像分类模型，用规则的阶段宽度构建卷积网络。	Build the RegNet image classifier to use a regular pattern of convolutional stage widths.
+RelaxedBernoulli	用温度控制连续样本接近二元结果的程度。	Use temperature to relax binary outcomes to continuous values.
+RelaxedOneHotCategorical	在概率单纯形上连续近似独热类别样本。	Relax one-hot samples to continuous probability vectors.
+ReplicationPad1d replication_pad1d	对 1 维输入特征执行复制边缘填充。	Apply edge replication padding to 1D features.
+ReplicationPad2d replication_pad2d	对 2 维输入特征执行复制边缘填充。	Apply edge replication padding to 2D features.
+ReplicationPad3d replication_pad3d	对 3 维输入特征执行复制边缘填充。	Apply edge replication padding to 3D features.
+ResNet	构建 ResNet 图像分类模型，用跳跃连接学习残差。	Build the ResNet image classifier to learn residuals through skip connections.
+Resize resize interpolate Upsample upsample	根据目标尺寸或比例重采样输入。	Resample inputs to a target size or scale.
+Resnet101	构建 Resnet101 图像分类模型，用跳跃连接学习残差。	Build the Resnet101 image classifier to learn residuals through skip connections.
+Resnet152	构建 Resnet152 图像分类模型，用跳跃连接学习残差。	Build the Resnet152 image classifier to learn residuals through skip connections.
+Resnet18	构建 Resnet18 图像分类模型，用跳跃连接学习残差。	Build the Resnet18 image classifier to learn residuals through skip connections.
+Resnet26	构建 Resnet26 图像分类模型，用跳跃连接学习残差。	Build the Resnet26 image classifier to learn residuals through skip connections.
+Resnet34	构建 Resnet34 图像分类模型，用跳跃连接学习残差。	Build the Resnet34 image classifier to learn residuals through skip connections.
+Resnet38	构建 Resnet38 图像分类模型，用跳跃连接学习残差。	Build the Resnet38 image classifier to learn residuals through skip connections.
+Resnet50	构建 Resnet50 图像分类模型，用跳跃连接学习残差。	Build the Resnet50 image classifier to learn residuals through skip connections.
+Resnext101_32x8d	构建 Resnext101_32x8d 图像分类模型，用分组卷积构建残差块。	Build the Resnext101_32x8d image classifier to use grouped convolutions in residual blocks.
+Resnext50_32x4d	构建 Resnext50_32x4d 图像分类模型，用分组卷积构建残差块。	Build the Resnext50_32x4d image classifier to use grouped convolutions in residual blocks.
+RingBuffer	按环形顺序复用数据缓冲区。	Reuse buffer space in circular order.
+RowParallelLinear	沿输入特征切分权重，合并各进程的部分乘积。	Partition input features and combine partial products.
+SELU selu	按固定系数缩放 ELU 激活。	Scale an ELU activation with fixed coefficients.
+SGD	沿负梯度方向更新参数，可选动量和权重衰减。	Update against the gradient with optional momentum and weight decay.
+Sampler	定义访问数据集的下标顺序。	Define the sequence of dataset indices.
+ScalingType	指定分组矩阵乘法中缩放参数的粒度。	Specify scale granularity for grouped multiplication.
+ScriptModule	兼容脚本模块的类型入口，不保证可执行任意 TorchScript 模型。	Script module compatibility type. Arbitrary TorchScript execution is not guaranteed.
+Sequential	按给定顺序将一层的输出传给下一层。	Feed each layer’s output into the next in order.
+SequentialLR	在指定里程碑切换调度器。	Switch between schedulers at milestones.
+SequentialSampler	按数据集顺序生成下标。	Yield indices in dataset order.
+ShortStorage	表示 int16 类型的底层存储。	Represent underlying int16 storage.
+ShortTensor	以 int16 元素构造张量。	Construct a tensor of int16 elements.
+ShuffleNetV2	构建 ShuffleNetV2 图像分类模型，通过通道重排交换分组信息。	Build the ShuffleNetV2 image classifier to mix feature groups by shuffling channels.
+SiLU silu	逐元素计算 x 乘 sigmoid(x)。	Multiply each x by sigmoid(x).
+Sigmoid sigmoid expit	按 1/(1+exp(−x)) 将输入映射到 0 和 1 之间。	Map values into (0,1) with 1/(1+exp(−x)).
+SigmoidTransform	将实数映射到开区间 (0,1)。	Map real values to the open unit interval.
+SkipFirstBatchesSampler	跳过前若干批次，再继续采样。	Resume sampling after skipping initial batches.
+Softmax softmax	沿指定维度对指数值归一化，使该维概率和为 1。	Normalize exponentials along one dimension to probabilities summing to one.
+Softmax2d	在每个空间位置沿通道计算概率。	Apply softmax over channels at each spatial position.
+Softmin softmin	对负输入求 softmax，较小的值获得较大权重。	Apply softmax to negated values so smaller values receive greater weight.
+Softplus softplus	用平滑的对数指数函数近似 ReLU。	Smoothly approximate ReLU with a log-exponential function.
+Softshrink	将绝对值向零收缩给定阈值。	Shrink magnitudes toward zero by a threshold.
+Softsign softsign	对每个 x 计算 x/(1+abs(x))。	Compute x/(1+abs(x)) for each value.
+SparseAdam	仅为稀疏梯度涉及的位置执行 Adam 更新。	Apply Adam updates at sparse gradient positions.
+SparseCSR sparse_csr_array sparse_csr_tensor	用行指针、列下标和值构造压缩行稀疏矩阵。	Build a compressed sparse row matrix from row pointers, column indices and values.
+SqueezeNet	构建 SqueezeNet 图像分类模型，用压缩与扩展层减少参数。	Build the SqueezeNet image classifier to reduce parameters with squeeze and expand layers.
+StackDataset	将多个数据集中同一下标的内容组成一个样本。	Combine entries at matching indices into one sample.
+StepLR	每隔固定轮数降低学习率。	Decay the learning rate at fixed intervals.
+Store	用于进程间交换初始化信息的键值存储基类。	Base key-value store for coordinating workers.
+Stream	表示按顺序执行设备任务的流。	Represent an ordered stream of device work.
+StudentT	用自由度控制厚尾程度的 t 分布。	Model heavy tails controlled by degrees of freedom.
+Subset	仅暴露原数据集指定下标的样本。	Expose dataset entries at specified indices.
+SubsetRandomSampler	在给定的下标子集中随机抽样。	Sample randomly within an index subset.
+SwinTransformer	构建 SwinTransformer 图像分类模型，在移动窗口内分层计算注意力。	Build the SwinTransformer image classifier to compute hierarchical attention in shifted windows.
+SwizzleType	指定分组计算中数据的重排方式。	Select a data reordering scheme for grouped computation.
+SymBool SymFloat SymInt	兼容符号类型名称，当前映射到相应的 Python 内置类型。	Symbolic type name mapped to the corresponding Python built-in type.
+SyncBatchNorm	跨参与进程同步批归一化统计量。	Synchronize batch normalization statistics across participating ranks.
+TCPStore	通过 TCP 键值服务协调进程。	Coordinate workers via a TCP key-value service.
+Tag	标记自定义算子的语义属性。	Tag custom operators with semantic properties.
+Tanh	使用双曲正切激活。	Apply the hyperbolic tangent activation.
+TanhTransform	把实数映射到 (−1,1)。	Map real values to (−1,1).
+Tanhshrink tanhshrink	从输入减去其双曲正切。	Subtract tanh of each input from itself.
+TenCrop	从原图和翻转图分别取四角和中心。	Extract five crops from both the image and its flip.
+TensorDataset VarDataset	把多个首维等长的张量按下标配成样本。	Pair tensors of equal leading length into indexed examples.
+TensorShard	描述张量分片在全局张量中的位置与尺寸。	Describe a local shard’s position and size in the global tensor.
+TensorSpec	声明外部内核输出的形状和类型，由 Jittor 分配缓冲区。	Declare output shape and dtype so Jittor can allocate kernel output.
+TensorType	描述张量类型信息。	Represent tensor type information.
+ToPILImage to_pil_image	将数组或张量转为 PIL 图像。	Convert an array or tensor to a PIL image.
+ToTensor to_tensor	把普通图片转成 CHW 数组。已有的 Jittor 张量直接返回。	Convert an image to a CHW array. Existing Jittor tensors pass through.
+Transform	定义分布变换的输入域、输出域和映射。	Define the domain, codomain and map of a distribution transform.
+TransformedDistribution	通过变换基础分布得到新分布。	Apply transforms to a base distribution.
+Transformer	组合编码器和解码器进行序列到序列建模。	Combine encoder and decoder stacks for sequence transduction.
+TransformerDecoder TransformerDecoderLayer	结合目标序列和编码器输出解码。Layer 表示单层。	Decode target sequences against encoder outputs. Layer denotes one block.
+TransformerEncoder TransformerEncoderLayer	通过自注意力和前馈层编码序列。Layer 表示单层。	Encode sequences with self-attention and feed-forward blocks. Layer denotes one block.
+TypedStorage storage	访问带类型的底层存储接口。	Access the typed storage interface.
+Unfold unfold	从输入中提取滑动窗口块。	Extract sliding patches from the input.
+Uniform	在给定上下界内均匀采样。	Sample uniformly between two bounds.
+UninitializedBuffer UninitializedParameter	在首次获知形状前为延迟初始化保留位置。	Defer storage initialization until the shape is known.
+UntypedStorage untyped_storage	按字节访问无类型存储接口。	Access untyped storage in bytes.
+UpsamplingBilinear2d upsample_bilinear	用邻近四点的加权平均放大特征图。	Upsample a feature map by bilinear interpolation.
+UpsamplingNearest2d	用最近邻值放大二维特征图。	Upsample a 2D feature map by nearest neighbor.
+VGG	构建 VGG 图像分类模型，堆叠小卷积核提取特征。	Build the VGG image classifier to extract features with stacked small kernels.
+VOC	按数据划分加载 Pascal VOC 图像和标注。	Load images and annotations from a Pascal VOC split.
+Var Tensor Variable	张量对象，保存形状、类型、设备和计算依赖。	Tensor carrying shape, dtype, device and computation dependencies.
+VisionTransformer	构建 VisionTransformer 图像分类模型，对图像块做自注意力。	Build the VisionTransformer image classifier to apply attention over image patches.
+VonMises	建模圆周上的角度。	Model angular data on a circle.
+Weibull	用形状和尺度描述非负寿命数据。	Model nonnegative lifetimes using shape and scale.
+WeightedRandomSampler	按每个样本的权重随机抽取下标。	Draw indices according to sample weights.
+Wide_resnet101_2	构建 Wide_resnet101_2 图像分类模型，扩宽残差分支。	Build the Wide_resnet101_2 image classifier to widen the residual branches.
+Wide_resnet50_2	构建 Wide_resnet50_2 图像分类模型，扩宽残差分支。	Build the Wide_resnet50_2 image classifier to widen the residual branches.
+Wishart	对正定随机矩阵建模。	Model positive definite random matrices.
+Work P2PWork	表示尚在执行的通信，使用 wait 等待完成。	Represent pending communication. Use wait before consuming results.
+ZeroPad1d zero_pad1d	对 1 维输入特征执行补零。	Apply zero padding to 1D features.
+ZeroPad2d zero_pad2d	对 2 维输入特征执行补零。	Apply zero padding to 2D features.
+ZeroPad3d zero_pad3d	对 3 维输入特征执行补零。	Apply zero padding to 3D features.
+ZeroRedundancyOptimizer	把优化器状态分配给不同进程，各进程更新所负责的参数再同步，模型参数仍完整保留。	Shard optimizer state, update assigned parameters and synchronize replicas. Each rank still holds the full model.
+ZipFile	访问 ZIP 归档的条目。	Access entries in a ZIP archive.
+abs absolute	返回元素的绝对值，复数返回模。	Return absolute values or complex magnitudes.
+acl_adaln_ops	在昇腾上执行自适应层归一化相关操作。	Run adaptive layer normalization operations on Ascend.
+acl_fused_infer_attention	在昇腾上调用融合推理注意力。	Run fused inference attention on Ascend.
+acl_fused_qk_norm_rope	在昇腾上融合查询和键的归一化与旋转位置编码。	Fuse query and key normalization with rotary embeddings on Ascend.
+acl_incre_flash_attention	在昇腾上执行增量解码注意力。	Run incremental attention on Ascend.
+acl_kv_cache_scatter_4d acl_kv_cache_scatter_5d	在昇腾上按槽位写入对应维数的键值缓存。	Write to slots in a 4D or 5D Ascend key-value cache.
+acl_paged_incre_flash_attention	在昇腾上使用分页缓存执行增量注意力。	Run incremental attention with paged caches on Ascend.
+acl_rotary_position_embedding	在昇腾上根据位置旋转特征向量。	Apply rotary position embeddings on Ascend.
+acos arccos	逐元素计算反余弦。	Compute the inverse cosine elementwise.
+acosh arccosh	逐元素计算反双曲余弦。	Compute the inverse hyperbolic cosine elementwise.
+add	逐元素相加，形状不同的输入按广播规则对齐。	Add elements after broadcasting the inputs.
+add_module register_module set_submodule	按名称挂载子模块。	Attach a child module by name.
+add_param_group	添加一组可独立设置学习率等选项的参数。	Add parameters with separate options such as learning rate.
+addcdiv	将两个张量的逐元素商缩放后加到输入上。	Add a scaled elementwise quotient to the input.
+addcmul	将两个张量的逐元素乘积缩放后加到输入上。	Add a scaled elementwise product to the input.
+addmm	将缩放后的矩阵乘积与输入相加。	Add a scaled matrix product to the input.
+adjust_brightness	调整图像亮度。	Adjust image brightness.
+adjust_contrast	调整图像对比度。	Adjust image contrast.
+adjust_gamma	用幂律变换校正亮度。	Apply power-law gamma correction.
+adjust_hue	偏移图像色调。	Shift the image hue.
+adjust_saturation	调整色彩饱和度。	Adjust color saturation.
+affine_grid affine_grid_generator_4D affine_grid_generator_5D	由仿射变换矩阵生成采样网格，交给 grid_sample 使用。	Generate a sampling grid from an affine matrix for grid_sample.
+alexnet	构建 alexnet 图像分类模型，用多层卷积和全连接层分类。	Build the alexnet image classifier to classify with stacked convolutions and dense layers.
+all all_	检查选定范围内是否所有元素都为真。	Test whether every selected element is true.
+all_equal torch.equal torch.Tensor.equal	判断两个张量整体是否相等。	Test equality of two entire tensors.
+all_gather_into_tensor	按进程顺序把形状相同的输入收集到每个进程预先分配的 output_tensor 中。	Gather equal-shaped inputs in rank order into the preallocated output_tensor on each rank.
+all_gather_object	在每个进程上收集组内所有对象。	Collect objects from all ranks on every rank.
+allclose	检查是否所有元素都在绝对与相对误差范围内。	Test whether all elements match within the specified absolute and relative tolerances.
+amax reduce_maximum	计算全部元素或指定维度上的最大值。	Compute the maximum over all elements or selected axes.
+amin reduce_minimum	计算全部元素或指定维度上的最小值。	Compute the minimum over all elements or selected axes.
+aminmax	同时返回最小值和最大值。	Return minima and maxima together.
+amp_flags	控制混合精度下的类型选择。	Control dtype selection during mixed precision.
+angle	计算复数的辐角，单位为弧度。	Compute the complex argument in radians.
+any any_	检查是否至少有一个元素为真。	Test whether at least one element is true.
+apply	把函数应用到模块树，常用于初始化。	Apply a function throughout a module tree, often for initialization.
+arange	按步长生成等差序列，不包含终点。	Generate evenly spaced values excluding the endpoint.
+arctan2 atan2	根据两个坐标和所在象限计算弧度角。	Compute the quadrant-aware angle in radians.
+are_deterministic_algorithms_enabled	查询是否请求使用确定性算法。	Read whether deterministic algorithms were requested.
+arg_reduce	沿一维归约，同时保留选中元素的位置。	Reduce along an axis and retain the selected positions.
+argmax	返回最大值的下标和对应的值，下标在前。	Return indices of maxima followed by their values.
+argmax_pool	找出各池化窗口最大值的位置。	Find the maximum position in each pooling window.
+argmin	返回最小值的下标和对应的值，下标在前。	Return indices of minima followed by their values.
+argsort	先返回排序下标，再返回排好序的值。	Return sort indices first, then sorted values.
+array tensor	从数值、序列或数组创建张量，指定 dtype 可控制元素精度。	Create a tensor from numbers, sequences or arrays. Supply dtype to select precision.
+array64	创建张量，保留输入的 64 位精度。	Create a tensor preserving 64-bit input precision.
+array_	从 NumPy 数组创建张量。需要显式指定 dtype 时使用 array。	Create a tensor from a NumPy array. Use array to specify a dtype explicitly.
+as_strided	指定形状、步幅和偏移构造视图，避免对重叠位置写入。	Construct a view with explicit strides and offset. Avoid overlapping writes.
+as_subclass	以指定张量子类访问现有数据。	Expose data through a requested tensor subclass.
+as_tensor asarray	转换为张量，在类型与设备允许时复用数据。	Convert to a tensor, reusing data when dtype and device permit.
+asin arcsin	逐元素计算反正弦。	Compute the inverse sine elementwise.
+asinh arcsinh	逐元素计算反双曲正弦。	Compute the inverse hyperbolic sine elementwise.
+assign	用给定张量的结果替换当前变量的值。	Assign another tensor’s result to this variable.
+astype cast to	转换到目标类型或受支持的设备，使用返回值继续计算。	Convert to a requested type or supported device and use the result.
+atan arctan	逐元素计算反正切。	Compute the inverse tangent elementwise.
+atanh arctanh	逐元素计算反双曲正切。	Compute the inverse hyperbolic tangent elementwise.
+atleast_1d	为低维输入补入长度为 1 的维度，使其至少有 1 维。	Add singleton axes as needed to reach at least 1 dimensions.
+atleast_2d	为低维输入补入长度为 1 的维度，使其至少有 2 维。	Add singleton axes as needed to reach at least 2 dimensions.
+atleast_3d	为低维输入补入长度为 1 的维度，使其至少有 3 维。	Add singleton axes as needed to reach at least 3 dimensions.
+attrs	查询形状、类型以及是否停止求导或融合。	Inspect shape, dtype and gradient and fusion flags.
+auto_parallel	为生成的算子源码组织并行循环。	Generate parallel loops for operator source code.
+autocast	在作用域内为适合的运算选择低精度类型。	Choose lower precision for eligible operations within a scope.
+autocast_decrement_nesting	退出一层嵌套的自动转换作用域。	Leave one autocast nesting level.
+autocast_increment_nesting	进入一层嵌套的自动转换作用域。	Enter another autocast nesting level.
+backward	从输出开始反向传播梯度。	Propagate gradients backward from outputs.
+baddbmm	把批量矩阵乘积按系数加到输入上。	Add scaled batched matrix products to the input.
+barrier	等待组内所有进程到达同一同步点。	Wait until every rank reaches the same synchronization point.
+batch_isend_irecv	批量发起点对点通信请求。	Start a batch of point-to-point requests.
+batch_triton_launches	把多次 Triton 发射组织为一批。	Group multiple Triton launches into a batch.
+bce_loss BCELoss binary_cross_entropy	用概率和二元目标计算交叉熵。	Compute binary cross entropy from probabilities and binary targets.
+benchmark	预热后用一组输入反复执行函数，收集耗时。	Warm up a callable then time repetitions over an input pool.
+bernoulli	按每个位置给出的概率抽取 0 或 1。	Sample zeros and ones from elementwise probabilities.
+bfloat16	指定或转换为 bfloat16 类型。	Specify or cast to bfloat16.
+bias_for_compute_dtype	按计算类型准备线性层偏置。	Prepare linear bias in the computation dtype.
+biject_to	查找满足目标约束的双射。	Look up a bijection to a constraint.
+binary	按操作标识对两个输入执行运算。	Apply a named binary operation.
+binary_dtype_infer	推断二元运算的结果类型。	Infer the output dtype of a binary operation.
+bincount	按非负整数下标累计次数或权重。	Count occurrences or weights by nonnegative integer index.
+bitwise_and	逐元素进行按位与运算。	Apply bitwise AND elementwise.
+bitwise_not	逐元素进行按位非运算。	Apply bitwise NOT elementwise.
+bitwise_or	逐元素进行按位或运算。	Apply bitwise OR elementwise.
+bitwise_xor	逐元素进行按位异或运算。	Apply bitwise XOR elementwise.
+block_diag	沿主对角线排列输入矩阵，其余位置填零。	Place matrices along a block diagonal and fill the rest with zeros.
+bmm	对两批三维张量逐批做矩阵乘法。	Multiply corresponding matrices of two 3D batches.
+bool	指定或转换为 bool 类型。	Specify or cast to bool.
+broadcast_object_list	将源进程的对象列表发送到全组。	Send a source rank’s object list to the group.
+broadcast_shapes	计算多个形状共同的广播结果。	Find the common broadcast shape.
+broadcast_tensors broadcast_all	将输入广播到相同形状。	Broadcast inputs to a common shape.
+bucket_scope	在作用域内组织分桶通信。	Group communication into buckets within a scope.
+bucketize	按递增边界给每个值分配桶编号。	Assign a bin index using increasing boundaries.
+buffers	遍历注册的非参数状态。	Iterate over registered nonparameter state.
+build_submanifold_conv3d_neighbors	为稀疏三维卷积建立活跃位置的邻接映射。	Build a neighbor map of active sites for sparse 3D convolution.
+calculate_gain	根据非线性激活选择初始权重的增益。	Choose an initialization gain for a nonlinearity.
+calculate_std	根据权重形状和初始化策略计算标准差。	Calculate an initialization standard deviation from weight shape and policy.
+call external_kernel	将外部内核调用作为计算图中的操作。	Insert an external kernel call into the graph.
+can_cast	判断是否允许转换到目标类型。	Test whether conversion to a target dtype is allowed.
+can_device_access_peer	查询两张卡之间能否直接访问显存。	Check for peer memory access between devices.
+candidate	依次筛选候选项，丢弃与已选项满足排除条件的项。	Select candidates in order, rejecting those that conflict with previous selections.
+capture_step	记录可重复的训练或推理步骤以便重放。	Record a repeatable training or inference step for replay.
+cartesian_prod	列出各输入取一个元素的所有组合。	List all combinations of one element from each input.
+cat concat concatenate	沿已有维度拼接，其余维度长度必须一致。	Join along an existing dimension. Other dimensions must match.
+cdist	计算两组点之间所有成对距离。	Compute all distances between two sets of points.
+ceil	向上取整到不小于输入的最小整数值。	Round toward positive infinity.
+ceil_int	向上取整并转换到整数类型。	Round up and cast to an integer type.
+chamfer_loss ChamferLoss	用每个点到另一点集最近邻的距离衡量点云差异，可选择双向计算。	Compare point clouds by nearest-neighbor distances, optionally in both directions.
+check	检查高级索引中形状能否广播并返回共同形状。	Validate and return the common shape for advanced indexing.
+check_backward_validity	检查重算输入是否满足反向求导条件。	Check backward prerequisites for recomputation inputs.
+checkpoint	用反向时重算部分前向结果换取更低的激活内存占用。	Recompute forward intermediates during backward to reduce activation storage.
+children	遍历直接子模块。	Enumerate immediate children.
+cholesky	将正定矩阵分解为三角因子及其共轭转置的乘积。	Factor a positive definite matrix into a triangular factor and its adjoint.
+cholesky_ex	执行 Cholesky 分解并返回状态信息。	Return a Cholesky factor and status information.
+cholesky_inverse	从 Cholesky 因子恢复原矩阵的逆。	Recover the inverse from a Cholesky factor.
+cholesky_solve	使用 Cholesky 因子解方程。	Solve a system using its Cholesky factor.
+chunk	尝试按指定块数拆分，末块可以较短。	Divide into a requested number of chunks, possibly with a shorter last chunk.
+clamp clip	把越界元素替换为相应的上下界。	Limit elements to the specified lower and upper bounds.
+clamp_max	将大于上限的元素替换为上限。	Cap values at the upper bound.
+clamp_min	将小于下限的元素替换为下限。	Raise values below the lower bound to that bound.
+clean	同时触发 Python 回收和框架回收，仍被引用的张量不会释放。	Run Python and runtime collection. Referenced tensors stay live.
+clean_graph	清理计算图，会截断梯度。需要继续反向传播时不要调用。	Prune the graph, cutting gradient paths. Avoid before backward.
+cleanup	清理运行时资源。	Clean up runtime resources.
+clear_autocast_cache	清空自动转换生成的缓存。	Clear cached autocast conversions.
+clear_trace_data	清空已收集的执行跟踪。	Clear recorded execution traces.
+clip_coordinates	将坐标限制在有效边界内。	Clamp coordinates to valid bounds.
+clip_grad_norm	当梯度总范数超过阈值时按比例缩小。	Scale gradients down when their joint norm exceeds a limit.
+clip_grad_value_	将梯度值原地限制在对称区间内。	Clamp gradients in place to a symmetric interval.
+clone copy	复制张量，得到独立的内容。	Make a separate copy of the tensor.
+code	按输出形状和类型将 C++ 或 CUDA 源码嵌入算子，可提供反向源码。	Build an operator from output specs and C++ or CUDA code with optional backward sources.
+collate_batch default_collate	将多个样本按字段整理成一批。	Combine individual samples field by field into a batch.
+column_stack	把向量作为列拼接。	Stack vectors as columns.
+comm_wait	等待通信操作满足后续计算依赖。	Wait for communication required by subsequent computation.
+compat_allow_stub	检查或调整占位接口策略，允许调用不代表完成相应计算。	Inspect or adjust stub policy. Allowing a call does not implement the operation.
+compat_approximate_apis	列出当前登记的近似实现和差异。	List registered approximations and their differences.
+compat_debug	读取或设置兼容层的诊断行为。	Inspect or configure compatibility diagnostics.
+compat_report_torch_api_version	查询或设置对外报告的 Torch API 版本。	Query or set the advertised Torch API version.
+compat_swallowed	查看兼容层记录的已处理异常，可按标签筛选。	Inspect handled exceptions recorded by the compatibility layer, optionally by label.
+compat_swallowed_counts	按标签和异常类型汇总已处理异常。	Count handled exceptions by label and type.
+compat_unimplemented_apis	查询当前已登记的未实现接口及其影响。	List registered missing implementations and their consequences.
+compile	部分 CUDA Graph 模式可重放计算图，其他模式可能原样返回对象。不能据此判断已加速。	Selected CUDA Graph modes replay work. Other modes may return the original object. Measure before assuming a speedup.
+compile_code	为给定源码编译可复用的执行入口。	Compile source into a reusable callable.
+compile_cuda_kernel	编译可供发射的 CUDA 内核。	Compile a CUDA kernel for subsequent launches.
+compile_custom_op	编译并加载单个自定义算子。	Compile and load a custom operator.
+compile_custom_ops	从一组源码文件构建自定义算子模块。	Build a custom operator module from source files.
+compiled_with_cxx11_abi	查询兼容扩展使用的 C++ ABI 设置。	Query the C++ ABI setting for compatible extensions.
+complex ComplexNumber	用实部和虚部构造复数。	Construct complex numbers from real and imaginary parts.
+complex128	指定或转换为 complex128 类型。	Specify or cast to complex128.
+complex64	指定或转换为 complex64 类型。	Specify or cast to complex64.
+cond	估计矩阵的条件数以判断求解对扰动的敏感度。	Compute a condition number to assess sensitivity to perturbations.
+conj conj_physical	求复共轭，即反转虚部的符号。	Conjugate complex values by negating their imaginary parts.
+constant fill	用指定常数填充元素。	Fill elements with a chosen constant.
+contiguous	以连续内存布局返回张量。	Return the tensor in contiguous layout.
+convnext_base	构建 convnext_base 图像分类模型，使用大核深度卷积构建分层特征。	Build the convnext_base image classifier to build hierarchical features with large depthwise kernels.
+convnext_large	构建 convnext_large 图像分类模型，使用大核深度卷积构建分层特征。	Build the convnext_large image classifier to build hierarchical features with large depthwise kernels.
+convnext_small	构建 convnext_small 图像分类模型，使用大核深度卷积构建分层特征。	Build the convnext_small image classifier to build hierarchical features with large depthwise kernels.
+convnext_tiny	构建 convnext_tiny 图像分类模型，使用大核深度卷积构建分层特征。	Build the convnext_tiny image classifier to build hierarchical features with large depthwise kernels.
+copy_	把源数据复制到当前张量中。	Copy source values into the receiving tensor.
+copy_prefix_async	异步复制缓冲区的前一段数据。	Copy a buffer prefix asynchronously.
+copysign	取第一项的绝对值和第二项的符号。	Combine the magnitude of the first input with the sign of the second.
+corrcoef	估计各变量间的相关系数矩阵。	Estimate the matrix of correlation coefficients.
+cos	逐元素计算余弦。	Compute the cosine elementwise.
+cosh	逐元素计算双曲余弦。	Compute the hyperbolic cosine elementwise.
+count_nonzero	计算全部元素或指定维度上的非零元素个数。	Compute the number of nonzero elements over all elements or selected axes.
+cov	估计变量之间的协方差矩阵。	Estimate the covariance matrix of variables.
+cpu migrate_to_cpu	将数据转移到主机内存。	Move data to host memory.
+crop_and_resize	裁剪矩形区域再缩放到目标尺寸。	Crop a region then resize it to the target dimensions.
+cross	计算三维向量的叉积。	Compute cross products of three-component vectors.
+cub_cumsum	用 CUDA CUB 计算前缀和。	Compute prefix sums using CUDA CUB.
+cublas_linear	调用 cuBLAS 计算线性变换。	Run a linear transform with cuBLAS.
+cuda migrate_to_gpu	将数据转移到 CUDA 设备。	Move data to a CUDA device.
+cuda_launch	发射已准备好的 CUDA 内核。	Launch a prepared CUDA kernel.
+cummax	沿指定维度计算截至各位置的最大值。	Compute a running maximum along the given axis.
+cummin	沿指定维度计算截至各位置的最小值。	Compute a running minimum along the given axis.
+cumprod	沿指定维度计算截至各位置的乘积。	Compute a running product along the given axis.
+cumsum	沿指定维度计算截至各位置的和。	Compute a running sum along the given axis.
+cumulative_sequence_lengths	把序列长度转换为打包数据的累计边界。	Convert sequence lengths to cumulative offsets for packed data.
+current_device	查询当前选择的设备。	Query the current device.
+current_stream	读取当前执行流。	Get the current execution stream.
+custom_bwd	让自定义反向沿用前向的自动类型转换状态。	Match autocast state in a custom backward pass to its forward pass.
+custom_fwd	设置自定义求导函数前向的自动类型转换行为。	Configure autocasting for a custom forward pass.
+custom_op	将自定义函数注册为命名算子。	Register a function as a named custom operator.
+data_ptr	取得张量起始地址，张量释放或重新分配后会失效。	Read the starting address, valid only while its storage remains allocated.
+debug_msg	获取张量内部状态的诊断文本。	Read diagnostic information about tensor state.
+default_convert	递归转换样本中的数组等数据。	Recursively convert arrays in a sample.
+default_stream	读取设备默认流。	Get the device default stream.
+define	声明算子的参数和返回值模式。	Declare an operator schema for arguments and returns.
+deg2rad	把角度换算成弧度。	Convert degrees to radians.
+densenet121	构建 densenet121 图像分类模型，连接前序层以复用特征。	Build the densenet121 image classifier to reuse earlier features through dense connections.
+densenet161	构建 densenet161 图像分类模型，连接前序层以复用特征。	Build the densenet161 image classifier to reuse earlier features through dense connections.
+densenet169	构建 densenet169 图像分类模型，连接前序层以复用特征。	Build the densenet169 image classifier to reuse earlier features through dense connections.
+densenet201	构建 densenet201 图像分类模型，连接前序层以复用特征。	Build the densenet201 image classifier to reuse earlier features through dense connections.
+destroy_process_group	训练结束后释放进程组及通信资源。	Release the process group and communication resources after training.
+det	计算方阵的行列式。	Compute the determinant of a square matrix.
+detach	返回与原计算图断开梯度联系的张量。	Return a tensor detached from the gradient history.
+detach_inplace detach_	将当前张量从反向传播路径中断开。	Detach the current tensor from its gradient history in place.
+detach_variable	断开重算输入与原计算图的联系。	Detach inputs from the original graph for recomputation.
+detect_anomaly set_detect_anomaly	请求在反向传播时检查异常，诊断范围依后端而定。	Request backward anomaly checks subject to backend diagnostic support.
+device DeviceObjType	按设备类型和可选编号描述执行位置。	Describe a device using a type and optional ordinal.
+device_of	在给定张量所属设备的上下文中执行。	Use the device context of a tensor.
+device_scope_like	临时使用与参考张量相同的设备。	Temporarily select the reference tensor’s device.
+dfs	深度优先访问模块树。	Visit the module tree depth first.
+dfs_to_numpy	递归把嵌套数据中的张量转换为 NumPy 数组。	Convert tensors in a nested structure to NumPy arrays.
+diag	由向量构造对角矩阵，或从矩阵提取对角线。	Build a diagonal matrix from a vector or extract a diagonal from a matrix.
+diag_embed	将末维数据嵌入矩阵对角线。	Embed the last axis as matrix diagonals.
+diagflat	先展平输入，再将其放在矩阵对角线上。	Place flattened input on a matrix diagonal.
+diagonal	提取指定两维上的对角线，可偏离主对角线。	Extract an optionally offset diagonal across two axes.
+diff	沿一维计算相邻项的有限差分。	Compute finite differences between neighbors along an axis.
+digamma	计算对数伽马函数的导数。	Differentiate the log gamma function.
+dim ndimension	返回维度数量。	Return the number of dimensions.
+dim_order	按存储排列顺序列出各维度。	List axes in memory order.
+dirac_	将卷积核初始化为尽量保留输入通道的单位映射。	Initialize kernels to preserve as many input channels as possible.
+dirty_fix_pytorch_runtime_error	兼容旧版 PyTorch 运行库冲突的辅助入口。	Legacy workaround for PyTorch runtime library conflicts.
+dispatch_context	根据操作数确定算子的设备与调用上下文。	Determine the device and dispatch context from operands.
+display_max_memory_info	打印峰值内存报告。	Print the peak memory report.
+display_memory_info	打印当前内存使用信息。	Print current memory usage.
+display_worker_status	显示数据加载进程的运行状态。	Show the status of data loader workers.
+dist	计算两个张量之差的范数。	Take a norm of the difference between tensors.
+div divide true_divide	按元素相除并保留小数部分。	Divide elementwise without rounding to an integer.
+dlpack_device	读取 DLPack 设备类型及编号。	Query DLPack device type and ordinal.
+dot	计算两个一维向量的点积。	Compute the dot product of two vectors.
+dstack	沿深度方向堆叠。	Stack inputs depth-wise.
+dtype	表示张量元素的数值类型。	Represent the numeric type of tensor elements.
+dual_rms_norm	分别对两路输入进行均方根归一化。	RMS-normalize two inputs.
+dump_memory_snapshot	把分配快照写到文件。	Write an allocation snapshot to a file.
+dump_trace_data	导出执行跟踪数据。	Export collected execution traces.
+earth_mover_distance EarthMoverDistance	用点集之间的搬运代价度量点云差异。	Measure transport cost between point clouds.
+efficientnet_b0	构建 efficientnet_b0 图像分类模型，协调网络深度、宽度和输入分辨率。	Build the efficientnet_b0 image classifier to balance depth, width and input resolution.
+efficientnet_b1	构建 efficientnet_b1 图像分类模型，协调网络深度、宽度和输入分辨率。	Build the efficientnet_b1 image classifier to balance depth, width and input resolution.
+efficientnet_b2	构建 efficientnet_b2 图像分类模型，协调网络深度、宽度和输入分辨率。	Build the efficientnet_b2 image classifier to balance depth, width and input resolution.
+efficientnet_b3	构建 efficientnet_b3 图像分类模型，协调网络深度、宽度和输入分辨率。	Build the efficientnet_b3 image classifier to balance depth, width and input resolution.
+efficientnet_b4	构建 efficientnet_b4 图像分类模型，协调网络深度、宽度和输入分辨率。	Build the efficientnet_b4 image classifier to balance depth, width and input resolution.
+efficientnet_b5	构建 efficientnet_b5 图像分类模型，协调网络深度、宽度和输入分辨率。	Build the efficientnet_b5 image classifier to balance depth, width and input resolution.
+efficientnet_b6	构建 efficientnet_b6 图像分类模型，协调网络深度、宽度和输入分辨率。	Build the efficientnet_b6 image classifier to balance depth, width and input resolution.
+efficientnet_b7	构建 efficientnet_b7 图像分类模型，协调网络深度、宽度和输入分辨率。	Build the efficientnet_b7 image classifier to balance depth, width and input resolution.
+eig complex_eig	求方阵的特征值和特征向量。	Find the eigenvalues and eigenvectors of a square matrix.
+eigh complex_eigh	求实对称或复厄米矩阵的特征值和特征向量。	Find eigenpairs of a symmetric or Hermitian matrix.
+eigvals	只求方阵的特征值。	Compute eigenvalues without eigenvectors.
+eigvalsh	只求实对称或厄米矩阵的特征值。	Compute only the eigenvalues of a symmetric or Hermitian matrix.
+einsum	用下标表达式描述维度对齐、乘法和求和，重复且不在输出中的下标会被求和。	Contract operands by subscript equation. Repeated indices omitted from the output are summed.
+element_size	返回每个元素占用的字节数。	Return the size of one element in bytes.
+empty	按形状分配张量，读取前先写入所有元素。	Allocate an uninitialized tensor. Write every element before reading.
+empty_cache	请求释放可回收的缓存块，不移除仍在使用的张量。	Request release of unused cache blocks without freeing live tensors.
+empty_like	按参考张量的形状创建张量，内容为未初始化的数据。	Match the input shape and initialize with uninitialized data.
+empty_strided	按指定形状和步幅分配未初始化张量。	Allocate uninitialized storage with explicit sizes and strides.
+enable_grad	在局部范围重新启用梯度记录。	Enable gradient recording within a scope.
+entr	计算熵的逐项贡献 −x log(x)。	Evaluate the entropy contribution −x log(x).
+eq equal	逐元素比较是否相等，返回布尔结果。	Test whether each element is equal to its counterpart.
+erf	计算高斯误差函数。	Evaluate the Gaussian error function.
+erfc	计算互补误差函数 1−erf(x)。	Compute the complementary error function 1−erf(x).
+erfcx	计算缩放互补误差函数 exp(x²)erfc(x)。	Compute the scaled complement exp(x²)erfc(x).
+erfinv	计算高斯误差函数的反函数。	Invert the Gaussian error function.
+eval	切换到推理行为。需要关闭求导时另用 no_grad。	Switch to evaluation behavior. Use no_grad separately to disable gradient recording.
+execute forward	定义模块从输入计算输出的过程。	Define how the module transforms inputs into outputs.
+exp	以自然常数 e 为底计算指数。	Raise e to each input value.
+exp2	以 2 为底计算指数。	Raise 2 to each input value.
+expand broadcast broadcast_to	把长度为 1 的维度扩展到目标形状。	Expand singleton dimensions to the target shape.
+expand_as broadcast_var	按另一个张量的形状广播。	Broadcast to match another tensor.
+expm1	计算 exp(x) − 1，减小零附近的舍入误差。	Compute exp(x) minus one for values near zero.
+exponential_	用指数分布样本填充当前张量。	Fill the tensor with exponential samples.
+extra_repr	补充模块打印时显示的配置信息。	Customize configuration shown in the module representation.
+eye	将主对角线设为 1，其余元素为 0。	Place ones on the main diagonal and zeros elsewhere.
+fetch	异步取回张量结果，用回调处理数据。	Fetch tensor results asynchronously for a callback.
+fetch_sync	等待并取回计算结果。	Wait for and retrieve computed results.
+fft	执行一维离散傅里叶变换。	Compute the 1D discrete Fourier transform.
+fft2	执行二维离散傅里叶变换。	Compute the 2D discrete Fourier transform.
+fftfreq	列出与完整频谱对应的采样频率。	Generate frequency bins for a full spectrum.
+fftn	执行多维离散傅里叶变换。	Compute the multidimensional discrete Fourier transform.
+fftshift	把零频移到频谱中心。	Move zero frequency to the center.
+fill_diagonal_	原地填充主对角线。	Fill the main diagonal in place.
+finalize_dual_grid_mesh_cuda	在 CUDA 上整理双网格生成的网格几何结果。	Finalize mesh geometry from a dual grid on CUDA.
+find_grad	查找参数对应的梯度。	Look up the gradient of a parameter.
+finfo Finfo	查询浮点类型的精度和范围。	Look up floating point precision and limits.
+flag_scope	在 with 块内临时修改运行时设置，退出后恢复。	Override runtime settings in a with block and restore them on exit.
+flatten	把一段连续的维度合为一维。	Merge a range of axes into one.
+flip	反转指定维度的顺序。	Reverse the selected axes.
+fliplr	按列反转。	Reverse columns.
+flipud	按行反转。	Reverse rows.
+float16 half	指定或转换为 float16 类型。	Specify or cast to float16.
+float32 float	指定或转换为 float32 类型。	Specify or cast to float32.
+float64 double	指定或转换为 float64 类型。	Specify or cast to float64.
+float_auto	按当前混合精度策略选择浮点类型。	Choose a floating dtype under the current precision policy.
+float_power	以高精度浮点数计算幂。	Evaluate powers using high precision floating point.
+floor	向下取整到不大于输入的最大整数值。	Round toward negative infinity.
+floor_divide	计算商并向负无穷取整。	Round each quotient toward negative infinity.
+floor_int	向下取整并转换到整数类型。	Round down and cast to an integer type.
+fmax	逐元素取较大值，优先选择非 NaN 值。	Take maxima preferring non-NaN operands.
+fmin	逐元素取较小值，优先选择非 NaN 值。	Take minima preferring non-NaN operands.
+fmod	取余，结果的符号随被除数。	Take remainders with the sign of the dividend.
+fork_rng	暂存随机数状态并在退出作用域后恢复。	Preserve and restore random states around a scope.
+format	将张量格式化为文本。	Format a tensor as text.
+fp32_guard	在局部计算中保留 FP32 精度。	Keep operations in a region at FP32 precision.
+frac	返回输入减去其截断整数的差。	Subtract the truncated integer part.
+from_dlpack	从 DLPack 对象导入张量，注意共享内存的生命周期。	Import from DLPack, taking care with shared storage lifetime.
+from_file	按文件内容构造张量。	Construct a tensor from file contents.
+from_numpy	从 NumPy 数组构造张量。	Construct a tensor from a NumPy array.
+from_torch	通过主机 NumPy 数组把 Torch 张量转换为 Var。	Convert a Torch tensor to Var through a host NumPy array.
+frombuffer	按指定类型解释缓冲区的数据。	Interpret a buffer with a specified dtype.
+full	按指定形状创建张量并填入同一个值。	Fill a new tensor of the requested shape with a scalar.
+full_like	按参考张量的形状创建张量，内容为指定常数。	Match the input shape and initialize with a scalar.
+fully_shard FullyShardedDataParallel	将参数分片存放，执行模块时再按需收集。	Shard parameters across ranks and gather them for module execution.
+functional_call	使用传入的参数和缓冲区临时执行模块。	Run a module with supplied parameters and buffers.
+fuse_conv_bn_eval fuse_conv_bn_weights	将推理时的批归一化折入卷积层或卷积权重。	Fold inference batch normalization into a convolution or its weights.
+fuse_linear_bn_eval fuse_linear_bn_weights	将推理时的批归一化折入线性层或其权重。	Fold inference batch normalization into a linear layer or its weights.
+fuse_transpose	为可融合的转置指定维度顺序。	Reorder dimensions using a fusible transpose.
+fused_adamw	融合执行 AdamW 的参数与状态更新。	Fuse AdamW parameter and state updates.
+fused_add_rms_norm	合并残差相加与均方根归一化。	Fuse residual addition with RMS normalization.
+fused_moe	按路由权重组合多个专家的计算。	Combine expert computations using routing weights.
+fused_sgd	融合执行随机梯度下降更新。	Fuse stochastic gradient updates.
+gamma_grad	计算伽马分布采样对形状参数的梯度。	Differentiate gamma samples with respect to the shape parameter.
+gather take_along_dim	沿一维读取下标张量指定的值。	Read values along an axis using an index tensor.
+gather_object	把各进程的对象收集到目标进程。	Collect objects on a destination rank.
+gauss	按均值和标准差从高斯分布初始化。	Initialize from a Gaussian with specified mean and standard deviation.
+gc	触发运行时内存回收。	Request runtime garbage collection.
+ge greater_equal	逐元素比较是否大于等于，返回布尔结果。	Test whether each element is greater than or equal to its counterpart.
+get_autocast_cpu_dtype	读取CPU 自动转换的目标类型。	Read the CPU autocast dtype.
+get_autocast_dtype	读取设备自动转换的目标类型。	Read the device autocast dtype.
+get_autocast_gpu_dtype	读取GPU 自动转换的目标类型。	Read the GPU autocast dtype.
+get_backend	查询通信组使用的后端。	Look up the backend used by a group.
+get_backoff_factor	查询出现溢出时缩小损失缩放值的倍率。	Read the loss scale multiplier on overflow.
+get_buffer	按路径读取缓冲区。	Retrieve a buffer by path.
+get_ctx	访问自定义算子当前的执行上下文。	Retrieve the current custom operator context.
+get_default_device	读取新张量的默认设备。	Read the default device for new tensors.
+get_default_dtype	读取新浮点张量的默认类型。	Read the default floating dtype.
+get_default_group	获取默认进程组。	Retrieve the default process group.
+get_default_store	获取默认进程组的协调存储。	Retrieve the default group’s coordination store.
+get_device	查询当前设备编号。	Return the device ordinal.
+get_device_capability	查询 GPU 的计算能力版本。	Read the GPU compute capability.
+get_device_count device_count	统计当前进程可见的设备数量。	Count devices visible to the process.
+get_device_module	查找管理指定设备的模块。	Find the module responsible for a device type.
+get_device_name	读取设备名称。	Read the device name.
+get_device_properties	查询设备硬件属性。	Read hardware properties of a device.
+get_device_states	保存输入所在设备的随机数状态。	Capture RNG states for devices holding inputs.
+get_execution_pipelining	读取模块的流水执行设置。	Read the module execution pipeline setting.
+get_float32_matmul_precision	读取FP32 矩阵乘法的精度偏好。	Read the FP32 matrix multiplication precision preference.
+get_global_rank	把组内编号转换成全局进程编号。	Translate a group rank to a global rank.
+get_growth_factor	查询连续成功后放大损失缩放值的倍率。	Read the loss scale multiplier after successful steps.
+get_growth_interval	查询放大损失缩放值前需要连续成功的步数。	Read the number of successful steps before scale growth.
+get_hccl_world_info	读取昇腾 HCCL 的进程编号和组大小。	Read Ascend HCCL rank and world size.
+get_init_var_rand	按形状和类型生成初始化用的随机张量。	Generate a random initialization tensor of the requested shape and dtype.
+get_len	返回第一维长度，零维张量没有长度。	Return the leading dimension size. Scalar tensors have no length.
+get_library	取得执行所需的后端库。	Retrieve a backend library.
+get_library_ops	取得后端库提供的算子集合。	Access the operators exposed by a backend library.
+get_local_rank	返回本进程在当前节点的编号。	Return the rank on the current host.
+get_local_world_size	查询当前节点参与的进程数。	Count participating processes on this host.
+get_max_memory_info	获取峰值内存统计。	Read peak memory statistics.
+get_max_memory_treemap	按分配来源组织峰值内存信息。	Group peak memory data by allocation source.
+get_mem_info MemInfo	查询分配器的内存占用情况。	Inspect allocator memory usage.
+get_node_local_rank	读取启动器分配的节点内进程编号。	Read the launcher-provided rank within the node.
+get_num_interop_threads	读取算子之间的并发线程数设置。	Read the inter-op thread count setting.
+get_num_threads	读取算子内的线程数设置。	Read the intra-op thread count setting.
+get_parameter	按路径读取参数。	Retrieve a parameter by path.
+get_policy	读取当前求导策略。	Read the current differentiation policy.
+get_process_group_ranks	列出组内成员的全局编号。	List global ranks belonging to a group.
+get_rank	返回当前进程在组内的编号。	Return this process’s rank in the group.
+get_rng_state	读取随机数生成器状态。	Read the generator state.
+get_rng_state_all	读取所有可见设备的随机数状态。	Read the RNG states of all visible devices.
+get_scale	读取当前缩放因子。	Read the current loss scale.
+get_submodule	按路径取得子模块。	Look up a submodule by path.
+get_worker_info	查询当前加载进程的编号和配置信息。	Query the current data worker’s identity and configuration.
+get_world_size	查询通信组的进程数。	Count processes in the communication group.
+getitem	按切片、整数或掩码读取元素。	Read elements by slice, integer or mask.
+googlenet	构建 googlenet 图像分类模型，并行提取不同尺度的视觉特征。	Build the googlenet image classifier to extract visual features at multiple scales in parallel.
+grad	返回输出对指定输入的梯度。对非标量输出，原生接口默认对元素求和后求导。	Return derivatives with respect to selected inputs. The native API sums nonscalar outputs by default.
+grad_optional	求导并允许某些输入没有梯度。	Differentiate while allowing missing input gradients.
+gradcheck	用数值差分核对反向传播给出的梯度。	Compare analytical gradients with numerical differences.
+graph_capture_begin	开始记录可重放的设备操作。	Begin recording device work for replay.
+graph_capture_end	结束捕获并生成可重放的图。	End capture and produce a replayable graph.
+graph_capture_supported	查询设备与运行时是否支持图捕获。	Check whether the device and runtime support graph capture.
+graph_check	核对计算图与存活对象计数是否一致。	Check graph consistency against live object counts.
+graph_launch graph_replay	再次执行已捕获的计算图。	Run a previously captured graph again.
+graph_release	释放捕获图持有的资源。	Release resources retained by a captured graph.
+graph_replay_barrier	声明重放必须停下的边界及原因。	Mark an operation that must interrupt replay and supply a reason.
+graphed_module	包装模块以重复执行已捕获的计算。	Wrap a module for repeated execution of captured work.
+grid_sample grid_sample_v0 grid_sampler grid_sampler_2d grid_sampler_3d	按网格中的坐标插值读取输入。	Interpolate input values at grid coordinates.
+grid_sampler_compute_source_index	将采样网格坐标转换为源数据位置并应用边界规则。	Map grid coordinates to source positions with boundary handling.
+grid_sampler_unnormalize	将归一化坐标换算为像素坐标。	Convert normalized coordinates to pixel positions.
+gt greater	逐元素比较是否大于，返回布尔结果。	Test whether each element is greater than its counterpart.
+gumbel_softmax	加入 Gumbel 噪声后按温度做 softmax，用于可微类别采样。	Add Gumbel noise before temperature-scaled softmax for differentiable categorical sampling.
+hann_window	生成用于频谱分析的 Hann 窗。	Generate a Hann window for spectral analysis.
+has_acl_fused_infer_attention	检查昇腾融合推理注意力是否可调用。	Check for the Ascend fused inference attention operator.
+has_qk_rms_norm_rotary	查询当前环境能否融合查询和键的归一化与旋转。	Check availability of fused query and key normalization and rotation.
+hash	为内部字符串键计算散列值。	Hash an internal string key.
+heaviside	计算阶跃函数，零点取给定值。	Evaluate the step function with a supplied value at zero.
+hflip	水平翻转图像。	Flip an image horizontally.
+histc	统计数值落入等宽区间的次数。	Count values in equal-width histogram bins.
+hstack	水平拼接输入。	Stack inputs horizontally.
+huber_loss HuberLoss	小误差用平方惩罚，大误差用线性惩罚以降低异常值影响。	Use quadratic penalties for small errors and linear penalties for outliers.
+hypot	计算两直角边对应的斜边长。	Compute hypotenuse lengths from two legs.
+i0	计算零阶第一类修正贝塞尔函数。	Evaluate the modified Bessel function of order zero.
+identity_transform	不改变输入值的恒等变换。	Pass values through unchanged.
+ifft	执行一维逆离散傅里叶变换。	Compute the 1D inverse discrete Fourier transform.
+ifft2	执行二维逆离散傅里叶变换。	Compute the 2D inverse discrete Fourier transform.
+ifftn	执行多维逆离散傅里叶变换。	Compute the multidimensional inverse discrete Fourier transform.
+ifftshift	恢复频谱原有的零频位置。	Undo a frequency shift.
+igamma	计算正则化下不完全伽马函数。	Evaluate the regularized lower incomplete gamma function.
+iinfo	查询整数类型可表示的最小值和最大值。	Look up integer bounds.
+imag	取虚部。	Extract imaginary components.
+impl	为已声明算子登记具体实现。	Bind an implementation to a defined operator.
+inception_v3	构建 inception_v3 图像分类模型，并行提取不同尺度的视觉特征。	Build the inception_v3 image classifier to extract visual features at multiple scales in parallel.
+include_paths	列出编译兼容扩展所需的头文件目录。	List include directories for compatible extension builds.
+index index_var	按形状生成指定维度上的坐标张量。	Generate coordinates along a chosen axis of a shape.
+index_add	把源切片累加到指定下标。	Accumulate source slices at selected indices.
+index_copy	把源切片复制到指定下标。	Copy source slices to selected indices.
+index_fill	以标量填充指定下标对应的切片。	Fill indexed slices with a scalar.
+index_put	按多个维度的下标写入值。	Place values using multidimensional indices.
+index_select	沿一维按一组下标选取切片。	Select slices along one dimension by index.
+infer_schema	从函数签名和类型注解推导算子声明。	Infer an operator schema from a signature and annotations.
+inference_mode	在推理作用域内禁用梯度记录。	Disable gradient recording for inference.
+init_process_group	按通信后端和进程信息初始化默认通信组，在集体操作之前调用。	Initialize the default communication group with a backend and rank information before collectives.
+initial_seed get_seed	读取随机数生成器的种子。	Read the generator seed.
+inner	沿最后一维求内积。	Take inner products along the final axis.
+int16 short	指定或转换为 int16 类型。	Specify or cast to int16.
+int32 int	指定或转换为 int32 类型。	Specify or cast to int32.
+int64 long	指定或转换为 int64 类型。	Specify or cast to int64.
+int8 char	指定或转换为 int8 类型。	Specify or cast to int8.
+inv inverse complex_inv	求非奇异方阵的逆。求解方程时优先用 solve。	Invert a nonsingular matrix. Prefer solve for linear systems.
+inv_ex INVEX	求矩阵逆并报告分解状态。	Compute an inverse and report factorization status.
+invariant_uniform	根据输入规模调整均匀初始化的范围。	Scale uniform initialization by input size.
+ipc_collect	请求回收进程间通信不再使用的资源。	Request cleanup of unused interprocess resources.
+irecv	发起异步接收，等待完成后再读取。	Start an asynchronous receive. Wait before reading.
+irfft	执行一维从单边频谱恢复实数信号。	Compute the 1D inverse transform from a one-sided spectrum to real samples.
+irfft2	执行二维从单边频谱恢复实数信号。	Compute the 2D inverse transform from a one-sided spectrum to real samples.
+irfftn	执行多维从单边频谱恢复实数信号。	Compute the multidimensional inverse transform from a one-sided spectrum to real samples.
+is_autocast_available	查询特定设备类型是否提供自动类型转换。	Query autocast availability for a device type.
+is_autocast_cache_enabled	读取自动转换缓存开关。	Read the autocast cache setting.
+is_autocast_cpu_enabled	读取CPU 自动转换开关。	Read the CPU autocast setting.
+is_autocast_enabled	读取自动类型转换开关。	Read the autocast setting.
+is_available	查询当前后端是否可用，运行张量计算可进一步确认。	Query backend availability. Run a tensor operation to confirm execution.
+is_backend_available	检查指定通信后端是否可用。	Check whether a communication backend is available.
+is_bf16_supported	检查设备的 BF16 支持。	Check device BF16 support.
+is_complex	判断张量是否使用复数类型。	Test for a complex dtype.
+is_contiguous	检查指定内存格式下是否连续。	Check contiguity in the requested memory format.
+is_deterministic_algorithms_warn_only_enabled	查询无法保证确定性时是否仅警告。	Check if nondeterminism should trigger a warning only.
+is_enabled	查询是否启用了缩放。	Check whether scaling is enabled.
+is_floating_point	判断张量是否为浮点类型。	Test for a floating point dtype.
+is_gloo_available	查询 Gloo 可用性。	Check for Gloo support.
+is_grad_enabled	查询梯度记录是否启用。	Check whether gradients are recorded.
+is_inference	查询张量是否带有推理标记。	Query the tensor inference marker.
+is_inference_mode_enabled	查询是否在推理作用域内。	Check whether inference mode is active.
+is_initialized	检查默认通信组是否已建立。	Check whether the default process group is initialized.
+is_mpi_available	查询 MPI 可用性。	Check for MPI support.
+is_nccl_available	查询 NCCL 可用性。	Check for NCCL support.
+is_ninja_available	检查是否能调用 Ninja 构建工具。	Check whether the Ninja build tool is available.
+is_pinned	查询主机内存是否锁页。	Check for pinned host storage.
+is_shared	查询存储是否在进程间共享。	Check if storage is shared across processes.
+is_signed	判断元素类型能否表示负数。	Check whether the dtype can represent negative values.
+is_stop_fuse	检查该张量是否为融合边界。	Check for a fusion boundary.
+is_stop_grad	查询张量是否已阻断求导。	Check if gradient propagation is blocked.
+is_torchelastic_launched	判断进程是否由弹性启动器启动。	Check whether an elastic launcher started the worker.
+is_training	查询模块是否处于训练状态。	Check whether the module is in training mode.
+is_ucc_available	查询 UCC 可用性。	Check for UCC support.
+is_var is_tensor	判断对象是否为张量。	Test whether an object is a tensor.
+isclose	逐元素判断差异是否在容差内。	Compare elements within tolerance.
+isend	发起异步发送，完成前不要修改发送缓冲区。	Start an asynchronous send. Keep the buffer unchanged until completion.
+isfinite	标记既非无穷也非 NaN 的值。	Identify finite elements.
+isin	判断元素是否属于给定集合。	Check membership in a set of test values.
+isinf	标记正负无穷。	Identify positive or negative infinity.
+isnan	标记非数值 NaN。	Locate NaN values.
+isneginf	标记负无穷。	Identify negative infinity.
+isposinf	标记正无穷。	Identify positive infinity.
+isreal	检查虚部是否为零。	Test whether the imaginary part is zero.
+istft	从短时频谱重建时域信号。	Reconstruct samples from a short-time spectrum.
+item	从只有一个元素的张量读取 Python 标量，会等待计算完成。	Read one element as a Python scalar, waiting for pending work.
+jittor.Module.load torch.nn.Module.load	从可信文件读取权重并直接加载到当前模块中。	Read weights from a trusted file and apply them directly to this module.
+jittor.Module.requires_grad_ torch.nn.Module.requires_grad_	递归设置所有参数是否需要梯度。冻结参数时，梯度仍可传回需要求导的输入。	Enable or disable gradients for all parameters recursively. Freezing parameters still lets gradients flow to trainable inputs.
+jittor.Module.save torch.nn.Module.save	将当前模块的状态字典写入文件，供同结构的模块加载。	Write the module’s state dictionary to a file for a module of the same architecture to load.
+jittor.Var.backward jittor.nn.backward jittor.nn.functional.backward torch.nn.backward torch.nn.functional.backward	此入口会报错。原生训练用 optimizer.backward(loss) 累积梯度，或用 optimizer.step(loss) 直接更新参数。	This entry raises an error. For native training, use optimizer.backward(loss) to accumulate gradients or optimizer.step(loss) to update parameters.
+jittor.amp.GradScaler.step torch.amp.GradScaler.step	检查梯度后尝试执行优化器更新，出现非有限值时跳过。	Attempt an optimizer step, skipping nonfinite gradients.
+jittor.amp.GradScaler.update torch.amp.GradScaler.update	根据本轮梯度是否有限调整下一轮缩放因子。	Adjust the next scale based on gradient finiteness.
+jittor.distributed.all_gather	沿首维拼接组内各进程形状相同的张量。同步调用在每个进程上返回拼接结果。	Concatenate equal-shaped tensors from the group along the first dimension. A synchronous call returns the result on every rank.
+jittor.distributed.all_reduce	对组内各进程的张量逐元素归约，默认求平均值。同步调用在每个进程上返回结果张量。	Reduce tensors elementwise across ranks, taking the mean by default. A synchronous call returns the result tensor on each rank.
+jittor.distributed.broadcast	将源进程的张量发送到全组。同步调用在每个进程上返回结果张量。	Broadcast the source tensor to the group. A synchronous call returns the result tensor on each rank.
+jittor.distributed.checkpoint.load	校验检查点并重建状态。默认恢复完整张量，可通过 tensor_shards 指定所需分片。	Validate the checkpoint and reconstruct its state. Restore whole tensors by default, or request shards via tensor_shards.
+jittor.distributed.checkpoint.save	各进程写入各自的数据文件，全部成功后发布检查点清单。默认拒绝覆盖已有检查点。	Write each rank’s data files and publish the manifest once all ranks succeed. Existing checkpoints are protected by default.
+jittor.distributed.reduce torch.distributed.reduce	将归约结果交给目标进程。	Reduce tensors to a destination rank.
+jittor.distributed.reduce_scatter	将组内张量求和，再沿首维等分。同步调用返回当前进程的分片，首维长度须能被进程数整除。	Sum tensors across ranks and split the result evenly along the first axis. A synchronous call returns this rank’s shard. The first dimension must be divisible by group size.
+jittor.max jittor.Var.max	返回最大值，另需下标时用 argmax。	Return maximum values. Use argmax for indices as well.
+jittor.min jittor.Var.min	返回最小值，另需下标时用 argmin。	Return minimum values. Use argmin for indices as well.
+jittor.optim.Optimizer.backward	对损失求导，累积参数梯度。调用 step 时再更新参数。	Differentiate the loss and accumulate parameter gradients. Call step to update the parameters.
+jittor_exit ExitHooks	在进程退出时执行框架清理。	Perform runtime cleanup at process exit.
+join_pending	等待尚未完成的通信任务。	Join outstanding communication tasks.
+json_bytes	将检查点元数据编码为 JSON 字节。	Encode checkpoint metadata as JSON bytes.
+jt_init_subprocess	初始化子进程的框架状态。	Initialize runtime state in a subprocess.
+jvp	计算雅可比矩阵与输入方向向量的乘积。	Multiply the Jacobian by an input tangent.
+kaiming_normal	按扇入或扇出和激活函数缩放正态初始化。	Scale normal samples by fan and activation using Kaiming initialization.
+kaiming_uniform	按扇入或扇出和激活函数确定均匀分布边界。	Choose Kaiming uniform bounds from fan and activation.
+kaiser_window	生成可调形状的 Kaiser 窗。	Generate a Kaiser window with adjustable shape.
+kineto_available	查询 Kineto 分析功能是否可用。	Query Kineto profiler availability.
+kl_div KLDivLoss	按目标分布与预测的对数概率计算相对熵。	Compute relative entropy from the target and predicted log probabilities.
+kl_divergence	计算前一分布相对后一分布的 KL 散度，交换顺序通常会改变结果。	Compute KL divergence from the first distribution to the second. Order matters.
+knn	查找距离最近的 k 个邻居。	Find the k nearest neighbors.
+kron	计算两个输入的克罗内克积。	Form the Kronecker product.
+kthvalue	求按升序排列的第 k 个值及其下标。	Find the kth smallest value and its index.
+layout	表示稠密或稀疏等数据布局。	Represent a data layout such as dense or sparse.
+le less_equal	逐元素比较是否小于等于，返回布尔结果。	Test whether each element is less than or equal to its counterpart.
+left_shift bitwise_left_shift	将整数按位左移。	Shift integer bits left.
+lerp	按权重在起点和终点之间线性插值。	Interpolate linearly between endpoints using a weight.
+lgamma	计算伽马函数绝对值的自然对数。	Compute the natural logarithm of the absolute gamma function.
+library_paths	列出扩展链接时搜索的库目录。	List library search paths for extension linking.
+linspace	按样本数在两端点间等距取值。	Sample a fixed number of points between endpoints.
+linspace_from_neg_one	生成从 −1 到 1 的归一化坐标。	Generate normalized coordinates from −1 to 1.
+liveness_info	汇总仍被持有的张量和存活的张量、算子数量。	Summarize held tensors and live tensors and operators.
+load	读取可信文件中的状态或张量。用于恢复模型时将结果交给 load_state_dict。	Read state or tensors from a trusted file. Pass saved model state to load_state_dict.
+load_inline	从源码字符串编译并加载扩展。显式包含所需头文件。	Build an extension from source strings. Include required headers explicitly.
+load_parameters load_state_dict	从状态字典恢复相应条目，检查名称和形状是否匹配。	Restore state entries from a mapping. Check names and shapes for compatibility.
+load_training_state	向已有模型与优化器恢复状态，需要匹配的参数名、形状和参数组顺序。	Restore into an existing model and optimizer with matching names, shapes and parameter group order.
+location	查询变量所在位置。	Inspect a variable’s location.
+lock_acquire	获取运行时共享锁。	Acquire the shared runtime lock.
+lock_is_held	查询运行时锁是否被持有。	Check whether the runtime lock is held.
+lock_release	释放运行时锁。	Release the runtime lock.
+log	计算自然对数，实数输入应为正。	Compute natural logarithms of positive real inputs.
+log10	计算常用对数。	Take base-ten logarithms.
+log1p	计算 1+x 的自然对数。	Compute the natural logarithm of 1+x.
+log2	计算以 2 为底的对数。	Take base-two logarithms.
+log_capture_scope	在作用域内收集日志消息。	Capture log messages within a scope.
+log_ndtr	求标准正态累积分布的对数。	Compute the log standard normal CDF.
+logaddexp	在对数域内计算两个指数之和的对数。	Compute the logarithm of the sum of two exponentials.
+logcumsumexp	沿指定维度计算前缀指数和的对数。	Compute cumulative log-sum-exp along an axis.
+logdet	计算行列式的自然对数。	Take the natural logarithm of the determinant.
+logical_and	逐元素进行逻辑与运算。	Apply logical AND elementwise.
+logical_not	逐元素进行逻辑非运算。	Apply logical NOT elementwise.
+logical_or	逐元素进行逻辑或运算。	Apply logical OR elementwise.
+logical_xor	逐元素进行逻辑异或运算。	Apply logical XOR elementwise.
+logit	把概率映射到对数几率。	Convert probabilities to log odds.
+logsumexp	沿指定维度计算指数和的对数。	Reduce by the logarithm of the sum of exponentials.
+lstsq	求最小化 AX 与 B 之差的最小二乘解。	Solve a least squares problem minimizing the residual AX−B.
+lt less	逐元素比较是否小于，返回布尔结果。	Test whether each element is less than its counterpart.
+lu_factor	把矩阵分解成紧凑存放的 LU 因子和主元信息。	Compute compact LU factors and pivot information.
+lu_factor_ex	求 LU 因子、主元和状态信息。	Compute LU factors, pivots and status information.
+lu_solve	用已有的 LU 因子求解线性系统。	Solve a linear system from existing LU factors.
+make_base_grid_4D make_base_grid_5D	为批量仿射采样构造基础网格。	Build a base grid for batched affine sampling.
+make_grid	将多张图片排成一张网格图。	Arrange images into one grid.
+make_module	将函数包装为可复用的网络层。	Wrap a function as a reusable layer.
+manual_seed set_seed	设置随机数种子以复现采样序列。	Seed the generator to repeat a sampling sequence.
+manual_seed_all	为所有可见设备设置随机种子。	Seed all visible devices with a supplied seed.
+mapped_add_layer_norm	通过映射算子执行相加后做层归一化。	Use the mapped implementation to add then normalize layers.
+mapped_concat	通过映射算子拼接张量。	Concatenate tensors through the mapped operator.
+mapped_conv2d	通过映射算子执行对 2 维输入特征执行卷积。	Use the mapped implementation to apply convolution to 2D features.
+mapped_conv2d_bwd	计算 conv2d 的反向梯度。	Compute backward gradients for conv2d.
+mapped_gelu	通过映射算子执行将输入乘以标准正态累积分布值，可选近似形式。	Use the mapped implementation to weight each input by the standard normal CDF, optionally approximated.
+mapped_gelu_bwd	计算 gelu 的反向梯度。	Compute backward gradients for gelu.
+mapped_layer_norm	通过映射算子执行对每个样本的指定末尾维度计算均值和方差并归一化。	Use the mapped implementation to normalize each sample over the specified trailing dimensions using their mean and variance.
+mapped_layer_norm_bwd	计算 layer_norm 的反向梯度。	Compute backward gradients for layer_norm.
+mapped_matmul	通过映射算子执行计算向量或矩阵乘积，前导批次维度可广播。	Use the mapped implementation to multiply vectors or matrices with broadcasting over leading batch axes.
+mapped_max_pool2d	通过映射算子执行对 2 维输入特征执行最大池化。	Use the mapped implementation to apply max pooling to 2D features.
+mapped_max_pool2d_bwd	计算 max_pool2d 的反向梯度。	Compute backward gradients for max_pool2d.
+mapped_packed_matmul	通过映射算子执行打包矩阵乘法。	Use the mapped implementation to multiply packed matrices.
+mapped_relu	通过映射算子执行负值置零，其余保持不变。	Use the mapped implementation to replace negative values with zero and keep other values.
+mapped_relu_bwd	计算 relu 的反向梯度。	Compute backward gradients for relu.
+mapped_rms_norm	通过映射算子执行按均方根归一化，不减均值。	Use the mapped implementation to normalize by root mean square without centering.
+mapped_softmax	通过映射算子执行沿指定维度对指数值归一化，使该维概率和为 1。	Use the mapped implementation to normalize exponentials along one dimension to probabilities summing to one.
+mapped_softmax_bwd	计算 softmax 的反向梯度。	Compute backward gradients for softmax.
+masked_fill	将掩码为真的位置替换为指定值。	Replace elements where the mask is true.
+masked_scatter	依次把源元素填入掩码为真的位置。	Copy successive source elements into true mask positions.
+masked_select	选出布尔掩码为真的值。	Select values under a true mask.
+matmul	计算向量或矩阵乘积，前导批次维度可广播。	Multiply vectors or matrices with broadcasting over leading batch axes.
+matmul_transpose bmm_transpose	将右侧矩阵转置后做矩阵乘法。	Multiply with a transposed right operand.
+matrix_exp	计算矩阵指数，而非逐元素指数。	Compute the matrix exponential rather than exponentiating entries.
+matrix_norm	沿行列两个维度计算矩阵范数。	Compute a matrix norm over row and column axes.
+matrix_power	计算方阵的整数次幂。	Raise a square matrix to an integer power.
+matrix_rank	按容差估计矩阵的有效秩。	Estimate numerical rank using a tolerance.
+max min	按维度求最大值或最小值，省略维度时在全部元素中比较。	Reduce to the maximum or minimum along an axis or across all elements.
+max_memory_allocated	查询张量显存峰值。	Read peak tensor memory usage.
+max_memory_cached max_memory_reserved	读取分配器保留显存的峰值。	Read peak reserved allocator bytes.
+maximum	逐元素取两个输入中的较大值。	Take the larger element from each pair.
+maxvit_t	构建 maxvit_t 图像分类模型，组合局部与网格注意力。	Build the maxvit_t image classifier to combine block and grid attention.
+mean	计算全部元素或指定维度上的算术平均数。	Compute the arithmetic mean over all elements or selected axes.
+median	计算全部元素或指定维度上的中位数。	Compute the median over all elements or selected axes.
+mem_get_info	查询设备剩余和总显存。	Read free and total device memory.
+memory_allocated	读取当前张量占用的显存字节数。	Read current tensor memory in bytes.
+memory_cached memory_reserved	查询分配器保留的显存字节数。	Query bytes reserved by the allocator.
+memory_format	描述连续或通道在后的内存排列方式。	Describe memory ordering such as contiguous or channels last.
+memory_snapshot	取得当前内存分配快照。	Capture a snapshot of memory allocations.
+memory_stats	按指标读取内存使用统计。	Query memory counters by metric.
+memory_summary	生成便于阅读的内存统计摘要。	Format a summary of memory usage.
+meshgrid	将一维坐标展开为多维网格。	Expand coordinate vectors into a grid.
+migrate_all_to_cpu	将可迁移的张量移回主机。	Move eligible tensors back to the host.
+minimum	逐元素取两个输入中的较小值。	Take the smaller element from each pair.
+mm	执行两个二维矩阵的乘法。	Multiply two matrices.
+mnasnet0_5	构建 mnasnet0_5 图像分类模型，按移动端时延设计卷积网络。	Build the mnasnet0_5 image classifier to use a convolutional design optimized for mobile latency.
+mnasnet0_75	构建 mnasnet0_75 图像分类模型，按移动端时延设计卷积网络。	Build the mnasnet0_75 image classifier to use a convolutional design optimized for mobile latency.
+mnasnet1_0	构建 mnasnet1_0 图像分类模型，按移动端时延设计卷积网络。	Build the mnasnet1_0 image classifier to use a convolutional design optimized for mobile latency.
+mnasnet1_3	构建 mnasnet1_3 图像分类模型，按移动端时延设计卷积网络。	Build the mnasnet1_3 image classifier to use a convolutional design optimized for mobile latency.
+mobilenet_v2	构建 mobilenet_v2 图像分类模型，用倒残差块减少移动端计算量。	Build the mobilenet_v2 image classifier to use inverted residual blocks for mobile inference.
+mobilenet_v3_large	构建 mobilenet_v3_large 图像分类模型，用倒残差块减少移动端计算量。	Build the mobilenet_v3_large image classifier to use inverted residual blocks for mobile inference.
+mobilenet_v3_small	构建 mobilenet_v3_small 图像分类模型，用倒残差块减少移动端计算量。	Build the mobilenet_v3_small image classifier to use inverted residual blocks for mobile inference.
+mod remainder	取模，余数符号随除数。	Compute remainders with the sign of the divisor.
+mode	返回出现次数最多的值和对应位置。	Find the most frequent value and its index.
+modules	递归遍历模型及其子模块。	Traverse the module hierarchy recursively.
+moveaxis movedim	移动指定维度，其余维度保持相对顺序。	Move axes while preserving the order of the others.
+mpi_param_broadcast	将根进程的模型参数发送给其他 MPI 进程。	Broadcast model parameters from an MPI root to peers.
+mse_loss MSELoss	计算预测与目标的平方差，默认取平均。	Compute squared prediction errors, averaged by default.
+mul multiply	逐元素相乘，矩阵乘法请用 matmul。	Multiply elementwise. Use matmul for matrix products.
+multihead_rms_norm_cuda	在 CUDA 上按注意力头执行均方根归一化。	Apply RMS normalization per attention head on CUDA.
+multinomial	按非负权重抽取类别下标。	Sample category indices from nonnegative weights.
+mv	计算矩阵与向量的乘积。	Multiply a matrix by a vector.
+name	设置或读取变量的调试名称。	Set or inspect a variable name for debugging.
+named_buffers	同时列出缓冲区名称和内容。	Enumerate named buffers.
+named_children	遍历直接子模块及其名称。	Enumerate named immediate children.
+named_modules	递归列出子模块及其路径。	Enumerate modules with their hierarchical names.
+named_parameters	同时列出参数名和参数张量。	Enumerate parameter names and tensors.
+nan_to_num	把 NaN 与正负无穷替换为有限值。	Replace NaN and infinities with finite values.
+nanmean	忽略 NaN 计算均值。	Compute mean ignoring NaNs.
+nanmedian	忽略 NaN 计算中位数。	Compute median ignoring NaNs.
+nanquantile	忽略 NaN 计算分位数。	Compute quantiles ignoring NaNs.
+nansum	忽略 NaN 计算总和。	Compute sum ignoring NaNs.
+narrow	沿指定维度截取固定长度的区间。	Extract a fixed-length range along an axis.
+ndtri	从概率反求标准正态分位数。	Invert the standard normal CDF.
+ne not_equal	逐元素比较是否不相等，返回布尔结果。	Test whether each element is not equal to its counterpart.
+negative neg	逐元素取相反数。	Reverse the sign of each element.
+new new_tensor	参考当前张量的属性构造张量。	Construct a tensor using the receiver as the default template.
+new_empty	沿用当前张量的默认类型，按新形状创建未初始化的数据的张量。	Use the receiver’s default dtype and a new shape with uninitialized data.
+new_full	沿用当前张量的默认类型，按新形状创建指定常数的张量。	Use the receiver’s default dtype and a new shape with a scalar.
+new_group	按全局进程编号创建通信子组。	Create a subgroup from global ranks.
+new_ones	沿用当前张量的默认类型，按新形状创建全 1的张量。	Use the receiver’s default dtype and a new shape with ones.
+new_subgroups_by_enumeration	从多组进程编号建立一系列通信组。	Create subgroups from explicit lists of ranks.
+new_zeros	沿用当前张量的默认类型，按新形状创建全 0的张量。	Use the receiver’s default dtype and a new shape with zeros.
+nms	按重叠阈值抑制重复检测框，返回保留的下标。	Suppress overlapping detections and return retained indices.
+no_grad	暂时停止为新运算记录梯度，适用于推理和参数更新。	Disable gradient recording for inference or parameter updates.
+nonzero argwhere	返回非零元素的坐标。	Return coordinates of nonzero elements.
+noop_context_fn	返回不附加额外行为的前向与重算上下文。	Provide empty contexts for forward and recomputation.
+norm	按阶数和维度计算范数。	Compute a norm of the requested order along selected axes.
+normal	按均值和标准差生成正态样本。	Draw normal samples given a mean and standard deviation.
+normalize	按范数缩放向量，使用小正数避免除零。	Scale vectors by their norm with a small denominator floor.
+note_annotation	在性能记录中添加注释。	Attach an annotation to a profile.
+npu	将数据转移到可用的 NPU。	Move data to an available NPU.
+number_of_hold_vars	返回仍有持有者的张量数。	Count tensors retained by holders.
+number_of_lived_ops	返回存活的算子数。	Count live operators.
+number_of_lived_vars	返回存活的张量数。	Count live tensors.
+numel nelement	返回全部元素个数。	Return the total element count.
+numpy	把结果取到主机并作为 NumPy 数组访问。	Access the result as a NumPy array on the host.
+numpy_code	用数组回调定义前向计算和可选的反向传播。	Define forward and optional backward work through array callbacks.
+numpy_cumprod	借助 NumPy 计算累积乘积。	Compute cumulative products through NumPy.
+numpy_cumsum	借助 NumPy 计算累积和。	Compute cumulative sums through NumPy.
+once_differentiable	标记只支持一次反向求导的函数。	Mark a function as supporting only first-order backward.
+one	将所有元素初始化为 1。	Initialize every element to one.
+one_hot	把类别下标转换为仅目标类别为 1 的向量。	Expand category indices to indicator vectors.
+ones	创建元素全为 1 的张量。	Create a tensor filled with ones.
+ones_like	按参考张量的形状创建张量，内容为全 1。	Match the input shape and initialize with ones.
+opcheck	检查算子注册的兼容入口，仍需独立核对数值与梯度。	Compatibility entry for registration checks. Verify numerical values and gradients separately.
+opt_grad	在指定优化器中查找本张量的梯度。	Find this tensor’s gradient in an optimizer.
+orthogonal_	用正交矩阵初始化张量。	Initialize the tensor with an orthogonal matrix.
+out_hint ternary_out_hint	向计算图提供输出存储复用提示。	Suggest output storage reuse to the graph.
+outer ger	计算两个向量的外积矩阵。	Form the outer product of two vectors.
+packed_qkv_rms_rope_cuda	在 CUDA 上对打包的 QKV 执行归一化和旋转位置处理。	Process normalization and rotary positions on packed QKV on CUDA.
+pad	按指定顺序为各维添加边界。	Add borders of specified widths to selected axes.
+paged_attention	从分页的键值缓存读取历史信息并计算注意力。	Attend to keys and values in a paged cache.
+parameters	遍历模型参数，通常传给优化器。	Enumerate model parameters for an optimizer.
+partial_rotary_embedding_cuda	在 CUDA 上仅对部分通道做旋转位置编码。	Rotate a subset of channels by position on CUDA.
+pca_lowrank	通过低秩分解估计主成分。	Estimate principal components by low-rank factorization.
+pdist	计算同一组点中不同点对的距离。	Compute distances between distinct pairs in one set.
+peek peek_s	仅查看形状和类型，避免打印全部数据。	Inspect shapes and dtypes without printing values.
+permute transpose origin_transpose	按指定顺序重排维度。	Reorder the requested axes.
+pil_to_tensor	将 PIL 图像转为通道在前的数据。	Convert a PIL image to channel-first data.
+pin_memory	请求使用锁页主机内存，支持取决于后端。	Request pinned host memory where supported.
+pinv pinverse complex_pinv	计算 Moore–Penrose 伪逆，适用于非方阵。	Compute the Moore–Penrose pseudoinverse, including rectangular inputs.
+polar	根据模长和弧度角生成复数。	Build complex values from magnitudes and phases in radians.
+policy_scope	在局部范围覆盖求导策略。	Override differentiation policy within a scope.
+poll_fetches	处理已完成的异步取回请求。	Process completed asynchronous fetch requests.
+post_step	完成更新后的状态处理。	Finalize state after an update.
+pow	将底数逐元素提升到给定指数。	Raise each base to the supplied power.
+pre_step	准备更新所需的梯度和状态。	Prepare gradients and state before a step.
+prepare_bf16_linear	为重复的 BF16 线性计算预处理权重。	Prepare weights for repeated BF16 linear operations.
+prepare_triton_call	为重复调用准备固定配置的 Triton 发射参数。	Prepare fixed Triton launch configuration for repeat calls.
+prepared_bf16_linear_bytes	查询预处理后的 BF16 线性层占用字节数。	Query storage bytes for prepared BF16 linear data.
+print_trace	打印诊断调用栈。	Print a diagnostic stack trace.
+print_tree	打印树形结构以检查层次关系。	Print a tree for inspecting hierarchical relationships.
+prod product reduce_multiply	计算全部元素或指定维度上的乘积。	Compute the product over all elements or selected axes.
+profile Profile	在上下文中记录操作和耗时，结束后查看汇总或导出时间线。	Record operations and timings within a context, then inspect summaries or export a timeline.
+profile_mark	为性能记录标记当前位置。	Mark a point in a profiling trace.
+profile_scope	在指定范围内采集算子耗时。	Measure operator timings within a scope.
+promote_types	求两种元素类型的共同提升类型。	Determine the promoted dtype of two dtypes.
+python_pass_wrapper	为源码变换过程包装 Python 回调。	Wrap a Python callback for source transformation.
+qk_rms_norm_rotary	对查询和键做均方根归一化后应用旋转位置编码。	Apply RMS normalization and rotary positions to queries and keys.
+qr complex_qr	将矩阵分解为正交或酉矩阵 Q 和上三角矩阵 R。	Factor into orthogonal or unitary Q and upper triangular R.
+qscheme	标识量化参数的组织方式。	Identify a quantization scheme.
+quantile	计算给定概率对应的分位数。	Evaluate the requested quantiles.
+rad2deg	把弧度换算成角度。	Convert radians to degrees.
+rand	从 [0,1) 均匀分布采样。	Draw uniform samples in [0,1).
+rand_like	按参考张量的形状创建张量，内容为均匀随机数。	Match the input shape and initialize with uniform samples.
+randint	在指定整数范围内采样，不含上界。	Sample integers below the exclusive upper bound.
+randint_like	按参考张量的形状创建张量，内容为随机整数。	Match the input shape and initialize with random integers.
+randn	从标准正态分布采样。	Draw standard normal samples.
+randn_like	按参考张量的形状创建张量，内容为标准正态随机数。	Match the input shape and initialize with standard normal samples.
+random	按给定形状和分布生成随机数。	Generate random values with a chosen shape and distribution.
+random_	以均匀分布的随机数原地填充张量，保留其形状和类型。	Fill the tensor in place with uniform random samples, keeping its shape and dtype.
+random_split	按给定长度或比例随机划分数据集。	Partition a dataset randomly by lengths or fractions.
+randperm	随机排列从 0 到 n−1 的整数。	Shuffle the integers from 0 to n−1.
+ravel	将元素展开为一维。	Flatten elements into one dimension.
+read_manifest	读取检查点的文件和分片清单。	Read the checkpoint file and shard manifest.
+real	取实部。	Extract real components.
+reciprocal	逐元素计算 1/x。	Compute 1/x elementwise.
+record_function	为时间线中的一段代码命名。	Label a region of code on the timeline.
+record_memory_history	控制分配与释放历史记录。	Configure allocation and release history.
+record_stream	记录张量在其他流上的使用情况。	Record use of tensor storage on a stream.
+recv	接收来自其他进程的张量。	Receive a tensor from a peer.
+reduce	用指定操作合并一个或多个维度的值。	Combine elements across one or more axes using a reduction.
+reduce_bitwise_and	用按位与合并指定维度的元素。	Combine elements along an axis using bitwise AND.
+reduce_bitwise_or	用按位或合并指定维度的元素。	Combine elements along an axis using bitwise OR.
+reduce_bitwise_xor	用按位异或合并指定维度的元素。	Combine elements along an axis using bitwise XOR.
+reduce_logical_and	用逻辑与合并指定维度的元素。	Combine elements along an axis using logical AND.
+reduce_logical_or	用逻辑或合并指定维度的元素。	Combine elements along an axis using logical OR.
+reduce_logical_xor	用逻辑异或合并指定维度的元素。	Combine elements along an axis using logical XOR.
+reduce_scatter_tensor	将输入求和后把当前进程的等长分片写入 output。输入元素数须为输出元素数乘组内进程数，目前仅支持求和。	Sum inputs and write this rank’s equal share to output. Input size must equal output size times group size. Only SUM is supported.
+reflect_coordinates	用镜像规则将越界坐标映回有效区间。	Reflect out-of-bounds coordinates back into range.
+register_autograd	为自定义算子登记反向传播规则。	Register the backward rule for a custom operator.
+register_backward_hook	注册回调以检查反向梯度。	Register a callback to inspect backward gradients.
+register_buffer	注册随模型管理但不作为参数优化的张量。	Register a tensor as model state rather than an optimized parameter.
+register_compatibility_services	接入兼容层提供的序列化服务。	Register serialization services provided by the compatibility layer.
+register_fake	登记仅描述输出形状和类型的实现。	Register a metadata-only implementation for shape and dtype inference.
+register_forward_hook	注册回调以检查前向输出。	Register a callback to inspect forward outputs.
+register_forward_pre_hook register_pre_forward_hook	注册回调以检查前向输入。	Register a callback to inspect forward inputs.
+register_full_backward_hook	注册回调以检查模块的输入与输出梯度。	Register a callback to inspect module input and output gradients.
+register_hook grad_hooker GradHooker	在反向传播时观察或变换梯度。	Inspect or transform gradients during backpropagation.
+register_input_backward_hook	注册回调以检查输入梯度。	Register a callback to inspect input gradients.
+register_kernel	按设备类型登记算子内核。	Bind a kernel to an operator for a device type.
+register_kl	为指定分布对登记 KL 散度计算。	Register a KL divergence for a pair of distribution types.
+register_load_state_dict_post_hook	注册回调以检查加载后的状态。	Register a callback to inspect state after loading.
+register_load_state_dict_pre_hook	注册回调以检查加载前的状态。	Register a callback to inspect state before loading.
+register_output_backward_hook	注册回调以检查输出梯度。	Register a callback to inspect output gradients.
+register_parameter	按名称注册可训练参数。	Register a named parameter.
+register_post_accumulate_grad_hook	注册回调以检查累积后的梯度。	Register a callback to inspect accumulated gradients.
+register_replay_source	登记重放事件的来源信息。	Register source information for replay events.
+register_state_dict_post_hook	注册回调以检查导出的状态。	Register a callback to inspect exported state.
+register_torch_dispatch	为自定义算子登记张量类型分派规则。	Register a tensor dispatch rule for an operator.
+register_vmap	登记算子对批次映射的处理规则。	Register a batching rule for an operator.
+regnet_x_400mf	构建 regnet_x_400mf 图像分类模型，用规则的阶段宽度构建卷积网络。	Build the regnet_x_400mf image classifier to use a regular pattern of convolutional stage widths.
+regnet_x_800mf	构建 regnet_x_800mf 图像分类模型，用规则的阶段宽度构建卷积网络。	Build the regnet_x_800mf image classifier to use a regular pattern of convolutional stage widths.
+regnet_y_400mf	构建 regnet_y_400mf 图像分类模型，用规则的阶段宽度构建卷积网络。	Build the regnet_y_400mf image classifier to use a regular pattern of convolutional stage widths.
+regnet_y_800mf	构建 regnet_y_800mf 图像分类模型，用规则的阶段宽度构建卷积网络。	Build the regnet_y_800mf image classifier to use a regular pattern of convolutional stage widths.
+reindex reindex_var	用输出坐标表达式计算要读取的输入位置。	Map output coordinates to input positions using index expressions.
+reindex_reduce	将输入映射到输出下标，对落在一起的值执行归约。	Map input positions to output indices and reduce collisions.
+reinterpret_view	按另一种类型重新解释已有字节，不做数值转换。	Reinterpret the same bytes using another dtype without numeric conversion.
+release_from_holders	解除持有者对变量的引用。	Release holder references to a variable.
+relu_invariant_gauss	为 ReLU 网络按输入规模缩放高斯权重。	Scale Gaussian weights by input size for ReLU networks.
+remove_backward_hook	移除检查反向梯度的回调。	Remove the callback for backward gradients.
+remove_forward_hook	移除检查前向输出的回调。	Remove the callback for forward outputs.
+remove_input_backward_hook	移除检查输入梯度的回调。	Remove the callback for input gradients.
+remove_output_backward_hook	移除检查输出梯度的回调。	Remove the callback for output gradients.
+remove_pre_forward_hook	移除检查前向输入的回调。	Remove the callback for forward inputs.
+remove_weight_norm	移除权重归一化并保留当前权重。	Remove weight normalization and retain the current weights.
+rendezvous	让进程通过指定地址会合并交换初始化信息。	Connect ranks through a rendezvous address for initialization.
+repeat tile	沿各维重复完整的数据块。	Repeat whole blocks along each dimension.
+repeat_interleave	连续重复每个元素或切片。	Repeat individual elements or slices consecutively.
+requires_grad_	设置当前张量是否参与梯度记录。	Set whether the tensor participates in gradient recording.
+res2net101	构建 res2net101 图像分类模型，在块内融合多尺度特征。	Build the res2net101 image classifier to combine multiple scales within each block.
+res2net50	构建 res2net50 图像分类模型，在块内融合多尺度特征。	Build the res2net50 image classifier to combine multiple scales within each block.
+reset	重置数据集的迭代状态。	Reset dataset iteration state.
+reset_accumulated_memory_stats	清零累计内存计数，不释放张量。	Reset cumulative counters without freeing tensors.
+reset_max_memory_allocated reset_peak_memory_stats	重置峰值统计，便于测量下一段代码。	Reset peak counters before measuring a region.
+reshape origin_reshape view	保持元素数量和顺序，改变形状。一个维度可用 −1 推断。	Change shape without changing element count or order. Use −1 for one inferred dimension.
+reshape_and_cache	将键和值整理后写入缓存槽位。	Reshape keys and values into assigned cache slots.
+reshape_as view_as	改成参考张量的形状，元素总数必须相等。	Reshape to match another tensor of equal element count.
+resize_	就地改变张量尺寸，不保证新元素已初始化。	Resize in place without assuming new values are initialized.
+resnet101	构建 resnet101 图像分类模型，用跳跃连接学习残差。	Build the resnet101 image classifier to learn residuals through skip connections.
+resnet152	构建 resnet152 图像分类模型，用跳跃连接学习残差。	Build the resnet152 image classifier to learn residuals through skip connections.
+resnet18	构建 resnet18 图像分类模型，用跳跃连接学习残差。	Build the resnet18 image classifier to learn residuals through skip connections.
+resnet26	构建 resnet26 图像分类模型，用跳跃连接学习残差。	Build the resnet26 image classifier to learn residuals through skip connections.
+resnet34	构建 resnet34 图像分类模型，用跳跃连接学习残差。	Build the resnet34 image classifier to learn residuals through skip connections.
+resnet38	构建 resnet38 图像分类模型，用跳跃连接学习残差。	Build the resnet38 image classifier to learn residuals through skip connections.
+resnet50	构建 resnet50 图像分类模型，用跳跃连接学习残差。	Build the resnet50 image classifier to learn residuals through skip connections.
+resnext101_32x8d	构建 resnext101_32x8d 图像分类模型，用分组卷积构建残差块。	Build the resnext101_32x8d image classifier to use grouped convolutions in residual blocks.
+resnext50_32x4d	构建 resnext50_32x4d 图像分类模型，用分组卷积构建残差块。	Build the resnext50_32x4d image classifier to use grouped convolutions in residual blocks.
+restore_tree	按保存的结构恢复嵌套训练状态。	Reconstruct a nested state tree from saved data.
+result_type	推断两个操作数参与运算的结果类型。	Infer a result dtype from two operands.
+retain_grad	请求保留中间张量的梯度。	Request retention of intermediate gradients.
+reuse_np_array	为数组转换复用 NumPy 数据缓冲区。	Reuse a NumPy data buffer for array conversion.
+rfft	执行一维实数傅里叶变换，省略冗余负频率。	Compute the 1D Fourier transform of real input, omitting redundant negative frequencies.
+rfft2	执行二维实数傅里叶变换，省略冗余负频率。	Compute the 2D Fourier transform of real input, omitting redundant negative frequencies.
+rfftfreq	生成实数变换的非负频率坐标。	Generate nonnegative frequencies for real transforms.
+rfftn	执行多维实数傅里叶变换，省略冗余负频率。	Compute the multidimensional Fourier transform of real input, omitting redundant negative frequencies.
+right_shift bitwise_right_shift	将整数按位右移。	Shift integer bits right.
+roll	沿指定维度循环移动元素。	Shift elements cyclically along an axis.
+rot90	在选定平面按 90 度的倍数旋转。	Rotate by quarter turns in a chosen plane.
+rotary_emb rotary_embedding	按位置成对旋转特征，编码相对位置信息。	Rotate feature pairs according to token positions.
+round	舍入到最近的整数值。	Round to the nearest integer.
+round_int	舍入到最近整数并转换到整数类型。	Round to the nearest integer and cast to an integer type.
+rsqrt	计算平方根的倒数。	Compute reciprocal square roots.
+safe_clip	在元素类型允许的范围内限制数值。	Clamp values within the range of the element type.
+safe_log	先将数值限制在 1e−30 到 1e30 再计算自然对数。	Clamp to [1e−30, 1e30] before taking natural logarithms.
+safepickle	序列化 Python 对象并附带完整性信息。	Serialize a Python object with integrity information.
+safeunpickle	检查并反序列化可信来源的对象。	Check and deserialize a trusted object.
+sample_gamma	按形状参数生成伽马分布样本。	Draw gamma samples given a shape parameter.
+save	将对象写入文件。保存模型时优先保存 state_dict，便于重新创建网络后加载。	Write an object to a file. Save state_dict to restore weights after reconstructing a model.
+save_image	将图片张量写入图像文件。	Write image data to a file.
+save_training_state	按分片保存模型和优化器。2.0 的部分优化器状态会被拒绝，先做恢复测试。	Save model and optimizer shards. Some 2.0 optimizer states are rejected. Test a round trip first.
+scale	将损失乘以当前缩放因子。	Multiply the loss by the current scale.
+scaled_dot_product_attention	缩放查询与键的点积，按掩码归一化后对值加权求和。	Scale query-key scores, apply masking and softmax, then combine values.
+scaled_grouped_mm	按组执行带缩放的矩阵乘法，受设备和类型限制。	Multiply scaled groups of matrices subject to device and dtype support.
+scatter	按下标把源值分发到目标位置。	Write source values at destination indices.
+scatter_add	把落在同一目标位置的值累加。	Add source elements with the same destination index.
+scatter_reduce	按目标下标分组并归约写入的值。	Combine values by destination index using a reduction.
+schedule	按等待、预热和记录步数安排采样。	Schedule wait, warmup and active recording steps.
+sdpa_decode	在逐步生成时计算缩放点积注意力。	Compute scaled dot-product attention for incremental decoding.
+searchsorted	在有序数据中查找保持顺序的插入位置。	Find insertion positions in sorted data.
+seed	初始化随机数种子。	Initialize the random seed.
+seed_all	为所有可见设备初始化随机种子。	Initialize random seeds on all visible devices.
+segment_reduce	按段分别进行归约。	Reduce each segment independently.
+select	取出给定位置的一片并移除该维度。	Select a single slice and remove its axis.
+send	向指定进程发送张量。	Send a tensor to a peer.
+sequence_lengths	得到批次中每条序列的有效长度。	Obtain the valid length of each sequence in a batch.
+set_	重新绑定底层存储或张量内容。	Rebind the underlying storage or tensor contents.
+set_attrs	配置批量大小、打乱顺序或加载进程数等数据集选项。	Configure dataset options such as batch size, shuffle and worker count.
+set_autocast_cache_enabled	设置自动转换缓存开关。	Set the autocast cache setting.
+set_autocast_cpu_dtype	设置CPU 自动转换的目标类型。	Set the CPU autocast dtype.
+set_autocast_cpu_enabled	设置CPU 自动转换开关。	Set the CPU autocast setting.
+set_autocast_dtype	设置设备自动转换的目标类型。	Set the device autocast dtype.
+set_autocast_enabled	设置自动类型转换开关。	Set the autocast setting.
+set_autocast_gpu_dtype	设置GPU 自动转换的目标类型。	Set the GPU autocast dtype.
+set_backoff_factor	设置出现溢出时缩小损失缩放值的倍率。	Set the loss scale multiplier on overflow.
+set_default_device	设置新张量的默认设备。	Set the default device for new tensors.
+set_default_dtype	设置新浮点张量的默认类型。	Set the default floating dtype.
+set_device	选择后续操作使用的设备，不迁移已有张量。	Select a device for subsequent operations without moving existing tensors.
+set_device_states	为重算恢复设备随机数状态。	Restore device random states for recomputation.
+set_epoch	设置当前轮次以更新采样顺序。	Set the epoch for sample ordering.
+set_execution_pipelining	指定是否允许模块流水执行。	Set whether to pipeline module execution.
+set_float32_matmul_precision	设置FP32 矩阵乘法的精度偏好。	Set the FP32 matrix multiplication precision preference.
+set_global_seed	设置框架、Python 和 NumPy 的种子，注意各进程是否使用不同偏移。	Seed the framework, Python and NumPy. Check whether ranks use different offsets.
+set_grad_enabled	按布尔值控制梯度记录。	Enable or disable gradient recording.
+set_growth_factor	设置连续成功后放大损失缩放值的倍率。	Set the loss scale multiplier after successful steps.
+set_growth_interval	设置放大损失缩放值前需要连续成功的步数。	Set the number of successful steps before scale growth.
+set_input_into_param_group	把输入参数整理为优化器参数组。	Organize inputs into optimizer parameter groups.
+set_lock_fd	指定跨进程文件锁使用的文件描述符。	Set the descriptor for interprocess file locking.
+set_num_interop_threads	设置算子之间的并发线程数设置。	Set the inter-op thread count setting.
+set_num_threads	设置算子内的线程数设置。	Set the intra-op thread count setting.
+set_policy	设置默认求导策略。	Set the differentiation policy.
+set_printoptions	调整张量打印精度和省略规则。	Configure tensor display precision and truncation.
+set_rng_state	设置随机数生成器状态。	Set the generator state.
+set_rng_state_all	设置所有可见设备的随机数状态。	Set the RNG states of all visible devices.
+set_stream	切换当前执行流。	Select the current execution stream.
+setitem	向指定索引位置写入值。	Write values at indexed positions.
+share_memory_	请求把存储置于进程间共享内存中。	Request interprocess shared storage.
+share_with	与另一张量共享存储，写入可能影响双方。	Share storage with another tensor. Writes can affect both.
+shufflenet_v2_x0_5	构建 shufflenet_v2_x0_5 图像分类模型，通过通道重排交换分组信息。	Build the shufflenet_v2_x0_5 image classifier to mix feature groups by shuffling channels.
+shufflenet_v2_x1_0	构建 shufflenet_v2_x1_0 图像分类模型，通过通道重排交换分组信息。	Build the shufflenet_v2_x1_0 image classifier to mix feature groups by shuffling channels.
+shufflenet_v2_x1_5	构建 shufflenet_v2_x1_5 图像分类模型，通过通道重排交换分组信息。	Build the shufflenet_v2_x1_5 image classifier to mix feature groups by shuffling channels.
+shufflenet_v2_x2_0	构建 shufflenet_v2_x2_0 图像分类模型，通过通道重排交换分组信息。	Build the shufflenet_v2_x2_0 image classifier to mix feature groups by shuffling channels.
+sign	返回元素的符号，负数为 −1，零为 0，正数为 1。	Map negative, zero and positive values to −1, 0 and 1.
+signbit	检查浮点数的符号位，包括负零。	Test the sign bit, including negative zero.
+silu_and_mul	用一部分输入的 SiLU 值门控另一部分。	Gate one input partition with SiLU of the other.
+simple_presum	为离散分布采样计算前缀和。	Compute prefix sums for discrete sampling.
+sin	逐元素计算正弦。	Compute the sine elementwise.
+sinc	计算归一化正弦核 sin(πx)/(πx)，零点取 1。	Compute sin(πx)/(πx), with value one at zero.
+single_process_scope	仅在指定进程中执行一段操作。	Limit work to a selected process.
+sinh	逐元素计算双曲正弦。	Compute the hyperbolic sine elementwise.
+size Size	表示或查询张量各维长度。	Represent or query dimension sizes.
+skip_init	调用模块构造函数。原生实现仍执行构造过程中的初始化。	Call the module constructor. The native implementation still performs constructor initialization.
+slice_var	按切片描述选取张量的一部分。	Select part of a tensor with a slice description.
+slice_var_index	把切片表达式转换为 reindex 参数。	Translate slices into reindex arguments.
+slogdet	分开返回行列式的符号和绝对值的自然对数。	Return the determinant sign and log absolute determinant separately.
+smooth_l1_loss SmoothL1Loss	在零附近用二次曲线平滑绝对误差。	Smooth absolute error near zero with a quadratic region.
+solve	给定 A 和 B，求满足 AX=B 的 X。	Solve AX=B for X given A and B.
+solve_triangular	利用上三角或下三角结构求解线性方程组。	Solve a linear system with triangular coefficients.
+sort	按维度排序，返回值和原下标。	Sort along an axis and return values and original indices.
+sparse_	使用稀疏的非零随机权重初始化矩阵。	Initialize a matrix with sparse random nonzero weights.
+sparse_array SparseVar sparse_coo_tensor	用非零项的坐标、值和整体形状表示稀疏张量。	Represent sparse data with coordinates, values and a dense shape.
+spectral_norm	按估计的最大奇异值归一化权重。	Normalize weights by an estimated largest singular value.
+split split_with_sizes	按块长或各块长度列表拆分张量。	Split by chunk size or a list of section lengths.
+spmm dsmm	计算稀疏矩阵与稠密矩阵的乘积。	Multiply a sparse matrix by a dense matrix.
+sqr square	逐元素计算平方。	Square every element.
+sqrt	逐元素计算平方根。	Take the square root of each element.
+squeeze	去掉长度为 1 的维度。	Remove singleton dimensions.
+squeezenet1_0	构建 squeezenet1_0 图像分类模型，用压缩与扩展层减少参数。	Build the squeezenet1_0 image classifier to reduce parameters with squeeze and expand layers.
+squeezenet1_1	构建 squeezenet1_1 图像分类模型，用压缩与扩展层减少参数。	Build the squeezenet1_1 image classifier to reduce parameters with squeeze and expand layers.
+stack	沿新维度堆叠形状相同的张量。	Stack equal shapes along a new axis.
+stack_scalars	把多个标量组合成一个张量。	Pack scalar values into a tensor.
+start_grad	启用此张量的梯度跟踪。	Start tracking gradients for this tensor.
+state_dict	按名称导出可保存的状态。	Return a mapping of state entries for serialization.
+std	计算全部元素或指定维度上的标准差。	Compute the standard deviation over all elements or selected axes.
+std_mean	同时计算标准差和平均数。	Return standard deviation and mean.
+step	执行一次参数更新。	Apply one optimizer update.
+stft	将信号分帧加窗后做短时傅里叶变换。	Transform successive windowed signal frames.
+stop_fuse	阻止算子跨过该张量融合。	Prevent fusion across this tensor.
+stop_grad	阻断经过该张量的梯度传播。	Block gradients through this tensor.
+storage_offset	查询首个元素相对存储起点的偏移。	Read the first element’s offset within storage.
+storage_window	描述底层存储中参与读写的区间。	Describe a region of storage for kernel access.
+stream	在局部范围使用给定流。	Select a stream for a scope.
+stride	返回沿各维移动一步跨过的元素数。	Read the step per axis in elements.
+sub subtract	从第一个输入逐元素减去第二个输入。	Subtract the second input from the first elementwise.
+submanifold_conv3d	只在已有活跃体素处计算三维卷积。	Compute 3D convolution at existing active voxels.
+submit_pending	提交尚未执行的计算。	Submit pending computation.
+sum reduce_add	计算全部元素或指定维度上的和。	Compute the sum over all elements or selected axes.
+svd SVD complex_svd	分解矩阵，求左右奇异向量和奇异值。	Compute left and right singular vectors and singular values.
+svd_lowrank	按目标秩近似奇异值分解。	Approximate the singular decomposition at a target rank.
+svdvals	只计算奇异值。	Compute singular values only.
+swap	交换两个变量持有的内容。	Exchange contents held by two variables.
+swin_b	构建 swin_b 图像分类模型，在移动窗口内分层计算注意力。	Build the swin_b image classifier to compute hierarchical attention in shifted windows.
+swin_s	构建 swin_s 图像分类模型，在移动窗口内分层计算注意力。	Build the swin_s image classifier to compute hierarchical attention in shifted windows.
+swin_t	构建 swin_t 图像分类模型，在移动窗口内分层计算注意力。	Build the swin_t image classifier to compute hierarchical attention in shifted windows.
+sym_float	将符号数值解释为浮点数。	Interpret a symbolic value as a float.
+sym_int	将符号数值解释为整数。	Interpret a symbolic value as an integer.
+sym_ite	按符号条件选择两个分支之一。	Choose between branches using a symbolic condition.
+sym_max	比较符号值取较大值。	Take the larger symbolic value.
+sym_min	比较符号值取较小值。	Take the smaller symbolic value.
+sym_not	对符号条件取反。	Negate a symbolic predicate.
+sym_sqrt	求符号值的平方根。	Take a symbolic square root.
+sync	等待指定张量所依赖的计算完成。	Wait for the work needed by selected tensors.
+sync_all	提交待处理的计算并同步，计时时需要等待设备完成。	Flush pending work and synchronize. Wait for device completion when timing.
+synchronize	等待设备上的异步任务完成。	Wait for asynchronous device work to complete.
+t	对矩阵交换行列。	Transpose a matrix.
+take	把输入视为一维后按下标取值。	Index the flattened input.
+tan	逐元素计算正切。	Compute the tangent elementwise.
+tanh	逐元素计算双曲正切。	Compute the hyperbolic tangent elementwise.
+tape tape_together	为自定义反向计算记录输入输出关系。	Record dependencies for a custom backward pass.
+tensor_split	按份数或指定分界点拆分张量。	Split into sections or at given indices.
+tensorboard_trace_handler	创建将时间线写到指定目录的回调。	Create a callback that writes traces in the selected directory.
+tensordot	将指定的成对维度相乘并求和。	Contract two tensors along paired axes.
+terminate	停止数据加载工作进程。	Stop data loading workers.
+ternary	按条件逐元素在两个值之间选择。	Select elements from two inputs using a condition.
+threshold	将不超过阈值的元素替换为指定值。	Replace values at or below the threshold.
+tilelang_call	用已编译的 TileLang 内核读写声明的输入和输出。	Run a compiled TileLang kernel with declared input and output buffers.
+time_image_open	统计作用域内打开图片所用时间。	Measure time spent opening images within a scope.
+to_bool	将单元素整数或布尔张量读为 Python 布尔值。	Read one integer or Boolean element as a Python Boolean.
+to_dense	从稀疏表示还原稠密张量。	Materialize a dense tensor from sparse data.
+to_device device_copy	将张量复制到指定设备，用返回值参与后续计算。	Copy a tensor to a given device and use the result for subsequent operations.
+to_dlpack dlpack	将张量导出为 DLPack，供其他框架读取。	Export tensor data via DLPack for another framework.
+to_empty	在目标设备分配参数空间，使用前先加载或初始化数值。	Allocate parameter storage on a target device. Load or initialize values before use.
+to_float	将单元素张量读为 Python 浮点数。	Read a one-element tensor as a Python float.
+to_int	将单元素张量读为 Python 整数。	Read a one-element tensor as a Python integer.
+to_jittor	把批次中可转换的数据变成 Jittor 张量。	Convert supported batch entries to Jittor tensors.
+tolist	将张量内容转换成 Python 标量或嵌套列表。	Convert tensor contents to Python scalars or nested lists.
+topk	返回前 k 个值及其位置，可选最大或最小。	Return the k largest or smallest values and their indices.
+torch.Tensor.random_	在指定范围内抽取随机整数并原地填充张量。指定上界时不包含该上界。	Fill the tensor in place with random integers from the requested range, excluding the upper bound when given.
+torch.argmax torch.Tensor.argmax	返回最大值的下标。	Return indices of maxima.
+torch.argmin torch.Tensor.argmin	返回最小值的下标。	Return indices of minima.
+torch.argsort torch.Tensor.argsort	返回能把输入排好序的下标。	Return indices that sort the input.
+torch.autograd.grad	计算输出对指定输入的梯度并返回结果，不累积到输入的 .grad 中。非标量输出可通过 grad_outputs 指定上游梯度。	Return derivatives of outputs with respect to inputs without accumulating them in .grad. Supply upstream gradients for nonscalar outputs via grad_outputs.
+torch.cuda.device	进入上下文时切换当前 CUDA 设备，退出时恢复原设备。	Switch CUDA devices for the duration of a context and restore the previous device on exit.
+torch.cuda.is_initialized	检查 CUDA 是否可用且 Jittor 已启用 CUDA 执行。	Check that CUDA is available and Jittor has enabled CUDA execution.
+torch.distributed.all_gather	按进程顺序把每个进程的张量写入预先分配的 tensor_list，每个进程对应一项。	Gather tensors in rank order into the preallocated tensor_list, with one entry per rank.
+torch.distributed.all_reduce	对组内各进程的张量逐元素归约，默认求和。结果写回各进程的输入张量。	Reduce tensors elementwise across ranks, summing by default. Write the result back to the input tensor on each rank.
+torch.distributed.broadcast	将源进程的张量发送到全组，结果写入每个进程传入的张量。	Broadcast the source tensor to the group, writing into the supplied tensor on each rank.
+torch.distributed.gather	把组内各进程的张量收集到目标进程。	Collect tensors from all ranks on a destination rank.
+torch.distributed.reduce_scatter	每个进程提供一个张量列表，每个目标进程对应一项。将对应项求和后写入目标进程的 output，目前仅支持求和。	Supply one tensor per destination rank in input_list. Sum corresponding entries into each destination’s output. Only SUM is supported.
+torch.max torch.Tensor.max	返回最大值，按 dim 归约时同时返回下标。	Return maxima and, when reducing along dim, their indices.
+torch.min torch.Tensor.min	返回最小值，按 dim 归约时同时返回下标。	Return minima and, when reducing along dim, their indices.
+torch.nn.Module	管理参数、缓冲区和子模块。子类定义 forward，调用实例执行前向和钩子。	Manage parameters, buffers and submodules. Define forward and call the instance to run it with hooks.
+torch.nn.init.ones_	将已有张量的全部元素原地设为 1。	Fill an existing tensor with ones in place.
+torch.nn.init.zeros_	将已有张量的全部元素原地设为 0。	Fill an existing tensor with zeros in place.
+torch.nn.utils.clip_grad_norm_	当总范数超过 max_norm 时原地缩小参数梯度，返回裁剪前的总范数。	Rescale parameter gradients in place if their total norm exceeds max_norm. Return the norm before clipping.
+torch.transpose torch.Tensor.transpose swapaxes swapdims	交换指定的两个维度。	Exchange two specified axes.
+torch.utils.cpp_extension.load	使用 Jittor 的 LibTorch 兼容接口从源码文件编译并导入扩展。	Build and import source files against Jittor’s LibTorch compatibility interface.
+trace	对主对角线元素求和。	Sum main diagonal entries.
+train	切换到训练行为，影响 Dropout 和批归一化等层。	Switch to training behavior for layers such as dropout and batch normalization.
+transform_to	查找把无约束值映射到目标域的变换。	Look up a transform from unconstrained values to a target domain.
+trapezoid trapz	用梯形法对离散采样值做数值积分。	Integrate sampled values using the trapezoidal rule.
+tril	保留指定对角线及其下方元素，其余置零。	Keep the lower triangle and zero the rest.
+tril_indices	生成下三角区域的行列下标。	Generate row and column indices for the lower triangle.
+triplet_margin_loss	要求锚点与正样本的距离比与负样本的距离至少小一个间隔。	Require positives to be closer to the anchor than negatives by a margin.
+triton_call	把 Triton 内核及其网格、参数和输出声明接入计算图。	Add a Triton kernel with launch grid, arguments and output specs to the graph.
+triu	保留指定对角线及其上方元素，其余置零。	Keep the upper triangle and zero the rest.
+triu_indices	生成上三角区域的行列下标。	Generate row and column indices for the upper triangle.
+trunc	去掉小数部分，向零取整。	Round toward zero.
+trunc_normal_	在给定截断区间内用正态样本填充张量。	Fill a tensor from a normal distribution truncated to the specified interval.
+try_dispatch	查找符合输入条件的后端算子实现。	Look up a backend implementation matching the inputs.
+tvm_ffi_launch	通过 TVM FFI 调用外部内核。	Invoke an external kernel via TVM FFI.
+type	查询或转换张量的类型。	Query or convert the tensor type.
+type_as	转换到参考张量的元素类型。	Match the reference tensor's dtype.
+typename	读取对象的类型名称。	Read an object’s type name.
+uint16	转换为 16 位无符号整数。	Cast to unsigned 16-bit integers.
+uint32	转换为 32 位无符号整数。	Cast to unsigned 32-bit integers.
+uint64	转换为 64 位无符号整数。	Cast to unsigned 64-bit integers.
+uint8 byte	指定或转换为 uint8 类型。	Specify or cast to uint8.
+unary	按操作标识执行单输入运算。	Apply a named unary operation.
+unbind	沿一维拆出各切片，结果去掉该维度。	Return slices with the selected axis removed.
+unflatten Unflatten	把一维拆成乘积等于原长度的多个维度。	Split an axis into dimensions whose product equals its size.
+uniform	按给定上下界用均匀分布初始化。	Initialize uniformly within the given bounds.
+unique	去除重复值，可选返回逆向映射或计数。	Remove duplicates, optionally returning inverse indices or counts.
+unique_consecutive	合并连续重复的值，无需全局排序。	Collapse consecutive duplicates without sorting.
+unscale_	在梯度裁剪或检查前就地还原梯度的真实大小。	Restore unscaled gradients in place before inspection or clipping.
+unsqueeze	在指定位置插入长度为 1 的维度。	Insert a singleton axis at the given position.
+update	提交变量更新，常用于参数更新。	Schedule a variable update, commonly for a parameter.
+use_deterministic_algorithms	设置确定性算法偏好，实际保证取决于算子和后端。	Request deterministic algorithms subject to operator and backend support.
+validate_payloads	检查各分片的数据是否符合清单。	Check shard payloads against the manifest.
+validate_records	检查检查点条目的结构与一致性。	Check checkpoint record structure and consistency.
+vander	用输入的不同次幂构造范德蒙德矩阵。	Build a Vandermonde matrix from successive powers.
+var	计算全部元素或指定维度上的方差。	Compute the variance over all elements or selected axes.
+var_mean	同时计算方差和平均数。	Return variance and mean.
+varlen_scaled_dot_product_attention	用序列边界对打包的变长样本分别计算注意力，避免样本间互相访问。	Use boundaries to attend within each packed sequence without crossing samples.
+vecdot	沿指定维度计算向量内积，复数时共轭第一项。	Take vector dot products, conjugating the first operand for complex inputs.
+vector_norm	沿给定维度计算向量范数。	Compute a vector norm over selected axes.
+verify_ninja_availability	检查 Ninja 是否可用，缺失时报告错误。	Check for Ninja and report a missing tool.
+vflip	垂直翻转图像。	Flip an image vertically.
+vgg11	构建 vgg11 图像分类模型，堆叠小卷积核提取特征。	Build the vgg11 image classifier to extract features with stacked small kernels.
+vgg11_bn	构建 vgg11_bn 图像分类模型，堆叠小卷积核提取特征。	Build the vgg11_bn image classifier to extract features with stacked small kernels.
+vgg13	构建 vgg13 图像分类模型，堆叠小卷积核提取特征。	Build the vgg13 image classifier to extract features with stacked small kernels.
+vgg13_bn	构建 vgg13_bn 图像分类模型，堆叠小卷积核提取特征。	Build the vgg13_bn image classifier to extract features with stacked small kernels.
+vgg16	构建 vgg16 图像分类模型，堆叠小卷积核提取特征。	Build the vgg16 image classifier to extract features with stacked small kernels.
+vgg16_bn	构建 vgg16_bn 图像分类模型，堆叠小卷积核提取特征。	Build the vgg16_bn image classifier to extract features with stacked small kernels.
+vgg19	构建 vgg19 图像分类模型，堆叠小卷积核提取特征。	Build the vgg19 image classifier to extract features with stacked small kernels.
+vgg19_bn	构建 vgg19_bn 图像分类模型，堆叠小卷积核提取特征。	Build the vgg19_bn image classifier to extract features with stacked small kernels.
+view_as_complex	把末维的实部和虚部对解释为复数。	Interpret trailing pairs of real and imaginary components as complex values.
+view_as_real	把复数拆为末维长度为 2 的实部和虚部。	Expose real and imaginary parts in a trailing dimension of size two.
+vit_b_16	构建 vit_b_16 图像分类模型，用图像块序列进行自注意力计算。	Build the vit_b_16 image classifier to attend over a sequence of image patches.
+vit_b_32	构建 vit_b_32 图像分类模型，用图像块序列进行自注意力计算。	Build the vit_b_32 image classifier to attend over a sequence of image patches.
+vit_l_16	构建 vit_l_16 图像分类模型，用图像块序列进行自注意力计算。	Build the vit_l_16 image classifier to attend over a sequence of image patches.
+vjp	计算输出方向向量与雅可比矩阵的乘积。	Multiply an output cotangent by the Jacobian.
+vmap	把针对单个样本的函数映射到批次维度。	Map a per-example function over batch axes.
+vstack row_stack	按行堆叠输入。	Stack inputs row-wise.
+vtos	把张量值和类型格式化为文本，会把数据读回主机。	Format values and dtype, reading data back to the host.
+weight_norm WeightNorm	将权重的大小和方向分开参数化。	Parameterize weight magnitude and direction separately.
+where	按条件选择两个输入的对应值，单参数形式查找为真的位置。	Select between two inputs by condition, or locate true entries with one input.
+wide_resnet101_2	构建 wide_resnet101_2 图像分类模型，扩宽残差分支。	Build the wide_resnet101_2 image classifier to widen the residual branches.
+wide_resnet50_2	构建 wide_resnet50_2 图像分类模型，扩宽残差分支。	Build the wide_resnet50_2 image classifier to widen the residual branches.
+wrap_triton	将 Triton 调用包装为兼容层可识别的入口。	Wrap a Triton call for the compatibility layer.
+wrap_var_addr	将已有的底层变量地址包装为 Python 对象。	Wrap an existing native variable address as a Python object.
+write_back	把计算结果写回指定目标张量。	Write computed values back to designated tensor targets.
+write_rank_state	写入当前进程负责的训练状态。	Write the current rank’s share of training state.
+xavier_gauss xavier_normal	按输入与输出宽度共同确定高斯分布标准差。	Scale Xavier normal samples using both fan-in and fan-out.
+xavier_uniform	按输入与输出宽度共同确定均匀分布范围。	Choose Xavier uniform bounds using both fan-in and fan-out.
+xlogy	计算 x log(y)，特殊处理 x 为零的情况。	Compute x log(y) with special handling for zero x.
+zero	将所有元素初始化为 0。	Initialize every element to zero.
+zero_grad	清空累积梯度，开始下一轮反向传播。	Clear accumulated gradients before the next backward pass.
+zeros	创建元素全为 0 的张量。	Create a tensor filled with zeros.
+zeros_like	按参考张量的形状创建张量，内容为全 0。	Match the input shape and initialize with zeros.

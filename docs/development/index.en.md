@@ -1,23 +1,23 @@
-# Contributor guide to the implementation
+# Contributing to Jittor
 
-[Documentation](../index.en.md) · [中文](index.md)
+[Contents](../index.en.md) · [中文](index.md)
 
-Read by the change you are making. Start with [contributing](contributing.en.md) to prepare
-the environment; use the first three pages below to locate code and choose validation.
-The topic pages define implementation contracts, not a checklist that every contributor must read.
+This section is for contributors working on the framework, devices or documentation. For model training see the [user guides](../guides/index.en.md). For application errors start with [debugging](../guides/debugging.en.md).
 
-## Start a change
+## First contribution
 
+- [Contributing code and documentation](contributing.en.md)
 - [System architecture and execution overview](architecture-overview.en.md)
-- [Repository, packaging and resource boundaries](repository-layout.en.md)
-- [Find the source owner](source-architecture.en.md)
-- [Choose and run tests](testing/test-system.en.md)
+- [Repository layout](repository-layout.en.md)
+- [Source architecture and module boundaries](source-architecture.en.md)
+- [Choosing tests](testing/test-system.en.md)
 
 <!-- sphinx-only
 ```{toctree}
 :hidden:
 :maxdepth: 1
 
+contributing.en
 architecture-overview.en
 repository-layout.en
 source-architecture.en
@@ -25,15 +25,15 @@ testing/test-system.en
 ```
 -->
 
-## Change core or operators
+## Operators and device backends
 
-- [Runtime state and graph submission](runtime/native-runtime.en.md)
-- [Storage, strides and aliases](runtime/storage-layout.en.md)
+- [Native runtime, state and submission](runtime/native-runtime.en.md)
+- [Native storage layout contract](runtime/storage-layout.en.md)
 - [Operator registration, dispatch and fallback](runtime/operator-dispatch.en.md)
-- [Write JIT operator source](runtime/jit-operator-source.en.md)
-- [Backend builds and resource packaging](backends/backend-build.en.md)
-- [ACL launchers, attributes and descriptors](backends/acl-backend-contracts.en.md)
-- [Graph replay and training-step capture](runtime/static-graph-replay.en.md)
+- [JIT operator source contract](runtime/jit-operator-source.en.md)
+- [Backend builds and runtime resources](backends/backend-build.en.md)
+- [ACL backend contracts](backends/acl-backend-contracts.en.md)
+- [Static graph replay and training-step capture](runtime/static-graph-replay.en.md)
 
 <!-- sphinx-only
 ```{toctree}
@@ -50,32 +50,38 @@ runtime/static-graph-replay.en
 ```
 -->
 
-## Change Torch compatibility or downstream integrations
+## Maintaining Torch compatibility
 
-- [Frontend object ownership and dtypes](compatibility/frontend-boundaries.en.md)
-- [Install transactions and rollback](compatibility/install-transactions.en.md)
-- [Downstream scope and acceptance evidence](testing/downstream-scorecards.en.md)
+- [Layered architecture of Torch compatibility: one computation graph, multiple frontends](compatibility/torch-architecture.en.md)
+- [Torch frontend ownership and dtype boundaries](compatibility/frontend-boundaries.en.md)
+- [How PyTorch calls lower quickly to IR: key technical points](compatibility/torch-lowering.en.md)
+- [Torch install transactions](compatibility/install-transactions.en.md)
+- [Torch Compatibility Principles](compatibility/principles.en.md)
+- [Reporting third-party library support](testing/downstream-scorecards.en.md)
 
 <!-- sphinx-only
 ```{toctree}
 :hidden:
 :maxdepth: 1
 
+compatibility/torch-architecture.en
 compatibility/frontend-boundaries.en
+compatibility/torch-lowering.en
 compatibility/install-transactions.en
+compatibility/principles.en
 testing/downstream-scorecards.en
 ```
 -->
 
-## Validate and diagnose
+## Testing and troubleshooting
 
-- [Numerics, gradients and coverage](testing/test-evidence.en.md)
-- [Process isolation, skips and completion](testing/test-isolation.en.md)
-- [JIT cache and duration](testing/jit-cache.en.md)
-- [User errors and internal errors](runtime/error-categories.en.md)
-- [Locate asynchronous errors](runtime/async-error-diagnostics.en.md)
-- [Record NPU reproduction and performance evidence](testing/npu-validation-templates.en.md)
-- [Parallel compiler failure investigation](known-issues/parallel-compiler-segfault.en.md)
+- [Numerical, gradient and coverage evidence](testing/test-evidence.en.md)
+- [Test isolation, skips and completion](testing/test-isolation.en.md)
+- [JIT cache and test duration diagnosis](testing/jit-cache.en.md)
+- [Error categories](runtime/error-categories.en.md)
+- [Asynchronous error diagnostics contract](runtime/async-error-diagnostics.en.md)
+- [NPU defect and performance record templates](testing/npu-validation-templates.en.md)
+- [Diagnosing stalled or crashing builds](known-issues/parallel-compiler-segfault.en.md)
 
 <!-- sphinx-only
 ```{toctree}
@@ -91,30 +97,3 @@ testing/npu-validation-templates.en
 known-issues/parallel-compiler-segfault.en
 ```
 -->
-
-## Report a result or defect
-
-Track tasks, defects, pending hardware acceptance and execution results in GitHub issues/PRs.
-Repository rules live in [AGENTS.md](https://github.com/Jittor/jittor/blob/master/AGENTS.md);
-select a practical method from the [skill catalogue](https://github.com/JittorEcosystem/jittor-dev-skills/blob/main/README.md).
-The rules page links immutable historical issue and hardware records. Unverified items remain unresolved.
-
-## Compatibility architecture and contribution workflow
-
-Use these pages when changing the compatibility frontend or documentation, rather than when running a model.
-
-<!-- sphinx-only
-```{toctree}
-:hidden:
-:maxdepth: 1
-
-contributing.en
-compatibility/torch-architecture.en
-compatibility/torch-lowering.en
-compatibility/principles.en
-```
--->
-- [Contribution workflow](contributing.en.md)
-- [Shared graph and frontend layers](compatibility/torch-architecture.en.md)
-- [Lowering calls to the core](compatibility/torch-lowering.en.md)
-- [Compatibility acceptance rules](compatibility/principles.en.md)

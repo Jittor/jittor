@@ -1,22 +1,18 @@
-# Core API
+# core.api
 
-[Section contents](index.en.md) · [中文](core.md)
+[Contents](index.en.md) · [中文](core.md)
 
-Import the core API with `import jittor as jt`. Dynamic operators are exposed
-through `jt.ops`, and common operators are available on both `jt` and `jt.Var`
-(that is, in functional and method form).
+Create tensors, differentiate, save and load. The usual alias for jittor is jt.
 
-Start here for tensor creation, computation graphs and gradients. For your first training loop, read the [quickstart](../getting-started/quickstart.en.md).
+These names are available on `jittor`. See also [tensor methods](var.en.md) and [operators](ops.en.md).
+
+| Call | Arguments | Result and usage |
+| --- | --- | --- |
+| `jt.array(data, dtype=None)` | Pass a number, list, NumPy array or existing tensor as `data`. The `dtype` is inferred when omitted. | Returns a `Var`. For integer data that you want to differentiate, request a floating type such as `float32`. |
+| `jt.reshape(x, *shape)` | Pass a tuple or individual dimensions with the same total element count. Use `-1` to infer one dimension. | Returns a tensor with the requested shape and the same element order. Noncontiguous input may require a copy. |
+| `jt.grad(loss, targets, retain_graph=True)` | Differentiate the output `loss` with respect to `targets`, a tensor or list of tensors. Keep the graph to differentiate through it again. | Returns one gradient tensor for a single target or a list in target order. This does not update parameters. |
+
+The [autodiff example](../notes/index.en.md) computes a loss and gradients from three input values. To update parameters, see [optimizers](optim.en.md).
 
 :::{autopublicmodule} jittor
 :::
-
-The complete list of dynamic operators is available at runtime with
-`help(jt.ops)`. Operator metadata is generated from the installed Jittor
-package; the documentation build does not rewrite runtime objects.
-
-## Related pages
-
-- [Neural Network API](nn.en.md)
-- [Optimizer API](optim.en.md)
-- [Quickstart](../getting-started/quickstart.en.md)

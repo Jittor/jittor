@@ -92,6 +92,7 @@ class TestDocsStructure(unittest.TestCase):
         self.assertEqual(ast.literal_eval(_assignment(tree, "html_theme")), "sphinx_book_theme")
         sidebars = ast.literal_eval(_assignment(tree, "html_sidebars"))
         self.assertIn("version-switcher.html", sidebars["**"])
+        self.assertIn("language-switcher.html", sidebars["**"])
         theme_options = _assignment(tree, "html_theme_options")
         self.assertIsInstance(theme_options, ast.Dict)
         option_keys = {
@@ -128,7 +129,7 @@ class TestDocsStructure(unittest.TestCase):
         adapter = (self.docs_root / "_myst_autodoc.py").read_text(encoding="utf-8")
         ast.parse(adapter, filename="docs/_myst_autodoc.py", feature_version=(3, 7))
         self.assertIn("MockRSTParser", adapter)
-        self.assertIn("nodes.literal_block", adapter)
+        self.assertIn("descriptions.tsv", adapter)
         self.assertIn('"inventory.json"', adapter)
         self.assertNotIn("eval-rst", adapter)
 
@@ -437,7 +438,9 @@ class TestDocsStructure(unittest.TestCase):
         """
         for pattern in ("*.rst", "*.pot", "*.mo", "*.html"):
             tracked = self._tracked(pattern)
-            self.assertEqual(tracked, [], pattern)
+            # The hand-written Sphinx sidebar component is a source template.
+            expected = ["docs/_templates/language-switcher.html"] if pattern == "*.html" else []
+            self.assertEqual(tracked, expected, pattern)
         self.assertEqual(self._tracked("_build/**"), [])
         self.assertFalse(any(path.is_dir() for path in self.docs_root.glob("_build/*")))
         for path in self.docs_root.rglob("*.po"):
@@ -554,12 +557,14 @@ class TestDocsStructure(unittest.TestCase):
                     entry = label.group(1) if label else entry
                     if not entry.endswith(".md"):
                         entry += ".md"
+                    self.assertEqual(page.name.endswith(".en.md"), entry.endswith(".en.md"),
+                                     "language switch belongs outside navigation: %s" % page)
                     referenced.add((page.parent / entry).resolve())
 
         pages = {page.resolve() for page in docs.rglob("*.md")}
         orphans = sorted(
             page.relative_to(self.repo_root).as_posix()
-            for page in pages - referenced - {(docs / "index.md").resolve()}
+            for page in pages - referenced - {(docs / root).resolve() for root in ("index.md", "index.en.md")}
         )
         self.assertEqual(
             orphans,

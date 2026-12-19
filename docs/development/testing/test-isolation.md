@@ -113,9 +113,12 @@ Python 子进程使用 `_helpers.child_process`。父进程 pytest 把 checkout 
 推断张量驻留：
 
 ```python
-where = x.location()
-expected = "device" if device == "cuda" else "cpu"
-assert where == expected, "child asked for %s, tensor is on %s" % (device, where)
+import jittor as jt
+
+with jt.flag_scope(use_cuda=1):
+    x = (jt.ones((2,)) + 1).sync()
+    assert str(x.device).startswith("cuda"), x.device
+    assert x.tolist() == [2.0, 2.0]
 ```
 
 这个例子检查 CPU/CUDA；其它后端须使用对应的真实设备断言和零回退检查。

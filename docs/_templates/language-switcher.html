@@ -1,0 +1,5 @@
+{% if translation %}
+<div class="text-center my-2">
+  <a href="{{ pathto(translation) }}" rel="alternate" hreflang="{{ translation_lang }}" lang="{{ translation_lang }}">{{ translation_label }}</a>
+</div>
+{% endif %}

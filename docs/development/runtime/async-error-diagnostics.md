@@ -38,7 +38,13 @@ event 等待会报告设备范围的候选，并把流标注为未知。
 表示该设备上的所有流。受支持的 Python 观察入口是
 
 ```python
-jt.introspection.diagnostics.launch_history(backend="cuda", device=0, stream=None)
+import jittor as jt
+
+with jt.flag_scope(use_cuda=1):
+    y = (jt.ones((4,)) * 2).sync()
+    assert str(y.device).startswith("cuda")
+    print(jt.introspection.diagnostics.launch_history(
+        backend="cuda", device=jt.current_device(), stream=None))
 ```
 
 `None` 会选中原生的"全部流"哨兵值而**不查询设备**。它校验后端拼写和非负的设备/流值，
@@ -52,10 +58,7 @@ jt.introspection.diagnostics.launch_history(backend="cuda", device=0, stream=Non
 
 建议的 CUDA 验收命令：
 
-```bash
-CUDA_VISIBLE_DEVICES=0 JITTOR_TORCH_SHIM=1 JT_SYNC=0 trace_py_var=0 \
-  python -m pytest -q -s tests/backends/cuda/test_async_error_location.py
-```
+在分配到的 GPU 上运行 `tests/backends/cuda/test_async_error_location.py`。例如 `CUDA_VISIBLE_DEVICES=0` 只适用于获分配首张卡的进程。不要覆盖调度器给出的设备列表。
 
 ## 正常退出时检查未报告的设备错误
 

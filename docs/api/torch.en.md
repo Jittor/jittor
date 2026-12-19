@@ -1,0 +1,17 @@
+# torch
+
+[Contents](index.en.md) · [中文](torch.md)
+
+Tensor construction, operations and diagnostics in the compatibility layer.
+
+These entries are provided by [Jittor’s Torch compatibility layer](../compatibility/torch.en.md). Support is partial. Arguments, devices and execution can differ from PyTorch.
+
+| Constructor | Arguments and return value |
+| --- | --- |
+| `torch.tensor(data, dtype=None, device=None)` | Creates a tensor from numbers or nested sequences. For tensor input it copies the data and drops the original gradient history. |
+| `torch.as_tensor(data)` | Can return the original compatible tensor when no dtype or device conversion is needed. Make a copy before changing the data independently. |
+
+Native code typically creates a `jt.Var` with `jt.array`. In the compatibility layer, `torch.tensor` does not track gradients by default. Set `requires_grad=True` when you need derivatives with respect to a floating-point input itself. Leave it off when training only the model parameters.
+
+:::{apilist} torch
+:::

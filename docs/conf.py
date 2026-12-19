@@ -44,7 +44,7 @@ intersphinx_mapping = {
     "pytorch": ("https://docs.pytorch.org/docs/stable/", None),
 }
 intersphinx_cache_limit = 7
-intersphinx_timeout = 15
+intersphinx_timeout = 60
 
 
 nitpicky = True
@@ -67,14 +67,17 @@ nitpick_ignore = [
     ("py:func", "vector_norm"),
 ]
 
+templates_path = ["_templates"]
 html_theme = "sphinx_book_theme"
 html_title = "Jittor documentation"
 html_logo = "_static/logo.png"
+html_css_files = ["reference.css"]
 html_static_path = ["_static"]
 html_sidebars = {
     "**": [
         "navbar-logo.html",
         "version-switcher.html",
+        "language-switcher.html",
         "icon-links.html",
         "search-button-field.html",
         "sbt-sidebar-nav.html",
@@ -101,26 +104,51 @@ html_theme_options = {
 }
 
 
-def _sanitize_autodoc_docstring(app, what, name, obj, options, lines):
-    del app, what, obj, options
-    if name == "jittor.array":
-        lines[:] = [line for line in lines if line.strip() != "----------------"]
-    elif name == "jittor.linalg.det":
-        lines[:] = [line.replace("|x|", r"\|x\|") for line in lines]
-    elif name == "jittor.transform.ColorJitter":
-        lines[:] = [
-            "Randomly change the brightness, contrast, saturation, and hue of an image.",
-            "",
-            "Each parameter accepts either a non-negative scalar or a two-value range.",
-        ]
-
-
 def _expand_sphinx_only(app, docname, source):
     """Reveal site navigation comments for Sphinx, leaving GitHub pages readable."""
+    # The second navigation root has no parent. Add this only for Sphinx:
+    # Jekyll would consume a source file starting with YAML as a site page.
+    if docname == "index.en":
+        source[0] = "---\norphan: true\n---\n\n" + source[0]
     source[0] = re.sub(
         r"<!-- sphinx-only\n(.*?)\n-->",
         lambda match: match.group(1), source[0], flags=re.DOTALL,
     )
+
+
+def _language_navigation(app, pagename, templatename, context, doctree):
+    """Keep both languages in one build, each with its own navigation root."""
+    from pydata_sphinx_theme.toctree import get_nonroot_toctree
+    from sphinx.environment.adapters.toctree import TocTree
+
+    english = pagename.endswith(".en")
+    paired = pagename[:-3] if english else pagename + ".en"
+    if paired in app.env.found_docs:
+        context.update(translation=paired, translation_lang="zh" if english else "en",
+                       translation_label="中文" if english else "English")
+    if english:
+        def english_tree(**options):
+            tree = get_nonroot_toctree(app, pagename, "index.en", TocTree(app.env), **options)
+            return app.builder.render_partial(tree)["fragment"] if tree else ""
+
+        # Theme components are rendered during the page-context event.
+        context.update(_=lambda message: message, gettext=lambda message: message)
+        context.update(root_doc="index.en", master_doc="index.en", language="en",
+                       toctree=english_tree, root_title=app.env.titles["index.en"].astext())
+
+
+def _redirect_mpi(app, exception):
+    """Preserve bookmarks after folding MPI into the multi-GPU guide."""
+    if exception or app.builder.name != "html":
+        return
+    folder = Path(app.outdir) / "guides" / "distributed"
+    for suffix, label in (("", "单机多卡训练与 MPI"), (".en", "Multi-GPU training and MPI")):
+        target = f"distributed-training{suffix}.html"
+        (folder / f"distributed-mpi{suffix}.html").write_text(
+            f'<!doctype html><meta charset="utf-8"><title>{label}</title>'
+            f'<meta http-equiv="refresh" content="0; url={target}">'
+            f'<a href="{target}">{label}</a>\n', encoding="utf-8",
+        )
 
 
 def setup(app):
@@ -131,9 +159,10 @@ def setup(app):
     module = module_from_spec(spec)
     spec.loader.exec_module(module)
 
+    app.connect("html-page-context", _language_navigation, priority=200)
     app.connect("source-read", _expand_sphinx_only)
+    app.connect("build-finished", _redirect_mpi)
     metadata = module.setup(app)
-    app.connect("autodoc-process-docstring", _sanitize_autodoc_docstring)
     return metadata
 
 # Keep section links usable in both Markdown readers and the generated site.

@@ -19,14 +19,7 @@ Jittor 提供 Python 动态图、自动微分和神经网络接口，按实际�
 
 > [!IMPORTANT]
 > **分支调整（2026-12）**：`master` 已指向 Jittor 2.0 代码线；原 1.x 代码线保留在 [`1.3.11`](https://github.com/Jittor/jittor/tree/1.3.11) 分支。
-> 两条线历史不同源，**已有克隆无法直接 `git pull`**。继续用 2.0 请重新克隆，或在确认本地无未提交改动后执行：
->
-> ```bash
-> git fetch origin
-> git checkout master && git reset --hard origin/master
-> ```
->
-> 需要停留在 1.x 的项目请改用 `git checkout 1.3.11`，或继续从 PyPI 安装 `jittor<2`。
+> 两条线历史不同源。请保留已有工作目录，在新目录中克隆 `master` 使用 2.0。
 
 ## 1. 项目组成
 
@@ -43,83 +36,24 @@ Python 版本、设备与分布式能力见[平台支持](docs/guides/hardware/p
 <a id="install"></a>
 ## 2. 安装
 
-Jittor 在本机编译内核，需要 **Python、C++ 编译器与 OpenMP**。
-依赖包的版本要求以 [`pyproject.toml`](pyproject.toml) 为准，仓库维护环境使用 Python 3.11。
-建议使用独立虚拟环境；Linux、macOS 与兼容包的准备步骤见
-[安装指南](docs/getting-started/installation.md)。
-
-> **Linux 无系统 `g++` / 无 `sudo` 权限（如精简容器、集群节点，或系统 GCC 过新被 `nvcc` 拒绝）**：可直接通过 pip 安装 Jittor 提供的可重定位 GCC 12 wheel（内置 `g++`、`libgomp` 与 sysroot，无需 root）：
-> ```bash
-> python -m pip install jittor-gcc --extra-index-url https://cg.cs.tsinghua.edu.cn/jittor/assets/whl/
-> ```
-> 安装后 Jittor 会自动发现环境内的 `jittor-gcc` 与 OpenMP 运行库；如需指定系统编译器，设置 `JT_BUILD_CC_PATH` 即可覆盖。
-
-### 2.1 从源码安装
+在独立 Python 环境中安装主线版本，需要 Git、支持 OpenMP 的 C++ 编译器和可写的缓存目录。Linux 用户可从 Python 3.11 开始。
 
 ```bash
-git clone https://github.com/Jittor/jittor.git
+git clone --depth 1 --branch master https://github.com/Jittor/jittor.git
 cd jittor
-python -m pip install --config-settings editable_mode=compat -e .
+python -m pip install .
 python -m jittor.selftest
 ```
 
-### 2.2 从 PyPI 安装（2.0 发布到 PyPI 后；发布前 PyPI 仍为 1.3.x）
+CPU 和 CUDA 共用这份安装。GPU 用户还需要 NVIDIA 驱动和 CUDA 工具链，导入时不会自动下载。通常无需指定路径，有多套编译器时再设 `JT_BUILD_NVCC_PATH`（旧名 `nvcc_path`）。参阅[设备自检](docs/getting-started/installation.md)、[平台支持](docs/guides/hardware/platform-support.md)和[环境变量](docs/guides/environment.md)。
 
-```bash
-python -m pip install jittor
-python -m jittor.selftest
-```
-
-> 仍需停留在 1.x 旧语义的项目请显式锁定版本：`python -m pip install "jittor<2"`。
-
-### 2.3 使用 CUDA
-
-在 Linux（`x86_64` / `aarch64`）上，只需本机已装好对应版本的 NVIDIA 驱动，即可像 PyTorch 一样直接通过 PyPI extras 一键安装全套 CUDA 环境包（包含编译器、运行库、cuBLAS、cuDNN 9、NCCL 与 cuDNN frontend，无需单独安装系统 CUDA Toolkit）：
-
-```bash
-# CUDA 12.x（范围版本，兼容 PyTorch 2.5+ 同环境安装）
-python -m pip install "jittor[cuda12]"
-
-# 或按需指定具体 CUDA 版本（也支持 cu124 / cu126 / cu128 / cu129 / cu13 / cu130）
-python -m pip install "jittor[cu128]"
-python -m pip install "jittor[cu13]"
-
-# 从本仓库源码安装时：
-python -m pip install --config-settings editable_mode=compat -e ".[cu128]"
-
-# 若需要匹配小版本的 nvcc 12.x（支持 cu122/cu124/cu126/cu128/cu129，例如老卡或仅装 CUDA 12 驱动），
-# 或在无系统 g++ / libgomp1 的精简 Linux 容器中一步装齐全部编译工具链：
-python -m pip install "jittor[cu128]" jittor-nvcc-cu128 jittor-gcc \
-  --extra-index-url https://cg.cs.tsinghua.edu.cn/jittor/assets/whl/
-
-# 可选：零编译安装预编译纯 C-ABI CUDA 扩展（CUDA 12，跨 Python 3.9+ 通用）
-# - FlashAttention 2: jittor-flash-attn-cu12
-# - tiny-cuda-nn (HashGrid / FullyFusedMLP): jittor-tcnn-cu12
-# - gsplat (3D Gaussian Splatting): jittor-gsplat-cu12
-python -m pip install jittor-flash-attn-cu12 jittor-tcnn-cu12 jittor-gsplat-cu12 \
-  --extra-index-url https://cg.cs.tsinghua.edu.cn/jittor/assets/whl/
-```
-
-安装完成后运行自检验证 GPU 计算：
-
-```bash
-JT_USE_CUDA=1 python -m jittor.selftest
-```
-
-如果机器已安装系统 CUDA 工具链并希望显式指定，可设置 `CUDA_HOME` 或 `JT_BUILD_NVCC_PATH`（旧名 `nvcc_path` 仍可识别）。运行模型时可设置 `jt.flags.use_cuda = 1`；Jittor 在导入时**不会自动下载**旧版 CUDA 压缩包。
-
-### 2.4 使用昇腾
-
-昇腾配置见 [910B 指南](docs/guides/hardware/ascend-910b.md)与
-[310P 指南](docs/guides/hardware/ascend-310p.md)。
-
-### 2.5 离线安装
+### 2.1 离线安装
 
 在联网的源码开发环境运行 `python -m nox -s prefetch`，
 将准备好的依赖目录复制到目标机器，并设置 `JITTOR_OFFLINE_PATH` 指向它。
 再运行 `python -m jittor_utils.preflight` 确认依赖齐全。
 
-### 2.6 首次运行与缓存
+### 2.2 首次运行与缓存
 
 首次导入和首次使用算子时会编译 C++ 核心与算子内核（核心首次构建通常需要数分钟，大型扩散/视觉模型冷编译可达 10–20 分钟，视机器与模型规模而定）；后续运行直接复用缓存。
 按启用的后端，构建过程可能下载第三方依赖。缓存也会随模型和编译配置增长，
@@ -132,7 +66,7 @@ JT_USE_CUDA=1 python -m jittor.selftest
 <a id="quickstart"></a>
 ## 3. 快速开始
 
-下面用 CPU 训练一个线性模型，包含前向、反向和参数更新，不需要下载数据。
+下面的 CPU 示例只用四个样本学习直线，输入 4 时预测值应接近 9。使用 NVIDIA GPU 时，请直接运行[CUDA 快速开始](docs/getting-started/quickstart.md)中的完整程序。
 
 ```python
 import jittor as jt
@@ -140,7 +74,6 @@ from jittor import nn
 
 jt.flags.use_cuda = 0
 jt.set_global_seed(0)
-
 x = jt.array([[0.0], [1.0], [2.0], [3.0]])
 y = 2 * x + 1
 model = nn.Linear(1, 1)
@@ -149,37 +82,18 @@ optimizer = jt.optim.SGD(model.parameters(), lr=0.05)
 for step in range(100):
     loss = ((model(x) - y) ** 2).mean()
     optimizer.step(loss)
-    if step % 20 == 0:
-        print(step, loss.item())
 
-print(model(x).numpy())
+prediction = model(jt.array([[4.0]])).sync()
+assert str(prediction.device) == "cpu"
+value = prediction.item()
+print(prediction.device, value)
+assert abs(value - 9.0) < 0.1
 ```
-
-预测值会逐步接近 `1、3、5、7`。原生训练用 `optimizer.step(loss)` 完成梯度的反向传播和模型参数更新；
-读取 `.item()` 或 `.numpy()` 会同步计算。继续阅读
-[完整入门教程](examples/notebooks/getting_started.md)。
 
 <a id="ecosystem"></a>
 ## 4. Torch 兼容与生态
 
-`jittor-compat` 是独立发行模块，源码在本仓库的 [`compat/`](compat/)。
-在安装好对应版本 `jittor` 的专用环境中执行：
-
-```bash
-# PyPI 安装（正式发布后）
-python -m pip install jittor-compat
-
-# 或从本仓库源码安装
-python -m pip install -e ./compat
-
-# 部署环境级 import torch 入口并校验
-jittor-torch-shim
-jittor-torch-shim --check
-```
-
-随后按[Torch 兼容指南](docs/compatibility/torch.md)运行训练示例。在 CUDA 上、每步输入形状保持不变时，
-推理可用 `torch.compile(model, mode="reduce-overhead")`，它会在 `no_grad` 下重放已捕获的计算图；训练则需把完整训练步（前向、反向与 `optimizer.step()`）封装为函数后调用 `torch.compile(train_step, mode="reduce-overhead")`，以捕获整步设备图（详见[静态图重放](docs/development/runtime/static-graph-replay.md)）。
-详细部署与排查见[安装与部署](docs/compatibility/torch-shim.md)。`jittor-compat` 提供的 `torch` 入口与真实 PyTorch 会争用同一个模块名，两者请分别安装在不同的 Python 环境中。
+需要 `import torch` 的项目请在独立环境中按[安装说明](docs/compatibility/torch-shim.md)添加 `jittor-compat`。参阅 [Python 迁移示例](docs/compatibility/torch.md)、[C++ 扩展](docs/compatibility/cpp-extensions.md)和[兼容接口参考](docs/api/torch.md)。
 
 vLLM、Transformers、verl 等下游集成在
 **[JittorEcosystem](https://github.com/JittorEcosystem)** 独立维护。

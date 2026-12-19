@@ -46,16 +46,7 @@ C++、描述符缓存外壳保证什么，以及什么才算设备证据。构�
 
 在 sourced CANN 并确认设备之后，在昇腾 910B3 上验证：
 
-```bash
-source "$CANN_SET_ENV"
-npu-smi info
-export ASCEND_RT_VISIBLE_DEVICES=<allocated-device>
-
-set -o pipefail
-backend_fallback=error sync_run=1 python -m pytest -q -s \
-  tests/backends/acl/test_acl.py tests/backends/acl/test_aclop.py \
-  2>&1 | tee "$TMPDIR/acl-launcher.log"
-```
+用 `npu-smi info` 核对设备，运行 `tests/backends/acl/test_acl.py` 与 `test_aclop.py`。由资源调度器分配可见卡，启用同步诊断并拒绝回退。
 
 只有归属者确实在 NPU 上执行、并有独立的结果/梯度检查时，这次运行才作数。每个归属者都必须在
 `forbid_backend_fallbacks()` 内同步，并记录 `backend_fallback_count()` 增量为零。回退尝试**不是**
@@ -124,11 +115,7 @@ key 也保持稳定。
 类型标签与必需字段。该头文件不包含 ACL/CANN 头，可以在纯 CPU 主机上编译。它的 CodeOp wire 桥是
 `acl_code_data.h`；属性类与 runner 赋值仍留在感知 CANN 的适配器里。
 
-```cpp
-AclDecodedData decode_acl_data(
-    const AclDataRecord& record, const std::string& expected_op,
-    const AclAttrSchema& schema, std::string& canonical_cache_key);
-```
+`AclDecodedData decode_acl_data` 接收 `const AclDataRecord& record`、预期算子名和属性模式，返回解码后的字段，并写入 `canonical_cache_key`。
 
 Python 那一半是 `backends/acl/kernels/ops/acl_data.py`，不依赖 CANN。`validate_acl_data()` 应用
 schema 默认值、拒绝未知或类型错误的字段，并给出与地址无关的 `canonical_cache_key`。
@@ -184,11 +171,7 @@ id 在查找之前就被拒绝。为另一个设备、layout 或形状准备的�
 ## 仅主机门禁
 
 ```bash
-python -m pytest -q \
-  tests/structure/backends/acl/test_acl_data_channel_contract.py \
-  tests/structure/backends/acl/test_acl_data_schema_normalizer.py \
-  tests/structure/backends/acl/test_acl_production_attributes.py \
-  tests/structure/backends/acl/test_acl_launcher_contract.py
+JITTOR_TORCH_SHIM=1 PYTHONPATH=python python -m pytest -q tests/structure/backends/acl
 ```
 
 `test_acl_data_channel_contract.py` 在纯 CPU 主机上编译并运行一个消费者探针（默认值、向量顺序、
@@ -199,12 +182,7 @@ python -m pytest -q \
 
 在 sourced CANN 之后于昇腾 910B3 上运行：
 
-```bash
-source "$CANN_SET_ENV"
-npu-smi info
-JITTOR_TEST_DEVICES=npu backend_fallback=error sync_run=1 \
-  python -m pytest -q -s tests/backends/acl/test_acl.py
-```
+先核对 `npu-smi info`，在 NPU 环境运行 `tests/backends/acl/test_acl.py`。
 
 只有预期的 ACL 算子确实执行、独立的值/梯度与驻留检查通过、原生
 `backend_fallback_count()` 增量为零，且 `npu-smi info` 确认目标卡时，这次运行才被接受。
@@ -215,12 +193,15 @@ JITTOR_TEST_DEVICES=npu backend_fallback=error sync_run=1 \
 import jittor as jt
 from jittor._runtime.fallback import forbid_backend_fallbacks
 
-before = jt.core.backend_fallback_count()
-with forbid_backend_fallbacks():
-    result = run_owner()
-    jt.sync_all(True)
-    actual = result.numpy()
-assert jt.core.backend_fallback_count() == before
+if not jt.compiler.has_acl:
+    print("ACL unavailable")
+else:
+    jt.flags.use_acl = 1
+    with forbid_backend_fallbacks():
+        y = jt.ones((2, 3)) + 1
+        jt.sync_all(True)
+        assert y.sum().item() == 12
+        print(y.device)
 ```
 
 `run_owner()` 是被验证的操作；也要在该作用域内构造它的设备输入。该作用域不做隐式同步。
@@ -231,10 +212,7 @@ SDK/发射器日志仍有助于失败归因，但没有回退日志行并不是�
 
 对属性归属者，还要跑它确切的节点，例如：
 
-```bash
-JITTOR_TEST_DEVICES=npu backend_fallback=error sync_run=1 \
-  python -m pytest -q -s tests/backends/acl/test_aclop.py -k 'softmax or triu'
-```
+在 `tests/backends/acl/test_aclop.py` 查找 `softmax` 和 `triu` 对应的测试，确认实际执行的用例数。
 
 把卡型号、CANN 版本、所选节点、设备驻留与零回退尝试增量随结果一起记录（见
 [NPU 验证模板](../testing/npu-validation-templates.md)）。仅主机或静态通过永远不能关闭设备验收。
