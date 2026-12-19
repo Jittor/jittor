@@ -1555,8 +1555,6 @@ PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
     mut_ptrs.reserve(static_cast<size_t>(n));
     numels.reserve(static_cast<size_t>(n));
     dtypes.reserve(static_cast<size_t>(n));
-    std::unordered_set<const void*> seen_ptrs;
-    seen_ptrs.reserve(static_cast<size_t>(n) * 2);
 
     bool has_f32 = false, has_f16 = false, has_bf16 = false, has_f64 = false;
     int dev_id = -1;
@@ -1592,7 +1590,6 @@ PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
             if (d < 0 || d >= 64) Py_RETURN_NONE;
             if (dev_id < 0) dev_id = d;
             else if (dev_id != d) Py_RETURN_NONE;
-            if (!seen_ptrs.insert(gv->mem_ptr).second) Py_RETURN_NONE;
             written_vars.push_back(gv);
             ++active;
         }

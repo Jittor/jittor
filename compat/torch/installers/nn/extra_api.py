@@ -386,6 +386,10 @@ def _single_optimizer_grads(opt, frontend, params):
                     if type(state) is not TensorObjectState or state.grad is not grad:
                         break
                 else:
+                    # The live slots say nothing about parameters removed
+                    # since find_grad last populated its cache.
+                    if opt._grad_map:
+                        opt._grad_map = {}
                     return [g for g in slots if g is not None]
 
     # find_grad rebuilds the entire map on each miss so that in-place edits

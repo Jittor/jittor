@@ -143,3 +143,29 @@ def test_clip_half_l1_overflow(device):
     norm = torch.nn.utils.clip_grad_norm_(p, 40000., 1.)
     assert norm.dtype == torch.float16 and norm.item() == math.inf
     np.testing.assert_array_equal(p.grad.float().cpu().numpy(), [0., 0.])
+
+
+@pytest.mark.skipif(not jt.has_cuda, reason="CUDA unavailable")
+@pytest.mark.parametrize("order, expected", [(1., 4096.), (2., 64.), (math.inf, 1.)])
+@pytest.mark.parametrize("strict", [False, True])
+def test_clip_overlapping_dlpack_gradients(order, expected, strict):
+    with jt.flag_scope(use_cuda=1), forbid_backend_fallbacks(), torch.no_grad():
+        owner = torch.ones(2052, device="cuda")
+        # Each import has its own storage identity and zero storage offset.
+        grads = [torch.from_dlpack(owner[i:i + 2048], copy=False) for i in (0, 4)]
+        params = [torch.nn.Parameter(torch.zeros_like(g)) for g in grads]
+        for p, g in zip(params, grads):
+            p.grad = g
+        jt.sync_all(True)
+        pointers = [owner.data_ptr(), owner.data_ptr() + 16]
+        assert [g.data_ptr() for g in grads] == pointers
+        limit = expected / 2
+        total = torch.nn.utils.clip_grad_norm_(
+            params, limit, order, error_if_nonfinite=strict)
+        jt.sync_all(True)
+        assert total.item() == pytest.approx(expected)
+        assert [p.grad.data_ptr() for p in params] == pointers
+        reference = np.ones(2052, dtype=np.float32)
+        for i in (0, 4):
+            reference[i:i + 2048] *= limit / (expected + 1e-6)
+        np.testing.assert_allclose(owner.cpu().numpy(), reference, rtol=1e-6)

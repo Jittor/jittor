@@ -2469,14 +2469,43 @@ void cuda_fast_multi_tensor_norm(
     checkCudaErrors(cudaGetLastError());
 }
 
+// Independent DLPack imports can overlap even with distinct base pointers.
+// Only destinations within one launch can race on cudaStreamPerThread.
+template <int Capacity>
+static bool mt_clip_overlaps(const MultiTensorLaunch<void*, Capacity>& launch) {
+    if (launch.count < 2) return false;
+    struct Span { uintptr_t lo, hi; };
+    Span spans[Capacity];
+    constexpr uintptr_t widths[] = {4, 2, 2, 8};  // f32, f16, bf16, f64
+    for (int i = 0; i < launch.count; ++i) {
+        auto lo = reinterpret_cast<uintptr_t>(launch.ptr[i]);
+        spans[i] = {lo, lo + launch.numel[i] * widths[launch.dtype_id[i]]};
+    }
+    std::sort(spans, spans + launch.count,
+              [](const Span& a, const Span& b) { return a.lo < b.lo; });
+    for (int i = 1; i < launch.count; ++i)
+        if (spans[i - 1].hi > spans[i].lo) return true;
+    return false;
+}
+
 void cuda_fast_multi_tensor_clip_scale(
     void* const* ptrs, const int64_t* numels, const uint8_t* dtype_ids, int count,
     const void* total_norm_ptr, int norm_dtype_id, double max_norm, double eps
 ) {
-    mt_dispatch(ptrs, numels, dtype_ids, count, [&](const auto& launch, int blocks) {
+    auto scale = [&](const auto& launch, int blocks) {
         int grid = std::min(blocks, 65535);
         k_mt_clip_scale<<<grid, kMtThreads, 0, cudaStreamPerThread>>>(
             launch, total_norm_ptr, norm_dtype_id, max_norm, eps);
+    };
+    mt_dispatch(ptrs, numels, dtype_ids, count, [&](const auto& launch, int blocks) {
+        if (!mt_clip_overlaps(launch)) {
+            scale(launch, blocks);
+            return;
+        }
+        // Keep the original input order and apply the coefficient once per
+        // occurrence, without synchronizing the device or rebinding storage.
+        for (int i = 0; i < launch.count; ++i)
+            mt_chunks<16>(launch.ptr + i, launch.numel + i, launch.dtype_id + i, 1, scale);
     });
     checkCudaErrors(cudaGetLastError());
 }
