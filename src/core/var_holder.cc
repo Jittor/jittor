@@ -2543,11 +2543,13 @@ VarHolder* VarHolder::storage_data_alias() {
     }
     // Tensor.data shares bytes but has an independent version counter and
     // trainability. Detach above shares the counter for its distinct contract.
-    // Mark the base storage externally visible so scalar read caches do not
-    // miss writes performed through the `.data` alias's separate token.
+    // Neither counter tracks writes through the other, including _copy_into.
+    // Both sides and their ordinary views must bypass scalar read caches.
     var->storage_version_token()->externally_visible.store(true, std::memory_order_relaxed);
     alias->var->autograd_alias = std::make_shared<AutogradAliasState>();
-    alias->var->set_storage_version(StorageVersionPtr::make(alias->var->id));
+    auto token = StorageVersionPtr::make(alias->var->id);
+    token->externally_visible.store(true, std::memory_order_relaxed);
+    alias->var->set_storage_version(move(token));
     return alias;
 }
 
@@ -3596,9 +3598,7 @@ ItemData VarHolder::item_without_migration() {
 vector<uint64> VarHolder::step_guarded_storage_version() {
     if (!var->is_finished() || !var->mem_ptr || !var->allocator
             || dynamic_cast<ForeignAllocator*>(var->allocator)) return {};
-    auto token = var->storage_version_token();
-    if (token->externally_visible.load(std::memory_order_relaxed)) return {};
-    return {uint64(var->id), token->identity, token->value.load(std::memory_order_relaxed)};
+    return host_cache_version();
 }
 
 // Keep the executor entry lock held across validation and the read.

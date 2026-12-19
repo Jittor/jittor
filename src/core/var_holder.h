@@ -695,6 +695,15 @@ public:
         return {uint64(var->id), token->identity, token->value.load(std::memory_order_relaxed)};
     }
 
+    // Pending views and expressions can be tagged before materialization.
+    // An empty guard never matches a saved_storage_version().
+    // @pyjt(_host_cache_version)
+    inline vector<uint64> host_cache_version() {
+        auto token = var->storage_version_token();
+        if (token->externally_visible.load(std::memory_order_relaxed)) return {};
+        return {uint64(var->id), token->identity, token->value.load(std::memory_order_relaxed)};
+    }
+
     // @pyjt(_step_guarded_storage_version)
     vector<uint64> step_guarded_storage_version();
 

@@ -30,6 +30,56 @@ def _saved_weight(device):
 
 
 class TestFastInplaceViewsAndStreams:
+    def test_data_copy_invalidates_iteration_cache(self, device):
+        import jittor as jt
+        from jittor._runtime.host_cache import _get_parent_snap_list
+
+        for method in ("copy_", "_copy_into"):
+            with self.subTest(method=method), torch.no_grad():
+                w = torch.tensor([3, 4], device=device, dtype=torch.int64)
+                src = torch.tensor([7, 9], device=device, dtype=torch.int64)
+                back = torch.tensor([11, 13], device=device, dtype=torch.int64)
+                jt.sync_all(True)
+                r = w.data
+                for dst, reader, values, old, new in (
+                    (w, r, src, [3, 4], [7, 9]),
+                    (r, w, back, [7, 9], [11, 13]),
+                ):
+                    before = reader._saved_storage_version()
+                    version = dst._saved_storage_version()[-1]
+                    held = list(reader)
+                    assert [v.item() for v in held] == old
+                    # CPU iteration bypasses the accelerator cache. Exercise
+                    # its snapshot guard explicitly on both devices.
+                    _get_parent_snap_list(reader, allow_sync=True)
+                    jt.sync_all(True)
+                    getattr(dst, method)(values)
+                    jt.sync_all(True)
+                    assert reader._saved_storage_version() == before
+                    assert dst._saved_storage_version()[-1] == version + 1
+                    assert _get_parent_snap_list(reader, allow_sync=False) is None
+                    assert [v.item() for v in reader] == new
+                    assert [v.item() for v in held] == new
+
+    def test_data_alias_invalidates_preexisting_scalar_tags(self, device):
+        import jittor as jt
+        from jittor._runtime.host_cache import read_host_scalar
+
+        with torch.no_grad():
+            w = torch.tensor([3, 4], device=device, dtype=torch.int64)
+            src = torch.tensor([11, 13], device=device, dtype=torch.int64)
+            jt.sync_all(True)
+            first, second = w
+            assert first.item() == 3
+            if device == "cuda":
+                assert read_host_scalar(first, allow_sync=False) == (True, 3)
+            jt.sync_all(True)
+            before = w._saved_storage_version()
+            w.data.copy_(src)
+            jt.sync_all(True)
+            assert w._saved_storage_version() == before
+            assert [first.item(), second.item()] == [11, 13]
+
     def test_data_write_preserves_saved_weight(self, device):
         for op, expected in (
             ("mul_", [6., 8.]), ("copy_", [7., 9.]), ("add_", [5., 6.]),
