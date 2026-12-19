@@ -42,16 +42,22 @@ VarHolder* plain(PyObject* value) {
     // Wrapper tensors and special logical layout/ownership markers belong
     // to their Python owners. Do not read Python descriptors on this path.
     static auto* wrapper = PyUnicode_InternFromString("_torch_wrapper_meta");
+    static auto* jtd_key = PyUnicode_InternFromString("_jt_op_dispatch");
+    static auto* tf_key = PyUnicode_InternFromString("__torch_function__");
+    static auto* td_key = PyUnicode_InternFromString("__torch_dispatch__");
     static auto* scalar = PyUnicode_InternFromString("_torch_0d");
     static auto* data_owner = PyUnicode_InternFromString("_torch_data_owner");
     static auto* cpu = PyUnicode_InternFromString("_jittor_torch_force_cpu");
     static auto* state_key = PyUnicode_InternFromString("_torch_object_state");
-    if (!wrapper || !scalar || !data_owner || !cpu || !state_key) return nullptr;
+    if (!wrapper || !jtd_key || !tf_key || !td_key || !scalar || !data_owner || !cpu || !state_key)
+        return nullptr;
     auto** dict = _PyObject_GetDictPtr(value);
-    auto* wrap_attr = _PyType_Lookup(Py_TYPE(value), wrapper);
-    if (wrap_attr && wrap_attr != Py_None) return nullptr;
+    for (auto* hook_key : {wrapper, jtd_key, td_key}) {
+        auto* hook_attr = _PyType_Lookup(Py_TYPE(value), hook_key);
+        if (hook_attr && hook_attr != Py_None) return nullptr;
+    }
     if (dict && *dict) {
-        for (auto* marker : {wrapper, scalar, data_owner, cpu}) {
+        for (auto* marker : {wrapper, jtd_key, tf_key, td_key, scalar, data_owner, cpu}) {
             auto* attr = PyDict_GetItem(*dict, marker);
             if (attr && attr != Py_None && attr != Py_False) return nullptr;
         }
@@ -73,7 +79,7 @@ VarHolder* plain(PyObject* value) {
             if (!GET_INITED_FLAG(VarHolder, 1, value)) return nullptr;
             dict = _PyObject_GetDictPtr(value);
             if (dict && *dict) {
-                for (auto* marker : {wrapper, scalar, data_owner, cpu}) {
+                for (auto* marker : {wrapper, jtd_key, tf_key, td_key, scalar, data_owner, cpu}) {
                     auto* attr = PyDict_GetItem(*dict, marker);
                     if (attr && attr != Py_None && attr != Py_False) return nullptr;
                 }
@@ -197,14 +203,19 @@ VarHolder* still_plain(PyObject* value, Var* expected) {
             || !GET_INITED_FLAG(VarHolder, 1, value)
             || Py_TYPE(value)->tp_getattro != PyObject_GenericGetAttr) return nullptr;
     static auto* wrapper = PyUnicode_InternFromString("_torch_wrapper_meta");
+    static auto* jtd_key = PyUnicode_InternFromString("_jt_op_dispatch");
+    static auto* tf_key = PyUnicode_InternFromString("__torch_function__");
+    static auto* td_key = PyUnicode_InternFromString("__torch_dispatch__");
     static auto* scalar = PyUnicode_InternFromString("_torch_0d");
     static auto* data_owner = PyUnicode_InternFromString("_torch_data_owner");
     static auto* cpu = PyUnicode_InternFromString("_jittor_torch_force_cpu");
-    if (!wrapper || !scalar || !data_owner || !cpu) return nullptr;
-    auto* wrap_attr = _PyType_Lookup(Py_TYPE(value), wrapper);
-    if (wrap_attr && wrap_attr != Py_None) return nullptr;
+    if (!wrapper || !jtd_key || !tf_key || !td_key || !scalar || !data_owner || !cpu) return nullptr;
+    for (auto* hook_key : {wrapper, jtd_key, td_key}) {
+        auto* hook_attr = _PyType_Lookup(Py_TYPE(value), hook_key);
+        if (hook_attr && hook_attr != Py_None) return nullptr;
+    }
     if (auto** dict = _PyObject_GetDictPtr(value); dict && *dict) {
-        for (auto* marker : {wrapper, scalar, data_owner, cpu}) {
+        for (auto* marker : {wrapper, jtd_key, tf_key, td_key, scalar, data_owner, cpu}) {
             auto* attr = PyDict_GetItem(*dict, marker);
             if (attr && attr != Py_None && attr != Py_False) return nullptr;
         }

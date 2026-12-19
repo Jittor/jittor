@@ -454,7 +454,8 @@ def empty(*args, **kwargs):
                 target = _EMPTY_FAST_TARGET
                 if target is not None:
                     impl, tensor_type, namespace, state = target
-                    if state.get("factory_implementations", {}).get("empty") is impl:
+                    if (state.get("factory_implementations", {}).get("empty") is impl
+                            and _is_stock_constructor_partial("empty", impl)):
                         req_dtype = kwargs.get("dtype")
                         if req_dtype is None:
                             req_dtype = namespace.get_default_dtype()

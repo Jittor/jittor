@@ -2237,10 +2237,16 @@ def _install_module_methods(nn, registry=None):
             TensorObjectState,
         )
         _tx = active_transaction()
+        _restore_canonical = getattr(jt.core, "_restore_canonical_torch_frontend", None)
         if _tx is not None and _prev_canonical is not None:
-            _tx.record_undo(
-                lambda prev=_prev_canonical, bind=_bind_canonical: bind(*prev)
-            )
+            if _restore_canonical is not None:
+                _tx.record_undo(
+                    lambda prev=_prev_canonical, restore=_restore_canonical: restore(prev)
+                )
+            else:
+                _tx.record_undo(
+                    lambda prev=_prev_canonical[:6], bind=_bind_canonical: bind(*prev)
+                )
     if getattr(jt.compiler, 'has_rocm', False):
         from ...context import get_install_context
         from ...grad import _bind_rocm_clip_l2

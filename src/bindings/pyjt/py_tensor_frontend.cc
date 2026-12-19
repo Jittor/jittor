@@ -96,7 +96,7 @@ PyObject* bind_canonical_torch_frontend(PyObject* tensor_type, PyObject* param_t
             }
         }
     }
-    PyObject* prev = PyTuple_New(6);
+    PyObject* prev = PyTuple_New(9);
     if (!prev) {
         PyErr_Clear();
         throw std::runtime_error("cannot allocate canonical torch frontend snapshot");
@@ -112,6 +112,9 @@ PyObject* bind_canonical_torch_frontend(PyObject* tensor_type, PyObject* param_t
     PyTuple_SET_ITEM(prev, 3, pack(canonical_disabled_tf_fn));
     PyTuple_SET_ITEM(prev, 4, pack(canonical_cuda_api_dict));
     PyTuple_SET_ITEM(prev, 5, pack(canonical_object_state_type));
+    PyTuple_SET_ITEM(prev, 6, pack(canonical_state_scalar_descr));
+    PyTuple_SET_ITEM(prev, 7, pack(canonical_state_owner_descr));
+    PyTuple_SET_ITEM(prev, 8, pack(canonical_state_cpu_descr));
     if (!canonical_cleanup_registered) {
         register_cleanup_callback(cleanup_canonical_torch_frontend);
         canonical_cleanup_registered = true;
@@ -126,6 +129,49 @@ PyObject* bind_canonical_torch_frontend(PyObject* tensor_type, PyObject* param_t
     assign_canonical_ref(canonical_state_owner_descr, owner_descr);
     assign_canonical_ref(canonical_state_cpu_descr, cpu_descr);
     return prev;
+}
+
+void restore_canonical_torch_frontend(PyObject* snapshot) {
+    USER_CHECK(snapshot && PyTuple_CheckExact(snapshot) && PyTuple_GET_SIZE(snapshot) == 9)
+        << "canonical torch frontend snapshot must be a 9-tuple";
+    PyObject* tensor_type = PyTuple_GET_ITEM(snapshot, 0);
+    PyObject* param_type = PyTuple_GET_ITEM(snapshot, 1);
+    PyObject* buffer_type = PyTuple_GET_ITEM(snapshot, 2);
+    PyObject* disabled_tf_fn = PyTuple_GET_ITEM(snapshot, 3);
+    PyObject* cuda_api_dict = PyTuple_GET_ITEM(snapshot, 4);
+    PyObject* object_state_type = PyTuple_GET_ITEM(snapshot, 5);
+    PyObject* scalar_descr = PyTuple_GET_ITEM(snapshot, 6);
+    PyObject* owner_descr = PyTuple_GET_ITEM(snapshot, 7);
+    PyObject* cpu_descr = PyTuple_GET_ITEM(snapshot, 8);
+    USER_CHECK(tensor_type == Py_None || PyType_Check(tensor_type))
+        << "tensor_type must be a type or None";
+    USER_CHECK(param_type == Py_None || PyType_Check(param_type))
+        << "param_type must be a type or None";
+    USER_CHECK(buffer_type == Py_None || PyType_Check(buffer_type))
+        << "buffer_type must be a type or None";
+    USER_CHECK(cuda_api_dict == Py_None || PyDict_CheckExact(cuda_api_dict))
+        << "cuda_api_dict must be an exact dict or None";
+    USER_CHECK(object_state_type == Py_None || PyType_Check(object_state_type))
+        << "object_state_type must be a type or None";
+    USER_CHECK(scalar_descr == Py_None || Py_TYPE(scalar_descr) == &PyMemberDescr_Type)
+        << "scalar_descr must be a member descriptor or None";
+    USER_CHECK(owner_descr == Py_None || Py_TYPE(owner_descr) == &PyMemberDescr_Type)
+        << "owner_descr must be a member descriptor or None";
+    USER_CHECK(cpu_descr == Py_None || Py_TYPE(cpu_descr) == &PyMemberDescr_Type)
+        << "cpu_descr must be a member descriptor or None";
+    if (!canonical_cleanup_registered) {
+        register_cleanup_callback(cleanup_canonical_torch_frontend);
+        canonical_cleanup_registered = true;
+    }
+    assign_canonical_ref(canonical_tensor_type, tensor_type);
+    assign_canonical_ref(canonical_param_type, param_type);
+    assign_canonical_ref(canonical_buffer_type, buffer_type);
+    assign_canonical_ref(canonical_disabled_tf_fn, disabled_tf_fn);
+    assign_canonical_ref(canonical_cuda_api_dict, cuda_api_dict);
+    assign_canonical_ref(canonical_object_state_type, object_state_type);
+    assign_canonical_ref(canonical_state_scalar_descr, scalar_descr);
+    assign_canonical_ref(canonical_state_owner_descr, owner_descr);
+    assign_canonical_ref(canonical_state_cpu_descr, cpu_descr);
 }
 
 bool is_canonical_plain_torch_type(PyTypeObject* type, bool allow_param_and_buffer) {

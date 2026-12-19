@@ -989,7 +989,36 @@ PyObject* eager_alloc_call(PyObject* state, PyObject* const* args, Py_ssize_t n,
                                     cur_impl_borrowed = cur_impl_owned.obj;
                                 }
                             }
-                            if (cur_impl_borrowed == default_impl) {
+                            PyObject* expected_func = PyTuple_GET_ITEM(state, 8);
+                            PyObject* expected_args = PyTuple_GET_ITEM(state, 9);
+                            auto partial_unchanged = [&](PyObject* impl) -> bool {
+                                if (expected_func == Py_None || expected_args == Py_None) return true;
+                                static PyObject* k_func = PyUnicode_InternFromString("func");
+                                static PyObject* k_args = PyUnicode_InternFromString("args");
+                                static PyObject* k_kw = PyUnicode_InternFromString("keywords");
+                                if (!k_func || !k_args || !k_kw) return false;
+                                PyObjHolder cur_func(PyObject_GetAttr(impl, k_func));
+                                if (!cur_func.obj) { PyErr_Clear(); return false; }
+                                if (cur_func.obj != expected_func) return false;
+                                PyObjHolder cur_args(PyObject_GetAttr(impl, k_args));
+                                if (!cur_args.obj) { PyErr_Clear(); return false; }
+                                if (cur_args.obj != expected_args) {
+                                    if (!PyTuple_CheckExact(cur_args.obj)
+                                            || PyTuple_GET_SIZE(cur_args.obj) != PyTuple_GET_SIZE(expected_args))
+                                        return false;
+                                    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(expected_args); ++i) {
+                                        if (PyTuple_GET_ITEM(cur_args.obj, i) != PyTuple_GET_ITEM(expected_args, i))
+                                            return false;
+                                    }
+                                }
+                                PyObjHolder cur_kw(PyObject_GetAttr(impl, k_kw));
+                                if (!cur_kw.obj) { PyErr_Clear(); return false; }
+                                if (cur_kw.obj != Py_None
+                                        && !(PyDict_CheckExact(cur_kw.obj) && PyDict_GET_SIZE(cur_kw.obj) == 0))
+                                    return false;
+                                return true;
+                            };
+                            if (cur_impl_borrowed == default_impl && partial_unchanged(cur_impl_borrowed)) {
                                 try {
                                     GraphEntryScope entry{true};
                                     PyObject* size_type = nullptr;
@@ -1053,8 +1082,18 @@ PyObject* make_fast_empty(PyObject* fallback, PyObject* tensor_type,
         "empty", reinterpret_cast<PyCFunction>(eager_empty_call),
         METH_FASTCALL | METH_KEYWORDS, nullptr};
     PyObject* def_dt = get_default_dtype ? get_default_dtype : Py_None;
-    PyObjHolder state(PyTuple_Pack(8, fallback, tensor_type, factories_dict,
-        orig_fresh_empty, dtype_cache, default_impl, ctx_state, def_dt));
+    PyObjHolder expected_func(PyObject_GetAttrString(default_impl, "func"));
+    if (!expected_func.obj) { PyErr_Clear(); Py_INCREF(Py_None); expected_func.obj = Py_None; }
+    PyObjHolder expected_args(PyObject_GetAttrString(default_impl, "args"));
+    if (!expected_args.obj || !PyTuple_CheckExact(expected_args.obj)) {
+        PyErr_Clear();
+        expected_args.assign(nullptr);
+        Py_INCREF(Py_None);
+        expected_args.obj = Py_None;
+    }
+    PyObjHolder state(PyTuple_Pack(10, fallback, tensor_type, factories_dict,
+        orig_fresh_empty, dtype_cache, default_impl, ctx_state, def_dt,
+        expected_func.obj, expected_args.obj));
     if (!state.obj) return nullptr;
     PyObjHolder owner(PyObject_GetAttrString(fallback, "__module__"));
     if (!owner.obj) PyErr_Clear();
@@ -1076,8 +1115,18 @@ PyObject* make_fast_zeros(PyObject* fallback, PyObject* tensor_type,
         "zeros", reinterpret_cast<PyCFunction>(eager_zeros_call),
         METH_FASTCALL | METH_KEYWORDS, nullptr};
     PyObject* def_dt = get_default_dtype ? get_default_dtype : Py_None;
-    PyObjHolder state(PyTuple_Pack(8, fallback, tensor_type, Py_None,
-        Py_None, dtype_cache, default_impl, ctx_state, def_dt));
+    PyObjHolder expected_func(PyObject_GetAttrString(default_impl, "func"));
+    if (!expected_func.obj) { PyErr_Clear(); Py_INCREF(Py_None); expected_func.obj = Py_None; }
+    PyObjHolder expected_args(PyObject_GetAttrString(default_impl, "args"));
+    if (!expected_args.obj || !PyTuple_CheckExact(expected_args.obj)) {
+        PyErr_Clear();
+        expected_args.assign(nullptr);
+        Py_INCREF(Py_None);
+        expected_args.obj = Py_None;
+    }
+    PyObjHolder state(PyTuple_Pack(10, fallback, tensor_type, Py_None,
+        Py_None, dtype_cache, default_impl, ctx_state, def_dt,
+        expected_func.obj, expected_args.obj));
     if (!state.obj) return nullptr;
     PyObjHolder owner(PyObject_GetAttrString(fallback, "__module__"));
     if (!owner.obj) PyErr_Clear();
