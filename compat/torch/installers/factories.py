@@ -95,7 +95,7 @@ def _invoke_factory(name, args, kwargs):
         from ..frontend import tensor_frontend
         _TENSOR_FRONTEND = tensor_frontend
     like = args[0] if args and (name.endswith("_like") or name in _TENSOR_FIRST_ARGUMENT) else None
-    if name == "randn_like" and not args:
+    if name in ("randn_like", "bernoulli") and not args:
         like = kwargs.get("input", kwargs.get("x"))
     elif name == "normal":
         mean = kwargs.get("mean", args[0] if args else None)
@@ -1214,24 +1214,23 @@ def _draw_from_generator(name, generator, args, kwargs):
     return t
 
 
-def _bernoulli_adapter(original, *args, generator=None, **kwargs):
-    """torch.bernoulli(input, p=...): sample with one constant probability.
-
-    jittor's bernoulli draws each element with the probability stored in that
-    element and takes no ``p``; transformers' SpeechT5 decoder calls the scalar
-    torch form ``torch.bernoulli(inputs_embeds[0], p=p)``.
-    """
-    p = kwargs.pop("p", None)
+def _bernoulli_adapter(original, input, p=None, *, generator=None, **kwargs):
+    """Route the scalar-p overload through the same sampler as Tensor.bernoulli."""
     if p is not None:
-        reference = args[0] if args else kwargs.pop("input", None)
-        if reference is None:
-            raise TypeError("bernoulli() missing required argument: 'input'")
-        probs = jt.full_like(reference, float(p))
-        return jt.bernoulli(probs) if generator is None else jt.bernoulli(probs, generator=generator)
-    if generator is None:
-        return original(*args, **kwargs)
-    drawn = _draw_from_generator("bernoulli", generator, args, kwargs)
-    return original(*args, **kwargs) if drawn is None else drawn
+        if kwargs:
+            raise TypeError("bernoulli(input, p) accepts only generator as a keyword option")
+        if isinstance(p, jt.Var):
+            if p.ndim != 0 or p.requires_grad:
+                raise TypeError("bernoulli(input, p) expects a scalar probability")
+            p = p.item()
+        # The input supplies shape, device and result dtype only. Building a
+        # full_like probability tensor would truncate p for integral inputs.
+        return input.bernoulli(p, generator=generator)
+    if generator is not None:
+        drawn = _draw_from_generator("bernoulli", generator, (input,), kwargs)
+        if drawn is not None:
+            return drawn
+    return original(input, **kwargs)
 
 
 def _randint_adapter(original, *args, generator=None, **kwargs):
