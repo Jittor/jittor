@@ -63,5 +63,33 @@ reference/smooth-l1-loss.en
 
 ## jittor.Module
 
+Follow [the inference snapshot tutorial](../tutorials/inference_snapshot.en.md) to check which tensors survive a save and restore.
+
+| Task | API |
+|---|---|
+| Inspect child modules | [`modules`](reference/module-modules.en.md) · [`named_modules`](reference/module-named-modules.en.md) |
+| Select parameters to optimize | [`parameters`](reference/module-parameters.en.md) · [`named_parameters`](reference/module-named-parameters.en.md) |
+| Manage running statistics | [`register_buffer`](reference/module-register-buffer.en.md) · [`named_buffers`](reference/module-named-buffers.en.md) |
+| Change training mode | [`train`](reference/module-train.en.md) · [`eval`](reference/module-eval.en.md) |
+| Export and restore state | [`state_dict`](reference/module-state-dict.en.md) · [`load_state_dict`](reference/module-load-state-dict.en.md) |
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+reference/module-modules.en
+reference/module-named-modules.en
+reference/module-parameters.en
+reference/module-named-parameters.en
+reference/module-register-buffer.en
+reference/module-named-buffers.en
+reference/module-train.en
+reference/module-eval.en
+reference/module-state-dict.en
+reference/module-load-state-dict.en
+```
+-->
+
 :::{apilist} jittor.Module
 :::

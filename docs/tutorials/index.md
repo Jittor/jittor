@@ -16,6 +16,7 @@
 - [模型定义与训练](example.md)
 - [自动求导：梯度是怎么来的](autograd_details.md)
 - [检查点与断点续训](checkpointing.md)
+- [保存推理快照，恢复后核对预测](inference_snapshot.md)
 
 <!-- sphinx-only
 ```{toctree}
@@ -28,6 +29,7 @@ device_placement
 example
 autograd_details
 checkpointing
+inference_snapshot
 ```
 -->
 
@@ -159,6 +161,7 @@ diffusion
 - [用 Torch 接口拆分和合并注意力头](torch_tensor_layout.md)
 - [从分类分数算到混淆矩阵和 F1](classification_metrics.md)
 - [检查多分支模型的梯度和参数快照](gradient_branches.md)
+- [用共享特征训练两个预测头](shared_heads.md)
 - [把已有 PyTorch 脚本迁到 Jittor](torch_compat_migration.md)
 - [把真实的生态库跑在 Jittor 上](torch_ecosystem.md)
 
@@ -171,6 +174,7 @@ torch_compat
 torch_tensor_layout
 classification_metrics
 gradient_branches
+shared_heads
 torch_compat_migration
 torch_ecosystem
 ```

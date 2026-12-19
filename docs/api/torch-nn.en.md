@@ -39,10 +39,62 @@ reference/torch-smooth-l1-loss.en
 ```
 -->
 
+## Layers and containers
+
+| Task | API |
+|---|---|
+| Convolution and embedding | [`Conv2d`](reference/torch-conv2d.en.md) · [`Embedding`](reference/torch-embedding.en.md) |
+| Normalization and regularization | [`BatchNorm2d`](reference/torch-batch-norm2d.en.md) · [`LayerNorm`](reference/torch-layer-norm.en.md) · [`Dropout`](reference/torch-dropout.en.md) |
+| Organize layers | [`Sequential`](reference/torch-sequential.en.md) · [`ModuleList`](reference/torch-module-list.en.md) · [`ModuleDict`](reference/torch-module-dict.en.md) |
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+reference/torch-conv2d.en
+reference/torch-embedding.en
+reference/torch-batch-norm2d.en
+reference/torch-layer-norm.en
+reference/torch-dropout.en
+reference/torch-sequential.en
+reference/torch-module-list.en
+reference/torch-module-dict.en
+```
+-->
+
 :::{apilist} torch.nn
 :::
 
 ## torch.nn.Module
+
+See [the shared feature model](../tutorials/shared_heads.en.md) for an example with two named heads and a shared projection.
+
+| Task | API |
+|---|---|
+| Inspect child modules | [`modules`](reference/torch-module-modules.en.md) · [`named_modules`](reference/torch-module-named-modules.en.md) |
+| Select parameters to optimize | [`parameters`](reference/torch-module-parameters.en.md) · [`named_parameters`](reference/torch-module-named-parameters.en.md) |
+| Manage running statistics | [`register_buffer`](reference/torch-module-register-buffer.en.md) · [`named_buffers`](reference/torch-module-named-buffers.en.md) |
+| Change training mode | [`train`](reference/torch-module-train.en.md) · [`eval`](reference/torch-module-eval.en.md) |
+| Export and restore state | [`state_dict`](reference/torch-module-state-dict.en.md) · [`load_state_dict`](reference/torch-module-load-state-dict.en.md) |
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+reference/torch-module-modules.en
+reference/torch-module-named-modules.en
+reference/torch-module-parameters.en
+reference/torch-module-named-parameters.en
+reference/torch-module-register-buffer.en
+reference/torch-module-named-buffers.en
+reference/torch-module-train.en
+reference/torch-module-eval.en
+reference/torch-module-state-dict.en
+reference/torch-module-load-state-dict.en
+```
+-->
 
 :::{apilist} torch.nn.Module
 :::

@@ -39,6 +39,7 @@ notebook；**生成物（`.ipynb`）不进仓库**，一律写到仓库之外。
 | [用自己的图片训练分类器](image_classification.md) | 读取分类目录，检查像素值、训练并预测单张图片 | 否 |
 | [变长序列合批](variable_length_batches.md) | 自定义补齐和掩码，核对梯度和整轮误差 | 否 |
 | [检查点与断点续训](checkpointing.md) | 训练状态包含哪些部分；为什么只存权重会静默毁掉续训；`load_state_dict` 为什么不报错 | 否 |
+| [保存和核对推理快照](inference_snapshot.md) | 区分参数、持久缓冲区和临时计数器，在新模型上还原预测 | 否 |
 | [学习率调度与恢复](schedule_resume.md) | 两组参数的实际学习率、调度时机和恢复后的第二轮 | 否 |
 
 **建议按上面的顺序读。**「设备与驻留」放在训练之前是有意的：Jittor 的设备模型与
@@ -127,6 +128,7 @@ PyTorch 不同，不先弄清楚，后面的性能问题会归因到错误的地
 | [划分与复用数据集](torch_data_split.md) | 保存划分、检查样本对应关系、复用训练集统计量 | 否 |
 | [混淆矩阵和 F1](classification_metrics.md) | 从分类分数计算逐类指标，避免尾批引入偏差 | 否 |
 | [多分支模型的梯度和快照](gradient_branches.md) | 观察中间梯度，控制反向传播并保存独立副本 | 否 |
+| [用共享特征训练两个预测头](shared_heads.md) | 用 ModuleDict 保存多个预测头，手算 GLU 和两项损失的共享梯度 | 否 |
 | [把已有 PyTorch 脚本迁到 Jittor](torch_compat_migration.md) | 同一计算两种写法的数值对照；哪些**不用改**；跨前端存档的静默陷阱；兼容层的实测开销 | 否 |
 | [把真实的生态库跑在 Jittor 上](torch_ecosystem.md) | 以第三方库为例，核对依赖版本和运行结果 | 否 |
 

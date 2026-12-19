@@ -7,6 +7,7 @@ from docutils.parsers.rst import directives
 import ast
 import csv
 import re
+import runpy
 import subprocess
 import sys
 import importlib
@@ -171,6 +172,7 @@ class PublicAutomoduleBridge(RstDirectiveBridge):
                     name = module_name + "." + signature["fullname"]
                     content.extend(_elementwise(self.env.app, module_name,
                                                 signature["fullname"], self.env.docname.endswith('.en')))
+                    content.extend(_functional_example(self.env.app, name, self.env.docname.endswith('.en')))
                     content.extend(_references(self.env, name))
         return result + _entries(self, module_name, rich_objects)
 
@@ -266,9 +268,48 @@ def _elementwise(app, module, name, english):
     return [params, result, begin, block, expected, nodes.raw('', '</details>', format='html')]
 
 
+def _functional_example(app, qualified, english):
+    example = app.functional_examples.get(qualified)
+    if not example:
+        return []
+    caption = ('Parameters, return value and CPU example' if english
+               else '参数、返回值与 CPU 示例')
+    opening = '<details class="api-example" data-api="{}"><summary>{}</summary>'
+    begin = nodes.raw('', opening.format(qualified, caption), format='html')
+    parameters = nodes.bullet_list()
+    for argument, descriptions in example['parameters'].items():
+        text = nodes.paragraph()
+        text += nodes.literal(text=argument)
+        text += nodes.Text(' ' + descriptions[english])
+        parameters += nodes.list_item('', text)
+    code = example['code']
+    expected = nodes.paragraph()
+    expected += nodes.Text('Expected values (FP32 input) ' if english else '参考值（FP32 输入）')
+    expected += nodes.literal(text=str(example['expected']))
+    return [begin, nodes.paragraph(text=example['explanation'][english]), parameters,
+            nodes.paragraph(text=example['result'][english]),
+            nodes.literal_block(code, code, language='python'), expected,
+            nodes.raw('', '</details>', format='html')]
+
+
+def _load_functional_examples(app, root):
+    examples = runpy.run_path(str(root / '_functional_examples.py'))['EXAMPLES']
+    for qualified, example in examples.items():
+        module, key = qualified.rsplit('.', 1)
+        signature = app.api_signatures[module][key][0]
+        expected, _ = _call_contract(_clean_signature(signature))
+        if list(example['parameters']) != expected:
+            raise ValueError('Update parameters for {} to match {}'.format(qualified, signature))
+        for pair in (example['explanation'], example['result'], *example['parameters'].values()):
+            if len(pair) != 2 or not all(pair):
+                raise ValueError('Missing translation for ' + qualified)
+    return examples
+
+
 def _entries(directive, module, skip=()):
     env = directive.env
-    for filename in ('api/descriptions.tsv', 'api/elementwise.tsv', '_api_catalog.py'):
+    for filename in ('api/descriptions.tsv', 'api/elementwise.tsv', '_api_catalog.py',
+                     '_functional_examples.py'):
         env.note_dependency(str(Path(env.srcdir) / filename))
     result = []
     english = env.docname.endswith('.en')
@@ -288,6 +329,7 @@ def _entries(directive, module, skip=()):
         container += heading
         container += nodes.paragraph(text=_description(env.app, qualified, english))
         container.extend(_elementwise(env.app, module, name, english))
+        container.extend(_functional_example(env.app, qualified, english))
         container.extend(_references(env, qualified))
         result.append(container)
     if len(result) >= 40:
@@ -332,6 +374,7 @@ def _load_catalog(app):
                 app.api_descriptions[name] = (row['zh'], row['en'])
 
 
+    app.functional_examples = _load_functional_examples(app, root)
     app.math_examples = {}
     with (root / 'api' / 'elementwise.tsv').open(encoding='utf-8') as stream:
         for row in csv.DictReader(stream, delimiter='\t'):

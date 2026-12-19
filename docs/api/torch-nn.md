@@ -39,10 +39,62 @@ reference/torch-smooth-l1-loss
 ```
 -->
 
+## 网络层和容器
+
+| 用途 | 接口 |
+|---|---|
+| 卷积与嵌入 | [`Conv2d`](reference/torch-conv2d.md) · [`Embedding`](reference/torch-embedding.md) |
+| 归一化与正则化 | [`BatchNorm2d`](reference/torch-batch-norm2d.md) · [`LayerNorm`](reference/torch-layer-norm.md) · [`Dropout`](reference/torch-dropout.md) |
+| 组合子模块 | [`Sequential`](reference/torch-sequential.md) · [`ModuleList`](reference/torch-module-list.md) · [`ModuleDict`](reference/torch-module-dict.md) |
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+reference/torch-conv2d
+reference/torch-embedding
+reference/torch-batch-norm2d
+reference/torch-layer-norm
+reference/torch-dropout
+reference/torch-sequential
+reference/torch-module-list
+reference/torch-module-dict
+```
+-->
+
 :::{apilist} torch.nn
 :::
 
 ## torch.nn.Module
+
+[共享特征模型](../tutorials/shared_heads.md)演示如何登记两个独立的预测头并核对共享权重的梯度。
+
+| 用途 | 接口 |
+|---|---|
+| 找到子模块 | [`modules`](reference/torch-module-modules.md) · [`named_modules`](reference/torch-module-named-modules.md) |
+| 选择需要优化的参数 | [`parameters`](reference/torch-module-parameters.md) · [`named_parameters`](reference/torch-module-named-parameters.md) |
+| 记录运行统计量 | [`register_buffer`](reference/torch-module-register-buffer.md) · [`named_buffers`](reference/torch-module-named-buffers.md) |
+| 切换训练与评估模式 | [`train`](reference/torch-module-train.md) · [`eval`](reference/torch-module-eval.md) |
+| 导出和恢复状态 | [`state_dict`](reference/torch-module-state-dict.md) · [`load_state_dict`](reference/torch-module-load-state-dict.md) |
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+reference/torch-module-modules
+reference/torch-module-named-modules
+reference/torch-module-parameters
+reference/torch-module-named-parameters
+reference/torch-module-register-buffer
+reference/torch-module-named-buffers
+reference/torch-module-train
+reference/torch-module-eval
+reference/torch-module-state-dict
+reference/torch-module-load-state-dict
+```
+-->
 
 :::{apilist} torch.nn.Module
 :::

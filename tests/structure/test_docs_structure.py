@@ -222,6 +222,34 @@ class TestDocsStructure(unittest.TestCase):
         self.assertEqual(lookup("torch.Tensor", "append", list.append, list, {}), ("", None))
         self.assertEqual(lookup("torch.nn", "append", list.append, list, bindings), ("", None))
 
+    def test_functional_examples_survive_html_rendering_in_both_languages(self):
+        import html
+        import runpy
+
+        helper = self.repo_root / "tools/docs/check_build.py"
+        check = runpy.run_path(str(helper))["_check_functional_examples"]
+        examples = runpy.run_path(str(self.docs_root / "_functional_examples.py"))["EXAMPLES"]
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "api").mkdir()
+            for module, page in (("jittor.nn", "nn"), ("jittor.nn.functional", "functional"),
+                                 ("torch.nn.functional", "torch-functional")):
+                blocks = []
+                for name, entry in examples.items():
+                    if name.rsplit(".", 1)[0] == module:
+                        code = html.escape(entry["code"])
+                        blocks.append(f'<details class="api-example" data-api="{name}">'
+                                      f'<pre><span>{code}</span></pre></details>')
+                self.assertTrue(blocks)
+                for ext in (".html", ".en.html"):
+                    (root / "api" / (page + ext)).write_text("".join(blocks), encoding="utf-8")
+            self.assertEqual(check(root), [])
+            target = root / "api/torch-functional.en.html"
+            original = target.read_text(encoding="utf-8")
+            for changed in ("", original * 2, original.replace("result = ", "broken = ", 1)):
+                target.write_text(changed, encoding="utf-8")
+                self.assertTrue(check(root))
+
     def test_api_build_checker_rejects_duplicate_html_ids(self):
         checker_path = self.repo_root / "tools" / "docs" / "check_build.py"
         spec = spec_from_file_location("_jittor_docs_check_build", str(checker_path))

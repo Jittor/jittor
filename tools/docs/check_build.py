@@ -6,9 +6,11 @@ from __future__ import print_function
 import argparse
 import csv
 from collections import Counter
+import html
 import json
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -136,6 +138,37 @@ def _check_operator_examples(html_root, api_root):
     return issues
 
 
+def _check_functional_examples(html_root):
+    """Compare the displayed code against the same source exercised by pytest."""
+    path = Path(__file__).resolve().parents[2] / "docs" / "_functional_examples.py"
+    examples = runpy.run_path(str(path))["EXAMPLES"]
+    issues = []
+    pages = {"jittor.nn": "nn", "jittor.nn.functional": "functional",
+             "torch.nn.functional": "torch-functional"}
+    pattern = r'<details class="api-example" data-api="([^"]+)">(.*?)</details>'
+    for module, page in pages.items():
+        expected = {key for key in examples if key.rsplit(".", 1)[0] == module}
+        if not expected:
+            issues.append("missing functional examples for " + module)
+        for ending in (".html", ".en.html"):
+            path = html_root / "api" / (page + ending)
+            if not path.is_file():
+                issues.append("missing functional page: {}".format(path))
+                continue
+            seen = Counter()
+            for name, body in re.findall(pattern, path.read_text(encoding="utf-8"), re.S):
+                if name not in expected:
+                    continue
+                seen[name] += 1
+                block = re.search(r"<pre>(.*?)</pre>", body, re.S)
+                code = html.unescape(re.sub(r"<[^>]+>", "", block[1])).rstrip() if block else ""
+                if code != examples[name]["code"]:
+                    issues.append("rendered example differs for {} in {}".format(name, path))
+            if seen != Counter(expected):
+                issues.append("missing or duplicate functional example in {}".format(path))
+    return issues
+
+
 def _check_tutorials(html_root, repo):
     """Drive the check from examples so a forgotten course is a build failure."""
     import jupytext
@@ -227,6 +260,7 @@ def main(argv=None):
     navigation, entries = _check_navigation(html_root, args.inventory.resolve().parents[1])
     issues.extend(navigation)
     issues.extend(_check_operator_examples(html_root, args.inventory.resolve().parent))
+    issues.extend(_check_functional_examples(html_root))
     tutorials, courses, cuda_scripts = _check_tutorials(html_root, args.inventory.resolve().parents[2])
     issues.extend(tutorials)
 

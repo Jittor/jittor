@@ -23,3 +23,5 @@
 }
 .api-example[open] summary { margin-bottom: .5rem; }
 .api-example .highlight pre { white-space: pre; }
+.api-example li > p { margin-block: .25rem; }
+.api-example ul { margin-bottom: .6rem; }

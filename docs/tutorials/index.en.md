@@ -16,6 +16,7 @@ For lessons with a CUDA download, choose that edition to run the GPU exercises a
 - [Defining and training a model](example.en.md)
 - [Automatic differentiation in a training loop](autograd_details.en.md)
 - [Saving a checkpoint and resuming training](checkpointing.en.md)
+- [Save an inference snapshot and verify the restored predictions](inference_snapshot.en.md)
 
 <!-- sphinx-only
 ```{toctree}
@@ -28,6 +29,7 @@ device_placement.en
 example.en
 autograd_details.en
 checkpointing.en
+inference_snapshot.en
 ```
 -->
 
@@ -159,6 +161,7 @@ diffusion.en
 - [Split and merge attention heads with the Torch API](torch_tensor_layout.en.md)
 - [From classification scores to a confusion matrix and F1](classification_metrics.en.md)
 - [Inspect gradients and snapshots in a branched model](gradient_branches.en.md)
+- [Train two prediction heads on shared features](shared_heads.en.md)
 - [Migrate a PyTorch training script to Jittor](torch_compat_migration.en.md)
 - [Run a Torch-based library on Jittor](torch_ecosystem.en.md)
 
@@ -171,6 +174,7 @@ torch_compat.en
 torch_tensor_layout.en
 classification_metrics.en
 gradient_branches.en
+shared_heads.en
 torch_compat_migration.en
 torch_ecosystem.en
 ```

@@ -3,6 +3,7 @@
 import csv
 import json
 import re
+import runpy
 from pathlib import Path
 
 import jittor as jt
@@ -86,4 +87,31 @@ with open(sys.argv[1], encoding="utf-8") as stream:
                 np.testing.assert_allclose(result.numpy(), output, rtol=1e-5, atol=1e-6, err_msg=name)
 """
     run = run_python_child(["-c", check, table], text=True, merge_stderr=True, timeout=300)
+    assert run.returncode == 0, run.stdout
+
+
+@pytest.mark.cpu
+@pytest.mark.manual
+@pytest.mark.parametrize("frontend", ["jittor", "torch"])
+def test_functional_reference_examples(frontend, tmp_path):
+    """Run every published call in an isolated interpreter per frontend."""
+    path = _REFERENCE.parents[1] / "_functional_examples.py"
+    examples = runpy.run_path(str(path))["EXAMPLES"]
+    script = ["import numpy as np"]
+    for name, example in examples.items():
+        if not name.startswith(frontend + "."):
+            continue
+        expected = example["expected"]
+        script.extend([
+            "print({!r}, flush=True)".format(name),
+            example["code"],
+            "assert result.sync().location() == 'cpu'",
+            "assert str(result.dtype).split('.')[-1] == 'float32'",
+            "assert tuple(result.shape) == np.shape({!r})".format(expected),
+            "np.testing.assert_allclose(result.numpy(), {!r}, rtol=1e-5, atol=1e-6)".format(expected),
+        ])
+    assert len(script) > 1
+    source = tmp_path / "functional_examples.py"
+    source.write_text("\n".join(script) + "\n", encoding="utf-8")
+    run = run_python_child([source], cwd=tmp_path, text=True, merge_stderr=True, timeout=600)
     assert run.returncode == 0, run.stdout
