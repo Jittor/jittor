@@ -85,6 +85,40 @@ def _is_meta_device_request(value):
 _TENSOR_FRONTEND = None
 
 
+def _native_accepts_dtype(original):
+    try:
+        signature = inspect.signature(original)
+        return ("dtype" in signature.parameters or any(
+            p.kind == p.VAR_KEYWORD for p in signature.parameters.values()))
+    except (ValueError, TypeError):
+        return True
+
+
+_STOCK_FACTORY_SPECS = {
+    "empty": (_native_creation.empty, _native_accepts_dtype(_native_creation.empty)),
+    "zeros": (_native_creation.zeros, _native_accepts_dtype(_native_creation.zeros)),
+    "zeros_like": (_native_creation.zeros_like, _native_accepts_dtype(_native_creation.zeros_like)),
+    "ones_like": (_native_creation.ones_like, _native_accepts_dtype(_native_creation.ones_like)),
+    "full_like": (_native_creation.full_like, _native_accepts_dtype(_native_creation.full_like)),
+}
+
+
+def _is_stock_constructor_partial(name, implementation):
+    spec = _STOCK_FACTORY_SPECS.get(name)
+    if spec is None or type(implementation) is not functools.partial:
+        return False
+    native, accepts_dtype = spec
+    pargs = implementation.args
+    return (
+        implementation.func is _constructor_adapter
+        and len(pargs) == 3
+        and type(pargs[0]) is str and pargs[0] == name
+        and pargs[1] is native
+        and pargs[2] is accepts_dtype
+        and not implementation.keywords
+    )
+
+
 def _invoke_factory(name, args, kwargs):
     global _TENSOR_FRONTEND
     context = get_install_context(jt)
@@ -126,12 +160,7 @@ def _invoke_factory(name, args, kwargs):
         tensor_type = context.target_namespace.Var
         if (type(reference) is tensor_type
                 and not getattr(reference, "_jittor_torch_meta", False)
-                and type(implementation) is functools.partial
-                and implementation.func is _constructor_adapter
-                and len(implementation.args) == 3
-                and implementation.args[:2] == (name, _FRESH_CONSTANT_LIKE[name])
-                and type(implementation.args[2]) is bool
-                and not implementation.keywords):
+                and _is_stock_constructor_partial(name, implementation)):
             # The frontend scope already resolves placement, so the native
             # like factory's inner device lookup would repeat that work. A
             # plain Tensor also supplies a validated shape and dtype.
@@ -213,17 +242,8 @@ def _cache_rocm_factory(root, context, name, implementation):
         return
     if name == "empty_like":
         stock = implementation is _empty_like_implementation
-    elif name.endswith("_like"):
-        stock = (type(implementation) is functools.partial
-                 and implementation.func is _constructor_adapter
-                 and implementation.args[:2] == (name, _FRESH_CONSTANT_LIKE[name])
-                 and not implementation.keywords)
     else:
-        native = _native_creation.empty if name == "empty" else _native_creation.zeros
-        stock = (type(implementation) is functools.partial
-                 and implementation.func is _constructor_adapter
-                 and implementation.args == (name, native, True)
-                 and not implementation.keywords)
+        stock = _is_stock_constructor_partial(name, implementation)
     if stock:
         from .tensor.autograd_api import requires_grad_
         _ROCM_FACTORY_TARGETS[name] = ((root, context), root.__dict__, context.state,
@@ -243,8 +263,9 @@ def _rocm_factory_target(name):
             or getattr(tensor_type, "_frontend_backend", None) is not jt
             or entry[1].state is not state
             or state.get("factory_implementations", {}).get(name) is not implementation
-            or (type(implementation) is functools.partial
-                and (implementation.func is not _constructor_adapter or implementation.keywords))):
+            or (implementation is not _empty_like_implementation
+                if name == "empty_like"
+                else not _is_stock_constructor_partial(name, implementation))):
         return None
     if name in ("empty", "empty_like") and (
             _fresh_cuda_empty is not _ORIG_FRESH_CUDA_EMPTY
@@ -300,15 +321,11 @@ def _try_rocm_factory(namespace, name, implementation, args, kwargs, *, stock=Fa
         if name == "empty_like":
             if implementation is not _empty_like_implementation or _fresh_cuda_empty is not _ORIG_FRESH_CUDA_EMPTY:
                 return None
-        elif (type(implementation) is not functools.partial or implementation.func is not _constructor_adapter
-              or implementation.args[:2] != (name, _FRESH_CONSTANT_LIKE[name]) or implementation.keywords):
+        elif not _is_stock_constructor_partial(name, implementation):
             return None
         shape = x
     else:
-        native = _native_creation.empty if name == "empty" else _native_creation.zeros
-        if dev is None or (not stock and (type(implementation) is not functools.partial
-                or implementation.func is not _constructor_adapter
-                or implementation.args != (name, native, True) or implementation.keywords
+        if dev is None or (not stock and (not _is_stock_constructor_partial(name, implementation)
                 or (name == "empty" and _fresh_cuda_empty is not _ORIG_FRESH_CUDA_EMPTY))):
             return None
         shape = args[0] if len(args) == 1 and type(args[0]) in (tuple, list) else args
@@ -465,12 +482,7 @@ def _cuda_like_delegate_matches(name, state):
             _fresh_cuda_empty is _ORIG_FRESH_CUDA_EMPTY
             and impl is _empty_like_implementation
         )
-    return (type(impl) is functools.partial
-            and impl.func is _constructor_adapter
-            and len(impl.args) == 3
-            and impl.args[:2] == (name, _native_creation.zeros_like)
-            and type(impl.args[2]) is bool
-            and not impl.keywords)
+    return _is_stock_constructor_partial(name, impl)
 
 
 def empty_like(*args, **kwargs):
@@ -646,10 +658,7 @@ def _publish_factory(root, name, implementation):
         cache_rocm(root, context, name, implementation)
     published = FACTORY_APIS.get(name, implementation)
     if name == "empty":
-        if (type(implementation) is functools.partial
-                and implementation.func is _constructor_adapter
-                and implementation.args == ("empty", _native_creation.empty, True)
-                and not implementation.keywords):
+        if _is_stock_constructor_partial("empty", implementation):
             _DEFAULT_EMPTY_IMPL = implementation
             tensor_type = getattr(root, "Var", None)
             if getattr(tensor_type, "_frontend_backend", None) is jt:
@@ -685,10 +694,7 @@ def _publish_factory(root, name, implementation):
             _DEFAULT_EMPTY_IMPL = None
             _EMPTY_FAST_TARGET = None
     elif name == "zeros" and globals().get("_MAKE_FAST_ZEROS") is not None:
-        if (type(implementation) is functools.partial
-                and implementation.func is _constructor_adapter
-                and implementation.args == ("zeros", _native_creation.zeros, True)
-                and not implementation.keywords):
+        if _is_stock_constructor_partial("zeros", implementation):
             tensor_type = getattr(root, "Var", None)
             if getattr(tensor_type, "_frontend_backend", None) is jt and _MAKE_FAST_ZEROS is not None:
                 for dt_name in ("float32", "float16", "bfloat16", "float64",
@@ -778,10 +784,7 @@ def _fresh_cuda_empty(namespace, name, implementation, args, kwargs, device, lik
         return None
     if name == "empty":
         # A replacement factory can compute on inputs or return an alias.
-        if (type(implementation) is not functools.partial
-                or implementation.func is not _constructor_adapter
-                or implementation.args != ("empty", _native_creation.empty, True)
-                or implementation.keywords):
+        if not _is_stock_constructor_partial("empty", implementation):
             return None
         head = args[0]
         dimensions = head if (len(args) == 1
@@ -1269,12 +1272,7 @@ def _wrap_constructors(g):
         original = getattr(g, name, None)
         if original is None or original is FACTORY_APIS.get(name):
             continue
-        try:
-            signature = inspect.signature(original)
-            accepts_dtype = ("dtype" in signature.parameters or any(
-                p.kind == p.VAR_KEYWORD for p in signature.parameters.values()))
-        except (ValueError, TypeError):
-            accepts_dtype = True
+        accepts_dtype = _native_accepts_dtype(original)
         _publish_factory(g, name, functools.partial(
             _constructor_adapter, name, original, accepts_dtype))
 

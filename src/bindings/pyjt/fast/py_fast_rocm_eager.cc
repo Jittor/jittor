@@ -34,7 +34,10 @@ bool active() {
 }
 
 VarHolder* plain(PyObject* value) {
-    if (!is_plain_frontend_var(value) || !GET_INITED_FLAG(VarHolder, 1, value)
+    if (!PyObject_TypeCheck(value, &PyjtVarHolder.ht_type)
+            || !is_canonical_plain_torch_type(Py_TYPE(value), /*allow_param_and_buffer=*/false)
+            || !is_canonical_disabled_torch_function(Py_TYPE(value))
+            || !GET_INITED_FLAG(VarHolder, 1, value)
             || Py_TYPE(value)->tp_getattro != PyObject_GenericGetAttr) return nullptr;
     // Wrapper tensors and special logical layout/ownership markers belong
     // to their Python owners. Do not read Python descriptors on this path.
@@ -53,6 +56,7 @@ VarHolder* plain(PyObject* value) {
             if (attr && attr != Py_None && attr != Py_False) return nullptr;
         }
         if (auto* raw_state = PyDict_GetItem(*dict, state_key); raw_state && raw_state != Py_None) {
+            if (!is_canonical_object_state_type(raw_state)) return nullptr;
             Py_INCREF(value);
             PyObjHolder value_ref(value);
             Py_INCREF(raw_state);
@@ -187,7 +191,10 @@ PyObject* finish(PyObject* x, VarPtr&& result) {
 }
 
 VarHolder* still_plain(PyObject* value, Var* expected) {
-    if (!expected || !is_plain_frontend_var(value) || !GET_INITED_FLAG(VarHolder, 1, value)
+    if (!expected || !PyObject_TypeCheck(value, &PyjtVarHolder.ht_type)
+            || !is_canonical_plain_torch_type(Py_TYPE(value), /*allow_param_and_buffer=*/false)
+            || !is_canonical_disabled_torch_function(Py_TYPE(value))
+            || !GET_INITED_FLAG(VarHolder, 1, value)
             || Py_TYPE(value)->tp_getattro != PyObject_GenericGetAttr) return nullptr;
     static auto* wrapper = PyUnicode_InternFromString("_torch_wrapper_meta");
     static auto* scalar = PyUnicode_InternFromString("_torch_0d");

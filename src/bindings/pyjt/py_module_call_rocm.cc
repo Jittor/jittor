@@ -747,10 +747,16 @@ void bind_rocm_decode_linear(PyObject* functional, PyObject* linear, PyObject* w
 void bind_rocm_torch_conv2d_state(PyObject* state) {
 #ifdef IS_ROCM
     if (!state || state == Py_None) {
+#if PY_VERSION_HEX >= 0x030C0000 && !defined(Py_GIL_DISABLED)
+        reset_owner_checks();
+#endif
         assign_ref(torch_conv2d_state, nullptr);
         return;
     }
     validate_torch_conv2d_state_tuple(state);
+#if PY_VERSION_HEX >= 0x030C0000 && !defined(Py_GIL_DISABLED)
+    reset_owner_checks();
+#endif
     assign_ref(torch_conv2d_state, state);
 #else
     (void)state;

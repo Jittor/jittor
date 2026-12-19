@@ -264,6 +264,7 @@ PyObject* try_rocm_clip_grad_l2(PyObject* grads, PyObject* tensor_type,
             if (!attrs || !*attrs) continue;
             auto* raw_state = PyDict_GetItem(*attrs, object_state_key);
             if (!raw_state || raw_state == Py_None) continue;
+            if (!is_canonical_object_state_type(raw_state)) Py_RETURN_NONE;
             Py_INCREF(raw_state);
             PyObjHolder state_ref;
             state_ref.obj = raw_state;

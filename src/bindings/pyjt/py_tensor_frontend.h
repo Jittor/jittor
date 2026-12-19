@@ -85,11 +85,13 @@ void leave_tensor_frontend_scope(PyObject* token);
 
 // Bind the installed Torch frontend's canonical Tensor/Parameter/Buffer types,
 // canonical disabled `__torch_function__` sentinel & owning module dict, and
-// canonical `TensorObjectState` type. Passing None clears the corresponding slot.
+// canonical `TensorObjectState` type (snapshotting its exact C slot descriptors).
+// Passing None clears the corresponding slot. Returns a 6-tuple of the previous
+// bindings so an install transaction can restore or clear them on rollback.
 // @pyjt(_bind_canonical_torch_frontend)
-void bind_canonical_torch_frontend(PyObject* tensor_type, PyObject* param_type,
-                                   PyObject* buffer_type, PyObject* disabled_tf_fn,
-                                   PyObject* cuda_api_dict, PyObject* object_state_type);
+PyObject* bind_canonical_torch_frontend(PyObject* tensor_type, PyObject* param_type,
+                                        PyObject* buffer_type, PyObject* disabled_tf_fn,
+                                        PyObject* cuda_api_dict, PyObject* object_state_type);
 
 // True only for exact native `jt.Var` or the exact installed canonical Torch
 // `Tensor` (and, when `allow_param_and_buffer` is true, canonical `Parameter`

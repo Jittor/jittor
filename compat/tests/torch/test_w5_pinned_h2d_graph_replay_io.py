@@ -974,21 +974,31 @@ def test_graph_replay_pending_buffer_mutation_applied_once(mode):
 def test_graph_replay_external_pending_empty_slice_write_hits_barrier():
     """Closure-held pending external torch.empty mutated by basic slice assignment hits GraphReplay barrier."""
     ext = torch.empty((4, 8), device="cuda", dtype=torch.float32)
+    if getattr(jt.compiler, "has_rocm", False):
+        assert not ext._mem_ptr_now, "expected ROCm torch.empty destination to start pending"
+    calls = [0]
 
     def fn(v):
+        calls[0] += 1
         ext[:2] = v
         return ext[:2].sum()
 
     rep = jt.graph_replay(fn)
     with torch.no_grad():
         out = rep(torch.ones((2, 8), device="cuda", dtype=torch.float32))
-    assert rep.refused is not None, "expected GraphReplay barrier refusal for external pending slice write"
+    assert calls[0] == 1, f"expected single warm-up execution before refusal, got {calls[0]}"
+    assert rep.stats["captured"] == 0
+    assert rep.refused is not None and "warm-up" in rep.refused and "in-place" in rep.refused, (
+        f"expected warm-up in-place storage-update refusal, got {rep.refused!r}"
+    )
     assert float(out.cpu().item()) == pytest.approx(16.0)
 
 
 def test_empty_like_and_zeros_like_honor_delegate_replacement_and_subclasses(monkeypatch):
-    """empty_like/zeros_like shortcuts respect Tensor subclasses and replaced factory delegates."""
+    """empty_like/zeros_like/ones_like/empty/zeros shortcuts respect subclasses and replaced delegates."""
+    import functools
     from jittor.compat.torch.context import get_install_context
+    from jittor.compat.torch.installers import factories as _factories
 
     dev = "cuda" if _HAS_CUDA else "cpu"
     x = torch.randn((4, 8), device=dev, dtype=torch.float32)
@@ -1024,6 +1034,71 @@ def test_empty_like_and_zeros_like_honor_delegate_replacement_and_subclasses(mon
     assert calls == ["empty_like", "zeros_like"]
     assert tuple(out_e.shape) == (4, 8)
     assert tuple(out_z.shape) == (4, 8)
+
+    # Replacement partials with permissive __eq__ or extra positional args or wrong
+    # accepts_dtype must never be mistaken for stock constructor delegates.
+    eq_calls = []
+
+    class _PermissiveEqCallable:
+        def __init__(self, tag, wrapped):
+            self._tag = tag
+            self._wrapped = wrapped
+
+        def __eq__(self, other):
+            return True
+
+        def __call__(self, *a, **kw):
+            eq_calls.append(self._tag)
+            return self._wrapped(*a, **kw)
+
+    bad_partials = {
+        "zeros_like": functools.partial(
+            _factories._constructor_adapter,
+            "zeros_like",
+            _PermissiveEqCallable("zeros_like_eq", _factories._native_creation.zeros_like),
+            True,
+        ),
+        "ones_like": functools.partial(
+            _factories._constructor_adapter,
+            "ones_like",
+            _PermissiveEqCallable("ones_like_eq", _factories._native_creation.ones_like),
+            False,
+        ),
+        "empty": functools.partial(
+            _factories._constructor_adapter,
+            "empty",
+            _PermissiveEqCallable("empty_eq", _factories._native_creation.empty),
+            True,
+        ),
+        "zeros": functools.partial(
+            _factories._constructor_adapter,
+            "zeros",
+            _PermissiveEqCallable("zeros_eq", _factories._native_creation.zeros),
+            True,
+        ),
+    }
+    monkeypatch.setitem(ctx.state, "factory_implementations", {**impls, **bad_partials})
+    torch.zeros_like(x)
+    torch.ones_like(x)
+    torch.empty((2, 3), device=dev, dtype=torch.float32)
+    torch.zeros((2, 3), device=dev, dtype=torch.float32)
+    assert eq_calls == ["zeros_like_eq", "ones_like_eq", "empty_eq", "zeros_eq"]
+
+    extra_arg_partial = functools.partial(
+        _factories._constructor_adapter,
+        "zeros_like",
+        _factories._native_creation.zeros_like,
+        True,
+        x,
+    )
+    wrong_flag_partial = functools.partial(
+        _factories._constructor_adapter,
+        "zeros_like",
+        _factories._native_creation.zeros_like,
+        False,
+    )
+    assert not _factories._is_stock_constructor_partial("zeros_like", extra_arg_partial)
+    assert not _factories._is_stock_constructor_partial("zeros_like", wrong_flag_partial)
 
 
 @pytest.mark.parametrize("dev", ["cpu", "cuda"])
