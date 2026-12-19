@@ -159,7 +159,7 @@ def test_18520_var_prod_second_derivative_zero_counts(device):
 
 
 @pytest.mark.parametrize("device", _devices())
-def test_18521_linalg_norm_keepdim_dim_none(device):
+def test_linalg_norm_keepdim_dim_none(device):
     with jt.flag_scope(use_cuda=1 if device == "cuda" else 0), _guard(device):
         x1 = _to_device(jt.array([3.0, 4.0], dtype="float32"), device)
         x2 = _to_device(jt.array([[3.0, 0.0], [0.0, 4.0]], dtype="float32"), device)
@@ -176,12 +176,13 @@ def test_18521_linalg_norm_keepdim_dim_none(device):
         assert tuple(n2.shape) == (1, 1)
         assert tuple(n3.shape) == (1, 1, 1)
         assert tuple(n3_l1.shape) == (1, 1, 1)
+        np.testing.assert_allclose(n3.numpy(), [[[math.sqrt(24.)]]], rtol=1e-5)
         np.testing.assert_allclose(n2.numpy(), [[5.0]], rtol=1e-5)
         np.testing.assert_allclose(n3_l1.numpy(), [[[24.0]]], rtol=1e-5)
 
 
 @pytest.mark.parametrize("device", _devices())
-def test_18521_normalize_neg_inf_and_zero_norm(device):
+def test_normalize_neg_inf_and_zero_norm(device):
     with jt.flag_scope(use_cuda=1 if device == "cuda" else 0), _guard(device):
         x_pos = _to_device(jt.array([[2.0, 4.0]], dtype="float32"), device)
         x_neg = _to_device(jt.array([[-3.0, 6.0]], dtype="float32"), device)
@@ -203,7 +204,7 @@ def test_18521_normalize_neg_inf_and_zero_norm(device):
 
 
 @pytest.mark.parametrize("device", _devices())
-def test_18521_pairwise_distance_zero_and_neg_inf(device):
+def test_pairwise_distance_zero_and_neg_inf(device):
     with jt.flag_scope(use_cuda=1 if device == "cuda" else 0), _guard(device):
         a0 = _to_device(jt.array([[1.0, 0.0, -3.0], [0.0, 5.0, 0.0]], dtype="float32"), device)
         b0 = jt.zeros_like(a0)
@@ -211,7 +212,8 @@ def test_18521_pairwise_distance_zero_and_neg_inf(device):
         d0_k = jt.nn.pairwise_distance(a0, b0, p=0.0, eps=0.0, keepdim=True)
         _assert_resident(device, d0)
         np.testing.assert_allclose(d0.numpy(), [2.0, 1.0], rtol=1e-5)
-        assert tuple(d0_k.shape) == (2, 1)
+        _assert_resident(device, d0_k)
+        np.testing.assert_array_equal(d0_k.numpy(), [[2.0], [1.0]])
 
         ai = _to_device(jt.array([[2.0, 4.0], [-3.0, 7.0]], dtype="float32"), device)
         bi = jt.zeros_like(ai)
@@ -221,7 +223,18 @@ def test_18521_pairwise_distance_zero_and_neg_inf(device):
 
 
 @pytest.mark.parametrize("device", _devices())
-def test_18521_cosine_similarity_small_norms_broadcast_strided_and_grad(device):
+def test_cosine_similarity_clamps_each_broadcast_norm(device):
+    with jt.flag_scope(use_cuda=1 if device == "cuda" else 0), _guard(device):
+        x = _to_device(jt.array([[2e-5, 0.]]), device)
+        y = _to_device(jt.array([[-2e-5, 0.], [2e-5, 0.], [5e-9, 0.]]), device)
+        for a, b in ((x, y), (y, x)):
+            sim = jt.nn.cosine_similarity(a, b, dim=1)
+            _assert_resident(device, sim)
+            np.testing.assert_allclose(sim.numpy(), [-1., 1., 0.5], rtol=1e-5)
+
+
+@pytest.mark.parametrize("device", _devices())
+def test_cosine_similarity_small_norms_broadcast_strided_and_grad(device):
     with jt.flag_scope(use_cuda=1 if device == "cuda" else 0), _guard(device):
         # Broadcast path
         a = _to_device(jt.array([[1e-5, 0.0]], dtype="float32"), device).start_grad()
@@ -259,7 +272,7 @@ def test_18521_cosine_similarity_small_norms_broadcast_strided_and_grad(device):
 
 
 @pytest.mark.parametrize("device", _devices())
-def test_18521_var_std_no_hardcoded_floor_and_zero_grad_safe(device):
+def test_var_std_no_hardcoded_floor_and_zero_grad_safe(device):
     with jt.flag_scope(use_cuda=1 if device == "cuda" else 0), _guard(device):
         c = _to_device(jt.array([3.0, 3.0], dtype="float32"), device).start_grad()
         sc = c.std()
@@ -278,3 +291,27 @@ def test_18521_var_std_no_hardcoded_floor_and_zero_grad_safe(device):
         sm = mat.std(dim=1)
         _assert_resident(device, sm)
         np.testing.assert_allclose(sm.numpy(), [0.0, 0.0002 / math.sqrt(2.0)], rtol=1e-5, atol=1e-7)
+
+        grad = jt.grad(sm.sum(), mat)
+        _assert_resident(device, grad)
+        np.testing.assert_allclose(grad.numpy(), np.array([[0., 0.], [-1., 1.]]) / math.sqrt(2.), rtol=1e-5)
+
+
+@pytest.mark.parametrize("device", _devices())
+def test_std_full_reduction_keeps_all_axes(device):
+    with jt.flag_scope(use_cuda=1 if device == "cuda" else 0), _guard(device):
+        x = _to_device(jt.array([[[0., 0.0002]]]), device)
+        for value in (x.std(keepdim=True), jt.std(x, keepdims=True)):
+            _assert_resident(device, value)
+            assert tuple(value.shape) == (1, 1, 1)
+            np.testing.assert_allclose(value.numpy(), 0.0002 / math.sqrt(2.), rtol=1e-5)
+
+
+@pytest.mark.parametrize("device", _devices())
+def test_zero_order_vector_norm_preserves_dtype(device):
+    with jt.flag_scope(use_cuda=1 if device == "cuda" else 0), _guard(device):
+        x = _to_device(jt.array([[0., 2.], [-3., 4.]]).float64(), device)
+        out = jt.linalg.vector_norm(x, ord=0, dim=-1, keepdim=True)
+        _assert_resident(device, out)
+        assert out.dtype == x.dtype
+        np.testing.assert_array_equal(out.numpy(), [[1.], [2.]])

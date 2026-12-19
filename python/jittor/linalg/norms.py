@@ -189,8 +189,8 @@ def vector_norm(x, ord=2, dim=None, keepdim=False):
     :param x: input tensor.
     :param ord: vector order, see above. Default ``2``.
     :param dim (int | tuple[int] | None): axis/axes to reduce; ``None`` flattens.
-    :param keepdim (bool): keep reduced dims as size-1 (ignored when ``dim`` is
-        ``None`` and the whole tensor is flattened).
+    :param keepdim (bool): keep each reduced axis as size 1, including all
+        input axes when ``dim`` is ``None``.
     :return: the requested vector norm.
     """
     import math
@@ -235,7 +235,8 @@ def _vector_norm_reduce(x, ord, dims, keepdim=False):
     elif ord == 1:
         res = absx.sum(dims=ax) if isinstance(ax, list) else absx.sum(dim=ax)
     elif ord == 0:
-        nz = (x != 0).float32()
+        # Count in the real norm dtype, retaining float32 for integer inputs.
+        nz = (x != 0).cast(absx.dtype if absx.dtype.is_float() else "float32")
         res = nz.sum(dims=ax) if isinstance(ax, list) else nz.sum(dim=ax)
     elif ord in (math.inf, float('inf')):
         res = _reduce_axes(absx, ax, reduce='max')

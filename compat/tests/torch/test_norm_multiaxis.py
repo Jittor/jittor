@@ -8,6 +8,33 @@ from _helpers.device_types import instantiate_device_type_tests
 
 
 class TestMultiAxisNorm(cu.JittorTestCase):
+    def test_zero_order_counts_nonzero_entries(self, device):
+        x = torch.tensor([[0., -2., 4.], [0., 0., 3.]], device=device, dtype=torch.float64)
+        for value, expected in (
+            (torch.norm(x, p=0), 3.),
+            (x.norm(p=0, dim=-1), [2., 1.]),
+            (torch.norm(x, p=0, dim=(0, 1), keepdim=True), [[3.]]),
+        ):
+            self.assertIs(value.dtype, x.dtype)
+            self.assertEqual(value.device.type, x.device.type)
+            if value.device.type == "cuda":
+                value.sync()
+                self.assertEqual(value.location(), "device")
+            np.testing.assert_array_equal(value.cpu().numpy(), np.asarray(expected))
+
+    def test_vector_orders_use_original_axes(self, device):
+        data = np.arange(1, 25, dtype="float32").reshape(2, 3, 4)
+        data[0, 0, 0] = -3.
+        x = torch.tensor(data, device=device)
+        for dims in ((-2, -1), (2, -3)):
+            vectors = np.moveaxis(data, dims, (-2, -1))
+            for p in (1, 3, np.inf, -np.inf):
+                with self.subTest(p=p, dims=dims):
+                    expected = np.linalg.norm(vectors.reshape(len(vectors), -1), ord=p, axis=1)
+                    value = x.norm(p=p, dim=dims)
+                    self.assertEqual(value.device.type, x.device.type)
+                    np.testing.assert_allclose(value.cpu().numpy(), expected, rtol=1e-6)
+
     def test_frozen_input_stays_frozen_with_grad_enabled(self, device):
         with torch.enable_grad():
             value = torch.ones((2, 3, 4), device=device, requires_grad=False)
