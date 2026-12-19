@@ -10,4 +10,4 @@
 2. 检查 SDK 下的 `bin/hipcc`、头文件和共享库。遇到 `hipcc is unavailable` 时先检查文件位置与执行权限。
 3. 先用小张量检查输出位置和数值，再测试模型所需的反向传播。依赖 NVIDIA 专用库的扩展需要移植。
 
-多种后端共存时，在导入前设置 `JT_BACKEND=rocm`。确认 `jt.compiler.has_rocm` 为真，且 `jt.get_device_count()` 大于零。创建张量前用 `jt.flags.use_rocm = 1` 启用设备。同步后检查输出张量所在的设备不是 `cpu`。
+多种后端共存时，在导入前设置 `JT_BACKEND=rocm`。确认 `jt.compiler.has_rocm` 为真，且 `jt.get_device_count()` 大于零。创建张量前用 `jt.flags.use_rocm = 1` 启用设备。对输出张量 `y` 调用 `y.sync()`，在用 `item()` 或 `numpy()` 读取数值前检查 `y.location() == "device"`，确认输出已存入设备内存。

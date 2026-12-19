@@ -24,7 +24,7 @@ import jittor as jt
 
 jt.flags.use_cuda = 0
 x = (jt.ones((2, 3)) + 1).sync()
-assert str(x.device) == "cpu"
+assert x.location() == "cpu"
 assert x.sum().item() == 12
 print(jt.__version__, x.device)
 ```
@@ -46,10 +46,10 @@ nvcc --version
 ```python
 import jittor as jt
 
-assert jt.has_cuda and jt.get_device_count() > 0
+assert jt.compiler.is_cuda and jt.get_device_count() > 0
 jt.flags.use_cuda = 1
 x = (jt.ones((2, 3)) + 1).sync()
-assert str(x.device).startswith("cuda")
+assert x.location() == "device"
 assert x.sum().item() == 12
 print(jt.__version__, x.device)
 ```
@@ -61,6 +61,7 @@ print(jt.__version__, x.device)
 | 现象 | 先检查 |
 | --- | --- |
 | 找不到 C++ 编译器 | Linux 安装 g++ 与 OpenMP，macOS 安装 Clang 与 libomp。无管理员权限的 Linux 用户可以使用项目提供的 [jittor-gcc](https://cg.cs.tsinghua.edu.cn/jittor/assets/whl/)。 |
+| `cublas.h not found` 或 `curand.h not found` | 仅有编译器不够。补齐与工具包匹配的 cuBLAS、cuRAND 开发库，或使用上面的 pip 安装选项。 |
 | 能看到 GPU，找不到 nvcc | 安装 CUDA 编译器。仅在有多套工具链时，使用 `JT_BUILD_NVCC_PATH` 指定可执行文件。重启 Python。 |
 | 首次导入较慢 | 等待编译结束。后续进程可复用缓存。磁盘空间不足时再调整 `JITTOR_HOME`。 |
 

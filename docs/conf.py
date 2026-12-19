@@ -123,10 +123,27 @@ def _language_navigation(app, pagename, templatename, context, doctree):
 
     english = pagename.endswith(".en")
     paired = pagename[:-3] if english else pagename + ".en"
-    if paired in app.env.found_docs:
-        context.update(translation=paired, translation_lang="zh" if english else "en",
+    if paired in app.env.found_docs or pagename in {"search", "search.en"}:
+        context.update(translation=context["pathto"](paired), translation_lang="zh" if english else "en",
                        translation_label="中文" if english else "English")
     if english:
+        # Sphinx derives previous / next links only for the primary root.
+        # The paired tables of contents have the same order.
+        for key, neighbor in zip(("prev", "next"), app.builder.relations.get(paired, ())[1:]):
+            if neighbor:
+                target = neighbor + ".en"
+                context[key] = {
+                    "link": app.builder.get_relative_uri(pagename, target),
+                    "title": app.builder.render_partial(app.env.titles[target])["title"],
+                }
+        pathto = context["pathto"]
+
+        def localized_path(path, *args, **kwargs):
+            paths = {"search": "search.en", "searchindex.js": "searchindex.en.js"}
+            return pathto(paths.get(path, path), *args, **kwargs)
+
+        context["pathto"] = localized_path
+
         def english_tree(**options):
             tree = get_nonroot_toctree(app, pagename, "index.en", TocTree(app.env), **options)
             return app.builder.render_partial(tree)["fragment"] if tree else ""
@@ -135,6 +152,73 @@ def _language_navigation(app, pagename, templatename, context, doctree):
         context.update(_=lambda message: message, gettext=lambda message: message)
         context.update(root_doc="index.en", master_doc="index.en", language="en",
                        toctree=english_tree, root_title=app.env.titles["index.en"].astext())
+
+
+def _english_controls(app, pagename, templatename, context, doctree):
+    # sphinx-book-theme installs its own translator after sidebar generation.
+    if not pagename.endswith(".en"):
+        return
+    from sphinx.locale import _
+    from sphinx_book_theme.header_buttons import translation
+
+    # Header buttons and permalink titles have already been translated.
+    labels = ("Source repository", "Source repositories", "Repository", "Open issue",
+              "Open an issue", "Suggest edit", "Download source file", "Print to PDF",
+              "Download this page", "Fullscreen mode")
+    originals = {translation(label): label for label in labels}
+    context["translate"] = lambda text: originals.get(text, text)
+    for button in context.get("header_buttons", ()):
+        if "tooltip" in button:
+            button["tooltip"] = originals.get(button["tooltip"], button["tooltip"])
+    if "body" in context:
+        for suffix in ("definition", "heading", "term", "table", "image", "code", "toctree"):
+            label = "Link to this " + suffix
+            context["body"] = context["body"].replace(
+                'title="{}"'.format(_(label)), 'title="{}"'.format(label)
+            )
+    context["script_files"] = [
+        script for script in context.get("script_files", ())
+        if not str(getattr(script, "filename", script)).endswith("translations.js")
+    ]
+    if pagename == "search.en":
+        # PyData uses this name to avoid loading the search scripts twice.
+        context["pagename"] = "search"
+
+
+def _english_search_page(app):
+    yield "search.en", {}, "search.html"
+
+
+def _english_search_index(app, exception):
+    """Reuse indexed English content and point Python objects at their translations."""
+    if exception or app.builder.name != "html":
+        return
+    from sphinx.search import js_index
+
+    root = Path(app.outdir)
+    data = js_index.loads((root / "searchindex.js").read_text(encoding="utf-8"))
+    documents = {name: i for i, name in enumerate(data["docnames"])}
+    english = {i for name, i in documents.items() if name.endswith(".en")}
+    for entries in data["objects"].values():
+        for entry in entries:
+            entry[0] = documents[data["docnames"][entry[0]] + ".en"]
+    for kind in data["objnames"].values():
+        kind[2] = kind[1]
+    for key in ("terms", "titleterms"):
+        filtered = {}
+        for term, ids in data[key].items():
+            matches = [i for i in (ids if isinstance(ids, list) else [ids]) if i in english]
+            if matches:
+                filtered[term] = matches
+        data[key] = filtered
+    for key in ("alltitles", "indexentries"):
+        filtered = {}
+        for title, rows in data[key].items():
+            matches = [row for row in rows if row[0] in english]
+            if matches:
+                filtered[title] = matches
+        data[key] = filtered
+    (root / "searchindex.en.js").write_text(js_index.dumps(data), encoding="utf-8")
 
 
 def _redirect_mpi(app, exception):
@@ -161,6 +245,9 @@ def setup(app):
 
     app.connect("html-page-context", _language_navigation, priority=200)
     app.connect("source-read", _expand_sphinx_only)
+    app.connect("html-page-context", _english_controls, priority=900)
+    app.connect("html-collect-pages", _english_search_page)
+    app.connect("build-finished", _english_search_index)
     app.connect("build-finished", _redirect_mpi)
     metadata = module.setup(app)
     return metadata

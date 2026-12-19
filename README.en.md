@@ -84,7 +84,7 @@ for step in range(100):
     optimizer.step(loss)
 
 prediction = model(jt.array([[4.0]])).sync()
-assert str(prediction.device) == "cpu"
+assert prediction.location() == "cpu"
 value = prediction.item()
 print(prediction.device, value)
 assert abs(value - 9.0) < 0.1

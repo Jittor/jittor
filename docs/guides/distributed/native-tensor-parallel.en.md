@@ -13,9 +13,9 @@ from jittor import distributed as dist
 from jittor.distributed.tensor_parallel import ColumnParallelLinear, RowParallelLinear
 
 jt.flags.use_cuda = 1
-jt.set_global_seed(42, different_seed_for_mpi=False)
 dist.init_process_group("nccl", init_method="env://")
 try:
+    jt.set_global_seed(42 + dist.get_rank(), different_seed_for_mpi=False)
     up = ColumnParallelLinear(8, 16, gather_output=False)
     down = RowParallelLinear(16, 8, input_is_parallel=True)
     x = jt.ones((4, 8))

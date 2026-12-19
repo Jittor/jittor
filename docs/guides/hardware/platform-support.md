@@ -9,8 +9,8 @@
 | 设备与环境 | 支持程度 | 适用范围与限制 |
 | --- | --- | --- |
 | [CPU](../../getting-started/installation.md) · Linux x86-64 · Python 3.11 | 完全支持 | FP32 张量、自动微分、常用网络层和单机训练，需要 C++ 与 OpenMP。 |
-| [NVIDIA CUDA](../../getting-started/installation.md) · Linux x86-64 · CUDA 12.2 | 完全支持 | 常用张量运算和单卡 FP32 训练。多卡另需 NCCL，低精度依赖 GPU 型号。 |
-| CUDA 13 / Linux ARM64 | 部分支持 | 有工具链选项，迁移前检查驱动、外部扩展和目标算子。 |
+| [NVIDIA CUDA](../../getting-started/installation.md) · GeForce RTX 4090 · Linux x86-64 · CUDA 12.2 | 完全支持 | 常用张量运算和单卡 FP32 训练。多卡另需 NCCL，低精度依赖 GPU 型号。 |
+| 其他未经验证的 NVIDIA 型号、CUDA 13 或 Linux ARM64 | 部分支持 | 在目标 GPU 上核对驱动与工具链，并验证应用所需的算子和扩展。 |
 | [Ascend 910B](ascend-910b.md) · CANN 9 | 部分支持 | 单卡 ACL 算子和部分训练任务。多卡 HCCL、其他型号和精度组合需分别确认。 |
 | [Ascend 310P](ascend-310p.md) / 950PR | 部分支持 | 按型号检查推理、精度和算子。310P 矩阵计算尤其需要注意舍入误差。 |
 | [AMD ROCm](rocm.md) | 部分支持 | 提供 HIP 编译入口。MIOpen 与 RCCL 集成不支持。 |

@@ -184,7 +184,7 @@ LayerNorm layer_norm	对每个样本的指定末尾维度计算均值和方差�
 LayerNorm1d layer_norm1d	对 1 维输入特征执行按指定尾部维度归一化。	Apply layer normalization to 1D features.
 LayerNorm2d layer_norm2d	对 2 维输入特征执行按指定尾部维度归一化。	Apply layer normalization to 2D features.
 LayerNorm3d layer_norm3d	对 3 维输入特征执行按指定尾部维度归一化。	Apply layer normalization to 3D features.
-LazyBatchNorm1d LazyBatchNorm2d LazyBatchNorm3d	首次前向时从输入推断批归一化的通道数。	Infer batch normalization channels on the first forward pass.
+LazyBatchNorm1d LazyBatchNorm2d LazyBatchNorm3d	仅供导入和类型检查，构造时抛出 NotImplementedError。请改用对应的 BatchNorm 并指定 num_features。	Available for imports and type checks only. Construction raises NotImplementedError. Use the corresponding BatchNorm with explicit num_features.
 LazyLinear	首次前向时根据输入末维确定权重宽度。	Infer the linear input width at first use.
 Leaky_relu leaky_relu LeakyReLU	在负半轴保留指定斜率。	Use a specified slope for negative inputs.
 Library	按命名空间管理自定义算子的声明和实现。	Manage custom operator definitions and implementations in a namespace.
@@ -417,7 +417,7 @@ arctan2 atan2	根据两个坐标和所在象限计算弧度角。	Compute the qu
 are_deterministic_algorithms_enabled	查询是否请求使用确定性算法。	Read whether deterministic algorithms were requested.
 arg_reduce	沿一维归约，同时保留选中元素的位置。	Reduce along an axis and retain the selected positions.
 argmax	返回最大值的下标和对应的值，下标在前。	Return indices of maxima followed by their values.
-argmax_pool	找出各池化窗口最大值的位置。	Find the maximum position in each pooling window.
+argmax_pool	返回每个二维池化窗口的最大值。还需要下标时，用 max_pool2d 并设置 return_indices=True。	Return each 2D window’s maximum value. To also get indices, use max_pool2d with return_indices=True.
 argmin	返回最小值的下标和对应的值，下标在前。	Return indices of minima followed by their values.
 argsort	先返回排序下标，再返回排好序的值。	Return sort indices first, then sorted values.
 array tensor	从数值、序列或数组创建张量，指定 dtype 可控制元素精度。	Create a tensor from numbers, sequences or arrays. Supply dtype to select precision.
@@ -429,7 +429,8 @@ as_tensor asarray	转换为张量，在类型与设备允许时复用数据。	C
 asin arcsin	逐元素计算反正弦。	Compute the inverse sine elementwise.
 asinh arcsinh	逐元素计算反双曲正弦。	Compute the inverse hyperbolic sine elementwise.
 assign	用给定张量的结果替换当前变量的值。	Assign another tensor’s result to this variable.
-astype cast to	转换到目标类型或受支持的设备，使用返回值继续计算。	Convert to a requested type or supported device and use the result.
+astype cast	将元素转换为指定的数据类型。	Cast elements to the specified data type.
+to	转换到目标类型或受支持的设备，使用返回值继续计算。	Convert to a requested type or supported device and use the result.
 atan arctan	逐元素计算反正切。	Compute the inverse tangent elementwise.
 atanh arctanh	逐元素计算反双曲正切。	Compute the inverse hyperbolic tangent elementwise.
 atleast_1d	为低维输入补入长度为 1 的维度，使其至少有 1 维。	Add singleton axes as needed to reach at least 1 dimensions.
@@ -617,7 +618,7 @@ element_size	返回每个元素占用的字节数。	Return the size of one elem
 empty	按形状分配张量，读取前先写入所有元素。	Allocate an uninitialized tensor. Write every element before reading.
 empty_cache	请求释放可回收的缓存块，不移除仍在使用的张量。	Request release of unused cache blocks without freeing live tensors.
 empty_like	按参考张量的形状创建张量，内容为未初始化的数据。	Match the input shape and initialize with uninitialized data.
-empty_strided	按指定形状和步幅分配未初始化张量。	Allocate uninitialized storage with explicit sizes and strides.
+empty_strided	按 size 分配未初始化的连续张量。兼容层忽略传入的 stride。	Allocate an uninitialized contiguous tensor of the requested size. The compatibility layer ignores stride.
 enable_grad	在局部范围重新启用梯度记录。	Enable gradient recording within a scope.
 entr	计算熵的逐项贡献 −x log(x)。	Evaluate the entropy contribution −x log(x).
 eq equal	逐元素比较是否相等，返回布尔结果。	Test whether each element is equal to its counterpart.
@@ -722,7 +723,7 @@ get_max_memory_info	获取峰值内存统计。	Read peak memory statistics.
 get_max_memory_treemap	按分配来源组织峰值内存信息。	Group peak memory data by allocation source.
 get_mem_info MemInfo	查询分配器的内存占用情况。	Inspect allocator memory usage.
 get_node_local_rank	读取启动器分配的节点内进程编号。	Read the launcher-provided rank within the node.
-get_num_interop_threads	读取算子之间的并发线程数设置。	Read the inter-op thread count setting.
+get_num_interop_threads	返回系统报告的 CPU 数量，无法检测时返回 1。该值不代表实际并发度。	Return the reported CPU count or 1 if unavailable. This does not measure actual concurrency.
 get_num_threads	读取算子内的线程数设置。	Read the intra-op thread count setting.
 get_parameter	按路径读取参数。	Retrieve a parameter by path.
 get_policy	读取当前求导策略。	Read the current differentiation policy.
@@ -787,6 +788,7 @@ initial_seed get_seed	读取随机数生成器的种子。	Read the generator se
 inner	沿最后一维求内积。	Take inner products along the final axis.
 int16 short	指定或转换为 int16 类型。	Specify or cast to int16.
 int32 int	指定或转换为 int32 类型。	Specify or cast to int32.
+jittor.Var.long	原生接口将元素转换为 int32。需要 64 位整数时使用 int64()。	The native method casts to int32. Use int64() for 64-bit integers.
 int64 long	指定或转换为 int64 类型。	Specify or cast to int64.
 int8 char	指定或转换为 int8 类型。	Specify or cast to int8.
 inv inverse complex_inv	求非奇异方阵的逆。求解方程时优先用 solve。	Invert a nonsingular matrix. Prefer solve for linear systems.
@@ -1197,7 +1199,7 @@ set_growth_factor	设置连续成功后放大损失缩放值的倍率。	Set the
 set_growth_interval	设置放大损失缩放值前需要连续成功的步数。	Set the number of successful steps before scale growth.
 set_input_into_param_group	把输入参数整理为优化器参数组。	Organize inputs into optimizer parameter groups.
 set_lock_fd	指定跨进程文件锁使用的文件描述符。	Set the descriptor for interprocess file locking.
-set_num_interop_threads	设置算子之间的并发线程数设置。	Set the inter-op thread count setting.
+set_num_interop_threads	兼容入口。返回 None，不改变执行线程数。	Compatibility entry point. Returns None without changing the number of execution threads.
 set_num_threads	设置算子内的线程数设置。	Set the intra-op thread count setting.
 set_policy	设置默认求导策略。	Set the differentiation policy.
 set_printoptions	调整张量打印精度和省略规则。	Configure tensor display precision and truncation.

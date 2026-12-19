@@ -75,6 +75,6 @@ mpirun -np 2 python mpi_train.py
 
 ## 换成自己的数据
 
-- 原生 `Dataset` 的 `batch_size` 是全局批量。两张卡、全局批量 32，每个进程处理 16 个样本。每轮调用 `set_epoch(epoch)`，需要等长批次时使用 `drop_last=True`。
+- 原生 `Dataset` 的 `batch_size` 是全局批量。两张卡、全局批量 32，每个进程处理 16 个样本。每轮调用 `set_epoch(epoch)`。`drop_last=True` 会丢弃最后一个不完整的全局批次。如果全局批量不能被进程数整除，每个完整批次也会重复最后一个样本，使各进程分到相同数量的样本。
 - 每个进程执行相同顺序的集合通信。普通日志由进程 0 打印。保存[分片检查点](native-sharded-checkpoint.md)时所有进程都要参与。
 - 当优化器状态占用过多显存时，尝试 [ZeRO-1](native-zero-optimizer.md)。

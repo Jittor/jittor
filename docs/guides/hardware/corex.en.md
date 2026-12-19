@@ -13,4 +13,4 @@ print(info.available, info.reason)
 
 If the result is `False`, check the path and executable permissions. `True` indicates compiler discovery. Before deployment, check device placement, values and the model’s operators on the target hardware, especially custom CUDA extensions.
 
-Before import, select `JT_BACKEND=corex` when several backends coexist. Check `jt.compiler.has_corex` and ensure `jt.get_device_count()` is positive. Enable the device with `jt.flags.use_corex = 1` before creating tensors. After synchronization, check that the output device is not `cpu`.
+Before import, select `JT_BACKEND=corex` when several backends coexist. Check `jt.compiler.has_corex` and ensure `jt.get_device_count()` is positive. Enable the device with `jt.flags.use_corex = 1` before creating tensors. Call `y.sync()` on the output tensor. Before reading its value with `item()` or `numpy()`, check `y.location() == "device"` to confirm that the output is in device memory.

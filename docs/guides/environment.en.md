@@ -6,7 +6,7 @@ Installation and first runs usually require no environment changes. Set only the
 
 | Goal | Setting |
 | --- | --- |
-| Use CPU without CUDA compiler detection | Set `JT_BUILD_NVCC_PATH` to an empty string. Leaving it unset permits autodetection. |
+| Use CPU only | Set `JT_BACKEND=cpu` to skip accelerator backend detection. Setting `JT_BUILD_NVCC_PATH` to an empty string by itself skips only NVIDIA toolchain detection. |
 | Use NVIDIA GPUs | Start with the [CUDA installation check](../getting-started/installation.en.md). Only set `CUDA_VISIBLE_DEVICES` to restrict visible devices. |
 | Relocate caches | Point `JITTOR_HOME` at writable storage. Use `JT_BUILD_CACHE_NAME` to separate build configurations. |
 | Locate asynchronous errors | Temporarily set `JT_SYNC_RUN=1`. Unset it before [timing](../performance/benchmarking.en.md). |
@@ -27,10 +27,10 @@ The output lists registered names, types, declared defaults and legacy aliases. 
 | `JT_BUILD_BLAS_ILP64` | — | Use a CBLAS library with 64-bit integer arguments |
 | `JT_BUILD_BLAS_LIB_PATH` | — | CBLAS library for complex CPU matrix multiplication |
 | `JT_BUILD_CACHE_NAME` | — | Subdirectory for cached build products |
-| `JT_BUILD_CACHE_PATH` | `""` | Compilation cache path |
+| `JT_BUILD_CACHE_PATH` | `""` | Filled with the resolved cache path during the build. Use JITTOR_HOME to change the root or JT_BUILD_CACHE_NAME to change the subdirectory |
 | `JT_BUILD_CC_FLAGS` | `""` | C++ compiler flags |
 | `JT_BUILD_CC_PATH` | `""` | Path to the C++ compiler executable |
-| `JT_BUILD_CC_TYPE` | `""` | C++ compiler family, such as g++ or clang |
+| `JT_BUILD_CC_TYPE` | `""` | Inferred from the compiler path during the build. Select the compiler with JT_BUILD_CC_PATH |
 | `JT_BUILD_CONV_OPT` | — | Build experimental cuDNN convolution support |
 | `JT_BUILD_CUDA_ARCHS` | `{}` | Target CUDA architectures |
 | `JT_BUILD_CUDA_DEBUG` | — | Include device debug information in CUDA builds |
@@ -39,7 +39,7 @@ The output lists registered names, types, declared defaults and legacy aliases. 
 | `JT_BUILD_DEBUG` | — | Build the core with debugging, assertions and no optimization |
 | `JT_BUILD_DISABLE_LOCK` | `0` | Disable file locking. Leave this off with a shared cache |
 | `JT_BUILD_ENABLE_LTO` | — | Use link-time optimization |
-| `JT_BUILD_JITTOR_PATH` | `""` | Framework source location |
+| `JT_BUILD_JITTOR_PATH` | `""` | Filled during the build from the location of the imported Jittor package |
 | `JT_BUILD_KERNEL_FLAGS` | — | Extra flags for JIT kernels only |
 | `JT_BUILD_MKL_INCLUDE_PATH` | — | Local oneDNN header directory |
 | `JT_BUILD_MKL_LIB_PATH` | — | Local oneDNN library path |
@@ -48,7 +48,7 @@ The output lists registered names, types, declared defaults and legacy aliases. 
 | `JT_BUILD_NVCC_FLAGS` | `""` | CUDA compiler flags |
 | `JT_BUILD_NVCC_PATH` | `""` | Path to nvcc. Set explicitly to an empty string to skip CUDA detection |
 | `JT_BUILD_PYTHON_CONFIG_PATH` | — | python3-config used for Python headers |
-| `JT_BUILD_PYTHON_PATH` | `""` | Python interpreter for builds |
+| `JT_BUILD_PYTHON_PATH` | `""` | Filled during the build from the running Python interpreter. Launch the program with the desired interpreter |
 | `JT_BUILD_TIKCC_PATH` | — | Path to the Ascend tikcc compiler |
 | `JT_BUILD_USE_AUTO_DIFF` | — | Record operators for automatic comparison |
 | `JT_BUILD_USE_BLAS` | — | Link CBLAS for complex CPU matrix multiplication |
@@ -152,7 +152,7 @@ The output lists registered names, types, declared defaults and legacy aliases. 
 | `JT_TRACE_VAR_DATA` | `0` | Trace tensor data for debugging |
 | `JT_TRANSPOSE_STORAGE_VIEW` | `0` | Allow transposes to share storage. Writes may affect the original |
 | `JT_TRY_USE_32BIT_INDEX` | `0` | Try 32-bit indexing where it will not overflow |
-| `JT_USE_CUDA` | `0` | 0 selects CPU, 1 tries CUDA, 2 requires CUDA |
+| `JT_USE_CUDA` | `0` | 0 selects CPU. Both 1 and 2 request the compiled accelerator backend. A CPU-only build raises an error. An accelerator build warns and switches to CPU if no device is visible |
 | `JT_USE_CUDA_HOST_ALLOCATOR` | `1` | Use the CUDA host allocator for CPU storage |
 | `JT_USE_CUDA_MANAGED_ALLOCATOR` | `0` | Use managed CUDA memory |
 | `JT_USE_JIT_PCH` | `1` | Use precompiled headers for CPU JIT |

@@ -33,7 +33,7 @@ with tempfile.TemporaryDirectory() as root:
 
 ## Restoring weights versus resuming training
 
-Use this example for inference or fresh training from saved weights. Exact continuation also requires optimizer moments, random generator state and data position. In 2.0.0, `save_training_state` can raise `NotImplementedError` when the native optimizer state fields differ from the expected schema. If you see `native Optimizer state_dict protocol`, keep the original checkpoint. The example above does not restore Adam moments.
+The example saves weights and a step count for inference or for starting a new training run with a fresh Adam optimizer. Exact continuation also requires Adam’s first and second moments, the random generator state and the data position. In 2.0.0, the native Adam optimizer in this example returns state fields that `save_training_state` cannot accept. The call raises `NotImplementedError` with the message `native Optimizer state_dict protocol` before writing a checkpoint. To save the weights and step count at that point, use `checkpoint.save` as shown above.
 
 ## Multiple processes
 

@@ -6,7 +6,7 @@
 
 | 目的 | 选择 |
 | --- | --- |
-| 只用 CPU，跳过 CUDA 编译器探测 | 将 `JT_BUILD_NVCC_PATH` 显式设为空字符串。未设置时会自动探测。 |
+| 只用 CPU | 设置 `JT_BACKEND=cpu` 可跳过加速器后端的自动探测。单独将 `JT_BUILD_NVCC_PATH` 设为空字符串只会跳过 NVIDIA 工具链探测。 |
 | 使用 NVIDIA GPU | 从 [CUDA 安装检查](../getting-started/installation.md) 开始。需要限制可见设备时才设置 `CUDA_VISIBLE_DEVICES`。 |
 | 换缓存位置 | `JITTOR_HOME` 指向可写目录。只需区分不同编译配置时用 `JT_BUILD_CACHE_NAME`。 |
 | 定位异步错误 | 临时设置 `JT_SYNC_RUN=1`，找到错误后取消，再[测量性能](../performance/benchmarking.md)。 |
@@ -27,10 +27,10 @@ python -m jittor_utils.env_manifest --json
 | `JT_BUILD_BLAS_ILP64` | — | 指定 CBLAS 是否使用 64 位整数接口 |
 | `JT_BUILD_BLAS_LIB_PATH` | — | 指定 CPU 复数矩阵乘法使用的 CBLAS 动态库 |
 | `JT_BUILD_CACHE_NAME` | — | 编译缓存子目录名，可隔离不同的构建配置 |
-| `JT_BUILD_CACHE_PATH` | `""` | 编译缓存路径 |
+| `JT_BUILD_CACHE_PATH` | `""` | 构建时自动填入实际缓存路径。用 JITTOR_HOME 更改根目录，或用 JT_BUILD_CACHE_NAME 更改子目录 |
 | `JT_BUILD_CC_FLAGS` | `""` | 传给 C++ 编译器的选项 |
 | `JT_BUILD_CC_PATH` | `""` | 选择 C++ 编译器的可执行文件 |
-| `JT_BUILD_CC_TYPE` | `""` | 指定 C++ 编译器类型，如 g++ 或 clang |
+| `JT_BUILD_CC_TYPE` | `""` | 构建时从编译器路径推断。用 JT_BUILD_CC_PATH 选择编译器 |
 | `JT_BUILD_CONV_OPT` | — | 构建实验性的 cuDNN 卷积实现 |
 | `JT_BUILD_CUDA_ARCHS` | `{}` | 编译 CUDA 内核的目标架构列表 |
 | `JT_BUILD_CUDA_DEBUG` | — | 向 nvcc 添加设备端调试信息，可能明显降低性能 |
@@ -39,7 +39,7 @@ python -m jittor_utils.env_manifest --json
 | `JT_BUILD_DEBUG` | — | 编译带调试信息和断言的核心，关闭优化 |
 | `JT_BUILD_DISABLE_LOCK` | `0` | 关闭编译文件锁。多进程共用缓存时应保持关闭此选项 |
 | `JT_BUILD_ENABLE_LTO` | — | 使用链接期优化构建核心 |
-| `JT_BUILD_JITTOR_PATH` | `""` | 指定框架源文件路径 |
+| `JT_BUILD_JITTOR_PATH` | `""` | 构建时根据已导入的计图包自动填入源码路径 |
 | `JT_BUILD_KERNEL_FLAGS` | — | 仅对即时编译的算子附加编译选项 |
 | `JT_BUILD_MKL_INCLUDE_PATH` | — | 指定 oneDNN 头文件目录 |
 | `JT_BUILD_MKL_LIB_PATH` | — | 指定 oneDNN 动态库路径 |
@@ -48,7 +48,7 @@ python -m jittor_utils.env_manifest --json
 | `JT_BUILD_NVCC_FLAGS` | `""` | 传给 CUDA 编译器的额外选项 |
 | `JT_BUILD_NVCC_PATH` | `""` | nvcc 可执行文件路径。显式置空可跳过 CUDA 工具链探测 |
 | `JT_BUILD_PYTHON_CONFIG_PATH` | — | 用于获取 Python 头文件路径的 python3-config |
-| `JT_BUILD_PYTHON_PATH` | `""` | 构建时使用的 Python 解释器路径 |
+| `JT_BUILD_PYTHON_PATH` | `""` | 构建时根据当前 Python 自动填入。请用目标解释器启动程序 |
 | `JT_BUILD_TIKCC_PATH` | — | 构建昇腾后端使用的 tikcc 编译器路径 |
 | `JT_BUILD_USE_AUTO_DIFF` | — | 为自动对比工具记录每个算子 |
 | `JT_BUILD_USE_BLAS` | — | 为 CPU 复数矩阵乘法链接 CBLAS |
@@ -152,7 +152,7 @@ python -m jittor_utils.env_manifest --json
 | `JT_TRACE_VAR_DATA` | `0` | 调试时跟踪张量数据 |
 | `JT_TRANSPOSE_STORAGE_VIEW` | `0` | 允许转置共享原存储。写入视图可能影响原值 |
 | `JT_TRY_USE_32BIT_INDEX` | `0` | 在不会溢出时尝试使用 32 位下标 |
-| `JT_USE_CUDA` | `0` | 0 使用 CPU，1 尝试 CUDA，2 强制要求 CUDA |
+| `JT_USE_CUDA` | `0` | 0 使用 CPU。1 和 2 均请求已编译的加速器后端。纯 CPU 构建会报错，加速器构建没有可见设备时会发出警告并退回 CPU |
 | `JT_USE_CUDA_HOST_ALLOCATOR` | `1` | 用 CUDA 主机分配器分配 CPU 内存 |
 | `JT_USE_CUDA_MANAGED_ALLOCATOR` | `0` | 使用 CUDA 统一内存分配器 |
 | `JT_USE_JIT_PCH` | `1` | CPU 即时编译时使用预编译头文件 |

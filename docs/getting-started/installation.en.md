@@ -24,7 +24,7 @@ import jittor as jt
 
 jt.flags.use_cuda = 0
 x = (jt.ones((2, 3)) + 1).sync()
-assert str(x.device) == "cpu"
+assert x.location() == "cpu"
 assert x.sum().item() == 12
 print(jt.__version__, x.device)
 ```
@@ -46,10 +46,10 @@ Check that the tensor is on the GPU:
 ```python
 import jittor as jt
 
-assert jt.has_cuda and jt.get_device_count() > 0
+assert jt.compiler.is_cuda and jt.get_device_count() > 0
 jt.flags.use_cuda = 1
 x = (jt.ones((2, 3)) + 1).sync()
-assert str(x.device).startswith("cuda")
+assert x.location() == "device"
 assert x.sum().item() == 12
 print(jt.__version__, x.device)
 ```
@@ -61,6 +61,7 @@ Both examples sum to 12. The GPU example checks the synchronized result on CUDA 
 | Symptom | Check first |
 | --- | --- |
 | Missing C++ compiler | Install g++ and OpenMP on Linux or Clang and libomp on macOS. Linux users without administrator access can use [jittor-gcc](https://cg.cs.tsinghua.edu.cn/jittor/assets/whl/). |
+| `cublas.h not found` or `curand.h not found` | The compiler alone is insufficient. Install the matching cuBLAS and cuRAND development libraries or use the pip extras above. |
 | GPU visible but nvcc missing | Install the CUDA compiler. To select between toolkits, set `JT_BUILD_NVCC_PATH` to the executable and restart Python. |
 | Slow first import | Allow compilation to finish. Subsequent processes can reuse the cache. Change `JITTOR_HOME` if the default disk is full. |
 

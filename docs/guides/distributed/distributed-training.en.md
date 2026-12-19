@@ -75,6 +75,6 @@ mpirun -np 2 python mpi_train.py
 
 ## Use your own dataset
 
-- Native `Dataset.batch_size` is global. A batch of 32 on two GPUs gives each process 16 samples. Call `set_epoch(epoch)` each epoch and use `drop_last=True` for equal full batches.
+- Native `Dataset.batch_size` is global. A batch of 32 on two GPUs gives each process 16 samples. Call `set_epoch(epoch)` each epoch. Set `drop_last=True` to discard an incomplete final global batch. If the global batch size is not divisible by the number of processes, even a full batch repeats its last sample so each process receives the same number of samples.
 - Run collectives in the same order on each rank. Print ordinary logs on rank 0. All ranks must participate when saving [sharded checkpoints](native-sharded-checkpoint.en.md).
 - For large optimizer state, try [ZeRO-1](native-zero-optimizer.en.md).

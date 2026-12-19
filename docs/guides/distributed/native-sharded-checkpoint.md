@@ -33,7 +33,7 @@ with tempfile.TemporaryDirectory() as root:
 
 ## 恢复权重和继续训练的区别
 
-上例适用于推理和从已有权重开始新一轮训练。要精确续跑，还需要优化器动量、随机数状态和数据位置。在 2.0.0 中，`save_training_state` 可能因原生优化器状态字段不匹配而抛出 `NotImplementedError`。遇到 `native Optimizer state_dict protocol` 时，请保留原检查点。上例不会恢复 Adam 的动量。
+上例保存了权重和步数，适用于推理，也可用这些权重和新初始化的 Adam 开始训练。精确续跑还需要 Adam 的一阶和二阶矩、随机数生成器状态以及数据读取位置。在 2.0.0 中，对示例里的原生 Adam 调用 `save_training_state` 时，优化器状态字段与该函数要求的格式不符。它会在写入检查点前抛出带有 `native Optimizer state_dict protocol` 的 `NotImplementedError`。如需保存此时的权重和步数，可调用上例中的 `checkpoint.save`。
 
 ## 多进程训练
 

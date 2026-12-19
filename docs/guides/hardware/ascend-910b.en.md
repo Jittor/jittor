@@ -25,8 +25,8 @@ else:
     jt.flags.use_acl = 1
     with forbid_backend_fallbacks():
         y = jt.ones((2, 3)) + 1
-        jt.sync_all(True)
-        assert str(y.device) != "cpu"
+        y.sync()
+        assert y.location() == "device"
         assert y.sum().item() == 12
         print(y.device)
 ```

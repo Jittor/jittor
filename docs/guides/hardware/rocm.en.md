@@ -10,4 +10,4 @@ Partial support. ROCm uses HIP to compile kernels for AMD GPUs. Install the ROCm
 2. Check `bin/hipcc`, headers and shared libraries under the SDK. For `hipcc is unavailable`, inspect the path and executable permissions first.
 3. Check a small tensor’s device and value before testing model gradients. Extensions using NVIDIA-specific libraries require porting.
 
-Before import, select `JT_BACKEND=rocm` when several backends coexist. Check `jt.compiler.has_rocm` and ensure `jt.get_device_count()` is positive. Enable the device with `jt.flags.use_rocm = 1` before creating tensors. After synchronization, check that the output device is not `cpu`.
+Before import, select `JT_BACKEND=rocm` when several backends coexist. Check `jt.compiler.has_rocm` and ensure `jt.get_device_count()` is positive. Enable the device with `jt.flags.use_rocm = 1` before creating tensors. Call `y.sync()` on the output tensor. Before reading its value with `item()` or `numpy()`, check `y.location() == "device"` to confirm that the output is in device memory.

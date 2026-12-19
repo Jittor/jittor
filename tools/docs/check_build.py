@@ -50,6 +50,15 @@ def _check_navigation(html_root, docs_root):
         if line.startswith(('jittor.', 'torch.')):
             name, _, _, location, _ = line.split(maxsplit=4)
             indexed[name] = location.replace('$', name)
+    search_en = (html_root / 'search.en.html').read_text(encoding='utf-8')
+    if search_en.count('src="searchindex.en.js"') != 1 or 'href="search.html" rel="alternate"' not in search_en:
+        issues.append('English search needs one localized index and a link to Chinese search')
+    from sphinx.search import js_index
+    english_index = js_index.loads((html_root / 'searchindex.en.js').read_text(encoding='utf-8'))
+    english_targets = {
+        prefix + '.' + obj[4]: english_index['docnames'][obj[0]]
+        for prefix, entries in english_index['objects'].items() for obj in entries
+    }
     for page in docs_root.rglob('*.md'):
         relative = page.relative_to(docs_root)
         if any(part.startswith(('_', '.')) for part in relative.parts):
@@ -65,6 +74,11 @@ def _check_navigation(html_root, docs_root):
             issues.append('missing translation link in {}'.format(relative))
         if source.count('search-button-field') != 1:
             issues.append('expected one search button in {}'.format(relative))
+        if english:
+            if 'search.en.html"' not in source or 'searchindex.en.js"' not in source:
+                issues.append('English search missing in {}'.format(relative))
+            if not re.search(r'class="(?:left-prev|right-next)"\s+href="[^"]+\.en\.html"', source):
+                issues.append('missing English previous/next navigation in {}'.format(relative))
         sidebar = re.search(r'<nav class="bd-links\b.*?</nav>', source, re.S)
         links = re.findall(r'href="([^"#]+\.html)"', sidebar.group() if sidebar else '')
         if not links or any(link.endswith('.en.html') != english for link in links):
@@ -80,6 +94,8 @@ def _check_navigation(html_root, docs_root):
         if original != localized or any(n != 1 for n in original.values()):
             issues.append('mismatched or duplicate API anchors in {}'.format(relative))
         for name in original:
+            if english_targets.get(name) != relative.with_suffix('.en').as_posix():
+                issues.append('incorrect English search target for {}'.format(name))
             if indexed.get(name) != relative.with_suffix('.html').as_posix() + '#' + name:
                 issues.append('missing or incorrect search target for {}'.format(name))
         count += len(original)

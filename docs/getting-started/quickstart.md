@@ -22,7 +22,7 @@ for step in range(100):
     optimizer.step(loss)
 
 prediction = model(jt.array([[4.0]])).sync()
-assert str(prediction.device) == "cpu"
+assert prediction.location() == "cpu"
 value = prediction.item()
 print(prediction.device, value)
 assert abs(value - 9.0) < 0.1
@@ -36,7 +36,7 @@ assert abs(value - 9.0) < 0.1
 import jittor as jt
 from jittor import nn
 
-assert jt.has_cuda and jt.get_device_count() > 0
+assert jt.compiler.is_cuda and jt.get_device_count() > 0
 jt.flags.use_cuda = 1
 jt.set_global_seed(0)
 x = jt.array([[0.0], [1.0], [2.0], [3.0]])
@@ -49,7 +49,7 @@ for step in range(100):
     optimizer.step(loss)
 
 prediction = model(jt.array([[4.0]])).sync()
-assert str(prediction.device).startswith("cuda")
+assert prediction.location() == "device"
 value = prediction.item()
 print(prediction.device, value)
 assert abs(value - 9.0) < 0.1
