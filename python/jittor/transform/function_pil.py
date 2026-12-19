@@ -54,7 +54,8 @@ def _get_image_size(img):
 
 def _get_image_num_channels(img):
     if _is_pil_image(img):
-        return 1 if img.mode == 'L' else 3
+        # Palette indices can represent colors despite occupying a single band.
+        return 1 if len(img.getbands()) == 1 and img.mode != 'P' else 3
     raise TypeError(f"Unexpected type {type(img)}")
 
 

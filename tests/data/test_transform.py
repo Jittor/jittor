@@ -949,6 +949,14 @@ class Tester(unittest.TestCase):
         self.assertEqual(gray_np_3.shape, tuple(x_shape[0:2]), 'should be 1 channel')
         np.testing.assert_equal(gray_np, gray_np_3)
 
+    def test_random_gray_single_band_modes(self):
+        img = Image.fromarray(np.arange(24, dtype=np.uint8).reshape(4, 6) * 10)
+        for mode in ('1', 'L', 'I', 'F', 'I;16'):
+            with self.subTest(mode=mode):
+                source = img.convert(mode)
+                result = transform.RandomGray(p=1)(source)
+                np.testing.assert_array_equal(result, source.convert('L'))
+
     def test_RandomPerspective(self):
         img = jt.random((30,40,3))
         result = transform.Compose([
