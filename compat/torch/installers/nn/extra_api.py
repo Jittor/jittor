@@ -366,6 +366,28 @@ def _single_optimizer_grads(opt, frontend, params):
     if any(getattr(cls.grad, "fget", None) is not _grad_get for cls in canonical):
         return None
 
+    # In the usual training loop the optimizer and .grad publish exactly
+    # the same objects in parameter order. In that case shape/device checks
+    # cannot change the result (a rejected slot falls back to .grad).
+    # Compare live identities, never a snapshot from a previous step.
+    if len(opt.param_groups) == 1:
+        group = opt.param_groups[0]
+        slots = group.get("grads")
+        owned = group.get("params")
+        if (type(slots) is list and type(owned) is list
+                and len(slots) == len(owned) == len(params)):
+            from ...optimizer_adam import _grad_slot_protocol_intact
+            from ...tensor_object_state import TensorObjectState
+            if _grad_slot_protocol_intact(frontend):
+                for p, owner, grad in zip(params, owned, slots):
+                    if p is not owner:
+                        break
+                    state = p.__dict__.get("_torch_object_state")
+                    if type(state) is not TensorObjectState or state.grad is not grad:
+                        break
+                else:
+                    return [g for g in slots if g is not None]
+
     # find_grad rebuilds the entire map on each miss so that in-place edits
     # to parameter groups are visible. Take one fresh snapshot here. Never
     # cache negative results across calls.

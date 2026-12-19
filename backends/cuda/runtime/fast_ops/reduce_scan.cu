@@ -2069,25 +2069,18 @@ void cuda_fast_cumprod_bwd(
 // ---- Multi-Tensor L2 Norm & Clip-Scale (P1-1: zero-concat clip_grad_norm_) ----
 namespace {
 
-constexpr int kMtMaxTensors = 64;
+// Keep the by-value launch descriptor below CUDA's 4 KiB argument limit.
+constexpr int kMtMaxTensors = 160;
 constexpr int kMtThreads = 512;
 constexpr int kMtChunkCap = 512;
 
-struct MultiTensorL2Launch {
-    const void* ptr[kMtMaxTensors];
-    int64_t numel[kMtMaxTensors];
-    int first_block[kMtMaxTensors + 1];
-    uint8_t dtype_id[kMtMaxTensors];
-    uint8_t aligned16[kMtMaxTensors];
-    int count;
-};
-
-struct MultiTensorScaleLaunch {
-    void* ptr[kMtMaxTensors];
-    int64_t numel[kMtMaxTensors];
-    int first_block[kMtMaxTensors + 1];
-    uint8_t dtype_id[kMtMaxTensors];
-    uint8_t aligned16[kMtMaxTensors];
+template <typename Ptr, int Capacity>
+struct MultiTensorLaunch {
+    Ptr ptr[Capacity];
+    int64_t numel[Capacity];
+    int first_block[Capacity + 1];
+    uint8_t dtype_id[Capacity];
+    uint8_t aligned16[Capacity];
     int count;
 };
 
@@ -2108,9 +2101,24 @@ __device__ __forceinline__ int mt_find_tensor(const LaunchT& launch, int blk) {
     return lo;
 }
 
-template <typename AccT>
-__global__ __launch_bounds__(kMtThreads) void k_mt_l2_partial(
-    MultiTensorL2Launch launch, AccT* __restrict__ partials
+template <bool Max, typename T>
+__device__ __forceinline__ T mt_combine(T a, T b) {
+    // fmax would discard a single NaN, hiding non-finite gradients.
+    if constexpr (Max) return isnan(a) || a > b ? a : b;
+    return a + b;
+}
+
+template <bool Max, typename T>
+__device__ __forceinline__ T mt_warp_reduce(T v) {
+    #pragma unroll
+    for (int offset = 16; offset; offset >>= 1)
+        v = mt_combine<Max>(v, __shfl_xor_sync(0xffffffffu, v, offset));
+    return v;
+}
+
+template <typename AccT, bool Max, int Capacity>
+__global__ __launch_bounds__(kMtThreads) void k_mt_norm_partial(
+    MultiTensorLaunch<const void*, Capacity> launch, bool l1, AccT* __restrict__ partials
 ) {
     __shared__ AccT s_buf[kMtThreads / 32];
     const int tid = threadIdx.x;
@@ -2128,7 +2136,17 @@ __global__ __launch_bounds__(kMtThreads) void k_mt_l2_partial(
         const void* p = launch.ptr[t];
         const bool al16 = launch.aligned16[t] != 0;
 
-        if (dt == 0) {
+        if (Max || l1) {
+            const int64_t end = base + mt_tile_elems(dt);
+            for (int64_t i = base + tid; i < end && i < n; i += kMtThreads) {
+                AccT v;
+                if (dt == 0) v = load_elem_f32<0>(p, i);
+                else if (dt == 1) v = load_elem_f32<1>(p, i);
+                else if (dt == 2) v = load_elem_f32<2>(p, i);
+                else v = static_cast<const double*>(p)[i];
+                acc = mt_combine<Max>(acc, v < 0 ? -v : v);
+            }
+        } else if (dt == 0) {
             const float* fp = static_cast<const float*>(p);
             if (al16) {
                 const int64_t idx = base + static_cast<int64_t>(tid) * 4;
@@ -2210,26 +2228,18 @@ __global__ __launch_bounds__(kMtThreads) void k_mt_l2_partial(
         }
     }
 
-    if constexpr (sizeof(AccT) == 8) {
-        acc = warp_allsum_f64(acc);
-    } else {
-        acc = warp_allsum_f32(acc);
-    }
+    acc = mt_warp_reduce<Max>(acc);
     if (lane == 0) s_buf[wid] = acc;
     __syncthreads();
     if (wid == 0) {
         AccT v = (lane < (kMtThreads / 32)) ? s_buf[lane] : static_cast<AccT>(0);
-        if constexpr (sizeof(AccT) == 8) {
-            v = warp_allsum_f64(v);
-        } else {
-            v = warp_allsum_f32(v);
-        }
+        v = mt_warp_reduce<Max>(v);
         if (lane == 0) partials[blockIdx.x] = v;
     }
 }
 
-template <typename AccT>
-__global__ __launch_bounds__(256) void k_mt_l2_finalize(
+template <typename AccT, bool Max>
+__global__ __launch_bounds__(256) void k_mt_norm_finalize(
     const AccT* __restrict__ partials, int count, AccT* __restrict__ out, int take_sqrt
 ) {
     __shared__ AccT s_buf[8];
@@ -2238,22 +2248,14 @@ __global__ __launch_bounds__(256) void k_mt_l2_finalize(
     const int wid = tid >> 5;
     AccT acc = static_cast<AccT>(0);
     for (int i = tid; i < count; i += 256) {
-        acc += partials[i];
+        acc = mt_combine<Max>(acc, partials[i]);
     }
-    if constexpr (sizeof(AccT) == 8) {
-        acc = warp_allsum_f64(acc);
-    } else {
-        acc = warp_allsum_f32(acc);
-    }
+    acc = mt_warp_reduce<Max>(acc);
     if (lane == 0) s_buf[wid] = acc;
     __syncthreads();
     if (wid == 0) {
         AccT v = (lane < 8) ? s_buf[lane] : static_cast<AccT>(0);
-        if constexpr (sizeof(AccT) == 8) {
-            v = warp_allsum_f64(v);
-        } else {
-            v = warp_allsum_f32(v);
-        }
+        v = mt_warp_reduce<Max>(v);
         if (lane == 0) {
             if (take_sqrt) {
                 if constexpr (sizeof(AccT) == 8) v = ::sqrt(v);
@@ -2264,8 +2266,9 @@ __global__ __launch_bounds__(256) void k_mt_l2_finalize(
     }
 }
 
+template <int Capacity>
 __global__ __launch_bounds__(kMtThreads) void k_mt_clip_scale(
-    MultiTensorScaleLaunch launch,
+    MultiTensorLaunch<void*, Capacity> launch,
     const void* __restrict__ total_norm_ptr, int norm_dtype_id,
     double max_norm, double eps
 ) {
@@ -2390,27 +2393,18 @@ __global__ __launch_bounds__(kMtThreads) void k_mt_clip_scale(
 
 } // namespace
 
-void cuda_fast_multi_tensor_l2_norm(
-    const void* const* ptrs, const int64_t* numels, const uint8_t* dtype_ids, int count,
-    void* out, void* scratch_partials, int out_is_f64, int take_sqrt
-) {
-    MultiTensorL2Launch launch;
+// Small lists need only a few hundred bytes of kernel arguments. Share
+// the tiling and descriptor construction between reduction and writeback.
+template <int Capacity, typename Ptr, typename Emit>
+static void mt_chunks(Ptr const* ptrs, const int64_t* numels, const uint8_t* dtype_ids,
+                      int count, Emit emit) {
+    MultiTensorLaunch<Ptr, Capacity> launch;
     launch.count = 0;
     int blocks = 0;
-    int total_partials = 0;
-
     auto flush = [&]() {
         if (!launch.count) return;
         launch.first_block[launch.count] = blocks;
-        int grid = std::min(blocks, kMtChunkCap);
-        if (out_is_f64) {
-            k_mt_l2_partial<double><<<grid, kMtThreads, 0, cudaStreamPerThread>>>(
-                launch, static_cast<double*>(scratch_partials) + total_partials);
-        } else {
-            k_mt_l2_partial<float><<<grid, kMtThreads, 0, cudaStreamPerThread>>>(
-                launch, static_cast<float*>(scratch_partials) + total_partials);
-        }
-        total_partials += grid;
+        emit(launch, blocks);
         launch.count = 0;
         blocks = 0;
     };
@@ -2420,7 +2414,7 @@ void cuda_fast_multi_tensor_l2_norm(
         if (n <= 0) continue;
         int64_t tile_e = mt_tile_elems(dtype_ids[i]);
         int64_t need = (n + tile_e - 1) / tile_e;
-        if (launch.count == kMtMaxTensors || static_cast<int64_t>(blocks) + need > (1 << 30)) {
+        if (launch.count == Capacity || static_cast<int64_t>(blocks) + need > (1 << 30)) {
             flush();
         }
         int c = launch.count++;
@@ -2432,16 +2426,46 @@ void cuda_fast_multi_tensor_l2_norm(
         blocks += static_cast<int>(need);
     }
     flush();
+}
 
-    if (out_is_f64) {
-        k_mt_l2_finalize<double><<<1, 256, 0, cudaStreamPerThread>>>(
-            static_cast<const double*>(scratch_partials), total_partials,
-            static_cast<double*>(out), take_sqrt);
-    } else {
-        k_mt_l2_finalize<float><<<1, 256, 0, cudaStreamPerThread>>>(
-            static_cast<const float*>(scratch_partials), total_partials,
-            static_cast<float*>(out), take_sqrt);
-    }
+template <typename Ptr, typename Emit>
+static void mt_dispatch(Ptr const* ptrs, const int64_t* numels, const uint8_t* dtype_ids,
+                        int count, Emit emit) {
+    if (count <= 16) mt_chunks<16>(ptrs, numels, dtype_ids, count, emit);
+    else mt_chunks<kMtMaxTensors>(ptrs, numels, dtype_ids, count, emit);
+}
+
+template <typename T, bool Max>
+static void mt_norm(
+    const void* const* ptrs, const int64_t* numels, const uint8_t* dtype_ids, int count,
+    T* out, T* scratch_partials, int take_sqrt, bool l1
+) {
+    int total_partials = 0;
+    mt_dispatch(ptrs, numels, dtype_ids, count, [&](const auto& launch, int blocks) {
+        int grid = std::min(blocks, kMtChunkCap);
+        k_mt_norm_partial<T, Max><<<grid, kMtThreads, 0, cudaStreamPerThread>>>(
+            launch, l1, scratch_partials + total_partials);
+        total_partials += grid;
+    });
+    k_mt_norm_finalize<T, Max><<<1, 256, 0, cudaStreamPerThread>>>(
+        scratch_partials, total_partials, out, take_sqrt);
+}
+
+void cuda_fast_multi_tensor_norm(
+    const void* const* ptrs, const int64_t* numels, const uint8_t* dtype_ids, int count,
+    void* out, void* scratch_partials, int out_is_f64, int take_sqrt, double order
+) {
+    auto launch = [&](auto* result) {
+        using T = std::remove_pointer_t<decltype(result)>;
+        auto* scratch = static_cast<T*>(scratch_partials);
+        if (order > 2)
+            mt_norm<T, true>(ptrs, numels, dtype_ids, count, result, scratch, 0, false);
+        else
+            mt_norm<T, false>(ptrs, numels, dtype_ids, count, result, scratch,
+                              order == 2 && take_sqrt, order == 1);
+    };
+    if (out_is_f64) launch(static_cast<double*>(out));
+    else launch(static_cast<float*>(out));
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -2449,37 +2473,11 @@ void cuda_fast_multi_tensor_clip_scale(
     void* const* ptrs, const int64_t* numels, const uint8_t* dtype_ids, int count,
     const void* total_norm_ptr, int norm_dtype_id, double max_norm, double eps
 ) {
-    MultiTensorScaleLaunch launch;
-    launch.count = 0;
-    int blocks = 0;
-
-    auto flush = [&]() {
-        if (!launch.count) return;
-        launch.first_block[launch.count] = blocks;
+    mt_dispatch(ptrs, numels, dtype_ids, count, [&](const auto& launch, int blocks) {
         int grid = std::min(blocks, 65535);
         k_mt_clip_scale<<<grid, kMtThreads, 0, cudaStreamPerThread>>>(
             launch, total_norm_ptr, norm_dtype_id, max_norm, eps);
-        launch.count = 0;
-        blocks = 0;
-    };
-
-    for (int i = 0; i < count; ++i) {
-        int64_t n = numels[i];
-        if (n <= 0) continue;
-        int64_t tile_e = mt_tile_elems(dtype_ids[i]);
-        int64_t need = (n + tile_e - 1) / tile_e;
-        if (launch.count == kMtMaxTensors || static_cast<int64_t>(blocks) + need > (1 << 30)) {
-            flush();
-        }
-        int c = launch.count++;
-        launch.ptr[c] = ptrs[i];
-        launch.numel[c] = n;
-        launch.dtype_id[c] = dtype_ids[i];
-        launch.aligned16[c] = is_aligned16(ptrs[i]) ? 1 : 0;
-        launch.first_block[c] = blocks;
-        blocks += static_cast<int>(need);
-    }
-    flush();
+    });
     checkCudaErrors(cudaGetLastError());
 }
 
