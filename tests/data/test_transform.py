@@ -77,6 +77,29 @@ class Tester(unittest.TestCase):
         self.assertGreaterEqual(sum2, sum1,
                            f"height: {height} width: {width} oheight: {oheight} owdith: {owidth}")
 
+    def test_center_crop_odd_offsets_and_padding(self):
+        pixels = np.arange(6 * 12, dtype=np.uint8).reshape(6, 12)
+        img = Image.fromarray(pixels)
+        cases = (
+            ((3, 5), pixels[2:5, 4:9]),
+            ((9, 5), np.pad(pixels[:, 4:9], ((1, 2), (0, 0)))),
+            ((3, 15), np.pad(pixels[2:5], ((0, 0), (1, 2)))),
+        )
+        for size, expected in cases:
+            with self.subTest(size=size):
+                np.testing.assert_array_equal(transform.CenterCrop(size)(img), expected)
+                np.testing.assert_array_equal(transform.center_crop(img, size), expected)
+
+    def test_random_resized_crop_output_size(self):
+        img = Image.fromarray(np.arange(6 * 12, dtype=np.uint8).reshape(6, 12))
+        for cls in (transform.RandomCropAndResize, transform.RandomResizedCrop):
+            for size, pil_size in ((4, (4, 4)), ((4,), (4, 4)), ([4], (4, 4)),
+                                   ((4, 7), (7, 4)), ([4, 7], (7, 4))):
+                with self.subTest(transform=cls.__name__, size=size):
+                    # Force the crop to cover the whole non-square image.
+                    op = cls(size, scale=(1, 1), ratio=(2, 2), interpolation=Image.NEAREST)
+                    np.testing.assert_array_equal(op(img), img.resize(pil_size, Image.NEAREST))
+
     def test_resize(self):
         height = random.randint(24, 32) * 2
         width = random.randint(24, 32) * 2

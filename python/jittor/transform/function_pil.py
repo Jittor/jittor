@@ -444,6 +444,14 @@ def resized_crop(img, top, left, height, width, size, interpolation=Image.BILINE
     img = resize(img, size, interpolation)
     return img
 
+
+def _center_crop_offset(image_size, crop_size):
+    if crop_size > image_size:
+        # PIL pads out-of-bounds crops. Put the extra pixel on the bottom or right.
+        return -((crop_size - image_size) // 2)
+    return round((image_size - crop_size) / 2)
+
+
 def center_crop(img, output_size):
     """Crop the given PIL Image and resize it to desired size.
 
@@ -464,8 +472,8 @@ def center_crop(img, output_size):
         raise ValueError("If size is a sequence, it should have 2 values")
     image_width, image_height = _get_image_size(img)
     crop_height, crop_width = output_size
-    crop_top = int(round((image_height - crop_height) / 2.))
-    crop_left = int(round((image_width - crop_width) / 2.))
+    crop_top = _center_crop_offset(image_height, crop_height)
+    crop_left = _center_crop_offset(image_width, crop_width)
     return crop(img, crop_top, crop_left, crop_height, crop_width)
 
 def five_crop(img, size):
