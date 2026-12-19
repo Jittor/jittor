@@ -9,9 +9,6 @@ self-consistency.
 Notes on jittor's representation (verified against the source):
   * ``torch.fft.fft/ifft/fft2/ifft2/fftn/ifftn/rfft`` return a native-complex Var;
     read parts via ``.real`` / ``.imag``. ``torch.fft.irfft`` returns a real Var.
-  * The DFT is computed via matmul with cos/sin matrices (O(N^2), autograd-able,
-    dual-backend), so results are float32-accurate but not bit-exact to numpy's FFTW;
-    tolerances are set accordingly.
   * jittor has no 0-d scalar Var: a scalar-output einsum (e.g. ``ii->``) yields shape
     ``[1]`` rather than numpy's ``()``. Those are compared via ``.item()``.
 
@@ -121,6 +118,19 @@ class TestRFFT(Base):
             self.assertEqual(tuple(r.real.shape), ref.shape, f"rfft shape {dev}")
             self.acplx(r, ref, msg=f"rfft {dev}")
         both_devices(body)
+
+    def test_real_audio_length_zero_padding(self):
+        # Zero-padding a short signal must not allocate a square transform matrix.
+        from unittest.mock import patch
+
+        with patch.object(jt.fft, "_dft_mats", side_effect=AssertionError("dense DFT")):
+            for device, _ in _DEVICES:
+                x = torch.tensor([1., -1.], dtype=torch.float64, device=device)
+                y = torch.fft.rfft(x, n=131072)
+                self.assertEqual(y.dtype, torch.complex128)
+                self.assertEqual(tuple(y.shape), (65537,))
+                actual = torch.fft.irfft(y).cpu().numpy()
+                self.ac(actual, np.pad([1., -1.], (0, 131070)), atol=1e-12, rtol=0)
 
     def test_irfft_roundtrip(self):
         x = self.x

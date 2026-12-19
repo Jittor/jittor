@@ -86,7 +86,7 @@ def test_fft_cache_uses_tensor_device_and_reuses_matrices():
         second = fft._dft_mats(4, False, x)
         assert first is second
         context = dispatch_context(x)
-        assert (4, False, context.backend, context.device_id) in fft._dft_mat_cache
+        assert (4, False, "float32", context.backend, context.device_id) in fft._dft_mat_cache
         actual = fft.fft(x)
         np.testing.assert_allclose(actual.real.numpy(), np.fft.fft([1, 2, 3, 4]).real,
                                    atol=1e-5)
