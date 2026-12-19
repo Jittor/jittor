@@ -660,7 +660,6 @@ bool hccl_ddp_all_reduce_buckets(vector<VarHolder*> flat_grads, vector<int> buck
 
     for (Var* v : all_vars) {
         v->note_storage_mutation();
-        acl_weight_nz_cache_invalidate(dev_id, v->mem_ptr, static_cast<size_t>(v->size));
     }
     if (runtime_device_state().sync_run) {
         ACLCHECK(aclrtSynchronizeStream(aclstream));

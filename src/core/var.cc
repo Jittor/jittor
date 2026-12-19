@@ -169,11 +169,6 @@ void share_group_unlink_locked(Var* v) {
 void free_var(Var* v) {
     if (PREDICT_BRANCH_NOT_TAKEN((bool)_var_free_hook)) _var_free_hook(v);
     Var::number_of_lived_vars.fetch_sub(1, std::memory_order_relaxed);
-    if (v->allocator && v->allocator->is_cuda() && v->mem_ptr) {
-        const int64 span = v->storage_span_bytes();
-        notify_device_storage_invalidated(
-            v->allocator->device(), v->mem_ptr, span > 0 ? static_cast<size_t>(span) : 0u);
-    }
     if (PREDICT_BRANCH_NOT_TAKEN(atomic_load_acquire_ptr(&v->share_next) != nullptr))
         share_group_unlink(v);
     if (save_mem)
@@ -191,30 +186,11 @@ void free_var(Var* v) {
 }
 
 vector<Var*>* batch_released_vars = nullptr;
-std::atomic<DeviceStorageInvalidateHook> device_storage_invalidate_hook{nullptr};
-std::atomic<DeviceStorageGcHook> device_storage_gc_hook{nullptr};
-
-void notify_var_storage_mutated_slow(const Var* v) {
-    if (!v) return;
-    Allocator* alloc = v->allocator;
-    void* ptr = v->mem_ptr;
-    if (alloc && alloc->is_cuda() && ptr) {
-        const int64 span = v->storage_span_bytes();
-        notify_device_storage_invalidated(
-            alloc->device(), ptr, span > 0 ? static_cast<size_t>(span) : 0u);
-    }
-}
-
 void free_var_mem(Var* v) {
     // See var.h. The executor asks "did this var's storage go while my batch
     // was running", and the only place that can answer is here.
     if (PREDICT_BRANCH_NOT_TAKEN(batch_released_vars != nullptr))
         batch_released_vars->push_back(v);
-    if (v->allocator && v->allocator->is_cuda() && v->mem_ptr) {
-        const int64 span = v->storage_span_bytes();
-        notify_device_storage_invalidated(
-            v->allocator->device(), v->mem_ptr, span > 0 ? static_cast<size_t>(span) : 0u);
-    }
     if (PREDICT_BRANCH_NOT_TAKEN(atomic_load_acquire_ptr(&v->share_next) != nullptr))
         share_group_unlink(v);
     if (save_mem)

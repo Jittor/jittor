@@ -1,4 +1,4 @@
-"""Regression contracts for ACL native fast paths, NZ weight cache, and AscendC kernels."""
+"""Regression contracts for ACL native fast paths, linear weight coherency, and AscendC kernels."""
 
 import gc
 
@@ -112,9 +112,8 @@ def test_nz_cache_coherency_data_swap_slice_mutation_and_gc():
         y2.sync(True, False)
         np.testing.assert_allclose(y2.numpy(), x_np @ w2_np.T, rtol=1e-3, atol=2e-3)
 
-        # (c) Captured graph using an NZ weight must drop the stale device graph via
-        # graph_external_cache_invalidation_gen and re-record when the weight's HBM
-        # buffer is mutated in place at the same address (without moving mem_ptr).
+        # (c) Captured graph reading a weight directly from its HBM buffer stays
+        # natively coherent when the weight is mutated in place at the same address.
         ext_weight = [w]
 
         class ClosureLinear(jt.Module):
@@ -139,14 +138,6 @@ def test_nz_cache_coherency_data_swap_slice_mutation_and_gc():
             yr2 = replay(x)
             yr2.sync(True, False)
             np.testing.assert_allclose(yr2.numpy(), x_np @ w2_mut_np.T, rtol=1e-3, atol=2e-3)
-            # Stale device graph must be dropped rather than replayed with stale NZ weights.
-            assert replay.stats["graph"] == graph_before
-            assert not replay._cuda_graph
-            # Subsequent calls must re-record a fresh device graph with the updated weight.
-            for _ in range(4):
-                yr3 = replay(x)
-                yr3.sync(True, False)
-                np.testing.assert_allclose(yr3.numpy(), x_np @ w2_mut_np.T, rtol=1e-3, atol=2e-3)
             assert replay.stats["graph"] > graph_before
         finally:
             replay.invalidate()
@@ -259,8 +250,7 @@ def test_mapped_matmul_grad_check_graph_and_version_checks():
 @pytest.mark.parametrize("bg_val", [-5.0, 0.0, 5.0, float("-inf"), float("inf")])
 def test_ascendc_maxpool2x2_nan_propagation_and_return_indices(bg_val):
     """2x2 MaxPool2d must propagate NaN in all 4 window slots (train & no_grad) and return int64 indices."""
-    # Shape [16, 64, 8, 8] has NC=1024 >= 1024, HW=64 <= 512, W%8==0, H%2==0 so BOTH
-    # no_grad (write_idx==0) and training (write_idx==1) execute jt_maxpool2x2_fwd_kernel.
+    # Cover both no_grad and training paths on a 2x2 stride-2 MaxPool2d window.
     base = np.full((16, 64, 8, 8), bg_val, dtype=np.float32)
     # Place NaN in tl (c=0), tr (c=1), bl (c=2), br (c=3) of output window (0, 0).
     base[0, 0, 0, 0] = np.nan
@@ -337,8 +327,6 @@ def test_acl_fast_paths_hooks_dispatch_alias_and_edge_cases():
         base = jt.array(rng.randn(4, 8).astype(np.float32))
         base.requires_grad_(True)
         view = base.reshape(4, 8)
-        # Populated autograd_alias forces the C++ fast path to decline so VarHolder::grad_input() runs.
-        assert jt.core._acl_fast_relu(view) is None
         act = nn.relu(view)
         loss_v = act.sum()
         g_base = jt.grad(loss_v, base)
@@ -352,7 +340,6 @@ def test_acl_fast_paths_hooks_dispatch_alias_and_edge_cases():
         with jt.no_grad():
             stale_view = z.reshape(4, 8)
         z[0:1] = jt.ones((1, 8), dtype="float32")
-        assert jt.core._acl_fast_relu(stale_view) is None
         with pytest.raises(RuntimeError):
             nn.relu(stale_view)
 
@@ -374,9 +361,8 @@ def test_acl_fast_paths_hooks_dispatch_alias_and_edge_cases():
         bad_conv = jt.core.ops.mapped_conv2d(x_small, w_small, [], [2, 2], [0, 0], [1, 1], 1, False)
         bad_conv.sync(True, False)
 
-    # 6. Zero-spatial MaxPool2d with padding=1 must decline & raise cleanly (no null-pointer launch).
+    # 6. Zero-spatial MaxPool2d with padding=1 must raise cleanly (no null-pointer launch).
     x_empty = jt.zeros((1, 3, 0, 4), dtype="float32")
-    assert jt.core._acl_fast_max_pool2d(x_empty, 2, 2, 1, False, False) is None
     with pytest.raises((RuntimeError, ValueError, jt.JittorShapeError)):
         bad_pool = jt.core.ops.mapped_max_pool2d(
             x_empty, [2, 2], [2, 2], [1, 1], [1, 1], False, False

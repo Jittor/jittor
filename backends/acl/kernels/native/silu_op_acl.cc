@@ -137,31 +137,25 @@ namespace jittor
         };
     }
 
-    MishOpRunner::MishOpRunner() : BaseOpRunner("Mish") {}
-    void MishOpRunner::executeOp(AclOpRegistry::const_iterator &it)
-    {
-        (void)it;
-        ret = aclnnMishGetWorkspaceSize(inputTensors[0], outputTensors[0], &workspaceSize, &executor);
-        launch(ret, aclnnMish, true);
+#define JT_ACL_DEF_ACT_1I1O(Cls, Name, WsFn, LaunchFn) \
+    Cls::Cls() : BaseOpRunner(Name) {} \
+    void Cls::executeOp(AclOpRegistry::const_iterator &it) { \
+        (void)it; \
+        ret = WsFn(inputTensors[0], outputTensors[0], &workspaceSize, &executor); \
+        launch(ret, LaunchFn, true); \
     }
 
-    MishBackwardOpRunner::MishBackwardOpRunner() : BaseOpRunner("MishBackward") {}
-    void MishBackwardOpRunner::executeOp(AclOpRegistry::const_iterator &it)
-    {
-        (void)it;
-        ret = aclnnMishBackwardGetWorkspaceSize(
-            inputTensors[0], inputTensors[1], outputTensors[0], &workspaceSize, &executor);
-        launch(ret, aclnnMishBackward, true);
+#define JT_ACL_DEF_ACT_2I1O(Cls, Name, WsFn, LaunchFn) \
+    Cls::Cls() : BaseOpRunner(Name) {} \
+    void Cls::executeOp(AclOpRegistry::const_iterator &it) { \
+        (void)it; \
+        ret = WsFn(inputTensors[0], inputTensors[1], outputTensors[0], &workspaceSize, &executor); \
+        launch(ret, LaunchFn, true); \
     }
 
-    LogSigmoidOpRunner::LogSigmoidOpRunner() : BaseOpRunner("LogSigmoid") {}
-    void LogSigmoidOpRunner::executeOp(AclOpRegistry::const_iterator &it)
-    {
-        (void)it;
-        ret = aclnnLogSigmoidGetWorkspaceSize(
-            inputTensors[0], outputTensors[0], &workspaceSize, &executor);
-        launch(ret, aclnnLogSigmoid, true);
-    }
+    JT_ACL_DEF_ACT_1I1O(MishOpRunner, "Mish", aclnnMishGetWorkspaceSize, aclnnMish)
+    JT_ACL_DEF_ACT_2I1O(MishBackwardOpRunner, "MishBackward", aclnnMishBackwardGetWorkspaceSize, aclnnMishBackward)
+    JT_ACL_DEF_ACT_1I1O(LogSigmoidOpRunner, "LogSigmoid", aclnnLogSigmoidGetWorkspaceSize, aclnnLogSigmoid)
 
     LogSigmoidForwardOpRunner::LogSigmoidForwardOpRunner() : BaseOpRunner("LogSigmoidForward") {}
     void LogSigmoidForwardOpRunner::executeOp(AclOpRegistry::const_iterator &it)
@@ -208,22 +202,8 @@ namespace jittor
         launch(ret, aclnnSoftplusBackward, true);
     }
 
-    SeluOpRunner::SeluOpRunner() : BaseOpRunner("Selu") {}
-    void SeluOpRunner::executeOp(AclOpRegistry::const_iterator &it)
-    {
-        (void)it;
-        ret = aclnnSeluGetWorkspaceSize(inputTensors[0], outputTensors[0], &workspaceSize, &executor);
-        launch(ret, aclnnSelu, true);
-    }
-
-    SeluBackwardOpRunner::SeluBackwardOpRunner() : BaseOpRunner("SeluBackward") {}
-    void SeluBackwardOpRunner::executeOp(AclOpRegistry::const_iterator &it)
-    {
-        (void)it;
-        ret = aclnnSeluBackwardGetWorkspaceSize(
-            inputTensors[0], inputTensors[1], outputTensors[0], &workspaceSize, &executor);
-        launch(ret, aclnnSeluBackward, true);
-    }
+    JT_ACL_DEF_ACT_1I1O(SeluOpRunner, "Selu", aclnnSeluGetWorkspaceSize, aclnnSelu)
+    JT_ACL_DEF_ACT_2I1O(SeluBackwardOpRunner, "SeluBackward", aclnnSeluBackwardGetWorkspaceSize, aclnnSeluBackward)
 
     EluOpRunner::EluOpRunner() : BaseOpRunner("Elu") {}
     void EluOpRunner::executeOp(AclOpRegistry::const_iterator &it)
@@ -267,50 +247,11 @@ namespace jittor
         launch(ret, aclnnCelu, true);
     }
 
-    HardswishOpRunner::HardswishOpRunner() : BaseOpRunner("Hardswish") {}
-    void HardswishOpRunner::executeOp(AclOpRegistry::const_iterator &it)
-    {
-        (void)it;
-        ret = aclnnHardswishGetWorkspaceSize(
-            inputTensors[0], outputTensors[0], &workspaceSize, &executor);
-        launch(ret, aclnnHardswish, true);
-    }
-
-    HardswishBackwardOpRunner::HardswishBackwardOpRunner() : BaseOpRunner("HardswishBackward") {}
-    void HardswishBackwardOpRunner::executeOp(AclOpRegistry::const_iterator &it)
-    {
-        (void)it;
-        ret = aclnnHardswishBackwardGetWorkspaceSize(
-            inputTensors[0], inputTensors[1], outputTensors[0], &workspaceSize, &executor);
-        launch(ret, aclnnHardswishBackward, true);
-    }
-
-    HardsigmoidOpRunner::HardsigmoidOpRunner() : BaseOpRunner("Hardsigmoid") {}
-    void HardsigmoidOpRunner::executeOp(AclOpRegistry::const_iterator &it)
-    {
-        (void)it;
-        ret = aclnnHardsigmoidGetWorkspaceSize(
-            inputTensors[0], outputTensors[0], &workspaceSize, &executor);
-        launch(ret, aclnnHardsigmoid, true);
-    }
-
-    HardsigmoidBackwardOpRunner::HardsigmoidBackwardOpRunner() : BaseOpRunner("HardsigmoidBackward") {}
-    void HardsigmoidBackwardOpRunner::executeOp(AclOpRegistry::const_iterator &it)
-    {
-        (void)it;
-        ret = aclnnHardsigmoidBackwardGetWorkspaceSize(
-            inputTensors[0], inputTensors[1], outputTensors[0], &workspaceSize, &executor);
-        launch(ret, aclnnHardsigmoidBackward, true);
-    }
-
-    PreluOpRunner::PreluOpRunner() : BaseOpRunner("Prelu") {}
-    void PreluOpRunner::executeOp(AclOpRegistry::const_iterator &it)
-    {
-        (void)it;
-        ret = aclnnPreluGetWorkspaceSize(
-            inputTensors[0], inputTensors[1], outputTensors[0], &workspaceSize, &executor);
-        launch(ret, aclnnPrelu, true);
-    }
+    JT_ACL_DEF_ACT_1I1O(HardswishOpRunner, "Hardswish", aclnnHardswishGetWorkspaceSize, aclnnHardswish)
+    JT_ACL_DEF_ACT_2I1O(HardswishBackwardOpRunner, "HardswishBackward", aclnnHardswishBackwardGetWorkspaceSize, aclnnHardswishBackward)
+    JT_ACL_DEF_ACT_1I1O(HardsigmoidOpRunner, "Hardsigmoid", aclnnHardsigmoidGetWorkspaceSize, aclnnHardsigmoid)
+    JT_ACL_DEF_ACT_2I1O(HardsigmoidBackwardOpRunner, "HardsigmoidBackward", aclnnHardsigmoidBackwardGetWorkspaceSize, aclnnHardsigmoidBackward)
+    JT_ACL_DEF_ACT_2I1O(PreluOpRunner, "Prelu", aclnnPreluGetWorkspaceSize, aclnnPrelu)
 
     PreluBackwardOpRunner::PreluBackwardOpRunner() : BaseOpRunner("PreluBackward") {}
     void PreluBackwardOpRunner::executeOp(AclOpRegistry::const_iterator &it)
@@ -344,4 +285,6 @@ namespace jittor
         launch(ret, aclnnGluBackward, true);
     }
 
+#undef JT_ACL_DEF_ACT_1I1O
+#undef JT_ACL_DEF_ACT_2I1O
 }

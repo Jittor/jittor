@@ -617,9 +617,6 @@ UNPROBED_REASONS = {
     "mapped_layer_norm": "declared for the accelerator only "
                          "(`backend_mask = OpBackendAccelerator`) and executed by "
                          "the ACL backend's own op table; no ACL device here",
-    "mapped_add_layer_norm": "declared for the accelerator only "
-                             "(`backend_mask = OpBackendAccelerator`) and executed by "
-                             "the ACL backend's own op table; no ACL device here",
     "mapped_layer_norm_bwd": "declared for the accelerator only "
                              "(`backend_mask = OpBackendAccelerator`) and executed by "
                              "the ACL backend's own op table; no ACL device here",

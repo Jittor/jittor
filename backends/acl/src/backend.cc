@@ -25,8 +25,6 @@
 namespace jittor {
 
 EXTERN_LIB void init_acl_ops();
-bool acl_weight_nz_cache_gc();
-void acl_weight_nz_cache_clear() noexcept;
 void acl_eager_adamw_clear() noexcept;
 void acl_binary_scalar_pool_clear() noexcept;
 
@@ -621,8 +619,6 @@ void copy_async(void* destination, Device destination_device, const void* source
         check_acl(aclrtMemcpyAsync(destination, size, source, size, kind,
                                    static_cast<aclrtStream>(stream.handle)), "aclrtMemcpyAsync");
     });
-    if (destination_device.backend == BackendId::Acl)
-        notify_device_storage_invalidated(destination_device.index, destination, size);
 }
 
 void copy(void* destination, Device destination_device, const void* source,
@@ -813,13 +809,7 @@ public:
     }
     void* alloc(size_t size, size_t& allocation) override {
         allocation = size;
-        try {
-            return allocate_memory(device_, kind_, size);
-        } catch (const DeviceOutOfMemoryError&) {
-            if (kind_ != BackendMemoryKind::Pinned && acl_weight_nz_cache_gc())
-                return allocate_memory(device_, kind_, size);
-            throw;
-        }
+        return allocate_memory(device_, kind_, size);
     }
     void free(void* pointer, size_t size, const size_t&) override {
         free_memory(device_, kind_, pointer);
@@ -1041,10 +1031,8 @@ void shutdown_acl_backend() noexcept {
     owner->drained = true;
     release_all_acl_workspaces();
     release_all_acl_foreach_coefficients();
-    acl_weight_nz_cache_clear();
     acl_eager_adamw_clear();
     acl_binary_scalar_pool_clear();
-    acl_eager_ops_scratch_clear();
     for (const auto& stream : owner->streams) {
         report_acl(aclrtSetDevice(stream.second.device), "select ACL unsubscribe device");
         if (stream.second.subscribed)

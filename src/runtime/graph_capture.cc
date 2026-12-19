@@ -44,8 +44,6 @@ struct GraphLeaves {
     vector<void*> addresses;
 };
 static std::unordered_map<int64, GraphLeaves> leaves_by_graph;
-static std::unordered_map<int64, uint64> external_cache_gen_by_graph;
-static uint64 recording_external_cache_gen = 0;
 
 
 // Host work is never silently frozen. A closed CPU/H2D prefix, or an admitted
@@ -441,10 +439,6 @@ void graph_bind_leaves(int64 graph, const vector<VarHolder*>& roots) {
 }
 
 bool graph_leaves_moved(int64 graph) {
-    auto ext_it = external_cache_gen_by_graph.find(graph);
-    if (ext_it != external_cache_gen_by_graph.end()
-            && ext_it->second != graph_external_cache_invalidation_gen.load(std::memory_order_acquire))
-        return true;
     auto found = leaves_by_graph.find(graph);
     if (found == leaves_by_graph.end()) return false;
     auto& leaves = found->second;
@@ -455,8 +449,6 @@ bool graph_leaves_moved(int64 graph) {
 
 bool graph_capture_recording = false;
 bool graph_capture_saw_host_work = false;
-std::atomic<uint64> graph_external_cache_invalidation_gen{0};
-bool graph_capture_used_external_cache = false;
 
 static string graph_capture_refusal_reason;
 static bool graph_capture_refusal_retryable = false;
@@ -518,9 +510,6 @@ bool graph_capture_begin() {
     begin_capture_hold();
     graph_capture_recording = true;
     graph_capture_saw_host_work = false;
-    graph_capture_used_external_cache = false;
-    recording_external_cache_gen =
-        graph_external_cache_invalidation_gen.load(std::memory_order_acquire);
     graph_capture_refusal_reason.clear();
     graph_capture_refusal_retryable = false;
     return true;
@@ -579,14 +568,11 @@ int64 graph_capture_end() {
     if (graph) {
         graph_pool_capture_complete(graph, held);
         held_by_graph[graph] = std::move(held);
-        if (graph_capture_used_external_cache)
-            external_cache_gen_by_graph[graph] = recording_external_cache_gen;
         if (recording_host_prefix)
             host_prefix_by_graph[graph] = std::move(recording_host_prefix);
     } else {
         recording_host_prefix.reset();
     }
-    graph_capture_used_external_cache = false;
     return graph;
 }
 
@@ -853,7 +839,6 @@ void graph_release(int64 graph) {
     backend_graph_release(reinterpret_cast<void*>(graph));
     held_by_graph.erase(graph);
     leaves_by_graph.erase(graph);
-    external_cache_gen_by_graph.erase(graph);
     host_prefix_by_graph.erase(graph);
     graph_pool_release_graph(graph);
 }

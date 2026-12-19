@@ -9,6 +9,7 @@ ACL_ROOT = REPO_ROOT / "backends" / "acl"
 BASE_OP = ACL_ROOT / "kernels" / "native" / "base_op_acl.cc"
 ACLOPS = ACL_ROOT / "kernels" / "native"
 EXEC = ACL_ROOT / "src" / "acl_op_exec.cc"
+PLANNER = ACL_ROOT / "src" / "acl_sequence_planner.cc"
 GUIDE = REPO_ROOT / "docs" / "guides" / "hardware" / "ascend-910b.md"
 
 # The aclnn execute call takes exactly these four arguments, so its presence is
@@ -84,7 +85,7 @@ def test_no_family_drives_the_aclnn_execute_call_itself():
 
 
 def test_acl_fused_queue_checks_the_current_op_without_shadowing():
-    source = EXEC.read_text(encoding="utf-8")
+    source = PLANNER.read_text(encoding="utf-8")
     loop = _block_body(source, "while (!queue.empty())")
     assert "auto *current_op = queue.front();" in loop
     assert "auto op = queue.front();" not in loop
@@ -313,7 +314,7 @@ def test_all_runner_constructors_have_a_valid_registry_or_direct_owner():
                                 (ACL_ROOT / 'src/acl_jittor.cc').read_text()))
     checked, direct, generic = set(), set(), set()
     dynamic_names = {"ExpandOpRunner", "ReduceOpRunner", "TernaryOpRunner"}
-    dispatch = EXEC.read_text()
+    dispatch = EXEC.read_text() + "\n" + PLANNER.read_text()
     for path in ACLOPS.glob('*.cc'):
         source = strip_comments(path.read_text())
         bodies = dict(execute_op_bodies(source))
