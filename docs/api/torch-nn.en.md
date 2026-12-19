@@ -14,7 +14,15 @@ These entries are provided by [Jittor’s Torch compatibility layer](../compatib
 
 Native Jittor modules typically implement `execute`. When subclassing `torch.nn.Module`, implement `forward`. Call either kind of module as `model(x)` so that registered hooks run.
 
-Detailed reference: [torch.nn.Linear](reference/torch-linear.en.md)
+## Parameters and examples
+
+The [loss tutorial](../tutorials/choosing_a_loss.en.md) compares target shapes, weighting and gradients using the native API.
+
+| Task | API |
+|---|---|
+| Linear layer | [`Linear`](reference/torch-linear.en.md) |
+| Classification losses | [`CrossEntropyLoss`](reference/torch-cross-entropy-loss.en.md) · [`NLLLoss`](reference/torch-nll-loss.en.md) · [`BCEWithLogitsLoss`](reference/torch-bce-with-logits-loss.en.md) |
+| Regression losses | [`L1Loss`](reference/torch-l1-loss.en.md) · [`MSELoss`](reference/torch-mse-loss.en.md) · [`SmoothL1Loss`](reference/torch-smooth-l1-loss.en.md) |
 
 <!-- sphinx-only
 ```{toctree}
@@ -22,6 +30,12 @@ Detailed reference: [torch.nn.Linear](reference/torch-linear.en.md)
 :maxdepth: 1
 
 reference/torch-linear.en
+reference/torch-cross-entropy-loss.en
+reference/torch-nll-loss.en
+reference/torch-bce-with-logits-loss.en
+reference/torch-l1-loss.en
+reference/torch-mse-loss.en
+reference/torch-smooth-l1-loss.en
 ```
 -->
 

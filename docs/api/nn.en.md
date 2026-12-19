@@ -13,7 +13,20 @@ Create layers and manage model state.
 
 The [quickstart](../getting-started/quickstart.en.md) passes four single-feature samples through `nn.Linear(1, 1)`. Both input and output have shape `(4, 1)`.
 
-Detailed reference: [jittor.nn.Linear](reference/linear.en.md) · [jittor.nn.Conv](reference/conv.en.md) · [jittor.nn.Embedding](reference/embedding.en.md) · [jittor.nn.Sequential](reference/sequential.en.md) · [jittor.nn.ReLU](reference/relu.en.md) · [jittor.nn.Dropout](reference/dropout.en.md) · [jittor.nn.BatchNorm](reference/batch-norm.en.md) · [jittor.nn.LayerNorm](reference/layer-norm.en.md) · [jittor.nn.CrossEntropyLoss](reference/cross-entropy-loss.en.md) · [jittor.nn.MSELoss](reference/mse-loss.en.md)
+## Parameters and examples
+
+The [loss tutorial](../tutorials/choosing_a_loss.en.md) compares target shapes, weighting and gradients using the native API. For streaming inference, see [carrying a recurrent state](../tutorials/recurrent_states.en.md).
+
+| Task | API |
+|---|---|
+| Layers and containers | [`Linear`](reference/linear.en.md) · [`Conv`](reference/conv.en.md) · [`Embedding`](reference/embedding.en.md) · [`Sequential`](reference/sequential.en.md) |
+| Activation and regularization | [`ReLU`](reference/relu.en.md) · [`Dropout`](reference/dropout.en.md) |
+| Normalization | [`BatchNorm`](reference/batch-norm.en.md) · [`LayerNorm`](reference/layer-norm.en.md) |
+| Recurrent layers | [`RNN`](reference/rnn.en.md) · [`GRU`](reference/gru.en.md) · [`LSTM`](reference/lstm.en.md) |
+| Single steps | [`RNNCell`](reference/rnn-cell.en.md) · [`GRUCell`](reference/gru-cell.en.md) · [`LSTMCell`](reference/lstm-cell.en.md) |
+| Single-label classification | [`CrossEntropyLoss`](reference/cross-entropy-loss.en.md) · [`cross_entropy_loss`](reference/cross-entropy-function.en.md) · [`nll_loss`](reference/nll-loss.en.md) |
+| Binary and multi-label classification | [`BCEWithLogitsLoss`](reference/bce-with-logits.en.md) · [`BCELoss`](reference/bce.en.md) |
+| Regression losses | [`MSELoss`](reference/mse-loss.en.md) · [`L1Loss`](reference/l1.en.md) · [`smooth_l1_loss`](reference/smooth-l1-loss.en.md) |
 
 <!-- sphinx-only
 ```{toctree}
@@ -28,8 +41,20 @@ reference/relu.en
 reference/dropout.en
 reference/batch-norm.en
 reference/layer-norm.en
+reference/rnn.en
+reference/gru.en
+reference/lstm.en
+reference/rnn-cell.en
+reference/gru-cell.en
+reference/lstm-cell.en
 reference/cross-entropy-loss.en
+reference/cross-entropy-function.en
+reference/nll-loss.en
+reference/bce-with-logits.en
+reference/bce.en
 reference/mse-loss.en
+reference/l1.en
+reference/smooth-l1-loss.en
 ```
 -->
 

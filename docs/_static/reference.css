@@ -14,3 +14,12 @@
 .api-sources { font-size: .86rem; margin-block: .35rem 1rem; }
 .api-sources a { text-decoration: none; }
 .api-sources a:hover { text-decoration: underline; }
+
+.api-example { margin: .45rem 0; }
+.api-example summary {
+    color: var(--pst-color-link);
+    cursor: pointer;
+    font-weight: 500;
+}
+.api-example[open] summary { margin-bottom: .5rem; }
+.api-example .highlight pre { white-space: pre; }

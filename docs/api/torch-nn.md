@@ -14,7 +14,15 @@
 
 自定义原生 Jittor 模块通常实现 `execute`，继承 `torch.nn.Module` 时实现 `forward`。两者都通过 `model(x)` 调用，让已注册的钩子生效。
 
-详细说明：[torch.nn.Linear](reference/torch-linear.md)
+## 参数与示例
+
+[损失函数教程](../tutorials/choosing_a_loss.md)用原生接口比较目标形状、权重和梯度。
+
+| 用途 | 接口 |
+|---|---|
+| 线性层 | [`Linear`](reference/torch-linear.md) |
+| 分类损失 | [`CrossEntropyLoss`](reference/torch-cross-entropy-loss.md) · [`NLLLoss`](reference/torch-nll-loss.md) · [`BCEWithLogitsLoss`](reference/torch-bce-with-logits-loss.md) |
+| 回归损失 | [`L1Loss`](reference/torch-l1-loss.md) · [`MSELoss`](reference/torch-mse-loss.md) · [`SmoothL1Loss`](reference/torch-smooth-l1-loss.md) |
 
 <!-- sphinx-only
 ```{toctree}
@@ -22,6 +30,12 @@
 :maxdepth: 1
 
 reference/torch-linear
+reference/torch-cross-entropy-loss
+reference/torch-nll-loss
+reference/torch-bce-with-logits-loss
+reference/torch-l1-loss
+reference/torch-mse-loss
+reference/torch-smooth-l1-loss
 ```
 -->
 

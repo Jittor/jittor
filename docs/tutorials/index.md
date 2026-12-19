@@ -52,6 +52,7 @@ torch_data_split
 
 ## 控制训练过程
 
+- [分类、标签与回归任务怎么选损失函数](choosing_a_loss.md)
 - [小批量训练：累积梯度再裁剪](gradient_accumulation.md)
 - [冻结特征层，再分组微调](fine_tuning.md)
 - [学习率调度与恢复训练：为什么要多检查一轮](schedule_resume.md)
@@ -61,6 +62,7 @@ torch_data_split
 :hidden:
 :maxdepth: 1
 
+choosing_a_loss
 gradient_accumulation
 fine_tuning
 schedule_resume
@@ -94,6 +96,7 @@ custom_op
 
 - [训练一个残差网络：一个能读的对照实验](resnet_training.md)
 - [循环网络：为什么普通 RNN 记不住，LSTM 能记住](rnn.md)
+- [分段处理序列，正确传递 GRU 和 LSTM 状态](recurrent_states.md)
 - [从零实现 Transformer](transformer.md)
 - [训练一个视觉 Transformer](vit_training.md)
 - [训练一个 GPT 风格语言模型](gpt2_training.md)
@@ -106,6 +109,7 @@ custom_op
 
 resnet_training
 rnn
+recurrent_states
 transformer
 vit_training
 gpt2_training

@@ -52,6 +52,7 @@ torch_data_split.en
 
 ## Control the training loop
 
+- [Choose a loss for classification, tagging or regression](choosing_a_loss.en.md)
 - [Accumulate gradients across uneven batches before clipping](gradient_accumulation.en.md)
 - [Freeze a feature extractor, then fine-tune with parameter groups](fine_tuning.en.md)
 - [Resume a learning-rate schedule and check the next decay](schedule_resume.en.md)
@@ -61,6 +62,7 @@ torch_data_split.en
 :hidden:
 :maxdepth: 1
 
+choosing_a_loss.en
 gradient_accumulation.en
 fine_tuning.en
 schedule_resume.en
@@ -94,6 +96,7 @@ custom_op.en
 
 - [Train a residual network and measure what the shortcut changes](resnet_training.en.md)
 - [How far can a recurrent network remember?](rnn.en.md)
+- [Carry GRU and LSTM states across sequence chunks](recurrent_states.en.md)
 - [Build a Transformer encoder from tensor operations](transformer.en.md)
 - [Classify an image with a Vision Transformer](vit_training.en.md)
 - [Train a tiny GPT and check its key/value cache](gpt2_training.en.md)
@@ -106,6 +109,7 @@ custom_op.en
 
 resnet_training.en
 rnn.en
+recurrent_states.en
 transformer.en
 vit_training.en
 gpt2_training.en

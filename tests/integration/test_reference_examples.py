@@ -54,3 +54,36 @@ def test_standalone_api_example(page, tmp_path):
         path.write_text(source, encoding="utf-8")
         run = run_python_child([path], cwd=tmp_path, text=True, merge_stderr=True, timeout=300)
         assert run.returncode == 0, "{}: {}".format(page, run.stdout)
+
+
+@pytest.mark.cpu
+@pytest.mark.manual
+def test_torch_elementwise_references():
+    """Activate the compatibility layer only in a fresh process."""
+    table = _REFERENCE.parent / "elementwise.tsv"
+    check = r"""
+import csv
+import json
+import sys
+
+import numpy as np
+from jittor.compat.shim import activate
+
+activate()
+import torch
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    for row in csv.DictReader(stream, delimiter="\t"):
+        inputs, output = json.loads(row["inputs"]), json.loads(row["output"])
+        expected_dtype = torch.bool if isinstance(output[0], bool) else torch.float32
+        for name in row["torch_names"].split():
+            for method in (False, True):
+                args = [torch.tensor(v, dtype=torch.float32, device="cpu") for v in inputs]
+                owner = args.pop(0) if method else torch
+                result = getattr(owner, name)(*args).sync()
+                assert result.location() == "cpu" and result.dtype == expected_dtype, (name, method)
+                assert tuple(result.shape) == np.shape(output), (name, method)
+                np.testing.assert_allclose(result.numpy(), output, rtol=1e-5, atol=1e-6, err_msg=name)
+"""
+    run = run_python_child(["-c", check, table], text=True, merge_stderr=True, timeout=300)
+    assert run.returncode == 0, run.stdout

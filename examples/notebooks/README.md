@@ -32,6 +32,7 @@ notebook；**生成物（`.ipynb`）不进仓库**，一律写到仓库之外。
 | [算子与 Var](basics.md) | 两个核心概念；异步计算与 `sync` | 否 |
 | [设备与驻留](device_placement.md) | 数据到底在哪；全局 `use_cuda` 与 per-tensor 的差异；**读一个设备张量会把它搬走** | 部分小节需要 |
 | [模型定义与训练](example.md) | `Module`、参数、优化器、完整训练循环 | 否 |
+| [分类、标签与回归任务怎么选损失函数](choosing_a_loss.md) | 检查标签形状、权重和损失梯度 | 否 |
 | [数据加载与预处理](data_pipeline.md) | 定义样本，检查批次数、读取顺序和预处理结果 | 否 |
 | [用自己的图片训练分类器](image_classification.md) | 读取分类目录，检查像素值、训练并预测单张图片 | 否 |
 | [变长序列合批](variable_length_batches.md) | 自定义补齐和掩码，核对梯度和整轮误差 | 否 |
@@ -71,6 +72,7 @@ PyTorch 不同，不先弄清楚，后面的性能问题会归因到错误的地
 | --- | --- | --- |
 | [残差网络训练](resnet_training.md) | 完整的分类训练流程（划分、逐 epoch 评估、`eval()` 模式）；**残差 vs 普通卷积的对照实验**；一个与教科书预期相反的读数 | 否（约 2.5 分钟） |
 | [循环网络](rnn.md) | 隐藏状态与 BPTT；**普通 RNN 与 LSTM 在长依赖上的实测差距**；截断 BPTT 剪断了什么 | 否（小规模） |
+| [分段处理序列](recurrent_states.md) | 传递 GRU 和 LSTM 状态，在样本调序后核对输出 | 否 |
 | [从零实现 Transformer](transformer.md) | 注意力的实现细节；**缩放系数与因果掩码的实测**；在一个已知满分的复制任务上训练到 1.000 | 否（小规模） |
 | [视觉 Transformer 训练](vit_training.md) | patch embedding、class token 与位置编码；**可学习位置 vs 正弦的对照**；注意力图为什么不能过度解读 | 否（小规模） |
 | [训练 GPT 风格语言模型](gpt2_training.md) | 因果掩码与权重共享；**KV 缓存的正确性检验与两种长度上的开销量** | 否（小规模） |

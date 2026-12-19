@@ -4,6 +4,7 @@
 from __future__ import print_function
 
 import argparse
+import csv
 from collections import Counter
 import json
 from pathlib import Path
@@ -110,6 +111,31 @@ def _check_navigation(html_root, docs_root):
     return issues, count
 
 
+def _check_operator_examples(html_root, api_root):
+    """Require one runnable example for each documented operator spelling."""
+    issues = []
+    with (api_root / "elementwise.tsv").open(encoding="utf-8") as stream:
+        rows = list(csv.DictReader(stream, delimiter="\t"))
+    modules = {"core": "jittor", "var": "jittor.Var", "ops": "jittor.ops",
+               "torch": "torch", "torch-tensor": "torch.Tensor"}
+    for page, module in modules.items():
+        column = "torch_names" if module.startswith("torch") else "names"
+        expected = Counter(module + "." + name for row in rows for name in row[column].split())
+        for suffix in (".html", ".en.html"):
+            path = html_root / "api" / (page + suffix)
+            if not path.is_file():
+                issues.append("missing operator page: {}".format(path))
+                continue
+            source = path.read_text(encoding="utf-8")
+            samples = re.findall(r'<details class="api-example" data-api="([^"]+)">(.*?)</details>',
+                                 source, re.S)
+            actual = Counter(name for name, body in samples if "<pre>" in body)
+            if actual != expected:
+                issues.append("{} operator examples missing {}, unexpected {}".format(
+                    path, list((expected - actual).elements()), list((actual - expected).elements())))
+    return issues
+
+
 def _check_tutorials(html_root, repo):
     """Drive the check from examples so a forgotten course is a build failure."""
     import jupytext
@@ -200,6 +226,7 @@ def main(argv=None):
     issues.extend(api_issues)
     navigation, entries = _check_navigation(html_root, args.inventory.resolve().parents[1])
     issues.extend(navigation)
+    issues.extend(_check_operator_examples(html_root, args.inventory.resolve().parent))
     tutorials, courses, cuda_scripts = _check_tutorials(html_root, args.inventory.resolve().parents[2])
     issues.extend(tutorials)
 

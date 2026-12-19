@@ -13,7 +13,20 @@
 
 [快速开始](../getting-started/quickstart.md)把四个单特征样本送入 `nn.Linear(1, 1)`，输入与输出形状都是 `(4, 1)`。
 
-详细说明：[jittor.nn.Linear](reference/linear.md) · [jittor.nn.Conv](reference/conv.md) · [jittor.nn.Embedding](reference/embedding.md) · [jittor.nn.Sequential](reference/sequential.md) · [jittor.nn.ReLU](reference/relu.md) · [jittor.nn.Dropout](reference/dropout.md) · [jittor.nn.BatchNorm](reference/batch-norm.md) · [jittor.nn.LayerNorm](reference/layer-norm.md) · [jittor.nn.CrossEntropyLoss](reference/cross-entropy-loss.md) · [jittor.nn.MSELoss](reference/mse-loss.md)
+## 参数与示例
+
+[损失函数教程](../tutorials/choosing_a_loss.md)用原生接口比较目标形状、权重和梯度。流式推理可参考[循环网络的状态传递](../tutorials/recurrent_states.md)。
+
+| 用途 | 接口 |
+|---|---|
+| 网络层与容器 | [`Linear`](reference/linear.md) · [`Conv`](reference/conv.md) · [`Embedding`](reference/embedding.md) · [`Sequential`](reference/sequential.md) |
+| 激活与正则化 | [`ReLU`](reference/relu.md) · [`Dropout`](reference/dropout.md) |
+| 归一化 | [`BatchNorm`](reference/batch-norm.md) · [`LayerNorm`](reference/layer-norm.md) |
+| 循环网络 | [`RNN`](reference/rnn.md) · [`GRU`](reference/gru.md) · [`LSTM`](reference/lstm.md) |
+| 单步更新 | [`RNNCell`](reference/rnn-cell.md) · [`GRUCell`](reference/gru-cell.md) · [`LSTMCell`](reference/lstm-cell.md) |
+| 单选分类 | [`CrossEntropyLoss`](reference/cross-entropy-loss.md) · [`cross_entropy_loss`](reference/cross-entropy-function.md) · [`nll_loss`](reference/nll-loss.md) |
+| 二分类与多标签 | [`BCEWithLogitsLoss`](reference/bce-with-logits.md) · [`BCELoss`](reference/bce.md) |
+| 回归损失 | [`MSELoss`](reference/mse-loss.md) · [`L1Loss`](reference/l1.md) · [`smooth_l1_loss`](reference/smooth-l1-loss.md) |
 
 <!-- sphinx-only
 ```{toctree}
@@ -28,8 +41,20 @@ reference/relu
 reference/dropout
 reference/batch-norm
 reference/layer-norm
+reference/rnn
+reference/gru
+reference/lstm
+reference/rnn-cell
+reference/gru-cell
+reference/lstm-cell
 reference/cross-entropy-loss
+reference/cross-entropy-function
+reference/nll-loss
+reference/bce-with-logits
+reference/bce
 reference/mse-loss
+reference/l1
+reference/smooth-l1-loss
 ```
 -->
 

@@ -169,6 +169,8 @@ class PublicAutomoduleBridge(RstDirectiveBridge):
                 signature = content.parent.next_node(addnodes.desc_signature)
                 if signature is not None and signature.get("fullname"):
                     name = module_name + "." + signature["fullname"]
+                    content.extend(_elementwise(self.env.app, module_name,
+                                                signature["fullname"], self.env.docname.endswith('.en')))
                     content.extend(_references(self.env, name))
         return result + _entries(self, module_name, rich_objects)
 
@@ -212,30 +214,56 @@ def _source_links(app, name, english):
 
 
 def _elementwise(app, module, name, english):
-    """Share numerical examples only between verified native call surfaces."""
-    if module not in ('jittor', 'jittor.ops', 'jittor.Var') or name not in app.math_examples:
+    """Show only examples verified for the current frontend and spelling."""
+    if module not in ('jittor', 'jittor.ops', 'jittor.Var', 'torch', 'torch.Tensor'):
         return []
-    inputs, output, zh, en = app.math_examples[name]
+    torch = module.startswith('torch')
+    example = app.math_examples.get(('torch_names' if torch else 'names', name))
+    if example is None:
+        return []
+    inputs, output, zh, en = example
     binary = len(inputs) == 2
-    method = module == 'jittor.Var'
-    first = ('Input tensor' if english else '输入张量') if method else 'x (Var)'
-    shape = ('The shape of the result matches the input.' if english else '返回张量的形状与输入相同。')
+    method = module in ('jittor.Var', 'torch.Tensor')
+    tensor = 'Tensor' if torch else 'Var'
     if binary:
-        argument = ('Left operand. y (Var): right operand; shapes must broadcast.' if english
-                    else '左操作数。y (Var)：右操作数；两者形状必须能够广播。')
-        shape = ('Result shape follows broadcasting.' if english else '输出形状由广播规则决定。')
+        argument = ('x and y are tensors with broadcastable shapes.' if english else
+                    '输入张量 x 和 y 的形状必须能够广播。')
+        shape = 'The output follows broadcasting.' if english else '输出形状由广播规则决定。'
     else:
-        argument = ('Values to transform, one element at a time.' if english else '要逐元素处理的值。')
-    dtype = 'bool' if isinstance(output[0], bool) else 'float32'
-    params = nodes.paragraph(text=first + ': ' + argument + ' ' + (en if english else zh))
-    result = nodes.paragraph(text=('Returns: Var. ' if english else '返回：Var。') + shape)
-    sample = nodes.paragraph(classes=['api-example'])
-    sample += nodes.Text('FP32 example: ' if english else 'FP32 示例：')
-    values = ['x = ' + str(inputs[0])]
-    if binary:
-        values.append('y = ' + str(inputs[1]))
-    sample += nodes.literal(text=', '.join(values) + ' → ' + str(output) + ' (' + dtype + ')')
-    return [params, result, sample]
+        argument = ('Each element of tensor x is transformed independently.' if english else
+                    '逐个处理输入张量 x 的元素。')
+        shape = 'The output has the same shape as x.' if english else '输出与 x 形状相同。'
+    params = nodes.paragraph(text=argument + ' ' + (en if english else zh))
+    result = nodes.paragraph(text=('Returns a {}. ' if english else '返回 {}。').format(tensor) + shape)
+    if torch:
+        lines = ['from jittor.compat.shim import activate', 'activate()', 'import torch', '']
+        construct = 'torch.tensor({}, dtype=torch.float32, device="cpu")'
+    else:
+        lines = ['import jittor as jt', '', 'jt.flags.use_cuda = 0']
+        construct = 'jt.array({}, dtype="float32")'
+    for var, values in zip(('x', 'y'), inputs):
+        lines.append(var + ' = ' + construct.format(values))
+    if method:
+        call = 'x.{}({})'.format(name, 'y' if binary else '')
+    else:
+        owner = module.replace('jittor', 'jt')
+        call = '{}.{}({})'.format(owner, name, 'x, y' if binary else 'x')
+    lines.extend(['result = ' + call, 'print(result.tolist())'])
+    code = '\n'.join(lines)
+    block = nodes.literal_block(code, code, language='python')
+    caption = 'Run the CPU example' if english else '查看可运行的 CPU 示例'
+    begin = nodes.raw('', '<details class="api-example" data-api="{}.{}"><summary>{}</summary>'.format(
+        module, name, caption), format='html')
+    expected = nodes.paragraph()
+    expected += nodes.Text('Expected values (FP32 input) ' if english else '参考值（FP32 输入）')
+    expected += nodes.literal(text=str(output))
+    if torch and name in ('div', 'divide') and not method:
+        text = ('With rounding_mode="trunc", quotients round toward zero. "floor" rounds down. '
+                'Use the returned tensor. This version accepts out but leaves the destination unchanged.'
+                if english else 'rounding_mode="trunc" 向零取整，"floor" 向下取整。'
+                '当前版本接受 out 参数但不会写入目标张量，请接收调用的返回值。')
+        params += nodes.Text(' ' + text)
+    return [params, result, begin, block, expected, nodes.raw('', '</details>', format='html')]
 
 
 def _entries(directive, module, skip=()):
@@ -307,11 +335,12 @@ def _load_catalog(app):
     app.math_examples = {}
     with (root / 'api' / 'elementwise.tsv').open(encoding='utf-8') as stream:
         for row in csv.DictReader(stream, delimiter='\t'):
-            for name in row['names'].split():
-                if name in app.math_examples or not row['en'] or not row['zh']:
-                    raise ValueError('Invalid operator example: ' + name)
-                app.math_examples[name] = (json.loads(row['inputs']), json.loads(row['output']),
-                                           row['zh'], row['en'])
+            values = (json.loads(row['inputs']), json.loads(row['output']), row['zh'], row['en'])
+            for column in ('names', 'torch_names'):
+                for name in row[column].split():
+                    if (column, name) in app.math_examples or not row['en'] or not row['zh']:
+                        raise ValueError('Invalid operator example: ' + name)
+                    app.math_examples[column, name] = values
     _index_sources(app, root)
 
 
