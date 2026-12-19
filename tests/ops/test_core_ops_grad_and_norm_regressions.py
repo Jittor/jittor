@@ -308,6 +308,19 @@ def test_std_full_reduction_keeps_all_axes(device):
 
 
 @pytest.mark.parametrize("device", _devices())
+@pytest.mark.parametrize("order,last", [(-math.inf, 2.), (math.inf, 0.5)])
+def test_vector_norm_inf_tie_grad(device, order, last):
+    with jt.flag_scope(use_cuda=1 if device == "cuda" else 0), _guard(device):
+        value = _to_device(jt.array([[1., -1.], [1., last]]), device).start_grad()
+        result = jt.linalg.vector_norm(value, ord=order, dim=(0, 1), keepdim=True)
+        grad = jt.grad(result.sum(), value)
+        _assert_resident(device, result)
+        _assert_resident(device, grad)
+        assert tuple(result.shape) == (1, 1)
+        np.testing.assert_allclose(grad.numpy(), [[1/3, -1/3], [1/3, 0.]])
+
+
+@pytest.mark.parametrize("device", _devices())
 def test_zero_order_vector_norm_preserves_dtype(device):
     with jt.flag_scope(use_cuda=1 if device == "cuda" else 0), _guard(device):
         x = _to_device(jt.array([[0., 2.], [-3., 4.]]).float64(), device)
