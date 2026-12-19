@@ -8,7 +8,9 @@ from collections import Counter
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
+import tempfile
 import zlib
 
 
@@ -114,6 +116,7 @@ def _check_tutorials(html_root, repo):
     import nbformat
 
     issues = []
+    cuda_scripts = []
     downloads = html_root / "_downloads" / "tutorials"
     sources = sorted((repo / "examples/notebooks").glob("*.md"))
     topics = [p for p in sources if p.name != "README.md" and not p.name.endswith(".en.md")]
@@ -121,29 +124,53 @@ def _check_tutorials(html_root, repo):
         issues.append("No tutorial sources found")
     for source in topics:
         original = jupytext.read(source, fmt="md:myst")
-        cells = [c.source for c in original.cells if c.cell_type == "code"
-                 and "skip-execution" not in c.metadata.get("tags", ())]
-        for stem in (source.stem, source.stem + ".en"):
-            html = html_root / "tutorials" / (stem + ".html")
-            notebook = downloads / (stem + ".ipynb")
-            script = downloads / (stem + ".py")
-            if not all(p.is_file() for p in (html, notebook, script)):
-                issues.append("Missing tutorial or download: " + stem)
+        cells = [cell for cell in original.cells if cell.cell_type == "code"]
+        cpu = [cell.source for cell in cells if "skip-execution" not in cell.metadata.get("tags", ())]
+        cuda = [cell.source for cell in cells if "skip-execution" not in cell.metadata.get("tags", ())
+                or set(cell.metadata.get("tags", ())) == {"cuda", "skip-execution"}]
+        for slug in (source.stem, source.stem + ".en"):
+            html = html_root / "tutorials" / (slug + ".html")
+            if not html.is_file():
+                issues.append("Missing tutorial: " + slug)
                 continue
             page = html.read_text(encoding="utf-8")
-            for asset in (notebook, script):
-                if 'href="../_downloads/tutorials/{}"'.format(asset.name) not in page:
-                    issues.append("Missing download link: " + asset.name)
-            nb = nbformat.read(notebook, as_version=4)
-            for cell in nb.cells:
-                if cell.cell_type == "markdown":
-                    for name in re.findall(r"\]\(attachment:([^)]+)\)", cell.source):
-                        if not cell.get("attachments", {}).get(name):
-                            issues.append("Missing notebook attachment: {}:{}".format(stem, name))
-            published = [c.source for c in nb.cells if c.cell_type == "code"]
-            if not cells or cells != published or "\n\n".join(cells) + "\n" != script.read_text(encoding="utf-8"):
-                issues.append("Tutorial code differs from the runnable source: " + stem)
-    return issues, len(topics)
+            editions = [(slug, cpu)]
+            if len(cuda) > len(cpu):
+                editions.append((slug + ".cuda", cuda))
+            for stem, expected in editions:
+                notebook = downloads / (stem + ".ipynb")
+                script = downloads / (stem + ".py")
+                if not notebook.is_file() or not script.is_file():
+                    issues.append("Missing tutorial download: " + stem)
+                    continue
+                for asset in (notebook, script):
+                    if 'href="../_downloads/tutorials/{}"'.format(asset.name) not in page:
+                        issues.append("Missing download link: " + asset.name)
+                nb = nbformat.read(notebook, as_version=4)
+                for cell in nb.cells:
+                    if cell.cell_type == "markdown":
+                        for name in re.findall(r"\]\(attachment:([^)]+)\)", cell.source):
+                            if not cell.get("attachments", {}).get(name):
+                                issues.append("Missing notebook attachment: {}:{}".format(stem, name))
+                    elif "skip-execution" in cell.metadata.get("tags", ()):
+                        issues.append("Unexpected skipped code cell in " + stem)
+                published = [c.source for c in nb.cells if c.cell_type == "code"]
+                if (not expected or expected != published
+                        or "\n\n".join(expected) + "\n" != script.read_text(encoding="utf-8")):
+                    issues.append("Tutorial code differs from the runnable source: " + stem)
+                elif stem == source.stem + ".cuda":
+                    cuda_scripts.append(script)
+    return issues, len(topics), cuda_scripts
+
+
+def _run_cuda_tutorials(scripts):
+    """Run only downloads checked against the canonical cells, once per course."""
+    if not scripts:
+        raise SystemExit("No CUDA tutorial downloads found")
+    for script in scripts:
+        print("Running {}".format(script.name), flush=True)
+        with tempfile.TemporaryDirectory(prefix="jittor-tutorial-") as directory:
+            subprocess.run([sys.executable, str(script)], cwd=directory, check=True, timeout=900)
 
 
 def main(argv=None):
@@ -153,6 +180,10 @@ def main(argv=None):
         "--inventory",
         type=Path,
         default=Path(__file__).resolve().parents[2] / "docs" / "api" / "inventory.json",
+    )
+    parser.add_argument(
+        "--run-cuda", action="store_true",
+        help="After checking this build, run its CUDA tutorials using the installed packages.",
     )
     args = parser.parse_args(argv)
     issues = []
@@ -169,12 +200,14 @@ def main(argv=None):
     issues.extend(api_issues)
     navigation, entries = _check_navigation(html_root, args.inventory.resolve().parents[1])
     issues.extend(navigation)
-    tutorials, courses = _check_tutorials(html_root, args.inventory.resolve().parents[2])
+    tutorials, courses, cuda_scripts = _check_tutorials(html_root, args.inventory.resolve().parents[2])
     issues.extend(tutorials)
 
     if issues:
         print("\n".join("ERROR: " + issue for issue in issues), file=sys.stderr)
         return 1
+    if args.run_cuda:
+        _run_cuda_tutorials(cuda_scripts)
     print("documentation build OK: {} API objects, {} paired entries, {} bilingual tutorials".format(
         checked, entries, courses))
     return 0

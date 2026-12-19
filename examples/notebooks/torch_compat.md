@@ -29,7 +29,7 @@ kernelspec:
 ```{code-cell} ipython3
 import jittor as jt
 
-jt.flags.use_cuda = 0            # 本篇全程用 CPU；有显卡时可以去掉这一行
+jt.flags.use_cuda = 0            # 先运行 CPU 对照，后面单独启用 CUDA
 
 from jittor.compat.shim import activate
 activate()                       # 第一次激活会部署并编译兼容层，稍慢

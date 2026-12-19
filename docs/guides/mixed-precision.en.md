@@ -10,6 +10,25 @@ Start with a small FP32 batch and record the loss and parameter update. Mixed pr
 | FP16 | GPUs with half precision matrix math. Tiny gradients may underflow | Usually enabled |
 | BF16 | Where supported, similar exponent range to FP32 with fewer significant bits | Usually disabled |
 
+[Run the complete training example](../tutorials/amp_training.en.md) · [Native scaler](../api/amp.en.md) · [Torch autocast](../api/reference/torch-autocast.en.md)
+
+## What changes in an update?
+
+A standard FP32 step stores parameters, forward results and gradients in floating-point tensors. In mixed precision, selected forward operations use a narrower type. Converting every parameter to FP16 can lose small updates even if the loss stays finite. Start by creating the model and optimizer outside the precision scope.
+
+Consider a true gradient of 0.00001. Scaling the loss by 128 makes its contribution 0.00128 during backpropagation. Dividing by 128 before the optimizer step restores the intended gradient. This protects small intermediate gradients. It cannot reconstruct a forward result that already overflowed.
+
+### Choose a native policy
+
+| Level | What it asks for | When to try it |
+| --- | --- | --- |
+| 0 | No automatic FP16 preference. Explicit casts still apply. | Establish a reference and localize numerical discrepancies. |
+| 4 | Prefer FP16 for eligible calculations while preserving higher precision for some sensitive operations. | Compare a small batch against FP32. |
+| 5 | Also prefer FP16 for eligible arrays created in the scope. | The linear layer example below. Build FP32 weights before entering. |
+| 6 | Extend the low-precision preference to more operations, including reductions. | Only after checking intermediate values and accuracy. |
+
+These policies guide operation construction. The output dtype alone does not tell you how a kernel accumulates products. Use the [operation-by-operation exercise](../tutorials/mixed_precision.en.md) to inspect which outputs change. A higher number does not guarantee a faster step.
+
 ## Native Jittor with FP32 weights
 
 Train a CUDA linear layer toward zero. Scope the precision change to the forward pass and compute the loss in FP32 outside the scope. The initial scale here is for this small example.

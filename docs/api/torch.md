@@ -15,12 +15,17 @@
 
 详细说明：[torch.tensor](reference/torch-tensor.md)
 
+[no_grad](reference/torch-no-grad.md) · [enable_grad](reference/torch-enable-grad.md) · [inference_mode](reference/torch-inference-mode.md)
+
 <!-- sphinx-only
 ```{toctree}
 :hidden:
 :maxdepth: 1
 
 reference/torch-tensor
+reference/torch-no-grad
+reference/torch-enable-grad
+reference/torch-inference-mode
 ```
 -->
 

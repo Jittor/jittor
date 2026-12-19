@@ -6,6 +6,8 @@
 
 建议先运行 CPU 版。需要显卡、交互或联网的选做步骤会在正文中单独标出，Notebook 将它们保留为阅读单元，方便从头一次运行到底。
 
+提供 CUDA 下载的课程可以直接运行 GPU 练习。只想在 CPU 上学习时，选择 CPU 版即可，选做的 GPU 步骤会保留在讲解中。
+
 ## 从数据到预测
 
 - [第一次训练：从坐标预测类别](getting_started.md)
@@ -51,6 +53,7 @@ schedule_resume
 ## 精度、性能与扩展
 
 - [混合精度：一个整数控制整张图](mixed_precision.md)
+- [混合精度训练：从 FP32 对照到溢出恢复](amp_training.md)
 - [性能与显存：先测量，再优化](profiler.md)
 - [JIT、算子融合与异步执行](jit_and_async.md)
 - [元算子：用三个算子拼出卷积](meta_op.md)
@@ -62,6 +65,7 @@ schedule_resume
 :maxdepth: 1
 
 mixed_precision
+amp_training
 profiler
 jit_and_async
 meta_op

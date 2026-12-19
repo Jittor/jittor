@@ -15,12 +15,17 @@ Native code typically creates a `jt.Var` with `jt.array`. In the compatibility l
 
 Detailed reference: [torch.tensor](reference/torch-tensor.en.md)
 
+[no_grad](reference/torch-no-grad.en.md) · [enable_grad](reference/torch-enable-grad.en.md) · [inference_mode](reference/torch-inference-mode.en.md)
+
 <!-- sphinx-only
 ```{toctree}
 :hidden:
 :maxdepth: 1
 
 reference/torch-tensor.en
+reference/torch-no-grad.en
+reference/torch-enable-grad.en
+reference/torch-inference-mode.en
 ```
 -->
 

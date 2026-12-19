@@ -1,6 +1,7 @@
 """Render the runnable courses directly from examples, without writing to the checkout."""
 
 import base64
+import copy
 import re
 from urllib.parse import urljoin
 from pathlib import Path
@@ -71,35 +72,54 @@ def _links(text, base, online, attachments=None):
     return _LINK.sub(convert, text)
 
 
+def _cuda_exercise(cell):
+    return set(cell.metadata.get("tags", ())) == {"cuda", "skip-execution"}
+
+
 def _downloads(app, slug, header, text, base, english):
-    """A fresh Run All must work on CPU; retain optional extensions as reading cells."""
-    nb = jupytext.reads(header + text, fmt="md:myst")
-    parts = []
-    for index, cell in enumerate(nb.cells):
+    """Generate the offline edition and, when applicable, a CUDA edition."""
+    source = jupytext.reads(header + text, fmt="md:myst")
+    for index, cell in enumerate(source.cells):
         cell.id = "cell-{}".format(index)
         if cell.cell_type == "markdown":
             attachments = {}
             cell.source = _links(cell.source, base, False, attachments)
             if attachments:
                 cell.attachments = attachments
-            continue
-        if cell.cell_type != "code":
-            continue
-        if "skip-execution" in cell.metadata.get("tags", ()):
-            note = "Optional exercise" if english else "选做练习"
-            nb.cells[index] = nbformat.v4.new_markdown_cell(
-                "**{}**\n\n```python\n{}\n```".format(note, cell.source), id=cell.id)
-            continue
-        parts.append(cell.source)
-    if not parts:
-        raise ValueError("No runnable code in " + slug)
-    script = "\n\n".join(parts) + "\n"
-    compile(script, slug + ".py", "exec")
+    editions = [("CPU", slug)]
+    if any(_cuda_exercise(cell) for cell in source.cells if cell.cell_type == "code"):
+        editions.append(("CUDA", slug + ".cuda"))
     folder = Path(app.outdir) / "_downloads" / "tutorials"
     folder.mkdir(exist_ok=True, parents=True)
-    nbformat.validate(nb)
-    nbformat.write(nb, folder / (slug + ".ipynb"))
-    (folder / (slug + ".py")).write_text(script, encoding="utf-8")
+    links = []
+    for device, stem in editions:
+        nb = copy.deepcopy(source)
+        parts = []
+        for index, cell in enumerate(nb.cells):
+            if cell.cell_type != "code":
+                continue
+            tags = cell.metadata.get("tags", ())
+            if "skip-execution" in tags:
+                if device == "CUDA" and _cuda_exercise(cell):
+                    # nbclient would otherwise exclude the exercise during Run All.
+                    cell.metadata["tags"] = ["cuda"]
+                else:
+                    note = "Optional exercise" if english else "选做练习"
+                    nb.cells[index] = nbformat.v4.new_markdown_cell(
+                        "**{}**\n\n```python\n{}\n```".format(note, cell.source), id=cell.id)
+                    continue
+            parts.append(cell.source)
+        if not parts:
+            raise ValueError("No runnable code in " + stem)
+        script = "\n\n".join(parts) + "\n"
+        compile(script, stem + ".py", "exec")
+        nbformat.validate(nb)
+        nbformat.write(nb, folder / (stem + ".ipynb"))
+        (folder / (stem + ".py")).write_text(script, encoding="utf-8")
+        links.append(
+            '**{}**: <a download href="../_downloads/tutorials/{}.ipynb">Notebook</a> · '
+            '<a download href="../_downloads/tutorials/{}.py">Python</a>'.format(device, stem, stem))
+    return "　".join(links)
 
 
 def render_lesson(app, docname, source):
@@ -116,16 +136,16 @@ def render_lesson(app, docname, source):
     base = "https://github.com/Jittor/jittor/blob/{}/examples/notebooks/".format(revision)
     for figure in re.findall(r"!\[[^\]]*\]\((figs/[^)]+)\)", body):
         app.env.note_dependency(str(root / figure))
-    if app.builder.name == "html":
-        _downloads(app, slug, header, body, base, english)
+    files = _downloads(app, slug, header, body, base, english) if app.builder.name == "html" else ""
     title, content = body.split("\n", 1)
-    intro = ("[Source]({}{}.md) · Download the offline CPU lesson: " if english else
-             "[查看源码]({}{}.md) · 下载 CPU 离线版：").format(base, topic)
-    files = ("<a download href=\"../_downloads/tutorials/{0}.ipynb\">Notebook</a> · "
-             "<a download href=\"../_downloads/tutorials/{0}.py\">Python</a>").format(slug)
+    intro = ("[Source]({}{}.md)" if english else "[查看源码]({}{}.md)").format(base, topic)
+    if ".cuda.ipynb" in files:
+        files += ("\n\nThe CUDA download runs the CPU steps plus the GPU exercises. "
+                  "It requires a working NVIDIA CUDA installation." if english else
+                  "\n\nCUDA 版会依次执行基础步骤和 GPU 练习，需要可用的 NVIDIA 显卡与 CUDA 工具链。")
     content = _links(content, base, True)
     content = _CELL.sub(lambda m: _code_block(m, english), content)
-    source[0] = "{}\n\n{}{}\n\n{}\n".format(title, intro, files, content.strip())
+    source[0] = "{}\n\n{}　{}\n\n{}\n".format(title, intro, files, content.strip())
 
 
 def _copy_sources(app, exception):

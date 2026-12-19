@@ -6,6 +6,8 @@ Start with a classifier that you can train on a CPU. Each lesson includes a Note
 
 Run the CPU version first. Optional GPU, interactive and network exercises appear alongside the runnable steps. The Notebook presents them as reading cells so you can run the rest in one pass.
 
+For lessons with a CUDA download, choose that edition to run the GPU exercises as well. The CPU edition leaves those exercises as reading cells.
+
 ## From data to predictions
 
 - [Train your first classifier on two clusters of points](getting_started.en.md)
@@ -51,6 +53,7 @@ schedule_resume.en
 ## Precision, performance and extensions
 
 - [Choose a mixed-precision level by measuring its effects](mixed_precision.en.md)
+- [Mixed precision: verify an update and recover from overflow](amp_training.en.md)
 - [Measure a training step on CPU or GPU](profiler.en.md)
 - [When does Jittor execute an expression?](jit_and_async.en.md)
 - [Build a convolution from meta-operators](meta_op.en.md)
@@ -62,6 +65,7 @@ schedule_resume.en
 :maxdepth: 1
 
 mixed_precision.en
+amp_training.en
 profiler.en
 jit_and_async.en
 meta_op.en

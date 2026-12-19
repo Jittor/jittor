@@ -28,3 +28,9 @@ python tools/docs/check_governance.py
 Keep executable cells in `examples/notebooks/<topic>.md`. Refer to them in `<topic>.en.md` with a separate `<!-- cell:1 -->` line for each cell in order, including optional ones. Use a relative Markdown link to another lesson in the same language. Register both page entries in `docs/tutorials` and their index, plus the course in the examples README. Sphinx generates both language pages and downloads. Run each lesson from a clean kernel. Check optional device and network steps separately.
 
 For a detailed reference add both languages under `docs/api/reference`. Start with the fully qualified name as the H1, include a signature and a standalone `<!-- implementation -->` marker, then a Parameters table in signature order. Link it from the owning module and its toctree. Builds compare the table with the installed package and locate the implementation, binding or type declaration. A reference to a declaration alone does not identify a kernel.
+
+## Check the published CUDA examples
+
+The default tutorial downloads run offline on CPU. For cells marked only `cuda` and `skip-execution`, the site also creates a CUDA edition. This edition runs the common setup and those GPU cells, leaving network and interactive extensions as reading cells. Make the accelerator step check its result and actual placement. Use a clean kernel to run the notebook from the beginning.
+
+On a machine with NVIDIA drivers, the CUDA toolkit and the installed packages, add `--run-cuda` to `tools/docs/check_build.py` when checking your own HTML build. The checker compares both language editions with the original code cells, then executes one copy of each verified CUDA script in a separate process and temporary directory. Failure to compile or missing hardware should fail the run. For documentation changes, also check the offline version on a CPU-only installation.

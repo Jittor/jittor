@@ -49,7 +49,7 @@ import time
 
 import jittor as jt
 
-jt.flags.use_cuda = 0        # 本篇用 CPU；有显卡时可以把它改成 1
+jt.flags.use_cuda = 0        # 先在 CPU 计时，显存练习会单独启用 CUDA
 
 a = jt.randn((512, 512))
 b = jt.randn((512, 512))
