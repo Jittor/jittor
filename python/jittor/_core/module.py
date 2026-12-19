@@ -51,42 +51,6 @@ def _uniq(x):
     return b
 
 
-class _WriteThroughDict(dict):
-    ''' A dict view of a Module's Var attributes whose item-assignment writes back
-    to the owning module. jittor's ``_parameters``/``_buffers`` are properties that
-    build a fresh dict each access, so torch/accelerate's idiom
-    ``module._parameters[name] = value`` (used by accelerate's
-    set_module_tensor_to_device on the from_pretrained meta/low_cpu_mem_usage fast
-    path) would write into a throwaway dict and be LOST -> the model keeps its
-    construction-time weights instead of the checkpoint's. Writing through to
-    ``setattr(owner, name, value)`` makes the assignment actually take effect. '''
-    def __init__(self, owner, items):
-        super().__init__(items)
-        object.__setattr__(self, "_owner", owner)
-    def __setitem__(self, k, v):
-        super().__setitem__(k, v)
-        # Preserve the buffer/persistent classification of the attribute being
-        # replaced, so a registered buffer stays a buffer (not reclassified as a
-        # trainable parameter) when accelerate reassigns it from the checkpoint.
-        old = getattr(self._owner, k, None)
-        if old is not None and isinstance(v, Var):
-            for _flag in ("is_buffer", "persistent"):
-                if hasattr(old, _flag):
-                    try: setattr(v, _flag, getattr(old, _flag))
-                    except Exception: pass
-        owner = self._owner
-        owner.__dict__.pop("_jt_var_names", None)
-        _bump_var_epoch()
-        object.__setattr__(owner, k, v)
-    def __delitem__(self, k):
-        super().__delitem__(k)
-        owner = self._owner
-        if hasattr(owner, k):
-            owner.__dict__.pop("_jt_var_names", None)
-            _bump_var_epoch()
-            object.__delattr__(owner, k)
-
-
 _ROLE_PARAMETER = "parameter"
 
 
@@ -119,26 +83,17 @@ _VIEW_ROLES = {
 _WALK_CHILDREN = {}
 _attr_pairs = _jittor_core._module_attr_pairs
 _SEQ_DFS = None
-_TRAIN_TREE_EPOCH = 0
-_VAR_TREE_EPOCH = 0
-_EPOCH_CLEAR_CALLBACKS = []
 
 
-def _bump_train_epoch():
-    global _TRAIN_TREE_EPOCH
-    _TRAIN_TREE_EPOCH += 1
-    for cb in _EPOCH_CLEAR_CALLBACKS:
-        cb()
+def _walk(module, recurse=True, memo=None):
+    """``(prefix, module)`` in ``dfs`` pre-order, produced as it goes.
 
-
-def _bump_var_epoch():
-    global _VAR_TREE_EPOCH
-    _VAR_TREE_EPOCH += 1
-    for cb in _EPOCH_CLEAR_CALLBACKS:
-        cb()
-
-
-def _walk_uncached(module, recurse=True, memo=None):
+    ``dfs`` fills a list through callbacks, so ``next(model.named_parameters())``
+    -- how Hugging Face and diffusers read ``model.dtype`` and ``model.device``,
+    several times per forward -- paid for every Var of every module in the
+    tree: 1.1 ms on the DDPM UNet, against 2 us in torch, whose views are
+    generators. The root's own key never appears in a prefix.
+    """
     todo = [("", module, recurse)]
     ancestors = set()
     while todo:
@@ -169,67 +124,6 @@ def _walk_uncached(module, recurse=True, memo=None):
             for key, child in reversed(child_pairs):
                 todo.append((dot + str(key), child, True))
             del child_pairs
-
-
-def _walk_cached_memo(items, memo):
-    for prefix, current in items:
-        if current in memo:
-            continue
-        memo.add(current)
-        yield prefix, current
-
-
-def _walk(module, recurse=True, memo=None):
-    """``(prefix, module)`` in ``dfs`` pre-order, produced as it goes."""
-    if recurse and type(module).dfs in _WALK_CHILDREN:
-        cached_tuple = _walk_cached_tuple(module)
-        if cached_tuple is not None:
-            if memo is None:
-                return iter(cached_tuple)
-            return _walk_cached_memo(cached_tuple, memo)
-    return _walk_uncached(module, recurse, memo)
-
-
-def _walk_cached_tuple(module):
-    d = module.__dict__
-    epoch = _TRAIN_TREE_EPOCH
-    cached = d.get("_jt_walk_cache")
-    if cached is not None and cached[0] == epoch:
-        return cached[1]
-    if type(module).dfs not in _WALK_CHILDREN:
-        return None
-    items = []
-    can_cache = True
-    todo = [("", module, True)]
-    ancestors = set()
-    walk_children = _WALK_CHILDREN
-    while todo:
-        prefix, current, descend = todo.pop()
-        if descend is None:
-            ancestors.remove(id(current))
-            continue
-        cid = id(current)
-        if cid in ancestors:
-            continue
-        children = walk_children.get(type(current).dfs)
-        if children is None:
-            can_cache = False
-            items.extend(_walk_by_dfs(current, prefix, descend))
-            continue
-        items.append((prefix, current))
-        if descend:
-            child_pairs = children(current)
-            if not child_pairs:
-                continue
-            dot = prefix + "." if prefix else ""
-            ancestors.add(cid)
-            todo.append(("", current, None))
-            for key, child in reversed(child_pairs):
-                todo.append((dot + str(key), child, True))
-    res = tuple(items)
-    if can_cache:
-        d["_jt_walk_cache"] = (epoch, res)
-    return res
 
 
 def _walk_modules(module, recurse=True):
@@ -442,8 +336,6 @@ class _ModuleVars(MutableMapping):
                             setattr(value, flag, getattr(old, flag))
                         except Exception:
                             pass
-        attrs.pop("_jt_var_names", None)
-        _bump_var_epoch()
         if self._kind == "parameters":
             owner._set_var_slot(name, value)
         else:
@@ -453,8 +345,6 @@ class _ModuleVars(MutableMapping):
         self[name]
         owner = self._module()
         attrs = vars(owner)
-        attrs.pop("_jt_var_names", None)
-        _bump_var_epoch()
         if self._kind == "parameters":
             owner._del_var_slot(name)
             attrs.get("_parameter_names", set()).discard(name)
@@ -496,24 +386,13 @@ class Module:
         for key in ("_modules", "_parameters", "_buffers"):
             if key in state:
                 state[key] = None
-        for key in ("_jt_child_pairs", "_jt_var_names", "_jt_train_fast_state",
-                    "_jt_walk_cache", "_jt_var_mods_cache"):
-            state.pop(key, None)
         return state
 
     def __setstate__(self, state):
-        d = vars(self)
-        d.update(state)
-        d.pop("_jt_child_pairs", None)
-        d.pop("_jt_var_names", None)
-        d.pop("_jt_train_fast_state", None)
-        d.pop("_jt_walk_cache", None)
-        d.pop("_jt_var_mods_cache", None)
-        _bump_train_epoch()
-        _bump_var_epoch()
+        vars(self).update(state)
         for key in ("_modules", "_parameters", "_buffers"):
             if key in state:
-                d.pop(key, None)
+                vars(self).pop(key, None)
                 getattr(self, key)
     def execute(self, *args, **kw):
         ''' Executes the module computation.
@@ -639,28 +518,6 @@ class Module:
         self.dfs([], None, callback, callback_leave)
         return "\n".join(ss)
 
-    def _cached_var_names(self):
-        d = self.__dict__
-        names = d.get("_jt_var_names")
-        if names is not None:
-            return names
-        pairs = _attr_pairs(d, Var)
-        if pairs is None:
-            pairs = [(k, v) for k, v in d.items() if isinstance(v, Var)]
-        if not pairs:
-            d["_jt_var_names"] = ()
-            return ()
-        buffer_names = d.get("_buffer_names", ())
-        parameter_names = d.get("_parameter_names", ())
-        names = tuple(
-            k for k, _ in pairs
-            if (not (type(k) is str and k[:1] == "_")
-                or k in buffer_names
-                or k in parameter_names)
-        )
-        d["_jt_var_names"] = names
-        return names
-
     def _var_attrs(self):
         ''' The ``(key, Var)`` attributes this module owns, in declaration order.
 
@@ -669,10 +526,17 @@ class Module:
         carry its own ``if isinstance(v, ParameterList): dc = v.params``.
         '''
         d = self.__dict__
-        names = self._cached_var_names()
-        if not names:
-            return ()
-        return [(k, d[k]) for k in names if k in d and isinstance(d[k], Var)]
+        pairs = _attr_pairs(d, Var)
+        if pairs is None:
+            pairs = [(k, v) for k, v in d.items() if isinstance(v, Var)]
+        if not pairs:
+            return pairs
+        buffer_names = d.get("_buffer_names", ())
+        parameter_names = d.get("_parameter_names", ())
+        return [(k, v) for k, v in pairs
+                if (not (type(k) is str and k[:1] == "_")
+                     or k in buffer_names
+                     or k in parameter_names)]
 
     def _get_var_slot(self, name):
         attrs = self.__dict__
@@ -681,17 +545,10 @@ class Module:
         raise KeyError(name)
 
     def _set_var_slot(self, name, value):
-        attrs = self.__dict__
-        if name not in attrs or not isinstance(attrs.get(name), Var) or not isinstance(value, Var):
-            attrs.pop("_jt_var_names", None)
-            _bump_var_epoch()
         object.__setattr__(self, name, value)
 
     def _del_var_slot(self, name):
-        attrs = self.__dict__
-        attrs.pop("_jt_var_names", None)
-        _bump_var_epoch()
-        attrs.pop(name, None)
+        self.__dict__.pop(name, None)
 
     def _var_roles(self):
         ''' Classify every Var this module owns: ``[(key, var, role)]``.
@@ -707,15 +564,11 @@ class Module:
         '''
         d = self.__dict__
         param_override = d.get("_torch_parameter_mapping_override")
-        if type(self)._var_attrs is Module._var_attrs:
-            names = self._cached_var_names()
-            if not names and param_override is None:
-                return ()
-            var_pairs = ((k, d[k]) for k in names if k in d and isinstance(d[k], Var))
-        else:
-            var_pairs = self._var_attrs()
-            if not var_pairs and param_override is None:
-                return ()
+        # Most nodes in large trees own no direct Vars. In the default
+        # mapping, avoid preparing buffer aliases and role sets for them.
+        pairs = self._var_attrs() if param_override is None else None
+        if type(pairs) is list and not pairs:
+            return pairs
         buffer_names = d.get("_buffer_names", ())
         non_persistent = d.get("_non_persistent_buffer_names", ())
         non_parameters = d.get("_non_parameter_names", ())
@@ -729,7 +582,7 @@ class Module:
             for key, var in param_override.items():
                 if isinstance(var, Var):
                     out.append((key, var, _ROLE_PARAMETER))
-        for key, var in var_pairs:
+        for key, var in (self._var_attrs() if pairs is None else pairs):
             attrs = var.__dict__
             if key in buffer_names:
                 role = (_ROLE_NON_PERSISTENT_BUFFER if key in non_persistent
@@ -777,56 +630,7 @@ class Module:
         ''' `_named_vars` as a generator, for a caller that may stop early. '''
         roles = _VIEW_ROLES[kind]
         seen = set() if remove_duplicate else None
-        if recurse:
-            d = self.__dict__
-            epoch_key = (_TRAIN_TREE_EPOCH, _VAR_TREE_EPOCH)
-            cached_mods = d.get("_jt_var_mods_cache")
-            if cached_mods is not None and cached_mods[0] == epoch_key:
-                walk_items = cached_mods[1]
-            else:
-                walk_all = _walk_cached_tuple(self)
-                if walk_all is not None:
-                    default_va = Module._var_attrs
-                    default_vr = Module._var_roles
-                    walk_items = tuple(
-                        (pfx, mod) for pfx, mod in walk_all
-                        if (type(mod)._var_attrs is not default_va
-                            or type(mod)._var_roles is not default_vr
-                            or mod.__dict__.get("_torch_parameter_mapping_override") is not None
-                            or mod._cached_var_names())
-                    )
-                    d["_jt_var_mods_cache"] = (epoch_key, walk_items)
-                else:
-                    walk_items = _walk(self, True)
-        else:
-            walk_items = _walk(self, False)
-        if recurse and isinstance(walk_items, tuple):
-            ep_t, ep_v = epoch_key
-            done_prefixes = set()
-            for prefix, module in walk_items:
-                if _TRAIN_TREE_EPOCH != ep_t or _VAR_TREE_EPOCH != ep_v:
-                    for l_prefix, l_module in _walk(self, True):
-                        if l_prefix in done_prefixes:
-                            continue
-                        done_prefixes.add(l_prefix)
-                        for key, var, role in l_module._var_roles():
-                            if role not in roles: continue
-                            if seen is not None:
-                                if id(var) in seen: continue
-                                seen.add(id(var))
-                            leaf = key if type(key) is str else str(key)
-                            yield (l_prefix + "." + leaf if l_prefix else leaf, var)
-                    return
-                done_prefixes.add(prefix)
-                for key, var, role in module._var_roles():
-                    if role not in roles: continue
-                    if seen is not None:
-                        if id(var) in seen: continue
-                        seen.add(id(var))
-                    leaf = key if type(key) is str else str(key)
-                    yield (prefix + "." + leaf if prefix else leaf, var)
-            return
-        for prefix, module in walk_items:
+        for prefix, module in _walk(self, recurse):
             for key, var, role in module._var_roles():
                 if role not in roles: continue
                 if seen is not None:
@@ -1877,16 +1681,11 @@ Returns a handle that removes both halves.
         return self
 
     def _set_training_mode(self, mode):
-        d = self.__dict__
-        changed = d.get("is_train", True) != mode
-        if changed:
-            if "_auto_graph_replay" in d:
-                from jittor._runtime.graph_replay import reset_auto_replay
-                reset_auto_replay(self)
-            _bump_train_epoch()
-            self.is_train = mode
-        elif "is_train" not in d:
-            self.is_train = mode
+        if (self.__dict__.get("is_train", True) != mode
+                and "_auto_graph_replay" in self.__dict__):
+            from jittor._runtime.graph_replay import reset_auto_replay
+            reset_auto_replay(self)
+        self.is_train = mode
 
     def eval(self):
         ''' Sets the module in evaluation mode.
@@ -1923,9 +1722,7 @@ Returns a handle that removes both halves.
 
     @training.deleter
     def training(self):
-        if "is_train" in self.__dict__:
-            self.__dict__.pop("is_train", None)
-            _bump_train_epoch()
+        self.__dict__.pop("is_train", None)
 
     def mpi_param_broadcast(self, root=0):
         # Read through to the owner, never a module-level snapshot. 6.B15.
@@ -1936,33 +1733,17 @@ Returns a handle that removes both halves.
 
     def __setattr__(self, key, value):
         attributes = self.__dict__
-        old = attributes.get(key)
-        old_is_mod = isinstance(old, Module)
-        new_is_mod = isinstance(value, Module)
-        if old_is_mod or new_is_mod:
-            attributes.pop("_jt_child_pairs", None)
-            _bump_train_epoch()
-        elif key == "is_train" and old != value:
-            _bump_train_epoch()
-        if value is None and old_is_mod:
+        if value is None and isinstance(attributes.get(key), Module):
             attributes.setdefault("_module_none_names", set()).add(key)
         elif value is not None:
-            none_names = attributes.get("_module_none_names")
-            if none_names:
-                none_names.discard(key)
-        new_is_var = isinstance(value, Var)
-        if new_is_var or isinstance(old, Var) or key in (
-            "_buffer_names", "_parameter_names", "_non_parameter_names",
-            "_non_persistent_buffer_names", "_torch_parameter_mapping_override",
-        ):
-            attributes.pop("_jt_var_names", None)
-            _bump_var_epoch()
-        if new_is_var and not key.startswith("_"):
-            buffers = attributes.get("_buffer_names", ())
-            parameters = attributes.setdefault("_parameter_names", set())
-            non_parameters = attributes.setdefault("_non_parameter_names", set())
+            attributes.get("_module_none_names", set()).discard(key)
+        if isinstance(value, Var) and not key.startswith("_"):
+            attrs = self.__dict__
+            buffers = attrs.get("_buffer_names", ())
+            parameters = attrs.setdefault("_parameter_names", set())
+            non_parameters = attrs.setdefault("_non_parameter_names", set())
             if key not in buffers:
-                buffer_alias = any(attributes.get(name) is value for name in buffers)
+                buffer_alias = any(attrs.get(name) is value for name in buffers)
                 value_attrs = value.__dict__
                 if ((buffer_alias and key not in parameters)
                         or value_attrs.get("is_buffer") is True
@@ -1973,22 +1754,6 @@ Returns a handle that removes both halves.
                     parameters.add(key)
                     non_parameters.discard(key)
         object.__setattr__(self, key, value)
-
-    def __delattr__(self, key):
-        attributes = self.__dict__
-        old = attributes.get(key)
-        if isinstance(old, Module):
-            attributes.pop("_jt_child_pairs", None)
-            _bump_train_epoch()
-        elif key == "is_train":
-            _bump_train_epoch()
-        if isinstance(old, Var) or key in (
-            "_buffer_names", "_parameter_names", "_non_parameter_names",
-            "_non_persistent_buffer_names", "_torch_parameter_mapping_override",
-        ):
-            attributes.pop("_jt_var_names", None)
-            _bump_var_epoch()
-        object.__delattr__(self, key)
 
     def __getattr__(self, key):
         return object.__getattribute__(self, key)
@@ -2021,8 +1786,6 @@ Returns a handle that removes both halves.
             non_persistent.add(key)
         self.__dict__.setdefault("_parameter_names", set()).discard(key)
         self.__dict__.setdefault("_non_parameter_names", set()).discard(key)
-        self.__dict__.pop("_jt_var_names", None)
-        _bump_var_epoch()
         object.__setattr__(self, key, value)
         return value
 
@@ -2047,7 +1810,11 @@ Returns a handle that removes both halves.
         return self._named_vars("buffers", recurse)
 
     def named_children(self,):
-        return list(_module_children(self))
+        childs = []
+        for k,v in self.__dict__.items():
+            if isinstance(v,Module):
+                childs.append((k,v))
+        return childs
 
     def _convert_float_vars(self, method):
         '''Convert every floating-point parameter and buffer in this module.'''
@@ -2095,16 +1862,11 @@ Returns a handle that removes both halves.
 
 def _module_children(module):
     """The ``(key, submodule)`` pairs `Module.dfs` descends into."""
-    d = module.__dict__
-    cached = d.get("_jt_child_pairs")
-    if cached is not None:
-        return cached
-    pairs = _attr_pairs(d, Module)
-    if pairs is None:
-        pairs = [(key, value) for key, value in d.items() if isinstance(value, Module)]
-    pairs = tuple(pairs)
-    d["_jt_child_pairs"] = pairs
-    return pairs
+    attrs = module.__dict__
+    pairs = _attr_pairs(attrs, Module)
+    if pairs is not None:
+        return pairs
+    return [(key, value) for key, value in attrs.items() if isinstance(value, Module)]
 
 
 _WALK_CHILDREN[Module.dfs] = _module_children

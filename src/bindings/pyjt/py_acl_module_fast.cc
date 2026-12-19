@@ -140,17 +140,6 @@ inline bool acl_dtype_allowed(NanoString dt, bool is_cube, bool arp) {
     return false;
 }
 
-inline bool has_truthy_dict_attr(PyObject* obj, PyObject*& key_cache, const char* name) {
-    PyObject** dp = _PyObject_GetDictPtr(obj);
-    if (!dp || !*dp || PyDict_GET_SIZE(*dp) == 0) return false;
-    if (!key_cache) key_cache = PyUnicode_InternFromString(name);
-    PyObject* v = PyDict_GetItem(*dp, key_cache);
-    if (!v || v == Py_None || v == Py_False) return false;
-    int t = PyObject_IsTrue(v);
-    if (t < 0) { PyErr_Clear(); return true; }
-    return t != 0;
-}
-
 inline bool has_any_dict_attr(PyObject* obj, PyObject*& key_cache, const char* name) {
     PyObject** dp = _PyObject_GetDictPtr(obj);
     if (!dp || !*dp || PyDict_GET_SIZE(*dp) == 0) return false;
@@ -170,65 +159,6 @@ inline bool acl_has_autograd_alias(const Var* v) {
     return !runtime_flag_no_grad() && v && v->autograd_alias != nullptr;
 }
 
-inline bool acl_var_has_retained_or_hook(PyObject* x) {
-    if (GET_RAW_PTR(VarHolder, x)->var->grad_hook)
-        return true;
-    static PyObject* k_bh = nullptr;
-    static PyObject* k_jgh = nullptr;
-    static PyObject* k_rg1 = nullptr;
-    static PyObject* k_rg2 = nullptr;
-    static PyObject* k_rg3 = nullptr;
-    PyObject** dp = _PyObject_GetDictPtr(x);
-    if (dp && *dp && PyDict_GET_SIZE(*dp) > 0) {
-        if (has_truthy_dict_attr(x, k_bh, "_backward_hooks")
-                || has_truthy_dict_attr(x, k_jgh, "_jittor_gradient_hooks")
-                || has_truthy_dict_attr(x, k_rg1, "_retains_grad")
-                || has_truthy_dict_attr(x, k_rg2, "retains_grad")
-                || has_truthy_dict_attr(x, k_rg3, "_torch_retains_grad"))
-            return true;
-    }
-    // Under Torch shim, torch.Tensor IS jt.Var (PyjtVarHolder), and
-    // tensor.retain_grad() stores the tensor in tensor_state.retained.
-    static PyObject* k_ts_mod = nullptr;
-    static PyObject* k_get_ts = nullptr;
-    static PyObject* k_jt_mod = nullptr;
-    static PyObject* k_retained = nullptr;
-    PyObject* ts_dict = sys_module_dict(k_ts_mod, "jittor.compat.torch.tensor_state");
-    if (ts_dict) {
-        if (!k_get_ts) k_get_ts = PyUnicode_InternFromString("get_tensor_state");
-        if (!k_jt_mod) k_jt_mod = PyUnicode_InternFromString("jittor");
-        if (!k_retained) k_retained = PyUnicode_InternFromString("retained");
-        PyObject* fn = PyDict_GetItem(ts_dict, k_get_ts);
-        PyObject* jt_mod = PyDict_GetItem(PyImport_GetModuleDict(), k_jt_mod);
-        if (fn && jt_mod) {
-            NullablePyObj st(PyObject_CallFunctionObjArgs(fn, jt_mod, nullptr));
-            if (!st.obj) { PyErr_Clear(); return true; }
-            NullablePyObj ret(PyObject_GetAttr(st.obj, k_retained));
-            if (!ret.obj) { PyErr_Clear(); return false; }
-            if (PyDict_Check(ret.obj) && PyDict_GET_SIZE(ret.obj) > 0) {
-                Var* xv = GET_RAW_PTR(VarHolder, x)->var;
-                Py_ssize_t pos = 0;
-                PyObject *rk = nullptr, *rv = nullptr;
-                while (PyDict_Next(ret.obj, &pos, &rk, &rv)) {
-                    if (rv && PyObject_TypeCheck(rv, &PyjtVarHolder.ht_type)
-                            && GET_RAW_PTR(VarHolder, rv)->var == xv)
-                        return true;
-                }
-            }
-        }
-    }
-    return false;
-}
-
-inline bool acl_residual_offers_empty() {
-    static PyObject* k_act_mod = nullptr;
-    static PyObject* k_offers = nullptr;
-    PyObject* act_dict = sys_module_dict(k_act_mod, "jittor.nn.functional.activation");
-    if (!act_dict) return true;
-    if (!k_offers) k_offers = PyUnicode_InternFromString("_RESIDUAL_OFFERS");
-    PyObject* d = PyDict_GetItem(act_dict, k_offers);
-    return !d || !PyDict_Check(d) || PyDict_GET_SIZE(d) == 0;
-}
 
 inline bool acl_op_emit_unchanged(PyObject*& mod_key, const char* mod_name) {
     static PyObject* k_emit = nullptr;
@@ -548,50 +478,6 @@ PyObject* acl_fast_layer_norm_impl(PyObject* x, int64 hidden,
 
     PyTensorFrontendScope frontend(Py_TYPE(x));
     const NanoVector norm_shape = acl_nv1(hidden);
-
-    // Fused Residual Add + LayerNorm (mirrors norms_op.py:_try_fused_add_layer_norm_acl).
-    PyObject* norms_dict = sys_module_dict(k_norms_op, "jittor.backends.acl.kernels.ops.norms_op");
-    static PyObject* k_fused_en = nullptr;
-    if (!k_fused_en) k_fused_en = PyUnicode_InternFromString("_FUSED_ADD_LN_ENABLED");
-    PyObject* fused_en = norms_dict ? PyDict_GetItem(norms_dict, k_fused_en) : nullptr;
-    int fused_truth = 0;
-    if (fused_en && fused_en != Py_False && fused_en != Py_None) {
-        fused_truth = PyObject_IsTrue(fused_en);
-        if (fused_truth < 0) { PyErr_Clear(); fused_truth = 0; }
-    }
-    if (fused_truth == 1
-            && !xv->is_finished() && xv->input()
-            && wv->is_contiguous() && bv->is_contiguous()) {
-        auto* bop = dynamic_cast<BinaryOp*>(xv->input());
-        if (bop && bop->ns == ns_add && bop->x && bop->y) {
-            const bool no_grad_flag = runtime_flag_no_grad();
-            const bool replaceable = no_grad_flag
-                ? can_replace_pending_var(x, nullptr)
-                : (!xv->is_stop_grad() && !acl_var_has_retained_or_hook(x)
-                   && can_replace_pending_var_training(x));
-            if (replaceable
-                    && (no_grad_flag || !(bop->x->is_stop_grad() && bop->y->is_stop_grad()))
-                    && bop->x->shape == xv->shape && bop->y->shape == xv->shape
-                    && bop->x->dtype() == dt && bop->y->dtype() == dt
-                    && bop->x->is_contiguous() && bop->y->is_contiguous()
-                    && bop->x->placement == xv->placement
-                    && bop->y->placement == xv->placement) {
-                static auto make_mapped_add_ln =
-                    op_constructor<vector<VarPtr>, Var*, Var*, Var*, Var*, NanoVector, double>(
-                        "mapped_add_layer_norm");
-                auto res = make_mapped_add_ln(bop->x, bop->y, wv, bv, norm_shape, eps);
-                if (res.size() >= 2) {
-                    NullablePyObj x_out_obj(to_py_object<VarHolder*>(new VarHolder(move(res[1]))));
-                    if (!x_out_obj.obj) return nullptr;
-                    const bool swapped = no_grad_flag
-                        ? replace_pending_var(x, x_out_obj.obj, nullptr)
-                        : replace_pending_var_training(x, x_out_obj.obj);
-                    if (swapped)
-                        return to_py_object<VarHolder*>(new VarHolder(move(res[0])));
-                }
-            }
-        }
-    }
 
     static auto make_mapped_ln =
         op_constructor<vector<VarPtr>, Var*, Var*, Var*, NanoVector, double>("mapped_layer_norm");

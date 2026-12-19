@@ -250,8 +250,7 @@ def test_mapped_matmul_grad_check_graph_and_version_checks():
 @pytest.mark.parametrize("bg_val", [-5.0, 0.0, 5.0, float("-inf"), float("inf")])
 def test_ascendc_maxpool2x2_nan_propagation_and_return_indices(bg_val):
     """2x2 MaxPool2d must propagate NaN in all 4 window slots (train & no_grad) and return int64 indices."""
-    # Shape [16, 64, 8, 8] has NC=1024 >= 1024, HW=64 <= 512, W%8==0, H%2==0 so BOTH
-    # no_grad (write_idx==0) and training (write_idx==1) execute jt_maxpool2x2_fwd_kernel.
+    # Cover both no_grad and training paths on a 2x2 stride-2 MaxPool2d window.
     base = np.full((16, 64, 8, 8), bg_val, dtype=np.float32)
     # Place NaN in tl (c=0), tr (c=1), bl (c=2), br (c=3) of output window (0, 0).
     base[0, 0, 0, 0] = np.nan
