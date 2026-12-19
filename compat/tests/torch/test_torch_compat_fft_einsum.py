@@ -125,6 +125,8 @@ class TestRFFT(Base):
 
         with patch.object(jt.fft, "_dft_mats", side_effect=AssertionError("dense DFT")):
             for device, _ in _DEVICES:
+                if device == "cuda" and not _test_capability.library_enabled("cufft", backend=jt):
+                    continue
                 x = torch.tensor([1., -1.], dtype=torch.float64, device=device)
                 y = torch.fft.rfft(x, n=131072)
                 self.assertEqual(y.dtype, torch.complex128)

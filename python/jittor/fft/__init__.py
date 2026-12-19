@@ -508,6 +508,8 @@ class _CPUFFT(jt.Function):
 
 def _cpu_fft(value, kind, length, dim, norm):
     """Apply pocketfft along one axis, including the adjoint of padding/truncation."""
+    if length <= 0:
+        raise RuntimeError(f"Invalid number of data points ({length}) specified")
     if isinstance(value, _ComplexNumber):
         value = jt.nn.view_as_complex(value.value)
     dtype = _jittor_dtype_name(value.dtype)
@@ -924,6 +926,8 @@ def irfft(input, n=None, dim=-1, norm=None):
         if backend == "cuda" and _get_cufft_ops() is not None:
             # The fused mirror kernel is inference-only. Keep this mirror in the
             # graph for training, then use the differentiable cuFFT inverse.
+            if _jittor_dtype_name(real.dtype) not in ("float32", "float64"):
+                real, imag = real.float32(), imag.float32()
             spectrum = _make_complex(real, imag)
             transformed = _cufft_1d(spectrum, None, dimension, True, norm=norm)
             if transformed is not None:

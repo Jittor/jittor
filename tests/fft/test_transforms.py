@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 import jittor as jt
+from _helpers import capability
 
 
 @pytest.fixture(params=["cpu", "cuda"] if jt.has_cuda else ["cpu"])
@@ -13,9 +14,12 @@ def device(request):
 
 
 @pytest.fixture
-def forbid_dense_dft(monkeypatch):
+def forbid_dense_dft(device, monkeypatch):
+    if device == "cuda" and not capability.library_enabled("cufft", backend=jt):
+        pytest.skip("Accelerated linear-space FFT requires cuFFT")
+
     def reject_matrix(*args):
-        pytest.fail("long transforms must not construct a dense DFT matrix")
+        pytest.fail("FFT must not construct a dense DFT matrix")
 
     monkeypatch.setattr(jt.fft, "_dft_mats", reject_matrix)
 
@@ -41,6 +45,28 @@ def test_long_real_round_trip_gradient(device, forbid_dense_dft):
     x = jt.ones((131072,), dtype="float64").start_grad()
     y = jt.fft.irfft(jt.fft.rfft(x))
     np.testing.assert_allclose(jt.grad(y.sum(), x).numpy(), 1, atol=1e-12, rtol=0)
+
+
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+def test_irfft_low_precision_real_gradient(device, forbid_dense_dft, dtype):
+    values = np.array([1, -0.75, 0.5, 0.25, -1.25], dtype=np.float32)
+    spectrum = jt.array(values).cast(dtype).start_grad()
+    signal = jt.fft.irfft(spectrum, n=8)
+    grad = jt.grad((signal * signal).sum(), spectrum)
+    expected = np.fft.irfft(values, n=8)
+    basis = np.fft.irfft(np.eye(values.size), n=8)
+    assert signal.dtype == "float32"
+    assert grad.dtype == dtype
+    np.testing.assert_allclose(signal.numpy(), expected, atol=1e-6, rtol=0)
+    np.testing.assert_allclose(grad.float32().numpy(), basis @ (2 * expected), atol=1e-6, rtol=0)
+
+
+@pytest.mark.parametrize("kind", ["fft", "ifft", "rfft"])
+def test_cpu_implicit_zero_length(kind):
+    with jt.flag_scope(use_cuda=0):
+        signal = jt.empty((0, 2), dtype="float32")
+        with pytest.raises(RuntimeError, match=r"Invalid number of data points \(0\) specified"):
+            getattr(jt.fft, kind)(signal, dim=0)
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
