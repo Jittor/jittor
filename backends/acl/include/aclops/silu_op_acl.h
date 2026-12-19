@@ -4,45 +4,19 @@
 
 namespace jittor
 {
-    class SiLUOpRunner : public BaseOpRunner
-    {
+#define JT_ACL_DECL_ACT_RUNNER(Cls) \
+    class Cls : public BaseOpRunner \
+    { \
+    protected: \
+        void executeOp(AclOpRegistry::const_iterator &it) override; \
+    public: \
+        Cls(); \
+    }
 
-    protected:
-        void executeOp(AclOpRegistry::const_iterator &it) override;
-
-    public:
-        SiLUOpRunner();
-    };
-
-    class SiLUBackwardOpRunner : public BaseOpRunner
-    {
-
-    protected:
-        void executeOp(AclOpRegistry::const_iterator &it) override;
-
-    public:
-        SiLUBackwardOpRunner();
-    };
-
-    class SwishOpRunner : public BaseOpRunner
-    {
-
-    protected:
-        void executeOp(AclOpRegistry::const_iterator &it) override;
-
-    public:
-        SwishOpRunner();
-    };
-
-    class SwishBackwardOpRunner : public BaseOpRunner
-    {
-
-    protected:
-        void executeOp(AclOpRegistry::const_iterator &it) override;
-
-    public:
-        SwishBackwardOpRunner();
-    };
+    JT_ACL_DECL_ACT_RUNNER(SiLUOpRunner);
+    JT_ACL_DECL_ACT_RUNNER(SiLUBackwardOpRunner);
+    JT_ACL_DECL_ACT_RUNNER(SwishOpRunner);
+    JT_ACL_DECL_ACT_RUNNER(SwishBackwardOpRunner);
 
     class SwiGluOpRunner : public BaseOpRunner
     {
@@ -64,164 +38,26 @@ namespace jittor
         SwiGluBackwardOpRunner();
     };
 
-    class MishOpRunner : public BaseOpRunner
-    {
-    protected:
-        void executeOp(AclOpRegistry::const_iterator &it) override;
-    public:
-        MishOpRunner();
-    };
+    JT_ACL_DECL_ACT_RUNNER(MishOpRunner);
+    JT_ACL_DECL_ACT_RUNNER(MishBackwardOpRunner);
+    JT_ACL_DECL_ACT_RUNNER(LogSigmoidOpRunner);
+    JT_ACL_DECL_ACT_RUNNER(LogSigmoidForwardOpRunner);
+    JT_ACL_DECL_ACT_RUNNER(LogSigmoidBackwardOpRunner);
+    JT_ACL_DECL_ACT_RUNNER(SoftplusOpRunner);
+    JT_ACL_DECL_ACT_RUNNER(SoftplusBackwardOpRunner);
+    JT_ACL_DECL_ACT_RUNNER(SeluOpRunner);
+    JT_ACL_DECL_ACT_RUNNER(SeluBackwardOpRunner);
+    JT_ACL_DECL_ACT_RUNNER(EluOpRunner);
+    JT_ACL_DECL_ACT_RUNNER(EluBackwardOpRunner);
+    JT_ACL_DECL_ACT_RUNNER(CeluOpRunner);
+    JT_ACL_DECL_ACT_RUNNER(HardswishOpRunner);
+    JT_ACL_DECL_ACT_RUNNER(HardswishBackwardOpRunner);
+    JT_ACL_DECL_ACT_RUNNER(HardsigmoidOpRunner);
+    JT_ACL_DECL_ACT_RUNNER(HardsigmoidBackwardOpRunner);
+    JT_ACL_DECL_ACT_RUNNER(PreluOpRunner);
+    JT_ACL_DECL_ACT_RUNNER(PreluBackwardOpRunner);
+    JT_ACL_DECL_ACT_RUNNER(GluOpRunner);
+    JT_ACL_DECL_ACT_RUNNER(GluBackwardOpRunner);
 
-    class MishBackwardOpRunner : public BaseOpRunner
-    {
-    protected:
-        void executeOp(AclOpRegistry::const_iterator &it) override;
-    public:
-        MishBackwardOpRunner();
-    };
-
-    class LogSigmoidOpRunner : public BaseOpRunner
-    {
-    protected:
-        void executeOp(AclOpRegistry::const_iterator &it) override;
-    public:
-        LogSigmoidOpRunner();
-    };
-
-    class LogSigmoidForwardOpRunner : public BaseOpRunner
-    {
-    protected:
-        void executeOp(AclOpRegistry::const_iterator &it) override;
-    public:
-        LogSigmoidForwardOpRunner();
-    };
-
-    class LogSigmoidBackwardOpRunner : public BaseOpRunner
-    {
-    protected:
-        void executeOp(AclOpRegistry::const_iterator &it) override;
-    public:
-        LogSigmoidBackwardOpRunner();
-    };
-
-    class SoftplusOpRunner : public BaseOpRunner
-    {
-    protected:
-        void executeOp(AclOpRegistry::const_iterator &it) override;
-    public:
-        SoftplusOpRunner();
-    };
-
-    class SoftplusBackwardOpRunner : public BaseOpRunner
-    {
-    protected:
-        void executeOp(AclOpRegistry::const_iterator &it) override;
-    public:
-        SoftplusBackwardOpRunner();
-    };
-
-    class SeluOpRunner : public BaseOpRunner
-    {
-    protected:
-        void executeOp(AclOpRegistry::const_iterator &it) override;
-    public:
-        SeluOpRunner();
-    };
-
-    class SeluBackwardOpRunner : public BaseOpRunner
-    {
-    protected:
-        void executeOp(AclOpRegistry::const_iterator &it) override;
-    public:
-        SeluBackwardOpRunner();
-    };
-
-    class EluOpRunner : public BaseOpRunner
-    {
-    protected:
-        void executeOp(AclOpRegistry::const_iterator &it) override;
-    public:
-        EluOpRunner();
-    };
-
-    class EluBackwardOpRunner : public BaseOpRunner
-    {
-    protected:
-        void executeOp(AclOpRegistry::const_iterator &it) override;
-    public:
-        EluBackwardOpRunner();
-    };
-
-    class CeluOpRunner : public BaseOpRunner
-    {
-    protected:
-        void executeOp(AclOpRegistry::const_iterator &it) override;
-    public:
-        CeluOpRunner();
-    };
-
-    class HardswishOpRunner : public BaseOpRunner
-    {
-    protected:
-        void executeOp(AclOpRegistry::const_iterator &it) override;
-    public:
-        HardswishOpRunner();
-    };
-
-    class HardswishBackwardOpRunner : public BaseOpRunner
-    {
-    protected:
-        void executeOp(AclOpRegistry::const_iterator &it) override;
-    public:
-        HardswishBackwardOpRunner();
-    };
-
-    class HardsigmoidOpRunner : public BaseOpRunner
-    {
-    protected:
-        void executeOp(AclOpRegistry::const_iterator &it) override;
-    public:
-        HardsigmoidOpRunner();
-    };
-
-    class HardsigmoidBackwardOpRunner : public BaseOpRunner
-    {
-    protected:
-        void executeOp(AclOpRegistry::const_iterator &it) override;
-    public:
-        HardsigmoidBackwardOpRunner();
-    };
-
-    class PreluOpRunner : public BaseOpRunner
-    {
-    protected:
-        void executeOp(AclOpRegistry::const_iterator &it) override;
-    public:
-        PreluOpRunner();
-    };
-
-    class PreluBackwardOpRunner : public BaseOpRunner
-    {
-    protected:
-        void executeOp(AclOpRegistry::const_iterator &it) override;
-    public:
-        PreluBackwardOpRunner();
-    };
-
-    class GluOpRunner : public BaseOpRunner
-    {
-    protected:
-        void executeOp(AclOpRegistry::const_iterator &it) override;
-    public:
-        GluOpRunner();
-    };
-
-    class GluBackwardOpRunner : public BaseOpRunner
-    {
-    protected:
-        void executeOp(AclOpRegistry::const_iterator &it) override;
-    public:
-        GluBackwardOpRunner();
-    };
-
+#undef JT_ACL_DECL_ACT_RUNNER
 }

@@ -7,67 +7,64 @@ from ._code import acl_emit, acl_program, cached_program, scalar_key
 _PROGRAMS = {}
 
 
+def _act_bwd_src(runner_cls, jt_name, inputs=("dout", "in0")):
+    adds = "\n".join(f"op.add({arg}, true);" for arg in inputs)
+    return (
+        f"\n// aclop\n{runner_cls} op;\n{adds}\nop.add(out0, false);\n"
+        f'op.jt_name = "{jt_name}";\nop.run();\n'
+    )
 
 
-_MISH_GRAD_SRC = """
-// aclop
-MishBackwardOpRunner op;
-op.add(dout, true);
-op.add(in0, true);
-op.add(out0, false);
-op.jt_name = "mish_backward";
-op.run();
-"""
+def _attr_act_program(fwd_op, bwd_op, fwd_attrs, bwd_attrs=None):
+    bwd = code_program([
+        f"\n// aclop\n{bwd_op}OpRunner op;\nop.add(dout, true);\nop.add(in0, true);\nop.add(out0, false);\n",
+        attribute_program(bwd_op, fwd_attrs if bwd_attrs is None else bwd_attrs),
+        "\nop.run();\n",
+    ])
+    return acl_program(fwd_op, 1, 1, attributes=fwd_attrs, cuda_grad_src=[bwd])
 
-_LOGSIGMOID_GRAD_SRC = """
-// aclop
-LogSigmoidBackwardOpRunner op;
-op.add(dout, true);
-op.add(in0, true);
-op.add(pout1, true);
-op.add(out0, false);
-op.jt_name = "logsigmoid_backward";
-op.run();
-"""
 
-_SELU_GRAD_SRC = """
-// aclop
-SeluBackwardOpRunner op;
-op.add(dout, true);
-op.add(pout0, true);
-op.add(out0, false);
-op.jt_name = "selu_backward";
-op.run();
-"""
+def _emit_simple_act(x, key, op_name, bwd_runner, bwd_jt_name):
+    prog = cached_program(
+        _PROGRAMS, key,
+        lambda: acl_program(op_name, 1, 1, cuda_grad_src=[_act_bwd_src(bwd_runner, bwd_jt_name)]),
+    )
+    return acl_emit(prog, [x], [x.dtype], [x.shape])[0]
 
-_HARDSWISH_GRAD_SRC = """
-// aclop
-HardswishBackwardOpRunner op;
-op.add(dout, true);
-op.add(in0, true);
-op.add(out0, false);
-op.jt_name = "hardswish_backward";
-op.run();
-"""
 
-_HARDSIGMOID_GRAD_SRC = """
-// aclop
-HardsigmoidBackwardOpRunner op;
-op.add(dout, true);
-op.add(in0, true);
-op.add(out0, false);
-op.jt_name = "hardsigmoid_backward";
-op.run();
-"""
+def _emit_multi_act(x, key, op_name, bwd_runner, bwd_jt_name, inputs):
+    prog = cached_program(
+        _PROGRAMS, key,
+        lambda: acl_program(
+            op_name, 1, 1, multi_grad_output=0, multi_grad_input_count=1,
+            multi_grad_src=_act_bwd_src(bwd_runner, bwd_jt_name, inputs),
+        ),
+    )
+    return acl_emit(prog, [x], [x.dtype], [x.shape])[0]
 
 
 class MishACL:
     def __call__(self, x):
-        prog = cached_program(_PROGRAMS, 
-            "mish",
-            lambda: acl_program("Mish", 1, 1, cuda_grad_src=[_MISH_GRAD_SRC]),
-        )
-        return acl_emit(prog, [x], [x.dtype], [x.shape])[0]
+        return _emit_simple_act(x, "mish", "Mish", "MishBackwardOpRunner", "mish_backward")
+
+
+class SeluACL:
+    def __call__(self, x):
+        return _emit_multi_act(x, "selu", "Selu", "SeluBackwardOpRunner", "selu_backward", ("dout", "pout0"))
+
+
+class HardswishACL:
+    def __call__(self, x):
+        return _emit_simple_act(x, "hardswish", "Hardswish", "HardswishBackwardOpRunner", "hardswish_backward")
+
+
+class HardsigmoidACL:
+    def __call__(self, x):
+        return _emit_simple_act(x, "hardsigmoid", "Hardsigmoid", "HardsigmoidBackwardOpRunner", "hardsigmoid_backward")
+
+_LOGSIGMOID_GRAD_SRC = _act_bwd_src(
+    "LogSigmoidBackwardOpRunner", "logsigmoid_backward", ("dout", "in0", "pout1")
+)
 
 
 class LogSigmoidACL:
@@ -75,15 +72,12 @@ class LogSigmoidACL:
         if getattr(jt.flags, "no_grad", 0) or x.is_stop_grad():
             prog = cached_program(_PROGRAMS, "logsigmoid_ng", lambda: acl_program("LogSigmoid", 1, 1))
             return acl_emit(prog, [x], [x.dtype], [x.shape])[0]
-        prog = cached_program(_PROGRAMS, 
+        prog = cached_program(
+            _PROGRAMS,
             "logsigmoid_tr",
             lambda: acl_program(
-                "LogSigmoidForward",
-                1,
-                2,
-                multi_grad_output=0,
-                multi_grad_input_count=1,
-                multi_grad_src=_LOGSIGMOID_GRAD_SRC,
+                "LogSigmoidForward", 1, 2,
+                multi_grad_output=0, multi_grad_input_count=1, multi_grad_src=_LOGSIGMOID_GRAD_SRC,
             ),
         )
         return acl_emit(prog, [x], [x.dtype, x.dtype], [x.shape, x.shape])[0]
@@ -91,34 +85,11 @@ class LogSigmoidACL:
 
 class SoftplusACL:
     def __call__(self, x, beta=1.0, threshold=20.0):
-        b = float(beta)
-        t = float(threshold)
-        key = ("softplus", scalar_key(b), scalar_key(t))
-
-        def _build():
-            attrs = {"beta": b, "threshold": t}
-            bwd = code_program([
-                "\n// aclop\nSoftplusBackwardOpRunner op;\nop.add(dout, true);\nop.add(in0, true);\nop.add(out0, false);\n",
-                attribute_program("SoftplusBackward", attrs),
-                "\nop.run();\n",
-            ])
-            return acl_program("Softplus", 1, 1, attributes=attrs, cuda_grad_src=[bwd])
-
-        return acl_emit(cached_program(_PROGRAMS, key, _build), [x], [x.dtype], [x.shape])[0]
-
-
-class SeluACL:
-    def __call__(self, x):
-        prog = cached_program(_PROGRAMS, 
-            "selu",
-            lambda: acl_program(
-                "Selu",
-                1,
-                1,
-                multi_grad_output=0,
-                multi_grad_input_count=1,
-                multi_grad_src=_SELU_GRAD_SRC,
-            ),
+        b, t = float(beta), float(threshold)
+        prog = cached_program(
+            _PROGRAMS,
+            ("softplus", scalar_key(b), scalar_key(t)),
+            lambda: _attr_act_program("Softplus", "SoftplusBackward", {"beta": b, "threshold": t}),
         )
         return acl_emit(prog, [x], [x.dtype], [x.shape])[0]
 
@@ -126,72 +97,38 @@ class SeluACL:
 class EluACL:
     def __call__(self, x, alpha=1.0):
         a = float(alpha)
-        key = ("elu", scalar_key(a))
-
-        def _build():
-            attrs = {"alpha": a, "scale": 1.0, "inputScale": 1.0, "isResult": False}
-            bwd = code_program([
-                "\n// aclop\nEluBackwardOpRunner op;\nop.add(dout, true);\nop.add(in0, true);\nop.add(out0, false);\n",
-                attribute_program("EluBackward", attrs),
-                "\nop.run();\n",
-            ])
-            return acl_program("Elu", 1, 1, attributes=attrs, cuda_grad_src=[bwd])
-
-        return acl_emit(cached_program(_PROGRAMS, key, _build), [x], [x.dtype], [x.shape])[0]
+        attrs = {"alpha": a, "scale": 1.0, "inputScale": 1.0, "isResult": False}
+        prog = cached_program(
+            _PROGRAMS,
+            ("elu", scalar_key(a)),
+            lambda: _attr_act_program("Elu", "EluBackward", attrs),
+        )
+        return acl_emit(prog, [x], [x.dtype], [x.shape])[0]
 
 
 class CeluACL:
     def __call__(self, x, alpha=1.0):
         a = float(alpha)
-        key = ("celu", scalar_key(a))
-
-        def _build():
-            fwd_attrs = {"alpha": a}
-            bwd_attrs = {"alpha": a, "scale": 1.0, "inputScale": 1.0 / a, "isResult": False}
-            bwd = code_program([
-                "\n// aclop\nEluBackwardOpRunner op;\nop.add(dout, true);\nop.add(in0, true);\nop.add(out0, false);\n",
-                attribute_program("EluBackward", bwd_attrs),
-                "\nop.run();\n",
-            ])
-            return acl_program("Celu", 1, 1, attributes=fwd_attrs, cuda_grad_src=[bwd])
-
-        return acl_emit(cached_program(_PROGRAMS, key, _build), [x], [x.dtype], [x.shape])[0]
-
-
-class HardswishACL:
-    def __call__(self, x):
-        prog = cached_program(_PROGRAMS, 
-            "hardswish",
-            lambda: acl_program("Hardswish", 1, 1, cuda_grad_src=[_HARDSWISH_GRAD_SRC]),
-        )
-        return acl_emit(prog, [x], [x.dtype], [x.shape])[0]
-
-
-class HardsigmoidACL:
-    def __call__(self, x):
-        prog = cached_program(_PROGRAMS, 
-            "hardsigmoid",
-            lambda: acl_program("Hardsigmoid", 1, 1, cuda_grad_src=[_HARDSIGMOID_GRAD_SRC]),
+        prog = cached_program(
+            _PROGRAMS,
+            ("celu", scalar_key(a)),
+            lambda: _attr_act_program(
+                "Celu", "EluBackward", {"alpha": a},
+                {"alpha": a, "scale": 1.0, "inputScale": 1.0 / a, "isResult": False},
+            ),
         )
         return acl_emit(prog, [x], [x.dtype], [x.shape])[0]
 
 
 class HardtanhACL:
     def __call__(self, x, min_val=-1.0, max_val=1.0):
-        lo = float(min_val)
-        hi = float(max_val)
-        key = ("hardtanh", scalar_key(lo), scalar_key(hi))
-
-        def _build():
-            attrs = {"minVal": lo, "maxVal": hi}
-            bwd = code_program([
-                "\n// aclop\nHardtanhBackwardOpRunner op;\nop.add(dout, true);\nop.add(in0, true);\nop.add(out0, false);\n",
-                attribute_program("HardtanhBackward", attrs),
-                "\nop.run();\n",
-            ])
-            return acl_program("Hardtanh", 1, 1, attributes=attrs, cuda_grad_src=[bwd])
-
-        return acl_emit(cached_program(_PROGRAMS, key, _build), [x], [x.dtype], [x.shape])[0]
+        lo, hi = float(min_val), float(max_val)
+        prog = cached_program(
+            _PROGRAMS,
+            ("hardtanh", scalar_key(lo), scalar_key(hi)),
+            lambda: _attr_act_program("Hardtanh", "HardtanhBackward", {"minVal": lo, "maxVal": hi}),
+        )
+        return acl_emit(prog, [x], [x.dtype], [x.shape])[0]
 
 
 class GluACL:
@@ -201,18 +138,12 @@ class GluACL:
             axis += int(x.ndim)
         out_shape = list(x.shape)
         out_shape[axis] //= 2
-        key = ("glu", axis)
-
-        def _build():
-            attrs = {"dim": axis}
-            bwd = code_program([
-                "\n// aclop\nGluBackwardOpRunner op;\nop.add(dout, true);\nop.add(in0, true);\nop.add(out0, false);\n",
-                attribute_program("GluBackward", attrs),
-                "\nop.run();\n",
-            ])
-            return acl_program("Glu", 1, 1, attributes=attrs, cuda_grad_src=[bwd])
-
-        return acl_emit(cached_program(_PROGRAMS, key, _build), [x], [x.dtype], [out_shape])[0]
+        prog = cached_program(
+            _PROGRAMS,
+            ("glu", axis),
+            lambda: _attr_act_program("Glu", "GluBackward", {"dim": axis}),
+        )
+        return acl_emit(prog, [x], [x.dtype], [out_shape])[0]
 
 
 class PreluACL(jt.Function):
