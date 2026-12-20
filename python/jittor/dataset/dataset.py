@@ -1015,11 +1015,14 @@ class ImageFolder(Dataset):
     A image classify dataset, load image and label from directory::
     
         * root/label1/img1.png
-        * root/label1/img2.png
+        * root/label1/subdir/img2.png
         * ...
         * root/label2/img1.png
         * root/label2/img2.png
         * ...
+
+    Each immediate subdirectory of the root defines a class. Images in
+    nested directories keep the label of that top-level class.
 
     Args::
 
@@ -1053,7 +1056,7 @@ class ImageFolder(Dataset):
             for dname, _, fnames in sorted(os.walk(class_dir, followlinks=True)):
                 for fname in sorted(fnames):
                     if os.path.splitext(fname)[-1].lower() in image_exts:
-                        path = os.path.join(class_dir, fname)
+                        path = os.path.join(dname, fname)
                         self.imgs.append((path, i))
         LOG.i(f"Found {len(self.classes)} classes and {len(self.imgs)} images.")
         self.set_attrs(total_len=len(self.imgs))

@@ -600,6 +600,26 @@ class Tester(unittest.TestCase):
             self.assertTrue(samples_from_standard_normal(normalized))
         random.setstate(random_state)
 
+    def test_normalize_pil_rgb_channels(self):
+        mean = [0.1, 0.4, 0.8]
+        std = [0.25, 0.4, 0.55]
+        for width in (3, 5):
+            # Width 3 also admits incorrect broadcasting along columns.
+            pixels = np.arange(2 * width * 3, dtype=np.uint8).reshape(2, width, 3) * 8
+            img = Image.fromarray(pixels)
+            expected = ((pixels / 255.0 - mean) / std).transpose(2, 0, 1)
+            for m, s in ((mean, std), (np.float32(mean), np.float32(std))):
+                with self.subTest(width=width, stats=type(m)):
+                    actual = transform.image_normalize(img, m, s)
+                    np.testing.assert_allclose(actual, expected, atol=1e-6)
+                    np.testing.assert_array_equal(
+                        actual, transform.image_normalize(transform.to_tensor(img), m, s)
+                    )
+
+    def test_normalize_pil_zero_std(self):
+        with self.assertRaisesRegex(ValueError, "std cannot be zero"):
+            transform.image_normalize(Image.new("RGB", (5, 2)), [0.5], [0.0])
+
     def test_normalize_different_dtype(self):
         for dtype1 in ['float32', 'float64']:
             img = jt.random((3, 10, 10), dtype=dtype1)

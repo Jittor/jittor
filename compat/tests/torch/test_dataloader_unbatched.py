@@ -12,20 +12,54 @@ class SizedStream(torch.utils.data.IterableDataset):
         return iter((1, 2, 3))
 
 
-@pytest.mark.parametrize("workers", (0, 2))
-@pytest.mark.parametrize("dataset", ([1, 2, 3], SizedStream()))
-def test_unbatched_loader_calls_collate_on_each_sample(workers, dataset):
+@pytest.mark.parametrize("factory,source", (
+    (torch.utils.data.BatchSampler, range(3)),
+    (torch.utils.data.DataLoader, range(3)),
+    (torch.utils.data.DataLoader, SizedStream()),
+))
+@pytest.mark.parametrize("batch_size,drop_last,option", (
+    (0, False, "batch_size"),
+    (-1, False, "batch_size"),
+    (True, False, "batch_size"),
+    (2.5, False, "batch_size"),
+    ("2", False, "batch_size"),
+    (2, 0, "drop_last"),
+    (2, "False", "drop_last"),
+))
+def test_invalid_batch_options_raise_at_construction(factory, source, batch_size, drop_last, option):
+    with pytest.raises(ValueError, match=option):
+        factory(source, batch_size=batch_size, drop_last=drop_last)
+
+
+def test_batch_sampler_requires_size_even_when_loader_can_disable_batching():
+    with pytest.raises(ValueError, match="batch_size"):
+        torch.utils.data.BatchSampler(range(3), batch_size=None, drop_last=False)
+
+
+# Each worker gets its own copy of the unsharded stream.
+@pytest.mark.parametrize("dataset,workers,expected", (
+    ([1, 2, 3], 0, [10, 20, 30]),
+    ([1, 2, 3], 2, [10, 20, 30]),
+    (SizedStream(), 0, [10, 20, 30]),
+    (SizedStream(), 2, [10, 10, 20, 20, 30, 30]),
+))
+def test_unbatched_loader_calls_collate_on_each_sample(dataset, workers, expected):
     loader = torch.utils.data.DataLoader(
         dataset, batch_size=None, num_workers=workers,
         collate_fn=lambda sample: ("sample", sample * 10))
-    assert list(loader) == [("sample", 10), ("sample", 20), ("sample", 30)]
+    assert list(loader) == [("sample", value) for value in expected]
 
 
-@pytest.mark.parametrize("workers", (0, 2))
-def test_sized_iterable_dataset_batches_without_indexing(workers):
+@pytest.mark.parametrize("workers,drop_last,expected", (
+    (0, False, [(1, 2), (3,)]),
+    (0, True, [(1, 2)]),
+    (2, False, [(1, 2), (1, 2), (3,), (3,)]),
+    (2, True, [(1, 2), (1, 2)]),
+))
+def test_sized_iterable_dataset_batches_without_indexing(workers, drop_last, expected):
     loader = torch.utils.data.DataLoader(
-        SizedStream(), batch_size=2, num_workers=workers, collate_fn=tuple)
-    assert list(loader) == [(1, 2), (3,)]
+        SizedStream(), batch_size=2, num_workers=workers, drop_last=drop_last, collate_fn=tuple)
+    assert list(loader) == expected
 
 
 def test_unbatched_default_preserves_sample_structure():
