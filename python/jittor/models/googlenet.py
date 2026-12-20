@@ -75,13 +75,11 @@ class GoogLeNet(nn.Module):
         x = self.inception3b(x)
         x = self.maxpool3(x)
         x = self.inception4a(x)
-        if (self.aux1 is not None):
-            aux1 = self.aux1(x)
+        aux1 = self.aux1(x) if self.aux1 is not None else None
         x = self.inception4b(x)
         x = self.inception4c(x)
         x = self.inception4d(x)
-        if (self.aux2 is not None):
-            aux2 = self.aux2(x)
+        aux2 = self.aux2(x) if self.aux2 is not None else None
         x = self.inception4e(x)
         x = self.maxpool4(x)
         x = self.inception5a(x)
@@ -97,9 +95,7 @@ class GoogLeNet(nn.Module):
         return x
 
     def execute(self, x):
-        (x, aux1, aux2) = self._forward(x)
-        aux_defined = (self.aux_logits)
-        return self.eager_outputs(x, aux2, aux1)
+        return self.eager_outputs(*self._forward(x))
 
 class Inception(nn.Module):
 
