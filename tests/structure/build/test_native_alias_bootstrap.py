@@ -26,6 +26,21 @@ print("NATIVE_WITHOUT_COMPAT_OK")
     assert "NATIVE_WITHOUT_COMPAT_OK" in result.stdout
 
 
+def test_native_checkpoint_replay_does_not_import_torch_compat():
+    script = r'''
+import sys
+import jittor as jt
+from jittor.autograd.checkpoint import checkpoint
+
+x = jt.array([1., 2.])
+y = checkpoint(lambda t: t * t, x, preserve_rng_state=False)
+assert jt.grad(y.sum(), x).numpy().tolist() == [2., 4.]
+assert "jittor.compat.torch" not in sys.modules
+'''
+    result = run_python_child(["-c", script], without_torch_mode=True, merge_stderr=True)
+    assert result.returncode == 0, result.stdout
+
+
 def test_requested_but_missing_compat_has_an_installation_error():
     script = r'''
 import importlib.abc

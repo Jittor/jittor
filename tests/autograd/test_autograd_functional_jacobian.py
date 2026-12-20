@@ -42,6 +42,21 @@ class TestJacobian(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             jacobian(fn, x, strategy="forward-mode")
 
+    def test_empty_jacobian_blocks(self):
+        for strategy in ("reverse-mode", "forward-mode"):
+            with self.subTest(strategy=strategy):
+                x = jt.array64(X)
+                y = jt.zeros((0, 2))
+                jac = jacobian(lambda a, b: (a * 2 + b.sum(), b * a.sum().float32()), (x, y),
+                               vectorize=True, strategy=strategy)
+                self.assertEqual([[tuple(block.shape) for block in row] for row in jac],
+                                 [[(3, 3), (3, 0, 2)], [(0, 2, 3), (0, 2, 0, 2)]])
+                np.testing.assert_array_equal(jac[0][0].numpy(), 2 * np.eye(3))
+                for i, row in enumerate(jac):
+                    for j, block in enumerate(row):
+                        expected = (x, y)[j if strategy == "reverse-mode" else i]
+                        self.assertEqual(block.dtype, expected.dtype)
+
     def test_create_graph_keeps_history(self):
         x = jt.array64(X)
         jac = jacobian(lambda a: (a ** 3).sum(), x, create_graph=True)
