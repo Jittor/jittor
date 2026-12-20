@@ -229,6 +229,32 @@ def _storage_root_and_layout(v):
     return cur, int(v._storage_offset()), tuple(int(s) for s in v._storage_strides())
 
 
+def _projection_layout(v, first_root):
+    if not v.is_finished:
+        return _storage_root_and_layout(v)
+    # A no-grad slice of an already materialized C can share storage without
+    # retaining any getitem producer. Recover the allocation and check that
+    # the complete projection lies inside the dense alias passed to jt.code.
+    if not v._mem_ptr_now:
+        return None
+    root = v._storage_flat_view()
+    if root.dtype != v.dtype or root._storage_offset() or not root._storage_is_contiguous():
+        return None
+    if first_root is not None:
+        # Each flat alias has a fresh Var id. Require identical storage and
+        # reuse only the first alias for the whole sequence.
+        if not root._same_step_storage(first_root):
+            return None
+        root = first_root
+    offset = int(v._storage_offset())
+    strides = tuple(int(s) for s in v._storage_strides())
+    if offset < 0 or any(s < 0 for s in strides):
+        return None
+    if offset + sum((n - 1) * s for n, s in zip(v.shape, strides)) >= root.numel():
+        return None
+    return root, offset, strides
+
+
 def _peel_broadcast_4d(v, expected_shape):
     """Unwrap a broadcast_to (and optional reshape/getitem/cast) feeding a 4-D [B, D, L, N] op.
 
@@ -337,7 +363,9 @@ def _try_match_discretized(a_root, u_root, B, D, L, N):
                     a_var = cand_log
                     a_is_log = True
     if not a_is_log:
-        if (tuple(int(s) for s in a_var.shape) != (D, N)
+        # A materialized singleton reshape has no producer to peel. Its
+        # contiguous (1, D, 1, N) storage has the same linear d*N+n layout.
+        if (tuple(int(s) for s in a_var.shape) not in ((D, N), (1, D, 1, N))
                 or not a_var._storage_is_contiguous() or a_var._storage_offset() != 0):
             return None
 
@@ -566,7 +594,7 @@ def try_linear_scan_stack(values, dim):
             rc_inps = rhs_src._inputs()
             if len(rc_inps) == 1 and tuple(int(s) for s in rc_inps[0].shape) == tuple(int(s) for s in rhs_src.shape):
                 rhs_src = rc_inps[0]
-        c_ly = _storage_root_and_layout(rhs_src)
+        c_ly = _projection_layout(rhs_src, c_layouts[0][0] if i else None)
         if c_ly is None or c_ly[2][1] != 1:
             return None
         states[i] = st

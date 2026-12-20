@@ -711,13 +711,17 @@ def div(input, other, *, rounding_mode=None, out=None):
     signs differ) so it stays exact past the float32 mantissa; on floats it is
     the quotient rounded toward zero.
 
-    ``out`` is accepted for API shape compatibility and is not populated, the
-    same boundary the other approximate fallbacks in this package keep.
+    An optional ``out`` receives the result after rounding and is returned.
     """
-    from . import (
-        _native_div,
-        jt,
-    )
+    result = _div_result(input, other, rounding_mode)
+    if out is not None:
+        from ..core import _write_tensor_out
+        return _write_tensor_out(out, result, "div", inputs=(input, other))
+    return result
+
+
+def _div_result(input, other, rounding_mode):
+    from . import _native_div, jt
 
     if rounding_mode not in (None, "trunc", "floor"):
         raise RuntimeError(
@@ -747,12 +751,7 @@ divide = div
 
 def true_divide(dividend, divisor, *, out=None):
     """``torch.true_divide``: alias for true division with optional ``out=``."""
-    result = div(dividend, divisor, rounding_mode=None)
-    if out is not None:
-        if tuple(out.shape) != tuple(result.shape):
-            out.resize_(result.shape)
-        return out.copy_(result)
-    return result
+    return div(dividend, divisor, out=out)
 
 
 # Cody (1969) Chebyshev rational approximations for erfcx(x) = exp(x^2) * erfc(x)

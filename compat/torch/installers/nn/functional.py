@@ -1,5 +1,6 @@
 import math
 import operator
+import warnings
 
 from jittor.nn.functional.interpolation import _interpolate_antialiased
 from jittor.nn.functional.loss import _checked_class_target, _legacy_reduction, smooth_l1_loss as _native_smooth_l1
@@ -389,17 +390,6 @@ def _activation_result(input, output, inplace):
         from ..tensor.method_api import _ip
         return _ip(input, output, preserve_storage=True)
     return output
-
-
-def _stable_expm1(input):
-    # Keep sinh(x) unhalved so the smallest subnormal survives near zero.
-    # The tail avoids cancellation between large negative sinh terms.
-    tail_input = jt.ternary(input < -1.0, input, -2.0)
-    near_input = jt.ternary(input < -1.0, -1.0, input)
-    half_sinh = jt.sinh(near_input * 0.5)
-    near = jt.sinh(near_input) + 2.0 * half_sinh * half_sinh
-    tail = jt.exp(tail_input) - 1.0
-    return jt.ternary(input < -1.0, tail, near)
 
 
 def _pool1d_scalar(value):
@@ -1115,9 +1105,19 @@ def _api_F_logsigmoid(input):
     return -jt.nn.softplus(-input)
 
 
-def _api_F_softmin(input, dim=-1, _stacklevel=3, dtype=None):
-    nn = get_install_context(jt).target_namespace.nn
-    return nn.softmax(-input, dim=dim)
+def _api_F_softmin(input, dim=None, _stacklevel=3, dtype=None):
+    if dim is None:
+        # Native softmax picks the axis by rank. Warn here, one frame closer
+        # to the caller than PyTorch's dimension helper.
+        warnings.warn(
+            "Implicit dimension choice for softmin has been deprecated. "
+            "Change the call to include dim=X as an argument.",
+            stacklevel=_stacklevel - 1,
+        )
+    compute_dtype = _dtype_to_str(input.dtype if dtype is None else dtype)
+    if compute_dtype not in ("float16", "bfloat16", "float32", "float64"):
+        raise NotImplementedError(f"softmin not implemented for '{compute_dtype}'")
+    return _softmax(-input, dim=dim, dtype=dtype)
 
 
 def _api_F_tanhshrink(input):

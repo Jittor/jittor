@@ -9,6 +9,9 @@ from _helpers import capability as _test_capability
 import unittest
 import jittor as jt
 import numpy as np
+from _helpers.common import JittorTestCase
+from _helpers.device_types import instantiate_device_type_tests
+from jittor._runtime.fallback import forbid_backend_fallbacks
 
 def concat2(arr, dim):
     '''Concat Operator can concat a list of jt Var at a specfic dimension.
@@ -181,6 +184,27 @@ class TestConcatOp(unittest.TestCase):
  [117.14450249 119.22320442 119.2380328  119.63622556]]
 
         '''
+
+
+class TestConcatEmptyGradient(JittorTestCase):
+    def test_empty_slices_keep_their_gradient_edges(self, device):
+        for widths in ((0, 0), (0, 2, 0, 1, 0)):
+            with self.subTest(widths=widths), forbid_backend_fallbacks():
+                arrays = [np.full((2, n), i, "float32") for i, n in enumerate(widths)]
+                xs = [jt.array(a).start_grad() for a in arrays]
+                out = jt.concat(xs, dim=-1)
+                self.assertFalse(out.is_stop_grad())
+                # A disconnected input would otherwise also get an empty gradient.
+                with jt.flag_scope(missing_grad_error=1):
+                    grads = jt.grad((out * out).sum(), xs)
+                np.testing.assert_array_equal(out.numpy(), np.concatenate(arrays, axis=-1))
+                for a, g in zip(arrays, grads):
+                    np.testing.assert_array_equal(g.numpy(), 2 * a)
+                    if a.size:
+                        self.assertEqual(g.location(), "cpu" if device == "cpu" else "device")
+
+
+instantiate_device_type_tests(TestConcatEmptyGradient, globals())
 
 
 class TestConcatGradient(unittest.TestCase):

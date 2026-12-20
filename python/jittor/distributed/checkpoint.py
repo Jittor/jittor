@@ -168,15 +168,28 @@ def _parameter_names(model, optimizer):
     return groups
 
 
+def _check_optimizer_protocol(state):
+    # Older checkpoints and native ZeRO use the defaults-only protocol.
+    if not isinstance(state, dict) or set(state) not in (
+            {"defaults"}, {"defaults", "_zero_grad", "_absent_grads"}):
+        raise NotImplementedError("training checkpoint requires the native Optimizer state_dict protocol")
+
+
+def _check_gradient_boundary(state):
+    if "_zero_grad" in state and (state["_zero_grad"] is not True
+                                  or not isinstance(state["_absent_grads"], (list, tuple))
+                                  or state["_absent_grads"]):
+        raise ValueError("native training checkpoint requires a completed optimizer step or zero_grad boundary")
+
+
 def _optimizer_state(model, optimizer):
     source = optimizer.state_dict()
-    if not isinstance(source, dict) or set(source) != {"defaults"}:
-        raise NotImplementedError("training checkpoint requires the native Optimizer state_dict protocol")
+    _check_optimizer_protocol(source)
     defaults = dict(source["defaults"])
     defaults["param_groups"] = [dict((key, value) for key, value in group.items() if key != "params")
                                for group in defaults["param_groups"]]
     return {"class": type(optimizer).__module__ + "." + type(optimizer).__qualname__,
-            "param_names": _parameter_names(model, optimizer), "state": {"defaults": defaults}}
+            "param_names": _parameter_names(model, optimizer), "state": dict(source, defaults=defaults)}
 
 
 def _rng_snapshot():
@@ -229,8 +242,7 @@ def save_training_state(model, optimizer, checkpoint_id, *, extra=None,
                         process_group=None, store=None, overwrite=False, timeout=60):
     """Save native owners and each rank's RNG at a completed-step boundary.
 
-    Pending gradient accumulation is refused because the native optimizer's
-    private backward latch is not represented by its public state_dict.
+    Call after an optimizer step or zero_grad(), with no pending gradients.
     """
     if getattr(optimizer, "_Optimizer__zero_grad", None) is not True:
         raise NotImplementedError("native training checkpoint requires a completed optimizer step or zero_grad boundary")
@@ -264,6 +276,7 @@ def save_training_state(model, optimizer, checkpoint_id, *, extra=None,
                                                 for name, value in zip(names, values))
     from .fsdp.checkpoint import _encode
     _encode(state, model)
+    _check_gradient_boundary(state["optimizer"]["state"])
     return save(state, checkpoint_id, process_group=process_group, store=store,
                 overwrite=overwrite, timeout=timeout)
 
@@ -287,6 +300,8 @@ def load_training_state(model, optimizer, checkpoint_id, *, process_group=None):
     if state.get("tensor_parallel", {}) != _tensor_parallel_layout(model):
         raise ValueError("native checkpoint tensor-parallel ownership/layout mismatch")
     saved_optimizer = state["optimizer"]
+    _check_optimizer_protocol(saved_optimizer["state"])
+    _check_gradient_boundary(saved_optimizer["state"])
     expected_class = type(optimizer).__module__ + "." + type(optimizer).__qualname__
     if saved_optimizer["class"] != expected_class:
         raise ValueError("native checkpoint optimizer type mismatch")

@@ -2315,6 +2315,14 @@ enum FastViewSlot {
 PyObject* fast_view_fallbacks[FV_COUNT] = {};
 PyObject* fast_view_tensor_type = nullptr;
 PyObject* fast_view_param_type = nullptr;
+PyObject* fast_view_jt_dict = nullptr;
+PyObject* fast_view_native_contiguous = nullptr;
+
+// Match _api_contiguous: an override handles copies, but dense tensors keep identity.
+inline bool native_contiguous_active() {
+    static PyObject* key = PyUnicode_InternFromString("contiguous");
+    return key && PyDict_GetItem(fast_view_jt_dict, key) == fast_view_native_contiguous;
+}
 
 inline PyObject* call_method_fallback(PyObject* fn, PyObject* self,
                                       PyObject* const* args, Py_ssize_t n, PyObject* kwnames) {
@@ -2386,7 +2394,8 @@ PyObject* fast_tensor_view_call(PyObject* self, PyObject* const* args, Py_ssize_
                     }
                     if (v->placement.explicit_backend
                             && (v->placement.device.backend == BackendId::Cpu
-                                || v->placement.device.backend == BackendId::Cuda)) {
+                                || v->placement.device.backend == BackendId::Cuda)
+                            && native_contiguous_active()) {
                         GraphEntryScope entry{true};
                         PyTensorFrontendScope frontend(
                             reinterpret_cast<PyTypeObject*>(fast_view_tensor_type));
@@ -2739,9 +2748,13 @@ PyObject* make_op_cfunc(PyMethodDef* def, PyObject* fallback, PyObject* tensor_t
 
 } // namespace
 
-void install_fast_tensor_views(PyObject* tensor_type, PyObject* param_type) {
+void install_fast_tensor_views(PyObject* tensor_type, PyObject* param_type,
+                               PyObject* jt_dict, PyObject* native_contiguous) {
 #if PY_VERSION_HEX >= 0x03090000
     USER_CHECK(PyType_Check(tensor_type)) << "tensor_type must be a type";
+    USER_CHECK(PyDict_Check(jt_dict)) << "jt_dict must be a dict";
+    replace_reference(fast_view_jt_dict, jt_dict);
+    replace_reference(fast_view_native_contiguous, native_contiguous);
     replace_reference(fast_view_tensor_type, tensor_type);
     replace_reference(fast_view_param_type, param_type == Py_None ? nullptr : param_type);
     replace_reference(eager_param_type, param_type == Py_None ? nullptr : param_type);
@@ -2778,7 +2791,7 @@ void install_fast_tensor_views(PyObject* tensor_type, PyObject* param_type) {
         }
     }
 #else
-    (void)tensor_type; (void)param_type;
+    (void)tensor_type; (void)param_type; (void)jt_dict; (void)native_contiguous;
 #endif
 }
 

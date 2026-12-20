@@ -157,6 +157,14 @@ class TestAffectedModelsStillBuild(unittest.TestCase):
         ("convnext_tiny", 64),
     )
 
+    def test_googlenet_without_auxiliary_heads(self):
+        model = jtmodels.googlenet(num_classes=3, aux_logits=False)
+        model.eval()
+        with jt.no_grad():
+            output = model(jt.zeros((1, 3, 64, 64)))
+            self.assertEqual(tuple(output.shape), (1, 3))
+            self.assertTrue(np.isfinite(output.numpy()).all())
+
     def test_forward(self):
         for name, size in self.CASES:
             if not hasattr(jtmodels, name):

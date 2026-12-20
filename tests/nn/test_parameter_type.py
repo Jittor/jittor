@@ -57,3 +57,29 @@ def test_native_parameter_and_buffer_roles_do_not_mutate_tensor_tags():
     module.running_alias = buffer
     assert len(module.parameters()) == 1
     assert "is_buffer" not in vars(buffer)
+
+
+def test_deleted_buffer_name_can_be_reused_for_a_parameter():
+    module = jt.Module()
+    module.register_buffer("weight", jt.zeros(1), persistent=False)
+    module.weight = jt.ones(1)
+    assert module.parameters() == []
+    assert "weight" not in module.state_dict()
+    assert module._buffers["weight"] is module.weight
+
+    del module.weight
+    module.weight = jt.array([2.0])
+    assert module.named_buffers() == []
+    assert dict(module.named_parameters())["weight"] is module.weight
+    assert module.state_dict()["weight"] is module.weight
+    optimizer = jt.optim.SGD(module.parameters(), lr=0.125)
+    optimizer.step((module.weight ** 2).sum())
+    np.testing.assert_array_equal(module.weight.numpy(), [1.5])
+
+
+def test_deleted_buffer_placeholder_does_not_preserve_non_persistence():
+    module = jt.Module()
+    module.register_buffer("weight", None, persistent=False)
+    del module.weight
+    module._buffers["weight"] = jt.ones(1)
+    assert module.state_dict()["weight"] is module.weight

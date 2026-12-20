@@ -33,6 +33,31 @@ def _scalar(value):
     return jt.array(np.array(value, dtype="float32"))
 
 
+class TestFunctionalSeeds(unittest.TestCase):
+    def test_implicit_unit_seed(self):
+        for shape in ((), (1, 1)):
+            x = jt.array(np.full(shape, 3., dtype="float32"))
+            for product in (jvp, vjp):
+                with self.subTest(shape=shape, product=product.__name__):
+                    _, grad = product(lambda a: a * a, x)
+                    self.assertEqual(tuple(grad.shape), shape)
+                    np.testing.assert_array_equal(grad.numpy(), np.full(shape, 6.))
+
+    def test_vector_requires_explicit_seed(self):
+        for product in (jvp, vjp):
+            with self.assertRaisesRegex(RuntimeError, "single element"):
+                product(lambda a: a * a, jt.array(X))
+
+    def test_jvp_inside_no_grad(self):
+        x = jt.array(X)
+        with jt.no_grad():
+            _, tangent = jvp(lambda a: a * a, x, jt.ones_like(x))
+            self.assertTrue((x * x).is_stop_grad())
+        tangent.sync()
+        self.assertEqual(tangent.location(), "device" if jt.flags.use_cuda else "cpu")
+        np.testing.assert_array_equal(tangent.numpy(), 2 * X)
+
+
 class TestAutogradGradSeedAlignment(unittest.TestCase):
     def test_vjp_skips_non_differentiable_first_output(self):
         """The seed of a dropped output must not slide onto the next one."""

@@ -288,18 +288,29 @@ class DomainRouting(unittest.TestCase):
             shape = [2, 2]
             dtype = SimpleNamespace(is_float=lambda: False, is_complex=lambda: False)
 
+            def numel(self):
+                return 4
+
         jt = SimpleNamespace(Var=Var, misc=SimpleNamespace(_cumsum_dim=lambda dim, ndim: dim % ndim))
+        scan = mock.Mock(return_value=None)
         owners = {
             "numerical": {"all", "any"},
             "shape_ops": {"flip", "split", "roll", "triu"},
-            "scan": {"cumsum", "cub_cumsum"},
+            "scan": {"cumsum", "cub_cumsum", "_cumsum_dim"},
             "advanced_indexing": {"nonzero", "gather", "_scatter_into",
                                   "_indexing_dim", "_indexing_index"},
         }
         owner = SimpleNamespace()
         for module, names in owners.items():
+            bindings = {}
+            if module == "scan":
+                # A declined native scan should still reach the provider.
+                bindings.update(_SCAN_BOUND=True, _JT_SCAN=jt, _BACKEND_SCAN=scan)
+            elif module == "advanced_indexing":
+                bindings.update(_CUDA_INDEXING_LOADED=True, _core=SimpleNamespace())
+                names = names | {"_ensure_cuda_indexing"}
             domain = definitions("ops/" + module + ".py", names,
-                                 jt=jt, Var=Var, try_dispatch=dispatch)
+                                 jt=jt, Var=Var, try_dispatch=dispatch, **bindings)
             for name in names:
                 setattr(owner, name, getattr(domain, name))
         x = Var()
@@ -312,6 +323,7 @@ class DomainRouting(unittest.TestCase):
         for name, args, key in cases:
             self.assertIs(getattr(owner, name)(*args), result)
             self.assertEqual(calls[-1][0], "tensor." + key)
+        scan.assert_called_once_with(x, 1, False)
 
     def test_builtin_adapters_keep_overloads_and_native_misses(self):
         calls, native = [], []
@@ -380,8 +392,11 @@ class DomainRouting(unittest.TestCase):
         # Keep the real validation/selection/decline continuation. Only the
         # lazy runtime lookup, tracing state and native graph construction are
         # supplied by this host fixture.
+        rotate_source = mock.Mock(return_value=None)
+        jt.core = SimpleNamespace(_rotate_half_source=rotate_source)
         owner = definitions("ops/concatenation.py",
-                            {"concat", "_concat", "_merge_dtypes", "_concat_after_kernel"},
+                            {"concat", "_concat", "_merge_dtypes", "_concat_after_kernel",
+                             "_detect_rotate_half_source"},
                             jt=jt, _jt=lambda: jt, Sequence=(list, tuple),
                             select_kernel=select, _tracing=lambda: False,
                             _concat_bounded=native_concat, _jittor_dtype_name=str)
@@ -400,6 +415,7 @@ class DomainRouting(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual([value.dtype for value in calls[1][0]], ["float32", "float32"])
         self.assertEqual(native_calls, [(inputs, 1, "float32")])
+        rotate_source.assert_called_once_with(*inputs, 1)
 
 
 if __name__ == "__main__":

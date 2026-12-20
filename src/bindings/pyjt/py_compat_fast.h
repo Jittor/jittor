@@ -490,7 +490,8 @@ PyObject* region_tensor_specs(PyObject* tensors);
 // contiguous), keeping original Python methods as fallbacks for subclasses,
 // wrapper metadata, kwargs, or exotic inputs.
 // @pyjt(_install_fast_tensor_views)
-void install_fast_tensor_views(PyObject* tensor_type, PyObject* param_type);
+void install_fast_tensor_views(PyObject* tensor_type, PyObject* param_type,
+                               PyObject* jt_dict, PyObject* native_contiguous);
 
 // C++ METH_FASTCALL dispatchers for hot top-level Torch compat operations.
 // Each validates exact frontend types, thread-local autocast, and AMP state,

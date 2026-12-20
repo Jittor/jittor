@@ -42,7 +42,7 @@ _TORCH_TRITON_BACKEND_TARGET = "compat/tests/triton/test_triton_backend.py"
 _JIT_UTILS_UPDATED_EXIT_CODE = 3
 
 
-def _collect(targets, torch_mode=None, attempts=3):
+def _collect(targets, torch_mode=False, attempts=3):
     """Collect ``targets`` in a child, re-running a child that rebuilt jit_utils.
 
     The first ``import jittor`` against a cold cache rebuilds ``jit_utils``,
@@ -53,16 +53,16 @@ def _collect(targets, torch_mode=None, attempts=3):
     that had nothing to do with the mode. ``tests/integration/test_notebooks.py``
     already retries on this code; the same rule applies here.
     """
-    environment = {"JITTOR_TEST_DEVICES": "cpu", "nvcc_path": ""}
-    if torch_mode is not None:
-        environment["JITTOR_TORCH_SHIM"] = "1" if torch_mode else "0"
-    else:
-        environment["JITTOR_TORCH_SHIM"] = ""
+    # Keep the parent's backend checks. They may import Jittor before
+    # collection, when an inherited Torch runtime root alone activates the
+    # shim even with JITTOR_TORCH_SHIM cleared.
+    environment = {"JITTOR_TORCH_SHIM": "1"} if torch_mode else {}
     for _attempt in range(attempts):
         completed = run_python_child(
             ["-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider"]
             + list(targets),
-            cwd=REPO_ROOT, env=environment, merge_stderr=True, timeout=900)
+            cwd=REPO_ROOT, env=environment, without_torch_mode=not torch_mode,
+            merge_stderr=True, timeout=900)
         if completed.returncode != _JIT_UTILS_UPDATED_EXIT_CODE:
             return completed
     raise AssertionError(
@@ -97,6 +97,20 @@ def test_triton_backend_compat_tests_are_torch_mode():
     """Backend contract methods still import the Torch compatibility frontend."""
     assert is_torch_mode_path(_TORCH_TRITON_BACKEND_TARGET)
     assert not is_torch_mode_path(_NATIVE_TARGET)
+
+
+def test_native_collection_stays_native_after_importing_jittor(tmp_path):
+    """An inherited Torch runtime can activate the shim during a backend check."""
+    probe = tmp_path / "test_native_import.py"
+    probe.write_text(
+        "import sys\n"
+        "import jittor\n"
+        "assert not hasattr(sys.modules.get('torch'), '_torch_compat_install_context')\n"
+        "def test_native_import(): pass\n",
+        encoding="utf-8")
+    result = _collect([_NATIVE_TARGET, str(probe)])
+    assert result.returncode == 0, result.stdout[-3000:]
+    assert "::test_native_import" in result.stdout, result.stdout[-3000:]
 
 
 def test_naming_a_torch_path_alongside_a_native_one_does_not_change_its_meaning():

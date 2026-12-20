@@ -9,6 +9,7 @@ import pytest
 import jittor as jt
 from jittor.autograd.policy import EXPLICIT_REQUIRES_GRAD, NATIVE, policy_scope
 from jittor._runtime.fallback import forbid_backend_fallbacks
+from _helpers.common import device_flags_for, get_all_device_types
 from _helpers.torch_runtime import torch_shim_loaded
 
 
@@ -217,6 +218,26 @@ def test_native_history_query_consumes_epoch_but_metadata_does_not(observe_befor
             np.testing.assert_array_equal(gradients[0].numpy(), [3., 3.])
         assert_device(gradients[1])
         np.testing.assert_array_equal(gradients[1].numpy(), [3., 3.])
+
+
+@pytest.mark.parametrize('device', get_all_device_types())
+def test_frozen_write_keeps_a_recorded_slice_nonleaf(device):
+    with policy_scope(EXPLICIT_REQUIRES_GRAD), jt.flag_scope(**device_flags_for(device)):
+        source = jt.array([1., 2., 3.])
+        view = source[1:]
+        assert_device(view)
+        source.requires_grad = False
+        with jt.no_grad():
+            source._copy_into(jt.array([4., 5., 6.]))
+        assert view.grad_fn_node_id >= 0
+        assert not view.is_backward_leaf and not view._has_leaf_accumulator()
+        # Ordinary work on the frozen source must still release its history.
+        assert (source * source).is_stop_grad()
+        source.requires_grad = True
+        gx, gy = jt.core.grad_optional((view * view).sum(), [source, view], True)
+        assert gx is None
+        assert_device(gy)
+        np.testing.assert_array_equal(gy.numpy(), [10., 12.])
 
 
 def test_native_data_alias_and_detach_have_independent_version_policies():
