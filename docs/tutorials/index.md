@@ -99,6 +99,7 @@ triton_bias_relu
 ## 数值计算与信号处理
 
 - [用 QR 分解拟合一条直线](least_squares.md)
+- [用余弦相似度检索向量，再分块核对结果](vector_search.md)
 - [用实数傅里叶变换定位和滤除干扰](spectral_filtering.md)
 
 <!-- sphinx-only
@@ -107,6 +108,7 @@ triton_bias_relu
 :maxdepth: 1
 
 least_squares
+vector_search
 spectral_filtering
 ```
 -->
@@ -117,6 +119,7 @@ spectral_filtering
 - [循环网络：为什么普通 RNN 记不住，LSTM 能记住](rnn.md)
 - [分段处理序列，正确传递 GRU 和 LSTM 状态](recurrent_states.md)
 - [从零实现 Transformer](transformer.md)
+- [从整段推理到逐步解码，检查因果注意力](causal_attention.md)
 - [训练一个视觉 Transformer](vit_training.md)
 - [训练一个 GPT 风格语言模型](gpt2_training.md)
 - [LoRA：只训练一个低秩增量](lora.md)
@@ -130,6 +133,7 @@ resnet_training
 rnn
 recurrent_states
 transformer
+causal_attention
 vit_training
 gpt2_training
 lora
@@ -161,6 +165,7 @@ diffusion
 
 - [用 PyTorch API 写 Jittor](torch_compat.md)
 - [用 Torch 接口拆分和合并注意力头](torch_tensor_layout.md)
+- [让注意力忽略填充，逐条核对变长批次](attention_padding.md)
 - [从分类分数算到混淆矩阵和 F1](classification_metrics.md)
 - [检查多分支模型的梯度和参数快照](gradient_branches.md)
 - [用共享特征训练两个预测头](shared_heads.md)
@@ -174,6 +179,7 @@ diffusion
 
 torch_compat
 torch_tensor_layout
+attention_padding
 classification_metrics
 gradient_branches
 shared_heads

@@ -183,8 +183,10 @@ def _references(env, name):
     page_name = env.app.api_aliases.get(name, name)
     if page_name in env.app.api_pages:
         page = env.app.api_pages[page_name] + ('.en' if english else '')
-        links.append(('Parameters and examples' if english else '参数和示例',
-                      env.app.builder.get_relative_uri(env.docname, page)))
+        label = 'Parameters and examples' if english else '参数和示例'
+        if page_name != name:
+            label += ' (' + page_name + ')'
+        links.append((label, env.app.builder.get_relative_uri(env.docname, page)))
     links.extend(_source_links(env.app, name, english))
     if not links:
         return []
@@ -359,12 +361,15 @@ def _load_catalog(app):
         r'^:::{(?:autopublicmodule|apilist)} (\S+)', path.read_text(encoding='utf-8'), re.M
     )}
     app.api_signatures = {}
+    app.api_reexports = []
     for package in ('jittor', 'torch'):
         modules = sorted(n for n in names if n.split('.')[0] == package)
         if modules:
-            command = [sys.executable, str(root / '_api_catalog.py'), *modules]
+            command = [sys.executable, str(root / '_api_catalog.py'), '--with-reexports', *modules]
             result = subprocess.check_output(command, text=True)
-            app.api_signatures.update(json.loads(result.splitlines()[-1]))
+            catalog = json.loads(result.splitlines()[-1])
+            app.api_signatures.update(catalog['pages'])
+            app.api_reexports.extend(catalog['reexports'])
     app.api_descriptions = {}
     with (root / 'api' / 'descriptions.tsv').open(encoding='utf-8') as stream:
         for row in csv.DictReader(stream, delimiter='\t'):
@@ -441,6 +446,16 @@ def _generated_sources(repo):
     return entries
 
 
+def _reference_aliases(groups, pages):
+    """Keep dedicated pages authoritative and avoid ambiguous redirections."""
+    aliases = {}
+    for group in groups:
+        targets = [name for name in group if name in pages]
+        if len(targets) == 1:
+            aliases.update((name, targets[0]) for name in group if name not in pages)
+    return aliases
+
+
 def _index_sources(app, root):
     repo = root.parent
     app.api_revision = None
@@ -448,11 +463,12 @@ def _index_sources(app, root):
         app.api_revision = subprocess.check_output(
             ['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
     app.api_pages = {}
-    app.api_aliases = {'jittor.nn.Conv2d': 'jittor.nn.Conv'}
     for page in sorted((root / 'api/reference').glob('*.md')):
         if not page.name.endswith('.en.md'):
             title = page.read_text(encoding='utf-8').splitlines()[0]
             app.api_pages[title[2:]] = page.relative_to(root).with_suffix('').as_posix()
+
+    app.api_aliases = _reference_aliases(app.api_reexports, app.api_pages)
 
     # Registration declarations are useful source targets for C++ callables.
     # Only link a name when its registration in the corresponding frontend is unique.
@@ -572,8 +588,12 @@ def _render_reference(app, docname, source):
     links = _source_links(app, name, docname.endswith('.en'))
     if not links or '<!-- implementation -->' not in source[0]:
         raise ValueError('Missing implementation for ' + name)
-    source[0] = source[0].replace('<!-- implementation -->', ' · '.join(
-        '[{}]({})'.format(label, url) for label, url in links))
+    header = ' · '.join('[{}]({})'.format(label, url) for label, url in links)
+    other_names = sorted(alias for alias, target in app.api_aliases.items() if target == name)
+    if other_names:
+        label = ('Also available as ' if docname.endswith('.en') else '同一接口也可写作 ')
+        header += '\n\n' + label + ' · '.join('`' + alias + '`' for alias in other_names)
+    source[0] = source[0].replace('<!-- implementation -->', header)
 
 
 def _description(app, qualified, english):

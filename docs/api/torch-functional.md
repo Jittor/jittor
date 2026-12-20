@@ -21,6 +21,19 @@
 
 注意 `dropout` 的默认行为。原生接口默认 `is_train=False`，Torch 兼容函数默认 `training=True`。如果在模型里直接调用函数，可传入 `training=self.training`，让它跟随模型切换。各函数下方的“参数、返回值与 CPU 示例”可展开查看具体输入、输出和代码。
 
+## 注意力与填充
+
+[多头注意力模块](reference/torch-mha.md)管理投影参数并能返回每个头的权重。已有投影结果时，可用[缩放点积注意力函数](reference/torch-sdpa.md)。两个接口的布尔掩码含义相反，参见[变长批次的数值对照](../tutorials/attention_padding.md)。
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+reference/torch-sdpa
+```
+-->
+
 :::{apilist} torch.nn.functional
 :::
 

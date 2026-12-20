@@ -19,6 +19,8 @@
 
 用[混淆矩阵和 F1](../tutorials/classification_metrics.md)检查分类预测，了解为什么直接平均每批的准确率会产生偏差。
 
+[分块向量检索](../tutorials/vector_search.md)用原生接口把矩阵乘法、前 k 项选择和索引取值串在一起。
+
 | 用途 | 接口 |
 |---|---|
 | 从数据创建张量 | [`tensor`](reference/torch-tensor.md) |
@@ -30,6 +32,13 @@
 | 查找极值 | [`min`](reference/torch-min.md) · [`max`](reference/torch-max.md) |
 | 查找极值所在位置 | [`argmin`](reference/torch-argmin.md) · [`argmax`](reference/torch-argmax.md) |
 | 检查布尔条件 | [`all`](reference/torch-all.md) · [`any`](reference/torch-any.md) |
+| 矩阵乘法和张量收缩 | [`matmul`](reference/torch-matmul.md) · [`bmm`](reference/torch-bmm.md) · [`einsum`](reference/torch-einsum.md) |
+| 合并输入 | [`cat`](reference/torch-cat.md) · [`stack`](reference/torch-stack.md) |
+| 沿某个轴拆分 | [`split`](reference/torch-split.md) · [`chunk`](reference/torch-chunk.md) |
+| 复制或扩展某个轴 | [`repeat_interleave`](reference/torch-repeat-interleave.md) |
+| 取出最高或最低的几个分数 | [`topk`](reference/torch-topk.md) |
+| 按索引选取元素或整行 | [`index_select`](reference/torch-index-select.md) · [`gather`](reference/torch-gather.md) · [`take_along_dim`](reference/torch-take-along-dim.md) |
+| 按条件选取或替换 | [`where`](reference/torch-where.md) · [`masked_fill`](reference/torch-masked-fill.md) |
 
 <!-- sphinx-only
 ```{toctree}
@@ -56,6 +65,20 @@ reference/torch-argmin
 reference/torch-argmax
 reference/torch-all
 reference/torch-any
+reference/torch-matmul
+reference/torch-bmm
+reference/torch-einsum
+reference/torch-cat
+reference/torch-stack
+reference/torch-split
+reference/torch-chunk
+reference/torch-repeat-interleave
+reference/torch-topk
+reference/torch-index-select
+reference/torch-gather
+reference/torch-take-along-dim
+reference/torch-where
+reference/torch-masked-fill
 ```
 -->
 

@@ -20,6 +20,8 @@ Use `arange` to specify the step and exclude the stop value. Use `linspace` for 
 
 Try [fitting a line](../tutorials/least_squares.en.md) with a matrix and [filtering a signal](../tutorials/spectral_filtering.en.md) with the frequency axis.
 
+See how [vector search](../tutorials/vector_search.en.md) combines matrix multiplication, top-k selection and indexed reads using the native API.
+
 | Task | API |
 |---|---|
 | Create a tensor from data | [`array`](reference/array.en.md) |
@@ -31,6 +33,12 @@ Try [fitting a line](../tutorials/least_squares.en.md) with a matrix and [filter
 | Locate a maximum | [`argmax`](reference/argmax.en.md) |
 | Compute or control gradients | [`grad`](reference/grad.en.md) · [`no_grad`](reference/no-grad.en.md) · [`enable_grad`](reference/enable-grad.en.md) |
 | Define a model | [`Module`](reference/module.en.md) |
+| Matrix multiplication and tensor contraction | [`matmul`](reference/matmul.en.md) · [`bmm`](reference/bmm.en.md) · [`einsum`](reference/einsum.en.md) |
+| Split along an axis | [`split`](reference/split.en.md) · [`chunk`](reference/chunk.en.md) |
+| Repeat or expand an axis | [`expand`](reference/expand.en.md) · [`repeat`](reference/repeat.en.md) · [`repeat_interleave`](reference/repeat-interleave.en.md) |
+| Find the highest or lowest scores | [`topk`](reference/topk.en.md) |
+| Select entries or entire rows | [`index_select`](reference/index-select.en.md) · [`gather`](reference/gather.en.md) |
+| Select or fill by condition | [`where`](reference/where.en.md) · [`masked_fill`](reference/masked-fill.en.md) |
 
 <!-- sphinx-only
 ```{toctree}
@@ -55,6 +63,19 @@ reference/grad.en
 reference/no-grad.en
 reference/enable-grad.en
 reference/module.en
+reference/matmul.en
+reference/bmm.en
+reference/einsum.en
+reference/split.en
+reference/chunk.en
+reference/expand.en
+reference/repeat.en
+reference/repeat-interleave.en
+reference/topk.en
+reference/index-select.en
+reference/gather.en
+reference/where.en
+reference/masked-fill.en
 ```
 -->
 

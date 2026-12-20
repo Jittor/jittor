@@ -63,6 +63,19 @@ reference/torch-module-dict.en
 ```
 -->
 
+## Attention and padding
+
+The [multi-head module](reference/torch-mha.en.md) manages projections and can return per-head weights. For projected inputs use the [scaled dot-product function](reference/torch-sdpa.en.md). Their Boolean masks use opposite conventions. See [attention with padding](../tutorials/attention_padding.en.md) for a numerical comparison.
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+reference/torch-mha.en
+```
+-->
+
 :::{apilist} torch.nn
 :::
 

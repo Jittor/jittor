@@ -92,7 +92,18 @@ def _source(value, package):
     return None
 
 
-def catalog(modules):
+def _reexports(entries):
+    """Group identical callables, keeping bound and unbound uses distinct."""
+    groups = {}
+    # Keep entries alive for the entire loop. Temporary descriptors can reuse
+    # an id and equality on a tensor-like object need not yield a Python bool.
+    for qualified, value, kind, signature in entries:
+        key = (id(value), kind, signature)
+        groups.setdefault(key, []).append(qualified)
+    return [sorted(names) for names in groups.values() if len(names) > 1]
+
+
+def catalog(modules, *, with_reexports=False):
     if modules[0].startswith('torch'):
         from jittor.compat.shim import activate
         activate()
@@ -101,6 +112,7 @@ def catalog(modules):
     bindings = _bindings(jittor)
     package = Path(jittor.__file__).resolve().parent
     pages = {}
+    exports = []
     for module in modules:
         parent, _, name = module.rpartition('.')
         is_type = name[0].isupper()
@@ -132,10 +144,17 @@ def catalog(modules):
             source = _source(value, package)
             if source is None and line:
                 source = ('python/jittor/__init__.pyi', line)
-            items[key] = (_signature(value, fallback), kind, source)
+            signature = _signature(value, fallback)
+            items[key] = (signature, kind, source)
+            if with_reexports:
+                exports.append((module + "." + key, value, kind, signature))
         pages[module] = items
+    if with_reexports:
+        return {"pages": pages, "reexports": _reexports(exports)}
     return pages
 
 
 if __name__ == '__main__':
-    print(json.dumps(catalog(sys.argv[1:])))
+    include_reexports = sys.argv[1:2] == ["--with-reexports"]
+    modules = sys.argv[2:] if include_reexports else sys.argv[1:]
+    print(json.dumps(catalog(modules, with_reexports=include_reexports)))

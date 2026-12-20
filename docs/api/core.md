@@ -20,6 +20,8 @@
 
 矩阵运算可以从[拟合直线](../tutorials/least_squares.md)入手。想了解信号处理，可以试试[频谱分析与滤波](../tutorials/spectral_filtering.md)。
 
+[分块向量检索](../tutorials/vector_search.md)用原生接口把矩阵乘法、前 k 项选择和索引取值串在一起。
+
 | 用途 | 接口 |
 |---|---|
 | 从数据创建张量 | [`array`](reference/array.md) |
@@ -31,6 +33,12 @@
 | 查找最大值的位置 | [`argmax`](reference/argmax.md) |
 | 计算和控制梯度 | [`grad`](reference/grad.md) · [`no_grad`](reference/no-grad.md) · [`enable_grad`](reference/enable-grad.md) |
 | 定义模型 | [`Module`](reference/module.md) |
+| 矩阵乘法和张量收缩 | [`matmul`](reference/matmul.md) · [`bmm`](reference/bmm.md) · [`einsum`](reference/einsum.md) |
+| 沿某个轴拆分 | [`split`](reference/split.md) · [`chunk`](reference/chunk.md) |
+| 复制或扩展某个轴 | [`expand`](reference/expand.md) · [`repeat`](reference/repeat.md) · [`repeat_interleave`](reference/repeat-interleave.md) |
+| 取出最高或最低的几个分数 | [`topk`](reference/topk.md) |
+| 按索引选取元素或整行 | [`index_select`](reference/index-select.md) · [`gather`](reference/gather.md) |
+| 按条件选取或替换 | [`where`](reference/where.md) · [`masked_fill`](reference/masked-fill.md) |
 
 <!-- sphinx-only
 ```{toctree}
@@ -55,6 +63,19 @@ reference/grad
 reference/no-grad
 reference/enable-grad
 reference/module
+reference/matmul
+reference/bmm
+reference/einsum
+reference/split
+reference/chunk
+reference/expand
+reference/repeat
+reference/repeat-interleave
+reference/topk
+reference/index-select
+reference/gather
+reference/where
+reference/masked-fill
 ```
 -->
 

@@ -19,6 +19,8 @@ Use `arange` to specify the step and exclude the stop value. Use `linspace` for 
 
 Build a [confusion matrix and F1 score](../tutorials/classification_metrics.en.md) and check why averaging batch accuracies can give a biased result.
 
+See how [vector search](../tutorials/vector_search.en.md) combines matrix multiplication, top-k selection and indexed reads using the native API.
+
 | Task | API |
 |---|---|
 | Create a tensor from data | [`tensor`](reference/torch-tensor.en.md) |
@@ -30,6 +32,13 @@ Build a [confusion matrix and F1 score](../tutorials/classification_metrics.en.m
 | Find extreme values | [`min`](reference/torch-min.en.md) · [`max`](reference/torch-max.en.md) |
 | Find the indices of extreme values | [`argmin`](reference/torch-argmin.en.md) · [`argmax`](reference/torch-argmax.en.md) |
 | Check Boolean conditions | [`all`](reference/torch-all.en.md) · [`any`](reference/torch-any.en.md) |
+| Matrix multiplication and tensor contraction | [`matmul`](reference/torch-matmul.en.md) · [`bmm`](reference/torch-bmm.en.md) · [`einsum`](reference/torch-einsum.en.md) |
+| Combine tensors | [`cat`](reference/torch-cat.en.md) · [`stack`](reference/torch-stack.en.md) |
+| Split along an axis | [`split`](reference/torch-split.en.md) · [`chunk`](reference/torch-chunk.en.md) |
+| Repeat or expand an axis | [`repeat_interleave`](reference/torch-repeat-interleave.en.md) |
+| Find the highest or lowest scores | [`topk`](reference/torch-topk.en.md) |
+| Select entries or entire rows | [`index_select`](reference/torch-index-select.en.md) · [`gather`](reference/torch-gather.en.md) · [`take_along_dim`](reference/torch-take-along-dim.en.md) |
+| Select or fill by condition | [`where`](reference/torch-where.en.md) · [`masked_fill`](reference/torch-masked-fill.en.md) |
 
 <!-- sphinx-only
 ```{toctree}
@@ -56,6 +65,20 @@ reference/torch-argmin.en
 reference/torch-argmax.en
 reference/torch-all.en
 reference/torch-any.en
+reference/torch-matmul.en
+reference/torch-bmm.en
+reference/torch-einsum.en
+reference/torch-cat.en
+reference/torch-stack.en
+reference/torch-split.en
+reference/torch-chunk.en
+reference/torch-repeat-interleave.en
+reference/torch-topk.en
+reference/torch-index-select.en
+reference/torch-gather.en
+reference/torch-take-along-dim.en
+reference/torch-where.en
+reference/torch-masked-fill.en
 ```
 -->
 

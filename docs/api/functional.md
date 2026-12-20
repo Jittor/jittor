@@ -19,5 +19,7 @@
 
 注意 `dropout` 的默认行为。原生接口默认 `is_train=False`，Torch 兼容函数默认 `training=True`。如果在模型里直接调用函数，可传入 `training=self.training`，让它跟随模型切换。各函数下方的“参数、返回值与 CPU 示例”可展开查看具体输入、输出和代码。
 
+查询、键和值的形状，掩码的用法和变长序列的处理见[注意力接口](nn-attention.md)。
+
 :::{apilist} jittor.nn.functional
 :::

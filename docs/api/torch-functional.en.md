@@ -21,6 +21,19 @@ After activating the compatibility layer, use `torch.nn.functional` to compose t
 
 Check the default behavior of `dropout`. Native calls default to `is_train=False`, whereas the Torch compatibility function defaults to `training=True`. In a model, pass `training=self.training` to follow the mode of the parent module. Expand “Parameters, return value and CPU example” under a function for concrete inputs, outputs and code.
 
+## Attention and padding
+
+The [multi-head module](reference/torch-mha.en.md) manages projections and can return per-head weights. For projected inputs use the [scaled dot-product function](reference/torch-sdpa.en.md). Their Boolean masks use opposite conventions. See [attention with padding](../tutorials/attention_padding.en.md) for a numerical comparison.
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+reference/torch-sdpa.en
+```
+-->
+
 :::{apilist} torch.nn.functional
 :::
 

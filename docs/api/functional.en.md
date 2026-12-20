@@ -19,5 +19,7 @@ Call `jittor.nn.functional` with explicit inputs. Pass weights and a bias to `li
 
 Check the default behavior of `dropout`. Native calls default to `is_train=False`, whereas the Torch compatibility function defaults to `training=True`. In a model, pass `training=self.training` to follow the mode of the parent module. Expand “Parameters, return value and CPU example” under a function for concrete inputs, outputs and code.
 
+See [attention](nn-attention.en.md) for query, key and value shapes, mask conventions and variable-length sequences.
+
 :::{apilist} jittor.nn.functional
 :::

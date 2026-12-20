@@ -58,6 +58,8 @@ reference/smooth-l1-loss.en
 ```
 -->
 
+See [attention](nn-attention.en.md) for query, key and value shapes, mask conventions and variable-length sequences.
+
 :::{autopublicmodule} jittor.nn
 :::
 

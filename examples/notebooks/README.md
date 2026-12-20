@@ -31,6 +31,7 @@ notebook；**生成物（`.ipynb`）不进仓库**，一律写到仓库之外。
 | --- | --- | --- |
 | [算子与 Var](basics.md) | 两个核心概念；异步计算与 `sync` | 否 |
 | [用 QR 分解拟合直线](least_squares.md) | 验证最小二乘解，检查残差和数值秩 | 否 |
+| [向量检索与分块搜索](vector_search.md) | 归一化向量，用 topk 和 gather 保留相似度与数据库编号 | 否 |
 | [频谱分析与滤波](spectral_filtering.md) | 找出干扰频率，用原始长度还原信号 | 否 |
 | [设备与驻留](device_placement.md) | 数据到底在哪；全局 `use_cuda` 与 per-tensor 的差异；**读一个设备张量会把它搬走** | 部分小节需要 |
 | [模型定义与训练](example.md) | `Module`、参数、优化器、完整训练循环 | 否 |
@@ -78,6 +79,7 @@ PyTorch 不同，不先弄清楚，后面的性能问题会归因到错误的地
 | [循环网络](rnn.md) | 隐藏状态与 BPTT；**普通 RNN 与 LSTM 在长依赖上的实测差距**；截断 BPTT 剪断了什么 | 否（小规模） |
 | [分段处理序列](recurrent_states.md) | 传递 GRU 和 LSTM 状态，在样本调序后核对输出 | 否 |
 | [从零实现 Transformer](transformer.md) | 注意力的实现细节；**缩放系数与因果掩码的实测**；在一个已知满分的复制任务上训练到 1.000 | 否（小规模） |
+| [因果注意力与逐步解码](causal_attention.md) | 用前向和梯度检查未来信息泄漏，核对缓存对应的实际位置 | CPU 可完成，另有 CUDA 对照 |
 | [视觉 Transformer 训练](vit_training.md) | patch embedding、class token 与位置编码；**可学习位置 vs 正弦的对照**；注意力图为什么不能过度解读 | 否（小规模） |
 | [训练 GPT 风格语言模型](gpt2_training.md) | 因果掩码与权重共享；**KV 缓存的正确性检验与两种长度上的开销量** | 否（小规模） |
 | [从零实现去噪扩散模型](diffusion.md) | DDPM 的前向与反向；**两次消融给出两种失败方式，且各骗过一个指标** | 否（小规模） |
@@ -126,6 +128,7 @@ PyTorch 不同，不先弄清楚，后面的性能问题会归因到错误的地
 | --- | --- | --- |
 | [用 PyTorch API 写 Jittor](torch_compat.md) | 怎么激活；激活后张量/模型/自动求导怎么用；设备与混合精度 | 部分小节需要 |
 | [拆分和合并注意力头](torch_tensor_layout.md) | 检查元素顺序、步长、视图与副本 | 否 |
+| [注意力与变长批次](attention_padding.md) | 核对键掩码、查询掩码和有效长度，比较批量与逐条推理 | 否 |
 | [划分与复用数据集](torch_data_split.md) | 保存划分、检查样本对应关系、复用训练集统计量 | 否 |
 | [混淆矩阵和 F1](classification_metrics.md) | 从分类分数计算逐类指标，避免尾批引入偏差 | 否 |
 | [多分支模型的梯度和快照](gradient_branches.md) | 观察中间梯度，控制反向传播并保存独立副本 | 否 |

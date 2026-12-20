@@ -96,12 +96,20 @@ def _check_navigation(html_root, docs_root):
         pattern = r'\bid="((?:torch|jittor)\.[^"]+)"'
         original = Counter(re.findall(pattern, source))
         localized = Counter(re.findall(pattern, translated.read_text(encoding='utf-8')))
-        for rendered in (source, translated.read_text(encoding='utf-8')):
+        details = []
+        for rendered, suffix in ((source, '.html'), (translated.read_text(encoding='utf-8'), '.en.html')):
             sources = re.findall(r'<p class="api-sources">(.*?)</p>', rendered, re.S)
             if len(sources) != len(original) or any(
                 'github.com/Jittor/jittor/blob/' not in row for row in sources
             ):
                 issues.append('missing API source links in {}'.format(relative))
+            links = [link for row in sources for link in re.findall(r'href="(reference/[^"]+)"', row)]
+            for link in links:
+                if link.endswith('.en.html') != (suffix == '.en.html') or not (destination.parent / link).is_file():
+                    issues.append('missing or mixed-language reference {} in {}'.format(link, relative))
+            details.append(Counter(link[:-len(suffix)] for link in links))
+        if details[0] != details[1]:
+            issues.append('different reference targets across languages in {}'.format(relative))
         if original != localized or any(n != 1 for n in original.values()):
             issues.append('mismatched or duplicate API anchors in {}'.format(relative))
         for name in original:

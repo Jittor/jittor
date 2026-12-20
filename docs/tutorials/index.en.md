@@ -99,6 +99,7 @@ triton_bias_relu.en
 ## Numerical computing and signal processing
 
 - [Fit a line with QR decomposition](least_squares.en.md)
+- [Find nearest vectors by cosine similarity and check a blockwise search](vector_search.en.md)
 - [Find and remove interference with a real Fourier transform](spectral_filtering.en.md)
 
 <!-- sphinx-only
@@ -107,6 +108,7 @@ triton_bias_relu.en
 :maxdepth: 1
 
 least_squares.en
+vector_search.en
 spectral_filtering.en
 ```
 -->
@@ -117,6 +119,7 @@ spectral_filtering.en
 - [How far can a recurrent network remember?](rnn.en.md)
 - [Carry GRU and LSTM states across sequence chunks](recurrent_states.en.md)
 - [Build a Transformer encoder from tensor operations](transformer.en.md)
+- [Check causal attention from a full sequence to incremental decoding](causal_attention.en.md)
 - [Classify an image with a Vision Transformer](vit_training.en.md)
 - [Train a tiny GPT and check its key/value cache](gpt2_training.en.md)
 - [Fine-tune a network with low-rank adapters](lora.en.md)
@@ -130,6 +133,7 @@ resnet_training.en
 rnn.en
 recurrent_states.en
 transformer.en
+causal_attention.en
 vit_training.en
 gpt2_training.en
 lora.en
@@ -161,6 +165,7 @@ diffusion.en
 
 - [Train a model with the PyTorch API on Jittor](torch_compat.en.md)
 - [Split and merge attention heads with the Torch API](torch_tensor_layout.en.md)
+- [Mask padding in attention and check each sequence separately](attention_padding.en.md)
 - [From classification scores to a confusion matrix and F1](classification_metrics.en.md)
 - [Inspect gradients and snapshots in a branched model](gradient_branches.en.md)
 - [Train two prediction heads on shared features](shared_heads.en.md)
@@ -174,6 +179,7 @@ diffusion.en
 
 torch_compat.en
 torch_tensor_layout.en
+attention_padding.en
 classification_metrics.en
 gradient_branches.en
 shared_heads.en

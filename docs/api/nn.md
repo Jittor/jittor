@@ -58,6 +58,8 @@ reference/smooth-l1-loss
 ```
 -->
 
+查询、键和值的形状，掩码的用法和变长序列的处理见[注意力接口](nn-attention.md)。
+
 :::{autopublicmodule} jittor.nn
 :::
 
