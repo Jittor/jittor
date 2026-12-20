@@ -1760,7 +1760,6 @@ torch.Tensor.clamp_min torch.clamp_min	v	下界，可为标量或可广播的张
 torch.Tensor.clamp_min_	@return	用下界替换低于下界的值，并返回原张量。	Replaces values below the lower bound in place and returns the original tensor.
 torch.Tensor.conj_physical torch.conj_physical	@return	返回逐元素取共轭的同形状张量。省略 out 时即使是实数输入也会生成独立副本。	Returns the elementwise conjugate with unchanged shape. Without out, even a real input produces an independent copy.
 torch.Tensor.conj_physical torch.conj torch.conj_physical	input	取共轭的实数或复数张量。	Real or complex tensor to conjugate.
-torch.Tensor.copy_	@note	首个参数 other 提供源数据。布尔参数 non_blocking 默认为 False，设为 True 时请求在支持的路径上异步传输。	The first argument other supplies the source data. The Boolean non_blocking defaults to False and requests an asynchronous transfer where supported when True.
 torch.Tensor.copy_	@return	把源数据转换到目标张量的类型和设备，写入目标并返回目标张量。	Converts the source to the destination dtype and device, writes it into the destination and returns that tensor.
 torch.Tensor.copysign torch.copysign	@return	返回广播形状的浮点张量。绝对值取自 input，符号位取自 other，包括负零的符号。	Returns a floating-point tensor of the broadcast shape with magnitudes from input and sign bits from other, including the sign of negative zero.
 torch.Tensor.copysign torch.copysign	input	提供各项绝对值的实数张量。	Real tensor supplying the magnitudes.
@@ -2124,7 +2123,7 @@ torch.distributions.register_kl	type_q	作为参考的第二个分布的类。	C
 torch.dtype	@return	返回不可变的类型描述对象。同名对象会复用，可通过 itemsize 查看每个元素的字节数。	Returns an immutable dtype descriptor shared by calls with the same name. Its itemsize property gives the number of bytes per element.
 torch.dtype	is_floating_point	兼容参数。是否为浮点类型由名称的 float 或 bfloat 前缀决定。	Compatibility argument. The float or bfloat prefix of the name determines floating-point status.
 torch.dtype	name	类型名称字符串，如 float32 或 int64。	Dtype name string such as float32 or int64.
-torch.empty	@note	按位置传入各轴大小或一个尺寸元组。可用 dtype 指定元素类型、device 指定设备、requires_grad 指定是否跟踪梯度。	Pass the dimensions separately or as one size tuple. Use dtype for the element type, device for placement and requires_grad for gradient tracking.
+torch.empty	@note	按位置传入各轴大小或一个尺寸元组，也可以用 size 关键字指定形状。	Pass the dimensions separately, as a tuple or through the size keyword.
 torch.empty_strided	@return	返回给定大小的未初始化张量。当前实现始终采用连续步长，读取前应先填充数据。	Returns an uninitialized tensor of the given size. This implementation always uses contiguous strides. Fill the tensor before reading it.
 torch.empty_strided	device	新张量的目标设备，省略时采用默认设备。	Target device for the new tensor. Defaults to the default device.
 torch.empty_strided	dtype	可选元素类型，省略时采用默认浮点类型。	Optional element dtype. Defaults to the default floating-point dtype.
@@ -4709,3 +4708,24 @@ jittor.Var.dlpack torch.Tensor.dlpack	stream	消费方使用的设备流。	Devi
 jittor.Var.dlpack torch.Tensor.dlpack	max_version	消费方支持的最高 DLPack 版本，以主次版本号二元组表示。	Highest supported DLPack version as a major and minor version pair.
 jittor.Var.dlpack torch.Tensor.dlpack	dl_device	目标设备，指定时须与 dlpack_device() 返回的设备匹配。	Requested device. If supplied, it must match dlpack_device().
 jittor.Var.dlpack torch.Tensor.dlpack	copy	True 时在同一设备创建独立副本，默认共享存储。	True requests a separate copy on the same device. Storage is shared by default.
+jittor.Generator	device	随机数生成器所在的设备字符串。默认使用 CPU。	Device string for the random number generator. Defaults to CPU.
+jittor.dtype	value	注册的数据类型名称或现有 NanoString。	Registered dtype name or an existing NanoString.
+jittor.init.Var torch.nn.init.Var	v	用于构建张量的数据，例如数值列表。	Data for the tensor, such as a list of numbers.
+jittor.init.Var torch.nn.init.Var	dtype	可选的目标数据类型。省略此位置参数时由输入推断。	Optional target dtype. Omit this positional argument to infer the dtype from the input.
+torch.SymBool	x	按 Python 真值规则转换的对象。省略时返回 False。	Object to convert using Python truth testing. Omitting it returns False.
+torch.SymInt	x	要转换的数值或整数文本。解析文本时可指定进制 base。	A numeric value or integer text. The text form also accepts a base.
+torch.distributed.Backend	object	后端名称，例如 gloo 或 nccl。	Backend name such as gloo or nccl.
+torch.Tensor.copy_	other	提供要复制的数据，形状必须能广播到目标形状。	Source data, with a shape broadcastable to the destination.
+torch.Tensor.copy_	non_blocking	设为 True 时，在支持的传输路径上请求异步复制。	Request asynchronous copying on supported transfer paths.
+torch.Tensor.div_	o	除数。传入标量或能广播到当前张量形状的张量。	Divisor, either a scalar or a tensor broadcastable to the receiver's shape.
+torch.empty	dtype	元素类型。省略时使用默认浮点类型。	Element dtype. Omit to use the default floating-point dtype.
+torch.empty	device	分配张量的设备，例如 cpu 或 cuda。	Device for the allocation, such as cpu or cuda.
+torch.empty	requires_grad	是否为这个新张量跟踪梯度。	Whether to track gradients for the new tensor.
+torch.empty	pin_memory	请求使用锁页主机内存，需要相应的运行时支持。	Request page-locked host memory. Requires runtime support.
+jittor.ops.cuda_launch	shapes	按输出顺序给出每个待分配张量的形状。	Shape of each tensor to allocate, in output order.
+jittor.ops.cuda_launch	dtypes	和输出形状一一对应的元素类型。	One element dtype per output shape.
+jittor.ops.cuda_launch	inputs	传给内核的输入张量序列。	Input tensor sequence passed to the kernel.
+jittor.ops.cuda_launch	launch_config	包含 15 或 16 个整数的启动配置，包括句柄、网格、线程块大小和共享内存用量。	Launch configuration of 15 or 16 integers including handles, grid, block dimensions and shared memory size.
+jittor.ops.cuda_launch	param_kinds	按内核参数顺序排列的参数种类编码。	Argument kind codes in kernel parameter order.
+jittor.ops.cuda_launch	param_values	与各参数种类配对的编码值。	Encoded values paired with the argument kinds.
+jittor.ops.cuda_launch	extra_meta	内核启动所需的附加整数元数据。	Additional integer metadata for the launch.

@@ -354,6 +354,8 @@ def _entries(directive, module, skip=()):
         heading += nodes.literal(text=qualified + _clean_signature(signature))
         heading += nodes.reference('', ' ¶', refuri='#' + qualified, classes=['api-permalink'])
         container += heading
+        for alternate in env.app.api_overloads.get(qualified, ()):
+            container += nodes.paragraph('', '', nodes.literal(text=qualified + alternate))
         container += nodes.paragraph(text=_description(env.app, qualified, english))
         container.extend(_elementwise(env.app, module, name, english))
         container.extend(_functional_example(env.app, qualified, english))
@@ -386,6 +388,7 @@ def _load_catalog(app):
         r'^:::{(?:autopublicmodule|apilist)} (\S+)', path.read_text(encoding='utf-8'), re.M
     )}
     app.api_signatures = {}
+    app.api_overloads = {}
     app.api_reexports = []
     for package in ('jittor', 'torch'):
         modules = sorted(n for n in names if n.split('.')[0] == package)
@@ -394,6 +397,7 @@ def _load_catalog(app):
             result = subprocess.check_output(command, text=True)
             catalog = json.loads(result.splitlines()[-1])
             app.api_signatures.update(catalog['pages'])
+            app.api_overloads.update(catalog['overloads'])
             app.api_reexports.extend(catalog['reexports'])
     app.api_descriptions = {}
     with (root / 'api' / 'descriptions.tsv').open(encoding='utf-8') as stream:
@@ -650,6 +654,8 @@ def _clean_signature(signature):
 
 
 def _public_signature(app, what, name, obj, options, signature, annotation):
+    if not signature and name == 'jittor.Var' and app.env.docname.startswith('api/'):
+        signature = app.api_signatures['jittor']['Var'][0]
     return _clean_signature(signature), annotation
 
 

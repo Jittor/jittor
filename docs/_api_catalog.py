@@ -64,7 +64,14 @@ def _declaration_signature(doc, *, bound):
             continue
         if sep:
             value = defaults.get(default.strip(), default.strip())
-            if value not in defaults.values() and not re.fullmatch(r'-?\d+(?:\.\d+)?(?:e[+-]?\d+)?', value):
+            if (typ.strip(), value) in {
+                ('NanoVector', 'NanoVector()'),
+                ('const vector<VarHolder*>&', 'vector<VarHolder*>()'),
+                ('vector<VarHolder*>&&', '{}'),
+            }:
+                # An empty Python sequence is accepted for a default C++ vector.
+                value = '()'
+            elif value not in defaults.values() and not re.fullmatch(r'-?\d+(?:\.\d+)?(?:e[+-]?\d+)?', value):
                 return None
             name += '=' + value
         params.append(name)
@@ -88,6 +95,64 @@ def _signature(value, fallback):
                 return signature
         return '(...)'
     return re.sub(r'<(?:function |class )?([^<> ]+)(?: at 0x[\da-f]+)?>', r'\1', signature)
+
+
+def _overloads(value, module, name):
+    """Expose distinct call forms only when all declarations can be parsed."""
+    if value is int:
+        return ['(x=0, /)', '(string, /, base=10)']
+    if value is bool:
+        return ['(x=False, /)']
+    if (module == 'torch.distributed' and name == 'Backend'
+            and inspect.isclass(value) and issubclass(value, str) and value.__new__ is str.__new__):
+        return ["(object='')", "(object, encoding='utf-8', errors='strict')"]
+    if not (inspect.isbuiltin(value) or inspect.ismethoddescriptor(value)):
+        return []
+    if module == 'torch' and name in ('empty', 'zeros') and value.__name__ == name:
+        # The size adapter accepts either a dimension sequence or size=...
+        options = 'dtype=None, device=None, requires_grad=False, pin_memory=False, **kwargs'
+        return ['(*size, ' + options + ')', '(*, size, ' + options + ')']
+    declarations = (value.__doc__ or '').split('Declaration:')[1:]
+    if len(declarations) < 2:
+        return []
+    variants = [_declaration_signature('Declaration:' + decl,
+                                       bound=inspect.ismethoddescriptor(value))
+                for decl in declarations]
+    return list(dict.fromkeys(variants)) if all(variants) else []
+
+
+def _extension_signature(value, module, name, core):
+    """Fill gaps left by inspect for known extension types and descriptors."""
+    if inspect.isclass(value):
+        if issubclass(value, BaseException) and value.__init__ is RuntimeError.__init__:
+            return '(*args)'
+        # PyJT constructors take positional arguments only. The Var dtype
+        # sentinel denotes omission, not an explicit Python None.
+        constructors = {
+            'Generator': '(device="cpu", /)',
+            'RingBuffer': '(size, buffer=0, init=True, /)',
+            'ZipFile': '(filename, mode="r", /)',
+            'Var': '(v, dtype=..., /)',
+            'Flags': '()',
+            'DumpGraphs': '()',
+            'MemInfo': '()',
+            'NanoString': '(value, /)',
+            'NanoVector': '(values=(), /)',
+        }
+        for key, signature in constructors.items():
+            if value is getattr(core, key, None):
+                return signature
+    if (module == 'torch.Tensor' and inspect.ismethoddescriptor(value)
+            and value.__name__ == name):
+        # The fast path forwards keyword arguments to the original Python
+        # implementation. Look up its actual parameters in the installed wheel.
+        targets = {'add_': '_api_add', 'sub_': '_api_sub', 'mul_': '_api_mul',
+                   'multiply_': '_api_mul', 'div_': '_api_div', 'copy_': '_copy_'}
+        if name in targets:
+            from jittor.compat.torch.installers.tensor import method_api
+
+            return str(inspect.signature(getattr(method_api, targets[name])))
+    return '(...)'
 
 
 def _source(value, package):
@@ -154,6 +219,7 @@ def catalog(modules, *, with_reexports=False):
     package = Path(jittor.__file__).resolve().parent
     pages = {}
     exports = []
+    overloads = {}
     for module in modules:
         parent, _, name = module.rpartition('.')
         is_type = name[0].isupper()
@@ -186,12 +252,20 @@ def catalog(modules, *, with_reexports=False):
             if source is None and line:
                 source = ('python/jittor/__init__.pyi', line)
             signature = _signature(value, fallback)
+            if signature == '(...)':
+                forms = _overloads(value, module, key)
+                if forms:
+                    signature = forms[0]
+                    if len(forms) > 1:
+                        overloads[module + '.' + key] = forms[1:]
+                else:
+                    signature = _extension_signature(value, module, key, jittor.jittor_core)
             items[key] = (signature, kind, source)
             if with_reexports:
                 exports.append((module + "." + key, value, kind, signature))
         pages[module] = items
     if with_reexports:
-        return {"pages": pages, "reexports": _reexports(exports)}
+        return {"pages": pages, "reexports": _reexports(exports), "overloads": overloads}
     return pages
 
 
