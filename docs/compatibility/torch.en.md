@@ -1,74 +1,53 @@
-# Run existing Torch code
+# Port a Python training script
 
-[Section contents](index.en.md) · [中文](torch.md)
+[Contents](index.en.md) · [中文](torch.md)
 
-Start with a CPU training loop, then decide how to migrate your script. Install matching Jittor and `jittor-compat` packages using the [installation guide](../getting-started/installation.en.md). Downstream support depends on the version, model and device; consult the integration repository's support scope.
-
-## A complete CPU example
-
-Run this in a new Python process. Activate the frontend before importing genuine PyTorch:
+Start in a [dedicated environment](torch-shim.en.md) with a small fixed input. This uses separate steps for clearing gradients, backward and the parameter update. With the environment entry point installed, omit the first two lines.
 
 ```python
-import jittor as jt
-jt.flags.use_cuda = 0
-
 from jittor.compat.shim import activate
 activate()
 import torch
 
+torch.manual_seed(0)
 model = torch.nn.Linear(1, 1)
 optimizer = torch.optim.SGD(model.parameters(), lr=0.05)
-x = torch.tensor([[0.0], [1.0], [2.0]])
+x = torch.tensor([[0.0], [1.0], [2.0], [3.0]])
 y = 2 * x + 1
-
 for step in range(100):
     optimizer.zero_grad()
     loss = ((model(x) - y) ** 2).mean()
     loss.backward()
     optimizer.step()
-    if step % 20 == 0:
-        print(step, loss.item())
+with torch.no_grad():
+    value = model(torch.tensor([[4.0]])).item()
+print(value)
+assert abs(value - 9.0) < 0.1
 ```
 
-`activate()` selects the compatibility frontend for the whole process; it is not a local context. Run independent PyTorch comparisons in another environment and process.
+## Check the port
 
-## Check these points when migrating
+1. Load identical weights and inputs in both environments. Equal seeds can produce different weights across frameworks.
+2. Compare outputs with `eval()` and `no_grad()` first. Switch to `train()` to compare loss, parameter `.grad` values and updated weights.
+3. Move both model and inputs to CUDA before creating the optimizer. Recheck errors after introducing [mixed precision](../guides/mixed-precision.en.md).
 
-| Area | What to use |
-| --- | --- |
-| Imports | Plain `import jittor as jt` keeps native behavior. `import jittor as torch` is only a Python alias and does not activate compatibility. |
-| Training loop | Torch mode uses `zero_grad()`, `backward()` and `step()`; native Jittor commonly uses `step(loss)`. |
-| Installation | `jittor` and `jittor-compat` are separate distributions. Adding `PYTHONPATH=python` does not install compatibility. |
-| Third-party libraries | Use versions required by the independent integration repository. A passing small model does not establish whole-library support. |
-| Device and precision | Verify the target chip, dtype, forward pass, backward pass and training separately. CPU success cannot replace accelerator validation. |
+## Graph replay and profiling
 
-The old `activate(independent_namespace=False)` and `JITTOR_TORCH_INDEPENDENT=0` modes have been removed. Use `activate()` and remove those switches. The Torch frontend shares Jittor's runtime but is a distinct Python module.
+`torch.compile(model)` returns the original model by default. Graph replay requires `reduce-overhead`, `max-autotune` or the `triton.cudagraphs` option. Custom compiler backends and `fullgraph=True` are unsupported.
 
-## Let an application import torch directly
+For fixed-shape CUDA inference try `torch.compile(model, mode="reduce-overhead")` with `no_grad()`. For training wrap forward, backward and updates in a single step function. Jittor captures and replays device graphs. Data-dependent Python branches, scalar reads or shape changes can prevent capture. Check ordinary execution first, then measure warm latency.
 
-The compatibility wheel provides the `torch` entry point. To deploy the bundled stubs, run:
+```python
+from jittor.compat.shim import activate
+activate()
+import torch
 
-```bash
-jittor-torch-shim
-jittor-torch-shim --check
+x = torch.ones(32)
+with torch.profiler.profile(record_shapes=True) as p:
+    with torch.profiler.record_function("sum_squares"):
+        result = (x * x).sum().item()
+assert result == 32
+print(p.key_averages().table(row_limit=5))
 ```
 
-This writes package files into the current environment; use an environment dedicated to the application. See [installation and deployment](torch-shim.en.md) for installation sources, import precedence and troubleshooting.
-
-## Device graph capture (`torch.compile`)
-
-For shape-stable CUDA execution, `torch.compile(model, mode="reduce-overhead")` wraps an `nn.Module` in `OptimizedModule`, which replays only under `no_grad` (`GraphReplay` in `eval()`, `StepCapture` in `train()`; calls recording gradients run eagerly as written). To accelerate training, wrap the full training step (forward, backward, and `optimizer.step()`) in a function and call `torch.compile(train_step, mode="reduce-overhead")`, which returns a `StepCapture` runner (exposing `.stats` and `.invalidate()`, backed by a shared device-graph memory pool). Call `torch.compiler.cudagraph_mark_step_begin()` at the start of each step just as with PyTorch CUDA graphs. Under `jittor-compat`, `torch.__version__` reports the installed Jittor version by default (switchable via `torch.compat_report_torch_api_version(True)`), while `torch.__torch_version__` and `torch.version.__version__` report the targeted PyTorch API level.
-
-## Devices and mixed precision
-
-Jittor's device execution model is not identical to PyTorch's. The compatibility frontend's `cuda` interface can also map to the ACL backend, so `torch.cuda.is_available()` alone does not identify the chip vendor. Consult the backend and integration documentation for NPU configuration and support.
-
-Autocast uses Jittor precision controls rather than PyTorch's per-operator allowlist. Some operators and nested device contexts differ. Keep a float32 baseline while checking mixed-precision outputs, gradients and training curves. Memory usage alone does not prove where an operator executed.
-
-## Use a downstream library
-
-Each [JittorEcosystem](https://github.com/JittorEcosystem) repository maintains its installation combination, official example entry points, tests and feature/device support table. Check the features needed by your task before following the corresponding version's official tutorial.
-
-For a problem report, keep a minimal script, package versions, device details and the complete error log. Import failures, compilation errors, numerical differences and performance problems need different evidence. See the [compatibility principles](../development/compatibility/principles.en.md) for acceptance criteria.
-
-Continue with the [Torch API tutorial](https://github.com/Jittor/jittor/blob/master/examples/notebooks/torch_compat.md) and [script migration tutorial](https://github.com/Jittor/jittor/blob/master/examples/notebooks/torch_compat_migration.md).
+`record_function` labels a region and `key_averages()` groups its events. CUDA timing requires CUPTI. See [profiling](../performance/profiling.en.md) and the [Torch API index](../api/torch.en.md).

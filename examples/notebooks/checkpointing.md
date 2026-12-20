@@ -66,7 +66,7 @@ print("已走步数 n_step:", state["defaults"]["n_step"])
 
 * `model.state_dict()` 是**有序字典**，键是带点号的参数名（`trunk.weight`、`head.bias`），
   值是 `jt.Var`。
-* `optim.state_dict()` 只有一个顶层键 `defaults`，里面装着优化器的全部公开属性。
+* `optim.state_dict()` 在 `defaults` 中保存优化器的参数组和步数，还包含与梯度状态相关的字段。恢复时应传回完整字典。
 * 真正重要的是 `defaults["param_groups"]`：那里有 `values`——**动量缓冲**就在里面。
   还没走过步时只有 `params` 和 `values`；第一次 `step` 之后还会多出 `grads`。
   动量不在模型里，也不在 `model.state_dict()` 里——只在优化器里。
@@ -190,9 +190,9 @@ print("差了多少        :", ["%.4f" % (a - b) for a, b in
 所以检查点里要放的东西，除了模型和优化器，通常还包括：当前 epoch / step、学习率调度器的
 状态、随机数状态、以及你用来复现的实验配置。
 
-## 4. 静默失败：`load_state_dict` 不报错
+## 4. 检查参数名和形状
 
-比"忘记存"更危险的是"以为读成功了"。`load_state_dict` 在参数对不上时**不会抛异常**：
+迁移学习时可能只想加载特征提取层，保留新初始化的分类头。先比较只给出部分键和提供尺寸不匹配的参数有什么区别。
 
 ```{code-cell} ipython3
 class TwoLayer(nn.Module):
@@ -221,17 +221,20 @@ print("没被覆盖的 head.weight 还是初始值:",
 注意 `load_state_dict` 的返回值是 `None`——它**不**像 PyTorch 那样回报 `missing_keys`。
 只载入了一部分，另一部分保持初始化时的随机值，没有任何异常，没有任何返回值可以检查。
 
-形状对不上也一样，只是往日志里写一行：
+如果键名存在但形状对不上，加载时会抛出异常。这里故意给出一个错误形状，检查错误中是否指出了具体参数：
 
 ```{code-cell} ipython3
 wrong_shape = dict(full)
 wrong_shape["trunk.weight"] = jt.randn((5, 5))       # 形状是错的：应是 [4, 2]
 
 victim = TwoLayer()
-victim.load_state_dict(wrong_shape)
-print("形状不匹配也没有抛异常；上面那行 [e] 日志就是全部提示")
-print("trunk.weight 仍是初始值:",
-      not np.allclose(victim.trunk.weight.numpy(), reference.trunk.weight.numpy()))
+try:
+    victim.load_state_dict(wrong_shape)
+except RuntimeError as exc:
+    assert "size mismatch for trunk.weight" in str(exc)
+    print(exc)
+else:
+    raise AssertionError("Expected a shape mismatch")
 ```
 
 **所以"没报错"不能当作"载入成功"。** 要确认，就得自己比：
@@ -266,6 +269,9 @@ class Renamed(TwoLayer):
         self.body = nn.Linear(2, 4)      # 原来是 trunk
         self.head = nn.Linear(4, 3)
 
+    def execute(self, value):
+        return self.head(nn.relu(self.body(value)))
+
 
 renamed = Renamed()
 renamed.load_state_dict(full)            # 用改名前的存档载入：不报错
@@ -283,9 +289,9 @@ print("        不一致", mismatched)
 
 - 检查点里放了**优化器状态**吗？只放权重会让续训悄悄跑偏。
 - 还缺什么？epoch / step、学习率调度器、随机数状态、实验配置——凡是"重跑会对不上"的都要存。
-- 载入后核对过吗？`load_state_dict` 不报错、返回 `None`，形状不符只写日志。
+- 载入后核对过吗？缺少键时加载可能返回 `None`，同名参数形状不符会抛出异常。
   用上面 `check_loaded` 那样自己比一遍。
-- 存完改过模型定义吗？改了名字或形状，对应参数会被静默跳过。
+- 存完改过模型定义吗？改名后应显式映射旧键，并核对加载结果。
 - 文件损坏能发现吗？`jt.save` 写了 sha1 校验和，`jt.load` 会校验；
   自己用 `pickle` 存的东西没有这层保护。
 

@@ -1,35 +1,21 @@
 # Get started with Jittor
 
-[Documentation](../index.en.md) · [中文](index.md)
+[Contents](../index.en.md) · [中文](index.md)
 
-Start with [installation](installation.en.md), then [quickstart](quickstart.en.md). This path uses only a CPU and needs no model weights or dataset downloads.
+After [installation](installation.en.md), follow the [quickstart](quickstart.en.md) to train a small model on CPU or CUDA without downloading data. Both use the same model and optimizer.
 
-| Your task | Read next |
-| --- | --- |
-| Learn tensors, gradients and training | [Complete introductory tutorial](https://github.com/Jittor/jittor/blob/master/examples/notebooks/getting_started.md) |
-| Run an existing PyTorch script | [Torch compatibility guide](../compatibility/torch.en.md) |
-| Continue with a course | [Tutorial directory](https://github.com/Jittor/jittor/blob/master/examples/notebooks/README.md) |
-| Look up function arguments | [API reference](../api/index.en.md) |
+## Choose your next task
 
-## Run the full tutorials
+- Build an input pipeline with [Dataset](../api/dataset.en.md) and [transforms](../api/transform.en.md), then choose [layers](../api/nn.en.md) and an [optimizer](../api/optim.en.md).
+- For an existing PyTorch training script, start with [Torch compatibility](../compatibility/index.en.md).
+- For complete programs, browse the [examples and tutorials](https://github.com/Jittor/jittor/tree/master/examples).
 
-The repository stores Markdown tutorials in `examples/notebooks`. Convert them into notebooks from the repository root:
-
-```bash
-python -m pip install -r requirements/examples.txt
-STATE="${JITTOR_LAB_ROOT:-../jittor-lab}/_state/notebooks"
-mkdir -p "$STATE"
-cp -R examples/notebooks/. "$STATE/"
-find "$STATE" -type f -name '*.md' ! -name README.md -print0 \
-  | xargs -0 -n1 python -m jupytext --to ipynb
-python -m notebook --ServerApp.root_dir="$STATE"
-```
-
-Complete installation before running the cells. The tutorial directory lists prerequisites and device requirements; chapters that download datasets need network access. Generated notebooks and your outputs stay in `STATE`.
+[All runnable tutorials](../tutorials/index.en.md)
 
 <!-- sphinx-only
 ```{toctree}
 :hidden:
+:maxdepth: 2
 
 installation.en
 quickstart.en

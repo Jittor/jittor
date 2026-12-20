@@ -1,58 +1,29 @@
-# CUTLASS memory-efficient attention
+# Attention and memory use
 
-[Core concepts](../index.en.md) · [中文](efficient-attention.md)
+[Contents](../index.en.md) · [中文](efficient-attention.md)
 
-The CUDA backend can directly compile PyTorch's CUTLASS memory-efficient
-attention headers without importing or linking native Torch. Configure two
-independent source directories before use:
-
-```bash
-export JITTOR_EFFICIENT_ATTN_SRC=/path/to/pytorch
-export JITTOR_CUTLASS_PATH=/path/to/cutlass
-```
-
-The first directory may be a PyTorch source root, `aten/src`, or an installed
-package's `include` directory. It must contain
-`ATen/native/transformers/cuda/mem_eff_attention/kernel_forward.h`. The second
-may be the CUTLASS root or its `include` directory. Building also requires CUDA,
-a C++17 compiler and pybind11 headers. Retain source versions and licenses;
-external sources are not copied into Jittor. Serialize the first build.
-Artifacts live in the active JIT cache, identified by sources, headers,
-toolchain and target architectures.
-
-The source kernels require CUDA architecture SM80 or newer. The entry accepts
-four-dimensional Q/K/V in FP32, FP16 or BF16, with head and
-value dimensions divisible by 8 and at most 128. Boolean or additive masks
-broadcast to `[batch, heads, queries, keys]`. Rectangular sequences, top-left
-causal masks, dropout and first-order Q/K/V gradients are supported, without
-storing the full score matrix. Additive masks must match the query dtype;
-Torch CUDA autocast converts floating inputs to its selected precision. Mask
-gradients, uncovered head layouts and dtypes use other enabled paths;
-requesting only this backend raises an error when unavailable.
-
-Native BF16 fused probability products require `allow_reduced_precision=True`;
-the default retains stricter FP32 intermediate precision. The Torch frontend
-follows its fused-attention convention. FP32 uses upstream
-`OpMultiplyAddFastF32`, matching this native Torch CUDA kernel. The matmul TF32
-switch does not rewrite that decomposition. Numerical validation still requires
-an independent high-precision reference.
-
-Within the enabled Torch frontend, select a backend explicitly:
+Queries Q select information, keys K determine scores and values V carry the data to combine. A common layout is batch, heads, sequence and features per head. Equal scores below give the mean of the two value vectors at both positions.
 
 ```python
-from torch.nn.attention import SDPBackend, sdpa_kernel
+import numpy as np
+import jittor as jt
+from jittor.nn import scaled_dot_product_attention
 
-with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
-    output = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+with jt.flag_scope(use_cuda=1):
+    q = jt.zeros((1, 1, 2, 8))
+    k = jt.zeros((1, 1, 2, 8))
+    v = jt.arange(16).float32().reshape((1, 1, 2, 8))
+    y = scaled_dot_product_attention(q, k, v, dropout_p=0.0).sync()
+    assert str(y.device).startswith("cuda")
+    expected = np.broadcast_to(np.arange(4, 12), (1, 1, 2, 8))
+    np.testing.assert_allclose(y.numpy(), expected, atol=1e-6)
+    print(y.shape)
 ```
 
-Both `sdpa_kernel` and legacy `torch.backends.cuda.sdp_kernel` save, apply and
-restore switches. Explicit math bypasses fused attention; a request without an
-available selected kernel raises an error. Automatic selection retains its
-default policy. Backend sets are accepted; custom priority ordering is not
-implemented.
+## Longer sequences
 
-Graph nodes own forward, backward, workspace and random state. Dropout backward
-reads the forward's saved Philox state, and CUDA graph replay refreshes random
-values through device state. Test outputs, all input gradients, fully masked
-rows, replay with changing inputs/cotangents, and fresh dropout masks.
+A dense implementation may store a score for every query-key pair. Doubling both lengths quadruples that count. Fused implementations process tiles to reduce intermediate storage. The example checks the result without requiring a particular kernel.
+
+The optional CUTLASS path has partial support. It requires an SM80 or later GPU, CUDA tools, upstream attention headers and CUTLASS. If you have these trees, point `JITTOR_EFFICIENT_ATTN_SRC` and `JITTOR_CUTLASS_PATH` to the respective directories. Ordinary calls need neither setting.
+
+FlashAttention is another option. Check precision, head width, masking and gradient needs, then [profile](../../performance/profiling.en.md) to identify the executed kernel. Pass zero dropout for inference.

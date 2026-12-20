@@ -47,7 +47,13 @@ candidates and marks the stream as unknown.
 `stream=-1` means all streams on that device. The supported Python observation entry point is
 
 ```python
-jt.introspection.diagnostics.launch_history(backend="cuda", device=0, stream=None)
+import jittor as jt
+
+with jt.flag_scope(use_cuda=1):
+    y = (jt.ones((4,)) * 2).sync()
+    assert str(y.device).startswith("cuda")
+    print(jt.introspection.diagnostics.launch_history(
+        backend="cuda", device=jt.current_device(), stream=None))
 ```
 
 `None` selects the native "all streams" sentinel and **does not query the device**. It
@@ -66,10 +72,7 @@ number the report names.
 
 Suggested CUDA acceptance command:
 
-```bash
-CUDA_VISIBLE_DEVICES=0 JITTOR_TORCH_SHIM=1 JT_SYNC=0 trace_py_var=0 \
-  python -m pytest -q -s tests/backends/cuda/test_async_error_location.py
-```
+Run `tests/backends/cuda/test_async_error_location.py` on the assigned GPU. `CUDA_VISIBLE_DEVICES=0` only applies if the first GPU was allocated. Keep scheduler settings intact.
 
 ## Checking unreported device errors at normal exit
 

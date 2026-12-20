@@ -16,63 +16,11 @@ import pytest
 from _helpers.child_process import run_python_child
 
 
-_TOPICS = (
-    "autograd_details",
-    "basics",
-    "checkpointing",
-    "conditional_gan",
-    "custom_op",
-    "data_pipeline",
-    "dcgan",
-    "device_placement",
-    "diffusion",
-    "example",
-    "getting_started",
-    "gpt2_training",
-    "jit_and_async",
-    "lora",
-    "meta_op",
-    "mixed_precision",
-    "profiler",
-    "resnet_training",
-    "rnn",
-    "torch_compat",
-    "torch_compat_migration",
-    "torch_ecosystem",
-    "transformer",
-    "vae",
-    "vit_training",
-    "wgan_gp",
-)
-
-_SMOKE_TOPICS = (
-    "getting_started",
-    "basics",
-    "device_placement",
-    "example",
-    "data_pipeline",
-    "checkpointing",
-    "autograd_details",
-    "jit_and_async",
-    "meta_op",
-    "custom_op",
-    "profiler",
-    "resnet_training",
-    "rnn",
-    "transformer",
-    "diffusion",
-    "lora",
-    "vit_training",
-    "gpt2_training",
-    "mixed_precision",
-    "conditional_gan",
-    "dcgan",
-    "wgan_gp",
-    "vae",
-    "torch_compat",
-    "torch_compat_migration",
-    "torch_ecosystem",
-)
+_TOPICS = tuple(sorted(
+    path.stem for path in (Path(__file__).resolve().parents[2] / "examples" / "notebooks").glob("*.md")
+    if path.name != "README.md" and not path.name.endswith(".en.md")
+))
+_SMOKE_TOPICS = _TOPICS
 
 _MACHINE_PATHS = (
     "/home/",
@@ -143,7 +91,11 @@ def test_notebook_sources_are_complete_clean_and_portable():
         for path in root.rglob("*.md")
         if path.name != "README.md"
     }
-    assert markdown_topics == expected
+    assert expected
+    assert markdown_topics == expected | {topic + ".en" for topic in expected}
+    for topic in expected:
+        for suffix in (".md", ".en.md"):
+            assert (_repo_root() / "docs" / "tutorials" / (topic + suffix)).is_file()
     assert not list(root.rglob("*.ipynb"))
     assert not list(root.rglob("*.src.md"))
     assert not (_repo_root() / "python" / "jittor" / "notebook").exists()

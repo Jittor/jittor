@@ -1,50 +1,56 @@
 # 核心概念
 
-[文档首页](../index.md) · [English](index.en.md)
+[返回目录](../index.md) · [English](index.en.md)
 
-这些页面解释写模型和调优时需要理解的行为。先看用法与约束，再按需阅读实现细节。
+在 Jittor 里，一行 Python 可以先描述**要算什么**，等真正需要数据时再完成计算。理解这点，可以解释为什么第一次运行慢、为什么错误有时出现在打印结果时，以及为什么逐行计时会得出奇怪的结果。
 
-## 设备与数值
+## 从一行表达式到一张图
 
-混用设备前先读设备与放置。使用低精度时，区分输入 dtype 与累加精度；特殊值和跨设备结果的规则集中在数值契约。
+```python
+import jittor as jt
 
-- [设备与放置](device-placement.md)
-- [混合精度训练](../guides/mixed-precision.md)
-- [float32 累加精度](numerics/float32-precision-policy.md)
-- [复数 dtype](numerics/complex-dtype.md)
-- [数值契约](numerics/numerics-contract.md)
+x = jt.array([1.0, 2.0, 3.0])
+y = x * x + 1
+loss = y.sum()
+dx = jt.grad(loss, x)
+assert loss.item() == 17
+assert dx.tolist() == [2.0, 4.0, 6.0]
+print(loss.item(), dx.tolist())
+```
+
+`x` 是一个 `Var`，包含形状、数据类型、设备和计算依赖。乘法的两个输入都来自 `x`。逐元素加一后，三个结果是 2、5、10。`sum` 将它们合成一个标量。
+
+反向传播从 `loss` 以梯度 1 开始。加一不改变梯度，乘法的两条路径各贡献一次 `x`，合起来就是 `2x`。`jt.grad` 给出一个新的张量，尚未更新任何参数。训练时由[优化器](../api/optim.md)使用梯度更新参数。
+
+## 各层如何配合
+
+| 层次 | 这个例子中发生了什么 |
+| --- | --- |
+| Python 接口 | 把表达式分解为乘法、加法和归约。Torch 兼容层将另一套接口映射到同一个核心。 |
+| 计算图与自动微分 | 记录依赖，反向遍历图以组合各条路径的导数。 |
+| 调度与编译 | 选择可以一起运行的操作。例如乘法和加法有机会合并，避免为平方结果单独读写内存。已有的内核可以复用，新内核按需编译。 |
+| 设备与内存 | 在选定设备上安排存储和计算。`item()` 和 `tolist()` 要把结果交给 Python，因此需要等待。 |
+
+## 继续阅读
+
+- 在哪里计算 · [张量与设备](device-placement.md) · [查看运行状态](runtime/runtime-introspection.md)
+- 何时发生计算 · [延迟执行与同步](runtime/pipelined-execution.md) · [CUDA 缓存](runtime/cuda-library-plan-caches.md)
+- 如何比较数值 · [FP32](numerics/float32-precision-policy.md) · [浮点误差](numerics/numerics-contract.md) · [复数](numerics/complex-dtype.md)
+- 如何扩展计算 · [Triton / TileLang](runtime/external-kernels.md) · [注意力](runtime/efficient-attention.md) · [源码架构图](../development/architecture-overview.md)
 
 <!-- sphinx-only
 ```{toctree}
-:maxdepth: 1
 :hidden:
+:maxdepth: 2
 
 device-placement
-numerics/float32-precision-policy
-numerics/complex-dtype
-numerics/numerics-contract
-```
--->
-
-## 运行时机制
-
-了解计算何时执行、如何只读查询状态，以及 CUDA 库计划如何缓存。测量时间和显存请走[性能工作流](../performance/index.md)。
-
-- [流水式惰性执行](runtime/pipelined-execution.md)
-- [运行时内省](runtime/runtime-introspection.md)
-- [CUDA 库的 plan 缓存](runtime/cuda-library-plan-caches.md)
-- [Triton 与 TileLang 原生 kernel](runtime/external-kernels.md)
-- [CUTLASS 高效注意力](runtime/efficient-attention.md)
-
-<!-- sphinx-only
-```{toctree}
-:maxdepth: 1
-:hidden:
-
 runtime/pipelined-execution
 runtime/runtime-introspection
+numerics/float32-precision-policy
+numerics/numerics-contract
+numerics/complex-dtype
 runtime/cuda-library-plan-caches
-runtime/external-kernels
 runtime/efficient-attention
+runtime/external-kernels
 ```
 -->

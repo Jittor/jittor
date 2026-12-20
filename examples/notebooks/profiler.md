@@ -33,7 +33,7 @@ Jittor 的算子是异步派发的：`c = a @ b` 这一行**只把任务交给�
 | 写法 | 等什么 |
 | --- | --- |
 | `c.sync()` | 等 `c` 这一个张量的计算图算完 |
-| `jt.sync_all()` | 等**所有**已派发的任务算完 |
+| `jt.sync_all(True)` | 等**所有**已派发的任务算完 |
 | `jt.sync()` | **不带参数时什么都不等**，立刻返回 |
 
 最后一条是个真实的坑：`jt.sync()` 要传张量才有意义（`jt.sync([c])` 等价于 `c.sync()`），
@@ -49,7 +49,7 @@ import time
 
 import jittor as jt
 
-jt.flags.use_cuda = 0        # 本篇用 CPU；有显卡时可以把它改成 1
+jt.flags.use_cuda = 0        # 先在 CPU 计时，显存练习会单独启用 CUDA
 
 a = jt.randn((512, 512))
 b = jt.randn((512, 512))
@@ -87,11 +87,11 @@ jt.sync()                                # 空调用：不等
 empty_sync = (time.perf_counter() - start) * 1000
 
 start = time.perf_counter()
-jt.sync_all()                            # 这一次才真的等
+jt.sync_all(True)                            # 这一次才真的等
 real_sync = (time.perf_counter() - start) * 1000
 
 print("jt.sync()     立刻返回: %.2f ms" % empty_sync)
-print("jt.sync_all() 真正等待: %.2f ms" % real_sync)
+print("jt.sync_all(True) 真正等待: %.2f ms" % real_sync)
 ```
 
 如果第一行和第二行差不多大，说明前面那次真的算完了；正常的机器上第二行会是第一行的几十倍，
@@ -118,7 +118,7 @@ inputs = jt.randn((128, 256))
 jt.profiler.start()
 outputs = model(inputs)
 loss = (outputs ** 2).mean()
-jt.sync_all()                  # 先让任务真的算完，再停止记录（不是 jt.sync()）
+jt.sync_all(True)                  # 先让任务真的算完，再停止记录（不是 jt.sync()）
 jt.profiler.stop()
 ```
 
@@ -175,7 +175,7 @@ timings = []
 for _ in range(5):
     start = time.perf_counter()
     _ = x @ x
-    jt.sync_all()
+    jt.sync_all(True)
     timings.append((time.perf_counter() - start) * 1000)
 
 steady = max(min(timings[1:]), 1e-9)      # 防止稳定态太快导致除零
@@ -251,15 +251,15 @@ Jittor 内部记录了真正的峰值。它默认关闭，查询前必须先打�
 ```{code-cell} ipython3
 :tags: [cuda, skip-execution]
 
-# 以下几行需要显卡
-jt.flags.profile_memory_enable = 2     # 2 = 连 CPU 上的张量也一起统计
-
-device = 0                              # 显卡编号
-work = jt.randn((4096, 4096))
-_ = (work @ work).sync()
-
-peak = jt.core.get_peak_device_used_memory(device)
-print("第 %d 号卡峰值: %.1f MiB" % (device, peak / mib))
+assert jt.compiler.is_cuda and jt.get_device_count() > 0
+with jt.flag_scope(use_cuda=1, profile_memory_enable=2):
+    work = jt.randn((1024, 1024))
+    result = (work @ work).sync()
+    jt.sync_all(True)
+    assert result.location() == "device"
+    peak = jt.core.get_peak_device_used_memory(result.device_id)
+    print("Peak: %.1f MiB" % (peak / mib))
+    assert peak > 0
 ```
 
 每次打开 `profile_memory_enable` 都从零开始记录。更轻的做法不需要开画像：内存池在每次
@@ -300,7 +300,7 @@ Perfetto 里看时间线。细节见[性能与显存画像](../../docs/performan
 把上面的工具串起来，分析一个训练步骤可以固定成这四步：
 
 1. **热身**：先跑几步，把编译开销排除掉。
-2. **掐表**：整段跑完后 `jt.sync_all()`，测稳定态的每步耗时。
+2. **掐表**：整段跑完后 `jt.sync_all(True)`，测稳定态的每步耗时。
 3. **分解**：用 `jt.profile` 看这一步的时间和显存去了哪里。
 4. **对照**：改一处，只改一处，再测一次。
 
@@ -316,12 +316,12 @@ def one_step():
 
 for _ in range(3):              # 1. 热身
     one_step()
-jt.sync_all()
+jt.sync_all(True)
 
 start = time.perf_counter()     # 2. 掐表
 for _ in range(20):
     one_step()
-jt.sync_all()
+jt.sync_all(True)
 print("稳定态每步: %.3f ms" % ((time.perf_counter() - start) / 20 * 1000))
 
 with jt.profile() as prof:      # 3. 分解
@@ -333,7 +333,7 @@ print(prof.summary(row_limit=8))
 
 **测量本身出错**，比对结果没有结论更常见。动手优化前先确认这几条：
 
-- 掐表时等对了吗？用 `jt.sync_all()` 或 `张量.sync()`。**空的 `jt.sync()` 不等任何东西**——
+- 掐表时等对了吗？用 `jt.sync_all(True)` 或 `张量.sync()`。**空的 `jt.sync()` 不等任何东西**——
   它不报错，只是直接返回，写错了很难发现。
 - 丢掉前几次了吗？第一次包含即时编译。
 - 改一处了吗？一次只改一个变量，否则无法归因。

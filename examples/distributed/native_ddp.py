@@ -31,6 +31,7 @@ class Regressor(nn.Module):
 
 
 def main():
+    jt.flags.use_cuda = 1
     dist.init_process_group(backend="nccl")
     try:
         model = DistributedDataParallel(Regressor())

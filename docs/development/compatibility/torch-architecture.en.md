@@ -72,13 +72,7 @@ record "which frontend type should be constructed now", falling back to native
 `Var` by default. On the Python side, the `tensor_frontend()` scope in
 `compat/torch/frontend.py` enters this selection:
 
-```python
-token = backend.core._set_tensor_frontend_type(tensor_type)     # result type
-precision_token = backend.core._set_float32_precision(...)       # precision policy
-placement_token = backend.core._set_tensor_placement(...)        # device at construction
-with backend.autograd.policy_scope(backend.autograd.EXPLICIT_REQUIRES_GRAD):
-    yield
-```
+On entry save the result type, FP32 precision, device placement and explicit gradient policy. Restore them in reverse order on exit, including in nested calls.
 
 So `torch.Tensor is not jittor.Var` (see [Torch shim](../../compatibility/torch-shim.en.md)), yet
 they are backed by the same payload, the same graph, and the same set of kernels.
