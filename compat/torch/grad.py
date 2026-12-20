@@ -246,14 +246,19 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
                 )
         return total
 
-    if p == 2.0 and grads and all(
-            _jittor_dtype_name(g.dtype) in ("float32", "float16", "bfloat16", "float64")
-            for g in grads):
-        out_is_f64 = (acc_dtype == "float64")
-        take_sqrt = not shard_reduce
-        mt_val = _BACKEND_MT_L2_NORM(grads, out_is_f64, take_sqrt)
+    if p in (1.0, 2.0, float("inf")) and real_dtypes <= {
+            "float32", "float16", "bfloat16", "float64"}:
+        take_sqrt = p == 2.0 and not shard_reduce
+        mt_val = _BACKEND_MT_L2_NORM(grads, acc_dtype == "float64", take_sqrt, p)
+        if mt_val is None and len(grads) > 1 and getattr(grads[0], "is_cuda", False):
+            # A strided outlier must not force a full-model concatenation.
+            if any(not g._storage_is_contiguous() for g in grads):
+                dense = [g if g._storage_is_contiguous() else g.contiguous() for g in grads]
+                mt_val = _BACKEND_MT_L2_NORM(dense, acc_dtype == "float64", take_sqrt, p)
         if mt_val is not None:
-            total = mt_val if take_sqrt else jt.sqrt(_across(mt_val, "sum"))
+            total = _across(mt_val, "max" if p == float("inf") else "sum")
+            if p == 2.0 and shard_reduce:
+                total = jt.sqrt(total)
             if out_dtype != acc_dtype:
                 total = total.cast(out_dtype)
             if error_if_nonfinite:
@@ -334,6 +339,16 @@ def _clip_grads_with_norm_device(grads, max_norm, total_norm):
                 g.update(ng)
             return
 
+        if len(grads) > 1 and getattr(grads[0], "is_cuda", False):
+            # Keep the original write order for aliases. Batch contiguous
+            # runs and let view writeback handle strided destinations.
+            from itertools import groupby
+            runs = [list(run) for _, run in groupby(grads, lambda g: g._storage_is_contiguous())]
+            if len(runs) > 1:
+                for run in runs:
+                    _clip_grads_with_norm_device(run, max_norm, total_norm)
+                return
+
         acc_dtype = "float64" if _jittor_dtype_name(total_norm.dtype) == "float64" else "float32"
         limit = float(max_norm)
         norm_val = total_norm if _jittor_dtype_name(total_norm.dtype) == acc_dtype else total_norm.cast(acc_dtype)
@@ -361,16 +376,15 @@ def _clip_grad_norm_device(grads, max_norm, norm_type=2.0,
                            error_if_nonfinite=False, shard_reduce=False):
     """Clip a list of gradient Vars without a host-side coefficient branch.
 
-    A per-gradient reduction is mathematically equivalent for finite p-norms,
-    but it creates one small CUDA reduction per parameter tensor. Transformers
-    commonly have hundreds of tensors, making those launches much more costly
-    than the single flat reduction used here. The device coefficient removes
-    the per-step D2H sync previously caused by ``total.item()``.
+    CUDA batches L1, L2 and infinity norms without concatenating gradients.
+    Capture and pending readers use graph operators. Only the explicit
+    non-finite check needs to read the norm back before scaling.
     """
     global _CLIP_STEP_CAPTURE, _CLIP_CTX_FN
     grads = [g for g in grads if isinstance(g, jt.Var)]
-    if (grads and not shard_reduce and not error_if_nonfinite
-            and float(norm_type) == 2.0):
+    order = float(norm_type) if grads else None
+    if (not shard_reduce and not error_if_nonfinite
+            and order in (1.0, 2.0, float("inf"))):
         acl_clip = getattr(jt.core, "_try_acl_eager_clip_grad_norm", None)
         cuda_clip = getattr(jt.core, "_try_cuda_eager_clip_grad_norm", None)
         if acl_clip is not None or cuda_clip is not None:
@@ -384,9 +398,11 @@ def _clip_grad_norm_device(grads, max_norm, norm_type=2.0,
                     from .context import get_install_context as get_ctx
                     _CLIP_CTX_FN = get_ctx
                 target_var = get_ctx(jt).target_namespace.Var
-                res = acl_clip(grads, float(max_norm), 1e-6, target_var) if acl_clip is not None else None
+                res = None
+                if acl_clip is not None and order == 2.0:
+                    res = acl_clip(grads, float(max_norm), 1e-6, target_var)
                 if res is None and cuda_clip is not None:
-                    res = cuda_clip(grads, float(max_norm), 1e-6, target_var)
+                    res = cuda_clip(grads, float(max_norm), 1e-6, target_var, order)
                 if res is not None:
                     total, out_kind = res
                     if out_kind == 1:

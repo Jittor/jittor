@@ -490,11 +490,23 @@ class _WeightedRandomSampler(_Sampler):
         return self.num_samples
 
 
+def _validate_batch_options(batch_size, drop_last):
+    if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size <= 0:
+        raise ValueError(
+            f"batch_size should be a positive integer value, but got batch_size={batch_size}"
+        )
+    if not isinstance(drop_last, bool):
+        raise ValueError(
+            f"drop_last should be a boolean value, but got drop_last={drop_last}"
+        )
+
+
 class _BatchSampler(_Sampler):
     def __init__(self, sampler, batch_size, drop_last):
+        _validate_batch_options(batch_size, drop_last)
         self.sampler = sampler
-        self.batch_size = int(batch_size)
-        self.drop_last = bool(drop_last)
+        self.batch_size = batch_size
+        self.drop_last = drop_last
     def __iter__(self):
         batch = []
         for idx in self.sampler:
@@ -524,9 +536,11 @@ class _UnbatchedSampler(_Sampler):
 class _IterableBatchSampler(_Sampler):
     """Batch values from an IterableDataset for the shared loader iterator."""
     def __init__(self, dataset, batch_size=1, drop_last=False):
+        if batch_size is not None:
+            _validate_batch_options(batch_size, drop_last)
         self.dataset = dataset
-        self.batch_size = 1 if batch_size is None else int(batch_size)
-        self.drop_last = bool(drop_last)
+        self.batch_size = 1 if batch_size is None else batch_size
+        self.drop_last = drop_last
 
     def __iter__(self):
         batch = []

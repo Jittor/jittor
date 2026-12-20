@@ -24,6 +24,8 @@ import unittest
 import numpy as np
 
 import jittor as jt
+from jittor._runtime.fallback import forbid_backend_fallbacks
+from _helpers.device_types import instantiate_device_type_tests
 
 
 class TestConstantTensorStorage(unittest.TestCase):
@@ -85,6 +87,31 @@ class TestConstantTensorStorage(unittest.TestCase):
         expected = np.zeros((3, 3), dtype="float32")
         expected[1, 2] = 8.0
         np.testing.assert_array_equal(z.numpy(), expected)
+
+
+class TestConstantTensorGradients:
+    def test_floating_factories_record_gradients(self, device):
+        with forbid_backend_fallbacks(), jt.flag_scope(missing_grad_error=1):
+            for dtype in ("float16", "bfloat16", "float32", "float64"):
+                for x in (jt.ones(4, dtype=dtype), jt.zeros(4, dtype=dtype),
+                          jt.full((4,), 3, dtype=dtype), jt.full((4,), 0.5, dtype=dtype)):
+                    assert not x.is_stop_grad(), dtype
+                    grad = jt.grad(x.max(), x).sync()
+                    assert str(grad.dtype) == dtype
+                    assert grad.location() == ("cpu" if device == "cpu" else "device")
+                    np.testing.assert_array_equal(grad.float32().numpy(), [0.25] * 4)
+
+    def test_factories_respect_no_grad_and_non_floating_types(self, device):
+        with jt.no_grad():
+            for dtype in ("float16", "bfloat16", "float32", "float64"):
+                assert jt.ones(4, dtype=dtype).is_stop_grad()
+                assert jt.zeros(4, dtype=dtype).is_stop_grad()
+                assert jt.full((4,), 0.5, dtype=dtype).is_stop_grad()
+        for dtype in ("int32", "int64", "bool"):
+            assert jt.full((4,), 1, dtype=dtype).is_stop_grad()
+
+
+instantiate_device_type_tests(TestConstantTensorGradients, globals(), only_for=("cpu", "cuda"))
 
 
 if __name__ == "__main__":

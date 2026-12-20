@@ -1918,6 +1918,7 @@ void VarHolder::refresh_transpose_views(bool preserve_grad_policy, VarView* only
         bool rebase = state && !state->created_without_grad && state->source
             && (state->recorded_view_history || state->source->requires_grad())
             && state->creation_version != *state->version;
+        bool freeze_edge = rebase && state->recorded_view_history && !get_requires_grad();
         // Rebuilding a view after an unrecorded store is graph bookkeeping,
         // not a new user operation under that store's no-grad scope. Views
         // originally created with recording enabled keep a recorded producer.
@@ -1935,8 +1936,7 @@ void VarHolder::refresh_transpose_views(bool preserve_grad_policy, VarView* only
                 source->set_flag(VarFlags::_requires_grad_disabled, disabled);
                 runtime_flag_no_grad() = previous;
             }
-        } recording(rebase, var, rebase && state->recorded_view_history
-                    && !get_requires_grad());
+        } recording(rebase, var, freeze_edge);
         VarPtr value(var);
         bool fits = true;
         bool physical = !view || view->physical_storage;
@@ -1945,8 +1945,17 @@ void VarHolder::refresh_transpose_views(bool preserve_grad_policy, VarView* only
                 fits = false;
                 break;
             }
-            VarPtr next_value = apply_view_step(value.ptr, step,
-                                                record->physical_storage);
+            VarPtr next_value;
+            if (freeze_edge && !var->is_stop_grad()) {
+                // Snapshot the disabled source edge without permanently stopping
+                // the recorded view. Otherwise rebind_view_result must clone a
+                // stopped value and the alias becomes a new backward leaf.
+                AutogradPolicyOverride keep_producer(
+                    {false, autograd_policy.preserve_requires_grad_on_assignment});
+                next_value = apply_view_step(value.ptr, step, record->physical_storage);
+            } else {
+                next_value = apply_view_step(value.ptr, step, record->physical_storage);
+            }
             physical = physical && shares_physical_storage(next_value.ptr, value.ptr);
             value = move(next_value);
         }
@@ -2494,8 +2503,9 @@ Var* VarHolder::grad_input() {
     return var;
 }
 
-VarHolder* VarHolder::storage_data_alias() {
-    VarHolder* alias = nullptr;
+// Pin ready storage independently of the holder, including for self-assignment.
+// A pending source still needs its ordinary detached producer.
+static VarPtr materialized_storage_alias(Var* var) {
     const size_t span = static_cast<size_t>(var->storage_span_bytes());
     if (var->mem_ptr && var->is_finished() && var->allocator
             && var->num > 0 && span > 0
@@ -2526,19 +2536,29 @@ VarHolder* VarHolder::storage_data_alias() {
         vp->set_flag(VarFlags::_stop_fuse, 1);
         vp->set_stop_grad();
         vp->finish_pending_liveness();
-        alias = new VarHolder(std::move(vp));
+        return vp;
     }
-    if (!alias) {
+    return {};
+}
+
+VarHolder* VarHolder::storage_data_alias() {
+    auto storage = materialized_storage_alias(var);
+    VarHolder* alias;
+    if (storage) {
+        alias = new VarHolder(std::move(storage));
+    } else {
         alias = new VarHolder(jittor::detach(var));
         alias->stop_grad();
     }
     // Tensor.data shares bytes but has an independent version counter and
     // trainability. Detach above shares the counter for its distinct contract.
-    // Mark the base storage externally visible so scalar read caches do not
-    // miss writes performed through the `.data` alias's separate token.
+    // Neither counter tracks writes through the other, including _copy_into.
+    // Both sides and their ordinary views must bypass scalar read caches.
     var->storage_version_token()->externally_visible.store(true, std::memory_order_relaxed);
     alias->var->autograd_alias = std::make_shared<AutogradAliasState>();
-    alias->var->set_storage_version(StorageVersionPtr::make(alias->var->id));
+    auto token = StorageVersionPtr::make(alias->var->id);
+    token->externally_visible.store(true, std::memory_order_relaxed);
+    alias->var->set_storage_version(move(token));
     return alias;
 }
 
@@ -3392,7 +3412,8 @@ VarHolder* VarHolder::_update(VarHolder* v, bool logical_write) {
         // its producer remain the same: recorded consumers and saved backward
         // inputs still refer to this tensor, including on a nonleaf tensor.
         // A detached storage owner also pins the RHS for self/overlap cases.
-        auto replacement = jittor::detach(v->var);
+        auto replacement = materialized_storage_alias(v->var);
+        if (!replacement) replacement = jittor::detach(v->var);
         sync_all(false);
         runtime_executor().run_sync({var, replacement.ptr}, false, false);
         // Existing views retain their old allocation. Retain this tensor's
@@ -3586,9 +3607,7 @@ ItemData VarHolder::item_without_migration() {
 vector<uint64> VarHolder::step_guarded_storage_version() {
     if (!var->is_finished() || !var->mem_ptr || !var->allocator
             || dynamic_cast<ForeignAllocator*>(var->allocator)) return {};
-    auto token = var->storage_version_token();
-    if (token->externally_visible.load(std::memory_order_relaxed)) return {};
-    return {uint64(var->id), token->identity, token->value.load(std::memory_order_relaxed)};
+    return host_cache_version();
 }
 
 // Keep the executor entry lock held across validation and the read.
@@ -3861,7 +3880,11 @@ ItemData VarHolder::read_item(bool migrate) {
             int64 elem_off = 0;
             bool has_getitem_off = false;
             for (int hops = 0; hops < 4 && cur && !cur->is_finished(); ++hops) {
-                if (cur->share_src && host_value_ready(cur->share_src)
+                Op* op = cur->input();
+                // Sharing an allocation does not imply sharing its current value.
+                // A pending writer (e.g. fused SGD) must run before we read it.
+                if (cur->share_src && op && op->is_storage_view()
+                        && host_value_ready(cur->share_src)
                         && cur->share_src->is_contiguous()
                         && cur->share_src->dtype() == dt
                         && cur->share_offset >= 0
@@ -3875,7 +3898,6 @@ ItemData VarHolder::read_item(bool migrate) {
                         dsize);
                     return true;
                 }
-                Op* op = cur->input();
                 if (!op || op->_inputs.size() != 1)
                     return false;
                 if ((has_op("clone") && op->is_op(clone_id))

@@ -27,6 +27,40 @@ class TestParamList(unittest.TestCase):
         net = Net()
         assert list(net.state_dict().keys()) == ['ps1.0', 'ps1.1', 'ps2.aaa', 'ps2.bbb']
 
+    def test_load_nested_parameter_containers_in_place(self):
+        class Net(jt.Module):
+            def __init__(self, scale, bias):
+                self.weights = jt.nn.ParameterList([jt.array([scale])])
+                self.offsets = jt.nn.ParameterDict({"shift": jt.array([bias])})
+
+            def execute(self, x):
+                return x * self.weights[0] + self.offsets["shift"]
+
+        source = Net(2.0, 3.0)
+        for target_type in (None, "numpy"):
+            with self.subTest(target_type=target_type):
+                target = Net(0.0, -1.0)
+                weight, bias = target.weights[0], target.offsets["shift"]
+                target.load_state_dict(source.state_dict(to=target_type))
+                self.assertIs(target.weights[0], weight)
+                self.assertIs(target.offsets["shift"], bias)
+                self.assertEqual(target(jt.array([4.0])).item(), 11.0)
+
+    def test_load_parameter_dict_keys_before_attributes(self):
+        params = jt.nn.ParameterDict({"items": jt.zeros(1), "a.b": jt.zeros(1)})
+        params.child = jt.Module()
+        params.child.weight = jt.zeros(1)
+        params.load_parameters({"items": [2.0], "a.b": [3.0], "child.weight": [4.0]})
+        self.assertEqual(params["items"].item(), 2.0)
+        self.assertEqual(params["a.b"].item(), 3.0)
+        self.assertEqual(params.child.weight.item(), 4.0)
+
+    def test_load_parameter_list_shape_mismatch(self):
+        net = jt.Module()
+        net.weights = jt.nn.ParameterList([jt.zeros(1)])
+        with self.assertRaisesRegex(RuntimeError, r"size mismatch for weights\.0"):
+            net.load_state_dict({"weights.0": jt.ones(2)})
+
     def test_checkpoint_backward_with_native_parameter_list_and_dict(self):
         from jittor.autograd.checkpoint import checkpoint
 

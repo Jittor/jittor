@@ -30,6 +30,43 @@ class TestStage2Delivery(unittest.TestCase):
             values[key] = parsed[0]
         return values
 
+    def test_python_tool_versions_follow_the_canonical_requirements(self):
+        # Dependabot updates requirements files independently of the uv groups
+        # and Nox sessions. CI must actually run the versions it just updated.
+        try:
+            import tomllib
+        except ImportError:
+            from setuptools._vendor import tomli as tomllib
+
+        def pins(lines):
+            return {
+                item.split("==", 1)[0].lower(): item
+                for line in lines if isinstance(line, str)
+                for item in [line.partition(";")[0].strip()]
+                if "==" in item and not item.startswith("#")
+            }
+
+        requirements = self.repo_root / "requirements"
+        tools = pins((requirements / "dev-tools.txt").read_text().splitlines())
+        release = pins((requirements / "release.txt").read_text().splitlines())
+        groups = tomllib.loads((self.repo_root / "pyproject.toml").read_text())["dependency-groups"]
+        uv = pins(groups["test"] + groups["dev"])
+        tree = ast.parse((self.repo_root / "noxfile.py").read_text())
+        nox = pins(node.value.value for node in tree.body
+                   if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant))
+        container = (self.repo_root / "tools/containers/Containerfile.cuda").read_text()
+        for name in ("pytest", "setuptools", "wheel"):
+            self.assertIn(tools[name], shlex.split(container, comments=True))
+        for name, pin in tools.items():
+            with self.subTest(package=name):
+                self.assertEqual(uv.get(name), pin)
+                if name in nox:
+                    self.assertEqual(nox[name], pin)
+                if name in release:
+                    self.assertEqual(release[name], pin)
+        hooks = (self.repo_root / ".pre-commit-config.yaml").read_text()
+        self.assertIn("- " + tools["pytest"], [line.strip() for line in hooks.splitlines()])
+
     def test_baseline_is_complete_and_machine_readable(self):
         required = {
             "CI_HOST_RUNNER",

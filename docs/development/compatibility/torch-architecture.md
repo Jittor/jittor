@@ -60,13 +60,7 @@ Jittor's native Var/Op graph"**（`compat/pyproject.toml`）。兼容层不建�
 `PyContextVar` 记录"当前应构造哪个前端类型"，缺省回退到原生 `Var`。Python 侧在
 `compat/torch/frontend.py` 的 `tensor_frontend()` 作用域里进入这个选择：
 
-```python
-token = backend.core._set_tensor_frontend_type(tensor_type)     # 结果类型
-precision_token = backend.core._set_float32_precision(...)       # 精度策略
-placement_token = backend.core._set_tensor_placement(...)        # 构造期设备
-with backend.autograd.policy_scope(backend.autograd.EXPLICIT_REQUIRES_GRAD):
-    yield
-```
+进入作用域时保存返回类型、FP32 精度策略、构造设备和显式梯度策略，退出时按逆序恢复。嵌套调用也必须恢复调用方的原值。
 
 因此 `torch.Tensor is not jittor.Var`（见 [Torch shim](../../compatibility/torch-shim.md)），但它们背后
 是同一份 payload、同一张图、同一批 kernel。

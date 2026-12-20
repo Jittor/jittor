@@ -61,16 +61,7 @@ launcher refactor can be shown to change no device-visible sequence.
 
 Validate on an Ascend 910B3 after sourcing CANN and confirming the device:
 
-```bash
-source "$CANN_SET_ENV"
-npu-smi info
-export ASCEND_RT_VISIBLE_DEVICES=<allocated-device>
-
-set -o pipefail
-backend_fallback=error sync_run=1 python -m pytest -q -s \
-  tests/backends/acl/test_acl.py tests/backends/acl/test_aclop.py \
-  2>&1 | tee "$TMPDIR/acl-launcher.log"
-```
+Check the device with `npu-smi info` and run `tests/backends/acl/test_acl.py` and `test_aclop.py` with scheduler-assigned devices, synchronous diagnostics and `backend_fallback=error`.
 
 The run counts only if the owners actually executed on the NPU with
 independent result/gradient checks. Each owner must synchronize inside
@@ -162,11 +153,7 @@ ACL/CANN include and can be compiled on a CPU-only host. Its CodeOp wire bridge
 is `acl_code_data.h`; attribute classes and runner assignment stay in the
 CANN-aware adapter.
 
-```cpp
-AclDecodedData decode_acl_data(
-    const AclDataRecord& record, const std::string& expected_op,
-    const AclAttrSchema& schema, std::string& canonical_cache_key);
-```
+`AclDecodedData decode_acl_data` takes `const AclDataRecord& record`, an expected operator name and an attribute schema. It returns decoded fields and writes `canonical_cache_key`.
 
 The Python half is `backends/acl/kernels/ops/acl_data.py`, with no CANN
 dependency. `validate_acl_data()` applies schema defaults, rejects unknown or
@@ -246,11 +233,7 @@ user/internal error split.
 ## Host-only gates
 
 ```bash
-python -m pytest -q \
-  tests/structure/backends/acl/test_acl_data_channel_contract.py \
-  tests/structure/backends/acl/test_acl_data_schema_normalizer.py \
-  tests/structure/backends/acl/test_acl_production_attributes.py \
-  tests/structure/backends/acl/test_acl_launcher_contract.py
+JITTOR_TORCH_SHIM=1 PYTHONPATH=python python -m pytest -q tests/structure/backends/acl
 ```
 
 `test_acl_data_channel_contract.py` compiles and executes a consumer probe on a
@@ -262,12 +245,7 @@ that an Ascend device executed anything.
 
 Run on an Ascend 910B3 after sourcing CANN:
 
-```bash
-source "$CANN_SET_ENV"
-npu-smi info
-JITTOR_TEST_DEVICES=npu backend_fallback=error sync_run=1 \
-  python -m pytest -q -s tests/backends/acl/test_acl.py
-```
+Check `npu-smi info` first, then run `tests/backends/acl/test_acl.py` on the NPU.
 
 A run is accepted only when the intended ACL operator executes, independent
 values/gradients and residency pass, the native `backend_fallback_count()` delta
@@ -280,12 +258,15 @@ and tests outside that directory import the scope explicitly:
 import jittor as jt
 from jittor._runtime.fallback import forbid_backend_fallbacks
 
-before = jt.core.backend_fallback_count()
-with forbid_backend_fallbacks():
-    result = run_owner()
-    jt.sync_all(True)
-    actual = result.numpy()
-assert jt.core.backend_fallback_count() == before
+if not jt.compiler.has_acl:
+    print("ACL unavailable")
+else:
+    jt.flags.use_acl = 1
+    with forbid_backend_fallbacks():
+        y = jt.ones((2, 3)) + 1
+        jt.sync_all(True)
+        assert y.sum().item() == 12
+        print(y.device)
 ```
 
 `run_owner()` is the operation under validation; construct its device inputs
@@ -300,10 +281,7 @@ absence of a fallback log line is not evidence of no CPU fallback.
 
 For an attribute owner, also run its exact node, for example:
 
-```bash
-JITTOR_TEST_DEVICES=npu backend_fallback=error sync_run=1 \
-  python -m pytest -q -s tests/backends/acl/test_aclop.py -k 'softmax or triu'
-```
+Select the softmax and triu tests in `tests/backends/acl/test_aclop.py` and check how many actually ran.
 
 Record the card model, CANN version, selected node, device residency and the
 zero fallback-attempt delta with the result (see

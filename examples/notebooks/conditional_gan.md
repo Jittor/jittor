@@ -432,8 +432,9 @@ import jittor.transform as transform
 # MNIST 是 28x28，这里 resize 到 32x32 方便用 2 的幂次做卷积
 train_loader = MNIST(train=True, transform=transform.Compose([
     transform.Resize(32),
+    transform.Gray(),
     transform.ImageNormalize(mean=[0.5], std=[0.5]),   # -> [-1, 1]
-])).set_attrs(batch_size=64, shuffle=True)
+])).set_attrs(batch_size=8, shuffle=True)
 
 
 class ConvGenerator(nn.Module):
@@ -476,23 +477,26 @@ D = ConvDiscriminator()
 g_optim = jt.optim.Adam(G.parameters(), lr=2e-4, betas=(0.5, 0.999))
 d_optim = jt.optim.Adam(D.parameters(), lr=2e-4, betas=(0.5, 0.999))
 
-for epoch in range(20):
-    for real_images, real_labels in train_loader:
-        batch = real_images.shape[0]
-        noise = jt.randn((batch, 100))
-        fake_images = G(noise, real_labels)
-        d_loss = (bce(D(real_images, real_labels), jt.ones((batch, 1)))
-                  + bce(D(fake_images.stop_grad(), real_labels), jt.zeros((batch, 1))))
-        d_optim.step(d_loss)
+for step, (real_images, real_labels) in enumerate(train_loader):
+    assert list(real_images.shape[1:]) == [1, 32, 32]
+    batch = real_images.shape[0]
+    real_labels = real_labels.int32()
+    noise = jt.randn((batch, 100))
+    fake_images = G(noise, real_labels)
+    d_loss = (bce(D(real_images, real_labels), jt.ones((batch, 1)))
+              + bce(D(fake_images.stop_grad(), real_labels), jt.zeros((batch, 1))))
+    d_optim.step(d_loss)
 
-        noise = jt.randn((batch, 100))
-        d_fake = D(G(noise, real_labels), real_labels)
-        g_optim.step(bce(d_fake, jt.ones((batch, 1))))
-    print("epoch %d done" % epoch)
+    d_fake = D(G(jt.randn((batch, 100)), real_labels), real_labels)
+    g_loss = bce(d_fake, jt.ones((batch, 1)))
+    g_optim.step(g_loss)
+    assert np.isfinite(d_loss.item()) and np.isfinite(g_loss.item())
+    print(step, d_loss.item(), g_loss.item())
+    if step == 2:
+        break
 ```
 
-这一格被标记为不参与离线冒烟：它要下载 MNIST，而且即使只跑几十步，在 CPU 上也要比上面
-的合成任务慢上两个数量级。在带显卡的机器上把 `jt.flags.use_cuda = 1` 打开会快得多。
+MNIST 加载器默认把图像转换为 RGB。条件图在通道维与真实图像拼接，判别器只接收两个通道，因此预处理要显式转为灰度。MNIST 的标签存成字节，作为嵌入表索引时先转成 int32，避免被解释成掩码。这里训练三个批次，验证前向、两个优化器和损失值，不用它判断生成质量。训练完整一轮时去掉提前退出条件。
 
 ## 11. 损失函数的变体：把 BCE 换成最小二乘
 

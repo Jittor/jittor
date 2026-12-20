@@ -155,7 +155,7 @@ def test_profile_uses_official_wheel_and_preserves_real_pip_record(monkeypatch):
     spec.loader.exec_module(provision)
     assert provision.session_name('accelerate') == 'ecosystem_accelerate'
     assert provision.runtime_roots('accelerate') == ['numpy==1.26.4', 'huggingface-hub==0.35.3',
-                                                  'astunparse==1.6.3', 'pillow==11.0.0', 'tqdm==4.67.1']
+                                                  'astunparse==1.6.3', 'pillow==13.0.0', 'tqdm==4.67.1']
 
 
 def test_committed_control_closure_is_baseline_specific_and_missing_files_refuse(tmp_path, monkeypatch):

@@ -411,8 +411,16 @@ class Dataset(object):
         '''
         if self.keep_numpy_array: return batch
         if isinstance(batch, jt.Var): return batch
-        to_jt = lambda x: jt.array(x).stop_grad() \
-            if self.stop_grad else jt.array(x)
+        def to_jt(x):
+            # Collation has already selected a dtype. Match worker transfers,
+            # which use it directly, even for IDs that do not fit in int32.
+            if x.dtype.itemsize == 8 and x.dtype.kind in "iuf":
+                with jt.flag_scope(auto_convert_64_to_32=0):
+                    result = jt.array(x)
+            else:
+                result = jt.array(x)
+            return result.stop_grad() if self.stop_grad else result
+
         if isinstance(batch, np.ndarray):
             return to_jt(batch)
         if isinstance(batch, dict):
@@ -511,7 +519,9 @@ class Dataset(object):
                 if mp_log_v:
                     print(f"#{worker_id} {os.getpid()} load batch", cid*self.real_batch_size, min(self.real_len, (cid+1)*self.real_batch_size))
                 for i in batch_index_list:
-                    batch.append(self[i])
+                    # Match the single-process path. NumPy index arithmetic
+                    # can promote large Python integers to imprecise floats.
+                    batch.append(self[int(i)])
                 batch = self.collate_batch(batch)
                 now = time.time()
                 data_time = now - start
@@ -1015,11 +1025,14 @@ class ImageFolder(Dataset):
     A image classify dataset, load image and label from directory::
     
         * root/label1/img1.png
-        * root/label1/img2.png
+        * root/label1/subdir/img2.png
         * ...
         * root/label2/img1.png
         * root/label2/img2.png
         * ...
+
+    Each immediate subdirectory of the root defines a class. Images in
+    nested directories keep the label of that top-level class.
 
     Args::
 
@@ -1053,7 +1066,7 @@ class ImageFolder(Dataset):
             for dname, _, fnames in sorted(os.walk(class_dir, followlinks=True)):
                 for fname in sorted(fnames):
                     if os.path.splitext(fname)[-1].lower() in image_exts:
-                        path = os.path.join(class_dir, fname)
+                        path = os.path.join(dname, fname)
                         self.imgs.append((path, i))
         LOG.i(f"Found {len(self.classes)} classes and {len(self.imgs)} images.")
         self.set_attrs(total_len=len(self.imgs))

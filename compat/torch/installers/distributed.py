@@ -1169,6 +1169,13 @@ def _symmetric_memory_unavailable(*args, **kwargs):
     raise RuntimeError("Jittor symmetric memory is unavailable")
 
 
+class _DeferredFutureError:
+    """An explicit set_exception is unwrapped on wait, including after collect_all."""
+
+    def __init__(self, error):
+        self.error = error
+
+
 class Future:
     def __init__(self, devices=None):
         self._future = concurrent.futures.Future()
@@ -1185,15 +1192,20 @@ class Future:
         self._future.set_result(value)
 
     def set_exception(self, exception):
-        self._future.set_exception(exception)
+        if not isinstance(exception, Exception):
+            raise AssertionError("Future.set_exception expects an Exception")
+        self._future.set_result(_DeferredFutureError(exception))
 
     def value(self):
         if not self.done():
             raise RuntimeError("Future doesn't have a value")
-        return self._future.result()
+        return self.wait()
 
     def wait(self):
-        return self._future.result()
+        value = self._future.result()
+        if isinstance(value, _DeferredFutureError):
+            raise value.error
+        return value
 
     def add_done_callback(self, callback):
         self._future.add_done_callback(lambda _: callback(self))
@@ -1205,7 +1217,8 @@ class Future:
             try:
                 value = callback(source)
             except Exception as error:
-                result_future.set_exception(error)
+                # A failing callback completes the underlying future exceptionally.
+                result_future._future.set_exception(error)
             else:
                 result_future.set_result(value)
 
@@ -1214,7 +1227,7 @@ class Future:
 
 
 def _futures_collect_all(futures):
-    """Complete after every input, preserving their original order."""
+    """Wait for all inputs unless a callback fails, preserving input order."""
     items = list(futures)
     result = Future()
     remaining = len(items)
@@ -1237,8 +1250,15 @@ def _futures_collect_all(futures):
                         settled = True
                         to_succeed = True
         if to_fail is not None:
-            result.set_exception(to_fail)
+            result._future.set_exception(to_fail)
         elif to_succeed:
+            # All inputs are now ready. Propagate the first explicit exception
+            # in input order, preserving deferred errors through nested groups.
+            for item in items:
+                value = item._future.result()
+                if isinstance(value, _DeferredFutureError):
+                    result.set_result(value)
+                    return
             result.set_result(items)
 
     if items:

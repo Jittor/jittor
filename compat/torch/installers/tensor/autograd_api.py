@@ -647,7 +647,13 @@ def _grad_set(self, value):
                     grads.append(None)
                 grads[i] = value
             changed = True
-        if changed:
+        if not changed:
+            # A parameter removed in place may still be cached by find_grad.
+            # It no longer has a slot to invalidate through the write above.
+            grad_map = getattr(o, "_grad_map", None)
+            if isinstance(grad_map, dict):
+                grad_map.pop(id(self), None)
+        else:
             try:
                 object.__setattr__(o, "_grad_map", {})
                 if value is None:

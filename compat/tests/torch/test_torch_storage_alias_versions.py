@@ -34,6 +34,28 @@ def test_bidirectional_alias_write_before_and_after_materialization(device, kind
     assert target.requires_grad == (kind == "parameter")
 
 
+@pytest.mark.parametrize("materialized", [False, True])
+@pytest.mark.parametrize("tensor_rhs", [False, True])
+def test_indexed_alias_write_preserves_sibling_readers(device, materialized, tensor_rhs):
+    original = torch.tensor([2., -4.], device=device)
+    shared = original.detach()
+    if materialized:
+        shared.sync()
+    snapshot = original.detach().clone()
+    earlier = original * 2
+    unrelated = torch.arange(7, dtype=torch.float32, device=device).square()
+    assert not unrelated.is_finished
+    if tensor_rhs:
+        shared[:1] = torch.tensor([8.], device=device)
+    else:
+        shared[0] = 8.
+    assert not unrelated.is_finished
+    np.testing.assert_array_equal(values(original), [8., -4.])
+    np.testing.assert_array_equal(values(shared), [8., -4.])
+    np.testing.assert_array_equal(values(snapshot), [2., -4.])
+    np.testing.assert_array_equal(values(earlier), [4., -8.])
+
+
 @pytest.mark.parametrize("kind", ["self", "detach", "parameter"])
 @pytest.mark.parametrize("materialized", [False, True])
 def test_native_saved_input_alias_write_rejects_backward(device, kind, materialized):

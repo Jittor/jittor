@@ -403,7 +403,7 @@ def vjp(func, inputs, v=None, create_graph=False, strict=False):
             v = _grad_preprocess(v, create_graph=create_graph, need_graph=False)
             _validate_v(v, outputs, is_outputs_tuple)
         else:
-            if len(outputs) != 1 or outputs[0].nelement() != 1:
+            if len(outputs) != 1 or outputs[0].numel() != 1:
                 raise RuntimeError(
                     "The vector v can only be None if the "
                     "user-provided function returns "
@@ -463,7 +463,7 @@ def jvp(func, inputs, v=None, create_graph=False, strict=False):
             v = _grad_preprocess(v, create_graph=create_graph, need_graph=False)
             _validate_v(v, inputs, is_inputs_tuple)
         else:
-            if len(inputs) != 1 or inputs[0].nelement() != 1:
+            if len(inputs) != 1 or inputs[0].numel() != 1:
                 raise RuntimeError(
                     "The vector v can only be None if the input to "
                     "the user-provided function is a single Tensor "
@@ -487,10 +487,10 @@ def jvp(func, inputs, v=None, create_graph=False, strict=False):
         grad_inputs = _autograd_grad(outputs, inputs, grad_outputs=grad_outputs, create_graph=True)
         _check_requires_grad(grad_inputs, "grad_inputs", strict=strict)
 
-    # Integer outputs have zero tangent. Their seeds cannot be targets of
-    # jt.grad, so restore their slots after differentiating the other seeds.
-    from contextlib import nullcontext
-    with jt.enable_grad() if create_graph else nullcontext():
+        # The second backward must also record the seeded loss when the
+        # caller is in no_grad. create_graph only controls the result graph.
+        # Integer seeds cannot be targets of jt.grad, so restore their slots
+        # after differentiating the other seeds.
         seeds = tuple(seed for seed in grad_outputs if seed.requires_grad)
         grads = iter(_autograd_grad(grad_inputs, seeds, v, create_graph=create_graph))
         grad_res = tuple(next(grads) if seed.requires_grad else None for seed in grad_outputs)
@@ -505,9 +505,14 @@ def jvp(func, inputs, v=None, create_graph=False, strict=False):
     )
 
 
-def _jacobian_layout(columns, out, inp):
-    """Stack per-element rows into torch's ``out.shape + inp.shape`` layout."""
-    return jt.stack(columns, dim=0).reshape(tuple(out.shape) + tuple(inp.shape))
+def _jacobian_layout(parts, out, inp, *, forward=False):
+    """Stack rows or columns into the ``out.shape + inp.shape`` layout."""
+    shape = tuple(out.shape) + tuple(inp.shape)
+    if not parts or parts[0].numel() == 0:
+        # An empty block has no rows or no columns. Use the input for
+        # reverse-mode placement and dtype, and the output for forward mode.
+        return (out if forward else inp).new_zeros(shape)
+    return jt.stack(parts, dim=-1 if forward else 0).reshape(shape)
 
 
 def _jacfwd(func, inputs, strict, vectorize):
@@ -529,7 +534,7 @@ def _jacfwd(func, inputs, strict, vectorize):
             for i, value in enumerate(_as_tuple_nocheck(jvp_out)):
                 columns[i][j].append(value)
     jacobian_res = tuple(
-        tuple(jt.stack(columns[i][j], dim=-1).reshape(tuple(out.shape) + tuple(inp.shape))
+        tuple(_jacobian_layout(columns[i][j], out, inp, forward=True)
               for j, inp in enumerate(inputs))
         for i, out in enumerate(outputs))
     jacobian_res = _grad_postprocess(jacobian_res, False)

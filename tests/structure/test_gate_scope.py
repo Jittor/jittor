@@ -184,6 +184,33 @@ raise SystemExit(pytest.main([
     )
 
 
+def test_xdist_reports_subtests_with_nonserializable_parameters(tmp_path):
+    pytest.importorskip("xdist", reason="pytest-xdist is required for worker transport")
+    pytest.importorskip("pytest", minversion="9", reason="requires built-in pytest subtests")
+    source = """
+import unittest
+
+class TestLabels(unittest.TestCase):
+    def test_parameters(self):
+        for label in (list, (slice(1, 3),), (i for i in range(2)), -(2**63)):
+            with self.subTest(label=label):
+                self.assertIsNotNone(label)
+
+def test_actual_failure(subtests):
+    with subtests.test("bad range", index=slice(3, 5), axis=2):
+        assert 1 == 2, "original failure"
+"""
+    result = _run_execution_policy_fixture(
+        tmp_path, {"test_labels.py": source}, ("-p", "xdist.plugin", "-n", "2"))
+    assert result.returncode == 1, result.stdout
+    assert "4 subtests passed" in result.stdout, result.stdout
+    assert "SUBFAILED[bad range]" in result.stdout, result.stdout
+    assert "slice(3, 5, None)" in result.stdout, result.stdout
+    assert "axis=2" in result.stdout, result.stdout
+    assert "AssertionError: original failure" in result.stdout, result.stdout
+    assert "DumpError" not in result.stdout and "cannot pickle" not in result.stdout, result.stdout
+
+
 @pytest.mark.parametrize("selection", [("-m", "not slow"), ("-k", "not filtered")])
 def test_filtered_files_do_not_count_as_unexecuted(tmp_path, selection):
     result = _run_execution_policy_fixture(tmp_path, {

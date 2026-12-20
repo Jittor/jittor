@@ -12,7 +12,6 @@
 #include "core/var.h"
 #include "core/op.h"
 #include "core/fuser.h"
-#include "ops/op_register.h"
 #include "ops/reduce_op.h"
 #include "runtime/graph_capture.h"
 #include "runtime/submission_pipeline.h"
@@ -538,6 +537,13 @@ static inline bool verify_order_and_sizes(
     return true;
 }
 
+// Match the fuser's concrete ReduceOp check. Other reduce-like operators
+// need no registry definition or reduction mask for planning.
+static uint32 plan_reduce_mask(const Op* op) noexcept {
+    auto* reduce = dynamic_cast<const ReduceOp*>(op);
+    return reduce ? reduce->reduce_mask : 0u;
+}
+
 static inline uint64_t compute_quick_plan_hash(const ExecPlan& plan, int64 tt) noexcept {
     const auto& ops = plan.ops;
     const auto& all_vars = plan.all_vars;
@@ -561,8 +567,8 @@ static inline uint64_t compute_quick_plan_hash(const ExecPlan& plan, int64 tt) n
     for (int i = 0; i < op_num; ++i) {
         Op* o = ops[i];
         uint64_t t = (uint64_t)o->type();
-        if (o->type() == OpType::reduce && o->is_op(op_ids::reduce()))
-            t ^= ((uint64_t)static_cast<ReduceOp*>(o)->reduce_mask << 8);
+        if (o->type() == OpType::reduce)
+            t ^= ((uint64_t)plan_reduce_mask(o) << 8);
         acc = (acc * 1315423911ULL) ^ (t + 0x9e3779b9ULL);
         if ((i & 7) == 7) { mix(acc); acc = 0; }
     }
@@ -697,10 +703,8 @@ static bool extract_exec_plan_key(
         desc.op_backend = uniform_backend ? 0 : (uint8_t)o->requested_backend();
         desc.in_count = (uint16_t)in_cnt;
         desc.out_count = (uint16_t)out_cnt;
-        if (otype == OpType::reduce) {
-            auto* rop = o->is_op(op_ids::reduce()) ? static_cast<ReduceOp*>(o) : nullptr;
-            desc.reduce_mask = rop ? rop->reduce_mask : 0u;
-        }
+        if (otype == OpType::reduce)
+            desc.reduce_mask = plan_reduce_mask(o);
 
         // Exact scalar / tiny traits matching fuser.cc:173-216.
         char scalar = 1;

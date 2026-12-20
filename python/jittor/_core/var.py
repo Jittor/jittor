@@ -433,9 +433,17 @@ def _constant_scalar(value, dtype):
     than the launch it saves -- measured, on this same benchmark. Every other
     dtype keeps the cast.
     """
-    builder = _CONSTANT_PY_TYPES.get(_jittor_dtype_name(dtype))
+    name = _jittor_dtype_name(dtype)
+    builder = _CONSTANT_PY_TYPES.get(name)
     if builder is None:
-        return unary(value, dtype)
+        scalar = unary(value, dtype)
+        # A folded literal cast is stopped, but the factory creates a new
+        # floating tensor. Leave explicit tensor inputs and no_grad alone.
+        if (name in ("float16", "bfloat16", "float64")
+                and isinstance(value, (ori_int, ori_float))
+                and not _runtime_flags.no_grad and scalar.is_stop_grad()):
+            scalar.start_grad()
+        return scalar
     try:
         native = builder(value)
     except (ValueError, OverflowError):

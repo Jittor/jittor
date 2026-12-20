@@ -1717,7 +1717,16 @@ Returns a handle that removes both halves.
             v = self
             key_ = key.split('.')
             end = 0
-            for k in key_:
+            for index, k in enumerate(key_):
+                if isinstance(v, jt.nn.ParameterList):
+                    # ParameterList and its ParameterDict alias store Vars in
+                    # slots. A dictionary key can contain dots or shadow a method.
+                    try:
+                        v = v._get_var_slot(".".join(key_[index:]))
+                    except KeyError:
+                        pass  # The path may instead descend into a child module.
+                    else:
+                        break
                 if isinstance(v, jt.nn.Sequential):
                     if (k in v.layers):
                         v = v[k]
@@ -1989,6 +1998,9 @@ Returns a handle that removes both halves.
             attributes.pop("_jt_var_names", None)
             _bump_var_epoch()
         object.__delattr__(self, key)
+        # Deletion ends the buffer registration, even for a None placeholder.
+        attributes.get("_buffer_names", set()).discard(key)
+        attributes.get("_non_persistent_buffer_names", set()).discard(key)
 
     def __getattr__(self, key):
         return object.__getattribute__(self, key)

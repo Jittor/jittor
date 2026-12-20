@@ -183,8 +183,11 @@ def dispatch_linear_fallback(public_fn, fallback, args, kwargs):
 
     bound_input, bound_weight, bound_bias = _bind_linear_args(args, kwargs)
     formal_args = (bound_input, bound_weight, bound_bias)
-    if _find_proxy(formal_args) is not None:
-        return fallback(*args, **kwargs)
+    proxy = _find_proxy(formal_args)
+    if proxy is not None:
+        # The Python fallback is FX-wrapped and would record its private
+        # _linear implementation. Graph consumers match the public operator.
+        return proxy.tracer.create_proxy("call_function", public_fn, args, kwargs)
 
     # Validate operand types before invoking any __torch_function__ hook,
     # matching PyTorch 2.11's PythonArgParser contract.

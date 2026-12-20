@@ -1,18 +1,14 @@
-# Native Triton and TileLang kernels
+# CUDA operations with Triton and TileLang
 
-[Core concepts](../index.en.md) · [中文](external-kernels.md)
+[Contents](../index.en.md) · [中文](external-kernels.md)
 
-`jittor.kernels` schedules externally compiled kernels in the ordinary Jittor computation graph. The executor owns input dependencies, output allocation, device streams, and storage lifetime. It requires neither the Torch shim nor conversion to PyTorch tensors. Triton and TileLang are kernel implementation mechanisms; CUDA, ROCm, and NPU are device backends.
+On Linux with CUDA, connect an external kernel to the Jittor graph using `jittor.kernels`. Jittor allocates results from `TensorSpec` and schedules input dependencies and streams. Run each example as a Python file so the compiler can inspect its source.
 
-## Installation and scope
+Start with the [Triton exercise](../../tutorials/triton_bias_relu.en.md) to compare a masked launch with a NumPy reference and check a broadcast bias gradient. You can download the CPU reference separately.
 
-With CUDA already configured for Jittor, install `pip install 'jittor[triton]'` or `pip install 'jittor[tilelang]'`. These extras pin Triton 3.9.0 and TileLang 0.1.15 respectively. TileLang itself depends on PyTorch, but the execution path below uses Jittor allocations and bypasses TileLang's Torch call wrapper.
+## Triton addition and backward
 
-Both optional compiler extras require Linux, but not the same Python: `jittor[triton]` needs Python 3.11-3.15 (following upstream triton 3.9.0's requires-python), while `jittor[tilelang]` needs Python 3.10 or newer. When the marker does not match, pip resolves the extra, drops its only dependency and **exits successfully without a warning** -- the gap only surfaces at `import`. This is an experimental interface. The compiler frontends currently accept CUDA only. The CPU callback interface is available for other implementations; ROCm and NPU never silently fall back to CPU. Hardware tests live in `tests/backends/cuda/test_native_kernel_compilers.py`; executor semantics are tested in `tests/runtime/test_external_kernel.py`. Current validation results belong in the PR.
-
-## Triton
-
-Keep the upstream `@triton.jit` function. Place a `TensorSpec` in each output-pointer argument slot; other arguments follow the kernel's signature:
+When installing from source, replace the final `.` with `".[triton]"` (Triton 3.9.0, Python 3.11–3.15). For 257 elements we launch three programs processing 128 elements each. Only one element in the last program is valid, so mask both loads and stores. `jt.Function.grad` returns a gradient for each input.
 
 ```python
 import jittor as jt
@@ -26,20 +22,30 @@ def add(X, Y, O, N: tl.constexpr, BLOCK: tl.constexpr):
     value = tl.load(X + i, i < N, 0) + tl.load(Y + i, i < N, 0)
     tl.store(O + i, value, i < N)
 
+class Add(jt.Function):
+    def execute(self, x, y):
+        return triton_call(add, x, y, TensorSpec(x.shape, x.dtype),
+                           N=x.numel(), BLOCK=128,
+                           grid=((x.numel() + 127) // 128,))
+
+    def grad(self, dout):
+        return dout, dout
+
 with jt.flag_scope(use_cuda=1):
-    x, y = jt.ones((257,)), jt.ones((257,))
-    z = triton_call(add, x, y, TensorSpec(x.shape, x.dtype),
-                    N=257, BLOCK=128, grid=(3,))
-    print((z * 2).numpy())
+    x = jt.ones((257,))
+    y = jt.ones((257,))
+    z = Add()(x, y).sync()
+    assert str(z.device).startswith("cuda")
+    dx = jt.grad(z.sum(), x)
+    assert z.sum().item() == 514 and dx.sum().item() == 257
+    print(z.shape, dx.shape)
 ```
 
-Upstream JIT specialization (including 16-byte pointer and scalar alignment specialization) and persistent compiler caching, constexpr arguments, compiler options (`num_warps`, `num_stages`, `maxnreg`, `launch_cooperative_grid`), scalar/tuple/callable grids, zero-input kernels, multiple outputs, `@triton.autotune` (including `pre_hook`/`post_hook`/`Config.pre_hook`/`reset_to_zero`/`restore_value`, CUDA Event timing with L2 cache flush, and persistent on-disk tuning cache), and global/profile scratch workspaces (allocated from executor temporary storage) are supported. Launches execute natively in C++ via the CUDA driver `cuLaunchKernel` / `cuLaunchCooperativeKernel` on Jittor's compute stream without requiring PyTorch, enabling `async_execution` and CUDA Graph capture/replay (`jt.graph_replay` and `jt.capture_step`, for both inference and `jt.Function` training). Standard `kernel[grid]` launches routed through `jittor.compat.triton` automatically lower to the same native C++ graph operator during graph capture or unguarded inference using conservative TTIR write-set analysis, enabling CUDA Graph replay and `async_execution` without rewriting third-party kernels. Noncontiguous inputs retain their actual strides: the kernel must explicitly accept and use them. A linear-addressing kernel does not automatically support arbitrary layouts. Triton interpreter mode, `launch_pdl`, `num_ctas != 1`, and TMA tensor descriptors are not yet supported.
+## TileLang with Jittor-owned output
 
-Use `jittor.kernels.BoundOutput(buffer)` in a Triton output slot to update an existing CUDA allocation during inference. Bound outputs keep their addresses, and the executor orders the writes after existing readers. The call accepts fresh `TensorSpec` outputs alongside bound outputs. This path prepares the launch before CUDA recording and requires `jt.no_grad()`, contiguous CUDA inputs on the current device, ready nonempty bound buffers, and positive grid dimensions. Output buffers cannot overlap each other. If a kernel also reads a buffer it writes, it must avoid races within the launch.
+When installing from source, replace the final `.` with `".[tilelang]"` (TileLang 0.1.15, Python 3.10 or newer). The compiler depends on PyTorch, so use an environment separate from the Torch shim. `out_idx=[]` passes an output buffer whose shape and dtype must match `C`.
 
-## TileLang
-
-Keep the upstream `T.prim_func`, select the TVM-FFI execution backend, and pass all outputs explicitly:
+With uv, select `tilelang` separately from the `cuda12`, `cu124`, `cu126`, `cu128`, `cu129`, `cu13` and `cu130` extras. PyTorch, a dependency of TileLang, has its own CUDA toolkit requirements. Use separate environments to test different CUDA combinations.
 
 ```python
 import jittor as jt
@@ -61,26 +67,14 @@ kernel = tilelang.compile(add_tile, out_idx=[], target="cuda",
 with jt.flag_scope(use_cuda=1):
     x, y = jt.ones((256,)), jt.ones((256,))
     z = tilelang_call(kernel, x, y, TensorSpec((256,)))
-    print(z.numpy())
+    z.sync()
+    assert str(z.device).startswith("cuda")
+    assert z.sum().item() == 512
+    print(z.shape)
 ```
 
-`out_idx=[]` selects a function accepting caller-provided output buffers. Native TVM-FFI executables run directly in C++ via the TVM-FFI C ABI (stack-allocated `DLTensor` views and `TVMFFIEnvSetStream`) on Jittor's compute stream without Python callbacks, enabling `async_execution`, CUDA Graph capture/replay, zero-input kernels, and `BoundOutput` in inference mode (`jt.no_grad()`, contiguous CUDA inputs/outputs, reader-ordered writes); non-C-ABI executables fall back to the Python callback path with lazy DLPack export. Output shapes and dtypes must match the compiled ABI. Callee-allocated return values and other TileLang execution backends are not integrated yet.
+## Port your kernel
 
-## Backward and execution contract
-
-External kernels do not acquire mathematical derivatives automatically. Define backward with `jt.Function`, using ordinary Jittor operations or another external kernel call. For example, addition:
-
-```python
-class Add(jt.Function):
-    def execute(self, x, y):
-        return triton_call(add, x, y, TensorSpec(x.shape, x.dtype),
-                           N=x.numel(), BLOCK=128,
-                           grid=((x.numel() + 127) // 128,))
-
-    def grad(self, dout):
-        return dout, dout
-```
-
-The caller must keep inputs read-only, write every declared output, and avoid out-of-bounds accesses. These are native device-kernel memory safety obligations. All tensors must share a device. The ordinary `TensorSpec` path does not support in-place input mutation or output aliasing (use `BoundOutput` explicitly for inference-time in-place updates), and implicit higher-order derivatives are not supported. Supporting a compiler does not imply supporting all these features.
-
-Custom providers can use `call(launch, *inputs, outputs=..., backend=...)` (including zero-input kernels). The callback receives `context.inputs`, `context.outputs`, `context.device`, and `context.stream`. Buffer views expose pointers, shape, dtype, strides, and lazy DLPack export, and callback failures preserve the Python exception type and message. Enqueue work on the supplied stream only; do not reenter Jittor execution, switch consumer streams, or retain callback views. The executor preserves dependencies so inputs are computed before consumption and storage is not reused prematurely; generic Python callbacks via `call(...)` do not support device graph capture/replay.
+- Put `TensorSpec` at the output pointer position. Keep tensors on one device. Ensure contiguous inputs for linear addressing or pass explicit strides.
+- Write every ordinary output without overwriting inputs. See `BoundOutput` for inference buffer reuse. Define a backward rule for training.
+- Use `prepare_triton_call` for repeated launches with fixed configuration. Recheck specialization and outputs when input layout or alignment changes.

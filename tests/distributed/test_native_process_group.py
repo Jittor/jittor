@@ -122,11 +122,12 @@ class TestNativeProcessGroup(unittest.TestCase):
                 self.assertEqual(group._get_backend_name(), kind)
                 self.assertEqual(group._backend_handle, 7)
                 self.assertEqual(group._all_reduce(6, "mean"), 6)
-                self.assertEqual(calls[0], (0, 2))
-                self.assertEqual(calls[1], (6, 7) if kind == "nccl" else (6, "sum", 7))
+                # Both providers sum before the group divides by its size.
+                # NCCL takes the group handle before the reduction, HCCL after.
+                expected = (6, 7, "sum") if kind == "nccl" else (6, "sum", 7)
+                self.assertEqual(calls, [(0, 2), expected])
                 if kind == "nccl":
-                    # Non-SUM composites must not masquerade as the SUM
-                    # provider's backward formula for differentiable inputs.
+                    # Non-SUM reductions cannot use the SUM backward formula.
                     differentiable = types.SimpleNamespace(requires_grad=True)
                     with self.assertRaisesRegex(NotImplementedError, "autograd"):
                         group._all_reduce(differentiable, "max")
@@ -263,7 +264,7 @@ class TestNativeProcessGroup(unittest.TestCase):
         self.assertEqual(group.all_gather(tensor), 14)
         self.assertEqual(group.reduce_scatter(tensor), 15)
         self.assertEqual(calls[0], ("create", (0, 2)))
-        self.assertEqual(calls[1][1][1], 9)
+        self.assertEqual(calls[1], ("all_reduce", (tensor, 9, "sum")))
 
 
 if __name__ == "__main__":

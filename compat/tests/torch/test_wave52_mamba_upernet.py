@@ -736,4 +736,40 @@ def test_ssm_scan_fp16_state_rounding_bmm_attrs_and_mul_order():
         u_s = (b4_s * x4_s) * dt4_s
         out_s = try_linear_scan_stack(_scan_rows(a_s, u_s, c, h), 2)
         assert out_s is not None
+        # A and C were materialized by reading the first result. The second
+        # multiplication order must still use the six-input selective kernel.
+        assert out_s._producer_op() == "code" and len(out_s._inputs()) == 6
         np.testing.assert_allclose(out_s.numpy()[0, :, 0], [2.0**51, 2.0**51], rtol=1e-5)
+
+
+@pytest.mark.cuda
+def test_ssm_scan_materialized_projection_requires_one_regular_allocation():
+    from _helpers.capability import require_accelerator
+    from jittor.backends.cuda.kernels.nn.ssm_scan_cuda import try_linear_scan_stack
+
+    require_accelerator("cuda")
+    with jt.flag_scope(use_cuda=1, no_grad=1, amp_reg=0, auto_flush_ops=0), forbid_backend_fallbacks():
+        bmm = jt.compile_extern.cublas_ops.cublas_batched_matmul
+        packed = np.arange(16, dtype=np.float32).reshape(1, 4, 4)
+        c = jt.array(packed).sync()
+        other = jt.array(packed + 100).sync()
+        a = jt.ones((1, 2, 4, 2))
+        u = jt.ones((1, 2, 4, 2))
+
+        def scan(projections):
+            h = jt.zeros((1, 2, 2))
+            rows = []
+            for t, projection in enumerate(projections):
+                h = a[:, :, t, :] * h + u[:, :, t, :]
+                rows.append(bmm(h, projection.unsqueeze(-1), False, False, 1.)[:, :, 0])
+            return try_linear_scan_stack(rows, 2)
+
+        # The two selected columns have a nonzero base and a gap between rows.
+        columns = [c[:, t, 1:3] for t in range(4)]
+        assert scan([columns[0], other[:, 1, 1:3], *columns[2:]]) is None
+        assert scan([columns[0], columns[2], columns[1], columns[3]]) is None
+        out = scan(columns)
+        assert out is not None
+        assert out.sync().location() == "device"
+        expected = packed[:, :, 1:3].sum(-1) * np.arange(1, 5)
+        np.testing.assert_array_equal(out.numpy(), np.stack([expected, expected], axis=1))

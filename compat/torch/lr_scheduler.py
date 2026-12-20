@@ -6,8 +6,8 @@ from .context import registry_for
 from .fidelity import Fidelity, register_api_bindings
 from ..diagnostics import EXPECTED, swallowed
 
-
 import math as _math
+from collections import Counter
 from typing import Any, cast
 
 def _base_lrs(opt):
@@ -210,14 +210,16 @@ class StepLR(LRScheduler):
 
 class MultiStepLR(LRScheduler):
     def __init__(self, optimizer, milestones, gamma=0.1, last_epoch=-1, verbose=False):
-        self.milestones = sorted(milestones); self.gamma = gamma
-        self.base_lrs = _base_lrs(optimizer)
+        self.milestones, self.gamma = Counter(milestones), gamma
         super().__init__(optimizer, last_epoch, verbose)
+    def load_state_dict(self, sd):
+        super().load_state_dict(sd)
+        self.milestones = Counter(self.milestones)  # Torch counts or legacy Jittor list
     def get_lr(self):
-        count = self.milestones.count(self.last_epoch)
+        count = self.milestones[self.last_epoch]
         return [lr * self.gamma ** count for lr in _base_lrs(self.optimizer)] if count else _base_lrs(self.optimizer)
     def _get_closed_form_lr(self):
-        n = sum(1 for m in self.milestones if m <= self.last_epoch)
+        n = sum(count for epoch, count in self.milestones.items() if epoch <= self.last_epoch)
         return [b * self.gamma ** n for b in self.base_lrs]
 
 

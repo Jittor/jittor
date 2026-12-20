@@ -75,6 +75,15 @@ class _Float64UnaryPrecision:
 class TestFloat64UnaryPrecisionCpu(_Float64UnaryPrecision, unittest.TestCase):
     device_flag = 0
 
+    def test_expm1_keeps_small_values_and_gradients(self):
+        values = np.array([-60., -1., -1e-16, 0., 1e-16, 1., 60.], dtype=np.float64)
+        with jt.flag_scope(use_cuda=0, auto_convert_64_to_32=0):
+            x = _f64(values)
+            y = jt.expm1(x)
+            dx = jt.grad(y.sum(), x)
+            np.testing.assert_allclose(y.numpy(), np.expm1(values), rtol=1e-14, atol=0.)
+            np.testing.assert_allclose(dx.numpy(), np.exp(values), rtol=1e-14, atol=0.)
+
     def test_unary_family_keeps_float64_precision(self):
         self._check_family()
 

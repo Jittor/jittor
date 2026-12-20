@@ -1,50 +1,56 @@
-# How Jittor works
+# Core concepts
 
-[Documentation](../index.en.md) · [中文](index.md)
+[Contents](../index.en.md) · [中文](index.md)
 
-These pages explain behavior you need to account for when writing or tuning a model. Start with the relevant contract; implementation details follow the usage and limitations.
+A Python expression can describe a computation before the runtime finishes it. This explains slow first runs, errors that surface while printing and surprising line-by-line timings.
 
-## Devices and numerics
+## From an expression to a graph
 
-Read devices and placement before mixing backends. For low precision, distinguish the dtype of inputs from the precision used to accumulate results. The numerics contract collects special-value and cross-device rules.
+```python
+import jittor as jt
 
-- [Devices and placement](device-placement.en.md)
-- [Mixed-precision training](../guides/mixed-precision.en.md)
-- [float32 accumulation precision](numerics/float32-precision-policy.en.md)
-- [Complex dtypes](numerics/complex-dtype.en.md)
-- [Numerics contract](numerics/numerics-contract.en.md)
+x = jt.array([1.0, 2.0, 3.0])
+y = x * x + 1
+loss = y.sum()
+dx = jt.grad(loss, x)
+assert loss.item() == 17
+assert dx.tolist() == [2.0, 4.0, 6.0]
+print(loss.item(), dx.tolist())
+```
+
+`x` is a `Var` with a shape, dtype, device and dependencies. Both inputs of the multiplication come from `x`. Adding one gives 2, 5 and 10. The sum reduces them to a scalar.
+
+Backward starts at the loss with gradient one. Adding a constant leaves it unchanged. The two multiplication paths each contribute x, giving 2x. `jt.grad` returns a new tensor. An [optimizer](../api/optim.en.md) uses gradients to update parameters during training.
+
+## How the layers fit together
+
+| Layer | What happens here |
+| --- | --- |
+| Python frontend | Express multiplication, addition and reduction. The Torch frontend translates another API to the same core. |
+| Graph and differentiation | Track dependencies and combine derivatives along paths in reverse. |
+| Scheduling and compilation | Choose groups of compatible operations. Fusing the multiply and add can avoid a separate store and read of the squares. Reuse existing kernels or compile new ones on demand. |
+| Device and memory | Arrange storage and execution on the chosen device. Reading results into Python with `item()` and `tolist()` requires waiting. |
+
+## Read next
+
+- Where work runs · [Tensor placement](device-placement.en.md) · [Inspect the runtime](runtime/runtime-introspection.en.md)
+- When work runs · [Lazy execution and synchronization](runtime/pipelined-execution.en.md) · [CUDA caches](runtime/cuda-library-plan-caches.en.md)
+- Comparing results · [FP32](numerics/float32-precision-policy.en.md) · [Floating-point differences](numerics/numerics-contract.en.md) · [Complex numbers](numerics/complex-dtype.en.md)
+- Extending execution · [Triton / TileLang](runtime/external-kernels.en.md) · [Attention](runtime/efficient-attention.en.md) · [Source architecture](../development/architecture-overview.en.md)
 
 <!-- sphinx-only
 ```{toctree}
-:maxdepth: 1
 :hidden:
+:maxdepth: 2
 
 device-placement.en
-numerics/float32-precision-policy.en
-numerics/complex-dtype.en
-numerics/numerics-contract.en
-```
--->
-
-## Runtime behavior
-
-Understand when work executes, inspect runtime state without changing it, and learn how CUDA library plans are cached. To measure time or memory, use the [performance workflow](../performance/index.en.md).
-
-- [Pipelined lazy execution](runtime/pipelined-execution.en.md)
-- [Runtime introspection](runtime/runtime-introspection.en.md)
-- [CUDA library plan caches](runtime/cuda-library-plan-caches.en.md)
-- [Native Triton and TileLang kernels](runtime/external-kernels.en.md)
-- [CUTLASS memory-efficient attention](runtime/efficient-attention.en.md)
-
-<!-- sphinx-only
-```{toctree}
-:maxdepth: 1
-:hidden:
-
 runtime/pipelined-execution.en
 runtime/runtime-introspection.en
+numerics/float32-precision-policy.en
+numerics/numerics-contract.en
+numerics/complex-dtype.en
 runtime/cuda-library-plan-caches.en
-runtime/external-kernels.en
 runtime/efficient-attention.en
+runtime/external-kernels.en
 ```
 -->

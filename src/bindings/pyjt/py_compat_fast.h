@@ -440,11 +440,11 @@ bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta
 // @pyjt(_try_acl_eager_fused_adamw)
 bool try_acl_eager_fused_adamw(PyObject* active_entries, double lr, double beta1,
     double beta2, double weight_decay, double eps);
-// Direct eager precompiled CUDA multi-tensor L2 clip_grad_norm_.
+// Direct eager precompiled CUDA multi-tensor clip_grad_norm_.
 // Returns (total_norm_scalar, out_dtype_kind) on success, or None to fall back.
 // @pyjt(_try_cuda_eager_clip_grad_norm)
 PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
-    double eps, PyObject* result_type);
+    double eps, PyObject* result_type, double order=2.0);
 // Direct eager ACL multi-tensor L2 clip_grad_norm_ via aclnnForeachNorm + aclnnForeachMulScalar.
 // Returns (total_norm_scalar, out_dtype_kind) on success, or None to fall back.
 // @pyjt(_try_acl_eager_clip_grad_norm)
@@ -490,7 +490,8 @@ PyObject* region_tensor_specs(PyObject* tensors);
 // contiguous), keeping original Python methods as fallbacks for subclasses,
 // wrapper metadata, kwargs, or exotic inputs.
 // @pyjt(_install_fast_tensor_views)
-void install_fast_tensor_views(PyObject* tensor_type, PyObject* param_type);
+void install_fast_tensor_views(PyObject* tensor_type, PyObject* param_type,
+                               PyObject* jt_dict, PyObject* native_contiguous);
 
 // C++ METH_FASTCALL dispatchers for hot top-level Torch compat operations.
 // Each validates exact frontend types, thread-local autocast, and AMP state,

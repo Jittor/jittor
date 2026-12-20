@@ -19,11 +19,11 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / 'tools/ecosystem'
 TORCH = '2.11.0+cpu'
-COMMON = ('numpy==1.26.4', 'accelerate==1.10.1', 'huggingface-hub==0.35.3', 'tokenizers==0.22.2', 'safetensors==0.8.0', 'astunparse==1.6.3', 'pillow==11.0.0', 'tqdm==4.67.1')
+COMMON = ('numpy==1.26.4', 'accelerate==1.10.1', 'huggingface-hub==0.35.3', 'tokenizers==0.22.2', 'safetensors==0.8.0', 'astunparse==1.6.3', 'pillow==13.0.0', 'tqdm==4.67.1')
 RUNTIME_SETUPTOOLS = 'setuptools==80.9.0'
-OPENMMLAB_DEPS = ('numpy==1.26.4', 'opencv-python==4.11.0.86', 'astunparse==1.6.3', 'pillow==11.0.0', 'tqdm==4.67.1')
-DIFFUSERS_DEPS = ('numpy==1.26.4', 'huggingface-hub==0.35.3', 'astunparse==1.6.3', 'pillow==11.0.0', 'tqdm==4.67.1')
-ACCELERATE_DEPS = ('numpy==1.26.4', 'huggingface-hub==0.35.3', 'astunparse==1.6.3', 'pillow==11.0.0', 'tqdm==4.67.1')
+OPENMMLAB_DEPS = ('numpy==1.26.4', 'opencv-python==4.11.0.86', 'astunparse==1.6.3', 'pillow==13.0.0', 'tqdm==4.67.1')
+DIFFUSERS_DEPS = ('numpy==1.26.4', 'huggingface-hub==0.35.3', 'astunparse==1.6.3', 'pillow==13.0.0', 'tqdm==4.67.1')
+ACCELERATE_DEPS = ('numpy==1.26.4', 'huggingface-hub==0.35.3', 'astunparse==1.6.3', 'pillow==13.0.0', 'tqdm==4.67.1')
 
 def runtime_roots(library):
     if library == 'accelerate':
@@ -217,7 +217,7 @@ def provision(library, state, python, source_cache=None, wheel_cache=None):
     commands.run(controller, '-m', 'pip', 'download', '--index-url', 'https://pypi.org/simple', '--only-binary=:all:', '--dest', tool_wheels, *cached, *controller_tools())
     commands.run(controller, '-m', 'pip', 'install', '--no-index', '--no-deps', *sorted(tool_wheels.glob('*.whl')))
     if library == 'openmmlab':
-        commands.run(oracle, '-m', 'pip', 'install', '--index-url', 'https://pypi.org/simple', *cached, RUNTIME_SETUPTOOLS, 'wheel==0.45.1')
+        commands.run(oracle, '-m', 'pip', 'install', '--index-url', 'https://pypi.org/simple', *cached, RUNTIME_SETUPTOOLS, *canonical_tools({'wheel'}))
         for (repo, source) in checkouts.items():
             build = state / (repo + '-build-source')
             stage_build_source(source, build)
@@ -226,7 +226,7 @@ def provision(library, state, python, source_cache=None, wheel_cache=None):
             built = list(wheels.glob(pattern))
             require(len(built) == 1, 'Expected one source-built base wheel: ' + repo)
             pinned[repo] = built[0]
-    commands.run(oracle, '-m', 'pip', 'install', '--index-url', 'https://pypi.org/simple', *cached, RUNTIME_SETUPTOOLS, 'wheel==0.45.1')
+    commands.run(oracle, '-m', 'pip', 'install', '--index-url', 'https://pypi.org/simple', *cached, RUNTIME_SETUPTOOLS, *canonical_tools({'wheel'}))
     roots = runtime_roots(library)
     requirements = [*pinned.values(), 'torch==' + TORCH, RUNTIME_SETUPTOOLS, *runtime_tools(), *roots]
     commands.run(oracle, '-m', 'pip', 'wheel', '--index-url', 'https://pypi.org/simple', '--no-build-isolation', '--wheel-dir', wheels, '--find-links', wheels, *cached, *requirements)

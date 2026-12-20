@@ -1,26 +1,24 @@
-# 性能
+# 性能与显存
 
-[文档首页](../index.md) · [English](index.en.md)
+[返回目录](../index.md) · [English](index.en.md)
 
-按顺序完成四件事：建立可比较的基线、定位瓶颈、修改一个因素、重新测量。正确性检查放在计时区间之外，记录确切代码、设备、精度和输入。
+先确定要改善的是启动时间、单步耗时、吞吐量还是显存峰值。固定模型、数据、精度和设备，确认输出和梯度正确，再调整一个因素。
 
-| 要做什么 | 阅读 |
+| 问题 | 方法 |
 | --- | --- |
-| 选取相同工作负载，对比两个框架 | [性能对比](comparison.md) |
-| 测量单个操作，或保存跨提交的对比 | [基准测试](benchmarking.md) |
-| 找到一步的时间与显存开销来源 | [性能分析](profiling.md) |
-| 确认大块分配后降低峰值显存 | [显存优化](memory-optimization.md) |
-
-性能分析工具本身有开销。改动后，关闭诊断工具重新测量基线。编译缓存与单测分开，原始数据保存在源码树之外。结论写入相关 GitHub issue 或 PR；库专属测速和支持范围由 [JittorEcosystem](https://github.com/JittorEcosystem) 维护。
+| 为什么第一步很慢？ | [区分首次执行和预热后耗时](benchmarking.md) |
+| 耗时集中在哪里？ | [用 jt.profile 查看算子和时间线](profiling.md) |
+| 为什么显存一直上涨？ | [区分活跃张量、缓存与峰值](memory-optimization.md) |
+| 优化是否有效？ | [在相同条件下比较两种实现](comparison.md) |
 
 <!-- sphinx-only
 ```{toctree}
-:maxdepth: 1
 :hidden:
+:maxdepth: 2
 
-comparison
 benchmarking
 profiling
 memory-optimization
+comparison
 ```
 -->

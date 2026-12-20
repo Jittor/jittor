@@ -23,8 +23,10 @@ static inline int mt_l2_dtype_id(NanoString dt) {
 }
 
 FastMultiTensorL2NormOp::FastMultiTensorL2NormOp(
-    vector<Var*>&& tensors, bool out_is_f64, bool take_sqrt
-) : tensors(tensors), out(nullptr), out_is_f64(out_is_f64), take_sqrt(take_sqrt) {
+    vector<Var*>&& tensors, bool out_is_f64, bool take_sqrt, float64 order
+) : tensors(tensors), out(nullptr), out_is_f64(out_is_f64), take_sqrt(take_sqrt), order(order) {
+    USER_CHECK(order == 1 || order == 2 || order == std::numeric_limits<double>::infinity())
+        << "unsupported multi-tensor norm order" << order;
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda)
         << "fast_multi_tensor_l2_norm requires CUDA";
     USER_CHECK(!this->tensors.empty())
@@ -64,9 +66,9 @@ void FastMultiTensorL2NormOp::run() {
     int chunks = std::max(1, (active + 63) / 64);
     size_t elem_sz = out_is_f64 ? sizeof(double) : sizeof(float);
     auto scratch = runtime_executor().alloc_temp(static_cast<size_t>(chunks) * 512 * elem_sz);
-    cuda_fast_multi_tensor_l2_norm(
+    cuda_fast_multi_tensor_norm(
         ptrs.data(), numels.data(), dtypes.data(), count,
-        out->mem_ptr, scratch.ptr, out_is_f64 ? 1 : 0, take_sqrt ? 1 : 0);
+        out->mem_ptr, scratch.ptr, out_is_f64 ? 1 : 0, take_sqrt ? 1 : 0, order);
 #else
     USER_ERROR << "fast_multi_tensor_l2_norm requires CUDA";
 #endif

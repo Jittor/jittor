@@ -1,23 +1,33 @@
-# 注意力 API
+# jittor.nn.attention
 
-[本栏目目录](index.md) · [English](nn-attention.en.md)
+[返回目录](index.md) · [English](nn-attention.en.md)
 
-`jittor.nn.attention` 提供注意力算子，包括缩放点积注意力及其融合实现。
+## 选择注意力接口
 
-选择注意力接口时，先核对输入形状、mask、dtype 与设备要求。融合实现的可用性取决于后端，名称存在不等于任意设备都能执行。
+| 手头的数据 | 接口 | 完成的操作 |
+|---|---|---|
+| 尚未拆头的序列特征 | [MultiheadAttention](reference/attention-mha.md) | 用可学习的参数投影输入，拆分注意力头，再合并输出。可返回注意力权重。 |
+| 已投影的查询、键和值 | [scaled_dot_product_attention](reference/attention-sdpa.md) | 每个头独立计算查询与键的分数，对值向量加权求和。 |
+| 一组位置区间 | [sequence_lengths](reference/attention-lengths.md) | 计算各区间的长度。 |
+| 每条序列的长度 | [cumulative_sequence_lengths](reference/attention-cumulative-lengths.md) | 生成从零开始的累积偏移量，用于在打包数据中定位各条序列。 |
 
-配置 `JITTOR_FLASH_ATTN_JITTOR_SRC` 后，可直接编译 FlashAttention 官方 CUDA 源码。
-该后端使用 FP16/BF16；FP32 不会默认降精度。普通执行支持前向和已实现的自定义反向。
-CUDA graph 目前支持无梯度、无 dropout、对齐 head 维度的 dense 调用，包括 GQA 与
-矩形 causal attention；输入和输出由图节点管理。其它扩展调用会明确拒绝整步捕获并
-正常执行 Python 路径，避免重放与新输入无关的旧结果。实际可用范围仍取决于编译的
-head/dtype、官方源版本和目标设备；导入成功不代表这些功能都已验证。
+## 对照结果前先核对掩码
+
+布尔掩码中的 `True` 在多头模块中表示屏蔽，在缩放点积函数中表示允许读取。浮点掩码会加到分数上，通常用零保留某个位置，用负无穷屏蔽。
+
+[因果注意力教程](../tutorials/causal_attention.md)将整段推理与使用历史键值的单步、双步解码进行比较。使用 Torch 兼容接口时，可以通过[变长批次教程](../tutorials/attention_padding.md)检查有效位置与去除填充后逐条计算的结果是否一致。
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+reference/attention-mha
+reference/attention-sdpa
+reference/attention-lengths
+reference/attention-cumulative-lengths
+```
+-->
 
 :::{autopublicmodule} jittor.nn.attention
 :::
-
-## 相关页面
-
-- [神经网络 API](nn.md)
-- [核心 API](core.md)
-- [快速开始](../getting-started/quickstart.md)

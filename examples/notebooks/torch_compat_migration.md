@@ -273,8 +273,9 @@ print("原生 MLP 的键:", list(plain.state_dict()))
 # 方向一：torch 载入原生的键 —— 会抛异常（严格）
 try:
     torch_seq.load_state_dict(plain.state_dict())
-    print("torch <- 原生: 居然成功了")
-except Exception as exc:
+    raise AssertionError("Expected a strict key mismatch")
+except RuntimeError as exc:
+    assert "loading state_dict" in str(exc)
     print("\ntorch <- 原生: %s" % type(exc).__name__)
     print("  ", str(exc).splitlines()[0])
 ```
@@ -304,10 +305,9 @@ print("上面这个 False 就是问题所在：4 个键一个都没对上，调�
 看有没有报错。另外注意上面的键名差异**不是类型问题**——`nn.Sequential` 那条路径已经
 证明了两种类型的权重是可以互相传的，对不上的只是**名字**。
 
-## 4. 代价：兼容层不是免费的
+## 4. 用同一份输入比较两个训练循环
 
-兼容层是一层 Python 转发：每一次算子调用都要经过一次额外的分发，才能落到和原生写法
-完全相同的核上。对小模型来说，这部分开销的**占比**会很明显。
+先验证两种模型的结果，确认它们解决同一个任务。把张量创建移到循环外，在测量区间两端等待任务完成，避免把构造输入或上一次调用的排队时间计入其中。这里用相同的数据和模型结构演示测量方法。
 
 ```{code-cell} ipython3
 import time
@@ -316,17 +316,20 @@ RNG = np.random.RandomState(0)
 XA = RNG.randn(64, 8).astype("float32")
 YA = RNG.randint(0, 3, 64)
 XT, YT = torch.tensor(XA), torch.tensor(YA)
+XN, YN = jt.array(XA), jt.array(YA)
 
 
 def native_train(steps, seed):
     jt.set_global_seed(seed)
     net = NativeMLP()
     optim = jt.nn.Adam(net.parameters(), lr=3e-2)
-    t0 = time.time()
+    jt.sync_all(True)
+    t0 = time.perf_counter()
     for _ in range(steps):
-        loss = jt.nn.cross_entropy(net(jt.array(XA)), jt.array(YA))
+        loss = jt.nn.cross_entropy(net(XN), YN)
         optim.step(loss)
-    return time.time() - t0, float(loss.item())
+    jt.sync_all(True)
+    return time.perf_counter() - t0, float(loss.item())
 
 
 def torch_train(steps, seed):
@@ -334,13 +337,15 @@ def torch_train(steps, seed):
     net = tnn.Sequential(tnn.Linear(8, 16), tnn.ReLU(), tnn.Linear(16, 3))
     optim = topt.Adam(net.parameters(), lr=3e-2)
     crit = tnn.CrossEntropyLoss()
-    t0 = time.time()
+    jt.sync_all(True)
+    t0 = time.perf_counter()
     for _ in range(steps):
         optim.zero_grad()
         loss = crit(net(XT), YT)
         loss.backward()
         optim.step()
-    return time.time() - t0, float(loss.item())
+    jt.sync_all(True)
+    return time.perf_counter() - t0, float(loss.item())
 
 
 native_train(20, 0)              # 先各跑一轮，把即时编译和缓存焐热
@@ -356,13 +361,7 @@ for rnd in range(2):
     print("%-4d %-8s %-9.2f %-10.4f" % (rnd, "torch", t, l))
 ```
 
-在这个玩具模型上，兼容层大约是原生的 **2 倍出头**（实测 0.19s 对 0.44s，200 步），
-而**最终损失是一样的**（数值一致是它的目标，速度不是）。两点要注意：
-
-* 这是**小模型**的数字。开销基本是每次算子调用的固定转发成本，模型一大，它占的比例
-  会迅速下降；不要把这个倍数直接套到真实训练上。
-* 所以兼容层的定位是**迁移工具，不是性能路径**。想榨性能就按原生写法重写热点，或者
-  用原生算子改写关键模块；想尽快让已有代码跑起来、先把结果对上，就用它。
+先查看最后的损失是否合理，再比较两轮耗时。相同的随机种子不能保证不同前端使用完全相同的初始权重；严格比较时要先复制权重并检查输出。单次测量还会受编译缓存、硬件与系统负载影响，不能据此断言兼容层有固定的速度损失。
 
 ## 5. 迁移检查表
 
@@ -375,8 +374,8 @@ for rnd in range(2):
 | 类型 | 不要在同一模型里混用 `jt.nn.*` 与 `torch.nn.*` |
 | 随机性 | 对拍或复现实验前显式播种 |
 | 同名签名 | `argmax(dim)` 等原生算子可能返回元组；迁移后先跑一次小规模前向 |
-| 跨前端存档 | 键名必须一致；**原生侧载入失败会静默返回**，载入后要自己核对权重 |
-| 速度 | 兼容层在小模型上约 2 倍开销；它是迁移工具，不是性能路径 |
+| 跨前端存档 | 键名必须一致；原生侧缺键时可能正常返回，形状不匹配则会抛出异常，载入后要自己核对权重 |
+| 速度 | 先检查结果，再用相同输入、相同初始权重和同步边界测量 |
 | 数值 | 与官方 PyTorch 的差异量级见生态对拍报告，不要假设逐位相同 |
 
 ## 接下来

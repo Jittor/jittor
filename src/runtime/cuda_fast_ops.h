@@ -746,12 +746,13 @@ EXTERN_LIB void cuda_fast_cross_entropy_fused_bwd(
     const float* saved_buf, const void* dout, int dout_dtype_id,
     void* dx, int64_t N, int64_t C, int red_mode, int dtype_id);
 
-// Multi-tensor L2 squared-norm / L2 norm across arbitrary contiguous CUDA tensors
+// Multi-tensor norm across contiguous CUDA tensors. The default is L2.
+// take_sqrt only applies to L2 (shard reduction needs the sum of squares).
 // (dtype_ids per tensor: 0=f32, 1=f16, 2=bf16, 3=f64).
 // scratch_partials: at least (((count + 63) / 64) * 512) doubles (or floats if !out_is_f64).
-EXTERN_LIB void cuda_fast_multi_tensor_l2_norm(
+EXTERN_LIB void cuda_fast_multi_tensor_norm(
     const void* const* ptrs, const int64_t* numels, const uint8_t* dtype_ids, int count,
-    void* out, void* scratch_partials, int out_is_f64, int take_sqrt);
+    void* out, void* scratch_partials, int out_is_f64, int take_sqrt, double order);
 
 // Multi-tensor in-place clip-scale: scales every tensor in-place by
 // clip_coef = min(max_norm / (total_norm + eps), 1.0) with GPU early-exit when coef >= 1.

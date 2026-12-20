@@ -41,8 +41,9 @@ def get_tensor_object_state(tensor, create=False):
         state = TensorObjectState()
         # Old pickles carry the individual attributes in the holder dict.
         # Adopt them once, then remove the duplicate references.
-        for legacy, field, default in _FIELDS:
-            setattr(state, field, attributes.pop(legacy, default))
+        if attributes:
+            for legacy, field, default in _FIELDS:
+                setattr(state, field, attributes.pop(legacy, default))
         attributes[_STATE_KEY] = state
     return state
 
@@ -88,6 +89,9 @@ del _grad_property
 
 
 def _fast_state_property(legacy, field, default):
+    # A subclass may publish shared-memory metadata while reading scalar_marker
+    # or override a slot with a descriptor. Only the base state can bypass it.
+    generic = _state_property(legacy, field, default)
     slot_getter = getattr(TensorObjectState, field).__get__
     slot_setter = getattr(TensorObjectState, field).__set__
 
@@ -96,20 +100,20 @@ def _fast_state_property(legacy, field, default):
         state = d.get(_STATE_KEY)
         if state is None:
             return d.get(legacy, default)
-        if type(state) is TensorObjectState or isinstance(state, TensorObjectState):
-            try:
-                return slot_getter(state)
-            except AttributeError:
-                return default
-        raise TypeError("Tensor compatibility state must be TensorObjectState")
+        if type(state) is not TensorObjectState:
+            return generic.fget(tensor)
+        try:
+            return slot_getter(state)
+        except AttributeError:
+            return default
 
     def set(tensor, value):
         d = tensor.__dict__
         state = d.get(_STATE_KEY)
         if state is None:
             state = get_tensor_object_state(tensor, create=True)
-        elif type(state) is not TensorObjectState and not isinstance(state, TensorObjectState):
-            raise TypeError("Tensor compatibility state must be TensorObjectState")
+        elif type(state) is not TensorObjectState:
+            return generic.fset(tensor, value)
         slot_setter(state, value)
 
     def delete(tensor):
@@ -117,10 +121,10 @@ def _fast_state_property(legacy, field, default):
         state = d.get(_STATE_KEY)
         if state is None:
             d.pop(legacy, None)
-        elif type(state) is TensorObjectState or isinstance(state, TensorObjectState):
+        elif type(state) is TensorObjectState:
             slot_setter(state, default)
         else:
-            raise TypeError("Tensor compatibility state must be TensorObjectState")
+            generic.fdel(tensor)
 
     return property(get, set, delete)
 
