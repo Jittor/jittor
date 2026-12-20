@@ -197,7 +197,12 @@ class Capture:
                 p_slots = tuple(p_list)
                 b_slots = tuple(b_list)
                 owners = tuple(owners_list)
-                d["_jt_ckpt_slots_cache"] = (epoch_key, p_slots, b_slots, owners)
+                # Containers can change their backing list or mapping without
+                # an attribute assignment that advances the module epochs.
+                if all(type(owner)._var_attrs is Module._var_attrs
+                       and type(owner)._var_roles is Module._var_roles
+                       for owner in owners):
+                    d["_jt_ckpt_slots_cache"] = (epoch_key, p_slots, b_slots, owners)
             if self.modules is not None:
                 self.modules.extend(owners)
             slot_seen = self._slot_seen
@@ -209,7 +214,7 @@ class Capture:
                 key = (id(owner), name)
                 if key not in slot_seen:
                     slot_seen.add(key)
-                    tensor = owner.__dict__.get(name)
+                    tensor = owner._get_var_slot(name)
                     if not isinstance(tensor, Var):
                         continue
                     tid = tensor.id
@@ -221,7 +226,7 @@ class Capture:
                 key = (id(owner), name)
                 if key not in slot_seen:
                     slot_seen.add(key)
-                    tensor = owner.__dict__.get(name)
+                    tensor = owner._get_var_slot(name)
                     if not isinstance(tensor, Var):
                         continue
                     buf_append((owner, name, tensor.id, tensor))

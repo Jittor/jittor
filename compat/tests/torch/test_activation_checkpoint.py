@@ -404,6 +404,27 @@ def test_checkpoint_replays_parameter_dict_and_parameter_list(native_device):
     )
 
 
+def test_checkpoint_follows_container_growth_between_calls(native_device):
+    class Block(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weights = torch.nn.ParameterList()
+
+        def forward(self, x):
+            for weight in self.weights:
+                x = x * weight
+            return x
+
+    block = Block()
+    x = torch.tensor([3.0], device=native_device, requires_grad=True)
+    checkpoint(block, x).sum().backward()
+    weight = torch.nn.Parameter(torch.tensor([2.0], device=native_device))
+    block.weights.append(weight)
+    checkpoint(block, x).sum().backward()
+    assert block.weights[0] is weight
+    np.testing.assert_array_equal(snapshot(weight.grad), [3.0])
+
+
 def test_checkpoint_preserves_pending_random_draws(native_device):
     # Leave draws on both sides of each boundary lazy. Capturing a cursor
     # before submission would shift the replay mask or the next draw.
