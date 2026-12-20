@@ -8,6 +8,7 @@ from contextlib import nullcontext
 
 import jittor as jt
 from types import GetSetDescriptorType
+from weakref import getweakrefcount
 from jittor.optim.algorithms.adam import adam_update
 from jittor.optim.base import _effective_device, _update_preserve_dtype
 from jittor._runtime import dispatch as _dispatch
@@ -59,7 +60,6 @@ def _can_fast_clear_grads(opt, frontend):
     return ()
 
 
-
 def _clear_module_grad_slots(params):
     """Clear stock gradient slots only for parameters in this module."""
     states = {}
@@ -73,6 +73,9 @@ def _clear_module_grad_slots(params):
         if type(state) is not _TENSOR_OBJECT_STATE:
             return False
         if state.grad is not None:
+            # A finalizer can replace a child before its turn in the walk.
+            if getweakrefcount(state.grad):
+                return False
             states[id(p)] = state
     if not states:
         return True

@@ -118,3 +118,35 @@ def test_no_existing_gradient_leaves_parameter_unchanged(name, device):
     optimizer.step()
     assert parameter.grad is None
     np.testing.assert_array_equal(numbers(parameter, device), [1., -2.])
+
+
+@pytest.mark.parametrize('name', ['SGD', 'Adam', 'AdamW', 'RMSprop', 'Adagrad'])
+@pytest.mark.parametrize('form', ['tensor', 'iterator'])
+@pytest.mark.parametrize('device', DEVICE_CASES)
+def test_added_group_keeps_parameter_and_existing_gradient(name, form, device):
+    original = torch.nn.Parameter(torch.tensor([2., 3.], device=device))
+    added = torch.nn.Parameter(torch.tensor([1., -2.], device=device))
+    reference = torch.nn.Parameter(added.detach().clone())
+    gradient = torch.tensor([.5, -.25], device=device)
+    optimizer = make_optimizer(name, [original])
+    baseline = make_optimizer(name, [reference])
+    added.grad = gradient
+    reference.grad = gradient.clone()
+    group = {'params': added if form == 'tensor' else iter([added])}
+    optimizer.add_param_group(group)
+    assert optimizer.param_groups[-1] is group
+    stored = group['params']
+    assert len(stored) == 1 and stored[0] is added
+    optimizer.step()
+    baseline.step()
+    assert original.grad is None
+    np.testing.assert_array_equal(numbers(original, device), [2., 3.])
+    assert added.grad is gradient
+    expected = numbers(reference, device)
+    assert not np.array_equal(expected, [1., -2.])
+    np.testing.assert_allclose(numbers(added, device), expected, rtol=1e-6)
+    optimizer.zero_grad(set_to_none=False)
+    assert added.grad is gradient
+    np.testing.assert_array_equal(numbers(gradient, device), [0., 0.])
+    optimizer.zero_grad()
+    assert added.grad is None

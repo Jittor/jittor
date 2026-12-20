@@ -85,12 +85,14 @@ class _Pickler(pickle._Pickler):
         return pickle._Pickler.save(self, obj, save_persistent_id)
 
 
-def _write_archive(path, obj, storages):
+def _write_archive(path, obj, storages, byteorder=None):
     """Write ``obj`` as torch does: ``data.pkl`` plus one file per storage."""
     buf = io.BytesIO()
     _Pickler(buf, protocol=2).dump(obj)
     with zipfile.ZipFile(path, "w") as zf:
         zf.writestr("archive/data.pkl", buf.getvalue())
+        if byteorder is not None:
+            zf.writestr("archive/byteorder", byteorder)
         for storage in storages:
             zf.writestr("archive/data/" + storage.key, storage.array.tobytes())
 
@@ -140,6 +142,36 @@ class TestLoadHonoursSavedStrides(unittest.TestCase):
                 self.assertEqual(str(got.dtype).replace("torch.", ""),
                                  np.dtype(dtype).name)
                 np.testing.assert_array_equal(got.numpy(), self.base.reshape(2, 3).T)
+
+    def test_byteorder_applies_to_shared_storage_before_rebuilding_views(self):
+        path = os.path.join(self.tmp, "ckpt.pt")
+        values = [2**48 + i for i in range(6)]
+        for mark, order in ((b"big", ">"), (b"little", "<"), (None, "<")):
+            with self.subTest(byteorder=mark):
+                wide = _StorageRef("0", np.array(values, dtype=order + "i8"), "LongStorage")
+                # Raw bfloat16 words for 1, 3.25, -2.
+                words = np.array([0x3F80, 0x4050, 0xC000], dtype=order + "u2")
+                bf16 = _StorageRef("1", words, "BFloat16Storage")
+                _write_archive(path, [
+                    _Rebuild(wide, 0, (6,), (1,)),
+                    _Rebuild(wide, 1, (2, 2), (1, 3)),
+                    _Rebuild(bf16, 0, (3,), (1,)),
+                ], [wide, bf16], byteorder=mark)
+                base, view, low = torch.load(path, map_location="cpu")
+                self.assertEqual(base.tolist(), values)
+                self.assertEqual(view.tolist(), [[values[1], values[4]], [values[2], values[5]]])
+                self.assertEqual(view.stride(), (1, 3))
+                self.assertEqual(view.storage_offset(), 1)
+                self.assertEqual(base.untyped_storage().data_ptr(), view.untyped_storage().data_ptr())
+                self.assertEqual(low.dtype, torch.bfloat16)
+                self.assertEqual(low.tolist(), [1., 3.25, -2.])
+
+    def test_unknown_byteorder_is_refused(self):
+        path = os.path.join(self.tmp, "ckpt.pt")
+        _write_archive(path, _Rebuild(self.storage, 0, (6,), (1,)),
+                       [self.storage], byteorder=b"unknown")
+        with self.assertRaisesRegex(ValueError, "Unknown endianness type"):
+            torch.load(path, map_location="cpu")
 
     def test_a_transposed_view_loads_transposed(self):
         # base.reshape(2, 3).T: size (3, 2), stride (1, 3), offset 0.
