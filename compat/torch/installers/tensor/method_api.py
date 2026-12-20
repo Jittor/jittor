@@ -1678,10 +1678,18 @@ def _to(self, *args, **kwargs):
             fused = try_nhwc_channel_norm_cast_cuda(self, tgt_dtype.name)
             if fused is not None:
                 return _owner._mark_cpu_like(fused, self)
-        if _jittor_dtype_name(self.dtype) == tgt_dtype.name:
+        src_name = _jittor_dtype_name(self.dtype)
+        if src_name == tgt_dtype.name:
             placement = self.placement_backend
             if placement == 0 or (placement > 0 and self.location() != "cpu"):
                 return self
+        # A dtype-only cast on a CUDA tensor inherits its explicit placement.
+        # Keep the ordinary cast hooks (including widening provenance) for
+        # tensors carrying compatibility state, such as detached data aliases.
+        elif (src_name in _FAST_REAL_DTYPES and tgt_dtype.name in _FAST_REAL_DTYPES
+              and self.placement_backend == 1 and self.location() != "cpu"
+              and not getattr(self, "_jittor_torch_meta", False)):
+            return _cast_if_needed(self, tgt_dtype.name)
     # Same-device no-op (e.g. ``mask.to(device)``, ``x.to(device=device)``,
     # or ``x.to(device=device, dtype=dtype)``).
     if not getattr(self, "_jittor_torch_meta", False):

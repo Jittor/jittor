@@ -41,8 +41,9 @@ def get_tensor_object_state(tensor, create=False):
         state = TensorObjectState()
         # Old pickles carry the individual attributes in the holder dict.
         # Adopt them once, then remove the duplicate references.
-        for legacy, field, default in _FIELDS:
-            setattr(state, field, attributes.pop(legacy, default))
+        if attributes:
+            for legacy, field, default in _FIELDS:
+                setattr(state, field, attributes.pop(legacy, default))
         attributes[_STATE_KEY] = state
     return state
 
