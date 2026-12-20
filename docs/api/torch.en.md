@@ -39,6 +39,11 @@ See how [vector search](../tutorials/vector_search.en.md) combines matrix multip
 | Find the highest or lowest scores | [`topk`](reference/torch-topk.en.md) |
 | Select entries or entire rows | [`index_select`](reference/torch-index-select.en.md) · [`gather`](reference/torch-gather.en.md) · [`take_along_dim`](reference/torch-take-along-dim.en.md) |
 | Select or fill by condition | [`where`](reference/torch-where.en.md) · [`masked_fill`](reference/torch-masked-fill.en.md) |
+| Sum, product and mean | [`nanmean`](reference/torch-nanmean.en.md) |
+| Compare over multiple axes | [`amin`](reference/torch-amin.en.md) · [`amax`](reference/torch-amax.en.md) · [`aminmax`](reference/torch-aminmax.en.md) |
+| Variance and standard deviation | [`var`](reference/torch-var.en.md) · [`std`](reference/torch-std.en.md) · [`var_mean`](reference/torch-var-mean.en.md) · [`std_mean`](reference/torch-std-mean.en.md) |
+| Conditions and counts | [`count_nonzero`](reference/torch-count-nonzero.en.md) |
+| Log of a sum of exponentials | [`logsumexp`](reference/torch-logsumexp.en.md) |
 
 <!-- sphinx-only
 ```{toctree}
@@ -79,6 +84,16 @@ reference/torch-gather.en
 reference/torch-take-along-dim.en
 reference/torch-where.en
 reference/torch-masked-fill.en
+reference/torch-nanmean.en
+reference/torch-amin.en
+reference/torch-amax.en
+reference/torch-aminmax.en
+reference/torch-var.en
+reference/torch-std.en
+reference/torch-var-mean.en
+reference/torch-std-mean.en
+reference/torch-count-nonzero.en
+reference/torch-logsumexp.en
 ```
 -->
 

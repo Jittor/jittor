@@ -22,6 +22,10 @@
 | 增删长度为 1 的轴 | [`unsqueeze`](reference/var-unsqueeze.md) · [`squeeze`](reference/var-squeeze.md) |
 | 整理存储布局 | [`contiguous`](reference/var-contiguous.md) |
 | 管理梯度 | [`detach`](reference/var-detach.md) · [`stop_grad`](reference/var-stop-grad.md) · [`start_grad`](reference/var-start-grad.md) |
+| 求和、连乘与均值 | [`sum`](reference/var-sum.md) · [`mean`](reference/var-mean.md) |
+| 最值及其位置 | [`min`](reference/var-min.md) · [`max`](reference/var-max.md) · [`argmin`](reference/var-argmin.md) · [`argmax`](reference/var-argmax.md) |
+| 方差与标准差 | [`var`](reference/var-var.md) · [`std`](reference/var-std.md) |
+| 检查条件与计数 | [`all`](reference/var-all.md) · [`any`](reference/var-any.md) |
 
 <!-- sphinx-only
 ```{toctree}
@@ -42,6 +46,16 @@ reference/var-contiguous
 reference/var-detach
 reference/var-stop-grad
 reference/var-start-grad
+reference/var-sum
+reference/var-mean
+reference/var-min
+reference/var-max
+reference/var-argmin
+reference/var-argmax
+reference/var-var
+reference/var-std
+reference/var-all
+reference/var-any
 ```
 -->
 

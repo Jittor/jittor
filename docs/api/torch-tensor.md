@@ -32,6 +32,12 @@
 | 读取到 Python 或 NumPy | [`item`](reference/torch-tensor-item.md) · [`numpy`](reference/torch-tensor-numpy.md) |
 | 复制或切换设备与类型 | [`to`](reference/torch-tensor-to.md) · [`cpu`](reference/torch-tensor-cpu.md) · [`clone`](reference/torch-tensor-clone.md) |
 | 控制梯度 | [`detach`](reference/torch-tensor-detach.md) · [`requires_grad_`](reference/torch-tensor-requires-grad.md) · [`retain_grad`](reference/torch-tensor-retain-grad.md) |
+| 求和、连乘与均值 | [`sum`](reference/torch-tensor-sum.md) · [`mean`](reference/torch-tensor-mean.md) |
+| 最值及其位置 | [`min`](reference/torch-tensor-min.md) · [`max`](reference/torch-tensor-max.md) · [`argmin`](reference/torch-tensor-argmin.md) · [`argmax`](reference/torch-tensor-argmax.md) |
+| 跨多个轴比较 | [`amin`](reference/torch-tensor-amin.md) · [`amax`](reference/torch-tensor-amax.md) · [`aminmax`](reference/torch-tensor-aminmax.md) |
+| 方差与标准差 | [`var`](reference/torch-tensor-var.md) · [`std`](reference/torch-tensor-std.md) |
+| 检查条件与计数 | [`all`](reference/torch-tensor-all.md) · [`any`](reference/torch-tensor-any.md) · [`count_nonzero`](reference/torch-tensor-count-nonzero.md) |
+| 稳定计算指数之和的对数 | [`logsumexp`](reference/torch-tensor-logsumexp.md) |
 
 <!-- sphinx-only
 ```{toctree}
@@ -55,6 +61,21 @@ reference/torch-tensor-clone
 reference/torch-tensor-detach
 reference/torch-tensor-requires-grad
 reference/torch-tensor-retain-grad
+reference/torch-tensor-sum
+reference/torch-tensor-mean
+reference/torch-tensor-min
+reference/torch-tensor-max
+reference/torch-tensor-argmin
+reference/torch-tensor-argmax
+reference/torch-tensor-amin
+reference/torch-tensor-amax
+reference/torch-tensor-aminmax
+reference/torch-tensor-var
+reference/torch-tensor-std
+reference/torch-tensor-all
+reference/torch-tensor-any
+reference/torch-tensor-count-nonzero
+reference/torch-tensor-logsumexp
 ```
 -->
 

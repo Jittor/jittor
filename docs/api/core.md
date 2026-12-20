@@ -39,6 +39,12 @@
 | 取出最高或最低的几个分数 | [`topk`](reference/topk.md) |
 | 按索引选取元素或整行 | [`index_select`](reference/index-select.md) · [`gather`](reference/gather.md) |
 | 按条件选取或替换 | [`where`](reference/where.md) · [`masked_fill`](reference/masked-fill.md) |
+| 求和、连乘与均值 | [`sum`](reference/sum.md) · [`prod`](reference/prod.md) · [`mean`](reference/mean.md) |
+| 最值及其位置 | [`min`](reference/min.md) · [`max`](reference/max.md) · [`argmin`](reference/argmin.md) |
+| 跨多个轴比较 | [`amin`](reference/amin.md) · [`amax`](reference/amax.md) |
+| 方差与标准差 | [`var`](reference/var.md) · [`std`](reference/std.md) |
+| 检查条件与计数 | [`all`](reference/all.md) · [`any`](reference/any.md) · [`count_nonzero`](reference/count-nonzero.md) |
+| 稳定计算指数之和的对数 | [`logsumexp`](reference/logsumexp.md) |
 
 <!-- sphinx-only
 ```{toctree}
@@ -76,6 +82,20 @@ reference/index-select
 reference/gather
 reference/where
 reference/masked-fill
+reference/sum
+reference/prod
+reference/mean
+reference/min
+reference/max
+reference/argmin
+reference/amin
+reference/amax
+reference/var
+reference/std
+reference/all
+reference/any
+reference/count-nonzero
+reference/logsumexp
 ```
 -->
 

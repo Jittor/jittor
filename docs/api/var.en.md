@@ -22,6 +22,10 @@ Reading values may wait for the device. During training, read the loss only when
 | Add or remove singleton axes | [`unsqueeze`](reference/var-unsqueeze.en.md) · [`squeeze`](reference/var-squeeze.en.md) |
 | Get contiguous storage | [`contiguous`](reference/var-contiguous.en.md) |
 | Manage gradients | [`detach`](reference/var-detach.en.md) · [`stop_grad`](reference/var-stop-grad.en.md) · [`start_grad`](reference/var-start-grad.en.md) |
+| Sum, product and mean | [`sum`](reference/var-sum.en.md) · [`mean`](reference/var-mean.en.md) |
+| Extrema and indices | [`min`](reference/var-min.en.md) · [`max`](reference/var-max.en.md) · [`argmin`](reference/var-argmin.en.md) · [`argmax`](reference/var-argmax.en.md) |
+| Variance and standard deviation | [`var`](reference/var-var.en.md) · [`std`](reference/var-std.en.md) |
+| Conditions and counts | [`all`](reference/var-all.en.md) · [`any`](reference/var-any.en.md) |
 
 <!-- sphinx-only
 ```{toctree}
@@ -42,6 +46,16 @@ reference/var-contiguous.en
 reference/var-detach.en
 reference/var-stop-grad.en
 reference/var-start-grad.en
+reference/var-sum.en
+reference/var-mean.en
+reference/var-min.en
+reference/var-max.en
+reference/var-argmin.en
+reference/var-argmax.en
+reference/var-var.en
+reference/var-std.en
+reference/var-all.en
+reference/var-any.en
 ```
 -->
 

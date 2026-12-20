@@ -177,6 +177,30 @@ class PublicAutomoduleBridge(RstDirectiveBridge):
         return result + _entries(self, module_name, rich_objects)
 
 
+def _details(app, name, english):
+    if (name in app.api_pages or name in app.api_aliases or
+            name in app.functional_examples or name not in app.api_details):
+        return []
+    parameters, result, note = app.api_details[name]
+    caption = 'Parameters and return value' if english else '参数与返回值'
+    if not parameters:
+        caption = 'Result and usage' if english else '返回值与用法'
+    opening = '<details class="api-details" data-api="{}"><summary>{}</summary>'
+    content = [nodes.raw('', opening.format(name, caption), format='html')]
+    if parameters:
+        fields = nodes.bullet_list()
+        for key, pair in parameters:
+            item = nodes.paragraph()
+            item += nodes.literal(text=key)
+            item += nodes.Text(' ' + pair[english])
+            fields += nodes.list_item('', item)
+        content.append(fields)
+    content.append(nodes.paragraph(text=result[english], classes=['api-result']))
+    if note:
+        content.append(nodes.paragraph(text=note[english], classes=['api-note']))
+    return content + [nodes.raw('', '</details>', format='html')]
+
+
 def _references(env, name):
     english = env.docname.endswith('.en')
     links = []
@@ -195,7 +219,7 @@ def _references(env, name):
         if row.children:
             row += nodes.Text(' · ')
         row += nodes.reference('', label, refuri=url)
-    return [row]
+    return _details(env.app, name, english) + [row]
 
 
 def _source_links(app, name, english):
@@ -310,7 +334,8 @@ def _load_functional_examples(app, root):
 
 def _entries(directive, module, skip=()):
     env = directive.env
-    for filename in ('api/descriptions.tsv', 'api/elementwise.tsv', '_api_catalog.py',
+    for filename in ('api/descriptions.tsv', 'api/elementwise.tsv', 'api/details.tsv',
+                     '_api_details.py', '_api_catalog.py',
                      '_functional_examples.py'):
         env.note_dependency(str(Path(env.srcdir) / filename))
     result = []
@@ -390,6 +415,10 @@ def _load_catalog(app):
                         raise ValueError('Invalid operator example: ' + name)
                     app.math_examples[column, name] = values
     _index_sources(app, root)
+    load_details = runpy.run_path(str(root / '_api_details.py'))['load_details']
+    signatures = {module + '.' + key: _clean_signature(info[0])
+                  for module, items in app.api_signatures.items() for key, info in items.items()}
+    app.api_details = load_details(root / 'api' / 'details.tsv', signatures, app.api_reexports)
 
 
 def _generated_sources(repo):

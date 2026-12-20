@@ -39,6 +39,12 @@ See how [vector search](../tutorials/vector_search.en.md) combines matrix multip
 | Find the highest or lowest scores | [`topk`](reference/topk.en.md) |
 | Select entries or entire rows | [`index_select`](reference/index-select.en.md) · [`gather`](reference/gather.en.md) |
 | Select or fill by condition | [`where`](reference/where.en.md) · [`masked_fill`](reference/masked-fill.en.md) |
+| Sum, product and mean | [`sum`](reference/sum.en.md) · [`prod`](reference/prod.en.md) · [`mean`](reference/mean.en.md) |
+| Extrema and indices | [`min`](reference/min.en.md) · [`max`](reference/max.en.md) · [`argmin`](reference/argmin.en.md) |
+| Compare over multiple axes | [`amin`](reference/amin.en.md) · [`amax`](reference/amax.en.md) |
+| Variance and standard deviation | [`var`](reference/var.en.md) · [`std`](reference/std.en.md) |
+| Conditions and counts | [`all`](reference/all.en.md) · [`any`](reference/any.en.md) · [`count_nonzero`](reference/count-nonzero.en.md) |
+| Log of a sum of exponentials | [`logsumexp`](reference/logsumexp.en.md) |
 
 <!-- sphinx-only
 ```{toctree}
@@ -76,6 +82,20 @@ reference/index-select.en
 reference/gather.en
 reference/where.en
 reference/masked-fill.en
+reference/sum.en
+reference/prod.en
+reference/mean.en
+reference/min.en
+reference/max.en
+reference/argmin.en
+reference/amin.en
+reference/amax.en
+reference/var.en
+reference/std.en
+reference/all.en
+reference/any.en
+reference/count-nonzero.en
+reference/logsumexp.en
 ```
 -->
 

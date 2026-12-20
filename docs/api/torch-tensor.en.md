@@ -32,6 +32,12 @@ Follow [gradients and snapshots in a branched model](../tutorials/gradient_branc
 | Read values into Python or NumPy | [`item`](reference/torch-tensor-item.en.md) · [`numpy`](reference/torch-tensor-numpy.en.md) |
 | Copy or change device and dtype | [`to`](reference/torch-tensor-to.en.md) · [`cpu`](reference/torch-tensor-cpu.en.md) · [`clone`](reference/torch-tensor-clone.en.md) |
 | Control gradient recording | [`detach`](reference/torch-tensor-detach.en.md) · [`requires_grad_`](reference/torch-tensor-requires-grad.en.md) · [`retain_grad`](reference/torch-tensor-retain-grad.en.md) |
+| Sum, product and mean | [`sum`](reference/torch-tensor-sum.en.md) · [`mean`](reference/torch-tensor-mean.en.md) |
+| Extrema and indices | [`min`](reference/torch-tensor-min.en.md) · [`max`](reference/torch-tensor-max.en.md) · [`argmin`](reference/torch-tensor-argmin.en.md) · [`argmax`](reference/torch-tensor-argmax.en.md) |
+| Compare over multiple axes | [`amin`](reference/torch-tensor-amin.en.md) · [`amax`](reference/torch-tensor-amax.en.md) · [`aminmax`](reference/torch-tensor-aminmax.en.md) |
+| Variance and standard deviation | [`var`](reference/torch-tensor-var.en.md) · [`std`](reference/torch-tensor-std.en.md) |
+| Conditions and counts | [`all`](reference/torch-tensor-all.en.md) · [`any`](reference/torch-tensor-any.en.md) · [`count_nonzero`](reference/torch-tensor-count-nonzero.en.md) |
+| Log of a sum of exponentials | [`logsumexp`](reference/torch-tensor-logsumexp.en.md) |
 
 <!-- sphinx-only
 ```{toctree}
@@ -55,6 +61,21 @@ reference/torch-tensor-clone.en
 reference/torch-tensor-detach.en
 reference/torch-tensor-requires-grad.en
 reference/torch-tensor-retain-grad.en
+reference/torch-tensor-sum.en
+reference/torch-tensor-mean.en
+reference/torch-tensor-min.en
+reference/torch-tensor-max.en
+reference/torch-tensor-argmin.en
+reference/torch-tensor-argmax.en
+reference/torch-tensor-amin.en
+reference/torch-tensor-amax.en
+reference/torch-tensor-aminmax.en
+reference/torch-tensor-var.en
+reference/torch-tensor-std.en
+reference/torch-tensor-all.en
+reference/torch-tensor-any.en
+reference/torch-tensor-count-nonzero.en
+reference/torch-tensor-logsumexp.en
 ```
 -->
 

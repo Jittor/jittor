@@ -22,7 +22,7 @@ AvgPool1d avg_pool1d	对 1 维输入特征执行平均池化。	Apply average po
 AvgPool2d avg_pool2d	对 2 维输入特征执行平均池化。	Apply average pooling to 2D features.
 AvgPool3d avg_pool3d	对 3 维输入特征执行平均池化。	Apply average pooling to 3D features.
 BCEWithLogitsLoss binary_cross_entropy_with_logits	直接用未归一化的分数计算二元交叉熵。	Compute binary cross entropy directly from logits.
-BFloat16Storage	表示 bfloat16 类型的底层存储。	Represent underlying bfloat16 storage.
+BFloat16Storage	兼容旧存档中的 bfloat16 存储标记。直接构造时请显式指定 dtype，类名不会设置元素类型。	Recognize the bfloat16 storage tag in older archives. Pass dtype explicitly when constructing it because the class name does not set the element type.
 BFloat16Tensor	以 bfloat16 元素构造张量。	Construct a tensor of bfloat16 elements.
 Backend	表示通信后端的名称。	Represent the communication backend identifier.
 BatchNorm batch_norm	按通道归一化。训练时统计批次均值和方差，推理时可使用累计统计量。	Normalize per channel using batch statistics during training and tracked statistics for evaluation.
@@ -35,12 +35,12 @@ Bernoulli	由成功概率指定二元分布，样本为 0 或 1。	Model binary 
 Beta	在单位区间上用两个形状参数描述概率值。	Model values on the unit interval with two shape parameters.
 Bilinear bilinear	对两个输入做双线性变换并加偏置。	Combine two inputs with a bilinear form and optional bias.
 Binomial	描述固定次数独立试验中的成功次数。	Model successes in a fixed number of independent trials.
-BoolStorage	表示 bool 类型的底层存储。	Represent underlying bool storage.
+BoolStorage	兼容旧存档中的 bool 存储标记。直接构造时请显式指定 dtype，类名不会设置元素类型。	Recognize the bool storage tag in older archives. Pass dtype explicitly when constructing it because the class name does not set the element type.
 BoolTensor	以 bool 元素构造张量。	Construct a tensor of bool elements.
 BoundOutput	将输出绑定到已有缓冲区，复用前确认读写依赖。	Bind an output to an existing buffer after checking dependencies.
 Buffer	表示模型中不由优化器更新的状态。	Represent module state outside optimizer updates.
 BuildExtension	在 Python 包构建中编译扩展模块。	Compile extension modules during Python packaging.
-ByteStorage	表示 uint8 类型的底层存储。	Represent underlying uint8 storage.
+ByteStorage	兼容旧存档中的 uint8 存储标记。直接构造时请显式指定 dtype，类名不会设置元素类型。	Recognize the uint8 storage tag in older archives. Pass dtype explicitly when constructing it because the class name does not set the element type.
 ByteTensor	以 uint8 元素构造张量。	Construct a tensor of uint8 elements.
 CELU celu	用连续可微的指数线性激活处理负值。	Apply a continuously differentiable exponential linear activation.
 CIFAR10	读取十类小尺寸彩色图片及标签。	Load small color images with ten class labels.
@@ -54,7 +54,7 @@ Cauchy	按位置和尺度定义厚尾柯西分布。	Define a heavy-tailed Cauch
 CenterCrop center_crop	以图像中心为中心裁剪。	Crop around the image center.
 ChainedScheduler	每步依次调用多个调度器。	Advance multiple schedulers at each step.
 ChannelShuffle channel_shuffle	把通道分组后交错重排。	Interleave channels across groups.
-CharStorage	表示 int8 类型的底层存储。	Represent underlying int8 storage.
+CharStorage	兼容旧存档中的 int8 存储标记。直接构造时请显式指定 dtype，类名不会设置元素类型。	Recognize the int8 storage tag in older archives. Pass dtype explicitly when constructing it because the class name does not set the element type.
 CharTensor	以 int8 元素构造张量。	Construct a tensor of int8 elements.
 CheckpointError	表示分片检查点读写或一致性检查失败。	Signal a checkpoint I/O or consistency error.
 CheckpointFunction	包装前向计算以便在反向时重算。	Wrap forward work for recomputation during backward.
@@ -100,7 +100,7 @@ DeviceMesh init_device_mesh	按多维网格描述设备与进程分组。	Arrang
 Dirichlet	在各项非负且和为 1 的向量上定义分布。	Model probability vectors whose components sum to one.
 DistributedSampler	在多个进程之间划分样本下标。	Partition sample indices across ranks.
 Distribution	概率分布基类，定义采样和计算对数概率等操作。	Base interface for sampling and evaluating log probabilities.
-DoubleStorage	表示 float64 类型的底层存储。	Represent underlying float64 storage.
+DoubleStorage	兼容旧存档中的 float64 存储标记。直接构造时请显式指定 dtype，类名不会设置元素类型。	Recognize the float64 storage tag in older archives. Pass dtype explicitly when constructing it because the class name does not set the element type.
 DoubleTensor	以 float64 元素构造张量。	Construct a tensor of float64 elements.
 DropPath droppath	训练时按样本随机丢弃整条残差路径。	Randomly drop residual paths per sample during training.
 Dropout dropout	训练时按概率将元素置零并缩放保留项，推理时直通。	Randomly zero elements and rescale survivors during training. Pass through in evaluation.
@@ -122,7 +122,7 @@ FisherSnedecor	由两组自由度定义 F 分布。	Define an F distribution by 
 FiveCrop	取四角和中心五个裁剪区域。	Extract the four corners and center.
 Flags	访问运行时设置，例如设备和日志级别。	Access runtime settings such as device selection and logging.
 Flatten	将指定范围的输入维度合并。	Merge a range of input dimensions.
-FloatStorage	表示 float32 类型的底层存储。	Represent underlying float32 storage.
+FloatStorage	兼容旧存档中的 float32 存储标记。直接构造时请显式指定 dtype，类名不会设置元素类型。	Recognize the float32 storage tag in older archives. Pass dtype explicitly when constructing it because the class name does not set the element type.
 FloatTensor	以 float32 元素构造张量。	Construct a tensor of float32 elements.
 Fold fold	将滑动窗口块还原到空间网格，重叠位置相加。	Reassemble sliding patches, summing overlaps.
 FractionalMaxPool2d FractionalMaxPool3d	按目标比例选取池化窗口并保留最大值。	Choose pooling windows at a fractional ratio and keep maxima.
@@ -143,7 +143,7 @@ GroupNorm group_norm	将通道分组，对每组单独归一化。	Split channel
 Gumbel	用位置和尺度建模极值。	Model extreme values with location and scale.
 HalfCauchy	对零中心柯西样本取绝对值。	Model absolute values of centered Cauchy samples.
 HalfNormal	对零中心正态样本取绝对值。	Model absolute values of centered Gaussian samples.
-HalfStorage	表示 float16 类型的底层存储。	Represent underlying float16 storage.
+HalfStorage	兼容旧存档中的 float16 存储标记。直接构造时请显式指定 dtype，类名不会设置元素类型。	Recognize the float16 storage tag in older archives. Pass dtype explicitly when constructing it because the class name does not set the element type.
 HalfTensor	以 float16 元素构造张量。	Construct a tensor of float16 elements.
 Hardshrink	将阈值区间内的值置零。	Zero values inside the threshold interval.
 Hardsigmoid hardsigmoid	用分段线性函数近似 sigmoid。	Approximate sigmoid with a piecewise linear function.
@@ -160,7 +160,7 @@ InstanceNorm instance_norm	对每个样本的各通道独立归一化。	Normali
 InstanceNorm1d instance_norm1d	对 1 维输入特征执行逐样本逐通道归一化。	Apply instance normalization to 1D features.
 InstanceNorm2d instance_norm2d	对 2 维输入特征执行逐样本逐通道归一化。	Apply instance normalization to 2D features.
 InstanceNorm3d instance_norm3d	对 3 维输入特征执行逐样本逐通道归一化。	Apply instance normalization to 3D features.
-IntStorage	表示 int32 类型的底层存储。	Represent underlying int32 storage.
+IntStorage	兼容旧存档中的 int32 存储标记。直接构造时请显式指定 dtype，类名不会设置元素类型。	Recognize the int32 storage tag in older archives. Pass dtype explicitly when constructing it because the class name does not set the element type.
 IntTensor	以 int32 元素构造张量。	Construct a tensor of int32 elements.
 InverseGamma	对伽马样本取倒数得到正值分布。	Model reciprocals of gamma samples.
 IterableDataset IterDataPipe	为数据流定义顺序迭代接口。	Define sequential access to a stream of examples.
@@ -196,7 +196,7 @@ LogSigmoid log_sigmoid logsigmoid	计算 sigmoid 值的自然对数。	Compute t
 LogSoftmax log_softmax	返回沿指定维度归一化后的对数概率。	Return normalized log probabilities along one axis.
 LogisticNormal	把正态随机量映射为和为 1 的概率向量。	Transform normal samples to probability vectors.
 LogitRelaxedBernoulli	在对数几率空间连续近似二元采样。	Relax binary sampling in logit space.
-LongStorage	表示 int64 类型的底层存储。	Represent underlying int64 storage.
+LongStorage	兼容旧存档中的 int64 存储标记。直接构造时请显式指定 dtype，类名不会设置元素类型。	Recognize the int64 storage tag in older archives. Pass dtype explicitly when constructing it because the class name does not set the element type.
 LongTensor	以 int64 元素构造张量。	Construct a tensor of int64 elements.
 LowRankMultivariateNormal	以低秩矩阵和对角项表示多元正态协方差。	Represent multivariate Gaussian covariance with low rank and diagonal terms.
 LowerCholeskyTransform	构造对角元为正的下三角矩阵。	Map values to lower triangular matrices with positive diagonal.
@@ -310,7 +310,7 @@ ScriptModule	兼容脚本模块的类型入口，不保证可执行任意 TorchS
 Sequential	按给定顺序将一层的输出传给下一层。	Feed each layer’s output into the next in order.
 SequentialLR	在指定里程碑切换调度器。	Switch between schedulers at milestones.
 SequentialSampler	按数据集顺序生成下标。	Yield indices in dataset order.
-ShortStorage	表示 int16 类型的底层存储。	Represent underlying int16 storage.
+ShortStorage	兼容旧存档中的 int16 存储标记。直接构造时请显式指定 dtype，类名不会设置元素类型。	Recognize the int16 storage tag in older archives. Pass dtype explicitly when constructing it because the class name does not set the element type.
 ShortTensor	以 int16 元素构造张量。	Construct a tensor of int16 elements.
 ShuffleNetV2	构建 ShuffleNetV2 图像分类模型，通过通道重排交换分组信息。	Build the ShuffleNetV2 image classifier to mix feature groups by shuffling channels.
 SiLU silu	逐元素计算 x 乘 sigmoid(x)。	Multiply each x by sigmoid(x).

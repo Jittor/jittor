@@ -121,6 +121,40 @@ def _check_navigation(html_root, docs_root):
     return issues, count
 
 
+def _check_api_details(html_root, api_root):
+    """Ensure both languages expose every documented field under the right API."""
+    expected = {}
+    with (api_root / 'details.tsv').open(encoding='utf-8', newline='') as stream:
+        for row in csv.DictReader(stream, delimiter='\t'):
+            for name in row['names'].split():
+                expected.setdefault(name, []).append((row['zh'], row['en']))
+
+    def normalize(value):
+        # Sphinx converts quotes and dashes in prose with smart punctuation.
+        return ''.join(value.translate(str.maketrans({
+            '’': "'", '‘': "'", '“': '"', '”': '"', '–': '--', '…': '...',
+        })).split())
+
+    issues = []
+    seen = [set(), set()]
+    pattern = r'<details class="api-details" data-api="([^"]+)">(.*?)</details>'
+    for page in (html_root / 'api').glob('*.html'):
+        lang = int(page.name.endswith('.en.html'))
+        rendered = page.read_text(encoding='utf-8')
+        for name, body in re.findall(pattern, rendered, re.S):
+            if name in seen[lang] or 'id="{}"'.format(name) not in rendered:
+                issues.append('duplicate or misplaced detail for {} in {}'.format(name, page.name))
+            seen[lang].add(name)
+            text = normalize(html.unescape(re.sub(r'<[^>]+>', '', body)))
+            if any(normalize(pair[lang]) not in text for pair in expected.get(name, [])):
+                issues.append('missing reference text for {} in {}'.format(name, page.name))
+    for name in sorted(expected.keys() - (seen[0] & seen[1])):
+        issues.append('missing bilingual details for ' + name)
+    if seen[0] != seen[1]:
+        issues.append('different API detail aliases across languages')
+    return issues
+
+
 def _check_operator_examples(html_root, api_root):
     """Require one runnable example for each documented operator spelling."""
     issues = []
@@ -267,6 +301,7 @@ def main(argv=None):
     issues.extend(api_issues)
     navigation, entries = _check_navigation(html_root, args.inventory.resolve().parents[1])
     issues.extend(navigation)
+    issues.extend(_check_api_details(html_root, args.inventory.resolve().parent))
     issues.extend(_check_operator_examples(html_root, args.inventory.resolve().parent))
     issues.extend(_check_functional_examples(html_root))
     tutorials, courses, cuda_scripts = _check_tutorials(html_root, args.inventory.resolve().parents[2])

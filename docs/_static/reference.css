@@ -15,13 +15,24 @@
 .api-sources a { text-decoration: none; }
 .api-sources a:hover { text-decoration: underline; }
 
+.api-details,
 .api-example { margin: .45rem 0; }
+.api-details summary,
 .api-example summary {
     color: var(--pst-color-link);
     cursor: pointer;
     font-weight: 500;
 }
+.api-details[open] summary,
 .api-example[open] summary { margin-bottom: .5rem; }
 .api-example .highlight pre { white-space: pre; }
+.api-details li > p,
 .api-example li > p { margin-block: .25rem; }
+.api-details ul,
 .api-example ul { margin-bottom: .6rem; }
+
+.api-details[open] {
+    padding: .4rem .9rem;
+    border-inline-start: .2rem solid var(--pst-color-link);
+}
+.api-details .api-note { margin-top: .65rem; }

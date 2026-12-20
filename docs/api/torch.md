@@ -39,6 +39,11 @@
 | 取出最高或最低的几个分数 | [`topk`](reference/torch-topk.md) |
 | 按索引选取元素或整行 | [`index_select`](reference/torch-index-select.md) · [`gather`](reference/torch-gather.md) · [`take_along_dim`](reference/torch-take-along-dim.md) |
 | 按条件选取或替换 | [`where`](reference/torch-where.md) · [`masked_fill`](reference/torch-masked-fill.md) |
+| 求和、连乘与均值 | [`nanmean`](reference/torch-nanmean.md) |
+| 跨多个轴比较 | [`amin`](reference/torch-amin.md) · [`amax`](reference/torch-amax.md) · [`aminmax`](reference/torch-aminmax.md) |
+| 方差与标准差 | [`var`](reference/torch-var.md) · [`std`](reference/torch-std.md) · [`var_mean`](reference/torch-var-mean.md) · [`std_mean`](reference/torch-std-mean.md) |
+| 检查条件与计数 | [`count_nonzero`](reference/torch-count-nonzero.md) |
+| 稳定计算指数之和的对数 | [`logsumexp`](reference/torch-logsumexp.md) |
 
 <!-- sphinx-only
 ```{toctree}
@@ -79,6 +84,16 @@ reference/torch-gather
 reference/torch-take-along-dim
 reference/torch-where
 reference/torch-masked-fill
+reference/torch-nanmean
+reference/torch-amin
+reference/torch-amax
+reference/torch-aminmax
+reference/torch-var
+reference/torch-std
+reference/torch-var-mean
+reference/torch-std-mean
+reference/torch-count-nonzero
+reference/torch-logsumexp
 ```
 -->
 
