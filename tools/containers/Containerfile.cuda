@@ -30,9 +30,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # through jt.linalg.{inv,det,solve,...}) fails at first call, not at import.
 
 RUN python3 -m pip install --no-cache-dir --upgrade pip && \
-    python3 -m pip install --no-cache-dir "setuptools==83.0.0" "wheel==0.45.1" \
+    python3 -m pip install --no-cache-dir "setuptools==84.1.0" "wheel==0.46.2" \
         numpy tqdm pillow astunparse scipy \
-        pytest==7.4.4 pytest-timeout==2.3.1 pytest-xdist==3.6.1 PyYAML==6.0.2
+        pytest==9.0.3 pytest-timeout==2.3.1 pytest-xdist==3.6.1 PyYAML==6.0.2
 # scipy: only a couple of test files actually exercise it at runtime, but
 # tests/structure/test_opinfo_dtype_declaration.py imports it at COLLECTION
 # time -- pytest's own strict-config collection of the whole tests/structure/

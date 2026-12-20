@@ -229,7 +229,7 @@ def test_openmmlab_keeps_complete_base_dependencies_and_numpy_one(provision):
 def test_diffusers_uses_the_executed_base_distribution_profile(provision):
     roots = provision.runtime_roots('diffusers')
     assert set(roots) == {'numpy==1.26.4', 'huggingface-hub==0.35.3',
-                          'astunparse==1.6.3', 'pillow==11.0.0', 'tqdm==4.67.1'}
+                          'astunparse==1.6.3', 'pillow==13.0.0', 'tqdm==4.67.1'}
     assert not any(value.startswith(('transformers==', 'peft==', 'accelerate==')) for value in roots)
 
 

@@ -3,8 +3,6 @@
 from __future__ import print_function
 
 import hashlib
-import json
-import math
 import os
 from pathlib import Path
 import shutil
@@ -86,12 +84,13 @@ NOX_JITTOR_ASSETS = NOX_STATE_ROOT / "cache" / "jittor-assets"
 RUFF = "ruff==0.15.22"
 MYPY = "mypy==1.8.0"
 BUILD = "build==1.3.0"
-PYTEST = "pytest==7.4.4"
+PYTEST = "pytest==9.0.3"
 PYTEST_TIMEOUT = "pytest-timeout==2.3.1"
 PYTEST_XDIST = "pytest-xdist==3.6.1"
 SCIPY = "scipy==1.13.1"
-SETUPTOOLS = "setuptools==83.0.0"
-WHEEL = "wheel==0.45.1"
+PILLOW = "pillow==13.0.0"
+SETUPTOOLS = "setuptools==84.1.0"
+WHEEL = "wheel==0.46.2"
 JUPYTEXT = "jupytext==1.17.3"
 NBCLIENT = "nbclient==0.10.2"
 NBFORMAT = "nbformat==5.10.4"
@@ -633,7 +632,7 @@ CPU_GATE_REQUIREMENTS = (
     NBCLIENT,
     NBFORMAT,
     "numpy==1.26.4",
-    "pillow==11.0.0",
+    PILLOW,
     PYTEST,
     PYTEST_TIMEOUT,
     PYTEST_XDIST,
@@ -910,7 +909,7 @@ def _install_docs_wheel(session, root, env):
         WHEEL,
         "astunparse==1.6.3",
         "numpy==1.26.4",
-        "pillow==11.0.0",
+        PILLOW,
         "tqdm==4.67.1",
     )
     source = root / "source"
@@ -1146,7 +1145,7 @@ def structure(session):
         JUPYTEXT,
         NBFORMAT,
         "numpy==1.26.4",
-        "pillow==11.0.0",
+        PILLOW,
         "tqdm==4.67.1",
     )
     session.run("bash", "tools/check_repo_layout.sh", external=True, env=env)
@@ -1209,7 +1208,7 @@ def packaging(session):
         WHEEL,
         "astunparse==1.6.3",
         "numpy==1.26.4",
-        "pillow==11.0.0",
+        PILLOW,
         "tqdm==4.67.1",
     )
 
@@ -1375,7 +1374,7 @@ def tutorials(session):
         str(DOCS_REQUIREMENTS),
         "astunparse==1.6.3",
         "numpy==1.26.4",
-        "pillow==11.0.0",
+        PILLOW,
         PYTEST,
         PYTEST_TIMEOUT,
         MATPLOTLIB,
@@ -1448,7 +1447,7 @@ def _upper_python_compatibility(session, version, session_name, numpy_requiremen
         WHEEL,
         "astunparse==1.6.3",
         numpy_requirement,
-        "pillow==11.0.0",
+        PILLOW,
         "tqdm==4.67.1",
     )
     compile_script = r"""
@@ -1781,7 +1780,7 @@ def ecosystem(session):
         session.error("REAL_TORCH_PYTHON is not an interpreter: %s" % oracle)
     session.install(
         "numpy==1.26.4",
-        "pillow==11.0.0",
+        PILLOW,
         PYTEST,
         PYTEST_TIMEOUT,
         SCIPY,

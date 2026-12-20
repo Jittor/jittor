@@ -45,6 +45,8 @@ with jt.flag_scope(use_cuda=1):
 
 从源码安装时将安装命令末尾的 `.` 换成 `".[tilelang]"`（TileLang 0.1.15，需要 Python 3.10 或更高版本）。编译器依赖 PyTorch，使用独立于 Torch 兼容入口的环境。`out_idx=[]` 表示传入输出缓冲区，形状和类型必须与 `C` 的声明一致。
 
+用 uv 安装时，请单独选择 `tilelang`，不要在同一环境中再选 `cuda12`、`cu124`、`cu126`、`cu128`、`cu129`、`cu13` 或 `cu130`。TileLang 依赖的 PyTorch 对 CUDA 工具包有自己的版本要求。如需测试不同的 CUDA 组合，请分别创建环境。
+
 ```python
 import jittor as jt
 import tilelang
