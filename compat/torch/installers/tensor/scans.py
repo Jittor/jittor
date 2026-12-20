@@ -71,6 +71,9 @@ def cumprod(input, dim=-1, dtype=None, out=None, axis=None, **kwargs):
             # wraparound, and keeps double products in the autograd graph.
             dim %= result.ndim
             width = int(result.shape[dim])
+            if width == 1:
+                # The loop would return the input itself, even under no_grad.
+                result = result.clone()
             stride = 1
             while stride < width:
                 prefix = result.narrow(dim, 0, stride)
