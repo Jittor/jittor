@@ -1886,6 +1886,7 @@ include src/runtime/tensor_placement.cc
 include src/runtime/tensor_placement.h
 include src/runtime/tier0_ops.cc
 include src/runtime/tier0_ops.h
+include src/runtime/torch_cpu_normal.h
 include src/runtime/traversal_epoch.cc
 include src/runtime/traversal_epoch.h
 include src/runtime/traversal_state.h

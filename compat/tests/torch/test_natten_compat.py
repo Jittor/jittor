@@ -42,6 +42,27 @@ def test_natten_na2d_parity_dilation_and_different_dv(device):
     np.testing.assert_allclose(lse.cpu().numpy(), ref_lse.cpu().numpy(), rtol=1e-4, atol=1e-4)
 
 
+@pytest.mark.parametrize("height,width", [(10, 15), (11, 16)])
+def test_cuda_dilated_attention_preserves_head_and_residue_order(height, width):
+    import natten
+    from natten.functional import _na_reference
+
+    require_accelerator("cuda")
+    rng = np.random.default_rng(932)
+    with jt.flag_scope(use_cuda=1, backend_fallback="error"), torch.no_grad():
+        q, k, v = [
+            torch.tensor(rng.standard_normal((2, height, width, 3, channels)).astype("float32"),
+                         device="cuda")
+            for channels in (64, 64, 256)
+        ]
+        result = natten.na2d(q, k, v, kernel_size=(3, 3), dilation=(2, 3), return_lse=True)
+        expected = _na_reference(q, k, v, 2, (3, 3), (1, 1), (2, 3), (False, False),
+                                 64 ** -0.5, return_lse=True)
+        for actual, reference in zip(result, expected):
+            np.testing.assert_allclose(actual.cpu().numpy(), reference.cpu().numpy(),
+                                       rtol=1e-4, atol=1e-5)
+
+
 def test_natten_na1d_na3d_causal_and_modules(device):
     import natten
     from natten.functional import _na_reference

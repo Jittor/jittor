@@ -1915,7 +1915,10 @@ def _var_numpy(self, *, force=False):
         inputs = src._inputs()
         if len(inputs) == 1:
             orig = inputs[0]
-            if tuple(orig.shape) == tuple(src.shape) and orig.dtype == src.dtype:
+            # A strided source needs packing. Let the pending host copy do
+            # that in bulk instead of indexing each element in the converter.
+            if (orig._storage_is_contiguous() and tuple(orig.shape) == tuple(src.shape)
+                    and orig.dtype == src.dtype):
                 src = orig
     if force:
         src = src.detach()

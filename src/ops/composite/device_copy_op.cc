@@ -6,6 +6,7 @@
 #include "core/var.h"
 #include "mem/allocator.h"
 #include "ops/composite/device_copy_op.h"
+#include "ops/composite/contiguous_op.h"
 #include "ops/op_register.h"
 #include "runtime/device.h"
 #include "runtime/backend.h"
@@ -107,20 +108,7 @@ static void copy_to_host(void* out, Var* x, Device source) {
     }
     Allocation span(cpu_allocator, x->storage_span_bytes());
     backend_copy(span.ptr, {}, x->mem_ptr, source, x->storage_span_bytes());
-    const int n = x->shape.size();
-    const int64 dsize = x->dsize();
-    vector<int64> index(n, 0);
-    const char* from = (const char*)span.ptr;
-    char* to = (char*)out;
-    int64 offset = 0;
-    for (int64 i=0; i<x->num; ++i) {
-        std::memcpy(to + i*dsize, from + offset*dsize, dsize);
-        for (int d=n-1; d>=0; --d) {
-            if (++index[d] < x->shape[d]) { offset += x->storage_stride(d); break; }
-            offset -= (x->shape[d]-1) * x->storage_stride(d);
-            index[d] = 0;
-        }
-    }
+    pack_strided_cpu(x, span.ptr, out);
 }
 
 void DeviceCopyOp::run() {
