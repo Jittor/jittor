@@ -1,84 +1,36 @@
-# Contributing and documentation workflow
+# Contributing code and documentation
 
-[Section contents](index.en.md) · [中文](contributing.md)
+[Contents](index.en.md) · [中文](contributing.md)
 
-**The authoritative document for the contribution process is
-[`CONTRIBUTING.en.md`](https://github.com/Jittor/jittor/blob/master/CONTRIBUTING.en.md) at the repository root**:
-the development environment, repository structure, code style, test tiers, nox gates, and pull request
-requirements are all written there, and this page does not duplicate them. For the code of conduct see
-[`CODE_OF_CONDUCT.en.md`](https://github.com/Jittor/jittor/blob/master/CODE_OF_CONDUCT.en.md), and for roles and
-decision rules see
-[Governance rules](../project/community/governance.en.md).
+Start with the [contribution guide](https://github.com/Jittor/jittor/blob/master/CONTRIBUTING.md) and [code of conduct](https://github.com/Jittor/jittor/blob/master/CODE_OF_CONDUCT.md). For a behavior change, provide a small reproducer with inputs, expected and actual results and the environment.
 
-This page fills in just one thing the root guide does not expand on: **how the documentation itself is changed,
-built, and checked.**
+## Changing code
 
-Write section navigation as ordinary Markdown links so pages remain readable on GitHub. Put site-only `toctree` directives inside HTML comments beginning with `<!-- sphinx-only` and ending with `-->`; `conf.py` expands them during the site build, while GitHub keeps them hidden. Do not publish navigation options as visible code blocks.
+1. Use the [architecture diagram](architecture-overview.en.md) to find the implementation. Distinguish shared computation from frontend differences.
+2. Add a regression for the failing case before fixing it. Check values, dtype, gradients and placement.
+3. Choose a [test scope](testing/test-system.en.md) and report results and untested platforms in the pull request.
 
-## Rules for the documentation tree
+## Changing docs
 
-The Chinese MyST Markdown under `docs/` is the default Sphinx source. Every page also has
-an English page in the same directory (`X.en.md`), and every index comes in a pair
-(`index.md` / `index.en.md`). The root uses `README.md` (Chinese) and `README.en.md`
-(English). A change to one side must be mirrored in the other; do not add a second,
-language-copied documentation tree.
+Pair each Chinese page with an adjacent `.en.md` translation. Keep relative links and hidden navigation in the same language. Describe the task, give a self-contained example and explain how to check the result.
 
-Each page belongs to exactly one section: usage guides [`guides/`](../guides/index.en.md), mechanism notes
-[`notes/`](../notes/index.en.md), Torch compatibility [`compatibility/`](../compatibility/index.en.md), development
-documentation [`development/`](index.en.md), research proposals [`research/`](../project/research/index.en.md),
-release notes
-[`releases/`](../project/releases/index.en.md). A new page must enter its section's toctree, or the site has no entry for
-it (the structure gate reports orphan pages).
+Maintain API descriptions in `docs/api/descriptions.tsv`. Aliases can share a row. Use qualified names such as `torch.argmax` when return values differ. `apilist` inspects installed signatures. `autopublicmodule` also preserves stable links from `inventory.json`. Check both frontends in separate processes.
 
-Task status and handoffs are recorded in GitHub issues and PRs, **not in a board maintained in the repository**;
-PR descriptions carry validation evidence. Execution records also belong in GitHub issues/PRs,
-not dated documents or result trees under docs. Record status, corresponding commit, validation scope,
-maintainer, and review conditions; the format and required metadata are in
-[NPU defect and performance record templates](testing/npu-validation-templates.en.md).
-
-Two ways to write links: use relative paths between documents, and
-`https://github.com/Jittor/jittor/blob/master/<path>` for repository files outside `docs/`. Both are checked,
-and **a relative path must not escape `docs/`** -- the Sphinx build does not include files outside `docs/`,
-so such a link is broken on the site.
-
-## Local build
+Run the following checks at the repository root. For full builds use the docs environment in the contribution guide, with both packages installed. Check navigation, search, translations and API anchors.
 
 ```bash
-python -m pip install -r requirements/dev-tools.txt
-python -m nox -s docs
-python -m nox -s docs_links
-python -m nox -s tutorials
+python tools/docs/check_links.py
+python tools/docs/check_governance.py
 ```
 
-`docs` first builds the current working tree into a wheel, installs that wheel in an isolated nox environment
-before building the documentation, and refuses autodoc imports from the source tree -- so the documentation
-reflects the **distribution's** real public interface, not whatever happens to be importable from the source
-tree.
+## Publishing a tutorial or an API reference
 
-HTML, doctrees, and generated notebooks are always written under `$JITTOR_LAB_ROOT/_state`, never into the
-working tree.
+Keep executable cells in `examples/notebooks/<topic>.md`. Refer to them in `<topic>.en.md` with a separate `<!-- cell:1 -->` line for each cell in order, including optional ones. Use a relative Markdown link to another lesson in the same language. Register both page entries in `docs/tutorials` and their index, plus the course in the examples README. Sphinx generates both language pages and downloads. Run each lesson from a clean kernel. Check optional device and network steps separately.
 
-## Checks
+For a detailed reference add both languages under `docs/api/reference`. Start with the fully qualified name as the H1, include a signature and a standalone `<!-- implementation -->` marker, then a Parameters table in signature order. Link it from the owning module and its toctree. Builds compare the table with the installed package and locate the implementation, binding or type declaration. A reference to a declaration alone does not identify a kernel.
 
-| Session | Purpose |
-| --- | --- |
-| `docs` | Strict build (`-W -n`, warnings are errors), plus validation that API anchors match `docs/api/inventory.json` |
-| `docs_links` | Offline validation of in-repo links, images, MyST roles, and toctrees |
-| `tutorials` | Generates notebooks and runs the offline CPU tutorial smoke set |
+## Check the published CUDA examples
 
-`docs_links` is a deterministic offline check on PRs; it only covers in-repo links and does not crawl external
-URLs.
+The default tutorial downloads run offline on CPU. For cells marked only `cuda` and `skip-execution`, the site also creates a CUDA edition. This edition runs the common setup and those GPU cells, leaving network and interactive extensions as reading cells. Make the accelerator step check its result and actual placement. Use a clean kernel to run the notebook from the beginning.
 
-## External references
-
-The strict build resolves cross-references using the official intersphinx inventories for Python, NumPy, and
-PyTorch. Documentation CI is allowed to reach these three sources, with timeouts; when an inventory is
-unavailable the build is treated as failed rather than let through in a degraded state.
-**In an offline environment the three inventories cannot be fetched, so several `ref.class` warnings appear**;
-those are not documentation defects.
-
-## About translation
-
-The default source language is Chinese, and English pages are maintained beside the Chinese
-pages (`X.en.md`). The previous gettext catalogs (`docs/locales/zh_CN`) are retired; English
-pages are no longer carried by `.po` directories.
+On a machine with NVIDIA drivers, the CUDA toolkit and the installed packages, add `--run-cuda` to `tools/docs/check_build.py` when checking your own HTML build. The checker compares both language editions with the original code cells, then executes one copy of each verified CUDA script in a separate process and temporary directory. Failure to compile or missing hardware should fail the run. For documentation changes, also check the offline version on a CPU-only installation.

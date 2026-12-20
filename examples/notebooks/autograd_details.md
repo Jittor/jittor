@@ -146,7 +146,8 @@ loss = nn.mse_loss(model(data), target)
 
 try:
     model.weight.opt_grad(optimizer)
-except KeyError as exc:
+except RuntimeError as exc:
+    assert "not managed by this optimizer" in str(exc)
     print("backward 之前取梯度:", repr(exc), " <- 还没算呢")
 
 optimizer.backward(loss)                   # 求梯度，存进优化器
@@ -185,7 +186,7 @@ print("zero_grad 之后:", after.ravel(), " 回到单次:", np.allclose(after, o
 这段代码里 `zero_grad()` 出现在三个地方，正说明一件事：**缓冲区不清，梯度就一直累加**。
 
 这正是 [模型定义与训练](example.md) 里 `optimizer.step(loss)` 不需要手动清零的原因：它在
-`post_step` 里替你清了。而**自己拆开写 `backward` + `step` 时，必须自己调 `zero_grad()`**。
+`post_step` 里替你清了。分开写 `backward` 和 `step()` 时，普通原生 SGD 同样会在更新后清零。若要放弃已有梯度而不更新参数，则主动调用 `zero_grad()`。
 
 累加这个性质有个正经用途：**梯度累积**。显存装不下大 batch 时，可以分几个小批分别
 `backward`，累加完再更新一次：
@@ -246,7 +247,7 @@ print("只观察  ds/dr =", jt.grad(s.sum(), r).numpy(), " 钩子看到:", seen)
   或者整段是不是在 `no_grad()` 里。
 - 导完还要再用这张图吗？不用就传 `retain_graph=False`，别白白留着中间结果。
 - 取参数梯度用 `p.opt_grad(optimizer)`，`p.grad` 不存在；而且要在 `backward` 之后取。
-- 自己拆开写循环时调用 `zero_grad()` 了吗？`backward` 是累加的。
+- 同一次更新前的多次 `backward` 会累加，是否需要保留这些梯度？
 - 做梯度累积时除以份数了吗？
 - 想量训练速度和显存，见 [性能与显存](profiler.md)；想存下训练状态，见
   [检查点与断点续训](checkpointing.md)；想弄清"算子在什么时候才真的执行"，

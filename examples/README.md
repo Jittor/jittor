@@ -56,7 +56,7 @@ python -m jupytext --to ipynb \
 
 # 生成全部
 cp -R examples/notebooks/. "$STATE/"
-find "$STATE" -type f -name '*.md' ! -name README.md -print0 \
+find "$STATE" -type f -name '*.md' ! -name README.md ! -name '*.en.md' -print0 \
   | xargs -0 -n1 python -m jupytext --to ipynb
 ```
 

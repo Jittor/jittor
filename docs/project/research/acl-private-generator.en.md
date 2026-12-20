@@ -110,11 +110,8 @@ compares small default/explicit draws and records whether offset methods exist.
 The operator must arrange device admission and isolated caches first. This tool
 does not authorize resource use or build a Core.
 
-```bash
-# Complete resource admission and use a Core matching the selected framework.
-JT_BACKEND=acl JITTOR_NO_BUILD=1 python tools/probes/acl/private_generator_repro.py \
-  --run --ordinal "$ACL_USER_ORDINAL"
-```
+The reproducer is `tools/probes/acl/private_generator_repro.py`. Use the scheduler-assigned logical ordinal on a host configured with CANN and a visible NPU.
+
 
 The input API spelling is logical `cuda:<user ordinal>`; Jittor-owned Torch and
 actual backend 2 must establish ACL ownership. It does not mean CUDA hardware.

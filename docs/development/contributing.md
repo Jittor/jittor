@@ -1,74 +1,36 @@
-# 贡献与文档工作流
+# 怎样贡献代码和文档
 
-[本栏目目录](index.md) · [English](contributing.en.md)
+[返回目录](index.md) · [English](contributing.en.md)
 
-**贡献流程的权威文档是仓库根目录的
-[`CONTRIBUTING.md`](https://github.com/Jittor/jittor/blob/master/CONTRIBUTING.md)**：
-开发环境、仓库结构、代码风格、测试分层、nox 门禁和合并请求要求都写在那里，本页不复制
-一份。行为准则见
-[`CODE_OF_CONDUCT.md`](https://github.com/Jittor/jittor/blob/master/CODE_OF_CONDUCT.md)，
-角色与决策规则见
-[治理规则](../project/community/governance.md)。
+开始前阅读[贡献指南](https://github.com/Jittor/jittor/blob/master/CONTRIBUTING.md)和[行为准则](https://github.com/Jittor/jittor/blob/master/CODE_OF_CONDUCT.md)。遇到行为问题，先准备一个只依赖必要软件包的小例子，说明输入、预期、实际结果和运行环境。
 
-本页只补一件根目录指南没有展开的事：**文档本身怎么改、怎么构建、怎么检查。**
+## 修改源码
 
-栏目导航先写普通 Markdown 链接，保证 GitHub 上可以直接阅读。仅供建站的 `toctree` 指令放在以 `<!-- sphinx-only` 开头、以 `-->` 结尾的 HTML 注释中；构建时由 `conf.py` 展开，GitHub 阅读时保持隐藏。不要把目录参数作为可见代码块发布。
+1. 按[架构图](architecture-overview.md)找到负责这项行为的模块。确定是通用计算问题还是前端接口差异。
+2. 为原来的失败情况添加回归测试，再改实现。核对结果、类型、梯度和设备。
+3. 按[测试体系](testing/test-system.md)选择范围。提交变更时附上测试结果和未覆盖的平台。
 
-## 文档树的规矩
+## 修改文档
 
-`docs/` 下的中文 MyST Markdown 是 Sphinx 的默认文档源；每篇文档另有同目录英文页
-`X.en.md`，索引为 `index.md` / `index.en.md`。根目录使用 `README.md`（中文）与
-`README.en.md`（英文）。修改一侧时必须同步另一侧；不要新增按语言复制的第二棵文档树。
+中文页与同目录下的 `.en.md` 英文页配对。导航使用同语言相对链接，新页面也要加入对应语言的隐藏目录。先写用户要完成的任务，再给出可独立运行的代码和判断结果的方法。
 
-每一页只属于一个栏目：使用指南 [`guides/`](../guides/index.md)、机制说明
-[`notes/`](../notes/index.md)、Torch 兼容 [`compatibility/`](../compatibility/index.md)、
-开发文档 [`development/`](index.md)、研究提案
-[`research/`](../project/research/index.md)、发布说明
-[`releases/`](../project/releases/index.md)。新增页面必须进对应栏目的 toctree，否则站点里没有
-入口（结构门禁会报孤立页面）。
+API 说明维护在 `docs/api/descriptions.tsv`。同义名称可以共用一行。若返回值不同，请写全限定名，例如 `torch.argmax`。`apilist` 通过已安装的包查找签名，`autopublicmodule` 还保留 `inventory.json` 中的稳定链接。新增入口应在两种前端的独立环境中核对。
 
-任务状态与交接记在 GitHub issue 与 PR 中，**不在仓库里维护看板**；PR 描述携带验证证据。
-执行记录也写入 GitHub issue/PR，不在 docs 建日期报告或结果树。每次验证写明状态、对应提交、验证范围、
-维护者和复查条件，格式与必填元数据见
-[NPU 缺陷与性能记录模板](testing/npu-validation-templates.md)。
-
-链接的两种写法：文档之间用相对路径，指向 `docs/` 之外的仓库文件用
-`https://github.com/Jittor/jittor/blob/master/<路径>`。两种都会被检查，**相对路径不能
-跨出 `docs/`**——Sphinx 构建不收录 `docs/` 之外的文件，那样的链接在站点上是坏的。
-
-## 本地构建
+下面的检查从仓库根目录运行。完整构建使用贡献指南中的 docs 环境，安装核心和兼容层后构建两种语言。检查侧栏、搜索、翻译链接和函数锚点。
 
 ```bash
-python -m pip install -r requirements/dev-tools.txt
-python -m nox -s docs
-python -m nox -s docs_links
-python -m nox -s tutorials
+python tools/docs/check_links.py
+python tools/docs/check_governance.py
 ```
 
-`docs` 会先把当前工作树构建成 wheel，在隔离的 nox 环境中安装该 wheel 再构建文档，
-并拒绝 autodoc 从源码树导入——这样文档反映的是**发行物**的真实公开接口，而不是
-源码树里恰好能 import 到的东西。
+## 增加教程或 API 详情页
 
-HTML、doctree 和生成的 notebook 一律写在 `$JITTOR_LAB_ROOT/_state` 之下，不落进
-工作树。
+把可执行单元放在 `examples/notebooks/<主题>.md`。在对应的 `.en.md` 里单独用一行 `<!-- cell:1 -->` 引用第一个代码单元，依次引用全部单元，包括选做部分。课程之间使用同语言的相对链接。在 `docs/tutorials` 添加两种语言的入口页、在目录里登记，并更新示例目录。Sphinx 构建网页和下载文件。每课在空白内核中从头运行，设备和联网步骤分别验证。
 
-## 检查项
+详细参考页放在 `docs/api/reference` 下。一级标题写完整限定名，依次给出签名、单独一行 `<!-- implementation -->` 标记和按签名排列的参数表。模块页正文和目录都要能找到它。构建会核对参数表并链接到已安装版本对应的实现、绑定或类型声明。类型声明只能帮助理解调用方式，不代表算子实现。
 
-| 会话 | 作用 |
-| --- | --- |
-| `docs` | 严格构建（`-W -n`，警告即错误），并校验 API 锚点与 `docs/api/inventory.json` 一致 |
-| `docs_links` | 离线校验仓库内部链接、图片、MyST 角色与 toctree |
-| `tutorials` | 生成 notebook 并执行离线 CPU 冒烟教程 |
+## 验证 CUDA 版下载文件
 
-`docs_links` 是 PR 上确定性的离线检查，只管仓库内部链接；它不去爬外部 URL。
+默认下载版可以在 CPU 上离线运行。仅带 `cuda` 和 `skip-execution` 两个标签的单元还会进入 CUDA 版。该版本会运行基础步骤和这些 GPU 练习，联网与交互扩展仍作为阅读单元。设备练习应断言结果和实际存储位置。下载 Notebook 后，在新内核中从头执行。
 
-## 外部引用
-
-严格构建会用 Python、NumPy 和 PyTorch 的官方 intersphinx 清单解析交叉引用。
-文档 CI 允许访问这三个来源，设有超时；清单不可用时按构建失败处理，不会降级放行。
-**离线环境里这三份清单取不到，因此会多出若干 `ref.class` 警告**，那不是文档缺陷。
-
-## 关于翻译
-
-文档的默认源语言是中文，英文页与中文页在同目录成对维护（`X.en.md`）。此前的 gettext
-翻译目录（`docs/locales/zh_CN`）已退役；不再用 `.po` 目录承载英文版。
+在装有 NVIDIA 驱动、CUDA 工具链及项目依赖的机器上，用 `tools/docs/check_build.py` 检查本次生成的 HTML 时增加 `--run-cuda`。检查器会对照原始代码单元核验两个语言版本，然后将每课同一份 CUDA 脚本放在独立的临时目录和进程中运行一次。无法编译或缺少设备时应报告失败。修改教程时还要在纯 CPU 环境复验离线版本。

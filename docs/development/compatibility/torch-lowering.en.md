@@ -76,13 +76,7 @@ of `PyjtVarHolder`, falling back to native `Var` by default.
 The Python side wraps it in a scope (`tensor_frontend()` in
 `compat/torch/frontend.py`), setting four things at once on entry:
 
-```python
-token = backend.core._set_tensor_frontend_type(tensor_type)   # returned type
-precision_token = backend.core._set_float32_precision(...)     # float32 precision policy
-placement_token = backend.core._set_tensor_placement(...)      # device at construction
-with backend.autograd.policy_scope(backend.autograd.EXPLICIT_REQUIRES_GRAD):
-    yield
-```
+On entry save the result type, FP32 precision, device placement and explicit gradient policy. Restore them in reverse order on exit, including in nested calls.
 
 Each is `reset` individually in `finally`. This design brings three things:
 
@@ -110,11 +104,7 @@ Each name corresponds to a stable `NativeOperation` object (with
 implementation is taken from the installation context and executed inside the
 `tensor_frontend()` scope:
 
-```python
-implementation = context.state["native_torch_operations"][self._operation_key]
-with tensor_frontend(context.state["Var"], device=device):
-    return implementation(*args, **kwargs)
-```
+The delegate looks up its operation key in `native_torch_operations` and forwards arguments and results within the target device’s `tensor_frontend` scope.
 
 The delegation table is written into `context.state` by
 `api_delegates.bind_delegates()`; it is an **immutable** `MappingProxyType`, and

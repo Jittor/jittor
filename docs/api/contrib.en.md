@@ -1,18 +1,23 @@
-# Contrib API
+# jittor.contrib
 
-[Section contents](index.en.md) · [中文](contrib.md)
+[Contents](index.en.md) · [中文](contrib.md)
 
-`jittor.contrib` collects community-contributed algorithms and composition tools,
-including connected-component labeling. Its stability is weaker than the core
-API.
-
-Select a utility by its input contract. For basic tensor operations, consult the core API first.
+Indexing, pooling and compatibility helpers.
 
 :::{autopublicmodule} jittor.contrib
 :::
 
-## Related pages
+## jittor.misc
 
-- [Core API](core.en.md)
-- [Dataset API](dataset.en.md)
-- [Quickstart](../getting-started/quickstart.en.md)
+:::{apilist} jittor.misc
+:::
+
+## jittor.pool
+
+:::{apilist} jittor.pool
+:::
+
+## jittor.serialization
+
+:::{apilist} jittor.serialization
+:::

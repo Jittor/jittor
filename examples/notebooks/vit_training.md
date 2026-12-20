@@ -108,7 +108,7 @@ class PatchEmbedding(nn.Module):
         if learned_pos:
             self.positions = jt.randn((1, self.patches + 1, width)) * 0.02
         else:
-            self.positions = sinusoidal(self.patches + 1, width)
+            self.positions = sinusoidal(self.patches + 1, width).stop_grad()
 
     def execute(self, images):
         x = self.project(images)
