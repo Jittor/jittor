@@ -70,3 +70,22 @@ def test_output_requires_both_languages_and_the_corresponding_text(tmp_path):
     assert not check(tmp_path, api)
     translated.write_text(markup.format('Result.') * 2, encoding='utf-8')
     assert check(tmp_path, api)
+
+
+@pytest.mark.parametrize('declaration, bound, expected', [
+    ('void gc_all()', False, '()'),
+    ('void sync_all(bool device_sync=false)', False, '(device_sync=False)'),
+    ('VarHolder* mapped_softmax(VarHolder* x, int dim=-1)', False, '(x, dim=-1)'),
+    ('VarHolder* mapped_softmax(VarHolder* x, int dim=-1)', True, '(dim=-1)'),
+    ('PyObject* dlpack(PyObject* stream=nullptr)', True, '(stream=None)'),
+    ('vector<Maybe<VarHolder>> _grad_optional(\n    VarHolder* loss,\n'
+     '    const vector<VarHolder*>& targets, bool retain_graph=true\n)',
+     False, '(loss, targets, retain_graph=True)'),
+    ('void f(int axis=DEFAULT_AXIS)', False, None),
+    ('void f(int x)\nDeclaration:\nvoid f()', False, None),
+    ('void f(int class)', False, None),
+    ('void f(int count=make_count())', False, None),
+])
+def test_single_pyjt_declaration(declaration, bound, expected):
+    parse = runpy.run_path(str(_DOCS / '_api_catalog.py'))['_declaration_signature']
+    assert parse('Document:\nExample text\nDeclaration:\n' + declaration, bound=bound) == expected

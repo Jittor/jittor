@@ -1,5 +1,6 @@
 """Inspect the installed wheel in one frontend per process, never in the builder."""
 
+import ast
 import functools
 import importlib
 import inspect
@@ -41,11 +42,51 @@ def _binding_for(module, key, value, var_type, bindings):
     return '', None
 
 
+def _declaration_signature(doc, *, bound):
+    """Recover a single PyJT signature from the installed binding's declaration."""
+    if not doc or doc.count('Declaration:') != 1:
+        return None
+    declaration = doc.split('Declaration:', 1)[1].strip()
+    match = re.fullmatch(r'[\w:<>&*\s]+\((.*)\)', declaration, re.S)
+    if not match:
+        return None
+    params = []
+    defaults = {'true': 'True', 'false': 'False', 'nullptr': 'None'}
+    for index, field in enumerate(match[1].split(',') if match[1].strip() else []):
+        decl, sep, default = field.strip().partition('=')
+        part = re.fullmatch(r'([\w:<>&* ]+)\s+(\w+)', decl.strip())
+        if not part:
+            return None
+        typ, name = part.groups()
+        # Generated functional wrappers take the receiver as the first Var.
+        # Real member functions (e.g. dlpack) already omit it.
+        if bound and index == 0 and typ.strip() == 'VarHolder*':
+            continue
+        if sep:
+            value = defaults.get(default.strip(), default.strip())
+            if value not in defaults.values() and not re.fullmatch(r'-?\d+(?:\.\d+)?(?:e[+-]?\d+)?', value):
+                return None
+            name += '=' + value
+        params.append(name)
+    signature = '(' + ', '.join(params) + ')'
+    try:
+        ast.parse('def f' + signature + ': pass')
+    except SyntaxError:
+        return None
+    return signature
+
+
 def _signature(value, fallback):
     try:
         signature = str(inspect.signature(value))
     except (ValueError, TypeError):
-        return fallback or '(...)'
+        if fallback:
+            return fallback
+        if inspect.isbuiltin(value) or inspect.ismethoddescriptor(value):
+            signature = _declaration_signature(value.__doc__, bound=inspect.ismethoddescriptor(value))
+            if signature:
+                return signature
+        return '(...)'
     return re.sub(r'<(?:function |class )?([^<> ]+)(?: at 0x[\da-f]+)?>', r'\1', signature)
 
 
