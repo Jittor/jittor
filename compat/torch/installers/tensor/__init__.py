@@ -258,8 +258,8 @@ from .reductions import min
 _VARIANCE_FIDELITY_DETAIL = (
     "matches Torch's unbiased default (correction=1), the correction, "
     "unbiased, keepdim and axis keywords, and a tuple of dims for supported "
-    "real tensors, with std derived from var so it carries none of Jittor's "
-    "1e-6 floor; the summation order is the backend's, so CPU and CUDA agree "
+    "real tensors, with no variance floor for std. The summation order is "
+    "the backend's, so CPU and CUDA agree "
     "only to float32 rounding (about 1.3e-07 relative over 512 elements, with "
     "the parallel reduction the more accurate of the two), while out, device, "
     "layout, and named-dimension semantics are not implemented"

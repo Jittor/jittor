@@ -20,6 +20,20 @@ def _sqrt_norm(total):
     return jt.ternary(zero, jt.zeros_like(total).stop_grad(), jt.sqrt(safe))
 
 
+class _ZeroOrderNorm(jt.Function):
+    def execute(self, input, dim, keepdim):
+        return jt.linalg.vector_norm(input, ord=0, dim=dim, keepdim=keepdim).start_grad()
+
+    def grad(self, grad_output):
+        return None, None, None
+
+
+def _zero_order_norm(input, dim, keepdim):
+    if not jt.flags.no_grad and input.requires_grad:
+        return _ZeroOrderNorm.apply(input, dim, keepdim)
+    return jt.linalg.vector_norm(input, ord=0, dim=dim, keepdim=keepdim)
+
+
 def _torch_norm_impl(input, p="fro", dim=None, keepdim=False, dtype=None):
     # torch.norm / Tensor.norm with torch semantics:
     #   * dim=None  -> reduce over ALL dims to a 0-dim scalar (the key fix);
@@ -42,6 +56,8 @@ def _torch_norm_impl(input, p="fro", dim=None, keepdim=False, dtype=None):
         result = jt.linalg._try_vector_norm(input, pv, dim, keepdim)
         if result is not None:
             return result
+    elif pv == 0.0 and not isinstance(dim, (tuple, list)):
+        return _zero_order_norm(input, dim, keepdim)
     if dim is None:
         # full reduction over a flattened view -> 0-dim scalar
         x = input.reshape(-1)
@@ -58,35 +74,24 @@ def _torch_norm_impl(input, p="fro", dim=None, keepdim=False, dtype=None):
         else:
             r = (x.abs() ** pv).sum() ** (1.0 / pv)
         return r.reshape((1,) * input.ndim) if (keepdim and input.ndim > 0) else r
-    # Native value reductions accept all axes at once. Combining real L2
-    # reductions also keeps negative axes relative to the original rank.
     if isinstance(dim, (tuple, list)):
-        if pv == float("inf"):
-            r = input.abs()
-            for d in sorted(dim, reverse=True):
-                r = r.max(dim=d, keepdims=keepdim)
-            return r
-        if pv == 1.0:
-            r = input.abs()
-            for d in sorted(dim, reverse=True):
-                r = r.sum(dim=d, keepdims=keepdim)
-            return r
+        # Resolve negative axes against the original rank before reducing.
+        if all(isinstance(axis, int) for axis in dim):
+            rank = max(input.ndim, 1)
+            axes = set()
+            for axis in dim:
+                if not -rank <= axis < rank:
+                    raise IndexError("norm: dimension out of range")
+                axes.add(axis % rank)
+            if len(axes) != len(dim):
+                raise RuntimeError("norm: a dimension appears multiple times in dim")
         if pv == 2.0:
-            if _jittor_dtype_name(input.dtype) in ("float32", "float64"):
-                if all(isinstance(axis, int) for axis in dim):
-                    axes = tuple(axis if axis >= 0 else axis + input.ndim for axis in dim)
-                    if (all(0 <= axis < input.ndim for axis in axes)
-                            and len(set(axes)) != len(axes)):
-                        raise RuntimeError("norm: a dimension appears multiple times in dim")
-                return _sqrt_norm(input.sqr().sum(dim=tuple(dim), keepdims=keepdim))
-            r = input.sqr()
-            for d in sorted(dim, reverse=True):
-                r = r.sum(dim=d, keepdims=keepdim)
-            return _sqrt_norm(r)
-        r = input.abs() ** pv
-        for d in sorted(dim, reverse=True):
-            r = r.sum(dim=d, keepdims=keepdim)
-        return r ** (1.0 / pv)
+            return _sqrt_norm(input.sqr().sum(dim=tuple(dim), keepdims=keepdim))
+        if input.ndim == 0:
+            dim = None
+        if pv == 0.0:
+            return _zero_order_norm(input, dim, keepdim)
+        return jt.linalg.vector_norm(input, ord=pv, dim=dim, keepdim=keepdim)
     if pv == float("inf"):
         return input.abs().max(dim=dim, keepdims=keepdim)
     if pv == float("-inf"):

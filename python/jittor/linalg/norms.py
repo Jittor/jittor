@@ -189,18 +189,17 @@ def vector_norm(x, ord=2, dim=None, keepdim=False):
     :param x: input tensor.
     :param ord: vector order, see above. Default ``2``.
     :param dim (int | tuple[int] | None): axis/axes to reduce; ``None`` flattens.
-    :param keepdim (bool): keep reduced dims as size-1 (ignored when ``dim`` is
-        ``None`` and the whole tensor is flattened).
+    :param keepdim (bool): keep each reduced axis as size 1, including all
+        input axes when ``dim`` is ``None``.
     :return: the requested vector norm.
     """
-    import math
-    if dim is None:
+    if isinstance(dim, int):
+        dims = [dim]
+    elif dim is None or (isinstance(dim, (tuple, list)) and not dim):
         flat = x.reshape([-1])
         ax = 0
         out = _vector_norm_reduce(flat, ord, ax)
         return out.reshape((1,) * x.ndim) if (keepdim and x.ndim > 0) else out
-    if isinstance(dim, int):
-        dims = [dim]
     else:
         dims = list(dim)
     return _vector_norm_reduce(x, ord, dims, keepdim=keepdim)
@@ -235,12 +234,13 @@ def _vector_norm_reduce(x, ord, dims, keepdim=False):
     elif ord == 1:
         res = absx.sum(dims=ax) if isinstance(ax, list) else absx.sum(dim=ax)
     elif ord == 0:
-        nz = (x != 0).float32()
+        # Count in the real norm dtype, retaining float32 for integer inputs.
+        nz = (x != 0).cast(absx.dtype if absx.dtype.is_float() else "float32")
         res = nz.sum(dims=ax) if isinstance(ax, list) else nz.sum(dim=ax)
-    elif ord in (math.inf, float('inf')):
-        res = _reduce_axes(absx, ax, reduce='max')
-    elif ord in (-math.inf, float('-inf')):
-        res = _reduce_axes(absx, ax, reduce='min')
+    elif ord == math.inf:
+        return _native_ops.reduce_maximum(absx, ax, keepdims=keepdim)
+    elif ord == -math.inf:
+        return _native_ops.reduce_minimum(absx, ax, keepdims=keepdim)
     else:
         p = float(ord)
         powed = absx ** p
@@ -250,18 +250,6 @@ def _vector_norm_reduce(x, ord, dims, keepdim=False):
         for a in sorted(a % len(x.shape) for a in ax):
             res = res.unsqueeze(a)
     return res
-
-
-def _reduce_axes(x, ax, reduce='max'):
-    # max/min over possibly several axes (jittor reduces one axis at a time
-    # for the index-returning variants, but the value reductions accept lists).
-    if isinstance(ax, int):
-        ax = [ax]
-    # reduce from the highest axis down so earlier indices stay valid
-    out = x
-    for a in sorted((a % len(x.shape) for a in ax), reverse=True):
-        out = _native_ops.reduce_maximum(out, a) if reduce == 'max' else _native_ops.reduce_minimum(out, a)
-    return out
 
 
 def norm(x, ord=None, dim=None, keepdim=False):

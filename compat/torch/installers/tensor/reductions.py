@@ -323,8 +323,8 @@ def std(input, dim=None, unbiased=None, keepdim=False, keepdims=None,
         correction=None, axis=None, **kwargs):
     """Return Torch's standard deviation, derived from ``var``.
 
-    jittor's native std is hardcoded unbiased AND floors at
-    ``maximum(1e-6)``, which torch does not, so take the zero-safe square root here.
+    Apply Torch's configurable correction in ``var`` and share the native
+    zero-gradient convention at zero variance.
     """
     from importlib import import_module as _import_module
     from jittor._core.var import _std_sqrt
