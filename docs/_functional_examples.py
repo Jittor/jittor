@@ -178,9 +178,9 @@ for _name, _note, _expected, _native_args, _axis in (
 _add("softmin", ("等价于对负分数取 softmax。常用于将距离转换为权重，距离越小权重越大。",
                  "Softmax of the negated scores. For distances, a smaller value gets a larger weight."),
      {"input": _DATA}, [[0.5, 0.5], [0.731058579, 0.268941421]],
-     {"input": SCORES, "dim": AXIS, "_stacklevel": STACK,
-      "dtype": ("当前版本未应用此参数。请先把输入转成需要的浮点类型。",
-                "This version ignores dtype. Convert the input to the intended floating dtype first.")},
+     {"input": SCORES, "dim": AUTO_AXIS,
+      "_stacklevel": ("控制省略 dim 时警告指向的调用层级。", "Control where the warning points when dim is omitted."),
+      "dtype": DTYPE},
      options={"dim": -1}, modules=TORCH)
 
 _add("normalize", ("每个向量除以它的 p 范数与 eps 中的较大值。默认按欧氏长度归一化。",
