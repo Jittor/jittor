@@ -12,8 +12,8 @@
 import math
 from jittor._core.var import device_scope_like
 from .base import Distribution
-from .discrete import Bernoulli, Categorical, OneHotCategorical
-from ._utils import (_bshape, _full_shape, _norm_sample_shape, _log_temperature,
+from .discrete import Bernoulli, Categorical, OneHotCategorical, _binary_logits
+from ._utils import (_as_var, _bshape, _full_shape, _norm_sample_shape, _log_temperature,
                      _softplus, _no_closed_form)
 
 
@@ -34,11 +34,11 @@ class LogitRelaxedBernoulli(Distribution):
             raise ValueError("RelaxedBernoulli requires probs or logits")
         self.temperature = temperature
         if logits is not None:
-            self.logits = logits
-            self.probs = jt.sigmoid(logits)
+            self.logits = _as_var(logits)
+            self.probs = jt.sigmoid(self.logits)
         else:
-            self.probs = probs
-            self.logits = jt.safe_log(probs) - jt.safe_log(1 - probs)
+            self.probs = _as_var(probs)
+            self.logits = _binary_logits(self.probs)
         self.batch_shape = _bshape(logits if logits is not None else probs)
         self.event_shape = ()
 
