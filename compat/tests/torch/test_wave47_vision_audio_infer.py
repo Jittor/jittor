@@ -74,6 +74,67 @@ def test_peel_pending_contiguous_slice_view_qkv_and_kv_subslice(device):
         np.testing.assert_allclose(psq.cpu().numpy(), sq.cpu().numpy(), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("device", _devices())
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_materialized_qkv_slices_reuse_one_packed_allocation(device, dtype):
+    data = np.arange(2 * 16 * 384, dtype=np.float32).reshape(2, 16, 384) % 251
+    with torch.no_grad(), forbid_backend_fallbacks():
+        base = torch.tensor(data, dtype=dtype, device=device)
+        base.sync()
+        copies = [base[..., i:i + 128].contiguous().reshape(2, 16, 4, 32).transpose(1, 2)
+                  for i in (0, 128, 256)]
+        q, k, v, _ = peel_attention_qkv_views(*copies, None)
+        roots = set()
+        for i, (view, original) in enumerate(zip((q, k, v), copies)):
+            assert view is not original
+            assert tuple(view._storage_strides()) == (6144, 32, 384, 1)
+            root = view._view_base_object()
+            assert root is not None and root._storage_is_contiguous()
+            roots.add(root.var_ptr)
+            # Sync this view only. Materializing the held original as well
+            # would hide a dependency on the contiguous copy.
+            view.sync(False, False)
+            assert not original.is_finished
+            assert view.device == base.device
+            assert view.location() == ("device" if device == "cuda" else "cpu")
+            assert view._mem_ptr_now == base._mem_ptr_now + i * 128 * base.element_size()
+        assert len(roots) == 1
+        for i, view in enumerate((q, k, v)):
+            expected = data[..., i * 128:(i + 1) * 128].reshape(2, 16, 4, 32)
+            np.testing.assert_array_equal(view.float().cpu().numpy(), expected.transpose(0, 2, 1, 3))
+
+
+@pytest.mark.parametrize("device", _devices())
+def test_materialized_qkv_keeps_independent_projections_separate(device):
+    with torch.no_grad(), forbid_backend_fallbacks():
+        sources = [torch.full((2, 16, 384), float(i), device=device) for i in (1, 2, 3)]
+        for source in sources:
+            source.sync()
+        copies = [source[..., :128].contiguous().reshape(2, 16, 4, 32).transpose(1, 2)
+                  for source in sources]
+        q, k, v, _ = peel_attention_qkv_views(*copies, None)
+        for source, view in zip(sources, (q, k, v)):
+            view.sync(False, False)
+            assert view._mem_ptr_now == source._mem_ptr_now
+
+
+@pytest.mark.parametrize("device", _devices())
+def test_materialized_slice_peeling_declines_incompatible_layouts(device):
+    with torch.no_grad(), forbid_backend_fallbacks():
+        base = torch.arange(2 * 16 * 384, dtype=torch.float32, device=device).reshape(2, 16, 384)
+        base.sync()
+        for source in (base[..., :256:2], base[..., 1:129], base[:, :8, :128], base[:1, :, :128]):
+            copied = source.contiguous().reshape(*source.shape[:2], 4, 32).transpose(1, 2)
+            assert peel_pending_contiguous_slice_view(copied) is copied
+        # A head-axis slice with gaps is not a packed key/value selection.
+        packed = base[..., :256].contiguous().reshape(2, 16, 2, 2, 64)
+        gapped = packed[:, :, :, 0, :].transpose(1, 2)
+        assert peel_pending_contiguous_slice_view(gapped) is gapped
+        ready = base[..., :128].contiguous().reshape(2, 16, 4, 32).transpose(1, 2)
+        ready.sync()
+        assert peel_pending_contiguous_slice_view(ready) is ready
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")
 def test_parallel_linear_mixed_bias_and_multi_layer_shared_context():
     rng = np.random.default_rng(102)
