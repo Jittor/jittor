@@ -1,9 +1,7 @@
 """Native FFT operations shared by Jittor and the Torch compatibility layer.
 
-The implementation uses differentiable real/imag DFT matrix operations so it
-works on every backend supported by the surrounding native complex bridge.  A
-Torch-mode process publishes this same module object as ``torch.fft``; it does
-not install a second FFT implementation.
+CPU transforms use NumPy pocketfft with differentiable adjoints. Accelerator
+dispatch remains device-specific, including the cuFFT and ACL fast paths.
 """
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
@@ -242,6 +240,16 @@ class _RealToPairCuda(jt.Function):
     def grad(self, dout):
         if dout is None:
             return None
+        return _PairToRealCuda.apply(dout)
+
+
+class _PairToRealCuda(jt.Function):
+    """Transpose of zero-filling the imaginary channel, including double backward."""
+
+    def grad(self, dout):
+        return _RealToPairCuda.apply(dout) if dout is not None else None
+
+    def execute(self, dout):
         dc = dout.contiguous()
         out_shape = list(dc.shape[:-1])
         with device_scope_like(dc):
@@ -487,9 +495,74 @@ def _real_imag(value):
     return value, None
 
 
+class _CPUFFT(jt.Function):
+    """A real-linear transform whose adjoint is itself differentiable."""
+
+    def execute(self, x, shape, dtype, forward, adjoint):
+        self.reverse = (list(x.shape), x.dtype, adjoint, forward)
+        return jt.numpy_code(shape, dtype, [x], forward)
+
+    def grad(self, dout):
+        return _CPUFFT.apply(dout, *self.reverse)
+
+
+def _cpu_fft(value, kind, length, dim, norm):
+    """Apply pocketfft along one axis, including the adjoint of padding/truncation."""
+    if length <= 0:
+        raise RuntimeError(f"Invalid number of data points ({length}) specified")
+    if isinstance(value, _ComplexNumber):
+        value = jt.nn.view_as_complex(value.value)
+    dtype = _jittor_dtype_name(value.dtype)
+    if dtype not in ("float32", "float64", "complex64", "complex128"):
+        value = value.float32()
+    double = dtype in ("float64", "complex128")
+    if kind == "irfft":
+        out_dtype = "float64" if double else "float32"
+    else:
+        out_dtype = "complex128" if double else "complex64"
+    shape = list(value.shape)
+    shape[dim] = length // 2 + 1 if kind == "rfft" else length
+
+    def forward(np, data):
+        x = np.moveaxis(data["inputs"][0], dim, -1)
+        out = np.moveaxis(data["outputs"][0], dim, -1)
+        if kind == "rfft" and np.iscomplexobj(x):
+            # The native API also accepts a complex signal and keeps the first bins.
+            out[...] = np.fft.fft(x, n=length, norm=norm)[..., :out.shape[-1]]
+        else:
+            out[...] = getattr(np.fft, kind)(x, n=length, norm=norm)
+
+    def adjoint(np, data):
+        dy = np.moveaxis(data["inputs"][0], dim, -1)
+        dx = np.moveaxis(data["outputs"][0], dim, -1)
+        # Reverse the direction while keeping the original normalization factor.
+        reverse_norm = "ortho" if norm == "ortho" else (
+            "backward" if norm == "forward" else "forward")
+        if kind == "irfft":
+            grad = np.fft.rfft(dy, n=length, norm=reverse_norm)
+            # Only interior bins have a distinct conjugate partner.
+            grad[..., 1:(length + 1) // 2] *= 2
+        elif kind == "ifft":
+            grad = np.fft.fft(dy, n=length, norm=reverse_norm)
+        else:
+            # For rfft the omitted negative frequencies have zero gradient.
+            grad = np.fft.ifft(dy, n=length, norm=reverse_norm)
+        if not np.iscomplexobj(dx):
+            grad = grad.real
+        count = min(dx.shape[-1], grad.shape[-1])
+        dx[..., :count] = grad[..., :count]
+        dx[..., count:] = 0
+
+    return _CPUFFT.apply(value, shape, out_dtype, forward, adjoint)
+
+
 def _fft_core(value, size, dim, inverse, norm=None):
     probe = value.real if isinstance(value, _ComplexNumber) else value
-    if dispatch_context(probe).backend == "cuda":
+    backend = dispatch_context(probe).backend
+    if backend == "cpu":
+        length = probe.shape[dim] if size is None else size
+        return _cpu_fft(value, "ifft" if inverse else "fft", length, dim, norm)
+    if backend == "cuda":
         fast = _cufft_1d(value, size, dim, inverse, norm=norm)
         if fast is not None:
             return fast
@@ -642,7 +715,10 @@ def rfft(input, n=None, dim=-1, norm=None):
     length = input.shape[dim] if n is None else n
     keep = length // 2 + 1
     probe = input.real if isinstance(input, _ComplexNumber) else input
-    if dispatch_context(probe).backend == "cuda":
+    backend = dispatch_context(probe).backend
+    if backend == "cpu":
+        return _cpu_fft(input, "rfft", length, dim, norm)
+    if backend == "cuda":
         fast = _cufft_1d(input, n, dim, False, norm=norm, keep=keep)
         if fast is not None:
             return fast
@@ -814,20 +890,21 @@ def irfft(input, n=None, dim=-1, norm=None):
                 if restore is not None:
                     out_real = out_real.permute(*restore)
                 return out_real
-    # ``_real_imag`` is the accessor that tells a real input apart from a
-    # complex one; ``input.real``/``input.imag`` cannot, because a real Var
-    # answers both (returning itself and a zero Var).
-    real, imag = _real_imag(input)
-    dimension = dim if dim >= 0 else dim + real.ndim
-    half = real.shape[dimension]
+    probe = input.real if isinstance(input, _ComplexNumber) else input
+    dimension = dim if dim >= 0 else dim + probe.ndim
+    half = probe.shape[dimension]
     length = (2 * (half - 1)) if n is None else int(n)
     if length < 1:
         raise RuntimeError(
             f"irfft: invalid number of data points ({length}) specified")
-    if dispatch_context(real).backend == "cuda":
+    backend = dispatch_context(probe).backend
+    if backend == "cpu":
+        return _cpu_fft(input, "irfft", length, dim, norm)
+    if backend == "cuda":
         fast = _cufft_irfft_1d(input, length, dim, norm=norm)
         if fast is not None:
             return fast
+    real, imag = _real_imag(input)
     # The half spectrum that describes a signal of `length` samples has exactly
     # length//2 + 1 entries, so resize the input to that before mirroring it.
     # Resizing the *mirrored* spectrum instead (which is what passing `length`
@@ -846,6 +923,15 @@ def irfft(input, n=None, dim=-1, norm=None):
             mirrored = tuple(slices)
             real = jt.concat([real, jt.flip(real[mirrored], dim=dimension)], dim=dimension)
             imag = jt.concat([imag, -jt.flip(imag[mirrored], dim=dimension)], dim=dimension)
+        if backend == "cuda" and _get_cufft_ops() is not None:
+            # The fused mirror kernel is inference-only. Keep this mirror in the
+            # graph for training, then use the differentiable cuFFT inverse.
+            if _jittor_dtype_name(real.dtype) not in ("float32", "float64"):
+                real, imag = real.float32(), imag.float32()
+            spectrum = _make_complex(real, imag)
+            transformed = _cufft_1d(spectrum, None, dimension, True, norm=norm)
+            if transformed is not None:
+                return transformed.real
         real_l, restore = _to_last(real, dimension)
         imag_l, _ = _to_last(imag, dimension)
         cosine, sine = _dft_mats(length, True, real_l)
