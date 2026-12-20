@@ -4,6 +4,8 @@
 
 These instructions use Linux x86-64 and Python 3.11. Use a dedicated Python environment and run your scripts with the same interpreter. The first import compiles C++ code and needs an OpenMP-capable C++ compiler and a writable cache. With the tools available on your path, no environment variables are needed.
 
+Use **Python 3.11 or newer** for new environments. Jittor still supports Python versions starting at 3.7, but older interpreters may be unable to install dependencies that include security fixes. For example, Pillow 13 and filelock 4.3 both require Python 3.11 or newer.
+
 ## Install the core package
 
 This guide targets Jittor 2.0. Install the main branch from the public repository in a fresh environment. CPU and CUDA use the same package. Git is required. If you already have the source, run just the last two lines at the repository root.

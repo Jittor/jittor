@@ -45,6 +45,8 @@ with jt.flag_scope(use_cuda=1):
 
 When installing from source, replace the final `.` with `".[tilelang]"` (TileLang 0.1.15, Python 3.10 or newer). The compiler depends on PyTorch, so use an environment separate from the Torch shim. `out_idx=[]` passes an output buffer whose shape and dtype must match `C`.
 
+With uv, select `tilelang` separately from the `cuda12`, `cu124`, `cu126`, `cu128`, `cu129`, `cu13` and `cu130` extras. PyTorch, a dependency of TileLang, has its own CUDA toolkit requirements. Use separate environments to test different CUDA combinations.
+
 ```python
 import jittor as jt
 import tilelang
