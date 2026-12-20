@@ -153,7 +153,13 @@ class PublicAutomoduleBridge(RstDirectiveBridge):
             qualified = module_name + "." + member
             if qualified not in rich_objects:
                 continue
-            lines.append(".. {}{}:: {}".format(_ALIAS_PREFIX, directive, qualified))
+            if qualified == "jittor.Var":
+                # Autodoc treats the extension's public re-export as data,
+                # bypassing signature hooks and printing "alias of Var".
+                signature = self.env.app.api_signatures[module_name][member][0]
+                lines.append(".. py:class:: " + member + signature)
+            else:
+                lines.append(".. {}{}:: {}".format(_ALIAS_PREFIX, directive, qualified))
             if translated:
                 lines.append("   :no-index:")
             lines.append("")
@@ -654,8 +660,6 @@ def _clean_signature(signature):
 
 
 def _public_signature(app, what, name, obj, options, signature, annotation):
-    if not signature and name == 'jittor.Var' and app.env.docname.startswith('api/'):
-        signature = app.api_signatures['jittor']['Var'][0]
     return _clean_signature(signature), annotation
 
 

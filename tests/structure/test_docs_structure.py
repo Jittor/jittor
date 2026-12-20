@@ -328,6 +328,10 @@ class TestDocsStructure(unittest.TestCase):
         self.assertEqual(translated.count(":no-index:"), 2)
         self.assertIn("jittor-rst-autoclass:: jittor.Sample", translated)
         self.assertNotIn("jittor.extra", translated)
+        namespace["_public_members"] = lambda module: [("Var", None, "autoclass")]
+        owner._rich_objects = lambda module: {"jittor.Var"}
+        owner.env.app = SimpleNamespace(api_signatures={"jittor": {"Var": ("(v, dtype=..., /)",)}})
+        self.assertIn(".. py:class:: Var(v, dtype=..., /)", namespace["_source"](owner))
         signatures = [dict(module="jittor", fullname="Sample", ids=[]),
                       dict(module="jittor", fullname="Sample", ids=[]),
                       dict(module="jittor", fullname="Sample.method", ids=[])]
