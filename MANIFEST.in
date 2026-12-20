@@ -1455,9 +1455,6 @@ include examples/notebooks/vit_training.en.md
 include examples/notebooks/vit_training.md
 include examples/notebooks/wgan_gp.en.md
 include examples/notebooks/wgan_gp.md
-include examples/torch_compat/README.md
-include examples/torch_compat/step_capture_benchmark.py
-include examples/torch_compat/train_compat_demo.py
 include pyproject.toml
 include python/jittor/__init__.pyi
 include python/jittor/contrib/math_util/src/igamma.h
