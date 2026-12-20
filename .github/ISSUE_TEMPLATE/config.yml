@@ -1,5 +1,11 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Jittor 文档 / Jittor Docs
-    url: https://cg.cs.tsinghua.edu.cn/jittor/assets/docs/index.html
-    about: 请先查阅官方文档 / Please check the official documentation first
+  - name: Jittor 2.0 官方文档 / Official documentation
+    url: https://github.com/Jittor/jittor/blob/master/docs/index.md
+    about: 查阅安装、平台支持与已知限制 / Check installation, platform support, and known limitations.
+  - name: Jittor 官方论坛 / Community forum
+    url: https://discuss.jittor.cn/
+    about: 交流使用经验与实践问题 / Ask how-to questions and share your experience.
+  - name: 下游生态仓库 / Downstream repositories
+    url: https://github.com/JittorEcosystem
+    about: 下游库私有适配问题请优先提交到对应的 JittorEcosystem/jittor-* 仓库 / Report library-specific adapter issues in the corresponding JittorEcosystem/jittor-* repository first.
