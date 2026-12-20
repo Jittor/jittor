@@ -295,7 +295,7 @@ PyObject* cuda_dispatch_cross_entropy(PyObject* const* args, Py_ssize_t nargs) {
 }
 
 PyObject* cuda_dispatch_multi_tensor_l2_norm(PyObject* const* args, Py_ssize_t nargs) {
-    if (nargs < 1 || nargs > 3) return nullptr;
+    if (nargs < 1 || nargs > 4) return nullptr;
     PyObject* seq = args[0];
     bool is_list = PyList_Check(seq);
     bool is_tuple = PyTuple_Check(seq);
@@ -306,6 +306,8 @@ PyObject* cuda_dispatch_multi_tensor_l2_norm(PyObject* const* args, Py_ssize_t n
     bool take_sqrt = true;
     if (nargs >= 2 && !parse_bool(args[1], out_is_f64)) return nullptr;
     if (nargs >= 3 && !parse_bool(args[2], take_sqrt)) return nullptr;
+    double order = 2;
+    if (nargs >= 4 && !parse_double(args[3], order)) return nullptr;
     const bool no_grad_now = runtime_flag_no_grad();
     vector<Var*> vars;
     vars.reserve(static_cast<size_t>(len));
@@ -319,8 +321,8 @@ PyObject* cuda_dispatch_multi_tensor_l2_norm(PyObject* const* args, Py_ssize_t n
         else if (!same_cuda_device(first, vh->var)) return nullptr;
         vars.push_back(vh->var);
     }
-    static auto ctor = op_constructor<VarPtr, vector<Var*>&&, bool, bool>("fast_multi_tensor_l2_norm");
-    return wrap_one(ctor(move(vars), out_is_f64, take_sqrt));
+    static auto ctor = op_constructor<VarPtr, vector<Var*>&&, bool, bool, float64>("fast_multi_tensor_l2_norm");
+    return wrap_one(ctor(move(vars), out_is_f64, take_sqrt, order));
 }
 
 PyObject* cuda_dispatch_multi_tensor_clip_scale(PyObject* const* args, Py_ssize_t nargs) {
@@ -344,9 +346,6 @@ PyObject* cuda_dispatch_multi_tensor_clip_scale(PyObject* const* args, Py_ssize_
     vars.reserve(static_cast<size_t>(len));
     std::unordered_set<Var*> seen;
     seen.reserve(static_cast<size_t>(len) * 2);
-    struct Span { uintptr_t lo, hi; };
-    vector<Span> spans;
-    spans.reserve(static_cast<size_t>(len));
     for (Py_ssize_t i = 0; i < len; ++i) {
         PyObject* item = is_list ? PyList_GET_ITEM(seq, i) : PyTuple_GET_ITEM(seq, i);
         VarHolder* vh = check_cuda_vh(item, kDtypeFloat4);
@@ -356,19 +355,10 @@ PyObject* cuda_dispatch_multi_tensor_clip_scale(PyObject* const* args, Py_ssize_
             return nullptr;
         if (!no_grad_now && vh->get_requires_grad()) return nullptr;
         if (!seen.insert(vh->var).second) return nullptr;
-        if (vh->var->mem_ptr && vh->var->size > 0) {
-            uintptr_t lo = reinterpret_cast<uintptr_t>(vh->var->mem_ptr);
-            spans.push_back({lo, lo + static_cast<uintptr_t>(vh->var->size)});
-        }
         vars.push_back(vh->var);
     }
-    if (spans.size() > 1) {
-        std::sort(spans.begin(), spans.end(),
-                  [](const Span& a, const Span& b) { return a.lo < b.lo; });
-        for (size_t i = 1; i < spans.size(); ++i) {
-            if (spans[i - 1].hi > spans[i].lo) return nullptr;
-        }
-    }
+    // Clip-scale orders overlapping byte ranges at launch, once all
+    // destination addresses (including lazy allocations) are known.
     static auto ctor = op_constructor<vector<VarPtr>, vector<Var*>&&, Var*, float64, float64>("fast_multi_tensor_clip_scale");
     return wrap_many(ctor(move(vars), tn->var, max_norm, eps));
 }
