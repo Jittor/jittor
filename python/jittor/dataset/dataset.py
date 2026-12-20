@@ -411,8 +411,16 @@ class Dataset(object):
         '''
         if self.keep_numpy_array: return batch
         if isinstance(batch, jt.Var): return batch
-        to_jt = lambda x: jt.array(x).stop_grad() \
-            if self.stop_grad else jt.array(x)
+        def to_jt(x):
+            # Collation has already selected a dtype. Match worker transfers,
+            # which use it directly, even for IDs that do not fit in int32.
+            if x.dtype.itemsize == 8 and x.dtype.kind in "iuf":
+                with jt.flag_scope(auto_convert_64_to_32=0):
+                    result = jt.array(x)
+            else:
+                result = jt.array(x)
+            return result.stop_grad() if self.stop_grad else result
+
         if isinstance(batch, np.ndarray):
             return to_jt(batch)
         if isinstance(batch, dict):
@@ -511,7 +519,9 @@ class Dataset(object):
                 if mp_log_v:
                     print(f"#{worker_id} {os.getpid()} load batch", cid*self.real_batch_size, min(self.real_len, (cid+1)*self.real_batch_size))
                 for i in batch_index_list:
-                    batch.append(self[i])
+                    # Match the single-process path. NumPy index arithmetic
+                    # can promote large Python integers to imprecise floats.
+                    batch.append(self[int(i)])
                 batch = self.collate_batch(batch)
                 now = time.time()
                 data_time = now - start
