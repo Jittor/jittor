@@ -147,6 +147,40 @@ def test_explicit_factories_use_native_owner_without_numpy_draws(monkeypatch, rn
     seen.clear()
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int64, torch.bool])
+def test_bernoulli_scalar_probability_uses_the_requested_stream(rng_device, dtype):
+    source = torch.zeros(1024, dtype=dtype, device=rng_device)
+    generator = torch.Generator(device=rng_device).manual_seed(71)
+    state = generator.get_state()
+    scalar = torch.tensor(0.375, device=rng_device)
+    expected = _array(source.bernoulli(0.375, generator=generator))
+    assert 0 < expected.sum() < source.numel()
+    advanced = _array(generator.get_state())
+    assert not np.array_equal(_array(state), advanced)
+    for draw in (
+        lambda: torch.bernoulli(source, 0.375, generator=generator),
+        lambda: torch.bernoulli(source, p=0.375, generator=generator),
+        lambda: torch.bernoulli(input=source, p=0.375, generator=generator),
+        lambda: torch.bernoulli(source, p=scalar, generator=generator),
+    ):
+        generator.set_state(state)
+        result = draw()
+        assert result.dtype == dtype and result.device == source.device
+        np.testing.assert_array_equal(_array(result), expected)
+        np.testing.assert_array_equal(_array(generator.get_state()), advanced)
+    np.testing.assert_array_equal(_array(source), 0)
+
+
+def test_bernoulli_scalar_probability_validates_before_sampling(rng_device):
+    source = torch.zeros(128, dtype=torch.int64, device=rng_device)
+    generator = torch.Generator(device=rng_device).manual_seed(19)
+    state = _array(generator.get_state())
+    with pytest.raises(RuntimeError, match=r"p.*\[0, 1\]"):
+        torch.bernoulli(source, p=-0.1, generator=generator)
+    np.testing.assert_array_equal(_array(generator.get_state()), state)
+    np.testing.assert_array_equal(_array(torch.bernoulli(source, p=1.0)), 1)
+
+
 def test_generator_state_rejects_corruption_without_changing_stream(rng_device):
     generator = torch.Generator(device=rng_device).manual_seed(53)
     state = generator.get_state()

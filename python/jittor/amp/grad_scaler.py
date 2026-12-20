@@ -118,7 +118,13 @@ class GradScaler:
         if self._device is None:
             self._device = [_device_scalar(like, self._scale),
                             _device_scalar(like, float(self._growth_tracker))]
-        return self._device
+        # load_state_dict() and update(new_scale) replace the device state.
+        # Replay retains the old Vars, so recapture on replacement while
+        # allowing ordinary in-place scale and tracker updates to replay.
+        from jittor._runtime import step_capture
+        state = self._device
+        step_capture.guard(lambda: self._device is state)
+        return state
 
     def _pull(self):
         """Bring the device state back into the Python fields (a read)."""

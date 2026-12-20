@@ -267,11 +267,12 @@ class Capture:
                         self._add(attr_val)
                         self.slots.append((value, attr_name, attr_val.id))
                 else:
-                    before = len(self.values)
                     self._visit(attr_val)
-                    if (len(self.values) > before
-                            and not isinstance(attr_val, Module)
-                            and key not in self._slot_seen):
+                    # An input or another attribute may have captured every
+                    # tensor here already. Each alias still needs rebinding.
+                    if (not isinstance(attr_val, Module)
+                            and key not in self._slot_seen
+                            and _contains_tensor(attr_val, self.memo, set())):
                         self._slot_seen.add(key)
                         self.attr_slots.append((value, attr_name))
 
