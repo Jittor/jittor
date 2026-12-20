@@ -392,17 +392,6 @@ def _activation_result(input, output, inplace):
     return output
 
 
-def _stable_expm1(input):
-    # Keep sinh(x) unhalved so the smallest subnormal survives near zero.
-    # The tail avoids cancellation between large negative sinh terms.
-    tail_input = jt.ternary(input < -1.0, input, -2.0)
-    near_input = jt.ternary(input < -1.0, -1.0, input)
-    half_sinh = jt.sinh(near_input * 0.5)
-    near = jt.sinh(near_input) + 2.0 * half_sinh * half_sinh
-    tail = jt.exp(tail_input) - 1.0
-    return jt.ternary(input < -1.0, tail, near)
-
-
 def _pool1d_scalar(value):
     if isinstance(value, (tuple, list)):
         if len(value) != 1:
