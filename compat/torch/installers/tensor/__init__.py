@@ -1148,8 +1148,48 @@ def cat(tensors, dim=0, out=None, axis=None):
     return _cat_impl(tensors, dim, out, axis)
 
 
+def _check_cat_meta_placement(tensors):
+    has_meta = False
+    has_non_meta = False
+    for t in tensors:
+        if isinstance(t, jt.Var):
+            if getattr(t, "_jittor_torch_meta", False) or getattr(t, "is_meta", False):
+                has_meta = True
+            else:
+                has_non_meta = True
+            if has_meta and has_non_meta:
+                raise RuntimeError(
+                    "Expected all tensors to be on the same device, but found at least two devices, meta and non-meta"
+                )
+
+
+def _order_torch_function_types(types):
+    ordered = []
+    for tp in types:
+        if tp in ordered:
+            continue
+        insert_at = len(ordered)
+        for idx, existing in enumerate(ordered):
+            if issubclass(tp, existing):
+                insert_at = idx
+                break
+        ordered.insert(insert_at, tp)
+    return tuple(ordered)
+
+
 def _cat_impl(tensors, dim=0, out=None, axis=None):
-    if out is None and axis is None and type(dim) is int:
+    # Check placement before any fused provider can construct the result.
+    # An active __torch_function__ owns the call even for Var subclasses
+    # and may accept combinations that the dense implementation rejects.
+    from ..cuda.api import _torch_function_override
+    fast_inputs = (out is None and axis is None and type(dim) is int
+                   and type(tensors) in (list, tuple)
+                   and all(isinstance(t, jt.Var) and _torch_function_override(type(t)) is None
+                           for t in tensors))
+    if fast_inputs:
+        if tensors:
+            _check_cat_meta_placement(tensors)
+            jt.core.dispatch_context(tensors)
         if (dim in (2, -2) and jt.flags.keep_graph == 2 and jt.flags.no_grad
                 and not jt.flags.amp_reg and type(tensors) in (list, tuple) and len(tensors) == 2
                 and isinstance(tensors[1], jt.Var) and tensors[1].ndim == 4
@@ -1280,19 +1320,38 @@ def _cat_impl(tensors, dim=0, out=None, axis=None):
                 [_jt_concat([_t.unbind(0)[i] for _t in _seq], dim=dim - 1) for i in range(len(_seq[0]))],
                 ragged_idx=getattr(_seq[0], "_ragged_idx", _seq[0].dim() - 1),
             )
-        for _t in _seq:
+        overrides = {}
+        for _t in _seq if out is None else [*_seq, out]:
             _tp = type(_t)
-            if _tp is jt.Var or _tp is g.Var:
+            if _tp is jt.Var or _tp is g.Var or _tp in overrides:
                 continue
-            from ..cuda.api import _torch_function_override
             _tf = _torch_function_override(_tp)
             if _tf is not None:
-                _kw = {}
-                if dim != 0: _kw["dim"] = dim
-                if out is not None: _kw["out"] = out
-                _types = tuple(dict.fromkeys(type(_x) for _x in _seq))
-                return _tf(g.cat, _types, (_seq,), _kw)
+                overrides[_tp] = _tf
+        if overrides:
+            _kw = {}
+            if dim != 0: _kw["dim"] = dim
+            if out is not None: _kw["out"] = out
+            ordered_types = _order_torch_function_types(overrides)
+            values = tensors if isinstance(tensors, (list, tuple)) else _seq
+            tried = set()
+            for _tp in ordered_types:
+                _tf = overrides[_tp]
+                if _tf in tried:
+                    continue
+                tried.add(_tf)
+                res = _tf(g.cat, ordered_types, (values,), _kw)
+                if res is not NotImplemented:
+                    return res
+            raise TypeError(
+                f"no implementation found for 'torch.cat' on types that implement __torch_function__: {list(ordered_types)}"
+            )
     tensors = [t for t in tensors if t is not None]
+    if not fast_inputs and (tensors or out is not None):
+        # Even skipped empty inputs and a write-through out= must agree.
+        check_tensors = tensors if out is None else [*tensors, out]
+        _check_cat_meta_placement(check_tensors)
+        jt.core.dispatch_context(check_tensors)
     nonempty = [t for t in tensors if t.numel() > 0]
     out_dtype = tensors[0].dtype
     for t in tensors[1:]:

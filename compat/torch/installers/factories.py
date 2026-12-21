@@ -15,6 +15,7 @@ _BACKEND_SHAPE = backend_op("shape")
 
 import functools
 import inspect
+import math
 from ..context import get_install_context
 from ..api_delegates import bind_delegates
 
@@ -401,8 +402,233 @@ def empty_like(*args, **kwargs):
     return _invoke_factory("empty_like", args, kwargs)
 
 
-def full(*args, **kwargs):
-    return _invoke_factory("full", args, kwargs)
+_SCALAR_INT64_MIN = -(1 << 63)
+_SCALAR_INT64_MAX = (1 << 63) - 1
+_SCALAR_UINT64_MAX = (1 << 64) - 1
+_UINT_FILL_BITS = {
+    "uint8": 8,
+    "uint16": 16,
+    "uint32": 32,
+    "uint64": 64,
+}
+_SINT_FILL_BOUNDS = {
+    "int8": (-128, 127),
+    "int16": (-(1 << 15), (1 << 15) - 1),
+    "int32": (-(1 << 31), (1 << 31) - 1),
+    "int64": (-(1 << 63), (1 << 63) - 1),
+}
+_FLOAT_FILL_MAX = {
+    "float16": float(np.finfo(np.float16).max),
+    "bfloat16": float.fromhex("0x1.fe0000p+127"),
+    "float32": float(np.finfo(np.float32).max),
+    "float64": float(np.finfo(np.float64).max),
+}
+
+
+def _full_devices_match(namespace, requested, out_device):
+    req = namespace.device(requested)
+    if req.type != out_device.type:
+        return False
+    if req.type in ("cpu", "meta") or req.index is None:
+        return True
+    return req.index == out_device.index
+
+
+def _check_scalar_int64_or_uint64_range(iv):
+    if iv < _SCALAR_INT64_MIN or iv > _SCALAR_UINT64_MAX:
+        raise OverflowError("int too big to convert")
+
+
+def _check_full_scalar_bounds(value, dtype_name):
+    if dtype_name in _UINT_FILL_BITS:
+        bits = _UINT_FILL_BITS[dtype_name]
+        hi = (1 << bits) - 1
+        if isinstance(value, (bool, np.bool_)):
+            return int(bool(value))
+        if isinstance(value, (int, np.integer)):
+            iv = int(value)
+            _check_scalar_int64_or_uint64_range(iv)
+            lo = _SCALAR_INT64_MIN if bits == 64 else -hi
+            if iv < lo or iv > hi:
+                raise RuntimeError(
+                    f"value cannot be converted to type {dtype_name} without overflow"
+                )
+            return (iv & hi) if iv < 0 else iv
+        if isinstance(value, (float, np.floating)):
+            fv = float(value)
+            if not math.isfinite(fv) or fv < 0 or fv > hi:
+                raise RuntimeError(
+                    f"value cannot be converted to type {dtype_name} without overflow"
+                )
+            return int(fv)
+        return value
+
+    if dtype_name in _SINT_FILL_BOUNDS:
+        lo, hi = _SINT_FILL_BOUNDS[dtype_name]
+        if isinstance(value, (bool, np.bool_)):
+            return int(bool(value))
+        if isinstance(value, (int, np.integer)):
+            iv = int(value)
+            _check_scalar_int64_or_uint64_range(iv)
+            if iv < lo or iv > hi:
+                raise RuntimeError(
+                    f"value cannot be converted to type {dtype_name} without overflow"
+                )
+            return iv
+        if isinstance(value, (float, np.floating)):
+            fv = float(value)
+            if not math.isfinite(fv) or fv < lo or fv > hi:
+                raise RuntimeError(
+                    f"value cannot be converted to type {dtype_name} without overflow"
+                )
+            return int(fv)
+        return value
+
+    if dtype_name in _FLOAT_FILL_MAX:
+        fmax = _FLOAT_FILL_MAX[dtype_name]
+        if isinstance(value, (bool, np.bool_)):
+            return float(bool(value))
+        if isinstance(value, (int, np.integer)):
+            iv = int(value)
+            _check_scalar_int64_or_uint64_range(iv)
+            fv = float(iv)
+            if fv < -fmax or fv > fmax:
+                raise RuntimeError(
+                    f"value cannot be converted to type {dtype_name} without overflow"
+                )
+            return fv
+        if isinstance(value, (float, np.floating)):
+            fv = float(value)
+            if math.isfinite(fv) and (fv < -fmax or fv > fmax):
+                raise RuntimeError(
+                    f"value cannot be converted to type {dtype_name} without overflow"
+                )
+            return fv
+        return value
+
+    if dtype_name in _COMPLEX_COMPONENTS:
+        fmax = _FLOAT_FILL_MAX[_COMPLEX_COMPONENTS[dtype_name]]
+        if isinstance(value, (bool, np.bool_)):
+            return complex(float(bool(value)), 0.0)
+        if isinstance(value, (int, np.integer)):
+            iv = int(value)
+            _check_scalar_int64_or_uint64_range(iv)
+            return complex(float(iv), 0.0)
+        if isinstance(value, (float, np.floating)):
+            fv = float(value)
+            if math.isfinite(fv) and (fv < -fmax or fv > fmax):
+                raise RuntimeError(
+                    f"value cannot be converted to type {dtype_name} without overflow"
+                )
+            return complex(fv, 0.0)
+        if isinstance(value, complex):
+            rv, iv_c = float(value.real), float(value.imag)
+            if ((math.isfinite(rv) and (rv < -fmax or rv > fmax))
+                    or (math.isfinite(iv_c) and (iv_c < -fmax or iv_c > fmax))):
+                raise RuntimeError(
+                    f"value cannot be converted to type {dtype_name} without overflow"
+                )
+            return complex(rv, iv_c)
+        return value
+
+    return value
+
+
+def full(size, fill_value, *, out=None, dtype=None, layout=None, device=None,
+         requires_grad=False, pin_memory=False):
+    namespace = get_install_context(jt).target_namespace
+    if not isinstance(requires_grad, bool):
+        raise TypeError(
+            f"full(): argument 'requires_grad' must be bool, not {type(requires_grad).__name__}"
+        )
+    if not isinstance(pin_memory, bool):
+        raise TypeError(
+            f"full(): argument 'pin_memory' must be bool, not {type(pin_memory).__name__}"
+        )
+    if layout is not None and layout != namespace.strided:
+        raise RuntimeError(f"full(...) is not implemented for layout {layout}")
+    if isinstance(fill_value, jt.Var):
+        if fill_value.ndim != 0 or bool(fill_value.requires_grad):
+            raise TypeError(
+                "full(): argument 'fill_value' (position 2) must be Number, not Tensor"
+            )
+        if (
+            getattr(fill_value, "is_meta", False)
+            or getattr(getattr(fill_value, "device", None), "type", None) == "meta"
+        ):
+            raise RuntimeError("Tensor.item() cannot be called on meta tensors")
+        fill_value = fill_value.item()
+    if not isinstance(fill_value, (bool, int, float, complex, np.bool_, np.number)):
+        raise TypeError(
+            f"full(): argument 'fill_value' (position 2) must be Number, not {type(fill_value).__name__}"
+        )
+    if isinstance(fill_value, np.unsignedinteger) and int(fill_value) > (1 << 63) - 1:
+        raise TypeError("an integer is required")
+    if out is not None:
+        if not isinstance(out, jt.Var):
+            raise TypeError("full(): out must be a Tensor")
+        if dtype is not None and _dtype_to_str(dtype) != _jittor_dtype_name(out.dtype):
+            raise RuntimeError("full(): dtype must match the dtype of out")
+        if device is not None and not _full_devices_match(namespace, device, out.device):
+            raise RuntimeError("full(): device must match the device of out")
+        if out.requires_grad and not jt.flags.no_grad:
+            raise RuntimeError("full(): functions with out= arguments do not support automatic differentiation")
+        dtype, device = out.dtype, out.device
+    elif dtype is None:
+        # Match PyTorch's scalar parser, including its NumPy scalar
+        # distinction: np.bool_ and np.complex64 use the default real dtype;
+        # np.complex128 is a Python complex subclass and keeps both parts.
+        if isinstance(fill_value, bool):
+            dtype = "bool"
+        elif isinstance(fill_value, (int, np.integer)):
+            dtype = "int64"
+        elif isinstance(fill_value, complex):
+            default = _dtype_to_str(namespace.get_default_dtype())
+            if default not in ("float32", "float64"):
+                raise NotImplementedError("full(): complex fill requires a supported default complex dtype")
+            dtype = "complex128" if default == "float64" else "complex64"
+        elif isinstance(fill_value, (float, np.floating, np.bool_, np.complexfloating)):
+            dtype = namespace.get_default_dtype()
+    dtype_name = _dtype_to_str(dtype) if dtype is not None else None
+    if isinstance(fill_value, np.complexfloating) and not isinstance(fill_value, complex):
+        # PyTorch accepts non-complex-subclass NumPy complex scalars (e.g.
+        # np.complex64) through its real-number parser, emitting NumPy's
+        # ordinary ComplexWarning when discarding the imaginary part.
+        fill_value = float(fill_value)
+    if dtype_name == "bool":
+        if isinstance(fill_value, (int, np.integer)) and not isinstance(fill_value, (bool, np.bool_)):
+            _check_scalar_int64_or_uint64_range(int(fill_value))
+        fill_value = bool(fill_value)
+    else:
+        if isinstance(fill_value, complex) and dtype_name not in _COMPLEX_COMPONENTS:
+            if fill_value.imag:
+                raise RuntimeError(
+                    f"value cannot be converted to type {dtype_name} without overflow"
+                )
+            fill_value = fill_value.real
+        fill_value = _check_full_scalar_bounds(fill_value, dtype_name)
+    # Pass fill_value via keyword so _constructor_adapter normalizes only `size`
+    # through _shape_arg and never coerces fill_value as a shape dimension.
+    options = dict(fill_value=fill_value, dtype=dtype, layout=layout, device=device,
+                   requires_grad=requires_grad if out is None else False,
+                   pin_memory=pin_memory)
+    result = _invoke_factory("full", (size,), options)
+    if out is not None:
+        # Do not silently replace the caller's output holder. Resizing storage
+        # is a separate native capability, not equivalent to assign/rebinding.
+        if tuple(out.shape) != tuple(result.shape):
+            raise NotImplementedError("full(): resizing out storage is not supported")
+        with jt.no_grad():
+            out.copy_(result)
+        result = out
+    if (requires_grad and _jittor_dtype_name(result.dtype) in (
+            "bool", "uint8", "uint16", "uint32", "uint64",
+            "int8", "int16", "int32", "int64")):
+        # Native full(out=...) writes before rejecting integral gradients.
+        raise RuntimeError("Only Tensors of floating point and complex dtype can require gradients")
+    if out is not None:
+        result.requires_grad_(requires_grad)
+    return result
 
 
 def full_like(*args, **kwargs):
@@ -966,38 +1192,10 @@ def _constructor_adapter(name, orig, _accepts_dtype, *args, **kwargs):
     if "fill_value" in kwargs:
         args = tuple(args) + (kwargs.pop("fill_value"),)
     _cast_to = None  # cast after construction when needed for torch dtype semantics
-    # PyTorch's torch.full infers dtype from fill_value when dtype is omitted/None:
-    # bool -> bool, int -> int64, complex -> complex64/128, float -> default dtype.
-    if name == "full" and kwargs.get("dtype") is None and len(args) >= 2:
-        _fv = args[1]
-        if isinstance(_fv, jt.Var):
-            kwargs["dtype"] = _jittor_dtype_name(_fv.dtype)
-        elif isinstance(_fv, (bool, np.bool_)):
-            kwargs["dtype"] = "bool"
-        elif isinstance(_fv, (int, np.integer)):
-            kwargs["dtype"] = "int64"
-        elif isinstance(_fv, (complex, np.complexfloating)):
-            _def = _dtype_to_str(g.get_default_dtype())
-            kwargs["dtype"] = "complex128" if _jittor_dtype_name(_def) == "float64" else "complex64"
-        else:
-            kwargs["dtype"] = _dtype_to_str(g.get_default_dtype())
     # PyTorch's integer sampler defaults to long, while jt.randint defaults
     # to int32. Distributed peers may allocate torch.long receive buffers.
     if name == "randint" and kwargs.get("dtype") is None:
         kwargs["dtype"] = "int64"
-    if name == "full" and kwargs.get("dtype") is None and len(args) >= 2:
-        fill_val = args[1]
-        if isinstance(fill_val, (bool, np.bool_)):
-            kwargs["dtype"] = "bool"
-        elif isinstance(fill_val, (int, np.integer)):
-            kwargs["dtype"] = "int64"
-        elif isinstance(fill_val, (complex, np.complexfloating)):
-            default_f = _jittor_dtype_name(_dtype_to_str(g.get_default_dtype()))
-            kwargs["dtype"] = "complex128" if default_f == "float64" else "complex64"
-        elif isinstance(fill_val, jt.Var):
-            kwargs["dtype"] = _dtype_to_str(fill_val.dtype)
-        else:
-            kwargs["dtype"] = _dtype_to_str(g.get_default_dtype())
     if "dtype" not in kwargs and name in _DEFAULT_FLOAT_FACTORIES:
         default_dtype = _dtype_to_str(g.get_default_dtype())
         if _jittor_dtype_name(default_dtype) != "float32":
@@ -1044,6 +1242,29 @@ def _constructor_adapter(name, orig, _accepts_dtype, *args, **kwargs):
         out = _complex_random(name, shape, _draw_dtype)
     elif _cast_to in _COMPLEX_COMPONENTS and name == "normal":
         _complex_normal_refusal()
+    elif name == "full" and orig is _native_creation.full and (
+        _cast_to in _COMPLEX_COMPONENTS
+        or (_cast_to == "uint64" and isinstance(args[1], int) and args[1] > _SCALAR_INT64_MAX)
+        or (
+            _cast_to == "float64"
+            and isinstance(args[1], float)
+            and math.isfinite(args[1])
+            and (
+                abs(args[1]) > _FLOAT_FILL_MAX["float32"]
+                or float(np.float32(args[1])) != args[1]
+            )
+        )
+    ):
+        # Native scalar unary constants cannot represent complex fills, uint64
+        # values above INT64_MAX (native scalar ints narrow via int64), or
+        # float64 values outside float32 range/precision. ArrayOp supports all
+        # three cleanly; broadcast on the placement established by
+        # _invoke_factory with explicit dtype so 64-bit types are not narrowed.
+        shape, value = args
+        for dim in shape:
+            if dim < 0:
+                raise RuntimeError("Trying to create tensor with negative dimension")
+        out = jt.array(np.asarray(value, dtype=_cast_to), dtype=_cast_to).broadcast(shape)._as_tensor()
     else:
         out = None
         if name in ("randn", "randn_like"):
