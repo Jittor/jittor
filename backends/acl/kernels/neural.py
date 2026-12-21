@@ -879,30 +879,7 @@ def neox_rope_acl(x, cos, sin):
     batch_size = int(x.shape[0])
     cos = _expand_rope_batch(cos, batch_size)
     sin = _expand_rope_batch(sin, batch_size)
-    out = _run_rope_acl(x, cos, sin)
-    if getattr(jt.flags, "no_grad", 0) and isinstance(out, jt.Var) and x.ndim == 4:
-        base = x._view_base_object() if hasattr(x, "_view_base_object") else None
-        if (isinstance(base, jt.Var) and base.ndim == 4
-                and tuple(int(d) for d in base.shape[:3]) == tuple(int(d) for d in x.shape[:3])
-                and int(base.shape[3]) > int(x.shape[3])
-                and base._storage_is_contiguous()
-                and x._storage_offset() == 0
-                and tuple(int(s) for s in x._storage_strides()) == tuple(int(s) for s in base._storage_strides())):
-            out._jt_partial_neox_rope = (
-                base,
-                base.var_ptr,
-                base._saved_storage_version(),
-                cos,
-                cos.var_ptr,
-                cos._saved_storage_version(),
-                sin,
-                sin.var_ptr,
-                sin._saved_storage_version(),
-                int(x.shape[3]),
-                out.var_ptr,
-                out._saved_storage_version(),
-            )
-    return out
+    return _run_rope_acl(x, cos, sin)
 
 
 def avg_pool3d_acl(x, kernel_size, stride, padding, ceil_mode, count_include_pad):

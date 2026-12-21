@@ -378,11 +378,8 @@ ZeroPad3d zero_pad3d	对 3 维输入特征执行补零。	Apply zero padding to 
 ZeroRedundancyOptimizer	把优化器状态分配给不同进程，各进程更新所负责的参数再同步，模型参数仍完整保留。	Shard optimizer state, update assigned parameters and synchronize replicas. Each rank still holds the full model.
 ZipFile	访问 ZIP 归档的条目。	Access entries in a ZIP archive.
 abs absolute	返回元素的绝对值，复数返回模。	Return absolute values or complex magnitudes.
-acl_adaln_ops	在昇腾上执行自适应层归一化相关操作。	Run adaptive layer normalization operations on Ascend.
 acl_fused_infer_attention	在昇腾上调用融合推理注意力。	Run fused inference attention on Ascend.
-acl_fused_qk_norm_rope	在昇腾上融合查询和键的归一化与旋转位置编码。	Fuse query and key normalization with rotary embeddings on Ascend.
 acl_incre_flash_attention	在昇腾上执行增量解码注意力。	Run incremental attention on Ascend.
-acl_kv_cache_scatter_4d acl_kv_cache_scatter_5d	在昇腾上按槽位写入对应维数的键值缓存。	Write to slots in a 4D or 5D Ascend key-value cache.
 acl_paged_incre_flash_attention	在昇腾上使用分页缓存执行增量注意力。	Run incremental attention with paged caches on Ascend.
 acl_rotary_position_embedding	在昇腾上根据位置旋转特征向量。	Apply rotary position embeddings on Ascend.
 acos arccos	逐元素计算反余弦。	Compute the inverse cosine elementwise.

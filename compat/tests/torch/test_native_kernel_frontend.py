@@ -44,8 +44,7 @@ def test_native_kernel_public_exports():
         "prepare_bf16_linear", "prepared_bf16_linear_bytes", "copy_prefix_async",
         "has_acl_fused_infer_attention", "acl_fused_infer_attention",
         "acl_paged_incre_flash_attention", "acl_incre_flash_attention",
-        "acl_rotary_position_embedding", "acl_fused_qk_norm_rope",
-        "acl_adaln_ops", "acl_kv_cache_scatter_5d", "acl_kv_cache_scatter_4d",
+        "acl_rotary_position_embedding",
     }
     assert expected <= set(kernels.__all__)
     assert all(callable(getattr(kernels, name)) for name in kernels.__all__)

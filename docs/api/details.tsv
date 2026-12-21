@@ -704,25 +704,9 @@ jittor.kernels.BoundOutput	@return	返回不可变的输出描述，推理内核
 jittor.kernels.BoundOutput	buffer	连续、可写的 CUDA Var，其形状和类型决定输出规格。	Contiguous writable CUDA Var whose shape and dtype determine the output specification.
 jittor.kernels.InitializedOutput	@return	返回 Triton 输出描述。内核启动前将初值复制到新分配的输出，未改写的位置保留初值。	Returns a Triton output descriptor. A fresh output receives a copy before launch, so untouched elements retain their initial values.
 jittor.kernels.InitializedOutput	initial	提供初值的连续 CUDA Var，内核将其视为只读输入。	Contiguous CUDA Var supplying the initial values as a read-only input.
-jittor.kernels.acl_adaln_ops	@note	这些内核要求二维特征输入，输入不符合加速条件时可返回 None。	The kernels expect two-dimensional features and can return None for unsupported inputs.
-jittor.kernels.acl_adaln_ops	@return	依次返回按索引门控、RMSNorm 后按索引缩放平移、融合门控与归一化调制的三个可调用对象。	Returns three callables in order for indexed gating, RMSNorm with indexed scaling and shifting, and their fused operation.
 jittor.kernels.acl_fused_infer_attention jittor.kernels.acl_incre_flash_attention	@note	构造时依次传入查询头数 headnum、键值头数 key_value_headnum 和缩放因子 scale。layout 默认为 BNSD。	Pass the query head count headnum, key/value head count key_value_headnum and scale factor scale in order. The default layout is BNSD.
 jittor.kernels.acl_fused_infer_attention	@return	返回可调用的推理算子。传入 query、key、value 及可选位置偏移 pse 和掩码 atten_mask，输出形状和类型与 query 一致。	Returns an inference operator accepting query, key, value, an optional positional bias pse and an optional atten_mask. Output shape and dtype match query.
-jittor.kernels.acl_fused_qk_norm_rope	@note	依次传入连续的三维或四维 q 和 k、长度为头维度的 q_weight 和 k_weight（可同时为 None）、cos、sin。eps 默认 1e-6，rotary_dim 默认取 cos 的末维大小。	Pass contiguous rank-3 or rank-4 q and k, head-width vectors q_weight and k_weight (both may be None), then cos and sin. eps defaults to 1e-6 and rotary_dim to the last dimension of cos.
-jittor.kernels.acl_fused_qk_norm_rope	@return	返回经 RMSNorm 和旋转位置编码处理的 (q, k)，各自保留原形状。设备、形状或梯度条件不受支持时返回 None。	Returns (q, k) after RMSNorm and rotary embedding, preserving each shape. Returns None for unsupported devices, shapes or gradient settings.
 jittor.kernels.acl_incre_flash_attention	@return	返回接收 q、k、v 的增量注意力算子，输出与 q 的形状和类型一致。可选布尔掩码 atten_mask 中 True 表示屏蔽该键。	Returns an incremental attention operator taking q, k and v. The output matches q in shape and dtype. True in the optional boolean atten_mask excludes that key.
-jittor.kernels.acl_kv_cache_scatter_4d	@return	按三个索引张量指定的位置原地覆盖缓存中的整行，返回更新后的四维缓存。	Overwrites rows in place at the positions selected by the three index tensors and returns the updated four-dimensional cache.
-jittor.kernels.acl_kv_cache_scatter_4d	b_idx	缓存第一维的块索引张量。	Block indices along the first cache axis.
-jittor.kernels.acl_kv_cache_scatter_4d	h_idx	缓存第二维的注意力头索引张量。	Head indices along the second cache axis.
-jittor.kernels.acl_kv_cache_scatter_4d	kv_cache	连续的四维 ACL 缓存张量，最后一维为每行宽度。	Contiguous four-dimensional ACL cache with row width on the last axis.
-jittor.kernels.acl_kv_cache_scatter_4d	o_idx	缓存第三维的块内偏移索引张量。	Offsets within blocks along the third cache axis.
-jittor.kernels.acl_kv_cache_scatter_4d	rows	写入的行张量，形状应匹配三个索引选中的切片。	Rows to write, shaped to match the slice selected by the three indices.
-jittor.kernels.acl_kv_cache_scatter_5d	@return	原地写入键和值并返回缓存。启用 emit_token 时额外返回形状为 (1,) 的 int8 张量，用于表示写入依赖。	Writes keys and values in place and returns the cache. With emit_token enabled, also returns an int8 tensor of shape (1,) to track the write dependency.
-jittor.kernels.acl_kv_cache_scatter_5d	emit_token	是否在缓存之外还返回一个依赖标记。	Whether to return a dependency token alongside the cache.
-jittor.kernels.acl_kv_cache_scatter_5d	key	形状为 (T, H, D) 的键，H 为键值头数，D 为头宽度，类型与缓存一致。	Keys of shape (T, H, D) with H KV heads of width D, matching the cache dtype.
-jittor.kernels.acl_kv_cache_scatter_5d	kv_cache	形状为 (2, 块数, 块大小, H, D) 的 ACL 缓存，首维分别存放键和值。	ACL cache of shape (2, blocks, block_size, H, D), with keys and values on the first axis.
-jittor.kernels.acl_kv_cache_scatter_5d	slot_mapping	长度为 T 的整数张量，将每个输入位置映射到展平后的缓存槽位。	Integer tensor of length T mapping each input position to a flattened cache slot.
-jittor.kernels.acl_kv_cache_scatter_5d	value	与 key 同形同类型的值张量。	Values matching key in shape and dtype.
 jittor.kernels.acl_paged_incre_flash_attention	@note	构造时依次指定查询头数 headnum、键值头数 key_value_headnum、块大小 block_size、缩放因子 scale 和每条序列的有效长度列表 actual_seq_lengths。	Construct it with headnum and key_value_headnum for query and KV head counts, block_size, scale and a list of valid lengths per sequence in actual_seq_lengths, in that order.
 jittor.kernels.acl_paged_incre_flash_attention	@return	返回分页增量注意力算子。以 q、kv_cache、block_table 和可选 atten_mask 调用时，输出与 q 的形状和类型一致。	Returns a paged incremental attention operator. Call it with q, kv_cache, block_table and optional atten_mask to get an output matching q in shape and dtype.
 jittor.kernels.acl_rotary_position_embedding	@return	无参构造可调用算子。传入 x、cos 和 sin 后，将 x 的最后一维平分成两半进行旋转，返回与 x 同形同类型的张量。	Construct the operator without arguments. Call it with x, cos and sin to rotate the two halves of the last dimension of x and return a tensor matching its shape and dtype.
