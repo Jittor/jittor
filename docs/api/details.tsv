@@ -1760,7 +1760,6 @@ torch.Tensor.clamp_min torch.clamp_min	v	下界，可为标量或可广播的张
 torch.Tensor.clamp_min_	@return	用下界替换低于下界的值，并返回原张量。	Replaces values below the lower bound in place and returns the original tensor.
 torch.Tensor.conj_physical torch.conj_physical	@return	返回逐元素取共轭的同形状张量。省略 out 时即使是实数输入也会生成独立副本。	Returns the elementwise conjugate with unchanged shape. Without out, even a real input produces an independent copy.
 torch.Tensor.conj_physical torch.conj torch.conj_physical	input	取共轭的实数或复数张量。	Real or complex tensor to conjugate.
-torch.Tensor.copy_	@note	首个参数 other 提供源数据。布尔参数 non_blocking 默认为 False，设为 True 时请求在支持的路径上异步传输。	The first argument other supplies the source data. The Boolean non_blocking defaults to False and requests an asynchronous transfer where supported when True.
 torch.Tensor.copy_	@return	把源数据转换到目标张量的类型和设备，写入目标并返回目标张量。	Converts the source to the destination dtype and device, writes it into the destination and returns that tensor.
 torch.Tensor.copysign torch.copysign	@return	返回广播形状的浮点张量。绝对值取自 input，符号位取自 other，包括负零的符号。	Returns a floating-point tensor of the broadcast shape with magnitudes from input and sign bits from other, including the sign of negative zero.
 torch.Tensor.copysign torch.copysign	input	提供各项绝对值的实数张量。	Real tensor supplying the magnitudes.
@@ -2124,7 +2123,7 @@ torch.distributions.register_kl	type_q	作为参考的第二个分布的类。	C
 torch.dtype	@return	返回不可变的类型描述对象。同名对象会复用，可通过 itemsize 查看每个元素的字节数。	Returns an immutable dtype descriptor shared by calls with the same name. Its itemsize property gives the number of bytes per element.
 torch.dtype	is_floating_point	兼容参数。是否为浮点类型由名称的 float 或 bfloat 前缀决定。	Compatibility argument. The float or bfloat prefix of the name determines floating-point status.
 torch.dtype	name	类型名称字符串，如 float32 或 int64。	Dtype name string such as float32 or int64.
-torch.empty	@note	按位置传入各轴大小或一个尺寸元组。可用 dtype 指定元素类型、device 指定设备、requires_grad 指定是否跟踪梯度。	Pass the dimensions separately or as one size tuple. Use dtype for the element type, device for placement and requires_grad for gradient tracking.
+torch.empty	@note	按位置传入各轴大小或一个尺寸元组，也可以用 size 关键字指定形状。	Pass the dimensions separately, as a tuple or through the size keyword.
 torch.empty_strided	@return	返回给定大小的未初始化张量。当前实现始终采用连续步长，读取前应先填充数据。	Returns an uninitialized tensor of the given size. This implementation always uses contiguous strides. Fill the tensor before reading it.
 torch.empty_strided	device	新张量的目标设备，省略时采用默认设备。	Target device for the new tensor. Defaults to the default device.
 torch.empty_strided	dtype	可选元素类型，省略时采用默认浮点类型。	Optional element dtype. Defaults to the default floating-point dtype.
@@ -4709,3 +4708,77 @@ jittor.Var.dlpack torch.Tensor.dlpack	stream	消费方使用的设备流。	Devi
 jittor.Var.dlpack torch.Tensor.dlpack	max_version	消费方支持的最高 DLPack 版本，以主次版本号二元组表示。	Highest supported DLPack version as a major and minor version pair.
 jittor.Var.dlpack torch.Tensor.dlpack	dl_device	目标设备，指定时须与 dlpack_device() 返回的设备匹配。	Requested device. If supplied, it must match dlpack_device().
 jittor.Var.dlpack torch.Tensor.dlpack	copy	True 时在同一设备创建独立副本，默认共享存储。	True requests a separate copy on the same device. Storage is shared by default.
+jittor.Generator	device	随机数生成器所在的设备字符串。默认使用 CPU。	Device string for the random number generator. Defaults to CPU.
+jittor.dtype	value	注册的数据类型名称或现有 NanoString。	Registered dtype name or an existing NanoString.
+jittor.init.Var torch.nn.init.Var	v	用于构建张量的数据，例如数值列表。	Data for the tensor, such as a list of numbers.
+jittor.init.Var torch.nn.init.Var	dtype	可选的目标数据类型。省略此位置参数时由输入推断。	Optional target dtype. Omit this positional argument to infer the dtype from the input.
+torch.SymBool	x	按 Python 真值规则转换的对象。省略时返回 False。	Object to convert using Python truth testing. Omitting it returns False.
+torch.SymInt	x	要转换的数值或整数文本。解析文本时可指定进制 base。	A numeric value or integer text. The text form also accepts a base.
+torch.distributed.Backend	object	后端名称，例如 gloo 或 nccl。	Backend name such as gloo or nccl.
+torch.Tensor.copy_	other	提供要复制的数据，形状必须能广播到目标形状。	Source data, with a shape broadcastable to the destination.
+torch.Tensor.copy_	non_blocking	设为 True 时，在支持的传输路径上请求异步复制。	Request asynchronous copying on supported transfer paths.
+torch.Tensor.div_	o	除数。传入标量或能广播到当前张量形状的张量。	Divisor, either a scalar or a tensor broadcastable to the receiver's shape.
+torch.empty	dtype	元素类型。省略时使用默认浮点类型。	Element dtype. Omit to use the default floating-point dtype.
+torch.empty	device	分配张量的设备，例如 cpu 或 cuda。	Device for the allocation, such as cpu or cuda.
+torch.empty	requires_grad	是否为这个新张量跟踪梯度。	Whether to track gradients for the new tensor.
+torch.empty	pin_memory	请求使用锁页主机内存，需要相应的运行时支持。	Request page-locked host memory. Requires runtime support.
+jittor.ops.cuda_launch	shapes	按输出顺序给出每个待分配张量的形状。	Shape of each tensor to allocate, in output order.
+jittor.ops.cuda_launch	dtypes	和输出形状一一对应的元素类型。	One element dtype per output shape.
+jittor.ops.cuda_launch	inputs	传给内核的输入张量序列。	Input tensor sequence passed to the kernel.
+jittor.ops.cuda_launch	launch_config	包含 15 或 16 个整数的启动配置，包括句柄、网格、线程块大小和共享内存用量。	Launch configuration of 15 or 16 integers including handles, grid, block dimensions and shared memory size.
+jittor.ops.cuda_launch	param_kinds	按内核参数顺序排列的参数种类编码。	Argument kind codes in kernel parameter order.
+jittor.ops.cuda_launch	param_values	与各参数种类配对的编码值。	Encoded values paired with the argument kinds.
+jittor.ops.cuda_launch	extra_meta	内核启动所需的附加整数元数据。	Additional integer metadata for the launch.
+jittor.models.Resnet101	pretrained	布尔值，默认 False。为 True 时加载 ResNet-101 的预训练权重。	Boolean, defaulting to False. If True, loads pretrained ResNet-101 weights.
+jittor.models.Resnet101	@return	返回使用 Bottleneck 块的 ResNet-101 模块，四个阶段的块数为 3、4、23、3。以 (N, 3, H, W) 图像批次调用时，默认输出形状为 (N, 1000)。	Returns a ResNet-101 module with Bottleneck stage counts of 3, 4, 23, and 3. For an image batch of shape (N, 3, H, W), the default output shape is (N, 1000).
+jittor.models.Resnet101 jittor.models.Resnet152 jittor.models.Resnet18 jittor.models.Resnet26 jittor.models.Resnet34 jittor.models.Resnet38	@note	从头训练时，可用 num_classes 指定类别数。例如，设为 7 时每张图像得到 7 个分类分数。	When training from scratch, set num_classes to the number of classes. For example, a value of 7 produces seven scores per image.
+jittor.models.Resnet152	pretrained	布尔值，默认 False。为 True 时加载 ResNet-152 的预训练权重。	Boolean, defaulting to False. If True, loads pretrained ResNet-152 weights.
+jittor.models.Resnet152	@return	返回使用 Bottleneck 块的 ResNet-152 模块，各阶段块数为 3、8、36、3。输入图像批次形状为 (N, 3, H, W)，默认输出形状为 (N, 1000)。	Returns a ResNet-152 module with Bottleneck stage counts of 3, 8, 36, and 3. It takes image batches of shape (N, 3, H, W) and defaults to output shape (N, 1000).
+jittor.models.Resnet18	pretrained	布尔值，默认 False。为 True 时加载 ResNet-18 的预训练权重。	Boolean, defaulting to False. If True, loads pretrained ResNet-18 weights.
+jittor.models.Resnet18	@return	返回 ResNet-18 模块，每个阶段包含两个 BasicBlock。输入形状为 (N, 3, H, W)，默认分类输出形状为 (N, 1000)。	Returns a ResNet-18 module with two BasicBlocks per stage. Input shape is (N, 3, H, W), and the default classification output shape is (N, 1000).
+jittor.models.Resnet26	pretrained	布尔值，默认 False。为 True 时加载 ResNet-26 的预训练权重。	Boolean, defaulting to False. If True, loads pretrained ResNet-26 weights.
+jittor.models.Resnet26	@return	返回 ResNet-26 模块，四个阶段分别使用 1、2、4、1 个 Bottleneck 块。输入形状为 (N, 3, H, W)，默认分类输出形状为 (N, 1000)。	Returns a ResNet-26 module with Bottleneck stage counts of 1, 2, 4, and 1. Input shape is (N, 3, H, W), and the default classification output shape is (N, 1000).
+jittor.models.Resnet34	pretrained	布尔值，默认 False。为 True 时加载 ResNet-34 的预训练权重。	Boolean, defaulting to False. If True, loads pretrained ResNet-34 weights.
+jittor.models.Resnet34	@return	返回 ResNet-34 模块，四个阶段分别使用 3、4、6、3 个 BasicBlock。输入形状为 (N, 3, H, W)，默认分类输出形状为 (N, 1000)。	Returns a ResNet-34 module with BasicBlock stage counts of 3, 4, 6, and 3. Input shape is (N, 3, H, W), and the default classification output shape is (N, 1000).
+jittor.models.Resnet38	pretrained	布尔值，默认 False。为 True 时加载 ResNet-38 的预训练权重。	Boolean, defaulting to False. If True, loads pretrained ResNet-38 weights.
+jittor.models.Resnet38	@return	返回 ResNet-38 模块，四个阶段分别使用 2、3、5、2 个 Bottleneck 块。输入形状为 (N, 3, H, W)，默认分类输出形状为 (N, 1000)。	Returns a ResNet-38 module with Bottleneck stage counts of 2, 3, 5, and 2. Input shape is (N, 3, H, W), and the default classification output shape is (N, 1000).
+jittor.models.regnet_x_400mf jittor.models.regnet_x_800mf jittor.models.regnet_y_400mf jittor.models.regnet_y_800mf	pretrained	布尔值，默认 False。设为 True 会抛出 NotImplementedError，因为此接口尚未提供预训练权重。	Boolean, default False. True raises NotImplementedError because pretrained weights are not yet provided by this API.
+jittor.models.regnet_x_400mf	@return	返回未加载预训练权重的 RegNetX 400MF 图像分类模型实例，不含压缩与激励模块。	Returns a RegNetX 400MF image classification model instance without squeeze-and-excitation blocks or loaded pretrained weights.
+jittor.models.regnet_x_400mf jittor.models.regnet_x_800mf jittor.models.regnet_y_400mf jittor.models.regnet_y_800mf jittor.models.res2net101 jittor.models.res2net50 jittor.models.shufflenet_v2_x0_5 jittor.models.shufflenet_v2_x1_0 jittor.models.shufflenet_v2_x1_5 jittor.models.shufflenet_v2_x2_0 jittor.models.squeezenet1_0 jittor.models.squeezenet1_1 jittor.models.vgg11 jittor.models.vgg11_bn jittor.models.vgg13 jittor.models.vgg13_bn jittor.models.vgg16 jittor.models.vgg16_bn jittor.models.vgg19 jittor.models.vgg19_bn	@note	用 num_classes 指定类别数，默认 1000。输入一批形状为 (N, 3, 224, 224) 的图像，得到形状为 (N, num_classes) 的分类分数。	Set num_classes to the number of classes. The default is 1000. An image batch of shape (N, 3, 224, 224) yields class scores of shape (N, num_classes).
+jittor.models.regnet_x_800mf	@return	返回未加载预训练权重的 RegNetX 800MF 图像分类模型实例，不含压缩与激励模块。	Returns a RegNetX 800MF image classification model instance without squeeze-and-excitation blocks or loaded pretrained weights.
+jittor.models.regnet_y_400mf	@return	返回未加载预训练权重的 RegNetY 400MF 图像分类模型实例，包含压缩与激励模块。	Returns a RegNetY 400MF image classification model instance with squeeze-and-excitation blocks and no loaded pretrained weights.
+jittor.models.regnet_y_800mf	@return	返回未加载预训练权重的 RegNetY 800MF 图像分类模型实例，包含压缩与激励模块。	Returns a RegNetY 800MF image classification model instance with squeeze-and-excitation blocks and no loaded pretrained weights.
+jittor.models.res2net101 jittor.models.res2net50	pretrained	布尔值，默认 False。设为 True 会在返回模型前加载 ImageNet 预训练权重。	Boolean, default False. True loads ImageNet pretrained weights before returning the model.
+jittor.models.res2net101	@return	返回 Res2Net-101 图像分类模型实例，四个阶段分别包含 3、4、23 和 3 个瓶颈块。	Returns a Res2Net-101 image classification model instance with 3, 4, 23, and 3 bottleneck blocks across its four stages.
+jittor.models.res2net50	@return	返回 Res2Net-50 图像分类模型实例，四个阶段分别包含 3、4、6 和 3 个瓶颈块。	Returns a Res2Net-50 image classification model instance with 3, 4, 6, and 3 bottleneck blocks across its four stages.
+jittor.models.shufflenet_v2_x0_5 jittor.models.shufflenet_v2_x1_0 jittor.models.shufflenet_v2_x1_5 jittor.models.shufflenet_v2_x2_0	pretrained	布尔值，默认 False。设为 True 会在返回模型前从 JittorHub 加载该变体的预训练权重。	Boolean, default False. True loads pretrained weights for this variant from JittorHub before returning the model.
+jittor.models.shufflenet_v2_x0_5	@return	返回 ShuffleNet V2 0.5 倍宽度的图像分类模型实例。	Returns a ShuffleNet V2 image classification model instance in the 0.5× width variant.
+jittor.models.shufflenet_v2_x1_0	@return	返回 ShuffleNet V2 1.0 倍宽度的图像分类模型实例。	Returns a ShuffleNet V2 image classification model instance in the 1.0× width variant.
+jittor.models.shufflenet_v2_x1_5	@return	返回 ShuffleNet V2 1.5 倍宽度的图像分类模型实例。	Returns a ShuffleNet V2 image classification model instance in the 1.5× width variant.
+jittor.models.shufflenet_v2_x2_0	@return	返回 ShuffleNet V2 2.0 倍宽度的图像分类模型实例。	Returns a ShuffleNet V2 image classification model instance in the 2.0× width variant.
+jittor.models.squeezenet1_0	pretrained	布尔值，默认 False。设为 True 会在返回模型前从 JittorHub 加载 SqueezeNet 1.0 的预训练权重。	Boolean, default False. True loads SqueezeNet 1.0 pretrained weights from JittorHub before returning the model.
+jittor.models.squeezenet1_0	@return	返回 SqueezeNet 1.0 图像分类模型实例。	Returns a SqueezeNet 1.0 image classification model instance.
+jittor.models.squeezenet1_1	pretrained	布尔值，默认为 False。设为 True 时从 JittorHub 加载 SqueezeNet 1.1 的预训练权重。	Boolean, defaults to False. Set to True to load pretrained SqueezeNet 1.1 weights from JittorHub.
+jittor.models.squeezenet1_1	@return	返回 SqueezeNet 1.1 图像分类模型实例。	Returns a SqueezeNet 1.1 image classifier instance.
+jittor.models.vgg11	pretrained	布尔值，默认为 False。设为 True 时从 JittorHub 加载 VGG11 的预训练权重。	Boolean, defaults to False. Set to True to load pretrained VGG11 weights from JittorHub.
+jittor.models.vgg11	@return	返回不带批归一化的 VGG11 图像分类模型实例。	Returns a VGG11 image classifier instance without batch normalization.
+jittor.models.vgg11_bn	pretrained	布尔值，默认为 False。设为 True 时从 JittorHub 加载 VGG11 批归一化版本的预训练权重。	Boolean, defaults to False. Set to True to load pretrained weights for the batch-normalized VGG11 variant from JittorHub.
+jittor.models.vgg11_bn	@return	返回带批归一化的 VGG11 图像分类模型实例。	Returns a VGG11 image classifier instance with batch normalization.
+jittor.models.vgg13	pretrained	布尔值，默认为 False。设为 True 时从 JittorHub 加载 VGG13 的预训练权重。	Boolean, defaults to False. Set to True to load pretrained VGG13 weights from JittorHub.
+jittor.models.vgg13	@return	返回不带批归一化的 VGG13 图像分类模型实例。	Returns a VGG13 image classifier instance without batch normalization.
+jittor.models.vgg13_bn	pretrained	布尔值，默认为 False。设为 True 时从 JittorHub 加载 VGG13 批归一化版本的预训练权重。	Boolean, defaults to False. Set to True to load pretrained weights for the batch-normalized VGG13 variant from JittorHub.
+jittor.models.vgg13_bn	@return	返回带批归一化的 VGG13 图像分类模型实例。	Returns a VGG13 image classifier instance with batch normalization.
+jittor.models.vgg16	pretrained	布尔值，默认为 False。设为 True 时从 JittorHub 加载 VGG16 的预训练权重。	Boolean, defaults to False. Set to True to load pretrained VGG16 weights from JittorHub.
+jittor.models.vgg16	@return	返回不带批归一化的 VGG16 图像分类模型实例。	Returns a VGG16 image classifier instance without batch normalization.
+jittor.models.vgg16_bn	pretrained	布尔值，默认为 False。设为 True 时从 JittorHub 加载 VGG16 批归一化版本的预训练权重。	Boolean, defaults to False. Set to True to load pretrained weights for the batch-normalized VGG16 variant from JittorHub.
+jittor.models.vgg16_bn	@return	返回带批归一化的 VGG16 图像分类模型实例。	Returns a VGG16 image classifier instance with batch normalization.
+jittor.models.vgg19	pretrained	布尔值，默认为 False。设为 True 时从 JittorHub 加载 VGG19 的预训练权重。	Boolean, defaults to False. Set to True to load pretrained VGG19 weights from JittorHub.
+jittor.models.vgg19	@return	返回不带批归一化的 VGG19 图像分类模型实例。	Returns a VGG19 image classifier instance without batch normalization.
+jittor.models.vgg19_bn	pretrained	布尔值，默认为 False。设为 True 时从 JittorHub 加载 VGG19 批归一化版本的预训练权重。	Boolean, defaults to False. Set to True to load pretrained weights for the batch-normalized VGG19 variant from JittorHub.
+jittor.models.vgg19_bn	@return	返回带批归一化的 VGG19 图像分类模型实例。	Returns a VGG19 image classifier instance with batch normalization.
+jittor.models.vit_b_16 jittor.models.vit_b_32 jittor.models.vit_l_16	num_classes	整数，分类类别数，默认为 1000。	Integer number of classification classes. Defaults to 1000.
+jittor.models.vit_b_16	@return	返回 VisionTransformer 分类器实例，使用 16×16 像素图像块、768 维嵌入、12 层和 12 个注意力头。	Returns a VisionTransformer classifier with 16×16 pixel patches, a 768-dimensional embedding, 12 layers, and 12 attention heads.
+jittor.models.vit_b_16 jittor.models.vit_l_16	@note	通过 image_size 设置正方形图像的边长，默认 224，必须是 16 的正整数倍。输入形状为 (N, 3, image_size, image_size)，输出形状为 (N, num_classes)。	Set image_size to the side length of the square input. It defaults to 224 and must be a positive multiple of 16. Input shape is (N, 3, image_size, image_size) and output shape is (N, num_classes).
+jittor.models.vit_b_32	@return	返回 VisionTransformer 分类器实例，使用 32×32 像素图像块、768 维嵌入、12 层和 12 个注意力头。	Returns a VisionTransformer classifier with 32×32 pixel patches, a 768-dimensional embedding, 12 layers, and 12 attention heads.
+jittor.models.vit_b_32	@note	通过 image_size 设置正方形图像的边长，默认 224，必须是 32 的正整数倍。输入形状为 (N, 3, image_size, image_size)，输出形状为 (N, num_classes)。	Set image_size to the side length of the square input. It defaults to 224 and must be a positive multiple of 32. Input shape is (N, 3, image_size, image_size) and output shape is (N, num_classes).
+jittor.models.vit_l_16	@return	返回 VisionTransformer 分类器实例，使用 16×16 像素图像块、1024 维嵌入、24 层和 16 个注意力头。	Returns a VisionTransformer classifier with 16×16 pixel patches, a 1024-dimensional embedding, 24 layers, and 16 attention heads.

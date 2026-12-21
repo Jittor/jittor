@@ -89,3 +89,39 @@ def test_output_requires_both_languages_and_the_corresponding_text(tmp_path):
 def test_single_pyjt_declaration(declaration, bound, expected):
     parse = runpy.run_path(str(_DOCS / '_api_catalog.py'))['_declaration_signature']
     assert parse('Document:\nExample text\nDeclaration:\n' + declaration, bound=bound) == expected
+
+
+def test_extension_overloads_keep_each_call_form_and_reject_partial_evidence():
+    catalog = runpy.run_path(str(_DOCS / '_api_catalog.py'))
+    overloads = catalog['_overloads']
+
+    class Descriptor:
+        def __get__(self, instance, owner):
+            return self
+
+    method = Descriptor()
+    method.__doc__ = ('Declaration:\nVarHolder* f(VarHolder* q, VarHolder* k, double scale=0.0)\n'
+                      'Declaration:\nVarHolder* f_(VarHolder* q, VarHolder* k, VarHolder* mask)')
+    assert overloads(method, 'jittor.Var', 'f') == ['(k, scale=0.0)', '(k, mask)']
+    method.__doc__ += '\nDeclaration:\nvoid unknown(int axis=DEFAULT_AXIS)'
+    assert overloads(method, 'jittor.Var', 'f') == []
+
+
+def test_public_extension_constructors_are_selected_by_identity():
+    from types import SimpleNamespace
+
+    extension = runpy.run_path(str(_DOCS / '_api_catalog.py'))['_extension_signature']
+    generator = type('Generator', (), {})
+    core = SimpleNamespace(Generator=generator)
+    assert extension(generator, 'jittor', 'Generator', core) == '(device="cpu", /)'
+    assert extension(type('Generator', (), {}), 'jittor', 'Generator', core) == '(...)'
+    assert extension(RuntimeError, 'jittor', 'JittorError', core) == '(*args)'
+
+
+@pytest.mark.parametrize('arg', ['NanoVector axes=NanoVector()',
+                                 'const vector<VarHolder*>& axes=vector<VarHolder*>()',
+                                 'vector<VarHolder*>&& axes={}'])
+def test_empty_vector_defaults_use_python_sequences(arg):
+    parse = runpy.run_path(str(_DOCS / '_api_catalog.py'))['_declaration_signature']
+    assert parse('Declaration:\nvoid f(' + arg + ')', bound=False) == '(axes=())'
+    assert parse('Declaration:\nvoid f(int axes={})', bound=False) is None

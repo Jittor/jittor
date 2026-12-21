@@ -153,7 +153,13 @@ class PublicAutomoduleBridge(RstDirectiveBridge):
             qualified = module_name + "." + member
             if qualified not in rich_objects:
                 continue
-            lines.append(".. {}{}:: {}".format(_ALIAS_PREFIX, directive, qualified))
+            if qualified == "jittor.Var":
+                # Autodoc treats the extension's public re-export as data,
+                # bypassing signature hooks and printing "alias of Var".
+                signature = self.env.app.api_signatures[module_name][member][0]
+                lines.append(".. py:class:: " + member + signature)
+            else:
+                lines.append(".. {}{}:: {}".format(_ALIAS_PREFIX, directive, qualified))
             if translated:
                 lines.append("   :no-index:")
             lines.append("")
@@ -354,6 +360,8 @@ def _entries(directive, module, skip=()):
         heading += nodes.literal(text=qualified + _clean_signature(signature))
         heading += nodes.reference('', ' ¶', refuri='#' + qualified, classes=['api-permalink'])
         container += heading
+        for alternate in env.app.api_overloads.get(qualified, ()):
+            container += nodes.paragraph('', '', nodes.literal(text=qualified + alternate))
         container += nodes.paragraph(text=_description(env.app, qualified, english))
         container.extend(_elementwise(env.app, module, name, english))
         container.extend(_functional_example(env.app, qualified, english))
@@ -386,6 +394,7 @@ def _load_catalog(app):
         r'^:::{(?:autopublicmodule|apilist)} (\S+)', path.read_text(encoding='utf-8'), re.M
     )}
     app.api_signatures = {}
+    app.api_overloads = {}
     app.api_reexports = []
     for package in ('jittor', 'torch'):
         modules = sorted(n for n in names if n.split('.')[0] == package)
@@ -394,6 +403,7 @@ def _load_catalog(app):
             result = subprocess.check_output(command, text=True)
             catalog = json.loads(result.splitlines()[-1])
             app.api_signatures.update(catalog['pages'])
+            app.api_overloads.update(catalog['overloads'])
             app.api_reexports.extend(catalog['reexports'])
     app.api_descriptions = {}
     with (root / 'api' / 'descriptions.tsv').open(encoding='utf-8') as stream:
