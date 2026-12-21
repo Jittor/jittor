@@ -36,7 +36,6 @@
 #include "aclnn/aclnn.h"
 #include "aclnnop/aclnn_rms_norm_grad.h"
 #include "norms_op_acl.h"
-#include "add_layer_norm_op_acl.h"
 
 namespace jittor
 {
@@ -127,14 +126,6 @@ namespace jittor
     void LayerNormOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
         auto attr = dynamic_cast<LayerNormAttr *>(op_attr.get());
-        if (attr && attr->size == 1 && in_.size() == 3 && (out_.size() == 1 || out_.size() == 3)
-            && try_run_ascendc_layer_norm_fwd(
-                in_[0], nullptr, in_[1], in_[2],
-                out_[0],
-                out_.size() == 3 ? out_[1] : nullptr,
-                out_.size() == 3 ? out_[2] : nullptr,
-                nullptr, attr->eps))
-            return;
 
         ASSERT(out_.size() == 1 || out_.size() == 3)
             << "LayerNormOpRunner expects 1 or 3 outputs, got " << out_.size();
@@ -210,11 +201,6 @@ namespace jittor
         // inputs : gradOut(0), input(1), mean(2), rstd(3), weight(4), bias(5)
         // outputs: gradInput(0), gradWeight(1), gradBias(2)
         auto attr = dynamic_cast<LayerNormAttr *>(op_attr.get());
-        if (attr && attr->size == 1 && in_.size() == 6 && out_.size() == 3
-            && try_run_ascendc_layer_norm_bwd(
-                in_[0], in_[1], in_[2], in_[3], in_[4], nullptr,
-                out_[0], out_[1], out_[2]))
-            return;
         aclIntArray *normalizedShape = aclCreateIntArray(attr->normalizedShape.data(), attr->size);
         bool outputMask[3] = {true, true, true};
         aclBoolArray *outMask = aclCreateBoolArray(outputMask, 3);

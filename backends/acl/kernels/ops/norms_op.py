@@ -1,8 +1,6 @@
 from ._code import acl_emit, acl_program, canonical_dtype_name, scalar_key, structured_program
 from ._attributes import code_program
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
-import os
-import sys
 import jittor as jt
 import numpy as np
 
@@ -38,94 +36,6 @@ _ORIG_ACL_EMIT = acl_emit
 _JT_CORE = getattr(jt, "core", None)
 _JT_OPS = getattr(_JT_CORE, "ops", None)
 _MAPPED_LAYER_NORM = getattr(_JT_OPS, "mapped_layer_norm", None)
-_MAPPED_ADD_LAYER_NORM = getattr(_JT_OPS, "mapped_add_layer_norm", None)
-_CAN_REPLACE_INFER = getattr(_JT_CORE, "_can_replace_pending_var", None)
-_REPLACE_INFER = getattr(_JT_CORE, "_replace_pending_var", None)
-_CAN_REPLACE_TRAIN = getattr(_JT_CORE, "_can_replace_pending_var_training", None)
-_REPLACE_TRAIN = getattr(_JT_CORE, "_replace_pending_var_training", None)
-_FUSED_ADD_LN_ENABLED = os.environ.get("ACL_FUSED_ADD_LAYERNORM", "1") != "0"
-
-
-def _has_retained_or_hook(v):
-    if (
-        getattr(v, "_backward_hooks", None)
-        or getattr(v, "_jittor_gradient_hooks", None)
-        or getattr(v, "_retains_grad", False)
-        or getattr(v, "retains_grad", False)
-        or getattr(v, "_torch_retains_grad", False)
-    ):
-        return True
-    mod = sys.modules.get("jittor.compat.torch.tensor_state")
-    if mod is not None:
-        try:
-            retained = getattr(mod.get_tensor_state(jt), "retained", None)
-            if retained and any(t.var_ptr == v.var_ptr for t in retained.values()):
-                return True
-        except Exception:
-            pass
-    return False
-
-
-def _try_fused_add_layer_norm_acl(x, normalized_shape, weight, bias, eps):
-    if (
-        not _FUSED_ADD_LN_ENABLED
-        or _MAPPED_ADD_LAYER_NORM is None
-        or len(normalized_shape) != 1
-        or getattr(jt.flags, "amp_reg", 0)
-    ):
-        return None
-    no_grad = bool(jt.flags.no_grad)
-    if no_grad:
-        if _CAN_REPLACE_INFER is None or not _CAN_REPLACE_INFER(x, None):
-            return None
-    else:
-        if (
-            x.is_stop_grad()
-            or _has_retained_or_hook(x)
-            or _CAN_REPLACE_TRAIN is None
-            or not _CAN_REPLACE_TRAIN(x)
-        ):
-            return None
-    if x._producer_op() != "binary.add":
-        return None
-    ins = x._inputs()
-    if len(ins) != 2:
-        return None
-    a, b = ins
-    if not no_grad and a.is_stop_grad() and b.is_stop_grad():
-        return None
-    x_shape = x.shape
-    if (
-        not x_shape
-        or int(x_shape[-1]) != int(normalized_shape[0])
-        or a.shape != x_shape
-        or b.shape != x_shape
-    ):
-        return None
-    x_dt = canonical_dtype_name(x.dtype)
-    if (
-        canonical_dtype_name(a.dtype) != x_dt
-        or canonical_dtype_name(b.dtype) != x_dt
-        or canonical_dtype_name(weight.dtype) != x_dt
-        or canonical_dtype_name(bias.dtype) != x_dt
-    ):
-        return None
-    if not (
-        a._storage_is_contiguous()
-        and b._storage_is_contiguous()
-        and weight._storage_is_contiguous()
-        and bias._storage_is_contiguous()
-    ):
-        return None
-    res = _MAPPED_ADD_LAYER_NORM(a, b, weight, bias, normalized_shape, float(eps))
-    y, x_out = res[0], res[1]
-    if no_grad:
-        if _REPLACE_INFER(x, x_out, None):
-            return y
-    else:
-        if _REPLACE_TRAIN(x, x_out):
-            return y
-    return None
 
 
 class LayerNormACL:
@@ -146,11 +56,6 @@ class LayerNormACL:
             norm_shape = tuple(normalized_shape)
         input_value = check_acl_float_dtype(x, "layernorm")
         if acl_emit is _ORIG_ACL_EMIT and _MAPPED_LAYER_NORM is not None:
-            fused = _try_fused_add_layer_norm_acl(
-                input_value, norm_shape, weight, bias, eps
-            )
-            if fused is not None:
-                return fused
             return _MAPPED_LAYER_NORM(
                 input_value, weight, bias, norm_shape, float(eps)
             )[0]

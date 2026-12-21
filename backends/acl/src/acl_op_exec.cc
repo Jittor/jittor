@@ -45,7 +45,6 @@
 #include "ops/composite/mapped_conv2d_op.h"
 #include "ops/composite/mapped_conv2d_bwd_op.h"
 #include "ops/composite/mapped_layer_norm_op.h"
-#include "ops/composite/mapped_add_layer_norm_op.h"
 #include "ops/composite/mapped_layer_norm_bwd_op.h"
 #include "ops/composite/mapped_max_pool2d_op.h"
 #include "ops/composite/mapped_max_pool2d_bwd_op.h"
@@ -2516,11 +2515,6 @@ namespace jittor
          {
              auto *_op = static_cast<MappedLayerNormOp *>(op);
              if (!_op->y->num) return;
-             if (_op->normalized_shape.size() == 1
-                 && try_run_ascendc_layer_norm_fwd(
-                     _op->x, nullptr, _op->weight, _op->bias,
-                     _op->y, _op->mean, _op->rstd, nullptr, _op->eps))
-                 return;
              AclExecutionRunner<LayerNormOpRunner, false> runner;
              auto *attr = new LayerNormAttr();
              attr->eps = _op->eps;
@@ -2531,46 +2525,6 @@ namespace jittor
              runner.jt_name = "layernorm";
              runner.op_attr.reset(attr);
              runner.add(_op->x, true);
-             runner.add(_op->weight, true);
-             runner.add(_op->bias, true);
-             runner.add(_op->y, false);
-             if (_op->mean && _op->rstd)
-             {
-                 runner.add(_op->mean, false);
-                 runner.add(_op->rstd, false);
-             }
-             runner.run();
-         }},
-        {"mapped_add_layer_norm", [](Op *op)
-         {
-             auto *_op = static_cast<MappedAddLayerNormOp *>(op);
-             if (!_op->y->num) return;
-             const bool need_xout = (_op->mean != nullptr) || _op->x_out->is_result_needed();
-             if (_op->normalized_shape.size() == 1
-                 && try_run_ascendc_layer_norm_fwd(
-                     _op->a, _op->b, _op->weight, _op->bias,
-                     _op->y, _op->mean, _op->rstd,
-                     need_xout ? _op->x_out : nullptr, _op->eps))
-                 return;
-             {
-                 AclExecutionRunner<BinaryOpRunner> add_runner;
-                 add_runner.name = "Add";
-                 add_runner.jt_name = "binary";
-                 add_runner.add(_op->a, true);
-                 add_runner.add(_op->b, true);
-                 add_runner.add(_op->x_out, false);
-                 add_runner.run();
-             }
-             AclExecutionRunner<LayerNormOpRunner, false> runner;
-             auto *attr = new LayerNormAttr();
-             attr->eps = _op->eps;
-             attr->size = static_cast<int>(_op->normalized_shape.size());
-             attr->normalizedShape.resize(attr->size);
-             for (int i = 0; i < attr->size; ++i)
-                 attr->normalizedShape[i] = _op->normalized_shape[i];
-             runner.jt_name = "layernorm";
-             runner.op_attr.reset(attr);
-             runner.add(_op->x_out, true);
              runner.add(_op->weight, true);
              runner.add(_op->bias, true);
              runner.add(_op->y, false);
@@ -2603,11 +2557,6 @@ namespace jittor
                  return;
              }
              Var *dsum_v = _op->dsum.empty() ? nullptr : _op->dsum[0];
-             if (_op->normalized_shape.size() == 1
-                 && try_run_ascendc_layer_norm_bwd(
-                     _op->dout, _op->x, _op->mean, _op->rstd, _op->weight, dsum_v,
-                     _op->dx, _op->dweight, _op->dbias))
-                 return;
              {
                  AclExecutionRunner<LayerNormBackwardOpRunner, false> runner;
                  auto *attr = new LayerNormAttr();
@@ -2648,9 +2597,6 @@ namespace jittor
              const int64_t st[2] = {_op->stride[0], _op->stride[1]};
              const int64_t pd[2] = {_op->padding[0], _op->padding[1]};
              const int64_t dl[2] = {_op->dilation[0], _op->dilation[1]};
-             if (try_run_ascendc_max_pool2d_fwd(
-                     _op->x, _op->y, _op->indices, ks, st, pd, dl, _op->ceil_mode))
-                 return;
              AclExecutionRunner<MaxpoolOpRunner, false> runner;
              auto *attr = new PoolAttr();
              attr->kernel_size = {ks[0], ks[1]};
@@ -2687,9 +2633,6 @@ namespace jittor
              const int64_t st[2] = {_op->stride[0], _op->stride[1]};
              const int64_t pd[2] = {_op->padding[0], _op->padding[1]};
              const int64_t dl[2] = {_op->dilation[0], _op->dilation[1]};
-             if (try_run_ascendc_max_pool2d_bwd(
-                     _op->dout, _op->x, _op->indices, _op->dx, ks, st, pd, dl, _op->ceil_mode))
-                 return;
              AclExecutionRunner<MaxpoolBackwardOpRunner, false> runner;
              auto *attr = new PoolAttr();
              attr->kernel_size = {ks[0], ks[1]};

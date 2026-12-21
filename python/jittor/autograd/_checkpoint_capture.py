@@ -6,7 +6,6 @@ import types
 from contextlib import contextmanager
 
 from jittor_core import Var
-from jittor._core import module as _core_module
 from jittor._core.module import Module, _walk_modules
 
 
@@ -173,63 +172,19 @@ class Capture:
         if isinstance(value, Var):
             self._add(value)
         elif isinstance(value, Module):
-            epoch_key = (_core_module._TRAIN_TREE_EPOCH, _core_module._VAR_TREE_EPOCH)
-            d = value.__dict__
-            cached = d.get("_jt_ckpt_slots_cache")
-            if cached is not None and cached[0] == epoch_key:
-                p_slots, b_slots, owners = cached[1], cached[2], cached[3]
-            else:
-                p_list = []
-                b_list = []
-                owners_list = []
-                local_seen = set()
-                for owner in _walk_modules(value):
-                    owners_list.append(owner)
-                    for name, tensor, role in owner._var_roles():
-                        key = (id(owner), name)
-                        if key in local_seen:
-                            continue
-                        local_seen.add(key)
-                        if role == "parameter":
-                            p_list.append((owner, name))
-                        elif role in ("buffer", "non_persistent_buffer"):
-                            b_list.append((owner, name))
-                p_slots = tuple(p_list)
-                b_slots = tuple(b_list)
-                owners = tuple(owners_list)
-                # Containers can change their backing list or mapping without
-                # an attribute assignment that advances the module epochs.
-                if all(type(owner)._var_attrs is Module._var_attrs
-                       and type(owner)._var_roles is Module._var_roles
-                       for owner in owners):
-                    d["_jt_ckpt_slots_cache"] = (epoch_key, p_slots, b_slots, owners)
-            if self.modules is not None:
-                self.modules.extend(owners)
-            slot_seen = self._slot_seen
-            slots_append = self.slots.append
-            buf_append = self.buffer_slots.append
-            memo = self.memo
-            values_list = self.values
-            for owner, name in p_slots:
-                key = (id(owner), name)
-                if key not in slot_seen:
-                    slot_seen.add(key)
-                    tensor = owner._get_var_slot(name)
-                    if not isinstance(tensor, Var):
+            for owner in _walk_modules(value):
+                if self.modules is not None:
+                    self.modules.append(owner)
+                for name, tensor, role in owner._var_roles():
+                    key = (id(owner), name)
+                    if key in self._slot_seen:
                         continue
-                    tid = tensor.id
-                    if tid not in memo:
-                        memo[tid] = len(values_list)
-                        values_list.append(tensor)
-                    slots_append((owner, name, tid))
-            for owner, name in b_slots:
-                key = (id(owner), name)
-                if key not in slot_seen:
-                    slot_seen.add(key)
-                    tensor = owner._get_var_slot(name)
-                    if not isinstance(tensor, Var):
-                        continue
-                    buf_append((owner, name, tensor.id, tensor))
+                    self._slot_seen.add(key)
+                    if role == "parameter":
+                        self._add(tensor)
+                        self.slots.append((owner, name, tensor.id))
+                    elif role in ("buffer", "non_persistent_buffer"):
+                        self.buffer_slots.append((owner, name, tensor.id, tensor))
         elif dataclasses.is_dataclass(value) and not isinstance(value, type):
             for field in dataclasses.fields(value):
                 self._visit(getattr(value, field.name))
