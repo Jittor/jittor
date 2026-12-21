@@ -746,6 +746,51 @@ class _Stream:
         return True
 
 
+class _ExternalStream(_Stream):
+    """Borrow a live cudaStream_t. Its owner must keep it alive on this device."""
+
+    def __init__(self, stream_ptr, device=None, **kwargs):
+        # Bypass _Stream.__init__: constructing a view must never allocate a stream.
+        self._owned = False
+        if isinstance(stream_ptr, bool) or not isinstance(stream_ptr, int):
+            raise TypeError("stream_ptr must be an integer CUDA stream handle")
+        # Core uses zero to clear the user stream and resume compute on PTDS.
+        if not 0 < stream_ptr < 1 << 64:
+            raise ValueError("stream_ptr must be a nonzero unsigned 64-bit handle")
+        if kwargs.pop("priority", 0) != 0:
+            raise ValueError("Cannot set priority on an external CUDA stream")
+        if kwargs:
+            raise TypeError(f"Unexpected ExternalStream argument: {next(iter(kwargs))}")
+        if device is not None and (isinstance(device, bool) or not isinstance(device, int)):
+            device = device_type(device)
+            if device.type != "cuda":
+                raise ValueError(f"Expected a cuda device, got {device}")
+        if "cuda" not in jt.core.registered_backends() or not is_available():
+            raise RuntimeError("ExternalStream requires a CUDA backend")
+        index = _cuda_device_index(device)
+        # backend_streams.cc stores active ordinals in a 64-bit thread-local mask.
+        if not 0 <= index < min(64, jt.core.backend_device_count("cuda")):
+            raise ValueError(f"CUDA device index {index} is out of range")
+        for hook in ("stream_set_current", "stream_get_current", "stream_query",
+                     "stream_synchronize", "stream_wait_event", "event_create",
+                     "event_record", "event_destroy"):
+            if not callable(getattr(jt.core, "_cuda_user_" + hook, None)):
+                raise RuntimeError(f"ExternalStream requires CUDA {hook} support")
+        # Merely storing the ordinal needs no device switch or driver call.
+        self._device_idx = index
+        self.device = device_type("cuda", index)
+        self.cuda_stream = int(stream_ptr)
+        self.priority = 0
+
+    @property
+    def _as_parameter_(self):
+        import ctypes
+        return ctypes.c_void_p(self.cuda_stream)
+
+    def __cuda_stream__(self):
+        return (0, self.cuda_stream)
+
+
 class _Event:
     """torch.cuda.Event backed by native CUDA events when CUDA is available."""
 
@@ -2386,7 +2431,7 @@ def _api_c_mod__cuda_clearCublasWorkspaces(*a, **k):
 
 
 def _api_c_mod__cuda_getCurrentRawStream(device_index):
-    """Return Jittor CUDA's actual per-thread compute stream handle."""
+    """Return the selected user stream, or Jittor's per-thread compute stream."""
     if not isinstance(device_index, int) or isinstance(device_index, bool):
         raise TypeError("getCurrentRawStream expects a CUDA device index")
     if "cuda" not in jt.core.registered_backends():
@@ -2398,7 +2443,7 @@ def _api_c_mod__cuda_getCurrentRawStream(device_index):
     # backends/cuda/runtime/driver.cc::compute_stream returns
     # cudaStreamPerThread (0x2). The Triton bridge and shim extension headers
     # use that same handle; 0 would launch on an unordered legacy stream.
-    return 0x2
+    return int(jt.core._cuda_user_stream_get_current(index)) or 0x2
 
 
 def _api_c_mod__disabled_torch_function_impl(func, types, args=(), kwargs=None):
@@ -2486,6 +2531,8 @@ def _api_accelerator_current_accelerator(check_available: bool = False):
 
 
 _CUDA_FIDELITY_DETAILS = {
+    _ExternalStream: "Non-owning CUDA stream view. Requires a live nonzero handle on the supplied device. "
+                     "Priority is reported as zero. Jittor compute uses event relays, without capture support.",
     _Stream: "Logical streams share native execution; no independent CUDA stream handle.",
     _StreamContext: "Thread-local logical stream selection; native execution remains serialized.",
     _current_stream: "Thread-local logical stream identity, one logical stream per device; native execution remains serialized.",

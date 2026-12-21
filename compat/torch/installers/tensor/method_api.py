@@ -1355,7 +1355,18 @@ def _align_advanced_index(data, index):
     return index
 
 
-def _normalize_getitem_index(data, index):
+def _normalize_getitem_index(data, index, *, scalar_views=False):
+    if (scalar_views and isinstance(index, _NativeVar) and index.ndim == 0
+            and _jittor_dtype_name(index.dtype) in (
+                "int8", "int16", "int32", "int64", "uint16", "uint32", "uint64")):
+        # Torch treats a scalar integer tensor as a basic index, hence a view.
+        # Use the public scalar read so captured steps retain its value guard
+        # (or refuse replay), rather than baking an unguarded device value in.
+        # bool/uint8 remain masks, and vector indices remain advanced copies.
+        value = int(index.item())
+        if value > (1 << 63) - 1:
+            raise RuntimeError("value cannot be converted to type int64_t without overflow")
+        return value
     if isinstance(index, (bool, _owner.np.bool_)):
         torch = get_install_context(_owner.jt).target_namespace
         return torch.tensor(bool(index), dtype=torch.bool, device=data.device)
@@ -1374,7 +1385,8 @@ def _normalize_getitem_index(data, index):
         torch = get_install_context(_owner.jt).target_namespace
         return torch.as_tensor(index, device=data.device)
     if isinstance(index, tuple):
-        return tuple(_normalize_getitem_index(data, item) for item in index)
+        return tuple(_normalize_getitem_index(data, item, scalar_views=scalar_views)
+                     for item in index)
     return index
 
 
@@ -1402,14 +1414,14 @@ def _torch_getitem(self, slices):
                 and _jittor_dtype_name(slices.dtype) != "bool"
                 and _owner.jt.flags.no_grad
                 and self.ndim >= 1
-                and (slices.ndim == 0 or (slices.ndim == 1 and int(slices.shape[0]) == 1))):
+                and slices.ndim == 0):
             ok_k, k_val = _read_host_scalar(slices, allow_sync=_capture_allows_host_eval())
             if ok_k and isinstance(k_val, int) and not isinstance(k_val, bool):
                 dim0 = int(self.shape[0])
                 if k_val < 0:
                     k_val += dim0
                 if 0 <= k_val < dim0:
-                    slices = k_val if slices.ndim == 0 else slice(k_val, k_val + 1)
+                    slices = k_val
     if slices is None:
         out = self.unsqueeze(0)
         if _owner._var_has_cpu_residency_hint(self):
@@ -1453,8 +1465,8 @@ def _torch_getitem(self, slices):
             return fast
     original = slices
     slices = _normalize_index_sequence(slices)
-    # Convert advanced masks before the native fast path or dispatcher.
-    slices = _normalize_getitem_index(self, slices)
+    # Convert advanced masks and scalar basic indices before native dispatch.
+    slices = _normalize_getitem_index(self, slices, scalar_views=True)
     slices = _drop_trailing_full_slices(self, slices)
     slices = _align_advanced_index(self, slices)
     if (isinstance(slices, _NativeVar) and slices.ndim == 0
