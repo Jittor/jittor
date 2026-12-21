@@ -219,6 +219,28 @@ class TestOperatorFailurePutsTheReasonFirst(unittest.TestCase):
         self.assertNotIn("<Grad>", text)
         self.assertIn("test_failed_backward_does_not_mark_later_forward_as_a_gradient", text)
 
+    def test_batched_slice_backward_restores_forward_trace(self):
+        for backward_trace in (0, 3):
+            with self.subTest(backward_trace=backward_trace):
+                with jt.flag_scope(use_cuda=0, trace_py_var=backward_trace,
+                                   batch_slice_grads=4):
+                    values = np.arange(1, 7, dtype="float32")
+                    parameter = jt.array(values)
+                    loss = sum(parameter[index] ** 2 for index in range(6))
+                    gradient = jt.grad(loss, parameter)
+                    np.testing.assert_allclose(gradient.numpy(), 2 * values)
+                with jt.flag_scope(use_cuda=0, trace_py_var=3):
+                    fresh = jt.code(
+                        (1,), "float32", [],
+                        cpu_src='throw std::runtime_error("forward after batched slices");')
+                    with self.assertRaises(RuntimeError) as caught:
+                        fresh.sync()
+                text = str(caught.exception)
+                self.assertIn("forward after batched slices", text)
+                self.assertNotIn("<Grad>", text)
+                self.assertIn(__file__ + ":", text)
+                self.assertIn("test_batched_slice_backward_restores_forward_trace", text)
+
     def test_no_log_line_prefix_at_all(self):
         """An exception carries no timestamp, thread id or level letter.
 

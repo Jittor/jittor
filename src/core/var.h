@@ -173,6 +173,8 @@ struct Var final : Node {
             notify_var_storage_mutated_slow(this);
     }
     int64 size, num;
+    // A live representative of the exact-Var holder ring, or nullptr when
+    // no holder is published. VarHolder owns its non-owning ring links.
     VarHolder* holder = nullptr;
     // The CUDA device this Var lives on, or will be computed on; -1 when no
     // CUDA device exists. Fixed when the Var is created: an op's outputs take
