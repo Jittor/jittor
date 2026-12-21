@@ -29,6 +29,10 @@ StorageMutationVersion::StorageMutationVersion(int64 origin_var_id)
 }
 
 
+// Scoped by the frontend around native module/factory construction. Thread
+// local so another Python thread never inherits a temporary meta destination.
+thread_local bool meta_construction = false;
+
 void Var::refresh_alias_requires_grad() {
     if (autograd_alias && autograd_alias->inherit_requires_grad)
         set_flag(VarFlags::_requires_grad_disabled,
@@ -246,12 +250,12 @@ static inline void check_tensor_rank(const NanoVector& shape) {
 }
 
 Var::Var(NanoVector shape, NanoString dtype)
-    : shape(shape), 
+    : is_meta(meta_construction), shape(shape),
       loop_options(compile_options) {
     check_tensor_rank(shape);
     flags.set(NodeFlags::_var, 1);
-    device_id = current_device();
-    placement = current_tensor_placement();
+    device_id = is_meta ? -1 : current_device();
+    placement = is_meta ? TensorPlacement{} : current_tensor_placement();
     if (placement.explicit_backend)
         device_id = placement.device.backend == BackendId::Cpu ? -1 : placement.device.index;
     // complex dtypes are differentiable too (Wirtinger autograd), so they must not be
@@ -299,15 +303,30 @@ string Var::to_string() {
 
 int64 Var::numel() {
     bool negtive = 0;
-    num=1;
+    int64 total = 1;
+    constexpr int64 max_i64 = std::numeric_limits<int64>::max();
     for (auto k : shape) {
-        if (k<0) {
+        int64 mag;
+        if (k < 0) {
             negtive = 1;
-            num *= -k;
+            USER_CHECK(!is_meta || k > std::numeric_limits<int64>::min())
+                << "Storage size calculation overflowed for shape " << shape;
+            mag = -k;
         } else {
-            num *= k;
+            mag = k;
         }
+        if (is_meta && total > 0 && mag > 0) {
+            USER_CHECK(mag <= max_i64 / total)
+                << "numel: integer multiplication overflow for shape " << shape;
+        }
+        total *= mag;
     }
+    int64 itemsize = static_cast<int64>(dsize());
+    if (is_meta && itemsize > 0) {
+        USER_CHECK(total <= max_i64 / itemsize)
+            << "Storage size calculation overflowed for shape " << shape;
+    }
+    num = total;
     size = num * dsize();
     if (negtive) num = -num;
     return num;
@@ -323,7 +342,10 @@ void Var::set_shape(NanoVector shape) {
 int64 Var::storage_stride(uint axis) const {
     if (storage_strides.size()) return storage_strides[axis];
     int64 stride = 1;
-    for (uint i=axis+1; i<shape.size(); ++i) stride *= std::abs(shape[i]);
+    for (uint i=axis+1; i<shape.size(); ++i) {
+        int64 extent = std::abs(shape[i]);
+        stride *= (is_meta && extent == 0) ? 1 : extent;
+    }
     return stride;
 }
 
@@ -360,11 +382,13 @@ uint Var::stride_pattern() const {
 // video VAE decodes into `[1, 3, 28, 288, 512]`) need 75 and spill. Every
 // value is identical either way, so dropping the vector changes no layout,
 // only whether it is materialized.
-static bool is_contiguous_strides(const NanoVector& shape, const int64* strides, int n) {
+static bool is_contiguous_strides(const NanoVector& shape, const int64* strides, int n,
+                                  bool zero_as_one = false) {
     int64 expected = 1;
     for (int i = n - 1; i >= 0; --i) {
         if (strides[i] != expected) return false;
-        expected *= std::abs(shape[i]);
+        int64 extent = std::abs(shape[i]);
+        expected *= (zero_as_one && extent == 0) ? 1 : extent;
     }
     return true;
 }
@@ -373,7 +397,7 @@ void Var::set_storage_strides(const vector<int64>& strides) {
     USER_CHECK((int)strides.size() == shape.size()) << "Storage stride rank must match shape";
     for (auto stride : strides)
         USER_CHECK(stride >= 0) << "Negative storage strides require an explicit offset view";
-    if (is_contiguous_strides(shape, strides.data(), strides.size())) {
+    if (is_contiguous_strides(shape, strides.data(), strides.size(), is_meta)) {
         storage_strides.clear();
         return;
     }
@@ -391,6 +415,10 @@ void Var::set_storage_strides(NanoVector strides) {
 
 void Var::share_with(Var* x, int64 offset) {
     CHECK_EXIST;
+    if (x->is_meta) {
+        USER_CHECK(!mem_ptr && !allocator) << "Cannot alias meta tensor into real storage";
+        is_meta = true;
+    }
     std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
     if (async_exec_inflight.load(std::memory_order_acquire) != 0)
         ring_lock.lock();
@@ -437,6 +465,9 @@ bool Var::shares_allocation_with(const Var* other) const {
 }
 
 bool Var::alloc(Allocator* allocator) {
+    require_storage("allocation");
+    if (auto* x = atomic_load_acquire_ptr(&share_src))
+        x->require_storage("storage alias allocation");
     if (mem_ptr) return true;
     const bool async_inflight = async_exec_inflight.load(std::memory_order_acquire) != 0;
     if (auto* x = atomic_load_acquire_ptr(&share_src)) {

@@ -9,6 +9,7 @@
 #include <list>
 #include <algorithm>
 #include <sstream>
+#include <limits>
 #include "core/var_holder.h"
 #include "core/step_readouts.h"
 #include "ops/layout_propagation.h"
@@ -94,10 +95,280 @@ PyObject* new_var_data_owner(VarHolder* vh) {
     return capsule;
 }
 
+extern thread_local bool meta_construction;
+
+bool set_meta_construction(bool enabled) {
+    bool previous = meta_construction;
+    meta_construction = enabled;
+    return previous;
+}
+
+DECLARE_RUNTIME_FLAG(bool, no_grad);
+
+namespace {
+// Validate before constructing a Var: Var::numel and storage_span_bytes use
+// signed arithmetic and assume their shape/stride metadata already fits.
+int64 checked_meta_product(int64 a, int64 b, const char* context = "meta metadata overflow") {
+    USER_CHECK(a >= 0 && b >= 0
+        && (!a || b <= std::numeric_limits<int64>::max() / a))
+        << context;
+    return a * b;
+}
+
+int64 checked_meta_sum(int64 a, int64 b, const char* context = "meta metadata overflow") {
+    USER_CHECK(a >= 0 && b >= 0 && b <= std::numeric_limits<int64>::max() - a)
+        << context;
+    return a + b;
+}
+
+void checked_meta_dense_shape(const vector<int64>& shape, int64 itemsize) {
+    USER_CHECK(shape.size() <= NanoVector::max_tensor_rank)
+        << "meta tensor rank exceeds the native limit";
+    int64 elements = 1;
+    for (auto extent : shape) {
+        USER_CHECK(extent >= 0) << "meta tensor requires non-negative dimensions";
+        elements = checked_meta_product(elements, extent,
+            "Storage size calculation overflowed: integer multiplication overflow");
+    }
+    checked_meta_product(elements, itemsize,
+        "Storage size calculation overflowed: byte size exceeds int64");
+    int64 dense_stride = 1;
+    for (int i = (int)shape.size() - 1; i >= 0; --i)
+        dense_stride = checked_meta_product(dense_stride, shape[i] ? shape[i] : int64(1),
+            "Storage size calculation overflowed: stride product exceeds int64");
+}
+
+int64 checked_meta_span(const vector<int64>& shape, const vector<int64>& strides, int64 itemsize) {
+    USER_CHECK(shape.size() == strides.size())
+        << "meta_strided_view shape and stride rank must match";
+    int64 elements = 1;
+    for (uint i = 0; i < shape.size(); ++i) {
+        USER_CHECK(shape[i] >= 0 && strides[i] >= 0)
+            << "meta_strided_view requires non-negative dimensions and strides";
+        elements = checked_meta_product(elements, shape[i], "meta_strided_view metadata overflow");
+    }
+    checked_meta_product(elements, itemsize, "meta_strided_view metadata overflow");
+    // Dense-stride normalization traverses dimensions from the right, even
+    // for an empty tensor. Keep its intermediate products representable too.
+    int64 dense_stride = 1;
+    for (int i = (int)shape.size() - 1; i >= 0; --i)
+        dense_stride = checked_meta_product(dense_stride, shape[i], "meta_strided_view metadata overflow");
+    if (!elements) return 0;
+    int64 span = 1;
+    for (uint i = 0; i < shape.size(); ++i)
+        span = checked_meta_sum(span,
+            checked_meta_product(shape[i] - 1, strides[i], "meta_strided_view metadata overflow"),
+            "meta_strided_view metadata overflow");
+    checked_meta_product(span, itemsize, "meta_strided_view metadata overflow");
+    return span;
+}
+
+// Public getters repack these values into NanoVector. Reject values whose
+// packed width cannot round-trip, even when a singleton dimension uses no span.
+NanoVector meta_layout_vector(const vector<int64>& values) {
+    NanoVector result;
+    for (auto value : values) {
+        USER_CHECK(value >= 0 && value < (int64(1) << 61))
+            << "Storage size calculation overflowed: unsupported packed width";
+        result.push_back(value);
+    }
+    return result;
+}
+
+struct MetaToOp final : Op {
+    Var* source;
+    Var* output;
+    NanoVector out_shape;
+    NanoVector out_strides;
+    bool has_strides;
+    MetaToOp(Var* source, NanoString dtype, NanoVector shape,
+             NanoVector strides, bool has_strides)
+        : source(source), out_shape(shape), out_strides(strides), has_strides(has_strides) {
+        set_flag(OpFlags::_manual_set_vnbb);
+        output = create_output(shape, dtype);
+        output->is_meta = true;
+        output->device_id = -1;
+        output->placement = TensorPlacement{};
+        if (has_strides)
+            output->set_storage_strides(out_strides);
+    }
+    const char* name() const override { return "meta_to"; }
+    bool allows_real_inputs_in_meta() const override { return true; }
+    void infer_shape() override {
+        output->set_shape(out_shape);
+        if (has_strides)
+            output->set_storage_strides(out_strides);
+    }
+    void run() override {
+        USER_ERROR << "Cannot execute meta_to: no data storage";
+    }
+    VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override {
+        (void)out;
+        (void)v;
+        if (v_index != 0) return nullptr;
+        if (source->is_meta) {
+            if (dout->dtype() == source->dtype()) return dout;
+            static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
+            return make_unary(dout, source->dtype());
+        }
+        USER_ERROR << "Cannot differentiate through real-to-meta conversion";
+        return nullptr;
+    }
+};
+
+// Deliberately graph-only: its edges own the source even after the caller
+// drops the base holder. Its definition has no implementation or kernel.
+struct MetaStridedViewOp final : Op {
+    Var* base;
+    Var* output;
+    NanoVector view_shape, view_strides;
+    size_t byte_offset;
+    MetaStridedViewOp(Var* base, NanoVector shape, NanoVector strides, size_t offset)
+        : base(base), view_shape(shape), view_strides(strides), byte_offset(offset) {
+        set_stop_grad();
+        set_flag(OpFlags::_manual_set_vnbb);
+        output = create_output(shape, base->dtype());
+        output->is_meta = true;
+    }
+    const char* name() const override { return "meta_strided_view"; }
+    bool is_storage_view() const override { return true; }
+    void infer_shape() override {
+        output->set_shape(view_shape);
+        output->storage_strides = view_strides;
+        output->share_with(base, byte_offset);
+    }
+    void run() override {
+        USER_ERROR << "Cannot execute meta_strided_view: no data storage";
+    }
+};
+}
+
+VarPtr make_meta_empty_var(vector<int64> shape, NanoString dtype, vector<int64> strides) {
+    const bool has_strides = !strides.empty();
+    if (has_strides) {
+        USER_CHECK(shape.size() <= NanoVector::max_tensor_rank)
+            << "meta tensor rank exceeds the native limit";
+        checked_meta_span(shape, strides, dtype.dsize());
+    } else {
+        checked_meta_dense_shape(shape, dtype.dsize());
+    }
+    NanoVector checked_shape = meta_layout_vector(shape);
+    NanoVector checked_strides = has_strides ? meta_layout_vector(strides) : NanoVector();
+    VarPtr value(checked_shape, dtype);
+    value->is_meta = true;
+    value->device_id = -1;
+    value->placement = TensorPlacement{};
+    if (has_strides)
+        value->set_storage_strides(checked_strides);
+    return value;
+}
+
+VarHolder* meta_empty(vector<int64> shape, NanoString dtype, vector<int64> strides) {
+    return new VarHolder(make_meta_empty_var(std::move(shape), dtype, std::move(strides)));
+}
+
+VarHolder* meta_to(VarHolder* src, NanoString dtype, vector<int64> strides) {
+    USER_CHECK(src && src->var) << "meta_to requires a valid source tensor";
+    Var* source = src->var;
+    NanoString target_dtype = (dtype == ns_void) ? source->dtype() : dtype;
+    vector<int64> shape = source->shape.to_vector();
+    USER_CHECK(shape.size() <= NanoVector::max_tensor_rank)
+        << "meta_to tensor rank exceeds the native limit";
+    const bool has_strides = !strides.empty();
+    if (has_strides) {
+        checked_meta_span(shape, strides, target_dtype.dsize());
+    } else {
+        checked_meta_dense_shape(shape, target_dtype.dsize());
+    }
+    NanoVector layout_shape = meta_layout_vector(shape);
+    NanoVector layout_strides = has_strides ? meta_layout_vector(strides) : NanoVector();
+    const bool target_diff = target_dtype.is_float() || target_dtype.is_complex();
+    const bool record_grad = !runtime_flag_no_grad()
+        && target_diff
+        && src->get_requires_grad();
+    if (!record_grad) {
+        VarPtr value(layout_shape, target_dtype);
+        value->is_meta = true;
+        value->device_id = -1;
+        value->placement = TensorPlacement{};
+        value->set_stop_grad();
+        if (has_strides)
+            value->set_storage_strides(layout_strides);
+        return new VarHolder(std::move(value));
+    }
+    static const bool registered = [] {
+        op_registry().register_op({"meta_to", __FILE__, ""});
+        return true;
+    }();
+    (void)registered;
+    auto* op = new MetaToOp(source, target_dtype, layout_shape, layout_strides, has_strides);
+    op->outputs_holder[0]->set_inputs({op});
+    VarPtr output(move(op->outputs_holder[0]));
+    op->set_inputs({source});
+    op->init();
+    return new VarHolder(move(output));
+}
+
+VarHolder* meta_strided_view(VarHolder* base, vector<int64> shape,
+        vector<int64> strides, int64 offset) {
+    Var* source = base->var;
+    USER_CHECK(source->is_meta && !source->mem_ptr && !source->allocator)
+        << "meta_strided_view requires a metadata-only base tensor";
+    USER_CHECK(offset >= 0) << "meta_strided_view requires a non-negative offset";
+    vector<int64> source_strides;
+    // Validate the dense product first, before storage_stride multiplies it.
+    int64 source_elements = 1;
+    for (auto extent : source->shape) {
+        USER_CHECK(extent >= 0) << "meta_strided_view requires a static base shape";
+        source_elements = checked_meta_product(source_elements, extent);
+    }
+    checked_meta_product(source_elements, source->dsize());
+    int64 dense_stride = 1;
+    for (int i = (int)source->shape.size() - 1; i >= 0; --i)
+        dense_stride = checked_meta_product(dense_stride, source->shape[i]);
+    for (uint i = 0; i < source->shape.size(); ++i)
+        source_strides.push_back(source->storage_stride(i));
+    auto capacity = checked_meta_span(source->shape.to_vector(), source_strides, source->dsize());
+    auto span = checked_meta_span(shape, strides, source->dsize());
+    USER_CHECK(offset <= capacity && span <= capacity - offset)
+        << "meta_strided_view exceeds the base metadata storage span";
+    auto byte_offset = checked_meta_product(offset, source->dsize());
+    USER_CHECK(source->storage_offset_bytes <= (size_t)std::numeric_limits<int64>::max())
+        << "meta_strided_view metadata overflow";
+    checked_meta_sum(checked_meta_sum((int64)source->storage_offset_bytes, byte_offset),
+        checked_meta_product(span, source->dsize()));
+    USER_CHECK(shape.size() <= NanoVector::max_tensor_rank)
+        << "meta_strided_view tensor rank exceeds the native limit";
+    static const bool registered = [] {
+        // Graph consumers query operator identity even without execution.
+        // Register only that identity, with no CPU or accelerator kernel.
+        op_registry().register_op({"meta_strided_view", __FILE__, ""});
+        return true;
+    }();
+    (void)registered;
+    auto* op = new MetaStridedViewOp(source, meta_layout_vector(shape),
+        meta_layout_vector(strides), (size_t)byte_offset);
+    op->outputs_holder[0]->set_inputs({op});
+    VarPtr output(move(op->outputs_holder[0]));
+    op->set_inputs({source});
+    op->init();
+    if (!source->autograd_alias) {
+        source->autograd_alias = std::make_shared<AutogradAliasState>();
+        source->autograd_alias->own_requires_grad = !source->is_stop_grad()
+            && !source->flag(VarFlags::_requires_grad_disabled);
+    }
+    output->autograd_alias = std::make_shared<AutogradAliasState>();
+    output->autograd_alias->version = source->autograd_alias->version;
+    output->autograd_alias->own_requires_grad = !output->is_stop_grad()
+        && !output->flag(VarFlags::_requires_grad_disabled);
+    return new VarHolder(move(output));
+}
+
 static std::atomic<uint64> scalar_read_storage_epoch{0};
 
 static VarPtr ready_storage_alias_var_impl(Var* original, std::shared_ptr<uint64> alias_version,
                                            bool physical_window) {
+    original->require_storage("materialized storage alias");
     USER_CHECK(original->num >= 0 && !original->flag(VarFlags::_execution_failed)
             && original->allocator && (original->mem_ptr || !original->size))
         << "rematerialization needs successfully materialized output storage";
@@ -144,6 +415,7 @@ VarPtr ready_storage_alias_var(Var* original, std::shared_ptr<uint64> alias_vers
 DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 VarHolder* VarHolder::physical_storage_window() {
+    var->require_storage("physical storage window");
     USER_CHECK(runtime_flag_no_grad() && var->is_finished() && var->num > 0
             && var->allocator && allocation_device(var->allocator).backend == BackendId::Cuda)
         << "physical storage window requires a materialized CUDA tensor in no_grad mode";
@@ -389,6 +661,7 @@ static unique_ptr<char[]> pack_contiguous_array_args(const ArrayArgs& array, int
 }
 
 DataView VarHolder::data() {
+    var->require_storage("data access");
     check_backward_storage_read(var);
     note_readback();
     // A host-resident value is read in place: no sync, no GIL release, so the
@@ -445,6 +718,7 @@ DataView VarHolder::data() {
 }
 
 uint64 VarHolder::raw_ptr() {
+    var->require_storage("raw data pointer");
     note_readback();
     ExecutorEntryScope entry;
     graph_check();
@@ -617,6 +891,8 @@ int preserve_step_readers(const vector<VarHolder*>& storages) {
 }
 
 void VarHolder::validate_copy_from(VarHolder* src) {
+    var->require_storage("physical copy validation");
+    src->var->require_storage("physical copy validation");
     // Reject the unsupported transaction before the custom Function can store
     // bytes. Materialize the real root before constructing its temporary alias.
     USER_CHECK(!state_capture || !view || !view->base)
@@ -697,6 +973,8 @@ bool try_stage_cuda_step_inputs(const vector<VarHolder*>& targets,
             || !runtime_use_cuda() || !backend_graph_supported())
         return false;
     if (targets.empty()) return true;
+    for (size_t i = 0; i < targets.size(); ++i)
+        if (targets[i]->var->is_meta || sources[i]->var->is_meta) return false;
 
     const BackendId backend = accelerator_backend_id();
     if (backend == BackendId::Cpu) return false;
@@ -807,11 +1085,29 @@ bool commit_shared_updates(const vector<VarHolder*>& targets,
     return true;
 }
 
+// A write into metadata has no bytes to change. Validate its logical contract
+// without submitting the source graph; real destinations cannot read meta data.
+static bool metadata_write(VarHolder* target, VarHolder* source, bool check_autograd = true) {
+    if (!target->var->is_meta) {
+        source->var->require_storage("copy from meta into real tensor");
+        return false;
+    }
+    USER_CHECK(target->var->shape == source->var->shape)
+        << "Meta assignment requires matching shapes";
+    USER_CHECK(target->var->dtype() == source->var->dtype())
+        << "Meta assignment requires matching dtypes";
+    if (check_autograd) target->check_inplace_autograd();
+    target->record_inplace_write();
+    return true;
+}
+
 void VarHolder::copy_into(VarHolder* src, bool sync_src) {
+    if (metadata_write(this, src)) return;
     copy_into_impl(src, sync_src, nullptr);
 }
 
 bool VarHolder::try_fill_bool_cuda(bool value) {
+    if (var->is_meta) return false;
 #if defined(IS_CUDA) && !defined(IS_COREX)
     if ((!runtime_flag_no_grad() && !var->is_stop_grad())
             || state_capture_active() || graph_capture_active()
@@ -878,6 +1174,8 @@ bool VarHolder::try_fill_zero_cuda() {
 void VarHolder::copy_into_impl(VarHolder* src, bool sync_src,
         std::unordered_set<std::shared_ptr<uint64>>* logical_versions,
         bool check_autograd) {
+    var->require_storage("physical storage copy");
+    src->var->require_storage("physical storage copy");
     if (check_autograd) check_inplace_autograd();
     ExecutorEntryScope entry;
     // Preserve saved values before a physical write can invalidate their
@@ -1547,7 +1845,6 @@ void VarHolder::orphan_views() {
     views = nullptr;
 }
 
-DECLARE_RUNTIME_FLAG(bool, no_grad);
 VarHolder* VarHolder::set_view_of(VarHolder* base, VarSlices&& slices,
                                 bool inherit_requires_grad) {
     drop_view();
@@ -2133,6 +2430,7 @@ bool VarHolder::copy_view_into(VarHolder* src) {
 }
 
 bool VarHolder::copy_view_into_impl(VarHolder* src, bool check_autograd) {
+    if (metadata_write(this, src, check_autograd)) return true;
     if (check_autograd) check_inplace_autograd();
     ExecutorEntryScope entry;
     auto* base = view && view->base ? view->base : this;
@@ -2913,6 +3211,7 @@ VarHolder* VarHolder::rebind_detached(VarHolder* v) {
 }
 
 VarHolder* VarHolder::assign_impl(VarHolder* v, bool preserve_grad_policy, bool detached) {
+    if (var->is_meta != v->var->is_meta && metadata_write(this, v)) return this;
     if (!detached && preserve_grad_policy && autograd_policy.preserve_requires_grad_on_assignment) {
         v->set_requires_grad_impl(get_requires_grad());
     }
@@ -3022,6 +3321,9 @@ void retain_copy_storage(Allocation& held, Var* var) {
 }
 
 void copy_into_async(VarHolder* dst, VarHolder* src) {
+    CHECK(dst && src && dst->var && src->var);
+    dst->var->require_storage("asynchronous storage copy");
+    src->var->require_storage("asynchronous storage copy");
     async_exec_wait();
     ExecutorEntryScope entry;
     CHECK(dst && src && dst->var && src->var);
@@ -3158,6 +3460,8 @@ void copy_prefix_async(VarHolder* dst, VarHolder* src) {
 }
 
 void copy_wait(VarHolder* dst) {
+    CHECK(dst && dst->var);
+    dst->var->require_storage("asynchronous storage copy wait");
     async_exec_wait();
     ExecutorEntryScope entry;
     CHECK(dst && dst->var);
@@ -3224,6 +3528,9 @@ VarHolder* VarHolder::update_copy_result(VarHolder* value) {
 
 bool VarHolder::try_indexed_storage_write(VarHolder* values,
         vector<VarHolder*>&& indices, NanoVector axes) {
+    if (var->is_meta || values->var->is_meta) return false;
+    for (auto* index : indices)
+        if (index->var->is_meta) return false;
     if (!runtime_flag_no_grad() || graph_capture_active()) return false;
     const bool capturing_step = state_capture_active();
     auto* root = is_view() ? view->base : this;
@@ -3441,6 +3748,12 @@ EXTERN_LIB list<VarPtr> fetcher;
 EXTERN_LIB list<VarPtr> fetcher_to_free;
 
 VarHolder* VarHolder::_update(VarHolder* v, bool logical_write) {
+    if (var->is_meta != v->var->is_meta && metadata_write(this, v)) return this;
+    if (!logical_write && var->is_meta) {
+        USER_CHECK(var->shape == v->var->shape && var->dtype() == v->var->dtype())
+            << "Meta data replacement requires matching metadata";
+        return this;
+    }
     if (!logical_write) {
         ExecutorEntryScope entry;
         // Finish readers of the old storage before replacing it. The Var and
@@ -3598,6 +3911,7 @@ static bool host_copy_without_migration(Var* var, ArrayArgs& result) {
 #endif
 
 ArrayArgs VarHolder::fetch_sync() {
+    var->require_storage("numpy/fetch");
     check_backward_storage_read(var);
     note_readback();
     // Ordinary host reads also flush the pending backlog.
@@ -3681,11 +3995,13 @@ inline static void cast_item_data(ItemData& data) {
 }
 
 ItemData VarHolder::item() {
+    var->require_storage("item");
     note_readback();
     return read_item(true);
 }
 
 ItemData VarHolder::item_without_migration() {
+    var->require_storage("item");
     note_readback();
     return read_item(false);
 }
@@ -4151,7 +4467,7 @@ void sync_all(bool device_sync) {
     vars.reserve(holder_state.pending_size() + fetcher.size());
     holder_state.for_each_pending([&](VarHolder* v) -> bool {
         Var* var = v->var;
-        if (var->is_finished()) return false;
+        if (var->is_meta || var->is_finished()) return false;
         // Same reason `top_weak_sync` skips these: a kept graph is run on
         // purpose by whoever kept it. `sync_all` cannot finish one anyway --
         // `keep_graph` is what leaves it pending -- so sweeping it up here
