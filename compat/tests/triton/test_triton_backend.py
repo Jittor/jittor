@@ -1364,5 +1364,95 @@ class TestTheLaunchBarrierNamesItsOperands(unittest.TestCase):
                     self.assertEqual(int(dst.item()), 0, f"failed for grid={empty_grid} env={env}")
 
 
+    def test_reentrant_post_compile_hook_batch_ordering(self):
+        self._prepare()
+        from jittor.compat.triton import backend as _tb
+        from jittor.compat.triton import batch as _tbatch
+        from jittor.compat.triton.batch import batch_launches
+
+        runtime = getattr(getattr(triton, "knobs", None), "runtime", None)
+        if runtime is None or not hasattr(runtime, "jit_post_compile_hook"):
+            self.skipTest("triton.knobs.runtime.jit_post_compile_hook unavailable")
+
+        @triton.jit
+        def fill_seven(x):
+            tl.store(x, 7.0)
+
+        @triton.jit
+        def copy_flat(x, out, K: tl.constexpr):
+            tl.store(out, tl.load(x) + K)
+
+        @triton.jit
+        def copy_tuple(pair, K: tl.constexpr):
+            tl.store(pair[1][0], tl.load(pair[0]) + K)
+
+        # Warm fill_seven first so both cold and hot-graph-plan paths are covered.
+        for warm_fill in (False, True):
+            for graph_mode in (None, "0", "1"):
+                for use_tuple in (False, True):
+                    _tb._COMPILE_CACHE.clear()
+                    _tbatch._launch_fields.cache_clear()
+                    if hasattr(fill_seven, "_jt_hot_graph_cache"):
+                        fill_seven._jt_hot_graph_cache.clear()
+
+                    env_updates = {
+                        "JITTOR_TRITON_GUARD": "0",
+                        "JITTOR_TRITON_FASTSYNC": "1",
+                    }
+                    if graph_mode is not None:
+                        env_updates["JITTOR_TRITON_GRAPH_NODE"] = graph_mode
+
+                    prev_lazy = jt.flags.lazy_execution
+                    prev_async = jt.flags.async_execution
+                    prev_replay = jt.flags.auto_graph_replay
+                    prev_hook = runtime.jit_post_compile_hook
+                    try:
+                        jt.flags.lazy_execution = 1
+                        jt.flags.async_execution = 0
+                        jt.flags.auto_graph_replay = 0
+
+                        with mock.patch.dict(os.environ, env_updates, clear=False), jt.no_grad():
+                            if graph_mode is None:
+                                os.environ.pop("JITTOR_TRITON_GRAPH_NODE", None)
+
+                            if warm_fill:
+                                warm_buf = jt.zeros((1,), dtype="float32").cuda()
+                                fill_seven[(1,)](warm_buf)
+                                self.assertAlmostEqual(float(warm_buf.item()), 7.0)
+
+                            x = jt.zeros((1,), dtype="float32").cuda()
+                            out = jt.zeros((1,), dtype="float32").cuda()
+                            hook_calls = []
+
+                            def hook(**kwargs):
+                                if hook_calls:
+                                    return
+                                hook_calls.append(kwargs.get("name"))
+                                fill_seven[(1,)](x)
+
+                            runtime.jit_post_compile_hook = hook
+                            target_kernel = copy_tuple if use_tuple else copy_flat
+                            with batch_launches([target_kernel]):
+                                if use_tuple:
+                                    copy_tuple[(1,)]((x, (out, None)), 0)
+                                else:
+                                    copy_flat[(1,)](x, out, 0)
+
+                            self.assertGreaterEqual(len(hook_calls), 1)
+                            self.assertAlmostEqual(
+                                float(x.item()), 7.0,
+                                msg=f"x wrong for warm_fill={warm_fill} graph={graph_mode} tuple={use_tuple}",
+                            )
+                            self.assertAlmostEqual(
+                                float(out.item()), 7.0,
+                                msg=f"out wrong for warm_fill={warm_fill} graph={graph_mode} tuple={use_tuple}",
+                            )
+                    finally:
+                        runtime.jit_post_compile_hook = prev_hook
+                        jt.flags.lazy_execution = prev_lazy
+                        jt.flags.async_execution = prev_async
+                        jt.flags.auto_graph_replay = prev_replay
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

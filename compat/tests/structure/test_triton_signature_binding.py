@@ -25,7 +25,7 @@ def bind_launch():
     tree = ast.parse(path.read_text())
     definitions = [node for node in tree.body
                    if isinstance(node, (ast.FunctionDef, ast.ClassDef))
-                   and node.name in {"_run", "_scalar_sig", "_launch_alignment", "JittorTritonError"}]
+                   and node.name in {"_run", "_scalar_sig", "_launch_alignment", "_reject_tensor_in_constexpr", "JittorTritonError"}]
     namespace = {
         "os": os,
         "_is_tensor": lambda value: isinstance(value, Operand),
