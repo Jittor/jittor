@@ -7,6 +7,7 @@
 #include "core/var_holder.h"
 #include "mem/allocator.h"
 #include "ops/composite/code_op.h"
+#include "ops/composite/code_source.h"
 #include "ops/composite/mapped_matmul_op.h"
 #include "ops/composite/tape_op.h"
 #include "ops/layout_propagation.h"
@@ -23,6 +24,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <map>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -193,6 +195,224 @@ PyObject* try_rms_norm_cuda(PyObject* x, PyObject* weight, PyObject* epsilon,
         DataMap{{"eps", eps}}, "")));
     result->stop_grad();
     return to_py_object<VarHolder*>(result.release());
+}
+
+PyObject* try_rocm_clip_grad_l2(PyObject* grads, PyObject* tensor_type,
+                               double max_norm, PyObject* source) {
+#if defined(IS_ROCM)
+    // Leave stateful replay, ordinary view/alias updates and differentiable
+    // gradients to the existing front-end path. Decline before publishing a
+    // write so the fallback never sees a partially updated batch.
+    if (!runtime_flag_use_cuda() || accelerator_backend_id() != BackendId::Rocm
+            || amp_reg || keep_graph || graph_capture_active() || state_capture_active()
+            || step_trace_active() || !PyList_CheckExact(grads)) Py_RETURN_NONE;
+    const auto count = PyList_GET_SIZE(grads);
+    if (count < 2 || count > 128) Py_RETURN_NONE;
+    const Device device{BackendId::Rocm, current_device()};
+    const auto requested = frontend_placement_request();
+    if (requested.explicit_backend && (requested.device.backend != device.backend
+            || requested.device.index != device.index)) Py_RETURN_NONE;
+    const auto workspace_blocks = 1024 / count;
+    vector<Var*> inputs;
+    vector<VarHolder*> holders;
+    vector<NanoVector> shapes(1); // scalar norm
+    inputs.reserve(count);
+    holders.reserve(count);
+    shapes.reserve(count + 2);
+    std::unordered_set<Var*> seen;
+    seen.reserve(count);
+    int64 longest = 0;
+    static auto* update_key = PyUnicode_InternFromString("update");
+    static auto* wrapper_key = PyUnicode_InternFromString("_torch_wrapper_meta");
+    static auto* jtd_key = PyUnicode_InternFromString("_jt_op_dispatch");
+    static auto* tf_key = PyUnicode_InternFromString("__torch_function__");
+    static auto* td_key = PyUnicode_InternFromString("__torch_dispatch__");
+    static auto* scalar_0d_key = PyUnicode_InternFromString("_torch_0d");
+    static auto* data_owner_key = PyUnicode_InternFromString("_torch_data_owner");
+    static auto* force_cpu_key = PyUnicode_InternFromString("_jittor_torch_force_cpu");
+    static auto* object_state_key = PyUnicode_InternFromString("_torch_object_state");
+    if (!update_key || !wrapper_key || !jtd_key || !tf_key || !td_key
+            || !scalar_0d_key || !data_owner_key || !force_cpu_key || !object_state_key)
+        return nullptr;
+    auto is_canonical_var_update = [](PyObject* descr) -> bool {
+        if (!descr || Py_TYPE(descr) != &PyMethodDescr_Type) return false;
+        auto* md = reinterpret_cast<PyMethodDescrObject*>(descr);
+        return md->d_common.d_type == &PyjtVarHolder.ht_type
+            && md->d_method && md->d_method->ml_name
+            && strcmp(md->d_method->ml_name, "update") == 0;
+    };
+    auto is_canonical_clip_type = [&](PyTypeObject* tp) -> bool {
+        if (!tp || !is_canonical_plain_torch_type(tp, /*allow_param_and_buffer=*/false))
+            return false;
+        if (tp->tp_getattro != PyObject_GenericGetAttr
+                || !is_canonical_var_update(_PyType_Lookup(tp, update_key))
+                || !is_canonical_disabled_torch_function(tp))
+            return false;
+        for (PyObject* hook_key : {wrapper_key, jtd_key, td_key}) {
+            auto* hook = _PyType_Lookup(tp, hook_key);
+            if (hook && hook != Py_None) return false;
+        }
+        return true;
+    };
+    auto has_blocking_instance_marker = [&](PyObject* dict) -> bool {
+        if (PyDict_GetItem(dict, update_key)) return true;
+        for (PyObject* marker_key : {wrapper_key, jtd_key, tf_key, td_key,
+                                     scalar_0d_key, data_owner_key, force_cpu_key}) {
+            auto* attr = PyDict_GetItem(dict, marker_key);
+            if (attr && attr != Py_None && attr != Py_False) return true;
+        }
+        return false;
+    };
+    if (!PyType_Check(tensor_type)) Py_RETURN_NONE;
+    auto* type = reinterpret_cast<PyTypeObject*>(tensor_type);
+    if (!is_canonical_clip_type(type)) Py_RETURN_NONE;
+    vector<PyObjHolder> snapshot(count);
+    vector<VarPtr> pinned_vars;
+    pinned_vars.reserve(count);
+    bool has_object_state = false;
+    for (Py_ssize_t i = 0; i < count; ++i) {
+        auto* obj = PyList_GET_ITEM(grads, i);
+        PyTypeObject* obj_tp = Py_TYPE(obj);
+        if ((obj_tp != type && obj_tp != &PyjtVarHolder.ht_type)
+                || !is_canonical_clip_type(obj_tp)
+                || !GET_INITED_FLAG(VarHolder, 1, obj)) Py_RETURN_NONE;
+        Py_INCREF(obj);
+        snapshot[i].obj = obj;
+        auto** attrs = _PyObject_GetDictPtr(obj);
+        if (attrs && *attrs) {
+            if (has_blocking_instance_marker(*attrs))
+                Py_RETURN_NONE;
+            if (auto* raw_state = PyDict_GetItem(*attrs, object_state_key);
+                    raw_state && raw_state != Py_None)
+                has_object_state = true;
+        }
+        Var* value = GET_RAW_PTR(VarHolder, obj)->var;
+        if (!value) Py_RETURN_NONE;
+        pinned_vars.emplace_back(value);
+    }
+    if (has_object_state) {
+        for (Py_ssize_t i = 0; i < count; ++i) {
+            auto* obj = snapshot[i].obj;
+            auto** attrs = _PyObject_GetDictPtr(obj);
+            if (!attrs || !*attrs) continue;
+            auto* raw_state = PyDict_GetItem(*attrs, object_state_key);
+            if (!raw_state || raw_state == Py_None) continue;
+            if (!is_canonical_object_state_type(raw_state)) Py_RETURN_NONE;
+            Py_INCREF(raw_state);
+            PyObjHolder state_ref;
+            state_ref.obj = raw_state;
+            for (const char* field : {"scalar_marker", "data_owner", "force_cpu"}) {
+                PyObject* attr = PyObject_GetAttrString(state_ref.obj, field);
+                if (!attr) {
+                    if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
+                        PyErr_Clear();
+                        Py_RETURN_NONE;
+                    }
+                    return nullptr;
+                }
+                bool active = (attr != Py_None && attr != Py_False);
+                Py_DECREF(attr);
+                if (active) Py_RETURN_NONE;
+            }
+        }
+        if (!runtime_flag_use_cuda() || accelerator_backend_id() != BackendId::Rocm
+                || amp_reg || keep_graph || graph_capture_active() || state_capture_active()
+                || step_trace_active() || current_device() != device.index
+                || PyList_GET_SIZE(grads) != count)
+            Py_RETURN_NONE;
+        const auto cur_requested = frontend_placement_request();
+        if (cur_requested.explicit_backend && (cur_requested.device.backend != device.backend
+                || cur_requested.device.index != device.index))
+            Py_RETURN_NONE;
+        if (!is_canonical_clip_type(type))
+            Py_RETURN_NONE;
+    }
+    for (Py_ssize_t i = 0; i < count; ++i) {
+        auto* obj = snapshot[i].obj;
+        PyTypeObject* obj_tp = Py_TYPE(obj);
+        if (PyList_GET_ITEM(grads, i) != obj
+                || (obj_tp != type && obj_tp != &PyjtVarHolder.ht_type)
+                || !is_canonical_clip_type(obj_tp)
+                || !GET_INITED_FLAG(VarHolder, 1, obj))
+            Py_RETURN_NONE;
+        auto** attrs = _PyObject_GetDictPtr(obj);
+        if (attrs && *attrs && has_blocking_instance_marker(*attrs))
+            Py_RETURN_NONE;
+        auto* holder = GET_RAW_PTR(VarHolder, obj);
+        Var* value = holder->var;
+        if (value != pinned_vars[i].ptr
+                || holder->has_view_provenance() || holder->get_requires_grad()
+                || holder->views || value->share_src || value->share_next
+                || value->dtype() != ns_float32 || value->num <= 0
+                || !value->is_contiguous() || value->storage_offset_bytes
+                || !value->placement.explicit_backend || value->placement.device.backend != device.backend
+                || value->placement.device.index != device.index
+                || !seen.insert(value).second) Py_RETURN_NONE;
+        holders.push_back(holder);
+        inputs.push_back(value);
+        shapes.push_back(value->shape);
+        longest = std::max(longest, value->num);
+    }
+    const auto blocks = std::min<int64>(workspace_blocks, 1 + (longest - 1) / 2048);
+    shapes.emplace_back(NanoVector{count * blocks});
+
+    // This source is specialized only by arity. The result/source pointers
+    // and max_norm remain runtime arguments.
+    struct ClipSource {
+        PyObject* source;
+        const string* token;
+        std::shared_ptr<CodeEntrySlot> entry;
+    };
+    // CodeOp's JIT key also specializes on input ranks; do not share a
+    // cached entry across a different shape signature.
+    const bool same_rank = std::all_of(shapes.begin() + 1, shapes.end() - 1,
+        [&](const NanoVector& shape) { return shape.size() == shapes[1].size(); });
+    static std::map<std::pair<Py_ssize_t, int>, ClipSource> sources;
+    const auto key = std::make_pair(count, same_rank ? int(shapes[1].size()) : -1);
+    auto found = sources.find(key);
+    if (found == sources.end() || found->second.source != source) {
+        USER_CHECK(PyTuple_CheckExact(source) && PyTuple_GET_SIZE(source) == 2);
+        Py_ssize_t header_size, body_size;
+        const auto* header = PyUnicode_AsUTF8AndSize(PyTuple_GET_ITEM(source, 0), &header_size);
+        if (!header) return nullptr;
+        const auto* body = PyUnicode_AsUTF8AndSize(PyTuple_GET_ITEM(source, 1), &body_size);
+        if (!body) return nullptr;
+        const auto& token = code_source_token(string(header, header_size), string(body, body_size));
+        // Own the source tuple for the identity check. CodeOp itself needs
+        // only the interned token, which outlives this bounded cache.
+        if (sources.size() >= 256) {
+            for (auto& item : sources) Py_DECREF(item.second.source);
+            sources.clear();
+            found = sources.end();
+        }
+        if (found != sources.end()) {
+            Py_DECREF(found->second.source);
+            sources.erase(found);
+        }
+        found = sources.emplace(key, ClipSource{source, &token, same_rank
+            ? std::make_shared<CodeEntrySlot>() : nullptr}).first;
+        Py_INCREF(source);
+    }
+    static auto build = op_constructor<vector<VarPtr>, vector<NanoVector>&&, vector<NanoString>&&,
+        vector<Var*>&&, const string*, const string*, CodeScalars&&, DataMap&&, string&&,
+        std::shared_ptr<CodeEntrySlot>, vector<string>&&, string&&, vector<string>&&, string&&,
+        std::shared_ptr<CodeGradCache>, std::shared_ptr<const DataMap>>("code");
+    PyTensorFrontendScope frontend(snapshot[0].obj, nullptr, 0, false);
+    CodeScalars scalars;
+    scalars.push_back(max_norm);
+    auto results = build(move(shapes), vector<NanoString>(count + 2, ns_float32), move(inputs),
+                         nullptr, found->second.token, move(scalars), {}, "rocm",
+                         found->second.entry, {}, "", {}, "", nullptr, nullptr);
+    for (auto& result : results) result->set_stop_grad();
+    for (Py_ssize_t i = 0; i < count; ++i) {
+        VarHolder replacement(move(results[i + 1]));
+        holders[i]->update(&replacement);
+    }
+    return to_py_object<VarHolder*>(new VarHolder(move(results[0])));
+#else
+    (void)grads; (void)tensor_type; (void)max_norm; (void)source;
+    Py_RETURN_NONE;
+#endif
 }
 
 PyObject* try_snapshot_cuda_step_output(PyObject* source, bool allow_grad, bool allow_direct) {
@@ -629,6 +849,7 @@ bool detach_and_bump_cuda_step_direct_outputs(
 struct FastCudaStepReplay {
     int64 graph_handle = 0;
     int64 pool_handle = 0;
+    BackendId backend = BackendId::Cpu;
     bool guard_external_backward = false;
     bool expect_no_grad = true;
     int output_kind = 3; // 0=single var, 1=tuple, 2=list, 3=list for _rebuild
@@ -1244,6 +1465,7 @@ PyObject* build_fast_cuda_step_replay(
     unique_ptr<FastCudaStepReplay> state(new FastCudaStepReplay());
     state->graph_handle = graph_handle;
     state->pool_handle = pool_handle;
+    state->backend = accelerator_backend_id();
     state->guard_external_backward = guard_external_backward;
     state->expect_no_grad = expect_no_grad;
     state->output_kind = output_kind;
@@ -1578,15 +1800,16 @@ bool match_fast_cuda_step_replay_args(PyObject* capsule, PyObject* args, PyObjec
 }
 
 PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject* kwargs) {
-    const BackendId accel = accelerator_backend_id();
+    const BackendId backend = accelerator_backend_id();
     if (graph_capture_active() || state_capture_active()
             || !runtime_flag_use_cuda()
-            || accel == BackendId::Cpu || !backend_graph_supported())
+            || backend == BackendId::Cpu || !backend_graph_supported())
         Py_RETURN_NONE;
     auto* state = static_cast<FastCudaStepReplay*>(
         PyCapsule_GetPointer(capsule, kFastCudaStepReplayCapsule));
     if (!state) { PyErr_Clear(); Py_RETURN_NONE; }
-    if (bool(runtime_flag_no_grad()) != state->expect_no_grad) Py_RETURN_NONE;
+    if (state->backend != backend || bool(runtime_flag_no_grad()) != state->expect_no_grad)
+        Py_RETURN_NONE;
 
     const size_t n_inputs = state->targets.size();
     vector<VarHolder*> given(n_inputs, nullptr);
@@ -1612,7 +1835,7 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
 
     for (const auto& ci : state->const_inputs) {
         VarHolder* src = given[ci.input_idx];
-        if (src->placement_backend() <= 0) Py_RETURN_NONE;
+        if (src->placement_backend() != int(backend)) Py_RETURN_NONE;
         auto v = src->step_guarded_storage_version();
         if (v.size() != 3 || v[0] != ci.var_id || v[1] != ci.identity || v[2] != ci.version)
             Py_RETURN_NONE;
@@ -1660,7 +1883,7 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
         if (eq != 1) Py_RETURN_NONE;
     }
 
-    const Device device{accel, current_device()};
+    const Device device{backend, current_device()};
     auto ready_on_device = [device](Var* value) {
         if (!value->is_finished() || !value->is_contiguous() || !value->size
                 || !value->mem_ptr || !value->allocator
@@ -1831,6 +2054,7 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
                 note_graph_launch_begin();
                 backend_graph_launch(reinterpret_cast<void*>(state->graph_handle));
                 note_graph_launch_end();
+                graph_note_mutated_storage(state->graph_handle);
             } catch (...) {
                 graph_pool_leave_launch(launch_scope);
                 throw;

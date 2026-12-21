@@ -32,10 +32,10 @@ def _native_adamw_writers_intact(active):
     return True
 
 
-def _all_same_cuda_device(active):
+def _all_same_gpu_device(active):
     first = active[0][0]
     backend0 = dispatch_context(first).backend
-    if backend0 not in ("cuda", "acl"):
+    if backend0 not in ("cuda", "acl", "rocm"):
         return False
     pb0 = first.placement_backend
     dev0 = first.device_id
@@ -52,6 +52,7 @@ def _all_same_cuda_device(active):
     return True
 
 
+_all_same_cuda_device = _all_same_gpu_device
 _ACL_ADAMW_DT_F32 = jt.core.NanoString("float32")
 _ACL_ADAMW_DT_BF16 = jt.core.NanoString("bfloat16")
 _ACL_ADAMW_DT_F16 = jt.core.NanoString("float16")
@@ -388,7 +389,7 @@ class AdamW(Optimizer):
                 if (
                     requested_fused is True
                     or (not isinstance(lr, jt.Var)
-                        and _all_same_cuda_device(active))
+                        and _all_same_gpu_device(active))
                 ):
                     candidate = select_kernel("optim.adamw_fused", active)
                     if candidate is not None and (

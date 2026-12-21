@@ -1,5 +1,6 @@
 """Regression and edge-case tests for Wave 5 PR-1: Triton, Hopper FA3, and CUDA op acceleration."""
 
+import importlib.machinery
 import importlib.util
 import math
 import os
@@ -14,7 +15,22 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 _HAS_CUDA = torch.cuda.is_available()
-_HAS_TRITON = importlib.util.find_spec("triton") is not None
+_HAS_NVIDIA_CUDA = _HAS_CUDA and bool(getattr(jt.compiler, "is_cuda", False))
+_HAS_CUDA_OR_ROCM = _HAS_CUDA and (
+    _HAS_NVIDIA_CUDA or bool(getattr(jt.compiler, "has_rocm", False))
+)
+try:
+    _triton_spec = importlib.util.find_spec("triton")
+    _triton_paths = getattr(_triton_spec, "submodule_search_locations", None)
+    _HAS_TRITON = bool(
+        _triton_paths
+        and getattr(_triton_spec, "loader", None) is not None
+        and not getattr(sys.modules.get("triton"), "__triton_shim__", False)
+        and not getattr(sys.modules.get("triton"), "__jittor_triton_shim__", False)
+        and importlib.machinery.PathFinder.find_spec("triton.compiler", _triton_paths) is not None
+    )
+except (ImportError, ValueError):
+    _HAS_TRITON = False
 
 
 # =============================================================================
@@ -114,7 +130,7 @@ module {
     assert tb._analyze_ttir_written_params(ttir_reduce_ptr, 2) is None
 
 
-@pytest.mark.skipif(not (_HAS_CUDA and _HAS_TRITON), reason="requires CUDA and Triton")
+@pytest.mark.skipif(not (_HAS_NVIDIA_CUDA and _HAS_TRITON), reason="requires NVIDIA CUDA (PTX) and Triton")
 def test_triton_reduce_scan_pure_asm_and_hot_graph_cache(monkeypatch):
     """Real @triton.jit kernels with tl.sum/tl.cumsum/pure inline asm hit hot graph cache safely."""
     import triton
@@ -187,7 +203,7 @@ def test_triton_reduce_scan_pure_asm_and_hot_graph_cache(monkeypatch):
             ) is False
 
 
-@pytest.mark.skipif(not (_HAS_CUDA and _HAS_TRITON), reason="requires CUDA and Triton")
+@pytest.mark.skipif(not (_HAS_CUDA_OR_ROCM and _HAS_TRITON), reason="requires CUDA or ROCm and real Triton")
 def test_triton_hot_cache_scalar_width_and_constexpr_type_safety(monkeypatch):
     """Hot cache never truncates i64->i32, confuses bool/int constexpr, or crashes on None->Var."""
     import triton
@@ -238,7 +254,7 @@ def test_triton_hot_cache_scalar_width_and_constexpr_type_safety(monkeypatch):
         ) is False
 
 
-@pytest.mark.skipif(not (_HAS_CUDA and _HAS_TRITON), reason="requires CUDA and Triton")
+@pytest.mark.skipif(not (_HAS_CUDA_OR_ROCM and _HAS_TRITON), reason="requires CUDA or ROCm and real Triton")
 def test_triton_callable_grid_constexpr_and_hot_cache(monkeypatch):
     """Callable grid matches upstream Triton constexpr specialization and skips hot-cache recording."""
     import triton
@@ -601,7 +617,7 @@ def test_depthwise_conv1d_select_kernel_registration_and_cpu_fallback():
     assert select_kernel("nn.depthwise_conv1d", x_cpu, w_cpu, None, 1, 2, 1, 4) is None
     assert select_kernel("nn.depthwise_conv_transpose1d", x_cpu, w_cpu, None, 2, 1, 0, 4, 1) is None
 
-    if _HAS_CUDA:
+    if _HAS_NVIDIA_CUDA:
         with torch.no_grad():
             x_cu = x_cpu.cuda()
             w_cu = w_cpu.cuda()
@@ -625,6 +641,8 @@ def test_depthwise_conv1d_select_kernel_registration_and_cpu_fallback():
 ])
 def test_depthwise_conv1d_and_transpose1d_dtypes_and_params(dtype, rtol, atol):
     """Parity across fp32/fp16/bf16/fp64, bias/None, stride/pad/dilation/output_padding, smem & direct paths."""
+    if dtype == torch.float64 and not _HAS_NVIDIA_CUDA:
+        pytest.skip("float64 depthwise conv1d requires NVIDIA CUDA")
     rng = np.random.default_rng(123)
     with torch.no_grad():
         # Conv1d cases: small tile, multi-tile (>1024), strided/dilated, and direct fallback (tile_span > 10240)
@@ -804,8 +822,9 @@ def test_depthwise_conv1d_and_transpose1d_autocast_parity(ac_dtype, rtol, atol):
             assert select_kernel("nn.depthwise_conv_transpose1d", x_f32, w_f32, b_f32, 2, 1, 1, 6, 1) is None
 
             # Already-cast operands in the active autocast dtype DO use the fast CUDA kernel
-            assert select_kernel("nn.depthwise_conv1d", x_ac, w_ac, b_ac, 2, 2, 1, 6) is not None
-            assert select_kernel("nn.depthwise_conv_transpose1d", x_ac, w_ac, b_ac, 2, 1, 1, 6, 1) is not None
+            if _HAS_NVIDIA_CUDA:
+                assert select_kernel("nn.depthwise_conv1d", x_ac, w_ac, b_ac, 2, 2, 1, 6) is not None
+                assert select_kernel("nn.depthwise_conv_transpose1d", x_ac, w_ac, b_ac, 2, 1, 1, 6, 1) is not None
 
             # FP32 inputs under autocast must emit target autocast dtype matching cast reference
             y_c1 = F.conv1d(x_f32, w_f32, b_f32, stride=2, padding=2, groups=6)
@@ -823,7 +842,7 @@ def test_depthwise_conv1d_and_transpose1d_autocast_parity(ac_dtype, rtol, atol):
             np.testing.assert_allclose(y_ct1_ac.float().cpu().numpy(), ref_ct1.float().cpu().numpy(), rtol=rtol, atol=atol)
 
 
-@pytest.mark.skipif(not _HAS_CUDA, reason="requires CUDA")
+@pytest.mark.skipif(not _HAS_NVIDIA_CUDA, reason="requires NVIDIA CUDA depthwise conv1d kernel")
 @pytest.mark.parametrize("dt,xv,wv,bv,expected_c1,expected_ct", [
     (torch.float16, 128.125, 256.25, -32832.0, 0.03125, 0.0),
     (torch.bfloat16, 129.0, 258.0, -33280.0, 2.0, 0.0),

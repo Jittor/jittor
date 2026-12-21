@@ -12,7 +12,12 @@ import copy as _copy2
 import types as _types_nn_private
 import warnings
 from ...context import get_install_context
-from ...types import _dtype_to_str
+from ...types import (
+    _device_type_name,
+    _dtype_to_str,
+    _normalize_device_arg,
+    in_meta_device_context,
+)
 from jittor._core.flags import _output_requires_grad as _output_requires_grad_fn
 from jittor._runtime.dispatch import try_dispatch as _try_dispatch
 from ...tensor_state import latest_optimizer
@@ -1433,8 +1438,9 @@ def _try_single_round_rms_norm(x, normalized_shape, weight, eps):
                 and (x._storage_is_contiguous() or name in ("float16", "bfloat16"))):
             return _try_dispatch("nn.rms_norm.weightless.inference", x, eps)
         return None
+    wname = _dtype_to_str(weight.dtype)
     if (
-        _dtype_to_str(weight.dtype) != name
+        (wname != name and not (wname == "float32" and name in ("float16", "bfloat16")))
         or tuple(weight.shape) != normalized_shape
         or not weight._storage_is_contiguous()
     ):

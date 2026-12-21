@@ -9,6 +9,7 @@ from .cdist_cuda import cdist_l2_cuda, supports_cdist_l2
 from .topk_cuda import supports_wide_topk, wide_topk_cuda
 
 from jittor._runtime.dispatch import optional_kernel, register_kernel
+from jittor._runtime import step_capture
 from jittor._runtime.backend_libraries import get_library_ops
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._core.flags import _output_requires_grad, _stop_grad_outputs
@@ -334,11 +335,20 @@ def _repeat_interleave_indices_cuda(x, repeats, dim, output_size):
         )
 
 
-@optional_kernel("misc.stack_no_grad", _CUDA_CODE_BACKENDS)
+# This copy kernel uses only portable CodeOp indexing and a HIP-compatible
+# launch. Register it for native ROCm independently of the other CUDA kernels.
+@optional_kernel("misc.stack_no_grad", (*_CUDA_CODE_BACKENDS, "rocm"))
 def _stack_no_grad_cuda_fast(xs, dim, cpu_source=None):
     if _output_requires_grad(xs):
         return None
     n = len(xs)
+    if (4 <= n <= 32 and getattr(getattr(jt, 'compiler', None), 'has_rocm', False)
+            and all(isinstance(x, jt.Var) for x in xs)
+            and jt.core.dispatch_context(xs)[0] == 'rocm'):
+        from jittor.backends.rocm.kernels.concatenation import stack
+        result = stack(xs, dim)
+        if result is not None:
+            return result
     if n >= 4 and jt.flags.no_grad and not jt.flags.amp_reg:
         last = xs[-1]
         if isinstance(last, jt.Var) and not last.is_finished and last.ndim == 2:
@@ -368,40 +378,55 @@ def _stack_no_grad_cuda_fast(xs, dim, cpu_source=None):
     input_total = 1
     for size in base_shape:
         input_total *= int(size)
-    if input_total == 0 or suffix == 0:
+    if input_total == 0 or suffix == 0 or any(size < 0 for size in base_shape):
         return None
-    # A 1-D input is already the flat view the kernel indexes; reshaping it
-    # only built one more op per input.
-    flat_inputs = list(xs) if len(base_shape) == 1 else [x.reshape([-1]) for x in xs]
-    key = (n, suffix, cpu_source)
+    # On ROCm, preserve the lazy graph for a pair interleaved on the last
+    # axis when a narrow strided input would otherwise need a separate copy.
+    if (n == 2 and dim == len(base_shape) and jt.compiler.has_rocm
+            and (step_capture.tracing() or step_capture.active())
+            and jt.flags.use_cuda and not jt.flags.amp_reg
+            and any(not x._storage_is_contiguous() for x in xs)):
+        from jittor._core.dtypes import dtype_name
+        backend, device = jt.core.dispatch_context(xs)
+        ambient = jt.core._current_tensor_placement()
+        placement = int(xs[0].placement_backend)
+        if (backend == 'rocm' and device == jt.current_device()
+                and (ambient is None or ambient == (placement, device))
+                and dtype_name(base_dtype) in ('float16', 'bfloat16', 'float32')):
+            indices = [f'i{axis}' for axis in range(len(base_shape))]
+            first, second = [x.reindex(out_shape, indices) for x in xs]
+            return _stop_grad_outputs(jt.ternary(jt.index(out_shape, dim) == 0, first, second))
+    dense = [x if x._storage_is_contiguous() else x.contiguous() for x in xs]
+    flat_inputs = dense if len(base_shape) == 1 else [x.reshape([-1]) for x in dense]
+    key = (n, cpu_source)
     sources = _STACK_SOURCES.get(key)
     if sources is None:
         if len(_STACK_SOURCES) >= 256:
             _STACK_SOURCES.clear()
-        sources = _STACK_SOURCES[key] = _stack_sources(n, suffix, cpu_source)
+        sources = _STACK_SOURCES[key] = _stack_sources(n, cpu_source)
     cuda_src, cpu_src = sources
     return _stop_grad_outputs(jt.code(
         [input_total * n], base_dtype, flat_inputs,
-        cuda_src=cuda_src, cpu_src=cpu_src).reshape(out_shape))
+        cuda_src=cuda_src, cpu_src=cpu_src,
+        data={"suffix": int(suffix)}).reshape(out_shape))
 
 
-# (n, suffix, cpu_source) -> (cuda_src, cpu_src) of the stack kernel. Both are
-# fixed by the key, and building them was string work on every stack. `suffix`
-# follows the input shape, so the table is emptied when it grows large.
+# (n, cpu_source) -> (cuda_src, cpu_src) of the stack kernel. `suffix` is
+# passed at runtime via CodeOp `data["suffix"]` so varying sequence lengths do
+# not recompile a new kernel per shape.
 _STACK_SOURCES = {}
 
 
-def _stack_sources(n, suffix, cpu_source):
+def _stack_sources(n, cpu_source):
     write_lines = "\n".join(
         f"            @out(base_out + {i} * suffix + rem) = @in{i}(iid);"
         for i in range(n)
     )
     cuda_src = f"""
-    __global__ void stack_kernel(@ARGS_DEF) {{
+    __global__ void stack_kernel(@ARGS_DEF, index_t suffix) {{
         @PRECALC
         index_t tid = blockIdx.x * blockDim.x + threadIdx.x;
         index_t step = blockDim.x * gridDim.x;
-        const index_t suffix = {suffix};
         for (index_t iid = tid; iid < in0_shape0; iid += step) {{
             index_t prefix = iid / suffix;
             index_t rem = iid - prefix * suffix;
@@ -409,12 +434,13 @@ def _stack_sources(n, suffix, cpu_source):
 {write_lines}
         }}
     }}
+    const index_t suffix = (index_t)data["suffix"];
     int block = 256;
     int grid = (in0_shape0 + block - 1) / block;
     if (grid > 65535) grid = 65535;
-    stack_kernel<<<grid, block>>>(@ARGS);
+    stack_kernel<<<grid, block>>>(@ARGS, suffix);
     """
-    cpu_src = cpu_source(suffix, n, write_lines) if cpu_source is not None else ""
+    cpu_src = cpu_source(n, write_lines) if cpu_source is not None else ""
     return cuda_src, cpu_src
 
 

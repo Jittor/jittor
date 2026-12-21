@@ -139,11 +139,31 @@ _TOTAL_NODE_ID = getattr(_core, "_total_node_id", None)
 #: Ops whose output depends on more than their inputs. A captured graph
 #: replays the values it recorded, so a graph containing one of these is not
 #: re-runnable at all and capture refuses rather than repeating a draw.
-_NONDETERMINISTIC_OPS = ("random", "curand_random")
+_NONDETERMINISTIC_OPS = ("random", "curand_random", "hiprand_random")
 
 
 _capture_state = threading.local()
 _module_regions = ContextVar("module regions", default=None)
+_live_replays = weakref.WeakSet()
+_runtime_exiting = False
+
+
+def _prepare_runtime_exit(release_resources):
+    """Retire global inference captures before native runtime cleanup.
+
+    On successful exit the caller has already waited for submitted device
+    work. Releasing the marks and graph handles must not execute the kept
+    graph again, or evaluate any unrelated lazy output. On an error exit the
+    device context may already be lost; only disable subsequent native work
+    in the destructor and let process teardown reclaim the remaining state.
+    """
+    global _runtime_exiting
+    if _runtime_exiting:
+        return
+    _runtime_exiting = True
+    if release_resources:
+        for replay in list(_live_replays):
+            replay._discard_capture_without_execution()
 
 
 def graph_replay_barrier(reason):
@@ -955,6 +975,7 @@ class GraphReplay:
         # `jt.profile` reports these counters and any refusal for the region.
         from jittor.profiling import register_replay_source
         register_replay_source(self)
+        _live_replays.add(self)
         if example_inputs:
             self(*example_inputs)
 
@@ -969,7 +990,11 @@ class GraphReplay:
         # Without this a capture outlives everything: its nodes are marked so
         # the executor never finishes them, and nobody else knows to ask.
         try:
-            self.invalidate()
+            # Python may drop globally held modules only after the native
+            # atexit cleanup. Invalidation would execute the kept graph and
+            # recreate already destroyed library plans in that late phase.
+            if not _runtime_exiting and not sys.is_finalizing():
+                self.invalidate()
         except Exception:
             pass
 
@@ -1632,19 +1657,7 @@ class GraphReplay:
                     self._build_fast_replay(cap, args, kwargs)
         return out
 
-    def invalidate(self):
-        """Release the captured graph; the next call captures again.
-
-        Dropping the python reference is not enough. The graph's nodes were
-        deliberately left unfinished, and an unfinished node stays pending
-        forever -- every later sync collects it and runs it again. Two
-        recaptures and the device was executing three copies of the model per
-        call: nsys counted 321 kernels a step against eager's 130. So the
-        graph is handed back to the executor once with `keep_graph` off, which
-        collects it, finishes it, and lets it be reclaimed. That costs one
-        extra execution per invalidation, which is the price of not leaving a
-        zombie behind.
-        """
+    def _detach_capture(self):
         # The recording points into this graph's buffers, so it dies with it.
         self._fast_replay = None
         self._fast_rebuilder = None
@@ -1658,6 +1671,31 @@ class GraphReplay:
         self._graph_refused = None
         self._pending_out_bytes = 0
         cap, self._capture = self._capture, None
+        return cap
+
+    def _discard_capture_without_execution(self):
+        cap = self._detach_capture()
+        if cap is not None:
+            for output in cap.outputs:
+                if not output.is_finished:
+                    output._release_kept()
+
+    def invalidate(self):
+        """Release the captured graph; the next call captures again.
+
+        Dropping the python reference is not enough. The graph's nodes were
+        deliberately left unfinished, and an unfinished node stays pending
+        forever -- every later sync collects it and runs it again. Two
+        recaptures and the device was executing three copies of the model per
+        call: nsys counted 321 kernels a step against eager's 130. So the
+        graph is handed back to the executor once with `keep_graph` off, which
+        collects it, finishes it, and lets it be reclaimed. That costs one
+        extra execution per invalidation, which is the price of not leaving a
+        zombie behind.
+        """
+        if _runtime_exiting:
+            return
+        cap = self._detach_capture()
         if cap is None:
             return
         pending = [o for o in cap.outputs if not o.is_finished]

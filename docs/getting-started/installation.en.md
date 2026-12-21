@@ -58,6 +58,24 @@ print(jt.__version__, x.device)
 
 Both examples sum to 12. The GPU example checks the synchronized result on CUDA before reading the sum back to the host. Next, [train a model](quickstart.en.md).
 
+## AMD / Hygon GPU (ROCm / HIP)
+
+Install the device driver and complete HIP development toolchain (`hipcc`, HIP runtime, hipBLAS, rocPRIM, and hipRAND device headers; the Python package does not bundle these system dependencies). On Hygon DTK, point `ROCM_HOME` to the SDK root rather than its `hip/` subdirectory. See [AMD ROCm](../guides/hardware/rocm.en.md) and [platform support](../guides/hardware/platform-support.en.md) for optional library integrations (MIOpen, hipFFT, rocSOLVER, RCCL) and validation scope.
+
+```bash
+export JT_BACKEND=rocm
+export ROCM_HOME="${ROCM_HOME:-${ROCM_PATH:-/opt/rocm}}"
+python - <<'PYHIP'
+import jittor as jt
+assert jt.compiler.has_rocm and jt.get_device_count() > 0
+with jt.runtime.scope(use_cuda=1, backend_fallback="error"):
+    x = (jt.ones((2, 3)) + 1).sync()
+    assert x.location() == "device"
+    assert x.sum().item() == 12
+    print(jt.__version__, x.device)
+PYHIP
+```
+
 ## Troubleshooting
 
 | Symptom | Check first |

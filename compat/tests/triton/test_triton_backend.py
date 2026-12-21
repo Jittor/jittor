@@ -604,6 +604,8 @@ class TestOptionalPointerPacking(unittest.TestCase):
 
         class Driver:
             arch = 89
+            is_rocm = False
+            warp_size = 32
 
             def ensure_ctx(self):
                 pass
@@ -1452,6 +1454,311 @@ class TestTheLaunchBarrierNamesItsOperands(unittest.TestCase):
                         jt.flags.lazy_execution = prev_lazy
                         jt.flags.async_execution = prev_async
                         jt.flags.auto_graph_replay = prev_replay
+
+
+class TestRocmTritonBridgeContracts(unittest.TestCase):
+    """Host-runnable regressions for ROCm fast launch, device restore, and wave sizing."""
+
+    def test_kernel_meta_observes_signature_replacement_and_uncached_defaults(self):
+        import inspect, types
+        from jittor.compat.triton import backend as bridge
+
+        def fn(ptr, BLOCK: "tl.constexpr" = 64):
+            pass
+
+        k = types.SimpleNamespace(fn=fn, signature=inspect.signature(fn))
+        meta1 = bridge._get_kernel_meta(k)
+        self.assertEqual(meta1[4](123), (123, 64))
+
+        fn.__defaults__ = (128,)
+        k.signature = inspect.signature(fn)
+        meta2 = bridge._get_kernel_meta(k)
+        self.assertEqual(meta2[4](123), (123, 128))
+
+        k_uncached = types.SimpleNamespace(fn=fn, signature=None)
+        self.assertEqual(bridge._get_kernel_meta(k_uncached)[4](123), (123, 128))
+        fn.__defaults__ = (256,)
+        self.assertEqual(bridge._get_kernel_meta(k_uncached)[4](123), (123, 256))
+
+    def test_rocm_fast_run_restores_ambient_device_on_cold_compile_and_fallback(self):
+        import ctypes, inspect, types
+        from contextlib import ExitStack
+        from unittest import mock
+        from jittor.compat.triton import backend as bridge
+
+        class FakeVar:
+            is_cuda = True
+            is_finished = True
+            device_id = 1
+            dtype = "float32"
+            device_ptr_ready = 0x1000
+
+            def numel(self):
+                return 4
+
+        class FakeRt:
+            def __init__(self):
+                self.cur = 0
+
+            def cudaGetDevice(self, ptr):
+                ptr._obj.value = self.cur
+                return 0
+
+            def cudaSetDevice(self, dev):
+                self.cur = int(dev.value)
+                return 0
+
+        rt = FakeRt()
+
+        class FakeDriver:
+            is_rocm = True
+            warp_size = 64
+
+            def __init__(self, dev):
+                self.ordinal = dev
+
+            def ensure_ctx(self):
+                rt.cur = self.ordinal
+
+            def check_shared_memory(self, shared):
+                pass
+
+            def get_function(self, cubin, name):
+                return ctypes.c_void_p(0x9999)
+
+            def launch_rocm_fast(self, *args):
+                pass
+
+        def fn(x):
+            pass
+
+        kernel = types.SimpleNamespace(fn=fn, signature=inspect.signature(fn))
+        fake_jt = types.SimpleNamespace(
+            Var=FakeVar,
+            current_device=lambda: 0,
+            sync=lambda *a, **k: None,
+            core=types.SimpleNamespace(_preserve_step_readers=lambda *a, **k: None),
+        )
+        for compile_info, expected_ok in (
+            ({"cubin": b"x", "name": "k", "num_warps": 4, "shared": 0,
+              "scratch": 0, "profile_scratch": 0, "has_scratch": False, "has_profile_scratch": False}, True),
+            ({"cubin": b"x", "name": "k", "num_warps": 4, "shared": 0,
+              "scratch": 16, "profile_scratch": 0, "has_scratch": True, "has_profile_scratch": False}, False),
+        ):
+            rt.cur = 0
+            with ExitStack() as stack:
+                stack.enter_context(mock.patch.object(bridge, "_rocm_fast_env_allowed", return_value=True))
+                stack.enter_context(mock.patch.object(bridge, "_get_jt", return_value=fake_jt))
+                stack.enter_context(mock.patch.object(bridge, "_JT_VAR_TYPE", FakeVar))
+                stack.enter_context(mock.patch.object(bridge, "_FAST_COMPILE_CACHE", {}))
+                stack.enter_context(mock.patch.object(bridge, "_KERNEL_META_CACHE", {}))
+                stack.enter_context(mock.patch.object(bridge, "_ambient_runtime", return_value=rt))
+                stack.enter_context(mock.patch.object(bridge._Driver, "_insts", {1: FakeDriver(1)}))
+                stack.enter_context(mock.patch.object(bridge, "_compile", return_value=compile_info))
+                ok = bridge._try_rocm_fast_run(kernel, (FakeVar(),), {}, (1,), _skip_cap_check=True)
+                self.assertEqual(ok, expected_ok)
+                self.assertEqual(rt.cur, 0)
+
+    def test_rocm_fast_run_preserves_callable_grid_operand_replacement_on_fallback(self):
+        import inspect, types
+        from contextlib import ExitStack
+        from unittest import mock
+        from jittor.compat.triton import backend as bridge
+
+        def fn(src, dst):
+            pass
+
+        kernel = types.SimpleNamespace(fn=fn, signature=inspect.signature(fn))
+        orig_src, new_src, dst = object(), object(), object()
+
+        def grid(meta):
+            meta["src"] = new_src
+            return [1]
+
+        resolved = {}
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(bridge, "_rocm_fast_env_allowed", return_value=True))
+            stack.enter_context(mock.patch.object(bridge, "_get_jt", return_value=types.SimpleNamespace(Var=type("V", (), {}))))
+            stack.enter_context(mock.patch.object(bridge, "_JT_VAR_TYPE", type("V", (), {})))
+            stack.enter_context(mock.patch.object(bridge, "_KERNEL_META_CACHE", {}))
+            ok = bridge._try_rocm_fast_run(kernel, (orig_src, dst), {}, grid, _skip_cap_check=True, _resolved=resolved)
+        self.assertFalse(ok)
+        self.assertEqual(resolved["grid"], [1])
+        self.assertIs(resolved["bound_arguments"]["src"], new_src)
+        self.assertIs(resolved["bound_arguments"]["dst"], dst)
+
+    def test_graph_node_launch_uses_driver_warp_size_for_wave32_and_wave64(self):
+        import ctypes, inspect, types
+        from contextlib import ExitStack
+        from unittest import mock
+        from jittor.compat.triton import backend as bridge
+
+        class FakeVar:
+            is_cuda = True
+            is_finished = True
+            placement_backend = 3
+            device_id = 0
+            dtype = "float32"
+            _mem_ptr_now = 0x1000
+            nbytes = 16
+
+            def numel(self):
+                return 4
+
+            def _has_view_provenance(self):
+                return False
+
+            def _saved_storage_version(self):
+                return (0, id(self))
+
+        def fn(dst):
+            pass
+
+        param = types.SimpleNamespace(name="dst", is_constexpr=False, annotation_type=None,
+                                      do_not_specialize=False, do_not_specialize_on_alignment=False)
+        kernel = types.SimpleNamespace(fn=fn, signature=inspect.signature(fn), params=[param])
+
+        for expected_ws in (32, 64):
+            captured_cfg = []
+
+            class FakeHipDriver:
+                is_rocm = True
+                warp_size = expected_ws
+                lib = types.SimpleNamespace(hipModuleLaunchKernel=ctypes.c_void_p(0x1234))
+
+                def ensure_ctx(self):
+                    pass
+
+                def check_shared_memory(self, shared):
+                    pass
+
+                def get_function(self, cubin, name):
+                    return ctypes.c_void_p(0x5678)
+
+                def ensure_dynamic_shared(self, func, shared):
+                    pass
+
+            info = {
+                "cubin": b"x", "name": "k", "num_warps": 4, "shared": 0,
+                "scratch": 0, "scratch_align": 1, "profile_scratch": 0, "profile_scratch_align": 1,
+                "has_scratch": False, "has_profile_scratch": False, "n_ptx_params": 1,
+            }
+            with ExitStack() as stack:
+                stack.enter_context(mock.patch.dict(os.environ, {"JITTOR_TRITON_GRAPH_NODE": "1"}))
+                stack.enter_context(mock.patch.object(bridge, "_IS_ROCM_BACKEND", True))
+                stack.enter_context(mock.patch.object(bridge, "_is_var", side_effect=lambda v: isinstance(v, FakeVar)))
+                stack.enter_context(mock.patch.object(bridge, "_ambient_runtime", return_value=None))
+                stack.enter_context(mock.patch.object(bridge._Driver, "get", return_value=FakeHipDriver()))
+                stack.enter_context(mock.patch.object(bridge, "_compile", return_value=info))
+                stack.enter_context(mock.patch.object(bridge, "_written_param_indices", return_value={0}))
+                stack.enter_context(mock.patch.object(jt.ops, "cuda_launch",
+                                                      side_effect=lambda rb, wb, cfg, *a: captured_cfg.append(cfg)))
+                with jt.no_grad():
+                    ok = bridge._try_graph_node_launch(kernel, (FakeVar(),), {}, (1,))
+            self.assertTrue(ok)
+            self.assertEqual(len(captured_cfg), 1)
+            self.assertEqual(captured_cfg[0][6], 4 * expected_ws)
+
+    def test_rocm_fast_run_preserves_constexpr_and_none_across_callable_grid(self):
+        import inspect, types
+        from contextlib import ExitStack
+        from unittest import mock
+        from jittor.compat.triton import backend as bridge
+
+        class FakeVar:
+            is_cuda = True
+            is_finished = True
+            placement_backend = 3
+            device_id = 0
+            dtype = "float32"
+            _mem_ptr_now = 0x1000
+            device_ptr_ready = 0x1000
+            _storage_offset = staticmethod(lambda: 0)
+
+            def numel(self):
+                return 4
+
+            def _has_view_provenance(self):
+                return False
+
+            def _is_view(self):
+                return False
+
+        def fn(dst, opt, x_val, C):
+            pass
+
+        params = [
+            types.SimpleNamespace(name="dst", is_constexpr=False, annotation_type=None,
+                                  do_not_specialize=False, do_not_specialize_on_alignment=False),
+            types.SimpleNamespace(name="opt", is_constexpr=False, annotation_type=None,
+                                  do_not_specialize=False, do_not_specialize_on_alignment=False),
+            types.SimpleNamespace(name="x_val", is_constexpr=False, annotation_type=None,
+                                  do_not_specialize=False, do_not_specialize_on_alignment=False),
+            types.SimpleNamespace(name="C", is_constexpr=True, annotation_type=None,
+                                  do_not_specialize=False, do_not_specialize_on_alignment=False),
+        ]
+        kernel = types.SimpleNamespace(fn=fn, signature=inspect.signature(fn), params=params)
+
+        def mutating_grid(meta):
+            meta["C"] = 9
+            meta["opt"] = 7
+            meta["x_val"] = 100
+            return (1,)
+
+        compiled_calls = []
+
+        class FakeHipDriver:
+            is_rocm = True
+            warp_size = 64
+
+            def ensure_ctx(self):
+                pass
+
+            def check_shared_memory(self, shared):
+                pass
+
+            def get_function(self, cubin, name):
+                return 0x5678
+
+            def launch_rocm_fast(self, *args):
+                pass
+
+        def fake_compile(jitfn, signature, constants, options, **kw):
+            compiled_calls.append((dict(signature), dict(constants)))
+            return {
+                "cubin": b"x", "name": "k", "num_warps": 4, "shared": 0,
+                "scratch": 0, "profile_scratch": 0,
+                "has_scratch": False, "has_profile_scratch": False,
+            }
+
+        resolved = {}
+        fake_jt = types.SimpleNamespace(
+            Var=FakeVar,
+            core=types.SimpleNamespace(_preserve_step_readers=lambda xs: None),
+        )
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(bridge, "_rocm_fast_env_allowed", return_value=True))
+            stack.enter_context(mock.patch.object(bridge, "_get_jt", return_value=fake_jt))
+            stack.enter_context(mock.patch.object(bridge, "_JT_VAR_TYPE", FakeVar))
+            stack.enter_context(mock.patch.object(bridge, "_ambient_runtime", return_value=None))
+            stack.enter_context(mock.patch.object(bridge._Driver, "_insts", {0: FakeHipDriver()}))
+            stack.enter_context(mock.patch.object(bridge, "_compile", side_effect=fake_compile))
+            stack.enter_context(mock.patch.object(bridge, "_FAST_COMPILE_CACHE", {}))
+            ok = bridge._try_rocm_fast_run(
+                kernel, (FakeVar(), None, 3, 1), {}, mutating_grid,
+                _skip_cap_check=True, _resolved=resolved,
+            )
+        self.assertTrue(ok)
+        self.assertEqual(len(compiled_calls), 1)
+        sig, consts = compiled_calls[0]
+        self.assertEqual(sig["C"], "constexpr")
+        self.assertEqual(consts["C"], 1)
+        self.assertEqual(sig["opt"], "constexpr")
+        self.assertIsNone(consts["opt"])
+        self.assertEqual(resolved["bound_arguments"]["C"], 1)
+        self.assertIsNone(resolved["bound_arguments"]["opt"])
+        self.assertEqual(resolved["bound_arguments"]["x_val"], 100)
+        self.assertTrue(resolved["was_callable_grid"])
 
 
 if __name__ == "__main__":

@@ -8,6 +8,9 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #pragma once
+#include <algorithm>
+#include <thread>
+#include <vector>
 #include "bindings/pyjt/py_obj_holder.h"
 #include "bindings/pyjt/py_dtype.h"
 #include "bindings/pyjt/kernel_func.h"
@@ -514,15 +517,86 @@ DEF_IS(ArrayArgs, PyObject*) to_py_object(const T& a) {
     };
     if (a.dtype == ns_bfloat16) {
         // simple cast bfloat16 to float32
-        auto ptr = (uint16*)a.ptr;
+        auto ptr = (const uint16*)a.ptr;
         auto ptr2 = (uint32*)arr->data;
         int64 num = size/4;
-        for (int64 i=0; i<num; i++) {
-            ptr2[i] = ptr[offset(i)]<<16;
+        if (!a.storage_strides.size()) {
+            constexpr int64 kMinParallelElems = 65536;
+            if (num >= kMinParallelElems) {
+                unsigned hw = std::thread::hardware_concurrency();
+                int nthreads = (int)std::min<int64>(
+                    std::max<unsigned>(1, std::min<unsigned>(hw ? hw : 4, 16)),
+                    num / kMinParallelElems);
+                if (nthreads > 1) {
+                    struct ThreadJoinGuard {
+                        std::vector<std::thread>& threads;
+                        ~ThreadJoinGuard() {
+                            for (auto& th : threads)
+                                if (th.joinable()) th.join();
+                        }
+                    };
+                    std::vector<std::thread> threads;
+                    threads.reserve(nthreads - 1);
+                    ThreadJoinGuard guard{threads};
+                    int64 chunk = (num + nthreads - 1) / nthreads;
+                    auto worker = [ptr, ptr2](int64 begin, int64 end) {
+                        for (int64 i = begin; i < end; ++i)
+                            ptr2[i] = uint32(ptr[i]) << 16;
+                    };
+                    for (int t = 1; t < nthreads; ++t) {
+                        int64 b = t * chunk;
+                        int64 e = std::min(b + chunk, num);
+                        if (b < e) threads.emplace_back(worker, b, e);
+                    }
+                    worker(0, std::min(chunk, num));
+                } else {
+                    for (int64 i = 0; i < num; ++i) ptr2[i] = uint32(ptr[i]) << 16;
+                }
+            } else {
+                for (int64 i = 0; i < num; ++i) ptr2[i] = uint32(ptr[i]) << 16;
+            }
+        } else {
+            for (int64 i=0; i<num; i++) {
+                ptr2[i] = uint32(ptr[offset(i)])<<16;
+            }
         }
     } else {
         if (!a.storage_strides.size()) {
-            memcpy((void*)arr->data, (void*)a.ptr, size);
+            constexpr int64 kMinParallelBytes = 1 << 20;
+            if (size >= kMinParallelBytes) {
+                unsigned hw = std::thread::hardware_concurrency();
+                int nthreads = (int)std::min<int64>(
+                    std::max<unsigned>(1, std::min<unsigned>(hw ? hw : 4, 16)),
+                    size / kMinParallelBytes);
+                if (nthreads > 1) {
+                    const char* src = (const char*)a.ptr;
+                    char* dst = (char*)arr->data;
+                    struct ThreadJoinGuard {
+                        std::vector<std::thread>& threads;
+                        ~ThreadJoinGuard() {
+                            for (auto& th : threads)
+                                if (th.joinable()) th.join();
+                        }
+                    };
+                    std::vector<std::thread> threads;
+                    threads.reserve(nthreads - 1);
+                    ThreadJoinGuard guard{threads};
+                    int64 chunk = ((size + nthreads - 1) / nthreads + 63) & ~int64(63);
+                    auto worker = [src, dst](int64 begin, int64 end) {
+                        memcpy(dst + begin, src + begin, (size_t)(end - begin));
+                    };
+                    for (int t = 1; t < nthreads; ++t) {
+                        int64 b = t * chunk;
+                        int64 e = std::min(b + chunk, size);
+                        if (b < e) threads.emplace_back(worker, b, e);
+                    }
+                    worker(0, std::min(chunk, size));
+                } else {
+                    memcpy((void*)arr->data, (void*)a.ptr, size);
+                }
+            } else {
+                memcpy((void*)arr->data, (void*)a.ptr, size);
+            }
         } else {
             const auto bytes = a.dtype.dsize();
             for (int64 i=0; i<size/bytes; ++i)

@@ -22,6 +22,7 @@ from .graph import Graph
 from .node import Node, TraceError
 
 _FX_TRACING_STATE = threading.local()
+_HAS_FX_PROXY = False
 
 _COPY_META_FIELDS = [
     "stack_trace",
@@ -49,6 +50,11 @@ class Proxy(object):
     Attribute access is lazy: ``x.shape`` only becomes a ``getattr`` node when
     the result is used, and ``x.relu()`` becomes one ``call_method`` node.
     """
+
+    def __new__(cls, *args, **kwargs):
+        global _HAS_FX_PROXY
+        _HAS_FX_PROXY = True
+        return super(Proxy, cls).__new__(cls)
 
     def __init__(self, node, tracer=None):
         if node is None:
@@ -249,6 +255,8 @@ def wrap(f):
 
     @functools.wraps(f)
     def wrapped(*args, **kwargs):
+        if not _HAS_FX_PROXY:
+            return f(*args, **kwargs)
         proxy = _find_proxy((args, kwargs))
         if proxy is not None:
             return proxy.tracer.create_proxy(

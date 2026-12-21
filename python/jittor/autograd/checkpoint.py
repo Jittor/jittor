@@ -59,6 +59,13 @@ def _active_accelerator_devices(values=()):
     return (cur,) if cur >= 0 else ()
 
 
+def _rng_library():
+    import jittor as jt
+
+    return (jt.compile_extern.get_library("curand", load=True)
+            or jt.compile_extern.get_library("hiprand", load=True))
+
+
 def _ordered_cuda_rng(devices):
     import jittor as jt
 
@@ -80,7 +87,7 @@ def _rng_snapshot(devices=None):
     if devices and jt.compiler.has_acl:
         return cpu, "acl", tuple((dev, jt.core.rng_state("acl", dev)) for dev in devices)
     if devices and jt.has_cuda:
-        backend = jt.compile_extern.get_library("curand", load=True)
+        backend = _rng_library()
         payload = tuple(
             (dev, int(backend.curand_generator_seed(dev)), int(backend.curand_generator_offset(dev)))
             for dev in devices
@@ -101,7 +108,7 @@ def _rng_restore(state):
         for device, data in payload:
             jt.core.set_rng_state("acl", data, device)
     elif backend == "cuda":
-        lib = jt.compile_extern.get_library("curand", load=True)
+        lib = _rng_library()
         for device, seed, offset in payload:
             lib.curand_restore_state(device, seed & ((1 << 64) - 1), offset)
 

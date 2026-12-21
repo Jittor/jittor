@@ -83,6 +83,38 @@ PyObject* enter_tensor_frontend_scope(PyObject* type, PyObject* resolve_placemen
 // @pyjt(_leave_tensor_frontend_scope)
 void leave_tensor_frontend_scope(PyObject* token);
 
+// Bind the installed Torch frontend's canonical Tensor/Parameter/Buffer types,
+// canonical disabled `__torch_function__` sentinel & owning module dict, and
+// canonical `TensorObjectState` type (snapshotting its exact C slot descriptors).
+// Passing None clears the corresponding slot. Returns a 9-tuple snapshot of the
+// previous bindings (including the 3 exact prior slot descriptors) for
+// `_restore_canonical_torch_frontend`.
+// @pyjt(_bind_canonical_torch_frontend)
+PyObject* bind_canonical_torch_frontend(PyObject* tensor_type, PyObject* param_type,
+                                        PyObject* buffer_type, PyObject* disabled_tf_fn,
+                                        PyObject* cuda_api_dict, PyObject* object_state_type);
+
+// Restore the exact 9-slot canonical frontend snapshot returned by
+// `_bind_canonical_torch_frontend` without re-reading class descriptors.
+// @pyjt(_restore_canonical_torch_frontend)
+void restore_canonical_torch_frontend(PyObject* snapshot);
+
+// True only for exact native `jt.Var` or the exact installed canonical Torch
+// `Tensor` (and, when `allow_param_and_buffer` is true, canonical `Parameter`
+// or `Buffer`). Rejects all user subclasses regardless of copied class markers.
+EXTERN_LIB bool is_canonical_plain_torch_type(PyTypeObject* type, bool allow_param_and_buffer);
+
+// True when `_PyType_Lookup(type, "__torch_function__")` is absent, None, or
+// the exact canonical disabled hook (either direct or wrapped in an exact
+// built-in `staticmethod`) AND the owning module dict still maps to that exact
+// sentinel. Never invokes user descriptors or properties.
+EXTERN_LIB bool is_canonical_disabled_torch_function(PyTypeObject* type);
+
+// True when `raw_state` is an exact instance of the installed canonical
+// `TensorObjectState` with unmodified C slot descriptors for `scalar_marker`,
+// `data_owner`, and `force_cpu`.
+EXTERN_LIB bool is_canonical_object_state_type(PyObject* raw_state);
+
 // Generated binding scopes infer a frontend only when none is already active.
 // A plain native Var never overrides its caller's explicit frontend choice.
 class PyTensorFrontendScope {

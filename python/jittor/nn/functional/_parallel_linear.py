@@ -107,7 +107,7 @@ class LinearDiscovery:
         if not value._storage_is_contiguous():
             return
         context = dispatch_context(value, *operands)
-        if context.backend != "cuda":
+        if context.backend not in ("cuda", "rocm"):
             return
         mark = (int(value.id), shape, dtype, context.device_id)
         call = (key, operands, tuple(_version(t) for t in operands))
@@ -214,7 +214,7 @@ class PackedLinears:
                 or not value._storage_is_contiguous()):
             return None
         context = dispatch_context(value, weights)
-        if context.backend != "cuda" or context.device_id != device:
+        if context.backend not in ("cuda", "rocm") or context.device_id != device:
             return None
         if tuple(_version(t) for t in live) != checks:
             return None

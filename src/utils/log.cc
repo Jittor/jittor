@@ -608,8 +608,11 @@ int register_sigaction() {
         // installing it there can kill the kernel during otherwise successful
         // parallel compilation. Jupyter already has the same exception above
         // for SIGINT; preserve its SIGCHLD ownership as well.
-        if (getenv("JPY_PARENT_PID") == nullptr)
-            sigaction(SIGCHLD, &sa, NULL);
+        if (getenv("JPY_PARENT_PID") == nullptr) {
+            struct sigaction chld_sa = sa;
+            chld_sa.sa_flags = SA_SIGINFO | SA_RESTART;
+            sigaction(SIGCHLD, &chld_sa, NULL);
+        }
         sigaction(SIGILL, &sa, NULL);
         sigaction(SIGBUS, &sa, NULL);
     }
@@ -878,10 +881,22 @@ int system_popen(const char* cmd, const char* cwd, string* captured) {
     FILE *ptr = popen(cmd2.c_str(), "r");
     if (!ptr) return -1;
     string output;
-    while (fgets(buf, BUFSIZ, ptr) != NULL) {
-        output += buf;
-        if (log_v)
-            std::cerr << buf;
+    for (;;) {
+        errno = 0;
+        if (fgets(buf, BUFSIZ, ptr) != NULL) {
+            output += buf;
+            if (log_v)
+                std::cerr << buf;
+            continue;
+        }
+        // A signal without SA_RESTART (such as an unrelated child's SIGCHLD)
+        // interrupts the pipe read; closing early via pclose() triggers EPIPE
+        // in Clang/hipcc when it flushes diagnostics (exiting with EX_IOERR=74).
+        if (errno == EINTR && !feof(ptr)) {
+            clearerr(ptr);
+            continue;
+        }
+        break;
     }
     if (output.size()) std::cerr.flush();
     // A wait status, not an exit code: see system_with_check.

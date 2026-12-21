@@ -262,11 +262,14 @@ class Logwrapper:
         caller = f.f_back.f_back if f is not None and f.f_back is not None else None
         # A frame referencing itself also keeps the caller's tensor locals alive.
         del f
-        if caller is not None:
-            info = inspect.getframeinfo(caller)
-            fileline = f"{os.path.basename(info.filename)}:{info.lineno}"
-        else:
-            fileline = "?"
+        try:
+            if caller is not None:
+                info = inspect.getframeinfo(caller)
+                fileline = f"{os.path.basename(info.filename)}:{info.lineno}"
+            else:
+                fileline = "?"
+        finally:
+            del caller
         if cc and hasattr(cc, "log"):
             cc.log(fileline, level, verbose, text)
         else:

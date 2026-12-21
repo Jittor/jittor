@@ -35,6 +35,32 @@ def test_unsupported_antialias_inputs_reject_and_ordinary_interpolation_works(de
     assert jt.core.backend_fallback_count() == before
 
 
+@pytest.mark.skipif(not jt.compiler.has_rocm, reason="real ROCm device required")
+@pytest.mark.parametrize("dtype, tolerance", [
+    (torch.float32, 2e-6), (torch.float16, 1e-3), (torch.bfloat16, 8e-3),
+])
+def test_rocm_antialias_bilinear_channels_last(dtype, tolerance):
+    # The height and width filters have different edge normalization.
+    height = np.array([[5, 3, 0], [0, 3, 5]], dtype=np.float64) / 8
+    width = np.array([[3, 3, 1, 0], [0, 1, 3, 3]], dtype=np.float64) / 7
+    pixels = np.arange(24, dtype=np.float32).reshape(1, 3, 4, 2) / 16
+    cotangent = np.arange(1, 9, dtype=np.float32).reshape(1, 2, 2, 2) / 8
+    expected = np.einsum("hi,wj,nijc->nchw", height, width, pixels)
+    expected_grad = np.einsum("hi,wj,nchw->nijc", height, width, cotangent)
+    with jt.runtime.scope(use_rocm=1), forbid_backend_fallbacks():
+        base = torch.tensor(pixels, device="cuda", dtype=dtype, requires_grad=True)
+        output = torch.nn.functional.interpolate(
+            base.permute(0, 3, 1, 2), size=(2, 2), mode="bilinear", antialias=True,
+        )
+        output.backward(torch.tensor(cotangent, device="cuda", dtype=dtype))
+        jt.sync_all(True)
+        assert output.dtype == base.grad.dtype == dtype
+        assert jt.core.dispatch_context([output, base.grad])[0] == "rocm"
+        assert output.location() == base.grad.location() == "device"
+        np.testing.assert_allclose(output.detach().float().cpu().numpy(), expected, atol=tolerance, rtol=0)
+        np.testing.assert_allclose(base.grad.float().cpu().numpy(), expected_grad, atol=tolerance, rtol=0)
+
+
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @pytest.mark.parametrize(
     "mode, output, gradient",

@@ -104,6 +104,52 @@ class TestFuseOpLimitKeepsThePlanAcyclic(JittorTestCase):
     device-independent and runs on every device.
     """
 
+    def test_control_path_between_fusable_ops(self, device):
+        values = np.arange(33, dtype=np.float32)
+        x = jt.array(values).stop_grad()
+        y = jt.array(values + 10).stop_grad()
+        jt.sync([x, y], device_sync=True)
+
+        a = x + 2
+        b = y + 3
+        b._add_dependency([a])
+        result = a + 4
+        result._add_dependency([b])
+        # Fusing the data edge a -> result would leave the path via b across
+        # two segments, each waiting for the other.
+        del a, b
+        jt.sync([result], device_sync=True)
+        np.testing.assert_array_equal(result.numpy(), values + 6)
+
+    def test_rank_can_increase_inside_a_fused_group(self, device):
+        x_values = np.linspace(-0.9, 0.9, 33, dtype=np.float32)
+        y_values = np.linspace(0.2, 1.1, 33, dtype=np.float32)
+        with jt.flag_scope(fuse_into_reduce=0, fuse_scalar_chains=0,
+                           fuse_tiny_op_limit=0, fuse_op_limit=0, fuse_op_hard_limit=2):
+            x = jt.array(x_values).stop_grad()
+            y = jt.array(y_values).stop_grad()
+            x.sync()
+            y.sync()
+            a = x.sin()
+            b = y.sin()
+            c = b.sin()
+            d = a + c
+            e = c + d
+            s = e + c
+            f = a.sin()
+            t = b + f
+            # The original op ranks decrease along every edge, but this does
+            # not bound a path across groups formed by earlier merges.
+            del a, b, c, d, e, f
+            jt.sync([s, t], device_sync=True)
+        a_ref = np.sin(x_values)
+        b_ref = np.sin(y_values)
+        c_ref = np.sin(b_ref)
+        np.testing.assert_allclose(s.numpy(), (c_ref + (a_ref + c_ref)) + c_ref,
+                                   rtol=2e-6, atol=2e-6)
+        np.testing.assert_allclose(t.numpy(), b_ref + np.sin(a_ref),
+                                   rtol=2e-6, atol=2e-6)
+
     def test_an_op_on_the_path_between_two_merged_ops(self, device):
         for dtype in ("float16", "bfloat16"):
             with self.subTest(dtype=dtype):
@@ -529,9 +575,74 @@ class TestControlDependencyAcyclicity(JittorTestCase):
         np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-4)
 
 
+def _bounded_tree_build(x, y, steps=13):
+    for i in range(steps):
+        x = (x * 0.75 - (y + (i % 3) * 0.125)).abs()
+    return x
+
+
+def _bounded_tree_reference(x, y, steps=13):
+    for i in range(steps):
+        x = np.abs(x * np.float32(0.75) - (y + np.float32((i % 3) * 0.125)))
+    return x
+
+
+class TestBoundedExpressionTrees(JittorTestCase):
+    """Hard-limit partitioning keeps single-use branches with their readers."""
+
+    def test_single_use_broadcast_branches_are_not_separate_kernels(self, device):
+        rng = np.random.RandomState(12)
+        x, y = [rng.randn(8, 16).astype(np.float32) for _ in range(2)]
+        a, b = jt.array(x), jt.array(y)
+        jt.sync([a, b])
+        with jt.no_grad(), jt.flag_scope(fuse_op_hard_limit=24, auto_flush_ops=0):
+            # Warm the exact structure before counting device launches.
+            _bounded_tree_build(a, b).sync()
+            with jt.profile_scope() as rep:
+                result = _bounded_tree_build(a, b).numpy()
+        np.testing.assert_allclose(result, _bounded_tree_reference(x, y), rtol=1e-5, atol=1e-6)
+        if jt.flags.use_cuda:
+            self.assertLessEqual(sum(int(row[2]) for row in rep[1:]), 5)
+            self.assertLessEqual(max(row[0].count("opkey") for row in rep[1:]), 24)
+            for row in rep[1:]:
+                # No detached full-size fill kernel for a scalar literal.
+                if "broadcast_to" in row[0]:
+                    self.assertIn("binary", row[0])
+
+    def test_bounded_tree_replay_reads_new_inputs(self, device):
+        class Branches(jt.nn.Module):
+            def execute(self, x, y):
+                return _bounded_tree_build(x, y)
+        run = jt.graph_replay(Branches().eval())
+        rng = np.random.RandomState(17)
+        with jt.no_grad(), jt.flag_scope(fuse_op_hard_limit=24, auto_flush_ops=0):
+            for _ in range(4):
+                x, y = [rng.randn(8, 16).astype(np.float32) for _ in range(2)]
+                a, b = jt.array(x), jt.array(y)
+                jt.sync([a, b])
+                np.testing.assert_allclose(run(a, b).numpy(), _bounded_tree_reference(x, y),
+                                           rtol=1e-5, atol=1e-6)
+        self.assertGreater(run.stats["replayed"], 0)
+
+    def test_shared_producers_and_multiple_sinks_remain_acyclic(self, device):
+        rng = np.random.RandomState(19)
+        x, y = [rng.randn(8, 16).astype(np.float32) for _ in range(2)]
+        a, b = jt.array(x), jt.array(y)
+        jt.sync([a, b])
+        with jt.no_grad(), jt.flag_scope(fuse_op_hard_limit=12, auto_flush_ops=0):
+            shared = _bounded_tree_build(a, b, 5)
+            outs = [_bounded_tree_build(shared, b, 5), _bounded_tree_build(shared, a, 5), shared]
+            jt.sync(outs)
+            got = [v.numpy() for v in outs]
+        ref = _bounded_tree_reference(x, y, 5)
+        for result, expected in zip(got, [_bounded_tree_reference(ref, y, 5), _bounded_tree_reference(ref, x, 5), ref]):
+            np.testing.assert_allclose(result, expected, rtol=1e-5, atol=1e-6)
+
+
 instantiate_device_type_tests(TestScalarChainsFuse, globals())
 instantiate_device_type_tests(TestGateGradientsStayBounded, globals())
 instantiate_device_type_tests(TestControlDependencyAcyclicity, globals())
+instantiate_device_type_tests(TestBoundedExpressionTrees, globals())
 
 
 if __name__ == "__main__":

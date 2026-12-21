@@ -100,6 +100,26 @@ def aten_eager_call(torch_mod, name, function, args, kwargs):
     if name == "linear":
         bias = args[2] if len(args) > 2 else kwargs.get("bias")
         return torch_mod.nn.functional.linear(args[0], args[1], bias)
+    if name in ("conv1d", "conv2d", "conv3d",
+                "conv_transpose1d", "conv_transpose2d", "conv_transpose3d"):
+        return getattr(torch_mod.nn.functional, name)(*args, **kwargs)
+    if name == "convolution":
+        inp, weight = args[0], args[1]
+        bias = args[2] if len(args) > 2 else kwargs.get("bias")
+        stride = args[3] if len(args) > 3 else kwargs.get("stride", 1)
+        padding = args[4] if len(args) > 4 else kwargs.get("padding", 0)
+        dilation = args[5] if len(args) > 5 else kwargs.get("dilation", 1)
+        transposed = bool(args[6]) if len(args) > 6 else bool(kwargs.get("transposed", False))
+        output_padding = args[7] if len(args) > 7 else kwargs.get("output_padding", 0)
+        groups = args[8] if len(args) > 8 else kwargs.get("groups", 1)
+        spatial_ndim = int(weight.ndim) - 2
+        if transposed:
+            return getattr(torch_mod.nn.functional, f"conv_transpose{spatial_ndim}d")(
+                inp, weight, bias, stride, padding, output_padding, groups, dilation
+            )
+        return getattr(torch_mod.nn.functional, f"conv{spatial_ndim}d")(
+            inp, weight, bias, stride, padding, dilation, groups
+        )
     if name == "embedding":
         weight, indices = args[0], args[1]
         padding_idx = args[2] if len(args) > 2 else kwargs.get("padding_idx", -1)

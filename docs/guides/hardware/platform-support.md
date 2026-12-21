@@ -13,7 +13,7 @@
 | 其他未经验证的 NVIDIA 型号、CUDA 13 或 Linux ARM64 | 部分支持 | 在目标 GPU 上核对驱动与工具链，并验证应用所需的算子和扩展。 |
 | [Ascend 910B](ascend-910b.md) · CANN 9 | 部分支持 | 单卡 ACL 算子和部分训练任务。多卡 HCCL、其他型号和精度组合需分别确认。 |
 | [Ascend 310P](ascend-310p.md) / 950PR | 部分支持 | 按型号检查推理、精度和算子。310P 矩阵计算尤其需要注意舍入误差。 |
-| [AMD ROCm](rocm.md) | 部分支持 | 提供 HIP 编译入口。MIOpen 与 RCCL 集成不支持。 |
+| [AMD ROCm](rocm.md) | 部分支持 | 原生 HIP 设备计算、hipBLAS、rocPRIM 与 hipRAND；SDK 提供对应开发库时支持可选 MIOpen、hipFFT、rocSOLVER 与 RCCL 集成。 |
 | [天数智芯 Corex](corex.md) | 部分支持 | 可检查 SDK 路径。设备计算与训练需要另行确认。 |
 
 ## 其他系统与 Python 版本

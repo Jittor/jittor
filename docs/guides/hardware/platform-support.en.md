@@ -13,7 +13,7 @@ Match your operating system, device and task. **Full** covers the stated workflo
 | Other unverified NVIDIA GPUs, CUDA 13 or Linux ARM64 | Partial | Check the driver and toolchain on the target GPU, then verify the operators and extensions your application needs. |
 | [Ascend 910B](ascend-910b.en.md) · CANN 9 | Partial | Single-device ACL operators and selected training paths. Check HCCL, other chips and dtypes separately. |
 | [Ascend 310P](ascend-310p.en.md) / 950PR | Partial | Check inference kernels and precision per model. Pay particular attention to rounding on 310P. |
-| [AMD ROCm](rocm.en.md) | Partial | HIP compilation entry point. MIOpen and RCCL integration are unsupported. |
+| [AMD ROCm](rocm.en.md) | Partial | Native HIP device execution, hipBLAS, rocPRIM and hipRAND; optional MIOpen, hipFFT, rocSOLVER and RCCL when present in the ROCm/DTK SDK. |
 | [Iluvatar Corex](corex.en.md) | Partial | SDK discovery. Device computation and training require separate checks. |
 
 ## Other operating systems and Python versions

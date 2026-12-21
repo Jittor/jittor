@@ -322,11 +322,10 @@ void FusedOp::prepare_fused_key(JK& jk) {
         jk << "«opkey" << i << JK::val;
         jk << op->name();
         const auto backend = uniform ? op->execution_backend_for(requested) : op->execution_backend();
-        if ((backend == BackendId::Cpu || backend == BackendId::Cuda)
+        if ((backend == BackendId::Cpu || backend == BackendId::Cuda || backend == BackendId::Rocm)
                 && ops.size() == 1 && op->is_op(op_ids::array())
                 && op->output(0)->num == 1) {
-            // Avoid resolving a codegen callback for a standalone CPU or
-            // CUDA scalar array. Its fragment is just the output dtype.
+            // ArrayOp's scalar fragment on these backends is just its output dtype.
             jk << "«T:" << op->output(0)->dtype();
         } else {
             op->prepare_fragment_on(jk, backend);
@@ -355,7 +354,25 @@ void FusedOp::prepare_fused_key(JK& jk) {
         // Pure elementwise/broadcast CUDA graphs eligible for NVRTC already
         // handle dynamic strided/broadcast shapes with __umulhi fast-divmod
         // and vec4/vec8 vectorization without per-shape nvcc recompilation.
-        if (high_rank_strided && !nvrtc_can_compile(this)) {
+        // Standalone ROCm ContiguousOp on 2/4-byte rank 2..6 tensors dispatches
+        // at runtime through try_rocm_contiguous_copy without reading compiled
+        // shapes, so specializing shapes only triggers per-seqlen hipcc storms.
+        bool rocm_runtime_contiguous = false;
+#ifdef IS_ROCM
+        if (high_rank_strided && ops.size() == 1
+                && ops[0]->is_op(op_ids::contiguous())
+                && (uniform ? execution_backend_for(requested) : execution_backend()) == BackendId::Rocm) {
+            for (auto& vi : vars) {
+                if (vi.type == 0) {
+                    int rank = (int)vi.var->shape.size();
+                    if (rank > 1 && rank <= 6 && (vi.var->dsize() == 2 || vi.var->dsize() == 4))
+                        rocm_runtime_contiguous = true;
+                    break;
+                }
+            }
+        }
+#endif
+        if (high_rank_strided && !rocm_runtime_contiguous && !nvrtc_can_compile(this)) {
             if (loop_options_origin != &loop_options_merged) {
                 for (auto& kv : *loop_options_origin) loop_options_merged.emplace(kv);
                 loop_options_origin = &loop_options_merged;
@@ -449,7 +466,8 @@ void FusedOp::execute_fused_prepared(JK& jk) {
     context = nullptr;
     if (PREDICT_BRANCH_NOT_TAKEN(jit_tier_mode() == 0) && tier0_try_execute_fused(this, jk))
         return;
-    if (jit_fused_ops.find_copy(jk.to_cstring(), (size_t)jk.size, context_owner)) {
+    if (jit_fused_ops.find_copy(jk.to_cstring(), (size_t)jk.size, context_owner)
+            && (use_nvrtc || !context_owner->nvrtc_kernel)) {
         // Take a reference under the cache lock, not a bare pointer: the cache
         // is bounded, and concurrent inserts or relay compiles may rehash or
         // evict entries.
@@ -1025,7 +1043,7 @@ static inline bool build_fused_kernel_key(
             || jit_tier_mode() == 0 || fop.ops.empty()
             || fop.ops.size() > kMaxCachedFusedOps)
         return false;
-    if (seg_backend != BackendId::Cpu && seg_backend != BackendId::Cuda)
+    if (seg_backend != BackendId::Cpu && seg_backend != BackendId::Cuda && seg_backend != BackendId::Rocm)
         return false;
     const uint8_t loop_opt_tag = classify_loop_options(fop.loop_options);
     if (PREDICT_BRANCH_NOT_TAKEN(loop_opt_tag == 255))
@@ -1077,7 +1095,7 @@ static inline bool build_fused_kernel_key(
     }
 
     FusedKernelHeader hdr;
-    hdr.on_accelerator = on_accel ? 1 : 0;
+    hdr.on_accelerator = static_cast<uint8_t>(seg_backend);
     hdr.cuda_math_tag = math_tag;
     hdr.use_int64_t = use_int64;
     hdr.use_nvrtc_flag = nvrtc_flag;
@@ -1180,7 +1198,7 @@ bool FusedOp::try_resolve_cached_kernel(
     // A replacement needs the full key, as does a request to log cache hits.
     if (PREDICT_BRANCH_NOT_TAKEN(!definition().compile_identity.empty()) || V_ON(100))
         return false;
-    if (seg_backend != BackendId::Cpu && seg_backend != BackendId::Cuda)
+    if (seg_backend != BackendId::Cpu && seg_backend != BackendId::Cuda && seg_backend != BackendId::Rocm)
         return false;
     const uint8_t loop_opt_tag = classify_loop_options(loop_options);
     if (PREDICT_BRANCH_NOT_TAKEN(loop_opt_tag == 255))
@@ -1198,7 +1216,7 @@ bool FusedOp::try_resolve_cached_kernel(
     // Tier 2A: Zero-hash, zero-lock inline per-segment slot on CachedExecPlan.
     if (cached_plan && wire) {
         auto sk = cached_plan->load_seg_kernel(rid);
-        if (sk && sk->hdr.on_accelerator == (uint8_t)on_accel
+        if (sk && sk->hdr.on_accelerator == static_cast<uint8_t>(seg_backend)
                 && sk->hdr.cuda_math_tag == math_tag
                 && sk->hdr.use_nvrtc_flag == nvrtc_flag
                 && sk->hdr.loop_opt_tag == loop_opt_tag

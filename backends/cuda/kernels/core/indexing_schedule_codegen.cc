@@ -1,4 +1,5 @@
 #include "indexing_codegen.h"
+#include "runtime/backend.h"
 
 namespace jittor {
 void cuda_loop_schedule(NanoVector o_shape, int* masks, int* tdims) {
@@ -8,7 +9,12 @@ void cuda_loop_schedule(NanoVector o_shape, int* masks, int* tdims) {
     // LOi bit 6: need for
     //    if need for, keep for range: for (int i@i=tid; tid<range; tid+=tnum)
     //    if not need for, replace range -> tnum, for -> int i@i = tid
-    int rtnum = 1024;
+    // A narrow slice such as [1,C,1] otherwise assigns all C elements
+    // to one block, even if C is several thousand. Distribute skinny
+    // copies over wave-sized blocks on ROCm; keep CUDA's schedule unchanged.
+    const bool skinny = accelerator_backend_id() == BackendId::Rocm
+        && o_shape.size() >= 2 && o_shape[o_shape.size()-1] == 1;
+    int rtnum = skinny ? 64 : 1024;
     // int max_tnum = {1024, 1024, 64, (1u<<31)-1, 65535, 65535};
     int loop_id = (int)o_shape.size()-1;
     int tid = 0;
@@ -19,7 +25,7 @@ void cuda_loop_schedule(NanoVector o_shape, int* masks, int* tdims) {
         int64 si = o_shape[loop_id];
         int mask = 1<<tid;
         if (tid==2) rtnum = std::min(64, rtnum);
-        if (si>rtnum*4) {
+        if (si>rtnum*(skinny ? 1 : 4)) {
             // need for, use tid(1<<i) and bx(8)
             mask |= 8|(1<<6);
             block_size = (si-1)/rtnum+1;

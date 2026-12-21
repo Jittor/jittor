@@ -22,6 +22,8 @@ import torch.nn.functional as F
 
 
 _HAS_CUDA = torch.cuda.is_available()
+_HAS_NVIDIA_CUDA = _HAS_CUDA and bool(getattr(jt.compiler, "is_cuda", False))
+_HAS_PINNED_MEMORY = (not _HAS_CUDA) or _HAS_NVIDIA_CUDA
 
 
 def _write_safetensors_file(path, parts, metadata=None):
@@ -51,6 +53,7 @@ def _write_safetensors_file(path, parts, metadata=None):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(not _HAS_PINNED_MEMORY, reason="pinned host allocator requires CPU-only or NVIDIA CUDA")
 def test_pin_memory_factories_and_edge_cases():
     """empty(..., pin_memory=True), zeros(..., pin_memory=True), and .pin_memory() edge cases."""
     p_default = torch.empty((32, 64), dtype=torch.bfloat16, pin_memory=True)
@@ -110,6 +113,7 @@ def test_pin_memory_factories_and_edge_cases():
         np.testing.assert_allclose(g_pin.numpy(), g.cpu().numpy(), rtol=1e-5, atol=1e-5)
 
 
+@pytest.mark.skipif(not _HAS_PINNED_MEMORY, reason="pinned host allocator requires CPU-only or NVIDIA CUDA")
 def test_pin_memory_preserves_autograd_when_requires_grad():
     """pin_memory() must preserve requires_grad and backward gradients when grad is enabled."""
     x = torch.randn((4, 8), dtype=torch.float32, device="cpu", requires_grad=True)
@@ -122,6 +126,7 @@ def test_pin_memory_preserves_autograd_when_requires_grad():
     np.testing.assert_allclose(x.grad.numpy(), np.full((4, 8), 3.0, dtype=np.float32))
 
 
+@pytest.mark.skipif(not _HAS_PINNED_MEMORY, reason="pinned host allocator requires CPU-only or NVIDIA CUDA")
 def test_pin_memory_preserves_noncontiguous_strides_and_rejects_broadcast():
     """pin_memory() preserves strides of transposed/stepped/interleaved/singleton views
     and rejects zero-stride broadcast views, matching PyTorch 2.11."""
@@ -152,7 +157,7 @@ def test_pin_memory_preserves_noncontiguous_strides_and_rejects_broadcast():
         expanded.pin_memory()
 
 
-@pytest.mark.skipif(not _HAS_CUDA, reason="requires CUDA")
+@pytest.mark.skipif(not _HAS_NVIDIA_CUDA, reason="requires NVIDIA CUDA (libcudart)")
 def test_pin_memory_grad_tracked_physically_pinned_before_first_gpu_kernel():
     """In a fresh process before any GPU kernel runs, gradient-tracked .pin_memory()
     must allocate physical page-locked host memory (cudaMemoryTypeHost) and preserve grads."""
@@ -249,6 +254,7 @@ print("SUBPROCESS_PIN_OK")
     assert "SUBPROCESS_PIN_OK" in proc.stdout
 
 
+@pytest.mark.skipif(not _HAS_PINNED_MEMORY, reason="pinned host allocator requires CPU-only or NVIDIA CUDA")
 def test_tensor_constructor_pin_memory_parity():
     """torch.tensor(..., pin_memory=True) pins CPU tensors (including 0-d and requires_grad) and ignores CUDA."""
     t_def = torch.tensor([1.0, 2.0], pin_memory=True)
@@ -290,7 +296,7 @@ def test_tensor_constructor_pin_memory_parity():
             torch.tensor(existing_cpu, device="cuda", pin_memory=True)
 
 
-@pytest.mark.skipif(not _HAS_CUDA, reason="requires CUDA")
+@pytest.mark.skipif(not _HAS_NVIDIA_CUDA, reason="requires NVIDIA CUDA pinned host allocator")
 def test_pin_memory_views_and_aliases_preserve_is_pinned_and_identity():
     """Zero-copy views/aliases of a pinned tensor stay is_pinned()==True and return self on pin_memory()."""
     # Ensure a GPU op has run so ambient CPU allocator state is exercised too.
@@ -395,7 +401,7 @@ def test_pin_memory_10k_iterations_no_leak():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(not _HAS_CUDA, reason="requires CUDA")
+@pytest.mark.skipif(not _HAS_NVIDIA_CUDA, reason="requires NVIDIA CUDA pinned host allocator")
 def test_pin_memory_and_async_stream_h2d_copy():
     """Async H2D copy_ into fresh empty CUDA dst on user stream and default stream."""
     cpu_src = torch.empty((256, 256), dtype=torch.bfloat16, pin_memory=True)
@@ -776,7 +782,10 @@ def test_set_contiguous_empty_and_0d_storage():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(not _HAS_CUDA, reason="requires CUDA")
+@pytest.mark.skipif(
+    not (_HAS_CUDA and not getattr(jt.compiler, "has_rocm", False)),
+    reason="requires CUDA or ACL unaliased in-place GraphReplay deferral",
+)
 def test_graph_replay_repeated_unaliased_inplace_add_and_frozen_dataclass():
     """Repeated `xs += block(x)` and nested frozen dataclass inputs capture and replay cleanly."""
 
@@ -959,6 +968,193 @@ def test_graph_replay_pending_buffer_mutation_applied_once(mode):
     assert rep.refused is not None
     assert bufs == [3.0, 4.0, 5.0], f"mode={mode}: buffer values {bufs} != [3.0, 4.0, 5.0]"
     assert outs == [4.0, 5.0, 6.0], f"mode={mode}: outputs {outs} != [4.0, 5.0, 6.0]"
+
+
+@pytest.mark.skipif(not _HAS_CUDA, reason="requires CUDA")
+def test_graph_replay_external_pending_empty_slice_write_hits_barrier():
+    """Closure-held pending external torch.empty mutated by basic slice assignment hits GraphReplay barrier."""
+    ext = torch.empty((4, 8), device="cuda", dtype=torch.float32)
+    if getattr(jt.compiler, "has_rocm", False):
+        assert not ext._mem_ptr_now, "expected ROCm torch.empty destination to start pending"
+    calls = [0]
+
+    def fn(v):
+        calls[0] += 1
+        ext[:2] = v
+        return ext[:2].sum()
+
+    rep = jt.graph_replay(fn)
+    with torch.no_grad():
+        out = rep(torch.ones((2, 8), device="cuda", dtype=torch.float32))
+    assert calls[0] == 1, f"expected single warm-up execution before refusal, got {calls[0]}"
+    assert rep.stats["captured"] == 0
+    assert rep.refused is not None and "warm-up" in rep.refused and "in-place" in rep.refused, (
+        f"expected warm-up in-place storage-update refusal, got {rep.refused!r}"
+    )
+    assert float(out.cpu().item()) == pytest.approx(16.0)
+
+
+def test_empty_like_and_zeros_like_honor_delegate_replacement_and_subclasses(monkeypatch):
+    """empty_like/zeros_like/ones_like/empty/zeros shortcuts respect subclasses and replaced delegates."""
+    import functools
+    from jittor.compat.torch.context import get_install_context
+    from jittor.compat.torch.installers import factories as _factories
+
+    dev = "cuda" if _HAS_CUDA else "cpu"
+    x = torch.randn((4, 8), device=dev, dtype=torch.float32)
+
+    class _TrackedSub(torch.Tensor):
+        @classmethod
+        def __torch_function__(cls, func, types, args=(), kwargs=None):
+            return ("sub", func.__name__)
+
+    sub = x.as_subclass(_TrackedSub)
+    assert torch.empty_like(sub) == ("sub", "empty_like")
+    assert torch.zeros_like(sub) == ("sub", "zeros_like")
+    assert torch.tril(sub) == ("sub", "tril")
+    assert torch.triu(sub) == ("sub", "triu")
+
+    # Metaclass __eq__ (raising or permissive) must never be invoked or bypass tril/triu dispatch.
+    _tensor_meta = type(torch.Tensor)
+
+    class _RaisingEqMeta(_tensor_meta):
+        __hash__ = _tensor_meta.__hash__
+
+        def __eq__(cls, other):
+            if cls is other:
+                return True
+            raise RuntimeError("metaclass __eq__ must not be called")
+
+    class _PermissiveEqMeta(_tensor_meta):
+        __hash__ = _tensor_meta.__hash__
+
+        def __eq__(cls, other):
+            return True
+
+    class _RaisingMetaSub(torch.Tensor, metaclass=_RaisingEqMeta):
+        @classmethod
+        def __torch_function__(cls, func, types, args=(), kwargs=None):
+            return ("raising_meta", func.__name__)
+
+    class _PermissiveMetaSub(torch.Tensor, metaclass=_PermissiveEqMeta):
+        @classmethod
+        def __torch_function__(cls, func, types, args=(), kwargs=None):
+            return ("permissive_meta", func.__name__)
+
+    sub_r = x.as_subclass(_RaisingMetaSub)
+    sub_p = x.as_subclass(_PermissiveMetaSub)
+    assert torch.tril(sub_r) == ("raising_meta", "tril")
+    assert torch.triu(sub_r) == ("raising_meta", "triu")
+    assert torch.tril(sub_p) == ("permissive_meta", "tril")
+    assert torch.triu(sub_p) == ("permissive_meta", "triu")
+
+    ctx = get_install_context(jt)
+    impls = dict(ctx.state["factory_implementations"])
+    calls = []
+    orig_empty_like = impls["empty_like"]
+    orig_zeros_like = impls["zeros_like"]
+
+    def custom_empty_like(*a, **kw):
+        calls.append("empty_like")
+        return orig_empty_like(*a, **kw)
+
+    def custom_zeros_like(*a, **kw):
+        calls.append("zeros_like")
+        return orig_zeros_like(*a, **kw)
+
+    monkeypatch.setitem(ctx.state, "factory_implementations", {
+        **impls, "empty_like": custom_empty_like, "zeros_like": custom_zeros_like,
+    })
+    out_e = torch.empty_like(x)
+    out_z = torch.zeros_like(x)
+    assert calls == ["empty_like", "zeros_like"]
+    assert tuple(out_e.shape) == (4, 8)
+    assert tuple(out_z.shape) == (4, 8)
+
+    # Replacement partials with permissive __eq__ or extra positional args or wrong
+    # accepts_dtype must never be mistaken for stock constructor delegates.
+    eq_calls = []
+
+    class _PermissiveEqCallable:
+        def __init__(self, tag, wrapped):
+            self._tag = tag
+            self._wrapped = wrapped
+
+        def __eq__(self, other):
+            return True
+
+        def __call__(self, *a, **kw):
+            eq_calls.append(self._tag)
+            return self._wrapped(*a, **kw)
+
+    bad_partials = {
+        "zeros_like": functools.partial(
+            _factories._constructor_adapter,
+            "zeros_like",
+            _PermissiveEqCallable("zeros_like_eq", _factories._native_creation.zeros_like),
+            True,
+        ),
+        "ones_like": functools.partial(
+            _factories._constructor_adapter,
+            "ones_like",
+            _PermissiveEqCallable("ones_like_eq", _factories._native_creation.ones_like),
+            False,
+        ),
+        "empty": functools.partial(
+            _factories._constructor_adapter,
+            "empty",
+            _PermissiveEqCallable("empty_eq", _factories._native_creation.empty),
+            True,
+        ),
+        "zeros": functools.partial(
+            _factories._constructor_adapter,
+            "zeros",
+            _PermissiveEqCallable("zeros_eq", _factories._native_creation.zeros),
+            True,
+        ),
+    }
+    monkeypatch.setitem(ctx.state, "factory_implementations", {**impls, **bad_partials})
+    torch.zeros_like(x)
+    torch.ones_like(x)
+    torch.empty((2, 3), device=dev, dtype=torch.float32)
+    torch.zeros((2, 3), device=dev, dtype=torch.float32)
+    assert eq_calls == ["zeros_like_eq", "ones_like_eq", "empty_eq", "zeros_eq"]
+
+    extra_arg_partial = functools.partial(
+        _factories._constructor_adapter,
+        "zeros_like",
+        _factories._native_creation.zeros_like,
+        True,
+        x,
+    )
+    wrong_flag_partial = functools.partial(
+        _factories._constructor_adapter,
+        "zeros_like",
+        _factories._native_creation.zeros_like,
+        False,
+    )
+    assert not _factories._is_stock_constructor_partial("zeros_like", extra_arg_partial)
+    assert not _factories._is_stock_constructor_partial("zeros_like", wrong_flag_partial)
+
+    # arange / tril / triu shortcuts must also respect replaced delegates.
+    extra_calls = []
+
+    def _wrap_delegate(tag, orig):
+        def _fn(*a, **kw):
+            extra_calls.append(tag)
+            return orig(*a, **kw)
+        return _fn
+
+    monkeypatch.setitem(ctx.state, "factory_implementations", {
+        **impls,
+        "arange": _wrap_delegate("arange", impls["arange"]),
+        "tril": _wrap_delegate("tril", impls["tril"]),
+        "triu": _wrap_delegate("triu", impls["triu"]),
+    })
+    torch.arange(4, device=dev)
+    torch.tril(x)
+    torch.triu(x)
+    assert extra_calls == ["arange", "tril", "triu"]
 
 
 @pytest.mark.parametrize("dev", ["cpu", "cuda"])

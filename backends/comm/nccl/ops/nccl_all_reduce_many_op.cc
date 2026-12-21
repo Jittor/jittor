@@ -104,7 +104,7 @@ void NcclAllReduceManyOp::jit_run() {
             // A single event orders all of those producers before the group.
             auto stream = nccl_stream_begin(wait_for_compute);
             wait_for_compute = false;
-            checkCudaErrors(ncclAllReduce(
+            checkNcclErrors(ncclAllReduce(
                 x->mem_ptr, y->mem_ptr, x->num,
                 nccl_dtype(x->dtype()), mean ? ncclAvg : ncclSum,
                 comm, stream));

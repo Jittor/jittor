@@ -58,6 +58,24 @@ print(jt.__version__, x.device)
 
 两个例子都应得到 12。GPU 示例先检查同步后的结果位于 CUDA 设备，再把求和结果读到主机。下一步可[训练模型](quickstart.md)。
 
+## AMD / 海光 GPU (ROCm / HIP)
+
+先安装设备驱动和完整的 HIP 开发工具链（`hipcc`、HIP 运行时、hipBLAS、rocPRIM 及 hipRAND 设备头文件；Python 包不内置这些系统依赖）。海光 DTK 需将 `ROCM_HOME` 指向 SDK 根目录（而非 `hip/` 子目录）。详细配置与可选算子库（MIOpen、hipFFT、rocSOLVER、RCCL）说明见 [AMD ROCm](../guides/hardware/rocm.md) 与[平台支持](../guides/hardware/platform-support.md)。
+
+```bash
+export JT_BACKEND=rocm
+export ROCM_HOME="${ROCM_HOME:-${ROCM_PATH:-/opt/rocm}}"
+python - <<'PYHIP'
+import jittor as jt
+assert jt.compiler.has_rocm and jt.get_device_count() > 0
+with jt.runtime.scope(use_cuda=1, backend_fallback="error"):
+    x = (jt.ones((2, 3)) + 1).sync()
+    assert x.location() == "device"
+    assert x.sum().item() == 12
+    print(jt.__version__, x.device)
+PYHIP
+```
+
 ## 安装遇到问题
 
 | 现象 | 先检查 |

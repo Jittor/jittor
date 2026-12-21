@@ -14,7 +14,7 @@ def cpu_device():
 
 
 def test_module_passes_canonical_functional_arguments_to_selected_kernel(monkeypatch):
-    owner = importlib.import_module("jittor.nn.modules.convolution_transpose")
+    owner = importlib.import_module("jittor.nn.functional.convolution_transpose")
     layer = jt.nn.ConvTranspose2d(4, 6, (2, 3), stride=(2, 3), padding=(0, 1),
                                   output_padding=(1, 2), groups=2, dilation=(1, 2))
     x = jt.ones((1, 4, 3, 4))
@@ -38,7 +38,7 @@ def test_module_passes_canonical_functional_arguments_to_selected_kernel(monkeyp
 
 @pytest.mark.parametrize("groups", [1, 2])
 def test_declined_module_and_function_keep_cpu_composite_numerics(monkeypatch, groups):
-    owner = importlib.import_module("jittor.nn.modules.convolution_transpose")
+    owner = importlib.import_module("jittor.nn.functional.convolution_transpose")
     declined = []
 
     def decline(operation, *args):
@@ -68,4 +68,19 @@ def test_declined_module_and_function_keep_cpu_composite_numerics(monkeypatch, g
             actual.sync(True)
             assert actual.location() == "cpu"
             np.testing.assert_allclose(actual.numpy(), expected, rtol=1e-6, atol=1e-6)
-    assert declined == ["conv_transpose2d"]
+    assert declined == ["conv_transpose2d", "conv_transpose2d"]
+
+
+def test_grouped_reference_uses_all_input_pixels_and_output_channel_groups(monkeypatch):
+    owner = importlib.import_module("jittor.nn.functional.convolution_transpose")
+    monkeypatch.setattr(owner, "select_kernel", lambda *args: None)
+    raw = np.arange(1, 121, dtype=np.float32).reshape(1, 4, 5, 6)
+    filt = np.arange(108, dtype=np.float32).reshape(4, 3, 3, 3) / 128
+    expected = np.zeros((1, 6, 3, 4), dtype=np.float32)
+    for ic, h, w, kh, kw in np.ndindex(4, 5, 6, 3, 3):
+        oh, ow = h + kh - 2, w + kw - 2
+        if 0 <= oh < 3 and 0 <= ow < 4:
+            oc = ic // 2 * 3
+            expected[:, oc:oc+3, oh, ow] += raw[:, ic, h, w, None] * filt[ic, :, kh, kw]
+    actual = jt.nn.conv_transpose2d(jt.array(raw), jt.array(filt), padding=2, groups=2)
+    np.testing.assert_array_equal(actual.numpy(), expected)

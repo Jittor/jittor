@@ -234,13 +234,15 @@ def _try_captured_indexed_store(self, slices, value):
         return False
     capturing = _owner.jt.core._state_capture_active()
     if not capturing:
-        if not (
+        rocm_eager = _owner.jt.flags.no_grad and getattr(_owner.jt.compiler, 'has_rocm', False)
+        acl_eager = (
             self.placement_backend == 2
             and (
                 _owner.jt.flags.no_grad
                 or (self.is_stop_grad() and value.is_stop_grad())
             )
-        ):
+        )
+        if not (rocm_eager or acl_eager):
             return False
     if getattr(self, '_torch_data_owner', None) is not None:
         return False
@@ -452,6 +454,38 @@ def _torch_setitem(self, slices, value):
         expanded = value.reshape(rhs_shape).broadcast(self.shape)
         _ip(self, _owner.jt.ternary(mask, expanded, self), preserve_storage=True)
         return self
+    # A prefix/full boolean mask assigned a scalar (for example vLLM GDN's
+    # ``initial_state[~prefill_has_initial_state, ...] = 0``) is a pure
+    # elementwise blend. Expressing it with ``jt.ternary`` avoids native
+    # setitem's synchronous ``jt.where(mask)`` GPU->CPU nonzero round-trip.
+    if (isinstance(slices, _NativeVar)
+            and getattr(self, "_torch_data_owner", None) is None
+            and _jittor_dtype_name(slices.dtype) in ("bool", "uint8")
+            and 1 <= slices.ndim <= self.ndim
+            and tuple(int(d) for d in slices.shape) == tuple(int(d) for d in self.shape[:slices.ndim])
+            and _var_is_cpu_resident(slices) == _var_is_cpu_resident(self)
+            and (isinstance(value, (int, float, bool))
+                 or (isinstance(value, _NativeVar) and value.ndim == 0))):
+        from jittor._core.var import device_scope_like
+        with device_scope_like(self, prefer_reference=True):
+            mask = slices != 0 if _jittor_dtype_name(slices.dtype) == "uint8" else slices
+            if mask.ndim < self.ndim:
+                mask = mask.reshape(tuple(mask.shape) + (1,) * (self.ndim - mask.ndim))
+            mask = mask.broadcast(self.shape)
+            if isinstance(value, _NativeVar):
+                rhs = value
+                if _var_is_cpu_resident(rhs) and not _var_is_cpu_resident(self):
+                    rhs = _make_cuda_resident(rhs, device=self.device)
+                elif not _var_is_cpu_resident(rhs) and _var_is_cpu_resident(self):
+                    rhs = _make_cpu_resident(rhs)
+                elif not _var_is_cpu_resident(rhs) and not _var_is_cpu_resident(self):
+                    if getattr(rhs, "device", None) != getattr(self, "device", None):
+                        rhs = _owner._move_to_cuda_index(rhs, self.device)
+                rhs = rhs.cast(self.dtype).broadcast(self.shape)
+            else:
+                rhs = _owner.jt.full(self.shape, value, dtype=self.dtype)
+            _ip(self, _owner.jt.ternary(mask, rhs, self), preserve_storage=True)
+        return self
     # A lower-rank boolean mask with a per-selected-row source (for example
     # SmolVLM's ``image_embeds[image_mask] = image_hidden_states[...]``) must
     # preserve the source graph. Native setitem mutates the destination
@@ -530,8 +564,20 @@ def _torch_setitem(self, slices, value):
         # Detached indexed stores must keep shared allocations (NumPy,
         # DLPack and retained aliases), like copy_ and the other in-place ops.
         fused, pair_tag = interleaved_rope.try_pair_assignment(self, slices, value)
-        result = _ip(self, fused if fused is not None else self.setitem(slices, value),
-                     preserve_storage=True, fresh_result=True)
+        private_result = False
+        if fused is not None:
+            rhs = fused
+        else:
+            functional = self.setitem
+            if (_owner.jt.compiler.has_rocm and _owner.jt.flags.no_grad
+                    and type(self) is _context.target_namespace.Tensor and not self._mem_ptr_now):
+                descriptor = _native['_native_functional_setitem']
+                if descriptor is not None:
+                    expected = descriptor.__get__(self, type(self))
+                    private_result = type(functional) is type(expected) and functional == expected
+            rhs = functional(slices, value)
+        result = _ip(self, rhs, preserve_storage=True, fresh_result=True,
+                     fresh_basic_result=private_result)
         interleaved_rope.remember_pair_assignment(self, pair_tag)
         return result
     result = _orig_setitem(self, slices, value)
@@ -561,7 +607,7 @@ def _optimizer_write_scope():
         _OPTIMIZER_WRITES[0] -= 1
 
 
-def _copy_detached_storage(self, value, *, fresh_result=False):
+def _copy_detached_storage(self, value, *, fresh_result=False, fresh_basic_result=False):
     # Optimizer buckets retain detached aliases of dense slices. Rebinding a
     # holder would leave those aliases reading the old allocation. Only use
     # the native imperative store when no differentiable RHS edge is needed.
@@ -600,7 +646,8 @@ def _copy_detached_storage(self, value, *, fresh_result=False):
         if not self._mem_ptr_now:
             if (not _OPTIMIZER_WRITES[0]
                     and capture_local
-                    and _owner.jt.core._try_defer_unaliased_inplace(self, value, fresh_result)):
+                    and _owner.jt.core._try_defer_unaliased_inplace(
+                        self, value, fresh_result, fresh_basic_result)):
                 return True
             self.sync(False, False)
             if self._mem_ptr_now and not capture_local:
@@ -646,7 +693,7 @@ def _copy_detached_storage(self, value, *, fresh_result=False):
     return True
 
 
-def _ip(self, value, preserve_storage=False, *, fresh_result=False):
+def _ip(self, value, preserve_storage=False, *, fresh_result=False, fresh_basic_result=False):
     if getattr(self, "_is_meta", False):
         # The native write primitive validates metadata and increments the
         # version without allocating data. It never turns a real CPU Var into
@@ -670,7 +717,8 @@ def _ip(self, value, preserve_storage=False, *, fresh_result=False):
                 raise RuntimeError("a leaf Variable that requires grad is being used in an in-place operation.")
             if self._view_base_is_trainable_leaf():
                 raise RuntimeError("a view of a leaf Variable that requires grad is being used in an in-place operation.")
-        if _copy_detached_storage(self, value, fresh_result=fresh_result):
+        if _copy_detached_storage(self, value, fresh_result=fresh_result,
+                                  fresh_basic_result=fresh_basic_result):
             return self
     # Keep the RHS graph through an in-place operation. start_grad() on an
     # already connected result would replace its graph with a fresh leaf.
@@ -829,6 +877,21 @@ def _copy_(self, other, non_blocking=False):
     # Preserve no-grad alias diagnostics before the generic leaf checks.
     # All checks still precede constructing or storing a result.
     self._check_inplace_autograd()
+    if (_owner.jt.compiler.has_rocm and _owner.jt.flags.no_grad and isinstance(other, _NativeVar)
+            and not self._mem_ptr_now and self._producer_name() == "empty"
+            and self.shape == other.shape and self.dtype == other.dtype
+            and self.placement_backend > 0 and self.placement_backend == other.placement_backend
+            and self.device_id == other.device_id and self.numel() > 0):
+        # Prepare an unallocated destination and its source together. Use the
+        # same physical/logical storage writers as the generic in-place path.
+        from jittor._runtime import step_capture
+        if (not getattr(_GRAPH_REPLAY_STATE, "stack", ()) and not step_capture.tracing()
+                and not _owner.jt.core.graph_capture_active()):
+            _owner.jt.sync([self, other], False, False)
+            if self._mem_ptr_now and other._mem_ptr_now:
+                if not self._copy_view_into(other):
+                    self._copy_into(other, False)
+                return self
     if not _owner.jt.flags.no_grad and self.requires_grad:
         if self.is_leaf:
             raise RuntimeError("a leaf Variable that requires grad is being used in an in-place operation.")
@@ -2040,6 +2103,8 @@ def _var_cpu(self, *a, **k):
 
 
 def _var_cuda(self, device=None, *a, **k):
+    if self._is_meta:
+        raise NotImplementedError("Cannot copy out of meta tensor; no data!")
     # `.cuda()` with no argument is `.to("cuda")`, and a bare "cuda" is the
     # *current* device in torch. Passing `device=None` down instead made the
     # placed branch below read the Var's own device and keep it there, so
@@ -2134,7 +2199,12 @@ def _complex_scalar_var(value, like=None):
     dtype = _owner.np.complex64
     if like is not None and _jittor_dtype_name(like.dtype) in ("float64", "complex128"):
         dtype = _owner.np.complex128
-    return _owner.jt.array(_owner.np.asarray(value, dtype=dtype)).stop_grad()
+    data = _owner.np.asarray(value, dtype=dtype)
+    if like is None:
+        return _owner.jt.array(data).stop_grad()
+    from jittor._core.var import device_scope_like
+    with device_scope_like(like, prefer_reference=True):
+        return _owner.jt.array(data).stop_grad()
 
 
 def _ndarray_operand_var(value, like):
@@ -2211,8 +2281,11 @@ def _narrow(self, dim, start, length):
 
 
 def _stride(self, dim=None):
-    layout = getattr(self, "_jittor_torch_meta_layout", None)
-    st = layout[0] if layout is not None else tuple(self._storage_strides())
+    d = getattr(self, "__dict__", None)
+    if d is not None and "_jittor_torch_meta_layout" in d:
+        st = d["_jittor_torch_meta_layout"][0]
+        return tuple(st) if dim is None else st[dim]
+    st = self._storage_strides()
     if dim is None:
         return tuple(st)
     return st[dim]

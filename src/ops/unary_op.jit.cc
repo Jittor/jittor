@@ -88,15 +88,25 @@ void UnaryOp::jit_run() {
                 )
             )
             for (index_t i=0; i<num; i++) {
-                @if(XSTRIDED,
-                    index_t xi = 0;
-                    @for(d, 0, DIM,
-                        @if(XSMASK>>d&1,
-                            xi += @if(d==DIM-1, @if(d, (i % xshape@d), i), @if(d, (i / xabove@d % xshape@d), (i / xabove@d))) * xstride@d;
-                        )
+                @if(@is_def(JIT_rocm) && XSTRIDED && DIM > 0,
+                    index_t jt_flat_n@{DIM-1} = i;
+                    @for(d, DIM-1, 0, -1,
+                        index_t jt_flat_n@{d-1} = jt_flat_n@d / xshape@d;
+                        index_t jt_flat_c@d = jt_flat_n@d - jt_flat_n@{d-1} * xshape@d;
                     )
+                    index_t jt_flat_c0 = jt_flat_n0;
+                    index_t xi = 0 @for(d, 0, DIM, @if(XSMASK>>d&1, + jt_flat_c@d * xstride@d));
                 ,
-                    index_t xi = i;
+                    @if(XSTRIDED,
+                        index_t xi = 0;
+                        @for(d, 0, DIM,
+                            @if(XSMASK>>d&1,
+                                xi += @if(d==DIM-1, @if(d, (i % xshape@d), i), @if(d, (i / xabove@d % xshape@d), (i / xabove@d))) * xstride@d;
+                            )
+                        )
+                    ,
+                        index_t xi = i;
+                    )
                 )
                 yp[i] = @expand_op(@OP, @Ty, xp[xi], @Tx);
             }

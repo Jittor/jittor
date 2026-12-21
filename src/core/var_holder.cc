@@ -416,9 +416,10 @@ DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 VarHolder* VarHolder::physical_storage_window() {
     var->require_storage("physical storage window");
+    const auto backend = allocation_device(var->allocator).backend;
     USER_CHECK(runtime_flag_no_grad() && var->is_finished() && var->num > 0
-            && var->allocator && allocation_device(var->allocator).backend == BackendId::Cuda)
-        << "physical storage window requires a materialized CUDA tensor in no_grad mode";
+            && (backend == BackendId::Cuda || backend == BackendId::Rocm))
+        << "physical storage window requires a materialized CUDA or ROCm tensor in no_grad mode";
     for (int axis = 0; axis < var->shape.size(); ++axis)
         USER_CHECK(var->storage_stride(axis) > 0)
             << "physical storage window requires positive strides";
@@ -1106,14 +1107,43 @@ void VarHolder::copy_into(VarHolder* src, bool sync_src) {
     copy_into_impl(src, sync_src, nullptr);
 }
 
+#if (defined(IS_CUDA) || defined(IS_ROCM)) && !defined(IS_COREX)
+#ifdef IS_ROCM
+EXTERN_LIB void rocm_fill_bytes(void* dst, Device device, int value, size_t size);
+#endif
+
+namespace {
+constexpr BackendId byte_fill_backend =
+#ifdef IS_ROCM
+    BackendId::Rocm;
+#else
+    BackendId::Cuda;
+#endif
+
+void fill_device_bytes(Var* var, int value, const char* trace_name) {
+    const Device device = allocation_device(var->allocator);
+    USER_CHECK(device.backend == byte_fill_backend) << "fill destination left its accelerator";
+    StepTraceDirectOpScope trace(trace_name, device.index, var->size);
+    backend_compute_stream_acquire();
+#ifdef IS_ROCM
+    rocm_fill_bytes(var->mem_ptr, device, value, var->size);
+#else
+    cuda_fill_bytes(var->mem_ptr, device, value, var->size);
+#endif
+    if (device.index >= 0 && device.index < 64)
+        backend_compute_stream_release(1ull << device.index);
+}
+} // namespace
+#endif
+
 bool VarHolder::try_fill_bool_cuda(bool value) {
     if (var->is_meta) return false;
-#if defined(IS_CUDA) && !defined(IS_COREX)
+#if (defined(IS_CUDA) || defined(IS_ROCM)) && !defined(IS_COREX)
     if ((!runtime_flag_no_grad() && !var->is_stop_grad())
             || state_capture_active() || graph_capture_active()
             || var->dtype() != ns_bool || var->num <= 0 || !var->is_contiguous()
             || var->capture_owners || var->flag(VarFlags::_kept)
-            || !var->placement.explicit_backend || var->placement.device.backend != BackendId::Cuda)
+            || !var->placement.explicit_backend || var->placement.device.backend != byte_fill_backend)
         return false;
     ExecutorEntryScope entry;
     if (var->device_id != current_device() || (view && !storage_view_is_physical())
@@ -1126,10 +1156,7 @@ bool VarHolder::try_fill_bool_cuda(bool value) {
     // A self-copy preserves prior readers, materializes the destination and
     // records one mutation. It never copies bytes or rebinds the storage.
     copy_into(this, false);
-    const Device device = allocation_device(var->allocator);
-    USER_CHECK(device.backend == BackendId::Cuda) << "bool fill destination left CUDA";
-    StepTraceDirectOpScope trace("fill_bool", device.index, var->size);
-    cuda_fill_bytes(var->mem_ptr, device, int(value), var->size);
+    fill_device_bytes(var, int(value), "fill_bool");
     return true;
 #else
     (void)value;
@@ -1138,12 +1165,12 @@ bool VarHolder::try_fill_bool_cuda(bool value) {
 }
 
 bool VarHolder::try_fill_zero_cuda() {
-#if defined(IS_CUDA) && !defined(IS_COREX)
+#if (defined(IS_CUDA) || defined(IS_ROCM)) && !defined(IS_COREX)
     if ((!runtime_flag_no_grad() && !var->is_stop_grad())
             || state_capture_active() || graph_capture_active()
             || var->num <= 0 || !var->is_contiguous()
             || var->capture_owners || var->flag(VarFlags::_kept)
-            || !var->placement.explicit_backend || var->placement.device.backend != BackendId::Cuda)
+            || !var->placement.explicit_backend || var->placement.device.backend != byte_fill_backend)
         return false;
     NanoString dt = var->dtype();
     if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16 && dt != ns_float64
@@ -1161,10 +1188,7 @@ bool VarHolder::try_fill_zero_cuda() {
     // A self-copy preserves prior readers, materializes the destination and
     // records one mutation; the zero memset is stream-ordered with no sync_all.
     copy_into(this, false);
-    const Device device = allocation_device(var->allocator);
-    USER_CHECK(device.backend == BackendId::Cuda) << "zero fill destination left CUDA";
-    StepTraceDirectOpScope trace("fill_zero", device.index, var->size);
-    cuda_fill_bytes(var->mem_ptr, device, 0, var->size);
+    fill_device_bytes(var, 0, "fill_zero");
     return true;
 #else
     return false;
@@ -1398,10 +1422,9 @@ static inline void unlink_from_hold_vars(VarHolder* self) {
 
 void VarHolder::release_from_holders() {
     if (PREDICT_BRANCH_NOT_TAKEN(!var)) return;
-    if (runtime_holder_state().contains(holder_link)) {
+    if (runtime_holder_state().contains(holder_link))
         unlink_from_hold_vars(this);
-        release_holder();
-    }
+    release_holder();
 }
 
 static auto make_array_from_pyobj = op_constructor<VarPtr, PyObject*>("array");
@@ -3533,6 +3556,12 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
         if (index->var->is_meta) return false;
     if (!runtime_flag_no_grad() || graph_capture_active()) return false;
     const bool capturing_step = state_capture_active();
+    if (!capturing_step && construction_target_backend(var) == BackendId::Rocm) {
+        if (keep_graph) return false;
+        async_exec_wait();
+        if (!runtime_flag_no_grad() || graph_capture_active() || state_capture_active() || keep_graph
+                || async_exec_inflight.load(std::memory_order_acquire)) return false;
+    }
     auto* root = is_view() ? view->base : this;
     if (!root || (view && !view->physical_storage)) return false;
     for (auto* sibling = root->views; sibling; sibling = sibling->next)
@@ -3542,16 +3571,23 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
     const int rank = target->shape.size();
     const int count = indices.size();
     const auto dtype = target->dtype();
+    const auto target_backend = construction_target_backend(target);
+    const bool hip_slice = target_backend == BackendId::Rocm;
     const bool single_axis = (count == 1 && axes.size() == 1 && axes[0] > 0);
-    const BackendId target_be = construction_target_backend(target);
+    if (hip_slice && !capturing_step && keep_graph) return false;
     if (rank <= 0 || rank > 16 || count <= 0 || count > rank || count != axes.size()
-            || (!single_axis && axes[0] != 0)
+            || (hip_slice ? count != 1 : (!single_axis && axes[0] != 0))
             || (dtype != ns_float32 && dtype != ns_bfloat16 && dtype != ns_float16)
             || source->dtype() != dtype
             || !source->is_contiguous() || source->shape.size() != rank - count + 1
-            || (target_be != BackendId::Cuda && target_be != BackendId::Acl)
-            || construction_target_backend(source) != target_be) return false;
-    if (target_be == BackendId::Acl
+            || (target_backend != BackendId::Cuda && target_backend != BackendId::Rocm
+                && target_backend != BackendId::Acl)
+            || construction_target_backend(source) != target_backend
+            || (hip_slice && source->device_id != target->device_id)) return false;
+    if (hip_slice && (target->num <= 0
+            || axes[0] < 0 || axes[0] >= rank
+            || (!capturing_step && (!target->is_finished() || !target->mem_ptr || target->flag(VarFlags::_kept))))) return false;
+    if (target_backend == BackendId::Acl
             && (count != 1 || root != this || !target->is_contiguous()
                 || target->storage_offset_bytes != 0))
         return false;
@@ -3566,7 +3602,33 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
         if (async_exec_inflight.load(std::memory_order_acquire) != 0)
             ring_lock.lock();
         allocation = canonical_locked(root->var);
-        if (!allocation->mem_ptr) {
+        if (hip_slice) {
+            if (!allocation->mem_ptr) return false;
+            if (!allocation->allocator || !allocation->allocator->can_share()
+                    || allocation_device(allocation->allocator).backend != BackendId::Rocm
+                    || allocation_device(allocation->allocator).index != target->device_id)
+                return false;
+            if (!capturing_step) {
+                if (allocation->flag(VarFlags::_kept)) return false;
+                if (allocation != target && allocation->input()
+                        && !allocation->input()->saved_storage_versions.empty())
+                    return false;
+                const auto target_ver = target->peek_storage_version();
+                const auto root_alias_ver = root->var->autograd_alias
+                    ? root->var->autograd_alias->version : nullptr;
+                if (!ring_lock.owns_lock())
+                    ring_lock.lock();
+                for (Var* peer = allocation->share_next;
+                     peer && peer != allocation;
+                     peer = peer->share_next) {
+                    if (peer->flag(VarFlags::_kept)
+                            || peer->peek_storage_version() != target_ver
+                            || (peer->autograd_alias
+                                && peer->autograd_alias->version != root_alias_ver))
+                        return false;
+                }
+            }
+        } else if (!allocation->mem_ptr) {
             // Outside step capture, allow writing directly into a freshly created,
             // unaliased, unread tensor (e.g. StaticCache prefill into torch.zeros)
             // by stopping fusion on the fresh producer so its buffer materializes
@@ -3594,14 +3656,26 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
     auto may_alias = [&](Var* value) {
         Var* cur = value;
         for (int hop = 0; hop < 8 && cur; ++hop) {
+            Var* root_value = nullptr;
             {
                 std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
                 if (async_exec_inflight.load(std::memory_order_acquire) != 0)
                     ring_lock.lock();
-                if (canonical_locked(cur) == allocation) return true;
+                root_value = canonical_locked(cur);
+                if (root_value == allocation) return true;
                 if (cur->share_next) {
                     for (Var* p = cur->share_next; p && p != cur; p = p->share_next)
                         if (p == allocation) return true;
+                }
+                if (hip_slice && root_value->share_next) {
+                    for (Var* p = root_value->share_next; p && p != root_value; p = p->share_next)
+                        if (p == allocation) return true;
+                }
+                if (hip_slice && !cur->mem_ptr && root_value->mem_ptr && allocation->mem_ptr) {
+                    const uintptr_t start = reinterpret_cast<uintptr_t>(allocation->mem_ptr);
+                    const uintptr_t other = reinterpret_cast<uintptr_t>(root_value->mem_ptr);
+                    if (other < start + allocation->storage_span_bytes()
+                            && other + root_value->storage_span_bytes() > start) return true;
                 }
                 if (cur->mem_ptr && allocation->mem_ptr) {
                     const uintptr_t begin = reinterpret_cast<uintptr_t>(allocation->mem_ptr);
@@ -3610,11 +3684,11 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
                     return candidate < end && candidate + cur->storage_span_bytes() > begin;
                 }
             }
-            auto* producer = cur->input();
+            auto* producer = (hip_slice ? root_value : cur)->input();
             if (!producer) return false;
             if (producer->is_op(op_ids::getitem()) || producer->is_op(op_ids::setitem())) return true;
             if (producer->is_storage_view()) {
-                if (producer->_inputs.empty()) return true;
+                if (hip_slice || producer->_inputs.empty()) return true;
                 cur = producer->input(0);
                 continue;
             }
@@ -3624,7 +3698,7 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
     };
     if (may_alias(source)) return false;
     const int64 rows = indices[0]->var->num;
-    const int64 src_rows = single_axis ? source->shape[axes[0]] : source->shape[0];
+    const int64 src_rows = (hip_slice || single_axis) ? source->shape[axes[0]] : source->shape[0];
     if (!rows || src_rows != rows || !source->num) return false;
     vector<bool> indexed(rank, false);
     vector<Var*> native_indices;
@@ -3634,7 +3708,9 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
         if (axis < 0 || axis >= rank || (i && axes[i-1] >= axis)
                 || index->shape.size() != 1 || index->num != rows || !index->is_contiguous()
                 || (index->dtype() != ns_int32 && index->dtype() != ns_int64)
-                || construction_target_backend(index) != target_be || may_alias(index)) return false;
+                || construction_target_backend(index) != target_backend
+                || (hip_slice && index->device_id != target->device_id)
+                || may_alias(index)) return false;
         indexed[axis] = true;
         native_indices.push_back(index);
     }
@@ -3642,7 +3718,7 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
     int dimension = 1;
     for (int i = 0; i < rank; ++i) {
         const int64 stride = target->storage_stride(i);
-        const int src_dim = single_axis ? i : dimension;
+        const int src_dim = (hip_slice || single_axis) ? i : dimension;
         if (stride < 0 || (!indexed[i] && source->shape[src_dim] != target->shape[i])) return false;
         if (!indexed[i]) ++dimension;
         if (target->shape[i] > 1) layout.emplace_back(stride, target->shape[i]);
@@ -3654,12 +3730,31 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
         extent = item.first * item.second;
     }
     check_inplace_autograd();
+    if (hip_slice && !capturing_step) {
+        auto readers = saved_storage_readers({allocation});
+        if (!readers.empty()) {
+            materialize_step_values(readers, false);
+            if (!allocation->mem_ptr) return false;
+        }
+    }
     if (!allocation->mem_ptr)
         allocation->set_flag(VarFlags::_stop_fuse, 1);
     static auto make_store = op_constructor<VarPtr, Var*, Var*, Var*, vector<Var*>&&, NanoVector>(
         "indexed_storage_write");
+    if (hip_slice) {
+        root->ensure_autograd_alias();
+        if (root != this) ensure_autograd_alias();
+    }
     auto updated = make_store(root->var, target, source, move(native_indices), axes);
-    *root = move(updated);
+    if (hip_slice && !capturing_step) {
+        // Submit the store while the caller still owns the result. In eager
+        // mode callers may discard the target holder immediately and retain
+        // only a view that shares its allocation.
+        VarHolder store(move(updated));
+        store.sync(false, false);
+    } else {
+        *root = move(updated);
+    }
     return true;
 }
 
@@ -4024,7 +4119,7 @@ static PyObject* collect_step_readback_guards(Var* var, int64 epoch,
         "array", "unary", "binary", "ternary", "broadcast_to", "reduce",
         "reindex", "reshape", "transpose", "getitem", "index", "clone",
         "copy", "where", "contiguous", "concat", "mapped_concat",
-        "cub_cumsum", "cub_where", "fuse_transpose",
+        "cub_cumsum", "cub_where", "rocprim_cumsum", "fuse_transpose",
         "fast_cat2", "fast_cat_n", "fast_scan", "fast_shape",
         "fast_unary_ext", "fast_binary_ext", "fast_masked_fill",
         "fast_repeat", "fast_gather", "fast_reduce_ext", "fast_arg_reduce",
@@ -4058,9 +4153,10 @@ static PyObject* collect_step_readback_guards(Var* var, int64 epoch,
                 // checked by value before every replay.
                 if (exposed_bytes <= 0 || value->size > exposed_bytes || !value->is_contiguous()
                         || !(value->dtype().is_int() || value->dtype().is_bool())
-                        || !value->allocator || dynamic_cast<ForeignAllocator*>(value->allocator)
-                        || allocation_device(value->allocator).backend != BackendId::Cuda)
+                        || !value->allocator || dynamic_cast<ForeignAllocator*>(value->allocator))
                     Py_RETURN_NONE;
+                const auto backend = allocation_device(value->allocator).backend;
+                if (backend != BackendId::Cuda && backend != BackendId::Rocm) Py_RETURN_NONE;
                 version = owner->saved_storage_version();
                 const int64 size = value->size;
                 auto array = owner->read_array(false);
@@ -4133,6 +4229,8 @@ PyObject* VarHolder::step_guarded_predicate(int64 epoch) {
     if (!allowed || var->num != 1 || !var->dtype().is_bool())
         Py_RETURN_NONE;
     ExecutorEntryScope entry;
+    // Attention predicates reduce a boolean score-sized expression to one
+    // value; permit up to 32 Mi elements while keeping traversal bounded.
     PyObjHolder guards(collect_step_readback_guards(var, epoch, 256, 32ll * 1024ll * 1024ll));
     if (!guards.obj) return nullptr;
     if (guards.obj == Py_None) Py_RETURN_NONE;
@@ -4219,7 +4317,9 @@ ScalarRead* scalar_read_slot(const ScalarReadKey& key) {
 
 bool use_scalar_read_cache(const Var* value, bool migrate) {
     return !migrate && runtime_flag_no_grad() && !keep_graph && !save_mem
-        && value->placement.explicit_backend && value->placement.device.backend == BackendId::Cuda
+        && value->placement.explicit_backend
+        && (value->placement.device.backend == BackendId::Cuda
+            || value->placement.device.backend == BackendId::Rocm)
         && !graph_capture_active() && runtime_jit_policy().cuda_kernel_math == "strict";
 }
 

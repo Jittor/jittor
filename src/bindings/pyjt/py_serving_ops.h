@@ -13,6 +13,19 @@ namespace jittor {
 PyObject* try_rms_norm_cuda(PyObject* x, PyObject* weight, PyObject* epsilon,
                            PyObject* source_fn);
 
+// Try an independent, stopped-gradient copy of a materialized ROCm tensor.
+// @pyjt(_try_eager_rocm_clone)
+PyObject* try_eager_rocm_clone_tensor(PyObject* source);
+
+// Bind the exact Torch Tensor type and its Python clone fallback.
+// @pyjt(_bind_rocm_clone)
+PyObject* bind_rocm_clone(PyObject* tensor_type, PyObject* fallback);
+
+// Build a batched FP32 ROCm norm and publish the scaled gradients.
+// @pyjt(_try_rocm_clip_grad_l2)
+PyObject* try_rocm_clip_grad_l2(PyObject* grads, PyObject* tensor_type,
+                               double max_norm, PyObject* source);
+
 // Copy a materialized graph output into caller-owned CUDA storage, or return
 // a zero-copy VarHolder referencing the static output buffer when `allow_direct`
 // is set (e.g. under `torch.compiler.cudagraph_mark_step_begin()`).
