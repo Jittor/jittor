@@ -1,8 +1,6 @@
 """ACL neural-network kernels without Module or facade replacement."""
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
-import ctypes
-import os
 import sys
 from numbers import Integral
 
@@ -54,35 +52,6 @@ def _dtype_in(value, names):
     """Whether ``value``'s dtype is one of ``names``, a set of canonical names."""
     dtype = value.dtype
     return str(dtype) in names or _jittor_dtype_name(dtype) in names
-
-
-_CE_SANITIZE_AVAILABLE = None
-
-
-def _ce_sanitize_available():
-    """Probe and pre-warm the C++ AscendC CE target sanitizer on the caller thread.
-
-    Returns False cleanly if ccec/toolchain/dlopen is unavailable or when
-    ACL_CE_SANITIZE_ASCENDC=0 is set, so cross_entropy_loss_acl falls back to
-    the pure-ACLNN path instead of aborting inside CrossEntropyLossOpRunner.
-    """
-    global _CE_SANITIZE_AVAILABLE
-    if os.environ.get("ACL_CE_SANITIZE_ASCENDC") == "0":
-        return False
-    if _CE_SANITIZE_AVAILABLE is not None:
-        return _CE_SANITIZE_AVAILABLE
-    ok = False
-    try:
-        core_path = getattr(getattr(jt, "core", None), "__file__", None)
-        if core_path:
-            fn = getattr(ctypes.CDLL(core_path), "jt_acl_ce_sanitize_available", None)
-            if fn is not None:
-                fn.restype = ctypes.c_int
-                ok = bool(fn())
-    except Exception:
-        ok = False
-    _CE_SANITIZE_AVAILABLE = ok
-    return ok
 
 
 def _is_real_runner(cls, suffix):
@@ -550,36 +519,6 @@ def cross_entropy_loss_acl(output, target, weight=None, ignore_index=None,
     target = target.reshape((-1,))
     if int(target.shape[0]) != int(output.shape[0]):
         return None
-
-    global _CROSS_ENTROPY_ACL
-    if (
-        CrossEntropyLossACL is _ORIG_CROSS_ENTROPY_ACL
-        and _ce_sanitize_available()
-        and (ignore_index is None or isinstance(ignore_index, Integral))
-        and int(output.shape[0]) <= 0x7FFFFFFF
-    ):
-        ignore_val = -1
-        if ignore_index is not None:
-            ign = int(ignore_index)
-            if 0 <= ign < classes:
-                ignore_val = ign
-        runner = _CROSS_ENTROPY_ACL
-        if runner is None:
-            runner = _CROSS_ENTROPY_ACL = CrossEntropyLossACL()
-        raw_loss, target_weight, denom = runner.sanitized(output, target, ignore_val)
-        if out_dt != "float32":
-            raw_loss = raw_loss.float32()
-        loss = raw_loss * target_weight
-        if reduction == "sum":
-            res = loss.sum()
-        elif reduction == "mean":
-            loss_sum = loss.sum()
-            if denom.shape != loss_sum.shape:
-                denom = denom.reshape(loss_sum.shape)
-            res = loss_sum / denom
-        else:
-            res = loss.reshape(target_shape)
-        return res.cast(out_dt) if out_dt != "float32" else res
 
     # jittor gives an out-of-range label -- and one equal to ignore_index --
     # weight zero and keeps it out of the mean's denominator. aclnnCrossEntropy

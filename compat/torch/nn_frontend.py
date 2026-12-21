@@ -6,7 +6,6 @@ from functools import partial
 from threading import Lock
 
 from jittor._core.dtypes import dtype_name
-from jittor._core import module as _core_module
 from jittor._runtime.graph_replay import _module_regions
 from .frontend import _default_tensor_dtype, make_parameter_type, tensor_frontend
 from .parameter_containers import make_parameter_containers
@@ -24,7 +23,6 @@ def module_setattr(module, name, value):
             raise TypeError(f"cannot assign '{type(value).__name__}' as child module '{name}'")
         # Sequential's registry, traversal and forward all read this mapping.
         layers[name] = value
-        _core_module._bump_train_epoch()
         return
     if getattr(type(value), "_torch_is_buffer", False) and not name.startswith("_"):
         module.register_buffer(name, value, persistent=getattr(value, "persistent", True))
@@ -53,18 +51,6 @@ def module_setattr(module, name, value):
         del attributes[name]
     if isinstance(value, owner.native_module) or value is None:
         return owner.native_module.__setattr__(module, name, value)
-    old = attributes.get(name)
-    if isinstance(old, owner.native_module):
-        attributes.pop("_jt_child_pairs", None)
-        _core_module._bump_train_epoch()
-    elif name == "is_train" and old != value:
-        _core_module._bump_train_epoch()
-    if isinstance(value, owner.backend.Var) or isinstance(old, owner.backend.Var) or name in (
-        "_buffer_names", "_parameter_names", "_non_parameter_names",
-        "_non_persistent_buffer_names", "_torch_parameter_mapping_override",
-    ):
-        attributes.pop("_jt_var_names", None)
-        _core_module._bump_var_epoch()
     object.__setattr__(module, name, value)
 
 

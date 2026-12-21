@@ -1175,9 +1175,6 @@ def _set_is_train(self, mode):
             swallowed("torch/installers/nn.py _set_is_train: m.is_train = mode", exc)
 
 
-from jittor._core import module as _core_module
-
-
 def _train(self, mode=True):
     """Torch's ``train(mode)``, recursing through each child's own ``train``."""
     # torch semantics: set this module's flag, then recurse into DIRECT
@@ -1654,38 +1651,6 @@ def _module_half(self):
 # torch), so a real reset is required. The prior no-op left grads silently
 # accumulating across steps. Clear only this module's parameters; an
 # optimizer can also own parameters belonging to other modules.
-import weakref as _weakref
-_ZERO_GRAD_PARAM_CACHE = _weakref.WeakKeyDictionary()
-if hasattr(_core_module, "_EPOCH_CLEAR_CALLBACKS"):
-    _core_module._EPOCH_CLEAR_CALLBACKS.append(_ZERO_GRAD_PARAM_CACHE.clear)
-
-
-def _zero_grad_fast_params(self):
-    """Return cached deduplicated parameter tuple for default ``parameters()`` when tree is static."""
-    epoch_key = (_core_module._TRAIN_TREE_EPOCH, _core_module._VAR_TREE_EPOCH)
-    cached = _ZERO_GRAD_PARAM_CACHE.get(self)
-    if cached is not None and cached[0] == epoch_key:
-        return cached[1]
-    # Check if every module in the cached walk uses default _var_attrs / _var_roles
-    # (otherwise dynamic custom parameter mappings must be re-walked every call).
-    walk_all = _core_module._walk_cached_tuple(self)
-    if walk_all is None:
-        return None
-    default_va = _core_module.Module._var_attrs
-    default_vr = _core_module.Module._var_roles
-    for _, mod in walk_all:
-        if (type(mod)._var_attrs is not default_va
-                or type(mod)._var_roles is not default_vr
-                or mod.__dict__.get("_torch_parameter_mapping_override") is not None):
-            return None
-    params = tuple(p for _, p in self._iter_named_vars("parameters", True))
-    if params:
-        _register_leaf_params(params)
-    if (_core_module._TRAIN_TREE_EPOCH, _core_module._VAR_TREE_EPOCH) == epoch_key:
-        _ZERO_GRAD_PARAM_CACHE[self] = (epoch_key, params)
-    return params
-
-
 def _zero_grad_live_modules(root):
     """Read each registered child as reached, including later siblings."""
     pending = [iter((root,))]
@@ -1736,23 +1701,20 @@ def _zero_grad(self, set_to_none=True):
              and original.__code__ is code and original.__defaults__ is defaults)
 
     params = None
-    if stock and type(set_to_none) is bool:
-        params = _zero_grad_fast_params(self)
-        if set_to_none:
-            from ...optimizer_adam import _clear_module_grad_slots, _grad_slot_protocol_intact
-            from ...context import get_install_context
-            frontend = get_install_context(jt).target_namespace
-            if _grad_slot_protocol_intact(frontend, check_grad_setter=True):
-                if params is None:
-                    view = parameters()
-                    if view._try_fast_materialize():
-                        params = view._items
-                canonical = (frontend.Tensor, frontend.nn.Parameter)
-                if (params is not None and all(type(p) in canonical for p in params)
-                        and _clear_module_grad_slots(params)):
-                    return None
-            # A setter or gradient finalizer may change the remaining tree.
-            params = None
+    if stock and set_to_none is True:
+        from ...optimizer_adam import _clear_module_grad_slots, _grad_slot_protocol_intact
+        from ...context import get_install_context
+        frontend = get_install_context(jt).target_namespace
+        if _grad_slot_protocol_intact(frontend, check_grad_setter=True):
+            view = parameters()
+            if view._try_fast_materialize():
+                params = view._items
+            canonical = (frontend.Tensor, frontend.nn.Parameter)
+            if (params is not None and all(type(p) in canonical for p in params)
+                    and _clear_module_grad_slots(params)):
+                return None
+        # A setter or gradient finalizer may change the remaining tree.
+        params = None
 
     if params is None:
         params = _zero_grad_live_params(self) if stock else parameters()
@@ -1874,7 +1836,6 @@ def _register_parameter(self, name, param):
     self.__dict__.setdefault("_buffer_names", set()).discard(name)
     self.__dict__.setdefault("_non_persistent_buffer_names", set()).discard(name)
     self.__dict__.pop("_jt_var_names", None)
-    _core_module._bump_var_epoch()
     object.__setattr__(self, name, param)
 
 
