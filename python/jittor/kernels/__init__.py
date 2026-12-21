@@ -15,8 +15,7 @@ __all__ = [
     "copy_prefix_async",
     "has_acl_fused_infer_attention", "acl_fused_infer_attention",
     "acl_paged_incre_flash_attention", "acl_incre_flash_attention",
-    "acl_rotary_position_embedding", "acl_fused_qk_norm_rope",
-    "acl_adaln_ops", "acl_kv_cache_scatter_5d", "acl_kv_cache_scatter_4d",
+    "acl_rotary_position_embedding",
 ]
 
 
@@ -297,9 +296,6 @@ def batch_triton_launches(kernels, *, allow_strided=False):
     return batch_launches(kernels, allow_strided=allow_strided)
 
 
-_ACL_KV_COPY_PROG = [None]
-_ACL_KV_COPY_PROG_TOK = [None]
-_ACL_KV_PUT_PROG = [None]
 
 
 def copy_prefix_async(dst, src):
@@ -341,53 +337,3 @@ def acl_rotary_position_embedding(*args, **kwargs):
     """Construct an ACL RotaryPositionEmbedding operator instance."""
     from jittor.backends.acl.kernels.ops.rope_op import RotaryPositionEmbeddingACL
     return RotaryPositionEmbeddingACL(*args, **kwargs)
-
-
-def acl_fused_qk_norm_rope(*args, **kwargs):
-    """Invoke fused Ascend C QK RMSNorm + partial NeoX RoPE when supported."""
-    from jittor.backends.acl.kernels.ops.qk_norm_rope_op import fused_qk_norm_rope_acl
-    return fused_qk_norm_rope_acl(*args, **kwargs)
-
-
-def acl_adaln_ops():
-    """Return ``(indexed_gate, rms_norm_indexed_scale_shift, indexed_gate_rms_norm_scale_shift)`` ACL callables."""
-    from jittor.backends.acl.kernels.ops.adaln_op import (
-        indexed_gate_acl,
-        rms_norm_indexed_scale_shift_acl,
-        indexed_gate_rms_norm_scale_shift_acl,
-    )
-    return (indexed_gate_acl, rms_norm_indexed_scale_shift_acl, indexed_gate_rms_norm_scale_shift_acl)
-
-
-def acl_kv_cache_scatter_5d(kv_cache, slot_mapping, key, value, *, emit_token=False):
-    """In-place 5D paged KV cache update via ACL IndexCopy/ReshapeAndCache."""
-    from jittor.backends.acl.kernels.ops._code import acl_emit, acl_program
-    if emit_token:
-        prog = _ACL_KV_COPY_PROG_TOK[0]
-        if prog is None:
-            prog = acl_program("IndexCopy", 4, 2)
-            _ACL_KV_COPY_PROG_TOK[0] = prog
-        return acl_emit(
-            prog,
-            [kv_cache, slot_mapping.contiguous(), key.contiguous(), value.contiguous()],
-            outputs=[kv_cache, jt.empty((1,), "int8")],
-        )
-    prog = _ACL_KV_COPY_PROG[0]
-    if prog is None:
-        prog = acl_program("IndexCopy", 4, 1)
-        _ACL_KV_COPY_PROG[0] = prog
-    return acl_emit(
-        prog,
-        [kv_cache, slot_mapping.contiguous(), key.contiguous(), value.contiguous()],
-        outputs=[kv_cache],
-    )[0]
-
-
-def acl_kv_cache_scatter_4d(kv_cache, rows, b_idx, h_idx, o_idx):
-    """In-place 4D paged KV cache update via ACL IndexPutImpl."""
-    from jittor.backends.acl.kernels.ops._code import acl_emit, acl_program
-    prog = _ACL_KV_PUT_PROG[0]
-    if prog is None:
-        prog = acl_program("IndexPutImpl", 5, 1)
-        _ACL_KV_PUT_PROG[0] = prog
-    return acl_emit(prog, [kv_cache, rows.contiguous(), b_idx, h_idx, o_idx], outputs=[kv_cache])[0]

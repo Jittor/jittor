@@ -1410,21 +1410,7 @@ def _try_acl_rms_norm(x, normalized_shape, weight, eps):
             else:
                 return None
     op_name = "nn.rms_norm.inference" if jt.flags.no_grad else "nn.rms_norm.training"
-    out = _try_dispatch(op_name, x, w, float(eps))
-    if out is not None and jt.flags.no_grad and isinstance(out, jt.Var) and x._storage_is_contiguous():
-        w_tag = None if weight is None else w
-        out._jt_rms_norm_src = (
-            x,
-            x.var_ptr,
-            x._saved_storage_version(),
-            w_tag,
-            None if w_tag is None else w_tag.var_ptr,
-            None if w_tag is None else w_tag._saved_storage_version(),
-            float(eps),
-            out.var_ptr,
-            out._saved_storage_version(),
-        )
-    return out
+    return _try_dispatch(op_name, x, w, float(eps))
 
 
 def _try_single_round_rms_norm(x, normalized_shape, weight, eps):
