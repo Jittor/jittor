@@ -52,7 +52,9 @@ def _argument_words(call, pointers, backend):
             words.append(backend._scalar_bits(kind, value))
             divisible = type(value) is int and value % 16 == 0
         if divisible:
-            index = positions.get(name)
+            index = positions.get(name[0] if isinstance(name, tuple) else name)
+            if index is not None and isinstance(name, tuple):
+                index = (index,) + name[1:]
             if index is not None:
                 aligned.append(index)
     return words, tuple(aligned)
@@ -112,6 +114,30 @@ def current_batch():
     return getattr(_scope, "current", None)
 
 
+def _force_eager_dispatch():
+    return getattr(_scope, "force_eager_depth", 0) > 0
+
+
+@contextmanager
+def _without_active_batch():
+    """Temporarily detach any active TLS batch and force eager dispatch.
+
+    Used around post-compile hook callbacks so launches triggered inside a
+    hook execute immediately on the current stream instead of queueing onto a
+    flushing batch or deferring as lazy graph nodes after an outer launch whose
+    device pointers were already collected.
+    """
+    previous = current_batch()
+    prev_depth = getattr(_scope, "force_eager_depth", 0)
+    _scope.current = None
+    _scope.force_eager_depth = prev_depth + 1
+    try:
+        yield
+    finally:
+        _scope.force_eager_depth = prev_depth
+        _scope.current = previous
+
+
 class _LaunchBatch:
     def __init__(self, kernels, *, allow_strided=False):
         from . import backend
@@ -147,24 +173,33 @@ class _LaunchBatch:
         bound = bind_arguments(kernel, shape, args, argument_options)
         signature, constants, runtime = {}, {}, []
         saw_tensor = False
-        for name, is_constexpr in _parameter_descriptors(kernel):
+        for index, (name, is_constexpr) in enumerate(_parameter_descriptors(kernel)):
             value = bound[name]
             if value is None or is_constexpr:
+                constant = getattr(value, "value", value)
+                backend._reject_tensor_in_constexpr(constant)
                 signature[name] = "constexpr"
-                constants[name] = getattr(value, "value", value)
+                constants[name] = constant
+                continue
+            if isinstance(value, tuple):
+                signature[name] = backend._tuple_signature(name, value, index, constants, runtime)
                 continue
             if isinstance(value, jt.Var):
-                if ((value.placement_backend != 1 and not backend._tensor_is_cuda(value))
-                        or value.device_id not in (-1, self._device)
-                        or (not self._allow_strided and not backend._tensor_is_contiguous(value))):
-                    return False
                 kind = backend._ptr_sig(value)
-                saw_tensor = True
             else:
                 value = getattr(value, "value", value)
                 kind = backend._scalar_sig(value)
             signature[name] = kind
             runtime.append((name, kind, value))
+        for _, kind, value in runtime:
+            if not kind.startswith("*"):
+                continue
+            if (not isinstance(value, jt.Var)
+                    or (value.placement_backend != 1 and not backend._tensor_is_cuda(value))
+                    or value.device_id not in (-1, self._device)
+                    or (not self._allow_strided and not backend._tensor_is_contiguous(value))):
+                return False
+            saw_tensor = True
         if not saw_tensor:
             return False
         dimensions = grid(bound) if callable(grid) else grid
@@ -206,7 +241,7 @@ class _LaunchBatch:
             # tensor address or scalar value is kept in the launch cache.
             fields = _launch_fields(
                 driver, call.kernel, tuple(call.signature.items()),
-                tuple(sorted((k, _batch_const_key(v)) for k, v in call.constants.items())),
+                tuple((k, _batch_const_key(v)) for k, v in call.constants.items()),
                 tuple(sorted((k, _batch_const_key(v)) for k, v in call.options.items())), aligned,
             )
             if fields is None:
