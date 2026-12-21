@@ -677,6 +677,12 @@ def rebuild_tensor(tensor_type, array, dtype, requires_grad, device=None):
     backend = tensor_type._frontend_backend
     with tensor_frontend(tensor_type, device=device):
         value = backend.array(array, dtype=dtype)
+        # This is a fresh tensor reconstructed from materialized data. Some
+        # factory paths (notably bfloat16, which constructs float32 then casts)
+        # record a producer under enabled gradients, but deepcopy/unpickle must
+        # always yield a leaf. Cut any construction edge before restoring the
+        # saved requires_grad flag.
+        value = value.stop_grad()
         value.requires_grad = requires_grad
     return value
 
