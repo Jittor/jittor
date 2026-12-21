@@ -24,6 +24,7 @@ VarPtr strided_flat_offsets(
 struct StridedViewOp final : Op {
     static constexpr bool accepts_storage_strides = true;
     bool is_storage_view() const override { return true; }
+    bool supports_eager_storage_view() const override { return grad_src == nullptr; }
     Var* x, * grad_src, * y;
     NanoVector shape;
     NanoVector strides;

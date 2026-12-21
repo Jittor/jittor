@@ -492,38 +492,19 @@ PyObject* fast_getitem(PyObject* self, PyObject* index) {
                         cur_dim++;
                     }
                     if (ok && out_nd > 0 && out_nd <= 10 && elem_off >= 0) {
-                        int64 span_elems = 1;
-                        for (int i = 0; i < out_nd; ++i)
-                            span_elems += (out_shape_arr[i] - 1) * out_strides_arr[i];
                         const int64 dsz = var->dsize();
                         const int64 rel_bytes = elem_off * dsz;
-                        const size_t abs_offset = var->storage_offset_bytes + static_cast<size_t>(rel_bytes);
-                        const size_t span_bytes = static_cast<size_t>(span_elems * dsz);
-                        if (span_bytes > 0 && var->allocator->share_with(
-                                span_bytes, var->allocation, abs_offset)) {
-                            NanoVector out_shape, out_strides;
-                            for (int i = 0; i < out_nd; ++i) {
-                                out_shape.push_back(out_shape_arr[i]);
-                                out_strides.push_back(out_strides_arr[i]);
-                            }
-                            VarPtr vp(out_shape, var->dtype());
-                            vp->set_storage_strides(out_strides);
-                            vp->storage_offset_bytes = abs_offset;
-                            int64 src_cap = var->storage_capacity_bytes;
-                            if (src_cap < 0) {
-                                int64 sspan = var->storage_span_bytes();
-                                int64 off = static_cast<int64>(var->storage_offset_bytes);
-                                if (sspan > 0 && off <= std::numeric_limits<int64>::max() - sspan)
-                                    src_cap = off + sspan;
-                            }
-                            vp->storage_capacity_bytes = src_cap;
-                            vp->mem_ptr = static_cast<char*>(var->mem_ptr) + rel_bytes;
-                            vp->allocation = var->allocation;
-                            vp->allocator = var->allocator;
-                            vp->placement = var->placement;
-                            vp->device_id = var->device_id;
-                            vp->set_storage_version(var->storage_version_token());
-                            share_group_link(var, vp.ptr);
+                        NanoVector out_shape, out_strides;
+                        for (int i = 0; i < out_nd; ++i) {
+                            out_shape.push_back(out_shape_arr[i]);
+                            out_strides.push_back(out_strides_arr[i]);
+                        }
+                        VarPtr vp(out_shape, var->dtype());
+                        vp->set_storage_strides(out_strides);
+                        if (vp->storage_span_bytes() > 0
+                                && materialize_shared_storage_alias(
+                                    vp.ptr, var, rel_bytes,
+                                    /*share_version=*/true, /*inherit_placement=*/true)) {
                             AutogradPolicyOverride policy_scope({true, true});
                             vp->set_flag(VarFlags::_stop_fuse, 1);
                             if (autograd_policy.stop_outputs_when_inputs_stopped
@@ -2050,13 +2031,6 @@ PyObject* build_split_views_by_extents(PyObject* self, int64 dim,
             PyObject* raw_outputs = PyTuple_New(count);
             if (!raw_outputs) return nullptr;
             PyObjHolder outputs(raw_outputs);
-            int64 src_cap = var->storage_capacity_bytes;
-            if (src_cap < 0) {
-                int64 sspan = var->storage_span_bytes();
-                int64 off = static_cast<int64>(var->storage_offset_bytes);
-                if (sspan > 0 && off <= std::numeric_limits<int64>::max() - sspan)
-                    src_cap = off + sspan;
-            }
             NanoVector out_strides_vec;
             for (int a = 0; a < nd; ++a) out_strides_vec.push_back(src_strides[a]);
             const int64 dsz = var->dsize();
@@ -2069,27 +2043,16 @@ PyObject* build_split_views_by_extents(PyObject* self, int64 dim,
                 NanoVector out_shape;
                 for (int a = 0; a < nd; ++a)
                     out_shape.push_back(a == dim ? ext : var->shape[a]);
-                int64 span_elems = 1;
-                for (int a = 0; a < nd; ++a)
-                    span_elems += (out_shape[a] - 1) * src_strides[a];
                 int64 rel_bytes = offset * axis_stride * dsz;
-                size_t abs_offset = var->storage_offset_bytes + static_cast<size_t>(rel_bytes);
-                size_t span_bytes = static_cast<size_t>(span_elems * dsz);
-                if (span_bytes == 0 || !var->allocator->share_with(span_bytes, var->allocation, abs_offset)) {
+                VarPtr vp(out_shape, var->dtype());
+                vp->set_storage_strides(out_strides_vec);
+                if (vp->storage_span_bytes() <= 0
+                        || !materialize_shared_storage_alias(
+                            vp.ptr, var, rel_bytes,
+                            /*share_version=*/true, /*inherit_placement=*/true)) {
                     shared_ok = false;
                     break;
                 }
-                VarPtr vp(out_shape, var->dtype());
-                vp->set_storage_strides(out_strides_vec);
-                vp->storage_offset_bytes = abs_offset;
-                vp->storage_capacity_bytes = src_cap;
-                vp->mem_ptr = static_cast<char*>(var->mem_ptr) + rel_bytes;
-                vp->allocation = var->allocation;
-                vp->allocator = var->allocator;
-                vp->placement = var->placement;
-                vp->device_id = var->device_id;
-                vp->set_storage_version(var->storage_version_token());
-                share_group_link(var, vp.ptr);
                 vp->set_flag(VarFlags::_stop_fuse, 1);
                 if (autograd_policy.stop_outputs_when_inputs_stopped
                         && (vp->dtype().is_float() || vp->dtype().is_complex())) {

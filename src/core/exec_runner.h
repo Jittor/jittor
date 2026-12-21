@@ -61,4 +61,11 @@ bool try_run_single_cuda_op_fast(
 bool try_eager_dispatch_cuda_other_op(Op* op);
 int64 eager_other_dispatch_count();
 
+// Materialize an eligible storage-view Op inline at the tail of Op::init() when
+// its single source input already has resident storage on the matching backend
+// and device. Finishes the op and output immediately while keeping the op in
+// output->_inputs for autograd whenever the output requires gradients.
+bool try_eager_materialize_storage_view(Op* op);
+int64 eager_storage_view_count();
+
 } // jittor

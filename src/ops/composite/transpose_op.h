@@ -28,6 +28,7 @@ struct TransposeOp : Op {
     // benchmark before making it the default.
     bool storage_view = false;
     bool is_storage_view() const override { return storage_view; }
+    bool supports_eager_storage_view() const override { return storage_view; }
 
     const char* name() const override { return "transpose"; }
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;

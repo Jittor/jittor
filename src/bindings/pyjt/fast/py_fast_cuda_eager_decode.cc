@@ -2611,11 +2611,6 @@ PyObject* cuda_fast_narrow(PyObject* self_obj, int64 dim, int64 start, int64 len
     if (row_elems <= 0) return none();
     const size_t elem_bytes = src->dsize();
     const size_t rel_bytes = static_cast<size_t>(start) * static_cast<size_t>(row_elems) * elem_bytes;
-    const size_t abs_offset = src->storage_offset_bytes + rel_bytes;
-    const size_t slice_bytes = static_cast<size_t>(length) * static_cast<size_t>(row_elems) * elem_bytes;
-    if (!src->allocator->share_with(slice_bytes, src->allocation, abs_offset))
-        return none();
-
     NanoVector out_shape;
     out_shape.push_back(length);
     for (int i = 1; i < nd; ++i) out_shape.push_back(src->shape[i]);
@@ -2629,23 +2624,10 @@ PyObject* cuda_fast_narrow(PyObject* self_obj, int64 dim, int64 start, int64 len
     for (int i = 0; i < nd; ++i) out_strides.push_back(stride_buf[i]);
 
     VarPtr vp(out_shape, src->dtype());
-    vp->storage_strides = out_strides;
-    vp->storage_offset_bytes = abs_offset;
-    int64 src_cap = src->storage_capacity_bytes;
-    if (src_cap < 0) {
-        int64 span = src->storage_span_bytes();
-        int64 off = static_cast<int64>(src->storage_offset_bytes);
-        if (span > 0 && off <= std::numeric_limits<int64>::max() - span)
-            src_cap = off + span;
-    }
-    vp->storage_capacity_bytes = src_cap;
-    vp->mem_ptr = static_cast<char*>(src->mem_ptr) + rel_bytes;
-    vp->allocation = src->allocation;
-    vp->allocator = src->allocator;
-    vp->placement = src->placement;
-    vp->device_id = src->device_id;
-    vp->set_storage_version(src->storage_version_token());
-    share_group_link(src, vp.ptr);
+    if (!materialize_shared_storage_alias(
+            vp.ptr, src, static_cast<int64>(rel_bytes),
+            /*share_version=*/true, /*inherit_placement=*/true))
+        return none();
     PyTensorFrontendScope frontend_scope(self_obj, nullptr, 0, false);
     vp->set_flag(VarFlags::_stop_fuse, 1);
     if (autograd_policy.stop_outputs_when_inputs_stopped

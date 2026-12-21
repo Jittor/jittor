@@ -101,8 +101,25 @@ void check_backward_storage_read_slow(Var* value) {
     auto* reads = op_tls.backward_storage_reads;
     if (!reads || !value) return;
     auto token = value->peek_storage_version();
-    if (!token) return;
-    for (auto* scope = reads; scope; scope = scope->previous)
+    for (auto* scope = reads; scope; scope = scope->previous) {
+        if (!scope->read_saved_var && scope->op) {
+            const Op* op = scope->op;
+            for (const auto& e : op->_inputs) {
+                if (!e.is_control() && e.node == value) {
+                    scope->read_saved_var = true;
+                    break;
+                }
+            }
+            if (!scope->read_saved_var) {
+                for (const auto& e : op->_outputs) {
+                    if (e.node == value) {
+                        scope->read_saved_var = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!token) continue;
         for (const auto& saved : scope->op->saved_storage_versions) {
             if (saved.token) {
                 if (saved.token == token || saved.original_id == value->id)
@@ -117,6 +134,7 @@ void check_backward_storage_read_slow(Var* value) {
                     << saved.original_id << "read by" << scope->op->name();
             }
         }
+    }
 }
 
 // Only Ops with disabled inputs have an entry. Node flag bits record whether
@@ -797,6 +815,10 @@ void Op::init() {
             uint64 ver = token ? token->value.load(std::memory_order_relaxed) : 0;
             saved_storage_versions.push_back({move(token), ver, value->id});
         }
+    }
+    if (first_init && !metadata_only && is_storage_view()) {
+        if (try_eager_materialize_storage_view(this))
+            return;
     }
     if (first_init && type() == OpType::other && !is_storage_view()
             && !_inputs.empty() && !_outputs.empty()) {

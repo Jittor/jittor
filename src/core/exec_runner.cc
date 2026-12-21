@@ -106,6 +106,13 @@ DEFINE_FLAG(int, eager_other_op_dispatch, 0,
     "coalescing for micro-op fwbw), 1=opt-in training-safe eager overlap "
     "(keeps Op attached to out->input() so autograd and saved_storage_versions "
     "stay 100% intact), 2=also dispatch safe non-fusion no_grad ops.");
+DEFINE_FLAG(int, eager_storage_views, 1,
+    "Materialize eligible storage-view ops (reshape, strided/slice views, "
+    "stride-0 expand, reinterpret, detach/clone, opt-in transpose views) "
+    "immediately at Op::init() tail when their single source already has "
+    "resident storage on the matching backend/device. Keeps the Op attached "
+    "for differentiable views and releases it immediately for stop_grad views; "
+    "lazy (unfinished) inputs stay lazy to preserve full operator fusion.");
 
 // from fetch_op.cc
 EXTERN_LIB list<VarPtr> fetcher_to_free;
@@ -3178,6 +3185,7 @@ bool try_run_single_cuda_op_fast(
 
 namespace {
 std::atomic<int64> g_eager_other_dispatch_count{0};
+std::atomic<int64> g_eager_storage_view_count{0};
 } // namespace
 
 // A plain, already materialized ROCm tensor with no gradient edge needs
@@ -3230,6 +3238,146 @@ VarPtr try_eager_rocm_clone(Var* value) {
 
 int64 eager_other_dispatch_count() {
     return g_eager_other_dispatch_count.load(std::memory_order_relaxed);
+}
+
+int64 eager_storage_view_count() {
+    return g_eager_storage_view_count.load(std::memory_order_relaxed);
+}
+
+bool try_eager_materialize_storage_view(Op* op) {
+#if defined(JT_CHECK_NAN) || defined(JT_SYNC)
+    (void)op;
+    return false;
+#else
+    if (!eager_storage_views || !op)
+        return false;
+    if (op->_inputs.size() != 1 || op->_outputs.size() != 1)
+        return false;
+    if (op->_inputs[0].is_control())
+        return false;
+    Var* source = op->input(0);
+    Var* view = op->output(0);
+    // Cheapest early rejection first: lazy (unfinished) inputs return in two
+    // atomic flag loads before touching async/executor state or mutable
+    // storage pointers. Do not read mutable `mem_ptr`/`allocator`/`placement`
+    // until concurrent async worker execution is excluded below.
+    if (!source || !source->is_finished())
+        return false;
+    if (!view || source == view || view->is_finished())
+        return false;
+    if (check_graph || keep_graph || save_mem || use_threading
+            || profiler_enable || profile_memory_enable
+            || trace_py_var || reuse_dying_inputs == 2 || V_ON(1)
+            || graph_capture_active() || state_capture_active()
+            || step_trace_active()
+            || rematerialization_has_recording_owner()
+            || op->rematerialization_owner != 0
+            || on_async_worker() || inside_executor()
+            || async_exec_inflight.load(std::memory_order_acquire) != 0)
+        return false;
+
+    thread_local bool in_eager_storage_view = false;
+    if (in_eager_storage_view)
+        return false;
+
+    if (!op->is_storage_view() || !op->supports_eager_storage_view())
+        return false;
+    if (op->is_finished()
+            || op->flag(OpFlags::_must_stay_pending)
+            || op->flag(OpFlags::_no_input_storage)
+            || op->flag(OpFlags::_manual_device))
+        return false;
+
+    if (source->is_meta || view->is_meta)
+        return false;
+
+    // Exclude concurrent executor / async worker entry before reading mutable
+    // storage pointers (`mem_ptr`, `allocator`) or inspecting placement.
+    TryExecutorEntryScope entry;
+    if (!entry.owns)
+        return false;
+    if (async_exec_inflight.load(std::memory_order_acquire) != 0)
+        return false;
+
+    if (!source->mem_ptr || !source->allocator
+            || source->flag(VarFlags::_kept)
+            || source->flag(VarFlags::_is_swapped)
+            || source->flag(VarFlags::_execution_failed)
+            || source->flags.get(NodeFlags::_fetch)
+            || source->num <= 0 || source->storage_span_bytes() <= 0)
+        return false;
+    if (view->mem_ptr || view->allocator
+            || view->share_src != source
+            || view->flag(VarFlags::_kept)
+            || view->flag(VarFlags::_is_swapped)
+            || view->flag(VarFlags::_execution_failed)
+            || view->flag(VarFlags::_host_resident)
+            || view->flags.get(NodeFlags::_fetch)
+            || view->num <= 0 || view->storage_span_bytes() <= 0
+            || view->loop_options || !view->_outputs.empty()
+            || !view->liveness.backward.active()
+            || !view->liveness.pending.active()
+            || graph_capture_host_leaf(view) || step_readout_ready(view))
+        return false;
+
+    const auto placement = source->placement.explicit_backend
+        ? source->placement : op->graph_placement();
+    const auto requested_backend = placement.explicit_backend
+        ? placement.device.backend : execution_target_backend();
+    const auto execution_backend = op->execution_backend_for(requested_backend);
+    if (requested_backend != execution_backend)
+        return false;
+    if (source->flag(VarFlags::_host_resident)
+            && (!placement.explicit_backend || placement.device.backend != BackendId::Cpu))
+        return false;
+    const bool device_storage = execution_backend != BackendId::Cpu;
+#ifdef HAS_ACCELERATOR
+    if (device_storage) {
+        const int execution_device = op_target_device(op);
+        if (execution_device < 0 || execution_device >= 64)
+            return false;
+        if (!source->allocator->is_cuda()
+                || source->allocator->device() != execution_device)
+            return false;
+        if (source->device_id >= 0 && source->device_id != execution_device)
+            return false;
+        if (view->device_id >= 0 && view->device_id != execution_device)
+            return false;
+    } else {
+        if (source->allocator->is_cuda())
+            return false;
+    }
+#else
+    if (device_storage)
+        return false;
+#endif
+
+    struct ReentryGuard {
+        bool& flag;
+        explicit ReentryGuard(bool& f) : flag(f) { flag = true; }
+        ~ReentryGuard() { flag = false; }
+    } reentry(in_eager_storage_view);
+
+    if (!materialize_shared_storage_alias(
+            view, source, view->share_offset,
+            /*share_version=*/false, /*inherit_placement=*/false))
+        return false;
+
+    if (!finish_eager_storage_view_fast(op, source, view)) {
+        // Fallback path (e.g. stop_grad output releasing `op`, or source
+        // pending count == 1): hold both Vars across finish_unfused().
+        VarPtr src_hold(source);
+        VarPtr view_hold(view);
+        thread_local vector<Var*> eager_view_outputs_bk;
+        finish_unfused(op, eager_view_outputs_bk);
+        src_hold.free_liveness();
+        view_hold.free_liveness();
+    }
+    // `op` may have been freed when view is stop_grad; do not dereference
+    // `op` past this point.
+    g_eager_storage_view_count.fetch_add(1, std::memory_order_relaxed);
+    return true;
+#endif
 }
 
 bool try_eager_dispatch_cuda_other_op(Op* op) {

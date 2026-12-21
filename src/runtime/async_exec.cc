@@ -160,6 +160,7 @@ void wait_before_flag_set(const char* name) {
             || !strcmp(name, "node_order")
             || !strcmp(name, "auto_convert_64_to_32")
             || !strcmp(name, "transpose_storage_view")
+            || !strcmp(name, "eager_storage_views")
             || !strcmp(name, "auto_graph_replay"))
         return;
     async_exec_wait();

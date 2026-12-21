@@ -233,8 +233,9 @@ struct Var final : Node {
 };
 
 // Maintain the share ring described above. Linking happens once, in
-// Var::alloc, when the underlying allocator accepts the share; unlinking
-// happens wherever a var stops pointing at that allocation.
+// Var::alloc / materialize_shared_storage_alias, when the underlying allocator
+// accepts the share; unlinking happens wherever a var stops pointing at that
+// allocation.
 void share_group_link(Var* parent, Var* child);
 void share_group_unlink(Var* v);
 // Held by every change to and walk of a share ring (see var.cc).
@@ -242,6 +243,17 @@ EXTERN_LIB std::mutex& share_ring_mutex();
 // share_group_link / share_group_unlink for a caller that holds share_ring_mutex().
 void share_group_link_locked(Var* parent, Var* child);
 void share_group_unlink_locked(Var* v);
+// Bind `view` directly to `source`'s already-materialized storage allocation at
+// byte offset `rel_offset_bytes` relative to `source`'s logical origin. Owns
+// the single allocator->share_with(...) call, capacity/offset/pointer
+// propagation, optional version sharing, optional placement inheritance, and
+// share_group_link. Leaves `view` unmodified and returns false on failure.
+EXTERN_LIB bool materialize_shared_storage_alias(
+    Var* view,
+    Var* source,
+    int64 rel_offset_bytes = 0,
+    bool share_version = true,
+    bool inherit_placement = false);
 
 struct VarPtr {
     Var* ptr;
