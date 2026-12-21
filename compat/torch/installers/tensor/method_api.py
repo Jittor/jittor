@@ -1151,30 +1151,6 @@ def _storage_dsize(var):
     return _DTYPE_BYTES.get(_jittor_dtype_name(var.dtype), 4)
 
 
-def _storage_reach_elements(var):
-    """One past the last element this tensor addresses from its allocation origin.
-
-    jittor keeps the allocation itself -- `allocator` + `allocation`,
-    `storage_offset_bytes` and `storage_strides` (`core/var.h`) -- so a weight
-    sliced out of a fused one is a *shard* with a nonzero `_storage_offset()`
-    that addresses past its own first element. Both exports used here are real,
-    so the reach is exact.
-    """
-    if not int(var.numel()):
-        # torch reports 0 bytes for `torch.empty(0)`'s storage. There is no last
-        # element to reach, and "offset plus one" would hand a caller sizing a
-        # buffer from `nbytes()` one element that is not there.
-        return 0
-    hi = int(var._storage_offset())
-    for size, step in zip([int(s) for s in var.shape], list(var._storage_strides())):
-        if size <= 0:
-            continue
-        delta = (size - 1) * int(step)
-        if delta > 0:
-            hi += delta
-    return hi + 1
-
-
 class _Storage:
     def __init__(self, var):
         self._var = var
@@ -1196,14 +1172,13 @@ class _Storage:
     def size(self):
         return int(self._var.numel())
     def nbytes(self):
-        """Bytes from the allocation's origin to this tensor's last element.
+        """Logical backing capacity shared by every physical storage view.
 
-        Not `numel * dsize`: a shard of a fused allocation addresses its own
-        elements from an offset, and callers (`PinnedModuleStager`) place it at
-        `storage_offset()` inside these bytes. Reporting only the shard's own
-        bytes put that placement past the end of the buffer it was given.
+        A prefix, interior or empty view retains the whole backing allocation.
+        Use its native byte extent, not view reach or a dtype-rounded element
+        count: a detached int16 view may still own a five-byte uint8 storage.
         """
-        return _storage_reach_elements(self._var) * _storage_dsize(self._var)
+        return int(self._var._physical_storage_nbytes())
     def _root_var(self):
         cur = self._var
         seen = set()

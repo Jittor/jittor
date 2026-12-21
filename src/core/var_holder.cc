@@ -1068,7 +1068,13 @@ VarHolder::VarHolder(VarPtr&& v) {
 }
 
 VarHolder::VarHolder(VarHolder* v) : var(v->var) {
-    own_holder();
+    // The source is freed without a destructor below. Unlink it while its
+    // address is valid, then publish this replacement without changing Var
+    // liveness. An explicitly released source must remain unpublished.
+    if (v->var_holder_prev) {
+        v->release_holder();
+        own_holder();
+    }
     runtime_holder_state().replace(v->holder_link, holder_link,
                                    v->pending_link, pending_link, this);
     capture_record = v->capture_record;
@@ -1409,12 +1415,8 @@ void VarHolder::drop_view() {
     delete previous;
 }
 
-static bool shares_physical_storage(Var* value, Var* base) {
-    // A pending share_with link is positive evidence before allocation. Two
-    // null pointers are not; after execution allocation identity is decisive.
-    std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
-    if (async_exec_inflight.load(std::memory_order_acquire) != 0)
-        ring_lock.lock();
+static bool shares_physical_storage_unlocked(Var* value, Var* base) {
+    if (!value || !base) return false;
     Var* slow = value;
     Var* fast = value;
     while (value) {
@@ -1430,6 +1432,15 @@ static bool shares_physical_storage(Var* value, Var* base) {
         if (slow && slow == fast) return false;
     }
     return false;
+}
+
+static bool shares_physical_storage(Var* value, Var* base) {
+    // A pending share_with link is positive evidence before allocation. Two
+    // null pointers are not; after execution allocation identity is decisive.
+    std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
+    if (async_exec_inflight.load(std::memory_order_acquire) != 0)
+        ring_lock.lock();
+    return shares_physical_storage_unlocked(value, base);
 }
 
 bool VarHolder::same_step_storage(VarHolder* other) {
@@ -2356,10 +2367,11 @@ void VarHolder::rebind_view_result(VarPtr&& v, bool preserve_grad_policy,
     note_rebind(this);
     drop_capture_record(this);
     assign_var(v.ptr, var, preserve_grad_policy);
+    const bool owned = var_holder_prev != nullptr;
     release_holder();
     var->release_both_liveness();
     var = v.ptr;
-    own_holder();
+    if (owned) own_holder();
     track_pending();
     v.ptr = nullptr;
     refresh_transpose_views(preserve_grad_policy, nullptr, preserve_copy_storage);
@@ -2603,18 +2615,21 @@ VarHolder* VarHolder::strided_view_from(
     return out;
 }
 
-int64 VarHolder::physical_storage_numel() {
+int64 VarHolder::physical_storage_nbytes() {
     size_t elem_bytes = var->dsize();
-    if (elem_bytes == 0) return var->num;
     std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
     if (async_exec_inflight.load(std::memory_order_acquire) != 0)
         ring_lock.lock();
-    if (view && !view->physical_storage && view->physical_root_bytes >= 0) {
-        int64 cap_bytes = std::max(view->physical_root_bytes, var->storage_capacity_bytes);
-        return cap_bytes / static_cast<int64>(elem_bytes);
-    }
     int64 cap_bytes = var->storage_capacity_bytes;
-    if (view && view->physical_storage && view->base) {
+    if (view && !view->physical_storage && view->physical_root_bytes >= 0) {
+        // Only fall back to materialized-view provenance when this Var has no
+        // verified allocation capacity yet (so swapping onto a smaller tensor
+        // does not report the stale provenance size).
+        if (cap_bytes < 0)
+            cap_bytes = view->physical_root_bytes;
+    }
+    if (view && view->physical_storage && view->base
+            && shares_physical_storage_unlocked(var, view->base->var)) {
         Var* base_var = view->base->var;
         cap_bytes = std::max(cap_bytes, base_var->storage_capacity_bytes);
         int64 base_span = base_var->storage_span_bytes();
@@ -2626,6 +2641,15 @@ int64 VarHolder::physical_storage_numel() {
         if (view->physical_root_bytes >= 0)
             cap_bytes = std::max(cap_bytes, view->physical_root_bytes);
     }
+    for (Var* peer = var->share_next; peer && peer != var; peer = peer->share_next) {
+        cap_bytes = std::max(cap_bytes, peer->storage_capacity_bytes);
+        int64 peer_span = peer->storage_span_bytes();
+        if (peer_span > 0) {
+            int64 peer_reach = static_cast<int64>(
+                peer->storage_offset_bytes + static_cast<size_t>(peer_span));
+            cap_bytes = std::max(cap_bytes, peer_reach);
+        }
+    }
     int64 self_span = var->storage_span_bytes();
     if (self_span > 0) {
         int64 reach_bytes = static_cast<int64>(
@@ -2633,8 +2657,14 @@ int64 VarHolder::physical_storage_numel() {
         if (reach_bytes > cap_bytes) cap_bytes = reach_bytes;
     }
     return cap_bytes >= 0
-        ? (cap_bytes / static_cast<int64>(elem_bytes))
-        : (var->is_contiguous() ? var->num : 0);
+        ? cap_bytes
+        : (var->is_contiguous() ? var->num * static_cast<int64>(elem_bytes) : 0);
+}
+
+int64 VarHolder::physical_storage_numel() {
+    size_t elem_bytes = var->dsize();
+    if (elem_bytes == 0) return var->num;
+    return physical_storage_nbytes() / static_cast<int64>(elem_bytes);
 }
 
 VarHolder* VarHolder::strided_view_in_allocation(
@@ -2798,9 +2828,10 @@ VarHolder* VarHolder::start_grad() {
     auto alias_state = var->autograd_alias;
     auto dvar = jittor::detach(var);
     dvar->grad_hook = var->grad_hook;
+    const bool owned = var_holder_prev != nullptr;
     release_holder();
     std::swap(dvar.ptr, var);
-    own_holder();
+    if (owned) own_holder();
     track_pending();
     var->autograd_alias = move(alias_state);
     if (var->autograd_alias) {
@@ -2928,11 +2959,12 @@ VarHolder* VarHolder::assign_impl(VarHolder* v, bool preserve_grad_policy, bool 
     } else {
         assign_var(replacement.ptr, var, preserve_grad_policy);
     }
+    const bool owned = var_holder_prev != nullptr;
     release_holder();
     replacement->own_both_liveness();
     var->release_both_liveness();
     var = replacement.ptr;
-    own_holder();
+    if (owned) own_holder();
     track_pending();
     refresh_transpose_views(preserve_grad_policy);
     return this;
@@ -3514,11 +3546,12 @@ VarHolder* VarHolder::_update(VarHolder* v, bool logical_write) {
         v->var->set_flag(VarFlags::_placement_published);
     note_rebind(this);
     drop_capture_record(this);
+    const bool owned = var_holder_prev != nullptr;
     release_holder();
     v->var->own_both_liveness();
     var->release_both_liveness();
     var = v->var;
-    own_holder();
+    if (owned) own_holder();
     track_pending();
     var->set_flag(VarFlags::_out_hint);
     refresh_transpose_views();

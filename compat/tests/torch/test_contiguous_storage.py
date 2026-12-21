@@ -464,3 +464,251 @@ def test_contiguous_storage_and_gradient_npu():
         pytest.skip("No ACL found")
     with jt.flag_scope(use_acl=1, use_cuda=1):
         _check_contiguous("npu")
+
+
+def _check_public_backing_capacity(device, dtype, kind):
+    import gc
+
+    original = np.arange(24).reshape(3, 8)
+    base = torch.arange(24, dtype=dtype, device=device).reshape(3, 8)
+    if kind == "prefix":
+        view, expected = base[:1], original[:1]
+    elif kind == "interior":
+        view, expected = base[1:2], original[1:2]
+    elif kind == "tail":
+        view, expected = base[2:], original[2:]
+    elif kind == "empty":
+        view, expected = base[:0], original[:0]
+    elif kind == "strided":
+        view, expected = base[:, ::2], original[:, ::2]
+    elif kind == "transpose":
+        view, expected = base.T, original.T
+    else:
+        assert kind == "detached"
+        view, expected = base[:1].detach(), original[:1]
+    storage = view.untyped_storage()
+    pointer = storage.data_ptr()
+    expected_bytes = 24 * base.element_size()
+    assert pointer == base.untyped_storage().data_ptr()
+    # Empty Tensor.data_ptr() need not equal its retained Storage pointer.
+    if view.numel():
+        assert view.data_ptr() == pointer + view.storage_offset() * view.element_size()
+    assert storage.nbytes() == expected_bytes
+    previous = view + 0
+    with torch.no_grad():
+        base.add_(2)
+    np.testing.assert_array_equal(view.cpu().numpy(), expected + 2)
+    np.testing.assert_array_equal(previous.cpu().numpy(), expected)
+    assert storage.data_ptr() == pointer
+    assert storage.nbytes() == expected_bytes
+    del base, view
+    gc.collect()
+    assert storage.data_ptr() == pointer
+    assert storage.nbytes() == expected_bytes
+    assert torch.empty(0, dtype=dtype, device=device).untyped_storage().nbytes() == 0
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int64, torch.uint8])
+@pytest.mark.parametrize(
+    "kind", ["prefix", "interior", "tail", "empty", "strided", "transpose", "detached"]
+)
+def test_public_storage_backing_capacity_cpu(dtype, kind):
+    with jt.flag_scope(use_cuda=0), forbid_backend_fallbacks():
+        _check_public_backing_capacity("cpu", dtype, kind)
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int64, torch.uint8])
+@pytest.mark.parametrize(
+    "kind", ["prefix", "interior", "tail", "empty", "strided", "transpose", "detached"]
+)
+def test_public_storage_backing_capacity_cuda(cuda_contiguous_scope, dtype, kind):
+    _check_public_backing_capacity("cuda", dtype, kind)
+
+
+def _check_public_odd_byte_capacity(device):
+    import gc
+
+    base = torch.arange(5, dtype=torch.uint8, device=device)
+    typed = base[:4].view(torch.int16)
+    view = typed.detach()
+    storage = view.untyped_storage()
+    pointer = storage.data_ptr()
+    assert pointer == base.untyped_storage().data_ptr()
+    assert typed.untyped_storage().nbytes() == storage.nbytes() == 5
+    previous = view + 0
+    with torch.no_grad():
+        base.add_(1)
+    np.testing.assert_array_equal(
+        view.cpu().numpy(), np.array([1, 2, 3, 4], np.uint8).view(np.int16)
+    )
+    np.testing.assert_array_equal(
+        previous.cpu().numpy(), np.array([0, 1, 2, 3], np.uint8).view(np.int16)
+    )
+    del base, typed, view
+    gc.collect()
+    assert storage.data_ptr() == pointer
+    assert storage.nbytes() == 5
+
+
+@pytest.mark.cpu
+def test_public_storage_odd_byte_capacity_cpu():
+    with jt.flag_scope(use_cuda=0), forbid_backend_fallbacks():
+        _check_public_odd_byte_capacity("cpu")
+
+
+@pytest.mark.cuda
+def test_public_storage_odd_byte_capacity_cuda(cuda_contiguous_scope):
+    _check_public_odd_byte_capacity("cuda")
+
+
+def _check_public_backing_capacity_gradient(device):
+    source = torch.arange(24, dtype=torch.float32, device=device, requires_grad=True)
+    view = source.reshape(3, 8)[1:2]
+    storage = view.untyped_storage()
+    pointer = storage.data_ptr()
+    assert storage.nbytes() == 96
+    gradient, = torch.autograd.grad((view * view).sum(), source)
+    expected = np.zeros(24, dtype=np.float32)
+    expected[8:16] = 2 * np.arange(8, 16, dtype=np.float32)
+    np.testing.assert_array_equal(gradient.cpu().numpy(), expected)
+    assert storage.data_ptr() == pointer
+    assert storage.nbytes() == 96
+    assert view.requires_grad
+
+
+@pytest.mark.cpu
+def test_public_storage_capacity_query_preserves_gradient_cpu():
+    with jt.flag_scope(use_cuda=0), forbid_backend_fallbacks():
+        _check_public_backing_capacity_gradient("cpu")
+
+
+@pytest.mark.cuda
+def test_public_storage_capacity_query_preserves_gradient_cuda(cuda_contiguous_scope):
+    _check_public_backing_capacity_gradient("cuda")
+
+
+def _check_materialized_view_byte_units(device):
+    source = torch.arange(24, dtype=torch.float32, device=device)
+    owned = source.clone()
+    owned.sync()
+    source.sync()
+    assert owned.data_ptr() != source.data_ptr()
+    # The existing provider protocol may record logical view provenance for
+    # an independently materialized result. Its storage is still its own.
+    owned._set_view_of(source, Ellipsis)
+    assert not owned._storage_view_is_physical()
+    assert owned._physical_storage_nbytes() == 96
+    assert owned._physical_storage_numel() == 24
+    assert owned.untyped_storage().nbytes() == 96
+    np.testing.assert_array_equal(owned.cpu().numpy(), np.arange(24, dtype=np.float32))
+
+
+@pytest.mark.cpu
+def test_storage_byte_units_for_materialized_view_provenance_cpu():
+    with jt.flag_scope(use_cuda=0), forbid_backend_fallbacks():
+        _check_materialized_view_byte_units("cpu")
+
+
+@pytest.mark.cuda
+def test_storage_byte_units_for_materialized_view_provenance_cuda(cuda_contiguous_scope):
+    _check_materialized_view_byte_units("cuda")
+
+
+def _check_view_storage_nbytes_after_base_swap_and_orphan(device):
+    import gc
+
+    # Materialized physical view: swapping base with a larger or smaller tensor
+    # must not change the view's reported backing storage capacity.
+    base = torch.arange(10, dtype=torch.float32, device=device)
+    bigger = torch.arange(100, dtype=torch.float32, device=device)
+    smaller = torch.arange(2, dtype=torch.float32, device=device)
+    jt.sync([base, bigger, smaller])
+    view = base[2:5]
+    empty_view = base[:0]
+    jt.sync([view, empty_view])
+    view_ptr = view.data_ptr()
+    assert view._physical_storage_nbytes() == 40
+    assert view.untyped_storage().nbytes() == 40
+    assert empty_view._physical_storage_nbytes() == 40
+
+    base.swap(bigger)
+    assert view.data_ptr() == view_ptr
+    assert view._physical_storage_nbytes() == 40
+    assert view.untyped_storage().nbytes() == 40
+    assert empty_view._physical_storage_nbytes() == 40
+    assert base._physical_storage_nbytes() == 400
+    assert bigger._physical_storage_nbytes() == 40
+
+    base.swap(smaller)
+    assert view.data_ptr() == view_ptr
+    assert view._physical_storage_nbytes() == 40
+    assert view.untyped_storage().nbytes() == 40
+    assert base._physical_storage_nbytes() == 8
+
+    # Pending physical view: swapping base before sync keeps its true capacity.
+    pbase = torch.arange(10, dtype=torch.float32, device=device) + 1.0
+    pbigger = torch.arange(100, dtype=torch.float32, device=device) + 2.0
+    pview = pbase[2:5]
+    assert pview._physical_storage_nbytes() == 40
+    pbase.swap(pbigger)
+    assert pview._physical_storage_nbytes() == 40
+    assert pview.untyped_storage().nbytes() == 40
+
+    # Replacing base.data or deleting base orphans the view while preserving capacity.
+    base2 = torch.arange(10, dtype=torch.float32, device=device)
+    bigger2 = torch.arange(100, dtype=torch.float32, device=device)
+    jt.sync([base2, bigger2])
+    v2 = base2[2:5]
+    jt.sync([v2])
+    base2.data = bigger2
+    assert v2._physical_storage_nbytes() == 40
+    assert v2.untyped_storage().nbytes() == 40
+    del base2
+    gc.collect()
+    assert v2._physical_storage_nbytes() == 40
+    assert v2.untyped_storage().nbytes() == 40
+
+    # Materialized non-physical view swapped onto a smaller tensor reports the
+    # smaller tensor's own verified allocation size, not stale provenance.
+    source = torch.arange(24, dtype=torch.float32, device=device)
+    owned = source.clone()
+    tiny = torch.arange(2, dtype=torch.float32, device=device)
+    jt.sync([source, owned, tiny])
+    owned._set_view_of(source, Ellipsis)
+    assert not owned._storage_view_is_physical()
+    assert owned._physical_storage_nbytes() == 96
+    owned.swap(tiny)
+    assert owned._physical_storage_nbytes() == 8
+    assert owned.untyped_storage().nbytes() == 8
+
+    # Pending (unallocated) replacement swapped onto a non-physical view must
+    # also invalidate stale physical_root_bytes immediately before sync.
+    source_p = torch.arange(24, dtype=torch.float32, device=device)
+    owned_p = source_p.clone()
+    jt.sync([source_p, owned_p])
+    owned_p._set_view_of(source_p, Ellipsis)
+    tiny_p = torch.arange(2, dtype=torch.float32, device=device) + 1.0
+    assert not tiny_p._mem_ptr_now
+    owned_p.swap(tiny_p)
+    assert owned_p._physical_storage_nbytes() == 8
+    assert owned_p.untyped_storage().nbytes() == 8
+    assert owned_p._physical_storage_numel() == 2
+    with pytest.raises((RuntimeError, ValueError)):
+        owned_p.as_strided((3,), (1,), 0)
+    owned_p.sync()
+    assert owned_p._physical_storage_nbytes() == 8
+    assert owned_p.untyped_storage().nbytes() == 8
+    assert owned_p.tolist() == [1.0, 2.0]
+
+
+@pytest.mark.cpu
+def test_view_storage_nbytes_after_base_swap_and_orphan_cpu():
+    with jt.flag_scope(use_cuda=0), forbid_backend_fallbacks():
+        _check_view_storage_nbytes_after_base_swap_and_orphan("cpu")
+
+
+@pytest.mark.cuda
+def test_view_storage_nbytes_after_base_swap_and_orphan_cuda(cuda_contiguous_scope):
+    _check_view_storage_nbytes_after_base_swap_and_orphan("cuda")
