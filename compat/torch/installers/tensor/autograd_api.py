@@ -55,6 +55,8 @@ def _initial_leaf_gradient(parameter, gradient):
     )
     if obeys:
         return gradient
+    if getattr(parameter, "_is_meta", False) or getattr(gradient, "_is_meta", False):
+        return _owner.jt.core.meta_to(gradient, _owner._jittor_dtype_name(gradient.dtype), list(strides))
     # Existing as_strided implements dense permutations as real native views.
     # Avoid empty_strided's documented contiguous-only allocation restriction.
     target = get_install_context(_owner.jt).target_namespace
@@ -350,7 +352,7 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
     # freed after their last use and was computed again by that run -- a
     # Qwen3 training step's forward ran twice to capture it. Nor can a
     # capture replay an extension that writes out of band anyway.
-    if not _step_capture.active():
+    if not _step_capture.active() and not getattr(self, "_is_meta", False):
         try:
             self.sync(weak_sync=False)
         except _owner.EXPECTED as exc:
@@ -460,7 +462,10 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
         if (not create_graph and not retain_graph and _owner.jt.flags.use_cuda
                 and not _step_capture.active() and not _step_capture.tracing()
                 and not getattr(_GRAPH_REPLAY_STATE, "stack", ())):
-            pending_grads = [g for g in grads if g is not None and not g.is_finished]
+            pending_grads = [
+                g for g in grads
+                if g is not None and not g.is_finished and not getattr(g, "_is_meta", False)
+            ]
             if len(pending_grads) >= 2:
                 _owner.jt.sync(pending_grads, False, False)
         if prepared and _fsdp2_backward is None and len(opt_ids) == len(leaves):

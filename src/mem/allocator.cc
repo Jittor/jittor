@@ -688,6 +688,7 @@ static bool migrate_group(Var* var, Allocator* allocator, bool to_gpu) {
 #endif
 
 void migrate_to_cpu(Var* var, Allocator* allocator) {
+    var->require_storage("storage migration");
     #ifdef HAS_ACCELERATOR
     if (!var->allocator || !var->allocator->is_managed())
         allocator = cpu_allocator;
@@ -769,6 +770,7 @@ void migrate_to_cpu(Var* var, Allocator* allocator) {
 
 
 void migrate_to_gpu(Var* var, Allocator* allocator) {
+    var->require_storage("storage migration");
     #ifdef HAS_ACCELERATOR
     // only happend when not using use_cuda_managed_allocator
     if (!save_mem && var->allocator && var->allocator->is_cuda()

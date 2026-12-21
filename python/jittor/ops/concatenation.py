@@ -110,6 +110,8 @@ def _empty_where_the_inputs_are(x, shape, dtype):
     were a tenth of a decode step's `torch.cat`.
     """
     jt = _jt()
+    if getattr(x, "_is_meta", False):
+        return jt.core.meta_empty(list(shape), dtype)
     core = jt.core
     device_id = int(x.device_id)
     backend = int(x.placement_backend)
@@ -166,6 +168,8 @@ def _concat_fused(arr, dim, dtype):
     # Capture uses auxiliary bounds and index tensors. Like the eager
     # destination, these must follow the inputs even under a conflicting
     # module/frontend placement scope (e.g. host position IDs in a CUDA VLM).
+    if getattr(arr[0], "_is_meta", False):
+        return None
     with _allocate_where_the_inputs_are(arr[0]):
         jt = _jt()
         if not 2 <= len(arr) <= _MAX_FUSED_INPUTS:
@@ -272,6 +276,7 @@ def concat(arr, dim=0):
             and jt.flags.no_grad and not jt.flags.amp_reg):
         first = arr[0]
         if (isinstance(first, jt.Var) and first.ndim == 4
+                and not getattr(first, "_is_meta", False)
                 and any(isinstance(v, jt.Var) and not v._storage_is_contiguous() for v in arr)):
             from jittor.backends.cuda.kernels.misc.concat_cuda import (
                 try_concat_nhwc_channels_cuda,

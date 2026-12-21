@@ -217,7 +217,7 @@ PyObject* autocast_tensor_binary(PyObject* self, PyObject* other, int code) {
         return none();
     Var* a = GET_RAW_PTR(VarHolder, self)->var;
     Var* b = GET_RAW_PTR(VarHolder, other)->var;
-    if (!is_floating(a->dtype()) || a->dtype() != b->dtype()
+    if (a->is_meta || b->is_meta || !is_floating(a->dtype()) || a->dtype() != b->dtype()
             || construction_target_backend(a) != construction_target_backend(b)
             || !a->shape.size() || !b->shape.size())
         return none();
@@ -362,6 +362,7 @@ PyObject* fast_binary(PyObject* self, PyObject* other, int code) {
             || !is_var(self))
         return none();
     Var* self_var = GET_RAW_PTR(VarHolder, self)->var;
+    if (self_var->is_meta) return none();
     NanoString own = self_var->dtype();
     bool division = (code == B_TRUEDIV || code == B_RTRUEDIV);
     bool is_mod = (code == B_MOD);
@@ -371,7 +372,7 @@ PyObject* fast_binary(PyObject* self, PyObject* other, int code) {
     if (is_var(other)) {
         Var* sv = self_var;
         Var* ov = GET_RAW_PTR(VarHolder, other)->var;
-        if (ov->dtype() != own) return none();
+        if (ov->is_meta || ov->dtype() != own) return none();
         if (is_mod) {
             if (is_uint(own) || own == ns_bool || own.is_complex()) return none();
         } else if (division ? !(is_floating(own) || own.is_complex()) : is_uint(own)) {

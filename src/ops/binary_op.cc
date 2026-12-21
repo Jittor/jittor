@@ -486,6 +486,7 @@ static bool is_material_or_view(Var* u) {
 // (`OpType::other`), which forces `1.0 - wx` to launch its own kernel instead
 // of fusing into the consumer kernel.
 static VarPtr push_small_broadcast(Var* v, Var* target) {
+    if (v->is_meta != target->is_meta) return VarPtr();
     if (!v || !target || v->num <= 1 || target->num <= v->num) return VarPtr();
     if (target->num > v->num * 4) return VarPtr();
     if (v->is_finished() || v->flag(VarFlags::_stop_fuse) || v->autograd_alias)
@@ -528,7 +529,7 @@ static VarPtr push_small_broadcast(Var* v, Var* target) {
 }
 
 static bool static_broadcast_shape(const Var* x, const Var* y, NanoVector& out_shape) {
-    if (x->num < 0 || y->num < 0) return false;
+    if (x->num < 0 || y->num < 0 || x->is_meta != y->is_meta) return false;
     size_t rx = x->shape.size(), ry = y->shape.size();
     size_t r = std::max(rx, ry);
     if (r == 0) return false;

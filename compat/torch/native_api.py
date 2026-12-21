@@ -8,7 +8,7 @@ import functools
 from typing import Any
 from .api_delegates import bind_delegates
 from .context import get_install_context
-from .frontend import tensor_frontend
+from .frontend import tensor_frontend, check_meta_binary_devices
 from .fidelity import Fidelity, register_fidelity
 from ..diagnostics import swallowed
 from .amp import _preserve_autocast_arithmetic, _cuda_autocast_fp32_input
@@ -71,6 +71,17 @@ _NATIVE_MODULE_NAMES = {
                "matrix_power", "matrix_rank", "matrix_norm", "vector_norm", "norm",
                "cond", "det", "slogdet", "cholesky", "solve", "qr", "matrix_exp", "eigvals"),
 }
+
+
+def _first_tensor(values, var_type):
+    for value in values:
+        if isinstance(value, var_type):
+            return value
+        if isinstance(value, (tuple, list)):
+            found = _first_tensor(value, var_type)
+            if found is not None:
+                return found
+    return None
 
 
 class NativeOperation:
@@ -207,7 +218,8 @@ class NativeOperation:
                     value = direct(*args, context.state["Var"])
                     if value is not None:
                         return value
-            with tensor_frontend(context.state["Var"]):
+            source = next((value for value in args if isinstance(value, context.native_backend.Var)), None)
+            with tensor_frontend(context.state["Var"], like=source, default_placement=False):
                 if isinstance(implementation, type) and issubclass(implementation, context.native_backend.Function):
                     implementation = implementation()
                 return implementation(*args)
@@ -259,7 +271,7 @@ class NativeOperation:
             args = (kwargs.pop("input"),)
         if self._operation_key == "prod" and args and isinstance(args[0], context.state["Var"]):
             from .installers.tensor.shape_api import _method_prod
-            with tensor_frontend(context.state["Var"]):
+            with tensor_frontend(context.state["Var"], like=args[0], default_placement=False):
                 return _method_prod(args[0], *args[1:], **kwargs)
         if self._operation_key == "gather" and kwargs:
             kwargs = dict(kwargs)
@@ -311,9 +323,14 @@ class NativeOperation:
         if self._operation_key in ("fft.fftfreq", "fft.rfftfreq"):
             kwargs = dict(kwargs)
             device = kwargs.pop("device", None)
+        if self._operation_key in ("sub", "subtract", "mul", "multiply") and len(args) >= 2:
+            check_meta_binary_devices(args[0], args[1])
         unique_operation = self._operation_key in ("unique", "unique_consecutive")
-        source = (args[0] if args else kwargs.get("input")) if unique_operation else None
-        with tensor_frontend(context.state["Var"], device=device, like=source):
+        like = _first_tensor(args, context.native_backend.Var)
+        if like is None and isinstance(kwargs.get("input"), context.native_backend.Var):
+            like = kwargs["input"]
+        with tensor_frontend(context.state["Var"], device=device, like=like,
+                             default_placement=device is not None):
             if isinstance(implementation, type) and issubclass(implementation, context.native_backend.Function):
                 implementation = implementation()
             if self._operation_key in ("pow", "rsqrt", "sqrt", "mul", "multiply", "sub", "subtract") and _preserve_autocast_arithmetic():

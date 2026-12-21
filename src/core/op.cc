@@ -9,6 +9,7 @@
 
 #include "core/node.h"
 #include "core/op.h"
+#include "ops/composite/setitem_op.h"
 #include <algorithm>
 #include <unordered_set>
 #include "core/var.h"
@@ -199,7 +200,12 @@ BackendId execution_target_backend() {
         : static_cast<BackendId>(ov);
 }
 
+extern thread_local bool meta_construction;
+
 BackendId construction_target_backend(const Var* input) {
+    // Meta construction uses shape inference only, including when the ambient
+    // runtime selects an accelerator with constructor-time capabilities.
+    if (meta_construction || (input && input->is_meta)) return BackendId::Cpu;
     if (input && input->placement.explicit_backend) return input->placement.device.backend;
     auto placement = current_tensor_placement();
     return placement.explicit_backend ? placement.device.backend : execution_target_backend();
@@ -570,6 +576,14 @@ void Op::propagate_device() {
         v->device_id = dev;
 }
 
+bool Op::is_meta() const {
+    for (const auto& edge : _inputs)
+        if (!edge.is_control() && edge.node->is_var() && edge.node->var()->is_meta) return true;
+    for (const auto& edge : _outputs)
+        if (edge.node->is_var() && edge.node->var()->is_meta) return true;
+    return false;
+}
+
 void Op::init() {
     Float32PrecisionScope precision_scope(float32_precision);
     JT_GBP_SCOPE(gbp_op_init);
@@ -614,11 +628,127 @@ void Op::init() {
                     sources.push_back({v->id, bool(v->flag(VarFlags::_unrecorded_view))});
         }
     }
+    const bool metadata_only = is_meta();
+    if (metadata_only) {
+        if (!allows_real_inputs_in_meta()) {
+            static OpId concat_id = has_op("concat") ? get_op_id("concat") : OpId{};
+            static OpId ternary_id = has_op("ternary") ? get_op_id("ternary") : OpId{};
+            const bool is_concat_op = has_op("concat") && is_op(concat_id);
+            const bool is_ternary_op = has_op("ternary") && is_op(ternary_id);
+            const bool is_read_indexing_op = is_op(op_ids::getitem())
+                || is_op(op_ids::reindex())
+                || is_op(op_ids::reindex_reduce());
+            const bool allow_cpu_scalar = !is_concat_op && (
+                is_op(op_ids::binary()) || is_ternary_op
+                || is_op(op_ids::broadcast_to()) || is_op(op_ids::unary())
+                || is_read_indexing_op || is_op(op_ids::setitem()));
+            auto is_cpu_zero_dim_scalar = [](Var* value) {
+                if (!value || value->shape.size() != 0) return false;
+                if (value->placement.explicit_backend)
+                    return value->placement.device.backend == BackendId::Cpu;
+                return value->flag(VarFlags::_host_resident) || !runtime_use_cuda();
+            };
+            bool first_input_meta = false;
+            for (const auto& edge : _inputs) {
+                if (edge.is_control() || !edge.node->is_var()) continue;
+                first_input_meta = edge.node->var()->is_meta;
+                break;
+            }
+            const bool is_setitem_op = is_op(op_ids::setitem());
+            const size_t setitem_first_index_arg = is_setitem_op
+                ? (static_cast<const SetitemOp*>(this)->has_const_val ? 1u : 2u)
+                : 0u;
+            size_t data_idx = 0;
+            for (const auto& edge : _inputs) {
+                if (edge.is_control() || !edge.node->is_var()) continue;
+                Var* v = edge.node->var();
+                size_t cur_idx = data_idx++;
+                if (v->is_meta) continue;
+                // Internal Python numeric literals (e.g. `m + 2.0`) arrive as
+                // scalar constant Vars and follow the meta operand cleanly.
+                if (!is_concat_op && (is_constant_scalar(v)
+                        || (v->flag(VarFlags::_is_scalar) && v->flag(VarFlags::_is_constant)
+                            && !v->flag(VarFlags::_placement_published)
+                            && !v->placement.explicit_backend
+                            && v->num == 1 && v->shape.size() <= 1)))
+                    continue;
+                // 0-D CPU scalars are permitted with meta operands in elementwise,
+                // ternary, and indexing ops (never in concat/stack or matmul/conv).
+                if (allow_cpu_scalar && is_cpu_zero_dim_scalar(v))
+                    continue;
+                // Reading a meta tensor with real index tensors keeps meta output.
+                if (is_read_indexing_op && cur_idx > 0 && first_input_meta)
+                    continue;
+                // SetitemOp inputs are [dst, (val if !has_const_val), index_vars...].
+                // Index operands may be real int/bool tensors when writing into a
+                // meta destination, while non-scalar real value operands (`cur_idx == 1`
+                // when `!has_const_val`) are rejected.
+                if (is_setitem_op && first_input_meta
+                        && cur_idx >= setitem_first_index_arg
+                        && (v->dtype().is_int() || v->dtype() == ns_bool))
+                    continue;
+                string dev_label = "cpu";
+                if (v->placement.explicit_backend) {
+                    if (v->placement.device.backend != BackendId::Cpu) {
+                        const char* bname = backend_ops(v->placement.device.backend).name;
+                        dev_label = (bname && bname[0]) ? string(bname) : string("cuda");
+                        if (v->placement.device.index >= 0)
+                            dev_label += ":" + S(v->placement.device.index);
+                    }
+                } else if (effective_implicit_backend(v) != BackendId::Cpu) {
+                    dev_label = "cuda:" + S(v->device_id >= 0 ? v->device_id : 0);
+                }
+                USER_ERROR << "Tensor on device" << dev_label
+                           << "is not on the expected device meta! (op" << name() >> ")";
+            }
+        }
+        for (Var* v : outputs()) {
+            USER_CHECK(!v->mem_ptr && !v->allocator)
+                << "Meta inference cannot replace allocated output storage for" << name();
+            v->is_meta = true;
+            v->device_id = -1;
+            v->placement = TensorPlacement{};
+        }
+    }
     infer_shape();
+    if (metadata_only) {
+        constexpr int64 max_i64 = std::numeric_limits<int64>::max();
+        constexpr int64 max_packed = int64(1) << 61;
+        for (Var* v : outputs()) {
+            const bool check_dense_strides = !v->storage_strides.size();
+            int64 numel = 1;
+            int64 dense_stride = 1;
+            for (int i = (int)v->shape.size() - 1; i >= 0; --i) {
+                int64 extent = v->shape[i];
+                USER_CHECK(extent >= 0)
+                    << "Meta tensor does not support data-dependent output shape for" << name();
+                USER_CHECK(extent < max_packed)
+                    << "Storage size calculation overflowed for" << name();
+                if (numel > 0 && extent > 0) {
+                    USER_CHECK(extent <= max_i64 / numel)
+                        << "Storage size calculation overflowed for" << name();
+                }
+                numel *= extent;
+                if (check_dense_strides) {
+                    USER_CHECK(dense_stride < max_packed)
+                        << "Stride calculation overflowed for" << name();
+                    int64 factor = extent ? extent : int64(1);
+                    USER_CHECK(factor <= max_i64 / dense_stride)
+                        << "Stride calculation overflowed for" << name();
+                    dense_stride *= factor;
+                }
+            }
+            int64 itemsize = static_cast<int64>(v->dsize());
+            if (itemsize > 0) {
+                USER_CHECK(numel <= max_i64 / itemsize)
+                    << "Storage size calculation overflowed for" << name();
+            }
+        }
+    }
     if (!flag(OpFlags::_no_input_storage) && PREDICT_BRANCH_NOT_TAKEN(
             backward_storage_read_active_count.load(std::memory_order_relaxed) != 0))
         for (Var* value : inputs()) check_backward_storage_read_slow(value);
-    if (first_init && _inputs.size() && !flag(OpFlags::_manual_device))
+    if (!metadata_only && first_init && _inputs.size() && !flag(OpFlags::_manual_device))
         propagate_device();
     if (first_init && has_first_order_only_input)
         for (Var* v : outputs())
@@ -1013,6 +1143,7 @@ void Op::prepare_execution(JK& jk) {
 }
 
 void Op::prepare_execution_on(JK& jk, BackendId backend) {
+    USER_CHECK(!is_meta()) << "Cannot execute meta tensor operation:" << name();
     Float32PrecisionScope precision_scope(float32_precision);
     JT_GBP_SCOPE(gbp_jit_key);
     jk.clear();
@@ -1032,6 +1163,7 @@ void Op::execute_prepared(JK& jk) {
 }
 
 void Op::execute_prepared_on(JK& jk, BackendId backend) {
+    USER_CHECK(!is_meta()) << "Cannot execute meta tensor operation:" << name();
     Float32PrecisionScope precision_scope(float32_precision);
     if (is_storage_view()) return;
     const auto& kernel = implementation_on(backend).kernel;

@@ -82,6 +82,7 @@ list<VarPtr> fetcher_to_free;
 
 FetchOp::FetchOp(vector<Var*>&& inputs, FetchFunc&& func) 
 : fetch_vars(inputs), func(move(func)) {
+    for (auto* value : fetch_vars) value->require_storage("fetch callback");
     #ifdef HAS_ACCELERATOR
     // Side streams are lazy so CUDA is initialized before they are created.
     static Init init_fetch;

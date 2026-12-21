@@ -1822,6 +1822,9 @@ bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj, bool non_blocking
             || has_blocking_torch_wrapper_state(src_obj, accel_backend == BackendId::Cuda))
         return false;
     auto* src_holder = GET_RAW_PTR(VarHolder, src_obj);
+    if (src_holder->var->is_meta
+            || (is_var(dst_obj) && GET_RAW_PTR(VarHolder, dst_obj)->var->is_meta))
+        return false;
     if (!var_holder_is_detached_or_no_grad(src_holder)) return false;
     if (!keep_graph && !graph_capture_active() && !state_capture_active()
             && async_exec_inflight.load(std::memory_order_acquire) != 0) {

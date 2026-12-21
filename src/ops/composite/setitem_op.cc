@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstring>
 #include "core/var.h"
+#include "core/var_holder.h"
 #include "ops/composite/setitem_op.h"
 #include "ops/composite/index_bounds.h"
 #include "ops/composite/getitem_op.h"
@@ -278,9 +279,15 @@ VarPtr SetitemOp::grad(Var* out, Var* dout, Var* v, int v_index) {
         return nullptr;
     if (op == ns_void) {
         if (v_index == 0) {
-            float32 number = 0;
-            VarPtr zero = make_array(&number, {}, ns_float32);
-            if (zero->dtype() != dout->dtype()) zero = make_unary(zero, dout->dtype());
+            VarPtr zero;
+            if (dout->is_meta) {
+                zero = make_meta_empty_var({}, dout->dtype());
+                zero->set_stop_grad();
+            } else {
+                float32 number = 0;
+                zero = make_array(&number, {}, ns_float32);
+                if (zero->dtype() != dout->dtype()) zero = make_unary(zero, dout->dtype());
+            }
             return make_setitem(dout, VarSlices(vs, true), zero, ns_void);
         } else {
             return sum_setitem_value_gradient(
