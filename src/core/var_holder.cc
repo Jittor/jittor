@@ -3405,6 +3405,9 @@ bool VarHolder::try_slice_fill_write(NanoVector starts, NanoVector lens,
     return true;
 }
 
+EXTERN_LIB list<VarPtr> fetcher;
+EXTERN_LIB list<VarPtr> fetcher_to_free;
+
 VarHolder* VarHolder::_update(VarHolder* v, bool logical_write) {
     if (!logical_write) {
         ExecutorEntryScope entry;
@@ -3413,9 +3416,52 @@ VarHolder* VarHolder::_update(VarHolder* v, bool logical_write) {
         // inputs still refer to this tensor, including on a nonleaf tensor.
         // A detached storage owner also pins the RHS for self/overlap cases.
         auto replacement = materialized_storage_alias(v->var);
+        const bool is_unbacked_empty_rhs = !replacement
+            && v->var->num == 0 && v->var->storage_span_bytes() == 0
+            && v->var->is_finished() && v->var->allocator
+            && v->var->storage_offset_bytes == 0
+            && v->var->storage_capacity_bytes <= 0
+            && !v->var->share_src && !v->var->share_next && !v->view
+            && !v->var->flag(VarFlags::_kept) && !v->var->flag(VarFlags::_execution_failed)
+            && !keep_graph && !graph_capture_active() && !state_capture_active()
+            && async_exec_inflight.load(std::memory_order_acquire) == 0;
+        if (is_unbacked_empty_rhs) {
+            VarPtr empty_rep(v->var->shape, v->var->dtype());
+            empty_rep->storage_strides = v->var->storage_strides;
+            empty_rep->storage_offset_bytes = 0;
+            empty_rep->storage_capacity_bytes = 0;
+            empty_rep->mem_ptr = nullptr;
+            empty_rep->allocation = 0;
+            empty_rep->allocator = v->var->allocator;
+            empty_rep->placement = v->var->placement;
+            empty_rep->device_id = v->var->device_id;
+            empty_rep->set_flag(VarFlags::_stop_fuse, 1);
+            empty_rep->set_stop_grad();
+            empty_rep->finish_pending_liveness();
+            replacement = std::move(empty_rep);
+        }
+        const bool replacement_ready = static_cast<bool>(replacement);
         if (!replacement) replacement = jittor::detach(v->var);
-        sync_all(false);
-        runtime_executor().run_sync({var, replacement.ptr}, false, false);
+        bool skip_sync = false;
+        if (replacement_ready && !check_graph && !keep_graph
+                && !graph_capture_active() && !state_capture_active()
+                && async_exec_inflight.load(std::memory_order_acquire) == 0
+                && fetcher.empty() && fetcher_to_free.empty()
+                && var->is_finished() && !var->share_src && !var->capture_owners
+                && !var->flag(VarFlags::_kept) && !var->flag(VarFlags::_execution_failed)) {
+            bool has_pending_reader = false;
+            for (Op* consumer : var->_outputs) {
+                if (!consumer->is_finished()) {
+                    has_pending_reader = true;
+                    break;
+                }
+            }
+            skip_sync = !has_pending_reader;
+        }
+        if (!skip_sync) {
+            sync_all(false);
+            runtime_executor().run_sync({var, replacement.ptr}, false, false);
+        }
         // Existing views retain their old allocation. Retain this tensor's
         // view provenance for autograd guards, but detach its writeback owner.
         if (view) unlink_view_owner(view);
@@ -3435,9 +3481,16 @@ VarHolder* VarHolder::_update(VarHolder* v, bool logical_write) {
         var->device_id = replacement->device_id;
         var->placement = replacement->placement;
         auto version = var->storage_version_token();
-        var->share_with(replacement.ptr);
-        var->set_storage_version(move(version));
-        CHECK(var->alloc(replacement->allocator));
+        if (is_unbacked_empty_rhs) {
+            var->storage_offset_bytes = 0;
+            var->storage_capacity_bytes = 0;
+            var->set_storage_version(move(version));
+            CHECK(var->alloc(replacement->allocator));
+        } else {
+            var->share_with(replacement.ptr);
+            var->set_storage_version(move(version));
+            CHECK(var->alloc(replacement->allocator));
+        }
         scalar_read_storage_epoch.fetch_add(1, std::memory_order_relaxed);
         return this;
     }
@@ -4005,6 +4058,14 @@ void poll_fetches() {
     ExecutorEntryScope entry;
     event_queue.flush();
 #endif
+}
+
+bool has_pending_graph() {
+    auto& holder_state = runtime_holder_state();
+    return check_graph || keep_graph || graph_capture_active()
+        || async_exec_inflight.load(std::memory_order_acquire) != 0
+        || holder_state.pending_size() != 0
+        || !fetcher.empty() || !fetcher_to_free.empty();
 }
 
 void sync_all(bool device_sync) {

@@ -1365,6 +1365,10 @@ void schedule_pending_from_python(VarHolder* holder);
 // @pyjt(submit_pending)
 void submit_pending(VarHolder* holder);
 
+// Fast check whether any pending graph work, async execution, or fetch is active.
+// @pyjt(_has_pending_graph)
+bool has_pending_graph();
+
 inline vector<Var*> convert(const vector<VarHolder*>& vhs) {
     vector<Var*> v;
     v.reserve(vhs.size());

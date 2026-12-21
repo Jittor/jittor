@@ -178,6 +178,8 @@ inline bool is_plain_frontend_var(PyObject* obj) {
 #if PY_VERSION_HEX >= 0x03090000
     if (eager_tensor_type && Py_TYPE(obj) == reinterpret_cast<PyTypeObject*>(eager_tensor_type))
         return true;
+    if (eager_param_type && Py_TYPE(obj) == reinterpret_cast<PyTypeObject*>(eager_param_type))
+        return true;
 #endif
     if (!PyObject_TypeCheck(obj, &PyjtVarHolder.ht_type)) return false;
     PyTypeObject* t = Py_TYPE(obj);
@@ -243,6 +245,22 @@ inline bool has_blocking_torch_wrapper_state(PyObject* obj, bool allow_physical_
         if (forced != 0) { PyErr_Clear(); return true; }
     }
     return false;
+}
+
+inline bool var_is_non_trainable_for_view(Var* v) {
+    if (!v) return false;
+    if (v->autograd_alias && v->autograd_alias->inherit_requires_grad)
+        v->refresh_alias_requires_grad();
+    return v->is_stop_grad() || (v->flag(VarFlags::_requires_grad_disabled) && !v->input());
+}
+
+inline bool var_holder_is_non_trainable_for_view(VarHolder* h) {
+    if (runtime_flag_no_grad()) return true;
+    if (!h || !var_is_non_trainable_for_view(h->var)) return false;
+    if (h->view && h->view->base && h->view->base->var
+            && !var_is_non_trainable_for_view(h->view->base->var))
+        return false;
+    return true;
 }
 
 #if (defined(IS_CUDA) && !defined(IS_COREX)) || defined(IS_ACL)

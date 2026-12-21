@@ -1519,9 +1519,25 @@ def _api_dist_is_ucc_available():
     return False
 
 
+from ..context import InstallContext as _InstallContext
+_DIST_CONTEXT_ATTR = _InstallContext.CONTEXT_ATTR
+_DIST_STATE_CACHE = (None, None, None)
+
+
+def _clear_dist_state_cache():
+    global _DIST_STATE_CACHE
+    _DIST_STATE_CACHE = (None, None, None)
+
+
 def _api_dist_is_initialized(*a, **k):
-    _context = get_install_context(jt).state["distributed_api"]
-    state = _context['state']
+    global _DIST_STATE_CACHE
+    target, ctx, state = _DIST_STATE_CACHE
+    if target is None or target.__dict__.get(_DIST_CONTEXT_ATTR) is not ctx:
+        ctx = get_install_context(jt)
+        state = ctx.state["distributed_api"]["state"]
+        target = ctx.target_namespace
+        if target.__dict__.get(_DIST_CONTEXT_ATTR) is ctx:
+            _DIST_STATE_CACHE = (target, ctx, state)
     return bool(state['initialized'] or _native_distributed_active())
 
 

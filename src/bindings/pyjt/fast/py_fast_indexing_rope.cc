@@ -1951,22 +1951,21 @@ namespace {
 PyObject* build_split_views_by_extents(PyObject* self, int64 dim,
                                        const int64* extents, Py_ssize_t count,
                                        PyObject* tensor_type) {
-    if (count <= 0 || count > 64 || kernel_op_registered("tensor.getitem")
-            || has_blocking_torch_wrapper_state(self))
+    if (count <= 0 || count > 4096 || kernel_op_registered("tensor.getitem"))
         return nullptr;
     auto** attrs = _PyObject_GetDictPtr(self);
     if (attrs && *attrs && PyDict_GetItemString(*attrs, "getitem"))
         return nullptr;
     auto* holder = GET_RAW_PTR(VarHolder, self);
     Var* var = holder->var;
+    const bool allow_phys_data = var->allocator && var->allocator->is_cuda();
+    if (has_blocking_torch_wrapper_state(self, allow_phys_data))
+        return nullptr;
     const int nd = static_cast<int>(var->shape.size());
     if (dim < 0 || dim >= nd || var->num <= 0) return nullptr;
 
-    // Fast path 1: zero-op shared-storage views for finished Vars under no_grad/detached
-    const bool detached_or_ng = runtime_flag_no_grad()
-        || (var->is_stop_grad()
-            && (!holder->view || !holder->view->base || !holder->view->base->var
-                || holder->view->base->var->is_stop_grad()));
+    // Fast path 1: zero-op shared-storage views for finished non-trainable Vars
+    const bool detached_or_ng = var_holder_is_non_trainable_for_view(holder);
     if (detached_or_ng && !keep_graph && !graph_capture_active() && !state_capture_active()
             && async_exec_inflight.load(std::memory_order_acquire) == 0
             && !frontend_placement_request().explicit_backend
@@ -2060,6 +2059,7 @@ PyObject* build_split_views_by_extents(PyObject* self, int64 dim,
     }
 
     // Fast path 2: single-graph-entry VarSlices construction (handles grad & pending)
+    if (has_blocking_torch_wrapper_state(self, false)) return nullptr;
     for (Py_ssize_t i = 0; i < count; ++i) {
         if (extents[i] <= 0) return nullptr;
     }
@@ -2232,32 +2232,53 @@ PyObject* fast_split_impl(PyObject* self, PyObject* split_size_or_sections, int6
     if (dim < 0 || dim >= nd) return nullptr;
     int64 len = var->shape[dim];
     if (len <= 0) return nullptr;
-    int64 extents[64];
+    int64 stack_extents[64];
+    vector<int64> heap_extents;
+    const int64* extents_ptr = stack_extents;
     Py_ssize_t count = 0;
     int64 fixed_sz = 0;
     if (exact_int(split_size_or_sections, fixed_sz)) {
         if (fixed_sz <= 0) return nullptr;
-        for (int64 start = 0; start < len; start += fixed_sz) {
-            if (count >= 64) return nullptr;
-            extents[count++] = std::min(fixed_sz, len - start);
+        int64 nparts = 1 + (len - 1) / fixed_sz;
+        if (nparts <= 0 || nparts > 4096) return nullptr;
+        int64* dst = stack_extents;
+        if (nparts > 64) {
+            heap_extents.resize(static_cast<size_t>(nparts));
+            dst = heap_extents.data();
+            extents_ptr = dst;
+        }
+        int64 rem = len;
+        for (int64 i = 0; i < nparts; ++i) {
+            int64 ext = (rem < fixed_sz) ? rem : fixed_sz;
+            dst[count++] = ext;
+            rem -= ext;
         }
     } else {
         PyErr_Clear();
         if (!PyTuple_CheckExact(split_size_or_sections) && !PyList_CheckExact(split_size_or_sections))
             return nullptr;
         count = PySequence_Fast_GET_SIZE(split_size_or_sections);
-        if (count <= 0 || count > 64) return nullptr;
+        if (count <= 0 || count > 4096) return nullptr;
+        int64* dst = stack_extents;
+        if (count > 64) {
+            heap_extents.resize(static_cast<size_t>(count));
+            dst = heap_extents.data();
+            extents_ptr = dst;
+        }
         PyObject** items = PySequence_Fast_ITEMS(split_size_or_sections);
-        int64 total = 0;
+        int64 remaining = len;
         for (Py_ssize_t i = 0; i < count; ++i) {
             int64 ext = 0;
-            if (!exact_int(items[i], ext) || ext <= 0) { PyErr_Clear(); return nullptr; }
-            extents[i] = ext;
-            total += ext;
+            if (!exact_int(items[i], ext) || ext <= 0 || ext > remaining) {
+                PyErr_Clear();
+                return nullptr;
+            }
+            dst[i] = ext;
+            remaining -= ext;
         }
-        if (total != len) return nullptr;
+        if (remaining != 0) return nullptr;
     }
-    return build_split_views_by_extents(self, dim, extents, count, tensor_type);
+    return build_split_views_by_extents(self, dim, extents_ptr, count, tensor_type);
 }
 
 } // namespace compat_fast_detail

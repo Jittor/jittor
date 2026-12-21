@@ -1086,6 +1086,10 @@ bool cached_retain_owner(PyTypeObject* type) {
 }
 
 PyObject* make_py_var_typed(PyTypeObject* vh_type, VarPtr&& vp, bool schedule_pending) {
+    if (eager_param_type && vh_type == reinterpret_cast<PyTypeObject*>(eager_param_type)
+            && eager_tensor_type) {
+        vh_type = reinterpret_cast<PyTypeObject*>(eager_tensor_type);
+    }
     PyObjHolder obj(vh_type->tp_alloc(vh_type, 0));
     if (!obj.obj) return nullptr;
     auto* ptr = GET_RAW_PTR(VarHolder, obj.obj);

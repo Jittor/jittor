@@ -122,6 +122,21 @@ def _sum_grad_to(grad, shape):
     return grad
 
 
+def _ensure_diff_function_outputs(ctx, result):
+    non_diff_slots = ctx.__dict__.get("_non_differentiable_slots")
+    if isinstance(result, jt.Var):
+        if ((not non_diff_slots or 0 not in non_diff_slots)
+                and _jittor_dtype_name(result.dtype).startswith(("float", "bfloat", "complex"))):
+            result.start_grad()
+        return
+    if isinstance(result, (tuple, list)):
+        for i, value in enumerate(result):
+            if (isinstance(value, jt.Var)
+                    and (not non_diff_slots or i not in non_diff_slots)
+                    and _jittor_dtype_name(value.dtype).startswith(("float", "bfloat", "complex"))):
+                value.start_grad()
+
+
 def _call_record_inputs(self, *args, **kw):
     # Native Jittor Functions provide grad() directly and do not need any
     # torch ctx bookkeeping. ACL uses many such Functions in model hot
@@ -140,72 +155,62 @@ def _call_record_inputs(self, *args, **kw):
     # gives zeros. Building the context here and running the call against
     # it puts all three on the object that backward() actually reads.
     ctx = self._new_call_context()
-    # capture forward input shapes (positional only -- jittor only tapes those)
-    try:
-        ctx._fwd_input_shapes = [
-            (tuple(v.shape) if isinstance(v, jt.Var) else None) for v in args]
-    except EXPECTED as exc:
-        swallowed("torch/installers/autograd.py _call_record_inputs: ctx._fwd_input_shapes = [", exc)
-        ctx._fwd_input_shapes = None
-    # torch.autograd.Function exposes `ctx.needs_input_grad`: one bool per
-    # argument PASSED to apply(), True iff it is a tensor requiring grad.
-    # Custom Functions branch on it (e.g. flex_gemm spconv:
-    # `need_grad = any(ctx.needs_input_grad)`).
-    #
-    # Checked against real torch 2.12: `apply(a, b, 3.0)` gives three flags
-    # and `apply(a, b)` on a `forward(ctx, a, b, c=1.0)` gives *two* -- the
-    # tuple follows the call, not the signature -- and `apply()` rejects
-    # keyword arguments outright. The positional tuple below therefore
-    # already matches torch; what did not match was the failure mode of a
-    # keyword call, which fell through to jittor's Function.__call__ and
-    # raised "Function.__call__() got an unexpected keyword argument".
-    # Reject it here with torch's own wording instead.
+    # torch.autograd.Function.apply() rejects keyword arguments outright.
     if kw:
         raise TypeError("apply() takes no keyword arguments")
+    # Single pass capturing forward input shapes and needs_input_grad.
+    shapes = []
+    needs = []
+    any_grad = False
     try:
-        ctx.needs_input_grad = tuple(
-            bool(isinstance(v, jt.Var) and v.requires_grad) for v in args)
+        for v in args:
+            if isinstance(v, jt.Var):
+                shapes.append(tuple(v.shape))
+                rg = bool(v.requires_grad)
+                needs.append(rg)
+                if rg:
+                    any_grad = True
+            else:
+                shapes.append(None)
+                needs.append(False)
+        ctx._fwd_input_shapes = shapes
+        ctx.needs_input_grad = tuple(needs)
     except EXPECTED as exc:
-        swallowed("torch/installers/autograd.py _call_record_inputs: ctx.needs_input_grad = tuple(", exc)
-        ctx.needs_input_grad = tuple(isinstance(v, jt.Var) for v in args)
+        swallowed("torch/installers/autograd.py _call_record_inputs: input metadata", exc)
+        try:
+            ctx._fwd_input_shapes = [
+                (tuple(v.shape) if isinstance(v, jt.Var) else None) for v in args]
+        except EXPECTED as exc2:
+            swallowed("torch/installers/autograd.py _call_record_inputs: ctx._fwd_input_shapes = [", exc2)
+            ctx._fwd_input_shapes = None
+        try:
+            ctx.needs_input_grad = tuple(
+                bool(isinstance(v, jt.Var) and v.requires_grad) for v in args)
+        except EXPECTED as exc3:
+            swallowed("torch/installers/autograd.py _call_record_inputs: ctx.needs_input_grad = tuple(", exc3)
+            ctx.needs_input_grad = tuple(isinstance(v, jt.Var) for v in args)
+        any_grad = any(ctx.needs_input_grad)
     # Torch custom Functions own their backward edge even when forward()
     # returns input.detach(). Clear the stop-grad bit before Jittor tapes the
-    # output, or DeepSpeed ZeRO-3's backward-hook wrapper loses that edge.
-    wrap_execute = any(ctx.needs_input_grad) and not jt.flags.no_grad
-    if wrap_execute:
-        execute = ctx.execute
-
-        def execute_with_grad(*forward_args, **forward_kw):
-            result = execute(*forward_args, **forward_kw)
-            non_diff_slots = getattr(ctx, "_non_differentiable_slots", ())
-            values = result if isinstance(result, (tuple, list)) else (result,)
-            for i, value in enumerate(values):
-                if (isinstance(value, jt.Var)
-                        and i not in non_diff_slots
-                        and _jittor_dtype_name(value.dtype).startswith(("float", "bfloat", "complex"))):
-                    value.start_grad()
-            return result
-
-        ctx.execute = execute_with_grad
+    # output, using a module-level hook instead of allocating a per-call closure.
+    post_exec = _ensure_diff_function_outputs if (any_grad and not jt.flags.no_grad) else None
     ctx._torch_caller_inputs = args
     try:
-        out = ctx._run_call(*args, **kw)
+        out = ctx._run_call_impl(args, kw, post_exec)
     finally:
-        # The temporary closure holds a bound execute(ctx). Leaving it on ctx
-        # forms a Python cycle and prolongs saved device allocations until GC.
-        if wrap_execute:
-            ctx.__dict__.pop("execute", None)
         ctx.__dict__.pop("_torch_caller_inputs", None)
     # jittor's Function swaps the saved taped inputs onto the caller's Vars
     # after forward (so backward stays differentiable, see
     # `Function._rebind_saved_inputs`); that is not an in-place edit.
-    rebinds = getattr(ctx, "_taped_input_rebinds", None)
-    versions = getattr(ctx, "_saved_versions", None)
-    if rebinds and versions:
-        ctx._saved_versions = tuple(
-            (rebinds.get(v[0], v[0]), *v[1:]) if v is not None else None
-            for v in versions)
-    non_diff_slots = getattr(ctx, "_non_differentiable_slots", None)
+    ctx_dict = ctx.__dict__
+    rebinds = ctx_dict.get("_taped_input_rebinds")
+    if rebinds:
+        versions = ctx_dict.get("_saved_versions")
+        if versions:
+            ctx._saved_versions = tuple(
+                (rebinds.get(v[0], v[0]), *v[1:]) if v is not None else None
+                for v in versions)
+    non_diff_slots = ctx_dict.get("_non_differentiable_slots")
     if non_diff_slots:
         if isinstance(out, (tuple, list)):
             out_list = list(out)
@@ -219,11 +224,16 @@ def _call_record_inputs(self, *args, **kw):
             out = out.detach()
             out.stop_grad()
     try:
-        outs = out if isinstance(out, (tuple, list)) else (out,)
-        ctx._fwd_outputs = [
-            (tuple(o.shape), _jittor_dtype_name(o.dtype), getattr(o, "device", None), type(o))
-            if isinstance(o, jt.Var) else None
-            for o in outs]
+        if isinstance(out, jt.Var):
+            ctx._fwd_outputs = [
+                (tuple(out.shape), _jittor_dtype_name(out.dtype), getattr(out, "device", None), type(out))
+            ]
+        else:
+            outs = out if isinstance(out, (tuple, list)) else (out,)
+            ctx._fwd_outputs = [
+                (tuple(o.shape), _jittor_dtype_name(o.dtype), getattr(o, "device", None), type(o))
+                if isinstance(o, jt.Var) else None
+                for o in outs]
     except EXPECTED as exc:
         swallowed("torch/installers/autograd.py _call_record_inputs: outs = out if isinstance(out, (tuple, list)) else (out,)", exc)
         ctx._fwd_outputs = None

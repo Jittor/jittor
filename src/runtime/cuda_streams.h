@@ -39,6 +39,10 @@ void cuda_user_stream_synchronize(int device, uint64 handle);
 bool cuda_user_stream_query(int device, uint64 handle);
 // @pyjt(_cuda_user_stream_wait_event)
 void cuda_user_stream_wait_event(int stream_device, uint64 stream_handle, int event_device, uint64 event_handle);
+// Order `dst_handle` after `src_handle` on the GPU using a persistent per-device
+// relay event (avoiding per-call event creation/destruction).
+// @pyjt(_cuda_user_stream_wait_stream)
+bool cuda_user_stream_wait_stream(int dst_device, uint64 dst_handle, int src_device, uint64 src_handle);
 // @pyjt(_cuda_user_stream_set_current)
 void cuda_user_stream_set_current(int device, uint64 handle);
 // @pyjt(_cuda_user_stream_get_current)
