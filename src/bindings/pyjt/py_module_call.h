@@ -108,20 +108,15 @@ PyObject* acl_fast_conv2d(PyObject* x, PyObject* weight, PyObject* bias,
 PyObject* acl_fast_layer_norm(PyObject* x, PyObject* normalized_shape,
                               PyObject* weight, PyObject* bias, double eps);
 
-// @pyjt(_acl_fast_relu)
-PyObject* acl_fast_relu(PyObject* x);
-
-// @pyjt(_acl_fast_gelu)
-PyObject* acl_fast_gelu(PyObject* x, PyObject* approximate);
+// Internal hooks invoked by py_module_call.cc on ACL backend.
+PyObject* acl_linear_module_fast(PyObject* dict, PyObject* x);
+PyObject* acl_conv2d_module_fast(PyObject* dict, PyObject* x);
+PyObject* acl_layer_norm_module_fast(PyObject* dict, PyObject* x);
+bool module_call_in_parallel_linear_scope();
 
 // Configures built-in Conv1d/Conv2d C++ dispatch metadata from compat install.
 // @pyjt(_configure_compat_conv_fast)
 void configure_compat_conv_fast(PyObject* conv1d_exec, PyObject* conv2d_allowed,
                                 PyObject* conv1d_width_impl);
-
-// @pyjt(_acl_fast_max_pool2d)
-PyObject* acl_fast_max_pool2d(PyObject* x, PyObject* kernel_size,
-                              PyObject* stride, PyObject* padding,
-                              bool ceil_mode, bool return_indices);
 
 } // namespace jittor

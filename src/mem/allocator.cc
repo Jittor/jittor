@@ -447,7 +447,6 @@ static void collect_allocators(bool device_only, int device = -1) {
         cuda_dual_device_allocator.gc();
     if (!device_only) cuda_dual_host_allocator.gc();
     #endif
-    if (!device_only) notify_device_storage_gc();
 }
 
 void gc_all() { collect_allocators(false); }
@@ -675,8 +674,6 @@ static bool migrate_group(Var* var, Allocator* allocator, bool to_gpu) {
             v->allocation = a.allocation;
             v->allocator = allocator;
         }
-        if (old_allocator && old_allocator->is_cuda() && base)
-            notify_device_storage_invalidated(old_allocator->device(), base, total);
         for (size_t i=0; i<members.size(); i++)
             old_allocator->free(base + offsets[i], members[i]->storage_span_bytes(), old_allocation);
         // Drop the copy's pin on the old block.
@@ -735,8 +732,6 @@ void migrate_to_cpu(Var* var, Allocator* allocator) {
         ? static_cast<size_t>(var->storage_capacity_bytes)
         : static_cast<size_t>(var->storage_span_bytes());
     if (var->allocator == &delay_free) {
-        if (var->allocator->is_cuda() && var->mem_ptr)
-            notify_device_storage_invalidated(var->allocator->device(), var->mem_ptr, move_bytes);
         delay_free.migrate_to_cpu(
             var->mem_ptr, var->allocation, move_bytes, allocator
         );
@@ -755,7 +750,6 @@ void migrate_to_cpu(Var* var, Allocator* allocator) {
         // allocation and release bookkeeping stay under the GIL.
         backend_copy(a.ptr, allocation_device(allocator), var->mem_ptr,
                      allocation_device(var->allocator), move_bytes);
-        notify_device_storage_invalidated(var->allocator->device(), var->mem_ptr, move_bytes);
         var->allocator->free(var->mem_ptr, var->storage_span_bytes(), var->allocation);
         var->mem_ptr = a.ptr;
         if (!backed_empty)

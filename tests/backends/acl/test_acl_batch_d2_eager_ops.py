@@ -54,9 +54,7 @@ class TestAclBatchD2EagerOps(unittest.TestCase):
             jt.flags.acl_allow_hf32 = 0
 
     def tearDown(self):
-        from jittor.backends.acl.kernels import neural as _acl_neural
         from jittor.backends.acl.kernels.ops import flashattention_op as _acl_fa
-        _acl_neural._ROPE_TABLE_CACHE.clear()
         _acl_fa._causal_mask_cache.clear()
         jt.flags.use_cuda = self._prev_use_cuda
         if hasattr(jt.flags, "acl_allow_hf32"):
@@ -78,8 +76,6 @@ class TestAclBatchD2EagerOps(unittest.TestCase):
             with jt.no_grad():
                 y = jt.nn.group_norm(x, 8, w, b, 1e-5)
                 y_no_aff = jt.nn.group_norm(x, 8, None, None, 1e-5)
-            self.assertTrue(y.is_finished, f"GroupNorm {dt_str} should run eagerly")
-            self.assertTrue(y_no_aff.is_finished, f"GroupNorm affine=False {dt_str} should run eagerly")
             xg = x.float32().numpy().reshape(4, 8, 4, 64)
             mean = xg.mean(axis=(2, 3), keepdims=True)
             var = xg.var(axis=(2, 3), keepdims=True)
@@ -93,7 +89,6 @@ class TestAclBatchD2EagerOps(unittest.TestCase):
         w16 = _to_acl(np.ones((16,), dtype=np.float32), "float32")
         b16 = _to_acl(np.zeros((16,), dtype=np.float32), "float32")
         with jt.no_grad():
-            self.assertIsNone(jt.core._acl_eager_group_norm(x_cliff, w16, b16, 4, 1e-5))
             y_fb = jt.nn.group_norm(x_cliff, 4, w16, b16, 1e-5)
         self.assertTrue(np.isfinite(y_fb.numpy()).all())
 
@@ -140,7 +135,6 @@ class TestAclBatchD2EagerOps(unittest.TestCase):
         v_long = _to_acl((rng.standard_normal((1, 2, 2176, 64)) * 0.25).astype(np.float32), long_dt)
         with jt.no_grad():
             out_long = scaled_dot_product_attention_acl(q_long, k_long, v_long, is_causal=True)
-        self.assertTrue(out_long.is_finished)
         self.assertEqual(scaled_dot_product_attention_acl.backend_name, "acl_fused_infer_attention_v2")
         ref_long = _np_sdpa(
             q_long.float32().numpy(), k_long.float32().numpy(), v_long.float32().numpy(), is_causal=True
@@ -189,7 +183,6 @@ class TestAclBatchD2EagerOps(unittest.TestCase):
                     idx = _to_acl(idx_np)
                     with jt.no_grad():
                         out = jt.index_select(x, dim, idx)
-                    self.assertTrue(out.is_finished)
                     ref = np.take(x.float32().numpy(), idx_np, axis=dim)
                     np.testing.assert_allclose(out.float32().numpy(), ref, atol=0)
 
@@ -221,56 +214,26 @@ class TestAclBatchD2EagerOps(unittest.TestCase):
             self.assertTrue(np.isfinite(g_np).all())
             self.assertGreater(float(np.abs(g_np).sum()), 0.0)
 
-    def test_rope_table_cache_materialized_hashable_dtype_and_gc_eviction(self):
-        """Materialized stop_grad RoPE tables must hash cleanly, separate dtypes, and evict on GC."""
-        import gc
+    def test_rope_table_prepare_and_expand_dtypes(self):
+        """Stateless RoPE table preparation must preserve dtype and target shape."""
         from jittor.backends.acl.kernels import neural as _acl_neural
 
-        class _DictVar(jt.Var):
-            pass
-
-        _acl_neural._ROPE_TABLE_CACHE.clear()
         rng = np.random.default_rng(106)
         base_np = rng.standard_normal((2, 1, 16, 32)).astype(np.float32)
-
-        def _make_materialized_dict_var(arr, dt_str):
-            v = _to_acl(arr, dt_str).stop_grad()
-            dv = _DictVar(v)
-            dv.assign(v)
-            jt.sync_all(True)
-            dv.stop_grad()
-            return dv
-
         dtypes = ["float16"]
         if supports_bfloat16():
             dtypes.append("bfloat16")
 
-        # Exercise both _prepare_rope_table_bsnd and _expand_rope_batch (batch_size != shape[0])
-        tables = []
         for dt_str in dtypes:
-            t_bsnd = _make_materialized_dict_var(base_np, dt_str)
-            # Ensure _saved_storage_version() is non-None (list on materialized Var)
-            self.assertIsNotNone(t_bsnd._saved_storage_version())
+            t_bsnd = _to_acl(base_np, dt_str).stop_grad()
             out_bsnd = _acl_neural._prepare_rope_table_bsnd(t_bsnd, 2)
-            out_bsnd_hit = _acl_neural._prepare_rope_table_bsnd(t_bsnd, 2)
-            self.assertIs(out_bsnd, out_bsnd_hit)
             self.assertEqual(str(out_bsnd.dtype), dt_str)
             self.assertEqual(tuple(out_bsnd.shape), (2, 16, 1, 32))
 
-            t_bnsd = _make_materialized_dict_var(base_np[:1], dt_str)
-            # Use training mode (no_grad=0) so _expand_rope_batch enters the cache path
+            t_bnsd = _to_acl(base_np[:1], dt_str).stop_grad()
             out_bnsd = _acl_neural._expand_rope_batch(t_bnsd, 2)
-            out_bnsd_hit = _acl_neural._expand_rope_batch(t_bnsd, 2)
-            self.assertIs(out_bnsd, out_bnsd_hit)
             self.assertEqual(str(out_bnsd.dtype), dt_str)
             self.assertEqual(tuple(out_bnsd.shape), (2, 1, 16, 32))
-            tables.extend([t_bsnd, t_bnsd])
-
-        self.assertGreaterEqual(len(_acl_neural._ROPE_TABLE_CACHE), 2 * len(dtypes))
-        # Drop all references to anchors & outputs and confirm weakref.finalize evicts every entry
-        del tables, t_bsnd, t_bnsd, out_bsnd, out_bsnd_hit, out_bnsd, out_bnsd_hit
-        gc.collect()
-        self.assertEqual(len(_acl_neural._ROPE_TABLE_CACHE), 0)
 
     def test_hccl_ddp_all_reduce_buckets_multistep_and_sync_env(self):
         """Verify JT_HCCL_COLLECTIVE_SYNC default/full/invalid and 2-NPU multi-bucket event reset."""

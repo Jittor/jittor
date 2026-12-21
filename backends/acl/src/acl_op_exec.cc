@@ -198,7 +198,6 @@ namespace jittor
     {
         scalar_host_cache().release_retired();
         acl_binary_scalar_pool_release_retired();
-        acl_weight_nz_cache_release_retired();
     }
 
     unordered_map<uint32, string> opname_map = {
@@ -2192,13 +2191,6 @@ namespace jittor
         {"setitem", [](Op *op)
          {
              exec_native_acl_setitem(op);
-             const int dev = acl_runtime_current_device();
-             for (auto *o : op->outputs())
-                 if (o && o->mem_ptr) {
-                     const int64 span = o->storage_span_bytes();
-                     acl_weight_nz_cache_invalidate(
-                         dev, o->mem_ptr, span > 0 ? static_cast<size_t>(span) : static_cast<size_t>(o->size));
-                 }
          }},
         // jittor's own transpose op is one aclnnPermute -- exactly what the ACL
         // CodeOp override used to build, but through jt.code: several us of
@@ -2225,24 +2217,7 @@ namespace jittor
          {
              auto _op = (FusedAdamwOp *)op;
              if (acl_try_fused_adamw_op(op))
-             {
-                 const int dev = acl_runtime_current_device();
-                 for (auto value : _op->new_parameters)
-                     if (value && value->mem_ptr) {
-                         const int64 span = value->storage_span_bytes();
-                         acl_weight_nz_cache_invalidate(
-                             dev, value->mem_ptr,
-                             span > 0 ? static_cast<size_t>(span) : static_cast<size_t>(value->size));
-                     }
-                 for (auto value : _op->parameters)
-                     if (value && value->mem_ptr) {
-                         const int64 span = value->storage_span_bytes();
-                         acl_weight_nz_cache_invalidate(
-                             dev, value->mem_ptr,
-                             span > 0 ? static_cast<size_t>(span) : static_cast<size_t>(value->size));
-                     }
                  return;
-             }
              AclExecutionRunner<AdamWListOpRunner, false> runner;
              AdamWAttr *attr = new AdamWAttr();
              attr->tensorCount = _op->parameters.size();
@@ -2262,21 +2237,6 @@ namespace jittor
              for (auto value : _op->new_moments) runner.add(value, false);
              for (auto value : _op->new_variances) runner.add(value, false);
              runner.run();
-             const int dev = acl_runtime_current_device();
-             for (auto value : _op->new_parameters)
-                 if (value && value->mem_ptr) {
-                     const int64 span = value->storage_span_bytes();
-                     acl_weight_nz_cache_invalidate(
-                         dev, value->mem_ptr,
-                         span > 0 ? static_cast<size_t>(span) : static_cast<size_t>(value->size));
-                 }
-             for (auto value : _op->parameters)
-                 if (value && value->mem_ptr) {
-                     const int64 span = value->storage_span_bytes();
-                     acl_weight_nz_cache_invalidate(
-                         dev, value->mem_ptr,
-                         span > 0 ? static_cast<size_t>(span) : static_cast<size_t>(value->size));
-                 }
          }},
         {"fused_sgd", [](Op *op)
          {
@@ -2306,21 +2266,6 @@ namespace jittor
              for (auto value : _op->new_parameters) runner.add(value, false);
              for (auto value : _op->new_velocities) runner.add(value, false);
              runner.run();
-             const int dev = acl_runtime_current_device();
-             for (auto value : _op->new_parameters)
-                 if (value && value->mem_ptr) {
-                     const int64 span = value->storage_span_bytes();
-                     acl_weight_nz_cache_invalidate(
-                         dev, value->mem_ptr,
-                         span > 0 ? static_cast<size_t>(span) : static_cast<size_t>(value->size));
-                 }
-             for (auto value : _op->parameters)
-                 if (value && value->mem_ptr) {
-                     const int64 span = value->storage_span_bytes();
-                     acl_weight_nz_cache_invalidate(
-                         dev, value->mem_ptr,
-                         span > 0 ? static_cast<size_t>(span) : static_cast<size_t>(value->size));
-                 }
          }},
         {"mapped_matmul", [](Op *op)
          {
@@ -2359,7 +2304,6 @@ namespace jittor
                  runner.cube_math_type = cube_math_type;
                  runner.trans_a = _op->trans_a;
                  runner.trans_b = _op->trans_b;
-                 runner.inference_mode = _op->constructed_no_grad;
                  runner.add(_op->a, true);
                  runner.add(_op->b, true);
                  runner.add(_op->bias[0], true);
@@ -2372,7 +2316,6 @@ namespace jittor
                  runner.jt_name = _op->trans_b ? "matmul_trans_1"
                      : _op->trans_a ? "matmul_trans_0" : "matmul";
                  runner.cube_math_type = cube_math_type;
-                 runner.inference_mode = _op->constructed_no_grad;
                  runner.add(_op->a, true);
                  runner.add(_op->b, true);
                  runner.add(_op->c, false);
@@ -2847,9 +2790,6 @@ namespace jittor
                      throw std::runtime_error(
                          "aclrtMemcpyAsync failed: " +
                          acl_error_to_string(ret));
-                 acl_weight_nz_cache_invalidate(
-                     acl_runtime_current_device(), _op->written[i]->mem_ptr,
-                     static_cast<size_t>(bytes));
              }
          }},
         {"indexed_storage_write", [](Op *op)
@@ -2869,9 +2809,6 @@ namespace jittor
              runner.add(_op->values, true);
              runner.add(_op->out, false);
              runner.run();
-             acl_weight_nz_cache_invalidate(
-                 acl_runtime_current_device(), _op->out->mem_ptr,
-                 static_cast<size_t>(_op->out->size));
          }},
     };
 

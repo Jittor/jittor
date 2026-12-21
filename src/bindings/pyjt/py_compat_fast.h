@@ -456,14 +456,6 @@ PyObject* rocm_eager_gather(PyObject* x, int64 dim, PyObject* index);
 PyObject* rocm_eager_scatter_inplace(PyObject* x, int64 dim, PyObject* index, PyObject* src, bool add);
 
 // Direct eager ACL operator fast paths (no_grad / stop-grad contiguous vars).
-// @pyjt(_acl_eager_index_select)
-PyObject* acl_eager_index_select_py(PyObject* x_obj, int dim, PyObject* idx_obj);
-// @pyjt(_acl_eager_group_norm)
-PyObject* acl_eager_group_norm_py(PyObject* x_obj, PyObject* weight_obj, PyObject* bias_obj,
-    int64_t num_groups, double eps);
-// @pyjt(_acl_eager_sdpa)
-PyObject* acl_eager_sdpa_py(PyObject* q_obj, PyObject* k_obj, PyObject* v_obj,
-    double scale, bool is_causal, bool is_bsnd);
 // @pyjt(_acl_eager_matmul)
 PyObject* acl_eager_matmul_py(PyObject* a_obj, PyObject* b_obj,
     bool trans_a, bool trans_b, bool allow_hf32);

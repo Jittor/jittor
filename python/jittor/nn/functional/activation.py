@@ -117,8 +117,6 @@ def _fused_activation(x, act, *, inplace=False):
 _CUDA_EAGER_UNARY = getattr(jt.core, "_cuda_eager_unary", None)
 _CUDA_EAGER_SILU = getattr(jt.core, "_cuda_eager_silu", None)
 _ORIG_TRY_DISPATCH = try_dispatch
-_ACL_FAST_RELU = getattr(jt.core, "_acl_fast_relu", None)
-_ACL_FAST_GELU = getattr(jt.core, "_acl_fast_gelu", None)
 
 
 def relu(x, inplace=False):
@@ -144,14 +142,6 @@ def relu(x, inplace=False):
     if inplace:
         _arg_policy.ignored("jittor.nn.relu", "inplace", inplace,
                             _INPLACE_CONSEQUENCE)
-    else:
-        try:
-            if _ACL_FAST_RELU is not None and try_dispatch is _ORIG_TRY_DISPATCH:
-                fast = _ACL_FAST_RELU(x)
-                if fast is not None:
-                    return fast
-        except NameError:
-            pass
     # A producer (linear, batch norm, etc.) that can fuse ReLU into its own pass
     # advertises an activation offer on its unexecuted output.
     fused = _fused_activation(x, "relu", inplace=inplace)
@@ -326,13 +316,6 @@ def gelu(x, approximate='none'):
         >>> nn.gelu(a)
         jt.Var([-0.134547   0.9882567  6.128115 ], dtype=float32)
     '''
-    try:
-        if _ACL_FAST_GELU is not None and try_dispatch is _ORIG_TRY_DISPATCH:
-            fast = _ACL_FAST_GELU(x, approximate)
-            if fast is not None:
-                return fast
-    except NameError:
-        pass
     fast = try_dispatch("nn.gelu.training", x, approximate=approximate)
     if fast is not None:
         return fast

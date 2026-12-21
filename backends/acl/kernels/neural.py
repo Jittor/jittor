@@ -1,11 +1,9 @@
 """ACL neural-network kernels without Module or facade replacement."""
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
-from collections import OrderedDict as _OrderedDict
 import ctypes
 import os
 import sys
-import weakref
 from numbers import Integral
 
 import jittor as jt
@@ -836,78 +834,15 @@ def _rotary_supported(x, freq_cos, freq_sin):
     return True
 
 
-_ROPE_TABLE_CACHE = _OrderedDict()
-_ROPE_TABLE_CACHE_LIMIT = 64
-
-
-class _RopeAnchorToken:
-    """Weakrefable lifetime token stored on anchor.__dict__ to evict cache entries on GC."""
-    __slots__ = ("__weakref__", "keys")
-
-    def __init__(self):
-        self.keys = set()
-
-
-def _evict_rope_keys(keys):
-    for k in keys:
-        _ROPE_TABLE_CACHE.pop(k, None)
-
-
-def _rope_table_cache_put(anchor, key, val):
-    _ROPE_TABLE_CACHE[key] = val
-    _ROPE_TABLE_CACHE.move_to_end(key)
-    if len(_ROPE_TABLE_CACHE) > _ROPE_TABLE_CACHE_LIMIT:
-        _ROPE_TABLE_CACHE.popitem(last=False)
-    adict = getattr(anchor, "__dict__", None)
-    if adict is not None:
-        tok = adict.get("_acl_rope_cache_token")
-        if tok is None:
-            tok = _RopeAnchorToken()
-            adict["_acl_rope_cache_token"] = tok
-            weakref.finalize(tok, _evict_rope_keys, tok.keys)
-        tok.keys.add(key)
-
-
-def _rope_table_cache_key(t, kind, target):
-    if not (isinstance(t, jt.Var) and t.is_stop_grad()):
-        return None, None
-    # Walk simple contiguous reshape views back to the owning base table so
-    # callers doing `cos.reshape(1, 1, S, D)` each step still hit the cache.
-    anchor = t
-    if hasattr(t, "_view_base_object"):
-        base = t._view_base_object()
-        if (isinstance(base, jt.Var) and base.is_stop_grad()
-                and base._storage_is_contiguous()
-                and t._storage_is_contiguous()
-                and t._storage_offset() == 0
-                and int(base.numel()) == int(t.numel())):
-            anchor = base
-    ver = anchor._saved_storage_version() if hasattr(anchor, "_saved_storage_version") else None
-    if ver is None:
-        return None, None
-    if isinstance(ver, list):
-        ver = tuple(ver)
-    return anchor, (kind, anchor.id, ver, _jittor_dtype_name(t.dtype), tuple(t.shape), tuple(target))
-
-
 def _prepare_rope_table_bsnd(t, batch_size):
-    """Convert BNSD (1/B, 1, S, D) rotary table to contiguous BSND (B, S, 1, D), cached when stop_grad."""
+    """Convert BNSD (1/B, 1, S, D) rotary table to contiguous BSND (B, S, 1, D)."""
     shape = tuple(t.shape)
     eff_batch = 1 if (shape[0] == 1 and getattr(jt.flags, "no_grad", 0) and not soc_name().startswith("Ascend310P")) else batch_size
     target = (eff_batch, shape[2], 1, shape[3])
-    anchor, key = _rope_table_cache_key(t, "bsnd", target)
-    if key is not None:
-        cached = _ROPE_TABLE_CACHE.get(key)
-        if cached is not None:
-            _ROPE_TABLE_CACHE.move_to_end(key)
-            return cached
     bsnd = t.transpose(1, 2)
     if int(bsnd.shape[0]) != eff_batch:
         bsnd = bsnd.broadcast(target)
-    bsnd = bsnd.contiguous()
-    if key is not None:
-        _rope_table_cache_put(anchor, key, bsnd)
-    return bsnd
+    return bsnd.contiguous()
 
 
 def _expand_rope_batch(t, batch_size):
@@ -919,16 +854,7 @@ def _expand_rope_batch(t, batch_size):
     if shape[0] == 1 and getattr(jt.flags, "no_grad", 0) and not soc_name().startswith("Ascend310P"):
         return t
     target = (batch_size, shape[1], shape[2], shape[3])
-    anchor, key = _rope_table_cache_key(t, "bnsd", target)
-    if key is not None:
-        cached = _ROPE_TABLE_CACHE.get(key)
-        if cached is not None:
-            _ROPE_TABLE_CACHE.move_to_end(key)
-            return cached
-    expanded = t.broadcast(target).contiguous()
-    if key is not None:
-        _rope_table_cache_put(anchor, key, expanded)
-    return expanded
+    return t.broadcast(target).contiguous()
 
 
 def _run_rope_acl(x, cos, sin):
