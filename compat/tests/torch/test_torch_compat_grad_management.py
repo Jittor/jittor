@@ -2,6 +2,7 @@
 
 from _helpers import capability as _test_capability
 
+import json
 import math
 import unittest
 
@@ -31,6 +32,66 @@ class _FakeOptimizer:
 
 
 class TestGradientManagement(unittest.TestCase):
+    def test_public_clip_grad_norm_returns_detached_torch_tensor(self):
+        def check(device):
+            with torch.enable_grad():
+                parameter = torch.tensor(
+                    np.array([3.0, 4.0], dtype="float32"),
+                    device=device,
+                    requires_grad=True,
+                )
+                (parameter * parameter).sum().backward()
+
+                total_norm = torch.nn.utils.clip_grad_norm_([parameter], 1.0)
+                self.assertIsInstance(total_norm, torch.Tensor)
+                self.assertFalse(total_norm.requires_grad)
+                self.assertTrue(total_norm.is_leaf)
+                self.assertIsNone(total_norm.grad_fn)
+                logged_value = (total_norm.item()
+                                if isinstance(total_norm, torch.Tensor)
+                                else total_norm)
+                self.assertIsInstance(logged_value, (int, float))
+                json.dumps({"grad_norm": logged_value})
+                self.assertAlmostEqual(float(logged_value), 10.0, places=5)
+
+                empty_norm = torch.nn.utils.clip_grad_norm_([], 1.0)
+                self.assertIsInstance(empty_norm, torch.Tensor)
+                self.assertFalse(empty_norm.requires_grad)
+                self.assertTrue(empty_norm.is_leaf)
+                self.assertIsNone(empty_norm.grad_fn)
+                self.assertEqual(float(empty_norm.item()), 0.0)
+
+                empty_total = torch.nn.utils.clip_grad._get_total_norm([])
+                self.assertIsInstance(empty_total, torch.Tensor)
+                self.assertFalse(empty_total.requires_grad)
+                self.assertTrue(empty_total.is_leaf)
+                self.assertIsNone(empty_total.grad_fn)
+                self.assertEqual(float(empty_total.item()), 0.0)
+
+                for norm_type in (2.0, 3.5):
+                    native_param = torch.nn.Parameter(
+                        torch.zeros(2, dtype=torch.float32, device=device))
+                    raw = jt.array(np.array([3.0, 4.0], dtype="float32"))
+                    native_param.grad = raw.cuda() if device == "cuda" else raw.cpu()
+                    norm = torch.nn.utils.clip_grad_norm_(
+                        [native_param], max_norm=2.5, norm_type=norm_type)
+                    self.assertIsInstance(norm, torch.Tensor)
+                    self.assertFalse(norm.requires_grad)
+                    self.assertTrue(norm.is_leaf)
+                    self.assertIsNone(norm.grad_fn)
+                    self.assertEqual(norm.dtype, torch.float32)
+                    self.assertEqual(norm.device.type, device)
+                    expected_norm = (3.0 ** norm_type + 4.0 ** norm_type) ** (1.0 / norm_type)
+                    self.assertAlmostEqual(float(norm.item()), expected_norm, places=4)
+                    expected_scale = 2.5 / (expected_norm + 1e-6)
+                    np.testing.assert_allclose(
+                        native_param.grad.cpu().numpy(),
+                        np.array([3.0, 4.0], dtype="float32") * expected_scale,
+                        rtol=1e-4, atol=1e-4,
+                    )
+
+        both_devices(check)
+
     def test_autograd_grad_unused_semantics(self):
         def make_graph():
             # torch.autograd.grad, so torch tensors: ``grad`` and the
