@@ -1043,7 +1043,7 @@ static inline bool build_fused_kernel_key(
             || jit_tier_mode() == 0 || fop.ops.empty()
             || fop.ops.size() > kMaxCachedFusedOps)
         return false;
-    if (seg_backend != BackendId::Cpu && seg_backend != BackendId::Cuda)
+    if (seg_backend != BackendId::Cpu && seg_backend != BackendId::Cuda && seg_backend != BackendId::Rocm)
         return false;
     const uint8_t loop_opt_tag = classify_loop_options(fop.loop_options);
     if (PREDICT_BRANCH_NOT_TAKEN(loop_opt_tag == 255))
@@ -1095,7 +1095,7 @@ static inline bool build_fused_kernel_key(
     }
 
     FusedKernelHeader hdr;
-    hdr.on_accelerator = on_accel ? 1 : 0;
+    hdr.on_accelerator = static_cast<uint8_t>(seg_backend);
     hdr.cuda_math_tag = math_tag;
     hdr.use_int64_t = use_int64;
     hdr.use_nvrtc_flag = nvrtc_flag;
@@ -1198,7 +1198,7 @@ bool FusedOp::try_resolve_cached_kernel(
     // A replacement needs the full key, as does a request to log cache hits.
     if (PREDICT_BRANCH_NOT_TAKEN(!definition().compile_identity.empty()) || V_ON(100))
         return false;
-    if (seg_backend != BackendId::Cpu && seg_backend != BackendId::Cuda)
+    if (seg_backend != BackendId::Cpu && seg_backend != BackendId::Cuda && seg_backend != BackendId::Rocm)
         return false;
     const uint8_t loop_opt_tag = classify_loop_options(loop_options);
     if (PREDICT_BRANCH_NOT_TAKEN(loop_opt_tag == 255))
@@ -1216,7 +1216,7 @@ bool FusedOp::try_resolve_cached_kernel(
     // Tier 2A: Zero-hash, zero-lock inline per-segment slot on CachedExecPlan.
     if (cached_plan && wire) {
         auto sk = cached_plan->load_seg_kernel(rid);
-        if (sk && sk->hdr.on_accelerator == (uint8_t)on_accel
+        if (sk && sk->hdr.on_accelerator == static_cast<uint8_t>(seg_backend)
                 && sk->hdr.cuda_math_tag == math_tag
                 && sk->hdr.use_nvrtc_flag == nvrtc_flag
                 && sk->hdr.loop_opt_tag == loop_opt_tag

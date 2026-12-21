@@ -1482,7 +1482,7 @@ def core_source_signature(root=None):
     # Reusing a positive verdict across those accesses would miss external
     # writers. Overlap independent filesystem I/O instead, without adding a
     # persistent pool (or inheritable validation state) to the runtime.
-    if build_config.backend == "acl" and len(roots) > 1:
+    if len(roots) > 1 and globals().get("build_config") is not None and build_config.backend == "acl":
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=min(4, len(roots))) as pool:
             parts = list(pool.map(scan_root, roots))

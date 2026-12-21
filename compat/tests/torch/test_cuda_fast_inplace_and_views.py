@@ -72,6 +72,7 @@ class TestFastInplaceViewsAndStreams:
         import jittor as jt
         from jittor._runtime.host_cache import read_host_scalar
 
+        raw_device = device
         device = _torch_dev(device)
 
         with torch.no_grad():
@@ -80,7 +81,7 @@ class TestFastInplaceViewsAndStreams:
             jt.sync_all(True)
             first, second = w
             assert first.item() == 3
-            if device == "cuda":
+            if raw_device == "cuda":
                 assert read_host_scalar(first, allow_sync=False) == (True, 3)
             jt.sync_all(True)
             before = w._saved_storage_version()

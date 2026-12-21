@@ -1660,7 +1660,12 @@ def _compile(jitfn, signature, constants, options=None, device=0, aligned=(), *,
         md = compiled.metadata
         name = md.name
         ptx = compiled.asm.get("ptx", "")
-        binary = compiled.asm["hsaco"] if getattr(drv, "is_rocm", False) else compiled.asm["cubin"]
+        asm_key = (
+            "hsaco"
+            if (getattr(drv, "is_rocm", False) and ("hsaco" in compiled.asm or "cubin" not in compiled.asm))
+            else "cubin"
+        )
+        binary = compiled.asm[asm_key]
         info = {
             # The key uses id(jitfn). Keep that identity alive while this entry
             # is reusable: otherwise a collected JITFunction's address can be

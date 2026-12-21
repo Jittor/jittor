@@ -765,8 +765,7 @@ def _initialize_adam(self, params, lr, args, kwargs, name):
     # These are execution-policy options in Torch. Native Jittor's initializer
     # does not accept them, but downstream optimizers inspect the group values.
     foreach = kwargs.pop("foreach", None)
-    decoupled_weight_decay = bool(
-        kwargs.pop("decoupled_weight_decay", name == "AdamW"))
+    decoupled_weight_decay = bool(kwargs.pop("decoupled_weight_decay", name == "AdamW"))
     options = {
         "amsgrad": kwargs.pop("amsgrad", False),
         "maximize": kwargs.pop("maximize", False),
@@ -774,16 +773,9 @@ def _initialize_adam(self, params, lr, args, kwargs, name):
         "differentiable": kwargs.pop("differentiable", False),
     }
     _validate_adam_execution_options(options)
-    if name == "Adam":
-        fused = kwargs.pop("fused", None)
-    else:
-        fused = kwargs.get("fused", None)
+    fused = kwargs.pop("fused", None) if name == "Adam" else kwargs.get("fused", None)
     result = _api._initialize_default(self, params, lr, args, kwargs, name)
-    options.update(
-        foreach=foreach,
-        fused=fused,
-        decoupled_weight_decay=decoupled_weight_decay,
-    )
+    options.update(foreach=foreach, fused=fused, decoupled_weight_decay=decoupled_weight_decay)
     for key, value in options.items():
         setattr(self, key, value)
     defaults = {

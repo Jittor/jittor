@@ -367,7 +367,7 @@ __device__ __forceinline__ static float wide_red_block_sum(float v) {
     return v;
 }
 
-template<class T, class O, int N>
+template<class T, class O, int N, bool PreScale>
 __global__ __launch_bounds__(256) static void hip_wide_sum_rows_kernel(
         const T* __restrict__ x, O* __restrict__ y,
         uint32_t rows, uint32_t width, float scale) {
@@ -378,10 +378,11 @@ __global__ __launch_bounds__(256) static void hip_wide_sum_rows_kernel(
         for (uint32_t col = threadIdx.x * N; col < width; col += 256 * N) {
             Pack p = *reinterpret_cast<const Pack*>(src + col);
             #pragma unroll
-            for (int k = 0; k < N; ++k) acc += float(p.value[k]);
+            for (int k = 0; k < N; ++k)
+                acc += PreScale ? float(p.value[k]) * scale : float(p.value[k]);
         }
         acc = wide_red_block_sum(acc);
-        if (threadIdx.x == 0) y[row] = O(acc * scale);
+        if (threadIdx.x == 0) y[row] = O(acc);
     }
 }
 
@@ -434,12 +435,13 @@ const uint32_t width = in0->shape[in0->shape.size() - 1];
 const uint32_t rows = uint32_t(in0->num / width);
 const uint32_t grid = std::min<uint32_t>(rows, 65535);
 const float scale = %(scale)s;
+constexpr bool pre_scale = %(pre_scale)s;
 constexpr int pack = sizeof(in0_type) == 2 ? 8 : 4;
 if (rows > 0) {
     if (width %% pack == 0 && (reinterpret_cast<uintptr_t>(in0_p) & (pack * sizeof(in0_type) - 1)) == 0)
-        hip_wide_sum_rows_kernel<in0_type, out0_type, pack><<<grid, 256>>>(in0_p, out0_p, rows, width, scale);
+        hip_wide_sum_rows_kernel<in0_type, out0_type, pack, pre_scale><<<grid, 256>>>(in0_p, out0_p, rows, width, scale);
     else
-        hip_wide_sum_rows_kernel<in0_type, out0_type, 1><<<grid, 256>>>(in0_p, out0_p, rows, width, scale);
+        hip_wide_sum_rows_kernel<in0_type, out0_type, 1, pre_scale><<<grid, 256>>>(in0_p, out0_p, rows, width, scale);
     CHECK(hipGetLastError() == hipSuccess);
 }
 '''
@@ -554,8 +556,10 @@ class _WideSumRows(jt.Function):
         xc = x if x._storage_is_contiguous() else x.contiguous()
         self.x_shape = xc.shape
         scale = 'float(1.0 / width)' if self.mean else '1.0f'
+        pre_scale = 'true' if self.mean else 'false'
         return jt.code(self.out_shape, self.dt, [xc], backend='rocm',
-                       cuda_header=_WIDE_ROW_HEADER, cuda_src=_WIDE_SUM_SRC % dict(scale=scale))
+                       cuda_header=_WIDE_ROW_HEADER,
+                       cuda_src=_WIDE_SUM_SRC % dict(scale=scale, pre_scale=pre_scale))
 
     def grad(self, dy):
         dy_c = dy if dy._storage_is_contiguous() else dy.contiguous()
@@ -651,9 +655,11 @@ def axis_reduce(x, axes, mean=False, keepdim=False):
             return _WideMulSumRows(out_shape, dt, a, b)(x)
         if not _output_requires_grad(x):
             scale = 'float(1.0 / width)' if is_mean else '1.0f'
+            pre_scale = 'true' if is_mean else 'false'
             return _stop_grad_outputs(
                 jt.code(out_shape, dt, [a], backend='rocm',
-                        cuda_header=_WIDE_ROW_HEADER, cuda_src=_WIDE_SUM_SRC % dict(scale=scale)))
+                        cuda_header=_WIDE_ROW_HEADER,
+                        cuda_src=_WIDE_SUM_SRC % dict(scale=scale, pre_scale=pre_scale)))
         return _WideSumRows(out_shape, dt, is_mean)(a)
     bvm = _bvm_match(x, axes, mean, keepdim)
     if bvm is not None:

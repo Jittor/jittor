@@ -1883,9 +1883,10 @@ PyObject* fast_clamp(PyObject* self, PyObject* min_v, PyObject* max_v) {
 #endif
         (eager_param_type && self_type == reinterpret_cast<PyTypeObject*>(eager_param_type)));
     if (!finite_cuda && self_type != &PyjtVarHolder.ht_type) {
-        int admitted = rocm_clamp_tensor_admitted(self, x);
-        if (admitted < 0) return nullptr;
-        if (admitted) {
+        if (accelerator_backend_id() == BackendId::Rocm) {
+            int admitted = rocm_clamp_tensor_admitted(self, x);
+            if (admitted < 0) return nullptr;
+            if (!admitted) return not_implemented();
             rocm_tensor_frontend = true;
         } else if (!plain_frontend) {
             return not_implemented();

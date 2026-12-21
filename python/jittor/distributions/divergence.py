@@ -10,14 +10,15 @@
 
 
 import math
-import jittor as jt
+from .._core.function import Function
 from .continuous import Normal, Uniform
 from .discrete import Categorical, OneHotCategorical, Geometric, Bernoulli, _masked_log_failure
 from ._utils import _as_var, _logsigmoid
 
 
-class _LogSoftplus(jt.Function):
+class _LogSoftplus(Function):
     def execute(self, z):
+        import jittor as jt
         # Below log(eps), log(softplus(z)) = z to working precision.
         # Mask before log because softplus itself can underflow to zero.
         eps = 2. ** -7 if str(z.dtype) == "bfloat16" else jt.finfo(z.dtype).eps
@@ -27,6 +28,7 @@ class _LogSoftplus(jt.Function):
         return jt.ternary(tail, z, jt.log(cost))
 
     def grad(self, grad_output):
+        import jittor as jt
         # Form sigmoid(z) / softplus(z) in [0, 1] before multiplying.
         # Dividing a large upstream gradient by softplus(z) can overflow.
         # Recompute from the saved input to keep higher derivatives connected.
@@ -34,6 +36,7 @@ class _LogSoftplus(jt.Function):
 
 
 def _geometric_kl(source, target):
+    import jittor as jt
     # KL = log(p/q) + E_p[failures] * (log(1-p) - log(1-q)).
     # Only explicit probabilities can be point masses for finite inputs.
     if target._from_logits:
@@ -77,6 +80,7 @@ def _geometric_kl(source, target):
 
 
 def kl_divergence(cur_dist, old_dist):
+    import jittor as jt
     if not isinstance(cur_dist, type(old_dist)):
         raise TypeError(
             "kl_divergence: distributions must have matching types ({} vs {})".format(
