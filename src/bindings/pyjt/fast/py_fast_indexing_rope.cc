@@ -143,6 +143,14 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
         PyObjHolder fallback_args(PyTuple_Pack(3, normalized.obj, axis.obj, dtype_name.obj));
         return PyObject_CallObject(continuation.obj, fallback_args.obj);
     }
+    bool has_meta = false;
+    bool has_real = false;
+    for (auto* v : vars) {
+        if (v->is_meta) has_meta = true;
+        else has_real = true;
+    }
+    if (has_meta && has_real) return not_implemented();
+
     NanoVector out_shape;
     for (int d = 0; d < ndim; d++) out_shape.push_back(d == dim ? total : shape[d]);
 
@@ -151,7 +159,7 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
     // CUDA outside capture: launches directly without constructing graph nodes.
     constexpr int64 max_pair_elements = 1 << 24;
     constexpr int64 max_scalar_elements = 1 << 20;
-    if (n == 2 && runtime_flag_no_grad() && runtime_use_cuda()
+    if (!has_meta && n == 2 && runtime_flag_no_grad() && runtime_use_cuda()
             && accelerator_backend_id() == BackendId::Cuda && !dtype.is_complex()
             && vars[0]->num <= max_pair_elements
             && vars[1]->num <= max_pair_elements - vars[0]->num
@@ -173,7 +181,7 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
     // Single-kernel precompiled 2..32-tensor CUDA concatenation (works in both
     // inference and training, eager, GraphReplay, and StepCapture because
     // FastCat2Op/FastCatNOp are purely functional with exact slice backward).
-    if (runtime_use_cuda()
+    if (!has_meta && runtime_use_cuda()
             && accelerator_backend_id() == BackendId::Cuda
             && (dtype.dsize() == 1 || dtype.dsize() == 2
                 || dtype.dsize() == 4 || dtype.dsize() == 8)) {
@@ -229,7 +237,7 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
     }
 #if defined(IS_CUDA) && !defined(IS_COREX)
     // Fallback vectorized pair copy for dtypes outside FastCat2Op's 1..8B set.
-    if (n == 2 && runtime_flag_no_grad() && runtime_use_cuda()
+    if (!has_meta && n == 2 && runtime_flag_no_grad() && runtime_use_cuda()
             && accelerator_backend_id() == BackendId::Cuda && !dtype.is_complex()
             && vars[0]->num <= max_pair_elements
             && vars[1]->num <= max_pair_elements - vars[0]->num
@@ -252,7 +260,9 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
     int active = PyObject_IsTrue(capturing.obj);
     if (active < 0) return nullptr;
     if (active) return not_implemented();
-    VarPtr out = make_empty(out_shape, dtype);
+    VarPtr out = has_meta
+        ? make_meta_empty_var(out_shape.to_vector(), dtype)
+        : make_empty(out_shape, dtype);
     // The scratch allocation is not a differentiable input to concatenation.
     // Only the tensors copied into it may contribute gradient edges.
     out->set_stop_grad();

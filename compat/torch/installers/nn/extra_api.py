@@ -1780,56 +1780,34 @@ def _upsample(input, size=None, scale_factor=None, mode="nearest",
                          mode=mode, align_corners=align_corners)
 
 
-def _is_meta_init_device(device, api_name):
-    if device is None:
-        return in_meta_device_context()
-    return _device_type_name(_normalize_device_arg(device, api_name)) == "meta"
-
-
-def _wrap_meta_parameter(torch_target, tensor, requires_grad=True):
-    layout = getattr(tensor, "_jittor_torch_meta_layout", None)
-    param = torch_target.nn.Parameter(tensor, requires_grad=requires_grad)
-    param._jittor_torch_meta = True
-    if layout is not None:
-        param._jittor_torch_meta_layout = layout
-    return param
-
-
 def linear_init(self, in_features, out_features, bias=True,
                 device=None, dtype=None):
-    _context = get_install_context(jt)
-    _torch_target = _context.target_namespace
-    target_dtype = dtype if dtype is not None else _torch_target.get_default_dtype()
-    if _is_meta_init_device(device, "torch.nn.Linear"):
+    from ...frontend import tensor_frontend
+    target = get_install_context(jt).target_namespace
+    target.nn.Module.__init__(self)
+    target_dtype = dtype if dtype is not None else target.get_default_dtype()
+    # Allocate first, then run the public reset hook, matching Torch so
+    # meta contexts and deferred-initialization subclasses work directly.
+    with tensor_frontend(target.Tensor, device=device):
         self.in_features = in_features
         self.out_features = out_features
-        self.weight = _wrap_meta_parameter(
-            _torch_target,
-            _torch_target.empty(
-                (out_features, in_features), dtype=target_dtype, device="meta",
-            ),
-            requires_grad=True,
-        )
-        if bias:
-            self.bias = _wrap_meta_parameter(
-                _torch_target,
-                _torch_target.empty(
-                    (out_features,), dtype=target_dtype, device="meta",
-                ),
-                requires_grad=True,
-            )
-        else:
-            self.bias = None
-        return
-    native_linear_init = _context.state["nn_extra_native"]['native_linear_init']
-    native_linear_init(self, in_features, out_features, bias)
-    # Freshly constructed weights have no earlier readers. A dtype-only
-    # conversion can rebind them directly, without Module.to's global fence.
-    from .module_methods import _MODULE_FLOAT_DTYPES, _module_cast_float_dtype
-    if device is None and isinstance(target_dtype, _torch_target.dtype) and target_dtype.name in _MODULE_FLOAT_DTYPES:
-        _module_cast_float_dtype(self, target_dtype.name)
-    else:
-        self.to(device=device, dtype=target_dtype)
+        self.weight = target.nn.Parameter(target.empty(
+            (out_features, in_features), device=device, dtype=target_dtype))
+        self.bias = (target.nn.Parameter(target.empty(
+            (out_features,), device=device, dtype=target_dtype)) if bias else None)
+        self.reset_parameters()
+
+
+def embedding_from_pretrained(cls, embeddings, freeze=True, padding_idx=None,
+                             max_norm=None, norm_type=2.0,
+                             scale_grad_by_freq=False, sparse=False):
+    # Torch wraps the supplied storage in a Parameter. Native Jittor's
+    # convenience constructor clones it, which breaks this public alias.
+    assert embeddings.ndim == 2, "Embeddings parameter is expected to be 2-dimensional"
+    rows, cols = embeddings.shape
+    return cls(rows, cols, _weight=embeddings, _freeze=freeze,
+               padding_idx=padding_idx, max_norm=max_norm, norm_type=norm_type,
+               scale_grad_by_freq=scale_grad_by_freq, sparse=sparse)
 
 
 def embedding_init(self, num_embeddings, embedding_dim, padding_idx=None,
@@ -1848,30 +1826,28 @@ def embedding_init(self, num_embeddings, embedding_dim, padding_idx=None,
         target_dtype = _weight.dtype
     else:
         target_dtype = _torch_target.get_default_dtype()
-    is_meta = needs_initialization and _is_meta_init_device(device, "torch.nn.Embedding")
     if needs_initialization:
         # The Torch constructor dispatches initialization through the module
         # hook once the weight exists. A subclass can defer the initialization.
         _weight = _torch_target.empty(
             (num_embeddings, embedding_dim), dtype=target_dtype,
-            device="meta" if is_meta else device, requires_grad=not _freeze,
+            device=device, requires_grad=not _freeze,
         )
-    native_embedding_init(
-        self, num_embeddings, embedding_dim, padding_idx,
-        _dtype_to_str(target_dtype), max_norm, norm_type,
-        scale_grad_by_freq, sparse, _weight, _freeze, device,
-    )
-    if is_meta:
-        self.weight = _wrap_meta_parameter(
-            _torch_target, self.weight, requires_grad=not _freeze,
+    from ...frontend import tensor_frontend
+    with tensor_frontend(_torch_target.Tensor, device=device):
+        _weight = _torch_target.nn.Parameter(_weight, requires_grad=not _freeze)
+        native_embedding_init(
+            self, num_embeddings, embedding_dim, padding_idx,
+            _dtype_to_str(target_dtype), max_norm, norm_type,
+            scale_grad_by_freq, sparse, _weight, _freeze, device,
         )
-        return
     if device is not None or dtype is not None or needs_initialization:
         self.to(device=device, dtype=target_dtype)
     if not needs_initialization:
         self.weight = _torch_target.nn.Parameter(self.weight, requires_grad=not _freeze)
     if needs_initialization:
-        with device_scope_like(self.weight):
+        with device_scope_like(self.weight), tensor_frontend(
+                _torch_target.Tensor, like=self.weight, default_placement=False):
             self.reset_parameters()
 
 

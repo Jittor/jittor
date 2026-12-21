@@ -8,7 +8,7 @@ import functools
 from typing import Any
 from .api_delegates import bind_delegates
 from .context import get_install_context
-from .frontend import tensor_frontend
+from .frontend import tensor_frontend, check_meta_binary_devices
 from . import frontend as _frontend
 from .fidelity import Fidelity, register_fidelity
 from ..diagnostics import swallowed
@@ -91,6 +91,17 @@ _NATIVE_MODULE_NAMES = {
                "matrix_power", "matrix_rank", "matrix_norm", "vector_norm", "norm",
                "cond", "det", "slogdet", "cholesky", "solve", "qr", "matrix_exp", "eigvals"),
 }
+
+
+def _first_tensor(values, var_type):
+    for value in values:
+        if isinstance(value, var_type):
+            return value
+        if isinstance(value, (tuple, list)):
+            found = _first_tensor(value, var_type)
+            if found is not None:
+                return found
+    return None
 
 
 class NativeOperation:
@@ -233,7 +244,8 @@ class NativeOperation:
                     value = direct(*args, context.state["Var"])
                     if value is not None:
                         return value
-            with tensor_frontend(context.state["Var"]):
+            source = next((value for value in args if isinstance(value, context.native_backend.Var)), None)
+            with tensor_frontend(context.state["Var"], like=source, default_placement=False):
                 if isinstance(implementation, type) and issubclass(implementation, context.native_backend.Function):
                     implementation = implementation()
                 return implementation(*args)
@@ -285,7 +297,7 @@ class NativeOperation:
             args = (kwargs.pop("input"),)
         if self._operation_key == "prod" and args and isinstance(args[0], context.state["Var"]):
             from .installers.tensor.shape_api import _method_prod
-            with tensor_frontend(context.state["Var"]):
+            with tensor_frontend(context.state["Var"], like=args[0], default_placement=False):
                 return _method_prod(args[0], *args[1:], **kwargs)
         if self._operation_key == "gather" and kwargs:
             kwargs = dict(kwargs)
@@ -337,12 +349,14 @@ class NativeOperation:
         if self._operation_key in ("fft.fftfreq", "fft.rfftfreq"):
             kwargs = dict(kwargs)
             device = kwargs.pop("device", None)
+        if self._operation_key in ("sub", "subtract", "mul", "multiply") and len(args) >= 2:
+            check_meta_binary_devices(args[0], args[1])
         unique_operation = self._operation_key in ("unique", "unique_consecutive")
-        histogram_operation = self._operation_key == "histc"
-        source = (args[0] if args else kwargs.get("input")) if (unique_operation or histogram_operation) else None
-        # Histc builds its count accumulator internally; it follows the input
-        # device rather than the ambient factory default (CPU in Torch mode).
-        with tensor_frontend(context.state["Var"], device=device, like=source):
+        like = _first_tensor(args, context.native_backend.Var)
+        if like is None and isinstance(kwargs.get("input"), context.native_backend.Var):
+            like = kwargs["input"]
+        with tensor_frontend(context.state["Var"], device=device, like=like,
+                             default_placement=device is not None):
             if isinstance(implementation, type) and issubclass(implementation, context.native_backend.Function):
                 implementation = implementation()
             if self._operation_key in ("pow", "rsqrt", "sqrt", "mul", "multiply", "sub", "subtract") and _preserve_autocast_arithmetic():
@@ -382,10 +396,10 @@ class NativeOperation:
                     result = (result[0],) + tuple(value.int64() for value in result[1:])
                 return result
             result = implementation(*args, **kwargs)
-            if histogram_operation and isinstance(source, context.state["Var"]):
+            if self._operation_key == "histc" and isinstance(like, context.state["Var"]):
                 # Torch histc uses the input dtype, unlike native jt.histc's
                 # float count result. Preserve the old native contract.
-                result = result.cast(source.dtype)
+                result = result.cast(like.dtype)
             if (self._operation_key == "linalg.svd" and isinstance(result, tuple)
                     and len(result) == 3 and hasattr(result[1], "dtype")):
                 from jittor._core.dtypes import dtype_name as _dt_name

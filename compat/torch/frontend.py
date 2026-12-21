@@ -5,7 +5,6 @@ from jittor_core import ops as _native_ops
 from functools import update_wrapper
 import numbers as _numbers
 import operator as _operator
-import sys as _sys
 from types import MethodType
 import weakref
 from typing import Any, Callable, Optional
@@ -139,7 +138,9 @@ def _placement_request(backend, device, like=None, default_placement=True):
             device = default_device()
     dev_type = type(device)
     if dev_type is str:
-        if device == "cpu" or device == "meta":
+        if device == "meta":
+            return None
+        if device == "cpu":
             return 0, 0
         if ":" in device:
             name, idx_str = device.split(":", 1)
@@ -170,10 +171,10 @@ def _placement_request(backend, device, like=None, default_placement=True):
                 else:
                     name = s
                     index = None
-    # Jittor has no meta storage backend. Transformers uses ``device='meta'``
-    # while inspecting checkpoint shapes; materialize those temporary tensors
-    # on host so the subsequent real-weight load can proceed.
-    if name == "meta" or name == "cpu":
+    # Metadata-only Vars have no allocator or physical backend.
+    if name == "meta":
+        return None
+    if name == "cpu":
         return 0, 0
     if name not in ("cuda", "npu"):
         raise NotImplementedError("native Tensor placement does not support device %r" % str(device))
@@ -194,6 +195,26 @@ def _placement_request(backend, device, like=None, default_placement=True):
     return _BACKEND_IDS[selected], index
 
 
+_JT_VAR_TYPE = None
+
+
+def check_meta_binary_devices(left, right):
+    global _JT_VAR_TYPE
+    var_type = _JT_VAR_TYPE
+    if var_type is None:
+        import jittor as jt
+        var_type = jt.Var
+        _JT_VAR_TYPE = var_type
+    if (not isinstance(left, var_type) or not isinstance(right, var_type)
+            or bool(left._is_meta) == bool(right._is_meta)):
+        return
+    real = right if left._is_meta else left
+    # Native permits a real CPU scalar alongside a metadata-only operand,
+    # but never silently relocates a real non-scalar Tensor to meta.
+    if real.device.type != "cpu" or real.ndim != 0:
+        raise RuntimeError("Tensor on device %s is not on the expected device meta!" % real.device)
+
+
 class tensor_frontend:
     """Build/run under the frontend's tensor type, precision and placement.
 
@@ -205,7 +226,7 @@ class tensor_frontend:
     autograd `policy_scope` cost more than the native calls they wrap.
     """
 
-    __slots__ = ("_type", "_device", "_like", "_default_placement", "_backend", "_token")
+    __slots__ = ("_type", "_device", "_like", "_default_placement", "_backend", "_token", "_meta_token")
 
     def __init__(self, tensor_type, *, device=None, like=None, default_placement=True):
         self._type = tensor_type
@@ -219,17 +240,46 @@ class tensor_frontend:
         self._backend = backend
         if backend is None:
             return None
+        # Preserve native precision/placement/autograd scope while selecting
+        # genuine metadata construction separately from physical placement.
+        requested = self._device
+        meta = None
+        if requested is not None:
+            meta = (getattr(requested, "type", None) or str(requested).split(":", 1)[0]) == "meta"
+        elif isinstance(self._like, backend.Var):
+            meta = bool(self._like._is_meta)
+        elif self._default_placement:
+            global _active_device_context
+            active_device_context = _active_device_context
+            if active_device_context is None:
+                from .types import active_device_context
+                _active_device_context = active_device_context
+            requested = active_device_context()
+            if requested is None and default_device() == "meta":
+                requested = "meta"
+            if requested is not None:
+                meta = (getattr(requested, "type", None) or str(requested).split(":", 1)[0]) == "meta"
+        self._meta_token = backend.core._set_meta_construction(meta) if meta is not None else None
         policy = backend.autograd.EXPLICIT_REQUIRES_GRAD
-        self._token = backend.core._enter_tensor_frontend_scope(
-            self._type, _placement_request,
-            (backend, self._device, self._like, self._default_placement),
-            policy.stop_outputs_when_inputs_stopped,
-            policy.preserve_requires_grad_on_assignment)
+        try:
+            self._token = backend.core._enter_tensor_frontend_scope(
+                self._type, _placement_request,
+                (backend, self._device, self._like, self._default_placement),
+                policy.stop_outputs_when_inputs_stopped,
+                policy.preserve_requires_grad_on_assignment)
+        except BaseException:
+            if self._meta_token is not None:
+                backend.core._set_meta_construction(self._meta_token)
+            raise
         return None
 
     def __exit__(self, *exc):
         if self._backend is not None:
-            self._backend.core._leave_tensor_frontend_scope(self._token)
+            try:
+                self._backend.core._leave_tensor_frontend_scope(self._token)
+            finally:
+                if self._meta_token is not None:
+                    self._backend.core._set_meta_construction(self._meta_token)
         return False
 
 
@@ -383,7 +433,7 @@ def clone(input, *, memory_format=None):
         return _w_clone(input, memory_format=memory_format)
     target = compatibility_owner(backend)
     core = backend.core
-    if type(input) is target.Var and memory_format is None:
+    if type(input) is target.Var and memory_format is None and not getattr(input, "_is_meta", False):
         if backend.compiler.has_rocm:
             result = core._try_eager_rocm_clone(input)
             if result is not None:
@@ -394,8 +444,6 @@ def clone(input, *, memory_format=None):
         raise TypeError("clone expects a tensor")
     if memory_format not in (None, "preserve_format", "contiguous_format", CHANNELS_LAST_3D):
         raise NotImplementedError("clone supports preserve_format, contiguous_format and channels_last_3d")
-
-    from .types import _var_is_cpu_resident
 
     def copy_storage():
         if memory_format == CHANNELS_LAST_3D:

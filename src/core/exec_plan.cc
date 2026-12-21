@@ -1255,7 +1255,7 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
         batch_epoch.reset(new TraversalEpoch("Executor::run_sync"));
         int64 max_id = 0;
         for (Var* v : vars)
-            if (!v->is_finished() && !graph_capture_host_leaf(v)
+            if (!v->is_meta && !v->is_finished() && !graph_capture_host_leaf(v)
                     && !step_readout_ready(v) && !batch_epoch->marked(v)) {
                 batch_epoch->mark(v);
                 if (use_held_set || !roots_preheld) hold_for_planning(v);
@@ -1271,6 +1271,8 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
                 for (auto i : node->_inputs)
                     if (!batch_epoch->marked(i.node) && !i.node->is_finished()
                             && !graph_capture_host_leaf(i.node) && !step_readout_ready(i.node)) {
+                        USER_CHECK(i.node->is_var() ? !i.node->var()->is_meta : !i.node->op()->is_meta())
+                            << "Real execution cannot depend on a meta tensor";
                         batch_epoch->mark(i.node);
                         need_opt += has_gopt(i.node);
                         if (i.node->is_var())
@@ -1279,6 +1281,7 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
                     }
             if (weak_sync || node->flags.get(NodeFlags::_fetch)) {
                 for (auto& n : node->_outputs) {
+                    if (n.node->is_var() ? n.node->var()->is_meta : n.node->op()->is_meta()) continue;
                     if (!batch_epoch->marked(n.node) &&
                         n.node->liveness.pending.active() &&
                         !n.node->is_finished() && !graph_capture_host_leaf(n.node)

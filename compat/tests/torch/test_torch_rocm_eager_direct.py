@@ -231,10 +231,11 @@ def test_rocm_like_factory_shortcut_and_delegate_replacement(name, fill, monkeyp
         finally:
             f._publish_factory(torch, name, original)
             f.bind_delegates(context, 'factory_implementations', delegates)
-        # Explicit meta marks must win over even a real ROCm placement.
-        x._jittor_torch_meta = True
-        assert public(x).is_meta
-        del x._jittor_torch_meta
+        # Genuine meta tensors and explicit device="meta" must bypass ROCm shortcuts.
+        meta_x = torch.empty(x.shape, dtype=x.dtype, device="meta")
+        assert f._fast_rocm_like(name, meta_x, fill) is None
+        assert public(meta_x).is_meta
+        assert public(x, device="meta").is_meta
         with jt.flag_scope(keep_graph=1):
             assert f._fast_rocm_like(name, x, fill) is None
 

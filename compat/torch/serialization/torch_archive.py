@@ -87,7 +87,6 @@ def _load_parameter(data, requires_grad):
     g = get_install_context(jt).target_namespace
     value = g.nn.Parameter(data, requires_grad=requires_grad)
     if data.is_meta:
-        value._jittor_torch_meta = True
         value._jittor_torch_meta_layout = (data.stride(), data.storage_offset())
     return value
 

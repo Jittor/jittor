@@ -32,7 +32,7 @@ from ..factories import _install_random_and_linspace, _is_meta_device_request, _
 
 from ..numerical import log_softmax as _numerical_log_softmax, masked_select as _numerical_masked_select, softmax as _numerical_softmax
 
-from ...types import _DEVICE_CTX_STACK, _device_is_cpu, _device_is_cuda, _dtype_to_str, _make_cpu_resident, _make_cuda_resident, _mark_cpu_like, _var_has_cpu_residency_hint, _var_is_cpu_resident, current_accelerator_index, device, dtype, in_meta_device_context, _cuda_index_of, _is_index, _move_to_cuda_index
+from ...types import _device_is_cpu, _device_is_cuda, _dtype_to_str, _make_cpu_resident, _make_cuda_resident, _mark_cpu_like, _var_has_cpu_residency_hint, _var_is_cpu_resident, current_accelerator_index, device, dtype, in_meta_device_context, _cuda_index_of, _is_index, _move_to_cuda_index
 
 from ...fidelity import Fidelity, register_fidelity
 
@@ -717,11 +717,155 @@ def _cuda_scalar_sequence(data, Var, device):
                and item.device == source_device and item.dtype == source_dtype for item in data)
 
 
+def _default_float_dtype_name(g):
+    getter = getattr(g, "get_default_dtype", None)
+    return _dtype_to_str(getter()) if getter is not None else "float32"
+
+
+def _infer_meta_data_spec(data, np_mod, default_float_ds, need_dtype=True):
+    """Infer ``(shape, dtype_name, src_strides)`` in O(1) memory without host copies."""
+    import array as _array
+    import collections as _collections
+    from collections.abc import Sequence as _Sequence
+    from ..core import _promote_pair
+
+    default_complex_ds = "complex128" if default_float_ds == "float64" else "complex64"
+
+    def _mv_strides(mv):
+        itemsize = int(mv.itemsize)
+        if itemsize > 0 and all(b % itemsize == 0 for b in mv.strides):
+            return tuple(int(b) // itemsize for b in mv.strides)
+        return None
+
+    def _buffer_default_ds(fmt):
+        kind = np_mod.dtype(fmt).kind
+        if kind == "b":
+            return "bool"
+        if kind == "f":
+            return default_float_ds
+        if kind == "c":
+            return default_complex_ds
+        return "int64"
+
+    def _walk(obj):
+        tp = type(obj)
+        if tp is int:
+            return (), ("int64" if need_dtype else None), ()
+        if tp is float:
+            return (), (default_float_ds if need_dtype else None), ()
+        if tp is bool:
+            return (), ("bool" if need_dtype else None), ()
+        if tp is complex:
+            return (), (default_complex_ds if need_dtype else None), ()
+        if tp is range:
+            return (len(obj),), ("int64" if need_dtype else None), None
+        if tp is bytes:
+            raise TypeError("new(): invalid data type 'bytes'")
+        if tp is str:
+            return None
+        if isinstance(obj, jt.Var):
+            return (
+                tuple(int(d) for d in obj.shape),
+                (_jittor_dtype_name(obj.dtype) if need_dtype else None),
+                tuple(int(s) for s in obj._storage_strides()),
+            )
+        if isinstance(obj, np_mod.ndarray):
+            itemsize = int(obj.itemsize)
+            strides = (
+                tuple(int(b) // itemsize for b in obj.strides)
+                if itemsize > 0 and all(b % itemsize == 0 for b in obj.strides)
+                else None
+            )
+            return (
+                tuple(int(d) for d in obj.shape),
+                (obj.dtype.name if need_dtype else None),
+                strides,
+            )
+        if isinstance(obj, np_mod.generic):
+            return (), (obj.dtype.name if need_dtype else None), ()
+        if tp is bytearray or isinstance(obj, _array.array):
+            mv = memoryview(obj)
+            try:
+                return (
+                    tuple(int(d) for d in mv.shape),
+                    (_buffer_default_ds(mv.format) if need_dtype else None),
+                    _mv_strides(mv),
+                )
+            finally:
+                mv.release()
+        if tp is memoryview:
+            return (
+                tuple(int(d) for d in obj.shape),
+                (_buffer_default_ds(obj.format) if need_dtype else None),
+                _mv_strides(obj),
+            )
+        if tp is list or tp is tuple or tp is _collections.deque or isinstance(obj, _Sequence):
+            n = len(obj)
+            if n == 0:
+                return (0,), (default_float_ds if need_dtype else None), None
+            child_shape = None
+            cur_ds = None
+            for item in obj:
+                itp = type(item)
+                if itp is int:
+                    s = ()
+                    ids = "int64" if need_dtype else None
+                elif itp is float:
+                    s = ()
+                    ids = default_float_ds if need_dtype else None
+                elif itp is bool:
+                    s = ()
+                    ids = "bool" if need_dtype else None
+                elif itp is complex:
+                    s = ()
+                    ids = default_complex_ds if need_dtype else None
+                elif isinstance(item, np_mod.generic):
+                    s = ()
+                    ids = item.dtype.name if need_dtype else None
+                elif isinstance(item, np_mod.ndarray):
+                    s = tuple(int(d) for d in item.shape)
+                    ids = item.dtype.name if need_dtype else None
+                elif isinstance(item, jt.Var):
+                    s = () if item.numel() == 1 and item.ndim <= 1 else tuple(int(d) for d in item.shape)
+                    ids = _jittor_dtype_name(item.dtype) if need_dtype else None
+                else:
+                    sub = _walk(item)
+                    if sub is None:
+                        return None
+                    s, ids, _ = sub
+                if child_shape is None:
+                    child_shape = s
+                elif s != child_shape:
+                    raise ValueError(
+                        "expected sequence of consistent shape %r, got %r" % (child_shape, s)
+                    )
+                if need_dtype and ids is not None:
+                    if cur_ds is None:
+                        cur_ds = ids
+                    elif cur_ds != ids:
+                        cur_ds = _promote_pair(cur_ds, ids)
+            return (n,) + child_shape, (cur_ds or default_float_ds if need_dtype else None), None
+        # Generic PEP-3118 buffer provider (without materializing a host copy).
+        try:
+            mv = memoryview(obj)
+        except TypeError:
+            return None
+        try:
+            return (
+                tuple(int(d) for d in mv.shape),
+                (_buffer_default_ds(mv.format) if need_dtype else None),
+                _mv_strides(mv),
+            )
+        finally:
+            mv.release()
+
+    return _walk(data)
+
 def tensor(data, dtype=None, device=None, requires_grad=False, pin_memory=False, **kw):
     g = compatibility_owner(jt)
     Var = g.Var
     meta = _is_meta_device_request(device) or (device is None and in_meta_device_context())
-    source_device = data.device if isinstance(data, jt.Var) else ("cpu" if meta else device)
+    source_device = "meta" if meta else (data.device if isinstance(data, jt.Var) else device)
     with tensor_frontend(Var, device=source_device, like=data):
         if (type(data) in (int, float, bool) and not kw
                 and not requires_grad and not meta and not pin_memory):
@@ -771,8 +915,6 @@ def tensor(data, dtype=None, device=None, requires_grad=False, pin_memory=False,
             v.requires_grad_(bool(requires_grad))
             if requires_grad:
                 _torch_register_leaf(v)
-            if meta:
-                v._jittor_torch_meta = True
             return v
         import numpy as _np
         ds = _dtype_to_str(dtype)
@@ -780,6 +922,24 @@ def tensor(data, dtype=None, device=None, requires_grad=False, pin_memory=False,
                         "uint16", "uint32", "uint64", "float16", "float32", "float64",
                         "complex64", "complex128"}
         storage_dtype = ds if ds in numpy_dtypes else "float32" if ds == "bfloat16" else None
+        if meta:
+            if pin_memory:
+                raise RuntimeError("meta tensors cannot use pinned host memory")
+            from ...tensor_layout import make_meta_tensor, resolve_meta_strides
+            spec = _infer_meta_data_spec(
+                data, _np, _default_float_dtype_name(g), need_dtype=(ds is None),
+            )
+            if spec is not None:
+                shape, inferred_ds, src_strides = spec
+                target_ds = ds or inferred_ds
+                strides = resolve_meta_strides(
+                    shape, src_strides, memory_format="preserve_format",
+                )
+                v = make_meta_tensor(shape, target_ds, strides=strides,
+                                     requires_grad=bool(requires_grad))
+                if requires_grad:
+                    _torch_register_leaf(v)
+                return v
         if isinstance(data, jt.Var):
             if pin_memory:
                 raise RuntimeError("Can't pin tensor constructed from a variable")
@@ -856,31 +1016,33 @@ def tensor(data, dtype=None, device=None, requires_grad=False, pin_memory=False,
                         "torch/installers/tensor/__init__.py tensor: "
                         "setattr(v, '_jittor_torch_pinned', True)", exc,
                         "is_pinned() will report False for a tensor created with pin_memory=True")
+        if meta and requires_grad:
+            from ...tensor_layout import validate_meta_requires_grad
+            validate_meta_requires_grad(_jittor_dtype_name(v.dtype), True)
         v.requires_grad_(bool(requires_grad))
         if requires_grad:
             v.requires_grad_(True)
             if pin_memory and not meta and jt.flags.use_cuda and v.numel() > 0:
                 v.sync(False, False)
             _torch_register_leaf(v)
-        if meta:
-            v._jittor_torch_meta = True
         return v
 
 
 def as_tensor(data, dtype=None, device=None):
     g = compatibility_owner(jt)
     Var = g.Var
-    meta = _is_meta_device_request(device)
-    source_device = data.device if isinstance(data, jt.Var) else ("cpu" if meta else device)
+    meta = _is_meta_device_request(device) or (device is None and in_meta_device_context())
+    source_device = "meta" if meta else (data.device if isinstance(data, jt.Var) else device)
     with tensor_frontend(Var, device=source_device, like=data):
         if isinstance(data, jt.Var):
             r = data if isinstance(data, Var) else g.Tensor(data)
+            if meta:
+                target_ds = _dtype_to_str(dtype) if dtype is not None else _jittor_dtype_name(r.dtype)
+                if getattr(r, "_is_meta", False) and _jittor_dtype_name(r.dtype) == target_ds:
+                    return r
+                return r.to(device="meta", dtype=g.dtype._registry[target_ds])
             if dtype is not None and _jittor_dtype_name(r.dtype) != _dtype_to_str(dtype):
                 r = r.cast(_dtype_to_str(dtype))
-            if meta:
-                r = jt.Var.copy(r).detach()
-                r._jittor_torch_meta = True
-                return r
             if _device_is_cpu(device):
                 return _make_cpu_resident(r)
             if _device_is_cuda(device):
@@ -1166,7 +1328,9 @@ def _check_cat_meta_placement(tensors):
     has_non_meta = False
     for t in tensors:
         if isinstance(t, jt.Var):
-            if getattr(t, "_jittor_torch_meta", False) or getattr(t, "is_meta", False):
+            if (getattr(t, "_is_meta", False)
+                    or getattr(t, "_jittor_torch_meta", False)
+                    or getattr(t, "is_meta", False)):
                 has_meta = True
             else:
                 has_non_meta = True
@@ -1473,6 +1637,8 @@ def stack(tensors, dim=0, *, axis=None, out=None):
     from .interleaved_rope import tag_stack
 
     values = list(tensors)
+    _check_cat_meta_placement(values if out is None else [*values, out])
+    is_meta_stack = bool(values) and isinstance(values[0], jt.Var) and getattr(values[0], "_is_meta", False)
     n = len(values)
     if n > 0:
         g = compatibility_owner(jt)
@@ -1491,7 +1657,7 @@ def stack(tensors, dim=0, *, axis=None, out=None):
                     _kw["out"] = out
                 _types = tuple(dict.fromkeys(type(_x) for _x in values))
                 return _tf(g.stack, _types, (values,), _kw)
-    if (n >= 4 and type(dim) is int and jt.flags.use_cuda and jt.flags.no_grad
+    if (not is_meta_stack and n >= 4 and type(dim) is int and jt.flags.use_cuda and jt.flags.no_grad
             and not jt.flags.amp_reg and isinstance(values[-1], jt.Var)
             and not values[-1].is_finished and values[-1].ndim == 2):
         from jittor.backends.cuda.kernels.nn.ssm_scan_cuda import try_linear_scan_stack
@@ -1501,14 +1667,14 @@ def stack(tensors, dim=0, *, axis=None, out=None):
                 out.assign(fused_scan)
                 return out
             return tag_stack(values, dim, fused_scan)
-    if 2 <= n <= 8 and _CUDA_EAGER_STACK is not None and type(dim) is int:
+    if not is_meta_stack and 2 <= n <= 8 and _CUDA_EAGER_STACK is not None and type(dim) is int:
         eager = _CUDA_EAGER_STACK(values, dim)
         if eager is not None:
             if out is not None:
                 out.assign(eager)
                 return out
             return tag_stack(values, dim, eager)
-    if 2 <= n <= 32:
+    if not is_meta_stack and 2 <= n <= 32:
         first = values[0]
         if isinstance(first, jt.Var) and (
             first.placement_backend == 1
@@ -1550,7 +1716,7 @@ def stack(tensors, dim=0, *, axis=None, out=None):
                             and t.device_id == dev_id
                             for t in values)):
                 _acl_stack_ok = False
-                if (pb == 2 and nd + 1 <= 8 and first.numel() > 0
+                if (not is_meta_stack and pb == 2 and nd + 1 <= 8 and first.numel() > 0
                         and (jt.flags.no_grad or all(t.is_stop_grad() for t in values))
                         and all(t._storage_is_contiguous() for t in values)):
                     _dt_name = str(dt)

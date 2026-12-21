@@ -128,7 +128,17 @@ def _where_scalar_dtype(scalar, peer_var):
 
 
 def _torch_where_select(condition, input, other):
-    if (_CUDA_EAGER_WHERE is not None
+    var_args = [x for x in (condition, input, other) if isinstance(x, jt.Var)]
+    any_meta = any(getattr(x, "_is_meta", False) for x in var_args)
+    if any_meta:
+        for x in var_args:
+            if getattr(x, "_is_meta", False):
+                continue
+            if not (x.ndim == 0 and x.device.type == "cpu"):
+                raise RuntimeError(
+                    f"Tensor on device {x.device} is not on the expected device meta!"
+                )
+    if (not any_meta and _CUDA_EAGER_WHERE is not None
             and isinstance(condition, jt.Var) and condition.ndim > 0
             and isinstance(input, jt.Var) and input.ndim > 0
             and isinstance(other, jt.Var) and other.ndim > 0):
@@ -144,8 +154,17 @@ def _torch_where_select(condition, input, other):
 
     def _to_var(x, peer_var, force_bool=False):
         if isinstance(x, jt.Var):
+            if any_meta and not getattr(x, "_is_meta", False):
+                out = jt.core.meta_to(x, _jittor_dtype_name(x.dtype))
+                out._torch_0d = True
+                return out
             return x
         dt = "bool" if force_bool else _where_scalar_dtype(x, peer_var)
+        if any_meta:
+            out = jt.core.meta_empty([], dt)
+            out.requires_grad_(False)
+            out._torch_0d = True
+            return out
         if ref_dev is not None:
             with device_scope_like(ref_dev):
                 arr = jt.array(x, dtype=dt)
@@ -164,7 +183,14 @@ def _torch_where_select(condition, input, other):
             pair_dt = "bool"
         else:
             pair_dt = "int64"
-        if ref_dev is not None:
+        if any_meta:
+            a = jt.core.meta_empty([], pair_dt)
+            b = jt.core.meta_empty([], pair_dt)
+            a.requires_grad_(False)
+            b.requires_grad_(False)
+            a._torch_0d = True
+            b._torch_0d = True
+        elif ref_dev is not None:
             with device_scope_like(ref_dev):
                 a = jt.array(input, dtype=pair_dt).reshape(())
                 b = jt.array(other, dtype=pair_dt).reshape(())

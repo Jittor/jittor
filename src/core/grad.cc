@@ -1038,7 +1038,9 @@ vector<VarPtr> grad(
                                   [&](size_t a, size_t b) {
                                       return owned[a]->id < owned[b]->id;
                                   });
-                        VarPtr acc = make_empty(tshape, var->dtype());
+                        VarPtr acc = var->is_meta
+                            ? make_meta_empty_var(tshape.to_vector(), var->dtype())
+                            : make_empty(tshape, var->dtype());
                         for (size_t idx : order) {
                             const auto& sl = group[idx].sl;
                             VarSlices vs(1);
@@ -1053,7 +1055,7 @@ vector<VarPtr> grad(
                             acc = make_setitem(acc, move(vs), owned[idx], ns_void);
                         }
                         combined = move(acc);
-                    } else if (group.size() <= 32
+                    } else if (!var->is_meta && group.size() <= 32
                                && has_op("fast_cat_n")
                                && accelerator_backend_id() == BackendId::Cuda
                                && req_backend == BackendId::Cuda) {
@@ -1097,7 +1099,9 @@ vector<VarPtr> grad(
                                   [&](size_t a, size_t b) {
                                       return owned[a]->id < owned[b]->id;
                                   });
-                        VarPtr acc = make_empty(tshape, var->dtype());
+                        VarPtr acc = var->is_meta
+                            ? make_meta_empty_var(tshape.to_vector(), var->dtype())
+                            : make_empty(tshape, var->dtype());
                         for (size_t idx : order) {
                             const auto& sl = group[idx].sl;
                             VarSlices vs(axis + 1);

@@ -26,7 +26,8 @@ import numpy as np
 
 from ..types import (
     _device_is_cpu, _device_is_cuda, _dtype_to_str,
-    _make_cpu_resident, _make_cuda_resident, device as _Device, in_meta_device_context,
+    _make_cpu_resident, _make_cuda_resident, active_device_context,
+    device as _Device, in_meta_device_context,
 )
 from ..nested import _TorchSize, _torch_register_leaf
 from ..tensor_layout import CHANNELS_LAST_3D, empty_channels_last_3d
@@ -72,9 +73,8 @@ _EMPTY_LIKE_FIDELITY_DETAIL = (
 def _is_meta_device_request(value):
     """Whether a ``device=`` argument names the meta device.
 
-    Jittor has no meta backend; callers that honour the request do so through
-    the observable-meta contract (see ``device.__enter__``), not by silently
-    picking a real device.
+    Metadata-only native Vars own shapes and dtypes without an allocation.
+    They do not borrow CPU storage or report a physical backend.
     """
     if value is None:
         return False
@@ -134,10 +134,18 @@ def _invoke_factory(name, args, kwargs):
     if tensor_frontend is None:
         from ..frontend import tensor_frontend
         _TENSOR_FRONTEND = tensor_frontend
+    if name.endswith("_like") or name in _TENSOR_FIRST_ARGUMENT:
+        if not args:
+            if "input" in kwargs:
+                kwargs = dict(kwargs)
+                args = (kwargs.pop("input"),)
+            elif "x" in kwargs:
+                kwargs = dict(kwargs)
+                args = (kwargs.pop("x"),)
+        elif "input" in kwargs:
+            raise TypeError("%s() got multiple values for argument 'input'" % name)
     like = args[0] if args and (name.endswith("_like") or name in _TENSOR_FIRST_ARGUMENT) else None
-    if not args and (name.endswith("_like") or name in _TENSOR_FIRST_ARGUMENT):
-        like = kwargs.get("input", kwargs.get("x"))
-    elif name == "normal":
+    if name == "normal":
         mean = kwargs.get("mean", args[0] if args else None)
         std = kwargs.get("std", args[1] if len(args) > 1 else None)
         like = mean if isinstance(mean, jt.Var) else std if isinstance(std, jt.Var) else None
@@ -164,6 +172,7 @@ def _invoke_factory(name, args, kwargs):
         reference = args[0]
         tensor_type = context.target_namespace.Var
         if (type(reference) is tensor_type
+                and not getattr(reference, "_is_meta", False)
                 and not getattr(reference, "_jittor_torch_meta", False)
                 and _is_stock_constructor_partial(name, implementation)):
             # The frontend scope already resolves placement, so the native
@@ -184,35 +193,282 @@ def _invoke_factory(name, args, kwargs):
     # multimodal position-grid construction. Keep the general factory default
     # for ordinary Python bounds and never let a tensor step decide placement.
     if requested is None and name == "arange":
-        for value in args[:2]:
+        for value in (*args[:2], kwargs.get("start"), kwargs.get("end")):
             if isinstance(value, jt.Var):
-                requested = "cuda" if value.is_cuda else "cpu"
+                requested = value.device if getattr(value, "_is_meta", False) else ("cuda" if value.is_cuda else "cpu")
                 break
-    meta = _is_meta_device_request(requested) or (
-        requested is None
-        and (
-            (like is None and in_meta_device_context())
-            or (isinstance(like, jt.Var) and getattr(like, "_jittor_torch_meta", False))
-        )
-    )
+    if requested is None:
+        from ..frontend import default_device
+        requested = (like.device if isinstance(like, jt.Var) else
+                     active_device_context() or default_device())
+    meta = _is_meta_device_request(requested)
     if not meta and (name == "empty" or name == "empty_like"):
         result = _fresh_cuda_empty(context.target_namespace, name, implementation, args,
                                    kwargs, requested, like)
         if result is not None:
             return result
-    # torch's meta tensors carry shape/dtype only; Jittor has no meta backend,
-    # so the same contract `with torch.device("meta")` uses applies here: the
-    # Var is really allocated (on the host) and reports "meta" via the
-    # `_jittor_torch_meta` mark that `Tensor.device`/`is_meta` read.
     with tensor_frontend(context.target_namespace.Var,
-                         device="cpu" if meta else requested, like=like):
-        result = implementation(*args, **kwargs)
-    if meta:
-        try:
-            result._jittor_torch_meta = True
-        except (AttributeError, TypeError) as exc:
-            swallowed("torch/installers/factories.py _invoke_factory: meta mark", exc)
-    return result
+                         device=requested, like=like):
+        if meta:
+            return _meta_factory(name, args, kwargs, context.target_namespace)
+        return implementation(*args, **kwargs)
+
+
+_META_SHAPE_FACTORIES = frozenset({"empty", "zeros", "ones", "rand", "randn"})
+_META_COMMON_KWARGS = frozenset({
+    "dtype", "device", "requires_grad", "layout",
+    "pin_memory", "memory_format", "generator",
+})
+_META_EXTRA_KWARGS = {
+    "empty": frozenset({"size"}),
+    "zeros": frozenset({"size"}),
+    "ones": frozenset({"size"}),
+    "rand": frozenset({"size"}),
+    "randn": frozenset({"size"}),
+    "full": frozenset({"size", "fill_value"}),
+    "full_like": frozenset({"fill_value"}),
+    "randint_like": frozenset({"low", "high"}),
+    "arange": frozenset({"start", "end", "step"}),
+    "linspace": frozenset({"start", "end", "steps"}),
+    "randint": frozenset({"low", "high", "size"}),
+    "randperm": frozenset({"n"}),
+}
+
+
+def _meta_int_dim(value):
+    if isinstance(value, bool):
+        raise TypeError("dimension must be an integer, not bool")
+    if isinstance(value, jt.Var):
+        if value.ndim != 0:
+            raise TypeError("dimension tensor must be 0-dimensional")
+        value = value.item()
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    raise TypeError("meta tensor dimensions must be integers")
+
+
+def _meta_parse_size(raw):
+    if isinstance(raw, (jt.NanoVector, tuple, list)):
+        return tuple(_meta_int_dim(v) for v in raw)
+    return (_meta_int_dim(raw),)
+
+
+def _meta_parse_arange(args, kwargs, owner):
+    positional = list(args)
+    has_start = "start" in kwargs
+    has_end = "end" in kwargs
+    has_step = "step" in kwargs
+    if has_end:
+        if len(positional) == 0:
+            start = kwargs.get("start", 0)
+            end = kwargs["end"]
+            step = kwargs.get("step", 1)
+        elif len(positional) == 1 and not has_start:
+            start = positional[0]
+            end = kwargs["end"]
+            step = kwargs.get("step", 1)
+        else:
+            raise TypeError("arange() got multiple values for bounds")
+    elif has_start:
+        raise TypeError("arange() missing required argument 'end'")
+    else:
+        if len(positional) == 1:
+            start, end = 0, positional[0]
+            step = kwargs.get("step", 1)
+        elif len(positional) == 2:
+            start, end = positional[0], positional[1]
+            step = kwargs.get("step", 1)
+        elif len(positional) == 3:
+            if has_step:
+                raise TypeError("arange() got multiple values for argument 'step'")
+            start, end, step = positional
+        else:
+            raise TypeError("arange expects end or start, end, step")
+    raw_bounds = (start, end, step)
+    if any(isinstance(x, jt.Var) and (x.ndim or x.requires_grad) for x in raw_bounds):
+        raise TypeError("arange(): expected scalar bounds without gradients")
+    start_v, end_v, step_v = map(_range_scalar, raw_bounds)
+    if step_v == 0:
+        raise RuntimeError("step must be nonzero")
+    if (step_v > 0 and end_v < start_v) or (step_v < 0 and end_v > start_v):
+        raise RuntimeError("upper bound and lower bound inconsistent with step sign")
+    dt = kwargs.get("dtype")
+    if dt is None:
+        dt = owner.get_default_dtype() if any(_is_floating_bound(v) for v in raw_bounds) else owner.int64
+    ds = _dtype_to_str(dt)
+    if ds == "bool" or ds.startswith("complex"):
+        raise NotImplementedError(f"arange is not implemented for {ds}")
+    if ds == "int64" and any(isinstance(x, float) for x in (start_v, end_v, step_v)):
+        start_v, end_v, step_v = int(start_v), int(end_v), int(step_v)
+        if step_v == 0:
+            raise RuntimeError("step must be nonzero for int64 output")
+    if all(isinstance(x, int) and not isinstance(x, bool) for x in (start_v, end_v, step_v)):
+        if (step_v > 0 and end_v <= start_v) or (step_v < 0 and end_v >= start_v):
+            length = 0
+        elif step_v > 0:
+            length = (end_v - start_v + step_v - 1) // step_v
+        else:
+            length = (start_v - end_v - step_v - 1) // (-step_v)
+    else:
+        length = max(0, int(math.ceil((end_v - start_v) / step_v)))
+    return (length,), dt
+
+
+def _meta_parse_linspace(name, args, kwargs, owner):
+    positional = list(args)
+    start = kwargs.get("start")
+    end = kwargs.get("end")
+    steps = kwargs.get("steps")
+    if len(positional) >= 1:
+        if start is not None:
+            raise TypeError(f"{name}() got multiple values for argument 'start'")
+        start = positional[0]
+    if len(positional) >= 2:
+        if end is not None:
+            raise TypeError(f"{name}() got multiple values for argument 'end'")
+        end = positional[1]
+    if len(positional) >= 3:
+        if steps is not None:
+            raise TypeError(f"{name}() got multiple values for argument 'steps'")
+        steps = positional[2]
+    if len(positional) > 3:
+        raise TypeError(f"{name}() takes at most 3 positional arguments")
+    if start is None or end is None or steps is None:
+        raise TypeError(f"{name}() missing required arguments 'start', 'end', 'steps'")
+    steps_i = _meta_int_dim(steps)
+    if steps_i < 0:
+        raise RuntimeError("number of steps must be non-negative")
+    dt = kwargs.get("dtype")
+    if dt is None:
+        dt = owner.get_default_dtype()
+    return (steps_i,), dt
+
+
+def _meta_parse_randint(args, kwargs, owner):
+    size = kwargs.get("size")
+    low = kwargs.get("low")
+    high = kwargs.get("high")
+    positional = list(args)
+    if size is None and len(positional) >= 2:
+        size = positional.pop()
+    if high is None:
+        if len(positional) == 1:
+            high = positional.pop()
+        elif len(positional) == 2:
+            low, high = positional[0], positional[1]
+            positional.clear()
+        elif len(positional) > 2:
+            raise TypeError("randint() takes at most 3 positional arguments")
+    elif positional:
+        if len(positional) == 1 and low is None:
+            low = positional.pop()
+        else:
+            raise TypeError("randint() got multiple values for an argument")
+    if high is None:
+        raise TypeError("randint() missing required argument 'high'")
+    if size is None:
+        raise TypeError("randint() missing required argument 'size'")
+    if low is None:
+        low = 0
+    low_i = _meta_int_dim(low)
+    high_i = _meta_int_dim(high)
+    if low_i >= high_i:
+        raise RuntimeError("random_ expects 'from' to be less than 'to', but got from=%d >= to=%d" % (low_i, high_i))
+    shape = _meta_parse_size(size)
+    dt = kwargs.get("dtype")
+    if dt is None:
+        dt = owner.int64
+    return shape, dt
+
+
+def _meta_factory(name, args, kwargs, owner):
+    """Allocate a genuine native metadata-only Var, never a CPU substitute."""
+    from ..tensor_layout import make_meta_tensor, resolve_meta_strides
+    allowed = _META_COMMON_KWARGS | _META_EXTRA_KWARGS.get(name, frozenset())
+    unknown = set(kwargs) - allowed
+    if unknown:
+        raise TypeError("unsupported meta factory options: " + ", ".join(sorted(unknown)))
+    if kwargs.get("layout") not in (None, getattr(owner, "strided", None)):
+        raise NotImplementedError("meta construction currently supports strided tensors")
+    if kwargs.get("pin_memory"):
+        raise RuntimeError("meta tensors cannot use pinned host memory")
+    generator = kwargs.get("generator")
+    if generator is not None:
+        from ...generator import Generator
+        if not isinstance(generator, Generator):
+            raise TypeError("generator must be a torch.Generator")
+    like = args[0] if args and name.endswith("_like") else None
+    src_strides = None
+    dt = kwargs.get("dtype")
+    if like is not None:
+        shape = tuple(int(d) for d in like.shape)
+        if isinstance(like, jt.Var):
+            src_strides = tuple(int(s) for s in like._storage_strides())
+        if dt is None:
+            dt = like.dtype
+        if name == "full_like":
+            if len(args) < 2 and "fill_value" not in kwargs:
+                raise TypeError("full_like() missing required argument 'fill_value'")
+    elif name == "arange":
+        shape, dt = _meta_parse_arange(args, kwargs, owner)
+    elif name == "linspace":
+        shape, dt = _meta_parse_linspace(name, args, kwargs, owner)
+    elif name == "randint":
+        shape, dt = _meta_parse_randint(args, kwargs, owner)
+    elif name == "randperm":
+        raw_n = args[0] if args else kwargs.get("n")
+        if raw_n is None:
+            raise TypeError("randperm() missing required argument 'n'")
+        n_val = _meta_int_dim(raw_n)
+        if n_val < 0:
+            raise RuntimeError("n must be non-negative")
+        shape = (n_val,)
+        if dt is None:
+            dt = owner.int64
+    elif name == "full":
+        if args:
+            raw_size = args[0]
+            fill = args[1] if len(args) > 1 else kwargs.get("fill_value")
+        else:
+            raw_size = kwargs.get("size")
+            fill = kwargs.get("fill_value")
+        if raw_size is None:
+            raise TypeError("full() missing required argument 'size'")
+        if fill is None and len(args) < 2 and "fill_value" not in kwargs:
+            raise TypeError("full() missing required argument 'fill_value'")
+        shape = _meta_parse_size(raw_size)
+        if dt is None:
+            if isinstance(fill, bool):
+                dt = owner.bool
+            elif isinstance(fill, (int, np.integer)):
+                dt = owner.int64
+            elif isinstance(fill, (complex, np.complexfloating)):
+                default_ds = _dtype_to_str(owner.get_default_dtype())
+                dt = owner.complex128 if default_ds == "float64" else owner.complex64
+            else:
+                dt = owner.get_default_dtype()
+    elif name in _META_SHAPE_FACTORIES:
+        if args:
+            if len(args) == 1 and isinstance(args[0], (jt.NanoVector, tuple, list)):
+                shape = _meta_parse_size(args[0])
+            else:
+                shape = tuple(_meta_int_dim(v) for v in args)
+        elif "size" in kwargs:
+            shape = _meta_parse_size(kwargs["size"])
+        else:
+            shape = ()
+        if dt is None:
+            dt = owner.get_default_dtype()
+    else:
+        raise NotImplementedError("genuine meta factory is not implemented for " + name)
+    strides = resolve_meta_strides(
+        shape, src_strides=src_strides, memory_format=kwargs.get("memory_format"),
+    )
+    req_grad = bool(kwargs.get("requires_grad", False))
+    value = make_meta_tensor(shape, _dtype_to_str(dt), strides=strides, requires_grad=req_grad)
+    if req_grad:
+        _torch_register_leaf(value)
+    return value
 
 
 def _is_floating_bound(value):
@@ -283,7 +539,8 @@ def _fast_rocm_like(name, x, fill):
     target = _rocm_factory_target(name)
     if target is not None:
         tensor_type = target[3]
-        if (type(x) is tensor_type and not getattr(x, "_jittor_torch_meta", False)
+        if (type(x) is tensor_type and not getattr(x, "_is_meta", False)
+                and not getattr(x, "_jittor_torch_meta", False)
                 and not getattr(x, "_jittor_torch_meta_data", False)):
             # C++ checks the runtime backend, placement, capture, grad,
             # storage layout and ownership before constructing a leaf.
@@ -320,7 +577,8 @@ def _try_rocm_factory(namespace, name, implementation, args, kwargs, *, stock=Fa
         if len(args) != 1 or type(args[0]) is not tensor_type:
             return None
         x = args[0]
-        if (getattr(x, "_jittor_torch_meta", False) or getattr(x, "_jittor_torch_meta_data", False)
+        if (getattr(x, "_is_meta", False) or getattr(x, "_jittor_torch_meta", False)
+                or getattr(x, "_jittor_torch_meta_data", False)
                 or x.placement_backend != 3):
             return None
         if name == "empty_like":
@@ -614,6 +872,7 @@ def empty_like(*args, **kwargs):
         _, tensor_type, namespace, state = _EMPTY_FAST_TARGET
         if (type(x) is tensor_type
                 and getattr(namespace, "Var", None) is tensor_type
+                and not getattr(x, "_is_meta", False)
                 and not getattr(x, "_jittor_torch_meta", False)
                 and not getattr(x, "_jittor_torch_meta_data", False)
                 and int(x.placement_backend) in (1, 2) and x._storage_is_contiguous()
@@ -916,7 +1175,7 @@ def randperm(*args, **kwargs):
 
 
 def tril(*args, **kwargs):
-    if args and isinstance(args[0], jt.Var) and not getattr(args[0], "_jittor_torch_meta", False):
+    if args and isinstance(args[0], jt.Var) and not getattr(args[0], "_is_meta", False):
         if len(args) <= 2 and (not kwargs or (len(kwargs) == 1 and "diagonal" in kwargs)):
             x = args[0]
             ctx = get_install_context(jt)
@@ -932,7 +1191,7 @@ def tril(*args, **kwargs):
 
 
 def triu(*args, **kwargs):
-    if args and isinstance(args[0], jt.Var) and not getattr(args[0], "_jittor_torch_meta", False):
+    if args and isinstance(args[0], jt.Var) and not getattr(args[0], "_is_meta", False):
         if len(args) <= 2 and (not kwargs or (len(kwargs) == 1 and "diagonal" in kwargs)):
             x = args[0]
             ctx = get_install_context(jt)
@@ -969,6 +1228,7 @@ def zeros_like(*args, **kwargs):
         _, tensor_type, namespace, state = _EMPTY_FAST_TARGET
         if (type(x) is tensor_type
                 and getattr(namespace, "Var", None) is tensor_type
+                and not getattr(x, "_is_meta", False)
                 and not getattr(x, "_jittor_torch_meta", False)
                 and not getattr(x, "_jittor_torch_meta_data", False)
                 and int(x.placement_backend) in (1, 2) and x._storage_is_contiguous()
@@ -1145,8 +1405,7 @@ def _fresh_cuda_empty(namespace, name, implementation, args, kwargs, device, lik
         if not all(type(dim) is int for dim in dimensions):
             return None
     elif (implementation is not _empty_like_implementation or len(args) != 1
-          or not isinstance(like, jt.Var) or getattr(like, "_jittor_torch_meta", False)
-          or getattr(like, "_jittor_torch_meta_data", False)):
+          or not isinstance(like, jt.Var) or getattr(like, "_is_meta", False)):
         return None
     elif not jt.flags.no_grad and not like._storage_is_contiguous():
         # Densifying in physical axis order may return a view. In grad mode
@@ -1198,44 +1457,8 @@ def _fresh_cuda_empty(namespace, name, implementation, args, kwargs, device, lik
 _ORIG_FRESH_CUDA_EMPTY = _fresh_cuda_empty
 
 
-def _copy_like(input):
-    return input.clone()
-
-
-def _materialize_meta_like(input, device, **kwargs):
-    """Copy an emulated-meta buffer's values onto the device the call asked for.
-
-    The copy has to be made explicitly: ``input.clone()`` keeps the input's
-    device, so a buffer built under the ``torch.device("meta")`` emulation (real
-    host storage) stayed on CPU even when the factory was called with
-    ``device="cuda"``. transformers materializes Qwen2's non-persistent rotary
-    buffers this way while loading with ``device_map="cuda"``; the parameters
-    moved to CUDA, those buffers did not, and DDP's NCCL broadcast then had no
-    CPU kernel. A fresh allocation under the factory's ambient placement would
-    follow the request, but it holds no values, so copy first and then move.
-    """
-    copied = _constructor_adapter("empty_like", _copy_like, False, input, **kwargs)
-    if _device_is_cpu(device):
-        return _make_cpu_resident(copied)
-    if _device_is_cuda(device):
-        return _make_cuda_resident(copied, force=True, device=device)
-    return copied
-
-
 def _empty_like_implementation(input, **kwargs):
     """Apply the shared factory options to the compiler's empty allocation."""
-    if getattr(input, "_jittor_torch_meta_data", False):
-        # The shim's meta context allocates real host storage, so a buffer
-        # built there already holds the values from __init__.  transformers'
-        # _move_missing_keys_from_meta_to_device materializes non-persistent
-        # buffers with torch.empty_like; returning uninitialized memory makes
-        # it lose those values, and the later _init_weights restore is skipped
-        # for modules that are already initialized (CLIP position_ids,
-        # SpeechT5 sinusoidal weights).  Materializing the emulated meta
-        # storage therefore copies it instead of exposing garbage -- onto the
-        # device the factory call requested.
-        device = kwargs.pop("device", None)
-        return _materialize_meta_like(input, device, **kwargs)
     factory = _allocate_empty_like
     memory_format = kwargs.get("memory_format")
     if memory_format not in (None, "preserve_format"):

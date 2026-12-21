@@ -1581,6 +1581,20 @@ def _make_ast_source(ASTSource, jitfn, signature, constants, aligned=()):
             type(last).__name__ if last else "?", last))
 
 
+def _drv_is_rocm(drv):
+    return getattr(drv, "is_rocm", False) is True
+
+
+def _drv_warp_size(drv, default=32):
+    ws = getattr(drv, "warp_size", None)
+    return ws if type(ws) is int else default
+
+
+def _drv_target_backend(drv):
+    tb = getattr(drv, "target_backend", None)
+    return tb if isinstance(tb, str) else ("hip" if _drv_is_rocm(drv) else "cuda")
+
+
 def _compile(jitfn, signature, constants, options=None, device=0, aligned=(), *, warmup=False):
     """Compile (cached) and return a dict with cubin/name/launch metadata.
 
@@ -1644,10 +1658,11 @@ def _compile(jitfn, signature, constants, options=None, device=0, aligned=(), *,
         triton = real_triton()
         from triton.compiler import ASTSource
         from triton.backends.compiler import GPUTarget
+        is_rocm_drv = _drv_is_rocm(drv)
         target = GPUTarget(
-            getattr(drv, "target_backend", "cuda"),
+            _drv_target_backend(drv),
             drv.arch,
-            getattr(drv, "warp_size", 32),
+            _drv_warp_size(drv, 64 if is_rocm_drv else 32),
         )
         try:
             src = _make_ast_source(ASTSource, jitfn, signature, constants, aligned)
@@ -1662,7 +1677,7 @@ def _compile(jitfn, signature, constants, options=None, device=0, aligned=(), *,
         ptx = compiled.asm.get("ptx", "")
         asm_key = (
             "hsaco"
-            if (getattr(drv, "is_rocm", False) and ("hsaco" in compiled.asm or "cubin" not in compiled.asm))
+            if (is_rocm_drv and ("hsaco" in compiled.asm or "cubin" not in compiled.asm))
             else "cubin"
         )
         binary = compiled.asm[asm_key]
@@ -1685,7 +1700,7 @@ def _compile(jitfn, signature, constants, options=None, device=0, aligned=(), *,
             # 3.2 has neither field, 3.7 has both. On ROCm/HCU (triton 3.8+),
             # the backend always emits a global_scratch arg even when metadata
             # omits global_scratch_size.
-            "has_scratch": hasattr(md, "global_scratch_size") or getattr(drv, "is_rocm", False),
+            "has_scratch": hasattr(md, "global_scratch_size") or is_rocm_drv,
             "profile_scratch": int(getattr(md, "profile_scratch_size", 0) or 0),
             "profile_scratch_align": int(
                 getattr(md, "profile_scratch_align", 1) or 1),
@@ -3073,15 +3088,15 @@ def _try_graph_node_launch(jitfn, args, kwargs, grid, _resolved=None):
         drv.check_shared_memory(info["shared"])
         func = drv.get_function(info["cubin"], info["name"])
         drv.ensure_dynamic_shared(func, info["shared"])
-        is_rocm_drv = bool(getattr(drv, "is_rocm", False))
+        is_rocm_drv = _drv_is_rocm(drv)
         if is_rocm_drv:
             launcher = int(ctypes.cast(drv.lib.hipModuleLaunchKernel, ctypes.c_void_p).value)
             ctx_val = 0
-            warp_size = int(getattr(drv, "warp_size", 64))
+            warp_size = _drv_warp_size(drv, 64)
         else:
             launcher = int(ctypes.cast(drv.lib.cuLaunchKernel, ctypes.c_void_p).value)
             ctx_val = int(drv.ctx.value)
-            warp_size = int(getattr(drv, "warp_size", 32))
+            warp_size = _drv_warp_size(drv, 32)
         launch_flags = 1 if info.get("launch_cooperative_grid") else 0
         launch_config = (
             int(func.value), launcher, ctx_val,
@@ -3580,7 +3595,7 @@ def _try_rocm_fast_run(jitfn, args, kwargs, grid, *, _skip_cap_check=False, _res
                 return False
             drv.check_shared_memory(info["shared"])
             func = drv.get_function(info["cubin"], info["name"])
-            bx = info["num_warps"] * int(getattr(drv, "warp_size", 64))
+            bx = info["num_warps"] * _drv_warp_size(drv, 64)
             shared = info["shared"]
             n_null_scratch = (1 if info["has_scratch"] else 0) + (1 if info["has_profile_scratch"] else 0)
             entry = (jitfn, func, bx, shared, n_null_scratch)
@@ -4089,7 +4104,7 @@ def _run(jitfn, args, kwargs, grid, *, warmup=False, _bound_arguments=None):
 
     guard_enabled = _guard_enabled()
     launch_coop = bool(info.get("launch_cooperative_grid", False))
-    is_rocm_drv = bool(getattr(drv, "is_rocm", False))
+    is_rocm_drv = _drv_is_rocm(drv)
     # The C path packs the same slots without a ctypes array per launch.  The
     # guard path rewrites pointers and cooperative launch uses a different API.
     fast = None if (guard_enabled or launch_coop or is_rocm_drv) else _fast_launcher()
@@ -4185,7 +4200,7 @@ def _run(jitfn, args, kwargs, grid, *, warmup=False, _bound_arguments=None):
         params = (ctypes.c_void_p * len(cvals))(
             *[ctypes.cast(ctypes.byref(cv), ctypes.c_void_p) for cv in cvals])
 
-    warp_size = int(getattr(drv, "warp_size", 64 if is_rocm_drv else 32))
+    warp_size = _drv_warp_size(drv, 64 if is_rocm_drv else 32)
     block = (info["num_warps"] * warp_size, 1, 1)
     drv.ensure_ctx()
     if requested_stream is not None:

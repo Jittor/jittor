@@ -377,9 +377,11 @@ __global__ __launch_bounds__(256) static void hip_wide_sum_rows_kernel(
         float acc = 0.0f;
         for (uint32_t col = threadIdx.x * N; col < width; col += 256 * N) {
             Pack p = *reinterpret_cast<const Pack*>(src + col);
+            float pack_sum = 0.0f;
             #pragma unroll
             for (int k = 0; k < N; ++k)
-                acc += PreScale ? float(p.value[k]) * scale : float(p.value[k]);
+                pack_sum += PreScale ? float(p.value[k]) * scale : float(p.value[k]);
+            acc += pack_sum;
         }
         acc = wide_red_block_sum(acc);
         if (threadIdx.x == 0) y[row] = O(acc);
@@ -516,6 +518,8 @@ def _wide_last_axis_match(x, axes, mean, keepdim):
                     and tuple(int(d) for d in b.shape) == shape):
                 return ('mul_sum', a, b, out_shape, dt, mean)
     if x.is_finished and x._storage_is_contiguous():
+        if mean and dt == 'float32' and _wide_row_splits(rows, width) > 1:
+            return None
         return ('sum', x, None, out_shape, dt, mean)
     return None
 

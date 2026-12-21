@@ -28,6 +28,26 @@ VarPtr ready_storage_alias(VarHolder* source);
 VarPtr ready_storage_alias_var(Var* original, std::shared_ptr<uint64> alias_version);
 // @pyjt(submit_pending_fetches)
 void submit_pending_fetches();
+VarPtr make_meta_empty_var(vector<int64> shape, NanoString dtype=ns_float32,
+    vector<int64> strides=vector<int64>());
+// @pyjt(meta_empty)
+VarHolder* meta_empty(vector<int64> shape, NanoString dtype=ns_float32,
+    vector<int64> strides=vector<int64>());
+// Metadata-only detached view. Offset is in elements from base's logical
+// origin; the requested physical window must fit inside base's own span.
+// @pyjt(meta_strided_view)
+VarHolder* meta_strided_view(VarHolder* base, vector<int64> shape,
+    vector<int64> strides, int64 offset=0);
+// Metadata-only conversion to meta device. Records a graph-only autograd edge
+// when grad is enabled and `src` requires gradients; otherwise returns a
+// detached leaf so real storage is never pinned.
+// @pyjt(meta_to)
+VarHolder* meta_to(VarHolder* src, NanoString dtype=ns_void,
+    vector<int64> strides=vector<int64>());
+
+// Return the previous setting so nested frontend scopes restore it exactly.
+// @pyjt(_set_meta_construction)
+bool set_meta_construction(bool enabled);
 VarPtr detach(Var* x);
 VarPtr device_copy(Var* x, int device);
 
@@ -321,6 +341,10 @@ struct VarHolder {
      * (see ``location``): a Var migrated to host memory keeps the device it
      * belongs to and goes back to it.
      */
+    // Native read-only state, independent of Python attributes.
+    // @pyjt(__get___is_meta)
+    inline bool is_meta() { return var->is_meta; }
+
     // @pyjt(__get__device_id)
     inline int device_id() { return var->device_id; }
 
@@ -343,6 +367,7 @@ struct VarHolder {
 
     // @pyjt(location)
     inline string location() {
+        if (var->is_meta) return "meta";
         if (var->flag(VarFlags::_is_swapped))
             return "disk";
         if (var->mem_ptr == nullptr)
@@ -756,6 +781,7 @@ public:
 
     // @pyjt(__get___storage_address)
     inline uint64 storage_address() {
+        if (var->is_meta) return 0;
         // Materialize the tensor in its current placement without migrating
         // it merely to observe the first element's address.
         sync(true, false);
