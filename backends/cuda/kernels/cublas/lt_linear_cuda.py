@@ -898,16 +898,33 @@ def _supports_bias_accumulator(x, weight, bias):
             and get_library_ops("cublas") is not None)
 
 
+def _linear_bias_accumulator_body(x, weight, bias):
+    if _jittor_dtype_name(x.dtype) != "bfloat16":
+        x = x.cast("bfloat16")
+    if _jittor_dtype_name(weight.dtype) != "bfloat16":
+        weight = weight.cast("bfloat16")
+    if _jittor_dtype_name(bias.dtype) != "bfloat16":
+        bias = bias.cast("bfloat16")
+    w_contig = weight if weight._storage_is_contiguous() else weight.contiguous()
+    if x.ndim == 2:
+        matrix = x if x._storage_is_contiguous() else x.contiguous()
+        product = get_library_ops("cublas").cublas_matmul(
+            matrix, w_contig, False, True, True)
+    else:
+        shape = x.shape[:-1] + (weight.shape[0],)
+        matrix = (x if x._storage_is_contiguous() else x.contiguous()) if x.ndim >= 2 else x.reshape((1, -1))
+        product = get_library_ops("cublas").cublas_matmul(
+            matrix, w_contig, False, True, True).reshape(shape)
+    return (product + bias.float32()).cast("bfloat16")
+
+
 def _linear_bias_accumulator(x, weight, bias):
     # Preserve BF16 operands and the native GEMM's differentiable backward;
     # only the output accumulator is FP32 until the bias has been added.
-    with jt.flag_scope(amp_reg=0):
-        x, weight, bias = (value.cast("bfloat16") for value in (x, weight, bias))
-        shape = x.shape[:-1] + (weight.shape[0],)
-        matrix = x.contiguous() if x.ndim >= 2 else x.reshape((1, -1))
-        product = get_library_ops("cublas").cublas_matmul(
-            matrix, weight.contiguous(), False, True, True).reshape(shape)
-        return (product + bias.float32()).cast("bfloat16")
+    if jt.flags.amp_reg:
+        with jt.flag_scope(amp_reg=0):
+            return _linear_bias_accumulator_body(x, weight, bias)
+    return _linear_bias_accumulator_body(x, weight, bias)
 
 
 register_kernel("linear_bias_accumulator", "cuda", _linear_bias_accumulator,

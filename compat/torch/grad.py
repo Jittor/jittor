@@ -52,13 +52,17 @@ class _ScopedGenerator(_collections_abc.Generator):
             return self._gen.close()
 
 
+_JT_FLAGS = jt.flags
+
+
 class _GradDecoratorCtx:
     """Mimics torch.no_grad/enable_grad: usable as a context manager, a bare
     decorator (@torch.no_grad), and a called decorator (@torch.no_grad())."""
 
-    def __init__(self, scope_factory, func=None):
+    def __init__(self, scope_factory, func=None, _no_grad_target=None):
         self._scope_factory = scope_factory
         self._func = func if callable(func) else None
+        self._no_grad_target = _no_grad_target
         self._scope_stacks = _threading.local()
 
     def _wrap_func(self, func):
@@ -68,6 +72,20 @@ class _GradDecoratorCtx:
             def gen_wrapped(*a, **k):
                 return _ScopedGenerator(func(*a, **k), scope_factory)
             return gen_wrapped
+        target = self._no_grad_target
+        if target is not None:
+            jt_flags = _JT_FLAGS
+            @_functools.wraps(func)
+            def fast_wrapped(*a, **k):
+                prev = jt_flags.no_grad
+                if prev != target:
+                    jt_flags.no_grad = target
+                try:
+                    return func(*a, **k)
+                finally:
+                    if jt_flags.no_grad != prev:
+                        jt_flags.no_grad = prev
+            return fast_wrapped
         @_functools.wraps(func)
         def wrapped(*a, **k):
             with self._scope_factory():
@@ -82,6 +100,17 @@ class _GradDecoratorCtx:
         if self._func is not None:
             if _inspect.isgeneratorfunction(self._func):
                 return self._wrap_func(self._func)(*args, **kwargs)
+            target = self._no_grad_target
+            if target is not None:
+                jt_flags = _JT_FLAGS
+                prev = jt_flags.no_grad
+                if prev != target:
+                    jt_flags.no_grad = target
+                try:
+                    return self._func(*args, **kwargs)
+                finally:
+                    if jt_flags.no_grad != prev:
+                        jt_flags.no_grad = prev
             with self._scope_factory():
                 return self._func(*args, **kwargs)
         raise TypeError("no_grad/enable_grad misuse")
@@ -100,6 +129,18 @@ class _GradDecoratorCtx:
         return _types.MethodType(self, obj)
 
     def __enter__(self):
+        target = self._no_grad_target
+        if target is not None:
+            jt_flags = _JT_FLAGS
+            prev = jt_flags.no_grad
+            scopes = getattr(self._scope_stacks, "items", None)
+            if scopes is None:
+                scopes = []
+                self._scope_stacks.items = scopes
+            scopes.append(prev)
+            if prev != target:
+                jt_flags.no_grad = target
+            return None
         scopes = getattr(self._scope_stacks, "items", None)
         if scopes is None:
             scopes = []
@@ -115,6 +156,11 @@ class _GradDecoratorCtx:
     def __exit__(self, *exc):
         scopes = getattr(self._scope_stacks, "items", None)
         if not scopes:
+            return False
+        if self._no_grad_target is not None:
+            prev = scopes.pop()
+            if _JT_FLAGS.no_grad != prev:
+                _JT_FLAGS.no_grad = prev
             return False
         return scopes.pop().__exit__(*exc)
 

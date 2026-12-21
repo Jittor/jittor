@@ -861,12 +861,35 @@ def _copy_(self, other, non_blocking=False):
     return _ip(self, src, preserve_storage=True)
 
 
+_STREAM_TYPE = None
+
+
 def _record_stream(self, stream):
-    from ..cuda.api import _Stream
-    if not isinstance(stream, _Stream):
+    global _STREAM_TYPE
+    stream_type = _STREAM_TYPE
+    if stream_type is None:
+        from ..cuda.api import _Stream as stream_type
+        _STREAM_TYPE = stream_type
+    if not isinstance(stream, stream_type):
         raise TypeError("record_stream expects a torch.cuda.Stream")
-    if self.device.type == "cuda":
-        if stream.device.index != self.device.index:
+    d = getattr(self, "__dict__", None)
+    if d and d.get("_jittor_torch_meta"):
+        return None
+    pb = self.placement_backend
+    if pb == 1:
+        is_cuda = True
+        dev_idx = int(self.device_id)
+    elif pb >= 0:
+        return None
+    else:
+        dev = _device(self)
+        if dev.type != "cuda":
+            return None
+        is_cuda = True
+        dev_idx = dev.index
+    if is_cuda:
+        s_idx = stream._device_index()
+        if s_idx != dev_idx:
             raise RuntimeError("record_stream stream and tensor devices differ")
         # All Jittor compute kernels execute FIFO on the native compute stream.
         # For a non-default user stream, record a GPU-side event dependency so
@@ -875,7 +898,7 @@ def _record_stream(self, stream):
         handle = int(getattr(stream, "cuda_stream", 0) or 0)
         if handle:
             if _CUDA_COMPUTE_WAIT_USER_STREAM is not None:
-                _CUDA_COMPUTE_WAIT_USER_STREAM(stream._device_index(), handle)
+                _CUDA_COMPUTE_WAIT_USER_STREAM(s_idx, handle)
             else:
                 _owner.jt.sync_all(True)
     return None
@@ -1256,17 +1279,55 @@ def _invert(self):
     return _owner.jt.logical_not(self) if _jittor_dtype_name(self.dtype) == "bool" else (-self - 1)
 
 
+_DEVICE_SINGLETON_CLS = None
+_DEVICE_CPU = None
+_DEVICE_META = None
+_DEVICE_INDEXED = {}
+
+
+def _clear_device_singletons():
+    global _DEVICE_SINGLETON_CLS, _DEVICE_CPU, _DEVICE_META
+    _DEVICE_SINGLETON_CLS = None
+    _DEVICE_CPU = None
+    _DEVICE_META = None
+    _DEVICE_INDEXED.clear()
+
+
+def _cached_device(kind, index=None):
+    global _DEVICE_SINGLETON_CLS, _DEVICE_CPU, _DEVICE_META
+    dev_cls = _owner.device
+    if _DEVICE_SINGLETON_CLS is not dev_cls:
+        _DEVICE_SINGLETON_CLS = dev_cls
+        _DEVICE_CPU = dev_cls("cpu")
+        _DEVICE_META = dev_cls("meta")
+        _DEVICE_INDEXED.clear()
+    if index is None:
+        if kind == "cpu":
+            return _DEVICE_CPU
+        if kind == "meta":
+            return _DEVICE_META
+        return dev_cls(kind)
+    key = (kind, index)
+    res = _DEVICE_INDEXED.get(key)
+    if res is None:
+        res = dev_cls(kind, index)
+        _DEVICE_INDEXED[key] = res
+    return res
+
+
 def _device(self):
     # A Var built through a factory's `device="meta"` argument keeps its mark:
     # torch's meta is a real device the tensor reports forever, not just a
     # context the `with torch.device("meta")` stack below emulates.
-    if getattr(self, "_jittor_torch_meta", False):
-        return _owner.device("meta")
-    if self.placement_backend >= 0:
-        if self.placement_backend == 0:
-            return _owner.device("cpu")
-        name = "npu" if self.placement_backend == 2 else "cuda"
-        return _owner.device(name, int(self.device_id))
+    d = getattr(self, "__dict__", None)
+    if d and d.get("_jittor_torch_meta"):
+        return _cached_device("meta")
+    pb = self.placement_backend
+    if pb >= 0:
+        if pb == 0:
+            return _cached_device("cpu")
+        name = "npu" if pb == 2 else "cuda"
+        return _cached_device(name, int(self.device_id))
     # Inside a `with torch.device("meta")` block (transformers'
     # from_pretrained), report "meta" so its meta-context detection
     # fires and eager weight init is skipped. See device.__enter__.
@@ -1279,12 +1340,12 @@ def _device(self):
     # CUDA is on and the Var is genuinely device-resident.
     if (_owner.jt.flags.use_cuda or getattr(_owner.jt.compiler, "has_acl", 0)):
         if _owner._var_is_cpu_resident(self):
-            return _owner.device("cpu")
+            return _cached_device("cpu")
         # The index is the Var's own, not a hardcoded 0: every Var carries
         # the device it lives on.
         idx = getattr(self, "device_id", 0)
-        return _owner.device("cuda", int(idx) if idx is not None and idx >= 0 else 0)
-    return _owner.device("cpu")
+        return _cached_device("cuda", int(idx) if idx is not None and idx >= 0 else 0)
+    return _cached_device("cpu")
 
 
 def _var_get_device(self):

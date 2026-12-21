@@ -229,6 +229,25 @@ void cuda_user_stream_wait_event(int stream_device, uint64 stream_handle, int ev
         BackendStream{{ops.id, stream_device}, reinterpret_cast<void*>(stream_handle)},
         BackendEvent{{ops.id, event_device}, reinterpret_cast<void*>(event_handle)});
 }
+bool cuda_user_stream_wait_stream(int dst_device, uint64 dst_handle, int src_device, uint64 src_handle) {
+    if (dst_device < 0 || dst_device >= kMaxUserStreamDevices
+            || src_device < 0 || src_device >= kMaxUserStreamDevices)
+        return false;
+    if (dst_device == src_device && dst_handle == src_handle)
+        return true;
+    if (graph_capture_active())
+        return false;
+    const auto& ops = backend_ops(accelerator_backend_id());
+    if (!ops.event_record || !ops.stream_wait_event)
+        return false;
+    std::lock_guard<std::mutex> lock(user_stream_relay_mutex);
+    auto& relay = ensure_user_stream_relay(ops, src_device);
+    BackendStream src_s{{ops.id, src_device}, reinterpret_cast<void*>(src_handle)};
+    BackendStream dst_s{{ops.id, dst_device}, reinterpret_cast<void*>(dst_handle)};
+    ops.event_record(relay.in_event, src_s);
+    ops.stream_wait_event(dst_s, relay.in_event);
+    return true;
+}
 uint64 cuda_user_event_create(int device, bool enable_timing) {
     const auto& ops = backend_ops(accelerator_backend_id());
     return reinterpret_cast<uint64>(ops.event_create(device, enable_timing));

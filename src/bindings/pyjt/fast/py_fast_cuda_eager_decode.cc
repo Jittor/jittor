@@ -1042,7 +1042,10 @@ static inline int float_dtype_id(NanoString dt) {
 static inline bool var_holder_is_detached_or_no_grad(VarHolder* h, bool allow_disabled = true) {
     if (runtime_flag_no_grad()) return true;
     auto non_trainable = [allow_disabled](Var* v) {
-        return v && (v->is_stop_grad() || (allow_disabled && v->flag(VarFlags::_requires_grad_disabled)));
+        if (!v) return false;
+        if (allow_disabled && v->autograd_alias && v->autograd_alias->inherit_requires_grad)
+            v->refresh_alias_requires_grad();
+        return v->is_stop_grad() || (allow_disabled && v->flag(VarFlags::_requires_grad_disabled));
     };
     if (!h || !non_trainable(h->var)) return false;
     if (h->view && h->view->base && h->view->base->var && !non_trainable(h->view->base->var))
@@ -1815,7 +1818,9 @@ static bool try_cpu_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj) {
 bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj, bool non_blocking) {
 #if (defined(IS_CUDA) && !defined(IS_COREX)) || defined(IS_ACL)
     const BackendId accel_backend = accelerator_backend_id();
-    if (!is_plain_frontend_var(src_obj) || has_blocking_torch_wrapper_state(src_obj)) return false;
+    if (!is_plain_frontend_var(src_obj)
+            || has_blocking_torch_wrapper_state(src_obj, accel_backend == BackendId::Cuda))
+        return false;
     auto* src_holder = GET_RAW_PTR(VarHolder, src_obj);
     if (!var_holder_is_detached_or_no_grad(src_holder)) return false;
     if (!keep_graph && !graph_capture_active() && !state_capture_active()
@@ -2034,7 +2039,7 @@ bool cuda_fast_inplace_arith_impl(
     }
 
     // Case 2: Same-shape, same-dtype contiguous finished CUDA tensor operand
-    if (is_plain_frontend_var(other_obj) && !has_blocking_torch_wrapper_state(other_obj)) {
+    if (is_plain_frontend_var(other_obj) && !has_blocking_torch_wrapper_state(other_obj, true)) {
         auto* src_holder = GET_RAW_PTR(VarHolder, other_obj);
         Var* src = src_holder->var;
         if (!no_grad_now && (src_holder->get_requires_grad() || !src->is_stop_grad()))
@@ -2225,7 +2230,7 @@ bool is_pinned_host_var(PyObject* var_obj) {
 bool cuda_fast_inplace_add(PyObject* dst_obj, PyObject* src_obj, double alpha) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
     if (!compat_fast_detail::f64_fits_f32(alpha)) return false;
-    if (!is_plain_frontend_var(src_obj) || has_blocking_torch_wrapper_state(src_obj)) return false;
+    if (!is_plain_frontend_var(src_obj) || has_blocking_torch_wrapper_state(src_obj, true)) return false;
     auto* src_holder = GET_RAW_PTR(VarHolder, src_obj);
     if (!compat_fast_detail::var_holder_is_detached_or_no_grad(src_holder)) return false;
     compat_fast_detail::MutableCudaDst dst;
@@ -2288,7 +2293,7 @@ bool cuda_fast_inplace_add(PyObject* dst_obj, PyObject* src_obj, double alpha) {
 
 bool cuda_fast_inplace_mul_scalar(PyObject* dst_obj, PyObject* scale_obj) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (is_plain_frontend_var(dst_obj) && !has_blocking_torch_wrapper_state(dst_obj)) {
+    if (is_plain_frontend_var(dst_obj) && !has_blocking_torch_wrapper_state(dst_obj, true)) {
         auto* dh = GET_RAW_PTR(VarHolder, dst_obj);
         if (dh && dh->var && !dh->var->is_finished() && !dh->var->share_src
                 && dh->var->_outputs.empty() && dh->var->num > 0
@@ -2366,7 +2371,7 @@ bool cuda_fast_inplace_div_scalar(PyObject* dst_obj, PyObject* divisor_obj) {
     double divisor = PyFloat_AsDouble(divisor_obj);
     if (PyErr_Occurred()) { PyErr_Clear(); return false; }
     if (!compat_fast_detail::f64_fits_f32(divisor)) return false;
-    if (is_plain_frontend_var(dst_obj) && !has_blocking_torch_wrapper_state(dst_obj)) {
+    if (is_plain_frontend_var(dst_obj) && !has_blocking_torch_wrapper_state(dst_obj, true)) {
         auto* dh = GET_RAW_PTR(VarHolder, dst_obj);
         if (dh && dh->var && !dh->var->is_finished() && !dh->var->share_src
                 && dh->var->_outputs.empty() && dh->var->num > 0
@@ -2400,10 +2405,10 @@ PyObject* cuda_fast_narrow(PyObject* self_obj, int64 dim, int64 start, int64 len
             || async_exec_inflight.load(std::memory_order_acquire) != 0
             || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
             || !is_plain_frontend_var(self_obj)
-            || has_blocking_torch_wrapper_state(self_obj))
+            || has_blocking_torch_wrapper_state(self_obj, true))
         return none();
     auto* self_holder = GET_RAW_PTR(VarHolder, self_obj);
-    if (!compat_fast_detail::var_holder_is_detached_or_no_grad(self_holder, false))
+    if (!var_holder_is_non_trainable_for_view(self_holder))
         return none();
     Var* src = self_holder->var;
     const int nd = src->shape.size();
@@ -2459,11 +2464,22 @@ PyObject* cuda_fast_narrow(PyObject* self_obj, int64 dim, int64 start, int64 len
     vp->device_id = src->device_id;
     vp->set_storage_version(src->storage_version_token());
     share_group_link(src, vp.ptr);
+    PyTensorFrontendScope frontend_scope(self_obj, nullptr, 0, false);
     vp->set_flag(VarFlags::_stop_fuse, 1);
-    vp->set_stop_grad();
+    if (autograd_policy.stop_outputs_when_inputs_stopped
+            && (vp->dtype().is_float() || vp->dtype().is_complex())) {
+        vp->flags.set(NodeFlags::_stop_grad, 0);
+    } else {
+        vp->set_stop_grad();
+    }
     vp->finish_pending_liveness();
 
-    PyObjHolder result(make_py_var_typed(Py_TYPE(self_obj), std::move(vp), false));
+    PyTypeObject* wrap_type = Py_TYPE(self_obj);
+    if (eager_param_type && wrap_type == reinterpret_cast<PyTypeObject*>(eager_param_type)
+            && eager_tensor_type) {
+        wrap_type = reinterpret_cast<PyTypeObject*>(eager_tensor_type);
+    }
+    PyObjHolder result(make_py_var_typed(wrap_type, std::move(vp), false));
     if (!result.obj) return nullptr;
     auto* out_holder = GET_RAW_PTR(VarHolder, result.obj);
     out_holder->attach_view(

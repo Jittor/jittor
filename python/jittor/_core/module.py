@@ -707,6 +707,33 @@ class Module:
         '''
         d = self.__dict__
         param_override = d.get("_torch_parameter_mapping_override")
+        buffer_names = d.get("_buffer_names")
+        non_persistent = d.get("_non_persistent_buffer_names")
+        non_parameters = d.get("_non_parameter_names")
+        if (param_override is None and not buffer_names
+                and not non_persistent and not non_parameters
+                and type(self)._var_attrs is Module._var_attrs):
+            names = d.get("_jt_var_names")
+            if names is None:
+                names = self._cached_var_names()
+            if not names:
+                return ()
+            out = []
+            for key in names:
+                var = d.get(key)
+                if var is not None and isinstance(var, Var):
+                    attrs = var.__dict__
+                    if not attrs:
+                        out.append((key, var, _ROLE_PARAMETER))
+                    elif attrs.get("is_buffer") is True:
+                        out.append((key, var,
+                                    _ROLE_NON_PERSISTENT_BUFFER if attrs.get("persistent") is False
+                                    else _ROLE_BUFFER))
+                    elif attrs.get("persistent") is False:
+                        out.append((key, var, _ROLE_NON_PERSISTENT_BUFFER))
+                    else:
+                        out.append((key, var, _ROLE_PARAMETER))
+            return out
         if type(self)._var_attrs is Module._var_attrs:
             names = self._cached_var_names()
             if not names and param_override is None:
@@ -716,9 +743,12 @@ class Module:
             var_pairs = self._var_attrs()
             if not var_pairs and param_override is None:
                 return ()
-        buffer_names = d.get("_buffer_names", ())
-        non_persistent = d.get("_non_persistent_buffer_names", ())
-        non_parameters = d.get("_non_parameter_names", ())
+        if not buffer_names:
+            buffer_names = ()
+        if not non_persistent:
+            non_persistent = ()
+        if not non_parameters:
+            non_parameters = ()
         # A second attribute pointing at a Var that register_buffer() already named
         # is an ALIAS of that buffer -- not a second buffer, and not a parameter.
         # torch has no such case at all: only the _buffers entry counts there.

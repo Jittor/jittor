@@ -91,13 +91,64 @@ namespace {
 // those three operators through a `result_type`, two dtype promotions and
 // three install-context lookups, 21 us a call; every diffusers ResnetBlock2D
 // ends in one (`/ self.output_scale_factor`), 45 a DDPM UNet forward.
-PyObject* scalar_division(PyObject* self, PyObject* other, NanoString own) {
+PyObject* scalar_division(PyObject* self, PyObject* other, NanoString own, bool reflected = false) {
     PyTensorFrontendScope scope(self, nullptr, 0, false);
-    Var* x = GET_RAW_PTR(VarHolder, self)->var;
+    auto* holder = GET_RAW_PTR(VarHolder, self);
+    Var* x = holder->var;
     TensorPlacementScope placement_scope(
         x->placement.explicit_backend ? x->placement : current_tensor_placement());
     PyObject* out;
-    if (own == ns_float64) {
+    if (reflected) {
+        double value = PyFloat_AS_DOUBLE(other);
+        if (own == ns_float64) {
+            double one_val = 1.0;
+            PyObjHolder one(wrap_like(self, new VarHolder(make_array(
+                (const void*)&one_val, {}, ns_float64))));
+            if (!one.obj) return nullptr;
+            GET_RAW_PTR(VarHolder, one.obj)->stop_grad();
+            PyObjHolder inv(binary_slots[B_TRUEDIV](one.obj, self));
+            if (!inv.obj || inv.obj == Py_NotImplemented || !is_var(inv.obj))
+                return inv.release();
+            if (value == 1.0) {
+                out = inv.release();
+            } else {
+                PyObjHolder b(wrap_like(self, new VarHolder(make_array(
+                    (const void*)&value, {}, ns_float64))));
+                if (!b.obj) return nullptr;
+                GET_RAW_PTR(VarHolder, b.obj)->stop_grad();
+                out = binary_slots[B_MUL](b.obj, inv.obj);
+            }
+        } else if (own == ns_float32) {
+            float narrow = static_cast<float>(value);
+            float one_val = 1.0f;
+            PyObjHolder one(wrap_like(self, new VarHolder(make_array(
+                (const void*)&one_val, {}, ns_float32))));
+            if (!one.obj) return nullptr;
+            GET_RAW_PTR(VarHolder, one.obj)->stop_grad();
+            PyObjHolder inv(binary_slots[B_TRUEDIV](one.obj, self));
+            if (!inv.obj || inv.obj == Py_NotImplemented || !is_var(inv.obj))
+                return inv.release();
+            if (narrow == 1.0f) {
+                out = inv.release();
+            } else {
+                PyObjHolder b(wrap_like(self, new VarHolder(make_array(
+                    (const void*)&narrow, {}, ns_float32))));
+                if (!b.obj) return nullptr;
+                GET_RAW_PTR(VarHolder, b.obj)->stop_grad();
+                out = binary_slots[B_MUL](b.obj, inv.obj);
+            }
+        } else {
+            // Half/BF16 reflected division computes in float32 without reciprocal split.
+            float narrow = static_cast<float>(value);
+            PyObjHolder a(wrap_like(self, new VarHolder(make_unary(holder->grad_input(), ns_float32))));
+            if (!a.obj) return nullptr;
+            PyObjHolder b(wrap_like(self, new VarHolder(make_array(
+                (const void*)&narrow, {}, ns_float32))));
+            if (!b.obj) return nullptr;
+            GET_RAW_PTR(VarHolder, b.obj)->stop_grad();
+            out = binary_slots[B_TRUEDIV](b.obj, a.obj);
+        }
+    } else if (own == ns_float64) {
         out = binary_slots[B_TRUEDIV](self, other);
     } else {
         // float32 divides in float32: that is what torch does with a Python
@@ -112,7 +163,7 @@ PyObject* scalar_division(PyObject* self, PyObject* other, NanoString own) {
         PyObjHolder a;
         PyObject* left = self;
         if (widen) {
-            a.assign(wrap_like(self, new VarHolder(make_unary(x, ns_float32))));
+            a.assign(wrap_like(self, new VarHolder(make_unary(holder->grad_input(), ns_float32))));
             left = a.obj;
         }
         PyObjHolder b(wrap_like(self, new VarHolder(make_array(
@@ -123,10 +174,10 @@ PyObject* scalar_division(PyObject* self, PyObject* other, NanoString own) {
         out = binary_slots[B_TRUEDIV](left, b.obj);
     }
     if (!out || out == Py_NotImplemented || !is_var(out)) return out;
-    Var* result = GET_RAW_PTR(VarHolder, out)->var;
-    if (result->dtype() != own) {
+    auto* res_holder = GET_RAW_PTR(VarHolder, out);
+    if (res_holder->var->dtype() != own) {
         PyObjHolder uncast(out);
-        out = wrap_like(self, new VarHolder(make_unary(result, own)));
+        out = wrap_like(self, new VarHolder(make_unary(res_holder->grad_input(), own)));
     }
     return mark_like(out, self, other);
 }
@@ -374,13 +425,15 @@ PyObject* fast_binary(PyObject* self, PyObject* other, int code) {
             }
         }
     } else if (division) {
-        // A float divisor of a floating tensor, built as `_true_division`
-        // builds it; anything else -- an int, a reflected division -- stays
-        // there. Non-float64 uses float32 opmath and is safe on ACL as well.
-        if (code != B_TRUEDIV || (!widen_division && own == ns_float64)
-                || !PyFloat_CheckExact(other) || !is_floating(own))
+        // A float scalar division with a floating tensor, built with the same
+        // opmath rules as `_true_division`. Non-float64 uses float32 opmath.
+        if ((code != B_TRUEDIV && code != B_RTRUEDIV)
+                || (!widen_division && own == ns_float64)
+                || !PyFloat_CheckExact(other) || !is_floating(own)
+                || !binary_slots[B_TRUEDIV]
+                || (code == B_RTRUEDIV && !binary_slots[B_MUL]))
             return none();
-        return scalar_division(self, other, own);
+        return scalar_division(self, other, own, code == B_RTRUEDIV);
     } else if (PyFloat_CheckExact(other)) {
         if (is_mod || !is_floating(own)) return none();
         scalar = true;
@@ -1561,14 +1614,12 @@ namespace {
 PyObject* storage_view(PyObject* self, const NanoVector& shape) {
     auto* holder = GET_RAW_PTR(VarHolder, self);
     Var* src = holder->var;
-    const bool detached_or_ng = runtime_flag_no_grad()
-        || (src->is_stop_grad()
-            && (!holder->view || !holder->view->base || !holder->view->base->var
-                || holder->view->base->var->is_stop_grad()));
+    const bool allow_phys_data = src->allocator && src->allocator->is_cuda();
+    const bool detached_or_ng = var_holder_is_non_trainable_for_view(holder);
     if (detached_or_ng && !keep_graph && !graph_capture_active() && !state_capture_active()
             && async_exec_inflight.load(std::memory_order_acquire) == 0
             && is_plain_frontend_var(self)
-            && !has_blocking_torch_wrapper_state(self)
+            && !has_blocking_torch_wrapper_state(self, allow_phys_data)
             && src->mem_ptr && src->is_finished() && src->allocator
             && src->is_contiguous() && src->num > 0
             && !src->flag(VarFlags::_kept) && !src->flag(VarFlags::_execution_failed)) {
@@ -1656,6 +1707,7 @@ PyObject* storage_view(PyObject* self, const NanoVector& shape) {
             }
         }
     }
+    if (has_blocking_torch_wrapper_state(self, false)) return nullptr;
     PyTensorFrontendScope scope(self, nullptr, 0, false);
     unique_ptr<VarHolder> out(new VarHolder(make_reshape(holder->grad_input(), shape)));
     out->set_storage_view_of(holder, false);
@@ -1665,33 +1717,51 @@ PyObject* storage_view(PyObject* self, const NanoVector& shape) {
 
 PyObject* fast_view(PyObject* self, PyObject* shape) {
     if (!is_var(self) || !PyTuple_Check(shape)) return none();
-    PyObject* items = shape;
-    if (PyTuple_GET_SIZE(shape) == 1) {
-        PyObject* first = PyTuple_GET_ITEM(shape, 0);
-        // torch.Size is a tuple subclass. Its ordinary tuple iterator has
-        // the same integer-shape contract; a user-defined iterator keeps the
-        // established Python normalization path and its observable effects.
-        if (PyTuple_CheckExact(first) || PyList_CheckExact(first)
-                || (PyTuple_Check(first) && Py_TYPE(first)->tp_iter == PyTuple_Type.tp_iter))
-            items = first;
-    }
-    PyObjHolder seq(PySequence_Fast(items, "shape"));
-    if (!seq.obj) return nullptr;
-    Py_ssize_t n = PySequence_Fast_GET_SIZE(seq.obj);
-    if (n == 0 || n > 10) return none();
-    PyObject** values = PySequence_Fast_ITEMS(seq.obj);
     NanoVector target;
     int inferred = 0;
-    for (Py_ssize_t i = 0; i < n; i++) {
-        int64 size;
-        if (!exact_int(values[i], size)) { PyErr_Clear(); return none(); }
-        if (size < -1) return none();
-        if (size == -1 && inferred++) return none();
-        target.push_back(size);
+    if (PyTuple_GET_SIZE(shape) == 1 && Py_TYPE(PyTuple_GET_ITEM(shape, 0)) == &PyjtNanoVector) {
+        const NanoVector& nv = *GET_RAW_PTR(NanoVector, PyTuple_GET_ITEM(shape, 0));
+        if (nv.size() == 0 || nv.size() > 10) return none();
+        for (int i = 0; i < nv.size(); ++i) {
+            int64 size = nv[i];
+            if (size < -1) return none();
+            if (size == -1 && inferred++) return none();
+            target.push_back(size);
+        }
+    } else {
+        PyObject* items = shape;
+        if (PyTuple_GET_SIZE(shape) == 1) {
+            PyObject* first = PyTuple_GET_ITEM(shape, 0);
+            // torch.Size is a tuple subclass. Its ordinary tuple iterator has
+            // the same integer-shape contract; a user-defined iterator keeps the
+            // established Python normalization path and its observable effects.
+            if (PyTuple_CheckExact(first) || PyList_CheckExact(first)
+                    || (PyTuple_Check(first) && Py_TYPE(first)->tp_iter == PyTuple_Type.tp_iter))
+                items = first;
+        }
+        PyObjHolder seq(PySequence_Fast(items, "shape"));
+        if (!seq.obj) return nullptr;
+        Py_ssize_t n = PySequence_Fast_GET_SIZE(seq.obj);
+        if (n == 0 || n > 10) return none();
+        PyObject** values = PySequence_Fast_ITEMS(seq.obj);
+        for (Py_ssize_t i = 0; i < n; i++) {
+            int64 size;
+            if (!exact_int(values[i], size)) { PyErr_Clear(); return none(); }
+            if (size < -1) return none();
+            if (size == -1 && inferred++) return none();
+            target.push_back(size);
+        }
     }
     Var* var = GET_RAW_PTR(VarHolder, self)->var;
     if (!var->is_contiguous()) return none();
-    return storage_view(self, target);
+    const bool allow_phys_data = var->allocator && var->allocator->is_cuda();
+    if (has_blocking_torch_wrapper_state(self, allow_phys_data)) return none();
+    PyObject* res = storage_view(self, target);
+    if (!res) {
+        if (PyErr_Occurred()) return nullptr;
+        return none();
+    }
+    return res;
 }
 
 bool try_ordered_unaliased_inplace(PyObject* self, PyObject* value) {
@@ -1921,13 +1991,20 @@ PyObject* fast_unsqueeze(PyObject* self, int64 dim) {
     int ndim = var->shape.size();
     if (dim < 0) dim += ndim + 1;
     if (dim < 0 || dim > ndim || ndim >= 10 || !var->is_contiguous()) return none();
+    const bool allow_phys_data = var->allocator && var->allocator->is_cuda();
+    if (has_blocking_torch_wrapper_state(self, allow_phys_data)) return none();
     NanoVector target;
     for (int i = 0; i < ndim; i++) {
         if (i == dim) target.push_back(1);
         target.push_back(var->shape[i]);
     }
     if (dim == ndim) target.push_back(1);
-    return storage_view(self, target);
+    PyObject* res = storage_view(self, target);
+    if (!res) {
+        if (PyErr_Occurred()) return nullptr;
+        return none();
+    }
+    return res;
 }
 
 namespace {
@@ -2141,28 +2218,39 @@ inline bool is_plain_frontend_obj(PyObject* obj, PyObject* tensor_type, PyObject
 
 PyObject* fast_view_from_vec(PyObject* self, PyObject* const* args, Py_ssize_t n) {
     if (!is_var(self) || n <= 0) return nullptr;
-    PyObject* const* items = args;
-    Py_ssize_t count = n;
-    PyObjHolder seq_hold;
-    if (n == 1) {
-        PyObject* first = args[0];
-        if (PyTuple_CheckExact(first) || PyList_CheckExact(first)
-                || (PyTuple_Check(first) && Py_TYPE(first)->tp_iter == PyTuple_Type.tp_iter)) {
-            seq_hold.assign(PySequence_Fast(first, "shape"));
-            if (!seq_hold.obj) { PyErr_Clear(); return nullptr; }
-            items = PySequence_Fast_ITEMS(seq_hold.obj);
-            count = PySequence_Fast_GET_SIZE(seq_hold.obj);
-        }
-    }
-    if (count <= 0 || count > 10) return nullptr;
     NanoVector target;
     int inferred = 0;
-    for (Py_ssize_t i = 0; i < count; ++i) {
-        int64 size;
-        if (!exact_int(items[i], size)) { PyErr_Clear(); return nullptr; }
-        if (size < -1) return nullptr;
-        if (size == -1 && inferred++) return nullptr;
-        target.push_back(size);
+    if (n == 1 && Py_TYPE(args[0]) == &PyjtNanoVector) {
+        const NanoVector& nv = *GET_RAW_PTR(NanoVector, args[0]);
+        if (nv.size() <= 0 || nv.size() > 10) return nullptr;
+        for (int i = 0; i < nv.size(); ++i) {
+            int64 size = nv[i];
+            if (size < -1) return nullptr;
+            if (size == -1 && inferred++) return nullptr;
+            target.push_back(size);
+        }
+    } else {
+        PyObject* const* items = args;
+        Py_ssize_t count = n;
+        PyObjHolder seq_hold;
+        if (n == 1) {
+            PyObject* first = args[0];
+            if (PyTuple_CheckExact(first) || PyList_CheckExact(first)
+                    || (PyTuple_Check(first) && Py_TYPE(first)->tp_iter == PyTuple_Type.tp_iter)) {
+                seq_hold.assign(PySequence_Fast(first, "shape"));
+                if (!seq_hold.obj) { PyErr_Clear(); return nullptr; }
+                items = PySequence_Fast_ITEMS(seq_hold.obj);
+                count = PySequence_Fast_GET_SIZE(seq_hold.obj);
+            }
+        }
+        if (count <= 0 || count > 10) return nullptr;
+        for (Py_ssize_t i = 0; i < count; ++i) {
+            int64 size;
+            if (!exact_int(items[i], size)) { PyErr_Clear(); return nullptr; }
+            if (size < -1) return nullptr;
+            if (size == -1 && inferred++) return nullptr;
+            target.push_back(size);
+        }
     }
     Var* var = GET_RAW_PTR(VarHolder, self)->var;
     if (!var->is_contiguous()) return nullptr;
@@ -2181,7 +2269,8 @@ PyObject* fast_view_from_vec(PyObject* self, PyObject* const* args, Py_ssize_t n
     } else if (known != num) {
         return nullptr;
     }
-    if (has_blocking_torch_wrapper_state(self)) return nullptr;
+    const bool allow_phys_data = var->allocator && var->allocator->is_cuda();
+    if (has_blocking_torch_wrapper_state(self, allow_phys_data)) return nullptr;
     return storage_view(self, target);
 }
 

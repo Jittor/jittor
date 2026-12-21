@@ -378,8 +378,27 @@ def _cuda_target():
     return get_install_context(jt).target_namespace
 
 
+from ...context import InstallContext as _InstallContext
+_CUDA_CONTEXT_ATTR = _InstallContext.CONTEXT_ATTR
+_CUDA_RT_CACHE = (None, None, None)
+
+
+def _clear_cuda_runtime_cache():
+    global _CUDA_RT_CACHE
+    _CUDA_RT_CACHE = (None, None, None)
+
+
 def _cuda_runtime():
-    return get_install_context(jt).state["cuda_runtime"]
+    global _CUDA_RT_CACHE
+    target, ctx, rt = _CUDA_RT_CACHE
+    if target is not None and target.__dict__.get(_CUDA_CONTEXT_ATTR) is ctx:
+        return rt
+    ctx = get_install_context(jt)
+    rt = ctx.state["cuda_runtime"]
+    target = ctx.target_namespace
+    if target.__dict__.get(_CUDA_CONTEXT_ATTR) is ctx:
+        _CUDA_RT_CACHE = (target, ctx, rt)
+    return rt
 
 
 class CudaRuntimeState:
@@ -629,7 +648,13 @@ def _has_native_cuda_device(index):
         return False
 
 
+_HAS_PENDING_GRAPH = getattr(jt.core, "_has_pending_graph", None)
+_CUDA_USER_STREAM_WAIT_STREAM = getattr(jt.core, "_cuda_user_stream_wait_stream", None)
+
+
 def _flush_lazy_ops_async():
+    if _HAS_PENDING_GRAPH is not None and not _HAS_PENDING_GRAPH():
+        return
     try:
         jt.sync_all(False)
     except EXPECTED as exc:
@@ -706,10 +731,16 @@ class _Stream:
             return None
         if not isinstance(stream, _Stream):
             raise TypeError("wait_stream expects a torch.cuda.Stream")
-        if stream is self or (
-                stream._device_index() == self._device_index()
-                and int(stream.cuda_stream) == int(self.cuda_stream)):
+        dst_dev = self._device_index()
+        src_dev = stream._device_index()
+        dst_handle = int(self.cuda_stream)
+        src_handle = int(stream.cuda_stream)
+        if stream is self or (src_dev == dst_dev and src_handle == dst_handle):
             return None
+        if _CUDA_USER_STREAM_WAIT_STREAM is not None and _has_native_cuda_device(src_dev) and _has_native_cuda_device(dst_dev):
+            _flush_lazy_ops_async()
+            if _CUDA_USER_STREAM_WAIT_STREAM(dst_dev, dst_handle, src_dev, src_handle):
+                return None
         self.wait_event(stream.record_event(), _flush=False)
         return None
 
@@ -925,10 +956,18 @@ def _thread_stream_map():
 
 def _current_stream(device=None, *a, **k):
     index = _cuda_device_index(device)
-    current = _thread_stream_map().get(index)
-    if current is not None:
-        return current
-    return _device_stream(index, "device_default_streams")
+    rt = _cuda_runtime()
+    by_device = getattr(rt.stream_state, "by_device", None)
+    if by_device is not None:
+        current = by_device.get(index)
+        if current is not None:
+            return current
+    table = rt.device_default_streams
+    stream = table.get(index)
+    if stream is None:
+        stream = _Stream(device=index, _is_default=True)
+        table[index] = stream
+    return stream
 
 
 def _set_stream(stream):

@@ -486,6 +486,25 @@ def split(d, split_size, dim=0):
     slice_kernel = select_kernel("misc.split_slice", d)
     if (slice_kernel is _split_slice and isinstance(d, Var)
             and type(d).__getattribute__ is Var.__getattribute__ and type(d).getitem is var_getitem):
+        if (dim == 0 and isinstance(split_size, (list, tuple)) and len(split_size) > 0
+                and all(isinstance(i, int) and not isinstance(i, bool) and i > 0 for i in split_size)):
+            d_dict = getattr(d, "__dict__", None)
+            if not (d_dict and "getitem" in d_dict):
+                from jittor._runtime.dispatch import _is_registered
+                if not _is_registered("tensor.getitem"):
+                    fast_narrow = getattr(jt.core, "_cuda_fast_narrow", None)
+                    if fast_narrow is not None:
+                        parts = []
+                        offset = 0
+                        for i in split_size:
+                            part = fast_narrow(d, 0, offset, i)
+                            if part is None:
+                                parts = None
+                                break
+                            parts.append(part)
+                            offset += i
+                        if parts is not None:
+                            return tuple(parts)
         result = jt.core._fast_split_slices(d, split_size, dim, gopt_disable)
         if result is not None:
             return result

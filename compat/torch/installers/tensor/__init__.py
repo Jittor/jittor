@@ -443,11 +443,11 @@ _orig_enable_grad = jt.enable_grad
 
 
 def no_grad(func=None):
-    return _GradDecoratorCtx(_orig_no_grad, func)
+    return _GradDecoratorCtx(_orig_no_grad, func, _no_grad_target=1)
 
 
 def enable_grad(func=None):
-    return _GradDecoratorCtx(_orig_enable_grad, func)
+    return _GradDecoratorCtx(_orig_enable_grad, func, _no_grad_target=0)
 
 
 class _InferenceModeScope:
