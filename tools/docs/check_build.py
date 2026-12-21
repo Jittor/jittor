@@ -44,6 +44,18 @@ def _check_api(html_root, inventory_path):
     return issues, checked
 
 
+def _missing_api_guidance(rendered):
+    """Find public entries that have only a summary and a source link."""
+    parts = re.split(r'\bid="((?:torch|jittor)\.[^"]+)"', rendered)
+    for name, body in zip(parts[1::2], parts[2::2]):
+        samples = re.findall(r'<details class="api-(?:details|example)" data-api="([^"]+)">', body)
+        if name in samples:
+            continue
+        sources = re.search(r'<p class="api-sources">(.*?)</p>', body, re.S)
+        if not sources or 'href="reference/' not in sources.group(1):
+            yield name
+
+
 def _check_navigation(html_root, docs_root):
     """Every source has a same-language sidebar and a link to its translation."""
     issues = []
@@ -98,6 +110,9 @@ def _check_navigation(html_root, docs_root):
         localized = Counter(re.findall(pattern, translated.read_text(encoding='utf-8')))
         details = []
         for rendered, suffix in ((source, '.html'), (translated.read_text(encoding='utf-8'), '.en.html')):
+            for name in _missing_api_guidance(rendered):
+                issues.append('missing details, example or reference for {} in {}'.format(
+                    name, relative.with_suffix(suffix)))
             sources = re.findall(r'<p class="api-sources">(.*?)</p>', rendered, re.S)
             if len(sources) != len(original) or any(
                 'github.com/Jittor/jittor/blob/' not in row for row in sources
