@@ -15,8 +15,7 @@ from ..functional.pooling.unpool import _max_unpool2d, _max_unpool2d_parameters
 from ..functional.pooling.unpool import _max_unpool3d, _max_unpool3d_parameters
 from ..functional.pooling.entrypoints import _no_dilation
 
-_ORIG_POOL2D = _pool2d
-_ACL_FAST_MAX_POOL2D = getattr(_jittor_core, "_acl_fast_max_pool2d", None)
+
 
 
 class Pool(Module):
@@ -31,24 +30,6 @@ class Pool(Module):
         self.stride = parameters["stride"]
 
     def execute(self, x):
-        try:
-            if (
-                _ACL_FAST_MAX_POOL2D is not None
-                and self.op == "maximum"
-                and _pool2d is _ORIG_POOL2D
-            ):
-                fast = _ACL_FAST_MAX_POOL2D(
-                    x,
-                    self.kernel_size,
-                    self.stride,
-                    self.padding,
-                    bool(self.ceil_mode),
-                    bool(self.return_indices),
-                )
-                if fast is not None:
-                    return fast
-        except NameError:
-            pass
         return _pool2d(x,
             ceil_mode=self.ceil_mode,
             count_include_pad=self.count_include_pad,

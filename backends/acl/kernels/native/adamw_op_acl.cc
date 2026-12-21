@@ -1285,12 +1285,6 @@ extern "C" void jt_fused_adamw_fp16_v1_launch(
                         st, stream, dtype_id, descs, total_tiles,
                         nullptr, step_f32, lr, beta1, beta2, weight_decay, eps))
                 {
-                    for (int i = 0; i < count; ++i)
-                    {
-                        if (numels[i] > 0)
-                            acl_weight_nz_cache_invalidate(
-                                dev, p_ptrs[i], elem_bytes * static_cast<size_t>(numels[i]));
-                    }
                     return true;
                 }
             }
@@ -1570,8 +1564,6 @@ extern "C" void jt_fused_adamw_fp16_v1_launch(
                 if (!run_sqrt(vv, vt, vn)) return fail_foreach();
                 if (!run_add_s(vt, c_eps.get(), vt, vn)) return fail_foreach();
                 if (!run_addcdiv_s(vp, vm, vt, c_neg_step.get(), vp, vn)) return fail_foreach();
-                for (size_t j = 0; j < chunk; ++j)
-                    acl_weight_nz_cache_invalidate(dev, vp[j], sizeof(float) * static_cast<size_t>(vn[j]));
             }
         }
 
@@ -1625,7 +1617,6 @@ extern "C" void jt_fused_adamw_fp16_v1_launch(
                 return false;
             }
             any_single_mutated = true;
-            acl_weight_nz_cache_invalidate(dev, p_ptrs[i], elem_bytes * static_cast<size_t>(n));
         }
         return true;
     }
