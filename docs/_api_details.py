@@ -33,7 +33,16 @@ def load_details(path, signatures, reexports):
                 records[name][field] = pair
 
     entries = {}
+    calls = {}
     for name, fields in records.items():
+        if '@call' in fields:
+            zh, en = fields.pop('@call')
+            call = ast.parse(zh, mode='eval').body
+            module, _, key = name.rpartition('.')
+            target = 'x.' + key if module in ('torch.Tensor', 'jittor.Var') else name
+            if zh != en or not isinstance(call, ast.Call) or ast.get_source_segment(zh, call.func) != target:
+                raise ValueError('Check bilingual call form for ' + name)
+            calls[name] = zh
         required = parameter_names(signatures[name])
         if '@return' not in fields or set(fields) - {'@return', '@note'} != set(required):
             raise ValueError('Update fields for {} to match {}'.format(name, signatures[name]))
@@ -46,4 +55,5 @@ def load_details(path, signatures, reexports):
         if sources and all(item == sources[0] for item in sources):
             for name in group:
                 entries.setdefault(name, sources[0])
-    return entries
+    # A call names its specific export. Do not copy it to a re-export with a different name.
+    return {name: (*entry, calls.get(name)) for name, entry in entries.items()}

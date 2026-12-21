@@ -187,12 +187,17 @@ def _details(app, name, english):
     if (name in app.api_pages or name in app.api_aliases or
             name in app.functional_examples or name not in app.api_details):
         return []
-    parameters, result, note = app.api_details[name]
+    parameters, result, note, call = app.api_details[name]
     caption = 'Parameters and return value' if english else '参数与返回值'
     if not parameters:
         caption = 'Result and usage' if english else '返回值与用法'
     opening = '<details class="api-details" data-api="{}"><summary>{}</summary>'
     content = [nodes.raw('', opening.format(name, caption), format='html')]
+    if call:
+        usage = nodes.paragraph()
+        usage += nodes.Text('Example call ' if english else '调用示例 ')
+        usage += nodes.literal(text=call)
+        content.append(usage)
     if parameters:
         fields = nodes.bullet_list()
         for key, pair in parameters:

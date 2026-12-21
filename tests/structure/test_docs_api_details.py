@@ -125,3 +125,41 @@ def test_empty_vector_defaults_use_python_sequences(arg):
     parse = runpy.run_path(str(_DOCS / '_api_catalog.py'))['_declaration_signature']
     assert parse('Declaration:\nvoid f(' + arg + ')', bound=False) == '(axes=())'
     assert parse('Declaration:\nvoid f(int axes={})', bound=False) is None
+
+
+def test_each_rendered_export_needs_its_own_guidance():
+    missing = runpy.run_path(str(_DOCS.parent / 'tools/docs/check_build.py'))['_missing_api_guidance']
+    rendered = (
+        '<div id="torch.a"><p>Summary</p><p class="api-sources"><a href="https://github.com/">Source</a></p></div>'
+        '<div id="torch.b"><details class="api-details" data-api="torch.b">Result</details></div>'
+        '<dt id="jittor.c"></dt><dd><details class="api-example" data-api="jittor.c">Example</details></dd>'
+        '<div id="jittor.d"><p class="api-sources"><a href="reference/d.en.html">Parameters</a></p></div>'
+        '<div id="jittor.e"><details class="api-details" data-api="jittor.b">Result</details></div>'
+    )
+    assert list(missing(rendered)) == ['torch.a', 'jittor.e']
+
+
+def test_call_forms_stay_with_the_named_export(tmp_path):
+    signatures = {'torch.rand': '(*args, **kwargs)', 'torch.alias': '(*args, **kwargs)'}
+    table = _table(tmp_path, [
+        'torch.rand\t@return\t随机张量。\tRandom tensor.',
+        'torch.rand\t@call\ttorch.rand(2, 3)\ttorch.rand(2, 3)',
+    ])
+    entries = _load(table, signatures, [list(signatures)])
+    assert entries['torch.rand'][3] == 'torch.rand(2, 3)'
+    assert entries['torch.alias'][3] is None
+    assert entries['torch.rand'][:3] == entries['torch.alias'][:3]
+
+
+@pytest.mark.parametrize('zh, en', [
+    ('x.t_()', 'x.t_(0)'),
+    ('x.t()', 'x.t()'),
+    ('x.t_', 'x.t_'),
+])
+def test_reject_mismatched_method_calls(tmp_path, zh, en):
+    table = _table(tmp_path, [
+        'torch.Tensor.t_\t@return\t转置。\tTranspose.',
+        f'torch.Tensor.t_\t@call\t{zh}\t{en}',
+    ])
+    with pytest.raises(ValueError, match='call form'):
+        _load(table, {'torch.Tensor.t_': '(self, *args, **kwargs)'}, [])
