@@ -1,38 +1,35 @@
 """Native CANN aclnn pointwise math, predicate, clamp, and stat-reduction kernels."""
 
-import math
 import jittor as jt
+from jittor.nn.functional.loss import _reduce_broadcast_grad
 from ._code import acl_emit, acl_program, cached_program, scalar_key
 
 _PROGRAMS = {}
 
 
-
-
 def _unary_emit(op_name, x, out_dtype=None):
-    prog = cached_program(_PROGRAMS, 
+    prog = cached_program(
+        _PROGRAMS,
         ("unary", op_name),
         lambda: acl_program("Unary", 1, 1, attributes={"operation": op_name}),
     )
     return acl_emit(prog, [x], [out_dtype or x.dtype], [x.shape])[0]
 
 
-from jittor.nn.functional.loss import _reduce_broadcast_grad
+def _clamp_scalar_emit(x, lo, hi, has_min, has_max):
+    key = ("clamp_scalar", scalar_key(lo), scalar_key(hi), has_min, has_max)
+    attrs = {"minVal": lo, "maxVal": hi, "hasMin": has_min, "hasMax": has_max}
+    prog = cached_program(_PROGRAMS, key, lambda: acl_program("ClampScalar", 1, 1, attributes=attrs))
+    return acl_emit(prog, [x], [x.dtype], [x.shape])[0]
 
 
 class ClampScalarACL(jt.Function):
     def execute(self, x, min_val, max_val, has_min, has_max):
-        lo = 0.0 if not has_min else float(min_val)
-        hi = 0.0 if not has_max else float(max_val)
         self.x = x
-        self.lo = lo
-        self.hi = hi
-        self.has_min = bool(has_min)
-        self.has_max = bool(has_max)
-        key = ("clamp_scalar", scalar_key(lo), scalar_key(hi), self.has_min, self.has_max)
-        attrs = {"minVal": lo, "maxVal": hi, "hasMin": self.has_min, "hasMax": self.has_max}
-        prog = cached_program(_PROGRAMS, key, lambda: acl_program("ClampScalar", 1, 1, attributes=attrs))
-        return acl_emit(prog, [x], [x.dtype], [x.shape])[0]
+        self.has_min, self.has_max = bool(has_min), bool(has_max)
+        self.lo = 0.0 if not self.has_min else float(min_val)
+        self.hi = 0.0 if not self.has_max else float(max_val)
+        return _clamp_scalar_emit(x, self.lo, self.hi, self.has_min, self.has_max)
 
     def grad(self, grad_output):
         if self.has_min and self.has_max:
@@ -46,70 +43,52 @@ class ClampScalarACL(jt.Function):
 
 def clamp_scalar_fast(x, min_val, max_val, has_min, has_max):
     if getattr(jt.flags, "no_grad", 0) or x.is_stop_grad():
-        lo = 0.0 if not has_min else float(min_val)
-        hi = 0.0 if not has_max else float(max_val)
-        key = ("clamp_scalar", scalar_key(lo), scalar_key(hi), bool(has_min), bool(has_max))
-        attrs = {"minVal": lo, "maxVal": hi, "hasMin": bool(has_min), "hasMax": bool(has_max)}
-        prog = cached_program(_PROGRAMS, key, lambda: acl_program("ClampScalar", 1, 1, attributes=attrs))
-        return acl_emit(prog, [x], [x.dtype], [x.shape])[0]
+        hmin, hmax = bool(has_min), bool(has_max)
+        return _clamp_scalar_emit(x, 0.0 if not hmin else float(min_val), 0.0 if not hmax else float(max_val), hmin, hmax)
     return ClampScalarACL.apply(x, min_val, max_val, has_min, has_max)
 
 
-class RsqrtACL(jt.Function):
+class _UnaryFuncACL(jt.Function):
+    _op_name = ""
+    _save = "none"
+
     def execute(self, x):
-        y = _unary_emit("Rsqrt", x)
-        self.y = y
+        y = _unary_emit(self._op_name, x)
+        if self._save == "x":
+            self.x = x
+        elif self._save == "y":
+            self.y = y
         return y
 
-    def grad(self, grad_out):
-        y = self.y
-        return grad_out * (-0.5 * (y * y) * y)
+
+class RsqrtACL(_UnaryFuncACL):
+    _op_name, _save = "Rsqrt", "y"
+    def grad(self, grad_out): return grad_out * (-0.5 * (self.y * self.y) * self.y)
 
 
-class Log2ACL(jt.Function):
-    def execute(self, x):
-        self.x = x
-        return _unary_emit("Log2", x)
-
-    def grad(self, grad_out):
-        return (grad_out * 1.4426950408889634) / self.x
+class Log2ACL(_UnaryFuncACL):
+    _op_name, _save = "Log2", "x"
+    def grad(self, grad_out): return (grad_out * 1.4426950408889634) / self.x
 
 
-class Expm1ACL(jt.Function):
-    def execute(self, x):
-        y = _unary_emit("Expm1", x)
-        self.y = y
-        return y
-
-    def grad(self, grad_out):
-        return grad_out * (self.y + 1.0)
+class Expm1ACL(_UnaryFuncACL):
+    _op_name, _save = "Expm1", "y"
+    def grad(self, grad_out): return grad_out * (self.y + 1.0)
 
 
-class ReciprocalACL(jt.Function):
-    def execute(self, x):
-        y = _unary_emit("Reciprocal", x)
-        self.y = y
-        return y
-
-    def grad(self, grad_out):
-        y = self.y
-        return -grad_out * (y * y)
+class ReciprocalACL(_UnaryFuncACL):
+    _op_name, _save = "Reciprocal", "y"
+    def grad(self, grad_out): return -grad_out * (self.y * self.y)
 
 
-class SignACL(jt.Function):
-    def execute(self, x):
-        return _unary_emit("Sign", x)
-
-    def grad(self, grad_out):
-        return jt.zeros_like(grad_out)
+class SignACL(_UnaryFuncACL):
+    _op_name = "Sign"
+    def grad(self, grad_out): return jt.zeros_like(grad_out)
 
 
-class TruncACL(jt.Function):
-    def execute(self, x):
-        return _unary_emit("Trunc", x)
-
-    def grad(self, grad_out):
-        return jt.zeros_like(grad_out)
+class TruncACL(_UnaryFuncACL):
+    _op_name = "Trunc"
+    def grad(self, grad_out): return jt.zeros_like(grad_out)
 
 
 def isfinite_emit(x):
@@ -143,33 +122,18 @@ class LogAddExpACL(jt.Function):
             raise ValueError(f"logaddexp shapes {tuple(a.shape)} and {tuple(b.shape)} cannot broadcast")
         prog = cached_program(_PROGRAMS, "logaddexp", lambda: acl_program("LogAddExp", 2, 1))
         y = acl_emit(prog, [a, b], [a.dtype], [out_shape])[0]
-        self.a = a
-        self.b = b
-        self.y = y
+        self.a, self.b, self.y = a, b, y
         return y
 
     def grad(self, grad_out):
-        da = None
-        db = None
-        if not self.a.is_stop_grad():
-            ga = grad_out * jt.exp(self.a - self.y)
-            da = _reduce_broadcast_grad(ga, self.a.shape)
-        if not self.b.is_stop_grad():
-            gb = grad_out * jt.exp(self.b - self.y)
-            db = _reduce_broadcast_grad(gb, self.b.shape)
+        da = None if self.a.is_stop_grad() else _reduce_broadcast_grad(grad_out * jt.exp(self.a - self.y), self.a.shape)
+        db = None if self.b.is_stop_grad() else _reduce_broadcast_grad(grad_out * jt.exp(self.b - self.y), self.b.shape)
         return da, db
 
 
 def _reduce_output_shape(shape, dims, keepdim):
     dim_set = set(dims)
-    out = []
-    for i, s in enumerate(shape):
-        if i in dim_set:
-            if keepdim:
-                out.append(1)
-        else:
-            out.append(int(s))
-    return out
+    return [1 if i in dim_set else int(s) for i, s in enumerate(shape) if keepdim or i not in dim_set]
 
 
 def _kept_shape(shape, dims):
@@ -181,16 +145,11 @@ class LogSumExpACL(jt.Function):
     def execute(self, x, dims, keepdim):
         dims_tuple = tuple(int(d) for d in dims)
         keep = bool(keepdim)
-        self.x = x
-        self.dims = dims_tuple
-        self.keepdim = keep
+        self.x, self.dims, self.keepdim = x, dims_tuple, keep
         attrs = {"dims": list(dims_tuple), "correction": 0, "keepdim": keep}
-        key = ("logsumexp", dims_tuple, keep)
-        prog = cached_program(_PROGRAMS, key, lambda: acl_program("LogSumExp", 1, 1, attributes=attrs))
-        out_shape = _reduce_output_shape(x.shape, dims_tuple, keep)
-        y = acl_emit(prog, [x], [x.dtype], [out_shape])[0]
-        self.y = y
-        return y
+        prog = cached_program(_PROGRAMS, ("logsumexp", dims_tuple, keep), lambda: acl_program("LogSumExp", 1, 1, attributes=attrs))
+        self.y = acl_emit(prog, [x], [x.dtype], [_reduce_output_shape(x.shape, dims_tuple, keep)])[0]
+        return self.y
 
     def grad(self, grad_out):
         kshape = _kept_shape(self.x.shape, self.dims)
@@ -204,22 +163,13 @@ class LogSumExpACL(jt.Function):
 class VarStdACL(jt.Function):
     def execute(self, x, dims, correction, keepdim, is_std):
         dims_tuple = tuple(int(d) for d in dims)
-        corr = int(correction)
-        keep = bool(keepdim)
-        is_std = bool(is_std)
-        self.x = x
-        self.dims = dims_tuple
-        self.correction = corr
-        self.keepdim = keep
-        self.is_std = is_std
+        corr, keep, is_std = int(correction), bool(keepdim), bool(is_std)
+        self.x, self.dims, self.correction, self.keepdim, self.is_std = x, dims_tuple, corr, keep, is_std
         op_name = "Std" if is_std else "VarCorrection"
         attrs = {"dims": list(dims_tuple), "correction": corr, "keepdim": keep}
-        key = (op_name, dims_tuple, corr, keep)
-        prog = cached_program(_PROGRAMS, key, lambda: acl_program(op_name, 1, 1, attributes=attrs))
-        out_shape = _reduce_output_shape(x.shape, dims_tuple, keep)
-        y = acl_emit(prog, [x], [x.dtype], [out_shape])[0]
-        self.y = y
-        return y
+        prog = cached_program(_PROGRAMS, (op_name, dims_tuple, corr, keep), lambda: acl_program(op_name, 1, 1, attributes=attrs))
+        self.y = acl_emit(prog, [x], [x.dtype], [_reduce_output_shape(x.shape, dims_tuple, keep)])[0]
+        return self.y
 
     def grad(self, grad_out):
         kshape = _kept_shape(self.x.shape, self.dims)
@@ -228,10 +178,9 @@ class VarStdACL(jt.Function):
         for d in self.dims:
             n *= int(self.x.shape[d])
         denom = float(max(n - self.correction, 0))
-        mean = self.x.mean(list(self.dims), keepdims=True)
-        diff = self.x - mean
         if denom == 0.0:
             return jt.full_like(self.x, float("nan"))
+        diff = self.x - self.x.mean(list(self.dims), keepdims=True)
         if not self.is_std:
             return g_kept * (2.0 / denom) * diff
         y_kept = self.y if self.keepdim else self.y.reshape(kshape)
