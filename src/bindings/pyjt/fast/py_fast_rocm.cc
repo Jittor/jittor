@@ -604,8 +604,9 @@ bool try_defer_rocm_basic_setitem(PyObject* self, PyObject* value) {
     const auto dtype = a->dtype();
     if (dtype != ns_float32 && dtype != ns_float16 && dtype != ns_bfloat16) return false;
     if (a == b || target->view || target->views || replacement->view || replacement->views
-            || a->holder != target || target->var_owner_next
-            || b->holder != replacement || replacement->var_owner_next
+            || a->holder != target || target->var_holder_prev != target || target->var_holder_next != target
+            || b->holder != replacement || replacement->var_holder_prev != replacement
+            || replacement->var_holder_next != replacement
             || a->liveness.forward.count() != 1 || b->liveness.forward.count() != 1
             || a->shape != b->shape || dtype != b->dtype() || a->num <= 0
             || !a->is_contiguous() || !b->is_contiguous()

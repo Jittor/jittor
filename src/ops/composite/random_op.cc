@@ -14,6 +14,7 @@
 #include "ops/composite/op_capability.h"
 #include "runtime/rematerialization_scope.h"
 #include "runtime/rng_state.h"
+#include "runtime/torch_cpu_normal.h"
 
 namespace jittor {
 
@@ -67,12 +68,12 @@ void RandomOp::jit_run() {
         const uint64 seed = gen ? uint64(gen->seed_) : owner.host_seed;
         if (rematerialization_preserve_rng && rematerialization_torch_rng) {
             auto replay = *rematerialization_torch_rng;
-            fill_torch_cpu_normal(replay, output->mem_ptr, output->num, output->dtype() == ns_float64);
+            fill_torch_normal(replay, output->ptr<T>(), output->num);
         } else {
             if (!normal) normal = std::make_shared<TorchCpuNormal>(seed);
             if (rematerialization_preserve_rng)
                 rematerialization_torch_rng = std::make_shared<TorchCpuNormal>(*normal);
-            fill_torch_cpu_normal(*normal, output->mem_ptr, output->num, output->dtype() == ns_float64);
+            fill_torch_normal(*normal, output->ptr<T>(), output->num);
         }
         return;
     }
@@ -90,6 +91,42 @@ void RandomOp::jit_run() {
     )
     auto* __restrict__ x = output->ptr<T>();
     index_t num = output->num;
+    // On pre-P0952 libstdc++ a float uniform draw consumes strictly one
+    // minstd_rand0 step. Verify that at the top-of-range preimage so toolchains
+    // using P0952R2 rejection sampling (GCC 16+) fall back to serial draws.
+#if defined(_OPENMP) && defined(__GLIBCXX__)
+    if (type == ns_uniform && std::is_same<T, float>::value
+            && std::is_same<std::default_random_engine, std::minstd_rand0>::value
+            && num >= 262144) {
+        static const bool single_step_draw =
+            minstd_float_draw_is_single_step<std::uniform_real_distribution<float>>();
+        if (single_step_draw) {
+            constexpr int64 chunk = 65536;
+            const auto initial = *generator;
+            auto probe = initial;
+            const uint64 first = probe();
+            #pragma omp parallel for schedule(static) firstprivate(distribution)
+            for (int64 begin = 0; begin < num; begin += chunk) {
+                auto local = initial;
+                if (begin) {
+                    // The probe is already one step ahead of the initial state.
+                    uint64 state = first, factor = std::minstd_rand0::multiplier;
+                    constexpr uint64 modulus = std::minstd_rand0::modulus;
+                    for (int64 n = begin - 1; n; n >>= 1) {
+                        if (n & 1) state = state * factor % modulus;
+                        factor = factor * factor % modulus;
+                    }
+                    local.seed(state);
+                }
+                const int64 end = std::min<int64>(num, begin + chunk);
+                for (int64 i = begin; i < end; ++i)
+                    x[i] = distribution(local);
+                if (end == num) *generator = local;
+            }
+            return;
+        }
+    }
+#endif
     for (index_t i=0; i<num; i++)
         x[i] = distribution(*generator);
 }

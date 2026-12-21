@@ -182,3 +182,157 @@ def test_empty_module_boundary_keeps_pending_work_for_the_next_matmul(device, as
                 assert jt.flags.exec_called == before
             np.testing.assert_array_equal(result.numpy(), np.full((8, 16), 656.))
             _physical(result, device)
+
+
+@pytest.mark.parametrize("alias_kind", ["cast", "holder"])
+@pytest.mark.parametrize("discard", ["original", "newest", "middle", "all_but_newest"])
+def test_pending_readout_survives_same_var_wrapper_deletion(device, alias_kind, discard):
+    """A no-op wrapper cannot unpublish another wrapper's pending readout."""
+    from jittor._runtime import forbid_backend_fallbacks
+    with torch.no_grad(), forbid_backend_fallbacks():
+        source = torch.tensor([1., 2., 3.], device=device)
+        pointer = source.data_ptr()
+        first = source * 2
+        alias = (lambda t: t.cast(t.dtype)) if alias_kind == "cast" else (lambda t: t._alias())
+        wrappers = [first, alias(first), alias(first)]
+        del first
+        if discard == "all_but_newest":
+            del wrappers[:2]
+        else:
+            del wrappers[{"original": 0, "newest": 2, "middle": 1}[discard]]
+        source.add_(1.)
+        assert source.data_ptr() == pointer
+        for readout in wrappers:
+            np.testing.assert_array_equal(readout.numpy(), [2., 4., 6.])
+        np.testing.assert_array_equal(source.numpy(), [2., 3., 4.])
+
+
+@pytest.mark.parametrize("change", ["inline_cast", "rebind", "swap", "release", "self_swap"])
+def test_pending_readout_survives_holder_transitions(device, change):
+    from jittor._runtime import forbid_backend_fallbacks
+    with torch.no_grad(), forbid_backend_fallbacks():
+        source = torch.tensor([1., 2., 3.], device=device)
+        pointer = source.data_ptr()
+        readout = (source * 2).cast(source.dtype)
+        if change != "inline_cast":
+            temporary = readout._alias()
+            if change == "rebind":
+                temporary.assign(torch.tensor([9., 9., 9.], device=device))
+            elif change == "swap":
+                temporary.swap(torch.tensor([9., 9., 9.], device=device))
+            elif change == "self_swap":
+                temporary.swap(temporary)
+            else:
+                temporary.release_from_holders()
+                temporary.release_from_holders()
+            del temporary
+        source.add_(1.)
+        assert source.data_ptr() == pointer
+        np.testing.assert_array_equal(readout.numpy(), [2., 4., 6.])
+
+
+def test_same_var_wrapper_deletion_keeps_higher_derivatives(device):
+    source = torch.tensor([1., 2., 3.], device=device, requires_grad=True)
+    first = source * source
+    second = first.cast(first.dtype)
+    third = second._alias()
+    del first, second
+    gradient, = torch.autograd.grad(third.sum(), source, create_graph=True)
+    second_gradient, = torch.autograd.grad(gradient.sum(), source)
+    np.testing.assert_array_equal(gradient.numpy(), [2., 4., 6.])
+    np.testing.assert_array_equal(second_gradient.numpy(), [2., 2., 2.])
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("ownership", ["published", "released_alias", "released_target",
+                                         "delete_original", "delete_newest"])
+def test_pending_matmul_rebind_preserves_live_holders(device, ownership, dtype):
+    with torch.no_grad():
+        value, expected = _matrix(device, dtype)
+        other = value._alias()
+        if ownership == "released_alias":
+            other.release_from_holders()
+        elif ownership == "released_target":
+            value.release_from_holders()
+        elif ownership == "delete_original":
+            replacement = value._alias()
+            del value
+            value = replacement
+        elif ownership == "delete_newest":
+            temporary = value._alias()
+            del temporary
+        assert not value._mem_ptr_now
+        assert value.add_(2) is value
+        np.testing.assert_array_equal(value.numpy(), expected + 2)
+        np.testing.assert_array_equal(other.numpy(), expected + 2)
+        assert value.data_ptr() == other.data_ptr()
+        _physical(value, device)
+        _physical(other, device)
+
+
+def test_pending_matmul_rebind_after_last_alias_destruction(device):
+    with torch.no_grad():
+        value, expected = _matrix(device)
+        other = value._alias()
+        other.release_from_holders()
+        del other
+        assert value.add_(2) is value
+        if device == "cuda":
+            assert not value._mem_ptr_now
+        np.testing.assert_array_equal(value.numpy(), expected + 2)
+        _physical(value, device)
+
+
+@pytest.mark.parametrize("reader_kind", ["reduce", "unary", "binary"])
+def test_pending_rebind_keeps_pure_readers(device, reader_kind):
+    with torch.no_grad():
+        value, expected = _matrix(device)
+        if reader_kind == "reduce":
+            reader, reference = value.sum(), expected.sum()
+        elif reader_kind == "unary":
+            reader, reference = -value, -expected
+        else:
+            reader, reference = value + 3, expected + 3
+        assert not value._mem_ptr_now
+        assert value.mul_(2) is value
+        if device == "cuda":
+            assert not value._mem_ptr_now, "pure readers do not own the destination"
+        np.testing.assert_array_equal(value.numpy(), expected * 2)
+        np.testing.assert_array_equal(reader.numpy(), reference)
+        _physical(value, device)
+
+
+@pytest.fixture(scope="module")
+def retained_varptr():
+    import jittor_utils
+    return jittor_utils.compile_module(r'''
+#include "core/var_holder.h"
+namespace jittor {
+static VarPtr defer_guard_retained_varptr;
+// @pyjt(hold)
+void defer_guard_hold_varptr(VarHolder* value) { CHECK(!defer_guard_retained_varptr); defer_guard_retained_varptr = VarPtr(value->var); }
+// @pyjt(read)
+VarHolder* defer_guard_read_varptr() { CHECK(defer_guard_retained_varptr); return new VarHolder(defer_guard_retained_varptr.ptr); }
+// @pyjt(clear)
+void defer_guard_clear_varptr() { defer_guard_retained_varptr = VarPtr(); }
+}
+''', jt.compiler.cc_flags)
+
+
+def test_pending_matmul_rebind_preserves_varptr_owner(device, retained_varptr):
+    from jittor.compat.torch.frontend import tensor_frontend
+    with torch.no_grad():
+        value, expected = _matrix(device)
+        retained_varptr.hold(value)
+        try:
+            assert not value._mem_ptr_now
+            assert value.add_(2) is value
+            with tensor_frontend(torch.Tensor, device=device):
+                other = retained_varptr.read()
+            np.testing.assert_array_equal(value.numpy(), expected + 2)
+            np.testing.assert_array_equal(other.numpy(), expected + 2)
+            assert value.data_ptr() == other.data_ptr()
+            _physical(value, device)
+            _physical(other, device)
+        finally:
+            retained_varptr.clear()

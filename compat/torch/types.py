@@ -270,45 +270,46 @@ def _accelerator_type():
 class device:
     type: str
     index: typing.Optional[int]
-    _prev_index: typing.Optional[int]
 
     def __init__(self, type="cpu", index=None):
-        # Tensor.device reports an already separated name and index. Keep
-        # each device object fresh and retain the parser for other spellings.
+        # Tensor.device reports an already separated name and index.
         if (_builtin_type(type) is str and type in _DEVICE_TYPES
                 and (index is None or (_builtin_type(index) is int and index >= 0))):
-            self.type, self.index = type, index
-            return
-        if isinstance(type, device):
+            t, i = type, index
+        elif isinstance(type, device):
             if index is not None:
-                raise RuntimeError(
-                    "torch.device(): a torch.device argument already carries "
-                    "its index; do not pass a second one")
-            self.type, self.index = type.type, type.index
-            return
-        # A bare integer indexes the current accelerator type.
-        if isinstance(type, bool):
+                raise RuntimeError("torch.device(): a torch.device argument already carries "
+                                   "its index; do not pass a second one")
+            t, i = type.type, type.index
+        elif isinstance(type, bool):
             raise TypeError("torch.device(): a bool is not a device")
-        if _is_index(type):
-            self.type, self.index = _accelerator_type(), _check_index(type)
-            return
-        if isinstance(type, str):
+        elif _is_index(type):
+            t, i = _accelerator_type(), _check_index(type)
+        elif isinstance(type, str):
             name = type
             if ":" in type:
                 if index is not None:
-                    raise RuntimeError(
-                        "torch.device(): type (string) must not include an "
-                        "index because index was passed explicitly: " + type)
+                    raise RuntimeError("torch.device(): type (string) must not include an "
+                                       "index because index was passed explicitly: " + type)
                 name, _, raw = type.partition(":")
                 try:
                     index = int(raw)
                 except ValueError:
                     raise RuntimeError("Invalid device string: '%s'" % (type,))
-            self.type, self.index = _check_type(name), _check_index(index)
-            return
-        raise TypeError(
-            "torch.device(): expected a string, an int or a torch.device, "
-            "not %s" % (kind_of(type),))
+            t, i = _check_type(name), _check_index(index)
+        else:
+            raise TypeError("torch.device(): expected a string, an int or a torch.device, "
+                            "not %s" % (kind_of(type),))
+        object.__setattr__(self, "type", t)
+        object.__setattr__(self, "index", i)
+
+    def __setattr__(self, name, value):
+        raise AttributeError(
+            f"'torch.device' object attribute '{name}' is read-only"
+            if name in ("type", "index") else f"'torch.device' object has no attribute '{name}'")
+
+    def __delattr__(self, name):
+        raise AttributeError(f"'torch.device' object attribute '{name}' cannot be deleted")
 
     def __str__(self):
         return self.type if self.index is None else f"{self.type}:{self.index}"
@@ -353,25 +354,26 @@ class device:
             _DEVICE_CTX_STACK.append(self)
             return self
         _device_stack().append(self)
+        prev = None
         if self.type in ("cuda", "npu") and self.index is not None:
             try:
-                self._prev_index = int(jt.current_device())
-                if self._prev_index != int(self.index):
+                prev = int(jt.current_device())
+                if prev != int(self.index):
                     jt.set_device(int(self.index))
             except EXPECTED as exc:
                 swallowed("types.py device.__enter__: switch to %s" % (self,), exc,
                           "the block runs on the current device instead")
-                self._prev_index = None
+                prev = None
+        _device_stack("prev_index_stack").append(prev)
         return self
 
     def __exit__(self, *exc):
         all_stack = _device_stack("all_stack")
-        if all_stack and all_stack[-1] is self:
-            all_stack.pop()
+        if all_stack and all_stack[-1] is self: all_stack.pop()
         target = _DEVICE_CTX_STACK if self.type == "meta" else _device_stack()
-        if target and target[-1] is self:
-            target.pop()
-        prev = getattr(self, "_prev_index", None)
+        if target and target[-1] is self: target.pop()
+        prev_stack = _device_stack("prev_index_stack") if self.type != "meta" else None
+        prev = prev_stack.pop() if prev_stack else None
         if prev is not None and prev >= 0:
             try:
                 if int(jt.current_device()) != prev:
@@ -379,7 +381,6 @@ class device:
             except EXPECTED as exc:
                 swallowed("types.py device.__exit__: restore device %r" % (prev,),
                           exc, "the block's device stays current after the block")
-            self._prev_index = None
         return False
 
 

@@ -451,7 +451,7 @@ def sample_gamma(alpha, shape, *, dtype="float32"):
         ) & 0xFFFFFFFFFFFFFFFF
         rng = np.random.default_rng(seed_u64)
         out = data["outputs"][0]
-        samp = rng.gamma(np.maximum(a, 1e-8)).astype(out.dtype)
+        samp = np.asarray(rng.gamma(np.maximum(a, 1e-8)), dtype=out.dtype)
         xp.copyto(out, xp.asarray(samp) if hasattr(xp, "asarray") else samp)
 
     def backward_code(xp, data):

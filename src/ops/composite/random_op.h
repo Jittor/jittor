@@ -11,6 +11,20 @@
 
 namespace jittor {
 
+// Preimage of minstd_rand0::max() (2147483646): one engine step lands at the
+// top of the range, where pre-P0952 libstdc++ clamps 1.0f in one draw while
+// P0952R2 rejection sampling (GCC 16+) or retry loops consume a second step.
+template <class Dist, class Engine = std::minstd_rand0>
+inline bool minstd_float_draw_is_single_step() {
+    constexpr typename Engine::result_type kMaxPreimage = 739806647u;
+    Engine probed(kMaxPreimage);
+    Engine single = probed;
+    (void)single();
+    Dist dist(0.0f, 1.0f);
+    (void)dist(probed);
+    return probed == single;
+}
+
 struct RandomOp : Op {
     // Accelerators reach this op either through their Random capability op
     // (CUDA-family curand_random) or, when they run `random` themselves,

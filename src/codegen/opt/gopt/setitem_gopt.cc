@@ -11,6 +11,7 @@
 #include "ops/composite/getitem_op.h"
 #include "ops/reindex_op.h"
 #include "ops/op_register.h"
+#include "runtime/async_exec.h"
 #include "runtime/backend.h"
 
 namespace jittor {
@@ -48,6 +49,26 @@ static void share_root_and_offset(Var* v, Var*& root, size_t& offset) {
         offset += root->share_offset;
         root = root->share_src;
     }
+}
+
+// The destination may be the only consumer of a detached Var while other
+// Vars sharing its allocation still have lazy reads. Reusing the input here
+// would overwrite their bytes before copy_into can preserve those readers.
+static bool has_pending_alias_readers(Var* input, Op* writer) {
+    std::unique_lock<std::mutex> lock(share_ring_mutex(), std::defer_lock);
+    if (async_exec_inflight.load(std::memory_order_acquire) != 0)
+        lock.lock();
+    for (Var* alias = input->share_next; alias && alias != input; alias = alias->share_next) {
+        for (Op* reader : alias->outputs()) {
+            if (reader == writer || reader->flag(OpFlags::_no_input_storage)) continue;
+            for (Var* out : reader->outputs()) {
+                if (!out->is_finished() && out->liveness.pending.active()
+                        && !out->flag(VarFlags::_kept))
+                    return true;
+            }
+        }
+    }
+    return false;
 }
 
 static void setitem_inplace(SetitemOp* op) {
@@ -144,6 +165,7 @@ static void setitem_inplace(SetitemOp* op) {
     auto output = op->outputs().front();
     // return if output is all ready shared or input is non-contiguous
     if (output->allocator || output->is_sharing() || !input->is_contiguous()) return;
+    if (input->is_finished() && has_pending_alias_readers(input, op)) return;
     output->share_with(input);
     rebase_saved_storage_versions(output);
     if (op->has_const_val) return;
@@ -440,14 +462,12 @@ static bool all_fusable_consumers(Var* v) {
 }
 
 static void getitem_to_fusable_reindex(GetitemOp* op) {
+    // Only lower on CUDA (where ReindexOp::check_bounds enforces device-side
+    // bounds checks): CPU getitem enforces exact host-side IndexError checks.
     if (op->execution_backend() != BackendId::Cuda)
         return;
     if (op->storage_view || op->outputs().size() != 1 || op->ns.get(GetitemOp::_inplace)
             || op->flag(OpFlags::_custom_flag) || is_kept_op(op))
-        return;
-    // Only lower to unchecked ReindexOp on CUDA: CPU getitem enforces exact
-    // host-side out-of-bounds IndexError checks (e.g. cross_entropy targets).
-    if (op->execution_backend() != BackendId::Cuda)
         return;
     Var* in = op->inputs().front();
     Var* out = op->outputs().front();

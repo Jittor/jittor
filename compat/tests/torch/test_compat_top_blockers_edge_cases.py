@@ -134,6 +134,37 @@ def test_collect_all_waits_for_last_child():
         aggregate.wait()
 
 
+def test_collect_all_defers_explicit_errors_in_input_order():
+    first, second, last = (torch.futures.Future() for _ in range(3))
+    pair = torch.futures.collect_all([first, second])
+    combined = torch.futures.collect_all([pair, last])
+    second.set_exception(TypeError("second"))
+    assert not pair.done()
+    first.set_exception(ValueError("first"))
+    assert pair.done() and not combined.done()
+    with pytest.raises(ValueError, match="first"):
+        pair.value()
+    last.set_result(0)
+    with pytest.raises(ValueError, match="first"):
+        combined.wait()
+
+
+def test_collect_all_callback_error_takes_priority_over_deferred_error():
+    first, source, last = (torch.futures.Future() for _ in range(3))
+
+    def fail(_):
+        raise RuntimeError("callback failed")
+
+    group = torch.futures.collect_all([first, source.then(fail), last])
+    first.set_exception(ValueError("deferred"))
+    assert not group.done()
+    source.set_result(1)
+    assert group.done()
+    with pytest.raises(RuntimeError, match="callback failed"):
+        group.wait()
+    last.set_result(2)
+
+
 def test_checkpoint_generator_scopes_one_forward():
     calls = []
 

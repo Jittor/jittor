@@ -52,6 +52,7 @@
 #include "runtime/device.h"
 #include "runtime/graph_capture.h"
 #include "runtime/jit_policy.h"
+#include "runtime/launch_diagnostics.h"
 #include "runtime/profiler/profiler.h"
 #include "runtime/profiler/step_trace.h"
 #include "utils/cache_compile.h"
@@ -1237,6 +1238,7 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
     static const OpId id_binary = get_op_id("binary");
     static const OpId id_ternary = get_op_id("ternary");
     static const OpId id_broadcast = get_op_id("broadcast_to");
+    static const OpId id_contiguous = op_ids::contiguous();
     uint32_t index_axes = 0;
 #ifdef IS_ROCM
     static const OpId id_index = get_op_id("index");
@@ -1290,6 +1292,14 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
             if (cvi < 0 || xvi < 0 || yvi < 0 || zvi < 0 || var_role[zvi] == 0) return false;
             if (!assign_role(cvi, var_role[zvi]) || !assign_role(xvi, var_role[zvi]) ||
                 !assign_role(yvi, var_role[zvi])) return false;
+        } else if (oid == id_contiguous) {
+            // A fused contiguous read uses the same logical coordinates as
+            // its consumers. The input binding already applies its strides.
+            // Leave standalone copies on their specialized transpose path.
+            if (nops == 1) return false;
+            int xvi = fop->var_index.get(op->input(0));
+            int yvi = fop->var_index.get(op->output(0));
+            if (yvi < 0 || !var_role[yvi] || !assign_role(xvi, var_role[yvi])) return false;
         } else if (oid == id_broadcast) {
             auto* btop = static_cast<BroadcastToOp*>(op);
             if (btop->expand_is_view || btop->x->num != 1) return false;
@@ -1362,7 +1372,7 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
 
     // Validate every member op in topological order and collect descriptors
     struct OpDesc {
-        int kind = 0; // 1=array, 2=unary, 3=binary, 4=ternary, 5=broadcast, 6=index
+        int kind = 0; // 1=array, 2=unary, 3=binary, 4=ternary, 5=copy or broadcast, 6=index
         NanoString op_ns = ns_void;
         int in_vi[3] = {-1, -1, -1};
         int out_vi = -1;
@@ -1454,17 +1464,16 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
                 d.out_vi = zvi;   d.out_dt = tz;
                 descs.push_back(d);
             }
-        } else if (oid == id_broadcast) {
-            auto* btop = static_cast<BroadcastToOp*>(op);
-            int xvi = fop->var_index.get(btop->x);
-            int zvi = fop->var_index.get(btop->z);
+        } else if (oid == id_broadcast || oid == id_contiguous) {
             if (out) {
+                auto* x = op->input(0);
+                auto* z = op->output(0);
                 OpDesc d;
                 d.kind = 5;
-                d.in_vi[0] = xvi;
-                d.in_dt[0] = to_nvrtc_dtype(btop->x->dtype());
-                d.out_vi = zvi;
-                d.out_dt = to_nvrtc_dtype(btop->z->dtype());
+                d.in_vi[0] = fop->var_index.get(x);
+                d.in_dt[0] = to_nvrtc_dtype(x->dtype());
+                d.out_vi = fop->var_index.get(z);
+                d.out_dt = to_nvrtc_dtype(z->dtype());
                 descs.push_back(d);
             }
 #ifdef IS_ROCM
@@ -1932,12 +1941,12 @@ struct NvrtcFusedKernel {
         if (rc != CUDA_SUCCESS || !mod) {
             const char* err = "unknown";
             if (api.cuGetErrorString) api.cuGetErrorString(rc, &err);
-            LOGf << "cuModuleLoadDataEx failed for NVRTC kernel (code=" >> rc << "):" << err;
+            LOGf << "cuModuleLoadDataEx failed for NVRTC kernel (code=" >> rc << "):" << err >> take_device_index_fault();
         }
         if (rc_fn != CUDA_SUCCESS || !fn) {
             const char* err = "unknown";
             if (api.cuGetErrorString) api.cuGetErrorString(rc_fn, &err);
-            LOGf << "cuModuleGetFunction failed for NVRTC kernel (code=" >> rc_fn << "):" << err;
+            LOGf << "cuModuleGetFunction failed for NVRTC kernel (code=" >> rc_fn << "):" << err >> take_device_index_fault();
         }
         CUfunction out_fn = nullptr;
         bool unload_dup = false;
@@ -2417,7 +2426,7 @@ void nvrtc_fused_entry(Op* op) {
     if (rc != CUDA_SUCCESS) {
         const char* err = "unknown";
         if (api.cuGetErrorString) api.cuGetErrorString(rc, &err);
-        LOGf << "cuLaunchKernel failed for NVRTC fused kernel (code=" >> rc << "):" << err;
+        LOGf << "cuLaunchKernel failed for NVRTC fused kernel (code=" >> rc << "):" << err >> take_device_index_fault();
     }
 #endif
     g_nvrtc_launch_count.fetch_add(1, std::memory_order_relaxed);
@@ -2559,13 +2568,13 @@ struct NvrtcRawKernel {
             const char* err = "unknown";
             if (api.cuGetErrorString) api.cuGetErrorString(rc, &err);
             LOGf << "cuModuleLoadDataEx failed for NVRTC kernel" << kernel_name
-                 << "(code=" >> rc << "):" << err;
+                 << "(code=" >> rc << "):" << err >> take_device_index_fault();
         }
         if (rc_fn != CUDA_SUCCESS || !fn) {
             const char* err = "unknown";
             if (api.cuGetErrorString) api.cuGetErrorString(rc_fn, &err);
             LOGf << "cuModuleGetFunction failed for NVRTC kernel" << kernel_name
-                 << "(code=" >> rc_fn << "):" << err;
+                 << "(code=" >> rc_fn << "):" << err >> take_device_index_fault();
         }
         CUfunction out_fn = nullptr;
         bool unload_dup = false;
@@ -3640,7 +3649,7 @@ void nvrtc_code_op_entry(Op* op) {
     if (rc != CUDA_SUCCESS) {
         const char* err = "unknown";
         if (api.cuGetErrorString) api.cuGetErrorString(rc, &err);
-        LOGf << "cuLaunchKernel failed for NVRTC CodeOp (code=" >> rc << "):" << err;
+        LOGf << "cuLaunchKernel failed for NVRTC CodeOp (code=" >> rc << "):" << err >> take_device_index_fault();
     }
     g_nvrtc_code_launch_count.fetch_add(1, std::memory_order_relaxed);
 #else

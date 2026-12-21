@@ -7,6 +7,8 @@
 # This file is subject to the terms and conditions defined in
 # file 'LICENSE.txt', which is part of this source code package.
 # ***************************************************************
+from numbers import Integral as _Integral
+
 import jittor as jt
 from .dataset import Dataset
 import numpy as np
@@ -39,11 +41,25 @@ class SequentialSampler(Sampler):
         return self.dataset.__real_len__() if hasattr(self.dataset,"__real_len__") else self.dataset.__len__()
 
 
+def _dataset_size(dataset):
+    return dataset.__real_len__() if hasattr(dataset, "__real_len__") else len(dataset)
+
+
+def _is_integer(value):
+    return isinstance(value, _Integral) and not isinstance(value, bool)
+
+
 class RandomSampler(Sampler):
     def __init__(self, dataset, replacement=False, num_samples=None):
-        # MUST set sampler here
-        dataset.sampler = self
-        self.dataset = dataset
+        if not isinstance(replacement, (bool, np.bool_)):
+            raise ValueError("replacement must be a boolean")
+        if num_samples is not None:
+            if not _is_integer(num_samples) or num_samples < 0:
+                raise ValueError("num_samples must be a non-negative integer")
+            num_samples = int(num_samples)
+            if num_samples and _dataset_size(dataset) == 0:
+                raise ValueError("cannot sample from an empty dataset")
+        super().__init__(dataset)
         self.rep = replacement
         self._num_samples = num_samples
         self._shuffle_rng = np.random.default_rng(1)
@@ -51,17 +67,28 @@ class RandomSampler(Sampler):
     @property
     def num_samples(self):
         if self._num_samples is None:
-            return self.dataset.__real_len__() if hasattr(self.dataset,"__real_len__") else self.dataset.__len__()
+            return _dataset_size(self.dataset)
         return self._num_samples
 
     def __len__(self):
         return self.num_samples
 
     def __iter__(self):
-        n = self.dataset.__real_len__() if hasattr(self.dataset,"__real_len__") else self.dataset.__len__()
+        n = _dataset_size(self.dataset)
+        count = n if self._num_samples is None else self._num_samples
+        if count == 0:
+            return
+        if n == 0:
+            raise ValueError("cannot sample from an empty dataset")
         if self.rep:
-            return iter(self._shuffle_rng.integers(low=0, high=n, size=(self.num_samples,), dtype=np.int64).tolist())
-        return iter(self._shuffle_rng.permutation(n).tolist())
+            yield from self._shuffle_rng.integers(0, n, size=count, dtype=np.int64).tolist()
+            return
+        # Each complete pass visits every sample once, in a fresh random order.
+        passes, remainder = divmod(count, n)
+        for _ in range(passes):
+            yield from self._shuffle_rng.permutation(n).tolist()
+        if remainder:
+            yield from self._shuffle_rng.permutation(n)[:remainder].tolist()
 
 
 class SkipFirstBatchesSampler(Sampler):
@@ -89,17 +116,16 @@ class SubsetRandomSampler(Sampler):
             ......
             
         '''
-        # MUST set sampler here
-        dataset.sampler = self
-        self.dataset = dataset
-        self.indices = indice
-        dlen = dataset.__real_len__() if hasattr(dataset,"__real_len__") else dataset.__len__()
-        if len(indice) != 2 or indice[0] < 0 or indice[1] >= dlen or indice[0] >= indice[1]:
+        dlen = _dataset_size(dataset)
+        if (len(indice) != 2 or not all(_is_integer(i) for i in indice)
+                or not 0 <= indice[0] < indice[1] <= dlen):
             raise ValueError(
                 "SubsetRandomSampler: indice must be a non-empty range within dataset length {}".format(
                     dlen
                 )
             )
+        super().__init__(dataset)
+        self.indices = (int(indice[0]), int(indice[1]))
 
     def __iter__(self):
         return (int(i) + self.indices[0] for i in np.random.permutation(self.indices[1] - self.indices[0]))

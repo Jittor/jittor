@@ -1,84 +1,32 @@
-# C++ 控制台接口
+# 在 C++ 中运行 Jittor 模型
 
-[本栏目目录](index.md) · [English](cpp-console.en.md)
+[返回目录](index.md) · [English](cpp-console.en.md)
 
-控制台接口把 Jittor 的 Python 运行时嵌入到 C++17 程序里。它的数组桥接让带类型的
-C++ 数组进入 Jittor 运算时**少一次 Python 层拷贝**。
+如果主程序是 C++，模型用 Python 编写，可以在同一个进程中创建 `jittor::Console`。它持有一个 Python 解释器。下面把 C++ 的 2 × 3 数组传给 Jittor，逐元素平方，再把结果读回 C++。如果主程序是 Python，想调用已有的 C++ 算子，请看 [Torch 扩展](../compatibility/cpp-extensions.md)。
 
-## 生成并编译示例
+## 编译和运行
 
-两条配置命令要用同一个 Python 解释器：
+准备 Linux、g++、Python 开发头文件和共享库。在已安装 Jittor 的环境中运行下面一段命令。它在当前目录创建 `square.cc` 和 `square`。
 
 ```bash
-python -m jittor_utils.config --cxx-example > example.cc
-g++ -std=c++17 example.cc \
-  $(python -m jittor_utils.config --include-flags --libs-flags --cxx-flags) \
-  -o example
-./example
-```
-
-生成的源码包含控制台头文件并初始化一个嵌入运行时：
-
-```cpp
-#include <pyjt/pyjt_console.h>
+cat > square.cc <<'CPP'
+#include <bindings/pyjt/pyjt_console.h>
 #include <iostream>
 
 int main() {
     jittor::Console console;
-    console.run("print('hello jt console', flush=True)");
+    jittor::array<int, 2> x({2, 3}, {1, 2, 3, 4, 5, 6});
+    console.set_array("x", x);
+    console.run("y = x ** 2");
+    auto y = console.get_array<int, 2>("y");
+    std::cout << y(1, 2) << std::endl;
+    return y(1, 2) == 36 ? 0 : 1;
 }
+CPP
+g++ square.cc $(python -m jittor_utils.config --include-flags --libs-flags --cxx-flags) -o square
+./square
 ```
 
-Python 输出与 C++ 流交错时记得 flush。
+输出应为 `36`。`set_array` 的名字是 Python 变量名。`get_array<int, 2>` 的模板参数指定元素类型和维数，需要与结果匹配。`set` 和 `get` 可交换标量、字符串和标准容器。多次推理请复用同一个控制台，在循环外加载模型。
 
-## 交换标量与容器
-
-`set<T>` / `get<T>` 按名字与嵌入命名空间交换值：
-
-```cpp
-console.set<int>("count", 1);
-std::cout << console.get<int>("count") << std::endl;
-
-std::vector<int> values{1, 2, 3, 4};
-console.set("values", values);
-auto result = console.get<std::vector<int>>("values");
-```
-
-支持整数与浮点标量、字符串、vector、map 和 unordered_map。
-
-## 交换 Jittor 数组
-
-`jittor::array<T, N>` 记录固定的秩、形状和自有数据缓冲：
-
-```cpp
-jittor::array<int, 2> input({2, 3}, {6, 5, 4, 3, 2, 1});
-input(0, 0) = -1;
-console.set_array("input", input);
-console.run("output = input ** 2");
-auto output = console.get_array<int, 2>("output");
-
-std::cout << output.shape[0] << " " << output.shape[1] << std::endl;
-```
-
-`get_array<T, N>` 请求的类型和秩**必须与控制台命名空间里的值一致**。数组接口提供
-`shape`、`data`、`size()`、`nbyte()`、`dtype()`、`ndim()` 和按下标访问元素。
-
-## 跑一个模型
-
-数组可以直接作为普通 Python 模型代码的输入：
-
-```cpp
-jittor::array<float, 4> input({2, 3, 224, 224});
-std::memset(input.data.get(), 0, input.nbyte());
-console.set_array("input", input);
-console.run(R"(
-from jittor.models import resnet
-
-model = resnet.resnet18()
-prediction = model(input)
-)");
-auto prediction = console.get_array<float, 2>("prediction");
-```
-
-相关调用**共用一个 `Console` 实例**。反复创建嵌入解释器会破坏编译缓存复用，也让
-Python 运行时的生命周期管理复杂化。
+找不到 `Python.h` 时检查 Python 开发包。出现 `Python dynamic library not found` 时确认当前 Python 提供共享库。编译参数由当前解释器生成，更换环境后需要重新编译。

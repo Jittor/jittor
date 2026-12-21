@@ -321,8 +321,8 @@ register_fidelity(
 
 _DIV_FIDELITY_DETAIL = (
     "matches Torch integer and float division values through Jittor's native "
-    "div/floor_divide, including rounding_mode='trunc' and 'floor', but omits "
-    "device, layout, and out= semantics"
+    "div/floor_divide, including rounding_mode='trunc' and 'floor' and tensor "
+    "out= buffers, with limited device and layout support"
 )
 
 from .elementwise import div, divide

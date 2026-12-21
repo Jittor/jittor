@@ -1,35 +1,31 @@
-name: Question / 使用咨询
-description: Ask a question about using Jittor / 咨询 Jittor 使用问题
+name: 使用咨询 / Question
+description: 咨询 Jittor 原生接口或 Torch 兼容层用法 / Ask about native Jittor or the Torch compatibility layer
 title: "[Question] "
 labels: ["question"]
 body:
   - type: markdown
     attributes:
       value: |
-        提问前请先查阅 [Jittor 文档](https://cg.cs.tsinghua.edu.cn/jittor/assets/docs/index.html)。
-        Please check the documentation before asking.
+        提问前请查阅 [Jittor 2.0 文档](https://github.com/Jittor/jittor/blob/master/docs/index.md)，也可到[官方论坛](https://discuss.jittor.cn/)交流。
+        Check the [Jittor 2.0 docs](https://github.com/Jittor/jittor/blob/master/docs/index.en.md) or ask on the [community forum](https://discuss.jittor.cn/).
 
   - type: textarea
     id: question
     attributes:
-      label: 问题描述 / Your question
-      description: 清晰描述你的问题 / Describe your question clearly
+      label: 你的问题 / Your question
+      description: 你想实现什么？试过哪些方法，卡在哪一步？ / What are you trying to do, what have you tried, and where are you stuck?
     validations:
       required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: 环境与前端模式 / Environment and frontend mode
+      description: 如与环境有关，请注明 Jittor 和 Python 版本、系统、设备及前端。 / If relevant, include Jittor and Python versions, OS, device, and frontend.
+      placeholder: "Jittor 2.0.x, Python 3.11, Ubuntu 24.04, CPU, import jittor / jittor-compat (import torch)"
 
   - type: textarea
     id: context
     attributes:
-      label: 相关代码或截图 / Related code or screenshots
-      description: 如有相关代码请贴出 / Paste related code if applicable
-      render: python
-    validations:
-      required: false
-
-  - type: checkboxes
-    id: terms
-    attributes:
-      label: 确认 / Confirmation
-      options:
-        - label: 我已经查阅过文档 / I have checked the documentation
-          required: true
+      label: 最小示例与输出 / Minimal example and output
+      description: 请附相关命令、代码或报错，移除所有令牌和凭据。 / Include relevant commands, code, or errors. Remove all tokens and credentials.

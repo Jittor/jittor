@@ -1091,12 +1091,13 @@ VarHolder::VarHolder(VarPtr&& v) {
 }
 
 VarHolder::VarHolder(VarHolder* v) : var(v->var) {
-    var_owner_link = v->var_owner_link;
-    var_owner_next = v->var_owner_next;
-    if (var_owner_link) *var_owner_link = this;
-    if (var_owner_next) var_owner_next->var_owner_link = &var_owner_next;
-    v->var_owner_link = nullptr;
-    v->var_owner_next = nullptr;
+    // The source is freed without a destructor below. Unlink it while its
+    // address is valid, then publish this replacement without changing Var
+    // liveness. An explicitly released source must remain unpublished.
+    if (v->var_holder_prev) {
+        v->release_holder();
+        own_holder();
+    }
     runtime_holder_state().replace(v->holder_link, holder_link,
                                    v->pending_link, pending_link, this);
     capture_record = v->capture_record;
@@ -1436,12 +1437,8 @@ void VarHolder::drop_view() {
     delete previous;
 }
 
-static bool shares_physical_storage(Var* value, Var* base) {
-    // A pending share_with link is positive evidence before allocation. Two
-    // null pointers are not; after execution allocation identity is decisive.
-    std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
-    if (async_exec_inflight.load(std::memory_order_acquire) != 0)
-        ring_lock.lock();
+static bool shares_physical_storage_unlocked(Var* value, Var* base) {
+    if (!value || !base) return false;
     Var* slow = value;
     Var* fast = value;
     while (value) {
@@ -1457,6 +1454,15 @@ static bool shares_physical_storage(Var* value, Var* base) {
         if (slow && slow == fast) return false;
     }
     return false;
+}
+
+static bool shares_physical_storage(Var* value, Var* base) {
+    // A pending share_with link is positive evidence before allocation. Two
+    // null pointers are not; after execution allocation identity is decisive.
+    std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
+    if (async_exec_inflight.load(std::memory_order_acquire) != 0)
+        ring_lock.lock();
+    return shares_physical_storage_unlocked(value, base);
 }
 
 bool VarHolder::same_step_storage(VarHolder* other) {
@@ -1945,6 +1951,7 @@ void VarHolder::refresh_transpose_views(bool preserve_grad_policy, VarView* only
         bool rebase = state && !state->created_without_grad && state->source
             && (state->recorded_view_history || state->source->requires_grad())
             && state->creation_version != *state->version;
+        bool freeze_edge = rebase && state->recorded_view_history && !get_requires_grad();
         // Rebuilding a view after an unrecorded store is graph bookkeeping,
         // not a new user operation under that store's no-grad scope. Views
         // originally created with recording enabled keep a recorded producer.
@@ -1962,8 +1969,7 @@ void VarHolder::refresh_transpose_views(bool preserve_grad_policy, VarView* only
                 source->set_flag(VarFlags::_requires_grad_disabled, disabled);
                 runtime_flag_no_grad() = previous;
             }
-        } recording(rebase, var, rebase && state->recorded_view_history
-                    && !get_requires_grad());
+        } recording(rebase, var, freeze_edge);
         VarPtr value(var);
         bool fits = true;
         bool physical = !view || view->physical_storage;
@@ -1972,8 +1978,17 @@ void VarHolder::refresh_transpose_views(bool preserve_grad_policy, VarView* only
                 fits = false;
                 break;
             }
-            VarPtr next_value = apply_view_step(value.ptr, step,
-                                                record->physical_storage);
+            VarPtr next_value;
+            if (freeze_edge && !var->is_stop_grad()) {
+                // Snapshot the disabled source edge without permanently stopping
+                // the recorded view. Otherwise rebind_view_result must clone a
+                // stopped value and the alias becomes a new backward leaf.
+                AutogradPolicyOverride keep_producer(
+                    {false, autograd_policy.preserve_requires_grad_on_assignment});
+                next_value = apply_view_step(value.ptr, step, record->physical_storage);
+            } else {
+                next_value = apply_view_step(value.ptr, step, record->physical_storage);
+            }
             physical = physical && shares_physical_storage(next_value.ptr, value.ptr);
             value = move(next_value);
         }
@@ -2374,10 +2389,11 @@ void VarHolder::rebind_view_result(VarPtr&& v, bool preserve_grad_policy,
     note_rebind(this);
     drop_capture_record(this);
     assign_var(v.ptr, var, preserve_grad_policy);
+    const bool owned = var_holder_prev != nullptr;
     release_holder();
     var->release_both_liveness();
     var = v.ptr;
-    own_holder();
+    if (owned) own_holder();
     track_pending();
     v.ptr = nullptr;
     refresh_transpose_views(preserve_grad_policy, nullptr, preserve_copy_storage);
@@ -2521,8 +2537,9 @@ Var* VarHolder::grad_input() {
     return var;
 }
 
-VarHolder* VarHolder::storage_data_alias() {
-    VarHolder* alias = nullptr;
+// Pin ready storage independently of the holder, including for self-assignment.
+// A pending source still needs its ordinary detached producer.
+static VarPtr materialized_storage_alias(Var* var) {
     const size_t span = static_cast<size_t>(var->storage_span_bytes());
     if (var->mem_ptr && var->is_finished() && var->allocator
             && var->num > 0 && span > 0
@@ -2553,19 +2570,29 @@ VarHolder* VarHolder::storage_data_alias() {
         vp->set_flag(VarFlags::_stop_fuse, 1);
         vp->set_stop_grad();
         vp->finish_pending_liveness();
-        alias = new VarHolder(std::move(vp));
+        return vp;
     }
-    if (!alias) {
+    return {};
+}
+
+VarHolder* VarHolder::storage_data_alias() {
+    auto storage = materialized_storage_alias(var);
+    VarHolder* alias;
+    if (storage) {
+        alias = new VarHolder(std::move(storage));
+    } else {
         alias = new VarHolder(jittor::detach(var));
         alias->stop_grad();
     }
     // Tensor.data shares bytes but has an independent version counter and
     // trainability. Detach above shares the counter for its distinct contract.
-    // Mark the base storage externally visible so scalar read caches do not
-    // miss writes performed through the `.data` alias's separate token.
+    // Neither counter tracks writes through the other, including _copy_into.
+    // Both sides and their ordinary views must bypass scalar read caches.
     var->storage_version_token()->externally_visible.store(true, std::memory_order_relaxed);
     alias->var->autograd_alias = std::make_shared<AutogradAliasState>();
-    alias->var->set_storage_version(StorageVersionPtr::make(alias->var->id));
+    auto token = StorageVersionPtr::make(alias->var->id);
+    token->externally_visible.store(true, std::memory_order_relaxed);
+    alias->var->set_storage_version(move(token));
     return alias;
 }
 
@@ -2610,18 +2637,21 @@ VarHolder* VarHolder::strided_view_from(
     return out;
 }
 
-int64 VarHolder::physical_storage_numel() {
+int64 VarHolder::physical_storage_nbytes() {
     size_t elem_bytes = var->dsize();
-    if (elem_bytes == 0) return var->num;
     std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
     if (async_exec_inflight.load(std::memory_order_acquire) != 0)
         ring_lock.lock();
-    if (view && !view->physical_storage && view->physical_root_bytes >= 0) {
-        int64 cap_bytes = std::max(view->physical_root_bytes, var->storage_capacity_bytes);
-        return cap_bytes / static_cast<int64>(elem_bytes);
-    }
     int64 cap_bytes = var->storage_capacity_bytes;
-    if (view && view->physical_storage && view->base) {
+    if (view && !view->physical_storage && view->physical_root_bytes >= 0) {
+        // Only fall back to materialized-view provenance when this Var has no
+        // verified allocation capacity yet (so swapping onto a smaller tensor
+        // does not report the stale provenance size).
+        if (cap_bytes < 0)
+            cap_bytes = view->physical_root_bytes;
+    }
+    if (view && view->physical_storage && view->base
+            && shares_physical_storage_unlocked(var, view->base->var)) {
         Var* base_var = view->base->var;
         cap_bytes = std::max(cap_bytes, base_var->storage_capacity_bytes);
         int64 base_span = base_var->storage_span_bytes();
@@ -2633,6 +2663,15 @@ int64 VarHolder::physical_storage_numel() {
         if (view->physical_root_bytes >= 0)
             cap_bytes = std::max(cap_bytes, view->physical_root_bytes);
     }
+    for (Var* peer = var->share_next; peer && peer != var; peer = peer->share_next) {
+        cap_bytes = std::max(cap_bytes, peer->storage_capacity_bytes);
+        int64 peer_span = peer->storage_span_bytes();
+        if (peer_span > 0) {
+            int64 peer_reach = static_cast<int64>(
+                peer->storage_offset_bytes + static_cast<size_t>(peer_span));
+            cap_bytes = std::max(cap_bytes, peer_reach);
+        }
+    }
     int64 self_span = var->storage_span_bytes();
     if (self_span > 0) {
         int64 reach_bytes = static_cast<int64>(
@@ -2640,8 +2679,14 @@ int64 VarHolder::physical_storage_numel() {
         if (reach_bytes > cap_bytes) cap_bytes = reach_bytes;
     }
     return cap_bytes >= 0
-        ? (cap_bytes / static_cast<int64>(elem_bytes))
-        : (var->is_contiguous() ? var->num : 0);
+        ? cap_bytes
+        : (var->is_contiguous() ? var->num * static_cast<int64>(elem_bytes) : 0);
+}
+
+int64 VarHolder::physical_storage_numel() {
+    size_t elem_bytes = var->dsize();
+    if (elem_bytes == 0) return var->num;
+    return physical_storage_nbytes() / static_cast<int64>(elem_bytes);
 }
 
 VarHolder* VarHolder::strided_view_in_allocation(
@@ -2805,9 +2850,10 @@ VarHolder* VarHolder::start_grad() {
     auto alias_state = var->autograd_alias;
     auto dvar = jittor::detach(var);
     dvar->grad_hook = var->grad_hook;
+    const bool owned = var_holder_prev != nullptr;
     release_holder();
     std::swap(dvar.ptr, var);
-    own_holder();
+    if (owned) own_holder();
     track_pending();
     var->autograd_alias = move(alias_state);
     if (var->autograd_alias) {
@@ -2935,11 +2981,12 @@ VarHolder* VarHolder::assign_impl(VarHolder* v, bool preserve_grad_policy, bool 
     } else {
         assign_var(replacement.ptr, var, preserve_grad_policy);
     }
+    const bool owned = var_holder_prev != nullptr;
     release_holder();
     replacement->own_both_liveness();
     var->release_both_liveness();
     var = replacement.ptr;
-    own_holder();
+    if (owned) own_holder();
     track_pending();
     refresh_transpose_views(preserve_grad_policy);
     return this;
@@ -3484,6 +3531,9 @@ bool VarHolder::try_slice_fill_write(NanoVector starts, NanoVector lens,
     return true;
 }
 
+EXTERN_LIB list<VarPtr> fetcher;
+EXTERN_LIB list<VarPtr> fetcher_to_free;
+
 VarHolder* VarHolder::_update(VarHolder* v, bool logical_write) {
     if (!logical_write) {
         ExecutorEntryScope entry;
@@ -3491,9 +3541,53 @@ VarHolder* VarHolder::_update(VarHolder* v, bool logical_write) {
         // its producer remain the same: recorded consumers and saved backward
         // inputs still refer to this tensor, including on a nonleaf tensor.
         // A detached storage owner also pins the RHS for self/overlap cases.
-        auto replacement = jittor::detach(v->var);
-        sync_all(false);
-        runtime_executor().run_sync({var, replacement.ptr}, false, false);
+        auto replacement = materialized_storage_alias(v->var);
+        const bool is_unbacked_empty_rhs = !replacement
+            && v->var->num == 0 && v->var->storage_span_bytes() == 0
+            && v->var->is_finished() && v->var->allocator
+            && v->var->storage_offset_bytes == 0
+            && v->var->storage_capacity_bytes <= 0
+            && !v->var->share_src && !v->var->share_next && !v->view
+            && !v->var->flag(VarFlags::_kept) && !v->var->flag(VarFlags::_execution_failed)
+            && !keep_graph && !graph_capture_active() && !state_capture_active()
+            && async_exec_inflight.load(std::memory_order_acquire) == 0;
+        if (is_unbacked_empty_rhs) {
+            VarPtr empty_rep(v->var->shape, v->var->dtype());
+            empty_rep->storage_strides = v->var->storage_strides;
+            empty_rep->storage_offset_bytes = 0;
+            empty_rep->storage_capacity_bytes = 0;
+            empty_rep->mem_ptr = nullptr;
+            empty_rep->allocation = 0;
+            empty_rep->allocator = v->var->allocator;
+            empty_rep->placement = v->var->placement;
+            empty_rep->device_id = v->var->device_id;
+            empty_rep->set_flag(VarFlags::_stop_fuse, 1);
+            empty_rep->set_stop_grad();
+            empty_rep->finish_pending_liveness();
+            replacement = std::move(empty_rep);
+        }
+        const bool replacement_ready = static_cast<bool>(replacement);
+        if (!replacement) replacement = jittor::detach(v->var);
+        bool skip_sync = false;
+        if (replacement_ready && !check_graph && !keep_graph
+                && !graph_capture_active() && !state_capture_active()
+                && async_exec_inflight.load(std::memory_order_acquire) == 0
+                && fetcher.empty() && fetcher_to_free.empty()
+                && var->is_finished() && !var->share_src && !var->capture_owners
+                && !var->flag(VarFlags::_kept) && !var->flag(VarFlags::_execution_failed)) {
+            bool has_pending_reader = false;
+            for (Op* consumer : var->_outputs) {
+                if (!consumer->is_finished()) {
+                    has_pending_reader = true;
+                    break;
+                }
+            }
+            skip_sync = !has_pending_reader;
+        }
+        if (!skip_sync) {
+            sync_all(false);
+            runtime_executor().run_sync({var, replacement.ptr}, false, false);
+        }
         // Existing views retain their old allocation. Retain this tensor's
         // view provenance for autograd guards, but detach its writeback owner.
         if (view) unlink_view_owner(view);
@@ -3513,9 +3607,16 @@ VarHolder* VarHolder::_update(VarHolder* v, bool logical_write) {
         var->device_id = replacement->device_id;
         var->placement = replacement->placement;
         auto version = var->storage_version_token();
-        var->share_with(replacement.ptr);
-        var->set_storage_version(move(version));
-        CHECK(var->alloc(replacement->allocator));
+        if (is_unbacked_empty_rhs) {
+            var->storage_offset_bytes = 0;
+            var->storage_capacity_bytes = 0;
+            var->set_storage_version(move(version));
+            CHECK(var->alloc(replacement->allocator));
+        } else {
+            var->share_with(replacement.ptr);
+            var->set_storage_version(move(version));
+            CHECK(var->alloc(replacement->allocator));
+        }
         scalar_read_storage_epoch.fetch_add(1, std::memory_order_relaxed);
         return this;
     }
@@ -3539,11 +3640,12 @@ VarHolder* VarHolder::_update(VarHolder* v, bool logical_write) {
         v->var->set_flag(VarFlags::_placement_published);
     note_rebind(this);
     drop_capture_record(this);
+    const bool owned = var_holder_prev != nullptr;
     release_holder();
     v->var->own_both_liveness();
     var->release_both_liveness();
     var = v->var;
-    own_holder();
+    if (owned) own_holder();
     track_pending();
     var->set_flag(VarFlags::_out_hint);
     refresh_transpose_views();
@@ -3685,9 +3787,7 @@ ItemData VarHolder::item_without_migration() {
 vector<uint64> VarHolder::step_guarded_storage_version() {
     if (!var->is_finished() || !var->mem_ptr || !var->allocator
             || dynamic_cast<ForeignAllocator*>(var->allocator)) return {};
-    auto token = var->storage_version_token();
-    if (token->externally_visible.load(std::memory_order_relaxed)) return {};
-    return {uint64(var->id), token->identity, token->value.load(std::memory_order_relaxed)};
+    return host_cache_version();
 }
 
 // Keep the executor entry lock held across validation and the read.
@@ -3965,7 +4065,11 @@ ItemData VarHolder::read_item(bool migrate) {
             int64 elem_off = 0;
             bool has_getitem_off = false;
             for (int hops = 0; hops < 4 && cur && !cur->is_finished(); ++hops) {
-                if (cur->share_src && host_value_ready(cur->share_src)
+                Op* op = cur->input();
+                // Sharing an allocation does not imply sharing its current value.
+                // A pending writer (e.g. fused SGD) must run before we read it.
+                if (cur->share_src && op && op->is_storage_view()
+                        && host_value_ready(cur->share_src)
                         && cur->share_src->is_contiguous()
                         && cur->share_src->dtype() == dt
                         && cur->share_offset >= 0
@@ -3979,7 +4083,6 @@ ItemData VarHolder::read_item(bool migrate) {
                         dsize);
                     return true;
                 }
-                Op* op = cur->input();
                 if (!op || op->_inputs.size() != 1)
                     return false;
                 if ((has_op("clone") && op->is_op(clone_id))
@@ -4087,6 +4190,14 @@ void poll_fetches() {
     ExecutorEntryScope entry;
     event_queue.flush();
 #endif
+}
+
+bool has_pending_graph() {
+    auto& holder_state = runtime_holder_state();
+    return check_graph || keep_graph || graph_capture_active()
+        || async_exec_inflight.load(std::memory_order_acquire) != 0
+        || holder_state.pending_size() != 0
+        || !fetcher.empty() || !fetcher_to_free.empty();
 }
 
 void sync_all(bool device_sync) {

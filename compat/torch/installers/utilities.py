@@ -1265,16 +1265,14 @@ def assert_close(actual, expected, *, rtol=None, atol=None, equal_nan=False,
                  check_device=True, check_dtype=True, check_layout=True,
                  check_stride=False, msg=None, **kwargs):
     import numpy as np
-    if isinstance(actual, jt.Var) and isinstance(expected, jt.Var):
-        if check_dtype and actual.dtype != expected.dtype:
-            raise AssertionError(
-                msg if isinstance(msg, str) and msg
-                else f"Tensor dtype mismatch: {actual.dtype} != {expected.dtype}"
-            )
-    a = _to_numpy_for_compare(actual)
-    b = _to_numpy_for_compare(expected)
     if (rtol is None) != (atol is None):
         raise ValueError("Both rtol and atol must be specified or both omitted")
+    if isinstance(actual, jt.Var) and isinstance(expected, jt.Var):
+        if check_dtype and actual.dtype != expected.dtype:
+            detail = f"Tensor dtype mismatch: {actual.dtype} != {expected.dtype}"
+            raise ErrorMeta(AssertionError, detail).to_error(msg)
+    a = _to_numpy_for_compare(actual)
+    b = _to_numpy_for_compare(expected)
     if rtol is None:
         is_bf16 = (
             (isinstance(actual, jt.Var) and "bfloat16" in str(actual.dtype))
@@ -1284,8 +1282,12 @@ def assert_close(actual, expected, *, rtol=None, atol=None, equal_nan=False,
             rtol, atol = 1.6e-2, 1e-5
         else:
             rtol, atol = _default_close_tolerances(np.result_type(a.dtype, b.dtype), legacy=False)
-    err_msg = msg(a, b) if callable(msg) else (msg or "")
-    np.testing.assert_allclose(a, b, rtol=rtol, atol=atol, equal_nan=equal_nan, err_msg=err_msg)
+    try:
+        np.testing.assert_allclose(a, b, rtol=rtol, atol=atol, equal_nan=equal_nan)
+    except AssertionError as error:
+        if msg is None:
+            raise
+        raise ErrorMeta(AssertionError, str(error)).to_error(msg) from None
 
 
 def assert_allclose(actual, expected, rtol=None, atol=None, equal_nan=True, msg=""):

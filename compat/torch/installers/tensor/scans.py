@@ -87,6 +87,9 @@ def cumprod(input, dim=-1, dtype=None, out=None, axis=None, **kwargs):
                 # Inclusive doubling scan keeps integer products exact, including
                 # wraparound, and keeps double products in the autograd graph.
                 width = int(result.shape[actual_dim])
+                if width == 1:
+                    # The loop would return the input itself, even under no_grad.
+                    result = result.clone()
                 stride = 1
                 while stride < width:
                     prefix = result.narrow(actual_dim, 0, stride)

@@ -1,16 +1,33 @@
-# 线性代数 API
+# jittor.linalg
 
-[本栏目目录](index.md) · [English](linalg.en.md)
+[返回目录](index.md) · [English](linalg.en.md)
 
-`jittor.linalg` 覆盖矩阵分解、线性方程求解、特征值例程、范数和爱因斯坦求和。
+解线性方程、分解矩阵和计算范数。
 
-矩阵求解与分解前应核对维度、dtype 和设备要求；需要一般张量运算时查看核心 API。
+原生教程演示如何[用 QR 分解拟合直线](../tutorials/least_squares.md)。
+
+| 用途 | 接口 |
+|---|---|
+| 求解方阵线性方程组 | [`jittor.linalg.solve`](reference/linalg-solve.md) |
+| 利用三角结构求解方程 | [`jittor.linalg.solve_triangular`](reference/linalg-solve-triangular.md) |
+| 分解对称正定矩阵 | [`jittor.linalg.cholesky`](reference/linalg-cholesky.md) |
+| 构造正交基、拟合最小二乘模型 | [`jittor.linalg.qr`](reference/linalg-qr.md) |
+| 分解矩阵，观察各方向的尺度 | [`jittor.linalg.svd`](reference/linalg-svd.md) |
+| 按指定轴求向量长度 | [`jittor.linalg.vector_norm`](reference/linalg-vector-norm.md) |
+
+<!-- sphinx-only
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+reference/linalg-solve
+reference/linalg-solve-triangular
+reference/linalg-cholesky
+reference/linalg-qr
+reference/linalg-svd
+reference/linalg-vector-norm
+```
+-->
 
 :::{autopublicmodule} jittor.linalg
 :::
-
-## 相关页面
-
-- [核心 API](core.md)
-- [概率分布 API](distributions.md)
-- [快速开始](../getting-started/quickstart.md)

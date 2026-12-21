@@ -490,10 +490,11 @@ void FusedOp::execute_fused_prepared(JK& jk) {
     }
     if (tier0_try_execute_fused(this, jk))
         return;
+    // NVRTC can compile and execute the miss without reaching OpCompiler.
+    LOGvv << "Jit op key not found:" << jk.to_cstring();
     if (nvrtc_try_compile_and_run(this, jk))
         return;
     string jit_key = jk.to_string();
-    LOGvv << "Jit op key not found:" << jit_key;
     // compile JIT op
     context_owner = std::make_shared<FusedOpContext>();
     context = context_owner.get();
@@ -1193,6 +1194,10 @@ bool FusedOp::try_resolve_cached_kernel(
     if (!exec_plan_cache_enable.load(std::memory_order_relaxed) || profiler_enable || jit_search_kernel
             || jit_tier_mode() == 0 || ops.empty() || ops.size() > kMaxCachedFusedOps)
         return false;
+    // Neither structured cache includes the fused definition's generation.
+    // A replacement needs the full key, as does a request to log cache hits.
+    if (PREDICT_BRANCH_NOT_TAKEN(!definition().compile_identity.empty()) || V_ON(100))
+        return false;
     if (seg_backend != BackendId::Cpu && seg_backend != BackendId::Cuda)
         return false;
     const uint8_t loop_opt_tag = classify_loop_options(loop_options);
@@ -1296,6 +1301,7 @@ void FusedOp::store_resolved_kernel(
         BackendId seg_backend, bool uniform_backend, BackendId requested_backend,
         CachedExecPlan* cached_plan, size_t rid, const CachedSegmentWire* wire) {
     if (!context_owner || context != context_owner.get()) return;
+    if (PREDICT_BRANCH_NOT_TAKEN(!definition().compile_identity.empty())) return;
     // Never cache if prepare_fused_key enabled compile_shapes or any custom loop option.
     if (classify_loop_options(loop_options) == 255) return;
     try {

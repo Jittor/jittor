@@ -87,11 +87,8 @@ CPU 检查、导入成功、默认 RNG 或同一随机算子的一次执行，�
 只比较默认流与显式 Generator 的小规模调用，并记录 offset 接口是否存在。
 须先由操作者完成设备准入和独立缓存配置；工具不代替资源许可，不构建 Core。
 
-```bash
-# 使用与所选框架匹配的已构建 ACL Core，并先完成设备/资源准入。
-JT_BACKEND=acl JITTOR_NO_BUILD=1 python tools/probes/acl/private_generator_repro.py \
-  --run --ordinal "$ACL_USER_ORDINAL"
-```
+复现工具位于 `tools/probes/acl/private_generator_repro.py`，必须在已配置 CANN 和可用设备的主机上指定调度器分配的逻辑编号。
+
 
 调用使用逻辑 `cuda:<user ordinal>` API，必须由 Jittor-owned Torch 和真实 backend 2
 证明 ACL 归属；该拼写不代表 CUDA 硬件。报告包含实际接口来源、原始错误和回退计数。

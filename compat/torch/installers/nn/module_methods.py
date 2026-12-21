@@ -1,6 +1,6 @@
 from ...fidelity import register_api_bindings
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
-from jittor._core.module import _walk
+from jittor._core.module import _WALK_CHILDREN, _walk, _walk_modules
 from jittor._core.state_dict_hooks import apply_load_post, apply_load_pre, has_load_post_hooks
 import collections as _collections
 from collections.abc import MutableMapping as _MutableMapping
@@ -1646,25 +1646,59 @@ def _zero_grad_fast_params(self):
     epoch_key = (_core_module._TRAIN_TREE_EPOCH, _core_module._VAR_TREE_EPOCH)
     cached = _ZERO_GRAD_PARAM_CACHE.get(self)
     if cached is not None and cached[0] == epoch_key:
-        return cached[1], epoch_key
+        return cached[1]
     # Check if every module in the cached walk uses default _var_attrs / _var_roles
     # (otherwise dynamic custom parameter mappings must be re-walked every call).
     walk_all = _core_module._walk_cached_tuple(self)
     if walk_all is None:
-        return None, epoch_key
+        return None
     default_va = _core_module.Module._var_attrs
     default_vr = _core_module.Module._var_roles
     for _, mod in walk_all:
         if (type(mod)._var_attrs is not default_va
                 or type(mod)._var_roles is not default_vr
                 or mod.__dict__.get("_torch_parameter_mapping_override") is not None):
-            return None, epoch_key
+            return None
     params = tuple(p for _, p in self._iter_named_vars("parameters", True))
     if params:
         _register_leaf_params(params)
     if (_core_module._TRAIN_TREE_EPOCH, _core_module._VAR_TREE_EPOCH) == epoch_key:
         _ZERO_GRAD_PARAM_CACHE[self] = (epoch_key, params)
-    return params, epoch_key
+    return params
+
+
+def _zero_grad_live_modules(root):
+    """Read each registered child as reached, including later siblings."""
+    pending = [iter((root,))]
+    seen = {}
+    while pending:
+        for module in pending[-1]:
+            if not isinstance(module, jt.Module) or id(module) in seen:
+                continue
+            seen[id(module)] = module
+            if type(module).dfs not in _WALK_CHILDREN:
+                # Retain custom traversal for modules that supply their own dfs.
+                yield from _walk_modules(module)
+                continue
+            yield module
+            pending.append(iter(module._modules.values()))
+            break
+        else:
+            pending.pop()
+
+
+def _zero_grad_live_params(self):
+    """Snapshot only each module's own parameters before releasing gradients."""
+    seen = {}
+    for module in _zero_grad_live_modules(self):
+        for _, param, role in module._var_roles():
+            if role != "parameter" or id(param) in seen:
+                continue
+            # Hold the parameters as the public parameter view does, so
+            # identities stay unique even if a callback removes a child.
+            seen[id(param)] = param
+            _register_leaf_params((param,))
+            yield param
 
 
 def _zero_grad(self, set_to_none=True):
@@ -1676,105 +1710,52 @@ def _zero_grad(self, set_to_none=True):
     accumulation are both written as ``if p.grad is not None``, so every
     parameter gets skipped and no error is ever raised.
     """
-    try:
-        parameters = self.parameters
-        original, code, defaults = _ZERO_GRAD_PARAMETERS
-        if (type(parameters) is _types.MethodType
-                and parameters.__self__ is self and parameters.__func__ is original
-                and original.__code__ is code and original.__defaults__ is defaults):
-            fast_params, epoch_key = _zero_grad_fast_params(self)
-            if set_to_none is True:
-                # Use the native C++ slot clearer for stock gradient slots;
-                # prefer the epoch-cached parameter list when valid, else fall
-                # back to parameters()._try_fast_materialize().
-                from ...optimizer_adam import _clear_module_grad_slots, _grad_slot_protocol_intact
-                from ...context import get_install_context
-                frontend = get_install_context(jt).target_namespace
-                if _grad_slot_protocol_intact(frontend, check_grad_setter=True):
-                    canonical = (frontend.Tensor, frontend.nn.Parameter)
-                    if fast_params is not None:
-                        if (all(type(p) in canonical for p in fast_params)
-                                and _clear_module_grad_slots(fast_params)):
-                            return None
-                    else:
-                        view = parameters()
-                        if (view._try_fast_materialize()
-                                and all(type(p) in canonical for p in view._items)
-                                and _clear_module_grad_slots(view._items)):
-                            return None
-                if fast_params is not None:
-                    ep_t, ep_v = epoch_key
-                    for p in fast_params:
-                        grad = getattr(p, "_torch_grad", None)
-                        if grad is not None:
-                            p.grad = None
-                        if _core_module._TRAIN_TREE_EPOCH != ep_t or _core_module._VAR_TREE_EPOCH != ep_v:
-                            # Tree mutated during grad clearing: finish via live walk.
-                            for _, lp in self._iter_named_vars("parameters", True):
-                                _register_leaf_params((lp,))
-                                if getattr(lp, "_torch_grad", None) is not None:
-                                    lp.grad = None
-                            break
+    parameters = self.parameters
+    original, code, defaults = _ZERO_GRAD_PARAMETERS
+    stock = (type(parameters) is _types.MethodType
+             and parameters.__self__ is self and parameters.__func__ is original
+             and original.__code__ is code and original.__defaults__ is defaults)
+
+    params = None
+    if stock and type(set_to_none) is bool:
+        params = _zero_grad_fast_params(self)
+        if set_to_none:
+            from ...optimizer_adam import _clear_module_grad_slots, _grad_slot_protocol_intact
+            from ...context import get_install_context
+            frontend = get_install_context(jt).target_namespace
+            if _grad_slot_protocol_intact(frontend, check_grad_setter=True):
+                if params is None:
+                    view = parameters()
+                    if view._try_fast_materialize():
+                        params = view._items
+                canonical = (frontend.Tensor, frontend.nn.Parameter)
+                if (params is not None and all(type(p) in canonical for p in params)
+                        and _clear_module_grad_slots(params)):
                     return None
-                holders = []
-                for _, p in self._iter_named_vars("parameters", True):
-                    _register_leaf_params((p,))
-                    holders.append(p)
-                    grad = getattr(p, "_torch_grad", None)
-                    if grad is not None:
-                        p.grad = None
-                return None
-            if fast_params is not None:
-                if set_to_none:
-                    ep_t, ep_v = epoch_key
-                    for p in fast_params:
-                        grad = getattr(p, "_torch_grad", None)
-                        if grad is not None:
-                            p.grad = None
-                        if _core_module._TRAIN_TREE_EPOCH != ep_t or _core_module._VAR_TREE_EPOCH != ep_v:
-                            for _, lp in self._iter_named_vars("parameters", True):
-                                _register_leaf_params((lp,))
-                                if getattr(lp, "_torch_grad", None) is not None:
-                                    lp.grad = None
-                            break
-                    return None
-                pending = []
-                for p in fast_params:
-                    grad = getattr(p, "_torch_grad", None)
-                    if grad is not None:
-                        pending.append(grad)
-                if pending:
-                    from ..tensor.method_api import _api_zero_batch
-                    _api_zero_batch(pending)
-                return None
-        pending = []
-        for p in parameters():
-            grad = getattr(p, "_torch_grad", None)
-            if set_to_none:
-                if grad is not None:
-                    # The setter clears this parameter's slots in every
-                    # owning optimizer, without touching unrelated gradients.
-                    p.grad = None
-            elif grad is not None:
-                # In place, so ``.grad`` stays the *same object* the way torch
-                # leaves it: torch's ``zero_grad(set_to_none=False)`` zeroes the
-                # existing tensor, and callers rely on that identity. Handing
-                # back a fresh ``zeros_like`` is numerically identical but makes
-                # ``[p.grad for p in model.parameters()]`` hold one gradient set
-                # per step instead of one in total. Zeroing in place also avoids
-                # the ``jt.zeros`` trap recorded here before: that built a native
-                # Var, whose dtype prints as "float32" where the parameter's
-                # prints as "torch.float32", and which loses every Tensor method.
-                #
-                # The whole list is zeroed after the loop: each ``zero_``
-                # resolves the storage's pending readers first, and doing that
-                # per parameter drained the device between 199 writes.
-                pending.append(grad)
-        if pending:
-            from ..tensor.method_api import _api_zero_batch
-            _api_zero_batch(pending)
-    except EXPECTED as exc:
-        swallowed("torch/installers/nn.py _zero_grad: for p in self.parameters():", exc)
+            # A setter or gradient finalizer may change the remaining tree.
+            params = None
+
+    if params is None:
+        params = _zero_grad_live_params(self) if stock else parameters()
+
+    pending = []
+    for p in params:
+        grad = getattr(p, "_torch_grad", None)
+        if grad is None:
+            continue
+        if set_to_none is False:
+            # Keep tensor identity and resolve pending readers in one batch.
+            pending.append(grad)
+        elif set_to_none:
+            # Let the setter release this gradient before advancing the walk.
+            del grad
+            p.grad = None
+        else:
+            # A custom truth test can inspect the preceding parameter.
+            grad.zero_()
+    if pending:
+        from ..tensor.method_api import _api_zero_batch
+        _api_zero_batch(pending)
     return None
 
 

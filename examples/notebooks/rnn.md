@@ -252,7 +252,7 @@ x_demo, t_demo, p_demo = make_batch(T=8, B=3, seed=0)
 print("输入", x_demo.shape, "（seq, batch, feature）")
 print("目标", t_demo.shape, " 标记位置", p_demo)
 print("目标就是标记位置上的那个值:", np.round(t_demo.numpy().ravel(), 3))
-print("\n常数基线：永远输出 0，MSE ≈ 1/3，命中率 0")
+print("\n常数基线：永远输出 0，MSE ≈ 1/3，容差 0.2 时期望命中率 20%")
 ```
 
 两个网络。`RNN` 是上面那个手写循环，`LSTM` 是手写门控——都从零开始，用同一套代码路径，

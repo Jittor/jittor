@@ -138,7 +138,7 @@ def _avg_pool_nd(x, rank, kernel_size, stride, padding, ceil_mode,
                 return fast
     window = ["i{}*{}-{}+i{}".format(2 + a, strides[a], pads[a], 2 + rank + a)
               for a in range(rank)]
-    with device_scope_like(x):
+    with device_scope_like(x, prefer_reference=True):
         summed = x.reindex(
             [x.shape[0], x.shape[1]] + out_sizes + list(kernel),
             ["i0", "i1"] + window,
@@ -249,7 +249,7 @@ def adaptive_avg_pool2d(input, output_size):
     if out_height == 1 and out_width == 1:
         return jt.mean(input, [2, 3], keepdims=True)
 
-    with device_scope_like(input):
+    with device_scope_like(input, prefer_reference=True):
         start_height, end_height, max_height = _adaptive_axis(height, out_height)
         start_width, end_width, max_width = _adaptive_axis(width, out_width)
         pixel_count = (end_height - start_height).reshape(out_height, 1) * (

@@ -212,6 +212,11 @@ def find_cuda_library(name, component=None):
         path = cuda_wheel_stack.find_library(name, component)
         if path:
             return path
+    matches = _cuda_library_candidates(name)
+    return matches[0] if matches else None
+
+
+def _cuda_library_candidates(name):
     dirs = cuda_lib_dirs or [globals().get("cuda_lib", ""), globals().get("cuda_bin", "")]
     if os.name == "nt":
         patterns = (name + "64*.dll", name + "*.dll")
@@ -226,10 +231,22 @@ def find_cuda_library(name, component=None):
         for pattern in patterns:
             matches.extend(glob.glob(os.path.join(directory, pattern)))
     matches = [os.path.abspath(path) for path in matches if os.path.isfile(path)]
-    if not matches:
+    return sorted(matches, key=_cuda_library_sort_key)
+
+
+def _find_external_nvrtc(cuda_major):
+    """Only NVRTC has a Toolkit fallback with a known Linux ABI mapping."""
+    if platform.system() != "Linux" or install_cuda.cuda_wheel._truthy(
+            os.environ.get("JITTOR_CUDA_WHEEL_STRICT")):
         return None
-    matches.sort(key=_cuda_library_sort_key)
-    return matches[0]
+    # Match the runtime wheel, even when a different nvcc compiled the code.
+    # Load the checked target so an unversioned alias cannot bypass the check.
+    pattern = re.compile(r"libnvrtc\.so\.%d(?:\.[0-9]+)*" % cuda_major)
+    for path in _cuda_library_candidates("nvrtc"):
+        target = os.path.realpath(path)
+        if pattern.fullmatch(os.path.basename(target)):
+            return target
+    return None
 
 
 def cuda_library_link_flags(name, path=None):
@@ -247,6 +264,9 @@ def preload_cuda_library(name, required=False):
 
     if cuda_wheel_stack:
         paths = cuda_wheel_stack.preload_paths(name)
+        if not paths and name == "nvrtc":
+            path = _find_external_nvrtc(cuda_wheel_stack.cuda_major)
+            paths = [path] if path else []
     else:
         path = find_cuda_library(name)
         paths = [path] if path else []
@@ -1106,11 +1126,13 @@ if os.name == 'nt':
         cc_flags = cc_flags.replace("-lstdc++", "")
         cc_flags = cc_flags.replace("-ldl", "")
         cc_flags += f" -L\"{py3_link_path}\" -lpython3{sys.version_info.minor} "
-        cc_flags += " -EHa -MD -utf-8 "
+        # System Visual Studio and the bundled toolchain both include
+        # Windows headers; neither may redefine C++ min/max APIs as macros.
+        cc_flags += " -EHa -MD -utf-8 -DNOMINMAX "
         import jittor_utils
         if jittor_utils.msvc_path:
             mp = jittor_utils.msvc_path
-            cc_flags += f' -nologo -I"{mp}\\VC\\include" -I"{mp}\\win10_kits\\include\\ucrt" -I"{mp}\\win10_kits\\include\\shared" -I"{mp}\\win10_kits\\include\\um" -DNOMINMAX '
+            cc_flags += f' -nologo -I"{mp}\\VC\\include" -I"{mp}\\win10_kits\\include\\ucrt" -I"{mp}\\win10_kits\\include\\shared" -I"{mp}\\win10_kits\\include\\um" '
             cc_flags += f' -L"{mp}\\VC\\lib" -L"{mp}\\win10_kits\\lib\\um\\x64" -L"{mp}\\win10_kits\\lib\\ucrt\\x64" '
         win_libpaths = {}
         def fix_cl_flags(cmd):
@@ -1423,11 +1445,12 @@ def core_source_signature(root=None):
     deliberately absent. ``cache_path`` is already partitioned by compiler
     version, Python version and cuda key, so a toolchain change lands in a
     different cache directory and gets a cold build rather than a stale one.
-    Costs about 3 ms for ~600 files, which is what makes it affordable on
-    every import.
+    ACL metadata views also use this check during requests. Independent
+    roots are scanned concurrently on ACL, bounded to four host threads per
+    call; every invocation still walks and stats every file. No filesystem
+    observation or successful validation is retained between calls.
     """
     tree = jittor_path if root is None else root
-    signature = {}
     roots = [("src", core_root(tree) if root is None else os.path.join(tree, "src"))]
     for backend in ("cpu", "cuda", "acl", "rocm", "corex", "comm"):
         try:
@@ -1435,16 +1458,40 @@ def core_source_signature(root=None):
         except FileNotFoundError:
             continue
         roots.append(("backends/" + backend, backend_directory))
-    for top, root_dir in roots:
+
+    def scan_root(item):
+        top, root_dir = item
+        signature = {}
         for directory, _, names in os.walk(root_dir):
+            # Only the directory prefix needs normalizing. Repeating relpath
+            # for every file re-splits the same absolute roots in hot source
+            # checks; each file still gets a fresh stat on every invocation.
+            relative = os.path.relpath(directory, root_dir)
+            prefix = top if relative == "." else os.path.join(top, relative)
             for name in names:
                 path = os.path.join(directory, name)
                 try:
                     info = os.stat(path)
                 except OSError:
                     continue
-                signature[os.path.join(top, os.path.relpath(path, root_dir))] = \
+                signature[os.path.join(prefix, name)] = \
                     [info.st_mtime_ns, info.st_size]
+        return signature
+
+    # Source validation precedes each publication of a writable host alias.
+    # Reusing a positive verdict across those accesses would miss external
+    # writers. Overlap independent filesystem I/O instead, without adding a
+    # persistent pool (or inheritable validation state) to the runtime.
+    if build_config.backend == "acl" and len(roots) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(4, len(roots))) as pool:
+            parts = list(pool.map(scan_root, roots))
+    else:
+        parts = map(scan_root, roots)
+    signature = {}
+    # Preserve root order and propagate worker errors before a result escapes.
+    for part in parts:
+        signature.update(part)
     return signature
 
 

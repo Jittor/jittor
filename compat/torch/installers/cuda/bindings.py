@@ -23,6 +23,7 @@ from .api import (
     _Event,
     _MatmulBackend,
     _PrecisionBackend,
+    _ExternalStream,
     _Stream,
     _StreamContext,
     _api_accelerator_current_accelerator,
@@ -206,9 +207,14 @@ def _install_cuda(g, registry=None):
     # stub classes referenced in annotations / guarded paths
     cuda.CUDAGraph = CUDAGraph
     cuda.Stream = _Stream
-
-
+    cuda.ExternalStream = _ExternalStream
     cuda.Event = _Event
+    streams = _types.ModuleType("torch.cuda.streams")
+    streams.Stream = cuda.Stream
+    streams.ExternalStream = cuda.ExternalStream
+    streams.Event = cuda.Event
+    cuda.streams = streams
+    _modules["torch.cuda.streams"] = streams
     g.Stream = cuda.Stream
     g.Event = cuda.Event
     g.CUDAGraph = cuda.CUDAGraph

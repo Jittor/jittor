@@ -6,10 +6,10 @@ integer/bool mask tensor, doing a separate GPU->CPU sync and 1-element scalar
 kernel per iteration causes hundreds of pipeline stalls.
 
 This module lazily snapshots the small contiguous parent tensor ONCE on the first
-host readback, guarded by ``(var_ptr, _saved_storage_version())`` so any in-place
-mutation automatically invalidates the snapshot. It is completely disabled during
-StepCapture tracing (``keep_graph == 2``) so host readback accounting and control-flow
-refusal remain exact.
+host readback. Lookups compare the stored version with ``_host_cache_version()``,
+which rejects storage writable through an independent counter or raw pointer.
+During StepCapture tracing (``keep_graph == 2``), a cache hit still counts as a
+host readback so value-dependent control flow cannot be replayed.
 """
 
 import numpy as np
@@ -29,11 +29,11 @@ _MAX_ITER_ELEMS_ACL = 1024
 _MAX_WHERE_BASE_ELEMS = 8192
 
 # Plain dict keyed by id(var) avoids Var.__setattr__ -> get_tensor_object_state overhead.
-# Every lookup verifies (var.var_ptr == ptr and var._saved_storage_version() == ver), so
-# recycled Python object IDs or in-place storage mutations can never produce stale hits.
+# Store only nonempty versions. The empty guard for externally visible storage
+# must never match, even when the address escaped after a tag was created.
 _HOST_TAGS = {}
 _HOST_TAGS_MAX = 4096
-# Snapshot cache keyed by C++ var_ptr (validated by _saved_storage_version()) so
+# Snapshot cache keyed by C++ var_ptr (validated by _host_cache_version()) so
 # fresh Python VarHolder wrappers returned by op._inputs() share the exact same
 # host numpy snapshot with downstream views.
 _HOST_SNAP_NP = {}
@@ -42,7 +42,7 @@ _HOST_SNAP_NP_MAX = 256
 
 def _get_or_snap_base_np(base):
     cur_ptr = base.var_ptr
-    cur_ver = base._saved_storage_version()
+    cur_ver = base._host_cache_version()
     snap = _HOST_SNAP_NP.get(cur_ptr)
     if snap is not None and snap[0] == cur_ver:
         return cur_ptr, cur_ver, snap[1]
@@ -124,14 +124,18 @@ def tag_iter_elements(parent, elems):
         _HOST_TAGS.clear()
     tags = _HOST_TAGS
     for i, elem in enumerate(elems):
-        tags[id(elem)] = ("elem", parent, i, elem.var_ptr, elem._saved_storage_version())
+        ver = elem._host_cache_version()
+        if ver:
+            tags[id(elem)] = ("elem", parent, i, elem.var_ptr, ver)
     return elems
 
 
 def _get_parent_snap_list(parent, allow_sync):
     snap = getattr(parent, "_jt_host_snap_list", None)
     cur_ptr = parent.var_ptr
-    cur_ver = parent._saved_storage_version()
+    cur_ver = parent._host_cache_version()
+    if not cur_ver:
+        return None
     if snap is not None and snap[0] == cur_ptr and snap[1] == cur_ver:
         return snap[2]
     if not allow_sync or not parent._storage_is_contiguous():
@@ -149,14 +153,16 @@ def read_host_scalar(var, *, allow_sync=True):
     kind = tag[0]
     if kind == "val":
         _, ptr, ver, val = tag
-        if var.var_ptr == ptr and var._saved_storage_version() == ver:
+        if var.var_ptr == ptr and var._host_cache_version() == ver:
             if jt.flags.keep_graph == 2:
                 _refuse_active_capture()
             return True, val
+        _HOST_TAGS.pop(id(var), None)
         return False, None
     if kind == "elem":
         _, parent, idx, ptr, ver = tag
-        if var.var_ptr != ptr or var._saved_storage_version() != ver:
+        if var.var_ptr != ptr or var._host_cache_version() != ver:
+            _HOST_TAGS.pop(id(var), None)
             return False, None
         arr = _get_parent_snap_list(parent, allow_sync)
         if arr is None or idx >= len(arr):
@@ -168,7 +174,8 @@ def read_host_scalar(var, *, allow_sync=True):
         return True, val
     if kind == "expr":
         _, op, left, right, ptr, ver = tag
-        if var.var_ptr != ptr or var._saved_storage_version() != ver:
+        if var.var_ptr != ptr or var._host_cache_version() != ver:
+            _HOST_TAGS.pop(id(var), None)
             return False, None
         if isinstance(left, (int, bool)):
             ok_l, vl = True, left
@@ -348,9 +355,9 @@ def try_host_where(condition):
     entry = getattr(base, "_jt_host_where_3d", None)
     if entry is not None:
         cur_ptr, cur_ver, c_shape, c_strides, off_div, n_buckets, pairs, packed_cuda, packed_ver = entry
-        if (base.var_ptr == cur_ptr and base._saved_storage_version() == cur_ver
+        if (base.var_ptr == cur_ptr and base._host_cache_version() == cur_ver
                 and condition.shape == c_shape and condition._storage_strides() == c_strides
-                and packed_cuda._saved_storage_version() == packed_ver):
+                and packed_cuda._host_cache_version() == packed_ver):
             off = condition._storage_offset()
             bk = off if off_div == 1 else (off // off_div if (off >= 0 and off % off_div == 0) else -1)
             if 0 <= bk < n_buckets:

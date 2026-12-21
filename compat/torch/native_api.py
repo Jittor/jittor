@@ -470,7 +470,10 @@ def install(context):
             register_fidelity("torch." + key, api, Fidelity.APPROXIMATE,
                               "Shared native implementation in an owned module and frontend scope; native dtype/backend limitations remain")
     bind_delegates(context, "native_torch_operations", delegates)
-    _install_cpp_fast_dispatch(context, target)
+    # Rebinding delegates on an already published namespace must not wrap
+    # its C++ descriptors again. A view would call itself as its fallback.
+    if not target._sealed:
+        _install_cpp_fast_dispatch(context, target)
     # Version identity must not fall through to the backend after publication.
     reported_version = vars(target).get("__version__", getattr(target, "__jittor_version__", ""))
     target.__version__ = _TorchVersion(reported_version)
@@ -549,7 +552,8 @@ def _install_cpp_fast_dispatch(context, target):
                 _ref = [_orig_v]
                 _view_pub_refs[_vname] = _ref
                 setattr(tensor_type, _vname, _wrap_fallback_with_tf(_ref, _orig_v))
-        install_views(tensor_type, param_type)
+        from jittor.ops.tensor_protocol import contiguous as native_contiguous
+        install_views(tensor_type, param_type, vars(jt), native_contiguous)
         for _vname, _ref in _view_pub_refs.items():
             _ref[0] = getattr(tensor_type, _vname)
 

@@ -1,9 +1,12 @@
 """Numerical checks for inference ONNX export through the Torch frontend."""
 
+import inspect
+
 import numpy as np
 import pytest
 import torch
 
+from _device_assertions import require_residency
 from _helpers.capability import require_accelerator
 
 
@@ -53,12 +56,33 @@ def test_symbolic_trace_keeps_functional_operations_and_rank_assertion():
     ops = [node.target for node in traced.graph.nodes if node.op == "call_function"]
     assert torch._assert in ops
     assert torch.nn.functional.batch_norm.__wrapped__ in ops
-    assert torch.nn.functional.linear.__wrapped__ in ops
+    assert inspect.unwrap(torch.nn.functional.linear) in ops
     inputs = torch.randn(2, 4, 7, 9)
     with torch.inference_mode():
         torch.testing.assert_close(traced(inputs), model(inputs))
         with pytest.raises(AssertionError, match="expects 4 dimensions"):
             traced(torch.zeros(4, 7, 9))
+
+
+@pytest.mark.parametrize("device", ("cpu", "cuda"))
+def test_symbolic_trace_linear_keeps_keyword_operands_and_target(device):
+    if device == "cuda":
+        require_accelerator("cuda")
+
+    def project(x, weight):
+        return torch.nn.functional.linear(x, weight=weight)
+
+    traced = torch.fx.symbolic_trace(project)
+    call, = [node for node in traced.graph.nodes if node.op == "call_function"]
+    assert call.target is inspect.unwrap(torch.nn.functional.linear)
+    x_node, weight_node = [node for node in traced.graph.nodes if node.op == "placeholder"]
+    assert call.args == (x_node,)
+    assert call.kwargs == {"weight": weight_node}
+    x = torch.tensor([[1., 2.], [3., 4.]], device=device)
+    weight = torch.tensor([[5., 6.]], device=device)
+    actual = traced(x, weight)
+    require_residency(actual, device)
+    assert actual.cpu().tolist() == [[17.], [39.]]
 
 
 @pytest.mark.parametrize("device,opset", (("cpu", 17), ("cpu", 18), ("cuda", 17)))

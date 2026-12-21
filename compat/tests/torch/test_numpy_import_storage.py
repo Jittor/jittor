@@ -1,4 +1,4 @@
-"""Writable contiguous NumPy imports retain their real CPU storage owner."""
+"""NumPy imports and device readbacks preserve values and storage ownership."""
 import gc
 import weakref
 
@@ -46,3 +46,22 @@ def test_numpy_cpu_alias_is_copied_to_real_cuda_storage():
     np.testing.assert_array_equal(tensor.cpu().numpy(), original)
     tensor.mul_(2)
     np.testing.assert_array_equal(array, np.full((3, 4), -7))
+
+
+@pytest.mark.cuda
+@jt.flag_scope(backend_fallback='error')
+def test_numpy_readback_materializes_pending_strided_host_copy():
+    if not torch.cuda.is_available():
+        pytest.skip('CUDA is required')
+    data = np.arange(33 * 41 * 7, dtype=np.float32).reshape(33, 41, 7)
+    source = torch.from_numpy(data).cuda()
+    view = source[..., 1:4]
+    torch.cuda.synchronize()
+    assert not view.is_contiguous()
+    host = view.cpu()
+    array = host.numpy()
+    assert host.location() == 'cpu' and source.location() == 'device'
+    assert array.flags.c_contiguous
+    np.testing.assert_array_equal(array, data[..., 1:4])
+    array.fill(-1)
+    np.testing.assert_array_equal(source.cpu().numpy(), data)

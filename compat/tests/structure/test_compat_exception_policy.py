@@ -181,7 +181,7 @@ def _forwards_future_failure(path, handler):
             and isinstance(method, ast.FunctionDef) and method.name == "then"
             and isinstance(method._policy_parent, ast.ClassDef) and method._policy_parent.name == "Future"):
         return False
-    expected = ast.parse(f"result_future.set_exception({handler.name})").body[0]
+    expected = ast.parse(f"result_future._future.set_exception({handler.name})").body[0]
     returned = method.body[-1]
     return (len(handler.body) == 1 and ast.dump(handler.body[0]) == ast.dump(expected)
             and isinstance(returned, ast.Return) and isinstance(returned.value, ast.Name)

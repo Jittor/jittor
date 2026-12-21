@@ -7,6 +7,7 @@ Higher-order differentiation and non-reentrant early-stop replay are unsupported
 """
 
 import os
+import sys
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 
@@ -124,17 +125,15 @@ def _get_native_detach(jt):
     global _NATIVE_DETACH_FN
     if _NATIVE_DETACH_FN is not None:
         return _NATIVE_DETACH_FN
-    try:
-        from jittor.compat.torch.context import get_install_context
-        ctx = get_install_context(jt)
-        if ctx is not None:
-            fn = ctx.state.get("tensor_native_api", {}).get("_native_detach")
-            if fn is not None:
-                _NATIVE_DETACH_FN = fn
-                return fn
-    except Exception:
-        pass
-    return None
+    # A plain checkpoint must not load the optional Torch frontend. A later
+    # installation can still provide the fast detach path on the next call.
+    if "jittor.compat.torch.context" not in sys.modules:
+        return None
+    from jittor.compat.torch.context import get_install_context
+    ctx = get_install_context(jt, required=False)
+    if ctx is not None:
+        _NATIVE_DETACH_FN = ctx.state.get("tensor_native_api", {}).get("_native_detach")
+    return _NATIVE_DETACH_FN
 
 
 def _make_detached_leaves(capture, needs_grad):

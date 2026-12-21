@@ -321,7 +321,7 @@ class TestReductionOwner(cu.JittorTestCase):
             np.var(cube.reshape(2, -1), axis=1, ddof=1), rtol=1e-6)
 
     def test_std_has_no_floor_under_a_constant_row(self, device):
-        """Jittor's native std clamps at 1e-6; Torch's is a real zero."""
+        """Constant rows have exactly zero sample standard deviation."""
         flat = np.full((2, 5), 3.0, dtype="float32")
         actual = torch.tensor(flat).std(dim=1).numpy()
         np.testing.assert_array_equal(actual, np.zeros(2, dtype="float32"))

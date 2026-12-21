@@ -88,6 +88,18 @@ class TestFusedSgdCpu(unittest.TestCase):
         self.assertEqual(calls, [4, 4])
         self.assertEqual(sum(r["compile_ns"] for r in prof.op_records), 0)
 
+    def test_scalar_read_runs_pending_fused_update_before_reading_shared_storage(self):
+        for through_view in (False, True):
+            with self.subTest(through_view=through_view):
+                weight = jt.array([1.0]).sync()
+                opt = nn.SGD([weight], lr=0.125, fused=True)
+                for expected in (1.5, 2.0):
+                    opt.step((-4 * weight).sum())
+                    # Read first, before any operation that would force the pending write.
+                    value = weight.reshape((1, 1)) if through_view else weight
+                    self.assertEqual(value.item(), expected)
+                    self.assertEqual(weight.numpy().item(), expected)
+
     def test_large_tensor_and_many_parameters(self):
         # Exercises OpenMP path (numel >= 65536) and multi-parameter batch (> 48 params)
         big_p = jt.array(np.linspace(-0.5, 0.5, 70000, dtype="float32"))

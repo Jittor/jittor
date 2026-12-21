@@ -560,6 +560,34 @@ class TestCompileTrainingCpu(_Training, unittest.TestCase):
 class TestCompileTrainingCuda(_Training, unittest.TestCase):
     device = "cuda"
 
+    def test_replay_resumes_the_restored_gradient_scaler(self):
+        weight = nn.Parameter(torch.ones(256, device="cuda"))
+        opt = torch.optim.AdamW([weight], lr=1e-3)
+        scaler = torch.amp.GradScaler("cuda", init_scale=8., growth_interval=2)
+
+        def step(x):
+            opt.zero_grad(set_to_none=True)
+            loss = (weight * x).square().mean()
+            scaler.scale(loss).backward()
+            scaler.step(opt)
+            scaler.update()
+            return loss
+
+        run = torch.compile(step, mode="reduce-overhead")
+        x = torch.ones(256, device="cuda")
+        for _ in range(4):
+            run(x)
+        self.assertEqual(scaler.get_scale(), 32.)
+        replays = run.stats["replayed"]
+        self.assertGreater(replays, 0)
+
+        # Same policy, different scale and one clean step towards growth.
+        scaler.load_state_dict({**scaler.state_dict(), "scale": 128., "_growth_tracker": 1})
+        for expected in (256., 256., 512., 512.):
+            run(x)
+            self.assertEqual(scaler.get_scale(), expected)
+        self.assertGreater(run.stats["replayed"], replays)
+
     def test_a_gradient_scaler_skips_overflows_on_the_device(self):
         # The scaler decides on the device, not by reading its found-inf back:
         # the fused AdamW skips a flagged step in the kernel, and the scale

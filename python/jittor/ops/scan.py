@@ -2,6 +2,7 @@
 
 import numpy as np
 import collections as _collections
+from functools import wraps as _wraps
 from .._core.function import Function
 from .._runtime.dispatch import backend_op, select_kernel, try_dispatch
 
@@ -186,6 +187,22 @@ def _ensure_scan_bindings():
         _SCAN_BOUND = True
 
 
+def _preserve_scan_grad(scan):
+    # A scan depends only on x. Native temporaries (concat destinations,
+    # extrema sentinels and custom Function tapes) can otherwise introduce
+    # gradients even when the input is stopped.
+    @_wraps(scan)
+    def wrapped(x, dim=None):
+        if not _SCAN_BOUND:
+            _ensure_scan_bindings()
+        if not _JT_SCAN.flags.no_grad and not x.requires_grad:
+            with _JT_SCAN.no_grad():
+                return scan(x, dim)
+        return scan(x, dim)
+    return wrapped
+
+
+@_preserve_scan_grad
 def cumsum(x, dim=None):
     '''
     Parameters:
@@ -201,8 +218,6 @@ def cumsum(x, dim=None):
     ``jt.flags.use_cuda``: CUB on CUDA and a numpy host callback on CPU, with a
     gradient rule each and a ``dim`` guard each.
     '''
-    if not _SCAN_BOUND:
-        _ensure_scan_bindings()
     jt = _JT_SCAN
     dim = _cumsum_dim(dim, x.ndim)
     if isinstance(x, jt.Var) and x.ndim > 0 and x.numel() > 0:
@@ -240,15 +255,9 @@ def cumsum(x, dim=None):
     return y
 
 
-def cumprod(x,dim=None):
-    # Sign-aware cumulative product. The old exp(cumsum(log(x))) returns NaN for any
-    # NEGATIVE element (log of a negative) -- torch handles signs. Split into magnitude
-    # and a running sign parity: cumprod = (-1)^(#negatives so far) * exp(cumsum(log|x|)).
-    # Zeros are masked out (mag clamped to 1 for the log so we never hit log(0)=-inf,
-    # which can trip jittor's inf/nan JIT codegen; positions at/after the first zero are
-    # forced to 0). Reduces to the old behaviour for all-positive input.
-    if not _SCAN_BOUND:
-        _ensure_scan_bindings()
+@_preserve_scan_grad
+def cumprod(x, dim=None):
+    """Inclusive cumulative product along dim."""
     jt = _JT_SCAN
     dim = _cumsum_dim(dim, x.ndim)
     if x.ndim == 0 or x.numel() == 0:
@@ -302,8 +311,6 @@ def _cummax_min(x, dim, is_max):
     ''' prefix max/min + argmax/argmin along dim. Uses O(L) precompiled CUDA
     warp/fiber scan on materialized CUDA float32 inputs, falling back to O(L^2)
     masked reduction for training/CPU/other dtypes. '''
-    if not _SCAN_BOUND:
-        _ensure_scan_bindings()
     jt = _JT_SCAN
     if dim is None:
         dim = x.ndim - 1
@@ -377,12 +384,14 @@ def _cummax_min(x, dim, is_max):
             jt.core._reset_tensor_placement(placement_token)
 
 
+@_preserve_scan_grad
 def cummax(x, dim=None):
     ''' torch's cummax(input, dim) -> namedtuple(values, indices). '''
     v, i = _cummax_min(x, dim, True)
     return _CumMax(v, i)
 
 
+@_preserve_scan_grad
 def cummin(x, dim=None):
     ''' torch's cummin(input, dim) -> namedtuple(values, indices). '''
     v, i = _cummax_min(x, dim, False)

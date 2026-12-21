@@ -42,11 +42,25 @@ _CONTEXT_CACHE: dict = {}
 _STATE_CACHE: WeakKeyDictionary[Any, Any] = WeakKeyDictionary()
 
 
+_EXTRA_CACHE_CLEARERS = []
+
+
 def _clear_resolution_caches():
     """Drop every memoized binding resolution. Called on rebind only."""
     _OWNER_CACHE.clear()
     _CONTEXT_CACHE.clear()
     _STATE_CACHE.clear()
+    import sys as _sys
+    for mod_name, fn_name in (
+        ("jittor.compat.torch.installers.cuda.api", "_clear_cuda_runtime_cache"),
+        ("jittor.compat.torch.installers.distributed", "_clear_dist_state_cache"),
+        ("jittor.compat.torch.installers.tensor.method_api", "_clear_device_singletons"),
+    ):
+        mod = _sys.modules.get(mod_name)
+        if mod is not None:
+            clearer = getattr(mod, fn_name, None)
+            if clearer is not None:
+                clearer()
 
 
 def _state_locked(function):

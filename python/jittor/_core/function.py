@@ -98,6 +98,12 @@ can also be None)::
         # One context per call. `self` is only a factory from here on.
         return self._new_call_context()._run_call(*args, **kw)
 
+    _SKIP_REBIND_KEYS = frozenset((
+        "input_mask", "output_mask", "_fwd_input_shapes", "needs_input_grad",
+        "_torch_caller_inputs", "_fwd_outputs", "_non_differentiable_slots",
+        "_saved_versions", "_taped_input_rebinds", "_materialize_grads",
+    ))
+
     def _run_call(self, *args, **kw):
         """Run one call. ``self`` here is a one-shot context, not the instance.
 
@@ -121,10 +127,16 @@ can also be None)::
         # Only a keyword argument can be un-taped, so the check is entered
         # only when there are keyword arguments. Every Function in a model --
         # every fused layer_norm, softmax and attention -- runs this line.
+        return self._run_call_impl(args, kw, None)
+
+    def _run_call_impl(self, args, kw, post_execute):
         if kw:
             self._reject_var_keywords(type(self).__name__, kw)
         if flags.no_grad:
-            return self.execute(*args, **kw)
+            ori_res = self.execute(*args, **kw)
+            if post_execute is not None:
+                post_execute(self, ori_res)
+            return ori_res
         args = list(args)
         taped_inputs = []
         # The caller's Var behind each tape, for `_rebind_saved_inputs`.
@@ -143,6 +155,8 @@ can also be None)::
                 args[i] = v
                 taped_inputs.append(v)
         ori_res = self.execute(*args, **kw)
+        if post_execute is not None:
+            post_execute(self, ori_res)
         # `Sequence` is an ABC, so a bare isinstance against it reaches
         # `ABCMeta.__instancecheck__`. A Function returns one Var, a tuple or a
         # list; the exact types settle it without that, and anything else still
@@ -204,10 +218,17 @@ can also be None)::
         instead, which is the same Var the tape would have named.
         """
         if input_sources is None:
-            sources = {}
+            sources = None
+            taped = {t.id for t in taped_inputs}
         else:
             sources = {t.id: s for t, s in zip(taped_inputs, input_sources)}
-        taped = {t.id for t in taped_inputs}
+            taped = sources
+        skip = self._SKIP_REBIND_KEYS
+        pending = [v for k, v in self.__dict__.items()
+                   if k not in skip and v is not None
+                   and type(v) not in (int, float, bool, str)]
+        if not pending:
+            return
         rebinds = {}
         # Containers already walked, by id: a container saved twice, or one
         # that holds itself, is walked once. An explicit stack rather than a
@@ -215,23 +236,25 @@ can also be None)::
         # through its closure, so every Function call left a reference cycle
         # for the cyclic GC.
         seen = set()
-        pending = list(self.__dict__.values())
         while pending:
             value = pending.pop()
             kind = type(value)
+            if kind is int or kind is float or kind is bool or kind is str or value is None:
+                continue
             if kind is tuple or kind is list or kind is dict:
-                if id(value) not in seen:
+                if value and id(value) not in seen:
                     seen.add(id(value))
                     pending.extend(value.values() if kind is dict else value)
-            elif isinstance(value, Var) and value.id in taped:
+            elif isinstance(value, Var):
                 old = value.id
-                if not value.is_finished:
-                    value.swap(value._input(0))
-                elif old in sources:
-                    value.swap(sources[old]._alias())
-                else:
-                    continue
-                rebinds[old] = value.id
+                if old in taped:
+                    if not value.is_finished:
+                        value.swap(value._input(0))
+                    elif sources is not None and old in sources:
+                        value.swap(sources[old]._alias())
+                    else:
+                        continue
+                    rebinds[old] = value.id
         if rebinds:
             self._taped_input_rebinds = rebinds
 

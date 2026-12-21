@@ -1,26 +1,24 @@
-# Performance
+# Performance and memory
 
-[Documentation](../index.en.md) · [中文](index.md)
+[Contents](../index.en.md) · [中文](index.md)
 
-Work in this order: establish a comparable baseline, identify the bottleneck, make one change, and measure again. Keep correctness checks outside the timing window and record the exact code, device, precision and inputs.
+Decide whether to improve startup, step time, throughput or peak memory. Fix the model, data, precision and device. Check outputs and gradients, then change one factor at a time.
 
-| Task | Read |
+| Question | Method |
 | --- | --- |
-| Choose matching workloads and compare frameworks | [Performance comparison](comparison.en.md) |
-| Time an operation or retain a comparison across commits | [Benchmarking](benchmarking.en.md) |
-| Find where a step spends time and memory | [Profiling](profiling.en.md) |
-| Reduce peak memory after identifying its source | [Memory optimization](memory-optimization.en.md) |
-
-Profiling adds measurement overhead. After making a change, rerun the baseline without diagnostic instrumentation. Keep compilation caches separate from tests, and store raw measurements outside the source tree. Record conclusions in the relevant GitHub issue or PR; library-specific benchmarks and support scopes belong to [JittorEcosystem](https://github.com/JittorEcosystem).
+| Why is the first step slow? | [Separate startup and steady state](benchmarking.en.md) |
+| Where does time go? | [Inspect operations and timelines with jt.profile](profiling.en.md) |
+| Why does GPU memory grow? | [Distinguish live tensors, caches and peaks](memory-optimization.en.md) |
+| Did a change help? | [Compare implementations under matching conditions](comparison.en.md) |
 
 <!-- sphinx-only
 ```{toctree}
-:maxdepth: 1
 :hidden:
+:maxdepth: 2
 
-comparison.en
 benchmarking.en
 profiling.en
 memory-optimization.en
+comparison.en
 ```
 -->

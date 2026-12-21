@@ -433,9 +433,17 @@ def _constant_scalar(value, dtype):
     than the launch it saves -- measured, on this same benchmark. Every other
     dtype keeps the cast.
     """
-    builder = _CONSTANT_PY_TYPES.get(_jittor_dtype_name(dtype))
+    name = _jittor_dtype_name(dtype)
+    builder = _CONSTANT_PY_TYPES.get(name)
     if builder is None:
-        return unary(value, dtype)
+        scalar = unary(value, dtype)
+        # A folded literal cast is stopped, but the factory creates a new
+        # floating tensor. Leave explicit tensor inputs and no_grad alone.
+        if (name in ("float16", "bfloat16", "float64")
+                and isinstance(value, (ori_int, ori_float))
+                and not _runtime_flags.no_grad and scalar.is_stop_grad()):
+            scalar.start_grad()
+        return scalar
     try:
         native = builder(value)
     except (ValueError, OverflowError):
@@ -806,19 +814,20 @@ def var(x, dim=None, dims=None, unbiased=False, keepdims=False, keepdim=None, co
 Var.var = var
 
 def std(x, dim=None, keepdim=False, keepdims=None):
+    """Sample standard deviation with Bessel's correction.
+
+    Preserve small variances in the forward pass. Only the derivative at
+    zero needs special handling, provided by ``_std_sqrt``.
+    """
     import jittor as jt
     # This one took `keepdim` and rejected `keepdims` -- the opposite of `var`
     # right above it. See jittor/ops/numerical.py:all.
     if keepdims is not None:
         keepdim = keepdims
     if dim is None:
-        matsize=1
-        for i in x.shape:
-            matsize *= i
-        out=_abs_sq(x - x.mean()).sum()
-        out=out/(matsize-1)
-        out=_std_sqrt(out)
-        return out
+        out = _abs_sq(x - x.mean()).sum()
+        result = _std_sqrt(out / (x.numel() - 1))
+        return result.reshape((1,) * x.ndim) if keepdim and x.ndim else result
     else:
         dimsize=x.size(dim)
         mean=jt.mean(x, dim, keepdim=True)

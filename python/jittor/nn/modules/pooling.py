@@ -131,11 +131,10 @@ class AdaptiveAvgPool1d(Module):
 
 
 class MaxPool1d(Module):
-    '''1D max pooling, (N,C,L) -> (N,C,Lout). torch-compatible.
+    """Max pool the last axis of (C, L) or (N, C, L) inputs.
 
-    Implemented with reindex+reduce rather than the 2D Pool because Pool rejects a
-    size-1 spatial dim. Padding positions map out-of-bounds -> -inf so they never win
-    a max (matches torch, which pads with -inf for max pooling).'''
+    With return_indices=True, also return each maximum's position along L.
+    """
     def __init__(self, kernel_size, stride=None, padding=0, dilation=1, return_indices=None, ceil_mode=False):
         parameters = _max_pool1d_parameters(kernel_size, stride, padding, dilation, return_indices, ceil_mode)
         self.ceil_mode = parameters["ceil_mode"]

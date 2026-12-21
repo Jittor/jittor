@@ -6,6 +6,8 @@ import numpy as np
 import pytest
 import jittor as jt
 
+from _helpers.common import get_all_device_types
+from jittor._runtime.fallback import forbid_backend_fallbacks
 from jittor.compat.torch.context import get_install_context
 from jittor.compat.torch.tensor_state import compatibility_owner
 
@@ -88,6 +90,26 @@ def test_native_rebinding_preserves_delegates_and_explicit_overrides(frontend, m
     assert all(context.state["native_torch_operations"][name] is value
                for name, value in before.items())
     np.testing.assert_allclose(frontend.sin(frontend.tensor([0.])).numpy(), [0.])
+
+
+@pytest.mark.parametrize("device", get_all_device_types())
+def test_native_rebinding_preserves_tensor_view_fallbacks(frontend, device):
+    from jittor.compat.torch.native_api import install
+
+    context = get_install_context(jt)
+    methods = ("view", "reshape", "transpose", "permute", "unsqueeze", "squeeze", "contiguous")
+    original = {name: getattr(frontend.Tensor, name) for name in methods}
+    install(context)
+    with forbid_backend_fallbacks():
+        x = frontend.tensor([[1., 2.], [3., 4.]], device=device, requires_grad=True)
+        # Flattening a transpose needs the non-contiguous reshape fallback.
+        y = x.transpose(0, 1).reshape(4)
+        (y * y).sum().backward()
+        np.testing.assert_array_equal(y.numpy(), [1., 3., 2., 4.])
+        np.testing.assert_array_equal(x.grad.numpy(), [[2., 4.], [6., 8.]])
+        assert y.location() == ("cpu" if device == "cpu" else "device")
+    for name, method in original.items():
+        assert getattr(frontend.Tensor, name) is method
 
 
 def test_vmap_owner_is_stable_and_uses_context_local_scope(frontend):

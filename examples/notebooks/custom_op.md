@@ -27,7 +27,7 @@ Jittor 的算子不是写死的——你可以在 Python 里附上一段 C/CUDA 
 * 给出同时支持 CPU 与 CUDA 的双后端写法；
 * 说明 `jt.compile_custom_op`（完整 Op 类）用在什么场合。
 
-> 第 1~5 节**在 CPU 上可跑**，几秒钟。带 CUDA 的小节标了 `skip-execution`，
+> 第 1~5 节**在 CPU 上可跑**，几秒钟。CUDA 小节需要一张 NVIDIA GPU，
 > 因为没有显卡的环境跑不了。
 
 ```{code-cell} ipython3
@@ -303,8 +303,8 @@ src = """
 namespace jittor {
 #ifndef JIT
 CustomOp::CustomOp(NanoVector shape, NanoString dtype) {
-    flags.set(NodeFlags::_cuda, 1);
-    flags.set(NodeFlags::_cpu, 1);
+    set_flag(OpFlags::_cuda);
+    set_flag(OpFlags::_cpu);
     output = create_output(shape, dtype);
 }
 
@@ -349,19 +349,17 @@ my_op = jt.compile_custom_op(header, src, "custom", warp=False)
 ```{code-cell} ipython3
 :tags: [cuda, skip-execution]
 
-jt.flags.use_cuda = 0
-a = my_op([3, 4, 5], "float").fetch_sync()
-assert (a.flatten() == range(3 * 4 * 5)).all()
-print("CPU 版:", a.flatten()[:6].numpy(), "...")
-
-if jt.compiler.has_cuda:
-    jt.flags.use_cuda = 1
-    b = my_op([3, 4, 5], "float").fetch_sync()
-    assert (-b.flatten() == range(3 * 4 * 5)).all()
-    print("CUDA 版:", b.flatten()[:6].numpy(), "...")
+assert jt.compiler.is_cuda and jt.get_device_count() > 0
+for use_cuda, sign, location in [(0, 1, "cpu"), (1, -1, "device")]:
+    with jt.flag_scope(use_cuda=use_cuda):
+        out = my_op([3, 4, 5], "float").sync()
+        assert out.location() == location
+        values = out.numpy().flatten()
+        assert (sign * values == range(60)).all()
+        print(location, values[:6])
 ```
 
-`warp=False` 表示不按 warp 对齐做额外处理；这个开关影响的是调度方式，不影响算子语义。
+这里提供了完整的 C++ 源文件，`warp=False` 关闭源码自动包装。这个选项不设置 CUDA 线程束大小。
 
 ## 7. 编译与缓存
 

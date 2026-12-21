@@ -10,7 +10,131 @@ def _torch_dev(device):
     return "cuda" if device == "rocm" else device
 
 
+class _Scale(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, w):
+        ctx.save_for_backward(w)
+        return x * w
+
+    @staticmethod
+    def backward(ctx, dy):
+        w, = ctx.saved_tensors
+        return dy * w, None
+
+
+def _saved_weight(device):
+    import jittor as jt
+
+    device = _torch_dev(device)
+    x = torch.tensor([1., 2.], device=device, requires_grad=True)
+    w = torch.tensor([3., 4.], device=device)
+    loss = _Scale.apply(x, w).sum()
+    assert loss.item() == 11.
+    jt.sync_all(True)  # A pending forward reader would block the CUDA fast path.
+    return loss, x, w
+
+
 class TestFastInplaceViewsAndStreams:
+    def test_data_copy_invalidates_iteration_cache(self, device):
+        import jittor as jt
+        from jittor._runtime.host_cache import _get_parent_snap_list
+
+        device = _torch_dev(device)
+
+        for method in ("copy_", "_copy_into"):
+            with self.subTest(method=method), torch.no_grad():
+                w = torch.tensor([3, 4], device=device, dtype=torch.int64)
+                src = torch.tensor([7, 9], device=device, dtype=torch.int64)
+                back = torch.tensor([11, 13], device=device, dtype=torch.int64)
+                jt.sync_all(True)
+                r = w.data
+                for dst, reader, values, old, new in (
+                    (w, r, src, [3, 4], [7, 9]),
+                    (r, w, back, [7, 9], [11, 13]),
+                ):
+                    before = reader._saved_storage_version()
+                    version = dst._saved_storage_version()[-1]
+                    held = list(reader)
+                    assert [v.item() for v in held] == old
+                    # CPU iteration bypasses the accelerator cache. Exercise
+                    # its snapshot guard explicitly on both devices.
+                    _get_parent_snap_list(reader, allow_sync=True)
+                    jt.sync_all(True)
+                    getattr(dst, method)(values)
+                    jt.sync_all(True)
+                    assert reader._saved_storage_version() == before
+                    assert dst._saved_storage_version()[-1] == version + 1
+                    assert _get_parent_snap_list(reader, allow_sync=False) is None
+                    assert [v.item() for v in reader] == new
+                    assert [v.item() for v in held] == new
+
+    def test_data_alias_invalidates_preexisting_scalar_tags(self, device):
+        import jittor as jt
+        from jittor._runtime.host_cache import read_host_scalar
+
+        device = _torch_dev(device)
+
+        with torch.no_grad():
+            w = torch.tensor([3, 4], device=device, dtype=torch.int64)
+            src = torch.tensor([11, 13], device=device, dtype=torch.int64)
+            jt.sync_all(True)
+            first, second = w
+            assert first.item() == 3
+            if device == "cuda":
+                assert read_host_scalar(first, allow_sync=False) == (True, 3)
+            jt.sync_all(True)
+            before = w._saved_storage_version()
+            w.data.copy_(src)
+            jt.sync_all(True)
+            assert w._saved_storage_version() == before
+            assert [first.item(), second.item()] == [11, 13]
+
+    def test_data_write_preserves_saved_weight(self, device):
+        device = _torch_dev(device)
+        for op, expected in (
+            ("mul_", [6., 8.]), ("copy_", [7., 9.]), ("add_", [5., 6.]),
+            ("div_", [1.5, 2.]), ("sub_", [1., 2.]), ("view", [6., 8.]),
+        ):
+            with self.subTest(op=op):
+                loss, x, w = _saved_weight(device)
+                before = w._saved_storage_version()
+                alias = w.data
+                if op == "view":
+                    alias.view(1, 2).mul_(2.)
+                elif op == "copy_":
+                    alias.copy_(torch.tensor(expected, device=device))
+                else:
+                    getattr(alias, op)(2.)
+                assert w._version == 0 and alias._version == 1
+                assert w._saved_storage_version() == before
+                assert alias._saved_storage_version()[-1] == 1
+                grad, = torch.autograd.grad(loss, x)
+                np.testing.assert_array_equal(grad.cpu().numpy(), expected)
+
+    def test_direct_write_invalidates_saved_weight(self, device):
+        loss, x, w = _saved_weight(device)
+        alias = w.data
+        before = alias._saved_storage_version()
+        version = w._saved_storage_version()[-1]
+        w.mul_(2.)
+        assert w._version == 1 and alias._version == 0
+        assert w._saved_storage_version()[-1] == version + 1
+        assert alias._saved_storage_version() == before
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            torch.autograd.grad(loss, x)
+
+    def test_data_write_invalidates_sibling_scalar_cache(self, device):
+        device = _torch_dev(device)
+        with torch.no_grad():
+            w = torch.tensor([3.], device=device)
+            w.sync()
+            reader = w.data
+            before = reader._saved_storage_version()
+            assert reader.item() == 3.
+            w.data.mul_(2.)
+            assert reader._saved_storage_version() == before
+            assert reader.item() == 6.
+
     def test_materialized_data_alias_shares_storage_without_pending_ops(self, device):
         device = _torch_dev(device)
         x = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32, device=device, requires_grad=True)
@@ -23,6 +147,59 @@ class TestFastInplaceViewsAndStreams:
             assert alias.is_finished
         alias.mul_(3.0)
         np.testing.assert_allclose(x.detach().cpu().numpy(), [3.0, 6.0, 9.0, 12.0])
+
+    def test_materialized_data_replacement_preserves_readers_and_versions(self, device):
+        import jittor as jt
+
+        device = _torch_dev(device)
+
+        x = torch.tensor([1., 2.], device=device, requires_grad=True)
+        backing = torch.tensor([9., 4., 5., 8.], device=device)
+        rhs = backing.narrow(0, 1, 2)
+        old = x.data
+        jt.sync_all(True)
+        before = x._version
+        reader = x + 3.
+        x.data = rhs
+        assert x.data_ptr() == rhs.data_ptr()
+        assert x.requires_grad and x.is_leaf and x._version == before
+        np.testing.assert_array_equal(reader.detach().cpu().numpy(), [4., 5.])
+        np.testing.assert_array_equal(old.cpu().numpy(), [1., 2.])
+        jt.sync_all(True)
+        with jt.profile(device=False, memory=False) as prof:
+            x.data = rhs
+            x.data = x
+        assert not prof.batches
+        assert x.data_ptr() == rhs.data_ptr()
+        rhs.mul_(2.)
+        np.testing.assert_array_equal(x.detach().cpu().numpy(), [8., 10.])
+
+    def test_data_alias_add_checks_storage_and_pending_readers(self, device):
+        import jittor as jt
+
+        raw_device = device
+        device = _torch_dev(device)
+        owner = torch.tensor([1., 2., 3., 4.], device=device, requires_grad=True)
+        grad = torch.tensor([.5, 1., 1.5, 2.], dtype=torch.bfloat16, device=device)
+        jt.sync_all(True)
+        alias = owner.data
+        before = owner._version
+        with torch.no_grad():
+            update = grad.data.to(torch.float32).view(4)
+            if raw_device == "cuda":
+                assert jt.core._cuda_fast_inplace_add(alias, update, 1.)
+            else:
+                alias.add_(update)
+            assert owner._version == before and alias._version == 1
+            snapshot = owner * 2.
+            if raw_device == "cuda":
+                assert not jt.core._cuda_fast_inplace_add(alias, update, 1.)
+            alias.add_(update)
+        np.testing.assert_array_equal(snapshot.cpu().numpy(), [3., 6., 9., 12.])
+        np.testing.assert_array_equal(owner.detach().cpu().numpy(), [2., 4., 6., 8.])
+        if raw_device == "cuda":
+            owner.data = torch.zeros_like(owner)
+            assert not jt.core._cuda_fast_inplace_add(alias, update, 1.)
 
     def test_narrow_materialized_slice_and_detached_inplace_writes(self, device):
         device = _torch_dev(device)

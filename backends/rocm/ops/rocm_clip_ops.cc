@@ -147,8 +147,13 @@ bool collect(PyObject* seq, int device, Var* norm, vector<Var*>& vars, bool& fp6
 }
 
 PyObject* dispatch_norm(PyObject* const* args, Py_ssize_t nargs) {
-    if (nargs < 1 || nargs > 3 || accelerator_backend_id() != BackendId::Rocm) return nullptr;
+    if (nargs < 1 || nargs > 4 || accelerator_backend_id() != BackendId::Rocm) return nullptr;
     if ((nargs > 1 && !PyBool_Check(args[1])) || (nargs > 2 && !PyBool_Check(args[2]))) return nullptr;
+    if (nargs == 4) {
+        const double order = PyFloat_AsDouble(args[3]);
+        if (PyErr_Occurred()) { PyErr_Clear(); return nullptr; }
+        if (order != 2.0) return nullptr;
+    }
     bool fp64 = nargs > 1 && args[1] == Py_True;
     const bool take_sqrt = nargs < 3 || args[2] == Py_True;
     const auto device = current_device();

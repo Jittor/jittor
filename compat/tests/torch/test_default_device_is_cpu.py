@@ -135,5 +135,176 @@ class TestTheDefaultIsOnlyForConstructors(unittest.TestCase):
                                          before.cpu()))
 
 
+class TestPublicDefaultDeviceContexts(unittest.TestCase):
+    """The getter observes public context metadata without changing factories."""
+
+    def setUp(self):
+        import sys
+
+        self._previous_default = torch.get_default_device()
+        self._backend = sys.modules.get("jittor")
+        self._use_cuda = (int(self._backend.flags.use_cuda)
+                          if self._backend is not None else None)
+        torch.set_default_device("cpu")
+
+    def tearDown(self):
+        torch.set_default_device(self._previous_default)
+        if self._backend is not None:
+            self._backend.flags.use_cuda = self._use_cuda
+
+    def test_explicit_cpu_index_is_metadata_not_factory_spelling(self):
+        with torch.device("cpu:0"):
+            self.assertEqual(str(torch.get_default_device()), "cpu:0")
+            self.assertEqual(str(torch.empty(0).device), "cpu")
+        self.assertEqual(str(torch.get_default_device()), "cpu")
+
+    def test_nested_cpu_meta_contexts_restore_innermost_metadata(self):
+        with torch.device("meta:3"):
+            self.assertEqual(str(torch.get_default_device()), "meta:3")
+            with torch.device("cpu:0"):
+                self.assertEqual(str(torch.get_default_device()), "cpu:0")
+                with torch.device("meta"):
+                    self.assertEqual(str(torch.get_default_device()), "meta")
+                self.assertEqual(str(torch.get_default_device()), "cpu:0")
+            self.assertEqual(str(torch.get_default_device()), "meta:3")
+        self.assertEqual(str(torch.get_default_device()), "cpu")
+
+    def test_same_context_object_can_be_reentered_and_reused(self):
+        for name in ("cpu", "cpu:0", "meta", "meta:3"):
+            context = torch.device(name)
+            with context:
+                self.assertEqual(str(torch.get_default_device()), name)
+                with context:
+                    self.assertEqual(str(torch.get_default_device()), name)
+                self.assertEqual(str(torch.get_default_device()), name)
+            self.assertEqual(str(torch.get_default_device()), "cpu")
+            with context:
+                self.assertEqual(str(torch.get_default_device()), name)
+            self.assertEqual(str(torch.get_default_device()), "cpu")
+
+    def test_context_exception_restores_default(self):
+        with torch.device("meta:3"):
+            with self.assertRaisesRegex(RuntimeError, "^public device scope failure$"):
+                with torch.device("cpu:0"):
+                    self.assertEqual(str(torch.get_default_device()), "cpu:0")
+                    raise RuntimeError("public device scope failure")
+            self.assertEqual(str(torch.get_default_device()), "meta:3")
+        self.assertEqual(str(torch.get_default_device()), "cpu")
+
+    def test_context_overrides_persistent_cpu_default_without_changing_it(self):
+        torch.set_default_device("cpu")
+        with torch.device("meta"):
+            self.assertEqual(str(torch.get_default_device()), "meta")
+        self.assertEqual(str(torch.get_default_device()), "cpu")
+        torch.set_default_device(None)
+        self.assertEqual(str(torch.get_default_device()), "cpu")
+
+    def test_context_getter_is_thread_local(self):
+        import threading
+
+        entered = threading.Barrier(3, timeout=10)
+        release = threading.Barrier(3, timeout=10)
+        rows, errors = {}, []
+
+        def worker(name):
+            try:
+                with torch.device(name):
+                    rows[name] = str(torch.get_default_device())
+                    entered.wait()
+                    release.wait()
+                    rows[name + "_held"] = str(torch.get_default_device())
+                rows[name + "_after"] = str(torch.get_default_device())
+            except BaseException as error:
+                errors.append(error)
+                entered.abort()
+                release.abort()
+
+        threads = [threading.Thread(target=worker, args=(name,)) for name in ("cpu:0", "meta:3")]
+        for thread in threads:
+            thread.start()
+        try:
+            entered.wait()
+            self.assertEqual(str(torch.get_default_device()), "cpu")
+            release.wait()
+        finally:
+            for thread in threads:
+                thread.join(timeout=15)
+            entered.abort()
+            release.abort()
+            for thread in threads:
+                thread.join(timeout=1)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual(errors, [])
+        for name in ("cpu:0", "meta:3"):
+            self.assertEqual(rows[name], name)
+            self.assertEqual(rows[name + "_held"], name)
+            self.assertEqual(rows[name + "_after"], "cpu")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "no CUDA device")
+    def test_cuda_context_query_matches_factory_before_and_after(self):
+        expected = "cuda:%d" % torch.cuda.current_device()
+        with torch.device("cuda"):
+            self.assertEqual(str(torch.get_default_device()), expected)
+            self.assertEqual(str(torch.empty(0).device), expected)
+            self.assertEqual(str(torch.get_default_device()), expected)
+        self.assertEqual(str(torch.get_default_device()), "cpu")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "no CUDA device")
+    def test_explicit_cuda_index_metadata_and_nested_cpu_meta(self):
+        expected = "cuda:%d" % torch.cuda.current_device()
+        with torch.device(expected):
+            self.assertEqual(str(torch.get_default_device()), expected)
+            with torch.device("meta:3"):
+                self.assertEqual(str(torch.get_default_device()), "meta:3")
+                with torch.device("cpu:0"):
+                    self.assertEqual(str(torch.get_default_device()), "cpu:0")
+                self.assertEqual(str(torch.get_default_device()), "meta:3")
+            self.assertEqual(str(torch.get_default_device()), expected)
+        self.assertEqual(str(torch.get_default_device()), "cpu")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "no CUDA device")
+    def test_cuda_context_exception_restores_cpu(self):
+        with self.assertRaisesRegex(RuntimeError, "^CUDA public scope failure$"):
+            with torch.device("cuda"):
+                self.assertEqual(torch.get_default_device().type, "cuda")
+                raise RuntimeError("CUDA public scope failure")
+        self.assertEqual(str(torch.get_default_device()), "cpu")
+        self.assertEqual(str(torch.empty(0).device), "cpu")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "no CUDA device")
+    def test_persistent_cuda_default_survives_public_cpu_override(self):
+        torch.set_default_device("cuda")
+        expected = "cuda:%d" % torch.cuda.current_device()
+        try:
+            self.assertEqual(str(torch.get_default_device()), expected)
+            with torch.device("cpu"):
+                self.assertEqual(str(torch.get_default_device()), "cpu")
+                self.assertEqual(str(torch.empty(0).device), "cpu")
+            self.assertEqual(str(torch.get_default_device()), expected)
+        finally:
+            torch.set_default_device("cpu")
+
+
+class TestDefaultDeviceQueryInternalAllocationIsolation(unittest.TestCase):
+    @unittest.skipUnless(jt.has_cuda, "no CUDA device")
+    def test_public_cuda_context_wins_even_when_runtime_flag_is_off(self):
+        with jt.flag_scope(use_cuda=0), torch.device("cuda"):
+            self.assertEqual(torch.get_default_device().type, "cuda")
+            self.assertEqual(int(jt.flags.use_cuda), 0)
+
+    @unittest.skipUnless(jt.has_cuda, "no CUDA device")
+    def test_input_local_cpu_allocation_does_not_change_public_cuda_query(self):
+        from jittor._core.var import device_scope_like
+
+        source = torch.ones(1, device="cpu")
+        with jt.flag_scope(use_cuda=1), torch.device("cuda"):
+            expected = str(torch.get_default_device())
+            with device_scope_like(source, prefer_reference=True):
+                self.assertEqual(str(torch.get_default_device()), expected)
+                self.assertEqual(str(jt.empty((0,)).device), "cpu")
+            self.assertEqual(str(torch.get_default_device()), expected)
+            self.assertEqual(source.device.type, "cpu")
+
+
 if __name__ == "__main__":
     unittest.main()

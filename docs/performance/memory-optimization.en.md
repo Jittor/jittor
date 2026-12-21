@@ -1,105 +1,43 @@
-# Memory Optimization
+# Diagnose GPU memory use
 
-[Section contents](index.en.md) · [中文](memory-optimization.md)
+[Contents](index.en.md) · [中文](memory-optimization.md)
 
-First use a memory profiler to find the large live tensors, then consider enabling swapping.
-**Swapping can lower the memory floor, but it cannot replace fixing a graph that is being
-retained by accident.**
+Check whether memory runs out on the first step or grows with each step. For the former, reduce the peak. For the latter, check whether lists, callbacks or logs retain tensors from earlier iterations.
 
-## Profile large allocations
-
-Prefer `jt.profile`: it replays the allocator's own event log and gives the exact peak of a
-step, the tensors alive at that peak (grouped by producing operator, Python call site, and
-shape), workspaces, pool caching and fragmentation, and the process usage seen by NVML --
-without needing `trace_py_var`:
+## Read the current GPU memory pool
 
 ```python
 import jittor as jt
 
-with jt.profile() as prof:
-    train_step()
-print(prof.memory.summary())
+jt.flags.use_cuda = 1
+device = jt.current_device()
+
+def report():
+    jt.sync_all(True)
+    used = jt.core.device_memory_used(device)
+    reserved = jt.core.device_memory_reserved(device)
+    print(round(used / 2**20, 2), round(reserved / 2**20, 2))
+
+report()
+x = jt.ones((2048, 2048), dtype="float32").sync()
+assert str(x.device).startswith("cuda")
+report()
+del x
+jt.gc()
+report()
 ```
 
-See [Performance and memory profiling](profiling.en.md) for details. The older
-memory profiler also attributes peak allocations to Python call sites, but requires
-`trace_py_var=3` (significantly slower) and only sees tensors created after it is enabled:
+Each line shows used and reserved MiB. The FP32 payload is 16 MiB. The allocator works in blocks and temporary buffers may affect the readings. Once the last reference disappears the pool can keep free blocks for reuse. `nvidia-smi` also includes driver context and other library allocations.
 
-```python
-import jittor as jt
-from jittor import models
+## Choose an intervention
 
-net = models.resnet18()
-with jt.flag_scope(trace_py_var=3, profile_memory_enable=1):
-    images = jt.randn((1, 3, 224, 224))
-    net(images).sync()
-    jt.get_max_memory_treemap()
-```
+| Symptom | Try first | Tradeoff |
+| --- | --- | --- |
+| First step runs out of memory | Reduce batch or sequence length and check [mixed precision](../guides/mixed-precision.en.md). | Batch statistics or numerical precision can change. |
+| Used memory grows each step | Keep scalar losses for logging and use `jt.no_grad()` for inference. | Scalar reads may wait for work. Log less often. |
+| Only reserved memory grows | Retry with fixed shapes. Use the [profiler](profiling.en.md) to inspect live tensors at peak. | Frequent cache clearing can increase allocation overhead. |
+| Optimizer state or weights dominate | Consider [ZeRO-1](../guides/distributed/native-zero-optimizer.en.md) or [FSDP](../guides/distributed/native-fsdp.en.md) on multiple GPUs. | Extra communication. |
 
-Look at the largest branches in the report. Before changing the global memory limit, do these
-three things first: shrink temporary tensors, release the Python references that keep graphs
-alive, and split the work into smaller batches.
+`jt.clean_graph()` cuts gradient paths. Do not call it before a pending backward pass.
 
-## Compare execution and precision settings
-
-On CUDA, `auto_flush_ops=128` submits graph segments early. Intermediates retained across segment boundaries can increase peak memory. Compare the existing setting with whole-graph execution:
-
-```python
-jt.flags.auto_flush_ops = 0
-```
-
-Measure both peak memory and step time; less overlap may cost throughput. Smaller positive thresholds create more segments and need not save memory. See [pipelined execution](../notes/runtime/pipelined-execution.en.md) for the execution and numerical constraints.
-
-[Mixed precision](../guides/mixed-precision.en.md) can reduce tensor storage where lower precision is supported. Check output and gradient tolerances, and account for FP32 master parameters or optimizer state rather than assuming every allocation is halved.
-
-## Graph capture (`StepCapture` / `torch.compile`) memory and cleanup
-
-When using `torch.compile(..., mode="reduce-overhead")` or `jt.capture_step`, recorded device graphs retain static input/output and intermediate arenas inside a shared device-graph memory pool. Compared with eager execution, multi-shape recordings or large training models can peak higher in reserved VRAM:
-
-- Use `jt.profile()` first to separate **live active tensors** from **allocator and graph-pool caching**;
-- Keep input shapes bucketed to avoid recording redundant static arenas;
-- When switching models or phases, call `runner.invalidate()` on function-level `StepCapture` runners (or drop references to module-level `OptimizedModule` wrappers) and run `jt.gc()` to reclaim captured arenas (automatic inference replay caps retained device-graph bytes via `jt.flags.auto_graph_replay_retain_bytes`, default 256 MiB);
-- On tight VRAM budgets, compare `jt.flags.auto_flush_ops = 0` or eager mode against captured execution.
-
-
-## Automatic swapping (experimental)
-
-When a limit is reached, Jittor can move data between device memory, host memory, and disk.
-Limits are in bytes; `-1` means unlimited.
-
-`JT_SAVE_MEM` is a **build switch, not a runtime flag**: it becomes a compile-time constant so
-that builds without it do not pay the cost of a swap branch on every value release. Setting
-it therefore selects another build configuration, and the first run after setting or clearing
-it recompiles.
-
-**Swapping is not complete yet**: aliased values (`share_with`), cross-device migration, the
-dual allocator, and external allocators are still on its own TODO list. Enable it only when
-you have **measured that you need it**.
-
-```bash
-export JT_SAVE_MEM=1
-export cpu_mem_limit=16000000000
-export device_mem_limit=8000000000
-python train.py
-```
-
-PowerShell uses the corresponding `$env:JT_SAVE_MEM`, `$env:cpu_mem_limit`,
-`$env:device_mem_limit`. Put swap files on a local disk with enough space, and expect
-throughput to drop while swapping.
-
-Clean up leftover swap files:
-
-```bash
-python -m jittor_utils.clean_cache swap
-```
-
-## Related
-
-- Where memory actually goes and why the caching allocator does not return it to the driver:
-  see the [debugging guide](../guides/debugging.en.md)
-- Moving large tensors back to the host: `.cpu()` allocates its target buffer on the host
-  side, see [Devices and placement](../notes/device-placement.en.md)
-- Peak and allocation attribution for one step, and which tensors are alive at the peak: see
-  [Performance and memory profiling](profiling.en.md)
-- Memory and numerical cost of half-precision training: see
-  [mixed-precision training](../guides/mixed-precision.en.md)
+The `JT_SAVE_MEM` option from older tutorials rebuilds the core with unfinished memory swapping support. Avoid it for routine training. Try the changes above and remeasure peak usage and latency on the same batch.

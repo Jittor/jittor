@@ -179,9 +179,11 @@ struct VarHolder {
     bool reanchor_views_to_flat(VarHolder* flat);
     HolderLink holder_link;
     HolderLink pending_link;
-    // Intrusive membership in this Var's live holder set.
-    VarHolder** var_owner_link = nullptr;
-    VarHolder* var_owner_next = nullptr;
+    // Non-owning ring of holders of this exact Var. Independent of the
+    // runtime's all/pending lists: one Var can have several Python wrappers.
+    // Null links mean this holder has explicitly released that membership.
+    VarHolder* var_holder_prev = nullptr;
+    VarHolder* var_holder_next = nullptr;
     // Set when this holder is a view of another one; see VarView.
     VarView* view = nullptr;
     // Head of the list of views onto this holder, so that destruction can tell
@@ -196,6 +198,10 @@ struct VarHolder {
     VarHolder(VarHolder* v);
     // @pyjt(__init__)
     VarHolder(PyObject* v, NanoString dtype=ns_void);
+    VarHolder(const VarHolder&) = delete;
+    VarHolder& operator=(const VarHolder&) = delete;
+    VarHolder(VarHolder&&) = delete;
+    VarHolder& operator=(VarHolder&&) = delete;
     // @pyjt(__dealloc__)
     ~VarHolder();
     string to_string();
@@ -211,17 +217,28 @@ struct VarHolder {
     ArrayArgs read_array(bool weak_sync);
 
     inline void release_holder() {
-        if (!var_owner_link) return;
-        *var_owner_link = var_owner_next;
-        if (var_owner_next) var_owner_next->var_owner_link = var_owner_link;
-        var_owner_link = nullptr;
-        var_owner_next = nullptr;
+        if (!var_holder_prev) return;
+        if (var_holder_next == this) {
+            var->holder = nullptr;
+        } else {
+            var_holder_prev->var_holder_next = var_holder_next;
+            var_holder_next->var_holder_prev = var_holder_prev;
+            if (var->holder == this) var->holder = var_holder_next;
+        }
+        var_holder_prev = var_holder_next = nullptr;
     }
     inline void own_holder() {
-        if (var_owner_link) return;
-        var_owner_link = &var->holder;
-        var_owner_next = var->holder;
-        if (var_owner_next) var_owner_next->var_owner_link = &var_owner_next;
+        if (!var_holder_prev) {
+            auto* head = var->holder;
+            if (head) {
+                var_holder_prev = head->var_holder_prev;
+                var_holder_next = head;
+                var_holder_prev->var_holder_next = this;
+                head->var_holder_prev = this;
+            } else {
+                var_holder_prev = var_holder_next = this;
+            }
+        }
         var->holder = this;
     }
     inline void track_pending() {
@@ -265,14 +282,21 @@ struct VarHolder {
     // @pyjt(swap)
     // @attrs(return_self)
     inline VarHolder* swap(VarHolder* v) {
+        if (v == this) return this;
         if (var->flag(VarFlags::_placement_published) || v->var->flag(VarFlags::_placement_published)) {
             var->set_flag(VarFlags::_placement_published);
             v->var->set_flag(VarFlags::_placement_published);
         }
-        release_holder();
-        v->release_holder();
+        const bool this_owned = var_holder_prev != nullptr;
+        const bool v_owned = v->var_holder_prev != nullptr;
+        release_holder(); v->release_holder();
+        if (var != v->var) {
+            if (view) view->physical_root_bytes = -1;
+            if (v->view) v->view->physical_root_bytes = -1;
+        }
         std::swap(var, v->var);
-        own_holder(); v->own_holder();
+        if (this_owned) own_holder();
+        if (v_owned) v->own_holder();
         track_pending(); v->track_pending();
         return this; 
     };
@@ -614,6 +638,9 @@ public:
     VarHolder* strided_view_in_allocation(
         NanoVector shape, NanoVector strides, int64 storage_offset,
         NanoVector self_strides, int64 self_offset, int64 allocation_numel);
+    // Exact logical backing extent in bytes, before dtype element rounding.
+    // @pyjt(_physical_storage_nbytes)
+    int64 physical_storage_nbytes();
     // @pyjt(_physical_storage_numel)
     int64 physical_storage_numel();
 
@@ -709,6 +736,15 @@ public:
     // @pyjt(_saved_storage_version)
     inline vector<uint64> saved_storage_version() {
         auto token = var->storage_version_token();
+        return {uint64(var->id), token->identity, token->value.load(std::memory_order_relaxed)};
+    }
+
+    // Pending views and expressions can be tagged before materialization.
+    // An empty guard never matches a saved_storage_version().
+    // @pyjt(_host_cache_version)
+    inline vector<uint64> host_cache_version() {
+        auto token = var->storage_version_token();
+        if (token->externally_visible.load(std::memory_order_relaxed)) return {};
         return {uint64(var->id), token->identity, token->value.load(std::memory_order_relaxed)};
     }
 
@@ -1372,6 +1408,10 @@ void schedule_pending_from_python(VarHolder* holder);
 // Start this Var's pending subgraph without a device synchronization.
 // @pyjt(submit_pending)
 void submit_pending(VarHolder* holder);
+
+// Fast check whether any pending graph work, async execution, or fetch is active.
+// @pyjt(_has_pending_graph)
+bool has_pending_graph();
 
 inline vector<Var*> convert(const vector<VarHolder*>& vhs) {
     vector<Var*> v;

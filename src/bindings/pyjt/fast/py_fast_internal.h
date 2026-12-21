@@ -190,6 +190,8 @@ inline bool is_plain_frontend_var(PyObject* obj) {
 #if PY_VERSION_HEX >= 0x03090000
     if (eager_tensor_type && Py_TYPE(obj) == reinterpret_cast<PyTypeObject*>(eager_tensor_type))
         return true;
+    if (eager_param_type && Py_TYPE(obj) == reinterpret_cast<PyTypeObject*>(eager_param_type))
+        return true;
 #endif
     if (!PyObject_TypeCheck(obj, &PyjtVarHolder.ht_type)) return false;
     PyTypeObject* t = Py_TYPE(obj);
@@ -198,7 +200,27 @@ inline bool is_plain_frontend_var(PyObject* obj) {
         || (t->tp_dict && PyDict_GetItem(t->tp_dict, fb_key) != nullptr);
 }
 
-inline bool has_blocking_torch_wrapper_state(PyObject* obj) {
+// Only a direct, already materialized .data alias can be written without
+// Python owner writeback. Recheck the storage on every call: assignment can
+// replace either holder independently after the alias was created.
+inline bool is_physical_data_alias(PyObject* obj, PyObject* owner, PyObject* state) {
+    if (!is_plain_frontend_var(owner) || owner == obj) return false;
+    static PyObject* k_path = PyUnicode_InternFromString("data_path");
+    PyObject* path = PyObject_GetAttr(state, k_path);
+    if (!path) { PyErr_Clear(); return false; }
+    bool direct = PyTuple_CheckExact(path) && PyTuple_GET_SIZE(path) == 0;
+    Py_DECREF(path);
+    if (!direct) return false;
+    auto* alias = GET_RAW_PTR(VarHolder, obj)->var;
+    auto* base = GET_RAW_PTR(VarHolder, owner)->var;
+    return alias && base && alias->is_finished() && base->is_finished()
+        && alias->mem_ptr && alias->mem_ptr == base->mem_ptr
+        && alias->shape == base->shape && alias->dtype() == base->dtype()
+        && base->is_contiguous() && !base->flag(VarFlags::_execution_failed)
+        && !base->flag(VarFlags::_kept) && alias->shares_allocation_with(base);
+}
+
+inline bool has_blocking_torch_wrapper_state(PyObject* obj, bool allow_physical_data = false) {
     PyObject** dict_ptr = _PyObject_GetDictPtr(obj);
     if (!dict_ptr || !*dict_ptr || PyDict_GET_SIZE(*dict_ptr) == 0)
         return false;
@@ -224,9 +246,10 @@ inline bool has_blocking_torch_wrapper_state(PyObject* obj) {
     if (PyObject* state = PyDict_GetItem(d, k_obj_state)) {
         PyObject* owner = PyObject_GetAttr(state, k_attr_data_owner);
         if (!owner) { PyErr_Clear(); return true; }
-        bool has_owner = owner != Py_None;
+        bool needs_writeback = owner != Py_None
+            && !(allow_physical_data && is_physical_data_alias(obj, owner, state));
         Py_DECREF(owner);
-        if (has_owner) return true;
+        if (needs_writeback) return true;
         PyObject* s_force_cpu = PyObject_GetAttr(state, k_attr_force_cpu);
         if (!s_force_cpu) { PyErr_Clear(); return true; }
         int forced = PyObject_IsTrue(s_force_cpu);
@@ -234,6 +257,22 @@ inline bool has_blocking_torch_wrapper_state(PyObject* obj) {
         if (forced != 0) { PyErr_Clear(); return true; }
     }
     return false;
+}
+
+inline bool var_is_non_trainable_for_view(Var* v) {
+    if (!v) return false;
+    if (v->autograd_alias && v->autograd_alias->inherit_requires_grad)
+        v->refresh_alias_requires_grad();
+    return v->is_stop_grad() || (v->flag(VarFlags::_requires_grad_disabled) && !v->input());
+}
+
+inline bool var_holder_is_non_trainable_for_view(VarHolder* h) {
+    if (runtime_flag_no_grad()) return true;
+    if (!h || !var_is_non_trainable_for_view(h->var)) return false;
+    if (h->view && h->view->base && h->view->base->var
+            && !var_is_non_trainable_for_view(h->view->base->var))
+        return false;
+    return true;
 }
 
 inline bool is_fast_eager_accel_backend(BackendId b) {

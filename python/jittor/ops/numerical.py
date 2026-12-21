@@ -613,4 +613,12 @@ def expm1(x):
     fast = try_dispatch("math.expm1", x)
     if fast is not None:
         return fast
-    return jt.exp(x) - 1
+    # exp(x) rounds to 1 for small x. Use sinh(x) + 2*sinh(x/2)**2
+    # near zero, keeping the leading x unhalved even for subnormals.
+    # Bound the arguments of both branches so inactive gradients stay finite.
+    near = jt.abs(x) < 1.0
+    small = jt.ternary(near, x, 0.0)
+    half_sinh = jt.sinh(small * 0.5)
+    local = jt.sinh(small) + 2.0 * half_sinh * half_sinh
+    tail = jt.exp(jt.ternary(near, 0.0, x)) - 1.0
+    return jt.ternary(near, local, tail)

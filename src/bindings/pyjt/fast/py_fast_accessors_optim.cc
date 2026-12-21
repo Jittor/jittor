@@ -1610,12 +1610,13 @@ bool try_acl_eager_fused_adamw(PyObject* active_entries, double lr, double beta1
 }
 
 PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
-                                        double eps, PyObject* result_type) {
+                                        double eps, PyObject* result_type, double order) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
     if (amp_reg || keep_graph || save_mem || profiler_enable || step_trace_active()
             || graph_capture_active() || state_capture_active()
             || async_exec_inflight.load(std::memory_order_acquire) != 0
             || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
+            || (order != 2 && order != 1 && order != std::numeric_limits<double>::infinity())
             || !std::isfinite(max_norm) || !PyList_CheckExact(grads_obj)
             || !PyType_Check(result_type))
         Py_RETURN_NONE;
@@ -1641,8 +1642,6 @@ PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
     mut_ptrs.reserve(static_cast<size_t>(n));
     numels.reserve(static_cast<size_t>(n));
     dtypes.reserve(static_cast<size_t>(n));
-    std::unordered_set<const void*> seen_ptrs;
-    seen_ptrs.reserve(static_cast<size_t>(n) * 2);
 
     bool has_f32 = false, has_f16 = false, has_bf16 = false, has_f64 = false;
     int dev_id = -1;
@@ -1678,7 +1677,6 @@ PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
             if (d < 0 || d >= 64) Py_RETURN_NONE;
             if (dev_id < 0) dev_id = d;
             else if (dev_id != d) Py_RETURN_NONE;
-            if (!seen_ptrs.insert(gv->mem_ptr).second) Py_RETURN_NONE;
             written_vars.push_back(gv);
             ++active;
         }
@@ -1695,6 +1693,10 @@ PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
     const int out_kind = (!has_f64 && !has_f32 && has_f16 && !has_bf16) ? 1
         : ((!has_f64 && !has_f32 && !has_f16 && has_bf16) ? 2 : 0);
 
+    // L1 can overflow when the accumulated sum is cast back to half.
+    // Let the graph path scale with the same rounded scalar it returns.
+    if (order == 1 && out_kind != 0) Py_RETURN_NONE;
+
     VarPtr total_norm;
     {
         FastEagerCudaScope scope(dev_id, true);
@@ -1705,9 +1707,9 @@ PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
         const size_t elem_sz = out_is_f64 ? sizeof(double) : sizeof(float);
         Device dev{BackendId::Cuda, dev_id};
         Allocation scratch(get_allocator(dev, false), static_cast<size_t>(chunks) * 512 * elem_sz);
-        cuda_fast_multi_tensor_l2_norm(
+        cuda_fast_multi_tensor_norm(
             const_ptrs.data(), numels.data(), dtypes.data(), static_cast<int>(const_ptrs.size()),
-            total_norm->mem_ptr, scratch.ptr, out_is_f64 ? 1 : 0, 1);
+            total_norm->mem_ptr, scratch.ptr, out_is_f64 ? 1 : 0, 1, order);
         cuda_fast_multi_tensor_clip_scale(
             mut_ptrs.data(), numels.data(), dtypes.data(), static_cast<int>(mut_ptrs.size()),
             total_norm->mem_ptr, out_is_f64 ? 3 : 0, max_norm, eps);
@@ -1722,7 +1724,7 @@ PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
     if (!kind_py.obj) return nullptr;
     return PyTuple_Pack(2, norm_py.obj, kind_py.obj);
 #else
-    (void)grads_obj; (void)max_norm; (void)eps; (void)result_type;
+    (void)grads_obj; (void)max_norm; (void)eps; (void)result_type; (void)order;
     Py_RETURN_NONE;
 #endif
 }

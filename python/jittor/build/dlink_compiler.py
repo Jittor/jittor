@@ -52,7 +52,7 @@ cuda_path = next(cmd for cmd in cmds if cmd.endswith(".cu"))
 object_path = cuda_path[:-3] + ".o"
 cmds1 = remove_x_cu(remove(cmds, [".o"]))
 cmds1 = replace(cmds1, output_path, object_path)
-cmds2 = remove_x_cu(replace(cmds, "-dc", ""))
+cmds2 = remove_x_cu([cmd for cmd in cmds if cmd != "-dc"])
 cmds2 = replace(cmds2, ".cu", ".o")
 cmds2 = remove_dependency_flags(cmds2)
 ret = os.system(join_shell_args(cmds1))

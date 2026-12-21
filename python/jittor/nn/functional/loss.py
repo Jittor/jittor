@@ -187,6 +187,11 @@ def _checked_class_target(target, classes, ignore_index):
 
 
 def cross_entropy_loss(output, target, weight=None, ignore_index=None,reduction='mean'):
+    if output.ndim == 1 and target.ndim == 0:
+        # Treat a single class vector as one row for every backend.
+        loss = cross_entropy_loss(output.unsqueeze(0), target.unsqueeze(0),
+                                  weight=weight, ignore_index=ignore_index, reduction=reduction)
+        return loss.reshape(()) if reduction == "none" else loss
     if _CUDA_EAGER_CE is not None and reduction in _RED_MODE:
         eager = _CUDA_EAGER_CE(
             output, target, weight,
@@ -520,13 +525,19 @@ def nll_loss(output,target,weight=None,ignore_index=-100,reduction='mean'):
             weight=weight, ignore_index=ignore_index, reduction=reduction,
         )
         return res.reshape(()) if reduction == "none" else res
-    assert output.ndim<=2 and output.ndim>0 and target.ndim==1, (
-        f"nll_loss expects a 1-D, 2-D, or N-D output with matching target, "
-        f"output.shape:{output.shape}, target.shape:{target.shape}")
+    if output.ndim == 0:
+        raise jt.JittorShapeError("nll_loss expects an output with at least one dimension")
+    rows = 1 if output.ndim == 1 else output.shape[0]
+    if target.ndim != 1 or target.shape[0] != rows:
+        raise jt.JittorShapeError(
+            f"nll_loss expects one target per row, got target shape {tuple(target.shape)} "
+            f"for output shape {tuple(output.shape)}"
+        )
     n_classes = output.shape[-1]
-    assert weight is None or weight.numel()==n_classes, (
-        f"nll_loss weight must have one entry per class, "
-        f"got {weight.numel()} for {n_classes} classes")
+    if weight is not None and (weight.ndim != 1 or weight.shape[0] != n_classes):
+        raise jt.JittorShapeError(
+            f"nll_loss weight must have shape ({n_classes},), got {tuple(weight.shape)}"
+        )
     if output.ndim == 2 and output.shape[0] > 0 and output.shape[1] > 0:
         if weight is None:
             res = _BACKEND_NLL_LOSS(output, target, int(ignore_index), _RED_MODE[reduction])
@@ -551,6 +562,12 @@ def nll_loss(output,target,weight=None,ignore_index=-100,reduction='mean'):
         if reduction == "sum":
             return loss.sum()
         return loss
+    # reindex fills out-of-range reads with zero and ordinary indexing wraps
+    # negative labels. Neither should silently change the loss.
+    # Both the class table and its out-of-bounds sentinel need to fit.
+    if _jittor_dtype_name(target.dtype) in ("int8", "uint8", "int16", "uint16"):
+        target = target.int32()
+    target = _checked_class_target(target, n_classes, ignore_index)
     ignored = target == ignore_index
     safe_target = jt.ternary(ignored, jt.zeros_like(target), target)
     if weight is None:

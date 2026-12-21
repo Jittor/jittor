@@ -489,8 +489,27 @@ def _cuda_target():
     return get_install_context(jt).target_namespace
 
 
+from ...context import InstallContext as _InstallContext
+_CUDA_CONTEXT_ATTR = _InstallContext.CONTEXT_ATTR
+_CUDA_RT_CACHE = (None, None, None)
+
+
+def _clear_cuda_runtime_cache():
+    global _CUDA_RT_CACHE
+    _CUDA_RT_CACHE = (None, None, None)
+
+
 def _cuda_runtime():
-    return get_install_context(jt).state["cuda_runtime"]
+    global _CUDA_RT_CACHE
+    target, ctx, rt = _CUDA_RT_CACHE
+    if target is not None and target.__dict__.get(_CUDA_CONTEXT_ATTR) is ctx:
+        return rt
+    ctx = get_install_context(jt)
+    rt = ctx.state["cuda_runtime"]
+    target = ctx.target_namespace
+    if target.__dict__.get(_CUDA_CONTEXT_ATTR) is ctx:
+        _CUDA_RT_CACHE = (target, ctx, rt)
+    return rt
 
 
 class CudaRuntimeState:
@@ -740,7 +759,13 @@ def _has_native_cuda_device(index):
         return False
 
 
+_HAS_PENDING_GRAPH = getattr(jt.core, "_has_pending_graph", None)
+_CUDA_USER_STREAM_WAIT_STREAM = getattr(jt.core, "_cuda_user_stream_wait_stream", None)
+
+
 def _flush_lazy_ops_async():
+    if _HAS_PENDING_GRAPH is not None and not _HAS_PENDING_GRAPH():
+        return
     try:
         jt.sync_all(False)
     except EXPECTED as exc:
@@ -817,10 +842,16 @@ class _Stream:
             return None
         if not isinstance(stream, _Stream):
             raise TypeError("wait_stream expects a torch.cuda.Stream")
-        if stream is self or (
-                stream._device_index() == self._device_index()
-                and int(stream.cuda_stream) == int(self.cuda_stream)):
+        dst_dev = self._device_index()
+        src_dev = stream._device_index()
+        dst_handle = int(self.cuda_stream)
+        src_handle = int(stream.cuda_stream)
+        if stream is self or (src_dev == dst_dev and src_handle == dst_handle):
             return None
+        if _CUDA_USER_STREAM_WAIT_STREAM is not None and _has_native_cuda_device(src_dev) and _has_native_cuda_device(dst_dev):
+            _flush_lazy_ops_async()
+            if _CUDA_USER_STREAM_WAIT_STREAM(dst_dev, dst_handle, src_dev, src_handle):
+                return None
         self.wait_event(stream.record_event(), _flush=False)
         return None
 
@@ -855,6 +886,51 @@ class _Stream:
             if callable(query_fn):
                 return bool(query_fn(dev_idx, int(self.cuda_stream)))
         return True
+
+
+class _ExternalStream(_Stream):
+    """Borrow a live cudaStream_t. Its owner must keep it alive on this device."""
+
+    def __init__(self, stream_ptr, device=None, **kwargs):
+        # Bypass _Stream.__init__: constructing a view must never allocate a stream.
+        self._owned = False
+        if isinstance(stream_ptr, bool) or not isinstance(stream_ptr, int):
+            raise TypeError("stream_ptr must be an integer CUDA stream handle")
+        # Core uses zero to clear the user stream and resume compute on PTDS.
+        if not 0 < stream_ptr < 1 << 64:
+            raise ValueError("stream_ptr must be a nonzero unsigned 64-bit handle")
+        if kwargs.pop("priority", 0) != 0:
+            raise ValueError("Cannot set priority on an external CUDA stream")
+        if kwargs:
+            raise TypeError(f"Unexpected ExternalStream argument: {next(iter(kwargs))}")
+        if device is not None and (isinstance(device, bool) or not isinstance(device, int)):
+            device = device_type(device)
+            if device.type != "cuda":
+                raise ValueError(f"Expected a cuda device, got {device}")
+        if "cuda" not in jt.core.registered_backends() or not is_available():
+            raise RuntimeError("ExternalStream requires a CUDA backend")
+        index = _cuda_device_index(device)
+        # backend_streams.cc stores active ordinals in a 64-bit thread-local mask.
+        if not 0 <= index < min(64, jt.core.backend_device_count("cuda")):
+            raise ValueError(f"CUDA device index {index} is out of range")
+        for hook in ("stream_set_current", "stream_get_current", "stream_query",
+                     "stream_synchronize", "stream_wait_event", "event_create",
+                     "event_record", "event_destroy"):
+            if not callable(getattr(jt.core, "_cuda_user_" + hook, None)):
+                raise RuntimeError(f"ExternalStream requires CUDA {hook} support")
+        # Merely storing the ordinal needs no device switch or driver call.
+        self._device_idx = index
+        self.device = device_type("cuda", index)
+        self.cuda_stream = int(stream_ptr)
+        self.priority = 0
+
+    @property
+    def _as_parameter_(self):
+        import ctypes
+        return ctypes.c_void_p(self.cuda_stream)
+
+    def __cuda_stream__(self):
+        return (0, self.cuda_stream)
 
 
 class _Event:
@@ -991,10 +1067,18 @@ def _thread_stream_map():
 
 def _current_stream(device=None, *a, **k):
     index = _cuda_device_index(device)
-    current = _thread_stream_map().get(index)
-    if current is not None:
-        return current
-    return _device_stream(index, "device_default_streams")
+    rt = _cuda_runtime()
+    by_device = getattr(rt.stream_state, "by_device", None)
+    if by_device is not None:
+        current = by_device.get(index)
+        if current is not None:
+            return current
+    table = rt.device_default_streams
+    stream = table.get(index)
+    if stream is None:
+        stream = _Stream(device=index, _is_default=True)
+        table[index] = stream
+    return stream
 
 
 def _set_stream(stream):
@@ -2503,7 +2587,7 @@ def _api_c_mod__cuda_clearCublasWorkspaces(*a, **k):
 
 
 def _api_c_mod__cuda_getCurrentRawStream(device_index):
-    """Return Jittor CUDA's actual per-thread compute stream handle."""
+    """Return the selected user stream, or Jittor's per-thread compute stream."""
     if not isinstance(device_index, int) or isinstance(device_index, bool):
         raise TypeError("getCurrentRawStream expects a CUDA device index")
     if "cuda" not in jt.core.registered_backends():
@@ -2515,7 +2599,7 @@ def _api_c_mod__cuda_getCurrentRawStream(device_index):
     # backends/cuda/runtime/driver.cc::compute_stream returns
     # cudaStreamPerThread (0x2). The Triton bridge and shim extension headers
     # use that same handle; 0 would launch on an unordered legacy stream.
-    return 0x2
+    return int(jt.core._cuda_user_stream_get_current(index)) or 0x2
 
 
 def _api_c_mod__disabled_torch_function_impl(func, types, args=(), kwargs=None):
@@ -2603,6 +2687,8 @@ def _api_accelerator_current_accelerator(check_available: bool = False):
 
 
 _CUDA_FIDELITY_DETAILS = {
+    _ExternalStream: "Non-owning CUDA stream view. Requires a live nonzero handle on the supplied device. "
+                     "Priority is reported as zero. Jittor compute uses event relays, without capture support.",
     _Stream: "Logical streams share native execution; no independent CUDA stream handle.",
     _StreamContext: "Thread-local logical stream selection; native execution remains serialized.",
     _current_stream: "Thread-local logical stream identity, one logical stream per device; native execution remains serialized.",

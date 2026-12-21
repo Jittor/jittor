@@ -371,6 +371,32 @@ def _single_optimizer_grads(opt, frontend, params):
     if any(getattr(cls.grad, "fget", None) is not _grad_get for cls in canonical):
         return None
 
+    # In the usual training loop the optimizer and .grad publish exactly
+    # the same objects in parameter order. In that case shape/device checks
+    # cannot change the result (a rejected slot falls back to .grad).
+    # Compare live identities, never a snapshot from a previous step.
+    if len(opt.param_groups) == 1:
+        group = opt.param_groups[0]
+        slots = group.get("grads")
+        owned = group.get("params")
+        if (type(slots) is list and type(owned) is list
+                and len(slots) == len(owned) == len(params)):
+            from ...optimizer_adam import _grad_slot_protocol_intact
+            from ...tensor_object_state import TensorObjectState
+            if _grad_slot_protocol_intact(frontend):
+                for p, owner, grad in zip(params, owned, slots):
+                    if p is not owner:
+                        break
+                    state = p.__dict__.get("_torch_object_state")
+                    if type(state) is not TensorObjectState or state.grad is not grad:
+                        break
+                else:
+                    # The live slots say nothing about parameters removed
+                    # since find_grad last populated its cache.
+                    if opt._grad_map:
+                        opt._grad_map = {}
+                    return [g for g in slots if g is not None]
+
     # find_grad rebuilds the entire map on each miss so that in-place edits
     # to parameter groups are visible. Take one fresh snapshot here. Never
     # cache negative results across calls.
@@ -456,15 +482,27 @@ def _parameters_are_sharded(parameters):
     return False
 
 
+def _as_frontend_norm_tensor(total_norm):
+    tensor_type = get_install_context(_jt).state["Var"]
+    if isinstance(total_norm, tensor_type):
+        return total_norm
+    return tensor_type(total_norm)
+
+
 def clip_grad_norm_(parameters, max_norm, norm_type=2.0,
                     error_if_nonfinite=False, **k):
     if isinstance(parameters, _jt.Var):
         parameters = [parameters]
     parameters = list(parameters)
     grads = _grads_of(parameters)
-    return _clip_grad_norm_device(
-        grads, max_norm, norm_type, error_if_nonfinite,
-        shard_reduce=_parameters_are_sharded(parameters))
+    # Run device reduction and frontend wrapping under no_grad so the returned
+    # norm is always a detached leaf torch.Tensor (matching PyTorch), even for
+    # empty or native-Var gradient lists.
+    with _jt.no_grad():
+        total_norm = _clip_grad_norm_device(
+            grads, max_norm, norm_type, error_if_nonfinite,
+            shard_reduce=_parameters_are_sharded(parameters))
+        return _as_frontend_norm_tensor(total_norm)
 
 
 def clip_grad_value_(parameters, clip_value, **k):

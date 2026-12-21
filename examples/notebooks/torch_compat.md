@@ -29,7 +29,7 @@ kernelspec:
 ```{code-cell} ipython3
 import jittor as jt
 
-jt.flags.use_cuda = 0            # 本篇全程用 CPU；有显卡时可以去掉这一行
+jt.flags.use_cuda = 0            # 先运行 CPU 对照，后面单独启用 CUDA
 
 from jittor.compat.shim import activate
 activate()                       # 第一次激活会部署并编译兼容层，稍慢
@@ -54,8 +54,7 @@ jittor-torch-shim --check      # 校验已部署的文件
 JITTOR_TORCH_SHIM=1 python train.py
 ```
 
-环境变量与部署包适合「一整个项目都要跑在 Jittor 上」；`activate()` 适合「只想让这一段
-跑在 Jittor 上」。两者**在创建任何张量之前**选定即可，之后不要来回切换。
+部署入口会影响整个 Python 环境；`activate()` 则只影响当前进程。务必在导入 Torch 和依赖它的库之前完成选择。
 
 ## 2. 张量、模型、自动求导
 
@@ -118,48 +117,38 @@ print("step 199 loss =", round(losses[-1], 4))
 assert losses[-1] < losses[0], "训练没有让损失下降，请检查上面的代码"
 ```
 
-能跑起来是一回事，**确实跑在加速器上**是另一回事：Jittor 在 import 时如果发现可用的
-加速器，会把 `use_cuda` 置 1 并自动使用它。要确认真的用了设备，看进程的显存占用
-（`nvidia-smi`），只有几十上百 MB 说明实际上还在 CPU 上。
+## 4. 在 CUDA 上运行
 
-## 4. 设备、混合精度与生态
-
-下面几节需要显卡或联网，因此**不参与仓库的离线冒烟测试**；在你自己的环境里可以执行。
-
-混合精度就是 PyTorch 的那套 API，`torch.amp` 的整个表面都在（`autocast`、
-`GradScaler`、`custom_fwd`/`custom_bwd`，以及 `torch.cuda.amp`/`torch.cpu.amp` 子模块）：
+前面几步在 CPU 上训练。下面几步需要 CUDA，第一步还要求设备支持 BF16。将模型和数据都放到 GPU，确认中间结果的设备。自动混合精度在前向时选择计算类型，反向和更新在作用域外执行。BF16 通常不用缩放梯度；FP16 的写法参见[混合精度训练](../../docs/guides/mixed-precision.md)。
 
 ```{code-cell} ipython3
 :tags: [cuda, skip-execution]
 
+assert torch.cuda.is_available()
 model = model.cuda()
-scaler = torch.cuda.amp.GradScaler()
 opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
-
+opt.zero_grad()
+inputs = torch.rand(64, 1, device="cuda")
+target = torch.rand(64, 1, device="cuda")
 with torch.autocast("cuda", dtype=torch.bfloat16):
-    loss = nn.functional.mse_loss(model(torch.rand(64, 1).cuda()), torch.rand(64, 1).cuda())
-scaler.scale(loss).backward()
-scaler.step(opt)
-scaler.update()
-print("amp step ok:", float(loss.item()))
+    prediction = model(inputs)
+assert prediction.is_cuda
+loss = nn.functional.mse_loss(prediction.float(), target)
+loss.backward()
+opt.step()
+print("AMP loss:", loss.item())
 ```
 
-在昇腾 NPU 上**优先用 bf16**（cube 单元原生支持，矩阵乘比 fp32 快一个量级），fp16 配合
-`GradScaler` 也可用。设备侧的通用规则见 [设备与驻留](device_placement.md)。
-
-生态库同理——`transformers`、`diffusers`、`PEFT`、`accelerate`、`mmcv` 等按 PyTorch
-写成的库，激活之后直接 import 即可，不用改它们一行代码：
+更新后，用同一批输入做一次推理。这里 `eval()` 选择推理行为，`no_grad()` 关闭梯度记录。模型的输出仍然位于 GPU，只有读取结果时才需要主机等待。
 
 ```{code-cell} ipython3
-:tags: [network, cuda, long-running, skip-execution]
+:tags: [cuda, skip-execution]
 
-# 以 transformers 为例：先激活（见第 1 节），再照常使用
-from transformers import AutoModelForCausalLM, AutoTokenizer
-
-tok = AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B")
-mdl = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-0.6B").cuda()
-print(tok.decode(mdl.generate(**tok("你好", return_tensors="pt").to("cuda"),
-                              max_new_tokens=16)[0], skip_special_tokens=True))
+model.eval()
+with torch.no_grad():
+    scores = model(inputs)
+assert scores.is_cuda and scores.shape == target.shape
+print(scores[:3].cpu())
 ```
 
 在 CUDA 上运行形状稳定的步骤函数（推理步或包含反向与优化器更新的完整训练步）时，还可以用 `torch.compile(step_fn, mode="reduce-overhead")` 走 Jittor 2.0 的整步图捕获（`StepCapture` + 共享设备图显存池），减少逐算子 Python 派发开销：
@@ -189,8 +178,8 @@ print("compiled_step stats:", compiled_step.stats)
 compiled_step.invalidate()
 ```
 
-已收录进验证报告的生态与对拍结论见
-[用 PyTorch API 写 Jittor](https://github.com/Jittor/jittor/blob/master/docs/compatibility/torch.md)。
+第三方库如何选择兼容前端，见
+[使用第三方库](torch_ecosystem.md)。
 
 ## 5. 哪些写法必须改
 
@@ -198,7 +187,7 @@ compiled_step.invalidate()
 
 | 你原来的写法 | 在 Jittor 兼容层下 |
 | --- | --- |
-| `import torch`（无激活） | 必须先 `activate()` 或设 `JITTOR_TORCH_SHIM=1`，否则 import 的是真的 PyTorch |
+| `import torch`（无激活） | 先激活或使用专门部署的环境。若环境中没有任何实现，直接导入会失败 |
 | `optimizer.step()` 前手写 `zero_grad()`/`backward()` | **保持原样**，兼容层就是 PyTorch 语义 |
 | 混用原生 `jt.xxx` 与 `torch.xxx` | 尽量别混：两套前端的 Tensor/Module 类型是分开的 |
 | 依赖 PyTorch 版本号判断 | `torch.__version__` 默认报告已安装的 Jittor 版本（可用 `torch.compat_report_torch_api_version(True)` 切换）；查询模拟的 PyTorch API 级别请用 `torch.__torch_version__` / `torch.version.__version__` |

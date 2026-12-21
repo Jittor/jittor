@@ -390,36 +390,52 @@ def _torch_setitem(self, slices, value):
     slices = _drop_trailing_full_slices(self, slices)
     slices = _align_advanced_index(self, slices)
     self._check_inplace_autograd()
-    # PyTorch 0-D bool mask indexing selects shape (1, *self.shape) when True
-    # and (0, *self.shape) when False. Native setitem rejects data_dim > out_dim
-    # (setitem_op.cc:192) for both 0-D targets and empty (0, *self.shape) RHS.
+    # A scalar mask adds a selection axis even for a scalar destination.
     if (isinstance(slices, _NativeVar)
             and slices.ndim == 0
             and _jittor_dtype_name(slices.dtype) in ("bool", "uint8")):
-        selected = bool(slices.item())
-        if not selected:
-            if isinstance(value, _NativeVar):
-                vshape = tuple(int(d) for d in value.shape)
-                expected = (0,) + tuple(int(d) for d in self.shape)
-                if len(vshape) > len(expected):
+        tensor_value = isinstance(value, _NativeVar)
+        track_grad = not _owner.jt.flags.no_grad and (
+            self.requires_grad or (tensor_value and value.requires_grad))
+        if tensor_value:
+            # Leading ones broadcast to either selection length. Only an
+            # explicit zero-length selection axis depends on the mask value.
+            shape = tuple(value.shape)
+            value = _strip_assignment_leading_axes(value, self.ndim)
+            fits = all(size == 1 or size == dim
+                       for size, dim in zip(reversed(value.shape), reversed(self.shape)))
+            if not fits or value.ndim > self.ndim:
+                selected = bool(slices.item())
+                if not fits or selected or value.ndim != self.ndim + 1 or value.shape[0] != 0:
+                    expected = (int(selected), *self.shape)
                     raise RuntimeError(
-                        f"shape mismatch: value tensor of shape {vshape} cannot be broadcast to indexing result of shape {expected}"
+                        f"shape mismatch: value tensor of shape {shape} cannot be broadcast "
+                        f"to indexing result of shape {expected}"
                     )
+                if not track_grad:
+                    return self
+                # An empty RHS cannot broadcast to self. Its empty sum keeps
+                # the source edge for backward without reading any elements.
+                value = value.sum()
+        if not track_grad and not bool(slices.item()):
             return self
-        if isinstance(value, _NativeVar):
+        if tensor_value:
             if _var_is_cpu_resident(value) and not _var_is_cpu_resident(self):
                 value = _make_cuda_resident(value)
             elif not _var_is_cpu_resident(value) and _var_is_cpu_resident(self):
                 value = _make_cpu_resident(value)
-            if value.ndim > self.ndim:
-                value = _strip_assignment_leading_axes(value, self.ndim)
             updated = value.cast(self.dtype)
             if tuple(updated.shape) != tuple(self.shape):
                 updated = updated.broadcast(self.shape)
-            _ip(self, updated, preserve_storage=True)
         else:
-            _ip(self, _owner.jt.full(self.shape, value, dtype=self.dtype), preserve_storage=True)
-        return self
+            updated = _owner.jt.full_like(self, value).stop_grad()
+        if track_grad:
+            # A scalar mask selects the whole destination or none of it.
+            # Keep both gradient edges on device without dispatching a
+            # zero-dimensional mask to backend setitem kernels.
+            mask = slices != 0 if _jittor_dtype_name(slices.dtype) == "uint8" else slices
+            updated = _owner.jt.ternary(mask, updated, self)
+        return _ip(self, updated, preserve_storage=True)
     # Jittor's indexed-assignment backward exposes one gradient row per
     # selected position when a rank-1 parameter is assigned through a lower
     # rank boolean mask (for example Wav2Vec2 SpecAugment's
@@ -908,12 +924,35 @@ def _copy_(self, other, non_blocking=False):
     return _ip(self, src, preserve_storage=True)
 
 
+_STREAM_TYPE = None
+
+
 def _record_stream(self, stream):
-    from ..cuda.api import _Stream
-    if not isinstance(stream, _Stream):
+    global _STREAM_TYPE
+    stream_type = _STREAM_TYPE
+    if stream_type is None:
+        from ..cuda.api import _Stream as stream_type
+        _STREAM_TYPE = stream_type
+    if not isinstance(stream, stream_type):
         raise TypeError("record_stream expects a torch.cuda.Stream")
-    if self.device.type == "cuda":
-        if stream.device.index != self.device.index:
+    d = getattr(self, "__dict__", None)
+    if d and d.get("_jittor_torch_meta"):
+        return None
+    pb = self.placement_backend
+    if pb == 1:
+        is_cuda = True
+        dev_idx = int(self.device_id)
+    elif pb >= 0:
+        return None
+    else:
+        dev = _device(self)
+        if dev.type != "cuda":
+            return None
+        is_cuda = True
+        dev_idx = dev.index
+    if is_cuda:
+        s_idx = stream._device_index()
+        if s_idx != dev_idx:
             raise RuntimeError("record_stream stream and tensor devices differ")
         # All Jittor compute kernels execute FIFO on the native compute stream.
         # For a non-default user stream, record a GPU-side event dependency so
@@ -922,7 +961,7 @@ def _record_stream(self, stream):
         handle = int(getattr(stream, "cuda_stream", 0) or 0)
         if handle:
             if _CUDA_COMPUTE_WAIT_USER_STREAM is not None:
-                _CUDA_COMPUTE_WAIT_USER_STREAM(stream._device_index(), handle)
+                _CUDA_COMPUTE_WAIT_USER_STREAM(s_idx, handle)
             else:
                 _owner.jt.sync_all(True)
     return None
@@ -1175,30 +1214,6 @@ def _storage_dsize(var):
     return _DTYPE_BYTES.get(_jittor_dtype_name(var.dtype), 4)
 
 
-def _storage_reach_elements(var):
-    """One past the last element this tensor addresses from its allocation origin.
-
-    jittor keeps the allocation itself -- `allocator` + `allocation`,
-    `storage_offset_bytes` and `storage_strides` (`core/var.h`) -- so a weight
-    sliced out of a fused one is a *shard* with a nonzero `_storage_offset()`
-    that addresses past its own first element. Both exports used here are real,
-    so the reach is exact.
-    """
-    if not int(var.numel()):
-        # torch reports 0 bytes for `torch.empty(0)`'s storage. There is no last
-        # element to reach, and "offset plus one" would hand a caller sizing a
-        # buffer from `nbytes()` one element that is not there.
-        return 0
-    hi = int(var._storage_offset())
-    for size, step in zip([int(s) for s in var.shape], list(var._storage_strides())):
-        if size <= 0:
-            continue
-        delta = (size - 1) * int(step)
-        if delta > 0:
-            hi += delta
-    return hi + 1
-
-
 class _Storage:
     def __init__(self, var):
         self._var = var
@@ -1220,14 +1235,13 @@ class _Storage:
     def size(self):
         return int(self._var.numel())
     def nbytes(self):
-        """Bytes from the allocation's origin to this tensor's last element.
+        """Logical backing capacity shared by every physical storage view.
 
-        Not `numel * dsize`: a shard of a fused allocation addresses its own
-        elements from an offset, and callers (`PinnedModuleStager`) place it at
-        `storage_offset()` inside these bytes. Reporting only the shard's own
-        bytes put that placement past the end of the buffer it was given.
+        A prefix, interior or empty view retains the whole backing allocation.
+        Use its native byte extent, not view reach or a dtype-rounded element
+        count: a detached int16 view may still own a five-byte uint8 storage.
         """
-        return _storage_reach_elements(self._var) * _storage_dsize(self._var)
+        return int(self._var._physical_storage_nbytes())
     def _root_var(self):
         cur = self._var
         seen = set()
@@ -1303,17 +1317,55 @@ def _invert(self):
     return _owner.jt.logical_not(self) if _jittor_dtype_name(self.dtype) == "bool" else (-self - 1)
 
 
+_DEVICE_SINGLETON_CLS = None
+_DEVICE_CPU = None
+_DEVICE_META = None
+_DEVICE_INDEXED = {}
+
+
+def _clear_device_singletons():
+    global _DEVICE_SINGLETON_CLS, _DEVICE_CPU, _DEVICE_META
+    _DEVICE_SINGLETON_CLS = None
+    _DEVICE_CPU = None
+    _DEVICE_META = None
+    _DEVICE_INDEXED.clear()
+
+
+def _cached_device(kind, index=None):
+    global _DEVICE_SINGLETON_CLS, _DEVICE_CPU, _DEVICE_META
+    dev_cls = _owner.device
+    if _DEVICE_SINGLETON_CLS is not dev_cls:
+        _DEVICE_SINGLETON_CLS = dev_cls
+        _DEVICE_CPU = dev_cls("cpu")
+        _DEVICE_META = dev_cls("meta")
+        _DEVICE_INDEXED.clear()
+    if index is None:
+        if kind == "cpu":
+            return _DEVICE_CPU
+        if kind == "meta":
+            return _DEVICE_META
+        return dev_cls(kind)
+    key = (kind, index)
+    res = _DEVICE_INDEXED.get(key)
+    if res is None:
+        res = dev_cls(kind, index)
+        _DEVICE_INDEXED[key] = res
+    return res
+
+
 def _device(self):
     # A Var built through a factory's `device="meta"` argument keeps its mark:
     # torch's meta is a real device the tensor reports forever, not just a
     # context the `with torch.device("meta")` stack below emulates.
-    if getattr(self, "_jittor_torch_meta", False):
-        return _owner.device("meta")
-    if self.placement_backend >= 0:
-        if self.placement_backend == 0:
-            return _owner.device("cpu")
-        name = "npu" if self.placement_backend == 2 else "cuda"
-        return _owner.device(name, int(self.device_id))
+    d = getattr(self, "__dict__", None)
+    if d and d.get("_jittor_torch_meta"):
+        return _cached_device("meta")
+    pb = self.placement_backend
+    if pb >= 0:
+        if pb == 0:
+            return _cached_device("cpu")
+        name = "npu" if pb == 2 else "cuda"
+        return _cached_device(name, int(self.device_id))
     # Inside a `with torch.device("meta")` block (transformers'
     # from_pretrained), report "meta" so its meta-context detection
     # fires and eager weight init is skipped. See device.__enter__.
@@ -1326,12 +1378,12 @@ def _device(self):
     # CUDA is on and the Var is genuinely device-resident.
     if (_owner.jt.flags.use_cuda or getattr(_owner.jt.compiler, "has_acl", 0)):
         if _owner._var_is_cpu_resident(self):
-            return _owner.device("cpu")
+            return _cached_device("cpu")
         # The index is the Var's own, not a hardcoded 0: every Var carries
         # the device it lives on.
         idx = getattr(self, "device_id", 0)
-        return _owner.device("cuda", int(idx) if idx is not None and idx >= 0 else 0)
-    return _owner.device("cpu")
+        return _cached_device("cuda", int(idx) if idx is not None and idx >= 0 else 0)
+    return _cached_device("cpu")
 
 
 def _var_get_device(self):
@@ -1402,7 +1454,18 @@ def _align_advanced_index(data, index):
     return index
 
 
-def _normalize_getitem_index(data, index):
+def _normalize_getitem_index(data, index, *, scalar_views=False):
+    if (scalar_views and isinstance(index, _NativeVar) and index.ndim == 0
+            and _jittor_dtype_name(index.dtype) in (
+                "int8", "int16", "int32", "int64", "uint16", "uint32", "uint64")):
+        # Torch treats a scalar integer tensor as a basic index, hence a view.
+        # Use the public scalar read so captured steps retain its value guard
+        # (or refuse replay), rather than baking an unguarded device value in.
+        # bool/uint8 remain masks, and vector indices remain advanced copies.
+        value = int(index.item())
+        if value > (1 << 63) - 1:
+            raise RuntimeError("value cannot be converted to type int64_t without overflow")
+        return value
     if isinstance(index, (bool, _owner.np.bool_)):
         torch = get_install_context(_owner.jt).target_namespace
         return torch.tensor(bool(index), dtype=torch.bool, device=data.device)
@@ -1421,7 +1484,8 @@ def _normalize_getitem_index(data, index):
         torch = get_install_context(_owner.jt).target_namespace
         return torch.as_tensor(index, device=data.device)
     if isinstance(index, tuple):
-        return tuple(_normalize_getitem_index(data, item) for item in index)
+        return tuple(_normalize_getitem_index(data, item, scalar_views=scalar_views)
+                     for item in index)
     return index
 
 
@@ -1449,14 +1513,14 @@ def _torch_getitem(self, slices):
                 and _jittor_dtype_name(slices.dtype) != "bool"
                 and _owner.jt.flags.no_grad
                 and self.ndim >= 1
-                and (slices.ndim == 0 or (slices.ndim == 1 and int(slices.shape[0]) == 1))):
+                and slices.ndim == 0):
             ok_k, k_val = _read_host_scalar(slices, allow_sync=_capture_allows_host_eval())
             if ok_k and isinstance(k_val, int) and not isinstance(k_val, bool):
                 dim0 = int(self.shape[0])
                 if k_val < 0:
                     k_val += dim0
                 if 0 <= k_val < dim0:
-                    slices = k_val if slices.ndim == 0 else slice(k_val, k_val + 1)
+                    slices = k_val
     if slices is None:
         out = self.unsqueeze(0)
         if _owner._var_has_cpu_residency_hint(self):
@@ -1500,8 +1564,8 @@ def _torch_getitem(self, slices):
             return fast
     original = slices
     slices = _normalize_index_sequence(slices)
-    # Convert advanced masks before the native fast path or dispatcher.
-    slices = _normalize_getitem_index(self, slices)
+    # Convert advanced masks and scalar basic indices before native dispatch.
+    slices = _normalize_getitem_index(self, slices, scalar_views=True)
     slices = _drop_trailing_full_slices(self, slices)
     slices = _align_advanced_index(self, slices)
     if (isinstance(slices, _NativeVar) and slices.ndim == 0
@@ -1725,10 +1789,18 @@ def _to(self, *args, **kwargs):
             fused = try_nhwc_channel_norm_cast_cuda(self, tgt_dtype.name)
             if fused is not None:
                 return _owner._mark_cpu_like(fused, self)
-        if _jittor_dtype_name(self.dtype) == tgt_dtype.name:
+        src_name = _jittor_dtype_name(self.dtype)
+        if src_name == tgt_dtype.name:
             placement = self.placement_backend
             if placement == 0 or (placement > 0 and self.location() != "cpu"):
                 return self
+        # A dtype-only cast on a CUDA tensor inherits its explicit placement.
+        # Keep the ordinary cast hooks (including widening provenance) for
+        # tensors carrying compatibility state, such as detached data aliases.
+        elif (src_name in _FAST_REAL_DTYPES and tgt_dtype.name in _FAST_REAL_DTYPES
+              and self.placement_backend == 1 and self.location() != "cpu"
+              and not getattr(self, "_jittor_torch_meta", False)):
+            return _cast_if_needed(self, tgt_dtype.name)
     # Same-device no-op (e.g. ``mask.to(device)``, ``x.to(device=device)``,
     # or ``x.to(device=device, dtype=dtype)``).
     if not getattr(self, "_jittor_torch_meta", False):
@@ -1967,7 +2039,10 @@ def _var_numpy(self, *, force=False):
         inputs = src._inputs()
         if len(inputs) == 1:
             orig = inputs[0]
-            if tuple(orig.shape) == tuple(src.shape) and orig.dtype == src.dtype:
+            # A strided source needs packing. Let the pending host copy do
+            # that in bulk instead of indexing each element in the converter.
+            if (orig._storage_is_contiguous() and tuple(orig.shape) == tuple(src.shape)
+                    and orig.dtype == src.dtype):
                 src = orig
     if force:
         src = src.detach()
@@ -4086,7 +4161,8 @@ def _api_div(self, o):
             and not getattr(_GRAPH_REPLAY_STATE, "stack", ())
             and _CUDA_FAST_INPLACE_DIV_SCALAR(self, o)):
         return self
-    return _ip(self, _inplace_saved_input(self, o) / o, preserve_storage=True, fresh_result=True)
+    value = _inplace_saved_input(self, o) / o
+    return _write_inplace_arithmetic_result(self, value, fresh_result=True)
 
 
 def _api_lerp(self, end, weight):

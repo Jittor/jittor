@@ -44,7 +44,7 @@ WGAN 换掉了这把尺子：让判别器（改叫 **critic**）输出一个**�
 | | GAN（`dcgan.md`） | WGAN-GP（本篇） |
 | --- | --- | --- |
 | 判别器输出 | 「是真的」的概率（logit） | **任意实数**，不接任何激活 |
-| 损失 | 二元交叉熵 | `E[critic(假)] − E[critic(真)]`，越大越好（critic 视角） |
+| 损失 | 二元交叉熵 | `E[critic(假)] − E[critic(真)]`，加上梯度惩罚后最小化（critic 视角） |
 | 名字 | discriminator | **critic**（它不再做分类，只打分） |
 | 约束 | 无 | **Lipschitz 连续**：梯度的模长处处不超过 1 |
 | 每步更新 | 1 次 critic + 1 次生成器 | **n_critic 次** critic + 1 次生成器 |

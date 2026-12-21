@@ -8,8 +8,14 @@ def _get_total_norm(tensors, norm_type=2.0, error_if_nonfinite=False,
     del foreach
     if isinstance(tensors, _jt.Var):
         tensors = [tensors]
-    return _get_total_norm_device(
-        list(tensors), norm_type, error_if_nonfinite)
+    from ...context import get_install_context
+    with _jt.no_grad():
+        total_norm = _get_total_norm_device(
+            list(tensors), norm_type, error_if_nonfinite)
+        tensor_type = get_install_context(_jt).state["Var"]
+        if isinstance(total_norm, tensor_type):
+            return total_norm
+        return tensor_type(total_norm)
 
 def _clip_grads_with_norm_(parameters, max_norm, total_norm,
                            foreach=None):
