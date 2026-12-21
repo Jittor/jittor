@@ -61,7 +61,11 @@ def test_acl_launcher_tail_has_one_auditable_contract():
 def test_acl_op_idx_map_is_removed_without_touching_reduce_dispatch():
     utils = (ROOT / "backends/acl/kernels/native/utils.cc").read_text()
     header = (ROOT / "backends/acl/include/aclops/utils.h").read_text()
-    dispatch = (ROOT / "backends/acl/src/acl_op_exec.cc").read_text()
+    dispatch = (
+        (ROOT / "backends/acl/src/acl_op_exec.cc").read_text()
+        + "\n"
+        + (ROOT / "backends/acl/src/acl_sequence_planner.cc").read_text()
+    )
     assert "op_idx_map" not in utils
     assert "op_idx_map" not in header
     assert "op.op_idx = 9" in dispatch
