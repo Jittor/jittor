@@ -1716,6 +1716,7 @@ include src/core/grad.h
 include src/core/graph.cc
 include src/core/graph.h
 include src/core/kernel_func.h
+include src/core/matmul_layout.h
 include src/core/memory_profiler.cc
 include src/core/memory_profiler.h
 include src/core/node.cc
