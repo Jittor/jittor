@@ -22,18 +22,43 @@ static int fast_rms_dtype_id(NanoString dt) {
     return -1;
 }
 
+static bool build_rms_outer_layout(
+    const Var* v, FastStridedLayout& out_layout, int64_t& inner_stride
+) {
+    return build_fast_outer_layout(v, static_cast<int>(v->shape.size()) - 1, out_layout, inner_stride);
+}
+
+static bool rms_weight_layout_ok(const Var* w, int64_t& w_stride) {
+    return fast_param_1d_layout_ok(w, w_stride);
+}
+
 FastRmsNormOp::FastRmsNormOp(Var* x, Var* weight, float64 eps)
-    : x(x), weight(weight), out(nullptr), eps(static_cast<float>(eps)) {
+    : FastRmsNormOp(x, weight, eps, true) {}
+
+FastRmsNormOp::FastRmsNormOp(Var* x, Var* weight, float64 eps, bool round_before_weight)
+    : x(x), weight(weight), out(nullptr), eps(static_cast<float>(eps)),
+      round_before_weight(round_before_weight) {
     bool grad_free = runtime_flag_no_grad()
         || ((x->is_stop_grad() || x->flag(VarFlags::_requires_grad_disabled))
             && (weight->is_stop_grad() || weight->flag(VarFlags::_requires_grad_disabled)));
     USER_CHECK(grad_free) << "fast_rms_norm requires no_grad or non-differentiable inputs";
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_rms_norm requires CUDA";
-    if (!x->is_contiguous() || !weight->is_contiguous()) {
-        VarPtr xc = x->is_contiguous() ? VarPtr() : contiguous_storage(x);
-        VarPtr wc = weight->is_contiguous() ? VarPtr() : contiguous_storage(weight);
-        static auto ctor = op_constructor<VarPtr, Var*, Var*, float64>("fast_rms_norm");
-        forward(ctor(xc ? xc.ptr : x, wc ? wc.ptr : weight, eps));
+    bool need_xc = false;
+    if (!x->is_contiguous()) {
+        FastStridedLayout outer_layout{};
+        int64_t inner_stride = 1;
+        need_xc = !build_rms_outer_layout(x, outer_layout, inner_stride);
+    }
+    bool need_wc = false;
+    if (!weight->is_contiguous()) {
+        int64_t w_stride = 1;
+        need_wc = !rms_weight_layout_ok(weight, w_stride);
+    }
+    if (need_xc || need_wc) {
+        VarPtr xc = need_xc ? contiguous_storage(x) : VarPtr();
+        VarPtr wc = need_wc ? contiguous_storage(weight) : VarPtr();
+        static auto ctor = op_constructor<VarPtr, Var*, Var*, float64, bool>("fast_rms_norm");
+        forward(ctor(xc ? xc.ptr : x, wc ? wc.ptr : weight, eps, round_before_weight));
         return;
     }
     int dt = fast_rms_dtype_id(x->dtype());
@@ -64,9 +89,24 @@ void FastRmsNormOp::run() {
     if (!out->num) return;
     int64_t hidden = x->shape[x->shape.size() - 1];
     int64_t rows = x->num / hidden;
-    cuda_fast_rms_norm(
-        x->mem_ptr, weight->mem_ptr, out->mem_ptr,
-        rows, hidden, eps, fast_rms_dtype_id(x->dtype()));
+    int dt = fast_rms_dtype_id(x->dtype());
+    int rbw = round_before_weight ? 1 : 0;
+    if (x->is_contiguous() && weight->is_contiguous()) {
+        cuda_fast_rms_norm(
+            x->mem_ptr, weight->mem_ptr, out->mem_ptr,
+            rows, hidden, eps, dt, rbw);
+    } else {
+        FastStridedLayout outer_layout{};
+        int64_t x_inner_stride = 1;
+        int64_t w_stride = 1;
+        bool ok = build_rms_outer_layout(x, outer_layout, x_inner_stride)
+            && rms_weight_layout_ok(weight, w_stride);
+        CHECK(ok) << "fast_rms_norm strided layout unexpectedly ineligible at run()";
+        cuda_fast_rms_norm_strided(
+            x->mem_ptr, weight->mem_ptr, out->mem_ptr,
+            outer_layout, rows, hidden, x_inner_stride, w_stride,
+            eps, dt, rbw);
+    }
 #else
     USER_ERROR << "fast_rms_norm requires CUDA";
 #endif

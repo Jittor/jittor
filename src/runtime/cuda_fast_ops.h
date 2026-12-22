@@ -5,6 +5,7 @@
 // ***************************************************************
 #pragma once
 
+#include <climits>
 #include <cstdint>
 #include "core/common.h"
 
@@ -19,6 +20,79 @@ struct FastStridedLayout {
     int64_t shape[kFastOpMaxDims];
     int64_t stride[kFastOpMaxDims];
 };
+
+inline bool fast_checked_mul_nonneg_i64(int64_t a, int64_t b, int64_t& out) {
+    if (a < 0 || b < 0) return false;
+    if (a == 0 || b == 0) {
+        out = 0;
+        return true;
+    }
+    if (a > INT64_MAX / b) return false;
+    out = a * b;
+    return true;
+}
+
+template <typename VarT>
+inline bool build_fast_outer_layout(
+    const VarT* v, int dim, FastStridedLayout& out_layout, int64_t& inner_stride
+) {
+    out_layout.ndim = 0;
+    int ndim = static_cast<int>(v->shape.size());
+    if (dim < 0 || dim >= ndim) return false;
+    bool any_zero = false;
+    for (int i = 0; i < ndim; ++i) {
+        if (v->shape[i] < 0) return false;
+        if (v->shape[i] == 0) any_zero = true;
+    }
+    if (any_zero) {
+        inner_stride = 1;
+        return true;
+    }
+    int64_t width = v->shape[dim];
+    int64_t is = (width <= 1) ? 1 : v->storage_stride(dim);
+    if (is < 0) return false;
+    inner_stride = is;
+    for (int i = 0; i < dim; ++i) {
+        int64_t sz = v->shape[i];
+        if (sz <= 1) continue;
+        int64_t st = v->storage_stride(i);
+        if (st < 0) return false;
+        if (out_layout.ndim > 0) {
+            int prev = out_layout.ndim - 1;
+            int64_t expected_prev = 0;
+            int64_t merged_shape = 0;
+            if (fast_checked_mul_nonneg_i64(st, sz, expected_prev)
+                    && out_layout.stride[prev] == expected_prev
+                    && fast_checked_mul_nonneg_i64(out_layout.shape[prev], sz, merged_shape)) {
+                out_layout.shape[prev] = merged_shape;
+                out_layout.stride[prev] = st;
+                continue;
+            }
+        }
+        if (out_layout.ndim >= kFastOpMaxDims) return false;
+        out_layout.shape[out_layout.ndim] = sz;
+        out_layout.stride[out_layout.ndim] = st;
+        out_layout.ndim++;
+    }
+    return true;
+}
+
+template <typename VarT>
+inline bool fast_param_1d_layout_ok(const VarT* p, int64_t& p_stride) {
+    if (!p || p->is_contiguous()) {
+        p_stride = 1;
+        return true;
+    }
+    if (p->shape.size() != 1 || p->shape[0] < 0) return false;
+    if (p->shape[0] <= 1) {
+        p_stride = 1;
+        return true;
+    }
+    int64_t st = p->storage_stride(0);
+    if (st < 0) return false;
+    p_stride = st;
+    return true;
+}
 
 enum class FastUnaryOp : int {
     Exp = 0,
@@ -272,9 +346,24 @@ EXTERN_LIB void cuda_fast_layer_norm(
     const void* x, const void* weight, const void* bias, void* y,
     int64_t rows, int64_t hidden, float eps, int dtype_id);
 
+EXTERN_LIB void cuda_fast_layer_norm_strided(
+    const void* x, const void* weight, const void* bias, void* y,
+    FastStridedLayout outer_layout,
+    int64_t rows, int64_t hidden,
+    int64_t x_inner_stride, int64_t w_stride, int64_t b_stride,
+    float eps, int dtype_id);
+
 EXTERN_LIB void cuda_fast_rms_norm(
     const void* x, const void* weight, void* y,
     int64_t rows, int64_t hidden, float eps, int dtype_id,
+    int round_before_weight = 1);
+
+EXTERN_LIB void cuda_fast_rms_norm_strided(
+    const void* x, const void* weight, void* y,
+    FastStridedLayout outer_layout,
+    int64_t rows, int64_t hidden,
+    int64_t x_inner_stride, int64_t w_stride,
+    float eps, int dtype_id,
     int round_before_weight = 1);
 
 EXTERN_LIB void cuda_fast_add_rms_norm(

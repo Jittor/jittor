@@ -25,30 +25,7 @@ static inline int fast_sm_dtype_id(NanoString dt) {
 static bool build_softmax_outer_layout(
     const Var* v, int dim, FastStridedLayout& out_layout, int64_t& inner_stride
 ) {
-    out_layout.ndim = 0;
-    int64_t width = v->shape[dim];
-    int64_t is = (width <= 1) ? 1 : v->storage_stride(dim);
-    if (is < 0) return false;
-    inner_stride = is;
-    for (int i = 0; i < dim; ++i) {
-        int64_t sz = v->shape[i];
-        if (sz <= 1) continue;
-        int64_t st = v->storage_stride(i);
-        if (st < 0) return false;
-        if (out_layout.ndim > 0) {
-            int prev = out_layout.ndim - 1;
-            if (out_layout.stride[prev] == st * sz) {
-                out_layout.shape[prev] *= sz;
-                out_layout.stride[prev] = st;
-                continue;
-            }
-        }
-        if (out_layout.ndim >= kFastOpMaxDims) return false;
-        out_layout.shape[out_layout.ndim] = sz;
-        out_layout.stride[out_layout.ndim] = st;
-        out_layout.ndim++;
-    }
-    return true;
+    return build_fast_outer_layout(v, dim, out_layout, inner_stride);
 }
 
 FastSoftmaxOp::FastSoftmaxOp(Var* x, int d, bool is_log)

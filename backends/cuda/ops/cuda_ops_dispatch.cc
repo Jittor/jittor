@@ -409,16 +409,22 @@ PyObject* cuda_dispatch_layer_norm(PyObject* const* args, Py_ssize_t nargs) {
 }
 
 PyObject* cuda_dispatch_rms_norm(PyObject* const* args, Py_ssize_t nargs) {
-    if (nargs < 2 || nargs > 3) return nullptr;
+    if (nargs < 2 || nargs > 4) return nullptr;
     VarHolder* x = check_cuda_vh(args[0], kDtypeFloat3);
     VarHolder* w = check_cuda_vh(args[1], kDtypeFloat3);
     if (!x || !w || x->var->dtype() != w->var->dtype() || !same_cuda_device(x->var, w->var))
         return nullptr;
     if (!runtime_flag_no_grad() && (x->get_requires_grad() || w->get_requires_grad())) return nullptr;
     double eps = 1e-6;
-    if (nargs == 3 && !parse_double(args[2], eps)) return nullptr;
-    static auto ctor = op_constructor<VarPtr, Var*, Var*, float64>("fast_rms_norm");
-    return wrap_one(ctor(x->grad_input(), w->grad_input(), eps));
+    bool round_before_weight = true;
+    if (nargs >= 3 && !parse_double(args[2], eps)) return nullptr;
+    if (nargs == 4 && !parse_bool(args[3], round_before_weight)) return nullptr;
+    if (round_before_weight) {
+        static auto ctor = op_constructor<VarPtr, Var*, Var*, float64>("fast_rms_norm");
+        return wrap_one(ctor(x->grad_input(), w->grad_input(), eps));
+    }
+    static auto ctor = op_constructor<VarPtr, Var*, Var*, float64, bool>("fast_rms_norm");
+    return wrap_one(ctor(x->grad_input(), w->grad_input(), eps, false));
 }
 
 // ---------------- Reduce & Scan ----------------

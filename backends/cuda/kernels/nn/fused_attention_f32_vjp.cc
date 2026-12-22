@@ -7,18 +7,56 @@
 #include "ops/op_register.h"
 #include "core/var.h"
 #include "mem/swap.h"
+#include <climits>
 namespace jittor {
 namespace {
 static auto product = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
 static auto sum_axis = op_constructor<VarPtr, Var*, NanoString, NanoVector, bool>("reduce");
 static auto transpose_axes = op_constructor<VarPtr, Var*, NanoVector>("transpose");
 static auto cast_type = op_constructor<VarPtr, Var*, NanoString>("unary");
-static auto code_one = op_constructor<VarPtr, NanoVector, NanoString,
-    vector<Var*>&&, string&&, vector<string>&&, string&&, string&&,
-    vector<string>&&, string&&, DataMap&&, string&&>("code");
-static auto code_many = op_constructor<vector<VarPtr>, vector<NanoVector>&&,
-    vector<NanoString>&&, vector<Var*>&&, string&&, vector<string>&&, string&&,
-    string&&, vector<string>&&, string&&, DataMap&&, string&&>("code");
+
+static bool f32_attn_strided_ok(const Var* v) noexcept {
+    if (!v) return false;
+    if (v->is_contiguous()) return true;
+    if (v->shape.size() != 4 || v->storage_strides.size() != 4) return false;
+    for (int i = 0; i < 4; ++i) {
+        if (v->shape[i] < 0) return false;
+        if (v->shape[i] > 1 && v->storage_strides[i] < 0) return false;
+    }
+    if (v->shape[3] > 1 && v->storage_strides[3] != 1) return false;
+    // mea::RowPtr::stride is a 32-bit int; guard whichever axis (1 or 2) is sequence.
+    if (v->shape[1] > 1 && v->storage_strides[1] > INT_MAX) return false;
+    if (v->shape[2] > 1 && v->storage_strides[2] > INT_MAX) return false;
+    return true;
+}
+
+static VarPtr make_strided_cuda_code_one(
+    NanoVector shape, NanoString dtype, vector<Var*>&& inputs,
+    string&& cuda_src, string&& cuda_header
+) {
+    auto* op = new CodeOp(move(shape), dtype, move(inputs),
+                          "", {}, "", move(cuda_src), {}, move(cuda_header), {}, "cuda");
+    VarPtr out = move(op->outputs_holder[0]);
+    out->set_inputs({op});
+    op->add_inputs(op->_inputs);
+    op->init();
+    return out;
+}
+
+static vector<VarPtr> make_strided_cuda_code_many(
+    vector<NanoVector>&& shapes, vector<NanoString>&& dtypes, vector<Var*>&& inputs,
+    string&& cuda_src, string&& cuda_header
+) {
+    auto* op = new CodeOp(move(shapes), move(dtypes), move(inputs),
+                          "", {}, "", move(cuda_src), {}, move(cuda_header), {}, "cuda");
+    vector<VarPtr> outputs;
+    outputs.reserve(op->outputs_holder.size());
+    for (auto& held : op->outputs_holder) outputs.push_back(move(held));
+    for (auto& value : outputs) value->set_inputs({op});
+    op->add_inputs(op->_inputs);
+    op->init();
+    return outputs;
+}
 
 struct FusedAttentionF32VjpOp : CodeOp {
     string row_source, backward_source;
@@ -37,6 +75,7 @@ struct FusedAttentionF32VjpOp : CodeOp {
         if (!douts[0]) return;
         VarPtr dout(douts[0]);
         if (dout->dtype() != ns_float32) dout = cast_type(dout, ns_float32);
+        if (!f32_attn_strided_ok(dout.ptr)) dout = contiguous_storage(dout);
         // The same float32 dO.O reduction and float64 conversion as the
         // Python owner. Keep both the saved output and this VJP's cotangent.
         auto multiplied = product(dout, _outputs[0], ns_multiply);
@@ -44,21 +83,24 @@ struct FusedAttentionF32VjpOp : CodeOp {
         if (sequence_major)
             approximate = transpose_axes(approximate, NanoVector{0, 2, 1});
         approximate = cast_type(approximate, ns_float64);
-        approximate = contiguous_storage(approximate);
+        if (!approximate->is_contiguous())
+            approximate = contiguous_storage(approximate);
         auto* query = _inputs[0];
         NanoVector row_shape{query->shape[0], query->shape[sequence_major ? 2 : 1],
                              query->shape[sequence_major ? 1 : 2]};
         vector<Var*> row_inputs{query, _inputs[1], _inputs[2], dout,
                                 _outputs[1], approximate};
         row_inputs.insert(row_inputs.end(), _inputs.begin() + 3, _inputs.end());
-        auto delta = code_one(row_shape, ns_float64, move(row_inputs), "", {}, "",
-                              string(row_source), {}, string(cuda_header), {}, "cuda");
+        auto delta = make_strided_cuda_code_one(
+            row_shape, ns_float64, move(row_inputs),
+            string(row_source), string(cuda_header));
         vector<Var*> backward_inputs{query, _inputs[1], _inputs[2], dout, _outputs[1], delta};
         backward_inputs.insert(backward_inputs.end(), _inputs.begin() + 3, _inputs.end());
         vector<NanoVector> shapes{query->shape, _inputs[1]->shape, _inputs[2]->shape};
-        auto result = code_many(move(shapes),
+        auto result = make_strided_cuda_code_many(
+            move(shapes),
             vector<NanoString>{ns_float32, ns_float32, ns_float32}, move(backward_inputs),
-            "", {}, "", string(backward_source), {}, string(cuda_header), {}, "cuda");
+            string(backward_source), string(cuda_header));
         for (int i = 0; i < 3; ++i) dins[i] = move(result[i]);
     }
 };
@@ -76,15 +118,21 @@ VarHolder* attention_f32_with_native_vjp(const vector<VarHolder*>& holders,
     USER_CHECK(holders.size() >= 3 && shapes.size() == 2)
         << "native FP32 attention needs Q/K/V and two output shapes";
     vector<Var*> inputs;
+    inputs.reserve(holders.size());
     for (auto* holder : holders) {
         holder->observe_alias_history();
         inputs.push_back(holder->var);
     }
-    // Match the generated CodeOp constructor boundary, including strided
-    // slices and masks. Keep new contiguous nodes alive until the Op owns
-    // their input edges.
+    // Consume last-dim-contiguous 4D Q/K/V views directly via mea::Rows;
+    // materialize only ineligible Q/K/V layouts and extra inputs (mask/seed).
     vector<VarPtr> contiguous_owners;
-    adapt_storage_input<CodeOp>(inputs, contiguous_owners);
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        bool ok = (i < 3) ? f32_attn_strided_ok(inputs[i]) : inputs[i]->is_contiguous();
+        if (!ok) {
+            contiguous_owners.push_back(contiguous_storage(inputs[i]));
+            inputs[i] = contiguous_owners.back().ptr;
+        }
+    }
     for (int i = 0; i < 3; ++i)
         USER_CHECK(inputs[i]->shape.size() == 4 && inputs[i]->dtype() == ns_float32)
             << "native FP32 attention needs four-dimensional float32 inputs";

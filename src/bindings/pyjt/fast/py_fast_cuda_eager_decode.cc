@@ -2707,12 +2707,33 @@ bool unwrap_repeated_kv_heads(Var* tensor, VarPtr& out_src, int64& out_group) {
     Op* r_op = tensor->input();
     if (!r_op || !r_op->is_op(reshape_id) || r_op->_inputs.empty() || op_has_control_deps(r_op)) return false;
     Var* expanded = skip_pending_clones(r_op->inputs().front());
-    if (!expanded || expanded->is_finished()) return false;
-    Op* e_op = expanded->input();
+    if (!expanded) return false;
+    Op* e_op = expanded->is_finished() ? nullptr : expanded->input();
     if (e_op && e_op->is_op(op_ids::contiguous()) && !e_op->_inputs.empty() && !op_has_control_deps(e_op)) {
         expanded = skip_pending_clones(e_op->inputs().front());
-        if (!expanded || expanded->is_finished()) return false;
-        e_op = expanded->input();
+        if (!expanded) return false;
+        e_op = expanded->is_finished() ? nullptr : expanded->input();
+    }
+    if (expanded->is_finished()) {
+        if (expanded->shape.size() != 5 || tensor->shape.size() != 4) return false;
+        int64 b = expanded->shape[0], heads = expanded->shape[1], group = expanded->shape[2],
+              length = expanded->shape[3], dim = expanded->shape[4];
+        if (group <= 1 || tensor->shape[0] != b || tensor->shape[1] != heads * group
+                || tensor->shape[2] != length || tensor->shape[3] != dim)
+            return false;
+        if (expanded->storage_strides.size() == 5 && expanded->storage_stride(2) == 0) {
+            int64 s0 = expanded->storage_stride(0);
+            int64 s1 = expanded->storage_stride(1);
+            int64 s3 = expanded->storage_stride(3);
+            int64 s4 = expanded->storage_stride(4);
+            if (s0 >= 0 && s1 >= 0 && s3 >= 0 && s4 >= 0) {
+                static auto make_sv = op_constructor<VarPtr, Var*, NanoVector, NanoVector, int64, int64>("strided_view");
+                out_src = make_sv(expanded, {b, heads, length, dim}, {s0, s1, s3, s4}, 0, -1);
+                out_group = group;
+                return true;
+            }
+        }
+        return false;
     }
     if (!e_op || !e_op->is_op(op_ids::broadcast_to()) || e_op->_inputs.empty() || op_has_control_deps(e_op)) return false;
     if (expanded->shape.size() != 5 || tensor->shape.size() != 4) return false;
@@ -2730,12 +2751,16 @@ bool unwrap_repeated_kv_heads(Var* tensor, VarPtr& out_src, int64& out_group) {
     if (!unsqueezed->is_finished()) {
         Op* u_op = unsqueezed->input();
         if (u_op && u_op->is_op(op_ids::getitem()) && u_op->is_storage_view()
-                && u_op->_inputs.size() == 1 && !op_has_control_deps(u_op)
-                && unsqueezed->is_contiguous() && unsqueezed->storage_offset_bytes == 0) {
+                && u_op->_inputs.size() == 1 && !op_has_control_deps(u_op)) {
             Var* src = skip_pending_clones(u_op->inputs().front());
             if (src && src->shape.size() == 4
                     && src->shape[0] == b && src->shape[1] == heads
-                    && src->shape[2] == length && src->shape[3] == dim) {
+                    && src->shape[2] == length && src->shape[3] == dim
+                    && unsqueezed->storage_offset_bytes == src->storage_offset_bytes
+                    && (b <= 1 || unsqueezed->storage_stride(0) == src->storage_stride(0))
+                    && (heads <= 1 || unsqueezed->storage_stride(1) == src->storage_stride(1))
+                    && (length <= 1 || unsqueezed->storage_stride(3) == src->storage_stride(2))
+                    && (dim <= 1 || unsqueezed->storage_stride(4) == src->storage_stride(3))) {
                 out_src = VarPtr(src);
                 out_group = group;
                 return true;
@@ -4167,14 +4192,14 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                             if (!eager) return nullptr;
                             if (eager != Py_None) return eager;
                             Py_DECREF(eager);
-                            // Pending contiguous CUDA tensor under no_grad with weight
+                            // Pending or strided CUDA tensor under no_grad with weight
                             NanoString dt = xv->dtype();
-                            if (weight_obj != Py_None && xv->is_contiguous() && xv->num > 0
+                            if (weight_obj != Py_None && xv->num > 0
                                     && width <= 16384 && eps > 0.0
                                     && xv->placement.explicit_backend
                                     && xv->placement.device.backend == BackendId::Cuda) {
                                 Var* wv = GET_RAW_PTR(VarHolder, weight_obj)->var;
-                                if (wv->is_contiguous() && wv->placement == xv->placement
+                                if (wv->placement == xv->placement
                                         && wv->device_id == xv->device_id) {
                                     bool sr_ok = rms_sr_impl && rms_sr_impl != Py_None
                                         && kernel_cuda_sole_candidate("nn.rms_norm.single_round.inference", rms_sr_impl);
@@ -4187,37 +4212,48 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                                     }
                                     if ((dt == ns_bfloat16 || dt == ns_float16)
                                             && (nd <= 3 || width > 256)
-                                            && sr_ok && rms_src_fn && rms_src_fn != Py_None) {
-                                        auto found = fast_sr_rms_sources.find(width);
-                                        if (found == fast_sr_rms_sources.end()) {
-                                            int64 threads = 32;
-                                            while (threads < std::min<int64>(width, 1024)) threads *= 2;
-                                            PyObjHolder src(PyObject_CallFunction(rms_src_fn, "LLLdO",
-                                                (long long)width, (long long)threads, (long long)(threads / 32),
-                                                eps, Py_False));
-                                            if (!src.obj) { PyErr_Clear(); }
-                                            else {
-                                                Py_ssize_t sz = 0;
-                                                const char* txt = PyUnicode_AsUTF8AndSize(src.obj, &sz);
-                                                if (txt) {
-                                                    const auto& tok = code_source_token("", string(txt, sz));
-                                                    found = fast_sr_rms_sources.emplace(width, &tok).first;
-                                                } else {
-                                                    PyErr_Clear();
-                                                }
-                                            }
-                                        }
-                                        if (found != fast_sr_rms_sources.end()) {
+                                            && sr_ok) {
+                                        if ((!xv->is_contiguous() || !wv->is_contiguous())
+                                                && has_op("fast_rms_norm")) {
                                             GraphEntryScope entry{true};
-                                            static auto make_pcode = op_constructor<VarPtr, NanoVector, NanoString,
-                                                vector<Var*>&&, const string*, DataMap&&, string&&>("code");
+                                            static auto make_frms_sr = op_constructor<VarPtr, Var*, Var*, float64, bool>("fast_rms_norm");
                                             PyTensorFrontendScope frontend(reinterpret_cast<PyTypeObject*>(ttype));
                                             TensorPlacementScope place(xv->placement);
-                                            unique_ptr<VarHolder> out(new VarHolder(make_pcode(
-                                                xv->shape, dt, {xv, wv}, found->second,
-                                                DataMap{{"eps", eps}, {"_jt_rms_norm_rbw", 0.0}}, "")));
-                                            out->stop_grad();
-                                            return to_py_object<VarHolder*>(out.release());
+                                            return to_py_object<VarHolder*>(new VarHolder(make_frms_sr(xv, wv, eps, false)));
+                                        }
+                                        if (xv->is_contiguous() && wv->is_contiguous()
+                                                && rms_src_fn && rms_src_fn != Py_None) {
+                                            auto found = fast_sr_rms_sources.find(width);
+                                            if (found == fast_sr_rms_sources.end()) {
+                                                int64 threads = 32;
+                                                while (threads < std::min<int64>(width, 1024)) threads *= 2;
+                                                PyObjHolder src(PyObject_CallFunction(rms_src_fn, "LLLdO",
+                                                    (long long)width, (long long)threads, (long long)(threads / 32),
+                                                    eps, Py_False));
+                                                if (!src.obj) { PyErr_Clear(); }
+                                                else {
+                                                    Py_ssize_t sz = 0;
+                                                    const char* txt = PyUnicode_AsUTF8AndSize(src.obj, &sz);
+                                                    if (txt) {
+                                                        const auto& tok = code_source_token("", string(txt, sz));
+                                                        found = fast_sr_rms_sources.emplace(width, &tok).first;
+                                                    } else {
+                                                        PyErr_Clear();
+                                                    }
+                                                }
+                                            }
+                                            if (found != fast_sr_rms_sources.end()) {
+                                                GraphEntryScope entry{true};
+                                                static auto make_pcode = op_constructor<VarPtr, NanoVector, NanoString,
+                                                    vector<Var*>&&, const string*, DataMap&&, string&&>("code");
+                                                PyTensorFrontendScope frontend(reinterpret_cast<PyTypeObject*>(ttype));
+                                                TensorPlacementScope place(xv->placement);
+                                                unique_ptr<VarHolder> out(new VarHolder(make_pcode(
+                                                    xv->shape, dt, {xv, wv}, found->second,
+                                                    DataMap{{"eps", eps}, {"_jt_rms_norm_rbw", 0.0}}, "")));
+                                                out->stop_grad();
+                                                return to_py_object<VarHolder*>(out.release());
+                                            }
                                         }
                                     }
                                 }
@@ -4282,13 +4318,21 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                             if (!eager) return nullptr;
                             if (eager != Py_None) return eager;
                             Py_DECREF(eager);
-                            // Pending dense CUDA tensor under no_grad -> precompiled FastLayerNormOp
+                            // Pending or strided CUDA tensor under no_grad -> precompiled FastLayerNormOp
                             NanoString dt = xv->dtype();
+                            bool wb_place_ok = true;
+                            if (weight_obj != Py_None) {
+                                Var* wv = GET_RAW_PTR(VarHolder, weight_obj)->var;
+                                wb_place_ok = (wv->placement == xv->placement && wv->device_id == xv->device_id);
+                            }
+                            if (wb_place_ok && bias_obj != Py_None) {
+                                Var* bv = GET_RAW_PTR(VarHolder, bias_obj)->var;
+                                wb_place_ok = (bv->placement == xv->placement && bv->device_id == xv->device_id);
+                            }
                             if ((dt == ns_float32 || dt == ns_float16 || dt == ns_bfloat16)
                                     && xv->placement.explicit_backend && xv->placement.device.backend == BackendId::Cuda
-                                    && xv->is_contiguous() && xv->num > 0
-                                    && has_op("fast_layer_norm")
-                                    && (weight_obj == Py_None || bias_obj != Py_None || true)) {
+                                    && wb_place_ok && xv->num > 0
+                                    && has_op("fast_layer_norm")) {
                                 GraphEntryScope entry{true};
                                 PyTensorFrontendScope frontend(reinterpret_cast<PyTypeObject*>(ttype));
                                 TensorPlacementScope place(xv->placement);

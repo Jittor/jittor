@@ -1,7 +1,7 @@
 #include "hipblas_matmul_op.h"
 #include "hipblas_wrapper.h"
 #include "hipblas_matmul_tune.h"
-#include "gemm_layout.h"
+#include "core/matmul_layout.h"
 #include "core/var.h"
 #include "ops/op_register.h"
 #include "runtime/backend.h"
@@ -31,6 +31,18 @@ int64 dense_rows(Var* a, Var* b, bool trans_a) {
         rows *= size;
     }
     return rows;
+}
+
+bool hipblas_matmul_layout_supported(const Var* v, bool trans) noexcept {
+    if (!v || v->shape.size() < 2) return false;
+    const auto layout = classify_matmul_2d_or_flat(v, trans);
+    if (layout.dynamic_shape) return v->is_contiguous();
+    if (!layout.valid || layout.ld > INT_MAX) return false;
+    if (!v->is_contiguous()
+            && (v->dtype() == ns_float16 || v->dtype() == ns_bfloat16)
+            && (v->storage_offset_bytes & 15) != 0)
+        return false;
+    return true;
 }
 
 bool is_wave64_gfx928(int device) {
@@ -202,69 +214,99 @@ HipblasMatmulOp::HipblasMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b, boo
     b->set_flag(VarFlags::_needed_by_backward);
     USER_CHECK(!fp32_output || a->dtype() == ns_float16 || a->dtype() == ns_bfloat16)
         << "hipBLAS FP32 accumulator output requires FP16 or BF16 operands";
+    VarPtr at, bt;
+    if (!a->is_contiguous() && a->shape.size() >= 2
+            && !hipblas_matmul_layout_supported(a, trans_a))
+        at = contiguous_storage(a);
+    if (!b->is_contiguous() && b->shape.size() >= 2
+            && !hipblas_matmul_layout_supported(b, trans_b))
+        bt = contiguous_storage(b);
+    if (at || bt) {
+        static auto make_hipblas_matmul = op_constructor<VarPtr, Var*, Var*, bool, bool, bool>(
+            "hipblas_matmul");
+        forward(make_hipblas_matmul(at ? at.ptr : a, bt ? bt.ptr : b,
+                                    trans_a, trans_b, fp32_output));
+        return;
+    }
     c = create_output(nullptr, fp32_output ? ns_float32
         : (a->dtype() == ns_int8 ? ns_int32 : a->dtype()));
 }
 
 void HipblasMatmulOp::infer_shape() {
-    const int64 rows = dense_rows(a, b, trans_a);
-    const auto layout = hipblas_gemm_layout(
-        rows, a->shape[a->shape.size()-1],
-        b->shape[0], b->shape[1], trans_a, trans_b);
+    (void)dense_rows(a, b, trans_a);
+    const auto prob = make_gemm_problem_2d_or_flat(a, b, trans_a, trans_b);
+    const int64 b_inner = trans_b ? b->shape[1] : b->shape[0];
+    USER_CHECK(prob.valid && prob.inner == b_inner
+               && prob.rows >= 0 && prob.columns >= 0 && prob.inner >= 0
+               && prob.rows <= INT_MAX && prob.columns <= INT_MAX && prob.inner <= INT_MAX)
+        << "hipBLAS matmul inner dimensions must match and fit nonnegative int32";
     NanoVector shape;
     if (a->shape.size() > 2) {
         for (int i = 0; i + 1 < a->shape.size(); ++i) shape.push_back(a->shape[i]);
-    } else shape.push_back(layout.rows);
-    shape.push_back(layout.columns);
+    } else shape.push_back(prob.rows);
+    shape.push_back(prob.columns);
     c->set_shape(shape);
 }
 
 void HipblasMatmulOp::run() {
     if (!c->num) return;
-    const int64 rows = dense_rows(a, b, trans_a);
-    const auto layout = hipblas_gemm_layout(
-        rows, a->shape[a->shape.size()-1],
-        b->shape[0], b->shape[1], trans_a, trans_b);
+    (void)dense_rows(a, b, trans_a);
+    const auto prob = make_gemm_problem_2d_or_flat(a, b, trans_a, trans_b);
+    const auto la = classify_matmul_2d_or_flat(a, trans_a);
+    const auto lb = classify_matmul_2d_or_flat(b, trans_b);
+    const int64 b_inner = trans_b ? b->shape[1] : b->shape[0];
+    CHECK(prob.valid && prob.inner == b_inner && la.valid && lb.valid
+          && prob.rows >= 0 && prob.columns >= 0 && prob.inner >= 0
+          && prob.rows <= INT_MAX && prob.columns <= INT_MAX && prob.inner <= INT_MAX
+          && la.ld >= 1 && lb.ld >= 1 && la.ld <= INT_MAX && lb.ld <= INT_MAX)
+        << "hipBLAS matmul encountered invalid layout at run()";
+    const int rows = static_cast<int>(prob.rows);
+    const int columns = static_cast<int>(prob.columns);
+    const int inner = static_cast<int>(prob.inner);
+    const int lda = static_cast<int>(lb.ld);
+    const int ldb = static_cast<int>(la.ld);
+    const int ldc = std::max(1, columns);
     const int device = c->device_id;
-    if (!layout.inner) {
+    if (!inner) {
         auto stream = static_cast<hipStream_t>(backend_ops(BackendId::Rocm).compute_stream(device));
         const auto status = hipMemsetAsync(c->mem_ptr, 0, c->size, stream);
         // hipMemsetAsync failing is a runtime fault, not caller input.
         CHECK(status == hipSuccess) << "hipBLAS empty matmul: " << hipGetErrorString(status);
         return;
     }
-    const auto left = trans_b ? HIPBLAS_OP_T : HIPBLAS_OP_N;
-    const auto right = trans_a ? HIPBLAS_OP_T : HIPBLAS_OP_N;
+    const auto left = lb.effective_transpose ? HIPBLAS_OP_T : HIPBLAS_OP_N;
+    const auto right = la.effective_transpose ? HIPBLAS_OP_T : HIPBLAS_OP_N;
     if (a->dtype() == ns_float32) {
 #if defined(IS_ROCM) && defined(HAS_ROCM_HIPBLASLT)
-        if (hipblas_matmul_tune::try_run(device, {left, right, layout.columns, layout.rows,
-                layout.inner, layout.lda, layout.ldb, layout.ldc,
+        if (la.matrix_tight && lb.matrix_tight
+                && hipblas_matmul_tune::try_run(device, {left, right, columns, rows,
+                inner, lda, ldb, ldc,
                 b->ptr<float>(), a->ptr<float>(), c->ptr<float>()})) return;
 #endif
-        hipblas_sgemm_policy(device, left, right, layout.columns, layout.rows, layout.inner,
-            b->ptr<float>(), layout.lda, a->ptr<float>(), layout.ldb,
-            c->ptr<float>(), layout.ldc, c->is_stop_grad());
+        hipblas_sgemm_policy(device, left, right, columns, rows, inner,
+            b->ptr<float>(), lda, a->ptr<float>(), ldb,
+            c->ptr<float>(), ldc, c->is_stop_grad());
         return;
     }
     // Var::mem_ptr already points to the first logical element. Aligned
     // dense subviews therefore have the same vector-load contract as leaves;
     // test the actual addresses rather than disallow every storage offset.
-    if (!trans_a && trans_b && layout.rows == 1 && c->is_stop_grad()
+    if (!trans_a && trans_b && rows == 1 && c->is_stop_grad()
             && (a->dtype() == ns_float16 || a->dtype() == ns_bfloat16)
             && c->dtype() == a->dtype() && a->is_contiguous() && b->is_contiguous()
             && ((uintptr_t(a->mem_ptr) | uintptr_t(b->mem_ptr)) & 15) == 0
-            && hip_row_gemv_supported(device, layout.columns, layout.inner)) {
+            && hip_row_gemv_supported(device, columns, inner)) {
         auto stream = static_cast<hipStream_t>(backend_ops(BackendId::Rocm).compute_stream(device));
         auto error = hip_linear_row_gemv(a->mem_ptr,b->mem_ptr,c->mem_ptr,
-            int(layout.columns),int(layout.inner),a->dtype() == ns_bfloat16,stream);
+            columns,inner,a->dtype() == ns_bfloat16,stream);
         CHECK(error == hipSuccess) << "HIP row GEMV: " << hipGetErrorString(error);
         return;
     }
 #ifdef HAS_ROCM_HIPBLASLT
     if (c->dtype() == ns_float32) {
         auto stream = static_cast<hipStream_t>(backend_ops(BackendId::Rocm).compute_stream(device));
-        hipblas_mixed_gemm(device, stream, left, right, layout.columns, layout.rows, layout.inner,
-            b->mem_ptr, layout.lda, a->mem_ptr, layout.ldb, c->mem_ptr, layout.ldc,
+        hipblas_mixed_gemm(device, stream, left, right, columns, rows, inner,
+            b->mem_ptr, lda, a->mem_ptr, ldb, c->mem_ptr, ldc,
             a->dtype() == ns_bfloat16);
         return;
     }
@@ -274,15 +316,15 @@ void HipblasMatmulOp::run() {
         hipblas_require_fp64(device);
         const double alpha = 1, beta = 0;
         check_hipblas(hipblasDgemm(handle, left, right,
-            layout.columns, layout.rows, layout.inner, &alpha,
-            b->ptr<double>(), layout.lda, a->ptr<double>(), layout.ldb,
-            &beta, c->ptr<double>(), layout.ldc), "hipblasDgemm");
+            columns, rows, inner, &alpha,
+            b->ptr<double>(), lda, a->ptr<double>(), ldb,
+            &beta, c->ptr<double>(), ldc), "hipblasDgemm");
     } else if (a->dtype() == ns_int8) {
         const int32 alpha = 1, beta = 0;
         check_hipblas(hipblasGemmEx(handle, left, right,
-            layout.columns, layout.rows, layout.inner, &alpha,
-            b->mem_ptr, hipblas_gemm_types::i8, layout.lda, a->mem_ptr, hipblas_gemm_types::i8, layout.ldb,
-            &beta, c->mem_ptr, hipblas_gemm_types::i32, layout.ldc, hipblas_gemm_types::compute_i32,
+            columns, rows, inner, &alpha,
+            b->mem_ptr, hipblas_gemm_types::i8, lda, a->mem_ptr, hipblas_gemm_types::i8, ldb,
+            &beta, c->mem_ptr, hipblas_gemm_types::i32, ldc, hipblas_gemm_types::compute_i32,
             HIPBLAS_GEMM_DEFAULT), "hipblasGemmEx int8");
     } else {
         const float alpha = 1, beta = 0;
@@ -290,16 +332,16 @@ void HipblasMatmulOp::run() {
         auto gemm = [&](int batches) {
             if (batches == 1)
                 return hipblasGemmEx(handle, left, right,
-                    layout.columns, layout.rows, layout.inner, &alpha,
-                    b->mem_ptr, type, layout.lda, a->mem_ptr, type, layout.ldb,
+                    columns, rows, inner, &alpha,
+                    b->mem_ptr, type, lda, a->mem_ptr, type, ldb,
                     &beta, c->mem_ptr, c->dtype() == ns_float32 ? hipblas_gemm_types::f32 : type,
-                    layout.ldc, hipblas_gemm_types::compute_f32, HIPBLAS_GEMM_DEFAULT);
-            const auto group_rows = layout.rows / batches;
+                    ldc, hipblas_gemm_types::compute_f32, HIPBLAS_GEMM_DEFAULT);
+            const auto group_rows = rows / batches;
             return hipblasGemmStridedBatchedEx(handle, left, right,
-                layout.columns, group_rows, layout.inner, &alpha,
-                b->mem_ptr, type, layout.lda, 0,
-                a->mem_ptr, type, layout.ldb, int64(group_rows) * layout.ldb,
-                &beta, c->mem_ptr, type, layout.ldc, int64(group_rows) * layout.ldc,
+                columns, group_rows, inner, &alpha,
+                b->mem_ptr, type, lda, 0,
+                a->mem_ptr, type, ldb, int64(group_rows) * ldb,
+                &beta, c->mem_ptr, type, ldc, int64(group_rows) * ldc,
                 batches, hipblas_gemm_types::compute_f32, HIPBLAS_GEMM_DEFAULT);
         };
         if (!trans_a && trans_b && c->dtype() == a->dtype() && a->is_contiguous()
@@ -309,10 +351,10 @@ void HipblasMatmulOp::run() {
                 // product, unlike an output constructed under no_grad.
                 && (!c->is_stop_grad() || c->flag(VarFlags::_graph_freed))
                 && ((uintptr_t(a->mem_ptr) | uintptr_t(b->mem_ptr) | uintptr_t(c->mem_ptr)) & 15) == 0
-                && prefer_row_batch_trials(device, layout.rows, layout.columns, layout.inner)) {
+                && prefer_row_batch_trials(device, rows, columns, inner)) {
             auto stream = static_cast<hipStream_t>(backend_ops(BackendId::Rocm).compute_stream(device));
-            if (try_row_batch_plan(device, stream, int(type), int(layout.rows),
-                    int(layout.columns), int(layout.inner), gemm)) return;
+            if (try_row_batch_plan(device, stream, int(type), rows,
+                    columns, inner, gemm)) return;
         }
 #ifdef HAS_ROCM_HIPBLASLT
         // Training already has a separate row-batch policy and different
@@ -321,9 +363,9 @@ void HipblasMatmulOp::run() {
                 && c->is_stop_grad() && !c->flag(VarFlags::_graph_freed)
                 && a->is_contiguous() && b->is_contiguous()) {
             auto stream = static_cast<hipStream_t>(backend_ops(BackendId::Rocm).compute_stream(device));
-            if (try_hipblaslt_bf16_gemm(device, stream, left, right, layout.columns, layout.rows,
-                    layout.inner, b->mem_ptr, layout.lda, a->mem_ptr, layout.ldb,
-                    c->mem_ptr, layout.ldc)) return;
+            if (try_hipblaslt_bf16_gemm(device, stream, left, right, columns, rows,
+                    inner, b->mem_ptr, lda, a->mem_ptr, ldb,
+                    c->mem_ptr, ldc)) return;
         }
 #endif
         check_hipblas(gemm(1), "hipblasGemmEx half");

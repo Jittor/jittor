@@ -1082,6 +1082,917 @@ static void dispatch_layer_norm(
     }
 }
 
+static inline bool norm_outer_strides_aligned(
+    const FastStridedLayout& layout, int64_t align_elems
+) {
+    for (int i = 0; i < layout.ndim; ++i) {
+        if ((layout.stride[i] & (align_elems - 1)) != 0) return false;
+    }
+    return true;
+}
+
+template <int GROUP>
+__device__ __forceinline__ float subwarp_allsum_f32(float v) {
+    #pragma unroll
+    for (int o = GROUP >> 1; o > 0; o >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, o);
+    }
+    return v;
+}
+
+template <int GROUP>
+__device__ __forceinline__ double subwarp_allsum_f64(double v) {
+    #pragma unroll
+    for (int o = GROUP >> 1; o > 0; o >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, o);
+    }
+    return v;
+}
+
+template <int DTYPE, int GROUP>
+__global__ void k_layer_norm_16f_subwarp_vec8_strided(
+    const int4* __restrict__ x8,
+    const int4* __restrict__ w8,
+    const int4* __restrict__ b8,
+    int4* __restrict__ y8,
+    FastStridedDesc outer_desc,
+    int64_t rows, int64_t hidden, float eps
+) {
+    constexpr bool IS_BF16 = (DTYPE == 2);
+    const int lane = threadIdx.x & (GROUP - 1);
+    const int sub = threadIdx.x / GROUP;
+    const int spb = blockDim.x / GROUP;
+    const int64_t n_vec = hidden >> 3;
+    const int64_t stride_blk = static_cast<int64_t>(gridDim.x) * spb;
+
+    for (int64_t blk_row = static_cast<int64_t>(blockIdx.x) * spb; blk_row < rows; blk_row += stride_blk) {
+        const int64_t row = blk_row + sub;
+        const bool active = (row < rows) && (lane < n_vec);
+        const int64_t x_row_off = (row < rows) ? (strided_offset(row, outer_desc) >> 3) : 0;
+        float vals[8];
+        float sum = 0.0f;
+        if (active) {
+            int4 ax = x8[x_row_off + lane];
+            uint16_t ux[8];
+            memcpy(ux, &ax, 16);
+            #pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                float v = IS_BF16 ? bf16_bits_to_f32(ux[c]) : fp16_bits_to_f32(ux[c]);
+                vals[c] = v;
+                sum += v;
+            }
+        }
+        sum = subwarp_allsum_f32<GROUP>(sum);
+        bool use_double = (row < rows) && !isfinite(sum);
+        const float mean = sum / static_cast<float>(hidden);
+        float var = 0.0f;
+        if (active && !use_double) {
+            #pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                float d = vals[c] - mean;
+                var += d * d;
+            }
+        }
+        var = subwarp_allsum_f32<GROUP>(var);
+        if (row < rows && !isfinite(var)) use_double = true;
+        if (__any_sync(0xffffffffu, use_double)) {
+            double dsum = 0.0;
+            if (active && use_double) {
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) dsum += static_cast<double>(vals[c]);
+            }
+            double dmean = subwarp_allsum_f64<GROUP>(dsum) / static_cast<double>(hidden);
+            double dvar = 0.0;
+            if (active && use_double) {
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    double d = static_cast<double>(vals[c]) - dmean;
+                    dvar += d * d;
+                }
+            }
+            double dinv = 1.0 / ::sqrt(subwarp_allsum_f64<GROUP>(dvar) / static_cast<double>(hidden) + static_cast<double>(eps));
+            if (active && use_double) {
+                uint16_t uw[8], ub[8], uo[8];
+                if (w8) { int4 aw = w8[lane]; memcpy(uw, &aw, 16); }
+                if (b8) { int4 ab = b8[lane]; memcpy(ub, &ab, 16); }
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    double ov = (static_cast<double>(vals[c]) - dmean) * dinv;
+                    if (w8) ov *= static_cast<double>(IS_BF16 ? bf16_bits_to_f32(uw[c]) : fp16_bits_to_f32(uw[c]));
+                    if (b8) ov += static_cast<double>(IS_BF16 ? bf16_bits_to_f32(ub[c]) : fp16_bits_to_f32(ub[c]));
+                    uo[c] = IS_BF16 ? f32_to_bf16_bits(static_cast<float>(ov)) : f32_to_fp16_bits(static_cast<float>(ov));
+                }
+                int4 out_v;
+                memcpy(&out_v, uo, 16);
+                y8[row * n_vec + lane] = out_v;
+            }
+        }
+        if (active && !use_double) {
+            const float inv_std = ::rsqrtf(var / static_cast<float>(hidden) + eps);
+            uint16_t uw[8], ub[8], uo[8];
+            if (w8) { int4 aw = w8[lane]; memcpy(uw, &aw, 16); }
+            if (b8) { int4 ab = b8[lane]; memcpy(ub, &ab, 16); }
+            #pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                float ov = (vals[c] - mean) * inv_std;
+                if (w8) ov *= IS_BF16 ? bf16_bits_to_f32(uw[c]) : fp16_bits_to_f32(uw[c]);
+                if (b8) ov += IS_BF16 ? bf16_bits_to_f32(ub[c]) : fp16_bits_to_f32(ub[c]);
+                uo[c] = IS_BF16 ? f32_to_bf16_bits(ov) : f32_to_fp16_bits(ov);
+            }
+            int4 out_v;
+            memcpy(&out_v, uo, 16);
+            y8[row * n_vec + lane] = out_v;
+        }
+    }
+}
+
+template <int GROUP>
+__global__ void k_layer_norm_f32_subwarp_vec4_strided(
+    const float4* __restrict__ x4,
+    const float4* __restrict__ w4,
+    const float4* __restrict__ b4,
+    float4* __restrict__ y4,
+    FastStridedDesc outer_desc,
+    int64_t rows, int64_t hidden, float eps
+) {
+    const int lane = threadIdx.x & (GROUP - 1);
+    const int sub = threadIdx.x / GROUP;
+    const int spb = blockDim.x / GROUP;
+    const int64_t n_vec = hidden >> 2;
+    const int64_t stride_blk = static_cast<int64_t>(gridDim.x) * spb;
+
+    for (int64_t blk_row = static_cast<int64_t>(blockIdx.x) * spb; blk_row < rows; blk_row += stride_blk) {
+        const int64_t row = blk_row + sub;
+        const bool active = (row < rows) && (lane < n_vec);
+        const int64_t x_row_off = (row < rows) ? (strided_offset(row, outer_desc) >> 2) : 0;
+        float4 vx = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float sum = 0.0f;
+        if (active) {
+            vx = x4[x_row_off + lane];
+            sum = vx.x + vx.y + vx.z + vx.w;
+        }
+        sum = subwarp_allsum_f32<GROUP>(sum);
+        bool use_double = (row < rows) && !isfinite(sum);
+        const float mean = sum / static_cast<float>(hidden);
+        float var = 0.0f;
+        if (active && !use_double) {
+            float dx = vx.x - mean, dy = vx.y - mean, dz = vx.z - mean, dw = vx.w - mean;
+            var = dx * dx + dy * dy + dz * dz + dw * dw;
+        }
+        var = subwarp_allsum_f32<GROUP>(var);
+        if (row < rows && !isfinite(var)) use_double = true;
+        if (__any_sync(0xffffffffu, use_double)) {
+            double dsum = 0.0;
+            if (active && use_double) {
+                dsum = static_cast<double>(vx.x) + static_cast<double>(vx.y)
+                     + static_cast<double>(vx.z) + static_cast<double>(vx.w);
+            }
+            double dmean = subwarp_allsum_f64<GROUP>(dsum) / static_cast<double>(hidden);
+            double dvar = 0.0;
+            if (active && use_double) {
+                double dx = static_cast<double>(vx.x) - dmean;
+                double dy = static_cast<double>(vx.y) - dmean;
+                double dz = static_cast<double>(vx.z) - dmean;
+                double dw = static_cast<double>(vx.w) - dmean;
+                dvar = dx * dx + dy * dy + dz * dz + dw * dw;
+            }
+            double dinv = 1.0 / ::sqrt(subwarp_allsum_f64<GROUP>(dvar) / static_cast<double>(hidden) + static_cast<double>(eps));
+            if (active && use_double) {
+                double ox = (static_cast<double>(vx.x) - dmean) * dinv;
+                double oy = (static_cast<double>(vx.y) - dmean) * dinv;
+                double oz = (static_cast<double>(vx.z) - dmean) * dinv;
+                double ow = (static_cast<double>(vx.w) - dmean) * dinv;
+                if (w4) {
+                    float4 wt = w4[lane];
+                    ox *= wt.x; oy *= wt.y; oz *= wt.z; ow *= wt.w;
+                }
+                if (b4) {
+                    float4 bt = b4[lane];
+                    ox += bt.x; oy += bt.y; oz += bt.z; ow += bt.w;
+                }
+                y4[row * n_vec + lane] = make_float4(
+                    static_cast<float>(ox), static_cast<float>(oy),
+                    static_cast<float>(oz), static_cast<float>(ow));
+            }
+        }
+        if (active && !use_double) {
+            const float inv_std = ::rsqrtf(var / static_cast<float>(hidden) + eps);
+            float4 ov = make_float4(
+                (vx.x - mean) * inv_std, (vx.y - mean) * inv_std,
+                (vx.z - mean) * inv_std, (vx.w - mean) * inv_std);
+            if (w4) {
+                float4 wt = w4[lane];
+                ov.x *= wt.x; ov.y *= wt.y; ov.z *= wt.z; ov.w *= wt.w;
+            }
+            if (b4) {
+                float4 bt = b4[lane];
+                ov.x += bt.x; ov.y += bt.y; ov.z += bt.z; ov.w += bt.w;
+            }
+            y4[row * n_vec + lane] = ov;
+        }
+    }
+}
+
+template <int DTYPE, int UNROLL>
+__global__ void k_layer_norm_16f_vec8_strided(
+    const int4* __restrict__ x8,
+    const int4* __restrict__ w8,
+    const int4* __restrict__ b8,
+    int4* __restrict__ y8,
+    FastStridedDesc outer_desc,
+    int64_t rows, int64_t hidden, float eps
+) {
+    __shared__ float s_buf[16];
+    __shared__ double sd_buf[16];
+    __shared__ float s_mean, s_inv;
+    __shared__ double sd_mean, sd_inv;
+    __shared__ int s_use_double;
+    constexpr bool IS_BF16 = (DTYPE == 2);
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int nwarps = blockDim.x >> 5;
+    const int64_t n_vec = hidden >> 3;
+
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const int64_t x_row_off = strided_offset(row, outer_desc) >> 3;
+        const int64_t y_row_off = row * n_vec;
+        float vals[UNROLL][8];
+        float sum = 0.0f;
+        #pragma unroll
+        for (int u = 0; u < UNROLL; ++u) {
+            const int64_t vi = static_cast<int64_t>(tid) + static_cast<int64_t>(u) * blockDim.x;
+            if (vi < n_vec) {
+                int4 ax = x8[x_row_off + vi];
+                uint16_t ux[8];
+                memcpy(ux, &ax, 16);
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    float v = IS_BF16 ? bf16_bits_to_f32(ux[c]) : fp16_bits_to_f32(ux[c]);
+                    vals[u][c] = v;
+                    sum += v;
+                }
+            }
+        }
+        sum = warp_allsum_f32(sum);
+        if (lane == 0) s_buf[wid] = sum;
+        __syncthreads();
+        if (wid == 0) {
+            float v = (lane < nwarps) ? s_buf[lane] : 0.0f;
+            v = warp_allsum_f32(v);
+            if (lane == 0) {
+                s_use_double = !isfinite(v) ? 1 : 0;
+                s_mean = v / static_cast<float>(hidden);
+            }
+        }
+        __syncthreads();
+
+        if (!s_use_double) {
+            float mean = s_mean;
+            float var = 0.0f;
+            #pragma unroll
+            for (int u = 0; u < UNROLL; ++u) {
+                const int64_t vi = static_cast<int64_t>(tid) + static_cast<int64_t>(u) * blockDim.x;
+                if (vi < n_vec) {
+                    #pragma unroll
+                    for (int c = 0; c < 8; ++c) {
+                        float d = vals[u][c] - mean;
+                        var += d * d;
+                    }
+                }
+            }
+            var = warp_allsum_f32(var);
+            if (lane == 0) s_buf[wid] = var;
+            __syncthreads();
+            if (wid == 0) {
+                float v = (lane < nwarps) ? s_buf[lane] : 0.0f;
+                v = warp_allsum_f32(v);
+                if (lane == 0) {
+                    if (!isfinite(v)) s_use_double = 1;
+                    else s_inv = ::rsqrtf(v / static_cast<float>(hidden) + eps);
+                }
+            }
+            __syncthreads();
+        }
+
+        if (s_use_double) {
+            double dsum = 0.0;
+            #pragma unroll
+            for (int u = 0; u < UNROLL; ++u) {
+                const int64_t vi = static_cast<int64_t>(tid) + static_cast<int64_t>(u) * blockDim.x;
+                if (vi < n_vec) {
+                    #pragma unroll
+                    for (int c = 0; c < 8; ++c) dsum += static_cast<double>(vals[u][c]);
+                }
+            }
+            dsum = warp_allsum_f64(dsum);
+            if (lane == 0) sd_buf[wid] = dsum;
+            __syncthreads();
+            if (wid == 0) {
+                double v = (lane < nwarps) ? sd_buf[lane] : 0.0;
+                v = warp_allsum_f64(v);
+                if (lane == 0) sd_mean = v / static_cast<double>(hidden);
+            }
+            __syncthreads();
+            double dmean = sd_mean;
+            double dvar = 0.0;
+            #pragma unroll
+            for (int u = 0; u < UNROLL; ++u) {
+                const int64_t vi = static_cast<int64_t>(tid) + static_cast<int64_t>(u) * blockDim.x;
+                if (vi < n_vec) {
+                    #pragma unroll
+                    for (int c = 0; c < 8; ++c) {
+                        double d = static_cast<double>(vals[u][c]) - dmean;
+                        dvar += d * d;
+                    }
+                }
+            }
+            dvar = warp_allsum_f64(dvar);
+            if (lane == 0) sd_buf[wid] = dvar;
+            __syncthreads();
+            if (wid == 0) {
+                double v = (lane < nwarps) ? sd_buf[lane] : 0.0;
+                v = warp_allsum_f64(v);
+                if (lane == 0) sd_inv = 1.0 / ::sqrt(v / static_cast<double>(hidden) + static_cast<double>(eps));
+            }
+            __syncthreads();
+            double dinv = sd_inv;
+            #pragma unroll
+            for (int u = 0; u < UNROLL; ++u) {
+                const int64_t vi = static_cast<int64_t>(tid) + static_cast<int64_t>(u) * blockDim.x;
+                if (vi < n_vec) {
+                    uint16_t uw[8], ub[8], uo[8];
+                    if (w8) { int4 aw = w8[vi]; memcpy(uw, &aw, 16); }
+                    if (b8) { int4 ab = b8[vi]; memcpy(ub, &ab, 16); }
+                    #pragma unroll
+                    for (int c = 0; c < 8; ++c) {
+                        double ov = (static_cast<double>(vals[u][c]) - dmean) * dinv;
+                        if (w8) ov *= static_cast<double>(IS_BF16 ? bf16_bits_to_f32(uw[c]) : fp16_bits_to_f32(uw[c]));
+                        if (b8) ov += static_cast<double>(IS_BF16 ? bf16_bits_to_f32(ub[c]) : fp16_bits_to_f32(ub[c]));
+                        uo[c] = IS_BF16 ? f32_to_bf16_bits(static_cast<float>(ov)) : f32_to_fp16_bits(static_cast<float>(ov));
+                    }
+                    int4 out_v;
+                    memcpy(&out_v, uo, 16);
+                    y8[y_row_off + vi] = out_v;
+                }
+            }
+        } else {
+            float mean = s_mean;
+            float inv_std = s_inv;
+            #pragma unroll
+            for (int u = 0; u < UNROLL; ++u) {
+                const int64_t vi = static_cast<int64_t>(tid) + static_cast<int64_t>(u) * blockDim.x;
+                if (vi < n_vec) {
+                    uint16_t uw[8], ub[8], uo[8];
+                    if (w8) { int4 aw = w8[vi]; memcpy(uw, &aw, 16); }
+                    if (b8) { int4 ab = b8[vi]; memcpy(ub, &ab, 16); }
+                    #pragma unroll
+                    for (int c = 0; c < 8; ++c) {
+                        float ov = (vals[u][c] - mean) * inv_std;
+                        if (w8) ov *= IS_BF16 ? bf16_bits_to_f32(uw[c]) : fp16_bits_to_f32(uw[c]);
+                        if (b8) ov += IS_BF16 ? bf16_bits_to_f32(ub[c]) : fp16_bits_to_f32(ub[c]);
+                        uo[c] = IS_BF16 ? f32_to_bf16_bits(ov) : f32_to_fp16_bits(ov);
+                    }
+                    int4 out_v;
+                    memcpy(&out_v, uo, 16);
+                    y8[y_row_off + vi] = out_v;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <int UNROLL>
+__global__ void k_layer_norm_f32_vec4_strided(
+    const float4* __restrict__ x4,
+    const float4* __restrict__ w4,
+    const float4* __restrict__ b4,
+    float4* __restrict__ y4,
+    FastStridedDesc outer_desc,
+    int64_t rows, int64_t hidden, float eps
+) {
+    __shared__ float s_buf[16];
+    __shared__ double sd_buf[16];
+    __shared__ float s_mean, s_inv;
+    __shared__ double sd_mean, sd_inv;
+    __shared__ int s_use_double;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int nwarps = blockDim.x >> 5;
+    const int64_t n_vec = hidden >> 2;
+
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const int64_t x_row_off = strided_offset(row, outer_desc) >> 2;
+        const int64_t y_row_off = row * n_vec;
+        float4 vals[UNROLL];
+        float sum = 0.0f;
+        #pragma unroll
+        for (int u = 0; u < UNROLL; ++u) {
+            const int64_t vi = static_cast<int64_t>(tid) + static_cast<int64_t>(u) * blockDim.x;
+            if (vi < n_vec) {
+                float4 vx = x4[x_row_off + vi];
+                vals[u] = vx;
+                sum += vx.x + vx.y + vx.z + vx.w;
+            }
+        }
+        sum = warp_allsum_f32(sum);
+        if (lane == 0) s_buf[wid] = sum;
+        __syncthreads();
+        if (wid == 0) {
+            float v = (lane < nwarps) ? s_buf[lane] : 0.0f;
+            v = warp_allsum_f32(v);
+            if (lane == 0) {
+                s_use_double = !isfinite(v) ? 1 : 0;
+                s_mean = v / static_cast<float>(hidden);
+            }
+        }
+        __syncthreads();
+
+        if (!s_use_double) {
+            float mean = s_mean;
+            float var = 0.0f;
+            #pragma unroll
+            for (int u = 0; u < UNROLL; ++u) {
+                const int64_t vi = static_cast<int64_t>(tid) + static_cast<int64_t>(u) * blockDim.x;
+                if (vi < n_vec) {
+                    float dx = vals[u].x - mean, dy = vals[u].y - mean;
+                    float dz = vals[u].z - mean, dw = vals[u].w - mean;
+                    var += dx * dx + dy * dy + dz * dz + dw * dw;
+                }
+            }
+            var = warp_allsum_f32(var);
+            if (lane == 0) s_buf[wid] = var;
+            __syncthreads();
+            if (wid == 0) {
+                float v = (lane < nwarps) ? s_buf[lane] : 0.0f;
+                v = warp_allsum_f32(v);
+                if (lane == 0) {
+                    if (!isfinite(v)) s_use_double = 1;
+                    else s_inv = ::rsqrtf(v / static_cast<float>(hidden) + eps);
+                }
+            }
+            __syncthreads();
+        }
+
+        if (s_use_double) {
+            double dsum = 0.0;
+            #pragma unroll
+            for (int u = 0; u < UNROLL; ++u) {
+                const int64_t vi = static_cast<int64_t>(tid) + static_cast<int64_t>(u) * blockDim.x;
+                if (vi < n_vec) {
+                    dsum += static_cast<double>(vals[u].x) + static_cast<double>(vals[u].y)
+                          + static_cast<double>(vals[u].z) + static_cast<double>(vals[u].w);
+                }
+            }
+            dsum = warp_allsum_f64(dsum);
+            if (lane == 0) sd_buf[wid] = dsum;
+            __syncthreads();
+            if (wid == 0) {
+                double v = (lane < nwarps) ? sd_buf[lane] : 0.0;
+                v = warp_allsum_f64(v);
+                if (lane == 0) sd_mean = v / static_cast<double>(hidden);
+            }
+            __syncthreads();
+            double dmean = sd_mean;
+            double dvar = 0.0;
+            #pragma unroll
+            for (int u = 0; u < UNROLL; ++u) {
+                const int64_t vi = static_cast<int64_t>(tid) + static_cast<int64_t>(u) * blockDim.x;
+                if (vi < n_vec) {
+                    double dx = static_cast<double>(vals[u].x) - dmean;
+                    double dy = static_cast<double>(vals[u].y) - dmean;
+                    double dz = static_cast<double>(vals[u].z) - dmean;
+                    double dw = static_cast<double>(vals[u].w) - dmean;
+                    dvar += dx * dx + dy * dy + dz * dz + dw * dw;
+                }
+            }
+            dvar = warp_allsum_f64(dvar);
+            if (lane == 0) sd_buf[wid] = dvar;
+            __syncthreads();
+            if (wid == 0) {
+                double v = (lane < nwarps) ? sd_buf[lane] : 0.0;
+                v = warp_allsum_f64(v);
+                if (lane == 0) sd_inv = 1.0 / ::sqrt(v / static_cast<double>(hidden) + static_cast<double>(eps));
+            }
+            __syncthreads();
+            double dinv = sd_inv;
+            #pragma unroll
+            for (int u = 0; u < UNROLL; ++u) {
+                const int64_t vi = static_cast<int64_t>(tid) + static_cast<int64_t>(u) * blockDim.x;
+                if (vi < n_vec) {
+                    double ox = (static_cast<double>(vals[u].x) - dmean) * dinv;
+                    double oy = (static_cast<double>(vals[u].y) - dmean) * dinv;
+                    double oz = (static_cast<double>(vals[u].z) - dmean) * dinv;
+                    double ow = (static_cast<double>(vals[u].w) - dmean) * dinv;
+                    if (w4) {
+                        float4 wt = w4[vi];
+                        ox *= wt.x; oy *= wt.y; oz *= wt.z; ow *= wt.w;
+                    }
+                    if (b4) {
+                        float4 bt = b4[vi];
+                        ox += bt.x; oy += bt.y; oz += bt.z; ow += bt.w;
+                    }
+                    y4[y_row_off + vi] = make_float4(
+                        static_cast<float>(ox), static_cast<float>(oy),
+                        static_cast<float>(oz), static_cast<float>(ow));
+                }
+            }
+        } else {
+            float mean = s_mean;
+            float inv_std = s_inv;
+            #pragma unroll
+            for (int u = 0; u < UNROLL; ++u) {
+                const int64_t vi = static_cast<int64_t>(tid) + static_cast<int64_t>(u) * blockDim.x;
+                if (vi < n_vec) {
+                    float4 ov = make_float4(
+                        (vals[u].x - mean) * inv_std, (vals[u].y - mean) * inv_std,
+                        (vals[u].z - mean) * inv_std, (vals[u].w - mean) * inv_std);
+                    if (w4) {
+                        float4 wt = w4[vi];
+                        ov.x *= wt.x; ov.y *= wt.y; ov.z *= wt.z; ov.w *= wt.w;
+                    }
+                    if (b4) {
+                        float4 bt = b4[vi];
+                        ov.x += bt.x; ov.y += bt.y; ov.z += bt.z; ov.w += bt.w;
+                    }
+                    y4[y_row_off + vi] = ov;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <int DTYPE, bool UNIT_INNER>
+__global__ void k_layer_norm_warp_strided(
+    const void* __restrict__ x,
+    const void* __restrict__ weight,
+    const void* __restrict__ bias,
+    void* __restrict__ y,
+    FastStridedDesc outer_desc,
+    int64_t rows, int64_t hidden,
+    int64_t x_inner_stride, int64_t w_stride, int64_t b_stride,
+    float eps
+) {
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int wpb = blockDim.x >> 5;
+    const int64_t total_w = static_cast<int64_t>(gridDim.x) * wpb;
+    const int per = static_cast<int>((hidden + 31) >> 5);
+    for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < rows; row += total_w) {
+        const int64_t x_base = strided_offset(row, outer_desc);
+        const int64_t y_base = row * hidden;
+        float cache[16];
+        float sum = 0.0f;
+        for (int i = 0; i < per; ++i) {
+            int j = lane + (i << 5);
+            float v = 0.0f;
+            if (j < hidden) {
+                int64_t xi = UNIT_INNER ? (x_base + j) : (x_base + j * x_inner_stride);
+                v = load_elem_f32<DTYPE>(x, xi);
+            }
+            cache[i] = v;
+            sum += v;
+        }
+        sum = warp_allsum_f32(sum);
+        bool use_double = !isfinite(sum);
+        float mean = sum / static_cast<float>(hidden);
+        float inv_std = 0.0f;
+        if (!use_double) {
+            float var = 0.0f;
+            for (int i = 0; i < per; ++i) {
+                int j = lane + (i << 5);
+                if (j < hidden) {
+                    float d = cache[i] - mean;
+                    var += d * d;
+                }
+            }
+            var = warp_allsum_f32(var);
+            use_double = !isfinite(var);
+            inv_std = ::rsqrtf(var / static_cast<float>(hidden) + eps);
+        }
+        if (use_double) {
+            double dsum = 0.0;
+            for (int j = lane; j < hidden; j += 32) {
+                int64_t xi = UNIT_INNER ? (x_base + j) : (x_base + j * x_inner_stride);
+                dsum += static_cast<double>(load_elem_f32<DTYPE>(x, xi));
+            }
+            double dmean = warp_allsum_f64(dsum) / static_cast<double>(hidden);
+            double dvar = 0.0;
+            for (int j = lane; j < hidden; j += 32) {
+                int64_t xi = UNIT_INNER ? (x_base + j) : (x_base + j * x_inner_stride);
+                double d = static_cast<double>(load_elem_f32<DTYPE>(x, xi)) - dmean;
+                dvar += d * d;
+            }
+            double dinv = 1.0 / ::sqrt(warp_allsum_f64(dvar) / static_cast<double>(hidden) + static_cast<double>(eps));
+            for (int j = lane; j < hidden; j += 32) {
+                int64_t xi = UNIT_INNER ? (x_base + j) : (x_base + j * x_inner_stride);
+                double outv = (static_cast<double>(load_elem_f32<DTYPE>(x, xi)) - dmean) * dinv;
+                if (weight) outv *= static_cast<double>(load_elem_f32<DTYPE>(weight, j * w_stride));
+                if (bias)   outv += static_cast<double>(load_elem_f32<DTYPE>(bias, j * b_stride));
+                store_elem_f32<DTYPE>(y, y_base + j, static_cast<float>(outv));
+            }
+            continue;
+        }
+        for (int i = 0; i < per; ++i) {
+            int j = lane + (i << 5);
+            if (j < hidden) {
+                float outv = (cache[i] - mean) * inv_std;
+                if (weight) outv *= load_elem_f32<DTYPE>(weight, j * w_stride);
+                if (bias)   outv += load_elem_f32<DTYPE>(bias, j * b_stride);
+                store_elem_f32<DTYPE>(y, y_base + j, outv);
+            }
+        }
+    }
+}
+
+template <int DTYPE, bool CACHE_REGS, bool UNIT_INNER>
+__global__ void k_layer_norm_block_strided(
+    const void* __restrict__ x,
+    const void* __restrict__ weight,
+    const void* __restrict__ bias,
+    void* __restrict__ y,
+    FastStridedDesc outer_desc,
+    int64_t rows, int64_t hidden,
+    int64_t x_inner_stride, int64_t w_stride, int64_t b_stride,
+    float eps
+) {
+    __shared__ float s_buf[8];
+    __shared__ double sd_buf[8];
+    __shared__ float s_mean, s_inv;
+    __shared__ double sd_mean, sd_inv;
+    __shared__ int s_use_double;
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int nwarps = blockDim.x >> 5;
+
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const int64_t x_base = strided_offset(row, outer_desc);
+        const int64_t y_base = row * hidden;
+        float cache[CACHE_REGS ? 8 : 1];
+        float sum = 0.0f;
+        if constexpr (CACHE_REGS) {
+            int k = 0;
+            for (int64_t j = tid; j < hidden; j += blockDim.x, ++k) {
+                int64_t xi = UNIT_INNER ? (x_base + j) : (x_base + j * x_inner_stride);
+                float v = load_elem_f32<DTYPE>(x, xi);
+                cache[k] = v;
+                sum += v;
+            }
+        } else {
+            for (int64_t j = tid; j < hidden; j += blockDim.x) {
+                int64_t xi = UNIT_INNER ? (x_base + j) : (x_base + j * x_inner_stride);
+                sum += load_elem_f32<DTYPE>(x, xi);
+            }
+        }
+        sum = warp_allsum_f32(sum);
+        if (lane == 0) s_buf[wid] = sum;
+        __syncthreads();
+        if (wid == 0) {
+            float v = (lane < nwarps) ? s_buf[lane] : 0.0f;
+            v = warp_allsum_f32(v);
+            if (lane == 0) {
+                s_use_double = !isfinite(v) ? 1 : 0;
+                s_mean = v / static_cast<float>(hidden);
+            }
+        }
+        __syncthreads();
+
+        if (!s_use_double) {
+            float mean = s_mean;
+            float var = 0.0f;
+            if constexpr (CACHE_REGS) {
+                int k = 0;
+                for (int64_t j = tid; j < hidden; j += blockDim.x, ++k) {
+                    float d = cache[k] - mean;
+                    var += d * d;
+                }
+            } else {
+                for (int64_t j = tid; j < hidden; j += blockDim.x) {
+                    int64_t xi = UNIT_INNER ? (x_base + j) : (x_base + j * x_inner_stride);
+                    float d = load_elem_f32<DTYPE>(x, xi) - mean;
+                    var += d * d;
+                }
+            }
+            var = warp_allsum_f32(var);
+            if (lane == 0) s_buf[wid] = var;
+            __syncthreads();
+            if (wid == 0) {
+                float v = (lane < nwarps) ? s_buf[lane] : 0.0f;
+                v = warp_allsum_f32(v);
+                if (lane == 0) {
+                    if (!isfinite(v)) s_use_double = 1;
+                    else s_inv = ::rsqrtf(v / static_cast<float>(hidden) + eps);
+                }
+            }
+            __syncthreads();
+        }
+
+        if (s_use_double) {
+            double dsum = 0.0;
+            for (int64_t j = tid; j < hidden; j += blockDim.x) {
+                int64_t xi = UNIT_INNER ? (x_base + j) : (x_base + j * x_inner_stride);
+                dsum += static_cast<double>(load_elem_f32<DTYPE>(x, xi));
+            }
+            dsum = warp_allsum_f64(dsum);
+            if (lane == 0) sd_buf[wid] = dsum;
+            __syncthreads();
+            if (wid == 0) {
+                double v = (lane < nwarps) ? sd_buf[lane] : 0.0;
+                v = warp_allsum_f64(v);
+                if (lane == 0) sd_mean = v / static_cast<double>(hidden);
+            }
+            __syncthreads();
+            double dmean = sd_mean;
+            double dvar = 0.0;
+            for (int64_t j = tid; j < hidden; j += blockDim.x) {
+                int64_t xi = UNIT_INNER ? (x_base + j) : (x_base + j * x_inner_stride);
+                double d = static_cast<double>(load_elem_f32<DTYPE>(x, xi)) - dmean;
+                dvar += d * d;
+            }
+            dvar = warp_allsum_f64(dvar);
+            if (lane == 0) sd_buf[wid] = dvar;
+            __syncthreads();
+            if (wid == 0) {
+                double v = (lane < nwarps) ? sd_buf[lane] : 0.0;
+                v = warp_allsum_f64(v);
+                if (lane == 0) sd_inv = 1.0 / ::sqrt(v / static_cast<double>(hidden) + static_cast<double>(eps));
+            }
+            __syncthreads();
+            double dinv = sd_inv;
+            for (int64_t j = tid; j < hidden; j += blockDim.x) {
+                int64_t xi = UNIT_INNER ? (x_base + j) : (x_base + j * x_inner_stride);
+                double outv = (static_cast<double>(load_elem_f32<DTYPE>(x, xi)) - dmean) * dinv;
+                if (weight) outv *= static_cast<double>(load_elem_f32<DTYPE>(weight, j * w_stride));
+                if (bias)   outv += static_cast<double>(load_elem_f32<DTYPE>(bias, j * b_stride));
+                store_elem_f32<DTYPE>(y, y_base + j, static_cast<float>(outv));
+            }
+        } else {
+            float mean = s_mean;
+            float inv_std = s_inv;
+            if constexpr (CACHE_REGS) {
+                int k = 0;
+                for (int64_t j = tid; j < hidden; j += blockDim.x, ++k) {
+                    float outv = (cache[k] - mean) * inv_std;
+                    if (weight) outv *= load_elem_f32<DTYPE>(weight, j * w_stride);
+                    if (bias)   outv += load_elem_f32<DTYPE>(bias, j * b_stride);
+                    store_elem_f32<DTYPE>(y, y_base + j, outv);
+                }
+            } else {
+                for (int64_t j = tid; j < hidden; j += blockDim.x) {
+                    int64_t xi = UNIT_INNER ? (x_base + j) : (x_base + j * x_inner_stride);
+                    float outv = (load_elem_f32<DTYPE>(x, xi) - mean) * inv_std;
+                    if (weight) outv *= load_elem_f32<DTYPE>(weight, j * w_stride);
+                    if (bias)   outv += load_elem_f32<DTYPE>(bias, j * b_stride);
+                    store_elem_f32<DTYPE>(y, y_base + j, outv);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <int DTYPE>
+static void dispatch_layer_norm_strided(
+    const void* x, const void* weight, const void* bias, void* y,
+    const FastStridedLayout& outer_layout,
+    int64_t rows, int64_t hidden,
+    int64_t x_inner_stride, int64_t w_stride, int64_t b_stride,
+    float eps
+) {
+    FastStridedDesc outer_desc = make_strided_desc(outer_layout, rows);
+    const bool unit_inner = (x_inner_stride == 1);
+    const bool unit_params = (!weight || w_stride == 1) && (!bias || b_stride == 1);
+    if (unit_inner && unit_params) {
+        const bool aligned = is_aligned16(x) && is_aligned16(y)
+            && (!weight || is_aligned16(weight)) && (!bias || is_aligned16(bias));
+        if constexpr (DTYPE == 1 || DTYPE == 2) {
+            if (aligned && (hidden & 7) == 0 && norm_outer_strides_aligned(outer_layout, 8)) {
+                if (hidden <= 64) {
+                    int blocks = static_cast<int>(std::min<int64_t>((rows + 31) / 32, 65535));
+                    k_layer_norm_16f_subwarp_vec8_strided<DTYPE, 8><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                        static_cast<const int4*>(x), static_cast<const int4*>(weight),
+                        static_cast<const int4*>(bias), static_cast<int4*>(y),
+                        outer_desc, rows, hidden, eps);
+                    return;
+                }
+                if (hidden <= 128) {
+                    int blocks = static_cast<int>(std::min<int64_t>((rows + 15) / 16, 65535));
+                    k_layer_norm_16f_subwarp_vec8_strided<DTYPE, 16><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                        static_cast<const int4*>(x), static_cast<const int4*>(weight),
+                        static_cast<const int4*>(bias), static_cast<int4*>(y),
+                        outer_desc, rows, hidden, eps);
+                    return;
+                }
+                if (hidden <= 256) {
+                    int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
+                    k_layer_norm_16f_subwarp_vec8_strided<DTYPE, 32><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                        static_cast<const int4*>(x), static_cast<const int4*>(weight),
+                        static_cast<const int4*>(bias), static_cast<int4*>(y),
+                        outer_desc, rows, hidden, eps);
+                    return;
+                }
+                if (hidden >= 512 && hidden <= 8192) {
+                    int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+                    if (hidden <= 2048) {
+                        k_layer_norm_16f_vec8_strided<DTYPE, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                            static_cast<const int4*>(x), static_cast<const int4*>(weight),
+                            static_cast<const int4*>(bias), static_cast<int4*>(y),
+                            outer_desc, rows, hidden, eps);
+                        return;
+                    }
+                    if (hidden <= 4096) {
+                        k_layer_norm_16f_vec8_strided<DTYPE, 1><<<blocks, 512, 0, cudaStreamPerThread>>>(
+                            static_cast<const int4*>(x), static_cast<const int4*>(weight),
+                            static_cast<const int4*>(bias), static_cast<int4*>(y),
+                            outer_desc, rows, hidden, eps);
+                        return;
+                    }
+                    k_layer_norm_16f_vec8_strided<DTYPE, 2><<<blocks, 512, 0, cudaStreamPerThread>>>(
+                        static_cast<const int4*>(x), static_cast<const int4*>(weight),
+                        static_cast<const int4*>(bias), static_cast<int4*>(y),
+                        outer_desc, rows, hidden, eps);
+                    return;
+                }
+            }
+        } else {
+            if (aligned && (hidden & 3) == 0 && norm_outer_strides_aligned(outer_layout, 4)) {
+                if (hidden <= 64) {
+                    int blocks = static_cast<int>(std::min<int64_t>((rows + 15) / 16, 65535));
+                    k_layer_norm_f32_subwarp_vec4_strided<16><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                        static_cast<const float4*>(x), static_cast<const float4*>(weight),
+                        static_cast<const float4*>(bias), static_cast<float4*>(y),
+                        outer_desc, rows, hidden, eps);
+                    return;
+                }
+                if (hidden <= 128) {
+                    int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
+                    k_layer_norm_f32_subwarp_vec4_strided<32><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                        static_cast<const float4*>(x), static_cast<const float4*>(weight),
+                        static_cast<const float4*>(bias), static_cast<float4*>(y),
+                        outer_desc, rows, hidden, eps);
+                    return;
+                }
+                if (hidden >= 512 && hidden <= 4096) {
+                    int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+                    if (hidden <= 1024) {
+                        k_layer_norm_f32_vec4_strided<1><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                            static_cast<const float4*>(x), static_cast<const float4*>(weight),
+                            static_cast<const float4*>(bias), static_cast<float4*>(y),
+                            outer_desc, rows, hidden, eps);
+                        return;
+                    }
+                    if (hidden <= 2048) {
+                        k_layer_norm_f32_vec4_strided<1><<<blocks, 512, 0, cudaStreamPerThread>>>(
+                            static_cast<const float4*>(x), static_cast<const float4*>(weight),
+                            static_cast<const float4*>(bias), static_cast<float4*>(y),
+                            outer_desc, rows, hidden, eps);
+                        return;
+                    }
+                    k_layer_norm_f32_vec4_strided<2><<<blocks, 512, 0, cudaStreamPerThread>>>(
+                        static_cast<const float4*>(x), static_cast<const float4*>(weight),
+                        static_cast<const float4*>(bias), static_cast<float4*>(y),
+                        outer_desc, rows, hidden, eps);
+                    return;
+                }
+            }
+        }
+    }
+    if (hidden <= 512 && rows >= 64) {
+        int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
+        if (unit_inner) {
+            k_layer_norm_warp_strided<DTYPE, true><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                x, weight, bias, y, outer_desc, rows, hidden, 1, w_stride, b_stride, eps);
+        } else {
+            k_layer_norm_warp_strided<DTYPE, false><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                x, weight, bias, y, outer_desc, rows, hidden, x_inner_stride, w_stride, b_stride, eps);
+        }
+    } else if (hidden <= 2048) {
+        int threads = (hidden <= 128) ? 64 : ((hidden <= 512) ? 128 : 256);
+        int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+        if (unit_inner) {
+            k_layer_norm_block_strided<DTYPE, true, true><<<blocks, threads, 0, cudaStreamPerThread>>>(
+                x, weight, bias, y, outer_desc, rows, hidden, 1, w_stride, b_stride, eps);
+        } else {
+            k_layer_norm_block_strided<DTYPE, true, false><<<blocks, threads, 0, cudaStreamPerThread>>>(
+                x, weight, bias, y, outer_desc, rows, hidden, x_inner_stride, w_stride, b_stride, eps);
+        }
+    } else {
+        int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+        if (unit_inner) {
+            k_layer_norm_block_strided<DTYPE, false, true><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                x, weight, bias, y, outer_desc, rows, hidden, 1, w_stride, b_stride, eps);
+        } else {
+            k_layer_norm_block_strided<DTYPE, false, false><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                x, weight, bias, y, outer_desc, rows, hidden, x_inner_stride, w_stride, b_stride, eps);
+        }
+    }
+}
+
 // ---- Fast RMSNorm (warp-per-row + block-per-row, f32/f16/bf16) ----
 // Matches HuggingFace Qwen3/Llama RMSNorm and `rms_norm_cuda.py`
 // (`round_before_weight=True`): rounds normalized `x * inv_rms` to the
@@ -1440,6 +2351,491 @@ static void dispatch_rms_norm_impl(
     }
 }
 
+template <int DTYPE, bool ROUND_BEFORE_WEIGHT, int GROUP>
+__global__ void k_rms_norm_16f_subwarp_vec8_strided(
+    const int4* __restrict__ x8,
+    const int4* __restrict__ w8,
+    int4* __restrict__ y8,
+    FastStridedDesc outer_desc,
+    int64_t rows, int64_t hidden, float eps
+) {
+    constexpr bool IS_BF16 = (DTYPE == 2);
+    const int lane = threadIdx.x & (GROUP - 1);
+    const int sub = threadIdx.x / GROUP;
+    const int spb = blockDim.x / GROUP;
+    const int64_t n_vec = hidden >> 3;
+    const int64_t stride_blk = static_cast<int64_t>(gridDim.x) * spb;
+
+    for (int64_t blk_row = static_cast<int64_t>(blockIdx.x) * spb; blk_row < rows; blk_row += stride_blk) {
+        const int64_t row = blk_row + sub;
+        const bool active = (row < rows) && (lane < n_vec);
+        const int64_t x_row_off = (row < rows) ? (strided_offset(row, outer_desc) >> 3) : 0;
+        float vals[8];
+        float sq = 0.0f;
+        if (active) {
+            int4 ax = x8[x_row_off + lane];
+            uint16_t ux[8];
+            memcpy(ux, &ax, 16);
+            #pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                float v = IS_BF16 ? bf16_bits_to_f32(ux[c]) : fp16_bits_to_f32(ux[c]);
+                vals[c] = v;
+                sq += v * v;
+            }
+        }
+        sq = subwarp_allsum_f32<GROUP>(sq);
+        if (active) {
+            const float inv_rms = ::rsqrtf(sq / static_cast<float>(hidden) + eps);
+            uint16_t uo[8];
+            if (w8) {
+                int4 aw = w8[lane];
+                uint16_t uw[8];
+                memcpy(uw, &aw, 16);
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    float norm = ROUND_BEFORE_WEIGHT
+                        ? round_norm_elem<DTYPE>(vals[c] * inv_rms)
+                        : (vals[c] * inv_rms);
+                    float wt = IS_BF16 ? bf16_bits_to_f32(uw[c]) : fp16_bits_to_f32(uw[c]);
+                    float ov = norm * wt;
+                    uo[c] = IS_BF16 ? f32_to_bf16_bits(ov) : f32_to_fp16_bits(ov);
+                }
+            } else {
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    float ov = vals[c] * inv_rms;
+                    uo[c] = IS_BF16 ? f32_to_bf16_bits(ov) : f32_to_fp16_bits(ov);
+                }
+            }
+            int4 out_v;
+            memcpy(&out_v, uo, 16);
+            y8[row * n_vec + lane] = out_v;
+        }
+    }
+}
+
+template <int GROUP>
+__global__ void k_rms_norm_f32_subwarp_vec4_strided(
+    const float4* __restrict__ x4,
+    const float4* __restrict__ w4,
+    float4* __restrict__ y4,
+    FastStridedDesc outer_desc,
+    int64_t rows, int64_t hidden, float eps
+) {
+    const int lane = threadIdx.x & (GROUP - 1);
+    const int sub = threadIdx.x / GROUP;
+    const int spb = blockDim.x / GROUP;
+    const int64_t n_vec = hidden >> 2;
+    const int64_t stride_blk = static_cast<int64_t>(gridDim.x) * spb;
+
+    for (int64_t blk_row = static_cast<int64_t>(blockIdx.x) * spb; blk_row < rows; blk_row += stride_blk) {
+        const int64_t row = blk_row + sub;
+        const bool active = (row < rows) && (lane < n_vec);
+        const int64_t x_row_off = (row < rows) ? (strided_offset(row, outer_desc) >> 2) : 0;
+        float4 vx = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float sq = 0.0f;
+        if (active) {
+            vx = x4[x_row_off + lane];
+            sq = vx.x * vx.x + vx.y * vx.y + vx.z * vx.z + vx.w * vx.w;
+        }
+        sq = subwarp_allsum_f32<GROUP>(sq);
+        if (active) {
+            const float inv_rms = ::rsqrtf(sq / static_cast<float>(hidden) + eps);
+            float4 ov = make_float4(
+                vx.x * inv_rms, vx.y * inv_rms, vx.z * inv_rms, vx.w * inv_rms);
+            if (w4) {
+                float4 wt = w4[lane];
+                ov.x *= wt.x; ov.y *= wt.y; ov.z *= wt.z; ov.w *= wt.w;
+            }
+            y4[row * n_vec + lane] = ov;
+        }
+    }
+}
+
+template <int DTYPE, bool ROUND_BEFORE_WEIGHT, int UNROLL>
+__global__ void k_rms_norm_16f_vec8_strided(
+    const int4* __restrict__ x8,
+    const int4* __restrict__ w8,
+    int4* __restrict__ y8,
+    FastStridedDesc outer_desc,
+    int64_t rows, int64_t hidden, float eps
+) {
+    __shared__ float s_buf[16];
+    __shared__ float s_inv;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int nwarps = blockDim.x >> 5;
+    const int64_t n_vec = hidden >> 3;
+    constexpr bool IS_BF16 = (DTYPE == 2);
+
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const int64_t x_row_off = strided_offset(row, outer_desc) >> 3;
+        const int64_t y_row_off = row * n_vec;
+        float vals[UNROLL][8];
+        float sq = 0.0f;
+        #pragma unroll
+        for (int u = 0; u < UNROLL; ++u) {
+            const int64_t vi = static_cast<int64_t>(tid) + static_cast<int64_t>(u) * blockDim.x;
+            if (vi < n_vec) {
+                int4 ax = x8[x_row_off + vi];
+                uint16_t ux[8];
+                memcpy(ux, &ax, 16);
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    float v = IS_BF16 ? bf16_bits_to_f32(ux[c]) : fp16_bits_to_f32(ux[c]);
+                    vals[u][c] = v;
+                    sq += v * v;
+                }
+            }
+        }
+        sq = warp_allsum_f32(sq);
+        if (lane == 0) s_buf[wid] = sq;
+        __syncthreads();
+        if (wid == 0) {
+            float v = (lane < nwarps) ? s_buf[lane] : 0.0f;
+            v = warp_allsum_f32(v);
+            if (lane == 0) s_inv = ::rsqrtf(v / static_cast<float>(hidden) + eps);
+        }
+        __syncthreads();
+        const float inv_rms = s_inv;
+        #pragma unroll
+        for (int u = 0; u < UNROLL; ++u) {
+            const int64_t vi = static_cast<int64_t>(tid) + static_cast<int64_t>(u) * blockDim.x;
+            if (vi < n_vec) {
+                uint16_t uo[8];
+                if (w8) {
+                    int4 aw = w8[vi];
+                    uint16_t uw[8];
+                    memcpy(uw, &aw, 16);
+                    #pragma unroll
+                    for (int c = 0; c < 8; ++c) {
+                        float norm = ROUND_BEFORE_WEIGHT
+                            ? round_norm_elem<DTYPE>(vals[u][c] * inv_rms)
+                            : (vals[u][c] * inv_rms);
+                        float wt = IS_BF16 ? bf16_bits_to_f32(uw[c]) : fp16_bits_to_f32(uw[c]);
+                        float ov = norm * wt;
+                        uo[c] = IS_BF16 ? f32_to_bf16_bits(ov) : f32_to_fp16_bits(ov);
+                    }
+                } else {
+                    #pragma unroll
+                    for (int c = 0; c < 8; ++c) {
+                        float ov = vals[u][c] * inv_rms;
+                        uo[c] = IS_BF16 ? f32_to_bf16_bits(ov) : f32_to_fp16_bits(ov);
+                    }
+                }
+                int4 out_v;
+                memcpy(&out_v, uo, 16);
+                y8[y_row_off + vi] = out_v;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <int UNROLL>
+__global__ void k_rms_norm_f32_vec4_strided(
+    const float4* __restrict__ x4,
+    const float4* __restrict__ w4,
+    float4* __restrict__ y4,
+    FastStridedDesc outer_desc,
+    int64_t rows, int64_t hidden, float eps
+) {
+    __shared__ float s_buf[16];
+    __shared__ float s_inv;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int nwarps = blockDim.x >> 5;
+    const int64_t n_vec = hidden >> 2;
+
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const int64_t x_row_off = strided_offset(row, outer_desc) >> 2;
+        const int64_t y_row_off = row * n_vec;
+        float4 vals[UNROLL];
+        float sq = 0.0f;
+        #pragma unroll
+        for (int u = 0; u < UNROLL; ++u) {
+            const int64_t vi = static_cast<int64_t>(tid) + static_cast<int64_t>(u) * blockDim.x;
+            if (vi < n_vec) {
+                float4 vx = x4[x_row_off + vi];
+                vals[u] = vx;
+                sq += vx.x * vx.x + vx.y * vx.y + vx.z * vx.z + vx.w * vx.w;
+            }
+        }
+        sq = warp_allsum_f32(sq);
+        if (lane == 0) s_buf[wid] = sq;
+        __syncthreads();
+        if (wid == 0) {
+            float v = (lane < nwarps) ? s_buf[lane] : 0.0f;
+            v = warp_allsum_f32(v);
+            if (lane == 0) s_inv = ::rsqrtf(v / static_cast<float>(hidden) + eps);
+        }
+        __syncthreads();
+        const float inv_rms = s_inv;
+        #pragma unroll
+        for (int u = 0; u < UNROLL; ++u) {
+            const int64_t vi = static_cast<int64_t>(tid) + static_cast<int64_t>(u) * blockDim.x;
+            if (vi < n_vec) {
+                float4 vx = vals[u];
+                float4 ov = make_float4(vx.x * inv_rms, vx.y * inv_rms, vx.z * inv_rms, vx.w * inv_rms);
+                if (w4) {
+                    float4 wt = w4[vi];
+                    ov.x *= wt.x; ov.y *= wt.y; ov.z *= wt.z; ov.w *= wt.w;
+                }
+                y4[y_row_off + vi] = ov;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <int DTYPE, bool ROUND_BEFORE_WEIGHT, bool UNIT_INNER>
+__global__ void k_rms_norm_warp_strided(
+    const void* __restrict__ x,
+    const void* __restrict__ weight,
+    void* __restrict__ y,
+    FastStridedDesc outer_desc,
+    int64_t rows, int64_t hidden,
+    int64_t x_inner_stride, int64_t w_stride,
+    float eps
+) {
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int wpb = blockDim.x >> 5;
+    const int64_t total_w = static_cast<int64_t>(gridDim.x) * wpb;
+    const int per = static_cast<int>((hidden + 31) >> 5);
+    for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < rows; row += total_w) {
+        const int64_t x_base = strided_offset(row, outer_desc);
+        const int64_t y_base = row * hidden;
+        float cache[16];
+        float sq = 0.0f;
+        for (int i = 0; i < per; ++i) {
+            int j = lane + (i << 5);
+            float v = 0.0f;
+            if (j < hidden) {
+                int64_t xi = UNIT_INNER ? (x_base + j) : (x_base + j * x_inner_stride);
+                v = load_elem_f32<DTYPE>(x, xi);
+            }
+            cache[i] = v;
+            sq += v * v;
+        }
+        sq = warp_allsum_f32(sq);
+        float inv_rms = ::rsqrtf(sq / static_cast<float>(hidden) + eps);
+        for (int i = 0; i < per; ++i) {
+            int j = lane + (i << 5);
+            if (j < hidden) {
+                float norm = ROUND_BEFORE_WEIGHT ? round_norm_elem<DTYPE>(cache[i] * inv_rms) : (cache[i] * inv_rms);
+                float out_v = weight ? (norm * load_elem_f32<DTYPE>(weight, j * w_stride)) : norm;
+                store_elem_f32<DTYPE>(y, y_base + j, out_v);
+            }
+        }
+    }
+}
+
+template <int DTYPE, bool CACHE_REGS, bool ROUND_BEFORE_WEIGHT, bool UNIT_INNER>
+__global__ void k_rms_norm_block_strided(
+    const void* __restrict__ x,
+    const void* __restrict__ weight,
+    void* __restrict__ y,
+    FastStridedDesc outer_desc,
+    int64_t rows, int64_t hidden,
+    int64_t x_inner_stride, int64_t w_stride,
+    float eps
+) {
+    __shared__ float s_buf[8];
+    __shared__ float s_inv;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int nwarps = blockDim.x >> 5;
+
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const int64_t x_base = strided_offset(row, outer_desc);
+        const int64_t y_base = row * hidden;
+        float cache[CACHE_REGS ? 8 : 1];
+        float sq = 0.0f;
+        if constexpr (CACHE_REGS) {
+            int k = 0;
+            for (int64_t j = tid; j < hidden; j += blockDim.x, ++k) {
+                int64_t xi = UNIT_INNER ? (x_base + j) : (x_base + j * x_inner_stride);
+                float v = load_elem_f32<DTYPE>(x, xi);
+                cache[k] = v;
+                sq += v * v;
+            }
+        } else {
+            for (int64_t j = tid; j < hidden; j += blockDim.x) {
+                int64_t xi = UNIT_INNER ? (x_base + j) : (x_base + j * x_inner_stride);
+                float v = load_elem_f32<DTYPE>(x, xi);
+                sq += v * v;
+            }
+        }
+        sq = warp_allsum_f32(sq);
+        if (lane == 0) s_buf[wid] = sq;
+        __syncthreads();
+        if (wid == 0) {
+            float v = (lane < nwarps) ? s_buf[lane] : 0.0f;
+            v = warp_allsum_f32(v);
+            if (lane == 0) s_inv = ::rsqrtf(v / static_cast<float>(hidden) + eps);
+        }
+        __syncthreads();
+        float inv_rms = s_inv;
+        if constexpr (CACHE_REGS) {
+            int k = 0;
+            for (int64_t j = tid; j < hidden; j += blockDim.x, ++k) {
+                float norm = ROUND_BEFORE_WEIGHT ? round_norm_elem<DTYPE>(cache[k] * inv_rms) : (cache[k] * inv_rms);
+                float out_v = weight ? (norm * load_elem_f32<DTYPE>(weight, j * w_stride)) : norm;
+                store_elem_f32<DTYPE>(y, y_base + j, out_v);
+            }
+        } else {
+            for (int64_t j = tid; j < hidden; j += blockDim.x) {
+                int64_t xi = UNIT_INNER ? (x_base + j) : (x_base + j * x_inner_stride);
+                float v = load_elem_f32<DTYPE>(x, xi);
+                float norm = ROUND_BEFORE_WEIGHT ? round_norm_elem<DTYPE>(v * inv_rms) : (v * inv_rms);
+                float out_v = weight ? (norm * load_elem_f32<DTYPE>(weight, j * w_stride)) : norm;
+                store_elem_f32<DTYPE>(y, y_base + j, out_v);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <int DTYPE, bool ROUND_BEFORE_WEIGHT>
+static void dispatch_rms_norm_strided_impl(
+    const void* x, const void* weight, void* y,
+    const FastStridedLayout& outer_layout,
+    int64_t rows, int64_t hidden,
+    int64_t x_inner_stride, int64_t w_stride,
+    float eps
+) {
+    FastStridedDesc outer_desc = make_strided_desc(outer_layout, rows);
+    const bool unit_inner = (x_inner_stride == 1);
+    const bool unit_weight = (!weight || w_stride == 1);
+    if (unit_inner && unit_weight) {
+        const bool aligned = is_aligned16(x) && is_aligned16(y)
+            && (!weight || is_aligned16(weight));
+        if constexpr (DTYPE == 1 || DTYPE == 2) {
+            if (aligned && (hidden & 7) == 0 && norm_outer_strides_aligned(outer_layout, 8)) {
+                if (hidden <= 64) {
+                    int blocks = static_cast<int>(std::min<int64_t>((rows + 31) / 32, 65535));
+                    k_rms_norm_16f_subwarp_vec8_strided<DTYPE, ROUND_BEFORE_WEIGHT, 8><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                        static_cast<const int4*>(x), static_cast<const int4*>(weight),
+                        static_cast<int4*>(y), outer_desc, rows, hidden, eps);
+                    return;
+                }
+                if (hidden <= 128) {
+                    int blocks = static_cast<int>(std::min<int64_t>((rows + 15) / 16, 65535));
+                    k_rms_norm_16f_subwarp_vec8_strided<DTYPE, ROUND_BEFORE_WEIGHT, 16><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                        static_cast<const int4*>(x), static_cast<const int4*>(weight),
+                        static_cast<int4*>(y), outer_desc, rows, hidden, eps);
+                    return;
+                }
+                if (hidden <= 256) {
+                    int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
+                    k_rms_norm_16f_subwarp_vec8_strided<DTYPE, ROUND_BEFORE_WEIGHT, 32><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                        static_cast<const int4*>(x), static_cast<const int4*>(weight),
+                        static_cast<int4*>(y), outer_desc, rows, hidden, eps);
+                    return;
+                }
+                if (hidden >= 512 && hidden <= 8192) {
+                    int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+                    if (hidden <= 2048) {
+                        k_rms_norm_16f_vec8_strided<DTYPE, ROUND_BEFORE_WEIGHT, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                            static_cast<const int4*>(x), static_cast<const int4*>(weight),
+                            static_cast<int4*>(y), outer_desc, rows, hidden, eps);
+                        return;
+                    }
+                    if (hidden <= 4096) {
+                        k_rms_norm_16f_vec8_strided<DTYPE, ROUND_BEFORE_WEIGHT, 1><<<blocks, 512, 0, cudaStreamPerThread>>>(
+                            static_cast<const int4*>(x), static_cast<const int4*>(weight),
+                            static_cast<int4*>(y), outer_desc, rows, hidden, eps);
+                        return;
+                    }
+                    k_rms_norm_16f_vec8_strided<DTYPE, ROUND_BEFORE_WEIGHT, 2><<<blocks, 512, 0, cudaStreamPerThread>>>(
+                        static_cast<const int4*>(x), static_cast<const int4*>(weight),
+                        static_cast<int4*>(y), outer_desc, rows, hidden, eps);
+                    return;
+                }
+            }
+        } else {
+            if (aligned && (hidden & 3) == 0 && norm_outer_strides_aligned(outer_layout, 4)) {
+                if (hidden <= 64) {
+                    int blocks = static_cast<int>(std::min<int64_t>((rows + 15) / 16, 65535));
+                    k_rms_norm_f32_subwarp_vec4_strided<16><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                        static_cast<const float4*>(x), static_cast<const float4*>(weight),
+                        static_cast<float4*>(y), outer_desc, rows, hidden, eps);
+                    return;
+                }
+                if (hidden <= 128) {
+                    int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
+                    k_rms_norm_f32_subwarp_vec4_strided<32><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                        static_cast<const float4*>(x), static_cast<const float4*>(weight),
+                        static_cast<float4*>(y), outer_desc, rows, hidden, eps);
+                    return;
+                }
+                if (hidden >= 512 && hidden <= 4096) {
+                    int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+                    if (hidden <= 1024) {
+                        k_rms_norm_f32_vec4_strided<1><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                            static_cast<const float4*>(x), static_cast<const float4*>(weight),
+                            static_cast<float4*>(y), outer_desc, rows, hidden, eps);
+                        return;
+                    }
+                    if (hidden <= 2048) {
+                        k_rms_norm_f32_vec4_strided<1><<<blocks, 512, 0, cudaStreamPerThread>>>(
+                            static_cast<const float4*>(x), static_cast<const float4*>(weight),
+                            static_cast<float4*>(y), outer_desc, rows, hidden, eps);
+                        return;
+                    }
+                    k_rms_norm_f32_vec4_strided<2><<<blocks, 512, 0, cudaStreamPerThread>>>(
+                        static_cast<const float4*>(x), static_cast<const float4*>(weight),
+                        static_cast<float4*>(y), outer_desc, rows, hidden, eps);
+                    return;
+                }
+            }
+        }
+    }
+    if (hidden <= 128) {
+        int wpb = (rows <= 8) ? 1 : ((rows <= 32) ? 4 : 8);
+        int threads = wpb * 32;
+        int blocks = static_cast<int>(std::min<int64_t>((rows + wpb - 1) / wpb, 65535));
+        if (unit_inner) {
+            k_rms_norm_warp_strided<DTYPE, ROUND_BEFORE_WEIGHT, true><<<blocks, threads, 0, cudaStreamPerThread>>>(
+                x, weight, y, outer_desc, rows, hidden, 1, w_stride, eps);
+        } else {
+            k_rms_norm_warp_strided<DTYPE, ROUND_BEFORE_WEIGHT, false><<<blocks, threads, 0, cudaStreamPerThread>>>(
+                x, weight, y, outer_desc, rows, hidden, x_inner_stride, w_stride, eps);
+        }
+    } else if (hidden <= 512 && rows >= 32) {
+        int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
+        if (unit_inner) {
+            k_rms_norm_warp_strided<DTYPE, ROUND_BEFORE_WEIGHT, true><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                x, weight, y, outer_desc, rows, hidden, 1, w_stride, eps);
+        } else {
+            k_rms_norm_warp_strided<DTYPE, ROUND_BEFORE_WEIGHT, false><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                x, weight, y, outer_desc, rows, hidden, x_inner_stride, w_stride, eps);
+        }
+    } else if (hidden <= 2048) {
+        int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+        if (unit_inner) {
+            k_rms_norm_block_strided<DTYPE, true, ROUND_BEFORE_WEIGHT, true><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                x, weight, y, outer_desc, rows, hidden, 1, w_stride, eps);
+        } else {
+            k_rms_norm_block_strided<DTYPE, true, ROUND_BEFORE_WEIGHT, false><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                x, weight, y, outer_desc, rows, hidden, x_inner_stride, w_stride, eps);
+        }
+    } else {
+        int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+        if (unit_inner) {
+            k_rms_norm_block_strided<DTYPE, false, ROUND_BEFORE_WEIGHT, true><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                x, weight, y, outer_desc, rows, hidden, 1, w_stride, eps);
+        } else {
+            k_rms_norm_block_strided<DTYPE, false, ROUND_BEFORE_WEIGHT, false><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                x, weight, y, outer_desc, rows, hidden, x_inner_stride, w_stride, eps);
+        }
+    }
+}
+
 // ---- Fast SiLU (f32 / f16 / bf16 with FP32 opmath) ----
 __device__ __forceinline__ float silu_f32(float v) {
     return v / (1.0f + ::expf(-v));
@@ -1789,6 +3185,27 @@ void cuda_fast_layer_norm(
     checkCudaErrors(cudaGetLastError());
 }
 
+void cuda_fast_layer_norm_strided(
+    const void* x, const void* weight, const void* bias, void* y,
+    FastStridedLayout outer_layout,
+    int64_t rows, int64_t hidden,
+    int64_t x_inner_stride, int64_t w_stride, int64_t b_stride,
+    float eps, int dtype_id
+) {
+    if (rows <= 0 || hidden <= 0) return;
+    if (dtype_id == 0) {
+        dispatch_layer_norm_strided<0>(x, weight, bias, y, outer_layout, rows, hidden,
+            x_inner_stride, w_stride, b_stride, eps);
+    } else if (dtype_id == 1) {
+        dispatch_layer_norm_strided<1>(x, weight, bias, y, outer_layout, rows, hidden,
+            x_inner_stride, w_stride, b_stride, eps);
+    } else if (dtype_id == 2) {
+        dispatch_layer_norm_strided<2>(x, weight, bias, y, outer_layout, rows, hidden,
+            x_inner_stride, w_stride, b_stride, eps);
+    }
+    checkCudaErrors(cudaGetLastError());
+}
+
 void cuda_fast_rms_norm(
     const void* x, const void* weight, void* y,
     int64_t rows, int64_t hidden, float eps, int dtype_id,
@@ -1803,6 +3220,38 @@ void cuda_fast_rms_norm(
     } else if (dtype_id == 2) {
         if (round_before_weight) dispatch_rms_norm_impl<2, false, true>(x, nullptr, weight, y, rows, hidden, eps);
         else dispatch_rms_norm_impl<2, false, false>(x, nullptr, weight, y, rows, hidden, eps);
+    }
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_fast_rms_norm_strided(
+    const void* x, const void* weight, void* y,
+    FastStridedLayout outer_layout,
+    int64_t rows, int64_t hidden,
+    int64_t x_inner_stride, int64_t w_stride,
+    float eps, int dtype_id,
+    int round_before_weight
+) {
+    if (rows <= 0 || hidden <= 0) return;
+    if (dtype_id == 0) {
+        dispatch_rms_norm_strided_impl<0, false>(x, weight, y, outer_layout, rows, hidden,
+            x_inner_stride, w_stride, eps);
+    } else if (dtype_id == 1) {
+        if (round_before_weight) {
+            dispatch_rms_norm_strided_impl<1, true>(x, weight, y, outer_layout, rows, hidden,
+                x_inner_stride, w_stride, eps);
+        } else {
+            dispatch_rms_norm_strided_impl<1, false>(x, weight, y, outer_layout, rows, hidden,
+                x_inner_stride, w_stride, eps);
+        }
+    } else if (dtype_id == 2) {
+        if (round_before_weight) {
+            dispatch_rms_norm_strided_impl<2, true>(x, weight, y, outer_layout, rows, hidden,
+                x_inner_stride, w_stride, eps);
+        } else {
+            dispatch_rms_norm_strided_impl<2, false>(x, weight, y, outer_layout, rows, hidden,
+                x_inner_stride, w_stride, eps);
+        }
     }
     checkCudaErrors(cudaGetLastError());
 }

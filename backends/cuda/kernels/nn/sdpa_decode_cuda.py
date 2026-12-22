@@ -29,12 +29,18 @@ def _unwrap_repeated_heads(tensor):
     if producer_name is None or tensor.is_finished or producer_name() != "reshape":
         return None
     expanded = _skip_clones(tensor._input(0))
-    if expanded.is_finished:
-        return None
-    if expanded._producer_name() == "contiguous":
+    if not expanded.is_finished and expanded._producer_name() == "contiguous":
         expanded = _skip_clones(expanded._input(0))
-        if expanded.is_finished:
-            return None
+    if expanded.is_finished:
+        shape = expanded.shape
+        t_shape = tensor.shape
+        if (len(shape) == 5 and len(t_shape) == 4
+                and shape[0] == t_shape[0] and shape[1] * shape[2] == t_shape[1]
+                and shape[2] > 1 and shape[3] == t_shape[2] and shape[4] == t_shape[3]):
+            st = expanded._storage_strides()
+            if len(st) == 5 and st[2] == 0 and all(s >= 0 for s in st):
+                return expanded[:, :, 0, :, :], shape[2]
+        return None
     if expanded._producer_name() != "broadcast_to":
         return None
     shape = expanded.shape
@@ -52,13 +58,19 @@ def _unwrap_repeated_heads(tensor):
         return None
     if (not unsqueezed.is_finished and unsqueezed._producer_name() == "getitem"
             and unsqueezed._producer_is_view()
-            and len(unsqueezed._inputs()) == 1
-            and unsqueezed._storage_is_contiguous()
-            and unsqueezed._storage_offset() == 0):
+            and len(unsqueezed._inputs()) == 1):
         src = _skip_clones(unsqueezed._input(0))
         s_shape = src.shape
-        if len(s_shape) == 4 and s_shape[0] == b and s_shape[1] == heads and s_shape[2] == length and s_shape[3] == dim:
-            return src, group
+        if (len(s_shape) == 4 and s_shape[0] == b and s_shape[1] == heads
+                and s_shape[2] == length and s_shape[3] == dim
+                and unsqueezed._storage_offset() == src._storage_offset()):
+            u_st = unsqueezed._storage_strides()
+            s_st = src._storage_strides()
+            if ((b <= 1 or u_st[0] == s_st[0])
+                    and (heads <= 1 or u_st[1] == s_st[1])
+                    and (length <= 1 or u_st[3] == s_st[2])
+                    and (dim <= 1 or u_st[4] == s_st[3])):
+                return src, group
     return unsqueezed.reshape((b, heads, length, dim)), group
 
 

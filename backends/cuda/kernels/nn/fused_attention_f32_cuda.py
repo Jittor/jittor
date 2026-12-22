@@ -184,7 +184,7 @@ template <int D, bool CAUSAL, int MASK, bool DROPOUT, int ROW_THREADS>
 __global__ void row_delta(const float* q, const float* k, const float* v,
         const float* dout, const float* normalizer, const double* approximate,
         double* delta, int lq, int lk, float scale, float recompute_inv,
-        Mask mask, Rows ql, Rows kl, Rows vl, Dropout dropout) {
+        Mask mask, Rows ql, Rows kl, Rows vl, Rows dol, Dropout dropout) {
     constexpr int rows_per_block = ROW_DELTA_THREADS / ROW_THREADS;
     const int row = blockIdx.x * rows_per_block + threadIdx.x / ROW_THREADS;
     if (row >= lq) return;
@@ -200,7 +200,7 @@ __global__ void row_delta(const float* q, const float* k, const float* v,
         return;
     }
     const RowPtr<const float> qb(q, ql, bh), kb(k, kl, bh), vb(v, vl, bh),
-        dob(dout, ql, bh);
+        dob(dout, dol, bh);
     const long long mask_base = MASK ? mask.base(bh) : 0;
     double weighted = 0., total = 0.;
     for (int col = tid; col < lk; col += ROW_THREADS) {
@@ -1767,7 +1767,7 @@ __global__ void __launch_bounds__(THREADS) backward(
         const float* __restrict__ normalizer, const DeltaT* __restrict__ delta,
         float* __restrict__ dq, float* __restrict__ dk, float* __restrict__ dv,
         int lq, int lk, float scale, mea::Mask mask, mea::Rows ql, mea::Rows kl,
-        mea::Rows vl, mea::Rows dkl, mea::Rows dvl, mea::Rows dol, mea::Dropout dropout) {
+        mea::Rows vl, mea::Rows dql, mea::Rows dkl, mea::Rows dvl, mea::Rows dol, mea::Dropout dropout) {
     constexpr int DPT = (D + 15) / 16;
     extern __shared__ float smem[];
     float* sk = smem;               // K^T [D][KP]
@@ -1782,7 +1782,7 @@ __global__ void __launch_bounds__(THREADS) backward(
     // The key and value gradients have layouts of their own: under grouped
     // heads each query head writes its share to a head of its own, and the
     // shares are summed after the kernel.
-    const mea::RowPtr<float> dqb(dq, ql, bh), dkb(dk, dkl, bh), dvb(dv, dvl, bh);
+    const mea::RowPtr<float> dqb(dq, dql, bh), dkb(dk, dkl, bh), dvb(dv, dvl, bh);
     const int tid = threadIdx.x;
     const long long mask_base = MASK ? mask.base(bh) : 0;
     for (int i = tid; i < BK * D; i += THREADS) {
@@ -2035,7 +2035,7 @@ __global__ void __launch_bounds__(BWD64_THREADS, 1) backward_d64(
         const float* __restrict__ normalizer, const DeltaT* __restrict__ delta,
         float* dq, float* dk, float* dv,
         int lq, int lk, float scale, mea::Mask mask, mea::Rows ql, mea::Rows kl,
-        mea::Rows vl, mea::Rows dkl, mea::Rows dvl, mea::Rows dol, mea::Dropout dropout) {
+        mea::Rows vl, mea::Rows dql, mea::Rows dkl, mea::Rows dvl, mea::Rows dol, mea::Dropout dropout) {
     constexpr int D4 = D / 4;
     extern __shared__ float smem[];
     float* sk = smem;                // K  [64][64], swizzled
@@ -2052,7 +2052,7 @@ __global__ void __launch_bounds__(BWD64_THREADS, 1) backward_d64(
     const int k0 = blockIdx.x * k_chunk;
     const mea::RowPtr<const float> qb(q, ql, bh), kb(k, kl, bh), vb(v, vl, bh),
         dob(dout, dol, bh);
-    const mea::RowPtr<float> dqb(dq, ql, bh), dkb(dk, dkl, bh), dvb(dv, dvl, bh);
+    const mea::RowPtr<float> dqb(dq, dql, bh), dkb(dk, dkl, bh), dvb(dv, dvl, bh);
     const int tid = threadIdx.x;
     const int ty = tid >> 4, tx = tid & 15;
     const long long mask_base = MASK ? mask.base(bh) : 0;
@@ -2491,7 +2491,7 @@ __global__ void __launch_bounds__(BWD32_THREADS, 2) backward_d64_r32(
         const float* __restrict__ normalizer, const DeltaT* __restrict__ delta,
         float* dq, float* dk, float* dv,
         int lq, int lk, float scale, mea::Mask mask, mea::Rows ql, mea::Rows kl,
-        mea::Rows vl, mea::Rows dkl, mea::Rows dvl, mea::Rows dol, mea::Dropout dropout) {
+        mea::Rows vl, mea::Rows dql, mea::Rows dkl, mea::Rows dvl, mea::Rows dol, mea::Dropout dropout) {
     constexpr int D4 = D / 4;
     extern __shared__ float smem[];
     float* sk = smem;                // K  [32][64], swiz64
@@ -2511,7 +2511,7 @@ __global__ void __launch_bounds__(BWD32_THREADS, 2) backward_d64_r32(
 
     const mea::RowPtr<const float> qb(q, ql, bh), kb(k, kl, bh), vb(v, vl, bh),
         dob(dout, dol, bh);
-    const mea::RowPtr<float> dqb(dq, ql, bh), dkb(dk, dkl, bh), dvb(dv, dvl, bh);
+    const mea::RowPtr<float> dqb(dq, dql, bh), dkb(dk, dkl, bh), dvb(dv, dvl, bh);
     const int tid = threadIdx.x;
     const int ty = tid >> 4, tx = tid & 15;
     const int wg = tid >> 6;
@@ -3109,12 +3109,15 @@ def _launch(kernel, grid, smem, args, threads):
     """
 
 
-def _row_delta_launch(d, call):
+def _row_delta_launch(d, call, strided=False):
     lq, lk = call.lengths()
     heads = f"in0->shape[0] * {call.heads_expr()}"
     kernel = f"mea::row_delta<{d}, {call.template()}"
+    rows_fn = _strided_rows_args if strided else _rows_args
+    dol_arg = rows_fn("in3", call.seq[0], call.heads_expr(), 1)
     args = (f"in0_p, in1_p, in2_p, in3_p, in4_p, in5_p, out0_p, {lq}, {lk}, "
-            f"{float(call.scale)!r}f, {_RECOMPUTE_INV_ABOVE!r}f, {call.args(6)}")
+            f"{float(call.scale)!r}f, {_RECOMPUTE_INV_ABOVE!r}f, "
+            f"{call.args(6, extra_rows=[dol_arg], strided=strided)}")
     return f"""
     if ({lk} <= mea::ROW_DELTA_THREADS) {{
         int blocks = ({lq} + mea::ROW_DELTA_WARPS - 1) / mea::ROW_DELTA_WARPS;
@@ -3156,7 +3159,7 @@ def _row_delta_fused_launch(d, call, dout_seq=None):
     """
 
 
-def _backward_launch(d, call, delta_type="double", dout_seq=None):
+def _backward_launch(d, call, delta_type="double", dout_seq=None, strided=False):
     lq_expr, lk_expr = call.lengths()
     heads = f"in0->shape[0] * {call.heads_expr()}"
     d_seq = call.seq[0] if dout_seq is None else dout_seq
@@ -3207,10 +3210,11 @@ def _backward_launch(d, call, delta_type="double", dout_seq=None):
         }}
     }}
     """
-    dol_arg = _rows_args("in3", d_seq, call.heads_expr(), 1)
+    rows_fn = _strided_rows_args if strided else _rows_args
+    dol_arg = rows_fn("in3", d_seq, call.heads_expr(), 1)
     args = (f"in0_p, in1_p, in2_p, in3_p, in4_p, in5_p, out0_p, out1_p, out2_p, "
             f"{lq_expr}, {lk_expr}, {float(call.scale)!r}f, "
-            f"{call.args(6, grads=True, extra_rows=[dol_arg])}")
+            f"{call.args(6, grads=True, extra_rows=[dol_arg], strided=strided)}")
     smem32 = _smem_register_backward(d)
     fallback = _launch(
         f"mea_bwd::backward<{d}, {call.template()}, {delta_type}>",
@@ -3260,7 +3264,7 @@ def _backward_launch(d, call, delta_type="double", dout_seq=None):
     """
 
 
-def _forward_launch(d, rpt, call, out_normalizer="out1_p"):
+def _forward_launch(d, rpt, call, out_normalizer="out1_p", strided=False):
     lq_expr, lk_expr = call.lengths()
     heads = f"in0->shape[0] * {call.heads_expr()}"
     if call.packed_qkv:
@@ -3270,7 +3274,7 @@ def _forward_launch(d, rpt, call, out_normalizer="out1_p"):
                 f"{_rows_args('out0', True, call.heads_expr(), 1)}")
     else:
         args = (f"in0_p, in1_p, in2_p, out0_p, {out_normalizer}, {lq_expr}, {lk_expr}, "
-                f"{float(call.scale)!r}f, {call.args(3)}, "
+                f"{float(call.scale)!r}f, {call.args(3, strided=strided)}, "
                 f"{_rows_args('out0', call.seq[0], call.heads_expr(), 1)}")
     if 32 <= d <= 64 and d % 4 == 0:
         return f"""
@@ -3460,7 +3464,7 @@ class _Call:
             biases = [self.mask[1]] if self.mask[0] else []
         return biases + ([self.seed] if self.seed is not None else [])
 
-    def args(self, first_extra, grads=False, extra_rows=()):
+    def args(self, first_extra, grads=False, extra_rows=(), strided=False):
         index = first_extra
         mask = _mask_args(self.mask, self.heads_expr(), index) if self.mask[0] \
             else _mask_args(self.mask, self.heads_expr(), 0)
@@ -3471,15 +3475,16 @@ class _Call:
             packed = _packed_qkv_rows_args("in0", heads)
             rows = [packed, packed, packed]
             if grads:
-                rows += [packed, packed]
+                rows += [packed, packed, packed]
         else:
-            rows = [_rows_args(f"in{i}", seq, heads, 1 if i == 0 else self.group)
+            rows_fn = _strided_rows_args if strided else _rows_args
+            rows = [rows_fn(f"in{i}", seq, heads, 1 if i == 0 else self.group)
                     for i, seq in enumerate(self.seq)]
             if grads:
-                # The key and value gradients: in their tensors' own layouts, or
-                # one dense head per query head to be summed afterwards.
+                # Output gradient buffers (out0/out1/out2) are always dense contiguous.
+                rows.append(_rows_args("out0", self.seq[0], heads, 1))
                 if self.group == 1:
-                    rows += rows[1:]
+                    rows += [_rows_args(f"out{i}", self.seq[i], heads, 1) for i in (1, 2)]
                 else:
                     rows += [_rows_args(f"out{i}", False, heads, 1) for i in (1, 2)]
         if extra_rows:
@@ -3521,6 +3526,21 @@ def _rows_args(t, seq, heads, group):
     return (f"mea::Rows{{(int){heads}, (long long){t}->shape[1] * {t}->shape[2] * "
             f"{t}->shape[3], (long long){t}->shape[2] * {t}->shape[3], "
             f"(long long){t}->shape[3], {group}}}")
+
+
+def _strided_rows_args(t, seq, heads, group):
+    """`mea::Rows` reading runtime storage strides of a 4D last-dim-contiguous tensor."""
+    if seq:
+        return (f"mea::Rows{{(int){heads}, "
+                f"{t}->shape[0] > 1 ? (long long){t}->storage_stride(0) : 0LL, "
+                f"{t}->shape[2] > 1 ? (long long){t}->storage_stride(2) : 0LL, "
+                f"{t}->shape[1] > 1 ? (long long){t}->storage_stride(1) : 0LL, "
+                f"{group}}}")
+    return (f"mea::Rows{{(int){heads}, "
+            f"{t}->shape[0] > 1 ? (long long){t}->storage_stride(0) : 0LL, "
+            f"{t}->shape[1] > 1 ? (long long){t}->storage_stride(1) : 0LL, "
+            f"{t}->shape[2] > 1 ? (long long){t}->storage_stride(2) : 0LL, "
+            f"{group}}}")
 
 
 def _packed_qkv_rows_args(t, heads):
@@ -3566,6 +3586,7 @@ def _dense_storage_layout(tensor):
     if (any(int(n) == 0 for n in tensor.shape)
             or strides[-1] != 1 or any(s < 0 for s in strides)):
         return None
+    _VIEW_PRODUCERS = ("getitem", "reshape", "transpose", "fuse_transpose")
     root = tensor
     seen = set()
     while not root._storage_is_contiguous():
@@ -3574,7 +3595,12 @@ def _dense_storage_layout(tensor):
         seen.add(id(root))
         parent = root._view_base_object()
         if not isinstance(parent, jt.Var):
-            return None
+            if root._producer_name() not in _VIEW_PRODUCERS:
+                return None
+            inputs = root._inputs()
+            if not inputs or not isinstance(inputs[0], jt.Var):
+                return None
+            parent = inputs[0]
         root = parent
     if (_jittor_dtype_name(root.dtype) != _jittor_dtype_name(tensor.dtype)
             or int(root.placement_backend) != int(tensor.placement_backend)):
@@ -3672,9 +3698,9 @@ def _native_vjp_programs(d, rpt, causal, mask_kind, mask_strides, seq, scale,
     # Only the presence of dropout enters source generation. The actual seed
     # remains a fresh tensor input of each forward and its backward.
     call.seed = True if seeded else None
-    forward = _forward_launch(d, rpt, call, "out1_p")
-    row = _row_delta_launch(d, call)
-    backward = _backward_launch(d, call, "double")
+    forward = _forward_launch(d, rpt, call, "out1_p", strided=True)
+    row = _row_delta_launch(d, call, strided=True)
+    backward = _backward_launch(d, call, "double", strided=True)
     return forward, row, backward
 
 

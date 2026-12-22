@@ -7,9 +7,11 @@ from functools import lru_cache
 
 import jittor as jt
 from jittor._runtime.core_api import _output_requires_grad, _stop_grad_outputs
-from jittor._runtime.dispatch import dispatch_context, native_rule, optional_kernel
+from jittor._runtime.dispatch import backend_op, dispatch_context, native_rule, optional_kernel
 
 from ._inference import cached_source
+
+_BACKEND_RMS_NORM = backend_op("rms_norm")
 
 
 _autocast_probe = None
@@ -811,6 +813,12 @@ def _rms_norm_cuda(x, gamma, epsilon=1e-6):
                     layout[0], gamma, epsilon, _rms_norm_source)
                 if result is not None:
                     return result._storage_permute(layout[1])
+            if (dtype in ("float32", "float16", "bfloat16")
+                    and _jittor_dtype_name(gamma.dtype) == dtype
+                    and _rms_norm_contract(x, gamma, epsilon) is not None):
+                out = _BACKEND_RMS_NORM(x, gamma, float(epsilon))
+                if out is not None:
+                    return out
     return _rms_norm_cuda_code(x, gamma, epsilon, round_before_weight=True)
 
 
@@ -973,13 +981,18 @@ def _evict_rms_norm_src(var_ptr, entry):
 
 def _tag_rms_norm_src(out, base, strides, offset, gamma, epsilon,
                       round_before_weight=False):
+    try:
+        base_ref = weakref.ref(base)
+        gamma_ref = weakref.ref(gamma)
+    except TypeError:
+        return out
     ptr = int(out.var_ptr)
     entry = (
         (ptr, out._saved_storage_version()),
-        weakref.ref(base),
+        base_ref,
         tuple(int(s) for s in strides),
         int(offset),
-        weakref.ref(gamma),
+        gamma_ref,
         (int(gamma.var_ptr), gamma._saved_storage_version()),
         float(epsilon),
         (int(base.var_ptr), base._saved_storage_version()),
@@ -988,8 +1001,11 @@ def _tag_rms_norm_src(out, base, strides, offset, gamma, epsilon,
     if len(_RMS_NORM_SRC) >= 256:
         _RMS_NORM_SRC.pop(next(iter(_RMS_NORM_SRC)), None)
     _RMS_NORM_SRC[ptr] = entry
-    weakref.finalize(out, _evict_rms_norm_src, ptr, entry)
-    out._jt_rms_norm_src = entry
+    try:
+        weakref.finalize(out, _evict_rms_norm_src, ptr, entry)
+        out._jt_rms_norm_src = entry
+    except TypeError:
+        _RMS_NORM_SRC.pop(ptr, None)
     return out
 
 
@@ -1492,10 +1508,26 @@ def _rms_norm_single_round_cuda(x, gamma, epsilon=1e-6):
                 return _emit_packed_rms_norm_view(
                     x, base, strides, offset, gamma, epsilon,
                     round_before_weight=False)
-            out = _rms_norm_cuda_code(x, gamma, epsilon, round_before_weight=False)
+            out = None
+            if (not x._storage_is_contiguous()
+                    and _physical_row_order(x) is None
+                    and _jittor_dtype_name(gamma.dtype) == dtype
+                    and _rms_norm_contract(x, gamma, epsilon) is not None):
+                out = _BACKEND_RMS_NORM(x, gamma, float(epsilon), False)
+            if out is None:
+                out = _rms_norm_cuda_code(x, gamma, epsilon, round_before_weight=False)
             if out is not None:
                 return _tag_rms_norm_src(out, base, strides, offset, gamma, epsilon)
             return None
+    if (not x._storage_is_contiguous()
+            and dtype in ("float32", "float16", "bfloat16")
+            and _jittor_dtype_name(gamma.dtype) == dtype
+            and _physical_row_order(x) is None
+            and dispatch_context(x, gamma).backend == "cuda"
+            and _rms_norm_contract(x, gamma, epsilon) is not None):
+        out = _BACKEND_RMS_NORM(x, gamma, float(epsilon), False)
+        if out is not None:
+            return out
     return _rms_norm_cuda_code(x, gamma, epsilon, round_before_weight=False)
 
 
