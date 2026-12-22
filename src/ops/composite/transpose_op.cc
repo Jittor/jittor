@@ -21,20 +21,13 @@ namespace jittor {
 DECLARE_RUNTIME_FLAG(bool, no_grad);
 static auto make_transpose = op_constructor<VarPtr, Var*, NanoVector>("transpose");
 
-DEFINE_FLAG(int, transpose_storage_view, 0,
+DEFINE_FLAG(int, transpose_storage_view, 1,
     "Return a permutation as a view of its input's allocation instead of a "
     "materialised copy: same storage, swapped strides, and a write through the "
-    "result reaches its base -- what torch returns. Off by default, and the "
-    "benchmark that decided that says why: which way is faster depends on what "
-    "consumes the transpose, and the two directions disagree. Feeding an "
-    "elementwise or convolution chain, the view wins by skipping a copy -- the "
-    "MiniMax-H3 video VAE decodes 1.24x faster with it on (1.581s -> 1.272s, "
-    "same picture to within the run-to-run fp16 spread). Feeding cuBLAS, the "
-    "dense copy wins, because a transposed operand that is a strided view is "
-    "not what the GEMM wants: 1576x768 @ 768x3072 goes from 594us to 702us, "
-    "18% slower, and 4096-cubed and 8192-cubed lose a few percent each. So "
-    "there is no single right default; turn it on for a model whose transposes "
-    "feed elementwise work, and measure.");
+    "result reaches its base -- matching torch semantics. Enabled by default "
+    "now that matmul, norm, softmax, attention, elementwise, reduce, broadcast, "
+    "and reindex consume eligible strided layouts zero-copy. Set to 0 to revert "
+    "to materialising dense transpose copies.");
 
 TransposeOp::TransposeOp(Var* x, NanoVector axes_) : x(x), axes(axes_) {
     const bool as_view = transpose_storage_view != 0;
