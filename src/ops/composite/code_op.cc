@@ -277,8 +277,6 @@ static bool parse_multi_grad_masks(
                    && it_in->second >= 0.0 && n_in <= 53)
             << "multi_grad_read_inputs_mask must be a non-negative integer bitmask";
         in_mask = static_cast<uint64>(it_in->second) & all_in;
-        USER_CHECK(in_mask == 0 || in_mask == all_in)
-            << "multi_grad_read_inputs_mask currently supports either 0 or all inputs";
         has_custom = true;
     }
     auto it_out = d.find("multi_grad_read_outputs_mask");
@@ -380,10 +378,16 @@ static uint64 compute_grad_slot_key(
 static string build_grad_alias_block(
     int n_in, int n_out, int out_index, uint64 in_mask, uint64 out_mask
 ) {
-    int kept_in = 0;
-    for (int i = 0; i < n_in; ++i)
-        if ((in_mask >> i) & 1ull) ++kept_in;
+    const uint64 all_in = full_mask_for_count(n_in);
     std::stringstream new_alias;
+    int kept_in = 0;
+    for (int i = 0; i < n_in; ++i) {
+        if (!((in_mask >> i) & 1ull)) continue;
+        if (in_mask != all_in) {
+            new_alias << "\n@alias(pin" << JK::dec3(i) << ",in" << JK::dec3(kept_in) << ")\n";
+        }
+        ++kept_in;
+    }
     new_alias << "\n@alias(dout,in" << JK::dec3(kept_in) << ")\n";
     int next_slot = kept_in + 1;
     for (int i = 0; i < n_out; ++i) {
@@ -577,6 +581,23 @@ void CodeOp::grads(Var** douts, VarPtr* dins) {
         cuda_tok = cuda_gsrc.size() ? &code_source_token(alias + cuda_header, cuda_gsrc) : nullptr;
     }
 
+    Var* inplace_pout0 = nullptr;
+    auto it_inplace = d.find("multi_grad_inplace_out0_from_pout");
+    if (it_inplace != d.end() && input_count >= 1) {
+        int p_idx = static_cast<int>(it_inplace->second);
+        if (p_idx >= 0 && p_idx < static_cast<int>(_outputs.size())
+                && ((out_mask >> p_idx) & 1ull)) {
+            Var* p = _outputs[p_idx];
+            if (p && !p->holder && p->_outputs.empty()
+                    && !p->share_src && !p->share_prev && !p->share_next
+                    && p->shape == _inputs[0]->shape
+                    && p->dtype() == _inputs[0]->dtype()
+                    && p->is_contiguous()) {
+                inplace_pout0 = p;
+            }
+        }
+    }
+
     vector<Var*> inputs;
     inputs.reserve(_inputs.size() + 1 + _outputs.size());
     for (size_t i = 0; i < _inputs.size(); ++i)
@@ -607,6 +628,7 @@ void CodeOp::grads(Var** douts, VarPtr* dins) {
         gradient_data.erase("multi_grad_input_count");
         gradient_data.erase("multi_grad_read_inputs_mask");
         gradient_data.erase("multi_grad_read_outputs_mask");
+        gradient_data.erase("multi_grad_inplace_out0_from_pout");
         gradient_data[code_backward_key] = 1;
     }
     CodeScalars grad_scalars = scalar_args;
@@ -634,6 +656,9 @@ void CodeOp::grads(Var** douts, VarPtr* dins) {
     CHECKop(outputs.size(),==,input_count);
     if (!outputs.empty() && outputs[0].ptr && outputs[0].ptr->input()) {
         static_cast<CodeOp*>(outputs[0].ptr->input())->is_code_backward = true;
+    }
+    if (inplace_pout0 && !outputs.empty() && outputs[0].ptr) {
+        outputs[0].ptr->share_with(inplace_pout0);
     }
     for (int i=0; i<(int)outputs.size(); i++)
         dins[i] = move(outputs[i]);
