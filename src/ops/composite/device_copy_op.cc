@@ -125,15 +125,13 @@ void DeviceCopyOp::run() {
         // The executor allocates outputs on the op's device before run(). A
         // host copy is the exception: replace that temporary device block
         // with the independently allocated host block after the D2H copy.
-        if (save_mem)
+        if (save_mem) {
             free_with_swap(y);
-        else
-            y->allocator->free(y->mem_ptr, y->size, y->allocation);
-        y->mem_ptr = host.ptr;
-        y->allocation = host.allocation;
-        y->allocator = host.allocator;
-        host.ptr = nullptr;
-        if (save_mem) registe_swap(y);
+            adopt_var_allocation(y, host);
+            registe_swap(y);
+        } else {
+            replace_var_allocation(y, host);
+        }
         return;
     }
     auto target = allocation_device(y->allocator);

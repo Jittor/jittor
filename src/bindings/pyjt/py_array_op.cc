@@ -68,20 +68,14 @@ VarHolder* reuse_np_array(PyObject* obj) {
     VarPtr vp(shape, dtype);
     if (vp->is_meta) return new VarHolder(std::move(vp));
     vp->finish_pending_liveness();
-    vp->mem_ptr = arr->data;
-
     Allocation allocation;
-    make_foreign_allocation(allocation, 
-        vp->mem_ptr, vp->size, 
-        [obj]() { 
-            Py_DECREF(obj); 
+    make_foreign_allocation(allocation,
+        arr->data, vp->size,
+        [obj]() {
+            Py_DECREF(obj);
         });
     Py_INCREF(obj);
-    vp->allocator = allocation.allocator;
-    vp->allocation = allocation.allocation;
-    allocation.ptr = nullptr;
-    allocation.allocator = nullptr;
-    allocation.allocation = 0;
+    adopt_var_allocation(vp.ptr, allocation);
 
     return new VarHolder(std::move(vp));
 }

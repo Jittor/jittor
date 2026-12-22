@@ -1000,10 +1000,12 @@ static void reuse_dying_inputs_of(FusedOp& fused,
             auto& in_info = fused.vars[in_idx];
             Var* v = in_info.var;
             if (in_info.type != 0 || !v->mem_ptr || v->allocator != allocator
+                    || v->borrowed_storage
                     || v->size != out->size || v->dsize() != out->dsize() || v->shape != out->shape
                     || v->storage_strides != out->storage_strides || v->storage_span_bytes() != v->size
                     || v->storage_offset_bytes || v->is_sharing()
                     || (v->share_next && !shares_only_with_its_tape_source(v))
+                    || (v->storage && v->storage->ref_count() != (v->share_next ? 2u : 1u))
                     || (best && v->id < best->id)
                     || scratch.is_taken(in_idx))
                 continue;
@@ -1017,11 +1019,18 @@ static void reuse_dying_inputs_of(FusedOp& fused,
                 best_idx = in_idx;
             }
         }
-        if (!best || !allocator->share_with(out->storage_span_bytes(), best->allocation, 0)) continue;
-        out->mem_ptr = best->mem_ptr;
-        out->allocation = best->allocation;
-        out->allocator = allocator;
-        out->storage_offset_bytes = 0;
+        if (!best) continue;
+        bool reused = false;
+        {
+            std::lock_guard<std::mutex> ring_guard(share_ring_mutex());
+            if (best->share_next) {
+                if (shares_only_with_its_tape_source(best))
+                    reused = bind_reused_storage_locked(out, best, 2u);
+            } else {
+                reused = bind_reused_storage_locked(out, best, 1u);
+            }
+        }
+        if (!reused) continue;
         scratch.mark_taken(best_idx);
         taken.push_back(best);
     }
@@ -1852,7 +1861,7 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
                     if (!v) continue;
                     if (!v->mem_ptr || !v->allocator || !v->allocator->is_cuda()
                             || v->allocator->device() != execution_device
-                            || v->shares_allocation_with(d.out) || v->mem_ptr == d.out->mem_ptr)
+                            || v->same_backing_storage(d.out) || v->mem_ptr == d.out->mem_ptr)
                         use_precompiled_in_plan = false;
                 }
             }
