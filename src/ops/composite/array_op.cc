@@ -174,10 +174,7 @@ void ArrayOp::run() {
     if (save_mem || (o->allocator && o->mem_ptr))
         free_var_mem(o);
 
-    o->mem_ptr = allocation.ptr;
-    allocation.ptr = nullptr;
-    o->allocator = allocation.allocator;
-    o->allocation = allocation.allocation;
+    adopt_var_allocation(o, allocation);
     if (save_mem) registe_swap(o);
 }
 

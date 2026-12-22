@@ -532,12 +532,7 @@ PyObject* try_acl_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
         Device dev{BackendId::Acl, dev_id};
         Allocator* alloc = get_allocator(dev, false);
         Allocation buf(alloc, vp->size);
-        vp->mem_ptr = buf.ptr;
-        vp->allocator = buf.allocator;
-        vp->allocation = buf.allocation;
-        buf.ptr = nullptr;
-        buf.allocator = nullptr;
-        buf.allocation = 0;
+        adopt_var_allocation(vp.ptr, buf);
         vp->placement = TensorPlacement(dev);
         vp->device_id = dev_id;
         vp->set_flag(VarFlags::_stop_fuse, 1);

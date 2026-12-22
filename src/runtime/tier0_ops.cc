@@ -1321,13 +1321,25 @@ struct TempVarGuard {
     void* saved_mem_ptr = nullptr;
     Allocator* saved_allocator = nullptr;
     size_t saved_allocation = 0;
+    VarStorage* saved_storage = nullptr;
+    size_t saved_storage_offset_bytes = 0;
+    int64 saved_storage_capacity_bytes = -1;
+    bool saved_borrowed_storage = false;
 
     TempVarGuard(Var* v, size_t bytes)
         : var(v),
           alloc(bytes ? runtime_executor().alloc_temp(bytes) : Allocation()),
           saved_mem_ptr(v->mem_ptr),
           saved_allocator(v->allocator),
-          saved_allocation(v->allocation) {
+          saved_allocation(v->allocation),
+          saved_storage(v->storage),
+          saved_storage_offset_bytes(v->storage_offset_bytes),
+          saved_storage_capacity_bytes(v->storage_capacity_bytes),
+          saved_borrowed_storage(v->borrowed_storage) {
+        var->borrowed_storage = true;
+        var->storage = nullptr;
+        var->storage_offset_bytes = 0;
+        var->storage_capacity_bytes = static_cast<int64>(alloc.size);
         var->mem_ptr = alloc.ptr;
         var->allocator = alloc.allocator;
         var->allocation = alloc.allocation;
@@ -1338,7 +1350,11 @@ struct TempVarGuard {
           alloc(std::move(other.alloc)),
           saved_mem_ptr(other.saved_mem_ptr),
           saved_allocator(other.saved_allocator),
-          saved_allocation(other.saved_allocation) {
+          saved_allocation(other.saved_allocation),
+          saved_storage(other.saved_storage),
+          saved_storage_offset_bytes(other.saved_storage_offset_bytes),
+          saved_storage_capacity_bytes(other.saved_storage_capacity_bytes),
+          saved_borrowed_storage(other.saved_borrowed_storage) {
         other.var = nullptr;
     }
 
@@ -1350,6 +1366,10 @@ struct TempVarGuard {
             var->mem_ptr = saved_mem_ptr;
             var->allocator = saved_allocator;
             var->allocation = saved_allocation;
+            var->storage = saved_storage;
+            var->storage_offset_bytes = saved_storage_offset_bytes;
+            var->storage_capacity_bytes = saved_storage_capacity_bytes;
+            var->borrowed_storage = saved_borrowed_storage;
         }
     }
 };

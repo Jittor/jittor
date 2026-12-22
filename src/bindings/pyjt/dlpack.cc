@@ -168,31 +168,17 @@ static DLDevice var_to_dldevice(VarHolder* v) {
 
 struct JittorDLManagerCtx {
     VarPtr vp;                    // keeps the underlying Var alive
-    Allocator* pinned_alloc = nullptr;
-    void* pinned_ptr = nullptr;
-    size_t pinned_span = 0;
-    size_t pinned_token = 0;
+    VarStoragePtr pinned_storage; // pins the exact exported physical backing
     std::vector<int64_t> shape;   // DLTensor.shape points into this
     std::vector<int64_t> strides; // DLTensor.strides, empty for row-major
     JittorDLManagerCtx(Var* v) : vp(v) {
-        // Pin the exported backing allocation itself when shareable so migrating
-        // the original Var later cannot free/reuse bytes while a DLPack consumer
-        // still points at them.
-        if (v && v->mem_ptr && v->allocator && v->allocator->can_share()) {
-            size_t span = v->storage_span_bytes();
-            if (v->allocator->share_with(span, v->allocation)) {
-                pinned_alloc = v->allocator;
-                pinned_ptr = v->mem_ptr;
-                pinned_span = span;
-                pinned_token = v->allocation;
-            }
+        // Pin the exported backing VarStorage itself so migrating the original
+        // Var later cannot free/reuse bytes while a DLPack consumer points at them.
+        if (v && v->mem_ptr && v->allocator) {
+            pinned_storage = pin_var_storage(v);
         }
     }
-    ~JittorDLManagerCtx() {
-        if (pinned_alloc) {
-            pinned_alloc->free(pinned_ptr, pinned_span, pinned_token);
-        }
-    }
+    ~JittorDLManagerCtx() = default;
 };
 
 static void jittor_dlpack_deleter(DLManagedTensor* self) {
@@ -250,14 +236,11 @@ static VarPtr make_materialized_copy(Var* var) {
     Allocation a(alloc, var->size);
     if (var->size)
         backend_copy(a.ptr, dev, var->mem_ptr, dev, var->size, true);
-    vp->mem_ptr = a.ptr;
-    vp->allocator = a.allocator;
-    vp->allocation = a.allocation;
+    adopt_var_allocation(vp.ptr, a);
     vp->placement = dev.backend == BackendId::Cpu
         ? TensorPlacement({BackendId::Cpu, 0})
         : TensorPlacement({dev.backend, dev.index});
     vp->device_id = dev.backend == BackendId::Cpu ? -1 : dev.index;
-    a.ptr = nullptr;
     return vp;
 }
 
@@ -847,12 +830,7 @@ VarHolder* from_dlpack_capsule(PyObject* capsule, PyObject* flat_len, int64 elem
             if (!producer_ordered)
                 backend_synchronize(Device{accelerator_backend_id(), target_device_id});
         }
-        vp->mem_ptr = allocation.ptr;
-        vp->allocator = allocation.allocator;
-        vp->allocation = allocation.allocation;
-        allocation.ptr = nullptr;
-        allocation.allocator = nullptr;
-        allocation.allocation = 0;
+        adopt_var_allocation(vp.ptr, allocation);
 
         if (target_device_id >= 0) {
             // Explicit placement (mirrors device_copy_op.cc's explicit-backend

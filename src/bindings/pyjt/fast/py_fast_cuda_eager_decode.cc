@@ -1471,16 +1471,12 @@ static bool resolve_cuda_readable_src(
 #if (defined(IS_CUDA) && !defined(IS_COREX)) || defined(IS_ACL)
 struct ReadyHostSrc {
     const void* ptr = nullptr;
-    void* base_ptr = nullptr;
-    Allocator* alloc = nullptr;
-    size_t allocation = 0;
-    size_t alloc_size = 0;
-    size_t alloc_offset = 0;
+    Var* owner_var = nullptr;
     NanoString dtype;
 };
 
 struct InflightH2DEntry {
-    Allocation host_src;
+    VarStoragePtr host_storage;
     BackendEvent done{};
     int dev_id = 0;
 };
@@ -1488,20 +1484,18 @@ struct InflightH2DEntry {
 static std::mutex h2d_inflight_mutex;
 static std::list<InflightH2DEntry> h2d_inflight;
 static vector<vector<BackendEvent>> h2d_event_pool;
-static vector<Allocation> h2d_retained_uncertain_allocs;
+static vector<VarStoragePtr> h2d_retained_uncertain_storages;
 static std::once_flag h2d_hooks_once;
 
-static void retain_uncertain_h2d_alloc(Allocation&& alloc) noexcept {
-    if (!alloc.ptr) return;
+static void retain_uncertain_h2d_storage(VarStoragePtr&& storage) noexcept {
+    if (!storage) return;
     try {
         std::lock_guard<std::mutex> lock(h2d_inflight_mutex);
-        h2d_retained_uncertain_allocs.push_back(std::move(alloc));
+        h2d_retained_uncertain_storages.push_back(std::move(storage));
     } catch (...) {
-        // Keep the host allocation unrecycled if retention storage cannot grow
+        // Keep the host storage unrecycled if retention storage cannot grow
         // while an asynchronous transfer's completion state is uncertain.
-        alloc.ptr = nullptr;
-        alloc.allocator = nullptr;
-        alloc.allocation = 0;
+        (void)storage.release_raw();
     }
 }
 
@@ -1509,7 +1503,7 @@ static void drain_h2d_inflight(bool wait_all, bool ignore_errors = false) {
     const auto& ops = backend_ops(BackendId::Cuda);
     std::list<InflightH2DEntry> finished;
     vector<BackendEvent> to_destroy;
-    vector<Allocation> shutdown_retained;
+    vector<VarStoragePtr> shutdown_retained;
     if (wait_all) {
         std::list<InflightH2DEntry> all_entries;
         {
@@ -1521,7 +1515,7 @@ static void drain_h2d_inflight(bool wait_all, bool ignore_errors = false) {
             }
             h2d_event_pool.clear();
             if (ignore_errors) {
-                shutdown_retained.swap(h2d_retained_uncertain_allocs);
+                shutdown_retained.swap(h2d_retained_uncertain_storages);
             }
         }
         for (auto it = all_entries.begin(); it != all_entries.end(); ++it) {
@@ -1539,7 +1533,7 @@ static void drain_h2d_inflight(bool wait_all, bool ignore_errors = false) {
                         // Retain all remaining unsynchronized buffers so host memory
                         // is not recycled while DMA completion is uncertain.
                         for (auto rem = it; rem != all_entries.end(); ++rem) {
-                            retain_uncertain_h2d_alloc(std::move(rem->host_src));
+                            retain_uncertain_h2d_storage(std::move(rem->host_storage));
                             if (ops.event_destroy) {
                                 try {
                                     ops.event_destroy(rem->done);
@@ -1575,7 +1569,7 @@ static void drain_h2d_inflight(bool wait_all, bool ignore_errors = false) {
             finished.splice(finished.end(), h2d_inflight, h2d_inflight.begin());
         }
     }
-    // Release Allocations and destroy events OUTSIDE h2d_inflight_mutex to avoid
+    // Release VarStorages and destroy events OUTSIDE h2d_inflight_mutex to avoid
     // any lock-order inversion with SFRLAllocator::mutex -> gc_all().
     finished.clear();
     if (ops.event_destroy) {
@@ -1623,7 +1617,7 @@ struct PreparedH2DHold {
 };
 
 static bool prepare_h2d_inflight(Device dev, const ReadyHostSrc& hsrc, PreparedH2DHold& out) {
-    if (!hsrc.alloc || !hsrc.alloc->can_share() || !hsrc.base_ptr || hsrc.alloc_size == 0)
+    if (!hsrc.owner_var || !hsrc.ptr)
         return false;
     const auto& ops = backend_ops(BackendId::Cuda);
     if (!ops.event_create || !ops.event_record || !ops.event_query
@@ -1650,8 +1644,8 @@ static bool prepare_h2d_inflight(Device dev, const ReadyHostSrc& hsrc, PreparedH
             try {
                 ops.event_synchronize(oldest.front().done);
             } catch (...) {
-                // Retain the host allocation when wait status is uncertain.
-                retain_uncertain_h2d_alloc(std::move(oldest.front().host_src));
+                // Retain the host storage when wait status is uncertain.
+                retain_uncertain_h2d_storage(std::move(oldest.front().host_storage));
                 if (ops.event_destroy) {
                     try {
                         ops.event_destroy(oldest.front().done);
@@ -1668,13 +1662,13 @@ static bool prepare_h2d_inflight(Device dev, const ReadyHostSrc& hsrc, PreparedH
             } else if (ops.event_destroy) {
                 ops.event_destroy(oldest.front().done);
             }
-            // oldest.front().host_src frees here outside mutex.
+            // oldest.front().host_storage frees here outside mutex.
         }
     }
 
-    if (!hsrc.alloc->share_with(hsrc.alloc_size, hsrc.allocation, hsrc.alloc_offset))
+    VarStoragePtr held = pin_var_storage(hsrc.owner_var);
+    if (!held)
         return false;
-    Allocation held(hsrc.base_ptr, hsrc.allocation, hsrc.alloc_size, hsrc.alloc);
 
     BackendEvent evt{};
     bool got_pooled = false;
@@ -1739,13 +1733,8 @@ static bool resolve_host_readable_src(
     if (sv->mem_ptr && sv->is_finished()) {
         if (!sv->allocator || sv->allocator->is_cuda() || !sv->is_contiguous())
             return false;
-        size_t span = static_cast<size_t>(sv->storage_span_bytes());
         out.ptr = sv->mem_ptr;
-        out.base_ptr = sv->mem_ptr;
-        out.alloc = sv->allocator;
-        out.allocation = sv->allocation;
-        out.alloc_size = span;
-        out.alloc_offset = span == 0 ? 0 : sv->storage_offset_bytes;
+        out.owner_var = sv;
         out.dtype = sv->dtype();
         return true;
     }
@@ -1773,13 +1762,8 @@ static bool resolve_host_readable_src(
                     && sv->share_offset >= 0
                     && static_cast<size_t>(sv->share_offset) + static_cast<size_t>(sv->size)
                         <= static_cast<size_t>(base->size)) {
-                size_t span = static_cast<size_t>(base->storage_span_bytes());
                 out.ptr = static_cast<const char*>(base->mem_ptr) + sv->share_offset;
-                out.base_ptr = base->mem_ptr;
-                out.alloc = base->allocator;
-                out.allocation = base->allocation;
-                out.alloc_size = span;
-                out.alloc_offset = span == 0 ? 0 : base->storage_offset_bytes;
+                out.owner_var = base;
                 out.dtype = sv->dtype();
                 return true;
             }
@@ -2002,7 +1986,7 @@ bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj, bool non_blocking
                         backend_ops(accel_backend).stream_synchronize(target_stream);
                     } catch (...) {
                         if (!hold.node.empty()) {
-                            retain_uncertain_h2d_alloc(std::move(hold.node.front().host_src));
+                            retain_uncertain_h2d_storage(std::move(hold.node.front().host_storage));
                         }
                     }
                     throw;
@@ -2234,13 +2218,7 @@ static VarPtr alloc_pinned_host_var_impl(
     const int64 span_bytes = vp->storage_span_bytes();
     if (span_bytes > 0) {
         Allocation buf(alloc, static_cast<size_t>(span_bytes));
-        vp->mem_ptr = buf.ptr;
-        vp->allocator = buf.allocator;
-        vp->allocation = buf.allocation;
-        vp->storage_capacity_bytes = span_bytes;
-        buf.ptr = nullptr;
-        buf.allocator = nullptr;
-        buf.allocation = 0;
+        adopt_var_allocation(vp.ptr, buf);
     }
     vp->placement = TensorPlacement(Device{BackendId::Cpu, 0});
     vp->device_id = 0;

@@ -1737,6 +1737,8 @@ include src/core/var_holder.cc
 include src/core/var_holder.h
 include src/core/var_slices.cc
 include src/core/var_slices.h
+include src/core/var_storage.cc
+include src/core/var_storage.h
 include src/debug/nan_checker.cc
 include src/debug/nan_checker.h
 include src/mem/allocator.cc
@@ -2008,6 +2010,7 @@ include src/tests/test_release_forward_liveness.cc
 include src/tests/test_setitem_op.cc
 include src/tests/test_sfrl_allocator.cc
 include src/tests/test_str_utils.cc
+include src/tests/test_var_storage.cc
 include src/third_party/miniz.cc
 include src/third_party/miniz.h
 include src/type/common_op_type.cc

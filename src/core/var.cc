@@ -170,22 +170,225 @@ void share_group_unlink_locked(Var* v) {
     }
 }
 
-void free_var(Var* v) {
-    if (PREDICT_BRANCH_NOT_TAKEN((bool)_var_free_hook)) _var_free_hook(v);
-    Var::number_of_lived_vars.fetch_sub(1, std::memory_order_relaxed);
-    if (PREDICT_BRANCH_NOT_TAKEN(atomic_load_acquire_ptr(&v->share_next) != nullptr))
-        share_group_unlink(v);
-    if (save_mem)
-        free_with_swap(v);
-    else
-    if (v->mem_ptr != nullptr) {
-        auto mem_ptr = v->mem_ptr;
-        auto allocation = v->allocation;
-        auto allocator = v->allocator;
+static inline bool checked_add_i64(int64 a, int64 b, int64& out) noexcept {
+    if (b > 0 && a > std::numeric_limits<int64>::max() - b) return false;
+    if (b < 0 && a < std::numeric_limits<int64>::min() - b) return false;
+    out = a + b;
+    return true;
+}
+
+static inline bool checked_mul_nonneg_i64(int64 a, int64 b, int64& out) noexcept {
+    if (a < 0 || b < 0) return false;
+    if (a == 0 || b == 0) {
+        out = 0;
+        return true;
+    }
+    if (a > std::numeric_limits<int64>::max() / b) return false;
+    out = a * b;
+    return true;
+}
+
+// Exact byte size to pass to `allocator->free(...)` for an unpromoted singleton.
+// Materialized singletons record their original requested `alloc.size` in
+// `storage_capacity_bytes` so dynamic shape shrinks (e.g. WhereOp/CandidateOp)
+// never release a smaller span than was allocated.
+static inline size_t singleton_release_span_bytes(const Var* v) noexcept {
+    if (v->storage_capacity_bytes >= 0)
+        return static_cast<size_t>(v->storage_capacity_bytes);
+    int64 span = v->storage_span_bytes();
+    return span > 0 ? static_cast<size_t>(span) : 0;
+}
+
+void adopt_var_allocation(Var* v, Allocation& alloc) {
+    CHECK(v);
+    ASSERT(!v->borrowed_storage) << "Cannot adopt allocation into borrowed scratch var" << v;
+    ASSERT(!v->storage && !v->share_next)
+        << "adopt_var_allocation requires an unpromoted, unlinked singleton var" << v;
+    ASSERT(alloc.size <= static_cast<size_t>(std::numeric_limits<int64>::max()))
+        << "Allocation size exceeds int64 capacity limit:" << alloc.size;
+    const bool async_inflight = async_exec_inflight.load(std::memory_order_acquire) != 0;
+    auto commit = [&]() {
+        v->storage_offset_bytes = 0;
+        v->storage_capacity_bytes = static_cast<int64>(alloc.size);
+        v->allocation = alloc.allocation;
+        v->allocator = alloc.allocator;
+        atomic_store_release_ptr(&v->storage, static_cast<VarStorage*>(nullptr));
+        atomic_store_release_ptr(&v->share_src, static_cast<Var*>(nullptr));
+        v->share_offset = 0;
+        v->mem_ptr = alloc.ptr;
+    };
+    if (PREDICT_BRANCH_NOT_TAKEN(async_inflight)) {
+        std::lock_guard<std::mutex> guard(share_ring_mutex());
+        commit();
+    } else {
+        commit();
+    }
+    alloc.ptr = nullptr;
+    alloc.allocator = nullptr;
+    alloc.allocation = 0;
+    alloc.size = 0;
+}
+
+DetachedVarStorage detach_var_storage_locked(Var* v) {
+    if (!v) return {};
+    ASSERT(!v->borrowed_storage) << "Cannot detach borrowed scratch storage" << v;
+    if (PREDICT_BRANCH_NOT_TAKEN(v->share_next != nullptr))
+        share_group_unlink_locked(v);
+    atomic_store_release_ptr(&v->share_src, static_cast<Var*>(nullptr));
+    v->share_offset = 0;
+    if (VarStorage* s = v->storage) {
+        atomic_store_release_ptr(&v->storage, static_cast<VarStorage*>(nullptr));
         v->mem_ptr = nullptr;
         v->allocator = nullptr;
         v->allocation = 0;
-        allocator->free(mem_ptr, v->storage_span_bytes(), allocation);
+        v->storage_offset_bytes = 0;
+        v->storage_capacity_bytes = -1;
+        return DetachedVarStorage::from_storage(s, 1);
+    }
+    void* ptr = v->mem_ptr;
+    Allocator* alloc = v->allocator;
+    size_t token = v->allocation;
+    size_t span_bytes = (ptr && alloc) ? singleton_release_span_bytes(v) : 0;
+    v->mem_ptr = nullptr;
+    v->allocator = nullptr;
+    v->allocation = 0;
+    v->storage_offset_bytes = 0;
+    v->storage_capacity_bytes = -1;
+    if (ptr != nullptr && alloc != nullptr)
+        return DetachedVarStorage::from_singleton(alloc, ptr, span_bytes, token);
+    return {};
+}
+
+void replace_var_allocation(Var* v, Allocation& fresh) {
+    CHECK(v);
+    ASSERT(!v->borrowed_storage) << "Cannot replace storage of borrowed scratch var" << v;
+    ASSERT(fresh.size <= static_cast<size_t>(std::numeric_limits<int64>::max()))
+        << "Allocation size exceeds int64 capacity limit:" << fresh.size;
+    // Declare detached BEFORE the ring lock so release executes AFTER unlocking.
+    DetachedVarStorage detached;
+    {
+        std::lock_guard<std::mutex> guard(share_ring_mutex());
+        detached = detach_var_storage_locked(v);
+        v->storage_offset_bytes = 0;
+        v->storage_capacity_bytes = static_cast<int64>(fresh.size);
+        v->allocation = fresh.allocation;
+        v->allocator = fresh.allocator;
+        v->mem_ptr = fresh.ptr;
+    }
+    fresh.ptr = nullptr;
+    fresh.allocator = nullptr;
+    fresh.allocation = 0;
+    fresh.size = 0;
+}
+
+VarStorage* ensure_var_storage_locked(Var* v) {
+    if (!v || v->is_meta || v->borrowed_storage || !v->mem_ptr || !v->allocator)
+        return nullptr;
+    if (v->storage)
+        return v->storage;
+    // A materialized var in a synthetic manual ring without VarStorage cannot
+    // safely promote a single member in isolation.
+    if (PREDICT_BRANCH_NOT_TAKEN(v->share_next != nullptr))
+        return nullptr;
+    const int64 span = v->storage_span_bytes();
+    if (span < 0)
+        return nullptr;
+    void* base = v->mem_ptr;
+    if (PREDICT_BRANCH_NOT_TAKEN(v->storage_offset_bytes != 0)) {
+        if (span > 0)
+            base = static_cast<char*>(v->mem_ptr) - v->storage_offset_bytes;
+    }
+    const size_t alloc_span = singleton_release_span_bytes(v);
+    int64 cap = v->storage_capacity_bytes;
+    if (cap < 0) {
+        if (v->storage_offset_bytes > static_cast<size_t>(std::numeric_limits<int64>::max()))
+            return nullptr;
+        int64 off = static_cast<int64>(v->storage_offset_bytes);
+        if (!checked_add_i64(off, span, cap))
+            return nullptr;
+    }
+    if (cap < 0)
+        return nullptr;
+    VarStorage* s = VarStorage::create(
+        v->allocator, base, v->allocation, alloc_span, cap);
+    atomic_store_release_ptr(&v->storage, s);
+    v->storage_capacity_bytes = cap;
+    return s;
+}
+
+VarStoragePtr pin_var_storage(Var* v) {
+    if (!v || v->is_meta) return {};
+    std::lock_guard<std::mutex> guard(share_ring_mutex());
+    VarStorage* s = ensure_var_storage_locked(v);
+    if (!s) return {};
+    return VarStoragePtr::retain(s);
+}
+
+bool bind_reused_storage_locked(
+        Var* out, Var* dying_source, uint32_t expected_owners) {
+    if (!out || !dying_source || out == dying_source) return false;
+    if (out->is_meta || dying_source->is_meta) return false;
+    if (out->mem_ptr || out->allocator || out->storage || out->borrowed_storage)
+        return false;
+    if (!dying_source->mem_ptr || !dying_source->allocator || dying_source->borrowed_storage)
+        return false;
+    if (dying_source->storage_offset_bytes != 0)
+        return false;
+    const int64 out_span = out->storage_span_bytes();
+    if (out_span < 0)
+        return false;
+    VarStorage* s = ensure_var_storage_locked(dying_source);
+    if (!s)
+        return false;
+    // Refuse overwrite whenever an external consumer (.data, DLPack, async copy,
+    // FetchOp) or another owner pins this backing storage.
+    if (s->ref_count() != expected_owners)
+        return false;
+    if (s->capacity_bytes < out_span)
+        return false;
+    s->retain();
+    out->storage_offset_bytes = 0;
+    out->storage_capacity_bytes = s->capacity_bytes;
+    out->allocation = s->allocation;
+    out->allocator = s->allocator;
+    atomic_store_release_ptr(&out->storage, s);
+    atomic_store_release_ptr(&out->share_src, static_cast<Var*>(nullptr));
+    out->share_offset = 0;
+    out->mem_ptr = s->base_ptr;
+    return true;
+}
+
+void free_var(Var* v) {
+    if (PREDICT_BRANCH_NOT_TAKEN((bool)_var_free_hook)) _var_free_hook(v);
+    Var::number_of_lived_vars.fetch_sub(1, std::memory_order_relaxed);
+    if (save_mem) {
+        free_with_swap(v);
+        return;
+    }
+    const bool needs_ring_lock =
+        async_exec_inflight.load(std::memory_order_acquire) != 0
+        || atomic_load_acquire_ptr(&v->share_next) != nullptr
+        || atomic_load_acquire_ptr(&v->storage) != nullptr;
+    if (PREDICT_BRANCH_NOT_TAKEN(needs_ring_lock)) {
+        DetachedVarStorage detached;
+        {
+            std::lock_guard<std::mutex> guard(share_ring_mutex());
+            detached = detach_var_storage_locked(v);
+        }
+        return;
+    }
+    if (v->mem_ptr != nullptr && v->allocator != nullptr) {
+        ASSERT(!v->borrowed_storage) << "Cannot free var while borrowed scratch is active" << v;
+        auto mem_ptr = v->mem_ptr;
+        auto allocation = v->allocation;
+        auto allocator = v->allocator;
+        auto span_bytes = singleton_release_span_bytes(v);
+        v->mem_ptr = nullptr;
+        v->allocator = nullptr;
+        v->allocation = 0;
+        v->storage_offset_bytes = 0;
+        v->storage_capacity_bytes = -1;
+        allocator->free(mem_ptr, span_bytes, allocation);
     }
 }
 
@@ -195,18 +398,34 @@ void free_var_mem(Var* v) {
     // was running", and the only place that can answer is here.
     if (PREDICT_BRANCH_NOT_TAKEN(batch_released_vars != nullptr))
         batch_released_vars->push_back(v);
-    if (PREDICT_BRANCH_NOT_TAKEN(atomic_load_acquire_ptr(&v->share_next) != nullptr))
-        share_group_unlink(v);
-    if (save_mem)
+    if (save_mem) {
         free_with_swap(v);
-    else {
+        return;
+    }
+    const bool needs_ring_lock =
+        async_exec_inflight.load(std::memory_order_acquire) != 0
+        || atomic_load_acquire_ptr(&v->share_next) != nullptr
+        || atomic_load_acquire_ptr(&v->storage) != nullptr;
+    if (PREDICT_BRANCH_NOT_TAKEN(needs_ring_lock)) {
+        DetachedVarStorage detached;
+        {
+            std::lock_guard<std::mutex> guard(share_ring_mutex());
+            detached = detach_var_storage_locked(v);
+        }
+        return;
+    }
+    if (v->mem_ptr != nullptr && v->allocator != nullptr) {
+        ASSERT(!v->borrowed_storage) << "Cannot free var storage while borrowed scratch is active" << v;
         auto mem_ptr = v->mem_ptr;
         auto allocation = v->allocation;
         auto allocator = v->allocator;
+        auto span_bytes = singleton_release_span_bytes(v);
         v->mem_ptr = nullptr;
         v->allocator = nullptr;
         v->allocation = 0;
-        allocator->free(mem_ptr, v->storage_span_bytes(), allocation);
+        v->storage_offset_bytes = 0;
+        v->storage_capacity_bytes = -1;
+        allocator->free(mem_ptr, span_bytes, allocation);
     }
 }
 
@@ -328,9 +547,20 @@ int64 Var::storage_stride(uint axis) const {
 int64 Var::storage_span_bytes() const {
     if (!storage_strides.size() || !num) return size;
     int64 span = 1;
-    for (uint i=0; i<shape.size(); ++i)
-        span += (std::abs(shape[i])-1) * storage_strides[i];
-    return span * dsize();
+    for (uint i = 0; i < shape.size(); ++i) {
+        int64 dim = shape[i];
+        if (dim == std::numeric_limits<int64>::min()) return -1;
+        int64 extent = std::abs(dim);
+        if (extent == 0) return 0;
+        int64 term = 0;
+        if (!checked_mul_nonneg_i64(extent - 1, storage_strides[i], term)
+                || !checked_add_i64(span, term, span))
+            return -1;
+    }
+    int64 bytes = 0;
+    if (!checked_mul_nonneg_i64(span, static_cast<int64>(dsize()), bytes))
+        return -1;
+    return bytes;
 }
 
 bool Var::is_contiguous() const {
@@ -398,8 +628,10 @@ void Var::share_with(Var* x, int64 offset) {
     std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
     if (async_exec_inflight.load(std::memory_order_acquire) != 0)
         ring_lock.lock();
-    int64 new_offset = static_cast<int64>(x->storage_offset_bytes) + offset;
-    CHECK(new_offset >= 0) << "share_with negative storage offset" << new_offset;
+    int64 new_offset = 0;
+    CHECK(x->storage_offset_bytes <= static_cast<size_t>(std::numeric_limits<int64>::max())
+          && checked_add_i64(static_cast<int64>(x->storage_offset_bytes), offset, new_offset)
+          && new_offset >= 0) << "share_with invalid storage offset" << offset;
     set_storage_version(x->storage_version_token());
     if (x->flag(VarFlags::_capture_dynamic_input))
         set_flag(VarFlags::_capture_dynamic_input, 1);
@@ -431,7 +663,27 @@ bool Var::shares_allocation_with(const Var* other) const {
     std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
     if (async_exec_inflight.load(std::memory_order_acquire) != 0)
         ring_lock.lock();
-    if (!share_next) return false;
+    if (!share_next || !other->share_next) return false;
+    if (storage && other->storage) return storage == other->storage;
+    if (storage || other->storage) return false;
+    // Legacy ring-walk fallback only for synthetic unpromoted rings (storage == nullptr).
+    auto* member = share_next;
+    while (member != this) {
+        if (member == other) return true;
+        member = member->share_next;
+    }
+    return false;
+}
+
+bool Var::same_backing_storage(const Var* other) const {
+    CHECK_EXIST;
+    if (!other || other == this) return false;
+    std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
+    if (async_exec_inflight.load(std::memory_order_acquire) != 0)
+        ring_lock.lock();
+    if (storage && other->storage) return storage == other->storage;
+    if (storage || other->storage) return false;
+    if (!share_next || !other->share_next) return false;
     auto* member = share_next;
     while (member != this) {
         if (member == other) return true;
@@ -447,79 +699,63 @@ bool materialize_shared_storage_alias(
     CHECK_NODE_EXIST(view);
     CHECK_NODE_EXIST(source);
     if (view->is_meta || source->is_meta) return false;
-    if (view->mem_ptr || view->allocator) return false;
     const int64 span_i64 = view->storage_span_bytes();
     if (span_i64 < 0) return false;
-    const size_t span = static_cast<size_t>(span_i64);
-    const bool empty_view = (span == 0);
-    const bool async_inflight = async_exec_inflight.load(std::memory_order_acquire) != 0;
+    const bool empty_view = (span_i64 == 0);
 
-    size_t x_storage_offset = 0;
-    int64 abs_offset = 0;
-    Allocator* x_alloc = nullptr;
-    size_t x_allocation = 0;
-    void* x_mem_ptr = nullptr;
-    int64 x_storage_cap = -1;
-    int64 x_span = 0;
-    int64 x_num = 0;
-    {
-        std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
-        if (async_inflight) ring_lock.lock();
-        x_storage_offset = source->storage_offset_bytes;
-        abs_offset = static_cast<int64>(x_storage_offset) + rel_offset_bytes;
-        x_alloc = source->allocator;
-        x_allocation = source->allocation;
-        x_mem_ptr = source->mem_ptr;
-        x_storage_cap = source->storage_capacity_bytes;
-        x_span = source->storage_span_bytes();
-        x_num = source->num;
-    }
-    if (abs_offset < 0 || !x_alloc || !x_mem_ptr)
-        return false;
-    const size_t share_check_offset = empty_view ? 0 : static_cast<size_t>(abs_offset);
-    if (!x_alloc->share_with(span, x_allocation, share_check_offset))
-        return false;
-
-    char* base_ptr = x_span == 0
-        ? static_cast<char*>(x_mem_ptr)
-        : static_cast<char*>(x_mem_ptr) - x_storage_offset;
-    void* new_ptr = empty_view ? base_ptr : base_ptr + abs_offset;
-
-    int64 src_cap = x_storage_cap;
-    if (src_cap < 0 && x_num >= 0) {
-        int64 off = static_cast<int64>(x_storage_offset);
-        if (x_span > 0 && off >= 0 && off <= std::numeric_limits<int64>::max() - x_span)
-            src_cap = off + x_span;
-    }
-
+    // Prepare mutation version token outside `share_ring_mutex()` to preserve
+    // lock ordering; install on `view` only after atomic bind commits.
+    StorageVersionPtr src_ver;
     if (share_version) {
         auto cur_ver = view->peek_storage_version();
-        auto src_ver = source->peek_storage_version();
-        if (!cur_ver || cur_ver != src_ver)
-            view->set_storage_version(source->storage_version_token());
-    }
-    if (inherit_placement) {
-        view->placement = source->placement;
-        view->device_id = source->device_id;
-        view->set_flag(VarFlags::_host_resident, source->flag(VarFlags::_host_resident));
-        if (source->flag(VarFlags::_capture_dynamic_input))
-            view->set_flag(VarFlags::_capture_dynamic_input, 1);
+        auto peek_src = source->peek_storage_version();
+        if (!cur_ver || cur_ver != peek_src)
+            src_ver = source->storage_version_token();
     }
 
     {
         std::lock_guard<std::mutex> ring_guard(share_ring_mutex());
+        if (view->mem_ptr || view->allocator || view->storage || view->borrowed_storage)
+            return false;
+        if (!source->mem_ptr || !source->allocator || source->borrowed_storage)
+            return false;
+        if (source->storage_offset_bytes > static_cast<size_t>(std::numeric_limits<int64>::max()))
+            return false;
+        int64 abs_offset = 0;
+        if (!checked_add_i64(static_cast<int64>(source->storage_offset_bytes),
+                             rel_offset_bytes, abs_offset)
+                || abs_offset < 0)
+            return false;
+
+        VarStorage* s = ensure_var_storage_locked(source);
+        if (!s || s->capacity_bytes < 0)
+            return false;
+        if (!empty_view && (abs_offset > s->capacity_bytes || span_i64 > s->capacity_bytes - abs_offset))
+            return false;
+
+        s->retain();
         view->storage_offset_bytes = static_cast<size_t>(abs_offset);
-        if (src_cap >= 0)
-            view->storage_capacity_bytes = src_cap;
-        else if (empty_view)
-            view->storage_capacity_bytes = -1;
-        view->allocation = x_allocation;
-        view->allocator = x_alloc;
+        view->storage_capacity_bytes = s->capacity_bytes;
+        view->allocation = s->allocation;
+        view->allocator = s->allocator;
+        atomic_store_release_ptr(&view->storage, s);
         atomic_store_release_ptr(&view->share_src, static_cast<Var*>(nullptr));
         view->share_offset = 0;
-        view->mem_ptr = new_ptr;
-        if (view->mem_ptr) share_group_link_locked(source, view);
+        view->mem_ptr = empty_view
+            ? s->base_ptr
+            : static_cast<void*>(static_cast<char*>(s->base_ptr) + abs_offset);
+        if (inherit_placement) {
+            view->placement = source->placement;
+            view->device_id = source->device_id;
+            view->set_flag(VarFlags::_host_resident, source->flag(VarFlags::_host_resident));
+            if (source->flag(VarFlags::_capture_dynamic_input))
+                view->set_flag(VarFlags::_capture_dynamic_input, 1);
+        }
+        share_group_link_locked(source, view);
     }
+
+    if (share_version && src_ver)
+        view->set_storage_version(std::move(src_ver));
     return true;
 }
 
@@ -548,11 +784,11 @@ bool Var::alloc(Allocator* allocator) {
 
         // Preserve the unbacked empty-view path (source->mem_ptr == nullptr and
         // span == 0) where the allocator still accepts a zero-byte share.
-        const size_t span = static_cast<size_t>(storage_span_bytes());
-        const bool empty_view = (span == 0);
+        const int64 span_i64 = storage_span_bytes();
+        const bool empty_view = (span_i64 == 0);
         if (empty_view) {
             size_t x_storage_offset = 0;
-            int64 abs_offset = 0;
+            int64 abs_offset = -1;
             Allocator* x_alloc = nullptr;
             size_t x_allocation = 0;
             void* x_mem_ptr = nullptr;
@@ -561,7 +797,8 @@ bool Var::alloc(Allocator* allocator) {
                 std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
                 if (async_inflight) ring_lock.lock();
                 x_storage_offset = x->storage_offset_bytes;
-                abs_offset = static_cast<int64>(x_storage_offset) + rel_offset;
+                if (x_storage_offset <= static_cast<size_t>(std::numeric_limits<int64>::max()))
+                    checked_add_i64(static_cast<int64>(x_storage_offset), rel_offset, abs_offset);
                 x_alloc = x->allocator;
                 x_allocation = x->allocation;
                 x_mem_ptr = x->mem_ptr;
@@ -594,18 +831,20 @@ bool Var::alloc(Allocator* allocator) {
         USER_CHECK(size == 0 || (is_contiguous() && (!input() || !input()->is_storage_view())))
             << "Allocator cannot represent shared strided storage";
     }
+    const int64 span_bytes = storage_span_bytes();
+    USER_CHECK(span_bytes >= 0) << "Storage span calculation overflowed for shape" << shape;
     void* new_ptr = nullptr;
     size_t new_allocation = 0;
     {
         StepTraceVarScope trace_var(this);
-        new_ptr = allocator->alloc(storage_span_bytes(), new_allocation);
+        new_ptr = allocator->alloc(static_cast<size_t>(span_bytes), new_allocation);
     }
-    const int64 span_bytes = storage_span_bytes();
     auto commit = [&]() {
         storage_offset_bytes = 0;
         storage_capacity_bytes = span_bytes;
         allocation = new_allocation;
         this->allocator = allocator;
+        atomic_store_release_ptr(&storage, static_cast<VarStorage*>(nullptr));
         mem_ptr = new_ptr;
     };
     if (async_inflight) {

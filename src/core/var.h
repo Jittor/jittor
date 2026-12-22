@@ -12,6 +12,7 @@
 #include "core/node.h"
 #include "core/node_pool.h"
 #include "core/storage_version.h"
+#include "core/var_storage.h"
 #include "utils/cstr.h"
 #include "utils/fast_shared_ptr.h"
 
@@ -75,6 +76,10 @@ struct Var final : Node {
     JT_DECLARE_NODE_POOL()
     // Metadata-only tensors never own or materialize a storage allocation.
     bool is_meta = false;
+    // Set while Tier-0 scratch (`TempVarGuard`) temporarily lends an external
+    // `Allocation` to this Var's cached pointers; blocks promotion, export,
+    // aliasing, and migration until restored. Fits in padding after `is_meta`.
+    bool borrowed_storage = false;
     void require_storage(const char* action) const {
         USER_CHECK(!is_meta) << action << "is unavailable for a meta tensor: no data storage";
     }
@@ -179,6 +184,9 @@ struct Var final : Node {
     // Both null means "not shared"; a var is never alone in a ring.
     Var* share_prev = nullptr;
     Var* share_next = nullptr;
+    // Promoted physical storage owner shared across aliases, export pins,
+    // async copies, or executor takeover; null for an unpromoted singleton.
+    VarStorage* storage = nullptr;
     // The Var-private half of the flag word. Reaching these needs a Var*, so
     // a bare Node* cannot read a bit whose meaning depends on being a Var --
     // which is the invariant the flag layout has always assumed and never
@@ -230,6 +238,9 @@ struct Var final : Node {
     size_t current_storage_offset_bytes() const;
     // Whether two distinct vars are members of the same established share ring.
     bool shares_allocation_with(const Var* other) const;
+    // Whether two distinct vars point into the same promoted physical backing
+    // (including temporary executor takeover outside the persistent share ring).
+    bool same_backing_storage(const Var* other) const;
 };
 
 // Maintain the share ring described above. Linking happens once, in
@@ -243,11 +254,34 @@ EXTERN_LIB std::mutex& share_ring_mutex();
 // share_group_link / share_group_unlink for a caller that holds share_ring_mutex().
 void share_group_link_locked(Var* parent, Var* child);
 void share_group_unlink_locked(Var* v);
+// Transfer a fresh `Allocation` into an unpromoted singleton `Var`, recording
+// its exact requested release size (`storage_capacity_bytes`) and zero offset.
+// Clears `alloc` on transfer.
+EXTERN_LIB void adopt_var_allocation(Var* v, Allocation& alloc);
+// Caller holds `share_ring_mutex()`. Promotes an eligible materialized
+// singleton `Var` to a pooled immutable `VarStorage` (refcount=1), or returns
+// its existing `VarStorage*`. Returns nullptr if unbacked or borrowed scratch.
+EXTERN_LIB VarStorage* ensure_var_storage_locked(Var* v);
+// Atomically promotes (if needed) and acquires a retained `VarStoragePtr` pin
+// on `v`'s current physical backing under `share_ring_mutex()`.
+EXTERN_LIB VarStoragePtr pin_var_storage(Var* v);
+// Caller holds `share_ring_mutex()`. Unlinks `v` from its share ring, clears
+// its storage/cached pointer fields, and returns a `DetachedVarStorage` whose
+// destructor MUST run after `share_ring_mutex()` is released.
+EXTERN_LIB DetachedVarStorage detach_var_storage_locked(Var* v);
+// Atomically detaches `v`'s existing storage (released outside the ring lock)
+// and installs a fresh singleton `Allocation`.
+EXTERN_LIB void replace_var_allocation(Var* v, Allocation& fresh);
+// Caller holds `share_ring_mutex()`. Binds `out` to `dying_source`'s physical
+// backing for temporary executor takeover WITHOUT linking `out` into the
+// persistent share ring. Rejects externally pinned storage (`refs != expected_owners`).
+EXTERN_LIB bool bind_reused_storage_locked(
+    Var* out, Var* dying_source, uint32_t expected_owners = 1);
 // Bind `view` directly to `source`'s already-materialized storage allocation at
-// byte offset `rel_offset_bytes` relative to `source`'s logical origin. Owns
-// the single allocator->share_with(...) call, capacity/offset/pointer
-// propagation, optional version sharing, optional placement inheritance, and
-// share_group_link. Leaves `view` unmodified and returns false on failure.
+// byte offset `rel_offset_bytes` relative to `source`'s logical origin. Atomically
+// promotes `source` to a `VarStorage` if needed, validates checked bounds,
+// retains `VarStorage`, propagates cached fields/placement, and links the share
+// ring under one `share_ring_mutex()` hold. Leaves `view` unmodified on failure.
 EXTERN_LIB bool materialize_shared_storage_alias(
     Var* view,
     Var* source,

@@ -1480,4 +1480,15 @@ inline VarHolder* wrap_var_addr(int64 addr) {
 // @pyjt(reuse_np_array)
 VarHolder* reuse_np_array(PyObject* obj);
 
+// Diagnostic counters for pooled VarStorage lifecycle:
+// [promotions, live_count, final_releases].
+// @pyjt(_var_storage_stats)
+inline vector<int64> _var_storage_stats() {
+    return {
+        var_storage_promotions(),
+        var_storage_live_count(),
+        var_storage_final_releases(),
+    };
+}
+
 } // jittor

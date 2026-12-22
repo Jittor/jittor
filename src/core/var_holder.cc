@@ -52,7 +52,7 @@ namespace {
 struct VarDataOwner {
     PyObject* holder;
     Var* var;
-    Allocation allocation;
+    VarStoragePtr storage;
 };
 }
 
@@ -66,20 +66,14 @@ static void free_var_data_owner(PyObject* capsule) {
 
 PyObject* new_var_data_owner(VarHolder* vh) {
     auto owner = std::unique_ptr<VarDataOwner>(
-        new VarDataOwner{GET_OBJ_FROM_RAW_PTR(vh), vh->var});
+        new VarDataOwner{GET_OBJ_FROM_RAW_PTR(vh), vh->var, {}});
     auto* var = owner->var;
     // Keeping the Var alive is not enough: a later CUDA consumer can migrate
     // it back to the device and release the host block exported by .data.
-    // Hold that exact allocation independently of the Var's current storage.
+    // Pin that exact VarStorage independently of the Var's current storage.
     if (var->mem_ptr) {
-        size_t span = static_cast<size_t>(var->storage_span_bytes());
-        CHECK(var->allocator->share_with(span,
-            var->allocation, span == 0 ? 0 : var->storage_offset_bytes))
-            << "Cannot retain storage exported by Var.data";
-        owner->allocation.ptr = var->mem_ptr;
-        owner->allocation.allocation = var->allocation;
-        owner->allocation.size = var->storage_span_bytes();
-        owner->allocation.allocator = var->allocator;
+        owner->storage = pin_var_storage(var);
+        CHECK(owner->storage) << "Cannot retain storage exported by Var.data";
     }
     owner->var->own_both_liveness();
     Py_INCREF(owner->holder);
@@ -1563,12 +1557,17 @@ VarHolder* VarHolder::storage_flat_view() {
     size_t dsize = var->dsize();
     size_t span = (size_t)var->storage_span_bytes();
     size_t total_bytes = span > 0 ? (var->storage_offset_bytes + span) : 0;
-    if (var->storage_capacity_bytes >= 0)
-        total_bytes = std::max(total_bytes, static_cast<size_t>(var->storage_capacity_bytes));
     {
         std::lock_guard<std::mutex> guard(share_ring_mutex());
+        if (var->storage && var->storage->capacity_bytes >= 0) {
+            total_bytes = std::max(total_bytes, static_cast<size_t>(var->storage->capacity_bytes));
+        } else if (var->storage_capacity_bytes >= 0) {
+            total_bytes = std::max(total_bytes, static_cast<size_t>(var->storage_capacity_bytes));
+        }
         for (Var* peer = var->share_next; peer && peer != var; peer = peer->share_next) {
-            if (peer->storage_capacity_bytes >= 0)
+            if (peer->storage && peer->storage->capacity_bytes >= 0)
+                total_bytes = std::max(total_bytes, static_cast<size_t>(peer->storage->capacity_bytes));
+            else if (peer->storage_capacity_bytes >= 0)
                 total_bytes = std::max(total_bytes, static_cast<size_t>(peer->storage_capacity_bytes));
             size_t peer_span = (size_t)peer->storage_span_bytes();
             if (peer_span > 0)
@@ -1592,14 +1591,13 @@ VarHolder* VarHolder::storage_flat_view() {
         dt = ns_uint8;
         flat_shape.push_back((int64)total_bytes);
     }
-    if (var->allocator->can_share()) {
+    {
         VarPtr flat(flat_shape, dt);
         const int64 rel_to_base = -static_cast<int64>(var->storage_offset_bytes);
         if (materialize_shared_storage_alias(
                 flat.ptr, var, rel_to_base,
                 /*share_version=*/true, /*inherit_placement=*/true)) {
             flat->set_stop_grad();
-            flat->storage_capacity_bytes = static_cast<int64>(total_bytes);
             flat->autograd_alias = std::make_shared<AutogradAliasState>();
             flat->autograd_alias->version = ensure_autograd_alias()->version;
             flat->autograd_alias->creation_version = *flat->autograd_alias->version;
@@ -2985,9 +2983,24 @@ VarHolder* VarHolder::strided_view_in_allocation(
             var, NanoVector(shape), NanoVector(strides), storage_offset, allocation_numel);
     }
     auto* out = new VarHolder(move(out_var));
-    int64 alloc_bytes = allocation_numel * static_cast<int64>(var->dsize());
-    if (alloc_bytes > out->var->storage_capacity_bytes)
-        out->var->storage_capacity_bytes = alloc_bytes;
+    int64 alloc_bytes = -1;
+    {
+        size_t elem_bytes = var->dsize();
+        if (allocation_numel >= 0 && elem_bytes > 0
+                && allocation_numel <= std::numeric_limits<int64>::max() / static_cast<int64>(elem_bytes)) {
+            alloc_bytes = allocation_numel * static_cast<int64>(elem_bytes);
+        }
+    }
+    // Never enlarge a materialized tensor's verified physical allocation capacity.
+    // Only metadata-only (meta) or unmaterialized lazy views record the nominal
+    // allocation hint until physical storage binding verifies exact capacity.
+    if (!out->var->mem_ptr && !out->var->storage) {
+        if (alloc_bytes > out->var->storage_capacity_bytes)
+            out->var->storage_capacity_bytes = alloc_bytes;
+    } else if (out->var->storage_capacity_bytes >= 0) {
+        alloc_bytes = std::min(alloc_bytes >= 0 ? alloc_bytes : out->var->storage_capacity_bytes,
+                               out->var->storage_capacity_bytes);
+    }
     auto link_detached_alias = [&](VarHolder* version_owner) {
         if (!autograd_policy.stop_outputs_when_inputs_stopped) return;
         auto source = ensure_autograd_alias();
@@ -3287,12 +3300,12 @@ bool VarHolder::has_storage_aliases() {
 }
 
 namespace {
-// Hold allocations, not Vars: rebinding or destroying a holder must not recycle
-// storage while DMA still references it. A wait through any destination alias
-// releases all copies into that allocation. No graph node or implicit join is
+// Hold VarStorage pins, not Vars: rebinding or destroying a holder must not
+// recycle storage while DMA still references it. A wait through any destination
+// alias releases all copies into that storage. No graph node or implicit join is
 // installed: the caller explicitly waits before reading or reusing the bytes.
 struct PendingStorageCopy {
-    Allocation destination, source;
+    VarStoragePtr destination, source;
     BackendStream stream;
     BackendEvent done;
     bool recorded = false;
@@ -3312,15 +3325,9 @@ void cleanup_storage_copies() {
     pending_storage_copies.clear();
 }
 
-void retain_copy_storage(Allocation& held, Var* var) {
-    size_t span = static_cast<size_t>(var->storage_span_bytes());
-    USER_CHECK(var->allocator->share_with(span,
-        var->allocation, span == 0 ? 0 : var->storage_offset_bytes))
-        << "copy_into_async requires shareable storage";
-    held.ptr = var->mem_ptr;
-    held.allocation = var->allocation;
-    held.size = var->storage_span_bytes();
-    held.allocator = var->allocator;
+void retain_copy_storage(VarStoragePtr& held, Var* var) {
+    held = pin_var_storage(var);
+    USER_CHECK(held) << "copy_into_async requires backed storage";
 }
 }
 
@@ -3472,12 +3479,27 @@ void copy_wait(VarHolder* dst) {
     USER_CHECK(!graph_capture_active() && !state_capture)
         << "copy_wait cannot be recorded in a graph or state capture";
     // The wait releases the GIL: another thread may rebind dst meanwhile.
-    // Snapshot allocation identity before waiting, never reread the old Var.
-    auto* allocator = dst->var->allocator;
-    auto allocation = dst->var->allocation;
+    // Snapshot VarStorage identity (with fallback allocator/allocation) before
+    // waiting, never reread the old Var.
+    VarStorage* target_storage = nullptr;
+    Allocator* allocator = nullptr;
+    size_t allocation = 0;
+    {
+        std::lock_guard<std::mutex> guard(share_ring_mutex());
+        target_storage = dst->var->storage;
+        allocator = dst->var->allocator;
+        allocation = dst->var->allocation;
+    }
     for (auto it = pending_storage_copies.begin(); it != pending_storage_copies.end();) {
         const auto& held = (*it)->destination;
-        if (held.allocator != allocator || held.allocation != allocation) {
+        bool match = false;
+        if (held) {
+            if (target_storage)
+                match = (held.get() == target_storage);
+            else
+                match = (held->allocator == allocator && held->allocation == allocation);
+        }
+        if (!match) {
             ++it;
             continue;
         }

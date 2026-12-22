@@ -648,105 +648,154 @@ bool detach_and_bump_cuda_step_direct_outputs(
             if (!val || !val->mem_ptr || !val->allocator) continue;
             Device dev = allocation_device(val->allocator);
             if (!is_graph_accel_backend(dev.backend)) continue;
-            Allocator* old_alloc = val->allocator;
-            size_t old_allocation = val->allocation;
-            char* base_ptr = val->storage_span_bytes() == 0
-                ? static_cast<char*>(val->mem_ptr)
-                : static_cast<char*>(val->mem_ptr) - val->storage_offset_bytes;
 
+            VarStoragePtr old_storage;
             size_t total_bytes = 0;
             bool has_ext = false;
             {
                 std::lock_guard<std::mutex> guard(share_ring_mutex());
-                if (Var* m = val->share_next) {
-                    size_t val_end = static_cast<size_t>(
-                        (static_cast<char*>(val->mem_ptr) - base_ptr) + val->storage_span_bytes());
-                    total_bytes = val_end;
+                if (val->storage && val->share_next) {
+                    Var* m = val->share_next;
                     while (m && m != val) {
-                        if (!is_internal(m) && m->mem_ptr
-                                && m->allocator == old_alloc && m->allocation == old_allocation) {
+                        if (!is_internal(m) && m->mem_ptr && m->storage == val->storage) {
                             has_ext = true;
-                            size_t m_end = static_cast<size_t>(
-                                (static_cast<char*>(m->mem_ptr) - base_ptr) + m->storage_span_bytes());
-                            if (m_end > total_bytes) total_bytes = m_end;
+                            break;
                         }
                         m = m->share_next;
                     }
+                    if (has_ext) {
+                        old_storage = VarStoragePtr::retain(val->storage);
+                        total_bytes = old_storage->capacity_bytes > 0
+                            ? static_cast<size_t>(old_storage->capacity_bytes) : 0;
+                    }
                 }
             }
-            if (!has_ext || total_bytes == 0) continue;
+            if (!has_ext || !old_storage || total_bytes == 0) continue;
 
             Allocator* reg_alloc = get_regular_allocator(dev, false);
             Allocation fresh(reg_alloc, total_bytes);
+            VarStoragePtr new_storage;
+            bool copy_launched = false;
+            bool committed = false;
             if (!stream_acquired) backend_compute_stream_acquire();
-            try {
-                backend_copy(fresh.ptr, dev, base_ptr, dev, total_bytes, true);
-            } catch (...) {
-                if (!stream_acquired && dev.index >= 0 && dev.index < 64) {
-                    try { backend_compute_stream_release(1ull << dev.index); } catch (...) {}
+            struct StreamReleaseGuard {
+                Device dev;
+                bool active;
+                ~StreamReleaseGuard() noexcept {
+                    if (active && dev.index >= 0 && dev.index < 64) {
+                        try { backend_compute_stream_release(1ull << dev.index); } catch (...) {}
+                    }
                 }
-                throw;
-            }
-            if (!stream_acquired && dev.index >= 0 && dev.index < 64)
-                backend_compute_stream_release(1ull << dev.index);
+            } stream_guard{dev, !stream_acquired};
 
-            vector<Var*> ext_members;
-            vector<size_t> offsets;
-            vector<size_t> spans;
+            // Declared AFTER `old_storage`, `fresh`, `new_storage`, and
+            // `stream_guard` so any aborted or exceptional exit synchronizes
+            // the compute stream BEFORE releasing the stream or either buffer.
+            struct CopyAbortFence {
+                Device dev;
+                bool& copy_launched;
+                bool& committed;
+                ~CopyAbortFence() noexcept {
+                    if (copy_launched && !committed) {
+                        try {
+                            backend_ops(dev.backend).stream_synchronize(
+                                backend_stream(dev, BackendStreamKind::Compute));
+                        } catch (...) {}
+                    }
+                }
+            } abort_fence{dev, copy_launched, committed};
+
+            copy_launched = true;
+            backend_copy(fresh.ptr, dev, old_storage->base_ptr, dev, total_bytes, true);
+            new_storage = VarStoragePtr::adopt(VarStorage::create(
+                fresh.allocator, fresh.ptr, fresh.allocation,
+                fresh.size, static_cast<int64>(fresh.size)));
+            fresh.ptr = nullptr;
+            fresh.allocator = nullptr;
+            fresh.allocation = 0;
+            fresh.size = 0;
+
+            vector<pair<Var*, StorageVersionPtr>> ext_versions;
+            // Declare `displaced` BEFORE `ring_guard` so all displaced
+            // `old_storage` releases run strictly outside `share_ring_mutex()`.
+            DetachedVarStorage displaced;
             {
                 std::lock_guard<std::mutex> guard(share_ring_mutex());
-                if (Var* m = val->share_next) {
+                vector<Var*> ext_members;
+                if (val->storage == old_storage.get() && val->share_next) {
+                    vector<Var*> ring;
+                    Var* m = val->share_next;
                     while (m && m != val) {
-                        Var* nxt = m->share_next;
-                        if (!is_internal(m) && m->mem_ptr
-                                && m->allocator == old_alloc && m->allocation == old_allocation) {
-                            ext_members.push_back(m);
+                        ring.push_back(m);
+                        m = m->share_next;
+                    }
+                    for (Var* cand : ring) {
+                        if (!is_internal(cand) && cand->mem_ptr
+                                && cand->storage == old_storage.get()) {
+                            ext_members.push_back(cand);
                         }
-                        m = nxt;
                     }
                 }
                 if (!ext_members.empty()) {
-                    offsets.resize(ext_members.size());
-                    spans.resize(ext_members.size());
-                    for (size_t k = 0; k < ext_members.size(); ++k) {
-                        offsets[k] = static_cast<size_t>(
-                            static_cast<char*>(ext_members[k]->mem_ptr) - base_ptr);
-                        spans[k] = static_cast<size_t>(ext_members[k]->storage_span_bytes());
-                        if (k > 0) {
-                            CHECK(reg_alloc->share_with(spans[k], fresh.allocation, offsets[k]));
-                        }
+                    // Prepare all potentially throwing allocations and validate
+                    // every member BEFORE taking ownership out of `new_storage`.
+                    ext_versions.reserve(ext_members.size());
+                    for (Var* ext : ext_members) {
+                        const int64 span = ext->storage_span_bytes();
+                        const bool empty_v = (span == 0);
+                        ASSERT(empty_v || (span > 0
+                            && ext->storage_offset_bytes <= total_bytes
+                            && static_cast<size_t>(span) <= total_bytes - ext->storage_offset_bytes))
+                            << "StepCapture CoW alias exceeds VarStorage capacity:" << ext;
                     }
-                    for (Var* ext : ext_members) share_group_unlink_locked(ext);
+                    VarStorage* ns = new_storage.release_raw();
+                    if (ext_members.size() > 1)
+                        ns->retain(static_cast<uint32_t>(ext_members.size() - 1));
+                    for (Var* ext : ext_members)
+                        share_group_unlink_locked(ext);
                     if (ext_members.size() >= 2) {
                         Var* head = ext_members[0];
-                        head->share_next = head->share_prev = head;
-                        for (size_t k = 1; k < ext_members.size(); ++k) {
-                            Var* child = ext_members[k];
-                            child->share_prev = head;
-                            child->share_next = head->share_next;
-                            head->share_next->share_prev = child;
-                            head->share_next = child;
-                        }
+                        for (size_t k = 1; k < ext_members.size(); ++k)
+                            share_group_link_locked(head, ext_members[k]);
                     }
-                    auto new_ver = StorageVersionPtr::make(ext_members[0]->id);
-                    for (size_t k = 0; k < ext_members.size(); ++k) {
-                        Var* ext = ext_members[k];
-                        ext->mem_ptr = static_cast<char*>(fresh.ptr) + offsets[k];
-                        if (spans[k] > 0) ext->storage_offset_bytes = offsets[k];
-                        ext->storage_capacity_bytes = static_cast<int64>(total_bytes);
-                        ext->allocation = fresh.allocation;
-                        ext->allocator = reg_alloc;
-                        ext->set_storage_version(new_ver);
+                    for (Var* ext : ext_members) {
+                        const bool empty_v = (ext->storage_span_bytes() == 0);
+                        ext->mem_ptr = empty_v
+                            ? ns->base_ptr
+                            : static_cast<void*>(static_cast<char*>(ns->base_ptr) + ext->storage_offset_bytes);
+                        ext->storage_capacity_bytes = ns->capacity_bytes;
+                        ext->allocation = ns->allocation;
+                        ext->allocator = ns->allocator;
+                        atomic_store_release_ptr(&ext->storage, ns);
+                        ext_versions.emplace_back(ext, ext->peek_storage_version());
                     }
+                    displaced = DetachedVarStorage::from_storage(
+                        old_storage.get(), static_cast<uint32_t>(ext_members.size()));
+                    committed = true;
                 }
             }
-            if (!ext_members.empty()) {
-                for (size_t k = 0; k < ext_members.size(); ++k) {
-                    old_alloc->free(base_ptr + offsets[k], spans[k], old_allocation);
+            if (committed) {
+                // Preserve mutation-version equivalence classes and external
+                // visibility among split-out external aliases (e.g. `a.detach()`
+                // stays equal to `a`, while `a.data` keeps a distinct version).
+                std::unordered_map<StorageMutationVersion*, StorageVersionPtr> ver_map;
+                ver_map.reserve(ext_versions.size());
+                for (auto& kv : ext_versions) {
+                    Var* ext = kv.first;
+                    StorageMutationVersion* old_v = kv.second.get();
+                    if (!old_v) {
+                        ext->set_storage_version(StorageVersionPtr::make(ext->id));
+                        continue;
+                    }
+                    auto it = ver_map.find(old_v);
+                    if (it == ver_map.end()) {
+                        auto fresh_v = StorageVersionPtr::make(ext->id);
+                        if (old_v->externally_visible.load(std::memory_order_relaxed))
+                            fresh_v->externally_visible.store(true, std::memory_order_relaxed);
+                        it = ver_map.emplace(old_v, std::move(fresh_v)).first;
+                    }
+                    ext->set_storage_version(it->second);
                 }
-                fresh.ptr = nullptr;
-                fresh.allocator = nullptr;
-                fresh.allocation = 0;
             }
         }
     }
