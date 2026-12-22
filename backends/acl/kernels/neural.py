@@ -8,6 +8,8 @@ import jittor as jt
 from .ops._code import ACL_FLOAT_DTYPES
 from .ops.conv_op import ConvACL, ConvTranspose2dACL
 from .ops.bmm_op import BmmACL
+import os
+from .ops.fused_linear_ce import fused_chunked_linear_ce
 from .ops.cross_entropy_loss_op import CrossEntropyLossACL
 from .ops.gelu_op import GeluACL
 from .ops.matmul_op import LinearBiasACL, MatmulACL, mapped_matmul
@@ -540,6 +542,22 @@ def cross_entropy_loss_acl(output, target, weight=None, ignore_index=None,
     target = target.reshape((-1,))
     if int(target.shape[0]) != int(output.shape[0]):
         return None
+
+    rows = int(output.shape[0])
+    if (rows >= 4096 and classes >= 65536
+            and not getattr(jt.flags, "no_grad", 0)
+            and os.environ.get("JT_ACL_FUSED_LINEAR_CE", "1") != "0"
+            and not jt.core.graph_capture_active()
+            and not jt.core._state_capture_active()):
+        extract = getattr(jt.core, "_try_extract_acl_linear_ce_inputs", None)
+        if extract is not None:
+            extracted = extract(output)
+            if extracted is not None:
+                h_lin, w_lin, trans_b = extracted
+                return fused_chunked_linear_ce(
+                    h_lin, w_lin, trans_b, target, target_shape,
+                    ignore_index, reduction, out_dt, chunk_size=1024,
+                )
 
     # jittor gives an out-of-range label -- and one equal to ignore_index --
     # weight zero and keeps it out of the mean's denominator. aclnnCrossEntropy

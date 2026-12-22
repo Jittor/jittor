@@ -1,5 +1,9 @@
 #include "bindings/pyjt/fast/py_fast_internal.h"
 #include "core/executor.h"
+#include "ops/composite/mapped_matmul_op.h"
+#include "ops/composite/reshape_op.h"
+#include "ops/unary_op.h"
+
 #include "runtime/backend.h"
 #ifdef IS_ACL
 #include "acl_runtime.h"
@@ -563,6 +567,83 @@ PyObject* try_acl_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
     return PyTuple_Pack(2, norm_py.obj, kind_py.obj);
 #else
     (void)grads_obj; (void)max_norm; (void)eps; (void)result_type;
+    Py_RETURN_NONE;
+#endif
+}
+
+
+PyObject* try_extract_acl_linear_ce_inputs(PyObject* logits_obj) {
+#ifdef IS_ACL
+    if (!logits_obj || !PyObject_TypeCheck(logits_obj, &PyjtVarHolder.ht_type))
+        Py_RETURN_NONE;
+    auto* vh = GET_RAW_PTR(VarHolder, logits_obj);
+    Var* v = vh ? vh->var : nullptr;
+    if (!v || v->is_finished() || v->mem_ptr)
+        Py_RETURN_NONE;
+    if (v->shape.size() != 2)
+        Py_RETURN_NONE;
+    const int64 N = v->shape[0];
+    const int64 V = v->shape[1];
+    if (N < 1024 || V < 32768)
+        Py_RETURN_NONE;
+
+    Var* cur = v;
+    for (int hop = 0; hop < 6; ++hop) {
+        if (!cur || cur->is_finished() || cur->mem_ptr)
+            Py_RETURN_NONE;
+        Op* op = cur->input();
+        if (!op)
+            Py_RETURN_NONE;
+        if (auto* rop = dynamic_cast<ReshapeOp*>(op)) {
+            if (!rop->x || rop->x->num != cur->num)
+                Py_RETURN_NONE;
+            cur = rop->x;
+            continue;
+        }
+        if (auto* uop = dynamic_cast<UnaryOp*>(op)) {
+            if (!uop->x || (uop->ns != ns_cast && !uop->ns.is_dtype()) || cur->dtype() != ns_float32)
+                Py_RETURN_NONE;
+            const NanoString xdt = uop->x->dtype();
+            if (xdt != ns_bfloat16 && xdt != ns_float16 && xdt != ns_float32)
+                Py_RETURN_NONE;
+            cur = uop->x;
+            continue;
+        }
+        if (auto* mm = dynamic_cast<MappedMatmulOp*>(op)) {
+            if (!mm->bias.empty() || mm->trans_a || !mm->a || !mm->b)
+                Py_RETURN_NONE;
+            if (mm->a->shape.size() != 2 || mm->b->shape.size() != 2)
+                Py_RETURN_NONE;
+            const int64 a0 = mm->a->shape[0];
+            const int64 a1 = mm->a->shape[1];
+            const int64 b_v = mm->trans_b ? mm->b->shape[0] : mm->b->shape[1];
+            const int64 b_d = mm->trans_b ? mm->b->shape[1] : mm->b->shape[0];
+            if (a0 != N || b_v != V || b_d != a1)
+                Py_RETURN_NONE;
+            const NanoString dt = mm->a->dtype();
+            if (dt != mm->b->dtype())
+                Py_RETURN_NONE;
+            if (dt != ns_bfloat16 && dt != ns_float16 && dt != ns_float32)
+                Py_RETURN_NONE;
+            if (!mm->a->is_contiguous() || !mm->b->is_contiguous())
+                Py_RETURN_NONE;
+            PyObject* py_a = to_py_object<VarHolder*>(new VarHolder(mm->a));
+            if (!py_a) return nullptr;
+            PyObject* py_b = to_py_object<VarHolder*>(new VarHolder(mm->b));
+            if (!py_b) { Py_DECREF(py_a); return nullptr; }
+            PyObject* py_tb = PyBool_FromLong(mm->trans_b ? 1 : 0);
+            PyObject* tup = PyTuple_New(3);
+            if (!tup) { Py_DECREF(py_a); Py_DECREF(py_b); Py_DECREF(py_tb); return nullptr; }
+            PyTuple_SET_ITEM(tup, 0, py_a);
+            PyTuple_SET_ITEM(tup, 1, py_b);
+            PyTuple_SET_ITEM(tup, 2, py_tb);
+            return tup;
+        }
+        Py_RETURN_NONE;
+    }
+    Py_RETURN_NONE;
+#else
+    (void)logits_obj;
     Py_RETURN_NONE;
 #endif
 }
