@@ -60,10 +60,9 @@ def _both_half(a, b):
 def _broadcast_batch_dims(a, b):
     """Broadcast the leading batch dims of two tensors with equal ndim>=3 to a
     common shape (torch matmul/bmm semantics), leaving the trailing two (matrix)
-    dims untouched. cublasGemmStridedBatchedEx only supports a single batch
-    stride per operand, so a batch dim of size 1 broadcast against >1 (e.g.
-    Falcon multi-query attention: [b,nh,q,d] @ [b,1,d,k]) must be materialized
-    here before dispatch."""
+    dims untouched. Uses zero-stride `expand` views so CPU CBLAS and CUDA
+    batched GEMM (via pointer arrays) can reuse broadcast slices without eager
+    materialization."""
     if a.ndim != b.ndim or a.ndim < 3:
         return a, b
     # Snapshot metadata for this call: each shape read builds a Python value.
@@ -76,7 +75,7 @@ def _broadcast_batch_dims(a, b):
     for an, bn in zip(a_batch, b_batch):
         if an != bn:
             assert an == 1 or bn == 1, f"dimension not match, a.shape:{a.shape}, b.shape:{b.shape}"
-        bshape.append(max(an, bn))
+        bshape.append(0 if (an == 0 or bn == 0) else max(an, bn))
     if a_batch != bshape:
         a = a.expand(bshape + list(a_shape[-2:]))
     if b_batch != bshape:
@@ -299,6 +298,15 @@ def _supports_mkl_batched(a, b, trans_a=False, trans_b=False):
         # rows of the table have to decline together or `bmm` and `matmul` on
         # identical operands stop agreeing about which relay they can use.
         return False
+    # oneDNN batched matmul requires dense contiguous operands, whereas CBLAS
+    # consumes transposed/pitched/broadcast-batch views zero-copy. Decline
+    # strided or broadcast-batch FP32 here when CBLAS is available so those
+    # views skip materialization without regressing dense oneDNN or non-CBLAS builds.
+    if get_library_ops("blas", load=True) is not None:
+        if not (a._storage_is_contiguous() and b._storage_is_contiguous()):
+            return False
+        if a.ndim == b.ndim and a.ndim >= 3 and list(a.shape[:-2]) != list(b.shape[:-2]):
+            return False
     return True
 
 

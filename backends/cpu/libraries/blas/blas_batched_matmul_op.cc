@@ -6,6 +6,7 @@
 #include "blas_runtime.h"
 
 #include "core/var.h"
+#include "core/matmul_layout.h"
 #include "blas_batched_matmul_op.h"
 #include "ops/op_register.h"
 
@@ -19,11 +20,32 @@ static auto make_blas_batched_matmul =
     op_constructor<VarPtr, Var*, Var*, bool, bool>("blas_batched_matmul");
 static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
 
+static bool blas_batched_layout_supported(const Var* v, bool trans) noexcept {
+    if (!v || v->shape.size() < 3) return false;
+    const auto layout = classify_matmul_batched(v, trans);
+    if (layout.dynamic_shape) return v->is_contiguous();
+    return layout.valid && layout.ld <= blas_max_int()
+        && (layout.batch_layout == MatmulBatchLayout::Single
+            || layout.batch_layout == MatmulBatchLayout::Uniform);
+}
+
 BlasBatchedMatmulOp::BlasBatchedMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b)
     : a(a), b(b), trans_a(trans_a), trans_b(trans_b) {
     USER_CHECK(a->dtype() == b->dtype() && blas_gemm_dtype(a->dtype()))
         << "blas batched matmul takes two operands of one dtype (float32/float64/complex64/complex128),"
            " but got a:" << a->dtype() << "b:" << b->dtype();
+    VarPtr at, bt;
+    if (!a->is_contiguous() && a->shape.size() >= 3
+            && !blas_batched_layout_supported(a, trans_a))
+        at = contiguous_storage(a);
+    if (!b->is_contiguous() && b->shape.size() >= 3
+            && !blas_batched_layout_supported(b, trans_b))
+        bt = contiguous_storage(b);
+    if (at || bt) {
+        auto cp = make_blas_batched_matmul(at ? at.ptr : a, bt ? bt.ptr : b, trans_a, trans_b);
+        forward(cp);
+        return;
+    }
     c = create_output(nullptr, a->dtype());
     set_flag(OpFlags::_cpu, 1);
     set_flag(OpFlags::_cuda, 0);
@@ -55,9 +77,10 @@ void BlasBatchedMatmulOp::infer_shape() {
     auto bdim = b->shape.size();
     USER_CHECKop(adim,>=,3);
     USER_CHECKop(adim,==,bdim);
-    USER_CHECK(a->is_contiguous() && b->is_contiguous())
-        << "blas batched matmul needs dense inputs; got strides" << a->storage_strides
-        << "and" << b->storage_strides;
+    USER_CHECK(blas_batched_layout_supported(a, trans_a)
+               && blas_batched_layout_supported(b, trans_b))
+        << "blas batched matmul needs dense or uniform BLAS-strided inputs; got strides"
+        << a->storage_strides << "and" << b->storage_strides;
     auto n = a->shape[adim-2], m = a->shape[adim-1];
     auto m_ = b->shape[bdim-2], k = b->shape[bdim-1];
     NanoVector c_shape;
@@ -72,34 +95,36 @@ void BlasBatchedMatmulOp::infer_shape() {
     USER_CHECKop(m,==,m_) << "blas batched matmul inner dimensions must match";
     c_shape.push_back_check_overflow(n);
     c_shape.push_back_check_overflow(k);
+    CHECK(matmul_layout_detail::checked_output_size_ok(c_shape, c->dsize()))
+        << "blas batched matmul output size overflows int64 for shape " << c_shape;
     c->set_shape(c_shape);
 }
 
 void BlasBatchedMatmulOp::jit_prepare(JK& jk) {
+    const auto la = classify_matmul_batched(a, trans_a);
+    const auto lb = classify_matmul_batched(b, trans_b);
+    const bool eff_ta = la.valid ? la.effective_transpose : trans_a;
+    const bool eff_tb = lb.valid ? lb.effective_transpose : trans_b;
     jk << "«T:" << a->dtype();
-    jk << "«Trans_a:" << (trans_a ? 'T' : 'N');
-    jk << "«Trans_b:" << (trans_b ? 'T' : 'N');
+    jk << "«PhysTransA:" << (eff_ta ? 'T' : 'N');
+    jk << "«PhysTransB:" << (eff_tb ? 'T' : 'N');
 }
 
 #else // JIT
 #ifdef JIT_cpu
 #pragma clang diagnostic ignored "-Wtautological-compare"
 void BlasBatchedMatmulOp::jit_run() {
-    const auto& as = a->shape;
-    const auto& bs = b->shape;
-    auto adim = as.size();
-    int64 batch = 1;
-    for (uint i=0; i+2<adim; i++)
-        batch *= as[i];
-    int64 n = as[adim-2], m = as[adim-1], k = bs[adim-1];
-    if ('@Trans_a'=='T') {
-        n = as[adim-1];
-        m = as[adim-2];
-    }
-    if ('@Trans_b'=='T')
-        k = bs[adim-2];
-    blas_gemm_execute(a->dtype(), batch, n, m, k, '@Trans_a'=='T', '@Trans_b'=='T',
-                      a->mem_ptr, b->mem_ptr, c->mem_ptr);
+    const GemmProblem prob = make_gemm_problem_batched(a, b, trans_a, trans_b);
+    const MatmulOperandLayout la = classify_matmul_batched(a, trans_a);
+    const MatmulOperandLayout lb = classify_matmul_batched(b, trans_b);
+    CHECK(prob.valid && la.valid && lb.valid);
+    const int64 stride_a = la.batch_layout == MatmulBatchLayout::Single ? 0 : la.batch_stride;
+    const int64 stride_b = lb.batch_layout == MatmulBatchLayout::Single ? 0 : lb.batch_stride;
+    blas_gemm_execute_strided(a->dtype(), prob.batches, prob.rows, prob.inner, prob.columns,
+                              '@PhysTransA' == 'T', '@PhysTransB' == 'T',
+                              a->mem_ptr, la.ld, stride_a,
+                              b->mem_ptr, lb.ld, stride_b,
+                              c->mem_ptr);
 }
 #endif
 #endif // JIT

@@ -9,6 +9,7 @@
 namespace jittor {
 
 struct BlasMatmulOp : Op {
+    static constexpr bool accepts_storage_strides = true;
     Var* a, * b, * c;
     bool trans_a, trans_b;
     BlasMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b);
