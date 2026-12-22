@@ -89,13 +89,13 @@ def _globally_used_grads(local_used, state=None):
                 raise RuntimeError("FSDP2 unused-gradient synchronization requires all_reduce")
             reduced = reduced.mpi_all_reduce("sum")
         elif shard_group.size() > 1:
-            if (shard_group._get_backend_name() == "nccl"
+            if (shard_group._get_backend_name() in ("nccl", "hccl")
                     and getattr(reduced, "placement_backend", None) == 0):
                 reduced = reduced.cuda(jt.current_device())
             reduced = shard_group._all_reduce(reduced, "sum")
     replicate = getattr(state, "replicate_group", None)
     if replicate is not None and replicate.size() > 1:
-        if (replicate._get_backend_name() == "nccl"
+        if (replicate._get_backend_name() in ("nccl", "hccl")
                 and getattr(reduced, "placement_backend", None) == 0):
             reduced = reduced.cuda(jt.current_device())
         reduced = replicate._all_reduce(reduced, "sum")
@@ -296,6 +296,11 @@ class _OffloadReplay:
                 continue
             state = value._jittor_fsdp2_state
             if state.reshard_after_forward:
+                import os as _os
+                if (bool(getattr(jt.flags, "use_acl", 0))
+                        and not getattr(state, "offload_params", False)
+                        and _os.environ.get("JT_FSDP2_ACL_CPU_STAGE", "0") != "1"):
+                    continue
                 if grad is not None:
                     grad.migrate_to_cpu()
                 value.migrate_to_cpu()
@@ -516,7 +521,7 @@ def _foreach_norm(self, ord=2, dtype=None):
     p = float(ord)
     for group, indices in groups.items():
         values = jt.concat([norms[i].reshape((1,)) for i in indices])
-        if group._get_backend_name() == "nccl":
+        if group._get_backend_name() in ("nccl", "hccl"):
             values = values.cuda(jt.current_device())
         if abs(p) == float("inf"):
             values = group._all_reduce(values, "max" if p > 0 else "min")

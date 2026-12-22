@@ -527,19 +527,38 @@ class _CheckpointGather(jt.Function):
 
     def grad(self, *grads):
         # Autograd may visit independent branches in different orders on
-        # different ranks. Stage local contributions here and perform NCCL
-        # in the optimizer's deterministic state order once replay finishes.
+        # different ranks. Stage local contributions here and perform
+        # reduce-scatter in the optimizer's deterministic state order once
+        # replay finishes. On Ascend ACL (64 GiB HBM), avoid 396 synchronous
+        # per-parameter D2H copies and stage detached gradients on device with
+        # one non-blocking flush per FSDP unit unless CPU staging is requested.
+        import os as _os
+        stage_on_device = (
+            bool(getattr(jt.flags, "use_acl", 0))
+            and not getattr(self.state, "offload_params", False)
+            and _os.environ.get("JT_FSDP2_ACL_CPU_STAGE", "0") != "1"
+        )
+        to_flush = []
         for entry, grad in zip(self.state.true_fsdp_params, grads):
             if grad is None or not entry.requires_grad:
                 continue
-            contribution = grad.detach().cpu()
+            contribution = grad.detach() if stage_on_device else grad.detach().cpu()
             previous = getattr(entry, "backward_contribution", None)
             if previous is not None:
                 contribution = previous + contribution
-            contribution.sync()
+            if stage_on_device:
+                to_flush.append(contribution)
+            else:
+                contribution.sync()
             entry.backward_contribution = contribution
+        if to_flush:
+            jt.sync(to_flush, False, False)
         return (None,) * len(grads)
 
 
 def _evict_replay_gradient(gradient):
+    import os as _os
+    if (bool(getattr(jt.flags, "use_acl", 0))
+            and _os.environ.get("JT_FSDP2_ACL_CPU_STAGE", "0") != "1"):
+        return
     gradient.migrate_to_cpu()

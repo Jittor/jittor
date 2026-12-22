@@ -107,9 +107,12 @@ def _all_gather_shards(local_shard):
     ops = _nccl_ops()
     if ops is not None and callable(getattr(ops, "nccl_all_gather", None)):
         return ops.nccl_all_gather(local_shard)
+    hops = getattr(jt.compile_extern, "hccl_ops", None)
+    if hops is not None and callable(getattr(hops, "hccl_all_gather", None)):
+        return hops.hccl_all_gather(local_shard)
     if callable(getattr(local_shard, "mpi_all_gather", None)):
         return local_shard.mpi_all_gather()
-    raise RuntimeError("Jittor NCCL all_gather is not available; launch with jittor.distributed.launch and use_nccl=1")
+    raise RuntimeError("Jittor NCCL/HCCL all_gather is not available; launch with distributed HCCL/NCCL")
 
 
 def _reduce_scatter_padded(full_grad):
@@ -120,6 +123,9 @@ def _reduce_scatter_padded(full_grad):
     ops = _nccl_ops()
     if ops is not None and callable(getattr(ops, "nccl_reduce_scatter", None)):
         return ops.nccl_reduce_scatter(full_grad)
+    hops = getattr(jt.compile_extern, "hccl_ops", None)
+    if hops is not None and callable(getattr(hops, "hccl_reduce_scatter", None)):
+        return hops.hccl_reduce_scatter(full_grad)
     # Correct fallback for environments with all_reduce but without native
     # reduce_scatter.  It communicates more than needed, but preserves semantics.
     reduced = full_grad.mpi_all_reduce("sum")

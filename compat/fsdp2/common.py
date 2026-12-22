@@ -47,7 +47,7 @@ def _state_frontend(function):
 
 def _all_gather_shards(value, group=None):
     if (getattr(value, "placement_backend", None) == 0 and group is not None
-            and group.size() > 1 and group._get_backend_name() == "nccl"):
+            and group.size() > 1 and group._get_backend_name() in ("nccl", "hccl")):
         value = value.cuda(jt.current_device())
     if group is None or group.ranks is None:
         return _world_all_gather_shards(value)
@@ -69,8 +69,14 @@ def _reduce_scatter_padded(value, group=None):
         raise RuntimeError("FSDP collective called by a nonmember")
     if group.size() == 1:
         return value
-    if group._get_backend_name() == "nccl":
+    backend_name = group._get_backend_name()
+    if backend_name == "nccl":
         return _nccl_ops().nccl_reduce_scatter(value, group._backend_handle)
+    if backend_name == "hccl":
+        hops = getattr(jt.compile_extern, "hccl_ops", None)
+        rs = getattr(hops, "hccl_reduce_scatter", None)
+        if callable(rs) and group._backend_handle is not None:
+            return rs(value, group._backend_handle)
     reduced = group._all_reduce(value, "sum")
     size = int(reduced.shape[0]) // group.size()
     return _slice_flat(reduced, group.rank() * size, size)
@@ -161,7 +167,8 @@ def _fsdp2_flat_enabled(world_size, total_numel, *, offload=False):
     # A very large unit otherwise needs a second full contiguous buffer
     # for both gathering and gradient packing, and leaves some ranks with
     # empty optimizer parameters. Keep per-parameter shards in that case.
-    if offload or total_numel > 64 * 1024 * 1024:
+    flat_cap = (1024 * 1024 * 1024) if bool(getattr(jt.flags, "use_acl", 0)) else (64 * 1024 * 1024)
+    if offload or total_numel > flat_cap:
         return False
     max_world = _flat_threshold("JITTOR_FSDP2_FLAT_MAX_WORLD_SIZE",
                                 _FLAT_MAX_WORLD_SIZE)
