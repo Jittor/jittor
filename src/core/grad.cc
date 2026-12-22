@@ -326,7 +326,7 @@ struct AmpGradGuard {
     }
 };
 
-VarPtr make_grad(Op* op, Var* out, Var* dout, Var* x, int x_index) {
+VarPtr make_grad(Op* op, Var* out, Var* dout, Var* x, int x_index, bool* read_saved_var = nullptr) {
     if (dout == nullptr) return nullptr;
     if (x_index<0) return nullptr;
     LOGvvvv << "Make grad op:" >> op->name() << "inputs:" >> op->inputs()
@@ -337,6 +337,8 @@ VarPtr make_grad(Op* op, Var* out, Var* dout, Var* x, int x_index) {
     BackwardStorageReadScope storage_reads(op);
     auto dx = op->grad(out, dout, x, x_index);
     if (dx) check_backward_storage_read(dx.ptr);
+    if (read_saved_var && storage_reads.read_saved_var)
+        *read_saved_var = true;
     // A null dx is an ordinary path, not an error: floor/round/ceil, mod,
     // floor_divide, the bitwise ops and the default Op::grad all return one.
     // The guard used to test the input x and then dereference the result.
@@ -585,6 +587,7 @@ struct GradScratch {
     NodeIndex consumed_grouped_ops;
     NodeIndex grad_held_idx;
     vector<uint8_t> gvar_held;
+    vector<Op*> saved_state_ops;
     vector<GradOpSnapshot> outgoing;
     vector<pair<Var*, int>> snapshot_outputs;
     vector<int> snapshot_input_grad_ids;
@@ -606,6 +609,7 @@ struct GradScratch {
         clear_and_cap(target_id);
         clear_and_cap(is_target);
         clear_and_cap(gvar_held);
+        clear_and_cap(saved_state_ops);
         clear_and_cap(outgoing, 4096);
         clear_and_cap(snapshot_outputs, 8192);
         clear_and_cap(snapshot_input_grad_ids, 8192);
@@ -673,18 +677,54 @@ vector<VarPtr> grad(
     // No auto-flush while the backward graph is half built; see
     // `SubmissionPipeline::grad_construction_depth`.
     GradConstructionScope construction(runtime_submission_pipeline());
-    // A var whose differentiability an earlier backward gave up (see the
-    // retain_graph branch at the end of this function). Reaching one means the
-    // caller is backwarding through a graph that was already released.
-    Var* released = loss->flag(VarFlags::_graph_freed) ? loss : nullptr;
+    // A node whose differentiability or saved backward state an earlier
+    // non-retained backward gave up (see the retain_graph branch at the end of
+    // this function). Reaching one means the caller is backwarding through a
+    // graph that was already released.
+    Node* released = loss->flag(VarFlags::_graph_freed) ? static_cast<Node*>(loss) : nullptr;
     GradScratchLease scratch_lease;
     auto& scratch = *scratch_lease;
+    auto& saved_state_ops = scratch.saved_state_ops;
+    saved_state_ops.clear();
+    // Forward reachability from targets along differentiable edges only:
+    // skip control-only dependencies, stopped producers (e.g. detach()),
+    // frozen intermediates, and user-stopped vars, while still traversing
+    // vars marked `_graph_freed` so a second backward reports the release.
+    auto can_traverse_forward = [](Node* node) -> bool {
+        if (node->is_var()) {
+            Var* v = node->var();
+            if (v->flag(VarFlags::_requires_grad_disabled))
+                return false;
+            if (v->is_stop_grad() && !v->flag(VarFlags::_graph_freed))
+                return false;
+            return true;
+        }
+        return !node->is_stop_grad();
+    };
     // successors of targets
     auto& ts = scratch.ts;
     ts.assign(targets.begin(), targets.end());
-    // bfs visit find all successors of targets
     LOGvv << "Size of successors:" << ts.size();
-    bfs_forward(ts, [](Node*){ return true; });
+    {
+        TraversalEpoch epoch("grad_bfs_forward");
+        size_t i = 0;
+        for (Node* node : ts) epoch.mark(node);
+        while (i < ts.size()) {
+            Node* node = ts[i++];
+            if (!can_traverse_forward(node))
+                continue;
+            for (auto& o : node->_outputs) {
+                if (o.index < 0)
+                    continue;
+                if (!is_requires_grad_disabled_edge(node, o.node)
+                        && !epoch.marked(o.node)
+                        && can_traverse_forward(o.node)) {
+                    epoch.mark(o.node);
+                    ts.push_back(o.node);
+                }
+            }
+        }
+    }
     auto& successors = scratch.successors;
     successors.reset(ts.size());
     for (Node* node : ts) successors[node] = 1;
@@ -693,24 +733,40 @@ vector<VarPtr> grad(
     gnodes.reserve(ts.size());
     if (successors.has(loss))
         gnodes.push_back(loss);
-    bfs_backward(gnodes, [&](Node* node) {
-        if (!successors.has(node))
-            return false;
-        if (node->is_var() && node->var()->flag(VarFlags::_graph_freed))
-            released = node->var();
-        if (node->is_stop_grad()
-            || (node->is_var()
-                && node->var()->flag(VarFlags::_requires_grad_disabled)))
-            return false;
-        return true;
-    });
+    {
+        TraversalEpoch epoch("grad_bfs_backward");
+        size_t i = 0;
+        for (Node* node : gnodes) epoch.mark(node);
+        while (i < gnodes.size()) {
+            Node* node = gnodes[i++];
+            for (auto& in : node->_inputs) {
+                if (in.is_control())
+                    continue;
+                Node* next = in.node;
+                if (is_requires_grad_disabled_edge(next, node)
+                        || epoch.marked(next)
+                        || !successors.has(next))
+                    continue;
+                if (next->is_var() && next->var()->flag(VarFlags::_graph_freed))
+                    released = next;
+                else if (!next->is_var() && next->op()->saved_state_released)
+                    released = next;
+                if (next->is_stop_grad()
+                        || (next->is_var()
+                            && next->var()->flag(VarFlags::_requires_grad_disabled)))
+                    continue;
+                epoch.mark(next);
+                gnodes.push_back(next);
+            }
+        }
+    }
     if (released)
         USER_ERROR << "Trying to backward through the graph a second time. This"
             << "backward graph was released by an earlier backward with"
             << "retain_graph=False and cannot be walked again; continuing would"
             << "silently produce zero gradients. Pass retain_graph=True to the"
             << "first backward if you need to backward through the same graph"
-            << "twice, or rebuild the forward pass. Released var:" << released;
+            << "twice, or rebuild the forward pass. Released node:" << released;
     LOGvv << "Size of grad nodes:" << gnodes.size();
     
     auto& sorted = scratch.sorted;
@@ -1169,6 +1225,8 @@ vector<VarPtr> grad(
                     op->grads(douts, dins);
                     for (int j=0; j<n_i; ++j)
                         if (dins[j]) check_backward_storage_read(dins[j].ptr);
+                    if (storage_reads.read_saved_var)
+                        saved_state_ops.push_back(op);
                 }
                 for (int i=0; i<n_i; i++) {
                     int id = snapshot_input_grad_ids[snapshot.in_begin + i];
@@ -1230,8 +1288,11 @@ vector<VarPtr> grad(
                         assign_attrs(grad.ptr, var);
                         continue;
                     }
+                    bool read_saved = false;
                     VarPtr dvar = make_grad(
-                        op, out, dout, var, snapshot.input_index);
+                        op, out, dout, var, snapshot.input_index, &read_saved);
+                    if (read_saved)
+                        saved_state_ops.push_back(op);
                     dvar = normalize_recorded_gradient(var, move(dvar));
                     if (dvar && dvar->num>=0 && var->num>0 && !var->recorded_gradient_shape) {
                         // var->num == 0 represents a any match var
@@ -1352,6 +1413,14 @@ vector<VarPtr> grad(
         for (auto& r : results)
             if (r) mark_held(r.ptr);
         SetupFreeBuffer setup_free_buffer;
+        // Record saved-state consumption on each differentiated non-view op
+        // before teardown may release unheld nodes. This preserves pure
+        // storage-view edges for sibling losses while catching repeated
+        // backward through ops like `h * h` or `h.exp()` whose outputs are held.
+        for (Op* op : saved_state_ops) {
+            if (op && !op->is_storage_view())
+                op->saved_state_released = true;
+        }
         // Mark before releasing: set_stop_grad drops backward liveness and can
         // queue the node for free. The mark records *why* this var stopped
         // being differentiable -- stop_grad alone cannot say -- so a later
@@ -1365,11 +1434,23 @@ vector<VarPtr> grad(
             if (gvar_held[i] && v->input() && backward_grad_fn(v))
                 v->set_flag(VarFlags::_had_backward_producer);
         }
-        for (int i=int(gvars.size())-1; i>=0; i--)
-            if (!gvar_held[i] && gvars[i]->liveness.backward.active()) {
-                gvars[i]->set_flag(VarFlags::_graph_freed);
-                gvars[i]->set_stop_grad();
-            }
+        for (int i=int(gvars.size())-1; i>=0; i--) {
+            Var* v = gvars[i];
+            if (gvar_held[i] || !v->liveness.backward.active())
+                continue;
+            // Pure storage-view intermediates (reshape, strided slice, expand,
+            // reinterpret, clone, storage-view transpose) own no independent
+            // activation buffer: their storage is released by pending liveness
+            // once forward consumers finish, and their backward only uses
+            // static layout metadata. Stopping them here would sever finished
+            // view edges under a live base and silently drop sibling branches'
+            // gradients (or break released-graph reachability on same-loss
+            // second backward) while freeing zero device memory.
+            if (Op* prod = v->input(); prod && prod->is_storage_view())
+                continue;
+            v->set_flag(VarFlags::_graph_freed);
+            v->set_stop_grad();
+        }
         if (has_any_grad) {
             for (size_t i=0; i<grads.size(); i++)
                 if (grads[i] && grad_held_idx.get(grads[i].ptr) == 0) {

@@ -681,6 +681,39 @@ void Node::finish_pending_liveness() {
     run_liveness_queue_locked("finish_pending_liveness");
 }
 
+bool finish_eager_storage_view_fast(Op* op, Var* source, Var* view) {
+    CHECK_NODE_EXIST(op);
+    CHECK_NODE_EXIST(source);
+    CHECK_NODE_EXIST(view);
+    std::lock_guard<GraphMutationMutex> guard(graph_mutation_mutex());
+    if (!liveness_queue.empty() || !free_buffer().empty()
+            || op->is_finished() || view->is_finished()
+            || op->flags.get(NodeFlags::_queued_for_free)
+            || view->flags.get(NodeFlags::_queued_for_free)
+            || op->is_stop_grad() || view->is_stop_grad()
+            || op->flag(OpFlags::_no_input_storage)
+            || !op->liveness.forward.active()
+            || op->_inputs.size() != 1 || op->_outputs.size() != 1
+            || op->_inputs[0].node != source
+            || op->_outputs[0].node != view
+            || source->liveness.pending.count() <= 1
+            || op->liveness.pending.count() != 1
+            || view->liveness.pending.count() != 1
+            || !view->liveness.backward.active())
+        return false;
+    // Exact state transition of finish_unfused(op) when neither node crosses
+    // zero on forward/backward and source's pending count stays active:
+    // 1) op becomes finished and drops 1 pending count on source.
+    // 2) view becomes finished and drops 1 pending count on op (op is already
+    //    finished, so no further propagation; b3 is retained because op is
+    //    forward-active and view is not stop_grad).
+    op->flags.set(NodeFlags::_finished);
+    source->liveness.pending.release();
+    view->flags.set(NodeFlags::_finished);
+    op->liveness.pending.release();
+    return true;
+}
+
 void Node::release_inputs() {
     CHECK_EXIST;
     if (!_inputs.size()) return;

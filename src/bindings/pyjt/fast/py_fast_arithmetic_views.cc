@@ -1865,8 +1865,7 @@ PyObject* storage_view(PyObject* self, const NanoVector& shape) {
                 } else if (known != src->num) {
                     ok = false;
                 }
-                if (ok && src->allocator->share_with(
-                        static_cast<size_t>(src->size), src->allocation, src->storage_offset_bytes)) {
+                if (ok) {
                     NanoVector resolved;
                     for (int i = 0; i < nd; ++i)
                         resolved.push_back(i == neg_idx ? inferred : shape[i]);
@@ -1880,46 +1879,33 @@ PyObject* storage_view(PyObject* self, const NanoVector& shape) {
                     for (int i = 0; i < nd; ++i) out_strides.push_back(stride_buf[i]);
 
                     VarPtr vp(resolved, src->dtype());
-                    vp->storage_strides = out_strides;
-                    vp->storage_offset_bytes = src->storage_offset_bytes;
-                    int64 src_cap = src->storage_capacity_bytes;
-                    if (src_cap < 0) {
-                        int64 span = src->storage_span_bytes();
-                        int64 off = static_cast<int64>(src->storage_offset_bytes);
-                        if (span > 0 && off <= std::numeric_limits<int64>::max() - span)
-                            src_cap = off + span;
-                    }
-                    vp->storage_capacity_bytes = src_cap;
-                    vp->mem_ptr = src->mem_ptr;
-                    vp->allocation = src->allocation;
-                    vp->allocator = src->allocator;
-                    vp->placement = src->placement;
-                    vp->device_id = src->device_id;
-                    vp->set_storage_version(src->storage_version_token());
-                    share_group_link(src, vp.ptr);
-                    AutogradPolicyOverride policy_scope({true, true});
-                    vp->set_flag(VarFlags::_stop_fuse, 1);
-                    if (autograd_policy.stop_outputs_when_inputs_stopped
-                            && (vp->dtype().is_float() || vp->dtype().is_complex())) {
-                        vp->flags.set(NodeFlags::_stop_grad, 0);
-                    } else {
-                        vp->set_stop_grad();
-                    }
-                    vp->finish_pending_liveness();
+                    if (materialize_shared_storage_alias(
+                            vp.ptr, src, 0,
+                            /*share_version=*/true, /*inherit_placement=*/true)) {
+                        AutogradPolicyOverride policy_scope({true, true});
+                        vp->set_flag(VarFlags::_stop_fuse, 1);
+                        if (autograd_policy.stop_outputs_when_inputs_stopped
+                                && (vp->dtype().is_float() || vp->dtype().is_complex())) {
+                            vp->flags.set(NodeFlags::_stop_grad, 0);
+                        } else {
+                            vp->set_stop_grad();
+                        }
+                        vp->finish_pending_liveness();
 
-                    PyTypeObject* wrap_type = Py_TYPE(self);
-                    if (eager_param_type && wrap_type == reinterpret_cast<PyTypeObject*>(eager_param_type)
-                            && eager_tensor_type) {
-                        wrap_type = reinterpret_cast<PyTypeObject*>(eager_tensor_type);
+                        PyTypeObject* wrap_type = Py_TYPE(self);
+                        if (eager_param_type && wrap_type == reinterpret_cast<PyTypeObject*>(eager_param_type)
+                                && eager_tensor_type) {
+                            wrap_type = reinterpret_cast<PyTypeObject*>(eager_tensor_type);
+                        }
+                        PyObject* raw_res = make_py_var_typed(wrap_type, std::move(vp), false);
+                        if (!raw_res) return nullptr;
+                        PyObjHolder result(raw_res);
+                        auto* out_holder = GET_RAW_PTR(VarHolder, result.obj);
+                        out_holder->attach_view(
+                            holder,
+                            VarViewStep(NanoVector(resolved), NanoVector(out_strides), 0, src->dtype()));
+                        return result.release();
                     }
-                    PyObject* raw_res = make_py_var_typed(wrap_type, std::move(vp), false);
-                    if (!raw_res) return nullptr;
-                    PyObjHolder result(raw_res);
-                    auto* out_holder = GET_RAW_PTR(VarHolder, result.obj);
-                    out_holder->attach_view(
-                        holder,
-                        VarViewStep(NanoVector(resolved), NanoVector(out_strides), 0, src->dtype()));
-                    return result.release();
                 }
             }
         }
@@ -2272,32 +2258,14 @@ PyObject* storage_permute_by(PyObject* self, VarHolder* holder, const NanoVector
             if (out_strides_arr[i] < 0) { nonneg = false; break; }
         }
         if (nonneg) {
-            int64 span_elems = 1;
-            for (int i = 0; i < nd; ++i)
-                span_elems += (out_shape[i] - 1) * out_strides_arr[i];
-            const size_t span_bytes = static_cast<size_t>(span_elems * src->dsize());
-            if (span_bytes > 0 && src->allocator->share_with(
-                    span_bytes, src->allocation, src->storage_offset_bytes)) {
-                NanoVector out_strides;
-                for (int i = 0; i < nd; ++i) out_strides.push_back(out_strides_arr[i]);
-                VarPtr vp(out_shape, src->dtype());
-                vp->set_storage_strides(out_strides);
-                vp->storage_offset_bytes = src->storage_offset_bytes;
-                int64 src_cap = src->storage_capacity_bytes;
-                if (src_cap < 0) {
-                    int64 sspan = src->storage_span_bytes();
-                    int64 off = static_cast<int64>(src->storage_offset_bytes);
-                    if (sspan > 0 && off <= std::numeric_limits<int64>::max() - sspan)
-                        src_cap = off + sspan;
-                }
-                vp->storage_capacity_bytes = src_cap;
-                vp->mem_ptr = src->mem_ptr;
-                vp->allocation = src->allocation;
-                vp->allocator = src->allocator;
-                vp->placement = src->placement;
-                vp->device_id = src->device_id;
-                vp->set_storage_version(src->storage_version_token());
-                share_group_link(src, vp.ptr);
+            NanoVector out_strides;
+            for (int i = 0; i < nd; ++i) out_strides.push_back(out_strides_arr[i]);
+            VarPtr vp(out_shape, src->dtype());
+            vp->set_storage_strides(out_strides);
+            if (vp->storage_span_bytes() > 0
+                    && materialize_shared_storage_alias(
+                        vp.ptr, src, 0,
+                        /*share_version=*/true, /*inherit_placement=*/true)) {
                 AutogradPolicyOverride policy_scope({true, true});
                 vp->set_flag(VarFlags::_stop_fuse, 1);
                 if (autograd_policy.stop_outputs_when_inputs_stopped

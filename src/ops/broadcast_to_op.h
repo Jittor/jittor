@@ -22,6 +22,7 @@ struct BroadcastToOp final : Op {
     bool expand_is_view = false;
     bool pending_dynamic_infer = false;
     bool is_storage_view() const override { return expand_is_view; }
+    bool supports_eager_storage_view() const override { return expand_is_view && y == nullptr; }
     bool needs_shape_reinfer() const override { return pending_dynamic_infer; }
     void run() override;
     Var* x, * y, * z;

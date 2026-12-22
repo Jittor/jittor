@@ -18,6 +18,10 @@ void infer_index_slices(Var* input, VarSlices& slices, int& first_var_axis, int&
 struct GetitemOp : Op {
     static constexpr bool accepts_storage_strides = true;
     bool is_storage_view() const override { return storage_view; }
+    bool supports_eager_storage_view() const override {
+        return storage_view && _outputs.size() == 1
+            && !ns.get(_inplace) && !flag(OpFlags::_custom_flag);
+    }
     static constexpr jittor::NanoString::Flags _inplace = (jittor::NanoString::Flags)0;
     VarSlices vs;
     VarSlices raw_vs;

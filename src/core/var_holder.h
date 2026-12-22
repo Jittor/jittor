@@ -1295,6 +1295,8 @@ bool state_capture_active();
 void note_shape_readback();
 // @pyjt(_eager_other_dispatch_count)
 int64 eager_other_dispatch_count();
+// @pyjt(_eager_storage_view_count)
+int64 eager_storage_view_count();
 
 /**
     Start recording which live holders get rebound to a different Var.

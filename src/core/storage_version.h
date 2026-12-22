@@ -186,6 +186,7 @@ struct SavedStorageVersion {
 struct BackwardStorageReadScope {
     const Op* op;
     const BackwardStorageReadScope* previous;
+    mutable bool read_saved_var = false;
     explicit BackwardStorageReadScope(const Op* op);
     ~BackwardStorageReadScope();
 };

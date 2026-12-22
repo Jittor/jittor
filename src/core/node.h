@@ -722,6 +722,10 @@ public:
     void deepen(int depth) { depth_ += depth - 1; }
 };
 EXTERN_LIB GraphMutationMutex& graph_mutation_mutex();
+// Fast single-lock liveness finish for an eager-materialized single-input /
+// single-output differentiable storage view whose producer stays alive for
+// autograd. Returns false when the caller must fall back to finish_unfused().
+bool finish_eager_storage_view_fast(Op* op, Var* source, Var* view);
 
 struct SetupFreeBuffer {
 

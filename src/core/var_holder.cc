@@ -1592,27 +1592,20 @@ VarHolder* VarHolder::storage_flat_view() {
         dt = ns_uint8;
         flat_shape.push_back((int64)total_bytes);
     }
-    if (var->allocator->can_share()
-            && var->allocator->share_with(total_bytes, var->allocation, 0)) {
+    if (var->allocator->can_share()) {
         VarPtr flat(flat_shape, dt);
-        flat->device_id = var->device_id;
-        flat->placement = var->placement;
-        flat->set_flag(VarFlags::_host_resident, var->flag(VarFlags::_host_resident));
-        flat->set_stop_grad();
-        flat->set_storage_version(var->storage_version_token());
-        flat->mem_ptr = span == 0
-            ? var->mem_ptr
-            : ((char*)var->mem_ptr) - var->storage_offset_bytes;
-        flat->storage_offset_bytes = 0;
-        flat->storage_capacity_bytes = static_cast<int64>(total_bytes);
-        flat->allocation = var->allocation;
-        flat->allocator = var->allocator;
-        share_group_link(var, flat.ptr);
-        flat->autograd_alias = std::make_shared<AutogradAliasState>();
-        flat->autograd_alias->version = ensure_autograd_alias()->version;
-        flat->autograd_alias->creation_version = *flat->autograd_alias->version;
-        flat->finish_pending_liveness();
-        return new VarHolder(move(flat));
+        const int64 rel_to_base = -static_cast<int64>(var->storage_offset_bytes);
+        if (materialize_shared_storage_alias(
+                flat.ptr, var, rel_to_base,
+                /*share_version=*/true, /*inherit_placement=*/true)) {
+            flat->set_stop_grad();
+            flat->storage_capacity_bytes = static_cast<int64>(total_bytes);
+            flat->autograd_alias = std::make_shared<AutogradAliasState>();
+            flat->autograd_alias->version = ensure_autograd_alias()->version;
+            flat->autograd_alias->creation_version = *flat->autograd_alias->version;
+            flat->finish_pending_liveness();
+            return new VarHolder(move(flat));
+        }
     }
     return new VarHolder(ready_storage_alias(this));
 }
@@ -2845,31 +2838,19 @@ static VarPtr materialized_storage_alias(Var* var) {
             && !var->flag(VarFlags::_kept)
             && !var->flag(VarFlags::_execution_failed)
             && !keep_graph && !graph_capture_active() && !state_capture_active()
-            && async_exec_inflight.load(std::memory_order_acquire) == 0
-            && var->allocator->share_with(span, var->allocation, var->storage_offset_bytes)) {
+            && async_exec_inflight.load(std::memory_order_acquire) == 0) {
         VarPtr vp(var->shape, var->dtype());
         if (var->flag(VarFlags::_is_scalar)) vp->set_flag(VarFlags::_is_scalar, 1);
         vp->storage_strides = var->storage_strides;
-        vp->storage_offset_bytes = var->storage_offset_bytes;
-        int64 src_cap = var->storage_capacity_bytes;
-        if (src_cap < 0) {
-            int64 off = static_cast<int64>(var->storage_offset_bytes);
-            if (static_cast<int64>(span) > 0
-                    && off <= std::numeric_limits<int64>::max() - static_cast<int64>(span))
-                src_cap = off + static_cast<int64>(span);
+        if (materialize_shared_storage_alias(
+                vp.ptr, var, 0,
+                /*share_version=*/false, /*inherit_placement=*/true)) {
+            if (var->name.ptr) vp->name = var->name;
+            vp->set_flag(VarFlags::_stop_fuse, 1);
+            vp->set_stop_grad();
+            vp->finish_pending_liveness();
+            return vp;
         }
-        vp->storage_capacity_bytes = src_cap;
-        vp->mem_ptr = var->mem_ptr;
-        vp->allocation = var->allocation;
-        vp->allocator = var->allocator;
-        vp->placement = var->placement;
-        vp->device_id = var->device_id;
-        if (var->name.ptr) vp->name = var->name;
-        share_group_link(var, vp.ptr);
-        vp->set_flag(VarFlags::_stop_fuse, 1);
-        vp->set_stop_grad();
-        vp->finish_pending_liveness();
-        return vp;
     }
     return {};
 }

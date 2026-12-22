@@ -48,6 +48,10 @@ struct Op : Node {
     // The Python stack that built this op, while the memory history records
     // stacks (runtime/profiler/memory_history.h); 0 otherwise.
     uint32 memory_stack = 0;
+    // Non-retained backward differentiated this op and read at least one of its
+    // forward input/output Vars (consumed saved backward state). Fits in the
+    // natural alignment padding before `rematerialization_owner`.
+    bool saved_state_released = false;
     // Functional construction provenance; temporary fused wrappers never
     // replace the ownership of their original member producers.
     uint64 rematerialization_owner = 0;
@@ -57,6 +61,11 @@ struct Op : Node {
     static constexpr bool mutates_storage_inputs = false;
     static constexpr bool accepts_cpu_scalar_operands = false;
     virtual bool is_storage_view() const { return false; }
+    // Positive opt-in for eager storage-view materialization at the tail of
+    // Op::init(). Must only return true when the op performs no kernel or copy,
+    // has already established view->share_with(source, offset) in infer_shape(),
+    // and requires no deferred gopt or execution-time side effect.
+    virtual bool supports_eager_storage_view() const { return false; }
     virtual bool needs_shape_reinfer() const { return false; }
     static constexpr uint32 backend_mask = OpBackendAny;
     // The outputs until the op maker takes them over. Inline: almost every op
