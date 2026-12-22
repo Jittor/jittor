@@ -41,16 +41,37 @@ class ClampScalarACL(jt.Function):
         return jt.ternary(in_range, grad_output, jt.zeros_like(grad_output))
 
 
+_CE_UNARY_CLAMP = None
+_CE_UNARY_CLAMP_PROBED = False
+
+
 def clamp_scalar_fast(x, min_val, max_val, has_min, has_max):
+    global _CE_UNARY_CLAMP, _CE_UNARY_CLAMP_PROBED
     if getattr(jt.flags, "no_grad", 0) or x.is_stop_grad():
         hmin, hmax = bool(has_min), bool(has_max)
-        return _clamp_scalar_emit(x, 0.0 if not hmin else float(min_val), 0.0 if not hmax else float(max_val), hmin, hmax)
+        lo = 0.0 if not hmin else float(min_val)
+        hi = 0.0 if not hmax else float(max_val)
+        if not _CE_UNARY_CLAMP_PROBED:
+            _CE_UNARY_CLAMP = getattr(jt.core, "_cuda_eager_unary", None)
+            _CE_UNARY_CLAMP_PROBED = True
+        if _CE_UNARY_CLAMP is not None:
+            cflags = (1 if hmin else 0) | (2 if hmax else 0)
+            out = _CE_UNARY_CLAMP(x, 27, lo, hi, cflags)
+            if out is not None:
+                return out
+        return _clamp_scalar_emit(x, lo, hi, hmin, hmax)
     return ClampScalarACL.apply(x, min_val, max_val, has_min, has_max)
 
 
 class _UnaryFuncACL(jt.Function):
     _op_name = ""
     _save = "none"
+
+    @classmethod
+    def apply(cls, x):
+        if jt.flags.no_grad or x.is_stop_grad():
+            return _unary_emit(cls._op_name, x)
+        return cls()._run_call(x)
 
     def execute(self, x):
         y = _unary_emit(self._op_name, x)
@@ -116,6 +137,16 @@ def _broadcast_shape(s1, s2):
 
 
 class LogAddExpACL(jt.Function):
+    @classmethod
+    def apply(cls, a, b):
+        if jt.flags.no_grad or (a.is_stop_grad() and b.is_stop_grad()):
+            out_shape = _broadcast_shape(a.shape, b.shape)
+            if out_shape is None:
+                raise ValueError(f"logaddexp shapes {tuple(a.shape)} and {tuple(b.shape)} cannot broadcast")
+            prog = cached_program(_PROGRAMS, "logaddexp", lambda: acl_program("LogAddExp", 2, 1))
+            return acl_emit(prog, [a, b], [a.dtype], [out_shape])[0]
+        return cls()._run_call(a, b)
+
     def execute(self, a, b):
         out_shape = _broadcast_shape(a.shape, b.shape)
         if out_shape is None:

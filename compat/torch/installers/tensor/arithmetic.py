@@ -165,8 +165,21 @@ if (n > 0) {
     return out
 
 
+_CE_BINARY_LOGADDEXP = None
+_CE_BINARY_LOGADDEXP_PROBED = False
+
+
 def logaddexp(input, other):
     """Return ``log(exp(input) + exp(other))`` without overflowing exp()."""
+    global _CE_BINARY_LOGADDEXP, _CE_BINARY_LOGADDEXP_PROBED
+    if not _CE_BINARY_LOGADDEXP_PROBED:
+        import jittor as _jt_ce
+        _CE_BINARY_LOGADDEXP = getattr(_jt_ce.core, "_cuda_eager_binary", None)
+        _CE_BINARY_LOGADDEXP_PROBED = True
+    if _CE_BINARY_LOGADDEXP is not None:
+        out = _CE_BINARY_LOGADDEXP(input, other, 9)
+        if out is not None:
+            return out
     from importlib import import_module as _import_module
     from jittor._runtime.dispatch import backend_op
     from ..core import _promote_to_float_dtype

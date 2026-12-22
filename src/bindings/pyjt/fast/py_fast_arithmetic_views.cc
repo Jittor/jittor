@@ -1,4 +1,7 @@
 #include "bindings/pyjt/fast/py_fast_internal.h"
+#ifdef IS_ACL
+#include "acl_runtime.h"
+#endif
 #include "ops/binary_op.h"
 #include "ops/broadcast_to_op.h"
 #include "ops/unary_op.h"
@@ -1171,6 +1174,75 @@ PyObject* eager_cat(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObje
     if (!keywords && n == 2) dim = args[1];
     if (n == 1 && keywords && PyTuple_GET_SIZE(keywords) == 1
             && PyTuple_GET_ITEM(keywords, 0) == cat_dim_key) dim = args[1];
+#ifdef IS_ACL
+    if (((n == 1 && !keywords) || (dim && PyLong_CheckExact(dim)))
+            && runtime_flag_no_grad() && !amp_reg && !save_mem && !profiler_enable
+            && !step_trace_active() && runtime_use_cuda()
+            && accelerator_backend_id() == BackendId::Acl
+            && PyThreadState_GetID(PyThreadState_Get()) == PyLong_AsUnsignedLongLong(PyTuple_GET_ITEM(state, 3))
+            && PyList_GET_SIZE(PyTuple_GET_ITEM(state, 1)) == 0) {
+        PyObject* tensors = args[0];
+        if (PyTuple_CheckExact(tensors) || PyList_CheckExact(tensors)) {
+            int overflow = 0;
+            int64 axis = dim ? PyLong_AsLongLongAndOverflow(dim, &overflow) : 0;
+            if (!overflow) {
+                const Py_ssize_t count = PySequence_Fast_GET_SIZE(tensors);
+                if (count >= 2 && count <= 32) {
+                    PyObject** items = PySequence_Fast_ITEMS(tensors);
+                    Var* v0 = nullptr;
+                    int dev_id = -1;
+                    if (can_eager_cuda_var(items[0], v0, dev_id)
+                            && (!v0->placement.explicit_backend || v0->placement.device.backend == BackendId::Acl)) {
+                        int nd = static_cast<int>(v0->shape.size());
+                        int64 d = axis < 0 ? axis + nd : axis;
+                        if (nd >= 1 && nd <= 8 && d >= 0 && d < nd) {
+                            std::vector<Var*> vars;
+                            vars.reserve(static_cast<size_t>(count));
+                            vars.push_back(v0);
+                            int64 cat_dim_sum = v0->shape[d];
+                            bool all_ok = true;
+                            for (Py_ssize_t i = 1; i < count; ++i) {
+                                Var* vi = nullptr;
+                                int dev_i = -1;
+                                if (!can_eager_cuda_var(items[i], vi, dev_i) || dev_i != dev_id
+                                        || vi->dtype() != v0->dtype()
+                                        || static_cast<int>(vi->shape.size()) != nd
+                                        || (vi->placement.explicit_backend && vi->placement.device.backend != BackendId::Acl)) {
+                                    all_ok = false;
+                                    break;
+                                }
+                                for (int k = 0; k < nd; ++k) {
+                                    if (k != d && vi->shape[k] != v0->shape[k]) {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                }
+                                if (!all_ok) break;
+                                cat_dim_sum += vi->shape[d];
+                                vars.push_back(vi);
+                            }
+                            if (all_ok) {
+                                NanoVector out_shape;
+                                for (int k = 0; k < nd; ++k)
+                                    out_shape.push_back_check_overflow(k == d ? cat_dim_sum : v0->shape[k]);
+                                VarPtr out;
+                                bool launched = false;
+                                {
+                                    FastEagerCudaScope scope(dev_id, true);
+                                    out = alloc_cuda_var(out_shape, v0->dtype(), dev_id, false);
+                                    launched = acl_eager_cat(vars, static_cast<int>(d), out.ptr);
+                                }
+                                if (launched) {
+                                    return wrap_like(items[0], new VarHolder(std::move(out)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
     if (((n == 1 && !keywords) || (dim && PyLong_CheckExact(dim)))
             && (eager_cuda_arithmetic(PyTuple_GET_ITEM(state, 1),
                                      PyLong_AsUnsignedLongLong(PyTuple_GET_ITEM(state, 3)))
@@ -3284,7 +3356,8 @@ PyObject* fast_where_call(PyObject* state, PyObject* const* args, Py_ssize_t n, 
                     && !has_blocking_torch_wrapper_state(a_obj)
                     && !has_blocking_torch_wrapper_state(b_obj)) {
                 if (runtime_flag_no_grad()
-                        && accelerator_backend_id() == BackendId::Cuda) {
+                        && (accelerator_backend_id() == BackendId::Cuda
+                            || (runtime_use_cuda() && accelerator_backend_id() == BackendId::Acl))) {
                     PyObject* eager = cuda_eager_where(c_obj, a_obj, b_obj);
                     if (!eager) return nullptr;
                     if (eager != Py_None) return eager;
@@ -3376,6 +3449,17 @@ PyObject* fast_stack_call(PyObject* state, PyObject* const* args, Py_ssize_t n, 
                     Var* v0 = GET_RAW_PTR(VarHolder, items[0])->var;
                     int nd = static_cast<int>(v0->shape.size());
                     int64 d = dim < 0 ? dim + nd + 1 : dim;
+#ifdef IS_ACL
+                    if (d >= 0 && d <= nd && v0->num > 0
+                            && !v0->has_dynamic_shape() && !v0->has_unresolved_storage_layout()
+                            && runtime_flag_no_grad()
+                            && runtime_use_cuda() && accelerator_backend_id() == BackendId::Acl) {
+                        PyObject* eager = cuda_eager_stack(seq_obj, static_cast<int>(d));
+                        if (!eager) return nullptr;
+                        if (eager != Py_None) return eager;
+                        Py_DECREF(eager);
+                    }
+#endif
                     if (d >= 0 && d <= nd && v0->num > 0
                             && !v0->has_dynamic_shape() && !v0->has_unresolved_storage_layout()
                             && v0->placement.explicit_backend

@@ -8,7 +8,36 @@ import numpy as np
 import jittor as jt
 from .ops.multinomial_op import multinomial_acl
 from .ops.clamp_op import ClampACL
-from .ops.triu_op import TriuACL
+from .ops.triu_op import (
+    TriuACL,
+    TrilACL,
+    DiagACL,
+    CumminACL,
+    histc_acl_call,
+    Atan2ACL,
+)
+from .ops.pad_op import SpatialPadACL
+from .ops.sort_op import (
+    argsort_acl_call,
+    KthvalueACL,
+    MedianDimACL,
+    median_full_acl_call,
+    searchsorted_acl_call,
+    unique2_acl_call,
+)
+from .ops.pointwise_op import (
+    clamp_scalar_fast,
+    RsqrtACL,
+    Log2ACL,
+    Expm1ACL,
+    ReciprocalACL,
+    SignACL,
+    TruncACL,
+    isfinite_emit,
+    isinf_emit,
+    LogAddExpACL,
+    VarStdACL,
+)
 from .ops.flip_op import FlipACL
 from .ops.concat_op import ConcatACL, SplitWithSizeACL
 from .ops.gather_scatter_op import GatherACL, ScatterACL
@@ -77,28 +106,24 @@ def triu_acl(x, diagonal=0):
 
 def tril_acl(input, diagonal=0):
     if input.ndim >= 2 and _dt_in(input, _ACL_FLOAT_AND_INT_DTYPES):
-        from .ops.triu_op import TrilACL
         return TrilACL.apply(input, diagonal)
     return None
 
 
 def diag_acl(x, diagonal=0):
     if x.ndim in (1, 2) and x.numel() > 0 and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES):
-        from .ops.triu_op import DiagACL
         return DiagACL.apply(x, diagonal)
     return None
 
 
 def cummin_acl(x, dim):
     if x.ndim >= 1 and x.numel() > 0 and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES):
-        from .ops.triu_op import CumminACL
         return CumminACL.apply(x, dim)
     return None
 
 
 def histc_acl(x, bins, min_val, max_val):
     if x.numel() > 0 and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES):
-        from .ops.triu_op import histc_acl_call
         return histc_acl_call(x, bins, min_val, max_val)
     return None
 
@@ -108,7 +133,6 @@ def atan2_acl(y, x):
             and y.numel() > 0 and x.numel() > 0
             and _dt_in(y, ("float16", "bfloat16", "float32"))
             and _jittor_dtype_name(y.dtype) == _jittor_dtype_name(x.dtype)):
-        from .ops.triu_op import Atan2ACL
         return Atan2ACL.apply(y, x)
     return None
 
@@ -145,7 +169,6 @@ def spatial_pad_acl(x, padding, mode):
     dt = _jittor_dtype_name(x.dtype)
     if dt not in _ACL_FLOAT_AND_INT_DTYPES:
         return None
-    from .ops.pad_op import SpatialPadACL
     if dt == "bfloat16" and mode in ("replicate", "circular"):
         return SpatialPadACL.apply(x.cast("float32"), padding, mode).cast("bfloat16")
     return SpatialPadACL.apply(x, padding, mode)
@@ -155,21 +178,18 @@ def argsort_indices_acl(x, dim, descending):
     if x.ndim >= 1 and x.numel() > 0 and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES):
         if _dt_in(x, ("bfloat16",)) and soc_name().startswith("Ascend310P"):
             return None
-        from .ops.sort_op import argsort_acl_call
         return argsort_acl_call(x, dim, descending)
     return None
 
 
 def kthvalue_acl(x, k, dim, keepdim):
     if x.ndim >= 1 and x.numel() > 0 and _dt_in(x, ("float16", "bfloat16", "float32", "int32")):
-        from .ops.sort_op import KthvalueACL
         return KthvalueACL.apply(x, k, dim, keepdim)
     return None
 
 
 def median_acl(x, dim=None, keepdim=False):
     if x.ndim >= 1 and x.numel() > 0 and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES):
-        from .ops.sort_op import MedianDimACL, median_full_acl_call
         if dim is None:
             return median_full_acl_call(x)
         return MedianDimACL.apply(x, dim, keepdim)
@@ -181,7 +201,6 @@ def searchsorted_acl(sorted_seq, values, right, out_int32):
             and sorted_seq.numel() > 0 and values.numel() > 0
             and _dt_in(sorted_seq, _ACL_FLOAT_AND_INT_DTYPES)
             and _jittor_dtype_name(sorted_seq.dtype) == _jittor_dtype_name(values.dtype)):
-        from .ops.sort_op import searchsorted_acl_call
         return searchsorted_acl_call(sorted_seq, values, right, out_int32)
     return None
 
@@ -189,7 +208,6 @@ def searchsorted_acl(sorted_seq, values, right, out_int32):
 def unique_acl(x, sorted=True, return_inverse=False, return_counts=False, dim=None):
     if (dim is None and x.numel() > 0
             and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES + ("bool",))):
-        from .ops.sort_op import unique2_acl_call
         return unique2_acl_call(x, sorted=sorted, return_inverse=return_inverse, return_counts=return_counts)
     return None
 
@@ -622,7 +640,6 @@ def clamp_acl(x, min_v=None, max_v=None):
         return None
     if has_min and has_max and lo > hi:
         return None
-    from .ops.pointwise_op import clamp_scalar_fast
     return clamp_scalar_fast(x, lo, hi, has_min, has_max)
 
 
@@ -632,28 +649,24 @@ def _math_float_ok(x):
 
 def rsqrt_acl(x):
     if _math_float_ok(x):
-        from .ops.pointwise_op import RsqrtACL
         return RsqrtACL.apply(x)
     return None
 
 
 def log2_acl(x):
     if _math_float_ok(x):
-        from .ops.pointwise_op import Log2ACL
         return Log2ACL.apply(x)
     return None
 
 
 def expm1_acl(x):
     if _math_float_ok(x):
-        from .ops.pointwise_op import Expm1ACL
         return Expm1ACL.apply(x)
     return None
 
 
 def reciprocal_acl(x):
     if _math_float_ok(x):
-        from .ops.pointwise_op import ReciprocalACL
         return ReciprocalACL.apply(x)
     return None
 
@@ -663,28 +676,24 @@ def sign_acl(x):
         dt = _jittor_dtype_name(x.dtype)
         if dt == "bfloat16" and not supports_bfloat16():
             return None
-        from .ops.pointwise_op import SignACL
         return SignACL.apply(x)
     return None
 
 
 def trunc_acl(x):
     if _math_float_ok(x):
-        from .ops.pointwise_op import TruncACL
         return TruncACL.apply(x)
     return None
 
 
 def isfinite_acl(x):
     if _math_float_ok(x):
-        from .ops.pointwise_op import isfinite_emit
         return isfinite_emit(x)
     return None
 
 
 def isinf_acl(x):
     if _math_float_ok(x):
-        from .ops.pointwise_op import isinf_emit
         return isinf_emit(x)
     return None
 
@@ -696,7 +705,6 @@ def logaddexp_acl(a, b):
         and b.numel() > 0
         and _jittor_dtype_name(a.dtype) == _jittor_dtype_name(b.dtype)
     ):
-        from .ops.pointwise_op import LogAddExpACL
         return LogAddExpACL.apply(a, b)
     return None
 
@@ -724,5 +732,4 @@ def var_std_acl(x, dim, correction, keepdim, is_std):
                     return None
                 seen.add(di)
                 norm_dims.append(di)
-    from .ops.pointwise_op import VarStdACL
     return VarStdACL.apply(x, norm_dims, int(correction), bool(keepdim), bool(is_std))

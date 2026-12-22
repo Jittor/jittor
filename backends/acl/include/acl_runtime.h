@@ -1,6 +1,7 @@
 #pragma once
 #include "core/common.h"
 #include <acl/acl.h>
+#include <vector>
 
 namespace jittor {
 
@@ -24,6 +25,16 @@ EXTERN_LIB bool acl_eager_memset_zero(void* ptr, size_t size, int dev_id);
 EXTERN_LIB bool acl_eager_gather(Var* x, int dim, Var* idx, Var* out);
 EXTERN_LIB bool acl_eager_matmul(
     Var* a, Var* b, Var* out, bool trans_a, bool trans_b, bool allow_hf32);
+EXTERN_LIB bool acl_eager_unary(
+    Var* x, int op_id, double p0, double p1, int flags, Var* out);
+EXTERN_LIB bool acl_eager_binary(Var* a, Var* b, int op_id, Var* out);
+EXTERN_LIB bool acl_eager_softmax(Var* x, int dim, bool is_log, Var* out);
+EXTERN_LIB bool acl_eager_where(Var* cond, Var* a, Var* b, Var* out);
+EXTERN_LIB bool acl_eager_cat(const std::vector<Var*>& inputs, int dim, Var* out);
+EXTERN_LIB bool acl_eager_stack(const std::vector<Var*>& inputs, int dim, Var* out);
+EXTERN_LIB bool acl_eager_layer_norm(Var* x, Var* weight, Var* bias, double eps, Var* out);
+EXTERN_LIB bool acl_eager_rms_norm(Var* x, Var* weight, double eps, Var* out);
+EXTERN_LIB bool acl_eager_cumsum(Var* x, int dim, Var* out);
 EXTERN_LIB bool acl_soc_supports_bfloat16();
 
 } // namespace jittor

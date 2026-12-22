@@ -31,7 +31,7 @@ def exp(input):
     with tensor_frontend(context.state['Var'], like=input):
         result = jt.exp(input)
         name = dtype_name(input.dtype)
-        if name in ('float16', 'bfloat16') and autocast_dtype() is None:
+        if name in ('float16', 'bfloat16') and autocast_dtype() is None and dtype_name(result.dtype) != name:
             result = result.cast(name)
         return result
 

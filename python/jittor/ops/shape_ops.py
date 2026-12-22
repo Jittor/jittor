@@ -1,5 +1,7 @@
+from jittor._core.flags import flags
 """Shape ops tensor operations."""
-from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._core.dtypes import dtype_name
+from jittor._core.flags import flags as _jittor_dtype_name
 
 from collections.abc import Sequence, Iterable
 from jittor_core import Var
@@ -608,6 +610,25 @@ def diagonal(input, offset=0, dim1=0, dim2=1):
             sizes.append(s)
             lsizes += 1
     out_shape = tuple(sizes + [diag_size])
+    if getattr(flags, "use_acl", 0) and isinstance(x, Var):
+        if diag_size == 0:
+            return x.reshape((-1,))[:0].reshape(out_shape)
+        if x.ndim == 2:
+            if dim1 == 0 and dim2 == 1:
+                return diag(x, offset)
+            return diag(x.transpose(1, 0), offset)
+        perm = [i for i in range(x.ndim) if i != dim1 and i != dim2] + [dim1, dim2]
+        x_p = x.permute(perm)
+        h = int(x_p.shape[-2])
+        w = int(x_p.shape[-1])
+        r0 = 0 if offset >= 0 else -offset
+        c0 = offset if offset >= 0 else 0
+        import jittor as _jt
+        k = _jt.arange(diag_size).cast("int64")
+        flat_idx = (k + r0) * w + (k + c0)
+        x_flat = x_p.reshape((-1, h * w))
+        gathered = x_flat.index_select(1, flat_idx)
+        return gathered.reshape(out_shape)
     return x.reindex(out_shape, indices)
 
 

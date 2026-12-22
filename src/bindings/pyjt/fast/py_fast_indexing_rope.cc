@@ -1884,6 +1884,34 @@ PyObject* fast_clamp(PyObject* self, PyObject* min_v, PyObject* max_v) {
     NanoString dtype = x->dtype();
     bool is_float = clamp_float_dtype(dtype);
     if (!is_float && !clamp_int_dtype(dtype)) return not_implemented();
+#ifdef IS_ACL
+    if ((dtype == ns_float32 || dtype == ns_float16 || dtype == ns_bfloat16)
+            && !amp_reg && accelerator_backend_id() == BackendId::Acl
+            && (runtime_flag_no_grad() || x->is_stop_grad()) && !graph_capture_active()
+            && !keep_graph && x->mem_ptr && x->is_finished()
+            && x->allocator && x->allocator->is_cuda()
+            && x->is_contiguous() && x->device_id >= 0) {
+        int cflags = 0;
+        double lo = 0.0, hi = 0.0;
+        bool ok = true;
+        if (min_v != Py_None) {
+            lo = PyFloat_AsDouble(min_v);
+            if (lo == -1.0 && PyErr_Occurred()) { PyErr_Clear(); ok = false; }
+            cflags |= 1;
+        }
+        if (ok && max_v != Py_None) {
+            hi = PyFloat_AsDouble(max_v);
+            if (hi == -1.0 && PyErr_Occurred()) { PyErr_Clear(); ok = false; }
+            cflags |= 2;
+        }
+        if (ok && !std::isnan(lo) && !std::isnan(hi) && (!(cflags == 3) || lo <= hi)) {
+            PyObject* eager = cuda_eager_unary(self, (int)FastUnaryOp::Clamp, lo, hi, cflags);
+            if (!eager) return nullptr;
+            if (eager != Py_None) return eager;
+            Py_DECREF(eager);
+        }
+    }
+#endif
     if (kernel_op_registered("clamp.scalar")) return not_implemented();
 
 #if defined(IS_CUDA) && !defined(IS_COREX)

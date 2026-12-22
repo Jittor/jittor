@@ -15,8 +15,30 @@ from .ops.upsample_op import UpsampleNearest2dACL, UpsampleBicubic2dACL, Upsampl
 from .ops.relu_op import ReLUACL, LeakyReLUACL
 from .ops.silu_op import SiLUACL, SwishACL, SwiGluACL
 from .ops.softmax_op import LogSoftmaxACL, SoftmaxACL
-from .ops.pool_op import PoolACL, AdaptiveAvgPool2dACL
+from .ops.pool_op import PoolACL, AdaptiveAvgPool2dACL, Avgpool3dACL, Maxpool3dACL
 from .ops.rope_op import RotaryPositionEmbeddingACL
+from .ops.grid_sample_op import GridSampler2DACL
+from .ops.dropout_op import DropoutACL
+from .ops.activation_op import (
+    MishACL,
+    LogSigmoidACL,
+    SoftplusACL,
+    SeluACL,
+    EluACL,
+    CeluACL,
+    HardswishACL,
+    HardsigmoidACL,
+    HardtanhACL,
+    PreluACL,
+    GluACL,
+)
+from .ops.loss_op import (
+    BinaryCrossEntropyACL,
+    BCEWithLogitsACL,
+    SmoothL1LossACL,
+    NLLLossACL,
+)
+from .ops.pointwise_op import LogSumExpACL
 from ._soc import (
     soc_name,
     acl_float_ok,
@@ -361,7 +383,6 @@ def grid_sample_supported(input, grid, mode="bilinear", padding_mode="zeros", al
 
 
 def grid_sample_acl(input, grid, mode="bilinear", padding_mode="zeros", align_corners=False):
-    from .ops.grid_sample_op import GridSampler2DACL
     return GridSampler2DACL()(input, grid, mode=mode, padding_mode=padding_mode, align_corners=align_corners)
 
 
@@ -539,9 +560,9 @@ def cross_entropy_loss_acl(output, target, weight=None, ignore_index=None,
         raw_loss = raw_loss.float32()
     loss = raw_loss * target_weight
     if reduction == "sum":
-        res = loss.sum()
+        res = jt.ops.reduce(loss, "add", (0,), False)
     elif reduction == "mean":
-        res = loss.sum() / target_weight.sum()
+        res = jt.ops.reduce(loss, "add", (0,), False) / jt.ops.reduce(target_weight, "add", (0,), False)
     else:
         res = loss.reshape(target_shape)
     return res.cast(out_dt) if out_dt != "float32" else res
@@ -644,7 +665,6 @@ def dropout_acl(x, p=0.5, is_train=False):
     step_capture = sys.modules.get("jittor._runtime.step_capture")
     if step_capture is not None and step_capture.active():
         return None
-    from .ops.dropout_op import DropoutACL
     return DropoutACL()(x, prob, True)
 
 
@@ -888,7 +908,6 @@ def avg_pool3d_acl(x, kernel_size, stride, padding, ceil_mode, count_include_pad
             or not _dtype_in(x, _F16_F32_BF16)
             or (_dtype_in(x, ("bfloat16",)) and not supports_bfloat16())):
         return None
-    from .ops.pool_op import Avgpool3dACL
     return Avgpool3dACL.apply(x, kernel_size, stride, padding, ceil_mode, count_include_pad)
 
 
@@ -898,7 +917,6 @@ def max_pool3d_acl(x, kernel_size, stride, padding, dilation, return_indices, ce
             or not _dtype_in(x, _F16_F32_BF16)
             or (_dtype_in(x, ("bfloat16",)) and not supports_bfloat16())):
         return None
-    from .ops.pool_op import Maxpool3dACL
     return Maxpool3dACL.apply(x, kernel_size, stride, padding, dilation, ceil_mode, return_indices)
 
 
@@ -912,56 +930,48 @@ def _acl_act_ok(x):
 
 def mish_acl(x):
     if _acl_act_ok(x):
-        from .ops.activation_op import MishACL
         return MishACL()(x)
     return None
 
 
 def logsigmoid_acl(x):
     if _acl_act_ok(x):
-        from .ops.activation_op import LogSigmoidACL
         return LogSigmoidACL()(x)
     return None
 
 
 def softplus_acl(x, beta=1.0, threshold=20.0):
     if _acl_act_ok(x):
-        from .ops.activation_op import SoftplusACL
         return SoftplusACL()(x, beta=beta, threshold=threshold)
     return None
 
 
 def selu_acl(x):
     if _acl_act_ok(x):
-        from .ops.activation_op import SeluACL
         return SeluACL()(x)
     return None
 
 
 def elu_acl(x, alpha=1.0):
     if _acl_act_ok(x):
-        from .ops.activation_op import EluACL
         return EluACL()(x, alpha=alpha)
     return None
 
 
 def celu_acl(x, alpha=1.0):
     if _acl_act_ok(x) and float(alpha) != 0.0:
-        from .ops.activation_op import CeluACL
         return CeluACL()(x, alpha=alpha)
     return None
 
 
 def hardswish_acl(x):
     if _acl_act_ok(x):
-        from .ops.activation_op import HardswishACL
         return HardswishACL()(x)
     return None
 
 
 def hardsigmoid_acl(x):
     if _acl_act_ok(x):
-        from .ops.activation_op import HardsigmoidACL
         return HardsigmoidACL()(x)
     return None
 
@@ -971,7 +981,6 @@ def hardtanh_acl(x, min_val=-1.0, max_val=1.0):
         lo = float(min_val)
         hi = float(max_val)
         if lo == lo and hi == hi and lo <= hi:
-            from .ops.activation_op import HardtanhACL
             return HardtanhACL()(x, min_val=lo, max_val=hi)
     return None
 
@@ -984,7 +993,6 @@ def prelu_acl(x, weight):
         and _jittor_dtype_name(weight.dtype) == _jittor_dtype_name(x.dtype)
         and (weight.numel() == 1 or (x.ndim >= 2 and weight.numel() == int(x.shape[1])))
     ):
-        from .ops.activation_op import PreluACL
         return PreluACL.apply(x, weight)
     return None
 
@@ -995,7 +1003,6 @@ def glu_acl(x, dim=-1):
         if axis < 0:
             axis += int(x.ndim)
         if 0 <= axis < int(x.ndim) and int(x.shape[axis]) % 2 == 0:
-            from .ops.activation_op import GluACL
             return GluACL()(x, dim=axis)
     return None
 
@@ -1017,7 +1024,6 @@ def binary_cross_entropy_acl(input, target, weight=None, reduction="mean"):
                 or tuple(int(s) for s in weight.shape) != tuple(int(s) for s in input.shape)
             ):
                 return None
-        from .ops.loss_op import BinaryCrossEntropyACL
         return BinaryCrossEntropyACL.apply(input, target, weight, reduction)
     return None
 
@@ -1045,7 +1051,6 @@ def bce_with_logits_acl(output, target, weight=None, pos_weight=None, reduction=
                 or _jittor_dtype_name(pos_weight.dtype) != _jittor_dtype_name(output.dtype)
             ):
                 return None
-        from .ops.loss_op import BCEWithLogitsACL
         return BCEWithLogitsACL.apply(output, target, weight, pos_weight, reduction)
     return None
 
@@ -1059,7 +1064,6 @@ def smooth_l1_loss_acl(y_true, y_pred, reduction="mean", beta=1.0):
         and reduction in ("none", "mean", "sum")
         and float(beta) > 0.0
     ):
-        from .ops.loss_op import SmoothL1LossACL
         return SmoothL1LossACL.apply(y_true, y_pred, reduction, float(beta))
     return None
 
@@ -1084,7 +1088,6 @@ def nll_loss_acl(output, target, weight=None, ignore_index=-100, reduction="mean
                 or _jittor_dtype_name(weight.dtype) != _jittor_dtype_name(output.dtype)
             ):
                 return None
-        from .ops.loss_op import NLLLossACL
         return NLLLossACL.apply(output, target, weight, int(ignore_index), reduction)
     return None
 
@@ -1106,5 +1109,4 @@ def logsumexp_acl(x, dim, keepdim=False):
             return None
         seen.add(di)
         norm_dims.append(di)
-    from .ops.pointwise_op import LogSumExpACL
     return LogSumExpACL.apply(x, norm_dims, bool(keepdim))
