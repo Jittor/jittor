@@ -97,6 +97,67 @@ void rebase_saved_storage_versions(Var* value) {
     for (Op* consumer : value->outputs()) rebase(consumer);
 }
 
+void propagate_deferred_view_saved_versions(
+        Op* op, Var* source, Var* view, const StorageVersionPtr& old_token) {
+    if (!op || !source || !view) return;
+    auto live_token = view->peek_storage_version();
+    if (!live_token || live_token == old_token) return;
+    auto target_token = live_token;
+    uint64 target_version = live_token->value.load(std::memory_order_relaxed);
+    for (const auto& saved : op->saved_storage_versions) {
+        if (saved.original_id == source->id) {
+            if (saved.token) {
+                target_token = saved.token;
+                target_version = saved.version;
+            } else {
+                // Source had no storage token at construction time; initial
+                // post-materialization version is 0 so later in-place writes fail.
+                target_version = 0;
+            }
+            break;
+        }
+    }
+    const uint64 old_version = old_token
+        ? old_token->value.load(std::memory_order_relaxed) : 0;
+    auto update_op = [&](Op* consumer, int64 var_id) {
+        if (!consumer) return;
+        for (auto& saved : consumer->saved_storage_versions) {
+            if (saved.original_id != var_id) continue;
+            // Only repair entries that had no token yet or held the untouched
+            // provisional token replaced by this deferred share_with(). Never
+            // rebase unrelated tokens or a provisional token that was mutated.
+            if (!saved.token
+                    || (old_token && saved.token == old_token && saved.version == old_version)) {
+                saved.token = target_token;
+                saved.version = target_version;
+            }
+        }
+    };
+    unordered_set<Var*> visited;
+    vector<Var*> stack;
+    visited.insert(view);
+    stack.push_back(view);
+    while (!stack.empty()) {
+        Var* cur = stack.back();
+        stack.pop_back();
+        update_op(cur->input(), cur->id);
+        for (Op* consumer : cur->outputs()) {
+            update_op(consumer, cur->id);
+            for (Var* out : consumer->outputs()) {
+                if (!out || out->share_src != cur) continue;
+                auto out_tok = out->peek_storage_version();
+                // Do not overwrite or traverse past an alias that owns an
+                // independent storage-version token (e.g. deferred `.data`).
+                if (out_tok && (!old_token || out_tok != old_token))
+                    continue;
+                out->set_storage_version(live_token);
+                if (visited.insert(out).second)
+                    stack.push_back(out);
+            }
+        }
+    }
+}
+
 void check_backward_storage_read_slow(Var* value) {
     auto* reads = op_tls.backward_storage_reads;
     if (!reads || !value) return;
@@ -726,6 +787,14 @@ void Op::init() {
             v->is_meta = true;
             v->device_id = -1;
             v->placement = TensorPlacement{};
+        }
+    }
+    if (!flag(OpFlags::_no_input_storage)) {
+        for (Var* v : inputs()) {
+            if (v->has_dynamic_shape() || v->has_unresolved_storage_layout()) {
+                pending_dynamic_inputs = true;
+                break;
+            }
         }
     }
     infer_shape();

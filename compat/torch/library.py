@@ -11,6 +11,7 @@ from typing import Any, Optional, Tuple, cast
 import jittor as jt
 from ..diagnostics import EXPECTED, swallowed
 from ..transaction import InstallTransaction, current_transaction, _MISSING
+from .autograd import snapshot_saved_storage_version
 from .library_metadata import (
     Tag,
     _CPU_DISPATCH_ORDER,
@@ -43,16 +44,17 @@ def _set_attr(target, key, value):
 class _AutogradContext:
     """The ``ctx`` handed to a torch.library register_autograd backward."""
 
-    def __init__(self):
+    def __init__(self, saved_input_origins=None):
         self._saved_tensors: Tuple[Any, ...] = ()
         self._saved_versions: Tuple[Optional[Tuple[int, int, int]], ...] = ()
+        self._saved_input_origins = saved_input_origins or {}
 
     def save_for_backward(self, *tensors):
-        import jittor as jt
-
-        self._saved_tensors = tuple(tensors)
-        self._saved_versions = cast(Tuple[Optional[Tuple[int, int, int]], ...], tuple(
-            (tuple(t._saved_storage_version()) if isinstance(t, jt.Var) else None) for t in tensors)
+        origins = self._saved_input_origins
+        self._saved_tensors = tuple(origins.get(id(t), t) for t in tensors)
+        self._saved_versions = cast(
+            Tuple[Optional[Tuple[int, int, int]], ...],
+            tuple(snapshot_saved_storage_version(t) for t in self._saved_tensors),
         )
 
     @property
@@ -99,22 +101,26 @@ class _LibraryAutograd(jt.Function):
 
     def execute(self, *taped):
         full = list(self.args)
+        origins = {}
         for slot, value in zip(self.slots, taped):
+            origins[id(value)] = self.args[slot]
             full[slot] = value
-        self._ctx = _AutogradContext()
+        self._ctx = _AutogradContext(origins)
         output = self.function(*full, **self.kwargs)
-        if self.op._setup_context is not None:
-            self.op._setup_context(self._ctx, tuple(full), output)
         # A registered backward, rather than the kernel's internal graph,
         # owns differentiation. Under explicit-requires-grad policy a detached
         # forward result stays stopped unless it is enabled before native tape
         # construction. Integer/bool outputs remain non-differentiable.
+        # Enable gradients BEFORE setup_context so saving `output` via
+        # `ctx.save_for_backward(output)` snapshots the final Var identity.
         from jittor._core.dtypes import dtype_name
         outputs = output if isinstance(output, (tuple, list)) else (output,)
         for value in outputs:
             if isinstance(value, jt.Var) and dtype_name(value.dtype).startswith(
                     ("float", "bfloat", "complex")):
                 value.start_grad()
+        if self.op._setup_context is not None:
+            self.op._setup_context(self._ctx, tuple(full), output)
         return output
 
     def grad(self, *grads):

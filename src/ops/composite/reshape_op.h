@@ -17,9 +17,18 @@ struct ReshapeOp final : Op {
     JT_DECLARE_NODE_POOL()
     static constexpr bool accepts_storage_strides = true;
     bool is_storage_view() const override { return true; }
-    bool supports_eager_storage_view() const override { return true; }
+    bool supports_eager_storage_view() const override { return !pending_dynamic_infer && !pending_dynamic_inputs; }
     Var* x, * y;
     NanoVector shape;
+    bool pending_dynamic_infer = false;
+    bool input_layout_unresolved = false;
+    bool needs_shape_reinfer() const override { return pending_dynamic_infer || pending_dynamic_inputs; }
+    bool has_unresolved_storage_layout() const override {
+        return needs_shape_reinfer() && input_layout_unresolved;
+    }
+    bool needs_concrete_shapes_for_grad() const override {
+        return pending_dynamic_infer || pending_dynamic_inputs || (x && x->has_dynamic_shape());
+    }
 
     /**
     Returns a tensor with the same data and number of elements as input, but with the specified shape. 

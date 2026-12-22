@@ -22,8 +22,10 @@ struct BroadcastToOp final : Op {
     bool expand_is_view = false;
     bool pending_dynamic_infer = false;
     bool is_storage_view() const override { return expand_is_view; }
-    bool supports_eager_storage_view() const override { return expand_is_view && y == nullptr; }
-    bool needs_shape_reinfer() const override { return pending_dynamic_infer; }
+    bool supports_eager_storage_view() const override { return expand_is_view && y == nullptr && !pending_dynamic_infer && !pending_dynamic_inputs; }
+    bool needs_shape_reinfer() const override { return pending_dynamic_infer || pending_dynamic_inputs; }
+    bool has_unresolved_storage_layout() const override { return needs_shape_reinfer(); }
+    bool needs_concrete_shapes_for_grad() const override;
     void run() override;
     Var* x, * y, * z;
     NanoVector shape;

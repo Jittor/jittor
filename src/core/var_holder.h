@@ -20,6 +20,10 @@
 
 namespace jittor {
 
+inline bool var_has_dynamic_shape(const Var* v) noexcept {
+    return v && v->has_dynamic_shape();
+}
+
 struct VarHolder;
 struct GradCallback;
 // A caller with a successful device-synchronous receipt may publish the
@@ -228,6 +232,8 @@ struct VarHolder {
     // @pyjt(sync)
     // @attrs(return_self)
     VarHolder* sync(bool device_sync = false, bool weak_sync = true);
+    void resolve_dynamic_shape();
+    void resolve_dynamic_layout();
 
     /**
      * Returns a numpy array copy of the Var.
@@ -441,6 +447,7 @@ struct VarHolder {
      */
     // @pyjt(numel)
     inline int64 numel() {
+        if (PREDICT_BRANCH_NOT_TAKEN(var_has_dynamic_shape(var))) resolve_dynamic_shape();
         return var->num;
     }
 
@@ -449,6 +456,7 @@ struct VarHolder {
      */
     // @pyjt(__get__nbytes)
     inline int64 nbytes() {
+        if (PREDICT_BRANCH_NOT_TAKEN(var_has_dynamic_shape(var))) resolve_dynamic_shape();
         return var->num * var->dsize();
     }
 
@@ -575,6 +583,7 @@ struct VarHolder {
      */
     // @pyjt(__get__shape)
     inline NanoVector shape() {
+        if (PREDICT_BRANCH_NOT_TAKEN(var_has_dynamic_shape(var))) resolve_dynamic_shape();
         return var->shape;
     }
 
@@ -762,6 +771,14 @@ public:
     inline vector<uint64> saved_storage_version() {
         auto token = var->storage_version_token();
         return {uint64(var->id), token->identity, token->value.load(std::memory_order_relaxed)};
+    }
+
+    // Resolve provisional dynamic shape or deferred storage layout before
+    // capturing an external Python saved-version snapshot (no-op for static tensors).
+    // @pyjt(_resolve_dynamic_layout_if_needed)
+    inline void resolve_dynamic_layout_if_needed() {
+        if (PREDICT_BRANCH_NOT_TAKEN(var->has_dynamic_shape() || var->has_unresolved_storage_layout()))
+            resolve_dynamic_layout();
     }
 
     // Pending views and expressions can be tagged before materialization.
@@ -1142,9 +1159,15 @@ public:
     VarHolder* physical_storage_window();
 
     // @pyjt(_storage_offset)
-    int64 storage_offset() { return var->storage_offset_bytes / var->dsize(); }
+    int64 storage_offset() {
+        if (PREDICT_BRANCH_NOT_TAKEN(var->has_dynamic_shape() || var->has_unresolved_storage_layout()))
+            resolve_dynamic_layout();
+        return var->storage_offset_bytes / var->dsize();
+    }
     // @pyjt(_storage_strides)
     NanoVector get_storage_strides() {
+        if (PREDICT_BRANCH_NOT_TAKEN(var->has_dynamic_shape() || var->has_unresolved_storage_layout()))
+            resolve_dynamic_layout();
         NanoVector strides;
         for (uint i=0; i<var->shape.size(); ++i) strides.push_back(var->storage_stride(i));
         return strides;

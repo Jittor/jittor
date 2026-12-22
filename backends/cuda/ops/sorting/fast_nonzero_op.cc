@@ -41,7 +41,7 @@ FastNonzeroOp::FastNonzeroOp(Var* x) : x(x), out(nullptr) {
 
 void FastNonzeroOp::infer_shape() {
     int64 ndim = static_cast<int64>(x->shape.size());
-    int64 n = x->num;
+    int64 n = std::abs(x->num);
     out->set_shape(n > 0 ? NanoVector(-n, ndim) : NanoVector(0, ndim));
 }
 

@@ -279,7 +279,7 @@ void TransposeOp::infer_shape() {
     for (uint i=0; i<xdim; i++)
         shape.push_back(x->shape[axes[i]]);
     y->set_shape(shape);
-    if (storage_view) {
+    if (storage_view && !x->has_dynamic_shape() && !x->has_unresolved_storage_layout()) {
         // The permutation applied to the *input's* strides, so a transpose of
         // something already strided composes instead of assuming dense input.
         vector<int64> strides(xdim);
@@ -287,12 +287,17 @@ void TransposeOp::infer_shape() {
             strides[i] = x->storage_stride(axes[i]);
         if (NanoVector::fits(strides)) {
             y->set_storage_strides(strides);
+            auto old_token = y->peek_storage_version();
             y->share_with(x);
+            if (!y->_outputs.empty() && y->peek_storage_version() != old_token)
+                propagate_deferred_view_saved_versions(this, x, y, old_token);
         } else {
             // A stride this cannot encode is not one to guess at; fall back to
             // the copy, which is always correct.
             storage_view = false;
         }
+    } else if (storage_view) {
+        y->share_with(x);
     }
 }
 

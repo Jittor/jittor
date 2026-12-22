@@ -63,8 +63,13 @@ void TapeOp::infer_shape() {
     auto x = inputs().front();
     auto y = outputs().front();
     y->set_shape(x->shape);
-    y->storage_strides = x->storage_strides;
+    input_layout_unresolved = x->has_unresolved_storage_layout();
+    if (!input_layout_unresolved)
+        y->storage_strides = x->storage_strides;
+    auto old_token = y->peek_storage_version();
     y->share_with(x);
+    if (!y->_outputs.empty() && y->peek_storage_version() != old_token)
+        propagate_deferred_view_saved_versions(this, x, y, old_token);
 }
 
 void Tapes::grads(Var** douts, VarPtr* dins) {

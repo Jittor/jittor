@@ -66,6 +66,25 @@ void ReshapeOp::infer_shape() {
     }
     USER_SHAPE_CHECK(uncertain_dim <= 1) << "reshape: at most one -1 dimension is allowed, but got "
         >> uncertain_dim << "in target shape" << shape >> ".";
+    input_layout_unresolved = x->has_unresolved_storage_layout();
+    if (x->has_dynamic_shape() || input_layout_unresolved) {
+        pending_dynamic_infer = true;
+        NanoVector yshape;
+        int64_t x_abs = std::abs(x->num);
+        int64_t dyn_bound = std::max<int64_t>(1, y_items > 0 ? (x_abs + y_items - 1) / y_items : x_abs);
+        for (auto a : shape) {
+            if (a < 0) {
+                yshape.push_back((!x->has_dynamic_shape() && y_items > 0 && x_abs % y_items == 0)
+                    ? (x_abs / y_items) : -dyn_bound);
+            } else {
+                yshape.push_back(a);
+            }
+        }
+        y->set_shape(yshape);
+        y->share_with(x);
+        return;
+    }
+    pending_dynamic_infer = false;
     int64_t x_items = x->num;
     auto yshape = shape;
     if (uncertain_dim == 0) {
@@ -108,7 +127,10 @@ void ReshapeOp::infer_shape() {
             << "and storage strides; call contiguous() first";
         y->set_storage_strides(strides);
     }
+    auto old_token = y->peek_storage_version();
     y->share_with(x);
+    if (!y->_outputs.empty() && y->peek_storage_version() != old_token)
+        propagate_deferred_view_saved_versions(this, x, y, old_token);
 }
 
 JT_DEFINE_NODE_POOL(ReshapeOp)

@@ -81,16 +81,28 @@ def nonzero(x):
     result = try_dispatch("tensor.nonzero", x)
     if result is not None:
         return result
-    if isinstance(x, Var) and 1 <= x.ndim <= 8 and 0 <= x.numel() <= 2147483647:
-        res = _BACKEND_NONZERO(x)
-        if res is not None:
+    if isinstance(x, Var) and 1 <= x.ndim <= 8:
+        upper_n = 1
+        for s in x.uncertain_shape:
+            upper_n *= abs(int(s))
+        if 0 <= upper_n <= 2147483647:
+            res = _BACKEND_NONZERO(x)
+            if res is not None:
+                return res
+    coords = jt.where(x)
+    cols = [xx.unsqueeze(1) for xx in coords]
+    if len(cols) < 2:
+        return cols[0]
+    if any(s < 0 for s in cols[0].uncertain_shape):
+        from .._core.var import device_scope_like
+        ndim = len(cols)
+        with device_scope_like(cols[0]):
+            col_idx = jt.arange(ndim, dtype="int32").reshape((1, ndim))
+            res = cols[-1]
+            for d in range(ndim - 2, -1, -1):
+                res = jt.ternary(col_idx == d, cols[d], res)
             return res
-    x = jt.where(x)
-    x = [xx.unsqueeze(1) for xx in x]
-    if len(x)<2:
-        return x[0]
-    x = jt.concat(x,dim=1)
-    return x
+    return jt.concat(cols, dim=1)
 
 
 def index_fill_(x,dim,indexs,val):

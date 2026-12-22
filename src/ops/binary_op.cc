@@ -544,13 +544,32 @@ static bool static_broadcast_shape(const Var* x, const Var* y, NanoVector& out_s
     return true;
 }
 
+namespace {
+thread_local bool in_binary_dynamic_broadcast = false;
+struct BinaryDynamicBroadcastScope {
+    bool prev;
+    BinaryDynamicBroadcastScope() : prev(in_binary_dynamic_broadcast) {
+        in_binary_dynamic_broadcast = true;
+    }
+    ~BinaryDynamicBroadcastScope() {
+        in_binary_dynamic_broadcast = prev;
+    }
+};
+
+inline bool binary_var_is_dynamic(const Var* v) noexcept {
+    return v && v->has_dynamic_shape();
+}
+} // namespace
+
 static VarPtr broadcast_binary(Var* x, Var* y, NanoString op) {
     VarPtr xh, yh;
     Var* xp = x;
     Var* yp = y;
     NanoVector bshape;
     bool have_bshape = false;
-    if (y->num < 0 || BroadcastToOp::need_broadcast(x, y->shape)) {
+    const bool x_dyn = binary_var_is_dynamic(x);
+    const bool y_dyn = binary_var_is_dynamic(y);
+    if (y_dyn || BroadcastToOp::need_broadcast(x, y->shape)) {
         xh = push_small_broadcast(x, y);
         if (!xh) {
             have_bshape = static_broadcast_shape(x, y, bshape);
@@ -558,13 +577,17 @@ static VarPtr broadcast_binary(Var* x, Var* y, NanoString op) {
         }
         xp = xh;
     }
-    if (x->num < 0 || BroadcastToOp::need_broadcast(y, x->shape)) {
+    if (x_dyn || BroadcastToOp::need_broadcast(y, x->shape)) {
         yh = push_small_broadcast(y, x);
         if (!yh) {
             if (!have_bshape) have_bshape = static_broadcast_shape(x, y, bshape);
             yh = have_bshape ? make_broadcast_to_shape(y, bshape, {}) : make_broadcast_to(y, x, {});
         }
         yp = yh;
+    }
+    if (x_dyn || y_dyn) {
+        BinaryDynamicBroadcastScope scope;
+        return make_binary(xp, yp, op);
     }
     return make_binary(xp, yp, op);
 }
@@ -736,6 +759,12 @@ VarPtr BinaryOp::forward_before_construct(Var* x, Var* y, NanoString op) {
         return make_binary(x, wide, op);
     // The constructor's shape walk, deciding only whether it broadcasts. A
     // mismatch is the constructor's to report, with its message.
+    const bool any_dyn = binary_var_is_dynamic(x) || binary_var_is_dynamic(y);
+    if (any_dyn) {
+        if (!in_binary_dynamic_broadcast && x != y)
+            return broadcast_binary(x, y, op);
+        return VarPtr();
+    }
     auto xdim = x->shape.size();
     auto ydim = y->shape.size();
     bool need_broadcast = xdim != ydim;
@@ -753,30 +782,38 @@ VarPtr BinaryOp::forward_before_construct(Var* x, Var* y, NanoString op) {
 }
 
 BinaryOp::BinaryOp(Var* x, Var* y, NanoString op) : x(x), y(y) {
-    auto xdim = x->shape.size();
-    auto ydim = y->shape.size();
-    bool need_broadcast = xdim != ydim;
-    for (size_t i=0; i<xdim && i<ydim; i++) {
-        auto xshape = x->shape[xdim-i-1];
-        auto yshape = y->shape[ydim-i-1];
-        if ((xshape == 1 || yshape == 1) && (xshape != yshape)) {
-            need_broadcast = true;
-            continue;
+    const bool any_dyn = binary_var_is_dynamic(x) || binary_var_is_dynamic(y);
+    if (any_dyn) {
+        if (!in_binary_dynamic_broadcast && x != y) {
+            forward(broadcast_binary(x, y, op));
+            return;
         }
-        auto out_dim = std::max(xdim, ydim) - i - 1;
-        USER_SHAPE_CHECKop(xshape,==,yshape) << "Shape not match for binary op '" >> op.to_cstring()
-            >> "' at dim " >> out_dim >> " (from right: -" >> (i + 1) >> "): x:" >> x->to_string()
-            >> ", y:" >> y->to_string() << "(conflicting sizes " >> xshape >> " vs " >> yshape
-            >> "; broadcasting requires matching dims or one of them to be 1).";
+    } else {
+        auto xdim = x->shape.size();
+        auto ydim = y->shape.size();
+        bool need_broadcast = xdim != ydim;
+        for (size_t i=0; i<xdim && i<ydim; i++) {
+            auto xshape = x->shape[xdim-i-1];
+            auto yshape = y->shape[ydim-i-1];
+            if ((xshape == 1 || yshape == 1) && (xshape != yshape)) {
+                need_broadcast = true;
+                continue;
+            }
+            auto out_dim = std::max(xdim, ydim) - i - 1;
+            USER_SHAPE_CHECKop(xshape,==,yshape) << "Shape not match for binary op '" >> op.to_cstring()
+                >> "' at dim " >> out_dim >> " (from right: -" >> (i + 1) >> "): x:" >> x->to_string()
+                >> ", y:" >> y->to_string() << "(conflicting sizes " >> xshape >> " vs " >> yshape
+                >> "; broadcasting requires matching dims or one of them to be 1).";
+        }
+        if (need_broadcast) {
+            // Reached only when the op is constructed directly: the op maker asks
+            // `forward_before_construct` first, which takes this branch without
+            // building the op at all.
+            forward(broadcast_binary(x, y, op));
+            return;
+        }
     }
-    if (need_broadcast) {
-        // Reached only when the op is constructed directly: the op maker asks
-        // `forward_before_construct` first, which takes this branch without
-        // building the op at all.
-        forward(broadcast_binary(x, y, op));
-        return;
-    }
-    {
+    if (!any_dyn) {
         NanoVector axes;
         vector<VarPtr> sources;
         if (storage_layout_operands({x, y}, axes, sources)) {

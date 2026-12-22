@@ -413,13 +413,6 @@ void flush_pending_non_kept_entry() {
     runtime_executor().flush_pending_non_kept();
 }
 
-static bool has_dynamic_shape(const Var* v) {
-    if (v->num < 0) return true;
-    for (size_t i = 0; i < v->shape.size(); ++i)
-        if (v->shape[i] < 0) return true;
-    return false;
-}
-
 void Executor::submit_pending(Var* target, bool force) {
     auto& pipeline = runtime_submission_pipeline();
     if (target && target->is_meta) {
@@ -428,10 +421,12 @@ void Executor::submit_pending(Var* target, bool force) {
     }
     if (!target || pipeline.flush_active || target->is_finished()) return;
 
-    if (force || has_dynamic_shape(target)) {
+    const bool defer_dynamic = lazy_execution && !keep_graph
+        && !graph_capture_active() && !state_capture_active();
+    if (force || (target->has_dynamic_shape() && !defer_dynamic)) {
         PendingSubmissionScope scope(pipeline);
         run_sync({target}, false, false);
-        CHECK(!has_dynamic_shape(target)) << target << "has an unresolved dynamic shape";
+        CHECK(!target->has_dynamic_shape()) << target << "has an unresolved dynamic shape";
         return;
     }
 
@@ -603,8 +598,10 @@ static bool has_dynamic_inputs(const vector<Var*>& roots) {
         stack.pop_back();
         if (op->flag(OpFlags::_no_input_storage)) continue;
         if (op->needs_shape_reinfer()) return true;
+        for (auto* output : op->outputs())
+            if (output->has_dynamic_shape()) return true;
         for (auto* input : op->inputs()) {
-            if (has_dynamic_shape(input)) return true;
+            if (input->has_dynamic_shape() || input->has_unresolved_storage_layout()) return true;
             if (!input->is_finished() && !step_readout_ready(input)
                     && input->input() && !epoch.marked(input->input())) {
                 epoch.mark(input->input());
@@ -615,60 +612,147 @@ static bool has_dynamic_inputs(const vector<Var*>& roots) {
     return false;
 }
 
-static void resolve_dynamic_inputs(Executor& executor, const vector<Var*>& roots) {
-    // Native C++ callers can compose operators before any Python conversion.
-    // Resolve their internal data-dependent extents at this explicit execution
-    // boundary, in dependency order, before fusion or kernel compilation.
-    if (!has_dynamic_inputs(roots)) return;
-    vector<std::pair<Op*, bool>> pending;
-    unordered_set<Op*> seen;
-    vector<Op*> ordered;
-    for (auto* var : roots)
-        if (!var->is_finished() && !step_readout_ready(var) && var->input())
-            pending.emplace_back(var->input(), false);
-    while (!pending.empty()) {
-        auto entry = pending.back();
-        pending.pop_back();
-        auto* op = entry.first;
-        if (entry.second) {
-            ordered.push_back(op);
-            continue;
-        }
-        if (!seen.insert(op).second) continue;
-        pending.emplace_back(op, true);
-        if (op->flag(OpFlags::_no_input_storage)) continue;
-        for (auto* input : op->inputs())
-            if (!input->is_finished() && !step_readout_ready(input) && input->input())
-                pending.emplace_back(input->input(), false);
-    }
-    unordered_set<Var*> initially_dynamic;
-    for (auto* op : ordered) {
-        if (op->flag(OpFlags::_no_input_storage)) continue;
-        for (auto* input : op->inputs())
-            if (has_dynamic_shape(input))
-                initially_dynamic.insert(input);
-    }
-    unordered_set<Var*> dirty_vars;
-    for (auto* op : ordered) {
-        if (op->is_finished() || op->flag(OpFlags::_no_input_storage)) continue;
-        bool op_dirty = op->needs_shape_reinfer();
-        for (auto* input : op->inputs()) {
-            if (dirty_vars.count(input)) op_dirty = true;
-            if (has_dynamic_shape(input)) {
-                executor.run_sync({input}, false, false);
-                CHECK(!has_dynamic_shape(input)) << "Dynamic input shape was not resolved";
-                dirty_vars.insert(input);
-                op_dirty = true;
-            } else if (initially_dynamic.count(input)) {
-                // Resolved as a side effect of an earlier recursive run_sync
-                // (e.g., another output of a multi-output producer like 2-D WhereOp).
-                dirty_vars.insert(input);
-                op_dirty = true;
+static void mark_downstream_vars_failed(
+        const vector<Op*>& ordered, size_t start_idx, const unordered_set<Var*>& seed_failed) {
+    unordered_set<Var*> failed_vars = seed_failed;
+    for (size_t j = start_idx; j < ordered.size(); ++j) {
+        Op* o = ordered[j];
+        bool depends_on_failed = false;
+        for (auto* in : o->inputs()) {
+            if (failed_vars.count(in) || in->flag(VarFlags::_execution_failed)) {
+                depends_on_failed = true;
+                break;
             }
         }
-        if (op_dirty) {
-            op->infer_shape();
-            for (auto* out : op->outputs()) dirty_vars.insert(out);
+        if (!depends_on_failed) continue;
+        for (auto* out : o->outputs()) {
+            if (!out->is_finished())
+                out->set_flag(VarFlags::_execution_failed);
+            failed_vars.insert(out);
+        }
+    }
+}
+
+void infer_shape_or_mark_failed(Op* op, const vector<Op*>& ordered, size_t op_index) {
+    try {
+        op->infer_shape();
+    } catch (...) {
+        // Mark unfinished outputs of the failing op and its forward dependents
+        // `_execution_failed` so unrelated weak_sync / auto_flush / sync_all
+        // calls recover cleanly while explicit sync on the failed var still
+        // re-raises (pending_dynamic_inputs stays armed).
+        unordered_set<Var*> seed_failed;
+        for (auto* out : op->outputs()) {
+            if (!out->is_finished())
+                out->set_flag(VarFlags::_execution_failed);
+            seed_failed.insert(out);
+        }
+        mark_downstream_vars_failed(ordered, op_index + 1, seed_failed);
+        throw;
+    }
+    // Clear only after infer_shape() succeeds with concrete inputs so a thrown
+    // validation error (e.g. empty max/min or invalid reshape) stays armed.
+    op->pending_dynamic_inputs = false;
+}
+
+void resolve_dynamic_inputs(Executor& executor, const vector<Var*>& roots) {
+    // Resolve data-dependent extents in wavefront batches before fusion or
+    // kernel compilation. Independent dynamic producers on the same frontier
+    // execute in a single batched `run_sync` instead of one-by-one syncs,
+    // and downstream ops propagate concrete shapes via `infer_shape()` without
+    // forcing intermediate materializations.
+    if (!has_dynamic_inputs(roots)) return;
+    unordered_set<Var*> initially_dynamic;
+    unordered_set<Var*> dirty_vars;
+    for (;;) {
+        vector<std::pair<Op*, bool>> pending;
+        unordered_set<Op*> seen;
+        vector<Op*> ordered;
+        for (auto* var : roots)
+            if (!var->is_finished() && !step_readout_ready(var) && var->input())
+                pending.emplace_back(var->input(), false);
+        while (!pending.empty()) {
+            auto entry = pending.back();
+            pending.pop_back();
+            auto* op = entry.first;
+            if (entry.second) {
+                ordered.push_back(op);
+                continue;
+            }
+            if (!seen.insert(op).second) continue;
+            pending.emplace_back(op, true);
+            if (op->flag(OpFlags::_no_input_storage)) continue;
+            for (auto* input : op->inputs())
+                if (!input->is_finished() && !step_readout_ready(input) && input->input())
+                    pending.emplace_back(input->input(), false);
+        }
+
+        vector<Var*> frontier;
+        unordered_set<Var*> frontier_set;
+        unordered_set<Op*> blocked_ops;
+        for (size_t idx = 0; idx < ordered.size(); ++idx) {
+            auto* op = ordered[idx];
+            if (op->is_finished() || op->flag(OpFlags::_no_input_storage)) continue;
+            bool has_dyn_in = false;
+            bool has_dyn_out = false;
+            for (auto* out : op->outputs())
+                if (out->has_dynamic_shape()) { has_dyn_out = true; break; }
+            bool op_dirty = op->needs_shape_reinfer() || has_dyn_out;
+            for (auto* input : op->inputs()) {
+                if (dirty_vars.count(input)) op_dirty = true;
+                Op* prod = input->input();
+                bool prod_blocked = prod && blocked_ops.count(prod);
+                if (input->has_dynamic_shape()) {
+                    initially_dynamic.insert(input);
+                    has_dyn_in = true;
+                    if (!prod_blocked && frontier_set.insert(input).second) {
+                        frontier.push_back(input);
+                    }
+                } else if (prod_blocked || input->has_unresolved_storage_layout()) {
+                    // Input has a concrete logical shape but its producer is
+                    // still blocked behind an unresolved frontier or still
+                    // carries provisional storage layout; defer re-inference
+                    // until the producer resolves its concrete layout.
+                    has_dyn_in = true;
+                } else if (initially_dynamic.count(input)) {
+                    // Resolved as a side effect of an earlier wavefront sync
+                    // (e.g., sibling output of a multi-output WhereOp).
+                    dirty_vars.insert(input);
+                    op_dirty = true;
+                }
+            }
+            if (has_dyn_in) {
+                blocked_ops.insert(op);
+                continue;
+            }
+            if (op_dirty) {
+                infer_shape_or_mark_failed(op, ordered, idx);
+                for (auto* out : op->outputs()) {
+                    if (out->has_dynamic_shape())
+                        initially_dynamic.insert(out);
+                    else
+                        dirty_vars.insert(out);
+                }
+            }
+        }
+
+        if (frontier.empty()) break;
+
+        try {
+            executor.run_sync(frontier, false, false);
+        } catch (...) {
+            unordered_set<Var*> seed_failed;
+            for (auto* v : frontier) {
+                if (!v->is_finished())
+                    v->set_flag(VarFlags::_execution_failed);
+                seed_failed.insert(v);
+            }
+            mark_downstream_vars_failed(ordered, 0, seed_failed);
+            throw;
+        }
+        for (auto* v : frontier) {
+            CHECK(!v->has_dynamic_shape()) << "Dynamic input shape was not resolved";
+            dirty_vars.insert(v);
         }
     }
 }
@@ -854,7 +938,7 @@ static bool may_run_async(const ExecPlan& plan) {
         if (op_may_fallback && op_may_fallback(op))
             return false;
         for (Var* out : op->outputs())
-            if (has_dynamic_shape(out)) return false;
+            if (out->has_dynamic_shape()) return false;
     }
     return plan.ops.size() > 0 && async_exec_single_thread() && async_exec_placed();
 }

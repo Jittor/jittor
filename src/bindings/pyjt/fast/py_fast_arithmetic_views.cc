@@ -2100,7 +2100,8 @@ PyObject* fast_view(PyObject* self, PyObject* shape) {
         }
     }
     Var* var = GET_RAW_PTR(VarHolder, self)->var;
-    if (!var->is_contiguous()) return none();
+    if (!var->is_contiguous() || var->has_dynamic_shape() || var->has_unresolved_storage_layout())
+        return none();
     const bool allow_phys_data = var->allocator && var->allocator->is_cuda();
     if (has_blocking_torch_wrapper_state(self, allow_phys_data)) return none();
     PyObject* res = storage_view(self, target);
@@ -2349,7 +2350,9 @@ PyObject* fast_unsqueeze(PyObject* self, int64 dim) {
     Var* var = GET_RAW_PTR(VarHolder, self)->var;
     int ndim = var->shape.size();
     if (dim < 0) dim += ndim + 1;
-    if (dim < 0 || dim > ndim || ndim >= 10 || !var->is_contiguous()) return none();
+    if (dim < 0 || dim > ndim || ndim >= 10 || var->has_dynamic_shape()
+            || var->has_unresolved_storage_layout() || !var->is_contiguous())
+        return none();
     const bool allow_phys_data = var->allocator && var->allocator->is_cuda();
     if (has_blocking_torch_wrapper_state(self, allow_phys_data)) return none();
     NanoVector target;
@@ -2726,8 +2729,9 @@ PyObject* fast_view_from_vec(PyObject* self, PyObject* const* args, Py_ssize_t n
     }
     auto* holder = GET_RAW_PTR(VarHolder, self);
     Var* var = holder->var;
+    if (var->has_dynamic_shape() || var->has_unresolved_storage_layout())
+        return nullptr;
     int64 num = var->num;
-    if (num < 0) return nullptr;
     int64 known = 1;
     for (int i = 0; i < target.size(); ++i) {
         int64 d = target[i];
@@ -2805,7 +2809,9 @@ PyObject* fast_expand_from_vec(PyObject* self, PyObject* const* args, Py_ssize_t
     Var* var = holder->var;
     const int in_nd = static_cast<int>(var->shape.size());
     const int out_nd = static_cast<int>(count);
-    if (out_nd < in_nd || out_nd <= 0 || out_nd > 10 || var->num <= 0) return nullptr;
+    if (out_nd < in_nd || out_nd <= 0 || out_nd > 10 || var->num <= 0
+            || var->has_dynamic_shape() || var->has_unresolved_storage_layout())
+        return nullptr;
     const int lead = out_nd - in_nd;
     int64 shape_buf[10];
     int64 stride_buf[10];
@@ -2918,7 +2924,9 @@ PyObject* fast_unsqueeze_int(PyObject* self, int64 dim) {
     Var* var = holder->var;
     int ndim = static_cast<int>(var->shape.size());
     if (dim < 0) dim += ndim + 1;
-    if (dim < 0 || dim > ndim || ndim >= 10) return nullptr;
+    if (dim < 0 || dim > ndim || ndim >= 10
+            || var->has_dynamic_shape() || var->has_unresolved_storage_layout())
+        return nullptr;
     NanoVector target;
     for (int i = 0; i < ndim; ++i) {
         if (i == dim) target.push_back(1);
@@ -2952,7 +2960,9 @@ PyObject* fast_squeeze_opt(PyObject* self, PyObject* dim_obj) {
     if (!is_var(self) || has_blocking_torch_wrapper_state(self)) return nullptr;
     Var* var = GET_RAW_PTR(VarHolder, self)->var;
     int ndim = static_cast<int>(var->shape.size());
-    if (ndim <= 0 || ndim > 10 || var->num <= 0) return nullptr;
+    if (ndim <= 0 || ndim > 10 || var->num <= 0
+            || var->has_dynamic_shape() || var->has_unresolved_storage_layout())
+        return nullptr;
     if (dim_obj && dim_obj != Py_None) {
         int64 d = 0;
         if (!exact_int(dim_obj, d)) { PyErr_Clear(); return nullptr; }
@@ -3102,27 +3112,29 @@ PyObject* fast_tensor_view_call(PyObject* self, PyObject* const* args, Py_ssize_
             } else if constexpr (Slot == FV_CONTIGUOUS) {
                 if (n == 0 && !has_blocking_torch_wrapper_state(self)) {
                     Var* v = GET_RAW_PTR(VarHolder, self)->var;
-                    if (v->is_contiguous()) {
-                        Py_INCREF(self);
-                        return self;
-                    }
-                    if (v->placement.explicit_backend
-                            && (v->placement.device.backend == BackendId::Cpu
-                                || v->placement.device.backend == BackendId::Cuda)
-                            && native_contiguous_active()) {
-                        GraphEntryScope entry{true};
-#if defined(IS_CUDA) && !defined(IS_COREX)
-                        if (v->placement.device.backend == BackendId::Cuda) {
-                            out = compat_fast_detail::try_cuda_strided_materialize(
-                                self, GET_RAW_PTR(VarHolder, self), v->shape);
+                    if (!v->has_dynamic_shape() && !v->has_unresolved_storage_layout()) {
+                        if (v->is_contiguous()) {
+                            Py_INCREF(self);
+                            return self;
                         }
+                        if (v->placement.explicit_backend
+                                && (v->placement.device.backend == BackendId::Cpu
+                                    || v->placement.device.backend == BackendId::Cuda)
+                                && native_contiguous_active()) {
+                            GraphEntryScope entry{true};
+#if defined(IS_CUDA) && !defined(IS_COREX)
+                            if (v->placement.device.backend == BackendId::Cuda) {
+                                out = compat_fast_detail::try_cuda_strided_materialize(
+                                    self, GET_RAW_PTR(VarHolder, self), v->shape);
+                            }
 #endif
-                        if (!out && !PyErr_Occurred()) {
-                            PyTensorFrontendScope frontend(
-                                reinterpret_cast<PyTypeObject*>(fast_view_tensor_type));
-                            TensorPlacementScope place(v->placement);
-                            out = to_py_object<VarHolder*>(
-                                new VarHolder(contiguous_storage(GET_RAW_PTR(VarHolder, self)->grad_input())));
+                            if (!out && !PyErr_Occurred()) {
+                                PyTensorFrontendScope frontend(
+                                    reinterpret_cast<PyTypeObject*>(fast_view_tensor_type));
+                                TensorPlacementScope place(v->placement);
+                                out = to_py_object<VarHolder*>(
+                                    new VarHolder(contiguous_storage(GET_RAW_PTR(VarHolder, self)->grad_input())));
+                            }
                         }
                     }
                 }
@@ -3364,7 +3376,9 @@ PyObject* fast_stack_call(PyObject* state, PyObject* const* args, Py_ssize_t n, 
                     Var* v0 = GET_RAW_PTR(VarHolder, items[0])->var;
                     int nd = static_cast<int>(v0->shape.size());
                     int64 d = dim < 0 ? dim + nd + 1 : dim;
-                    if (d >= 0 && d <= nd && v0->num > 0 && v0->placement.explicit_backend
+                    if (d >= 0 && d <= nd && v0->num > 0
+                            && !v0->has_dynamic_shape() && !v0->has_unresolved_storage_layout()
+                            && v0->placement.explicit_backend
                             && (v0->placement.device.backend == BackendId::Cuda
                                 || v0->placement.device.backend == BackendId::Cpu)) {
                         bool maybe_rope_tag = (count == 2 && d == nd && runtime_flag_no_grad()
@@ -3377,6 +3391,7 @@ PyObject* fast_stack_call(PyObject* state, PyObject* const* args, Py_ssize_t n, 
                             for (Py_ssize_t i = 1; i < count; ++i) {
                                 Var* vi = GET_RAW_PTR(VarHolder, items[i])->var;
                                 if (vi->dtype() != v0->dtype() || vi->shape != v0->shape
+                                        || vi->has_dynamic_shape() || vi->has_unresolved_storage_layout()
                                         || !vi->placement.explicit_backend
                                         || vi->placement != v0->placement
                                         || vi->device_id != v0->device_id) {

@@ -14,7 +14,12 @@ namespace jittor {
 struct CloneOp : Op {
     static constexpr bool accepts_storage_strides = true;
     bool is_storage_view() const override { return true; }
-    bool supports_eager_storage_view() const override { return true; }
+    bool supports_eager_storage_view() const override { return !pending_dynamic_inputs; }
+    bool input_layout_unresolved = false;
+    bool preserve_storage_version = false;
+    bool has_unresolved_storage_layout() const override {
+        return needs_shape_reinfer() && input_layout_unresolved;
+    }
     Var* x, * y;
     CloneOp(Var* x);
     // @pybind(None)

@@ -478,5 +478,286 @@ class TestHigherOrder(Base):
         both_devices(body)
 
 
+class TestDeferredDynamicViewAutograd(Base):
+    def test_deferred_slice_provisional_token_and_deep_view_chain(self):
+        # Deferred dynamic slicing followed by reshape/view (and >10-edge view chains)
+        # must propagate source storage-version tokens across provisional view tokens
+        # without triggering false in-place modification errors during backward().
+        exp = np.array([2.0, 0.0, 6.0, 0.0, 10.0, 0.0], dtype="float32")
+        def body(dev):
+            with jt.flag_scope(lazy_execution=1):
+                for mode in ("reshape", "view", "deep_view"):
+                    x = torch.tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], dtype=torch.float32,
+                                     device=dev, requires_grad=True)
+                    selected = x[x > 0]
+                    sliced = selected[::2]
+                    if mode == "reshape":
+                        v = sliced.reshape(-1, 1)
+                    elif mode == "view":
+                        v = sliced.view(-1, 1)
+                    else:
+                        v = sliced.view(-1, 1)
+                        for k in range(12):
+                            v = v.view(1, -1) if (k % 2 == 0) else v.view(-1, 1)
+                    loss = (v * v).sum()
+                    loss.backward()
+                    self.ac(x.grad.cpu().numpy(), exp, atol=1e-5, rtol=1e-5,
+                            msg=f"deferred slice {mode} {dev}")
+
+                # Genuine in-place mutation of a deferred view chain MUST still raise!
+                x_mut = torch.tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], dtype=torch.float32,
+                                     device=dev, requires_grad=True)
+                sel_m = x_mut[x_mut > 0]
+                sl_m = sel_m[::2]
+                v_m = sl_m.view(-1, 1)
+                loss_m = (v_m * v_m).sum()
+                with torch.no_grad():
+                    sl_m.add_(1.0)
+                with self.assertRaisesRegex(RuntimeError, "inplace"):
+                    loss_m.backward()
+        both_devices(body)
+
+    def test_deferred_dynamic_mean_and_singleton_broadcast_and_inplace_guard(self):
+        def body(dev):
+            with jt.flag_scope(lazy_execution=1):
+                # Deferred masked_select + mean() backward
+                xm = torch.tensor([1.0, -2.0, 3.0, -4.0], dtype=torch.float32,
+                                  device=dev, requires_grad=True)
+                torch.masked_select(xm, xm > 0).mean().backward()
+                self.ac(xm.grad.cpu().numpy(), [0.5, 0.0, 0.5, 0.0], atol=1e-5, rtol=1e-5,
+                        msg=f"deferred mean {dev}")
+
+                # Deferred singleton broadcast backward (wb requires_grad True & False)
+                for w_req in (True, False):
+                    xb = torch.tensor([2.0, -1.0, -3.0, -4.0], dtype=torch.float32,
+                                      device=dev, requires_grad=True)
+                    wb = torch.tensor([10.0, 20.0, 30.0], dtype=torch.float32,
+                                      device=dev, requires_grad=w_req)
+                    (xb[xb > 0] * wb).sum().backward()
+                    self.ac(xb.grad.cpu().numpy(), [60.0, 0.0, 0.0, 0.0], atol=1e-5, rtol=1e-5,
+                            msg=f"deferred bcast xb w_req={w_req} {dev}")
+                    if w_req:
+                        self.ac(wb.grad.cpu().numpy(), [2.0, 2.0, 2.0], atol=1e-5, rtol=1e-5,
+                                msg=f"deferred bcast wb {dev}")
+
+                # Genuine in-place mutation of saved broadcast source MUST still raise!
+                xb2 = torch.tensor([2.0, -1.0, -3.0, -4.0], dtype=torch.float32,
+                                   device=dev, requires_grad=True)
+                wb2 = torch.tensor([10.0, 20.0, 30.0], dtype=torch.float32,
+                                   device=dev, requires_grad=False)
+                loss2 = (xb2[xb2 > 0] * wb2).sum()
+                wb2.add_(1.0)
+                with self.assertRaisesRegex(RuntimeError, "inplace"):
+                    loss2.backward()
+        both_devices(body)
+
+    def test_deferred_save_for_backward_custom_function_and_inplace_guard(self):
+        # P0-2: ctx.save_for_backward() on a deferred dynamic view must resolve
+        # its layout before snapshotting storage versions (no false inplace error
+        # after forward materialization), while genuine post-forward mutation of
+        # either the view or its backing source still raises RuntimeError.
+        class DeferredSave(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                selected = torch.masked_select(x, x > 0)
+                view = selected[::2]
+                ctx.save_for_backward(view)
+                ctx.x_shape = tuple(x.shape)
+                ctx.x_dtype = x.dtype
+                ctx.x_device = x.device
+                return (view * 2.0).sum()
+
+            @staticmethod
+            def backward(ctx, grad_output):
+                (saved,) = ctx.saved_tensors
+                scale = saved.sum() * grad_output
+                return torch.ones(ctx.x_shape, dtype=ctx.x_dtype, device=ctx.x_device) * scale
+
+        def body(dev):
+            with jt.flag_scope(lazy_execution=1):
+                x = torch.tensor([1.0, -2.0, 3.0, 4.0, 5.0, -6.0], dtype=torch.float32,
+                                 device=dev, requires_grad=True)
+                loss = DeferredSave.apply(x)
+                self.assertAlmostEqual(float(loss.item()), 10.0, places=5)
+                loss.backward()
+                self.ac(x.grad.cpu().numpy(), [5.0] * 6, atol=1e-5, rtol=1e-5,
+                        msg=f"DeferredSave backward {dev}")
+
+                # Genuine in-place mutation of saved view OR its source after forward MUST raise!
+                for mutate_target in ("selected", "view"):
+                    captured = {}
+
+                    class DeferredSaveMut(torch.autograd.Function):
+                        @staticmethod
+                        def forward(ctx, inp):
+                            selected = torch.masked_select(inp, inp > 0)
+                            view = selected[::2]
+                            captured["selected"] = selected
+                            captured["view"] = view
+                            ctx.save_for_backward(view)
+                            ctx.inp_shape = tuple(inp.shape)
+                            ctx.inp_dtype = inp.dtype
+                            ctx.inp_device = inp.device
+                            return (view * 2.0).sum()
+
+                        @staticmethod
+                        def backward(ctx, grad_output):
+                            (saved,) = ctx.saved_tensors
+                            return torch.zeros(ctx.inp_shape, dtype=ctx.inp_dtype,
+                                               device=ctx.inp_device) + saved.sum() * 0.0
+
+                    xm = torch.tensor([1.0, -2.0, 3.0, 4.0, 5.0, -6.0], dtype=torch.float32,
+                                      device=dev, requires_grad=True)
+                    lm = DeferredSaveMut.apply(xm)
+                    with torch.no_grad():
+                        captured[mutate_target].add_(1.0)
+                    with self.assertRaisesRegex(RuntimeError, "inplace"):
+                        lm.backward()
+        both_devices(body)
+
+    def test_deferred_data_alias_preserves_independent_storage_version(self):
+        # P1-2: `.data` on an unmaterialized dynamic tensor must retain its own
+        # independent storage-version token across deferred CloneOp resolution.
+        def body(dev):
+            with jt.flag_scope(lazy_execution=1):
+                x = torch.tensor([1.0, -2.0, 3.0, -4.0, 5.0], dtype=torch.float32,
+                                 device=dev, requires_grad=True)
+                selected = torch.masked_select(x, x > 0)
+                alias = selected.data
+                before = tuple(alias._saved_storage_version())
+                alias.sync()
+                after = tuple(alias._saved_storage_version())
+                source = tuple(selected._saved_storage_version())
+                self.assertEqual(after, before, f"deferred .data token changed on sync ({dev})")
+                self.assertNotEqual(after[1], source[1], f"deferred .data shared source token ({dev})")
+                self.ac(alias.cpu().numpy(), [1.0, 3.0, 5.0], atol=1e-5, rtol=1e-5)
+
+                # Mutating `.data` updates shared bytes & bumps alias version without
+                # bumping source's version counter (matching PyTorch `.data` semantics).
+                x2 = torch.tensor([1.0, -2.0, 3.0, -4.0, 5.0], dtype=torch.float32,
+                                  device=dev, requires_grad=True)
+                sel2 = torch.masked_select(x2, x2 > 0)
+                alias2 = sel2.data
+                loss2 = (sel2 * sel2).sum()
+                alias2.sync()
+                sel_ver0 = tuple(sel2._saved_storage_version())
+                alias_ver0 = tuple(alias2._saved_storage_version())
+                alias2.add_(10.0)
+                self.assertEqual(tuple(sel2._saved_storage_version())[1:], sel_ver0[1:],
+                                 f".data mutation bumped source version ({dev})")
+                self.assertNotEqual(tuple(alias2._saved_storage_version())[2], alias_ver0[2],
+                                    f".data mutation did not bump alias version ({dev})")
+                loss2.backward()
+                self.ac(x2.grad.cpu().numpy(), [22.0, 0.0, 26.0, 0.0, 30.0], atol=1e-5, rtol=1e-5)
+
+                # Mutating `selected` itself still raises in backward without bumping `.data`'s token.
+                x3 = torch.tensor([1.0, -2.0, 3.0, -4.0, 5.0], dtype=torch.float32,
+                                  device=dev, requires_grad=True)
+                sel3 = torch.masked_select(x3, x3 > 0)
+                alias3 = sel3.data
+                loss3 = (sel3 * sel3).sum()
+                alias3.sync()
+                alias3_ver0 = tuple(alias3._saved_storage_version())
+                with torch.no_grad():
+                    sel3.add_(1.0)
+                self.assertEqual(tuple(alias3._saved_storage_version())[1:], alias3_ver0[1:],
+                                 f"source mutation bumped .data version ({dev})")
+                with self.assertRaisesRegex(RuntimeError, "inplace"):
+                    loss3.backward()
+        both_devices(body)
+
+    def test_deferred_torch_library_register_autograd_and_inplace_guard(self):
+        # R6 P0-2: torch.library.register_autograd setup_context saving deferred
+        # views must resolve provisional layout before snapshotting versions,
+        # while genuine post-forward in-place mutation of the view or backing
+        # source still raises RuntimeError.
+        lib_ns = "deferred_dynshape_r6_lib"
+        lib = torch.library.Library(lib_ns, "DEF")
+        lib.define("scale_view(Tensor x) -> Tensor")
+
+        def _scale_impl(x):
+            return (x * 2.0).detach()
+
+        lib.impl("scale_view", _scale_impl, "CPU")
+        lib.impl("scale_view", _scale_impl, "CUDA")
+
+        def _setup(ctx, inputs, output):
+            ctx.save_for_backward(inputs[0])
+
+        def _backward(ctx, grad):
+            (saved,) = ctx.saved_tensors
+            return (grad * saved,)
+
+        torch.library.register_autograd(
+            f"{lib_ns}::scale_view", _backward, setup_context=_setup
+        )
+
+        # Also test saving an intermediate deferred view returned by the op impl.
+        lib.define("select_slice_scale(Tensor x) -> (Tensor, Tensor)")
+
+        def _sel_impl(x):
+            selected = torch.masked_select(x, x > 0)
+            view = selected[::2]
+            return ((view * 2.0).sum().detach(), view.detach())
+
+        lib.impl("select_slice_scale", _sel_impl, "CPU")
+        lib.impl("select_slice_scale", _sel_impl, "CUDA")
+
+        def _sel_setup(ctx, inputs, output):
+            ctx.save_for_backward(output[1])
+            ctx.x_shape = tuple(inputs[0].shape)
+            ctx.x_dtype = inputs[0].dtype
+            ctx.x_device = inputs[0].device
+
+        def _sel_backward(ctx, grad_loss, grad_view):
+            (saved,) = ctx.saved_tensors
+            scale = saved.sum() * grad_loss
+            return (torch.ones(ctx.x_shape, dtype=ctx.x_dtype, device=ctx.x_device) * scale,)
+
+        torch.library.register_autograd(
+            f"{lib_ns}::select_slice_scale", _sel_backward, setup_context=_sel_setup
+        )
+
+        op_scale = getattr(getattr(torch.ops, lib_ns), "scale_view")
+        op_sel = getattr(getattr(torch.ops, lib_ns), "select_slice_scale")
+
+        def body(dev):
+            with jt.flag_scope(lazy_execution=1):
+                # 1. Deferred view passed as input to torch.library op
+                x = torch.tensor([1.0, -2.0, 3.0, 4.0, 5.0, -6.0], dtype=torch.float32,
+                                 device=dev, requires_grad=True)
+                selected = torch.masked_select(x, x > 0)
+                view = selected[::2]  # [1.0, 4.0]
+                out = op_scale(view)
+                loss = out.sum()
+                self.assertAlmostEqual(float(loss.item()), 10.0, places=5)
+                loss.backward()
+                self.ac(x.grad.cpu().numpy(), [1.0, 0.0, 0.0, 4.0, 0.0, 0.0],
+                        atol=1e-5, rtol=1e-5, msg=f"library input view {dev}")
+
+                # 2. Deferred view created inside op impl & saved from output
+                x2 = torch.tensor([1.0, -2.0, 3.0, 4.0, 5.0, -6.0], dtype=torch.float32,
+                                  device=dev, requires_grad=True)
+                loss2, _ = op_sel(x2)
+                self.assertAlmostEqual(float(loss2.item()), 10.0, places=5)
+                loss2.backward()
+                self.ac(x2.grad.cpu().numpy(), [5.0] * 6,
+                        atol=1e-5, rtol=1e-5, msg=f"library output view {dev}")
+
+                # 3. Genuine post-forward in-place mutation of either view OR backing source MUST raise!
+                for mutate_target in ("selected", "view"):
+                    xm = torch.tensor([1.0, -2.0, 3.0, 4.0, 5.0, -6.0], dtype=torch.float32,
+                                      device=dev, requires_grad=True)
+                    sel_m = torch.masked_select(xm, xm > 0)
+                    view_m = sel_m[::2]
+                    out_m = op_scale(view_m)
+                    loss_m = out_m.sum()
+                    with torch.no_grad():
+                        (sel_m if mutate_target == "selected" else view_m).add_(1.0)
+                    with self.assertRaisesRegex(RuntimeError, "inplace"):
+                        loss_m.backward()
+        both_devices(body)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

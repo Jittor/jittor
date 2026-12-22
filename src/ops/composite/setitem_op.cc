@@ -57,6 +57,19 @@ static bool extract_pending_scalar_const(Var* y, int64& bits_out, NanoString& dt
     return true;
 }
 
+bool SetitemOp::needs_concrete_shapes_for_grad() const {
+    if (has_const_val || _inputs.size() < 2) return false;
+    const Var* val = _inputs[1].node->var();
+    if (!val || val->is_stop_grad()) return false;
+    if (pending_dynamic_infer || pending_dynamic_inputs || val->has_dynamic_shape())
+        return true;
+    if (!_outputs.empty()) {
+        const Var* out = _outputs.front().node->var();
+        if (out && out->has_dynamic_shape()) return true;
+    }
+    return false;
+}
+
 static VarPtr sum_setitem_value_gradient(Var* gradient, Var* value) {
     NanoVector axes;
     int extra = int(gradient->shape.size()) - int(value->shape.size());
@@ -188,17 +201,22 @@ void SetitemOp::infer_shape() {
     StackVector<> out_shape;
     infer_index_slices(in, vs, first_oid_of_var, var_dim, i_to_vs, i_to_o, out_shape);
     // get broadcast mask of set value
+    bool has_dyn = var_has_dynamic_shape(in);
+    for (int i = 0; i < vs.n && !has_dyn; ++i)
+        if (vs.slices[i].is_var() && var_has_dynamic_shape(vs.slices[i].var))
+            has_dyn = true;
     int bmask = 0;
     int bmask2 = 0;
     if (!has_const_val) {
         auto data = input(1);
+        if (var_has_dynamic_shape(data)) has_dyn = true;
         auto data_shape = data->shape;
         auto data_dim = data_shape.size();
 
         USER_CHECKop(data_dim,<=,out_shape.size()) << "Data dimension not match";
         for (int i=0; i<data_dim; i++) {
             int j = i - data_dim + out_shape.size();
-            if (!(data_shape[i]==1 && out_shape[j]!=-1)) {
+            if (!(data_shape[i]==1 && out_shape[j]>=0)) {
                 USER_CHECK(data_shape[i]<0 || out_shape[j]<0 || data_shape[i]==out_shape[j])
                     << "cannot assign a value of shape" << data_shape
                     << "to a slice of shape" << out_shape;
@@ -206,6 +224,7 @@ void SetitemOp::infer_shape() {
             }
         }
     }
+    pending_dynamic_infer = has_dyn;
 
     // optimized shape (each dim is a loop var)
     StackVector<> o_shape;

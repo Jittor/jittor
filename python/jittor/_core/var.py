@@ -1290,6 +1290,16 @@ def unsqueeze(x, dim):
         out = _fast_unsqueeze(x, dim)
         if out is not None:
             return out
+    ushape = list(x.uncertain_shape)
+    if any(s < 0 for s in ushape):
+        if dim < 0: dim += len(ushape) + 1
+        if dim < 0 or dim > len(ushape):
+            raise IndexError("unsqueeze: dimension {} out of range".format(dim))
+        if sum(1 for s in ushape if s < 0) == 1 and all(s != 0 for s in ushape):
+            target = [-1 if s < 0 else s for s in ushape]
+            return x.reshape(target[:dim] + [1] + target[dim:])
+        slices = (slice(None),) * dim + (None,) + (slice(None),) * (len(ushape) - dim)
+        return x.getitem(slices)
     shape = list(x.shape)
     if dim < 0: dim += len(shape) + 1
     if dim < 0 or dim > len(shape):

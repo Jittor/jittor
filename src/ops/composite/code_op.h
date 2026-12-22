@@ -465,6 +465,7 @@ struct CodeOp : Op {
 
 
     void infer_shape() override;
+    bool needs_concrete_shapes_for_grad() const override { return pending_dynamic_inputs; }
     const char* name() const override { return "code"; }
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;
     void grads(Var** douts, VarPtr* dins) override;

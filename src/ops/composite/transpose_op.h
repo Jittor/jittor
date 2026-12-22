@@ -24,7 +24,8 @@ struct TransposeOp : Op {
     // materialising dense transpose copies.
     bool storage_view = false;
     bool is_storage_view() const override { return storage_view; }
-    bool supports_eager_storage_view() const override { return storage_view; }
+    bool supports_eager_storage_view() const override { return storage_view && !pending_dynamic_inputs; }
+    bool has_unresolved_storage_layout() const override { return storage_view && needs_shape_reinfer(); }
 
     const char* name() const override { return "transpose"; }
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;

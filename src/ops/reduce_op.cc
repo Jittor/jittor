@@ -21,6 +21,7 @@ namespace jittor {
 
 // Kernel template: reduce_op.jit.cc
 static auto make_broadcast_to = op_constructor<VarPtr, Var*, Var*, uint, uint>("broadcast_to");
+static auto make_broadcast_to_var = op_constructor<VarPtr, Var*, Var*, NanoVector>("broadcast_to");
 static auto make_binary = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
 static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
 static auto make_reduce = op_constructor<VarPtr, Var*, NanoString, NanoVector, bool>("reduce");
@@ -589,6 +590,35 @@ VarPtr ReduceOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     }
     if (ns == ns_mean) {
         VarPtr a = make_broadcast_to(dout, v, reduce_mask, keepdims_mask);
+        if (v->has_dynamic_shape() || out->has_dynamic_shape()) {
+            // Compute the reduced element count lazily inside the graph so
+            // deferred dynamic mean reductions (FP32/FP64/half/complex, full
+            // and partial-axis) never embed negative placeholder counts or
+            // trigger premature host syncs during backward construction.
+            const bool wide = (a->dtype() == ns_float64 || a->dtype() == ns_complex128);
+            VarPtr one;
+            if (wide) {
+                double one_val = 1.0;
+                one = make_array(&one_val, {}, ns_float64);
+            } else {
+                float one_val = 1.0f;
+                one = make_array(&one_val, {}, ns_float32);
+            }
+            one->device_id = a->device_id;
+            if (a->placement.explicit_backend) one->placement = a->placement;
+            one->set_stop_grad();
+            VarPtr ones = make_broadcast_to_var(one, v, NanoVector());
+            ones->set_stop_grad();
+            VarPtr count = make_reduce2(ones, ns_add, reduce_mask, keepdims_mask);
+            count->set_stop_grad();
+            VarPtr count_b = make_broadcast_to(count, v, reduce_mask, keepdims_mask);
+            count_b->set_stop_grad();
+            if (a->dtype() == ns_float16 || a->dtype() == ns_bfloat16) {
+                VarPtr af = make_unary(a, ns_float32);
+                return make_unary(make_binary(af, count_b, ns_divide), a->dtype());
+            }
+            return make_binary(a, count_b, ns_divide);
+        }
         if (a->dtype() == ns_float64 || a->dtype() == ns_complex128) {
             // A float reciprocal cannot supply a double-precision VJP.
             // Keep the scalar's exact ratio and the gradient's placement.

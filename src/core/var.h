@@ -200,6 +200,18 @@ struct Var final : Node {
     inline int dsize() const { CHECK_EXIST; return ns.dsize(); }
     inline NanoString dtype() const { CHECK_EXIST; return ns; }
     inline NanoString& dtype() { CHECK_EXIST; return ns; }
+    // True when this Var still carries an unresolved negative dynamic extent
+    // (including shapes like [-N, 0] where `num == 0`).
+    inline bool has_dynamic_shape() const noexcept {
+        if (num < 0) return true;
+        for (size_t i = 0; i < shape.size(); ++i)
+            if (shape[i] < 0) return true;
+        return false;
+    }
+    // True when this Var's physical storage layout (strides / offset / aliasing)
+    // is still provisional because its producer has unresolved dynamic inputs or
+    // layout-dependent shape inference pending (even when logical shape is concrete).
+    bool has_unresolved_storage_layout() const;
     template <typename T>
     inline T* ptr() { CHECK_EXIST; require_storage("data access"); check_backward_storage_read(this); return (T*)mem_ptr; }
     inline Op* input() { CHECK_EXIST; return _inputs.size() ? (Op*)_inputs.front() : (Op*)nullptr; }

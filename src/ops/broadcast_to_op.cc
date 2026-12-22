@@ -17,12 +17,8 @@ static auto make_reduce = op_constructor<VarPtr, Var*, NanoString, uint, uint>("
 static auto make_broadcast = op_constructor<VarPtr, Var*, Var*, uint, uint>("broadcast_to");
 static auto make_broadcast2 = op_constructor<VarPtr, Var*, NanoVector, uint, uint>("broadcast_to");
     
-static bool broadcast_shape_known(const Var* v) {
-    if (v->num < 0) return false;
-    for (size_t i = 0; i < v->shape.size(); ++i) {
-        if (v->shape[i] < 0) return false;
-    }
-    return true;
+static inline bool broadcast_shape_known(const Var* v) noexcept {
+    return !v->has_dynamic_shape();
 }
 
 BroadcastToOp::BroadcastToOp(Var* x, Var* y, NanoVector dims) : x(x), y(y) {
@@ -138,6 +134,20 @@ VarPtr BroadcastToOp::duplicate() {
         return make_broadcast2(x, shape, bcast_mask, keepdims_mask);
 }
 
+bool BroadcastToOp::needs_concrete_shapes_for_grad() const {
+    if (!x || x->is_stop_grad()) return false;
+    if (!pending_dynamic_infer && !pending_dynamic_inputs
+            && !x->has_dynamic_shape() && !(y && y->has_dynamic_shape()))
+        return false;
+    const NanoVector& yshapes = y ? y->shape : shape;
+    for (size_t i = 0; i < yshapes.size(); ++i) {
+        // Any target axis not statically 1 (including dynamic <0, 0, or >1)
+        // can turn an unresolved x axis into a singleton broadcast or mismatch.
+        if (yshapes[i] != 1) return true;
+    }
+    return false;
+}
+
 VarPtr BroadcastToOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     if (v_index==1) return nullptr;
     if (bcast_mask==0) return dout;
@@ -148,7 +158,9 @@ VarPtr BroadcastToOp::grad(Var* out, Var* dout, Var* v, int v_index) {
 void BroadcastToOp::infer_shape() {
     bcast_mask = explicit_bcast_mask;
     keepdims_mask = explicit_keepdims_mask;
-    bool dynamic_infer = !broadcast_shape_known(x) || (y && !broadcast_shape_known(y));
+    bool dynamic_infer = !broadcast_shape_known(x)
+        || x->has_unresolved_storage_layout()
+        || (y && !broadcast_shape_known(y));
     pending_dynamic_infer = true;
     if (y && broadcast_shape_known(y)) {
         // shape of y is already solved, we can remove deps
@@ -237,7 +249,11 @@ void BroadcastToOp::infer_shape() {
     // There is nothing to save by sharing four bytes, so a one-element source
     // keeps the computed form, whose output the fuser folds into the consumer
     // (`var_fused = 3` for a broadcast producer) instead of materializing.
-    expand_is_view = !pending_dynamic_infer && broadcast_shape_known(x) && broadcast_shape_known(z) && x->num != 1;
+    expand_is_view = !pending_dynamic_infer
+        && broadcast_shape_known(x)
+        && !x->has_unresolved_storage_layout()
+        && broadcast_shape_known(z)
+        && x->num != 1;
     if (expand_is_view) {
         vector<int64> strides(zdim);
         for (int i=int(zdim)-1, xi=int(xdim)-1; i>=0; --i) {
@@ -249,7 +265,10 @@ void BroadcastToOp::infer_shape() {
             }
         }
         z->set_storage_strides(strides);
+        auto old_token = z->peek_storage_version();
         z->share_with(x);
+        if (!z->_outputs.empty() && z->peek_storage_version() != old_token)
+            propagate_deferred_view_saved_versions(this, x, z, old_token);
         set_type(OpType::other);
     } else {
         set_type(OpType::broadcast);
