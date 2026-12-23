@@ -1,4 +1,4 @@
-"""Public static torchrun arguments and local CUDA rank placement."""
+"""Torchrun backend routing and device-scope compatibility."""
 
 import argparse
 import importlib.util
@@ -32,6 +32,71 @@ def _accelerate_filter_args(args, parser, default_args):
 
 
 class TestDistributedRun(unittest.TestCase):
+    def test_spawn_parent_and_child_bindings_are_exact_and_owned(self):
+        import importlib
+        import sys
+        from jittor.compat._aliases import torch_namespace_owned
+
+        from jittor.compat import torch as compat
+        self.assertIs(compat.install(torch), torch)
+        parent = sys.modules["torch.multiprocessing"]
+        child = sys.modules["torch.multiprocessing.spawn"]
+        api = importlib.import_module(
+            "jittor.compat.torch.installers.multiprocessing"
+        )
+        canonical = api.spawn
+        self.assertIs(vars(parent).get("spawn"), canonical)
+        self.assertIs(vars(child).get("spawn"), canonical)
+        self.assertTrue(torch_namespace_owned(torch))
+
+        def tampered_spawn(*args, **kwargs):
+            raise AssertionError("tampered spawn must never be invoked")
+
+        original_parent = vars(parent)["spawn"]
+        original_child = vars(child)["spawn"]
+        try:
+            setattr(parent, "spawn", tampered_spawn)
+            self.assertFalse(torch_namespace_owned(torch))
+            setattr(parent, "spawn", original_parent)
+
+            setattr(child, "spawn", tampered_spawn)
+            self.assertFalse(torch_namespace_owned(torch))
+            setattr(child, "spawn", original_child)
+
+            setattr(parent, "spawn", tampered_spawn)
+            setattr(child, "spawn", tampered_spawn)
+            self.assertFalse(torch_namespace_owned(torch))
+        finally:
+            setattr(parent, "spawn", original_parent)
+            setattr(child, "spawn", original_child)
+        self.assertTrue(torch_namespace_owned(torch))
+
+    def test_spawn_and_shared_memory_leave_stdlib_modules_intact(self):
+        import importlib
+        import multiprocessing
+        from multiprocessing import shared_memory
+        from torch.multiprocessing.spawn import ProcessRaisedException, spawn
+        from torch.multiprocessing.reductions import StorageWeakRef
+
+        stdlib = importlib.import_module("multiprocessing.spawn")
+        frontend = torch.multiprocessing
+        self.assertIsNot(frontend, multiprocessing)
+        self.assertIs(multiprocessing.spawn, stdlib)
+        self.assertIsNot(importlib.import_module("torch.multiprocessing.spawn"), stdlib)
+        self.assertTrue(callable(stdlib.get_executable))
+        self.assertFalse(hasattr(stdlib, "ProcessRaisedException"))
+        self.assertIs(spawn, frontend.spawn)
+        self.assertIs(ProcessRaisedException, frontend.ProcessRaisedException)
+        self.assertIs(StorageWeakRef, frontend.reductions.StorageWeakRef)
+        self.assertIs(frontend.get_context("spawn"), multiprocessing.get_context("spawn"))
+        region = shared_memory.SharedMemory(create=True, size=4)
+        try:
+            region.buf[:] = b"test"
+            self.assertEqual(bytes(region.buf), b"test")
+        finally:
+            region.close()
+            region.unlink()
+
     def test_import_preserves_activation_ownership(self):
         import importlib
         from jittor.compat import torch as compat
@@ -48,10 +113,11 @@ class TestDistributedRun(unittest.TestCase):
         from jittor.distributed.launch import _parse_args, _rank_environment
 
         self.assertIs(torch.distributed.run._native_arguments, _native_arguments)
-        args = _parse_args(_native_arguments([
-            '--nproc_per_node', '2', '--master_port', '29601', '--nnodes', '1',
-            '--node_rank', '0', '--master_addr', '127.0.0.1',
-            'train.py', '--max_steps', '4', '--module', 'model-option']))
+        with mock.patch('jittor.distributed.launch._detect_backend', return_value='nccl'):
+            args = _parse_args(_native_arguments([
+                '--nproc_per_node', '2', '--master_port', '29601', '--nnodes', '1',
+                '--node_rank', '0', '--master_addr', '127.0.0.1',
+                'train.py', '--max_steps', '4', '--module', 'model-option']))
         self.assertEqual(args.cmd[1:], ['train.py', '--max_steps', '4', '--module', 'model-option'])
         self.assertEqual(args.master_port, 29601)
         with mock.patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': '3,5'}):
@@ -123,13 +189,14 @@ class TestDistributedRun(unittest.TestCase):
             accelerator_args, get_args_parser(),
             ['--training_script', 'train.py', '--training_script_args',
              '--max_steps', '4', '--flag'])
-        argv = _native_launcher_argv(args)
+        with mock.patch('jittor.distributed.launch._detect_backend', return_value='nccl'):
+            argv = _native_launcher_argv(args)
 
         def pair(option):
             self.assertIn(option, argv)
             return argv[argv.index(option) + 1]
 
-        self.assertEqual(pair('--backend'), 'nccl')
+        self.assertEqual(pair('--backend'), 'auto')
         self.assertIn('--keep-visible-devices', argv)
         self.assertEqual(pair('--nproc-per-node'), '2')
         self.assertEqual(pair('--master-addr'), '127.0.0.1')
@@ -139,6 +206,50 @@ class TestDistributedRun(unittest.TestCase):
         self.assertNotIn('--module', argv)
         self.assertEqual(argv[-4:], ['train.py', '--max_steps', '4', '--flag'])
         self.assertNotIn('--training_script_args', argv)
+
+    def test_auto_backend_delegates_runtime_detection_and_environment(self):
+        from torch.distributed.run import _native_launcher_argv, get_args_parser
+        from jittor.distributed.launch import _detect_backend, _parse_args, _rank_environment
+
+        torch_args = get_args_parser().parse_args([
+            '--standalone', '--nproc-per-node', '2', 'train.py'])
+        cases = (
+            ('acl', 'hccl', 'JT_HCCL_WORLD_SIZE', 'ASCEND_RT_VISIBLE_DEVICES', '5'),
+            ('cuda', 'nccl', 'JT_NCCL_WORLD_SIZE', 'CUDA_VISIBLE_DEVICES', '5'),
+            ('cpu', 'gloo', None, None, 'cpu'),
+        )
+        for requested, expected, world_key, visible_key, visible_value in cases:
+            with self.subTest(requested=requested), mock.patch.dict(
+                    os.environ, {'JT_BACKEND': requested, 'CUDA_VISIBLE_DEVICES': '4,5'}, clear=True):
+                argv = _native_launcher_argv(torch_args)
+                self.assertEqual(argv[argv.index('--backend') + 1], 'auto')
+                detected = _detect_backend()
+                self.assertEqual(detected, expected)
+                if expected == 'nccl':
+                    self.assertIn('--keep-visible-devices', argv)
+                else:
+                    self.assertNotIn('--keep-visible-devices', argv)
+                native_args = _parse_args(argv)
+                env, local_rank, device = _rank_environment(
+                    native_args, 1, detected, ['4', '5'], '/tmp/rootinfo',
+                    '127.0.0.1', 29601)
+                self.assertEqual(device, visible_value)
+                if detected == 'hccl':
+                    self.assertEqual(env[world_key], '2')
+                    self.assertEqual(env['JT_HCCL_RANK'], '1')
+                    self.assertNotIn('JT_NCCL_WORLD_SIZE', env)
+                    self.assertEqual(env[visible_key], '5')
+                    self.assertEqual(local_rank, 0)
+                elif detected == 'nccl':
+                    self.assertEqual(env[world_key], '2')
+                    self.assertEqual(env['JT_NCCL_RANK'], '1')
+                    self.assertNotIn('JT_HCCL_WORLD_SIZE', env)
+                    self.assertEqual(env[visible_key], '4,5')
+                    self.assertEqual(local_rank, 1)
+                else:
+                    self.assertNotIn('JT_HCCL_WORLD_SIZE', env)
+                    self.assertNotIn('JT_NCCL_WORLD_SIZE', env)
+                    self.assertEqual(local_rank, 1)
 
     def test_standalone_module_and_no_python_mapping(self):
         from torch.distributed.run import _native_launcher_argv, get_args_parser
@@ -225,7 +336,9 @@ class TestDistributedRun(unittest.TestCase):
                 '--nproc-per-node', '2', '--standalone',
                 '--log-dir', os.path.join(root, 'logs'), script, output])
 
-            self.assertIsNone(run(args))
+            # These children only record launcher environment; use the CPU path.
+            with mock.patch.dict(os.environ, {"JT_BACKEND": "cpu"}):
+                self.assertIsNone(run(args))
 
             values = []
             for name in sorted(os.listdir(output)):

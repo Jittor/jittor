@@ -13,6 +13,15 @@ static auto hccl_all_reduce =
 
 HcclAllReduceOp::HcclAllReduceOp(Var* x, string reduce_op, int group_id)
     : x(x), reduce_op(reduce_op), group_id(group_id) {
+    // Some HCCL versions reject unsigned byte reductions. Keep the cast on
+    // device, use the same communicator and restore the public result dtype.
+    // The recursive constructor receives int32 and takes the native path.
+    if (x->dtype() == ns_uint8) {
+        static auto cast = op_constructor<VarPtr, Var*, NanoString>("unary");
+        auto wide = hccl_all_reduce(cast(x, ns_int32), reduce_op, group_id);
+        forward(cast(wide, ns_uint8));
+        return;
+    }
     set_flag(OpFlags::_cpu, 0);
     set_flag(OpFlags::_cuda, 1);
     y = create_output(nullptr, x->dtype());

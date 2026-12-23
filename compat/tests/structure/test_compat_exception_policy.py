@@ -172,7 +172,7 @@ def _forwards_worker_failure(path, handler):
 
 def _forwards_future_failure(path, handler):
     """Future.then must deliver arbitrary user callback errors to its waiter."""
-    if path != _COMPAT / "torch" / "installers" / "distributed.py" or not handler.name:
+    if path != _COMPAT / "torch" / "_futures.py" or not handler.name:
         return False
     block = handler._policy_parent
     complete = block._policy_parent
@@ -181,11 +181,16 @@ def _forwards_future_failure(path, handler):
             and isinstance(method, ast.FunctionDef) and method.name == "then"
             and isinstance(method._policy_parent, ast.ClassDef) and method._policy_parent.name == "Future"):
         return False
-    expected = ast.parse(f"result_future._future.set_exception({handler.name})").body[0]
+    # Only the user callback may be inside the try. Transport its original
+    # error to the returned future immediately, even for a pending group.
+    call = ast.parse("value = callback(source)").body[0]
+    if len(block.body) != 1 or ast.dump(block.body[0]) != ast.dump(call):
+        return False
+    expected = ast.parse(f"result._future.set_exception({handler.name})").body[0]
     returned = method.body[-1]
     return (len(handler.body) == 1 and ast.dump(handler.body[0]) == ast.dump(expected)
             and isinstance(returned, ast.Return) and isinstance(returned.value, ast.Name)
-            and returned.value.id == "result_future")
+            and returned.value.id == "result")
 
 
 def _records(handler):
@@ -258,6 +263,39 @@ class TestCompatExceptionPolicy(unittest.TestCase):
             "name the exceptions the block can raise, or use the declared "
             "policy tuple `diagnostics.EXPECTED`; `except Exception` also "
             "absorbs MemoryError, SystemExit and this layer's own NameErrors")
+
+    def test_only_future_then_can_forward_an_arbitrary_callback_error(self):
+        owner = _COMPAT / "torch" / "_futures.py"
+        source = """class Future:
+    def then(self, callback):
+        result = Future()
+        def complete(source):
+            try:
+                value = callback(source)
+            except Exception as error:
+                result._future.set_exception(error)
+            else:
+                result.set_result(value)
+        self.add_done_callback(complete)
+        return result
+"""
+
+        def allowed(path, code):
+            tree = ast.parse(code)
+            _link_parents(tree)
+            handler = next(n for n in ast.walk(tree) if isinstance(n, ast.ExceptHandler))
+            return _forwards_future_failure(path, handler)
+
+        self.assertTrue(allowed(owner, source))
+        self.assertFalse(allowed(owner.parent / "installers" / "distributed.py", source))
+        for old, new in (
+                ("def then", "def unrelated"),
+                ("callback(source)", "internal_action(source)"),
+                ("_future.set_exception", "set_exception"),
+                ("set_exception(error)", "set_exception(ValueError())"),
+                ("return result", "return self")):
+            with self.subTest(change=new):
+                self.assertFalse(allowed(owner, source.replace(old, new)))
 
     def test_worker_transport_exception_is_scoped_to_the_error_protocol(self):
         source = "try:\n work()\nexcept Exception as error:\n send_frame(channel, 'error', index, _error_record(error, worker_id))\n"

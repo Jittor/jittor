@@ -5,10 +5,10 @@ changing the compatibility semantics.
 """
 
 import atexit
-import concurrent.futures
-import threading
+from contextlib import ExitStack
 from dataclasses import dataclass
 import glob
+import operator
 import os
 import warnings
 import pickle
@@ -18,6 +18,7 @@ from jittor._runtime import graph_replay as _graph_replay, step_capture as _step
 
 import jittor as jt
 
+from .._futures import Future, collect_all as _futures_collect_all, wait_all as _futures_wait_all
 from ..context import registry_for
 from ..checkpoint_state import (
     get_optimizer_state_dict, set_optimizer_state_dict,
@@ -271,14 +272,30 @@ def _resolve_barrier_device_index(device_ids=None):
     return None
 
 
+_NON_GROUP_MEMBER = -100
+
+
 def _group_size(group):
+    if group == _NON_GROUP_MEMBER:
+        return -1
     if group is None:
         return _distributed_world_size()
     size = getattr(group, "size", None)
     return int(size() if callable(size) else size or 1)
 
 
-def _require_supported_group(group, allow_subgroup=False):
+def _require_supported_group(group, allow_subgroup=False, allow_nonmember=False):
+    _context = get_install_context(jt).state["distributed_api"]
+    world_group = _context["world_group"]
+    if getattr(world_group, "_compat_destroyed", False):
+        raise RuntimeError(
+            "Default process group was destroyed; call init_process_group again")
+    if group == _NON_GROUP_MEMBER:
+        return 0
+    if allow_nonmember and group is not None and _get_rank(group) < 0:
+        return 0
+    if group is not None and group not in _context["pg_map"]:
+        raise RuntimeError("process group is not registered or was destroyed")
     size = _group_size(group)
     if not allow_subgroup and size not in (1, _distributed_world_size()):
         raise NotImplementedError(
@@ -311,14 +328,22 @@ def _copy_tensor(dst, src):
     # A reduction may write into a leaf gradient buffer, so the storage copy
     # must not create an autograd in-place operation.
     with jt.no_grad():
-        if isinstance(dst, jt.Var) and dst._storage_is_contiguous():
-            # The native transaction resolves the destination and preserves its
-            # old readers before issuing the source. Other pending CUDA roots
-            # need not run merely because this buffer is written.
-            if (dst.placement_backend != 1
-                    or _step_capture.active() or _step_capture.tracing()
-                    or getattr(_graph_replay._capture_state, "stack", ())):
+        if isinstance(dst, jt.Var):
+            contiguous = dst._storage_is_contiguous()
+            # Publish pending readers of strided views before the write.
+            # A dense CUDA copy only needs to resolve its own readers.
+            capturing = (_step_capture.active() or _step_capture.tracing()
+                         or getattr(_graph_replay._capture_state, "stack", ()))
+            if not contiguous or dst.placement_backend != 1 or capturing:
                 jt.sync_all()
+            # Even a contiguous destination can be a materialized view,
+            # or have a logical sibling with its own allocation. Refresh
+            # the family together, as copy_ does, outside graph capture.
+            if not capturing and dst._copy_view_into(src):
+                return
+            if not contiguous and not dst._storage_view_is_physical():
+                dst.update(src)
+                return
             try:
                 dst._copy_into(src)
             except jt.JittorError as exc:
@@ -332,11 +357,6 @@ def _copy_tensor(dst, src):
                         or "needs an allocated tensor" not in str(exc)):
                     raise
                 dst.update(src)
-        elif isinstance(dst, jt.Var):
-            # A direct reduction may leave readers of an old strided view
-            # pending. Publish those snapshots before the view-aware update.
-            jt.sync_all()
-            dst.update(src)
         elif hasattr(dst, "update"):
             dst.update(src)
         elif hasattr(dst, "assign"):
@@ -411,7 +431,7 @@ def _reduce_name(op, reduce_op):
 
 def _native_all_gather_flat(tensor, group=None):
     flat = tensor.reshape((-1,))
-    if group is not None:
+    if group is not None or (_process_group.is_initialized() and _process_group.get_backend() == "hccl"):
         return _process_group.all_gather(flat, group=group)
     return _collectives._all_gather_shards(flat)
 
@@ -505,6 +525,16 @@ from types import MappingProxyType
 import types as _types
 import datetime as _datetime_c10d
 
+def _register_world(context, store):
+    state = context["state"]
+    world = context["world_group"]
+    state["initialized"] = True
+    state["store"] = store
+    world._compat_destroyed = False
+    world._compat_destroyed_backend = None
+    context["pg_map"][world] = (world._get_backend_name(),)
+
+
 def _init_process_group(*args, **kwargs):
     _context = get_install_context(jt).state["distributed_api"]
     state = _context['state']
@@ -535,6 +565,22 @@ def _init_process_group(*args, **kwargs):
     backend = kwargs.get("backend", args[0] if args else None)
     backend_name = str(backend).lower() if backend is not None else None
     gloo_requested = _process_group._is_gloo_request(backend_name)
+    # A launcher-owned HCCL/NCCL/MPI communicator survives logical WORLD
+    # destruction until process exit. Re-register that live runtime instead
+    # of attempting the separate dynamic (NCCL-only) bootstrap path.
+    owned_backend = getattr(world_group, "_compat_destroyed_backend", None)
+    if getattr(world_group, "_compat_destroyed", False) and owned_backend is not None:
+        if (backend_name is not None
+                and not _backend_matches_active(backend_name, owned_backend)):
+            raise RuntimeError(
+                "cannot switch distributed backend from {} to {} while the "
+                "launcher communicator remains process-owned".format(
+                    owned_backend, backend_name))
+        _process_group.init_process_group(
+            backend=owned_backend, store=store, init_method=None,
+            rank=requested_rank, world_size=requested_world_size,
+            timeout=kwargs.get("timeout"),
+        )
     if gloo_requested and not _native_distributed_active():
         _process_group.init_process_group(
             backend="gloo",
@@ -544,8 +590,7 @@ def _init_process_group(*args, **kwargs):
             world_size=requested_world_size,
             timeout=kwargs.get("timeout"),
         )
-        state["initialized"] = True
-        state["store"] = _process_group.get_default_store()
+        _register_world(_context, _process_group.get_default_store())
         return None
     timeout = kwargs.get("timeout", args[2] if len(args) > 2 else None)
     device_id = kwargs.get("device_id", args[8] if len(args) > 8 else None)
@@ -580,8 +625,7 @@ def _init_process_group(*args, **kwargs):
             raise RuntimeError("torch/Jittor distributed world-size mismatch")
         if "rank" in kwargs and requested_rank != _distributed_rank():
             raise RuntimeError("torch/Jittor distributed rank mismatch")
-    state["initialized"] = True
-    state["store"] = store
+    _register_world(_context, store)
     state.pop("nccl_barrier", None)
     state.pop("nccl_barrier_sequence", None)
     if bootstrapped and store is not None and _api_dist_get_backend() == "nccl":
@@ -597,33 +641,40 @@ def _destroy_process_group(group=None):
     state = _context['state']
     world_group = _context['world_group']
     if group is not None and group is not world_group:
-        if _process_group.is_initialized() and _process_group.get_backend() == "gloo":
-            destroy_fn = getattr(_process_group, "destroy_process_group", None)
-            if callable(destroy_fn):
-                import inspect as _inspect
-                if len(_inspect.signature(destroy_fn).parameters) >= 1:
-                    destroy_fn(group)
+        _process_group.destroy_process_group(group)
         _context['pg_map'].pop(group, None)
         return None
     state.pop("nccl_barrier", None)
     state.pop("nccl_barrier_sequence", None)
-    if _process_group.is_initialized() and _process_group.get_backend() == "gloo":
-        _process_group.destroy_process_group()
-        state["store"] = None
-        state["initialized"] = False
-        return None
-    if _process_group.is_initialized() and _process_group.get_backend() == "nccl":
+
+    # Both layers must forget WORLD. Otherwise is_initialized() rediscovers
+    # the native registration after only the Torch-facing state is cleared.
+    # Backend communicators remain process-owned, as in the native API.
+    native_store = _process_group.get_default_store()
+    active_backend = (_process_group.get_backend()
+                      if _native_distributed_active()
+                      else getattr(world_group, "_compat_destroyed_backend", None))
+    if active_backend == "nccl" and _process_group.is_initialized():
         jt.compile_extern.cancel_pending_nccl()
+    _process_group.destroy_process_group()
     store = state.get("store")
-    close = getattr(store, "close", None)
-    if callable(close):
-        close()
+    if store is not native_store:
+        close = getattr(store, "close", None)
+        if callable(close):
+            close()
     state["store"] = None
     state["initialized"] = False
+    world_group._compat_destroyed = True
+    world_group._compat_destroyed_backend = (
+        active_backend if active_backend in ("hccl", "nccl", "mpi") else None)
+    _context['pg_map'].clear()
+    _context['pg_map'][world_group] = ("undefined",)
     return None
 
 
 def _get_rank(group=None):
+    if group == _NON_GROUP_MEMBER:
+        return -1
     if group is None:
         return _distributed_rank()
     rank = getattr(group, "rank", None)
@@ -692,8 +743,8 @@ def _nccl_direct_target(group):
 def _all_reduce(tensor, op=None, group=None, async_op=False):
 
     _opaque_for_graph_replay("torch.distributed.all_reduce")
-    size = _require_supported_group(group, allow_subgroup=True)
-    if group is not None and getattr(group, "rank", lambda: 0)() < 0:
+    size = _require_supported_group(group, allow_subgroup=True, allow_nonmember=True)
+    if size == 0:
         # This rank is not in the group, so it issues nothing and must not
         # flush: syncing here would make a non-participant pay for -- and wait
         # on -- work it is not part of.
@@ -935,22 +986,86 @@ def _gather_object(obj, object_gather_list=None, dst=0, group=None,
     return None
 
 
+
+def _scatter_object_list(scatter_object_output_list,
+                         scatter_object_input_list=None, src=None, group=None,
+                         group_src=None):
+    """Send one picklable object to each rank in process-group order."""
+    if src is not None and group_src is not None:
+        raise ValueError("specify only one of src and group_src")
+    if _get_rank(group) < 0:
+        return None
+    if group is None and not _api_dist_is_initialized():
+        raise ValueError("default process group has not been initialized")
+    _require_supported_group(group, allow_subgroup=True)
+    if not isinstance(scatter_object_output_list, list) or not scatter_object_output_list:
+        raise ValueError("scatter_object_output_list must be a non-empty list")
+
+    ranks = _api_dist_get_process_group_ranks(group)
+    size = len(ranks)
+    if group_src is None:
+        root = 0 if src is None else operator.index(src)
+        if root not in ranks:
+            raise ValueError("scatter_object_list source rank is outside the group")
+    else:
+        source_index = operator.index(group_src)
+        if not 0 <= source_index < size:
+            raise ValueError("scatter_object_list source rank is outside the group")
+        root = ranks[source_index]
+
+    payloads = None
+    if _distributed_rank() == root:
+        if scatter_object_input_list is None or len(scatter_object_input_list) != size:
+            raise ValueError("source rank must supply one object per group rank")
+        payloads = [pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+                    for obj in scatter_object_input_list]
+    if size == 1:
+        scatter_object_output_list[0] = pickle.loads(payloads[0])
+        return None
+
+    _opaque_for_graph_replay("torch.distributed.scatter_object_list")
+    active = _process_group.get_default_group() if group is None else group
+
+    # Only the source contributes nonzero words. Native sum reduce-scatter
+    # therefore delivers each rank's own payload without unpickling data
+    # addressed to the other ranks.
+    length_words = np.zeros(size * 2, dtype=np.int32)
+    maximum = 0
+    if payloads is not None:
+        lengths = np.asarray([len(value) for value in payloads], dtype=np.uint64)
+        length_words[:] = lengths.view(np.int32)
+        maximum = int(lengths.max())
+    limit_words = active.broadcast(jt.array(_encode_object_length(maximum)), root)
+    max_length = int(_decode_object_lengths(limit_words.numpy(), 1)[0])
+    local_words = active.reduce_scatter(jt.array(length_words))
+    local_length = int(_decode_object_lengths(local_words.numpy(), 1)[0])
+
+    chunk_budget = int(_OBJECT_COLLECTIVE_CHUNK_BYTES)
+    if chunk_budget <= 0:
+        raise ValueError("object collective chunk size must be positive")
+    chunk_size = max(1, chunk_budget // size)
+    received = bytearray(local_length)
+    for offset in range(0, max_length, chunk_size):
+        width = min(chunk_size, max_length - offset)
+        words = np.zeros((size, width), dtype=np.int32)
+        if payloads is not None:
+            for destination, value in enumerate(payloads):
+                chunk = np.frombuffer(value[offset:offset + width], dtype=np.uint8)
+                words[destination, :len(chunk)] = chunk
+        local = active.reduce_scatter(jt.array(words.reshape(-1))).numpy()
+        count = min(width, max(0, local_length - offset))
+        if count:
+            received[offset:offset + count] = local[:count].astype(np.uint8).tobytes()
+    scatter_object_output_list[0] = pickle.loads(received)
+    return None
+
+
 def _new_group(ranks=None, *args, **kwargs):
-    _context = get_install_context(jt).state["distributed_api"]
-    pg_map = _context['pg_map']
-    ranks = (
-        tuple(range(_distributed_world_size()))
-        if ranks is None else tuple(int(rank) for rank in ranks)
-    )
-    if not ranks:
-        raise ValueError("process group ranks cannot be empty")
-    if len(set(ranks)) != len(ranks):
-        raise ValueError("process group ranks must be unique")
-    if any(int(rank) < 0 or int(rank) >= _distributed_world_size()
-           for rank in ranks):
-        raise ValueError("process group rank is outside WORLD")
-    group = _JittorProcessGroup(ranks, "subgroup")
-    group._create_backend_communicator()
+    _require_supported_group(None, allow_subgroup=True)
+    # Let the native owner validate membership and track the communicator
+    # so destroying WORLD also closes any live Gloo subgroups.
+    group = _process_group.new_group(ranks)
+    pg_map = get_install_context(jt).state["distributed_api"]["pg_map"]
     pg_map[group] = (group._get_backend_name(),)
     return group
 
@@ -1060,16 +1175,38 @@ def _batch_isend_irecv(p2p_ops):
     return group.batch_isend_irecv(entries)
 
 
-def _new_subgroups_by_enumeration(ranks_per_subgroup_list=None, *a, **k):
-    _context = get_install_context(jt).state["distributed_api"]
-    dist = _context['dist']
-    groups = list(ranks_per_subgroup_list or [])
+def _new_subgroups_by_enumeration(ranks_per_subgroup_list=None, *args, **kwargs):
+    _require_supported_group(None, allow_subgroup=True)
     world = _distributed_world_size()
-    if world <= 1 or (len(groups) <= 1
-                      and (not groups or len(groups[0]) == world)):
-        return (dist.group.WORLD, [dist.group.WORLD])
+    groups = []
+    seen = set()
+    # Validate the entire partition before any rank enters a collective.
+    # Even a single list of length WORLD can contain bad or repeated ranks.
+    for ranks in ranks_per_subgroup_list or ():
+        members = _process_group._normalize_group_ranks(ranks, world)
+        overlap = seen.intersection(members)
+        if overlap:
+            raise ValueError(f"Rank {min(overlap)} has appeared in multiple subgroups")
+        seen.update(members)
+        groups.append(members)
+    if not groups:
+        raise ValueError("ranks_per_subgroup_list cannot be empty")
+    dist = get_install_context(jt).state["distributed_api"]["dist"]
+    if len(groups) == 1 and groups[0] == tuple(range(world)):
+        return dist.group.WORLD, [dist.group.WORLD]
+
+    rank = _distributed_rank()
+    current = None
+    process_groups = []
     try:
-        process_groups = [_new_group(ranks) for ranks in groups]
+        with ExitStack() as rollback:
+            for members in groups:
+                group = _new_group(members, *args, **kwargs)
+                rollback.callback(_destroy_process_group, group)
+                process_groups.append(group)
+                if rank in members:
+                    current = group
+            rollback.pop_all()
     except NotImplementedError:
         from ...stub_policy import unimplemented
         return unimplemented(
@@ -1077,12 +1214,8 @@ def _new_subgroups_by_enumeration(ranks_per_subgroup_list=None, *a, **k):
             "hand back the WORLD group for every requested subgroup, so "
             "a subgroup collective silently reduces across all %d ranks"
             % world,
-            "This runtime has no NCCL/HCCL process-group backend.",
+            "This runtime has no available subgroup backend.",
             stub_result=(dist.group.WORLD, [dist.group.WORLD]))
-    rank = _distributed_rank()
-    current = next(
-        (group for group in process_groups if rank in group.ranks), -100
-    )
     return current, process_groups
 
 
@@ -1171,111 +1304,6 @@ def _autograd_all_reduce(input, op=None, group=None, *a, **k):
 
 def _symmetric_memory_unavailable(*args, **kwargs):
     raise RuntimeError("Jittor symmetric memory is unavailable")
-
-
-class _DeferredFutureError:
-    """An explicit set_exception is unwrapped on wait, including after collect_all."""
-
-    def __init__(self, error):
-        self.error = error
-
-
-class Future:
-    def __init__(self, devices=None):
-        self._future = concurrent.futures.Future()
-
-    @classmethod
-    def __class_getitem__(cls, item):
-        import types as _types
-        return _types.GenericAlias(cls, item)
-
-    def done(self):
-        return self._future.done()
-
-    def set_result(self, value):
-        self._future.set_result(value)
-
-    def set_exception(self, exception):
-        if not isinstance(exception, Exception):
-            raise AssertionError("Future.set_exception expects an Exception")
-        self._future.set_result(_DeferredFutureError(exception))
-
-    def value(self):
-        if not self.done():
-            raise RuntimeError("Future doesn't have a value")
-        return self.wait()
-
-    def wait(self):
-        value = self._future.result()
-        if isinstance(value, _DeferredFutureError):
-            raise value.error
-        return value
-
-    def add_done_callback(self, callback):
-        self._future.add_done_callback(lambda _: callback(self))
-
-    def then(self, callback):
-        result_future = Future()
-
-        def complete(source):
-            try:
-                value = callback(source)
-            except Exception as error:
-                # A failing callback completes the underlying future exceptionally.
-                result_future._future.set_exception(error)
-            else:
-                result_future.set_result(value)
-
-        self.add_done_callback(complete)
-        return result_future
-
-
-def _futures_collect_all(futures):
-    """Wait for all inputs unless a callback fails, preserving input order."""
-    items = list(futures)
-    result = Future()
-    remaining = len(items)
-    settled = False
-    lock = threading.Lock()
-
-    def completed(child):
-        nonlocal remaining, settled
-        error = child._future.exception()
-        to_fail = None
-        to_succeed = False
-        with lock:
-            if not settled:
-                if error is not None:
-                    settled = True
-                    to_fail = error
-                else:
-                    remaining -= 1
-                    if remaining == 0:
-                        settled = True
-                        to_succeed = True
-        if to_fail is not None:
-            result._future.set_exception(to_fail)
-        elif to_succeed:
-            # All inputs are now ready. Propagate the first explicit exception
-            # in input order, preserving deferred errors through nested groups.
-            for item in items:
-                value = item._future.result()
-                if isinstance(value, _DeferredFutureError):
-                    result.set_result(value)
-                    return
-            result.set_result(items)
-
-    if items:
-        for item in items:
-            item.add_done_callback(completed)
-    else:
-        result.set_result(items)
-    return result
-
-
-def _futures_wait_all(futures):
-    """Wait on all ``Future``s in order and return their values."""
-    return [fut.wait() for fut in futures]
 
 
 class ZeroRedundancyOptimizer:
@@ -1718,7 +1746,9 @@ def _install_distributed(g, registry=None):
     # a synthetic module in the registry alone cannot provide that entry point.
     dist.__path__ = [os.path.join(os.path.dirname(__file__), "..", "distributed_cli")]
     state = {"initialized": _native_distributed_active(), "store": None}
-    world_group = _JittorProcessGroup(name="world")
+    # init_process_group attaches its communicator to this stable object.
+    # An independent WORLD here silently makes explicit Gloo reductions local.
+    world_group = _process_group.get_default_group()
     pg_map = {world_group: (world_group._get_backend_name(),)}
     get_install_context(g).state["distributed_api"] = MappingProxyType({
         "state": state, "world_group": world_group, "pg_map": pg_map, "dist": dist,
@@ -1753,6 +1783,7 @@ def _install_distributed(g, registry=None):
     dist.all_gather_object = _native_all_gather_object
     dist.broadcast_object_list = _broadcast_object_list
     dist.gather_object = _gather_object
+    dist.scatter_object_list = _scatter_object_list
     dist.new_group = _new_group
 
     dist.new_subgroups_by_enumeration = _new_subgroups_by_enumeration
@@ -1764,7 +1795,7 @@ def _install_distributed(g, registry=None):
     if not hasattr(dist.ReduceOp, "RedOpType"):
         dist.ReduceOp.RedOpType = dist.ReduceOp
     dist.GroupMember = type(
-        "GroupMember", (), {"WORLD": world_group, "NON_GROUP_MEMBER": -100})
+        "GroupMember", (), {"WORLD": world_group, "NON_GROUP_MEMBER": _NON_GROUP_MEMBER})
     dist.group = type("group", (), {"WORLD": world_group})
 
     for sub in ("tensor", "fsdp", "device_mesh", "algorithms", "_composable",
@@ -2008,7 +2039,7 @@ def _install_distributed(g, registry=None):
          "Backend", "P2POp", "ReduceOp", "ProcessGroup", "barrier", "all_reduce",
          "all_gather", "all_gather_into_tensor", "reduce_scatter",
          "reduce_scatter_tensor", "broadcast", "all_gather_object",
-         "broadcast_object_list", "gather_object", "new_group",
+         "broadcast_object_list", "gather_object", "scatter_object_list", "new_group",
          "new_subgroups_by_enumeration", "get_global_rank", "get_process_group_ranks",
          "get_node_local_rank",
          "Store", "HashStore", "TCPStore", "FileStore", "PrefixStore"),

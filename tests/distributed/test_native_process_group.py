@@ -133,6 +133,24 @@ class TestNativeProcessGroup(unittest.TestCase):
                         group._all_reduce(differentiable, "max")
                     self.assertEqual(len(calls), 2)
 
+    def test_hccl_dispatch_keeps_input_dtype_and_subgroup(self):
+        group = self.module.ProcessGroup([0, 2])
+        group._backend_kind = "hccl"
+        group._backend_handle = 7
+        calls = []
+
+        def reduce(tensor, op, handle):
+            calls.append((tensor, op, handle))
+            return tensor
+
+        self.runtime.compile_extern.hccl_ops = types.SimpleNamespace(hccl_all_reduce=reduce)
+        for dtype in ("uint8", "torch.uint8", "int32"):
+            for op in ("min", "max", "sum", "product"):
+                with self.subTest(dtype=dtype, op=op):
+                    tensor = types.SimpleNamespace(dtype=dtype)
+                    self.assertIs(group.all_reduce(tensor, op), tensor)
+                    self.assertEqual(calls.pop(), (tensor, "prod" if op == "product" else op, 7))
+
     def test_work_retains_completion_value(self):
         value = object()
         work = self.module.Work(value)

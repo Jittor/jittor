@@ -35,8 +35,21 @@ class _FakeSubgroup:
 
 
 class TestSubgroupCollectiveRouting(unittest.TestCase):
+    def _registered_group(self, local_rank):
+        # This four-rank routing fixture owns its WORLD and membership map.
+        # A previous test may have legitimately destroyed the process WORLD.
+        world = _FakeSubgroup(range(4), local_rank=3)
+        group = _FakeSubgroup((2, 3), local_rank=local_rank)
+        state = dist_installer.get_install_context(jt).state
+        api = dict(state["distributed_api"], world_group=world,
+                   pg_map={world: ("nccl",), group: ("nccl",)})
+        patcher = mock.patch.dict(state, distributed_api=api)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return group
+
     def test_subgroup_collectives_dispatch_instead_of_refusing(self):
-        group = _FakeSubgroup((2, 3), local_rank=1)
+        group = self._registered_group(local_rank=1)
         with mock.patch.object(dist_installer, "_distributed_world_size", return_value=4), \
                 mock.patch.object(dist_installer._process_group, "is_initialized", return_value=False), \
                 mock.patch.object(dist_installer._process_group, "all_gather") as mock_ag, \
@@ -67,7 +80,7 @@ class TestSubgroupCollectiveRouting(unittest.TestCase):
             self.assertEqual(group.barrier_calls, 1)
 
     def test_subgroup_object_collectives_translate_global_and_group_ranks(self):
-        group = _FakeSubgroup((2, 3), local_rank=1)
+        group = self._registered_group(local_rank=1)
 
         def fake_all_gather_obj(out_list, obj, g=None):
             self.assertIs(g, group)
@@ -88,7 +101,7 @@ class TestSubgroupCollectiveRouting(unittest.TestCase):
             self.assertEqual(gathered, [["from-rank2"], ["from-rank3"]])
 
     def test_non_member_rank_short_circuits_subgroup_collectives(self):
-        group = _FakeSubgroup((2, 3), local_rank=-1)
+        group = self._registered_group(local_rank=-1)
         with mock.patch.object(dist_installer, "_distributed_world_size", return_value=4), \
                 mock.patch.object(dist_installer._process_group, "all_gather") as mock_ag, \
                 mock.patch.object(dist_installer._process_group, "broadcast") as mock_bc:

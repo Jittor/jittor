@@ -11,6 +11,7 @@ import math
 import unittest
 
 import numpy as np
+import pytest
 
 import jittor as jt
 import torch
@@ -181,6 +182,7 @@ class TestModuleFreezeAndCompatRegressions(unittest.TestCase):
         ce = F.cross_entropy(logits, targets, ignore_index=-100, label_smoothing=0.1)
         self.assertAlmostEqual(float(ce.item()), math.log(2.0), places=5)
 
+    @pytest.mark.usefixtures("single_rank_world")
     def test_distributed_new_subgroups_order_and_subgroup_destroy(self):
         import torch.distributed as dist
 
