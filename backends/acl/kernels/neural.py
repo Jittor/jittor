@@ -203,7 +203,6 @@ def conv_transpose2d_supported(x, weight, bias, stride, padding, output_padding,
             or not _dtype_in(x, _F16_F32_BF16)
             or (_dtype_in(x, ("bfloat16",)) and not supports_bfloat16())
             or str(weight.dtype) != str(x.dtype)
-            or not x._storage_is_contiguous() or not weight._storage_is_contiguous()
             or any(int(size) <= 0 for size in tuple(x.shape) + tuple(weight.shape))
             or not isinstance(groups, Integral) or isinstance(groups, bool)
             or groups <= 0 or x.shape[1] != weight.shape[0] or x.shape[1] % groups):
@@ -222,12 +221,15 @@ def conv_transpose2d_supported(x, weight, bias, stride, padding, output_padding,
             return False
     return bias is None or (
         bias.ndim == 1 and bias.shape[0] == weight.shape[1] * groups
-        and str(bias.dtype) == str(x.dtype) and bias._storage_is_contiguous())
+        and str(bias.dtype) == str(x.dtype))
 
 
 def conv_transpose2d_acl(x, weight, bias, stride, padding, output_padding,
                          dilation, groups):
-    return ConvTranspose2dACL()(x, weight, bias, stride, padding,
+    x_c = x if x._storage_is_contiguous() else x.contiguous()
+    w_c = weight if weight._storage_is_contiguous() else weight.contiguous()
+    b_c = None if bias is None else (bias if bias._storage_is_contiguous() else bias.contiguous())
+    return ConvTranspose2dACL()(x_c, w_c, b_c, stride, padding,
                                 output_padding, dilation, groups)
 
 

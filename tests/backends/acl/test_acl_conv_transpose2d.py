@@ -107,7 +107,7 @@ def test_admission_declines_grad_other_soc_mixed_dtypes_and_noncontiguous(monkey
         assert select_kernel("conv_transpose2d", x, w.float32(), *args[2:]) is None
         view = jt.core.ops.transpose(jt.ones((1, 4, 4, 3)).float16(), (0, 1, 3, 2))
         assert not view._storage_is_contiguous()
-        assert select_kernel("conv_transpose2d", view, *args[1:]) is None
+        assert select_kernel("conv_transpose2d", view, *args[1:]) is neural.conv_transpose2d_acl
         with jt.runtime.scope(acl_allow_hf32=0):
             monkeypatch.setattr(neural, "allow_reduced_precision", lambda: False)
             assert select_kernel("conv_transpose2d", x.float32(), w.float32(), *args[2:]) is None

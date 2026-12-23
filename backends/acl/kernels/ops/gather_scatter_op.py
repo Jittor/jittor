@@ -147,5 +147,6 @@ class IndexAddACL(jt.Function):
 
     def grad(self, grad_output):
         # d(self) = grad_output, d(dim)=None, d(index)=None, d(source) = index_select(grad_output, dim, index)
-        grad_source = IndexSelectACL()(grad_output, self.dim, self.index, need_grad=False)
+        grad_c = grad_output if grad_output._storage_is_contiguous() else grad_output.contiguous()
+        grad_source = IndexSelectACL()(grad_c, self.dim, self.index, need_grad=False)
         return grad_output, None, None, grad_source

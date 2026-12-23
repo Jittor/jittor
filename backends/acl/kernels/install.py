@@ -56,6 +56,8 @@ KERNELS = (
     ("tensor.cumsum", tensor.cumsum_acl),
     ("tensor.index", tensor.index_acl),
     ("tensor.scatter", tensor.scatter_acl),
+    ("tensor.scatter_reduce", tensor.scatter_reduce_acl),
+    ("tensor.index_add", tensor.index_add_acl),
     ("tensor.arg_reduce", tensor.arg_reduce_acl),
     ("tensor.where", tensor.where_acl),
     ("tensor.nonzero", tensor.nonzero_acl),
