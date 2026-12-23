@@ -40,6 +40,7 @@
 #include "runtime/submission_pipeline.h"
 #include "runtime/tier0_ops.h"
 #include "mem/allocator.h"
+#include "mem/allocator/sfrl_allocator.h"
 #include "core/fused_op.h"
 #include "runtime/profiler/profiler_guard.h"
 #include "runtime/profiler/step_trace.h"
@@ -59,6 +60,72 @@ namespace jittor {
 EXTERN_LIB MemoryProfiler memory_profiler;
 #ifdef HAS_ACCELERATOR
 static std::atomic<uint64> outstanding_accelerator_devices{0};
+
+static inline void release_sfrl_user_stream_blocks_for_mask(uint64 synced, uint64 max_epoch) {
+    if (!synced || !PREDICT_BRANCH_NOT_TAKEN(sfrl_has_any_user_stream_blocks()))
+        return;
+    for (int d = 0; d < 64; ++d) {
+        if (synced & (1ull << d))
+            sfrl_release_stream_blocks(d, SFRLAllocator::kStreamAny, max_epoch);
+    }
+}
+
+#ifdef IS_CUDA
+// Explicit allowlist of CUDA ops audited to launch exclusively on the active
+// compute stream (`cuda_compute_stream` / `fast_ops_stream` / `cublas_bind_stream`
+// / `cudnn_bind_stream` / NVRTC). Any unlisted or future op conservatively runs
+// inside `LegacyPerThreadStreamRelayScope` (event-fenced PTDS relay) whenever a
+// non-default user stream is active.
+static bool op_name_is_stream_aware_cuda(const char* n) {
+    if (!n) return false;
+    static const std::unordered_set<std::string> kAllowlist{
+        // Core runtime / copy ops
+        "copy", "array", "device_copy", "empty",
+        // Audited cuBLAS ops (`cublas_bind_stream` + `cuda_compute_stream`)
+        "cublas_matmul", "cublas_batched_matmul", "cublas_acc_matmul",
+        "cublas_solve_batched", "cublas_trsm",
+        // Audited cuDNN ops (`cudnn_bind_stream`)
+        "cudnn_conv", "cudnn_conv_backward_x", "cudnn_conv_backward_w",
+        "cudnn_conv3d", "cudnn_conv3d_backward_x", "cudnn_conv3d_backward_w",
+        "cudnn_rnn", "cudnn_rnn_backward_x",
+        // Audited precompiled `fast_ops` kernels (`fast_ops_stream` + event-fenced scratch)
+        "fast_unary_ext", "fast_binary_ext", "fast_silu", "fast_glu", "fast_prelu",
+        "fast_softmax", "fast_softmax_bwd", "fast_loss", "fast_nll_loss",
+        "fast_cross_entropy", "fast_cross_entropy_bwd",
+        "fast_multi_tensor_l2_norm", "fast_multi_tensor_clip_scale",
+        "fast_cosine_sim", "fast_layer_norm", "fast_rms_norm",
+        "fast_reduce_ext", "fast_arg_reduce", "fast_scan", "fast_cumminmax",
+        "fast_cumprod_bwd", "fast_count_nonzero", "fast_order",
+        "fast_unique", "fast_nonzero", "fast_masked_select", "fast_searchsorted",
+        "fast_embedding", "fast_gather", "fast_scatter", "fast_masked_fill",
+        "fast_shape", "fast_repeat", "fast_cat2", "fast_cat_n", "fast_slice_fill",
+        "fast_avg_pool", "fast_avg_pool_bwd", "fast_max_pool", "fast_max_pool_bwd",
+        "fast_resize", "fast_resize_bwd", "fast_grid_sample", "fast_grid_sample_bwd",
+        "fast_affine_grid", "fast_pad4d", "fast_pad4d_bwd",
+        "fast_dot", "fast_linalg_pair",
+    };
+    return kAllowlist.count(n) != 0;
+}
+
+static inline bool op_uses_active_cuda_stream(const Op* op, bool is_fused_op, bool is_nvrtc) {
+    if (is_nvrtc) return true;
+    if (is_fused_op || !op) return false;
+    if (op->is_storage_view()) return true;
+    // Cache allowlist membership per OpId (1=allowed, 2=relay) in an O(1) table.
+    // ExecutorEntryScope serializes callers; an atomic array stays data-race-free.
+    static constexpr size_t kMaxCachedOpIds = 1024;
+    static std::atomic<uint8_t> kCache[kMaxCachedOpIds]{};
+    const size_t id = static_cast<size_t>(op->type_id());
+    if (PREDICT_BRANCH_NOT_TAKEN(id >= kMaxCachedOpIds)) {
+        return op_name_is_stream_aware_cuda(op->name());
+    }
+    uint8_t state = kCache[id].load(std::memory_order_relaxed);
+    if (state != 0) return state == 1;
+    const bool ok = op_name_is_stream_aware_cuda(op->name());
+    kCache[id].store(ok ? 1 : 2, std::memory_order_relaxed);
+    return ok;
+}
+#endif
 
 struct OutstandingDevicesPublishGuard {
     uint64& touched;
@@ -1938,10 +2005,12 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
                 // if prev op in gpu and this op in cpu
                 //  cuda sync -- on every device that has been launched on,
                 //  not only the one that happens to be current
+                const uint64 sync_epoch = sfrl_advance_stream_epoch();
                 {
                     DeviceWaitScope wait;
                     sync_devices(touched_devices);
                 }
+                release_sfrl_user_stream_blocks_for_mask(touched_devices, sync_epoch);
                 sync_times++;
             }
             for (auto& edge : op->_inputs) {
@@ -2014,6 +2083,24 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
         // keep the operation's attribution, but the view itself has no kernel.
         if (!storage_view && !cast_cse_skip_launch) {
             BackendStream compute_stream{};
+            #ifdef IS_CUDA
+            bool need_legacy_ptds_relay = false;
+            if (is_cuda && execution_backend == BackendId::Cuda
+                    && PREDICT_BRANCH_NOT_TAKEN(backend_compute_stream_has_active_user_stream())) {
+                bool is_nvrtc = (use_cached_fused_kernel && fused_op.context
+                                    && fused_op.context->entry == &nvrtc_fused_entry)
+                             || (use_cached_code_op && fast_code_op
+                                    && fast_code_op->cached_jit_entry == &nvrtc_code_op_entry);
+                bool precompiled_ok = false;
+                #if (defined(IS_CUDA) || defined(IS_ROCM)) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+                precompiled_ok = use_precompiled_in_plan;
+                #endif
+                if (!precompiled_ok && !op_uses_active_cuda_stream(op, is_fused_op, is_nvrtc))
+                    need_legacy_ptds_relay = true;
+            }
+            LegacyPerThreadStreamRelayScope legacy_ptds_scope(
+                need_legacy_ptds_relay ? execution_device : -1);
+            #endif
             if (is_cuda) {
                 compute_stream = backend_stream({execution_backend, execution_device}, BackendStreamKind::Compute);
                 record_active_launch(compute_stream);
@@ -2207,6 +2294,9 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
     if (device_sync && (runtime_use_cuda() || wait_devices)) {
         exe.last_is_cuda = false;
         sync_times++;
+        // Snapshot the stream-retirement epoch BEFORE device synchronization so
+        // blocks allocated/freed concurrently after sync starts are not retired.
+        const uint64 sync_epoch = sfrl_advance_stream_epoch();
         try {
             // The batch's whole device wait, and the single largest block of a
             // step: 9.78 ms of a 14.21 ms diffusion-UNet step, all of it spent
@@ -2224,8 +2314,10 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
         uint64 synced = wait_devices;
         if (!synced && runtime_use_cuda() && entry_device >= 0 && entry_device < 64)
             synced = 1ull << entry_device;
-        if (synced)
+        if (synced) {
             outstanding_accelerator_devices.fetch_and(~synced, std::memory_order_acq_rel);
+            release_sfrl_user_stream_blocks_for_mask(synced, sync_epoch);
+        }
         // Outside the wait on purpose: these are fetch callbacks, and they
         // touch Python objects.
         event_queue.flush();
@@ -2259,11 +2351,13 @@ void sync_outstanding_accelerator_devices() {
     ExecutorEntryScope entry;
     pending = outstanding_accelerator_devices.load(std::memory_order_acquire);
     if (!pending) return;
+    const uint64 sync_epoch = sfrl_advance_stream_epoch();
     {
         DeviceWaitScope wait;
         sync_devices(pending);
     }
     outstanding_accelerator_devices.fetch_and(~pending, std::memory_order_acq_rel);
+    release_sfrl_user_stream_blocks_for_mask(pending, sync_epoch);
     event_queue.flush();
     #endif
 }
@@ -2902,7 +2996,7 @@ bool try_run_single_cuda_op_fast(
     if (!op || check_graph || keep_graph || save_mem || use_threading
             || graph_capture_active() || profiler_enable || profile_memory_enable
             || trace_py_var || step_trace_active() || reuse_dying_inputs == 2
-            || V_ON(1) || !runtime_use_cuda()
+            || V_ON(1)
             || (accel != BackendId::Cuda && accel != BackendId::Acl && accel != BackendId::Rocm))
         return false;
 #if !defined(IS_CUDA)
@@ -3128,6 +3222,18 @@ bool try_run_single_cuda_op_fast(
             }
             touched_devices |= 1ull << execution_device;
             exe.last_is_cuda = true;
+            #ifdef IS_CUDA
+            bool need_legacy_ptds_relay = false;
+            if (accel == BackendId::Cuda
+                    && PREDICT_BRANCH_NOT_TAKEN(backend_compute_stream_has_active_user_stream())) {
+                const bool is_nvrtc = (mode == FastMode::CachedJitOther && jit_entry == &nvrtc_code_op_entry);
+                const bool stream_native = (mode == FastMode::Precompiled)
+                    || op_uses_active_cuda_stream(op, false, is_nvrtc);
+                if (!stream_native) need_legacy_ptds_relay = true;
+            }
+            LegacyPerThreadStreamRelayScope legacy_ptds_scope(
+                need_legacy_ptds_relay ? execution_device : -1);
+            #endif
             const auto compute_stream = backend_stream({accel, execution_device}, BackendStreamKind::Compute);
             record_active_launch(compute_stream);
             if (mode == FastMode::Precompiled) {
@@ -3174,6 +3280,7 @@ bool try_run_single_cuda_op_fast(
             wait_devices |= 1ull << entry_device;
         wait_devices |= fetch_devices;
         exe.last_is_cuda = false;
+        const uint64 sync_epoch = sfrl_advance_stream_epoch();
         try {
             DeviceWaitScope wait;
             sync_devices(wait_devices);
@@ -3183,8 +3290,10 @@ bool try_run_single_cuda_op_fast(
         uint64 synced = wait_devices;
         if (!synced && runtime_use_cuda() && entry_device >= 0 && entry_device < 64)
             synced = 1ull << entry_device;
-        if (synced)
+        if (synced) {
             outstanding_accelerator_devices.fetch_and(~synced, std::memory_order_acq_rel);
+            release_sfrl_user_stream_blocks_for_mask(synced, sync_epoch);
+        }
         event_queue.flush();
     }
     entry_device_guard.restore();
@@ -3404,7 +3513,6 @@ bool try_eager_dispatch_cuda_other_op(Op* op) {
     if (check_graph || keep_graph || save_mem || use_threading
             || profiler_enable || profile_memory_enable
             || trace_py_var || reuse_dying_inputs == 2 || V_ON(1)
-            || !runtime_use_cuda()
             || (accelerator != BackendId::Cuda && accelerator != BackendId::Rocm)
             || graph_capture_active() || state_capture_active()
             || step_trace_active()
@@ -3545,6 +3653,16 @@ bool try_eager_dispatch_cuda_other_op(Op* op) {
         }
         touched_devices |= 1ull << execution_device;
         exe.last_is_cuda = true;
+        #ifdef IS_CUDA
+        bool need_legacy_ptds_relay = false;
+        if (execution_backend == BackendId::Cuda
+                && PREDICT_BRANCH_NOT_TAKEN(backend_compute_stream_has_active_user_stream())
+                && !op_uses_active_cuda_stream(op, false, false)) {
+            need_legacy_ptds_relay = true;
+        }
+        LegacyPerThreadStreamRelayScope legacy_ptds_scope(
+            need_legacy_ptds_relay ? execution_device : -1);
+        #endif
         record_active_launch(
             backend_stream({execution_backend, execution_device}, BackendStreamKind::Compute));
         kernel.native(op);

@@ -104,18 +104,19 @@ _HEADER = r"""
 #include <vector>
 #include "core/executor.h"
 #include "mem/allocator.h"
+#include "runtime/backend_streams.h"
 #include "runtime/cuda_fast_ops.h"
+#include "runtime/device.h"
 #include "runtime/float32_precision.h"
 
-static cublasLtHandle_t jt_lt_handle() {
-    static cublasLtHandle_t handle = nullptr;
-    if (!handle) cublasLtCreate(&handle);
-    return handle;
+namespace jittor {
+cublasHandle_t cublas_bind_stream();
 }
 
-static cublasHandle_t jt_blas_handle() {
-    static cublasHandle_t handle = nullptr;
-    if (!handle) cublasCreate(&handle);
+static cublasLtHandle_t jt_lt_handle() {
+    jittor::cuda_assert_primary_context(jittor::current_device());
+    static cublasLtHandle_t handle = nullptr;
+    if (!handle) cublasLtCreate(&handle);
     return handle;
 }
 
@@ -846,10 +847,9 @@ __global__ static void jt_lt_set_ptr2(void** buf, const void* a0, const void* a1
 }
 """
 
-_BIASLESS_HEADER = _WGRAD_HEADER + r"""
-// The cuBLAS library loaded by get_library_ops provides the native handle.
-namespace jittor { cublasHandle_t cublas_bind_stream(); }
-"""
+# `_HEADER` already declares `jittor::cublas_bind_stream()`; keep
+# `_BIASLESS_HEADER` as an alias of `_WGRAD_HEADER` for callers importing it.
+_BIASLESS_HEADER = _WGRAD_HEADER
 
 #: cuBLASLt's name and the kernel's for each element type the training route
 #: serves. bfloat16 is here though the forward route leaves it out: BGRADB
@@ -1367,14 +1367,16 @@ def _compiled_cublaslt(lt_regime, cin, cout, dtype, act=""):
         wide_product = f"""
     const int64_t total = (int64_t)rows * cout;
     auto launch_wide = [&](void* product) {{
-        cublasHandle_t h = jt_blas_handle();
+        cublasHandle_t h = jittor::cublas_bind_stream();
+        cublasMath_t prev_math = CUBLAS_DEFAULT_MATH;
+        CHECK(cublasGetMathMode(h, &prev_math) == CUBLAS_STATUS_SUCCESS);
         const auto math = static_cast<cublasMath_t>(
             CUBLAS_DEFAULT_MATH | CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION);
-        CHECK(cublasSetStream(h, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS);
         CHECK(cublasSetMathMode(h, math) == CUBLAS_STATUS_SUCCESS);
         auto status = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, cout, rows, cin, &alpha,
                                    in1_p, {ct}, cin, in0_p, {ct}, cin, &beta, product,
                                    CUDA_R_32F, cout, compute, CUBLAS_GEMM_DEFAULT);
+        CHECK(cublasSetMathMode(h, prev_math) == CUBLAS_STATUS_SUCCESS);
         if (status == CUBLAS_STATUS_SUCCESS) {{
             int blocks = std::min<int64_t>((total + 255) / 256, 65535);
             {round_bias_kernel}<<<blocks, 256>>>(static_cast<const float*>(product),
@@ -1394,8 +1396,7 @@ def _compiled_cublaslt(lt_regime, cin, cout, dtype, act=""):
 """
     else:
         fallback = f"""
-        cublasHandle_t h = jt_blas_handle();
-        CHECK(cublasSetStream(h, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS);
+        cublasHandle_t h = jittor::cublas_bind_stream();
         CHECK(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, cout, rows, cin, &alpha,
                           in1_p, {ct}, cin, in0_p, {ct}, cin, &beta, out0_p,
                           {ct}, cout, compute, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS);
@@ -1764,10 +1765,6 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
     deep_dot_plans = f"""
         jt_lt_check_algo_plans(lt, op, {ct}, la, lb, lc, candidates, wsize, {split_gemm_chunks}, {int(compute_bound_gemm)}, {int(small_rank_train)});
 """ if (bf16_inference or half_training_plans) else ""
-    blas_handle = "jittor::cublas_bind_stream()" if bf16_inference else "jt_blas_handle()"
-    blas_stream = "" if bf16_inference else """
-        CHECK(cublasSetStream(h, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS);
-"""
     gemm_force_post_act = (dtype == "float32" and act == "gelu_tanh"
                            and not forward_bias and not fold_bias)
     if forward_bias:
@@ -1991,11 +1988,7 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
         {gemm_nn_candidates}
         {gemm_post_act_candidates}
         {deep_dot_plans}
-        cublasHandle_t h = nullptr;
-        if ({compare_blas}) {{
-            h = {blas_handle};
-            {blas_stream}
-        }}
+        cublasHandle_t h = {compare_blas} ? jittor::cublas_bind_stream() : nullptr;
         size_t selected = jt_lt_tune(candidates.size() + {compare_blas}, [&](size_t index) {{
             if ({compare_blas} && index == candidates.size())
                 return cublasGemmEx(h, {ta}, {tb}, {m}, {n}, {k}, &alpha,
@@ -2024,8 +2017,7 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
         CHECK(launch(choice.algo, choice.bias_as_c, choice.transpose_w, choice.post_act,
                      workspace.ptr, workspace.ptr ? choice.workspace : 0) == CUBLAS_STATUS_SUCCESS);
     }} else {{
-        cublasHandle_t h = {blas_handle};
-        {blas_stream}
+        cublasHandle_t h = jittor::cublas_bind_stream();
         CHECK(cublasGemmEx(h, {ta}, {tb}, {m}, {n}, {k}, &alpha,
                           {a}, {ct}, {lda}, {b}, {ct}, {ldb}, &beta, out0_p, {ct}, {ldc},
                           compute, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS);
@@ -2053,6 +2045,8 @@ def lt_linear_gemm_cuda(kind, a, b, rows, cin, cout, *, transposed_weight=False,
     """One product of a linear layer through cuBLASLt, the algorithm picked by
     timing once per shape; see `_GEMMS` for `kind` and its operands. Returns
     [rows, cout] for fwd, [rows, cin] for dx, [cout, cin] for dw."""
+    # Ensure the cuBLAS library exporting `jittor::cublas_bind_stream` is loaded.
+    get_library_ops("cublas")
     dtype = _jittor_dtype_name(a.dtype)
     shape = {"fwd": list(a.shape[:-1]) + [cout], "dx": list(a.shape[:-1]) + [cin],
              "dw": [cin, cout] if transposed_weight else [cout, cin]}[kind]
@@ -2077,6 +2071,7 @@ def lt_linear_wgrad_cuda(x, grad, fold_bias=True, *, transposed_weight=False):
     if not fold_bias:
         return lt_linear_gemm_cuda("dw", x, grad, rows, cin, cout,
                                    transposed_weight=transposed_weight)
+    get_library_ops("cublas")
     dtype = _jittor_dtype_name(x.dtype)
     shape = (cin, cout) if transposed_weight else (cout, cin)
     return jt.code([shape, (cout,)], [dtype, dtype], [x, grad], cuda_header=_WGRAD_HEADER,
@@ -2260,8 +2255,7 @@ def _gate_up_fwd_batched_source(rows, hidden, inter, dtype):
     jt_lt_set_ptr2<<<1, 1, 0, cudaStreamPerThread>>>(
         ptr_buf, in1_p, in2_p, in0_p, in0_p,
         out0_p, reinterpret_cast<{kt}*>(out0_p) + {inter});
-    cublasHandle_t h = jt_blas_handle();
-    CHECK(cublasSetStream(h, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS);
+    cublasHandle_t h = jittor::cublas_bind_stream();
     CHECK(cublasGemmBatchedEx(
         h, CUBLAS_OP_T, CUBLAS_OP_N,
         {inter}, {rows}, {hidden}, &alpha,
@@ -2337,8 +2331,7 @@ def _gate_up_dx_interleaved_source(rows, hidden, inter, dtype):
         }}
         cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &red, sizeof(red));
         jt_lt_check_algo_plans(lt, op, {ct}, la, lb, lc, candidates, wsize, {2 if compute_bound else 0}, {compute_bound}, false);
-        cublasHandle_t h = jt_blas_handle();
-        CHECK(cublasSetStream(h, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS);
+        cublasHandle_t h = jittor::cublas_bind_stream();
         size_t selected = jt_lt_tune(candidates.size() + 1, [&](size_t idx) {{
             if (idx == candidates.size())
                 return cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, cin, rows, cout, &alpha,
@@ -2368,8 +2361,7 @@ def _gate_up_dx_interleaved_source(rows, hidden, inter, dtype):
                              out0_p, lc, out0_p, lc, &c0.algo,
                              ws.ptr, ws.ptr ? c0.workspace : 0, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS);
     }} else {{
-        cublasHandle_t h = jt_blas_handle();
-        CHECK(cublasSetStream(h, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS);
+        cublasHandle_t h = jittor::cublas_bind_stream();
         CHECK(cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, cin, rows, cout, &alpha,
                            wg_p, {ct}, cin, dg_p, {ct}, {2 * inter},
                            &beta0, out0_p, {ct}, cin, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS);
@@ -2380,8 +2372,7 @@ def _gate_up_dx_interleaved_source(rows, hidden, inter, dtype):
                              out0_p, lc, out0_p, lc, &c1.algo,
                              ws.ptr, ws.ptr ? c1.workspace : 0, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS);
     }} else {{
-        cublasHandle_t h = jt_blas_handle();
-        CHECK(cublasSetStream(h, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS);
+        cublasHandle_t h = jittor::cublas_bind_stream();
         CHECK(cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, cin, rows, cout, &alpha,
                            wu_p, {ct}, cin, du_p, {ct}, {2 * inter},
                            &beta1, out0_p, {ct}, cin, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS);
@@ -2390,6 +2381,7 @@ def _gate_up_dx_interleaved_source(rows, hidden, inter, dtype):
 
 
 def _lt_gate_up_fwd_batched_cuda(x, w_gate, w_up, rows, hidden, inter, dtype):
+    get_library_ops("cublas")
     return jt.code(
         [rows, 2 * inter], dtype, [x, w_gate, w_up],
         cuda_header=_WGRAD_HEADER,
@@ -2398,6 +2390,7 @@ def _lt_gate_up_fwd_batched_cuda(x, w_gate, w_up, rows, hidden, inter, dtype):
 
 
 def _lt_gate_up_dx_interleaved_cuda(dgu, w_gate, w_up, out_shape, rows, hidden, inter, dtype):
+    get_library_ops("cublas")
     return jt.code(
         list(out_shape), dtype, [dgu, w_gate, w_up],
         cuda_header=_WGRAD_HEADER,
@@ -2434,6 +2427,7 @@ def lt_linear_cuda(x, weight, bias):
     """
     if not _supports(x, weight, bias):
         return None
+    get_library_ops("cublas")
     shape = [int(d) for d in x.shape]
     cout = int(weight.shape[0])
     cin = int(weight.shape[1])

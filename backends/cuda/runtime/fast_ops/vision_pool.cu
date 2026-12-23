@@ -1060,10 +1060,10 @@ static void dispatch_pad_4d_t(
         static_cast<unsigned>((oW + 31) / 32),
         static_cast<unsigned>((oH + 7) / 8),
         static_cast<unsigned>(std::min<int64_t>(NC, 65535)));
-    if (mode == 0)      k_pad_4d_t<T, 0><<<grid, block, 0, cudaStreamPerThread>>>(x, y, NC, H, W, oH, oW, pl, pt, fill_val);
-    else if (mode == 1) k_pad_4d_t<T, 1><<<grid, block, 0, cudaStreamPerThread>>>(x, y, NC, H, W, oH, oW, pl, pt, fill_val);
-    else if (mode == 2) k_pad_4d_t<T, 2><<<grid, block, 0, cudaStreamPerThread>>>(x, y, NC, H, W, oH, oW, pl, pt, fill_val);
-    else                k_pad_4d_t<T, 3><<<grid, block, 0, cudaStreamPerThread>>>(x, y, NC, H, W, oH, oW, pl, pt, fill_val);
+    if (mode == 0)      k_pad_4d_t<T, 0><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, pl, pt, fill_val);
+    else if (mode == 1) k_pad_4d_t<T, 1><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, pl, pt, fill_val);
+    else if (mode == 2) k_pad_4d_t<T, 2><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, pl, pt, fill_val);
+    else                k_pad_4d_t<T, 3><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, pl, pt, fill_val);
 }
 
 template <int DTYPE, int MODE>
@@ -1110,8 +1110,8 @@ void cuda_fast_affine_grid_4d_16f(
 ) {
     int64_t total = N * H * W;
     if (total <= 0) return;
-    if (is_bf16) k_affine_grid_4d_t<2><<<grid_blocks(total), 256, 0, cudaStreamPerThread>>>(theta, out, N, H, W, align_corners);
-    else         k_affine_grid_4d_t<1><<<grid_blocks(total), 256, 0, cudaStreamPerThread>>>(theta, out, N, H, W, align_corners);
+    if (is_bf16) k_affine_grid_4d_t<2><<<grid_blocks(total), 256, 0, fast_ops_stream()>>>(theta, out, N, H, W, align_corners);
+    else         k_affine_grid_4d_t<1><<<grid_blocks(total), 256, 0, fast_ops_stream()>>>(theta, out, N, H, W, align_corners);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1125,8 +1125,8 @@ void cuda_fast_adaptive_avg_pool2d_16f(
     dim3 grid(static_cast<unsigned>((oW + 15) / 16),
               static_cast<unsigned>((oH + 15) / 16),
               static_cast<unsigned>(std::min<int64_t>(NC, 65535)));
-    if (is_bf16) k_aap2d_t<2><<<grid, block, 0, cudaStreamPerThread>>>(x, y, NC, H, W, oH, oW);
-    else         k_aap2d_t<1><<<grid, block, 0, cudaStreamPerThread>>>(x, y, NC, H, W, oH, oW);
+    if (is_bf16) k_aap2d_t<2><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW);
+    else         k_aap2d_t<1><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1140,9 +1140,9 @@ void cuda_fast_adaptive_avg_pool2d_bwd(
     dim3 grid(static_cast<unsigned>((W + 15) / 16),
               static_cast<unsigned>((H + 15) / 16),
               static_cast<unsigned>(std::min<int64_t>(NC, 65535)));
-    if (dtype_id == 0)      k_aap2d_bwd_t<0><<<grid, block, 0, cudaStreamPerThread>>>(dy, dx, NC, H, W, oH, oW);
-    else if (dtype_id == 1) k_aap2d_bwd_t<1><<<grid, block, 0, cudaStreamPerThread>>>(dy, dx, NC, H, W, oH, oW);
-    else if (dtype_id == 2) k_aap2d_bwd_t<2><<<grid, block, 0, cudaStreamPerThread>>>(dy, dx, NC, H, W, oH, oW);
+    if (dtype_id == 0)      k_aap2d_bwd_t<0><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW);
+    else if (dtype_id == 1) k_aap2d_bwd_t<1><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW);
+    else if (dtype_id == 2) k_aap2d_bwd_t<2><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1161,11 +1161,11 @@ void cuda_fast_avg_pool2d_16f(
               static_cast<unsigned>((oH + by - 1) / by),
               static_cast<unsigned>(std::min<int64_t>(NC, 65535)));
     if (kH == 2 && kW == 2 && sH == 2 && sW == 2 && pH == 0 && pW == 0 && (oH * 2 <= H) && (oW * 2 <= W)) {
-        if (is_bf16) k_avgpool2d_2x2s2_t<2><<<grid, block, 0, cudaStreamPerThread>>>(x, y, NC, H, W, oH, oW);
-        else         k_avgpool2d_2x2s2_t<1><<<grid, block, 0, cudaStreamPerThread>>>(x, y, NC, H, W, oH, oW);
+        if (is_bf16) k_avgpool2d_2x2s2_t<2><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW);
+        else         k_avgpool2d_2x2s2_t<1><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW);
     } else {
-        if (is_bf16) k_avgpool2d_t<2><<<grid, block, 0, cudaStreamPerThread>>>(x, y, NC, H, W, oH, oW, kH, kW, sH, sW, pH, pW, count_pad);
-        else         k_avgpool2d_t<1><<<grid, block, 0, cudaStreamPerThread>>>(x, y, NC, H, W, oH, oW, kH, kW, sH, sW, pH, pW, count_pad);
+        if (is_bf16) k_avgpool2d_t<2><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, kH, kW, sH, sW, pH, pW, count_pad);
+        else         k_avgpool2d_t<1><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, kH, kW, sH, sW, pH, pW, count_pad);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -1182,9 +1182,9 @@ void cuda_fast_avg_pool2d_bwd(
     dim3 grid(static_cast<unsigned>((W + 15) / 16),
               static_cast<unsigned>((H + 15) / 16),
               static_cast<unsigned>(std::min<int64_t>(NC, 65535)));
-    if (dtype_id == 0)      k_avgpool2d_bwd_t<0><<<grid, block, 0, cudaStreamPerThread>>>(dy, dx, NC, H, W, oH, oW, kH, kW, sH, sW, pH, pW, count_pad);
-    else if (dtype_id == 1) k_avgpool2d_bwd_t<1><<<grid, block, 0, cudaStreamPerThread>>>(dy, dx, NC, H, W, oH, oW, kH, kW, sH, sW, pH, pW, count_pad);
-    else if (dtype_id == 2) k_avgpool2d_bwd_t<2><<<grid, block, 0, cudaStreamPerThread>>>(dy, dx, NC, H, W, oH, oW, kH, kW, sH, sW, pH, pW, count_pad);
+    if (dtype_id == 0)      k_avgpool2d_bwd_t<0><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, kH, kW, sH, sW, pH, pW, count_pad);
+    else if (dtype_id == 1) k_avgpool2d_bwd_t<1><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, kH, kW, sH, sW, pH, pW, count_pad);
+    else if (dtype_id == 2) k_avgpool2d_bwd_t<2><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, kH, kW, sH, sW, pH, pW, count_pad);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1202,8 +1202,8 @@ void cuda_fast_avg_pool3d_16f(
     dim3 grid(static_cast<unsigned>((oW + 15) / 16),
               static_cast<unsigned>((oH + 15) / 16),
               static_cast<unsigned>(std::min<int64_t>(NC * oD, 65535)));
-    if (is_bf16) k_avgpool3d_t<2><<<grid, block, 0, cudaStreamPerThread>>>(x, y, NC, D, H, W, oD, oH, oW, kD, kH, kW, sD, sH, sW, pD, pH, pW, count_pad);
-    else         k_avgpool3d_t<1><<<grid, block, 0, cudaStreamPerThread>>>(x, y, NC, D, H, W, oD, oH, oW, kD, kH, kW, sD, sH, sW, pD, pH, pW, count_pad);
+    if (is_bf16) k_avgpool3d_t<2><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, D, H, W, oD, oH, oW, kD, kH, kW, sD, sH, sW, pD, pH, pW, count_pad);
+    else         k_avgpool3d_t<1><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, D, H, W, oD, oH, oW, kD, kH, kW, sD, sH, sW, pD, pH, pW, count_pad);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1221,9 +1221,9 @@ void cuda_fast_avg_pool3d_bwd(
     dim3 grid(static_cast<unsigned>((W + 15) / 16),
               static_cast<unsigned>((H + 15) / 16),
               static_cast<unsigned>(std::min<int64_t>(NC * D, 65535)));
-    if (dtype_id == 0)      k_avgpool3d_bwd_t<0><<<grid, block, 0, cudaStreamPerThread>>>(dy, dx, NC, D, H, W, oD, oH, oW, kD, kH, kW, sD, sH, sW, pD, pH, pW, count_pad);
-    else if (dtype_id == 1) k_avgpool3d_bwd_t<1><<<grid, block, 0, cudaStreamPerThread>>>(dy, dx, NC, D, H, W, oD, oH, oW, kD, kH, kW, sD, sH, sW, pD, pH, pW, count_pad);
-    else if (dtype_id == 2) k_avgpool3d_bwd_t<2><<<grid, block, 0, cudaStreamPerThread>>>(dy, dx, NC, D, H, W, oD, oH, oW, kD, kH, kW, sD, sH, sW, pD, pH, pW, count_pad);
+    if (dtype_id == 0)      k_avgpool3d_bwd_t<0><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, D, H, W, oD, oH, oW, kD, kH, kW, sD, sH, sW, pD, pH, pW, count_pad);
+    else if (dtype_id == 1) k_avgpool3d_bwd_t<1><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, D, H, W, oD, oH, oW, kD, kH, kW, sD, sH, sW, pD, pH, pW, count_pad);
+    else if (dtype_id == 2) k_avgpool3d_bwd_t<2><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, D, H, W, oD, oH, oW, kD, kH, kW, sD, sH, sW, pD, pH, pW, count_pad);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1241,17 +1241,17 @@ void cuda_fast_max_pool2d_t(
               static_cast<unsigned>((oH + by - 1) / by),
               static_cast<unsigned>(std::min<int64_t>(NC, 65535)));
     if (idx_out == nullptr && kH == 2 && kW == 2 && sH == 2 && sW == 2 && pH == 0 && pW == 0 && (oH * 2 <= H) && (oW * 2 <= W)) {
-        if (dtype_id == 0)      k_maxpool2d_2x2s2_t<0><<<grid, block, 0, cudaStreamPerThread>>>(x, y, NC, H, W, oH, oW);
-        else if (dtype_id == 1) k_maxpool2d_2x2s2_t<1><<<grid, block, 0, cudaStreamPerThread>>>(x, y, NC, H, W, oH, oW);
-        else if (dtype_id == 2) k_maxpool2d_2x2s2_t<2><<<grid, block, 0, cudaStreamPerThread>>>(x, y, NC, H, W, oH, oW);
+        if (dtype_id == 0)      k_maxpool2d_2x2s2_t<0><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW);
+        else if (dtype_id == 1) k_maxpool2d_2x2s2_t<1><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW);
+        else if (dtype_id == 2) k_maxpool2d_2x2s2_t<2><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW);
     } else if (idx_out != nullptr) {
-        if (dtype_id == 0)      k_maxpool2d_t<0, true><<<grid, block, 0, cudaStreamPerThread>>>(x, y, idx_out, NC, H, W, oH, oW, kH, kW, sH, sW, pH, pW);
-        else if (dtype_id == 1) k_maxpool2d_t<1, true><<<grid, block, 0, cudaStreamPerThread>>>(x, y, idx_out, NC, H, W, oH, oW, kH, kW, sH, sW, pH, pW);
-        else if (dtype_id == 2) k_maxpool2d_t<2, true><<<grid, block, 0, cudaStreamPerThread>>>(x, y, idx_out, NC, H, W, oH, oW, kH, kW, sH, sW, pH, pW);
+        if (dtype_id == 0)      k_maxpool2d_t<0, true><<<grid, block, 0, fast_ops_stream()>>>(x, y, idx_out, NC, H, W, oH, oW, kH, kW, sH, sW, pH, pW);
+        else if (dtype_id == 1) k_maxpool2d_t<1, true><<<grid, block, 0, fast_ops_stream()>>>(x, y, idx_out, NC, H, W, oH, oW, kH, kW, sH, sW, pH, pW);
+        else if (dtype_id == 2) k_maxpool2d_t<2, true><<<grid, block, 0, fast_ops_stream()>>>(x, y, idx_out, NC, H, W, oH, oW, kH, kW, sH, sW, pH, pW);
     } else {
-        if (dtype_id == 0)      k_maxpool2d_t<0, false><<<grid, block, 0, cudaStreamPerThread>>>(x, y, nullptr, NC, H, W, oH, oW, kH, kW, sH, sW, pH, pW);
-        else if (dtype_id == 1) k_maxpool2d_t<1, false><<<grid, block, 0, cudaStreamPerThread>>>(x, y, nullptr, NC, H, W, oH, oW, kH, kW, sH, sW, pH, pW);
-        else if (dtype_id == 2) k_maxpool2d_t<2, false><<<grid, block, 0, cudaStreamPerThread>>>(x, y, nullptr, NC, H, W, oH, oW, kH, kW, sH, sW, pH, pW);
+        if (dtype_id == 0)      k_maxpool2d_t<0, false><<<grid, block, 0, fast_ops_stream()>>>(x, y, nullptr, NC, H, W, oH, oW, kH, kW, sH, sW, pH, pW);
+        else if (dtype_id == 1) k_maxpool2d_t<1, false><<<grid, block, 0, fast_ops_stream()>>>(x, y, nullptr, NC, H, W, oH, oW, kH, kW, sH, sW, pH, pW);
+        else if (dtype_id == 2) k_maxpool2d_t<2, false><<<grid, block, 0, fast_ops_stream()>>>(x, y, nullptr, NC, H, W, oH, oW, kH, kW, sH, sW, pH, pW);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -1271,13 +1271,13 @@ void cuda_fast_max_pool3d_t(
               static_cast<unsigned>((oH + 15) / 16),
               static_cast<unsigned>(std::min<int64_t>(NC * oD, 65535)));
     if (idx_out != nullptr) {
-        if (dtype_id == 0)      k_maxpool3d_t<0, true><<<grid, block, 0, cudaStreamPerThread>>>(x, y, idx_out, NC, D, H, W, oD, oH, oW, kD, kH, kW, sD, sH, sW, pD, pH, pW);
-        else if (dtype_id == 1) k_maxpool3d_t<1, true><<<grid, block, 0, cudaStreamPerThread>>>(x, y, idx_out, NC, D, H, W, oD, oH, oW, kD, kH, kW, sD, sH, sW, pD, pH, pW);
-        else if (dtype_id == 2) k_maxpool3d_t<2, true><<<grid, block, 0, cudaStreamPerThread>>>(x, y, idx_out, NC, D, H, W, oD, oH, oW, kD, kH, kW, sD, sH, sW, pD, pH, pW);
+        if (dtype_id == 0)      k_maxpool3d_t<0, true><<<grid, block, 0, fast_ops_stream()>>>(x, y, idx_out, NC, D, H, W, oD, oH, oW, kD, kH, kW, sD, sH, sW, pD, pH, pW);
+        else if (dtype_id == 1) k_maxpool3d_t<1, true><<<grid, block, 0, fast_ops_stream()>>>(x, y, idx_out, NC, D, H, W, oD, oH, oW, kD, kH, kW, sD, sH, sW, pD, pH, pW);
+        else if (dtype_id == 2) k_maxpool3d_t<2, true><<<grid, block, 0, fast_ops_stream()>>>(x, y, idx_out, NC, D, H, W, oD, oH, oW, kD, kH, kW, sD, sH, sW, pD, pH, pW);
     } else {
-        if (dtype_id == 0)      k_maxpool3d_t<0, false><<<grid, block, 0, cudaStreamPerThread>>>(x, y, nullptr, NC, D, H, W, oD, oH, oW, kD, kH, kW, sD, sH, sW, pD, pH, pW);
-        else if (dtype_id == 1) k_maxpool3d_t<1, false><<<grid, block, 0, cudaStreamPerThread>>>(x, y, nullptr, NC, D, H, W, oD, oH, oW, kD, kH, kW, sD, sH, sW, pD, pH, pW);
-        else if (dtype_id == 2) k_maxpool3d_t<2, false><<<grid, block, 0, cudaStreamPerThread>>>(x, y, nullptr, NC, D, H, W, oD, oH, oW, kD, kH, kW, sD, sH, sW, pD, pH, pW);
+        if (dtype_id == 0)      k_maxpool3d_t<0, false><<<grid, block, 0, fast_ops_stream()>>>(x, y, nullptr, NC, D, H, W, oD, oH, oW, kD, kH, kW, sD, sH, sW, pD, pH, pW);
+        else if (dtype_id == 1) k_maxpool3d_t<1, false><<<grid, block, 0, fast_ops_stream()>>>(x, y, nullptr, NC, D, H, W, oD, oH, oW, kD, kH, kW, sD, sH, sW, pD, pH, pW);
+        else if (dtype_id == 2) k_maxpool3d_t<2, false><<<grid, block, 0, fast_ops_stream()>>>(x, y, nullptr, NC, D, H, W, oD, oH, oW, kD, kH, kW, sD, sH, sW, pD, pH, pW);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -1288,14 +1288,14 @@ void cuda_fast_max_pool_bwd(
 ) {
     int elem_bytes = (dtype_id == 0) ? 4 : 2;
     if (NC * in_spatial > 0) {
-        checkCudaErrors(cudaMemsetAsync(dx, 0, static_cast<size_t>(NC * in_spatial * elem_bytes), cudaStreamPerThread));
+        checkCudaErrors(cudaMemsetAsync(dx, 0, static_cast<size_t>(NC * in_spatial * elem_bytes), fast_ops_stream()));
     }
     int64_t total = NC * out_spatial;
     if (total <= 0) return;
     int blocks = grid_blocks(total);
-    if (dtype_id == 0)      k_maxpool_bwd_scatter<0><<<blocks, 256, 0, cudaStreamPerThread>>>(dy, idx, dx, NC, in_spatial, out_spatial);
-    else if (dtype_id == 1) k_maxpool_bwd_scatter<1><<<blocks, 256, 0, cudaStreamPerThread>>>(dy, idx, dx, NC, in_spatial, out_spatial);
-    else if (dtype_id == 2) k_maxpool_bwd_scatter<2><<<blocks, 256, 0, cudaStreamPerThread>>>(dy, idx, dx, NC, in_spatial, out_spatial);
+    if (dtype_id == 0)      k_maxpool_bwd_scatter<0><<<blocks, 256, 0, fast_ops_stream()>>>(dy, idx, dx, NC, in_spatial, out_spatial);
+    else if (dtype_id == 1) k_maxpool_bwd_scatter<1><<<blocks, 256, 0, fast_ops_stream()>>>(dy, idx, dx, NC, in_spatial, out_spatial);
+    else if (dtype_id == 2) k_maxpool_bwd_scatter<2><<<blocks, 256, 0, fast_ops_stream()>>>(dy, idx, dx, NC, in_spatial, out_spatial);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1313,9 +1313,9 @@ void cuda_fast_grid_sample_2d_t(
         static_cast<unsigned>(std::min<int64_t>((oHW + 255) >> 8, 65535)),
         static_cast<unsigned>(std::min<int64_t>(c_tiles, 65535)),
         static_cast<unsigned>(std::min<int64_t>(N, 65535)));
-    if (dtype_id == 0)      k_grid_sample_2d_nchw_fast<0><<<gdim, block, 0, cudaStreamPerThread>>>(x, grid, y, N, C, H, W, oH, oW, mode, padding_mode, align_corners);
-    else if (dtype_id == 1) k_grid_sample_2d_nchw_fast<1><<<gdim, block, 0, cudaStreamPerThread>>>(x, grid, y, N, C, H, W, oH, oW, mode, padding_mode, align_corners);
-    else if (dtype_id == 2) k_grid_sample_2d_nchw_fast<2><<<gdim, block, 0, cudaStreamPerThread>>>(x, grid, y, N, C, H, W, oH, oW, mode, padding_mode, align_corners);
+    if (dtype_id == 0)      k_grid_sample_2d_nchw_fast<0><<<gdim, block, 0, fast_ops_stream()>>>(x, grid, y, N, C, H, W, oH, oW, mode, padding_mode, align_corners);
+    else if (dtype_id == 1) k_grid_sample_2d_nchw_fast<1><<<gdim, block, 0, fast_ops_stream()>>>(x, grid, y, N, C, H, W, oH, oW, mode, padding_mode, align_corners);
+    else if (dtype_id == 2) k_grid_sample_2d_nchw_fast<2><<<gdim, block, 0, fast_ops_stream()>>>(x, grid, y, N, C, H, W, oH, oW, mode, padding_mode, align_corners);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1327,14 +1327,14 @@ void cuda_fast_grid_sample_2d_bwd(
 ) {
     int elem_bytes = (dtype_id == 0) ? 4 : 2;
     if (dx && N * C * H * W > 0) {
-        checkCudaErrors(cudaMemsetAsync(dx, 0, static_cast<size_t>(N * C * H * W * elem_bytes), cudaStreamPerThread));
+        checkCudaErrors(cudaMemsetAsync(dx, 0, static_cast<size_t>(N * C * H * W * elem_bytes), fast_ops_stream()));
     }
     int64_t total_nhw = N * oH * oW;
     if (total_nhw <= 0) return;
     int blocks = grid_blocks(total_nhw);
-    if (dtype_id == 0)      k_grid_sample_2d_bwd_t<0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, grid, dy, dx, dgrid, N, C, H, W, oH, oW, mode, padding_mode, align_corners);
-    else if (dtype_id == 1) k_grid_sample_2d_bwd_t<1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, grid, dy, dx, dgrid, N, C, H, W, oH, oW, mode, padding_mode, align_corners);
-    else if (dtype_id == 2) k_grid_sample_2d_bwd_t<2><<<blocks, 256, 0, cudaStreamPerThread>>>(x, grid, dy, dx, dgrid, N, C, H, W, oH, oW, mode, padding_mode, align_corners);
+    if (dtype_id == 0)      k_grid_sample_2d_bwd_t<0><<<blocks, 256, 0, fast_ops_stream()>>>(x, grid, dy, dx, dgrid, N, C, H, W, oH, oW, mode, padding_mode, align_corners);
+    else if (dtype_id == 1) k_grid_sample_2d_bwd_t<1><<<blocks, 256, 0, fast_ops_stream()>>>(x, grid, dy, dx, dgrid, N, C, H, W, oH, oW, mode, padding_mode, align_corners);
+    else if (dtype_id == 2) k_grid_sample_2d_bwd_t<2><<<blocks, 256, 0, fast_ops_stream()>>>(x, grid, dy, dx, dgrid, N, C, H, W, oH, oW, mode, padding_mode, align_corners);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1355,7 +1355,7 @@ void cuda_fast_resize_2d_t(
             dim3 grid(static_cast<unsigned>((ow4_n + bx - 1) / bx),
                       static_cast<unsigned>((H + by - 1) / by),
                       static_cast<unsigned>(std::min<int64_t>(NC, 65535)));
-            k_resize_bilinear_2x_f32<<<grid, block, 0, cudaStreamPerThread>>>(
+            k_resize_bilinear_2x_f32<<<grid, block, 0, fast_ops_stream()>>>(
                 static_cast<const float*>(x), static_cast<float*>(y), NC, H, W);
             checkCudaErrors(cudaGetLastError());
             return;
@@ -1369,10 +1369,10 @@ void cuda_fast_resize_2d_t(
                       static_cast<unsigned>((H + by - 1) / by),
                       static_cast<unsigned>(std::min<int64_t>(NC, 65535)));
             if (dtype_id == 1) {
-                k_resize_bilinear_2x_16f<false><<<grid, block, 0, cudaStreamPerThread>>>(
+                k_resize_bilinear_2x_16f<false><<<grid, block, 0, fast_ops_stream()>>>(
                     static_cast<const uint16_t*>(x), static_cast<uint16_t*>(y), NC, H, W);
             } else {
-                k_resize_bilinear_2x_16f<true><<<grid, block, 0, cudaStreamPerThread>>>(
+                k_resize_bilinear_2x_16f<true><<<grid, block, 0, fast_ops_stream()>>>(
                     static_cast<const uint16_t*>(x), static_cast<uint16_t*>(y), NC, H, W);
             }
             checkCudaErrors(cudaGetLastError());
@@ -1388,7 +1388,7 @@ void cuda_fast_resize_2d_t(
             dim3 grid(static_cast<unsigned>((ow4_n + bx - 1) / bx),
                       static_cast<unsigned>((H + by - 1) / by),
                       static_cast<unsigned>(std::min<int64_t>(NC, 65535)));
-            k_resize_nearest_2x_f32<<<grid, block, 0, cudaStreamPerThread>>>(
+            k_resize_nearest_2x_f32<<<grid, block, 0, fast_ops_stream()>>>(
                 static_cast<const float*>(x), static_cast<float*>(y), NC, H, W);
             checkCudaErrors(cudaGetLastError());
             return;
@@ -1401,7 +1401,7 @@ void cuda_fast_resize_2d_t(
             dim3 grid(static_cast<unsigned>((ow8_n + bx - 1) / bx),
                       static_cast<unsigned>((H + by - 1) / by),
                       static_cast<unsigned>(std::min<int64_t>(NC, 65535)));
-            k_resize_nearest_2x_16f<<<grid, block, 0, cudaStreamPerThread>>>(
+            k_resize_nearest_2x_16f<<<grid, block, 0, fast_ops_stream()>>>(
                 static_cast<const uint16_t*>(x), static_cast<uint16_t*>(y), NC, H, W);
             checkCudaErrors(cudaGetLastError());
             return;
@@ -1412,17 +1412,17 @@ void cuda_fast_resize_2d_t(
               static_cast<unsigned>((oH + 7) / 8),
               static_cast<unsigned>(std::min<int64_t>(NC, 65535)));
     if (dtype_id == 0) {
-        if (mode == 0)      k_resize_2d_t<0, 0><<<grid, block, 0, cudaStreamPerThread>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
-        else if (mode == 1) k_resize_2d_t<0, 1><<<grid, block, 0, cudaStreamPerThread>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
-        else                k_resize_2d_t<0, 2><<<grid, block, 0, cudaStreamPerThread>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
+        if (mode == 0)      k_resize_2d_t<0, 0><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
+        else if (mode == 1) k_resize_2d_t<0, 1><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
+        else                k_resize_2d_t<0, 2><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
     } else if (dtype_id == 1) {
-        if (mode == 0)      k_resize_2d_t<1, 0><<<grid, block, 0, cudaStreamPerThread>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
-        else if (mode == 1) k_resize_2d_t<1, 1><<<grid, block, 0, cudaStreamPerThread>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
-        else                k_resize_2d_t<1, 2><<<grid, block, 0, cudaStreamPerThread>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
+        if (mode == 0)      k_resize_2d_t<1, 0><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
+        else if (mode == 1) k_resize_2d_t<1, 1><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
+        else                k_resize_2d_t<1, 2><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
     } else if (dtype_id == 2) {
-        if (mode == 0)      k_resize_2d_t<2, 0><<<grid, block, 0, cudaStreamPerThread>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
-        else if (mode == 1) k_resize_2d_t<2, 1><<<grid, block, 0, cudaStreamPerThread>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
-        else                k_resize_2d_t<2, 2><<<grid, block, 0, cudaStreamPerThread>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
+        if (mode == 0)      k_resize_2d_t<2, 0><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
+        else if (mode == 1) k_resize_2d_t<2, 1><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
+        else                k_resize_2d_t<2, 2><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -1435,7 +1435,7 @@ void cuda_fast_resize_2d_bwd(
     int64_t NC = N * C;
     int elem_bytes = (dtype_id == 0) ? 4 : 2;
     if (NC * H * W > 0) {
-        checkCudaErrors(cudaMemsetAsync(dx, 0, static_cast<size_t>(NC * H * W * elem_bytes), cudaStreamPerThread));
+        checkCudaErrors(cudaMemsetAsync(dx, 0, static_cast<size_t>(NC * H * W * elem_bytes), fast_ops_stream()));
     }
     if (NC <= 0 || oH <= 0 || oW <= 0) return;
     dim3 block(32, 8);
@@ -1443,17 +1443,17 @@ void cuda_fast_resize_2d_bwd(
               static_cast<unsigned>((oH + 7) / 8),
               static_cast<unsigned>(std::min<int64_t>(NC, 65535)));
     if (dtype_id == 0) {
-        if (mode == 0)      k_resize_2d_bwd_t<0, 0><<<grid, block, 0, cudaStreamPerThread>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
-        else if (mode == 1) k_resize_2d_bwd_t<0, 1><<<grid, block, 0, cudaStreamPerThread>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
-        else                k_resize_2d_bwd_t<0, 2><<<grid, block, 0, cudaStreamPerThread>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
+        if (mode == 0)      k_resize_2d_bwd_t<0, 0><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
+        else if (mode == 1) k_resize_2d_bwd_t<0, 1><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
+        else                k_resize_2d_bwd_t<0, 2><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
     } else if (dtype_id == 1) {
-        if (mode == 0)      k_resize_2d_bwd_t<1, 0><<<grid, block, 0, cudaStreamPerThread>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
-        else if (mode == 1) k_resize_2d_bwd_t<1, 1><<<grid, block, 0, cudaStreamPerThread>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
-        else                k_resize_2d_bwd_t<1, 2><<<grid, block, 0, cudaStreamPerThread>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
+        if (mode == 0)      k_resize_2d_bwd_t<1, 0><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
+        else if (mode == 1) k_resize_2d_bwd_t<1, 1><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
+        else                k_resize_2d_bwd_t<1, 2><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
     } else if (dtype_id == 2) {
-        if (mode == 0)      k_resize_2d_bwd_t<2, 0><<<grid, block, 0, cudaStreamPerThread>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
-        else if (mode == 1) k_resize_2d_bwd_t<2, 1><<<grid, block, 0, cudaStreamPerThread>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
-        else                k_resize_2d_bwd_t<2, 2><<<grid, block, 0, cudaStreamPerThread>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
+        if (mode == 0)      k_resize_2d_bwd_t<2, 0><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
+        else if (mode == 1) k_resize_2d_bwd_t<2, 1><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
+        else                k_resize_2d_bwd_t<2, 2><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -1486,7 +1486,7 @@ void cuda_fast_pad_4d_bwd(
     int64_t oW = W + pl + pr;
     int elem_bytes = (dtype_id == 0) ? 4 : 2;
     if (NC * H * W > 0) {
-        checkCudaErrors(cudaMemsetAsync(dx, 0, static_cast<size_t>(NC * H * W * elem_bytes), cudaStreamPerThread));
+        checkCudaErrors(cudaMemsetAsync(dx, 0, static_cast<size_t>(NC * H * W * elem_bytes), fast_ops_stream()));
     }
     if (NC <= 0 || oH <= 0 || oW <= 0) return;
     dim3 block(32, 8);
@@ -1494,20 +1494,20 @@ void cuda_fast_pad_4d_bwd(
               static_cast<unsigned>((oH + 7) / 8),
               static_cast<unsigned>(std::min<int64_t>(NC, 65535)));
     if (dtype_id == 0) {
-        if (mode == 0)      k_pad_4d_bwd_t<0, 0><<<grid, block, 0, cudaStreamPerThread>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
-        else if (mode == 1) k_pad_4d_bwd_t<0, 1><<<grid, block, 0, cudaStreamPerThread>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
-        else if (mode == 2) k_pad_4d_bwd_t<0, 2><<<grid, block, 0, cudaStreamPerThread>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
-        else                k_pad_4d_bwd_t<0, 3><<<grid, block, 0, cudaStreamPerThread>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
+        if (mode == 0)      k_pad_4d_bwd_t<0, 0><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
+        else if (mode == 1) k_pad_4d_bwd_t<0, 1><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
+        else if (mode == 2) k_pad_4d_bwd_t<0, 2><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
+        else                k_pad_4d_bwd_t<0, 3><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
     } else if (dtype_id == 1) {
-        if (mode == 0)      k_pad_4d_bwd_t<1, 0><<<grid, block, 0, cudaStreamPerThread>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
-        else if (mode == 1) k_pad_4d_bwd_t<1, 1><<<grid, block, 0, cudaStreamPerThread>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
-        else if (mode == 2) k_pad_4d_bwd_t<1, 2><<<grid, block, 0, cudaStreamPerThread>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
-        else                k_pad_4d_bwd_t<1, 3><<<grid, block, 0, cudaStreamPerThread>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
+        if (mode == 0)      k_pad_4d_bwd_t<1, 0><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
+        else if (mode == 1) k_pad_4d_bwd_t<1, 1><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
+        else if (mode == 2) k_pad_4d_bwd_t<1, 2><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
+        else                k_pad_4d_bwd_t<1, 3><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
     } else if (dtype_id == 2) {
-        if (mode == 0)      k_pad_4d_bwd_t<2, 0><<<grid, block, 0, cudaStreamPerThread>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
-        else if (mode == 1) k_pad_4d_bwd_t<2, 1><<<grid, block, 0, cudaStreamPerThread>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
-        else if (mode == 2) k_pad_4d_bwd_t<2, 2><<<grid, block, 0, cudaStreamPerThread>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
-        else                k_pad_4d_bwd_t<2, 3><<<grid, block, 0, cudaStreamPerThread>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
+        if (mode == 0)      k_pad_4d_bwd_t<2, 0><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
+        else if (mode == 1) k_pad_4d_bwd_t<2, 1><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
+        else if (mode == 2) k_pad_4d_bwd_t<2, 2><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
+        else                k_pad_4d_bwd_t<2, 3><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
     }
     checkCudaErrors(cudaGetLastError());
 }

@@ -53,8 +53,7 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
     // Defer 4-D dim=1 inference concat on CUDA when any input is a channels-last
     // (NHWC) view to `jittor.concat` -> `try_concat_nhwc_channels_cuda` so it
     // stays in NHWC instead of transposing every NHWC input to NCHW.
-    if (ndim == 4 && dim == 1 && runtime_flag_no_grad() && runtime_use_cuda()
-            && accelerator_backend_id() == BackendId::Cuda
+    if (ndim == 4 && dim == 1 && runtime_flag_no_grad() && var_targets_cuda(first)
             && (dtype == ns_float16 || dtype == ns_bfloat16 || dtype == ns_float32)) {
         for (auto* v : vars) {
             if (!v->is_contiguous()
@@ -159,7 +158,7 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
     // CUDA outside capture: launches directly without constructing graph nodes.
     constexpr int64 max_pair_elements = 1 << 24;
     constexpr int64 max_scalar_elements = 1 << 20;
-    if (!has_meta && n == 2 && runtime_flag_no_grad() && runtime_use_cuda()
+    if (!has_meta && n == 2 && runtime_flag_no_grad() && !state_capture_active()
             && accelerator_backend_id() == BackendId::Cuda && !dtype.is_complex()
             && vars[0]->num <= max_pair_elements
             && vars[1]->num <= max_pair_elements - vars[0]->num
@@ -181,11 +180,12 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
     // Single-kernel precompiled 2..32-tensor CUDA concatenation (works in both
     // inference and training, eager, GraphReplay, and StepCapture because
     // FastCat2Op/FastCatNOp are purely functional with exact slice backward).
-    if (!has_meta && runtime_use_cuda()
+    if (!has_meta
             && accelerator_backend_id() == BackendId::Cuda
             && (dtype.dsize() == 1 || dtype.dsize() == 2
                 || dtype.dsize() == 4 || dtype.dsize() == 8)) {
         if (n == 2
+                && !(state_capture_active() && runtime_flag_no_grad())
                 && has_op("fast_cat2")
                 && ((vars[0]->is_contiguous() && vars[1]->is_contiguous()) || ndim <= 4)
                 && query_dispatch_context(vars).backend == "cuda") {
@@ -237,7 +237,7 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
     }
 #if defined(IS_CUDA) && !defined(IS_COREX)
     // Fallback vectorized pair copy for dtypes outside FastCat2Op's 1..8B set.
-    if (!has_meta && n == 2 && runtime_flag_no_grad() && runtime_use_cuda()
+    if (!has_meta && n == 2 && runtime_flag_no_grad() && !state_capture_active()
             && accelerator_backend_id() == BackendId::Cuda && !dtype.is_complex()
             && vars[0]->num <= max_pair_elements
             && vars[1]->num <= max_pair_elements - vars[0]->num
@@ -736,6 +736,56 @@ Var* before_matching_transpose(Var* value, const NanoVector& axes) {
         ? op->input(0) : nullptr;
 }
 
+// Phase 1 eager storage views materialize `Transpose(Broadcast(finished_factor))`
+// into a finished strided Var (clearing its producer op). Given an involution
+// `axes`, invert the permutation and collapse stride-0 broadcast dimensions via
+// a zero-copy Phase 2 VarStorage alias to recover the un-transposed factor.
+VarPtr recover_eager_transposed_factor(Var* transposed, const NanoVector& axes) {
+    const int rank = static_cast<int>(axes.size());
+    if (!transposed || !transposed->is_finished() || !transposed->mem_ptr
+            || !transposed->allocator || transposed->borrowed_storage
+            || transposed->flag(VarFlags::_is_swapped)
+            || transposed->num <= 0 || rank <= 0 || rank > 10
+            || static_cast<int>(transposed->shape.size()) != rank)
+        return {};
+    int64 out_shape_arr[10];
+    int64 out_stride_arr[10];
+    for (int i = 0; i < rank; ++i) {
+        const int src_ax = static_cast<int>(axes[i]);
+        int64 ext = transposed->shape[src_ax];
+        int64 st = transposed->storage_stride(src_ax);
+        if (ext <= 0 || st < 0) return {};
+        if (ext > 1 && st == 0) ext = 1;
+        out_shape_arr[i] = ext;
+        out_stride_arr[i] = st;
+    }
+    // Canonicalize unit-extent strides so contiguous factors report is_contiguous().
+    int64 running = 1;
+    for (int i = rank - 1; i >= 0; --i) {
+        if (out_shape_arr[i] == 1) {
+            out_stride_arr[i] = running;
+        } else {
+            running = out_stride_arr[i] * out_shape_arr[i];
+        }
+    }
+    NanoVector out_shape, out_strides;
+    for (int i = 0; i < rank; ++i) {
+        out_shape.push_back(out_shape_arr[i]);
+        out_strides.push_back(out_stride_arr[i]);
+    }
+    VarPtr vp(out_shape, transposed->dtype());
+    vp->set_storage_strides(out_strides);
+    if (vp->storage_span_bytes() <= 0
+            || !materialize_shared_storage_alias(
+                vp.ptr, transposed, /*rel_offset_bytes=*/0,
+                /*share_version=*/true, /*inherit_placement=*/true))
+        return {};
+    vp->set_flag(VarFlags::_stop_fuse, 1);
+    if (transposed->is_stop_grad()) vp->set_stop_grad();
+    vp->finish_pending_liveness();
+    return vp;
+}
+
 } // namespace
 
 namespace compat_fast_detail {
@@ -909,10 +959,28 @@ PyObject* neox_rope_cosine(PyObject* product, PyObject* source) {
         Py_RETURN_NONE;
     Var* left = multiply->input(0);
     Var* right = multiply->input(1);
+    VarPtr recovered_other;
     if (outer_axes) {
-        left = before_matching_transpose(left, *outer_axes);
-        right = before_matching_transpose(right, *outer_axes);
-        if (!left || !right) Py_RETURN_NONE;
+        Var* l_src = before_matching_transpose(left, *outer_axes);
+        Var* r_src = before_matching_transpose(right, *outer_axes);
+        if (l_src && r_src) {
+            left = l_src;
+            right = r_src;
+        } else if (l_src && right->is_finished()) {
+            if (rope_factor_source(l_src, original) != original) Py_RETURN_NONE;
+            recovered_other = recover_eager_transposed_factor(right, *outer_axes);
+            if (!recovered_other) Py_RETURN_NONE;
+            left = l_src;
+            right = recovered_other.ptr;
+        } else if (r_src && left->is_finished()) {
+            if (rope_factor_source(r_src, original) != original) Py_RETURN_NONE;
+            recovered_other = recover_eager_transposed_factor(left, *outer_axes);
+            if (!recovered_other) Py_RETURN_NONE;
+            left = recovered_other.ptr;
+            right = r_src;
+        } else {
+            Py_RETURN_NONE;
+        }
     }
     left = rope_factor_source(left, original);
     right = rope_factor_source(right, original);
@@ -1348,7 +1416,7 @@ VarPtr cuda_inference_row_linear(Var* input, Var* weight) {
                 && input->num > width && input->num % width == 0
                 && in_ready->is_contiguous() && weight->is_contiguous()) {
             const int64 rows = input->num / width;
-            if (rows >= 2 && rows <= 1024 && fast_cublas_eager_available()) {
+            if (rows >= 2 && rows <= 1024 && fast_cublas_eager_can_launch(in_ready->device_id)) {
                 const auto rank = input->shape.size();
                 NanoVector shape;
                 for (int i = 0; i + 1 < rank; ++i) shape.push_back_check_overflow(input->shape[i]);

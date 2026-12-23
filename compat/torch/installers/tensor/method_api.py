@@ -42,6 +42,8 @@ _CUDA_FAST_INPLACE_DIV_SCALAR = getattr(_owner.jt.core, "_cuda_fast_inplace_div_
 _CUDA_FAST_NARROW = getattr(_owner.jt.core, "_cuda_fast_narrow", None)
 _CUDA_COMPUTE_WAIT_USER_STREAM = getattr(
     _owner.jt.core, "_cuda_compute_stream_wait_user_stream", None)
+_CUDA_RECORD_VAR_STREAM = getattr(
+    _owner.jt.core, "_cuda_record_var_stream", None)
 _PLAIN_DATA_METADATA = getattr(_owner.jt.core, "_plain_data_metadata", None)
 
 _DTYPE_BYTES = {
@@ -963,12 +965,13 @@ def _record_stream(self, stream):
         s_idx = stream._device_index()
         if s_idx != dev_idx:
             raise RuntimeError("record_stream stream and tensor devices differ")
-        # All Jittor compute kernels execute FIFO on the native compute stream.
-        # For a non-default user stream, record a GPU-side event dependency so
-        # the compute stream (and any future storage reuse) waits for `stream`
-        # without blocking the host with a full device synchronization.
+        # Record that `stream` (including the default/PTDS stream when handle==0)
+        # is using this tensor's storage so SFRLAllocator defers block recycling
+        # behind per-stream GPU completion events instead of reusing live memory.
         handle = int(getattr(stream, "cuda_stream", 0) or 0)
-        if handle:
+        if _CUDA_RECORD_VAR_STREAM is not None:
+            _CUDA_RECORD_VAR_STREAM(self, handle)
+        elif handle:
             if _CUDA_COMPUTE_WAIT_USER_STREAM is not None:
                 _CUDA_COMPUTE_WAIT_USER_STREAM(s_idx, handle)
             else:

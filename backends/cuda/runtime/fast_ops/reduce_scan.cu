@@ -394,10 +394,10 @@ template <int DTYPE>
 static void dispatch_norm_p2(const void* x, void* out, int64_t rows, int64_t width) {
     if (width <= 1024 && rows >= 8) {
         int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-        k_norm_p2_warp<DTYPE><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width);
+        k_norm_p2_warp<DTYPE><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width);
     } else {
         int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
-        k_norm_p2_block<DTYPE><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width);
+        k_norm_p2_block<DTYPE><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width);
     }
 }
 
@@ -826,15 +826,15 @@ template <int DTYPE, int OP, bool OUT_F32 = false>
 static void dispatch_reduce_fp(const void* x, void* out, int64_t rows, int64_t width) {
     if (width <= 1024 && rows >= 8) {
         int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-        k_reduce_fp_warp<DTYPE, OP, OUT_F32><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width);
+        k_reduce_fp_warp<DTYPE, OP, OUT_F32><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width);
     } else {
         int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
         if (rows <= 32 && width >= 4096) {
-            k_reduce_fp_block<DTYPE, OP, 1024, OUT_F32><<<blocks, 1024, 0, cudaStreamPerThread>>>(x, out, rows, width);
+            k_reduce_fp_block<DTYPE, OP, 1024, OUT_F32><<<blocks, 1024, 0, fast_ops_stream()>>>(x, out, rows, width);
         } else if (rows <= 256 && width >= 8192) {
-            k_reduce_fp_block<DTYPE, OP, 512, OUT_F32><<<blocks, 512, 0, cudaStreamPerThread>>>(x, out, rows, width);
+            k_reduce_fp_block<DTYPE, OP, 512, OUT_F32><<<blocks, 512, 0, fast_ops_stream()>>>(x, out, rows, width);
         } else {
-            k_reduce_fp_block<DTYPE, OP, 256, OUT_F32><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width);
+            k_reduce_fp_block<DTYPE, OP, 256, OUT_F32><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width);
         }
     }
 }
@@ -1156,7 +1156,7 @@ static void dispatch_reduce_strided_fp_op(
     // 1. Tiny dim_size with ample outer*inner parallelism -> 1 thread per output, zero sync.
     if (dim_size <= 8 && outer * inner >= 4096) {
         int blocks = grid_blocks(outer * inner, 256);
-        k_reduce_strided_small_k<DTYPE, OP, OUT_F32><<<blocks, 256, 0, cudaStreamPerThread>>>(
+        k_reduce_strided_small_k<DTYPE, OP, OUT_F32><<<blocks, 256, 0, fast_ops_stream()>>>(
             x, out, outer, dim_size, inner);
         return;
     }
@@ -1178,10 +1178,10 @@ static void dispatch_reduce_strided_fp_op(
             const float2* xp2 = static_cast<const float2*>(x);
             float2* out2 = static_cast<float2*>(out);
             if (use_stream) {
-                k_reduce_strided_f32_32_vec2<OP, 16, true><<<blocks, dim3(32, 16), 0, cudaStreamPerThread>>>(
+                k_reduce_strided_f32_32_vec2<OP, 16, true><<<blocks, dim3(32, 16), 0, fast_ops_stream()>>>(
                     xp2, out2, outer, dim_size, inner2);
             } else {
-                k_reduce_strided_f32_32_vec2<OP, 16, false><<<blocks, dim3(32, 16), 0, cudaStreamPerThread>>>(
+                k_reduce_strided_f32_32_vec2<OP, 16, false><<<blocks, dim3(32, 16), 0, fast_ops_stream()>>>(
                     xp2, out2, outer, dim_size, inner2);
             }
             return;
@@ -1190,22 +1190,22 @@ static void dispatch_reduce_strided_fp_op(
         int64_t total_tiles = outer * ((inner + 31) >> 5);
         int blocks = static_cast<int>(std::min<int64_t>(total_tiles, 65535));
         if (dim_size <= 32) {
-            k_reduce_strided_fp_32<0, OP, 8, false, false><<<blocks, dim3(32, 8), 0, cudaStreamPerThread>>>(
+            k_reduce_strided_fp_32<0, OP, 8, false, false><<<blocks, dim3(32, 8), 0, fast_ops_stream()>>>(
                 x, out, outer, dim_size, inner);
         } else if (total_tiles <= 64 && dim_size >= 256) {
             if (use_stream) {
-                k_reduce_strided_fp_32<0, OP, 32, true, false><<<blocks, dim3(32, 32), 0, cudaStreamPerThread>>>(
+                k_reduce_strided_fp_32<0, OP, 32, true, false><<<blocks, dim3(32, 32), 0, fast_ops_stream()>>>(
                     x, out, outer, dim_size, inner);
             } else {
-                k_reduce_strided_fp_32<0, OP, 32, false, false><<<blocks, dim3(32, 32), 0, cudaStreamPerThread>>>(
+                k_reduce_strided_fp_32<0, OP, 32, false, false><<<blocks, dim3(32, 32), 0, fast_ops_stream()>>>(
                     x, out, outer, dim_size, inner);
             }
         } else {
             if (use_stream) {
-                k_reduce_strided_fp_32<0, OP, 16, true, false><<<blocks, dim3(32, 16), 0, cudaStreamPerThread>>>(
+                k_reduce_strided_fp_32<0, OP, 16, true, false><<<blocks, dim3(32, 16), 0, fast_ops_stream()>>>(
                     x, out, outer, dim_size, inner);
             } else {
-                k_reduce_strided_fp_32<0, OP, 16, false, false><<<blocks, dim3(32, 16), 0, cudaStreamPerThread>>>(
+                k_reduce_strided_fp_32<0, OP, 16, false, false><<<blocks, dim3(32, 16), 0, fast_ops_stream()>>>(
                     x, out, outer, dim_size, inner);
             }
         }
@@ -1220,22 +1220,22 @@ static void dispatch_reduce_strided_fp_op(
             int blocks = static_cast<int>(std::min<int64_t>(total_tiles, 65535));
             const uint32_t* xp2 = static_cast<const uint32_t*>(x);
             if (dim_size <= 32) {
-                k_reduce_strided_16f_32_vec2<DTYPE, OP, 8, false, OUT_F32><<<blocks, dim3(32, 8), 0, cudaStreamPerThread>>>(
+                k_reduce_strided_16f_32_vec2<DTYPE, OP, 8, false, OUT_F32><<<blocks, dim3(32, 8), 0, fast_ops_stream()>>>(
                     xp2, out, outer, dim_size, inner2);
             } else if (total_tiles <= 32 && dim_size >= 256) {
                 if (use_stream) {
-                    k_reduce_strided_16f_32_vec2<DTYPE, OP, 32, true, OUT_F32><<<blocks, dim3(32, 32), 0, cudaStreamPerThread>>>(
+                    k_reduce_strided_16f_32_vec2<DTYPE, OP, 32, true, OUT_F32><<<blocks, dim3(32, 32), 0, fast_ops_stream()>>>(
                         xp2, out, outer, dim_size, inner2);
                 } else {
-                    k_reduce_strided_16f_32_vec2<DTYPE, OP, 32, false, OUT_F32><<<blocks, dim3(32, 32), 0, cudaStreamPerThread>>>(
+                    k_reduce_strided_16f_32_vec2<DTYPE, OP, 32, false, OUT_F32><<<blocks, dim3(32, 32), 0, fast_ops_stream()>>>(
                         xp2, out, outer, dim_size, inner2);
                 }
             } else {
                 if (use_stream) {
-                    k_reduce_strided_16f_32_vec2<DTYPE, OP, 16, true, OUT_F32><<<blocks, dim3(32, 16), 0, cudaStreamPerThread>>>(
+                    k_reduce_strided_16f_32_vec2<DTYPE, OP, 16, true, OUT_F32><<<blocks, dim3(32, 16), 0, fast_ops_stream()>>>(
                         xp2, out, outer, dim_size, inner2);
                 } else {
-                    k_reduce_strided_16f_32_vec2<DTYPE, OP, 16, false, OUT_F32><<<blocks, dim3(32, 16), 0, cudaStreamPerThread>>>(
+                    k_reduce_strided_16f_32_vec2<DTYPE, OP, 16, false, OUT_F32><<<blocks, dim3(32, 16), 0, fast_ops_stream()>>>(
                         xp2, out, outer, dim_size, inner2);
                 }
             }
@@ -1245,22 +1245,22 @@ static void dispatch_reduce_strided_fp_op(
         int64_t total_tiles = outer * ((inner + 31) >> 5);
         int blocks = static_cast<int>(std::min<int64_t>(total_tiles, 65535));
         if (dim_size <= 32) {
-            k_reduce_strided_fp_32<DTYPE, OP, 8, false, OUT_F32><<<blocks, dim3(32, 8), 0, cudaStreamPerThread>>>(
+            k_reduce_strided_fp_32<DTYPE, OP, 8, false, OUT_F32><<<blocks, dim3(32, 8), 0, fast_ops_stream()>>>(
                 x, out, outer, dim_size, inner);
         } else if (total_tiles <= 64 && dim_size >= 256) {
             if (use_stream) {
-                k_reduce_strided_fp_32<DTYPE, OP, 32, true, OUT_F32><<<blocks, dim3(32, 32), 0, cudaStreamPerThread>>>(
+                k_reduce_strided_fp_32<DTYPE, OP, 32, true, OUT_F32><<<blocks, dim3(32, 32), 0, fast_ops_stream()>>>(
                     x, out, outer, dim_size, inner);
             } else {
-                k_reduce_strided_fp_32<DTYPE, OP, 32, false, OUT_F32><<<blocks, dim3(32, 32), 0, cudaStreamPerThread>>>(
+                k_reduce_strided_fp_32<DTYPE, OP, 32, false, OUT_F32><<<blocks, dim3(32, 32), 0, fast_ops_stream()>>>(
                     x, out, outer, dim_size, inner);
             }
         } else {
             if (use_stream) {
-                k_reduce_strided_fp_32<DTYPE, OP, 16, true, OUT_F32><<<blocks, dim3(32, 16), 0, cudaStreamPerThread>>>(
+                k_reduce_strided_fp_32<DTYPE, OP, 16, true, OUT_F32><<<blocks, dim3(32, 16), 0, fast_ops_stream()>>>(
                     x, out, outer, dim_size, inner);
             } else {
-                k_reduce_strided_fp_32<DTYPE, OP, 16, false, OUT_F32><<<blocks, dim3(32, 16), 0, cudaStreamPerThread>>>(
+                k_reduce_strided_fp_32<DTYPE, OP, 16, false, OUT_F32><<<blocks, dim3(32, 16), 0, fast_ops_stream()>>>(
                     x, out, outer, dim_size, inner);
             }
         }
@@ -1680,12 +1680,12 @@ void cuda_fast_var_std_lastdim_16f(
     if (rows <= 0 || width <= 0) return;
     if (width <= 1024 && rows >= 8) {
         int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-        if (is_bf16) k_var_std_warp_t<2><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width, correction, take_sqrt);
-        else         k_var_std_warp_t<1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width, correction, take_sqrt);
+        if (is_bf16) k_var_std_warp_t<2><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width, correction, take_sqrt);
+        else         k_var_std_warp_t<1><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width, correction, take_sqrt);
     } else {
         int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
-        if (is_bf16) k_var_std_block_t<2><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width, correction, take_sqrt);
-        else         k_var_std_block_t<1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width, correction, take_sqrt);
+        if (is_bf16) k_var_std_block_t<2><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width, correction, take_sqrt);
+        else         k_var_std_block_t<1><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width, correction, take_sqrt);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -1695,8 +1695,8 @@ void cuda_fast_prod_lastdim_16f(
 ) {
     if (rows <= 0 || width <= 0) return;
     int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-    if (is_bf16) k_prod_warp_t<2><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width);
-    else         k_prod_warp_t<1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width);
+    if (is_bf16) k_prod_warp_t<2><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width);
+    else         k_prod_warp_t<1><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1706,8 +1706,8 @@ void cuda_fast_prod_lastdim_int(
     if (rows <= 0 || width <= 0) return;
     int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
     if (blocks < 1) blocks = 1;
-    if (is_i64) k_prod_int_warp<int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int64_t*>(x), static_cast<int64_t*>(out), rows, width);
-    else        k_prod_int_warp<int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int32_t*>(x), static_cast<int32_t*>(out), rows, width);
+    if (is_i64) k_prod_int_warp<int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(x), static_cast<int64_t*>(out), rows, width);
+    else        k_prod_int_warp<int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(x), static_cast<int32_t*>(out), rows, width);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1718,11 +1718,11 @@ void cuda_fast_arg_reduce_lastdim_16f(
     if (rows <= 0 || width <= 0) return;
     int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
     if (is_bf16) {
-        if (is_min) k_arg_reduce_warp_t<2, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, val_out, idx_out, rows, width);
-        else        k_arg_reduce_warp_t<2, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, val_out, idx_out, rows, width);
+        if (is_min) k_arg_reduce_warp_t<2, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, width);
+        else        k_arg_reduce_warp_t<2, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, width);
     } else {
-        if (is_min) k_arg_reduce_warp_t<1, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, val_out, idx_out, rows, width);
-        else        k_arg_reduce_warp_t<1, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, val_out, idx_out, rows, width);
+        if (is_min) k_arg_reduce_warp_t<1, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, width);
+        else        k_arg_reduce_warp_t<1, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, width);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -1735,11 +1735,11 @@ void cuda_fast_arg_reduce_lastdim_int(
     int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
     if (blocks < 1) blocks = 1;
     if (is_i64) {
-        if (is_min) k_arg_reduce_int_warp<int64_t, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int64_t*>(x), static_cast<int64_t*>(val_out), idx_out, rows, width);
-        else        k_arg_reduce_int_warp<int64_t, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int64_t*>(x), static_cast<int64_t*>(val_out), idx_out, rows, width);
+        if (is_min) k_arg_reduce_int_warp<int64_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(x), static_cast<int64_t*>(val_out), idx_out, rows, width);
+        else        k_arg_reduce_int_warp<int64_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(x), static_cast<int64_t*>(val_out), idx_out, rows, width);
     } else {
-        if (is_min) k_arg_reduce_int_warp<int32_t, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int32_t*>(x), static_cast<int32_t*>(val_out), idx_out, rows, width);
-        else        k_arg_reduce_int_warp<int32_t, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int32_t*>(x), static_cast<int32_t*>(val_out), idx_out, rows, width);
+        if (is_min) k_arg_reduce_int_warp<int32_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(x), static_cast<int32_t*>(val_out), idx_out, rows, width);
+        else        k_arg_reduce_int_warp<int32_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(x), static_cast<int32_t*>(val_out), idx_out, rows, width);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -1752,20 +1752,20 @@ void cuda_fast_scan_16f(
     if (inner == 1) {
         int blocks = static_cast<int>(std::min<int64_t>((outer + 7) / 8, 65535));
         if (is_bf16) {
-            if (is_prod) k_scan_warp_t<2, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, y, outer, dim_size);
-            else         k_scan_warp_t<2, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, y, outer, dim_size);
+            if (is_prod) k_scan_warp_t<2, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, y, outer, dim_size);
+            else         k_scan_warp_t<2, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, y, outer, dim_size);
         } else {
-            if (is_prod) k_scan_warp_t<1, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, y, outer, dim_size);
-            else         k_scan_warp_t<1, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, y, outer, dim_size);
+            if (is_prod) k_scan_warp_t<1, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, y, outer, dim_size);
+            else         k_scan_warp_t<1, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, y, outer, dim_size);
         }
     } else {
         int blocks = grid_blocks(outer * inner);
         if (is_bf16) {
-            if (is_prod) k_scan_strided_t<2, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, y, outer, dim_size, inner);
-            else         k_scan_strided_t<2, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, y, outer, dim_size, inner);
+            if (is_prod) k_scan_strided_t<2, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, y, outer, dim_size, inner);
+            else         k_scan_strided_t<2, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, y, outer, dim_size, inner);
         } else {
-            if (is_prod) k_scan_strided_t<1, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, y, outer, dim_size, inner);
-            else         k_scan_strided_t<1, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, y, outer, dim_size, inner);
+            if (is_prod) k_scan_strided_t<1, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, y, outer, dim_size, inner);
+            else         k_scan_strided_t<1, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, y, outer, dim_size, inner);
         }
     }
     checkCudaErrors(cudaGetLastError());
@@ -1780,20 +1780,20 @@ void cuda_fast_cumminmax_16f(
         int blocks = static_cast<int>(std::min<int64_t>((outer + 7) / 8, 65535));
         if (blocks < 1) blocks = 1;
         if (is_bf16) {
-            if (is_min) k_cumminmax_warp_t<2, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, vals, idxs, outer, dim_size);
-            else        k_cumminmax_warp_t<2, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, vals, idxs, outer, dim_size);
+            if (is_min) k_cumminmax_warp_t<2, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, vals, idxs, outer, dim_size);
+            else        k_cumminmax_warp_t<2, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, vals, idxs, outer, dim_size);
         } else {
-            if (is_min) k_cumminmax_warp_t<1, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, vals, idxs, outer, dim_size);
-            else        k_cumminmax_warp_t<1, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, vals, idxs, outer, dim_size);
+            if (is_min) k_cumminmax_warp_t<1, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, vals, idxs, outer, dim_size);
+            else        k_cumminmax_warp_t<1, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, vals, idxs, outer, dim_size);
         }
     } else {
         int blocks = grid_blocks(outer * inner);
         if (is_bf16) {
-            if (is_min) k_cumminmax_strided_t<2, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, vals, idxs, outer, dim_size, inner);
-            else        k_cumminmax_strided_t<2, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, vals, idxs, outer, dim_size, inner);
+            if (is_min) k_cumminmax_strided_t<2, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, vals, idxs, outer, dim_size, inner);
+            else        k_cumminmax_strided_t<2, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, vals, idxs, outer, dim_size, inner);
         } else {
-            if (is_min) k_cumminmax_strided_t<1, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, vals, idxs, outer, dim_size, inner);
-            else        k_cumminmax_strided_t<1, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, vals, idxs, outer, dim_size, inner);
+            if (is_min) k_cumminmax_strided_t<1, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, vals, idxs, outer, dim_size, inner);
+            else        k_cumminmax_strided_t<1, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, vals, idxs, outer, dim_size, inner);
         }
     }
     checkCudaErrors(cudaGetLastError());
@@ -1815,14 +1815,14 @@ void cuda_fast_normalize_p2_lastdim(
     if (rows <= 0 || width <= 0) return;
     if (width <= 1024 && rows >= 8) {
         int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-        if (dtype_id == 0)      k_normalize_p2_warp<0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width, eps);
-        else if (dtype_id == 1) k_normalize_p2_warp<1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width, eps);
-        else if (dtype_id == 2) k_normalize_p2_warp<2><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width, eps);
+        if (dtype_id == 0)      k_normalize_p2_warp<0><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width, eps);
+        else if (dtype_id == 1) k_normalize_p2_warp<1><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width, eps);
+        else if (dtype_id == 2) k_normalize_p2_warp<2><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width, eps);
     } else {
         int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
-        if (dtype_id == 0)      k_normalize_p2_block<0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width, eps);
-        else if (dtype_id == 1) k_normalize_p2_block<1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width, eps);
-        else if (dtype_id == 2) k_normalize_p2_block<2><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width, eps);
+        if (dtype_id == 0)      k_normalize_p2_block<0><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width, eps);
+        else if (dtype_id == 1) k_normalize_p2_block<1><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width, eps);
+        else if (dtype_id == 2) k_normalize_p2_block<2><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width, eps);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -1876,32 +1876,32 @@ void cuda_fast_reduce_lastdim(
         if (blocks < 1) blocks = 1;
         if (op == 5) {
             switch (dtype_id) {
-                case 0: k_reduce_bool_or_cnz_warp<0, 5><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width); break;
-                case 1: k_reduce_bool_or_cnz_warp<1, 5><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width); break;
-                case 2: k_reduce_bool_or_cnz_warp<2, 5><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width); break;
-                case 3: k_reduce_bool_or_cnz_warp<3, 5><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width); break;
-                case 4: k_reduce_bool_or_cnz_warp<4, 5><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width); break;
-                case 5: k_reduce_bool_or_cnz_warp<5, 5><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width); break;
+                case 0: k_reduce_bool_or_cnz_warp<0, 5><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
+                case 1: k_reduce_bool_or_cnz_warp<1, 5><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
+                case 2: k_reduce_bool_or_cnz_warp<2, 5><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
+                case 3: k_reduce_bool_or_cnz_warp<3, 5><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
+                case 4: k_reduce_bool_or_cnz_warp<4, 5><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
+                case 5: k_reduce_bool_or_cnz_warp<5, 5><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
                 default: break;
             }
         } else if (op == 6) {
             switch (dtype_id) {
-                case 0: k_reduce_bool_or_cnz_warp<0, 6><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width); break;
-                case 1: k_reduce_bool_or_cnz_warp<1, 6><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width); break;
-                case 2: k_reduce_bool_or_cnz_warp<2, 6><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width); break;
-                case 3: k_reduce_bool_or_cnz_warp<3, 6><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width); break;
-                case 4: k_reduce_bool_or_cnz_warp<4, 6><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width); break;
-                case 5: k_reduce_bool_or_cnz_warp<5, 6><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width); break;
+                case 0: k_reduce_bool_or_cnz_warp<0, 6><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
+                case 1: k_reduce_bool_or_cnz_warp<1, 6><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
+                case 2: k_reduce_bool_or_cnz_warp<2, 6><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
+                case 3: k_reduce_bool_or_cnz_warp<3, 6><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
+                case 4: k_reduce_bool_or_cnz_warp<4, 6><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
+                case 5: k_reduce_bool_or_cnz_warp<5, 6><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
                 default: break;
             }
         } else {
             switch (dtype_id) {
-                case 0: k_reduce_bool_or_cnz_warp<0, 7><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width); break;
-                case 1: k_reduce_bool_or_cnz_warp<1, 7><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width); break;
-                case 2: k_reduce_bool_or_cnz_warp<2, 7><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width); break;
-                case 3: k_reduce_bool_or_cnz_warp<3, 7><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width); break;
-                case 4: k_reduce_bool_or_cnz_warp<4, 7><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width); break;
-                case 5: k_reduce_bool_or_cnz_warp<5, 7><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width); break;
+                case 0: k_reduce_bool_or_cnz_warp<0, 7><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
+                case 1: k_reduce_bool_or_cnz_warp<1, 7><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
+                case 2: k_reduce_bool_or_cnz_warp<2, 7><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
+                case 3: k_reduce_bool_or_cnz_warp<3, 7><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
+                case 4: k_reduce_bool_or_cnz_warp<4, 7><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
+                case 5: k_reduce_bool_or_cnz_warp<5, 7><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
                 default: break;
             }
         }
@@ -1911,19 +1911,19 @@ void cuda_fast_reduce_lastdim(
         if (dtype_id == 3) {
             const int32_t* ix = static_cast<const int32_t*>(x);
             if (op == 0) {
-                if (out_i64) k_reduce_int_warp<int32_t, int64_t, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(ix, static_cast<int64_t*>(out), rows, width);
-                else         k_reduce_int_warp<int32_t, int32_t, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(ix, static_cast<int32_t*>(out), rows, width);
+                if (out_i64) k_reduce_int_warp<int32_t, int64_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(ix, static_cast<int64_t*>(out), rows, width);
+                else         k_reduce_int_warp<int32_t, int32_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(ix, static_cast<int32_t*>(out), rows, width);
             } else if (op == 2) {
-                k_reduce_int_warp<int32_t, int32_t, 2><<<blocks, 256, 0, cudaStreamPerThread>>>(ix, static_cast<int32_t*>(out), rows, width);
+                k_reduce_int_warp<int32_t, int32_t, 2><<<blocks, 256, 0, fast_ops_stream()>>>(ix, static_cast<int32_t*>(out), rows, width);
             } else if (op == 3) {
-                k_reduce_int_warp<int32_t, int32_t, 3><<<blocks, 256, 0, cudaStreamPerThread>>>(ix, static_cast<int32_t*>(out), rows, width);
+                k_reduce_int_warp<int32_t, int32_t, 3><<<blocks, 256, 0, fast_ops_stream()>>>(ix, static_cast<int32_t*>(out), rows, width);
             }
         } else {
             const int64_t* ix = static_cast<const int64_t*>(x);
             int64_t* io = static_cast<int64_t*>(out);
-            if (op == 0)      k_reduce_int_warp<int64_t, int64_t, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(ix, io, rows, width);
-            else if (op == 2) k_reduce_int_warp<int64_t, int64_t, 2><<<blocks, 256, 0, cudaStreamPerThread>>>(ix, io, rows, width);
-            else if (op == 3) k_reduce_int_warp<int64_t, int64_t, 3><<<blocks, 256, 0, cudaStreamPerThread>>>(ix, io, rows, width);
+            if (op == 0)      k_reduce_int_warp<int64_t, int64_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(ix, io, rows, width);
+            else if (op == 2) k_reduce_int_warp<int64_t, int64_t, 2><<<blocks, 256, 0, fast_ops_stream()>>>(ix, io, rows, width);
+            else if (op == 3) k_reduce_int_warp<int64_t, int64_t, 3><<<blocks, 256, 0, fast_ops_stream()>>>(ix, io, rows, width);
         }
     }
     checkCudaErrors(cudaGetLastError());
@@ -1950,17 +1950,17 @@ void cuda_fast_reduce_strided(
 void cuda_fast_count_nonzero(
     const void* x, int64_t* out, int64_t n, int dtype_id
 ) {
-    checkCudaErrors(cudaMemsetAsync(out, 0, sizeof(int64_t), cudaStreamPerThread));
+    checkCudaErrors(cudaMemsetAsync(out, 0, sizeof(int64_t), fast_ops_stream()));
     if (n <= 0) return;
     int blocks = static_cast<int>(std::min<int64_t>(std::max<int64_t>((n + 1023) / 1024, 1), 256));
     unsigned long long* uo = reinterpret_cast<unsigned long long*>(out);
     switch (dtype_id) {
-        case 0: k_count_nonzero_128<0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, uo, n); break;
-        case 1: k_count_nonzero_128<1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, uo, n); break;
-        case 2: k_count_nonzero_128<2><<<blocks, 256, 0, cudaStreamPerThread>>>(x, uo, n); break;
-        case 3: k_count_nonzero_128<3><<<blocks, 256, 0, cudaStreamPerThread>>>(x, uo, n); break;
-        case 4: k_count_nonzero_128<4><<<blocks, 256, 0, cudaStreamPerThread>>>(x, uo, n); break;
-        case 5: k_count_nonzero_128<5><<<blocks, 256, 0, cudaStreamPerThread>>>(x, uo, n); break;
+        case 0: k_count_nonzero_128<0><<<blocks, 256, 0, fast_ops_stream()>>>(x, uo, n); break;
+        case 1: k_count_nonzero_128<1><<<blocks, 256, 0, fast_ops_stream()>>>(x, uo, n); break;
+        case 2: k_count_nonzero_128<2><<<blocks, 256, 0, fast_ops_stream()>>>(x, uo, n); break;
+        case 3: k_count_nonzero_128<3><<<blocks, 256, 0, fast_ops_stream()>>>(x, uo, n); break;
+        case 4: k_count_nonzero_128<4><<<blocks, 256, 0, fast_ops_stream()>>>(x, uo, n); break;
+        case 5: k_count_nonzero_128<5><<<blocks, 256, 0, fast_ops_stream()>>>(x, uo, n); break;
         default: break;
     }
     checkCudaErrors(cudaGetLastError());
@@ -1975,23 +1975,23 @@ void cuda_fast_count_nonzero_dim(
         int blocks = static_cast<int>(std::min<int64_t>((outer + 7) / 8, 65535));
         if (blocks < 1) blocks = 1;
         switch (dtype_id) {
-            case 0: k_count_nonzero_lastdim_warp<0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, outer, dim_sz); break;
-            case 1: k_count_nonzero_lastdim_warp<1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, outer, dim_sz); break;
-            case 2: k_count_nonzero_lastdim_warp<2><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, outer, dim_sz); break;
-            case 3: k_count_nonzero_lastdim_warp<3><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, outer, dim_sz); break;
-            case 4: k_count_nonzero_lastdim_warp<4><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, outer, dim_sz); break;
-            case 5: k_count_nonzero_lastdim_warp<5><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, outer, dim_sz); break;
+            case 0: k_count_nonzero_lastdim_warp<0><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, outer, dim_sz); break;
+            case 1: k_count_nonzero_lastdim_warp<1><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, outer, dim_sz); break;
+            case 2: k_count_nonzero_lastdim_warp<2><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, outer, dim_sz); break;
+            case 3: k_count_nonzero_lastdim_warp<3><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, outer, dim_sz); break;
+            case 4: k_count_nonzero_lastdim_warp<4><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, outer, dim_sz); break;
+            case 5: k_count_nonzero_lastdim_warp<5><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, outer, dim_sz); break;
             default: break;
         }
     } else {
         int blocks = grid_blocks(outer * inner);
         switch (dtype_id) {
-            case 0: k_count_nonzero_strided<0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, outer, dim_sz, inner); break;
-            case 1: k_count_nonzero_strided<1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, outer, dim_sz, inner); break;
-            case 2: k_count_nonzero_strided<2><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, outer, dim_sz, inner); break;
-            case 3: k_count_nonzero_strided<3><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, outer, dim_sz, inner); break;
-            case 4: k_count_nonzero_strided<4><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, outer, dim_sz, inner); break;
-            case 5: k_count_nonzero_strided<5><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, outer, dim_sz, inner); break;
+            case 0: k_count_nonzero_strided<0><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, outer, dim_sz, inner); break;
+            case 1: k_count_nonzero_strided<1><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, outer, dim_sz, inner); break;
+            case 2: k_count_nonzero_strided<2><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, outer, dim_sz, inner); break;
+            case 3: k_count_nonzero_strided<3><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, outer, dim_sz, inner); break;
+            case 4: k_count_nonzero_strided<4><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, outer, dim_sz, inner); break;
+            case 5: k_count_nonzero_strided<5><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, outer, dim_sz, inner); break;
             default: break;
         }
     }
@@ -2007,14 +2007,14 @@ void cuda_fast_cosine_similarity(
     if (inner == 1) {
         int blocks = static_cast<int>(std::min<int64_t>((outer + 7) / 8, 65535));
         if (blocks < 1) blocks = 1;
-        if (dtype_id == 0)      k_cosine_sim_lastdim_warp<0><<<blocks, 256, 0, cudaStreamPerThread>>>(x1, x2, out, outer, dim_sz, eps_sq);
-        else if (dtype_id == 1) k_cosine_sim_lastdim_warp<1><<<blocks, 256, 0, cudaStreamPerThread>>>(x1, x2, out, outer, dim_sz, eps_sq);
-        else if (dtype_id == 2) k_cosine_sim_lastdim_warp<2><<<blocks, 256, 0, cudaStreamPerThread>>>(x1, x2, out, outer, dim_sz, eps_sq);
+        if (dtype_id == 0)      k_cosine_sim_lastdim_warp<0><<<blocks, 256, 0, fast_ops_stream()>>>(x1, x2, out, outer, dim_sz, eps_sq);
+        else if (dtype_id == 1) k_cosine_sim_lastdim_warp<1><<<blocks, 256, 0, fast_ops_stream()>>>(x1, x2, out, outer, dim_sz, eps_sq);
+        else if (dtype_id == 2) k_cosine_sim_lastdim_warp<2><<<blocks, 256, 0, fast_ops_stream()>>>(x1, x2, out, outer, dim_sz, eps_sq);
     } else {
         int blocks = grid_blocks(outer * inner);
-        if (dtype_id == 0)      k_cosine_sim_strided<0><<<blocks, 256, 0, cudaStreamPerThread>>>(x1, x2, out, outer, dim_sz, inner, eps_sq);
-        else if (dtype_id == 1) k_cosine_sim_strided<1><<<blocks, 256, 0, cudaStreamPerThread>>>(x1, x2, out, outer, dim_sz, inner, eps_sq);
-        else if (dtype_id == 2) k_cosine_sim_strided<2><<<blocks, 256, 0, cudaStreamPerThread>>>(x1, x2, out, outer, dim_sz, inner, eps_sq);
+        if (dtype_id == 0)      k_cosine_sim_strided<0><<<blocks, 256, 0, fast_ops_stream()>>>(x1, x2, out, outer, dim_sz, inner, eps_sq);
+        else if (dtype_id == 1) k_cosine_sim_strided<1><<<blocks, 256, 0, fast_ops_stream()>>>(x1, x2, out, outer, dim_sz, inner, eps_sq);
+        else if (dtype_id == 2) k_cosine_sim_strided<2><<<blocks, 256, 0, fast_ops_stream()>>>(x1, x2, out, outer, dim_sz, inner, eps_sq);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -2060,9 +2060,9 @@ void cuda_fast_cumprod_bwd(
 ) {
     if (outer <= 0 || dim_size <= 0 || inner <= 0) return;
     int blocks = grid_blocks(outer * inner);
-    if (dtype_id == 0)      k_cumprod_bwd_t<0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, dy, dx, pref_buf, outer, dim_size, inner);
-    else if (dtype_id == 1) k_cumprod_bwd_t<1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, dy, dx, pref_buf, outer, dim_size, inner);
-    else if (dtype_id == 2) k_cumprod_bwd_t<2><<<blocks, 256, 0, cudaStreamPerThread>>>(x, dy, dx, pref_buf, outer, dim_size, inner);
+    if (dtype_id == 0)      k_cumprod_bwd_t<0><<<blocks, 256, 0, fast_ops_stream()>>>(x, dy, dx, pref_buf, outer, dim_size, inner);
+    else if (dtype_id == 1) k_cumprod_bwd_t<1><<<blocks, 256, 0, fast_ops_stream()>>>(x, dy, dx, pref_buf, outer, dim_size, inner);
+    else if (dtype_id == 2) k_cumprod_bwd_t<2><<<blocks, 256, 0, fast_ops_stream()>>>(x, dy, dx, pref_buf, outer, dim_size, inner);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -2443,11 +2443,11 @@ static void mt_norm(
     int total_partials = 0;
     mt_dispatch(ptrs, numels, dtype_ids, count, [&](const auto& launch, int blocks) {
         int grid = std::min(blocks, kMtChunkCap);
-        k_mt_norm_partial<T, Max><<<grid, kMtThreads, 0, cudaStreamPerThread>>>(
+        k_mt_norm_partial<T, Max><<<grid, kMtThreads, 0, fast_ops_stream()>>>(
             launch, l1, scratch_partials + total_partials);
         total_partials += grid;
     });
-    k_mt_norm_finalize<T, Max><<<1, 256, 0, cudaStreamPerThread>>>(
+    k_mt_norm_finalize<T, Max><<<1, 256, 0, fast_ops_stream()>>>(
         scratch_partials, total_partials, out, take_sqrt);
 }
 
@@ -2470,7 +2470,7 @@ void cuda_fast_multi_tensor_norm(
 }
 
 // Independent DLPack imports can overlap even with distinct base pointers.
-// Only destinations within one launch can race on cudaStreamPerThread.
+// Only destinations within one launch can race on fast_ops_stream().
 template <int Capacity>
 static bool mt_clip_overlaps(const MultiTensorLaunch<void*, Capacity>& launch) {
     if (launch.count < 2) return false;
@@ -2494,7 +2494,7 @@ void cuda_fast_multi_tensor_clip_scale(
 ) {
     auto scale = [&](const auto& launch, int blocks) {
         int grid = std::min(blocks, 65535);
-        k_mt_clip_scale<<<grid, kMtThreads, 0, cudaStreamPerThread>>>(
+        k_mt_clip_scale<<<grid, kMtThreads, 0, fast_ops_stream()>>>(
             launch, total_norm_ptr, norm_dtype_id, max_norm, eps);
     };
     mt_dispatch(ptrs, numels, dtype_ids, count, [&](const auto& launch, int blocks) {
@@ -2759,11 +2759,11 @@ void cuda_fast_fused_adamw(
         if (!launch.count) return;
         launch.first_block[launch.count] = blocks;
         if (dtype_id == 0) {
-            k_fast_adamw_f32<<<blocks, kAdamwThreads, 0, cudaStreamPerThread>>>(launch, scalars);
+            k_fast_adamw_f32<<<blocks, kAdamwThreads, 0, fast_ops_stream()>>>(launch, scalars);
         } else if (dtype_id == 1) {
-            k_fast_adamw_16f<false><<<blocks, kAdamwThreads, 0, cudaStreamPerThread>>>(launch, scalars);
+            k_fast_adamw_16f<false><<<blocks, kAdamwThreads, 0, fast_ops_stream()>>>(launch, scalars);
         } else {
-            k_fast_adamw_16f<true><<<blocks, kAdamwThreads, 0, cudaStreamPerThread>>>(launch, scalars);
+            k_fast_adamw_16f<true><<<blocks, kAdamwThreads, 0, fast_ops_stream()>>>(launch, scalars);
         }
         launch.count = 0;
         blocks = 0;

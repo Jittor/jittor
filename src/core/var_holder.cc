@@ -1149,6 +1149,11 @@ bool VarHolder::try_fill_bool_cuda(bool value) {
 
     // A self-copy preserves prior readers, materializes the destination and
     // records one mutation. It never copies bytes or rebinds the storage.
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (byte_fill_backend == BackendId::Cuda) {
+        cuda_assert_primary_context(var->device_id);
+    }
+#endif
     copy_into(this, false);
     fill_device_bytes(var, int(value), "fill_bool");
     return true;
@@ -1181,6 +1186,11 @@ bool VarHolder::try_fill_zero_cuda() {
 
     // A self-copy preserves prior readers, materializes the destination and
     // records one mutation; the zero memset is stream-ordered with no sync_all.
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (byte_fill_backend == BackendId::Cuda) {
+        cuda_assert_primary_context(var->device_id);
+    }
+#endif
     copy_into(this, false);
     fill_device_bytes(var, 0, "fill_zero");
     return true;
@@ -1213,6 +1223,15 @@ void VarHolder::copy_into_impl(VarHolder* src, bool sync_src,
            "bytes; this one has never been executed";
     validate_logical_copy_alias(this, src);
     auto plan = validate_storage_copy(var, src->var);
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (accelerator_backend_id() == BackendId::Cuda) {
+        if (var->allocator && var->allocator->is_cuda()) {
+            cuda_assert_primary_context(var->device_id < 0 ? 0 : var->device_id);
+        } else if (src->var->allocator && src->var->allocator->is_cuda()) {
+            cuda_assert_primary_context(src->var->device_id < 0 ? 0 : src->var->device_id);
+        }
+    }
+#endif
     record_inplace_write_impl(logical_versions);
     if (plan == StorageCopy::NoOp) return;
     // A strided source -- a channels-last activation read as NCHW, a

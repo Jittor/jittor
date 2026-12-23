@@ -21,9 +21,15 @@
 namespace jittor {
 
 EXTERN_LIB cublasHandle_t cublas_handle;
-cublasHandle_t cublas_bind_stream();
+// Bind and return the active primary-context cuBLAS handle for the current
+// compute stream (PTDS, owned user stream, or bounded external-stream handle).
+// Fails closed via `cuda_assert_primary_context` if called in a secondary CUcontext.
+EXTERN_LIB cublasHandle_t cublas_bind_stream();
+
 // @pyjt(cublas_stream_bind_count)
 uint64 cublas_stream_bind_count(int device);
+// @pyjt(cublas_cached_handle_count)
+uint64 cublas_cached_handle_count();
 
 // Destroys cublas_handle, reporting a failure instead of raising. Idempotent.
 void cublas_shutdown();

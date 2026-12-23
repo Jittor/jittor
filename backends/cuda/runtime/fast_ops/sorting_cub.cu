@@ -128,13 +128,13 @@ static void launch_radix_select_sized(
 ) {
     int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
     if (w <= 256) {
-        k_radix_select_lastdim<DTYPE, LARGEST, MODE, 64, 4><<<blocks, 64, 0, cudaStreamPerThread>>>(x, val_out, idx_out, rows, w, ki);
+        k_radix_select_lastdim<DTYPE, LARGEST, MODE, 64, 4><<<blocks, 64, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, w, ki);
     } else if (w <= 512) {
-        k_radix_select_lastdim<DTYPE, LARGEST, MODE, 128, 4><<<blocks, 128, 0, cudaStreamPerThread>>>(x, val_out, idx_out, rows, w, ki);
+        k_radix_select_lastdim<DTYPE, LARGEST, MODE, 128, 4><<<blocks, 128, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, w, ki);
     } else if (w <= 1024) {
-        k_radix_select_lastdim<DTYPE, LARGEST, MODE, 256, 4><<<blocks, 256, 0, cudaStreamPerThread>>>(x, val_out, idx_out, rows, w, ki);
+        k_radix_select_lastdim<DTYPE, LARGEST, MODE, 256, 4><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, w, ki);
     } else {
-        k_radix_select_lastdim<DTYPE, LARGEST, MODE, 256, 8><<<blocks, 256, 0, cudaStreamPerThread>>>(x, val_out, idx_out, rows, w, ki);
+        k_radix_select_lastdim<DTYPE, LARGEST, MODE, 256, 8><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, w, ki);
     }
 }
 
@@ -264,6 +264,8 @@ static int64_t cub_unique_1d_impl(int dev_id, const T* d_in, T* d_out, int64_t n
     if (n <= 0) return 0;
     if (n > 2147483647LL || dev_id < 0 || dev_id >= 16) return -1;
     std::lock_guard<std::mutex> lk(scratch_mutex());
+    cudaStream_t stream = fast_ops_stream(dev_id);
+    ScratchStreamGuard scratch_guard(dev_id, stream);
     auto& sc = device_scratch(dev_id);
     if (!sc.ensure_counts()) return -1;
     int end_bit = static_cast<int>(sizeof(T) * 8);
@@ -273,22 +275,22 @@ static int64_t cub_unique_1d_impl(int dev_id, const T* d_in, T* d_out, int64_t n
             int32_t* d_mm = reinterpret_cast<int32_t*>(sc.d_range);
             h_mm[0] = 2147483647;
             h_mm[1] = -2147483647 - 1;
-            checkCudaErrors(cudaMemcpyAsync(d_mm, h_mm, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, cudaStreamPerThread));
+            checkCudaErrors(cudaMemcpyAsync(d_mm, h_mm, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
             int rblocks = static_cast<int>(std::min<int64_t>(grid_blocks(n, 256), 128));
-            k_i32_minmax<<<rblocks, 256, 0, cudaStreamPerThread>>>(d_in, n, d_mm);
-            checkCudaErrors(cudaMemcpyAsync(h_mm, d_mm, 2 * sizeof(int32_t), cudaMemcpyDeviceToHost, cudaStreamPerThread));
-            checkCudaErrors(cudaStreamSynchronize(cudaStreamPerThread));
+            k_i32_minmax<<<rblocks, 256, 0, stream>>>(d_in, n, d_mm);
+            checkCudaErrors(cudaMemcpyAsync(h_mm, d_mm, 2 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            checkCudaErrors(cudaStreamSynchronize(stream));
             int64_t span = static_cast<int64_t>(h_mm[1]) - static_cast<int64_t>(h_mm[0]) + 1LL;
             if (span >= 1 && span <= 32768) {
                 int n_words = static_cast<int>((span + 31) >> 5);
                 void* base = sc.ensure_buf(static_cast<size_t>(n_words) * sizeof(uint32_t));
                 if (base) {
                     uint32_t* bits = static_cast<uint32_t*>(base);
-                    checkCudaErrors(cudaMemsetAsync(bits, 0, static_cast<size_t>(n_words) * sizeof(uint32_t), cudaStreamPerThread));
-                    k_unique_i32_mark<<<rblocks, 256, 0, cudaStreamPerThread>>>(d_in, n, h_mm[0], bits);
-                    k_unique_i32_compact<<<1, 1024, 0, cudaStreamPerThread>>>(bits, n_words, h_mm[0], d_out, sc.d_count);
-                    checkCudaErrors(cudaMemcpyAsync(sc.h_count, sc.d_count, sizeof(int), cudaMemcpyDeviceToHost, cudaStreamPerThread));
-                    checkCudaErrors(cudaStreamSynchronize(cudaStreamPerThread));
+                    checkCudaErrors(cudaMemsetAsync(bits, 0, static_cast<size_t>(n_words) * sizeof(uint32_t), stream));
+                    k_unique_i32_mark<<<rblocks, 256, 0, stream>>>(d_in, n, h_mm[0], bits);
+                    k_unique_i32_compact<<<1, 1024, 0, stream>>>(bits, n_words, h_mm[0], d_out, sc.d_count);
+                    checkCudaErrors(cudaMemcpyAsync(sc.h_count, sc.d_count, sizeof(int), cudaMemcpyDeviceToHost, stream));
+                    checkCudaErrors(cudaStreamSynchronize(stream));
                     return static_cast<int64_t>(*sc.h_count);
                 }
             } else if (h_mm[0] >= 0) {
@@ -302,11 +304,11 @@ static int64_t cub_unique_1d_impl(int dev_id, const T* d_in, T* d_out, int64_t n
     }
     if constexpr (std::is_same<T, int64_t>::value) {
         if (n >= 4096) {
-            checkCudaErrors(cudaMemsetAsync(sc.d_range, 0, 2 * sizeof(unsigned long long), cudaStreamPerThread));
+            checkCudaErrors(cudaMemsetAsync(sc.d_range, 0, 2 * sizeof(unsigned long long), stream));
             int rblocks = static_cast<int>(std::min<int64_t>(grid_blocks(n, 256), 128));
-            k_i64_or_bits<<<rblocks, 256, 0, cudaStreamPerThread>>>(d_in, n, sc.d_range);
-            checkCudaErrors(cudaMemcpyAsync(sc.h_range, sc.d_range, 2 * sizeof(unsigned long long), cudaMemcpyDeviceToHost, cudaStreamPerThread));
-            checkCudaErrors(cudaStreamSynchronize(cudaStreamPerThread));
+            k_i64_or_bits<<<rblocks, 256, 0, stream>>>(d_in, n, sc.d_range);
+            checkCudaErrors(cudaMemcpyAsync(sc.h_range, sc.d_range, 2 * sizeof(unsigned long long), cudaMemcpyDeviceToHost, stream));
+            checkCudaErrors(cudaStreamSynchronize(stream));
             if (sc.h_range[1] == 0ULL) {
                 unsigned long long ov = sc.h_range[0];
                 int bits = (ov == 0ULL) ? 1 : (64 - __builtin_clzll(ov));
@@ -319,9 +321,9 @@ static int64_t cub_unique_1d_impl(int dev_id, const T* d_in, T* d_out, int64_t n
     size_t t1 = 0, t2 = 0;
     int ni = static_cast<int>(n);
     checkCudaErrors(cub::DeviceRadixSort::SortKeys(
-        nullptr, t1, d_in, d_out, ni, 0, end_bit, cudaStreamPerThread));
+        nullptr, t1, d_in, d_out, ni, 0, end_bit, stream));
     checkCudaErrors(cub::DeviceSelect::Unique(
-        nullptr, t2, d_out, d_out, sc.d_count, ni, cudaStreamPerThread));
+        nullptr, t2, d_out, d_out, sc.d_count, ni, stream));
     size_t sorted_bytes = align256(static_cast<size_t>(n) * sizeof(T));
     size_t temp_bytes = std::max(t1, t2);
     void* base = sc.ensure_buf(sorted_bytes + temp_bytes);
@@ -329,11 +331,11 @@ static int64_t cub_unique_1d_impl(int dev_id, const T* d_in, T* d_out, int64_t n
     T* d_sorted = static_cast<T*>(base);
     void* d_temp = static_cast<uint8_t*>(base) + sorted_bytes;
     checkCudaErrors(cub::DeviceRadixSort::SortKeys(
-        d_temp, t1, d_in, d_sorted, ni, 0, end_bit, cudaStreamPerThread));
+        d_temp, t1, d_in, d_sorted, ni, 0, end_bit, stream));
     checkCudaErrors(cub::DeviceSelect::Unique(
-        d_temp, t2, d_sorted, d_out, sc.d_count, ni, cudaStreamPerThread));
-    checkCudaErrors(cudaMemcpyAsync(sc.h_count, sc.d_count, sizeof(int), cudaMemcpyDeviceToHost, cudaStreamPerThread));
-    checkCudaErrors(cudaStreamSynchronize(cudaStreamPerThread));
+        d_temp, t2, d_sorted, d_out, sc.d_count, ni, stream));
+    checkCudaErrors(cudaMemcpyAsync(sc.h_count, sc.d_count, sizeof(int), cudaMemcpyDeviceToHost, stream));
+    checkCudaErrors(cudaStreamSynchronize(stream));
     return static_cast<int64_t>(*sc.h_count);
 }
 
@@ -386,18 +388,20 @@ static int64_t cub_masked_select_typed(
     if (n <= 0) return 0;
     if (n > 2147483647LL || dev_id < 0 || dev_id >= 16) return -1;
     std::lock_guard<std::mutex> lk(scratch_mutex());
+    cudaStream_t stream = fast_ops_stream(dev_id);
+    ScratchStreamGuard scratch_guard(dev_id, stream);
     auto& sc = device_scratch(dev_id);
     if (!sc.ensure_counts()) return -1;
     int ni = static_cast<int>(n);
     size_t temp_bytes = 0;
     checkCudaErrors(cub::DeviceSelect::Flagged(
-        nullptr, temp_bytes, x, mask, out_buf, sc.d_count, ni, cudaStreamPerThread));
+        nullptr, temp_bytes, x, mask, out_buf, sc.d_count, ni, stream));
     void* d_temp = sc.ensure_buf(temp_bytes > 0 ? temp_bytes : 256);
     if (!d_temp) return -1;
     checkCudaErrors(cub::DeviceSelect::Flagged(
-        d_temp, temp_bytes, x, mask, out_buf, sc.d_count, ni, cudaStreamPerThread));
-    checkCudaErrors(cudaMemcpyAsync(sc.h_count, sc.d_count, sizeof(int), cudaMemcpyDeviceToHost, cudaStreamPerThread));
-    checkCudaErrors(cudaStreamSynchronize(cudaStreamPerThread));
+        d_temp, temp_bytes, x, mask, out_buf, sc.d_count, ni, stream));
+    checkCudaErrors(cudaMemcpyAsync(sc.h_count, sc.d_count, sizeof(int), cudaMemcpyDeviceToHost, stream));
+    checkCudaErrors(cudaStreamSynchronize(stream));
     return static_cast<int64_t>(*sc.h_count);
 }
 
@@ -473,6 +477,8 @@ int64_t cuda_fast_nonzero(
     if (n <= 0) return 0;
     if (ndim <= 0 || ndim > 8 || n > 2147483647LL || dev_id < 0 || dev_id >= 16) return -1;
     std::lock_guard<std::mutex> lk(scratch_mutex());
+    cudaStream_t stream = fast_ops_stream(dev_id);
+    ScratchStreamGuard scratch_guard(dev_id, stream);
     auto& sc = device_scratch(dev_id);
     if (!sc.ensure_counts()) return -1;
     int ni = static_cast<int>(n);
@@ -481,7 +487,7 @@ int64_t cuda_fast_nonzero(
     const uint8_t* dummy_flags = nullptr;
     int64_t* dummy_flat = nullptr;
     checkCudaErrors(cub::DeviceSelect::Flagged(
-        nullptr, temp_bytes, itr, dummy_flags, dummy_flat, sc.d_count, ni, cudaStreamPerThread));
+        nullptr, temp_bytes, itr, dummy_flags, dummy_flat, sc.d_count, ni, stream));
     size_t flags_bytes = (dtype_id == 5) ? 0 : align256(static_cast<size_t>(n));
     size_t flat_bytes = (ndim == 1) ? 0 : align256(static_cast<size_t>(n) * sizeof(int64_t));
     void* base = sc.ensure_buf(flags_bytes + flat_bytes + (temp_bytes > 0 ? temp_bytes : 256));
@@ -494,11 +500,11 @@ int64_t cuda_fast_nonzero(
         uint8_t* wf = cur;
         cur += flags_bytes;
         int blocks = grid_blocks(n);
-        if (dtype_id == 0)      k_make_nz_flags<0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, wf, n);
-        else if (dtype_id == 1) k_make_nz_flags<1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, wf, n);
-        else if (dtype_id == 2) k_make_nz_flags<2><<<blocks, 256, 0, cudaStreamPerThread>>>(x, wf, n);
-        else if (dtype_id == 3) k_make_nz_flags<3><<<blocks, 256, 0, cudaStreamPerThread>>>(x, wf, n);
-        else if (dtype_id == 4) k_make_nz_flags<4><<<blocks, 256, 0, cudaStreamPerThread>>>(x, wf, n);
+        if (dtype_id == 0)      k_make_nz_flags<0><<<blocks, 256, 0, stream>>>(x, wf, n);
+        else if (dtype_id == 1) k_make_nz_flags<1><<<blocks, 256, 0, stream>>>(x, wf, n);
+        else if (dtype_id == 2) k_make_nz_flags<2><<<blocks, 256, 0, stream>>>(x, wf, n);
+        else if (dtype_id == 3) k_make_nz_flags<3><<<blocks, 256, 0, stream>>>(x, wf, n);
+        else if (dtype_id == 4) k_make_nz_flags<4><<<blocks, 256, 0, stream>>>(x, wf, n);
         else return -1;
         flags = wf;
     }
@@ -506,15 +512,15 @@ int64_t cuda_fast_nonzero(
     cur += flat_bytes;
     void* d_temp = cur;
     checkCudaErrors(cub::DeviceSelect::Flagged(
-        d_temp, temp_bytes, itr, flags, flat_dst, sc.d_count, ni, cudaStreamPerThread));
-    checkCudaErrors(cudaMemcpyAsync(sc.h_count, sc.d_count, sizeof(int), cudaMemcpyDeviceToHost, cudaStreamPerThread));
-    checkCudaErrors(cudaStreamSynchronize(cudaStreamPerThread));
+        d_temp, temp_bytes, itr, flags, flat_dst, sc.d_count, ni, stream));
+    checkCudaErrors(cudaMemcpyAsync(sc.h_count, sc.d_count, sizeof(int), cudaMemcpyDeviceToHost, stream));
+    checkCudaErrors(cudaStreamSynchronize(stream));
     int64_t nnz = static_cast<int64_t>(*sc.h_count);
     if (ndim > 1 && nnz > 0) {
         UnravelShape us{};
         us.ndim = ndim;
         for (int d = 0; d < ndim; ++d) us.dims[d] = shape[d];
-        k_unravel_coords<<<grid_blocks(nnz), 256, 0, cudaStreamPerThread>>>(flat_dst, out_coords, nnz, us);
+        k_unravel_coords<<<grid_blocks(nnz), 256, 0, stream>>>(flat_dst, out_coords, nnz, us);
         checkCudaErrors(cudaGetLastError());
     }
     return nnz;
@@ -544,20 +550,20 @@ void cuda_fast_searchsorted(
         int32_t* io = static_cast<int32_t*>(out);
         if (right) {
             switch (dtype_id) {
-                case 0: k_searchsorted_t<0, int32_t, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                case 1: k_searchsorted_t<1, int32_t, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                case 2: k_searchsorted_t<2, int32_t, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                case 3: k_searchsorted_t<3, int32_t, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                case 4: k_searchsorted_t<4, int32_t, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
+                case 0: k_searchsorted_t<0, int32_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
+                case 1: k_searchsorted_t<1, int32_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
+                case 2: k_searchsorted_t<2, int32_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
+                case 3: k_searchsorted_t<3, int32_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
+                case 4: k_searchsorted_t<4, int32_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
                 default: break;
             }
         } else {
             switch (dtype_id) {
-                case 0: k_searchsorted_t<0, int32_t, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                case 1: k_searchsorted_t<1, int32_t, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                case 2: k_searchsorted_t<2, int32_t, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                case 3: k_searchsorted_t<3, int32_t, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                case 4: k_searchsorted_t<4, int32_t, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
+                case 0: k_searchsorted_t<0, int32_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
+                case 1: k_searchsorted_t<1, int32_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
+                case 2: k_searchsorted_t<2, int32_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
+                case 3: k_searchsorted_t<3, int32_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
+                case 4: k_searchsorted_t<4, int32_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
                 default: break;
             }
         }
@@ -565,20 +571,20 @@ void cuda_fast_searchsorted(
         int64_t* io = static_cast<int64_t*>(out);
         if (right) {
             switch (dtype_id) {
-                case 0: k_searchsorted_t<0, int64_t, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                case 1: k_searchsorted_t<1, int64_t, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                case 2: k_searchsorted_t<2, int64_t, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                case 3: k_searchsorted_t<3, int64_t, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                case 4: k_searchsorted_t<4, int64_t, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
+                case 0: k_searchsorted_t<0, int64_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
+                case 1: k_searchsorted_t<1, int64_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
+                case 2: k_searchsorted_t<2, int64_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
+                case 3: k_searchsorted_t<3, int64_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
+                case 4: k_searchsorted_t<4, int64_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
                 default: break;
             }
         } else {
             switch (dtype_id) {
-                case 0: k_searchsorted_t<0, int64_t, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                case 1: k_searchsorted_t<1, int64_t, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                case 2: k_searchsorted_t<2, int64_t, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                case 3: k_searchsorted_t<3, int64_t, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                case 4: k_searchsorted_t<4, int64_t, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
+                case 0: k_searchsorted_t<0, int64_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
+                case 1: k_searchsorted_t<1, int64_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
+                case 2: k_searchsorted_t<2, int64_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
+                case 3: k_searchsorted_t<3, int64_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
+                case 4: k_searchsorted_t<4, int64_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
                 default: break;
             }
         }

@@ -139,9 +139,11 @@ def relu(x, inplace=False):
         >>> nn.relu(a)
         jt.Var([0.        1.1338731 6.128115 ], dtype=float32)
     '''
-    if inplace:
+    is_inplace = bool(inplace)
+    if is_inplace:
         _arg_policy.ignored("jittor.nn.relu", "inplace", inplace,
                             _INPLACE_CONSEQUENCE)
+    inplace = is_inplace
     # A producer (linear, batch norm, etc.) that can fuse ReLU into its own pass
     # advertises an activation offer on its unexecuted output.
     fused = _fused_activation(x, "relu", inplace=inplace)

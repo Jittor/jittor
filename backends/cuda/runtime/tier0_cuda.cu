@@ -14,10 +14,22 @@
 #include <type_traits>
 #include "core/common.h"
 #include "helper_cuda.h"
+#include "runtime/device.h"
 #include "runtime/tier0_ops.h"
+#include "stream_compat.h"
 
 namespace jittor {
 namespace {
+
+// Active compute stream for precompiled Tier-0 kernels: honors any active
+// `torch.cuda.Stream` on the current device (unless graph capture or a PTDS
+// relay is active) with a single TLS check on the default-stream hot path.
+static inline cudaStream_t tier0_stream() {
+    if (!backend_compute_stream_has_active_user_stream())
+        return cudaStreamPerThread;
+    int d = current_device();
+    return cuda_compute_stream(d >= 0 ? d : 0);
+}
 
 __device__ __forceinline__ uint32_t t0_udiv(uint32_t n, uint32_t d, uint32_t recip) {
     uint32_t q = __umulhi(n, recip);
@@ -1406,28 +1418,29 @@ static inline void launch_tier0_binary_vec_typed(T0BinaryOp op, const void* x, c
     using Tr = T0VecTraits<DT>;
     using Elem = typename Tr::Elem;
     constexpr int V = Tr::V;
+    const cudaStream_t stream = tier0_stream();
     if (meta.num >= V && t0_ptr_aligned(z, 16)) {
         const int xm = t0_classify_operand(meta, meta.xstride, meta.xstrided, x, sizeof(Elem), V);
         const int ym = t0_classify_operand(meta, meta.ystride, meta.ystrided, y, sizeof(Elem), V);
         const int32_t vec_num = meta.num / V;
         const int blocks = choose_blocks(vec_num);
         if (xm == 0 && ym == 0) {
-            k_binary_vec_contig<DT><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_binary_vec_contig<DT><<<blocks, 256, 0, stream>>>(
                 op, static_cast<const Elem*>(x), static_cast<const Elem*>(y),
                 static_cast<Elem*>(z), meta.num, vec_num);
             return;
         }
         if (xm == 0 && ym >= 1) {
             if (ym == 1) {
-                k_binary_vec_bcast<DT, 1, false><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                k_binary_vec_bcast<DT, 1, false><<<blocks, 256, 0, stream>>>(
                     op, static_cast<const Elem*>(x), static_cast<const Elem*>(y),
                     static_cast<Elem*>(z), meta, vec_num);
             } else if (ym == 2) {
-                k_binary_vec_bcast<DT, 2, false><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                k_binary_vec_bcast<DT, 2, false><<<blocks, 256, 0, stream>>>(
                     op, static_cast<const Elem*>(x), static_cast<const Elem*>(y),
                     static_cast<Elem*>(z), meta, vec_num);
             } else {
-                k_binary_vec_bcast<DT, 3, false><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                k_binary_vec_bcast<DT, 3, false><<<blocks, 256, 0, stream>>>(
                     op, static_cast<const Elem*>(x), static_cast<const Elem*>(y),
                     static_cast<Elem*>(z), meta, vec_num);
             }
@@ -1435,15 +1448,15 @@ static inline void launch_tier0_binary_vec_typed(T0BinaryOp op, const void* x, c
         }
         if (ym == 0 && xm >= 1) {
             if (xm == 1) {
-                k_binary_vec_bcast<DT, 1, true><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                k_binary_vec_bcast<DT, 1, true><<<blocks, 256, 0, stream>>>(
                     op, static_cast<const Elem*>(y), static_cast<const Elem*>(x),
                     static_cast<Elem*>(z), meta, vec_num);
             } else if (xm == 2) {
-                k_binary_vec_bcast<DT, 2, true><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                k_binary_vec_bcast<DT, 2, true><<<blocks, 256, 0, stream>>>(
                     op, static_cast<const Elem*>(y), static_cast<const Elem*>(x),
                     static_cast<Elem*>(z), meta, vec_num);
             } else {
-                k_binary_vec_bcast<DT, 3, true><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                k_binary_vec_bcast<DT, 3, true><<<blocks, 256, 0, stream>>>(
                     op, static_cast<const Elem*>(y), static_cast<const Elem*>(x),
                     static_cast<Elem*>(z), meta, vec_num);
             }
@@ -1453,13 +1466,13 @@ static inline void launch_tier0_binary_vec_typed(T0BinaryOp op, const void* x, c
     const int blocks = choose_blocks(meta.num);
     if constexpr (DT == T0DType::F32) {
         if (!meta.xstrided && !meta.ystrided) {
-            k_binary_f32_contig<<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_binary_f32_contig<<<blocks, 256, 0, stream>>>(
                 op, static_cast<const float*>(x), static_cast<const float*>(y),
                 static_cast<float*>(z), meta.num);
             return;
         }
     }
-    k_binary_generic<<<blocks, 256, 0, cudaStreamPerThread>>>(op, DT, DT, DT, x, y, z, meta);
+    k_binary_generic<<<blocks, 256, 0, stream>>>(op, DT, DT, DT, x, y, z, meta);
 }
 
 template <T0DType DT>
@@ -1474,7 +1487,7 @@ static inline bool try_launch_tier0_ternary_vec(const void* cond, const void* x,
     const int ym = t0_classify_operand(meta, meta.ystride, meta.ystrided, y, sizeof(Elem), V);
     if (cm < 0 || xm < 0 || ym < 0) return false;
     const int32_t vec_num = meta.num / V;
-    k_ternary_vec<DT><<<choose_blocks(vec_num), 256, 0, cudaStreamPerThread>>>(
+    k_ternary_vec<DT><<<choose_blocks(vec_num), 256, 0, tier0_stream()>>>(
         static_cast<const uint8_t*>(cond), static_cast<const Elem*>(x),
         static_cast<const Elem*>(y), static_cast<Elem*>(z), meta, vec_num,
         static_cast<uint8_t>(cm), static_cast<uint8_t>(xm), static_cast<uint8_t>(ym));
@@ -1494,12 +1507,13 @@ static inline bool try_launch_tier0_broadcast_vec(const void* x, void* z, const 
     if (xm < 1) return false;
     const int32_t vec_num = meta.num / V;
     const int blocks = choose_blocks(vec_num);
+    const cudaStream_t stream = tier0_stream();
     if (xm == 1) {
-        k_broadcast_vec16<DSIZE, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, z, meta, vec_num);
+        k_broadcast_vec16<DSIZE, 1><<<blocks, 256, 0, stream>>>(x, z, meta, vec_num);
     } else if (xm == 2) {
-        k_broadcast_vec16<DSIZE, 2><<<blocks, 256, 0, cudaStreamPerThread>>>(x, z, meta, vec_num);
+        k_broadcast_vec16<DSIZE, 2><<<blocks, 256, 0, stream>>>(x, z, meta, vec_num);
     } else {
-        k_broadcast_vec16<DSIZE, 3><<<blocks, 256, 0, cudaStreamPerThread>>>(x, z, meta, vec_num);
+        k_broadcast_vec16<DSIZE, 3><<<blocks, 256, 0, stream>>>(x, z, meta, vec_num);
     }
     return true;
 }
@@ -1508,30 +1522,32 @@ static inline bool try_launch_tier0_broadcast_vec(const void* x, void* z, const 
 
 void cuda_tier0_fill_scalar(void* dst, int dsize, uint64_t raw_bytes, int32_t count) {
     if (count <= 0) return;
+    const cudaStream_t stream = tier0_stream();
     if ((dsize == 1 || dsize == 2 || dsize == 4 || dsize == 8) && t0_ptr_aligned(dst, 16)) {
         const int elems_per_vec = 16 / dsize;
         if (count >= elems_per_vec) {
             const int32_t vec_num = count / elems_per_vec;
-            k_fill_scalar_vec16<<<choose_blocks(vec_num), 256, 0, cudaStreamPerThread>>>(
+            k_fill_scalar_vec16<<<choose_blocks(vec_num), 256, 0, stream>>>(
                 dst, dsize, raw_bytes, count, vec_num);
             checkCudaErrors(cudaGetLastError());
             return;
         }
     }
-    k_fill_scalar<<<choose_blocks(count), 256, 0, cudaStreamPerThread>>>(dst, dsize, raw_bytes, count);
+    k_fill_scalar<<<choose_blocks(count), 256, 0, stream>>>(dst, dsize, raw_bytes, count);
     checkCudaErrors(cudaGetLastError());
 }
 
 void cuda_tier0_unary(T0UnaryOp op, T0DType tx, T0DType ty,
                       const void* x, void* y, const T0ShapeMeta& meta) {
     if (meta.num <= 0) return;
+    const cudaStream_t stream = tier0_stream();
     if (!meta.xstrided && tx == ty &&
         op != T0UnaryOp::LogicalNot && op != T0UnaryOp::BitwiseNot) {
         if (tx == T0DType::F32) {
             const int32_t vec_num = (meta.num >= 4 && t0_ptr_aligned(x, 16) && t0_ptr_aligned(y, 16))
                 ? (meta.num / 4) : 0;
             const int blocks = choose_blocks(vec_num > 0 ? vec_num : meta.num);
-            k_unary_vec<T0DType::F32><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_unary_vec<T0DType::F32><<<blocks, 256, 0, stream>>>(
                 op, static_cast<const float*>(x), static_cast<float*>(y), meta.num, vec_num);
             checkCudaErrors(cudaGetLastError());
             return;
@@ -1540,7 +1556,7 @@ void cuda_tier0_unary(T0UnaryOp op, T0DType tx, T0DType ty,
             const int32_t vec_num = (meta.num >= 8 && t0_ptr_aligned(x, 16) && t0_ptr_aligned(y, 16))
                 ? (meta.num / 8) : 0;
             const int blocks = choose_blocks(vec_num > 0 ? vec_num : meta.num);
-            k_unary_vec<T0DType::F16><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_unary_vec<T0DType::F16><<<blocks, 256, 0, stream>>>(
                 op, static_cast<const __half*>(x), static_cast<__half*>(y), meta.num, vec_num);
             checkCudaErrors(cudaGetLastError());
             return;
@@ -1549,13 +1565,13 @@ void cuda_tier0_unary(T0UnaryOp op, T0DType tx, T0DType ty,
             const int32_t vec_num = (meta.num >= 8 && t0_ptr_aligned(x, 16) && t0_ptr_aligned(y, 16))
                 ? (meta.num / 8) : 0;
             const int blocks = choose_blocks(vec_num > 0 ? vec_num : meta.num);
-            k_unary_vec<T0DType::BF16><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_unary_vec<T0DType::BF16><<<blocks, 256, 0, stream>>>(
                 op, static_cast<const __nv_bfloat16*>(x), static_cast<__nv_bfloat16*>(y), meta.num, vec_num);
             checkCudaErrors(cudaGetLastError());
             return;
         }
     }
-    k_unary_generic<<<choose_blocks(meta.num), 256, 0, cudaStreamPerThread>>>(op, tx, ty, x, y, meta);
+    k_unary_generic<<<choose_blocks(meta.num), 256, 0, stream>>>(op, tx, ty, x, y, meta);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1579,7 +1595,7 @@ void cuda_tier0_binary(T0BinaryOp op, T0DType tx, T0DType ty, T0DType tz,
             return;
         }
     }
-    k_binary_generic<<<choose_blocks(meta.num), 256, 0, cudaStreamPerThread>>>(op, tx, ty, tz, x, y, z, meta);
+    k_binary_generic<<<choose_blocks(meta.num), 256, 0, tier0_stream()>>>(op, tx, ty, tz, x, y, z, meta);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1601,7 +1617,7 @@ void cuda_tier0_ternary(T0DType tc, T0DType tx, T0DType ty, T0DType tz,
             return;
         }
     }
-    k_ternary_generic<<<choose_blocks(meta.num), 256, 0, cudaStreamPerThread>>>(
+    k_ternary_generic<<<choose_blocks(meta.num), 256, 0, tier0_stream()>>>(
         tc, tx, ty, tz, cond, x, y, z, meta);
     checkCudaErrors(cudaGetLastError());
 }
@@ -1631,7 +1647,7 @@ void cuda_tier0_broadcast(T0DType tx, const void* x, void* z, const T0ShapeMeta&
             break;
     }
     if (!launched) {
-        k_broadcast_generic<<<choose_blocks(meta.num), 256, 0, cudaStreamPerThread>>>(tx, x, z, meta);
+        k_broadcast_generic<<<choose_blocks(meta.num), 256, 0, tier0_stream()>>>(tx, x, z, meta);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -1639,6 +1655,7 @@ void cuda_tier0_broadcast(T0DType tx, const void* x, void* z, const T0ShapeMeta&
 void cuda_tier0_reduce(T0ReduceOp op, T0DType tx, T0DType ty,
                        const void* x, void* y, const T0ReduceMeta& meta) {
     if (meta.out_num <= 0) return;
+    const cudaStream_t stream = tier0_stream();
     const bool is_f32_arith = (tx == T0DType::F32 && ty == T0DType::F32 &&
         (op == T0ReduceOp::Add || op == T0ReduceOp::Mean ||
          op == T0ReduceOp::Multiply || op == T0ReduceOp::Maximum ||
@@ -1649,31 +1666,31 @@ void cuda_tier0_reduce(T0ReduceOp op, T0DType tx, T0DType ty,
     if (meta.red_num >= 16 || meta.out_num < 1024) {
         int blocks = std::min<int>(meta.out_num, 65535);
         if (is_f32_arith) {
-            k_reduce_block_f32<<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_reduce_block_f32<<<blocks, 256, 0, stream>>>(
                 op, static_cast<const float*>(x), static_cast<float*>(y), meta);
         } else if (is_half_warp_arith) {
             if (tx == T0DType::BF16) {
                 if (op == T0ReduceOp::Add || op == T0ReduceOp::Mean) {
-                    k_reduce_block_half<true, double><<<blocks, 256, 0, cudaStreamPerThread>>>(op, x, y, meta);
+                    k_reduce_block_half<true, double><<<blocks, 256, 0, stream>>>(op, x, y, meta);
                 } else {
-                    k_reduce_block_half<true, float><<<blocks, 256, 0, cudaStreamPerThread>>>(op, x, y, meta);
+                    k_reduce_block_half<true, float><<<blocks, 256, 0, stream>>>(op, x, y, meta);
                 }
             } else {
                 if (op == T0ReduceOp::Add || op == T0ReduceOp::Mean) {
-                    k_reduce_block_half<false, double><<<blocks, 256, 0, cudaStreamPerThread>>>(op, x, y, meta);
+                    k_reduce_block_half<false, double><<<blocks, 256, 0, stream>>>(op, x, y, meta);
                 } else {
-                    k_reduce_block_half<false, float><<<blocks, 256, 0, cudaStreamPerThread>>>(op, x, y, meta);
+                    k_reduce_block_half<false, float><<<blocks, 256, 0, stream>>>(op, x, y, meta);
                 }
             }
         } else {
-            k_reduce_block<<<blocks, 256, 0, cudaStreamPerThread>>>(op, tx, ty, x, y, meta);
+            k_reduce_block<<<blocks, 256, 0, stream>>>(op, tx, ty, x, y, meta);
         }
     } else {
         if (is_f32_arith) {
-            k_reduce_thread_f32<<<choose_blocks(meta.out_num), 256, 0, cudaStreamPerThread>>>(
+            k_reduce_thread_f32<<<choose_blocks(meta.out_num), 256, 0, stream>>>(
                 op, static_cast<const float*>(x), static_cast<float*>(y), meta);
         } else {
-            k_reduce_thread<<<choose_blocks(meta.out_num), 256, 0, cudaStreamPerThread>>>(op, tx, ty, x, y, meta);
+            k_reduce_thread<<<choose_blocks(meta.out_num), 256, 0, stream>>>(op, tx, ty, x, y, meta);
         }
     }
     checkCudaErrors(cudaGetLastError());

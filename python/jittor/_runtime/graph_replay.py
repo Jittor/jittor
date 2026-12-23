@@ -134,6 +134,10 @@ _TRY_FAST_GRAPH_REPLAY = getattr(_core, "_try_fast_graph_replay", None)
 _FLUSH_PENDING_NON_KEPT = getattr(_core, "_flush_pending_non_kept", None)
 #: Monotonic node-id counter for identifying capture-local intermediates.
 _TOTAL_NODE_ID = getattr(_core, "_total_node_id", None)
+#: Event-fenced PTDS relay for executing CUDA graph replay transactions atomically.
+_CUDA_USER_STREAM_GET_CURRENT = getattr(_core, "_cuda_user_stream_get_current", None)
+_CUDA_LEGACY_PTDS_ENTER = getattr(_core, "_cuda_legacy_ptds_enter", None)
+_CUDA_LEGACY_PTDS_LEAVE = getattr(_core, "_cuda_legacy_ptds_leave", None)
 
 
 #: Ops whose output depends on more than their inputs. A captured graph
@@ -1478,10 +1482,21 @@ class GraphReplay:
         # rewritten; the host is otherwise free to run ahead of the device.
         if self._cuda_graph and cap.host_inputs:
             _core.graph_wait()
-        # Always, not "unless it is the same Var": the copy is what the graph
-        # re-executes for, and the capture reads buffers no caller holds.
-        for captured, given in zip(cap.inputs, _input_vars((args, kwargs or {}), [])):
-            captured._copy_into(given)
+        given_list = _input_vars((args, kwargs or {}), [])
+        # When replaying a CUDA graph while a non-default user stream is active,
+        # materialize pending inputs and allocate fresh output buffers on the
+        # active user stream first, then wrap the entire replay transaction
+        # (input copies + graph launch + output copies) inside one PTDS relay.
+        ptds_dev = -1
+        ptds_entered = False
+        if (self._cuda_graph and _CUDA_USER_STREAM_GET_CURRENT is not None
+                and _CUDA_LEGACY_PTDS_ENTER is not None):
+            cur_dev = int(jt.current_device())
+            if cur_dev >= 0 and _CUDA_USER_STREAM_GET_CURRENT(cur_dev):
+                pending_in = [g for g in given_list if not g.is_finished]
+                if pending_in:
+                    jt.sync(pending_in, False, False)
+                ptds_dev = cur_dev
 
         # Fresh Vars, so the answer is the caller's to keep. Allocating them
         # per call is free as long as they are not waited on: `_empty_like`
@@ -1514,44 +1529,55 @@ class GraphReplay:
         outs = [_empty_like(o) for o in cap.outputs]
         self._pending_out_bytes += cap.output_bytes
 
-        # A recorded device graph re-issues the whole step with one call. The
-        # input copies above are on the same stream, so they are ordered ahead
-        # of it without a wait.
-        recorded = False
-        if self._cuda_graph and self._recording_still_valid():
-            if self._graph_has_host_prefix:
-                recorded = _core.graph_launch_host_prefix(self._cuda_graph)
-                if not recorded:
-                    # The CPU prefix has already run, but its device destination
-                    # moved. Destroy the stale photograph before ordinary replay.
-                    self._drop_recording()
-            else:
-                _core.graph_launch(self._cuda_graph)
-                recorded = True
-        if recorded:
-            # `sync_src=False`: the launch already produced the bytes, and
-            # syncing the captured outputs would run the whole graph again
-            # through the executor -- which is exactly what the recording is
-            # there to avoid.
-            for out, src in zip(outs, self._graph_out):
-                out._copy_into(src, False)
-            self.stats["graph"] += 1
-            return _rebuild(cap.template, outs)
-        before = jt.flags.keep_graph
-        rank_before = jt.flags.auto_compile_shapes_rank
-        jt.flags.keep_graph = 2
-        if rank_before > 4:
-            jt.flags.auto_compile_shapes_rank = 4
+        if ptds_dev >= 0:
+            ptds_entered = bool(_CUDA_LEGACY_PTDS_ENTER(ptds_dev))
         try:
-            # Syncing the captured outputs is what re-runs the graph, once
-            # for all of them; the copies build no op, so it does not grow.
-            jt.sync(cap.outputs, False, False)
-            for out, src in zip(outs, cap.outputs):
-                out._copy_into(src, False)
+            # Always, not "unless it is the same Var": the copy is what the graph
+            # re-executes for, and the capture reads buffers no caller holds.
+            for captured, given in zip(cap.inputs, given_list):
+                captured._copy_into(given)
+
+            # A recorded device graph re-issues the whole step with one call. The
+            # input copies above are on the same stream (PTDS), so they are
+            # ordered ahead of it without a host wait.
+            recorded = False
+            if self._cuda_graph and self._recording_still_valid():
+                if self._graph_has_host_prefix:
+                    recorded = _core.graph_launch_host_prefix(self._cuda_graph)
+                    if not recorded:
+                        # The CPU prefix has already run, but its device destination
+                        # moved. Destroy the stale photograph before ordinary replay.
+                        self._drop_recording()
+                else:
+                    _core.graph_launch(self._cuda_graph)
+                    recorded = True
+            if recorded:
+                # `sync_src=False`: the launch already produced the bytes, and
+                # syncing the captured outputs would run the whole graph again
+                # through the executor -- which is exactly what the recording is
+                # there to avoid.
+                for out, src in zip(outs, self._graph_out):
+                    out._copy_into(src, False)
+                self.stats["graph"] += 1
+                return _rebuild(cap.template, outs)
+            before = jt.flags.keep_graph
+            rank_before = jt.flags.auto_compile_shapes_rank
+            jt.flags.keep_graph = 2
+            if rank_before > 4:
+                jt.flags.auto_compile_shapes_rank = 4
+            try:
+                # Syncing the captured outputs is what re-runs the graph, once
+                # for all of them; the copies build no op, so it does not grow.
+                jt.sync(cap.outputs, False, False)
+                for out, src in zip(outs, cap.outputs):
+                    out._copy_into(src, False)
+            finally:
+                jt.flags.auto_compile_shapes_rank = rank_before
+                jt.flags.keep_graph = before
+            return _rebuild(cap.template, outs)
         finally:
-            jt.flags.auto_compile_shapes_rank = rank_before
-            jt.flags.keep_graph = before
-        return _rebuild(cap.template, outs)
+            if ptds_entered:
+                _CUDA_LEGACY_PTDS_LEAVE(ptds_dev)
 
     def _eager(self, args, kwargs):
         self.stats["rebuilt"] += 1
@@ -1937,7 +1963,7 @@ _HOST_STATE_LIMIT = 4096
 
 class _AutoState:
     __slots__ = ("signature", "seen", "replay", "recaptures", "give_up",
-                 "entries", "unstable", "previous", "retain_bytes")
+                 "entries", "unstable", "previous", "retain_bytes", "arg_misses")
 
     def __init__(self):
         self.signature = None
@@ -1951,6 +1977,7 @@ class _AutoState:
         # The signature of the last call that passed objects.
         self.previous = None
         self.retain_bytes = None
+        self.arg_misses = 0
 
 
 def _element_size(dtype):
@@ -2155,6 +2182,8 @@ def auto_replay_for(module, args, kw):
     if "base_model" in attributes and "_peft_config" in attributes:
         return None
     state = attributes.get("_auto_graph_replay")
+    if state is not None and state.give_up:
+        return None
     retain_bytes = flags.auto_graph_replay_retain_bytes
     if (state is not None and not state.give_up and state.retain_bytes == retain_bytes):
         replay = state.replay
@@ -2207,11 +2236,24 @@ def auto_replay_for(module, args, kw):
     # parameter/buffer holders too. A live capture already owns this list, so
     # steady calls need no second traversal of the module tree.
     capture = state.replay._capture if state.replay is not None else None
+    arg_sig = _signature(args, kw)
+    prev_sig = state.signature
+    # When argument signatures change on consecutive calls (e.g. advancing KV
+    # cache position or varying sequence lengths), skip walking the full module
+    # parameter tree until the input signature stabilizes again.
+    if capture is None and prev_sig is not None and arg_sig != prev_sig[0]:
+        state.arg_misses += 1
+        if state.arg_misses >= 2:
+            state.signature = (arg_sig, None)
+            state.seen = 1
+            return None
+    elif prev_sig is not None and arg_sig == prev_sig[0]:
+        state.arg_misses = 0
     bindings_valid = capture is not None and capture.bindings.valid()
     holders = (p for p, _, _ in capture.params) if bindings_valid else _module_vars(module)
-    signature = (_signature(args, kw),
+    signature = (arg_sig,
                  tuple((id(p), p.var_ptr, p._saved_storage_version()) for p in holders))
-    if (capture is not None and not bindings_valid) or signature != state.signature:
+    if (capture is not None and not bindings_valid) or signature != prev_sig:
         state.signature = signature
         state.seen = 1
         if state.replay is not None:

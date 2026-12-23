@@ -765,6 +765,19 @@ PyObject* try_fast_graph_replay(PyObject* capsule, PyObject* args, PyObject* kwa
         }
 
         Allocator* regular_alloc = get_regular_allocator(device, false);
+        // Pre-allocate snapshot output buffers on the caller's active stream
+        // BEFORE entering the PTDS replay relay so returned tensors stay owned
+        // by the caller's stream and any prior reuse on that stream is ordered
+        // ahead of the PTDS output copy by `ptds_relay`'s entry event.
+        for (size_t i = 0; i < n_outs; ++i) {
+            Var* val = state->graph_outs[i]->var;
+            VarPtr snap(val->shape, val->dtype());
+            snap->placement = val->placement;
+            snap->device_id = val->device_id;
+            snap->set_stop_grad();
+            CHECK(snap->alloc(regular_alloc));
+            outputs.push_back(move(snap));
+        }
         {
             struct StreamScope {
                 int dev_index;
@@ -781,6 +794,12 @@ PyObject* try_fast_graph_replay(PyObject* capsule, PyObject* args, PyObject* kwa
                     }
                 }
             } stream_scope(device.index);
+
+            // Execute the entire replay transaction (input copies, CUDA graph
+            // launch on PTDS, and output snapshot copies) atomically on PTDS
+            // inside one event-fenced relay so user streams never race with
+            // PTDS or with shared fixed graph buffers across streams.
+            LegacyPerThreadStreamRelayScope ptds_relay(device.index);
 
             for (size_t i = 0; i < n_inputs; ++i) {
                 state->targets[i]->record_inplace_write();
@@ -803,14 +822,8 @@ PyObject* try_fast_graph_replay(PyObject* capsule, PyObject* args, PyObject* kwa
 
             for (size_t i = 0; i < n_outs; ++i) {
                 Var* val = state->graph_outs[i]->var;
-                VarPtr snap(val->shape, val->dtype());
-                snap->placement = val->placement;
-                snap->device_id = val->device_id;
-                snap->set_stop_grad();
-                CHECK(snap->alloc(regular_alloc));
-                backend_copy(snap->mem_ptr, device, val->mem_ptr, device, val->size, true);
-                snap->finish_pending_liveness();
-                outputs.push_back(move(snap));
+                backend_copy(outputs[i]->mem_ptr, device, val->mem_ptr, device, val->size, true);
+                outputs[i]->finish_pending_liveness();
             }
         }
     }

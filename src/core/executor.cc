@@ -141,14 +141,18 @@ bool step_readout_ready(Node* node) {
 void Executor::auto_flush() {
 #ifdef HAS_ACCELERATOR
     auto& pipeline = runtime_submission_pipeline();
-    if (pipeline.flush_active || !runtime_use_cuda() || pipeline.grad_construction_depth
+    const bool global_cuda = runtime_use_cuda() != 0;
+    const BackendId accel = accelerator_backend_id();
+    if (pipeline.flush_active || accel == BackendId::Cpu
+            || (!global_cuda && !explicit_tensor_placement_made.load(std::memory_order_relaxed))
+            || pipeline.grad_construction_depth
             || pipeline.step_readout_depth)
         return;
     // Inside Optimizer.step() (`node_order != 0`), let `flush_after_step` hand
     // off backward + optimizer updates as one batch instead of splitting them.
     if (is_non_fusing_async_train() && construction_node_order() != 0)
         return;
-    const auto& policy = backend_ops(accelerator_backend_id()).execution;
+    const auto& policy = backend_ops(accel).execution;
     const bool deferrable = deferrable_flush();
     if (!policy.supports_auto_flush && !(policy.async_auto_flush_only && deferrable))
         return;
@@ -156,7 +160,6 @@ void Executor::auto_flush() {
     // build a little more before entering the executor and waiting on it.
     // Bound the extension in operators. Explicit synchronization still submits
     // its roots immediately, and capture keeps its fixed boundaries.
-    const BackendId accel = accelerator_backend_id();
     const int64 inflight_limit = is_non_fusing_async_train()
         ? 4LL * std::max(auto_flush_ops, async_flush_ops)
         : 2LL * std::max(auto_flush_ops, async_flush_ops);
@@ -181,6 +184,10 @@ void Executor::auto_flush() {
         // construction, so the kept graph is re-executed while the caller
         // is still building the work that was going to replace it.
         if (var->flag(VarFlags::_kept)) return true;
+        if (!global_cuda
+                && !(var->placement.explicit_backend
+                     && var->placement.device.backend != BackendId::Cpu))
+            return true;
         auto op = var->input();
         if (op && op->flag(OpFlags::_must_stay_pending)) return true;
         // Nor a var an elementwise op is still to compute. Launched now it
@@ -362,7 +369,10 @@ void Executor::flush_after_step(vector<Var*> params) {
 void Executor::flush_pending_non_kept() {
 #ifdef HAS_ACCELERATOR
     auto& pipeline = runtime_submission_pipeline();
-    if (pipeline.flush_active || !runtime_use_cuda() || pipeline.grad_construction_depth
+    const bool global_cuda = runtime_use_cuda() != 0;
+    if (pipeline.flush_active || accelerator_backend_id() == BackendId::Cpu
+            || (!global_cuda && !explicit_tensor_placement_made.load(std::memory_order_relaxed))
+            || pipeline.grad_construction_depth
             || pipeline.step_readout_depth || keep_graph || graph_capture_active())
         return;
     vector<Var*> vars;
@@ -373,6 +383,10 @@ void Executor::flush_pending_non_kept() {
         if (var->_outputs.size()) return true;
         if (var->flag(VarFlags::_execution_failed)) return true;
         if (var->flag(VarFlags::_kept)) return true;
+        if (!global_cuda
+                && !(var->placement.explicit_backend
+                     && var->placement.device.backend != BackendId::Cpu))
+            return true;
         auto op = var->input();
         if (op && op->flag(OpFlags::_must_stay_pending)) return true;
         if (runtime_flag_no_grad()) {

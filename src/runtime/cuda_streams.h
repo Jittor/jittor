@@ -47,10 +47,25 @@ bool cuda_user_stream_wait_stream(int dst_device, uint64 dst_handle, int src_dev
 void cuda_user_stream_set_current(int device, uint64 handle);
 // @pyjt(_cuda_user_stream_get_current)
 uint64 cuda_user_stream_get_current(int device);
+// @pyjt(_cuda_assert_primary_stream)
+void cuda_assert_primary_stream(int device, uint64 stream_handle);
+// @pyjt(_cuda_test_set_primary_ctx_fail_mode)
+void cuda_test_set_primary_ctx_fail_mode(int mode);
+// @pyjt(_cuda_test_primary_ctx_is_cached)
+bool cuda_test_primary_ctx_is_cached(int device);
+// @pyjt(_cuda_user_stream_owned_tag)
+uint64 cuda_user_stream_owned_tag(int device, uint64 stream_handle);
 // Order this thread's native compute stream after `handle` on the GPU without
-// blocking the host (no-op for default stream 0). Used by Tensor.record_stream.
+// blocking the host (no-op for default stream 0).
 // @pyjt(_cuda_compute_stream_wait_user_stream)
 void cuda_compute_stream_wait_user_stream(int device, uint64 handle);
+// Scoped relay onto PTDS for operations (e.g. CUDA graph replay transactions)
+// that must execute atomically on `cudaStreamPerThread` while an active user
+// stream is set on the calling thread.
+// @pyjt(_cuda_legacy_ptds_enter)
+bool backend_legacy_ptds_enter(int device);
+// @pyjt(_cuda_legacy_ptds_leave)
+void backend_legacy_ptds_leave(int device);
 // @pyjt(_cuda_user_event_create)
 uint64 cuda_user_event_create(int device, bool enable_timing);
 // @pyjt(_cuda_user_event_destroy)

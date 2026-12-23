@@ -23,9 +23,22 @@
 #include "helper_cuda.h"
 #include "ops/composite/index_bounds.h"
 #include "runtime/cuda_fast_ops.h"
+#include "runtime/device.h"
+#include "stream_compat.h"
 
 namespace jittor {
 namespace fast_ops_detail {
+
+// Active compute stream for precompiled fast_ops kernels: honors the thread's
+// current torch.cuda.Stream on `dev_id` (or current device) with a single TLS
+// check on the default-stream hot path.
+static inline cudaStream_t fast_ops_stream(int dev_id = -1) {
+    if (!backend_compute_stream_has_active_user_stream()) {
+        return cudaStreamPerThread;
+    }
+    int d = (dev_id >= 0) ? dev_id : current_device();
+    return cuda_compute_stream(d >= 0 ? d : 0);
+}
 
 static inline int grid_blocks(int64_t work, int threads = 256) {
     int64_t b = (work + threads - 1) / threads;
@@ -291,13 +304,40 @@ struct FastOpsScratch {
     int* h_count = nullptr;
     unsigned long long* d_range = nullptr;
     unsigned long long* h_range = nullptr;
+    cudaEvent_t done_event = nullptr;
+    // Unified monotonic stream token from `cuda_active_compute_stream_tag()`:
+    // odd >= 3 for per-thread PTDS, even `gen << 1` for owned user streams,
+    // `~uint64_t(0)` (`kStreamMulti`) for non-owning external streams (which
+    // never skip `cudaStreamWaitEvent`, even across recycled raw handles).
+    uint64_t last_stream_tag = 0;
+    bool has_pending = false;
+    bool needs_device_sync = false;
 
     void* ensure_buf(size_t bytes);
     bool ensure_counts();
+    void wait_for_previous(int dev_id, cudaStream_t cur_stream);
+    void record_done(int dev_id, cudaStream_t cur_stream);
 };
 
 std::mutex& scratch_mutex();
 FastOpsScratch& device_scratch(int dev_id);
+
+// Orders shared per-device scratch across independent CUDA streams (including
+// PTDS <-> user streams) using a lightweight non-blocking event handoff.
+// Must be constructed AFTER acquiring `scratch_mutex()` so `record_done()`
+// executes before the mutex unlocks.
+struct ScratchStreamGuard {
+    int dev_id;
+    cudaStream_t stream;
+    ScratchStreamGuard(int dev, cudaStream_t s) : dev_id(dev), stream(s) {
+        device_scratch(dev_id).wait_for_previous(dev_id, stream);
+    }
+    ~ScratchStreamGuard() {
+        device_scratch(dev_id).record_done(dev_id, stream);
+    }
+    ScratchStreamGuard(const ScratchStreamGuard&) = delete;
+    ScratchStreamGuard& operator=(const ScratchStreamGuard&) = delete;
+};
 
 std::mutex& lib_path_mutex();
 const std::string& registered_lib_path(int kind);

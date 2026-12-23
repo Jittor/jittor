@@ -10,6 +10,16 @@ namespace jittor {
 PyObject* make_plain_data_metadata(PyObject* types);
 // @pyjt(_plain_data_metadata)
 PyObject* plain_data_metadata(PyObject* value);
+// @pyjt(_cuda_record_var_stream)
+void cuda_record_var_stream(VarHolder* holder, uint64 stream_handle);
+// @pyjt(_cuda_fast_slice_write_vec16_count)
+uint64 cuda_fast_slice_write_vec16_count();
+// @pyjt(_cuda_fast_ops_test_scratch_wait_event_count)
+int cuda_fast_ops_test_scratch_wait_event_count_py();
+// @pyjt(_fast_cublas_eager_cached_handle_count)
+uint64 fast_cublas_eager_cached_handle_count();
+// @pyjt(_sfrl_cached_block_owner_tag)
+PyObject* sfrl_cached_block_owner_tag_py(int device, uint64 ptr);
 
 // Native fast paths for the torch frontend's per-tensor accessors: each
 // replaces a Python function on a path every operator of a model takes.
