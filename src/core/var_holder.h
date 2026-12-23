@@ -193,6 +193,17 @@ struct VarHolder {
     // provenance grandparent after `.data` replacement.
     // @pyjt(_storage_view_base_object)
     PyObject* storage_view_base_object();
+    // Recover a live dense owner for a materialized input reached through
+    // _inputs(), whose temporary holder does not own the Python view chain.
+    // @pyjt(_materialized_storage_base)
+    PyObject* materialized_storage_base();
+    // Walk one step up a live differentiable storage-view producer, including
+    // views materialized eagerly while their autograd Op remains attached.
+    // Returns the live Python owner if present, a temporary holder when the
+    // intermediate Python wrapper was dropped, or None if not a hook-free
+    // differentiable storage view.
+    // @pyjt(_grad_storage_view_input)
+    PyObject* grad_storage_view_input();
     // Flat 1-D view starting at allocation byte offset 0 through this var's
     // storage reach (`storage_offset_bytes + storage_span_bytes()`).
     // @pyjt(_storage_flat_view)
@@ -1355,8 +1366,11 @@ void flush_after_step(const vector<VarHolder*>& vh);
 // @pyjt(fetch_sync)
 vector<ArrayArgs> fetch_sync(const vector<VarHolder*>& vh);
 
-// @pyjt(sync_all)
+// Runtime flushes can wait for devices without retrying a failed graph.
 void sync_all(bool device_sync=false);
+
+// @pyjt(sync_all)
+void sync_all_explicit(bool device_sync=false);
 
 /**
  * Submit pending asynchronous fetches and deliver completed callbacks.

@@ -387,6 +387,7 @@ static VarPtr ready_storage_alias_var_impl(Var* original, std::shared_ptr<uint64
     // Share mutation detection, not trainability or the source graph's owner.
     ready->autograd_alias = std::make_shared<AutogradAliasState>();
     ready->autograd_alias->version = move(alias_version);
+    ready->autograd_alias->physical_window = physical_window;
     ready->autograd_alias->creation_version = *ready->autograd_alias->version;
     // Complete only this new inputless leaf. Original nodes remain untouched.
     ready->finish_pending_liveness();
@@ -683,6 +684,7 @@ DataView VarHolder::data() {
                 ReadSnapshot snapshot(var);
                 sync_owned_vars({snapshot.var}, readback_waits_for_devices(), false);
                 snapshot.var->set_flag(VarFlags::_execution_failed, 0);
+                snapshot.var->set_flag(VarFlags::_failure_reported_by_sync_all, 0);
 #ifdef HAS_ACCELERATOR
                 bool cuda_empty_readback = snapshot.var->storage_span_bytes() == 0
                     && snapshot.var->allocator && snapshot.var->allocator->is_cuda()
@@ -1563,6 +1565,53 @@ PyObject* VarHolder::storage_view_base_object() {
     return owner;
 }
 
+// A temporary _input(s) holder can replace and then clear the shortcut
+// even though the original Python tensor is still live.
+static VarHolder* live_python_holder(Var* value) {
+    auto* owner = value->holder;
+    if (owner && owner->var == value && owner->python_owner) return owner;
+    for (auto* candidate : runtime_holder_state().holders())
+        if (candidate->var == value && candidate->python_owner) return candidate;
+    return nullptr;
+}
+
+PyObject* VarHolder::materialized_storage_base() {
+    // The share ring survives removal of a completed view's producer. Only
+    // borrow an existing Python owner. Constructing another holder of a peer
+    // here would overwrite that tensor's holder back-pointer.
+    if (!var->is_finished() || !var->num || var->flag(VarFlags::_execution_failed)
+            || var->flag(VarFlags::_capture_dynamic_input) || var->capture_owners)
+        Py_RETURN_NONE;
+    std::lock_guard<std::mutex> guard(share_ring_mutex());
+    auto version = var->peek_storage_version();
+    if (!version || !var->allocator || !var->mem_ptr || !var->share_next)
+        Py_RETURN_NONE;
+    auto span = var->storage_span_bytes();
+    if (span <= 0) Py_RETURN_NONE;
+    Var* root = nullptr;
+    for (Var* peer = var->share_next; peer != var; peer = peer->share_next) {
+        if (peer->id >= var->id || (root && peer->id >= root->id)
+                || !peer->is_finished() || peer->flag(VarFlags::_execution_failed)
+                || peer->flag(VarFlags::_capture_dynamic_input) || peer->capture_owners
+                || !peer->is_contiguous() || peer->storage_offset_bytes || peer->num <= var->num
+                || peer->dtype() != var->dtype() || peer->device_id != var->device_id
+                || !(peer->placement == var->placement)
+                || peer->allocator != var->allocator || peer->allocation != var->allocation
+                || peer->peek_storage_version() != version || !peer->mem_ptr)
+            continue;
+        // Require the whole dense allocation, including the end of the view.
+        if (peer->size != var->storage_capacity_bytes || span > peer->size
+                || var->storage_offset_bytes > size_t(peer->size - span)
+                || static_cast<char*>(peer->mem_ptr) + var->storage_offset_bytes != var->mem_ptr)
+            continue;
+        root = peer;
+    }
+    auto* holder = root ? live_python_holder(root) : nullptr;
+    if (!holder) Py_RETURN_NONE;
+    Py_INCREF(holder->python_owner);
+    return holder->python_owner;
+}
+
 VarHolder* VarHolder::storage_flat_view() {
     if (!var->is_finished() || (!var->mem_ptr && var->size)) {
         ExecutorEntryScope entry;
@@ -1772,6 +1821,30 @@ static bool shares_physical_storage(Var* value, Var* base) {
     if (async_exec_inflight.load(std::memory_order_acquire) != 0)
         ring_lock.lock();
     return shares_physical_storage_unlocked(value, base);
+}
+
+PyObject* VarHolder::grad_storage_view_input() {
+    observe_alias_history();
+    if (!var || var->grad_hook || var->flag(VarFlags::_execution_failed))
+        Py_RETURN_NONE;
+    Op* op = backward_grad_fn(var);
+    if (!op || !op->is_storage_view()
+            || op->_inputs.size() != 1 || op->_inputs[0].is_control())
+        Py_RETURN_NONE;
+    Var* src = op->_inputs[0].node->var();
+    if (!src || src == var || src->flag(VarFlags::_execution_failed)
+            || src->dtype() != var->dtype())
+        Py_RETURN_NONE;
+    // An orphaned intermediate storage view may have released its own buffer
+    // handle after eager materialization while remaining on the backward graph.
+    if ((!var->is_finished() || (var->mem_ptr && src->mem_ptr))
+            && !shares_physical_storage(var, src))
+        Py_RETURN_NONE;
+    if (auto* holder = live_python_holder(src)) {
+        Py_INCREF(holder->python_owner);
+        return holder->python_owner;
+    }
+    return to_py_object<VarHolder*>(new VarHolder(src));
 }
 
 bool VarHolder::same_step_storage(VarHolder* other) {
@@ -2278,10 +2351,10 @@ void VarHolder::refresh_transpose_views(bool preserve_grad_policy, VarView* only
         bool rebase = state && !state->created_without_grad && state->source
             && (state->recorded_view_history || state->source->requires_grad())
             && state->creation_version != *state->version;
-        bool freeze_edge = rebase && state->recorded_view_history && !get_requires_grad();
         // Rebuilding a view after an unrecorded store is graph bookkeeping,
         // not a new user operation under that store's no-grad scope. Views
         // originally created with recording enabled keep a recorded producer.
+        const bool freeze_edge = rebase && state->recorded_view_history && !get_requires_grad();
         struct RecordingScope {
             bool previous;
             Var* source;
@@ -3257,11 +3330,7 @@ int64 VarHolder::grad_fn_op_id() {
     observe_alias_history();
     Op* op = backward_grad_fn(var);
     if (!op) return -1;
-    // Op::type_id() resolves through get_op_info, which raises for a name that
-    // was never registered. A query behind an attribute read must not raise, so
-    // an unregistered op answers with the id OpInfo reserves for "unresolved".
-    if (!op->registered_op_id && !has_op(op->name())) return 0;
-    return op->type_id();
+    return op->type_id_if_registered();
 }
 
 string VarHolder::grad_fn_name() {
@@ -3285,8 +3354,23 @@ VarHolder* VarHolder::rebind_detached(VarHolder* v) {
     return assign_impl(v, true, true);
 }
 
+// Native views do not need an autograd state of their own. Detach does:
+// it shares the mutation version while keeping an independent gradient edge.
+// A detach may have been taken from a reshape of the owner, not the owner.
+static bool has_native_detach(VarHolder* root) {
+    auto shared_version = [](Var* v) {
+        return v->autograd_alias && v->autograd_alias->version.use_count() > 1;
+    };
+    if (shared_version(root->var)) return true;
+    for (auto* alias = root->views; alias; alias = alias->next)
+        if (alias->physical_storage && shared_version(alias->owner->var)) return true;
+    return false;
+}
+
 VarHolder* VarHolder::assign_impl(VarHolder* v, bool preserve_grad_policy, bool detached) {
-    if (var->is_meta != v->var->is_meta && metadata_write(this, v)) return this;
+    // Detached rebinding replaces the holder without reading either storage.
+    // Ordinary assignments still obey the metadata-only write contract.
+    if (!detached && var->is_meta != v->var->is_meta && metadata_write(this, v)) return this;
     if (!detached && preserve_grad_policy && autograd_policy.preserve_requires_grad_on_assignment) {
         v->set_requires_grad_impl(get_requires_grad());
     }
@@ -3314,6 +3398,56 @@ VarHolder* VarHolder::assign_impl(VarHolder* v, bool preserve_grad_policy, bool 
         replacement.set_stop_grad(false);
     }
     if (!detached) {
+        // Native detach shares storage and the mutation version, but has
+        // no view owner to rebind. A functional setitem can allocate a new
+        // result to protect earlier readers. Commit those bytes to the old
+        // allocation before a subsequent read through either holder.
+        VarHolder* root = view && view->base ? view->base : this;
+        if (!autograd_policy.stop_outputs_when_inputs_stopped
+                && (root->var->autograd_alias || root->views)
+                && (!view || (view->base && view->physical_storage))
+                && !state_capture_active() && !graph_capture_active()) {
+            Op* writer = replacement->input();
+            if (writer && writer->is_op(op_ids::setitem()) && !writer->_inputs.empty()
+                    && writer->inputs().front() == var && has_native_detach(root)) {
+                ExecutorEntryScope entry;
+                PyObjHolder owner;
+                unique_ptr<VarHolder> projected;
+                if (view) {
+                    // A sync can release the GIL and the view's base is weak.
+                    if (root->python_owner) {
+                        Py_INCREF(root->python_owner);
+                        owner.assign(root->python_owner);
+                    }
+                    projected.reset(new VarHolder(
+                        view_assignment_value(root->var, view->steps, replacement.ptr)));
+                }
+                VarHolder* update = projected ? projected.get() : v;
+                root->copy_into_impl(update, true, nullptr, false);
+                if (view && var->autograd_alias && (!root->var->autograd_alias
+                        || var->autograd_alias->version != root->var->autograd_alias->version))
+                    ++*var->autograd_alias->version;
+                // Only the new output needs rebasing. Its producer and
+                // gradient edges stay attached; do not drain unrelated work.
+                Var* result = update->var;
+                Var* storage = root->var;
+                if (result->mem_ptr != storage->mem_ptr) {
+                    CHECK(result->allocator && storage->allocator);
+                    free_var_mem(result);
+                    result->storage_strides = storage->storage_strides;
+                    result->device_id = storage->device_id;
+                    result->placement = storage->placement;
+                    result->set_flag(VarFlags::_host_resident, storage->flag(VarFlags::_host_resident));
+                    result->share_with(storage);
+                    CHECK(result->alloc(storage->allocator));
+                    CHECK(result->mem_ptr == storage->mem_ptr);
+                }
+                VarPtr published(result);
+                projected.reset();
+                root->rebind_view_result(move(published), preserve_grad_policy);
+                return this;
+            }
+        }
         // `assign` is the in-place primitive every `x.foo_()` funnels through, so
         // this is the one place that has to know that an in-place write to a view
         // is a write to the thing it is a view of.
@@ -3658,6 +3792,7 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
         return value;
     };
     Var* allocation = nullptr;
+    bool write_through_window = false;
     {
         std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
         if (async_exec_inflight.load(std::memory_order_acquire) != 0)
@@ -3707,7 +3842,25 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
                 || prod->is_op(op_ids::array());
             if (!fresh_prod) return false;
         } else if (!capturing_step) {
-            if (allocation->share_next || allocation->flag(VarFlags::_kept)) return false;
+            if (allocation->flag(VarFlags::_kept)) return false;
+            if (allocation->share_next) {
+                // A materialized physical window observes this allocation and
+                // both version counters directly. An arbitrary shared tensor
+                // may instead own a pending read or a different version.
+                if (target_backend != BackendId::Cuda || root != this || keep_graph
+                        || !allocation->autograd_alias || !allocation->is_finished())
+                    return false;
+                const auto version = allocation->peek_storage_version();
+                if (!version) return false;
+                for (Var* peer = allocation->share_next; peer != allocation; peer = peer->share_next) {
+                    if (!peer->autograd_alias || !peer->autograd_alias->physical_window
+                            || peer->autograd_alias->version != allocation->autograd_alias->version
+                            || peer->peek_storage_version() != version || peer->flag(VarFlags::_kept)
+                            || !peer->is_finished() || peer->input() || !peer->_outputs.empty())
+                        return false;
+                }
+                write_through_window = true;
+            }
             if (allocation->input() && !allocation->input()->saved_storage_versions.empty())
                 return false;
             for (Op* reader : allocation->outputs())
@@ -3807,7 +3960,7 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
         if (root != this) ensure_autograd_alias();
     }
     auto updated = make_store(root->var, target, source, move(native_indices), axes);
-    if (hip_slice && !capturing_step) {
+    if ((hip_slice && !capturing_step) || write_through_window) {
         // Submit the store while the caller still owns the result. In eager
         // mode callers may discard the target holder immediately and retain
         // only a view that shares its allocation.
@@ -4095,6 +4248,7 @@ ArrayArgs VarHolder::read_array(bool weak_sync) {
         Var* target = snapshot.var;
         sync_owned_vars({target}, readback_waits_for_devices(), weak_sync);
         target->set_flag(VarFlags::_execution_failed, 0);
+        target->set_flag(VarFlags::_failure_reported_by_sync_all, 0);
         result.shape = target->shape;
         result.dtype = target->dtype();
         result.storage_strides = target->storage_strides;
@@ -4194,16 +4348,8 @@ static PyObject* collect_step_readback_guards(Var* var, int64 epoch,
             Py_RETURN_NONE;
         if (value->id <= epoch) {
             if (!value->is_finished() || !value->mem_ptr) Py_RETURN_NONE;
-            auto* owner = value->holder;
-            if (!owner || owner->var != value || !owner->python_owner) {
-                owner = nullptr;
-                for (auto* candidate : runtime_holder_state().holders())
-                    if (candidate->var == value && candidate->python_owner) {
-                        owner = candidate;
-                        break;
-                    }
-                if (!owner) Py_RETURN_NONE;
-            }
+            auto* owner = live_python_holder(value);
+            if (!owner) Py_RETURN_NONE;
             auto version = owner->step_guarded_storage_version();
             Py_INCREF(owner->python_owner);
             PyObjHolder source(owner->python_owner);
@@ -4514,6 +4660,7 @@ ItemData VarHolder::read_item(bool migrate) {
                 // A blocking backend host copy waits for its producer stream.
                 sync_owned_vars({var}, false, false);
                 var->set_flag(VarFlags::_execution_failed, 0);
+                var->set_flag(VarFlags::_failure_reported_by_sync_all, 0);
                 // An element that shares its storage is read where it lies, below.
                 // Moving it to the host moves its whole storage group -- for a view
                 // `x[0:1]`, all of `x` -- and the next kernel to read `x` moved it
@@ -4584,7 +4731,7 @@ bool has_pending_graph() {
         || !fetcher.empty() || !fetcher_to_free.empty();
 }
 
-void sync_all(bool device_sync) {
+static void sync_all_impl(bool device_sync, bool retry_failed) {
     auto& holder_state = runtime_holder_state();
     // Fast path: no pending holders, no active fetchers, not keeping/capturing.
     if (!check_graph && !keep_graph && !graph_capture_active()
@@ -4640,12 +4787,12 @@ void sync_all(bool device_sync) {
         // `keep_graph` is what leaves it pending -- so sweeping it up here
         // only re-runs it, every time anyone asks for everything to complete.
         if (var->flag(VarFlags::_kept)) return true;
-        // A failed root belongs to the caller that asked for it: an explicit
-        // sync still retries and re-raises, but sweeping everything up must
-        // not re-run a batch that already reported its error. Without this,
-        // every `sync_all` after one failure re-raised it from an unrelated
-        // caller (a flag scope's exit flush, then every later test).
-        if (var->flag(VarFlags::_execution_failed)) return true;
+        // An explicit blocking barrier must surface dependencies that
+        // failed during a targeted read. Once a sweep has reported a root,
+        // later sweeps must not blame it on unrelated work.
+        if (var->flag(VarFlags::_execution_failed) &&
+                (!retry_failed || var->flag(VarFlags::_failure_reported_by_sync_all)))
+            return true;
         // Sinks only. Sweeping every holder and forcing weak_sync=false were
         // both tried against MiniMax-H3's uniform-random-byte video: ~70%
         // failure becomes ~17% and ~33% respectively, and ~17% with both. They
@@ -4658,7 +4805,22 @@ void sync_all(bool device_sync) {
     for (auto& v : fetcher)
         vars.push_back(v.ptr);
     graph_check();
-    runtime_executor().run_sync(vars, device_sync); //need sync at last
+    // Callbacks can release holders during run_sync. Keep the submitted
+    // roots alive until the exception handler has recorded the failed ones.
+    VarPtrBatch submitted;
+    submitted.own_all(vars);
+    try {
+        runtime_executor().run_sync(move(vars), device_sync);
+    } catch (...) {
+        for (Var* root : submitted.vars) {
+            if (root->flag(VarFlags::_execution_failed))
+                root->set_flag(VarFlags::_failure_reported_by_sync_all);
+        }
+        throw;
+    }
+    // The failure handler no longer needs these temporary references.
+    // Drop them before progressing callbacks or checking holder liveness.
+    submitted.clear();
     #ifdef HAS_ACCELERATOR
     if (device_sync) {
         // Also wait for any asynchronously submitted explicit accelerator work
@@ -4674,6 +4836,14 @@ void sync_all(bool device_sync) {
     }
     #endif
     graph_check();
+}
+
+void sync_all(bool device_sync) {
+    sync_all_impl(device_sync, false);
+}
+
+void sync_all_explicit(bool device_sync) {
+    sync_all_impl(device_sync, device_sync);
 }
 
 void sync(const vector<VarHolder*>& vh, bool device_sync, bool weak_sync) {

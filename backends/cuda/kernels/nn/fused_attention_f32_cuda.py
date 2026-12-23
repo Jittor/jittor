@@ -3923,9 +3923,10 @@ def _packed_qkv_root_for_training(query, key, value):
         cur = t
         seen = set()
         while not cur._storage_is_contiguous():
-            if id(cur) in seen:
+            vp = int(cur.var_ptr)
+            if vp in seen:
                 return None
-            seen.add(id(cur))
+            seen.add(vp)
             if (cur.is_stop_grad()
                     or getattr(cur, "_jittor_gradient_hooks", None)
                     or getattr(cur, "_backward_hooks", None)
@@ -3933,6 +3934,8 @@ def _packed_qkv_root_for_training(query, key, value):
                     or getattr(cur, "retains_grad", False)):
                 return None
             nxt = cur._view_base_object()
+            if not isinstance(nxt, jt.Var):
+                nxt = cur._grad_storage_view_input()
             if not isinstance(nxt, jt.Var):
                 if cur._producer_name() not in _VIEW_PRODUCERS:
                     return None
@@ -3958,6 +3961,12 @@ def _packed_qkv_root_for_training(query, key, value):
     offsets = [int(t._storage_offset()) - root_off for t in (query, key, value)]
     if offsets != [0, h * d, 2 * h * d]:
         return None
+    if root.is_finished:
+        root_addr = int(root._storage_address)
+        elem_bytes = int(root.dtype.dsize())
+        for t, off in zip((query, key, value), offsets):
+            if t.is_finished and int(t._storage_address) != root_addr + off * elem_bytes:
+                return None
     return root.reshape((b, s, 3, h, d))
 
 

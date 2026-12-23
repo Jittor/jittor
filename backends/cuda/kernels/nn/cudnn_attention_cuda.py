@@ -1562,34 +1562,50 @@ def _fa2_unpacked_backward(query, key, value, out, grad_out, stats, scale, causa
     return dq, dk, dv
 
 
+class _PackedQkvCarrier:
+    """Non-Var carrier holding dense packed QKV storage for `_CudnnAttention`.
+
+    Passing packed storage through a carrier keeps `(orig_query, orig_key,
+    orig_value)` as the three taped differentiable inputs so autograd requests
+    for either the individual Q/K/V views or the packed QKV root stay connected.
+    """
+
+    __slots__ = ("var",)
+
+    def __init__(self, var):
+        self.var = var
+
+
 class _CudnnAttention(jt.Function):
     """Fused attention that saves one float per query row for its backward."""
 
     # The tensors are the physical ones (see `_physical`); every gradient
     # comes back in its tensor's own layout, and the output in the query's.
-    # When `layout & _PACKED_QKV`, `query` is a contiguous `[b, s, 3, h, d]`
-    # packed QKV tensor (`key` and `value` are None). On SM80+ with D=64 and
+    # When `layout & _PACKED_QKV`, either `packed_qkv.var` (with `query`, `key`,
+    # `value` remaining the three differentiable logical views) or `query` is a
+    # contiguous `[b, s, 3, h, d]` packed QKV tensor. On SM80+ with D=64 and
     # no additive bias, cuDNN runs directly on packed QKV in forward and the
     # SM80 tensor-core FA2 backward writes packed dQKV directly (zero unpack/pack).
-    def execute(self, query, key, value, bias, scale, causal, layout):
+    def execute(self, query, key, value, bias, scale, causal, layout, packed_qkv=None):
         self.scale, self.causal, self.layout = scale, causal, layout
+        self._packed_views = packed_qkv is not None
         if layout & _PACKED_QKV:
-            query = _align16_contiguous(query)
-            if (_fa2_packed_bwd_supported(query, bias)
-                    and _supported(query, query, scale, causal, True, bias, _PACKED_QKV)):
-                out, stats = _forward(query, query, query, scale, causal, True, bias, _PACKED_QKV)
-                self.saved = (query, None, None, out, stats, bias, query.shape, query.dtype, True)
+            packed = _align16_contiguous(packed_qkv.var if packed_qkv is not None else query)
+            if (_fa2_packed_bwd_supported(packed, bias)
+                    and _supported(packed, packed, scale, causal, True, bias, _PACKED_QKV)):
+                out, stats = _forward(packed, packed, packed, scale, causal, True, bias, _PACKED_QKV)
+                self.saved = (packed, None, None, out, stats, bias, packed.shape, packed.dtype, True)
                 return out
-            b, s, _, h, d = (int(x) for x in query.shape)
+            b, s, _, h, d = (int(x) for x in packed.shape)
             q, k, v = jt.code(
                 [(b, s, h, d), (b, s, h, d), (b, s, h, d)],
-                [query.dtype, query.dtype, query.dtype],
-                [query],
+                [packed.dtype, packed.dtype, packed.dtype],
+                [packed],
                 cuda_src=_UNPACK_QKV_SRC,
             )
             inner_layout = _Q | _K | _V
             out, stats = _forward(q, k, v, scale, causal, True, bias, inner_layout)
-            self.saved = (q, k, v, out, stats, bias, query.shape, query.dtype, False)
+            self.saved = (q, k, v, out, stats, bias, packed.shape, packed.dtype, False)
             return out
         query = _align16_contiguous(query)
         key = _align16_contiguous(key)
@@ -1604,10 +1620,24 @@ class _CudnnAttention(jt.Function):
         if self.layout & _PACKED_QKV:
             if direct_packed:
                 dqkv = _fa2_packed_backward(query, out, grad_out, stats, self.scale, self.causal)
+                if self._packed_views:
+                    return (
+                        dqkv[:, :, 0, :, :].transpose(0, 2, 1, 3),
+                        dqkv[:, :, 1, :, :].transpose(0, 2, 1, 3),
+                        dqkv[:, :, 2, :, :].transpose(0, 2, 1, 3),
+                        None, None, None, None,
+                    )
                 return dqkv, None, None, None, None, None, None
             dq, dk, dv = _backward(
                 query, key, value, out, grad_out, stats, self.scale, self.causal,
                 _Q | _K | _V, bias)
+            if self._packed_views:
+                return (
+                    dq.transpose(0, 2, 1, 3),
+                    dk.transpose(0, 2, 1, 3),
+                    dv.transpose(0, 2, 1, 3),
+                    None, None, None, None,
+                )
             dqkv = jt.code(qkv_shape, qkv_dtype, [dq, dk, dv], cuda_src=_PACK_DQKV_SRC)
             return dqkv, None, None, None, None, None, None
         if _fa2_unpacked_bwd_supported(query, key, value, bias, self.layout):
@@ -1862,8 +1892,9 @@ def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
                 if packed_train is not None and _supported(
                         query, key, scale, is_causal, True, layout=_Q | _K | _V):
                     return _CudnnAttention.apply(
-                        packed_train, None, None, None, scale, bool(is_causal),
-                        _PACKED_QKV).transpose(0, 2, 1, 3)
+                        orig_query, orig_key, orig_value, None, scale, bool(is_causal),
+                        _PACKED_QKV, packed_qkv=_PackedQkvCarrier(packed_train),
+                    ).transpose(0, 2, 1, 3)
             implementation = _CudnnRoundedAttention if reduced_precision else _CudnnAttention
             return logical(implementation.apply(
                 query, key, value, None, scale, bool(is_causal), layout))
