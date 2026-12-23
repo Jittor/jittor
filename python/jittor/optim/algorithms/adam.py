@@ -102,16 +102,23 @@ def _supports_acl_fused_adamw(active):
 def _acl_fused_adamw_updates(entries, lr, beta1, beta2, weight_decay, eps):
     from jittor.backends.acl.kernels.ops.adamw_op import fused_adamw_acl
 
+    hyper = lr if isinstance(lr, jt.Var) else None
     results = [None] * len(entries)
     buckets = {}
     for index, entry in enumerate(entries):
-        buckets.setdefault((dtype_name(entry[0].dtype), int(entry[4])), []).append(
-            (index,) + entry[:4])
-    for (_, step_value), bucket in buckets.items():
-        # CANN aclnnApplyAdamWV2 treats step as 0-based (increments step ->
-        # step + 1 internally for bias correction), matching
-        # test_native_fused_adamw_bfloat16_two_steps.
-        step = jt.array(float(step_value), dtype="float32").stop_grad()
+        dev_key = _effective_device(entry[0])
+        key = (dev_key, dtype_name(entry[0].dtype), 0 if hyper is not None else int(entry[4]))
+        buckets.setdefault(key, []).append((index,) + entry[:4])
+    for (dev_key, _, step_value), bucket in buckets.items():
+        if hyper is not None:
+            step = hyper if (dev_key < 0 or int(getattr(hyper, "device_id", -1)) == dev_key) else hyper.to_device(dev_key)
+            lr_val = 0.0
+        else:
+            # CANN aclnnApplyAdamWV2 treats step as 0-based (increments step ->
+            # step + 1 internally for bias correction), matching
+            # test_native_fused_adamw_bfloat16_two_steps.
+            step = jt.array(float(step_value), dtype="float32").stop_grad()
+            lr_val = float(lr)
         # Newly initialized moments are broadcast-zero views. The in-place
         # CANN update needs independent dense state; returned states are
         # published back to the optimizer below. Gradients are read-only and
@@ -121,13 +128,16 @@ def _acl_fused_adamw_updates(entries, lr, beta1, beta2, weight_decay, eps):
             [item[2] if item[2]._storage_is_contiguous() else item[2].contiguous() for item in bucket],
             [item[3] if item[3]._storage_is_contiguous() else item[3].contiguous() for item in bucket],
             [item[4] if item[4]._storage_is_contiguous() else item[4].contiguous() for item in bucket],
-            step, lr, beta1, beta2, weight_decay, eps)
+            step, lr_val, beta1, beta2, weight_decay, eps)
         for output_index, item in enumerate(bucket):
             results[item[0]] = tuple(
                 values[output_index] for values in updated)
     return results
 
 
+_acl_fused_adamw_updates.accepts_live_step = True
+_acl_fused_adamw_updates.accepts_live_hyperparameters = True
+_acl_fused_adamw_updates.live_hyperparameter_dtype = "float32"
 _acl_fused_adamw_updates._is_builtin_acl_fused_adamw = True
 register_kernel(
     "optim.adamw_fused",

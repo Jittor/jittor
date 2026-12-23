@@ -586,7 +586,7 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                 single_dev_aligned = False
                 if single_dev_fast:
                     single_dev_aligned = True
-                    if group_decoupled or _dispatch.dispatch_context(first_p).backend in ("cuda", "rocm"):
+                    if group_decoupled or _dispatch.dispatch_context(first_p).backend in ("cuda", "rocm", "acl"):
                         fused_impl = _dispatch.select_kernel("optim.adamw_fused", active)
                         if (fused_impl is not None
                                 and _dispatch.select_kernel is _dispatch._NATIVE_SELECT_OWNER
@@ -616,7 +616,7 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                     if aligned:
                         if len(by_dev) == 1:
                             single_dev_aligned = True
-                            if group_decoupled or _dispatch.dispatch_context(active[0][0]).backend in ("cuda", "rocm"):
+                            if group_decoupled or _dispatch.dispatch_context(active[0][0]).backend in ("cuda", "rocm", "acl"):
                                 fused_impl = _dispatch.select_kernel("optim.adamw_fused", active)
                         elif all(dev >= 0 and _dispatch.dispatch_context(dev_entries[0][0]).backend in ("cuda", "rocm")
                                  for dev, dev_entries in by_dev.items()):

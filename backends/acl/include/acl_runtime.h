@@ -20,6 +20,7 @@ EXTERN_LIB bool acl_op_may_fallback(Op* op);
 // the one being recorded). Kept blocks go when the last graph does.
 EXTERN_LIB int acl_live_graphs();
 EXTERN_LIB void acl_scalar_cache_release_retired();
+EXTERN_LIB void acl_adamw_descs_release_retired() noexcept;
 EXTERN_LIB bool acl_eager_memset_zero(void* ptr, size_t size, int dev_id);
 EXTERN_LIB bool acl_eager_gather(Var* x, int dim, Var* idx, Var* out);
 EXTERN_LIB bool acl_eager_matmul(

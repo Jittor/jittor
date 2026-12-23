@@ -362,6 +362,7 @@ void graph_gone() {
     acl_workspace_release_retired();
     acl_scalar_cache_release_retired();
     acl_foreach_coefficients_release_retired();
+    acl_adamw_descs_release_retired();
 }
 
 bool graph_capture_begin(int device) {

@@ -1916,6 +1916,14 @@ static void fast_grad_ctx_dealloc(PyObject* self_obj) {
     PyObject_Del(self_obj);
 }
 
+static inline void set_runtime_no_grad_with_probe(bool enabled) {
+    runtime_flag_no_grad() = enabled;
+    if (PREDICT_BRANCH_NOT_TAKEN(
+            step_backward_probe_active_count.load(std::memory_order_relaxed) != 0)) {
+        note_step_backward_probe_no_grad_changed(enabled);
+    }
+}
+
 static PyObject* fast_grad_ctx_enter(PyObject* self_obj, PyObject* Py_UNUSED(ignored)) {
     try {
         auto* self = reinterpret_cast<FastGradModeCtx*>(self_obj);
@@ -1950,7 +1958,7 @@ static PyObject* fast_grad_ctx_enter(PyObject* self_obj, PyObject* Py_UNUSED(ign
             else slot.saved_inf_bits &= ~(uint64_t(1) << slot.depth);
             slot.depth += 1;
         }
-        runtime_flag_no_grad() = self->target_no_grad;
+        set_runtime_no_grad_with_probe(self->target_no_grad);
         if (self->mode == 2) {
             tls_inference_mode = self->target_no_grad;
         }
@@ -1973,7 +1981,7 @@ static PyObject* fast_grad_ctx_exit(PyObject* self_obj, PyObject* const* args, P
             if (self->depth > 0) {
                 self->depth -= 1;
                 bool prev = ((self->saved_bits >> self->depth) & 1u) != 0;
-                runtime_flag_no_grad() = prev;
+                set_runtime_no_grad_with_probe(prev);
                 if (self->mode == 2) {
                     bool prev_inf = ((self->saved_inf_bits >> self->depth) & 1u) != 0;
                     tls_inference_mode = prev_inf;
@@ -1986,7 +1994,7 @@ static PyObject* fast_grad_ctx_exit(PyObject* self_obj, PyObject* const* args, P
                     && it->second.depth > 0) {
                 it->second.depth -= 1;
                 bool prev = ((it->second.saved_bits >> it->second.depth) & 1u) != 0;
-                runtime_flag_no_grad() = prev;
+                set_runtime_no_grad_with_probe(prev);
                 if (self->mode == 2) {
                     bool prev_inf = ((it->second.saved_inf_bits >> it->second.depth) & 1u) != 0;
                     tls_inference_mode = prev_inf;
