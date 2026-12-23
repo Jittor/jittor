@@ -1,4 +1,5 @@
 #include "bindings/pyjt/fast/py_fast_internal.h"
+#include "mem/allocator/sfrl_allocator.h"
 #ifdef IS_ROCM
 #include <hip/hip_runtime.h>
 #endif
@@ -305,8 +306,48 @@ PyObject* grad_optional_prepare(VarHolder* loss,
     return PyTuple_Pack(2, result.obj, prepared ? Py_True : Py_False);
 }
 
+void cuda_record_var_stream(VarHolder* holder, uint64 stream_handle) {
+    if (!holder || !holder->var) return;
+    Var* v = holder->var;
+    if (!v->is_finished()) {
+        // Materialize pending CUDA tensors so their backing allocation exists
+        // and receives the cross-stream completion fence on free.
+        if (v->placement.explicit_backend && v->placement.device.backend != BackendId::Cuda)
+            return;
+        holder->sync(false, false);
+        v = holder->var;
+        if (!v || !v->is_finished()) return;
+    }
+    if (!v->allocator || !v->allocator->is_cuda()) return;
+    sfrl_record_block_stream(v->allocator, v->allocation, stream_handle);
+}
+
+uint64 cuda_fast_slice_write_vec16_count() {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    return cuda_fast_ops_test_slice_write_vec16_count();
+#else
+    return 0;
+#endif
+}
+
+int cuda_fast_ops_test_scratch_wait_event_count_py() {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    return cuda_fast_ops_test_scratch_wait_event_count();
+#else
+    return 0;
+#endif
+}
+
+PyObject* sfrl_cached_block_owner_tag_py(int device, uint64 ptr) {
+    uint64 tag = 0;
+    if (!sfrl_cached_block_owner_tag(device, ptr, tag)) {
+        Py_RETURN_NONE;
+    }
+    return PyLong_FromUnsignedLongLong(tag);
+}
+
 bool try_optimizer_copies(PyObject* targets, PyObject* values) {
-    if (!runtime_flag_no_grad() || graph_capture_active() || !runtime_use_cuda()
+    if (!runtime_flag_no_grad() || graph_capture_active()
             || accelerator_backend_id() != BackendId::Cuda
             || !PyList_CheckExact(targets) || !PyList_CheckExact(values))
         return false;
@@ -1195,7 +1236,7 @@ bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta
     if (!runtime_flag_no_grad() || keep_graph || save_mem || profiler_enable
             || step_trace_active()
             || graph_capture_active() || state_capture_active()
-            || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
+            || accelerator_backend_id() != BackendId::Cuda
             || async_exec_inflight.load(std::memory_order_acquire) != 0
             || !PyList_CheckExact(active_entries))
         return false;
@@ -1321,7 +1362,9 @@ bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta
         if (e.numel > 0 && written_ptrs.count(e.g)) return false;
     }
     if (dev_id < 0) {
-        // Every active tensor was zero-sized: nothing to launch on GPU.
+        // Every active tensor was zero-sized: nothing to launch on GPU, but
+        // still enforce the primary-CUDA-context contract before bumping versions.
+        if (!parsed.empty()) cuda_assert_primary_context(-1);
         for (const auto& e : parsed) {
             e.ph->record_inplace_write();
             e.mh->record_inplace_write();
@@ -1389,7 +1432,7 @@ PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
     if (amp_reg || keep_graph || save_mem || profiler_enable || step_trace_active()
             || graph_capture_active() || state_capture_active()
             || async_exec_inflight.load(std::memory_order_acquire) != 0
-            || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
+            || accelerator_backend_id() != BackendId::Cuda
             || (order != 2 && order != 1 && order != std::numeric_limits<double>::infinity())
             || !std::isfinite(max_norm) || !PyList_CheckExact(grads_obj)
             || !PyType_Check(result_type))

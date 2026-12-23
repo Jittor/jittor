@@ -6,6 +6,7 @@
 // Precompiled CUDA GEMV, tiny-dim matmul/BMM, row-product, and SDPA decode kernels.
 #include "common.cuh"
 #include "cublas_row_product.h"
+#include "runtime/backend_streams.h"
 
 namespace jittor {
 using namespace fast_ops_detail;
@@ -477,27 +478,102 @@ struct SdpaSplitScratch {
     static constexpr int kMaxDevices = 16;
     static constexpr size_t kScratchBytes = 2u * 1024u * 1024u; // 2 MB (~4000 partials)
     float* ptrs[kMaxDevices] = {};
+    cudaEvent_t done_events[kMaxDevices] = {};
+    uint64_t last_stream_tags[kMaxDevices] = {};
+    bool has_pending[kMaxDevices] = {};
+    bool needs_device_sync[kMaxDevices] = {};
 
-    float* get(size_t needed_bytes) {
+    float* acquire(size_t needed_bytes, cudaStream_t stream, int& out_dev) {
+        out_dev = -1;
         if (needed_bytes > kScratchBytes) return nullptr;
         int dev = 0;
         if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices) return nullptr;
-        if (ptrs[dev]) return ptrs[dev];
         cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(cudaStreamPerThread, &status) != cudaSuccess
-                || status != cudaStreamCaptureStatusNone) {
+        const cudaError_t cap_err = cudaStreamIsCapturing(stream, &status);
+        if (cap_err != cudaSuccess) {
+            cudaGetLastError();
             return nullptr;
         }
-        void* p = nullptr;
-        if (cudaMalloc(&p, kScratchBytes) != cudaSuccess) return nullptr;
-        ptrs[dev] = static_cast<float*>(p);
+        const bool is_capturing = (status != cudaStreamCaptureStatusNone);
+        if (needs_device_sync[dev]) {
+            if (is_capturing) return nullptr;
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                cudaGetLastError();
+                return nullptr;
+            }
+            needs_device_sync[dev] = false;
+            has_pending[dev] = false;
+            last_stream_tags[dev] = 0;
+        }
+        if (!ptrs[dev]) {
+            if (is_capturing) return nullptr;
+            void* p = nullptr;
+            if (cudaMalloc(&p, kScratchBytes) != cudaSuccess) return nullptr;
+            ptrs[dev] = static_cast<float*>(p);
+        }
+        if (!done_events[dev] && !is_capturing) {
+            if (cudaEventCreateWithFlags(&done_events[dev], cudaEventDisableTiming) != cudaSuccess) {
+                cudaGetLastError();
+                done_events[dev] = nullptr;
+            }
+        }
+        if (has_pending[dev] && !is_capturing) {
+            const uint64_t cur_tag = cuda_active_compute_stream_tag(dev);
+            const bool same_stream = (cur_tag != ~uint64_t(0) && cur_tag == last_stream_tags[dev]);
+            if (!same_stream) {
+                if (done_events[dev]) {
+                    checkCudaErrors(cudaStreamWaitEvent(stream, done_events[dev], 0));
+                } else {
+                    checkCudaErrors(cudaDeviceSynchronize());
+                    has_pending[dev] = false;
+                    last_stream_tags[dev] = 0;
+                }
+            }
+        }
+        out_dev = dev;
         return ptrs[dev];
+    }
+
+    void record_done(int dev, cudaStream_t stream) {
+        if (dev < 0 || dev >= kMaxDevices) return;
+        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+        const cudaError_t cap_err = cudaStreamIsCapturing(stream, &status);
+        if (cap_err == cudaSuccess && status != cudaStreamCaptureStatusNone) {
+            return;
+        }
+        if (cap_err != cudaSuccess) {
+            cudaGetLastError();
+            has_pending[dev] = false;
+            last_stream_tags[dev] = 0;
+            needs_device_sync[dev] = true;
+            return;
+        }
+        if (!done_events[dev]) {
+            if (cudaEventCreateWithFlags(&done_events[dev], cudaEventDisableTiming) != cudaSuccess) {
+                cudaGetLastError();
+                done_events[dev] = nullptr;
+            }
+        }
+        if (done_events[dev] && cudaEventRecord(done_events[dev], stream) == cudaSuccess) {
+            last_stream_tags[dev] = cuda_active_compute_stream_tag(dev);
+            has_pending[dev] = true;
+            return;
+        }
+        // Fail closed: synchronize `stream` immediately or require device sync
+        // on the next borrow rather than retaining a stale completion event.
+        cudaGetLastError();
+        has_pending[dev] = false;
+        last_stream_tags[dev] = 0;
+        if (cudaStreamSynchronize(stream) != cudaSuccess) {
+            cudaGetLastError();
+            needs_device_sync[dev] = true;
+        }
     }
 };
 
-static inline float* get_sdpa_split_scratch(size_t needed_bytes) {
+static inline SdpaSplitScratch& get_sdpa_split_scratch() {
     thread_local SdpaSplitScratch scratch;
-    return scratch.get(needed_bytes);
+    return scratch;
 }
 
 template <int DTYPE_ID, int MASK_KIND>
@@ -929,25 +1005,29 @@ void launch_sdpa_decode_tm(
             if (splits > max_s_splits) splits = max_s_splits;
             if (splits >= 2) {
                 size_t need = static_cast<size_t>(bh) * static_cast<size_t>(splits) * 130u * sizeof(float);
-                float* scratch = get_sdpa_split_scratch(need);
+                cudaStream_t stream = fast_ops_stream();
+                int scratch_dev = -1;
+                auto& sdpa_scratch = get_sdpa_split_scratch();
+                float* scratch = sdpa_scratch.acquire(need, stream, scratch_dev);
                 if (scratch) {
                     dim3 sgrid(static_cast<unsigned int>(bh), static_cast<unsigned int>(splits));
-                    k_sdpa_decode_d128_split<DTYPE_ID, MASK_KIND><<<sgrid, 128, 0, cudaStreamPerThread>>>(
+                    k_sdpa_decode_d128_split<DTYPE_ID, MASK_KIND><<<sgrid, 128, 0, stream>>>(
                         q, k, v, mask, scratch, Hq, group_size, S, splits,
                         q_sb, q_sh, k_sb, k_sh, k_ss, v_sb, v_sh, v_ss,
                         m_sb, m_sh, m_ss, scale);
-                    k_sdpa_decode_d128_combine<DTYPE_ID><<<grid, 32, 0, cudaStreamPerThread>>>(
+                    k_sdpa_decode_d128_combine<DTYPE_ID><<<grid, 32, 0, stream>>>(
                         scratch, out, bh, splits);
+                    sdpa_scratch.record_done(scratch_dev, stream);
                     return;
                 }
             }
         }
-        k_sdpa_decode_d128<DTYPE_ID, MASK_KIND><<<grid, 256, 0, cudaStreamPerThread>>>(
+        k_sdpa_decode_d128<DTYPE_ID, MASK_KIND><<<grid, 256, 0, fast_ops_stream()>>>(
             q, k, v, mask, out, bh, Hq, group_size, S,
             q_sb, q_sh, k_sb, k_sh, k_ss, v_sb, v_sh, v_ss,
             m_sb, m_sh, m_ss, scale);
     } else {
-        k_sdpa_decode_gen<DTYPE_ID, MASK_KIND><<<grid, 256, 0, cudaStreamPerThread>>>(
+        k_sdpa_decode_gen<DTYPE_ID, MASK_KIND><<<grid, 256, 0, fast_ops_stream()>>>(
             q, k, v, mask, out, bh, Hq, group_size, S, D,
             q_sb, q_sh, k_sb, k_sh, k_ss, v_sb, v_sh, v_ss,
             m_sb, m_sh, m_ss, scale);
@@ -984,7 +1064,7 @@ void cuda_fast_gemv_16f_bias(
     int is_bf16, int out_is_f32, void* stream
 ) {
     if (M <= 0 || N <= 0 || K <= 0) return;
-    cudaStream_t st = stream ? static_cast<cudaStream_t>(stream) : cudaStreamPerThread;
+    cudaStream_t st = stream ? static_cast<cudaStream_t>(stream) : fast_ops_stream();
     int64_t K8 = K >> 3;
     if (bias) {
         if (is_bf16) {
@@ -1019,7 +1099,7 @@ void cuda_fast_gemv_f32(
     int64_t M, int64_t N, int64_t K, void* stream
 ) {
     if (M <= 0 || N <= 0 || K <= 0) return;
-    cudaStream_t st = stream ? static_cast<cudaStream_t>(stream) : cudaStreamPerThread;
+    cudaStream_t st = stream ? static_cast<cudaStream_t>(stream) : fast_ops_stream();
     int64_t K4 = K >> 2;
     if (bias) launch_gemv_f32_b<true>(a, b, bias, c, M, N, K4, st);
     else      launch_gemv_f32_b<false>(a, b, nullptr, c, M, N, K4, st);
@@ -1085,7 +1165,7 @@ void cuda_fast_tiny_matmul_f32(
     int64_t n, int64_t m, int64_t k, int trans_a, int trans_b, void* stream
 ) {
     if (n <= 0 || m <= 0 || k <= 0) return;
-    cudaStream_t st = stream ? static_cast<cudaStream_t>(stream) : cudaStreamPerThread;
+    cudaStream_t st = stream ? static_cast<cudaStream_t>(stream) : fast_ops_stream();
     int blocks = static_cast<int>(std::min<int64_t>((n + 255) / 256, 65535));
     int ta = trans_a ? 1 : 0;
     int tb = trans_b ? 1 : 0;
@@ -1206,7 +1286,7 @@ void cuda_fast_tiny_bmm_f32(
     int64_t batch, int64_t n, int64_t m, int64_t k, int trans_a, int trans_b, void* stream
 ) {
     if (batch <= 0 || n <= 0 || m <= 0 || k <= 0) return;
-    cudaStream_t st = stream ? static_cast<cudaStream_t>(stream) : cudaStreamPerThread;
+    cudaStream_t st = stream ? static_cast<cudaStream_t>(stream) : fast_ops_stream();
     int ta = trans_a ? 1 : 0;
     int tb = trans_b ? 1 : 0;
     if (n <= 4 && m <= 4 && k <= 4) {

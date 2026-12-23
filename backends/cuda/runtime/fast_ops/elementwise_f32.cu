@@ -70,10 +70,10 @@ static void launch_unary(const float* x, float* y, int64_t n, float p0, float p1
         int64_t n4 = n >> 2;
         constexpr bool heavy = (OP == (int)FastUnaryOp::Lgamma || OP == (int)FastUnaryOp::Digamma || OP == (int)FastUnaryOp::Erfinv);
         int64_t eff = (!heavy && n4 >= 65536) ? ((n4 + 1) >> 1) : n4;
-        k_fast_unary_f32_vec4<OP><<<grid_blocks(eff), 256, 0, cudaStreamPerThread>>>(
+        k_fast_unary_f32_vec4<OP><<<grid_blocks(eff), 256, 0, fast_ops_stream()>>>(
             x, y, n4, n, p0, p1, flags);
     } else {
-        k_fast_unary_f32_scalar<OP><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(
+        k_fast_unary_f32_scalar<OP><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(
             x, y, n, p0, p1, flags);
     }
 }
@@ -139,9 +139,9 @@ static void launch_binary(const float* x, const float* y, float* z, int64_t n) {
     if (n >= 4 && is_aligned16(x) && is_aligned16(y) && is_aligned16(z)) {
         int64_t n4 = n >> 2;
         int64_t eff = (n4 >= 65536) ? ((n4 + 1) >> 1) : n4;
-        k_fast_binary_f32_vec4<OP><<<grid_blocks(eff), 256, 0, cudaStreamPerThread>>>(x, y, z, n4, n);
+        k_fast_binary_f32_vec4<OP><<<grid_blocks(eff), 256, 0, fast_ops_stream()>>>(x, y, z, n4, n);
     } else {
-        k_fast_binary_f32_scalar<OP><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(x, y, z, n);
+        k_fast_binary_f32_scalar<OP><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(x, y, z, n);
     }
 }
 
@@ -1037,53 +1037,53 @@ static void dispatch_cmp_op(const void* a, const void* b, uint8_t* out, int64_t 
     if (dtype_id == 0) {
         if ((n & 15) == 0 && is_aligned16(a) && is_aligned16(b) && is_aligned16(out)) {
             int64_t n16 = n >> 4;
-            k_cmp_f32_vec16<OP><<<grid_blocks(n16), 256, 0, cudaStreamPerThread>>>(
+            k_cmp_f32_vec16<OP><<<grid_blocks(n16), 256, 0, fast_ops_stream()>>>(
                 static_cast<const float4*>(a), static_cast<const float4*>(b),
                 reinterpret_cast<uint4*>(out), n16);
         } else if ((n & 3) == 0 && is_aligned16(a) && is_aligned16(b) && ((reinterpret_cast<uintptr_t>(out) & 3u) == 0)) {
             int64_t n4 = n >> 2;
-            k_cmp_f32_vec4<OP><<<grid_blocks(n4), 256, 0, cudaStreamPerThread>>>(
+            k_cmp_f32_vec4<OP><<<grid_blocks(n4), 256, 0, fast_ops_stream()>>>(
                 static_cast<const float4*>(a), static_cast<const float4*>(b),
                 reinterpret_cast<uint32_t*>(out), n4);
         } else {
-            k_cmp_fp_scalar<OP, 0><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(a, b, out, n);
+            k_cmp_fp_scalar<OP, 0><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(a, b, out, n);
         }
     } else if (dtype_id == 1) {
         if ((n & 15) == 0 && is_aligned16(a) && is_aligned16(b) && is_aligned16(out)) {
             int64_t n16 = n >> 4;
-            k_cmp_16f_vec16<OP, false><<<grid_blocks(n16), 256, 0, cudaStreamPerThread>>>(
+            k_cmp_16f_vec16<OP, false><<<grid_blocks(n16), 256, 0, fast_ops_stream()>>>(
                 static_cast<const uint4*>(a), static_cast<const uint4*>(b),
                 reinterpret_cast<uint4*>(out), n16);
         } else if ((n & 7) == 0 && is_aligned16(a) && is_aligned16(b) && ((reinterpret_cast<uintptr_t>(out) & 7u) == 0)) {
             int64_t n8 = n >> 3;
-            k_cmp_16f_vec8<OP, false><<<grid_blocks(n8), 256, 0, cudaStreamPerThread>>>(
+            k_cmp_16f_vec8<OP, false><<<grid_blocks(n8), 256, 0, fast_ops_stream()>>>(
                 static_cast<const uint4*>(a), static_cast<const uint4*>(b),
                 reinterpret_cast<uint2*>(out), n8);
         } else {
-            k_cmp_fp_scalar<OP, 1><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(a, b, out, n);
+            k_cmp_fp_scalar<OP, 1><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(a, b, out, n);
         }
     } else if (dtype_id == 2) {
         if ((n & 15) == 0 && is_aligned16(a) && is_aligned16(b) && is_aligned16(out)) {
             int64_t n16 = n >> 4;
-            k_cmp_16f_vec16<OP, true><<<grid_blocks(n16), 256, 0, cudaStreamPerThread>>>(
+            k_cmp_16f_vec16<OP, true><<<grid_blocks(n16), 256, 0, fast_ops_stream()>>>(
                 static_cast<const uint4*>(a), static_cast<const uint4*>(b),
                 reinterpret_cast<uint4*>(out), n16);
         } else if ((n & 7) == 0 && is_aligned16(a) && is_aligned16(b) && ((reinterpret_cast<uintptr_t>(out) & 7u) == 0)) {
             int64_t n8 = n >> 3;
-            k_cmp_16f_vec8<OP, true><<<grid_blocks(n8), 256, 0, cudaStreamPerThread>>>(
+            k_cmp_16f_vec8<OP, true><<<grid_blocks(n8), 256, 0, fast_ops_stream()>>>(
                 static_cast<const uint4*>(a), static_cast<const uint4*>(b),
                 reinterpret_cast<uint2*>(out), n8);
         } else {
-            k_cmp_fp_scalar<OP, 2><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(a, b, out, n);
+            k_cmp_fp_scalar<OP, 2><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(a, b, out, n);
         }
     } else if (dtype_id == 3) {
-        k_cmp_typed<OP, int32_t><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(
+        k_cmp_typed<OP, int32_t><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(
             static_cast<const int32_t*>(a), static_cast<const int32_t*>(b), out, n);
     } else if (dtype_id == 4) {
-        k_cmp_typed<OP, int64_t><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(
+        k_cmp_typed<OP, int64_t><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(
             static_cast<const int64_t*>(a), static_cast<const int64_t*>(b), out, n);
     } else if (dtype_id == 5) {
-        k_cmp_typed<OP, uint8_t><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(
+        k_cmp_typed<OP, uint8_t><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(
             static_cast<const uint8_t*>(a), static_cast<const uint8_t*>(b), out, n);
     }
 }
@@ -1165,33 +1165,33 @@ static void dispatch_cmp_scalar_op(const void* x, double scalar, uint8_t* out, i
         float sf = static_cast<float>(scalar);
         if ((n & 15) == 0 && is_aligned16(x) && is_aligned16(out)) {
             int64_t n16 = n >> 4;
-            k_cmp_scalar_f32_vec16<OP><<<grid_blocks(n16), 256, 0, cudaStreamPerThread>>>(
+            k_cmp_scalar_f32_vec16<OP><<<grid_blocks(n16), 256, 0, fast_ops_stream()>>>(
                 static_cast<const float4*>(x), sf, reinterpret_cast<uint4*>(out), n16);
         } else {
-            k_cmp_scalar_fp<OP, 0><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(x, sf, out, n);
+            k_cmp_scalar_fp<OP, 0><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(x, sf, out, n);
         }
     } else if (dtype_id == 1) {
         float sf = static_cast<float>(scalar);
         if ((n & 15) == 0 && is_aligned16(x) && is_aligned16(out)) {
             int64_t n16 = n >> 4;
-            k_cmp_scalar_16f_vec16<OP, false><<<grid_blocks(n16), 256, 0, cudaStreamPerThread>>>(
+            k_cmp_scalar_16f_vec16<OP, false><<<grid_blocks(n16), 256, 0, fast_ops_stream()>>>(
                 static_cast<const uint4*>(x), sf, reinterpret_cast<uint4*>(out), n16);
         } else {
-            k_cmp_scalar_fp<OP, 1><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(x, sf, out, n);
+            k_cmp_scalar_fp<OP, 1><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(x, sf, out, n);
         }
     } else if (dtype_id == 2) {
         float sf = static_cast<float>(scalar);
         if ((n & 15) == 0 && is_aligned16(x) && is_aligned16(out)) {
             int64_t n16 = n >> 4;
-            k_cmp_scalar_16f_vec16<OP, true><<<grid_blocks(n16), 256, 0, cudaStreamPerThread>>>(
+            k_cmp_scalar_16f_vec16<OP, true><<<grid_blocks(n16), 256, 0, fast_ops_stream()>>>(
                 static_cast<const uint4*>(x), sf, reinterpret_cast<uint4*>(out), n16);
         } else {
-            k_cmp_scalar_fp<OP, 2><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(x, sf, out, n);
+            k_cmp_scalar_fp<OP, 2><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(x, sf, out, n);
         }
     } else if (dtype_id == 3) {
-        k_cmp_scalar_int<OP, int32_t><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(static_cast<const int32_t*>(x), static_cast<int32_t>(scalar), out, n);
+        k_cmp_scalar_int<OP, int32_t><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(x), static_cast<int32_t>(scalar), out, n);
     } else if (dtype_id == 4) {
-        k_cmp_scalar_int<OP, int64_t><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(static_cast<const int64_t*>(x), static_cast<int64_t>(scalar), out, n);
+        k_cmp_scalar_int<OP, int64_t><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(x), static_cast<int64_t>(scalar), out, n);
     }
 }
 
@@ -1354,7 +1354,7 @@ void cuda_fast_cast_copy(
 ) {
     if (n <= 0) return;
     int blocks = grid_blocks(n, 256);
-    k_fast_cast_copy<<<blocks, 256, 0, cudaStreamPerThread>>>(dst, dst_dtype_id, src, src_dtype_id, n);
+    k_fast_cast_copy<<<blocks, 256, 0, fast_ops_stream()>>>(dst, dst_dtype_id, src, src_dtype_id, n);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1371,26 +1371,26 @@ void cuda_fast_inplace_add_f32(
         int64_t n4 = n / 4;
         int blocks = grid_blocks(n4, 256);
         if (src_dtype_id == 0) {
-            if (unit) k_fast_inplace_add_f32_vec4<0, true><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, src, alpha, n4, n);
-            else k_fast_inplace_add_f32_vec4<0, false><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, src, alpha, n4, n);
+            if (unit) k_fast_inplace_add_f32_vec4<0, true><<<blocks, 256, 0, fast_ops_stream()>>>(dst, src, alpha, n4, n);
+            else k_fast_inplace_add_f32_vec4<0, false><<<blocks, 256, 0, fast_ops_stream()>>>(dst, src, alpha, n4, n);
         } else if (src_dtype_id == 1) {
-            if (unit) k_fast_inplace_add_f32_vec4<1, true><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, src, alpha, n4, n);
-            else k_fast_inplace_add_f32_vec4<1, false><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, src, alpha, n4, n);
+            if (unit) k_fast_inplace_add_f32_vec4<1, true><<<blocks, 256, 0, fast_ops_stream()>>>(dst, src, alpha, n4, n);
+            else k_fast_inplace_add_f32_vec4<1, false><<<blocks, 256, 0, fast_ops_stream()>>>(dst, src, alpha, n4, n);
         } else {
-            if (unit) k_fast_inplace_add_f32_vec4<2, true><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, src, alpha, n4, n);
-            else k_fast_inplace_add_f32_vec4<2, false><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, src, alpha, n4, n);
+            if (unit) k_fast_inplace_add_f32_vec4<2, true><<<blocks, 256, 0, fast_ops_stream()>>>(dst, src, alpha, n4, n);
+            else k_fast_inplace_add_f32_vec4<2, false><<<blocks, 256, 0, fast_ops_stream()>>>(dst, src, alpha, n4, n);
         }
     } else {
         int blocks = grid_blocks(n, 256);
         if (src_dtype_id == 0) {
-            if (unit) k_fast_inplace_add_f32_scalar<0, true><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, src, alpha, n);
-            else k_fast_inplace_add_f32_scalar<0, false><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, src, alpha, n);
+            if (unit) k_fast_inplace_add_f32_scalar<0, true><<<blocks, 256, 0, fast_ops_stream()>>>(dst, src, alpha, n);
+            else k_fast_inplace_add_f32_scalar<0, false><<<blocks, 256, 0, fast_ops_stream()>>>(dst, src, alpha, n);
         } else if (src_dtype_id == 1) {
-            if (unit) k_fast_inplace_add_f32_scalar<1, true><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, src, alpha, n);
-            else k_fast_inplace_add_f32_scalar<1, false><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, src, alpha, n);
+            if (unit) k_fast_inplace_add_f32_scalar<1, true><<<blocks, 256, 0, fast_ops_stream()>>>(dst, src, alpha, n);
+            else k_fast_inplace_add_f32_scalar<1, false><<<blocks, 256, 0, fast_ops_stream()>>>(dst, src, alpha, n);
         } else {
-            if (unit) k_fast_inplace_add_f32_scalar<2, true><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, src, alpha, n);
-            else k_fast_inplace_add_f32_scalar<2, false><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, src, alpha, n);
+            if (unit) k_fast_inplace_add_f32_scalar<2, true><<<blocks, 256, 0, fast_ops_stream()>>>(dst, src, alpha, n);
+            else k_fast_inplace_add_f32_scalar<2, false><<<blocks, 256, 0, fast_ops_stream()>>>(dst, src, alpha, n);
         }
     }
     checkCudaErrors(cudaGetLastError());
@@ -1419,11 +1419,11 @@ void cuda_fast_inplace_add_same16(
     auto* d = static_cast<uint16_t*>(dst);
     auto* s = static_cast<const uint16_t*>(src);
     if (dtype_id == 2) {
-        if (unit) k_fast_inplace_add_same16<true, true><<<blocks, 256, 0, cudaStreamPerThread>>>(d, s, alpha, n);
-        else k_fast_inplace_add_same16<true, false><<<blocks, 256, 0, cudaStreamPerThread>>>(d, s, alpha, n);
+        if (unit) k_fast_inplace_add_same16<true, true><<<blocks, 256, 0, fast_ops_stream()>>>(d, s, alpha, n);
+        else k_fast_inplace_add_same16<true, false><<<blocks, 256, 0, fast_ops_stream()>>>(d, s, alpha, n);
     } else {
-        if (unit) k_fast_inplace_add_same16<false, true><<<blocks, 256, 0, cudaStreamPerThread>>>(d, s, alpha, n);
-        else k_fast_inplace_add_same16<false, false><<<blocks, 256, 0, cudaStreamPerThread>>>(d, s, alpha, n);
+        if (unit) k_fast_inplace_add_same16<false, true><<<blocks, 256, 0, fast_ops_stream()>>>(d, s, alpha, n);
+        else k_fast_inplace_add_same16<false, false><<<blocks, 256, 0, fast_ops_stream()>>>(d, s, alpha, n);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -1472,9 +1472,9 @@ void cuda_fast_inplace_mul_scalar(
 ) {
     if (n <= 0) return;
     int blocks = grid_blocks(n, 256);
-    if (dtype_id == 0) k_fast_inplace_mul_scalar<0><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, scale, n);
-    else if (dtype_id == 1) k_fast_inplace_mul_scalar<1><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, scale, n);
-    else k_fast_inplace_mul_scalar<2><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, scale, n);
+    if (dtype_id == 0) k_fast_inplace_mul_scalar<0><<<blocks, 256, 0, fast_ops_stream()>>>(dst, scale, n);
+    else if (dtype_id == 1) k_fast_inplace_mul_scalar<1><<<blocks, 256, 0, fast_ops_stream()>>>(dst, scale, n);
+    else k_fast_inplace_mul_scalar<2><<<blocks, 256, 0, fast_ops_stream()>>>(dst, scale, n);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1483,9 +1483,9 @@ void cuda_fast_inplace_mul_scalar_ptr(
 ) {
     if (n <= 0) return;
     int blocks = grid_blocks(n, 256);
-    if (dtype_id == 0) k_fast_inplace_mul_scalar_ptr<0, float><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, scale_ptr, n);
-    else if (dtype_id == 1) k_fast_inplace_mul_scalar_ptr<1, float><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, scale_ptr, n);
-    else k_fast_inplace_mul_scalar_ptr<2, float><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, scale_ptr, n);
+    if (dtype_id == 0) k_fast_inplace_mul_scalar_ptr<0, float><<<blocks, 256, 0, fast_ops_stream()>>>(dst, scale_ptr, n);
+    else if (dtype_id == 1) k_fast_inplace_mul_scalar_ptr<1, float><<<blocks, 256, 0, fast_ops_stream()>>>(dst, scale_ptr, n);
+    else k_fast_inplace_mul_scalar_ptr<2, float><<<blocks, 256, 0, fast_ops_stream()>>>(dst, scale_ptr, n);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1494,9 +1494,9 @@ void cuda_fast_inplace_mul_scalar_ptr_f64(
 ) {
     if (n <= 0) return;
     int blocks = grid_blocks(n, 256);
-    if (dtype_id == 0) k_fast_inplace_mul_scalar_ptr<0, double><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, scale_ptr, n);
-    else if (dtype_id == 1) k_fast_inplace_mul_scalar_ptr<1, double><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, scale_ptr, n);
-    else k_fast_inplace_mul_scalar_ptr<2, double><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, scale_ptr, n);
+    if (dtype_id == 0) k_fast_inplace_mul_scalar_ptr<0, double><<<blocks, 256, 0, fast_ops_stream()>>>(dst, scale_ptr, n);
+    else if (dtype_id == 1) k_fast_inplace_mul_scalar_ptr<1, double><<<blocks, 256, 0, fast_ops_stream()>>>(dst, scale_ptr, n);
+    else k_fast_inplace_mul_scalar_ptr<2, double><<<blocks, 256, 0, fast_ops_stream()>>>(dst, scale_ptr, n);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1505,9 +1505,9 @@ void cuda_fast_inplace_div_scalar(
 ) {
     if (n <= 0) return;
     int blocks = grid_blocks(n, 256);
-    if (dtype_id == 0) k_fast_inplace_div_scalar<0><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, divisor, n);
-    else if (dtype_id == 1) k_fast_inplace_div_scalar<1><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, divisor, n);
-    else k_fast_inplace_div_scalar<2><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, divisor, n);
+    if (dtype_id == 0) k_fast_inplace_div_scalar<0><<<blocks, 256, 0, fast_ops_stream()>>>(dst, divisor, n);
+    else if (dtype_id == 1) k_fast_inplace_div_scalar<1><<<blocks, 256, 0, fast_ops_stream()>>>(dst, divisor, n);
+    else k_fast_inplace_div_scalar<2><<<blocks, 256, 0, fast_ops_stream()>>>(dst, divisor, n);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1540,10 +1540,10 @@ void cuda_fast_var_std_lastdim_f32(
     if (rows <= 0 || width <= 0) return;
     if (width <= 1024 && rows >= 8) {
         int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-        k_var_std_warp_f32<<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width, correction, take_sqrt);
+        k_var_std_warp_f32<<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width, correction, take_sqrt);
     } else {
         int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
-        k_var_std_block_f32<<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width, correction, take_sqrt);
+        k_var_std_block_f32<<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width, correction, take_sqrt);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -1553,7 +1553,7 @@ void cuda_fast_prod_lastdim_f32(
 ) {
     if (rows <= 0 || width <= 0) return;
     int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-    k_prod_warp_f32<<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, rows, width);
+    k_prod_warp_f32<<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1564,9 +1564,9 @@ void cuda_fast_arg_reduce_lastdim_f32(
     if (rows <= 0 || width <= 0) return;
     int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
     if (is_min) {
-        k_arg_reduce_warp_f32<1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, val_out, idx_out, rows, width);
+        k_arg_reduce_warp_f32<1><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, width);
     } else {
-        k_arg_reduce_warp_f32<0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, val_out, idx_out, rows, width);
+        k_arg_reduce_warp_f32<0><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, width);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -1578,12 +1578,12 @@ void cuda_fast_scan_f32(
     if (outer <= 0 || dim_size <= 0 || inner <= 0) return;
     if (inner == 1) {
         int blocks = static_cast<int>(std::min<int64_t>((outer + 7) / 8, 65535));
-        if (is_prod) k_scan_warp_f32<1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, y, outer, dim_size);
-        else         k_scan_warp_f32<0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, y, outer, dim_size);
+        if (is_prod) k_scan_warp_f32<1><<<blocks, 256, 0, fast_ops_stream()>>>(x, y, outer, dim_size);
+        else         k_scan_warp_f32<0><<<blocks, 256, 0, fast_ops_stream()>>>(x, y, outer, dim_size);
     } else {
         int64_t fibers = outer * inner;
-        if (is_prod) k_scan_strided_f32<1><<<grid_blocks(fibers), 256, 0, cudaStreamPerThread>>>(x, y, outer, dim_size, inner);
-        else         k_scan_strided_f32<0><<<grid_blocks(fibers), 256, 0, cudaStreamPerThread>>>(x, y, outer, dim_size, inner);
+        if (is_prod) k_scan_strided_f32<1><<<grid_blocks(fibers), 256, 0, fast_ops_stream()>>>(x, y, outer, dim_size, inner);
+        else         k_scan_strided_f32<0><<<grid_blocks(fibers), 256, 0, fast_ops_stream()>>>(x, y, outer, dim_size, inner);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -1599,16 +1599,16 @@ void cuda_fast_cross_entropy_f32(
     float* loss_dst = (red_mode == 0) ? out : temp_losses;
     float* rw_dst = (red_mode == 0) ? nullptr : temp_weights;
     if (target_is_i64) {
-        k_ce_fwd_f32<int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(
+        k_ce_fwd_f32<int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(
             x, static_cast<const int64_t*>(target), weight, loss_dst, rw_dst,
             N, C, has_ignore, ignore_idx, fault);
     } else {
-        k_ce_fwd_f32<int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(
+        k_ce_fwd_f32<int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(
             x, static_cast<const int32_t*>(target), weight, loss_dst, rw_dst,
             N, C, has_ignore, ignore_idx, fault);
     }
     if (red_mode != 0) {
-        k_loss_reduce_f32<<<1, 256, 0, cudaStreamPerThread>>>(
+        k_loss_reduce_f32<<<1, 256, 0, fast_ops_stream()>>>(
             temp_losses, temp_weights, out, N, red_mode == 2 ? 1 : 0);
     }
     checkCudaErrors(cudaGetLastError());
@@ -1624,16 +1624,16 @@ void cuda_fast_nll_loss_f32(
     float* loss_dst = (red_mode == 0) ? out : temp_losses;
     float* rw_dst = (red_mode == 0) ? nullptr : temp_weights;
     if (target_is_i64) {
-        k_nll_fwd_f32<int64_t><<<grid_blocks(N), 256, 0, cudaStreamPerThread>>>(
+        k_nll_fwd_f32<int64_t><<<grid_blocks(N), 256, 0, fast_ops_stream()>>>(
             x, static_cast<const int64_t*>(target), weight, loss_dst, rw_dst,
             N, C, ignore_idx, fault);
     } else {
-        k_nll_fwd_f32<int32_t><<<grid_blocks(N), 256, 0, cudaStreamPerThread>>>(
+        k_nll_fwd_f32<int32_t><<<grid_blocks(N), 256, 0, fast_ops_stream()>>>(
             x, static_cast<const int32_t*>(target), weight, loss_dst, rw_dst,
             N, C, ignore_idx, fault);
     }
     if (red_mode != 0) {
-        k_loss_reduce_f32<<<1, 256, 0, cudaStreamPerThread>>>(
+        k_loss_reduce_f32<<<1, 256, 0, fast_ops_stream()>>>(
             temp_losses, temp_weights, out, N, red_mode == 2 ? 1 : 0);
     }
     checkCudaErrors(cudaGetLastError());
@@ -1645,11 +1645,11 @@ void cuda_fast_bce_with_logits_f32(
 ) {
     if (n <= 0) return;
     if (red_mode == 0) {
-        k_bce_elem_f32<<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(x, target, out, n);
+        k_bce_elem_f32<<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(x, target, out, n);
     } else {
-        k_bce_reduce_f32<<<n_blocks, 256, 0, cudaStreamPerThread>>>(x, target, part_buf, n);
+        k_bce_reduce_f32<<<n_blocks, 256, 0, fast_ops_stream()>>>(x, target, part_buf, n);
         float inv_scale = (red_mode == 2) ? (1.0f / (float)n) : 1.0f;
-        k_sum_finalize_f32<<<1, 256, 0, cudaStreamPerThread>>>(part_buf, out, n_blocks, inv_scale);
+        k_sum_finalize_f32<<<1, 256, 0, fast_ops_stream()>>>(part_buf, out, n_blocks, inv_scale);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -1660,7 +1660,7 @@ void cuda_fast_adaptive_avg_pool2d_f32(
 ) {
     int64_t total = N * C * oH * oW;
     if (total <= 0) return;
-    k_aap2d_f32<<<grid_blocks(total), 256, 0, cudaStreamPerThread>>>(x, y, N, C, H, W, oH, oW);
+    k_aap2d_f32<<<grid_blocks(total), 256, 0, fast_ops_stream()>>>(x, y, N, C, H, W, oH, oW);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1672,7 +1672,7 @@ void cuda_fast_avg_pool2d_f32(
 ) {
     int64_t total = N * C * oH * oW;
     if (total <= 0) return;
-    k_avgpool2d_f32<<<grid_blocks(total), 256, 0, cudaStreamPerThread>>>(
+    k_avgpool2d_f32<<<grid_blocks(total), 256, 0, fast_ops_stream()>>>(
         x, y, N, C, H, W, oH, oW, kH, kW, sH, sW, pH, pW, count_pad);
     checkCudaErrors(cudaGetLastError());
 }
@@ -1687,7 +1687,7 @@ void cuda_fast_avg_pool3d_f32(
 ) {
     int64_t total = N * C * oD * oH * oW;
     if (total <= 0) return;
-    k_avgpool3d_f32<<<grid_blocks(total), 256, 0, cudaStreamPerThread>>>(
+    k_avgpool3d_f32<<<grid_blocks(total), 256, 0, fast_ops_stream()>>>(
         x, y, N, C, D, H, W, oD, oH, oW, kD, kH, kW, sD, sH, sW, pD, pH, pW, count_pad);
     checkCudaErrors(cudaGetLastError());
 }
@@ -1699,7 +1699,7 @@ void cuda_fast_grid_sample_2d_f32(
 ) {
     int64_t total = N * C * oH * oW;
     if (total <= 0) return;
-    k_grid_sample_2d_f32<<<grid_blocks(total), 256, 0, cudaStreamPerThread>>>(
+    k_grid_sample_2d_f32<<<grid_blocks(total), 256, 0, fast_ops_stream()>>>(
         x, grid, y, N, C, H, W, oH, oW, mode, padding_mode, align_corners);
     checkCudaErrors(cudaGetLastError());
 }
@@ -1711,7 +1711,7 @@ void cuda_fast_resize_bilinear_f32(
 ) {
     int64_t total = N * C * oH * oW;
     if (total <= 0) return;
-    k_resize_bilinear_f32<<<grid_blocks(total), 256, 0, cudaStreamPerThread>>>(
+    k_resize_bilinear_f32<<<grid_blocks(total), 256, 0, fast_ops_stream()>>>(
         x, y, N, C, H, W, oH, oW, align_corners, tf_mode);
     checkCudaErrors(cudaGetLastError());
 }
@@ -1722,7 +1722,7 @@ void cuda_fast_affine_grid_4d_f32(
 ) {
     int64_t total = N * H * W;
     if (total <= 0) return;
-    k_affine_grid_4d_f32<<<grid_blocks(total), 256, 0, cudaStreamPerThread>>>(
+    k_affine_grid_4d_f32<<<grid_blocks(total), 256, 0, fast_ops_stream()>>>(
         theta, out, N, H, W, align_corners);
     checkCudaErrors(cudaGetLastError());
 }
@@ -1733,7 +1733,7 @@ void cuda_fast_triu_tril_f32(
 ) {
     int64_t total = batch * rows * cols;
     if (total <= 0) return;
-    k_triu_tril_f32<<<grid_blocks(total), 256, 0, cudaStreamPerThread>>>(
+    k_triu_tril_f32<<<grid_blocks(total), 256, 0, fast_ops_stream()>>>(
         x, y, batch, rows, cols, diagonal, is_lower);
     checkCudaErrors(cudaGetLastError());
 }
@@ -1742,7 +1742,7 @@ void cuda_fast_trace_f32(
     const float* x, float* out, int64_t size, int64_t stride
 ) {
     if (size <= 0) return;
-    k_trace_f32<<<1, 256, 0, cudaStreamPerThread>>>(x, out, size, stride);
+    k_trace_f32<<<1, 256, 0, fast_ops_stream()>>>(x, out, size, stride);
     checkCudaErrors(cudaGetLastError());
 }
 

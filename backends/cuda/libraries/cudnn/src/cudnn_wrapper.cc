@@ -10,6 +10,7 @@
 #include "stream_compat.h"
 #include "cudnn_wrapper.h"
 #include "runtime/device.h"
+#include "runtime/cuda_streams.h"
 #include "cudnn_conv_plan.h"
 #include "cache_device_scope.h"
 
@@ -28,6 +29,7 @@ struct CudnnDeviceState {
     cudnnHandle_t handle = nullptr;
     int64 total_ram = 0;
     uint64 binds = 0, plan_destroys = 0;
+    bool used_user_stream = false;
     ConvAlgoCache<cudnnConvolutionFwdAlgo_t> fwd;
     ConvAlgoCache<cudnnConvolutionBwdDataAlgo_t> bwdx;
     ConvAlgoCache<cudnnConvolutionBwdFilterAlgo_t> bwdw;
@@ -74,7 +76,13 @@ cudnnHandle_t cudnn_bind_stream() {
     int device = current_device();
     cudnn_switch_device(device);
     auto& state = cudnn_state(device);
-    checkCudaErrors(cudnnSetStream(state.handle, cuda_compute_stream(device)));
+    auto stream = cuda_compute_stream(device);
+    if (PREDICT_BRANCH_NOT_TAKEN(stream != cudaStreamPerThread && !state.used_user_stream)) {
+        state.used_user_stream = true;
+        for (auto& entry : state.plans)
+            entry.second.stream = nullptr;
+    }
+    checkCudaErrors(cudnnSetStream(state.handle, stream));
     state.binds++;
     return state.handle;
 }
@@ -100,8 +108,9 @@ ConvPlanCache& conv_plan_cache() {
 
 void initialize_conv_plan_owner(ConvPlanEntry& entry) {
     entry.device = current_device();
-    entry.stream = cuda_compute_stream(entry.device);
-    entry.destroy_counter = &cudnn_state(entry.device).plan_destroys;
+    auto& state = cudnn_state(entry.device);
+    entry.stream = state.used_user_stream ? nullptr : cudaStreamPerThread;
+    entry.destroy_counter = &state.plan_destroys;
 }
 
 int cudnn_algorithm_cache_size(int device) {

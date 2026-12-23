@@ -22,6 +22,7 @@
 #include "runtime/device.h"
 #include "runtime/backend.h"
 #include "runtime/backend_streams.h"
+#include "runtime/cuda_streams.h"
 #include "runtime/dispatch_context.h"
 #include "runtime/executor_entry.h"
 #include "runtime/graph_capture.h"
@@ -80,7 +81,9 @@ PyObject* fast_split_impl(PyObject* self, PyObject* split_size_or_sections, int6
 PyObject* fast_binary_plain_op(PyObject* a, PyObject* b, int op_kind,
                                PyObject* tensor_type, PyObject* param_type,
                                PyObject* autocast_order, uint64 thread_id);
-PyObject* fast_view_from_vec(PyObject* self, PyObject* const* args, Py_ssize_t n);
+PyObject* fast_view_from_vec(PyObject* self, PyObject* const* args, Py_ssize_t n,
+                             bool allow_copy = false, bool native_contig_ok = false);
+PyObject* fast_expand_from_vec(PyObject* self, PyObject* const* args, Py_ssize_t n);
 PyObject* fast_transpose_two_ints(PyObject* self, int64 d0, int64 d1);
 PyObject* fast_permute_from_vec(PyObject* self, PyObject* const* args, Py_ssize_t n);
 PyObject* fast_unsqueeze_int(PyObject* self, int64 dim);
@@ -93,6 +96,7 @@ PyObject* fast_matmul_dispatch(PyObject* a, PyObject* b, bool is_bmm,
 PyObject* build_lt_linear_inference_shared(PyObject* x, PyObject* weight, PyObject* bias,
                                            PyObject* header, PyObject* source_fn);
 bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj, bool non_blocking = false);
+bool cuda_fast_setitem_basic_impl(PyObject* self_obj, PyObject* slices_obj, PyObject* value_obj);
 #if defined(IS_ROCM) && !defined(IS_COREX) && PY_VERSION_HEX >= 0x03090000
 bool try_rocm_fresh_copy(PyObject* dst_obj, PyObject* src_obj);
 #endif
@@ -285,6 +289,20 @@ inline bool is_fast_eager_accel_backend(BackendId b) {
     return false;
 }
 
+inline bool var_targets_cuda(const Var* v) {
+    if (!v || accelerator_backend_id() != BackendId::Cuda) return false;
+    if (v->placement.explicit_backend)
+        return v->placement.device.backend == BackendId::Cuda;
+    return runtime_use_cuda() != 0;
+}
+
+inline bool var_targets_accel(const Var* v, BackendId accel) {
+    if (!v || accel == BackendId::Cpu) return false;
+    if (v->placement.explicit_backend)
+        return v->placement.device.backend == accel;
+    return runtime_use_cuda() != 0;
+}
+
 #if (defined(IS_CUDA) && !defined(IS_COREX)) || defined(IS_ACL)
 
 inline VarPtr alloc_cuda_var(const NanoVector& shape, NanoString dtype, int dev_id, bool is_scalar = false) {
@@ -334,6 +352,11 @@ struct FastEagerCudaScope {
     bool need_stream;
 
     explicit FastEagerCudaScope(int d, bool stream = true) : dev_id(d), need_stream(stream) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+        if (accelerator_backend_id() == BackendId::Cuda) {
+            cuda_assert_primary_context(d);
+        }
+#endif
         if (!PREDICT_BRANCH_NOT_TAKEN(!(try_entry.owns && d == current_device()
                 && (!stream || backend_compute_stream_owned_here())))) {
             return;
@@ -405,6 +428,7 @@ void run_eager_gather_rows_2d_f32(Var* const* inputs, Var* out, const NativeCuda
 void run_eager_gather_pairs_2d_f32(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
 bool fast_mean_nvrtc_available();
 bool fast_cublas_eager_available();
+bool fast_cublas_eager_can_launch(int dev_id);
 bool fast_mean_nvrtc_launch_mean(const float* x, float* out_mean, int64_t n, int dev_id);
 bool fast_mean_nvrtc_launch_affine_mean(const float* src, float* dst, float* out_mean,
                                         int64_t n, float a, float b, int mode, int dev_id);

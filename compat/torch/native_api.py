@@ -560,7 +560,7 @@ def _install_cpp_fast_dispatch(context, target):
     install_views = getattr(core, "_install_fast_tensor_views", None)
     if install_views is not None:
         _view_pub_refs = {}
-        for _vname in ("view", "reshape", "transpose", "permute", "unsqueeze", "squeeze", "contiguous"):
+        for _vname in ("view", "reshape", "transpose", "permute", "unsqueeze", "squeeze", "contiguous", "expand"):
             _orig_v = getattr(tensor_type, _vname, None)
             if callable(_orig_v):
                 _ref = [_orig_v]
@@ -766,6 +766,7 @@ def _install_cpp_fast_dispatch(context, target):
                 "layer_norm": ln_inf_impl,
                 "conv2d": conv_extra,
                 "conv1d": conv_extra,
+                "embedding": None,
             }
             for fname, extra in extras.items():
                 orig_f = getattr(F, fname, None)

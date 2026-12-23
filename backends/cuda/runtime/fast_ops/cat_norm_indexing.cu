@@ -5,11 +5,13 @@
 // ***************************************************************
 // Precompiled CUDA cat, normalization, SiLU/SwiGLU, gather, slice-fill, and scan kernels.
 #include "common.cuh"
+#include <atomic>
 
 namespace jittor {
 using namespace fast_ops_detail;
 
 namespace {
+static std::atomic<uint64_t> g_test_slice_write_vec16_count{0};
 template<class T>
 __global__ void cat_pair(
         const T* left, const T* right, T* output, unsigned left_width,
@@ -28,7 +30,7 @@ __global__ void cat_pair(
 template<class T>
 void launch_cat(const void* left, const void* right, void* output,
                 unsigned left_width, unsigned right_width, unsigned count) {
-    cat_pair<<<std::min((count + 255) / 256, 4096u), 256, 0, cudaStreamPerThread>>>(
+    cat_pair<<<std::min((count + 255) / 256, 4096u), 256, 0, fast_ops_stream()>>>(
         static_cast<const T*>(left), static_cast<const T*>(right), static_cast<T*>(output),
         left_width, right_width, count);
 }
@@ -132,17 +134,17 @@ __global__ void layer_norm_f32(const float* input, const float* weight,
 void cuda_fast_layer_norm_f32(const float* input, const float* weight, const float* bias,
                               float* output, int64_t rows, int width, double eps) {
     if (width <= 128)
-        layer_norm_f32<32, 1><<<rows, 32, 0, cudaStreamPerThread>>>(input, weight, bias, output, width, eps);
+        layer_norm_f32<32, 1><<<rows, 32, 0, fast_ops_stream()>>>(input, weight, bias, output, width, eps);
     else if (width <= 256)
-        layer_norm_f32<64, 1><<<rows, 64, 0, cudaStreamPerThread>>>(input, weight, bias, output, width, eps);
+        layer_norm_f32<64, 1><<<rows, 64, 0, fast_ops_stream()>>>(input, weight, bias, output, width, eps);
     else if (width <= 512)
-        layer_norm_f32<128, 1><<<rows, 128, 0, cudaStreamPerThread>>>(input, weight, bias, output, width, eps);
+        layer_norm_f32<128, 1><<<rows, 128, 0, fast_ops_stream()>>>(input, weight, bias, output, width, eps);
     else if (width <= 1024)
-        layer_norm_f32<256, 1><<<rows, 256, 0, cudaStreamPerThread>>>(input, weight, bias, output, width, eps);
+        layer_norm_f32<256, 1><<<rows, 256, 0, fast_ops_stream()>>>(input, weight, bias, output, width, eps);
     else if (width <= 2048)
-        layer_norm_f32<256, 2><<<rows, 256, 0, cudaStreamPerThread>>>(input, weight, bias, output, width, eps);
+        layer_norm_f32<256, 2><<<rows, 256, 0, fast_ops_stream()>>>(input, weight, bias, output, width, eps);
     else
-        layer_norm_f32<256, 4><<<rows, 256, 0, cudaStreamPerThread>>>(input, weight, bias, output, width, eps);
+        layer_norm_f32<256, 4><<<rows, 256, 0, fast_ops_stream()>>>(input, weight, bias, output, width, eps);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -376,21 +378,21 @@ void cuda_fast_cat2_contig(
         int64_t aw = a_bytes >> 4, bw = b_bytes >> 4;
         int bl = grid_blocks(outer * (aw + bw));
         if (neg_a_elem_bytes == 2)
-            k_cat2_contig<int4, 2><<<bl, 256, 0, cudaStreamPerThread>>>(
+            k_cat2_contig<int4, 2><<<bl, 256, 0, fast_ops_stream()>>>(
                 static_cast<const int4*>(a), static_cast<const int4*>(b), static_cast<int4*>(out), outer, aw, bw);
         else if (neg_a_elem_bytes == 4)
-            k_cat2_contig<int4, 4><<<bl, 256, 0, cudaStreamPerThread>>>(
+            k_cat2_contig<int4, 4><<<bl, 256, 0, fast_ops_stream()>>>(
                 static_cast<const int4*>(a), static_cast<const int4*>(b), static_cast<int4*>(out), outer, aw, bw);
         else if (neg_a_elem_bytes == 8)
-            k_cat2_contig<int4, 8><<<bl, 256, 0, cudaStreamPerThread>>>(
+            k_cat2_contig<int4, 8><<<bl, 256, 0, fast_ops_stream()>>>(
                 static_cast<const int4*>(a), static_cast<const int4*>(b), static_cast<int4*>(out), outer, aw, bw);
         else
-            k_cat2_contig<int4, 0><<<bl, 256, 0, cudaStreamPerThread>>>(
+            k_cat2_contig<int4, 0><<<bl, 256, 0, fast_ops_stream()>>>(
                 static_cast<const int4*>(a), static_cast<const int4*>(b), static_cast<int4*>(out), outer, aw, bw);
     } else if (neg_a_elem_bytes == 8 && (a_bytes & 7) == 0 && (b_bytes & 7) == 0
             && aligned(a, 7) && aligned(b, 7) && aligned(out, 7)) {
         int64_t aw = a_bytes >> 3, bw = b_bytes >> 3;
-        k_cat2_contig<uint64_t, 8><<<grid_blocks(outer * (aw + bw)), 256, 0, cudaStreamPerThread>>>(
+        k_cat2_contig<uint64_t, 8><<<grid_blocks(outer * (aw + bw)), 256, 0, fast_ops_stream()>>>(
             static_cast<const uint64_t*>(a), static_cast<const uint64_t*>(b),
             static_cast<uint64_t*>(out), outer, aw, bw);
     } else if (neg_a_elem_bytes != 8 && (a_bytes & 3) == 0 && (b_bytes & 3) == 0
@@ -398,13 +400,13 @@ void cuda_fast_cat2_contig(
         int64_t aw = a_bytes >> 2, bw = b_bytes >> 2;
         int bl = grid_blocks(outer * (aw + bw));
         if (neg_a_elem_bytes == 2)
-            k_cat2_contig<uint32_t, 2><<<bl, 256, 0, cudaStreamPerThread>>>(
+            k_cat2_contig<uint32_t, 2><<<bl, 256, 0, fast_ops_stream()>>>(
                 static_cast<const uint32_t*>(a), static_cast<const uint32_t*>(b), static_cast<uint32_t*>(out), outer, aw, bw);
         else if (neg_a_elem_bytes == 4)
-            k_cat2_contig<uint32_t, 4><<<bl, 256, 0, cudaStreamPerThread>>>(
+            k_cat2_contig<uint32_t, 4><<<bl, 256, 0, fast_ops_stream()>>>(
                 static_cast<const uint32_t*>(a), static_cast<const uint32_t*>(b), static_cast<uint32_t*>(out), outer, aw, bw);
         else
-            k_cat2_contig<uint32_t, 0><<<bl, 256, 0, cudaStreamPerThread>>>(
+            k_cat2_contig<uint32_t, 0><<<bl, 256, 0, fast_ops_stream()>>>(
                 static_cast<const uint32_t*>(a), static_cast<const uint32_t*>(b), static_cast<uint32_t*>(out), outer, aw, bw);
     } else if ((neg_a_elem_bytes == 0 || neg_a_elem_bytes == 2)
             && (a_bytes & 1) == 0 && (b_bytes & 1) == 0
@@ -412,13 +414,13 @@ void cuda_fast_cat2_contig(
         int64_t aw = a_bytes >> 1, bw = b_bytes >> 1;
         int bl = grid_blocks(outer * (aw + bw));
         if (neg_a_elem_bytes == 2)
-            k_cat2_contig<uint16_t, 2><<<bl, 256, 0, cudaStreamPerThread>>>(
+            k_cat2_contig<uint16_t, 2><<<bl, 256, 0, fast_ops_stream()>>>(
                 static_cast<const uint16_t*>(a), static_cast<const uint16_t*>(b), static_cast<uint16_t*>(out), outer, aw, bw);
         else
-            k_cat2_contig<uint16_t, 0><<<bl, 256, 0, cudaStreamPerThread>>>(
+            k_cat2_contig<uint16_t, 0><<<bl, 256, 0, fast_ops_stream()>>>(
                 static_cast<const uint16_t*>(a), static_cast<const uint16_t*>(b), static_cast<uint16_t*>(out), outer, aw, bw);
     } else {
-        k_cat2_contig<uint8_t, 0><<<grid_blocks(total_bytes), 256, 0, cudaStreamPerThread>>>(
+        k_cat2_contig<uint8_t, 0><<<grid_blocks(total_bytes), 256, 0, fast_ops_stream()>>>(
             static_cast<const uint8_t*>(a), static_cast<const uint8_t*>(b),
             static_cast<uint8_t*>(out), outer, a_bytes, b_bytes);
     }
@@ -451,22 +453,22 @@ void cuda_fast_cat2_strided4d(
             int64_t a_sz_v = (cat_dim == 3) ? (a_dim_size / vec16) : a_dim_size;
             int vblocks = grid_blocks(d0 * d1 * d2 * d3_v);
             if (neg_a && elem_bytes == 2)
-                k_cat2_strided4d_vec<int4, 2><<<vblocks, 256, 0, cudaStreamPerThread>>>(
+                k_cat2_strided4d_vec<int4, 2><<<vblocks, 256, 0, fast_ops_stream()>>>(
                     static_cast<const int4*>(a), static_cast<const int4*>(b), static_cast<int4*>(out),
                     d0, d1, d2, d3_v, cat_dim, a_sz_v,
                     sa0 / vec16, sa1 / vec16, sa2 / vec16, sb0 / vec16, sb1 / vec16, sb2 / vec16);
             else if (neg_a && elem_bytes == 4)
-                k_cat2_strided4d_vec<int4, 4><<<vblocks, 256, 0, cudaStreamPerThread>>>(
+                k_cat2_strided4d_vec<int4, 4><<<vblocks, 256, 0, fast_ops_stream()>>>(
                     static_cast<const int4*>(a), static_cast<const int4*>(b), static_cast<int4*>(out),
                     d0, d1, d2, d3_v, cat_dim, a_sz_v,
                     sa0 / vec16, sa1 / vec16, sa2 / vec16, sb0 / vec16, sb1 / vec16, sb2 / vec16);
             else if (neg_a && elem_bytes == 8)
-                k_cat2_strided4d_vec<int4, 8><<<vblocks, 256, 0, cudaStreamPerThread>>>(
+                k_cat2_strided4d_vec<int4, 8><<<vblocks, 256, 0, fast_ops_stream()>>>(
                     static_cast<const int4*>(a), static_cast<const int4*>(b), static_cast<int4*>(out),
                     d0, d1, d2, d3_v, cat_dim, a_sz_v,
                     sa0 / vec16, sa1 / vec16, sa2 / vec16, sb0 / vec16, sb1 / vec16, sb2 / vec16);
             else
-                k_cat2_strided4d_vec<int4, 0><<<vblocks, 256, 0, cudaStreamPerThread>>>(
+                k_cat2_strided4d_vec<int4, 0><<<vblocks, 256, 0, fast_ops_stream()>>>(
                     static_cast<const int4*>(a), static_cast<const int4*>(b), static_cast<int4*>(out),
                     d0, d1, d2, d3_v, cat_dim, a_sz_v,
                     sa0 / vec16, sa1 / vec16, sa2 / vec16, sb0 / vec16, sb1 / vec16, sb2 / vec16);
@@ -478,19 +480,19 @@ void cuda_fast_cat2_strided4d(
     if (neg_a) {
         switch (elem_bytes) {
             case 2:
-                k_cat2_strided4d<uint16_t, true><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                k_cat2_strided4d<uint16_t, true><<<blocks, 256, 0, fast_ops_stream()>>>(
                     static_cast<const uint16_t*>(a), static_cast<const uint16_t*>(b),
                     static_cast<uint16_t*>(out), d0, d1, d2, d3, cat_dim, a_dim_size,
                     sa0, sa1, sa2, sa3, sb0, sb1, sb2, sb3);
                 break;
             case 4:
-                k_cat2_strided4d<uint32_t, true><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                k_cat2_strided4d<uint32_t, true><<<blocks, 256, 0, fast_ops_stream()>>>(
                     static_cast<const uint32_t*>(a), static_cast<const uint32_t*>(b),
                     static_cast<uint32_t*>(out), d0, d1, d2, d3, cat_dim, a_dim_size,
                     sa0, sa1, sa2, sa3, sb0, sb1, sb2, sb3);
                 break;
             case 8:
-                k_cat2_strided4d<uint64_t, true><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                k_cat2_strided4d<uint64_t, true><<<blocks, 256, 0, fast_ops_stream()>>>(
                     static_cast<const uint64_t*>(a), static_cast<const uint64_t*>(b),
                     static_cast<uint64_t*>(out), d0, d1, d2, d3, cat_dim, a_dim_size,
                     sa0, sa1, sa2, sa3, sb0, sb1, sb2, sb3);
@@ -502,25 +504,25 @@ void cuda_fast_cat2_strided4d(
     }
     switch (elem_bytes) {
         case 1:
-            k_cat2_strided4d<uint8_t, false><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_cat2_strided4d<uint8_t, false><<<blocks, 256, 0, fast_ops_stream()>>>(
                 static_cast<const uint8_t*>(a), static_cast<const uint8_t*>(b),
                 static_cast<uint8_t*>(out), d0, d1, d2, d3, cat_dim, a_dim_size,
                 sa0, sa1, sa2, sa3, sb0, sb1, sb2, sb3);
             break;
         case 2:
-            k_cat2_strided4d<uint16_t, false><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_cat2_strided4d<uint16_t, false><<<blocks, 256, 0, fast_ops_stream()>>>(
                 static_cast<const uint16_t*>(a), static_cast<const uint16_t*>(b),
                 static_cast<uint16_t*>(out), d0, d1, d2, d3, cat_dim, a_dim_size,
                 sa0, sa1, sa2, sa3, sb0, sb1, sb2, sb3);
             break;
         case 4:
-            k_cat2_strided4d<uint32_t, false><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_cat2_strided4d<uint32_t, false><<<blocks, 256, 0, fast_ops_stream()>>>(
                 static_cast<const uint32_t*>(a), static_cast<const uint32_t*>(b),
                 static_cast<uint32_t*>(out), d0, d1, d2, d3, cat_dim, a_dim_size,
                 sa0, sa1, sa2, sa3, sb0, sb1, sb2, sb3);
             break;
         case 8:
-            k_cat2_strided4d<uint64_t, false><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_cat2_strided4d<uint64_t, false><<<blocks, 256, 0, fast_ops_stream()>>>(
                 static_cast<const uint64_t*>(a), static_cast<const uint64_t*>(b),
                 static_cast<uint64_t*>(out), d0, d1, d2, d3, cat_dim, a_dim_size,
                 sa0, sa1, sa2, sa3, sb0, sb1, sb2, sb3);
@@ -555,12 +557,12 @@ void cuda_fast_cat2_const(
             int4 fv = pack_fill_int4(fill_bits, elem_bytes);
             int vblocks = grid_blocks(d0 * d1 * d2 * d3_v);
             if (fill_first) {
-                k_cat2_const_4d<int4, true><<<vblocks, 256, 0, cudaStreamPerThread>>>(
+                k_cat2_const_4d<int4, true><<<vblocks, 256, 0, fast_ops_stream()>>>(
                     static_cast<const int4*>(x), static_cast<int4*>(out), fv,
                     d0, d1, d2, d3_v, cat_dim, a_sz_v,
                     sx0 / vec16, sx1 / vec16, sx2 / vec16, 1);
             } else {
-                k_cat2_const_4d<int4, false><<<vblocks, 256, 0, cudaStreamPerThread>>>(
+                k_cat2_const_4d<int4, false><<<vblocks, 256, 0, fast_ops_stream()>>>(
                     static_cast<const int4*>(x), static_cast<int4*>(out), fv,
                     d0, d1, d2, d3_v, cat_dim, a_sz_v,
                     sx0 / vec16, sx1 / vec16, sx2 / vec16, 1);
@@ -574,11 +576,11 @@ void cuda_fast_cat2_const(
         using T = decltype(tag);
         T fv = static_cast<T>(fill_bits);
         if (fill_first) {
-            k_cat2_const_4d<T, true><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_cat2_const_4d<T, true><<<blocks, 256, 0, fast_ops_stream()>>>(
                 static_cast<const T*>(x), static_cast<T*>(out), fv,
                 d0, d1, d2, d3, cat_dim, a_dim_size, sx0, sx1, sx2, sx3);
         } else {
-            k_cat2_const_4d<T, false><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_cat2_const_4d<T, false><<<blocks, 256, 0, fast_ops_stream()>>>(
                 static_cast<const T*>(x), static_cast<T*>(out), fv,
                 d0, d1, d2, d3, cat_dim, a_dim_size, sx0, sx1, sx2, sx3);
         }
@@ -674,13 +676,13 @@ void cuda_fast_cat_n_contig(
     int64_t row_w = acc;
     int blocks = grid_blocks(outer * row_w);
     if (shift == 4) {
-        k_cat_n_contig<int4><<<blocks, 256, 0, cudaStreamPerThread>>>(args, static_cast<int4*>(out), outer, row_w);
+        k_cat_n_contig<int4><<<blocks, 256, 0, fast_ops_stream()>>>(args, static_cast<int4*>(out), outer, row_w);
     } else if (shift == 2) {
-        k_cat_n_contig<uint32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(args, static_cast<uint32_t*>(out), outer, row_w);
+        k_cat_n_contig<uint32_t><<<blocks, 256, 0, fast_ops_stream()>>>(args, static_cast<uint32_t*>(out), outer, row_w);
     } else if (shift == 1) {
-        k_cat_n_contig<uint16_t><<<blocks, 256, 0, cudaStreamPerThread>>>(args, static_cast<uint16_t*>(out), outer, row_w);
+        k_cat_n_contig<uint16_t><<<blocks, 256, 0, fast_ops_stream()>>>(args, static_cast<uint16_t*>(out), outer, row_w);
     } else {
-        k_cat_n_contig<uint8_t><<<blocks, 256, 0, cudaStreamPerThread>>>(args, static_cast<uint8_t*>(out), outer, row_w);
+        k_cat_n_contig<uint8_t><<<blocks, 256, 0, fast_ops_stream()>>>(args, static_cast<uint8_t*>(out), outer, row_w);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -770,42 +772,42 @@ static void dispatch_gather_rows(
 
     if (row_bytes == 16 && a16) {
         int blocks = grid_blocks(num_idx);
-        k_gather_rows_1t<IdxT, int4, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(
+        k_gather_rows_1t<IdxT, int4, 1><<<blocks, 256, 0, fast_ops_stream()>>>(
             static_cast<const int4*>(src), idx, static_cast<int4*>(dst),
             num_in_rows, num_idx, fault);
         return;
     }
     if (row_bytes == 8 && a8) {
         int blocks = grid_blocks(num_idx);
-        k_gather_rows_1t<IdxT, uint64_t, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(
+        k_gather_rows_1t<IdxT, uint64_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(
             static_cast<const uint64_t*>(src), idx, static_cast<uint64_t*>(dst),
             num_in_rows, num_idx, fault);
         return;
     }
     if (row_bytes == 4 && a4) {
         int blocks = grid_blocks(num_idx);
-        k_gather_rows_1t<IdxT, uint32_t, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(
+        k_gather_rows_1t<IdxT, uint32_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(
             static_cast<const uint32_t*>(src), idx, static_cast<uint32_t*>(dst),
             num_in_rows, num_idx, fault);
         return;
     }
     if (row_bytes == 12 && a4) {
         int blocks = grid_blocks(num_idx);
-        k_gather_rows_1t<IdxT, uint32_t, 3><<<blocks, 256, 0, cudaStreamPerThread>>>(
+        k_gather_rows_1t<IdxT, uint32_t, 3><<<blocks, 256, 0, fast_ops_stream()>>>(
             static_cast<const uint32_t*>(src), idx, static_cast<uint32_t*>(dst),
             num_in_rows, num_idx, fault);
         return;
     }
     if (row_bytes == 2 && a2) {
         int blocks = grid_blocks(num_idx);
-        k_gather_rows_1t<IdxT, uint16_t, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(
+        k_gather_rows_1t<IdxT, uint16_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(
             static_cast<const uint16_t*>(src), idx, static_cast<uint16_t*>(dst),
             num_in_rows, num_idx, fault);
         return;
     }
     if (row_bytes == 1) {
         int blocks = grid_blocks(num_idx);
-        k_gather_rows_1t<IdxT, uint8_t, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(
+        k_gather_rows_1t<IdxT, uint8_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(
             static_cast<const uint8_t*>(src), idx, static_cast<uint8_t*>(dst),
             num_in_rows, num_idx, fault);
         return;
@@ -815,22 +817,22 @@ static void dispatch_gather_rows(
         using W = decltype(tag);
         if (words >= 16) {
             int blocks = grid_blocks(num_idx * 32);
-            k_gather_rows_subwarp<IdxT, W, 32><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_gather_rows_subwarp<IdxT, W, 32><<<blocks, 256, 0, fast_ops_stream()>>>(
                 static_cast<const W*>(src), idx, static_cast<W*>(dst),
                 num_in_rows, num_idx, words, fault);
         } else if (words >= 8) {
             int blocks = grid_blocks(num_idx * 16);
-            k_gather_rows_subwarp<IdxT, W, 16><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_gather_rows_subwarp<IdxT, W, 16><<<blocks, 256, 0, fast_ops_stream()>>>(
                 static_cast<const W*>(src), idx, static_cast<W*>(dst),
                 num_in_rows, num_idx, words, fault);
         } else if (words >= 4) {
             int blocks = grid_blocks(num_idx * 8);
-            k_gather_rows_subwarp<IdxT, W, 8><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_gather_rows_subwarp<IdxT, W, 8><<<blocks, 256, 0, fast_ops_stream()>>>(
                 static_cast<const W*>(src), idx, static_cast<W*>(dst),
                 num_in_rows, num_idx, words, fault);
         } else {
             int blocks = grid_blocks(num_idx * 4);
-            k_gather_rows_subwarp<IdxT, W, 4><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_gather_rows_subwarp<IdxT, W, 4><<<blocks, 256, 0, fast_ops_stream()>>>(
                 static_cast<const W*>(src), idx, static_cast<W*>(dst),
                 num_in_rows, num_idx, words, fault);
         }
@@ -1068,16 +1070,16 @@ static void dispatch_layer_norm(
 ) {
     if (hidden <= 512 && rows >= 64) {
         int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-        k_layer_norm_warp<DTYPE><<<blocks, 256, 0, cudaStreamPerThread>>>(
+        k_layer_norm_warp<DTYPE><<<blocks, 256, 0, fast_ops_stream()>>>(
             x, weight, bias, y, rows, hidden, eps);
     } else if (hidden <= 2048) {
         int threads = (hidden <= 128) ? 64 : ((hidden <= 512) ? 128 : 256);
         int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
-        k_layer_norm_block<DTYPE, true><<<blocks, threads, 0, cudaStreamPerThread>>>(
+        k_layer_norm_block<DTYPE, true><<<blocks, threads, 0, fast_ops_stream()>>>(
             x, weight, bias, y, rows, hidden, eps);
     } else {
         int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
-        k_layer_norm_block<DTYPE, false><<<blocks, 256, 0, cudaStreamPerThread>>>(
+        k_layer_norm_block<DTYPE, false><<<blocks, 256, 0, fast_ops_stream()>>>(
             x, weight, bias, y, rows, hidden, eps);
     }
 }
@@ -1874,7 +1876,7 @@ static void dispatch_layer_norm_strided(
             if (aligned && (hidden & 7) == 0 && norm_outer_strides_aligned(outer_layout, 8)) {
                 if (hidden <= 64) {
                     int blocks = static_cast<int>(std::min<int64_t>((rows + 31) / 32, 65535));
-                    k_layer_norm_16f_subwarp_vec8_strided<DTYPE, 8><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                    k_layer_norm_16f_subwarp_vec8_strided<DTYPE, 8><<<blocks, 256, 0, fast_ops_stream()>>>(
                         static_cast<const int4*>(x), static_cast<const int4*>(weight),
                         static_cast<const int4*>(bias), static_cast<int4*>(y),
                         outer_desc, rows, hidden, eps);
@@ -1882,7 +1884,7 @@ static void dispatch_layer_norm_strided(
                 }
                 if (hidden <= 128) {
                     int blocks = static_cast<int>(std::min<int64_t>((rows + 15) / 16, 65535));
-                    k_layer_norm_16f_subwarp_vec8_strided<DTYPE, 16><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                    k_layer_norm_16f_subwarp_vec8_strided<DTYPE, 16><<<blocks, 256, 0, fast_ops_stream()>>>(
                         static_cast<const int4*>(x), static_cast<const int4*>(weight),
                         static_cast<const int4*>(bias), static_cast<int4*>(y),
                         outer_desc, rows, hidden, eps);
@@ -1890,7 +1892,7 @@ static void dispatch_layer_norm_strided(
                 }
                 if (hidden <= 256) {
                     int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-                    k_layer_norm_16f_subwarp_vec8_strided<DTYPE, 32><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                    k_layer_norm_16f_subwarp_vec8_strided<DTYPE, 32><<<blocks, 256, 0, fast_ops_stream()>>>(
                         static_cast<const int4*>(x), static_cast<const int4*>(weight),
                         static_cast<const int4*>(bias), static_cast<int4*>(y),
                         outer_desc, rows, hidden, eps);
@@ -1899,20 +1901,20 @@ static void dispatch_layer_norm_strided(
                 if (hidden >= 512 && hidden <= 8192) {
                     int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
                     if (hidden <= 2048) {
-                        k_layer_norm_16f_vec8_strided<DTYPE, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                        k_layer_norm_16f_vec8_strided<DTYPE, 1><<<blocks, 256, 0, fast_ops_stream()>>>(
                             static_cast<const int4*>(x), static_cast<const int4*>(weight),
                             static_cast<const int4*>(bias), static_cast<int4*>(y),
                             outer_desc, rows, hidden, eps);
                         return;
                     }
                     if (hidden <= 4096) {
-                        k_layer_norm_16f_vec8_strided<DTYPE, 1><<<blocks, 512, 0, cudaStreamPerThread>>>(
+                        k_layer_norm_16f_vec8_strided<DTYPE, 1><<<blocks, 512, 0, fast_ops_stream()>>>(
                             static_cast<const int4*>(x), static_cast<const int4*>(weight),
                             static_cast<const int4*>(bias), static_cast<int4*>(y),
                             outer_desc, rows, hidden, eps);
                         return;
                     }
-                    k_layer_norm_16f_vec8_strided<DTYPE, 2><<<blocks, 512, 0, cudaStreamPerThread>>>(
+                    k_layer_norm_16f_vec8_strided<DTYPE, 2><<<blocks, 512, 0, fast_ops_stream()>>>(
                         static_cast<const int4*>(x), static_cast<const int4*>(weight),
                         static_cast<const int4*>(bias), static_cast<int4*>(y),
                         outer_desc, rows, hidden, eps);
@@ -1923,7 +1925,7 @@ static void dispatch_layer_norm_strided(
             if (aligned && (hidden & 3) == 0 && norm_outer_strides_aligned(outer_layout, 4)) {
                 if (hidden <= 64) {
                     int blocks = static_cast<int>(std::min<int64_t>((rows + 15) / 16, 65535));
-                    k_layer_norm_f32_subwarp_vec4_strided<16><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                    k_layer_norm_f32_subwarp_vec4_strided<16><<<blocks, 256, 0, fast_ops_stream()>>>(
                         static_cast<const float4*>(x), static_cast<const float4*>(weight),
                         static_cast<const float4*>(bias), static_cast<float4*>(y),
                         outer_desc, rows, hidden, eps);
@@ -1931,7 +1933,7 @@ static void dispatch_layer_norm_strided(
                 }
                 if (hidden <= 128) {
                     int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-                    k_layer_norm_f32_subwarp_vec4_strided<32><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                    k_layer_norm_f32_subwarp_vec4_strided<32><<<blocks, 256, 0, fast_ops_stream()>>>(
                         static_cast<const float4*>(x), static_cast<const float4*>(weight),
                         static_cast<const float4*>(bias), static_cast<float4*>(y),
                         outer_desc, rows, hidden, eps);
@@ -1940,20 +1942,20 @@ static void dispatch_layer_norm_strided(
                 if (hidden >= 512 && hidden <= 4096) {
                     int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
                     if (hidden <= 1024) {
-                        k_layer_norm_f32_vec4_strided<1><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                        k_layer_norm_f32_vec4_strided<1><<<blocks, 256, 0, fast_ops_stream()>>>(
                             static_cast<const float4*>(x), static_cast<const float4*>(weight),
                             static_cast<const float4*>(bias), static_cast<float4*>(y),
                             outer_desc, rows, hidden, eps);
                         return;
                     }
                     if (hidden <= 2048) {
-                        k_layer_norm_f32_vec4_strided<1><<<blocks, 512, 0, cudaStreamPerThread>>>(
+                        k_layer_norm_f32_vec4_strided<1><<<blocks, 512, 0, fast_ops_stream()>>>(
                             static_cast<const float4*>(x), static_cast<const float4*>(weight),
                             static_cast<const float4*>(bias), static_cast<float4*>(y),
                             outer_desc, rows, hidden, eps);
                         return;
                     }
-                    k_layer_norm_f32_vec4_strided<2><<<blocks, 512, 0, cudaStreamPerThread>>>(
+                    k_layer_norm_f32_vec4_strided<2><<<blocks, 512, 0, fast_ops_stream()>>>(
                         static_cast<const float4*>(x), static_cast<const float4*>(weight),
                         static_cast<const float4*>(bias), static_cast<float4*>(y),
                         outer_desc, rows, hidden, eps);
@@ -1965,29 +1967,29 @@ static void dispatch_layer_norm_strided(
     if (hidden <= 512 && rows >= 64) {
         int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
         if (unit_inner) {
-            k_layer_norm_warp_strided<DTYPE, true><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_layer_norm_warp_strided<DTYPE, true><<<blocks, 256, 0, fast_ops_stream()>>>(
                 x, weight, bias, y, outer_desc, rows, hidden, 1, w_stride, b_stride, eps);
         } else {
-            k_layer_norm_warp_strided<DTYPE, false><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_layer_norm_warp_strided<DTYPE, false><<<blocks, 256, 0, fast_ops_stream()>>>(
                 x, weight, bias, y, outer_desc, rows, hidden, x_inner_stride, w_stride, b_stride, eps);
         }
     } else if (hidden <= 2048) {
         int threads = (hidden <= 128) ? 64 : ((hidden <= 512) ? 128 : 256);
         int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
         if (unit_inner) {
-            k_layer_norm_block_strided<DTYPE, true, true><<<blocks, threads, 0, cudaStreamPerThread>>>(
+            k_layer_norm_block_strided<DTYPE, true, true><<<blocks, threads, 0, fast_ops_stream()>>>(
                 x, weight, bias, y, outer_desc, rows, hidden, 1, w_stride, b_stride, eps);
         } else {
-            k_layer_norm_block_strided<DTYPE, true, false><<<blocks, threads, 0, cudaStreamPerThread>>>(
+            k_layer_norm_block_strided<DTYPE, true, false><<<blocks, threads, 0, fast_ops_stream()>>>(
                 x, weight, bias, y, outer_desc, rows, hidden, x_inner_stride, w_stride, b_stride, eps);
         }
     } else {
         int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
         if (unit_inner) {
-            k_layer_norm_block_strided<DTYPE, false, true><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_layer_norm_block_strided<DTYPE, false, true><<<blocks, 256, 0, fast_ops_stream()>>>(
                 x, weight, bias, y, outer_desc, rows, hidden, 1, w_stride, b_stride, eps);
         } else {
-            k_layer_norm_block_strided<DTYPE, false, false><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_layer_norm_block_strided<DTYPE, false, false><<<blocks, 256, 0, fast_ops_stream()>>>(
                 x, weight, bias, y, outer_desc, rows, hidden, x_inner_stride, w_stride, b_stride, eps);
         }
     }
@@ -2285,20 +2287,20 @@ static void dispatch_rms_norm_impl(
         if (aligned && hidden >= 512 && hidden <= 8192 && (hidden & 7) == 0) {
             int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
             if (hidden <= 2048) {
-                k_rms_norm_16f_vec8<DTYPE, HAS_ADD, ROUND_BEFORE_WEIGHT, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                k_rms_norm_16f_vec8<DTYPE, HAS_ADD, ROUND_BEFORE_WEIGHT, 1><<<blocks, 256, 0, fast_ops_stream()>>>(
                     static_cast<const int4*>(x), static_cast<const int4*>(b),
                     static_cast<const int4*>(weight), static_cast<int4*>(y),
                     rows, hidden, eps);
                 return;
             }
             if (hidden <= 4096) {
-                k_rms_norm_16f_vec8<DTYPE, HAS_ADD, ROUND_BEFORE_WEIGHT, 1><<<blocks, 512, 0, cudaStreamPerThread>>>(
+                k_rms_norm_16f_vec8<DTYPE, HAS_ADD, ROUND_BEFORE_WEIGHT, 1><<<blocks, 512, 0, fast_ops_stream()>>>(
                     static_cast<const int4*>(x), static_cast<const int4*>(b),
                     static_cast<const int4*>(weight), static_cast<int4*>(y),
                     rows, hidden, eps);
                 return;
             }
-            k_rms_norm_16f_vec8<DTYPE, HAS_ADD, ROUND_BEFORE_WEIGHT, 2><<<blocks, 512, 0, cudaStreamPerThread>>>(
+            k_rms_norm_16f_vec8<DTYPE, HAS_ADD, ROUND_BEFORE_WEIGHT, 2><<<blocks, 512, 0, fast_ops_stream()>>>(
                 static_cast<const int4*>(x), static_cast<const int4*>(b),
                 static_cast<const int4*>(weight), static_cast<int4*>(y),
                 rows, hidden, eps);
@@ -2310,20 +2312,20 @@ static void dispatch_rms_norm_impl(
         if (aligned && hidden >= 512 && hidden <= 4096 && (hidden & 3) == 0) {
             int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
             if (hidden <= 1024) {
-                k_rms_norm_f32_vec4<HAS_ADD, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                k_rms_norm_f32_vec4<HAS_ADD, 1><<<blocks, 256, 0, fast_ops_stream()>>>(
                     static_cast<const float4*>(x), static_cast<const float4*>(b),
                     static_cast<const float4*>(weight), static_cast<float4*>(y),
                     rows, hidden, eps);
                 return;
             }
             if (hidden <= 2048) {
-                k_rms_norm_f32_vec4<HAS_ADD, 1><<<blocks, 512, 0, cudaStreamPerThread>>>(
+                k_rms_norm_f32_vec4<HAS_ADD, 1><<<blocks, 512, 0, fast_ops_stream()>>>(
                     static_cast<const float4*>(x), static_cast<const float4*>(b),
                     static_cast<const float4*>(weight), static_cast<float4*>(y),
                     rows, hidden, eps);
                 return;
             }
-            k_rms_norm_f32_vec4<HAS_ADD, 2><<<blocks, 512, 0, cudaStreamPerThread>>>(
+            k_rms_norm_f32_vec4<HAS_ADD, 2><<<blocks, 512, 0, fast_ops_stream()>>>(
                 static_cast<const float4*>(x), static_cast<const float4*>(b),
                 static_cast<const float4*>(weight), static_cast<float4*>(y),
                 rows, hidden, eps);
@@ -2334,19 +2336,19 @@ static void dispatch_rms_norm_impl(
         int wpb = (rows <= 8) ? 1 : ((rows <= 32) ? 4 : 8);
         int threads = wpb * 32;
         int blocks = static_cast<int>(std::min<int64_t>((rows + wpb - 1) / wpb, 65535));
-        k_rms_norm_warp<DTYPE, HAS_ADD, ROUND_BEFORE_WEIGHT><<<blocks, threads, 0, cudaStreamPerThread>>>(
+        k_rms_norm_warp<DTYPE, HAS_ADD, ROUND_BEFORE_WEIGHT><<<blocks, threads, 0, fast_ops_stream()>>>(
             x, b, weight, y, rows, hidden, eps);
     } else if (hidden <= 512 && rows >= 32) {
         int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-        k_rms_norm_warp<DTYPE, HAS_ADD, ROUND_BEFORE_WEIGHT><<<blocks, 256, 0, cudaStreamPerThread>>>(
+        k_rms_norm_warp<DTYPE, HAS_ADD, ROUND_BEFORE_WEIGHT><<<blocks, 256, 0, fast_ops_stream()>>>(
             x, b, weight, y, rows, hidden, eps);
     } else if (hidden <= 2048) {
         int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
-        k_rms_norm_block<DTYPE, HAS_ADD, true, ROUND_BEFORE_WEIGHT><<<blocks, 256, 0, cudaStreamPerThread>>>(
+        k_rms_norm_block<DTYPE, HAS_ADD, true, ROUND_BEFORE_WEIGHT><<<blocks, 256, 0, fast_ops_stream()>>>(
             x, b, weight, y, rows, hidden, eps);
     } else {
         int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
-        k_rms_norm_block<DTYPE, HAS_ADD, false, ROUND_BEFORE_WEIGHT><<<blocks, 256, 0, cudaStreamPerThread>>>(
+        k_rms_norm_block<DTYPE, HAS_ADD, false, ROUND_BEFORE_WEIGHT><<<blocks, 256, 0, fast_ops_stream()>>>(
             x, b, weight, y, rows, hidden, eps);
     }
 }
@@ -2718,21 +2720,21 @@ static void dispatch_rms_norm_strided_impl(
             if (aligned && (hidden & 7) == 0 && norm_outer_strides_aligned(outer_layout, 8)) {
                 if (hidden <= 64) {
                     int blocks = static_cast<int>(std::min<int64_t>((rows + 31) / 32, 65535));
-                    k_rms_norm_16f_subwarp_vec8_strided<DTYPE, ROUND_BEFORE_WEIGHT, 8><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                    k_rms_norm_16f_subwarp_vec8_strided<DTYPE, ROUND_BEFORE_WEIGHT, 8><<<blocks, 256, 0, fast_ops_stream()>>>(
                         static_cast<const int4*>(x), static_cast<const int4*>(weight),
                         static_cast<int4*>(y), outer_desc, rows, hidden, eps);
                     return;
                 }
                 if (hidden <= 128) {
                     int blocks = static_cast<int>(std::min<int64_t>((rows + 15) / 16, 65535));
-                    k_rms_norm_16f_subwarp_vec8_strided<DTYPE, ROUND_BEFORE_WEIGHT, 16><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                    k_rms_norm_16f_subwarp_vec8_strided<DTYPE, ROUND_BEFORE_WEIGHT, 16><<<blocks, 256, 0, fast_ops_stream()>>>(
                         static_cast<const int4*>(x), static_cast<const int4*>(weight),
                         static_cast<int4*>(y), outer_desc, rows, hidden, eps);
                     return;
                 }
                 if (hidden <= 256) {
                     int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-                    k_rms_norm_16f_subwarp_vec8_strided<DTYPE, ROUND_BEFORE_WEIGHT, 32><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                    k_rms_norm_16f_subwarp_vec8_strided<DTYPE, ROUND_BEFORE_WEIGHT, 32><<<blocks, 256, 0, fast_ops_stream()>>>(
                         static_cast<const int4*>(x), static_cast<const int4*>(weight),
                         static_cast<int4*>(y), outer_desc, rows, hidden, eps);
                     return;
@@ -2740,18 +2742,18 @@ static void dispatch_rms_norm_strided_impl(
                 if (hidden >= 512 && hidden <= 8192) {
                     int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
                     if (hidden <= 2048) {
-                        k_rms_norm_16f_vec8_strided<DTYPE, ROUND_BEFORE_WEIGHT, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                        k_rms_norm_16f_vec8_strided<DTYPE, ROUND_BEFORE_WEIGHT, 1><<<blocks, 256, 0, fast_ops_stream()>>>(
                             static_cast<const int4*>(x), static_cast<const int4*>(weight),
                             static_cast<int4*>(y), outer_desc, rows, hidden, eps);
                         return;
                     }
                     if (hidden <= 4096) {
-                        k_rms_norm_16f_vec8_strided<DTYPE, ROUND_BEFORE_WEIGHT, 1><<<blocks, 512, 0, cudaStreamPerThread>>>(
+                        k_rms_norm_16f_vec8_strided<DTYPE, ROUND_BEFORE_WEIGHT, 1><<<blocks, 512, 0, fast_ops_stream()>>>(
                             static_cast<const int4*>(x), static_cast<const int4*>(weight),
                             static_cast<int4*>(y), outer_desc, rows, hidden, eps);
                         return;
                     }
-                    k_rms_norm_16f_vec8_strided<DTYPE, ROUND_BEFORE_WEIGHT, 2><<<blocks, 512, 0, cudaStreamPerThread>>>(
+                    k_rms_norm_16f_vec8_strided<DTYPE, ROUND_BEFORE_WEIGHT, 2><<<blocks, 512, 0, fast_ops_stream()>>>(
                         static_cast<const int4*>(x), static_cast<const int4*>(weight),
                         static_cast<int4*>(y), outer_desc, rows, hidden, eps);
                     return;
@@ -2761,14 +2763,14 @@ static void dispatch_rms_norm_strided_impl(
             if (aligned && (hidden & 3) == 0 && norm_outer_strides_aligned(outer_layout, 4)) {
                 if (hidden <= 64) {
                     int blocks = static_cast<int>(std::min<int64_t>((rows + 15) / 16, 65535));
-                    k_rms_norm_f32_subwarp_vec4_strided<16><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                    k_rms_norm_f32_subwarp_vec4_strided<16><<<blocks, 256, 0, fast_ops_stream()>>>(
                         static_cast<const float4*>(x), static_cast<const float4*>(weight),
                         static_cast<float4*>(y), outer_desc, rows, hidden, eps);
                     return;
                 }
                 if (hidden <= 128) {
                     int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-                    k_rms_norm_f32_subwarp_vec4_strided<32><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                    k_rms_norm_f32_subwarp_vec4_strided<32><<<blocks, 256, 0, fast_ops_stream()>>>(
                         static_cast<const float4*>(x), static_cast<const float4*>(weight),
                         static_cast<float4*>(y), outer_desc, rows, hidden, eps);
                     return;
@@ -2776,18 +2778,18 @@ static void dispatch_rms_norm_strided_impl(
                 if (hidden >= 512 && hidden <= 4096) {
                     int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
                     if (hidden <= 1024) {
-                        k_rms_norm_f32_vec4_strided<1><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                        k_rms_norm_f32_vec4_strided<1><<<blocks, 256, 0, fast_ops_stream()>>>(
                             static_cast<const float4*>(x), static_cast<const float4*>(weight),
                             static_cast<float4*>(y), outer_desc, rows, hidden, eps);
                         return;
                     }
                     if (hidden <= 2048) {
-                        k_rms_norm_f32_vec4_strided<1><<<blocks, 512, 0, cudaStreamPerThread>>>(
+                        k_rms_norm_f32_vec4_strided<1><<<blocks, 512, 0, fast_ops_stream()>>>(
                             static_cast<const float4*>(x), static_cast<const float4*>(weight),
                             static_cast<float4*>(y), outer_desc, rows, hidden, eps);
                         return;
                     }
-                    k_rms_norm_f32_vec4_strided<2><<<blocks, 512, 0, cudaStreamPerThread>>>(
+                    k_rms_norm_f32_vec4_strided<2><<<blocks, 512, 0, fast_ops_stream()>>>(
                         static_cast<const float4*>(x), static_cast<const float4*>(weight),
                         static_cast<float4*>(y), outer_desc, rows, hidden, eps);
                     return;
@@ -2800,37 +2802,37 @@ static void dispatch_rms_norm_strided_impl(
         int threads = wpb * 32;
         int blocks = static_cast<int>(std::min<int64_t>((rows + wpb - 1) / wpb, 65535));
         if (unit_inner) {
-            k_rms_norm_warp_strided<DTYPE, ROUND_BEFORE_WEIGHT, true><<<blocks, threads, 0, cudaStreamPerThread>>>(
+            k_rms_norm_warp_strided<DTYPE, ROUND_BEFORE_WEIGHT, true><<<blocks, threads, 0, fast_ops_stream()>>>(
                 x, weight, y, outer_desc, rows, hidden, 1, w_stride, eps);
         } else {
-            k_rms_norm_warp_strided<DTYPE, ROUND_BEFORE_WEIGHT, false><<<blocks, threads, 0, cudaStreamPerThread>>>(
+            k_rms_norm_warp_strided<DTYPE, ROUND_BEFORE_WEIGHT, false><<<blocks, threads, 0, fast_ops_stream()>>>(
                 x, weight, y, outer_desc, rows, hidden, x_inner_stride, w_stride, eps);
         }
     } else if (hidden <= 512 && rows >= 32) {
         int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
         if (unit_inner) {
-            k_rms_norm_warp_strided<DTYPE, ROUND_BEFORE_WEIGHT, true><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_rms_norm_warp_strided<DTYPE, ROUND_BEFORE_WEIGHT, true><<<blocks, 256, 0, fast_ops_stream()>>>(
                 x, weight, y, outer_desc, rows, hidden, 1, w_stride, eps);
         } else {
-            k_rms_norm_warp_strided<DTYPE, ROUND_BEFORE_WEIGHT, false><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_rms_norm_warp_strided<DTYPE, ROUND_BEFORE_WEIGHT, false><<<blocks, 256, 0, fast_ops_stream()>>>(
                 x, weight, y, outer_desc, rows, hidden, x_inner_stride, w_stride, eps);
         }
     } else if (hidden <= 2048) {
         int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
         if (unit_inner) {
-            k_rms_norm_block_strided<DTYPE, true, ROUND_BEFORE_WEIGHT, true><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_rms_norm_block_strided<DTYPE, true, ROUND_BEFORE_WEIGHT, true><<<blocks, 256, 0, fast_ops_stream()>>>(
                 x, weight, y, outer_desc, rows, hidden, 1, w_stride, eps);
         } else {
-            k_rms_norm_block_strided<DTYPE, true, ROUND_BEFORE_WEIGHT, false><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_rms_norm_block_strided<DTYPE, true, ROUND_BEFORE_WEIGHT, false><<<blocks, 256, 0, fast_ops_stream()>>>(
                 x, weight, y, outer_desc, rows, hidden, x_inner_stride, w_stride, eps);
         }
     } else {
         int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
         if (unit_inner) {
-            k_rms_norm_block_strided<DTYPE, false, ROUND_BEFORE_WEIGHT, true><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_rms_norm_block_strided<DTYPE, false, ROUND_BEFORE_WEIGHT, true><<<blocks, 256, 0, fast_ops_stream()>>>(
                 x, weight, y, outer_desc, rows, hidden, 1, w_stride, eps);
         } else {
-            k_rms_norm_block_strided<DTYPE, false, ROUND_BEFORE_WEIGHT, false><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_rms_norm_block_strided<DTYPE, false, ROUND_BEFORE_WEIGHT, false><<<blocks, 256, 0, fast_ops_stream()>>>(
                 x, weight, y, outer_desc, rows, hidden, x_inner_stride, w_stride, eps);
         }
     }
@@ -3285,19 +3287,19 @@ void cuda_fast_silu(const void* x, void* y, int64_t n, int dtype_id) {
     if (dtype_id == 1) {
         if (aligned4 && (n & 1) == 0) {
             int64_t n2 = n >> 1;
-            k_silu_16f_vec2<false><<<grid_blocks(n2), 256, 0, cudaStreamPerThread>>>(
+            k_silu_16f_vec2<false><<<grid_blocks(n2), 256, 0, fast_ops_stream()>>>(
                 static_cast<const uint32_t*>(x), static_cast<uint32_t*>(y), n2);
         } else {
-            k_silu_16f_scalar<false><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(
+            k_silu_16f_scalar<false><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(
                 static_cast<const uint16_t*>(x), static_cast<uint16_t*>(y), n);
         }
     } else if (dtype_id == 2) {
         if (aligned4 && (n & 1) == 0) {
             int64_t n2 = n >> 1;
-            k_silu_16f_vec2<true><<<grid_blocks(n2), 256, 0, cudaStreamPerThread>>>(
+            k_silu_16f_vec2<true><<<grid_blocks(n2), 256, 0, fast_ops_stream()>>>(
                 static_cast<const uint32_t*>(x), static_cast<uint32_t*>(y), n2);
         } else {
-            k_silu_16f_scalar<true><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(
+            k_silu_16f_scalar<true><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(
                 static_cast<const uint16_t*>(x), static_cast<uint16_t*>(y), n);
         }
     }
@@ -3313,16 +3315,16 @@ void cuda_fast_cumminmax_f32(
         int blocks = static_cast<int>(std::min<int64_t>((outer + 7) / 8, 65535));
         if (blocks < 1) blocks = 1;
         if (is_min) {
-            k_cumminmax_warp_f32<1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, vals, idxs, outer, dim_size);
+            k_cumminmax_warp_f32<1><<<blocks, 256, 0, fast_ops_stream()>>>(x, vals, idxs, outer, dim_size);
         } else {
-            k_cumminmax_warp_f32<0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, vals, idxs, outer, dim_size);
+            k_cumminmax_warp_f32<0><<<blocks, 256, 0, fast_ops_stream()>>>(x, vals, idxs, outer, dim_size);
         }
     } else {
         int blocks = grid_blocks(outer * inner);
         if (is_min) {
-            k_cumminmax_strided_f32<1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, vals, idxs, outer, dim_size, inner);
+            k_cumminmax_strided_f32<1><<<blocks, 256, 0, fast_ops_stream()>>>(x, vals, idxs, outer, dim_size, inner);
         } else {
-            k_cumminmax_strided_f32<0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, vals, idxs, outer, dim_size, inner);
+            k_cumminmax_strided_f32<0><<<blocks, 256, 0, fast_ops_stream()>>>(x, vals, idxs, outer, dim_size, inner);
         }
     }
     checkCudaErrors(cudaGetLastError());
@@ -3333,16 +3335,16 @@ void cuda_fast_histc_f32(
     int64_t n, int64_t bins, float min_val, float max_val
 ) {
     if (bins <= 0) return;
-    checkCudaErrors(cudaMemsetAsync(out, 0, static_cast<size_t>(bins) * sizeof(float), cudaStreamPerThread));
+    checkCudaErrors(cudaMemsetAsync(out, 0, static_cast<size_t>(bins) * sizeof(float), fast_ops_stream()));
     if (n <= 0 || !(max_val > min_val)) return;
     float inv_bin_len = static_cast<float>(static_cast<double>(bins) / (static_cast<double>(max_val) - static_cast<double>(min_val)));
     if (bins <= 4096) {
         int blocks = static_cast<int>(std::min<int64_t>(grid_blocks(n, 256), 256));
         size_t smem = static_cast<size_t>(bins) * sizeof(float);
-        k_histc_smem_f32<<<blocks, 256, smem, cudaStreamPerThread>>>(
+        k_histc_smem_f32<<<blocks, 256, smem, fast_ops_stream()>>>(
             x, out, n, static_cast<int>(bins), min_val, max_val, inv_bin_len);
     } else {
-        k_histc_global_f32<<<grid_blocks(n, 256), 256, 0, cudaStreamPerThread>>>(
+        k_histc_global_f32<<<grid_blocks(n, 256), 256, 0, fast_ops_stream()>>>(
             x, out, n, bins, min_val, max_val, inv_bin_len);
     }
     checkCudaErrors(cudaGetLastError());
@@ -3354,9 +3356,9 @@ void cuda_fast_cross_f32(
 ) {
     if (outer <= 0 || inner <= 0) return;
     if (inner == 1) {
-        k_cross_inner1_f32<<<grid_blocks(outer), 256, 0, cudaStreamPerThread>>>(a, b, out, outer);
+        k_cross_inner1_f32<<<grid_blocks(outer), 256, 0, fast_ops_stream()>>>(a, b, out, outer);
     } else {
-        k_cross_strided_f32<<<grid_blocks(outer * inner), 256, 0, cudaStreamPerThread>>>(a, b, out, outer, inner);
+        k_cross_strided_f32<<<grid_blocks(outer * inner), 256, 0, fast_ops_stream()>>>(a, b, out, outer, inner);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -3366,8 +3368,8 @@ void cuda_fast_dot_f32(
     int64_t n, int n_blocks
 ) {
     if (n <= 0 || n_blocks <= 0) return;
-    k_dot_stage1_f32<<<n_blocks, 256, 0, cudaStreamPerThread>>>(a, b, part_buf, n);
-    k_dot_stage2<0><<<1, 256, 0, cudaStreamPerThread>>>(part_buf, out, n_blocks);
+    k_dot_stage1_f32<<<n_blocks, 256, 0, fast_ops_stream()>>>(a, b, part_buf, n);
+    k_dot_stage2<0><<<1, 256, 0, fast_ops_stream()>>>(part_buf, out, n_blocks);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -3377,13 +3379,13 @@ void cuda_fast_dot_16f(
 ) {
     if (n <= 0 || n_blocks <= 0) return;
     if (is_bf16) {
-        k_dot_stage1_16f<true><<<n_blocks, 256, 0, cudaStreamPerThread>>>(
+        k_dot_stage1_16f<true><<<n_blocks, 256, 0, fast_ops_stream()>>>(
             static_cast<const uint16_t*>(a), static_cast<const uint16_t*>(b), part_buf, n);
-        k_dot_stage2<2><<<1, 256, 0, cudaStreamPerThread>>>(part_buf, out, n_blocks);
+        k_dot_stage2<2><<<1, 256, 0, fast_ops_stream()>>>(part_buf, out, n_blocks);
     } else {
-        k_dot_stage1_16f<false><<<n_blocks, 256, 0, cudaStreamPerThread>>>(
+        k_dot_stage1_16f<false><<<n_blocks, 256, 0, fast_ops_stream()>>>(
             static_cast<const uint16_t*>(a), static_cast<const uint16_t*>(b), part_buf, n);
-        k_dot_stage2<1><<<1, 256, 0, cudaStreamPerThread>>>(part_buf, out, n_blocks);
+        k_dot_stage2<1><<<1, 256, 0, fast_ops_stream()>>>(part_buf, out, n_blocks);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -3396,22 +3398,22 @@ void cuda_fast_where(
     int blocks = grid_blocks(n);
     switch (elem_bytes) {
         case 1:
-            k_where_contig<uint8_t><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_where_contig<uint8_t><<<blocks, 256, 0, fast_ops_stream()>>>(
                 cond, static_cast<const uint8_t*>(a), static_cast<const uint8_t*>(b),
                 static_cast<uint8_t*>(out), n);
             break;
         case 2:
-            k_where_contig<uint16_t><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_where_contig<uint16_t><<<blocks, 256, 0, fast_ops_stream()>>>(
                 cond, static_cast<const uint16_t*>(a), static_cast<const uint16_t*>(b),
                 static_cast<uint16_t*>(out), n);
             break;
         case 4:
-            k_where_contig<uint32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_where_contig<uint32_t><<<blocks, 256, 0, fast_ops_stream()>>>(
                 cond, static_cast<const uint32_t*>(a), static_cast<const uint32_t*>(b),
                 static_cast<uint32_t*>(out), n);
             break;
         case 8:
-            k_where_contig<uint64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_where_contig<uint64_t><<<blocks, 256, 0, fast_ops_stream()>>>(
                 cond, static_cast<const uint64_t*>(a), static_cast<const uint64_t*>(b),
                 static_cast<uint64_t*>(out), n);
             break;
@@ -3424,7 +3426,7 @@ void cuda_fast_arange_i64(int64_t* out, int64_t start, int64_t step, int64_t n) 
     if (n <= 0) return;
     int threads = (n <= 64) ? 64 : 256;
     int blocks = static_cast<int>(std::min<int64_t>((n + threads - 1) / threads, 65535));
-    k_arange_i64<<<blocks, threads, 0, cudaStreamPerThread>>>(out, start, step, n);
+    k_arange_i64<<<blocks, threads, 0, fast_ops_stream()>>>(out, start, step, n);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -3487,17 +3489,17 @@ static void launch_slice_fill_t(T* dst, const SliceFillArgs& args, T val) {
     if (args.total <= 0) return;
     int blocks = grid_blocks(args.total);
     if (args.rank == 0) {
-        k_slice_fill_1d<T><<<1, 1, 0, cudaStreamPerThread>>>(dst, args.base_offset, 1, 1, val);
+        k_slice_fill_1d<T><<<1, 1, 0, fast_ops_stream()>>>(dst, args.base_offset, 1, 1, val);
     } else if (args.rank == 1) {
-        k_slice_fill_1d<T><<<blocks, 256, 0, cudaStreamPerThread>>>(
+        k_slice_fill_1d<T><<<blocks, 256, 0, fast_ops_stream()>>>(
             dst, args.base_offset, args.steps[0] * args.strides[0], args.lens[0], val);
     } else if (args.rank == 2) {
-        k_slice_fill_2d<T><<<blocks, 256, 0, cudaStreamPerThread>>>(
+        k_slice_fill_2d<T><<<blocks, 256, 0, fast_ops_stream()>>>(
             dst, args.base_offset,
             args.steps[0] * args.strides[0], args.steps[1] * args.strides[1],
             args.lens[1], args.total, val);
     } else {
-        k_slice_fill_nd<T><<<blocks, 256, 0, cudaStreamPerThread>>>(dst, args, val);
+        k_slice_fill_nd<T><<<blocks, 256, 0, fast_ops_stream()>>>(dst, args, val);
     }
 }
 
@@ -3548,6 +3550,303 @@ void cuda_fast_slice_fill(
         case 3: launch_slice_fill_t<int32_t>(static_cast<int32_t*>(dst), args, static_cast<int32_t>(fill_val)); break;
         case 4: launch_slice_fill_t<int64_t>(static_cast<int64_t*>(dst), args, static_cast<int64_t>(fill_val)); break;
         case 5: launch_slice_fill_t<uint8_t>(static_cast<uint8_t*>(dst), args, fill_val != 0.0 ? 1u : 0u); break;
+        default: break;
+    }
+    checkCudaErrors(cudaGetLastError());
+}
+
+// ============================================================================
+// Basic-slice N-D tensor write (e.g. KV-cache k_cache[:, :, pos:pos+L, :] = k)
+// & strided-to-dense materialization (including stride-0 expanded GQA views)
+// ============================================================================
+namespace {
+
+struct StridedCopyArgs {
+    int64_t base_offset;
+    int64_t strides[8];
+    int64_t lens[8];
+    int64_t total;
+    int rank;
+};
+
+template <typename T>
+__global__ void k_slice_write_2d_contig_inner(
+    T* __restrict__ dst, const T* __restrict__ src,
+    int64_t base_offset, int64_t row_stride, int64_t cols, int64_t total
+) {
+    int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = tid; i < total; i += step) {
+        int64_t r = i / cols;
+        int64_t c = i - r * cols;
+        dst[base_offset + r * row_stride + c] = src[i];
+    }
+}
+
+template <typename T>
+__global__ void k_slice_write_nd(
+    T* __restrict__ dst, const T* __restrict__ src, StridedCopyArgs args
+) {
+    int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = tid; i < args.total; i += step) {
+        int64_t rem = i;
+        int64_t off = args.base_offset;
+        #pragma unroll
+        for (int d = 7; d >= 0; --d) {
+            if (d < args.rank) {
+                int64_t l = args.lens[d];
+                int64_t q = rem / l;
+                int64_t idx = rem - q * l;
+                off += idx * args.strides[d];
+                rem = q;
+            }
+        }
+        dst[off] = src[i];
+    }
+}
+
+template <typename T>
+static void launch_slice_write_t(void* dst_v, const void* src_v, const StridedCopyArgs& args, cudaStream_t stream) {
+    auto* dst = static_cast<T*>(dst_v);
+    const auto* src = static_cast<const T*>(src_v);
+    int64_t raw_blocks = (args.total + 255) / 256;
+    int blocks = raw_blocks > 65535 ? 65535 : (raw_blocks < 1 ? 1 : static_cast<int>(raw_blocks));
+    if (args.rank == 2 && args.strides[1] == 1) {
+        k_slice_write_2d_contig_inner<T><<<blocks, 256, 0, stream>>>(
+            dst, src, args.base_offset, args.strides[0], args.lens[1], args.total);
+    } else {
+        k_slice_write_nd<T><<<blocks, 256, 0, stream>>>(dst, src, args);
+    }
+}
+
+template <typename T>
+__global__ void k_strided_to_dense_2d_contig_inner(
+    T* __restrict__ dst, const T* __restrict__ src,
+    int64_t row_stride, int64_t cols, int64_t total
+) {
+    int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = tid; i < total; i += step) {
+        int64_t r = i / cols;
+        int64_t c = i - r * cols;
+        dst[i] = src[r * row_stride + c];
+    }
+}
+
+template <typename T>
+__global__ void k_strided_to_dense_nd(
+    T* __restrict__ dst, const T* __restrict__ src, StridedCopyArgs args
+) {
+    int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = tid; i < args.total; i += step) {
+        int64_t rem = i;
+        int64_t off = 0;
+        #pragma unroll
+        for (int d = 7; d >= 0; --d) {
+            if (d < args.rank) {
+                int64_t l = args.lens[d];
+                int64_t q = rem / l;
+                int64_t idx = rem - q * l;
+                off += idx * args.strides[d];
+                rem = q;
+            }
+        }
+        dst[i] = src[off];
+    }
+}
+
+template <typename T>
+static void launch_strided_to_dense_t(void* dst_v, const void* src_v, const StridedCopyArgs& args, cudaStream_t stream) {
+    auto* dst = static_cast<T*>(dst_v);
+    const auto* src = static_cast<const T*>(src_v);
+    int64_t raw_blocks = (args.total + 255) / 256;
+    int blocks = raw_blocks > 65535 ? 65535 : (raw_blocks < 1 ? 1 : static_cast<int>(raw_blocks));
+    if (args.rank == 2 && args.strides[1] == 1) {
+        k_strided_to_dense_2d_contig_inner<T><<<blocks, 256, 0, stream>>>(
+            dst, src, args.strides[0], args.lens[1], args.total);
+    } else {
+        k_strided_to_dense_nd<T><<<blocks, 256, 0, stream>>>(dst, src, args);
+    }
+}
+
+static inline bool checked_mul_i64(int64_t a, int64_t b, int64_t& out) {
+    return !__builtin_mul_overflow(a, b, &out);
+}
+
+static inline bool checked_add_i64(int64_t a, int64_t b, int64_t& out) {
+    return !__builtin_add_overflow(a, b, &out);
+}
+
+} // namespace
+
+void cuda_fast_slice_write_nd(
+    void* dst, const void* src,
+    const int64_t* dst_strides, const int64_t* starts,
+    const int64_t* lens, const int64_t* steps,
+    int rank, int elem_bytes
+) {
+    if (rank < 1 || rank > 8) return;
+    if (elem_bytes != 1 && elem_bytes != 2 && elem_bytes != 4 && elem_bytes != 8) return;
+    StridedCopyArgs args{};
+    args.base_offset = 0;
+    args.total = 1;
+    args.rank = 0;
+    for (int d = 0; d < rank; ++d) {
+        if (lens[d] <= 0) return;
+        int64_t start_off = 0;
+        CHECK(checked_mul_i64(starts[d], dst_strides[d], start_off)
+              && checked_add_i64(args.base_offset, start_off, args.base_offset))
+            << "cuda_fast_slice_write_nd offset overflow";
+        if (lens[d] > 1) {
+            int64_t eff_stride = 0;
+            CHECK(checked_mul_i64(steps[d], dst_strides[d], eff_stride))
+                << "cuda_fast_slice_write_nd stride overflow";
+            int64_t expected_outer = 0;
+            if (args.rank > 0 && checked_mul_i64(eff_stride, lens[d], expected_outer)
+                    && args.strides[args.rank - 1] == expected_outer) {
+                CHECK(checked_mul_i64(args.lens[args.rank - 1], lens[d], args.lens[args.rank - 1]))
+                    << "cuda_fast_slice_write_nd length overflow";
+                args.strides[args.rank - 1] = eff_stride;
+            } else {
+                args.strides[args.rank] = eff_stride;
+                args.lens[args.rank] = lens[d];
+                args.rank++;
+            }
+            CHECK(checked_mul_i64(args.total, lens[d], args.total))
+                << "cuda_fast_slice_write_nd total elements overflow";
+        }
+    }
+    int64_t base_bytes = 0;
+    CHECK(checked_mul_i64(args.base_offset, static_cast<int64_t>(elem_bytes), base_bytes))
+        << "cuda_fast_slice_write_nd base byte offset overflow";
+    cudaStream_t stream = fast_ops_stream();
+    if (args.rank == 0 || (args.rank == 1 && args.strides[0] == 1)) {
+        char* dst_p = static_cast<char*>(dst) + base_bytes;
+        checkCudaErrors(cudaMemcpyAsync(
+            dst_p, src, static_cast<size_t>(args.total) * static_cast<size_t>(elem_bytes),
+            cudaMemcpyDeviceToDevice, stream));
+        return;
+    }
+    if (args.rank >= 2 && args.strides[args.rank - 1] == 1) {
+        int64_t inner_bytes = 0;
+        const bool inner_ok = checked_mul_i64(
+            args.lens[args.rank - 1], static_cast<int64_t>(elem_bytes), inner_bytes);
+        char* aligned_dst = static_cast<char*>(dst) + base_bytes;
+        bool vec16 = inner_ok && (inner_bytes % 16 == 0)
+            && (reinterpret_cast<uintptr_t>(aligned_dst) % 16 == 0)
+            && (reinterpret_cast<uintptr_t>(src) % 16 == 0);
+        if (vec16) {
+            for (int d = 0; d < args.rank - 1; ++d) {
+                int64_t stride_bytes = 0;
+                if (!checked_mul_i64(args.strides[d], static_cast<int64_t>(elem_bytes), stride_bytes)
+                        || (stride_bytes % 16 != 0)) {
+                    vec16 = false;
+                    break;
+                }
+            }
+        }
+        if (vec16) {
+            StridedCopyArgs vargs = args;
+            int scale = 16 / elem_bytes;
+            // Start from `aligned_dst` with base_offset == 0 so an unaligned
+            // destination view whose `dst + base_offset * elem_bytes` is 16B-aligned
+            // writes at the exact target offset instead of truncating base_offset / scale.
+            vargs.base_offset = 0;
+            vargs.lens[vargs.rank - 1] /= scale;
+            for (int d = 0; d < vargs.rank - 1; ++d) vargs.strides[d] /= scale;
+            vargs.total /= scale;
+            g_test_slice_write_vec16_count.fetch_add(1, std::memory_order_relaxed);
+            launch_slice_write_t<uint4>(aligned_dst, src, vargs, stream);
+            checkCudaErrors(cudaGetLastError());
+            return;
+        }
+    }
+    switch (elem_bytes) {
+        case 1: launch_slice_write_t<uint8_t>(dst, src, args, stream); break;
+        case 2: launch_slice_write_t<uint16_t>(dst, src, args, stream); break;
+        case 4: launch_slice_write_t<uint32_t>(dst, src, args, stream); break;
+        case 8: launch_slice_write_t<uint64_t>(dst, src, args, stream); break;
+        default: break;
+    }
+    checkCudaErrors(cudaGetLastError());
+}
+
+uint64_t cuda_fast_ops_test_slice_write_vec16_count() {
+    return g_test_slice_write_vec16_count.load(std::memory_order_acquire);
+}
+
+void cuda_fast_strided_to_dense(
+    void* dst, const void* src,
+    const int64_t* shape, const int64_t* src_strides,
+    int rank, int elem_bytes
+) {
+    if (rank < 1 || rank > 8) return;
+    if (elem_bytes != 1 && elem_bytes != 2 && elem_bytes != 4 && elem_bytes != 8) return;
+    StridedCopyArgs args{};
+    args.base_offset = 0;
+    args.total = 1;
+    args.rank = 0;
+    for (int d = 0; d < rank; ++d) {
+        if (shape[d] <= 0) return;
+        if (shape[d] > 1) {
+            int64_t st = src_strides[d];
+            int64_t expected_outer = 0;
+            if (args.rank > 0 && st > 0 && checked_mul_i64(st, shape[d], expected_outer)
+                    && args.strides[args.rank - 1] == expected_outer) {
+                CHECK(checked_mul_i64(args.lens[args.rank - 1], shape[d], args.lens[args.rank - 1]))
+                    << "cuda_fast_strided_to_dense length overflow";
+                args.strides[args.rank - 1] = st;
+            } else {
+                args.strides[args.rank] = st;
+                args.lens[args.rank] = shape[d];
+                args.rank++;
+            }
+            CHECK(checked_mul_i64(args.total, shape[d], args.total))
+                << "cuda_fast_strided_to_dense total elements overflow";
+        }
+    }
+    cudaStream_t stream = fast_ops_stream();
+    if (args.rank == 0 || (args.rank == 1 && args.strides[0] == 1)) {
+        checkCudaErrors(cudaMemcpyAsync(
+            dst, src, static_cast<size_t>(args.total) * static_cast<size_t>(elem_bytes),
+            cudaMemcpyDeviceToDevice, stream));
+        return;
+    }
+    if (args.rank >= 2 && args.strides[args.rank - 1] == 1) {
+        int64_t inner_bytes = 0;
+        const bool inner_ok = checked_mul_i64(
+            args.lens[args.rank - 1], static_cast<int64_t>(elem_bytes), inner_bytes);
+        bool vec16 = inner_ok && (inner_bytes % 16 == 0)
+            && (reinterpret_cast<uintptr_t>(dst) % 16 == 0)
+            && (reinterpret_cast<uintptr_t>(src) % 16 == 0);
+        if (vec16) {
+            for (int d = 0; d < args.rank - 1; ++d) {
+                int64_t stride_bytes = 0;
+                if (!checked_mul_i64(args.strides[d], static_cast<int64_t>(elem_bytes), stride_bytes)
+                        || (stride_bytes % 16 != 0)) {
+                    vec16 = false;
+                    break;
+                }
+            }
+        }
+        if (vec16) {
+            StridedCopyArgs vargs = args;
+            int scale = 16 / elem_bytes;
+            vargs.lens[vargs.rank - 1] /= scale;
+            for (int d = 0; d < vargs.rank - 1; ++d) vargs.strides[d] /= scale;
+            vargs.total /= scale;
+            launch_strided_to_dense_t<uint4>(dst, src, vargs, stream);
+            checkCudaErrors(cudaGetLastError());
+            return;
+        }
+    }
+    switch (elem_bytes) {
+        case 1: launch_strided_to_dense_t<uint8_t>(dst, src, args, stream); break;
+        case 2: launch_strided_to_dense_t<uint16_t>(dst, src, args, stream); break;
+        case 4: launch_strided_to_dense_t<uint32_t>(dst, src, args, stream); break;
+        case 8: launch_strided_to_dense_t<uint64_t>(dst, src, args, stream); break;
         default: break;
     }
     checkCudaErrors(cudaGetLastError());
@@ -3620,29 +3919,29 @@ void cuda_fast_silu_mul(const void* x, const void* y, void* out, int64_t n, int 
     if (dtype_id == 0) {
         if ((n & 3) == 0 && (align & 15u) == 0) {
             int64_t n4 = n >> 2;
-            k_silu_mul_f32_vec4<<<grid_blocks(n4), 256, 0, cudaStreamPerThread>>>(
+            k_silu_mul_f32_vec4<<<grid_blocks(n4), 256, 0, fast_ops_stream()>>>(
                 static_cast<const float4*>(x), static_cast<const float4*>(y),
                 static_cast<float4*>(out), n4);
         } else {
-            k_silu_mul_scalar<0><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(x, y, out, n);
+            k_silu_mul_scalar<0><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(x, y, out, n);
         }
     } else if (dtype_id == 1) {
         if ((n & 7) == 0 && (align & 15u) == 0) {
             int64_t n8 = n >> 3;
-            k_silu_mul_16f_vec8<0><<<grid_blocks(n8), 256, 0, cudaStreamPerThread>>>(
+            k_silu_mul_16f_vec8<0><<<grid_blocks(n8), 256, 0, fast_ops_stream()>>>(
                 static_cast<const int4*>(x), static_cast<const int4*>(y),
                 static_cast<int4*>(out), n8);
         } else {
-            k_silu_mul_scalar<1><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(x, y, out, n);
+            k_silu_mul_scalar<1><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(x, y, out, n);
         }
     } else if (dtype_id == 2) {
         if ((n & 7) == 0 && (align & 15u) == 0) {
             int64_t n8 = n >> 3;
-            k_silu_mul_16f_vec8<1><<<grid_blocks(n8), 256, 0, cudaStreamPerThread>>>(
+            k_silu_mul_16f_vec8<1><<<grid_blocks(n8), 256, 0, fast_ops_stream()>>>(
                 static_cast<const int4*>(x), static_cast<const int4*>(y),
                 static_cast<int4*>(out), n8);
         } else {
-            k_silu_mul_scalar<2><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(x, y, out, n);
+            k_silu_mul_scalar<2><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(x, y, out, n);
         }
     }
     checkCudaErrors(cudaGetLastError());

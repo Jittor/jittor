@@ -1837,6 +1837,44 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
         }
 
         Allocator* regular_alloc = nullptr;
+        const bool user_stream_active = backend_compute_stream_has_active_user_stream();
+        // When a non-default user stream is active, never hand out a direct
+        // alias to fixed graph output buffers (a subsequent replay on another
+        // stream could overwrite them while this stream is still reading).
+        allow_direct_out = !user_stream_active && detach_and_bump_cuda_step_direct_outputs(
+            state->direct_out_state.get(), state->graph_outs, false, true);
+        if (user_stream_active) {
+            detach_and_bump_cuda_step_direct_outputs(
+                state->direct_out_state.get(), state->graph_outs, true, true);
+        }
+        // Pre-allocate snapshot buffers on the caller's active stream before
+        // entering the PTDS replay relay so returned tensors stay owned by it.
+        vector<bool> direct_mask(n_outs, false);
+        for (size_t i = 0; i < n_outs; ++i) {
+            Var* val = state->graph_outs[i]->var;
+            const bool direct_i = allow_direct_out
+                && (outer_no_grad || !state->out_requires_grad[i])
+                && val->is_finished() && val->is_stop_grad()
+                && val->allocator && val->allocator->can_share();
+            direct_mask[i] = direct_i;
+            if (direct_i) {
+                snapshots.push_back(VarPtr{});
+                continue;
+            }
+            if (!regular_alloc) regular_alloc = get_regular_allocator(device, false);
+            VarPtr snap(val->shape, val->dtype());
+            snap->placement = val->placement;
+            snap->device_id = val->device_id;
+            if (!outer_no_grad && state->out_requires_grad[i]
+                    && (val->dtype().is_float() || val->dtype().is_complex())) {
+                snap->flags.set(NodeFlags::_stop_grad, 0);
+                snap->set_flag(VarFlags::_requires_grad_disabled, 0);
+            } else {
+                snap->set_stop_grad();
+            }
+            CHECK(snap->alloc(regular_alloc));
+            snapshots.push_back(move(snap));
+        }
         {
             struct StreamScope {
                 int dev_index;
@@ -1854,6 +1892,8 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
                 }
             } stream_scope(device.index);
 
+            LegacyPerThreadStreamRelayScope ptds_relay(device.index);
+
             for (size_t i = 0; i < n_inputs; ++i) {
                 state->targets[i]->record_inplace_write();
                 if (held_targets[i]->mem_ptr != held_sources[i]->mem_ptr) {
@@ -1861,9 +1901,6 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
                                  device, held_targets[i]->size, true);
                 }
             }
-
-            allow_direct_out = detach_and_bump_cuda_step_direct_outputs(
-                state->direct_out_state.get(), state->graph_outs, false, true);
 
             int64 launch_scope = graph_pool_enter_launch(state->graph_handle);
             try {
@@ -1878,30 +1915,13 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
             graph_pool_leave_launch(launch_scope);
 
             for (size_t i = 0; i < n_outs; ++i) {
-                Var* val = state->graph_outs[i]->var;
-                const bool direct_i = allow_direct_out
-                    && (outer_no_grad || !state->out_requires_grad[i])
-                    && val->is_finished() && val->is_stop_grad()
-                    && val->allocator && val->allocator->can_share();
-                if (direct_i) {
-                    snapshots.push_back(ready_storage_alias(state->graph_outs[i]));
+                if (direct_mask[i]) {
+                    snapshots[i] = ready_storage_alias(state->graph_outs[i]);
                     continue;
                 }
-                if (!regular_alloc) regular_alloc = get_regular_allocator(device, false);
-                VarPtr snap(val->shape, val->dtype());
-                snap->placement = val->placement;
-                snap->device_id = val->device_id;
-                if (!outer_no_grad && state->out_requires_grad[i]
-                        && (val->dtype().is_float() || val->dtype().is_complex())) {
-                    snap->flags.set(NodeFlags::_stop_grad, 0);
-                    snap->set_flag(VarFlags::_requires_grad_disabled, 0);
-                } else {
-                    snap->set_stop_grad();
-                }
-                CHECK(snap->alloc(regular_alloc));
-                backend_copy(snap->mem_ptr, device, val->mem_ptr, device, val->size, true);
-                snap->finish_pending_liveness();
-                snapshots.push_back(move(snap));
+                Var* val = state->graph_outs[i]->var;
+                backend_copy(snapshots[i]->mem_ptr, device, val->mem_ptr, device, val->size, true);
+                snapshots[i]->finish_pending_liveness();
             }
         }
     }

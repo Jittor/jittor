@@ -237,10 +237,13 @@ bool has_gelu_input_boundary(Var* v) {
 }
 
 inline bool var_on_cuda_or_ambient(const Var* v) {
+    if (!v || accelerator_backend_id() != BackendId::Cuda) return false;
     if (v->placement.explicit_backend)
         return v->placement.device.backend == BackendId::Cuda;
     auto ambient = current_tensor_placement();
-    return !ambient.explicit_backend || ambient.device.backend == BackendId::Cuda;
+    if (ambient.explicit_backend)
+        return ambient.device.backend == BackendId::Cuda;
+    return runtime_flag_use_cuda() != 0;
 }
 inline bool var_on_acl_or_ambient(const Var* v) {
     if (v->placement.explicit_backend)
@@ -724,7 +727,7 @@ PyObject* linear_without_bias(PyObject* module, PyObject* dict, PyObject* x) {
     // weight gradient the heuristic pick taken here ran 219 us, the best
     // candidate 172. That route makes its own checks and falls back to this
     // same product.
-    if (runtime_flag_use_cuda() && !amp_reg) {
+    if (var_on_cuda_or_ambient(a) && var_on_cuda_or_ambient(w) && !amp_reg) {
         int64 cin = w->shape[1], cout = w->shape[0];
         int64 rows = cin ? a->num / cin : 0;
         if (!runtime_flag_no_grad() && !w->is_stop_grad()) {
@@ -752,9 +755,10 @@ PyObject* linear_without_bias(PyObject* module, PyObject* dict, PyObject* x) {
         && a->placement.device.backend == BackendId::Cuda && a->placement == w->placement
         && cublas_select_cache.check(matmul_kernel, a->dtype());
     if (PyErr_Occurred()) return nullptr;
-    bool fast_cuda_ok = native_provider || (runtime_flag_use_cuda()
-        && accelerator_backend_id() == BackendId::Cuda
+    bool fast_cuda_ok = native_provider || (
+        accelerator_backend_id() == BackendId::Cuda
         && var_on_cuda_or_ambient(a) && var_on_cuda_or_ambient(w)
+        && a->placement == w->placement && a->device_id == w->device_id
         && !(a->dtype() == ns_float32 && (amp_reg & (amp_prefer16 | amp_prefer_bfloat16)))
         && has_op("cublas_matmul")
         && matmul_sole_cache.check("matmul", matmul_kernel));
@@ -981,12 +985,12 @@ inline bool conv_attrs_canonical(PyObject* module, bool is_conv1d) {
 
 inline bool conv_cuda_operands_ok(const Var* a, const Var* w, const Var* b,
                                   bool require_explicit_cuda) {
-    if (!runtime_flag_use_cuda() || accelerator_backend_id() != BackendId::Cuda)
+    if (accelerator_backend_id() != BackendId::Cuda)
         return false;
     auto on_cuda = [&](const Var* v) {
         if (require_explicit_cuda)
             return v->placement.explicit_backend && v->placement.device.backend == BackendId::Cuda;
-        return !v->placement.explicit_backend || v->placement.device.backend == BackendId::Cuda;
+        return var_on_cuda_or_ambient(v);
     };
     if (!on_cuda(a) || !on_cuda(w) || (b && !on_cuda(b)))
         return false;
@@ -1006,7 +1010,7 @@ inline bool conv_cuda_operands_ok(const Var* a, const Var* w, const Var* b,
 // filter, among it.
 PyObject* conv2d_inference(PyObject* module, PyObject* dict, PyObject* x) {
     if (!conv_cudnn_kernel || !cudnn_backend || !conv_filter_key || !runtime_flag_no_grad() || amp_reg
-            || !runtime_flag_use_cuda() || accelerator_backend_id() != BackendId::Cuda
+            || accelerator_backend_id() != BackendId::Cuda
             || !dict || !is_var(x) || !conv_attrs_canonical(module, false))
         return nullptr;
     PyObject* weight = PyDict_GetItem(dict, name_weight());
@@ -1150,7 +1154,7 @@ PyObject* conv2d_inference(PyObject* module, PyObject* dict, PyObject* x) {
 // dense input.
 PyObject* conv2d_training(PyObject* module, PyObject* dict, PyObject* x) {
     if (runtime_flag_no_grad() || amp_reg || keep_graph || graph_capture_active()
-            || !runtime_flag_use_cuda() || accelerator_backend_id() != BackendId::Cuda
+            || accelerator_backend_id() != BackendId::Cuda
             || !dict || !is_var(x) || !has_op("cudnn_conv")
             || !conv2d_builtin_kernels_ok() || !conv_attrs_canonical(module, false))
         return nullptr;
@@ -1435,10 +1439,11 @@ PyObject* activation_module(const TypeInfo& info, PyObject* dict, PyObject* x) {
         Py_XDECREF(current);
         if (current != gelu_function_cached) { PyErr_Clear(); return nullptr; }
         if (PyDict_GET_SIZE(residual_offers)) return nullptr;
-        if (!runtime_flag_no_grad() || amp_reg || keep_graph == 1 || !runtime_flag_use_cuda()
+        if (!runtime_flag_no_grad() || amp_reg || keep_graph == 1
                 || accelerator_backend_id() != BackendId::Cuda)
             return nullptr;
         Var* v = GET_RAW_PTR(VarHolder, x)->var;
+        if (!var_on_cuda_or_ambient(v)) return nullptr;
         if (is_tanh) {
             if (!fuse_activation_key) fuse_activation_key = PyUnicode_InternFromString("_fuse_activation");
             PyObject** xdict = _PyObject_GetDictPtr(x);
@@ -1571,7 +1576,7 @@ PyObject* activation_module(const TypeInfo& info, PyObject* dict, PyObject* x) {
         return wrap_like_input(x, make_unary_mc(v, ns_relu));
     }
     // Precompiled CUDA SiLU (FP32 opmath for f32/f16/bf16, zero JIT, CUDA-Graph safe).
-    if (runtime_flag_use_cuda() && accelerator_backend_id() == BackendId::Cuda
+    if (accelerator_backend_id() == BackendId::Cuda
             && !amp_reg && !state_capture_active()
             && var_on_cuda_or_ambient(v) && is_fast_norm_dtype(v->dtype())
             && has_op("fast_silu")) {
@@ -1749,7 +1754,7 @@ PyObject* build_lt_linear_inference(PyObject* x, PyObject* weight, PyObject* bia
 PyObject* linear_with_bias_inference(PyObject* dict, PyObject* x) {
     // A cuBLASLt kernel: CUDA only. `use_cuda` is also set on ACL.
     if (!lt_linear_source_fn || lt_linear_header_text.empty() || !runtime_flag_no_grad() || amp_reg
-            || !runtime_flag_use_cuda() || accelerator_backend_id() != BackendId::Cuda
+            || accelerator_backend_id() != BackendId::Cuda
             || !dict || !is_var(x))
         return nullptr;
     PyObject* weight = PyDict_GetItem(dict, name_weight());
@@ -1758,18 +1763,12 @@ PyObject* linear_with_bias_inference(PyObject* dict, PyObject* x) {
     Var* a = GET_RAW_PTR(VarHolder, x)->var;
     Var* w = GET_RAW_PTR(VarHolder, weight)->var;
     Var* b = GET_RAW_PTR(VarHolder, bias)->var;
-    // `use_cuda` says where a new tensor would go, not where these live, and
-    // this op carries no cpu_src. The Torch frontend keeps a `torch.tensor(...)`
-    // on the host -- with an explicit placement of its own -- until the caller
-    // moves it: ConvNeXt's channel-last linears built this operator for a host
-    // operand and then failed in codegen ("code requires source for the
-    // selected backend") on the forward after the first. Same rule as
-    // `lt_linear_cuda._on_the_device`: an explicit placement other than CUDA
-    // declines, and no placement defers to the ambient one, CUDA.
     for (Var* operand : {a, w, b})
-        if (operand->placement.explicit_backend
-                && operand->placement.device.backend != BackendId::Cuda)
+        if (!var_on_cuda_or_ambient(operand))
             return nullptr;
+    if (a->placement != w->placement || a->placement != b->placement
+            || a->device_id != w->device_id || a->device_id != b->device_id)
+        return nullptr;
     NanoString dtype = a->dtype();
     if ((dtype == ns_float16 || dtype == ns_bfloat16) && w->dtype() == dtype && b->dtype() == dtype
             && a->is_contiguous() && w->is_contiguous() && b->is_contiguous()
@@ -2304,9 +2303,10 @@ PyObject* rms_norm_inference(PyObject* module, TypeInfo& info, PyObject* dict, P
     if (a->dtype() != gamma->dtype()) return nullptr;
     // Zero-JIT precompiled CUDA FastRmsNormOp when the default CUDA RMSNorm
     // inference kernel is sole candidate and training declines under no_grad.
-    if (runtime_flag_use_cuda() && accelerator_backend_id() == BackendId::Cuda
+    if (accelerator_backend_id() == BackendId::Cuda
             && runtime_flag_no_grad() && !amp_reg && is_fast_norm_dtype(a->dtype())
             && var_on_cuda_or_ambient(a) && var_on_cuda_or_ambient(gamma)
+            && a->placement == gamma->placement && a->device_id == gamma->device_id
             && (!rms_selector_state || rms_selector_unchanged())
             && std::isfinite(epsilon) && epsilon > 0.0
             && has_op("fast_rms_norm")) {
@@ -2577,7 +2577,7 @@ PyObject* residual_layer_norm(PyObject* x, Var* gamma, Var* beta, int64 hidden, 
 // non-affine (`elementwise_affine=False`) for float32/float16/bfloat16 via
 // precompiled `FastLayerNormOp` on CUDA (zero JIT, CUDA-Graph safe).
 PyObject* layer_norm_inference(PyObject* dict, PyObject* x) {
-    if (!layer_norm_impl || !layer_norm_source_fn || amp_reg || !runtime_flag_use_cuda()
+    if (!layer_norm_impl || !layer_norm_source_fn || amp_reg
             || !dict || !is_var(x))
         return nullptr;
     static PyObject* k_ln_shape = nullptr;
@@ -2625,8 +2625,10 @@ PyObject* layer_norm_inference(PyObject* dict, PyObject* x) {
             && (!gamma || gamma->dtype() == a->dtype())
             && (!beta || beta->dtype() == a->dtype())
             && var_on_cuda_or_ambient(a)
-            && (!gamma || var_on_cuda_or_ambient(gamma))
-            && (!beta || var_on_cuda_or_ambient(beta))
+            && (!gamma || (var_on_cuda_or_ambient(gamma)
+                           && gamma->placement == a->placement && gamma->device_id == a->device_id))
+            && (!beta || (var_on_cuda_or_ambient(beta)
+                          && beta->placement == a->placement && beta->device_id == a->device_id))
             && has_op("fast_layer_norm")
             && ln_inf_sole_cache.check("nn.layer_norm.inference", layer_norm_impl)) {
         if (gamma) {
@@ -2640,7 +2642,9 @@ PyObject* layer_norm_inference(PyObject* dict, PyObject* x) {
         else                    res = make_fast_layer_norm_0(a, epsilon);
         return to_py_object<VarHolder*>(new VarHolder(move(res)));
     }
-    if (!gamma) return nullptr;
+    if (!gamma || !var_on_cuda_or_ambient(a) || !var_on_cuda_or_ambient(gamma)
+            || (beta && !var_on_cuda_or_ambient(beta)))
+        return nullptr;
     PyObjHolder zero_bias;
     if (!has_bias) {
         zero_bias.obj = PyFloat_FromDouble(0.0);

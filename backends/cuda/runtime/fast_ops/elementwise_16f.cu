@@ -98,24 +98,24 @@ static void launch_unary_16f(
         bool aligned8 = ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(y)) & 7u) == 0;
         if (n >= 4 && (n & 3) == 0 && aligned8) {
             int64_t n4 = n >> 2;
-            k_fast_unary_16f_vec4<OP, IS_BF16><<<grid_blocks(n4), 256, 0, cudaStreamPerThread>>>(
+            k_fast_unary_16f_vec4<OP, IS_BF16><<<grid_blocks(n4), 256, 0, fast_ops_stream()>>>(
                 static_cast<const uint2*>(x), static_cast<uint2*>(y), n4, p0, p1, flags);
             return;
         }
     }
     if (n >= 8 && (n & 7) == 0 && is_aligned16(x) && is_aligned16(y)) {
         int64_t n8 = n >> 3;
-        k_fast_unary_16f_vec8<OP, IS_BF16><<<grid_blocks(n8), 256, 0, cudaStreamPerThread>>>(
+        k_fast_unary_16f_vec8<OP, IS_BF16><<<grid_blocks(n8), 256, 0, fast_ops_stream()>>>(
             static_cast<const uint4*>(x), static_cast<uint4*>(y), n8, p0, p1, flags);
         return;
     }
     bool aligned4 = ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(y)) & 3u) == 0;
     if (aligned4 && (n & 1) == 0 && n >= 2) {
         int64_t n2 = n >> 1;
-        k_fast_unary_16f_vec2<OP, IS_BF16><<<grid_blocks(n2), 256, 0, cudaStreamPerThread>>>(
+        k_fast_unary_16f_vec2<OP, IS_BF16><<<grid_blocks(n2), 256, 0, fast_ops_stream()>>>(
             static_cast<const uint32_t*>(x), static_cast<uint32_t*>(y), n2, p0, p1, flags);
     } else {
-        k_fast_unary_16f_scalar<OP, IS_BF16><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(
+        k_fast_unary_16f_scalar<OP, IS_BF16><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(
             static_cast<const uint16_t*>(x), static_cast<uint16_t*>(y), n, p0, p1, flags);
     }
 }
@@ -239,17 +239,17 @@ template <int OP, bool IS_BF16>
 static void launch_binary_16f(const void* x, const void* y, void* z, int64_t n) {
     if (n >= 8 && (n & 7) == 0 && is_aligned16(x) && is_aligned16(y) && is_aligned16(z)) {
         int64_t n8 = n >> 3;
-        k_fast_binary_16f_vec8<OP, IS_BF16><<<grid_blocks(n8), 256, 0, cudaStreamPerThread>>>(
+        k_fast_binary_16f_vec8<OP, IS_BF16><<<grid_blocks(n8), 256, 0, fast_ops_stream()>>>(
             static_cast<const uint4*>(x), static_cast<const uint4*>(y), static_cast<uint4*>(z), n8);
         return;
     }
     bool aligned4 = ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(y) | reinterpret_cast<uintptr_t>(z)) & 3u) == 0;
     if (aligned4 && (n & 1) == 0 && n >= 2) {
         int64_t n2 = n >> 1;
-        k_fast_binary_16f_vec2<OP, IS_BF16><<<grid_blocks(n2), 256, 0, cudaStreamPerThread>>>(
+        k_fast_binary_16f_vec2<OP, IS_BF16><<<grid_blocks(n2), 256, 0, fast_ops_stream()>>>(
             static_cast<const uint32_t*>(x), static_cast<const uint32_t*>(y), static_cast<uint32_t*>(z), n2);
     } else {
-        k_fast_binary_16f_scalar<OP, IS_BF16><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(
+        k_fast_binary_16f_scalar<OP, IS_BF16><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(
             static_cast<const uint16_t*>(x), static_cast<const uint16_t*>(y), static_cast<uint16_t*>(z), n);
     }
 }
@@ -393,19 +393,19 @@ static void dispatch_logical_op(const void* a, const void* b, uint8_t* out, int6
     if (dtype_id == 5 && (n & 15) == 0 && is_aligned16(a) && is_aligned16(out)
             && ((OP == 9 || OP == 5) || is_aligned16(b))) {
         int64_t n16 = n >> 4;
-        k_logical_bool_vec16<OP><<<grid_blocks(n16), 256, 0, cudaStreamPerThread>>>(
+        k_logical_bool_vec16<OP><<<grid_blocks(n16), 256, 0, fast_ops_stream()>>>(
             static_cast<const uint4*>(a), static_cast<const uint4*>(b),
             reinterpret_cast<uint4*>(out), n16);
         return;
     }
     int blocks = grid_blocks(n);
     switch (dtype_id) {
-        case 0: k_logical_t<OP, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(a, b, out, n); break;
-        case 1: k_logical_t<OP, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(a, b, out, n); break;
-        case 2: k_logical_t<OP, 2><<<blocks, 256, 0, cudaStreamPerThread>>>(a, b, out, n); break;
-        case 3: k_logical_t<OP, 3><<<blocks, 256, 0, cudaStreamPerThread>>>(a, b, out, n); break;
-        case 4: k_logical_t<OP, 4><<<blocks, 256, 0, cudaStreamPerThread>>>(a, b, out, n); break;
-        case 5: k_logical_t<OP, 5><<<blocks, 256, 0, cudaStreamPerThread>>>(a, b, out, n); break;
+        case 0: k_logical_t<OP, 0><<<blocks, 256, 0, fast_ops_stream()>>>(a, b, out, n); break;
+        case 1: k_logical_t<OP, 1><<<blocks, 256, 0, fast_ops_stream()>>>(a, b, out, n); break;
+        case 2: k_logical_t<OP, 2><<<blocks, 256, 0, fast_ops_stream()>>>(a, b, out, n); break;
+        case 3: k_logical_t<OP, 3><<<blocks, 256, 0, fast_ops_stream()>>>(a, b, out, n); break;
+        case 4: k_logical_t<OP, 4><<<blocks, 256, 0, fast_ops_stream()>>>(a, b, out, n); break;
+        case 5: k_logical_t<OP, 5><<<blocks, 256, 0, fast_ops_stream()>>>(a, b, out, n); break;
         default: break;
     }
 }
@@ -639,12 +639,12 @@ void cuda_fast_bitwise(
             const int4* b4 = static_cast<const int4*>(b);
             int4* o4 = static_cast<int4*>(out);
             switch (op) {
-                case 0: k_bitwise_i32_vec4<0><<<bl, 256, 0, cudaStreamPerThread>>>(a4, b4, o4, n4); break;
-                case 1: k_bitwise_i32_vec4<1><<<bl, 256, 0, cudaStreamPerThread>>>(a4, b4, o4, n4); break;
-                case 2: k_bitwise_i32_vec4<2><<<bl, 256, 0, cudaStreamPerThread>>>(a4, b4, o4, n4); break;
-                case 3: k_bitwise_i32_vec4<3><<<bl, 256, 0, cudaStreamPerThread>>>(a4, b4, o4, n4); break;
-                case 4: k_bitwise_i32_vec4<4><<<bl, 256, 0, cudaStreamPerThread>>>(a4, b4, o4, n4); break;
-                case 5: k_bitwise_i32_vec4<5><<<bl, 256, 0, cudaStreamPerThread>>>(a4, b4, o4, n4); break;
+                case 0: k_bitwise_i32_vec4<0><<<bl, 256, 0, fast_ops_stream()>>>(a4, b4, o4, n4); break;
+                case 1: k_bitwise_i32_vec4<1><<<bl, 256, 0, fast_ops_stream()>>>(a4, b4, o4, n4); break;
+                case 2: k_bitwise_i32_vec4<2><<<bl, 256, 0, fast_ops_stream()>>>(a4, b4, o4, n4); break;
+                case 3: k_bitwise_i32_vec4<3><<<bl, 256, 0, fast_ops_stream()>>>(a4, b4, o4, n4); break;
+                case 4: k_bitwise_i32_vec4<4><<<bl, 256, 0, fast_ops_stream()>>>(a4, b4, o4, n4); break;
+                case 5: k_bitwise_i32_vec4<5><<<bl, 256, 0, fast_ops_stream()>>>(a4, b4, o4, n4); break;
                 default: break;
             }
             checkCudaErrors(cudaGetLastError());
@@ -655,12 +655,12 @@ void cuda_fast_bitwise(
         const int32_t* ib = static_cast<const int32_t*>(b);
         int32_t* io = static_cast<int32_t*>(out);
         switch (op) {
-            case 0: k_bitwise_int<0, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(ia, ib, io, n); break;
-            case 1: k_bitwise_int<1, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(ia, ib, io, n); break;
-            case 2: k_bitwise_int<2, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(ia, ib, io, n); break;
-            case 3: k_bitwise_int<3, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(ia, ib, io, n); break;
-            case 4: k_bitwise_int<4, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(ia, ib, io, n); break;
-            case 5: k_bitwise_int<5, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(ia, ib, io, n); break;
+            case 0: k_bitwise_int<0, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(ia, ib, io, n); break;
+            case 1: k_bitwise_int<1, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(ia, ib, io, n); break;
+            case 2: k_bitwise_int<2, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(ia, ib, io, n); break;
+            case 3: k_bitwise_int<3, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(ia, ib, io, n); break;
+            case 4: k_bitwise_int<4, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(ia, ib, io, n); break;
+            case 5: k_bitwise_int<5, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(ia, ib, io, n); break;
             default: break;
         }
     } else if (dtype_id == 4) {
@@ -671,12 +671,12 @@ void cuda_fast_bitwise(
             const longlong2* b2 = static_cast<const longlong2*>(b);
             longlong2* o2 = static_cast<longlong2*>(out);
             switch (op) {
-                case 0: k_bitwise_i64_vec2<0><<<bl, 256, 0, cudaStreamPerThread>>>(a2, b2, o2, n2); break;
-                case 1: k_bitwise_i64_vec2<1><<<bl, 256, 0, cudaStreamPerThread>>>(a2, b2, o2, n2); break;
-                case 2: k_bitwise_i64_vec2<2><<<bl, 256, 0, cudaStreamPerThread>>>(a2, b2, o2, n2); break;
-                case 3: k_bitwise_i64_vec2<3><<<bl, 256, 0, cudaStreamPerThread>>>(a2, b2, o2, n2); break;
-                case 4: k_bitwise_i64_vec2<4><<<bl, 256, 0, cudaStreamPerThread>>>(a2, b2, o2, n2); break;
-                case 5: k_bitwise_i64_vec2<5><<<bl, 256, 0, cudaStreamPerThread>>>(a2, b2, o2, n2); break;
+                case 0: k_bitwise_i64_vec2<0><<<bl, 256, 0, fast_ops_stream()>>>(a2, b2, o2, n2); break;
+                case 1: k_bitwise_i64_vec2<1><<<bl, 256, 0, fast_ops_stream()>>>(a2, b2, o2, n2); break;
+                case 2: k_bitwise_i64_vec2<2><<<bl, 256, 0, fast_ops_stream()>>>(a2, b2, o2, n2); break;
+                case 3: k_bitwise_i64_vec2<3><<<bl, 256, 0, fast_ops_stream()>>>(a2, b2, o2, n2); break;
+                case 4: k_bitwise_i64_vec2<4><<<bl, 256, 0, fast_ops_stream()>>>(a2, b2, o2, n2); break;
+                case 5: k_bitwise_i64_vec2<5><<<bl, 256, 0, fast_ops_stream()>>>(a2, b2, o2, n2); break;
                 default: break;
             }
             checkCudaErrors(cudaGetLastError());
@@ -687,12 +687,12 @@ void cuda_fast_bitwise(
         const int64_t* ib = static_cast<const int64_t*>(b);
         int64_t* io = static_cast<int64_t*>(out);
         switch (op) {
-            case 0: k_bitwise_int<0, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(ia, ib, io, n); break;
-            case 1: k_bitwise_int<1, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(ia, ib, io, n); break;
-            case 2: k_bitwise_int<2, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(ia, ib, io, n); break;
-            case 3: k_bitwise_int<3, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(ia, ib, io, n); break;
-            case 4: k_bitwise_int<4, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(ia, ib, io, n); break;
-            case 5: k_bitwise_int<5, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(ia, ib, io, n); break;
+            case 0: k_bitwise_int<0, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(ia, ib, io, n); break;
+            case 1: k_bitwise_int<1, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(ia, ib, io, n); break;
+            case 2: k_bitwise_int<2, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(ia, ib, io, n); break;
+            case 3: k_bitwise_int<3, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(ia, ib, io, n); break;
+            case 4: k_bitwise_int<4, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(ia, ib, io, n); break;
+            case 5: k_bitwise_int<5, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(ia, ib, io, n); break;
             default: break;
         }
     }
@@ -706,9 +706,9 @@ void cuda_fast_predicate(
     if (dtype_id == 0 && (n & 3) == 0 && is_aligned16(x) && ((reinterpret_cast<uintptr_t>(out) & 3u) == 0)) {
         int64_t n4 = n >> 2;
         int bl = grid_blocks(n4);
-        if (op == 0)      k_predicate_f32_vec4<0><<<bl, 256, 0, cudaStreamPerThread>>>(static_cast<const float4*>(x), reinterpret_cast<uint32_t*>(out), n4);
-        else if (op == 1) k_predicate_f32_vec4<1><<<bl, 256, 0, cudaStreamPerThread>>>(static_cast<const float4*>(x), reinterpret_cast<uint32_t*>(out), n4);
-        else              k_predicate_f32_vec4<2><<<bl, 256, 0, cudaStreamPerThread>>>(static_cast<const float4*>(x), reinterpret_cast<uint32_t*>(out), n4);
+        if (op == 0)      k_predicate_f32_vec4<0><<<bl, 256, 0, fast_ops_stream()>>>(static_cast<const float4*>(x), reinterpret_cast<uint32_t*>(out), n4);
+        else if (op == 1) k_predicate_f32_vec4<1><<<bl, 256, 0, fast_ops_stream()>>>(static_cast<const float4*>(x), reinterpret_cast<uint32_t*>(out), n4);
+        else              k_predicate_f32_vec4<2><<<bl, 256, 0, fast_ops_stream()>>>(static_cast<const float4*>(x), reinterpret_cast<uint32_t*>(out), n4);
         checkCudaErrors(cudaGetLastError());
         return;
     }
@@ -716,30 +716,30 @@ void cuda_fast_predicate(
         int64_t n8 = n >> 3;
         int bl = grid_blocks(n8);
         if (dtype_id == 1) {
-            if (op == 0)      k_predicate_16f_vec8<0, false><<<bl, 256, 0, cudaStreamPerThread>>>(static_cast<const uint4*>(x), reinterpret_cast<uint2*>(out), n8);
-            else if (op == 1) k_predicate_16f_vec8<1, false><<<bl, 256, 0, cudaStreamPerThread>>>(static_cast<const uint4*>(x), reinterpret_cast<uint2*>(out), n8);
-            else              k_predicate_16f_vec8<2, false><<<bl, 256, 0, cudaStreamPerThread>>>(static_cast<const uint4*>(x), reinterpret_cast<uint2*>(out), n8);
+            if (op == 0)      k_predicate_16f_vec8<0, false><<<bl, 256, 0, fast_ops_stream()>>>(static_cast<const uint4*>(x), reinterpret_cast<uint2*>(out), n8);
+            else if (op == 1) k_predicate_16f_vec8<1, false><<<bl, 256, 0, fast_ops_stream()>>>(static_cast<const uint4*>(x), reinterpret_cast<uint2*>(out), n8);
+            else              k_predicate_16f_vec8<2, false><<<bl, 256, 0, fast_ops_stream()>>>(static_cast<const uint4*>(x), reinterpret_cast<uint2*>(out), n8);
         } else {
-            if (op == 0)      k_predicate_16f_vec8<0, true><<<bl, 256, 0, cudaStreamPerThread>>>(static_cast<const uint4*>(x), reinterpret_cast<uint2*>(out), n8);
-            else if (op == 1) k_predicate_16f_vec8<1, true><<<bl, 256, 0, cudaStreamPerThread>>>(static_cast<const uint4*>(x), reinterpret_cast<uint2*>(out), n8);
-            else              k_predicate_16f_vec8<2, true><<<bl, 256, 0, cudaStreamPerThread>>>(static_cast<const uint4*>(x), reinterpret_cast<uint2*>(out), n8);
+            if (op == 0)      k_predicate_16f_vec8<0, true><<<bl, 256, 0, fast_ops_stream()>>>(static_cast<const uint4*>(x), reinterpret_cast<uint2*>(out), n8);
+            else if (op == 1) k_predicate_16f_vec8<1, true><<<bl, 256, 0, fast_ops_stream()>>>(static_cast<const uint4*>(x), reinterpret_cast<uint2*>(out), n8);
+            else              k_predicate_16f_vec8<2, true><<<bl, 256, 0, fast_ops_stream()>>>(static_cast<const uint4*>(x), reinterpret_cast<uint2*>(out), n8);
         }
         checkCudaErrors(cudaGetLastError());
         return;
     }
     int blocks = grid_blocks(n);
     if (dtype_id == 0) {
-        if (op == 0)      k_predicate_t<0, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, n);
-        else if (op == 1) k_predicate_t<1, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, n);
-        else              k_predicate_t<2, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, n);
+        if (op == 0)      k_predicate_t<0, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, n);
+        else if (op == 1) k_predicate_t<1, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, n);
+        else              k_predicate_t<2, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, n);
     } else if (dtype_id == 1) {
-        if (op == 0)      k_predicate_t<0, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, n);
-        else if (op == 1) k_predicate_t<1, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, n);
-        else              k_predicate_t<2, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, n);
+        if (op == 0)      k_predicate_t<0, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, n);
+        else if (op == 1) k_predicate_t<1, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, n);
+        else              k_predicate_t<2, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, n);
     } else if (dtype_id == 2) {
-        if (op == 0)      k_predicate_t<0, 2><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, n);
-        else if (op == 1) k_predicate_t<1, 2><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, n);
-        else              k_predicate_t<2, 2><<<blocks, 256, 0, cudaStreamPerThread>>>(x, out, n);
+        if (op == 0)      k_predicate_t<0, 2><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, n);
+        else if (op == 1) k_predicate_t<1, 2><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, n);
+        else              k_predicate_t<2, 2><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, n);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -752,21 +752,21 @@ void cuda_fast_glu(
     unsigned gy = static_cast<unsigned>(std::min<int64_t>(outer, 65535));
     if (dtype_id == 0 && (hi & 3) == 0 && is_aligned16(x) && is_aligned16(out)) {
         unsigned gx = static_cast<unsigned>(std::min<int64_t>(std::max<int64_t>(((hi >> 2) + 255) / 256, 1), 65535));
-        k_glu_f32_vec4<<<dim3(gx, gy), 256, 0, cudaStreamPerThread>>>(
+        k_glu_f32_vec4<<<dim3(gx, gy), 256, 0, fast_ops_stream()>>>(
             static_cast<const float*>(x), static_cast<float*>(out), outer, hi);
     } else if ((dtype_id == 1 || dtype_id == 2) && (hi & 7) == 0 && is_aligned16(x) && is_aligned16(out)) {
         unsigned gx = static_cast<unsigned>(std::min<int64_t>(std::max<int64_t>(((hi >> 3) + 255) / 256, 1), 65535));
         if (dtype_id == 2)
-            k_glu_16f_vec8<true><<<dim3(gx, gy), 256, 0, cudaStreamPerThread>>>(
+            k_glu_16f_vec8<true><<<dim3(gx, gy), 256, 0, fast_ops_stream()>>>(
                 static_cast<const uint16_t*>(x), static_cast<uint16_t*>(out), outer, hi);
         else
-            k_glu_16f_vec8<false><<<dim3(gx, gy), 256, 0, cudaStreamPerThread>>>(
+            k_glu_16f_vec8<false><<<dim3(gx, gy), 256, 0, fast_ops_stream()>>>(
                 static_cast<const uint16_t*>(x), static_cast<uint16_t*>(out), outer, hi);
     } else {
         unsigned gx = static_cast<unsigned>(std::min<int64_t>(std::max<int64_t>((hi + 255) / 256, 1), 65535));
-        if (dtype_id == 0)      k_glu_t<0><<<dim3(gx, gy), 256, 0, cudaStreamPerThread>>>(x, out, outer, hi);
-        else if (dtype_id == 1) k_glu_t<1><<<dim3(gx, gy), 256, 0, cudaStreamPerThread>>>(x, out, outer, hi);
-        else if (dtype_id == 2) k_glu_t<2><<<dim3(gx, gy), 256, 0, cudaStreamPerThread>>>(x, out, outer, hi);
+        if (dtype_id == 0)      k_glu_t<0><<<dim3(gx, gy), 256, 0, fast_ops_stream()>>>(x, out, outer, hi);
+        else if (dtype_id == 1) k_glu_t<1><<<dim3(gx, gy), 256, 0, fast_ops_stream()>>>(x, out, outer, hi);
+        else if (dtype_id == 2) k_glu_t<2><<<dim3(gx, gy), 256, 0, fast_ops_stream()>>>(x, out, outer, hi);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -781,10 +781,10 @@ void cuda_fast_prelu(
         int64_t n4 = n >> 2;
         int blocks = grid_blocks(n4);
         if (per_channel)
-            k_prelu_f32_vec4<1><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_prelu_f32_vec4<1><<<blocks, 256, 0, fast_ops_stream()>>>(
                 static_cast<const float*>(x), static_cast<const float*>(w), static_cast<float*>(out), n4, C, inner >> 2);
         else
-            k_prelu_f32_vec4<0><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_prelu_f32_vec4<0><<<blocks, 256, 0, fast_ops_stream()>>>(
                 static_cast<const float*>(x), static_cast<const float*>(w), static_cast<float*>(out), n4, C, 1);
         checkCudaErrors(cudaGetLastError());
         return;
@@ -795,17 +795,17 @@ void cuda_fast_prelu(
         int blocks = grid_blocks(n8);
         if (dtype_id == 2) {
             if (per_channel)
-                k_prelu_16f_vec8<true, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                k_prelu_16f_vec8<true, 1><<<blocks, 256, 0, fast_ops_stream()>>>(
                     static_cast<const uint16_t*>(x), static_cast<const uint16_t*>(w), static_cast<uint16_t*>(out), n8, C, inner >> 3);
             else
-                k_prelu_16f_vec8<true, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                k_prelu_16f_vec8<true, 0><<<blocks, 256, 0, fast_ops_stream()>>>(
                     static_cast<const uint16_t*>(x), static_cast<const uint16_t*>(w), static_cast<uint16_t*>(out), n8, C, 1);
         } else {
             if (per_channel)
-                k_prelu_16f_vec8<false, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                k_prelu_16f_vec8<false, 1><<<blocks, 256, 0, fast_ops_stream()>>>(
                     static_cast<const uint16_t*>(x), static_cast<const uint16_t*>(w), static_cast<uint16_t*>(out), n8, C, inner >> 3);
             else
-                k_prelu_16f_vec8<false, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                k_prelu_16f_vec8<false, 0><<<blocks, 256, 0, fast_ops_stream()>>>(
                     static_cast<const uint16_t*>(x), static_cast<const uint16_t*>(w), static_cast<uint16_t*>(out), n8, C, 1);
         }
         checkCudaErrors(cudaGetLastError());
@@ -813,14 +813,14 @@ void cuda_fast_prelu(
     }
     int blocks = grid_blocks(n);
     if (dtype_id == 0) {
-        if (per_channel) k_prelu_t<0, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, w, out, n, C, inner);
-        else             k_prelu_t<0, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, w, out, n, C, inner);
+        if (per_channel) k_prelu_t<0, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, w, out, n, C, inner);
+        else             k_prelu_t<0, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, w, out, n, C, inner);
     } else if (dtype_id == 1) {
-        if (per_channel) k_prelu_t<1, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, w, out, n, C, inner);
-        else             k_prelu_t<1, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, w, out, n, C, inner);
+        if (per_channel) k_prelu_t<1, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, w, out, n, C, inner);
+        else             k_prelu_t<1, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, w, out, n, C, inner);
     } else if (dtype_id == 2) {
-        if (per_channel) k_prelu_t<2, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, w, out, n, C, inner);
-        else             k_prelu_t<2, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, w, out, n, C, inner);
+        if (per_channel) k_prelu_t<2, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, w, out, n, C, inner);
+        else             k_prelu_t<2, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, w, out, n, C, inner);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -993,26 +993,26 @@ static void dispatch_ip_scalar(void* dst, double val, int64_t val_i64, int64_t n
         float s = static_cast<float>(val);
         if (is_aligned16(dst)) {
             int blocks = grid_blocks(std::max<int64_t>(1, (n + 3) >> 2));
-            k_ip_scalar_f32_vec4<OP><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<float*>(dst), s, n);
+            k_ip_scalar_f32_vec4<OP><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<float*>(dst), s, n);
         } else {
-            k_ip_scalar_fp<OP, 0><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(dst, s, n);
+            k_ip_scalar_fp<OP, 0><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(dst, s, n);
         }
     } else if (dtype_id == 1 || dtype_id == 2) {
         float s = static_cast<float>(val);
         if (is_aligned16(dst)) {
             int blocks = grid_blocks(std::max<int64_t>(1, (n + 7) >> 3));
-            if (dtype_id == 2) k_ip_scalar_16f_vec8<OP, true><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<uint16_t*>(dst), s, n);
-            else               k_ip_scalar_16f_vec8<OP, false><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<uint16_t*>(dst), s, n);
+            if (dtype_id == 2) k_ip_scalar_16f_vec8<OP, true><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<uint16_t*>(dst), s, n);
+            else               k_ip_scalar_16f_vec8<OP, false><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<uint16_t*>(dst), s, n);
         } else {
-            if (dtype_id == 2) k_ip_scalar_fp<OP, 2><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(dst, s, n);
-            else               k_ip_scalar_fp<OP, 1><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(dst, s, n);
+            if (dtype_id == 2) k_ip_scalar_fp<OP, 2><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(dst, s, n);
+            else               k_ip_scalar_fp<OP, 1><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(dst, s, n);
         }
     } else if constexpr (OP < 3) {
         if (dtype_id == 3) {
-            k_ip_scalar_int<OP, int32_t><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(
+            k_ip_scalar_int<OP, int32_t><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(
                 static_cast<int32_t*>(dst), static_cast<int32_t>(val_i64), n);
         } else if (dtype_id == 4) {
-            k_ip_scalar_int<OP, int64_t><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(
+            k_ip_scalar_int<OP, int64_t><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(
                 static_cast<int64_t*>(dst), val_i64, n);
         }
     }
@@ -1024,27 +1024,27 @@ static void dispatch_ip_tensor_ha(void* dst, const void* src, double alpha, int6
         float af = static_cast<float>(alpha);
         if (is_aligned16(dst) && is_aligned16(src)) {
             int blocks = grid_blocks(std::max<int64_t>(1, (n + 3) >> 2));
-            k_ip_tensor_f32_vec4<OP, HAS_ALPHA><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_ip_tensor_f32_vec4<OP, HAS_ALPHA><<<blocks, 256, 0, fast_ops_stream()>>>(
                 static_cast<float*>(dst), static_cast<const float*>(src), af, n);
         } else {
-            k_ip_tensor_fp<OP, HAS_ALPHA, 0><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(dst, src, af, n);
+            k_ip_tensor_fp<OP, HAS_ALPHA, 0><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(dst, src, af, n);
         }
     } else if (dtype_id == 1 || dtype_id == 2) {
         float af = static_cast<float>(alpha);
         if (is_aligned16(dst) && is_aligned16(src)) {
             int blocks = grid_blocks(std::max<int64_t>(1, (n + 7) >> 3));
-            if (dtype_id == 2) k_ip_tensor_16f_vec8<OP, HAS_ALPHA, true><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<uint16_t*>(dst), static_cast<const uint16_t*>(src), af, n);
-            else               k_ip_tensor_16f_vec8<OP, HAS_ALPHA, false><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<uint16_t*>(dst), static_cast<const uint16_t*>(src), af, n);
+            if (dtype_id == 2) k_ip_tensor_16f_vec8<OP, HAS_ALPHA, true><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<uint16_t*>(dst), static_cast<const uint16_t*>(src), af, n);
+            else               k_ip_tensor_16f_vec8<OP, HAS_ALPHA, false><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<uint16_t*>(dst), static_cast<const uint16_t*>(src), af, n);
         } else {
-            if (dtype_id == 2) k_ip_tensor_fp<OP, HAS_ALPHA, 2><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(dst, src, af, n);
-            else               k_ip_tensor_fp<OP, HAS_ALPHA, 1><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(dst, src, af, n);
+            if (dtype_id == 2) k_ip_tensor_fp<OP, HAS_ALPHA, 2><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(dst, src, af, n);
+            else               k_ip_tensor_fp<OP, HAS_ALPHA, 1><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(dst, src, af, n);
         }
     } else if constexpr (OP < 3) {
         if (dtype_id == 3) {
-            k_ip_tensor_int<OP, HAS_ALPHA, int32_t><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(
+            k_ip_tensor_int<OP, HAS_ALPHA, int32_t><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(
                 static_cast<int32_t*>(dst), static_cast<const int32_t*>(src), static_cast<int32_t>(alpha_i64), n);
         } else if (dtype_id == 4) {
-            k_ip_tensor_int<OP, HAS_ALPHA, int64_t><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(
+            k_ip_tensor_int<OP, HAS_ALPHA, int64_t><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(
                 static_cast<int64_t*>(dst), static_cast<const int64_t*>(src), alpha_i64, n);
         }
     }

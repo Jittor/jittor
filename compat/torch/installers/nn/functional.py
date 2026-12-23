@@ -39,20 +39,36 @@ def _get_canonical_rms_norm_impls():
     return _CANONICAL_RMS_NORM_IMPLS
 
 
+_RMS_OVERRIDE_EPOCH = -1
+_RMS_OVERRIDE_CACHE = (False, False)
+
+
 def _rms_norm_inference_overridden(has_weight):
+    global _RMS_OVERRIDE_EPOCH, _RMS_OVERRIDE_CACHE
+    epoch_fn = getattr(jt.core, "_kernel_registry_epoch", None)
+    cur_epoch = epoch_fn() if epoch_fn is not None else -2
+    if cur_epoch >= 0 and cur_epoch == _RMS_OVERRIDE_EPOCH:
+        return _RMS_OVERRIDE_CACHE[1 if has_weight else 0]
     from jittor._runtime import dispatch as _jt_dispatch
     canonical = _get_canonical_rms_norm_impls()
-    ops = (("nn.rms_norm.single_round.inference", 0), ("nn.rms_norm.inference", 1))
-    if not has_weight:
-        ops = ops + (("nn.rms_norm.weightless.inference", 2),)
-    for op_name, idx in ops:
-        entries = _jt_dispatch._kernels.get((op_name, "cuda"))
-        if not entries:
-            continue
-        expected = canonical[idx]
-        if len(entries) != 1 or getattr(entries[0], "implementation", None) is not expected:
-            return True
-    return False
+    def _check(with_w):
+        ops = (("nn.rms_norm.single_round.inference", 0), ("nn.rms_norm.inference", 1))
+        if not with_w:
+            ops = ops + (("nn.rms_norm.weightless.inference", 2),)
+        for op_name, idx in ops:
+            entries = _jt_dispatch._kernels.get((op_name, "cuda"))
+            if not entries:
+                continue
+            expected = canonical[idx]
+            if len(entries) != 1 or getattr(entries[0], "implementation", None) is not expected:
+                return True
+        return False
+    res_no_w = _check(False)
+    res_w = _check(True)
+    if cur_epoch >= 0:
+        _RMS_OVERRIDE_EPOCH = cur_epoch
+        _RMS_OVERRIDE_CACHE = (res_no_w, res_w)
+    return res_w if has_weight else res_no_w
 
 def _embedding_compat(input, weight, padding_idx=None, max_norm=None,
                       norm_type=2.0, scale_grad_by_freq=False, sparse=False):
@@ -127,37 +143,25 @@ def _pixel_unshuffle(input, downscale_factor):
         lead + (C * r * r, H // r, W // r))
 
 def _gumbel_softmax(logits, tau=1.0, hard=False, eps=1e-10, dim=-1):
-    from jittor._runtime.dispatch import dispatch_context as _dispatch_context
-    on_cpu = _dispatch_context(logits).backend == "cpu"
-    if on_cpu and getattr(jt.flags, "use_cuda", 0):
-        with jt.flag_scope(use_cuda=0):
-            u = jt.rand(logits.shape).cpu()
-    else:
+    from jittor._core.var import device_scope_like
+    with device_scope_like(logits, prefer_reference=True):
         u = jt.rand(logits.shape)
-        if on_cpu and logits.placement_backend == 0:
+        if logits.placement_backend == 0 and getattr(u, "placement_backend", -1) != 0:
             u = u.cpu()
-        elif not on_cpu and logits.placement_backend > 0 and logits.device_id >= 0:
-            u = u.to_device(logits.device_id)
-    g = -jt.log(-jt.log(u + eps) + eps)             # Gumbel(0,1) noise
-    y = nn.softmax((logits + g) / tau, dim=dim)
-    if hard:
-        axis = dim if dim >= 0 else dim + y.ndim
-        raw_arg = y.argmax(axis)
-        idx = raw_arg[0] if isinstance(raw_arg, tuple) else raw_arg
-        classes = int(y.shape[axis])
-        if on_cpu and getattr(jt.flags, "use_cuda", 0):
-            with jt.flag_scope(use_cuda=0):
-                ar = jt.arange(classes, dtype=idx.dtype).cpu()
-        else:
+        g = -jt.log(-jt.log(u + eps) + eps)             # Gumbel(0,1) noise
+        y = nn.softmax((logits + g) / tau, dim=dim)
+        if hard:
+            axis = dim if dim >= 0 else dim + y.ndim
+            raw_arg = y.argmax(axis)
+            idx = raw_arg[0] if isinstance(raw_arg, tuple) else raw_arg
+            classes = int(y.shape[axis])
             ar = jt.arange(classes, dtype=idx.dtype)
-            if on_cpu and logits.placement_backend == 0:
+            if logits.placement_backend == 0 and getattr(ar, "placement_backend", -1) != 0:
                 ar = ar.cpu()
-            elif not on_cpu and logits.placement_backend > 0 and logits.device_id >= 0:
-                ar = ar.to_device(logits.device_id)
-        view_shape = [1] * y.ndim
-        view_shape[axis] = classes
-        y_hard = (idx.unsqueeze(axis) == ar.reshape(view_shape)).cast(y.dtype)
-        y = (y_hard - y).stop_grad() + y            # straight-through estimator
+            view_shape = [1] * y.ndim
+            view_shape[axis] = classes
+            y_hard = (idx.unsqueeze(axis) == ar.reshape(view_shape)).cast(y.dtype)
+            y = (y_hard - y).stop_grad() + y            # straight-through estimator
     return y
 
 def _rms_norm(input, normalized_shape, weight=None, eps=None):

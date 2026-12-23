@@ -520,8 +520,29 @@ def ones(*shape, dtype="float32"):
     # `_is_constant` carries through the broadcast.
     return _constant_scalar(1, dtype).broadcast(shape)._as_tensor()
 
-@contextmanager
-def placement_scope_like(x, *, prefer_reference=False):
+_SCOPE_CORE_FUNCS = None
+
+
+def _get_scope_core_funcs():
+    global _SCOPE_CORE_FUNCS
+    funcs = _SCOPE_CORE_FUNCS
+    if funcs is None:
+        import jittor as jt
+        core = jt.core
+        funcs = (
+            core._current_tensor_placement,
+            core._set_tensor_placement,
+            core._reset_tensor_placement,
+            core._set_construction_placement,
+            core._restore_construction_placement,
+            jt.current_device,
+            jt.flags,
+        )
+        _SCOPE_CORE_FUNCS = funcs
+    return funcs
+
+
+class placement_scope_like:
     """Run a block under `x`'s explicit tensor placement, if it has one.
 
     Allocation helpers (`jt.empty`, `jt.ones`, ...) follow the *ambient*
@@ -540,27 +561,52 @@ def placement_scope_like(x, *, prefer_reference=False):
     Internal sampling operations with no device override may set
     `prefer_reference` so the explicit input placement takes precedence.
     """
-    import jittor as jt
-    # `int` is shadowed in this module by jittor's integer dtype constructor.
-    backend = ori_int(x.placement_backend)
-    if backend < 0 or (not prefer_reference and jt.core._current_tensor_placement() is not None):
-        yield
-        return
-    device = max(ori_int(x.device_id), 0)
-    token = jt.core._set_tensor_placement(backend, device)
-    # The request alone reaches only bindings inside a frontend scope; a
-    # native constructor (`zeros` is `array(0).broadcast`) stamps the
-    # construction placement, so set that too.
-    previous = jt.core._set_construction_placement(backend, device)
-    try:
-        yield
-    finally:
-        jt.core._restore_construction_placement(previous)
-        jt.core._reset_tensor_placement(token)
+    __slots__ = ("_x", "_prefer_reference", "_token", "_prev_construction")
+
+    def __init__(self, x, *, prefer_reference=False):
+        self._x = x
+        self._prefer_reference = prefer_reference
+        self._token = None
+        self._prev_construction = None
+
+    def __enter__(self):
+        cur_p, set_p, reset_p, set_c, _, _, _ = _SCOPE_CORE_FUNCS or _get_scope_core_funcs()
+        x = self._x
+        backend = ori_int(x.placement_backend)
+        if backend < 0 or (not self._prefer_reference and cur_p() is not None):
+            self._token = None
+            return None
+        dev = ori_int(x.device_id)
+        if dev < 0:
+            dev = 0
+        token = set_p(backend, dev)
+        try:
+            # The request alone reaches only bindings inside a frontend scope; a
+            # native constructor (`zeros` is `array(0).broadcast`) stamps the
+            # construction placement, so set that too.
+            prev_c = set_c(backend, dev)
+        except BaseException:
+            reset_p(token)
+            raise
+        self._token = token
+        self._prev_construction = prev_c
+        return None
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        token = self._token
+        if token is not None:
+            _, _, reset_p, _, restore_c, _, _ = _SCOPE_CORE_FUNCS
+            prev_c = self._prev_construction
+            self._token = None
+            self._prev_construction = None
+            try:
+                restore_c(prev_c)
+            finally:
+                reset_p(token)
+        return False
 
 
-@contextmanager
-def device_scope_like(x, *, prefer_reference=False):
+class device_scope_like:
     """Run a block so that constructors allocate on `x`'s device.
 
     `torch.ones_like` and the rest of the `*_like` family preserve the reference
@@ -584,21 +630,80 @@ def device_scope_like(x, *, prefer_reference=False):
     the runtime flag. `device_id` starts at -1 and its setter ignores negative
     values, so the flag is restored by hand.
     """
-    import jittor as jt
-    device_id = ori_int(getattr(x, "device_id", -1))
-    previous = ori_int(jt.current_device())
-    requested = jt.core._current_tensor_placement()
-    with placement_scope_like(x, prefer_reference=prefer_reference):
-        if ((not prefer_reference and requested is not None)
-                or device_id < 0 or device_id == previous):
-            yield
-            return
-        jt.flags.device_id = device_id
+    __slots__ = ("_x", "_prefer_reference", "_token", "_prev_construction", "_restore_dev")
+
+    def __init__(self, x, *, prefer_reference=False):
+        self._x = x
+        self._prefer_reference = prefer_reference
+        self._token = None
+        self._prev_construction = None
+        self._restore_dev = -1
+
+    def __enter__(self):
+        cur_p, set_p, reset_p, set_c, restore_c, cur_dev_fn, flags_obj = (
+            _SCOPE_CORE_FUNCS or _get_scope_core_funcs()
+        )
+        x = self._x
+        prefer = self._prefer_reference
+        requested = cur_p()
+        dev_id_raw = getattr(x, "device_id", -1)
+        device_id = ori_int(dev_id_raw) if dev_id_raw is not None else -1
+        backend = ori_int(x.placement_backend)
+        token = None
+        prev_c = None
+        has_construction = False
+        restore_dev = -1
         try:
-            yield
+            if backend >= 0 and (prefer or requested is None):
+                dev = device_id if device_id >= 0 else 0
+                token = set_p(backend, dev)
+                prev_c = set_c(backend, dev)
+                has_construction = True
+            if (prefer or requested is None) and device_id >= 0:
+                previous = ori_int(cur_dev_fn())
+                if device_id != previous:
+                    restore_dev = previous
+                    flags_obj.device_id = device_id
+        except BaseException:
+            if restore_dev >= 0:
+                try:
+                    flags_obj.device_id = restore_dev
+                except Exception:
+                    pass
+            if has_construction:
+                try:
+                    restore_c(prev_c)
+                finally:
+                    reset_p(token)
+            elif token is not None:
+                reset_p(token)
+            self._token = None
+            self._prev_construction = None
+            self._restore_dev = -1
+            raise
+        self._token = token
+        self._prev_construction = prev_c
+        self._restore_dev = restore_dev
+        return None
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        restore_dev = self._restore_dev
+        token = self._token
+        self._restore_dev = -1
+        self._token = None
+        try:
+            if restore_dev >= 0:
+                _SCOPE_CORE_FUNCS[6].device_id = restore_dev
         finally:
-            if previous >= 0:
-                jt.flags.device_id = previous
+            if token is not None:
+                _, _, reset_p, _, restore_c, _, _ = _SCOPE_CORE_FUNCS
+                prev_c = self._prev_construction
+                self._prev_construction = None
+                try:
+                    restore_c(prev_c)
+                finally:
+                    reset_p(token)
+        return False
 
 
 def new_ones(x, size):

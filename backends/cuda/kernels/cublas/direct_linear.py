@@ -7,12 +7,14 @@ from jittor.kernels import _has_nvidia_cuda
 
 _HEADER = r"""
 #include <cublas_v2.h>
-namespace jittor { cublasHandle_t cublas_bind_stream(); }
+namespace jittor {
+cublasHandle_t cublas_bind_stream();
+}
 """
 _SOURCE = r"""
     float one = 1.f;
     float zero = 0.f;
-    auto h = cublas_bind_stream();
+    cublasHandle_t h = jittor::cublas_bind_stream();
     int k = in0_shape1, m = in1_shape0, n = in0_shape0;
     auto status = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N,
                                m, n, k, &one,

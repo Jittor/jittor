@@ -22,6 +22,7 @@
 #if defined(JIT_cuda) && !defined(IS_ROCM) && CUDART_VERSION >= 11000
 #include <cublasLt.h>
 #include "core/executor.h"
+#include "runtime/backend_streams.h"
 #include "runtime/device.h"
 #include <map>
 #include <cstddef>
@@ -394,7 +395,7 @@ __global__ static void add_gemm_bias(float* output, const float* bias, int64 siz
 static void launch_gemm_bias(float* output, const float* bias, int64 size, int64 columns) {
     if (size <= 0 || columns <= 0) return;
     const auto blocks = std::min<int64>(65535, (size + 255) / 256);
-    add_gemm_bias<<<blocks, 256, 0, cudaStreamPerThread>>>(output, bias, size, columns);
+    add_gemm_bias<<<blocks, 256, 0, cuda_compute_stream(current_device())>>>(output, bias, size, columns);
     checkCudaErrors(cudaGetLastError());
 }
 #endif
@@ -524,11 +525,14 @@ bool short_gemm(cublasHandle_t blas, int m, int n, int k,
     static cublasLtHandle_t lt = nullptr;
     constexpr size_t workspace = 32 << 20;
     const float alpha = 1.f, beta = 0.f;
-    const auto key = std::make_tuple(current_device(), m, n, k, dtype, transpose_a, bias != nullptr);
+    const int cur_dev = current_device();
+    cuda_assert_primary_context(cur_dev);
+    const cudaStream_t stream = cuda_compute_stream(cur_dev);
+    const auto key = std::make_tuple(cur_dev, m, n, k, dtype, transpose_a, bias != nullptr);
     auto found = plans.find(key);
     if (found == plans.end()) {
         cudaStreamCaptureStatus capture;
-        checkCudaErrors(cudaStreamIsCapturing(cudaStreamPerThread, &capture));
+        checkCudaErrors(cudaStreamIsCapturing(stream, &capture));
         if (capture != cudaStreamCaptureStatusNone || plans.size() >= 256) return false;
         auto& plan = plans[key];
         if ((!lt && cublasLtCreate(&lt) != CUBLAS_STATUS_SUCCESS)
@@ -631,10 +635,10 @@ bool short_gemm(cublasHandle_t blas, int m, int n, int k,
         checkCudaErrors(cudaEventCreate(&end));
         auto measure = [&](auto launch) {
             if (launch() != CUBLAS_STATUS_SUCCESS) return 1.e30f;
-            checkCudaErrors(cudaEventRecord(start, cudaStreamPerThread));
+            checkCudaErrors(cudaEventRecord(start, stream));
             for (int repeat = 0; repeat < 5; ++repeat)
                 if (launch() != CUBLAS_STATUS_SUCCESS) return 1.e30f;
-            checkCudaErrors(cudaEventRecord(end, cudaStreamPerThread));
+            checkCudaErrors(cudaEventRecord(end, stream));
             checkCudaErrors(cudaEventSynchronize(end));
             float elapsed;
             checkCudaErrors(cudaEventElapsedTime(&elapsed, start, end));
@@ -655,7 +659,7 @@ bool short_gemm(cublasHandle_t blas, int m, int n, int k,
             float elapsed = measure([&] {
                 return cublasLtMatmul(lt, plan.operation, &alpha, a, plan.a, b, plan.b, &beta,
                     c, plan.c, c, plan.c, &candidate.algo, scratch.ptr,
-                    candidate.workspaceSize, cudaStreamPerThread);
+                    candidate.workspaceSize, stream);
             });
             if (elapsed < best * (dtype == CUDA_R_16BF ? 0.990f : 1.0f)) {
                 best = elapsed;
@@ -699,7 +703,7 @@ bool short_gemm(cublasHandle_t blas, int m, int n, int k,
     auto scratch = runtime_executor().alloc_temp(plan.bytes);
     return cublasLtMatmul(lt, plan.operation, &alpha, a, plan.a, b, plan.b, &beta,
         c, plan.c, c, plan.c, &plan.algorithm, scratch.ptr, plan.bytes,
-        cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS;
+        stream) == CUBLAS_STATUS_SUCCESS;
 }
 } // namespace
 #endif

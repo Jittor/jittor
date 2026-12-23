@@ -798,17 +798,56 @@ struct FastCublasEager {
     bool available = false;
     void* cublas_h = nullptr;
     cublasStatus_t (*cublasCreate_v2)(cublasHandle_t*) = nullptr;
+    cublasStatus_t (*cublasDestroy_v2)(cublasHandle_t) = nullptr;
     cublasStatus_t (*cublasSetStream_v2)(cublasHandle_t, void*) = nullptr;
     cublasStatus_t (*cublasSetMathMode)(cublasHandle_t, int) = nullptr;
     cublasStatus_t (*cublasSgemm_v2)(cublasHandle_t, int, int, int, int, int,
                                      const float*, const float*, int,
                                      const float*, int,
                                      const float*, float*, int) = nullptr;
+    int (*cuStreamIsCapturing)(void*, int*) = nullptr;
+
+    struct UserHandleEntry {
+        int device = -1;
+        void* ctx = nullptr;
+        cublasHandle_t handle = nullptr;
+    };
 
     std::mutex mu;
+    // Only primary-context handles are cached here; non-primary secondary
+    // contexts are rejected fail-closed so destroyed contexts never leak
+    // or collide on recycled CUcontext addresses.
     std::unordered_map<void*, cublasHandle_t> by_ctx;
+    std::unordered_map<uint64, UserHandleEntry> by_user_stream;
+    bool destroy_cb_registered = false;
     void* last_ctx = nullptr;
     cublasHandle_t last_handle = nullptr;
+
+    void destroy_primary_handle(cublasHandle_t h, int device, void* /*ctx*/) {
+        if (!h || !cublasDestroy_v2) return;
+        PrimaryCtxCleanupScope ctx_scope(device);
+        if (ctx_scope.active) {
+            cublasDestroy_v2(h);
+        }
+    }
+
+    uint64 cached_handle_count() {
+        std::lock_guard<std::mutex> g(mu);
+        return by_ctx.size() + by_user_stream.size();
+    }
+
+    static void on_user_stream_destroy(int /*device*/, uint64 stream_handle) {
+        auto& self = instance();
+        UserHandleEntry entry{};
+        {
+            std::lock_guard<std::mutex> g(self.mu);
+            auto it = self.by_user_stream.find(stream_handle);
+            if (it == self.by_user_stream.end()) return;
+            entry = it->second;
+            self.by_user_stream.erase(it);
+        }
+        self.destroy_primary_handle(entry.handle, entry.device, entry.ctx);
+    }
 
     static FastCublasEager& instance() {
         static FastCublasEager* inst = new FastCublasEager();
@@ -917,22 +956,24 @@ struct FastCublasEager {
             return fn != nullptr;
         };
         if (!load_cb(cublasCreate_v2, "cublasCreate_v2") ||
+            !load_cb(cublasDestroy_v2, "cublasDestroy_v2") ||
             !load_cb(cublasSetStream_v2, "cublasSetStream_v2") ||
             !load_cb(cublasSetMathMode, "cublasSetMathMode") ||
             !load_cb(cublasSgemm_v2, "cublasSgemm_v2")) {
             return;
         }
+        void* cu_lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_NOLOAD);
+        if (!cu_lib) cu_lib = RTLD_DEFAULT;
+        cuStreamIsCapturing = reinterpret_cast<int(*)(void*, int*)>(dlsym(cu_lib, "cuStreamIsCapturing"));
         available = true;
     }
 
-    cublasHandle_t get_handle() {
-        if (!available) return nullptr;
-        void* ctx = nullptr;
-        if (FastMeanNvrtc::instance().cuCtxGetCurrent(&ctx) != 0 || !ctx) return nullptr;
-        if (!PREDICT_BRANCH_NOT_TAKEN(!(ctx == last_ctx && last_handle))) {
+    cublasHandle_t get_primary_handle(void* ctx) {
+        if (!available || !ctx) return nullptr;
+        std::lock_guard<std::mutex> g(mu);
+        if (ctx == last_ctx && last_handle) {
             return last_handle;
         }
-        std::lock_guard<std::mutex> g(mu);
         auto it = by_ctx.find(ctx);
         if (it != by_ctx.end()) {
             last_ctx = ctx;
@@ -948,13 +989,96 @@ struct FastCublasEager {
         return h;
     }
 
+    cublasHandle_t get_primary_user_stream_handle(int dev_id, void* ctx, uint64 user_stream) {
+        if (!available || !ctx || !user_stream) return nullptr;
+        UserHandleEntry stale{};
+        cublasHandle_t result = nullptr;
+        {
+            std::lock_guard<std::mutex> g(mu);
+            auto it = by_user_stream.find(user_stream);
+            if (it != by_user_stream.end()) {
+                if (it->second.device == dev_id && it->second.ctx == ctx) {
+                    return it->second.handle;
+                }
+                stale = it->second;
+                by_user_stream.erase(it);
+            }
+            if (!destroy_cb_registered) {
+                register_cuda_user_stream_destroy_callback(&FastCublasEager::on_user_stream_destroy);
+                destroy_cb_registered = true;
+            }
+            cublasHandle_t h = nullptr;
+            if (cublasCreate_v2(&h) != kSuccess || !h) {
+                result = nullptr;
+            } else {
+                cublasSetMathMode(h, 0);
+                if (cublasSetStream_v2(h, reinterpret_cast<void*>(user_stream)) != kSuccess) {
+                    if (cublasDestroy_v2) cublasDestroy_v2(h);
+                    result = nullptr;
+                } else {
+                    by_user_stream.emplace(
+                        user_stream, UserHandleEntry{dev_id, ctx, h});
+                    result = h;
+                }
+            }
+        }
+        if (stale.handle) destroy_primary_handle(stale.handle, stale.device, stale.ctx);
+        return result;
+    }
+
+    bool can_launch_in_current_ctx(int dev_id) const {
+        if (!available) return false;
+        if (graph_capture_active()) return false;
+        // Fail closed on secondary contexts: decline eager fast path so the
+        // standard cuBLAS/allocator path raises the canonical primary-context error.
+        if (PREDICT_BRANCH_NOT_TAKEN(!cuda_is_primary_context(dev_id)))
+            return false;
+        if (cuStreamIsCapturing) {
+            const uint64 user_stream = cuda_user_stream_get_current(dev_id);
+            const bool use_user_stream = user_stream != 0
+                && !backend_compute_stream_ptds_forced(dev_id);
+            void* stream = use_user_stream
+                ? reinterpret_cast<void*>(user_stream)
+                : backend_stream(Device{BackendId::Cuda, dev_id}, BackendStreamKind::Compute).handle;
+            int cap_status = 0;
+            // Fail closed if stream capture status cannot be queried cleanly.
+            if (cuStreamIsCapturing(stream, &cap_status) != 0 || cap_status != 0)
+                return false;
+        }
+        return true;
+    }
+
     bool launch_sgemm_nt(const float* x, const float* w, float* y,
                          int M, int N, int K, int dev_id) {
-        cublasHandle_t h = get_handle();
-        if (!h) return false;
-        Device dev{BackendId::Cuda, dev_id};
-        void* stream = backend_stream(dev, BackendStreamKind::Compute).handle;
-        if (cublasSetStream_v2(h, stream) != kSuccess) return false;
+        if (!available) return false;
+        cuda_assert_primary_context(dev_id);
+        void* ctx = nullptr;
+        if (FastMeanNvrtc::instance().cuCtxGetCurrent(&ctx) != 0 || !ctx) return false;
+        const uint64 user_stream = cuda_user_stream_get_current(dev_id);
+        const bool use_user_stream = user_stream != 0
+            && !graph_capture_active()
+            && !backend_compute_stream_ptds_forced(dev_id);
+
+        cublasHandle_t h = nullptr;
+        if (PREDICT_BRANCH_NOT_TAKEN(use_user_stream)) {
+            if (cuda_user_stream_is_owned(dev_id, user_stream)) {
+                h = get_primary_user_stream_handle(dev_id, ctx, user_stream);
+                if (!h) return false;
+            } else {
+                // Non-owning external stream in primary context: reuse the
+                // primary-context handle and rebind stream.
+                h = get_primary_handle(ctx);
+                if (!h) return false;
+                if (cublasSetStream_v2(h, reinterpret_cast<void*>(user_stream)) != kSuccess)
+                    return false;
+            }
+        } else {
+            h = get_primary_handle(ctx);
+            if (!h) return false;
+            Device dev{BackendId::Cuda, dev_id};
+            void* stream = backend_stream(dev, BackendStreamKind::Compute).handle;
+            if (cublasSetStream_v2(h, stream) != kSuccess) return false;
+        }
         const float one = 1.0f;
         const float zero = 0.0f;
         // Row-major Y[M,N] = X[M,K] @ W[N,K]^T  <=>  Col-major Y^T[N,M] = W[N,K] @ X^T[K,M]
@@ -1020,6 +1144,9 @@ void run_eager_gather_pairs_2d_f32(Var* const* inputs, Var* out, const NativeCud
 
 bool fast_mean_nvrtc_available() { return FastMeanNvrtc::instance().available; }
 bool fast_cublas_eager_available() { return FastCublasEager::instance().available; }
+bool fast_cublas_eager_can_launch(int dev_id) {
+    return FastCublasEager::instance().can_launch_in_current_ctx(dev_id);
+}
 bool fast_mean_nvrtc_launch_mean(const float* x, float* out_mean, int64_t n, int dev_id) {
     return FastMeanNvrtc::instance().launch_mean(x, out_mean, n, dev_id);
 }
@@ -1133,6 +1260,14 @@ void compat_fast_bind(PyObject* tracing, PyObject* concat_fallback, PyObject* se
     concat_fallback_fn = concat_fallback;
     concat_selector_state = selector_state;
     getitem_selector_state = getitem_state;
+}
+
+uint64 fast_cublas_eager_cached_handle_count() {
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+    return FastCublasEager::instance().cached_handle_count();
+#else
+    return 0;
+#endif
 }
 
 } // namespace jittor

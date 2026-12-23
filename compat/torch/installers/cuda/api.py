@@ -761,6 +761,7 @@ def _has_native_cuda_device(index):
 
 _HAS_PENDING_GRAPH = getattr(jt.core, "_has_pending_graph", None)
 _CUDA_USER_STREAM_WAIT_STREAM = getattr(jt.core, "_cuda_user_stream_wait_stream", None)
+_CUDA_USER_STREAM_SET_CURRENT = getattr(jt.core, "_cuda_user_stream_set_current", None)
 
 
 def _flush_lazy_ops_async():
@@ -773,12 +774,10 @@ def _flush_lazy_ops_async():
 
 
 def _sync_native_active_stream(index, stream):
-    if not _has_native_cuda_device(index):
+    if _CUDA_USER_STREAM_SET_CURRENT is None or not _has_native_cuda_device(index):
         return
-    set_fn = getattr(jt.core, "_cuda_user_stream_set_current", None)
-    if callable(set_fn):
-        handle = int(getattr(stream, "cuda_stream", 0) or 0) if stream is not None else 0
-        set_fn(int(index), handle)
+    handle = int(getattr(stream, "cuda_stream", 0) or 0) if stream is not None else 0
+    _CUDA_USER_STREAM_SET_CURRENT(int(index), handle)
 
 
 class _Stream:
@@ -918,7 +917,13 @@ class _ExternalStream(_Stream):
                      "event_record", "event_destroy"):
             if not callable(getattr(jt.core, "_cuda_user_" + hook, None)):
                 raise RuntimeError(f"ExternalStream requires CUDA {hook} support")
-        # Merely storing the ordinal needs no device switch or driver call.
+        assert_primary_stream = getattr(jt.core, "_cuda_assert_primary_stream", None)
+        if not callable(assert_primary_stream):
+            raise RuntimeError(
+                "ExternalStream requires CUDA primary-context stream validation support"
+            )
+        assert_primary_stream(index, int(stream_ptr))
+        # Merely storing the ordinal needs no device switch.
         self._device_idx = index
         self.device = device_type("cuda", index)
         self.cuda_stream = int(stream_ptr)
@@ -1106,6 +1111,11 @@ def _set_stream(stream):
 
 class _StreamContext:
     """``with torch.cuda.stream(s):`` -- restores both source and target device streams."""
+    __slots__ = (
+        "stream", "src_prev_stream", "dst_prev_stream",
+        "previous_index", "target_index", "_noop", "_native_target",
+    )
+
     def __init__(self, stream):
         if stream is not None and not isinstance(stream, _Stream):
             raise TypeError("stream expects a torch.cuda.Stream or None")
@@ -1115,62 +1125,108 @@ class _StreamContext:
         self.previous_index = -1
         self.target_index = -1
         self._noop = False
+        self._native_target = False
+
     def __enter__(self):
-        if self.stream is not None:
-            self.previous_index = current_device()
-            self.src_prev_stream = _current_stream(self.previous_index)
-            self.target_index = self.stream._device_index()
-            if self.target_index == self.previous_index and self.stream is self.src_prev_stream:
-                self._noop = True
+        stream = self.stream
+        if stream is not None:
+            prev_idx = current_device()
+            self.previous_index = prev_idx
+            rt = _cuda_runtime()
+            state = rt.stream_state
+            by_dev = getattr(state, "by_device", None)
+            if by_dev is None:
+                by_dev = {}
+                state.by_device = by_dev
+            src_prev = by_dev.get(prev_idx)
+            if src_prev is None:
+                table = rt.device_default_streams
+                src_prev = table.get(prev_idx)
+                if src_prev is None:
+                    src_prev = _Stream(device=prev_idx, _is_default=True)
+                    table[prev_idx] = src_prev
+            self.src_prev_stream = src_prev
+            tgt_idx = stream._device_index()
+            self.target_index = tgt_idx
+            if tgt_idx == prev_idx:
+                self.dst_prev_stream = None
+                if stream is src_prev:
+                    self._noop = True
+                    return self
+                self._noop = False
+                new_h = int(stream.cuda_stream)
+                if new_h == int(src_prev.cuda_stream):
+                    by_dev[tgt_idx] = stream
+                    return self
+                native_ok = _has_native_cuda_device(tgt_idx)
+                self._native_target = native_ok
+                if native_ok:
+                    if _HAS_PENDING_GRAPH is None or _HAS_PENDING_GRAPH():
+                        _flush_lazy_ops_async()
+                    if _CUDA_USER_STREAM_SET_CURRENT is not None:
+                        _CUDA_USER_STREAM_SET_CURRENT(tgt_idx, new_h)
+                by_dev[tgt_idx] = stream
                 return self
             self._noop = False
-            if (self.target_index == self.previous_index
-                    and int(self.stream.cuda_stream) == int(self.src_prev_stream.cuda_stream)):
-                self.dst_prev_stream = None
-                _thread_stream_map()[self.target_index] = self.stream
-                return self
-            if self.target_index != self.previous_index:
-                if _has_native_cuda_device(self.previous_index):
-                    _flush_lazy_ops_async()
-                set_device(self.target_index)
-                self.dst_prev_stream = _current_stream(self.target_index)
-            else:
-                self.dst_prev_stream = None
-            _set_stream(self.stream)
+            if _has_native_cuda_device(prev_idx):
+                _flush_lazy_ops_async()
+            set_device(tgt_idx)
+            self.dst_prev_stream = _current_stream(tgt_idx)
+            _set_stream(stream)
+            self._native_target = _has_native_cuda_device(tgt_idx)
         return self
+
     def __exit__(self, *exc):
         if self.stream is not None:
+            prev_idx = self.previous_index
+            tgt_idx = self.target_index
+            src_prev = self.src_prev_stream
             if self._noop:
                 self._noop = False
-                if (self.previous_index >= 0
-                        and current_device() == self.previous_index
-                        and _current_stream(self.previous_index) is self.src_prev_stream):
+                if (prev_idx >= 0
+                        and current_device() == prev_idx
+                        and _current_stream(prev_idx) is src_prev):
                     self.src_prev_stream = None
                     self.previous_index = -1
                     self.target_index = -1
                     return False
-            cur_on_prev = (
-                _current_stream(self.previous_index)
-                if self.previous_index >= 0 else None
-            )
+            dst_prev = self.dst_prev_stream
+            if tgt_idx == prev_idx and dst_prev is None and prev_idx >= 0 and src_prev is not None:
+                cur_dev = current_device()
+                if cur_dev == prev_idx:
+                    by_dev = _thread_stream_map()
+                    cur_on_prev = by_dev.get(prev_idx)
+                    prev_h = int(src_prev.cuda_stream)
+                    cur_h = int(cur_on_prev.cuda_stream) if cur_on_prev is not None else 0
+                    if cur_h != prev_h and self._native_target:
+                        if _HAS_PENDING_GRAPH is None or _HAS_PENDING_GRAPH():
+                            _flush_lazy_ops_async()
+                        if _CUDA_USER_STREAM_SET_CURRENT is not None:
+                            _CUDA_USER_STREAM_SET_CURRENT(prev_idx, prev_h)
+                    by_dev[prev_idx] = src_prev
+                    self.src_prev_stream = None
+                    self.previous_index = -1
+                    self.target_index = -1
+                    return False
+            cur_on_prev = _current_stream(prev_idx) if prev_idx >= 0 else None
             same_native = (
-                self.target_index == self.previous_index
-                and self.src_prev_stream is not None
+                tgt_idx == prev_idx
+                and src_prev is not None
                 and cur_on_prev is not None
-                and current_device() == self.previous_index
-                and int(cur_on_prev.cuda_stream) == int(self.src_prev_stream.cuda_stream)
+                and current_device() == prev_idx
+                and int(cur_on_prev.cuda_stream) == int(src_prev.cuda_stream)
             )
-            if not same_native and _has_native_cuda_device(self.target_index):
+            if not same_native and _has_native_cuda_device(tgt_idx):
                 _flush_lazy_ops_async()
-            if self.src_prev_stream is not None and self.previous_index >= 0:
-                _thread_stream_map()[self.previous_index] = self.src_prev_stream
+            if src_prev is not None and prev_idx >= 0:
+                _thread_stream_map()[prev_idx] = src_prev
                 if not same_native:
-                    _sync_native_active_stream(self.previous_index, self.src_prev_stream)
-            if self.dst_prev_stream is not None and self.target_index >= 0:
-                _thread_stream_map()[self.target_index] = self.dst_prev_stream
-                _sync_native_active_stream(self.target_index, self.dst_prev_stream)
-            if self.previous_index >= 0 and self.previous_index != current_device():
-                set_device(self.previous_index)
+                    _sync_native_active_stream(prev_idx, src_prev)
+            if dst_prev is not None and tgt_idx >= 0:
+                _thread_stream_map()[tgt_idx] = dst_prev
+                _sync_native_active_stream(tgt_idx, dst_prev)
+            if prev_idx >= 0 and prev_idx != current_device():
+                set_device(prev_idx)
             self.src_prev_stream = None
             self.dst_prev_stream = None
             self.previous_index = -1

@@ -46,7 +46,7 @@ __global__ void copy_bytes(unsigned char* dst, const unsigned char* src,
 
 bool cuda_copy_strided_from_dense(void* dst, const void* src,
                                   const int64* shape, const int64* stride,
-                                  int rank, size_t item_size) {
+                                  int rank, size_t item_size, cudaStream_t stream) {
     if (rank < 0 || rank > kMaxRank || !item_size || item_size > 16
             || (item_size & (item_size - 1))) return false;
     Layout layout{};
@@ -67,10 +67,10 @@ bool cuda_copy_strided_from_dense(void* dst, const void* src,
     if (!layout.count) return true;
     int blocks = int(std::min<int64>((layout.count + 255) / 256, 4096));
     if ((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & (item_size - 1)) {
-        copy_bytes<<<blocks, 256, 0, cudaStreamPerThread>>>(
+        copy_bytes<<<blocks, 256, 0, stream>>>(
             static_cast<unsigned char*>(dst), static_cast<const unsigned char*>(src), layout, item_size);
     } else {
-#define COPY_WORDS(N) case N: copy_words<N><<<blocks, 256, 0, cudaStreamPerThread>>>( \
+#define COPY_WORDS(N) case N: copy_words<N><<<blocks, 256, 0, stream>>>( \
         static_cast<Word<N>*>(dst), static_cast<const Word<N>*>(src), layout); break
         switch (item_size) {
             COPY_WORDS(1);

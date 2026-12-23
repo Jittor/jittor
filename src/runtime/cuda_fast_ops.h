@@ -407,6 +407,21 @@ EXTERN_LIB void cuda_fast_slice_fill(
     const int64_t* lens, const int64_t* steps, int rank,
     double fill_val, int dtype_id);
 
+// Write contiguous `src` into a positive-step strided slice of `dst` (rank <= 8,
+// elem_bytes in {1, 2, 4, 8}) on the active CUDA compute stream.
+EXTERN_LIB void cuda_fast_slice_write_nd(
+    void* dst, const void* src,
+    const int64_t* dst_strides, const int64_t* starts,
+    const int64_t* lens, const int64_t* steps,
+    int rank, int elem_bytes);
+
+// Materialize a non-negative-stride view (including stride-0 expanded dims,
+// rank <= 8, elem_bytes in {1, 2, 4, 8}) into dense `dst` on the active stream.
+EXTERN_LIB void cuda_fast_strided_to_dense(
+    void* dst, const void* src,
+    const int64_t* shape, const int64_t* src_strides,
+    int rank, int elem_bytes);
+
 // Fused SwiGLU: out[i] = silu(x[i]) * y[i] with FP32 opmath (dtype_id: 0=f32, 1=f16, 2=bf16)
 EXTERN_LIB void cuda_fast_silu_mul(
     const void* x, const void* y, void* out, int64_t n, int dtype_id);
@@ -866,6 +881,14 @@ EXTERN_LIB void cuda_fast_fused_adamw(
     const void* const* grads, const int64_t* numels, int count,
     int dtype_id, double step_val, double lr, double beta1, double beta2,
     double weight_decay, double eps);
+
+// Internal test hooks:
+// - simulate `cudaEventRecord` failure in `FastOpsScratch`
+// - count vectorized `uint4` launches in `cuda_fast_slice_write_nd`
+EXTERN_LIB void cuda_fast_ops_test_set_fail_scratch_event_record(int fail_mode);
+EXTERN_LIB int cuda_fast_ops_test_scratch_fallback_count();
+EXTERN_LIB int cuda_fast_ops_test_scratch_wait_event_count();
+EXTERN_LIB uint64_t cuda_fast_ops_test_slice_write_vec16_count();
 
 #endif
 

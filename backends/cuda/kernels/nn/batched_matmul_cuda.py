@@ -1308,10 +1308,12 @@ def _get_bmm_zero_f32(ref_var):
 def _strided_batched_gemm_cuda(a, b, batch, m, n, k, trans_a, trans_b,
                                stride_a, stride_b, stride_c, out_shape,
                                alpha=1.0, alpha_var=None):
+    from jittor._runtime.backend_libraries import get_library_ops
     from jittor.backends.cuda.kernels.cublas.lt_linear_cuda import (
         _BIASLESS_HEADER,
         _capture_tuning,
     )
+    get_library_ops("cublas")
     dtype = _dtype_name(a.dtype)
     cap_tune = bool(_capture_tuning(dtype)) or (dtype == "float32" and jt.flags.keep_graph == 2)
     dev_alpha = alpha_var is not None

@@ -518,7 +518,7 @@ static void launch_strided_copy_to_contig(
             int64_t total_v = total_elems / vec;
             FastStridedDesc desc = make_strided_desc(vl, total_v);
             int blocks = grid_blocks(total_v);
-            k_strided_copy_to_contig_t<uint4><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            k_strided_copy_to_contig_t<uint4><<<blocks, 256, 0, fast_ops_stream()>>>(
                 static_cast<const uint4*>(src), static_cast<uint4*>(dst), desc, total_v);
             return;
         }
@@ -526,16 +526,16 @@ static void launch_strided_copy_to_contig(
     FastStridedDesc desc = make_strided_desc(layout, total_elems);
     int blocks = grid_blocks(total_elems);
     if (elem_bytes == 4) {
-        k_strided_copy_to_contig_t<uint32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(
+        k_strided_copy_to_contig_t<uint32_t><<<blocks, 256, 0, fast_ops_stream()>>>(
             static_cast<const uint32_t*>(src), static_cast<uint32_t*>(dst), desc, total_elems);
     } else if (elem_bytes == 2) {
-        k_strided_copy_to_contig_t<uint16_t><<<blocks, 256, 0, cudaStreamPerThread>>>(
+        k_strided_copy_to_contig_t<uint16_t><<<blocks, 256, 0, fast_ops_stream()>>>(
             static_cast<const uint16_t*>(src), static_cast<uint16_t*>(dst), desc, total_elems);
     } else if (elem_bytes == 8) {
-        k_strided_copy_to_contig_t<uint64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(
+        k_strided_copy_to_contig_t<uint64_t><<<blocks, 256, 0, fast_ops_stream()>>>(
             static_cast<const uint64_t*>(src), static_cast<uint64_t*>(dst), desc, total_elems);
     } else {
-        k_strided_copy_to_contig_t<uint8_t><<<blocks, 256, 0, cudaStreamPerThread>>>(
+        k_strided_copy_to_contig_t<uint8_t><<<blocks, 256, 0, fast_ops_stream()>>>(
             static_cast<const uint8_t*>(src), static_cast<uint8_t*>(dst), desc, total_elems);
     }
 }
@@ -942,7 +942,7 @@ static void dispatch_repeat_nd_t(
             static_cast<unsigned>((out_shape[2] + 31) / 32),
             static_cast<unsigned>((out_shape[1] + 7) / 8),
             static_cast<unsigned>(std::min<int64_t>(out_shape[0], 65535)));
-        k_repeat_3d<T><<<grid, block, 0, cudaStreamPerThread>>>(
+        k_repeat_3d<T><<<grid, block, 0, fast_ops_stream()>>>(
             src, dst, in_shape[0], in_shape[1], in_shape[2], out_shape[0], out_shape[1], out_shape[2]);
         return;
     }
@@ -955,7 +955,7 @@ static void dispatch_repeat_nd_t(
         p.in_stride[d] = st;
         st *= in_shape[d];
     }
-    k_repeat_nd<T><<<grid_blocks(total), 256, 0, cudaStreamPerThread>>>(src, dst, p, total);
+    k_repeat_nd<T><<<grid_blocks(total), 256, 0, fast_ops_stream()>>>(src, dst, p, total);
 }
 
 // ---- Outer, Kron2D (128-bit shared-memory vec4/vec8), MV, Cross 16f ----
@@ -1118,30 +1118,30 @@ void cuda_fast_embedding(
 ) {
     if (V <= 0 || D <= 0 || n_idx <= 0) return;
     if (has_max_norm && used_buf) {
-        checkCudaErrors(cudaMemsetAsync(used_buf, 0, static_cast<size_t>(V), cudaStreamPerThread));
-        if (idx_is_i64) k_emb_mark_used<int64_t><<<grid_blocks(n_idx), 256, 0, cudaStreamPerThread>>>(static_cast<const int64_t*>(indices), used_buf, n_idx, V);
-        else            k_emb_mark_used<int32_t><<<grid_blocks(n_idx), 256, 0, cudaStreamPerThread>>>(static_cast<const int32_t*>(indices), used_buf, n_idx, V);
+        checkCudaErrors(cudaMemsetAsync(used_buf, 0, static_cast<size_t>(V), fast_ops_stream()));
+        if (idx_is_i64) k_emb_mark_used<int64_t><<<grid_blocks(n_idx), 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(indices), used_buf, n_idx, V);
+        else            k_emb_mark_used<int32_t><<<grid_blocks(n_idx), 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(indices), used_buf, n_idx, V);
         int rblocks = static_cast<int>(std::min<int64_t>((V + 7) / 8, 65535));
         if (rblocks < 1) rblocks = 1;
-        if (dtype_id == 0)      k_emb_renorm_warp<0><<<rblocks, 256, 0, cudaStreamPerThread>>>(weight, used_buf, V, D, max_norm, norm_type);
-        else if (dtype_id == 1) k_emb_renorm_warp<1><<<rblocks, 256, 0, cudaStreamPerThread>>>(weight, used_buf, V, D, max_norm, norm_type);
-        else if (dtype_id == 2) k_emb_renorm_warp<2><<<rblocks, 256, 0, cudaStreamPerThread>>>(weight, used_buf, V, D, max_norm, norm_type);
+        if (dtype_id == 0)      k_emb_renorm_warp<0><<<rblocks, 256, 0, fast_ops_stream()>>>(weight, used_buf, V, D, max_norm, norm_type);
+        else if (dtype_id == 1) k_emb_renorm_warp<1><<<rblocks, 256, 0, fast_ops_stream()>>>(weight, used_buf, V, D, max_norm, norm_type);
+        else if (dtype_id == 2) k_emb_renorm_warp<2><<<rblocks, 256, 0, fast_ops_stream()>>>(weight, used_buf, V, D, max_norm, norm_type);
     }
     int elem_bytes = (dtype_id == 0) ? 4 : 2;
     int64_t row_bytes = D * elem_bytes;
     if ((row_bytes & 15) == 0 && is_aligned16(weight) && is_aligned16(out)) {
         int64_t D16 = row_bytes >> 4;
         int blocks = grid_blocks(n_idx * D16);
-        if (idx_is_i64) k_emb_gather_vec16<int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int4*>(weight), static_cast<const int64_t*>(indices), static_cast<int4*>(out), V, D16, n_idx, fault);
-        else            k_emb_gather_vec16<int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int4*>(weight), static_cast<const int32_t*>(indices), static_cast<int4*>(out), V, D16, n_idx, fault);
+        if (idx_is_i64) k_emb_gather_vec16<int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int4*>(weight), static_cast<const int64_t*>(indices), static_cast<int4*>(out), V, D16, n_idx, fault);
+        else            k_emb_gather_vec16<int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int4*>(weight), static_cast<const int32_t*>(indices), static_cast<int4*>(out), V, D16, n_idx, fault);
     } else if (elem_bytes == 4) {
         int blocks = grid_blocks(n_idx * D);
-        if (idx_is_i64) k_emb_gather<uint32_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint32_t*>(weight), static_cast<const int64_t*>(indices), static_cast<uint32_t*>(out), V, D, n_idx, fault);
-        else            k_emb_gather<uint32_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint32_t*>(weight), static_cast<const int32_t*>(indices), static_cast<uint32_t*>(out), V, D, n_idx, fault);
+        if (idx_is_i64) k_emb_gather<uint32_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint32_t*>(weight), static_cast<const int64_t*>(indices), static_cast<uint32_t*>(out), V, D, n_idx, fault);
+        else            k_emb_gather<uint32_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint32_t*>(weight), static_cast<const int32_t*>(indices), static_cast<uint32_t*>(out), V, D, n_idx, fault);
     } else {
         int blocks = grid_blocks(n_idx * D);
-        if (idx_is_i64) k_emb_gather<uint16_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint16_t*>(weight), static_cast<const int64_t*>(indices), static_cast<uint16_t*>(out), V, D, n_idx, fault);
-        else            k_emb_gather<uint16_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint16_t*>(weight), static_cast<const int32_t*>(indices), static_cast<uint16_t*>(out), V, D, n_idx, fault);
+        if (idx_is_i64) k_emb_gather<uint16_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint16_t*>(weight), static_cast<const int64_t*>(indices), static_cast<uint16_t*>(out), V, D, n_idx, fault);
+        else            k_emb_gather<uint16_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint16_t*>(weight), static_cast<const int32_t*>(indices), static_cast<uint16_t*>(out), V, D, n_idx, fault);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -1155,17 +1155,17 @@ void cuda_fast_gather(
     if (total <= 0) return;
     int blocks = grid_blocks(total);
     if (elem_bytes == 4) {
-        if (idx_is_i64) k_gather_t<uint32_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint32_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint32_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
-        else            k_gather_t<uint32_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint32_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint32_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
+        if (idx_is_i64) k_gather_t<uint32_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint32_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint32_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
+        else            k_gather_t<uint32_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint32_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint32_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
     } else if (elem_bytes == 2) {
-        if (idx_is_i64) k_gather_t<uint16_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint16_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint16_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
-        else            k_gather_t<uint16_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint16_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint16_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
+        if (idx_is_i64) k_gather_t<uint16_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint16_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint16_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
+        else            k_gather_t<uint16_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint16_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint16_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
     } else if (elem_bytes == 8) {
-        if (idx_is_i64) k_gather_t<uint64_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint64_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint64_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
-        else            k_gather_t<uint64_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint64_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint64_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
+        if (idx_is_i64) k_gather_t<uint64_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint64_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint64_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
+        else            k_gather_t<uint64_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint64_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint64_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
     } else if (elem_bytes == 1) {
-        if (idx_is_i64) k_gather_t<uint8_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint8_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint8_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
-        else            k_gather_t<uint8_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint8_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint8_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
+        if (idx_is_i64) k_gather_t<uint8_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint8_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint8_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
+        else            k_gather_t<uint8_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint8_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint8_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -1178,10 +1178,10 @@ void cuda_fast_scatter(
     if (x_bytes > 0) {
         if (x != nullptr) {
             if (x != out) {
-                checkCudaErrors(cudaMemcpyAsync(out, x, static_cast<size_t>(x_bytes), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+                checkCudaErrors(cudaMemcpyAsync(out, x, static_cast<size_t>(x_bytes), cudaMemcpyDeviceToDevice, fast_ops_stream()));
             }
         } else {
-            checkCudaErrors(cudaMemsetAsync(out, 0, static_cast<size_t>(x_bytes), cudaStreamPerThread));
+            checkCudaErrors(cudaMemsetAsync(out, 0, static_cast<size_t>(x_bytes), fast_ops_stream()));
         }
     }
     int64_t total = outer * idx_dim * inner;
@@ -1190,31 +1190,31 @@ void cuda_fast_scatter(
     if (!is_add) {
         int eb = (dtype_id == 0 || dtype_id == 3) ? 4 : ((dtype_id == 1 || dtype_id == 2) ? 2 : ((dtype_id == 4) ? 8 : 1));
         if (eb == 4) {
-            if (idx_is_i64) k_scatter_assign_t<uint32_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int64_t*>(idx), static_cast<const uint32_t*>(src), static_cast<uint32_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
-            else            k_scatter_assign_t<uint32_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int32_t*>(idx), static_cast<const uint32_t*>(src), static_cast<uint32_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
+            if (idx_is_i64) k_scatter_assign_t<uint32_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), static_cast<const uint32_t*>(src), static_cast<uint32_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
+            else            k_scatter_assign_t<uint32_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), static_cast<const uint32_t*>(src), static_cast<uint32_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
         } else if (eb == 2) {
-            if (idx_is_i64) k_scatter_assign_t<uint16_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int64_t*>(idx), static_cast<const uint16_t*>(src), static_cast<uint16_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
-            else            k_scatter_assign_t<uint16_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int32_t*>(idx), static_cast<const uint16_t*>(src), static_cast<uint16_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
+            if (idx_is_i64) k_scatter_assign_t<uint16_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), static_cast<const uint16_t*>(src), static_cast<uint16_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
+            else            k_scatter_assign_t<uint16_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), static_cast<const uint16_t*>(src), static_cast<uint16_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
         } else if (eb == 8) {
-            if (idx_is_i64) k_scatter_assign_t<uint64_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int64_t*>(idx), static_cast<const uint64_t*>(src), static_cast<uint64_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
-            else            k_scatter_assign_t<uint64_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int32_t*>(idx), static_cast<const uint64_t*>(src), static_cast<uint64_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
+            if (idx_is_i64) k_scatter_assign_t<uint64_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), static_cast<const uint64_t*>(src), static_cast<uint64_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
+            else            k_scatter_assign_t<uint64_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), static_cast<const uint64_t*>(src), static_cast<uint64_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
         } else {
-            if (idx_is_i64) k_scatter_assign_t<uint8_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int64_t*>(idx), static_cast<const uint8_t*>(src), static_cast<uint8_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
-            else            k_scatter_assign_t<uint8_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int32_t*>(idx), static_cast<const uint8_t*>(src), static_cast<uint8_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
+            if (idx_is_i64) k_scatter_assign_t<uint8_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), static_cast<const uint8_t*>(src), static_cast<uint8_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
+            else            k_scatter_assign_t<uint8_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), static_cast<const uint8_t*>(src), static_cast<uint8_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
         }
     } else {
         if (dtype_id == 0) {
-            if (idx_is_i64) k_scatter_add_t<0, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int64_t*>(idx), src, out, outer, x_dim, idx_dim, inner, dim, fault);
-            else            k_scatter_add_t<0, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int32_t*>(idx), src, out, outer, x_dim, idx_dim, inner, dim, fault);
+            if (idx_is_i64) k_scatter_add_t<0, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), src, out, outer, x_dim, idx_dim, inner, dim, fault);
+            else            k_scatter_add_t<0, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), src, out, outer, x_dim, idx_dim, inner, dim, fault);
         } else if (dtype_id == 1) {
-            if (idx_is_i64) k_scatter_add_t<1, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int64_t*>(idx), src, out, outer, x_dim, idx_dim, inner, dim, fault);
-            else            k_scatter_add_t<1, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int32_t*>(idx), src, out, outer, x_dim, idx_dim, inner, dim, fault);
+            if (idx_is_i64) k_scatter_add_t<1, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), src, out, outer, x_dim, idx_dim, inner, dim, fault);
+            else            k_scatter_add_t<1, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), src, out, outer, x_dim, idx_dim, inner, dim, fault);
         } else if (dtype_id == 2) {
-            if (idx_is_i64) k_scatter_add_t<2, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int64_t*>(idx), src, out, outer, x_dim, idx_dim, inner, dim, fault);
-            else            k_scatter_add_t<2, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int32_t*>(idx), src, out, outer, x_dim, idx_dim, inner, dim, fault);
+            if (idx_is_i64) k_scatter_add_t<2, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), src, out, outer, x_dim, idx_dim, inner, dim, fault);
+            else            k_scatter_add_t<2, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), src, out, outer, x_dim, idx_dim, inner, dim, fault);
         } else if (dtype_id == 3) {
-            if (idx_is_i64) k_scatter_add_t<3, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int64_t*>(idx), src, out, outer, x_dim, idx_dim, inner, dim, fault);
-            else            k_scatter_add_t<3, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int32_t*>(idx), src, out, outer, x_dim, idx_dim, inner, dim, fault);
+            if (idx_is_i64) k_scatter_add_t<3, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), src, out, outer, x_dim, idx_dim, inner, dim, fault);
+            else            k_scatter_add_t<3, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), src, out, outer, x_dim, idx_dim, inner, dim, fault);
         }
     }
     checkCudaErrors(cudaGetLastError());
@@ -1228,27 +1228,27 @@ void cuda_fast_index_add(
     if (x_bytes > 0) {
         if (x != nullptr) {
             if (x != out) {
-                checkCudaErrors(cudaMemcpyAsync(out, x, static_cast<size_t>(x_bytes), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+                checkCudaErrors(cudaMemcpyAsync(out, x, static_cast<size_t>(x_bytes), cudaMemcpyDeviceToDevice, fast_ops_stream()));
             }
         } else {
-            checkCudaErrors(cudaMemsetAsync(out, 0, static_cast<size_t>(x_bytes), cudaStreamPerThread));
+            checkCudaErrors(cudaMemsetAsync(out, 0, static_cast<size_t>(x_bytes), fast_ops_stream()));
         }
     }
     int64_t total = outer * idx_len * inner;
     if (total <= 0) return;
     int blocks = grid_blocks(total);
     if (dtype_id == 0) {
-        if (idx_is_i64) k_index_add_t<0, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int64_t*>(idx), src, out, outer, x_dim, idx_len, inner, alpha, dim, fault);
-        else            k_index_add_t<0, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int32_t*>(idx), src, out, outer, x_dim, idx_len, inner, alpha, dim, fault);
+        if (idx_is_i64) k_index_add_t<0, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), src, out, outer, x_dim, idx_len, inner, alpha, dim, fault);
+        else            k_index_add_t<0, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), src, out, outer, x_dim, idx_len, inner, alpha, dim, fault);
     } else if (dtype_id == 1) {
-        if (idx_is_i64) k_index_add_t<1, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int64_t*>(idx), src, out, outer, x_dim, idx_len, inner, alpha, dim, fault);
-        else            k_index_add_t<1, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int32_t*>(idx), src, out, outer, x_dim, idx_len, inner, alpha, dim, fault);
+        if (idx_is_i64) k_index_add_t<1, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), src, out, outer, x_dim, idx_len, inner, alpha, dim, fault);
+        else            k_index_add_t<1, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), src, out, outer, x_dim, idx_len, inner, alpha, dim, fault);
     } else if (dtype_id == 2) {
-        if (idx_is_i64) k_index_add_t<2, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int64_t*>(idx), src, out, outer, x_dim, idx_len, inner, alpha, dim, fault);
-        else            k_index_add_t<2, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int32_t*>(idx), src, out, outer, x_dim, idx_len, inner, alpha, dim, fault);
+        if (idx_is_i64) k_index_add_t<2, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), src, out, outer, x_dim, idx_len, inner, alpha, dim, fault);
+        else            k_index_add_t<2, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), src, out, outer, x_dim, idx_len, inner, alpha, dim, fault);
     } else if (dtype_id == 3) {
-        if (idx_is_i64) k_index_add_t<3, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int64_t*>(idx), src, out, outer, x_dim, idx_len, inner, alpha, dim, fault);
-        else            k_index_add_t<3, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int32_t*>(idx), src, out, outer, x_dim, idx_len, inner, alpha, dim, fault);
+        if (idx_is_i64) k_index_add_t<3, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), src, out, outer, x_dim, idx_len, inner, alpha, dim, fault);
+        else            k_index_add_t<3, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), src, out, outer, x_dim, idx_len, inner, alpha, dim, fault);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -1262,17 +1262,17 @@ void cuda_fast_index_select(
     if (total <= 0) return;
     int blocks = grid_blocks(total);
     if (elem_bytes == 4) {
-        if (idx_is_i64) k_index_select_t<uint32_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint32_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint32_t*>(out), outer, x_dim, idx_len, inner, dim, fault);
-        else            k_index_select_t<uint32_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint32_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint32_t*>(out), outer, x_dim, idx_len, inner, dim, fault);
+        if (idx_is_i64) k_index_select_t<uint32_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint32_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint32_t*>(out), outer, x_dim, idx_len, inner, dim, fault);
+        else            k_index_select_t<uint32_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint32_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint32_t*>(out), outer, x_dim, idx_len, inner, dim, fault);
     } else if (elem_bytes == 2) {
-        if (idx_is_i64) k_index_select_t<uint16_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint16_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint16_t*>(out), outer, x_dim, idx_len, inner, dim, fault);
-        else            k_index_select_t<uint16_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint16_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint16_t*>(out), outer, x_dim, idx_len, inner, dim, fault);
+        if (idx_is_i64) k_index_select_t<uint16_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint16_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint16_t*>(out), outer, x_dim, idx_len, inner, dim, fault);
+        else            k_index_select_t<uint16_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint16_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint16_t*>(out), outer, x_dim, idx_len, inner, dim, fault);
     } else if (elem_bytes == 8) {
-        if (idx_is_i64) k_index_select_t<uint64_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint64_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint64_t*>(out), outer, x_dim, idx_len, inner, dim, fault);
-        else            k_index_select_t<uint64_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint64_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint64_t*>(out), outer, x_dim, idx_len, inner, dim, fault);
+        if (idx_is_i64) k_index_select_t<uint64_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint64_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint64_t*>(out), outer, x_dim, idx_len, inner, dim, fault);
+        else            k_index_select_t<uint64_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint64_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint64_t*>(out), outer, x_dim, idx_len, inner, dim, fault);
     } else if (elem_bytes == 1) {
-        if (idx_is_i64) k_index_select_t<uint8_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint8_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint8_t*>(out), outer, x_dim, idx_len, inner, dim, fault);
-        else            k_index_select_t<uint8_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint8_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint8_t*>(out), outer, x_dim, idx_len, inner, dim, fault);
+        if (idx_is_i64) k_index_select_t<uint8_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint8_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint8_t*>(out), outer, x_dim, idx_len, inner, dim, fault);
+        else            k_index_select_t<uint8_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint8_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint8_t*>(out), outer, x_dim, idx_len, inner, dim, fault);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -1285,17 +1285,17 @@ void cuda_fast_take(
     if (idx_num <= 0) return;
     int blocks = grid_blocks(idx_num);
     if (elem_bytes == 4) {
-        if (idx_is_i64) k_take_t<uint32_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint32_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint32_t*>(out), x_num, idx_num, fault);
-        else            k_take_t<uint32_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint32_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint32_t*>(out), x_num, idx_num, fault);
+        if (idx_is_i64) k_take_t<uint32_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint32_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint32_t*>(out), x_num, idx_num, fault);
+        else            k_take_t<uint32_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint32_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint32_t*>(out), x_num, idx_num, fault);
     } else if (elem_bytes == 2) {
-        if (idx_is_i64) k_take_t<uint16_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint16_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint16_t*>(out), x_num, idx_num, fault);
-        else            k_take_t<uint16_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint16_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint16_t*>(out), x_num, idx_num, fault);
+        if (idx_is_i64) k_take_t<uint16_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint16_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint16_t*>(out), x_num, idx_num, fault);
+        else            k_take_t<uint16_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint16_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint16_t*>(out), x_num, idx_num, fault);
     } else if (elem_bytes == 8) {
-        if (idx_is_i64) k_take_t<uint64_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint64_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint64_t*>(out), x_num, idx_num, fault);
-        else            k_take_t<uint64_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint64_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint64_t*>(out), x_num, idx_num, fault);
+        if (idx_is_i64) k_take_t<uint64_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint64_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint64_t*>(out), x_num, idx_num, fault);
+        else            k_take_t<uint64_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint64_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint64_t*>(out), x_num, idx_num, fault);
     } else if (elem_bytes == 1) {
-        if (idx_is_i64) k_take_t<uint8_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint8_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint8_t*>(out), x_num, idx_num, fault);
-        else            k_take_t<uint8_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint8_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint8_t*>(out), x_num, idx_num, fault);
+        if (idx_is_i64) k_take_t<uint8_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint8_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint8_t*>(out), x_num, idx_num, fault);
+        else            k_take_t<uint8_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint8_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint8_t*>(out), x_num, idx_num, fault);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -1313,17 +1313,17 @@ void cuda_fast_gather_strided(
     if (total <= 0) return;
     int blocks = grid_blocks(total);
     if (elem_bytes == 4) {
-        if (idx_is_i64) k_gather_strided_t<uint32_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint32_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint32_t*>(out), desc, x_dim, total, orig_dim, fault);
-        else            k_gather_strided_t<uint32_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint32_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint32_t*>(out), desc, x_dim, total, orig_dim, fault);
+        if (idx_is_i64) k_gather_strided_t<uint32_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint32_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint32_t*>(out), desc, x_dim, total, orig_dim, fault);
+        else            k_gather_strided_t<uint32_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint32_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint32_t*>(out), desc, x_dim, total, orig_dim, fault);
     } else if (elem_bytes == 2) {
-        if (idx_is_i64) k_gather_strided_t<uint16_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint16_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint16_t*>(out), desc, x_dim, total, orig_dim, fault);
-        else            k_gather_strided_t<uint16_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint16_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint16_t*>(out), desc, x_dim, total, orig_dim, fault);
+        if (idx_is_i64) k_gather_strided_t<uint16_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint16_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint16_t*>(out), desc, x_dim, total, orig_dim, fault);
+        else            k_gather_strided_t<uint16_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint16_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint16_t*>(out), desc, x_dim, total, orig_dim, fault);
     } else if (elem_bytes == 8) {
-        if (idx_is_i64) k_gather_strided_t<uint64_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint64_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint64_t*>(out), desc, x_dim, total, orig_dim, fault);
-        else            k_gather_strided_t<uint64_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint64_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint64_t*>(out), desc, x_dim, total, orig_dim, fault);
+        if (idx_is_i64) k_gather_strided_t<uint64_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint64_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint64_t*>(out), desc, x_dim, total, orig_dim, fault);
+        else            k_gather_strided_t<uint64_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint64_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint64_t*>(out), desc, x_dim, total, orig_dim, fault);
     } else if (elem_bytes == 1) {
-        if (idx_is_i64) k_gather_strided_t<uint8_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint8_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint8_t*>(out), desc, x_dim, total, orig_dim, fault);
-        else            k_gather_strided_t<uint8_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint8_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint8_t*>(out), desc, x_dim, total, orig_dim, fault);
+        if (idx_is_i64) k_gather_strided_t<uint8_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint8_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint8_t*>(out), desc, x_dim, total, orig_dim, fault);
+        else            k_gather_strided_t<uint8_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint8_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint8_t*>(out), desc, x_dim, total, orig_dim, fault);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -1340,17 +1340,17 @@ void cuda_fast_index_select_strided(
     if (total <= 0) return;
     int blocks = grid_blocks(total);
     if (elem_bytes == 4) {
-        if (idx_is_i64) k_index_select_strided_t<uint32_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint32_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint32_t*>(out), desc, idx_stride, x_dim, total, orig_dim, fault);
-        else            k_index_select_strided_t<uint32_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint32_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint32_t*>(out), desc, idx_stride, x_dim, total, orig_dim, fault);
+        if (idx_is_i64) k_index_select_strided_t<uint32_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint32_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint32_t*>(out), desc, idx_stride, x_dim, total, orig_dim, fault);
+        else            k_index_select_strided_t<uint32_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint32_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint32_t*>(out), desc, idx_stride, x_dim, total, orig_dim, fault);
     } else if (elem_bytes == 2) {
-        if (idx_is_i64) k_index_select_strided_t<uint16_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint16_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint16_t*>(out), desc, idx_stride, x_dim, total, orig_dim, fault);
-        else            k_index_select_strided_t<uint16_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint16_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint16_t*>(out), desc, idx_stride, x_dim, total, orig_dim, fault);
+        if (idx_is_i64) k_index_select_strided_t<uint16_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint16_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint16_t*>(out), desc, idx_stride, x_dim, total, orig_dim, fault);
+        else            k_index_select_strided_t<uint16_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint16_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint16_t*>(out), desc, idx_stride, x_dim, total, orig_dim, fault);
     } else if (elem_bytes == 8) {
-        if (idx_is_i64) k_index_select_strided_t<uint64_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint64_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint64_t*>(out), desc, idx_stride, x_dim, total, orig_dim, fault);
-        else            k_index_select_strided_t<uint64_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint64_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint64_t*>(out), desc, idx_stride, x_dim, total, orig_dim, fault);
+        if (idx_is_i64) k_index_select_strided_t<uint64_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint64_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint64_t*>(out), desc, idx_stride, x_dim, total, orig_dim, fault);
+        else            k_index_select_strided_t<uint64_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint64_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint64_t*>(out), desc, idx_stride, x_dim, total, orig_dim, fault);
     } else if (elem_bytes == 1) {
-        if (idx_is_i64) k_index_select_strided_t<uint8_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint8_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint8_t*>(out), desc, idx_stride, x_dim, total, orig_dim, fault);
-        else            k_index_select_strided_t<uint8_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint8_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint8_t*>(out), desc, idx_stride, x_dim, total, orig_dim, fault);
+        if (idx_is_i64) k_index_select_strided_t<uint8_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint8_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint8_t*>(out), desc, idx_stride, x_dim, total, orig_dim, fault);
+        else            k_index_select_strided_t<uint8_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint8_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint8_t*>(out), desc, idx_stride, x_dim, total, orig_dim, fault);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -1368,17 +1368,17 @@ void cuda_fast_take_strided(
     if (!idx_is_contig) id = make_strided_desc(idx_layout, idx_num);
     int blocks = grid_blocks(idx_num);
     if (elem_bytes == 4) {
-        if (idx_is_i64) k_take_strided_t<uint32_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint32_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint32_t*>(out), xd, x_is_contig, x_num, id, idx_is_contig, idx_num, fault);
-        else            k_take_strided_t<uint32_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint32_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint32_t*>(out), xd, x_is_contig, x_num, id, idx_is_contig, idx_num, fault);
+        if (idx_is_i64) k_take_strided_t<uint32_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint32_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint32_t*>(out), xd, x_is_contig, x_num, id, idx_is_contig, idx_num, fault);
+        else            k_take_strided_t<uint32_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint32_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint32_t*>(out), xd, x_is_contig, x_num, id, idx_is_contig, idx_num, fault);
     } else if (elem_bytes == 2) {
-        if (idx_is_i64) k_take_strided_t<uint16_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint16_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint16_t*>(out), xd, x_is_contig, x_num, id, idx_is_contig, idx_num, fault);
-        else            k_take_strided_t<uint16_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint16_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint16_t*>(out), xd, x_is_contig, x_num, id, idx_is_contig, idx_num, fault);
+        if (idx_is_i64) k_take_strided_t<uint16_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint16_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint16_t*>(out), xd, x_is_contig, x_num, id, idx_is_contig, idx_num, fault);
+        else            k_take_strided_t<uint16_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint16_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint16_t*>(out), xd, x_is_contig, x_num, id, idx_is_contig, idx_num, fault);
     } else if (elem_bytes == 8) {
-        if (idx_is_i64) k_take_strided_t<uint64_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint64_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint64_t*>(out), xd, x_is_contig, x_num, id, idx_is_contig, idx_num, fault);
-        else            k_take_strided_t<uint64_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint64_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint64_t*>(out), xd, x_is_contig, x_num, id, idx_is_contig, idx_num, fault);
+        if (idx_is_i64) k_take_strided_t<uint64_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint64_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint64_t*>(out), xd, x_is_contig, x_num, id, idx_is_contig, idx_num, fault);
+        else            k_take_strided_t<uint64_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint64_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint64_t*>(out), xd, x_is_contig, x_num, id, idx_is_contig, idx_num, fault);
     } else if (elem_bytes == 1) {
-        if (idx_is_i64) k_take_strided_t<uint8_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint8_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint8_t*>(out), xd, x_is_contig, x_num, id, idx_is_contig, idx_num, fault);
-        else            k_take_strided_t<uint8_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint8_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint8_t*>(out), xd, x_is_contig, x_num, id, idx_is_contig, idx_num, fault);
+        if (idx_is_i64) k_take_strided_t<uint8_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint8_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint8_t*>(out), xd, x_is_contig, x_num, id, idx_is_contig, idx_num, fault);
+        else            k_take_strided_t<uint8_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint8_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint8_t*>(out), xd, x_is_contig, x_num, id, idx_is_contig, idx_num, fault);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -1397,13 +1397,13 @@ void cuda_fast_scatter_strided(
         if (x != nullptr) {
             if (x_is_contig) {
                 if (x != out) {
-                    checkCudaErrors(cudaMemcpyAsync(out, x, static_cast<size_t>(x_bytes), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+                    checkCudaErrors(cudaMemcpyAsync(out, x, static_cast<size_t>(x_bytes), cudaMemcpyDeviceToDevice, fast_ops_stream()));
                 }
             } else {
                 launch_strided_copy_to_contig(x, out, *x_layout, x_bytes / eb, eb);
             }
         } else {
-            checkCudaErrors(cudaMemsetAsync(out, 0, static_cast<size_t>(x_bytes), cudaStreamPerThread));
+            checkCudaErrors(cudaMemsetAsync(out, 0, static_cast<size_t>(x_bytes), fast_ops_stream()));
         }
     }
     int64_t total = 0;
@@ -1415,31 +1415,31 @@ void cuda_fast_scatter_strided(
     int blocks = grid_blocks(total);
     if (!is_add) {
         if (eb == 4) {
-            if (idx_is_i64) k_scatter_assign_strided_t<uint32_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int64_t*>(idx), static_cast<const uint32_t*>(src), static_cast<uint32_t*>(out), desc, x_dim, total, orig_dim, fault);
-            else            k_scatter_assign_strided_t<uint32_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int32_t*>(idx), static_cast<const uint32_t*>(src), static_cast<uint32_t*>(out), desc, x_dim, total, orig_dim, fault);
+            if (idx_is_i64) k_scatter_assign_strided_t<uint32_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), static_cast<const uint32_t*>(src), static_cast<uint32_t*>(out), desc, x_dim, total, orig_dim, fault);
+            else            k_scatter_assign_strided_t<uint32_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), static_cast<const uint32_t*>(src), static_cast<uint32_t*>(out), desc, x_dim, total, orig_dim, fault);
         } else if (eb == 2) {
-            if (idx_is_i64) k_scatter_assign_strided_t<uint16_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int64_t*>(idx), static_cast<const uint16_t*>(src), static_cast<uint16_t*>(out), desc, x_dim, total, orig_dim, fault);
-            else            k_scatter_assign_strided_t<uint16_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int32_t*>(idx), static_cast<const uint16_t*>(src), static_cast<uint16_t*>(out), desc, x_dim, total, orig_dim, fault);
+            if (idx_is_i64) k_scatter_assign_strided_t<uint16_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), static_cast<const uint16_t*>(src), static_cast<uint16_t*>(out), desc, x_dim, total, orig_dim, fault);
+            else            k_scatter_assign_strided_t<uint16_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), static_cast<const uint16_t*>(src), static_cast<uint16_t*>(out), desc, x_dim, total, orig_dim, fault);
         } else if (eb == 8) {
-            if (idx_is_i64) k_scatter_assign_strided_t<uint64_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int64_t*>(idx), static_cast<const uint64_t*>(src), static_cast<uint64_t*>(out), desc, x_dim, total, orig_dim, fault);
-            else            k_scatter_assign_strided_t<uint64_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int32_t*>(idx), static_cast<const uint64_t*>(src), static_cast<uint64_t*>(out), desc, x_dim, total, orig_dim, fault);
+            if (idx_is_i64) k_scatter_assign_strided_t<uint64_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), static_cast<const uint64_t*>(src), static_cast<uint64_t*>(out), desc, x_dim, total, orig_dim, fault);
+            else            k_scatter_assign_strided_t<uint64_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), static_cast<const uint64_t*>(src), static_cast<uint64_t*>(out), desc, x_dim, total, orig_dim, fault);
         } else {
-            if (idx_is_i64) k_scatter_assign_strided_t<uint8_t, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int64_t*>(idx), static_cast<const uint8_t*>(src), static_cast<uint8_t*>(out), desc, x_dim, total, orig_dim, fault);
-            else            k_scatter_assign_strided_t<uint8_t, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int32_t*>(idx), static_cast<const uint8_t*>(src), static_cast<uint8_t*>(out), desc, x_dim, total, orig_dim, fault);
+            if (idx_is_i64) k_scatter_assign_strided_t<uint8_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), static_cast<const uint8_t*>(src), static_cast<uint8_t*>(out), desc, x_dim, total, orig_dim, fault);
+            else            k_scatter_assign_strided_t<uint8_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), static_cast<const uint8_t*>(src), static_cast<uint8_t*>(out), desc, x_dim, total, orig_dim, fault);
         }
     } else {
         if (dtype_id == 0) {
-            if (idx_is_i64) k_scatter_add_strided_t<0, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int64_t*>(idx), src, out, desc, x_dim, total, orig_dim, fault);
-            else            k_scatter_add_strided_t<0, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int32_t*>(idx), src, out, desc, x_dim, total, orig_dim, fault);
+            if (idx_is_i64) k_scatter_add_strided_t<0, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), src, out, desc, x_dim, total, orig_dim, fault);
+            else            k_scatter_add_strided_t<0, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), src, out, desc, x_dim, total, orig_dim, fault);
         } else if (dtype_id == 1) {
-            if (idx_is_i64) k_scatter_add_strided_t<1, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int64_t*>(idx), src, out, desc, x_dim, total, orig_dim, fault);
-            else            k_scatter_add_strided_t<1, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int32_t*>(idx), src, out, desc, x_dim, total, orig_dim, fault);
+            if (idx_is_i64) k_scatter_add_strided_t<1, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), src, out, desc, x_dim, total, orig_dim, fault);
+            else            k_scatter_add_strided_t<1, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), src, out, desc, x_dim, total, orig_dim, fault);
         } else if (dtype_id == 2) {
-            if (idx_is_i64) k_scatter_add_strided_t<2, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int64_t*>(idx), src, out, desc, x_dim, total, orig_dim, fault);
-            else            k_scatter_add_strided_t<2, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int32_t*>(idx), src, out, desc, x_dim, total, orig_dim, fault);
+            if (idx_is_i64) k_scatter_add_strided_t<2, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), src, out, desc, x_dim, total, orig_dim, fault);
+            else            k_scatter_add_strided_t<2, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), src, out, desc, x_dim, total, orig_dim, fault);
         } else if (dtype_id == 3) {
-            if (idx_is_i64) k_scatter_add_strided_t<3, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int64_t*>(idx), src, out, desc, x_dim, total, orig_dim, fault);
-            else            k_scatter_add_strided_t<3, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int32_t*>(idx), src, out, desc, x_dim, total, orig_dim, fault);
+            if (idx_is_i64) k_scatter_add_strided_t<3, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), src, out, desc, x_dim, total, orig_dim, fault);
+            else            k_scatter_add_strided_t<3, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), src, out, desc, x_dim, total, orig_dim, fault);
         }
     }
     checkCudaErrors(cudaGetLastError());
@@ -1459,13 +1459,13 @@ void cuda_fast_index_add_strided(
         if (x != nullptr) {
             if (x_is_contig) {
                 if (x != out) {
-                    checkCudaErrors(cudaMemcpyAsync(out, x, static_cast<size_t>(x_bytes), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+                    checkCudaErrors(cudaMemcpyAsync(out, x, static_cast<size_t>(x_bytes), cudaMemcpyDeviceToDevice, fast_ops_stream()));
                 }
             } else {
                 launch_strided_copy_to_contig(x, out, *x_layout, x_bytes / eb, eb);
             }
         } else {
-            checkCudaErrors(cudaMemsetAsync(out, 0, static_cast<size_t>(x_bytes), cudaStreamPerThread));
+            checkCudaErrors(cudaMemsetAsync(out, 0, static_cast<size_t>(x_bytes), fast_ops_stream()));
         }
     }
     int64_t total = 0;
@@ -1476,17 +1476,17 @@ void cuda_fast_index_add_strided(
     }
     int blocks = grid_blocks(total);
     if (dtype_id == 0) {
-        if (idx_is_i64) k_index_add_strided_t<0, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int64_t*>(idx), src, out, desc, idx_stride, x_dim, total, alpha, orig_dim, fault);
-        else            k_index_add_strided_t<0, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int32_t*>(idx), src, out, desc, idx_stride, x_dim, total, alpha, orig_dim, fault);
+        if (idx_is_i64) k_index_add_strided_t<0, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), src, out, desc, idx_stride, x_dim, total, alpha, orig_dim, fault);
+        else            k_index_add_strided_t<0, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), src, out, desc, idx_stride, x_dim, total, alpha, orig_dim, fault);
     } else if (dtype_id == 1) {
-        if (idx_is_i64) k_index_add_strided_t<1, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int64_t*>(idx), src, out, desc, idx_stride, x_dim, total, alpha, orig_dim, fault);
-        else            k_index_add_strided_t<1, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int32_t*>(idx), src, out, desc, idx_stride, x_dim, total, alpha, orig_dim, fault);
+        if (idx_is_i64) k_index_add_strided_t<1, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), src, out, desc, idx_stride, x_dim, total, alpha, orig_dim, fault);
+        else            k_index_add_strided_t<1, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), src, out, desc, idx_stride, x_dim, total, alpha, orig_dim, fault);
     } else if (dtype_id == 2) {
-        if (idx_is_i64) k_index_add_strided_t<2, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int64_t*>(idx), src, out, desc, idx_stride, x_dim, total, alpha, orig_dim, fault);
-        else            k_index_add_strided_t<2, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int32_t*>(idx), src, out, desc, idx_stride, x_dim, total, alpha, orig_dim, fault);
+        if (idx_is_i64) k_index_add_strided_t<2, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), src, out, desc, idx_stride, x_dim, total, alpha, orig_dim, fault);
+        else            k_index_add_strided_t<2, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), src, out, desc, idx_stride, x_dim, total, alpha, orig_dim, fault);
     } else if (dtype_id == 3) {
-        if (idx_is_i64) k_index_add_strided_t<3, int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int64_t*>(idx), src, out, desc, idx_stride, x_dim, total, alpha, orig_dim, fault);
-        else            k_index_add_strided_t<3, int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int32_t*>(idx), src, out, desc, idx_stride, x_dim, total, alpha, orig_dim, fault);
+        if (idx_is_i64) k_index_add_strided_t<3, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), src, out, desc, idx_stride, x_dim, total, alpha, orig_dim, fault);
+        else            k_index_add_strided_t<3, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), src, out, desc, idx_stride, x_dim, total, alpha, orig_dim, fault);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -1498,12 +1498,12 @@ void cuda_fast_masked_fill(
     if (n <= 0) return;
     int blocks = grid_blocks(n);
     switch (dtype_id) {
-        case 0: k_masked_fill_t<float><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const float*>(x), mask, static_cast<float*>(out), n, static_cast<float>(fill_val)); break;
-        case 1: k_masked_fill_t<uint16_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint16_t*>(x), mask, static_cast<uint16_t*>(out), n, host_f32_to_fp16_bits_idx(static_cast<float>(fill_val))); break;
-        case 2: k_masked_fill_t<uint16_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint16_t*>(x), mask, static_cast<uint16_t*>(out), n, host_f32_to_bf16_bits_idx(static_cast<float>(fill_val))); break;
-        case 3: k_masked_fill_t<int32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int32_t*>(x), mask, static_cast<int32_t*>(out), n, static_cast<int32_t>(fill_val)); break;
-        case 4: k_masked_fill_t<int64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const int64_t*>(x), mask, static_cast<int64_t*>(out), n, static_cast<int64_t>(fill_val)); break;
-        case 5: k_masked_fill_t<uint8_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint8_t*>(x), mask, static_cast<uint8_t*>(out), n, fill_val != 0.0 ? 1u : 0u); break;
+        case 0: k_masked_fill_t<float><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const float*>(x), mask, static_cast<float*>(out), n, static_cast<float>(fill_val)); break;
+        case 1: k_masked_fill_t<uint16_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint16_t*>(x), mask, static_cast<uint16_t*>(out), n, host_f32_to_fp16_bits_idx(static_cast<float>(fill_val))); break;
+        case 2: k_masked_fill_t<uint16_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint16_t*>(x), mask, static_cast<uint16_t*>(out), n, host_f32_to_bf16_bits_idx(static_cast<float>(fill_val))); break;
+        case 3: k_masked_fill_t<int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(x), mask, static_cast<int32_t*>(out), n, static_cast<int32_t>(fill_val)); break;
+        case 4: k_masked_fill_t<int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(x), mask, static_cast<int64_t*>(out), n, static_cast<int64_t>(fill_val)); break;
+        case 5: k_masked_fill_t<uint8_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint8_t*>(x), mask, static_cast<uint8_t*>(out), n, fill_val != 0.0 ? 1u : 0u); break;
         default: break;
     }
     checkCudaErrors(cudaGetLastError());
@@ -1516,10 +1516,10 @@ void cuda_fast_flip_1d(
     int64_t total = outer * dim_size * inner;
     if (total <= 0) return;
     int blocks = grid_blocks(total);
-    if (elem_bytes == 4)      k_flip_1d_t<uint32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint32_t*>(x), static_cast<uint32_t*>(out), outer, dim_size, inner);
-    else if (elem_bytes == 2) k_flip_1d_t<uint16_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint16_t*>(x), static_cast<uint16_t*>(out), outer, dim_size, inner);
-    else if (elem_bytes == 8) k_flip_1d_t<uint64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint64_t*>(x), static_cast<uint64_t*>(out), outer, dim_size, inner);
-    else if (elem_bytes == 1) k_flip_1d_t<uint8_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint8_t*>(x), static_cast<uint8_t*>(out), outer, dim_size, inner);
+    if (elem_bytes == 4)      k_flip_1d_t<uint32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint32_t*>(x), static_cast<uint32_t*>(out), outer, dim_size, inner);
+    else if (elem_bytes == 2) k_flip_1d_t<uint16_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint16_t*>(x), static_cast<uint16_t*>(out), outer, dim_size, inner);
+    else if (elem_bytes == 8) k_flip_1d_t<uint64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint64_t*>(x), static_cast<uint64_t*>(out), outer, dim_size, inner);
+    else if (elem_bytes == 1) k_flip_1d_t<uint8_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint8_t*>(x), static_cast<uint8_t*>(out), outer, dim_size, inner);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1531,10 +1531,10 @@ void cuda_fast_roll_1d(
     if (total <= 0 || dim_size <= 0) return;
     int64_t ns = ((shift % dim_size) + dim_size) % dim_size;
     int blocks = grid_blocks(total);
-    if (elem_bytes == 4)      k_roll_1d_t<uint32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint32_t*>(x), static_cast<uint32_t*>(out), outer, dim_size, inner, ns);
-    else if (elem_bytes == 2) k_roll_1d_t<uint16_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint16_t*>(x), static_cast<uint16_t*>(out), outer, dim_size, inner, ns);
-    else if (elem_bytes == 8) k_roll_1d_t<uint64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint64_t*>(x), static_cast<uint64_t*>(out), outer, dim_size, inner, ns);
-    else if (elem_bytes == 1) k_roll_1d_t<uint8_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint8_t*>(x), static_cast<uint8_t*>(out), outer, dim_size, inner, ns);
+    if (elem_bytes == 4)      k_roll_1d_t<uint32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint32_t*>(x), static_cast<uint32_t*>(out), outer, dim_size, inner, ns);
+    else if (elem_bytes == 2) k_roll_1d_t<uint16_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint16_t*>(x), static_cast<uint16_t*>(out), outer, dim_size, inner, ns);
+    else if (elem_bytes == 8) k_roll_1d_t<uint64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint64_t*>(x), static_cast<uint64_t*>(out), outer, dim_size, inner, ns);
+    else if (elem_bytes == 1) k_roll_1d_t<uint8_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint8_t*>(x), static_cast<uint8_t*>(out), outer, dim_size, inner, ns);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1544,7 +1544,7 @@ void cuda_fast_triu_tril_16f(
 ) {
     int64_t total = batch * rows * cols;
     if (total <= 0) return;
-    k_triu_tril_u16<<<grid_blocks(total), 256, 0, cudaStreamPerThread>>>(
+    k_triu_tril_u16<<<grid_blocks(total), 256, 0, fast_ops_stream()>>>(
         static_cast<const uint16_t*>(x), static_cast<uint16_t*>(y), batch, rows, cols, diagonal, is_lower);
     checkCudaErrors(cudaGetLastError());
 }
@@ -1553,9 +1553,9 @@ void cuda_fast_trace_t(
     const void* x, void* out, int64_t size, int64_t stride, int dtype_id
 ) {
     if (size <= 0) return;
-    if (dtype_id == 0) k_trace_t<0><<<1, 256, 0, cudaStreamPerThread>>>(x, out, size, stride);
-    else if (dtype_id == 1) k_trace_t<1><<<1, 256, 0, cudaStreamPerThread>>>(x, out, size, stride);
-    else if (dtype_id == 2) k_trace_t<2><<<1, 256, 0, cudaStreamPerThread>>>(x, out, size, stride);
+    if (dtype_id == 0) k_trace_t<0><<<1, 256, 0, fast_ops_stream()>>>(x, out, size, stride);
+    else if (dtype_id == 1) k_trace_t<1><<<1, 256, 0, fast_ops_stream()>>>(x, out, size, stride);
+    else if (dtype_id == 2) k_trace_t<2><<<1, 256, 0, fast_ops_stream()>>>(x, out, size, stride);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1565,15 +1565,15 @@ void cuda_fast_diag_1d_to_2d(
     int64_t abs_d = diag >= 0 ? diag : -diag;
     int64_t out_n = n + abs_d;
     if (out_n <= 0) return;
-    checkCudaErrors(cudaMemsetAsync(out, 0, static_cast<size_t>(out_n * out_n * elem_bytes), cudaStreamPerThread));
+    checkCudaErrors(cudaMemsetAsync(out, 0, static_cast<size_t>(out_n * out_n * elem_bytes), fast_ops_stream()));
     if (n <= 0) return;
     int64_t row_off = diag < 0 ? abs_d : 0;
     int64_t col_off = diag > 0 ? abs_d : 0;
     int blocks = grid_blocks(n);
-    if (elem_bytes == 4)      k_diag_1d_to_2d_t<uint32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint32_t*>(v), static_cast<uint32_t*>(out), n, out_n, row_off, col_off);
-    else if (elem_bytes == 2) k_diag_1d_to_2d_t<uint16_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint16_t*>(v), static_cast<uint16_t*>(out), n, out_n, row_off, col_off);
-    else if (elem_bytes == 8) k_diag_1d_to_2d_t<uint64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint64_t*>(v), static_cast<uint64_t*>(out), n, out_n, row_off, col_off);
-    else if (elem_bytes == 1) k_diag_1d_to_2d_t<uint8_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint8_t*>(v), static_cast<uint8_t*>(out), n, out_n, row_off, col_off);
+    if (elem_bytes == 4)      k_diag_1d_to_2d_t<uint32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint32_t*>(v), static_cast<uint32_t*>(out), n, out_n, row_off, col_off);
+    else if (elem_bytes == 2) k_diag_1d_to_2d_t<uint16_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint16_t*>(v), static_cast<uint16_t*>(out), n, out_n, row_off, col_off);
+    else if (elem_bytes == 8) k_diag_1d_to_2d_t<uint64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint64_t*>(v), static_cast<uint64_t*>(out), n, out_n, row_off, col_off);
+    else if (elem_bytes == 1) k_diag_1d_to_2d_t<uint8_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint8_t*>(v), static_cast<uint8_t*>(out), n, out_n, row_off, col_off);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1586,10 +1586,10 @@ void cuda_fast_diagonal_last2(
     int64_t row_off = offset < 0 ? -offset : 0;
     int64_t col_off = offset > 0 ? offset : 0;
     int blocks = grid_blocks(total);
-    if (elem_bytes == 4)      k_diagonal_last2_t<uint32_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint32_t*>(x), static_cast<uint32_t*>(out), batch, rows, cols, row_off, col_off, diag_len);
-    else if (elem_bytes == 2) k_diagonal_last2_t<uint16_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint16_t*>(x), static_cast<uint16_t*>(out), batch, rows, cols, row_off, col_off, diag_len);
-    else if (elem_bytes == 8) k_diagonal_last2_t<uint64_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint64_t*>(x), static_cast<uint64_t*>(out), batch, rows, cols, row_off, col_off, diag_len);
-    else if (elem_bytes == 1) k_diagonal_last2_t<uint8_t><<<blocks, 256, 0, cudaStreamPerThread>>>(static_cast<const uint8_t*>(x), static_cast<uint8_t*>(out), batch, rows, cols, row_off, col_off, diag_len);
+    if (elem_bytes == 4)      k_diagonal_last2_t<uint32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint32_t*>(x), static_cast<uint32_t*>(out), batch, rows, cols, row_off, col_off, diag_len);
+    else if (elem_bytes == 2) k_diagonal_last2_t<uint16_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint16_t*>(x), static_cast<uint16_t*>(out), batch, rows, cols, row_off, col_off, diag_len);
+    else if (elem_bytes == 8) k_diagonal_last2_t<uint64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint64_t*>(x), static_cast<uint64_t*>(out), batch, rows, cols, row_off, col_off, diag_len);
+    else if (elem_bytes == 1) k_diagonal_last2_t<uint8_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint8_t*>(x), static_cast<uint8_t*>(out), batch, rows, cols, row_off, col_off, diag_len);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1611,9 +1611,9 @@ void cuda_fast_outer(
     int64_t total = m * n;
     if (total <= 0) return;
     int blocks = grid_blocks(total);
-    if (dtype_id == 0)      k_outer_t<0><<<blocks, 256, 0, cudaStreamPerThread>>>(a, b, out, m, n);
-    else if (dtype_id == 1) k_outer_t<1><<<blocks, 256, 0, cudaStreamPerThread>>>(a, b, out, m, n);
-    else if (dtype_id == 2) k_outer_t<2><<<blocks, 256, 0, cudaStreamPerThread>>>(a, b, out, m, n);
+    if (dtype_id == 0)      k_outer_t<0><<<blocks, 256, 0, fast_ops_stream()>>>(a, b, out, m, n);
+    else if (dtype_id == 1) k_outer_t<1><<<blocks, 256, 0, fast_ops_stream()>>>(a, b, out, m, n);
+    else if (dtype_id == 2) k_outer_t<2><<<blocks, 256, 0, fast_ops_stream()>>>(a, b, out, m, n);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1635,7 +1635,7 @@ void cuda_fast_kron_2d(
             }
             int64_t ow4 = aw * bw4;
             int threads = static_cast<int>(std::min<int64_t>(std::max<int64_t>((ow4 + 31) & ~31LL, 32), 256));
-            k_kron_2d_row_f32_vec4<<<static_cast<unsigned>(oh), threads, 0, cudaStreamPerThread>>>(
+            k_kron_2d_row_f32_vec4<<<static_cast<unsigned>(oh), threads, 0, fast_ops_stream()>>>(
                 static_cast<const float*>(a), static_cast<const float*>(b), static_cast<float*>(out),
                 ah, aw, bh, bw, bw4_shift);
             checkCudaErrors(cudaGetLastError());
@@ -1652,11 +1652,11 @@ void cuda_fast_kron_2d(
             int64_t ow8 = aw * bw8;
             int threads = static_cast<int>(std::min<int64_t>(std::max<int64_t>((ow8 + 31) & ~31LL, 32), 256));
             if (dtype_id == 2)
-                k_kron_2d_row_16f_vec8<true><<<static_cast<unsigned>(oh), threads, 0, cudaStreamPerThread>>>(
+                k_kron_2d_row_16f_vec8<true><<<static_cast<unsigned>(oh), threads, 0, fast_ops_stream()>>>(
                     static_cast<const uint16_t*>(a), static_cast<const uint16_t*>(b), static_cast<uint16_t*>(out),
                     ah, aw, bh, bw, bw8_shift);
             else
-                k_kron_2d_row_16f_vec8<false><<<static_cast<unsigned>(oh), threads, 0, cudaStreamPerThread>>>(
+                k_kron_2d_row_16f_vec8<false><<<static_cast<unsigned>(oh), threads, 0, fast_ops_stream()>>>(
                     static_cast<const uint16_t*>(a), static_cast<const uint16_t*>(b), static_cast<uint16_t*>(out),
                     ah, aw, bh, bw, bw8_shift);
             checkCudaErrors(cudaGetLastError());
@@ -1664,9 +1664,9 @@ void cuda_fast_kron_2d(
         }
     }
     int blocks = grid_blocks(total);
-    if (dtype_id == 0)      k_kron_2d_fallback<0><<<blocks, 256, 0, cudaStreamPerThread>>>(a, b, out, ah, aw, bh, bw);
-    else if (dtype_id == 1) k_kron_2d_fallback<1><<<blocks, 256, 0, cudaStreamPerThread>>>(a, b, out, ah, aw, bh, bw);
-    else if (dtype_id == 2) k_kron_2d_fallback<2><<<blocks, 256, 0, cudaStreamPerThread>>>(a, b, out, ah, aw, bh, bw);
+    if (dtype_id == 0)      k_kron_2d_fallback<0><<<blocks, 256, 0, fast_ops_stream()>>>(a, b, out, ah, aw, bh, bw);
+    else if (dtype_id == 1) k_kron_2d_fallback<1><<<blocks, 256, 0, fast_ops_stream()>>>(a, b, out, ah, aw, bh, bw);
+    else if (dtype_id == 2) k_kron_2d_fallback<2><<<blocks, 256, 0, fast_ops_stream()>>>(a, b, out, ah, aw, bh, bw);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1677,9 +1677,9 @@ void cuda_fast_mv(
     if (M <= 0 || K <= 0) return;
     int blocks = static_cast<int>(std::min<int64_t>((M + 7) / 8, 65535));
     if (blocks < 1) blocks = 1;
-    if (dtype_id == 0)      k_mv_warp_t<0><<<blocks, 256, 0, cudaStreamPerThread>>>(mat, vec, out, M, K);
-    else if (dtype_id == 1) k_mv_warp_t<1><<<blocks, 256, 0, cudaStreamPerThread>>>(mat, vec, out, M, K);
-    else if (dtype_id == 2) k_mv_warp_t<2><<<blocks, 256, 0, cudaStreamPerThread>>>(mat, vec, out, M, K);
+    if (dtype_id == 0)      k_mv_warp_t<0><<<blocks, 256, 0, fast_ops_stream()>>>(mat, vec, out, M, K);
+    else if (dtype_id == 1) k_mv_warp_t<1><<<blocks, 256, 0, fast_ops_stream()>>>(mat, vec, out, M, K);
+    else if (dtype_id == 2) k_mv_warp_t<2><<<blocks, 256, 0, fast_ops_stream()>>>(mat, vec, out, M, K);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1689,12 +1689,12 @@ void cuda_fast_cross_16f(
 ) {
     if (outer <= 0 || inner <= 0) return;
     if (inner == 1) {
-        if (is_bf16) k_cross_inner1_t<2><<<grid_blocks(outer), 256, 0, cudaStreamPerThread>>>(a, b, out, outer);
-        else         k_cross_inner1_t<1><<<grid_blocks(outer), 256, 0, cudaStreamPerThread>>>(a, b, out, outer);
+        if (is_bf16) k_cross_inner1_t<2><<<grid_blocks(outer), 256, 0, fast_ops_stream()>>>(a, b, out, outer);
+        else         k_cross_inner1_t<1><<<grid_blocks(outer), 256, 0, fast_ops_stream()>>>(a, b, out, outer);
     } else {
         int blocks = grid_blocks(outer * inner);
-        if (is_bf16) k_cross_strided_t<2><<<blocks, 256, 0, cudaStreamPerThread>>>(a, b, out, outer, inner);
-        else         k_cross_strided_t<1><<<blocks, 256, 0, cudaStreamPerThread>>>(a, b, out, outer, inner);
+        if (is_bf16) k_cross_strided_t<2><<<blocks, 256, 0, fast_ops_stream()>>>(a, b, out, outer, inner);
+        else         k_cross_strided_t<1><<<blocks, 256, 0, fast_ops_stream()>>>(a, b, out, outer, inner);
     }
     checkCudaErrors(cudaGetLastError());
 }

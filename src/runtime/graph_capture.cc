@@ -664,12 +664,13 @@ bool graph_has_dynamic_prefix(int64 graph) {
 }
 
 bool graph_launch_host_prefix(int64 graph) {
+    const int dev = current_device();
+    LegacyPerThreadStreamRelayScope ptds_relay(dev);
     if (!graph_prepare_host_prefix(graph)) return false;
     note_graph_launch_begin();
     backend_graph_launch(reinterpret_cast<void*>(graph));
     note_graph_launch_end();
     graph_note_mutated_storage(graph);
-    int dev = current_device();
     if (dev >= 0 && dev < 64)
         backend_compute_stream_release(1ull << dev);
     return true;
@@ -679,6 +680,8 @@ void graph_launch(int64 graph) {
     ExecutorEntryScope entry;
     int64 pool_scope = graph_pool_enter_launch(graph);
     try {
+        const int dev = current_device();
+        LegacyPerThreadStreamRelayScope ptds_relay(dev);
         // Low-level callers cannot bypass the required CPU prefix either.
         if (host_prefix_by_graph.count(graph)) {
             USER_CHECK(graph_launch_host_prefix(graph))
@@ -693,7 +696,6 @@ void graph_launch(int64 graph) {
         backend_graph_launch(reinterpret_cast<void*>(graph));
         note_graph_launch_end();
         graph_note_mutated_storage(graph);
-        int dev = current_device();
         if (dev >= 0 && dev < 64)
             backend_compute_stream_release(1ull << dev);
     } catch (...) {

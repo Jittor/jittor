@@ -415,8 +415,8 @@ PyObject* fast_matmul_dispatch(PyObject* a, PyObject* b, bool is_bmm,
                                PyObject* cublas_bmm_provider) {
     const BackendId accel_backend = accelerator_backend_id();
     if (amp_reg || graph_capture_active() || keep_graph == 2
-            || !runtime_use_cuda()
             || (accel_backend != BackendId::Cuda && accel_backend != BackendId::Acl)
+            || (accel_backend == BackendId::Acl && !runtime_use_cuda())
             || !autocast_order
             || PyThreadState_GetID(PyThreadState_Get()) != thread_id
             || PyList_GET_SIZE(autocast_order) != 0
@@ -695,7 +695,7 @@ PyObject* fast_linear_call(PyObject* state, PyObject* const* args,
     // subclasses, and re-entrant ActiveTFOnly subclasses when TF is disabled.
     if (args_ok && !amp_reg && !graph_capture_active() && keep_graph == 0
             && !is_parallel_linear_scope_active()
-            && runtime_use_cuda() && accelerator_backend_id() == BackendId::Cuda
+            && accelerator_backend_id() == BackendId::Cuda
             && PyThreadState_GetID(PyThreadState_Get()) == tid
             && PyList_GET_SIZE(ac) == 0
             && compat_fast_detail::is_plain_mm_var(x_obj, ttype, ptype, disabled_tf, true)

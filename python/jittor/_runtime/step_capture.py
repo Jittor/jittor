@@ -1893,19 +1893,32 @@ class StepCapture:
             and self._graph_has_host_prefix
             and not _core.graph_leaves_moved(self._cuda_graph)
         )
+        _ptds_get = getattr(_core, "_cuda_user_stream_get_current", None)
+        _ptds_enter = getattr(_core, "_cuda_legacy_ptds_enter", None)
+        _ptds_leave = getattr(_core, "_cuda_legacy_ptds_leave", None)
+        ptds_dev = -1
+        if self._cuda_graph and _ptds_get is not None and _ptds_enter is not None:
+            cur_dev = int(jt.current_device())
+            if cur_dev >= 0 and _ptds_get(cur_dev):
+                ptds_dev = cur_dev
         if dynamic_prefix and not skip_dynamic_preflight:
             # Dynamic extents must be checked before prologue hooks advance
             # optimizer counters or the RNG. Prefix work is read-only; an
             # incompatible extent therefore still permits exactly one eager
             # step on the original inputs and current training state.
-            with jt.no_grad(), jt.flag_scope(keep_graph=2):
-                staged = (self._cuda_graph and not cap.host_inputs
-                          and _core._try_stage_cuda_step_inputs(cap.inputs, given, True))
-                if not staged:
-                    for captured, src in zip(cap.inputs, given):
-                        captured._copy_into(src)
-            valid = (_core.graph_prepare_host_prefix(self._cuda_graph, True)
-                     if self._cuda_graph else cap.dynamic_prefix.check())
+            preflight_ptds = bool(_ptds_enter(ptds_dev)) if ptds_dev >= 0 else False
+            try:
+                with jt.no_grad(), jt.flag_scope(keep_graph=2):
+                    staged = (self._cuda_graph and not cap.host_inputs
+                              and _core._try_stage_cuda_step_inputs(cap.inputs, given, True))
+                    if not staged:
+                        for captured, src in zip(cap.inputs, given):
+                            captured._copy_into(src)
+                valid = (_core.graph_prepare_host_prefix(self._cuda_graph, True)
+                         if self._cuda_graph else cap.dynamic_prefix.check())
+            finally:
+                if preflight_ptds:
+                    _ptds_leave(ptds_dev)
             if not valid:
                 raise _PrefixChanged
         for hook in cap.prologue:
@@ -1922,6 +1935,7 @@ class StepCapture:
         before = jt.flags.keep_graph
         jt.flags.keep_graph = 2
         ran = False
+        replay_ptds = False
         try:
             # A graph built after the capture -- an unrelated forward from a
             # parameter, left pending -- saves activations whose inputs are
@@ -1943,6 +1957,8 @@ class StepCapture:
                     jt.flags.keep_graph = outer_keep
                 if preserved:
                     self.stats["preserved"] = self.stats.get("preserved", 0) + 1
+            if ptds_dev >= 0 and self._cuda_graph:
+                replay_ptds = bool(_ptds_enter(ptds_dev))
             if not dynamic_prefix or skip_dynamic_preflight:
                 # Dynamic replay without prologue hooks stages inputs here so
                 # graph_launch_host_prefix evaluates the dynamic prefix once.
@@ -1964,8 +1980,12 @@ class StepCapture:
             if self._cuda_graph and not _core.graph_leaves_moved(self._cuda_graph):
                 allow_direct = False
                 if self._direct_out_state is not None and self._graph_out:
-                    allow_direct = bool(_core._prepare_cuda_step_direct_outputs(
-                        self._direct_out_state, self._graph_out, False))
+                    if replay_ptds:
+                        _core._prepare_cuda_step_direct_outputs(
+                            self._direct_out_state, self._graph_out, True)
+                    else:
+                        allow_direct = bool(_core._prepare_cuda_step_direct_outputs(
+                            self._direct_out_state, self._graph_out, False))
                 if self._graph_has_host_prefix:
                     # The pool scope above already orders shared temporary
                     # storage. Recompute the CPU prefix/H2D before each launch;
@@ -1990,6 +2010,9 @@ class StepCapture:
                         cap, self._graph_out, (args, kwargs), allow_direct=allow_direct)
                     ran = True
                     return result
+            if replay_ptds:
+                _ptds_leave(ptds_dev)
+                replay_ptds = False
             if self._cuda_graph:
                 # A leaf the recording reads has moved -- a parameter read back
                 # to the host migrates -- so its addresses are stale; this step
@@ -2038,6 +2061,8 @@ class StepCapture:
             jt.flags.keep_graph = before
             if ran and cap.mutated_inputs:
                 self._commit_mutated_inputs(cap, given)
+            if replay_ptds:
+                _ptds_leave(ptds_dev)
 
     def _build_fast_replay(self, cap, args, kwargs):
         self._fast_replay = None
