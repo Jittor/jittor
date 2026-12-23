@@ -14,40 +14,69 @@ import shutil
 import subprocess
 import jittor as jt
 import unittest
-import time
+import re
 import numpy as np
-from _helpers.logs import find_log_with_re
 from _helpers.tuner_parser import simple_parser
 
+
+def _broadcast_candidates(logs):
+    """Associate each tuner verdict with the kernel that requested it."""
+    key = ""
+    for entry in logs:
+        message = entry["msg"]
+        if "Jit op key not found:" in message:
+            key = message.split("Jit op key not found:", 1)[1]
+        match = re.search(r"Run tuner broadcast: confidence\((\d+)\) candidates\((.*)\)$", message)
+        if match and "test_broadcast_tuner:" in key:
+            operations = tuple(re.findall(r"«OP:(\w+)", key))
+            yield operations, int(match[1]), simple_parser(match[2])
+
+
 class TestBroadcastTuner(unittest.TestCase):
-    @classmethod
-    def setUpClass(self):
-        return
+    def check(self, size, l1):
+        a = jt.random([size, size])
+        values = a.numpy()
+        with jt.flag_scope(l1_cache_size=l1), jt.log_capture_scope(
+                log_v=0, log_vprefix="fused_op=1000,tuner_manager=100",
+                compile_options={"test_broadcast_tuner": l1}) as logs:
+            mean = jt.mean(a, dims=[0], keepdims=1)
+            squares = jt.mean(a * a, dims=[0], keepdims=1)
+            norm = (a - mean.broadcast_var(a)) / jt.sqrt(squares - mean * mean).broadcast_var(a)
+            actual = norm.numpy()
 
-    def check(self, h, w, cs, rs, pa, rtp, dim):
-        a = jt.random([h,w])
-        a.data
-        
+        # The statistics segment reads two distinct fp32 inputs. The
+        # normalization segment reads three. The tuner rounds the number
+        # fitting in L1 down to a power of two.
+        inputs = {
+            ("divide", "divide", "multiply", "subtract", "sqrt"): 2,
+            ("subtract", "divide"): 3,
+        }
+        seen = []
+        for operations, confidence, candidates in _broadcast_candidates(logs):
+            if operations not in inputs:
+                continue
+            seen.append(operations)
+            self.assertEqual(confidence, 20)
+            capacity = l1 // (4 * inputs[operations])
+            split = 1 << (capacity.bit_length() - 1)
+            self.assertEqual(candidates, {
+                "order0": [0], "order1": [1], "order2": [0], "split1": [split],
+            })
+        self.assertCountEqual(seen, inputs.keys())
 
-        with jt.log_capture_scope(
-            log_v=0, log_vprefix="tuner_manager=100",
-            # this value is used for force compile
-            compile_options={"test_broadcast_tuner":1}
-        ) as logs:
-            amean=jt.mean(a, dims=[dim], keepdims=1)
-            a2mean=jt.mean(a*a, dims=[dim], keepdims=1)
-            norm_aa=(a-amean.broadcast_var(a))/(jt.sqrt(a2mean-amean*amean).broadcast_var(a))
-            norm_aa.data
-        logs = find_log_with_re(logs, 
-            "Run tuner broadcast: confidence\\((20)\\) candidates\\((.*)\\)$")
-        assert len(logs) == 1, logs
-        assert logs[0][0] == "20", "confidence of reorder should be 20"
-        candidates = simple_parser(logs[0][1])
-        assert candidates == {"order0": [0,], "order1": [1,], "order2": [0,], "split1": [2048,],}, candidates
-        
+        # Compare every element while bounding reference memory at 8192².
+        for col in range(0, size, 128):
+            block = values[:, col:col + 128].astype(np.float64)
+            expected = (block - block.mean(0)) / block.std(0)
+            np.testing.assert_allclose(actual[:, col:col + 128], expected, rtol=1e-4, atol=5e-5)
+
     @jt.flag_scope(use_cuda=0)
     def test_broadcast_tuner(self):
-        self.check(8192,8192, 0, 0, 0, 5, 0)
+        self.check(8192, 32768)
+
+    @jt.flag_scope(use_cuda=0)
+    def test_broadcast_tuner_accounts_for_l1_size(self):
+        self.check(256, 16384)
 
 
 class TestOutputStoresStayOrdinary(unittest.TestCase):

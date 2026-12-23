@@ -14,6 +14,7 @@ from tqdm import tqdm
 from jittor_utils import lock, LOG
 import gzip
 import tarfile
+import tempfile
 import zipfile
 # A directory of already-fetched third-party archives to copy from instead of
 # downloading. JITTOR_OFFLINE_PATH names one directly; the `jittor_offline`
@@ -174,20 +175,42 @@ def _is_zip(filename):
     return filename.endswith(".zip")
 
 
-def safe_tar_extractall(tar, path, members=None):
-    """``extractall`` that refuses members writing outside ``path``.
+def _archive_moves(staged, target):
+    """Plan the merge without traversing links left in an existing cache."""
+    with os.scandir(staged) as entries:
+        for entry in entries:
+            dest = os.path.join(target, entry.name)
+            if os.path.islink(dest):
+                raise tarfile.ExtractError(f"Refusing to merge through a link: {dest}")
+            if not os.path.exists(dest):
+                yield entry.path, dest
+            elif entry.is_dir(follow_symlinks=False) and os.path.isdir(dest):
+                yield from _archive_moves(entry.path, dest)
+            elif entry.is_file(follow_symlinks=False) and os.path.isfile(dest):
+                yield entry.path, dest
+            else:
+                raise tarfile.ExtractError(f"Incompatible archive destination: {dest}")
 
-    A tar entry may name ``../../etc/whatever`` or be a symlink pointing out of
-    the tree; ``extractall`` used to follow it. ``filter="data"`` is Python's
-    own answer and became the default in 3.14, so this is also what stops the
-    behaviour from changing under us on that upgrade. Older interpreters do
-    not accept the argument and get the old behaviour, which is what they had
-    anyway.
-    """
-    try:
-        tar.extractall(path=path, members=members, filter="data")
-    except TypeError:
-        tar.extractall(path=path, members=members)
+
+def safe_tar_extractall(tar, path, members=None):
+    """Extract downloaded data privately, then publish only a complete extraction."""
+    # Security fixes are backported independently of the Python minor version.
+    # Never retry a failed filter or a TypeError with unrestricted extraction.
+    data_filter = getattr(tarfile, "data_filter", None)
+    if not callable(data_filter):
+        raise RuntimeError(
+            "Safe tar extraction requires tarfile.data_filter. "
+            "Update Python to a maintenance release with extraction filters.")
+    if tar.errorlevel == 0:
+        raise tarfile.ExtractError("Archive extraction requires fatal filter errors")
+
+    target = os.path.abspath(path)
+    os.makedirs(target, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".unpack-", dir=target) as staged:
+        tar.extractall(path=staged, members=members, filter=data_filter)
+        moves = list(_archive_moves(staged, target))
+        for source, dest in moves:
+            os.replace(source, dest)
 
 
 def extract_archive(from_path, to_path=None, remove_finished=False):

@@ -69,11 +69,13 @@ def fused_keys(build):
     """The jit keys of every fused segment `build` executes.
 
     ``fused_op.cc`` logs the key on both the cache-hit and the cache-miss
-    path, so this sees it whether the kernel was already compiled or not.
+    path. Profiling bypasses the earlier execution plan lookup without
+    changing its process-wide configuration. Use one execution per key.
     """
     with jt.log_capture_scope(log_v=0, log_vprefix="fused_op=1000",
                               auto_flush_ops=0) as logs:
-        build()
+        with jt.profile_scope(warmup=0, rerun=0):
+            build()
     keys = []
     for log in logs:
         message = log["msg"]
@@ -94,7 +96,7 @@ class TestJitKeyIdentifiesTheKernel(unittest.TestCase):
                            use_cuda_host_allocator=0, auto_convert_64_to_32=0,
                            backend_fallback="error"):
             dtype_keys = []
-            for dtype in (np.int32, np.int64):
+            for dtype in (np.int32, np.int64, np.float32, np.float64):
                 payload_keys = set()
                 for value in (0, 1, 2, 37, -2):
                     expected = np.array([value], dtype=dtype)
@@ -109,7 +111,35 @@ class TestJitKeyIdentifiesTheKernel(unittest.TestCase):
                     np.testing.assert_array_equal(array.numpy(), expected)
                 self.assertEqual(len(payload_keys), 1, payload_keys)
                 dtype_keys.extend(payload_keys)
-            self.assertNotEqual(*dtype_keys)
+            self.assertEqual(len(set(dtype_keys)), len(dtype_keys))
+
+    def test_cpu_cached_array_kernels_read_the_current_payload(self):
+        # Ordinary execution may hit the inline or table cache before
+        # constructing a textual key. Count both kinds of kernel hit.
+        def hits():
+            stats = jt.core._exec_plan_cache_stats()
+            return stats[6] + stats[7]
+
+        with jt.flag_scope(use_cuda=0, auto_graph_replay=0, auto_flush_ops=0,
+                           auto_convert_64_to_32=0, backend_fallback="error"):
+            for dtype in (np.int32, np.int64, np.float32, np.float64):
+                base = np.arange(32, dtype=dtype)
+                x = jt.array(base)
+                x.sync(True, False)
+                for fused in (False, True):
+                    with self.subTest(dtype=dtype, fused=fused):
+                        for index, value in enumerate((1, -2, 37)):
+                            payload = np.array([value], dtype=dtype)
+                            scalar = jt.array(payload)
+                            out = x * scalar + scalar if fused else scalar
+                            before = hits()
+                            out.sync(True, False)
+                            if index:
+                                self.assertGreater(hits(), before)
+                            expected = base * payload + payload if fused else payload
+                            actual = out.numpy()
+                            self.assertEqual(actual.dtype, expected.dtype)
+                            np.testing.assert_array_equal(actual, expected)
 
     def test_cpu_standalone_array_keys_use_dtype_not_payload(self):
         self._check_standalone_array_keys(0)

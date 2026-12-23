@@ -42,6 +42,40 @@ static PyObject* pop_py_object_pickle(RingBuffer* rb, uint64& __restrict__ offse
 }
 
 
+// Keep the two-word wire format for packed shapes. A spilled NanoVector
+// owns a process-local allocation, so send its rank and dimensions instead.
+struct RingShape {
+    int64 data;
+    int64 offset;
+};
+
+static void push_array_header(RingBuffer* rb, const ArrayArgs& args, uint64& offset) {
+    const auto& shape = args.shape;
+    if (shape.is_spilled()) {
+        rb->push_t<RingShape>({shape.size(), NanoVector::spilled_tag}, offset);
+        for (int i = 0; i < shape.size(); ++i)
+            rb->push_t<int64>(shape[i], offset);
+    } else {
+        rb->push_t<RingShape>({shape.data, shape.offset}, offset);
+    }
+    rb->push_t<NanoString::ns_t>(args.dtype.data, offset);
+}
+
+static NanoVector pop_shape(RingBuffer* rb, uint64& offset) {
+    auto words = rb->pop_t<RingShape>(offset);
+    NanoVector shape;
+    if (words.offset == NanoVector::spilled_tag) {
+        CHECK(words.data > 0 && words.data <= NanoVector::max_size);
+        for (int64 i = 0; i < words.data; ++i)
+            shape.push_back(rb->pop_t<int64>(offset));
+    } else {
+        CHECK((words.offset & NanoVector::spilled_tag) <= NanoVector::packed_max_size);
+        shape.data = words.data;
+        shape.offset = words.offset;
+    }
+    return shape;
+}
+
 static void push_py_object(RingBuffer* rb, PyObject* obj, uint64& __restrict__ offset) {
     if (PyLong_CheckExact(obj)) {
         int64 x = PyLong_AsLongLong(obj);
@@ -106,8 +140,7 @@ static void push_py_object(RingBuffer* rb, PyObject* obj, uint64& __restrict__ o
             args.dtype = get_type_str(arr);
             size = PyArray_Size(arr);
             if (!is_c_style(arr)) {
-                rb->push_t<NanoVector>(args.shape, offset);
-                rb->push_t<NanoString>(args.dtype, offset);
+                push_array_header(rb, args, offset);
                 rb->push(size, offset);
                 args.ptr = rb->get_ptr(size, offset);
 #if defined(__linux__) || defined(_WIN32)
@@ -134,8 +167,7 @@ static void push_py_object(RingBuffer* rb, PyObject* obj, uint64& __restrict__ o
                 args.ptr = arr->data;
             }
         }
-        rb->push_t<NanoVector>(args.shape, offset);
-        rb->push_t<NanoString>(args.dtype, offset);
+        push_array_header(rb, args, offset);
         rb->push(size, offset);
         std::memcpy(rb->get_ptr(size, offset), args.ptr, size);
         return;
@@ -184,8 +216,8 @@ static PyObject* pop_py_object(RingBuffer* rb, uint64& __restrict__ offset, bool
     }
     if (t==5 || t==7) {
         ArrayArgs args;
-        args.shape = rb->pop_t<NanoVector>(offset);
-        args.dtype = rb->pop_t<NanoString>(offset);
+        args.shape = pop_shape(rb, offset);
+        args.dtype.data = rb->pop_t<NanoString::ns_t>(offset);
         int64 size = args.dtype.dsize();
         for (int i=0; i<args.shape.size(); i++)
             size *= args.shape[i];

@@ -71,17 +71,43 @@ class TestOfflineSafeExternDeps(unittest.TestCase):
         self.assertEqual(called, ["cublas", "curand", "cudnn"])
 
     def test_pyproject_cuda13_extra_includes_complete_math_and_comm_stack(self):
-        text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        # Extract the cuda13 list block and verify core CUDA 13 libraries exist.
-        start = text.index("cuda13 = [")
-        end = text.index("]", start)
-        block = text[start:end]
-        for pkg in (
-            "nvidia-cuda-nvcc", "nvidia-cuda-runtime", "nvidia-cublas",
-            "nvidia-curand", "nvidia-cufft", "nvidia-cusparse",
-            "nvidia-cuda-nvrtc", "nvidia-cudnn-cu13", "nvidia-nccl-cu13",
-        ):
-            self.assertIn(pkg, block, f"cuda13 extra missing {pkg}")
+        try:
+            import tomllib
+        except ImportError:
+            try:
+                import tomli as tomllib
+            except ImportError:
+                from setuptools._vendor import tomli as tomllib
+        from packaging.requirements import Requirement
+
+        with (ROOT / "pyproject.toml").open("rb") as f:
+            extras = tomllib.load(f)["project"]["optional-dependencies"]
+        expected = {
+            "nvidia-cuda-nvcc", "nvidia-cuda-runtime", "nvidia-cuda-crt",
+            "nvidia-nvvm", "nvidia-cuda-cccl", "nvidia-cublas", "nvidia-curand",
+            "nvidia-cufft", "nvidia-cusparse", "nvidia-cuda-nvrtc", "nvidia-nvjitlink",
+            "nvidia-nvtx", "nvidia-cudnn-cu13", "nvidia-nccl-cu13", "nvidia-cudnn-frontend",
+        }
+        requirements = [Requirement(entry) for entry in extras["cu13"]]
+        self.assertEqual({r.name for r in requirements}, expected)
+        self.assertEqual(len(requirements), len(expected))
+        self.assertCountEqual(requirements, [Requirement(entry) for entry in extras["cu130"]])
+        for req in requirements:
+            self.assertTrue(req.specifier, req)
+            self.assertIsNotNone(req.marker, req)
+            for platform, arch, version, enabled in (
+                ("linux", "x86_64", "3.10", True),
+                ("linux", "aarch64", "3.8", req.name != "nvidia-cudnn-frontend"),
+                ("linux", "x86_64", "3.7", False),
+                ("linux", "ppc64le", "3.11", False),
+                ("win32", "x86_64", "3.11", False),
+            ):
+                env = dict(sys_platform=platform, platform_machine=arch, python_version=version)
+                self.assertEqual(req.marker.evaluate(env), enabled, (req, env))
+
+        hint = EXTERN.read_text(encoding="utf-8")
+        self.assertIn("jittor[cu13]", hint)
+        self.assertNotIn("jittor[cuda13]", hint)
 
 
 if __name__ == "__main__":

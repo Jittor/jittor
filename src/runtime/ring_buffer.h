@@ -11,6 +11,7 @@
 #include <pthread.h>
 #endif
 #include <atomic>
+#include <type_traits>
 #include <cstring>
 #include <ctime>
 #include <cerrno>
@@ -292,19 +293,22 @@ struct RingBuffer {
 
     inline char* get_ptr(uint64 size, uint64 offset) { return ((&_ptr)+((offset-size)&size_mask)); }
 
-    template<class T>
-    inline T& get(uint64 offset) { return *(T*)((&_ptr)+((offset-sizeof(T))&size_mask)); }
-
+    // A record may start at any byte and may be read in another process.
+    // There is no live T at this address, even when reusing the same slot.
     template<class T>
     inline void push_t(const T& data, uint64& __restrict__ offset) {
+        static_assert(std::is_trivially_copyable<T>::value, "serialize owning objects by value");
         push(sizeof(T), offset);
-        get<T>(offset) = data;
+        std::memcpy(get_ptr(sizeof(T), offset), &data, sizeof(T));
     }
 
     template<class T>
-    inline T& pop_t(uint64& __restrict__ offset) {
+    inline T pop_t(uint64& __restrict__ offset) {
+        static_assert(std::is_trivially_copyable<T>::value, "deserialize owning objects by value");
         pop(sizeof(T), offset);
-        return get<T>(offset);
+        T data;
+        std::memcpy(&data, get_ptr(sizeof(T), offset), sizeof(T));
+        return data;
     }
 
     inline void push_string(const string& data, uint64& __restrict__ offset) {
@@ -323,15 +327,15 @@ struct RingBuffer {
 
     template<class T>
     inline void push_t(const T& data) {
-        auto offset = push(sizeof(T));
-        get<T>(offset) = data;
+        auto offset = r.load(std::memory_order_relaxed);
+        push_t(data, offset);
         commit_push(offset);
     }
 
     template<class T>
     inline T pop_t() {
-        auto offset = pop(sizeof(T));
-        T data = get<T>(offset);
+        auto offset = l.load(std::memory_order_relaxed);
+        T data = pop_t<T>(offset);
         commit_pop(offset);
         return data;
     }

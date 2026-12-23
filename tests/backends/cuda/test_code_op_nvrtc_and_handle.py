@@ -49,9 +49,18 @@ def test_l1_jt_code_source_identity_cache_and_error_parity():
         y2 = jt.code(x.shape, x.dtype, [x], cuda_src=src)
         after_hits, _ = jt.core._code_source_cache_stats()
         assert after_hits >= before_hits + 2, f"expected PyObject* cache hits, got {before_hits} -> {after_hits}"
+        matches = jt.core._pending_cuda_code_is
+        assert all(matches(y, src, "") for y in (y0, y1, y2))
+        assert not matches(y1, src + " ", "")
+        header = "// same body, different header"
+        other = jt.code(x.shape, x.dtype, [x], cuda_src=src, cuda_header=header)
+        assert matches(other, src, header)
+        assert not matches(other, src, "")
+        assert not matches(y1, src, header)
         expected = np.arange(1024, dtype=np.float32) * 2.0 + 1.0
         np.testing.assert_allclose(y0.numpy(), expected, rtol=1e-5, atol=1e-5)
         np.testing.assert_allclose(y2.numpy(), expected, rtol=1e-5, atol=1e-5)
+        assert not matches(y2, src, "")
 
         # Invalid arguments still fall back to jt.ops.code and report help(jt.ops.code)
         with pytest.raises(Exception) as exc_info:

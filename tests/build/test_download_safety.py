@@ -18,6 +18,7 @@ from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 from jittor_utils import manifest, misc
 
@@ -67,6 +68,68 @@ class TestArchiveExtraction(unittest.TestCase):
                     pass  # refusing outright is also a correct answer
             self.assertFalse(os.path.exists(os.path.join(d, "escaped.txt")),
                              "the archive wrote outside the target directory")
+
+
+    def test_missing_filter_refuses_before_touching_the_target(self):
+        archive = mock.Mock()
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / "data"
+            with mock.patch.object(tarfile, "data_filter", None, create=True):
+                with self.assertRaisesRegex(RuntimeError, "tarfile.data_filter"):
+                    misc.safe_tar_extractall(archive, target)
+            archive.extractall.assert_not_called()
+            self.assertFalse(target.exists())
+
+    def test_internal_type_error_does_not_retry_or_publish_partial_files(self):
+        def interrupted(*, path, members, filter):
+            (Path(path) / "partial").write_bytes(b"partial")
+            raise TypeError("inside extractall")
+
+        archive = mock.Mock(errorlevel=1)
+        archive.extractall.side_effect = interrupted
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(tarfile, "data_filter", mock.Mock(), create=True) as policy:
+                with self.assertRaisesRegex(TypeError, "inside extractall"):
+                    misc.safe_tar_extractall(archive, d)
+            archive.extractall.assert_called_once()
+            self.assertIs(archive.extractall.call_args[1]["filter"], policy)
+            self.assertEqual(os.listdir(d), [])
+
+    def test_a_failed_member_does_not_publish_previous_members(self):
+        with tempfile.TemporaryDirectory() as d:
+            archive = Path(d) / "sample.tar"
+            with tarfile.open(archive, "w") as tar:
+                tar.addfile(tarfile.TarInfo("first"))
+                tar.addfile(tarfile.TarInfo("../outside"))
+            target = Path(d) / "install"
+            target.mkdir()
+            with tarfile.open(archive) as tar:
+                with self.assertRaises((tarfile.TarError, RuntimeError)):
+                    misc.safe_tar_extractall(tar, target)
+            self.assertEqual(list(target.iterdir()), [])
+            self.assertFalse((Path(d) / "outside").exists())
+
+    def test_normal_archive_preserves_unrelated_cache_entries_and_member_selection(self):
+        with tempfile.TemporaryDirectory() as d:
+            archive = Path(d) / "sample.tar.gz"
+            with tarfile.open(archive, "w:gz") as tar:
+                tar.addfile(tarfile.TarInfo("lib/skipped"))
+                info = tarfile.TarInfo("lib/selected")
+                info.size = 2
+                tar.addfile(info, io.BytesIO(b"ok"))
+            cache = Path(d) / "lib"
+            cache.mkdir()
+            (cache / "keep").write_bytes(b"keep")
+            with tarfile.open(archive) as tar:
+                if hasattr(tarfile, "data_filter"):
+                    misc.safe_tar_extractall(tar, d, [tar.getmember("lib/selected")])
+                    self.assertEqual((cache / "selected").read_bytes(), b"ok")
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "data_filter"):
+                        misc.safe_tar_extractall(tar, d)
+                    self.assertFalse((cache / "selected").exists())
+            self.assertEqual((cache / "keep").read_bytes(), b"keep")
+            self.assertFalse((cache / "skipped").exists())
 
 
 class TestManifest(unittest.TestCase):

@@ -139,22 +139,24 @@ def test_initial_identity_is_stable_but_replacements_and_reregistration_are_dist
 
 
 def test_fused_cache_identity_includes_its_definition_and_child_definitions():
+    # Restoring the old callback still creates a new registry generation.
+    # Run in a fresh interpreter so later cache tests see the initial IDs.
     from _helpers.child_process import run_python_child
 
-    # Restoring the original callbacks registers another generation. Do not
-    # disable structured kernel caching for later tests in this worker.
-    result = run_python_child([__file__], merge_stderr=True)
-    assert result.returncode == 0, result.stdout
+    for parallel in (0, 1):
+        result = run_python_child([__file__, parallel], merge_stderr=True)
+        assert result.returncode == 0, result.stdout
+        assert "fused identity verified" in result.stdout
 
 
-def _check_fused_cache_identity():
+def _exercise_fused_identity(parallel):
     import jittor as jt
 
     probe = _probe(jt)
     data = np.arange(263, dtype=np.float32) / 8
     expected = (data + 2) * 3
     with jt.flag_scope(use_cuda=0, lazy_execution=1, auto_flush_ops=0,
-                       use_parallel_op_compiler=0):
+                       use_parallel_op_compiler=parallel):
         jt.sync_all(True)
         source = jt.array(data).sync()
         # Warm both the structural table and the execution plan's inline slot.
@@ -176,7 +178,11 @@ def _check_fused_cache_identity():
                 jt.sync_all(True)
             finally:
                 probe.compile_identity_restore()
+        np.testing.assert_array_equal(((source + 2) * 3).numpy(), expected)
 
 
 if __name__ == "__main__":
-    _check_fused_cache_identity()
+    import sys
+
+    _exercise_fused_identity(int(sys.argv[1]))
+    print("fused identity verified")

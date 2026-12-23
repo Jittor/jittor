@@ -42,6 +42,9 @@ constexpr const char* split_id = "split_id";
 constexpr const char* raw = "raw";
 // set by check_unused; "" means unused, read by remove_unused.
 constexpr const char* used = "used";
+// Every hoisted accumulator carries state across iterations of its loop.
+// This includes logical reductions that cannot use the blocked rewrite.
+constexpr const char* loop_carried_acc = "loop_carried_acc";
 // on an innermost reduction loop, the comma separated accumulator
 //   variables ReduceAccumulatorPass hoisted out of it -- set only when
 //   every accumulating store in that loop is a floating point *additive*

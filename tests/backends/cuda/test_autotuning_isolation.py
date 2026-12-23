@@ -54,11 +54,13 @@ FLUSH_SETTINGS = (0, 64)
 TOLERANCE = 1e-5
 
 CHILD = textwrap.dedent('''
-    import json, numpy as np, jittor as jt
+    import hashlib, json, numpy as np, jittor as jt
     from jittor import nn
     jt.flags.use_cuda = 1
     jt.flags.float32_cudnn_precision = "highest"
-    jt.flags.auto_flush_ops = {flush}
+    # The global cuRAND stream advances in execution order. Finish model
+    # initialization identically before changing how the graph is batched.
+    jt.flags.auto_flush_ops = 0
     import jittor.compile_extern as ce
     ce.cudnn.set_benchmark({benchmark})
 
@@ -77,10 +79,16 @@ CHILD = textwrap.dedent('''
 
     model = nn.Sequential(*([BK(512, 256, stride=2)] + [BK(1024, 256) for _ in range(4)]))
     x = jt.array(np.random.RandomState(7).randn(1, 512, 8, 8).astype("float32"))
+    jt.sync_all(True)
+    weights = hashlib.sha256()
+    for parameter in model.parameters():
+        weights.update(parameter.numpy().tobytes())
+    jt.flags.auto_flush_ops = {flush}
     loss = model(x).sum()
     grads = jt.grad(loss, [p for p in model.parameters() if p.requires_grad])
     flat = np.concatenate([np.asarray(g.numpy()).ravel() for g in grads])
     print("RESULT " + json.dumps({{
+        "weights": weights.hexdigest(),
         "loss": float(loss.numpy()),
         "grad_norm": float(np.linalg.norm(flat)),
     }}))
@@ -132,6 +140,7 @@ class TestAutotuningIsolation(unittest.TestCase):
         for table, label in ((self.off, "autotuner off"), (self.on, "autotuner on")):
             for flush in FLUSH_SETTINGS:
                 with self.subTest(mode=label, auto_flush_ops=flush):
+                    self.assertEqual(table[flush]["weights"], self.off[FLUSH_SETTINGS[0]]["weights"])
                     self.assertEqual(
                         table[flush]["loss"], base,
                         "%s, auto_flush_ops=%d moved the loss" % (label, flush))

@@ -35,7 +35,8 @@ def compile_code(
 
     Calling the returned handle skips Python string copying, source hashing,
     ``DataMap`` dictionary allocation (when ``scalars`` / ``scalar_names`` are
-    used), and repeated JIT key lookup on hot launches.
+    used), and repeated JIT key lookup on hot launches. Pass one shape and
+    dtype for a single Var, or sequences of shapes and dtypes for a tuple.
     """
     return _jt().core._make_compiled_code(
         cpu_src or "",
@@ -249,7 +250,9 @@ def compile_cuda_kernel(
     """Compile a pure-device CUDA ``__global__`` kernel in-process via NVRTC.
 
     Returns a :class:`CompiledCudaKernel` callable backed by ``CudaLaunchOp``
-    with disk-cached CUBINs and zero ``nvcc`` invocation.
+    on Linux builds with CUDA and NVRTC. Other builds expose the same API
+    and raise a runtime error when compilation is requested. The kernel uses
+    disk-cached CUBINs and zero ``nvcc`` invocation.
     """
     handle_id, sm_arch, is_cubin = _jt().core._nvrtc_compile_raw_kernel(
         str(source), str(name), [str(o) for o in options], bool(prelude)

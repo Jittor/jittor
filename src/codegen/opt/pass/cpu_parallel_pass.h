@@ -11,7 +11,7 @@ namespace jittor {
 
 struct CpuParallelPass : Pass {
     CpuParallelPass() : Pass("cpu_parallel") {
-        reads = {kir::code, kir::lvalue, kir::rvalue, kir::rvalue2};
+        reads = {kir::code, kir::lvalue, kir::rvalue, kir::rvalue2, kir::loop_carried_acc};
         writes = {kir::code};
     };
     void run() override;

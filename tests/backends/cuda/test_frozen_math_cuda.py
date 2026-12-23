@@ -61,8 +61,10 @@ def test_channels_last_spatial_mean_and_global_pool(dtype, shape):
                    jt.nn.adaptive_avg_pool2d(x, 1))
         assert not x._storage_is_contiguous()
         tolerance = {"float32": 2e-7, "float16": 5e-4, "bfloat16": 4e-3}[dtype]
-        assert all(result._producer_op() == "code" for result in results)
+        producers = tuple(result._producer_op() for result in results)
         jt.sync(results)
+        pool = jt.core.backend_op_impl_name("cuda", "avg_pool") or "code"
+        assert producers == ("code", "code", pool)
         for result, result_shape in zip(results, ((n, c), (n, c, 1, 1), (n, c, 1, 1))):
             assert tuple(result.shape) == result_shape
             assert str(result.dtype) == dtype
@@ -112,6 +114,32 @@ def test_channels_last_spatial_mean_training_and_sliced_fallbacks():
 
 
 @pytest.mark.cuda
+@pytest.mark.parametrize("train_x,train_y", [(False, False), (True, False), (False, True), (True, True)])
+def test_fused_silu_only_tracks_live_operands(train_x, train_y):
+    from jittor._runtime.dispatch import backend_op
+
+    require_accelerator("cuda")
+    a = np.linspace(-2, 2, 33, dtype=np.float32)
+    b = np.linspace(0.25, 1.25, 33, dtype=np.float32)
+    sigmoid = 1 / (1 + np.exp(-a))
+    with jt.flag_scope(use_cuda=1, backend_fallback="error", amp_reg=0):
+        x = jt.array(a).start_grad() if train_x else jt.array(a).stop_grad()
+        y = jt.array(b).start_grad() if train_y else jt.array(b).stop_grad()
+        out = backend_op("silu")(x, y)
+        assert out.requires_grad == (train_x or train_y)
+        targets = [value for value in (x, y) if value.requires_grad]
+        grads = jt.grad(out.sum(), targets) if targets else []
+        jt.sync([out, *grads], True)
+        assert all(value.location() == "device" for value in [out, *grads])
+        np.testing.assert_allclose(out.numpy(), a * sigmoid * b, atol=1e-6, rtol=2e-6)
+        if train_x:
+            np.testing.assert_allclose(grads[0].numpy(), b * sigmoid * (1 + a * (1 - sigmoid)),
+                                       atol=1e-6, rtol=1e-5)
+        if train_y:
+            np.testing.assert_allclose(grads[-1].numpy(), a * sigmoid, atol=1e-6, rtol=1e-5)
+
+
+@pytest.mark.cuda
 def test_silu_frozen_forward_and_differentiable_fallback():
     require_accelerator("cuda")
     data = np.linspace(-12, 12, 1024, dtype="float32").reshape(4, 16, 4, 4)
@@ -158,8 +186,11 @@ def test_silu_keeps_pending_elementwise_and_channels_last_paths_fusible(dtype):
         materialized = jt.nn.silu(x)
         pending = jt.nn.silu(x + 0.5)
         nhwc = jt.nn.silu(x._storage_permute((0, 3, 1, 2)))
-        assert materialized._producer_op() == "code"
-        assert pending._producer_op() != "code"
+        # A ready, dense input takes the eager CUDA kernel. The producer
+        # chain of a pending input must remain available for fusion.
+        assert materialized.is_finished and materialized.location() == "device"
+        assert not materialized.requires_grad and materialized.var_ptr != x.var_ptr
+        assert not pending.is_finished and pending._producer_op() == "unary.cast"
         assert not nhwc._storage_is_contiguous()
         assert tuple(nhwc._storage_strides()) == (4624, 1, 272, 16)
         jt.sync([materialized, pending, nhwc])

@@ -7,11 +7,13 @@ GPUs' compute capabilities -- every time, in every process, including every
 DataLoader worker and every gate subprocess.
 """
 
+from contextlib import ExitStack
 import json
 import os
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 import jittor_utils as jit_utils
 from jittor_utils import probe
@@ -22,6 +24,15 @@ from _helpers.child_process import run_python_child
 class TestProbeCache(unittest.TestCase):
 
     def setUp(self):
+        # A second worker can be checking a real warm import while these
+        # tests change tool stamps or deliberately truncate the cache.
+        resources = ExitStack()
+        self.addCleanup(resources.close)
+        folder = resources.enter_context(tempfile.TemporaryDirectory())
+        path = os.path.join(folder, "probe.json")
+        resources.enter_context(mock.patch.object(probe, "cache_file", lambda: path))
+        resources.enter_context(mock.patch.object(probe, "_entries", None))
+        resources.enter_context(mock.patch.object(probe, "MISSES", 0))
         self.calls = []
 
     def _compute(self, value):
@@ -85,9 +96,9 @@ class TestProbeCache(unittest.TestCase):
         """A truncated probe.json must not stop the process from starting."""
         with open(probe.cache_file(), "w") as f:
             f.write("{not json")
-        probe.forget.__doc__  # keep the reference explicit
-        probe._entries = None
         self.assertEqual(probe.cached("test-damaged", [], self._compute("ok")), "ok")
+        with open(probe.cache_file()) as f:
+            self.assertEqual(json.load(f)["entries"]["test-damaged"]["value"], "ok")
 
 
 class TestWarmImportRunsNoProbes(unittest.TestCase):

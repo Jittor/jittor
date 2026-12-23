@@ -25,6 +25,7 @@
 #include <errno.h>
 #include <string.h>
 #include <stdlib.h>
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <thread>
@@ -50,6 +51,10 @@ static HANDLE lock_handle = INVALID_HANDLE_VALUE;
 static int lock_fd = -1;
 #ifndef _WIN32
 static int lock_rebind_required = 0;
+// The outermost acquisition and release are serialized by guard_acquiring
+// and guard_mutex. Nested guards never update these times.
+using LockClock = std::chrono::steady_clock;
+static LockClock::time_point lock_acquired, lock_released;
 #endif
 int _has_lock = 0;
 
@@ -164,10 +169,28 @@ void set_lock_fd(int64 fd, bool has_lock) {
     register_lock_atfork_handlers();
     lock_fd = (int)fd;
     lock_rebind_required = 0;
+    lock_acquired = lock_released = LockClock::now();
 #endif
     _has_lock = has_lock ? 1 : 0;
     LOGv << "SHARE LOCK fd:" << fd << "has_lock:" << _has_lock
          << "Pid:" << getpid();
+}
+
+double build_lock_retry_delay(double waited, double timeout) {
+    // Match the Python bootstrap lock. A fixed 500 ms sleep can repeatedly
+    // miss the short handoffs between builds in a shared cache.
+    double delay = (std::min)(0.05, 0.002 + 0.001 * waited);
+    if (timeout > 0)
+        delay = (std::min)(delay, (std::max)(0.0, timeout - waited));
+    return delay;
+}
+
+double build_lock_reentry_delay(double held, double idle) {
+    // Don't let one process immediately reclaim a busy cache after each
+    // build. Leave a window for polling waiters only on rapid re-entry.
+    // Short critical sections (e.g. cache hits) don't incur this delay.
+    if (held < 0.01) return 0.0;
+    return (std::max)(0.0, (std::min)(0.003, held * 0.02) - idle);
 }
 
 void lock() {
@@ -180,7 +203,13 @@ void lock() {
     ASSERT(!lock_rebind_required)
         << "POSIX build lock must be rebound in the fork child before use";
     ASSERT(lock_fd >= 0);
-    auto start = std::chrono::steady_clock::now();
+    auto start = LockClock::now();
+    double pause = build_lock_reentry_delay(
+        std::chrono::duration<double>(lock_released - lock_acquired).count(),
+        std::chrono::duration<double>(start - lock_released).count());
+    // Sleep outside both locks. Never spend the whole timeout on a handoff.
+    if (pause > 0 && (lock_timeout() <= 0 || pause < lock_timeout()))
+        std::this_thread::sleep_for(std::chrono::duration<double>(pause));
     bool reported = false;
     while (1) {
         if (flock(lock_fd, LOCK_EX | LOCK_NB) == 0) break;
@@ -199,9 +228,10 @@ void lock() {
                  << "s waiting for the build lock," << describe_holder()
                  << ". Raise JT_LOCK_TIMEOUT (0 waits forever) if a cold"
                  << "build really takes this long.";
-        std::this_thread::sleep_for(std::chrono::milliseconds(
-            waited < 1 ? 50 : 500));
+        std::this_thread::sleep_for(std::chrono::duration<double>(
+            build_lock_retry_delay(waited, lock_timeout())));
     }
+    lock_acquired = LockClock::now();
     write_holder();
 #endif
     _has_lock = 1;
@@ -217,6 +247,7 @@ void unlock() {
 #else
     ASSERT(lock_fd >= 0);
     ASSERT(flock(lock_fd, LOCK_UN) == 0);
+    lock_released = LockClock::now();
 #endif
     _has_lock = 0;
     LOGvv << "UNLOCK Pid:" << getpid();

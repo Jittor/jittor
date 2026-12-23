@@ -1,6 +1,7 @@
 """Quoted core includes in binding templates resolve after physical moves."""
 
 from pathlib import Path
+from types import SimpleNamespace
 import re
 import ast
 import os
@@ -29,6 +30,7 @@ def test_core_stamp_scans_relocated_core(tmp_path):
     def missing_backend(*args):
         raise FileNotFoundError
     namespace = dict(os=os, jittor_path=str(tmp_path / "python/jittor"),
+                     build_config=SimpleNamespace(backend="cpu"),
                      core_root=lambda tree: str(core), backend_root=missing_backend)
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)
     signature = namespace["core_source_signature"]

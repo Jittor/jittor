@@ -140,6 +140,8 @@ struct CodeOp : Op {
     std::shared_ptr<CodeEntrySlot> entry_cache_slot;
     std::shared_ptr<CodeGradCache> grad_cache;
     NativeCudaCode native_cuda_code{};
+    // Borrow the exact header and source, whether inline or interned.
+    bool cuda_source_text(const string*& header, const string*& source) const;
     bool has_custom_loop_options() const;
     bool cached_entry_matches(BackendId actual_backend);
     /**

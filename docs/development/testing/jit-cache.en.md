@@ -23,6 +23,26 @@ Keep state and raw logs under `$JITTOR_LAB_ROOT/_state/<topic>/<run>/`, outside 
 Tests and benchmarks use separate caches. Serialize the first build of a new JIT operation or
 extension; independent concurrent tasks use distinct `JITTOR_HOME` or `cache_name` values.
 
+## Build lock during import
+
+During concurrent builds, a new process must acquire the shared `jittor.lock` before
+loading Core. On POSIX, Python during import and C++ during operator compilation
+retry after short sleeps. The interval grows from 2 ms to at most 50 ms. Importers
+resume short polls when the lock file's modification time changes. Only a successful
+file lock permits entry. A change of holder never resets the wait deadline.
+
+After a C++ hold of at least 10 ms, the same process leaves a window of 2% of the
+hold time (at most 3 ms) for other waiters before trying again. Time already spent
+outside the lock counts toward this window. A process tries immediately if the
+pause would exhaust a positive timeout. This reduces starvation during back-to-back
+builds without guaranteeing FIFO order.
+
+When startup times out, check
+whether the child has loaded Core and correlate its wait with owners of the same lock
+file. `JT_LOCK_REPORT_AFTER` controls the wait diagnostic and `JT_LOCK_TIMEOUT` bounds
+the lock wait. Neither changes the DataLoader startup deadline. Keep locking enabled
+during diagnosis to prevent concurrent writes to the cache.
+
 ## Cold-time attribution and warmup scope
 
 The first case to reach a kernel or library pays its compilation cost. A cold duration ranking

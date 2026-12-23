@@ -90,6 +90,26 @@ def test_ring_buffer():
     )
 
 
+@pytest.mark.parametrize("keep_numpy", [False, True])
+def test_ring_buffer_reuses_unaligned_slots_for_packed_and_spilled_shapes(keep_numpy):
+    ring = jt.RingBuffer(1024)
+    ring.keep_numpy_array(keep_numpy)
+    values = np.arange(24, dtype=np.float32).reshape(4, 6)
+    high_rank = values.reshape((1,) * 10 + values.shape)
+    for step in range(16):
+        for item in (values, high_rank, high_rank[..., ::2], jt.array(high_rank)):
+            ring.push(item)
+            received = ring.pop()
+            assert isinstance(received, np.ndarray) == (keep_numpy and isinstance(item, np.ndarray))
+            actual = received if isinstance(received, np.ndarray) else received.numpy()
+            expected = item if isinstance(item, np.ndarray) else item.numpy()
+            assert actual.dtype == expected.dtype
+            np.testing.assert_array_equal(actual, expected)
+        ring.push(("cycle" * step, step))
+        assert tuple(ring.pop()) == ("cycle" * step, step)
+    assert ring.total_pop() == ring.total_push() > 1024 * 4
+
+
 class TestRingBuffer(unittest.TestCase):
 
     def test_ring_buffer(self):

@@ -474,7 +474,7 @@ void StampProbeOp::jit_run() {
 #: answerable across processes, and asserting it in-process would pass whether
 #: or not the stamp works.
 _STAMP_OP_PROBE = r"""
-import json, os, sys
+import hashlib, json, os, sys
 
 import jittor_utils as jit_utils
 
@@ -488,10 +488,14 @@ jit_utils.run_cmds = run_cmds
 import jittor as jt
 
 directory = sys.argv[1]
+# Both tests build the same op in separate temporary source trees. A
+# concurrent header edit in the other tree must not replace the library
+# between our two probes. Keep the key stable across edits in this tree.
+name = "gen_ops_stamp_probe_" + hashlib.sha256(os.fsencode(directory)).hexdigest()[:16]
 ops = jt.compile_custom_ops([
     os.path.join(directory, "stamp_probe_op.h"),
     os.path.join(directory, "stamp_probe_op.cc"),
-])
+], gen_name_=name)
 values = ops.stamp_probe([4], "float32").numpy().tolist()
 
 print("CUSTOM_OP_RESULT " + json.dumps({

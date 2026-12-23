@@ -18,6 +18,12 @@ namespace jittor {
 // @pyjt(set_lock_fd)
 void set_lock_fd(int64 fd, bool has_lock);
 
+// Seconds until the next POSIX flock attempt, bounded by any finite deadline.
+double build_lock_retry_delay(double waited, double timeout);
+
+// Remaining POSIX handoff window in seconds after the last outer hold.
+double build_lock_reentry_delay(double held, double idle);
+
 void lock();
 
 void unlock();
