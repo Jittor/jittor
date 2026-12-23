@@ -7,10 +7,13 @@ autograd policy. Native-only utilities are not exposed through missing reads.
 import functools
 from typing import Any
 from .api_delegates import bind_delegates
+from .torch_version import TorchVersion
 from .context import get_install_context
 from .frontend import tensor_frontend, check_meta_binary_devices
 from . import frontend as _frontend
-from .fidelity import Fidelity, register_fidelity
+from .fidelity import (
+    Fidelity, register_dispatch, register_fidelity, register_method_dispatch,
+)
 from ..diagnostics import swallowed
 from .amp import _preserve_autocast_arithmetic, _cuda_autocast_fp32_input
 
@@ -446,7 +449,6 @@ def operation(name):
 
 def install(context):
     """Fill declared native-backed APIs, then close the bootstrap-only fallback."""
-    from .core_install_api import _TorchVersion
     from .namespace import TorchNamespace
     target = context.target_namespace
     if not isinstance(target, TorchNamespace):
@@ -489,8 +491,8 @@ def install(context):
     if not target._sealed:
         _install_cpp_fast_dispatch(context, target)
     # Version identity must not fall through to the backend after publication.
-    reported_version = vars(target).get("__version__", getattr(target, "__jittor_version__", ""))
-    target.__version__ = _TorchVersion(reported_version)
+    selected_version = vars(target).get("__version__", getattr(target, "__jittor_version__", ""))
+    target.__version__ = TorchVersion(selected_version)
     target.__all__ = tuple(sorted(name for name in vars(target) if not name.startswith("_")))
     target._seal()
 
@@ -556,6 +558,7 @@ def _install_cpp_fast_dispatch(context, target):
             swallowed("torch/native_api.py _sole_cuda_impl", exc)
         return None
 
+    tensor_methods = dict(vars(tensor_type))
     # 1. Direct C++ METH_FASTCALL descriptors for Tensor view/shape methods
     install_views = getattr(core, "_install_fast_tensor_views", None)
     if install_views is not None:
@@ -599,6 +602,8 @@ def _install_cpp_fast_dispatch(context, target):
         tmm_ref[0] = wrapped_tmm
         tensor_type.__matmul__ = wrapped_tmm
 
+    register_method_dispatch(tensor_type, "torch.Tensor", tensor_methods)
+
     # 5. Hot top-level torch.* C++ METH_FASTCALL wrappers
     # Note: torch.stack's Python fallback already dispatches __torch_function__.
     for attr_name, builder_name, need_tf in (
@@ -618,8 +623,10 @@ def _install_cpp_fast_dispatch(context, target):
             else:
                 wrapped = builder(orig, tensor_type, param_type, autocast_order)
             setattr(target, attr_name, wrapped)
+            register_dispatch("torch." + attr_name, wrapped, orig)
             if attr_name == "clamp" and hasattr(target, "clip"):
                 setattr(target, "clip", wrapped)
+                register_dispatch("torch.clip", wrapped, orig)
 
     # 6. C++ grad-mode context managers (no_grad / enable_grad / inference_mode)
     make_gm = getattr(core, "_make_fast_grad_mode", None)
@@ -629,8 +636,11 @@ def _install_cpp_fast_dispatch(context, target):
             if callable(orig):
                 fast_gm = make_gm(orig, mode_id)
                 setattr(target, attr_name, fast_gm)
-                if attr_name == "no_grad" and hasattr(target, "autograd"):
-                    target.autograd.no_grad = fast_gm
+                register_dispatch("torch." + attr_name, fast_gm, orig)
+                if attr_name in ("no_grad", "enable_grad") and hasattr(target, "autograd"):
+                    # The autograd installer publishes both aliases again on rebind.
+                    setattr(target.autograd, attr_name, fast_gm)
+                    register_dispatch("torch.autograd." + attr_name, fast_gm, orig)
 
     # 7. Direct C++ METH_FASTCALL Module.__call__ descriptor on torch.nn.Module
     nn_mod = getattr(target, "nn", None)
@@ -642,6 +652,7 @@ def _install_cpp_fast_dispatch(context, target):
         _nn_frontend._SET_MODULE_CALL_BYPASS = set_mc_bypass
         _nn_frontend._sync_module_call_bypass()
         nn_module_cls.__call__ = make_mc(nn_module_cls, _nn_frontend.module_call)
+        register_dispatch("torch.nn.Module.__call__", nn_module_cls.__call__, _nn_frontend.module_call)
 
     # 8. Hot torch.nn.functional C++ METH_FASTCALL wrappers
     F = getattr(nn_mod, "functional", None) if nn_mod is not None else None
@@ -660,6 +671,7 @@ def _install_cpp_fast_dispatch(context, target):
                 swallowed("torch/native_api.py _install_cpp_fast_dispatch", exc)
             F.linear = make_lin(orig_lin, tensor_type, param_type, autocast_order,
                                 cublas_mm, lt_header, lt_source)
+            register_dispatch("torch.nn.functional.linear", F.linear, orig_lin)
             if (getattr(jt.compiler, "has_rocm", False)
                     and hasattr(core, "_bind_rocm_decode_linear")
                     and getattr(nn_mod, "Linear", None) is not None):
@@ -777,11 +789,10 @@ def _install_cpp_fast_dispatch(context, target):
                                         autocast_order, extra)
                     f_ref[0] = wrapped_f
                     setattr(F, fname, wrapped_f)
-                    if (fname == "conv2d"
-                            and getattr(jt.compiler, "has_rocm", False)
-                            and hasattr(core, "_bind_rocm_torch_conv2d_state")):
-                        from .installers.nn import convolution as _torch_conv
-                        core._bind_rocm_torch_conv2d_state(_torch_conv._native_conv2d_state(nn_mod))
+                    register_dispatch("torch.nn.functional." + fname, wrapped_f, orig_f)
+                    if fname in ("conv1d", "conv2d"):
+                        from .installers.nn.convolution import _bind_native_dispatch
+                        _bind_native_dispatch(target, nn_mod, fname, orig_f, wrapped_f, core)
 
 
 __all__ = [*_NATIVE_NAMES, "NativeOperation", "operation", "install"]
