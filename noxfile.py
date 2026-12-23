@@ -25,7 +25,9 @@ REPO_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO_ROOT / "tests"))
 try:
     from _helpers.gate_scope import (  # noqa: E402
+        junit_arguments,
         native_arguments as gate_native_arguments,
+        runnable as gate_runnable,
         smoke_ignore_arguments as gate_smoke_ignores,
         torch_arguments as gate_torch_arguments,
     )
@@ -650,6 +652,8 @@ CPU_GATE_REQUIREMENTS = (
     PYTEST,
     PYTEST_TIMEOUT,
     PYTEST_XDIST,
+    # The sequential reader and header validation tests import this directly.
+    "safetensors==0.8.0",
     SCIPY,
     SETUPTOOLS,
     "tqdm==4.67.1",
@@ -694,7 +698,10 @@ def _xdist(workers, distribution="loadfile"):
     """
     if not workers or workers <= 1:
         return ()
-    return ("-n", str(workers), "--dist", distribution)
+    # A crashed worker already makes this gate fail. With xdist 3.6.1,
+    # rescheduling its completed groups can send empty batches and strand
+    # the surviving workers waiting for their next item.
+    return ("-n", str(workers), "--dist", distribution, "--max-worker-restart=0")
 
 
 def _split_threads(env, workers):
@@ -783,7 +790,6 @@ def _install_compat_source(session, env, runner=None):
             "-m",
             "pip",
             "install",
-            "--no-deps",
             "--no-build-isolation",
             "--config-settings",
             "editable_mode=compat",
@@ -795,7 +801,6 @@ def _install_compat_source(session, env, runner=None):
         "-m",
         "pip",
         "install",
-        "--no-deps",
         "--no-build-isolation",
         "-e",
         str(source / "compat"),
@@ -878,6 +883,14 @@ def _run_pytest_checked(session, argv, env, *, external=False):
         session.error(message)
 
 
+def _runnable_test_argument(arg):
+    """Keep node selectors intact when resolving the jittor.compat package."""
+    if not isinstance(arg, str) or not arg.startswith("compat/tests/"):
+        return arg
+    path, separator, selector = arg.partition("::")
+    return gate_runnable(path) + separator + selector
+
+
 def _run_pytest_once(session, args, env, runner=None, timeout=900):
     """One pytest process for one whole set of paths.
 
@@ -888,6 +901,11 @@ def _run_pytest_once(session, args, env, runner=None, timeout=900):
     """
     python = runner or "python"
     _install_compat_source(session, env, runner)
+    if env.get("JITTOR_TEST_REQUIRE_CUDA") == "1":
+        # CUDA mixes native files and exact compat node IDs. Other sessions
+        # may target separately installed distributions with their own roots.
+        args = tuple(_runnable_test_argument(arg) for arg in args)
+    mode = "torch" if env.get("JITTOR_TORCH_SHIM") == "1" else "native"
     _run_pytest_checked(
         session,
         (
@@ -896,6 +914,7 @@ def _run_pytest_once(session, args, env, runner=None, timeout=900):
             "pytest",
             "-v",
             "--timeout=%d" % timeout,
+            *junit_arguments(args, mode),
             *args,
         ),
         env,
@@ -1263,14 +1282,13 @@ def packaging(session):
         "-m",
         "pip",
         "wheel",
-        "--no-deps",
         "--no-build-isolation",
         "--wheel-dir",
         str(sdist_wheel_dist),
         str(sdists[0]),
         env=env,
     )
-    sdist_wheels = sorted(sdist_wheel_dist.glob("*.whl"))
+    sdist_wheels = sorted(sdist_wheel_dist.glob("jittor-*.whl"))
     if len(sdist_wheels) != 1:
         session.error("expected exactly one sdist-derived wheel, found %d" % len(sdist_wheels))
     wheel_args = tuple(session.posargs)
@@ -1308,7 +1326,6 @@ def packaging(session):
         "-m",
         "pip",
         "install",
-        "--no-deps",
         "--target",
         str(wheel_install),
         str(wheels[0]),
@@ -1330,7 +1347,6 @@ def packaging(session):
         "-m",
         "pip",
         "install",
-        "--no-deps",
         "--upgrade",
         "--target",
         str(wheel_install),
@@ -1342,8 +1358,11 @@ def packaging(session):
         session.run(
             "python",
             "-c",
+            # --target on PYTHONPATH does not run site.py for this directory.
+            "import os, site; site.addsitedir(os.environ['PYTHONPATH']); "
             "import torch, jittor; assert torch is not jittor; "
-            "x = torch.tensor([2.0], requires_grad=True); (x*x).sum().backward(); "
+            "x = torch.tensor([2.0], requires_grad=True); assert isinstance(x, jittor.Var); "
+            "(x*x).sum().backward(); "
             "assert x.grad.item() == 4.0",
             env=selftest_env,
         )
@@ -1594,6 +1613,11 @@ def py313(session):
 #: One CPU probe for both tiers: the gate has to prove it is running the tree it
 #: thinks it is before it reports anything about the tree.
 _CPU_PROBE = (
+    "import os, signal, socket, sys; "
+    "assert signal.getsignal(signal.SIGINT) != signal.SIG_IGN, 'CPU tests require interruptible child processes'; "
+    "assert not sys.platform.startswith('linux') or "
+    "(hasattr(os, 'memfd_create') and hasattr(socket, 'SOCK_SEQPACKET')), "
+    "'Linux CPU gates require memfd_create and SOCK_SEQPACKET for DataLoader process transport'; "
     "import jittor as jt; "
     "assert not jt.compiler.has_cuda; "
     "assert not getattr(jt.compiler, 'has_acl', 0); "
@@ -1604,6 +1628,12 @@ _CPU_PROBE = (
 
 def _cpu_gate_env(session):
     """The environment both CPU tiers run in, and what it refuses to inherit."""
+    # A background shell can pass SIG_IGN through exec to the entire test
+    # tree. Restore normal Python interrupt handling in this launcher only.
+    import signal
+
+    if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
     _root, env = _session_env(session, "cpu")
     # Older Git builds only trust safe.directory from a global or system
     # file. Write one private global file, including no inherited wildcards.
@@ -1734,8 +1764,10 @@ def cpu(session):
     oracle_env = env.copy()
     if real_torch_site:
         oracle_env["REAL_TORCH_SITE"] = real_torch_site
-    elif require_real_torch:
-        session.error("independent PyTorch oracle is required but unavailable")
+    if require_real_torch:
+        # The isolated environment intentionally drops outer test controls.
+        # Require a real oracle only in the process that receives its site.
+        oracle_env["JITTOR_REQUIRE_REAL_TORCH"] = "1"
     _run_pytest(session, CPU_TORCH_ORACLE_TESTS, oracle_env)
 
 
@@ -2549,10 +2581,57 @@ def optional(session):
         _run_pytest(session, native_tests, native_env, runner=python)
 
 
+def _configure_cuda_libraries(env, *, full):
+    # The full CUDA matrix checks cuTT registration even though ordinary
+    # builds default to the built-in transpose. Keep downloads opt-in.
+    if full or os.environ.get("JT_BUILD_USE_CUTT") == "1":
+        env["JT_BUILD_USE_CUTT"] = "1"
+        for name in ("CUTT_PATH", "JT_AUTO_INSTALL_CUTT"):
+            if name in os.environ:
+                env[name] = os.environ[name]
+
+
+def _cuda_torch_cases():
+    """Pin parameter IDs too. A new grid must not silently replace a missing case."""
+    manifest = REPO_ROOT / "tests" / "_helpers" / "cuda_torch_cases.txt"
+    cases = manifest.read_text(encoding="utf-8").splitlines()
+    if len(cases) != 92 or len(set(cases)) != len(cases):
+        raise ValueError("Expected 92 distinct CUDA Torch cases")
+    return tuple("compat/tests/torch/" + case for case in cases)
+
+
+def _check_cuda_torch_results(cases, report):
+    from collections import Counter
+    from xml.etree import ElementTree
+
+    expected = Counter(
+        case.rsplit("/", 1)[-1].replace(".py::", ".").replace("::", ".") for case in cases
+    )
+    passed = Counter()
+    for item in ElementTree.parse(report).iter("testcase"):
+        if any(item.find(tag) is not None for tag in ("error", "failure", "skipped")):
+            raise ValueError("CUDA Torch case did not pass: " + item.attrib["name"])
+        # pytest uses either the root or the compat subproject as its rootdir.
+        owner = item.attrib["classname"].rsplit("tests.torch.", 1)[-1]
+        passed[owner + "." + item.attrib["name"]] += 1
+    if passed != expected:
+        raise ValueError(f"CUDA Torch coverage changed: missing={expected - passed}, extra={passed - expected}")
+
+
+def _run_cuda_torch_cases(session, python, env):
+    cases = _cuda_torch_cases()
+    report = Path(session.create_tmp()) / "cuda-torch.xml"
+    report.unlink(missing_ok=True)
+    scoped = dict(_mode_env(env, cases), JITTOR_TEST_ACCELERATOR_MIN_EXECUTED=str(len(cases)))
+    _run_pytest_once(session, (*cases, f"--junitxml={report}"), scoped, runner=python)
+    _check_cuda_torch_results(cases, report)
+
+
 @nox.session(python=False)
 def cuda(session):
     """Run CUDA gates in a pre-provisioned CUDA 12.2 environment."""
     _root, env = _session_env(session, "cuda")
+    _configure_cuda_libraries(env, full=not session.posargs)
     python = _hardware_python()
     _set_hardware_python_config(session, python, env)
     nvcc = os.environ.get("nvcc_path") or shutil.which("nvcc")
@@ -2597,6 +2676,8 @@ def cuda(session):
     # *both* devices, and the CPU half already uses every core through OpenMP --
     # so four processes on one machine divide the cores they were already using.
     # More workers cannot help; fewer comparisons or more machines could.
+    if not session.posargs:
+        _run_cuda_torch_cases(session, python, env)
     _run_pytest(session, CUDA_TESTS, env, runner=python)
 
 

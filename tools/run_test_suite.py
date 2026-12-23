@@ -47,6 +47,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "tests"))
 from _helpers.child_process import PYTHON, run_python_child, source_python_dir  # noqa: E402
 from _helpers.gate_scope import (  # noqa: E402
+    junit_arguments,
     native_arguments,
     torch_arguments,
 )
@@ -452,6 +453,7 @@ def _run(session, extra, quiet, tier="full", jobs=None, serial_compile=False,
     distribution = "loadgroup" if tier == "smoke" else "loadfile"
     command += _parallel_arguments(jobs, distribution=distribution)
     command += ["-q"] if quiet else []
+    command += junit_arguments(extra, session)
     command += extra
     print("=== {} session ({}) ===".format(session, backend), flush=True)
     warmup_code, warmup_output = _warmup(environment)

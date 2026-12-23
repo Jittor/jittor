@@ -2,6 +2,7 @@
 
 import ast
 import importlib
+import importlib.util
 import os
 import reprlib
 from collections import Counter
@@ -9,6 +10,12 @@ from dataclasses import replace
 from pathlib import Path
 import sys
 import pytest
+
+try:
+    from importlib import metadata as _metadata
+except ImportError:  # Python 3.7 with pytest
+    import importlib_metadata as _metadata
+
 from _helpers.paths import TEST_ROOTS
 from _helpers.process_modes import TORCH_MODE_PATHS as TORCH_MODE_PATHS
 from _helpers.process_modes import NATIVE_MODE_PATHS, is_torch_mode_path
@@ -905,6 +912,10 @@ def pytest_runtest_logreport(report):
     # explain the emptiness away. Measured: an xfail whose message happened to
     # contain the word "dataset" was accepted as "this machine has no dataset".
     if report.when == "call" and (not report.skipped or hasattr(report, "wasxfail")):
+        # Each collected item contributes at most its parent execution.
+        # Nested reports still go to pytest and skip classification below.
+        if isinstance(report, getattr(pytest, "SubtestReport", ())):
+            return
         record["executed"] += 1
         if _is_accelerator_case(report):
             global _ACCELERATOR_EXECUTED
@@ -1006,12 +1017,51 @@ def _accepted_skip_patterns():
     return tuple(pattern for pattern in ENVIRONMENT_SKIP_PATTERNS if pattern not in required)
 
 
+# Optional integrations run in dedicated environments. Only an exact
+# top-level absence is an explanation. A broken installation, a missing
+# transitive dependency or a declared requirement must fail the gate.
+_OPTIONAL_MISSING = {
+    "accelerate is not installed": "accelerate",
+    "optional dependency accelerate is not installed": "accelerate",
+    "optional accelerate dependency is not installed": "accelerate",
+    **{f"could not import '{name}': no module named '{name}'": name
+       for name in ("accelerate", "onnx", "onnxruntime")},
+}
+
+
+def _missing_optional_dependency(reason):
+    text = reason.strip().lower()
+    if text.startswith("skipped: "):
+        text = text[len("skipped: "):]
+    name = _OPTIONAL_MISSING.get(text)
+    if not name:
+        return False
+    requirements = [f"JITTOR_REQUIRE_{name.upper()}"]
+    if name == "onnxruntime":
+        requirements.append("JITTOR_REQUIRE_ONNX")
+    if any(os.getenv(key, "").strip().lower() in ("1", "true", "yes", "on") for key in requirements):
+        return False
+    try:
+        if importlib.util.find_spec(name) is not None:
+            return False
+        _metadata.distribution(name)
+    except _metadata.PackageNotFoundError:
+        return True
+    except (ImportError, ValueError):
+        return False
+    return False
+
+
+def _matches_environment(reason, patterns):
+    return any(pattern in reason for pattern in patterns) or _missing_optional_dependency(reason)
+
+
 def _environment_explains(reasons):
     """Whether every skip in a file blamed something this machine lacks."""
     patterns = _accepted_skip_patterns()
     if not reasons or not patterns:
         return False
-    return all(any(pattern in reason for pattern in patterns) for reason in reasons)
+    return all(_matches_environment(reason, patterns) for reason in reasons)
 
 
 #: ``(nodeid, reason)`` for skips that a real-PyTorch session must not have.
@@ -1200,10 +1250,9 @@ def _skip_reason_buckets():
 def classify_skip_reason_bucket(reason):
     """Classify a skip reason using fixed, overlap-safe priority.
 
-    The named buckets come first, then the *same* list that decides whether a
-    skip is explained (``gate_scope.ENVIRONMENT_SKIP_PATTERNS``, with its
-    ``JITTOR_REQUIRE_REAL_TORCH`` withdrawal applied) answers "environment".
-    Keeping one list is the point: while the bucket table was its own list, a
+    The named buckets come first, then the same rules that decide whether
+    a skip is explained (including actual optional package availability).
+    Keeping the two decisions together matters: while the bucket table was its own list, a
     reason could be explained and still counted as ``other``, and ``other > 0``
     fails a run outright -- measured on a CPU-only session where every test
     passed and the selection still exited non-zero, over "tensordict is not
@@ -1215,7 +1264,7 @@ def classify_skip_reason_bucket(reason):
     for bucket in _SKIP_BUCKET_ORDER[:-1]:
         if any(pattern in text for pattern in _SKIP_BUCKET_PATTERNS.get(bucket, ())):
             return bucket
-    if any(pattern in text for pattern in _accepted_skip_patterns()):
+    if _matches_environment(text, _accepted_skip_patterns()):
         return "environment"
     return "other"
 
@@ -1281,6 +1330,13 @@ def _report_reference_caches(terminalreporter):
         terminalreporter.write_line(cache.summary())
 
 
+def _report_execution_failure(session, message):
+    manager = getattr(session.config, "pluginmanager", None)
+    reporter = manager.getplugin("terminalreporter") if manager is not None else None
+    if reporter is not None:
+        reporter.write_line("Execution gate failed: " + message)
+
+
 def pytest_sessionfinish(session, exitstatus):
     """Fail a gate that proved nothing, in either of the two ways it can.
 
@@ -1294,15 +1350,11 @@ def pytest_sessionfinish(session, exitstatus):
     required_accelerator = _required_accelerator_executions()
     if required_accelerator and _ACCELERATOR_EXECUTED < required_accelerator:
         session.exitstatus = 1
-        terminalreporter = getattr(session.config, "pluginmanager", None)
-        reporter = (
-            terminalreporter.getplugin("terminalreporter") if terminalreporter is not None else None
+        _report_execution_failure(
+            session,
+            "accelerator cases counted %d, minimum %d"
+            % (_ACCELERATOR_EXECUTED, required_accelerator),
         )
-        if reporter is not None:
-            reporter.write_line(
-                "CUDA gate executed %d accelerator cases; requires at least %d"
-                % (_ACCELERATOR_EXECUTED, required_accelerator)
-            )
     if _MISSING_REAL_TORCH:
         # Not gated on JITTOR_TEST_REQUIRE_EXECUTION: a session that declared it
         # has real PyTorch and then skipped for want of it is misconfigured
@@ -1324,6 +1376,11 @@ def pytest_sessionfinish(session, exitstatus):
     unexplained += [path for path in _files_that_collected_nothing() if path not in exemptions]
     if unexplained or _other_skip_count() > 0:
         session.exitstatus = 1
+        other = _other_skip_count()
+        for path in sorted(set(unexplained)):
+            _report_execution_failure(session, "no tests ran in %s" % path)
+        if other > 0:
+            _report_execution_failure(session, "unclassified skips: %d" % other)
 
 
 _XDIST_COLLECTED_FILES_KEY = "jittor_collected_files"

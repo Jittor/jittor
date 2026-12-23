@@ -252,3 +252,50 @@ def test_rocm_fixture_never_skips_a_failed_or_unprobed_backend(monkeypatch, stat
     expected = pytest.skip.Exception if state == "disabled" else pytest.UsageError
     with pytest.raises(expected, match=state):
         next(policy.rocm_backend.__wrapped__(request))
+
+
+def test_cuda_torch_gate_requires_every_parameter_once(monkeypatch, tmp_path):
+    from xml.etree import ElementTree
+    from _helpers.nox_probe import _load_noxfile
+
+    module = _load_noxfile(monkeypatch, tmp_path)
+    cases = module["_cuda_torch_cases"]()
+    check = module["_check_cuda_torch_results"]
+    assert len(cases) == len(set(cases)) == 92
+    assert module["_mode_env"]({}, cases)["JITTOR_TORCH_SHIM"] == "1"
+    assert all((REPO_ROOT / case.split("::", 1)[0]).is_file() for case in cases)
+    # The pinned cases and mixed CUDA session share this invocation path.
+    # pytest 9 imports an unqualified compat root as a top-level package.
+    from _helpers.nox_probe import _FakeSession
+
+    harness = _FakeSession(tmp_path, "/usr/bin/python3-config")
+    tf32 = "compat/tests/torch/test_torch_compat_cuda_tf32.py"
+    native = "tests/ops/test_ops.py"
+    args = (*cases, tf32, native, "--junitxml=cases.xml")
+    env = module["_mode_env"]({"JITTOR_TEST_REQUIRE_CUDA": "1"}, args)
+    module["_run_pytest_once"](harness, args, env)
+    command, options = harness.calls[-1]
+    prefix = "python/jittor/" if (REPO_ROOT / "python/jittor" / tf32).is_file() else ""
+    expected = tuple(prefix + item for item in (*cases, tf32))
+    assert command[-len(args):] == (*expected, native, "--junitxml=cases.xml")
+    assert options["env"]["JITTOR_TORCH_SHIM"] == "1"
+    module["_run_pytest_once"](harness, (tf32,), module["_mode_env"]({}, (tf32,)))
+    assert harness.calls[-1][0][-1] == tf32
+
+    report = tmp_path / "report.xml"
+    suite = ElementTree.Element("testsuite")
+    for case in cases:
+        path, *owners, name = case.split("::")
+        cls = ".".join(["tests.torch", Path(path).stem, *owners])
+        ElementTree.SubElement(suite, "testcase", classname=cls, name=name)
+    ElementTree.ElementTree(suite).write(report)
+    check(cases, report)
+    ElementTree.SubElement(suite[1], "skipped")
+    ElementTree.ElementTree(suite).write(report)
+    with pytest.raises(ValueError, match="did not pass"):
+        check(cases, report)
+    suite.remove(suite[1])
+    suite.append(suite[-1])
+    ElementTree.ElementTree(suite).write(report)
+    with pytest.raises(ValueError, match="coverage changed"):
+        check(cases, report)
