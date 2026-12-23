@@ -418,11 +418,31 @@ def _supported(query, key, scale, causal, training, bias=None, layout=0):
     return answer
 
 
+def _byte_offset(tensor):
+    dtype = _jittor_dtype_name(tensor.dtype)
+    itemsize = 2 if dtype in ("float16", "bfloat16") else (4 if dtype in ("float32", "int32") else 8)
+    return int(tensor._storage_offset()) * itemsize
+
+
+def _align16_contiguous(tensor):
+    """Return a 16-byte aligned contiguous view or a fresh zero-offset copy."""
+    if not tensor._storage_is_contiguous():
+        return tensor.contiguous()
+    if (_byte_offset(tensor) & 15) != 0:
+        return jt.core.ops.copy(tensor)
+    return tensor
+
+
 def _forward(query, key, value, scale, causal, training, bias=None, layout=0):
     dtype = _DTYPES[_jittor_dtype_name(query.dtype)]
     bias_b, bias_h = _bias_dims(bias)
     packed_qkv = bool(layout & _PACKED_QKV)
     packed_kv = bool(layout & _PACKED_KV)
+    query = _align16_contiguous(query)
+    if not packed_qkv:
+        key = _align16_contiguous(key)
+        if not packed_kv:
+            value = _align16_contiguous(value)
     b, h, sq, d = _logical(query, layout & _Q)
     out_shape = (b, h, sq, d) if layout & _DENSE_OUTPUT else (
         (b, sq, h, d) if packed_qkv else query.shape)
@@ -507,6 +527,12 @@ def _forward_source(dtype, layout, scale, causal, training, has_bias, bias_b, bi
 
 
 def _backward(query, key, value, out, grad_out, stats, scale, causal, layout=0, bias=None):
+    query = _align16_contiguous(query)
+    key = _align16_contiguous(key)
+    value = _align16_contiguous(value)
+    out = _align16_contiguous(out)
+    grad_out = _align16_contiguous(grad_out)
+    stats = _align16_contiguous(stats)
     dtype = _DTYPES[_jittor_dtype_name(query.dtype)]
     dims = _dims(layout)
     bias_b, bias_h = _bias_dims(bias)
@@ -1343,7 +1369,10 @@ def _fa2_packed_bwd_supported(qkv, bias):
 
 
 @functools.lru_cache(maxsize=64)
-def _fa2_packed_bwd_source(scale, causal, head_dim):
+def _fa2_packed_bwd_source(scale, causal, head_dim, do_seq=True):
+    do_strides = ("int64_t do_ss = (int64_t)H * D_VAL, do_sh = D_VAL, do_sb = (int64_t)S * do_ss;"
+                  if do_seq else
+                  "int64_t do_ss = D_VAL, do_sh = (int64_t)S * D_VAL, do_sb = (int64_t)H * do_sh;")
     return f"""
 int B = (int)in0->shape[0];
 int S = (int)in0->shape[1];
@@ -1357,6 +1386,7 @@ int64_t qkv_sh = (int64_t)D_VAL;
 int64_t o_ss = (int64_t)H * D_VAL;
 int64_t o_sb = (int64_t)S * o_ss;
 int64_t o_sh = (int64_t)D_VAL;
+{do_strides}
 const in0_type* Q = in0_p;
 const in0_type* K = in0_p + (int64_t)H * D_VAL;
 const in0_type* V = in0_p + (int64_t)2 * H * D_VAL;
@@ -1368,7 +1398,7 @@ int pre_blocks = (total_rows + 31) / 32;
 if (pre_blocks > 0) {{
     jt_fa2_bwd_preprocess<in0_type><<<pre_blocks, 256>>>(
         in1_p, in2_p, out1_p, B, H, S, D_VAL,
-        o_sb, o_sh, o_ss, o_sb, o_sh, o_ss);
+        o_sb, o_sh, o_ss, do_sb, do_sh, do_ss);
     int tiles = (S + 63) / 64;
     dim3 grid(B * H, tiles);
     size_t smem_dq = (size_t)(4 * 64 * D_VAL * sizeof(in0_type));
@@ -1379,7 +1409,7 @@ if (pre_blocks > 0) {{
         qkv_sb, qkv_sh, qkv_ss,
         qkv_sb, qkv_sh, qkv_ss,
         qkv_sb, qkv_sh, qkv_ss,
-        o_sb, o_sh, o_ss,
+        do_sb, do_sh, do_ss,
         qkv_sb, qkv_sh, qkv_ss,
         qkv_sb, qkv_sh, qkv_ss,
         scale_val);
@@ -1389,7 +1419,7 @@ if (pre_blocks > 0) {{
         qkv_sb, qkv_sh, qkv_ss,
         qkv_sb, qkv_sh, qkv_ss,
         qkv_sb, qkv_sh, qkv_ss,
-        o_sb, o_sh, o_ss,
+        do_sb, do_sh, do_ss,
         qkv_sb, qkv_sh, qkv_ss,
         scale_val);
 }}
@@ -1397,16 +1427,29 @@ CHECK(0 == cudaGetLastError());
 """
 
 
+def _unwrap_fa2_grad_out(grad_out, default_seq):
+    do_seq = bool(default_seq)
+    if not grad_out._storage_is_contiguous():
+        unwrapped, is_perm = _physical(grad_out, allow_pending=False)
+        if (is_perm and unwrapped._storage_is_contiguous()
+                and (_byte_offset(unwrapped) & 15) == 0):
+            return unwrapped, not do_seq
+        return _align16_contiguous(grad_out), do_seq
+    return _align16_contiguous(grad_out), do_seq
+
+
 def _fa2_packed_backward(qkv, out, grad_out, stats, scale, causal):
     b, s, _, h, d = (int(x) for x in qkv.shape)
-    if not grad_out._storage_is_contiguous():
-        grad_out = grad_out.contiguous()
+    qkv = _align16_contiguous(qkv)
+    out = _align16_contiguous(out)
+    stats = _align16_contiguous(stats)
+    grad_out, do_seq = _unwrap_fa2_grad_out(grad_out, True)
     dqkv, _ = jt.code(
         [qkv.shape, (b, h, s)],
         [qkv.dtype, "float32"],
         [qkv, out, grad_out, stats],
         cuda_header=_FA2_BWD_HEADER,
-        cuda_src=_fa2_packed_bwd_source(scale, bool(causal), d),
+        cuda_src=_fa2_packed_bwd_source(scale, bool(causal), d, do_seq=do_seq),
     )
     return dqkv
 
@@ -1433,10 +1476,11 @@ def _fa2_unpacked_bwd_supported(query, key, value, bias, layout):
 
 
 @functools.lru_cache(maxsize=64)
-def _fa2_unpacked_bwd_source(scale, causal, layout, head_dim):
+def _fa2_unpacked_bwd_source(scale, causal, layout, head_dim, do_seq=None):
     q_seq = bool(layout & _Q)
     k_seq = bool(layout & _K)
     v_seq = bool(layout & _V)
+    eff_do_seq = q_seq if do_seq is None else bool(do_seq)
     q_s = "in0->shape[1]" if q_seq else "in0->shape[2]"
     q_h = "in0->shape[2]" if q_seq else "in0->shape[1]"
     k_s = "in1->shape[1]" if k_seq else "in1->shape[2]"
@@ -1450,6 +1494,9 @@ def _fa2_unpacked_bwd_source(scale, causal, layout, head_dim):
     v_strides = ("int64_t v_ss = (int64_t)Hkv * D_VAL, v_sh = D_VAL, v_sb = (int64_t)Skv * v_ss;"
                  if v_seq else
                  "int64_t v_ss = D_VAL, v_sh = (int64_t)Skv * D_VAL, v_sb = (int64_t)Hkv * v_sh;")
+    do_strides = ("int64_t do_ss = (int64_t)Hq * D_VAL, do_sh = D_VAL, do_sb = (int64_t)Sq * do_ss;"
+                  if eff_do_seq else
+                  "int64_t do_ss = D_VAL, do_sh = (int64_t)Sq * D_VAL, do_sb = (int64_t)Hq * do_sh;")
     return f"""
 int B = (int)in0->shape[0];
 int Sq = (int){q_s};
@@ -1462,12 +1509,13 @@ float scale_val = {float(scale)!r}f;
 {q_strides}
 {k_strides}
 {v_strides}
+{do_strides}
 int total_rows = B * Hq * Sq;
 int pre_blocks = (total_rows + 31) / 32;
 if (pre_blocks > 0) {{
     jt_fa2_bwd_preprocess<in0_type><<<pre_blocks, 256>>>(
         in3_p, in4_p, out3_p, B, Hq, Sq, D_VAL,
-        q_sb, q_sh, q_ss, q_sb, q_sh, q_ss);
+        q_sb, q_sh, q_ss, do_sb, do_sh, do_ss);
     int m_tiles = (Sq + 63) / 64;
     int n_tiles = (Skv + 63) / 64;
     size_t smem_dq = (size_t)(4 * 64 * D_VAL * sizeof(in0_type));
@@ -1478,7 +1526,7 @@ if (pre_blocks > 0) {{
         q_sb, q_sh, q_ss,
         k_sb, k_sh, k_ss,
         v_sb, v_sh, v_ss,
-        q_sb, q_sh, q_ss,
+        do_sb, do_sh, do_ss,
         k_sb, k_sh, k_ss,
         v_sb, v_sh, v_ss,
         scale_val);
@@ -1488,7 +1536,7 @@ if (pre_blocks > 0) {{
         q_sb, q_sh, q_ss,
         k_sb, k_sh, k_ss,
         v_sb, v_sh, v_ss,
-        q_sb, q_sh, q_ss,
+        do_sb, do_sh, do_ss,
         q_sb, q_sh, q_ss,
         scale_val);
 }}
@@ -1498,14 +1546,18 @@ CHECK(0 == cudaGetLastError());
 
 def _fa2_unpacked_backward(query, key, value, out, grad_out, stats, scale, causal, layout):
     b, hq, sq, d = _logical(query, layout & _Q)
-    if not grad_out._storage_is_contiguous():
-        grad_out = grad_out.contiguous()
+    query = _align16_contiguous(query)
+    key = _align16_contiguous(key)
+    value = _align16_contiguous(value)
+    out = _align16_contiguous(out)
+    stats = _align16_contiguous(stats)
+    grad_out, do_seq = _unwrap_fa2_grad_out(grad_out, bool(layout & _Q))
     dq, dk, dv, _ = jt.code(
         [query.shape, key.shape, value.shape, (b, hq, sq)],
         [query.dtype, key.dtype, value.dtype, "float32"],
         [query, key, value, out, grad_out, stats],
         cuda_header=_FA2_BWD_HEADER,
-        cuda_src=_fa2_unpacked_bwd_source(scale, bool(causal), int(layout), d),
+        cuda_src=_fa2_unpacked_bwd_source(scale, bool(causal), int(layout), d, do_seq=do_seq),
     )
     return dq, dk, dv
 
@@ -1522,6 +1574,7 @@ class _CudnnAttention(jt.Function):
     def execute(self, query, key, value, bias, scale, causal, layout):
         self.scale, self.causal, self.layout = scale, causal, layout
         if layout & _PACKED_QKV:
+            query = _align16_contiguous(query)
             if (_fa2_packed_bwd_supported(query, bias)
                     and _supported(query, query, scale, causal, True, bias, _PACKED_QKV)):
                 out, stats = _forward(query, query, query, scale, causal, True, bias, _PACKED_QKV)
@@ -1538,6 +1591,9 @@ class _CudnnAttention(jt.Function):
             out, stats = _forward(q, k, v, scale, causal, True, bias, inner_layout)
             self.saved = (q, k, v, out, stats, bias, query.shape, query.dtype, False)
             return out
+        query = _align16_contiguous(query)
+        key = _align16_contiguous(key)
+        value = _align16_contiguous(value)
         out, stats = _forward(query, key, value, scale, causal, True, bias, layout)
         self.saved = (query, key, value, out, stats, bias, None, None, False)
         return out
@@ -2031,14 +2087,6 @@ def _validate_varlen_inputs(query, key, value, batch, max_sq, max_skv, scale,
             if tuple(int(x) for x in tensor.shape) != expected_shape:
                 return _fail(f"cuDNN varlen SDPA requires {name}.shape == {expected_shape}, got {tuple(tensor.shape)}")
     return (dtype_name, batch, h, hk, max_sq, max_skv, d, scale_f)
-
-
-def _align16_contiguous(tensor):
-    """Return a 16-byte aligned contiguous view/copy for 2-byte FP16/BF16 tensors."""
-    if (not tensor._storage_is_contiguous()
-            or ((int(tensor._storage_offset()) * 2) & 15) != 0):
-        return tensor.clone()
-    return tensor
 
 
 def varlen_supported(query, key, batch, max_sq, max_skv, scale, causal=True, value=None):

@@ -1268,7 +1268,9 @@ static FastStridedLayout coalesce_1tensor_outer(
         if (sz <= 1) continue;
         if (layout.ndim > 0) {
             int prev = layout.ndim - 1;
-            if (layout.stride[prev] == st * sz) {
+            bool st_ok = (st == 0) || (st <= INT64_MAX / sz);
+            bool sh_ok = (layout.shape[prev] <= INT64_MAX / sz);
+            if (st_ok && sh_ok && layout.stride[prev] == st * sz) {
                 layout.shape[prev] *= sz;
                 layout.stride[prev] = st;
                 continue;

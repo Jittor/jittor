@@ -507,7 +507,7 @@ __global__ void k_sdpa_decode_d128(
     const void* __restrict__ v,
     const void* __restrict__ mask,
     void* __restrict__ out,
-    int64_t Hq, int64_t group_size, int64_t S,
+    int64_t total_bh, int64_t Hq, int64_t group_size, int64_t S,
     int64_t q_sb, int64_t q_sh,
     int64_t k_sb, int64_t k_sh, int64_t k_ss,
     int64_t v_sb, int64_t v_sh, int64_t v_ss,
@@ -515,94 +515,97 @@ __global__ void k_sdpa_decode_d128(
     float scale
 ) {
     constexpr int NUM_WARPS = 8;
-    const int b = blockIdx.y;
-    const int hq = blockIdx.x;
-    const int hkv = hq / group_size;
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int d_off = lane * 4;
-
-    const int64_t q_base = b * q_sb + hq * q_sh + d_off;
-    float q0, q1, q2, q3;
-    sdpa_load4<DTYPE_ID>(q, q_base, q0, q1, q2, q3);
-    q0 *= scale; q1 *= scale; q2 *= scale; q3 *= scale;
-
-    const int64_t k_head = b * k_sb + hkv * k_sh + d_off;
-    const int64_t v_head = b * v_sb + hkv * v_sh + d_off;
-    const int64_t m_head = b * m_sb + hq * m_sh;
-
-    float m_w = -CUDART_INF_F;
-    float l_w = 0.0f;
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-
-    for (int64_t s = warp_id; s < S; s += NUM_WARPS) {
-        float mv = 0.0f;
-        if constexpr (MASK_KIND >= 0) {
-            mv = sdpa_load_mask<MASK_KIND>(mask, m_head + s * m_ss);
-            if (::isinf(mv) && mv < 0.0f) continue;
-        }
-        float k0, k1, k2, k3;
-        float v0, v1, v2, v3;
-        sdpa_load4<DTYPE_ID>(k, k_head + s * k_ss, k0, k1, k2, k3);
-        sdpa_load4<DTYPE_ID>(v, v_head + s * v_ss, v0, v1, v2, v3);
-        float dot = ::fmaf(q0, k0, ::fmaf(q1, k1, ::fmaf(q2, k2, q3 * k3)));
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            dot += __shfl_xor_sync(0xffffffffU, dot, off);
-        }
-        if constexpr (MASK_KIND >= 0) {
-            dot += mv;
-        }
-        float m_new = ::fmaxf(m_w, dot);
-        float alpha = (m_w == -CUDART_INF_F) ? 0.0f : sdpa_expf<DTYPE_ID>(m_w - m_new);
-        float p = (dot == -CUDART_INF_F) ? 0.0f : sdpa_expf<DTYPE_ID>(dot - m_new);
-        a0 = ::fmaf(a0, alpha, p * v0);
-        a1 = ::fmaf(a1, alpha, p * v1);
-        a2 = ::fmaf(a2, alpha, p * v2);
-        a3 = ::fmaf(a3, alpha, p * v3);
-        l_w = ::fmaf(l_w, alpha, p);
-        m_w = m_new;
-    }
-
     __shared__ float sm_m[NUM_WARPS];
     __shared__ float sm_l[NUM_WARPS];
     __shared__ float sm_acc[NUM_WARPS * 128];
 
-    if (lane == 0) {
-        sm_m[warp_id] = m_w;
-        sm_l[warp_id] = l_w;
-    }
-    float* sw = sm_acc + warp_id * 128 + d_off;
-    sw[0] = a0; sw[1] = a1; sw[2] = a2; sw[3] = a3;
-    __syncthreads();
+    for (int64_t bh_idx = static_cast<int64_t>(blockIdx.x); bh_idx < total_bh; bh_idx += gridDim.x) {
+        const int64_t b = bh_idx / Hq;
+        const int64_t hq = bh_idx - b * Hq;
+        const int64_t hkv = hq / group_size;
 
-    if (warp_id == 0) {
-        float m_max = -CUDART_INF_F;
-        #pragma unroll
-        for (int w = 0; w < NUM_WARPS; ++w) {
-            m_max = ::fmaxf(m_max, sm_m[w]);
+        const int64_t q_base = b * q_sb + hq * q_sh + d_off;
+        float q0, q1, q2, q3;
+        sdpa_load4<DTYPE_ID>(q, q_base, q0, q1, q2, q3);
+        q0 *= scale; q1 *= scale; q2 *= scale; q3 *= scale;
+
+        const int64_t k_head = b * k_sb + hkv * k_sh + d_off;
+        const int64_t v_head = b * v_sb + hkv * v_sh + d_off;
+        const int64_t m_head = b * m_sb + hq * m_sh;
+
+        float m_w = -CUDART_INF_F;
+        float l_w = 0.0f;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+        for (int64_t s = warp_id; s < S; s += NUM_WARPS) {
+            float mv = 0.0f;
+            if constexpr (MASK_KIND >= 0) {
+                mv = sdpa_load_mask<MASK_KIND>(mask, m_head + s * m_ss);
+                if (::isinf(mv) && mv < 0.0f) continue;
+            }
+            float k0, k1, k2, k3;
+            float v0, v1, v2, v3;
+            sdpa_load4<DTYPE_ID>(k, k_head + s * k_ss, k0, k1, k2, k3);
+            sdpa_load4<DTYPE_ID>(v, v_head + s * v_ss, v0, v1, v2, v3);
+            float dot = ::fmaf(q0, k0, ::fmaf(q1, k1, ::fmaf(q2, k2, q3 * k3)));
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                dot += __shfl_xor_sync(0xffffffffU, dot, off);
+            }
+            if constexpr (MASK_KIND >= 0) {
+                dot += mv;
+            }
+            float m_new = ::fmaxf(m_w, dot);
+            float alpha = (m_w == -CUDART_INF_F) ? 0.0f : sdpa_expf<DTYPE_ID>(m_w - m_new);
+            float p = (dot == -CUDART_INF_F) ? 0.0f : sdpa_expf<DTYPE_ID>(dot - m_new);
+            a0 = ::fmaf(a0, alpha, p * v0);
+            a1 = ::fmaf(a1, alpha, p * v1);
+            a2 = ::fmaf(a2, alpha, p * v2);
+            a3 = ::fmaf(a3, alpha, p * v3);
+            l_w = ::fmaf(l_w, alpha, p);
+            m_w = m_new;
         }
-        float l_sum = 0.0f;
-        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
-        #pragma unroll
-        for (int w = 0; w < NUM_WARPS; ++w) {
-            float mw = sm_m[w];
-            if (mw == -CUDART_INF_F) continue;
-            float sc = sdpa_expf<DTYPE_ID>(mw - m_max);
-            l_sum += sm_l[w] * sc;
-            const float* rw = sm_acc + w * 128 + d_off;
-            o0 = ::fmaf(rw[0], sc, o0);
-            o1 = ::fmaf(rw[1], sc, o1);
-            o2 = ::fmaf(rw[2], sc, o2);
-            o3 = ::fmaf(rw[3], sc, o3);
+
+        if (lane == 0) {
+            sm_m[warp_id] = m_w;
+            sm_l[warp_id] = l_w;
         }
-        float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-        const int64_t out_base = (static_cast<int64_t>(b) * Hq + hq) * 128 + d_off;
-        sdpa_store4<DTYPE_ID>(out, out_base, o0 * inv_l, o1 * inv_l, o2 * inv_l, o3 * inv_l);
+        float* sw = sm_acc + warp_id * 128 + d_off;
+        sw[0] = a0; sw[1] = a1; sw[2] = a2; sw[3] = a3;
+        __syncthreads();
+
+        if (warp_id == 0) {
+            float m_max = -CUDART_INF_F;
+            #pragma unroll
+            for (int w = 0; w < NUM_WARPS; ++w) {
+                m_max = ::fmaxf(m_max, sm_m[w]);
+            }
+            float l_sum = 0.0f;
+            float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < NUM_WARPS; ++w) {
+                float mw = sm_m[w];
+                if (mw == -CUDART_INF_F) continue;
+                float sc = sdpa_expf<DTYPE_ID>(mw - m_max);
+                l_sum += sm_l[w] * sc;
+                const float* rw = sm_acc + w * 128 + d_off;
+                o0 = ::fmaf(rw[0], sc, o0);
+                o1 = ::fmaf(rw[1], sc, o1);
+                o2 = ::fmaf(rw[2], sc, o2);
+                o3 = ::fmaf(rw[3], sc, o3);
+            }
+            float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+            const int64_t out_base = bh_idx * 128 + d_off;
+            sdpa_store4<DTYPE_ID>(out, out_base, o0 * inv_l, o1 * inv_l, o2 * inv_l, o3 * inv_l);
+        }
+        __syncthreads();
     }
 }
 
-// FlashDecoding Stage 1: grid = (Hq, num_splits, B), block = 128 (4 warps).
+// FlashDecoding Stage 1: grid = (B * Hq, num_splits), block = 128 (4 warps).
 // Saturates wide GPUs when B*Hq is small (e.g. 16 heads on a 128-SM GPU).
 template <int DTYPE_ID, int MASK_KIND>
 __global__ void k_sdpa_decode_d128_split(
@@ -619,10 +622,11 @@ __global__ void k_sdpa_decode_d128_split(
     float scale
 ) {
     constexpr int NUM_WARPS = 4;
-    const int hq = blockIdx.x;
+    const int64_t bh_idx = static_cast<int64_t>(blockIdx.x);
     const int sp = blockIdx.y;
-    const int b = blockIdx.z;
-    const int hkv = hq / group_size;
+    const int64_t b = bh_idx / Hq;
+    const int64_t hq = bh_idx - b * Hq;
+    const int64_t hkv = hq / group_size;
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int d_off = lane * 4;
@@ -727,43 +731,43 @@ __global__ void k_sdpa_decode_d128_split(
     }
 }
 
-// FlashDecoding Stage 2: grid = (Hq, B), block = 32 (1 warp per head).
+// FlashDecoding Stage 2: grid = (B * Hq), block = 32 (1 warp per head).
 template <int DTYPE_ID>
 __global__ void k_sdpa_decode_d128_combine(
     const float* __restrict__ scratch,
     void* __restrict__ out,
-    int64_t Hq, int num_splits
+    int64_t total_bh, int num_splits
 ) {
-    const int hq = blockIdx.x;
-    const int b = blockIdx.y;
     const int lane = threadIdx.x;
     const int d_off = lane * 4;
-    const int64_t base_slot = (static_cast<int64_t>(b) * Hq + hq) * num_splits;
+    for (int64_t bh_idx = static_cast<int64_t>(blockIdx.x); bh_idx < total_bh; bh_idx += gridDim.x) {
+        const int64_t base_slot = bh_idx * num_splits;
 
-    float m_max = -CUDART_INF_F;
-    for (int sp = 0; sp < num_splits; ++sp) {
-        float mp = scratch[(base_slot + sp) * 130];
-        m_max = ::fmaxf(m_max, mp);
-    }
-    float l_sum = 0.0f;
-    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
-    if (m_max != -CUDART_INF_F) {
+        float m_max = -CUDART_INF_F;
         for (int sp = 0; sp < num_splits; ++sp) {
-            const float* src = scratch + (base_slot + sp) * 130;
-            float mp = src[0];
-            if (mp == -CUDART_INF_F) continue;
-            float sc = sdpa_expf<DTYPE_ID>(mp - m_max);
-            l_sum += src[1] * sc;
-            const float* op = src + 2 + d_off;
-            o0 = ::fmaf(op[0], sc, o0);
-            o1 = ::fmaf(op[1], sc, o1);
-            o2 = ::fmaf(op[2], sc, o2);
-            o3 = ::fmaf(op[3], sc, o3);
+            float mp = scratch[(base_slot + sp) * 130];
+            m_max = ::fmaxf(m_max, mp);
         }
+        float l_sum = 0.0f;
+        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+        if (m_max != -CUDART_INF_F) {
+            for (int sp = 0; sp < num_splits; ++sp) {
+                const float* src = scratch + (base_slot + sp) * 130;
+                float mp = src[0];
+                if (mp == -CUDART_INF_F) continue;
+                float sc = sdpa_expf<DTYPE_ID>(mp - m_max);
+                l_sum += src[1] * sc;
+                const float* op = src + 2 + d_off;
+                o0 = ::fmaf(op[0], sc, o0);
+                o1 = ::fmaf(op[1], sc, o1);
+                o2 = ::fmaf(op[2], sc, o2);
+                o3 = ::fmaf(op[3], sc, o3);
+            }
+        }
+        float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+        const int64_t out_base = bh_idx * 128 + d_off;
+        sdpa_store4<DTYPE_ID>(out, out_base, o0 * inv_l, o1 * inv_l, o2 * inv_l, o3 * inv_l);
     }
-    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-    const int64_t out_base = (static_cast<int64_t>(b) * Hq + hq) * 128 + d_off;
-    sdpa_store4<DTYPE_ID>(out, out_base, o0 * inv_l, o1 * inv_l, o2 * inv_l, o3 * inv_l);
 }
 
 template <int DTYPE_ID, int MASK_KIND>
@@ -773,7 +777,7 @@ __global__ void k_sdpa_decode_gen(
     const void* __restrict__ v,
     const void* __restrict__ mask,
     void* __restrict__ out,
-    int64_t Hq, int64_t group_size, int64_t S, int64_t D,
+    int64_t total_bh, int64_t Hq, int64_t group_size, int64_t S, int64_t D,
     int64_t q_sb, int64_t q_sh,
     int64_t k_sb, int64_t k_sh, int64_t k_ss,
     int64_t v_sb, int64_t v_sh, int64_t v_ss,
@@ -781,111 +785,114 @@ __global__ void k_sdpa_decode_gen(
     float scale
 ) {
     constexpr int NUM_WARPS = 8;
-    const int b = blockIdx.y;
-    const int hq = blockIdx.x;
-    const int hkv = hq / group_size;
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-
-    const int64_t q_head = b * q_sb + hq * q_sh;
-    const int64_t k_head = b * k_sb + hkv * k_sh;
-    const int64_t v_head = b * v_sb + hkv * v_sh;
-    const int64_t m_head = b * m_sb + hq * m_sh;
-
-    float q_reg[8];
-    float a_reg[8];
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        int d = lane + i * 32;
-        q_reg[i] = (d < D) ? (sdpa_load<DTYPE_ID>(q, q_head + d) * scale) : 0.0f;
-        a_reg[i] = 0.0f;
-    }
-
-    float m_w = -CUDART_INF_F;
-    float l_w = 0.0f;
-
-    for (int64_t s = warp_id; s < S; s += NUM_WARPS) {
-        float mv = 0.0f;
-        if constexpr (MASK_KIND >= 0) {
-            mv = sdpa_load_mask<MASK_KIND>(mask, m_head + s * m_ss);
-            if (::isinf(mv) && mv < 0.0f) continue;
-        }
-        float dot = 0.0f;
-        const int64_t ks = k_head + s * k_ss;
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            int d = lane + i * 32;
-            if (d < D) {
-                dot = ::fmaf(q_reg[i], sdpa_load<DTYPE_ID>(k, ks + d), dot);
-            }
-        }
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            dot += __shfl_xor_sync(0xffffffffU, dot, off);
-        }
-        if constexpr (MASK_KIND >= 0) {
-            dot += mv;
-        }
-        float m_new = ::fmaxf(m_w, dot);
-        float alpha = (m_w == -CUDART_INF_F) ? 0.0f : ::expf(m_w - m_new);
-        float p = (dot == -CUDART_INF_F) ? 0.0f : ::expf(dot - m_new);
-        const int64_t vs = v_head + s * v_ss;
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            int d = lane + i * 32;
-            if (d < D) {
-                a_reg[i] = ::fmaf(a_reg[i], alpha, p * sdpa_load<DTYPE_ID>(v, vs + d));
-            }
-        }
-        l_w = ::fmaf(l_w, alpha, p);
-        m_w = m_new;
-    }
-
     __shared__ float sm_m[NUM_WARPS];
     __shared__ float sm_l[NUM_WARPS];
     __shared__ float sm_acc[NUM_WARPS * 256];
 
-    if (lane == 0) {
-        sm_m[warp_id] = m_w;
-        sm_l[warp_id] = l_w;
-    }
-    float* sw = sm_acc + warp_id * 256;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        int d = lane + i * 32;
-        if (d < D) sw[d] = a_reg[i];
-    }
-    __syncthreads();
+    for (int64_t bh_idx = static_cast<int64_t>(blockIdx.x); bh_idx < total_bh; bh_idx += gridDim.x) {
+        const int64_t b = bh_idx / Hq;
+        const int64_t hq = bh_idx - b * Hq;
+        const int64_t hkv = hq / group_size;
 
-    if (warp_id == 0) {
-        float m_max = -CUDART_INF_F;
-        #pragma unroll
-        for (int w = 0; w < NUM_WARPS; ++w) {
-            m_max = ::fmaxf(m_max, sm_m[w]);
-        }
-        float l_sum = 0.0f;
-        float w_scale[NUM_WARPS];
-        #pragma unroll
-        for (int w = 0; w < NUM_WARPS; ++w) {
-            float mw = sm_m[w];
-            float sc = (mw == -CUDART_INF_F) ? 0.0f : ::expf(mw - m_max);
-            w_scale[w] = sc;
-            l_sum += sm_l[w] * sc;
-        }
-        float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-        const int64_t out_head = (static_cast<int64_t>(b) * Hq + hq) * D;
+        const int64_t q_head = b * q_sb + hq * q_sh;
+        const int64_t k_head = b * k_sb + hkv * k_sh;
+        const int64_t v_head = b * v_sb + hkv * v_sh;
+        const int64_t m_head = b * m_sb + hq * m_sh;
+
+        float q_reg[8];
+        float a_reg[8];
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             int d = lane + i * 32;
-            if (d < D) {
-                float acc = 0.0f;
-                #pragma unroll
-                for (int w = 0; w < NUM_WARPS; ++w) {
-                    acc = ::fmaf(sm_acc[w * 256 + d], w_scale[w], acc);
+            q_reg[i] = (d < D) ? (sdpa_load<DTYPE_ID>(q, q_head + d) * scale) : 0.0f;
+            a_reg[i] = 0.0f;
+        }
+
+        float m_w = -CUDART_INF_F;
+        float l_w = 0.0f;
+
+        for (int64_t s = warp_id; s < S; s += NUM_WARPS) {
+            float mv = 0.0f;
+            if constexpr (MASK_KIND >= 0) {
+                mv = sdpa_load_mask<MASK_KIND>(mask, m_head + s * m_ss);
+                if (::isinf(mv) && mv < 0.0f) continue;
+            }
+            float dot = 0.0f;
+            const int64_t ks = k_head + s * k_ss;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                int d = lane + i * 32;
+                if (d < D) {
+                    dot = ::fmaf(q_reg[i], sdpa_load<DTYPE_ID>(k, ks + d), dot);
                 }
-                sdpa_store<DTYPE_ID>(out, out_head + d, acc * inv_l);
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                dot += __shfl_xor_sync(0xffffffffU, dot, off);
+            }
+            if constexpr (MASK_KIND >= 0) {
+                dot += mv;
+            }
+            float m_new = ::fmaxf(m_w, dot);
+            float alpha = (m_w == -CUDART_INF_F) ? 0.0f : ::expf(m_w - m_new);
+            float p = (dot == -CUDART_INF_F) ? 0.0f : ::expf(dot - m_new);
+            const int64_t vs = v_head + s * v_ss;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                int d = lane + i * 32;
+                if (d < D) {
+                    a_reg[i] = ::fmaf(a_reg[i], alpha, p * sdpa_load<DTYPE_ID>(v, vs + d));
+                }
+            }
+            l_w = ::fmaf(l_w, alpha, p);
+            m_w = m_new;
+        }
+
+        if (lane == 0) {
+            sm_m[warp_id] = m_w;
+            sm_l[warp_id] = l_w;
+        }
+        float* sw = sm_acc + warp_id * 256;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int d = lane + i * 32;
+            if (d < D) sw[d] = a_reg[i];
+        }
+        __syncthreads();
+
+        if (warp_id == 0) {
+            float m_max = -CUDART_INF_F;
+            #pragma unroll
+            for (int w = 0; w < NUM_WARPS; ++w) {
+                m_max = ::fmaxf(m_max, sm_m[w]);
+            }
+            float l_sum = 0.0f;
+            float w_scale[NUM_WARPS];
+            #pragma unroll
+            for (int w = 0; w < NUM_WARPS; ++w) {
+                float mw = sm_m[w];
+                float sc = (mw == -CUDART_INF_F) ? 0.0f : ::expf(mw - m_max);
+                w_scale[w] = sc;
+                l_sum += sm_l[w] * sc;
+            }
+            float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+            const int64_t out_head = bh_idx * D;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                int d = lane + i * 32;
+                if (d < D) {
+                    float acc = 0.0f;
+                    #pragma unroll
+                    for (int w = 0; w < NUM_WARPS; ++w) {
+                        acc = ::fmaf(sm_acc[w * 256 + d], w_scale[w], acc);
+                    }
+                    sdpa_store<DTYPE_ID>(out, out_head + d, acc * inv_l);
+                }
             }
         }
+        __syncthreads();
     }
 }
 
@@ -900,7 +907,9 @@ void launch_sdpa_decode_tm(
     int64_t m_sb, int64_t m_sh, int64_t m_ss,
     float scale
 ) {
-    dim3 grid(static_cast<unsigned int>(Hq), static_cast<unsigned int>(B));
+    int64_t bh = B * Hq;
+    constexpr int64_t kMaxGridX = 2147483647LL;
+    dim3 grid(static_cast<unsigned int>(bh <= kMaxGridX ? bh : kMaxGridX));
     int64_t group_size = Hq / Hkv;
     constexpr int align_bytes = (DTYPE_ID == 0) ? 16 : 8;
     auto aligned_p = [](const void* p) {
@@ -912,7 +921,6 @@ void launch_sdpa_decode_tm(
         && ((k_sb & 3) == 0) && ((k_sh & 3) == 0) && ((k_ss & 3) == 0)
         && ((v_sb & 3) == 0) && ((v_sh & 3) == 0) && ((v_ss & 3) == 0);
     if (vec128) {
-        int64_t bh = B * Hq;
         if (S >= 64 && bh <= 64) {
             int splits = static_cast<int>(128 / (bh > 0 ? bh : 1));
             if (splits < 4) splits = 4;
@@ -923,25 +931,24 @@ void launch_sdpa_decode_tm(
                 size_t need = static_cast<size_t>(bh) * static_cast<size_t>(splits) * 130u * sizeof(float);
                 float* scratch = get_sdpa_split_scratch(need);
                 if (scratch) {
-                    dim3 sgrid(static_cast<unsigned int>(Hq), static_cast<unsigned int>(splits),
-                               static_cast<unsigned int>(B));
+                    dim3 sgrid(static_cast<unsigned int>(bh), static_cast<unsigned int>(splits));
                     k_sdpa_decode_d128_split<DTYPE_ID, MASK_KIND><<<sgrid, 128, 0, cudaStreamPerThread>>>(
                         q, k, v, mask, scratch, Hq, group_size, S, splits,
                         q_sb, q_sh, k_sb, k_sh, k_ss, v_sb, v_sh, v_ss,
                         m_sb, m_sh, m_ss, scale);
                     k_sdpa_decode_d128_combine<DTYPE_ID><<<grid, 32, 0, cudaStreamPerThread>>>(
-                        scratch, out, Hq, splits);
+                        scratch, out, bh, splits);
                     return;
                 }
             }
         }
         k_sdpa_decode_d128<DTYPE_ID, MASK_KIND><<<grid, 256, 0, cudaStreamPerThread>>>(
-            q, k, v, mask, out, Hq, group_size, S,
+            q, k, v, mask, out, bh, Hq, group_size, S,
             q_sb, q_sh, k_sb, k_sh, k_ss, v_sb, v_sh, v_ss,
             m_sb, m_sh, m_ss, scale);
     } else {
         k_sdpa_decode_gen<DTYPE_ID, MASK_KIND><<<grid, 256, 0, cudaStreamPerThread>>>(
-            q, k, v, mask, out, Hq, group_size, S, D,
+            q, k, v, mask, out, bh, Hq, group_size, S, D,
             q_sb, q_sh, k_sb, k_sh, k_ss, v_sb, v_sh, v_ss,
             m_sb, m_sh, m_ss, scale);
     }

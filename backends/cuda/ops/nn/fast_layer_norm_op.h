@@ -13,6 +13,7 @@ namespace jittor {
 // (supports float32, float16, bfloat16, with optional weight and bias).
 struct FastLayerNormOp : Op {
     JT_DECLARE_NODE_POOL()
+    static constexpr bool accepts_storage_strides = true;
     Var* x;
     Var* weight;
     Var* bias;

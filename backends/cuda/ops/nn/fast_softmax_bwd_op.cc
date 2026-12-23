@@ -4,6 +4,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #include "ops/nn/fast_softmax_bwd_op.h"
+#include "core/matmul_layout.h"
 #include "core/var.h"
 #include "ops/op_register.h"
 #include "runtime/cuda_fast_ops.h"
@@ -28,6 +29,18 @@ static bool build_softmax_bwd_outer(
 ) {
     outer_ndim = 0;
     if (y->shape != dy->shape) return false;
+    int ndim = static_cast<int>(y->shape.size());
+    if (dim < 0 || dim >= ndim) return false;
+    bool any_zero = false;
+    for (int i = 0; i < ndim; ++i) {
+        if (y->shape[i] < 0) return false;
+        if (y->shape[i] == 0) any_zero = true;
+    }
+    if (any_zero) {
+        y_inner_stride = 1;
+        dy_inner_stride = 1;
+        return true;
+    }
     int64_t width = y->shape[dim];
     int64_t y_is = (width <= 1) ? 1 : y->storage_stride(dim);
     int64_t dy_is = (width <= 1) ? 1 : dy->storage_stride(dim);
@@ -54,8 +67,13 @@ static bool build_softmax_bwd_outer(
         if (ys < 0 || dys < 0) return false;
         if (outer_ndim > 0 && !(keep_last_sep && i == last_non1)) {
             int prev = outer_ndim - 1;
-            if (y_outer_strides[prev] == ys * sz && dy_outer_strides[prev] == dys * sz) {
-                outer_shape[prev] *= sz;
+            int64 exp_y = 0, exp_dy = 0, merged_shape = 0;
+            if (matmul_layout_detail::checked_mul_i64(ys, sz, exp_y)
+                    && matmul_layout_detail::checked_mul_i64(dys, sz, exp_dy)
+                    && y_outer_strides[prev] == exp_y
+                    && dy_outer_strides[prev] == exp_dy
+                    && matmul_layout_detail::checked_mul_i64(outer_shape[prev], sz, merged_shape)) {
+                outer_shape[prev] = merged_shape;
                 y_outer_strides[prev] = ys;
                 dy_outer_strides[prev] = dys;
                 continue;

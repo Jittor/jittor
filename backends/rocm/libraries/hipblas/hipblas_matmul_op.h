@@ -6,6 +6,7 @@ namespace jittor {
 
 struct HipblasMatmulOp : Op {
     static constexpr uint32 backend_mask = OpBackendAccelerator;
+    static constexpr bool accepts_storage_strides = true;
     Var* a;
     Var* b;
     Var* c;

@@ -22,6 +22,16 @@ static int fast_ln_dtype_id(NanoString dt) {
     return -1;
 }
 
+static bool build_ln_outer_layout(
+    const Var* v, FastStridedLayout& out_layout, int64_t& inner_stride
+) {
+    return build_fast_outer_layout(v, static_cast<int>(v->shape.size()) - 1, out_layout, inner_stride);
+}
+
+static bool ln_param_layout_ok(const Var* p, int64_t& p_stride) {
+    return fast_param_1d_layout_ok(p, p_stride);
+}
+
 static void init_fast_ln(FastLayerNormOp* self, Var* x, Var* weight, Var* bias, float64 eps) {
     auto grad_off = [](const Var* v) {
         return !v || v->is_stop_grad() || v->flag(VarFlags::_requires_grad_disabled);
@@ -29,10 +39,19 @@ static void init_fast_ln(FastLayerNormOp* self, Var* x, Var* weight, Var* bias, 
     bool grad_free = runtime_flag_no_grad() || (grad_off(x) && grad_off(weight) && grad_off(bias));
     USER_CHECK(grad_free) << "fast_layer_norm requires no_grad or non-differentiable inputs";
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_layer_norm requires CUDA";
-    if (!x->is_contiguous() || (weight && !weight->is_contiguous()) || (bias && !bias->is_contiguous())) {
-        VarPtr xc = x->is_contiguous() ? VarPtr() : contiguous_storage(x);
-        VarPtr wc = (!weight || weight->is_contiguous()) ? VarPtr() : contiguous_storage(weight);
-        VarPtr bc = (!bias || bias->is_contiguous()) ? VarPtr() : contiguous_storage(bias);
+    bool need_xc = false;
+    if (!x->is_contiguous()) {
+        FastStridedLayout outer_layout{};
+        int64_t inner_stride = 1;
+        need_xc = !build_ln_outer_layout(x, outer_layout, inner_stride);
+    }
+    int64_t w_stride = 1, b_stride = 1;
+    bool need_wc = weight && !weight->is_contiguous() && !ln_param_layout_ok(weight, w_stride);
+    bool need_bc = bias && !bias->is_contiguous() && !ln_param_layout_ok(bias, b_stride);
+    if (need_xc || need_wc || need_bc) {
+        VarPtr xc = need_xc ? contiguous_storage(x) : VarPtr();
+        VarPtr wc = need_wc ? contiguous_storage(weight) : VarPtr();
+        VarPtr bc = need_bc ? contiguous_storage(bias) : VarPtr();
         Var* xp = xc ? xc.ptr : x;
         Var* wp = wc ? wc.ptr : weight;
         Var* bp = bc ? bc.ptr : bias;
@@ -98,13 +117,34 @@ void FastLayerNormOp::run() {
 #if defined(IS_CUDA) && !defined(IS_COREX)
     if (!out->num) return;
     int64_t hidden = x->shape[x->shape.size() - 1];
+    if (hidden <= 0) return;
     int64_t rows = x->num / hidden;
-    cuda_fast_layer_norm(
-        x->mem_ptr,
-        weight ? weight->mem_ptr : nullptr,
-        bias ? bias->mem_ptr : nullptr,
-        out->mem_ptr,
-        rows, hidden, eps, fast_ln_dtype_id(x->dtype()));
+    int dt = fast_ln_dtype_id(x->dtype());
+    if (x->is_contiguous()
+            && (!weight || weight->is_contiguous())
+            && (!bias || bias->is_contiguous())) {
+        cuda_fast_layer_norm(
+            x->mem_ptr,
+            weight ? weight->mem_ptr : nullptr,
+            bias ? bias->mem_ptr : nullptr,
+            out->mem_ptr,
+            rows, hidden, eps, dt);
+    } else {
+        FastStridedLayout outer_layout{};
+        int64_t x_inner_stride = 1;
+        int64_t w_stride = 1, b_stride = 1;
+        bool ok = build_ln_outer_layout(x, outer_layout, x_inner_stride)
+            && ln_param_layout_ok(weight, w_stride)
+            && ln_param_layout_ok(bias, b_stride);
+        CHECK(ok) << "fast_layer_norm strided layout unexpectedly ineligible at run()";
+        cuda_fast_layer_norm_strided(
+            x->mem_ptr,
+            weight ? weight->mem_ptr : nullptr,
+            bias ? bias->mem_ptr : nullptr,
+            out->mem_ptr,
+            outer_layout, rows, hidden, x_inner_stride, w_stride, b_stride,
+            eps, dt);
+    }
 #else
     USER_ERROR << "fast_layer_norm requires CUDA";
 #endif
