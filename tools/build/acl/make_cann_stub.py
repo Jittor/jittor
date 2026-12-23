@@ -68,6 +68,20 @@ typedef enum { ACL_MEM_MALLOC_HUGE_FIRST = 0, ACL_MEM_MALLOC_NORMAL_ONLY = 2, AC
 
 struct aclTensor; struct aclScalar; struct aclIntArray; struct aclFloatArray;
 struct aclBoolArray; struct aclTensorList; struct aclScalarList; struct aclOpExecutor;
+struct aclTensorDesc; struct aclDataBuffer; struct aclopAttr;
+typedef enum { ACL_ENGINE_SYS } aclopEngineType;
+typedef enum { ACL_COMPILE_SYS } aclopCompileType;
+
+aclTensorDesc* aclCreateTensorDesc(aclDataType dataType, int numDims,
+                                  const int64_t* dims, aclFormat format);
+void aclDestroyTensorDesc(const aclTensorDesc* desc);
+aclDataBuffer* aclCreateDataBuffer(void* data, size_t size);
+aclError aclDestroyDataBuffer(const aclDataBuffer* buffer);
+aclError aclopCompileAndExecute(const char* opType,
+    int numInputs, const aclTensorDesc* const inputDesc[], const aclDataBuffer* const inputs[],
+    int numOutputs, const aclTensorDesc* const outputDesc[], aclDataBuffer* const outputs[],
+    const aclopAttr* attr, aclopEngineType engineType, aclopCompileType compileFlag,
+    const char* opPath, aclrtStream stream);
 
 aclTensor *aclCreateTensor(const int64_t *viewDims, uint64_t viewDimsNum, aclDataType dataType,
                            const int64_t *stride, int64_t offset, aclFormat format,

@@ -25,6 +25,14 @@ struct SetitemOp : Op {
     bool has_const_val = false;
     bool pending_dynamic_infer = false;
     NanoString const_dtype;
+    // Provenance for the one-dimensional additive Scatter path. The exact
+    // index Var and upper bound are attached to this SetitemOp so the ACL
+    // preflight can match them back to its VarSlice and base allocation.
+    Var* acl_strided_grad_base;
+    Var* acl_strided_grad_values;
+    Var* acl_strided_grad_index;
+    Var* acl_strided_grad_output;
+    int64 acl_strided_grad_index_bound = -1;
     int64 const_bits = 0;
     bool needs_shape_reinfer() const override { return pending_dynamic_infer || pending_dynamic_inputs; }
     bool needs_concrete_shapes_for_grad() const override;
@@ -49,5 +57,9 @@ struct SetitemOp : Op {
     void graph_optimize() override;
     DECLARE_jit_run;
 };
+
+// Called only for internally generated indices already proved to be in
+// [0, bound). The ACL preflight rechecks the exact graph inputs and storage.
+void mark_acl_gradient_scatter(Var* base, Var* values, Var* index, Var* result, int64 bound);
 
 } // jittor

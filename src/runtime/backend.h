@@ -7,6 +7,7 @@ namespace jittor {
 struct Allocator;
 struct Var;
 struct Op;
+struct BackendInitializationState;
 
 enum class BackendId : uint32 { Cpu = 0, Cuda = 1, Acl = 2, Rocm = 3, Corex = 4 };
 
@@ -74,7 +75,7 @@ struct BackendExecutionPolicy {
 // The registry copies this versioned table; callback code and allocator pools
 // must outlive the runtime. Published callbacks retain the serialized contract.
 struct BackendOps {
-    uint32 abi_version = 5;
+    uint32 abi_version = 7;
     uint32 struct_size = sizeof(BackendOps);
     BackendId id = BackendId::Cpu;
     const char* name = nullptr;
@@ -120,12 +121,10 @@ struct BackendOps {
     void* (*stream_create)(int, bool) = nullptr;
     void (*stream_destroy)(BackendStream) = nullptr;
     void (*stream_synchronize)(BackendStream) = nullptr;
-    bool (*stream_query)(BackendStream) = nullptr;
     void* (*event_create)(int, bool) = nullptr;
     void (*event_destroy)(BackendEvent) = nullptr;
     void (*event_record)(BackendEvent, BackendStream) = nullptr;
     void (*event_synchronize)(BackendEvent) = nullptr;
-    bool (*event_query)(BackendEvent) = nullptr;
     float (*event_elapsed)(BackendEvent, BackendEvent) = nullptr;
     void (*stream_wait_event)(BackendStream, BackendEvent) = nullptr;
     void (*host_callback)(BackendStream, void (*)(void*), void*) = nullptr;
@@ -149,6 +148,29 @@ struct BackendOps {
     // leave it to the main-thread execution path.
     bool (*op_may_fallback)(Op*) = nullptr;
     BackendExecutionPolicy execution;
+    // ABI 6 adds truthful native queries. Optional for other backends; a
+    // caller must explicitly reject an absent callback, never assume complete.
+    bool (*stream_query)(BackendStream) = nullptr;
+    bool (*event_query)(BackendEvent) = nullptr;
+    // ABI 7: actual native lifecycle, with passive PID/readiness snapshots.
+    // Other backends leave these null; flags are never a substitute.
+    void (*initialize)() = nullptr;
+    BackendInitializationState (*initialization_state)() = nullptr;
+
+    // Native queries alone do not imply support for public ownership, stream
+    // selection and allocator fences. Keep this admission test usable from the
+    // allocation fast path without registry lookup or driver initialization.
+    // Member functions preserve the ABI 7 table layout.
+    static constexpr bool owns_public_streams(BackendId backend) {
+        return backend == BackendId::Acl;
+    }
+    bool supports_public_streams() const {
+        return owns_public_streams(id) && !execution.per_thread_compute_stream
+            && stream_query && event_query;
+    }
+    BackendStream public_stream(int device, bool owned) const {
+        return {{id, device}, owned ? stream_create(device, false) : compute_stream(device)};
+    }
 };
 
 class BackendRegistry {

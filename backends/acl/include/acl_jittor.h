@@ -372,6 +372,8 @@ namespace jittor
     struct FlashAttentionAttr : AclOpAttr
     {
         vector<int64_t> prefix;
+        vector<int64_t> actualSeqQLen;
+        vector<int64_t> actualSeqKvLen;
         vector<int64_t> qStartIdx;
         vector<int64_t> kvStartIdx;
         float scale;

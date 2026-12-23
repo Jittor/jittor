@@ -1,5 +1,6 @@
 #include "acl_foreach_coefficients.h"
 #include "acl_runtime.h"
+#include "runtime/public_streams.h"
 
 #include <atomic>
 #include <cstdio>
@@ -29,6 +30,7 @@ struct CoefficientRing {
     void* device = nullptr;
     float* host = nullptr;
     aclrtStream stream = nullptr;
+    std::shared_ptr<void> stream_owner;
     // The first reservation wraps. Draining a stream that has never carried one
     // of these copies costs nothing and keeps the wrap path on one branch.
     int cursor = coefficient_slots;
@@ -42,6 +44,7 @@ struct RetiredCoefficientRing {
     int device_id = 0;
     void* device = nullptr;
     float* host = nullptr;
+    std::shared_ptr<void> stream_owner;
 };
 
 struct DeviceRestoreGuard {
@@ -177,7 +180,7 @@ void acl_stage_foreach_coefficients(const float* values, int count,
         if (acl_live_graphs() > 0) {
             // Kept, and nothing waited on: the stream may be the one recording
             // and live recorded graphs replay H2D copies from these addresses.
-            retired_rings().push_back({device_id, ring.device, ring.host});
+            retired_rings().push_back({device_id, ring.device, ring.host, ring.stream_owner});
             g_retired_rings_count.store(retired_rings().size(), std::memory_order_release);
             ring.device = nullptr;
             ring.host = nullptr;
@@ -199,6 +202,9 @@ void acl_stage_foreach_coefficients(const float* values, int count,
             ring.cursor = 0;
         }
     }
+    // Preserve the active stream until its pending copies (or recorded
+    // graphs retaining a retired ring) can no longer refer to its slots.
+    ring.stream_owner = public_stream_resource_lease({{BackendId::Acl, device_id}, stream});
     const int base = ring.cursor;
     ring.cursor += count;
     for (int index = 0; index < count; ++index)

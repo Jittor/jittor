@@ -15,6 +15,7 @@
 #include "runtime/node_index.h"
 #include "ops/op_register.h"
 #include "ops/composite/getitem_op.h"
+#include "ops/composite/setitem_op.h"
 #include "core/var_slices.h"
 #include "core/var_holder.h"
 #include "runtime/device.h"
@@ -1030,13 +1031,15 @@ vector<VarPtr> grad(
                     owned.push_back(move(value));
                 }
                 auto stacked = make_stack_scalars(move(values));
+                const bool acl_scatter = construction_target_backend(var) == BackendId::Acl &&
+                    (var->dtype() == ns_float32 || var->dtype() == ns_float16 || var->dtype() == ns_bfloat16);
                 VarPtr index;
                 {
                     // Construct scatter indices on the differentiated tensor's
                     // own placement/device rather than the ambient device.
                     TensorPlacement idx_placement = var->placement;
                     TensorPlacementScope idx_scope(idx_placement);
-                    if (var->num <= std::numeric_limits<int32>::max()) {
+                    if (!acl_scatter && var->num <= std::numeric_limits<int32>::max()) {
                         vector<int32> narrow(offsets.begin(), offsets.end());
                         index = make_array(narrow.data(), {(int64)narrow.size()}, ns_int32);
                     } else {
@@ -1048,7 +1051,23 @@ vector<VarPtr> grad(
                 VarPtr acc = grad ? move(grad) : make_number(0, var);
                 VarSlices vs(1);
                 vs.slices[0].set_var(index.ptr);
-                auto flat = make_setitem(make_reshape(acc, {var->num}), move(vs), stacked, ns_add);
+                auto base = make_reshape(acc, {var->num});
+                if (acl_scatter) {
+                    // ACL Scatter Add reads a dense base and accumulates in
+                    // float32, including duplicate indices from half slices.
+                    if (var->dtype() != ns_float32) {
+                        base = make_unary(base, ns_float32);
+                        stacked = make_unary(stacked, ns_float32);
+                    }
+                    base = contiguous_storage(base.ptr);
+                }
+                auto flat = make_setitem(base, move(vs), stacked, ns_add);
+                if (acl_scatter) {
+                    // constant_element_offset proved each entry is within
+                    // this flattened gradient, including negative subscripts.
+                    mark_acl_gradient_scatter(base.ptr, stacked.ptr, index.ptr, flat.ptr, var->num);
+                    if (var->dtype() != ns_float32) flat = make_unary(flat, var->dtype());
+                }
                 grad = make_reshape(flat, var->shape);
                 check_backward_storage_read(grad.ptr);
                 if (var->loop_options) grad->loop_options = var->loop_options;
@@ -1388,7 +1407,12 @@ vector<VarPtr> grad(
                             && op->is_op(op_ids::getitem())
                             && !var->recorded_gradient_shape
                             && grad->shape == var->shape
-                            && grad->dtype() == var->dtype()) {
+                            && grad->dtype() == var->dtype()
+                            // Below the batching threshold ACL has no additive
+                            // setitem for a scalar slice. Use the ordinary slice
+                            // gradient and tensor addition for that case.
+                            && !(construction_target_backend(var) == BackendId::Acl &&
+                                 constant_element_offset(static_cast<GetitemOp*>(op), var) >= 0)) {
                         // A slice's gradient goes straight into the running
                         // sum: one in-place setitem instead of a zero-filled
                         // input-sized buffer, a setitem into it and a

@@ -297,11 +297,27 @@ def test_disabling_device_execution_disables_acl_dispatch():
     np.testing.assert_array_equal(actual, source[mask])
 
 
-def test_acl_contiguous_last_axis_slice_gradients_use_concat():
+def test_acl_contiguous_last_axis_slice_gradients_use_concat(monkeypatch):
     if not _test_capability.check_accelerator('acl', backend=jt).enabled:
         pytest.skip("ACL backend is unavailable")
-    from jittor.backends.acl.kernels.ops.getitem_op import _slice_zero_cache
+    from jittor.backends.acl.kernels.ops import getitem_op
 
+    available = getitem_op.kernel_available
+    # Exercise the preferred native adjoint where it exists, then explicitly
+    # cover the concat implementation on the same hardware. A warm program
+    # or zero cache from a previous case must not make either branch pass.
+    if available("ConstantPadNd"):
+        _check_contiguous_slice_gradients(monkeypatch, getitem_op, padded=True)
+    monkeypatch.setattr(getitem_op, "kernel_available",
+                        lambda name: name != "ConstantPadNd" and available(name))
+    _check_contiguous_slice_gradients(monkeypatch, getitem_op, padded=False)
+
+
+def _check_contiguous_slice_gradients(monkeypatch, ops, *, padded):
+    from collections import OrderedDict
+
+    monkeypatch.setattr(ops, "_SLICE_PROGRAMS", {})
+    monkeypatch.setattr(ops, "_slice_zero_cache", OrderedDict())
     source_shape = (2, 3, 8)
     slices = (slice(0, 3), slice(2, 6), slice(5, 8), slice(0, 3))
     results = []
@@ -339,14 +355,16 @@ def test_acl_contiguous_last_axis_slice_gradients_use_concat():
     for (location, actual), reference in zip(results, expected):
         assert location == "device"
         np.testing.assert_array_equal(actual, reference)
-    cached = {(key[1], key[2]) for key in _slice_zero_cache}
-    assert ((2, 3, 2), "float32") in cached
-    assert ((2, 3, 5), "float32") in cached
-    assert ((2, 3, 2), "float16") in cached
-    assert ((2, 3, 5), "float16") in cached
-    if _acl_supports_bfloat16():
-        assert ((2, 3, 2), "bfloat16") in cached
-        assert ((2, 3, 5), "bfloat16") in cached
+    for dtype in dtypes:
+        for start, stop in {(sl.start, sl.stop) for sl in slices}:
+            key = (dtype, source_shape, (0, 0, start), (2, 3, stop))
+            _, _, fills, required = ops._SLICE_PROGRAMS[key]
+            assert required == ("ConstantPadNd" if padded else None)
+            widths = () if padded else (start, source_shape[-1] - stop)
+            assert fills == [[2, 3, width] for width in widths if width]
+    cached = {(key[1], key[2]) for key in ops._slice_zero_cache}
+    expected = {((2, 3, width), dtype) for width in (2, 5) for dtype in dtypes}
+    assert cached == (set() if padded else expected)
 
 
 def test_acl_slice_gradients_remain_lazy_and_zero_initialized():
@@ -401,6 +419,21 @@ def test_acl_rfft_keeps_lazy_dft_constants_alive():
 if __name__ == "__main__":
     test_acl_indexing()
     raise SystemExit(1 if FAIL else 0)
+
+
+def test_acl_frozen_assignment_stays_frozen_across_readback():
+    if not _test_capability.check_accelerator('acl', backend=jt).enabled:
+        pytest.skip("ACL backend is unavailable")
+    with jt.flag_scope(use_acl=1):
+        x = jt.array([0., 1., 2., 3.]).stop_grad()
+        for key, value in ((1, 5.), (0, jt.array(4.).stop_grad())):
+            x[key] = value
+            assert not x.requires_grad
+            assert float(x[key].item()) == float(value)
+        np.testing.assert_array_equal(x.numpy(), [4., 5., 2., 3.])
+        rhs = jt.array([6., 7.]).start_grad()
+        updated = x.setitem(slice(0, 2), rhs)
+        np.testing.assert_array_equal(jt.grad(updated.sum(), rhs).numpy(), [1., 1.])
 
 
 def test_acl_bool_slice_assignment_matches_numpy():
@@ -473,9 +506,14 @@ def test_acl_inference_basic_index_shares_storage_and_follows_base(dtype, index)
         assert selected.location() == "device"
         assert selected._storage_address == x._storage_address + byte_offset
         assert selected._storage_offset() == byte_offset // source.itemsize
-        assert list(selected._storage_strides()) == [
-            stride // source.itemsize for stride in expected.strides
-        ]
+        # GetitemOp uses Torch unsqueeze strides on inserted axes. NumPy's
+        # newaxis sets these to zero even for a contiguous allocation.
+        strides = [stride // source.itemsize for stride in expected.strides]
+        if index[0] is None:
+            strides[0] = source.size
+        if len(index) == 4 and index[2] is None:
+            strides[2] = source.shape[-1]
+        assert list(selected._storage_strides()) == strides
         np.testing.assert_array_equal(selected.numpy(), expected)
         # Updating the materialized base must be visible through the already
         # materialized selection, including full slices with an inserted axis.

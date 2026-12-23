@@ -2,6 +2,7 @@
 
 import ast
 from collections.abc import Sequence
+from contextlib import contextmanager
 import numbers
 import importlib.util
 from pathlib import Path
@@ -16,7 +17,8 @@ KERNELS = ROOT / "backends/acl/kernels"
 
 
 class _Tensor:
-    def __init__(self, shape=(2, 4), dtype="float32"):
+    def __init__(self, shape=(2, 4), dtype="float32", *, requires_grad=False):
+        self.requires_grad = requires_grad
         self.shape = tuple(shape)
         self.ndim = len(self.shape)
         self.dtype = dtype
@@ -28,10 +30,10 @@ class _Tensor:
         return result
 
     def is_stop_grad(self):
-        return True
+        return not self.requires_grad
 
     def reshape(self, shape):
-        return _Tensor(shape, self.dtype)
+        return _Tensor(shape, self.dtype, requires_grad=self.requires_grad)
 
     def assign(self, other):
         raise AssertionError("provider must not own setitem writeback")
@@ -68,6 +70,17 @@ def providers(monkeypatch):
     native.Var = _Tensor
     native.core = SimpleNamespace(Var=_Tensor, dispatch_context=lambda tensors: ("acl", 0))
     native.flags = SimpleNamespace(no_grad=1)
+
+    @contextmanager
+    def no_grad():
+        saved = native.flags.no_grad
+        native.flags.no_grad = 1
+        try:
+            yield
+        finally:
+            native.flags.no_grad = saved
+
+    native.no_grad = no_grad
     native.runtime = SimpleNamespace(use_cuda=1)
     native.ops = SimpleNamespace(arg_reduce=lambda *args: ("indices", "values"))
     # The real module, not a stub. `dispatch.py` gained
@@ -83,6 +96,7 @@ def providers(monkeypatch):
     # references are lazy, inside functions -- so loading the real thing costs
     # nothing and keeps the fixture honest about what it is exercising.
     load("jittor._core.dtypes", ROOT / "python/jittor/_core/dtypes.py")
+    load("jittor._runtime.amp_context", ROOT / "python/jittor/_runtime/amp_context.py")
     dispatch = load("jittor._runtime.dispatch", ROOT / "python/jittor/_runtime/dispatch.py")
 
     def primitive(name):
@@ -113,13 +127,15 @@ def providers(monkeypatch):
                 monkeypatch.setitem(sys.modules, module_name, module)
             for alias in node.names:
                 if alias.name == "ACL_FLOAT_DTYPES":
-                    setattr(module, alias.name, ("float16", "bfloat16", "float32"))
+                    monkeypatch.setattr(module, alias.name,
+                                        ("float16", "bfloat16", "float32"), raising=False)
                 elif alias.name == "single_axis_gather_acl":
                     # This host-only recorder has no real310P placement. The
                     # verified device specialization must decline here.
-                    setattr(module, alias.name, lambda *args, **kwargs: None)
+                    monkeypatch.setattr(module, alias.name,
+                                        lambda *args, **kwargs: None, raising=False)
                 else:
-                    setattr(module, alias.name, primitive(alias.name))
+                    monkeypatch.setattr(module, alias.name, primitive(alias.name), raising=False)
     # Conv3d checks a lazily queried SoC capability; load its real host-only
     # owner before neural.py in this package with an intentionally empty path.
     load("jittor.backends.acl.kernels._soc", KERNELS / "_soc.py")
@@ -129,6 +145,22 @@ def providers(monkeypatch):
         setattr(sys.modules["jittor.backends.acl.kernels"], name, module)
         modules[name] = module
     return SimpleNamespace(native=native, dispatch=dispatch, calls=calls, load=load, **modules)
+
+
+def test_layer_norm_does_not_cast_npu_affine_for_cpu_autocast(providers, monkeypatch):
+    context = sys.modules["jittor._runtime.amp_context"]
+    monkeypatch.setattr(providers.native, "compiler", SimpleNamespace(has_acl=True), raising=False)
+    source = _Tensor(dtype="float32")
+    source.placement_backend = 2
+    weight, bias = _Tensor((4,), "bfloat16"), _Tensor((4,), "bfloat16")
+    context.set_torch_autocast_active(True, devices={"cpu"})
+    try:
+        providers.normalization.layer_norm_acl(source, (4,), weight, bias, 1e-12)
+    finally:
+        context.set_torch_autocast_active(False)
+    # A CPU autocast context cannot widen operands owned by the NPU provider.
+    assert providers.calls[-1] == ("LayerNormACL", "execute", (source, weight, bias), {})
+    assert weight.dtype == bias.dtype == "bfloat16"
 
 
 def test_acl_install_publishes_real_owners_idempotently_without_facade_writes(providers):
@@ -144,8 +176,9 @@ def test_acl_install_publishes_real_owners_idempotently_without_facade_writes(pr
     # A literal count is the canary that a new registration was deliberate.
     # The duplicate check above catches a name registered twice, but not a
     # kernel that appears because an import side effect grew the table.
-    # 59: +nn.sdpa_decode, +nn.fused_attention_gqa, +nn.dropout, +nn.neox_rope.inference, +nn.rms_norm.training, +nn.silu_and_mul.split, +tensor.chunk_last_dim.
-    assert len(operations) == 101, "ACL kernel count changed; update deliberately"
+    # tensor.constant broadcasts FP64 constants as raw words on ACL.
+    assert providers.dispatch.registered_kernel("tensor.constant", "acl") is providers.tensor.constant_acl
+    assert len(operations) == 102, "ACL kernel count changed; update deliberately"
     assert len(first) == len(operations)
     assert providers.dispatch.registered_kernel("conv3d", "acl") is providers.neural.conv3d_acl
     assert providers.dispatch.registered_kernel("conv_transpose2d", "acl") is providers.neural.conv_transpose2d_acl
@@ -161,6 +194,7 @@ def test_acl_rejection_does_not_reenter_native_dispatch(providers):
     assert providers.tensor.getitem_acl(x, 0, return_x=True) is None
     assert providers.tensor.setitem_acl(x, 0, x, reduce="add") is None
     assert providers.tensor.arg_reduce_acl(_Tensor(dtype="float64"), "max", 0) is None
+    assert providers.tensor.constant_acl((2, 3), 1, "float32") is None
     assert providers.tensor._roll_acl(_Tensor(dtype="float64"), 1) is None
     assert providers.tensor._split_acl(x, 0) is None
     assert providers.neural.resize_acl(x, (2, 2), mode="bilinear") is None
@@ -199,6 +233,25 @@ def test_acl_setitem_returns_result_and_arg_reduce_uses_unwrapped_kernel(provide
     providers.tensor.arg_reduce_acl(x, "max", 1)
     assert providers.calls[0][0:2] == ("ArgReduceACL", "construct")
     assert providers.calls[0][2] == (providers.native.ops.arg_reduce,)
+
+
+@pytest.mark.parametrize("train_base,train_value", [
+    (False, False), (False, True), (True, False), (True, True), (False, None), (True, None),
+])
+def test_acl_setitem_records_only_trainable_operands(providers, monkeypatch, train_base, train_value):
+    flags = providers.native.flags
+    monkeypatch.setattr(flags, "no_grad", 0)
+    observed = []
+
+    def setitem(base, indices, value):
+        observed.append((base, indices, value, flags.no_grad))
+
+    monkeypatch.setattr(providers.tensor, "SetItemACL", lambda: setitem)
+    base = _Tensor(requires_grad=train_base)
+    value = 1.0 if train_value is None else _Tensor((4,), requires_grad=train_value)
+    providers.tensor.setitem_acl(base, 0, value)
+    assert observed == [(base, 0, value, int(not (train_base or train_value)))]
+    assert flags.no_grad == 0
 
 
 def test_acl_registered_call_preserves_operator_error(providers, monkeypatch):

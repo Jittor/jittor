@@ -43,6 +43,7 @@ class _Recorder:
     def __call__(self, name, inputs, output_dtypes=None, output_shapes=None,
                  attr_code="", attr_header="", outputs=None, **kwargs):
         self.seen_dtype = str(inputs[0].dtype)
+        self.seen_input_dtypes = [str(value.dtype) for value in inputs]
         if outputs is not None:
             self.seen_output_dtypes = [str(o.dtype) for o in outputs]
             return list(outputs)
@@ -108,6 +109,25 @@ class TestAclDtypePreservation(unittest.TestCase):
                 finally:
                     norms_op.acl_emit = original
                 self.assertEqual(recorder.seen_dtype, dtype)
+
+    def test_softmax_backward_matches_saved_output_dtype(self):
+        for dtype in ("float16", "bfloat16", "float32"):
+            for gradient_dtype in ("bfloat16", "float32"):
+                with self.subTest(dtype=dtype, gradient_dtype=gradient_dtype):
+                    x = jt.ones([2, 3], dtype=dtype)
+                    operator = softmax_op.SoftmaxACL()
+                    recorder = _Recorder()
+                    original = softmax_op.acl_code
+                    softmax_op.acl_code = recorder
+                    try:
+                        operator.execute(x, -1)
+                        gradient = operator.grad(
+                            jt.ones(x.shape, dtype=gradient_dtype))
+                    finally:
+                        softmax_op.acl_code = original
+                    self.assertEqual(recorder.seen_input_dtypes, [dtype, dtype])
+                    self.assertEqual(recorder.seen_output_dtypes, [dtype])
+                    self.assertEqual(str(gradient.dtype), dtype)
 
     def test_unsupported_dtype_is_rejected_not_widened(self):
         # float64 / integers have no ACL float kernel. Saying so beats turning

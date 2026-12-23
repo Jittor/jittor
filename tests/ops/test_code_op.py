@@ -64,6 +64,50 @@ class TestCodeOp(unittest.TestCase):
                     if other is not None:
                         np.testing.assert_array_equal(other.numpy(), np.full(8, 2.0))
 
+    def test_multi_grad_dout_dtype_can_follow_the_forward_output(self):
+        class NarrowVjp(Function):
+            def execute(self, value):
+                return value * 2
+
+            def grad(self, upstream):
+                return (upstream * 2).bfloat16()
+
+        def block(value, match):
+            # Model a downstream low-precision VJP feeding an FP32 kernel.
+            data = {"multi_grad": 1, "expected_bytes": 4 if match else 2}
+            if match:
+                data["multi_grad_match_output_dtype"] = 1
+            result = jt.code(
+                value.shape,
+                value.dtype,
+                [value],
+                cpu_src="for (int i=0; i<in0_shape0; ++i) @out(i) = @in0(i);",
+                cpu_grad_src=["""
+                    if (data.count("multi_grad_match_output_dtype"))
+                        throw std::runtime_error("dtype control leaked into backward");
+                    if (sizeof(in1_type) != data.at("expected_bytes"))
+                        throw std::runtime_error("wrong upstream dtype");
+                    for (int i=0; i<in0_shape0; ++i)
+                        @out0(i) = float(@dout(i));
+                """],
+                data=data,
+            )
+            return NarrowVjp()(result)
+
+        with jt.flag_scope(use_cuda=0):
+            for replay in (False, True):
+                for match in (True, False):
+                    with self.subTest(replay=replay, match=match):
+                        value = jt.array(np.array([1., 2., 3.], dtype="float32"))
+                        if replay:
+                            out = jt.autograd.checkpoint(block, value, match)
+                        else:
+                            out = block(value, match)
+                        seed = jt.array(np.array([0.25, -1., 2.], dtype="float32"))
+                        gradient = jt.grad((out * seed).sum(), value)
+                        self.assertEqual(str(gradient.dtype), "float32")
+                        np.testing.assert_array_equal(gradient.numpy(), [0.5, -2., 4.])
+
     def test_multi_output_grad_preserves_data_without_gradient_controls(self):
         a = jt.array(np.array([1.0, 2.0], dtype="float32"))
         b = jt.array(np.array([3.0, 4.0], dtype="float32"))

@@ -42,5 +42,17 @@ class TestHistc(unittest.TestCase):
             toup = torch.histc(t_x, bins=i+1, min=min, max=max)
             np.testing.assert_allclose(joup.data, toup.cpu().numpy(), rtol=1e-4, atol=1e-6)
 
+
+class TestHistcEmpty(unittest.TestCase):
+    def test_empty_histogram_preserves_dtype_and_checks_range(self):
+        x = jt.array(np.empty(0, dtype=np.float32))
+        for lo, hi in ((0, 0), (-2, 3)):
+            y = jt.histc(x, 5, lo, hi)
+            assert y.dtype == x.dtype
+            np.testing.assert_array_equal(y.numpy(), np.zeros(5, dtype=np.float32))
+        with np.testing.assert_raises(ValueError):
+            jt.histc(x, 5, 2, -2)
+
+
 if __name__ == "__main__":
     unittest.main()

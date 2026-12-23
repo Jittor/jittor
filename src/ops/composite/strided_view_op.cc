@@ -8,6 +8,7 @@
 #include "core/var_slices.h"
 #include "ops/op_register.h"
 #include "ops/composite/strided_view_op.h"
+#include "ops/composite/setitem_op.h"
 
 namespace jittor {
 
@@ -261,6 +262,7 @@ VarPtr StridedViewOp::grad(Var* out, Var* dout, Var* v, int v_index) {
         if (v_index != 0) return nullptr;
         if (x->num == 0 || out->num == 0) return make_number(0, x);
         TensorPlacementScope placement_scope(dout->placement);
+        const bool acl_scatter_target = construction_target_backend(dout) == BackendId::Acl;
         ExecutionBackendScope backend_scope(construction_target_backend(dout));
         NanoString accum_dtype = (x->dtype() == ns_float16 || x->dtype() == ns_bfloat16)
             ? ns_float32 : x->dtype();
@@ -270,10 +272,25 @@ VarPtr StridedViewOp::grad(Var* out, Var* dout, Var* v, int v_index) {
         uint8_t zero_bytes[16] = {0};
         auto zero_scalar = make_array(zero_bytes, NanoVector(), accum_dtype);
         auto flat_zeros = make_broadcast_shape(zero_scalar.ptr, NanoVector({x->num}), NanoVector());
+        // Scatter reads its base tensor. Materialize the zero broadcast only
+        // for ACL; other backends retain the original gradient graph.
+        if (acl_scatter_target)
+            flat_zeros = contiguous_storage(flat_zeros.ptr);
         auto out_pos = strided_flat_offsets(shape, strides, storage_offset, dout);
         VarSlices vs(1);
         vs.slices[0].set_var(out_pos.ptr);
         auto scattered = make_setitem(flat_zeros.ptr, move(vs), flat_dout.ptr, ns_add);
+        // This opt-in is only valid for a dense, zero-offset source allocation.
+        // StridedView::infer_shape has already checked the positive offsets and
+        // allocation bounds, so generated indices lie in [0, x->num).
+        if (acl_scatter_target && accum_dtype == ns_float32 &&
+            (x->dtype() == ns_float32 || x->dtype() == ns_float16 ||
+                x->dtype() == ns_bfloat16) &&
+            x->is_contiguous() &&
+            x->storage_offset_bytes == 0 &&
+            (allocation_numel < 0 || allocation_numel == x->num)) {
+            mark_acl_gradient_scatter(flat_zeros.ptr, flat_dout.ptr, out_pos.ptr, scattered.ptr, x->num);
+        }
         if (scattered->dtype() != x->dtype())
             scattered = make_unary(scattered.ptr, x->dtype());
         return make_reshape(scattered.ptr, x->shape);

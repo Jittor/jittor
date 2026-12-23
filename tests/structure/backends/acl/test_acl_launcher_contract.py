@@ -79,11 +79,15 @@ def test_unary_family_uses_launcher_without_changing_sync_policy():
 
 
 def test_binary_family_uses_shared_launcher_without_tail_copy():
-    source = BINARY_SOURCE.read_text()
-    assert "launch(ret, it->second.launcher(), true);" in source
-    assert "checkRet(ret);" not in source
-    assert "mallocWorkSpace(workspaceSize)" not in source
-    assert "syncRun();" not in source
+    source = acl_launch_tails.strip_comments(BINARY_SOURCE.read_text())
+    (body,) = (
+        body for owner, body in acl_launch_tails.execute_op_bodies(source)
+        if owner == "BinaryOpRunner"
+    )
+    assert body.count("launch(ret, it->second.launcher(), true);") == 1
+    assert "checkRet(ret);" not in body
+    assert "mallocWorkSpace(workspaceSize)" not in body
+    assert "syncRun();" not in body
 
 
 def test_ternary_family_uses_launcher_and_keeps_async_policy():
@@ -999,3 +1003,18 @@ int main() {
     assert result.returncode == 0, result.stderr
     result = subprocess.run([str(executable)], capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
+
+
+
+def test_graph_shift_uses_expanded_device_buffers_on_the_launch_stream():
+    source = (ROOT / "backends/acl/kernels/native/binary_op_acl.cc").read_text()
+    body = source.split("void BinaryOpRunner::executeGraphBinary()", 1)[1]
+    body = body.split("void BinaryOpRunner::executeOp", 1)[0]
+    assert "inputShapes[0] == outputShapes[0] && inputShapes[1] == outputShapes[0]" in body
+    assert "aclnnInplaceCopyGetWorkspaceSize(" in body
+    assert "launch(copy_status, aclnnInplaceCopy, false)" in body
+    assert "aclopCompileAndExecute(name.c_str(), 2, input_desc, inputs," in body
+    assert "ACL_ENGINE_SYS, ACL_COMPILE_SYS, nullptr, aclstream)" in body
+    assert "USER_CHECK(!graph_capture_recording)" in body
+    assert body.index("reserve_acl_graph_binary_inputs(") < body.index("aclopCompileAndExecute(")
+    assert "allocator->free" not in body and "aclrtSynchronizeStream" not in body

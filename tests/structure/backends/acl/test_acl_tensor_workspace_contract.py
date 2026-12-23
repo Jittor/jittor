@@ -43,20 +43,38 @@ def test_acl_workspace_uses_one_retryable_temp_allocation_contract():
     header = (REPO_ROOT / "backends/acl/include/acl_workspace.h").read_text(encoding="utf-8")
     source = (REPO_ROOT / "backends/acl/src/workspace.cc").read_text(encoding="utf-8")
     assert "void* mallocWorkSpace(uint64_t size);" in header
-    body = _function_body(source, "void* mallocWorkSpace(uint64_t size)")
+    entry = _function_body(source, "void* mallocWorkSpace(uint64_t size)")
+    assert "acl_runtime_current_device()" in entry
+    assert "reserve_workspace(workspace_for(device), size, device, true)" in entry
+
+    graph_entry = _function_body(source, "void* reserve_acl_graph_binary_inputs(size_t bytes)")
+    assert "acl_runtime_current_device()" in graph_entry
+    assert "graph_binary_input_state()" in graph_entry
+    assert "reserve_workspace((*owners)[device], bytes, device, false)" in graph_entry
+
+    body = _function_body(
+        source, "void* reserve_workspace(Workspace& workspace, uint64_t size, int device, bool captured)"
+    )
     assert "runtime_executor().temp_allocator" in body
     assert "get_allocator(device, true)" in body
     assert "workspace.allocator = allocator" in body
     assert "workspace.allocation = allocation" in body
-    assert "aclrtMalloc" not in body
+    assert "aclrtMalloc" not in entry + graph_entry + body
     assert "LOGf" in body
 
-    reset = body.index("release_workspace(workspace);")
+    reset = body.index("release_workspace(workspace, true);")
     allocate = body.index("->alloc(")
     commit = body.index("workspace.address = address")
     assert reset < allocate < commit
 
-    release = _function_body(source, "void release_workspace(Workspace& workspace)")
+    release = _function_body(
+        source, "void release_workspace(Workspace& workspace, bool checked_sync=false)"
+    )
+    failed_sync = release.index("status != ACL_SUCCESS && checked_sync")
+    assert release.index("aclrtSynchronizeStream") < failed_sync
+    assert failed_sync < release.index("throw std::runtime_error") < release.index("workspace = Workspace()")
+    checked = _function_body(source, "void acl_release_operator_workspace(int device)")
+    assert "release_workspace(owner, true);" in checked
     assert release.index("aclrtSynchronizeStream") < release.index("workspace = Workspace()")
     assert release.index("workspace = Workspace()") < release.index("allocator->free(")
     assert "previous.address, previous.size, previous.allocation" in release

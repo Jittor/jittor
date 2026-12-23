@@ -3,6 +3,7 @@
 #include "acl_jittor.h"
 #include "ops/composite/getitem_op.h"
 #include "ops/composite/setitem_op.h"
+#include "aclops/gather_scatter_op_acl.h"
 #include "runtime/async_exec.h"
 #include "runtime/backend.h"
 #include "runtime/device_state.h"
@@ -229,7 +230,55 @@ string prepare_getitem(GetitemOp* op, PreparedIndex& prepared, bool check_storag
     return {};
 }
 
+string prepare_strided_grad_scatter_add(SetitemOp* op) {
+    if (!op->acl_strided_grad_index || op->op != ns_add)
+        return "ACL additive scatter requires proven gradient indices";
+    if (op->inputs().size() != 3 || op->outputs().size() != 1)
+        return "strided-gradient scatter requires base, value and index inputs";
+    if (op->vs.n != 1 || !op->vs.slices[0].is_var() ||
+        op->vs.slices[0].var != op->input(2) ||
+        op->vs.slices[0].var != op->acl_strided_grad_index)
+        return "strided-gradient scatter requires its proven dynamic index input";
+    auto* base = op->input(0);
+    auto* values = op->input(1);
+    auto* index = op->input(2);
+    auto* output = op->output(0);
+    if (base != op->acl_strided_grad_base ||
+        values != op->acl_strided_grad_values ||
+        index != op->acl_strided_grad_index ||
+        output != op->acl_strided_grad_output)
+        return "strided-gradient scatter inputs changed after provenance was recorded";
+    if (base->shape.size() != 1 || values->shape.size() != 1 ||
+        index->shape.size() != 1 || output->shape != base->shape ||
+        values->shape != index->shape || values->num != index->num)
+        return "strided-gradient scatter requires matching one-dimensional tensors";
+    if (base->dtype() != ns_float32 || values->dtype() != ns_float32 ||
+        output->dtype() != ns_float32 || index->dtype() != ns_int64)
+        return "strided-gradient scatter requires float32 data and int64 indices";
+    for (auto* tensor : {base, values, index, output})
+        if (!tensor->is_contiguous())
+            return "strided-gradient scatter requires contiguous tensors";
+    if (base->num <= 0 || index->num <= 0 || index->num != values->num)
+        return "strided-gradient scatter requires nonempty consistent element counts";
+    int device = -1;
+    for (auto* tensor : {base, values, index, output}) {
+        auto reason = acl_storage(tensor, device);
+        if (!reason.empty()) return reason;
+    }
+    // Scatter Add reads the base, so require a fresh destination and prohibit
+    // aliasing with any input. Strided views and batched constant slices
+    // prove index bounds for this exact base before attaching the marker.
+    for (auto* tensor : {base, values, index})
+        if (output->shares_allocation_with(tensor))
+            return "strided-gradient scatter output must not alias its inputs";
+    if (base->num != output->num || op->acl_strided_grad_index_bound != base->num)
+        return "strided-gradient scatter base/index bound differs";
+    return {};
+}
+
 string prepare_setitem(SetitemOp* op, PreparedIndex& prepared, bool check_storage = true) {
+    if (op->op == ns_add && op->acl_strided_grad_index)
+        return prepare_strided_grad_scatter_add(op);
     if (op->inputs().size() != 2 || op->outputs().size() != 1)
         return "advanced or invalid setitem arity";
     if (op->op != ns_void) return "native ACL setitem reduction is not implemented";
@@ -318,6 +367,12 @@ void finish_copies(Var* output, bool copied) {
 std::string acl_getitem_unsupported_reason(Op* op, bool check_storage) {
     PreparedIndex prepared;
     return prepare_getitem(static_cast<GetitemOp*>(op), prepared, check_storage);
+}
+
+bool acl_setitem_uses_scatter_add(Op* base) {
+    auto* op = static_cast<SetitemOp*>(base);
+    return op->acl_strided_grad_index && op->op == ns_add &&
+        prepare_strided_grad_scatter_add(op).empty();
 }
 
 std::string acl_setitem_unsupported_reason(Op* op, bool check_storage) {

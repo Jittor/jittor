@@ -79,9 +79,27 @@ void reject(BackendOps ops) {
 }
 int main() {
     static_assert(!std::is_copy_constructible<BackendRegistry>::value, "owner");
+    // Capability checks are passive. A query pair alone is not an opt-in.
+    auto native = complete();
+    native.id = BackendId::Acl;
+    native.execution.per_thread_compute_stream = false;
+    assert(!native.supports_public_streams());
+    native.stream_query = [](BackendStream) { ++calls; return true; };
+    assert(!native.supports_public_streams());
+    native.event_query = [](BackendEvent) { ++calls; return true; };
+    assert(native.supports_public_streams());
+    native.execution.per_thread_compute_stream = true;
+    assert(!native.supports_public_streams());
+    native.execution.per_thread_compute_stream = false;
+    for (auto id : {BackendId::Cpu, BackendId::Cuda, BackendId::Rocm, BackendId::Corex}) {
+        native.id = id;
+        assert(!native.supports_public_streams());
+    }
+    assert(!calls);
     auto bad = complete(); bad.abi_version = 0; reject(bad);
     bad = complete(); bad.abi_version = 1; reject(bad);
     bad = complete(); bad.abi_version = 4; reject(bad);
+    bad = complete(); bad.abi_version = 5; reject(bad);
     bad = complete(); bad.struct_size = 0; reject(bad);
     bad = complete(); bad.struct_size = offsetof(BackendOps, execution); reject(bad);
     bad = complete(); bad.name = nullptr; reject(bad);

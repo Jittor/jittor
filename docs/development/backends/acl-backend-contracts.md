@@ -216,3 +216,107 @@ SDK/发射器日志仍有助于失败归因，但没有回退日志行并不是�
 
 把卡型号、CANN 版本、所选节点、设备驻留与零回退尝试增量随结果一起记录（见
 [NPU 验证模板](../testing/npu-validation-templates.md)）。仅主机或静态通过永远不能关闭设备验收。
+
+
+## 显式算子 workspace 观察与释放
+
+`jt.core.acl_workspace_info(device)` 在 executor 锁内读取一个逻辑设备已有的
+ACL scratch owner。查询不提交图、不初始化 ACL、不分配 workspace，也不读取张量值。
+返回的独立记录包含 current bytes/address、allocator 名称/地址/设备/类型、allocation ID、
+stream、全局 retired workspace 数量/字节数，以及仍存活的 device graph 数量。
+workspace 本身不是 Var，因此 allocator-used 可能包含无法在 Var graph dump 中找到的空间。
+指针值不能证明物理驻留、其他 allocation 的归属或 allocator 峰值。
+
+`jt.core.acl_release_workspace(device)` 是显式执行边界，与普通同步和垃圾回收分开。
+它在 flush 前拒绝任何正在捕获或仍存活的可执行 device graph，强同步并清空待执行工作，
+取得 executor 锁后再次检查 graph guard，并要求所请求的逻辑设备已被选中。
+随后等待 scratch owner 记录的 stream，仅通过原 allocator 和 allocation ID 释放该 scratch。
+参数、梯度、optimizer state 和执行策略均不改变；后续算子可以重新分配 workspace。
+普通同步不会因此自动丢弃每次 workspace。
+
+两个接口都要求 ACL build，不支持的 build 会报错，不伪造空的加速器统计。
+Host 生命周期测试用 fake ACL/allocator 编译实际 owner 与公开边界，不构成 NPU 资格。
+真实设备资格须观察 scratch 增长、查询与释放，核实仍存活张量的值与 owner 未变，
+以独立数值检查复算原算子，并验证 live capture 期间释放被拒绝。
+单独降低 pool 计数不能证明 card-wide free memory 已增加。
+
+
+## 公共 NPU Stream/Event 的第一阶段源码合同
+
+本节记录待构建、待真实设备验收的源码实现，不扩大旧组件、模型或完整场景资格。
+公共 Torch 对象由 `compat/torch/installers/npu_streams.py` 唯一持有，安装器将同一
+类对象发布到 `torch.npu` 与 `torch.npu.streams`，不复用 CUDA 的逻辑流实现。
+
+Core 持有真实 ACL stream、借用的默认流和按设备惰性创建的 event。原生句柄仅供
+观察，不作为调用者可伪造的能力参数。公共对象、已记录事件和排队 wait 保留相应
+真实资源的所有权。切流先按旧选择提交 pending lazy 图，再发布新选择；ACL kernel
+launch 及 compute/copy 入口使用实际选中流。流 context 在正常和异常退出时恢复
+源设备、目标设备各自原有选择。
+
+首期明确要求 `async_execution=0`、单一公共调用线程、启用可共享 SFRL 且关闭 NFEF；
+不满足时拒绝，不偷偷改 flag。仅支持 priority0、blockingFalse、IPCFalse、同设备
+wait 和计时；选中公共流时拒绝图捕获/重放。priority getter 按真实 Native 的不支持
+行为报错，不填数字。未记录 event 的 query/wait 保留真实 true/None 合同；已记录
+查询调用 CANN，严格区分编码相反的 stream/event 完成枚举，错误与未知状态都报错。
+
+`record_stream` 将真实 stream lease 登记在 allocation owner，覆盖全部 view/share；
+最后一个 owner 释放时才录完成事件，直到所有真实 event 完成才释放保存的原始
+allocator/pointer/span/token。因此登记后继续提交的工作也受保护。缓存策略池按
+选中流隔离，避免跨流提前复用；回收不猜测完成状态。
+
+BackendOps ABI6 尾部新增可选 native query 回调，并保留 ABI5 的
+`copy_strided_from_dense`。所有 backend provider/Core DSO 必须配套重建。未提供
+query 的其他 backend 仍可注册，公共 ACL 查询则明确拒绝缺失的回调。
+
+每设备内存接口读取真实 Jittor 池计数和峰值，相对 PyTorch allocator 仍标近似：
+不同流的池分别保留峰值。`memory_stats` 仅导出 Core 真正记录的计数，不伪造流同步
+次数。设备属性仅提供实际 CANN name 和驱动 total_memory，旧 cached 别名绑定同一
+真实 reservation/reset owner。
+
+新增通用 NPU 回归源码覆盖嵌套/异常/跨设备恢复、真实 producer/event/wait/consumer
+数值、计时、登记后仍有工作时的 view 生命周期、每设备内存和显式拒绝分支。Host
+owner/status 合约与语法检查不能替代实卡；计时事件改用
+`aclrtCreateEventExWithFlag(TIME_LINE)` 尤须在 CANN8.5 实测 timing 与重复 record。
+
+DeepSpeed 的整体准入仍独立。`initial_seed`、`default_generators`、
+`_lazy_call(callback)` 和七类 NPU Tensor typed constructor 本阶段未实现，不能为其
+捏造 seed、丢弃 callback、返回假 tensor 或声称 ZeRO/engine 已支持。
+
+
+## NPU 公共初始化、全局 RNG 与 typed constructors
+
+BackendOps ABI7 在 ABI6 query 回调之后增加可选的原生 initialize 和被动
+initialization_state 回调。所有后端表和相关二进制必须完整重建；ABI5
+copy_strided、ABI6 stream/event query 的字段和语义保留。只有 ACL 提供此
+生命周期 owner，其他后端的空回调明确表示未实现。
+
+ACL 唯一的 initialize_locked 在真实 aclInit、设备发现和初始选择成功后发布
+本 PID；shutdown 撤回 ready。被动 snapshot 不调用 CANN、不取驱动锁、不初始化。
+torch.npu.is_initialized 还必须满足 canonical Python owner 在本 PID 完成了所有
+deferred callbacks。原生 ready 不等于 Python 初始化完成，回调期间仍返回 false。
+
+首次 Python 初始化当前只接受 async_execution=0；async1 明确拒绝，不修改 flag。
+安全路径是 Python facade/显式 NPU factory → 原 async_exec_wait → ExecutorEntryScope
+→ Python initialization lock → 原生初始化 → 发布真实 global Generators → FIFO 回调
+→ Python complete → native frontend-complete PID。成功正常路径只执行一次；回调失败时
+保留整个队列、保留原异常 cause、initialized 仍 false，重试从第一条回调重新执行。
+回调自己重入 lazy_init 会返回；回调的实际 NPU 工作在同线程初始化作用域内允许。
+
+真实 ACL allocation、copy、compute-stream、stream/event 创建与提交入口会检查
+frontend pending。纯设备发现不会 drain。无 GIL 的首次 native worker、以及已经进入
+Executor 的首次 direct Core batch，均在设备工作之前明确拒绝，保留 pending；必须先在
+安全 Python 边界显式 torch.npu.init。不会从任意 C++ worker 获取 GIL 或在半个执行图中
+调用 Python，也不会通过强制初始化、修改调度或丢弃 callback 绕过此限制。
+未安装 Torch facade 的原生 Jittor 没有 Python 队列，原路径保持。
+
+default_generators 初始为 ()，实际 native 初始化之后、回调之前发布同一 canonical
+Generator 类的每设备 ACL global-state view。initial_seed 读取真实 rng_initial_seed；
+manual_seed、state save/restore 使用原 ACL RNG owner。随机数算法与状态格式属于
+Jittor，不能宣称与 PyTorch 的随机序列或原生 RNG state 字节相同。私有
+torch.Generator('npu') 及 global view pickle 当前明确未实现，不能借 CUDA handle。
+
+七种 legacy NPU typed constructors 绑定 canonical npu_types 类，使用共享真实 typed
+factory 的显式 npu placement；不改变 CPU/CUDA 默认路径。它们接受位置参数；
+关键字当前拒绝。dtype/设备不获支持时保留真实运行错误，不转 CPU 或降精度。
+这些接口源码不构成设备、双 rank HCCL、DeepSpeed Zero2 或模型支持证据；需要独立
+Native/Candidate 初始化失败重试、回调内实际工作、两设备 RNG 与 typed 数值门禁。

@@ -150,6 +150,14 @@ DEF_IS(uint64, T) from_py_object(PyObject* obj) {
 }
 #endif
 
+// A native C++ float is a binary32 result carrier. Python's float can
+// represent every finite value exactly after the standard double promotion.
+// Keep output conversion in this canonical family; do not change the native
+// result type or add unrelated float argument-conversion policy.
+DEF_IS(float32, PyObject*) to_py_object(const T& a) {
+    return PyFloat_FromDouble(static_cast<double>(a));
+}
+
 // float64
 DEF_IS(float64, bool) is_type(PyObject* obj) {
     return PyFloat_CheckExact(obj) || PyLong_CheckExact(obj);
@@ -283,11 +291,8 @@ DEF_IS(DumpGraphs, bool) is_type(PyObject* obj) {
 DEF_IS(DumpGraphs, PyObject*) to_py_object(T&& a) {
     PyObjHolder obj(_PyObject_New(&PyjtDumpGraphs));
     auto ptr = GET_RAW_PTR(T, obj.obj);
-    new (ptr) T();
-    ptr->hold_vars = std::move(a.hold_vars);
-    ptr->nodes_info = std::move(a.nodes_info);
-    ptr->inputs = std::move(a.inputs);
-    ptr->outputs = std::move(a.outputs);
+    new (ptr) T(std::move(a));
+    GET_INITED_FLAG(T, 0, obj.obj) = 1;
     return obj.release();
 }
 
@@ -311,6 +316,26 @@ DEF_IS(MemInfo, PyObject*) to_py_object(const T& a) {
 }
 
 DEF_IS(MemInfo, const T&) from_py_object(PyObject* obj) {
+    return GET_RAW_PTR(T, obj);
+}
+
+// ACL workspace metadata uses the same detached value-copy protocol.
+// AclWorkspaceInfo
+struct AclWorkspaceInfo;
+EXTERN_LIB PyTypeObject PyjtAclWorkspaceInfo;
+DEF_IS(AclWorkspaceInfo, bool) is_type(PyObject* obj) {
+    return Py_TYPE(obj) == &PyjtAclWorkspaceInfo;
+}
+
+
+DEF_IS(AclWorkspaceInfo, PyObject*) to_py_object(const T& a) {
+    PyObjHolder obj(_PyObject_New(&PyjtAclWorkspaceInfo));
+    auto ptr = GET_RAW_PTR(T, obj.obj);
+    new (ptr) T(a);
+    return obj.release();
+}
+
+DEF_IS(AclWorkspaceInfo, const T&) from_py_object(PyObject* obj) {
     return GET_RAW_PTR(T, obj);
 }
 

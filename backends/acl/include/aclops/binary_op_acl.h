@@ -10,9 +10,14 @@ namespace jittor
 
     protected:
         bool allowsFlattenedElementwise() const override { return true; }
-        // Every CANN binary broadcasts its operands, so a one-element operand
-        // may be handed over as a one-element tensor.
-        bool collapsesScalarInputs() const override { return true; }
+        // The GE v1 ABI receives dense, expanded operands. ACLNN binary
+        // kernels can consume the compact form of a scalar expansion.
+        bool collapsesScalarInputs() const override
+        {
+            return name != "LeftShift" && name != "RightShift";
+        }
+
+        void executeGraphBinary();
 
         void executeOp(AclOpRegistry::const_iterator &it) override;
     };

@@ -35,6 +35,11 @@
 #include "mem/swap.h"
 #include "core/executor.h"
 #include "bindings/pybind/py_var_tracer.h"
+#include "runtime/executor_entry.h"
+#ifdef IS_ACL
+#include "acl_runtime.h"
+#include "acl_workspace.h"
+#endif
 
 namespace jittor {
 
@@ -345,6 +350,42 @@ MemInfo::MemInfo(bool query_device) {
     }
     total_cpu_used = cpu_total;
     total_cuda_used = gpu_total;
+}
+
+vector<int64> device_memory_info(int device) {
+    USER_CHECK(device >= 0 && device < get_device_count())
+        << "Accelerator device is out of range:" << device;
+    size_t free = 0, total = 0;
+    backend_ops(accelerator_backend_id()).memory_info(device, free, total);
+    return {static_cast<int64>(free), static_cast<int64>(total)};
+}
+
+AclWorkspaceInfo acl_workspace_info(int device) {
+#ifdef IS_ACL
+    USER_CHECK(device >= 0 && device < 64) << "Invalid ACL workspace device";
+    ExecutorEntryScope entry;
+    return acl_operator_workspace_info(device);
+#else
+    USER_CHECK(false) << "ACL workspace metadata requires an ACL build";
+    return {};
+#endif
+}
+
+void acl_release_workspace(int device) {
+#ifdef IS_ACL
+    USER_CHECK(device >= 0 && device < 64) << "Invalid ACL workspace device";
+    // Waiting on a stream being captured is invalid. Reject before sync_all
+    // can submit or wait; a second check inside the owner closes the window.
+    USER_CHECK(acl_live_graphs() == 0)
+        << "Cannot release ACL workspace while a captured graph is alive or recording";
+    // Drain before taking the executor lock: the async worker needs that lock
+    // to finish. sync_all enters the normal executor/async drain path.
+    sync_all(true);
+    ExecutorEntryScope entry;
+    acl_release_operator_workspace(device);
+#else
+    USER_CHECK(false) << "ACL workspace release requires an ACL build";
+#endif
 }
 
 // The static snapshot only supplies host capacity. cudaMemGetInfo would

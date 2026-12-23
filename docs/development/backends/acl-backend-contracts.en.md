@@ -287,3 +287,143 @@ Record the card model, CANN version, selected node, device residency and the
 zero fallback-attempt delta with the result (see
 [NPU validation templates](../testing/npu-validation-templates.en.md)). A host-only or static
 pass never closes device acceptance.
+
+
+## Explicit operator-workspace observation and release
+
+`jt.core.acl_workspace_info(device)` snapshots the existing ACL scratch owner for
+one logical device under the executor lock. It does not flush a graph, initialize
+ACL, allocate a workspace, or read tensor payloads. The detached record reports
+current bytes/address, allocator name/address/device/kind, allocation ID, stream,
+global retired-workspace count/bytes, and the number of live device graphs. The
+current workspace is not a Var: allocator-used bytes can include it even when a
+Var graph dump has no corresponding node. Pointer values do not establish physical
+residency, ownership of another allocation, or allocator peak usage.
+
+`jt.core.acl_release_workspace(device)` is an explicit execution boundary, separate
+from ordinary synchronization and garbage collection. It rejects any in-progress
+capture or live executable device graph before flushing, drains pending execution
+with a strong synchronization, takes the executor lock, checks the graph guard
+again, and requires the requested logical device to be current. It then waits on
+the scratch owner's recorded stream and frees only that scratch block through the
+same allocator and allocation ID. Parameters, gradients, optimizer state, and
+execution policy are not changed. The next operator can allocate a workspace
+again. No workspace is automatically discarded by every synchronization call.
+
+Both APIs require an ACL build; unsupported builds raise rather than fabricating
+empty accelerator statistics. The host lifecycle test compiles the actual scratch
+owner and public boundaries against fake ACL/allocator services. It is not NPU
+qualification. Real-device qualification must observe workspace growth, query and
+release, prove live tensor values/owners unchanged, rerun the original operator
+with independent numerical checks, and verify that release rejects a live capture.
+A lower pool counter alone does not prove that card-wide free memory increased.
+
+
+## Public NPU stream/event implementation: first source stage
+
+This is a source contract, pending build and real device acceptance. It does
+not extend any historical component, model or complete-scene qualification.
+The canonical Torch owner is `compat/torch/installers/npu_streams.py`; the
+installer publishes the same class objects in `torch.npu` and
+`torch.npu.streams`. It does not reuse the CUDA logical stream implementation.
+
+Core owns real ACL streams, borrowed default streams and device-lazy events.
+Native handles are observations, not caller-supplied capabilities. Each public
+object retains its Core resource owner, and a recorded event/wait retains the
+actual native resources it depends on. Stream selection submits the pending
+lazy graph under the previous selection before publishing the next selection.
+Both ACL kernel launch and the compute/copy gateways use the selected native
+stream. A stream context restores the source and destination device selections
+on normal and exceptional exit.
+
+The admitted first subset requires `async_execution=0`, one public calling
+thread and the sharing SFRL allocator with NFEF disabled. An unsupported
+configuration raises; no flag is changed to obtain admission. Only priority
+zero, nonblocking/non-IPC events, same-device waits and timing are implemented.
+Graph capture/replay on a selected public stream is rejected. Priority reading
+raises an unsupported error, as genuine Native did; no priority value is
+invented. Unrecorded event query/wait follows the observed true/None contract.
+Recorded queries call CANN and distinguish its reversed stream/event enum
+encodings; driver errors and unknown statuses raise.
+
+`record_stream` registers a genuine stream lease against the allocation owner,
+including every view/share. The last owner release records actual completion
+events. The exact underlying allocator/pointer/span/token stays held until
+all those events query complete. It therefore also protects work submitted
+after registration. Allocator policy pools are separated by selected stream,
+preventing one stream from reusing another stream's cached blocks. Collection
+can release only genuinely unused storage; it does not guess completion.
+
+BackendOps ABI 6 appends optional native stream/event query callbacks and
+preserves ABI 5's `copy_strided_from_dense` member. All backend providers and
+Core DSOs must be rebuilt together. A backend without query callbacks remains
+registrable; public ACL queries explicitly reject missing callbacks.
+
+The public per-device memory functions read the real Jittor pool counters and
+peaks. Their fidelity remains approximate relative to PyTorch's allocator:
+multiple stream pools retain their own peaks. `memory_stats` exports only the
+counters Core records and does not fabricate a stream-synchronization count.
+Device properties expose only the actual CANN name and driver total memory.
+Cached-memory aliases delegate to the same native reservation/reset owners.
+
+The generic NPU regression source covers nested/exception/cross-device restore,
+real producer/event/wait/consumer values, timing, view lifetime including work
+after registration, per-device memory and explicit parameter refusals. Host
+owner/status fixtures and syntax checks are separate from actual NPU evidence.
+The timing-event change to `aclrtCreateEventExWithFlag(TIME_LINE)` specifically
+requires a CANN 8.5 timing and repeated-record device gate.
+
+DeepSpeed admission remains separate. This stage does not implement
+`initial_seed`, `default_generators`, `_lazy_call(callback)` or the seven NPU
+typed Tensor constructors. No seed, callback effect, tensor result or complete
+ZeRO/engine support is claimed for those still-pending consumers.
+
+
+## Public NPU initialization, global RNG and typed constructors
+
+BackendOps ABI 7 appends optional native initialize and passive initialization_state
+callbacks after the ABI 6 queries. Rebuild every backend table and related binary.
+The ABI 5 copy_strided and ABI 6 stream/event query fields keep their semantics.
+Only ACL supplies this lifecycle owner; null callbacks on other backends mean
+unsupported, never a build-flag prediction of readiness.
+
+The sole ACL initialize_locked publishes its real PID only after aclInit, device
+discovery and initial selection succeed. Shutdown withdraws readiness. Its passive
+snapshot performs no driver call, mutex acquisition or initialization. The canonical
+Python facade must also have completed deferred callbacks in this PID before
+torch.npu.is_initialized returns true; native readiness alone is insufficient.
+
+First Python initialization currently requires async_execution=0. Async1 is refused
+without changing the flag. The safe chain is Python facade/explicit NPU factory ->
+original async_exec_wait -> ExecutorEntryScope -> Python initialization lock ->
+native initialization -> global Generator publication -> FIFO callbacks -> Python
+complete -> native frontend-complete PID. Normal successful initialization executes
+once. On a callback error the complete queue is retained, the original error remains
+its cause and initialized stays false. A retry replays the queue from its first
+callback, including previous successes. Callback reentry into lazy_init returns;
+actual NPU work from that same initialization thread is permitted.
+
+Actual ACL allocation, copy, compute-stream and stream/event creation/submission
+gateways check pending frontend initialization. Discovery alone never drains it.
+A first native worker call without a GIL, or first direct Core work already inside
+the executor, is explicitly refused before device work while keeping it pending.
+Initialize torch.npu at a safe Python boundary first. No arbitrary C++ worker
+acquires a GIL or runs Python halfway through an execution graph. Scheduling flags
+are never changed and callbacks are not discarded. Native Jittor without an
+installed Torch facade has no Python callback queue and keeps its original path.
+
+default_generators starts as (). After real native initialization and before the
+callbacks it publishes stable per-device ACL global-state views of the canonical
+Generator class. initial_seed reads rng_initial_seed; seeding and state restoration
+use the original ACL RNG owner. Jittor owns the random algorithm and state format;
+neither PyTorch random-sequence parity nor native RNG-state byte identity is claimed.
+Private torch.Generator('npu') and pickling global ACL views remain explicitly
+unsupported; CUDA generator handles are not used as substitutes.
+
+Seven canonical npu_types legacy constructors use the shared actual typed factory
+with explicit NPU placement while retaining existing CPU/CUDA default paths.
+Positional arguments are accepted; keywords are currently refused. Unsupported
+device/dtype operations retain their real runtime error without host fallback or
+precision reduction. This source grants no device, two-rank HCCL, DeepSpeed Zero2
+or model support. Separate matched Native/Candidate gates must cover failed-init
+retry, actual callback work, per-device RNG and typed values.

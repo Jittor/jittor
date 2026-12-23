@@ -1,5 +1,7 @@
 from collections import OrderedDict
 
+from ._indexing import (broadcast_indices, check_mask_shape, expand_axes, full_slice,
+                        indexed_shape, normalize_indices, single_tensor_axis)
 from ._attributes import attribute_program
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._core.var import device_scope_like
@@ -17,58 +19,36 @@ from .gather_scatter_op import IndexCopyACL
 from .._soc import kernel_available, soc_name
 
 
-def caculate_shape(tensors):
-    if isinstance(tensors, jt.Var):
-        # tensors = tensors[0]
-        return tensors.shape
-    elif isinstance(tensors, (int, float)):
-        return []
-    elif isinstance(tensors, (list, tuple)):
-        # return [caculate_shape(tensor) for tensor in tensors]
-        sub_shape = caculate_shape(tensors[0])
-        return [len(tensors)] + sub_shape
-    else:
-        raise TypeError("setitem does not support shape metadata for {}".format(type(tensors)))
-
-
-def can_broadcast_and_shape(shape1, shape2):
-    """
-    检查两个张量是否可以广播，并返回广播后的形状。
-
-    参数:
-    - shape1: 第一个张量的形状（tuple 或 list）
-    - shape2: 第二个张量的形状（tuple 或 list）
-
-    返回:
-    - can_broadcast: 布尔值，表示是否可以广播
-    - broadcast_shape: 如果可以广播，返回广播后的形状；否则返回 None
-    """
-    # 将形状转换为元组，以防输入是列表
-    shape1 = tuple(shape1)
-    shape2 = tuple(shape2)
-
-    # 使两个形状的长度一致，通过在前面补1
-    len1, len2 = len(shape1), len(shape2)
-    if len1 < len2:
-        shape1 = (1,) * (len2 - len1) + shape1
-    elif len2 < len1:
-        shape2 = (1,) * (len1 - len2) + shape2
-
-    broadcast_shape = []
-
-    # 从最后一维开始检查每一维度
-    for dim1, dim2 in zip(shape1, shape2):
-        if dim1 == dim2:
-            broadcast_shape.append(dim1)
-        elif dim1 == 1:
-            broadcast_shape.append(dim2)
-        elif dim2 == 1:
-            broadcast_shape.append(dim1)
-        else:
-            # 如果在某一维度上不兼容，则不能广播
-            return False, None
-
-    return True, tuple(broadcast_shape)
+def _row_mask_index_copy(x, slices, value):
+    """Assign x[..., row, mask] without expanding a grid of coordinates."""
+    if not (isinstance(slices, tuple) and len(slices) == 3
+            and slices[0] is Ellipsis and type(slices[1]) is int
+            and isinstance(slices[2], jt.Var) and slices[2].ndim == 1
+            and _jittor_dtype_name(slices[2].dtype) == "bool"
+            and x.ndim >= 2 and isinstance(value, jt.Var)
+            and _jittor_dtype_name(value.dtype) == _jittor_dtype_name(x.dtype)
+            and _jittor_dtype_name(x.dtype) in ("int32", "int64")):
+        return None
+    _, row, mask = slices
+    height, width = x.shape[-2:]
+    if not -height <= row < height:
+        raise IndexError("row index is out of bounds")
+    check_mask_shape(mask, x.shape, x.ndim - 1)
+    # Both axes collapse into the final index_copy axis. Each prefix
+    # independently receives the same selected column indices.
+    if row < 0:
+        row += height
+    prefix = tuple(x.shape[:-2])
+    index = mask.nonzero()
+    count = index.shape[0]
+    if tuple(value.shape) != prefix + (count,):
+        return None
+    if count == 0 or 0 in prefix:
+        return x.clone()
+    index = index.reshape((count,)).int64() + row * width
+    flat = x.contiguous().reshape(prefix + (height * width,))
+    result = IndexCopyACL()(flat, flat.ndim - 1, index, value.contiguous())
+    return result.reshape(x.shape)
 
 
 _SINGLE_AXIS_NORM_CACHE = OrderedDict()
@@ -116,22 +96,11 @@ def _single_axis_index_copy(x, slices, value):
         and all(size > 0 for size in x.shape)
     ):
         return None
-    indexed_axis = None
-    for dim, item in enumerate(slices):
-        if isinstance(item, jt.Var):
-            if indexed_axis is not None:
-                return None
-            indexed_axis = dim
-        elif not (
-            isinstance(item, slice)
-            and item.start is None and item.stop is None and item.step is None
-        ):
-            return None
-    if indexed_axis is None:
+    selected = single_tensor_axis(slices, x.ndim, jt.Var)
+    if selected is None:
         return None
-    index = slices[indexed_axis]
-    if (index.ndim != 1 or int(index.shape[0]) == 0
-            or _jittor_dtype_name(index.dtype) not in ("int32", "int64")):
+    indexed_axis, index = selected
+    if not index.shape[0] or _jittor_dtype_name(index.dtype) not in ("int32", "int64"):
         return None
     shape = list(x.shape)
     shape[indexed_axis] = int(index.shape[0])
@@ -190,22 +159,18 @@ class SetItemACL(jt.Function):
         self.type_ = "notype"
         self.value_var = True
 
-    def stride(self, x, dim):
-        stride = 1
-        for i in range(dim + 1, len(x.shape)):
-            stride *= x.shape[i]
-        return stride
-
     def execute(self, x, slices, value):
         self.x_shape = x.shape
         self.input_slice = slices
+        direct = _row_mask_index_copy(x, slices, value)
+        if direct is not None:
+            return direct
         if not isinstance(value, jt.Var):
             self.value_var = False
         if isinstance(slices, jt.Var):
             if _jittor_dtype_name(slices.dtype) == "bool":
+                check_mask_shape(slices, x.shape)
                 if 0 < slices.ndim < x.ndim:
-                    if tuple(slices.shape) != tuple(x.shape[:slices.ndim]):
-                        raise IndexError("setitem mask must match the indexed dimensions")
                     # A prefix mask selects whole trailing rows. Keep the
                     # nonzero coordinates paired, rather than constructing
                     # a Cartesian product of the indexed axes.
@@ -236,8 +201,6 @@ class SetItemACL(jt.Function):
                     value = jt.full((x.numel(),), value, dtype=x.dtype)
                 elif scalar_value:
                     value = value.broadcast((x.numel(),)).contiguous()
-                if slices.shape != x.shape:
-                    raise ValueError("setitem mask shape must match input shape")
                 if len(value.shape) != 1:
                     raise ValueError("setitem mask value must be 1D")
                 if self.value_var and not scalar_value:
@@ -264,16 +227,10 @@ class SetItemACL(jt.Function):
             cast_value = value.int32() if isinstance(value, jt.Var) else value
             return SetItemACL()(x.int32(), slices, cast_value).cast("bool")
 
-        # assert isinstance(value,jt.Var), "value must be jt.Var"
-        # self.value_shape = value.shape
         if not isinstance(slices, tuple):
             slices = (slices,)
-        slices = list(slices)
-        for i, s in enumerate(slices):
-            if isinstance(s, int) and s < 0:
-                slices[i] = x.shape[i] + s
-        slices = tuple(slices)
-        slices_list = list(slices)
+        slices = normalize_indices(x.shape, slices)
+        self.input_slice = slices
 
         direct = _single_axis_index_copy(x, slices, value)
         if direct is not None:
@@ -293,18 +250,16 @@ class SetItemACL(jt.Function):
         # (``start``/``stop``/``step`` set) mixed with a Var index keeps
         # raising below -- its begin/end is itself dynamic in a way this
         # construction does not cover.
-        def _is_full_slice(s):
-            return isinstance(s, slice) and s.start is None and s.stop is None and s.step is None
-        has_var_index = any(isinstance(s, jt.Var) for s in slices_list)
-        mixable = has_var_index and all(
-            isinstance(s, jt.Var) or isinstance(s, int) or _is_full_slice(s)
-            for s in slices_list
-        )
+        # Adjacent tensor indices are paired. Only full slices introduce
+        # independent axes. Do not turn x[rows, cols] into a Cartesian product.
+        mixable = (any(isinstance(s, jt.Var) for s in slices)
+                   and any(full_slice(s) for s in slices)
+                   and all(isinstance(s, (jt.Var, int)) or full_slice(s) for s in slices))
         if mixable:
-            ndim_idx = len(slices_list)
+            ndim_idx = len(slices)
             axis_indices = []
             ok = True
-            for dim, s in enumerate(slices_list):
+            for dim, s in enumerate(slices):
                 if isinstance(s, jt.Var):
                     if s.ndim > 1:
                         ok = False
@@ -321,14 +276,8 @@ class SetItemACL(jt.Function):
                     shape[dim] = x.shape[dim]
                     idx = jt.arange(x.shape[dim]).int32().reshape(shape)
                 axis_indices.append(idx)
-            if ok:
-                broadcast_shape = axis_indices[0].shape
-                for idx in axis_indices[1:]:
-                    can, broadcast_shape = can_broadcast_and_shape(broadcast_shape, idx.shape)
-                    if not can:
-                        ok = False
-                        break
-            if ok:
+            broadcast_shape = broadcast_indices(axis_indices) if ok else None
+            if broadcast_shape is not None:
                 value_shape = list(broadcast_shape) + list(x.shape[ndim_idx:])
                 if isinstance(value, (int, float)):
                     value = jt.full(value_shape, value, dtype=x.dtype)
@@ -350,38 +299,23 @@ class SetItemACL(jt.Function):
                 )[0]
                 return result
 
-        # check slices contains slice type
-        contains_slice = False
-        for s in slices:
-            if not isinstance(s, jt.Var) and (isinstance(s, slice) or s == Ellipsis):
-                contains_slice = True
-                break
-        if all(isinstance(s, (int, slice)) or s is Ellipsis for s in slices):
-            contains_slice = True
+        contains_slice = (any(isinstance(s, slice) for s in slices)
+                          or all(isinstance(s, int) for s in slices))
         if not contains_slice:
             indices = []
-            value_shape = []
-            slices_len = len(slices)
-            boardcast_shape = caculate_shape(slices_list[0])
-            for ii in range(1, len(slices)):
-                dd, boardcast_shape = can_broadcast_and_shape(
-                    boardcast_shape, caculate_shape(slices_list[ii])
-                )
-                if dd is not True:
-                    raise ValueError("setitem indices cannot be broadcast")
-            value_shape = boardcast_shape
-            value_shape += x.shape[slices_len:]
-            if value_shape == []:
-                value_shape = [1]
+            value_shape = indexed_shape(x.shape, slices, "setitem")
             if isinstance(value, int) or isinstance(value, float):
-                value = jt.full(value_shape, value)
+                value = jt.full(value_shape, value, x.dtype)
                 self.value_shape = value_shape
             else:
                 # Pre-broadcast shape: grad reduces back to the caller's
                 # value shape, not the broadcast index shape.
                 self.value_shape = tuple(value.shape)
-            for ii in slices:
-                indices.append(jt.Var(ii).int32())
+                value = value.broadcast(value_shape).contiguous()
+            for dim, item in enumerate(slices):
+                index = item if isinstance(item, jt.Var) else jt.Var(item)
+                index = jt.ternary(index < 0, index + x.shape[dim], index)
+                indices.append(index.int32())
             if (
                 isinstance(slices[0], jt.Var)
                 or isinstance(slices[0], int)
@@ -404,22 +338,7 @@ class SetItemACL(jt.Function):
                 # result.sync()
                 return result
             raise NotImplementedError("ACL setitem index form is not supported")
-        if not contains_slice:
-            raise TypeError("setitem expects at least one slice index")
-        x_dim = len(x.shape)
-        slices = list(slices)
-        for s in slices:
-            if not isinstance(s, jt.Var) and s == Ellipsis:
-                slices = (
-                    slices[: slices.index(s)]
-                    + [slice(None, None, None)] * (x_dim - len(slices) + 1)
-                    + slices[slices.index(s) + 1 :]
-                )
-                break
-        slices = tuple(slices)
-        self.input_slice = slices
-        if len(slices) < x_dim:
-            slices += (slice(None, None, None),) * (x_dim - len(slices))
+        slices = expand_axes(slices, x.ndim)
         if not kernel_available("StridedSliceAssignV2"):
             return self._setitem_slice_index_put(x, slices, value)
         sizes = []

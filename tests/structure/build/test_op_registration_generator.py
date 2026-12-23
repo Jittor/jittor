@@ -86,3 +86,28 @@ def test_optional_libraries_declare_their_actual_backend_family(relative, expect
         assert backend == expected[target]
         found.add(target)
     assert found == set(expected)
+
+def test_setitem_acl_provenance_members_are_registered_and_null_initialized(tmp_path):
+    """The parser and both constructors must agree on all relayable Var* fields."""
+    header = ROOT / "src/ops/composite/setitem_op.h"
+    cc = ROOT / "src/ops/composite/setitem_op.cc"
+    names = ["acl_strided_grad_base", "acl_strided_grad_values",
+             "acl_strided_grad_index", "acl_strided_grad_output"]
+
+    generated = _load_generator(tmp_path)([str(header)])
+    registration = next(line.strip() for line in generated.splitlines()
+                        if "register_op_definition<SetitemOp>" in line)
+    registered = re.findall(r"VAR_MEMBER_NAME_AND_OFFSET\(([^,]+), SetitemOp\)", registration)
+    assert registered == names
+
+    header_text = header.read_text(encoding="utf8")
+    for name in names:
+        assert re.search(rf"^\s*Var\s*\*\s*{name}\s*;\s*$", header_text, re.M), name
+        assert not re.search(rf"^\s*Var\s*\*\s*{name}\s*=", header_text, re.M), name
+
+    cc_text = cc.read_text(encoding="utf8")
+    initializers = re.findall(r"SetitemOp::SetitemOp\([^{};]*\)\s*:\s*([^{}]*)\{", cc_text, re.S)
+    assert len(initializers) == 2, len(initializers)
+    for initializer in initializers:
+        for name in names:
+            assert re.search(rf"(?:^|,)\s*{name}\s*\(\s*nullptr\s*\)", initializer), (name, initializer)

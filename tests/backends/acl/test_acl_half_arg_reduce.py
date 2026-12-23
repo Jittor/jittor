@@ -92,3 +92,59 @@ def test_native_scalar_arg_reduce_keeps_existing_dimension_error(device, dim):
         scalar = jt.array(np.array(3, dtype="float16"), dtype="float16")
         with pytest.raises(RuntimeError, match="Invalid dim for arg_reduce"):
             jt.arg_reduce(scalar, "max", dim)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("npu", marks=pytest.mark.npu)])
+@pytest.mark.parametrize("case,dim", [("bert", -1), ("ties", 0), ("ties", -1), ("vector", 0)])
+@pytest.mark.parametrize("op", ["max", "min"])
+@pytest.mark.parametrize("keepdims", [False, True])
+def test_bfloat16_arg_reduce_preserves_values_indices_and_device(device, case, dim, op, keepdims):
+    if device == "npu":
+        require_accelerator("acl")
+        from jittor.backends.acl.kernels._soc import supports_bfloat16
+        if not supports_bfloat16():
+            pytest.skip("This CANN SoC does not support native BF16 reductions")
+    # Exactly representable BF16 values, including the original BERT logits
+    # shape and equal extrema whose first index must be selected.
+    source = {
+        "bert": [[-1.84375, 1.2265625], [-1.96875, 1.4140625]],
+        "ties": [[2, -1, 2, -1], [2, -5, 0, -5], [7, 3, 7, 0]],
+        "vector": [0, 2, -2, 2, -2],
+    }[case]
+    source = np.array(source, dtype="float32")
+    axis = dim % source.ndim
+    ids = getattr(np, "arg" + op)(source, axis=axis)
+    selected = np.take_along_axis(source, np.expand_dims(ids, axis), axis=axis)
+    expected_ids = np.expand_dims(ids, axis) if keepdims else ids
+    expected_values = selected if keepdims else np.squeeze(selected, axis=axis)
+    if source.ndim == 1 and not keepdims:
+        expected_ids = np.asarray(expected_ids).reshape(1)
+        expected_values = np.asarray(expected_values).reshape(1)
+    before = jt.core.backend_fallback_count()
+    with jt.runtime.scope(use_cuda=int(device == "npu"), use_acl=int(device == "npu")), forbid_backend_fallbacks():
+        indices, values = jt.arg_reduce(jt.array(source, dtype="bfloat16"), op, dim, keepdims)
+        jt.sync([indices, values], True)
+        assert indices.location() == values.location() == ("device" if device == "npu" else "cpu")
+        assert str(indices.dtype) == "int32" and str(values.dtype) == "bfloat16"
+        np.testing.assert_array_equal(indices.numpy(), expected_ids)
+        np.testing.assert_array_equal(values.float32().numpy(), expected_values)
+    assert jt.core.backend_fallback_count() == before
+
+
+@pytest.mark.npu
+@pytest.mark.parametrize("op", ["max", "min"])
+def test_bfloat16_arg_reduce_preserves_single_nan_and_infinities(op):
+    require_accelerator("acl")
+    from jittor.backends.acl.kernels._soc import supports_bfloat16
+    if not supports_bfloat16():
+        pytest.skip("This CANN SoC does not support native BF16 reductions")
+    source = np.array([[np.inf, 1, -np.inf], [1, np.nan, 2]], dtype="float32")
+    expected_ids = [0, 1] if op == "max" else [2, 1]
+    expected_values = [np.inf, np.nan] if op == "max" else [-np.inf, np.nan]
+    with jt.runtime.scope(use_cuda=1, use_acl=1), forbid_backend_fallbacks():
+        indices, values = jt.arg_reduce(jt.array(source, dtype="bfloat16"), op, -1)
+        jt.sync([indices, values], True)
+        assert indices.location() == values.location() == "device"
+        assert str(indices.dtype) == "int32" and str(values.dtype) == "bfloat16"
+        np.testing.assert_array_equal(indices.numpy(), expected_ids)
+        np.testing.assert_array_equal(values.float32().numpy(), expected_values)

@@ -1,5 +1,7 @@
+from ._indexing import check_mask_shape, expand_axes, indexed_shape, normalize_indices, single_tensor_axis
 from ._attributes import attribute_program, code_program
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._core.var import device_scope_like
 import jittor as jt
 import numpy as np
 
@@ -20,35 +22,18 @@ def _single_axis_gather_spec(x, slices):
     if (not jt.flags.no_grad or not soc_name().startswith("Ascend310P")
             or canonical_dtype_name(x.dtype) not in ("float16", "float32")):
         return None
-    items = list(slices) if isinstance(slices, tuple) else [slices]
-    ellipses = [axis for axis, item in enumerate(items) if item is Ellipsis]
-    if len(ellipses) > 1:
-        return None
-    if ellipses:
-        position = ellipses[0]
-        fill = x.ndim - len(items) + 1
-        if fill < 0:
-            return None
-        items[position:position + 1] = [slice(None)] * fill
-    items.extend([slice(None)] * (x.ndim - len(items)))
-    if len(items) != x.ndim:
-        return None
-    selected = None
-    for axis, item in enumerate(items):
-        if isinstance(item, jt.Var):
-            if (selected is not None or item.ndim != 1 or item.shape[0] <= 0
-                    or canonical_dtype_name(item.dtype) not in ("int32", "int64")):
-                return None
-            selected = (axis, item)
-        elif not (isinstance(item, slice) and item.start is None
-                  and item.stop is None and item.step is None):
-            return None
+    items = slices if isinstance(slices, tuple) else (slices,)
+    selected = single_tensor_axis(items, x.ndim, jt.Var)
     if selected is None or any(int(size) <= 0 for size in x.shape):
+        return None
+    index = selected[1]
+    if index.shape[0] <= 0 or canonical_dtype_name(index.dtype) not in ("int32", "int64"):
         return None
     # A mixed-device index keeps the existing path. Reading dispatch placement
     # is metadata only; it does not materialize or inspect any index values.
     from jittor._runtime.dispatch import dispatch_context
-    if dispatch_context(x).backend != "acl" or dispatch_context(selected[1]).backend != "acl":
+    source, target = dispatch_context(x), dispatch_context(index)
+    if source.backend != "acl" or (source.backend, source.device_id) != (target.backend, target.device_id):
         return None
     return selected
 
@@ -142,14 +127,16 @@ def single_axis_gather_acl(x, slices):
     return IndexSelectACL()(x, axis, index.int64())
 
 
-def _cached_slice_zero(shape, dtype):
-    device_id = int(getattr(jt.flags, "device_id", -1))
+def _cached_slice_zero(shape, x, device_id):
+    dtype = x.dtype
     key = (device_id, tuple(shape), _jittor_dtype_name(dtype))
     value = _slice_zero_cache.get(key)
     if value is not None:
         _slice_zero_cache.move_to_end(key)
         return value
-    value = jt.zeros(shape, dtype=dtype).stop_grad()
+    with device_scope_like(x), jt.runtime.scope(keep_graph=0):
+        value = jt.zeros(shape, dtype=dtype).stop_grad()
+        value.sync(False, False)
     _slice_zero_cache[key] = value
     if len(_slice_zero_cache) > 32:
         _slice_zero_cache.popitem(last=False)
@@ -174,18 +161,9 @@ def basic_slice_acl(x, slices):
         item is Ellipsis or (isinstance(item, slice) and item.step in (None, 1)) for item in slices
     ):
         return None
-    ellipsis = [i for i, item in enumerate(slices) if item is Ellipsis]
-    if len(ellipsis) > 1:
+    slices = expand_axes(slices, x.ndim)
+    if slices is None:
         return None
-    if ellipsis:
-        index = ellipsis[0]
-        fill = x.ndim - len(slices) + 1
-        if fill < 0:
-            return None
-        slices = slices[:index] + (slice(None),) * fill + slices[index + 1 :]
-    if len(slices) > x.ndim:
-        return None
-    slices += (slice(None),) * (x.ndim - len(slices))
 
     shape = tuple(int(size) for size in x.shape)
     begins = []
@@ -229,8 +207,10 @@ def basic_slice_acl(x, slices):
     if required_kernel and not kernel_available(required_kernel):
         return None
     inputs = [x]
-    for fill_shape in fill_shapes:
-        inputs.append(_cached_slice_zero(fill_shape, x.dtype))
+    if fill_shapes:
+        _, device_id = jt.core.dispatch_context([x])
+        inputs.extend(_cached_slice_zero(fill_shape, x, device_id)
+                      for fill_shape in fill_shapes)
     return acl_emit(program, inputs, [x.dtype], [output_shape])[0]
 
 
@@ -413,63 +393,12 @@ def _build_slice_program(shape, begins, ends, dtype):
         1 + len(fill_shapes),
         1,
         attr_code=forward_attr,
+        # The StridedSliceAssignV2 adjoint uses only dout and the bounds.
+        # The concat path still needs the explicitly constructed zero inputs.
+        extra_data=None if contiguous_last_axis else {"grad_uses_only_dout": 1},
         cuda_grad_src=[grad_src],
     )
     return program, output_shape, fill_shapes, (None if contiguous_last_axis else "StridedSliceAssignV2")
-
-
-def caculate_shape(tensors):
-    if isinstance(tensors, jt.Var):
-        # tensors = tensors[0]
-        return tensors.shape
-    elif isinstance(tensors, (int, float)):
-        return []
-    elif isinstance(tensors, (list, tuple)):
-        # return [caculate_shape(tensor) for tensor in tensors]
-        sub_shape = caculate_shape(tensors[0])
-        return [len(tensors)] + sub_shape
-    else:
-        raise TypeError("getitem does not support shape metadata for {}".format(type(tensors)))
-
-
-def can_broadcast_and_shape(shape1, shape2):
-    """
-    检查两个张量是否可以广播，并返回广播后的形状。
-
-    参数:
-    - shape1: 第一个张量的形状（tuple 或 list）
-    - shape2: 第二个张量的形状（tuple 或 list）
-
-    返回:
-    - can_broadcast: 布尔值，表示是否可以广播
-    - broadcast_shape: 如果可以广播，返回广播后的形状；否则返回 None
-    """
-    # 将形状转换为元组，以防输入是列表
-    shape1 = tuple(shape1)
-    shape2 = tuple(shape2)
-
-    # 使两个形状的长度一致，通过在前面补1
-    len1, len2 = len(shape1), len(shape2)
-    if len1 < len2:
-        shape1 = (1,) * (len2 - len1) + shape1
-    elif len2 < len1:
-        shape2 = (1,) * (len1 - len2) + shape2
-
-    broadcast_shape = []
-
-    # 从最后一维开始检查每一维度
-    for dim1, dim2 in zip(shape1, shape2):
-        if dim1 == dim2:
-            broadcast_shape.append(dim1)
-        elif dim1 == 1:
-            broadcast_shape.append(dim2)
-        elif dim2 == 1:
-            broadcast_shape.append(dim1)
-        else:
-            # 如果在某一维度上不兼容，则不能广播
-            return False, None
-
-    return True, tuple(broadcast_shape)
 
 
 class GetItemACL(jt.Function):
@@ -477,61 +406,20 @@ class GetItemACL(jt.Function):
         self.type_ = "notype"
         self.empty_index_shape = None
 
-    def stride(self, x, dim):
-        stride = 1
-        for i in range(dim + 1, len(x.shape)):
-            stride *= x.shape[i]
-        return stride
-
     def expand_single_tensor_index(self, x, slices):
         """Lower x[..., index, ...] with otherwise-full slices to Index."""
-        tensor_dims = [dim for dim, item in enumerate(slices) if isinstance(item, jt.Var)]
-        if len(tensor_dims) != 1:
+        selected = single_tensor_axis(slices, x.ndim, jt.Var)
+        if selected is None:
             return None
-        tensor_dim = tensor_dims[0]
-        tensor_index = slices[tensor_dim]
-        if tensor_index.ndim != 1 or _jittor_dtype_name(tensor_index.dtype) not in (
-            "int32",
-            "int64",
-            "bool",
-        ):
+        tensor_dim, tensor_index = selected
+        dtype = _jittor_dtype_name(tensor_index.dtype)
+        if dtype not in ("int32", "int64", "bool"):
             return None
-
-        expanded_slices = list(slices)
-        ellipsis_dims = [dim for dim, item in enumerate(expanded_slices) if item is Ellipsis]
-        if len(ellipsis_dims) > 1:
-            return None
-        if ellipsis_dims:
-            dim = ellipsis_dims[0]
-            fill = x.ndim - len(expanded_slices) + 1
-            expanded_slices[dim : dim + 1] = [slice(None)] * fill
-        if len(expanded_slices) < x.ndim:
-            expanded_slices.extend([slice(None)] * (x.ndim - len(expanded_slices)))
-        if len(expanded_slices) != x.ndim:
-            return None
-
-        tensor_dims = [dim for dim, item in enumerate(expanded_slices) if isinstance(item, jt.Var)]
-        if len(tensor_dims) != 1:
-            return None
-        tensor_dim = tensor_dims[0]
-        for dim, item in enumerate(expanded_slices):
-            if dim == tensor_dim:
-                continue
-            if not (
-                isinstance(item, slice)
-                and item.start is None
-                and item.stop is None
-                and item.step is None
-            ):
-                return None
-
-        self._unique_indices = False
-        if _jittor_dtype_name(tensor_index.dtype) == "bool":
-            if tensor_index.shape[0] != x.shape[tensor_dim]:
-                raise IndexError("boolean index length does not match indexed dimension")
-            # Nonzero produces strictly unique coordinates on the device, so
-            # backward does not need atomic scatter-accumulate.
-            self._unique_indices = True
+        self._unique_indices = dtype == "bool"
+        if self._unique_indices:
+            check_mask_shape(tensor_index, x.shape, tensor_dim)
+            # Nonzero yields unique coordinates. Repeated integer indices
+            # still require scatter-accumulate in backward.
             tensor_index = tensor_index.nonzero().reshape((-1,))
 
         output_shape = list(x.shape)
@@ -541,6 +429,9 @@ class GetItemACL(jt.Function):
             # rejects a zero-length index.
             self.empty_index_shape = tuple(output_shape)
             return ()
+        if tensor_dim == 0:
+            # Index consumes a prefix directly. Leave trailing axes implicit.
+            return (tensor_index,)
         indices = []
         for dim, size in enumerate(output_shape):
             index = tensor_index if dim == tensor_dim else jt.arange(int(x.shape[dim]))
@@ -556,19 +447,17 @@ class GetItemACL(jt.Function):
             # the MaskedSelect path below, which requires x.shape == mask.shape.
             # Convert it to integer indices along the masked dims and reuse the
             # supported Index gather path (which also has a correct gradient).
-            if list(slices.shape) != list(x.shape) and list(slices.shape) == list(
-                x.shape[: len(slices.shape)]
-            ):
-                idx = slices.nonzero()  # [num_true, mask.ndim]
-                index_list = tuple(idx[:, i] for i in range(len(slices.shape)))
-                return self.execute(x, index_list, return_x)
-            # assert False, "not support bool type now"
-            if x.shape != slices.shape:
-                raise ValueError("getitem mask shape must match input shape")
-            output_len = slices.sum().item()
-            # output = jt.empty((output_len,),dtype=x.dtype)
+            check_mask_shape(slices, x.shape)
+            if 0 < slices.ndim < x.ndim:
+                idx = slices.nonzero()
+                return self.execute(x, tuple(idx[:, i] for i in range(slices.ndim)), return_x)
+            self.x_shape = x.shape
+            output_len = int(slices.int32().sum().item())
+            if not output_len:
+                self.type_ = "empty_index"
+                return jt.empty((0,), dtype=x.dtype)
             x_len = x.numel()
-            output = jt.empty((x_len), dtype=x.dtype)
+            output = jt.empty((x_len,), dtype=x.dtype)
             outputs = [output]
             inputs = [x, slices]
             self.mask = slices
@@ -585,11 +474,9 @@ class GetItemACL(jt.Function):
         self.x_shape = x.shape
         if not isinstance(slices, tuple):
             slices = (slices,)
-        slices = list(slices)
+        slices = list(normalize_indices(x.shape, slices))
         for i, s in enumerate(slices):
-            if isinstance(s, int) and s < 0:
-                slices[i] = s + x.shape[i]
-            elif isinstance(s, list):
+            if isinstance(s, list):
                 # A Python list inside a tuple is an advanced index, including
                 # x[[rows], ...]. Lower it through the same device-side Index
                 # path as a tensor index, rather than treating it as a slice.
@@ -603,29 +490,10 @@ class GetItemACL(jt.Function):
             return jt.empty(self.empty_index_shape, dtype=x.dtype)
         if expanded_indices is not None:
             slices = expanded_indices
-        slices_list = list(slices)
-        # if not isinstance(slices[0], slice):
-        # check slices contains slice type
-        contains_slice = False
-        for s in slices:
-            if not isinstance(s, jt.Var) and (isinstance(s, slice) or s == Ellipsis):
-                contains_slice = True
-                break
+        contains_slice = any(isinstance(s, slice) for s in slices)
         if not contains_slice:
             indices = []
-            output_shape = []
-            slices_len = len(slices)
-            boardcast_shape = caculate_shape(slices_list[0])
-            for ii in range(1, len(slices)):
-                dd, boardcast_shape = can_broadcast_and_shape(
-                    boardcast_shape, caculate_shape(slices_list[ii])
-                )
-                if dd is not True:
-                    raise ValueError("getitem indices cannot be broadcast")
-            output_shape = boardcast_shape
-            output_shape += x.shape[slices_len:]
-            if output_shape == []:
-                output_shape = [1]
+            output_shape = indexed_shape(x.shape, slices, "getitem")
             for dim, ii in enumerate(slices):
                 index = ii if isinstance(ii, jt.Var) else jt.Var(ii)
                 index = jt.ternary(index < 0, index + x.shape[dim], index)
@@ -652,20 +520,7 @@ class GetItemACL(jt.Function):
                 return result
         if not contains_slice:
             raise TypeError("getitem expects at least one slice index")
-        x_dim = len(x.shape)
-        slices = list(slices)
-        for s in slices:
-            if not isinstance(s, jt.Var) and s == Ellipsis:
-                slices = (
-                    slices[: slices.index(s)]
-                    + [slice(None, None, None)] * (x_dim - len(slices) + 1)
-                    + slices[slices.index(s) + 1 :]
-                )
-                break
-        slices = tuple(slices)
-
-        if len(slices) < x_dim:
-            slices += (slice(None, None, None),) * (x_dim - len(slices))
+        slices = expand_axes(slices, x.ndim)
         inputs = [x]
         sizes = []
         begins = []
@@ -683,7 +538,7 @@ class GetItemACL(jt.Function):
                     raise NotImplementedError("ACL getitem does not support Var slice indices")
                 start, stop, step = s.indices(x.size(dim))
                 size = (stop - start - 1) // step + 1
-                # stride = self.stride(x, dim) * step
+
                 sizes.append(size)
 
                 steps.append(step)
@@ -793,7 +648,7 @@ class GetItemACL(jt.Function):
                         raise NotImplementedError("ACL getitem backward does not support Var slices")
                     start, stop, step = s.indices(self.x_shape[dim])
                     size = (stop - start - 1) // step + 1
-                    # stride = self.stride(x, dim) * step
+
                     sizes.append(size)
                     steps.append(step)
                     begins.append(start)
@@ -827,7 +682,11 @@ class GetItemACL(jt.Function):
                 result = result.squeeze(-1)
             return result, None
         elif self.type_ == "mask":
-            return self.mask.float()
+            # MaskedSelect packs elements in row-major order. Its adjoint
+            # scatters each incoming derivative back to the selected location.
+            from .setitem_op import SetItemACL
+            base = jt.zeros(self.x_shape, dtype=grad_output.dtype)
+            return SetItemACL()(base, self.mask, grad_output.contiguous()), None
         else:
             raise NotImplementedError(f"ACL getitem backward does not support {self.type_!r} gradients")
 

@@ -6,6 +6,7 @@
 // ***************************************************************
 #pragma once
 #include "core/common.h"
+#include "mem/acl_workspace_info.h"
 
 namespace jittor {
 
@@ -27,6 +28,9 @@ struct MemInfo {
 
     explicit MemInfo(bool query_device = true);
 };
+
+// @pyjt(device_memory_info)
+vector<int64> device_memory_info(int device);
 
 EXTERN_LIB MemInfo mem_info;
 

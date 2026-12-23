@@ -141,6 +141,24 @@ class TestAclBatchD2EagerOps(unittest.TestCase):
         )
         np.testing.assert_allclose(out_long.float32().numpy(), ref_long, atol=long_tol, rtol=long_tol)
 
+    def test_causal_sdpa_without_direct_eager_kernel(self):
+        from jittor.backends.acl.kernels.ops import flashattention_op as fa
+
+        rng = np.random.default_rng(109)
+        self.assertIsNone(getattr(jt.core, "_acl_eager_sdpa", None))
+        with jt.no_grad():
+            for length, backend in ((64, "acl_flash_attention_score_v1"),
+                                    (2176, "acl_fused_infer_attention_v2")):
+                with self.subTest(length=length):
+                    arrays = [rng.standard_normal((1, 1, length, 64)) * 0.25 for _ in range(3)]
+                    q, k, v = [_to_acl(arr.astype(np.float32), "float16") for arr in arrays]
+                    out = fa.scaled_dot_product_attention_acl(q, k, v, is_causal=True)
+                    self.assertEqual(fa.scaled_dot_product_attention_acl.backend_name, backend)
+                    expected = _np_sdpa(
+                        q.float32().numpy(), k.float32().numpy(), v.float32().numpy(), is_causal=True
+                    )
+                    np.testing.assert_allclose(out.float32().numpy(), expected, atol=1e-2, rtol=1e-2)
+
     def test_acl_eager_matmul_ranks_transposes_and_fp32_exactness(self):
         rng = np.random.default_rng(103)
         mm_dtypes = [("float32", 1e-4), ("float16", 3e-2)]

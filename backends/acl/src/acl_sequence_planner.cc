@@ -23,6 +23,7 @@
 #include "ops/unary_op.h"
 #include "ops/ternary_op.h"
 #include "ops/composite/array_op.h"
+#include "ops/composite/index_op.h"
 #include "ops/composite/transpose_op.h"
 #include "ops/op_register.h"
 #include "mem/allocator.h"
@@ -67,6 +68,59 @@ namespace jittor
             }
         };
     } // namespace
+
+    static void exec_acl_shape_index(IndexOp *index)
+    {
+        INTERNAL_ASSERT(index && index->inputs().size() == 0 && index->outputs().size() == 1)
+            << "ACL shape-index execution received an unsupported IndexOp form";
+        Var *output = index->x[0];
+        INTERNAL_ASSERT(output && output->dtype() == ns_int64)
+            << "ACL shape-index execution requires int64 output";
+        INTERNAL_ASSERT(index->dim >= 0
+            && index->dim < static_cast<int64>(output->shape.size()))
+            << "ACL shape-index dimension is outside output rank";
+        if (output->num == 0) return;
+
+        const int64 extent = output->shape[index->dim];
+        INTERNAL_ASSERT(extent > 0)
+            << "nonempty ACL shape-index output requires a positive selected extent";
+        NanoVector range_shape({extent});
+        NanoVector broadcast_shape;
+        for (size_t axis = 0; axis < output->shape.size(); ++axis)
+            broadcast_shape.push_back(axis == static_cast<size_t>(index->dim)
+                ? extent : 1);
+
+        // Range materializes the selected coordinate on the active ACL device.
+        // Expand then broadcasts that one-dimensional coordinate through the
+        // remaining axes, matching IndexOp::jit_run without host tensor fallback.
+        TensorPlacementScope placement_scope(output->placement);
+        ExecutionBackendScope backend_scope(BackendId::Acl);
+        VarPtr range_value(range_shape, ns_int64);
+        INTERNAL_ASSERT(range_value->alloc(runtime_executor().allocator))
+            << "ACL shape-index temporary allocation failed";
+
+        AclExecutionRunner<RangeOpRunner> range;
+        range.jt_name = "index";
+        range.add(range_value.ptr, false);
+        auto range_attr = std::unique_ptr<RangeAttr>(new RangeAttr());
+        range_attr->start = 0;
+        range_attr->end = extent;
+        range_attr->step = 1;
+        range.op_attr = std::move(range_attr);
+        range.run();
+
+        range_value->set_shape(broadcast_shape);
+        AclExecutionRunner<ExpandOpRunner> expand;
+        expand.name = "Expand";
+        expand.jt_name = "index";
+        expand.add(range_value.ptr, true);
+        expand.add(output, false);
+        expand.run();
+        const auto sync_status = aclrtSynchronizeStream(aclstream);
+        USER_CHECK(sync_status == ACL_SUCCESS)
+            << "ACL shape-index expand synchronization failed:"
+            << acl_error_to_string(sync_status);
+    }
 
     struct SmallOpQueue
     {
@@ -430,6 +484,9 @@ namespace jittor
             if (!ops[u]->is_op(op_ids::binary())) continue;
             auto *bop = static_cast<BinaryOp *>(ops[u]);
             if (bop->z->shape.size() == 0) continue;
+            // GE shifts require both operands at the result shape. Keep the
+            // broadcast in the plan instead of passing its scalar source.
+            if (bop->ns == ns_left_shift || bop->ns == ns_right_shift) continue;
             // Fold 1: host-known scalar ArrayOp (-> optional Cast / BroadcastToOp) -> BinaryOp
             for (int sp = 1; sp >= 0; --sp)
             {
@@ -1002,6 +1059,10 @@ namespace jittor
                     op.add(top->y, true);
                     op.add(top->z, false);
                     op.run();
+                }
+                else if (current_op->name() == string("index"))
+                {
+                    exec_acl_shape_index(static_cast<IndexOp *>(current_op));
                 }
                 else if (current_op->is_op(op_ids::array()))
                 {

@@ -1,5 +1,6 @@
 """ACL normalization and grouped serving implementations."""
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._runtime.amp_context import torch_autocast_active_for
 
 import math
 from numbers import Real
@@ -109,10 +110,14 @@ def layer_norm_acl(x, normalized_shape, weight, bias, eps, *, allow_bfloat16=Fal
                 or tuple(int(s) for s in x.shape[-len(norm_shape):]) != norm_shape
             ):
                 return None
-            if w_is_var and (_jittor_dtype_name(weight.dtype) != dt or tuple(weight.shape) != norm_shape):
-                return None
-            if b_is_var and (_jittor_dtype_name(bias.dtype) != dt or tuple(bias.shape) != norm_shape):
-                return None
+            affine_types = (dt,)
+            if dt == "float32" and torch_autocast_active_for(x):
+                affine_types = ("float32", "bfloat16")
+            for param in (weight, bias):
+                if isinstance(param, jt.Var) and (
+                    _jittor_dtype_name(param.dtype) not in affine_types or tuple(param.shape) != norm_shape
+                ):
+                    return None
             ones, zeros = _cached_affine_unit(x, norm_shape)
             if not w_is_var:
                 weight = ones
@@ -120,6 +125,18 @@ def layer_norm_acl(x, normalized_shape, weight, bias, eps, *, allow_bfloat16=Fal
                 bias = zeros
         else:
             return None
+    if (torch_autocast_active_for(x)
+            and _jittor_dtype_name(x.dtype) == "float32"
+            and all(_jittor_dtype_name(value.dtype) in ("float32", "bfloat16")
+                    for value in (weight, bias))
+            and any(_jittor_dtype_name(value.dtype) == "bfloat16"
+                    for value in (weight, bias))):
+        # Torch NPU autocast widens BF16 affine operands even when the input
+        # already arrived in FP32. Keep these casts on the differentiable
+        # graph; the stored affine tensors and their gradients remain BF16.
+        with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+            return LayerNormACL(normalized_shape, eps, True)(
+                x, weight.float32(), bias.float32())
     if LayerNormACL is _ORIG_LAYER_NORM_ACL and _LAYER_NORM_FAST is not None:
         return _LAYER_NORM_FAST(x, normalized_shape, weight, bias, eps)
     return LayerNormACL(normalized_shape, eps, True)(x, weight, bias)

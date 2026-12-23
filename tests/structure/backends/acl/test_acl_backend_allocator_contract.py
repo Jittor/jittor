@@ -66,13 +66,46 @@ int aclrtGetMemInfo(int, size_t* free_bytes, size_t* total_bytes) {
     return ACL_SUCCESS;
 }
 enum class BackendMemoryKind { Device, Pinned, Managed };
+// Host recorder for the real backend_lifecycle.h signature. This does not
+// initialize a driver or replace the production lifecycle implementation.
+enum class BackendId { Cpu, Cuda, Acl };
+void backend_prepare_work(BackendId backend);
+enum class ProbeStage { Prepare, OnDevice, AllocateDevice, AllocateHost };
+std::vector<ProbeStage> lifecycle_events;
+std::vector<BackendId> prepared_backends;
+int expected_prepare_calls = 0;
+int prepare_calls = 0;
+void expect_next_prepare() {
+    assert(prepare_calls == expected_prepare_calls);
+    ++expected_prepare_calls;
+    lifecycle_events.clear();
+}
+void backend_prepare_work(BackendId backend) {
+    assert(backend == BackendId::Acl);
+    assert(prepare_calls + 1 == expected_prepare_calls);
+    assert(lifecycle_events.empty());
+    ++prepare_calls;
+    prepared_backends.push_back(backend);
+    lifecycle_events.push_back(ProbeStage::Prepare);
+}
+void require_prepared_before_backend() {
+    assert(prepare_calls == expected_prepare_calls);
+    assert(prepared_backends.size() == static_cast<size_t>(prepare_calls));
+    assert(!lifecycle_events.empty());
+    assert(lifecycle_events.front() == ProbeStage::Prepare);
+}
 struct MemoryRecord { int device; BackendMemoryKind kind; };
 struct State { std::recursive_mutex mutex; std::map<void*, MemoryRecord> memory; };
 State& state() { static State s; return s; }
 std::atomic<int> ready_device_count{2};
 struct Check { template<class T> Check& operator<<(T) { return *this; } };
 #define USER_CHECK(x) ((x) ? Check{} : throw std::runtime_error("invalid kind"))
-template<class F> void on_device(int, F f) { f(); }
+template<class F> void on_device(int, F f) {
+    require_prepared_before_backend();
+    assert(lifecycle_events.size() == 1);
+    lifecycle_events.push_back(ProbeStage::OnDevice);
+    f();
+}
 void check_acl(int code, const char*) { if (code) throw code; }
 void report_acl(int code, const char* msg) { check_acl(code, msg); }
 int aclrtFreeHost(void*) { return 0; }
@@ -80,11 +113,19 @@ int aclrtFree(void*) { return 0; }
 std::vector<int> policies;
 int p2p_error = 0, host_error = 0, hbm_error = 0;
 int aclrtMalloc(void** p, size_t, int policy) {
+    require_prepared_before_backend();
+    assert(lifecycle_events.size() >= 2);
+    assert(lifecycle_events[1] == ProbeStage::OnDevice);
+    lifecycle_events.push_back(ProbeStage::AllocateDevice);
     policies.push_back(policy);
     *p = reinterpret_cast<void*>(static_cast<uintptr_t>(policies.size() * 32));
     return policy == ACL_MEM_MALLOC_HUGE_FIRST_P2P ? p2p_error : hbm_error;
 }
 int aclrtMallocHost(void** p, size_t) {
+    require_prepared_before_backend();
+    assert(lifecycle_events.size() == 2);
+    assert(lifecycle_events[1] == ProbeStage::OnDevice);
+    lifecycle_events.push_back(ProbeStage::AllocateHost);
     policies.push_back(3); *p = nullptr; return host_error;
 }
 '''
@@ -92,38 +133,52 @@ int aclrtMallocHost(void** p, size_t) {
 int main(int argc, char** argv) {
     if (argc == 2) {
         setenv("JT_ACL_DISABLE_P2P", argv[1], 1);
+        expect_next_prepare();
         allocate_memory(0, BackendMemoryKind::Device, 1024);
         int expected = argv[1][0] == '1' ? 2 : 1;
         assert((policies == std::vector<int>{expected}));
+        assert(prepare_calls == 1 && expected_prepare_calls == 1);
+        assert((lifecycle_events == std::vector<ProbeStage>{
+            ProbeStage::Prepare, ProbeStage::OnDevice, ProbeStage::AllocateDevice}));
         return 0;
     }
     unsetenv("JT_ACL_DISABLE_P2P");
     p2p_error = 207001;
+    expect_next_prepare();
     allocate_memory(0, BackendMemoryKind::Device, 1024);
     assert((policies == std::vector<int>{1, 2}));
     policies.clear();
+    expect_next_prepare();
     allocate_memory(0, BackendMemoryKind::Device, 1024);
     assert((policies == std::vector<int>{2}));
     policies.clear(); p2p_error = 0;
+    expect_next_prepare();
     allocate_memory(1, BackendMemoryKind::Device, 1024);
     assert((policies == std::vector<int>{1}));
     policies.clear(); p2p_error = 507033;
+    expect_next_prepare();
     try { allocate_memory(2, BackendMemoryKind::Device, 1024); assert(false); }
     catch (int error) { assert(error == 507033); }
     assert((policies == std::vector<int>{1}));
     assert(!p2p_refused_on(2));
     policies.clear(); host_error = 207001;
+    expect_next_prepare();
     try { allocate_memory(3, BackendMemoryKind::Pinned, 1024); assert(false); }
     catch (int error) { assert(error == 207001); }
     assert((policies == std::vector<int>{3}));
     assert(!p2p_refused_on(3));
     policies.clear(); p2p_error = 207001; hbm_error = 42;
+    expect_next_prepare();
     try { allocate_memory(4, BackendMemoryKind::Device, 1024); assert(false); }
     catch (int error) { assert(error == 42); }
     assert((policies == std::vector<int>{1, 2}));
     policies.clear();
+    expect_next_prepare();
     assert(allocate_memory(0, BackendMemoryKind::Device, 0) == nullptr);
     assert(policies.empty());
+    assert(prepare_calls == 7 && expected_prepare_calls == 7);
+    assert((lifecycle_events == std::vector<ProbeStage>{ProbeStage::Prepare}));
+    assert((prepared_backends == std::vector<BackendId>(7, BackendId::Acl)));
 }
 '''
     source = tmp_path / 'allocator.cc'

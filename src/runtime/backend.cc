@@ -1,5 +1,6 @@
 #include "runtime/backend.h"
 #include "runtime/backend_streams.h"
+#include "runtime/public_streams.h"
 #include "runtime/device_state.h"
 #include "runtime/runtime.h"
 #include "runtime/executor_entry.h"
@@ -153,6 +154,8 @@ static const BackendOps* graph_backend() {
 bool backend_graph_supported() { return graph_backend() != nullptr; }
 
 bool backend_graph_capture_begin() {
+    USER_CHECK(!public_stream_selected())
+        << "Graph capture does not support a selected public NPU stream";
     const auto* ops = graph_backend();
     if (!ops) return false;
     return ops->graph_capture_begin(ops->current_device());
@@ -165,6 +168,8 @@ void* backend_graph_capture_end() {
 }
 
 void backend_graph_launch(void* graph) {
+    USER_CHECK(!public_stream_selected())
+        << "Graph replay does not support a selected public NPU stream";
     const auto* ops = graph_backend();
     if (!ops || !graph) return;
     const int device = ops->current_device();

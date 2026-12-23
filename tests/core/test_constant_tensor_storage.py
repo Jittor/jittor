@@ -48,6 +48,20 @@ class TestConstantTensorStorage(unittest.TestCase):
             f"aliases one cell")
         self.assertTrue(data.flags["C_CONTIGUOUS"])
 
+    def test_constant_factory_gradient_policy_is_independent_of_scalar_folding(self):
+        for dtype in ("float16", "bfloat16", "float32", "float64"):
+            with self.subTest(dtype=dtype):
+                for factory in (jt.zeros, jt.ones, lambda shape, dtype: jt.full(shape, 2., dtype)):
+                    value = factory((2, 3), dtype=dtype)
+                    self.assertTrue(value.requires_grad)
+                    self.assertEqual(str(value.dtype), dtype)
+                    grad = jt.grad((value * 2).sum(), value)
+                    np.testing.assert_array_equal(grad.float32().numpy(), np.full((2, 3), 2.))
+                    with jt.no_grad():
+                        self.assertFalse(factory((2, 3), dtype=dtype).requires_grad)
+        for dtype in ("int32", "int64", "bool"):
+            self.assertFalse(jt.ones(3, dtype=dtype).requires_grad)
+
     def test_zeros_owns_a_buffer_of_its_shape(self):
         for shape in [(6, 4), (5,), (2, 3, 4), (1, 7)]:
             with self.subTest(shape=shape):

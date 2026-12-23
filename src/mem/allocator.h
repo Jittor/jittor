@@ -22,6 +22,8 @@ namespace jittor {
 // device or a frontend Tensor label. get_allocator selects a pool; it does not
 // transfer ownership or copy live allocations. A Var sharing group must retain
 // its relative offsets through a migration, or that migration must be refused.
+struct StreamUse;
+
 struct Allocator {
     enum Flag {
         _cuda=1,
@@ -61,6 +63,10 @@ struct Allocator {
     // Asked *before* anything is moved, because a migration that cannot keep
     // a share group together has to be decided on, not discovered halfway.
     inline virtual bool can_share() const { return false; };
+    // Optional lifetime owner: register an actual native stream against this
+    // allocation. A true result fences at its final owner release, not here.
+    virtual bool record_stream(size_t, const StreamUse&) { return false; }
+
     inline virtual ~Allocator() {}
 };
 

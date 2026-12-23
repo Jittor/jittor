@@ -3,16 +3,17 @@
 #include "acl_code_data.h"
 #include <memory>
 namespace jittor {
-inline string acl_code_text(const acl_data::AclDataValue& value, bool layout) {
+inline string acl_code_text(const acl_data::AclDataValue& value, bool layout, bool packed = false) {
     string text;
     for (auto byte : value.int_values) {
         if (byte < 0 || byte > 255) acl_data::user_error("ACL text attribute byte out of range");
         text.push_back(static_cast<char>(byte));
     }
-    if (layout ? (text != "BSH" && text != "SBH" && text != "BSND" && text != "BNSD" && text != "TND")
-        : (text != "ReLU" && text != "Rsqrt" && text != "Log2" && text != "Expm1"
-           && text != "Reciprocal" && text != "Sign" && text != "Trunc"
-           && text != "IsFinite" && text != "IsInf"))
+    const bool standard_layout = text == "BSH" || text == "SBH" || text == "BSND" || text == "BNSD";
+    const bool operation = text == "ReLU" || text == "Rsqrt" || text == "Log2" || text == "Expm1"
+        || text == "Reciprocal" || text == "Sign" || text == "Trunc"
+        || text == "IsFinite" || text == "IsInf";
+    if (!(layout ? (standard_layout || (packed && text == "TND")) : operation))
         acl_data::user_error("unsupported ACL text attribute: " + text);
     return text;
 }
@@ -117,8 +118,8 @@ inline acl_data::AclAttrSchema acl_code_attribute_schema(const string& name) {
     if (name == "DropoutBackward") return {{"scale", required(Type::float64)}};
     if (name == "EmbeddingBackward") return {{"numEmbeddings", required(Type::int64)}, {"paddingIdx", required(Type::int64)}, {"scaleGradByFreq", required(Type::boolean)}};
     if (name == "NanToNum") return {{"nan", required(Type::float64)}, {"posinf", required(Type::float64)}, {"neginf", required(Type::float64)}};
-    if (name == "FlashAttention") return {{"scale", required(Type::float64)}, {"keepProb", required(Type::float64)}, {"preToken", required(Type::int64)}, {"nextToken", required(Type::int64)}, {"headNum", required(Type::int64)}, {"inputLayout", required(Type::int64_vector)}, {"innerPrecise", required(Type::int64)}, {"sparseMode", required(Type::int64)}, {"psetype", required(Type::int64)}, {"prefix", required(Type::int64_vector)}, {"qStartIdx", required(Type::int64_vector)}, {"kvStartIdx", required(Type::int64_vector)}, {"hasRealshift", required(Type::boolean)}, {"hasDropmask", required(Type::boolean)}, {"hasPaddingmask", required(Type::boolean)}, {"hasAttentmask", required(Type::boolean)}};
-    if (name == "FlashAttentionBackward") return {{"scale", required(Type::float64)}, {"keepProb", required(Type::float64)}, {"preToken", required(Type::int64)}, {"nextToken", required(Type::int64)}, {"headNum", required(Type::int64)}, {"inputLayout", required(Type::int64_vector)}, {"innerPrecise", required(Type::int64)}, {"sparseMode", required(Type::int64)}, {"psetype", required(Type::int64)}, {"prefix", required(Type::int64_vector)}, {"qStartIdx", required(Type::int64_vector)}, {"kvStartIdx", required(Type::int64_vector)}, {"hasRealshift", required(Type::boolean)}, {"hasDropmask", required(Type::boolean)}, {"hasPaddingmask", required(Type::boolean)}, {"hasAttentmask", required(Type::boolean)}};
+    if (name == "FlashAttention") return {{"scale", required(Type::float64)}, {"keepProb", required(Type::float64)}, {"preToken", required(Type::int64)}, {"nextToken", required(Type::int64)}, {"headNum", required(Type::int64)}, {"inputLayout", required(Type::int64_vector)}, {"innerPrecise", required(Type::int64)}, {"sparseMode", required(Type::int64)}, {"psetype", required(Type::int64)}, {"prefix", required(Type::int64_vector)}, {"qStartIdx", required(Type::int64_vector)}, {"kvStartIdx", required(Type::int64_vector)}, {"actualSeqQLen", defaulted(acl_data::AclDataValue::int64_vector({}))}, {"actualSeqKvLen", defaulted(acl_data::AclDataValue::int64_vector({}))}, {"hasRealshift", required(Type::boolean)}, {"hasDropmask", required(Type::boolean)}, {"hasPaddingmask", required(Type::boolean)}, {"hasAttentmask", required(Type::boolean)}};
+    if (name == "FlashAttentionBackward") return {{"scale", required(Type::float64)}, {"keepProb", required(Type::float64)}, {"preToken", required(Type::int64)}, {"nextToken", required(Type::int64)}, {"headNum", required(Type::int64)}, {"inputLayout", required(Type::int64_vector)}, {"innerPrecise", required(Type::int64)}, {"sparseMode", required(Type::int64)}, {"psetype", required(Type::int64)}, {"prefix", required(Type::int64_vector)}, {"qStartIdx", required(Type::int64_vector)}, {"kvStartIdx", required(Type::int64_vector)}, {"actualSeqQLen", defaulted(acl_data::AclDataValue::int64_vector({}))}, {"actualSeqKvLen", defaulted(acl_data::AclDataValue::int64_vector({}))}, {"hasRealshift", required(Type::boolean)}, {"hasDropmask", required(Type::boolean)}, {"hasPaddingmask", required(Type::boolean)}, {"hasAttentmask", required(Type::boolean)}};
     if (name == "PromptFlashAttention") return {{"scale", required(Type::float64)}, {"headNum", required(Type::int64)}, {"causal", defaulted(acl_data::AclDataValue::bool_value_of(true))}, {"keyValueHeadNum", defaulted(acl_data::AclDataValue::int64_value(0))}, {"sparseMode", defaulted(acl_data::AclDataValue::int64_value(0))}, {"innerPrecise", defaulted(acl_data::AclDataValue::int64_value(0))}};
     if (name == "FusedInferAttention") return {{"scale", required(Type::float64)}, {"headNum", required(Type::int64)}, {"keyValueHeadNum", required(Type::int64)}, {"sparseMode", defaulted(acl_data::AclDataValue::int64_value(0))}, {"innerPrecise", defaulted(acl_data::AclDataValue::int64_value(1))}, {"preToken", defaulted(acl_data::AclDataValue::int64_value(2147483647))}, {"nextToken", defaulted(acl_data::AclDataValue::int64_value(2147483647))}, {"inputLayout", defaulted(acl_data::AclDataValue::int64_vector({66, 78, 83, 68}))}, {"hasPse", defaulted(acl_data::AclDataValue::bool_value_of(false))}, {"hasAttenMask", defaulted(acl_data::AclDataValue::bool_value_of(false))}, {"actualSeqLengths", defaulted(acl_data::AclDataValue::int64_vector({}))}, {"actualSeqLengthsKv", defaulted(acl_data::AclDataValue::int64_vector({}))}};
     if (name == "IncreFlashAttention") return {{"scale", required(Type::float64)}, {"headNum", required(Type::int64)}, {"keyValueHeadNum", required(Type::int64)}, {"inputLayout", required(Type::int64_vector)}, {"innerPrecise", required(Type::int64)}, {"blockSize", defaulted(acl_data::AclDataValue::int64_value(0))}, {"hasBlockTable", defaulted(acl_data::AclDataValue::bool_value_of(false))}, {"actualSeqLengths", defaulted(acl_data::AclDataValue::int64_vector({}))}};
@@ -769,13 +770,15 @@ void assign_acl_code_attributes(Runner& op, const acl_data::AclDecodedData& deco
         attr->preToken = fields.at("preToken").int_value;
         attr->nextToken = fields.at("nextToken").int_value;
         attr->headNum = fields.at("headNum").int_value;
-        attr->inputLayout = acl_code_text(fields.at("inputLayout"), true);
+        attr->inputLayout = acl_code_text(fields.at("inputLayout"), true, true);
         attr->innerPrecise = fields.at("innerPrecise").int_value;
         attr->sparseMode = fields.at("sparseMode").int_value;
         attr->psetype = fields.at("psetype").int_value;
         attr->prefix = fields.at("prefix").int_values;
         attr->qStartIdx = fields.at("qStartIdx").int_values;
         attr->kvStartIdx = fields.at("kvStartIdx").int_values;
+        attr->actualSeqQLen = fields.at("actualSeqQLen").int_values;
+        attr->actualSeqKvLen = fields.at("actualSeqKvLen").int_values;
         attr->hasRealshift = fields.at("hasRealshift").bool_value;
         attr->hasDropmask = fields.at("hasDropmask").bool_value;
         attr->hasPaddingmask = fields.at("hasPaddingmask").bool_value;
@@ -791,13 +794,15 @@ void assign_acl_code_attributes(Runner& op, const acl_data::AclDecodedData& deco
         attr->preToken = fields.at("preToken").int_value;
         attr->nextToken = fields.at("nextToken").int_value;
         attr->headNum = fields.at("headNum").int_value;
-        attr->inputLayout = acl_code_text(fields.at("inputLayout"), true);
+        attr->inputLayout = acl_code_text(fields.at("inputLayout"), true, true);
         attr->innerPrecise = fields.at("innerPrecise").int_value;
         attr->sparseMode = fields.at("sparseMode").int_value;
         attr->psetype = fields.at("psetype").int_value;
         attr->prefix = fields.at("prefix").int_values;
         attr->qStartIdx = fields.at("qStartIdx").int_values;
         attr->kvStartIdx = fields.at("kvStartIdx").int_values;
+        attr->actualSeqQLen = fields.at("actualSeqQLen").int_values;
+        attr->actualSeqKvLen = fields.at("actualSeqKvLen").int_values;
         attr->hasRealshift = fields.at("hasRealshift").bool_value;
         attr->hasDropmask = fields.at("hasDropmask").bool_value;
         attr->hasPaddingmask = fields.at("hasPaddingmask").bool_value;

@@ -4,6 +4,7 @@ import numpy as np
 import time
 from jittor_core import Var
 from .._core.dtypes import dtype_name as _dtype_name
+from .._runtime.dispatch import optional_kernel as _optional_kernel
 
 def bernoulli(input, generator=None):
     import jittor as jt
@@ -253,6 +254,26 @@ _CUDA_EAGER_HISTC = None
 _HISTC_BOUND = False
 
 
+@_optional_kernel("tensor.histc.integer_classes", "acl")
+def _histc_integer_classes_acl(input, bins):
+    """Count integer class IDs on the input device, including the last bin."""
+    import jittor as jt
+    from .._core.var import device_scope_like
+
+    # For integer values in [0, bins - 1], each class maps to its own bin.
+    # One-hot also ignores out-of-range IDs and avoids a dynamic masked gather.
+    # Bound the temporary masks even for long vectors or many classes.
+    with device_scope_like(input, prefer_reference=True):
+        flat = input.reshape((-1,))
+        chunk = (1 << 20) // bins
+        result = None
+        for start in range(0, input.numel(), chunk):
+            part = flat if input.numel() <= chunk else flat[start:start + chunk]
+            counts = jt.nn.one_hot(part, bins).sum(0).cast(input.dtype)
+            result = counts if result is None else result + counts
+        return result
+
+
 def histc(input, bins, min=0., max=0.):
     ''' Return the histogram of the input N-d array.
 
@@ -288,6 +309,13 @@ def histc(input, bins, min=0., max=0.):
             max_f = max_f + 1.0
     if min_f >= max_f:
         raise ValueError("histc: min must be less than max")
+    if input.numel() == 0:
+        return input.new_zeros((bins,))
+    if (1 < bins <= 4096 and min_f == 0 and max_f == bins - 1
+            and _dtype_name(input.dtype) in ("int32", "int64")):
+        counts = _histc_integer_classes_acl(input, int(bins))
+        if counts is not None:
+            return counts
     if _CUDA_EAGER_HISTC is not None:
         eager = _CUDA_EAGER_HISTC(input, int(bins), min_f, max_f)
         if eager is not None:

@@ -15,6 +15,7 @@
 #include "runtime/device.h"
 #include "ops/op_register.h"
 #include "ops/composite/op_capability.h"
+#include "runtime/backend.h"
 
 namespace jittor {
 
@@ -91,8 +92,14 @@ ArgReduceOp::ArgReduceOp(Var* x, NanoString op, int dim, bool keepdims)
     y = create_output(nullptr, ns_int32);
     y_key = create_output(nullptr, x->dtype());
     #ifdef IS_ACL
-    if (x->dtype() == ns_float32 || x->dtype() == ns_float16
-            || x->dtype() == ns_bfloat16 || x->dtype() == ns_int64)
+    bool acl_bfloat16 = false;
+    if (x->dtype() == ns_bfloat16 && construction_target_backend(x) == BackendId::Acl) {
+        // Query through the runtime so the selected ACL device is initialized
+        // before asking for its SoC. CPU bfloat16 must not initialize ACL.
+        const auto soc = backend_device_name("acl");
+        acl_bfloat16 = !soc.empty() && soc.rfind("Ascend310P", 0) != 0;
+    }
+    if (x->dtype() == ns_float32 || x->dtype() == ns_float16 || x->dtype() == ns_int64 || acl_bfloat16)
         set_flag(OpFlags::_cuda);
     #endif
     set_flag(OpFlags::_manual_set_vnbb);

@@ -12,6 +12,7 @@
 #include "mem/allocator/cuda_dual_allocator.h"
 #endif
 #include "mem/allocator/shared_allocator.h"
+#include "mem/allocator/stream_ordered_allocator.h"
 #include "mem/allocator/stat_allocator.h"
 #include "mem/allocator/sfrl_allocator.h"
 #include "mem/allocator/nfef_allocator.h"
@@ -124,8 +125,10 @@ Allocator* setup_allocator_keyed(const string& key_name, Allocator* underlying) 
 }
 
 template <class T>
-Allocator* setup_allocator(Allocator* underlying) {
-    return setup_allocator_keyed<T>(typeid(T).name(), underlying);
+Allocator* setup_allocator(Allocator* underlying, uint64 domain = 0) {
+    string name = typeid(T).name();
+    if (domain) name += ":public-stream:" + std::to_string(domain);
+    return setup_allocator_keyed<T>(name, underlying);
 }
 
 Allocator* cpu_allocator = setup_allocator<SFRLAllocator>(
@@ -172,7 +175,7 @@ Allocator* get_array_host_allocator() {
     return cpu_allocator;
 }
 
-static Allocator* layered_allocator(Allocator* allocator, bool temp_allocator, const char* key_prefix = "");
+static Allocator* layered_allocator(Allocator* allocator, bool temp_allocator, const char* key_prefix = "", uint64 domain = 0);
 
 static std::mutex pinned_gc_hooks_mutex;
 static vector<void (*)()> pinned_gc_hooks;
@@ -352,9 +355,11 @@ static Allocator* raw_allocator(Device device, bool& temp_allocator) {
 }
 
 // The policy layers the flags ask for, on top of `allocator`.
-static Allocator* layered_allocator(Allocator* allocator, bool temp_allocator, const char* key_prefix) {
+static Allocator* layered_allocator(Allocator* allocator, bool temp_allocator, const char* key_prefix, uint64 domain) {
     auto key_for = [&](const char* type_name) -> string {
-        return (key_prefix && key_prefix[0]) ? (string(key_prefix) + type_name) : string(type_name);
+        string key = (key_prefix && key_prefix[0]) ? (string(key_prefix) + type_name) : string(type_name);
+        if (domain) key += ":public-stream:" + std::to_string(domain);
+        return key;
     };
     if (use_stat_allocator==1) {
         LOGvv << "Using stat_allocator";
@@ -391,31 +396,43 @@ static Allocator* layered_allocator(Allocator* allocator, bool temp_allocator, c
 // allocator is asked every time: a backend table can be replaced (the
 // registry tests install a probe), and that has to take effect at once.
 Allocator* get_allocator(Device device, bool temp_allocator) {
-    if (auto* pool = graph_pool_allocator(device)) return pool;
+    if (auto* pool = graph_pool_allocator(device)) {
+        USER_CHECK(!public_allocation_domain(device))
+            << "Captured graph pools do not support public NPU streams";
+        return pool;
+    }
     return get_regular_allocator(device, temp_allocator);
 }
 
 Allocator* get_regular_allocator(Device device, bool temp_allocator) {
+    const bool stream_ordered = BackendOps::owns_public_streams(device.backend);
+    if (stream_ordered) public_stream_reap_allocations();
+    const uint64 domain = public_allocation_domain(device);
     Allocator* raw = raw_allocator(device, temp_allocator);
     struct Entry {
         Allocator* raw = nullptr;
         Allocator* allocator = nullptr;
         int temp = 0, flags[4];
+        uint64 domain = 0;
     };
     thread_local Entry cache[4];
     thread_local int next = 0;
     int flags[4] = {use_stat_allocator, use_nfef_allocator, use_temp_allocator,
                     use_sfrl_allocator};
     for (auto& e : cache)
-        if (e.allocator && e.raw == raw && e.temp == (int)temp_allocator
+        if (e.allocator && e.raw == raw && e.temp == (int)temp_allocator && e.domain == domain
                 && std::equal(flags, flags + 4, e.flags))
             return e.allocator;
-    Allocator* allocator = layered_allocator(raw, temp_allocator);
+    Allocator* allocator = layered_allocator(raw, temp_allocator, "", domain);
+    // Wrap the default pool as well: tensors can predate record_stream().
+    if (stream_ordered)
+        allocator = setup_allocator<StreamOrderedAllocator>(allocator, domain);
     auto& e = cache[next];
     next = (next + 1) % 4;
     e.raw = raw;
     e.allocator = allocator;
     e.temp = temp_allocator;
+    e.domain = domain;
     std::copy(flags, flags + 4, e.flags);
     return allocator;
 }

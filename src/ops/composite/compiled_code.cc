@@ -927,6 +927,7 @@ PyObject* make_compiled_code(
         gcache->forward_default_data = impl->default_data_ptr;
         if (impl->default_data_ptr) {
             auto sg = std::make_shared<DataMap>(*impl->default_data_ptr);
+            sg->erase("grad_uses_only_dout");
             (*sg)["code_backward"] = 1;
             gcache->single_grad_data = move(sg);
 
@@ -936,6 +937,7 @@ PyObject* make_compiled_code(
             mg->erase("multi_grad_input_count");
             mg->erase("multi_grad_read_inputs_mask");
             mg->erase("multi_grad_read_outputs_mask");
+            mg->erase("multi_grad_match_output_dtype");
             (*mg)["code_backward"] = 1;
             gcache->multi_grad_data = move(mg);
         } else {

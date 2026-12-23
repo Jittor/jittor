@@ -296,6 +296,9 @@ def _layernorm_program(normalized_shape, eps):
             3,
             3,
             attributes=attributes,
+            # ACL requires gradOut to match the forward input. Checkpoint
+            # replay can supply a BF16 gradient to an FP32 normalization.
+            extra_data={"multi_grad_match_output_dtype": 1},
             multi_grad_src=_LAYERNORM_GRAD_SRC,
             multi_grad_attributes=attributes,
         )

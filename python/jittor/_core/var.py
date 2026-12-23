@@ -416,7 +416,16 @@ def submit_pending(*vars, device_sync=False):
 _CONSTANT_PY_TYPES = {"float32": float, "int32": int, "bool": bool}
 
 
-def _constant_scalar(value, dtype):
+def _broadcast_constant(value, dtype, shape):
+    name = _jittor_dtype_name(dtype)
+    if name == "float64" and isinstance(value, numbers.Real):
+        result = _try_dispatch("tensor.constant", shape, value, name)
+        if result is not None:
+            return result._as_tensor()
+    return _constant_scalar(value, dtype, name).broadcast(shape)._as_tensor()
+
+
+def _constant_scalar(value, dtype, name):
     """A rank-0 constant of `dtype`, with no cast node behind it.
 
     `unary(value, dtype)` reads the python number as its *own* type and then
@@ -427,13 +436,10 @@ def _constant_scalar(value, dtype):
     launch moving four bytes. `Optimizer.zero_grad` calls `zeros_like` once per
     parameter, so a 35-parameter transformer step carried 18 of them.
 
-    Only the three dtypes a python literal maps to directly are handled, and
-    the conversion is the python builtin rather than numpy: a numpy round trip
-    reaches `ArrayOp` through its array branch, and that costs more host time
-    than the launch it saves -- measured, on this same benchmark. Every other
-    dtype keeps the cast.
+    Prefer a builtin when the literal maps to the requested dtype directly.
+    A NumPy round trip through ArrayOp costs more host time than the launch
+    it saves on this path.
     """
-    name = _jittor_dtype_name(dtype)
     builder = _CONSTANT_PY_TYPES.get(name)
     if builder is None:
         scalar = unary(value, dtype)
@@ -518,7 +524,7 @@ def ones(*shape, dtype="float32"):
     # broadcast and `jt.ones(4) * 0.1` promotes like the Python `1`.
     # Placement still follows the operand's device because
     # `_is_constant` carries through the broadcast.
-    return _constant_scalar(1, dtype).broadcast(shape)._as_tensor()
+    return _broadcast_constant(1, dtype, shape)
 
 _SCOPE_CORE_FUNCS = None
 
@@ -738,7 +744,7 @@ def zeros(*shape, dtype="float32"):
         if dim < 0:
             raise RuntimeError(f"Trying to create tensor with negative dimension {dim}: {shape}")
     # See `ones`: the result is a tensor, not a wrapped number.
-    return _constant_scalar(0, dtype).broadcast(shape)._as_tensor()
+    return _broadcast_constant(0, dtype, shape)
 
 def new_zeros(x, size):
     with device_scope_like(x):
@@ -774,7 +780,7 @@ def full(shape,val,dtype="float32"):
         if dim < 0:
             raise RuntimeError(f"Trying to create tensor with negative dimension {dim}: {shape}")
     # See `ones`: the result is a tensor, not a wrapped number.
-    return _constant_scalar(val, dtype).broadcast(shape)._as_tensor()
+    return _broadcast_constant(val, dtype, shape)
 
 def new_full(x, size, val):
     with device_scope_like(x):
@@ -1488,10 +1494,15 @@ def _clamp_cpu(x, min_v=None, max_v=None):
 _register_kernel("clamp", "*", _clamp_cpu)
 
 def clamp(x, min_v=None, max_v=None):
+    # Both shortcuts implement the default kernel. An override or a
+    # replacement dispatcher must see the call before either fast path.
+    native = getattr(_try_dispatch, "_native_clamp", None)
+    if native is None or not _try_dispatch._sole_default("clamp", _clamp_cpu):
+        return _try_dispatch("clamp", x, min_v, max_v)
     # Unified differentiable backend clamp for scalar float/int bounds.
     # Preserve pending binary.add chains so downstream residual_layer_norm
     # and elementwise fusion can absorb clamp(a + b, lo, hi).
-    if (isinstance(x, Var) and (min_v is not None or max_v is not None)
+    if (isinstance(x, Var) and x.numel() and (min_v is not None or max_v is not None)
             and not (not x.is_finished and x._producer_op() == "binary.add")
             and (min_v is None or (isinstance(min_v, (ori_int, ori_float)) and not isinstance(min_v, ori_bool)))
             and (max_v is None or (isinstance(max_v, (ori_int, ori_float)) and not isinstance(max_v, ori_bool)))):
@@ -1502,15 +1513,10 @@ def clamp(x, min_v=None, max_v=None):
             res = _BACKEND_UNARY_EXT(x, 27, lo, hi, cflags)
             if res is not None:
                 return res
-    # `_clamp_cpu`'s graph built natively, when nothing but `_clamp_cpu` could
-    # be dispatched to. The native path declines (NotImplemented) for any
-    # input it does not render exactly -- a Var or numpy bound, a bool, an
-    # empty Var -- and a replaced `_try_dispatch` has no shortcut to skip.
-    native = getattr(_try_dispatch, "_native_clamp", None)
-    if native is not None and _try_dispatch._sole_default("clamp", _clamp_cpu):
-        out = native(x, min_v, max_v)
-        if out is not NotImplemented:
-            return out
+    # Empty inputs need the Python owner's broadcast and gradient rules.
+    out = native(x, min_v, max_v)
+    if out is not NotImplemented:
+        return out
     return _try_dispatch("clamp", x, min_v, max_v)
 
 Var.clamp = clamp

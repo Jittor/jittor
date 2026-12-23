@@ -96,6 +96,26 @@ namespace jittor
             executor = nullptr;
             drop_mask_tensor = outputTensors[3];
         }
+        if (attr->inputLayout == "TND") {
+            std::unique_ptr<aclIntArray, decltype(&aclDestroyIntArray)> query_lengths(
+                aclCreateIntArray(attr->actualSeqQLen.data(), attr->actualSeqQLen.size()),
+                aclDestroyIntArray);
+            std::unique_ptr<aclIntArray, decltype(&aclDestroyIntArray)> key_lengths(
+                aclCreateIntArray(attr->actualSeqKvLen.data(), attr->actualSeqKvLen.size()),
+                aclDestroyIntArray);
+            ret = aclnnFlashAttentionVarLenScoreV2GetWorkspaceSize(
+                inputTensors[0], inputTensors[1], inputTensors[2],
+                attr->hasRealshift ? inputTensors[3] : nullptr,
+                drop_mask_tensor, nullptr,
+                attr->hasAttentmask ? inputTensors[6] : nullptr,
+                nullptr, query_lengths.get(), key_lengths.get(), nullptr, nullptr,
+                attr->scale, attr->keepProb, attr->preToken, attr->nextToken,
+                attr->headNum, layout, attr->innerPrecise, attr->sparseMode, attr->psetype,
+                outputTensors[0], outputTensors[1], nullptr, outputTensors[2],
+                &workspaceSize, &executor);
+            launch(ret, aclnnFlashAttentionVarLenScoreV2, true);
+            return;
+        }
         auto all_zero_vec = [](const std::vector<int64_t> &v) {
             for (int64_t x : v) if (x != 0) return false;
             return true;
@@ -177,6 +197,27 @@ namespace jittor
             aclDestroyIntArray);
         char *layout = const_cast<char *>(attr->inputLayout.data());
         const bool use_dropmask = attr->hasDropmask || (attr->keepProb < 1.0 && attr->keepProb > 0.0);
+        if (attr->inputLayout == "TND") {
+            std::unique_ptr<aclIntArray, decltype(&aclDestroyIntArray)> query_lengths(
+                aclCreateIntArray(attr->actualSeqQLen.data(), attr->actualSeqQLen.size()),
+                aclDestroyIntArray);
+            std::unique_ptr<aclIntArray, decltype(&aclDestroyIntArray)> key_lengths(
+                aclCreateIntArray(attr->actualSeqKvLen.data(), attr->actualSeqKvLen.size()),
+                aclDestroyIntArray);
+            ret = aclnnFlashAttentionUnpaddingScoreGradV2GetWorkspaceSize(
+                inputTensors[0], inputTensors[1], inputTensors[2], inputTensors[3],
+                attr->hasRealshift ? inputTensors[4] : nullptr,
+                use_dropmask ? inputTensors[5] : nullptr, nullptr,
+                attr->hasAttentmask ? inputTensors[7] : nullptr,
+                inputTensors[8], inputTensors[9], nullptr, inputTensors[10],
+                nullptr, query_lengths.get(), key_lengths.get(), nullptr, nullptr,
+                attr->scale, attr->keepProb, attr->preToken, attr->nextToken,
+                attr->headNum, layout, attr->innerPrecise, attr->sparseMode, attr->psetype,
+                outputTensors[0], outputTensors[1], outputTensors[2], nullptr,
+                &workspaceSize, &executor);
+            launch(ret, aclnnFlashAttentionUnpaddingScoreGradV2, true);
+            return;
+        }
         ret = aclnnFlashAttentionScoreGradV2GetWorkspaceSize(inputTensors[0], inputTensors[1], inputTensors[2], inputTensors[3], attr->hasRealshift ? inputTensors[4] : nullptr, use_dropmask ? inputTensors[5] : nullptr, nullptr, attr->hasAttentmask ? inputTensors[7] : nullptr, inputTensors[8], inputTensors[9], nullptr, inputTensors[10], prefix.get(), qstart.get(), kvstart.get(), attr->scale, attr->keepProb, attr->preToken, attr->nextToken, attr->headNum, layout, attr->innerPrecise, attr->sparseMode, attr->psetype, outputTensors[0], outputTensors[1], outputTensors[2], nullptr, &workspaceSize, &executor);
 
         launch(ret, aclnnFlashAttentionScoreGradV2, true);

@@ -374,6 +374,22 @@ def test_encoded_values_reach_real_cpp_attribute_types(pipeline, tmp_path):
             ),
         ]
     )
+    for operation in ("FlashAttention", "FlashAttentionBackward"):
+        cases.append((
+            operation,
+            {
+                "scale": 0.125, "keepProb": 1.0, "preToken": 2147483647,
+                "nextToken": 2147483647, "headNum": 2, "inputLayout": "TND",
+                "innerPrecise": 0, "sparseMode": 0, "psetype": 1,
+                "prefix": [], "qStartIdx": [], "kvStartIdx": [],
+                "actualSeqQLen": [3, 7], "actualSeqKvLen": [4, 9],
+                "hasRealshift": False, "hasDropmask": False,
+                "hasPaddingmask": False, "hasAttentmask": False,
+            },
+            'dynamic_cast<FlashAttentionAttr*>(runner.op_attr.get())->inputLayout == "TND" && '
+            'dynamic_cast<FlashAttentionAttr*>(runner.op_attr.get())->actualSeqQLen == std::vector<int64_t>({3,7}) && '
+            'dynamic_cast<FlashAttentionAttr*>(runner.op_attr.get())->actualSeqKvLen == std::vector<int64_t>({4,9})',
+        ))
     body = []
     for name, attributes, condition in cases:
         wire = encode(name, attributes)
@@ -567,7 +583,9 @@ def test_complete_forward_backward_payloads_are_disjoint(pipeline):
     assert len([key for key in first["data"] if ".op." in key]) == 2
     assert first["data"]["multi_grad"] == 1
     assert len(first["cuda_grad_src"]) == 1
+    assert "multi_grad_match_output_dtype" not in first["data"]
     norms.LayerNormACL((6, 4), eps=0.125)(x, weight, bias)
+    assert calls[-1]["data"]["multi_grad_match_output_dtype"] == 1
     assert "apply_acl_code_attributes(op, data, \"acl_grad_attr.\", \"LayerNormBackward\")" in calls[-1]["cuda_grad_src"][0]
     # A product used to be the two-gradient CodeOp here, with its
     # `matmul_grad_x1` / `matmul_grad_x2` payload slots, and a transpose used
@@ -593,10 +611,20 @@ def test_flash_attention_backward_attributes_precede_single_launch(pipeline):
     load, Tensor, calls = pipeline
     attention = load("flashattention_op").FlashAttentionACL(
         headnum=2, scale=0.25, layout="BNSD")
-    q = Tensor((1, 2, 3, 8), "float16")
+    # BackendId::Acl is 2. Use a non-ambient device so the real allocation
+    # scope must select it for the optional-input placeholder and restore it.
+    q = Tensor((1, 2, 3, 8), "float16", device_id=1, placement_backend=2)
     output = attention(q, q, q)
     assert output.shape == q.shape
+    assert len(calls) == 1
     call = calls[-1]
+    dummy = call["inputs"][3]
+    assert all(value is dummy for value in call["inputs"][3:])
+    assert (dummy.device_id, dummy.placement_backend) == (q.device_id, q.placement_backend)
+    jt = sys.modules["jittor"]
+    assert jt.current_device() == 0 and jt.core._current_tensor_placement() is None
+    after = jt.empty((1,), q.dtype)
+    assert (after.device_id, after.placement_backend) == (0, -1)
     assert call["data"]["multi_grad"] == 1
     assert len(call["cuda_grad_src"]) == 1
     backward = call["cuda_grad_src"][0]

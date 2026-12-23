@@ -91,11 +91,221 @@ def _sort_projection_records(torch_owner, device, check_device=None):
 
 @unittest.skipIf(not _test_capability.check_accelerator('acl', backend=jt).enabled, "No ACL found")
 class TestACLTorchCompat(unittest.TestCase):
+    @jt.flag_scope(use_acl=1, use_cuda=1, backend_fallback="error")
+    def test_sdpa_constants_follow_query_device(self):
+        from jittor.backends.acl.kernels._soc import kernel_available
+
+        if torch.npu.device_count() < 2 or not kernel_available("FlashAttention"):
+            self.skipTest("requires two visible NPUs with FlashAttention")
+        current = torch.npu.current_device()
+        other = (current + 1) % torch.npu.device_count()
+        rng = np.random.default_rng(102)
+        data = [rng.standard_normal((2, h, 42, 128), dtype=np.float32) * 0.12 for h in (32, 8, 8)]
+        q, k, v = [_bfloat16_round(x) for x in data]
+        k, v = (x.repeat(4, axis=1) for x in (k, v))
+        scores = q @ k.swapaxes(-1, -2) / np.sqrt(128)
+        for index, causal in ((other, False), (other, True), (current, True), (other, True)):
+            device = torch.device("npu", index)
+            query, key, value = (torch.tensor(x, dtype=torch.bfloat16, device=device) for x in data)
+            with torch.no_grad(), torch.device("cpu"):
+                output = torch.nn.functional.scaled_dot_product_attention(
+                    query, key, value, is_causal=causal, enable_gqa=True)
+            self.assertEqual(output.device, device)
+            self.assertEqual(torch.npu.current_device(), current)
+            weights = scores if not causal else np.where(
+                np.triu(np.ones((42, 42), dtype=np.bool_), 1), -np.inf, scores)
+            weights = np.exp(weights - weights.max(axis=-1, keepdims=True))
+            expected = weights / weights.sum(axis=-1, keepdims=True) @ v
+            np.testing.assert_allclose(output.float().cpu().numpy(), expected, atol=0.005, rtol=0.04)
+
     def setUp(self):
         # Fail closed if the runner imports binary PyTorch or the old native alias.
         self.assertIsNot(torch, jt)
         self.assertIsNot(torch.Tensor, jt.Var)
         self.assertIs(torch.Tensor._frontend_backend, jt)
+
+    @jt.flag_scope(use_acl=1, use_cuda=1)
+    def test_mem_get_info_reads_driver_bytes_for_requested_devices(self):
+        before = torch.npu.current_device()
+        for index in range(torch.npu.device_count()):
+            device = torch.device("npu", index)
+            free, total = torch.npu.mem_get_info(device)
+            self.assertGreater(total, 0)
+            self.assertGreaterEqual(free, 0)
+            self.assertLessEqual(free, total)
+            self.assertEqual(total, jt.core.device_memory_info(index)[1])
+            self.assertEqual(total, torch.npu.mem_get_info(str(device))[1])
+        self.assertEqual(torch.npu.current_device(), before)
+        with self.assertRaisesRegex(ValueError, "index out of range"):
+            torch.npu.mem_get_info(torch.npu.device_count())
+
+    @jt.flag_scope(use_acl=1, use_cuda=1, backend_fallback="error")
+    def test_cross_entropy_uses_noncurrent_npu_for_class_indices(self):
+        if torch.npu.device_count() < 2:
+            self.skipTest("requires two visible NPUs")
+        index = (torch.npu.current_device() + 1) % torch.npu.device_count()
+        device = torch.device("npu", index)
+        before = torch.npu.current_device()
+        source = [[1., -1., 2.], [-2., 3., 0.]]
+        labels = [2, -100]
+        reference = torch.nn.functional.cross_entropy(
+            torch.tensor(source, device="cpu"), torch.tensor(labels, device="cpu"),
+            reduction="none",
+        )
+        logits = torch.tensor(source, device=device, requires_grad=True)
+        target = torch.tensor(labels, device=device)
+        loss = torch.nn.CrossEntropyLoss(reduction="none")
+        value = loss(logits, target)
+        value.sum().backward()
+        self.assertEqual(torch.npu.current_device(), before)
+        self.assertEqual(value.device, device)
+        self.assertEqual(logits.grad.device, device)
+        np.testing.assert_allclose(value.detach().cpu().numpy(), reference.numpy(), rtol=1e-5)
+        np.testing.assert_array_equal(logits.grad.detach().cpu().numpy()[1], [0., 0., 0.])
+
+    @jt.flag_scope(use_acl=1, use_cuda=1, backend_fallback="error")
+    def test_slice_gradient_keeps_cached_padding_on_input_device(self):
+        if torch.npu.device_count() < 2:
+            self.skipTest("requires two visible NPUs")
+        before = torch.npu.current_device()
+        other = (before + 1) % torch.npu.device_count()
+        source = [[1., 2., 3., 4.], [5., 6., 7., 8.]]
+        for index in (before, other, before, other):
+            device = torch.device("npu", index)
+            values = torch.tensor(source, device=device, requires_grad=True)
+            result = values[..., 2:]
+            self.assertEqual(result.device, device)
+            result.sum().backward()
+            self.assertEqual(values.grad.device, device)
+            np.testing.assert_array_equal(result.detach().cpu().numpy(), [[3., 4.], [7., 8.]])
+            np.testing.assert_array_equal(values.grad.cpu().numpy(), [[0., 0., 1., 1.]] * 2)
+            self.assertEqual(torch.npu.current_device(), before)
+
+    @jt.flag_scope(use_acl=1, use_cuda=1, backend_fallback="error")
+    def test_clip_grad_norm_uses_one_coefficient_across_npus(self):
+        if torch.npu.device_count() < 2:
+            self.skipTest("requires two visible NPUs")
+        before = torch.npu.current_device()
+        other = (before + 1) % torch.npu.device_count()
+        for order, expected in ((1, 10.), (2, np.sqrt(34.)), (3, 118. ** (1. / 3)), (float('inf'), 4.)):
+            parameters = []
+            payloads = ([3., 4.], [0., -3.])
+            for index, payload in zip((other, before), payloads):
+                device = torch.device("npu", index)
+                value = torch.nn.Parameter(torch.ones(2, device=device))
+                value.grad = torch.tensor(payload, device=device)
+                parameters.append(value)
+            norm = torch.nn.utils.clip_grad_norm_(parameters, 1., norm_type=order)
+            self.assertEqual(norm.device, parameters[0].device)
+            self.assertAlmostEqual(float(norm.item()), expected, places=4)
+            for parameter, payload in zip(parameters, payloads):
+                self.assertEqual(parameter.grad.device, parameter.device)
+                np.testing.assert_allclose(parameter.grad.cpu().numpy(),
+                                           np.asarray(payload) / (expected + 1e-6), atol=3e-6)
+
+    @jt.flag_scope(use_acl=1, use_cuda=1, backend_fallback="error")
+    def test_adamw_updates_ordinary_and_noncurrent_npu_parameters(self):
+        if torch.npu.device_count() < 2:
+            self.skipTest("requires two visible NPUs")
+        first = torch.npu.current_device()
+        indices = (first, (first + 1) % torch.npu.device_count())
+        devices = [torch.device("npu", index) for index in indices]
+        parameters = [torch.nn.Parameter(torch.ones(2, device=device)) for device in devices]
+        optimizer = torch.optim.AdamW(parameters, lr=0.1, weight_decay=0.1)
+        for _ in range(2):
+            for parameter, device in zip(parameters, devices):
+                parameter.grad = torch.tensor([1., -1.], device=device)
+            optimizer.step()
+        for parameter, device in zip(parameters, devices):
+            self.assertEqual(parameter.device, device)
+            state = optimizer.state[parameter]
+            self.assertEqual(state['exp_avg'].device, device)
+            self.assertEqual(state['exp_avg_sq'].device, device)
+            self.assertEqual(int(state['step'].item()), 2)
+            np.testing.assert_allclose(parameter.detach().cpu().numpy(), [0.7811, 1.1791], atol=2e-5)
+
+    @jt.flag_scope(use_acl=1, use_cuda=1, backend_fallback="error")
+    def test_graph_shift_restores_python_thread_state(self):
+        from _helpers.child_process import run_child_script
+
+        result = run_child_script("""
+import ctypes
+import numpy as np
+import jittor as jt
+import torch
+
+gil_held = ctypes.pythonapi.PyGILState_Check
+gil_held.restype = ctypes.c_int
+assert str(jt.flags.backend_fallback) == "error"
+assert int(jt.core.backend_fallback_count()) == 0
+values = [0, 1, 7, 15, 16, 127, 128, 255]
+with jt.flag_scope(use_acl=1, use_cuda=1, backend_fallback="error"):
+    source = torch.tensor(values, dtype=torch.uint8, device="npu:0")
+    # The first GE compile must preserve its caller's Python thread state;
+    # a second graph launch must remain usable in the same fresh process.
+    for operation, expected in (
+            (lambda value: value << 4, [(value << 4) & 255 for value in values]),
+            (lambda value: value >> 4, [value >> 4 for value in values])):
+        output = operation(source)
+        torch.npu.synchronize()
+        assert gil_held() == 1
+        assert isinstance(output, jt.Var)
+        assert output.dtype == torch.uint8 and tuple(output.shape) == (8,)
+        assert output.device.type == "npu" and output.location() == "device"
+        np.testing.assert_array_equal(output.detach().cpu().numpy(), expected)
+    assert str(jt.flags.backend_fallback) == "error"
+    assert int(jt.core.backend_fallback_count()) == 0
+print("ACL first graph compile and subsequent Python/device execution completed")
+""", env={"JT_BACKEND_FALLBACK": "error", "JT_ASYNC_EXECUTION": "0"}, text=True,
+            crash_isolated=True, name="acl-ge-first-compile")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    @jt.flag_scope(use_acl=1, use_cuda=1, backend_fallback="error")
+    def test_npu_rng_round_trip_and_cuda_seed_noop(self):
+        from unittest.mock import patch
+        import os
+
+        self.assertIs(torch.npu.random.get_rng_state, torch.npu.get_rng_state)
+        with patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': '0'}):
+            self.assertFalse(torch.cuda.is_available())
+            self.assertEqual(torch.cuda.device_count(), 0)
+            torch.npu.manual_seed_all(712)
+            saved = torch.npu.get_rng_state_all()
+            torch.cuda.manual_seed_all(103)
+            self.assertEqual(len(saved), torch.npu.device_count())
+            for left, right in zip(saved, torch.npu.get_rng_state_all()):
+                self.assertEqual(left.device.type, 'cpu')
+                self.assertEqual(left.dtype, torch.uint8)
+                np.testing.assert_array_equal(left.numpy(), right.numpy())
+        devices = [torch.device('npu', i) for i in range(torch.npu.device_count())]
+        expected = [torch.rand(19, device=device).cpu().numpy() for device in devices]
+        torch.npu.random.set_rng_state_all(saved)
+        for device, answer in zip(devices, expected):
+            np.testing.assert_array_equal(torch.rand(19, device=device).cpu().numpy(), answer)
+        torch.npu.set_rng_state(saved[0], devices[0])
+        np.testing.assert_array_equal(torch.rand(19, device=devices[0]).cpu().numpy(), expected[0])
+
+    @jt.flag_scope(use_acl=1, use_cuda=1)
+    def test_max_memory_reserved_reads_acl_pool_peak(self):
+        device = torch.device("npu", torch.npu.current_device())
+        torch.npu.empty_cache()
+        baseline = jt.core.device_memory_reserved(device.index)
+        tensor = torch.ones(4 * 1024 * 1024, device=device)
+        _assert_acl_device(self, tensor)
+        live = jt.core.device_memory_reserved(device.index)
+        self.assertGreaterEqual(live, baseline + tensor.numel() * tensor.element_size())
+        peak = torch.npu.max_memory_reserved(device=device)
+        self.assertGreaterEqual(peak, live)
+        self.assertEqual(peak, jt.core.device_memory_reserved_peak(device.index))
+        for argument in (None, device.index, str(device)):
+            self.assertEqual(torch.npu.max_memory_reserved(device=argument), peak)
+        del tensor
+        torch.npu.empty_cache()
+        self.assertLess(jt.core.device_memory_reserved(device.index), live)
+        self.assertEqual(torch.npu.max_memory_reserved(device), peak)
+        with jt.flag_scope(use_sfrl_allocator=0):
+            with self.assertRaisesRegex(NotImplementedError, "does not record NPU reservation peaks"):
+                torch.npu.max_memory_reserved(device)
 
     @jt.flag_scope(use_acl=1, use_cuda=1)
     def test_sort_axes_options_and_projection_backward_matches_torch_npu(self):

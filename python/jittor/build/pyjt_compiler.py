@@ -842,6 +842,9 @@ def compile_src(src, h, basename):
             # its storage goes away; untracking an object that was never
             # tracked is a no-op, so this is safe on the failed-tp_init path.
             untrack = "PyObject_GC_UnTrack(self);\n" if has_attr_dict else ""
+            if class_name == "VarHolder":
+                # Clear references before dropping the payload or its attributes.
+                untrack += "PyObject_ClearWeakRefs(self);\n"
             func_fill = (f"int64 n = 0; (void)n;\n{untrack}"
                 f"if (!{inited_flag}) {{ {before_return} return; }}")
 
@@ -1242,7 +1245,14 @@ def compile_src(src, h, basename):
         tp.tp_free = PyObject_GC_Del;
         """
     src_code = ""
-    if include_name.endswith("var_slices.h"):
+    # Argument conversion owns temporary VarHolder objects, including those
+    # inside VarSlices. Their unique_ptr destructors require the complete
+    # type in this generated translation unit, even when the bound header
+    # only declares a borrowed VarHolder* parameter.
+    owns_var_holder_argument = any(
+        arg[0] in ("VarHolder*", "VarSlices")
+        for df in defs for arg in df["args"])
+    if include_name.endswith("var_slices.h") or owns_var_holder_argument:
         src_code += '#include "core/var_holder.h"\n'
     src_code += f"""
     #include "utils/seh.h"
@@ -1291,6 +1301,7 @@ def compile_src(src, h, basename):
         tp.tp_basicsize = GET_OBJ_SIZE({class_name});
         {"tp.tp_dictoffset = tp.tp_basicsize; tp.tp_basicsize += sizeof(PyObject*); " if has_attr_dict else ""}
         {"tp.tp_basicsize += sizeof(uint64); // GET_INITED_FLAG slot" if has_dealloc else ""}
+        {"tp.tp_weaklistoffset = tp.tp_basicsize; tp.tp_basicsize += sizeof(PyObject*);" if class_name == "VarHolder" else ""}
         tp.tp_new = PyType_GenericNew;
         tp.tp_flags = Py_TPFLAGS_DEFAULT;
         {"tp.tp_flags |= Py_TPFLAGS_BASETYPE;" if class_name == "VarHolder" else ""}

@@ -19,11 +19,23 @@ from .ops.index_op import IndexACL
 from .ops.arg_reduce_op import ArgReduceACL
 from .ops.where_op import WhereACL, NonzeroACL
 from .ops.floor_op import FloorIntACL
+from .ops._indexing import normalize_indices
 from .ops.getitem_op import ConstantPadNdACL, GetItemACL, basic_slice_acl, single_axis_gather_acl
 from .ops.setitem_op import SetItemACL
 from .ops.roll_op import RollACL
 from .ops.topk_op import TopkACL
 from ._soc import acl_float_ok, kernel_available, soc_name, supports_bfloat16
+
+
+def constant_acl(shape, value, dtype):
+    """Expand a scalar as raw bits when ACL has no arithmetic for its dtype."""
+    if dtype != "float64":
+        return None
+    # Convert just the Python scalar. Expand the int64 bits on device, then
+    # reinterpret the storage without a cast. This also preserves signed zero.
+    bits = np.asarray(value, dtype=np.float64).view(np.int64)
+    expanded = jt.array(bits, dtype="int64").broadcast(shape)
+    return jt.reinterpret_view(expanded, shape, dtype)
 
 
 def topk_supported(input, k, dim=-1, largest=True, sorted=True):
@@ -422,6 +434,13 @@ def getitem_acl(x, slices, return_x=None):
         # Inference needs neither a SliceV2 copy nor a generated gradient;
         # training keeps the existing Concat gradient for last-axis slices.
         return jt.core.ops.getitem(x, slices)
+    # An integer for every axis reads one element. Keep the indices
+    # static for GetitemOp and its batched gradient. The advanced Index
+    # path would instead materialize one rank-zero tensor per coordinate.
+    if (type(slices) is tuple and slices and len(slices) == x.ndim
+            and all(type(i) is int for i in slices)
+            and _jittor_dtype_name(x.dtype) in ("float32", "float16", "bfloat16")):
+        return jt.core.ops.getitem(x, normalize_indices(x.shape, slices))
     selected = single_axis_gather_acl(x, slices)
     if selected is not None:
         return selected
@@ -500,6 +519,11 @@ def _get_insert_positions(x, slices):
 def setitem_acl(x, slices, value, reduce=None):
     if reduce not in (None, "void"):
         return None
+    # Neither a Python scalar nor two frozen operands can create an
+    # autograd edge. A custom Function would otherwise tape the output.
+    if not x.requires_grad and not (isinstance(value, jt.Var) and value.requires_grad):
+        with jt.no_grad():
+            return SetItemACL()(x, slices, value)
     return SetItemACL()(x, slices, value)
 
 

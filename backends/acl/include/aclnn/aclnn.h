@@ -71,6 +71,7 @@
 #include "aclnnop/aclnn_mul.h"
 #include "aclnnop/aclnn_div.h"
 #include "aclnnop/aclnn_floor_divide.h"
+#include "aclnnop/aclnn_remainder.h"
 #include "aclnnop/aclnn_le_tensor.h"
 #include "aclnnop/aclnn_lt_tensor.h"
 #include "aclnnop/aclnn_ge_tensor.h"

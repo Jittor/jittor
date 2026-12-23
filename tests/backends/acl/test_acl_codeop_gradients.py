@@ -30,6 +30,32 @@ class TestACLCodeOpGradients(unittest.TestCase):
         self.assertEqual(jt.core.backend_fallback_count(), fallback_count)
 
     @jt.flag_scope(use_acl=1, use_cuda=1, backend_fallback="error")
+    def test_softmax_backward_with_mixed_upstream_dtype(self):
+        from jittor.backends.acl.kernels.ops.softmax_op import SoftmaxACL
+
+        source = np.array([[-2., -1., .5], [1., 2., 3.]], dtype=np.float32)
+        weights = np.array([[.5, 1., -2.], [-1., .25, 2.]], dtype=np.float32)
+        shifted = source - source.max(axis=-1, keepdims=True)
+        expected = np.exp(shifted) / np.exp(shifted).sum(axis=-1, keepdims=True)
+        expected_gradient = expected * (
+            weights - (weights * expected).sum(axis=-1, keepdims=True))
+        for dtype, gradient_dtype, tolerance in [
+                ("float32", "bfloat16", 2e-5),
+                ("bfloat16", "float32", 2e-2),
+                ("float16", "float32", 3e-3)]:
+            with self.subTest(dtype=dtype, gradient_dtype=gradient_dtype):
+                count = jt.core.backend_fallback_count()
+                x = jt.array(source).cast(dtype)
+                operator = SoftmaxACL()
+                output = operator.execute(x, -1)
+                gradient = operator.grad(jt.array(weights).cast(gradient_dtype))
+                self.assertEqual(str(output.dtype), dtype)
+                self.assertEqual(str(gradient.dtype), dtype)
+                self._compare(
+                    (output, gradient), (expected, expected_gradient),
+                    count, tolerance=tolerance)
+
+    @jt.flag_scope(use_acl=1, use_cuda=1, backend_fallback="error")
     def test_gelu_forward_and_gradient(self):
         count = jt.core.backend_fallback_count()
         source = np.array([-2., -1., 0., 1., 2.], dtype=np.float32)

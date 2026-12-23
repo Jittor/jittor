@@ -53,6 +53,7 @@ const AclOpRegistry& acl_op_registry() {
         {"Mul", AclOpFunctions::binary(aclnnMulGetWorkspaceSize, aclnnMul)},
         {"RealDiv", AclOpFunctions::binary(aclnnDivGetWorkspaceSize, aclnnDiv)},
         {"FloorDiv", AclOpFunctions::binary(aclnnFloorDivideGetWorkspaceSize, aclnnFloorDivide)},
+        // Core % uses floor division (the remainder has the divisor's sign).
         {"Mod", AclOpFunctions::binary(aclnnRemainderTensorTensorGetWorkspaceSize, aclnnRemainderTensorTensor)},
         {"LessEqual", AclOpFunctions::binary(aclnnLeTensorGetWorkspaceSize, aclnnLeTensor)},
         {"Less", AclOpFunctions::binary(aclnnLtTensorGetWorkspaceSize, aclnnLtTensor)},
@@ -66,6 +67,8 @@ const AclOpRegistry& acl_op_registry() {
         {"BitwiseAnd", AclOpFunctions::binary(aclnnBitwiseAndTensorGetWorkspaceSize, aclnnBitwiseAndTensor)},
         {"BitwiseOr", AclOpFunctions::binary(aclnnBitwiseOrTensorGetWorkspaceSize, aclnnBitwiseOrTensor)},
         {"BitwiseXor", AclOpFunctions::binary(aclnnBitwiseXorTensorGetWorkspaceSize, aclnnBitwiseXorTensor)},
+        {"LeftShift", AclOpFunctions::graph_binary()},
+        {"RightShift", AclOpFunctions::graph_binary()},
         {"Pow", AclOpFunctions::binary(aclnnPowTensorTensorGetWorkspaceSize, aclnnPowTensorTensor)},
         {"Expand", AclOpFunctions::direct(aclnnExpand)},
         {"MatMul", AclOpFunctions::direct(aclnnMatmul)},

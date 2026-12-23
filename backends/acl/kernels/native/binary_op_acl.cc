@@ -1,8 +1,9 @@
 #include <acl/acl.h>
 #include <acl/acl_op_compiler.h>
-#include <Python.h>
-#include <pystate.h>
+#include "bindings/pyjt/gil.h"
 #include <algorithm>
+#include <array>
+#include <limits>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -28,12 +29,15 @@
 #include "ops/ternary_op.h"
 #include "core/executor.h"
 #include "runtime/device.h"
+#include "runtime/async_exec.h"
+#include "runtime/graph_capture.h"
 #include "mem/allocator.h"
 #include "codegen/op_compiler.h"
 #include "ops/op_register.h"
 #include "codegen/opt/tuner_manager.h"
 #include "utils/str_utils.h"
 #include "aclnn/aclnn.h"
+#include <aclnnop/aclnn_copy.h>
 #include "binary_op_acl.h"
 
 namespace jittor
@@ -81,8 +85,118 @@ namespace jittor
         is_group_op = true;
     }
 
+    namespace
+    {
+        void check_graph_binary(aclError status, const string& name, const char* action)
+        {
+            if (status != ACL_SUCCESS)
+            {
+                const char* recent = aclGetRecentErrMsg();
+                LOGf << "ACL operator" << name << action << "failed"
+                     << status << acl_error_to_string(status)
+                     << (recent ? recent : "unavailable");
+            }
+        }
+
+    }
+
+    void BinaryOpRunner::executeGraphBinary()
+    {
+        USER_CHECK(!graph_capture_recording)
+            << name << " graph compilation is not supported during ACL stream recording";
+        auto* output = out_[0];
+        if (!output->num)
+            return;
+        const auto dtype = get_dtype(output->dtype());
+        ASSERT(output->is_contiguous()) << name << "requires a dense output";
+        ASSERT(inputShapes[0] == outputShapes[0] && inputShapes[1] == outputShapes[0])
+            << name << "must receive operands expanded to the result shape";
+        ASSERT(in_[0]->dtype() == output->dtype() && in_[1]->dtype() == output->dtype())
+            << name << "requires matching operand and output dtypes";
+
+        constexpr size_t alignment = 512;
+        std::array<size_t, 2> offsets {};
+        size_t packed_bytes = 0;
+        for (size_t i = 0; i < offsets.size(); ++i)
+        {
+            if (in_[i]->is_contiguous())
+                continue;
+            const auto bytes = static_cast<size_t>(in_[i]->size);
+            USER_CHECK(bytes <= std::numeric_limits<size_t>::max() - packed_bytes - (alignment - 1))
+                << name << " dense input allocation size overflow";
+            offsets[i] = packed_bytes;
+            packed_bytes += (bytes + alignment - 1) & ~(alignment - 1);
+        }
+
+        // This workspace is owned by the current device and submit stream.
+        // A later operation may overwrite it on that stream. Replacing or
+        // releasing it drains the stream first, retaining it on wait failure.
+        auto* packed = static_cast<char*>(reserve_acl_graph_binary_inputs(packed_bytes));
+        void* storage[] = {in_[0]->mem_ptr, in_[1]->mem_ptr, output->mem_ptr};
+        for (size_t i = 0; i < offsets.size(); ++i)
+        {
+            const auto* input = in_[i];
+            if (input->is_contiguous())
+                continue;
+            auto* dense = packed + offsets[i];
+            aclTensor* descriptor = nullptr;
+            const auto desc_status = CreateAclTensor(inputShapes[i], dense, input->size, dtype, &descriptor);
+            std::unique_ptr<aclTensor, decltype(&aclDestroyTensor)> typed(descriptor, aclDestroyTensor);
+            check_graph_binary(desc_status, name, "dense input descriptor");
+            workspaceSize = 0;
+            const auto copy_status = aclnnInplaceCopyGetWorkspaceSize(
+                typed.get(), inputTensors[i], &workspaceSize, &executor);
+            launch(copy_status, aclnnInplaceCopy, false);
+            storage[i] = dense;
+        }
+
+        // All buffers use the same logical shape. Give rank-zero tensors an
+        // equivalent one-element ND descriptor for the graph compiler.
+        const auto& shape = outputShapes[0];
+        const int64_t scalar_dim = 1;
+        const auto* dims = shape.empty() ? &scalar_dim : shape.data();
+        const int rank = shape.empty() ? 1 : static_cast<int>(shape.size());
+        const auto describe = [&]()
+        {
+            return std::unique_ptr<aclTensorDesc, decltype(&aclDestroyTensorDesc)>(
+                aclCreateTensorDesc(dtype, rank, dims, ACL_FORMAT_ND), aclDestroyTensorDesc);
+        };
+        auto left_desc = describe(), right_desc = describe(), result_desc = describe();
+        ASSERT(left_desc && right_desc && result_desc)
+            << name << "failed to create dense graph descriptors";
+        std::unique_ptr<aclDataBuffer, decltype(&aclDestroyDataBuffer)> left(
+            aclCreateDataBuffer(storage[0], in_[0]->size), aclDestroyDataBuffer);
+        std::unique_ptr<aclDataBuffer, decltype(&aclDestroyDataBuffer)> right(
+            aclCreateDataBuffer(storage[1], in_[1]->size), aclDestroyDataBuffer);
+        std::unique_ptr<aclDataBuffer, decltype(&aclDestroyDataBuffer)> result(
+            aclCreateDataBuffer(storage[2], output->size), aclDestroyDataBuffer);
+        ASSERT(left && right && result) << name << "failed to create graph buffers";
+        const aclTensorDesc* input_desc[] = {left_desc.get(), right_desc.get()};
+        const aclTensorDesc* output_desc[] = {result_desc.get()};
+        const aclDataBuffer* inputs[] = {left.get(), right.get()};
+        aclDataBuffer* outputs[] = {result.get()};
+        aclError status;
+        {
+            // The compiler initializes a Python bridge which may detach a
+            // caller holding the GIL. Preserve our thread state across that
+            // native call and restore it before reporting errors or returning.
+            // Drop any graph lock before another Python thread takes the GIL.
+            GraphLockSuspend graph;
+            GILReleaseScope gil_release;
+            status = aclopCompileAndExecute(name.c_str(), 2, input_desc, inputs,
+                1, output_desc, outputs, nullptr, ACL_ENGINE_SYS, ACL_COMPILE_SYS, nullptr, aclstream);
+        }
+        check_graph_binary(status, name, "graph launch");
+        syncRun();
+    }
+
     void BinaryOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
+        if (it->second.supports(AclOpFunctions::QueryKind::GraphBinary))
+        {
+            executeGraphBinary();
+            return;
+        }
         aclScalar *alpha = nullptr;
 
         if (name == string("Add") || name == string("Sub"))

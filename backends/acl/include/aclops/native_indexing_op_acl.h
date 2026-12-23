@@ -13,6 +13,7 @@ std::string acl_getitem_unsupported_reason(Op* op, bool check_storage = true);
 std::string acl_setitem_unsupported_reason(Op* op, bool check_storage = true);
 void exec_native_acl_getitem(Op* op);
 void exec_native_acl_setitem(Op* op);
+bool acl_setitem_uses_scatter_add(Op* op);
 
 namespace acl_indexing {
 

@@ -143,7 +143,10 @@ static Var* skip_disjoint_setitems(Var* x, const VarSlices& vs) {
 }
 
 SetitemOp::SetitemOp(Var* x, VarSlices&& slices, int64 const_bits, NanoString const_dtype, NanoString op)
-    : vs(move(slices)), raw_vs(vs), op(op), has_const_val(true), const_dtype(const_dtype), const_bits(const_bits) {
+    : vs(move(slices)), raw_vs(vs), op(op), has_const_val(true), const_dtype(const_dtype),
+      acl_strided_grad_base(nullptr), acl_strided_grad_values(nullptr),
+      acl_strided_grad_index(nullptr), acl_strided_grad_output(nullptr),
+      const_bits(const_bits) {
     set_flag(OpFlags::_cpu);
     set_flag(OpFlags::_cuda);
     set_flag(OpFlags::_has_gopt);
@@ -158,7 +161,9 @@ SetitemOp::SetitemOp(Var* x, VarSlices&& slices, int64 const_bits, NanoString co
 }
 
 SetitemOp::SetitemOp(Var* x, VarSlices&& slices, Var* y, NanoString op)
-    : vs(move(slices)), op(op) {
+    : vs(move(slices)), op(op),
+      acl_strided_grad_base(nullptr), acl_strided_grad_values(nullptr),
+      acl_strided_grad_index(nullptr), acl_strided_grad_output(nullptr) {
     USER_CHECK(op == ns_void || op.is_binary()) << "setitem requires void or a binary operation, got" << op;
     if (!flag(OpFlags::_custom_flag)
             && (op == ns_void || op == ns_add || op == ns_subtract)) {
@@ -183,6 +188,27 @@ SetitemOp::SetitemOp(Var* x, VarSlices&& slices, Var* y, NanoString op)
     if (flag(OpFlags::_custom_flag)) {
         set_flag(OpFlags::_grads);
     }
+}
+
+void mark_acl_gradient_scatter(Var* base, Var* values, Var* index, Var* result, int64 bound) {
+    auto* producer = result->input();
+    if (!producer || !producer->is_op(op_ids::setitem()) ||
+        producer->inputs().size() != 3 || producer->outputs().size() != 1 ||
+        producer->outputs().front() != result || base->num != bound)
+        return;
+    auto* op = static_cast<SetitemOp*>(producer);
+    if (op->op != ns_add || op->has_const_val || op->vs.n != 1 ||
+        !op->vs.slices[0].is_var() || op->vs.slices[0].var != index ||
+        op->input(0) != base || op->input(1) != values || op->input(2) != index)
+        return;
+    op->acl_strided_grad_base = base;
+    op->acl_strided_grad_values = values;
+    op->acl_strided_grad_index = index;
+    op->acl_strided_grad_output = result;
+    op->acl_strided_grad_index_bound = bound;
+    // Scatter reads its base. Keep the functional result and prevent
+    // Setitem's optimizer from aliasing this output to the base.
+    op->set_flag(OpFlags::_has_gopt, 0);
 }
 
 void SetitemOp::infer_shape() {

@@ -22,7 +22,7 @@ struct AclWorkspaceArguments {
 
 class AclOpFunctions {
 public:
-    enum class QueryKind { Direct, Unary, Cast, Binary, Add };
+    enum class QueryKind { Direct, Unary, Cast, Binary, Add, GraphBinary };
     using Execute = aclnnStatus (*)(void*, uint64_t, aclOpExecutor*, aclrtStream);
     using Query = std::function<aclnnStatus(const AclWorkspaceArguments&,
                                           uint64_t*, aclOpExecutor**)>;
@@ -63,6 +63,12 @@ public:
         return AclOpFunctions({}, execute, QueryKind::Direct);
     }
 
+    // A graph operator submits through the AscendCL compiler ABI. It
+    // cannot use the aclnn workspace query or execute signatures.
+    static AclOpFunctions graph_binary() {
+        return AclOpFunctions({}, nullptr, QueryKind::GraphBinary);
+    }
+
     aclnnStatus workspace(const AclWorkspaceArguments& args, uint64_t* size,
                           aclOpExecutor** executor) const {
         if (!query_)
@@ -77,7 +83,8 @@ public:
 private:
     AclOpFunctions(Query query, Execute execute, QueryKind kind)
         : query_(std::move(query)), execute_(execute), kind_(kind) {
-        if (!execute_) throw std::invalid_argument("ACL launcher must not be null");
+        if (!execute_ && kind_ != QueryKind::GraphBinary)
+            throw std::invalid_argument("ACL launcher must not be null");
     }
 
     Query query_;

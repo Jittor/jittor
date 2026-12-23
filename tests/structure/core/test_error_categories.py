@@ -53,7 +53,8 @@ MIGRATED_DIMENSION_BOUNDARIES = {
 #   * and added two validations of the caller's `data` map, for
 #     `multi_grad_output` and `multi_grad_input_count`.
 MIGRATED_SHAPE_CARDINALITY_BOUNDARIES = {
-    "src/ops/composite/code_op.cc": 14,
+    # grad_uses_only_dout also constrains the caller-supplied input/output cardinality.
+    "src/ops/composite/code_op.cc": 15,
     # 2026-09-11: 4 -> 17. `0f5eab25e` reclassified thirteen sites here, all
     # on `jt.numpy_code(shapes, dtypes, inputs, forward, backward)`
     # arguments: five `CHECKop(_inputs.size(),<=,10)` and two
@@ -510,14 +511,15 @@ def test_public_shape_cardinality_migration_is_explicit_and_bounded():
         source = (ROOT / relative).read_text()
         actual = source.count("USER_CHECK(") + source.count("USER_CHECKop(")
         # Backend provenance, and refusing to differentiate a callback's
-        # gradient again, are independent of the shape/cardinality ledger.
+        # gradient again, and the gradient dtype flag are independent of the shape/cardinality ledger.
         other_guards = {
             "src/ops/composite/code_op.cc": (
                 "USER_CHECK(backend.empty()", "USER_CHECK(execution_backend() == expected)",
                 "USER_CHECK(!data.count(code_backward_key))",
                 "USER_CHECK(std::isfinite(it_in->second)",
                 "USER_CHECK(in_mask == 0 || in_mask == all_in)",
-                "USER_CHECK(std::isfinite(it_out->second)"),
+                "USER_CHECK(std::isfinite(it_out->second)",
+                "USER_CHECK(match_dtype->second == 0 || match_dtype->second == 1)"),
             "src/ops/composite/numpy_code_op.cc": (
                 "USER_CHECK(!_results.ints.count(dout_input_index_key))",),
         }
@@ -529,7 +531,7 @@ def test_public_shape_cardinality_migration_is_explicit_and_bounded():
     # behind one that failed earlier in iteration order and stayed invisible
     # until that earlier one was fixed (2026-09-11).
     assert counts == dict(_LEDGER), (counts, dict(_LEDGER))
-    assert sum(counts.values()) == 42
+    assert sum(counts.values()) == 43
 
 
 def test_public_view_shape_migration_is_explicit_and_bounded():

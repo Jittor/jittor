@@ -24,11 +24,25 @@ def acl_inference():
     assert jt.core.backend_fallback_count() == before
 
 
+def _input_tensor(values, dtype):
+    if dtype == "bfloat16":
+        # NumPy has no built-in BF16. Round the finite fixture to nearest
+        # even and keep an independent, exact FP32 copy for the reference.
+        bits = values.astype(np.float32).view(np.uint32)
+        bits += np.uint32(0x7fff) + ((bits >> 16) & np.uint32(1))
+        reference = (bits & np.uint32(0xffff0000)).view(np.float32)
+        tensor = jt.array(reference).cast(dtype)
+    else:
+        reference = values.astype(dtype)
+        tensor = jt.array(reference)
+    assert str(tensor.dtype) == dtype
+    return tensor.stop_grad(), reference
+
+
 def _inputs(shape, dtype, weight_dtype):
     rng = np.random.RandomState(4910)
-    values = rng.uniform(-1.5, 1.5, shape).astype(dtype)
-    weights = rng.uniform(0.5, 1.5, (shape[-1],)).astype(weight_dtype)
-    x, weight = jt.array(values).stop_grad(), jt.array(weights).stop_grad()
+    x, values = _input_tensor(rng.uniform(-1.5, 1.5, shape), dtype)
+    weight, weights = _input_tensor(rng.uniform(0.5, 1.5, (shape[-1],)), weight_dtype)
     jt.sync([x, weight], True, False)
     return x, weight, values, weights
 

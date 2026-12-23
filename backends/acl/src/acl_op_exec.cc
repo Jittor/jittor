@@ -22,6 +22,7 @@
 #include "acl_runtime.h"
 #include "runtime/graph_capture.h"
 #include "ops/composite/random_op.h"
+#include "ops/composite/index_op.h"
 #include "ops/reduce_op.h"
 #include "ops/composite/arg_reduce_op.h"
 #include "ops/composite/argsort_op.h"
@@ -66,6 +67,9 @@
 #include "aclnn/aclnn.h"
 #include "aclops/aclops.h"
 #include "aclops/native_indexing_op_acl.h"
+#include "aclops/gather_scatter_op_acl.h"
+#include "ops/composite/setitem_op.h"
+#include "ops/composite/stack_scalars_op.h"
 #include "acl_fused_ascendc.h"
 #include "acl_sequence_planner.h"
 namespace jittor
@@ -502,7 +506,9 @@ namespace jittor
         auto found = find_acl_registry_cstr(cname);
         if (found == acl_op_registry().end())
             return string("unregistered ACL launcher: ") + cname;
-        INTERNAL_ASSERT(found->second.launcher()) << "Empty registered ACL launcher:" << cname;
+        const bool graph_binary = found->second.supports(AclOpFunctions::QueryKind::GraphBinary);
+        INTERNAL_ASSERT(found->second.launcher() || graph_binary)
+            << "Empty registered ACL launcher:" << cname;
         if (op->is_op(op_ids::unary()) || op->is_op(op_ids::contiguous()))
         {
             if (std::strcmp(cname, "Imag") == 0)
@@ -520,8 +526,12 @@ namespace jittor
         if (op->is_op(op_ids::binary()))
             INTERNAL_ASSERT(found->second.supports(
                 std::strcmp(cname, "Add") == 0 || std::strcmp(cname, "Sub") == 0
-                ? AclOpFunctions::QueryKind::Add : AclOpFunctions::QueryKind::Binary))
+                ? AclOpFunctions::QueryKind::Add : AclOpFunctions::QueryKind::Binary) || graph_binary)
                 << "Wrong registered binary launcher signature:" << cname;
+        if (graph_binary)
+            for (auto *input : op->inputs())
+                if (!input->dtype().is_int() || input->dtype().is_bool())
+                    return string(cname) + " requires integral graph operands";
         for (auto *input : op->inputs())
             if (!acl_has_dtype(input->dtype()))
                 return string(cname) + " does not support input dtype " + string(input->dtype().to_cstring());
@@ -542,6 +552,30 @@ namespace jittor
     {
         for (auto *op : ops)
         {
+            if (op->name() == string("index"))
+            {
+                auto *index = dynamic_cast<IndexOp *>(op);
+                if (!index)
+                    return "index op is not a Jittor IndexOp";
+                if (index->inputs().size() != 0 || index->outputs().size() != 1)
+                    return "ACL shape-index supports only one-output, no-input IndexOp";
+                if (!index->x[0] || index->x[0]->dtype() != ns_int64)
+                    return "ACL shape-index requires an int64 output";
+                if (index->dim < 0 || index->dim >= static_cast<int64>(index->x[0]->shape.size()))
+                    return "ACL shape-index dimension is outside output rank";
+                if (index->x[0]->num < 0)
+                    return "ACL shape-index requires a known output size";
+                for (auto extent : index->x[0]->shape)
+                    if (extent < 0)
+                        return "ACL shape-index requires nonnegative output dimensions";
+                auto range_runner = acl_op_registry().find("Range");
+                if (range_runner == acl_op_registry().end() || !range_runner->second.launcher())
+                    return "ACL shape-index requires registered Range launcher";
+                auto expand_runner = acl_op_registry().find("Expand");
+                if (expand_runner == acl_op_registry().end() || !expand_runner->second.launcher())
+                    return "ACL shape-index requires registered Expand launcher";
+                continue;
+            }
             string reason = single_acl_unsupported(op);
             if (!reason.empty()) return reason;
         }
@@ -609,6 +643,10 @@ namespace jittor
 
     static void exec_single_acl(Op *op)
     {
+        if (op->name() == string("index")) {
+            exec_acl_sequence(op, {op});
+            return;
+        }
         AclOpRegistry::const_iterator entry = acl_op_registry().end();
         const char *acl_name = nullptr;
         const string unsupported = single_acl_unsupported(op, &entry, &acl_name);
@@ -746,6 +784,44 @@ namespace jittor
         });
     }
 
+    // StackScalars accepts any one-element shape. Present a scalar view
+    // to Stack for every operand, without changing the input Vars or their
+    // storage. The existing Stack runner owns the resulting tensor list.
+    class ScalarStackOpRunner : public StackOpRunner
+    {
+    public:
+        void setupInputDesc() override
+        {
+            inputTensors.assign(in_.size(), nullptr);
+            for (size_t i = 0; i < in_.size(); ++i) {
+                auto *value = in_[i];
+                INTERNAL_ASSERT(value->num == 1);
+                auto status = CreateAclTensor({}, value->mem_ptr, value->size,
+                                              get_dtype(value->dtype()), &inputTensors[i]);
+                USER_CHECK(status == ACL_SUCCESS) << "ACL Stack scalar descriptor creation failed:" << status;
+            }
+        }
+    };
+
+    static void exec_acl_setitem(Op *base)
+    {
+        if (!acl_setitem_uses_scatter_add(base)) {
+            exec_native_acl_setitem(base);
+            return;
+        }
+        auto *op = static_cast<SetitemOp *>(base);
+        AclExecutionRunner<ScatterOpRunner> runner;
+        auto *attr = new ScatterAttr();
+        attr->axis = 0;
+        attr->reduction = 1; // aclnnScatter reduction=1 is additive accumulation.
+        runner.op_attr.reset(attr);
+        runner.add(op->input(0), true); // base
+        runner.add(op->input(2), true); // flattened int64 index
+        runner.add(op->input(1), true); // flattened gradient values
+        runner.add(op->output(0), false);
+        runner.run();
+    }
+
     static void exec_acl_random(Op *op)
     {
         auto _op = (RandomOp *)op;
@@ -767,7 +843,7 @@ namespace jittor
         {"getitem", exec_native_acl_getitem},
         {"setitem", [](Op *op)
          {
-             exec_native_acl_setitem(op);
+             exec_acl_setitem(op);
          }},
         // jittor's own transpose op is one aclnnPermute -- exactly what the ACL
         // CodeOp override used to build, but through jt.code: several us of
@@ -1239,6 +1315,19 @@ namespace jittor
              runner.add(_op->c, false);
              runner.run();
          }},
+        {"stack_scalars", [](Op *op)
+         {
+             auto *stack = static_cast<StackScalarsOp *>(op);
+             AclExecutionRunner<ScalarStackOpRunner, false> runner;
+             auto *attr = new ConcatAttr();
+             attr->dim = 0;
+             attr->tensorNum = stack->xs.size();
+             runner.jt_name = "stack_scalars";
+             runner.op_attr.reset(attr);
+             for (auto *value : stack->xs) runner.add(value, true);
+             runner.add(stack->y, false);
+             runner.run();
+         }},
         {"mapped_concat", [](Op *op)
          {
              auto *_op = static_cast<MappedConcatOp *>(op);
@@ -1440,8 +1529,11 @@ namespace jittor
         const auto &impl = op->implementation_on(BackendId::Acl);
         if (impl.kernel.fallback_only)
             return true;
-        if (impl.kernel.native == exec_single_acl)
+        if (impl.kernel.native == exec_single_acl) {
+            if (op->name() == string("index"))
+                return !fused_acl_unsupported({op}).empty();
             return !single_acl_unsupported(op).empty();
+        }
         if (impl.kernel.native == exec_mapped_acl_ops)
             return !mapped_acl_unsupported(op, /*throw_invalid_variant=*/false).empty();
         return false;
@@ -1531,7 +1623,7 @@ namespace jittor
         // primitive. Unsupported implementations stay explicit fallback entries;
         // other backends' OpDefs and constructors are never removed.
         static const set<string> primitives = {
-            "unary", "binary", "ternary", "broadcast_to", "fuse_transpose", "reduce", "contiguous"};
+            "unary", "binary", "ternary", "broadcast_to", "fuse_transpose", "reduce", "contiguous", "index"};
         auto implementation = original;
         const auto &name = definition.name;
         // Backend-native extensions such as HCCL declare their own compiler
@@ -1573,6 +1665,17 @@ namespace jittor
         implementation.kernel.fallback_only = false;
         register_op_implementation("random", BackendId::Acl, implementation,
             "acl-native-random-v1");
+
+        // IndexOp has CPU/CUDA implementations but no ACL implementation in
+        // its source registration. Install the ACL execution route explicitly;
+        // exec_acl_sequence applies the narrow shape-index preflight to both
+        // standalone and fused IndexOps, so unsupported forms remain fail-closed.
+        auto index_implementation = get_op_definition("index")->implementations.at(BackendId::Cpu);
+        index_implementation.kernel.native = exec_single_acl;
+        index_implementation.kernel.compile = compile_acl_single;
+        index_implementation.kernel.fallback_only = false;
+        register_op_implementation("index", BackendId::Acl, index_implementation,
+            "acl-native-shape-index-v1");
     }
 
 } // jittor

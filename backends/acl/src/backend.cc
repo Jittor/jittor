@@ -4,7 +4,9 @@
 #include "acl_workspace.h"
 #include "core/var.h"
 #include "runtime/backend.h"
+#include "runtime/backend_lifecycle.h"
 #include "runtime/backend_streams.h"
+#include "runtime/public_streams.h"
 #include "runtime/device_state.h"
 #include "mem/allocator.h"
 #include "mem/mem_info.h"
@@ -21,6 +23,7 @@
 #include <stdexcept>
 #include <thread>
 #include <pthread.h>
+#include <unistd.h>
 
 namespace jittor {
 
@@ -93,6 +96,13 @@ AclState& state() {
 // values are only ever written while it is held.
 constexpr int kFastDeviceSlots = 64;
 std::atomic<bool> backend_ready{false};
+std::atomic<int64> initialized_pid{0};
+
+BackendInitializationState initialization_state() {
+    // No mutex, context selection, CANN call or lazy initialization.
+    const auto pid = initialized_pid.load(std::memory_order_acquire);
+    return {pid, pid == int64(getpid()) && backend_ready.load(std::memory_order_acquire)};
+}
 std::atomic<int> ready_device_count{0};
 std::atomic<void*> fast_compute_stream[kFastDeviceSlots];
 std::atomic<uint64_t> touched_device_mask{0};
@@ -126,6 +136,9 @@ void initialize_locked();
 // backend_ready under the mutex before it marks the state shut down, so a call
 // that races with shutdown still reaches initialize_locked() and raises there.
 inline void initialize() {
+    const auto pid = initialized_pid.load(std::memory_order_acquire);
+    USER_CHECK(!pid || pid == int64(getpid()))
+        << "Cannot reinitialize inherited ACL state in a forked process; use spawn";
     if (backend_ready.load(std::memory_order_acquire)) return;
     initialize_locked();
 }
@@ -165,6 +178,7 @@ void initialize_locked() {
             }
         }
         owner.initialized = true;
+        initialized_pid.store(int64(getpid()), std::memory_order_release);
         publish_fast_state(true, owner.count);
     } catch (...) {
         report_acl(aclFinalize(), "aclFinalize after failed initialization");
@@ -316,6 +330,7 @@ void validate_event(BackendEvent event) {
 }
 
 void* create_stream(int device, bool) {
+    backend_prepare_work(BackendId::Acl);
     aclrtStream stream = nullptr;
     on_device(device, [&] {
         check_acl(aclrtCreateStream(&stream), "aclrtCreateStream");
@@ -328,6 +343,8 @@ void* create_stream(int device, bool) {
 }
 
 void* compute_stream(int device) {
+    initialize(); // Also reject inherited cached stream handles after fork.
+    backend_prepare_work(BackendId::Acl);
     // A cached slot is only ever filled for a device that already passed
     // validate_device() and whose stream is live, and shutdown empties the
     // cache before it destroys any stream, so a hit needs no further checks.
@@ -365,6 +382,7 @@ void graph_gone() {
 }
 
 bool graph_capture_begin(int device) {
+    backend_prepare_work(BackendId::Acl);
     bool started = false;
     on_device(device, [&] {
         auto stream = static_cast<aclrtStream>(compute_stream(device));
@@ -397,6 +415,7 @@ void* graph_capture_end(int device) {
 }
 
 void graph_launch(void* graph, int device) {
+    backend_prepare_work(BackendId::Acl);
     on_device(device, [&] {
         auto stream = static_cast<aclrtStream>(compute_stream(device));
         check_acl(aclmdlRIExecuteAsync(reinterpret_cast<aclmdlRI>(graph), stream),
@@ -417,6 +436,18 @@ void synchronize_stream(BackendStream stream) {
         check_acl(aclrtSynchronizeStream(static_cast<aclrtStream>(stream.handle)), "aclrtSynchronizeStream");
     });
     check_callback_failure();
+}
+
+bool query_stream(BackendStream stream) {
+    validate_stream(stream);
+    aclrtStreamStatus status;
+    on_device(stream.device.index, [&] {
+        check_acl(aclrtStreamQuery(static_cast<aclrtStream>(stream.handle), &status),
+            "aclrtStreamQuery");
+    });
+    USER_CHECK(status == ACL_STREAM_STATUS_COMPLETE || status == ACL_STREAM_STATUS_NOT_READY)
+        << "Unknown CANN stream query status";
+    return status == ACL_STREAM_STATUS_COMPLETE;
 }
 
 void destroy_stream(BackendStream stream) {
@@ -465,16 +496,17 @@ void destroy_stream(BackendStream stream) {
 }
 
 void* create_event(int device, bool timing) {
+    backend_prepare_work(BackendId::Acl);
     aclrtEvent event = nullptr;
     on_device(device, [&] {
-        // `...ExWithFlag` for the plain event because the caller records it
-        // again every time it needs it -- the compute-stream handoff keeps
+        // Reusable `...ExWithFlag` events for both timing and plain records:
+        // the caller records again every time it needs it -- handoff keeps
         // one event per device and records it once per batch -- and only
         // that constructor gives an event that "can be reused naturally".
         // An `aclrtCreateEvent` event fails the second record with
         // ACL_ERROR_RT_FEATURE_NOT_SUPPORT (207000).
-        auto status = timing ? aclrtCreateEventWithFlag(&event, ACL_EVENT_TIME_LINE)
-                             : aclrtCreateEventExWithFlag(&event, ACL_EVENT_SYNC);
+        auto status = aclrtCreateEventExWithFlag(&event,
+            timing ? ACL_EVENT_TIME_LINE : ACL_EVENT_SYNC);
         check_acl(status, "create ACL event");
         try {
             std::lock_guard<std::recursive_mutex> guard(state().mutex);
@@ -494,6 +526,7 @@ void destroy_event(BackendEvent event) {
 }
 
 void record_event(BackendEvent event, BackendStream stream) {
+    backend_prepare_work(BackendId::Acl);
     validate_event(event);
     validate_stream(stream);
     USER_CHECK(event.device.index == stream.device.index) << "ACL event and stream must share a device";
@@ -510,6 +543,19 @@ void synchronize_event(BackendEvent event) {
         check_acl(aclrtSynchronizeEvent(static_cast<aclrtEvent>(event.handle)), "aclrtSynchronizeEvent");
     });
     check_callback_failure();
+}
+
+bool query_event(BackendEvent event) {
+    validate_event(event);
+    aclrtEventRecordedStatus status;
+    on_device(event.device.index, [&] {
+        check_acl(aclrtQueryEventStatus(static_cast<aclrtEvent>(event.handle), &status),
+            "aclrtQueryEventStatus");
+    });
+    USER_CHECK(status == ACL_EVENT_RECORDED_STATUS_COMPLETE
+        || status == ACL_EVENT_RECORDED_STATUS_NOT_READY)
+        << "Unknown CANN event query status";
+    return status == ACL_EVENT_RECORDED_STATUS_COMPLETE;
 }
 
 float elapsed_event(BackendEvent start, BackendEvent end) {
@@ -537,6 +583,7 @@ float elapsed_event(BackendEvent start, BackendEvent end) {
 }
 
 void wait_event(BackendStream stream, BackendEvent event) {
+    backend_prepare_work(BackendId::Acl);
     validate_stream(stream);
     validate_event(event);
     USER_CHECK(stream.device.index == event.device.index)
@@ -600,6 +647,7 @@ void enable_peer_copy(int destination, int source) {
 
 void copy_async(void* destination, Device destination_device, const void* source,
                 Device source_device, size_t size, BackendStream stream) {
+    backend_prepare_work(BackendId::Acl);
     if (!size) return;
     auto kind = copy_kind(destination_device, source_device);
     validate_stream(stream);
@@ -623,10 +671,11 @@ void copy_async(void* destination, Device destination_device, const void* source
 
 void copy(void* destination, Device destination_device, const void* source,
           Device source_device, size_t size, bool ordered) {
+    backend_prepare_work(BackendId::Acl);
     if (!size) return;
     const int device = destination_device.backend == BackendId::Acl
         ? destination_device.index : source_device.index;
-    BackendStream stream{{BackendId::Acl, device}, compute_stream(device)};
+    BackendStream stream{{BackendId::Acl, device}, public_execution_stream(device)};
     copy_async(destination, destination_device, source, source_device, size, stream);
     if (!ordered || destination_device.backend == BackendId::Cpu
                  || source_device.backend == BackendId::Cpu)
@@ -676,6 +725,7 @@ void p2p_refuse(int device) {
 }  // namespace
 
 void* allocate_memory(int device, BackendMemoryKind kind, size_t size) {
+    backend_prepare_work(BackendId::Acl);
     if (!size) return nullptr;
     USER_CHECK(kind != BackendMemoryKind::Managed) << "ACL has no managed-memory allocator";
     void* pointer = nullptr;
@@ -916,6 +966,7 @@ ReportThread& reporter_for(int device) {
 }
 
 void host_callback(BackendStream stream, void (*function)(void*), void* argument) {
+    backend_prepare_work(BackendId::Acl);
     USER_CHECK(function) << "ACL host callback must be callable";
     validate_stream(stream);
     auto& reporter = reporter_for(stream.device.index);
@@ -988,7 +1039,7 @@ int acl_runtime_current_device() {
 }
 
 aclrtStream acl_current_stream() {
-    return static_cast<aclrtStream>(compute_stream(acl_runtime_current_device()));
+    return static_cast<aclrtStream>(public_execution_stream(acl_runtime_current_device()));
 }
 
 bool acl_backend_is_alive() noexcept {
@@ -1001,6 +1052,9 @@ void shutdown_acl_backend() noexcept {
     try {
     auto* owner = created_state.load(std::memory_order_acquire);
     if (!owner) return;
+    // The public owner releases event-fenced storage while the CANN ledger
+    // is live. Its failure reaches the existing fail-closed shutdown handler.
+    public_stream_shutdown();
     {
         std::lock_guard<std::recursive_mutex> guard(owner->mutex);
         if (!owner->initialized || owner->shutdown) return;
@@ -1066,6 +1120,8 @@ BackendOps make_acl_backend() {
     BackendOps ops;
     ops.id = BackendId::Acl;
     ops.name = "acl";
+    ops.initialize = initialize;
+    ops.initialization_state = initialization_state;
     ops.device_count = device_count;
     ops.current_device = acl_runtime_current_device;
     ops.set_device = set_device;
@@ -1097,6 +1153,8 @@ BackendOps make_acl_backend() {
     ops.event_synchronize = synchronize_event;
     ops.event_elapsed = elapsed_event;
     ops.stream_wait_event = wait_event;
+    ops.stream_query = query_stream;
+    ops.event_query = query_event;
     ops.host_callback = host_callback;
     ops.register_operators = init_acl_ops;
     ops.execution.allocation_padding = 32;

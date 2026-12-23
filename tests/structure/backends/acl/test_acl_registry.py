@@ -60,13 +60,24 @@ aclnnStatus execute(void* workspace, uint64_t size, aclOpExecutor* exec, aclrtSt
 int main() {
     static_assert(sizeof(AclOpFunctions) <= 64, "registry entries must not regain per-op callable slots");
     assert(from_a() == from_b() && from_a() == &acl_op_registry());
-    assert(acl_op_registry().size() == 237); // +33 Batch 1 native aclnn ops.
+    assert(acl_op_registry().size() == 239); // Includes the graph-backed shift operators.
     assert(acl_op_registry().at("Addmm").launcher() == &aclnnAddmm);
     assert(acl_op_registry().at("Adds").launcher() == &aclnnAdds);
     assert(acl_op_registry().at("Divs").launcher() == &aclnnDivs);
     assert(acl_op_registry().at("LtScalar").launcher() == &aclnnLtScalar);
     assert(acl_op_registry().at("Rsubs").launcher() == &aclnnRsubs);
     assert(acl_op_registry().at("RemainderTensorScalar").launcher() == &aclnnRemainderTensorScalar);
+    for (const char* name : {"LeftShift", "RightShift"}) {
+        const auto& shift = acl_op_registry().at(name);
+        assert(shift.supports(AclOpFunctions::QueryKind::GraphBinary));
+        assert(!shift.launcher() && !shift.has_grouped_query());
+        uint64_t size;
+        aclOpExecutor* exec;
+        bool rejected = false;
+        try { shift.workspace({}, &size, &exec); }
+        catch (const std::logic_error&) { rejected = true; }
+        assert(rejected);
+    }
     assert(acl_op_registry().at("AdaptiveAvgPool2d").launcher() == &aclnnAdaptiveAvgPool2d);
     assert(acl_op_registry().at("AdaptiveAvgPool2dBackward").launcher() == &aclnnAdaptiveAvgPool2dBackward);
     assert(acl_op_registry().at("Abs").launcher() == &aclnnAbs);
@@ -82,6 +93,8 @@ int main() {
     assert(acl_op_registry().at("Cast").supports(AclOpFunctions::QueryKind::Cast));
     assert(acl_op_registry().at("Add").supports(AclOpFunctions::QueryKind::Add));
     assert(acl_op_registry().at("Mul").supports(AclOpFunctions::QueryKind::Binary));
+    assert(acl_op_registry().at("Mod").supports(AclOpFunctions::QueryKind::Binary));
+    assert(acl_op_registry().at("Mod").launcher() == &aclnnRemainderTensorTensor);
     assert(acl_op_registry().at("ReduceProd").launcher() == &aclnnProd);
     assert(!acl_op_registry().at("ReduceProd").has_grouped_query());
     AclWorkspaceArguments args;

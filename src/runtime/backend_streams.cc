@@ -14,6 +14,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include "runtime/backend_streams.h"
+#include "runtime/public_streams.h"
 #include "runtime/cuda_streams.h"
 #include "runtime/device.h"
 #include "runtime/graph_capture.h"
@@ -183,8 +184,7 @@ BackendStreamKind legacy_kind(int kind) {
 } // namespace
 
 void* accelerator_backend_stream(int device, BackendStreamKind kind) {
-    const auto& ops = backend_ops(accelerator_backend_id());
-    if (kind == BackendStreamKind::Compute) return ops.compute_stream(device);
+    if (kind == BackendStreamKind::Compute) return public_execution_stream(device);
     return get_resources(device).streams[side_index(kind)].handle;
 }
 

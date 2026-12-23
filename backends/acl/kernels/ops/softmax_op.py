@@ -57,6 +57,7 @@ class SoftmaxACL(jt.Function):
     def execute(self, x, dim):
         check_acl_float_dtype(x, "softmax")
         self.dim = dim
+        self.input_dtype = x.dtype
         self.output = acl_code(
             "Softmax", [x], outputs=[jt.empty(x.shape, x.dtype)],
             attributes={"dim": dim},
@@ -64,11 +65,15 @@ class SoftmaxACL(jt.Function):
         return self.output
 
     def grad(self, grad_output):
-        return acl_code(
-            "SoftmaxBackward", [grad_output, self.output],
-            outputs=[jt.empty(grad_output.shape)],
+        # ACL requires matching dtypes for both inputs and the output. An
+        # upstream mixed-precision/checkpoint branch may supply a half gradient
+        # for a float32 softmax; preserve the saved forward precision.
+        gradient = acl_code(
+            "SoftmaxBackward", [grad_output.cast(self.output.dtype), self.output],
+            outputs=[jt.empty(self.output.shape, self.output.dtype)],
             attributes={"dim": self.dim},
         )[0]
+        return gradient.cast(self.input_dtype)
 
 
 _LOG_SOFTMAX_GRAD_SRC = (
