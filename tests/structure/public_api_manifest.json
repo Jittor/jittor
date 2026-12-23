@@ -509,6 +509,7 @@
   "logical_not",
   "logical_or",
   "logical_xor",
+  "logspace",
   "logsumexp",
   "make_grid",
   "make_module",

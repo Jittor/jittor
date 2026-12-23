@@ -106,6 +106,35 @@ def linspace(start, end, steps):
     return res
 
 
+def logspace(start, end, steps, base=10.0, dtype="float32"):
+    """Generate base**exponent on the active device, including both endpoints."""
+    import operator
+    import jittor as jt
+    steps = operator.index(steps)
+    if steps < 0:
+        raise RuntimeError("number of steps must be non-negative")
+    selected = _dtype_name(dtype)
+    if selected == "bool" or selected.startswith("complex"):
+        raise NotImplementedError(f"logspace is not implemented for {selected}")
+    compute = "float32" if selected in ("float16", "bfloat16", "float32") else "float64"
+    start = start.item() if isinstance(start, Var) else start
+    end = end.item() if isinstance(end, Var) else end
+    if steps == 0:
+        return jt.empty((0,), dtype=selected)
+    first = jt.array(start, dtype=compute)
+    last = jt.array(end, dtype=compute)
+    radix = jt.array(base, dtype=compute)
+    if steps == 1:
+        exponents = first.reshape((1,))
+    else:
+        index = jt.index((steps,), 0)
+        delta = (last - first) / (steps - 1)
+        exponents = jt.where(index < steps // 2,
+                             first + index.cast(compute) * delta,
+                             last - (steps - 1 - index).cast(compute) * delta)
+    return jt.pow(radix, exponents).cast(selected)
+
+
 def randperm(n, dtype="int64", generator=None):
     ''' A random permutation of ``range(n)``, int64 like ``torch.randperm``.
 

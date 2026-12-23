@@ -158,6 +158,7 @@ from .codegen import python_pass_wrapper
 from .codegen import auto_parallel
 from .scan import numpy_cumprod
 from .random import linspace
+from .random import logspace
 from .random import randperm
 from .random import set_global_seed
 import time
@@ -315,6 +316,7 @@ __all__ = [
     "kthvalue",
     "linspace",
     "log2",
+    "logspace",
     "make_grid",
     "median",
     "meshgrid",
