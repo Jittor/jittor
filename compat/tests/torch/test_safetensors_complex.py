@@ -31,6 +31,24 @@ def test_c64_roundtrip_native_and_slices(tmp_path):
         np.testing.assert_array_equal(fh.get_slice("x")[:, ::2].numpy(), array.T[:, ::2])
 
 
+def test_complex_numpy_arrays_use_the_numpy_writer(tmp_path):
+    from safetensors import numpy as sn
+
+    array = np.array([1+2j, -3j], dtype=np.complex64)
+    path = tmp_path / "existing.safetensors"
+    sn.save_file({"x": array}, path)
+    np.testing.assert_array_equal(sn.load_file(path)["x"], array)
+    previous = path.read_bytes()
+
+    # Validate the entire mapping before opening an existing destination.
+    mixed = {"tensor": torch.tensor(array), "array": array}
+    with pytest.raises(NotImplementedError, match="dtype"):
+        save(mixed)
+    with pytest.raises(NotImplementedError, match="dtype"):
+        save_file(mixed, path)
+    assert path.read_bytes() == previous
+
+
 def test_c128_legacy_read_only(tmp_path):
     data = np.array([1.25-2.75j, 4+0j, -.5+3.125j], dtype="<c16")
     header = json.dumps({"x": {"dtype": "C128", "shape": [3], "data_offsets": [0, 48]}}).encode()
