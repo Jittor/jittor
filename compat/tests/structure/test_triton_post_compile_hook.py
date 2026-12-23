@@ -26,7 +26,8 @@ def bridge(monkeypatch):
     kernel = triton.jit(copy_kernel, do_not_specialize_on_alignment=["y"])
     path = Path(__file__).resolve().parents[2] / "triton/backend.py"
     nodes = [n for n in ast.parse(path.read_text()).body if isinstance(n, ast.FunctionDef)
-             and n.name in {"_compile", "_make_ast_source", "_launch_alignment"}]
+             and n.name in {"_compile", "_make_ast_source", "_launch_alignment",
+                            "_drv_is_rocm", "_drv_warp_size", "_drv_target_backend"}]
     lock = threading.Lock()
     ns = dict(real_triton=lambda: triton, _compile_lock=lock, _COMPILE_CACHE={},
               _Driver=SimpleNamespace(get=lambda device: SimpleNamespace(arch=89)),
@@ -200,6 +201,7 @@ def test_reentrant_post_compile_hook_in_batch_flush_suspends_active_batch(monkey
     backend_tree = ast.parse((triton_dir / "backend.py").read_text())
     backend_nodes = [n for n in backend_tree.body if isinstance(n, ast.FunctionDef)
                      and n.name in {"_compile", "_make_ast_source", "_launch_alignment",
+                                    "_drv_is_rocm", "_drv_warp_size", "_drv_target_backend",
                                     "_reject_tensor_in_constexpr", "_tuple_signature", "_scalar_sig"}]
     class FakeDriver:
         ordinal = 0

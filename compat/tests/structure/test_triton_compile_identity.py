@@ -9,10 +9,17 @@ import weakref
 from unittest import mock
 
 
+def _compile_nodes(path):
+    names = {"_compile", "_drv_is_rocm", "_drv_warp_size", "_drv_target_backend"}
+    nodes = [node for node in ast.parse(path.read_text()).body
+             if isinstance(node, ast.FunctionDef) and node.name in names]
+    assert sorted(node.name for node in nodes) == sorted(names)
+    return nodes
+
+
 def test_cache_retains_callable_identity_and_releases_it_when_cleared():
     path = Path(__file__).resolve().parents[2] / "triton/backend.py"
-    node = next(n for n in ast.parse(path.read_text()).body
-                if isinstance(n, ast.FunctionDef) and n.name == "_compile")
+    nodes = _compile_nodes(path)
     compiler = types.ModuleType("triton.compiler")
     compiler.ASTSource = object
     backends = types.ModuleType("triton.backends.compiler")
@@ -35,7 +42,7 @@ def test_cache_retains_callable_identity_and_releases_it_when_cleared():
         "_make_ast_source": lambda cls, kernel, signature, constants, aligned: (kernel, aligned),
         "_ptx_param_count": lambda *args: 0, "JittorTritonError": RuntimeError,
     }
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace)
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
     with mock.patch.dict(sys.modules, {"triton.compiler": compiler,
                                        "triton.backends.compiler": backends}):
         kernel = Kernel("first")
@@ -55,8 +62,7 @@ def test_cache_retains_callable_identity_and_releases_it_when_cleared():
 
 def test_cache_distinguishes_constexpr_types_and_float_bit_patterns():
     path = Path(__file__).resolve().parents[2] / "triton/backend.py"
-    node = next(n for n in ast.parse(path.read_text()).body
-                if isinstance(n, ast.FunctionDef) and n.name == "_compile")
+    nodes = _compile_nodes(path)
     compiler = types.ModuleType("triton.compiler")
     compiler.ASTSource = object
     backends = types.ModuleType("triton.backends.compiler")
@@ -81,7 +87,7 @@ def test_cache_distinguishes_constexpr_types_and_float_bit_patterns():
         "_make_ast_source": lambda cls, kernel, signature, constants, aligned: (kernel, constants),
         "_ptx_param_count": lambda *args: 0, "JittorTritonError": RuntimeError,
     }
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace)
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
     with mock.patch.dict(sys.modules, {"triton.compiler": compiler,
                                        "triton.backends.compiler": backends}):
         kernel = Kernel()

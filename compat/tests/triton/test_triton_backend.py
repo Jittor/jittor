@@ -1220,8 +1220,13 @@ class TestTheLaunchBarrierNamesItsOperands(unittest.TestCase):
 
     def test_pending_output_view_preserves_its_base_snapshot(self):
         self._prepare()
+        self._check_output_view_snapshot(eager_views=0)
+        self._check_output_view_snapshot(eager_views=1)
+
+    def _check_output_view_snapshot(self, eager_views):
         n, block = 32, 32
-        with jt.flag_scope(lazy_execution=1, auto_flush_ops=0), mock.patch.dict(
+        with jt.flag_scope(lazy_execution=1, auto_flush_ops=0,
+                           eager_storage_views=eager_views), mock.patch.dict(
                 os.environ, {"JITTOR_TRITON_FAST_SYNC": "1",
                              "JITTOR_TRITON_SYNC_BEFORE_LAUNCH": "0",
                              "JITTOR_TRITON_SYNC_AFTER_LAUNCH": "0"}):
@@ -1230,7 +1235,12 @@ class TestTheLaunchBarrierNamesItsOperands(unittest.TestCase):
             base.sync(True, False)
             old = base.clone()
             view = base[1:]
-            self.assertEqual(jt.core._first_finished([old, view]), -1)
+            # A slice of a synced base can now be ready at construction.
+            # The pre-launch clone must stay pending in both cases.
+            if eager_views:
+                self.assertEqual(jt.core._first_finished([old, view]), 1)
+            else:
+                self.assertEqual(jt.core._first_finished([old, view]), -1)
             increment = jt.ones((n,), dtype="float32")
             add_kernel[(1,)](view, increment, view, n, BLOCK=block)
             jt.sync([base], True, False)
@@ -1454,6 +1464,24 @@ class TestTheLaunchBarrierNamesItsOperands(unittest.TestCase):
                         jt.flags.lazy_execution = prev_lazy
                         jt.flags.async_execution = prev_async
                         jt.flags.auto_graph_replay = prev_replay
+
+
+class TestPointerSignatures(unittest.TestCase):
+    def test_pointer_types_do_not_require_hashable_dtypes(self):
+        from jittor.compat.triton import backend as bridge
+
+        class DType(str):
+            __hash__ = None
+
+        for name, target in (("float32", "*fp32"), ("int32", "*i32")):
+            data = jt.empty((1,), dtype=name)
+            self.assertEqual(bridge._ptr_sig(data), target)
+            for spelling in (name, "torch." + name):
+                arg = types.SimpleNamespace(dtype=DType(spelling))
+                self.assertEqual(bridge._ptr_sig(arg), target)
+        unknown = types.SimpleNamespace(dtype=DType("unsupported_type"))
+        with self.assertRaisesRegex(bridge.JittorTritonError, "unsupported_type"):
+            bridge._ptr_sig(unknown)
 
 
 class TestRocmTritonBridgeContracts(unittest.TestCase):
