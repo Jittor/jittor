@@ -57,6 +57,8 @@ struct AutogradAliasState {
     bool created_without_grad = false;
     bool recorded_view_history = false;
     bool custom_backward_view = false;
+    // Set only by _physical_storage_window, never inferred from size or strides.
+    bool physical_window = false;
     // Source eligibility of the real producer built by the latest refresh.
     bool source_edge_enabled = false;
     bool requires_grad() const {
