@@ -26,6 +26,7 @@
 #include "core/grad.h"
 #include "mem/allocator/cuda_dual_allocator.h"
 #include "mem/allocator/foreign_allocator.h"
+#include "mem/allocator/sfrl_allocator.h"
 #include "ops/op_register.h"
 #include "ops/composite/transpose_op.h"
 #include "ops/composite/fuse_transpose_op.h"
@@ -4607,6 +4608,7 @@ void sync_all(bool device_sync) {
                     if (runtime_use_cuda() && entry_device >= 0 && entry_device < 64)
                         sync_mask |= 1ull << entry_device;
                     runtime_executor().last_is_cuda = false;
+                    const uint64 sync_epoch = sfrl_advance_stream_epoch();
                     try {
                         if (runtime_use_cuda()) {
                             auto check_err = backend_ops(accelerator_backend_id()).check_error;
@@ -4619,6 +4621,12 @@ void sync_all(bool device_sync) {
                         throw;
                     }
                     clear_outstanding_accelerator_devices(sync_mask);
+                    if (sync_mask) {
+                        uint64 m = sync_mask;
+                        for (int d = 0; m; ++d, m >>= 1) {
+                            if (m & 1ull) sfrl_note_device_synced(d, sync_epoch);
+                        }
+                    }
                     event_queue.flush();
                 }
                 #endif
@@ -4731,6 +4739,7 @@ void sync(const vector<VarHolder*>& vh, bool device_sync, bool weak_sync) {
                         if (runtime_use_cuda() && entry_device >= 0 && entry_device < 64)
                             sync_mask |= 1ull << entry_device;
                         runtime_executor().last_is_cuda = false;
+                        const uint64 sync_epoch = sfrl_advance_stream_epoch();
                         try {
                             if (runtime_use_cuda()) {
                                 auto check_err = backend_ops(accelerator_backend_id()).check_error;
@@ -4743,6 +4752,12 @@ void sync(const vector<VarHolder*>& vh, bool device_sync, bool weak_sync) {
                             throw;
                         }
                         clear_outstanding_accelerator_devices(sync_mask);
+                        if (sync_mask) {
+                            uint64 m = sync_mask;
+                            for (int d = 0; m; ++d, m >>= 1) {
+                                if (m & 1ull) sfrl_note_device_synced(d, sync_epoch);
+                            }
+                        }
                         event_queue.flush();
                     }
                     #endif

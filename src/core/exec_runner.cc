@@ -62,10 +62,13 @@ EXTERN_LIB MemoryProfiler memory_profiler;
 static std::atomic<uint64> outstanding_accelerator_devices{0};
 
 static inline void release_sfrl_user_stream_blocks_for_mask(uint64 synced, uint64 max_epoch) {
-    if (!synced || !PREDICT_BRANCH_NOT_TAKEN(sfrl_has_any_user_stream_blocks()))
-        return;
-    for (int d = 0; d < 64; ++d) {
-        if (synced & (1ull << d))
+    if (!synced) return;
+    const bool has_tracked = PREDICT_BRANCH_NOT_TAKEN(sfrl_has_any_user_stream_blocks());
+    uint64 mask = synced;
+    for (int d = 0; mask; ++d, mask >>= 1) {
+        if (!(mask & 1ull)) continue;
+        sfrl_note_device_synced(d, max_epoch);
+        if (has_tracked)
             sfrl_release_stream_blocks(d, SFRLAllocator::kStreamAny, max_epoch);
     }
 }
@@ -3196,6 +3199,18 @@ bool try_run_single_cuda_op_fast(
     uint64 wait_only_devices = 0;
     OutstandingDevicesPublishGuard outstanding_guard{touched_devices};
     thread_local vector<Var*> fast_outputs_bk;
+    const bool scope_primary_ctx =
+#if defined(IS_CUDA) && !defined(IS_COREX)
+        (accel == BackendId::Cuda) && (
+            mode == FastMode::Precompiled
+            || mode == FastMode::CachedJitOther
+            || mode == FastMode::Empty
+            || (mode == FastMode::NativeOther && op_uses_active_cuda_stream(op, false, false)));
+#else
+        false;
+#endif
+    {
+    PrimaryCtxVerifiedScope primary_ctx_scope(scope_primary_ctx ? execution_device : -1);
     if (mode == FastMode::StorageView || mode == FastMode::Empty) {
         Var* out = op->output(0);
         CHECK(out->alloc(allocator)) << "Unable to allocate memory for" << out;
@@ -3299,6 +3314,9 @@ bool try_run_single_cuda_op_fast(
             outstanding_accelerator_devices.fetch_and(~synced, std::memory_order_acq_rel);
             release_sfrl_user_stream_blocks_for_mask(synced, sync_epoch);
         }
+    }
+    }
+    if (device_sync) {
         event_queue.flush();
     }
     entry_device_guard.restore();

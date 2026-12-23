@@ -241,6 +241,8 @@ static std::atomic<int> g_test_primary_ctx_fail_mode{0};
 // the caller's context on exit; forces subsequent CUDA context validations on
 // this thread to fail closed rather than executing under an unintended context.
 static thread_local int tl_ctx_restore_failed_rc = 0;
+static thread_local int tl_last_primary_dev = -1;
+static thread_local int tl_verified_primary_dev = -2;
 
 struct CudaPrimaryCtxApi {
     static constexpr int kCudaSuccess = 0;
@@ -383,11 +385,14 @@ struct CudaPrimaryCtxApi {
             if (out_err) *out_err = cur_rc;
             return false;
         }
-        if (fail_mode != 2 && fail_mode != 4
-                && hint_device >= 0 && hint_device < kMaxUserStreamDevices) {
-            void* cached = primary_ctxs[hint_device].load(std::memory_order_acquire);
-            if (cached != nullptr && cached == cur)
-                return true;
+        if (fail_mode != 2 && fail_mode != 4) {
+            const int check_dev = (hint_device >= 0 && hint_device < kMaxUserStreamDevices)
+                ? hint_device : tl_last_primary_dev;
+            if (check_dev >= 0 && check_dev < kMaxUserStreamDevices) {
+                void* cached = primary_ctxs[check_dev].load(std::memory_order_acquire);
+                if (cached != nullptr && cached == cur)
+                    return true;
+            }
         }
         if (!ctx_get_device) {
             if (out_err) *out_err = -1;
@@ -399,7 +404,11 @@ struct CudaPrimaryCtxApi {
             if (out_err) *out_err = dev_rc ? dev_rc : -1;
             return false;
         }
-        return is_exact_primary_ctx_for_device(cur_dev, cur, out_err);
+        const bool ok = is_exact_primary_ctx_for_device(cur_dev, cur, out_err);
+        if (ok && cur_dev >= 0 && cur_dev < kMaxUserStreamDevices) {
+            tl_last_primary_dev = cur_dev;
+        }
+        return ok;
     }
 };
 } // namespace
@@ -597,7 +606,11 @@ void cuda_test_set_primary_ctx_fail_mode(int mode) {
     g_test_primary_ctx_fail_mode.store(mode, std::memory_order_release);
     if (mode == 0) {
         tl_ctx_restore_failed_rc = 0;
+        tl_last_primary_dev = -1;
+        tl_verified_primary_dev = -2;
     } else if (mode == 4) {
+        tl_last_primary_dev = -1;
+        tl_verified_primary_dev = -2;
         const auto& api = CudaPrimaryCtxApi::instance();
         for (int d = 0; d < kMaxUserStreamDevices; ++d) {
             api.primary_ctxs[d].store(nullptr, std::memory_order_release);
@@ -615,12 +628,33 @@ bool cuda_is_primary_context(int device) {
 }
 
 void cuda_assert_primary_context(int device) {
+    if (tl_verified_primary_dev >= 0
+            && (device < 0 || device == tl_verified_primary_dev)
+            && !PREDICT_BRANCH_NOT_TAKEN(tl_ctx_restore_failed_rc != 0)
+            && !PREDICT_BRANCH_NOT_TAKEN(g_test_primary_ctx_fail_mode.load(std::memory_order_relaxed) != 0)) {
+        return;
+    }
     int err = 0;
     const bool ok = CudaPrimaryCtxApi::instance().is_current_ctx_primary(device, &err);
     USER_CHECK(ok)
         << "Jittor CUDA operations only support the device primary CUDA context; "
            "secondary CUcontext or failed CUDA driver context query (status="
         << err << ") is not supported";
+}
+
+int cuda_primary_ctx_verified_enter(int device) {
+    const int prev = tl_verified_primary_dev;
+    if (device < 0) return prev;
+    cuda_assert_primary_context(device);
+    if (!PREDICT_BRANCH_NOT_TAKEN(tl_ctx_restore_failed_rc != 0)
+            && !PREDICT_BRANCH_NOT_TAKEN(g_test_primary_ctx_fail_mode.load(std::memory_order_acquire) != 0)) {
+        tl_verified_primary_dev = device;
+    }
+    return prev;
+}
+
+void cuda_primary_ctx_verified_leave(int prev_dev) noexcept {
+    tl_verified_primary_dev = prev_dev;
 }
 
 void cuda_assert_primary_stream(int device, uint64 stream_handle) {
@@ -669,6 +703,8 @@ void cuda_assert_primary_context(int device) { (void)device; }
 void cuda_assert_primary_stream(int device, uint64 stream_handle) {
     (void)device; (void)stream_handle;
 }
+int cuda_primary_ctx_verified_enter(int device) { (void)device; return -2; }
+void cuda_primary_ctx_verified_leave(int prev_dev) noexcept { (void)prev_dev; }
 #endif
 
 void register_cuda_user_stream_destroy_callback(CudaUserStreamDestroyCallback cb) {

@@ -53,6 +53,28 @@ EXTERN_LIB uint64 cuda_active_compute_stream_tag(int device);
 EXTERN_LIB bool cuda_is_primary_context(int device);
 EXTERN_LIB void cuda_assert_primary_context(int device);
 EXTERN_LIB void cuda_assert_primary_stream(int device, uint64 stream_handle);
+// Scoped guard for pure-C++ CUDA execution regions (no user Python/ctypes
+// callbacks): verifies `cuda_assert_primary_context(device)` once on entry
+// and elides redundant nested queries for the same device until exit.
+// Always bypassed if any fail-mode hook or restore error is active.
+EXTERN_LIB int cuda_primary_ctx_verified_enter(int device);
+EXTERN_LIB void cuda_primary_ctx_verified_leave(int prev_dev) noexcept;
+
+struct PrimaryCtxVerifiedScope {
+    int prev_dev = -2;
+    bool active = false;
+    explicit PrimaryCtxVerifiedScope(int device) {
+        if (device >= 0) {
+            prev_dev = cuda_primary_ctx_verified_enter(device);
+            active = true;
+        }
+    }
+    ~PrimaryCtxVerifiedScope() noexcept {
+        if (active) cuda_primary_ctx_verified_leave(prev_dev);
+    }
+    PrimaryCtxVerifiedScope(const PrimaryCtxVerifiedScope&) = delete;
+    PrimaryCtxVerifiedScope& operator=(const PrimaryCtxVerifiedScope&) = delete;
+};
 // Test-only failure injection for driver context/stream queries & teardown:
 //   0 = normal (also resets thread-local failed-restore sticky state),
 //   1 = fail cuCtxGetCurrent, 2 = fail cuDevicePrimaryCtxRetain,

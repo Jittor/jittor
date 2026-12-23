@@ -798,4 +798,149 @@ JIT_TEST(sfrl_pending_event_blocks_geometric_growth) {
     pool.pending_event_blocks.clear();
 }
 
+// Verify lazy-promotion single-stream PTDS fast mode and intrusive stream-tagged
+// list invariants:
+// 1. Single-thread PTDS alloc/free avoids linking stream-tagged blocks and leaves
+//    `sfrl_has_any_user_stream_blocks() == false` while `sfrl_cached_block_owner_tag`
+//    still reflects the unsynced PTDS tag before sync and 0 after sync.
+// 2. First arrival of a user stream or a second host thread promotes still-unsynced
+//    PTDS free blocks once so foreign streams/threads never reuse them prematurely.
+// 3. In-place `fast_bin` retirement on sync preserves `fast_bin_n`, unlinks from
+//    `stream_tagged_head`, and still coalesces cleanly on `flush_fast_bin()`/`gc()`.
+JIT_TEST(sfrl_lazy_ptds_promotion_and_stream_tagged_list) {
+    constexpr uint64 S1 = 0x77001122ull;
+    UserStreamResetGuard stream_guard(0);
+    SyntheticOwnedStreamGuard s1_reg(0, S1);
+    const uint64 main_ptds = current_thread_ptds_tag();
+
+    // Part A: single-thread PTDS stays in lock-free fast mode; device sync clears logical tag.
+    {
+        FakeCudaAddressAllocator under;
+        SFRLAllocator pool(&under);
+        size_t id1 = 0;
+        void* p1 = pool.alloc(512, id1);
+        pool.free(p1, 512, id1);
+        ASSERT(!pool.multi_stream_mode);
+        ASSERTop(pool.stream_tagged_count, ==, size_t(0));
+        ASSERT(pool.stream_tagged_head == nullptr);
+        ASSERT(!sfrl_has_any_user_stream_blocks());
+        uint64 observed = 0;
+        ASSERT(sfrl_cached_block_owner_tag(0, reinterpret_cast<uint64>(p1), observed));
+        ASSERTop(observed, ==, main_ptds);
+
+        // Verified device-wide sync retires logical PTDS tag without entering multi-stream mode.
+        const uint64 ep_sync = sfrl_advance_stream_epoch();
+        sfrl_release_stream_blocks(0, SFRLAllocator::kStreamAny, ep_sync);
+        ASSERT(!pool.multi_stream_mode);
+        ASSERT(sfrl_cached_block_owner_tag(0, reinterpret_cast<uint64>(p1), observed));
+        ASSERTop(observed, ==, SFRLAllocator::kStreamAny);
+
+        // Free again without sync -> PTDS-only stream sync retires logical tag too.
+        size_t id2 = 0;
+        void* p2 = pool.alloc(512, id2);
+        ASSERT(p2 == p1);
+        pool.free(p2, 512, id2);
+        ASSERT(sfrl_cached_block_owner_tag(0, reinterpret_cast<uint64>(p2), observed));
+        ASSERTop(observed, ==, main_ptds);
+        const uint64 ep_ptds = sfrl_advance_stream_epoch();
+        sfrl_release_stream_blocks(0, main_ptds, ep_ptds);
+        ASSERT(sfrl_cached_block_owner_tag(0, reinterpret_cast<uint64>(p2), observed));
+        ASSERTop(observed, ==, SFRLAllocator::kStreamAny);
+        pool.gc();
+        ASSERTop(under.live, ==, 0u);
+    }
+
+    // Part B: unsynced PTDS free followed by user stream S1 promotes once and isolates p1.
+    {
+        FakeCudaAddressAllocator under;
+        SFRLAllocator pool(&under);
+        size_t id1 = 0;
+        void* p1 = pool.alloc(512, id1);
+        pool.free(p1, 512, id1);
+        ASSERT(!pool.multi_stream_mode);
+        ASSERTop(pool.fast_bin_n, ==, 1);
+
+        cuda_user_stream_set_current(0, S1);
+        size_t id_s1 = 0;
+        void* p_s1 = pool.alloc(512, id_s1);
+        ASSERT(pool.multi_stream_mode);
+        ASSERT(p_s1 != p1);
+        // S1 cache miss flushed p1 from fast_bin and coalesced it into one main_ptds block.
+        ASSERTop(pool.fast_bin_n, ==, 0);
+        ASSERTop(pool.stream_tagged_count, ==, size_t(1));
+        ASSERT(sfrl_has_any_user_stream_blocks());
+
+        // Retiring main_ptds clears the coalesced block's stream tag to kStreamAny.
+        const uint64 ep1 = sfrl_advance_stream_epoch();
+        sfrl_release_stream_blocks(0, main_ptds, ep1);
+        ASSERTop(pool.stream_tagged_count, ==, size_t(0));
+        ASSERT(pool.stream_tagged_head == nullptr);
+        uint64 observed = 999;
+        ASSERT(sfrl_cached_block_owner_tag(0, reinterpret_cast<uint64>(p1), observed));
+        ASSERTop(observed, ==, SFRLAllocator::kStreamAny);
+
+        // Populate fast_bin with both an S1-tagged block and a main_ptds-tagged block,
+        // then verify per-stream sync retires each block in-place without evicting fast_bin.
+        pool.free(p_s1, 512, id_s1);
+        ASSERTop(pool.fast_bin_n, ==, 1);
+        ASSERTop(pool.stream_tagged_count, ==, size_t(1));
+        cuda_user_stream_set_current(0, 0);
+        size_t id1b = 0;
+        void* p1b = pool.alloc(512, id1b);
+        ASSERT(p1b != nullptr && p1b != p_s1);
+        pool.free(p1b, 512, id1b);
+        ASSERTop(pool.fast_bin_n, ==, 2);
+        ASSERTop(pool.stream_tagged_count, ==, size_t(2));
+
+        const uint64 ep2 = sfrl_advance_stream_epoch();
+        sfrl_release_stream_blocks(0, s1_reg.tag, ep2);
+        ASSERTop(pool.fast_bin_n, ==, 2);
+        ASSERTop(pool.stream_tagged_count, ==, size_t(1));
+        ASSERT(sfrl_cached_block_owner_tag(0, reinterpret_cast<uint64>(p_s1), observed));
+        ASSERTop(observed, ==, SFRLAllocator::kStreamAny);
+        ASSERT(sfrl_cached_block_owner_tag(0, reinterpret_cast<uint64>(p1b), observed));
+        ASSERTop(observed, ==, main_ptds);
+
+        const uint64 ep3 = sfrl_advance_stream_epoch();
+        sfrl_release_stream_blocks(0, main_ptds, ep3);
+        ASSERTop(pool.fast_bin_n, ==, 2);
+        ASSERTop(pool.stream_tagged_count, ==, size_t(0));
+        ASSERT(pool.stream_tagged_head == nullptr);
+        ASSERT(!sfrl_has_any_user_stream_blocks());
+
+        // Flushing fast_bin + gc coalesces both retired segments back to the underlying allocator.
+        pool.gc();
+        ASSERTop(under.live, ==, 0u);
+    }
+
+    // Part C: unsynced PTDS free on Thread 1 followed by Thread 2 PTDS alloc promotes once
+    // and prevents Thread 2 from reusing Thread 1's unsynced block.
+    {
+        FakeCudaAddressAllocator under;
+        SFRLAllocator pool(&under);
+        size_t id1 = 0;
+        void* p1 = pool.alloc(512, id1);
+        pool.free(p1, 512, id1);
+        ASSERT(!pool.multi_stream_mode);
+
+        void* p2 = nullptr;
+        size_t id2 = 0;
+        std::thread t2([&]() {
+            p2 = pool.alloc(512, id2);
+            pool.free(p2, 512, id2);
+        });
+        t2.join();
+        ASSERT(pool.multi_stream_mode);
+        ASSERT(p2 != nullptr && p2 != p1);
+        ASSERTop(pool.stream_tagged_count, ==, size_t(2));
+
+        const uint64 ep = sfrl_advance_stream_epoch();
+        sfrl_release_stream_blocks(0, SFRLAllocator::kStreamAny, ep);
+        ASSERTop(pool.stream_tagged_count, ==, size_t(0));
+        ASSERT(pool.stream_tagged_head == nullptr);
+        pool.gc();
+        ASSERTop(under.live, ==, 0u);
+    }
+}
+
 } // jittor

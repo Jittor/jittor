@@ -345,18 +345,23 @@ inline bool can_eager_cuda_var(PyObject* obj, Var*& out_var, int& dev_id, bool c
 }
 
 struct FastEagerCudaScope {
+    PrimaryCtxVerifiedScope primary_ctx_scope;
     TryExecutorEntryScope try_entry;
     std::unique_ptr<ExecutorEntryScope> slow_entry;
     int dev_id;
     int restore_dev = -1;
     bool need_stream;
 
-    explicit FastEagerCudaScope(int d, bool stream = true) : dev_id(d), need_stream(stream) {
+    explicit FastEagerCudaScope(int d, bool stream = true)
+        : primary_ctx_scope(
 #if defined(IS_CUDA) && !defined(IS_COREX)
-        if (accelerator_backend_id() == BackendId::Cuda) {
-            cuda_assert_primary_context(d);
-        }
+              (accelerator_backend_id() == BackendId::Cuda) ? d : -1
+#else
+              -1
 #endif
+          ),
+          dev_id(d),
+          need_stream(stream) {
         if (!PREDICT_BRANCH_NOT_TAKEN(!(try_entry.owns && d == current_device()
                 && (!stream || backend_compute_stream_owned_here())))) {
             return;

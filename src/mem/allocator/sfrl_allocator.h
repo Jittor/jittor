@@ -58,6 +58,12 @@ struct CachingBlock {
     // so concurrent stream/device syncs only retire blocks freed before sync.
     uint64 use_epoch = 0;
     bool in_pending_events = false;
+    // Intrusive doubly-linked list of free blocks in `fast_bin` or free pools
+    // whose `owner_stream != kStreamAny`, allowing O(K) stream retirement on
+    // sync instead of scanning every free block in small_blocks/large_blocks.
+    CachingBlock* stream_tagged_prev = nullptr;
+    CachingBlock* stream_tagged_next = nullptr;
+    bool in_stream_tagged_list = false;
     // Extra monotonic stream tags recorded via `Tensor.record_stream` while
     // occupied (empty on the common single-stream path -> zero heap allocation).
     std::vector<uint64> recorded_streams;
@@ -353,9 +359,22 @@ struct SFRLAllocator : Allocator {
     uint64 sole_stream_tag = kStreamAny;
     bool has_multiple_stream_tags = false;
     bool has_stream_blocks_tracked = false;
+    CachingBlock* stream_tagged_head = nullptr;
+    size_t stream_tagged_count = 0;
+    // Lazy-promotion single-stream PTDS fast mode: while only one host thread
+    // on default PTDS has touched this CUDA allocator, freed blocks stay
+    // untagged (`kStreamAny`) so syncs avoid allocator locking and list walks.
+    // Any second thread, user/external stream, or `record_stream` promotes
+    // all still-unsynced free blocks once with `sole_ptds_tag`.
+    uint64 sole_ptds_tag = 0;
+    uint64 untagged_ptds_free_epoch = 0;
+    bool multi_stream_mode = false;
     std::vector<CachingBlock*> pending_event_blocks;
     std::vector<void*> event_pool;
     uint64 active_cuda_stream_tag() const;
+    void promote_to_multi_stream_locked();
+    void link_stream_tagged_locked(CachingBlock* block) noexcept;
+    void unlink_stream_tagged_locked(CachingBlock* block) noexcept;
     void note_stream_tag_locked(uint64 tag) noexcept;
     void set_stream_blocks_flag_locked(bool has_any) noexcept;
     void* acquire_event_locked() noexcept;
@@ -411,6 +430,9 @@ void sfrl_fence_capture(vector<Allocation>& held);
 // stream or device, and pass the returned value to `sfrl_release_stream_blocks`
 // ONLY if synchronization succeeded.
 EXTERN_LIB uint64 sfrl_advance_stream_epoch();
+// Record that a verified device-wide sync completed for all frees with
+// `use_epoch <= sync_epoch`, enabling lock-free single-stream PTDS fast mode.
+EXTERN_LIB void sfrl_note_device_synced(int device, uint64 sync_epoch);
 // Release stream tags on free cached blocks whose `use_epoch <= max_epoch`
 // after `stream_tag` finishes (`kStreamAny` = device sync for all streams,
 // `current_thread_ptds_tag()` = calling thread's PTDS stream, or nonzero even

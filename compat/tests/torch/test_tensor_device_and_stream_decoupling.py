@@ -2076,3 +2076,73 @@ def test_strided_transformer_ops_execute_ordered_on_user_stream():
     finally:
         jt.flags.use_cuda = prev_use_cuda
         torch.cuda.set_stream(default_s)
+
+
+def test_primary_ctx_verified_scope_and_hint_cache_stay_fail_closed():
+    """Verify PrimaryCtxVerifiedScope and tl_last_primary_dev hint remain strictly
+    fail-closed when a secondary CUcontext is pushed immediately after primary work."""
+    require_accelerator("cuda")
+    from _helpers.child_process import run_python_child
+
+    child_code = r"""
+import ctypes
+import jittor as jt
+import torch
+
+driver = ctypes.CDLL("libcuda.so.1")
+assert driver.cuInit(0) == 0
+dev0 = ctypes.c_int()
+assert driver.cuDeviceGet(ctypes.byref(dev0), 0) == 0
+
+# Warm primary context, tl_last_primary_dev hint (via hint_device=-1 in sync_all),
+# FastEagerCudaScope (add_), and try_run_single_cuda_op_fast (relu + sync).
+x = torch.randn((128,), device="cuda", dtype=torch.float32)
+x.add_(1.0)
+y = torch.relu(x)
+jt.sync([y], True)
+jt.sync_all(True)
+
+prim_ctx = ctypes.c_void_p()
+assert driver.cuCtxGetCurrent(ctypes.byref(prim_ctx)) == 0
+assert prim_ctx.value != 0
+
+q_ctx = ctypes.c_void_p()
+assert driver.cuCtxCreate_v2(ctypes.byref(q_ctx), 0, dev0) == 0
+assert q_ctx.value and q_ctx.value != prim_ctx.value
+
+def expect_fail(fn, label):
+    try:
+        fn()
+    except RuntimeError as exc:
+        assert "primary CUDA context" in str(exc), f"{label}: unexpected {exc}"
+        return
+    raise AssertionError(f"{label}: expected primary CUDA context RuntimeError")
+
+try:
+    expect_fail(lambda: jt.sync_all(True), "hint=-1 sync_all under Q")
+    expect_fail(lambda: torch.empty((64,), device="cuda"), "SFRL alloc under Q")
+    expect_fail(lambda: x.add_(2.0), "FastEagerCudaScope add_ under Q")
+    expect_fail(lambda: jt.sync([torch.relu(x)], True), "single-op fast path under Q")
+    cur = ctypes.c_void_p()
+    assert driver.cuCtxGetCurrent(ctypes.byref(cur)) == 0
+    assert cur.value == q_ctx.value
+finally:
+    assert driver.cuCtxSetCurrent(prim_ctx) == 0
+    assert driver.cuCtxDestroy_v2(q_ctx) == 0
+
+# Primary operations continue cleanly after restoring P.
+x.add_(3.0)
+z = torch.relu(x)
+jt.sync([z], True)
+jt.sync_all(True)
+assert z.numel() == 128
+print("VERIFIED_SCOPE_HINT_FAIL_CLOSED_OK")
+"""
+    proc = run_python_child(
+        ["-c", child_code],
+        env={"JITTOR_TORCH_SHIM": "1", "REAL_TORCH_SITE": ""},
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    assert "VERIFIED_SCOPE_HINT_FAIL_CLOSED_OK" in proc.stdout

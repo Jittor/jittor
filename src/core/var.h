@@ -201,17 +201,25 @@ struct Var final : Node {
     inline NanoString dtype() const { CHECK_EXIST; return ns; }
     inline NanoString& dtype() { CHECK_EXIST; return ns; }
     // True when this Var still carries an unresolved negative dynamic extent
-    // (including shapes like [-N, 0] where `num == 0`).
+    // (including shapes like [-N, 0] where `num == 0`). By `Var::numel()`, any
+    // negative extent forces `num <= 0`, so `num > 0` guarantees concrete shape.
     inline bool has_dynamic_shape() const noexcept {
-        if (num < 0) return true;
-        for (size_t i = 0; i < shape.size(); ++i)
-            if (shape[i] < 0) return true;
+        if (PREDICT_BRANCH_NOT_TAKEN(num <= 0)) {
+            if (num < 0) return true;
+            for (size_t i = 0; i < shape.size(); ++i)
+                if (shape[i] < 0) return true;
+        }
         return false;
     }
     // True when this Var's physical storage layout (strides / offset / aliasing)
     // is still provisional because its producer has unresolved dynamic inputs or
     // layout-dependent shape inference pending (even when logical shape is concrete).
-    bool has_unresolved_storage_layout() const;
+    bool has_unresolved_storage_layout_slow() const;
+    inline bool has_unresolved_storage_layout() const {
+        if (PREDICT_BRANCH_NOT_TAKEN(!is_finished() && !_inputs.empty()))
+            return has_unresolved_storage_layout_slow();
+        return false;
+    }
     template <typename T>
     inline T* ptr() { CHECK_EXIST; require_storage("data access"); check_backward_storage_read(this); return (T*)mem_ptr; }
     inline Op* input() { CHECK_EXIST; return _inputs.size() ? (Op*)_inputs.front() : (Op*)nullptr; }
