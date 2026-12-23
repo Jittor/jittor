@@ -19,7 +19,7 @@ from jittor.backends.cuda.kernels.nn.rms_norm_cuda import (
     _rms_norm_source,
     _rms_norm_weightless_cuda,
 )
-from ...context import registry_for
+from ...context import get_install_context, registry_for
 from ...fidelity import Fidelity, register_fidelity
 from ...parameter_containers import ParameterDictAdapter
 from ...nested import _torch_register_leaf
@@ -866,15 +866,44 @@ def _apply_loaded_parameters(self, state_dict, assign, recurse=True):
         # Passing a copied target to the native loader would call update() on
         # that same holder and rebind its storage, losing detached aliases.
         load_state = remaining
+    promoted_parameters = {}
+    if assign:
+        for name, value in load_state.items():
+            parent, _, leaf = str(name).rpartition(".")
+            owner = _find_state_target(self, parent) if parent else self
+            if not isinstance(owner, nn.Module):
+                continue
+            previous = getattr(owner, leaf, None)
+            if leaf not in owner._buffers:
+                continue
+            frontend_owner = getattr(type(owner), "_nn_frontend_owner", None)
+            parameter_type = (frontend_owner.Parameter if frontend_owner is not None
+                              else nn.Parameter)
+            if not isinstance(previous, parameter_type):
+                continue
+            # Torch's assign path preserves a Parameter-valued destination's
+            # type and grad flag, even when it was registered as a buffer.
+            # Explicit parameter registration removes its old buffer role;
+            # ordinary Tensor buffers keep the native loader's role handling.
+            requires_grad = bool(previous.requires_grad)
+            replacement = _state_source_to_var(value)
+            if not isinstance(replacement, parameter_type):
+                replacement = parameter_type(replacement, requires_grad=requires_grad)
+            replacement.requires_grad = requires_grad
+            owner.register_parameter(leaf, replacement)
+            promoted_parameters[name] = requires_grad
     # Pre-hooks have already run, before validation and storage-preserving
     # copies. The native loader must not invoke them a second time.
     with self._state_dict_hook_scope(False):
         _ORIG_MODULE_LOAD_STATE_DICT(self, load_state)
     try:
         for name, parameter in named_parameters():
-            if name not in param_requires_grad:
+            if name in promoted_parameters:
+                want_grad = promoted_parameters[name]
+            elif name in param_requires_grad:
+                want_grad = param_requires_grad[name]
+            else:
                 continue
-            want_grad = param_requires_grad[name]
             if is_wrapper_subclass(parameter):
                 if bool(parameter.requires_grad) != want_grad:
                     parameter.requires_grad_(want_grad)
@@ -1244,11 +1273,30 @@ _MODULE_CONVERTIBLE_DTYPES = _MODULE_FLOAT_DTYPES + ("complex64", "complex128")
 
 def _module_cast_var_if_needed(v, ds, copy=False):
     """Cast ``v`` to ``ds``, or return it as-is when that is already its dtype."""
+    if getattr(v, "_is_meta", False):
+        if copy or _jittor_dtype_name(v.dtype) != ds:
+            return _module_meta_placeholder(v, ds=ds, copy=copy)
+        return v
     if copy or _jittor_dtype_name(v.dtype) != ds:
         if ds in ("float16", "bfloat16") and _jittor_dtype_name(v.dtype) in ("complex64", "complex128"):
             return v.cast("float32").cast(ds)
         return v.cast(ds)
     return v
+
+
+def _module_meta_placeholder(v, ds=None, copy=False):
+    """Build metadata-only storage through the installed Torch factory."""
+    current_dtype = _jittor_dtype_name(v.dtype)
+    if ds is not None and current_dtype not in _MODULE_CONVERTIBLE_DTYPES:
+        ds = None
+    target_dtype = ds if ds is not None else current_dtype
+    if (getattr(v, "_is_meta", False) and not copy
+            and target_dtype == current_dtype):
+        return v
+    target = get_install_context(jt).target_namespace
+    return target.empty_like(
+        v, dtype=dtype._registry[target_dtype], device="meta",
+        requires_grad=bool(getattr(v, "requires_grad", not v.is_stop_grad())))
 
 
 def _module_cast_float_dtype(self, ds):
@@ -1285,11 +1333,15 @@ def _apply_native_module(module, convert):
         moved = convert(value)
         if moved is not value:
             value._rebind_detached(moved)
+            value._jittor_torch_meta = bool(
+                getattr(moved, "_is_meta", False))
         gradient = getattr(value, "_torch_grad", None)
         if isinstance(gradient, jt.Var):
             new_gradient = convert(gradient)
             if new_gradient is not gradient:
                 gradient._rebind_detached(new_gradient.detach())
+                gradient._jittor_torch_meta = bool(
+                    getattr(new_gradient, "_is_meta", False))
     return module
 
 
@@ -1451,7 +1503,7 @@ def _module_to_conversion(ds, dev, copy, v):
     frontend_base = next(
         (base for base in reversed(type(v).__mro__)
          if "_frontend_backend" in vars(base)), jt.Var)
-    if type(v).to is not frontend_base.to:
+    if getattr(type(v), "to", None) is not getattr(frontend_base, "to", None):
         # Module.to applies each parameter's own Tensor.to protocol. Parameter
         # subtypes can convert their storage (for example, quantize it) there;
         # a direct native residency move would bypass that conversion.
@@ -1476,6 +1528,9 @@ def _module_to_conversion(ds, dev, copy, v):
         if is_convertible:
             target_ds = ds
     if target_meta:
+        if frontend_base is jt.Var:
+            # A native child has no Torch Tensor.to method.
+            return _module_meta_placeholder(v, ds=target_ds, copy=copy)
         requested = {"device": dev}
         if target_ds is not None:
             requested["dtype"] = dtype._registry[target_ds]
@@ -1571,12 +1626,16 @@ def _module_to(self, *args, **kwargs):
 
 
 def _module_empty_conversion(dev, value):
+    # A module can have initialized parents and meta children. Preserve
+    # existing values through the same placement path as Module.to().
+    if not getattr(value, "_is_meta", False):
+        return _module_to_conversion(None, dev, False, value)
     owner = compatibility_owner(jt)
-    return owner.empty_like(value, device=dev, requires_grad=value.requires_grad)
+    return owner.empty_like(value, device=dev, requires_grad=not value.is_stop_grad())
 
 
 def _module_to_empty(self, *, device, recurse=True):
-    """Allocate fresh tensors on the requested device without reading values."""
+    """Materialize meta tensors and move initialized tensors with their values."""
     dev = _normalize_device_arg(device, "torch.nn.Module.to_empty")
     dev_kind = _device_type_name(dev)
     if dev_kind in ("cuda", "npu"):
@@ -1710,8 +1769,7 @@ def _zero_grad(self, set_to_none=True):
             if view._try_fast_materialize():
                 params = view._items
             canonical = (frontend.Tensor, frontend.nn.Parameter)
-            if (params is not None and all(type(p) in canonical for p in params)
-                    and _clear_module_grad_slots(params)):
+            if params is not None and _clear_module_grad_slots(params, canonical):
                 return None
         # A setter or gradient finalizer may change the remaining tree.
         params = None
@@ -1835,7 +1893,6 @@ def _register_parameter(self, name, param):
     self.__dict__.setdefault("_non_parameter_names", set()).discard(name)
     self.__dict__.setdefault("_buffer_names", set()).discard(name)
     self.__dict__.setdefault("_non_persistent_buffer_names", set()).discard(name)
-    self.__dict__.pop("_jt_var_names", None)
     object.__setattr__(self, name, param)
 
 
@@ -1925,8 +1982,8 @@ register_fidelity(
     "and metadata-only meta tensors.")
 register_fidelity(
     "torch.nn.Module.to_empty", _module_to_empty, Fidelity.APPROXIMATE,
-    "Allocates fresh tensors without copying values, including metadata-only "
-    "parameters and buffers; follows native meta Parameter replacement and recurse= policy.")
+    "Materializes meta tensors with fresh storage and preserves existing values "
+    "for real tensors. Follows native meta Parameter replacement and recurse= policy.")
 register_fidelity(
     "torch.nn.Module.cuda", _module_cuda, Fidelity.APPROXIMATE,
     "Delegates to to(); a bare .cuda() keeps a parameter on the device it is "
@@ -2179,11 +2236,11 @@ def _install_module_methods(nn, registry=None):
         if _tx is not None and _prev_canonical is not None:
             if _restore_canonical is not None:
                 _tx.record_undo(
-                    lambda prev=_prev_canonical, restore=_restore_canonical: restore(prev)
+                    _functools.partial(_restore_canonical, _prev_canonical)
                 )
             else:
                 _tx.record_undo(
-                    lambda prev=_prev_canonical[:6], bind=_bind_canonical: bind(*prev)
+                    _functools.partial(_bind_canonical, *_prev_canonical[:6])
                 )
     if M is None:
         M = nn.Module

@@ -105,12 +105,11 @@ def _acl_fused_adamw_updates(entries, lr, beta1, beta2, weight_decay, eps):
     results = [None] * len(entries)
     buckets = {}
     for index, entry in enumerate(entries):
-        buckets.setdefault((dtype_name(entry[0].dtype), int(entry[4])), []).append(
-            (index,) + entry[:4])
-    for (_, step_value), bucket in buckets.items():
-        # CANN aclnnApplyAdamWV2 treats step as 0-based (increments step ->
-        # step + 1 internally for bias correction), matching
-        # test_native_fused_adamw_bfloat16_two_steps.
+        # The fused op accepts one step and one parameter dtype per call.
+        # Keep optimizer groups and per-parameter counters in their original order.
+        key = (int(entry[4]), dtype_name(entry[0].dtype))
+        buckets.setdefault(key, []).append((index,) + entry[:4])
+    for (step_value, _), bucket in buckets.items():
         step = jt.array(float(step_value), dtype="float32").stop_grad()
         # Newly initialized moments are broadcast-zero views. The in-place
         # CANN update needs independent dense state; returned states are
@@ -138,6 +137,41 @@ register_kernel(
 # Publishes the CUDA `optim.adamw_fused` kernel by import, as sgd.py does for
 # fused SGD.
 from jittor.backends.cuda.kernels.optim import fused_adamw_cuda as _fused_adamw_cuda  # noqa: E402,F401
+
+
+def _try_acl_adam_update(*args, **options):
+    from jittor.backends.acl.kernels.ops.adam_update import try_tiled_adam_update
+    return try_tiled_adam_update(*args, **options)
+
+
+register_kernel("optim.adam_update_", "acl", _try_acl_adam_update, dtypes=("bfloat16",))
+
+
+def apply_adam_update(param, grad, value, momentum, *, lr, eps, weight_decay,
+                      betas, step, decoupled_weight_decay=False, torch_math=False):
+    """Write one Adam step to retained state. The caller owns readers and counters.
+
+    A kernel can decline before its first write. Once a write is possible, errors
+    must propagate so the same step cannot be applied twice.
+    """
+    tensors = param, grad, value, momentum
+    options = dict(lr=lr, eps=eps, weight_decay=weight_decay, betas=betas, step=step,
+                   decoupled_weight_decay=decoupled_weight_decay, torch_math=torch_math)
+    if torch_math:
+        kernel = select_kernel("optim.adam_update_", *tensors)
+        if kernel is not None:
+            applied = kernel(*tensors, **options)
+            if applied is True:
+                return
+            if applied is not False:
+                raise TypeError("an in-place Adam kernel must return True or False")
+    _update_preserve_dtype(param, adam_update(*tensors, **options))
+
+
+def _torch_bias_correction(value, correction):
+    # Form BF16 scalars through FP32 to avoid narrowing in the constructor.
+    dtype = "float32" if dtype_name(value.dtype) == "bfloat16" else value.dtype
+    return jt.array(correction, dtype=dtype).cast(value.dtype).stop_grad()
 
 
 def _dense_cpu_moments(grad, value, momentum, b0, b1):
@@ -219,9 +253,7 @@ def adam_update(param, grad, value, momentum, *, lr, eps, weight_decay,
     v_for_sqrt = value.real if is_complex else value
     if torch_math or decoupled_weight_decay:
         correction = (1 - b1 ** float(step)) ** 0.5
-        scalar = (jt.array(correction, dtype="float32" if dtype_name(v_for_sqrt.dtype) == "bfloat16"
-                           else v_for_sqrt.dtype).cast(v_for_sqrt.dtype).stop_grad()
-                  if torch_math else correction)
+        scalar = _torch_bias_correction(v_for_sqrt, correction) if torch_math else correction
         denom = jt.sqrt(v_for_sqrt) / scalar + eps
         return param - momentum * (lr / (1 - b0 ** float(step))) / denom
     step_size = lr * ((1 - b1 ** float(step)) ** 0.5) / (1 - b0 ** float(step))
@@ -311,9 +343,9 @@ class Adam(Optimizer):
                 if not _param_requires_grad(p) or not _grad_matches_param(p, g) or id(p) in absent:
                     continue
                 param_steps[i] += 1
-                _update_preserve_dtype(p, adam_update(
+                apply_adam_update(
                     p, g, v, m, lr=lr, eps=eps, weight_decay=weight_decay,
-                    betas=(b0, b1), step=float(param_steps[i])))
+                    betas=(b0, b1), step=float(param_steps[i]))
         self.post_step()
 
 
@@ -455,8 +487,8 @@ class AdamW(Optimizer):
                 v = pg["values"][i]
                 m = pg["m"][i]
                 param_steps[i] += 1
-                _update_preserve_dtype(p, adam_update(
+                apply_adam_update(
                     p, g, v, m, lr=lr, eps=eps, weight_decay=weight_decay,
                     betas=(b0, b1), step=float(param_steps[i]),
-                    decoupled_weight_decay=True))
+                    decoupled_weight_decay=True)
         self.post_step()

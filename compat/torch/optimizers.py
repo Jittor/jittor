@@ -106,7 +106,7 @@ def _adamw_skips_step_on_device(self):
     captured step skips an overflow without reading anything back. Any other
     update leaves the decision to the scaler, on the host.
     """
-    from jittor._runtime.dispatch import select_kernel
+    from jittor._runtime.dispatch import dispatch_context, select_kernel
     from .optimizer_api import _torch_param_steps
     for pg in self.param_groups:
         fused = pg.get("fused", getattr(self, "fused", None))
@@ -121,6 +121,9 @@ def _adamw_skips_step_on_device(self):
             if p.requires_grad and isinstance(g, jt.Var) and list(g.shape) == list(p.shape)]
         if not active:
             continue
+        first = dispatch_context(active[0][0])
+        if any(dispatch_context(p)[:2] != first[:2] for p, _, _, _, _ in active):
+            return False
         impl = select_kernel("optim.adamw_fused", active)
         if (impl is None or not getattr(impl, "accepts_live_step", False)
                 or getattr(impl, "pack_live_adam_hyperparameters", None) is not None

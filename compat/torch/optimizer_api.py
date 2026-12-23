@@ -672,7 +672,7 @@ def _torch_post_step():
 # The Adam/AdamW update lives in its own module (it is most of the file's
 # implementation); bound here under the names the rest of the package uses.
 from .optimizer_adam import (  # noqa: E402
-    _adam_step, _update_in_target_dtype, _initialize_adam,
+    _adam_step, _initialize_adam,
     _validate_adam_execution_options,
 )
 

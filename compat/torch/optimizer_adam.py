@@ -4,12 +4,12 @@ Split out of ``optimizer_api`` by size. Helpers that stay there are reached
 through a call-time import of that module: ``optimizer_api`` imports this one,
 and an import at module level here would put both on an import-time cycle.
 """
+import weakref
 from contextlib import nullcontext
 
 import jittor as jt
 from types import GetSetDescriptorType
-from weakref import getweakrefcount
-from jittor.optim.algorithms.adam import adam_update
+from jittor.optim.algorithms.adam import apply_adam_update
 from jittor.optim.base import _effective_device, _update_preserve_dtype
 from jittor._runtime import dispatch as _dispatch
 from .context import get_install_context
@@ -60,10 +60,12 @@ def _can_fast_clear_grads(opt, frontend):
     return ()
 
 
-def _clear_module_grad_slots(params):
+def _clear_module_grad_slots(params, canonical_types):
     """Clear stock gradient slots only for parameters in this module."""
     states = {}
     for p in params:
+        if type(p) not in canonical_types:
+            return False
         attrs = p.__dict__
         if "_jittor_fsdp2_entry" in attrs:
             return False
@@ -72,9 +74,11 @@ def _clear_module_grad_slots(params):
             continue
         if type(state) is not _TENSOR_OBJECT_STATE:
             return False
-        if state.grad is not None:
-            # A finalizer can replace a child before its turn in the walk.
-            if getweakrefcount(state.grad):
+        grad = state.grad
+        if grad is not None:
+            # Releasing a grad may run a finalizer that replaces a later
+            # child. Reject the snapshot before touching any optimizer slot.
+            if type(grad) not in canonical_types or weakref.getweakrefcount(grad):
                 return False
             states[id(p)] = state
     if not states:
@@ -364,10 +368,6 @@ def _adam_metadata_batch(group, grads, steps, advance=False):
         group, grads, steps,
         (jt.core.Var, frontend.Tensor, frontend.nn.Parameter),
         _ADAM_METADATA_PROTOCOL, advance)
-
-
-def _update_in_target_dtype(target, value):
-    _update_preserve_dtype(target, value)
 
 
 def _eager_cuda_adamw_writers_intact(active):
@@ -715,13 +715,11 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                 if not was_trainable or not isinstance(g, jt.Var) or list(g.shape) != list(p.shape):
                     continue
                 param_steps[i] = int(param_steps[i]) + 1
-                _update_in_target_dtype(p, adam_update(
-                    p, -g if pg.get("maximize", False) else g, v, m,
-                    lr=lr, eps=eps, weight_decay=weight_decay,
-                    betas=(b0, b1), step=param_steps[i],
-                    decoupled_weight_decay=group_decoupled,
-                    torch_math=True,
-                ))
+                update_grad = -g if pg.get("maximize", False) else g
+                apply_adam_update(
+                    p, update_grad, v, m, lr=lr, eps=eps, weight_decay=weight_decay,
+                    betas=(b0, b1), step=param_steps[i], torch_math=True,
+                    decoupled_weight_decay=group_decoupled)
                 try:
                     if was_trainable and p.is_stop_grad():
                         p.start_grad()

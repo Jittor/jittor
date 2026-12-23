@@ -53,6 +53,8 @@ REQUIRED = (
     "is_fsdp_managed_param",
     "collect_fsdp_full_params_for_backward",
     "fill_fsdp_optimizer_grads_from_grad_map",
+    # foreach.py, combine only CPU-offloaded shard norms using their mesh.
+    "_reduce_offloaded_norms",
     # optimizers.py, from step() and zero_grad().
     "optimizer_has_fsdp_params",
     "optimizer_has_non_fsdp_params",

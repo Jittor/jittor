@@ -52,3 +52,38 @@ def test_torch_adam_cpu_gradient_materialization(dtype, decoupled):
     for left, right in zip(lazy, materialized):
         assert left.dtype == right.dtype == np.dtype(dtype)
         np.testing.assert_array_equal(left, right)
+
+
+def test_acl_fused_adamw_partitions_mixed_groups_and_restores_order(monkeypatch):
+    from jittor.backends.acl.kernels.ops import adamw_op
+    from jittor.optim.algorithms.adam import _acl_fused_adamw_updates
+    from jittor._core.dtypes import dtype_name
+
+    specs = [(0, "float32"), (0, "bfloat16"), (1, "float32"),
+             (0, "float32"), (0, "bfloat16"), (0, "float16")]
+    entries = []
+    calls = []
+
+    def capture(params, moments, variances, grads, step, *options):
+        assert options == (0.01, 0.9, 0.999, 0.1, 1e-8)
+        assert len({dtype_name(x.dtype) for x in params}) == 1
+        ids = [int(p.float32().item()) for p in params]
+        for index, tensors in zip(ids, zip(moments, variances, grads)):
+            assert [int(v.float32().item()) for v in tensors] == [
+                index + 10, index + 20, index + 30]
+        calls.append((int(step.item()), dtype_name(params[0].dtype), ids))
+        return params, moments, variances
+
+    monkeypatch.setattr(adamw_op, "fused_adamw_acl", capture)
+    with jt.flag_scope(use_cuda=0):
+        for i, (step, dtype) in enumerate(specs):
+            values = tuple(jt.array([float(i + k)], dtype=dtype)
+                           for k in (0, 10, 20, 30))
+            entries.append(values + (step,))
+        result = _acl_fused_adamw_updates(entries, 0.01, 0.9, 0.999, 0.1, 1e-8)
+        assert calls == [(0, "float32", [0, 3]), (0, "bfloat16", [1, 4]),
+                         (1, "float32", [2]), (0, "float16", [5])]
+        assert len(result) == len(entries)
+        for i, (p, m, v) in enumerate(result):
+            assert [int(x.float32().item()) for x in (p, m, v)] == [i, i + 10, i + 20]
+            assert all(dtype_name(x.dtype) == specs[i][1] for x in (p, m, v))

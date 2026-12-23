@@ -8,6 +8,7 @@ variants.
 import numbers as _numbers
 
 import jittor as jt
+from .. import fsdp_hooks as _fsdp_hooks
 from .tensor_state import compatibility_owner
 
 
@@ -308,6 +309,12 @@ def _foreach_norm(self, ord=2, dtype=None):
             out.append(torch_mod.linalg.vector_norm(x.reshape(-1), ord=ord))
         else:
             out.append(torch_mod.norm(x, p=ord))
+    if any(getattr(t, "_fsdp_offloaded", False) for t in items):
+        # A native collective may create fresh Vars. Keep the Torch result
+        # type without overriding the provider's communicator placement.
+        from .frontend import tensor_frontend
+        with tensor_frontend(type(out[0]), default_placement=False):
+            return _fsdp_hooks.provider()._reduce_offloaded_norms(items, out, ord)
     return tuple(out)
 
 

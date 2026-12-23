@@ -16,6 +16,7 @@ import numpy as np
 from typing import Any, Dict, List, cast
 import jittor as jt
 from .. import collectives as _collectives
+from ._grad_norm import _acl_sum_squares, _portable_total_norm
 
 
 import collections.abc as _collections_abc
@@ -64,6 +65,10 @@ class _GradDecoratorCtx:
         self._func = func if callable(func) else None
         self._no_grad_target = _no_grad_target
         self._scope_stacks = _threading.local()
+        if self._func is not None:
+            # Outer tracing decorators inspect the callable before binding it.
+            # Keep the scope factory and function private to this descriptor.
+            _functools.update_wrapper(self, self._func, updated=())
 
     def _wrap_func(self, func):
         if _inspect.isgeneratorfunction(func):
@@ -183,6 +188,25 @@ def _reduce_norm_group(value, how, group):
     return getattr(gathered, how)()
 
 
+def _norm_to_placement(value, source, target):
+    if source == target:
+        return value
+    if target[0] == "cpu":
+        return value._copy_to_cpu()
+    return value.to_device(target[1])
+
+
+def _combine_norms(norms, p):
+    values = jt.concat([norm.reshape((1,)) for norm in norms])
+    if p == float("inf"):
+        return values.max()
+    if p == float("-inf"):
+        return values.min()
+    if p == 0:
+        return values.sum()
+    return (values ** p).sum() ** (1 / p)
+
+
 def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
                            shard_reduce=False):
     """Compute the total norm for a list of gradient Vars on device.
@@ -202,28 +226,43 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
     grads = [g for g in grads if isinstance(g, jt.Var)]
     if not grads:
         return jt.array(0.0)
+    p = float(norm_type)
 
     # Each shard set has its own communicator. Replicated gradients and
     # ordinary parameters are counted once; combining all through WORLD
     # would duplicate the replica axis and mix independent meshes.
     if shard_reduce is True and any(hasattr(g, "_fsdp_norm_group") for g in grads):
-        groups: Dict[Any, List[Any]] = {}
+        groups: Dict[tuple, List[Any]] = {}
         for grad in grads:
             group = getattr(grad, "_fsdp_norm_group", None)
-            groups.setdefault(group, []).append(grad)
-        norms = [_get_total_norm_device(values, norm_type, False,
-                                       shard_reduce=group if group is not None else False)
-                 for group, values in groups.items()]
-        values = jt.concat([norm.reshape((1,)) for norm in norms])
-        p = float(norm_type)
-        if p == float("inf"):
-            total = values.max()
-        elif p == float("-inf"):
-            total = values.min()
-        elif p == 0:
-            total = values.sum()
-        else:
-            total = (values ** p).sum() ** (1 / p)
+            key = group, getattr(grad, "_fsdp_offloaded", False)
+            groups.setdefault(key, []).append(grad)
+        norms = []
+        for (group, offloaded), values in groups.items():
+            if offloaded:
+                # The mesh operation stages a vector of local norms. Its
+                # results have already accounted for every rank exactly once.
+                from .foreach import _foreach_norm
+                values = _foreach_norm(values, norm_type)
+                group = None
+            norms.append(_get_total_norm_device(values, norm_type, False,
+                                                shard_reduce=group if group is not None else False))
+        total = _combine_norms(norms, p)
+        if error_if_nonfinite and not _math.isfinite(float(total.item())):
+            raise RuntimeError("The total norm for gradients is non-finite")
+        return total
+
+    # Model parallel gradients can live on several devices in one process.
+    # Reduce on each owner's device and only transfer the scalar subnorms.
+    device_groups = {}
+    for grad in grads:
+        placement = tuple(jt.core.dispatch_context([grad]))
+        device_groups.setdefault(placement, []).append(grad)
+    if len(device_groups) > 1:
+        target = next(iter(device_groups))
+        norms = [_norm_to_placement(_get_total_norm_device(values, p, False, shard_reduce), placement, target)
+                 for placement, values in device_groups.items()]
+        total = _combine_norms(norms, p)
         if error_if_nonfinite and not _math.isfinite(float(total.item())):
             raise RuntimeError("The total norm for gradients is non-finite")
         return total
@@ -299,7 +338,8 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
         return total
 
     mt_val = None
-    if (p in (1.0, 2.0, float("inf"))
+    is_acl = next(iter(device_groups))[0] == "acl"
+    if (not is_acl and p in (1.0, 2.0, float("inf"))
             and real_dtypes <= {"float32", "float16", "bfloat16", "float64"}
             and (p != 2.0 or shard_reduce or _use_clip_slot(0))):
         take_sqrt = p == 2.0 and not shard_reduce
@@ -310,7 +350,7 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
                 dense = [g if g._storage_is_contiguous() else g.contiguous() for g in grads]
                 mt_val = _BACKEND_MT_L2_NORM(dense, acc_dtype == "float64", take_sqrt, p)
     provider_norm = None
-    if mt_val is None and p == 2.0 and not shard_reduce:
+    if not is_acl and mt_val is None and p == 2.0 and not shard_reduce:
         from jittor._runtime.dispatch import select_kernel
         provider = select_kernel('nn.grad_norm.l2_squared', grads)
         if provider is not None:
@@ -331,7 +371,11 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
                 total = jt.sqrt(total)
         else:
             with _device_scope_like(grads[0]):
-                total = _portable_total_norm(grads, p, _across, acc_dtype)
+                if is_acl and p == 2.0:
+                    # Reduce bounded partial sums across shards before sqrt.
+                    total = jt.sqrt(_across(_acl_sum_squares(grads, acc_dtype), "sum"))
+                else:
+                    total = _portable_total_norm(grads, p, _across, acc_dtype)
         if out_dtype != acc_dtype:
             total = total.cast(out_dtype)
     if error_if_nonfinite:
@@ -342,41 +386,6 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
                 "cannot be clipped. To disable this error set "
                 "error_if_nonfinite=False." % norm_type
             )
-    return total
-
-
-def _portable_total_norm(grads, p, _across, acc_dtype):
-    if p == 0.0:
-        # torch first computes each tensor's zero-norm, then the zero-norm of
-        # those scalars: this counts tensors containing at least one nonzero.
-        nonempty = []
-        for g in grads:
-            x = g.abs() if "complex" in _jittor_dtype_name(g.dtype) else g
-            nonempty.append((_across((x != 0).sum(), "max") != 0).reshape((1,)))
-        total = jt.concat(nonempty).sum().cast(acc_dtype)
-    else:
-        parts = []
-        for g in grads:
-            x = g.abs() if "complex" in _jittor_dtype_name(g.dtype) else g
-            parts.append(x.cast(acc_dtype).reshape((-1,)))
-        flat = jt.concat(parts)
-        ax = flat.abs()
-        if p == float("inf"):
-            local = ax.max() if int(flat.numel()) else jt.array(0.0).cast(acc_dtype)
-            total = _across(local, "max")
-        elif p == float("-inf"):
-            local = ax.min() if int(flat.numel()) else jt.array(float("inf")).cast(acc_dtype)
-            total = _across(local, "min")
-        elif p == 1.0:
-            total = _across(ax.sum(), "sum")
-        elif p == 2.0:
-            # The cross-rank sum has to happen on the sum of squares, before
-            # the square root -- combining per-rank norms afterwards would be
-            # a different (and wrong) quantity.
-            total = jt.sqrt(_across((flat * flat).sum(), "sum"))
-        else:
-            total = _across((ax ** p).sum(), "sum") ** (1.0 / p)
-
     return total
 
 
@@ -399,7 +408,7 @@ def _clip_grads_with_norm_device(grads, max_norm, total_norm):
 
     with _device_scope_like(grads[0]):
         scaled = (_BACKEND_MT_CLIP_SCALE(grads, total_norm, float(max_norm), 1e-6)
-                  if _use_clip_slot(1) else None)
+                  if jt.core.dispatch_context([grads[0]])[0] != "acl" and _use_clip_slot(1) else None)
         if scaled is not None:
             for g, ng in zip(grads, scaled):
                 g.update(ng)
@@ -420,7 +429,7 @@ def _clip_grads_with_norm_device(grads, max_norm, total_norm):
         norm_val = total_norm if _jittor_dtype_name(total_norm.dtype) == acc_dtype else total_norm.cast(acc_dtype)
         scalar_type = np.float64 if acc_dtype == "float64" else np.float32
         raw_coef = scalar_type(limit) / (norm_val + scalar_type(1e-6))
-        coef = jt.minimum(cast(Any, raw_coef), jt.array(float(scalar_type(1.0))).cast(acc_dtype))
+        coef = jt.minimum(cast(Any, raw_coef), jt.ones_like(norm_val))
         # CUDA fmin-style minimum may select the finite operand for NaN. Torch
         # propagates a NaN total norm into every gradient when errors are disabled.
         coef = jt.ternary(jt.isnan(raw_coef), raw_coef, coef)
@@ -441,14 +450,16 @@ def _clip_grads_with_norm_device(grads, max_norm, total_norm):
                 provider = select_kernel('nn.clip_grad.scale', grads, scale)
                 if provider is not None and provider(grads, scale):
                     return
+        source = tuple(jt.core.dispatch_context([coef]))
+        coefficients = {source: coef}
         for g in grads:
+            target = tuple(jt.core.dispatch_context([g]))
+            if target not in coefficients:
+                coefficients[target] = _norm_to_placement(coef, source, target)
+            coefficient = coefficients[target]
             g_dtype = _jittor_dtype_name(g.dtype)
-            if g_dtype == "complex128":
-                g.update(g * coef.cast("float64"))
-            elif g_dtype == "complex64":
-                g.update(g * coef.cast("float32"))
-            else:
-                g.update(g * coef.cast(g_dtype))
+            scale_dtype = "float64" if g_dtype == "complex128" else "float32" if g_dtype == "complex64" else g_dtype
+            g.update(g * coefficient.cast(scale_dtype))
 
 
 _ROCM_CLIP_OPS = ('nn.grad_norm.l2_squared', 'nn.clip_grad.scale')

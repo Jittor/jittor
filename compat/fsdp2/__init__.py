@@ -103,6 +103,8 @@ from ._state_dict import (_get_full_state_dict, _load_full_state_dict,
                          _gather_optimizer_state_dict, _shard_optimizer_state_dict,
                          _optimizer_checkpoint_parameter_names)
 
+_reduce_offloaded_norms = _grad_sync._reduce_offloaded_norms
+
 _fsdp_hooks.register(sys.modules[__name__])
 
 del _module, _name, _submodule_name
