@@ -34,6 +34,7 @@ KERNELS = (
     ("nn.bce_with_logits", neural.bce_with_logits_acl),
     ("nn.smooth_l1_loss", neural.smooth_l1_loss_acl),
     ("nn.nll_loss", neural.nll_loss_acl),
+    ("nn.torch_cross_entropy", neural.torch_cross_entropy_acl),
     ("nn.logsumexp", neural.logsumexp_acl),
     ("tensor.triu", tensor.triu_acl),
     ("tensor.tril", tensor.tril_acl),

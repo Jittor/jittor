@@ -1,7 +1,50 @@
 import jittor as jt
 
+from ._code import acl_code as where_cmd, acl_emit, acl_program
 
-from ._code import acl_code as where_cmd
+_WHERE_PROGRAM = None
+
+
+def _where_program():
+    global _WHERE_PROGRAM
+    if _WHERE_PROGRAM is None:
+        _WHERE_PROGRAM = acl_program("Where", 3, 1, attr_code='op.jt_name="where";')
+    return _WHERE_PROGRAM
+
+
+def _prepare_where_args(condition, x, y):
+    def _to_var(v, ref):
+        if isinstance(v, jt.Var):
+            return v
+        dtype = (
+            ref.dtype
+            if isinstance(ref, jt.Var)
+            else (jt.float32 if isinstance(v, float) else jt.int32)
+        )
+        return jt.full(condition.shape, v, dtype=dtype)
+
+    if not isinstance(x, jt.Var) or not isinstance(y, jt.Var):
+        x = _to_var(x, y)
+        y = _to_var(y, x)
+
+    if x.shape != condition.shape:
+        x = x.broadcast(condition.shape)
+    if y.shape != condition.shape:
+        y = y.broadcast(condition.shape)
+
+    if x.dtype != y.dtype:
+        if x.dtype == jt.float32:
+            y = y.float32()
+        elif y.dtype == jt.float32:
+            x = x.float32()
+        else:
+            x = x.to(y.dtype)
+    return condition, x, y
+
+
+def where_acl_emit(condition, x, y):
+    condition, x, y = _prepare_where_args(condition, x, y)
+    return acl_emit(_where_program(), [condition, x, y], [x.dtype], [x.shape])[0]
 
 
 class NonzeroACL(jt.Function):
@@ -9,15 +52,10 @@ class NonzeroACL(jt.Function):
         super(NonzeroACL, self).__init__()
 
     def execute(self, x):
-        attr_code = f"""
+        attr_code = """
         op.jt_name = "nonzero";
         """
-        # Count in int32: a bool sum keeps the bool dtype, so a tensor with
-        # more than one nonzero saturates at True and the output is shaped
-        # for a single row.
         nonzero_cnt = (x != 0.0).int32().sum().item()
-        # CANN's Nonzero rejects a zero-row output, and there is nothing for
-        # it to write anyway.
         if nonzero_cnt == 0:
             return jt.empty((0, x.ndim), dtype="int64")
 
@@ -40,81 +78,24 @@ class WhereACL(jt.Function):
         super(WhereACL, self).__init__()
 
     def execute(self, condition, x=None, y=None):
-        # case 1 (unary)
         if y is None:
             self.unary = True
-
-            # In this case, `condition` is the input, while `x` is dtype
             result = NonzeroACL()(condition).t()
             result = [result[i] for i in range(result.size(0))]
             return result
-            # The return value should be a tuple, but even we set to tuple here, it will be convert to a list in `Function.__call__`.
-
-        # case 2 (cond ? x : y)
-        else:
-            self.condition = condition
-
-            # ACL Where requires x / y to be Vars of the same shape as condition.
-            # jittor native where() also accepts python scalars (e.g.
-            # jt.where(cond, 0.0, -10000.0)); promote scalars to broadcasted Vars
-            # here so the ACL path matches that behaviour.
-            def _to_var(v, ref):
-                if isinstance(v, jt.Var):
-                    return v
-                dtype = (
-                    ref.dtype
-                    if isinstance(ref, jt.Var)
-                    else (jt.float32 if isinstance(v, float) else jt.int32)
-                )
-                return jt.full(condition.shape, v, dtype=dtype)
-
-            if not isinstance(x, jt.Var) or not isinstance(y, jt.Var):
-                x = _to_var(x, y)
-                y = _to_var(y, x)
-
-            if x.shape != condition.shape:
-                x = x.broadcast(condition.shape)
-            if y.shape != condition.shape:
-                y = y.broadcast(condition.shape)
-
-            if x.dtype != y.dtype:
-                if x.dtype == jt.float32:
-                    y = y.float32()
-                elif y.dtype == jt.float32:
-                    x = x.float32()
-                else:
-                    x = x.to(y.dtype)
-
-            self.x = x
-            self.y = y
-
-            result = where_cmd(
-                "Where",
-                [condition, x, y],
-                output_dtypes=[x.dtype],
-                output_shapes=[x.shape],
-                attr_code='op.jt_name="where";',
-            )[0]
-            return result
+        condition, x, y = _prepare_where_args(condition, x, y)
+        self.condition = condition
+        self.x = x
+        self.y = y
+        return acl_emit(_where_program(), [condition, x, y], [x.dtype], [x.shape])[0]
 
     def grad(self, grad_output):
         if hasattr(self, "unary") and self.unary:
             return grad_output
-        else:
-            tmp = jt.zeros(grad_output.shape, dtype=grad_output.dtype)
-            grad_x = where_cmd(
-                "Where",
-                [self.condition, grad_output, tmp],
-                output_dtypes=[self.x.dtype],
-                output_shapes=[self.x.shape],
-                attr_code='op.jt_name="where";',
-            )[0]
+        tmp = jt.zeros(grad_output.shape, dtype=grad_output.dtype)
+        prog = _where_program()
+        grad_x = acl_emit(prog, [self.condition, grad_output, tmp], [self.x.dtype], [self.x.shape])[0]
+        grad_y = acl_emit(prog, [self.condition, tmp, grad_output], [self.y.dtype], [self.y.shape])[0]
+        return grad_output, grad_x, grad_y
 
-            grad_y = where_cmd(
-                "Where",
-                [self.condition, tmp, grad_output],
-                output_dtypes=[self.y.dtype],
-                output_shapes=[self.y.shape],
-                attr_code='op.jt_name="where";',
-            )[0]
-            return grad_output, grad_x, grad_y
+WhereACL._acl_fast_emit = staticmethod(where_acl_emit)

@@ -1187,6 +1187,10 @@ def tril(*args, **kwargs):
                 res = _BACKEND_SHAPE(x, 0, int(diag), 3)
                 if res is not None:
                     return res
+                from jittor._runtime.dispatch import try_dispatch
+                res = try_dispatch("tensor.tril", x, int(diag))
+                if res is not None:
+                    return res
     return _invoke_factory("tril", args, kwargs)
 
 
@@ -1201,6 +1205,10 @@ def triu(*args, **kwargs):
                         "triu", ctx.state.get("factory_implementations", {}).get("triu"))):
                 diag = args[1] if len(args) == 2 else kwargs.get("diagonal", 0)
                 res = _BACKEND_SHAPE(x, 0, int(diag), 2)
+                if res is not None:
+                    return res
+                from jittor._runtime.dispatch import try_dispatch
+                res = try_dispatch("tensor.triu", x, int(diag))
                 if res is not None:
                     return res
     return _invoke_factory("triu", args, kwargs)

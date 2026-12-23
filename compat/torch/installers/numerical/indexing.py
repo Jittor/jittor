@@ -251,7 +251,10 @@ def take(input, index):
         res = backend_op("gather")(input, index, 0, 2)
         if res is not None:
             return res
-    return input.reshape((-1,))[index]
+    flat = input.reshape((-1,))
+    if isinstance(input, jt.Var) and input.is_stop_grad() and not flat.is_stop_grad():
+        flat.stop_grad()
+    return flat[index]
 
 
 def index_copy(input, dim, index, source):

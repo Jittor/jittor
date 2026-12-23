@@ -1,10 +1,46 @@
-from ._attributes import attribute_program, code_program
 import jittor as jt
 import numpy as np
 
-
-from ._code import acl_code as embedding_cmd
+from ._code import acl_emit, acl_program
 from .._soc import kernel_available
+
+_EMBEDDING_PROGRAM = None
+_EMBEDDING_BWD_PROGRAMS = {}
+_EMBEDDING_BWD_PROGRAM_LIMIT = 256
+
+
+def _embedding_program():
+    global _EMBEDDING_PROGRAM
+    if _EMBEDDING_PROGRAM is None:
+        _EMBEDDING_PROGRAM = acl_program(
+            "Embedding", 2, 1, attr_code='op.jt_name = "embedding";'
+        )
+    return _EMBEDDING_PROGRAM
+
+
+def _embedding_bwd_program(num_embeddings, padding_idx, scale_grad_by_freq):
+    key = (int(num_embeddings), int(padding_idx), bool(scale_grad_by_freq))
+    prog = _EMBEDDING_BWD_PROGRAMS.get(key)
+    if prog is None:
+        if len(_EMBEDDING_BWD_PROGRAMS) >= _EMBEDDING_BWD_PROGRAM_LIMIT:
+            _EMBEDDING_BWD_PROGRAMS.clear()
+        prog = acl_program(
+            "EmbeddingBackward",
+            2,
+            1,
+            attributes={
+                "numEmbeddings": int(num_embeddings),
+                "paddingIdx": int(padding_idx),
+                "scaleGradByFreq": bool(scale_grad_by_freq),
+            },
+        )
+        _EMBEDDING_BWD_PROGRAMS[key] = prog
+    return prog
+
+
+def embedding_acl_emit(indices, weight):
+    output_shape = tuple(int(s) for s in indices.shape) + tuple(int(s) for s in weight.shape[1:])
+    return acl_emit(_embedding_program(), [weight, indices], [weight.dtype], [output_shape])[0]
 
 
 class EmbeddingACL(jt.Function):
@@ -13,44 +49,19 @@ class EmbeddingACL(jt.Function):
         self.padding_idx = -1 if padding_idx is None else int(padding_idx)
         self.scale_grad_by_freq = bool(scale_grad_by_freq)
 
-    def execute(
-        self,
-        indices,
-        weight,
-    ):
-        inputs = [weight, indices]
+    def execute(self, indices, weight):
         self.indices = indices
         self.weight_shape = weight.shape
-        output_shape = list(indices.shape) + list(weight.shape[1:])
-        outputs = [jt.empty(output_shape, weight.dtype)]
-        attr_code = f"""
-        op.jt_name = "embedding";
-        """
-        result = embedding_cmd("Embedding", inputs=inputs, outputs=outputs, attr_code=attr_code)[0]
-        return result
+        return embedding_acl_emit(indices, weight)
 
     def grad(self, grad_output):
         if not kernel_available("EmbeddingBackward"):
             return None, self._grad_composite(grad_output)
-        inputs = [grad_output, self.indices]
-        outputs = [jt.empty(self.weight_shape, grad_output.dtype)]
-        attr_code = code_program(
-            [
-                '\n        op.jt_name = "embeddingbackward";\n        ',
-                attribute_program(
-                    "EmbeddingBackward",
-                    {
-                        "numEmbeddings": self.weight_shape[0],
-                        "paddingIdx": self.padding_idx,
-                        "scaleGradByFreq": bool(self.scale_grad_by_freq),
-                    },
-                    variable="op",
-                ),
-                "\n        ",
-            ]
+        prog = _embedding_bwd_program(
+            self.weight_shape[0], self.padding_idx, self.scale_grad_by_freq
         )
-        grad_weight = embedding_cmd(
-            "EmbeddingBackward", inputs=inputs, outputs=outputs, attr_code=attr_code
+        grad_weight = acl_emit(
+            prog, [grad_output, self.indices], [grad_output.dtype], [self.weight_shape]
         )[0]
         return None, grad_weight
 
@@ -78,3 +89,5 @@ class EmbeddingACL(jt.Function):
             keep = jt.array(np.arange(num_embeddings, dtype=np.int64)) != self.padding_idx
             grad_weight = grad_weight * keep.reshape(-1, 1)
         return grad_weight.reshape(self.weight_shape)
+
+EmbeddingACL._acl_fast_emit = staticmethod(embedding_acl_emit)

@@ -28,9 +28,17 @@ def exp(input):
     from ...context import get_install_context
     from ...frontend import tensor_frontend
     context = get_install_context(jt)
-    with tensor_frontend(context.state['Var'], like=input):
+    name = dtype_name(input.dtype)
+    if (name in ('float16', 'bfloat16') and autocast_dtype() is None
+            and isinstance(input, jt.Var) and not getattr(input, '_is_meta', False)
+            and (jt.flags.no_grad or input.is_stop_grad())
+            and (input.placement_backend == 2
+                 or (input.placement_backend < 0 and jt.flags.use_cuda and getattr(jt.compiler, 'has_acl', False)))):
+        from jittor.backends.acl.kernels.ops.pointwise_op import _unary_emit
+        with tensor_frontend(context.state['Var'], like=input, default_placement=False):
+            return _unary_emit('Exp', input)
+    with tensor_frontend(context.state['Var'], like=input, default_placement=False):
         result = jt.exp(input)
-        name = dtype_name(input.dtype)
         if name in ('float16', 'bfloat16') and autocast_dtype() is None:
             result = result.cast(name)
         return result

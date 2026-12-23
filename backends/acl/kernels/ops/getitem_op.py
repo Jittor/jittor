@@ -122,7 +122,85 @@ def _single_axis_index_select_spec(x, slices):
     return axis, index, idtype
 
 
+_INDEX_PROGRAMS = {}
+
+
+def _index_program(n_indices):
+    prog = _INDEX_PROGRAMS.get(n_indices)
+    if prog is None:
+        prog = acl_program("Index", 1 + n_indices, 1)
+        _INDEX_PROGRAMS[n_indices] = prog
+    return prog
+
+
+def _broadcast_index_shapes(shapes):
+    out = []
+    max_nd = max(len(s) for s in shapes)
+    for k in range(1, max_nd + 1):
+        dim_sz = 1
+        for s in shapes:
+            d = s[-k] if k <= len(s) else 1
+            if d != dim_sz:
+                if dim_sz == 1:
+                    dim_sz = d
+                elif d != 1:
+                    return None
+        out.append(dim_sz)
+    return tuple(reversed(out))
+
+
+def _leading_fancy_index_acl(x, slices):
+    """Single-launch aclnnIndex for leading int32/int64 tensor indices under no_grad."""
+    if not (getattr(jt.flags, "no_grad", 0) or x.is_stop_grad()) or not kernel_available("Index"):
+        return None
+    if x.ndim < 1 or x.ndim > 8 or any(int(s) <= 0 for s in x.shape):
+        return None
+    x_dt = canonical_dtype_name(x.dtype)
+    if x_dt not in ("float16", "bfloat16", "float32", "int32", "int64", "uint8", "bool"):
+        return None
+    items = list(slices) if isinstance(slices, tuple) else [slices]
+    if not items or len(items) > x.ndim:
+        return None
+    indices = []
+    seen_slice = False
+    for item in items:
+        if isinstance(item, jt.Var):
+            if seen_slice:
+                return None
+            idt = canonical_dtype_name(item.dtype)
+            if idt not in ("int32", "int64") or item.ndim < 1 or item.numel() <= 0:
+                return None
+            indices.append(item)
+        elif item is Ellipsis or (
+            isinstance(item, slice)
+            and item.start is None and item.stop is None and item.step is None
+        ):
+            seen_slice = True
+        else:
+            return None
+    if not indices or len(indices) > x.ndim:
+        return None
+    from jittor._runtime.dispatch import dispatch_context
+    if dispatch_context(x).backend != "acl":
+        return None
+    for idx in indices:
+        if dispatch_context(idx).backend != "acl":
+            return None
+    bcast_shape = _broadcast_index_shapes([tuple(int(s) for s in idx.shape) for idx in indices])
+    if bcast_shape is None:
+        return None
+    out_shape = bcast_shape + tuple(int(s) for s in x.shape[len(indices):])
+    if len(out_shape) > 8:
+        return None
+    x_c = x if x._storage_is_contiguous() else x.contiguous()
+    idx_c = [i if i._storage_is_contiguous() else i.contiguous() for i in indices]
+    return acl_emit(_index_program(len(idx_c)), [x_c] + idx_c, [x_c.dtype], [out_shape])[0]
+
+
 def single_axis_gather_acl(x, slices):
+    fast_idx = _leading_fancy_index_acl(x, slices)
+    if fast_idx is not None:
+        return fast_idx
     selected = _single_axis_gather_spec(x, slices)
     if selected is not None:
         return GatherV2ACL()(x, selected[0], selected[1])

@@ -42,6 +42,8 @@ SCHEMAS = {
     "SmoothL1LossBackward": {"reduction": {"type": "int64"}, "beta": {"type": "float64"}, "ignoreIndex": {"type": "int64"}, "hasWeight": {"type": "bool"}, "hasPosWeight": {"type": "bool"}},
     "NLLLoss": {"reduction": {"type": "int64"}, "beta": {"type": "float64"}, "ignoreIndex": {"type": "int64"}, "hasWeight": {"type": "bool"}, "hasPosWeight": {"type": "bool"}},
     "NLLLossBackward": {"reduction": {"type": "int64"}, "beta": {"type": "float64"}, "ignoreIndex": {"type": "int64"}, "hasWeight": {"type": "bool"}, "hasPosWeight": {"type": "bool"}},
+    "CrossEntropyNLL": {"reduction": {"type": "int64"}, "beta": {"type": "float64"}, "ignoreIndex": {"type": "int64"}, "hasWeight": {"type": "bool"}, "hasPosWeight": {"type": "bool"}},
+    "CrossEntropyNLLBackward": {"reduction": {"type": "int64"}, "beta": {"type": "float64"}, "ignoreIndex": {"type": "int64"}, "hasWeight": {"type": "bool"}, "hasPosWeight": {"type": "bool"}},
     "LogSumExp": {"dims": {"type": "int64[]"}, "correction": {"type": "int64"}, "keepdim": {"type": "bool"}},
     "Std": {"dims": {"type": "int64[]"}, "correction": {"type": "int64"}, "keepdim": {"type": "bool"}},
     "VarCorrection": {"dims": {"type": "int64[]"}, "correction": {"type": "int64"}, "keepdim": {"type": "bool"}},

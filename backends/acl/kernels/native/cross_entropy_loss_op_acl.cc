@@ -30,6 +30,9 @@
 #include "aclnn/aclnn.h"
 #include <aclnnop/aclnn_cross_entropy_loss.h>
 #include <aclnnop/aclnn_cross_entropy_loss_grad.h>
+#include <aclnnop/aclnn_fill_scalar.h>
+#include <aclnnop/aclnn_logsoftmax.h>
+#include <aclnnop/aclnn_logsoftmax_backward.h>
 #include "cross_entropy_loss_op_acl.h"
 
 namespace jittor
@@ -165,13 +168,36 @@ namespace jittor
         launch(ret, aclnnSmoothL1LossBackward, true);
     }
 
+    namespace {
+        static void fill_ones_scratch(
+            BaseOpRunner& runner, aclTensor* dst, uint64_t& ws, aclOpExecutor*& exec) {
+            float one_f = 1.0f;
+            aclScalar* one = aclCreateScalar(&one_f, ACL_FLOAT);
+            CHECK(one != nullptr) << "failed to create unit scalar for NLLLoss";
+            ws = 0;
+            exec = nullptr;
+            auto r = aclnnInplaceFillScalarGetWorkspaceSize(dst, one, &ws, &exec);
+            runner.launch(r, aclnnInplaceFillScalar, false);
+            aclDestroyScalar(one);
+        }
+    }
+
     NLLLossOpRunner::NLLLossOpRunner() : BaseOpRunner("NLLLoss") {}
     void NLLLossOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
         (void)it;
         auto attr = dynamic_cast<LossReductionAttr *>(op_attr.get());
         CHECK(attr != nullptr) << "NLLLossOpRunner missing LossReductionAttr";
-        aclTensor *weight = attr->hasWeight ? inputTensors[2] : nullptr;
+        aclTensor *weight = nullptr;
+        if (attr->hasWeight) {
+            weight = inputTensors[2];
+        } else {
+            CHECK(outputTensors.size() >= 3) << "NLLLossOpRunner needs ones scratch output";
+            fill_ones_scratch(*this, outputTensors[2], workspaceSize, executor);
+            weight = outputTensors[2];
+        }
+        workspaceSize = 0;
+        executor = nullptr;
         ret = aclnnNLLLossGetWorkspaceSize(
             inputTensors[0], inputTensors[1], weight, attr->reduction, attr->ignoreIndex,
             outputTensors[0], outputTensors[1], &workspaceSize, &executor);
@@ -184,11 +210,78 @@ namespace jittor
         (void)it;
         auto attr = dynamic_cast<LossReductionAttr *>(op_attr.get());
         CHECK(attr != nullptr) << "NLLLossBackwardOpRunner missing LossReductionAttr";
-        aclTensor *weight = attr->hasWeight ? inputTensors[4] : nullptr;
+        aclTensor *weight = nullptr;
+        if (attr->hasWeight) {
+            weight = inputTensors[4];
+        } else {
+            CHECK(outputTensors.size() >= 2) << "NLLLossBackwardOpRunner needs ones scratch output";
+            fill_ones_scratch(*this, outputTensors[1], workspaceSize, executor);
+            weight = outputTensors[1];
+        }
+        workspaceSize = 0;
+        executor = nullptr;
         ret = aclnnNLLLossBackwardGetWorkspaceSize(
             inputTensors[0], inputTensors[1], inputTensors[2], weight,
             attr->reduction, attr->ignoreIndex, inputTensors[3],
             outputTensors[0], &workspaceSize, &executor);
         launch(ret, aclnnNLLLossBackward, true);
+    }
+
+    CrossEntropyNLLOpRunner::CrossEntropyNLLOpRunner() : BaseOpRunner("CrossEntropyNLL") {}
+    void CrossEntropyNLLOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        (void)it;
+        auto attr = dynamic_cast<LossReductionAttr *>(op_attr.get());
+        CHECK(attr != nullptr) << "CrossEntropyNLLOpRunner missing LossReductionAttr";
+        workspaceSize = 0;
+        executor = nullptr;
+        ret = aclnnLogSoftmaxGetWorkspaceSize(
+            inputTensors[0], 1, outputTensors[1], &workspaceSize, &executor);
+        launch(ret, aclnnLogSoftmax, false);
+
+        aclTensor *weight = nullptr;
+        if (attr->hasWeight) {
+            weight = inputTensors[2];
+        } else {
+            CHECK(outputTensors.size() >= 4) << "CrossEntropyNLLOpRunner needs ones scratch output";
+            fill_ones_scratch(*this, outputTensors[3], workspaceSize, executor);
+            weight = outputTensors[3];
+        }
+        workspaceSize = 0;
+        executor = nullptr;
+        ret = aclnnNLLLossGetWorkspaceSize(
+            outputTensors[1], inputTensors[1], weight, attr->reduction, attr->ignoreIndex,
+            outputTensors[0], outputTensors[2], &workspaceSize, &executor);
+        launch(ret, aclnnNLLLoss, true);
+    }
+
+    CrossEntropyNLLBackwardOpRunner::CrossEntropyNLLBackwardOpRunner()
+        : BaseOpRunner("CrossEntropyNLLBackward") {}
+    void CrossEntropyNLLBackwardOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        (void)it;
+        auto attr = dynamic_cast<LossReductionAttr *>(op_attr.get());
+        CHECK(attr != nullptr) << "CrossEntropyNLLBackwardOpRunner missing LossReductionAttr";
+        aclTensor *weight = nullptr;
+        if (attr->hasWeight) {
+            weight = inputTensors[4];
+        } else {
+            CHECK(outputTensors.size() >= 3) << "CrossEntropyNLLBackwardOpRunner needs ones scratch output";
+            fill_ones_scratch(*this, outputTensors[2], workspaceSize, executor);
+            weight = outputTensors[2];
+        }
+        workspaceSize = 0;
+        executor = nullptr;
+        ret = aclnnNLLLossBackwardGetWorkspaceSize(
+            inputTensors[0], inputTensors[1], inputTensors[2], weight,
+            attr->reduction, attr->ignoreIndex, inputTensors[3],
+            outputTensors[1], &workspaceSize, &executor);
+        launch(ret, aclnnNLLLossBackward, false);
+
+        workspaceSize = 0;
+        executor = nullptr;
+        ret = aclnnLogSoftmaxBackwardGetWorkspaceSize(
+            outputTensors[1], inputTensors[1], 1, outputTensors[0], &workspaceSize, &executor);
+        launch(ret, aclnnLogSoftmaxBackward, true);
     }
 }

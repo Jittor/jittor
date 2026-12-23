@@ -30,7 +30,7 @@ def topk_supported(input, k, dim=-1, largest=True, sorted=True):
     soc = soc_name()
     is_310p = soc.startswith("Ascend310P")
     is_910b = soc.startswith("Ascend910B")
-    if not (bool(jt.flags.no_grad) and (is_310p or is_910b)):
+    if not ((bool(jt.flags.no_grad) or input.is_stop_grad()) and (is_310p or is_910b)):
         return False
     allowed_dts = ("float16", "bfloat16", "float32") if is_910b else ("float16", "float32")
     return (input.ndim == 2 and all(int(size) > 0 for size in input.shape)
@@ -72,12 +72,18 @@ def _dt_in(var, allowed):
 
 
 def triu_acl(x, diagonal=0):
+    fast = getattr(TriuACL, "_acl_fast_emit", None)
+    if fast is not None and (getattr(jt.flags, "no_grad", 0) or x.is_stop_grad()):
+        return fast(x, diagonal)
     return TriuACL()(x, diagonal)
 
 
 def tril_acl(input, diagonal=0):
     if input.ndim >= 2 and _dt_in(input, _ACL_FLOAT_AND_INT_DTYPES):
         from .ops.triu_op import TrilACL
+        fast = getattr(TrilACL, "_acl_fast_emit", None)
+        if fast is not None and (getattr(jt.flags, "no_grad", 0) or input.is_stop_grad()):
+            return fast(input, diagonal)
         return TrilACL.apply(input, diagonal)
     return None
 
@@ -85,6 +91,9 @@ def tril_acl(input, diagonal=0):
 def diag_acl(x, diagonal=0):
     if x.ndim in (1, 2) and x.numel() > 0 and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES):
         from .ops.triu_op import DiagACL
+        fast = getattr(DiagACL, "_acl_fast_emit", None)
+        if fast is not None and (getattr(jt.flags, "no_grad", 0) or x.is_stop_grad()):
+            return fast(x, diagonal)
         return DiagACL.apply(x, diagonal)
     return None
 
@@ -283,6 +292,9 @@ def embedding_acl(
             return None
         if padding_idx >= num_embeddings:
             return None
+    fast = getattr(EmbeddingACL, "_acl_fast_emit", None)
+    if fast is not None and (getattr(jt.flags, "no_grad", 0) or weight.is_stop_grad()):
+        return fast(input, weight)
     return EmbeddingACL(padding_idx, scale_grad_by_freq)(input, weight)
 
 
@@ -376,6 +388,11 @@ def arg_reduce_acl(input, op, dim, keepdims=False):
 
 
 def where_acl(condition, x=None, y=None):
+    fast = getattr(WhereACL, "_acl_fast_emit", None)
+    if y is not None and fast is not None and (
+        getattr(jt.flags, "no_grad", 0) or (x.is_stop_grad() and y.is_stop_grad())
+    ):
+        return fast(condition, x, y)
     return WhereACL()(condition, x, y)
 
 

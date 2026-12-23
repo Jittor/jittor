@@ -451,9 +451,9 @@ def _index_add_inplace(self, dim, index, source, *, alpha=1):
             if int(index.shape[0]) == 0:
                 return self
             src = source if alpha == 1 else (source * alpha).cast(self.dtype)
-            idx = index if str(index.dtype) in ("int32", "int64") else index.cast("int32")
+            idx = index if _jittor_dtype_name(index.dtype) in ("int32", "int64") else index.cast("int32")
             from jittor.backends.acl.kernels.ops.gather_scatter_op import IndexAddACL
-            if jt.flags.no_grad:
+            if jt.flags.no_grad or (self.is_stop_grad() and src.is_stop_grad()):
                 res = IndexAddACL._emit(self.contiguous(), d, idx.contiguous(), src.contiguous())
             else:
                 res = IndexAddACL()(self.contiguous(), d, idx.contiguous(), src.contiguous())
