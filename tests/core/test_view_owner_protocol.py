@@ -1,6 +1,8 @@
 """Native wrapper ownership is optional, GC-visible and independent of Torch."""
 
 import gc
+import os
+import subprocess
 import sys
 import weakref
 from concurrent.futures import ThreadPoolExecutor
@@ -43,7 +45,7 @@ def native_only():
 
 class TestViewOwnerProtocol:
     def test_optional_root_ownership_is_not_native_global_policy(self, device):
-        assert jt.flags.transpose_storage_view == 0
+        saved_flag = jt.flags.transpose_storage_view
         for tensor_type, retains in ((NonOwningTensor, False), (OwningTensor, True)):
             source = tensor_type(np.arange(6, dtype='float32').reshape(2, 3))
             alias = view(source)
@@ -61,7 +63,7 @@ class TestViewOwnerProtocol:
             del alias
             gc.collect()
             assert root() is None
-        assert jt.flags.transpose_storage_view == 0
+        assert jt.flags.transpose_storage_view == saved_flag
 
     def test_factory_conversion_constructor_and_temporary_holders(self, device):
         token = jt.core._set_tensor_frontend_type(OwningTensor)
@@ -148,28 +150,69 @@ class TestViewOwnerProtocol:
         np.testing.assert_array_equal(physical(source, device), np.arange(6).reshape(2, 3))
 
     def test_per_call_view_request_restores_native_default_on_error_and_threads(self, device):
+        saved_flag = jt.flags.transpose_storage_view
         source = jt.array(np.arange(6, dtype='float32').reshape(2, 3))
         with pytest.raises(RuntimeError):
             source._storage_permute(jt.NanoVector([0]))
-        assert jt.flags.transpose_storage_view == 0
+        assert jt.flags.transpose_storage_view == saved_flag
         # Complete first JIT serially. Threads below construct/read existing
         # kernels and never share a mutable tensor or a compilation cache race.
         physical(view(source), device)
-        physical(source.transpose(1, 0), device)
+        with jt.flag_scope(transpose_storage_view=1):
+            physical(source.transpose(1, 0), device)
+        with jt.flag_scope(transpose_storage_view=0):
+            physical(source.transpose(1, 0), device)
 
         def work(_):
             for _ in range(4):
                 x = jt.array(np.arange(6, dtype='float32').reshape(2, 3))
                 y = view(x)
-                copied = x.transpose(1, 0)
+                default_t = x.transpose(1, 0)
                 assert not y._storage_is_contiguous()
-                assert copied._storage_is_contiguous()
-                np.testing.assert_array_equal(physical(y, device), physical(copied, device))
-                assert jt.flags.transpose_storage_view == 0
+                assert not default_t._storage_is_contiguous()
+                np.testing.assert_array_equal(physical(y, device), physical(default_t, device))
+                assert jt.flags.transpose_storage_view == 1
 
-        with ThreadPoolExecutor(max_workers=3) as executor:
-            list(executor.map(work, range(3)))
-        assert jt.flags.transpose_storage_view == 0
+        with jt.flag_scope(transpose_storage_view=1):
+            with ThreadPoolExecutor(max_workers=3) as executor:
+                list(executor.map(work, range(3)))
+            assert jt.flags.transpose_storage_view == 1
+        assert jt.flags.transpose_storage_view == saved_flag
+        with jt.flag_scope(transpose_storage_view=0):
+            with pytest.raises(RuntimeError):
+                source._storage_permute(jt.NanoVector([0]))
+            assert jt.flags.transpose_storage_view == 0
+            copied = source.transpose(1, 0)
+            assert copied._storage_is_contiguous()
+            np.testing.assert_array_equal(physical(copied, device), [[0, 3], [1, 4], [2, 5]])
+        assert jt.flags.transpose_storage_view == saved_flag
+
+
+def test_transpose_storage_view_default_and_env_opt_out():
+    script = (
+        "import numpy as np, jittor as jt; "
+        "flag = int(jt.flags.transpose_storage_view); "
+        "x = jt.array(np.arange(6, dtype='float32').reshape(2, 3)); "
+        "t = x.transpose(1, 0); "
+        "contig = int(bool(t._storage_is_contiguous())); "
+        "np.testing.assert_array_equal(t.numpy(), [[0, 3], [1, 4], [2, 5]]); "
+        "print(f'RESULT:{flag}:{contig}')"
+    )
+    for override, expected in ((None, "RESULT:1:0"), ("0", "RESULT:0:1")):
+        env = os.environ.copy()
+        env.pop("JITTOR_TORCH_SHIM", None)
+        env.pop("JT_TRANSPOSE_STORAGE_VIEW", None)
+        env.pop("transpose_storage_view", None)
+        if override is not None:
+            env["JT_TRANSPOSE_STORAGE_VIEW"] = override
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert expected in proc.stdout.splitlines(), (override, proc.stdout, proc.stderr)
 
 
 instantiate_device_type_tests(TestViewOwnerProtocol, globals())
