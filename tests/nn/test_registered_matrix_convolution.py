@@ -43,6 +43,39 @@ def test_batched_matmul_calls_selected_library_and_filters_dtype(monkeypatch, us
         assert lookups == []
 
 
+def test_batched_matmul_probes_cblas_only_for_views_or_broadcast_batches(monkeypatch):
+    import jittor as jt
+    from jittor.nn.functional import matrix
+
+    lookups = []
+    mkl = SimpleNamespace(mkl_batched_matmul=object())
+
+    def library(name, *, load=False):
+        lookups.append((name, load))
+        return {"mkl": mkl, "blas": blas}[name]
+
+    monkeypatch.setattr(matrix, "get_library_ops", library)
+    with jt.flag_scope(use_cuda=0, amp_reg=0):
+        dense = jt.ones((2, 3, 4))
+        rhs = jt.ones((2, 4, 5))
+        # transpose() may materialize a dense result. Build the actual view
+        # whose strides the batched library selector must inspect.
+        storage = jt.array(np.arange(24, dtype=np.float32).reshape(2, 4, 3)).sync()
+        transposed = storage._strided_view((2, 3, 4), (12, 1, 3), 0).sync()
+        assert tuple(transposed._storage_strides()) == (12, 1, 3)
+        np.testing.assert_array_equal(transposed.numpy(), storage.numpy().transpose(0, 2, 1))
+        singleton = jt.ones((1, 3, 4))
+        assert not transposed._storage_is_contiguous()
+        for blas in (None, object()):
+            lookups.clear()
+            assert matrix._supports_mkl_batched(dense, rhs)
+            assert lookups == [("mkl", True)]
+            for lhs in (transposed, singleton):
+                lookups.clear()
+                assert matrix._supports_mkl_batched(lhs, rhs) is (blas is None)
+                assert lookups == [("mkl", True), ("blas", True)]
+
+
 @pytest.mark.parametrize("use_cuda", [0, 1])
 def test_conv2d_priority_and_explicit_depthwise_disable(monkeypatch, use_cuda):
     import jittor as jt

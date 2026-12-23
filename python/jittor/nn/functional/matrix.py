@@ -302,11 +302,10 @@ def _supports_mkl_batched(a, b, trans_a=False, trans_b=False):
     # consumes transposed/pitched/broadcast-batch views zero-copy. Decline
     # strided or broadcast-batch FP32 here when CBLAS is available so those
     # views skip materialization without regressing dense oneDNN or non-CBLAS builds.
-    if get_library_ops("blas", load=True) is not None:
-        if not (a._storage_is_contiguous() and b._storage_is_contiguous()):
-            return False
-        if a.ndim == b.ndim and a.ndim >= 3 and list(a.shape[:-2]) != list(b.shape[:-2]):
-            return False
+    # A dense, batch-aligned product needs no other library lookup.
+    strided = not (a._storage_is_contiguous() and b._storage_is_contiguous())
+    if strided or (a.ndim == b.ndim and a.ndim >= 3 and list(a.shape[:-2]) != list(b.shape[:-2])):
+        return get_library_ops("blas", load=True) is None
     return True
 
 
@@ -665,6 +664,17 @@ def _matmul_kernel_dispatch(op, a, b, trans_a, trans_b):
     so the transpose flags, which describe the layout of the operands handed
     in, stay valid for the cast copies.
     """
+    # ACL can select a relay before checking that its operands share a dtype.
+    # Torch autocast must therefore resolve eligible mixed inputs before that
+    # relay is called, rather than only when no relay matched. Cast graph
+    # operands, leaving the activation and Parameter storage unchanged.
+    if (a.dtype != b.dtype
+            and _jittor_dtype_name(a.dtype) in ("float16", "bfloat16", "float32")
+            and _jittor_dtype_name(b.dtype) in ("float16", "bfloat16", "float32")):
+        from jittor._runtime.amp_context import torch_autocast_active_for
+        if torch_autocast_active_for(a) and torch_autocast_active_for(b):
+            dtype = _mixed_float_compute_dtype(a, b)
+            a, b = a.cast(dtype), b.cast(dtype)
     kernel = select_kernel(op, a, b, trans_a, trans_b)
     if kernel is not None:
         return kernel(a, b, trans_a, trans_b)
@@ -706,16 +716,20 @@ class _AdjointOfTransposeView(jt.Function):
         return _conj_last2(g)
 
 
+def _conj_last2_from_base(x, base):
+    adjoint = base.conj() if x.dtype.is_complex() else base
+    if jt.flags.no_grad:
+        return adjoint
+    if x.is_stop_grad():
+        return adjoint if adjoint.is_stop_grad() else adjoint.detach()
+    # Reconnect the view for higher-order gradients without evaluating it.
+    return _AdjointOfTransposeView(adjoint)(x)
+
+
 def _conj_last2(x):
     base = _transpose_base_last2(x)
     if base is not None:
-        adjoint = base.conj() if x.dtype.is_complex() else base
-        if jt.flags.no_grad:
-            return adjoint
-        if x.is_stop_grad():
-            return adjoint if adjoint.is_stop_grad() else adjoint.detach()
-        # Reconnect the view for higher-order gradients without evaluating it.
-        return _AdjointOfTransposeView(adjoint)(x)
+        return _conj_last2_from_base(x, base)
     axes = list(range(x.ndim))
     axes[-1], axes[-2] = axes[-2], axes[-1]
     transposed = x.transpose(axes)
@@ -752,21 +766,28 @@ class _ProductOfOperands(jt.Function):
     back over broadcast batch axes, so it differentiates again.
     """
 
-    def __init__(self, a, b, product):
-        # Hold independent graph-preserving holders so caller assign() after
-        # matmul cannot mutate the operands saved for backward.
-        self.a = jt.ops.reshape(a, a.shape)
-        self.b = jt.ops.reshape(b, b.shape)
+    def __init__(self, a, b, aa, bb, product):
+        # Holding a reshape of a lazy transpose gives weak sync a reason
+        # to run the very copy the GEMM avoided. Save its adjoint through
+        # a tape instead. Ordinary operands still need independent holders
+        # in case the caller later reassigns them.
+        self.a = jt.ops.reshape(a, a.shape) if a is aa else None
+        self.b = jt.ops.reshape(b, b.shape) if b is bb else None
+        self.ah = None if a is aa else _conj_last2_from_base(a, aa)
+        self.bh = None if b is bb else _conj_last2_from_base(b, bb)
+        self.a_shape, self.a_dtype = a.shape, a.dtype
+        self.b_shape, self.b_dtype = b.shape, b.dtype
         self.product = product
 
     def execute(self, a, b):
         return self.product
 
     def grad(self, g):
-        a, b = self.a, self.b
         g = g.cast(self.product.dtype)
-        da = _sum_to_shape(matmul(g, _conj_last2(b)), a.shape).cast(a.dtype)
-        db = _sum_to_shape(matmul(_conj_last2(a), g), b.shape).cast(b.dtype)
+        ah = self.ah if self.ah is not None else _conj_last2(self.a)
+        bh = self.bh if self.bh is not None else _conj_last2(self.b)
+        da = _sum_to_shape(matmul(g, bh), self.a_shape).cast(self.a_dtype)
+        db = _sum_to_shape(matmul(ah, g), self.b_shape).cast(self.b_dtype)
         return da, db
 
 
@@ -784,7 +805,7 @@ def _keep_operand_grads(a, b, aa, bb, product):
         wrapped = _WRAP_MAPPED_MATMUL_OPERAND_GRADS(product, a, b, aa, bb)
         if wrapped is not None:
             return wrapped
-    wrapped = _ProductOfOperands(a, b, product)(a, b)
+    wrapped = _ProductOfOperands(a, b, aa, bb, product)(a, b)
     if wrapped.placement_backend == 1 and wrapped.ndim == 3 and _jittor_dtype_name(product.dtype) == "float32":
         from jittor.backends.cuda.kernels.nn.batched_matmul_cuda import (
             _PENDING_BMM_NN,
