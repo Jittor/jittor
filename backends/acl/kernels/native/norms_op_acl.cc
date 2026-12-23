@@ -309,6 +309,35 @@ namespace jittor
         return;
     }
 
+    GemmaRmsNormOpRunner::GemmaRmsNormOpRunner() : BaseOpRunner("GemmaRmsNorm")
+    {
+    }
+
+    void GemmaRmsNormOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        if (inputTensors.size() == 3 && outputTensors.size() == 3)
+        {
+            // Fused Add + GemmaRmsNorm: in0=x, in1=residual, in2=gamma; out0=yOut, out1=xOut(x+res), out2=rstdOut.
+            float one = 1.0f;
+            std::unique_ptr<aclScalar, decltype(&aclDestroyScalar)> alpha(
+                aclCreateScalar(&one, ACL_FLOAT), aclDestroyScalar);
+            CHECK(alpha != nullptr);
+            ret = aclnnAddGetWorkspaceSize(
+                inputTensors[0], inputTensors[1], alpha.get(), outputTensors[1],
+                &workspaceSize, &executor);
+            launch(ret, aclnnAdd, false);
+            ret = aclnnGemmaRmsNormGetWorkspaceSize(
+                outputTensors[1], inputTensors[2], eps,
+                outputTensors[0], outputTensors[2], &workspaceSize, &executor);
+            launch(ret, aclnnGemmaRmsNorm, true);
+            return;
+        }
+        ret = aclnnGemmaRmsNormGetWorkspaceSize(
+            inputTensors[0], inputTensors[1], eps,
+            outputTensors[0], outputTensors[1], &workspaceSize, &executor);
+        launch(ret, aclnnGemmaRmsNorm, true);
+    }
+
     RmsNormGradOpRunner::RmsNormGradOpRunner() : BaseOpRunner("RmsNormGrad")
     {
     }

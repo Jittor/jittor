@@ -16,6 +16,8 @@ __all__ = [
     "has_acl_fused_infer_attention", "acl_fused_infer_attention",
     "acl_paged_incre_flash_attention", "acl_incre_flash_attention",
     "acl_rotary_position_embedding",
+    "acl_pack_int8_weight_nz", "acl_weight_quant_matmul_nz",
+    "acl_gemma_rms_norm",
 ]
 
 
@@ -337,3 +339,24 @@ def acl_rotary_position_embedding(*args, **kwargs):
     """Construct an ACL RotaryPositionEmbedding operator instance."""
     from jittor.backends.acl.kernels.ops.rope_op import RotaryPositionEmbeddingACL
     return RotaryPositionEmbeddingACL(*args, **kwargs)
+
+
+def acl_pack_int8_weight_nz(weight):
+    """Pack a 2D INT8 [out_features, in_features] weight into FRACTAL_NZ."""
+    from jittor.backends.acl.kernels.ops.matmul_op import pack_int8_weight_nz
+    return pack_int8_weight_nz(weight)
+
+
+def acl_weight_quant_matmul_nz(x, packed_weight, antiquant_scale, antiquant_offset=None, out_features=None):
+    """Run ACL W8A16 per-channel GEMM with FRACTAL_NZ INT8 weight."""
+    from jittor.backends.acl.kernels.ops.matmul_op import weight_quant_matmul_nz
+    return weight_quant_matmul_nz(
+        x, packed_weight, antiquant_scale,
+        antiquant_offset=antiquant_offset, out_features=out_features,
+    )
+
+
+def acl_gemma_rms_norm(x, weight, eps=1e-6, residual=None):
+    """Run native ACL GemmaRmsNorm (optionally fused with residual add)."""
+    from jittor.backends.acl.kernels.ops.norms_op import gemma_rms_norm_acl
+    return gemma_rms_norm_acl(x, weight, eps=eps, residual=residual)

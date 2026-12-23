@@ -203,8 +203,10 @@ namespace jittor
         auto *x = in_[0], *weight = in_[1], *y = out_[0];
         CHECK(x->shape.size() >= 1 && y->shape.size() == x->shape.size());
         CHECK(weight->shape.size() == 4);
-        CHECK(x->dtype() == ns_float16 && weight->dtype() == ns_float16
-              && y->dtype() == ns_float16);
+        const NanoString dt = x->dtype();
+        CHECK((dt == ns_float16 || (dt == ns_bfloat16 && acl_soc_supports_bfloat16()))
+              && weight->dtype() == dt && y->dtype() == dt);
+        const aclDataType acl_dt = get_dtype(dt);
         const int64 k = x->shape[x->shape.size()-1], n = y->shape[y->shape.size()-1];
         CHECK(k > 0 && n > 0);
         CHECK(x->is_contiguous() && weight->is_contiguous() && y->is_contiguous());
@@ -219,13 +221,13 @@ namespace jittor
         inputShapes[1] = {k, n};
         inputTensors.resize(2, nullptr);
         auto status = AcquireAclTensor(scratch->descriptors, inputShapes[0], x->mem_ptr, x->size,
-            ACL_FLOAT16, &inputTensors[0], false, x);
+            acl_dt, &inputTensors[0], false, x);
         CHECK(status == ACL_SUCCESS) << "PackedMatMul input descriptor failed: " << status;
         // NZ packs the original weight [N,K]; [1,K] describes its logical
         // transpose without transposing or repacking the stored coefficients.
         int64_t strides[2] = {1, k};
         int64_t storage[4] = {weight->shape[0], weight->shape[1], 16, 16};
-        inputTensors[1] = aclCreateTensor(inputShapes[1].data(), 2, ACL_FLOAT16,
+        inputTensors[1] = aclCreateTensor(inputShapes[1].data(), 2, acl_dt,
             strides, 0, ACL_FORMAT_FRACTAL_NZ,
             storage, 4, weight->mem_ptr);
         CHECK(inputTensors[1] != nullptr) << "PackedMatMul NZ descriptor failed";
@@ -234,12 +236,13 @@ namespace jittor
     void PackedMatMulOpRunner::setupOutputDesc()
     {
         auto *y = out_[0];
+        const aclDataType acl_dt = get_dtype(y->dtype());
         const int64 n = y->shape[y->shape.size()-1];
         outputShapes.resize(1);
         outputShapes[0] = {y->num / n, n};
         outputTensors.resize(1, nullptr);
         auto status = AcquireAclTensor(scratch->descriptors, outputShapes[0],
-            y->mem_ptr, y->size, ACL_FLOAT16, &outputTensors[0], false, y);
+            y->mem_ptr, y->size, acl_dt, &outputTensors[0], false, y);
         CHECK(status == ACL_SUCCESS) << "PackedMatMul output descriptor failed: " << status;
     }
 
@@ -259,6 +262,112 @@ namespace jittor
             ret = aclnnMatmulGetWorkspaceSize(inputTensors[0], inputTensors[1],
                 outputTensors[0], 0, &workspaceSize, &executor);
             launch(ret, aclnnMatmul, true);
+        }
+        catch (...)
+        {
+            destroy_nz();
+            throw;
+        }
+        destroy_nz();
+    }
+
+    WeightQuantMatMulNzOpRunner::WeightQuantMatMulNzOpRunner()
+        : BaseOpRunner("WeightQuantMatMulNz") {}
+
+    WeightQuantMatMulNzOpRunner::~WeightQuantMatMulNzOpRunner()
+    {
+        if (inputTensors.size() > 1 && inputTensors[1])
+        {
+            if (acl_backend_is_alive())
+                aclDestroyTensor(inputTensors[1]);
+            inputTensors[1] = nullptr;
+        }
+    }
+
+    void WeightQuantMatMulNzOpRunner::setupInputDesc()
+    {
+        CHECK((in_.size() == 3 || in_.size() == 4) && out_.size() == 1);
+        auto *x = in_[0], *weight = in_[1], *scale = in_[2], *y = out_[0];
+        CHECK(x->shape.size() >= 1 && y->shape.size() == x->shape.size());
+        CHECK(weight->shape.size() == 4);
+        const NanoString dt = x->dtype();
+        CHECK((dt == ns_float16 || (dt == ns_bfloat16 && acl_soc_supports_bfloat16()))
+              && weight->dtype() == ns_int8 && scale->dtype() == dt && y->dtype() == dt);
+        const aclDataType acl_dt = get_dtype(dt);
+        const int64 k = x->shape[x->shape.size()-1], n = y->shape[y->shape.size()-1];
+        CHECK(k > 0 && n > 0);
+        CHECK(x->is_contiguous() && weight->is_contiguous() && scale->is_contiguous() && y->is_contiguous());
+        CHECK(x->num / k == y->num / n);
+        CHECK(weight->shape[0] == (k - 1) / 32 + 1
+              && weight->shape[1] == (n - 1) / 16 + 1
+              && weight->shape[2] == 16 && weight->shape[3] == 32);
+        CHECK(scale->num == n);
+
+        const size_t n_in = in_.size();
+        inputShapes.resize(n_in);
+        inputShapes[0] = {x->num / k, k};
+        inputShapes[1] = {k, n};
+        inputShapes[2] = {n};
+        if (n_in == 4)
+        {
+            CHECK(in_[3]->dtype() == dt && in_[3]->is_contiguous() && in_[3]->num == n);
+            inputShapes[3] = {n};
+        }
+
+        inputTensors.resize(n_in, nullptr);
+        auto status = AcquireAclTensor(scratch->descriptors, inputShapes[0], x->mem_ptr, x->size,
+            acl_dt, &inputTensors[0], false, x);
+        CHECK(status == ACL_SUCCESS) << "WeightQuantMatMulNz x descriptor failed: " << status;
+
+        int64_t strides[2] = {1, k};
+        int64_t storage[4] = {weight->shape[0], weight->shape[1], 16, 32};
+        inputTensors[1] = aclCreateTensor(inputShapes[1].data(), 2, ACL_INT8,
+            strides, 0, ACL_FORMAT_FRACTAL_NZ,
+            storage, 4, weight->mem_ptr);
+        CHECK(inputTensors[1] != nullptr) << "WeightQuantMatMulNz NZ weight descriptor failed";
+
+        status = AcquireAclTensor(scratch->descriptors, inputShapes[2], scale->mem_ptr, scale->size,
+            acl_dt, &inputTensors[2], false, scale);
+        CHECK(status == ACL_SUCCESS) << "WeightQuantMatMulNz scale descriptor failed: " << status;
+
+        if (n_in == 4)
+        {
+            status = AcquireAclTensor(scratch->descriptors, inputShapes[3], in_[3]->mem_ptr, in_[3]->size,
+                acl_dt, &inputTensors[3], false, in_[3]);
+            CHECK(status == ACL_SUCCESS) << "WeightQuantMatMulNz offset descriptor failed: " << status;
+        }
+    }
+
+    void WeightQuantMatMulNzOpRunner::setupOutputDesc()
+    {
+        auto *y = out_[0];
+        const aclDataType acl_dt = get_dtype(y->dtype());
+        const int64 n = y->shape[y->shape.size()-1];
+        outputShapes.resize(1);
+        outputShapes[0] = {y->num / n, n};
+        outputTensors.resize(1, nullptr);
+        auto status = AcquireAclTensor(scratch->descriptors, outputShapes[0],
+            y->mem_ptr, y->size, acl_dt, &outputTensors[0], false, y);
+        CHECK(status == ACL_SUCCESS) << "WeightQuantMatMulNz output descriptor failed: " << status;
+    }
+
+    void WeightQuantMatMulNzOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        auto destroy_nz = [&]() {
+            if (inputTensors.size() > 1 && inputTensors[1])
+            {
+                aclDestroyTensor(inputTensors[1]);
+                inputTensors[1] = nullptr;
+            }
+        };
+        try
+        {
+            aclTensor *offset_t = (inputTensors.size() == 4) ? inputTensors[3] : nullptr;
+            ret = aclnnWeightQuantBatchMatmulV2GetWorkspaceSize(
+                inputTensors[0], inputTensors[1], inputTensors[2], offset_t,
+                nullptr, nullptr, nullptr, antiquant_group_size,
+                outputTensors[0], &workspaceSize, &executor);
+            launch(ret, aclnnWeightQuantBatchMatmulV2, true);
         }
         catch (...)
         {

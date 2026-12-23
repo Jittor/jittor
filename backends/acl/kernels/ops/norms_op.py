@@ -344,3 +344,51 @@ def _rmsnorm_program(eps):
         )
         _NORM_PROGRAMS[key] = program
     return program
+
+
+_GEMMA_RMS_SRCS = {}
+_ADD_GEMMA_RMS_SRCS = {}
+
+
+def gemma_rms_norm_acl(x, weight, eps=1e-6, residual=None):
+    """Native CANN aclnnGemmaRmsNorm (and fused residual add+norm), ACLGraph-capturable."""
+    eps_f = float(eps)
+    reduced_shape = list(x.shape[:-1]) + [1]
+    if residual is None:
+        src = _GEMMA_RMS_SRCS.get(eps_f)
+        if src is None:
+            src = (
+                "\n// aclop\nGemmaRmsNormOpRunner op;\n"
+                f"op.eps = {eps_f!r};\n"
+                "op.add(in0, true);\nop.add(in1, true);\n"
+                "op.add(out0, false);\nop.add(out1, false);\n"
+                'op.jt_name = "acl_gemma_rms_norm";\nop.run();\n'
+            )
+            _GEMMA_RMS_SRCS[eps_f] = src
+        return jt.code(
+            [x.shape, reduced_shape],
+            [x.dtype, "float32"],
+            [x, weight],
+            cuda_header='#include "aclops/aclops.h"\n',
+            cuda_src=src,
+            backend="acl",
+        )[0]
+    src = _ADD_GEMMA_RMS_SRCS.get(eps_f)
+    if src is None:
+        src = (
+            "\n// aclop\nGemmaRmsNormOpRunner op;\n"
+            f"op.eps = {eps_f!r};\n"
+            "op.add(in0, true);\nop.add(in1, true);\nop.add(in2, true);\n"
+            "op.add(out0, false);\nop.add(out1, false);\nop.add(out2, false);\n"
+            'op.jt_name = "acl_add_gemma_rms_norm";\nop.run();\n'
+        )
+        _ADD_GEMMA_RMS_SRCS[eps_f] = src
+    out0, out1, _ = jt.code(
+        [x.shape, x.shape, reduced_shape],
+        [x.dtype, x.dtype, "float32"],
+        [x, residual, weight],
+        cuda_header='#include "aclops/aclops.h"\n',
+        cuda_src=src,
+        backend="acl",
+    )
+    return out0, out1
